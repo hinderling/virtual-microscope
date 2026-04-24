@@ -590,18 +590,74 @@ class MalariaSmearSim(SimBase):
                                cv2.LINE_AA)
 
         elif stage == "trophozoite":
-            ax1 = max(2 * s, int(size * 1.3))
-            ax2 = max(2 * s, int(size * 0.9))
-            ang_deg = np.degrees(angle)
-            cv2.ellipse(img, (px, py), (ax1, ax2), ang_deg, 0, 360,
-                        color_cyto, -1, cv2.LINE_AA)
-            chrom_r = max(lt, int(size * 0.35))
-            cv2.circle(img, (px, py), chrom_r, color_chrom, -1)
-            hemozoin = self._hemozoin_color
-            for _ in range(4):
-                gx = px + self._render_rng.integers(-size, size + 1)
-                gy = py + self._render_rng.integers(-size, size + 1)
-                cv2.circle(img, (int(gx), int(gy)), lt, hemozoin, -1)
+            # Real Pf trophozoites are amoeboid — irregular blobby cytoplasm
+            # with several "fingers" reaching out (CDC DPDx Pfalciparum
+            # benchaid; parasitology.ou.ac.lk amoeboid stage). Previous
+            # render drew a smooth ellipse → looked like a flat blue lens.
+            # Build the shape from a perturbed-radius polygon so each
+            # parasite looks unique.
+            rng_t = self._render_rng
+            base_r = max(2 * s, int(size * 1.05))
+            n_pts = 28
+            angles_t = np.linspace(0, 2 * np.pi, n_pts, endpoint=False)
+            # Per-parasite radial perturbation (low-freq + a couple of fingers)
+            perturb = (
+                0.30 * np.sin(2 * angles_t + float(rng_t.uniform(0, 2 * np.pi)))
+                + 0.20 * np.sin(3 * angles_t + float(rng_t.uniform(0, 2 * np.pi)))
+                + 0.12 * np.sin(5 * angles_t + float(rng_t.uniform(0, 2 * np.pi)))
+            )
+            # Add a small per-vertex jitter so the contour is not analytically smooth
+            perturb = perturb + rng_t.uniform(-0.10, 0.10, n_pts)
+            radii = base_r * (1.0 + perturb)
+            # Rotate by angle
+            cos_a, sin_a = np.cos(angle), np.sin(angle)
+            xs = radii * np.cos(angles_t)
+            ys = radii * np.sin(angles_t)
+            rxs = (xs * cos_a - ys * sin_a + px).astype(np.int32)
+            rys = (xs * sin_a + ys * cos_a + py).astype(np.int32)
+            pts = np.column_stack([rxs, rys]).reshape((-1, 1, 2))
+            cv2.fillPoly(img, [pts], color_cyto, cv2.LINE_AA)
+            # Slightly darker rim for cytoplasmic boundary
+            rim_color = tuple(max(0, int(c) - 18) for c in color_cyto)
+            cv2.polylines(img, [pts], True, rim_color, lt, cv2.LINE_AA)
+            # Digestive vacuole — small lighter spot offset from chromatin
+            vac_off_a = float(rng_t.uniform(0, 2 * np.pi))
+            vac_r = max(1, int(base_r * 0.22))
+            vac_dx = int(base_r * 0.30 * np.cos(vac_off_a))
+            vac_dy = int(base_r * 0.30 * np.sin(vac_off_a))
+            vac_color = tuple(min(255, int(c) + 25) for c in color_cyto)
+            cv2.circle(img, (px + vac_dx, py + vac_dy), vac_r,
+                       vac_color, -1, cv2.LINE_AA)
+            # Chromatin: compact dot, off-centre (single nucleus)
+            chrom_r = max(lt, int(size * 0.22))
+            chrom_off_a = vac_off_a + np.pi  # opposite side of vacuole
+            ch_dx = int(base_r * 0.25 * np.cos(chrom_off_a))
+            ch_dy = int(base_r * 0.25 * np.sin(chrom_off_a))
+            cv2.circle(img, (px + ch_dx, py + ch_dy), chrom_r,
+                       color_chrom, -1, cv2.LINE_AA)
+            if chrom_r > lt:
+                hi = tuple(min(255, c + 25) for c in color_chrom)
+                cv2.circle(img, (px + ch_dx, py + ch_dy),
+                           max(1, chrom_r - lt), hi, -1, cv2.LINE_AA)
+            # Hemozoin granules — coarse, golden-brown, varying sizes,
+            # tend to cluster near the digestive vacuole
+            n_hem = int(rng_t.integers(3, 6))
+            for _ in range(n_hem):
+                # Cluster near vacuole 60 % of the time
+                if rng_t.random() < 0.6:
+                    cx_h = px + vac_dx + int(rng_t.integers(-vac_r, vac_r + 1))
+                    cy_h = py + vac_dy + int(rng_t.integers(-vac_r, vac_r + 1))
+                else:
+                    cx_h = px + int(rng_t.integers(-base_r, base_r + 1))
+                    cy_h = py + int(rng_t.integers(-base_r, base_r + 1))
+                hr = max(1, int(rng_t.uniform(lt * 0.7, lt * 1.6)))
+                # Golden-brown variation around base hemozoin
+                hem_var = (
+                    int(np.clip(self._hemozoin_color[0] + rng_t.uniform(-12, 18), 0, 255)),
+                    int(np.clip(self._hemozoin_color[1] + rng_t.uniform(-8, 22), 0, 255)),
+                    int(np.clip(self._hemozoin_color[2] + rng_t.uniform(-8, 28), 0, 255)),
+                )
+                cv2.circle(img, (cx_h, cy_h), hr, hem_var, -1, cv2.LINE_AA)
 
         elif stage == "schizont":
             sch_r = max(3 * s, size)
