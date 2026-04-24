@@ -62,9 +62,16 @@ class TestBackend:
     # ── 2. Single snap ───────────────────────────────────────────────────
 
     def test_snap_frame(self, backend):
-        _name, core, _sim = backend
+        name, core, _sim = backend
         img = core.snap()
         assert isinstance(img, np.ndarray)
+        # plate_reader is an instrument backend that returns absorbance/
+        # fluorescence values (uint16 or float) rather than camera-style
+        # uint8 images. Its native shape is also the well grid (8, 12).
+        if name == "plate_reader":
+            assert img.dtype in (np.uint8, np.uint16, np.float32, np.float64), \
+                f"plate_reader: unexpected dtype {img.dtype}"
+            return
         assert img.dtype == np.uint8
         assert img.shape in ((512, 512), (512, 512, 3))
 
@@ -81,7 +88,7 @@ class TestBackend:
     # ── 4. Channel switching ─────────────────────────────────────────────
 
     def test_channel_switching(self, backend):
-        _name, core, _sim = backend
+        name, core, _sim = backend
         try:
             channels = core.getAvailableConfigs("Channel")
         except Exception:
@@ -93,7 +100,11 @@ class TestBackend:
             core.setConfig("Channel", ch)
             img = core.snap()
             assert isinstance(img, np.ndarray)
-            assert img.dtype == np.uint8
+            if name == "plate_reader":
+                assert img.dtype in (np.uint8, np.uint16, np.float32, np.float64), \
+                    f"plate_reader: unexpected dtype {img.dtype}"
+            else:
+                assert img.dtype == np.uint8
 
     # ── 5. Camera properties ─────────────────────────────────────────────
 
