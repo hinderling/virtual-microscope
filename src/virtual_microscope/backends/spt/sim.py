@@ -131,7 +131,19 @@ class SPTSim(SimBase):
         # Fluorescence state
         self._bright = np.ones(self.n_total, dtype=bool)
         self._bleached = np.zeros(self.n_total, dtype=bool)
-        self._intensity = self.rng.uniform(0.75, 1.0, self.n_total)
+        # Heterogeneous per-molecule intensity (lognormal): real single fluorophores
+        # vary by ~3x due to dipole orientation, axial distance from coverslip
+        # in TIRF, FRET-state, dye lot, and local quenching environment.
+        # Lognormal(mean=0, sigma=0.45) → ratio of 99th/1st percentile ≈ 7.
+        self._intensity = self._noise_rng.lognormal(mean=0.0, sigma=0.45, size=self.n_total)
+        self._intensity = np.clip(self._intensity, 0.25, 3.0).astype(np.float64)
+        # Slight axial offset per molecule (TIRF evanescent field decays with z;
+        # 100nm decay constant means small axial wobble = visible brightness drift).
+        # Stored as a slowly-drifting modulator updated each step.
+        self._z_axial = self._noise_rng.uniform(0.5, 1.0, self.n_total)
+        # Previous-frame positions for motion-blur streaking during exposure.
+        self._px_prev = self._px.copy()
+        self._py_prev = self._py.copy()
 
         # Optical pipeline (keyed by mode: 0=BF, 1=SPT/fluorescence)
         self._pipeline = {
@@ -149,6 +161,17 @@ class SPTSim(SimBase):
             dt = self.fixed_dt
         self._time += dt
         self._step_count += 1
+
+        # Snapshot positions BEFORE the step so renderer can interpolate motion
+        # blur along the actual trajectory traversed during this exposure.
+        self._px_prev = self._px.copy()
+        self._py_prev = self._py.copy()
+
+        # Slow axial drift in TIRF evanescent field (~100 nm decay).
+        # Small per-step random walk modulates per-molecule brightness over
+        # seconds-scale, mimicking out-of-plane wobble of membrane proteins.
+        self._z_axial += self._noise_rng.normal(0, 0.05 * np.sqrt(dt), self.n_total)
+        self._z_axial = np.clip(self._z_axial, 0.3, 1.2)
 
         s = self.PX_SCALE  # µm/px
 
@@ -227,35 +250,59 @@ class SPTSim(SimBase):
             return self._render_bf()
         return self._render_spt()
 
+    # Number of sub-positions to sample during the exposure for motion blur.
+    # A moving fluorophore traces a streak across the camera during a 100ms
+    # exposure; integrating 5 sub-snapshots between the previous and current
+    # position recreates that streak realistically.
+    _BLUR_SUBSAMPLES = 5
+    # Cellular autofluorescence baseline (counts).  Real TIRF images of live
+    # cells have a faint green fog from FAD/NADH/lipofuscin even without any
+    # tagged protein.  Small enough to keep SNR high but enough to make the
+    # background visibly noisy after Poisson read-out.
+    _AUTOFLUOR_BF = 18.0
+    _AUTOFLUOR_TIRF = 8.0
+
     def _render_bf(self) -> np.ndarray:
         """Wide-field overview: all particles visible but lower contrast.
 
         Returns single-channel uint8 at internal resolution (_ih x _iw).
         """
         s = self.internal_scale
-        buf = np.zeros((self._ih, self._iw), dtype=np.float32)
+        # Autofluorescence baseline: gives the background actual photons so
+        # the OpticalPipeline's Poisson noise produces visible grain (instead
+        # of dead-zero pixels that read noise alone clips to 0).
+        buf = np.full((self._ih, self._iw), self._AUTOFLUOR_BF, dtype=np.float32)
         spot_sigma = s * 1.2  # wider PSF in widefield
         r_px = max(8, int(spot_sigma * 3.5))
+        nsub = self._BLUR_SUBSAMPLES
+        # Each sub-sample contributes 1/nsub of the total photons so the
+        # integrated brightness matches a stationary spot.
+        sub_weight = 1.0 / nsub
 
-        # Patch-based Gaussian rendering (efficient)
         for i in range(self.n_total):
             if self._bleached[i] or not self._bright[i]:
                 continue
-            xi = self._px[i] * s
-            yi = self._py[i] * s
-            brightness = self._intensity[i] * 150.0
-            xi_i, yi_i = int(round(xi)), int(round(yi))
-            x_lo = max(0, xi_i - r_px)
-            x_hi = min(self._iw, xi_i + r_px + 1)
-            y_lo = max(0, yi_i - r_px)
-            y_hi = min(self._ih, yi_i + r_px + 1)
-            if x_lo >= x_hi or y_lo >= y_hi:
-                continue
-            px_arr = np.arange(x_lo, x_hi)
-            py_arr = np.arange(y_lo, y_hi)
-            Xp, Yp = np.meshgrid(px_arr, py_arr)
-            r2 = (Xp - xi)**2 + (Yp - yi)**2
-            buf[y_lo:y_hi, x_lo:x_hi] += brightness * np.exp(-r2 / (2 * spot_sigma**2))
+            # Per-molecule brightness × axial TIRF field decay (mild for BF).
+            brightness = self._intensity[i] * self._z_axial[i] * 150.0 * sub_weight
+            xp = self._px_prev[i]; yp = self._py_prev[i]
+            xc = self._px[i]; yc = self._py[i]
+            for k in range(nsub):
+                # Sample uniformly along the trajectory: f=0 → previous, f=1 → current.
+                f = (k + 0.5) / nsub
+                xs = (xp + (xc - xp) * f) * s
+                ys = (yp + (yc - yp) * f) * s
+                xs_i, ys_i = int(round(xs)), int(round(ys))
+                x_lo = max(0, xs_i - r_px)
+                x_hi = min(self._iw, xs_i + r_px + 1)
+                y_lo = max(0, ys_i - r_px)
+                y_hi = min(self._ih, ys_i + r_px + 1)
+                if x_lo >= x_hi or y_lo >= y_hi:
+                    continue
+                px_arr = np.arange(x_lo, x_hi)
+                py_arr = np.arange(y_lo, y_hi)
+                Xp, Yp = np.meshgrid(px_arr, py_arr)
+                r2 = (Xp - xs)**2 + (Yp - ys)**2
+                buf[y_lo:y_hi, x_lo:x_hi] += brightness * np.exp(-r2 / (2 * spot_sigma**2))
 
         return np.clip(buf, 0, 255).astype(np.uint8)
 
@@ -265,8 +312,15 @@ class SPTSim(SimBase):
         Returns single-channel uint8 at internal resolution (_ih x _iw).
         """
         s = self.internal_scale
-        buf = np.zeros((self._ih, self._iw), dtype=np.float32)
+        # TIRF rejects out-of-focus emission so background is dimmer than
+        # widefield, but is NOT zero — there's residual scatter from coverslip
+        # debris, evanescent-field excited cytosolic dye, and camera dark
+        # current.  Keeping baseline > 0 lets Poisson noise produce visible
+        # grain instead of clipped-to-zero pixels.
+        buf = np.full((self._ih, self._iw), self._AUTOFLUOR_TIRF, dtype=np.float32)
         spot_sigma = s * 0.7  # tight PSF (diffraction-limited)
+        nsub = self._BLUR_SUBSAMPLES
+        sub_weight = 1.0 / nsub
 
         # Use meshgrid only for particles in rough FOV
         fov_px = self._FOV_MAP.get(self.current_objectiv, self.width)
@@ -276,30 +330,41 @@ class SPTSim(SimBase):
         x0_w, x1_w = cx_world - half, cx_world + half
         y0_w, y1_w = cy_world - half, cy_world + half
 
+        r_px = max(6, int(spot_sigma * 3.5))
         for i in range(self.n_total):
             if self._bleached[i] or not self._bright[i]:
                 continue
-            # Only render particles near FOV (optimization)
-            if not (x0_w - 5 <= self._px[i] <= x1_w + 5 and
-                    y0_w - 5 <= self._py[i] <= y1_w + 5):
+            # FOV culling considers the swept trajectory, not just current pos.
+            x_min = min(self._px[i], self._px_prev[i])
+            x_max = max(self._px[i], self._px_prev[i])
+            y_min = min(self._py[i], self._py_prev[i])
+            y_max = max(self._py[i], self._py_prev[i])
+            if not (x0_w - 5 <= x_max and x_min <= x1_w + 5 and
+                    y0_w - 5 <= y_max and y_min <= y1_w + 5):
                 continue
-            xi = self._px[i] * s
-            yi = self._py[i] * s
-            brightness = self._intensity[i] * 200.0
-            # Render in a small patch around particle center (efficient)
-            r_px = max(6, int(spot_sigma * 3.5))
-            xi_i, yi_i = int(round(xi)), int(round(yi))
-            x_lo = max(0, xi_i - r_px)
-            x_hi = min(self._iw, xi_i + r_px + 1)
-            y_lo = max(0, yi_i - r_px)
-            y_hi = min(self._ih, yi_i + r_px + 1)
-            if x_lo >= x_hi or y_lo >= y_hi:
-                continue
-            px_arr = np.arange(x_lo, x_hi)
-            py_arr = np.arange(y_lo, y_hi)
-            Xp, Yp = np.meshgrid(px_arr, py_arr)
-            r2 = (Xp - xi)**2 + (Yp - yi)**2
-            buf[y_lo:y_hi, x_lo:x_hi] += brightness * np.exp(-r2 / (2 * spot_sigma**2))
+            # Per-molecule brightness × axial TIRF decay.  z_axial in [0.3,1.2]
+            # mimics evanescent field falloff with axial position of each
+            # membrane protein (proteins riding the coverslip = bright;
+            # those wobbled away = dim).
+            brightness = self._intensity[i] * self._z_axial[i] * 200.0 * sub_weight
+            xp = self._px_prev[i]; yp = self._py_prev[i]
+            xc = self._px[i]; yc = self._py[i]
+            for k in range(nsub):
+                f = (k + 0.5) / nsub
+                xs = (xp + (xc - xp) * f) * s
+                ys = (yp + (yc - yp) * f) * s
+                xs_i, ys_i = int(round(xs)), int(round(ys))
+                x_lo = max(0, xs_i - r_px)
+                x_hi = min(self._iw, xs_i + r_px + 1)
+                y_lo = max(0, ys_i - r_px)
+                y_hi = min(self._ih, ys_i + r_px + 1)
+                if x_lo >= x_hi or y_lo >= y_hi:
+                    continue
+                px_arr = np.arange(x_lo, x_hi)
+                py_arr = np.arange(y_lo, y_hi)
+                Xp, Yp = np.meshgrid(px_arr, py_arr)
+                r2 = (Xp - xs)**2 + (Yp - ys)**2
+                buf[y_lo:y_hi, x_lo:x_hi] += brightness * np.exp(-r2 / (2 * spot_sigma**2))
 
         return np.clip(buf, 0, 255).astype(np.uint8)
 
