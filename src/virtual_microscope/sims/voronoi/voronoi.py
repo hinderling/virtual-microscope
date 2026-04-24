@@ -518,13 +518,16 @@ class VoronoiSim(SimBase):
                 cv2.circle(img, (cx, cy), cell_r,
                            (gray, gray, gray), -1, cv2.LINE_AA)
 
-        # Phase-contrast halo
+        # Phase-contrast halo on cell periphery (Becke line). Real phase
+        # contrast images show pronounced bright rings — bumped from
+        # halo_val=155 to 195 so the contrast against the 128 background
+        # is genuinely visible.
         for i, poly in enumerate(self.render_polygons[: self.n_cells]):
             if len(poly) < 3 or (renderable is not None and not renderable[i]):
                 continue
             stage = self._get_apoptosis_stage(i)
             pts = (poly * s).astype(np.int32).reshape(-1, 1, 2)
-            halo_val = 155 + min(40, 15 * stage)
+            halo_val = 195 + min(30, 10 * stage)
             if stage >= 3:
                 cx, cy = self._s(self.cell_centroids[i][0]), self._s(self.cell_centroids[i][1])
                 cell_r = max(8 * s, self._s(self.nucleus_radii[i] * 2.5))
@@ -555,10 +558,14 @@ class VoronoiSim(SimBase):
                 continue
             ncx, ncy = self._nuc_center(i)
             if 0 <= ncx < self.width and 0 <= ncy < self.height:
-                self._draw_nucleus(img, i, (60, 60, 60), -1)
-                # Brighter inner region
+                # Bright phase-contrast ring around the dense nucleus
+                # (Becke line — characteristic of phase optics).
                 r = max(3 * s, self._s(self.nucleus_radii[i]))
                 ix, iy = self._s(ncx), self._s(ncy)
+                cv2.circle(img, (ix, iy), int(r + 1.5 * s),
+                           (185, 185, 185), max(2, lt), cv2.LINE_AA)
+                self._draw_nucleus(img, i, (60, 60, 60), -1)
+                # Brighter inner region
                 inner_r = max(1, r // 2)
                 cv2.circle(img, (ix, iy), inner_r, (50, 50, 50), -1, cv2.LINE_AA)
 
