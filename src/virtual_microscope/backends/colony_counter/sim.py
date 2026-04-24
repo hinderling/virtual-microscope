@@ -505,6 +505,12 @@ class ColonySim:
         for c in self._colonies:
             self._draw_colony_bf(img, c)
 
+        # Soft optical blur — real plate photography is captured at low NA
+        # with imperfect focus across a curved meniscus. A small gaussian
+        # softens the cv2.circle pixel staircase and turns the bright
+        # halos into realistic refraction glow.
+        img = cv2.GaussianBlur(img, (0, 0), sigmaX=0.7, sigmaY=0.7)
+
         # Light vignetting
         Y, X = np.ogrid[:self.height, :self.width]
         dist = np.sqrt((X - self.cx) ** 2 + (Y - self.cy) ** 2) / self.plate_radius
@@ -563,7 +569,15 @@ class ColonySim:
         cv2.circle(img, (dx, dy), max(1, dr // 3), DISC_COLOR - 10, -1)
 
     def _draw_colony_bf(self, img, colony):
-        """Draw a single colony on the brightfield image."""
+        """Draw a single colony on the brightfield image.
+
+        Real top-down colony optics (reflected light): the convex agar-air
+        interface acts as a small lens. Light hitting the dome refracts
+        toward the center, producing a *bright* refractive halo at the rim
+        with a slightly darker pigment annulus just inside. This is the
+        opposite of the previous "dark shadow ring" which made colonies
+        look like printed dots.
+        """
         x, y = int(colony["x"]), int(colony["y"])
         r = max(1, int(colony["radius"]))
         brightness = colony["brightness"]
@@ -571,15 +585,18 @@ class ColonySim:
 
         if colony["is_blue"]:
             base_val = int(COLONY_BLUE * brightness)
+            # Blue colonies still get a small bright refraction ring
+            halo_val = min(255, int(AGAR_LB + 28))
         else:
             # Ensure minimum contrast above agar background (~200)
             base_val = max(AGAR_LB + 15, int(COLONY_WHITE * brightness))
+            # Bright refractive edge (catchlight) — a few gray levels above agar
+            halo_val = min(255, int(AGAR_LB + 22 + 8 * brightness))
 
-        # Shadow/edge ring: real colonies sit above agar and cast a slight shadow
-        # This makes even small colonies visible against noisy background
-        edge_val = max(0, AGAR_LB - 25)  # darker than agar
-        edge_thick = 1 if r <= 4 else max(1, r // 5)
-        cv2.circle(img, (x, y), r + edge_thick, edge_val, edge_thick)
+        # Refractive halo (replaces the old dark shadow ring): a single
+        # bright outer pixel ring 1-2 px outside the colony edge.
+        halo_thick = 1 if r <= 5 else 2
+        cv2.circle(img, (x, y), r + halo_thick, halo_val, halo_thick)
 
         if morphology == "punctiform":
             # Tiny circular colony
@@ -595,11 +612,22 @@ class ColonySim:
             self._draw_spreading_colony(img, x, y, r, base_val, colony["idx"])
 
     def _draw_dome_colony(self, img, x, y, r, base_val):
-        """Draw a circular colony with dome (brighter center) effect."""
-        # Use cv2 for fast rendering: draw filled circle then add bright center
-        cv2.circle(img, (x, y), r, int(base_val * 0.88), -1)
-        inner_r = max(1, int(r * 0.5))
-        cv2.circle(img, (x, y), inner_r, min(255, int(base_val * 0.98)), -1)
+        """Draw a circular colony with dome (brighter center) effect.
+
+        Real domed colonies show a 3-zone profile under reflected light:
+        a slightly darker pigment annulus inside the rim, a brighter mid
+        zone, and a bright catchlight at the apex (off-center toward the
+        light source). Approximate with three concentric fills.
+        """
+        # Outer body — slightly darker pigment annulus (typical of E. coli
+        # cream colonies viewed from above)
+        cv2.circle(img, (x, y), r, int(base_val * 0.84), -1)
+        # Mid dome
+        mid_r = max(1, int(r * 0.7))
+        cv2.circle(img, (x, y), mid_r, int(base_val * 0.94), -1)
+        # Apex catchlight — small, slightly off-center
+        inner_r = max(1, int(r * 0.35))
+        cv2.circle(img, (x, y), inner_r, min(255, int(base_val * 1.02)), -1)
 
     def _draw_irregular_colony(self, img, x, y, r, base_val, seed):
         """Draw a colony with slightly irregular edges."""
