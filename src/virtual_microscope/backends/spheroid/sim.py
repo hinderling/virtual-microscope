@@ -530,6 +530,13 @@ class SpheroidSim(SimBase):
         even if metabolically alive — fluoresce weakly. We apply per-cell
         exponential penetration attenuation, plus a 3-D OOF haze that
         contributes a soft glow centred on the rim of the equatorial slice.
+
+        v2 amplitude push: the v1 rim_glow shell was only ~5 internal-px wide
+        (1-2 viewport-px) with peak 95; PSF blur + 4× downsample averaging
+        shaved that down to a barely-visible ring. v2 uses a thicker shell
+        with a saturation-strength rim, a wider penumbra, brighter per-cell
+        speckle in the loaded outer shell, and thinner inward shrinkage of
+        the slice silhouette so off-equator Z planes read as visibly smaller.
         """
         img = np.zeros((self._ih, self._iw), dtype=np.float32)
 
@@ -540,7 +547,7 @@ class SpheroidSim(SimBase):
         # of sight at every pixel. For a sphere of radius R with shell
         # thickness L, line-of-sight integral through the shell peaks at
         # the rim of the slice and is small at the centre. We model this
-        # as a thin annular bright ring fading inward.
+        # as a thick annular bright ring fading inward.
         z_from_center = self.focal_plane - self.tissue_z
         slice_r_sq = self.radius ** 2 - z_from_center ** 2
         if slice_r_sq > 0:
@@ -551,18 +558,51 @@ class SpheroidSim(SimBase):
             yy, xx = np.ogrid[:ih, :iw]
             d = np.sqrt((xx - cx_int) ** 2 + (yy - cy_int) ** 2)
             slice_r_int = self._sf(slice_r)
+            # Apply lobed boundary so calcein rim follows the BF outline
+            theta = np.arctan2(yy - cy_int, xx - cx_int)
+            edge_delta = self._sf(self._surface_distortion(theta))
+            local_slice_r = slice_r_int + edge_delta
             # Distance from the rim, inward
-            d_from_rim = slice_r_int - d
+            d_from_rim = local_slice_r - d
             shell_px = max(2.0, self._sf(self._calcein_penetration))
-            # Brighter rim (real widefield calcein at the spheroid rim is
-            # often saturated). Cosine taper toward the edge so the very
-            # outermost pixels dim slightly (membrane edge optics).
+            # Z-fade: rim brightness drops as we move off the equator
+            # (smaller line-of-sight chord through the loaded shell).
+            z_frac = abs(z_from_center) / max(self.radius, 1)
+            z_fade = np.clip(1.0 - z_frac**1.5, 0.15, 1.0)
+            # Bright rim ~saturating (real widefield calcein at the rim
+            # is often clipped to saturation). Wider taper than v1 so the
+            # ring survives PSF + downsample averaging.
             rim_glow = np.where(
-                (d_from_rim >= 0) & (d_from_rim < shell_px * 3.5),
-                95.0 * np.exp(-d_from_rim / shell_px),
+                (d_from_rim >= 0) & (d_from_rim < shell_px * 5.0),
+                (210.0 * z_fade) * np.exp(-d_from_rim / (shell_px * 1.4)),
                 0.0,
             ).astype(np.float32)
             img += rim_glow
+
+            # Outer-shell speckle: real MCTS calcein shows resolvable
+            # bright cell bodies in the bright rim, not a smooth glow.
+            # Cache a per-slice random texture (deterministic per Z) and
+            # mask it to the loaded shell.
+            shell_mask = (d_from_rim >= 0) & (d_from_rim < shell_px * 3.0)
+            if shell_mask.any():
+                # Cache speckle keyed to internal-resolution buffer
+                if not hasattr(self, "_calcein_speckle"):
+                    rng_sp = np.random.default_rng(self._seed + 6363)
+                    speck = rng_sp.normal(0, 1.0, (self.height, self.width))
+                    speck = np.clip(speck, -1.0, 3.0).astype(np.float32)
+                    if self.internal_scale > 1:
+                        speck = cv2.resize(speck, (iw, ih),
+                                           interpolation=cv2.INTER_LINEAR)
+                    # Sharpen-by-noise so speckle reads at viewport scale
+                    speck = cv2.GaussianBlur(speck, (0, 0), sigmaX=1.2)
+                    self._calcein_speckle = speck
+                # Speckle amplitude tied to loaded shell + Z-fade
+                speck_falloff = np.where(
+                    shell_mask,
+                    np.exp(-d_from_rim / (shell_px * 1.6)),
+                    0.0,
+                ).astype(np.float32)
+                img += 70.0 * z_fade * speck_falloff * self._calcein_speckle
 
         opacity, blur = self._visible_cells()
         depth_atten = self._depth_attenuation()
@@ -586,7 +626,7 @@ class SpheroidSim(SimBase):
                 cv2.circle(img, (cx, cy), r, float(val), -1)
 
         # Camera offset + medium autofluorescence baseline
-        img += 4.0
+        img += 6.0
 
         return np.clip(img, 0, 255).astype(np.uint8)
 
@@ -598,6 +638,13 @@ class SpheroidSim(SimBase):
         newly-dying surface cells. PI is membrane-impermeant, so signal
         in viable cells is heavily attenuated; in necrotic cells it
         diffuses much further into the spheroid.
+
+        v2 amplitude push: v1 chord-glow saturated to ~210 internal-px but
+        mostly in the centre of a small core; PSF + downsample dropped
+        viewport peak to ~70. v2 widens the core glow with a softer falloff,
+        tightens the analytic glow on the cisplatin-killed rim ring under
+        drug treatment, and adds a per-Z scattered necrotic-cell speckle so
+        the core has texture instead of being a smooth disc.
         """
         img = np.zeros((self._ih, self._iw), dtype=np.float32)
 
@@ -617,17 +664,68 @@ class SpheroidSim(SimBase):
             d = np.sqrt((xx - cx_int) ** 2 + (yy - cy_int) ** 2)
             nec_r_int = self._sf(nec_slice_r)
             # Brightness scales with chord length through the necrotic
-            # sphere — quadratic falloff toward the rim of the core.
+            # sphere — but normalised so peak is amplified to a saturating
+            # value (~230) rather than scaling by raw radius. Real PI cores
+            # are the brightest object in the field.
             inside_core = d < nec_r_int
             chord = np.where(
                 inside_core,
                 np.sqrt(np.clip(nec_r_int ** 2 - d ** 2, 0, None)),
                 0.0,
             )
-            # Scale chord -> intensity. Peak at core centre (chord = 2*nec_r)
-            # should saturate the rendering; brightness ∝ chord length.
-            scale = 110.0 / max(self._sf(self._necrotic_r), 1)
-            img += (chord * scale).astype(np.float32)
+            # Normalise chord to its peak (2 * nec_r_int) and amplify to
+            # near-saturation. A 0.6 power keeps the centre saturating but
+            # the rim of the core still bright (real PI cores are not
+            # sharply Gaussian — they have a broad glowing plateau).
+            chord_norm = chord / max(2 * nec_r_int, 1)
+            img += (235.0 * np.clip(chord_norm, 0, 1) ** 0.55).astype(np.float32)
+
+            # Necrotic-core speckle: real PI signal in the core is
+            # punctate (individual condensed nuclei) rather than smooth.
+            if not hasattr(self, "_pi_core_speckle"):
+                rng_sp = np.random.default_rng(self._seed + 4242)
+                sp = rng_sp.normal(0, 1.0, (self.height, self.width))
+                sp = np.clip(sp, -1.0, 3.5).astype(np.float32)
+                if self.internal_scale > 1:
+                    sp = cv2.resize(sp, (iw, ih),
+                                    interpolation=cv2.INTER_LINEAR)
+                sp = cv2.GaussianBlur(sp, (0, 0), sigmaX=1.0)
+                self._pi_core_speckle = sp
+            speck_mask = chord_norm.astype(np.float32)
+            img += 45.0 * speck_mask * self._pi_core_speckle
+
+        # ── Drug-killed rim ring ──
+        # When chemotherapy killed cells in the outer rim, those cells
+        # are now PI+ but lie in a thin shell, not the core. Real
+        # cisplatin-treated MCTS show a distinct rim-ring of PI+ nuclei.
+        # We render this as a second analytic shell glow scaled by the
+        # number of newly-killed cells.
+        if (self._drug_active or self._drug_washing_out) and self._drug_killed > 0:
+            slice_r_sq = self.radius ** 2 - z_from_center ** 2
+            if slice_r_sq > 0:
+                slice_r = np.sqrt(slice_r_sq)
+                ih, iw = self._ih, self._iw
+                cx_int = self._sf(self._cx)
+                cy_int = self._sf(self._cy)
+                yy, xx = np.ogrid[:ih, :iw]
+                d = np.sqrt((xx - cx_int) ** 2 + (yy - cy_int) ** 2)
+                slice_r_int = self._sf(slice_r)
+                d_from_rim = slice_r_int - d
+                # Penetration depth controls ring thickness
+                profile = self._drug_profiles.get(self._drug_name, {})
+                pen_um = profile.get("penetration_depth", 80.0)
+                # Convert µm → world-px (10x: ~5 µm/px). Cap at half-radius.
+                ring_thick_px = min(self.radius * 0.6, pen_um / 5.0)
+                ring_thick = max(2.0, self._sf(ring_thick_px))
+                # Brightness saturates with kill count
+                kill_frac = min(1.0, self._drug_killed / 200.0)
+                ring_amp = 130.0 * kill_frac * self._drug_effect
+                ring_glow = np.where(
+                    (d_from_rim >= 0) & (d_from_rim < ring_thick * 2.0),
+                    ring_amp * np.exp(-d_from_rim / ring_thick),
+                    0.0,
+                ).astype(np.float32)
+                img += ring_glow
 
         opacity, blur = self._visible_cells()
         depth_atten = self._depth_attenuation()
@@ -651,7 +749,7 @@ class SpheroidSim(SimBase):
                 cv2.circle(img, (cx, cy), r, float(val), -1)
 
         # Camera offset baseline (PI has very low autofluorescence)
-        img += 3.0
+        img += 4.0
 
         return np.clip(img, 0, 255).astype(np.uint8)
 
