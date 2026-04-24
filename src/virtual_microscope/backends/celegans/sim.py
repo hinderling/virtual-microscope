@@ -59,6 +59,10 @@ class CelegansSim(SimBase):
         )
 
         self._noise_rng = np.random.default_rng(seed + 9999)
+        self._seed = seed
+        # Per-cell RNG for seam cells & per-anatomical heterogeneity.
+        # Precompute so frames are temporally stable.
+        self._seam_rng = np.random.default_rng(seed=int(seed) + 7777)
 
         # Worm body parameters
         self.worm_length = worm_length
@@ -98,6 +102,25 @@ class CelegansSim(SimBase):
 
         # Precompute width profile (tapered at ends)
         self._width_profile = self._compute_width_profile()
+
+        # Precompute seam-cell layout: segment index, lateral nudge, radius,
+        # brightness — all stable across frames so cells don't shimmer.
+        seam_indices = []
+        seam_sizes = []
+        seam_intensities = []
+        seam_jitter = []
+        i = 4
+        n_seg = self.n_segments
+        while i < n_seg - 3:
+            seam_indices.append(i)
+            seam_sizes.append(int(self._seam_rng.integers(2, 5)))
+            seam_intensities.append(int(self._seam_rng.uniform(150, 220)))
+            seam_jitter.append(float(self._seam_rng.uniform(-1.0, 1.0)))
+            i += int(self._seam_rng.integers(5, 9))
+        self._seam_indices = np.asarray(seam_indices, dtype=np.int32)
+        self._seam_sizes = np.asarray(seam_sizes, dtype=np.int32)
+        self._seam_intensities = np.asarray(seam_intensities, dtype=np.int32)
+        self._seam_jitter = np.asarray(seam_jitter, dtype=np.float32)
 
         # Compute initial body
         self._body_points = self._compute_body()
@@ -331,11 +354,43 @@ class CelegansSim(SimBase):
         self.wave_frequency = self._base_wave_frequency * max(0.0, freq_mult)
 
     def _generate_background(self) -> np.ndarray:
-        """Generate agar-like background texture for brightfield."""
-        bg = np.full((self.height, self.width), 200, dtype=np.uint8)
-        # Add subtle texture
-        noise = self._noise_rng.normal(0, 3, (self.height, self.width))
-        bg = np.clip(bg.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+        """Generate agar-like background texture for brightfield.
+
+        Real DIC of a worm on an NGM plate is not a flat grey field — the
+        OP50 bacterial lawn shows patchy low-frequency mottling and there
+        are scattered debris particles + faint scratches. We synthesize:
+          - low-frequency Perlin-like patches (bacteria lawn variation)
+          - high-frequency grain (agar texture)
+          - a sparse population of small dark debris specks
+          - radial vignetting
+        """
+        # Low-frequency patchiness: blur a coarse noise field
+        coarse = self._noise_rng.normal(0, 1, (self.height // 32 + 1,
+                                                self.width // 32 + 1))
+        coarse = cv2.resize(coarse.astype(np.float32),
+                            (self.width, self.height),
+                            interpolation=cv2.INTER_CUBIC)
+        coarse = cv2.GaussianBlur(coarse, (0, 0), 24.0)
+        # Normalise to ±1 then scale: ~6 counts amplitude (bacteria lawn)
+        if coarse.std() > 1e-6:
+            coarse = coarse / coarse.std()
+
+        bg = np.full((self.height, self.width), 200, dtype=np.float32)
+        bg += coarse * 6.0
+        # Fine grain noise
+        bg += self._noise_rng.normal(0, 2.5, (self.height, self.width))
+
+        # Sparse debris specks (small dark dots)
+        n_debris = max(20, (self.height * self.width) // 80000)
+        for _ in range(n_debris):
+            dx = self._noise_rng.integers(0, self.width)
+            dy = self._noise_rng.integers(0, self.height)
+            dr = self._noise_rng.integers(1, 4)
+            shade = self._noise_rng.uniform(140, 175)
+            cv2.circle(bg, (int(dx), int(dy)), int(dr), float(shade),
+                       -1, cv2.LINE_AA)
+
+        bg = np.clip(bg, 0, 255).astype(np.uint8)
         # Slight radial vignetting
         cy, cx = self.height / 2, self.width / 2
         Y, X = np.ogrid[:self.height, :self.width]
@@ -430,71 +485,158 @@ class CelegansSim(SimBase):
 
     def _draw_internal_structures_bf(self, img: np.ndarray,
                                       body: np.ndarray):
-        """Draw pharynx, gut, gonad, and other internal structures in BF.
+        """Draw pharynx, gut, gonad, and other internal structures in DIC.
 
-        These are the main visible features in a transparent worm:
-        - Pharynx (head, ~15%): cylindrical with terminal bulb (grinder)
-        - Intestine (20-75%): dark granular, birefringent gut granules
-        - Gonad (35-65%): faint, extends along one side
+        Anatomy mapped to body fraction (head-to-tail):
+        - Procorpus       0–4%   (anterior cylinder, opaque muscular)
+        - Metacorpus       4–7%   (anterior bulb, swelling, with valve)
+        - Isthmus          7–11%  (thin connector with lumen)
+        - Terminal bulb   11–16%  (largest, with grinder)
+        - Intestine       18–78%  (dark granular, ~9 cells visible end-on,
+                                   transverse cell-cell junctions)
+        - Gonad           35–65%  (faint reflexed tube along one side)
         """
         n = len(body)
         rng = self._noise_rng
 
-        # ── Pharynx with terminal bulb ──
-        pharynx_end = max(2, int(n * 0.15))
-        # Pharynx cylinder: muscular, more opaque than body
-        for i in range(1, pharynx_end):
+        # Compute pharyngeal landmarks
+        i_proc_start = max(1, int(n * 0.005))
+        i_proc_end   = max(i_proc_start + 1, int(n * 0.04))
+        i_meta_end   = max(i_proc_end + 1,   int(n * 0.075))
+        i_isth_end   = max(i_meta_end + 1,   int(n * 0.115))
+        i_tb_end     = max(i_isth_end + 2,   int(n * 0.16))
+        ww = self.worm_width
+
+        # ── Procorpus: slender muscular cylinder (mid-grey) ──
+        for i in range(i_proc_start, i_proc_end):
             pt = body[i]
-            x, y = int(pt[0]), int(pt[1])
-            r = int(self._width_profile[i] * 0.35)
-            cv2.circle(img, (x, y), r, (125, 120, 110), -1, cv2.LINE_AA)
+            r = max(2, int(self._width_profile[i] * 0.35))
+            cv2.circle(img, (int(pt[0]), int(pt[1])), r,
+                       (130, 125, 115), -1, cv2.LINE_AA)
 
-        # Terminal bulb (grinder) — the most prominent head structure
-        bulb_idx = max(1, pharynx_end - 2)
-        bpt = body[bulb_idx]
-        bx, by = int(bpt[0]), int(bpt[1])
-        bulb_r = int(self.worm_width * 0.45)
-        # Bulb body (dark muscular ring)
-        cv2.circle(img, (bx, by), bulb_r, (100, 95, 85), -1, cv2.LINE_AA)
-        # Grinder plate (very dark crescent inside bulb)
-        cv2.circle(img, (bx, by), int(bulb_r * 0.45), (70, 65, 55), -1,
-                   cv2.LINE_AA)
-        # Bright lumen through center
-        cv2.circle(img, (bx, by), int(bulb_r * 0.15), (160, 155, 145), -1)
+        # ── Metacorpus: small anterior swelling ──
+        meta_n = max(1, i_meta_end - i_proc_end)
+        for j, i in enumerate(range(i_proc_end, i_meta_end)):
+            pt = body[i]
+            t = (j + 0.5) / meta_n
+            bulge = np.sin(np.pi * t)
+            r = max(2, int(ww * (0.32 + 0.18 * bulge)))
+            cv2.circle(img, (int(pt[0]), int(pt[1])), r,
+                       (120, 115, 105), -1, cv2.LINE_AA)
+        # Tiny dark valve in middle of metacorpus
+        m_mid = (i_proc_end + i_meta_end) // 2
+        if 0 <= m_mid < n:
+            mp = body[m_mid]
+            cv2.circle(img, (int(mp[0]), int(mp[1])), max(1, int(ww * 0.07)),
+                       (80, 75, 65), -1, cv2.LINE_AA)
 
-        # ── Intestine: dark granular (most visible internal feature) ──
-        gut_start = int(n * 0.2)
-        gut_end = int(n * 0.75)
-        # Gut lumen: continuous dark band down the center
-        gut_pts = body[gut_start:gut_end:1].astype(np.int32)
-        gut_w = int(self.worm_width * 0.35)
+        # ── Isthmus: thin connector with central bright lumen line ──
+        for i in range(i_meta_end, i_isth_end):
+            pt = body[i]
+            r = max(1, int(self._width_profile[i] * 0.18))
+            cv2.circle(img, (int(pt[0]), int(pt[1])), r,
+                       (135, 130, 120), -1, cv2.LINE_AA)
+        # Lumen as thin bright line through pharynx (procorpus → terminal bulb)
+        lumen_pts = body[i_proc_start:i_isth_end].astype(np.int32)
+        if len(lumen_pts) > 1:
+            cv2.polylines(img, [lumen_pts], isClosed=False,
+                          color=(170, 165, 155), thickness=1,
+                          lineType=cv2.LINE_AA)
+
+        # ── Terminal bulb: largest, with grinder ──
+        tb_mid = (i_isth_end + i_tb_end) // 2
+        bp = body[tb_mid]
+        bx, by = int(bp[0]), int(bp[1])
+        bulb_r = max(3, int(ww * 0.50))
+        # Pear-shaped: a few stacked circles for body
+        for j, i in enumerate(range(i_isth_end, i_tb_end)):
+            pt = body[i]
+            t = (j + 0.5) / max(1, i_tb_end - i_isth_end)
+            bulge = np.sin(np.pi * t) ** 0.7
+            r = max(3, int(ww * (0.35 + 0.30 * bulge)))
+            cv2.circle(img, (int(pt[0]), int(pt[1])), r,
+                       (105, 100, 90), -1, cv2.LINE_AA)
+        # Grinder plates: 3 short dark teeth-like reflections inside bulb
+        # Get the local frame
+        if 1 <= tb_mid < n - 1:
+            tang = body[tb_mid + 1] - body[tb_mid - 1]
+            tlen = np.linalg.norm(tang)
+            if tlen > 1e-6:
+                tang = tang / tlen
+                norm = np.array([-tang[1], tang[0]])
+                grinder_r = int(bulb_r * 0.55)
+                # Three short dark dashes at angles (teeth)
+                for ang in (-0.6, 0.0, 0.6):
+                    dx = np.cos(ang) * tang + np.sin(ang) * norm
+                    p1 = bp + dx * (grinder_r * 0.5)
+                    p2 = bp + dx * (grinder_r * 0.95)
+                    cv2.line(img, (int(p1[0]), int(p1[1])),
+                             (int(p2[0]), int(p2[1])),
+                             (60, 55, 45), 2, cv2.LINE_AA)
+                # Bright lumen reflection in centre
+                cv2.circle(img, (bx, by), max(1, int(bulb_r * 0.13)),
+                           (175, 170, 160), -1, cv2.LINE_AA)
+
+        # ── Intestine: dark granular with transverse cell-cell junctions ──
+        gut_start = int(n * 0.18)
+        gut_end = int(n * 0.78)
+        gut_pts = body[gut_start:gut_end].astype(np.int32)
+        gut_w = int(ww * 0.40)
         if len(gut_pts) > 1:
             cv2.polylines(img, [gut_pts], isClosed=False,
-                          color=(110, 105, 95), thickness=gut_w,
+                          color=(115, 110, 100), thickness=gut_w,
                           lineType=cv2.LINE_AA)
-        # Gut granules: birefringent dark spots (prominent under phase contrast)
-        for i in range(gut_start, gut_end):
-            pt = body[i]
-            x, y = int(pt[0]), int(pt[1])
-            n_granules = rng.integers(2, 5)
-            for _ in range(n_granules):
-                gx = x + rng.integers(-int(self._width_profile[i] * 0.25),
-                                       int(self._width_profile[i] * 0.25) + 1)
-                gy = y + rng.integers(-3, 4)
-                gr = rng.integers(1, 3)
-                shade = int(80 + rng.integers(-15, 10))
-                cv2.circle(img, (gx, gy), gr, (shade, shade - 5, shade - 15),
+
+        # Transverse cell-cell junctions: ~9 intestinal cells along the gut
+        n_int_cells = 9
+        cell_indices = np.linspace(gut_start, gut_end, n_int_cells + 1)
+        for ci in cell_indices[1:-1]:
+            ii = int(ci)
+            if 1 <= ii < n - 1:
+                tang = body[ii + 1] - body[ii - 1]
+                tlen = np.linalg.norm(tang)
+                if tlen > 1e-6:
+                    tang = tang / tlen
+                    norm = np.array([-tang[1], tang[0]])
+                    half = self._width_profile[ii] * 0.32
+                    p1 = body[ii] + norm * half
+                    p2 = body[ii] - norm * half
+                    cv2.line(img, (int(p1[0]), int(p1[1])),
+                             (int(p2[0]), int(p2[1])),
+                             (95, 90, 80), 1, cv2.LINE_AA)
+                    # Pair of intestinal nuclei (ovals) flanking the junction
+                    nuc_off = norm * (self._width_profile[ii] * 0.16)
+                    np_pos = body[ii] + nuc_off
+                    cv2.circle(img, (int(np_pos[0]), int(np_pos[1])),
+                               max(2, int(ww * 0.08)),
+                               (155, 150, 140), -1, cv2.LINE_AA)
+
+        # Gut granules — clustered (lipofuscin clumps), not uniformly scattered
+        n_clumps = max(8, (gut_end - gut_start) // 6)
+        for _ in range(n_clumps):
+            base_i = int(rng.integers(gut_start, gut_end))
+            pt = body[base_i]
+            cw = self._width_profile[base_i]
+            cluster_size = int(rng.integers(3, 8))
+            for _ in range(cluster_size):
+                gx = int(pt[0] + rng.integers(-int(cw * 0.30),
+                                              int(cw * 0.30) + 1))
+                gy = int(pt[1] + rng.integers(-4, 5))
+                gr = int(rng.integers(1, 3))
+                shade = int(rng.uniform(70, 95))
+                cv2.circle(img, (gx, gy), gr,
+                           (shade, shade - 5, shade - 15),
                            -1, cv2.LINE_AA)
 
-        # ── Gonad: faint curved structure along one side ──
+        # ── Gonad: faint reflexed tube along one side ──
         gonad_start = int(n * 0.35)
-        gonad_end = int(n * 0.60)
+        gonad_end = int(n * 0.62)
         gonad_pts = []
         for i in range(gonad_start, gonad_end, 2):
             pt = body[i]
-            w = self._width_profile[i] * 0.3
-            if i < n - 1:
-                tang = body[min(i + 1, n - 1)] - body[max(i - 1, 0)]
+            w = self._width_profile[i] * 0.30
+            if 1 <= i < n - 1:
+                tang = body[i + 1] - body[i - 1]
                 tang_len = np.linalg.norm(tang)
                 if tang_len > 1e-6:
                     norm = np.array([-tang[1], tang[0]]) / tang_len
@@ -503,11 +645,27 @@ class CelegansSim(SimBase):
         if len(gonad_pts) > 2:
             gp_arr = np.array(gonad_pts, dtype=np.int32)
             cv2.polylines(img, [gp_arr], isClosed=False,
-                          color=(155, 150, 140), thickness=3,
+                          color=(150, 145, 135), thickness=2,
                           lineType=cv2.LINE_AA)
+            # Eggs/oocytes inside gonad — small bright ellipses
+            n_eggs = len(gonad_pts) // 5
+            for k in range(n_eggs):
+                ep = gonad_pts[min((k + 1) * 5, len(gonad_pts) - 1)]
+                ew = max(2, int(ww * 0.18))
+                cv2.circle(img, (int(ep[0]), int(ep[1])), ew,
+                           (170, 165, 155), -1, cv2.LINE_AA)
 
     def _render_nuc_full(self) -> np.ndarray:
-        """Render GFP-pharynx (nucleus channel): bright pharynx region."""
+        """Render GFP-pharynx (nucleus channel) with proper bipartite anatomy.
+
+        Real myo-2::GFP labels pharyngeal muscle, which is shaped like:
+          - procorpus (slender anterior, ~0-4% body length, dim)
+          - metacorpus = anterior bulb (~4-7%, swelling, brighter)
+          - isthmus (~7-11%, very thin connector, dim)
+          - terminal bulb (~11-15%, large posterior bulb with grinder; brightest)
+        The grinder cavity inside the terminal bulb is unlabelled (lumen),
+        so it shows as a small dark spot in the middle of the bright bulb.
+        """
         img = np.zeros((self.height, self.width, 3), dtype=np.uint8)
 
         body = self._body_points
@@ -515,24 +673,73 @@ class CelegansSim(SimBase):
         if n < 2:
             return img
 
-        # Pharynx: bright GFP signal in head region
-        pharynx_end = max(2, int(n * 0.15))
-        for i in range(1, pharynx_end):
-            pt = body[i]
-            x, y = int(pt[0]), int(pt[1])
-            # Intensity decreases from head
-            val = int(255 * (1.0 - 0.4 * i / pharynx_end))
-            r = int(self._width_profile[i] * 0.4)
-            cv2.circle(img, (x, y), r, (val, val, val), -1, cv2.LINE_AA)
+        seg = max(1, n)
+        i_proc_start = max(1, int(seg * 0.005))
+        i_proc_end   = int(seg * 0.04)
+        i_meta_end   = int(seg * 0.075)
+        i_isth_end   = int(seg * 0.115)
+        i_tb_end     = int(seg * 0.155)
+        i_tb_end = max(i_tb_end, i_isth_end + 2)
 
-        # Gonad: dimmer signal in body center
-        gonad_start = int(n * 0.35)
-        gonad_end = int(n * 0.55)
-        for i in range(gonad_start, gonad_end, 2):
+        ww = self.worm_width
+
+        # Procorpus — slender, dim
+        for i in range(i_proc_start, i_proc_end):
             pt = body[i]
-            x, y = int(pt[0]), int(pt[1])
-            r = int(self._width_profile[i] * 0.2)
-            cv2.circle(img, (x, y), r, (100, 100, 100), -1, cv2.LINE_AA)
+            r = max(2, int(ww * 0.20))
+            val = 110
+            cv2.circle(img, (int(pt[0]), int(pt[1])), r,
+                       (val, val, val), -1, cv2.LINE_AA)
+
+        # Metacorpus (anterior bulb) — wider swelling, brighter
+        meta_n = max(1, i_meta_end - i_proc_end)
+        for j, i in enumerate(range(i_proc_end, i_meta_end)):
+            pt = body[i]
+            # Bell-shaped: wider in middle of metacorpus
+            t = (j + 0.5) / meta_n
+            bulge = np.sin(np.pi * t)
+            r = max(2, int(ww * (0.22 + 0.18 * bulge)))
+            val = int(170 + 50 * bulge)
+            cv2.circle(img, (int(pt[0]), int(pt[1])), r,
+                       (val, val, val), -1, cv2.LINE_AA)
+
+        # Isthmus — thin connector, dim
+        for i in range(i_meta_end, i_isth_end):
+            pt = body[i]
+            r = max(1, int(ww * 0.12))
+            val = 95
+            cv2.circle(img, (int(pt[0]), int(pt[1])), r,
+                       (val, val, val), -1, cv2.LINE_AA)
+
+        # Terminal bulb — largest, brightest. Has unlabelled grinder lumen.
+        tb_n = max(1, i_tb_end - i_isth_end)
+        # First pass: fill bright muscle
+        for j, i in enumerate(range(i_isth_end, i_tb_end)):
+            pt = body[i]
+            t = (j + 0.5) / tb_n
+            # Pear-shaped: widest just past start
+            bulge = np.sin(np.pi * t) ** 0.7
+            r = max(3, int(ww * (0.30 + 0.30 * bulge)))
+            val = int(210 + 40 * bulge)
+            cv2.circle(img, (int(pt[0]), int(pt[1])), r,
+                       (min(255, val), min(255, val), min(255, val)),
+                       -1, cv2.LINE_AA)
+
+        # Grinder lumen: small dark spot in center of terminal bulb (unlabelled).
+        grinder_idx = i_isth_end + tb_n // 2
+        if 0 <= grinder_idx < n:
+            gp = body[grinder_idx]
+            grinder_r = max(1, int(ww * 0.10))
+            cv2.circle(img, (int(gp[0]), int(gp[1])), grinder_r,
+                       (40, 40, 40), -1, cv2.LINE_AA)
+
+        # Faint pharyngeal nerve ring / posterior bulb edge: dim halo
+        # at the back of the terminal bulb (gives it dimensionality).
+        if i_tb_end < n:
+            pt = body[min(i_tb_end, n - 1)]
+            r = max(2, int(ww * 0.25))
+            cv2.circle(img, (int(pt[0]), int(pt[1])), r,
+                       (60, 60, 60), -1, cv2.LINE_AA)
 
         # Apply Gaussian blur for fluorescence spread
         img = cv2.GaussianBlur(img, (5, 5), 1.5)
@@ -540,7 +747,17 @@ class CelegansSim(SimBase):
         return img
 
     def _render_mem_full(self) -> np.ndarray:
-        """Render mCherry-body wall (membrane channel): outline of worm."""
+        """Render mCherry-body wall: dorsal/ventral muscle quadrants.
+
+        Real myo-3::mCherry labels the four longitudinal body-wall muscle
+        quadrants (two dorsal, two ventral), running the length of the
+        animal. From above (lateral view) you see two thick bright bands
+        either side of a darker midline (gut), with periodic obliquely-
+        striated sarcomeres giving low-frequency banding. The body
+        outline itself isn't a sharp wireframe — that artefact in v0
+        (a 3-px polylines stroke) reads as a contour overlay rather
+        than muscle-quadrant fluorescence.
+        """
         img = np.zeros((self.height, self.width, 3), dtype=np.uint8)
 
         body = self._body_points
@@ -548,9 +765,10 @@ class CelegansSim(SimBase):
         if n < 2:
             return img
 
-        # Compute body outline
+        # Compute outline + per-segment normals (re-used for muscle bands)
         left_pts = []
         right_pts = []
+        normals = []
         for i in range(n):
             if i == 0:
                 tangent = body[1] - body[0]
@@ -564,27 +782,81 @@ class CelegansSim(SimBase):
             else:
                 tangent = tangent / length
             normal = np.array([-tangent[1], tangent[0]])
+            normals.append(normal)
             w = self._width_profile[i] / 2.0
             left_pts.append(body[i] + normal * w)
             right_pts.append(body[i] - normal * w)
 
         outline = np.array(left_pts + right_pts[::-1], dtype=np.int32)
 
-        # Draw body wall fluorescence (mCherry on body wall muscles)
-        # Bright outline, dim interior
-        cv2.polylines(img, [outline], isClosed=True, color=(200, 200, 200),
-                       thickness=3, lineType=cv2.LINE_AA)
+        # Dim cytoplasmic fill (background fluorescence)
+        cv2.fillPoly(img, [outline], (35, 35, 35))
 
-        # Dim fill for body wall muscle fluorescence
-        overlay = img.copy()
-        cv2.fillPoly(overlay, [outline], (60, 60, 60))
-        cv2.addWeighted(overlay, 0.5, img, 0.5, 0, img)
+        # Two muscle quadrants: bright bands offset from the midline
+        # (sub-lateral), tapered with width profile.  Periodic intensity
+        # modulation simulates sarcomeric registration.
+        rng = self._noise_rng
+        # Sample sarcomere phase per-cell with proper RNG (no hash(int))
+        sarc_period_segs = 3.0  # bands every ~3 segments → low freq
 
-        # Seam cells: brighter spots along body midline
-        for i in range(5, n - 3, 6):
+        for side in (+1, -1):
+            band_left = []
+            band_right = []
+            band_intensities = []
+            for i in range(n):
+                w = self._width_profile[i] / 2.0
+                # Place band at ~55% of half-width from centerline
+                offset_outer = w * 0.85
+                offset_inner = w * 0.30
+                # Skip very narrow tip regions — no muscle there
+                if w < 2.0:
+                    continue
+                p_outer = body[i] + normals[i] * (side * offset_outer)
+                p_inner = body[i] + normals[i] * (side * offset_inner)
+                band_left.append(p_outer)
+                band_right.append(p_inner)
+                # Sarcomeric brightness modulation
+                phase = 2 * np.pi * i / sarc_period_segs
+                band_intensities.append(0.65 + 0.35 * np.sin(phase))
+
+            if len(band_left) < 3:
+                continue
+            # Fill the band as a single polygon (base muscle fluorescence)
+            band_poly = np.array(band_left + band_right[::-1], dtype=np.int32)
+            cv2.fillPoly(img, [band_poly], (110, 110, 110))
+
+            # Striations: short transverse strokes across the band, with
+            # per-segment intensity from band_intensities
+            for k in range(len(band_left)):
+                bi = int(160 + 70 * band_intensities[k])
+                bi = max(40, min(230, bi))
+                p1 = tuple(band_left[k].astype(np.int32))
+                p2 = tuple(band_right[k].astype(np.int32))
+                # Only draw every other segment to avoid solid look
+                if k % 2 == 0:
+                    cv2.line(img, p1, p2, (bi, bi, bi), 1, cv2.LINE_AA)
+
+        # Seam cells: bright spots along the lateral edge. Layout is
+        # precomputed at __init__ to keep the cells stable frame-to-frame.
+        for k, i in enumerate(self._seam_indices):
+            if i >= n:
+                break
             pt = body[i]
-            x, y = int(pt[0]), int(pt[1])
-            cv2.circle(img, (x, y), 3, (180, 180, 180), -1, cv2.LINE_AA)
+            sr = int(self._seam_sizes[k])
+            sval = int(self._seam_intensities[k])
+            nudge = normals[i] * float(self._seam_jitter[k]) * 1.5
+            sx = int(pt[0] + nudge[0])
+            sy = int(pt[1] + nudge[1])
+            cv2.circle(img, (sx, sy), sr, (sval, sval, sval),
+                       -1, cv2.LINE_AA)
+
+        # Faint dark gut shadow down the midline (unlabelled intestine)
+        gut_pts = body[int(n * 0.18):int(n * 0.78)].astype(np.int32)
+        if len(gut_pts) > 1:
+            gut_w = max(2, int(self.worm_width * 0.22))
+            cv2.polylines(img, [gut_pts], isClosed=False,
+                          color=(15, 15, 15), thickness=gut_w,
+                          lineType=cv2.LINE_AA)
 
         # Apply blur for fluorescence PSF
         img = cv2.GaussianBlur(img, (3, 3), 1.0)
