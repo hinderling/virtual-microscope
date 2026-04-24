@@ -177,6 +177,25 @@ class PlateReaderSim:
         self._outliers = []
         self._add_outliers()
 
+        # v3: Well-to-well cross-talk for luminescence (Promega 2019, BMG /
+        # Berthold guides). Bright wells bleed photons into neighbours
+        # through the plate plastic. Negligible for absorbance/fluorescence
+        # — the well is excited by a directional LED and emission decays
+        # within ns; only luminescence has long-lived omnidirectional photon
+        # emission that travels through the well wall.
+        if self._readout == "luminescence":
+            self._plate = self._apply_crosstalk(self._plate)
+
+        # v3: Detector saturation / PMT non-linearity. Real PMTs flatten
+        # near the top of the dynamic range — saturating wells clip to a
+        # ceiling with a tiny amount of jitter from electronics. We push
+        # the brightest wells past the ceiling on purpose by inflating the
+        # max so a few saturating flat-tops show up in the heatmap (the
+        # canonical "your positive controls maxed out" complaint). Applied
+        # in the float domain before _encode_plate so OD-encoded absorbance
+        # also clips at a realistic ceiling, not just at uint16 max.
+        self._plate = self._apply_detector_saturation(self._plate)
+
         # Pre-compute encoded plates
         self._plate_primary = self._encode_plate(self._plate)
         self._plate_reference = self._make_reference_plate()
@@ -334,6 +353,80 @@ class PlateReaderSim:
                 self._plate[row, col] *= direction
                 self._outliers.append((row, col))
 
+    def _apply_crosstalk(self, plate: np.ndarray) -> np.ndarray:
+        """v3: Well-to-well cross-talk for luminescence assays.
+
+        Promega application note (2019), Berthold "Minimizing Crosstalk",
+        BMG LABTECH "What is cross-talk?": white microplates leak 1-5% of
+        each well's signal into each rook-adjacent neighbour, plus ~0.5-1%
+        diagonally, through plate plastic. Black plates lower this by ~10x
+        but our default is the standard white luminescence plate.
+
+        Implemented as a small convolution against a 3x3 cross-talk kernel.
+        Center weight = 1.0 (well keeps own signal). 4 neighbours each get
+        ~3% of their neighbour's signal added (so the well is the SUM of
+        its own signal + 4*3% from neighbours + 4*0.7% from diagonals
+        ≈ original signal + 14% leak). Clamped at boundaries.
+        """
+        # rook + diagonal kernel (kept loose; clamped if user changed defaults)
+        rng = np.random.default_rng(self._seed + 400)
+        rook = float(rng.uniform(0.025, 0.04))
+        diag = float(rng.uniform(0.005, 0.012))
+        kernel = np.array([
+            [diag, rook, diag],
+            [rook, 1.0, rook],
+            [diag, rook, diag],
+        ], dtype=np.float64)
+        out = np.zeros_like(plate)
+        H, W = plate.shape
+        for r in range(H):
+            for c in range(W):
+                acc = 0.0
+                for dr in (-1, 0, 1):
+                    for dc in (-1, 0, 1):
+                        rr, cc = r + dr, c + dc
+                        if 0 <= rr < H and 0 <= cc < W:
+                            acc += kernel[dr + 1, dc + 1] * plate[rr, cc]
+                out[r, c] = acc
+        return out
+
+    def _apply_detector_saturation(self, plate: np.ndarray) -> np.ndarray:
+        """v3: PMT / photodiode saturation near the top of the dynamic range.
+
+        Real plate readers (BMG "Enhanced Dynamic Range" page; Promega
+        GloMax docs) show flat-top clipping when bright wells exceed the
+        detector linear range — analyst response is "lower the gain and
+        re-read." We model this with a soft-knee ceiling at ~92-95% of
+        the assay max, with small per-well electronics jitter so saturated
+        wells aren't all mathematically identical (they cluster within a
+        narrow band ~0.5% wide, which is what the histogram of a saturated
+        plate actually looks like).
+        """
+        rng = np.random.default_rng(self._seed + 500)
+        if self._readout == "luminescence":
+            # raw RLU domain, ceiling near uint16 top
+            ceiling = 62000.0
+            knee = 0.85 * ceiling
+        else:
+            # OD domain; max_val ~1.8-2.5; reader linear up to ~OD 3 then
+            # saturates. We saturate ABOVE the assay max (for outliers /
+            # cross-talk-amplified wells) so normal wells are unaffected.
+            ceiling = max(self._max_val * 1.25, 3.0)
+            knee = 0.85 * ceiling
+
+        out = plate.copy()
+        # Soft-knee compression: values above knee get compressed
+        # asymptotically toward ceiling. Adds ~0.5% jitter at saturation.
+        mask = out > knee
+        if mask.any():
+            excess = out[mask] - knee
+            head = ceiling - knee
+            # 1 - exp(-x/head) saturates smoothly to head
+            compressed = head * (1.0 - np.exp(-excess / head))
+            jitter = 1.0 + rng.normal(0.0, 0.005, mask.sum())
+            out[mask] = (knee + compressed) * jitter
+        return out
+
     def _encode_plate(self, plate: np.ndarray) -> np.ndarray:
         """Encode float plate values to uint16.
 
@@ -375,6 +468,16 @@ class PlateReaderSim:
         else:
             evap_boost = 1.0 + (1.0 - self._edge_factor) * 0.5
         ref_od = base_od * evap_boost * self._reader_gradient
+        # v3: spectral leak from primary chromogen. Real chromogens absorb
+        # weakly at the reference wavelength too — e.g. yellow MTT formazan
+        # has ~5-10% of its peak absorbance at 690 nm. So reference OD
+        # rises with TRUE primary signal in dose-response columns. Without
+        # this the reference channel of a real ELISA / MTT plate would be
+        # flat noise; instead it shows a faint shadow of the primary
+        # pattern. The path-length correction step (primary − k*reference)
+        # works because k is small and roughly known per chromogen.
+        leak = float(rng.uniform(0.05, 0.10))
+        ref_od = ref_od + leak * self._plate
         # Per-well reader noise (small)
         ref_od *= 1.0 + rng.normal(0.0, 0.04, (N_ROWS, N_COLS))
         ref_od = np.clip(ref_od, 0.01, None)
