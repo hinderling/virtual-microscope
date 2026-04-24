@@ -168,6 +168,19 @@ class ZebrafishSim(SimBase):
         fine = cv2.GaussianBlur(fine, (0, 0), sigmaX=1.0)
         self._yolk_tex = coarse * 0.6 + fine * 0.4
 
+        # Pre-generate body-interior muscle-striation texture: anisotropic
+        # noise blurred more along x than y so it reads as fibre direction.
+        # Real zebrafish trunk under BF shows myomere fibres running
+        # antero-posteriorly within each somite.
+        rng_b = np.random.default_rng(self._seed + 2222)
+        body_noise = rng_b.normal(0, 1,
+                                  (self.height, self.width)).astype(np.float32)
+        # Anisotropic blur: sigma_x larger than sigma_y -> horizontal streaks
+        body_tex_x = cv2.GaussianBlur(body_noise, (0, 0),
+                                       sigmaX=4.0, sigmaY=0.8)
+        body_tex_fine = cv2.GaussianBlur(body_noise, (0, 0), sigmaX=1.2)
+        self._body_tex = body_tex_x * 0.7 + body_tex_fine * 0.3
+
         # Swim bladder primordia (48 hpf: just forming as a small round sac)
         # Located anterior trunk, just ventral to the notochord, between DA and gut.
         # At 48hpf: ~25 px diameter, partially inflated.  Appears as a round clear
@@ -493,9 +506,22 @@ class ZebrafishSim(SimBase):
                               for p in self._ventral_pts], dtype=np.int32)
             body_poly = np.concatenate([d_pts, v_pts[::-1]])
 
-            # Body fill: semi-transparent tissue (clearly distinct from bg)
+            # Body fill: semi-transparent tissue with myomere texture so the
+            # interior reads as muscle fibre, not flat grey.
             overlay = img.copy()
             cv2.fillPoly(overlay, [body_poly], 172.0)
+            # Sample body-interior texture (resized to internal resolution)
+            if s > 1:
+                body_tex_int = cv2.resize(self._body_tex, (iw, ih),
+                                          interpolation=cv2.INTER_LINEAR)
+            else:
+                body_tex_int = self._body_tex
+            # Mask texture to body polygon
+            body_mask = np.zeros((ih, iw), dtype=np.float32)
+            cv2.fillPoly(body_mask, [body_poly], 1.0)
+            # Apply textured tissue inside body
+            tex_amp = 9.0  # +/-9 grey-level swings inside body
+            overlay = overlay + body_tex_int * tex_amp * body_mask
             alpha = 0.45 * body_op
             img = img * (1 - alpha) + overlay * alpha
 
