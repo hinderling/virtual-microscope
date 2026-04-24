@@ -562,8 +562,9 @@ class DynamicVoronoiSim(VoronoiSim):
         """Sync drug-dependent reporters with Perfusion device state.
 
         Called once per step() to couple Perfusion state 4 ("Drug") to
-        translocation and stress granule activation. This avoids requiring
-        manual snap_frame hooks in challenge scenarios.
+        translocation, stress granule activation, and a wound-healing
+        pro-migratory drug effect (2x migration_speed). This avoids
+        requiring manual snap_frame hooks in challenge scenarios.
         """
         perf = self.state_devices.get("Perfusion", {})
         if not isinstance(perf, dict):
@@ -573,6 +574,8 @@ class DynamicVoronoiSim(VoronoiSim):
             self._transloc_drug_active = drug_on
         if hasattr(self, '_sg_stress_active'):
             self._sg_stress_active = drug_on
+        # Pro-migratory drug effect: doubles wound-edge migration when on
+        self._perfusion_migration_factor = 2.0 if drug_on else 1.0
 
     def _apply_translocation(self, dt: float = 1.0):
         """Update nuclear fraction based on drug state."""
@@ -982,6 +985,9 @@ class DynamicVoronoiSim(VoronoiSim):
         # Pre-compute all repulsion forces in O(N log N) via KDTree
         repulsion_forces = self._batch_neighbor_repulsion()
 
+        # Perfusion-drug pro-migratory factor (set by _sync_perfusion_drug_state)
+        perf_factor = getattr(self, "_perfusion_migration_factor", 1.0)
+
         for i in range(self.n_cells):
             if not self.alive[i]:
                 continue
@@ -997,10 +1003,10 @@ class DynamicVoronoiSim(VoronoiSim):
 
             force = repulsion_forces[i].copy()
 
-            # Directed migration toward wound
+            # Directed migration toward wound (scaled by perfusion drug)
             if self.wound_region is not None and self.migration_speed > 0:
                 wound_force = self._wound_attraction(i)
-                force += wound_force * self.migration_speed * speed_mult
+                force += wound_force * self.migration_speed * speed_mult * perf_factor
 
             # Random motility (also boosted by stimulation)
             if self.random_motility > 0:
