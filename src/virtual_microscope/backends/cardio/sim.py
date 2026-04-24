@@ -560,31 +560,68 @@ class CardioSim(SimBase):
     def _render_nuc_full(self) -> np.ndarray:
         """GCaMP channel: calcium wave as smooth spatial gradient.
 
-        Upscales the GCaMP PDE field directly to internal resolution for
-        smooth wavefront rendering. Per-cell dye loading heterogeneity
-        modulates brightness. Cell boundaries dimmed slightly.
+        Renders the GCaMP PDE field at cellular granularity (per-cell mean
+        intensity) plus a smoothly-resampled subcellular gradient. This
+        avoids the bilinear-upsample lattice artifact (visible 4×4 blocks)
+        caused by upscaling a 128×128 PDE field to a 2048×2048 internal
+        buffer with INTER_LINEAR.
+
+        Real GCaMP in iPSC-CM monolayers shows wavefronts that are smooth
+        at the macro scale and sharply per-cell at the micro scale (each
+        cell is essentially a single excitable unit). We model both:
+          1. per-cell intensity step from `_cell_intensities` (sharp)
+          2. subcellular cubic-resampled GCaMP field with a small Gaussian
+             smooth (eliminates lattice artifacts within each cell)
+          3. nuclear exclusion (GCaMP is cytoplasmic; nuclei are dimmer)
+          4. boundary dimming (gap-junction interfaces)
         """
         h, w = self._ih, self._iw
+        s = self.internal_scale
 
-        # Upscale GCaMP field (128×128) to internal resolution
+        # ── Per-cell intensity (sharp, follows cell labels) ──
+        # The PDE field is sampled at each cell centroid; this gives the
+        # cellular-resolution component of the wavefront.
+        per_cell = (self._cell_intensities * self._dye_loading
+                    * self._drug_amplitude_mult)[self._cell_labels]
+
+        # ── Subcellular smooth GCaMP field (cubic + small blur) ──
+        # Cubic interpolation eliminates the bilinear "stair-step" lattice;
+        # a small post-resize Gaussian removes residual high-freq texture.
         gcamp_field = cv2.resize(
             self._gcamp.astype(np.float32), (w, h),
-            interpolation=cv2.INTER_LINEAR,
+            interpolation=cv2.INTER_CUBIC,
         )
+        # Smooth out residual lattice. sigma proportional to PDE/world scale
+        # = (grid_size/SIM_SIZE) * internal_scale = 4 * s = 16 px at s=4.
+        # Using sigma ~ 8 internal-px (= 2 world-px) eliminates the lattice
+        # without over-blurring the cellular wavefront.
+        sigma = max(2.0, 2.0 * s)
+        ksize = int(2 * round(3 * sigma) + 1)
+        gcamp_field = cv2.GaussianBlur(gcamp_field, (ksize, ksize), sigma)
         np.clip(gcamp_field, 0, 1.0, out=gcamp_field)
 
-        # Per-pixel dye loading from cell labels
+        # Per-pixel dye loading
         dye = (self._dye_loading * self._drug_amplitude_mult)[self._cell_labels]
 
-        # Map to pixel intensity: baseline + calcium * dye * scale
+        # Combine: cellular component (60%) + smooth field (40%)
+        # The cellular component preserves cell-to-cell heterogeneity (real
+        # monolayers show per-cell brightness variation from expression/
+        # loading). The smooth field gives macroscopic wavefront continuity.
+        combined = 0.6 * per_cell + 0.4 * (gcamp_field * dye)
+
+        # Map to pixel intensity: baseline + signal * scale
         base = 15.0
-        img_f = base + gcamp_field * dye * 210.0
-        np.clip(img_f, 0, 255, out=img_f)
+        img_f = base + combined * 210.0
+
+        # ── Nuclear exclusion (GCaMP is cytoplasmic) ──
+        # Nuclei show ~70% of cytoplasmic GCaMP intensity (some leak via
+        # nuclear pore; never fully dark in widefield).
+        img_f -= self._nuc_mask * (combined * 60.0)
 
         # Subtle boundary dimming (cell-cell gaps attenuate signal)
         img_f[self._boundary_mask] -= 6.0
-        np.clip(img_f, 0, 255, out=img_f)
 
+        np.clip(img_f, 0, 255, out=img_f)
         gcamp_img = img_f.astype(np.uint8)
         img = np.stack([gcamp_img, gcamp_img, gcamp_img], axis=2)
         return img
