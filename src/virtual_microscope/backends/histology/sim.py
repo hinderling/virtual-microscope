@@ -941,6 +941,55 @@ class HistologySim(SimBase):
 
     # -- Rendering (all at internal resolution) --
 
+    def _fibrillar_texture(self, amplitude, n_orient=3, seed_off=0):
+        """Generate a wispy fibrillar collagen modulation map at internal res.
+
+        Returns (ih, iw) float32 in roughly [-amplitude, +amplitude]. The
+        result is a sum of n_orient anisotropic Gaussian-blurred noise fields
+        at random orientations — visually reads as crossing wisps of
+        collagen, the textural backdrop of every real H&E stroma.
+
+        Generated at world-resolution and bilinearly upscaled to (ih, iw)
+        for memory efficiency; the elongated kernel is wider than typical
+        nuclei so upscale aliasing is invisible.
+        """
+        h, w = self.height, self.width
+        iw, ih = self._iw, self._ih
+        s = self.internal_scale
+        rng = np.random.default_rng(self._seed + seed_off)
+
+        # Render at internal resolution so fibrils are not washed out by the
+        # 4x upscale + PSF blur at the end of the pipeline. World-res
+        # generation produced wisps too smooth to read at 40x.
+        out = np.zeros((ih, iw), dtype=np.float32)
+        for k in range(n_orient):
+            # White noise base at internal res, but coarse enough not to
+            # alias under PSF blur. Generate at internal_scale*world then
+            # we already are there.
+            n = rng.normal(0, 1.0, (ih, iw)).astype(np.float32)
+            # Anisotropic Gaussian (sigmas in internal-pixel units):
+            # long  ~ 18-30 internal px ≈ 4-7 world px (a fiber-bundle length)
+            # short ~ 1.0-2.0 internal px (sub-world-px width — a fine wisp)
+            sig_long = float(rng.uniform(18, 30))
+            sig_short = float(rng.uniform(1.0, 2.0))
+            angle_deg = float(rng.uniform(0, 180))
+            blurred = cv2.GaussianBlur(n, (0, 0), sig_long, sig_short)
+            M = cv2.getRotationMatrix2D((iw / 2, ih / 2), angle_deg, 1.0)
+            rotated = cv2.warpAffine(
+                blurred, M, (iw, ih),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_REFLECT,
+            )
+            # Normalize this orientation to unit RMS and accumulate.
+            rms = float(np.sqrt(np.mean(rotated * rotated)) + 1e-6)
+            out += rotated / rms
+
+        # Scale to target amplitude (RMS-based, so amplitude is roughly the
+        # 1-sigma intensity-modulation depth).
+        out_rms = float(np.sqrt(np.mean(out * out)) + 1e-6)
+        out = out * (amplitude / out_rms)
+        return out
+
     def _render_full(self):
         """Pre-render all channels at internal resolution."""
         self._bf_full = self._render_he()
@@ -976,8 +1025,30 @@ class HistologySim(SimBase):
         ch_scale = np.array([1.0, 0.8, 0.7], dtype=np.float32)
         img += noise[:, :, np.newaxis] * ch_scale
 
-        # Collagen fiber texture — anisotropic noise for fibrillar stroma
-        # Always present for connective/mixed; also at grade >= 2 (desmoplasia)
+        # --- Always-on fibrillar collagen texture in stroma ---
+        # Real H&E stroma at 40x is *never* a flat pink wash — even glandular
+        # interstitium and adipose interlobular space show wispy collagen
+        # fibrils everywhere. Gap c4bbe0e/2125a81 left this open: only
+        # connective/grade>=2 got fiber bundle drawing, leaving every other
+        # tissue with a uniform pink BG that reads as watercolor.
+        # Refs: Pathology Outlines white-fat — "loose connective tissue
+        # matrix rich in collagen fibers"; Liposuction101 — "septa contain
+        # collagen fibers"; histologyguide.com mesentery slide — wavy
+        # interlacing fiber bundles dominate the loose-CT background.
+        # Approach: sum of 3 anisotropic noise fields at random orientations,
+        # applied as a stain-modulating darken/lighten to ALL tissue types.
+        fib_amp = 6.0  # base amplitude for all tissues (RMS-normalized darken/lighten)
+        if self.tissue_type in ("connective", "mixed"):
+            fib_amp += 4.0  # denser fibrillar mat
+        elif self.tissue_type == "adipose":
+            fib_amp += 2.5  # septae visible between adipocytes
+        if self.grade >= 2:
+            fib_amp += 1.5 * (self.grade - 1)  # desmoplasia
+        fibril = self._fibrillar_texture(fib_amp, n_orient=3, seed_off=8800)
+        img += fibril[:, :, np.newaxis] * ch_scale
+
+        # Legacy single-axis fiber overlay — kept for connective/grade>=2 to
+        # preserve the established look on top of new fibrillar base.
         if self.tissue_type in ("connective", "mixed") or self.grade >= 2:
             amp = 4 if self.tissue_type in ("connective", "mixed") else 3
             if self.grade >= 2:
@@ -1561,6 +1632,20 @@ class HistologySim(SimBase):
         if s > 1:
             noise = cv2.resize(noise, (iw, ih), interpolation=cv2.INTER_LINEAR)
         img += noise
+
+        # Fibrillar collagen texture — eosin stains collagen strongly, so the
+        # fibrillar mat must be visible in the eosin-only channel for ALL
+        # tissue types. Without this the panel reads as a uniform grey wash
+        # which contradicts what the agent expects when isolating eosin.
+        # Stronger amplitude than the H&E composite because there's no
+        # competing colour information to draw the eye away from texture.
+        fib_amp_eos = 10.0
+        if self.tissue_type in ("connective", "mixed"):
+            fib_amp_eos = 14.0
+        elif self.tissue_type == "adipose":
+            fib_amp_eos = 12.0
+        # Reuse same orientation seed so eosin/H&E are spatially coherent.
+        img += self._fibrillar_texture(fib_amp_eos, n_orient=3, seed_off=8800)
 
         # Collagen fibers
         self._draw_collagen_fibers(img, rgb=False)
