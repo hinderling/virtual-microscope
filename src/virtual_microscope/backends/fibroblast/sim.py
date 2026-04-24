@@ -553,50 +553,58 @@ class FibroblastSim(SimBase):
             ca = math.cos(cell["angle"])
             sa = math.sin(cell["angle"])
 
-            # --- Base nucleus fill (uniform) ---
-            base_b = int(brightness * 0.7)
+            # --- Base nucleus fill (BRIGHT — chromatin DAPI signal) ---
+            # Real DAPI signal is bright across the chromatin area; the
+            # nuclear envelope is a thin lamina that doesn't dominate.
+            # Previous code rendered base=0.7×brightness with envelope
+            # +20 → a hollow-donut look. Now base = full brightness×0.95.
+            base_b = int(brightness * 0.95)
             cv2.ellipse(img, nuc_center, nuc_axes, angle_deg, 0, 360,
                         (base_b, base_b, base_b), -1)
 
-            # --- Nuclear envelope brightening (DNA-rich lamina) ---
-            envelope_thick = max(2, self._s(1.5))
-            envelope_b = min(255, brightness + 20)
+            # --- Nuclear lamina rim — thin, only modestly brighter ---
+            envelope_thick = max(1, self._s(0.8))
+            envelope_b = min(255, brightness + 8)
             cv2.ellipse(img, nuc_center, nuc_axes, angle_deg, 0, 360,
                         (envelope_b, envelope_b, envelope_b), envelope_thick,
                         lineType=cv2.LINE_AA)
 
             # --- Coarse chromatin texture (lumpy DAPI pattern) ---
-            # Generate random blobs inside the nucleus
-            n_blobs = self._noise_rng.integers(6, 12)
+            # Real DAPI nuclei show a lumpy, granular texture — both
+            # slightly dim regions (euchromatin) and slightly brighter
+            # patches (densely-packed chromatin). Symmetric brightness
+            # excursions around the base, not just bright.
+            n_blobs = self._noise_rng.integers(10, 18)
             for _ in range(n_blobs):
-                # Random position in nucleus-aligned coords
-                bx = self._noise_rng.uniform(-0.7, 0.7) * nuc_axes[0]
-                by = self._noise_rng.uniform(-0.7, 0.7) * nuc_axes[1]
-                # Check if inside ellipse
+                bx = self._noise_rng.uniform(-0.75, 0.75) * nuc_axes[0]
+                by = self._noise_rng.uniform(-0.75, 0.75) * nuc_axes[1]
                 if (bx / nuc_axes[0]) ** 2 + (by / nuc_axes[1]) ** 2 > 0.85:
                     continue
                 px = int(nuc_center[0] + bx * ca - by * sa)
                 py = int(nuc_center[1] + bx * sa + by * ca)
                 if 0 <= px < self._iw and 0 <= py < self._ih:
-                    blob_r = max(2, self._s(self._noise_rng.uniform(1.0, 3.0)))
-                    blob_b = int(brightness * self._noise_rng.uniform(0.8, 1.1))
-                    blob_b = min(255, blob_b)
+                    blob_r = max(2, self._s(self._noise_rng.uniform(1.0, 3.5)))
+                    # Symmetric +/- modulation around base, ~±15%
+                    mod = self._noise_rng.uniform(0.85, 1.15)
+                    blob_b = min(255, max(0, int(base_b * mod)))
                     cv2.circle(img, (px, py), blob_r,
                                (blob_b, blob_b, blob_b), -1,
                                lineType=cv2.LINE_AA)
 
-            # --- Heterochromatin foci (bright condensed DNA spots) ---
-            n_foci = self._noise_rng.integers(3, 7)
-            for _ in range(n_foci):
-                fx = self._noise_rng.uniform(-0.6, 0.6) * nuc_axes[0]
-                fy = self._noise_rng.uniform(-0.6, 0.6) * nuc_axes[1]
+            # --- Chromocenters (3-7 bright pericentric heterochromatin
+            #     foci — DAPI signal ~6× higher than surrounding regions
+            #     in real fibroblasts, Snapp 2013 J Anat). ---
+            n_chromocenters = self._noise_rng.integers(3, 8)
+            for _ in range(n_chromocenters):
+                fx = self._noise_rng.uniform(-0.55, 0.55) * nuc_axes[0]
+                fy = self._noise_rng.uniform(-0.55, 0.55) * nuc_axes[1]
                 if (fx / nuc_axes[0]) ** 2 + (fy / nuc_axes[1]) ** 2 > 0.7:
                     continue
                 px = int(nuc_center[0] + fx * ca - fy * sa)
                 py = int(nuc_center[1] + fx * sa + fy * ca)
                 if 0 <= px < self._iw and 0 <= py < self._ih:
-                    foci_r = max(1, self._s(self._noise_rng.uniform(0.5, 1.5)))
-                    foci_b = min(255, int(brightness * 1.2))
+                    foci_r = max(2, self._s(self._noise_rng.uniform(0.8, 1.8)))
+                    foci_b = min(255, int(brightness * 1.15))
                     cv2.circle(img, (px, py), foci_r,
                                (foci_b, foci_b, foci_b), -1,
                                lineType=cv2.LINE_AA)
@@ -604,14 +612,14 @@ class FibroblastSim(SimBase):
             # --- Nucleoli (dark voids — rRNA-rich, DAPI-dim) ---
             n_nucleoli = self._noise_rng.integers(1, 3)
             for _ in range(n_nucleoli):
-                nx = self._noise_rng.uniform(-0.35, 0.35) * nuc_axes[0]
-                ny = self._noise_rng.uniform(-0.35, 0.35) * nuc_axes[1]
+                nx = self._noise_rng.uniform(-0.30, 0.30) * nuc_axes[0]
+                ny = self._noise_rng.uniform(-0.30, 0.30) * nuc_axes[1]
                 px = int(nuc_center[0] + nx * ca - ny * sa)
                 py = int(nuc_center[1] + nx * sa + ny * ca)
                 if 0 <= px < self._iw and 0 <= py < self._ih:
                     nuc_r = max(2, self._s(self._noise_rng.uniform(1.5, 2.5)))
-                    # Dark void with slight rim
-                    dark_b = int(base_b * 0.3)
+                    # Dark void: ~40% of base (visible but not black)
+                    dark_b = int(base_b * 0.4)
                     cv2.circle(img, (px, py), nuc_r,
                                (dark_b, dark_b, dark_b), -1,
                                lineType=cv2.LINE_AA)
