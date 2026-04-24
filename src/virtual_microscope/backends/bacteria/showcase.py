@@ -25,8 +25,14 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     bf = snap_channel(sim, mode=0, exposure=50.0)
     img1 = apply_cmap(bf, "gray")
 
-    # 2 — GFP fluorescence (lower exposure for proper dark background)
-    gfp = snap_channel(sim, mode=1, exposure=20.0)
+    # 2 — GFP fluorescence
+    # Use a higher exposure than the original 20 ms: at exp=20 the brightest
+    # cell pixel raw is ~18/255, so contrast_stretch in apply_color pins its
+    # 99.5 percentile to noise (the cell-occupied area is <0.2% of the FOV).
+    # exp=120 puts the brightest cells comfortably in the 100+/255 range
+    # while autofluor bg stays around 5-8/255, so contrast_stretch maps
+    # cells to bright green and noise stays dim.
+    gfp = snap_channel(sim, mode=1, exposure=120.0)
     img2 = apply_color(gfp, GREEN)
 
     # 3 — After growth steps: larger colony
@@ -36,7 +42,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     img3 = apply_cmap(bf_grown, "gray")
 
     # 4 — Composite: brightfield + GFP overlay
-    gfp_grown = snap_channel(sim, mode=1, exposure=20.0)
+    gfp_grown = snap_channel(sim, mode=1, exposure=120.0)
     gray_bg = apply_cmap(bf_grown, "gray")
     green_fg = apply_color(gfp_grown, GREEN)
     img4 = composite_max(gray_bg, green_fg)

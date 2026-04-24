@@ -853,19 +853,42 @@ class BacteriaSim(SimBase):
             # Inner bright halo (capsule-shaped, tight around cell edge)
             self._draw_capsule(img, cx, cy, hl + halo_pad, hw + halo_pad,
                                angle_rad, (195, 195, 195))
-            # Cell body — 3-layer rendering for realistic phase contrast:
+            # Cell body — 3-layer rendering for realistic phase contrast.
+            # Real PC E. coli at log phase has cell-bodies CLOSE to black
+            # (Microbehunter; ASM J Bacteriol 1985); the previous 75-100
+            # mid-gray was too pale, with cells fading into bg=140 after
+            # PSF blur + downsampling. Darker bodies survive both the
+            # downsample-to-thumbnail and contrast_stretch in showcase.
             # 1. Edge zone (darkest — phase ring acts strongest at boundary)
-            self._draw_capsule(img, cx, cy, hl, hw, angle_rad, (75, 75, 75))
+            self._draw_capsule(img, cx, cy, hl, hw, angle_rad, (50, 50, 50))
             # 2. Mid-body (slightly lighter interior)
             mid_hl = max(1, hl * 3 // 4)
             mid_hw = max(1, hw * 3 // 4)
             self._draw_capsule(img, cx, cy, mid_hl, mid_hw, angle_rad,
-                               (90, 90, 90))
+                               (68, 68, 68))
             # 3. Shade-off center (characteristic brightening near centre)
             so_hl = max(1, hl * 2 // 5)
             so_hw = max(1, hw * 2 // 3)
             self._draw_capsule(img, cx, cy, so_hl, so_hw, angle_rad,
-                               (100, 100, 100))
+                               (82, 82, 82))
+
+            # Intracellular granules: real PC E. coli shows ~1-3 dark inclusion
+            # bodies (ribosome aggregates, polyhydroxybutyrate granules) per
+            # cell, breaking the flat-interior look. Stable per-cell pattern.
+            if hl >= 4 and self.internal_scale >= 4:
+                gran_rng = np.random.default_rng((i * 41 + 7) & 0xFFFFFFFF)
+                cos_a = np.cos(angle_rad)
+                sin_a = np.sin(angle_rad)
+                n_gran = int(gran_rng.integers(1, 3))
+                for _ in range(n_gran):
+                    # Random offset along long axis, smaller offset perpendicular
+                    t_long = float(gran_rng.uniform(-0.6, 0.6)) * hl
+                    t_perp = float(gran_rng.uniform(-0.4, 0.4)) * hw
+                    gx = int(cx + t_long * cos_a - t_perp * sin_a)
+                    gy = int(cy + t_long * sin_a + t_perp * cos_a)
+                    gr = max(1, self.internal_scale // 4)
+                    g_val = int(gran_rng.integers(35, 55))
+                    cv2.circle(img, (gx, gy), gr, (g_val, g_val, g_val), -1)
 
             # Division septum: visible constriction for cells about to divide
             div_prog = self._division_progress(i)
@@ -889,13 +912,18 @@ class BacteriaSim(SimBase):
             from the cell at adjacent z-planes; ~10-15% of cell brightness)
           - faint cytoplasmic autofluor baseline across the whole field
             (~3-7/255), not pure black
-          - per-cell brightness heterogeneity (population-level expression
-            noise, ~15-25% CV in clonal cultures: Elowitz 2002)
+          - HEAVY-tailed brightness distribution: real bioprocess populations
+            show 1-3 orders of magnitude spread across cells (Microbial Cell
+            Factories 2020), not just 25% CV. Top ~10% of cells are 2-3× the
+            median. This matters specifically because downstream showcase
+            rendering applies contrast_stretch(0.5, 99.5) — if no cell pixel
+            reaches saturation, the 99.5 percentile gets pinned to noise and
+            the stretched output washes out cell signal under amplified bg.
           - slight intracellular non-uniformity from focal plane / nucleoid
             occlusion of cytoplasmic GFP
 
         References: Elowitz et al. 2002 (Science); Cormack 1996 (GFPmut3);
-        Chalfie et al. on E. coli GFP expression.
+        Heins et al. 2020 (Microb Cell Fact, on heterogeneous reporter strains).
         """
         # Low autofluorescence background — keep flat at the original
         # bg=4 level so contrast_stretch in downstream showcase rendering
@@ -933,12 +961,24 @@ class BacteriaSim(SimBase):
                 noise = int(self._noise_rng.integers(-10, 10))
                 brightness = max(0, min(255, base + noise))
             else:
-                # Per-cell expression heterogeneity (~20% CV from clonal
-                # variation): use a stable seed per cell index so identity
-                # is consistent across snaps.
-                cell_factor = 0.75 + 0.45 * (
-                    (hash((int(self.x[i] * 7) ^ int(self.y[i] * 13) ^ i)) & 0xFFFF) / 0xFFFF
-                )
+                # Per-cell expression heterogeneity — heavy-tailed log-normal
+                # to match real GFP populations (Heins 2020; Elowitz 2002).
+                # Stable per-cell seed for identity across snaps. The previous
+                # Python-hash trick clustered all u-values in the 0.01-0.06
+                # band (poor hash distribution on small integers), defeating
+                # the heterogeneity. Use numpy default_rng seeded per cell.
+                cell_rng = np.random.default_rng(i * 2654435761 & 0xFFFFFFFF)
+                u = float(cell_rng.random())
+                if u > 0.85:
+                    # Super-bright tail ~15% — anchors contrast_stretch's
+                    # 99.5 percentile to real cell signal instead of bg noise.
+                    cell_factor = 1.5 + 1.5 * ((u - 0.85) / 0.15)  # 1.5–3.0×
+                elif u > 0.15:
+                    # Main population: 70% in 0.5–1.3× band
+                    cell_factor = 0.5 + 0.8 * ((u - 0.15) / 0.70)
+                else:
+                    # Dim low-expressor tail ~15%:
+                    cell_factor = 0.20 + 0.30 * (u / 0.15)  # 0.20–0.50×
                 base = int(180 * cell_factor)
                 brightness = max(0, min(255,
                                         base + int(self._noise_rng.integers(-15, 15))))
@@ -1031,7 +1071,18 @@ class BacteriaSim(SimBase):
                                angle_rad, (cyto_dim, cyto_dim, cyto_dim))
 
             div_prog = self._division_progress(i)
-            base_bright = int(195 + self._noise_rng.integers(-20, 20))
+            # DNA content varies through the cell cycle: cells just after
+            # division have ~1N DNA, late-cycle cells have ~2N (replication
+            # complete). DAPI brightness is roughly proportional to DNA mass,
+            # so a real DAPI population shows a 1.5-2× spread in nucleoid
+            # intensity. Use proper RNG (Python's hash() clusters small ints).
+            cell_rng = np.random.default_rng((i * 2246822519) & 0xFFFFFFFF)
+            u = float(cell_rng.random())
+            # Bias toward higher DNA content for cells closer to division
+            cycle_phase = 1.0 - (self.division_timer[i] / max(1.0, self.division_time))
+            dna_factor = 0.55 + 0.55 * cycle_phase + 0.30 * u  # 0.55–1.40
+            base_bright = int(np.clip(195 * dna_factor + self._noise_rng.integers(-15, 15),
+                                       60, 255))
 
             if div_prog > 0.35:
                 # Dumbbell: two segregating nucleoid lobes near 1/4 and 3/4
