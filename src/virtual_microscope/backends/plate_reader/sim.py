@@ -186,6 +186,18 @@ class PlateReaderSim:
         if self._readout == "luminescence":
             self._plate = self._apply_crosstalk(self._plate)
 
+        # v4: Substrate-decay along read order (luminescence only).
+        # CellTiter-Glo / BrightGlo / NanoGlo signals decay ~5-10% over a
+        # 60-second whole-plate read because the substrate is consumed
+        # (Promega CellTiter-Glo TM287; BMG application note). The
+        # carriage scans in a serpentine row-by-row pattern, so the LAST
+        # well read has lower signal than the FIRST even though both had
+        # the same true ATP/luciferase concentration. This is the canonical
+        # "Z' degraded over a long read" complaint and is independent of
+        # edge-effect or reader-gradient (which are spatial, not temporal).
+        if self._readout == "luminescence":
+            self._plate = self._apply_substrate_decay(self._plate)
+
         # v3: Detector saturation / PMT non-linearity. Real PMTs flatten
         # near the top of the dynamic range — saturating wells clip to a
         # ceiling with a tiny amount of jitter from electronics. We push
@@ -389,6 +401,36 @@ class PlateReaderSim:
                             acc += kernel[dr + 1, dc + 1] * plate[rr, cc]
                 out[r, c] = acc
         return out
+
+    def _apply_substrate_decay(self, plate: np.ndarray) -> np.ndarray:
+        """v4: Time-of-read substrate decay for luminescence assays.
+
+        Real plate readers (BMG, Tecan, Promega GloMax) scan rows in a
+        serpentine pattern, taking ~30-60 seconds for a full 96-well read.
+        Glow-type luminescence substrates (CellTiter-Glo, BrightGlo,
+        NanoGlo) lose 5-10% of signal per minute due to substrate
+        consumption. So the LAST well read is dimmer than the FIRST even
+        when their true ATP / luciferase amounts are identical.
+
+        Serpentine order: row 0 left→right, row 1 right→left, row 2
+        left→right, ... The decay is monotone in *read* order, NOT in
+        plate (r, c) order — visible as a tilted gradient that flips
+        direction each row.
+        """
+        rng = np.random.default_rng(self._seed + 600)
+        # Total signal lost over the whole read (5-10% typical, BMG)
+        total_decay = float(rng.uniform(0.05, 0.10))
+        H, W = plate.shape
+        n_wells = H * W
+        decay = np.ones((H, W), dtype=np.float64)
+        for r in range(H):
+            cols = range(W) if (r % 2 == 0) else range(W - 1, -1, -1)
+            for read_idx, c in enumerate(cols):
+                # Linear decay across read order (substrate near-zero-order kinetics
+                # over the read window; exp would be more correct over hours)
+                t = (r * W + read_idx) / (n_wells - 1)
+                decay[r, c] = 1.0 - total_decay * t
+        return plate * decay
 
     def _apply_detector_saturation(self, plate: np.ndarray) -> np.ndarray:
         """v3: PMT / photodiode saturation near the top of the dynamic range.
