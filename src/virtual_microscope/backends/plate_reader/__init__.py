@@ -48,10 +48,12 @@ def setup_plate_reader(assay_type="viability", seed=42):
 
     core.defineConfigGroup("Channel")
     pri_label = f"{wl_pri}nm" if wl_pri else "luminescence"
-    core.defineConfig("Channel", pri_label, "Channel", "Label", pri_label)
+    # Channel.Label only accepts {"primary", "reference"}; use those as the
+    # device-level state and the wavelength string as the preset *name*.
+    core.defineConfig("Channel", pri_label, "Channel", "Label", "primary")
     if wl_ref:
         ref_label = f"{wl_ref}nm-ref"
-        core.defineConfig("Channel", ref_label, "Channel", "Label", ref_label)
+        core.defineConfig("Channel", ref_label, "Channel", "Label", "reference")
     core.setConfig("Channel", pri_label)
 
     return core, sim
