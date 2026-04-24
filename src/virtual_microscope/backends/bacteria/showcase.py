@@ -20,6 +20,14 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
 
     sim = create_sim(n_cells=30, seed=seed, world_size=512, internal_scale=4)
     sim.auto_step = False  # decouple imaging from simulation
+    # Use 40x objective for showcase frames: at default 10x, individual
+    # bacteria render as ~3 viewport pixels — invisible at thumbnail
+    # size in the gallery. 40x crops a 128 world-px FOV into the same
+    # 512-px viewport, so each bacterium becomes ~12 viewport pixels and
+    # is clearly resolvable. This is also closer to how labs actually
+    # image E. coli (40x air or 100x oil immersion).
+    sim.current_objectiv = 40
+    sim._dof = sim._dof_table.get(40, 6.0)
 
     # 1 — Phase contrast
     bf = snap_channel(sim, mode=0, exposure=50.0)
