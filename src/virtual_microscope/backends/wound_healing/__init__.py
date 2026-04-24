@@ -54,10 +54,25 @@ def setup_wound_healing(n_cells=100, seed=42, wound_width=120, migration_speed=2
     """Programmatic setup — .cfg is single source of truth for devices/channels."""
     sim = create_sim(n_cells=n_cells, seed=seed, wound_width=wound_width, migration_speed=migration_speed)
     core = load_cfg(sim, Path(__file__).parent / "wound_healing.cfg")
-    # Pre-equilibrate tissue
+
+    # Capture init params on the sim so reset_sample() can rebuild
+    # the same starting state when triggered by the Reset device.
+    sim._wound_init_params = {
+        "n_cells": n_cells, "seed": seed,
+        "wound_width": wound_width, "migration_speed": migration_speed,
+    }
+
+    sim.migration_speed = migration_speed
+    # Pre-equilibrate tissue (without wound)
     for _ in range(5):
         sim.step(dt=1.0)
-    # Create vertical scratch wound
+    # Snapshot the post-equilibration / pre-wound state so reset_sample
+    # can restore it before re-cutting the same wound.
+    sim._wound_init_state = {
+        "centers": sim.centers.copy(),
+        "alive": sim.alive.copy(),
+    }
+    # Now cut the initial wound
     sim.create_wound(
         shape="rectangle",
         center=(512 // 2, 512 // 2),
@@ -67,4 +82,29 @@ def setup_wound_healing(n_cells=100, seed=42, wound_width=120, migration_speed=2
     sim._bf_full = None
     sim._nuc_full = None
     sim._mem_full = None
+
+    # Bind a reset_sample() bound method so the Reset state device can
+    # call sim.reset_sample() to rebuild the scratch from the snapshot —
+    # analogous to moving to a new region of the well plate.  We
+    # restore the saved (post-equilibration, pre-step) cell positions
+    # and revivify every cell, then re-cut the wound.
+    def reset_sample(seed_override=None):
+        snap = sim._wound_init_state
+        sim.centers[:] = snap["centers"]
+        sim.alive[:] = snap["alive"]
+        if hasattr(sim, "_renderable"):
+            sim._renderable[:] = True
+        if hasattr(sim, "apoptosis_stage"):
+            sim.apoptosis_stage[:] = 0
+        sim._wound_mask = None
+        sim.create_wound(
+            shape="rectangle",
+            center=(512 // 2, 512 // 2),
+            size=(wound_width, 512),
+            jagged=0.2,
+        )
+        sim._bf_full = None
+        sim._nuc_full = None
+        sim._mem_full = None
+    sim.reset_sample = reset_sample
     return core, sim

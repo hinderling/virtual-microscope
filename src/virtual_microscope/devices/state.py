@@ -230,6 +230,69 @@ class SLMModeDevice(GenericStateDevice):
         super().__init__("SLM-Mode", self.MODES)
 
 
+class ResetDevice(GenericStateDevice):
+    """Agent-facing 'reset to fresh sample' trigger.
+
+    Used by backends with one-way irreversible dynamics (wound closes,
+    drug kills cells, photoconversion etc.) to give the agent a way to
+    start over without re-serving the challenge — analogous to moving
+    the stage to a fresh region of the well plate.
+
+    States:
+        0 = "Idle"     (default, no-op)
+        1 = "Trigger"  (call sim.reset_sample() and snap back to 0)
+
+    Backends opt in by:
+      1. Adding the device to their .cfg:
+         #py pyDevice,Reset,virtual_microscope.devices.state,ResetDevice
+      2. Implementing ``reset_sample(seed=None)`` on the sim. The method
+         should re-initialise per-cell / per-field state to the same
+         distribution the constructor would produce, but does NOT need
+         to re-bind devices or recreate the core.
+
+    The device automatically returns to state 0 after triggering, so
+    ``core.setState("Reset", 1)`` is a one-shot edge.
+    """
+
+    MODES = {0: "Idle", 1: "Trigger"}
+
+    def __init__(self) -> None:
+        super().__init__("Reset", self.MODES)
+
+    def set_state(self, position: int | str) -> None:
+        if isinstance(position, str):
+            try:
+                position = int(position)
+            except ValueError:
+                # Map label → state (case-insensitive)
+                position = next(
+                    (s for s, lbl in self._state_to_label.items()
+                     if lbl.lower() == position.lower()),
+                    0,
+                )
+        prev = self._current_state
+        # Update internal state first so pymmcore_plus property machinery
+        # doesn't recurse (the parent set_state path tries to confirm the
+        # new state by re-reading it, which would call us again if we
+        # overwrite it inside this method).
+        self._current_state = position
+        self._current_label = self._state_to_label.get(position)
+        # Fire only on a 0 → 1 rising edge so toggling is meaningful.
+        if prev != 1 and position == 1:
+            bridge = bridge_module.GLOBAL_BRIDGE
+            sim = getattr(bridge, "_sim", None) if bridge is not None else None
+            if sim is not None and hasattr(sim, "reset_sample"):
+                try:
+                    sim.reset_sample()
+                except Exception as exc:
+                    import logging
+                    logging.getLogger(__name__).warning(
+                        "ResetDevice: sim.reset_sample() raised %s; sample "
+                        "may be in inconsistent state", exc,
+                    )
+        self.update_microscope_simulation()
+
+
 class HemocytometerChannelDevice(GenericStateDevice):
     """Channel selector for hemocytometer backend (brightfield / trypan-blue)."""
 

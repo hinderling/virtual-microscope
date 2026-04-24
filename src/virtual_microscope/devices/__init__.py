@@ -19,6 +19,7 @@ from virtual_microscope.devices.state import (
     StretchDevice,
     AnesthesiaDevice,
     ElectrodeDevice,
+    ResetDevice,
 )
 from virtual_microscope.devices.sim_server import SimServer
 
@@ -37,5 +38,6 @@ __all__ = [
     "StretchDevice",
     "AnesthesiaDevice",
     "ElectrodeDevice",
+    "ResetDevice",
     "SimServer",
 ]
