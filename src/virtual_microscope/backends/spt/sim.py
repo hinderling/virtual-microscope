@@ -141,6 +141,12 @@ class SPTSim(SimBase):
         # 100nm decay constant means small axial wobble = visible brightness drift).
         # Stored as a slowly-drifting modulator updated each step.
         self._z_axial = self._noise_rng.uniform(0.5, 1.0, self.n_total)
+        # Per-molecule PSF width multiplier — different axial positions cause
+        # different defocus levels, so each molecule's spot has a slightly
+        # different width.  Centered on 1.0, sigma 0.18 (factor ~1.4 spread),
+        # clipped to [0.7, 1.8].  Real TIRF puncta are not all identical.
+        self._psf_width_mult = self._noise_rng.normal(1.0, 0.18, self.n_total)
+        self._psf_width_mult = np.clip(self._psf_width_mult, 0.7, 1.8).astype(np.float64)
         # Previous-frame positions for motion-blur streaking during exposure.
         self._px_prev = self._px.copy()
         self._py_prev = self._py.copy()
@@ -250,6 +256,36 @@ class SPTSim(SimBase):
             return self._render_bf()
         return self._render_spt()
 
+    def _make_baseline(self, level: float, gradient: float = 0.0) -> np.ndarray:
+        """Return a baseline buffer with optional smooth low-frequency
+        spatial gradient.  Real fluorescence backgrounds are not flat —
+        the cell membrane has spatially varying autofluorescence and the
+        TIRF illumination field has its own beam-profile non-uniformity.
+        Cached per-shape so repeated snaps reuse the same gradient texture
+        (gradient is a property of optics + sample, not of time).
+        """
+        shape = (self._ih, self._iw)
+        cache = getattr(self, "_baseline_cache", None)
+        if cache is not None and cache[0] == shape and cache[1] == (level, gradient):
+            return cache[2].copy()
+        if gradient <= 0:
+            buf = np.full(shape, level, dtype=np.float32)
+        else:
+            # Smooth radial-ish gradient via a low-frequency cosine bump in
+            # both dimensions.  Random-but-deterministic per-instance via
+            # _noise_rng so different sims get different baselines.
+            yy, xx = np.meshgrid(
+                np.linspace(-1, 1, shape[0], dtype=np.float32),
+                np.linspace(-1, 1, shape[1], dtype=np.float32),
+                indexing="ij",
+            )
+            cx = self._noise_rng.uniform(-0.5, 0.5)
+            cy = self._noise_rng.uniform(-0.5, 0.5)
+            falloff = 1.0 - gradient * ((xx - cx) ** 2 + (yy - cy) ** 2) * 0.6
+            buf = (level * falloff).astype(np.float32)
+        self._baseline_cache = (shape, (level, gradient), buf.copy())
+        return buf
+
     # Number of sub-positions to sample during the exposure for motion blur.
     # A moving fluorophore traces a streak across the camera during a 100ms
     # exposure; integrating 5 sub-snapshots between the previous and current
@@ -270,10 +306,11 @@ class SPTSim(SimBase):
         s = self.internal_scale
         # Autofluorescence baseline: gives the background actual photons so
         # the OpticalPipeline's Poisson noise produces visible grain (instead
-        # of dead-zero pixels that read noise alone clips to 0).
-        buf = np.full((self._ih, self._iw), self._AUTOFLUOR_BF, dtype=np.float32)
-        spot_sigma = s * 1.2  # wider PSF in widefield
-        r_px = max(8, int(spot_sigma * 3.5))
+        # of dead-zero pixels that read noise alone clips to 0).  Add a faint
+        # spatial gradient to mimic real cell autofluorescence heterogeneity
+        # (perinuclear region brighter than periphery, ~15% modulation).
+        buf = self._make_baseline(self._AUTOFLUOR_BF, gradient=0.15)
+        base_sigma = s * 1.2  # widefield reference PSF width
         nsub = self._BLUR_SUBSAMPLES
         # Each sub-sample contributes 1/nsub of the total photons so the
         # integrated brightness matches a stationary spot.
@@ -283,7 +320,12 @@ class SPTSim(SimBase):
             if self._bleached[i] or not self._bright[i]:
                 continue
             # Per-molecule brightness × axial TIRF field decay (mild for BF).
-            brightness = self._intensity[i] * self._z_axial[i] * 150.0 * sub_weight
+            spot_sigma = base_sigma * self._psf_width_mult[i]
+            r_px = max(8, int(spot_sigma * 3.5))
+            # Wider spots are dimmer (same total energy spread over larger
+            # area) — preserves photon-flux conservation across PSF widths.
+            brightness = (self._intensity[i] * self._z_axial[i] * 150.0
+                          * sub_weight / (self._psf_width_mult[i] ** 2))
             xp = self._px_prev[i]; yp = self._py_prev[i]
             xc = self._px[i]; yc = self._py[i]
             for k in range(nsub):
@@ -316,9 +358,10 @@ class SPTSim(SimBase):
         # widefield, but is NOT zero — there's residual scatter from coverslip
         # debris, evanescent-field excited cytosolic dye, and camera dark
         # current.  Keeping baseline > 0 lets Poisson noise produce visible
-        # grain instead of clipped-to-zero pixels.
-        buf = np.full((self._ih, self._iw), self._AUTOFLUOR_TIRF, dtype=np.float32)
-        spot_sigma = s * 0.7  # tight PSF (diffraction-limited)
+        # grain instead of clipped-to-zero pixels.  Faint spatial gradient
+        # (10%) mimics non-uniform TIRF field across FOV.
+        buf = self._make_baseline(self._AUTOFLUOR_TIRF, gradient=0.10)
+        base_sigma = s * 0.7  # tight PSF (diffraction-limited)
         nsub = self._BLUR_SUBSAMPLES
         sub_weight = 1.0 / nsub
 
@@ -330,7 +373,6 @@ class SPTSim(SimBase):
         x0_w, x1_w = cx_world - half, cx_world + half
         y0_w, y1_w = cy_world - half, cy_world + half
 
-        r_px = max(6, int(spot_sigma * 3.5))
         for i in range(self.n_total):
             if self._bleached[i] or not self._bright[i]:
                 continue
@@ -342,11 +384,13 @@ class SPTSim(SimBase):
             if not (x0_w - 5 <= x_max and x_min <= x1_w + 5 and
                     y0_w - 5 <= y_max and y_min <= y1_w + 5):
                 continue
-            # Per-molecule brightness × axial TIRF decay.  z_axial in [0.3,1.2]
-            # mimics evanescent field falloff with axial position of each
-            # membrane protein (proteins riding the coverslip = bright;
-            # those wobbled away = dim).
-            brightness = self._intensity[i] * self._z_axial[i] * 200.0 * sub_weight
+            # Per-molecule brightness × axial TIRF decay × per-molecule PSF.
+            # Wider spot = more defocused → divide by width^2 to conserve
+            # total photon flux across the PSF (broader = lower peak).
+            spot_sigma = base_sigma * self._psf_width_mult[i]
+            r_px = max(6, int(spot_sigma * 3.5))
+            brightness = (self._intensity[i] * self._z_axial[i] * 200.0
+                          * sub_weight / (self._psf_width_mult[i] ** 2))
             xp = self._px_prev[i]; yp = self._py_prev[i]
             xc = self._px[i]; yc = self._py[i]
             for k in range(nsub):
