@@ -29,10 +29,13 @@ class ReactionDiffusionSim(SimBase):
       - Stripes:  F=0.025, K=0.060
       - Waves:    F=0.018, K=0.050
 
-    Channels:
-      - mode 0: Brightfield — phase-contrast-like view of both chemicals
-      - mode 1: GFP-U — activator concentration (nucleus channel)
-      - mode 2: mCherry-V — inhibitor concentration (membrane channel)
+    Channels (matched to the .cfg ConfigGroup labels):
+      - mode 0 ``both-species`` (CYAN+Electra1):  BF transmitted-light view
+        of both chemicals (V-rich regions absorb, dark; U-rich, light).
+      - mode 1 ``activator-U`` (GREEN+TagGFP2):  fluorescence of activator U.
+        Bright where U is high (uncatalyzed background between wave fronts).
+      - mode 2 ``inhibitor-V`` (ORANGE+mScarlet3):  fluorescence of inhibitor V.
+        Bright on the wave fronts / pattern peaks themselves.
 
     Optogenetics: SLM mask in snap_frame locally increases feed rate F,
     nucleating new wave fronts in stimulated regions.
@@ -274,24 +277,39 @@ class ReactionDiffusionSim(SimBase):
         """Brightfield: transmitted-light view of thin-film chemical reaction.
 
         Real BZ/CIMA reactions viewed under transmitted light show:
-        - Moderate contrast (~30-60% modulation, not full 0-255 range)
+        - Strong contrast at developed wave fronts (near-white background to
+          dark-grey troughs in published photographs)
         - Smooth, diffuse pattern boundaries from chemical diffusion
         - Asymmetric DIC-like shading relief at concentration gradients
         - Low-frequency background variation from film thickness unevenness
+
+        The mapping percentile-stretches V to its current dynamic range so
+        that low-amplitude presets (spots, stripes) remain visible — not just
+        the high-amplitude ones (spirals).
         """
         # Smooth the concentration fields slightly (chemical diffusion blur)
         # to avoid overly sharp binary boundaries
         v_smooth = cv2.GaussianBlur(self.V.astype(np.float32), (0, 0), 1.2)
-        u_smooth = cv2.GaussianBlur(self.U.astype(np.float32), (0, 0), 1.2)
 
-        # Sigmoid transfer function: softens transitions, more realistic
-        # than linear mapping. Centered at V=0.15 (typical wavefront threshold)
-        v_sig = 1.0 / (1.0 + np.exp(-12 * (v_smooth - 0.15)))
+        # Percentile stretch: map the current V distribution to the full
+        # transmitted-light contrast range. Without this, the sigmoid is
+        # calibrated for one V regime and low-amplitude presets render as
+        # near-uniform grey. p2/p98 keeps a few outlier hot spots saturated
+        # rather than dragging the whole curve into a narrow band.
+        v_lo = float(np.percentile(v_smooth, 2.0))
+        v_hi = float(np.percentile(v_smooth, 98.0))
+        if v_hi - v_lo < 1e-3:
+            v_norm = np.zeros_like(v_smooth)
+        else:
+            v_norm = np.clip((v_smooth - v_lo) / (v_hi - v_lo), 0.0, 1.0)
+
+        # Soft sigmoid on the normalized field: keeps smooth transitions
+        # while producing punchy contrast where pattern is actually present.
+        v_sig = 1.0 / (1.0 + np.exp(-7.0 * (v_norm - 0.45)))
 
         # Transmitted light: V-rich regions absorb more (darker).
-        # Compressed range: background ~170, pattern regions ~95
-        # (~44% modulation, realistic for thin-film chemistry)
-        base = 170.0 - v_sig * 75.0
+        # Wider range: background ~205, pattern troughs ~55  (~60% modulation)
+        base = 205.0 - v_sig * 150.0
 
         # Low-frequency background variation (film thickness, illumination)
         bg_rng = np.random.default_rng(self.rng.integers(0, 2**31) + 8888)
@@ -299,73 +317,88 @@ class ReactionDiffusionSim(SimBase):
         bg_noise = cv2.resize(bg_noise, (self.width, self.height),
                               interpolation=cv2.INTER_LINEAR)
         bg_noise = cv2.GaussianBlur(bg_noise, (0, 0), 8.0)
-        base += bg_noise * 4.0  # ~2-3% amplitude variation
+        base += bg_noise * 5.0  # ~2-3% amplitude variation
 
         # Asymmetric DIC-like shading: directional gradient creates
-        # bright-on-one-side, dark-on-other relief appearance
-        grad_x = cv2.Sobel(v_smooth, cv2.CV_32F, 1, 0, ksize=3)
-        grad_y = cv2.Sobel(v_smooth, cv2.CV_32F, 0, 1, ksize=3)
-        # 45-degree illumination direction
-        dic_relief = (grad_x * 0.7 + grad_y * 0.7) * 80
-        base += np.clip(dic_relief, -15, 15)
+        # bright-on-one-side, dark-on-other relief appearance.
+        # Apply on the normalized field so relief stays consistent across
+        # presets regardless of absolute V magnitude.
+        grad_x = cv2.Sobel(v_norm, cv2.CV_32F, 1, 0, ksize=3)
+        grad_y = cv2.Sobel(v_norm, cv2.CV_32F, 0, 1, ksize=3)
+        dic_relief = (grad_x + grad_y) * 0.7 * 90
+        base += np.clip(dic_relief, -22, 22)
 
         # Faint refractive halo at sharp wavefronts (phase-like edge enhancement)
-        laplacian_v = cv2.Laplacian(v_smooth, cv2.CV_32F, ksize=3)
-        base += np.clip(laplacian_v * 25, -8, 8)
+        laplacian_v = cv2.Laplacian(v_norm, cv2.CV_32F, ksize=3)
+        base += np.clip(laplacian_v * 35, -12, 12)
 
         combined = np.clip(base, 0, 255).astype(np.uint8)
         img = cv2.cvtColor(combined, cv2.COLOR_GRAY2BGR)
         return img
 
     def _render_nuc_full(self) -> np.ndarray:
-        """GFP-V channel: inhibitor concentration (fluorescent reporter).
+        """``activator-U`` (TagGFP2) channel: activator concentration U.
 
-        Fluorescence imaging of V (inhibitor) pattern — bright where
-        concentration is high, dark background with realistic falloff.
-        Note: snap_frame exposure scaling (0.5x at default 50ms) means
-        raw values need to be high enough to remain visible after scaling.
-        """
-        v_smooth = cv2.GaussianBlur(self.V.astype(np.float32), (0, 0), 0.8)
+        Bright where U is high (the un-reacted "background" matrix between
+        wave fronts), dark on the wave fronts themselves where U is consumed.
 
-        # Nonlinear mapping: emphasize high concentrations, suppress baseline
-        # Sigmoid centered at V=0.10 with moderate steepness
-        v_norm = 1.0 / (1.0 + np.exp(-10 * (v_smooth - 0.10)))
-
-        # Scale to fluorescence range: peak ~240, background ~3
-        # (high values compensate for 0.5x exposure scaling)
-        v_img = (v_norm * 237 + 3).clip(0, 255)
-
-        # OOF haze: faint broad glow around bright regions (defocused planes)
-        haze = cv2.GaussianBlur(v_img, (0, 0), 12.0)
-        v_img = v_img * 0.85 + haze * 0.15
-
-        v_img = v_img.clip(0, 255).astype(np.uint8)
-        img = cv2.cvtColor(v_img, cv2.COLOR_GRAY2BGR)
-        return img
-
-    def _render_mem_full(self) -> np.ndarray:
-        """mCherry-U channel: activator depletion zones (1-U fluorescence).
-
-        Where U is consumed (pattern regions), (1-U) is high — represents
-        a reporter inversely coupled to the activator.
+        Auto-stretches to the per-snap U dynamic range so all presets
+        (whose U attractors sit at very different baselines: ~0.97 for coral
+        vs. ~0.49 for spirals) render with comparable contrast.
         """
         u_smooth = cv2.GaussianBlur(self.U.astype(np.float32), (0, 0), 0.8)
 
-        # U ranges from ~0.4 (in pattern) to ~1.0 (background).
-        # (1-U) is ~0.0 at background, ~0.6 in pattern.
-        u_dep = 1.0 - u_smooth
-        # Sigmoid: sharpen the transition, suppress noise at baseline
-        u_norm = 1.0 / (1.0 + np.exp(-8 * (u_dep - 0.15)))
+        # Percentile-stretch U to its current dynamic range.
+        u_lo = float(np.percentile(u_smooth, 2.0))
+        u_hi = float(np.percentile(u_smooth, 98.0))
+        if u_hi - u_lo < 1e-3:
+            u_norm_field = np.zeros_like(u_smooth)
+        else:
+            u_norm_field = np.clip(
+                (u_smooth - u_lo) / (u_hi - u_lo), 0.0, 1.0
+            )
+        # Soft sigmoid: punchier than linear, gentler than the old steep one.
+        u_norm = 1.0 / (1.0 + np.exp(-7.0 * (u_norm_field - 0.45)))
 
-        # Scale to fluorescence: peak ~230, background ~3
-        u_img = (u_norm * 227 + 3).clip(0, 255)
+        # Scale to fluorescence range: peak ~245, background ~3
+        u_img = (u_norm * 242 + 3).clip(0, 255)
 
-        # OOF haze
-        haze = cv2.GaussianBlur(u_img, (0, 0), 10.0)
-        u_img = u_img * 0.88 + haze * 0.12
+        # OOF haze: faint broad glow around bright regions (defocused planes)
+        haze = cv2.GaussianBlur(u_img, (0, 0), 12.0)
+        u_img = u_img * 0.85 + haze * 0.15
 
         u_img = u_img.clip(0, 255).astype(np.uint8)
         img = cv2.cvtColor(u_img, cv2.COLOR_GRAY2BGR)
+        return img
+
+    def _render_mem_full(self) -> np.ndarray:
+        """``inhibitor-V`` (mScarlet3) channel: inhibitor concentration V.
+
+        Bright on wave fronts / pattern peaks (where V is high), dark
+        background. Same percentile-based stretch as the U channel so all
+        presets render with comparable visible contrast.
+        """
+        v_smooth = cv2.GaussianBlur(self.V.astype(np.float32), (0, 0), 0.8)
+
+        v_lo = float(np.percentile(v_smooth, 2.0))
+        v_hi = float(np.percentile(v_smooth, 98.0))
+        if v_hi - v_lo < 1e-3:
+            v_norm_field = np.zeros_like(v_smooth)
+        else:
+            v_norm_field = np.clip(
+                (v_smooth - v_lo) / (v_hi - v_lo), 0.0, 1.0
+            )
+        v_norm = 1.0 / (1.0 + np.exp(-7.0 * (v_norm_field - 0.45)))
+
+        # Scale to fluorescence range: peak ~235, background ~3
+        v_img = (v_norm * 232 + 3).clip(0, 255)
+
+        # OOF haze
+        haze = cv2.GaussianBlur(v_img, (0, 0), 10.0)
+        v_img = v_img * 0.88 + haze * 0.12
+
+        v_img = v_img.clip(0, 255).astype(np.uint8)
+        img = cv2.cvtColor(v_img, cv2.COLOR_GRAY2BGR)
         return img
 
     def _apply_noise(self, img: np.ndarray) -> np.ndarray:
