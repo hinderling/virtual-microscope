@@ -31,11 +31,15 @@ AGAR_XGAL = 195         # X-gal agar: slightly bluer
 COLONY_WHITE = 240       # White colony (E. coli on LB)
 COLONY_CREAM = 225       # Cream colony (slightly off-white)
 COLONY_BLUE = 140        # Blue colony (β-gal+ on X-gal)
-LAWN_COLOR = 215         # Bacterial lawn: slightly brighter than agar
-LAWN_EDGE = 210          # Lawn at zone boundaries
+# Confluent lawn: heavily turbid/opaque off-white. Real Kirby-Bauer
+# plates show ~30-50 gray-level contrast between confluent growth and
+# clear agar in inhibition zones; previous LAWN_COLOR=215 (only +15 vs
+# agar) was barely visible.
+LAWN_COLOR = 235         # Bacterial lawn: opaque off-white
+LAWN_CLEAR = 175         # Clear agar in inhibition zone (darker than untouched agar)
 PETRI_EDGE_GRAY = 160    # Plastic rim of petri dish
-DISC_COLOR = 230         # Antibiotic paper disc
-DISC_BORDER = 185        # Disc edge
+DISC_COLOR = 245         # Antibiotic paper disc — bright white paper
+DISC_BORDER = 175        # Disc edge — slight shadow from disc thickness
 
 
 class ColonySim:
@@ -119,6 +123,7 @@ class ColonySim:
 
         # Colony data
         self._colonies = []  # list of dicts
+        self._streak_paths = []  # populated by _generate_streak_colonies
         self._generate_colonies()
         if self.satellite_fraction > 0:
             self._add_satellite_colonies()
@@ -296,7 +301,19 @@ class ColonySim:
         self.n_colonies = len(self._colonies)
 
     def _generate_streak_colonies(self):
-        """Generate colonies in quadrant streak pattern."""
+        """Generate colonies + streak loop trajectories in quadrant pattern.
+
+        A real quadrant-streak plate shows continuous bacterial mats along
+        the path of the inoculation loop, not just scattered points.
+        Density falls dramatically across quadrants because each quadrant
+        is inoculated by 1-3 strokes that *cross back* into the previous
+        quadrant before moving on.
+
+        Stores streak path polylines in self._streak_paths for rendering
+        in _render_bf(); also generates isolated colonies that grew along
+        the loop trajectory + a few that drifted off (true single-clone
+        isolates, dominant in Q3-Q4).
+        """
         min_r, max_r = self.colony_size_range
 
         # 4 quadrants with decreasing density
@@ -308,6 +325,61 @@ class ColonySim:
         ]
         densities = [0.6, 0.3, 0.15, 0.05]  # colonies per attempt
 
+        # ── Build streak paths (polylines) ───────────────────────────────
+        # Each quadrant has 2-4 sweep strokes traced by the loop. Real
+        # streaks are smooth, gently curved arcs (a thin metal loop
+        # rotated about a wrist pivot), not zig-zag lines. Each stroke
+        # picks up inoculum from the previous quadrant and sweeps inward
+        # then outward in a Z-shape.
+        self._streak_paths = []
+        # Per-quadrant turbidity: Q1 confluent → Q4 invisible mat
+        path_intensities = [222, 215, 208, 0]  # 0 = no visible mat
+        path_widths      = [10, 6, 3, 0]       # px
+
+        for qi, (a_start, a_end) in enumerate(quadrant_angles):
+            if path_widths[qi] <= 0:
+                continue
+            n_strokes = self.rng.randint(3, 5)
+            prev_a_mid = (quadrant_angles[(qi - 1) % 4][0]
+                          + quadrant_angles[(qi - 1) % 4][1]) / 2
+            for s in range(n_strokes):
+                # Each stroke is a smooth arc from a pickup point in the
+                # previous quadrant, sweeping across the current quadrant.
+                pickup_a = prev_a_mid + self.rng.uniform(-0.25, 0.25)
+                pickup_r = self.rng.uniform(0.55, 0.85) * (self.plate_radius - 20)
+                end_a = self.rng.uniform(a_start + 0.1, a_end - 0.1)
+                end_r = self.rng.uniform(0.55, 0.88) * (self.plate_radius - 20)
+                # Curvature: arc bends through a control point at ~mid-radius
+                ctrl_a = (pickup_a + end_a) / 2 + self.rng.uniform(-0.15, 0.15)
+                ctrl_r = self.rng.uniform(0.30, 0.55) * (self.plate_radius - 20)
+                # Sample a quadratic Bezier in polar coords (smoother than
+                # raw angular sweep) → returns smooth arc, not zig-zag.
+                n_pts = 18
+                pts = []
+                for k in range(n_pts + 1):
+                    t = k / n_pts
+                    one_t = 1 - t
+                    aa = (one_t * one_t * pickup_a
+                          + 2 * one_t * t * ctrl_a
+                          + t * t * end_a)
+                    rr = (one_t * one_t * pickup_r
+                          + 2 * one_t * t * ctrl_r
+                          + t * t * end_r)
+                    # Tiny per-point jitter to break perfect Bezier
+                    aa += self.rng.normal(0, 0.012)
+                    rr += self.rng.normal(0, 1.5)
+                    pts.append((self.cx + rr * np.cos(aa),
+                                self.cy + rr * np.sin(aa)))
+                self._streak_paths.append({
+                    "pts": np.array(pts, dtype=np.int32),
+                    "intensity": path_intensities[qi],
+                    "width": path_widths[qi],
+                })
+
+        # ── Isolated / on-path colonies ─────────────────────────────────
+        # In Q1-Q2 most colonies are buried in the mat; in Q3-Q4 they're
+        # the dominant feature. Place colonies along the streak paths
+        # plus some scattered drift.
         for qi, (a_start, a_end) in enumerate(quadrant_angles):
             n_target = max(3, int(self.n_colonies * densities[qi]))
             placed = 0
@@ -315,11 +387,32 @@ class ColonySim:
                 if placed >= n_target:
                     break
 
-                angle = self.rng.uniform(a_start, a_end)
-                r_frac = self.rng.uniform(0.2, 0.9)
-                r_pos = r_frac * (self.plate_radius - max_r - 5)
-                x = self.cx + r_pos * np.cos(angle)
-                y = self.cy + r_pos * np.sin(angle)
+                # 70% along a path, 30% scattered drift
+                if self._streak_paths and self.rng.random() < 0.7:
+                    # Pick a path in this quadrant if any
+                    qpaths = [p for p in self._streak_paths
+                              if p["intensity"] > 0
+                              and self._point_in_quadrant(p["pts"][-1],
+                                                          a_start, a_end)]
+                    if qpaths:
+                        path = qpaths[self.rng.randint(0, len(qpaths))]
+                        idx = self.rng.randint(0, len(path["pts"]))
+                        bx, by = path["pts"][idx]
+                        # Jitter perpendicular to path
+                        x = bx + self.rng.normal(0, path["width"] * 0.7)
+                        y = by + self.rng.normal(0, path["width"] * 0.7)
+                    else:
+                        angle = self.rng.uniform(a_start, a_end)
+                        r_frac = self.rng.uniform(0.2, 0.9)
+                        r_pos = r_frac * (self.plate_radius - max_r - 5)
+                        x = self.cx + r_pos * np.cos(angle)
+                        y = self.cy + r_pos * np.sin(angle)
+                else:
+                    angle = self.rng.uniform(a_start, a_end)
+                    r_frac = self.rng.uniform(0.2, 0.9)
+                    r_pos = r_frac * (self.plate_radius - max_r - 5)
+                    x = self.cx + r_pos * np.cos(angle)
+                    y = self.cy + r_pos * np.sin(angle)
 
                 radius = min_r + self.rng.exponential(1.5)
                 radius = np.clip(radius, min_r, max_r * (1.0 - qi * 0.15))
@@ -332,6 +425,10 @@ class ColonySim:
                         ok = False
                         break
                 if not ok:
+                    continue
+
+                # Must stay inside dish
+                if not self._in_plate(x, y, margin=max_r + 5):
                     continue
 
                 is_blue = self.staining == "xgal" and self.rng.random() < self.blue_fraction
@@ -350,6 +447,15 @@ class ColonySim:
                 placed += 1
 
         self.n_colonies = len(self._colonies)
+
+    @staticmethod
+    def _point_in_quadrant(pt, a_start, a_end):
+        """Return True if pt = (x, y) lies inside the angular wedge."""
+        # Plate centered at (256, 256) by construction
+        dx = pt[0] - 256
+        dy = pt[1] - 256
+        a = np.arctan2(dy, dx) % (2 * np.pi)
+        return a_start <= a <= a_end
 
     def _generate_lawn_edge_colonies(self):
         """Generate visible individual colonies at zone boundaries.
@@ -501,6 +607,10 @@ class ColonySim:
         for disc in self.zone_discs:
             self._draw_disc(img, disc)
 
+        # Streak loop trajectories (rendered under colonies)
+        if self._streak_paths:
+            self._draw_streak_paths(img)
+
         # Draw individual colonies (for spread/streak plates)
         for c in self._colonies:
             self._draw_colony_bf(img, c)
@@ -522,41 +632,104 @@ class ColonySim:
     def _render_lawn(self, img, dish_mask):
         """Render a confluent bacterial lawn over the agar.
 
-        The lawn is a slightly brighter, textured layer over the agar.
-        Clear zones around antibiotic discs show agar underneath.
-        The zone boundary has a gradient (growth density fades near zone edge).
+        Real Kirby-Bauer plates have a turbid, opaque off-white lawn with
+        ~30-50 gray-level contrast against clear (zone-of-inhibition)
+        agar.  The lawn is patchy at 1-3 mm scales (uneven swab pressure
+        and wrist motion when spreading) and stippled at sub-mm scales
+        (individual confluent microcolonies).  Zone edges are not sharp:
+        antibiotic concentration falls off log-linearly with distance,
+        producing a 10-25 px gradient where growth thins out.
         """
-        # Create lawn texture: stippled pattern
         rng_lawn = np.random.RandomState(self.seed + 9500)
-        lawn = np.full_like(img, LAWN_COLOR, dtype=np.float32)
-        # Fine stipple (colony-scale texture)
-        stipple = rng_lawn.normal(0, 4.0, img.shape)
-        lawn += stipple
-        # Coarser growth variation (patches of denser/thinner growth)
-        coarse = rng_lawn.normal(0, 1.0, (64, 64))
-        coarse = cv2.resize(coarse, (self.width, self.height),
-                            interpolation=cv2.INTER_LINEAR)
-        lawn += coarse * 3.0
 
-        # Build zone mask: 0 inside zone (clear), 1 outside (lawn grows)
+        # Base lawn — heavily opaque
+        lawn = np.full_like(img, LAWN_COLOR, dtype=np.float32)
+
+        # Sub-mm stipple — individual microcolonies in the confluent mat
+        stipple = rng_lawn.normal(0, 5.0, img.shape)
+        lawn += stipple
+
+        # Mid-scale patchiness — uneven swab spreading (3-10 mm patches)
+        mid = rng_lawn.normal(0, 1.0, (32, 32))
+        mid = cv2.resize(mid, (self.width, self.height),
+                         interpolation=cv2.INTER_CUBIC)
+        lawn += mid * 6.0
+
+        # Streak marks from the cotton swab — long faint linear features
+        # crossing the dish at random angles. These are characteristic of
+        # spread-and-rotate swabbing technique.
+        for _ in range(rng_lawn.randint(3, 7)):
+            angle = rng_lawn.uniform(0, 2 * np.pi)
+            offset = rng_lawn.uniform(-self.plate_radius * 0.6,
+                                       self.plate_radius * 0.6)
+            # Line equation: x*cos + y*sin = c
+            Y, X = np.ogrid[:self.height, :self.width]
+            d = (X - self.cx) * np.cos(angle) + (Y - self.cy) * np.sin(angle) - offset
+            # Soft band ±3 px wide, +4 to +8 brightness
+            streak = np.exp(-(d / 4.0) ** 2) * rng_lawn.uniform(4, 8)
+            lawn += streak
+
+        # Build zone mask: 0 inside inhibition zone (clear agar), 1 in
+        # full lawn. Antibiotic diffusion gives a 15-25 px transition.
         zone_mask = np.ones((self.height, self.width), dtype=np.float32)
+        Y, X = np.ogrid[:self.height, :self.width]
         for disc in self.zone_discs:
             dx, dy = int(disc["x"]), int(disc["y"])
-            zone_r = int(disc["radius"])
-            # Create distance field from disc center
-            Y, X = np.ogrid[:self.height, :self.width]
+            zone_r = float(disc["radius"])
+            transition_w = max(8.0, zone_r * 0.3)  # wider transition for big zones
             dist = np.sqrt((X - dx)**2 + (Y - dy)**2).astype(np.float32)
-            # Smooth gradient at zone boundary (10px transition)
-            transition = np.clip((dist - zone_r + 10) / 10.0, 0, 1)
+            # Smooth sigmoid at zone boundary
+            transition = np.clip(
+                (dist - zone_r + transition_w) / transition_w, 0, 1
+            )
             zone_mask = np.minimum(zone_mask, transition)
 
-        # Apply lawn only inside dish, respecting zone clearings
+        # Build clear-zone agar layer (darker than ambient agar — clear
+        # regions back-scatter less light from the bench surface).
+        agar_layer = img.astype(np.float32)
+        clear_layer = agar_layer + (LAWN_CLEAR - AGAR_LB)  # shift darker
+
+        # Three-way blend: outside dish → unchanged, inside dish + lawn
+        # area → bright lawn, inside dish + zone center → clear/dark agar.
         dish_f = (dish_mask / 255.0).astype(np.float32)
         lawn_layer = np.clip(lawn, 0, 255)
-        agar_layer = img.astype(np.float32)
-        # Blend: inside zone → agar, outside zone → lawn
-        blended = agar_layer * (1 - zone_mask * dish_f) + lawn_layer * (zone_mask * dish_f)
+
+        # First substitute the agar inside the dish with the darker clear
+        # version where the zone is fully clear (zone_mask=0); fade back
+        # to the original agar away from any zone.
+        agar_in_dish = agar_layer * (1 - dish_f) + (
+            clear_layer * (1 - zone_mask) + agar_layer * zone_mask
+        ) * dish_f
+
+        blended = agar_in_dish * (1 - zone_mask * dish_f) + lawn_layer * (zone_mask * dish_f)
         np.copyto(img, np.clip(blended, 0, 255).astype(np.uint8))
+
+    def _draw_streak_paths(self, img):
+        """Draw inoculation-loop trajectories as bacterial mats.
+
+        Each path is a polyline traced by the loop; bacterial growth
+        along the path produces a visible turbid streak (Q1 confluent,
+        Q2 thinner, Q3 faint, Q4 invisible).
+        """
+        for path in self._streak_paths:
+            pts = path["pts"]
+            intensity = path["intensity"]
+            width = path["width"]
+            if intensity <= 0 or len(pts) < 2:
+                continue
+            # Slightly jittered intensity per stroke
+            jitter = self.rng.randint(-6, 7)
+            v = int(np.clip(intensity + jitter, 0, 255))
+            # Draw thick polyline = bacterial mat. Anti-alias for smooth edge.
+            for i in range(len(pts) - 1):
+                cv2.line(img, tuple(pts[i]), tuple(pts[i + 1]),
+                         v, width, lineType=cv2.LINE_AA)
+            # Brighter inner core (the densest growth along the loop)
+            if width >= 5:
+                for i in range(len(pts) - 1):
+                    cv2.line(img, tuple(pts[i]), tuple(pts[i + 1]),
+                             min(255, v + 8), max(1, width // 2),
+                             lineType=cv2.LINE_AA)
 
     def _draw_disc(self, img, disc):
         """Draw an antibiotic paper disc with realistic appearance."""
