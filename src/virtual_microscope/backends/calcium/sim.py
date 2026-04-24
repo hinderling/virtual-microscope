@@ -121,9 +121,16 @@ class CalciumSim(SimBase):
         self._response_threshold = self.rng.uniform(0.0, 0.25, n_cells)
         self._build_voronoi()
 
-        # Optogenetic stimulation
+        # Optogenetic stimulation. stim_strength is integrated as
+        # ``pde_dt * stim_strength`` per PDE substep. Resting u ≈ -1.0;
+        # FHN fires when u crosses ≈ 0 (the unstable middle branch of
+        # the cubic nullcline). At a typical scenario steps_per_snap=3
+        # (PDE substeps per snap), 0.005 × 50 × 3 = 0.75 u-units of
+        # net deposit per snap → fires in ~5 snaps. Previous default of
+        # 2.0 gave 0.03/snap and never crossed threshold within a
+        # normal acquisition; ch581 lost a graded round to this.
         self._stim_mask = None        # bool array on SIM_SIZE grid
-        self._stim_strength = 2.0     # supra-threshold stimulus
+        self._stim_strength = 50.0    # supra-threshold stimulus
         self._inhibit_strength = 2.5  # sub-threshold clamp for wave blocking
         self._slm_mode = 0            # 0 = excite, 1 = inhibit
 
