@@ -107,15 +107,28 @@ class MitoSim(SimBase):
     def _generate_network(self, n_tubules: int, fragmentation: float):
         """Generate mitochondrial network with branching junctions.
 
-        First creates independent seed tubules, then adds branches that
-        sprout from midpoints of existing tubules (Y-junctions). This
-        produces a connected graph-like network rather than isolated lines.
+        Phase 0: dense perinuclear ring of short tubules hugging the
+        nuclear envelope (real mito density is highest here — see
+        BMC Biology 2013, MitoGraph studies).
+        Phase 1: independent seed tubules through cytoplasm.
+        Phase 2: Y-junction branches sprouting from existing tubules.
         """
         self._tubules = []
         margin = self._nuc_radius + 10
 
-        # Phase 1: seed tubules (60% of total)
-        n_seeds = max(10, int(n_tubules * 0.6))
+        # Phase 0: perinuclear ring (dense, ~25% of total)
+        # Real cells show MitoTracker brightest in a 5-10 µm ring around
+        # the nucleus where mitos are tethered to the outer nuclear
+        # envelope. Without this the immediate perinuclear region renders
+        # as a black halo, contradicting every published reference.
+        n_perinuc = max(8, int(n_tubules * 0.25))
+        for _ in range(n_perinuc):
+            tubule = self._perinuclear_tubule(fragmentation)
+            if tubule is not None:
+                self._tubules.append(tubule)
+
+        # Phase 1: seed tubules through cytoplasm (50% of total)
+        n_seeds = max(10, int(n_tubules * 0.5))
         for _ in range(n_seeds):
             for _attempt in range(50):
                 tubule = self._random_tubule(margin, fragmentation)
@@ -123,14 +136,93 @@ class MitoSim(SimBase):
                     self._tubules.append(tubule)
                     break
 
-        # Phase 2: branch tubules from existing (40% of total)
-        n_branches = n_tubules - n_seeds
+        # Phase 2: branch tubules from existing (remainder)
+        n_branches = max(0, n_tubules - n_perinuc - n_seeds)
         for _ in range(n_branches):
             if not self._tubules:
                 break
             branch = self._branch_from_existing(fragmentation)
             if branch is not None:
                 self._tubules.append(branch)
+
+    def _perinuclear_tubule(self, fragmentation: float):
+        """Generate a short tubule hugging the nuclear envelope.
+
+        Sits in a tight ring 2-12 px outside the nucleus and runs
+        roughly tangential to the envelope. Brightness biased upward
+        (perinuclear mitos are healthier / higher Δψ on average).
+        """
+        cx, cy = self._cell_cx, self._cell_cy
+        r_nuc = self._nuc_radius
+        r_cell = self._cell_radius
+
+        angle = self.rng.uniform(0, 2 * math.pi)
+        # ring inner edge ~3 px from nuclear envelope, ~10 px wide
+        d_off = self.rng.uniform(3, 12)
+        x1 = cx + (r_nuc + d_off) * math.cos(angle)
+        y1 = cy + (r_nuc + d_off) * math.sin(angle)
+        if not self._in_cytoplasm_loose(x1, y1):
+            return None
+
+        # Short tangential tubule — perinuclear mitos are short, beaded
+        if self.rng.random() < fragmentation:
+            length = self.rng.uniform(6, 14)
+        else:
+            length = self.rng.uniform(12, 28)
+        # Direction: tangent to envelope ± mild scatter
+        radial_angle = math.atan2(y1 - cy, x1 - cx)
+        direction = radial_angle + math.pi / 2 + self.rng.normal(0, 0.25)
+        if self.rng.random() < 0.5:
+            direction += math.pi  # randomize tangent sign
+
+        n_points = max(3, int(length / 4))
+        points = [(x1, y1)]
+        x, y = x1, y1
+        step = length / n_points
+        for _ in range(1, n_points):
+            direction += self.rng.normal(0, 0.18)  # gentle curvature
+            x += step * math.cos(direction)
+            y += step * math.sin(direction)
+            # Stay in the perinuclear ring: deflect tangentially if
+            # we drift too far in or out.
+            dx, dy = x - cx, y - cy
+            d = math.sqrt(dx * dx + dy * dy)
+            if d < r_nuc + 2:
+                # push out along radial
+                x = cx + (r_nuc + 2.5) * dx / max(d, 1e-3)
+                y = cy + (r_nuc + 2.5) * dy / max(d, 1e-3)
+            elif d > r_nuc + 18:
+                x = cx + (r_nuc + 16) * dx / max(d, 1e-3)
+                y = cy + (r_nuc + 16) * dy / max(d, 1e-3)
+            elif d > r_cell - 6:
+                x = cx + (r_cell - 8) * dx / max(d, 1e-3)
+                y = cy + (r_cell - 8) * dy / max(d, 1e-3)
+            points.append((x, y))
+
+        # Perinuclear mitos: thicker on average, brighter (higher Δψ)
+        width = self.rng.uniform(3.5, 6.5)
+        if self.rng.random() < 0.08:
+            brightness = self.rng.uniform(70, 110)  # rare dim
+        else:
+            brightness = self.rng.uniform(170, 250)  # bright
+
+        return {
+            "points": points,
+            "width": width,
+            "brightness": brightness,
+            "alive": True,
+        }
+
+    def _in_cytoplasm_loose(self, x, y):
+        """Cytoplasm test that allows points right up against the nuclear
+        envelope (used by perinuclear ring generator)."""
+        dx_c = x - self._cell_cx
+        dy_c = y - self._cell_cy
+        dist_cell = math.sqrt(dx_c * dx_c + dy_c * dy_c)
+        dx_n = x - self._nuc_cx
+        dy_n = y - self._nuc_cy
+        dist_nuc = math.sqrt(dx_n * dx_n + dy_n * dy_n)
+        return dist_cell < self._cell_radius - 5 and dist_nuc > self._nuc_radius + 1.5
 
     def _random_tubule(self, margin: float, fragmentation: float):
         """Generate a single random tubule inside the cell, outside the nucleus."""
@@ -702,9 +794,14 @@ class MitoSim(SimBase):
             np.float32
         )
         cyto = (dist_cell < cr) & (dist_nuc > nr)
-        # Perinuclear gradient: brighter background closer to nucleus
-        peri_frac = np.clip(1.0 - (dist_nuc - nr) / (cr - nr), 0, 1)
-        bg_level = 5 + 12 * peri_frac * psi_scale
+        # Perinuclear gradient: brighter background closer to nucleus.
+        # Use a steeper falloff (square the perinuclear fraction) so the
+        # brightest dye background hugs the nuclear envelope rather than
+        # spreading uniformly across cytoplasm. Also bump the peak level
+        # so the perinuclear ring is visible at viewport scale.
+        peri_norm = np.clip(1.0 - (dist_nuc - nr) / (cr - nr), 0, 1)
+        peri_frac = peri_norm ** 1.8  # steeper toward envelope
+        bg_level = 6 + 28 * peri_frac * psi_scale
         img[cyto] = bg_level[cyto]
 
         # Granular cytoplasmic texture (ER, vesicles, out-of-plane organelles)
