@@ -564,18 +564,21 @@ class CelegansSim(SimBase):
             if tlen > 1e-6:
                 tang = tang / tlen
                 norm = np.array([-tang[1], tang[0]])
-                grinder_r = int(bulb_r * 0.55)
-                # Three short dark dashes at angles (teeth)
-                for ang in (-0.6, 0.0, 0.6):
+                # Grinder body: small dark cup at the centre of the bulb
+                cv2.circle(img, (bx, by), max(2, int(bulb_r * 0.40)),
+                           (85, 80, 70), -1, cv2.LINE_AA)
+                # Three short refractile teeth (subtle, single-px wide)
+                grinder_r = int(bulb_r * 0.40)
+                for ang in (-0.7, 0.0, 0.7):
                     dx = np.cos(ang) * tang + np.sin(ang) * norm
-                    p1 = bp + dx * (grinder_r * 0.5)
-                    p2 = bp + dx * (grinder_r * 0.95)
+                    p1 = bp + dx * (grinder_r * 0.30)
+                    p2 = bp + dx * (grinder_r * 0.90)
                     cv2.line(img, (int(p1[0]), int(p1[1])),
                              (int(p2[0]), int(p2[1])),
-                             (60, 55, 45), 2, cv2.LINE_AA)
-                # Bright lumen reflection in centre
-                cv2.circle(img, (bx, by), max(1, int(bulb_r * 0.13)),
-                           (175, 170, 160), -1, cv2.LINE_AA)
+                             (95, 90, 80), 1, cv2.LINE_AA)
+                # Bright lumen reflection in centre (small, soft)
+                cv2.circle(img, (bx, by), max(1, int(bulb_r * 0.10)),
+                           (165, 160, 150), -1, cv2.LINE_AA)
 
         # ── Intestine: dark granular with transverse cell-cell junctions ──
         gut_start = int(n * 0.18)
@@ -793,48 +796,69 @@ class CelegansSim(SimBase):
         cv2.fillPoly(img, [outline], (35, 35, 35))
 
         # Two muscle quadrants: bright bands offset from the midline
-        # (sub-lateral), tapered with width profile.  Periodic intensity
-        # modulation simulates sarcomeric registration.
-        rng = self._noise_rng
-        # Sample sarcomere phase per-cell with proper RNG (no hash(int))
-        sarc_period_segs = 3.0  # bands every ~3 segments → low freq
-
+        # (sub-lateral), tapered with width profile. Each quadrant is
+        # rendered as a smooth filled polygon plus a centerline stroke
+        # to add interior brightness, then sparse oblique striations
+        # spaced over a longer period so they don't tile every segment.
         for side in (+1, -1):
-            band_left = []
-            band_right = []
-            band_intensities = []
+            band_outer = []
+            band_inner = []
+            band_centerline = []
+            valid_indices = []
             for i in range(n):
                 w = self._width_profile[i] / 2.0
-                # Place band at ~55% of half-width from centerline
-                offset_outer = w * 0.85
-                offset_inner = w * 0.30
-                # Skip very narrow tip regions — no muscle there
-                if w < 2.0:
+                if w < 2.5:
                     continue
+                offset_outer = w * 0.88
+                offset_inner = w * 0.32
+                offset_center = w * 0.60
                 p_outer = body[i] + normals[i] * (side * offset_outer)
                 p_inner = body[i] + normals[i] * (side * offset_inner)
-                band_left.append(p_outer)
-                band_right.append(p_inner)
-                # Sarcomeric brightness modulation
-                phase = 2 * np.pi * i / sarc_period_segs
-                band_intensities.append(0.65 + 0.35 * np.sin(phase))
+                p_center = body[i] + normals[i] * (side * offset_center)
+                band_outer.append(p_outer)
+                band_inner.append(p_inner)
+                band_centerline.append(p_center)
+                valid_indices.append(i)
 
-            if len(band_left) < 3:
+            if len(band_outer) < 3:
                 continue
-            # Fill the band as a single polygon (base muscle fluorescence)
-            band_poly = np.array(band_left + band_right[::-1], dtype=np.int32)
-            cv2.fillPoly(img, [band_poly], (110, 110, 110))
 
-            # Striations: short transverse strokes across the band, with
-            # per-segment intensity from band_intensities
-            for k in range(len(band_left)):
-                bi = int(160 + 70 * band_intensities[k])
-                bi = max(40, min(230, bi))
-                p1 = tuple(band_left[k].astype(np.int32))
-                p2 = tuple(band_right[k].astype(np.int32))
-                # Only draw every other segment to avoid solid look
-                if k % 2 == 0:
-                    cv2.line(img, p1, p2, (bi, bi, bi), 1, cv2.LINE_AA)
+            # Smooth muscle quadrant fill (base brightness)
+            band_poly = np.array(band_outer + band_inner[::-1], dtype=np.int32)
+            cv2.fillPoly(img, [band_poly], (115, 115, 115))
+
+            # Brighter centerline stroke (highlights the muscle ridge)
+            centerline = np.array(band_centerline, dtype=np.int32)
+            if len(centerline) > 1:
+                cv2.polylines(img, [centerline], isClosed=False,
+                              color=(165, 165, 165), thickness=2,
+                              lineType=cv2.LINE_AA)
+
+            # Sparse oblique sarcomeric striations: every ~6 segments,
+            # angled relative to the band normal (real sarcomeres are
+            # obliquely striated in C. elegans body-wall muscle).
+            stride = 6
+            for k in range(2, len(valid_indices) - 2, stride):
+                idx_local = k
+                # Add a sub-stride jitter so striations aren't perfectly
+                # aligned across both quadrants (would read as banding)
+                phase = (valid_indices[idx_local] + (0 if side > 0 else 3))
+                if phase % stride != 0:
+                    continue
+                p_o = band_outer[idx_local]
+                p_i = band_inner[idx_local]
+                # Rotate slightly along band axis for oblique look
+                if idx_local + 1 < len(band_outer):
+                    p_o2 = band_outer[idx_local + 1]
+                    p_i2 = band_inner[idx_local + 1]
+                    p1 = (p_o + p_o2) * 0.5
+                    p2 = (p_i + p_i2) * 0.5
+                else:
+                    p1, p2 = p_o, p_i
+                cv2.line(img,
+                         (int(p1[0]), int(p1[1])),
+                         (int(p2[0]), int(p2[1])),
+                         (190, 190, 190), 1, cv2.LINE_AA)
 
         # Seam cells: bright spots along the lateral edge. Layout is
         # precomputed at __init__ to keep the cells stable frame-to-frame.
