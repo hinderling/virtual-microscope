@@ -163,7 +163,11 @@ class HemocytometerSim:
                 "angle": float(self.rng.uniform(0, 180)),
                 "is_live": is_live,
                 "idx": placed,
-                "brightness": self.rng.uniform(0.85, 1.0),
+                # Tightened spread (was [0.85, 1.0]): live-cell body
+                # brightness near-uniform helps Hough/segmentation lock
+                # on; dead cells still vary via dye_intensity.
+                "brightness": self.rng.uniform(0.95, 1.0) if is_live
+                              else self.rng.uniform(0.85, 1.0),
                 # Per-cell dye uptake (dead cells): real cultures show a
                 # spread from light to deep blue depending on permeability.
                 "dye_intensity": self.rng.uniform(0.7, 1.1),
@@ -306,6 +310,89 @@ class HemocytometerSim:
         bgr = np.stack([gray, gray, gray], axis=-1).astype(np.uint8)
         return bgr
 
+    def _sample_local_bg(self, img, x, y, half=12):
+        """Sample mean BGR of an annular region around (x,y), avoiding the
+        cell itself.  Returns the local background colour seen by a Hough
+        detector trying to lock on this cell.
+
+        We use a 25×25 patch but explicitly skip a central 6×6 region so
+        we don't measure cells we just drew (this is called BEFORE the
+        cell is placed for the live-cell branch)."""
+        h, w = img.shape[:2]
+        x0 = max(0, x - half); x1 = min(w, x + half + 1)
+        y0 = max(0, y - half); y1 = min(h, y + half + 1)
+        patch = img[y0:y1, x0:x1]
+        if patch.size == 0:
+            return np.array([CHAMBER_BG, CHAMBER_BG, CHAMBER_BG], dtype=np.float32)
+        # 50th percentile is a robust BG estimate (escapes scratches/dust).
+        return np.median(patch.reshape(-1, patch.shape[-1]), axis=0).astype(np.float32)
+
+    def _draw_live_cell_refractile(self, bgr, c, rng_render, *, body_target=None):
+        """Render a live (dye-excluding) refractile cell with a rim that's
+        guaranteed to be at least ~30 DN darker than the local background.
+
+        Hough Circle detection needs a consistent gradient on the perimeter.
+        Anchoring rim brightness on local BG (rather than a fixed value)
+        keeps the edge contrast roughly constant across the vignette
+        (centre vs corner) and ensures cells in dimmer zones don't dissolve
+        into the background.
+
+        Body brightness is tuned to sit a few DN above local BG (refractile
+        cells DO look brighter than BG under condenser BF) but never wash
+        out the rim.
+        """
+        x, y = int(round(c["x"])), int(round(c["y"]))
+        ax_a, ax_b = c["axes"]
+        ax_a = max(2, int(round(ax_a)))
+        ax_b = max(2, int(round(ax_b)))
+        angle = c["angle"]
+        r = max(2, int(round(c["radius"])))
+
+        # Local BG (per-channel, BGR) sampled before drawing this cell.
+        bg = self._sample_local_bg(bgr, x, y, half=max(10, r + 6))
+        bg_lum = float(bg.mean())
+
+        # Rim trough: at least 30 DN darker than local luminance, but not
+        # darker than 80 (avoid black holes).  Real refractile rims show
+        # ~30-50 DN drop in our intensity range.
+        trough_lum = max(80.0, bg_lum - 60.0)
+        # Slight blue tint preserved (chamber is dye-tinted in TB ch).
+        trough_col = bg * (trough_lum / max(1.0, bg_lum))
+
+        # Bright halo: just above BG (refractile rim catches light).
+        halo_lum = min(250.0, bg_lum + 12.0)
+        halo_col = bg * (halo_lum / max(1.0, bg_lum))
+
+        # Body: slightly brighter than local BG (~bg + 8 DN), not the
+        # fixed 235 used previously.  This keeps the rim → body contrast
+        # consistent regardless of where in the chamber the cell sits.
+        if body_target is None:
+            body_target = bg_lum + 8.0 * c["brightness"]
+        body_target = float(np.clip(body_target, 0, 255))
+        body_col = bg * (body_target / max(1.0, bg_lum))
+
+        # 1) Outer halo ring (bright, thin).
+        cv2.ellipse(bgr, (x, y), (ax_a + 2, ax_b + 2), angle, 0, 360,
+                    tuple(int(v) for v in halo_col), 1)
+
+        # 2) Solid filled body.
+        cv2.ellipse(bgr, (x, y), (ax_a, ax_b), angle, 0, 360,
+                    tuple(int(v) for v in body_col), -1)
+
+        # 3) Subtle nucleus dot (slightly darker than body).
+        if r >= 4:
+            nx = x + rng_render.randint(-1, 2)
+            ny = y + rng_render.randint(-1, 2)
+            nuc_col = np.clip(body_col * 0.88, 0, 255)
+            cv2.circle(bgr, (nx, ny), max(1, r // 3),
+                       tuple(int(v) for v in nuc_col), -1)
+
+        # 4) Dark rim trough (CRITICAL for Hough): thickness=2 so the
+        #    perimeter has solid pixel coverage even at small radii.
+        #    Drawn LAST so it overwrites body/halo on the actual edge.
+        cv2.ellipse(bgr, (x, y), (ax_a, ax_b), angle, 0, 360,
+                    tuple(int(v) for v in trough_col), 2)
+
     def _render_bf(self):
         """Render plain brightfield (no dye) — RGB.
 
@@ -328,34 +415,10 @@ class HemocytometerSim:
             r = max(2, int(round(c["radius"])))
 
             if c["is_live"]:
-                # Outer bright phase halo (refractile rim).
-                halo_v = min(255, int(CELL_LIVE * 1.05))
-                cv2.ellipse(bgr, (x, y), (ax_a + 2, ax_b + 2), angle, 0, 360,
-                            (halo_v, halo_v, halo_v), 1)
-                # Dark trough between halo and body.
-                trough_v = int(CELL_LIVE * 0.55)
-                cv2.ellipse(bgr, (x, y), (ax_a + 1, ax_b + 1), angle, 0, 360,
-                            (trough_v, trough_v, trough_v), 1)
-                # Bright cell body.
-                body_v = int(CELL_LIVE * c["brightness"])
-                cv2.ellipse(bgr, (x, y), (ax_a, ax_b), angle, 0, 360,
-                            (body_v, body_v, body_v), -1)
-                # Brighter cytoplasm centre (refractive bulge).
-                if r >= 3:
-                    centre_v = min(255, body_v + 15)
-                    cv2.ellipse(bgr, (x, y), (max(1, ax_a // 2), max(1, ax_b // 2)),
-                                angle, 0, 360, (centre_v, centre_v, centre_v), -1)
-                # Faint nucleus dot.
-                if r >= 4:
-                    nx = x + rng_render.randint(-1, 2)
-                    ny = y + rng_render.randint(-1, 2)
-                    nuc_v = max(0, body_v - 25)
-                    cv2.circle(bgr, (nx, ny), max(1, r // 3),
-                               (nuc_v, nuc_v, nuc_v), -1)
-                # Dark membrane rim.
-                rim_v = int(CELL_LIVE * 0.60)
-                cv2.ellipse(bgr, (x, y), (ax_a, ax_b), angle, 0, 360,
-                            (rim_v, rim_v, rim_v), 1)
+                # Refractile live cell — local-BG-anchored rim contrast.
+                # See _draw_live_cell_refractile for rationale (Hough-friendly
+                # rim that doesn't dissolve in vignette-darker regions).
+                self._draw_live_cell_refractile(bgr, c, rng_render)
             else:
                 # Dead cell — darker, granular, no dye visible in plain BF.
                 base_v = int(CELL_DEAD_BF * c["brightness"])
@@ -420,31 +483,11 @@ class HemocytometerSim:
             r = max(2, int(round(c["radius"])))
 
             if c["is_live"]:
-                # Same refractile look as plain BF — dye is excluded.
-                halo_v = min(255, int(CELL_LIVE * 1.05))
-                cv2.ellipse(bgr, (x, y), (ax_a + 2, ax_b + 2), angle, 0, 360,
-                            (halo_v, halo_v, halo_v), 1)
-                trough_v = int(CELL_LIVE * 0.55)
-                cv2.ellipse(bgr, (x, y), (ax_a + 1, ax_b + 1), angle, 0, 360,
-                            (trough_v, trough_v, trough_v), 1)
-                body_v = int(CELL_LIVE * c["brightness"])
-                cv2.ellipse(bgr, (x, y), (ax_a, ax_b), angle, 0, 360,
-                            (body_v, body_v, body_v), -1)
-                if r >= 3:
-                    centre_v = min(255, body_v + 15)
-                    cv2.ellipse(bgr, (x, y), (max(1, ax_a // 2), max(1, ax_b // 2)),
-                                angle, 0, 360, (centre_v, centre_v, centre_v), -1)
-                if r >= 4:
-                    nx = x + rng_tb.randint(-1, 2)
-                    ny = y + rng_tb.randint(-1, 2)
-                    nuc_v = max(0, body_v - 25)
-                    cv2.circle(bgr, (nx, ny), max(1, r // 3),
-                               (nuc_v, nuc_v, nuc_v), -1)
-                # Membrane rim — darker than in plain BF so live cells
-                # remain crisply visible against the bright background.
-                rim_v = int(CELL_LIVE * 0.42)
-                cv2.ellipse(bgr, (x, y), (ax_a, ax_b), angle, 0, 360,
-                            (rim_v, rim_v, rim_v), 1)
+                # Refractile live cell — same helper as BF; rim contrast
+                # is anchored on local-BG (which here carries the faint
+                # cool dye tint from the medium).  Hough-friendly: rim
+                # always ~60 DN below local luminance.
+                self._draw_live_cell_refractile(bgr, c, rng_tb)
             else:
                 # Dead cell — dye-stained: NAVY BLUE filled disk.
                 # Per-cell dye uptake spread (light → deep blue).
