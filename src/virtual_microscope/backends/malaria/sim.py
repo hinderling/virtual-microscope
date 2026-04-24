@@ -45,34 +45,39 @@ class MalariaSmearSim(SimBase):
     """
 
     # Parasite stage parameters (RGB Giemsa colors)
+    # Literature: chromatin = deep red-purple (Romanowsky stain on DNA);
+    # cytoplasm = pale-to-deep blue (methylene blue azure complex). The
+    # earlier pure-magenta chromatin was too saturated — real Giemsa is
+    # warm purple, never neon pink. Refs: CDC DPDx Pfalciparum_benchaid,
+    # WHO GIEMSA STAINING SOP 07a.
     PARASITE_STAGES = {
         "ring": {
             "fraction": 0.70,        # most common in peripheral blood
             "size_ratio": 0.25,      # ~1/5 of RBC diameter (CDC guideline)
             "chromatin_dots": (1, 2), # number of chromatin dots
             "color_cyto": (160, 175, 210),     # pale blue cytoplasm
-            "color_chromatin": (170, 35, 65),   # vivid red-magenta chromatin
+            "color_chromatin": (130, 40, 90),   # deep red-purple (Giemsa chromatin)
         },
         "trophozoite": {
             "fraction": 0.10,        # less common (sequestered)
             "size_ratio": 0.60,
             "chromatin_dots": (1, 1),
             "color_cyto": (120, 140, 195),     # denser blue
-            "color_chromatin": (160, 30, 60),
+            "color_chromatin": (120, 35, 85),   # deep red-purple
         },
         "schizont": {
             "fraction": 0.05,        # rare in peripheral blood
             "size_ratio": 0.85,
             "chromatin_dots": (8, 24),  # merozoites (real: 8-32, typically 8-24)
             "color_cyto": (140, 155, 200),
-            "color_chromatin": (165, 35, 65),
+            "color_chromatin": (125, 40, 90),
         },
         "gametocyte": {
             "fraction": 0.15,        # distinctive banana shape
             "size_ratio": 1.1,       # fills/extends beyond RBC
             "chromatin_dots": (1, 1),
             "color_cyto": (100, 115, 180),     # deep blue-purple
-            "color_chromatin": (160, 30, 60),
+            "color_chromatin": (115, 35, 80),   # deep red-purple
         },
     }
 
