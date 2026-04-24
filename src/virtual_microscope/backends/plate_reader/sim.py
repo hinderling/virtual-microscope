@@ -184,24 +184,41 @@ class PlateReaderSim:
     def _make_edge_factor(self) -> np.ndarray:
         """Per-well multiplier capturing evaporation / edge-temperature loss.
 
-        Outer ring (row A/H, col 1/12): ~0.70 (30% loss).
-        Second ring (row B/G, col 2/11): ~0.88 (12% loss).
+        ASSAY-TYPE AWARE direction:
+          * Absorbance assays (MTT, ELISA): evaporation CONCENTRATES the
+            chromogen → edge wells read HIGHER absorbance.  Chen 2005
+            (PMID 16086264) reports +52% in MTS edge wells; we use 1.20-1.40.
+          * Fluorescence / luminescence with adherent cells: evaporation
+            stresses cells → fewer viable cells → edge wells read LOWER.
+            Lundholt 2003 / Walzl 2014 report 25-35% loss; we use 0.65-0.78.
+
+        Outer ring (row A/H, col 1/12): full magnitude.
+        Second ring (rows B/G, cols 2/11): partial magnitude.
         Interior 4x8 block: ~1.0.
         Random per-well jitter so the pattern isn't perfectly symmetric.
         """
         rng = np.random.default_rng(self._seed + 200)
         factor = np.ones((N_ROWS, N_COLS), dtype=np.float64)
+        absorbance = (self._readout != "luminescence")
         for r in range(N_ROWS):
             for c in range(N_COLS):
                 d_row = min(r, N_ROWS - 1 - r)
                 d_col = min(c, N_COLS - 1 - c)
                 d = min(d_row, d_col)
-                if d == 0:        # outermost ring
-                    base = rng.uniform(0.65, 0.78)
-                elif d == 1:      # second ring
-                    base = rng.uniform(0.84, 0.92)
-                else:             # interior
-                    base = rng.uniform(0.98, 1.02)
+                if absorbance:
+                    if d == 0:    # outermost — concentrated chromogen
+                        base = rng.uniform(1.20, 1.40)
+                    elif d == 1:  # second ring
+                        base = rng.uniform(1.06, 1.14)
+                    else:
+                        base = rng.uniform(0.98, 1.02)
+                else:  # luminescence/fluorescence — viability loss
+                    if d == 0:
+                        base = rng.uniform(0.65, 0.78)
+                    elif d == 1:
+                        base = rng.uniform(0.84, 0.92)
+                    else:
+                        base = rng.uniform(0.98, 1.02)
                 factor[r, c] = base
         return factor
 
@@ -346,11 +363,17 @@ class PlateReaderSim:
         rng = np.random.default_rng(self._seed + 100)
         # Low OD background with slight noise
         base_od = rng.uniform(0.04, 0.12, (N_ROWS, N_COLS))
-        # Apply the same edge effect + reader gradient as the primary plate.
-        # Edge wells have higher reference OD because evaporation concentrates
-        # the medium → both wavelengths see the meniscus / path-length change.
-        # We invert: lower edge_factor (more evaporation) → higher reference.
-        evap_boost = 1.0 + (1.0 - self._edge_factor) * 0.5  # max +17% at edges
+        # Apply the same reader gradient as the primary plate (both
+        # wavelengths share LED/detector path).  For evaporation: edge
+        # wells have higher OD at all wavelengths because the concentrated
+        # medium has a higher path-length absorbance.  Independent of
+        # whether the primary edge_factor is >1 (absorbance) or <1
+        # (fluorescence), evaporation always boosts reference OD.
+        if (self._edge_factor > 1.0).any():
+            # Absorbance edge_factor: use it directly (already >1 at edges).
+            evap_boost = 1.0 + (self._edge_factor - 1.0) * 0.5
+        else:
+            evap_boost = 1.0 + (1.0 - self._edge_factor) * 0.5
         ref_od = base_od * evap_boost * self._reader_gradient
         # Per-well reader noise (small)
         ref_od *= 1.0 + rng.normal(0.0, 0.04, (N_ROWS, N_COLS))
