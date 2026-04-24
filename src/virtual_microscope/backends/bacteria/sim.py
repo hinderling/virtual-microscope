@@ -764,6 +764,30 @@ class BacteriaSim(SimBase):
                 img[:, :, c] = np.clip(img[:, :, c].astype(np.float32) + texture,
                                        bg - 6, bg + 6).astype(np.uint8)
 
+            # Background debris: small dark/light specks for realism (real
+            # bacterial slides always have dust, cell debris, salt crystals,
+            # and out-of-focus contaminants). Fixed seed for stationary
+            # debris that doesn't twinkle frame-to-frame.
+            debris_rng = np.random.default_rng(101)
+            n_debris = max(8, (self._ih * self._iw) // 40000)
+            for _ in range(n_debris):
+                dx = int(debris_rng.integers(0, self._iw))
+                dy = int(debris_rng.integers(0, self._ih))
+                # Mix of dark debris (organic specks, ~bg-30) and bright
+                # ones (refractile crystals, ~bg+25). Small + irregular.
+                if debris_rng.random() < 0.6:
+                    val = int(bg - debris_rng.integers(15, 35))
+                else:
+                    val = int(bg + debris_rng.integers(15, 30))
+                # Random tiny ellipse for irregular speck shape
+                rx = int(debris_rng.integers(1, max(2, s)))
+                ry = int(debris_rng.integers(1, max(2, s)))
+                ang = float(debris_rng.uniform(0, 360))
+                cv2.ellipse(img, (dx, dy), (rx, ry), ang, 0, 360,
+                            (val, val, val), -1)
+            # Soften debris edges to merge with PC halo aesthetic
+            img = cv2.GaussianBlur(img, (0, 0), 0.7)
+
         # Draw antibiotic disks (lighter agar + white disk)
         for cx, cy, radius, strength in self._antibiotic_disks:
             dcx, dcy = self._s(cx), self._s(cy)
@@ -837,14 +861,33 @@ class BacteriaSim(SimBase):
         return img
 
     def _render_gfp_full(self) -> np.ndarray:
-        """GFP fluorescence: bright capsule-shaped rods at internal resolution.
+        """GFP fluorescence: bright rods with diffuse halo on autofluor background.
 
-        If GFP expression dynamics are enabled, brightness is proportional
-        to each cell's gfp_expression level.
+        Real GFP-expressing E. coli at high mag show:
+          - faint diffuse halo around each cell (out-of-focus contribution
+            from the cell at adjacent z-planes; ~10-15% of cell brightness)
+          - faint cytoplasmic autofluor baseline across the whole field
+            (~3-7/255), not pure black
+          - per-cell brightness heterogeneity (population-level expression
+            noise, ~15-25% CV in clonal cultures: Elowitz 2002)
+          - slight intracellular non-uniformity from focal plane / nucleoid
+            occlusion of cytoplasmic GFP
+
+        References: Elowitz et al. 2002 (Science); Cormack 1996 (GFPmut3);
+        Chalfie et al. on E. coli GFP expression.
         """
-        # Low autofluorescence background (real media autofluoresce slightly)
-        img = np.full((self._ih, self._iw, 3), 4, dtype=np.uint8)
+        # Low autofluorescence background — real media + cellular autofluor
+        # produce a small but non-zero baseline that's visible at high gain.
+        img = np.full((self._ih, self._iw, 3), 6, dtype=np.uint8)
         has_expression = self._gfp_induced or self._gfp_basal_expression > 0
+
+        if self._ih > 0:
+            bg_rng = np.random.default_rng(44)
+            bg_noise = bg_rng.normal(0, 1.5, (self._ih, self._iw)).astype(np.float32)
+            bg_noise = cv2.GaussianBlur(bg_noise, (0, 0), 6.0)
+            for c in range(3):
+                img[:, :, c] = np.clip(img[:, :, c].astype(np.float32) + bg_noise,
+                                       2, 14).astype(np.uint8)
 
         # Dead cells: dim residual GFP (leaking from lysed membrane)
         for i in range(len(self.x)):
@@ -861,7 +904,7 @@ class BacteriaSim(SimBase):
                 self._draw_capsule(img, cx, cy, length // 2 + 2,
                                    width // 2 + 2, angle_rad, (dim, dim, dim))
 
-        # Alive cells: GFP brightness
+        # Alive cells: GFP brightness with diffuse halo + heterogeneity
         for i in range(len(self.x)):
             if not self.alive[i]:
                 continue
@@ -874,11 +917,42 @@ class BacteriaSim(SimBase):
                 noise = int(self._noise_rng.integers(-10, 10))
                 brightness = max(0, min(255, base + noise))
             else:
-                brightness = int(180 + int(self._noise_rng.integers(-20, 20)))
+                # Per-cell expression heterogeneity (~20% CV from clonal
+                # variation): use a stable seed per cell index so identity
+                # is consistent across snaps.
+                cell_factor = 0.75 + 0.45 * (
+                    (hash((int(self.x[i] * 7) ^ int(self.y[i] * 13) ^ i)) & 0xFFFF) / 0xFFFF
+                )
+                base = int(180 * cell_factor)
+                brightness = max(0, min(255,
+                                        base + int(self._noise_rng.integers(-15, 15))))
 
             if brightness > 0:
+                # Diffuse halo (out-of-focus cell contribution at adjacent
+                # z-planes — visible as a soft glow around bright cells at
+                # high NA).
+                halo_pad = max(2, self.internal_scale // 2)
+                halo_bright = max(0, brightness // 6)
+                if halo_bright > 4:
+                    self._draw_capsule(img, cx, cy,
+                                       length // 2 + halo_pad,
+                                       width // 2 + halo_pad,
+                                       angle_rad,
+                                       (halo_bright, halo_bright, halo_bright))
+
+                # Main cell body
                 self._draw_capsule(img, cx, cy, length // 2, width // 2,
                                    angle_rad, (brightness, brightness, brightness))
+
+                # Slight intracellular non-uniformity: midline dimmer
+                # (nucleoid occludes some cytoplasmic GFP in real cells).
+                if length // 2 >= 4:
+                    dim_center = max(0, brightness - 25)
+                    self._draw_capsule(img, cx, cy,
+                                       max(1, length // 5),
+                                       max(1, width // 3),
+                                       angle_rad,
+                                       (dim_center, dim_center, dim_center))
 
         return img
 
