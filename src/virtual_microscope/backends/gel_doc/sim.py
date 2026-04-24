@@ -347,11 +347,35 @@ class GelDocSim:
         noise = rng.normal(0, 2.0, (ih, iw, 3)).astype(np.float32)
         img += noise
 
-        # Uneven background (large-scale blotchiness)
-        blotch = rng.normal(0, 3, (ih // (8 * s), iw // (8 * s))).astype(np.float32)
-        blotch = cv2.GaussianBlur(blotch, (0, 0), 2)
-        blotch = cv2.resize(blotch, (iw, ih), interpolation=cv2.INTER_LINEAR)
-        img += blotch[:, :, np.newaxis]
+        # Uneven background (large-scale blotchiness from uneven destain
+        # / antibody settling). v1 used sigma=3 (~1% of dynamic range) →
+        # invisible after downsample. Bump to sigma=12 in low-frequency
+        # buffer + sigma=5 in mid-frequency, both blurred heavily so the
+        # composite reaches ~10% of dynamic range without looking grainy.
+        # Coomassie scans show pronounced blotch from incomplete destain;
+        # ECL westerns show weaker but still visible non-uniform background
+        # from antibody distribution.
+        blotch_sigma_lo = 12.0 if self.gel_type == "coomassie" else 7.0
+        blotch_lo = rng.normal(
+            0, blotch_sigma_lo, (ih // (16 * s), iw // (16 * s))
+        ).astype(np.float32)
+        blotch_lo = cv2.GaussianBlur(blotch_lo, (0, 0), 2)
+        blotch_lo = cv2.resize(blotch_lo, (iw, ih), interpolation=cv2.INTER_LINEAR)
+        # Mid-frequency mottle on top
+        blotch_mid = rng.normal(
+            0, 5.0, (ih // (4 * s), iw // (4 * s))
+        ).astype(np.float32)
+        blotch_mid = cv2.GaussianBlur(blotch_mid, (0, 0), 2)
+        blotch_mid = cv2.resize(blotch_mid, (iw, ih), interpolation=cv2.INTER_LINEAR)
+        img += (blotch_lo + blotch_mid)[:, :, np.newaxis]
+
+        # Antibody-distribution gradient on western blots: real ECL membranes
+        # show a soft top-to-bottom darkening because non-specific antibody
+        # settles at the bottom edge during incubation. Subtle but visible
+        # (~8 counts at bottom on the dark background).
+        if self.gel_type == "western":
+            ab_grad = np.linspace(-3, 6, ih, dtype=np.float32)
+            img += ab_grad[:, np.newaxis, np.newaxis]
 
         # Render bands first into an "extra-light" layer (for halo/bloom),
         # then composite — this lets bright bands glow without bleaching
@@ -543,9 +567,18 @@ class GelDocSim:
         s = self.internal_scale
         ih, iw = self._ih, self._iw
 
-        # Band curvature: slight parabolic smile/frown within each band
-        # Higher intensity bands tend to smile more
-        curvature = rng.uniform(-0.8, 1.5) * s  # pixels of y-shift at edges
+        # Band curvature within each band: real bands show a u-shape with
+        # the centre running ahead of the edges — this is dominantly a
+        # *forward* (downward) curvature due to the centre-of-band ionic
+        # strength accelerating the middle. Bias the random curvature so
+        # bright/overloaded bands reliably u-shape forward (positive
+        # curvature = centre dips lower in the gel = leading edge in the
+        # middle). For dim bands keep a small random ± wobble.
+        if intensity > 0.6:
+            # Strong "u-shape": centre runs ahead, magnitude scales with intensity
+            curvature = (1.0 + 1.8 * (intensity - 0.6)) * s + rng.uniform(-0.3, 0.3) * s
+        else:
+            curvature = rng.uniform(-0.5, 1.0) * s  # pixels of y-shift at edges
 
         # Horizontal extent (flat with rounded edges)
         x0 = max(0, cx - band_width // 2)
@@ -574,12 +607,25 @@ class GelDocSim:
 
         ys = np.arange(y0, y1).astype(np.float32)
 
+        # Asymmetric Gaussian: leading edge (downstream, larger ys) is
+        # sharper than trailing edge (upstream, smaller ys). This mimics
+        # the physical pile-up at the leading front during DNA / protein
+        # migration — leading-edge sharpness is a hallmark of well-run
+        # gels (overloaded ones smear backward). Coomassie protein bands
+        # also show this asymmetry because of the migration direction.
+        # Lower σ on the leading side (below cy), higher σ on trailing.
+        sigma_lead = max(1.0, band_height * 0.75)   # below cy → sharper
+        sigma_trail = max(1.0, band_height * 1.15)  # above cy → softer
+
         # 2D band with per-column center shift
         band_2d = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
         for xi in range(x1 - x0):
             cy_shifted = cy + y_offsets[xi]
-            col_profile = np.exp(-0.5 * ((ys - cy_shifted) / max(1, band_height)) ** 2)
-            # Smear tail
+            dy = ys - cy_shifted
+            # Asymmetric: select sigma per-pixel based on side of the centre
+            sigma_per = np.where(dy >= 0, sigma_lead, sigma_trail)
+            col_profile = np.exp(-0.5 * (dy / sigma_per) ** 2)
+            # Smear tail (forward smearing for overloaded bands)
             if smear > 0.01:
                 tail_mask = ys > cy_shifted
                 tail = np.exp(-(ys - cy_shifted) / max(1, smear * band_height * 3))
