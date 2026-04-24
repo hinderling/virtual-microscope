@@ -385,8 +385,14 @@ class PlantCellSim(SimBase):
                                angle, wall_color)
 
         if plasm > 0.01:
-            # Plasmolysis: fill inner cell with external solution color
-            cv2.fillPoly(img, [inner_pts], 225)
+            # Plasmolysis: periplasmic space (between wall and shrunken
+            # protoplast) is filled with external salt solution.  In real
+            # iodine-stained brightfield this space appears DARKER than
+            # the cytoplasm because iodine doesn't accumulate there and
+            # the index mismatch produces shadowing — NOT lighter as v1
+            # rendered (lit. ref: plasmolysis BF micrographs, JXB 2017).
+            periplasm_color = max(0, int(cyto_color) - 35)  # dark gap
+            cv2.fillPoly(img, [inner_pts], periplasm_color)
 
             # Shrunken protoplast (elliptical)
             shrink = 1.0 - plasm * 0.4
@@ -395,6 +401,18 @@ class PlantCellSim(SimBase):
 
             proto_center = (int(cx), int(cy))
             proto_axes = (max(2, int(proto_half_l)), max(2, int(proto_half_w)))
+
+            # Bright refractile rim around protoplast (Becke line from
+            # the cytoplasm/periplasmic-space refractive-index step).
+            # ≥10% of dynamic range above the cyto baseline so it reads.
+            rim_axes = (proto_axes[0] + max(2, s // 2),
+                        proto_axes[1] + max(2, s // 2))
+            rim_color = min(255, int(cyto_color) + 35)
+            cv2.ellipse(img, proto_center, rim_axes,
+                         angle, 0, 360, rim_color,
+                         max(2, s // 2), cv2.LINE_AA)
+
+            # Protoplast body (cytoplasm tone)
             cv2.ellipse(img, proto_center, proto_axes,
                          angle, 0, 360, cyto_color, -1, cv2.LINE_AA)
             cyto_thick_int = max(2, s)
@@ -402,6 +420,46 @@ class PlantCellSim(SimBase):
                         max(1, int(proto_half_w - cyto_thick_int)))
             cv2.ellipse(img, proto_center, vac_axes,
                          angle, 0, 360, vacuole_color, -1, cv2.LINE_AA)
+
+            # Hechtian strands: thin membrane tubules connecting the
+            # retracted protoplast to the cell wall. Real BF shows 3–8
+            # faint dark threads radiating from the protoplast, denser
+            # at higher plasmolysis levels (lit. ref: Lang 2014, "PM-CW
+            # nexus").  Per-cell deterministic count + angles.
+            strand_rng = np.random.default_rng(cell_idx * 8753 + 6661)
+            n_strands_h = max(3, int(plasm * 8))
+            strand_color = max(0, int(cyto_color) - 25)
+            for hi in range(n_strands_h):
+                a = strand_rng.uniform(0, 2 * np.pi)
+                ca_h, sa_h = np.cos(a), np.sin(a)
+                # Start on protoplast surface
+                p0x = cx + proto_axes[0] * ca_h
+                p0y = cy + proto_axes[1] * sa_h
+                # End on inner-wall surface (use inner half dims rotated)
+                ang_rad = np.radians(angle)
+                cos_w, sin_w = np.cos(ang_rad), np.sin(ang_rad)
+                # Approximate inner-wall radius along this direction
+                local_dx = ca_h * cos_w + sa_h * sin_w
+                local_dy = -ca_h * sin_w + sa_h * cos_w
+                # Project to inner-rectangle boundary
+                if abs(local_dx) > 1e-6:
+                    tx = inner_half_l / abs(local_dx)
+                else:
+                    tx = 1e9
+                if abs(local_dy) > 1e-6:
+                    ty = inner_half_w / abs(local_dy)
+                else:
+                    ty = 1e9
+                t_wall = min(tx, ty)
+                p1x = cx + t_wall * (ca_h * cos_w * cos_w + sa_h * sin_w * cos_w
+                                     - sa_h * cos_w * sin_w + ca_h * sin_w * sin_w)
+                p1y = cy + t_wall * (ca_h * cos_w * sin_w + sa_h * sin_w * sin_w
+                                     + sa_h * cos_w * cos_w - ca_h * sin_w * cos_w)
+                # Fallback simpler projection (safer): march along ca/sa
+                p1x = cx + ca_h * t_wall * 1.0
+                p1y = cy + sa_h * t_wall * 1.0
+                cv2.line(img, (int(p0x), int(p0y)), (int(p1x), int(p1y)),
+                         float(strand_color), max(1, s // 4), cv2.LINE_AA)
         else:
             # Normal turgid state
             cv2.fillPoly(img, [inner_pts], cyto_color)
