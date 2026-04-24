@@ -158,8 +158,15 @@ class ViabilitySim(DynamicVoronoiSim):
     def _render_pi_full(self) -> np.ndarray:
         """Render PI channel: nuclear staining in dead cells only.
 
-        Dead cells: bright nuclear blob (PI intercalates into DNA).
-        Live cells: background noise only.
+        Realism (v2 — 2026-04-24):
+        - ~30 % of dead cells show apoptotic-body fragmentation:
+          2–3 small condensed PI-bright bodies clustered near the
+          original nuclear position, instead of one round nucleus.
+          This matches late-apoptotic morphology (karyorrhexis).
+        - Remaining ~70 % render as one bright slightly-shrunken
+          nucleus (necrotic / early apoptotic).
+        - Outer glow halos onto adjacent cells visible.
+
         Returns 3-channel BGR uint8 image.
         """
         s = self.internal_scale
@@ -171,6 +178,9 @@ class ViabilitySim(DynamicVoronoiSim):
 
         dead_set = self._viab_dead_set
         pi_intensity = float(self._pi_intensity)
+        # Use a deterministic per-cell decision so rendering is stable
+        # across renders (don't draw from self.rng — that drifts).
+        rng = np.random.default_rng(int(self._calcein_intensity * 7919))
 
         for i in dead_set:
             if i >= self.n_cells:
@@ -184,10 +194,30 @@ class ViabilitySim(DynamicVoronoiSim):
             else:
                 nuc_r = max(2, int(12 * s))
 
-            # Bright nuclear fill
-            cv2.circle(img, (cx, cy), nuc_r, pi_intensity, -1)
-            # Soft outer glow
-            cv2.circle(img, (cx, cy), int(nuc_r * 1.4), pi_intensity * 0.3, max(1, nuc_r // 3))
+            is_apoptotic = float(rng.random()) < 0.30
+
+            if is_apoptotic:
+                # Karyorrhexis: 2-3 small condensed bodies near the
+                # original nuclear centre, slightly brighter individually.
+                n_bodies = int(rng.integers(2, 4))
+                body_r = max(2, int(round(nuc_r * 0.55)))
+                cluster_r = max(1, int(round(nuc_r * 0.45)))
+                for _ in range(n_bodies):
+                    angle = float(rng.uniform(0, 2 * np.pi))
+                    offset = float(rng.uniform(0, cluster_r))
+                    bx = cx + int(round(offset * np.cos(angle)))
+                    by = cy + int(round(offset * np.sin(angle)))
+                    cv2.circle(img, (bx, by), body_r, pi_intensity * 1.10, -1)
+                    cv2.circle(img, (bx, by), int(body_r * 1.3),
+                               pi_intensity * 0.30, max(1, body_r // 3))
+            else:
+                # Necrotic / early apoptotic: one round, slightly
+                # shrunken nucleus.
+                shrink = float(rng.uniform(0.85, 1.0))
+                r_use = max(2, int(round(nuc_r * shrink)))
+                cv2.circle(img, (cx, cy), r_use, pi_intensity, -1)
+                cv2.circle(img, (cx, cy), int(r_use * 1.4),
+                           pi_intensity * 0.3, max(1, r_use // 3))
 
         # Slight blur
         img = cv2.GaussianBlur(img, (0, 0), sigmaX=1.0 * s)
