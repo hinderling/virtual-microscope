@@ -189,7 +189,12 @@ class HistologySim(SimBase):
         self.rgb_mode = True
 
         # Optical pipeline — shared across all modes (stained slide)
-        p = OpticalPipeline()
+        # psf_sigma=1.0 (viewport px) gives subtle diffraction-limited blur:
+        # smooths the stair-stepped polygon edges of nuclei and gland walls
+        # without sacrificing chromatin / nucleolar detail. Real H&E imaged
+        # on a 0.65-1.4 NA objective shows ~250-400 nm Airy radius which at
+        # 40x (165 nm/px) is roughly 1.5-2.5 viewport px FWHM (sigma ~0.7-1.0).
+        p = OpticalPipeline(psf_sigma=1.0)
         self._pipeline = {0: p, 1: p, 2: p}
 
         # Storage for nuclei positions and properties (world coordinates)
