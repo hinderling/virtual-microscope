@@ -478,6 +478,9 @@ class GelDocSim:
                 )
 
         # === Dye front ===
+        # Bromophenol blue migrates ahead of all sample bands. Real dye
+        # fronts curve with the gel smile (centre lanes lag, edge lanes
+        # lead) — same parabolic offset we apply to the bands.
         dye_y = gel_bot - int(0.02 * gel_h)
         dye_h = max(2, int(1.5 * s))
         if self.gel_type == "coomassie":
@@ -492,11 +495,20 @@ class GelDocSim:
             dye_color = self._bg
             dye_alpha = 0.0
         if dye_alpha > 0:
-            for c in range(3):
-                img[dye_y:dye_y + dye_h, :, c] = (
-                    img[dye_y:dye_y + dye_h, :, c] * (1 - dye_alpha) +
-                    dye_color[c] * dye_alpha
-                )
+            # Parabolic smile across the width: centre dips, edges rise.
+            xs = np.linspace(-1, 1, iw, dtype=np.float32)
+            smile_amp = int(0.018 * gel_h)  # peak vertical excursion
+            dy_offset = (smile_amp * (1.0 - xs * xs)).astype(np.int32)
+            for x_col in range(iw):
+                y_top = dye_y - dy_offset[x_col]
+                y_bot = y_top + dye_h
+                if y_top < 0 or y_bot > ih:
+                    continue
+                for c in range(3):
+                    img[y_top:y_bot, x_col, c] = (
+                        img[y_top:y_bot, x_col, c] * (1 - dye_alpha)
+                        + dye_color[c] * dye_alpha
+                    )
 
         # === Gel border ===
         border_t = max(1, s)
@@ -577,8 +589,21 @@ class GelDocSim:
 
         band_2d *= intensity
 
-        # Per-pixel noise on the band
-        band_noise = rng.normal(1.0, 0.03, band_2d.shape).astype(np.float32)
+        # Per-pixel noise on the band — light multiplicative grain.
+        # Real ECL film exposures and EtBr UV photos show fine speckle
+        # within bright bands; CCD imagers smooth this somewhat.
+        band_noise = rng.normal(1.0, 0.045, band_2d.shape).astype(np.float32)
+        # Subtle low-frequency intra-band intensity wobble so the core
+        # isn't a uniform plateau (mimics gel-loading inhomogeneity).
+        if band_2d.shape[0] >= 4 and band_2d.shape[1] >= 4:
+            lump_h = max(2, band_2d.shape[0] // 4)
+            lump_w = max(2, band_2d.shape[1] // 16)
+            lumps = rng.normal(1.0, 0.06, (lump_h, lump_w)).astype(np.float32)
+            lumps = cv2.resize(
+                lumps, (band_2d.shape[1], band_2d.shape[0]),
+                interpolation=cv2.INTER_LINEAR,
+            )
+            band_noise *= lumps
         band_2d *= band_noise
 
         # Apply band color
