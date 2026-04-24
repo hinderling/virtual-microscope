@@ -720,26 +720,35 @@ class CardioSim(SimBase):
         h, w = self._ih, self._iw
         s = self.internal_scale
 
-        # ── Subcellular smooth GCaMP field (cubic + small blur) ──
+        # ── Subcellular smooth GCaMP field (cubic + heavy blur) ──
+        # The PDE field is 128×128. At internal_scale=4 / grid_size=512,
+        # one PDE pixel = 16 internal px. We need sigma > one PDE pixel to
+        # erase the upsample lattice; choose sigma ≈ 4*s (≈ 1 PDE pixel,
+        # ≈ 4 world px). Bigger blurs the wavefront edge so we cap at 5*s.
         gcamp_field = cv2.resize(
             self._gcamp.astype(np.float32), (w, h),
             interpolation=cv2.INTER_CUBIC,
         )
-        sigma = max(2.0, 2.0 * s)
+        sigma = max(4.0, 4.0 * s)
         ksize = int(2 * round(3 * sigma) + 1)
         gcamp_field = cv2.GaussianBlur(gcamp_field, (ksize, ksize), sigma)
         np.clip(gcamp_field, 0, 1.0, out=gcamp_field)
 
         # ── Per-cell intensity (cellular-resolution sample of PDE) ──
-        per_cell = self._cell_intensities[self._cell_labels]
+        # Smooth this map slightly too so adjacent cells with different
+        # PDE-pixel samples blend at the cell-cell boundary instead of
+        # tiling sharply.
+        per_cell_raw = self._cell_intensities[self._cell_labels]
+        per_cell = cv2.GaussianBlur(per_cell_raw, (5, 5), 1.5)
 
         # Per-pixel dye loading (multiplicative gain — quiescent cells stay
         # dark, not flashed at their loading baseline).
         dye = (self._dye_loading * self._drug_amplitude_mult)[self._cell_labels]
 
-        # Wave amplitude: smooth field carries the wavefront (75%) plus
-        # cellular sharpening for per-cell discreteness (25%).
-        wave = 0.75 * gcamp_field + 0.25 * per_cell
+        # Wave amplitude: smooth field carries the wavefront (85%) plus a
+        # small cellular sharpening (15%) for per-cell discreteness without
+        # tiling the wavefront.
+        wave = 0.85 * gcamp_field + 0.15 * per_cell
 
         # ── Cytoplasmic microdomain texture (active-only) ──
         # Real GCaMP shows ~5-12% bright speckle modulation during firing
