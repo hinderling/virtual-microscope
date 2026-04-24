@@ -1101,6 +1101,46 @@ class HistologySim(SimBase):
             if s > 1:
                 bnoise = cv2.resize(bnoise, (bw, bh), interpolation=cv2.INTER_LINEAR)
             band += bnoise[:, :, np.newaxis] * ch_scale
+
+            # Vertical inter-cellular striations: although light microscopy
+            # cannot truly resolve plasma membranes (Kenhub, AnatomyLearner),
+            # real H&E columnar epithelium shows visible vertical light/dark
+            # variations between cells from lateral junctional density and
+            # apical mucin/glycocalyx differences. Without these the band
+            # reads as pink jelly with floating nuclei.
+            cell_spacing = float(rng.uniform(12, 16))  # match nuclei spacing
+            cs_px = max(2 * s, int(cell_spacing * s))
+            n_cells_band = max(1, bw // cs_px)
+            phase = float(rng.uniform(0, 2 * np.pi))
+            xs_band = np.arange(bw, dtype=np.float32)
+            stripe = (
+                4.0 * np.sin(2 * np.pi * xs_band / cs_px + phase)
+                + 1.5 * rng.normal(0, 1, bw).astype(np.float32)
+            )
+            band -= stripe[np.newaxis, :, np.newaxis] * ch_scale
+            # Sparse darker pale-purple punctuation at random cell boundaries
+            # (lateral junction densities). Frequency ~ 1 per 2-3 cells.
+            for ci in range(n_cells_band):
+                if rng.random() > 0.45:
+                    continue
+                xb = int((ci + 0.5) * cs_px + rng.normal(0, 1.5))
+                if 0 <= xb < bw:
+                    line_c = HE_BASEMENT_MEMBRANE * 0.92
+                    cv2.line(
+                        band, (xb, 0), (xb, bh - 1),
+                        line_c.tolist(), max(1, s // 3), cv2.LINE_AA,
+                    )
+
+            # Apical brush border: thin darker pink stripe at the lumen-
+            # facing edge (~1-2 viewport-px). Epithelial bands face the
+            # band's "top" (lower y) — orientation in this sim is generic
+            # so we apply at the row closest to y_base - thickness/2.
+            brush_h = max(1, int(s * 0.6))
+            if brush_h < bh:
+                brush_c = np.clip(HE_BASEMENT_MEMBRANE * 0.95
+                                  + rng.uniform(-3, 3, 3), 0, 255)
+                band[:brush_h, :] = brush_c
+
             img[y0:y1, x0:x1] = band
             # Basement membrane
             bm_y = min(ih - 1, self._s(y_base + thickness / 2 + 1))
