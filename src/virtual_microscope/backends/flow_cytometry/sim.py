@@ -33,17 +33,31 @@ import numpy as np
 import cv2
 
 
-# Population definitions
+# Population definitions.
+#
+# Distributions are intentionally NOT pure Gaussian. Real flow cytometry
+# scatter and fluorescence are log-normal with right-skewed tails (cell-size
+# variation, autofluorescence smear). Each population entry below is used as
+# an approximate central tendency, but `_generate_sample()` adds:
+#   - log-normal spread on FSC/SSC (skew toward larger sizes)
+#   - log-normal autofluorescence floor (long right tail toward dim-positive)
+#   - log-normal positive fluorescence (broader bright-end distribution)
+#   - doublets (~3% of singlets) with ~2x FSC-A but ~1x FSC-H
+#   - debris smear from origin instead of a compact oval
+#   - FL1->FL2 spillover (~3%) and FL2->FL1 spillover (~12%, classic FITC/PE)
 DEFAULT_POPULATIONS = [
     {
         "name": "lymphocyte",
         "fraction": 0.35,
-        "fsc": (200, 40),   # (mean, std)
+        "fsc": (200, 40),   # (mean, std) — interpreted as log-normal-ish
         "ssc": (120, 30),
         "fl1": (400, 80),   # CD3-FITC (T cells: ~70% of lymphocytes)
         "fl2": (50, 20),    # CD14-PE (negative)
         "fl1_positive_frac": 0.70,
         "fl2_positive_frac": 0.0,
+        # CD3+ lymphocytes split into CD4+ helper and CD8+ cytotoxic
+        # (encoded in fl2 channel for the CD3+ subset: CD4 dim, CD8 brighter)
+        "cd4_cd8_split": True,
     },
     {
         "name": "monocyte",
@@ -74,8 +88,26 @@ DEFAULT_POPULATIONS = [
         "fl2": (20, 10),
         "fl1_positive_frac": 0.0,
         "fl2_positive_frac": 0.0,
+        "is_debris": True,  # rendered as power-law smear, not an oval
     },
 ]
+
+
+def _lognormal(rng, mean, std, n):
+    """Sample n events from a log-normal with given linear-space mean/std.
+
+    Real FSC/SSC/fluorescence distributions are right-skewed; pure normals
+    produce too-tidy elliptical clusters. This converts (mean, std) into
+    log-space parameters so the marginal mean and std approximately match
+    while the distribution gains a realistic upper tail.
+    """
+    mean = max(mean, 1e-3)
+    std = max(std, 1e-3)
+    var = std * std
+    sigma2 = np.log1p(var / (mean * mean))
+    sigma = np.sqrt(sigma2)
+    mu = np.log(mean) - 0.5 * sigma2
+    return rng.lognormal(mu, sigma, n)
 
 
 class FlowCytometrySim:
@@ -122,6 +154,7 @@ class FlowCytometrySim:
 
         # Collected events (accumulate over snaps)
         self._collected_fsc = []
+        self._collected_fsc_h = []  # pulse height for doublet discrimination
         self._collected_ssc = []
         self._collected_fl1 = []
         self._collected_fl2 = []
@@ -135,28 +168,74 @@ class FlowCytometrySim:
         self._batch_positions = []  # list of (x, y) per cell in batch
 
     def _generate_sample(self):
-        """Generate the full cell sample with all scatter/fluorescence values."""
+        """Generate the full cell sample with all scatter/fluorescence values.
+
+        Realism passes layered on top of the original Gaussian model:
+          1. Log-normal FSC/SSC/fluorescence (right-skewed tails).
+          2. Per-cell autofluorescence smear, log-normal with long upper tail.
+          3. CD3+ lymphocytes split into CD4-bright and CD8-dim subsets on FL2.
+          4. Doublets (~3% of singlet pool) appended as 2x-FSC-A but ~1x-FSC-H
+             events so a FSC-A/FSC-H plot can resolve them.
+          5. Debris rendered as a power-law smear from the origin instead of
+             a compact oval.
+          6. FITC<->PE spillover (~12% PE->FITC, ~3% FITC->PE), the classic
+             uncompensated-flow-data diagonal.
+        """
         rng = self._rng
         all_fsc, all_ssc, all_fl1, all_fl2, all_pop = [], [], [], [], []
 
         for pop_idx, pop in enumerate(self._populations):
             n = int(self.n_total * pop["fraction"])
+            if n == 0:
+                continue
             fsc_mean, fsc_std = pop["fsc"]
             ssc_mean, ssc_std = pop["ssc"]
             fl1_mean, fl1_std = pop["fl1"]
             fl2_mean, fl2_std = pop["fl2"]
 
-            fsc = np.abs(rng.normal(fsc_mean, fsc_std, n))
-            ssc = np.abs(rng.normal(ssc_mean, ssc_std, n))
+            if pop.get("is_debris"):
+                # Debris: power-law smear from origin along both axes,
+                # with a fat low-FSC tail and a few high-SSC fragments.
+                # Pareto gives the heavy tail; clip into the low-scatter region.
+                fsc = rng.pareto(2.0, n) * 30 + rng.uniform(0, 20, n)
+                ssc = rng.pareto(2.0, n) * 25 + rng.uniform(0, 20, n)
+                # A small fraction picks up high SSC (membrane fragments)
+                bright_frag = rng.random(n) < 0.05
+                ssc[bright_frag] *= rng.uniform(2.0, 4.0, bright_frag.sum())
+            else:
+                # Cells: log-normal scatter (skew toward larger sizes)
+                fsc = _lognormal(rng, fsc_mean, fsc_std, n)
+                ssc = _lognormal(rng, ssc_mean, ssc_std, n)
 
-            # Fluorescence: positive fraction gets high signal, rest gets background
-            fl1 = np.abs(rng.normal(30, 10, n))  # background
+            # Autofluorescence baseline: log-normal with mean ~30, std ~12
+            # produces the long dim-positive tail that smears into the
+            # threshold zone (the source of "ambiguous gate" events in real data).
+            fl1 = _lognormal(rng, 30, 12, n)
             fl1_pos = rng.random(n) < pop["fl1_positive_frac"]
-            fl1[fl1_pos] = np.abs(rng.normal(fl1_mean, fl1_std, fl1_pos.sum()))
+            if fl1_pos.any():
+                fl1[fl1_pos] = _lognormal(rng, fl1_mean, fl1_std, fl1_pos.sum())
 
-            fl2 = np.abs(rng.normal(30, 10, n))  # background
+            fl2 = _lognormal(rng, 30, 12, n)
             fl2_pos = rng.random(n) < pop["fl2_positive_frac"]
-            fl2[fl2_pos] = np.abs(rng.normal(fl2_mean, fl2_std, fl2_pos.sum()))
+            if fl2_pos.any():
+                fl2[fl2_pos] = _lognormal(rng, fl2_mean, fl2_std, fl2_pos.sum())
+
+            # CD4/CD8 substructure within CD3+ lymphocytes.
+            # Real T-cell panels show ~60% CD4+ helper (dim PE-equivalent) and
+            # ~40% CD8+ cytotoxic (brighter PE-equivalent). We encode CD4/CD8
+            # in fl2 only for the CD3+ subset (so CD3-/CD14+ monocytes still
+            # dominate the upper-FL2 region as before).
+            if pop.get("cd4_cd8_split") and fl1_pos.any():
+                cd3_pos_idx = np.flatnonzero(fl1_pos)
+                # 60% CD4+: low FL2 (~80, dim, near autofluorescence)
+                # 40% CD8+: medium FL2 (~250, distinct from monocyte ~500)
+                is_cd4 = rng.random(len(cd3_pos_idx)) < 0.60
+                cd4_idx = cd3_pos_idx[is_cd4]
+                cd8_idx = cd3_pos_idx[~is_cd4]
+                if len(cd4_idx) > 0:
+                    fl2[cd4_idx] = _lognormal(rng, 80, 25, len(cd4_idx))
+                if len(cd8_idx) > 0:
+                    fl2[cd8_idx] = _lognormal(rng, 250, 60, len(cd8_idx))
 
             all_fsc.append(fsc)
             all_ssc.append(ssc)
@@ -164,15 +243,68 @@ class FlowCytometrySim:
             all_fl2.append(fl2)
             all_pop.append(np.full(n, pop_idx, dtype=int))
 
-        self._sample_fsc = np.concatenate(all_fsc)
-        self._sample_ssc = np.concatenate(all_ssc)
-        self._sample_fl1 = np.concatenate(all_fl1)
-        self._sample_fl2 = np.concatenate(all_fl2)
-        self._sample_pop = np.concatenate(all_pop)
+        sample_fsc = np.concatenate(all_fsc)
+        sample_ssc = np.concatenate(all_ssc)
+        sample_fl1 = np.concatenate(all_fl1)
+        sample_fl2 = np.concatenate(all_fl2)
+        sample_pop = np.concatenate(all_pop)
+
+        # ── Spillover (uncompensated PE bleed into FITC, mild FITC into PE) ──
+        # Real FITC/PE pairs leak ~10-15% PE signal into the FITC detector
+        # if uncompensated, producing the diagonal smear visible in raw data.
+        # We add a fraction of fl2 to fl1 and vice versa.
+        sample_fl1 = sample_fl1 + 0.12 * sample_fl2
+        sample_fl2 = sample_fl2 + 0.03 * sample_fl1
+
+        # ── FSC-H column (pulse height) ──
+        # For singlets, FSC-H ~ FSC-A * k where k is the pulse-shape constant
+        # (we use 1.0 with a small electronic-noise jitter). Doublets break
+        # this proportionality — they have ~2x FSC-A but only ~1.1x FSC-H
+        # because the two pulses overlap at the laser intercept.
+        n_singlets = len(sample_fsc)
+        sample_fsc_h = sample_fsc * rng.normal(1.0, 0.03, n_singlets)
+        sample_fsc_h = np.clip(sample_fsc_h, 1.0, None)
+
+        # ── Doublets ──
+        # Pick ~3% of non-debris singlets, pair them randomly, and create a
+        # composite event: FSC-A ~ sum of pair, FSC-H ~ max of pair (laser
+        # intercept doesn't double), SSC ~ sum, fluorescence ~ sum.
+        non_debris = np.flatnonzero(sample_pop != 3)  # debris is index 3
+        n_doublets = int(0.03 * len(non_debris))
+        if n_doublets > 1:
+            pair_a = rng.choice(non_debris, n_doublets, replace=False)
+            pair_b = rng.choice(non_debris, n_doublets, replace=True)
+            d_fsc = sample_fsc[pair_a] + sample_fsc[pair_b]
+            d_fsc_h = np.maximum(sample_fsc_h[pair_a], sample_fsc_h[pair_b]) \
+                      * rng.normal(1.10, 0.05, n_doublets)
+            d_ssc = sample_ssc[pair_a] + sample_ssc[pair_b]
+            d_fl1 = sample_fl1[pair_a] + sample_fl1[pair_b]
+            d_fl2 = sample_fl2[pair_a] + sample_fl2[pair_b]
+            # Doublet population: tag as parent's population (mostly the
+            # dominant one in each pair); use pair_a's pop as identifier.
+            d_pop = sample_pop[pair_a]
+
+            sample_fsc = np.concatenate([sample_fsc, d_fsc])
+            sample_fsc_h = np.concatenate([sample_fsc_h, d_fsc_h])
+            sample_ssc = np.concatenate([sample_ssc, d_ssc])
+            sample_fl1 = np.concatenate([sample_fl1, d_fl1])
+            sample_fl2 = np.concatenate([sample_fl2, d_fl2])
+            sample_pop = np.concatenate([sample_pop, d_pop])
+            self._n_doublets = n_doublets
+        else:
+            self._n_doublets = 0
+
+        self._sample_fsc = sample_fsc
+        self._sample_fsc_h = sample_fsc_h
+        self._sample_ssc = sample_ssc
+        self._sample_fl1 = sample_fl1
+        self._sample_fl2 = sample_fl2
+        self._sample_pop = sample_pop
 
         # Shuffle
         perm = rng.permutation(len(self._sample_fsc))
         self._sample_fsc = self._sample_fsc[perm]
+        self._sample_fsc_h = self._sample_fsc_h[perm]
         self._sample_ssc = self._sample_ssc[perm]
         self._sample_fl1 = self._sample_fl1[perm]
         self._sample_fl2 = self._sample_fl2[perm]
@@ -250,6 +382,7 @@ class FlowCytometrySim:
         end = min(start + n_events, len(self._sample_fsc))
         if end > start:
             self._collected_fsc.extend(self._sample_fsc[start:end])
+            self._collected_fsc_h.extend(self._sample_fsc_h[start:end])
             self._collected_ssc.extend(self._sample_ssc[start:end])
             self._collected_fl1.extend(self._sample_fl1[start:end])
             self._collected_fl2.extend(self._sample_fl2[start:end])
@@ -429,6 +562,7 @@ class FlowCytometrySim:
     def reset_collection(self):
         """Reset collected events (start fresh acquisition)."""
         self._collected_fsc = []
+        self._collected_fsc_h = []
         self._collected_ssc = []
         self._collected_fl1 = []
         self._collected_fl2 = []
@@ -442,6 +576,7 @@ class FlowCytometrySim:
         rng = np.random.default_rng(self._seed + 200)
         perm = rng.permutation(len(self._sample_fsc))
         self._sample_fsc = self._sample_fsc[perm]
+        self._sample_fsc_h = self._sample_fsc_h[perm]
         self._sample_ssc = self._sample_ssc[perm]
         self._sample_fl1 = self._sample_fl1[perm]
         self._sample_fl2 = self._sample_fl2[perm]
@@ -468,6 +603,7 @@ class FlowCytometrySim:
 
         return {
             "n_total": len(self._sample_fsc),
+            "n_doublets": int(getattr(self, "_n_doublets", 0)),
             "populations": pop_counts,
             "population_fractions": pop_fracs,
             "t_cell_fraction": round(t_cell_frac, 3),
@@ -488,6 +624,7 @@ class FlowCytometrySim:
             "n_collected": self._n_collected,
             "n_snaps": self._snap_count,
             "fsc": list(self._collected_fsc),
+            "fsc_h": list(self._collected_fsc_h),
             "ssc": list(self._collected_ssc),
             "fl1": list(self._collected_fl1),
             "fl2": list(self._collected_fl2),
