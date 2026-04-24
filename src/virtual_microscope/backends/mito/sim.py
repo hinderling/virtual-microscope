@@ -835,20 +835,58 @@ class MitoSim(SimBase):
             else:
                 peri_boost = 1.0
 
-            # Short fragments → render as puncta (round spots)
+            # Short fragments → render as puncta (round spots).
+            # Threshold raised so that any 3-node short fragment also
+            # gets the bright-spot treatment (real fragmented mitos
+            # under CCCP / Drp1-OE are uniformly bright spheres, not
+            # short dim lines).
             total_len = sum(
                 math.sqrt((pts[i+1][0]-pts[i][0])**2 + (pts[i+1][1]-pts[i][1])**2)
                 for i in range(len(pts)-1)
             ) if len(pts) > 1 else 0
 
-            if len(pts) <= 2 and total_len < self._s(10):
-                # Punctum: bright round spot (swollen fragment)
+            short_frag = (len(pts) <= 3 and total_len < self._s(18))
+            if short_frag:
+                # Punctum: swollen fragment — render as a slightly
+                # elongated ellipse (real fragmented mitos retain some
+                # tubular asymmetry, not perfect spheres). Per-tubule
+                # rng for deterministic shape variation.
                 px = int(np.mean([p[0] for p in pts]))
                 py = int(np.mean([p[1] for p in pts]))
-                punctum_r = max(2, int(thickness * 1.5 * swell))
-                punctum_bright = min(255, int(brightness * peri_boost * 1.2))
-                cv2.circle(img, (px, py), punctum_r,
-                           float(punctum_bright), -1, cv2.LINE_AA)
+                seed_p = int((pts[0][0] * 7919 + pts[0][1] * 7907)
+                             % (2**31))
+                prng = np.random.default_rng(seed_p)
+                # Size variation 0.7-1.4× — real fragments are
+                # heterogeneous (varies with mtDNA copy number).
+                size_jitter = prng.uniform(0.7, 1.4)
+                axis_a = max(2, int(thickness * 1.7 * swell * size_jitter))
+                # Aspect ratio 0.55-1.0 — slightly elongated
+                aspect = prng.uniform(0.55, 1.0)
+                axis_b = max(2, int(axis_a * aspect))
+                # Random orientation
+                if len(pts) >= 2:
+                    # bias along the polyline direction
+                    ang_rad = math.atan2(pts[-1][1] - pts[0][1],
+                                         pts[-1][0] - pts[0][0])
+                    ang_deg = math.degrees(ang_rad) + prng.uniform(-15, 15)
+                else:
+                    ang_deg = prng.uniform(0, 180)
+                punctum_bright = min(255, int(
+                    brightness * peri_boost * prng.uniform(1.3, 1.7)
+                ))
+                cv2.ellipse(img, (px, py), (axis_a, axis_b),
+                            float(ang_deg), 0, 360,
+                            float(punctum_bright), -1, cv2.LINE_AA)
+                # Cristae-like brighter core, offset slightly off-centre
+                inner_a = max(1, axis_a // 2)
+                inner_b = max(1, axis_b // 2)
+                core_off = max(1, axis_a // 4)
+                cox = int(px + core_off * math.cos(math.radians(ang_deg)))
+                coy = int(py + core_off * math.sin(math.radians(ang_deg)))
+                cv2.ellipse(img, (cox, coy), (inner_a, inner_b),
+                            float(ang_deg), 0, 360,
+                            float(min(255, punctum_bright * 1.18)),
+                            -1, cv2.LINE_AA)
             else:
                 # Along-tubule intensity variation (cristae density)
                 n_seg = len(pts) - 1
@@ -867,6 +905,46 @@ class MitoSim(SimBase):
                     seg_bright = min(255, seg_bright)
                     cv2.line(img, pts[i], pts[i + 1], float(seg_bright),
                              thickness, lineType=cv2.LINE_AA)
+
+                # Cristae-like punctate overlay: real STED imagery shows
+                # periodic ~100 nm bright dots along each tubule (cristae
+                # density modulation). At our world scale 1 px = 0.1 µm,
+                # so cristae-spacing ≈ 1 world px. We sample bright spots
+                # every ~3 world-px along the polyline at internal scale.
+                # Without this, tubules look like uniform painted lines.
+                if total_len > self._s(10) and thickness >= self._s(2):
+                    # rng seeded per-tubule for deterministic cristae
+                    # use id of points list (fresh per tubule) for variety
+                    # avoid hash(small_int) — use default_rng on point sum
+                    seed_val = int((pts[0][0] * 7919 + pts[0][1] * 7907) % (2**31))
+                    crng = np.random.default_rng(seed_val)
+                    spacing_int = max(self._s(2.5), 4)
+                    n_dots = max(1, int(total_len / spacing_int))
+                    # Sample positions uniformly along the polyline
+                    seg_lens = [
+                        math.sqrt((pts[i+1][0]-pts[i][0])**2
+                                  + (pts[i+1][1]-pts[i][1])**2)
+                        for i in range(n_seg)
+                    ]
+                    cum = np.cumsum(seg_lens)
+                    if cum[-1] > 0:
+                        ts = crng.uniform(0, cum[-1], n_dots)
+                        for tl in ts:
+                            si = int(np.searchsorted(cum, tl))
+                            si = min(si, n_seg - 1)
+                            seg_start_l = cum[si - 1] if si > 0 else 0.0
+                            f = (tl - seg_start_l) / max(seg_lens[si], 1e-3)
+                            x = pts[si][0] + f * (pts[si+1][0] - pts[si][0])
+                            y = pts[si][1] + f * (pts[si+1][1] - pts[si][1])
+                            dot_r = max(1, thickness // 2)
+                            dot_b = float(min(
+                                255,
+                                brightness * peri_boost
+                                * seg_mods[si]
+                                * crng.uniform(1.05, 1.35)
+                            ))
+                            cv2.circle(img, (int(x), int(y)), dot_r,
+                                       dot_b, -1, cv2.LINE_AA)
 
         # Network junctions: real mitochondrial networks are reticular,
         # with tubules connected at branchpoints. Render a thin connector
