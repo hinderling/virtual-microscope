@@ -537,15 +537,24 @@ class YeastSim(SimBase):
                 edge_val = 80 + (1.0 - pc) * 20    # 80 (dark) → 100 (light)
                 center_val = 120 + (1.0 - pc) * 4  # 120 (dark) → 124 (light)
 
-                # ── Halo profile ──
+                # ── Halo profile (FINE step) ──
+                # Real PC halos are smooth radial gradients, not discrete
+                # rings. v3 used 5 hand-tuned bands (5*ht, 4*ht, ...); at
+                # internal_scale=4 those were 4-px-wide visible rings — a
+                # cartoonish bullseye at 100x. Now sample at 1-px steps
+                # in internal coords so the PSF blur sees a continuous
+                # ramp instead of a staircase.
                 ht = max(1, s)
-                halo_profile = [
-                    (5 * ht, 133),
-                    (4 * ht, 140),
-                    (3 * ht, 155),
-                    (2 * ht, 172),
-                    (1 * ht, 188),
-                ]
+                halo_w = 5 * ht
+                halo_profile = []
+                for dr in range(halo_w, 0, -1):
+                    # Smooth ease (cosine) from background-ish 128 at outer
+                    # edge → 195 just outside the cell rim
+                    t = dr / halo_w  # 1 at outer edge → 0 at cell rim
+                    # cosine ease: smooth shoulder + steep inner slope
+                    e = 0.5 * (1 + np.cos(np.pi * (1 - t)))  # 0..1
+                    hval = 128 + (195 - 128) * (1 - e)
+                    halo_profile.append((dr, hval))
 
                 # Bud phase contrast params (buds slightly less dense)
                 if has_bud:
@@ -562,25 +571,29 @@ class YeastSim(SimBase):
                         cv2.circle(img, (bx, by), bud_r + dr, hval, -1,
                                    cv2.LINE_AA)
 
-                # Mother halo
+                # Mother halo (1-px-wide rings → continuous gradient)
                 for dr, hval in halo_profile:
                     self._fill_ellipse(img, cx, cy, r + dr, asp, ori, hval)
 
-                # Mother shade-off
-                n_bands = 7
-                for k in range(n_bands):
-                    frac = 1.0 - k / n_bands
+                # Mother shade-off (continuous: one ring per internal pixel)
+                # Was n_bands=7 discrete steps → onion bullseye at 100x.
+                # Now ramps every internal-pixel from r→0 with the same
+                # edge_val→center_val mapping, eliminating banding.
+                shade_steps = max(8, r)
+                for k in range(shade_steps):
+                    frac = 1.0 - k / shade_steps
                     band_r = max(2, int(r * frac))
-                    t = k / (n_bands - 1)
+                    t = k / max(1, shade_steps - 1)
                     val = edge_val + t * (center_val - edge_val)
                     self._fill_ellipse(img, cx, cy, band_r, asp, ori, val)
 
                 # Bud shade-off (drawn after mother — fills over mother edge)
                 if has_bud:
-                    for k in range(5):
-                        frac = 1.0 - k / 5
+                    bud_steps = max(6, bud_r)
+                    for k in range(bud_steps):
+                        frac = 1.0 - k / bud_steps
                         br = max(2, int(bud_r * frac))
-                        t = k / 4
+                        t = k / max(1, bud_steps - 1)
                         cv2.circle(img, (bx, by), br,
                                    b_edge + t * (b_center - b_edge), -1,
                                    cv2.LINE_AA)
@@ -706,14 +719,26 @@ class YeastSim(SimBase):
                 self._draw_ellipse(img, cx, cy, r, asp, ori,
                                     max(60, 95 + jitter), max(1, s // 2))
 
-            # Bud scars: chitin-rich rings on cell surface (brighter than wall)
+            # Bud scars: chitin-rich annular rings on cell surface.
+            # Real CFW bud scars are donut-shaped — a raised chitin collar
+            # around the old neck site; the centre (where the wall sealed)
+            # carries less chitin than the rim. Was rendered as a flat
+            # bright disc + brighter outer ring → reads as a "cheerio"
+            # spot. Now: dimmer centre, very bright annulus, soft outer
+            # halo so the scar fades into wall stain instead of cutting it.
             for scar_angle in self._bud_scars[i]:
                 sx = cx + int(np.cos(scar_angle) * r * asp * 0.95)
                 sy = cy + int(np.sin(scar_angle) * r * 0.95)
-                scar_r = max(1, r // 5)
-                # Filled bright disc + slightly brighter rim (annulus look)
-                cv2.circle(img, (sx, sy), scar_r, 240, -1, cv2.LINE_AA)
-                cv2.circle(img, (sx, sy), scar_r, 255, max(1, s // 2),
+                scar_r = max(2, r // 5)
+                # Soft outer halo (fades into wall)
+                cv2.circle(img, (sx, sy), scar_r + max(1, s // 2),
+                           160, -1, cv2.LINE_AA)
+                # Dim centre (inner sealed wall)
+                cv2.circle(img, (sx, sy), max(1, scar_r - max(1, s // 2)),
+                           175, -1, cv2.LINE_AA)
+                # Bright chitin annulus (drawn as a thick ring stroke)
+                ring_w = max(1, scar_r - max(1, scar_r // 2))
+                cv2.circle(img, (sx, sy), scar_r, 250, ring_w,
                            cv2.LINE_AA)
 
             # Active bud neck: very bright chitin ring
