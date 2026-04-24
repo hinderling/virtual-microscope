@@ -99,8 +99,6 @@ class ColonySim:
         self.growth_rate = growth_rate  # base growth rate (px per step)
         self.max_colony_radius = max_colony_radius  # carrying capacity
         self._time_step = 0
-        self.auto_step = False  # if True, step() called automatically per snap
-        self.snaps_per_step = 1  # how many snaps before a step
 
         # World dimensions
         self.width = 512
@@ -132,8 +130,6 @@ class ColonySim:
                 # Per-colony growth rate variation (±30%)
                 c["growth_rate"] = self.growth_rate * self.rng.uniform(0.7, 1.3)
 
-        # Snap counter for auto_step
-        self._snap_count = 0
 
         # Pre-render plates
         self._bf_image = None
@@ -754,18 +750,7 @@ class ColonySim:
             self.mode = 2
 
     def snap_frame(self, **kwargs):
-        """Return current frame based on mode.
-
-        If auto_step=True and dynamic=True, automatically calls step()
-        every snaps_per_step snaps.
-        """
-        # Auto-step logic
-        if self.auto_step and self.dynamic:
-            if (self._snap_count > 0 and
-                    self._snap_count % self.snaps_per_step == 0):
-                self.step()
-            self._snap_count += 1
-
+        """Return current frame based on mode."""
         # Lazy re-render if dirty (dynamics changed state)
         if self._dirty:
             self._render_all()
