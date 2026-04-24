@@ -58,6 +58,11 @@ class PlantCellSim(SimBase):
 
         self._noise_rng = np.random.default_rng(seed + 5555)
 
+        # Iodine BF needs the characteristic amber/yellow-brown tint;
+        # rgb_mode=True makes the camera report a 3-channel buffer and
+        # _finalize_output preserves BGR throughout the pipeline.
+        self.rgb_mode = True
+
         # Cell parameters
         self.cell_length_range = cell_length_range
         self.cell_width_range = cell_width_range
@@ -618,10 +623,26 @@ class PlantCellSim(SimBase):
     # ── Snap frame ──
 
     def _render_for_mode(self, mode):
-        """Return full-resolution BGR image for the active channel."""
+        """Return full-resolution BGR image for the active channel.
+
+        BF iodine renders with the characteristic amber/yellow-brown tint
+        of iodine-stained onion epidermis (deep brown nucleus, golden
+        walls). BF toluidine renders with a violet-blue tint. Unstained
+        and fluorescence channels stay neutral grey / single-band BGR.
+        """
         if mode == 0:
             gray = self._bf_full
-        elif mode == 1:
+            bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR).astype(np.float32)
+            if self.staining == "iodine":
+                # Amber-brown LUT in BGR (B, G, R) multipliers
+                tint = np.array([0.50, 0.78, 1.05], dtype=np.float32)
+            elif self.staining == "toluidine":
+                tint = np.array([1.05, 0.55, 0.90], dtype=np.float32)
+            else:
+                tint = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+            return np.clip(bgr * tint, 0, 255).astype(np.uint8)
+
+        if mode == 1:
             gray = self._nuc_full
         elif mode == 2:
             gray = self._mem_full
@@ -719,6 +740,12 @@ class PlantCellSim(SimBase):
                 for i in visible_cells
             ],
         }
+
+    def _finalize_output(self, viewport):
+        """Preserve BGR so iodine amber tint survives the pipeline."""
+        if viewport.ndim == 2:
+            return np.stack([viewport, viewport, viewport], axis=-1)
+        return viewport
 
     def add_channel(self, channel_id, name, filter_label, led_label, image=None):
         self._extra_channels[channel_id] = {
