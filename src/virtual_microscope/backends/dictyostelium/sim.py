@@ -943,23 +943,32 @@ class DictyosteliumSim(SimBase):
             expr_var = float(np.clip(cell_rng.lognormal(0.0, 0.45), 0.35, 2.4))
 
             if self._cell_state[i] == self.STATE_AGGREGATED:
-                intensity = 235 * expr_var
+                intensity = 240 * expr_var
             elif self._cell_state[i] == self.STATE_STREAMING:
-                intensity = 200 * expr_var
+                intensity = 215 * expr_var
             else:
-                intensity = 165 * expr_var
+                intensity = 185 * expr_var
 
             contour = self._amoeboid_contour(i)
             if contour is not None:
                 # Wider OOF halo first (preserves energy through internal
                 # PSF blur + 4x downsample so cells stay visible at 10x).
+                # Two halos: a wide soft outer halo + a tighter brighter
+                # inner halo so low-mag p95 reaches > 10% range.
                 halo_pts = contour.copy().astype(np.float64)
                 centroid = halo_pts.mean(axis=0)
-                halo_pts_outer = centroid + (halo_pts - centroid) * 1.45
+                halo_outer = centroid + (halo_pts - centroid) * 1.75
                 cv2.fillPoly(
                     img,
-                    [halo_pts_outer.astype(np.int32)],
-                    float(intensity * 0.32),
+                    [halo_outer.astype(np.int32)],
+                    float(intensity * 0.22),
+                    lineType=cv2.LINE_AA,
+                )
+                halo_inner = centroid + (halo_pts - centroid) * 1.35
+                cv2.fillPoly(
+                    img,
+                    [halo_inner.astype(np.int32)],
+                    float(intensity * 0.45),
                     lineType=cv2.LINE_AA,
                 )
 
