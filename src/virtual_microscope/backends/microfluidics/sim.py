@@ -226,12 +226,27 @@ class MicrofluidicsSim(SimBase):
         self._cell_drug_exposure = np.zeros(self.n_cells, dtype=np.float64)
 
     def start_perfusion(self):
-        """Begin flowing drug into the channel from the left inlet."""
+        """Begin flowing drug into the channel from the left inlet.
+
+        Also routes the Perfusion device state to "Drug" so that the
+        per-step _read_perfusion_state() doesn't immediately re-disable
+        perfusion to its default "Off" label.
+        """
         if not self._perfusion_enabled:
             return
         self._perfusion_active = True
         if self._perfusion_start_time is None:
             self._perfusion_start_time = self.time
+        # Sync device state so step() doesn't undo us next tick.
+        if "Perfusion" in self.state_devices:
+            dev = self.state_devices["Perfusion"]
+            labels = dev.get("labels") or {}
+            for state, label in (labels.items() if isinstance(labels, dict)
+                                 else enumerate(labels)):
+                if label == "Drug":
+                    dev["state"] = state
+                    dev["label"] = "Drug"
+                    break
 
     def stop_perfusion(self):
         """Stop drug flow (washout — existing reagent still advects out)."""
@@ -827,10 +842,89 @@ class MicrofluidicsSim(SimBase):
                 cv2.circle(img, (nx, ny), nlr,
                            float(nuc_val * 0.50), -1, cv2.LINE_AA)
 
+        # PDMS pillars cast dark silhouettes in DAPI too (same physics: light
+        # blocked by elastomer above the channel — visible as dark constrictions
+        # poking into the bright nuclear stain field).
+        self._paint_pdms_silhouettes(img, fluor_mode=True)
+
         return np.clip(img, 0, 255).astype(np.uint8)
 
+    def _paint_pdms_silhouettes(self, img: np.ndarray, fluor_mode: bool = True):
+        """Paint dark silhouettes for trap pillars in fluorescence channels.
+
+        PDMS pillars partially absorb / scatter excitation + emission light, so
+        in DAPI/fluorescein they appear as visible darker shapes against the
+        bright channel signal — not invisible. Paints pillar bodies at ~30%
+        of local intensity, with a soft refractive AA edge. The wall-edge
+        autofluorescence brightening is rendered separately by the calling
+        function so it tracks the channel signal level.
+        """
+        s = self.internal_scale
+        ih, iw = self._ih, self._iw
+        iy0, iy1 = self._s(self._channel_y0), self._s(self._channel_y1)
+        if not self._traps:
+            return
+        # Use a deterministic per-trap rng matched to BF for shape coherence.
+        trap_rng = np.random.default_rng(self._seed + 1234)
+        for trap in self._traps:
+            tx = self._s(trap["x"])
+            pt = self._s(trap["protrusion_top"])
+            pb = self._s(trap["protrusion_bot"])
+            pw = max(2, 4 * s)
+            tip_r = max(2, int(pw * 0.85))
+            pw_top = max(2, pw + int(trap_rng.normal(0, 0.4 * s)))
+            pw_bot = max(2, pw + int(trap_rng.normal(0, 0.4 * s)))
+
+            # Top pillar — paint as dark silhouette overlay
+            p_top_end = iy0 + pt
+            stem_end_top = max(iy0 + 1, p_top_end - tip_r)
+            # Sample local intensity around tip → silhouette is ~30% of it.
+            tip_band = img[max(iy0, stem_end_top - 2): min(ih, p_top_end + 4),
+                           max(0, tx - pw_top - 4): min(iw, tx + pw_top + 4)]
+            local_v = float(tip_band.mean()) if tip_band.size else 0.0
+            sil_v = max(2.0, local_v * 0.30)
+            cv2.rectangle(img, (tx - pw_top, iy0),
+                          (tx + pw_top, stem_end_top), sil_v, -1)
+            cv2.ellipse(img, (tx, stem_end_top),
+                        (pw_top, tip_r), 0, 0, 180, sil_v, -1, cv2.LINE_AA)
+            # Soft edge — slightly brighter rim from refractive scatter
+            rim_v = min(255.0, max(local_v * 0.55, sil_v + 6))
+            cv2.ellipse(img, (tx, stem_end_top),
+                        (pw_top, tip_r), 0, 0, 180, rim_v,
+                        max(1, s), cv2.LINE_AA)
+
+            # Bottom pillar (mirror)
+            p_bot_start = iy1 - pb
+            stem_start_bot = min(iy1 - 1, p_bot_start + tip_r)
+            tip_band2 = img[max(iy0, p_bot_start - 4): min(ih, stem_start_bot + 2),
+                            max(0, tx - pw_bot - 4): min(iw, tx + pw_bot + 4)]
+            local_v2 = float(tip_band2.mean()) if tip_band2.size else 0.0
+            sil_v2 = max(2.0, local_v2 * 0.30)
+            cv2.rectangle(img, (tx - pw_bot, stem_start_bot),
+                          (tx + pw_bot, iy1), sil_v2, -1)
+            cv2.ellipse(img, (tx, stem_start_bot),
+                        (pw_bot, tip_r), 0, 180, 360, sil_v2, -1, cv2.LINE_AA)
+            rim_v2 = min(255.0, max(local_v2 * 0.55, sil_v2 + 6))
+            cv2.ellipse(img, (tx, stem_start_bot),
+                        (pw_bot, tip_r), 0, 180, 360, rim_v2,
+                        max(1, s), cv2.LINE_AA)
+
     def _render_gradient(self) -> np.ndarray:
-        """Render chemical gradient/reagent concentration (membrane channel)."""
+        """Render chemical gradient / reagent concentration (membrane channel).
+
+        Three regimes:
+        - perfusion active → 1D advection-diffusion field (rendered with
+          channel-width modulation, advection ripples, shot noise, soft
+          wavefront from extra render-side Gaussian smoothing).
+        - has_gradient → top→bottom linear ramp with shot noise + subtle
+          horizontal advection streaks (real fluorescein under flow shows
+          intensity striping, not a perfectly smooth ramp).
+        - default → low PDMS+media autofluorescence (~25 counts) so the
+          channel band is at least visible against PDMS, matching real
+          fluorescein-filter empty channels.
+
+        In all regimes, trap pillars cast dark silhouettes (light absorbed).
+        """
         ih, iw = self._ih, self._iw
         s = self.internal_scale
         img = np.zeros((ih, iw), dtype=np.float32)
@@ -839,26 +933,80 @@ class MicrofluidicsSim(SimBase):
         ch_width_int = iy1 - iy0
 
         if self._perfusion_enabled and self._reagent_field is not None:
-            # Show reagent concentration field
-            # Expand 1D reagent profile to 2D (uniform across channel width)
-            rf_row = self._reagent_field.copy()
-            # Upscale to internal resolution
+            # Render an advection-diffusion concentration field with visible
+            # shot-noise ripples and a softened wavefront.
+            rf_row = self._reagent_field.copy().astype(np.float32)
+            # Extra render-side smoothing of the wavefront (the upwind scheme
+            # produces a sharp edge that visually looks like a step function;
+            # broaden it to ~6 world-px FWHM).
+            if rf_row.max() > 0.05:
+                rf_row = cv2.GaussianBlur(rf_row.reshape(1, -1),
+                                          (9, 1), 2.5).flatten()
             rf_int = cv2.resize(
                 rf_row.reshape(1, -1), (iw, 1),
                 interpolation=cv2.INTER_LINEAR
             ).flatten()
-            # Fill channel with reagent intensity
-            for y in range(iy0, iy1):
-                img[y, :] = rf_int * 200  # scale to 0-200 intensity range
+            # Channel signal: bright reagent + low PDMS autofluorescence floor
+            base_signal = rf_int * 195 + 18
+            # Tiny y-modulation: parabolic profile (slightly brighter mid-channel
+            # because optical section is thicker at centre)
+            y_idx = np.arange(iy0, iy1)
+            y_rel = (y_idx - 0.5 * (iy0 + iy1 - 1)) / max(1, ch_width_int / 2)
+            y_mod = (1.0 - 0.18 * y_rel ** 2)[:, None]  # column vector
+            band = base_signal[None, :] * y_mod
+            # Advection ripples — low-frequency cosine streaks moving with flow,
+            # only where reagent is present
+            ripple_rng = np.random.default_rng(self._seed + 4242)
+            ripple = (
+                3.0 * np.cos(2 * np.pi * (np.arange(iw) - self.time * 4.0 * s) / (24 * s))
+                * (rf_int > 0.05)
+            )
+            band = band + ripple[None, :]
+            # Shot-noise (Poisson-like) scaled with sqrt of intensity
+            sigma_shot = 0.18 * np.sqrt(np.maximum(band, 1.0))
+            band = band + ripple_rng.normal(0, 1.0, band.shape) * sigma_shot
+            img[iy0:iy1, :] = band
         elif self.has_gradient:
+            # Top→bottom linear ramp + flow-induced horizontal striping
+            base_int = 180.0 * float(self._gradient_strength)
+            grad_rng = np.random.default_rng(self._seed + 555)
             for y in range(iy0, iy1):
                 frac = (y - iy0) / max(1, ch_width_int - 1)
-                val = frac * 180 * self._gradient_strength
-                img[y, :] = val
+                img[y, :] = frac * base_int + 12  # +12 baseline floor
+            # Horizontal advection streaks (laminar flow stretches concentration
+            # variations into long stripes parallel to flow direction)
+            stripe_seed = grad_rng.normal(0, 1.0, ch_width_int)
+            stripe_amp = base_int * 0.05  # ~5% modulation
+            stripes = stripe_seed[:, None] * stripe_amp
+            # Replicate across x with slight long-wavelength variation
+            x_var = 1.0 + 0.4 * np.cos(np.arange(iw) * 2 * np.pi / (180 * s))
+            img[iy0:iy1, :] += stripes * x_var[None, :]
+            # Shot noise scaled with intensity
+            sigma_shot = 0.20 * np.sqrt(np.maximum(img[iy0:iy1, :], 1.0))
+            img[iy0:iy1, :] += grad_rng.normal(0, 1.0, (ch_width_int, iw)) * sigma_shot
         else:
-            img[iy0:iy1, :] = 15
+            # Empty channel — PDMS+media baseline autofluorescence (~25 counts,
+            # ~10% of dynamic range so channel is visible against PDMS).
+            base_rng = np.random.default_rng(self._seed + 777)
+            band_base = 22.0 + 4.0 * np.sin(np.arange(iw) * 2 * np.pi / (160 * s))
+            img[iy0:iy1, :] = band_base[None, :]
+            sigma_shot = 0.6  # constant low shot-noise floor
+            img[iy0:iy1, :] += base_rng.normal(0, sigma_shot, (ch_width_int, iw))
 
-        noise_w = self._noise_rng.normal(0, 3, (self.height, self.width)).astype(np.float32)
+        # Trap pillars cast dark silhouettes in fluorescence
+        self._paint_pdms_silhouettes(img, fluor_mode=True)
+
+        # Channel-wall absorption: thin dark band immediately at the wall edge
+        # (PDMS edge attenuates signal — real fluorescence channels show a 2-3
+        # px dark fringe right against each wall).
+        edge_w = max(1, s)
+        if iy0 < ih:
+            img[iy0:iy0 + edge_w, :] *= 0.55
+        if iy1 - 1 >= 0:
+            img[iy1 - edge_w:iy1, :] *= 0.55
+
+        # Optical-train read-noise on top of everything (low constant)
+        noise_w = self._noise_rng.normal(0, 2.0, (self.height, self.width)).astype(np.float32)
         if s > 1:
             noise = cv2.resize(noise_w, (iw, ih), interpolation=cv2.INTER_LINEAR)
         else:
