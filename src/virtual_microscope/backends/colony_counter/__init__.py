@@ -25,7 +25,7 @@ BACKEND_INFO = {
 from virtual_microscope.backends.colony_counter.sim import ColonySim
 
 
-def create_sim(n_colonies=200, plate_type="spread", seed=42, distribution="random", staining=None, blue_fraction=0.3, colony_size_range=(3, 15), satellite_fraction=0.0, dynamic=False, growth_rate=0.1, max_colony_radius=20.0) -> ColonySim:
+def create_sim(n_colonies=200, plate_type="spread", seed=42, distribution="random", staining=None, blue_fraction=0.3, colony_size_range=(3, 15), satellite_fraction=0.0, dynamic=False, growth_rate=0.1, max_colony_radius=20.0, zone_discs=None) -> ColonySim:
     """Create a colony counter simulation."""
     return ColonySim(
         n_colonies=n_colonies,
@@ -33,7 +33,7 @@ def create_sim(n_colonies=200, plate_type="spread", seed=42, distribution="rando
         distribution=distribution,
         staining=staining,
         blue_fraction=blue_fraction,
-        zone_discs=None,
+        zone_discs=zone_discs,
         colony_size_range=colony_size_range,
         satellite_fraction=satellite_fraction,
         dynamic=dynamic,
