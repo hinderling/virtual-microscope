@@ -76,7 +76,12 @@ class YeastSim(SimBase):
         self.n_cells = n_cells
         self.x = self.rng.uniform(margin, world_size - margin, n_cells).astype(np.float64)
         self.y = self.rng.uniform(margin, world_size - margin, n_cells).astype(np.float64)
-        self.radius = self.rng.normal(2.5, 0.3, n_cells).clip(2.0, 3.5)  # µm
+        # Wider size distribution: real S. cerevisiae mothers are 5-10 µm,
+        # daughters 3-5 µm. radius is in world-px (~µm/2), so use 2.0-4.5.
+        # Right-skewed via lognormal-like sampling so most cells are small
+        # (recent daughters) with a long tail of larger mother cells.
+        base = self.rng.lognormal(mean=0.95, sigma=0.20, size=n_cells)
+        self.radius = np.clip(base, 2.0, 4.5).astype(np.float64)
         self.alive = np.ones(n_cells, dtype=bool)
 
         # Cell cycle state
@@ -101,8 +106,12 @@ class YeastSim(SimBase):
             for _ in range(n_scars):
                 self._bud_scars[i].append(float(self.rng.uniform(0, 2 * np.pi)))
 
-        # GFP intensity per cell (variable expression)
-        self.gfp_intensity = self.rng.uniform(120, 220, n_cells).astype(np.float64)
+        # GFP intensity per cell — log-normal heterogeneity (real reporter
+        # populations show 3-10x cell-to-cell variability from translation
+        # bursting). Median around 170, with bright cells reaching ~250.
+        self.gfp_intensity = self.rng.lognormal(
+            mean=5.10, sigma=0.30, size=n_cells
+        ).clip(60, 250).astype(np.float64)
 
         # ── Per-cell morphology: ellipticity + vacuoles ──
         # Slight ellipticity (axis ratio 1.0-1.2) and random orientation
@@ -385,14 +394,16 @@ class YeastSim(SimBase):
         idx = self.n_cells
         self.x[idx] = daughter_x
         self.y[idx] = daughter_y
-        self.radius[idx] = self.rng.normal(2.5, 0.3)
+        # Daughter cells start small (recently divided)
+        self.radius[idx] = float(np.clip(self.rng.normal(2.3, 0.25), 1.8, 3.0))
         self.alive[idx] = True
         self.phase[idx] = self.PHASE_G1
         self.phase_timer[idx] = self.division_time * 0.5 + \
             self.rng.normal(0, self.division_time * 0.1)
         self.bud_angle[idx] = self.rng.uniform(0, 2 * np.pi)
         self.bud_size[idx] = 0
-        self.gfp_intensity[idx] = self.rng.uniform(120, 220)
+        self.gfp_intensity[idx] = float(np.clip(
+            self.rng.lognormal(5.10, 0.30), 60, 250))
         self._bud_scars.append([])  # fresh daughter — no scars
         # Morphology for new cell
         if idx >= len(self._aspect_ratio):
@@ -640,9 +651,18 @@ class YeastSim(SimBase):
         return np.clip(img, 0, 255).astype(np.uint8)
 
     def _render_calcofluor(self) -> np.ndarray:
-        """Render Calcofluor White staining at internal resolution."""
+        """Render Calcofluor White staining at internal resolution.
+
+        Calcofluor binds chitin uniformly along the cell wall (entire wall is
+        bright) with bud scars even brighter due to higher chitin density.
+        Reference: chitin ring at the bud neck and birth scar on daughter,
+        whole-wall staining typical of CFW protocol.
+        """
         s = self.internal_scale
         img = np.zeros((self._ih, self._iw), dtype=np.float32)
+
+        # Per-cell wall thickness (multi-pixel rim for visible wall at low mag)
+        wall_thick = max(2, s)
 
         for i in range(self.n_cells):
             if not self.alive[i]:
@@ -655,33 +675,43 @@ class YeastSim(SimBase):
             is_dead = (i < len(self._dead_cells) and self._dead_cells[i])
 
             if is_dead:
-                # Dead cells: permeable walls stain brighter with Calcofluor
-                self._fill_ellipse(img, cx, cy, r, asp, ori, 120)
-                self._draw_ellipse(img, cx, cy, r, asp, ori, 180, max(1, s))
+                # Dead cells: permeable walls stain brighter (CFW penetrates)
+                self._fill_ellipse(img, cx, cy, r, asp, ori, 140)
+                self._draw_ellipse(img, cx, cy, r, asp, ori, 200, wall_thick)
             else:
-                # Faint cell wall staining (chitin in wall)
-                self._draw_ellipse(img, cx, cy, r, asp, ori, 35, max(1, s))
+                # Whole cell wall stains brightly with CFW (chitin in wall).
+                # Two passes for a visible thick rim that survives the PSF blur.
+                self._draw_ellipse(img, cx, cy, r, asp, ori, 95, wall_thick)
+                self._draw_ellipse(img, cx, cy, r - 1, asp, ori, 80,
+                                    max(1, s // 2))
+                # Slight per-cell intensity jitter (real CFW staining is uneven)
+                jitter = int(self._noise_rng.normal(0, 8))
+                self._draw_ellipse(img, cx, cy, r, asp, ori,
+                                    max(60, 95 + jitter), max(1, s // 2))
 
-            # Bud scars: bright chitin rings on cell surface
+            # Bud scars: chitin-rich rings on cell surface (brighter than wall)
             for scar_angle in self._bud_scars[i]:
                 sx = cx + int(np.cos(scar_angle) * r * asp * 0.95)
                 sy = cy + int(np.sin(scar_angle) * r * 0.95)
                 scar_r = max(1, r // 5)
-                cv2.circle(img, (sx, sy), scar_r, 220, max(1, s))
+                # Filled bright disc + slightly brighter rim (annulus look)
+                cv2.circle(img, (sx, sy), scar_r, 240, -1, cv2.LINE_AA)
+                cv2.circle(img, (sx, sy), scar_r, 255, max(1, s // 2),
+                           cv2.LINE_AA)
 
             # Active bud neck: very bright chitin ring
             if self.bud_size[i] > 0:
                 nx = cx + int(np.cos(self.bud_angle[i]) * r * asp * 0.95)
                 ny = cy + int(np.sin(self.bud_angle[i]) * r * 0.95)
-                cv2.circle(img, (nx, ny), max(2, r // 3), 255, max(1, s))
+                cv2.circle(img, (nx, ny), max(2, r // 3), 255, -1, cv2.LINE_AA)
 
-                # Bud wall (fainter)
+                # Bud wall (also stains — chitin throughout new wall)
                 bud_r = max(2, int(round(self.radius[i] * self.bud_size[i] * s)))
                 bud_dist = self.radius[i] * s * asp + bud_r * 0.6
                 bx = cx + int(np.cos(self.bud_angle[i]) * bud_dist)
                 by = cy + int(np.sin(self.bud_angle[i]) * bud_dist)
                 cv2.circle(img, (bx, by), bud_r,
-                           120 if is_dead else 25, max(1, s))
+                           150 if is_dead else 90, wall_thick, cv2.LINE_AA)
 
         return np.clip(img, 0, 255).astype(np.uint8)
 
