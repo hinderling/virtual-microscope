@@ -235,15 +235,49 @@ class CardioSim(SimBase):
         """Precompute Voronoi cell labels and sarcomere texture.
 
         Computed at world resolution (512×512) and upscaled to internal
-        resolution for speed. Cell boundaries remain sharp enough for
-        40x rendering. Sarcomere striations computed per cell orientation.
+        resolution for speed. Cell boundaries are warped by a low-frequency
+        Perlin-like noise field so they read as wobbly biological membranes
+        rather than perfect polygons. Sarcomere striations computed per
+        cell orientation.
         """
         s = self.internal_scale
         h_w, w_w = self.height, self.width  # world resolution
         h_i, w_i = self._ih, self._iw      # internal resolution
 
+        # ── Boundary-warp displacement field (multi-scale) ──
+        # Real cardiomyocyte membranes are not straight lines. We add a
+        # multi-octave 2D displacement field to the lookup coordinates so
+        # the nearest-centroid assignment produces wavy biological
+        # boundaries instead of perfect Voronoi polygons.
+        warp_rng = np.random.default_rng(self._seed + 222)
+
+        def _make_octave(noise_grid, sigma_blur):
+            n = warp_rng.normal(0, 1.0, (noise_grid, noise_grid)).astype(np.float32)
+            n = cv2.GaussianBlur(n, (5, 5), sigma_blur)
+            return cv2.resize(n, (w_w, h_w), interpolation=cv2.INTER_CUBIC)
+
+        # Octave 1: coarse warp (wavelength ~ grid_size/8 ≈ 64 world px)
+        warp_x = _make_octave(8, 1.0) * 1.0
+        warp_y = _make_octave(8, 1.0) * 1.0
+        # Octave 2: medium warp (wavelength ~ 32 world px)
+        warp_x += _make_octave(16, 1.2) * 0.6
+        warp_y += _make_octave(16, 1.2) * 0.6
+        # Octave 3: fine warp (wavelength ~ 16 world px → membrane ruffle)
+        warp_x += _make_octave(32, 1.0) * 0.35
+        warp_y += _make_octave(32, 1.0) * 0.35
+
+        # Renormalize to target amplitude. 8 world-px ≈ ~8 µm membrane
+        # wobble, comparable to in-vitro hiPSC-CM membrane irregularity.
+        warp_amp = 8.0
+        warp_x *= warp_amp / max(1e-6, np.std(warp_x))
+        warp_y *= warp_amp / max(1e-6, np.std(warp_y))
+
         # Compute label map at world resolution (fast)
         yy, xx = np.mgrid[:h_w, :w_w]
+        # Apply warp to lookup coords — each pixel "looks" from a slightly
+        # displaced position, bending boundaries.
+        xx_w = (xx.astype(np.float32) + warp_x)
+        yy_w = (yy.astype(np.float32) + warp_y)
         cx = self.centers[:, 0].astype(np.float32)
         cy = self.centers[:, 1].astype(np.float32)
 
@@ -251,8 +285,8 @@ class CardioSim(SimBase):
         chunk = 64
         for y0 in range(0, h_w, chunk):
             y1 = min(y0 + chunk, h_w)
-            dy = yy[y0:y1, :, None] - cy[None, None, :]
-            dx = xx[y0:y1, :, None] - cx[None, None, :]
+            dy = yy_w[y0:y1, :, None] - cy[None, None, :]
+            dx = xx_w[y0:y1, :, None] - cx[None, None, :]
             labels_world[y0:y1] = np.argmin(dy ** 2 + dx ** 2, axis=2)
 
         # Upscale to internal resolution using nearest-neighbor
@@ -298,18 +332,47 @@ class CardioSim(SimBase):
         self._nuc_mask = nuc_mask
 
         # Precompute sarcomere striation texture (visible at 40x)
-        # Per-cell myofibril orientation (random, 0..π)
-        self._cell_orientation = self.rng.uniform(0, np.pi, self.n_cells)
+        # Per-cell myofibril orientation (random, 0..π) — but with a weak
+        # global preference (anisotropic monolayers tend to align).
+        global_orient = self.rng.uniform(0, np.pi)
+        per_cell_jitter = self.rng.normal(0, 0.6, self.n_cells)  # rad
+        self._cell_orientation = np.mod(global_orient + per_cell_jitter, np.pi)
+
+        # Per-cell phase offset — sarcomere bands don't align across cell-cell
+        # boundaries (each cell builds myofibrils independently).
+        per_cell_phase = self.rng.uniform(0, 2 * np.pi, self.n_cells)
+
         orient_map = self._cell_orientation[self._cell_labels]
+        phase_map = per_cell_phase[self._cell_labels]
         yy, xx = np.mgrid[:h_i, :w_i]
-        # Sarcomere period ≈ 2 µm ≈ 2.5 world px ≈ 10 internal px
-        # At 40x (no downscale): ~51 striations across FOV
-        # At 10x (4x downscale): period < 3 px → averaged out by INTER_AREA
-        period = 2.5 * s
-        phase = xx * np.cos(orient_map) + yy * np.sin(orient_map)
-        self._striation_tex = (
-            np.sin(2.0 * np.pi * phase / period) * 7.0
-        ).astype(np.float32)
+
+        # Sarcomere period ≈ 1.8-2.2 µm ≈ 2.5 world px ≈ 10 internal px
+        # Add per-cell period jitter (myofibril spacing varies cell-to-cell
+        # depending on maturation state).
+        per_cell_period = 2.5 * (1.0 + 0.15 * self.rng.normal(0, 1.0, self.n_cells))
+        period_map = per_cell_period[self._cell_labels] * s
+
+        phase = (xx * np.cos(orient_map) + yy * np.sin(orient_map)) \
+            * (2.0 * np.pi / period_map) + phase_map
+        sarc = np.sin(phase)
+
+        # Per-cell sarcomere visibility (some cells have organised myofibrils,
+        # others are immature with weak striations). Beta-distributed: most
+        # cells have moderate-to-good striation, a tail of immature cells.
+        sarc_visibility = self.rng.beta(2.5, 1.5, self.n_cells)
+        vis_map = sarc_visibility[self._cell_labels]
+
+        # Modulate amplitude with low-freq noise → striation contrast varies
+        # locally within each cell (myofibril bundles separated by gaps).
+        bundle_noise = np.random.default_rng(self._seed + 333).normal(
+            0, 1.0, (h_i // 8, w_i // 8)).astype(np.float32)
+        bundle_noise = cv2.GaussianBlur(bundle_noise, (5, 5), 1.5)
+        bundle_mod = cv2.resize(bundle_noise, (w_i, h_i),
+                                interpolation=cv2.INTER_CUBIC)
+        # Map bundle modulation to [0.3, 1.4] amplitude
+        bundle_mod = 0.85 + 0.55 * np.tanh(bundle_mod * 0.8)
+
+        self._striation_tex = (sarc * vis_map * bundle_mod * 8.0).astype(np.float32)
         # Mask out boundary pixels (no striations at cell edges)
         self._striation_tex[self._boundary_mask] = 0
 
@@ -627,13 +690,64 @@ class CardioSim(SimBase):
         return img
 
     def _render_mem_full(self) -> np.ndarray:
-        """Membrane channel: cell boundaries (N-cadherin / connexin-43)."""
+        """Membrane channel: punctate intercalated discs (Cx43 / N-cadherin).
+
+        Real Cx43/N-cadherin staining is concentrated at end-to-end cell
+        junctions (intercalated discs) as puncta, not continuous lines —
+        plus weak diffuse cytoplasmic staining. Compute by:
+          1. faint diffuse cytoplasm baseline
+          2. boundary skeleton dilated for visible width
+          3. random per-pixel punctation along boundaries (Cx43 plaques)
+          4. extra brightness at boundary "endcap" regions where many
+             cells meet (where intercalated discs are concentrated)
+        """
         h, w = self._ih, self._iw
 
-        # Faint cytoplasm + bright boundaries
-        membrane = np.full((h, w), 12, dtype=np.uint8)
-        membrane[self._boundary_mask] = 160
+        if not hasattr(self, '_mem_static'):
+            mem_rng = np.random.default_rng(self._seed + 444)
 
+            # Diffuse cytoplasm
+            base = np.full((h, w), 14, dtype=np.float32)
+
+            # Dilate boundary 1-2 px so it has visible width at native scale
+            boundary_u8 = self._boundary_mask.astype(np.uint8) * 255
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+            dilated = cv2.dilate(boundary_u8, kernel, iterations=1)
+            boundary_thick = dilated > 0
+
+            # Punctate Cx43 plaques along boundary — random clustering
+            puncta_field = mem_rng.uniform(0, 1, (h, w)).astype(np.float32)
+            # Smooth slightly so puncta have ~3-5px size
+            puncta_field = cv2.GaussianBlur(puncta_field, (5, 5), 1.0)
+            # Threshold to plaques
+            plaques = (puncta_field > 0.55).astype(np.float32)
+            # Smooth plaques to give them soft edges
+            plaques = cv2.GaussianBlur(plaques, (3, 3), 0.7)
+
+            # Find triple-junctions: places where many neighbouring cells
+            # meet — Cx43 is concentrated there in real intercalated discs.
+            # Approximation: count distinct labels in 5×5 neighborhood.
+            # Use cheap proxy: dilated boundary intersected with double
+            # convolution (peaks where boundaries cross).
+            cross = cv2.boxFilter(boundary_u8.astype(np.float32) / 255.0,
+                                  -1, (5, 5))
+            # cross > 0.4 means >= ~10/25 px in window are boundary
+            triple_junctions = (cross > 0.35).astype(np.float32)
+            triple_junctions = cv2.GaussianBlur(triple_junctions, (5, 5), 1.0)
+
+            # Diffuse base + plaque-boundary modulation + triple-junction boost
+            mem = base.copy()
+            # Boundary region: intermediate signal (~80) modulated by plaques
+            mem[boundary_thick] = 65.0
+            mem += plaques * boundary_thick * 100.0
+            mem += triple_junctions * 50.0
+            # Add subtle granular noise everywhere (faint cytoplasmic Cx43)
+            mem += mem_rng.normal(0, 2.0, (h, w)).astype(np.float32)
+
+            np.clip(mem, 0, 255, out=mem)
+            self._mem_static = mem.astype(np.uint8)
+
+        membrane = self._mem_static
         img = np.stack([membrane, membrane, membrane], axis=2)
         return img
 
