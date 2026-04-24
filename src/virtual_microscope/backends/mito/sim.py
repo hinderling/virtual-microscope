@@ -802,8 +802,9 @@ class MitoSim(SimBase):
         Pure render-time effect; no change to ``_tubules`` data.
         """
         s = self.internal_scale
-        junction_radius_world = 6.0  # px in world coords
-        jr_int = self._sf(junction_radius_world)
+        junction_radius_world = 12.0   # widened to catch more reticular bridges
+        connector_thick = max(1, int(self._sf(1.5)))   # ~tubule thickness
+        node_radius_int = max(2, int(self._sf(1.6)))    # bright junction dot
 
         endpoints = []
         for ti, t in enumerate(self._tubules):
@@ -814,8 +815,6 @@ class MitoSim(SimBase):
         if len(endpoints) < 2:
             return
 
-        # Brute-force pairwise; n is small (~60-200 tubules → ~120-400
-        # endpoints; 25k pairs in the worst case, fine).
         ep_arr = np.array([(x, y) for x, y, _, _ in endpoints],
                           dtype=np.float32)
         from scipy.spatial import cKDTree
@@ -824,25 +823,30 @@ class MitoSim(SimBase):
         if len(pairs) == 0:
             return
 
+        # Track which endpoints contributed to junctions so we can also
+        # boost the node itself; visually a fused node is brighter than
+        # the surrounding tubule segments.
         for a, b in pairs:
             xa, ya, tia, ba = endpoints[a]
             xb, yb, tib, bb = endpoints[b]
             if tia == tib:
-                continue   # same tubule's two ends
+                continue
             mb = (ba + bb) * 0.5 * psi_scale
-            connector_b = int(min(255, mb * 0.7))
+            # Connector inherits the dimmer parent's intensity so it
+            # doesn't pop brighter than the tubules it bridges.
+            connector_b = float(min(255, min(ba, bb) * psi_scale))
             cv2.line(
                 img,
                 (self._s(xa), self._s(ya)),
                 (self._s(xb), self._s(yb)),
-                float(connector_b),
-                max(1, int(self._sf(0.8))),
+                connector_b,
+                connector_thick,
                 cv2.LINE_AA,
             )
             mx, my = (xa + xb) * 0.5, (ya + yb) * 0.5
             cv2.circle(img, (self._s(mx), self._s(my)),
-                       max(1, int(self._sf(1.0))),
-                       float(min(255, mb * 0.95)), -1, cv2.LINE_AA)
+                       node_radius_int,
+                       float(min(255, mb * 1.1)), -1, cv2.LINE_AA)
 
     # ----------------------------------------------------------------
     # SimulationBridge interface
