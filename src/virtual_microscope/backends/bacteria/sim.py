@@ -897,18 +897,13 @@ class BacteriaSim(SimBase):
         References: Elowitz et al. 2002 (Science); Cormack 1996 (GFPmut3);
         Chalfie et al. on E. coli GFP expression.
         """
-        # Low autofluorescence background — real media + cellular autofluor
-        # produce a small but non-zero baseline that's visible at high gain.
-        img = np.full((self._ih, self._iw, 3), 6, dtype=np.uint8)
+        # Low autofluorescence background — keep flat at the original
+        # bg=4 level so contrast_stretch in downstream showcase rendering
+        # doesn't amplify subtle bg grain into a saturated noise field.
+        # The visible "diffuse glow" in real GFP imaging comes from the
+        # per-cell halo block below, not from a brighter background.
+        img = np.full((self._ih, self._iw, 3), 4, dtype=np.uint8)
         has_expression = self._gfp_induced or self._gfp_basal_expression > 0
-
-        if self._ih > 0:
-            bg_rng = np.random.default_rng(44)
-            bg_noise = bg_rng.normal(0, 1.5, (self._ih, self._iw)).astype(np.float32)
-            bg_noise = cv2.GaussianBlur(bg_noise, (0, 0), 6.0)
-            for c in range(3):
-                img[:, :, c] = np.clip(img[:, :, c].astype(np.float32) + bg_noise,
-                                       2, 14).astype(np.uint8)
 
         # Dead cells: dim residual GFP (leaking from lysed membrane)
         for i in range(len(self.x)):
