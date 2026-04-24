@@ -585,6 +585,46 @@ class BloodSmearSim(SimBase):
 
         return np.clip(img, 0, 255).astype(np.uint8)
 
+    def _add_chromatin_texture(self, img, lx, ly, lobe_r, nuc_rgb, rng_local,
+                               n_clumps_range=(3, 7), n_pale_range=(2, 5)):
+        """Stipple a filled nuclear lobe with heterochromatin clumps + pale gaps.
+
+        Real Wright-Giemsa neutrophil/eosinophil/basophil heterochromatin is
+        marginalized to the lobe edge with discrete dark clumps; euchromatic
+        parachromatin areas appear as pale lighter spots near nuclear pores.
+        Without this texture, lobes read as solid purple discs.
+
+        Clump positions biased toward the lobe periphery (real heterochromatin
+        is membrane-marginalized). Pale spots scattered uniformly.
+        """
+        s = self.internal_scale
+        iw, ih = self._iw, self._ih
+        # Darker clump (heterochromatin) — push toward black-purple
+        clump_rgb = tuple(max(0, int(c * 0.55)) for c in nuc_rgb)
+        # Pale gap (euchromatin/parachromatin) — push toward cytoplasm tone
+        pale_rgb = tuple(min(255, int(c * 1.6 + 30)) for c in nuc_rgb)
+
+        n_clumps = int(rng_local.integers(*n_clumps_range))
+        for _ in range(n_clumps):
+            # Bias to outer half of the lobe (peripheral heterochromatin)
+            radial = rng_local.uniform(0.45, 0.85) * lobe_r
+            theta = rng_local.uniform(0, 2 * np.pi)
+            px = lx + int(radial * np.cos(theta))
+            py = ly + int(radial * np.sin(theta))
+            if 0 <= px < iw and 0 <= py < ih:
+                cv2.circle(img, (px, py),
+                           max(1, int(lobe_r * 0.18)), clump_rgb, -1)
+
+        n_pale = int(rng_local.integers(*n_pale_range))
+        for _ in range(n_pale):
+            radial = rng_local.uniform(0.0, 0.55) * lobe_r
+            theta = rng_local.uniform(0, 2 * np.pi)
+            px = lx + int(radial * np.cos(theta))
+            py = ly + int(radial * np.sin(theta))
+            if 0 <= px < iw and 0 <= py < ih:
+                cv2.circle(img, (px, py),
+                           max(1, int(lobe_r * 0.12)), pale_rgb, -1)
+
     def _render_wbc_bf(self, img: np.ndarray, idx: int):
         """Render a single WBC on the RGB brightfield image at internal resolution."""
         s = self.internal_scale
@@ -625,6 +665,10 @@ class BloodSmearSim(SimBase):
                 ly = cy + int(dist_from_center * np.sin(angle))
                 lobe_positions.append((lx, ly))
                 cv2.circle(img, (lx, ly), max(2, int(lobe_r)), nuc_rgb, -1)
+                # Heterochromatin clumps + parachromatin gaps inside the lobe
+                self._add_chromatin_texture(
+                    img, lx, ly, lobe_r, nuc_rgb, rng_local
+                )
                 # Lobe rim (slightly lighter) to emphasise each lobe boundary
                 lobe_rim = tuple(min(255, c + 18) for c in nuc_rgb)
                 cv2.circle(img, (lx, ly), max(2, int(lobe_r)), lobe_rim, lt)
@@ -659,6 +703,12 @@ class BloodSmearSim(SimBase):
             darker_nuc = tuple(max(0, c - 10) for c in nuc_rgb)
             cv2.circle(img, (cx, cy), max(1, int(nuc_r * 0.4)),
                        darker_nuc, -1)
+            # Coarse "block" chromatin (lymphocyte-style — denser clumps,
+            # fewer pale gaps than a granulocyte lobe)
+            self._add_chromatin_texture(
+                img, cx, cy, nuc_r, nuc_rgb, rng_local,
+                n_clumps_range=(5, 9), n_pale_range=(1, 3)
+            )
 
         elif wtype == "monocyte":
             nuc_r = r * 0.50
@@ -671,6 +721,12 @@ class BloodSmearSim(SimBase):
             lighter_nuc = tuple(min(255, c + 30) for c in nuc_rgb)
             cv2.circle(img, (cx, cy - int(nuc_r * 0.3)),
                        max(1, int(nuc_r * 0.45)), lighter_nuc, -1)
+            # Lacy chromatin (monocyte-style — many pale gaps, few clumps)
+            for (lx, ly) in [(cx - offset, cy), (cx + offset, cy)]:
+                self._add_chromatin_texture(
+                    img, lx, ly, nuc_r, nuc_rgb, rng_local,
+                    n_clumps_range=(2, 4), n_pale_range=(4, 7)
+                )
             # Cytoplasmic vacuoles
             vac_r = max(1, s // 2)
             vac_rgb = tuple(min(255, c + 10) for c in cyto_rgb)
@@ -686,15 +742,26 @@ class BloodSmearSim(SimBase):
                        nuc_rgb, -1)
             cv2.circle(img, (cx + offset, cy), max(2, int(lobe_r)),
                        nuc_rgb, -1)
+            # Heterochromatin clumps in each lobe (a bit fewer than neutrophil)
+            for (lx, ly) in [(cx - offset, cy), (cx + offset, cy)]:
+                self._add_chromatin_texture(
+                    img, lx, ly, lobe_r, nuc_rgb, rng_local,
+                    n_clumps_range=(2, 5), n_pale_range=(1, 3)
+                )
             # Chromatin bridge
             bridge_rgb = tuple(min(255, c + 10) for c in nuc_rgb)
             cv2.line(img, (cx - offset, cy), (cx + offset, cy),
                      bridge_rgb, lt)
 
-            # Eosinophil granules: LARGE, coarse, densely packed orange-red
+            # Eosinophil granules: LARGE, coarse, densely packed orange-red.
+            # Real eosinophil granules are REFRACTILE — variable size, variable
+            # saturation, occasional pale highlights from refraction. Per-granule
+            # size jitter (0.7-1.3 of base) and color jitter eliminates the
+            # "perfectly even orange specks" cheap-fakes signal.
             if gran_rgb:
                 n_granules = rng_local.integers(50, 80)
-                gran_r = max(2, int(s * 1.3))
+                base_gran_r = max(2, int(s * 1.3))
+                gran_arr = np.array(gran_rgb, dtype=np.float32)
                 for _ in range(n_granules):
                     gx = cx + int(rng_local.normal(0, r * 0.45))
                     gy = cy + int(rng_local.normal(0, r * 0.45))
@@ -706,8 +773,13 @@ class BloodSmearSim(SimBase):
                             d_lobe2 = np.sqrt(
                                 (gx - (cx + offset)) ** 2 + (gy - cy) ** 2)
                             if d_lobe1 > lobe_r * 0.8 and d_lobe2 > lobe_r * 0.8:
-                                cv2.circle(img, (gx, gy), gran_r,
-                                           gran_rgb, -1)
+                                # Per-granule size + color jitter
+                                size_jit = rng_local.uniform(0.7, 1.3)
+                                color_jit = rng_local.uniform(0.85, 1.15)
+                                gr = max(1, int(base_gran_r * size_jit))
+                                gc = tuple(int(np.clip(c * color_jit, 0, 255))
+                                           for c in gran_arr)
+                                cv2.circle(img, (gx, gy), gr, gc, -1)
 
         elif wtype == "basophil":
             # Basophil: bilobed nucleus largely obscured by coarse dark granules
@@ -717,17 +789,30 @@ class BloodSmearSim(SimBase):
                        nuc_rgb, -1)
             cv2.circle(img, (cx + offset, cy), max(2, int(lobe_r)),
                        nuc_rgb, -1)
+            for (lx, ly) in [(cx - offset, cy), (cx + offset, cy)]:
+                self._add_chromatin_texture(
+                    img, lx, ly, lobe_r, nuc_rgb, rng_local,
+                    n_clumps_range=(2, 4), n_pale_range=(1, 2)
+                )
             # Very dark, coarse, large granules filling most of cytoplasm
+            # — per-granule size + color jitter (basophil granules are
+            # famously variable in size, often water-soluble so partial dissolution).
             if gran_rgb:
                 n_granules = rng_local.integers(15, 30)
-                gran_r = max(2, int(s * 1.5))
+                base_gran_r = max(2, int(s * 1.5))
+                gran_arr = np.array(gran_rgb, dtype=np.float32)
                 for _ in range(n_granules):
                     gx = cx + int(rng_local.normal(0, r * 0.40))
                     gy = cy + int(rng_local.normal(0, r * 0.40))
                     if 0 <= gx < iw and 0 <= gy < ih:
                         d = np.sqrt((gx - cx) ** 2 + (gy - cy) ** 2)
                         if d < r * 0.88:
-                            cv2.circle(img, (gx, gy), gran_r, gran_rgb, -1)
+                            size_jit = rng_local.uniform(0.6, 1.4)
+                            color_jit = rng_local.uniform(0.7, 1.2)
+                            gr = max(1, int(base_gran_r * size_jit))
+                            gc = tuple(int(np.clip(c * color_jit, 0, 255))
+                                       for c in gran_arr)
+                            cv2.circle(img, (gx, gy), gr, gc, -1)
 
     # -- Nucleus channel --
 
