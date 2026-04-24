@@ -880,8 +880,11 @@ class CalciumSim(SimBase):
 
         # Cytoplasmic background: weak diffuse fluorescence + per-cell
         # variation tracking the same dye-loading map used by GCaMP, so
-        # bright/dim cells are consistent across channels.
-        cyto = 22.0 + 8.0 * self._dye_loading[self._cell_labels]
+        # bright/dim cells are consistent across channels. Bumped from
+        # 22+8 to 32+12 so the resting field at 10x isn't near-black —
+        # mScarlet3-tagged E-cadherin in real epithelial monolayers
+        # shows a clearly visible cytoplasmic biosynthetic pool.
+        cyto = 32.0 + 12.0 * self._dye_loading[self._cell_labels]
         membrane = cyto.astype(np.float32)
 
         # Junctional band: thicken the boundary mask by one internal
@@ -898,6 +901,43 @@ class CalciumSim(SimBase):
         # label) — junctions inherit the cell's expression level.
         junction_amp = 170.0 + 50.0 * self._dye_loading[self._cell_labels]
         membrane[boundary_thick] = junction_amp[boundary_thick]
+
+        # Tricellular vertices: real epithelial AJ networks show
+        # E-cadherin *enrichment* at points where 3+ cells meet (Higashi
+        # 2022 JCB; "adherens junctions are deepened at the tricellular
+        # region"). We approximate this by counting unique cell labels
+        # in a small neighbourhood — pixels with 3+ unique neighbours
+        # are vertex regions and get a brightness boost. Compute on
+        # cached _cell_labels using a small 3x3 max-min trick.
+        # Unique neighbours via dilation of distinct labels: count
+        # different label IDs in a 3x3 patch.
+        if not hasattr(self, "_vertex_mask"):
+            from scipy.ndimage import generic_filter
+            # Compute once and cache. Use a fast vectorised approach:
+            # tricellular vertices are pixels where the four shifted
+            # rolls produce 3+ distinct labels.
+            lab = self._cell_labels
+            l_r = np.roll(lab, 1, axis=1)
+            l_l = np.roll(lab, -1, axis=1)
+            l_d = np.roll(lab, 1, axis=0)
+            l_u = np.roll(lab, -1, axis=0)
+            # Stack and count unique per pixel by sorted-diff trick
+            stacked = np.stack([lab, l_r, l_l, l_d, l_u], axis=-1)
+            stacked.sort(axis=-1)
+            # n_unique = count of positions where the sorted value
+            # differs from the previous position (plus 1 for the first)
+            diffs = np.diff(stacked, axis=-1) != 0
+            n_unique = 1 + diffs.sum(axis=-1)
+            vertex = (n_unique >= 3)
+            # Dilate slightly so the bright vertex spot has visible size
+            self._vertex_mask = cv2.dilate(
+                vertex.astype(np.uint8), np.ones((2, 2), np.uint8),
+                iterations=max(1, s // 2),
+            ).astype(bool)
+        # Vertex brightening: +25% on top of junction intensity.
+        membrane[self._vertex_mask] = (
+            membrane[self._vertex_mask] * 1.25 + 18.0
+        )
 
         # Punctate density variation along the junction (real ZA shows
         # bead-on-string E-cadherin clusters): multiply the boundary by
