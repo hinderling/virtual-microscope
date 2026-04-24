@@ -667,12 +667,14 @@ class DictyosteliumSim(SimBase):
         """
         s = self.internal_scale
 
-        # 1. Agar substrate: position-seeded texture (consistent across frames)
-        sub_rng = np.random.default_rng(12345)
-        bg_coarse = sub_rng.normal(22, 2.0, (self.height // 4, self.width // 4)).astype(np.float32)
-        bg_coarse = cv2.resize(bg_coarse, (self._iw, self._ih), interpolation=cv2.INTER_LINEAR)
-        bg_fine = self._noise_rng.normal(0, 1.8, (self._ih, self._iw)).astype(np.float32)
-        img = np.clip(bg_coarse + bg_fine, 5, 40).astype(np.float64)
+        # 1. Agar substrate: position-seeded heterogeneous texture
+        # Real dark-field on a Dicty/agar plate is NOT uniform — there are:
+        #   - large slow brightness variations (refractive-index streaks,
+        #     uneven lawn density)
+        #   - sparse debris specks (bacterial fragments, dust)
+        #   - occasional micro-bubbles trapped in agar (faint bright rings)
+        #   - rare scratches from inoculation
+        img = self._render_agar_substrate()
 
         # 2. OD wave overlay
         if self._pulse_history:
@@ -735,13 +737,100 @@ class DictyosteliumSim(SimBase):
 
         return np.clip(img, 0, 255).astype(np.uint8)
 
-    def _draw_streams(self, img: np.ndarray):
-        """Draw tapered pseudopod connections between nearby streaming cells.
+    def _render_agar_substrate(self) -> np.ndarray:
+        """Render heterogeneous agar substrate as the dark-field background.
 
-        Real Dictyostelium streams show cells connected by thin pseudopod
-        extensions — visible as tapered bright bridges between adjacent cells.
-        Thicker near cell body, thinner at the midpoint. Only drawn between
-        cells heading toward the same wave source.
+        Position-seeded so the substrate is consistent across frames within
+        the same world. Real dark-field plate substrates show:
+          - low-frequency refractive index streaks (~50-100 px scale)
+          - sparse debris specks (~3-5 px bright dots, density ~0.0005/px²)
+          - rare micro-bubble rings (faint bright circles ~10-20 px radius)
+          - occasional scratches (thin bright lines from inoculation)
+        """
+        sub_rng = np.random.default_rng(12345)
+
+        # 1. Multi-octave background: very-low-freq drift + medium texture
+        # Very low frequency drift (refractive index variation): ~100 px scale
+        very_coarse = sub_rng.normal(
+            0, 4.0, (self.height // 16, self.width // 16)
+        ).astype(np.float32)
+        very_coarse = cv2.resize(
+            very_coarse, (self._iw, self._ih), interpolation=cv2.INTER_CUBIC
+        )
+        # Medium frequency (microscale agar texture): ~16 px scale
+        bg_coarse = sub_rng.normal(
+            22, 2.0, (self.height // 4, self.width // 4)
+        ).astype(np.float32)
+        bg_coarse = cv2.resize(
+            bg_coarse, (self._iw, self._ih), interpolation=cv2.INTER_LINEAR
+        )
+        bg_fine = self._noise_rng.normal(
+            0, 1.8, (self._ih, self._iw)
+        ).astype(np.float32)
+        img = np.clip(bg_coarse + bg_fine + very_coarse, 5, 50).astype(np.float64)
+
+        # 2. Sparse debris specks (bacterial fragments / dust)
+        n_debris = max(8, int(self.width * self.height * 0.0006))
+        debris_x = sub_rng.uniform(0, self.width, n_debris)
+        debris_y = sub_rng.uniform(0, self.height, n_debris)
+        debris_r = sub_rng.uniform(0.6, 1.8, n_debris)  # world px
+        debris_int = sub_rng.uniform(35, 65, n_debris)
+        for dx, dy, dr, di in zip(debris_x, debris_y, debris_r, debris_int):
+            cv2.circle(
+                img,
+                (int(dx * self.internal_scale), int(dy * self.internal_scale)),
+                max(1, int(dr * self.internal_scale)),
+                float(di),
+                -1,
+                lineType=cv2.LINE_AA,
+            )
+
+        # 3. Micro-bubbles: faint bright rings (light refraction)
+        n_bubbles = sub_rng.integers(1, 4)
+        for _ in range(int(n_bubbles)):
+            bx = float(sub_rng.uniform(50, self.width - 50))
+            by = float(sub_rng.uniform(50, self.height - 50))
+            br = float(sub_rng.uniform(8, 20))  # world px
+            ring_int = float(sub_rng.uniform(45, 60))
+            cv2.circle(
+                img,
+                (int(bx * self.internal_scale), int(by * self.internal_scale)),
+                int(br * self.internal_scale),
+                ring_int,
+                max(1, self.internal_scale // 2),
+                lineType=cv2.LINE_AA,
+            )
+
+        # 4. Rare scratches (linear streaks from inoculation loop)
+        if sub_rng.random() < 0.7:
+            sxw = float(sub_rng.uniform(0, self.width))
+            syw = float(sub_rng.uniform(0, self.height))
+            angle = float(sub_rng.uniform(0, 2 * np.pi))
+            length = float(sub_rng.uniform(60, 180))
+            ex = sxw + length * np.cos(angle)
+            ey = syw + length * np.sin(angle)
+            cv2.line(
+                img,
+                (int(sxw * self.internal_scale), int(syw * self.internal_scale)),
+                (int(ex * self.internal_scale), int(ey * self.internal_scale)),
+                float(sub_rng.uniform(32, 42)),
+                max(1, self.internal_scale // 3),
+                lineType=cv2.LINE_AA,
+            )
+
+        return img
+
+    def _draw_streams(self, img: np.ndarray):
+        """Draw tapered pseudopod chains between streaming cells.
+
+        Real Dictyostelium streams form long head-to-tail trains of cells
+        marching toward the aggregation centre — visible as continuous bright
+        lines snaking inward, NOT a sparse mesh of pairwise bridges.
+
+        Strategy: for each streaming cell, find the nearest forward neighbour
+        (closer to wave source) AND the nearest backward neighbour
+        (farther from source). This builds chains that follow the gradient
+        rather than isolated nearest-pair links.
         """
         s = self.internal_scale
         streaming = np.where(
@@ -755,53 +844,71 @@ class DictyosteliumSim(SimBase):
         src_x = self._wave_source_x[streaming]
         src_y = self._wave_source_y[streaming]
 
-        max_dist = 25.0
+        # Per-cell distance to its source (used for forward/backward ordering)
+        d_to_src = np.hypot(sx - src_x, sy - src_y)
+
+        max_dist = 22.0       # tighter linkage for chain following
         drawn = set()
+
         for idx in range(len(streaming)):
             dx = sx - sx[idx]
             dy = sy - sy[idx]
             dists = np.sqrt(dx * dx + dy * dy)
             dsrc = np.hypot(src_x - src_x[idx], src_y - src_y[idx])
-            candidates = (dists > 0.1) & (dists < max_dist) & (dsrc < 50)
-            if not np.any(candidates):
+            same_field = (dists > 0.1) & (dists < max_dist) & (dsrc < 60)
+            if not np.any(same_field):
                 continue
-            cdists = dists.copy()
-            cdists[~candidates] = 999
-            nearest = np.argmin(cdists)
 
-            edge = (min(idx, nearest), max(idx, nearest))
-            if edge in drawn:
-                continue
-            drawn.add(edge)
+            # Forward neighbour: closer to source than self (along chain)
+            forward = same_field & (d_to_src < d_to_src[idx])
+            # Backward neighbour: farther from source than self
+            backward = same_field & (d_to_src > d_to_src[idx])
 
-            x1, y1 = self._s(sx[idx]), self._s(sy[idx])
-            x2, y2 = self._s(sx[nearest]), self._s(sy[nearest])
+            for mask in (forward, backward):
+                if not np.any(mask):
+                    continue
+                cdists = dists.copy()
+                cdists[~mask] = 1e9
+                neighbour = int(np.argmin(cdists))
+                edge = (min(idx, neighbour), max(idx, neighbour))
+                if edge in drawn:
+                    continue
+                drawn.add(edge)
+                self._draw_one_pseudopod(img, sx[idx], sy[idx],
+                                         sx[neighbour], sy[neighbour], s)
 
-            # Tapered pseudopod: thick near cells, thin at midpoint
-            # Draw as a filled polygon (trapezoid)
-            dx_line = x2 - x1
-            dy_line = y2 - y1
-            length = max(1, np.hypot(dx_line, dy_line))
-            nx, ny = -dy_line / length, dx_line / length  # perpendicular
+    def _draw_one_pseudopod(self, img, x1w, y1w, x2w, y2w, s):
+        """Draw a tapered, slightly brighter pseudopod link between two cells."""
+        x1, y1 = self._s(x1w), self._s(y1w)
+        x2, y2 = self._s(x2w), self._s(y2w)
+        dx_line = x2 - x1
+        dy_line = y2 - y1
+        length = max(1, np.hypot(dx_line, dy_line))
+        nx, ny = -dy_line / length, dx_line / length
 
-            w_end = max(1, s * 0.8)    # width near cell body
-            w_mid = max(1, s * 0.3)    # width at midpoint
-            mx, my = (x1 + x2) / 2, (y1 + y2) / 2
+        # Slightly thicker chains so they read as continuous lines
+        w_end = max(1, s * 1.0)
+        w_mid = max(1, s * 0.45)
+        mx, my = (x1 + x2) / 2, (y1 + y2) / 2
 
-            pts = np.array([
+        pts = np.array(
+            [
                 [x1 + nx * w_end, y1 + ny * w_end],
                 [mx + nx * w_mid, my + ny * w_mid],
                 [x2 + nx * w_end, y2 + ny * w_end],
                 [x2 - nx * w_end, y2 - ny * w_end],
                 [mx - nx * w_mid, my - ny * w_mid],
                 [x1 - nx * w_end, y1 - ny * w_end],
-            ], dtype=np.int32).reshape(-1, 1, 2)
+            ],
+            dtype=np.int32,
+        ).reshape(-1, 1, 2)
 
-            # Stream intensity: dimmer than cells, brighter than background
-            stream_int = 55.0
-            cv2.fillPoly(img, [pts], stream_int)
-            # Bright edge on pseudopod
-            cv2.polylines(img, [pts], True, 70.0, 1, lineType=cv2.LINE_AA)
+        # Stronger contrast vs bg=22 → stream_int 75 (~30% range)
+        stream_int = 75.0
+        cv2.fillPoly(img, [pts], stream_int)
+        # Bright pseudopod edge — close to cell-edge intensity
+        cv2.polylines(img, [pts], True, 95.0, max(1, s // 3),
+                      lineType=cv2.LINE_AA)
 
     def _render_gfp(self) -> np.ndarray:
         """Render GFP fluorescence: cytoplasmic GFP in GFP+ cells.
@@ -809,13 +916,20 @@ class DictyosteliumSim(SimBase):
         GFP is a cytoplasmic marker — nucleus appears as dark hole inside
         bright cell body.  Cell shape uses amoeboid contour. Per-cell
         brightness heterogeneity from expression level variation.
+
+        v3: lift base intensity (was below internal-PSF + downsample noise
+        floor at 10x → invisible) and add a wider OOF halo so cells survive
+        the internal_scale=4 downsample. Use np.random.default_rng(idx) for
+        per-cell expression — hash(small_int)==int collapses heterogeneity.
         """
         s = self.internal_scale
         img = np.zeros((self._ih, self._iw), dtype=np.float64)
 
-        # Low autofluorescence background
-        bg = self._noise_rng.normal(4, 1.0, (self._ih, self._iw)).astype(np.float64)
-        img += np.clip(bg, 0, 10)
+        # Slightly higher autofluorescence (real Dicty has 500-650 nm
+        # autofluorescence overlapping GFP — cells emerge from a dim haze,
+        # not from black).
+        bg = self._noise_rng.normal(8, 1.4, (self._ih, self._iw)).astype(np.float64)
+        img += np.clip(bg, 0, 16)
 
         for i in range(self.n_cells):
             if not self._cell_gfp[i]:
@@ -823,18 +937,32 @@ class DictyosteliumSim(SimBase):
             cx = self._s(self._cell_x[i])
             cy = self._s(self._cell_y[i])
 
-            # Per-cell expression heterogeneity
-            expr_var = 0.7 + 0.6 * abs(np.sin(i * 1.37 + 0.5))
+            # Per-cell expression heterogeneity (proper RNG, not hash(int))
+            cell_rng = np.random.default_rng(int(i) * 911 + 7)
+            # Lognormal-like: most cells near 1.0, some bright outliers
+            expr_var = float(np.clip(cell_rng.lognormal(0.0, 0.45), 0.35, 2.4))
 
             if self._cell_state[i] == self.STATE_AGGREGATED:
-                intensity = 200 * expr_var
+                intensity = 235 * expr_var
             elif self._cell_state[i] == self.STATE_STREAMING:
-                intensity = 165 * expr_var
+                intensity = 200 * expr_var
             else:
-                intensity = 130 * expr_var
+                intensity = 165 * expr_var
 
             contour = self._amoeboid_contour(i)
             if contour is not None:
+                # Wider OOF halo first (preserves energy through internal
+                # PSF blur + 4x downsample so cells stay visible at 10x).
+                halo_pts = contour.copy().astype(np.float64)
+                centroid = halo_pts.mean(axis=0)
+                halo_pts_outer = centroid + (halo_pts - centroid) * 1.45
+                cv2.fillPoly(
+                    img,
+                    [halo_pts_outer.astype(np.int32)],
+                    float(intensity * 0.32),
+                    lineType=cv2.LINE_AA,
+                )
+
                 # Cell body
                 cv2.fillPoly(img, [contour], float(intensity))
 
@@ -849,7 +977,11 @@ class DictyosteliumSim(SimBase):
                            float(nuc_int), -1, lineType=cv2.LINE_AA)
             else:
                 r = max(2, self._cell_shape(i)[0][0])
-                cv2.circle(img, (cx, cy), r, float(intensity), -1)
+                # Even fallback gets a halo for low-mag visibility
+                cv2.circle(img, (cx, cy), int(r * 1.4),
+                           float(intensity * 0.32), -1, lineType=cv2.LINE_AA)
+                cv2.circle(img, (cx, cy), r, float(intensity), -1,
+                           lineType=cv2.LINE_AA)
 
         return np.clip(img, 0, 255).astype(np.uint8)
 
