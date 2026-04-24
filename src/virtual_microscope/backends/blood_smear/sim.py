@@ -165,7 +165,10 @@ class BloodSmearSim(SimBase):
         """Generate positions and types for all blood cells (world coordinates)."""
         margin = 20
 
-        # -- RBCs -- quasi-regular monolayer via jittered grid
+        # -- RBCs -- jittered monolayer with relaxation to break the lattice.
+        # Real smears in the working monolayer zone have RBCs that mostly avoid
+        # overlap but show LOCAL density variation (clusters, small gaps,
+        # occasional touching pairs) — never a regular grid.
         avg_spacing = (self.width - 2 * margin) / np.sqrt(self.n_rbc)
         grid_n = int(np.ceil(np.sqrt(self.n_rbc)))
         xs = np.linspace(margin + avg_spacing / 2, self.width - margin - avg_spacing / 2, grid_n)
@@ -174,11 +177,23 @@ class BloodSmearSim(SimBase):
         gx, gy = gx.ravel(), gy.ravel()
         # Shuffle and take n_rbc points
         idx_all = self.rng.permutation(len(gx))[:self.n_rbc]
-        self._rbc_x = gx[idx_all] + self.rng.normal(0, avg_spacing * 0.25, self.n_rbc)
-        self._rbc_y = gy[idx_all] + self.rng.normal(0, avg_spacing * 0.25, self.n_rbc)
+        # Heavy positional jitter (0.55 vs 0.25 before): destroys the visible
+        # quasi-grid without sacrificing average density. The jitter > spacing/2
+        # range gives genuine cluster + gap structure characteristic of real smears.
+        self._rbc_x = gx[idx_all] + self.rng.normal(0, avg_spacing * 0.55, self.n_rbc)
+        self._rbc_y = gy[idx_all] + self.rng.normal(0, avg_spacing * 0.55, self.n_rbc)
         self._rbc_x = np.clip(self._rbc_x, margin, self.width - margin)
         self._rbc_y = np.clip(self._rbc_y, margin, self.height - margin)
         self._rbc_radius = self.rng.normal(3.5, 0.4, self.n_rbc).clip(2.5, 5.0)
+        # Per-cell ovality (axis ratio b/a, where a is major axis = radius).
+        # Real RBCs are not perfect circles when viewed from above on a smear:
+        # a smear shears them slightly + many sit at small tilts. Aspect ratio
+        # 0.85-1.0 covers normal variation (Bessis morphology atlas).
+        self._rbc_axis_ratio = self.rng.uniform(0.85, 1.0, self.n_rbc)
+        # Per-cell hue jitter — slight HbA-content variation between cells
+        # (anisochromia is real; even normochromic smears have ~5% intensity
+        # spread cell-to-cell from the staining run + thickness variation).
+        self._rbc_tint = self.rng.normal(1.0, 0.07, self.n_rbc).clip(0.85, 1.15)
         # Assign RBC morphologies
         self._rbc_morph = ["normal"] * self.n_rbc
         for morph, frac in self._abnormal_rbc.items():
@@ -324,43 +339,68 @@ class BloodSmearSim(SimBase):
 
     # -- RBC rendering --
 
-    def _make_rbc_stamp(self, radius_internal: float) -> np.ndarray:
-        """Create a pre-computed RGB RBC biconcave disc stamp.
+    def _make_rbc_stamp(self, radius_internal: float,
+                        axis_ratio: float = 1.0,
+                        angle_rad: float = 0.0,
+                        tint: float = 1.0) -> np.ndarray:
+        """Create an RGB elliptical RBC biconcave-disc stamp (vectorised).
 
-        Biconcave disc produces characteristic central pallor:
-        - Edge ring: darker salmon (hemoglobin density)
-        - Central pallor: pale pink (thin region)
-        - Rim: slight darkening at membrane
+        Per-cell ovality (axis_ratio < 1) + per-cell rotation breaks the
+        "perfect circle" cheap-fakes signal. Tint multiplies the body colour
+        to add anisochromic variation cell-to-cell. Vectorised over the stamp
+        bounding box (large speed-up vs the prior nested-loop renderer).
+
+        Profile (in elliptical radial coord t in [0, ~1.2]):
+          - t < 0.82: blend pallor (centre) -> body (~70% ring) per a sin profile
+          - 0.75 < t < 1.0: edge-darkening ramp (membrane density)
+          - 0.82 < t < 1.0: alpha-fade to background for soft membrane
         """
+        # Bounding box sized for the major axis.
         r = int(np.ceil(radius_internal)) + 1
         size = 2 * r + 1
-        stamp = np.full((size, size, 3), self._bg_color, dtype=np.float32)
 
-        body = self._rbc_body
-        pallor = self._rbc_pallor
-        edge = self._rbc_edge
+        body = self._rbc_body * tint
+        pallor = self._rbc_pallor * (0.5 + 0.5 * tint)  # weak coupling
+        edge = self._rbc_edge * tint
         bg = self._bg_color
 
-        cy, cx = r, r
-        for dy in range(-r, r + 1):
-            for dx in range(-r, r + 1):
-                dist = np.sqrt(dx * dx + dy * dy)
-                if dist <= radius_internal:
-                    t = dist / radius_internal
-                    # Biconcave disc profile: darker ring, pale center
-                    ring_factor = np.sin(np.pi * t) ** 0.7
-                    # Blend body (ring) and pallor (center)
-                    color = pallor * (1 - ring_factor) + body * ring_factor
-                    # Outer edge: slightly darker
-                    if t > 0.75:
-                        edge_blend = (t - 0.75) / 0.25
-                        color = color * (1 - edge_blend * 0.3) + edge * edge_blend * 0.3
-                    # Fade to background at very edge
-                    if t > 0.82:
-                        edge_fade = (1.0 - t) / 0.18
-                        color = color * edge_fade + bg * (1 - edge_fade)
-                    stamp[cy + dy, cx + dx] = color
+        # Vectorised meshgrid in stamp coords centred at (r, r).
+        ys, xs = np.mgrid[-r:r + 1, -r:r + 1].astype(np.float32)
+        # Rotate into the cell's principal frame.
+        ca, sa = np.cos(-angle_rad), np.sin(-angle_rad)
+        xr = xs * ca - ys * sa
+        yr = xs * sa + ys * ca
+        # Elliptical normalised radius: a = radius_internal (major),
+        # b = a * axis_ratio (minor). t = sqrt((xr/a)^2 + (yr/b)^2).
+        b = max(1.0, radius_internal * axis_ratio)
+        t = np.sqrt((xr / radius_internal) ** 2 + (yr / b) ** 2)
 
+        stamp = np.broadcast_to(bg, (size, size, 3)).copy()
+        inside = t <= 1.0
+        if not np.any(inside):
+            return stamp
+
+        ti = t[inside][:, None]  # (N, 1) for broadcasting over RGB
+        # Biconcave-disc radial profile: pallor at centre, peak at mid radius.
+        ring_factor = np.power(np.sin(np.pi * ti), 0.7)
+        color = pallor[None, :] * (1 - ring_factor) + body[None, :] * ring_factor
+
+        # Outer edge: ramp toward darker rim color in t in (0.75, 1.0).
+        edge_mask = ti > 0.75
+        if np.any(edge_mask):
+            edge_blend = (ti - 0.75) / 0.25
+            edge_blend = np.clip(edge_blend, 0.0, 1.0)
+            color = color * (1 - edge_blend * 0.3) + edge[None, :] * edge_blend * 0.3
+
+        # Alpha-fade to background at very edge t > 0.82 (anti-aliased rim).
+        rim = ti > 0.82
+        if np.any(rim):
+            edge_fade = np.clip((1.0 - ti) / 0.18, 0.0, 1.0)
+            color = color * edge_fade + bg[None, :] * (1 - edge_fade)
+
+        stamp_inside = stamp[inside]
+        stamp_inside[:] = color
+        stamp[inside] = stamp_inside
         return stamp
 
     def _render_sickle_rbc(self, img, cx, cy, radius, angle):
@@ -419,11 +459,21 @@ class BloodSmearSim(SimBase):
         s = self.internal_scale
         iw, ih = self._iw, self._ih
 
-        # RGB background (cream/pink)
+        # RGB background (cream/pink) with low-frequency stain modulation —
+        # real Wright-Giemsa slides have visible thickness/stain gradients.
         img = np.empty((ih, iw, 3), dtype=np.float32)
         img[:] = self._bg_color
 
-        # Background noise (correlated across channels for natural look)
+        # Low-frequency stain modulation: 32x32 noise, upsampled and blurred.
+        # Gives the slide a slight uneven "wash" without obvious tiling.
+        lf_noise = self._noise_rng.normal(0, 1.0, (32, 32)).astype(np.float32)
+        lf_noise = cv2.resize(lf_noise, (iw, ih), interpolation=cv2.INTER_CUBIC)
+        # Per-channel scaling: pink/red channels modulate more (stain density).
+        img[..., 0] += lf_noise * 4.0   # R
+        img[..., 1] += lf_noise * 2.5   # G
+        img[..., 2] += lf_noise * 2.0   # B
+
+        # High-frequency background noise (per-pixel correlated across RGB).
         bg_noise = self._noise_rng.normal(
             0, 1.5, (self.height, self.width)
         ).astype(np.float32)
@@ -433,13 +483,38 @@ class BloodSmearSim(SimBase):
             )
         img += bg_noise[:, :, None]
 
-        # -- RBC stamps (cached per quantized scaled radius) --
+        # Stain precipitate: scattered tiny dark purple/red specks throughout
+        # the background. Real Giemsa films have ~10-100 visible precipitate
+        # dots per high-power field from azure-eosin aggregates.
+        n_precip = int((iw * ih) / 8000)  # ~density-matched at internal_scale=4
+        px = self._noise_rng.integers(0, iw, n_precip)
+        py = self._noise_rng.integers(0, ih, n_precip)
+        precip_color = (self._plt_color * 0.6).astype(np.float32)  # dim purple
+        precip_r = max(1, s // 4)
+        for k in range(n_precip):
+            cv2.circle(img, (int(px[k]), int(py[k])), precip_r,
+                       tuple(float(c) for c in precip_color), -1)
+
+        # -- RBC stamps (cached per quantized (radius, axis_ratio) bin) --
+        # axis_ratio is binned to 0.05 steps; per-cell rotation is applied at
+        # paste time (we still need a single oriented stamp per cell because
+        # rotation is baked into the stamp). We bin angle to 12 buckets (15°)
+        # to keep cache size O(radius_bins x ratio_bins x 12) ≈ small.
         stamp_cache = {}
         for i in range(self.n_rbc):
             r_scaled = self._rbc_radius[i] * s
             r_key = round(r_scaled * 2) / 2
-            if r_key not in stamp_cache:
-                stamp_cache[r_key] = self._make_rbc_stamp(r_key)
+            ratio_key = round(self._rbc_axis_ratio[i] * 20) / 20
+            ang_key = round(self._rbc_angle[i] / (np.pi / 12)) % 12  # 12 bins
+            tint_key = round(self._rbc_tint[i] * 20) / 20
+            key = (r_key, ratio_key, int(ang_key), tint_key)
+            if key not in stamp_cache:
+                stamp_cache[key] = self._make_rbc_stamp(
+                    r_key,
+                    axis_ratio=ratio_key,
+                    angle_rad=ang_key * (np.pi / 12),
+                    tint=tint_key,
+                )
 
         # -- RBCs --
         # Pre-compute transmittance reference for rouleaux stacking
@@ -461,7 +536,10 @@ class BloodSmearSim(SimBase):
                 self._render_spherocyte_rbc(img, cx, cy, r_scaled)
             else:
                 r_key = round(r_scaled * 2) / 2
-                stamp = stamp_cache[r_key]
+                ratio_key = round(self._rbc_axis_ratio[i] * 20) / 20
+                ang_key = round(self._rbc_angle[i] / (np.pi / 12)) % 12
+                tint_key = round(self._rbc_tint[i] * 20) / 20
+                stamp = stamp_cache[(r_key, ratio_key, int(ang_key), tint_key)]
                 sh, sw = stamp.shape[:2]
                 hr, wr = sh // 2, sw // 2
                 y0, y1 = cy - hr, cy - hr + sh
