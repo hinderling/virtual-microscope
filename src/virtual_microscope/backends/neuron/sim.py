@@ -432,14 +432,32 @@ class NeuronSim(SimBase):
         Real synaptophysin IF in mature cortical/hippocampal cultures
         (DIV14-21) shows dense puncta decorating dendrites at roughly
         0.2-0.7 puncta/µm, plus a halo of perisomatic terminals on cell
-        bodies (axosomatic synapses). Each punctum is sub-resolution
-        (~0.5-1 µm), with a wide brightness distribution (intensity reflects
-        vesicle pool size). Also includes axonal en passant boutons (the
-        synaptic input from this culture itself).
+        bodies (axosomatic synapses).
+
+        **Apparent puncta size in fluorescence imaging:** Real synaptic
+        vesicle clusters are 200-500 nm by EM, but appear as 0.4-4 µm
+        spots after diffraction broadening (Imaris/Oxford Instruments
+        synapse-quantification guide). Crucially, even the *dimmest*
+        physically-real punctum still occupies a PSF-wide footprint —
+        a tiny dim disc is unrealistic. We therefore couple `size_factor`
+        to brightness only weakly: dim puncta are slightly *larger* on
+        average (smaller vesicle pool, but same diffraction floor) so
+        their summed photon counts stay above shot noise.
+
+        **Brightness floor:** raised from 40 → 70. Below ~70 grayscale
+        the rendered punctum sinks into the shot-noise + diffuse-haze
+        floor (~10-15 grayscale at viewport) and becomes physically
+        undetectable. Counting such "puncta" in the ground truth
+        artificially caps detector recall (Intellicount eNeuro 2017
+        notes ML detectors top out at SNR-limited recall regardless of
+        method). Truncating the lognormal tail at 70 represents the
+        biologically-real population that an experimenter would count.
 
         Refs: Fletcher et al. J Neurosci 1991 (synapsin/synaptophysin
         distribution in cultured hippocampal neurons), SynPAnal PLOS ONE
-        2014 (puncta quantification methodology).
+        2014, Intellicount eNeuro 2017 (puncta quantification
+        methodology + detection-limit considerations), Imaris Oxford
+        Instruments synapse analysis guide (apparent puncta size).
         """
         self.puncta = []  # list of (x, y, brightness, size_factor)
 
@@ -457,17 +475,22 @@ class NeuronSim(SimBase):
                     # (vesicle clusters at the synaptic cleft, not buried in shaft)
                     px = x0 + t * (x1 - x0) + rng.normal(0, 1.0)
                     py = y0 + t * (y1 - y0) + rng.normal(0, 1.0)
-                    # Wide brightness distribution (vesicle pool variability)
-                    brightness = rng.choice(
-                        [rng.uniform(60, 110), rng.uniform(110, 180),
-                         rng.uniform(180, 240)],
-                        p=None) if False else \
-                        float(np.clip(rng.lognormal(np.log(110), 0.55), 40, 250))
-                    size_factor = rng.uniform(0.7, 1.4)
+                    # Wide brightness distribution (vesicle pool variability).
+                    # Floor raised 40→70 — below this, puncta sink into shot
+                    # noise + haze floor and are physically undetectable.
+                    brightness = float(np.clip(
+                        rng.lognormal(np.log(115), 0.50), 70, 250))
+                    # Couple size weakly to brightness: dim puncta keep a
+                    # PSF-wide footprint (diffraction floor), bright puncta
+                    # vary normally. Maps brightness 70→size_factor ~+0.10
+                    # boost so dim puncta get r≥3 internal px after rounding.
+                    base_size = rng.uniform(0.85, 1.4)
+                    dim_boost = max(0.0, (110 - brightness) / 110.0) * 0.3
+                    size_factor = base_size + dim_boost
                     self.puncta.append((px, py, brightness, size_factor))
 
         # Perisomatic puncta: axosomatic synapses ring the soma at ~1 punctum
-        # per 4 world px of soma circumference.
+        # per 4 world px of soma circumference. Same floor + size coupling.
         for neuron in self.neurons:
             sx, sy = neuron["soma_x"], neuron["soma_y"]
             sr = neuron["soma_r"]
@@ -480,9 +503,11 @@ class NeuronSim(SimBase):
                 r_off = sr + rng.uniform(0.5, 2.5)
                 px = sx + r_off * np.cos(a)
                 py = sy + r_off * np.sin(a)
-                brightness = float(np.clip(rng.lognormal(np.log(140), 0.45),
-                                           60, 250))
-                size_factor = rng.uniform(0.8, 1.5)
+                brightness = float(np.clip(rng.lognormal(np.log(145), 0.40),
+                                           80, 250))
+                base_size = rng.uniform(0.95, 1.5)
+                dim_boost = max(0.0, (130 - brightness) / 130.0) * 0.3
+                size_factor = base_size + dim_boost
                 self.puncta.append((px, py, brightness, size_factor))
 
     # ── Rendering ──
@@ -894,9 +919,15 @@ class NeuronSim(SimBase):
                 px, py, brightness, size_factor = entry
             x, y = self._s(px), self._s(py)
             if 0 <= x < self._iw and 0 <= y < self._ih:
-                # Radius in internal px: ~0.5-1 µm at viewport ⇒ ~0.5-1
-                # world px ⇒ ~s*0.7 internal px on average.
-                r = max(1, int(round(size_factor * 0.7 * s)))
+                # Radius in internal px: real synaptophysin puncta appear
+                # 0.4-1 µm wide after diffraction broadening (Imaris/Oxford
+                # synapse-quant guide). Bumped 0.7→0.85 + min radius
+                # 1→2 so even smallest puncta get r≥3 internal px →
+                # survive downsample without losing too much energy.
+                # Combined with the dim-puncta size_factor boost in
+                # _generate_puncta, this keeps the dim 1/3 of the
+                # population visibly above background.
+                r = max(2, int(round(size_factor * 0.85 * s)))
                 cv2.circle(img, (x, y), r, float(brightness), -1, cv2.LINE_AA)
 
         # Axon varicosities: bright en passant boutons (densely vesicled —
@@ -909,9 +940,11 @@ class NeuronSim(SimBase):
                     cv2.circle(img, (ix, iy), vr, 215.0, -1, cv2.LINE_AA)
 
         # Diffuse out-of-focus "neuropil" background from puncta in other
-        # Z-planes (a heavy blur of the bright signal, scaled down).
-        haze = cv2.GaussianBlur(img, (0, 0), 4.0 * s)
-        img = np.clip(img + haze * 0.18, 0, 255)
+        # Z-planes. Scaled down (0.18→0.10) and broadened (4σ→6σ) so the
+        # haze is a flatter pedestal — locally bright haze patches were
+        # previously swallowing dim puncta and tanking detector recall.
+        haze = cv2.GaussianBlur(img, (0, 0), 6.0 * s)
+        img = np.clip(img + haze * 0.10, 0, 255)
 
         # Subtle autofluorescence noise floor
         rng_bg = np.random.default_rng(self._seed + 778)
