@@ -818,15 +818,19 @@ class ZebrafishSim(SimBase):
                          float(gfp * op * jitter), stroke * 2,
                          lineType=cv2.LINE_AA)
 
+        # Low-mag: wider extent to mimic max-projection survey view.
+        is_low_mag = self.current_objectiv <= 10
         # ── DA (tapered, wobbly) ──
-        da_op, _ = self._defocus_weight(self._da_z, extent=7.0)
+        da_op, _ = self._defocus_weight(
+            self._da_z, extent=20.0 if is_low_mag else 7.0)
         if da_op > 0.05:
             _draw_tapered_vessel(self._da_wobble_xs, self._da_wobble_ys,
                                  self._da_r_head, self._da_r_tail,
                                  self._da_gfp, da_op)
 
         # ── PCV (tapered, wobbly, slightly wider than DA) ──
-        pcv_op, _ = self._defocus_weight(self._pcv_z, extent=6.0)
+        pcv_op, _ = self._defocus_weight(
+            self._pcv_z, extent=20.0 if is_low_mag else 6.0)
         if pcv_op > 0.05:
             _draw_tapered_vessel(self._pcv_wobble_xs, self._pcv_wobble_ys,
                                  self._pcv_r_head, self._pcv_r_tail,
@@ -835,7 +839,11 @@ class ZebrafishSim(SimBase):
         # ── ISVs (Z varies along length, respects growth fraction).
         # Per-segment intensity gain models endothelial cell-body brightness
         # variation; ISV tilts slightly toward dorsal x-offset.
+        # At low mag (10x) the user sees an effective max-projection — widen
+        # extent so the full ISV ladder reads, as in published fli1:GFP
+        # confocal Z-stacks and 10x widefield surveys.
         n_segs = 6
+        isv_extent = 30.0 if self.current_objectiv <= 10 else 6.0
         for j, ix_w in enumerate(self._isv_xs):
             growth = self._isv_growth[j]
             if growth < 0.01:
@@ -857,7 +865,7 @@ class ZebrafishSim(SimBase):
                 z_seg = (self._isv_z_bot
                          + fm * (self._isv_z_top - self._isv_z_bot))
 
-                iop, _ = self._defocus_weight(z_seg, extent=3.0)
+                iop, _ = self._defocus_weight(z_seg, extent=isv_extent)
                 if iop < 0.05:
                     continue
 
@@ -880,7 +888,8 @@ class ZebrafishSim(SimBase):
                            lineType=cv2.LINE_AA)
 
         # ── DLAV (gaps where ISVs are absent/truncated) ──
-        dlav_op, _ = self._defocus_weight(self._dlav_z, extent=3.0)
+        dlav_extent = 35.0 if self.current_objectiv <= 10 else 4.0
+        dlav_op, _ = self._defocus_weight(self._dlav_z, extent=dlav_extent)
         if dlav_op > 0.05:
             dly = self._s(self._dlav_y)
             dlr = max(1, self._s(self._dlav_r))
