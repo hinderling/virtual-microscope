@@ -155,17 +155,72 @@ class PlateReaderSim:
         self._neg_cols = self._experiment["neg_ctrl_cols"]
         self._drug_cols = self._experiment["drug_cols"]
 
+        # Pre-compute reader-physics fields shared by both wavelengths.
+        #  - edge_factor: evaporation/thermal edge effect.  Outer ring lower
+        #    by ~25-35%, second ring ~10-20%, interior unaffected.  See
+        #    Lundholt et al. 2003 "A simple technique for reducing edge effect"
+        #    and Walzl et al. 2014 (typical loss 25-35% in row A/H, col 1/12).
+        #  - reader_gradient: slow monotone optical bias across the carriage
+        #    (LED + detector path-length variation).  ~3-6% peak-to-peak.
+        #    These multiply the "true" well signal in both primary AND
+        #    reference channels, which is why the path-length correction
+        #    works in real instruments — both wavelengths see the same
+        #    geometric bias.
+        self._edge_factor = self._make_edge_factor()
+        self._reader_gradient = self._make_reader_gradient()
+
         # Generate plate data (float64 OD / RLU values)
         self._plate = np.zeros((N_ROWS, N_COLS), dtype=np.float64)
         self._generate_plate()
 
-        # Introduce outlier wells (2-3 random wells with abnormal values)
+        # Introduce outlier wells (pipetting errors, bubbles, missed wells).
         self._outliers = []
         self._add_outliers()
 
         # Pre-compute encoded plates
         self._plate_primary = self._encode_plate(self._plate)
         self._plate_reference = self._make_reference_plate()
+
+    def _make_edge_factor(self) -> np.ndarray:
+        """Per-well multiplier capturing evaporation / edge-temperature loss.
+
+        Outer ring (row A/H, col 1/12): ~0.70 (30% loss).
+        Second ring (row B/G, col 2/11): ~0.88 (12% loss).
+        Interior 4x8 block: ~1.0.
+        Random per-well jitter so the pattern isn't perfectly symmetric.
+        """
+        rng = np.random.default_rng(self._seed + 200)
+        factor = np.ones((N_ROWS, N_COLS), dtype=np.float64)
+        for r in range(N_ROWS):
+            for c in range(N_COLS):
+                d_row = min(r, N_ROWS - 1 - r)
+                d_col = min(c, N_COLS - 1 - c)
+                d = min(d_row, d_col)
+                if d == 0:        # outermost ring
+                    base = rng.uniform(0.65, 0.78)
+                elif d == 1:      # second ring
+                    base = rng.uniform(0.84, 0.92)
+                else:             # interior
+                    base = rng.uniform(0.98, 1.02)
+                factor[r, c] = base
+        return factor
+
+    def _make_reader_gradient(self) -> np.ndarray:
+        """Slow monotone optical bias from reader carriage / LED path.
+
+        Real plate readers show ~3-6% peak-to-peak striping — usually a
+        gentle slope across columns (LED warm-up / lamp position) plus a
+        small per-row offset (detector channel matching).  Multiplicative.
+        """
+        rng = np.random.default_rng(self._seed + 300)
+        # Random low-amplitude column slope (LED warm-up direction varies)
+        col_amp = rng.uniform(0.02, 0.05)
+        col_dir = rng.choice([-1.0, 1.0])
+        col_slope = col_dir * col_amp * (np.arange(N_COLS) - (N_COLS - 1) / 2.0) / ((N_COLS - 1) / 2.0)
+        # Per-row offsets (detector channel matching) ~1% std
+        row_offsets = rng.normal(0.0, 0.01, N_ROWS)
+        gradient = 1.0 + col_slope[None, :] + row_offsets[:, None]
+        return gradient
 
     def _hill_equation(self, conc, ic50, hill, max_effect):
         """4-parameter Hill equation for dose-response.
@@ -177,10 +232,30 @@ class PlateReaderSim:
         response = 1.0 - max_effect * (conc ** hill) / (ic50 ** hill + conc ** hill)
         return float(max(0, response))
 
-    def _generate_plate(self):
-        """Generate plate data from experiment definition."""
-        rng = self._rng
+    def _noisy_well(self, row, col, true_val, extra_cv=0.0):
+        """Apply heteroscedastic noise + reader-physics biases to one well.
 
+        Real assays are heteroscedastic: relative noise rises near the
+        baseline (read-noise floor) and falls as signal grows.  Model:
+            measured = (true * edge * gradient) * (1 + N(0, cv))
+                       + N(0, read_noise_floor)
+        where read_noise_floor is ~1% of max_val.
+        """
+        rng = self._rng
+        cv = self._noise_cv + extra_cv
+        edge = self._edge_factor[row, col]
+        gradient = self._reader_gradient[row, col]
+        floor = self._max_val * 0.01  # additive read-noise floor
+        val = (true_val * edge * gradient) * (1.0 + rng.normal(0, cv))
+        val += rng.normal(0, floor)
+        return val
+
+    def _generate_plate(self):
+        """Generate plate data from experiment definition.
+
+        Applies: dose-response (Hill) + edge effect (evaporation) +
+        reader optics gradient + heteroscedastic Gaussian noise.
+        """
         for compound in self._compounds:
             rows = compound["rows"]
             ic50 = compound["ic50"]
@@ -190,35 +265,57 @@ class PlateReaderSim:
             for row in rows:
                 # Positive control: max signal (no drug)
                 for col in self._pos_cols:
-                    val = self._max_val * (1.0 + rng.normal(0, self._noise_cv))
+                    val = self._noisy_well(row, col, self._max_val)
                     self._plate[row, col] = max(self._blank, val)
 
-                # Negative control: blank (media only)
+                # Negative control: blank (media only) — extra CV near floor
                 for col in self._neg_cols:
-                    val = self._blank * (1.0 + rng.normal(0, self._noise_cv * 2))
+                    val = self._noisy_well(row, col, self._blank, extra_cv=self._noise_cv)
                     self._plate[row, col] = max(0, val)
 
                 # Drug concentrations
                 for ci, col in enumerate(self._drug_cols):
                     conc = self._concentrations[ci]
                     response = self._hill_equation(conc, ic50, hill, max_effect)
-                    val = self._max_val * response * (1.0 + rng.normal(0, self._noise_cv))
+                    true_signal = self._max_val * response
+                    val = self._noisy_well(row, col, true_signal)
                     self._plate[row, col] = max(self._blank * 0.5, val)
 
     def _add_outliers(self):
-        """Add 2-3 outlier wells (pipetting errors, bubbles, etc.)."""
-        rng = self._rng
-        n_outliers = rng.integers(2, 4)
+        """Add outlier wells (pipetting errors, bubbles, missed wells).
 
-        for _ in range(n_outliers):
-            row = rng.integers(0, N_ROWS)
-            col = rng.integers(0, N_COLS)
-            # Random outlier: either very high or very low
+        Real outlier patterns:
+          - Bubble in well: single very-high fluorescence spike.
+          - Missed pipette: single near-zero well.
+          - Wet/contaminated tip: 2-3 ADJACENT wells in the same row all
+            biased the same direction (operator carries error along a row).
+        """
+        rng = self._rng
+        # 1-2 isolated outliers (single-well events)
+        n_isolated = int(rng.integers(1, 3))
+        for _ in range(n_isolated):
+            row = int(rng.integers(0, N_ROWS))
+            col = int(rng.integers(0, N_COLS))
             if rng.random() < 0.5:
+                # bubble / fluorescent contaminant — bright spike
                 self._plate[row, col] = self._max_val * rng.uniform(1.3, 1.8)
             else:
+                # missed well — near-zero
                 self._plate[row, col] = self._blank * rng.uniform(0.2, 0.8)
             self._outliers.append((row, col))
+
+        # ~50% chance: a 2-3 well adjacent cluster from a wet/bad tip in one row
+        if rng.random() < 0.5:
+            row = int(rng.integers(0, N_ROWS))
+            start_col = int(rng.integers(0, N_COLS - 2))
+            cluster_len = int(rng.integers(2, 4))
+            direction = rng.uniform(0.55, 0.85)  # all wells biased low together
+            for k in range(cluster_len):
+                col = start_col + k
+                if col >= N_COLS:
+                    break
+                self._plate[row, col] *= direction
+                self._outliers.append((row, col))
 
     def _encode_plate(self, plate: np.ndarray) -> np.ndarray:
         """Encode float plate values to uint16.
@@ -237,13 +334,27 @@ class PlateReaderSim:
         Reference wavelength has low uniform background (no dose-response
         pattern) — used for path-length correction.  For luminescence
         instruments there is no reference, so return the primary plate.
+
+        Critically, reference wavelength sees the SAME geometric biases
+        (edge evaporation, path-length, meniscus) as the primary — that's
+        why the dual-wavelength path-length correction works.  So we apply
+        the same edge_factor + reader_gradient as the primary plate.
         """
         if self._readout == "luminescence":
             return self._plate_primary.copy()
 
         rng = np.random.default_rng(self._seed + 100)
         # Low OD background with slight noise
-        ref_od = rng.uniform(0.04, 0.12, (N_ROWS, N_COLS))
+        base_od = rng.uniform(0.04, 0.12, (N_ROWS, N_COLS))
+        # Apply the same edge effect + reader gradient as the primary plate.
+        # Edge wells have higher reference OD because evaporation concentrates
+        # the medium → both wavelengths see the meniscus / path-length change.
+        # We invert: lower edge_factor (more evaporation) → higher reference.
+        evap_boost = 1.0 + (1.0 - self._edge_factor) * 0.5  # max +17% at edges
+        ref_od = base_od * evap_boost * self._reader_gradient
+        # Per-well reader noise (small)
+        ref_od *= 1.0 + rng.normal(0.0, 0.04, (N_ROWS, N_COLS))
+        ref_od = np.clip(ref_od, 0.01, None)
         return self._encode_plate(ref_od)
 
     # -- SimulationBridge interface --
