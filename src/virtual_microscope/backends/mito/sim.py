@@ -771,6 +771,13 @@ class MitoSim(SimBase):
                     cv2.line(img, pts[i], pts[i + 1], float(seg_bright),
                              thickness, lineType=cv2.LINE_AA)
 
+        # Network junctions: real mitochondrial networks are reticular,
+        # with tubules connected at branchpoints. Render a thin connector
+        # between any two tubule endpoints that fall within a small
+        # neighbourhood, plus a slightly brighter dot at the meeting
+        # point. Cheap topological-realism trick.
+        self._render_network_junctions(img, ncx, ncy, cr, psi_scale)
+
         # PSF-like blur (tighter sigma for sub-resolution tubules)
         blur_k = max(3, s * 3) | 1
         img = cv2.GaussianBlur(img, (blur_k, blur_k), 0.9 * s)
@@ -781,6 +788,61 @@ class MitoSim(SimBase):
         img = img + haze * 0.25
 
         return np.clip(img, 0, 255).astype(np.uint8)
+
+    def _render_network_junctions(self, img, ncx, ncy, cr, psi_scale):
+        """Connect nearby tubule endpoints to fake reticular topology.
+
+        Real mitochondrial networks are not bags of independent tubules
+        — they branch and anastomose. The simulation keeps each tubule
+        as an independent line, but if two endpoints fall within
+        ``junction_radius_world`` they almost certainly belong to the
+        same fused reticular branch. Draw a faint connector + a small
+        brighter dot to suggest topology.
+
+        Pure render-time effect; no change to ``_tubules`` data.
+        """
+        s = self.internal_scale
+        junction_radius_world = 6.0  # px in world coords
+        jr_int = self._sf(junction_radius_world)
+
+        endpoints = []
+        for ti, t in enumerate(self._tubules):
+            if not t["alive"] or len(t["points"]) < 1:
+                continue
+            for end in (t["points"][0], t["points"][-1]):
+                endpoints.append((end[0], end[1], ti, t["brightness"]))
+        if len(endpoints) < 2:
+            return
+
+        # Brute-force pairwise; n is small (~60-200 tubules → ~120-400
+        # endpoints; 25k pairs in the worst case, fine).
+        ep_arr = np.array([(x, y) for x, y, _, _ in endpoints],
+                          dtype=np.float32)
+        from scipy.spatial import cKDTree
+        tree = cKDTree(ep_arr)
+        pairs = tree.query_pairs(junction_radius_world, output_type="ndarray")
+        if len(pairs) == 0:
+            return
+
+        for a, b in pairs:
+            xa, ya, tia, ba = endpoints[a]
+            xb, yb, tib, bb = endpoints[b]
+            if tia == tib:
+                continue   # same tubule's two ends
+            mb = (ba + bb) * 0.5 * psi_scale
+            connector_b = int(min(255, mb * 0.7))
+            cv2.line(
+                img,
+                (self._s(xa), self._s(ya)),
+                (self._s(xb), self._s(yb)),
+                float(connector_b),
+                max(1, int(self._sf(0.8))),
+                cv2.LINE_AA,
+            )
+            mx, my = (xa + xb) * 0.5, (ya + yb) * 0.5
+            cv2.circle(img, (self._s(mx), self._s(my)),
+                       max(1, int(self._sf(1.0))),
+                       float(min(255, mb * 0.95)), -1, cv2.LINE_AA)
 
     # ----------------------------------------------------------------
     # SimulationBridge interface
