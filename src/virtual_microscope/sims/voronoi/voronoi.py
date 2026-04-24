@@ -214,17 +214,29 @@ class VoronoiSim(SimBase):
         return centers[: self.n_cells]
 
     def _compute_voronoi(self):
-        """Compute Voronoi with mirrored boundary for clean edges."""
+        """Compute Voronoi with mirrored boundary for clean edges.
+
+        Subclasses can populate ``self._phantom_seeds`` with extra (x, y)
+        points (e.g. inside a wound gap) that act as Voronoi-only seeds:
+        they bound the tessellation but are not rendered or counted as
+        cells. ``cell_polygons`` only iterates over the original cells.
+        """
         pts = self.centers.copy()
         n = len(pts)
 
-        mirror = []
-        mirror.append(np.column_stack([-pts[:, 0], pts[:, 1]]))
-        mirror.append(np.column_stack([2 * self.width - pts[:, 0], pts[:, 1]]))
-        mirror.append(np.column_stack([pts[:, 0], -pts[:, 1]]))
-        mirror.append(np.column_stack([pts[:, 0], 2 * self.height - pts[:, 1]]))
+        mirror = [
+            np.column_stack([-pts[:, 0], pts[:, 1]]),
+            np.column_stack([2 * self.width - pts[:, 0], pts[:, 1]]),
+            np.column_stack([pts[:, 0], -pts[:, 1]]),
+            np.column_stack([pts[:, 0], 2 * self.height - pts[:, 1]]),
+        ]
 
-        all_pts = np.vstack([pts] + mirror)
+        extras = list(mirror)
+        phantoms = getattr(self, "_phantom_seeds", None)
+        if phantoms is not None and len(phantoms) > 0:
+            extras.append(np.asarray(phantoms, dtype=float))
+
+        all_pts = np.vstack([pts] + extras)
         self.vor = Voronoi(all_pts)
 
         self.cell_regions = []

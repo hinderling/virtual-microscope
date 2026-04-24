@@ -735,6 +735,65 @@ class DynamicVoronoiSim(VoronoiSim):
         n_alive = int(self.alive.sum())
         return {"n_killed": n_wounded, "n_alive": n_alive}
 
+    def _wound_phantom_seeds(self) -> np.ndarray | None:
+        """Grid of phantom seeds inside the wound to bound the Voronoi.
+
+        Without these, alive cells at the wound edge get balloon-shaped
+        Voronoi territories that span the empty gap (and ghost cells which
+        have drifted onto alive neighbours leave a true void). Phantoms sit
+        on a regular grid inside ``_wound_mask`` and act as Voronoi-only
+        seeds — not rendered, not counted as cells. Phantoms within
+        ``exclude_radius`` of any active seed (alive or ghost) are dropped
+        so the tessellation locally follows the cells, and so cells
+        migrating into the gap can occupy the freed space.
+        """
+        if self._wound_mask is None:
+            return None
+        if self.wound_region is None:
+            return None
+
+        # Spacing matches typical inter-cell distance for this density.
+        # Too tight → phantoms create their own micro-territories that
+        # crowd alive cells. Too loose → balloon polygons reappear.
+        cell_area = (self.width * self.height) / max(self.n_cells, 1)
+        spacing = max(20.0, 0.85 * np.sqrt(cell_area))
+        exclude_radius = spacing * 0.9
+
+        h, w = self._wound_mask.shape
+        ys = np.arange(spacing * 0.5, h, spacing)
+        xs = np.arange(spacing * 0.5, w, spacing)
+        gx, gy = np.meshgrid(xs, ys)
+        grid = np.column_stack([gx.ravel(), gy.ravel()])
+
+        # Keep only phantoms inside the wound mask
+        ix = np.clip(grid[:, 0].astype(int), 0, w - 1)
+        iy = np.clip(grid[:, 1].astype(int), 0, h - 1)
+        inside = self._wound_mask[iy, ix]
+        grid = grid[inside]
+        if len(grid) == 0:
+            return None
+
+        # Drop phantoms close to any active seed (alive cell or ghost still
+        # holding a position in the gap). Both must displace phantoms or
+        # we'd get spurious tiny ridges where a phantom sits on top of a
+        # real seed.
+        seeds = self.centers[: self.n_cells]
+        if len(seeds) > 0:
+            try:
+                from scipy.spatial import cKDTree
+                tree = cKDTree(seeds)
+                d, _ = tree.query(grid, k=1)
+                grid = grid[d > exclude_radius]
+            except Exception:
+                # Fallback: vectorised brute-force distance check
+                diff = grid[:, None, :] - seeds[None, :, :]
+                d = np.sqrt((diff * diff).sum(axis=2)).min(axis=1)
+                grid = grid[d > exclude_radius]
+
+        if len(grid) == 0:
+            return None
+        return grid
+
     # ---- Temperature response ----
 
     def _temp_rate_factor(self) -> float:
@@ -986,28 +1045,43 @@ class DynamicVoronoiSim(VoronoiSim):
 
         if shape == "rectangle":
             w, h = size
-            # Distance to wound edges
-            dx = max(0, abs(px - cx) - w / 2)
-            dy = max(0, abs(py - cy) - h / 2)
+            # Distance to wound edges (0 if cell is already inside the wound)
+            dx_edge = abs(px - cx) - w / 2
+            dy_edge = abs(py - cy) - h / 2
+            dx = max(0, dx_edge)
+            dy = max(0, dy_edge)
             dist = np.sqrt(dx**2 + dy**2)
+
+            # Already inside the wound rectangle → cell has arrived; no
+            # further centerline attraction (otherwise opposing fronts
+            # over-shoot the centre and pile up on top of each other).
+            if dx_edge <= 0 and dy_edge <= 0:
+                return np.zeros(2)
 
             if dist > w:  # too far from wound, no attraction
                 return np.zeros(2)
 
-            # Direction toward wound center
-            direction = np.array([cx - px, cy - py])
+            # Pull toward the closest point on the wound boundary, not the
+            # wound centre. This keeps the migration directional ("inward")
+            # without funnelling every cell to the same (cx, cy) point.
+            target_x = np.clip(px, cx - w / 2, cx + w / 2)
+            target_y = np.clip(py, cy - h / 2, cy + h / 2)
+            direction = np.array([target_x - px, target_y - py])
             norm = np.linalg.norm(direction)
             if norm < 1:
                 return np.zeros(2)
             direction /= norm
 
-            # Force decreases with distance, zero inside wound
             strength = max(0, 1.0 - dist / (w * 0.5))
             return direction * strength
 
         elif shape == "circle":
             r = size[0] if isinstance(size, tuple) else size
             dist = np.hypot(px - cx, py - cy)
+
+            # Inside the wound disk → arrived; stop pulling
+            if dist <= r:
+                return np.zeros(2)
 
             if dist > r * 2:  # too far
                 return np.zeros(2)
@@ -1314,6 +1388,12 @@ class DynamicVoronoiSim(VoronoiSim):
                 # Scatter ghosts far outside the visible area
                 for k, gi in enumerate(ghost_idx):
                     self.centers[gi] = [-10000 - k * 100, -10000 - k * 100]
+
+        # Phantom seeds inside the wound bound the Voronoi so cells at the
+        # leading edge don't get balloon-sized territories spanning the gap.
+        # Phantoms are removed within the migration radius of any alive cell
+        # so cells migrating in occupy the freed space naturally.
+        self._phantom_seeds = self._wound_phantom_seeds()
 
         self._compute_voronoi()
         self._compute_cell_properties()
