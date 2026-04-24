@@ -130,6 +130,27 @@ class SpheroidSim(SimBase):
         }
 
         self._rng = np.random.default_rng(seed)
+
+        # ── Dye penetration depths (µm-equivalent in pixel space) ──
+        # Calcein-AM is a polar AM-ester; in published MCTS work it stains
+        # only the outer ~80–120 µm rim ("Calcein-AM staining remains
+        # restricted to the periphery", Nexcelom MCTS protocol).
+        # PI is even more restricted in viable tissue (membrane-impermeant)
+        # but freely diffuses through dead cells, so its effective
+        # penetration in the necrotic core is much larger.
+        self._calcein_penetration = 22.0   # px-depth where signal falls to 1/e (~110 µm at 10x)
+        self._pi_viable_penetration = 14.0  # PI barely penetrates live tissue
+        self._pi_necrotic_diffusion = 70.0  # PI diffuses freely once inside necrotic mass
+
+        # Surface-perimeter modulation: real spheroids have lobed/bumpy
+        # outlines from individual cells protruding at the surface. Stored
+        # as low-frequency angular harmonics + noise.
+        rng_edge = np.random.default_rng(seed + 9999)
+        n_modes = 24
+        self._edge_phases = rng_edge.uniform(0, 2 * np.pi, n_modes)
+        self._edge_amps = rng_edge.normal(0, 1.0, n_modes) / (1 + np.arange(n_modes))
+        self._edge_freqs = np.arange(1, n_modes + 1)
+
         self._generate_cells()
 
     def _generate_cells(self):
@@ -198,6 +219,48 @@ class SpheroidSim(SimBase):
 
     # ── Depth & OOF helpers ──
 
+    def _surface_distortion(self, theta):
+        """Angular modulation of the spheroid surface in pixels.
+
+        Sums low-frequency harmonics so the boundary is lobed rather than
+        a perfect circle. Returns a delta-radius (px, pre-internal-scale).
+        """
+        theta_arr = np.asarray(theta, dtype=np.float32)
+        flat = theta_arr.reshape(-1)
+        # Outer product over modes -> (n_modes, n_theta)
+        phase_matrix = np.outer(self._edge_freqs, flat) + self._edge_phases[:, None]
+        delta = (self._edge_amps[:, None] * np.cos(phase_matrix)).sum(axis=0)
+        delta = delta.reshape(theta_arr.shape)
+        # Total amplitude scaled to ~3% of radius (≈2-3 px at r=80)
+        return 0.03 * self.radius * delta
+
+    def _calcein_penetration_factor(self):
+        """Per-cell calcein signal attenuation from poor AM-ester diffusion.
+
+        Cells deep in the spheroid don't load calcein-AM well — this is
+        the dominant reason real MCTS Calcein images show a bright rim
+        annulus rather than a uniform disk. Exponential decay with depth
+        from the spheroid surface.
+        """
+        depth = np.clip(self.radius - self._cell_dist, 0.0, None)
+        return np.exp(-depth / self._calcein_penetration).astype(np.float32)
+
+    def _pi_loading(self):
+        """Per-cell PI loading (fluorescence intensity multiplier).
+
+        Necrotic cells: PI freely diffuses; loading is bright but still
+        decays with depth from the surface (just much slower than calcein).
+        Quiescent/proliferating cells (early-apoptotic): PI loading limited
+        to surface layers because intact membranes still partially exclude.
+        """
+        depth = np.clip(self.radius - self._cell_dist, 0.0, None)
+        # Necrotic cells use the long penetration scale
+        nec = np.exp(-depth / self._pi_necrotic_diffusion)
+        # Viable (membrane-intact) cells use the short scale
+        viable = np.exp(-depth / self._pi_viable_penetration)
+        load = np.where(self._is_necrotic, nec, viable).astype(np.float32)
+        return load
+
     def _depth_attenuation(self):
         """Per-cell depth attenuation (coverslip at z=-R, far side dim).
 
@@ -245,8 +308,10 @@ class SpheroidSim(SimBase):
 
             # Real widefield: massive OOF haze from thick 3D tissue.
             # Every focal plane captures fluorescence from the entire volume,
-            # creating a "fuzzy glowing ball" effect.
-            base = 12.0 if channel == "calcein" else 10.0
+            # creating a "fuzzy glowing ball" effect. Tuned-down here
+            # because the analytic rim/core glows already carry most of
+            # the diagnostic structure.
+            base = 5.0 if channel == "calcein" else 4.0
             haze += np.where(inside, base * atten, 0.0)
 
         blur_sigma = max(3.0, self._sf(6.0))
@@ -319,12 +384,21 @@ class SpheroidSim(SimBase):
             cy_int = self._sf(self._cy)
 
             yy, xx = np.ogrid[:ih, :iw]
-            dist_from_center = np.sqrt((xx - cx_int)**2 + (yy - cy_int)**2)
-            inside = dist_from_center < slice_r_int
+            dx = xx - cx_int
+            dy = yy - cy_int
+            dist_from_center = np.sqrt(dx ** 2 + dy ** 2)
+            # Lobed boundary — modulate the slice radius by angle
+            theta = np.arctan2(dy, dx)
+            edge_delta = self._sf(self._surface_distortion(theta))
+            local_slice_r = slice_r_int + edge_delta
+            inside = dist_from_center < local_slice_r
+            # For downstream calculations that previously used scalar
+            # slice_r_int, override with the per-pixel value.
+            slice_r_int = local_slice_r
 
             # ── Optical thickness profile ──
             # Spheroid cross-section is a circle; thickness = 2*sqrt(R²-d²)
-            norm_dist = dist_from_center / max(slice_r_int, 1)
+            norm_dist = dist_from_center / np.maximum(slice_r_int, 1)
             thickness = np.where(inside,
                                  np.sqrt(np.clip(1.0 - norm_dist**2, 0, 1)),
                                  0)
@@ -451,24 +525,59 @@ class SpheroidSim(SimBase):
     def _render_calcein(self):
         """Render calcein-AM fluorescence (live cells: green).
 
-        Bowl pattern: bright at periphery, dim toward center.
-        Depth attenuation: coverslip side bright, far side dim.
+        Real MCTS show a bright **annular rim** in calcein because the
+        AM-ester only loads cells in the outer ~80–120 µm. Deep cells —
+        even if metabolically alive — fluoresce weakly. We apply per-cell
+        exponential penetration attenuation, plus a 3-D OOF haze that
+        contributes a soft glow centred on the rim of the equatorial slice.
         """
         img = np.zeros((self._ih, self._iw), dtype=np.float32)
 
-        # OOF haze from entire 3D sphere
+        # OOF haze from entire 3D sphere (re-uses the bowl approximation)
         img += self._oof_haze("calcein")
+
+        # Bowl-pattern rim glow: integrate AM-loaded shell along the line
+        # of sight at every pixel. For a sphere of radius R with shell
+        # thickness L, line-of-sight integral through the shell peaks at
+        # the rim of the slice and is small at the centre. We model this
+        # as a thin annular bright ring fading inward.
+        z_from_center = self.focal_plane - self.tissue_z
+        slice_r_sq = self.radius ** 2 - z_from_center ** 2
+        if slice_r_sq > 0:
+            slice_r = np.sqrt(slice_r_sq)
+            ih, iw = self._ih, self._iw
+            cx_int = self._sf(self._cx)
+            cy_int = self._sf(self._cy)
+            yy, xx = np.ogrid[:ih, :iw]
+            d = np.sqrt((xx - cx_int) ** 2 + (yy - cy_int) ** 2)
+            slice_r_int = self._sf(slice_r)
+            # Distance from the rim, inward
+            d_from_rim = slice_r_int - d
+            shell_px = max(2.0, self._sf(self._calcein_penetration))
+            # Brighter rim (real widefield calcein at the spheroid rim is
+            # often saturated). Cosine taper toward the edge so the very
+            # outermost pixels dim slightly (membrane edge optics).
+            rim_glow = np.where(
+                (d_from_rim >= 0) & (d_from_rim < shell_px * 3.5),
+                95.0 * np.exp(-d_from_rim / shell_px),
+                0.0,
+            ).astype(np.float32)
+            img += rim_glow
 
         opacity, blur = self._visible_cells()
         depth_atten = self._depth_attenuation()
+        pen = self._calcein_penetration_factor()
 
         for i in range(self.n_cells):
             if opacity[i] < 0.05 or self._calcein[i] < 5:
                 continue
+            # Skip cells with negligible AM loading
+            if pen[i] < 0.05:
+                continue
             cx = self._s(self._cell_x[i])
             cy = self._s(self._cell_y[i])
             r = max(1, self._s(self._cell_radius[i]))
-            val = self._calcein[i] * opacity[i] * depth_atten[i]
+            val = self._calcein[i] * opacity[i] * depth_atten[i] * pen[i]
 
             if blur[i] > 0.5:
                 blur_r = max(r + 1, int(r + self._s(blur[i])))
@@ -476,40 +585,73 @@ class SpheroidSim(SimBase):
             else:
                 cv2.circle(img, (cx, cy), r, float(val), -1)
 
-        # Autofluorescence background
-        img += 2.0
+        # Camera offset + medium autofluorescence baseline
+        img += 4.0
 
         return np.clip(img, 0, 255).astype(np.uint8)
 
     def _render_pi(self):
         """Render propidium iodide fluorescence (dead cells: red).
 
-        PI stains nuclear DNA of dead cells. Bowl pattern + depth attenuation.
-        The necrotic core is deep inside, so PI signal is heavily attenuated
-        except on the near (coverslip) side.
+        Real PI images of MCTS show a clearly visible necrotic core in
+        the equatorial slice, plus (under drug) a brighter rim ring of
+        newly-dying surface cells. PI is membrane-impermeant, so signal
+        in viable cells is heavily attenuated; in necrotic cells it
+        diffuses much further into the spheroid.
         """
         img = np.zeros((self._ih, self._iw), dtype=np.float32)
 
         # OOF haze from dead cells throughout the sphere
         img += self._oof_haze("pi")
 
+        # Necrotic-core "glow" — bright disc centred on the equatorial slice,
+        # representing line-of-sight integral through the dead cell mass.
+        z_from_center = self.focal_plane - self.tissue_z
+        nec_slice_r_sq = self._necrotic_r ** 2 - z_from_center ** 2
+        if nec_slice_r_sq > 0:
+            nec_slice_r = np.sqrt(nec_slice_r_sq)
+            ih, iw = self._ih, self._iw
+            cx_int = self._sf(self._cx)
+            cy_int = self._sf(self._cy)
+            yy, xx = np.ogrid[:ih, :iw]
+            d = np.sqrt((xx - cx_int) ** 2 + (yy - cy_int) ** 2)
+            nec_r_int = self._sf(nec_slice_r)
+            # Brightness scales with chord length through the necrotic
+            # sphere — quadratic falloff toward the rim of the core.
+            inside_core = d < nec_r_int
+            chord = np.where(
+                inside_core,
+                np.sqrt(np.clip(nec_r_int ** 2 - d ** 2, 0, None)),
+                0.0,
+            )
+            # Scale chord -> intensity. Peak at core centre (chord = 2*nec_r)
+            # should saturate the rendering; brightness ∝ chord length.
+            scale = 110.0 / max(self._sf(self._necrotic_r), 1)
+            img += (chord * scale).astype(np.float32)
+
         opacity, blur = self._visible_cells()
         depth_atten = self._depth_attenuation()
+        pi_load = self._pi_loading()
 
         for i in range(self.n_cells):
             if opacity[i] < 0.05 or self._pi[i] < 5:
+                continue
+            if pi_load[i] < 0.04:
                 continue
             cx = self._s(self._cell_x[i])
             cy = self._s(self._cell_y[i])
             # PI stains nucleus — slightly smaller than cell body
             r = max(1, self._s(self._cell_radius[i] * 0.7))
-            val = self._pi[i] * opacity[i] * depth_atten[i]
+            val = self._pi[i] * opacity[i] * depth_atten[i] * pi_load[i]
 
             if blur[i] > 0.5:
                 blur_r = max(r + 1, int(r + self._s(blur[i])))
                 cv2.circle(img, (cx, cy), blur_r, float(val * 0.3), -1)
             else:
                 cv2.circle(img, (cx, cy), r, float(val), -1)
+
+        # Camera offset baseline (PI has very low autofluorescence)
+        img += 3.0
 
         return np.clip(img, 0, 255).astype(np.uint8)
 
