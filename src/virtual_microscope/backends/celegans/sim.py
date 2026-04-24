@@ -145,21 +145,27 @@ class CelegansSim(SimBase):
         self.live_pipeline = False
 
     def _compute_width_profile(self) -> np.ndarray:
-        """Worm width along body: tapered at head and tail."""
-        t = np.linspace(0, 1, self.n_segments)
-        # Smooth taper: wide in middle, narrow at ends
-        # Head taper (first 15%): smooth rise
-        # Tail taper (last 20%): smooth decline
+        """Worm width along body: tapered at head and tail.
+
+        Real C. elegans tapers smoothly to a *point* at both ends — the
+        nose and tail tip are not blunt cylinders.  Earlier versions
+        kept a 30 % residual width at index 0 and n-1, which the
+        polygon outline turned into a perpendicular flat edge that
+        looked like a kink/hook on the worm's silhouette.  We now
+        taper all the way to ~0 at the very tips so the polygon
+        converges cleanly.
+        """
         profile = np.ones(self.n_segments)
         head_len = int(self.n_segments * 0.15)
         tail_len = int(self.n_segments * 0.20)
-        # Head: smooth rise using sine
+        # Head: rise from 0 → 1.  sin(0)=0 puts the nose at a point.
         for i in range(head_len):
-            profile[i] = 0.3 + 0.7 * np.sin(np.pi / 2 * i / head_len)
-        # Tail: smooth decline
+            profile[i] = np.sin(np.pi / 2 * i / max(1, head_len - 1))
+        # Tail: cos(0)=1 at the start of the taper region, cos(π/2)=0
+        # at the very tip.
         for i in range(tail_len):
             idx = self.n_segments - tail_len + i
-            profile[idx] = 0.3 + 0.7 * np.cos(np.pi / 2 * i / tail_len)
+            profile[idx] = np.cos(np.pi / 2 * i / max(1, tail_len - 1))
         return profile * self.worm_width
 
     def _compute_body(self) -> np.ndarray:
