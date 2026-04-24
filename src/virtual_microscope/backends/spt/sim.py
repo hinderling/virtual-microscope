@@ -293,11 +293,8 @@ class SPTSim(SimBase):
 
     def _make_baseline(self, level: float, gradient: float = 0.0) -> np.ndarray:
         """Return a baseline buffer with optional smooth low-frequency
-        spatial gradient.  Real fluorescence backgrounds are not flat —
-        the cell membrane has spatially varying autofluorescence and the
-        TIRF illumination field has its own beam-profile non-uniformity.
-        Cached per-shape so repeated snaps reuse the same gradient texture
-        (gradient is a property of optics + sample, not of time).
+        spatial gradient.  Sensor-side fixed-pattern noise is applied
+        separately at viewport scale via :meth:`_make_viewport_fpn`.
         """
         shape = (self._ih, self._iw)
         cache = getattr(self, "_baseline_cache", None)
@@ -320,6 +317,36 @@ class SPTSim(SimBase):
             buf = (level * falloff).astype(np.float32)
         self._baseline_cache = (shape, (level, gradient), buf.copy())
         return buf
+
+    def _make_viewport_fpn(self) -> np.ndarray:
+        """Cached fixed-pattern dark-frame texture at *viewport* resolution.
+
+        Real sCMOS dark frames have a stable per-pixel offset texture that
+        survives flat-field correction — column striping from line-by-line
+        readout, plus per-pixel sensitivity variation.  Applying at viewport
+        scale (not internal scale) keeps the grain visible: averaging at
+        internal_scale=4 collapses small features by sqrt(16)=4x.
+
+        Stable across snaps (sensor texture, not time).  Persists across
+        FOV / objective changes — the same physical sensor records every
+        frame, so the same hot/cold pixel pattern shows.
+        """
+        shape = (self.viewport_height, self.viewport_width)
+        cache = getattr(self, "_fpn_cache", None)
+        if cache is not None and cache[0] == shape:
+            return cache[1]
+        # Per-pixel offset, ~1.5 counts sigma.  Visible against a baseline
+        # of 3-15 counts in TIRF dark areas, yet small enough to never
+        # exceed the brightness of a real punctum.  Matches a real sCMOS
+        # dark frame (Hamamatsu Orca-Flash 4.0 specs: 1.6 counts RMS).
+        fpn = self._noise_rng.normal(0, 1.5, shape).astype(np.float32)
+        # Faint column striping (sigma 0.4) — common readout artifact on
+        # line-by-line sensors.  Kept low to avoid producing column-shaped
+        # bright bands across the image.
+        col = self._noise_rng.normal(0, 0.4, (1, shape[1])).astype(np.float32)
+        composite = fpn + col
+        self._fpn_cache = (shape, composite)
+        return composite
 
     def _render_debris(self, buf: np.ndarray, base_sigma: float, brightness_scale: float) -> None:
         """Add immobile coverslip debris and hot pixels to the buffer.
@@ -496,10 +523,16 @@ class SPTSim(SimBase):
         return np.clip(buf, 0, 255).astype(np.uint8)
 
     def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
-        """Return single-channel grayscale output."""
+        """Return single-channel grayscale output with sensor FPN baked in."""
         if viewport.ndim == 3:
-            return cv2.cvtColor(viewport, cv2.COLOR_BGR2GRAY)
-        return viewport
+            viewport = cv2.cvtColor(viewport, cv2.COLOR_BGR2GRAY)
+        # Add fixed-pattern dark-frame texture (per-instance, persistent
+        # across snaps) so dark areas have visible camera-grain texture
+        # instead of dead-flat black.  Apply at viewport resolution so the
+        # internal_scale=4 downsample doesn't average it into invisibility.
+        fpn = self._make_viewport_fpn()
+        out = viewport.astype(np.int16) + fpn.astype(np.int16)
+        return np.clip(out, 0, 255).astype(np.uint8)
 
     def get_visible_particles(self, at_objective: int = None) -> list:
         """Return list of currently visible particle dicts for scoring."""
