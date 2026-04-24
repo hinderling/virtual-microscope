@@ -608,6 +608,10 @@ class SpheroidSim(SimBase):
         depth_atten = self._depth_attenuation()
         pen = self._calcein_penetration_factor()
 
+        # Render per-cell calcein into a separate buffer that ADDS to the
+        # analytic rim glow (same v1 bug as PI: dim deep cells stamping
+        # zeros over the bright rim glow with cv2.circle).
+        cell_buf = np.zeros_like(img)
         for i in range(self.n_cells):
             if opacity[i] < 0.05 or self._calcein[i] < 5:
                 continue
@@ -621,9 +625,14 @@ class SpheroidSim(SimBase):
 
             if blur[i] > 0.5:
                 blur_r = max(r + 1, int(r + self._s(blur[i])))
-                cv2.circle(img, (cx, cy), blur_r, float(val * 0.3), -1)
+                tmp = np.zeros_like(cell_buf)
+                cv2.circle(tmp, (cx, cy), blur_r, float(val * 0.3), -1)
+                np.maximum(cell_buf, tmp, out=cell_buf)
             else:
-                cv2.circle(img, (cx, cy), r, float(val), -1)
+                tmp = np.zeros_like(cell_buf)
+                cv2.circle(tmp, (cx, cy), r, float(val), -1)
+                np.maximum(cell_buf, tmp, out=cell_buf)
+        img += cell_buf
 
         # Camera offset + medium autofluorescence baseline
         img += 6.0
@@ -731,6 +740,11 @@ class SpheroidSim(SimBase):
         depth_atten = self._depth_attenuation()
         pi_load = self._pi_loading()
 
+        # Render per-cell PI nuclei into a separate buffer so they ADD to
+        # the analytic core/ring glow instead of overwriting it (v1 bug:
+        # dim per-cell circles from deep cells stamped over the bright
+        # chord glow at the centre, knocking the viewport peak down).
+        cell_buf = np.zeros_like(img)
         for i in range(self.n_cells):
             if opacity[i] < 0.05 or self._pi[i] < 5:
                 continue
@@ -738,15 +752,20 @@ class SpheroidSim(SimBase):
                 continue
             cx = self._s(self._cell_x[i])
             cy = self._s(self._cell_y[i])
-            # PI stains nucleus — slightly smaller than cell body
             r = max(1, self._s(self._cell_radius[i] * 0.7))
             val = self._pi[i] * opacity[i] * depth_atten[i] * pi_load[i]
 
             if blur[i] > 0.5:
                 blur_r = max(r + 1, int(r + self._s(blur[i])))
-                cv2.circle(img, (cx, cy), blur_r, float(val * 0.3), -1)
+                # Use np.maximum semantics: bright cell wins over neighbour
+                tmp = np.zeros_like(cell_buf)
+                cv2.circle(tmp, (cx, cy), blur_r, float(val * 0.3), -1)
+                np.maximum(cell_buf, tmp, out=cell_buf)
             else:
-                cv2.circle(img, (cx, cy), r, float(val), -1)
+                tmp = np.zeros_like(cell_buf)
+                cv2.circle(tmp, (cx, cy), r, float(val), -1)
+                np.maximum(cell_buf, tmp, out=cell_buf)
+        img += cell_buf
 
         # Camera offset baseline (PI has very low autofluorescence)
         img += 4.0
