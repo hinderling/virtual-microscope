@@ -114,8 +114,10 @@ class YeastSim(SimBase):
         ).clip(60, 250).astype(np.float64)
 
         # ── Per-cell morphology: ellipticity + vacuoles ──
-        # Slight ellipticity (axis ratio 1.0-1.2) and random orientation
-        self._aspect_ratio = self.rng.uniform(1.0, 1.2, n_cells)
+        # Aspect ratio 1.0-1.35 — most cells slightly elongated, a few
+        # noticeably ovoid (real S. cerevisiae shapes vary; division
+        # mechanics and cell-cycle stage push toward asymmetric shapes).
+        self._aspect_ratio = self.rng.uniform(1.0, 1.35, n_cells)
         self._orientation = self.rng.uniform(0, np.pi, n_cells)  # radians
 
         # Vacuoles: 0-3 per cell; older cells (more bud scars) → larger/more
@@ -413,7 +415,7 @@ class YeastSim(SimBase):
             self._orientation = np.concatenate([
                 self._orientation,
                 np.zeros(len(self.x) - len(self._orientation))])
-        self._aspect_ratio[idx] = self.rng.uniform(1.0, 1.2)
+        self._aspect_ratio[idx] = self.rng.uniform(1.0, 1.35)
         self._orientation[idx] = self.rng.uniform(0, np.pi)
         self._vacuoles.append(self._generate_vacuoles(idx))
         self._lipid_droplets.append(self._generate_lipid_droplets())
