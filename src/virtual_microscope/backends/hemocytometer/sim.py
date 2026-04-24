@@ -440,7 +440,9 @@ class HemocytometerSim:
                     nuc_v = max(0, body_v - 25)
                     cv2.circle(bgr, (nx, ny), max(1, r // 3),
                                (nuc_v, nuc_v, nuc_v), -1)
-                rim_v = int(CELL_LIVE * 0.60)
+                # Membrane rim — darker than in plain BF so live cells
+                # remain crisply visible against the bright background.
+                rim_v = int(CELL_LIVE * 0.42)
                 cv2.ellipse(bgr, (x, y), (ax_a, ax_b), angle, 0, 360,
                             (rim_v, rim_v, rim_v), 1)
             else:
