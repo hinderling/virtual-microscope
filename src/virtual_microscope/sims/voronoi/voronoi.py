@@ -569,9 +569,40 @@ class VoronoiSim(SimBase):
                 inner_r = max(1, r // 2)
                 cv2.circle(img, (ix, iy), inner_r, (50, 50, 50), -1, cv2.LINE_AA)
 
+        # Wound debris (BF: small dark fragments)
+        self._draw_wound_debris(img, channel="bf")
+
         if not self._skip_pipeline:
             img = self._bf_pipeline.apply(img)
         return img
+
+    def _draw_wound_debris(self, img, channel: str):
+        """Draw shed cellular fragments inside the wound mask.
+
+        Real scratch wounds leave membrane bits / nuclear chromatin /
+        organelle debris in the gap. ``_wound_debris`` is populated by
+        ``create_wound``; rendered as small dim spots whose appearance
+        depends on the channel:
+          - "bf"        — dark spots against the cytoplasm grey
+          - "nuc"       — faint signal (nuclear material leaks)
+          - "mem"       — small membrane fragments
+        """
+        debris = getattr(self, "_wound_debris", None)
+        if not debris:
+            return
+        s = self.internal_scale
+        for ox, oy, r_world, bright in debris:
+            ix, iy = self._s(ox), self._s(oy)
+            ir = max(1, int(r_world * s))
+            if 0 <= ix < self._iw and 0 <= iy < self._ih:
+                if channel == "bf":
+                    val = int(60 + 40 * (1 - bright))   # dark, 60–100
+                elif channel == "nuc":
+                    val = int(bright * 90)              # dim ~20–50
+                else:  # mem
+                    val = int(bright * 110)             # dim ~25–60
+                cv2.circle(img, (ix, iy), ir,
+                           (val, val, val), -1, cv2.LINE_AA)
 
     def _render_nuc_full(self) -> np.ndarray:
         """Render full nuclear fluorescence image at internal resolution."""
@@ -613,6 +644,8 @@ class VoronoiSim(SimBase):
                     bright = min(255, int(intensity * 1.2))
                     cv2.circle(img, (ix, iy), max(1, r // 2),
                                (bright, bright, bright), -1, cv2.LINE_AA)
+
+        self._draw_wound_debris(img, channel="nuc")
 
         if not self._skip_pipeline:
             img = self._nuc_pipeline.apply(img, wavelength_nm=self.nuc_wavelength)
@@ -786,6 +819,8 @@ class VoronoiSim(SimBase):
                     vy_i = self._s(vy)
                     cv2.circle(img, (vx_i, vy_i), vertex_r,
                                (220, 220, 220), -1, cv2.LINE_AA)
+
+        self._draw_wound_debris(img, channel="mem")
 
         if not self._skip_pipeline:
             img = self._mem_pipeline.apply(img, wavelength_nm=self.mem_wavelength)

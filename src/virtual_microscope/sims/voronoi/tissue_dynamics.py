@@ -715,6 +715,24 @@ class DynamicVoronoiSim(VoronoiSim):
             if i < len(self._ghost_weight):
                 self._ghost_weight[i] = 1.0
 
+        # Cellular debris: real scratch wounds leave shed fragments in the
+        # gap (ruptured membrane bits, nuclear material, organelle debris).
+        # Store ~3-6 debris particles per wounded cell, scattered locally.
+        debris_rng = np.random.default_rng(self.seed + 4242)
+        debris = []
+        for i in wounded:
+            cx_i, cy_i = self.centers[i]
+            n_frags = int(debris_rng.integers(3, 7))
+            for _ in range(n_frags):
+                # Scatter near the original cell position
+                ox = float(debris_rng.normal(cx_i, expected_spacing * 0.25))
+                oy = float(debris_rng.normal(cy_i, expected_spacing * 0.25))
+                radius = float(debris_rng.uniform(0.8, 2.2))   # world px
+                # Brightness: dim relative to live cells
+                bright = float(debris_rng.uniform(0.25, 0.55))
+                debris.append((ox, oy, radius, bright))
+        self._wound_debris = debris
+
         # Build wound mask for rendering
         self._wound_mask = np.zeros((self.height, self.width), dtype=bool)
         if shape == "rectangle":

@@ -13,7 +13,7 @@ dependencies = [
 
 [project.optional-dependencies]
 server = ["pymmcore-proxy"]
-viz = ["matplotlib", "imageio"]
+viz = ["matplotlib"]
 examples = ["tqdm", "matplotlib"]
 test = ["pytest>=7"]
 

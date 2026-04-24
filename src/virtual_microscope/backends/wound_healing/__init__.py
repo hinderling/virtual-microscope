@@ -77,7 +77,7 @@ def setup_wound_healing(n_cells=100, seed=42, wound_width=120, migration_speed=2
         shape="rectangle",
         center=(512 // 2, 512 // 2),
         size=(wound_width, 512),
-        jagged=0.2,
+        jagged=0.5,
     )
     sim._bf_full = None
     sim._nuc_full = None
@@ -101,7 +101,7 @@ def setup_wound_healing(n_cells=100, seed=42, wound_width=120, migration_speed=2
             shape="rectangle",
             center=(512 // 2, 512 // 2),
             size=(wound_width, 512),
-            jagged=0.2,
+            jagged=0.5,
         )
         sim._bf_full = None
         sim._nuc_full = None
