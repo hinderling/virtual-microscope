@@ -1409,9 +1409,13 @@ class HistologySim(SimBase):
     def _draw_cytoplasm_rgb(self, img, idx):
         """Draw cytoplasm halo around nucleus idx on RGB canvas.
 
-        Real H&E shows visible pink cytoplasm around every nucleus.
-        Elongated nuclei (fibroblasts) get spindle-shaped cytoplasm;
-        round nuclei get rounder cytoplasm.
+        Real H&E shows visible cytoplasm around epithelial cells (gland
+        linings, sheets) but stromal fibroblasts have **near-invisible**
+        cytoplasm — their thin, fibrillar processes blend into the
+        surrounding collagen-rich stroma.  We use elongation as a proxy:
+          - round (elong < 1.5)  → epithelial-like → bright pink halo
+          - elongated (elong>=1.5) → fibroblast-like → near-stroma color
+                                     so only the spindle nucleus stands out
         """
         wx = self._nuclei_x[idx]
         wy = self._nuclei_y[idx]
@@ -1431,7 +1435,14 @@ class HistologySim(SimBase):
         )
 
         jitter = crng.uniform(-6, 6, 3).astype(np.float32)
-        color = np.clip(HE_CYTOPLASM + jitter, 0, 255)
+        if elongation < 1.5:
+            # Epithelial-style: visible pale-pink cytoplasm
+            color = np.clip(HE_CYTOPLASM + jitter, 0, 255)
+        else:
+            # Fibroblast-style: blend toward stroma color (slight tint)
+            # so only the spindle nucleus stands out, no bright halo.
+            blend = HE_STROMA * 0.8 + HE_CYTOPLASM * 0.2
+            color = np.clip(blend + jitter * 0.5, 0, 255)
         cv2.fillPoly(img, [contour], color.tolist())
 
     def _draw_nucleus_rgb(self, img, idx):
