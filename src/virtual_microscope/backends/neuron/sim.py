@@ -427,22 +427,63 @@ class NeuronSim(SimBase):
                     self.spines.append((sx, sy, head_r, stype))
 
     def _generate_puncta(self, rng):
-        """Generate synaptic puncta along dendrites."""
-        self.puncta = []  # list of (x, y, brightness)
+        """Generate synaptic puncta along dendrites + somatic puncta.
 
+        Real synaptophysin IF in mature cortical/hippocampal cultures
+        (DIV14-21) shows dense puncta decorating dendrites at roughly
+        0.2-0.7 puncta/µm, plus a halo of perisomatic terminals on cell
+        bodies (axosomatic synapses). Each punctum is sub-resolution
+        (~0.5-1 µm), with a wide brightness distribution (intensity reflects
+        vesicle pool size). Also includes axonal en passant boutons (the
+        synaptic input from this culture itself).
+
+        Refs: Fletcher et al. J Neurosci 1991 (synapsin/synaptophysin
+        distribution in cultured hippocampal neurons), SynPAnal PLOS ONE
+        2014 (puncta quantification methodology).
+        """
+        self.puncta = []  # list of (x, y, brightness, size_factor)
+
+        # Density target: ~0.25 puncta per world px ≈ 0.25/µm at 10x
+        # (one punctum every ~4 world px of dendrite)
         for neuron in self.neurons:
             for (x0, y0, x1, y1, w, is_dendrite) in neuron["segments"]:
                 if not is_dendrite:
                     continue
-                # Puncta density: ~1 per 15-25px of dendrite
                 seg_len = np.hypot(x1 - x0, y1 - y0)
-                n_puncta = rng.poisson(seg_len / 20.0)
+                n_puncta = rng.poisson(seg_len / 4.0)
                 for _ in range(n_puncta):
                     t = rng.uniform(0, 1)
-                    px = x0 + t * (x1 - x0) + rng.normal(0, 1.5)
-                    py = y0 + t * (y1 - y0) + rng.normal(0, 1.5)
-                    brightness = rng.uniform(120, 240)
-                    self.puncta.append((px, py, brightness))
+                    # Puncta sit on the dendrite shaft, jittered by ~1 px
+                    # (vesicle clusters at the synaptic cleft, not buried in shaft)
+                    px = x0 + t * (x1 - x0) + rng.normal(0, 1.0)
+                    py = y0 + t * (y1 - y0) + rng.normal(0, 1.0)
+                    # Wide brightness distribution (vesicle pool variability)
+                    brightness = rng.choice(
+                        [rng.uniform(60, 110), rng.uniform(110, 180),
+                         rng.uniform(180, 240)],
+                        p=None) if False else \
+                        float(np.clip(rng.lognormal(np.log(110), 0.55), 40, 250))
+                    size_factor = rng.uniform(0.7, 1.4)
+                    self.puncta.append((px, py, brightness, size_factor))
+
+        # Perisomatic puncta: axosomatic synapses ring the soma at ~1 punctum
+        # per 4 world px of soma circumference.
+        for neuron in self.neurons:
+            sx, sy = neuron["soma_x"], neuron["soma_y"]
+            sr = neuron["soma_r"]
+            circumference = 2 * np.pi * sr
+            n_peri = rng.poisson(circumference / 4.0)
+            for _ in range(n_peri):
+                a = rng.uniform(0, 2 * np.pi)
+                # Puncta sit just outside soma surface (presynaptic boutons
+                # apposed to postsynaptic plasma membrane)
+                r_off = sr + rng.uniform(0.5, 2.5)
+                px = sx + r_off * np.cos(a)
+                py = sy + r_off * np.sin(a)
+                brightness = float(np.clip(rng.lognormal(np.log(140), 0.45),
+                                           60, 250))
+                size_factor = rng.uniform(0.8, 1.5)
+                self.puncta.append((px, py, brightness, size_factor))
 
     # ── Rendering ──
 
@@ -770,11 +811,13 @@ class NeuronSim(SimBase):
             nuc_r = max(1, int(sr * 0.5))
             cv2.circle(img, (isx, isy), nuc_r, 35.0, -1)
 
-            # Branch point hotspots
+            # Branch point hotspots — modest local enrichment of MAP2-bound
+            # microtubules at branch nodes. Real IF shows a subtle bump,
+            # not a bright dot, so keep brightness close to the local shaft.
             for bx, by in neuron["branch_points"]:
                 bp_x, bp_y = self._s(bx), self._s(by)
-                bp_r = max(2, int(2.5 * s))
-                cv2.circle(img, (bp_x, bp_y), bp_r, 220.0, -1, cv2.LINE_AA)
+                bp_r = max(2, int(1.8 * s))
+                cv2.circle(img, (bp_x, bp_y), bp_r, 175.0, -1, cv2.LINE_AA)
 
         # ── Dendritic spines: bright dots along dendrites ──
         for (sx, sy, head_r, stype) in self.spines:
@@ -784,15 +827,20 @@ class NeuronSim(SimBase):
                 brightness = 160.0 if stype == "mushroom" else 110.0
                 cv2.circle(img, (ix, iy), ir, brightness, -1, cv2.LINE_AA)
 
-        # Dead cell debris: bright round pyknotic cells (common in culture)
+        # Dead cell debris: faint dim remnants (common in culture).
+        # Real dying neurons lose MAP2 staining as microtubules depolymerise;
+        # remnants appear as small dim circles or diffuse blobs, not bright
+        # punched-out discs.
         rng_debris = np.random.default_rng(self._seed + 888)
-        n_dead = rng_debris.integers(2, 6)
+        n_dead = rng_debris.integers(2, 5)
         for _ in range(n_dead):
             dx = rng_debris.integers(10 * s, self._iw - 10 * s)
             dy = rng_debris.integers(10 * s, self._ih - 10 * s)
-            dr = rng_debris.integers(3 * s, 7 * s)
+            dr = rng_debris.integers(2 * s, 4 * s)
+            # Soft, low-contrast — not bright pyknotic UFOs
+            brightness = rng_debris.uniform(20, 55)
             cv2.circle(img, (int(dx), int(dy)), int(dr),
-                       rng_debris.uniform(80, 180), -1, cv2.LINE_AA)
+                       brightness, -1, cv2.LINE_AA)
 
         # Out-of-focus haze from neuropil in other Z-planes
         haze = cv2.GaussianBlur(img, (0, 0), 6.0 * s)
@@ -807,34 +855,71 @@ class NeuronSim(SimBase):
         return img.astype(np.uint8)
 
     def _render_synaptophysin(self):
-        """Render synaptophysin puncta at internal resolution."""
+        """Render synaptophysin immunofluorescence at internal resolution.
+
+        Real synaptophysin IF in mature cortical/hippocampal cultures shows:
+          - Dense punctate decoration of all dendritic processes (~0.25
+            puncta/µm = roughly continuous bead-on-string pattern).
+          - Perisomatic ring of axosomatic puncta apposed to cell bodies.
+          - Bright en passant boutons along axons.
+          - Faint diffuse "neuropil" background from out-of-focus puncta
+            in other Z-planes.
+          - Very dim cytoplasmic shadow of the dendrite shaft itself
+            (synaptic vesicle precursors transiting through dendrites
+            give a faint trace, not pure black).
+        """
         s = self.internal_scale
         lt = max(1, s // 2)
         img = np.zeros((self._ih, self._iw), dtype=np.float32)
 
         img += 3.0
 
-        for (px, py, brightness) in self.puncta:
-            x, y = self._s(px), self._s(py)
-            if 0 <= x < self._iw and 0 <= y < self._ih:
-                cv2.circle(img, (x, y), lt, float(brightness), -1)
-
+        # Faint dendrite shaft trace (very dim — synaptic vesicle transport)
         for neuron in self.neurons:
             for (x0, y0, x1, y1, w, is_dend) in neuron["segments"]:
                 if is_dend:
                     cv2.line(img, (self._s(x0), self._s(y0)),
                              (self._s(x1), self._s(y1)),
-                             8.0, lt, cv2.LINE_AA)
+                             14.0, lt, cv2.LINE_AA)
 
-        # Axon varicosities: bright en passant boutons in synaptophysin
+        # Punctate decoration. Each punctum is sub-resolution: rendered as
+        # a small filled disc; PSF blur in the optical pipeline diffraction-
+        # limits it to ~1 camera-px-wide bright spots after downsample.
+        for entry in self.puncta:
+            # Backwards-compat shim if anyone constructed 3-tuples
+            if len(entry) == 3:
+                px, py, brightness = entry
+                size_factor = 1.0
+            else:
+                px, py, brightness, size_factor = entry
+            x, y = self._s(px), self._s(py)
+            if 0 <= x < self._iw and 0 <= y < self._ih:
+                # Radius in internal px: ~0.5-1 µm at viewport ⇒ ~0.5-1
+                # world px ⇒ ~s*0.7 internal px on average.
+                r = max(1, int(round(size_factor * 0.7 * s)))
+                cv2.circle(img, (x, y), r, float(brightness), -1, cv2.LINE_AA)
+
+        # Axon varicosities: bright en passant boutons (densely vesicled —
+        # often the brightest puncta in the field).
         for neuron in self.neurons:
             for (vx, vy) in neuron.get("varicosities", []):
                 ix, iy = self._s(vx), self._s(vy)
-                vr = max(2, int(1.5 * s))
+                vr = max(2, int(1.2 * s))
                 if 0 <= ix < self._iw and 0 <= iy < self._ih:
-                    cv2.circle(img, (ix, iy), vr, 200.0, -1, cv2.LINE_AA)
+                    cv2.circle(img, (ix, iy), vr, 215.0, -1, cv2.LINE_AA)
 
-        return np.clip(img, 0, 255).astype(np.uint8)
+        # Diffuse out-of-focus "neuropil" background from puncta in other
+        # Z-planes (a heavy blur of the bright signal, scaled down).
+        haze = cv2.GaussianBlur(img, (0, 0), 4.0 * s)
+        img = np.clip(img + haze * 0.18, 0, 255)
+
+        # Subtle autofluorescence noise floor
+        rng_bg = np.random.default_rng(self._seed + 778)
+        bg_noise = rng_bg.normal(0, 1.2, size=img.shape).astype(np.float32)
+        bg_noise = cv2.GaussianBlur(bg_noise, (0, 0), 2.0 * s)
+        img = np.clip(img + bg_noise, 0, 255)
+
+        return img.astype(np.uint8)
 
     def enable_calcium_activity(self, frequency=0.08, decay_rate=0.25,
                                 peak_intensity=220, spread_radius=25,
