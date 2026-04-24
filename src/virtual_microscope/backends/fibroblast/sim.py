@@ -162,7 +162,8 @@ class FibroblastSim(SimBase):
             fibers = []
 
             # 1. Ventral stress fibers: thick, span full cell,
-            #    anchored at focal adhesions at both ends
+            #    anchored at focal adhesions at both ends. Bow slightly
+            #    under tension (gentle deflection perpendicular to axis).
             n_ventral = self.rng.integers(2, 5)
             for _ in range(n_ventral):
                 lat_offset = self.rng.uniform(-width * 0.35, width * 0.35)
@@ -171,6 +172,9 @@ class FibroblastSim(SimBase):
                 angle_dev = self.rng.uniform(-0.05, 0.05)
                 fiber_width = self.rng.uniform(2.0, 3.5)
                 brightness = self.rng.uniform(190, 240)
+                # Bow toward the cell midline — ventral fibers sag inward
+                bow_dir = -1.0 if lat_offset > 0 else 1.0
+                bow_amp = bow_dir * self.rng.uniform(0.5, 2.5)  # µm
                 fibers.append({
                     "type": "ventral",
                     "lat_offset": lat_offset,
@@ -179,6 +183,7 @@ class FibroblastSim(SimBase):
                     "angle_dev": angle_dev,
                     "width": fiber_width,
                     "brightness": brightness,
+                    "bow_amp": bow_amp,
                 })
 
             # 2. Dorsal stress fibers: thinner, from edge to center,
@@ -245,22 +250,66 @@ class FibroblastSim(SimBase):
                     "brightness": arc_b,
                 })
 
-            # Focal adhesions: bright dots at cell periphery
-            n_fa = self.rng.integers(15, 40)
+            # Focal adhesions: bright dots at fiber termini and cell ends
+            # Real FAs cluster strongly at the polar ends of stress fibers
+            # (Burridge & Guilluy 2016, Geiger et al 2009). They are
+            # PUNCTATE and POLARIZED — not a uniform belt around the cell.
             focal_adhesions = []
-            for _ in range(n_fa):
-                # Position along cell edge
-                t = self.rng.uniform(-0.45, 0.45)
-                # Preferentially at ends and edges
-                side = self.rng.choice([-1, 1])
-                lat = side * width * self.rng.uniform(0.3, 0.5)
-                fa_size = self.rng.uniform(1.5, 4.0)
-                fa_brightness = self.rng.uniform(180, 255)
+
+            # 1. Co-locate the dominant FAs with VENTRAL stress fiber termini.
+            #    Ventral fibers anchor at FAs at BOTH ends; this is the
+            #    canonical fibroblast pattern (mature elongated FAs, ~2-5 µm).
+            for f in fibers:
+                if f["type"] != "ventral":
+                    continue
+                lat = f["lat_offset"]
+                for end_frac in (f["start_frac"], f["end_frac"]):
+                    # Slight jitter so FAs aren't exactly co-linear with fiber
+                    fa_t = end_frac + self.rng.uniform(-0.02, 0.02)
+                    fa_lat = lat + self.rng.uniform(-1.5, 1.5)
+                    fa_size = self.rng.uniform(2.5, 5.0)  # mature: elongated
+                    fa_brightness = self.rng.uniform(200, 255)
+                    focal_adhesions.append({
+                        "t": fa_t,
+                        "lat": fa_lat,
+                        "size": fa_size,
+                        "brightness": fa_brightness,
+                        "elongated": True,
+                        "angle_dev": f["angle_dev"],  # aligned with fiber
+                    })
+
+            # 2. Smaller nascent/peripheral FAs sprinkled at cell poles
+            n_pole_fa = self.rng.integers(4, 10)
+            for _ in range(n_pole_fa):
+                pole = self.rng.choice([-1, 1])
+                t = pole * self.rng.uniform(0.30, 0.48)
+                lat = self.rng.uniform(-width * 0.35, width * 0.35)
+                fa_size = self.rng.uniform(1.5, 3.0)
+                fa_brightness = self.rng.uniform(170, 230)
                 focal_adhesions.append({
                     "t": t,
                     "lat": lat,
                     "size": fa_size,
                     "brightness": fa_brightness,
+                    "elongated": False,
+                    "angle_dev": 0.0,
+                })
+
+            # 3. A few small lateral nascent adhesions (not a belt — sparse)
+            n_lat_fa = self.rng.integers(2, 6)
+            for _ in range(n_lat_fa):
+                t = self.rng.uniform(-0.30, 0.30)
+                side = self.rng.choice([-1, 1])
+                lat = side * width * self.rng.uniform(0.32, 0.48)
+                fa_size = self.rng.uniform(1.0, 2.0)
+                fa_brightness = self.rng.uniform(150, 200)
+                focal_adhesions.append({
+                    "t": t,
+                    "lat": lat,
+                    "size": fa_size,
+                    "brightness": fa_brightness,
+                    "elongated": False,
+                    "angle_dev": 0.0,
                 })
 
             # Lamellipodia: thin sheet at leading edge
@@ -690,11 +739,12 @@ class FibroblastSim(SimBase):
         return (nuc_cx, nuc_cy), nuc_axes
 
     def _draw_stress_fiber(self, img, cell, fiber, brightness_mult=1.0):
-        """Draw a single stress fiber with periodic α-actinin banding.
+        """Draw a single stress fiber with subtle α-actinin banding.
 
-        Real stress fibers show periodic bright spots at ~2µm spacing
-        (Z-lines / α-actinin dense bodies), giving them a granular
-        appearance at 40x+.
+        Real stress fibers under tension are not perfectly straight —
+        ventral fibers bow slightly between their two FA anchors due to
+        contractile tension and substrate compliance (Lehtimäki et al
+        2017 PNAS, Burridge & Wittchen 2013 JCB).
         """
         total_angle = cell["angle"] + fiber["angle_dev"]
         ca = math.cos(total_angle)
@@ -716,24 +766,49 @@ class FibroblastSim(SimBase):
         if brightness < 5:
             return  # fiber effectively invisible
         thickness = max(1, self._s(fiber["width"]))
+        base_b = int(brightness * 0.85)
 
-        # Base fiber line (slightly dimmer to let bands pop)
-        base_b = int(brightness * 0.75)
-        cv2.line(img, (int(x1), int(y1)), (int(x2), int(y2)),
-                 (base_b, base_b, base_b), thickness,
-                 lineType=cv2.LINE_AA)
+        # Bow / sag the fiber slightly — ventral fibers especially
+        # show a gentle deflection perpendicular to the long axis.
+        bow_amp = fiber.get("bow_amp", 0.0)
+        if abs(bow_amp) > 0.01:
+            n_pts = 14
+            perp_lat_dir_x = -cell_sa  # perpendicular to cell axis
+            perp_lat_dir_y = cell_ca
+            pts = []
+            for i in range(n_pts):
+                u = i / (n_pts - 1)  # 0..1 along fiber
+                # Parabolic bow, max at midpoint
+                bow = bow_amp * 4.0 * u * (1 - u)  # amp at u=0.5
+                bx = x1 + u * (x2 - x1) + self._sf(bow * perp_lat_dir_x)
+                by = y1 + u * (y2 - y1) + self._sf(bow * perp_lat_dir_y)
+                pts.append([int(bx), int(by)])
+            pts_arr = np.array(pts, dtype=np.int32)
+            cv2.polylines(img, [pts_arr], False,
+                          (base_b, base_b, base_b), thickness,
+                          lineType=cv2.LINE_AA)
+        else:
+            cv2.line(img, (int(x1), int(y1)), (int(x2), int(y2)),
+                     (base_b, base_b, base_b), thickness,
+                     lineType=cv2.LINE_AA)
 
-        # Periodic α-actinin banding (~2µm spacing in world coords)
+        # Periodic α-actinin banding — subtle bright modulations along the
+        # fiber, not bead-on-string. With phalloidin (which binds F-actin
+        # along the whole bundle), banding is a faint regular brightening
+        # only really resolved by super-resolution; classical confocal sees
+        # mostly continuous fibers. Spacing ~1 µm sarcomere-like (Burnette
+        # et al 2011 JCB).
         fiber_len = math.hypot(x2 - x1, y2 - y1)
-        band_period = self._sf(2.0)  # 2µm period in internal pixels
-        if fiber_len > band_period * 1.5 and brightness >= 30:
+        band_period = self._sf(1.0)  # ~1 µm sarcomeric period
+        if fiber_len > band_period * 2.0 and brightness >= 30:
             n_bands = max(1, int(fiber_len / band_period))
             for i in range(n_bands):
                 f = (i + 0.5) / n_bands
                 bx = x1 + f * (x2 - x1)
                 by = y1 + f * (y2 - y1)
-                spot_b = min(255, int(brightness * 1.15))
-                spot_r = max(1, thickness * 2 // 3)
+                # Subtle modulation: only +5% on top of base, narrow spot
+                spot_b = min(255, int(brightness * 1.05))
+                spot_r = max(1, thickness // 3)  # narrower than fiber
                 cv2.circle(img, (int(bx), int(by)), spot_r,
                            (spot_b, spot_b, spot_b), -1,
                            lineType=cv2.LINE_AA)
@@ -815,15 +890,32 @@ class FibroblastSim(SimBase):
                       lineType=cv2.LINE_AA)
 
     def _draw_focal_adhesion(self, img, cell, fa, brightness_mult=1.0):
-        """Draw a focal adhesion as a bright dot."""
+        """Draw a focal adhesion.
+
+        Mature FAs at fiber termini are ELONGATED ellipses ~2-5 µm long,
+        oriented along the parent stress fiber. Nascent / peripheral
+        adhesions are smaller round dots. (Geiger et al 2009 NRMCB).
+        """
         t = fa["t"] * cell["length"]
         lat = fa["lat"]
         x, y = self._cell_to_internal(cell, t, lat)
         ix, iy = int(x), int(y)
-        if 0 <= ix < self._iw and 0 <= iy < self._ih:
-            brightness = int(fa["brightness"] * brightness_mult)
-            if brightness < 5:
-                return  # FA effectively invisible
+        if not (0 <= ix < self._iw and 0 <= iy < self._ih):
+            return
+        brightness = int(fa["brightness"] * brightness_mult)
+        if brightness < 5:
+            return
+
+        if fa.get("elongated", False):
+            # Elongated mature FA: ellipse aligned with fiber
+            half_len = max(2, self._s(fa["size"] / 2))
+            half_wid = max(1, self._s(fa["size"] / 5))  # 5:1 aspect
+            angle_deg = math.degrees(cell["angle"] + fa.get("angle_dev", 0.0))
+            cv2.ellipse(img, (ix, iy), (half_len, half_wid), angle_deg,
+                        0, 360, (brightness, brightness, brightness), -1,
+                        lineType=cv2.LINE_AA)
+        else:
+            # Nascent / peripheral: small round dot
             radius = max(1, self._s(fa["size"] / 2))
             cv2.circle(img, (ix, iy), radius,
                        (brightness, brightness, brightness), -1,
