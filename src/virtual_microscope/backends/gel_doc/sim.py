@@ -353,6 +353,12 @@ class GelDocSim:
         blotch = cv2.resize(blotch, (iw, ih), interpolation=cv2.INTER_LINEAR)
         img += blotch[:, :, np.newaxis]
 
+        # Render bands first into an "extra-light" layer (for halo/bloom),
+        # then composite — this lets bright bands glow without bleaching
+        # the surrounding background through additive layering.
+        # We do this by drawing into the main img directly; halo is added
+        # in a separate pass below by detecting bright pixels.
+
         # === Draw each lane ===
         for lane_idx, (cx_frac, condition) in enumerate(
             zip(self._lane_centers, self._conditions)
@@ -361,11 +367,38 @@ class GelDocSim:
             lane_right = int((cx_frac + self._lane_width / 2) * iw)
             lane_w = lane_right - lane_left
 
-            # Well (loading slot at top)
-            well_top = gel_top - int(0.015 * ih)
-            well_bot = gel_top + int(0.01 * ih)
-            well_color = self._bg * 0.85
-            img[well_top:well_bot, lane_left:lane_right] = well_color
+            # Well (loading slot at top) — sharp dark rectangular slot
+            # cut by comb teeth. Real wells are notably darker than the
+            # surrounding gel because the comb-tooth indentation traps
+            # less light, with a thin bright residue rim at the bottom
+            # from sample/loading-dye that didn't migrate fully.
+            well_top = gel_top - int(0.018 * ih)
+            well_bot = gel_top + int(0.005 * ih)
+            # Pure dark slot (much darker than background)
+            if self.gel_type == "coomassie":
+                well_color = np.array([90, 95, 110], dtype=np.float32)
+            else:
+                well_color = np.array([2, 2, 3], dtype=np.float32)
+            # Slight inner padding so wells don't touch lane edges
+            inner_pad = max(1, int(0.1 * (lane_right - lane_left)))
+            wl = lane_left + inner_pad
+            wr = lane_right - inner_pad
+            img[well_top:well_bot, wl:wr] = well_color
+            # Bright residue rim along the well bottom (loading-dye stuck
+            # at the well floor)
+            rim_h = max(1, s // 2)
+            if self.gel_type == "agarose":
+                rim_col = np.array([130, 90, 30], dtype=np.float32)
+            elif self.gel_type == "western":
+                rim_col = np.array([110, 110, 100], dtype=np.float32)
+            else:
+                rim_col = np.array([60, 60, 140], dtype=np.float32)
+            img[well_bot - rim_h:well_bot, wl:wr] = rim_col
+            # Thin dark border around the well (slot edge)
+            border_t = max(1, s // 2)
+            img[well_top:well_bot, wl:wl + border_t] = well_color * 0.5
+            img[well_top:well_bot, wr - border_t:wr] = well_color * 0.5
+            img[well_top:well_top + border_t, wl:wr] = well_color * 0.5
 
             mig_offset = self._lane_mig_offset[lane_idx]
             if condition.get("is_ladder"):
@@ -376,6 +409,73 @@ class GelDocSim:
                                        gel_h, condition, lane_idx, rng,
                                        mig_offset=mig_offset)
             # else: empty lane (no bands)
+
+        # === Bright-band halo / bloom ===
+        # Real ECL westerns and EtBr UV photos exhibit a luminous halo
+        # around saturated bands due to scattering in the camera lens
+        # and (for film) light spread within the emulsion. We synthesise
+        # this by extracting the band signal above background, blurring
+        # it heavily, and adding it back additively. Skip for Coomassie
+        # (subtractive stain — bands are dark, no light scattering).
+        if self.gel_type in ("western", "agarose"):
+            # Excess intensity above the lane background (per-channel)
+            excess = img.astype(np.float32) - self._lane_bg.reshape(1, 1, 3)
+            excess = np.clip(excess, 0, None)
+            # Two-scale glow: tight bright halo + wider soft bloom
+            tight = cv2.GaussianBlur(excess, (0, 0), 1.5 * s)
+            wide = cv2.GaussianBlur(excess, (0, 0), 5.0 * s)
+            img += 0.18 * tight + 0.10 * wide
+
+            # Saturation white-out: brightest band cores clip to near-white
+            # (CCD/film saturation). Compute per-pixel brightness and
+            # smoothly push the brightest pixels towards white.
+            lum = img.mean(axis=2)
+            sat_thresh = 200.0  # below this nothing changes
+            sat_strength = np.clip((lum - sat_thresh) / 50.0, 0, 1)
+            white = np.array([255, 255, 250], dtype=np.float32)
+            for c in range(3):
+                img[:, :, c] = (
+                    img[:, :, c] * (1 - sat_strength)
+                    + white[c] * sat_strength
+                )
+
+        # === Transilluminator vignette ===
+        # UV transilluminators / blot imagers have non-uniform illumination
+        # and lens vignetting — corners are noticeably dimmer than centre.
+        # Real gel-doc photos show this consistently.
+        ys, xs = np.meshgrid(
+            np.linspace(-1, 1, ih, dtype=np.float32),
+            np.linspace(-1, 1, iw, dtype=np.float32),
+            indexing="ij",
+        )
+        radial = np.sqrt(xs * xs + ys * ys)
+        vignette = np.clip(1.0 - 0.22 * radial * radial, 0.6, 1.0)
+        img *= vignette[:, :, np.newaxis]
+
+        # Add a few sparse dust speckles (camera filter dust) — bright
+        # for UV/ECL imagers, dark for Coomassie (white light reflection).
+        n_dust = 12
+        for _ in range(n_dust):
+            dy = int(rng.integers(0, ih))
+            dx = int(rng.integers(0, iw))
+            r = int(rng.integers(1, max(2, 2 * s)))
+            if self.gel_type == "coomassie":
+                spot = np.array([60, 60, 80], dtype=np.float32)
+            else:
+                spot = np.array([180, 180, 170], dtype=np.float32)
+            y0d = max(0, dy - r); y1d = min(ih, dy + r + 1)
+            x0d = max(0, dx - r); x1d = min(iw, dx + r + 1)
+            yy, xx = np.meshgrid(
+                np.arange(y0d, y1d) - dy,
+                np.arange(x0d, x1d) - dx,
+                indexing="ij",
+            )
+            mask = np.exp(-(yy * yy + xx * xx) / max(1, r * r)).astype(np.float32)
+            for c in range(3):
+                img[y0d:y1d, x0d:x1d, c] = (
+                    img[y0d:y1d, x0d:x1d, c] * (1 - 0.35 * mask)
+                    + spot[c] * 0.35 * mask
+                )
 
         # === Dye front ===
         dye_y = gel_bot - int(0.02 * gel_h)
