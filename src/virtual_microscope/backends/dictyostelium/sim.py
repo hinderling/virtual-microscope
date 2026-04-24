@@ -546,22 +546,26 @@ class DictyosteliumSim(SimBase):
     def _compute_od_wave_overlay(self) -> np.ndarray | None:
         """Compute analytical OD wave rings for dark-field visualization.
 
-        Each pacemaker pulse creates an expanding ring of optical density
-        change.  Real dark-field waves have an asymmetric profile:
-          - Leading edge (just ahead of wavefront): narrow DARK band
-            from cell cringe/rounding (less scattering)
-          - Trailing edge (behind wavefront): broader BRIGHT band
-            from cell elongation/chemotaxis (more scattering)
+        Real Dictyostelium dark-field OD waves (Siegert/Weijer 1991,
+        Cell Sci 93:325; Lee et al 1996, Curr Biol 5:1119) appear as
+        narrow expanding annular bands ~50-100 µm wide, NOT filled
+        discs.  Profile across the wavefront (radially):
 
-        Wave collision annihilation: in real excitable media, wavefronts
-        from different pacemakers annihilate when they meet.  Each pixel
-        is assigned to its nearest pacemaker (Voronoi territory) and only
-        renders waves from that pacemaker, creating natural collision
-        boundaries between territories.
+          ahead of front (delta < 0):   small dark dip from cell cringe
+          AT the front (delta ≈ 0):     bright peak from cell elongation
+          behind front (delta > 0):     narrow bright trail decaying
+                                        fast (refractory recovery)
 
-        Computed at world resolution (not internal_scale) for performance,
-        then upscaled — OD waves are broad features that don't need pixel
-        resolution.
+        We model the wavefront as a TIGHT Gaussian centered on delta=0
+        (so brightness lives in a band ~ring_width wide on both sides
+        of the front, not a filled half-disc inward).  A small dark
+        precursor sits just ahead.
+
+        Wave collision annihilation: each pixel is assigned to its
+        nearest pacemaker (Voronoi territory) and only renders waves
+        from that pacemaker, creating natural collision boundaries.
+
+        Computed at world resolution, then upscaled.
 
         Returns internal-resolution float32 image, or None.
         """
@@ -569,7 +573,6 @@ class DictyosteliumSim(SimBase):
             return None
 
         s = self.internal_scale
-        # Compute at world resolution for speed, upscale at end
         h, w = self.height, self.width
 
         yy, xx = np.ogrid[0:h, 0:w]
@@ -597,8 +600,14 @@ class DictyosteliumSim(SimBase):
 
         # --- Render waves, respecting territories ---
         overlay = np.zeros((h, w), dtype=np.float32)
-        bright_sigma = self._wave_ring_width * 0.6
-        dark_sigma = self._wave_ring_width * 0.25
+        # Tight band: full bright FWHM ~ 2.355 * ring_sigma.
+        # ring_width=30 → leading ring_sigma=12 → FWHM≈28 px.
+        ring_sigma = self._wave_ring_width / 2.5
+        # Asymmetric trail: brightness behind the front decays a bit
+        # slower than ahead (refractory recovery is gradual).
+        trail_sigma = self._wave_ring_width / 1.6
+        # Narrow dark precursor just ahead of the front.
+        precursor_sigma = self._wave_ring_width / 3.5
 
         for px, py, pt in self._pulse_history:
             dt_elapsed = self._time - pt
@@ -612,17 +621,24 @@ class DictyosteliumSim(SimBase):
                 ((yy - py).astype(np.float32)) ** 2
             )
 
-            delta = front_r - dist
+            delta = front_r - dist  # >0 inside (behind) front, <0 outside (ahead)
 
-            bright = np.exp(-0.5 * (np.maximum(0, delta) / bright_sigma) ** 2)
-            bright *= (delta > 0).astype(np.float32)
+            # Bright wavefront: Gaussian centered on delta=0, with the
+            # trailing side (delta > 0) using a wider sigma to mimic the
+            # asymmetric refractory tail.
+            sigma_band = np.where(delta >= 0, trail_sigma, ring_sigma).astype(np.float32)
+            bright = np.exp(-0.5 * (delta / sigma_band) ** 2)
 
-            dark = np.exp(-0.5 * (np.minimum(0, delta) / dark_sigma) ** 2)
-            dark *= (delta <= 0).astype(np.float32)
+            # Dark precursor: only just ahead of the front (delta<0)
+            dark = np.exp(-0.5 * (delta / precursor_sigma) ** 2)
+            dark *= (delta < 0).astype(np.float32)
 
-            ring = bright * 10.0 - dark * 3.5
+            ring = bright * 18.0 - dark * 5.0
 
-            ring *= np.exp(-dist / (self.width * 0.7))
+            # Radial brightness falloff (light scattering attenuates
+            # over distance) — gentle so distant rings stay visible.
+            ring *= np.exp(-dist / (self.width * 1.2))
+            # Age decay
             ring *= np.exp(-dt_elapsed / (self._pulse_period * 5))
 
             key = (round(px, 1), round(py, 1))
@@ -630,7 +646,7 @@ class DictyosteliumSim(SimBase):
             territory = nearest_pm == pm_idx
             overlay[territory] += ring[territory]
 
-        overlay = np.clip(overlay, -5, 12)
+        overlay = np.clip(overlay, -6, 22)
 
         # Upscale to internal resolution
         if s > 1:
