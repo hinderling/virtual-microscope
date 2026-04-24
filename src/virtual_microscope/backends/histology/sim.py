@@ -1107,6 +1107,14 @@ class HistologySim(SimBase):
             if bm_y < ih and bm_y - lt >= 0:
                 img[max(0, bm_y - lt) : bm_y, x0:x1] = HE_BASEMENT_MEMBRANE
 
+        # --- Adipose interlobular capillaries (drawn before adipocytes
+        # so cell fill paints over crossings — capillaries live in the
+        # inter-adipocyte gaps). Real adipose at 40x: thin red/pink
+        # capillary lines weaving between fat cells with occasional
+        # endothelial/fibroblast spindle nuclei in the septae. ---
+        if self._adipocytes:
+            self._draw_adipose_septae(img, lt)
+
         # --- Adipocytes (mostly round, noise_amp=0.08) ---
         for ai, (cx, cy, r) in enumerate(self._adipocytes):
             inner = self._circle_contour(cx, cy, r - 1, noise_amp=0.08,
@@ -1299,6 +1307,82 @@ class HistologySim(SimBase):
                     max(1, int(r * 0.25)),
                     float(max(20, intensity - 15)), -1, cv2.LINE_AA,
                 )
+
+    def _draw_adipose_septae(self, img, lt):
+        """Draw thin capillaries weaving through adipose interlobular space.
+
+        Adipose tissue between fat cells contains a fine network of
+        capillaries and small spindle endothelial/fibroblast nuclei in
+        the connective-tissue septae. Without this, the inter-adipocyte
+        gaps read as flat pink instead of the ribbon of red-streaked
+        connective tissue real H&E shows at 40x.
+
+        Strategy: pick random pairs of adipocyte centroids, draw a thin
+        wavy red-pink polyline through the midpoint between them; place
+        a few small dark spindle nuclei along the line. The adipocyte
+        fillPoly that follows will paint over any portion that strays
+        into a cell, leaving only the inter-cell segments visible.
+        """
+        s = self.internal_scale
+        rng = np.random.default_rng(self._seed + 88500)
+        n_ad = len(self._adipocytes)
+        if n_ad < 2:
+            return
+        cap_color = np.array([212, 110, 120], dtype=np.float32)  # dilute RBC
+        spindle_color = HE_NUCLEUS_DARK * 0.92
+
+        # Number of capillary segments scales with adipocyte count
+        n_caps = max(3, n_ad // 2)
+        for _ in range(n_caps):
+            i, j = rng.integers(0, n_ad, 2)
+            if i == j:
+                continue
+            cx_a, cy_a, r_a = self._adipocytes[i]
+            cx_b, cy_b, r_b = self._adipocytes[j]
+            dx, dy = cx_b - cx_a, cy_b - cy_a
+            dist = float(np.hypot(dx, dy))
+            if dist < 1e-3:
+                continue
+            # Build a wavy polyline through the gap between the two cells.
+            n_seg = max(8, int(dist / 4))
+            ts = np.linspace(0, 1, n_seg)
+            base_xs = cx_a + ts * dx
+            base_ys = cy_a + ts * dy
+            # Sinusoidal wobble perpendicular to the line
+            perp_x, perp_y = -dy / dist, dx / dist
+            wobble = (
+                rng.uniform(2, 5) * np.sin(
+                    np.linspace(0, rng.uniform(2 * np.pi, 5 * np.pi), n_seg)
+                    + rng.uniform(0, 2 * np.pi)
+                )
+            )
+            xs = base_xs + perp_x * wobble
+            ys = base_ys + perp_y * wobble
+            # Convert to internal coords
+            pts = np.column_stack([xs * s, ys * s]).astype(np.int32)
+            cap_thickness = max(1, int(s * rng.uniform(0.6, 1.2)))
+            jcol = np.clip(cap_color + rng.uniform(-12, 12, 3), 0, 255)
+            cv2.polylines(img, [pts.reshape(-1, 1, 2)], False,
+                          jcol.tolist(), cap_thickness, cv2.LINE_AA)
+
+            # 1-3 spindle endothelial/fibroblast nuclei along the line
+            n_nuc = rng.integers(1, 4)
+            for _ in range(n_nuc):
+                k = rng.integers(int(0.15 * n_seg), int(0.85 * n_seg))
+                nx, ny = float(xs[k]), float(ys[k])
+                # Tangent angle
+                if 0 < k < n_seg - 1:
+                    tan_x = xs[k + 1] - xs[k - 1]
+                    tan_y = ys[k + 1] - ys[k - 1]
+                    nuc_angle = float(np.arctan2(tan_y, tan_x))
+                else:
+                    nuc_angle = float(np.arctan2(dy, dx))
+                axes_a = (max(1, int(s * rng.uniform(2.5, 3.5))),
+                          max(1, int(s * rng.uniform(0.8, 1.3))))
+                col = np.clip(spindle_color + rng.uniform(-8, 8, 3), 0, 255)
+                cv2.ellipse(img, (int(nx * s), int(ny * s)), axes_a,
+                            int(np.degrees(nuc_angle)), 0, 360,
+                            col.tolist(), -1, cv2.LINE_AA)
 
     def _draw_vessel_rgb(self, img, vi, vx, vy, vr, lt):
         """Draw a blood vessel with wall, individual RBCs, and endothelial nuclei."""
