@@ -91,19 +91,24 @@ def _cluster_amplified_spots(sim, locus_copies: int, cluster_jitter_world_px: fl
 
 
 def _make_realistic_fish_renderer(sim, original_render,
-                                  cyto_haze_intensity: float = 9.0,
-                                  nuc_rim_intensity: float = 22.0):
-    """Wrap the FishSim render hook to add diffuse cytoplasmic Cy3 background
-    and a faint nuclear-envelope glow on top of the punctate spots.
+                                  cyto_haze_intensity: float = 11.0,
+                                  nuc_rim_intensity: float = 14.0,
+                                  speckle_intensity: float = 6.0):
+    """Wrap the FishSim render hook to add diffuse cytoplasmic Cy3 background,
+    a faint nuclear-envelope glow, and irregular speckle on top of the
+    punctate probe spots.
 
     Real Cy3-labelled FISH images are not pure black between spots: tissue
-    autofluorescence + unbound probe gives a low diffuse haze, and counterstained
-    nuclei show a faint envelope ring in the orange channel from spectral bleed.
+    autofluorescence + unbound probe gives a low diffuse haze (granular, not
+    uniform), and counterstained nuclei show a faint envelope ring in the
+    orange channel from spectral bleed plus probe accumulation at the lamina.
 
     Amplitudes:
-      - cyto_haze: ~9/255 ≈ 3.5% of range, fills only renderable Voronoi cells
-      - nuc_rim:  ~22/255 ≈ 8.6% of range, ring at nucleus boundary
-      Spots remain at 215+ (84% of range), so they still dominate visually.
+      - cyto_haze: ~11/255 ≈ 4.3% of range, fills the cell's Voronoi area
+      - nuc_rim:   ~14/255 ≈ 5.5% of range, narrow ring at nucleus boundary
+      - speckle:   ~6/255 ≈ 2.4% of range, multiplicative noise on top
+      Spots remain at 235 (92% of range), so they still dominate. Cap at 45
+      keeps the background well below the spot intensity.
     """
     import cv2
 
@@ -132,16 +137,25 @@ def _make_realistic_fish_renderer(sim, original_render,
         r2 = (X - cx) ** 2 + (Y - cy) ** 2
         bg_layer += cyto_haze_intensity * np.exp(-r2 / (2 * (cyto_r * 0.55) ** 2))
 
-        # Nuclear envelope rim: ring at r ≈ nuc_r, narrow Gaussian
+        # Nuclear envelope rim: subtle ring at r ≈ nuc_r, narrow Gaussian
         r = np.sqrt(r2)
-        ring = nuc_rim_intensity * np.exp(-((r - nuc_r * 0.95) ** 2) / (2 * (nuc_r * 0.18) ** 2))
+        ring = nuc_rim_intensity * np.exp(-((r - nuc_r * 0.92) ** 2) / (2 * (nuc_r * 0.14) ** 2))
         bg_layer += ring
 
-    # Cap the background so it never drowns out spots
-    np.clip(bg_layer, 0.0, 60.0, out=bg_layer)
+    # Add granular speckle (unbound probe / autofluorescent debris) — multiplicative
+    # so it only shows where there's already some cyto signal
+    speck_rng = np.random.default_rng(int(sim.rng.integers(0, 2**31 - 1)))
+    speckle = speck_rng.normal(0.0, 1.0, (ih // 4, iw // 4)).astype(np.float32)
+    speckle = cv2.resize(speckle, (iw, ih), interpolation=cv2.INTER_LINEAR)
+    speckle = cv2.GaussianBlur(speckle, (0, 0), s * 0.6)
+    # Modulate by haze envelope so speckle only appears inside cells
+    bg_layer = bg_layer + speckle * speckle_intensity * np.clip(bg_layer / cyto_haze_intensity, 0.0, 1.0)
+
+    # Cap the background so it never approaches spot intensity
+    np.clip(bg_layer, 0.0, 45.0, out=bg_layer)
 
     # Slight blur for realism (already at internal scale; PSF will hit it again)
-    bg_blur_sigma = max(1.0, s * 0.8)
+    bg_blur_sigma = max(1.0, s * 0.7)
     k = int(bg_blur_sigma * 4) | 1
     bg_layer = cv2.GaussianBlur(bg_layer, (k, k), bg_blur_sigma)
 
