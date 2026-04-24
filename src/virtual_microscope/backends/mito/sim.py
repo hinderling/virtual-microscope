@@ -823,9 +823,6 @@ class MitoSim(SimBase):
         if len(pairs) == 0:
             return
 
-        # Track which endpoints contributed to junctions so we can also
-        # boost the node itself; visually a fused node is brighter than
-        # the surrounding tubule segments.
         for a, b in pairs:
             xa, ya, tia, ba = endpoints[a]
             xb, yb, tib, bb = endpoints[b]
@@ -847,6 +844,42 @@ class MitoSim(SimBase):
             cv2.circle(img, (self._s(mx), self._s(my)),
                        node_radius_int,
                        float(min(255, mb * 1.1)), -1, cv2.LINE_AA)
+
+        # T-junctions: real mito reticulum has Y-shaped branchpoints
+        # where one tubule's end docks against another tubule's mid-
+        # section, not just end-to-end joins. For each endpoint, find
+        # the nearest mid-tubule sample on a different tubule within
+        # the junction radius and draw a short connector.
+        mid_samples = []   # (x, y, tubule_idx, brightness)
+        for ti, t in enumerate(self._tubules):
+            if not t["alive"] or len(t["points"]) < 4:
+                continue
+            for p in t["points"][1:-1]:  # skip the two ends
+                mid_samples.append((p[0], p[1], ti, t["brightness"]))
+        if mid_samples:
+            mid_arr = np.array([(x, y) for x, y, _, _ in mid_samples],
+                               dtype=np.float32)
+            mid_tree = cKDTree(mid_arr)
+            for ex, ey, eti, eb in endpoints:
+                d, idx = mid_tree.query((ex, ey), k=1)
+                if not np.isfinite(d) or d > junction_radius_world:
+                    continue
+                mx, my, mti, mbri = mid_samples[idx]
+                if mti == eti:
+                    continue
+                connector_b = float(min(255, min(eb, mbri) * psi_scale))
+                cv2.line(
+                    img,
+                    (self._s(ex), self._s(ey)),
+                    (self._s(mx), self._s(my)),
+                    connector_b,
+                    connector_thick,
+                    cv2.LINE_AA,
+                )
+                cv2.circle(img, (self._s(mx), self._s(my)),
+                           node_radius_int,
+                           float(min(255, mbri * psi_scale * 1.05)),
+                           -1, cv2.LINE_AA)
 
     # ----------------------------------------------------------------
     # SimulationBridge interface
