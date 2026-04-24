@@ -36,14 +36,12 @@ class FucciSim(DynamicVoronoiSim):
 
         # Channel routing — both FUCCI channels are NUCLEAR (real FUCCI
         # biology: mCherry-Cdt1 and mVenus-Geminin are NLS-fusion proteins).
-        # We register each as an extra channel with its own custom render
-        # so neither rides on the generic membrane (mode 2) renderer, which
-        # would put green signal on cell borders — biologically wrong.
-        # mode_map fallback: map mCherry-Cdt1 (ORANGE+mScarlet3) to mode 1
-        # (nucleus channel) until the dedicated render is registered below.
-        self._mode_map = {
-            ("mScarlet3(569/582)", "ORANGE"): 1,  # mCherry-Cdt1 (nuc fallback)
-        }
+        # Both register as extra channels with their own custom render so
+        # neither rides on the generic nucleus (mode 1) or membrane (mode 2)
+        # renderers — both get matching elliptical nuclei, chromatin texture,
+        # and nucleolar exclusion spots so the two channels look like they
+        # came from the same scope.
+        self._mode_map = {}
 
         # Phase durations (in simulation steps)
         self._fucci_durations = {
@@ -99,19 +97,31 @@ class FucciSim(DynamicVoronoiSim):
         # mVenus-Geminin extra channel — NUCLEAR (not membrane!). Registered
         # at the cfg-declared filter/LED so the routing in _update_mode picks
         # it up from _extra_channels rather than the membrane renderer.
-        # Using TagGFP2/GREEN — the cfg should declare the same.
         self._geminin_mode_id = None
+        self._cdt1_mode_id = None
         if core is not None:
             geminin_img = self._render_fucci_geminin_full()
-            mode_id = self.add_channel("mVenus-Geminin", geminin_img,
-                                       filter_label="TagGFP2(483/506)",
-                                       led_label="GREEN")
-            self._geminin_mode_id = mode_id
-            # Define / redefine the Channel preset so it lands on this mode.
+            self._geminin_mode_id = self.add_channel(
+                "mVenus-Geminin", geminin_img,
+                filter_label="TagGFP2(483/506)", led_label="GREEN",
+            )
             core.defineConfig("Channel", "mVenus-Geminin",
                               "LED", "Label", "GREEN")
             core.defineConfig("Channel", "mVenus-Geminin",
                               "Filter Wheel", "Label", "TagGFP2(483/506)")
+
+            # mCherry-Cdt1 extra channel — also NUCLEAR. Use its own render
+            # so it picks up the same chromatin texture / nucleolar
+            # exclusion / heterogeneity treatment as Geminin (visual
+            # consistency between the two FUCCI fluorophores).
+            cdt1_img = self._render_fucci_cdt1_full()
+            self._cdt1_mode_id = self.add_channel(
+                "mCherry-Cdt1", cdt1_img,
+                filter_label="mScarlet3(569/582)", led_label="ORANGE",
+            )
+            # Existing cfg already maps mCherry-Cdt1 -> mScarlet3+ORANGE,
+            # so _update_mode falls through to _extra_channels and picks
+            # up our custom render.
 
         # Dedicated geminin intensity array (step function, no smooth interp)
         # Avoids S/G2 boundary confusion. G1=0.04, S=0.30, G2=0.90, M=1.00.
@@ -135,20 +145,26 @@ class FucciSim(DynamicVoronoiSim):
         self._step_hooks.append(self._advance_fucci)
         if self._geminin_mode_id is not None:
             self._render_hooks[self._geminin_mode_id] = self._render_fucci_geminin_full
+        if self._cdt1_mode_id is not None:
+            self._render_hooks[self._cdt1_mode_id] = self._render_fucci_cdt1_full
         self._divide_hooks.append(self._fucci_on_divide)
 
-    def _render_fucci_geminin_full(self) -> np.ndarray:
-        """Render mVenus-Geminin channel: nuclear-localized fluorescence.
+    def _render_fucci_nuclear_full(self, intensity_arr,
+                                    rng_offset: int = 0,
+                                    brightness_scale: float = 235.0,
+                                    apply_expr_noise: bool = True) -> np.ndarray:
+        """Generic FUCCI nuclear render — used by both Cdt1 and Geminin.
 
-        Geminin is a NUCLEAR protein (real FUCCI: NLS-fusion). The channel
-        renders as elliptical nuclear blobs with chromatin texture and a
-        slight nucleolar dark-spot, *not* as cell-membrane outlines.
+        Both channels are NLS-fusion proteins (nuclear-only). Render style:
+        elliptical nuclei (not perfect circles), per-cell deterministic
+        chromatin texture, nucleolar exclusion spots, faint shot-noise
+        floor. Texture seed differs per channel via `rng_offset` so the
+        two channels don't have identical speckle (they correspond to
+        different fluorophores, so noise is independent).
 
-        Phase intensity (multiplied by per-cell expression noise):
-          G1 cells: ~0.04 (Geminin absent, APC/C^Cdh1 degrades it)
-          S  cells: ~0.30 (Geminin accumulating after APC inactivation)
-          G2 cells: ~0.90 (Geminin peak)
-          M  cells: ~1.00 (peak before metaphase-anaphase APC reactivation)
+        Set apply_expr_noise=False if `intensity_arr` already incorporates
+        per-cell heterogeneity (e.g. `nucleus_intensity`, which is
+        multiplied by expr_noise inside _apply_fucci_intensities).
         """
         from scipy.ndimage import gaussian_filter
         s = self.internal_scale
@@ -157,8 +173,7 @@ class FucciSim(DynamicVoronoiSim):
         n_cells = len(self.alive)
         nuc_radii = getattr(self, 'nucleus_radii', None)
         expr_noise = getattr(self, '_fucci_expr_noise', None)
-        # Per-cell texture seed for chromatin granularity (stable across snaps)
-        # Use a deterministic per-cell rng so texture doesn't shimmer.
+
         for i in range(n_cells):
             if not self.alive[i]:
                 continue
@@ -166,72 +181,90 @@ class FucciSim(DynamicVoronoiSim):
             cy_i = int(round(float(self.centers[i][1]) * s))
             nuc_r = float(nuc_radii[i]) if (nuc_radii is not None and i < len(nuc_radii)) else 15.0
             nr_i = max(2, int(round(nuc_r * s)))
-            gem_arr = getattr(self, '_geminin_intensity', None)
-            base_int = float(gem_arr[i]) if (gem_arr is not None and i < len(gem_arr)) else 0.04
-            # Apply intercellular expression heterogeneity
-            if expr_noise is not None and i < len(expr_noise):
+            base_int = float(intensity_arr[i]) \
+                if (intensity_arr is not None and i < len(intensity_arr)) else 0.04
+            if apply_expr_noise and expr_noise is not None and i < len(expr_noise):
                 base_int = base_int * float(expr_noise[i])
-            brightness = base_int * 235.0  # boosted overall brightness
+            brightness = base_int * brightness_scale
 
             if not (0 <= cx_i < self._iw and 0 <= cy_i < self._ih and nr_i > 0):
                 continue
 
-            # Elliptical nucleus (not a perfect circle) — real nuclei are
-            # mildly oblate. Per-cell axis ratio from RNG seeded by index.
-            cell_rng = np.random.default_rng(self.seed + i * 17 + 991)
-            ax_a = max(2, int(round(nr_i * cell_rng.uniform(0.92, 1.10))))
-            ax_b = max(2, int(round(nr_i * cell_rng.uniform(0.78, 0.95))))
-            angle = float(cell_rng.uniform(0, 180))
+            # Elliptical nucleus — same shape RNG for both channels (same
+            # nucleus across fluorophores) so Cdt1 and Geminin overlap
+            # geometrically when merged.
+            shape_rng = np.random.default_rng(self.seed + i * 17 + 991)
+            ax_a = max(2, int(round(nr_i * shape_rng.uniform(0.92, 1.10))))
+            ax_b = max(2, int(round(nr_i * shape_rng.uniform(0.78, 0.95))))
+            angle = float(shape_rng.uniform(0, 180))
             cv2.ellipse(buf, (cx_i, cy_i), (ax_a, ax_b),
                         angle, 0, 360, brightness, -1)
 
-            # Chromatin texture — only visible above a brightness floor so dim
-            # G1 cells stay clean. Sprinkle a few brighter foci (heterochromatin).
+            # Texture — per-fluorophore RNG (foci are not at identical
+            # positions across channels because the speckle is photon noise,
+            # not real chromatin co-localization at this resolution).
+            tex_rng = np.random.default_rng(self.seed + i * 17 + 991 + rng_offset)
             if brightness > 30:
-                n_foci = int(cell_rng.integers(3, 8))
+                n_foci = int(tex_rng.integers(3, 8))
                 for _ in range(n_foci):
-                    # Place inside ellipse — sample radius < ax_b
-                    r = cell_rng.uniform(0.0, 0.7) * ax_b
-                    th = cell_rng.uniform(0, 2 * np.pi)
+                    r = tex_rng.uniform(0.0, 0.7) * ax_b
+                    th = tex_rng.uniform(0, 2 * np.pi)
                     fx = int(cx_i + r * np.cos(th))
                     fy = int(cy_i + r * np.sin(th))
-                    fr = max(1, int(s * cell_rng.uniform(0.4, 0.9)))
+                    fr = max(1, int(s * tex_rng.uniform(0.4, 0.9)))
                     if 0 <= fx < self._iw and 0 <= fy < self._ih:
-                        bright_focus = min(255.0, brightness * cell_rng.uniform(1.15, 1.35))
+                        bright_focus = min(255.0, brightness * tex_rng.uniform(1.15, 1.35))
                         cv2.circle(buf, (fx, fy), fr,
                                    float(bright_focus), -1, cv2.LINE_AA)
-
-                # Nucleolar dark spot (1-2 small low-signal interior holes)
-                # Real FUCCI shows distinct exclusion of nucleoplasmic FPs
-                # from the nucleolus.
-                n_nuclei = int(cell_rng.integers(1, 3))
+                # Nucleolar exclusion — same RNG seed across channels so
+                # the dark nucleolus shows up at the same spot in both
+                # fluorophores (real biology: nucleoli are real holes).
+                n_nuclei = int(shape_rng.integers(1, 3))
                 for _ in range(n_nuclei):
-                    r = cell_rng.uniform(0.0, 0.4) * ax_b
-                    th = cell_rng.uniform(0, 2 * np.pi)
+                    r = shape_rng.uniform(0.0, 0.4) * ax_b
+                    th = shape_rng.uniform(0, 2 * np.pi)
                     nx = int(cx_i + r * np.cos(th))
                     ny = int(cy_i + r * np.sin(th))
-                    nr_holer = max(1, int(s * cell_rng.uniform(0.6, 1.2)))
+                    nr_holer = max(1, int(s * shape_rng.uniform(0.6, 1.2)))
                     if 0 <= nx < self._iw and 0 <= ny < self._ih:
-                        # Darken locally (nucleolus excludes nucleoplasmic FP)
                         dark = brightness * 0.45
                         cv2.circle(buf, (nx, ny), nr_holer,
                                    float(dark), -1, cv2.LINE_AA)
 
-        # PSF blur (matched to nucleus-channel sigma so the channels look
-        # like they came off the same scope)
         sigma = max(0.7 * s, 1.4)
         if buf.max() > 0:
             buf = gaussian_filter(buf, sigma=sigma)
 
-        # Faint shot-noise floor so the dark background doesn't read as a
-        # vector image (real epifluorescence has a floor ~5-10 ADU)
         if buf.max() > 0:
-            noise_rng = np.random.default_rng(self.seed + self._snap_count + 7777)
+            noise_rng = np.random.default_rng(
+                self.seed + self._snap_count + 7777 + rng_offset)
             noise = noise_rng.normal(2.5, 1.2, size=buf.shape).astype(np.float32)
             buf = buf + noise
 
         img_g = np.clip(buf, 0, 255).astype(np.uint8)
         return cv2.merge([img_g, img_g, img_g])
+
+    def _render_fucci_geminin_full(self) -> np.ndarray:
+        """Render mVenus-Geminin channel (nuclear, S/G2/M-bright)."""
+        return self._render_fucci_nuclear_full(
+            getattr(self, '_geminin_intensity', None),
+            rng_offset=0, brightness_scale=235.0,
+        )
+
+    def _render_fucci_cdt1_full(self) -> np.ndarray:
+        """Render mCherry-Cdt1 channel (nuclear, G1-bright).
+
+        Reads from `nucleus_intensity` because `_apply_fucci_intensities`
+        already wrote phase-correct Cdt1 levels there (with heterogeneity
+        baked in — so apply_expr_noise=False here to avoid double-scaling).
+        brightness_scale 215 gives slightly less peak than Geminin since
+        mCherry has lower QY than mVenus IRL.
+        """
+        return self._render_fucci_nuclear_full(
+            self.nucleus_intensity, rng_offset=4242,
+            brightness_scale=215.0,
+            apply_expr_noise=False,
+        )
 
     def _apply_fucci_intensities(self):
         """Update nucleus/membrane intensities based on current FUCCI phase.
@@ -357,11 +390,17 @@ class FucciSim(DynamicVoronoiSim):
 
         # Update intensities after phase changes
         self._apply_fucci_intensities()
-        # Update Geminin-GFP channel image
+        # Update FUCCI extra-channel images so per-snap state is fresh
+        # (the lazy render-hook path is also wired, but updating the
+        # cached image here keeps static snaps synced too).
         if hasattr(self, '_geminin_mode_id') and self._geminin_mode_id is not None:
             gem_img = self._render_fucci_geminin_full()
             if hasattr(self, '_extra_channels') and self._geminin_mode_id in self._extra_channels:
                 self._extra_channels[self._geminin_mode_id]['image'] = gem_img
+        if hasattr(self, '_cdt1_mode_id') and self._cdt1_mode_id is not None:
+            cdt1_img = self._render_fucci_cdt1_full()
+            if hasattr(self, '_extra_channels') and self._cdt1_mode_id in self._extra_channels:
+                self._extra_channels[self._cdt1_mode_id]['image'] = cdt1_img
 
     def get_fucci_state(self):
         """Return per-cell FUCCI reporter state for ground truth.
