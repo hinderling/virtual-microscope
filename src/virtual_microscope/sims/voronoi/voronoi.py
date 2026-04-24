@@ -103,8 +103,13 @@ class VoronoiSim(SimBase):
             psf_sigma=1.0, noise={"photon_scale": 3.0, "read_std": 2.5},
             rng_seed=seed + 2000,
         )
+        # Membrane PSF needs to be visible after the internal_scale (~4×)
+        # downsample. Pure thin-line render + sigma=0.8 reads as a crisp
+        # Voronoi diagram. Bumping sigma alone dims everything; the right
+        # combo is moderate sigma + thicker base ridges (handled in
+        # _render_mem_full).
         self._mem_pipeline = OpticalPipeline(
-            psf_sigma=0.8, noise={"photon_scale": 3.0, "read_std": 2.5},
+            psf_sigma=2.5, noise={"photon_scale": 3.0, "read_std": 2.5},
             rng_seed=seed + 3000,
         )
 
@@ -607,9 +612,17 @@ class VoronoiSim(SimBase):
         return img
 
     def _render_mem_full(self) -> np.ndarray:
-        """Render full membrane fluorescence image at internal resolution."""
+        """Render full membrane fluorescence image at internal resolution.
+
+        Membrane ridges are drawn as a thick base band (so the channel
+        looks like CellMask / WGA fluorescence rather than a Voronoi
+        vector diagram) and modest PSF blur from the optical pipeline
+        rounds them off into a glow.
+        """
         s = self.internal_scale
-        lt = max(1, s // 2)
+        # Thicker than the original ``s // 2``: the prior thin lines made
+        # the channel read as a vector polygon mesh.
+        lt = max(2, s)
         img = np.zeros((self._ih, self._iw, 3), dtype=np.uint8)
         renderable = getattr(self, '_renderable', None)
 
