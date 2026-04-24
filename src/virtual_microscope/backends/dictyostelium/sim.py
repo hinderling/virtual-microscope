@@ -854,15 +854,33 @@ class DictyosteliumSim(SimBase):
         return np.clip(img, 0, 255).astype(np.uint8)
 
     def _render_camp(self) -> np.ndarray:
-        """Render cAMP reporter: field intensity as fluorescence.
+        """Render cAMP reporter: field + wavefront band as fluorescence.
 
-        cAMP-GFP or Flamindo2 reporter shows the field as fluorescence.
+        Real Flamindo2 / Epac-FRET cAMP reporters in Dictyostelium show
+        outwardly propagating wave bands matching the OD waves
+        (Hashimura et al 2019 Comm Biol 2:34; Kuwayama 2018 Comm Biol).
+        We composite the diffusing per-cell field with the same
+        wavefront geometry used for the dark-field OD overlay so the
+        reporter channel shows recognisable expanding ring waves.
+
         Background has low autofluorescence noise.
         """
+        # Per-cell deposited field (point sources at excited cells)
         field_norm = np.clip(self._camp * self._camp_reporter_gain / 8.0, 0, 1.0)
-        field_8bit = (field_norm * 220).astype(np.float32)
+        field_8bit = (field_norm * 200).astype(np.float32)
         img = cv2.resize(field_8bit, (self._iw, self._ih),
                          interpolation=cv2.INTER_LINEAR)
+
+        # Wavefront band — mirrors OD overlay so the reporter shows the
+        # same expanding rings.  Only the bright (positive) part of the
+        # OD overlay is used; the precursor dark dip is OD-specific
+        # (cell rounding) and not a reporter feature.
+        wave = self._compute_od_wave_overlay()
+        if wave is not None:
+            wave_pos = np.maximum(wave, 0)
+            # Scale: peak OD ~22 → reporter band peak ~180
+            img = img + (wave_pos * 8.0 * self._camp_reporter_gain).astype(np.float32)
+
         # Autofluorescence + read noise
         noise = self._noise_rng.normal(0, 1.5, (self.height, self.width)).astype(np.float32)
         if self.internal_scale > 1:
