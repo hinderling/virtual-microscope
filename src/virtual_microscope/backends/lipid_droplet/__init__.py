@@ -93,8 +93,12 @@ def _install_realistic_bodipy_render(sim: LipidDropletSim) -> None:
     rng = np.random.default_rng(int(sim.seed) + 9133)
 
     # ---- 1. Diffuse cytoplasmic background, baked once ----
+    # Real BODIPY hepatocytes have a smoothly varying cytoplasmic glow
+    # without sharp polygon-shaped intensity steps. We feather aggressively
+    # AND add a low-frequency intra-cell intensity gradient so the
+    # background reads as biological haze rather than tiled fills.
     cyto_buf = np.zeros((H_int, W_int), dtype=np.float32)
-    cell_masks = []  # list of (cell_idx, contour_int) for lipofuscin sampling
+    cell_masks = []  # list of (cell_idx, contour_int, is_steatotic)
     for i in range(sim.n_cells):
         if i >= len(sim.cell_polygons):
             continue
@@ -102,25 +106,36 @@ def _install_realistic_bodipy_render(sim: LipidDropletSim) -> None:
         if poly is None or len(poly) < 3:
             continue
         contour_int = np.round(np.asarray(poly) * s).astype(np.int32)
-        # Build a single-cell mask
         cell_mask = np.zeros((H_int, W_int), dtype=np.uint8)
         cv2.fillPoly(cell_mask, [contour_int], 1)
-        # Steatotic cells take up more lipid → brighter diffuse stain.
         is_st = bool(sim._ld_steatotic[i]) if i < len(sim._ld_steatotic) else False
-        base = rng.uniform(28.0, 42.0) if is_st else rng.uniform(14.0, 24.0)
+        # Slightly compressed steatotic vs normal range so polygon-step
+        # at cell boundaries is less obvious after feathering.
+        base = rng.uniform(26.0, 38.0) if is_st else rng.uniform(16.0, 24.0)
         cyto_buf += cell_mask.astype(np.float32) * base
         cell_masks.append((i, contour_int, is_st))
 
-    # Feather the polygon edges so cytoplasm isn't a hard polygon.
-    cyto_buf = gaussian_filter(cyto_buf, sigma=max(1.0, 2.0 * s))
+    # Add a low-frequency cytoplasm texture (Perlin-like via gaussian
+    # blur of noise) so the diffuse stain isn't perfectly flat.
+    if cyto_buf.max() > 0:
+        cyto_noise = rng.normal(0.0, 1.0, cyto_buf.shape).astype(np.float32)
+        cyto_noise = gaussian_filter(cyto_noise, sigma=max(3.0, 4.0 * s))
+        # Normalise then modulate by ±25 % of local cytoplasm intensity.
+        if np.abs(cyto_noise).max() > 0:
+            cyto_noise = cyto_noise / np.abs(cyto_noise).max()
+        cyto_buf = cyto_buf * (1.0 + 0.25 * cyto_noise)
+
+    # Heavy edge feather so polygon shape is fully dissolved (was 2.0*s,
+    # now 3.5*s) — prevents the hexagonal-tile look at 10x.
+    cyto_buf = gaussian_filter(cyto_buf, sigma=max(1.5, 3.5 * s))
 
     # ---- 2. Lipofuscin autofluorescence puncta, baked once ----
+    # Bumped count (was 2-6 + 3 for steatotic) and brightness so puncta
+    # read at 10x — the speckled background is a recognisable hepatocyte
+    # tell in real BODIPY images.
     lipo_buf = np.zeros((H_int, W_int), dtype=np.float32)
     for i, contour_int, is_st in cell_masks:
-        # Hepatocyte lipofuscin: ~3-8 puncta per cell, sub-droplet sized,
-        # peri-nuclear preference. Fewer in young cells; more with steatosis
-        # since lipid peroxidation generates more lipofuscin.
-        n_lipo = int(rng.integers(2, 6) + (3 if is_st else 0))
+        n_lipo = int(rng.integers(4, 9) + (4 if is_st else 0))
         cx, cy = float(sim.centers[i, 0]), float(sim.centers[i, 1])
         nuc_r = float(sim.nucleus_radii[i]) if hasattr(sim, "nucleus_radii") else 8.0
         cell_r_est = float(np.sqrt(sim.cell_areas[i] / np.pi)) if hasattr(sim, "cell_areas") else 25.0
@@ -131,8 +146,8 @@ def _install_realistic_bodipy_render(sim: LipidDropletSim) -> None:
             ly = float(np.clip(cy + r_place * np.sin(angle), 2, sim.height - 2))
             lx_i = int(round(lx * s))
             ly_i = int(round(ly * s))
-            r_i = max(1, int(round(rng.uniform(0.6, 1.4) * s)))
-            intens = float(rng.uniform(45.0, 85.0))
+            r_i = max(1, int(round(rng.uniform(0.7, 1.6) * s)))
+            intens = float(rng.uniform(60.0, 110.0))
             cv2.circle(lipo_buf, (lx_i, ly_i), r_i, intens, -1)
 
     # Slight blur on lipofuscin so it doesn't look pixel-blocky.
