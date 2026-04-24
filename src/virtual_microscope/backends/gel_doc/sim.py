@@ -652,6 +652,22 @@ class GelDocSim:
             band_noise *= lumps
         band_2d *= band_noise
 
+        # Horizontal intensity profile: real bands have visible
+        # bright/dim spots along their width from uneven well loading
+        # and incomplete dye penetration. v2's intra-band lumps are
+        # spatially small (~16 wide cells); add a longer-wavelength
+        # column-wise modulation (~6 columns) so the eye sees clear
+        # along-band variation, not just speckle. Amplitude ~12% so it
+        # crosses the 10% visibility threshold.
+        if band_2d.shape[1] >= 6:
+            n_lobes = max(2, band_2d.shape[1] // (6 * s))
+            col_wobble = rng.normal(1.0, 0.12, n_lobes).astype(np.float32)
+            col_wobble = cv2.resize(
+                col_wobble.reshape(1, -1), (band_2d.shape[1], 1),
+                interpolation=cv2.INTER_LINEAR,
+            ).ravel()
+            band_2d *= col_wobble[np.newaxis, :]
+
         # Apply band color
         for c in range(3):
             channel = img[y0:y1, x0:x1, c]
