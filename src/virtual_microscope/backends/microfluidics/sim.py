@@ -745,8 +745,17 @@ class MicrofluidicsSim(SimBase):
 
         iy0, iy1 = self._s(self._channel_y0), self._s(self._channel_y1)
 
-        # Autofluorescence inside channel (faint, from PDMS + media)
-        auto_w = self._noise_rng.normal(4, 1.5, (self.height, self.width)).astype(np.float32)
+        # Autofluorescence inside channel (low PDMS + media UV emission +
+        # subtle horizontal striping from advected debris).  Bumped from a
+        # mean=4 floor (invisible) to mean=18 + 6-px sin variation so that
+        # PDMS pillar silhouettes have contrast to read against; also
+        # matches real DAPI-filter empty-channel images which show 8-15%
+        # of dynamic range as background haze, not pure black.
+        base_rng = np.random.default_rng(self._seed + 1717)
+        auto_w = self._noise_rng.normal(18, 2.0, (self.height, self.width)).astype(np.float32)
+        # Long-wavelength horizontal streaks (advected DNA fragments / dust)
+        x_stripe = 4.0 * np.sin(np.arange(self.width) * 2 * np.pi / 140.0)
+        auto_w[self._channel_y0:self._channel_y1, :] += x_stripe[None, :]
         if s > 1:
             auto = cv2.resize(auto_w, (iw, ih), interpolation=cv2.INTER_LINEAR)
         else:
@@ -754,6 +763,11 @@ class MicrofluidicsSim(SimBase):
         channel_mask = np.zeros((ih, iw), dtype=bool)
         channel_mask[iy0:iy1, :] = True
         img[channel_mask] = auto[channel_mask]
+        # Channel-edge wall-attenuation fringe (real DAPI shows a 2-3 px
+        # darker band right against the wall edge from PDMS absorption).
+        edge_w = max(1, s)
+        img[iy0:iy0 + edge_w, :] *= 0.45
+        img[iy1 - edge_w:iy1, :] *= 0.45
 
         for i in range(self.n_cells):
             cx = self._s(self._cell_x[i])
