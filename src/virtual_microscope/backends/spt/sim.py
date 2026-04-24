@@ -151,6 +151,37 @@ class SPTSim(SimBase):
         self._px_prev = self._px.copy()
         self._py_prev = self._py.copy()
 
+        # ── Immobile coverslip debris (bleach-resistant aggregates) ────────
+        # Real TIRF datasets always contain a few persistent bright punctate
+        # contaminants — fluorescent dye aggregates stuck to glass, dust
+        # particles with autofluorescence, or microbeads from previous samples.
+        # They appear at the *same XY* in every frame, do not blink, do not
+        # diffuse, and bleach very slowly.  A reliable cheap-fakes giveaway
+        # is that synthetic SPT frames have *zero* immobile contaminants —
+        # every spot moves between frames.
+        n_debris = self._noise_rng.integers(4, 9)  # 4–8 stuck contaminants
+        self._debris_x = self._noise_rng.uniform(2.0, self.width - 2.0, n_debris)
+        self._debris_y = self._noise_rng.uniform(2.0, self.height - 2.0, n_debris)
+        # Debris brightness lognormal — most are dim, a few are bright clumps.
+        self._debris_intensity = np.clip(
+            self._noise_rng.lognormal(0.0, 0.6, n_debris), 0.3, 4.0,
+        )
+        # Slightly broader PSF than a real molecule (aggregates aren't point
+        # sources): width multiplier 1.2–2.0× the base PSF.
+        self._debris_width = self._noise_rng.uniform(1.2, 2.0, n_debris)
+        # Debris bleach-state: 1.0 at start, decays slowly during run.
+        self._debris_bleach = np.ones(n_debris, dtype=np.float32)
+
+        # ── Sparse hot pixels ───────────────────────────────────────────────
+        # CMOS/EMCCD cameras have a few-per-million stuck-bright pixels at
+        # fixed locations.  Render them additively in the final viewport so
+        # they show as single saturated pixels regardless of background.
+        n_hot = max(8, int(self._iw * self._ih * 1e-5))  # ~0.001% pixels
+        hot_y = self._noise_rng.integers(0, self._ih, n_hot)
+        hot_x = self._noise_rng.integers(0, self._iw, n_hot)
+        self._hot_pixels = (hot_y, hot_x)
+        self._hot_intensity = self._noise_rng.uniform(60.0, 200.0, n_hot).astype(np.float32)
+
         # Optical pipeline (keyed by mode: 0=BF, 1=SPT/fluorescence)
         self._pipeline = {
             0: OpticalPipeline(
@@ -247,6 +278,10 @@ class SPTSim(SimBase):
                 if r_recov[i] < self.recovery_rate * dt:
                     self._bright[i] = True
 
+        # Slow debris bleach (~10x slower than mobile fluorophores: stuck
+        # aggregates have lower local oxygen + protective matrix).
+        self._debris_bleach *= np.exp(-self.bleach_rate * 0.1 * dt)
+
         # Z-drift
         self._accumulate_z_drift(dt)
 
@@ -285,6 +320,46 @@ class SPTSim(SimBase):
             buf = (level * falloff).astype(np.float32)
         self._baseline_cache = (shape, (level, gradient), buf.copy())
         return buf
+
+    def _render_debris(self, buf: np.ndarray, base_sigma: float, brightness_scale: float) -> None:
+        """Add immobile coverslip debris and hot pixels to the buffer.
+
+        Both BF and TIRF panels get the same debris constellation (it's a
+        property of the coverslip, not of the imaging mode).  Hot pixels are
+        camera-internal, also mode-agnostic.  Debris is rendered at internal
+        resolution like normal puncta; hot pixels are stamped as single
+        bright internal-buffer pixels which survive the downsample as
+        partial-saturated specks.
+        """
+        s = self.internal_scale
+        for j in range(len(self._debris_x)):
+            xs = self._debris_x[j] * s
+            ys = self._debris_y[j] * s
+            spot_sigma = base_sigma * float(self._debris_width[j])
+            r_px = max(8, int(spot_sigma * 3.5))
+            # Conserve photon flux across width (consistent with mobile spots).
+            B = (float(self._debris_intensity[j]) * brightness_scale
+                 * float(self._debris_bleach[j])
+                 / (float(self._debris_width[j]) ** 2))
+            xs_i, ys_i = int(round(xs)), int(round(ys))
+            x_lo = max(0, xs_i - r_px)
+            x_hi = min(self._iw, xs_i + r_px + 1)
+            y_lo = max(0, ys_i - r_px)
+            y_hi = min(self._ih, ys_i + r_px + 1)
+            if x_lo >= x_hi or y_lo >= y_hi:
+                continue
+            px_arr = np.arange(x_lo, x_hi)
+            py_arr = np.arange(y_lo, y_hi)
+            Xp, Yp = np.meshgrid(px_arr, py_arr)
+            r2 = (Xp - xs) ** 2 + (Yp - ys) ** 2
+            buf[y_lo:y_hi, x_lo:x_hi] += B * np.exp(-r2 / (2 * spot_sigma ** 2))
+        # Hot pixels — fixed bright single-internal-pixel stamps.  Add directly;
+        # OpticalPipeline downsample to viewport will produce small bright
+        # specks at consistent positions.
+        hy, hx = self._hot_pixels
+        # Bound check (in case _ih/_iw shrink — defensive).
+        valid = (hy < self._ih) & (hx < self._iw)
+        buf[hy[valid], hx[valid]] += self._hot_intensity[valid]
 
     # Number of sub-positions to sample during the exposure for motion blur.
     # A moving fluorophore traces a streak across the camera during a 100ms
@@ -345,6 +420,9 @@ class SPTSim(SimBase):
                 Xp, Yp = np.meshgrid(px_arr, py_arr)
                 r2 = (Xp - xs)**2 + (Yp - ys)**2
                 buf[y_lo:y_hi, x_lo:x_hi] += brightness * np.exp(-r2 / (2 * spot_sigma**2))
+
+        # Add immobile coverslip debris + hot pixels (cheap-fakes fix v3).
+        self._render_debris(buf, base_sigma, brightness_scale=120.0)
 
         return np.clip(buf, 0, 255).astype(np.uint8)
 
@@ -409,6 +487,11 @@ class SPTSim(SimBase):
                 Xp, Yp = np.meshgrid(px_arr, py_arr)
                 r2 = (Xp - xs)**2 + (Yp - ys)**2
                 buf[y_lo:y_hi, x_lo:x_hi] += brightness * np.exp(-r2 / (2 * spot_sigma**2))
+
+        # Add immobile coverslip debris + hot pixels (cheap-fakes fix v3).
+        # In TIRF the debris near the coverslip is even more prominent than
+        # in widefield because the evanescent field excites it strongly.
+        self._render_debris(buf, base_sigma, brightness_scale=180.0)
 
         return np.clip(buf, 0, 255).astype(np.uint8)
 
