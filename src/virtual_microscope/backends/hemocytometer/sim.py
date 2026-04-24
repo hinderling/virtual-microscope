@@ -228,7 +228,7 @@ class HemocytometerSim:
         self._bf_image = self._render_bf()
         self._tb_image = self._render_trypan_blue()
 
-    def _make_background(self, seed_offset, base=CHAMBER_BG, vignette_strength=0.18):
+    def _make_background(self, seed_offset, base=CHAMBER_BG, vignette_strength=0.12):
         """Build a 3-channel BGR background with illumination falloff,
         scratches, dust, and a few debris specks (lint, bubbles).
 
