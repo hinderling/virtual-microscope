@@ -657,13 +657,43 @@ class FibroblastSim(SimBase):
                 lam_lost = True  # lamellipodia retract in cold
 
         for cell in self._cells:
-            # Diffuse cytoplasmic actin (dims slightly with drug)
+            # Diffuse cytoplasmic actin pool — cortical meshwork + free
+            # G-actin gives cells a visible silhouette even before stress
+            # fibers are resolved (Pollard & Cooper 2009 Science). Real
+            # phalloidin shows the whole cell area as dim-bright, with
+            # bundles standing out brighter on top.
             center = (self._s(cell["cx"]), self._s(cell["cy"]))
             axes = (self._s(cell["length"] / 2), self._s(cell["width"] / 2))
             angle_deg = math.degrees(cell["angle"])
-            cyto_b = int(30 * max(0.2, 1 - de * 0.5))
+
+            # 1. Soft outer halo (very faint) — extends slightly beyond
+            #    cell body, gives a smooth silhouette at low mag.
+            halo_axes = (self._s(cell["length"] / 2 + 4),
+                         self._s(cell["width"] / 2 + 3))
+            halo_b = int(15 * max(0.2, 1 - de * 0.5))
+            halo_mask = np.zeros((self._ih, self._iw), dtype=np.uint8)
+            cv2.ellipse(halo_mask, center, halo_axes, angle_deg, 0, 360,
+                        255, -1)
+            blur_k = max(3, s * 4) | 1
+            halo_blur = cv2.GaussianBlur(halo_mask, (blur_k, blur_k), 1.5 * s)
+            halo_add = (halo_blur.astype(np.float32) / 255.0) * halo_b
+            for ch in range(3):
+                img[:, :, ch] = np.clip(
+                    img[:, :, ch].astype(np.float32) + halo_add, 0, 255
+                ).astype(np.uint8)
+
+            # 2. Diffuse cytoplasmic fill — visible cell body
+            cyto_b = int(55 * max(0.2, 1 - de * 0.5))  # was 30
             cv2.ellipse(img, center, axes, angle_deg, 0, 360,
                         (cyto_b, cyto_b, cyto_b), -1)
+
+            # 3. Cortical actin rim — slightly brighter ring just inside
+            #    the membrane (subcortical actin meshwork)
+            cortex_b = int(85 * max(0.2, 1 - de * 0.55))
+            rim_thick = max(1, self._s(0.8))
+            cv2.ellipse(img, center, axes, angle_deg, 0, 360,
+                        (cortex_b, cortex_b, cortex_b), rim_thick,
+                        lineType=cv2.LINE_AA)
 
             # Stress fibers (dimmed by drug)
             for fiber in cell["fibers"]:
