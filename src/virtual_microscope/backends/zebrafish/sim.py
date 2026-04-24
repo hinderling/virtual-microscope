@@ -198,19 +198,37 @@ class ZebrafishSim(SimBase):
         """Generate vessel network: DA, PCV, ISVs, DLAV."""
         rng = self._rng
 
-        # Dorsal aorta
+        # Dorsal aorta — tapers from anterior (thicker, near heart) to tail.
         self._da_y = 247.0
         self._da_x0 = 220.0
         self._da_x1 = 790.0
         self._da_z = 8.0
         self._da_r = 3.5
+        # Anterior:posterior radius ratio (real DA is ~1.4x thicker near heart).
+        self._da_r_head = 4.5
+        self._da_r_tail = 2.6
 
-        # Posterior cardinal vein
+        # Posterior cardinal vein — wider lumen than DA, also tapers.
         self._pcv_y = 265.0
         self._pcv_x0 = 220.0
         self._pcv_x1 = 790.0
         self._pcv_z = -8.0
         self._pcv_r = 3.0
+        self._pcv_r_head = 4.2
+        self._pcv_r_tail = 2.4
+
+        # Wobble profiles for vessel midlines (low-freq, ~1-2 px amplitude).
+        n_wobble_pts = 24
+        self._da_wobble_xs = np.linspace(self._da_x0, self._da_x1, n_wobble_pts)
+        self._da_wobble_ys = (self._da_y
+                              + 0.7 * np.sin(np.linspace(0, 2.5 * np.pi, n_wobble_pts)
+                                              + rng.uniform(0, 2 * np.pi))
+                              + rng.uniform(-0.4, 0.4, n_wobble_pts))
+        self._pcv_wobble_xs = np.linspace(self._pcv_x0, self._pcv_x1, n_wobble_pts)
+        self._pcv_wobble_ys = (self._pcv_y
+                               + 0.9 * np.sin(np.linspace(0, 2.0 * np.pi, n_wobble_pts)
+                                               + rng.uniform(0, 2 * np.pi))
+                               + rng.uniform(-0.5, 0.5, n_wobble_pts))
 
         # Intersegmental vessels (18 along the trunk)
         n_isv = 18
@@ -220,8 +238,10 @@ class ZebrafishSim(SimBase):
         self._isv_y_top = 200.0
         self._isv_z_bot = self._da_z
         self._isv_z_top = 30.0
-        self._isv_r = 1.5
+        self._isv_r = 1.7  # bumped from 1.5 so visible at 10x
         self._n_isv = n_isv
+        # Per-ISV slight x-wobble at top so ISVs aren't perfectly vertical
+        self._isv_top_dx = rng.uniform(-3.0, 3.0, n_isv)
         # Per-ISV growth fraction: 1.0 = normal, 0.0 = absent
         self._isv_growth = np.ones(n_isv, dtype=np.float64)
 
@@ -230,33 +250,95 @@ class ZebrafishSim(SimBase):
         self._dlav_x0 = self._isv_xs[0] - 5
         self._dlav_x1 = self._isv_xs[-1] + 5
         self._dlav_z = 30.0
-        self._dlav_r = 1.2
+        self._dlav_r = 1.6  # bumped from 1.2
 
-        # GFP intensities
-        self._da_gfp = 175.0
-        self._pcv_gfp = 155.0
-        self._isv_gfp = 135.0 + rng.uniform(-8, 8, n_isv)
-        self._dlav_gfp = 125.0
+        # GFP intensities (vessels)
+        self._da_gfp = 185.0   # bumped from 175 for visibility at 10x
+        self._pcv_gfp = 165.0
+        self._isv_gfp = 150.0 + rng.uniform(-10, 10, n_isv)  # bumped from 135
+        self._dlav_gfp = 140.0
+        # Per-ISV per-segment intensity variation (endothelial cell bodies)
+        # 6 segments to match render loop. Slightly brighter at junctions.
+        n_seg = 6
+        self._isv_seg_gain = (1.0
+                              + 0.18 * rng.standard_normal((n_isv, n_seg))
+                              .astype(np.float32))
+        self._isv_seg_gain = np.clip(self._isv_seg_gain, 0.65, 1.35)
 
     def _generate_heart(self):
-        """Two-chamber heart with oscillation parameters."""
+        """Looped two-chamber heart (48hpf): ovoid chambers, AV canal, bulbus."""
+        rng = self._rng
         self._heart_x = 198.0
         self._heart_y = 290.0
         self._heart_z = -5.0
 
+        # Ventricle: ovoid (ellipse), tilted ~25° from horizontal (S-loop).
         self._vent_x = 206.0
         self._vent_y = 284.0
-        self._vent_r0 = 13.0
+        self._vent_r0 = 13.0          # mean radius (kept for backward compat)
+        self._vent_rx0 = 14.5         # major axis (along loop)
+        self._vent_ry0 = 11.0         # minor axis
+        self._vent_angle_deg = 25.0   # tilt of major axis
 
-        self._atri_x = 188.0
-        self._atri_y = 296.0
+        # Atrium: more spherical, sits dorsal/posterior to ventricle.
+        self._atri_x = 184.0
+        self._atri_y = 298.0
         self._atri_r0 = 15.0
+        self._atri_rx0 = 15.5
+        self._atri_ry0 = 13.0
+        self._atri_angle_deg = -15.0
+
+        # AV canal: narrow constriction between chambers.
+        self._avc_x = (self._vent_x + self._atri_x) / 2.0
+        self._avc_y = (self._vent_y + self._atri_y) / 2.0
+        self._avc_w = 5.5             # width of AV constriction (perpendicular to flow)
+        self._avc_h = 3.5             # length along flow
+
+        # Bulbus arteriosus: small bright outflow tract from ventricle (top-right).
+        avx = np.radians(self._vent_angle_deg)
+        self._bulb_x = self._vent_x + np.cos(avx) * (self._vent_rx0 + 4.5)
+        self._bulb_y = self._vent_y + np.sin(avx) * (self._vent_rx0 + 4.5) - 2.0
+        self._bulb_rx = 5.5
+        self._bulb_ry = 4.0
 
         self._atri_phase_lead = np.pi / 4
+
+        # Per-chamber outline irregularity: low-freq sinusoidal wobble in radius
+        # so contours read as biological tissue, not CAD circles.
+        self._n_wobble = 36
+        self._vent_wobble = (
+            0.10 * np.sin(np.linspace(0, 2 * np.pi, self._n_wobble) * 3
+                          + rng.uniform(0, 2 * np.pi))
+            + 0.06 * np.sin(np.linspace(0, 2 * np.pi, self._n_wobble) * 5
+                            + rng.uniform(0, 2 * np.pi))
+        )
+        self._atri_wobble = (
+            0.09 * np.sin(np.linspace(0, 2 * np.pi, self._n_wobble) * 3
+                          + rng.uniform(0, 2 * np.pi))
+            + 0.05 * np.sin(np.linspace(0, 2 * np.pi, self._n_wobble) * 4
+                            + rng.uniform(0, 2 * np.pi))
+        )
 
         # Pericardial edema (normal=0, edema inflates pericardial sac)
         self._pericardial_edema = 0.0  # 0=normal, 1=mild, 2=moderate, 3=severe
         self._cardiac_gfp = 195.0
+
+    def _chamber_polygon(self, cx, cy, rx, ry, angle_deg, wobble, scale=1.0):
+        """Return (N,2) int polygon of an irregular ellipse in world coords."""
+        ang = np.radians(angle_deg)
+        cos_a, sin_a = np.cos(ang), np.sin(ang)
+        thetas = np.linspace(0, 2 * np.pi, self._n_wobble, endpoint=False)
+        wob = 1.0 + wobble
+        ex = rx * scale * np.cos(thetas) * wob
+        ey = ry * scale * np.sin(thetas) * wob
+        # Rotate
+        wx = cx + ex * cos_a - ey * sin_a
+        wy = cy + ex * sin_a + ey * cos_a
+        pts = np.empty((self._n_wobble, 2), dtype=np.int32)
+        for k in range(self._n_wobble):
+            pts[k, 0] = self._s(wx[k])
+            pts[k, 1] = self._s(wy[k])
+        return pts
 
     def _generate_blood_cells(self, n_rbc):
         """RBCs on parametric vessel paths."""
@@ -647,24 +729,56 @@ class ZebrafishSim(SimBase):
             al = peri_mask * h_op * (0.15 + edema * 0.12)
             img = img * (1 - al) + (195.0 + edema * 2) * al
 
-            # Heart chambers (dark beating)
+            # Heart chambers — looped tube: ovoid ventricle + atrium + AV canal
+            # + bulbus arteriosus.  Contraction scales the chamber radii.
             v_r, _ = self._ventricle_state()
             a_r, _ = self._atrium_state()
+            v_scale = v_r / max(self._vent_r0, 1e-6)
+            a_scale = a_r / max(self._atri_r0, 1e-6)
 
-            vx, vy = self._s(self._vent_x), self._s(self._vent_y)
-            vr = max(2, self._s(v_r))
-            ax, ay = self._s(self._atri_x), self._s(self._atri_y)
-            ar = max(2, self._s(a_r))
+            vent_poly = self._chamber_polygon(
+                self._vent_x, self._vent_y,
+                self._vent_rx0, self._vent_ry0,
+                self._vent_angle_deg, self._vent_wobble, scale=v_scale)
+            atri_poly = self._chamber_polygon(
+                self._atri_x, self._atri_y,
+                self._atri_rx0, self._atri_ry0,
+                self._atri_angle_deg, self._atri_wobble, scale=a_scale)
 
-            cv2.circle(img, (vx, vy), vr, float(128 - 35 * h_op),
-                       -1, lineType=cv2.LINE_AA)
-            cv2.circle(img, (ax, ay), ar, float(132 - 28 * h_op),
-                       -1, lineType=cv2.LINE_AA)
-            # Myocardial wall outlines
-            cv2.circle(img, (vx, vy), vr, float(160 * h_op),
-                       max(1, self._s(1.2)), lineType=cv2.LINE_AA)
-            cv2.circle(img, (ax, ay), ar, float(160 * h_op),
-                       max(1, self._s(1.2)), lineType=cv2.LINE_AA)
+            # Atrium first (drawn behind, slightly lighter)
+            cv2.fillPoly(img, [atri_poly], float(132 - 28 * h_op),
+                         lineType=cv2.LINE_AA)
+            cv2.fillPoly(img, [vent_poly], float(128 - 35 * h_op),
+                         lineType=cv2.LINE_AA)
+            # Myocardial walls
+            cv2.polylines(img, [atri_poly], True, float(155 * h_op),
+                          max(1, self._s(1.0)), lineType=cv2.LINE_AA)
+            cv2.polylines(img, [vent_poly], True, float(165 * h_op),
+                          max(1, self._s(1.2)), lineType=cv2.LINE_AA)
+
+            # AV canal — narrow constriction (slightly darker line between chambers)
+            avcx = self._s(self._avc_x)
+            avcy = self._s(self._avc_y)
+            avc_w = max(1, self._s(self._avc_w))
+            avc_h = max(1, self._s(self._avc_h))
+            cv2.ellipse(img, (avcx, avcy), (avc_h, avc_w),
+                        float(np.degrees(np.arctan2(
+                            self._vent_y - self._atri_y,
+                            self._vent_x - self._atri_x))),
+                        0, 360, float(120 - 30 * h_op), -1, lineType=cv2.LINE_AA)
+
+            # Bulbus arteriosus — small bright outflow tract
+            bx = self._s(self._bulb_x)
+            by = self._s(self._bulb_y)
+            brx = max(1, self._s(self._bulb_rx))
+            bry = max(1, self._s(self._bulb_ry))
+            cv2.ellipse(img, (bx, by), (brx, bry),
+                        self._vent_angle_deg, 0, 360,
+                        float(165 - 25 * h_op), -1, lineType=cv2.LINE_AA)
+            cv2.ellipse(img, (bx, by), (brx, bry),
+                        self._vent_angle_deg, 0, 360,
+                        float(140 * h_op),
+                        max(1, self._s(0.6)), lineType=cv2.LINE_AA)
 
         # ── Blood cells (faint at 20x, clear at 40x+) ──
         if self.current_objectiv >= 20:
@@ -689,28 +803,38 @@ class ZebrafishSim(SimBase):
         ih, iw = self._ih, self._iw
         img = np.zeros((ih, iw), dtype=np.float32)
 
-        # ── DA ──
+        def _draw_tapered_vessel(xs, ys, r_head, r_tail, gfp, op):
+            """Draw a vessel as a tapered, slightly wobbly polyline."""
+            n = len(xs)
+            for k in range(n - 1):
+                t = k / max(n - 2, 1)  # 0 at head, 1 at tail
+                r_k = r_head + t * (r_tail - r_head)
+                # Slight intensity variation along length (endothelial cells)
+                jitter = 1.0 + 0.07 * np.sin(k * 1.7)
+                stroke = max(1, self._s(r_k))
+                cv2.line(img,
+                         (self._s(xs[k]), self._s(ys[k])),
+                         (self._s(xs[k + 1]), self._s(ys[k + 1])),
+                         float(gfp * op * jitter), stroke * 2,
+                         lineType=cv2.LINE_AA)
+
+        # ── DA (tapered, wobbly) ──
         da_op, _ = self._defocus_weight(self._da_z, extent=7.0)
         if da_op > 0.05:
-            x0 = self._s(self._da_x0)
-            x1 = self._s(self._da_x1)
-            dy = self._s(self._da_y)
-            dr = max(1, self._s(self._da_r))
-            cv2.line(img, (x0, dy), (x1, dy),
-                     float(self._da_gfp * da_op), dr * 2, lineType=cv2.LINE_AA)
+            _draw_tapered_vessel(self._da_wobble_xs, self._da_wobble_ys,
+                                 self._da_r_head, self._da_r_tail,
+                                 self._da_gfp, da_op)
 
-        # ── PCV ──
+        # ── PCV (tapered, wobbly, slightly wider than DA) ──
         pcv_op, _ = self._defocus_weight(self._pcv_z, extent=6.0)
         if pcv_op > 0.05:
-            x0 = self._s(self._pcv_x0)
-            x1 = self._s(self._pcv_x1)
-            py = self._s(self._pcv_y)
-            pr = max(1, self._s(self._pcv_r))
-            cv2.line(img, (x0, py), (x1, py),
-                     float(self._pcv_gfp * pcv_op), pr * 2,
-                     lineType=cv2.LINE_AA)
+            _draw_tapered_vessel(self._pcv_wobble_xs, self._pcv_wobble_ys,
+                                 self._pcv_r_head, self._pcv_r_tail,
+                                 self._pcv_gfp, pcv_op)
 
-        # ── ISVs (Z varies along length, respects growth fraction) ──
+        # ── ISVs (Z varies along length, respects growth fraction).
+        # Per-segment intensity gain models endothelial cell-body brightness
+        # variation; ISV tilts slightly toward dorsal x-offset.
         n_segs = 6
         for j, ix_w in enumerate(self._isv_xs):
             growth = self._isv_growth[j]
@@ -727,6 +851,9 @@ class ZebrafishSim(SimBase):
 
                 y0 = self._isv_y_bot - f0 * (self._isv_y_bot - self._isv_y_top)
                 y1 = self._isv_y_bot - f1 * (self._isv_y_bot - self._isv_y_top)
+                # Slight tilt: x-offset grows toward DLAV
+                x0_w = ix_w + f0 * self._isv_top_dx[j]
+                x1_w = ix_w + f1 * self._isv_top_dx[j]
                 z_seg = (self._isv_z_bot
                          + fm * (self._isv_z_top - self._isv_z_bot))
 
@@ -734,13 +861,23 @@ class ZebrafishSim(SimBase):
                 if iop < 0.05:
                     continue
 
-                ix = self._s(ix_w)
+                ix0 = self._s(x0_w)
+                ix1 = self._s(x1_w)
                 iy0 = self._s(y0)
                 iy1 = self._s(y1)
                 ir = max(1, self._s(self._isv_r))
-                cv2.line(img, (ix, iy0), (ix, iy1),
-                         float(self._isv_gfp[j] * iop),
+                gain = float(self._isv_seg_gain[j, seg])
+                cv2.line(img, (ix0, iy0), (ix1, iy1),
+                         float(self._isv_gfp[j] * iop * gain),
                          ir * 2, lineType=cv2.LINE_AA)
+            # Bright endothelial cell body where ISV meets DA (sprout origin)
+            iop_base, _ = self._defocus_weight(self._isv_z_bot, extent=3.0)
+            if iop_base > 0.05 and growth > 0.05:
+                cv2.circle(img,
+                           (self._s(ix_w), self._s(self._isv_y_bot)),
+                           max(1, self._s(self._isv_r * 1.4)),
+                           float(self._isv_gfp[j] * iop_base * 1.15), -1,
+                           lineType=cv2.LINE_AA)
 
         # ── DLAV (gaps where ISVs are absent/truncated) ──
         dlav_op, _ = self._defocus_weight(self._dlav_z, extent=3.0)
@@ -758,20 +895,26 @@ class ZebrafishSim(SimBase):
                     cv2.line(img, (sx0, dly), (sx1, dly),
                              dlav_val, dlr * 2, lineType=cv2.LINE_AA)
 
-        # ── Heart endocardium ──
+        # ── Heart endocardium (matches BF chamber polygons) ──
         h_op, _ = self._defocus_weight(self._heart_z, extent=28.0)
         if h_op > 0.08:
             v_r, _ = self._ventricle_state()
             a_r, _ = self._atrium_state()
-            vx, vy = self._s(self._vent_x), self._s(self._vent_y)
-            ax, ay = self._s(self._atri_x), self._s(self._atri_y)
-            vr = max(2, self._s(v_r))
-            ar = max(2, self._s(a_r))
+            v_scale = v_r / max(self._vent_r0, 1e-6)
+            a_scale = a_r / max(self._atri_r0, 1e-6)
+            vent_poly = self._chamber_polygon(
+                self._vent_x, self._vent_y,
+                self._vent_rx0, self._vent_ry0,
+                self._vent_angle_deg, self._vent_wobble, scale=v_scale)
+            atri_poly = self._chamber_polygon(
+                self._atri_x, self._atri_y,
+                self._atri_rx0, self._atri_ry0,
+                self._atri_angle_deg, self._atri_wobble, scale=a_scale)
             endo_val = 115.0 * h_op
-            cv2.circle(img, (vx, vy), vr, float(endo_val),
-                       max(1, self._s(1.3)), lineType=cv2.LINE_AA)
-            cv2.circle(img, (ax, ay), ar, float(endo_val),
-                       max(1, self._s(1.3)), lineType=cv2.LINE_AA)
+            cv2.polylines(img, [vent_poly], True, float(endo_val),
+                          max(1, self._s(1.3)), lineType=cv2.LINE_AA)
+            cv2.polylines(img, [atri_poly], True, float(endo_val),
+                          max(1, self._s(1.3)), lineType=cv2.LINE_AA)
 
         # ── RBC dark shadows in GFP lumen (≥20x) ──
         # In Tg(flk1:GFP) images, RBCs displace GFP+ endothelium and appear
@@ -803,34 +946,56 @@ class ZebrafishSim(SimBase):
         if h_op > 0.05:
             v_r, v_wf = self._ventricle_state()
             a_r, a_wf = self._atrium_state()
+            v_scale = v_r / max(self._vent_r0, 1e-6)
+            a_scale = a_r / max(self._atri_r0, 1e-6)
 
-            vx, vy = self._s(self._vent_x), self._s(self._vent_y)
-            vr = max(2, self._s(v_r))
-            ax, ay = self._s(self._atri_x), self._s(self._atri_y)
-            ar = max(2, self._s(a_r))
-
-            # Ventricle myocardium (filled ring)
-            v_inner = max(1, int(vr * 0.65))
+            # Ventricle myocardium (filled ring with irregular outline)
+            vent_outer = self._chamber_polygon(
+                self._vent_x, self._vent_y,
+                self._vent_rx0, self._vent_ry0,
+                self._vent_angle_deg, self._vent_wobble, scale=v_scale)
+            vent_inner = self._chamber_polygon(
+                self._vent_x, self._vent_y,
+                self._vent_rx0 * 0.62, self._vent_ry0 * 0.62,
+                self._vent_angle_deg, self._vent_wobble, scale=v_scale)
             v_val = self._cardiac_gfp * h_op * v_wf
-            cv2.circle(img, (vx, vy), vr, float(v_val),
-                       -1, lineType=cv2.LINE_AA)
-            cv2.circle(img, (vx, vy), v_inner, 0.0,
-                       -1, lineType=cv2.LINE_AA)
+            cv2.fillPoly(img, [vent_outer], float(v_val), lineType=cv2.LINE_AA)
+            cv2.fillPoly(img, [vent_inner], 0.0, lineType=cv2.LINE_AA)
 
-            # Atrium (slightly dimmer)
-            a_inner = max(1, int(ar * 0.68))
+            # Atrium (slightly dimmer, thinner wall)
+            atri_outer = self._chamber_polygon(
+                self._atri_x, self._atri_y,
+                self._atri_rx0, self._atri_ry0,
+                self._atri_angle_deg, self._atri_wobble, scale=a_scale)
+            atri_inner = self._chamber_polygon(
+                self._atri_x, self._atri_y,
+                self._atri_rx0 * 0.66, self._atri_ry0 * 0.66,
+                self._atri_angle_deg, self._atri_wobble, scale=a_scale)
             a_val = self._cardiac_gfp * h_op * a_wf * 0.85
-            cv2.circle(img, (ax, ay), ar, float(a_val),
-                       -1, lineType=cv2.LINE_AA)
-            cv2.circle(img, (ax, ay), a_inner, 0.0,
-                       -1, lineType=cv2.LINE_AA)
+            cv2.fillPoly(img, [atri_outer], float(a_val), lineType=cv2.LINE_AA)
+            cv2.fillPoly(img, [atri_inner], 0.0, lineType=cv2.LINE_AA)
 
-            # AV canal
-            avc_x = self._s((self._vent_x + self._atri_x) / 2)
-            avc_y = self._s((self._vent_y + self._atri_y) / 2)
-            avc_r = self._s(3.5)
-            cv2.circle(img, (avc_x, avc_y), avc_r,
-                       float((v_val + a_val) * 0.35), -1)
+            # AV canal — narrow band of myocardium between chambers
+            avcx = self._s(self._avc_x)
+            avcy = self._s(self._avc_y)
+            avc_w = max(1, self._s(self._avc_w * 0.7))
+            avc_h = max(1, self._s(self._avc_h * 0.7))
+            cv2.ellipse(img, (avcx, avcy), (avc_h, avc_w),
+                        float(np.degrees(np.arctan2(
+                            self._vent_y - self._atri_y,
+                            self._vent_x - self._atri_x))),
+                        0, 360,
+                        float((v_val + a_val) * 0.35), -1, lineType=cv2.LINE_AA)
+
+            # Bulbus arteriosus — much dimmer in myl7 (bulbus is non-myocardial)
+            bx = self._s(self._bulb_x)
+            by = self._s(self._bulb_y)
+            brx = max(1, self._s(self._bulb_rx * 0.85))
+            bry = max(1, self._s(self._bulb_ry * 0.85))
+            cv2.ellipse(img, (bx, by), (brx, bry),
+                        self._vent_angle_deg, 0, 360,
+                        float(v_val * 0.20),  # faint outline only
+                        max(1, self._s(0.6)), lineType=cv2.LINE_AA)
 
             if h_blur > 0.5:
                 sigma = max(1, self._sf(h_blur))
