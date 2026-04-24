@@ -404,43 +404,92 @@ class BloodSmearSim(SimBase):
         return stamp
 
     def _render_sickle_rbc(self, img, cx, cy, radius, angle):
-        """Render a sickle (crescent) shaped RBC in RGB."""
+        """Render a sickle (drepanocyte) shaped RBC in RGB.
+
+        Real sickle cells span a continuum of shapes — classic elongated
+        crescent ("boat"), compact spindle, holly-leaf — driven by the
+        polymerised HbS fibre orientation. Per-cell elongation jitter
+        breaks the "every sickle looks identical" pattern.
+        """
         r = max(2, int(round(radius)))
         s = self.internal_scale
-        axes = (int(r * 2.5), max(1, int(r * 0.45)))
+        # Per-cell jitter — stable across renders (deterministic from xy)
+        jit = np.random.default_rng(int(cx * 13 + cy * 7))
+        elong = jit.uniform(1.8, 2.8)            # length / radius
+        thick = jit.uniform(0.35, 0.55)          # width / radius
+        curve = jit.uniform(0.45, 0.65)          # crescent depth fraction
+        axes = (int(r * elong), max(1, int(r * thick)))
         ang_deg = np.degrees(angle)
         # Dark salmon crescent body
         body_color = tuple(int(c) for c in (self._rbc_body * 0.75).clip(0, 255))
         cv2.ellipse(img, (cx, cy), axes, ang_deg, 0, 360, body_color, -1)
         # Lighter interior (curved membrane overlap)
-        offset_x = int(np.cos(angle + np.pi / 2) * r * 0.5)
-        offset_y = int(np.sin(angle + np.pi / 2) * r * 0.5)
+        offset_x = int(np.cos(angle + np.pi / 2) * r * curve)
+        offset_y = int(np.sin(angle + np.pi / 2) * r * curve)
         lighter = tuple(int(c) for c in self._bg_color.clip(0, 255))
         cv2.ellipse(
             img, (cx + offset_x, cy + offset_y),
-            (int(r * 1.8), max(1, int(r * 0.35))),
+            (int(r * (elong - 0.7)), max(1, int(r * (thick - 0.10)))),
             ang_deg, 0, 360, lighter, -1,
         )
-        # Pointed tips
-        tip_dist = r * 2.2
-        tip_r = max(1, int(r * 0.25))
-        tip_color = tuple(int(c) for c in (self._rbc_body * 0.80).clip(0, 255))
+        # Pointed tips — slightly asymmetric (the crescent is rarely perfectly
+        # symmetric; one tip often more rounded than the other)
+        tip_dist = r * (elong - 0.3)
         for sign in [-1, 1]:
+            tip_r = max(1, int(r * jit.uniform(0.18, 0.30)))
+            tip_color_dim = jit.uniform(0.75, 0.85)
+            tip_color = tuple(int(c) for c in
+                              (self._rbc_body * tip_color_dim).clip(0, 255))
             tx = cx + int(sign * tip_dist * np.cos(angle))
             ty = cy + int(sign * tip_dist * np.sin(angle))
             cv2.circle(img, (tx, ty), tip_r, tip_color, -1)
 
     def _render_target_rbc(self, img, cx, cy, radius):
-        """Render a target cell (codocyte) — bull's eye in RGB."""
+        """Render a target cell (codocyte) in RGB.
+
+        Real codocytes are NOT perfectly concentric — the central HbA spot
+        is typically ECCENTRIC (the bell folds asymmetrically when flattened
+        on the slide), and the cell itself has slight ovality. Rim and pallor
+        ring are not perfect circles either. Per-cell jitter on:
+          - cell axes (slight ovality + tilt)
+          - centre-spot offset from cell centre (eccentricity)
+          - centre-spot size + outer-rim thickness
+        """
         r = max(2, int(round(radius)))
+        # Per-cell deterministic jitter from position (stable across renders)
+        jit = np.random.default_rng(int(cx * 31 + cy * 17))
+        # Slight cell ovality (codocyte is leptocyte-like — flattened)
+        axis_a = max(2, int(r * jit.uniform(0.95, 1.10)))
+        axis_b = max(2, int(r * jit.uniform(0.85, 1.00)))
+        ang = float(jit.uniform(0, 180))
+        # Eccentric centre spot — bell folds off-axis
+        ecc_d = jit.uniform(0.05, 0.30) * r
+        ecc_t = jit.uniform(0, 2 * np.pi)
+        cdx = int(np.cos(ecc_t) * ecc_d)
+        cdy = int(np.sin(ecc_t) * ecc_d)
+        # Variable inner-spot fraction (some cells have a tight bullseye,
+        # others are folded with a wider central HbA disc)
+        spot_frac = jit.uniform(0.32, 0.55)
+        outer_frac = jit.uniform(0.65, 0.78)
+
         outer = tuple(int(c) for c in (self._rbc_body * 0.85).clip(0, 255))
         ring_light = tuple(int(c) for c in self._rbc_pallor.clip(0, 255))
         center_dark = tuple(int(c) for c in (self._rbc_body * 0.82).clip(0, 255))
         center_light = tuple(int(c) for c in (self._rbc_pallor * 0.97).clip(0, 255))
-        cv2.circle(img, (cx, cy), r, outer, -1)
-        cv2.circle(img, (cx, cy), max(1, int(r * 0.7)), ring_light, -1)
-        cv2.circle(img, (cx, cy), max(1, int(r * 0.4)), center_dark, -1)
-        cv2.circle(img, (cx, cy), max(1, int(r * 0.15)), center_light, -1)
+        # Outer rim — elliptical, not a perfect circle.
+        cv2.ellipse(img, (cx, cy), (axis_a, axis_b), ang, 0, 360, outer, -1)
+        # Pallor ring — slightly smaller ellipse.
+        cv2.ellipse(img, (cx, cy),
+                    (max(1, int(axis_a * outer_frac)),
+                     max(1, int(axis_b * outer_frac))),
+                    ang, 0, 360, ring_light, -1)
+        # Central HbA spot — eccentric.
+        cv2.circle(img, (cx + cdx, cy + cdy),
+                   max(1, int(r * spot_frac)), center_dark, -1)
+        # Tiny highlight on the spot (rare but visible in dense Hb cells).
+        if spot_frac > 0.4:
+            cv2.circle(img, (cx + cdx, cy + cdy),
+                       max(1, int(r * 0.13)), center_light, -1)
 
     def _render_spherocyte_rbc(self, img, cx, cy, radius):
         """Render a spherocyte in RGB — uniformly dark, no central pallor."""
