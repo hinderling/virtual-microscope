@@ -17,19 +17,34 @@ class LipidDropletSim(DynamicVoronoiSim):
         radius_range: tuple = (3.0, 7.0),
         intensity_mean: float = 210.0,
         intensity_std: float = 25.0,
+        macrovesicular_fraction: float = 0.5,
     ):
         """Add lipid droplet puncta to each cell (BODIPY 493/503-like stain).
 
         Lipid droplets are cytoplasmic lipid-rich organelles, 1–5 µm diameter in
         hepatocytes.  Steatotic cells accumulate many large droplets.
 
+        Realism notes (v2 — 2026-04-24):
+        - Steatotic cells get a *bimodal* size distribution: a fraction
+          (``macrovesicular_fraction``) are large macrovesicular droplets
+          (radius 1.6×–2.4× upper of ``radius_range``), the rest are
+          smaller microvesicular droplets in ``radius_range``. This
+          matches the histopathology distinction between macrovesicular
+          and microvesicular steatosis and prevents the rendered image
+          from collapsing into a single blob at high count.
+        - Each droplet is drawn as a filled bright disc with a slightly
+          brighter peripheral rim (light refraction at the lipid/water
+          interface — Plateau-Rayleigh-like artefact in BODIPY images).
+
         Args:
             core: Optional UniMMCore — registers 'bodipy-channel' if provided.
             normal_n_range: (min, max) LD count for normal cells.
             steatotic_n_range: (min, max) LD count for steatotic cells.
             steatotic_fraction: Fraction of cells that are steatotic (lipid-laden).
-            radius_range: LD radius in world px (world scale, not internal).
+            radius_range: Microvesicular LD radius in world px.
             intensity_mean/std: BODIPY brightness per LD (0–255).
+            macrovesicular_fraction: For steatotic cells, fraction of LDs
+                drawn at 1.6–2.4× the upper radius (large fused droplets).
 
         Returns:
             mode_id for the bodipy channel.
@@ -40,6 +55,9 @@ class LipidDropletSim(DynamicVoronoiSim):
 
         self._ld_cells = []  # List[List[dict]] per cell
         self._ld_steatotic = []  # bool: is this cell steatotic?
+
+        r_micro_lo, r_micro_hi = radius_range
+        r_macro_lo, r_macro_hi = r_micro_hi * 1.6, r_micro_hi * 2.4
 
         for i, center in enumerate(self.centers[:self.n_cells]):
             cx, cy = float(center[0]), float(center[1])
@@ -55,18 +73,31 @@ class LipidDropletSim(DynamicVoronoiSim):
             n_range = steatotic_n_range if is_steatotic else normal_n_range
             n_ld = int(rng.integers(n_range[0], n_range[1] + 1))
 
+            # Steatotic cells get a bimodal size mix — a few large
+            # macrovesicular droplets + many small microvesicular ones.
+            # Place macrovesicular FIRST so they get the easier slots.
             droplets = []
+            n_macro = int(round(n_ld * macrovesicular_fraction)) if is_steatotic else 0
+
             attempts = 0
-            while len(droplets) < n_ld and attempts < n_ld * 30:
+            target_macro = n_macro
+            target_total = n_ld
+            while len(droplets) < target_total and attempts < target_total * 30:
                 attempts += 1
+                draw_macro = len(droplets) < target_macro
                 angle = float(rng.uniform(0, 2 * np.pi))
-                # LDs are larger → need more space, tend to cluster near nucleus
-                r_place = float(rng.uniform(nuc_r * 1.05, cell_r * 0.80))
+                # Macros tend to sit further from nucleus (more space);
+                # micros cluster near it.
+                if draw_macro:
+                    r_place = float(rng.uniform(nuc_r * 1.10, cell_r * 0.90))
+                    ld_radius = float(rng.uniform(r_macro_lo, r_macro_hi))
+                else:
+                    r_place = float(rng.uniform(nuc_r * 1.05, cell_r * 0.80))
+                    ld_radius = float(rng.uniform(r_micro_lo, r_micro_hi))
                 lx = cx + r_place * np.cos(angle)
                 ly = cy + r_place * np.sin(angle)
                 lx = float(np.clip(lx, 2, self.width - 2))
                 ly = float(np.clip(ly, 2, self.height - 2))
-                ld_radius = float(rng.uniform(radius_range[0], radius_range[1]))
                 intensity = float(np.clip(rng.normal(intensity_mean, intensity_std), 80, 255))
 
                 # Non-overlapping constraint (LDs don't fuse in healthy cells)
@@ -77,7 +108,11 @@ class LipidDropletSim(DynamicVoronoiSim):
                         overlap = True
                         break
                 if not overlap:
-                    droplets.append({"x": lx, "y": ly, "r": ld_radius, "intensity": intensity})
+                    droplets.append({
+                        "x": lx, "y": ly, "r": ld_radius,
+                        "intensity": intensity,
+                        "is_macro": bool(draw_macro),
+                    })
             self._ld_cells.append(droplets)
 
         # PSF edge-smoothing sigma: mild blur to simulate focus-plane PSF
@@ -134,9 +169,10 @@ class LipidDropletSim(DynamicVoronoiSim):
     def _render_lipid_droplets_full(self) -> np.ndarray:
         """Render BODIPY lipid droplet channel at internal resolution.
 
-        Each LD is drawn as a filled circle (cv2.circle) then the whole image
-        is convolved with a mild PSF Gaussian to smooth disc edges.
-        Larger LDs appear as proportionally larger blobs.
+        Each LD is drawn as a filled bright disc with a slightly brighter
+        annular rim (mimics the lipid/water-interface refraction halo
+        visible in BODIPY images of macrovesicular droplets), then the
+        whole image gets a mild PSF Gaussian.
         """
         from scipy.ndimage import gaussian_filter
         s = self.internal_scale
@@ -152,9 +188,17 @@ class LipidDropletSim(DynamicVoronoiSim):
                 r_i = max(2, int(round(ld["r"] * s)))
                 if not (0 <= lx_i < self._iw and 0 <= ly_i < self._ih):
                     continue
-                # Draw filled circle — no rectangle artifacts
-                cv2.circle(buf, (lx_i, ly_i), r_i, float(ld["intensity"]), -1)
-                all_intensities.append(ld["intensity"])
+                core_intensity = float(ld["intensity"])
+                # Filled disc at base intensity
+                cv2.circle(buf, (lx_i, ly_i), r_i, core_intensity, -1)
+                # Brighter rim for larger droplets — interface refraction halo.
+                # 1-2 px wider, ~12 % brighter than the body. Skip on very
+                # small droplets where the rim would alias.
+                if r_i >= 4:
+                    rim_intensity = min(255.0, core_intensity * 1.12)
+                    rim_thickness = max(1, r_i // 6)
+                    cv2.circle(buf, (lx_i, ly_i), r_i, rim_intensity, rim_thickness)
+                all_intensities.append(core_intensity)
 
         sigma = float(getattr(self, '_ld_sigma_internal', max(1.0, 0.4 * s)))
         if buf.max() > 0:
