@@ -883,27 +883,112 @@ class BacteriaSim(SimBase):
         return img
 
     def _render_dapi_full(self) -> np.ndarray:
-        """DAPI: bright spots at cell centers at internal resolution."""
-        img = np.zeros((self._ih, self._iw, 3), dtype=np.uint8)
+        """DAPI: nucleoid fills most of the cell body at internal resolution.
 
-        # Dead cells: dimmer DAPI (released DNA spreads slightly)
+        Real E. coli nucleoids occupy ~60-80% of the cell length as a
+        diffuse irregular blob — not a sub-cellular point. Dividing cells
+        show a characteristic dumbbell (two segregating nucleoids).
+        Additional cytoplasmic autofluorescence baseline keeps the cell
+        outline faintly visible even off-nucleoid.
+
+        References:
+          - HU-GFP/DAPI co-localize on E. coli nucleoid (Wery 2001)
+          - DAPI live-cell appearance is diffuse; fixed cells show
+            dumbbell in exponential phase (Bakshi et al. 2014)
+        """
+        img = np.zeros((self._ih, self._iw, 3), dtype=np.uint8)
+        s = self.internal_scale
+
+        # Faint global autofluor baseline (real DAPI live imaging is never
+        # pitch black — there's a small contribution from the imaging medium
+        # and uniform sub-threshold cellular signal).
+        if self._ih > 0:
+            bg_rng = np.random.default_rng(43)
+            bg_noise = bg_rng.normal(2.5, 0.6, (self._ih, self._iw)).astype(np.float32)
+            bg_noise = cv2.GaussianBlur(bg_noise, (0, 0), 4.0)
+            base = np.clip(bg_noise, 0, 8).astype(np.uint8)
+            img[:, :, 0] = base
+            img[:, :, 1] = base
+            img[:, :, 2] = base
+
+        # Dead cells: residual DNA spreads beyond the original cell
+        # outline (lysed → diffuse signal).
         for i in range(len(self.x)):
             if self.alive[i]:
                 continue
-            _, width = self._cell_size_px(i)
-            radius = max(2, width)  # slightly larger spread
+            length, width = self._cell_size_px(i)
             cx, cy = self._s(self.x[i]), self._s(self.y[i])
-            cv2.circle(img, (cx, cy), radius, (50, 50, 50), -1)
+            angle_rad = float(self.theta[i]) if i < len(self.theta) else 0.0
+            # Diffuse capsule, ~1.2× cell extent, dim
+            self._draw_capsule(img, cx, cy,
+                               int(length * 0.55), int(width * 0.7),
+                               angle_rad, (45, 45, 45))
 
-        # Alive cells
+        # Alive cells: elongated nucleoid filling most of the cell body
         for i in range(len(self.x)):
             if not self.alive[i]:
                 continue
-            _, width = self._cell_size_px(i)
-            radius = max(1, width // 2)
+            length, width = self._cell_size_px(i)
             cx, cy = self._s(self.x[i]), self._s(self.y[i])
-            brightness = int(200 + self._noise_rng.integers(-20, 20))
-            cv2.circle(img, (cx, cy), radius, (brightness, brightness, brightness), -1)
+            angle_rad = float(self.theta[i]) if i < len(self.theta) else 0.0
+
+            # Faint cytoplasmic autofluor over full cell body (DAPI binds
+            # weakly to RNA + has membrane background; visible under high
+            # exposure as a dim cell silhouette).
+            cyto_dim = int(28 + self._noise_rng.integers(-4, 4))
+            self._draw_capsule(img, cx, cy,
+                               max(1, length // 2), max(1, width // 2),
+                               angle_rad, (cyto_dim, cyto_dim, cyto_dim))
+
+            div_prog = self._division_progress(i)
+            base_bright = int(195 + self._noise_rng.integers(-20, 20))
+
+            if div_prog > 0.35:
+                # Dumbbell: two segregating nucleoid lobes near 1/4 and 3/4
+                # of the long axis. Gap widens as division progresses.
+                cos_a = np.cos(angle_rad)
+                sin_a = np.sin(angle_rad)
+                # Lobe separation: from ~30% to ~60% of cell half-length
+                sep_frac = 0.3 + 0.3 * div_prog
+                offset_px = (length // 2) * sep_frac
+                # Each lobe is shorter than full nucleoid but still
+                # occupies a meaningful fraction of its half of the cell.
+                lobe_half_len = max(2, int(length * 0.18))
+                lobe_half_wid = max(1, int(width * 0.42))
+                for sign in (-1, +1):
+                    lx = int(cx + sign * offset_px * cos_a)
+                    ly = int(cy + sign * offset_px * sin_a)
+                    # Brighten progressively (chromatin condensation)
+                    lobe_bright = int(min(255, base_bright + 10 * div_prog))
+                    self._draw_capsule(img, lx, ly,
+                                       lobe_half_len, lobe_half_wid,
+                                       angle_rad,
+                                       (lobe_bright, lobe_bright, lobe_bright))
+            else:
+                # Interphase: single elongated nucleoid filling ~70% of
+                # cell body, slightly narrower than the cell itself.
+                nuc_half_len = max(2, int(length * 0.35))
+                nuc_half_wid = max(1, int(width * 0.42))
+                self._draw_capsule(img, cx, cy,
+                                   nuc_half_len, nuc_half_wid,
+                                   angle_rad,
+                                   (base_bright, base_bright, base_bright))
+
+                # Add chromatin texture: a few small bright/dim patches
+                # along the nucleoid (visible at high mag as condensed
+                # chromosome regions). Keep cheap — 2 spots per cell.
+                if s >= 4:  # only worth the cost at internal_scale >= 4
+                    cos_a = np.cos(angle_rad)
+                    sin_a = np.sin(angle_rad)
+                    for spot in range(2):
+                        # Placement along nucleoid long axis
+                        t = (spot - 0.5) * (length * 0.35)
+                        sx_ = int(cx + t * cos_a)
+                        sy_ = int(cy + t * sin_a)
+                        spot_bright = int(min(255,
+                                              base_bright + self._noise_rng.integers(-15, 25)))
+                        cv2.circle(img, (sx_, sy_), max(1, nuc_half_wid - 1),
+                                   (spot_bright, spot_bright, spot_bright), -1)
 
         return img
 
