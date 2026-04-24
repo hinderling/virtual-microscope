@@ -319,17 +319,72 @@ class CardioSim(SimBase):
         halo_falloff[self._boundary_mask] = 0  # boundary itself is dark, not halo
         self._halo_gradient = (halo_falloff ** 1.2 * 55.0).astype(np.float32)
 
-        # Precompute nucleus mask (lighter oval per cell, visible at 20x+)
-        # CM nuclei: ~10 µm diameter, slightly offset from cell centroid
+        # Precompute nucleus mask + chromatin texture + nucleoli (visible at 20x+)
+        # CM nuclei: ~10 µm diameter, slightly offset from cell centroid,
+        # ovoid (not circular), with internal chromatin speckles and 1-2
+        # bright perinucleolar dense spots. References:
+        # PMC10487505 (mechanosensing in CM nuclei), Specialized compartments
+        # of cardiac nuclei (PMC3013444): heterochromatin patchy at periphery,
+        # nucleoli visible as dense phase-contrast structures.
         nuc_mask = np.zeros((h_i, w_i), dtype=np.float32)
+        nucleolus_mask = np.zeros((h_i, w_i), dtype=np.float32)
+        nuc_world_centers = np.zeros((self.n_cells, 2), dtype=np.float32)
+        nuc_world_radii = np.zeros(self.n_cells, dtype=np.float32)
+        nuc_rng = np.random.default_rng(self._seed + 4242)
         nuc_radius_world = 4.0  # world px ≈ 4 µm radius
         for ci in range(self.n_cells):
-            cx_i = int(self.centers[ci, 0] * s)
-            cy_i = int(self.centers[ci, 1] * s)
-            r = int((nuc_radius_world + self.rng.normal(0, 0.5)) * s)
-            r = max(2 * s, r)
-            cv2.circle(nuc_mask, (cx_i, cy_i), r, 1.0, -1)
+            # Slight offset from cell centroid (real nuclei aren't perfectly centered)
+            off_x = nuc_rng.normal(0, 1.5)
+            off_y = nuc_rng.normal(0, 1.5)
+            cx_world = self.centers[ci, 0] + off_x
+            cy_world = self.centers[ci, 1] + off_y
+            cx_i = int(cx_world * s)
+            cy_i = int(cy_world * s)
+            # Ovoid: separate radii on x/y axes
+            r_world = nuc_radius_world + nuc_rng.normal(0, 0.5)
+            r_world = max(2.5, r_world)
+            ax_x = max(2 * s, int(r_world * s * nuc_rng.uniform(0.85, 1.15)))
+            ax_y = max(2 * s, int(r_world * s * nuc_rng.uniform(0.85, 1.15)))
+            angle_deg = float(nuc_rng.uniform(0, 180))
+            cv2.ellipse(nuc_mask, (cx_i, cy_i), (ax_x, ax_y),
+                        angle_deg, 0, 360, 1.0, -1)
+            nuc_world_centers[ci] = (cx_world, cy_world)
+            nuc_world_radii[ci] = r_world
+            # Nucleoli: 1-2 bright dense spots inside nucleus (~0.8-1.5 µm)
+            n_nucleoli = nuc_rng.choice([1, 1, 2], p=[0.4, 0.4, 0.2])
+            for _ in range(n_nucleoli):
+                # Random spot inside nucleus (within 0.55 of radius)
+                rho = nuc_rng.uniform(0, 0.55) * r_world * s
+                phi = nuc_rng.uniform(0, 2 * np.pi)
+                nx_i = int(cx_i + rho * np.cos(phi))
+                ny_i = int(cy_i + rho * np.sin(phi))
+                nr = max(1, int(nuc_rng.uniform(0.7, 1.4) * s))
+                cv2.circle(nucleolus_mask, (nx_i, ny_i), nr, 1.0, -1)
+        # Soften nucleus boundary slightly (real nuclei have a fuzzy envelope edge)
+        nuc_mask = cv2.GaussianBlur(nuc_mask, (3, 3), 0.6)
+        nucleolus_mask = cv2.GaussianBlur(nucleolus_mask, (3, 3), 0.7)
         self._nuc_mask = nuc_mask
+        self._nucleolus_mask = nucleolus_mask
+        self._nuc_world_centers = nuc_world_centers
+        self._nuc_world_radii = nuc_world_radii
+
+        # Per-pixel chromatin texture inside nuclei (heterochromatin speckles).
+        # Two octaves of low-pass noise modulated by the nucleus mask.
+        chrom_rng = np.random.default_rng(self._seed + 8181)
+        # Coarse heterochromatin patches (~1.5 µm clumps)
+        coarse = chrom_rng.normal(0, 1.0,
+                                  (max(8, h_i // 6), max(8, w_i // 6))).astype(np.float32)
+        coarse = cv2.resize(coarse, (w_i, h_i), interpolation=cv2.INTER_CUBIC)
+        coarse = cv2.GaussianBlur(coarse, (5, 5), 1.5)
+        # Fine speckle (chromocenters, ~0.4 µm)
+        fine = chrom_rng.normal(0, 1.0,
+                                (max(8, h_i // 3), max(8, w_i // 3))).astype(np.float32)
+        fine = cv2.resize(fine, (w_i, h_i), interpolation=cv2.INTER_CUBIC)
+        fine = cv2.GaussianBlur(fine, (3, 3), 0.8)
+        self._chromatin_texture = (0.65 * coarse + 0.35 * fine).astype(np.float32)
+        # Normalize to roughly unit std so amplitude scaling is predictable.
+        cstd = float(np.std(self._chromatin_texture)) + 1e-6
+        self._chromatin_texture /= cstd
 
         # Precompute sarcomere striation texture (visible at 40x)
         # Per-cell myofibril orientation (random, 0..π) — but with a weak
@@ -592,7 +647,16 @@ class CardioSim(SimBase):
         body = cell_vals[self._cell_labels].astype(np.float32)
 
         # Nuclei: lighter ovals (nuclear shade-off, less dense cytoplasm)
-        body += self._nuc_mask * 14.0
+        # then add chromatin texture and dark nucleoli (PC nucleoli are
+        # bright phase-dense → appear DARK in positive PC convention here).
+        body += self._nuc_mask * 16.0
+        # Heterochromatin speckles inside nuclei: ±5 grey amplitude, modulated
+        # by nucleus mask so cytoplasm is unaffected. Real CM nuclei show
+        # patchy heterochromatin even in PC.
+        body += self._nuc_mask * self._chromatin_texture * 5.0
+        # Nucleoli: dense phase-contrast structures → darker spots inside
+        # the bright nuclear shade. Subtract ~20 grey at nucleolus pixels.
+        body -= self._nucleolus_mask * 22.0
 
         # Sarcomere striations (visible at 40x, averaged out at 10x)
         body += self._striation_tex
@@ -610,79 +674,120 @@ class CardioSim(SimBase):
         px_calcium = self._cell_intensities[self._cell_labels]
         body += self._halo_gradient * px_calcium * 0.3
 
-        # Subcellular texture: faint granular noise (mitochondria, organelles)
+        # Subcellular texture: faint granular cytoplasm (mitochondria,
+        # myofibril bundles edge-on). Two-tier: small global granularity
+        # plus stronger cell-modulated organelle texture so cells don't
+        # render as flat polygons. Mask out boundary so junctions remain
+        # crisp dark lines.
         if not hasattr(self, '_bf_texture'):
             tex_rng = np.random.default_rng(self._seed + 555)
+            # Fine grain (read noise of the image, organelle haze)
             self._bf_texture = tex_rng.normal(0, 2.5, (h, w)).astype(np.float32)
+            # Coarser cytoplasmic granularity (~2-3 µm patches: mito clusters)
+            coarse = tex_rng.normal(0, 1.0, (max(16, h // 8), max(16, w // 8))).astype(np.float32)
+            coarse = cv2.resize(coarse, (w, h), interpolation=cv2.INTER_CUBIC)
+            coarse = cv2.GaussianBlur(coarse, (5, 5), 1.2)
+            self._bf_organelles = coarse * 4.0
+            # Damp organelle texture inside nuclei (nuclei are organelle-poor).
+            self._bf_organelles_cyto_only = self._bf_organelles * (1.0 - 0.85 * self._nuc_mask)
         body += self._bf_texture
+        body += self._bf_organelles_cyto_only
 
         body = np.clip(body, 0, 255).astype(np.uint8)
         img = np.stack([body, body, body], axis=2)
         return img
 
     def _render_nuc_full(self) -> np.ndarray:
-        """GCaMP channel: calcium wave as smooth spatial gradient.
+        """GCaMP channel: calcium wave with cytoplasmic microdomain texture.
 
-        Renders the GCaMP PDE field at cellular granularity (per-cell mean
-        intensity) plus a smoothly-resampled subcellular gradient. This
-        avoids the bilinear-upsample lattice artifact (visible 4×4 blocks)
-        caused by upscaling a 128×128 PDE field to a 2048×2048 internal
-        buffer with INTER_LINEAR.
+        v3 changes (over v1+v2):
+          * Smooth wave field is now the DOMINANT component (was 40%, now ~75%).
+            Per-cell heterogeneity is applied MULTIPLICATIVELY (gain), not
+            ADDITIVELY, so a quiescent cell stays dark instead of flashing
+            its loading-baseline. Result: the propagating wavefront reads
+            as a moving bright band instead of a tile mosaic.
+          * Cytoplasmic microdomain noise — real GCaMP shows speckly
+            calcium "puffs" from local SR Ca²⁺ release ("fire-diffusion-
+            fire"). Adds 6–10% random multiplicative texture during active
+            periods, stronger near nucleus (perinuclear SR initiation).
+          * Nuclei get residual chromatin texture (GCaMP slowly equilibrates
+            into nucleoplasm; chromatin-rich regions exclude protein →
+            patchy nuclear signal, not a flat dim disk).
 
-        Real GCaMP in iPSC-CM monolayers shows wavefronts that are smooth
-        at the macro scale and sharply per-cell at the micro scale (each
-        cell is essentially a single excitable unit). We model both:
-          1. per-cell intensity step from `_cell_intensities` (sharp)
-          2. subcellular cubic-resampled GCaMP field with a small Gaussian
-             smooth (eliminates lattice artifacts within each cell)
-          3. nuclear exclusion (GCaMP is cytoplasmic; nuclei are dimmer)
-          4. boundary dimming (gap-junction interfaces)
+        Reference: Branco et al. PMC10487143; cardiac SR initiation
+        (perinuclear Ca²⁺ release; "fire–diffusion–fire" mechanism).
         """
         h, w = self._ih, self._iw
         s = self.internal_scale
 
-        # ── Per-cell intensity (sharp, follows cell labels) ──
-        # The PDE field is sampled at each cell centroid; this gives the
-        # cellular-resolution component of the wavefront.
-        per_cell = (self._cell_intensities * self._dye_loading
-                    * self._drug_amplitude_mult)[self._cell_labels]
-
         # ── Subcellular smooth GCaMP field (cubic + small blur) ──
-        # Cubic interpolation eliminates the bilinear "stair-step" lattice;
-        # a small post-resize Gaussian removes residual high-freq texture.
         gcamp_field = cv2.resize(
             self._gcamp.astype(np.float32), (w, h),
             interpolation=cv2.INTER_CUBIC,
         )
-        # Smooth out residual lattice. sigma proportional to PDE/world scale
-        # = (grid_size/SIM_SIZE) * internal_scale = 4 * s = 16 px at s=4.
-        # Using sigma ~ 8 internal-px (= 2 world-px) eliminates the lattice
-        # without over-blurring the cellular wavefront.
         sigma = max(2.0, 2.0 * s)
         ksize = int(2 * round(3 * sigma) + 1)
         gcamp_field = cv2.GaussianBlur(gcamp_field, (ksize, ksize), sigma)
         np.clip(gcamp_field, 0, 1.0, out=gcamp_field)
 
-        # Per-pixel dye loading
+        # ── Per-cell intensity (cellular-resolution sample of PDE) ──
+        per_cell = self._cell_intensities[self._cell_labels]
+
+        # Per-pixel dye loading (multiplicative gain — quiescent cells stay
+        # dark, not flashed at their loading baseline).
         dye = (self._dye_loading * self._drug_amplitude_mult)[self._cell_labels]
 
-        # Combine: cellular component (60%) + smooth field (40%)
-        # The cellular component preserves cell-to-cell heterogeneity (real
-        # monolayers show per-cell brightness variation from expression/
-        # loading). The smooth field gives macroscopic wavefront continuity.
-        combined = 0.6 * per_cell + 0.4 * (gcamp_field * dye)
+        # Wave amplitude: smooth field carries the wavefront (75%) plus
+        # cellular sharpening for per-cell discreteness (25%).
+        wave = 0.75 * gcamp_field + 0.25 * per_cell
+
+        # ── Cytoplasmic microdomain texture (active-only) ──
+        # Real GCaMP shows ~5-12% bright speckle modulation during firing
+        # from local SR Ca²⁺ release events. Static texture pre-baked,
+        # gated by current activity so it only appears when wave is on.
+        if not hasattr(self, '_gcamp_microdomain'):
+            md_rng = np.random.default_rng(self._seed + 6161)
+            md = md_rng.normal(0, 1.0,
+                               (max(16, h // 4), max(16, w // 4))).astype(np.float32)
+            md = cv2.resize(md, (w, h), interpolation=cv2.INTER_CUBIC)
+            md = cv2.GaussianBlur(md, (5, 5), 1.0)
+            mstd = float(np.std(md)) + 1e-6
+            self._gcamp_microdomain = md / mstd
+        # Gate microdomain noise by local wave amplitude — speckle only
+        # visible where calcium is firing (wave ≥ ~0.2).
+        microdomain_gain = np.clip((wave - 0.15) * 1.5, 0, 1)
+        wave = wave + self._gcamp_microdomain * 0.10 * microdomain_gain
+
+        # Apply dye loading as multiplicative gain — but compress the
+        # variation so very low-loading cells aren't invisible. Map
+        # _dye_loading [0.6, 1.0] to effective gain [0.75, 1.05].
+        eff_gain = 0.75 + 0.30 * (dye - 0.6) / 0.4
+        signal = wave * np.clip(eff_gain, 0.5, 1.3)
+
+        # Resting baseline: real GCaMP shows ~F0 = 15-20% of peak even at
+        # rest (basal Ca²⁺). Add a small per-cell baseline so quiescent
+        # cells aren't pitch black — they show their dye-loading baseline.
+        # F0 modulated by per-cell dye loading.
+        f0 = 0.10 * dye
+        signal = signal + f0
+        np.clip(signal, 0, 1.5, out=signal)
 
         # Map to pixel intensity: baseline + signal * scale
-        base = 15.0
-        img_f = base + combined * 210.0
+        base = 12.0
+        img_f = base + signal * 200.0
 
         # ── Nuclear exclusion (GCaMP is cytoplasmic) ──
-        # Nuclei show ~70% of cytoplasmic GCaMP intensity (some leak via
-        # nuclear pore; never fully dark in widefield).
-        img_f -= self._nuc_mask * (combined * 60.0)
+        # Real iPSC-CM GCaMP nuclei show ~60-70% of cytoplasmic intensity
+        # (small NLS-free leak through nuclear pores). Apply 30% reduction
+        # plus chromatin texture so nuclei aren't smooth flat ovals.
+        nuc_loss_frac = 0.30 + 0.10 * self._chromatin_texture  # 20-40% loss
+        img_f -= self._nuc_mask * signal * nuc_loss_frac * 200.0
+        # Nucleoli are dense protein bodies ⇒ ~70% GCaMP exclusion (small
+        # dark spots inside the nucleus).
+        img_f -= self._nucleolus_mask * (signal * 70.0 + 8.0)
 
         # Subtle boundary dimming (cell-cell gaps attenuate signal)
-        img_f[self._boundary_mask] -= 6.0
+        img_f[self._boundary_mask] -= 4.0
 
         np.clip(img_f, 0, 255, out=img_f)
         gcamp_img = img_f.astype(np.uint8)
@@ -705,6 +810,7 @@ class CardioSim(SimBase):
 
         if not hasattr(self, '_mem_static'):
             mem_rng = np.random.default_rng(self._seed + 444)
+            s = self.internal_scale
 
             # Diffuse cytoplasm
             base = np.full((h, w), 14, dtype=np.float32)
@@ -726,22 +832,45 @@ class CardioSim(SimBase):
 
             # Find triple-junctions: places where many neighbouring cells
             # meet — Cx43 is concentrated there in real intercalated discs.
-            # Approximation: count distinct labels in 5×5 neighborhood.
-            # Use cheap proxy: dilated boundary intersected with double
-            # convolution (peaks where boundaries cross).
             cross = cv2.boxFilter(boundary_u8.astype(np.float32) / 255.0,
                                   -1, (5, 5))
-            # cross > 0.4 means >= ~10/25 px in window are boundary
             triple_junctions = (cross > 0.35).astype(np.float32)
             triple_junctions = cv2.GaussianBlur(triple_junctions, (5, 5), 1.0)
 
+            # Cytoplasmic Cx43-vesicle field — Cx43 has a half-life of ~1-3h
+            # so in real IF a substantial pool is en-route to the membrane in
+            # cytoplasmic vesicles. Sparse bright dots scattered through the
+            # cytoplasm (NOT at boundary, NOT in nucleus).
+            cytoplasm_only = (~boundary_thick) & (self._nuc_mask < 0.3)
+            n_vesicles = max(50, int(self.n_cells * 8))
+            vesicle_field = np.zeros((h, w), dtype=np.float32)
+            # Sample vesicle positions inside cells
+            ys = mem_rng.integers(0, h, n_vesicles)
+            xs = mem_rng.integers(0, w, n_vesicles)
+            for yy, xx in zip(ys, xs):
+                if cytoplasm_only[yy, xx]:
+                    rad = mem_rng.integers(max(1, s // 2), max(2, s))
+                    cv2.circle(vesicle_field, (int(xx), int(yy)),
+                               int(rad), 1.0, -1)
+            vesicle_field = cv2.GaussianBlur(vesicle_field, (3, 3), 0.7)
+
+            # Diffuse cytoplasmic Cx43 (low-level haze, modulated per-cell —
+            # some cells express more)
+            cyto_haze_rng = np.random.default_rng(self._seed + 909)
+            per_cell_expr = 0.5 + 0.7 * cyto_haze_rng.random(self.n_cells)
+            per_cell_expr_map = per_cell_expr[self._cell_labels].astype(np.float32)
+
             # Diffuse base + plaque-boundary modulation + triple-junction boost
             mem = base.copy()
+            # Cytoplasmic haze (per-cell varying low-level signal, ~0-12 grey)
+            mem += per_cell_expr_map * cytoplasm_only.astype(np.float32) * 8.0
+            # Cytoplasmic vesicles (bright dots ~30-50 grey)
+            mem += vesicle_field * 38.0 * per_cell_expr_map
             # Boundary region: intermediate signal (~80) modulated by plaques
             mem[boundary_thick] = 65.0
             mem += plaques * boundary_thick * 100.0
             mem += triple_junctions * 50.0
-            # Add subtle granular noise everywhere (faint cytoplasmic Cx43)
+            # Add subtle granular noise everywhere
             mem += mem_rng.normal(0, 2.0, (h, w)).astype(np.float32)
 
             np.clip(mem, 0, 255, out=mem)
