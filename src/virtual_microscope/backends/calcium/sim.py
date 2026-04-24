@@ -140,6 +140,7 @@ class CalciumSim(SimBase):
         self._pacemaker_period = 150.0   # dt-units between firings (default)
         self._pacemaker_strength = 1.5   # stimulus intensity (supra-threshold)
         self._pacemaker_accum = 0.0      # accumulated dt for time-based firing
+        self._pacemaker_next = None      # jittered next-fire threshold (set lazily)
         # Per-pacemaker config: list of dicts with 'period', 'accum', 'strength'
         # When populated, overrides global _pacemaker_period/_pacemaker_strength
         self._pacemaker_configs = []
@@ -265,6 +266,7 @@ class CalciumSim(SimBase):
         self._pacemaker_strength = strength
         self._pacemaker_positions = []
         self._pacemaker_configs = []
+        self._pacemaker_next = None  # reseed jittered threshold
         N = self.SIM_SIZE
         for _ in range(n):
             cx = int(self.rng.integers(15, N - 15))
@@ -378,16 +380,48 @@ class CalciumSim(SimBase):
             (self._cell_labels != shifted_r) | (self._cell_labels != shifted_d)
         )
 
-        # Nucleus mask: small oval per cell
+        # Nucleus mask: elliptical per cell, with random orientation and
+        # eccentricity. Real epithelial nuclei are ovals (aspect ratio
+        # 1.2-1.6) and tilt randomly within the apical plane — rendering
+        # them as perfect circles was the most obvious give-away at 40x.
+        # We also bake per-nucleus nucleoli (1-2 small dimmer spots inside
+        # the nucleus) so the dark void at high-mag has internal
+        # structure instead of being a flat disc.
         nuc_mask = np.zeros((h_i, w_i), dtype=np.float32)
+        nucleoli_mask = np.zeros((h_i, w_i), dtype=np.float32)
         nuc_radius = 4.0  # world px
+        nuc_rng = np.random.default_rng(self._seed + 8181)
         for ci in range(self.n_cells):
             ncx = int(self.centers[ci, 0] * s)
             ncy = int(self.centers[ci, 1] * s)
-            r = int((nuc_radius + self.rng.normal(0, 0.5)) * s)
-            r = max(2 * s, r)
-            cv2.circle(nuc_mask, (ncx, ncy), r, 1.0, -1)
+            r_base = (nuc_radius + nuc_rng.normal(0, 0.5)) * s
+            r_base = max(2.0 * s, r_base)
+            # Eccentricity: ratio 1.0-1.4 between long and short axis.
+            ecc = nuc_rng.uniform(1.0, 1.4)
+            ax_long = int(round(r_base * np.sqrt(ecc)))
+            ax_short = int(round(r_base / np.sqrt(ecc)))
+            angle_deg = float(nuc_rng.uniform(0, 180))
+            cv2.ellipse(
+                nuc_mask, (ncx, ncy), (ax_long, ax_short),
+                angle_deg, 0, 360, 1.0, -1,
+            )
+            # 1-2 nucleoli per nucleus; small (~0.6-1.2 internal-px),
+            # placed inside the ellipse so they read as dim spots within
+            # the dark nuclear void on the GCaMP channel.
+            n_nucleoli = int(nuc_rng.integers(1, 3))
+            for _ in range(n_nucleoli):
+                # Sample point inside ellipse via random scaling
+                t = nuc_rng.uniform(0, 2 * np.pi)
+                rho = nuc_rng.uniform(0, 0.55)
+                lx = rho * ax_long * np.cos(t)
+                ly = rho * ax_short * np.sin(t)
+                cos_a, sin_a = np.cos(np.radians(angle_deg)), np.sin(np.radians(angle_deg))
+                px = int(round(ncx + lx * cos_a - ly * sin_a))
+                py = int(round(ncy + lx * sin_a + ly * cos_a))
+                rad = max(1, int(round(nuc_rng.uniform(0.6, 1.2) * s)))
+                cv2.circle(nucleoli_mask, (px, py), rad, 1.0, -1)
         self._nuc_mask = nuc_mask
+        self._nucleoli_mask = nucleoli_mask
 
         # Phase contrast halo: gradient bright fringe flanking boundaries
         boundary_u8 = self._boundary_mask.astype(np.uint8)
@@ -432,6 +466,43 @@ class CalciumSim(SimBase):
             v = tex_rng.uniform(6.0, 12.0)
             cv2.circle(punct, (int(x), int(y)), int(r), float(v), -1)
         self._bf_texture = (fine + mid + punct).astype(np.float32)
+
+        # GCaMP cytoplasmic texture: real cytosolic GCaMP fluorescence
+        # is *excluded* from organelles (mitochondria, ER tubules,
+        # secretory vesicles), giving the cytoplasm a granular speckle
+        # pattern. The previous render had the active cell as a smooth
+        # gradient, which read as artificially clean at 100x. We bake a
+        # single multiplicative texture field (range ~0.7-1.05) that is
+        # masked by the cyto_gradient at render time so it only
+        # modulates the cell interior. Components:
+        #   - fine high-frequency speckle (σ=0.02, sub-pixel)
+        #   - mid-frequency mottling (organelle-scale ~3-5 internal-px)
+        #   - sparse dark spots (mitochondria as exclusion holes)
+        gcamp_tex_rng = np.random.default_rng(self._seed + 666)
+        gc_fine = gcamp_tex_rng.normal(1.0, 0.03,
+                                       (h_i, w_i)).astype(np.float32)
+        gc_mid_lo = gcamp_tex_rng.normal(0, 1.0,
+                                         (max(1, h_i // 6),
+                                          max(1, w_i // 6))).astype(np.float32)
+        gc_mid = cv2.resize(gc_mid_lo, (w_i, h_i),
+                            interpolation=cv2.INTER_CUBIC)
+        gc_mid = cv2.GaussianBlur(gc_mid, (0, 0), 1.2) * 0.06
+        # Mitochondrial exclusion holes: ~10 per cell, slightly elongated
+        gc_holes = np.ones((h_i, w_i), dtype=np.float32)
+        n_mito = max(20, int(self.n_cells * 10))
+        mx = gcamp_tex_rng.integers(2, w_i - 2, n_mito)
+        my = gcamp_tex_rng.integers(2, h_i - 2, n_mito)
+        for x, y in zip(mx, my):
+            ax_l = max(1, int(gcamp_tex_rng.uniform(1.0, 2.5) * s * 0.5))
+            ax_s = max(1, int(ax_l * 0.4))
+            ang = float(gcamp_tex_rng.uniform(0, 180))
+            depth = float(gcamp_tex_rng.uniform(0.7, 0.92))
+            cv2.ellipse(gc_holes, (int(x), int(y)), (ax_l, ax_s),
+                        ang, 0, 360, depth, -1)
+        # Compose multiplicative field, clamp to a sensible range.
+        self._gcamp_tex = np.clip(
+            (gc_fine + gc_mid) * gc_holes, 0.55, 1.10
+        ).astype(np.float32)
 
         # Cytoplasmic gradient: distance from cell center → thicker cytoplasm near center
         # Vectorized: compute distance of each pixel to its cell center
@@ -544,6 +615,12 @@ class CalciumSim(SimBase):
 
         Supports both global period (all fire together) and per-pacemaker
         periods (each has its own config with independent accumulator).
+
+        Real epithelial / astrocyte pacemakers show ~20-30% lognormal
+        period jitter (Junkin 2017, Crane 2024 wing-disc oscillator
+        review): no two consecutive intervals are identical. We add
+        per-fire log-normal jitter (σ=0.20) to the next-fire threshold
+        so the firing pattern looks biological rather than metronomic.
         """
         if not self._pacemaker_positions:
             return
@@ -552,15 +629,26 @@ class CalciumSim(SimBase):
             # Per-pacemaker firing with individual periods
             for i, cfg in enumerate(self._pacemaker_configs):
                 cfg["accum"] += dt
-                while cfg["accum"] >= cfg["period"]:
-                    cfg["accum"] -= cfg["period"]
+                # Set jittered next-fire threshold on first call
+                if "next" not in cfg:
+                    cfg["next"] = cfg["period"] * float(
+                        self._noise_rng.lognormal(0, 0.20))
+                while cfg["accum"] >= cfg["next"]:
+                    cfg["accum"] -= cfg["next"]
                     self._fire_pacemaker_individual(i)
+                    cfg["next"] = cfg["period"] * float(
+                        self._noise_rng.lognormal(0, 0.20))
         else:
-            # Global period: all fire simultaneously
+            # Global period: all fire simultaneously, with per-event jitter.
             self._pacemaker_accum += dt
-            while self._pacemaker_accum >= self._pacemaker_period:
-                self._pacemaker_accum -= self._pacemaker_period
+            if not hasattr(self, "_pacemaker_next") or self._pacemaker_next is None:
+                self._pacemaker_next = self._pacemaker_period * float(
+                    self._noise_rng.lognormal(0, 0.20))
+            while self._pacemaker_accum >= self._pacemaker_next:
+                self._pacemaker_accum -= self._pacemaker_next
                 self._fire_pacemakers()
+                self._pacemaker_next = self._pacemaker_period * float(
+                    self._noise_rng.lognormal(0, 0.20))
 
     def step_autonomous(self, dt: float = 1.0):
         """Advance PDE WITH continuous SLM optogenetic effects.
@@ -673,52 +761,99 @@ class CalciumSim(SimBase):
         img_f = base + blended * 170.0
 
         # Recovery trail: cells that have just fired (high recovery
-        # variable w but low calcium u) are slightly *dimmer* than
-        # baseline because the calcium pump is actively clearing Ca²⁺.
-        # Real intercellular calcium waves show a propagating bright
-        # band followed by a darker recovery zone — without this, the
-        # rendered wake looks uniformly bright. Map per-cell recovery
-        # state via the same PDE-grid lookup the GCaMP kinetics use.
+        # variable w but low calcium u) are *dimmer* than baseline
+        # because the calcium pump is actively clearing Ca²⁺ and the
+        # GCaMP indicator hasn't fully recovered to baseline. Real
+        # intercellular calcium waves show a propagating bright band
+        # followed by a clearly darker recovery zone (Junkin 2017 PNAS,
+        # epithelial wing-disc oscillators) — v1's 12-count subtraction
+        # was nearly invisible against base 40 + signal 170. Bumped to
+        # 28 counts and broadened the "in recovery" detection window
+        # so the wake is visibly dim across multiple cells behind the
+        # wavefront.
         w_vals = self.w[self._cell_pde_y, self._cell_pde_x]
         u_vals_now = self.u[self._cell_pde_y, self._cell_pde_x]
-        # "In recovery" = recovery high AND not currently active
+        # "In recovery" = recovery high AND not currently active.
+        # Lowered the w-threshold (0.2 → 0.05) to catch cells just
+        # starting to recover, and broadened the u-window so cells
+        # transitioning from active back to rest also show dimming.
         recovery_per_cell = np.clip(
-            (w_vals - 0.2) * (0.4 - np.clip(u_vals_now, -2, 2)) * 1.5,
+            (w_vals - 0.05) * (0.6 - np.clip(u_vals_now, -2, 2)) * 1.6,
             0, 1.0,
         )
         recovery_field = recovery_per_cell[self._cell_labels]
-        img_f -= recovery_field * 12.0
+        img_f -= recovery_field * 28.0
 
         # Subcellular gradient: brighter near cell center (thicker cytoplasm)
         img_f *= self._cyto_gradient
+
+        # Cytoplasmic granularity: organelle exclusion (mitochondria,
+        # ER, vesicles) modulates GCaMP brightness on a sub-cellular
+        # scale. Multiplying by the precomputed texture field
+        # introduces ~10-30% local variation visible at 40x/100x —
+        # without this, active cells look like flat painted discs.
+        # Scaled by activity (per_cell) so resting cells aren't
+        # speckly out of nowhere.
+        activity = np.clip(per_cell, 0, 1)
+        # Blend: where activity high, full texture; where low, no texture.
+        tex_modulation = 1.0 + (self._gcamp_tex - 1.0) * activity
+        img_f *= tex_modulation
 
         # Cell boundary dimming: subtle, only visible at high magnification
         if self.current_objectiv >= 40:
             img_f[self._boundary_mask] -= 1.5
 
-        # Nuclear exclusion: GCaMP is cytoplasmic, nuclei appear as dark voids
+        # Nuclear exclusion: GCaMP is cytoplasmic, nuclei appear as dark
+        # voids. Nucleoli (rRNA-rich substructures inside the nucleus)
+        # are even more excluding, so they read as darker spots within
+        # the already-dark nucleus — a recognisable signature at 40x/100x.
         nuc_dim = self._nuc_mask * 0.7
         img_f *= (1.0 - nuc_dim)
+        # Nucleoli: extra dimming on top, so ratio is ~0.85 inside the void.
+        img_f *= (1.0 - self._nucleoli_mask * 0.5)
         np.clip(img_f, 0, 255, out=img_f)
 
-        # Calcium sparks: stochastic subcellular bright spots from ER release
-        # ~2% of cells per frame; small ~2px radius, +60-100 counts above local
-        n_sparks = self._noise_rng.poisson(max(1, int(0.02 * self.n_cells)))
+        # Calcium microdomains / "puffs": stochastic subcellular bright
+        # spots from IP3R or RyR Ca²⁺ release. Real GCaMP imaging
+        # (Shigetomi 2010, Srinivasan 2015 — astrocyte microdomain
+        # papers) shows abundant random puffs across the field even
+        # outside coordinated waves. Previous 2%/frame rate was too
+        # sparse to read as background activity. Two populations:
+        #   - small dim "blips" (~5%/frame, +20-40 counts, ~1 px) for
+        #     subcellular microdomain ER release events
+        #   - larger sparks (~2%/frame, +50-90 counts, ~2 px) for
+        #     full cluster-coupled release
+        s = self.internal_scale
+        r_cell = self.cell_radius
+
+        n_blips = self._noise_rng.poisson(max(2, int(0.06 * self.n_cells)))
+        for _ in range(n_blips):
+            ci = int(self._noise_rng.integers(0, self.n_cells))
+            cx_w, cy_w = self.centers[ci]
+            angle = self._noise_rng.uniform(0, 2 * np.pi)
+            dist = self._noise_rng.uniform(0.2, 0.85) * r_cell
+            sx = int(cx_w * s + np.cos(angle) * dist * s)
+            sy = int(cy_w * s + np.sin(angle) * dist * s)
+            if 0 <= sx < w and 0 <= sy < h:
+                blip_r = max(1, int(0.6 * s))
+                blip_val = float(self._noise_rng.uniform(20, 40))
+                cv2.circle(img_f, (sx, sy), blip_r,
+                           float(img_f[sy, sx] + blip_val), -1)
+
+        n_sparks = self._noise_rng.poisson(max(1, int(0.025 * self.n_cells)))
         if n_sparks > 0:
-            s = self.internal_scale
-            r_cell = self.cell_radius  # scalar, same for all cells
             spark_cells = self._noise_rng.choice(self.n_cells, n_sparks)
             for ci in spark_cells:
                 cx_w, cy_w = self.centers[ci]
-                # Random position within cell cytoplasm (avoid nucleus)
                 angle = self._noise_rng.uniform(0, 2 * np.pi)
                 dist = self._noise_rng.uniform(0.3, 0.8) * r_cell
                 sx = int(cx_w * s + np.cos(angle) * dist * s)
                 sy = int(cy_w * s + np.sin(angle) * dist * s)
                 if 0 <= sx < w and 0 <= sy < h:
                     spark_r = max(1, int(1.5 * s))
-                    spark_val = self._noise_rng.uniform(60, 100)
-                    cv2.circle(img_f, (sx, sy), spark_r, float(img_f[sy, sx] + spark_val), -1)
+                    spark_val = self._noise_rng.uniform(50, 90)
+                    cv2.circle(img_f, (sx, sy), spark_r,
+                               float(img_f[sy, sx] + spark_val), -1)
             np.clip(img_f, 0, 255, out=img_f)
 
         # OOF haze: diffuse glow from out-of-focus planes + medium dye
