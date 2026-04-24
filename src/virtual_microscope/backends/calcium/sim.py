@@ -339,7 +339,39 @@ class CalciumSim(SimBase):
         else:
             self._cell_labels = labels_world
 
-        # Boundary mask (pixels where neighbors differ)
+        # Boundary mask (pixels where neighbors differ).  We then warp the
+        # cell labels with a small per-pixel displacement field so the
+        # Voronoi edges (real epithelial junctions wobble — they're never
+        # mathematically straight) acquire a wavy, biology-like contour.
+        # The warp is precomputed once and re-used for boundary detection,
+        # halo distance transform, and per-cell label lookups in render.
+        warp_rng = np.random.default_rng(self._seed + 9119)
+        # Two octaves of low-frequency noise, scaled to internal_scale.
+        # Amplitudes chosen so junctions wobble ~1.5 internal-px (~0.4
+        # world-px) — visible at 40x/100x without re-tessellating.
+        wobble_amp = 1.5 * s
+        coarse_h = max(1, h_i // (8 * s))
+        coarse_w = max(1, w_i // (8 * s))
+        dx_lo = warp_rng.normal(0, 1.0, (coarse_h, coarse_w)).astype(np.float32)
+        dy_lo = warp_rng.normal(0, 1.0, (coarse_h, coarse_w)).astype(np.float32)
+        dx_field = cv2.resize(dx_lo, (w_i, h_i), interpolation=cv2.INTER_CUBIC) * wobble_amp
+        dy_field = cv2.resize(dy_lo, (w_i, h_i), interpolation=cv2.INTER_CUBIC) * wobble_amp
+        # Add a higher-frequency micro-jitter so wobble has texture
+        fine_h = max(1, h_i // (3 * s))
+        fine_w = max(1, w_i // (3 * s))
+        dx_hi = warp_rng.normal(0, 0.4, (fine_h, fine_w)).astype(np.float32)
+        dy_hi = warp_rng.normal(0, 0.4, (fine_h, fine_w)).astype(np.float32)
+        dx_field += cv2.resize(dx_hi, (w_i, h_i), interpolation=cv2.INTER_CUBIC) * wobble_amp
+        dy_field += cv2.resize(dy_hi, (w_i, h_i), interpolation=cv2.INTER_CUBIC) * wobble_amp
+
+        map_x = (np.arange(w_i, dtype=np.float32)[None, :] + dx_field)
+        map_y = (np.arange(h_i, dtype=np.float32)[:, None] + dy_field)
+        warped_labels = cv2.remap(
+            self._cell_labels.astype(np.float32), map_x, map_y,
+            interpolation=cv2.INTER_NEAREST, borderMode=cv2.BORDER_REPLICATE,
+        ).astype(np.int32)
+        self._cell_labels = warped_labels
+
         shifted_r = np.roll(self._cell_labels, 1, axis=1)
         shifted_d = np.roll(self._cell_labels, 1, axis=0)
         self._boundary_mask = (
@@ -384,8 +416,14 @@ class CalciumSim(SimBase):
         # Approximate max distance per cell using cell spacing
         avg_spacing = self.width * s / np.sqrt(self.n_cells)
         norm_dist = np.clip(dist_map / (avg_spacing * 0.6), 0, 1)
-        # Invert: 1.0 near center, 0.7 at boundary (thicker cytoplasm = more signal)
-        self._cyto_gradient = (1.0 - 0.3 * norm_dist).astype(np.float32)
+        # Invert with a sharper falloff: 1.0 near center, ~0.45 at the
+        # cell boundary.  Real cytoplasmic GCaMP signal is concentrated
+        # in the perinuclear region (thick cytoplasm) and falls steeply
+        # toward thin epithelial margins — the previous 0.7 floor was
+        # too uniform and made every active cell look like a flat disc.
+        # Use a quadratic falloff so the perinuclear "hot core" is
+        # visible without the cell turning into a single bright dot.
+        self._cyto_gradient = (1.0 - 0.55 * norm_dist ** 1.4).astype(np.float32)
 
     def _advance_gcamp(self, dt: float):
         """Advance GCaMP indicator kinetics by dt seconds.
@@ -604,6 +642,23 @@ class CalciumSim(SimBase):
         base = 40.0
         img_f = base + blended * 170.0
 
+        # Recovery trail: cells that have just fired (high recovery
+        # variable w but low calcium u) are slightly *dimmer* than
+        # baseline because the calcium pump is actively clearing Ca²⁺.
+        # Real intercellular calcium waves show a propagating bright
+        # band followed by a darker recovery zone — without this, the
+        # rendered wake looks uniformly bright. Map per-cell recovery
+        # state via the same PDE-grid lookup the GCaMP kinetics use.
+        w_vals = self.w[self._cell_pde_y, self._cell_pde_x]
+        u_vals_now = self.u[self._cell_pde_y, self._cell_pde_x]
+        # "In recovery" = recovery high AND not currently active
+        recovery_per_cell = np.clip(
+            (w_vals - 0.2) * (0.4 - np.clip(u_vals_now, -2, 2)) * 1.5,
+            0, 1.0,
+        )
+        recovery_field = recovery_per_cell[self._cell_labels]
+        img_f -= recovery_field * 12.0
+
         # Subcellular gradient: brighter near cell center (thicker cytoplasm)
         img_f *= self._cyto_gradient
 
@@ -647,13 +702,53 @@ class CalciumSim(SimBase):
         return np.stack([gcamp_img, gcamp_img, gcamp_img], axis=2)
 
     def _render_mem_full(self) -> np.ndarray:
-        """Membrane channel: cell boundaries (E-cadherin / connexin-43)."""
+        """Membrane channel: cell boundaries (E-cadherin / connexin-43).
+
+        Real junctional E-cadherin staining is bright (mScarlet3 has high
+        QY) and shows a thickened, slightly punctate "zonula adherens"
+        line with diffuse cytoplasmic background fluorescence from
+        biosynthetic pools.  The previous render used a 1-px-thick line
+        on a near-black field which read as wireframe at 10x.
+        """
         h, w = self._ih, self._iw
+        s = self.internal_scale
 
-        # Faint cytoplasm + bright boundaries
-        membrane = np.full((h, w), 10, dtype=np.uint8)
-        membrane[self._boundary_mask] = 155
+        # Cytoplasmic background: weak diffuse fluorescence + per-cell
+        # variation tracking the same dye-loading map used by GCaMP, so
+        # bright/dim cells are consistent across channels.
+        cyto = 22.0 + 8.0 * self._dye_loading[self._cell_labels]
+        membrane = cyto.astype(np.float32)
 
+        # Junctional band: thicken the boundary mask by one internal
+        # pixel so the line is visible at 10x; intensify by per-cell
+        # mean dye loading (junction stability tracks cell health).
+        boundary_u8 = self._boundary_mask.astype(np.uint8)
+        if s >= 2:
+            boundary_thick = cv2.dilate(
+                boundary_u8, np.ones((2, 2), dtype=np.uint8), iterations=1,
+            ).astype(bool)
+        else:
+            boundary_thick = self._boundary_mask
+        # Per-pixel intensity from the cell on each side (use this side's
+        # label) — junctions inherit the cell's expression level.
+        junction_amp = 170.0 + 50.0 * self._dye_loading[self._cell_labels]
+        membrane[boundary_thick] = junction_amp[boundary_thick]
+
+        # Punctate density variation along the junction (real ZA shows
+        # bead-on-string E-cadherin clusters): multiply the boundary by
+        # a tile of low-frequency noise so brightness modulates along
+        # the contour without breaking it.
+        punct_rng = np.random.default_rng(self._seed + 4242)
+        punct_lo = punct_rng.uniform(0.7, 1.15, (h // (2 * s) + 1, w // (2 * s) + 1)).astype(np.float32)
+        punct = cv2.resize(punct_lo, (w, h), interpolation=cv2.INTER_LINEAR)
+        membrane[boundary_thick] *= punct[boundary_thick]
+
+        # OOF haze so the background isn't dead-flat
+        haze_sigma = max(8.0 * s, 4.0)
+        haze = cv2.GaussianBlur(membrane, (0, 0), haze_sigma)
+        membrane = membrane * 0.85 + haze * 0.15
+
+        membrane = np.clip(membrane, 0, 255).astype(np.uint8)
         return np.stack([membrane, membrane, membrane], axis=2)
 
     # ── Template hooks ──
