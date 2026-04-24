@@ -399,9 +399,39 @@ class CalciumSim(SimBase):
         halo_falloff[self._boundary_mask] = 0  # boundary is dark, not halo
         self._halo_gradient = (halo_falloff ** 1.2 * 45.0).astype(np.float32)
 
-        # Subcellular texture (organelle granularity)
+        # Subcellular texture: real phase-contrast cells are not flat
+        # grey discs — they're filled with mitochondria (dark dots, ~1µm),
+        # vesicles, ER tubules, and refractile granules.  We compose a
+        # multi-frequency texture from three random fields:
+        #   1. fine pixel noise (σ=2.0, shot-like)
+        #   2. medium-frequency organelle "blobs" (σ=4.0, ~3-px FWHM)
+        #   3. punctate dark spots (mitochondria — dropout pattern)
+        # The whole texture is masked by the cyto_gradient later so it
+        # only fills cell interiors, not the boundary halos.
         tex_rng = np.random.default_rng(self._seed + 555)
-        self._bf_texture = tex_rng.normal(0, 2.0, (h_i, w_i)).astype(np.float32)
+        fine = tex_rng.normal(0, 2.0, (h_i, w_i)).astype(np.float32)
+        mid_lo = tex_rng.normal(0, 1.0, (h_i // 4, w_i // 4)).astype(np.float32)
+        mid = cv2.resize(mid_lo, (w_i, h_i), interpolation=cv2.INTER_CUBIC)
+        mid = cv2.GaussianBlur(mid, (0, 0), 1.5) * 6.0
+        # Punctate organelles: sparse dark spots ~2-3 px (mitochondria,
+        # lysosomes appearing as refractile bodies in phase contrast).
+        punct = np.zeros((h_i, w_i), dtype=np.float32)
+        n_organelles = max(20, int(self.n_cells * 8))  # ~8 per cell
+        ox = tex_rng.integers(2, w_i - 2, n_organelles)
+        oy = tex_rng.integers(2, h_i - 2, n_organelles)
+        for x, y in zip(ox, oy):
+            r = tex_rng.integers(1, max(2, s))
+            v = tex_rng.uniform(-12.0, -5.0)
+            cv2.circle(punct, (int(x), int(y)), int(r), float(v), -1)
+        # Bright refractile granules (vesicles): a few +
+        n_bright = max(5, int(self.n_cells * 1.5))
+        bx = tex_rng.integers(2, w_i - 2, n_bright)
+        by = tex_rng.integers(2, h_i - 2, n_bright)
+        for x, y in zip(bx, by):
+            r = max(1, s // 2)
+            v = tex_rng.uniform(6.0, 12.0)
+            cv2.circle(punct, (int(x), int(y)), int(r), float(v), -1)
+        self._bf_texture = (fine + mid + punct).astype(np.float32)
 
         # Cytoplasmic gradient: distance from cell center → thicker cytoplasm near center
         # Vectorized: compute distance of each pixel to its cell center
