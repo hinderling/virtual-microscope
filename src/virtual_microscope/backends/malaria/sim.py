@@ -214,7 +214,10 @@ class MalariaSmearSim(SimBase):
         # ── RBCs ──
         self._rbc_x = rng.uniform(margin, self.width - margin, self.n_rbc)
         self._rbc_y = rng.uniform(margin, self.height - margin, self.n_rbc)
-        self._rbc_radius = rng.normal(3.5, 0.3, self.n_rbc).clip(2.5, 4.5)
+        # Real RBCs have anisocytosis — CV of diameter ~12-14 % in normal
+        # blood (RDW), wider in malaria/iron-deficiency. Previous σ=0.3
+        # gave CV ~8 % which made every RBC look identical at 100x.
+        self._rbc_radius = rng.normal(3.5, 0.45, self.n_rbc).clip(2.3, 4.8)
 
         # ── Infection assignment ──
         n_infected = int(round(self.parasitemia * self.n_rbc))
@@ -500,10 +503,14 @@ class MalariaSmearSim(SimBase):
                             cv2.circle(img, (cx + dx, cy + dy),
                                        max(1, lt - 1), hemozoin, -1)
 
-            # Maurer's clefts — diagnostic P. falciparum feature
-            # Small dark stipples in infected RBC cytoplasm (not rings, older stages)
-            has_mature = any(p["stage"] in ("trophozoite", "schizont") for p in self._parasites[i])
-            if has_mature or rng.random() < 0.3:
+            # Maurer's clefts — diagnostic P. falciparum feature.
+            # Real Pf clefts only appear from the trophozoite stage onward
+            # (~16h post-invasion); ring-stage RBCs do NOT show them. The
+            # earlier `or rng.random() < 0.3` overlaid clefts on pure-ring
+            # smears, which is wrong (CDC DPDx Pfalciparum benchaid).
+            has_mature = any(p["stage"] in ("trophozoite", "schizont")
+                             for p in self._parasites[i])
+            if has_mature:
                 n_clefts = int(rng.integers(2, 6))
                 cleft_color = (80, 65, 130)  # dark blue-purple stipples
                 for _ in range(n_clefts):
@@ -559,14 +566,28 @@ class MalariaSmearSim(SimBase):
             inner_r = max(1, ring_r - ring_thick - 1)
             if inner_r > 1:
                 cv2.circle(img, (px, py), inner_r, ring_interior, -1)
-            # Chromatin dots — vivid red-magenta, on ring perimeter
-            # These are the MOST prominent feature of the ring
+            # Chromatin dots — small compact deep-purple punctae on ring
+            # perimeter. CDC DPDx + ASH Image Bank: real chromatin is a
+            # tiny condensed dot, ~1 µm (≈ ring_r * 0.20 in this geometry),
+            # NEVER half the ring radius (the previous 0.50× made dots
+            # nearly fill the ring like a cartoon eye).
             for d in range(parasite["n_dots"]):
                 dot_angle = angle + d * np.pi * 0.7
                 dx = int(ring_r * np.cos(dot_angle))
                 dy = int(ring_r * np.sin(dot_angle))
-                dot_r = max(lt, int(ring_r * 0.50))  # large relative to ring
-                cv2.circle(img, (px + dx, py + dy), dot_r, color_chrom, -1)
+                # Compact dot: ~20% of ring radius, with a darker rim and
+                # a slightly lighter centre (Romanowsky chromatin shows
+                # slight internal substructure at high mag).
+                dot_r = max(lt, int(ring_r * 0.22))
+                # Outer dark-purple body
+                cv2.circle(img, (px + dx, py + dy), dot_r,
+                           color_chrom, -1, cv2.LINE_AA)
+                # Inner highlight (1 px lighter centre — prevents flat disc)
+                inner = max(1, dot_r - lt)
+                hi = tuple(min(255, c + 25) for c in color_chrom)
+                if inner < dot_r:
+                    cv2.circle(img, (px + dx, py + dy), inner, hi, -1,
+                               cv2.LINE_AA)
 
         elif stage == "trophozoite":
             ax1 = max(2 * s, int(size * 1.3))
@@ -586,19 +607,65 @@ class MalariaSmearSim(SimBase):
             sch_r = max(3 * s, size)
             cv2.circle(img, (px, py), sch_r, color_cyto, -1, cv2.LINE_AA)
             n_mero = parasite["n_dots"]
-            mero_r = max(lt, int(sch_r * 0.18))
-            # Irregularly packed merozoite cluster (not evenly-spaced rosette)
+            base_mero_r = max(lt, int(sch_r * 0.16))
             rng = self._render_rng
-            for m in range(n_mero):
-                # Pack merozoites in a roughly circular cluster with jitter
-                ma = 2 * np.pi * m / n_mero + float(rng.uniform(-0.3, 0.3))
-                mr = float(rng.uniform(0.25, 0.65)) * sch_r  # variable radius
-                mx = int(px + mr * np.cos(ma))
-                my = int(py + mr * np.sin(ma))
-                cv2.circle(img, (mx, my), mero_r, color_chrom, -1)
-            # Central hemozoin pigment mass — dense clump
-            cv2.circle(img, (px, py), max(lt, int(sch_r * 0.22)),
-                       self._hemozoin_color, -1)
+            # Real Pf schizont merozoites are NOT a perfect rosette — they
+            # form an irregular grape-like cluster of unevenly-sized nuclei
+            # crammed inside the cell with a coarse hemozoin clump nearby
+            # (CDC DPDx Pfalciparum benchaid; ASH Image Bank schizonts).
+            # Sample positions in 2-D with rejection rather than evenly
+            # around a circle. Vary merozoite size ±40 % and tint each one
+            # slightly so they don't look stamped.
+            placed = []
+            attempts = 0
+            while len(placed) < n_mero and attempts < n_mero * 8:
+                attempts += 1
+                # Polar with a heavy radius bias toward edge but not exact
+                rho = float(rng.uniform(0.0, 0.85)) ** 0.5 * sch_r
+                phi = float(rng.uniform(0, 2 * np.pi))
+                mx = int(px + rho * np.cos(phi))
+                my = int(py + rho * np.sin(phi))
+                # Soft repulsion — reject if too close to already placed
+                too_close = False
+                for (qx, qy, _qr) in placed:
+                    if (qx - mx) ** 2 + (qy - my) ** 2 < (base_mero_r * 1.4) ** 2:
+                        too_close = True
+                        break
+                if too_close:
+                    continue
+                this_r = max(lt, int(base_mero_r * float(rng.uniform(0.7, 1.4))))
+                # Tint variation: Romanowsky chromatin has slight per-nucleus
+                # color spread (some warmer, some cooler purple)
+                shade = float(rng.uniform(-15, 15))
+                this_color = tuple(int(np.clip(c + shade * (1 if k != 1 else -0.5), 0, 255))
+                                   for k, c in enumerate(color_chrom))
+                placed.append((mx, my, this_r))
+                cv2.circle(img, (mx, my), this_r, this_color, -1, cv2.LINE_AA)
+                # 1-px lighter inner spot to break the flat disc
+                if this_r > lt:
+                    inner_r = max(1, this_r - lt)
+                    hi = tuple(min(255, c + 25) for c in this_color)
+                    cv2.circle(img, (mx, my), inner_r, hi, -1, cv2.LINE_AA)
+            # Hemozoin pigment — irregular off-centre clump rather than a
+            # perfect concentric circle. Compose 3-5 overlapping blobs.
+            n_pig_blobs = int(rng.integers(3, 6))
+            pig_centre_off = sch_r * 0.20
+            base_offset_a = float(rng.uniform(0, 2 * np.pi))
+            cx_pig = int(px + pig_centre_off * np.cos(base_offset_a))
+            cy_pig = int(py + pig_centre_off * np.sin(base_offset_a))
+            for k in range(n_pig_blobs):
+                pa = base_offset_a + float(rng.uniform(-1.0, 1.0))
+                pr = float(rng.uniform(0.0, sch_r * 0.25))
+                bx = int(cx_pig + pr * np.cos(pa))
+                by = int(cy_pig + pr * np.sin(pa))
+                blob_r = max(lt, int(sch_r * float(rng.uniform(0.10, 0.18))))
+                # Slight golden-brown variation
+                hem_var = (
+                    int(np.clip(self._hemozoin_color[0] + rng.uniform(-15, 15), 0, 255)),
+                    int(np.clip(self._hemozoin_color[1] + rng.uniform(-10, 20), 0, 255)),
+                    int(np.clip(self._hemozoin_color[2] + rng.uniform(-10, 25), 0, 255)),
+                )
+                cv2.circle(img, (bx, by), blob_r, hem_var, -1, cv2.LINE_AA)
 
         elif stage == "gametocyte":
             gam_len = max(4 * s, int(rbc_r * 1.1))
@@ -648,10 +715,39 @@ class MalariaSmearSim(SimBase):
                 cv2.circle(img, (int(rx_p), int(ry_p)), max(1, lt),
                            self._hemozoin_color, -1)
 
-            chr_len = max(lt, gam_len // 3)
-            chr_w = max(lt, gam_w // 3)
-            cv2.ellipse(img, (px, py), (chr_len, chr_w),
-                        np.degrees(angle), 0, 360, chrom_color, -1)
+            # Chromatin: macro- vs micro-gametocyte have very different
+            # nuclear morphology (Sinden 2010; Olivieri 2015):
+            #   macro (♀): SMALL compact nucleus with a nucleolus,
+            #              concentrated central pigment, deep blue cyto.
+            #   micro (♂): larger, diffuse RETICULAR chromatin spread
+            #              along the rod, paler pink stain.
+            # The previous render drew a single huge ellipse spanning a
+            # third of the cell — that's neither macro nor micro and made
+            # gametocytes look like cartoon mouths.
+            rng_gam = self._render_rng
+            if gam_sex == "macro":
+                # Compact dot, ~12 % of crescent length
+                chr_r = max(lt, int(gam_len * 0.12))
+                # Slight off-centre toward middle of arc
+                cv2.circle(img, (px, py), chr_r, chrom_color,
+                           -1, cv2.LINE_AA)
+                # 1-px lighter centre highlight (Romanowsky substructure)
+                if chr_r > lt:
+                    hi = tuple(min(255, c + 25) for c in chrom_color)
+                    cv2.circle(img, (px, py), max(1, chr_r - lt),
+                               hi, -1, cv2.LINE_AA)
+            else:
+                # Microgametocyte: scatter 4–6 small chromatin specks
+                # along the long axis (reticular pattern)
+                n_specks = int(rng_gam.integers(4, 7))
+                for _ in range(n_specks):
+                    t_rel = float(rng_gam.uniform(-0.45, 0.45)) * gam_len
+                    n_off = float(rng_gam.uniform(-0.10, 0.10)) * gam_w
+                    sx_ = int(px + t_rel * cos_a - n_off * sin_a)
+                    sy_ = int(py + t_rel * sin_a + n_off * cos_a)
+                    speck_r = max(1, int(gam_len * float(rng_gam.uniform(0.03, 0.07))))
+                    cv2.circle(img, (sx_, sy_), speck_r, chrom_color,
+                               -1, cv2.LINE_AA)
 
     def _render_wbc_bf(self, img, idx):
         """Render a WBC on RGB brightfield at internal resolution."""
