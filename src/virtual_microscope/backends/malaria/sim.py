@@ -343,9 +343,7 @@ class MalariaSmearSim(SimBase):
                 dist = np.sqrt(dx * dx + dy * dy)
                 if dist <= scaled_r:
                     t = dist / scaled_r
-                    # Sharper biconcave: stronger central pallor (donut/bull's-eye)
-                    # Real Giemsa RBCs show pallor occupying ~30-40% of diameter
-                    ring_factor = np.sin(np.pi * t) ** 0.55
+                    ring_factor = np.sin(np.pi * t) ** 0.7
                     # Blend body → pallor based on ring profile
                     color = self._rbc_pallor * (1 - ring_factor) + self._rbc_body * ring_factor
                     if t > 0.82:
@@ -361,35 +359,11 @@ class MalariaSmearSim(SimBase):
         img = np.zeros((ih, iw, 3), dtype=np.float32)
         img[:] = self._bg_color
 
-        # Background texture — real Giemsa thin smears are NOT clean grey:
-        # subtle low-freq stain gradient + per-pixel noise + occasional
-        # darker stain-precipitate stipples (water artifacts, residue).
-        bg_noise = self._noise_rng.normal(0, 2.5, (self.height, self.width)).astype(np.float32)
-        # Low-frequency stain wash (large-scale brightness variation)
-        coarse = self._noise_rng.normal(0, 6.0, (self.height // 16, self.width // 16)).astype(np.float32)
-        coarse = cv2.GaussianBlur(coarse, (0, 0), 1.2)
-        coarse = cv2.resize(coarse, (self.width, self.height), interpolation=cv2.INTER_CUBIC)
-        bg_field = bg_noise + coarse
+        # Subtle background texture (per-channel noise)
+        bg_noise = self._noise_rng.normal(0, 1.5, (self.height, self.width)).astype(np.float32)
         if s > 1:
-            bg_field = cv2.resize(bg_field, (iw, ih), interpolation=cv2.INTER_LINEAR)
-        # Apply slight RGB-channel tint variation (Giemsa background has
-        # very faint pink-violet cast, not neutral grey)
-        img[..., 0] += bg_field * 1.0       # B
-        img[..., 1] += bg_field * 0.95      # G
-        img[..., 2] += bg_field * 0.90      # R (slight warm cast)
-
-        # Stain-precipitate stipples — small dark dots scattered across
-        # the slide (Giemsa staining commonly leaves these residues).
-        # ~1 stipple per 2000 world-px area.
-        n_stipples = (self.width * self.height) // 2000
-        stipple_color_dark = (90, 60, 110)    # dark blue-purple
-        stipple_color_med = (140, 110, 150)   # medium violet
-        for _ in range(n_stipples):
-            sx_ = int(self._noise_rng.integers(0, iw))
-            sy_ = int(self._noise_rng.integers(0, ih))
-            sr = int(self._noise_rng.integers(1, max(2, s)))
-            color = stipple_color_dark if self._noise_rng.random() < 0.4 else stipple_color_med
-            cv2.circle(img, (sx_, sy_), sr, color, -1, cv2.LINE_AA)
+            bg_noise = cv2.resize(bg_noise, (iw, ih), interpolation=cv2.INTER_LINEAR)
+        img += bg_noise[:, :, None]
 
         # ── RBC stamps (uninfected appearance for all) ──
         stamp_cache = {}
@@ -751,28 +725,10 @@ class MalariaSmearSim(SimBase):
         else:
             return self._bf_full
 
-    def _apply_exposure(self, viewport, exposure, intensity):
-        """Giemsa-stained slide — no exposure scaling on BF (fixed dye colour).
-
-        Fluorescence training-aid channels still scale with exposure.
-        """
-        if self.mode == 0:
-            return viewport
-        return super()._apply_exposure(viewport, exposure, intensity)
-
     def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
-        """Return RGB for Giemsa stain (BF mode) — matches blood_smear.
-
-        Giemsa colour (pink RBCs, blue parasite cytoplasm, magenta chromatin)
-        is the diagnostic feature; collapsing to grayscale destroys it.
-        Fluorescence training-aid channels (mode 1, 2) are 2D and stay grey.
-        """
-        if viewport.ndim == 2:
-            # Grayscale input (fluorescence training-aid channels)
-            if self.mode == 0:
-                # Should not happen for Giemsa, but guard: stack to RGB
-                return np.stack([viewport, viewport, viewport], axis=-1)
-            return viewport
+        """Convert viewport to grayscale; handle both 2D and 3D inputs."""
+        if viewport.ndim == 3:
+            return cv2.cvtColor(viewport, cv2.COLOR_BGR2GRAY)
         return viewport
 
     def _age_to_stage(self, age):

@@ -39,14 +39,20 @@ PX_PER_MM = 512 / 3.0
 GRID_ORIGIN = int(PX_PER_MM)  # 1mm from edge = start of center 1mm square
 GRID_SIZE = int(PX_PER_MM)    # 1mm = ~171 pixels
 
-# Line colors
-LINE_THICK = 50      # Heavy border lines
+# Line colors / intensities (grayscale; broadcast to BGR at render time)
+LINE_THICK = 50      # Heavy border lines (etched, dark)
 LINE_MEDIUM = 80     # Medium subdivision lines
 LINE_FINE = 110      # Fine subdivision lines
-CHAMBER_BG = 185     # Glass background (slightly grayish)
-CELL_LIVE = 220      # Live cell (bright, refractile)
-CELL_DEAD_BF = 130   # Dead cell in BF (darker, trypan blue absorbed)
-CELL_DEAD_TB = 200   # Dead cell in trypan blue channel (bright)
+CHAMBER_BG = 215     # Bright illuminated background (Köhler-lit chamber)
+CELL_LIVE = 235      # Live cell (bright, refractile)
+CELL_DEAD_BF = 130   # Dead cell in plain BF (darker grey, no dye)
+
+# Trypan-blue dye colors (BGR — OpenCV convention).  Real trypan-blue under
+# brightfield: live cells are clear/bright; dead cells appear as dark
+# navy-blue filled disks (typical hex ~#1f2a78 → BGR ~ (120, 42, 31)).
+TB_DEAD_BODY = np.array([135, 55, 30], dtype=np.float32)   # mid-blue body
+TB_DEAD_CORE = np.array([105, 35, 18], dtype=np.float32)   # darker core (chromatin)
+TB_DEAD_RIM  = np.array([85, 25, 12], dtype=np.float32)    # darkest rim
 
 
 class HemocytometerSim:
@@ -99,6 +105,10 @@ class HemocytometerSim:
         self.objective_state = 0
         self.state_devices = {}
         self.mode = 0
+        # RGB mode — both channels return (H, W, 3) BGR.  Trypan-blue is a
+        # brightfield method (dye-stained cells appear navy on a bright
+        # background), so colour is essential to read it correctly.
+        self.rgb_mode = True
 
         # Grid geometry: 3×3 grid of 1mm squares
         # The 4 corner 1mm squares are the standard counting areas
@@ -138,12 +148,25 @@ class HemocytometerSim:
         def _place_cell(x, y, radius, is_clumped=False):
             nonlocal placed
             is_live = self.rng.random() < self.viability
+            # Ellipse axes: cells in suspension are mostly round but show
+            # 5-15% aspect-ratio scatter (and dead cells often more so as
+            # the membrane crenates).  Scale axes around `radius`.
+            ecc = self.rng.uniform(0.85, 1.0) if is_live else self.rng.uniform(0.75, 1.0)
+            if self.rng.random() < 0.5:
+                ax_a, ax_b = radius, radius * ecc
+            else:
+                ax_a, ax_b = radius * ecc, radius
             self._cells.append({
                 "x": float(x), "y": float(y),
                 "radius": float(radius),
+                "axes": (float(ax_a), float(ax_b)),
+                "angle": float(self.rng.uniform(0, 180)),
                 "is_live": is_live,
                 "idx": placed,
                 "brightness": self.rng.uniform(0.85, 1.0),
+                # Per-cell dye uptake (dead cells): real cultures show a
+                # spread from light to deep blue depending on permeability.
+                "dye_intensity": self.rng.uniform(0.7, 1.1),
                 "is_clumped": is_clumped,
             })
             placed += 1
@@ -205,31 +228,34 @@ class HemocytometerSim:
         self._bf_image = self._render_bf()
         self._tb_image = self._render_trypan_blue()
 
-    def _render_bf(self):
-        """Render brightfield view with grid and cells.
+    def _make_background(self, seed_offset, base=CHAMBER_BG, vignette_strength=0.18):
+        """Build a 3-channel BGR background with illumination falloff,
+        scratches, dust, and a few debris specks (lint, bubbles).
 
-        Rendering layers:
-          1. Glass background with texture (scratches, dust specks, subtle gradient)
-          2. Grid lines (heavy, medium, fine)
-          3. Cells with phase-contrast appearance:
-             - Live: bright interior, dark rim, outer bright halo, faint nucleus
-             - Dead: darker fill with granular texture (trypan blue absorbed)
-          4. Sensor noise
+        Real Köhler-illuminated chambers show a noticeable Gaussian
+        intensity falloff toward the corners (~15-25% drop) plus visible
+        scratches and dust on the cover-glass.
         """
-        img = np.full((self.height, self.width), CHAMBER_BG, dtype=np.float32)
+        rng_tex = np.random.RandomState(self.seed + seed_offset)
+        gray = np.full((self.height, self.width), float(base), dtype=np.float32)
 
-        # Glass texture: subtle Perlin-like gradient + micro-scratches
-        rng_tex = np.random.RandomState(self.seed + 4000)
-        # Low-frequency gradient (uneven illumination)
+        # Köhler-style Gaussian vignette: bright centre, darker corners.
         Y, X = np.ogrid[:self.height, :self.width]
-        ox, oy = rng_tex.uniform(-0.2, 0.2, 2)
-        grad = 3.0 * np.sin(np.pi * (X / self.width + ox)) * \
-               np.cos(np.pi * (Y / self.height + oy))
-        img += grad.astype(np.float32)
+        cx = self.width / 2 + rng_tex.uniform(-30, 30)
+        cy = self.height / 2 + rng_tex.uniform(-30, 30)
+        r2 = (X - cx) ** 2 + (Y - cy) ** 2
+        sigma = max(self.width, self.height) * 0.55
+        falloff = np.exp(-r2 / (2 * sigma ** 2)).astype(np.float32)
+        gray = gray * (1.0 - vignette_strength) + gray * vignette_strength * falloff
 
-        # Micro-scratches: thin faint lines on the glass
+        # Low-frequency intensity ripple (fluid meniscus, dust shadows).
+        ox, oy = rng_tex.uniform(-0.2, 0.2, 2)
+        ripple = 4.0 * np.sin(np.pi * (X / self.width + ox)) * \
+                 np.cos(np.pi * (Y / self.height + oy))
+        gray = gray + ripple.astype(np.float32)
+
+        # Micro-scratches: faint dark lines.
         n_scratches = rng_tex.randint(3, 8)
-        scratch_layer = np.zeros((self.height, self.width), dtype=np.float32)
         for _ in range(n_scratches):
             sx = rng_tex.randint(0, self.width)
             sy = rng_tex.randint(0, self.height)
@@ -239,130 +265,253 @@ class HemocytometerSim:
             ey = int(sy + length * np.sin(angle))
             mask = np.zeros((self.height, self.width), dtype=np.uint8)
             cv2.line(mask, (sx, sy), (ex, ey), 255, 1)
-            scratch_layer -= mask.astype(np.float32) / 255.0 * rng_tex.uniform(1, 3)
-        img += scratch_layer
+            gray -= mask.astype(np.float32) / 255.0 * rng_tex.uniform(2, 5)
 
-        # Dust specks: tiny dark dots
-        n_dust = rng_tex.randint(5, 15)
-        dust_img = np.zeros((self.height, self.width), dtype=np.uint8)
+        # Dust specks (tiny dark dots).
+        n_dust = rng_tex.randint(8, 18)
         for _ in range(n_dust):
-            dx, dy = rng_tex.randint(0, self.width), rng_tex.randint(0, self.height)
+            dx = rng_tex.randint(0, self.width)
+            dy = rng_tex.randint(0, self.height)
             dr = rng_tex.randint(1, 3)
-            cv2.circle(dust_img, (dx, dy), dr, 255, -1)
-        img -= dust_img.astype(np.float32) * rng_tex.uniform(3, 8)
+            mask = np.zeros((self.height, self.width), dtype=np.uint8)
+            cv2.circle(mask, (dx, dy), dr, 255, -1)
+            gray -= mask.astype(np.float32) / 255.0 * rng_tex.uniform(4, 12)
 
-        # Clip and draw grid
-        img = np.clip(img, 0, 255).astype(np.uint8)
-        self._draw_grid(img)
+        # Larger debris: lint fibres, occasional bubble (thin ring).
+        n_debris = rng_tex.randint(1, 4)
+        for _ in range(n_debris):
+            dx = rng_tex.randint(20, self.width - 20)
+            dy = rng_tex.randint(20, self.height - 20)
+            kind = rng_tex.random()
+            if kind < 0.5:
+                # Lint fibre — short curved dark line
+                length = rng_tex.randint(8, 25)
+                angle = rng_tex.uniform(0, 2 * np.pi)
+                ex = int(dx + length * np.cos(angle))
+                ey = int(dy + length * np.sin(angle))
+                mask = np.zeros((self.height, self.width), dtype=np.uint8)
+                cv2.line(mask, (dx, dy), (ex, ey), 255, 1)
+                gray -= mask.astype(np.float32) / 255.0 * rng_tex.uniform(8, 18)
+            else:
+                # Bubble — thin ring (refractive index difference)
+                br = rng_tex.randint(4, 12)
+                mask = np.zeros((self.height, self.width), dtype=np.uint8)
+                cv2.circle(mask, (dx, dy), br, 255, 1)
+                gray -= mask.astype(np.float32) / 255.0 * rng_tex.uniform(6, 14)
+                # Faint bright centre highlight
+                cv2.circle(gray.astype(np.uint8), (dx, dy), max(1, br // 2),
+                           int(base + 8), -1)
 
-        # Draw cells with phase-contrast detail
+        gray = np.clip(gray, 0, 255)
+        bgr = np.stack([gray, gray, gray], axis=-1).astype(np.uint8)
+        return bgr
+
+    def _render_bf(self):
+        """Render plain brightfield (no dye) — RGB.
+
+        Cells are refractile circles/ellipses with dark rims and faint
+        haloes.  Live and dead cells both appear gray (you can't tell
+        them apart without a viability dye), but dead cells are slightly
+        darker / more granular due to membrane disruption.
+        """
+        bgr = self._make_background(seed_offset=4000)
+        # Draw grid as dark lines on all 3 channels.
+        self._draw_grid_rgb(bgr)
+
         rng_render = np.random.RandomState(self.seed + 5000)
         for c in self._cells:
             x, y = int(round(c["x"])), int(round(c["y"]))
+            ax_a, ax_b = c["axes"]
+            ax_a = max(2, int(round(ax_a)))
+            ax_b = max(2, int(round(ax_b)))
+            angle = c["angle"]
             r = max(2, int(round(c["radius"])))
 
             if c["is_live"]:
-                # Phase contrast live cell:
-                # Outer bright halo (phase ring artifact)
-                cv2.circle(img, (x, y), r + 2,
-                           min(255, int(CELL_LIVE * 1.08)), 1)
-                # Dark trough between halo and cell body
-                cv2.circle(img, (x, y), r + 1,
-                           int(CELL_LIVE * 0.55), 1)
-                # Cell body: bright center with radial gradient
-                body_int = int(CELL_LIVE * c["brightness"])
-                cv2.circle(img, (x, y), r, body_int, -1)
-                # Slightly brighter center (cytoplasm refraction)
+                # Outer bright phase halo (refractile rim).
+                halo_v = min(255, int(CELL_LIVE * 1.05))
+                cv2.ellipse(bgr, (x, y), (ax_a + 2, ax_b + 2), angle, 0, 360,
+                            (halo_v, halo_v, halo_v), 1)
+                # Dark trough between halo and body.
+                trough_v = int(CELL_LIVE * 0.55)
+                cv2.ellipse(bgr, (x, y), (ax_a + 1, ax_b + 1), angle, 0, 360,
+                            (trough_v, trough_v, trough_v), 1)
+                # Bright cell body.
+                body_v = int(CELL_LIVE * c["brightness"])
+                cv2.ellipse(bgr, (x, y), (ax_a, ax_b), angle, 0, 360,
+                            (body_v, body_v, body_v), -1)
+                # Brighter cytoplasm centre (refractive bulge).
                 if r >= 3:
-                    cv2.circle(img, (x, y), max(1, r // 2),
-                               min(255, body_int + 15), -1)
-                # Faint nucleus dot (slightly darker)
+                    centre_v = min(255, body_v + 15)
+                    cv2.ellipse(bgr, (x, y), (max(1, ax_a // 2), max(1, ax_b // 2)),
+                                angle, 0, 360, (centre_v, centre_v, centre_v), -1)
+                # Faint nucleus dot.
                 if r >= 4:
-                    nuc_r = max(1, r // 3)
-                    # Offset nucleus slightly
                     nx = x + rng_render.randint(-1, 2)
                     ny = y + rng_render.randint(-1, 2)
-                    cv2.circle(img, (nx, ny), nuc_r,
-                               max(0, body_int - 25), -1)
-                # Dark rim (membrane)
-                cv2.circle(img, (x, y), r, int(CELL_LIVE * 0.60), 1)
+                    nuc_v = max(0, body_v - 25)
+                    cv2.circle(bgr, (nx, ny), max(1, r // 3),
+                               (nuc_v, nuc_v, nuc_v), -1)
+                # Dark membrane rim.
+                rim_v = int(CELL_LIVE * 0.60)
+                cv2.ellipse(bgr, (x, y), (ax_a, ax_b), angle, 0, 360,
+                            (rim_v, rim_v, rim_v), 1)
             else:
-                # Dead cell: trypan blue absorbed — darker, granular fill
-                base_int = int(CELL_DEAD_BF * c["brightness"])
-                cv2.circle(img, (x, y), r, base_int, -1)
-                # Granular texture inside dead cell
+                # Dead cell — darker, granular, no dye visible in plain BF.
+                base_v = int(CELL_DEAD_BF * c["brightness"])
+                cv2.ellipse(bgr, (x, y), (ax_a, ax_b), angle, 0, 360,
+                            (base_v, base_v, base_v), -1)
                 if r >= 3:
-                    n_granules = rng_render.randint(3, 8)
-                    for _ in range(n_granules):
+                    n_g = rng_render.randint(3, 8)
+                    for _ in range(n_g):
                         gx = x + rng_render.randint(-r + 1, r)
                         gy = y + rng_render.randint(-r + 1, r)
-                        if (gx - x)**2 + (gy - y)**2 < r**2:
-                            gint = base_int + rng_render.randint(-20, 10)
-                            cv2.circle(img, (gx, gy), 1,
-                                       max(0, min(255, gint)), -1)
-                # Dark condensed nucleus
+                        if (gx - x) ** 2 + (gy - y) ** 2 < r ** 2:
+                            gv = max(0, min(255,
+                                            base_v + rng_render.randint(-20, 10)))
+                            cv2.circle(bgr, (gx, gy), 1, (gv, gv, gv), -1)
                 if r >= 4:
-                    cv2.circle(img, (x, y), max(1, r // 3),
-                               max(0, base_int - 35), -1)
-                # Darker rim
-                cv2.circle(img, (x, y), r, int(CELL_DEAD_BF * 0.65), 1)
+                    nv = max(0, base_v - 35)
+                    cv2.circle(bgr, (x, y), max(1, r // 3), (nv, nv, nv), -1)
+                rim_v = int(CELL_DEAD_BF * 0.65)
+                cv2.ellipse(bgr, (x, y), (ax_a, ax_b), angle, 0, 360,
+                            (rim_v, rim_v, rim_v), 1)
 
-        # Sensor noise
-        noise = rng_render.normal(0, 2.5, img.shape)
-        img = np.clip(img.astype(np.float32) + noise, 0, 255).astype(np.uint8)
-
-        return img
+        # Sensor noise.
+        noise = rng_render.normal(0, 2.5, bgr.shape)
+        bgr = np.clip(bgr.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+        return bgr
 
     def _render_trypan_blue(self):
-        """Render trypan blue exclusion channel.
+        """Render brightfield-with-trypan-blue (dye-exclusion) view — RGB.
 
-        Dead cells (trypan blue positive) appear bright with internal structure.
-        Live cells are dim/invisible (dye excluded by intact membrane).
-        Grid is faintly visible.
-        Background has low-level blue-channel fluorescence.
+        This is BRIGHTFIELD, not fluorescence.  The chamber is illuminated
+        through-condenser; dye in the medium gives the background a
+        very faint cool tint.
+
+        Live cells (intact membrane) exclude the dye → appear as clear /
+        bright refractile circles, indistinguishable from plain BF.
+
+        Dead cells (compromised membrane) accumulate dye → appear as
+        DARK NAVY-BLUE filled disks, often with a darker condensed
+        nucleus and a slight halo from the dye-soaked cytoplasm.
+
+        Reference colour: #1f2a78 (deep navy) → BGR ≈ (120, 42, 31).
+        Light staining (recently dead) shows a paler ~#5566aa.
         """
-        # Dark background with subtle gradient
+        # Background: bright, very faint cool tint from dye in medium.
+        bgr = self._make_background(seed_offset=6000, base=CHAMBER_BG)
+        # Push background slightly cyan/blue-tinted (~5 DN B over R).
+        bgr_f = bgr.astype(np.float32)
+        bgr_f[..., 0] = np.clip(bgr_f[..., 0] + 6, 0, 255)   # B
+        bgr_f[..., 2] = np.clip(bgr_f[..., 2] - 3, 0, 255)   # R
+        bgr = bgr_f.astype(np.uint8)
+
+        # Grid lines visible (BF — same etched grid, full contrast).
+        self._draw_grid_rgb(bgr)
+
         rng_tb = np.random.RandomState(self.seed + 6000)
-        Y, X = np.ogrid[:self.height, :self.width]
-        bg_grad = 2.0 * np.sin(np.pi * X / self.width)
-        img = np.full((self.height, self.width), 20, dtype=np.float32)
-        img += bg_grad.astype(np.float32)
-        img = np.clip(img, 0, 255).astype(np.uint8)
-
-        # Faint grid
-        self._draw_grid(img, intensity_scale=0.3)
-
         for c in self._cells:
             x, y = int(round(c["x"])), int(round(c["y"]))
+            ax_a, ax_b = c["axes"]
+            ax_a = max(2, int(round(ax_a)))
+            ax_b = max(2, int(round(ax_b)))
+            angle = c["angle"]
             r = max(2, int(round(c["radius"])))
 
-            if not c["is_live"]:
-                # Dead cell: bright (trypan blue accumulated inside)
-                intensity = int(CELL_DEAD_TB * c["brightness"])
-                # Outer ring slightly dimmer (membrane edge)
-                cv2.circle(img, (x, y), r, int(intensity * 0.85), -1)
-                # Brighter core (concentrated dye in cytoplasm)
-                core_r = max(1, int(r * 0.7))
-                cv2.circle(img, (x, y), core_r,
-                           min(255, int(intensity * 1.05)), -1)
-                # Very bright nucleus (condensed chromatin absorbs more)
+            if c["is_live"]:
+                # Same refractile look as plain BF — dye is excluded.
+                halo_v = min(255, int(CELL_LIVE * 1.05))
+                cv2.ellipse(bgr, (x, y), (ax_a + 2, ax_b + 2), angle, 0, 360,
+                            (halo_v, halo_v, halo_v), 1)
+                trough_v = int(CELL_LIVE * 0.55)
+                cv2.ellipse(bgr, (x, y), (ax_a + 1, ax_b + 1), angle, 0, 360,
+                            (trough_v, trough_v, trough_v), 1)
+                body_v = int(CELL_LIVE * c["brightness"])
+                cv2.ellipse(bgr, (x, y), (ax_a, ax_b), angle, 0, 360,
+                            (body_v, body_v, body_v), -1)
+                if r >= 3:
+                    centre_v = min(255, body_v + 15)
+                    cv2.ellipse(bgr, (x, y), (max(1, ax_a // 2), max(1, ax_b // 2)),
+                                angle, 0, 360, (centre_v, centre_v, centre_v), -1)
                 if r >= 4:
-                    nuc_r = max(1, r // 3)
-                    cv2.circle(img, (x, y), nuc_r,
-                               min(255, int(intensity * 1.15)), -1)
+                    nx = x + rng_tb.randint(-1, 2)
+                    ny = y + rng_tb.randint(-1, 2)
+                    nuc_v = max(0, body_v - 25)
+                    cv2.circle(bgr, (nx, ny), max(1, r // 3),
+                               (nuc_v, nuc_v, nuc_v), -1)
+                rim_v = int(CELL_LIVE * 0.60)
+                cv2.ellipse(bgr, (x, y), (ax_a, ax_b), angle, 0, 360,
+                            (rim_v, rim_v, rim_v), 1)
             else:
-                # Live cell: very faint outline (membrane intact, dye excluded)
-                cv2.circle(img, (x, y), r, 32, -1)
-                cv2.circle(img, (x, y), r, 38, 1)
+                # Dead cell — dye-stained: NAVY BLUE filled disk.
+                # Per-cell dye uptake spread (light → deep blue).
+                k = float(np.clip(c["dye_intensity"], 0.5, 1.2))
+                # Lighter staining = paler blue (mix toward background).
+                if k < 0.85:
+                    body_col = TB_DEAD_BODY * 0.5 + np.array([170, 130, 110]) * 0.5
+                else:
+                    body_col = TB_DEAD_BODY * (0.9 + 0.1 * k)
+                body_col = np.clip(body_col * c["brightness"], 0, 255)
+                # Filled body
+                cv2.ellipse(bgr, (x, y), (ax_a, ax_b), angle, 0, 360,
+                            tuple(int(v) for v in body_col), -1)
+                # Darker rim (membrane edge — dye accumulates at periphery).
+                rim_col = np.clip(body_col * 0.65, 0, 255)
+                cv2.ellipse(bgr, (x, y), (ax_a, ax_b), angle, 0, 360,
+                            tuple(int(v) for v in rim_col), 1)
+                # Darker condensed nucleus (chromatin binds more dye).
+                if r >= 4:
+                    nuc_col = np.clip(TB_DEAD_RIM * c["brightness"], 0, 255)
+                    nx = x + rng_tb.randint(-1, 2)
+                    ny = y + rng_tb.randint(-1, 2)
+                    cv2.circle(bgr, (nx, ny), max(1, r // 3),
+                               tuple(int(v) for v in nuc_col), -1)
+                # Faint granular dye texture inside (apoptotic blebs / debris).
+                if r >= 3:
+                    n_g = rng_tb.randint(2, 6)
+                    for _ in range(n_g):
+                        gx = x + rng_tb.randint(-r + 1, r)
+                        gy = y + rng_tb.randint(-r + 1, r)
+                        if (gx - x) ** 2 + (gy - y) ** 2 < r ** 2:
+                            jit = rng_tb.randint(-15, 10)
+                            gcol = np.clip(body_col + jit, 0, 255)
+                            cv2.circle(bgr, (gx, gy), 1,
+                                       tuple(int(v) for v in gcol), -1)
 
-        # Noise
-        noise = rng_tb.normal(0, 3.0, img.shape)
-        img = np.clip(img.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+        # Sensor noise (uncorrelated across channels).
+        noise = rng_tb.normal(0, 2.5, bgr.shape)
+        bgr = np.clip(bgr.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+        return bgr
 
-        return img
+    def _draw_grid_rgb(self, img):
+        """Draw the Neubauer grid on a BGR image.
+
+        Adds two realism touches over the original:
+          - small per-line intensity jitter (etch-depth variation),
+          - occasional 1-2 px positional jitter on the heaviest borders,
+        so the grid no longer reads as a perfectly mathematical lattice.
+        """
+        rng = np.random.RandomState(self.seed + 7000)
+
+        def _line(img, pt1, pt2, color, thickness):
+            # Intensity jitter — etched grids have non-uniform dark depth.
+            jc = int(np.clip(color + rng.randint(-15, 16), 0, 255))
+            cv2.line(img, pt1, pt2, (jc, jc, jc), thickness)
+        self._draw_grid_lines(img, _line, rng_pos=rng)
 
     def _draw_grid(self, img, intensity_scale=1.0):
-        """Draw the Neubauer counting grid on the image.
+        """Draw the Neubauer grid on a grayscale image (legacy)."""
+        rng = np.random.RandomState(self.seed + 7000)
+
+        def _line(img, pt1, pt2, color, thickness):
+            c = int(np.clip(color * intensity_scale + (1 - intensity_scale) * 20,
+                            0, 255))
+            cv2.line(img, pt1, pt2, c, thickness)
+        self._draw_grid_lines(img, _line, rng_pos=rng)
+
+    def _draw_grid_lines(self, img, _line, rng_pos):
+        """Shared grid-geometry routine.
 
         Grid structure:
           - 3×3 mm ruled area = 3 large squares across
@@ -373,11 +522,6 @@ class HemocytometerSim:
           - Triple-ruled lines on 1mm boundaries (Neubauer feature)
         """
         mm = self._mm_size
-
-        def _line(img, pt1, pt2, color, thickness):
-            c = int(np.clip(color * intensity_scale + (1 - intensity_scale) * 20,
-                            0, 255))
-            cv2.line(img, pt1, pt2, c, thickness)
 
         # ── Heavy border lines: 3×3 mm grid ──
         for i in range(4):
