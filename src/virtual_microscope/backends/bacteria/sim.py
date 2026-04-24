@@ -788,6 +788,27 @@ class BacteriaSim(SimBase):
             # Soften debris edges to merge with PC halo aesthetic
             img = cv2.GaussianBlur(img, (0, 0), 0.7)
 
+            # Out-of-focus "ghost" bacteria from adjacent z-planes — real
+            # PC samples always have OOF cells at varying focal depths,
+            # giving the field depth and avoiding the uniform empty look.
+            # These are diffuse, dim halos with no sharp boundary.
+            oof_rng = np.random.default_rng(202)
+            n_oof = max(4, (self._ih * self._iw) // 80000)
+            for _ in range(n_oof):
+                ox = int(oof_rng.integers(0, self._iw))
+                oy = int(oof_rng.integers(0, self._ih))
+                # OOF rod at random orientation, slightly larger than
+                # in-focus cells (defocus spreads the halo).
+                oof_len = int(oof_rng.integers(3 * s, 5 * s))
+                oof_wid = int(oof_rng.integers(int(1.5 * s), int(2.2 * s)))
+                oof_ang = float(oof_rng.uniform(0, 2 * np.pi))
+                # Lighter than bg (defocused bright halo) - subtle
+                lift = int(oof_rng.integers(8, 16))
+                self._draw_capsule(img, ox, oy, oof_len // 2, oof_wid // 2,
+                                   oof_ang, (bg + lift, bg + lift, bg + lift))
+            # Heavily blur OOF cells so they read as defocused (~3-5px sigma)
+            img = cv2.GaussianBlur(img, (0, 0), 2.5 * s / 4)
+
         # Draw antibiotic disks (lighter agar + white disk)
         for cx, cy, radius, strength in self._antibiotic_disks:
             dcx, dcy = self._s(cx), self._s(cy)
