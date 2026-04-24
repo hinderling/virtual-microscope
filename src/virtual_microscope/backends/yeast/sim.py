@@ -602,6 +602,11 @@ class YeastSim(SimBase):
                     cv2.line(img, n1, n2, edge_val - 5, max(1, s))
 
                 # ── Vacuoles: phase-bright (low RI → bright in PC) ──
+                # Render as a refractile body: bright rim (membrane optics)
+                # with a slightly less bright lumen, plus subtle texture.
+                # Real vacuoles in PC don't show a flat fill + sharp ring;
+                # the rim shades off into the cytoplasm and the lumen has
+                # a faint granular character.
                 if i < len(self._vacuoles):
                     cos_o, sin_o = np.cos(ori), np.sin(ori)
                     for vx, vy, vr in self._vacuoles[i]:
@@ -610,11 +615,21 @@ class YeastSim(SimBase):
                         vac_cx = cx + int(round(wx))
                         vac_cy = cy + int(round(wy))
                         vac_r = max(2, int(round(vr * r)))
-                        vac_bright = 155 + min(10, int(vr * 20))
-                        cv2.circle(img, (vac_cx, vac_cy), vac_r, vac_bright,
+                        # Lumen: phase-bright but not flat (mild center dip
+                        # — vacuoles in PC have a refractile rim signature)
+                        lumen_val = 150 + min(8, int(vr * 18))
+                        cv2.circle(img, (vac_cx, vac_cy), vac_r, lumen_val,
                                    -1, cv2.LINE_AA)
-                        cv2.circle(img, (vac_cx, vac_cy), vac_r, 172, 1,
-                                   cv2.LINE_AA)
+                        # Soft membrane rim: 2-3 concentric shells fading
+                        # from cytoplasm value into the lumen value
+                        for ring_k in range(3):
+                            shell_r = vac_r + ring_k - 1
+                            if shell_r < 1:
+                                continue
+                            shell_val = int(165 - ring_k * 8)
+                            cv2.circle(img, (vac_cx, vac_cy), shell_r,
+                                       shell_val, max(1, s // 2),
+                                       cv2.LINE_AA)
 
                 # ── Lipid droplets: very bright refractile puncta ──
                 if i < len(self._lipid_droplets):
