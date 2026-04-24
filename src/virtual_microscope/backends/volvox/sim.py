@@ -114,7 +114,22 @@ class VolvoxSim(SimBase):
         self.brownian_noise = 0.5          # px per step
 
         # Generate cell positions on sphere (local coordinates)
-        self._somatic_local = _fibonacci_sphere(n_somatic, colony_radius)
+        # Fibonacci lattice gives near-uniform spacing → real Volvox is
+        # pseudo-regular with substantial cell-to-cell jitter. Add tangential
+        # jitter (along the sphere surface) to break the perfect lattice.
+        base_pts = _fibonacci_sphere(n_somatic, colony_radius)
+        # Mean nearest-neighbour distance ≈ 2R / sqrt(N) for Fibonacci lattice
+        nn_spacing = 2.0 * colony_radius / np.sqrt(max(1, n_somatic))
+        jitter_sigma = nn_spacing * 0.18  # ~18% of NN spacing → visible scatter
+        # Add isotropic 3D jitter then re-project to sphere surface
+        jit = self.rng.normal(0, jitter_sigma, base_pts.shape)
+        perturbed = base_pts + jit
+        norms = np.linalg.norm(perturbed, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        # Slight radial heterogeneity (cells aren't all on a perfect sphere
+        # — ECM thickness varies a few percent per cell)
+        radial_var = self.rng.normal(1.0, 0.02, (n_somatic, 1))
+        self._somatic_local = perturbed / norms * colony_radius * radial_var
         # Gonidia: inside the sphere (randomly placed at ~60% radius)
         self._gonidia_local = self.rng.normal(
             0, colony_radius * 0.3, (n_gonidia, 3)
@@ -125,11 +140,27 @@ class VolvoxSim(SimBase):
             if r > colony_radius * 0.6:
                 self._gonidia_local[i] *= colony_radius * 0.5 / r
 
-        # Per-cell properties
-        self.somatic_brightness = self.rng.uniform(0.6, 1.0, n_somatic)
+        # Per-cell properties — chloroplasts vary in size + content,
+        # producing log-normal-ish autofluorescence intensity per cell.
+        # In real V. carteri/aureus, chlorophyll signal is among the
+        # brightest channels; bump per-cell brightness range accordingly.
+        self.somatic_brightness = np.clip(
+            self.rng.lognormal(mean=0.0, sigma=0.35, size=n_somatic), 0.4, 2.0
+        )
         self.gonidia_brightness = self.rng.uniform(0.8, 1.0, n_gonidia)
         self.somatic_radius_px = 2.5  # rendered dot size at 40x
         self.gonidia_radius_px = 6.0  # larger reproductive cells
+
+        # Background floaters / debris colonies — small out-of-focus
+        # specks scattered in the medium so the background isn't a
+        # uniform grey card. Real Volvox cultures always have stray
+        # cells, dust, and small daughter colonies adrift.
+        n_floaters = 18
+        self._floater_xy = self.rng.uniform(
+            5.0, world_size - 5.0, (n_floaters, 2)
+        )
+        self._floater_r = self.rng.uniform(0.8, 2.6, n_floaters)
+        self._floater_dark = self.rng.uniform(0.20, 0.65, n_floaters)
 
         # SLM phototaxis
         self._current_slm_mask = None
@@ -318,11 +349,37 @@ class VolvoxSim(SimBase):
         return internal_xy
 
     def _render_chlorophyll(self, somatic_world, gonidia_world) -> np.ndarray:
-        """Render chlorophyll autofluorescence channel (additive blending)."""
+        """Render chlorophyll autofluorescence channel (additive blending).
+
+        Real Volvox chloroplasts are intensely autofluorescent — each somatic
+        cell appears as a bright punctum on a dim sphere of out-of-focus
+        chlorophyll signal. Gonidia are larger and very bright (more
+        chloroplast volume). Background has a very faint colony-wide haze
+        from the integrated out-of-focus signal.
+        """
         ih, iw = self._ivh, self._ivw
         s = self.internal_scale
         acc = np.zeros((ih, iw), dtype=np.float32)
         mag = self.current_objectiv / 10.0
+
+        # Faint colony-wide haze: out-of-focus chlorophyll integrated over
+        # the whole hollow sphere. Gives the colony a soft glow even where
+        # individual cells aren't directly imaged.
+        colony_vp = self._world_to_internal(self.colony_pos.reshape(1, 3))
+        ccx, ccy = int(colony_vp[0, 0]), int(colony_vp[0, 1])
+        r_colony = max(4, int(self.colony_radius * mag * s))
+        x0 = max(0, ccx - r_colony - 4 * s)
+        x1 = min(iw, ccx + r_colony + 4 * s)
+        y0 = max(0, ccy - r_colony - 4 * s)
+        y1 = min(ih, ccy + r_colony + 4 * s)
+        if x1 > x0 and y1 > y0:
+            yy, xx = np.ogrid[y0:y1, x0:x1]
+            d2 = (xx - ccx) ** 2 + (yy - ccy) ** 2
+            haze_mask = d2 < r_colony ** 2
+            # Smooth radial falloff (brighter at colony center where shell
+            # contributes from front + back simultaneously)
+            haze = 18.0 * np.exp(-d2.astype(np.float32) / (r_colony ** 2 * 0.6))
+            acc[y0:y1, x0:x1][haze_mask] += haze[haze_mask]
 
         vp_pos = self._world_to_internal(somatic_world)
         for i in range(self.n_somatic):
@@ -334,14 +391,20 @@ class VolvoxSim(SimBase):
             if opacity < 0.05:
                 continue
 
-            brightness = self.somatic_brightness[i] * 180.0 * opacity
+            # Boost intensity — chloroplasts are very bright in epifluorescence
+            brightness = self.somatic_brightness[i] * 240.0 * opacity
             r = max(1, int(self.somatic_radius_px * mag * s))
 
             if sigma < 0.5:
+                # In-focus: bright cup-shaped chloroplast — render as a
+                # bright core + slightly dimmer halo to mimic the chloroplast
+                # cup geometry under PSF-limited resolution.
                 self._add_circle(acc, x, y, r, brightness)
+                self._add_circle(acc, x, y, max(r + 1, int(r * 1.6)),
+                                 brightness * 0.35)
             else:
-                blur_r = max(r + 1, int(r + sigma * mag * s * 0.5))
-                self._add_circle(acc, x, y, blur_r, brightness * 0.5)
+                blur_r = max(r + 1, int(r + sigma * mag * s * 0.6))
+                self._add_circle(acc, x, y, blur_r, brightness * 0.55)
 
         vp_gon = self._world_to_internal(gonidia_world)
         for i in range(self.n_gonidia):
@@ -353,14 +416,18 @@ class VolvoxSim(SimBase):
             if opacity < 0.05:
                 continue
 
-            brightness = self.gonidia_brightness[i] * 220.0 * opacity
+            brightness = self.gonidia_brightness[i] * 250.0 * opacity
             r = max(2, int(self.gonidia_radius_px * mag * s))
 
             if sigma < 0.5:
+                # Gonidia have larger chloroplast volume — render bright
+                # core + soft halo
                 self._add_circle(acc, x, y, r, brightness)
+                self._add_circle(acc, x, y, max(r + 1, int(r * 1.4)),
+                                 brightness * 0.4)
             else:
                 blur_r = max(r + 1, int(r + sigma * mag * s * 0.5))
-                self._add_circle(acc, x, y, blur_r, brightness * 0.4)
+                self._add_circle(acc, x, y, blur_r, brightness * 0.5)
 
         g = np.clip(acc, 0, 255).astype(np.uint8)
         img = np.zeros((ih, iw, 3), dtype=np.uint8)
@@ -368,57 +435,88 @@ class VolvoxSim(SimBase):
         return img
 
     def _render_gonidia(self, somatic_world, gonidia_world) -> np.ndarray:
-        """Render ECM compartment boundaries (membrane-channel).
+        """Render ECM/pherophorin channel.
 
-        Volvox somatic cells are embedded in a multi-layered extracellular
-        matrix (ECM).  With pherophorin-YFP or lectin staining, each cell's
-        ECM compartment boundary is visible — creating a honeycomb-like
-        pattern on the colony surface.
+        Volvox carteri PhII:YFP labels:
+          1) the boundaries of the ECM compartment surrounding each somatic
+             cell (honeycomb pattern across the colony surface), AND
+          2) the outer surface envelope of the entire organism (a bright
+             ring around the whole colony).
+        Reference: Heyde et al. 2020/2024 (PhII:YFP confocal microscopy).
 
-        Uses cv2 direct drawing (like BF) to preserve brightness through
-        PSF blur and exposure scaling.
+        Float-accumulator + Gaussian-style blur to keep the channel bright
+        and additive — the previous cv2-uint8-clamping path lost most of the
+        signal at default exposure.
         """
         ih, iw = self._ivh, self._ivw
         s = self.internal_scale
-        img = np.zeros((ih, iw, 3), dtype=np.uint8)
+        acc = np.zeros((ih, iw), dtype=np.float32)
         mag = self.current_objectiv / 10.0
 
-        # ECM compartment boundary radius (~half NN distance on Fibonacci lattice)
+        # ECM compartment radius (~half NN distance on Fibonacci lattice)
         surface_area = 4.0 * np.pi * self.colony_radius ** 2
         cell_area = surface_area / max(1, self.n_somatic)
         compartment_r_world = np.sqrt(cell_area / np.pi)  # ~6.9 px
 
+        # 1) Bright outer ECM envelope — thin ring at the colony surface.
+        colony_vp = self._world_to_internal(self.colony_pos.reshape(1, 3))
+        ccx, ccy = int(colony_vp[0, 0]), int(colony_vp[0, 1])
+        r_colony = max(4, int(self.colony_radius * mag * s))
+        env_t = max(2, int(2.0 * mag * s))  # envelope thickness in viewport px
+        x0 = max(0, ccx - r_colony - env_t - 2)
+        x1 = min(iw, ccx + r_colony + env_t + 2)
+        y0 = max(0, ccy - r_colony - env_t - 2)
+        y1 = min(ih, ccy + r_colony + env_t + 2)
+        if x1 > x0 and y1 > y0:
+            yy, xx = np.ogrid[y0:y1, x0:x1]
+            d = np.sqrt((xx - ccx) ** 2 + (yy - ccy) ** 2).astype(np.float32)
+            # Soft Gaussian-radial profile centered on r_colony for the
+            # outer envelope (smooth ring instead of a hard annulus)
+            env_sigma = max(1.5, env_t * 0.7)
+            env_profile = np.exp(-((d - r_colony) ** 2) / (2 * env_sigma ** 2))
+            acc[y0:y1, x0:x1] += 130.0 * env_profile
+
+        # 2) Per-cell compartment honeycomb — annular ring drawn into the
+        # float accumulator (bright at boundary, dim at center).
         vp_pos = self._world_to_internal(somatic_world)
+        ring_inner_factor = 0.62
         for i in range(self.n_somatic):
             x, y = int(vp_pos[i, 0]), int(vp_pos[i, 1])
-            if x < -20 * s or x > iw + 20 * s or y < -20 * s or y > ih + 20 * s:
+            r_outer = max(2, int(compartment_r_world * mag * s))
+            pad = r_outer + 2
+            if x < -pad or x > iw + pad or y < -pad or y > ih + pad:
                 continue
             opacity, sigma = self._cell_visibility(somatic_world[i, 2])
             if opacity < 0.05:
                 continue
 
-            # Ring radius in internal pixels
-            r_outer = max(2, int(compartment_r_world * mag * s))
-            ring_t = max(1, int(1.5 * mag * s))  # ring line thickness
+            base_val = 165.0 * opacity * self.somatic_brightness[i]
 
-            val = int(min(255, 200 * opacity * self.somatic_brightness[i]))
+            # Bounding box on accumulator
+            yy0 = max(0, y - r_outer); yy1 = min(ih, y + r_outer + 1)
+            xx0 = max(0, x - r_outer); xx1 = min(iw, x + r_outer + 1)
+            if yy0 >= yy1 or xx0 >= xx1:
+                continue
+            yy, xx = np.ogrid[yy0:yy1, xx0:xx1]
+            dd = np.sqrt((xx - x) ** 2 + (yy - y) ** 2).astype(np.float32)
+
+            r_inner = r_outer * ring_inner_factor
+            # Annular profile peaked at (r_inner+r_outer)/2 — like a soft
+            # ring. Falls off with defocus blur.
+            ring_sigma = max(1.0, (r_outer - r_inner) * 0.45)
+            ring_center = 0.5 * (r_inner + r_outer)
+            profile = np.exp(-((dd - ring_center) ** 2) / (2 * ring_sigma ** 2))
 
             if sigma > 1.0:
-                # Out of focus: faint filled circle (haze)
-                blur_r = max(r_outer + 1, int(r_outer + sigma * mag * s * 0.3))
-                haze = max(5, int(val * 0.15))
-                cv2.circle(img, (x, y), blur_r, (0, haze, 0), -1, cv2.LINE_AA)
+                # Out of focus → broaden + dim
+                profile = np.exp(-((dd - ring_center) ** 2)
+                                 / (2 * (ring_sigma + sigma * mag * s * 0.4) ** 2))
+                acc[yy0:yy1, xx0:xx1] += base_val * 0.35 * profile
             else:
-                # Bright annular ring — ECM compartment boundary
-                cv2.circle(img, (x, y), r_outer, (0, val, 0),
-                           ring_t, cv2.LINE_AA)
-                # Small bright dot at cell center (flagellar base)
-                dot_r = max(1, int(1.0 * mag * s))
-                dot_val = max(5, int(val * 0.5))
-                cv2.circle(img, (x, y), dot_r, (0, dot_val, 0),
-                           -1, cv2.LINE_AA)
+                acc[yy0:yy1, xx0:xx1] += base_val * profile
 
-        # Gonidia: bright filled circles (large reproductive cells)
+        # 3) Gonidia: ECM around each gonidium is also pherophorin-positive.
+        # Render as a soft bright disk (developing ECM compartment).
         vp_gon = self._world_to_internal(gonidia_world)
         for i in range(self.n_gonidia):
             x, y = int(vp_gon[i, 0]), int(vp_gon[i, 1])
@@ -427,15 +525,23 @@ class VolvoxSim(SimBase):
             opacity, sigma = self._cell_visibility(gonidia_world[i, 2])
             if opacity < 0.05:
                 continue
-            val = int(min(255, self.gonidia_brightness[i] * 240 * opacity))
             r = max(2, int(self.gonidia_radius_px * mag * s))
-            if sigma < 0.5:
-                cv2.circle(img, (x, y), r, (0, val, 0), -1, cv2.LINE_AA)
+            base_val = self.gonidia_brightness[i] * 200.0 * opacity
+            yy0 = max(0, y - r); yy1 = min(ih, y + r + 1)
+            xx0 = max(0, x - r); xx1 = min(iw, x + r + 1)
+            if yy0 >= yy1 or xx0 >= xx1:
+                continue
+            yy, xx = np.ogrid[yy0:yy1, xx0:xx1]
+            dd = np.sqrt((xx - x) ** 2 + (yy - y) ** 2).astype(np.float32)
+            disk = np.exp(-(dd ** 2) / (2 * (r * 0.55) ** 2))
+            if sigma > 1.0:
+                acc[yy0:yy1, xx0:xx1] += base_val * 0.45 * disk
             else:
-                blur_r = max(r + 1, int(r + sigma * mag * s * 0.5))
-                haze = max(5, int(val * 0.4))
-                cv2.circle(img, (x, y), blur_r, (0, haze, 0), -1, cv2.LINE_AA)
+                acc[yy0:yy1, xx0:xx1] += base_val * disk
 
+        g = np.clip(acc, 0, 255).astype(np.uint8)
+        img = np.zeros((ih, iw, 3), dtype=np.uint8)
+        img[:, :, 1] = g
         return img
 
     @staticmethod
@@ -463,6 +569,31 @@ class VolvoxSim(SimBase):
         bg_val = 200
         img = np.full((ih, iw, 3), bg_val, dtype=np.uint8)
         mag = self.current_objectiv / 10.0
+
+        # --- Background floaters / debris (small dark out-of-focus specks
+        # in the medium — every Volvox culture has stray cells, dust, and
+        # daughter colonies adrift in the background).
+        ox, oy = self.camera_offset
+        vw, vh = self.viewport_width, self.viewport_height
+        center_x = ox + vw / 2.0
+        center_y = oy + vh / 2.0
+        for fx, fy, fr, fdark in zip(
+            self._floater_xy[:, 0], self._floater_xy[:, 1],
+            self._floater_r, self._floater_dark,
+        ):
+            ix = int((fx - center_x) * mag * s + self._ivw / 2.0)
+            iy = int((fy - center_y) * mag * s + self._ivh / 2.0)
+            if ix < -10 or ix >= iw + 10 or iy < -10 or iy >= ih + 10:
+                continue
+            r_px = max(1, int(fr * mag * s))
+            # Defocus-haze: dark blob with soft edge (drawn as darker
+            # filled circle on the bg, with a subtle halo)
+            dark_val = int(bg_val * (1.0 - 0.25 * fdark))
+            halo_val = int(bg_val + 15 * fdark)
+            cv2.circle(img, (ix, iy), r_px + max(1, s),
+                       (halo_val, halo_val, halo_val), max(1, s), cv2.LINE_AA)
+            cv2.circle(img, (ix, iy), r_px,
+                       (dark_val, dark_val, dark_val), -1, cv2.LINE_AA)
 
         colony_vp = self._world_to_internal(self.colony_pos.reshape(1, 3))
         cx, cy = int(colony_vp[0, 0]), int(colony_vp[0, 1])
