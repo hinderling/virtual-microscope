@@ -40,7 +40,7 @@ class VoronoiSim(SimBase):
         seed: int = 42,
         jitter: float = 0.7,
         nucleus_fraction: float = 0.3,
-        textured_nuclei: bool = False,
+        textured_nuclei: bool = True,
         membrane_ruffle: float = 0.0,
         internal_scale: int = 4,
         **kwargs,
