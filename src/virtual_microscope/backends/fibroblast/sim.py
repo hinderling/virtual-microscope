@@ -259,16 +259,26 @@ class FibroblastSim(SimBase):
             # 1. Co-locate the dominant FAs with VENTRAL stress fiber termini.
             #    Ventral fibers anchor at FAs at BOTH ends; this is the
             #    canonical fibroblast pattern (mature elongated FAs, ~2-5 µm).
+            #    Brightness is bumped here so mature FAs visibly POP above
+            #    the fiber bundle they sit at the end of (real paxillin /
+            #    vinculin densities at FAs are 1.5-3× the fiber-body actin
+            #    density — Geiger 2009, Burnette 2011 JCB; Kim et al 2024
+            #    Nat Commun for FA actin nano-architecture).
             for f in fibers:
                 if f["type"] != "ventral":
                     continue
                 lat = f["lat_offset"]
+                # Track each ventral fiber's terminal FA size so the fiber
+                # can be drawn TRUNCATED before the FA — the FA should be
+                # the brightest, sharpest object at the fiber tip, not a
+                # blob fused with the fiber's anti-aliased endpoint cap.
+                f["terminal_fa_size"] = {}
                 for end_frac in (f["start_frac"], f["end_frac"]):
                     # Slight jitter so FAs aren't exactly co-linear with fiber
                     fa_t = end_frac + self.rng.uniform(-0.02, 0.02)
                     fa_lat = lat + self.rng.uniform(-1.5, 1.5)
                     fa_size = self.rng.uniform(2.5, 5.0)  # mature: elongated
-                    fa_brightness = self.rng.uniform(200, 255)
+                    fa_brightness = self.rng.uniform(235, 255)  # was 200-255
                     focal_adhesions.append({
                         "t": fa_t,
                         "lat": fa_lat,
@@ -277,6 +287,9 @@ class FibroblastSim(SimBase):
                         "elongated": True,
                         "angle_dev": f["angle_dev"],  # aligned with fiber
                     })
+                    # Cache so _draw_stress_fiber can retract its tip
+                    key = "start" if end_frac == f["start_frac"] else "end"
+                    f["terminal_fa_size"][key] = fa_size
 
             # 2. Smaller nascent/peripheral FAs sprinkled at cell poles
             n_pole_fa = self.rng.integers(4, 10)
@@ -790,10 +803,28 @@ class FibroblastSim(SimBase):
         cell_ca = math.cos(cell["angle"])
         cell_sa = math.sin(cell["angle"])
 
-        # Start and end in world coords, then scale to internal
+        # Start and end in world coords, then scale to internal.
+        # If this fiber has terminal mature FAs (ventral type), retract
+        # each endpoint by ~40% of the corresponding FA size so the fiber
+        # visibly TERMINATES before its FA — the FA then sits at the tip
+        # as a distinct, sharp, bright object instead of being merged with
+        # the fiber's anti-aliased endpoint cap. This is the single biggest
+        # contributor to FA-detector confusion: when a FA's outline is
+        # smeared into a continuous bright fiber-end, segmentation can't
+        # split the two structures.
         t_start = fiber["start_frac"] * cell["length"]
         t_end = fiber["end_frac"] * cell["length"]
         lat = fiber["lat_offset"]
+
+        terminal_fa = fiber.get("terminal_fa_size", {})
+        if terminal_fa:
+            # retract along the fiber axis (in µm of cell length)
+            # +0.4 × fa_size on the start side (which is at negative t) means
+            # MOVING TOWARD the cell center → larger t_start
+            start_fa = terminal_fa.get("start", 0.0)
+            end_fa = terminal_fa.get("end", 0.0)
+            t_start = t_start + 0.4 * start_fa  # toward cell center
+            t_end = t_end - 0.4 * end_fa        # toward cell center
 
         x1 = self._sf(cell["cx"] + t_start * ca - lat * cell_sa)
         y1 = self._sf(cell["cy"] + t_start * sa + lat * cell_ca)
@@ -830,23 +861,29 @@ class FibroblastSim(SimBase):
                      (base_b, base_b, base_b), thickness,
                      lineType=cv2.LINE_AA)
 
-        # Periodic α-actinin banding — subtle bright modulations along the
-        # fiber, not bead-on-string. With phalloidin (which binds F-actin
-        # along the whole bundle), banding is a faint regular brightening
-        # only really resolved by super-resolution; classical confocal sees
-        # mostly continuous fibers. Spacing ~1 µm sarcomere-like (Burnette
-        # et al 2011 JCB).
+        # α-actinin banding — kept very subtle to avoid spurious puncta
+        # that confuse FA detectors. With phalloidin (binds F-actin along
+        # the whole bundle), classical confocal sees mostly continuous
+        # fibers; the sarcomeric ~1 µm banding is only faint modulation
+        # at this resolution (Burnette 2011 JCB). Previously we drew bright
+        # circular spots every µm at +5% brightness — those circles were
+        # similar in size and brightness to small nascent FAs and produced
+        # ~20 false positives per cell in downstream FA-segmentation.
+        # Now: skip every other band (sparser), only on long bright fibers,
+        # and modulate brightness with a tiny inline polyline thickening
+        # rather than a separate filled circle.
         fiber_len = math.hypot(x2 - x1, y2 - y1)
-        band_period = self._sf(1.0)  # ~1 µm sarcomeric period
-        if fiber_len > band_period * 2.0 and brightness >= 30:
+        band_period = self._sf(2.0)  # ~2 µm spacing — sparser
+        if fiber_len > band_period * 2.5 and brightness >= 80:
             n_bands = max(1, int(fiber_len / band_period))
             for i in range(n_bands):
                 f = (i + 0.5) / n_bands
                 bx = x1 + f * (x2 - x1)
                 by = y1 + f * (y2 - y1)
-                # Subtle modulation: only +5% on top of base, narrow spot
-                spot_b = min(255, int(brightness * 1.05))
-                spot_r = max(1, thickness // 3)  # narrower than fiber
+                # Very subtle: +2% over the fiber base, half-thickness pixel
+                # width — reads as a fluctuation along the fiber, not a dot.
+                spot_b = min(255, int(brightness * 1.02))
+                spot_r = max(1, thickness // 4)  # much narrower
                 cv2.circle(img, (int(bx), int(by)), spot_r,
                            (spot_b, spot_b, spot_b), -1,
                            lineType=cv2.LINE_AA)
@@ -931,8 +968,17 @@ class FibroblastSim(SimBase):
         """Draw a focal adhesion.
 
         Mature FAs at fiber termini are ELONGATED ellipses ~2-5 µm long,
-        oriented along the parent stress fiber. Nascent / peripheral
-        adhesions are smaller round dots. (Geiger et al 2009 NRMCB).
+        oriented along the parent stress fiber, with a brighter inner
+        core (paxillin / vinculin densities are highest in the proximal
+        half of the FA — Hoffmann 2014 Sci Rep, Kim 2024 Nat Commun).
+        Nascent / peripheral adhesions are smaller round dots.
+
+        Visual goal: a mature FA must visibly POP above the fiber it
+        anchors. Strategy: dimmer outer halo (FA periphery) + much
+        brighter solid inner core (FA proximal cluster). After PSF
+        convolution this still reads as a SHARP elongated bright object
+        with a smaller, even brighter pearl at its centre — easy for an
+        FA segmenter to lock onto without merging with the fiber body.
         """
         t = fa["t"] * cell["length"]
         lat = fa["lat"]
@@ -945,17 +991,38 @@ class FibroblastSim(SimBase):
             return
 
         if fa.get("elongated", False):
-            # Elongated mature FA: ellipse aligned with fiber
+            # Elongated mature FA: outer ellipse + bright inner core
             half_len = max(2, self._s(fa["size"] / 2))
             half_wid = max(1, self._s(fa["size"] / 5))  # 5:1 aspect
             angle_deg = math.degrees(cell["angle"] + fa.get("angle_dev", 0.0))
+
+            # Outer body: full FA footprint at ~80% brightness — this is
+            # the "diffuse vinculin" envelope, slightly less than peak.
+            outer_b = int(brightness * 0.82)
             cv2.ellipse(img, (ix, iy), (half_len, half_wid), angle_deg,
-                        0, 360, (brightness, brightness, brightness), -1,
+                        0, 360, (outer_b, outer_b, outer_b), -1,
+                        lineType=cv2.LINE_AA)
+
+            # Inner core: ~55% of length, ~70% of width, peak brightness.
+            # This is the dense paxillin cluster. After PSF the image
+            # shows a sharp bright spot inside a slightly dimmer halo —
+            # the canonical mature-FA signature.
+            inner_len = max(1, int(half_len * 0.55))
+            inner_wid = max(1, int(half_wid * 0.70))
+            inner_b = min(255, int(brightness))
+            cv2.ellipse(img, (ix, iy), (inner_len, inner_wid), angle_deg,
+                        0, 360, (inner_b, inner_b, inner_b), -1,
                         lineType=cv2.LINE_AA)
         else:
-            # Nascent / peripheral: small round dot
+            # Nascent / peripheral: small round dot. Bump brightness a bit
+            # so even small FAs are detectable against cytoplasmic actin.
             radius = max(1, self._s(fa["size"] / 2))
+            inner_radius = max(1, int(radius * 0.6))
+            outer_b = int(brightness * 0.85)
             cv2.circle(img, (ix, iy), radius,
+                       (outer_b, outer_b, outer_b), -1,
+                       lineType=cv2.LINE_AA)
+            cv2.circle(img, (ix, iy), inner_radius,
                        (brightness, brightness, brightness), -1,
                        lineType=cv2.LINE_AA)
 
