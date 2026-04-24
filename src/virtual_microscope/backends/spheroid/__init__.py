@@ -44,4 +44,21 @@ def setup_spheroid(radius=80, n_cells=2000, necrotic_fraction=0.45, quiescent_fr
     """Programmatic setup — .cfg is single source of truth for devices/channels."""
     sim = create_sim(radius=radius, n_cells=n_cells, necrotic_fraction=necrotic_fraction, quiescent_fraction=quiescent_fraction, seed=seed, internal_scale=internal_scale)
     core = load_cfg(sim, Path(__file__).parent / "spheroid.cfg")
+
+    # Capture init params and bind reset_sample for the Reset device
+    sim._spheroid_init_params = dict(
+        radius=radius, n_cells=n_cells,
+        necrotic_fraction=necrotic_fraction,
+        quiescent_fraction=quiescent_fraction,
+        seed=seed, internal_scale=internal_scale,
+    )
+
+    def reset_sample(seed_override=None):
+        # Re-initialise this sim in place from the captured params,
+        # so any drug-killed cells revive and growth/drug state reset.
+        params = dict(sim._spheroid_init_params)
+        if seed_override is not None:
+            params["seed"] = seed_override
+        sim.__init__(**params)
+    sim.reset_sample = reset_sample
     return core, sim

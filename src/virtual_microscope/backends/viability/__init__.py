@@ -50,12 +50,24 @@ def setup_viability(n_cells=60, seed=42, live_fraction=0.85, **kwargs):
     """Programmatic setup — .cfg is single source of truth for devices/channels."""
     sim = create_sim(n_cells=n_cells, seed=seed, live_fraction=live_fraction)
     core = load_cfg(sim, Path(__file__).parent / "viability.cfg")
-    sim.enable_viability_staining(
-        core=core,
-        live_fraction=live_fraction,
-        calcein_intensity=190.0,
-        pi_intensity=220.0,
-        calcein_dead_fraction=0.05,
-        rng_seed=seed + 1000,
-    )
+
+    def _stain():
+        sim.enable_viability_staining(
+            core=core,
+            live_fraction=live_fraction,
+            calcein_intensity=190.0,
+            pi_intensity=220.0,
+            calcein_dead_fraction=0.05,
+            rng_seed=seed + 1000,
+        )
+    _stain()
+
+    def reset_sample(seed_override=None):
+        # Re-roll the dead-cell selection (so any cells the agent
+        # previously perturbed via Perfusion are 'a fresh well').
+        _stain()
+        sim._bf_full = None
+        sim._nuc_full = None
+        sim._mem_full = None
+    sim.reset_sample = reset_sample
     return core, sim
