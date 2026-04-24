@@ -471,9 +471,17 @@ class MicrofluidicsSim(SimBase):
         img[iy1:wb1, :] = 65
         img[iy1 - fringe_thick:iy1, :] = 250
 
-        # PDMS texture (fine granular pattern from casting)
+        # PDMS texture (fine granular pattern from casting + low-freq mottling
+        # from cure/dust at the substrate interface, plus occasional darker
+        # specks for embedded particulate)
         pdms_rng = np.random.default_rng(self._seed + 777)
         pdms_noise_w = pdms_rng.normal(0, 2.5, (self.height, self.width))
+        # Low-frequency mottling: blur a coarse noise pattern at world scale
+        coarse_w = pdms_rng.normal(0, 1.0, (self.height // 8, self.width // 8))
+        coarse_w = cv2.resize(coarse_w.astype(np.float32),
+                              (self.width, self.height),
+                              interpolation=cv2.INTER_CUBIC) * 4.0
+        pdms_noise_w = pdms_noise_w + coarse_w
         if s > 1:
             pdms_noise = cv2.resize(pdms_noise_w.astype(np.float32), (iw, ih),
                                     interpolation=cv2.INTER_LINEAR)
@@ -483,7 +491,24 @@ class MicrofluidicsSim(SimBase):
         mask_pdms[iy0:iy1, :] = False
         img[mask_pdms] += pdms_noise[mask_pdms]
 
-        # Channel interior: subtle aqueous noise (less than PDMS)
+        # Sparse darker specks in the PDMS substrate (dust/embedded debris)
+        n_specks = max(2, (self.width * self.height) // 40000)
+        for _ in range(n_specks):
+            sx = pdms_rng.integers(0, self.width)
+            sy_top_or_bot = pdms_rng.choice([0, 1])
+            if sy_top_or_bot == 0:
+                sy = pdms_rng.integers(0, max(1, self._channel_y0 - 8))
+            else:
+                sy = pdms_rng.integers(min(self.height - 1,
+                                           self._channel_y1 + 8),
+                                       self.height)
+            sr = max(1, int(pdms_rng.uniform(0.6, 1.8) * s))
+            cv2.circle(img, (self._s(sx), self._s(sy)), sr,
+                       float(bg_pdms - pdms_rng.uniform(20, 45)),
+                       -1, cv2.LINE_AA)
+
+        # Channel interior: subtle aqueous noise (less than PDMS) + a few
+        # tiny floating debris flecks (dust, focus artefacts)
         ch_noise_w = self._noise_rng.normal(0, 1.5, (self.height, self.width))
         if s > 1:
             ch_noise = cv2.resize(ch_noise_w.astype(np.float32), (iw, ih),
@@ -493,30 +518,77 @@ class MicrofluidicsSim(SimBase):
         mask_ch = ~mask_pdms
         img[mask_ch] += ch_noise[mask_ch]
 
+        n_flecks = max(1, self.width // 256)
+        for _ in range(n_flecks):
+            fx = pdms_rng.integers(0, self.width)
+            fy = pdms_rng.integers(self._channel_y0 + 4,
+                                   self._channel_y1 - 4)
+            fr = max(1, int(pdms_rng.uniform(0.4, 1.0) * s))
+            cv2.circle(img, (self._s(fx), self._s(fy)), fr,
+                       float(bg_channel - pdms_rng.uniform(30, 60)),
+                       -1, cv2.LINE_AA)
+
         # --- Traps as pillar-like constrictions ---
+        # Real PDMS pillars are SU-8-mould-defined, so they have rounded
+        # corners (mould radius ~1-3 µm) and a graded refractive edge — not
+        # a 1-px hard line.  Render: tapered pillar body (rounded tip,
+        # straight sides at root) with a soft refractive halo on the channel
+        # side and a thin dark contour.
+        trap_rng = np.random.default_rng(self._seed + 1234)
         for trap in self._traps:
             tx = self._s(trap["x"])
             pt = self._s(trap["protrusion_top"])
             pb = self._s(trap["protrusion_bot"])
             pw = max(2, 4 * s)  # pillar half-width
+            tip_r = max(2, int(pw * 0.85))  # rounded tip radius
+            halo_w = max(1, int(2 * s))
 
-            # Top pillar: dark PDMS body + bright fringe at tip
+            # Slight per-trap jitter in stem width to avoid lattice look
+            pw_top = pw + int(trap_rng.normal(0, 0.4 * s))
+            pw_bot = pw + int(trap_rng.normal(0, 0.4 * s))
+            pw_top = max(2, pw_top)
+            pw_bot = max(2, pw_bot)
+
+            # ── Top pillar ──
             p_top_end = iy0 + pt
-            cv2.rectangle(img, (tx - pw, iy0), (tx + pw, p_top_end), 75, -1)
-            # Bright fringe at pillar tip
-            cv2.rectangle(img, (tx - pw, p_top_end),
-                          (tx + pw, p_top_end + max(1, 2 * s)), 245, -1)
-            # Pillar outline
-            cv2.rectangle(img, (tx - pw, iy0), (tx + pw, p_top_end),
-                          55, max(1, s))
+            # Body (straight stem ending before the tip)
+            stem_end_top = max(iy0 + 1, p_top_end - tip_r)
+            cv2.rectangle(img, (tx - pw_top, iy0),
+                          (tx + pw_top, stem_end_top), 75, -1)
+            # Rounded tip
+            cv2.ellipse(img, (tx, stem_end_top),
+                        (pw_top, tip_r), 0, 0, 180, 75, -1, cv2.LINE_AA)
+            # Soft bright refractive halo just below tip (on channel side)
+            cv2.ellipse(img, (tx, p_top_end + halo_w),
+                        (pw_top + halo_w, tip_r + halo_w),
+                        0, 0, 180, 248, halo_w, cv2.LINE_AA)
+            # Thin graded dark contour on body sides (smooth, AA)
+            cv2.line(img, (tx - pw_top, iy0), (tx - pw_top, stem_end_top),
+                     58, max(1, s), cv2.LINE_AA)
+            cv2.line(img, (tx + pw_top, iy0), (tx + pw_top, stem_end_top),
+                     58, max(1, s), cv2.LINE_AA)
+            # Tip contour
+            cv2.ellipse(img, (tx, stem_end_top),
+                        (pw_top, tip_r), 0, 0, 180, 58,
+                        max(1, s), cv2.LINE_AA)
 
-            # Bottom pillar
+            # ── Bottom pillar (mirror) ──
             p_bot_start = iy1 - pb
-            cv2.rectangle(img, (tx - pw, p_bot_start), (tx + pw, iy1), 75, -1)
-            cv2.rectangle(img, (tx - pw, p_bot_start - max(1, 2 * s)),
-                          (tx + pw, p_bot_start), 245, -1)
-            cv2.rectangle(img, (tx - pw, p_bot_start), (tx + pw, iy1),
-                          55, max(1, s))
+            stem_start_bot = min(iy1 - 1, p_bot_start + tip_r)
+            cv2.rectangle(img, (tx - pw_bot, stem_start_bot),
+                          (tx + pw_bot, iy1), 75, -1)
+            cv2.ellipse(img, (tx, stem_start_bot),
+                        (pw_bot, tip_r), 0, 180, 360, 75, -1, cv2.LINE_AA)
+            cv2.ellipse(img, (tx, p_bot_start - halo_w),
+                        (pw_bot + halo_w, tip_r + halo_w),
+                        0, 180, 360, 248, halo_w, cv2.LINE_AA)
+            cv2.line(img, (tx - pw_bot, stem_start_bot),
+                     (tx - pw_bot, iy1), 58, max(1, s), cv2.LINE_AA)
+            cv2.line(img, (tx + pw_bot, stem_start_bot),
+                     (tx + pw_bot, iy1), 58, max(1, s), cv2.LINE_AA)
+            cv2.ellipse(img, (tx, stem_start_bot),
+                        (pw_bot, tip_r), 0, 180, 360, 58,
+                        max(1, s), cv2.LINE_AA)
 
         # --- Phase-contrast cells ---
         for alive_pass in (False, True):
@@ -563,11 +635,16 @@ class MicrofluidicsSim(SimBase):
                     (0.20, body_val + 32),
                 ]
 
+                # Per-cell texture rng for organelle / cytoplasm speckle
+                ctex = np.random.default_rng(self._cell_texture_seed[i])
+
                 if aspect > 1.05:
                     ax_long = int(r * aspect)
                     ax_short = r
 
-                    # Bright halo (wider perpendicular to long axis)
+                    # Bright halo (wider perpendicular to long axis).  Use AA
+                    # ellipse with a stroke; let the OpticalPipeline blur
+                    # handle the soft refractive falloff.
                     halo_axes = (ax_long + halo_w, ax_short + halo_w + max(1, s))
                     cv2.ellipse(img, (cx, cy), halo_axes, 0, 0, 360,
                                 250.0, halo_w, cv2.LINE_AA)
@@ -579,31 +656,54 @@ class MicrofluidicsSim(SimBase):
                         cv2.ellipse(img, (cx, cy), ba, 0, 0, 360,
                                     float(val), -1, cv2.LINE_AA)
 
-                    # Nucleus (dark spot offset from center)
-                    nuc_r = max(1, int(r * 0.40))
+                    # Soft nucleus: smaller, lower-contrast, off-centre.
+                    # Real PC nucleus has only ~5-8 grey-level contrast vs
+                    # cytoplasm, not a hard 15-level dip.
+                    nuc_r = max(1, int(r * 0.35))
                     nox = int(self._nuc_offset_x[i] * r * aspect)
                     noy = int(self._nuc_offset_y[i] * r)
+                    nuc_val = body_val - 8
                     cv2.ellipse(img, (cx + nox, cy + noy),
                                 (max(1, int(nuc_r * aspect * 0.8)), nuc_r),
-                                0, 0, 360, float(body_val - 15), -1)
+                                0, 0, 360, float(nuc_val), -1, cv2.LINE_AA)
+
+                    # Cytoplasmic granular speckle (organelles)
+                    if r >= 4:
+                        for _ in range(int(ctex.integers(2, 5))):
+                            ga = ctex.uniform(0, 2 * np.pi)
+                            gr = ctex.uniform(0.4, 0.85) * r
+                            gx = cx + int(gr * np.cos(ga) * aspect)
+                            gy = cy + int(gr * np.sin(ga))
+                            gv = body_val + int(ctex.uniform(-6, 12))
+                            cv2.circle(img, (gx, gy), max(1, int(s * 0.6)),
+                                       float(gv), -1, cv2.LINE_AA)
                 else:
                     # Round cell — circles
-                    # Bright halo ring
                     cv2.circle(img, (cx, cy), r + halo_w, 250.0,
                                halo_w, cv2.LINE_AA)
 
-                    # Smooth shade-off bands (outer → inner)
                     for frac, val in shade_bands:
                         band_r = max(1, int(r * frac))
                         cv2.circle(img, (cx, cy), band_r,
                                    float(val), -1, cv2.LINE_AA)
 
-                    # Nucleus
-                    nuc_r = max(1, int(r * 0.40))
+                    nuc_r = max(1, int(r * 0.35))
                     nox = int(self._nuc_offset_x[i] * r)
                     noy = int(self._nuc_offset_y[i] * r)
+                    nuc_val = body_val - 8
                     cv2.circle(img, (cx + nox, cy + noy), nuc_r,
-                               float(body_val - 15), -1)
+                               float(nuc_val), -1, cv2.LINE_AA)
+
+                    # Cytoplasmic granular speckle
+                    if r >= 4:
+                        for _ in range(int(ctex.integers(2, 5))):
+                            ga = ctex.uniform(0, 2 * np.pi)
+                            gr = ctex.uniform(0.4, 0.85) * r
+                            gx = cx + int(gr * np.cos(ga))
+                            gy = cy + int(gr * np.sin(ga))
+                            gv = body_val + int(ctex.uniform(-6, 12))
+                            cv2.circle(img, (gx, gy), max(1, int(s * 0.6)),
+                                       float(gv), -1, cv2.LINE_AA)
 
                     # Trapped cell: extra dark outline from compression
                     if self._cell_trapped[i]:
@@ -616,7 +716,14 @@ class MicrofluidicsSim(SimBase):
         return np.clip(img, 0, 255).astype(np.uint8)
 
     def _render_nuc(self) -> np.ndarray:
-        """Render nuclear staining (DAPI-like) with nucleolus and chromatin texture."""
+        """Render nuclear staining (DAPI-like).
+
+        Real DAPI of mammalian nuclei in microfluidic channels: filled bright
+        body (no bright "envelope ring"), heterogeneous chromatin texture
+        (a handful of bright heterochromatin foci, a few dim regions of
+        euchromatin), 1-2 small dark nucleolar voids (rRNA-rich, low DAPI).
+        Pyknotic (dead) cells are smaller, brighter, more uniform.
+        """
         s = self.internal_scale
         ih, iw = self._ih, self._iw
         img = np.zeros((ih, iw), dtype=np.float32)
@@ -641,60 +748,84 @@ class MicrofluidicsSim(SimBase):
                 continue
 
             aspect = self._cell_elongation(i)
+            crng = np.random.default_rng(self._cell_texture_seed[i])
 
             if not self._cell_alive[i]:
-                # Dead cell: bright condensed nucleus (pyknotic) + diffuse halo
-                r = max(2, self._s(self._cell_radius[i] * 0.4))
-                halo_r = r + self._s(2)
-                cv2.circle(img, (cx, cy), halo_r, 50.0, -1, cv2.LINE_AA)
-                cv2.circle(img, (cx, cy), r, 240.0, -1, cv2.LINE_AA)
+                # Pyknotic nucleus: small, bright, uniform; faint apoptotic halo
+                r = max(2, self._s(self._cell_radius[i] * 0.42))
+                halo_r = r + max(1, self._s(2))
+                cv2.circle(img, (cx, cy), halo_r, 35.0, -1, cv2.LINE_AA)
+                # Slightly brighter rim (chromatin condensed at periphery)
+                cv2.circle(img, (cx, cy), r, 250.0, -1, cv2.LINE_AA)
+                # Few tiny darker patches inside (chromatin clumps)
+                for _ in range(3):
+                    pa = crng.uniform(0, 2 * np.pi)
+                    pr = crng.uniform(0.1, 0.5) * r
+                    px = cx + int(pr * np.cos(pa))
+                    py = cy + int(pr * np.sin(pa))
+                    cv2.circle(img, (px, py), max(1, s),
+                               225.0, -1, cv2.LINE_AA)
+                continue
+
+            nuc_r = max(3, self._s(self._cell_radius[i] * 0.65))
+            nuc_val = float(min(225, self._cell_intensity[i] * 1.05))
+
+            # Determine elliptical axes
+            if aspect > 1.05:
+                ax_long = max(3, int(nuc_r * aspect * 0.9))
+                ax_short = nuc_r
             else:
-                nuc_r = max(2, self._s(self._cell_radius[i] * 0.65))
-                nuc_val = min(245, self._cell_intensity[i] * 1.15)
+                ax_long = ax_short = nuc_r
 
-                # Nuclear envelope: bright rim
-                rim_val = min(255, nuc_val + 15)
+            # ── Filled body (no bright envelope ring) ──
+            # Slight intensity falloff from centre to edge to mimic the
+            # ~Gaussian-ish DAPI body profile, achieved by stacking 3 ellipse
+            # fills at decreasing radii and slightly increasing brightness.
+            body_bands = [
+                (1.00, nuc_val * 0.85),
+                (0.78, nuc_val * 0.95),
+                (0.50, nuc_val * 1.00),
+            ]
+            for frac, val in body_bands:
+                axes = (max(1, int(ax_long * frac)),
+                        max(1, int(ax_short * frac)))
+                cv2.ellipse(img, (cx, cy), axes, 0, 0, 360,
+                            float(min(245, val)), -1, cv2.LINE_AA)
 
-                if aspect > 1.05:
-                    ax_long = max(2, int(nuc_r * aspect * 0.9))
-                    ax_short = nuc_r
-                    # Rim
-                    cv2.ellipse(img, (cx, cy), (ax_long, ax_short), 0, 0, 360,
-                                float(rim_val), max(1, s), cv2.LINE_AA)
-                    # Fill
-                    cv2.ellipse(img, (cx, cy),
-                                (max(1, ax_long - max(1, s)),
-                                 max(1, ax_short - max(1, s))),
-                                0, 0, 360, float(nuc_val), -1, cv2.LINE_AA)
-                    # Nucleolus (dark void)
-                    nlr = max(1, int(nuc_r * self._nucleolus_r_frac[i]))
-                    nox = int(self._nuc_offset_x[i] * nuc_r)
-                    noy = int(self._nuc_offset_y[i] * nuc_r)
-                    cv2.circle(img, (cx + nox, cy + noy), nlr,
-                               float(nuc_val * 0.35), -1)
-                else:
-                    # Rim
-                    cv2.circle(img, (cx, cy), nuc_r, float(rim_val),
-                               max(1, s), cv2.LINE_AA)
-                    # Fill
-                    cv2.circle(img, (cx, cy), max(1, nuc_r - max(1, s)),
-                               float(nuc_val), -1, cv2.LINE_AA)
-                    # Nucleolus (dark void — rRNA-rich region)
-                    nlr = max(1, int(nuc_r * self._nucleolus_r_frac[i]))
-                    nox = int(self._nuc_offset_x[i] * nuc_r)
-                    noy = int(self._nuc_offset_y[i] * nuc_r)
-                    cv2.circle(img, (cx + nox, cy + noy), nlr,
-                               float(nuc_val * 0.35), -1)
-                    # Chromatin foci (2-3 bright spots)
-                    crng = np.random.default_rng(self._cell_texture_seed[i])
-                    n_foci = crng.integers(2, 4)
-                    for _ in range(n_foci):
-                        fa = crng.uniform(0, 2 * np.pi)
-                        fr = crng.uniform(0.2, 0.7) * nuc_r
-                        fx = cx + int(fr * np.cos(fa))
-                        fy = cy + int(fr * np.sin(fa))
-                        cv2.circle(img, (fx, fy), max(1, s),
-                                   float(min(255, nuc_val * 1.2)), -1)
+            # ── Heterochromatin foci (bright punctate spots) ──
+            n_foci = int(crng.integers(3, 7))
+            for _ in range(n_foci):
+                fa = crng.uniform(0, 2 * np.pi)
+                fr = crng.uniform(0.15, 0.75) * min(ax_long, ax_short)
+                fx = cx + int(fr * np.cos(fa))
+                fy = cy + int(fr * np.sin(fa))
+                fsize = max(1, int(s * crng.uniform(0.8, 1.6)))
+                bright = float(min(250, nuc_val * crng.uniform(1.10, 1.28)))
+                cv2.circle(img, (fx, fy), fsize, bright, -1, cv2.LINE_AA)
+
+            # ── Euchromatin dim patches (slight darker speckle) ──
+            n_dim = int(crng.integers(2, 4))
+            for _ in range(n_dim):
+                da = crng.uniform(0, 2 * np.pi)
+                dr = crng.uniform(0.1, 0.7) * min(ax_long, ax_short)
+                dx_ = cx + int(dr * np.cos(da))
+                dy_ = cy + int(dr * np.sin(da))
+                dsize = max(1, int(s * crng.uniform(0.6, 1.2)))
+                cv2.circle(img, (dx_, dy_), dsize,
+                           float(nuc_val * crng.uniform(0.65, 0.82)),
+                           -1, cv2.LINE_AA)
+
+            # ── Nucleolar void (1-2 small dark spots, rRNA-rich) ──
+            n_nucleoli = int(crng.choice([1, 1, 2]))
+            for _ in range(n_nucleoli):
+                noff_a = crng.uniform(0, 2 * np.pi)
+                noff_r = crng.uniform(0.05, 0.35) * min(ax_long, ax_short)
+                nx = cx + int(noff_r * np.cos(noff_a))
+                ny = cy + int(noff_r * np.sin(noff_a))
+                nlr = max(1, int(min(ax_long, ax_short) *
+                                 self._nucleolus_r_frac[i] * 0.7))
+                cv2.circle(img, (nx, ny), nlr,
+                           float(nuc_val * 0.50), -1, cv2.LINE_AA)
 
         return np.clip(img, 0, 255).astype(np.uint8)
 
