@@ -760,7 +760,12 @@ class YeastSim(SimBase):
     def _render_gfp(self) -> np.ndarray:
         """Render cytoplasmic GFP fluorescence at internal resolution.
 
-        Vacuoles and nucleus appear dark (GFP excluded).
+        Vacuoles and nucleus appear dark (GFP excluded). Cytoplasm carries
+        organelle-exclusion granularity (mitochondria, ER patches) so
+        cells don't read as a flat fluorescent disc — real cytosolic GFP
+        in yeast shows clear speckle from the dense organelle network.
+        Vacuole exclusion uses antialiased circles with a slightly bright
+        rim (refractile membrane gives a faint perimeter glow in EPI).
         """
         s = self.internal_scale
         img = np.zeros((self._ih, self._iw), dtype=np.float32)
@@ -775,10 +780,12 @@ class YeastSim(SimBase):
             intensity = self.gfp_intensity[i] if self.gfp_expression else 0
 
             if intensity > 0:
-                # Cytoplasmic fill (ellipse)
+                # Cytoplasmic fill (antialiased ellipse — was solid -1
+                # which hardened the rim to a stair-step).
                 self._fill_ellipse(img, cx, cy, r, asp, ori, intensity)
 
-                # Nuclear exclusion (eccentric — matches phase contrast)
+                # Nuclear exclusion (eccentric — matches phase contrast).
+                # Antialiased fill so the perinuclear edge isn't blocky.
                 nuc_r = max(2, int(r * 0.28))
                 has_bud = self.bud_size[i] > 0
                 nuc_off = r * 0.25
@@ -788,10 +795,16 @@ class YeastSim(SimBase):
                 else:
                     nuc_dx = np.cos(ori) * nuc_off * 0.3
                     nuc_dy = np.sin(ori) * nuc_off * 0.3
-                cv2.circle(img, (cx + int(nuc_dx), cy + int(nuc_dy)),
-                           nuc_r, intensity * 0.15, -1)
+                ncx = cx + int(nuc_dx)
+                ncy = cy + int(nuc_dy)
+                cv2.circle(img, (ncx, ncy), nuc_r, intensity * 0.15, -1,
+                           cv2.LINE_AA)
 
-                # Vacuole exclusion (dark inclusions — GFP can't enter)
+                # Vacuole exclusion: antialiased dark fill + bright rim.
+                # Real GFP-negative vacuoles often show a faint perimeter
+                # brightening (refractile membrane + concentrated cyto
+                # pushed against vacuolar membrane). Was a single hard
+                # cv2.circle with no antialias.
                 if i < len(self._vacuoles):
                     cos_o, sin_o = np.cos(ori), np.sin(ori)
                     for vx, vy, vr in self._vacuoles[i]:
@@ -800,16 +813,46 @@ class YeastSim(SimBase):
                         vac_cx = cx + int(round(wx))
                         vac_cy = cy + int(round(wy))
                         vac_r = max(2, int(round(vr * r)))
+                        # Slight perinuclear-style bright rim ~10% above
+                        # cyto level, then dark lumen
+                        cv2.circle(img, (vac_cx, vac_cy), vac_r + 1,
+                                   min(255, intensity * 1.10),
+                                   max(1, s // 2), cv2.LINE_AA)
                         cv2.circle(img, (vac_cx, vac_cy), vac_r,
-                                   intensity * 0.1, -1)
+                                   intensity * 0.10, -1, cv2.LINE_AA)
 
-                # Bud also fluoresces (slightly dimmer — smaller volume)
+                # Bud also fluoresces (slightly dimmer — smaller volume).
+                # Antialiased; previously cv2.circle without LINE_AA
+                # produced a hard pixel-edge bud.
                 if self.bud_size[i] > 0:
                     bud_r = max(2, int(round(self.radius[i] * self.bud_size[i] * s)))
                     bud_dist = self.radius[i] * s * asp + bud_r * 0.6
                     bx = cx + int(np.cos(self.bud_angle[i]) * bud_dist)
                     by = cy + int(np.sin(self.bud_angle[i]) * bud_dist)
-                    cv2.circle(img, (bx, by), bud_r, intensity * 0.75, -1)
+                    cv2.circle(img, (bx, by), bud_r,
+                               intensity * 0.75, -1, cv2.LINE_AA)
+
+        # ── Cytoplasmic granularity (organelle exclusion) ──
+        # Real cytosolic GFP shows clear speckle from mitochondria, ER,
+        # peroxisomes and small vesicles — the cytoplasm reads textured,
+        # not as a flat disc. Add band-limited noise inside cell pixels
+        # at ~12-15% of channel intensity (>10% amplitude rule). The
+        # noise mask is gated to where GFP signal actually exists, so
+        # background stays clean and the texture rides only on bright
+        # cells (matches observation that dim cells appear smoother).
+        cyto_mask = img > 30
+        if cyto_mask.any():
+            grain = self._noise_rng.normal(0, 1.0, img.shape).astype(np.float32)
+            # Low-pass to organelle-scale (~1-2 µm = ~s internal-px sigma)
+            grain = cv2.GaussianBlur(grain, (0, 0), max(1.0, s * 0.7))
+            # Re-normalise after blur so the per-pixel std is recoverable
+            std = grain.std()
+            if std > 1e-6:
+                grain /= std
+            # Modulate amplitude by local intensity → texture scales with
+            # signal (relative noise, like real shot-noise + organelles)
+            amplitude = img * 0.12
+            img[cyto_mask] += (grain * amplitude)[cyto_mask]
 
         return np.clip(img, 0, 255).astype(np.uint8)
 
