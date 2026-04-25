@@ -55,8 +55,16 @@ def setup_viability(n_cells=60, seed=42, live_fraction=0.85, **kwargs):
         sim.enable_viability_staining(
             core=core,
             live_fraction=live_fraction,
-            calcein_intensity=190.0,
-            pi_intensity=220.0,
+            # v3: lowered from 190/220 to 130/160 so per-cell lognormal
+            # heterogeneity (sigma=0.25 calcein, sigma=0.20 PI) survives
+            # the _apply_exposure clamp (min(0.02*exp, 2.0)=1.2 at exp=60)
+            # instead of clipping the bright tail at LUT max=255. With
+            # base=130 and activity up to 1.8x, peak post-exposure is
+            # 130*1.8*1.2 = 281 → cells span 78–280 (clip-near-peak only,
+            # heterogeneity visible). Pre-fix: 190*1.8*1.2 = 410 → upper
+            # half of population all clipped at 255, flat-bright artifact.
+            calcein_intensity=130.0,
+            pi_intensity=160.0,
             calcein_dead_fraction=0.05,
             rng_seed=seed + 1000,
         )

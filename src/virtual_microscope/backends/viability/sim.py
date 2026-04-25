@@ -17,12 +17,41 @@ class ViabilitySim(DynamicVoronoiSim):
         scale = min(intensity * 0.02 * exposure, 2.0)
         return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
 
+    def _finalize_output(self, viewport):
+        """Override: extra channels (calcein/PI mode_ids) skip OpticalPipeline.
+        Stamp viewport-scale read noise + small DC pedestal so the dead-cell
+        and live-cell panels don't show dead-flat black backgrounds with
+        nuclei floating on perfectly uniform fields. Pattern from
+        skills/realism-audit.md (fucci v1, stress_granule, fish v* notes).
+
+        For BF/DAPI/membrane (modes 0/1/2) the base SimBase pipeline (when
+        present) already adds noise — but ViabilitySim's _pipeline dict is
+        empty (DV wrappers don't register channel pipelines), so we apply
+        a uniform low-amplitude grain to every channel here at viewport
+        scale (post-downsample) — that survives the 4x downsample."""
+        import numpy as np
+        viewport = super()._finalize_output(viewport)
+        if viewport.ndim == 2:
+            H, W = viewport.shape
+            mode_id = getattr(self, "mode", 0)
+            # Calcein & PI extra channels: faint pedestal + read noise.
+            # BF stays untouched (already textured).
+            if mode_id in getattr(self, "_extra_channels", {}):
+                # 8-bit camera read noise: sigma ~1.5 cnt is realistic for
+                # a cooled CCD/sCMOS at 16-bit binned to 8-bit.
+                read_noise = self.rng.normal(0.0, 1.5, (H, W)).astype(np.float32)
+                # Small DC pedestal (~3 cnt) — every CCD has a bias offset.
+                pedestal = 3.0
+                out = viewport.astype(np.float32) + pedestal + read_noise
+                viewport = np.clip(out, 0, 255).astype(np.uint8)
+        return viewport
+
     def enable_viability_staining(
         self,
         core=None,
         live_fraction: float = 0.85,
-        calcein_intensity: float = 190.0,
-        pi_intensity: float = 220.0,
+        calcein_intensity: float = 130.0,
+        pi_intensity: float = 160.0,
         calcein_dead_fraction: float = 0.05,
         rng_seed: int = None,
     ):
