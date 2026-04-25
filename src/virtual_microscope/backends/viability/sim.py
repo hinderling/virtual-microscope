@@ -101,8 +101,23 @@ class ViabilitySim(DynamicVoronoiSim):
     def _render_calcein_full(self) -> np.ndarray:
         """Render Calcein-AM channel: bright cytoplasmic fill in live cells.
 
-        Live cells: bright uniform green across entire cell territory.
-        Dead cells: very dim (residual calcein fraction).
+        Realism (v2 — 2026-04-25):
+        - Cell territories rendered as Voronoi polygons (cell_polygons),
+          not perfect circles. Confluent epithelia tessellate; the old
+          per-cell disks looked like pearl necklaces with overlap halos.
+        - Per-cell esterase-activity heterogeneity (lognormal, sigma 0.25)
+          drives ~2x dynamic range across the live population. Real
+          Calcein-AM cytoplasmic intensity varies cell-to-cell with
+          esterase load and AM-ester loading time. Seeded per-cell
+          via np.random.default_rng(int(idx)) — NOT hash(idx) because
+          PEP 456 makes hash(small_int) collide.
+        - Multi-scale cytoplasmic granularity (organelle exclusion +
+          mitochondrial autofluorescence) breaks the flat-disk look.
+        - Softer nuclear exclusion (esterase-loaded calcein partially
+          fills nucleoplasm — not a sharp dark hole).
+
+        Live cells: bright textured polygonal cytoplasm with per-cell
+        intensity heterogeneity. Dead cells: very dim residual signal.
         Returns 3-channel BGR uint8 image (same format as other channels).
         """
         s = self.internal_scale
@@ -121,34 +136,75 @@ class ViabilitySim(DynamicVoronoiSim):
         calcein_bright = self._calcein_intensity
         calcein_dim = calcein_bright * self._calcein_dead_fraction
 
-        # Draw filled circles per cell (approximates Voronoi territory)
+        renderable = getattr(self, '_renderable', None)
+        polys = getattr(self, 'render_polygons', None)
+
+        # Pass 1: fill polygonal cytoplasm with per-cell heterogeneous intensity
         for i in range(self.n_cells):
-            if not (self._renderable[i] if hasattr(self, '_renderable') else True):
+            if renderable is not None and not renderable[i]:
                 continue
-            intensity = float(calcein_dim if i in dead_set else calcein_bright)
+            is_dead = i in dead_set
+            base = calcein_dim if is_dead else calcein_bright
+            # Per-cell esterase activity (lognormal). Seeded per-cell
+            # with default_rng to avoid hash(small_int) collision.
+            cell_rng = np.random.default_rng(int(i) * 7 + 11)
+            if is_dead:
+                # Dead cells: tighter spread around the residual baseline.
+                activity = float(np.clip(cell_rng.lognormal(0.0, 0.15), 0.5, 1.5))
+            else:
+                # Live cells: ~2x range across the population.
+                activity = float(np.clip(cell_rng.lognormal(0.0, 0.25), 0.5, 1.8))
+            intensity = base * activity
             if intensity < 2:
                 continue
-            cx = int(round(float(self.centers[i][0]) * s))
-            cy = int(round(float(self.centers[i][1]) * s))
-            if hasattr(self, 'cell_areas'):
-                cell_r = int(round(float(np.sqrt(self.cell_areas[i] / np.pi)) * s * 0.88))
-            else:
-                cell_r = int(30 * s)
-            cell_r = max(1, cell_r)
-            cv2.circle(img, (cx, cy), cell_r, intensity, -1)
-            # Softer outer ring
-            cv2.circle(img, (cx, cy), int(cell_r * 1.15), intensity * 0.35, max(1, cell_r // 4))
 
-        # Slight nuclear exclusion: calcein dimmer in nucleus
+            if polys is not None and i < len(polys) and len(polys[i]) >= 3:
+                pts = (np.asarray(polys[i]) * s).astype(np.int32).reshape(-1, 1, 2)
+                cv2.fillPoly(img, [pts], float(intensity))
+            else:
+                cx = int(round(float(self.centers[i][0]) * s))
+                cy = int(round(float(self.centers[i][1]) * s))
+                if hasattr(self, 'cell_areas'):
+                    cell_r = int(round(float(np.sqrt(self.cell_areas[i] / np.pi)) * s * 0.88))
+                else:
+                    cell_r = int(30 * s)
+                cv2.circle(img, (cx, cy), max(1, cell_r), float(intensity), -1)
+
+        # Pass 2: cytoplasmic texture (organelle exclusion + granularity).
+        # Multi-scale low-frequency texture modulates the cytoplasm by
+        # +/-15% — mimics the heterogeneous appearance of esterase-cleaved
+        # calcein in living cytoplasm (not flat fill).
+        if img.max() > 5:
+            mask = (img > 2).astype(np.float32)
+            # Low-frequency: slow gradients within cells (~10 px world scale)
+            tex_lf = self.rng.normal(0.0, 1.0, (H, W)).astype(np.float32)
+            tex_lf = cv2.GaussianBlur(tex_lf, (0, 0), sigmaX=3.0 * s)
+            # High-frequency: fine granularity (~2 px world scale)
+            tex_hf = self.rng.normal(0.0, 1.0, (H, W)).astype(np.float32)
+            tex_hf = cv2.GaussianBlur(tex_hf, (0, 0), sigmaX=0.7 * s)
+            # Normalize to roughly +/-1 amplitude
+            if tex_lf.std() > 0:
+                tex_lf /= tex_lf.std()
+            if tex_hf.std() > 0:
+                tex_hf /= tex_hf.std()
+            # 12% LF + 6% HF modulation, only inside cells
+            modulation = 1.0 + (0.12 * tex_lf + 0.06 * tex_hf) * mask
+            img = img * modulation
+
+        # Soft nuclear exclusion: dimmer in nucleus but not absent
+        # (calcein partially fills nucleoplasm; the dark hole was an artefact).
         if self._nuc_full is not None:
             nuc_gray = self._nuc_full[:, :, 0] if self._nuc_full.ndim == 3 else self._nuc_full
-            nuc_mask = nuc_gray > 20
-            img[nuc_mask] *= 0.55
+            nuc_mask = (nuc_gray.astype(np.float32) / 255.0)
+            # Smooth the mask edges so the exclusion isn't a hard ring
+            nuc_soft = cv2.GaussianBlur(nuc_mask, (0, 0), sigmaX=0.6 * s)
+            # Reduce by up to 30% in nucleus (was 45% — too strong/dark)
+            img = img * (1.0 - 0.30 * nuc_soft)
 
-        # Apply blur for realism
-        img = cv2.GaussianBlur(img, (0, 0), sigmaX=1.5 * s)
+        # Apply blur for realism (slightly tighter — preserves polygon shape hints)
+        img = cv2.GaussianBlur(img, (0, 0), sigmaX=1.2 * s)
 
-        # Shot noise
+        # Shot noise (Poisson on signal)
         noise = self.rng.poisson(np.maximum(0, img * 0.08)).astype(np.float32)
         img = np.clip(img + noise * 0.25, 0, 255).astype(np.uint8)
 
@@ -158,14 +214,25 @@ class ViabilitySim(DynamicVoronoiSim):
     def _render_pi_full(self) -> np.ndarray:
         """Render PI channel: nuclear staining in dead cells only.
 
+        Realism (v3 — 2026-04-25):
+        - Chromatin-condensation texture: instead of a flat-bright disk,
+          each PI-positive nucleus has a multi-scale random texture with
+          peripheral chromatin condensation (brighter at the nuclear
+          envelope, dimmer at nucleolar exclusion regions). Real PI
+          staining shows DNA distribution, not a uniform fill.
+        - Removed the hard concentric outer ring — replaced with a smooth
+          Gaussian glow that decays radially without a banded boundary.
+        - Per-cell intensity heterogeneity (lognormal sigma=0.20):
+          chromatin amount and PI-binding vary with cell state.
+          Seeded per-cell via np.random.default_rng(int(idx)) — NOT
+          hash(idx) which collides for small ints.
+
         Realism (v2 — 2026-04-24):
-        - ~30 % of dead cells show apoptotic-body fragmentation:
-          2–3 small condensed PI-bright bodies clustered near the
-          original nuclear position, instead of one round nucleus.
-          This matches late-apoptotic morphology (karyorrhexis).
-        - Remaining ~70 % render as one bright slightly-shrunken
-          nucleus (necrotic / early apoptotic).
-        - Outer glow halos onto adjacent cells visible.
+        - ~30% of dead cells show apoptotic-body fragmentation
+          (karyorrhexis): 2-3 small condensed bodies near the original
+          nuclear centre.
+        - Remaining ~70% render as one slightly-shrunken nucleus
+          (necrotic / early apoptotic).
 
         Returns 3-channel BGR uint8 image.
         """
@@ -177,14 +244,23 @@ class ViabilitySim(DynamicVoronoiSim):
             return np.zeros((H, W, 3), dtype=np.uint8)
 
         dead_set = self._viab_dead_set
-        pi_intensity = float(self._pi_intensity)
-        # Use a deterministic per-cell decision so rendering is stable
-        # across renders (don't draw from self.rng — that drifts).
+        pi_intensity_base = float(self._pi_intensity)
+        # Stable per-render decisions for fragmentation / shrinkage —
+        # seeded from a fixed parameter so rendering is reproducible.
         rng = np.random.default_rng(int(self._calcein_intensity * 7919))
 
-        for i in dead_set:
+        # Chromatin-texture buffer (filled per-nucleus and pasted in).
+        # We accumulate all nuclei into img directly.
+        for i in sorted(dead_set):
             if i >= self.n_cells:
                 continue
+            # Per-cell intensity heterogeneity. Use default_rng(int(idx))
+            # — hash(small_int) collides on small ints (PEP 456).
+            cell_rng = np.random.default_rng(int(i) * 13 + 5)
+            pi_intensity = pi_intensity_base * float(
+                np.clip(cell_rng.lognormal(0.0, 0.20), 0.55, 1.6)
+            )
+
             cx = int(round(float(self.centers[i][0]) * s))
             cy = int(round(float(self.centers[i][1]) * s))
             if hasattr(self, 'nucleus_radii'):
@@ -197,37 +273,101 @@ class ViabilitySim(DynamicVoronoiSim):
             is_apoptotic = float(rng.random()) < 0.30
 
             if is_apoptotic:
-                # Karyorrhexis: 2-3 small condensed bodies near the
-                # original nuclear centre, slightly brighter individually.
+                # Karyorrhexis: 2-3 small condensed bodies.
                 n_bodies = int(rng.integers(2, 4))
                 body_r = max(2, int(round(nuc_r * 0.55)))
                 cluster_r = max(1, int(round(nuc_r * 0.45)))
-                for _ in range(n_bodies):
+                for k in range(n_bodies):
                     angle = float(rng.uniform(0, 2 * np.pi))
                     offset = float(rng.uniform(0, cluster_r))
                     bx = cx + int(round(offset * np.cos(angle)))
                     by = cy + int(round(offset * np.sin(angle)))
-                    cv2.circle(img, (bx, by), body_r, pi_intensity * 1.10, -1)
-                    cv2.circle(img, (bx, by), int(body_r * 1.3),
-                               pi_intensity * 0.30, max(1, body_r // 3))
+                    self._paint_pi_body(img, bx, by, body_r,
+                                        pi_intensity * 1.10, cell_rng,
+                                        peripheral=False)
             else:
-                # Necrotic / early apoptotic: one round, slightly
-                # shrunken nucleus.
+                # Necrotic / early apoptotic: one slightly-shrunken nucleus
+                # with chromatin-condensation texture.
                 shrink = float(rng.uniform(0.85, 1.0))
                 r_use = max(2, int(round(nuc_r * shrink)))
-                cv2.circle(img, (cx, cy), r_use, pi_intensity, -1)
-                cv2.circle(img, (cx, cy), int(r_use * 1.4),
-                           pi_intensity * 0.3, max(1, r_use // 3))
+                self._paint_pi_body(img, cx, cy, r_use, pi_intensity,
+                                    cell_rng, peripheral=True)
 
-        # Slight blur
-        img = cv2.GaussianBlur(img, (0, 0), sigmaX=1.0 * s)
+        # Smooth halo (replaces the old hard concentric ring) — cheap glow
+        # via a soft second blur of the bright signal.
+        glow = cv2.GaussianBlur(img, (0, 0), sigmaX=2.5 * s) * 0.18
+        img = np.maximum(img, glow)
 
-        # Minimal noise floor (autofluorescence)
+        # Tight overall blur (PSF-like)
+        img = cv2.GaussianBlur(img, (0, 0), sigmaX=0.9 * s)
+
+        # Minimal autofluorescence floor (Poisson) so empty space isn't
+        # dead-flat black. Kept low so dead nuclei still pop against it.
         noise_floor = self.rng.poisson(3.0, size=(H, W)).astype(np.float32)
         img = np.clip(img + noise_floor, 0, 255).astype(np.uint8)
 
         # Return 3-channel BGR
         return cv2.merge([img, img, img])
+
+    def _paint_pi_body(self, img, cx, cy, r, intensity, rng, peripheral=True):
+        """Paint a single PI-stained nucleus with chromatin texture.
+
+        Texture model:
+        - Base disk fill at `intensity * 0.6` so the texture peaks ride
+          on top up to ~`intensity * 1.1`.
+        - Multi-scale Perlin-like noise (Gaussian-blurred uniform) inside
+          the disk creates chromatin granularity.
+        - If peripheral=True (necrotic), bias intensity toward the
+          nuclear envelope: real apoptotic chromatin condenses against
+          the membrane.
+        """
+        s = self.internal_scale
+        H, W = img.shape
+        if r < 1:
+            return
+        # Crop window
+        pad = max(2, int(round(r * 1.6)))
+        x0, x1 = max(0, cx - pad), min(W, cx + pad + 1)
+        y0, y1 = max(0, cy - pad), min(H, cy + pad + 1)
+        if x1 <= x0 or y1 <= y0:
+            return
+        win_h, win_w = y1 - y0, x1 - x0
+        # Distance from centre, normalised to r
+        yy, xx = np.mgrid[0:win_h, 0:win_w].astype(np.float32)
+        dy = yy - (cy - y0)
+        dx = xx - (cx - x0)
+        dist = np.sqrt(dx * dx + dy * dy)
+        # Soft-edged disk mask (cosine falloff in last 15% of radius)
+        edge = max(1.0, r * 0.15)
+        mask = np.clip(1.0 - (dist - r + edge) / edge, 0.0, 1.0)
+        mask = mask * (dist <= r + edge)
+
+        # Chromatin texture: two scales, normalised, summed.
+        tex_a = rng.normal(0.0, 1.0, (win_h, win_w)).astype(np.float32)
+        sigma_a = max(0.4, 0.18 * r)
+        tex_a = cv2.GaussianBlur(tex_a, (0, 0), sigmaX=sigma_a)
+        tex_b = rng.normal(0.0, 1.0, (win_h, win_w)).astype(np.float32)
+        sigma_b = max(0.3, 0.07 * r)
+        tex_b = cv2.GaussianBlur(tex_b, (0, 0), sigmaX=sigma_b)
+        if tex_a.std() > 0:
+            tex_a /= tex_a.std()
+        if tex_b.std() > 0:
+            tex_b /= tex_b.std()
+        # +/- 0.35 amplitude texture on top of base (broad + fine)
+        texture = 0.22 * tex_a + 0.13 * tex_b
+
+        # Peripheral chromatin condensation: brighter near rim, dimmer
+        # near centre (nucleoli excluded). Centre radial falloff.
+        if peripheral:
+            radial = 0.55 + 0.45 * np.clip(dist / max(1e-6, r), 0.0, 1.0)
+        else:
+            radial = np.ones_like(dist)
+
+        body = mask * radial * (0.85 + texture)
+        body = np.clip(body, 0.0, 1.4)
+        # Composite (additive — multiple bodies in apoptosis can overlap)
+        img[y0:y1, x0:x1] = np.maximum(img[y0:y1, x0:x1],
+                                       (body * intensity).astype(np.float32))
 
     def get_viability_state(self) -> dict:
         """Get ground truth viability information.
