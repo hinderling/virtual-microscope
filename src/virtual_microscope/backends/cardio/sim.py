@@ -98,6 +98,25 @@ class CardioSim(SimBase):
         self._alpha_gcamp = 0.25  # accumulation rate per excited step
         self._gcamp_decay = np.exp(-1.0 / self._tau_gcamp)
 
+        # Time since last excitation onset (per PDE pixel).
+        # Used at render time to shape the calcium transient as a sharp
+        # upstroke + slower decay (Cell Reports / Circ Res GCaMP6f traces:
+        # rise ~30-50 ms, decay tau ~250-400 ms). Without this, the bare
+        # _gcamp accumulation field renders as a uniform plateau across
+        # the whole excited region — no leading bright edge, no recovery
+        # trail. Sentinel: large value = never fired (or fired long ago).
+        self._t_since_ex = np.full((N, N), 1e6, dtype=np.float32)
+        # Per-PDE-pixel excitability (heterogeneous coupling). Real CM
+        # cultures have weakly-coupled patches that fire weakly even
+        # mid-wave; bake one noise field at sim-construct time so the
+        # wavefront is amplitude-modulated.
+        ex_rng = np.random.default_rng(seed + 1313)
+        ex_field = ex_rng.normal(0, 1.0, (N, N)).astype(np.float32)
+        ex_field = cv2.GaussianBlur(ex_field, (5, 5), 1.5)
+        # Map to [0.55, 1.15] excitability gain — most cells normal, tail
+        # of weak responders gives "spark"-like dim regions.
+        self._excitability = (0.85 + 0.30 * np.tanh(ex_field * 0.7)).astype(np.float32)
+
         # Backward-compat aliases (some code reads self.u / self.Du)
         self.Du = 1.0   # nominal diffusion (for GT/drug interface)
         self.pde_dt = 0.005  # nominal PDE dt (for GT calculations)
@@ -443,6 +462,7 @@ class CardioSim(SimBase):
         """Accept theta writes for backward compat (resets automaton)."""
         self._ca_state[:] = 0
         self._gcamp[:] = 0.0
+        self._t_since_ex[:] = 1e6
         self._pacemaker_accum = 0
         self._ectopic_accum = round(self._ectopic_period_steps * 0.3)
         self._update_intensities()
@@ -562,6 +582,14 @@ class CardioSim(SimBase):
             gcamp[excited] += gc_alpha
             gcamp *= gc_decay
             np.clip(gcamp, 0, 1.5, out=gcamp)
+
+            # Track time-since-excitation-onset (state==1 = onset).
+            # Tracks per-pixel age of the most recent calcium upstroke so
+            # the renderer can shape the transient as a sharp leading
+            # edge with a trailing recovery dim, instead of the bare
+            # gcamp accumulator's uniform plateau.
+            self._t_since_ex += 1.0
+            self._t_since_ex[state == 1] = 0.0
 
         self._ca_state = state
         self._gcamp = gcamp
@@ -698,41 +726,77 @@ class CardioSim(SimBase):
         return img
 
     def _render_nuc_full(self) -> np.ndarray:
-        """GCaMP channel: calcium wave with cytoplasmic microdomain texture.
+        """GCaMP channel: calcium wave with proper transient shape.
 
-        v3 changes (over v1+v2):
-          * Smooth wave field is now the DOMINANT component (was 40%, now ~75%).
-            Per-cell heterogeneity is applied MULTIPLICATIVELY (gain), not
-            ADDITIVELY, so a quiescent cell stays dark instead of flashing
-            its loading-baseline. Result: the propagating wavefront reads
-            as a moving bright band instead of a tile mosaic.
-          * Cytoplasmic microdomain noise — real GCaMP shows speckly
-            calcium "puffs" from local SR Ca²⁺ release ("fire-diffusion-
-            fire"). Adds 6–10% random multiplicative texture during active
-            periods, stronger near nucleus (perinuclear SR initiation).
-          * Nuclei get residual chromatin texture (GCaMP slowly equilibrates
-            into nucleoplasm; chromatin-rich regions exclude protein →
-            patchy nuclear signal, not a flat dim disk).
-
-        Reference: Branco et al. PMC10487143; cardiac SR initiation
-        (perinuclear Ca²⁺ release; "fire–diffusion–fire" mechanism).
+        v5 (this audit) changes over v3+v4:
+          * Wave field is now built from `_t_since_ex` (per-pixel age of
+            the most recent excitation onset) instead of the bare `_gcamp`
+            accumulator. The age field is mapped through a GCaMP6f-style
+            transient response (sharp 50ms upstroke, 250-400ms decay) so
+            the rendered wave has a bright leading edge and a darker
+            recovery trail behind it — instead of a uniform plateau over
+            the whole excited region (Sun et al., Cell Reports
+            10.1016/j.celrep.2020.108097; Chen et al. Nature 2013 GCaMP6).
+          * Two-pass isotropisation: a small morphological close (round
+            kernel) on the upsampled field rounds the diamond-front
+            corners produced by the 8-connectivity automaton, then a
+            wider Gaussian (sigma ~6*s ≈ 1.5 PDE pixels) suppresses the
+            16-internal-px lattice harmonic. v4's 4*s sigma still left a
+            visible block lattice.
+          * Per-pixel excitability: bakes a low-frequency noise field
+            during construct and modulates the wave amplitude per PDE
+            pixel — so the wavefront is amplitude-bumpy (mimicking the
+            patchy coupling of in-vitro hiPSC-CM monolayers; PMC4410286).
+            Without this, every cell mid-wave fires at the same brightness.
+          * Cytoplasmic microdomain texture (carry-over from v3).
         """
         h, w = self._ih, self._iw
         s = self.internal_scale
 
-        # ── Subcellular smooth GCaMP field (cubic + heavy blur) ──
-        # The PDE field is 128×128. At internal_scale=4 / grid_size=512,
-        # one PDE pixel = 16 internal px. We need sigma > one PDE pixel to
-        # erase the upsample lattice; choose sigma ≈ 4*s (≈ 1 PDE pixel,
-        # ≈ 4 world px). Bigger blurs the wavefront edge so we cap at 5*s.
+        # ── Per-PDE-pixel transient shape from age field ──
+        # Map age (PDE-substeps since last excitation onset) to a GCaMP
+        # response amplitude. Two regimes:
+        #   age < APD : rising — linear ramp (sharp upstroke)
+        #   age >= APD : decaying — exponential with tau_gcamp
+        # APD = 4 substeps (≈ 50 ms at 10 substeps/s real time scale).
+        # Decay tau_gcamp = 40 substeps (≈ 400 ms).
+        APD = self._APD
+        age = self._t_since_ex
+        # Rising fraction (0..1) over APD substeps
+        rise = np.clip(age / max(1.0, APD), 0.0, 1.0)
+        # Exponential decay after the peak
+        decay_age = np.maximum(0.0, age - APD)
+        decay = np.exp(-decay_age / self._tau_gcamp).astype(np.float32)
+        # Modulate by per-pixel excitability so weakly-coupled patches
+        # fire dimmer. Multiply only the rising/peak region to preserve
+        # the basal F0 in dark regions.
+        transient = (rise * decay) * self._excitability
+        # Saturate at 1.0 (peak ~ 1.0)
+        np.clip(transient, 0, 1.0, out=transient)
+
+        # Upsample to internal resolution.
+        # First do a small isotropising morphological close on the PDE-
+        # resolution field — a round 3x3 kernel rounds the corners of the
+        # 8-connectivity diamond wavefront before the upsample.
+        kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        # Close on a thresholded mask (preserves the geometry of the
+        # active region without smearing low-amplitude background).
+        active_mask = (transient > 0.05).astype(np.uint8)
+        closed_mask = cv2.morphologyEx(active_mask, cv2.MORPH_CLOSE, kernel_close)
+        # Apply: keep transient where mask kept, fade where mask removed.
+        transient = transient * (closed_mask.astype(np.float32) * 0.85 + 0.15)
+
+        # Upsample with INTER_CUBIC (smoother than the bare automaton)
         gcamp_field = cv2.resize(
-            self._gcamp.astype(np.float32), (w, h),
-            interpolation=cv2.INTER_CUBIC,
+            transient, (w, h), interpolation=cv2.INTER_CUBIC,
         )
-        sigma = max(4.0, 4.0 * s)
+        # Wider Gaussian blur — sigma 6*s (≈ 1.5 PDE pixels) erases the
+        # 16-internal-px lattice harmonic. v4's 4*s sigma still left a
+        # visible block lattice on Fourier-band analysis.
+        sigma = max(6.0, 6.0 * s)
         ksize = int(2 * round(3 * sigma) + 1)
         gcamp_field = cv2.GaussianBlur(gcamp_field, (ksize, ksize), sigma)
-        np.clip(gcamp_field, 0, 1.0, out=gcamp_field)
+        np.clip(gcamp_field, 0, 1.2, out=gcamp_field)
 
         # ── Per-cell intensity (cellular-resolution sample of PDE) ──
         # Smooth this map slightly too so adjacent cells with different
@@ -919,6 +983,7 @@ class CardioSim(SimBase):
         super().reset(seed)
         self._ca_state[:] = 0
         self._gcamp[:] = 0.0
+        self._t_since_ex[:] = 1e6
         self._pacemaker_accum = 0
         self._ectopic_accum = round(self._ectopic_period_steps * 0.3)
         self._snap_count = 0
