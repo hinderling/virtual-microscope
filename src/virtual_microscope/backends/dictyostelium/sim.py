@@ -707,28 +707,110 @@ class DictyosteliumSim(SimBase):
                 # Fill cell body
                 cv2.fillPoly(img, [contour], float(body_int))
 
-                # Bright edge (dark-field: edges scatter more)
-                cv2.polylines(img, [contour], True, float(edge_int),
-                              max(1, s // 2), lineType=cv2.LINE_AA)
+                # Per-cell granularity: 5-9 small bright/dim refractile
+                # vesicles + food-vacuole specks scattered inside the
+                # body. Real DF Dictyostelium cytoplasm shows internal
+                # contrast — granules and vacuoles scatter light.
+                # Without these, the body fill looks like a flat painted
+                # disc — a cheap-fakes signal.
+                cell_rng = np.random.default_rng(int(i) * 631 + 13)
+                n_grain = int(cell_rng.integers(5, 10))
+                ang_rad = angle_deg * np.pi / 180.0
+                cos_a, sin_a = np.cos(ang_rad), np.sin(ang_rad)
+                gx_local = cell_rng.uniform(-0.7, 0.7, n_grain) * axes[0]
+                gy_local = cell_rng.uniform(-0.7, 0.7, n_grain) * axes[1]
+                gx = cx + (gx_local * cos_a - gy_local * sin_a)
+                gy = cy + (gx_local * sin_a + gy_local * cos_a)
+                # Mix of brighter (refractile vesicles) and dimmer
+                # (food vacuoles) granules.
+                grain_signs = cell_rng.choice([-1.0, 1.0], n_grain,
+                                              p=[0.4, 0.6])
+                grain_amp = cell_rng.uniform(0.20, 0.45, n_grain)
+                grain_int = body_int + grain_signs * grain_amp * body_int
+                grain_r = max(1, int(s * 0.55))
+                for gx_i, gy_i, gi in zip(gx, gy, grain_int):
+                    cv2.circle(
+                        img,
+                        (int(gx_i), int(gy_i)),
+                        grain_r,
+                        float(np.clip(gi, 0, 255)),
+                        -1,
+                        lineType=cv2.LINE_AA,
+                    )
 
-                # Outer bright halo (scattering fringe)
-                # Dilate contour slightly for halo
+                # Bright edge (dark-field: edges scatter more) — vary
+                # along the contour so the outline is brighter on the
+                # leading edge (where the cell is pushing forward and
+                # piling up cortex) and dimmer on the trailing edge.
+                # Avoids the uniform painted-outline look.
+                pts = contour.reshape(-1, 2).astype(np.float32)
+                # angle of each contour point relative to cell heading
+                vx = pts[:, 0] - cx
+                vy = pts[:, 1] - cy
+                pt_angle = np.arctan2(vy, vx) - ang_rad
+                # leading-edge brightness boost (cos ~ 1 ahead, -1 behind)
+                edge_mod = 1.0 + 0.20 * np.cos(pt_angle)
+                # add small per-point jitter so the line isn't perfectly
+                # smooth in intensity
+                edge_mod *= cell_rng.uniform(0.85, 1.05, len(pts))
+                # Draw outline as a series of short segments with varying
+                # intensity rather than a single uniform polylines call.
+                for k in range(len(pts)):
+                    p1 = pts[k]
+                    p2 = pts[(k + 1) % len(pts)]
+                    seg_int = float(min(255.0, edge_int * edge_mod[k]))
+                    cv2.line(
+                        img,
+                        (int(p1[0]), int(p1[1])),
+                        (int(p2[0]), int(p2[1])),
+                        seg_int,
+                        max(1, s // 2),
+                        lineType=cv2.LINE_AA,
+                    )
+
+                # Outer bright halo (scattering fringe) — keep but
+                # modulate the same way for visual consistency.
                 halo_pts = contour.copy().astype(np.float64)
                 centroid = halo_pts.mean(axis=0)
                 halo_pts = centroid + (halo_pts - centroid) * 1.15
-                cv2.polylines(img, [halo_pts.astype(np.int32)], True,
-                              float(min(255, edge_int * 1.1)),
-                              1, lineType=cv2.LINE_AA)
+                halo_pts_i = halo_pts.astype(np.int32).reshape(-1, 2)
+                halo_int_base = float(min(255, edge_int * 1.1))
+                for k in range(len(halo_pts_i)):
+                    p1 = halo_pts_i[k]
+                    p2 = halo_pts_i[(k + 1) % len(halo_pts_i)]
+                    cv2.line(
+                        img,
+                        (int(p1[0]), int(p1[1])),
+                        (int(p2[0]), int(p2[1])),
+                        halo_int_base * float(edge_mod[k]),
+                        1,
+                        lineType=cv2.LINE_AA,
+                    )
 
-                # Nucleus: darker oval near cell center
+                # Nucleus: darker irregular oval near cell center.
+                # Real Dicty nuclei in DF show as a soft dark patch — not
+                # a perfect dot. Use rotated ellipse with per-cell
+                # eccentricity + small angle jitter so neighbouring
+                # cells don't show identical dot geometry.
                 nuc_r = max(2, int(min(axes) * 0.35))
-                # Offset nucleus slightly toward rear (away from heading)
-                angle_rad = angle_deg * np.pi / 180.0
-                nuc_ox = int(-np.cos(angle_rad) * axes[0] * 0.1)
-                nuc_oy = int(-np.sin(angle_rad) * axes[0] * 0.1)
+                nuc_ox = int(-np.cos(ang_rad) * axes[0] * 0.1)
+                nuc_oy = int(-np.sin(ang_rad) * axes[0] * 0.1)
                 nuc_int = body_int * 0.6
-                cv2.circle(img, (cx + nuc_ox, cy + nuc_oy), nuc_r,
-                           float(nuc_int), -1, lineType=cv2.LINE_AA)
+                nuc_axes = (
+                    nuc_r,
+                    max(2, int(nuc_r * cell_rng.uniform(0.55, 0.85))),
+                )
+                cv2.ellipse(
+                    img,
+                    (cx + nuc_ox, cy + nuc_oy),
+                    nuc_axes,
+                    float(angle_deg + cell_rng.uniform(-25, 25)),
+                    0,
+                    360,
+                    float(nuc_int),
+                    -1,
+                    lineType=cv2.LINE_AA,
+                )
             else:
                 # Fallback for very small cells: simple circle
                 r = max(2, axes[0])
