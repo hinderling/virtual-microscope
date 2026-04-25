@@ -290,7 +290,19 @@ def setup_lipid_droplet(n_cells=25, seed=42, steatotic_fraction=0.4,
         steatotic_n_range=steatotic_n_range,
         steatotic_fraction=steatotic_fraction,
         radius_range=radius_range,
-        intensity_mean=210.0,
+        # v6 (post-MAX-cap): 210 → 110. The b49f839 fluo MAX cap fix
+        # lifted _apply_exposure clamp from 0.5x to 2.0x (intensity=100,
+        # exp=50). At intensity_mean=210 with the v5 wrapper's rim 1.15x
+        # and per-droplet shot speckle on top, the BODIPY composite was
+        # fully saturating — bodipy-channel showed p99=255 / sat_frac=0.14
+        # at default 20x with 40% steatotic cells, killing the v5c
+        # lognormal heterogeneity (the whole bright-bead-on-dimmer-cluster
+        # look the wrapper exists to produce). 110 puts post-exposure
+        # p99~224 and sat<1% with std≈57, so the lognormal tail
+        # (sigma=0.30) renders as visible per-droplet brightness variation
+        # again. See viability v3 for the precedent and
+        # skills/realism-audit.md for the over-saturation lesson.
+        intensity_mean=110.0,
         intensity_std=25.0,
         macrovesicular_fraction=macrovesicular_fraction,
     )
