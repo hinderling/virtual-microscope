@@ -921,9 +921,19 @@ class DictyosteliumSim(SimBase):
         floor at 10x → invisible) and add a wider OOF halo so cells survive
         the internal_scale=4 downsample. Use np.random.default_rng(idx) for
         per-cell expression — hash(small_int)==int collapses heterogeneity.
+
+        v5: replaced banded dual-fillPoly halo (visible step contours
+        readable as cheap-fakes) with a single body draw + Gaussian-blurred
+        glow layer composited back in. The blurred halo gives smooth
+        radial falloff — no flat-color polygon edges. Also adds per-cell
+        cytoplasmic granularity (vesicles / autofluorescent specks) so the
+        body isn't a uniformly-filled blob.
         """
         s = self.internal_scale
         img = np.zeros((self._ih, self._iw), dtype=np.float64)
+        # Separate body buffer used to synthesise the glow halo without
+        # introducing nested fillPoly contour bands.
+        body_layer = np.zeros((self._ih, self._iw), dtype=np.float32)
 
         # Slightly higher autofluorescence (real Dicty has 500-650 nm
         # autofluorescence overlapping GFP — cells emerge from a dim haze,
@@ -951,46 +961,86 @@ class DictyosteliumSim(SimBase):
 
             contour = self._amoeboid_contour(i)
             if contour is not None:
-                # Wider OOF halo first (preserves energy through internal
-                # PSF blur + 4x downsample so cells stay visible at 10x).
-                # Two halos: a wide soft outer halo + a tighter brighter
-                # inner halo so low-mag p95 reaches > 10% range.
-                halo_pts = contour.copy().astype(np.float64)
-                centroid = halo_pts.mean(axis=0)
-                halo_outer = centroid + (halo_pts - centroid) * 1.75
-                cv2.fillPoly(
-                    img,
-                    [halo_outer.astype(np.int32)],
-                    float(intensity * 0.22),
-                    lineType=cv2.LINE_AA,
-                )
-                halo_inner = centroid + (halo_pts - centroid) * 1.35
-                cv2.fillPoly(
-                    img,
-                    [halo_inner.astype(np.int32)],
-                    float(intensity * 0.45),
-                    lineType=cv2.LINE_AA,
-                )
+                # Single-layer cell body — draw into body_layer (then a
+                # Gaussian blur of body_layer provides the smooth halo).
+                cv2.fillPoly(body_layer, [contour], float(intensity))
 
-                # Cell body
-                cv2.fillPoly(img, [contour], float(intensity))
+                # Per-cell cytoplasmic granularity: 4-7 small bright/dim
+                # spots scattered inside the contour to break the flat
+                # body fill. Real Dicty cytoplasm shows vesicles, food
+                # vacuoles, granules — never a uniform fluorescent disc.
+                axes, angle_deg = self._cell_shape(i)
+                n_grain = int(cell_rng.integers(4, 8))
+                # Sample inside an inscribed ellipse around the cell
+                ang = angle_deg * np.pi / 180.0
+                cos_a, sin_a = np.cos(ang), np.sin(ang)
+                gx_local = cell_rng.uniform(-0.7, 0.7, n_grain) * axes[0]
+                gy_local = cell_rng.uniform(-0.7, 0.7, n_grain) * axes[1]
+                gx = cx + (gx_local * cos_a - gy_local * sin_a)
+                gy = cy + (gx_local * sin_a + gy_local * cos_a)
+                grain_int = cell_rng.uniform(-0.30, 0.25, n_grain) * intensity
+                grain_r = max(1, int(s * 0.5))
+                for gx_i, gy_i, gi in zip(gx, gy, grain_int):
+                    cv2.circle(
+                        body_layer,
+                        (int(gx_i), int(gy_i)),
+                        grain_r,
+                        float(intensity + gi),
+                        -1,
+                        lineType=cv2.LINE_AA,
+                    )
 
                 # Nuclear exclusion: GFP doesn't enter nucleus → dark hole
-                axes, angle_deg = self._cell_shape(i)
+                # Slight per-cell nucleus aspect / offset to avoid a
+                # perfectly-circular dot every time.
                 nuc_r = max(2, int(min(axes) * 0.35))
-                angle_rad = angle_deg * np.pi / 180.0
-                nuc_ox = int(-np.cos(angle_rad) * axes[0] * 0.1)
-                nuc_oy = int(-np.sin(angle_rad) * axes[0] * 0.1)
+                nuc_ox = int(-cos_a * axes[0] * 0.1)
+                nuc_oy = int(-sin_a * axes[0] * 0.1)
+                # Elliptical nucleus, oriented along cell heading.
+                nuc_axes = (
+                    nuc_r,
+                    max(2, int(nuc_r * cell_rng.uniform(0.55, 0.85))),
+                )
                 nuc_int = intensity * 0.15  # residual fluorescence in nucleus
-                cv2.circle(img, (cx + nuc_ox, cy + nuc_oy), nuc_r,
-                           float(nuc_int), -1, lineType=cv2.LINE_AA)
+                cv2.ellipse(
+                    body_layer,
+                    (cx + nuc_ox, cy + nuc_oy),
+                    nuc_axes,
+                    float(angle_deg + cell_rng.uniform(-15, 15)),
+                    0,
+                    360,
+                    float(nuc_int),
+                    -1,
+                    lineType=cv2.LINE_AA,
+                )
             else:
+                # Fallback for very small cells: simple disc, no halo bands.
                 r = max(2, self._cell_shape(i)[0][0])
-                # Even fallback gets a halo for low-mag visibility
-                cv2.circle(img, (cx, cy), int(r * 1.4),
-                           float(intensity * 0.32), -1, lineType=cv2.LINE_AA)
-                cv2.circle(img, (cx, cy), r, float(intensity), -1,
+                cv2.circle(body_layer, (cx, cy), r, float(intensity), -1,
                            lineType=cv2.LINE_AA)
+
+        # Gaussian halo from blurred body layer — gives smooth radial
+        # falloff without visible polygon contour bands. PSF blur in the
+        # OpticalPipeline further smooths viewport-scale.
+        # Radius matches old ×1.75 outer halo footprint.
+        halo_sigma_outer = max(1.0, s * 2.2)
+        halo_sigma_inner = max(1.0, s * 1.0)
+        outer_halo = cv2.GaussianBlur(
+            body_layer, (0, 0), halo_sigma_outer,
+            borderType=cv2.BORDER_REFLECT,
+        )
+        inner_halo = cv2.GaussianBlur(
+            body_layer, (0, 0), halo_sigma_inner,
+            borderType=cv2.BORDER_REFLECT,
+        )
+        # Total contribution: original body + smooth glow. Halo amplitudes
+        # tuned so 10x p95 stays ≥10% of dynamic range (was the v3-v4
+        # rationale) but no flat polygon contours. Stronger inner halo
+        # makes individual cells survive the 4× downsample at low mag
+        # without restoring the banded fillPoly artefact.
+        img += body_layer.astype(np.float64)
+        img += outer_halo.astype(np.float64) * 0.55
+        img += inner_halo.astype(np.float64) * 0.95
 
         return np.clip(img, 0, 255).astype(np.uint8)
 
@@ -1005,12 +1055,29 @@ class DictyosteliumSim(SimBase):
         reporter channel shows recognisable expanding ring waves.
 
         Background has low autofluorescence noise.
+
+        v5: smoothed two artefacts that read as 'rendered' rather than
+        'imaged':
+          - per-cell field deposits showed visible 4×4-px square blocks
+            after INTER_LINEAR upscale from the field_scale=4 grid →
+            blur the field at native resolution before upscale and use
+            INTER_CUBIC.
+          - hard angular boundaries between Voronoi pacemaker
+            territories in the OD overlay → soften by adding a small
+            Gaussian blur on the wavefront sum so neighbouring waves
+            fade into each other instead of meeting at a polygon edge.
         """
-        # Per-cell deposited field (point sources at excited cells)
-        field_norm = np.clip(self._camp * self._camp_reporter_gain / 8.0, 0, 1.0)
+        # Per-cell deposited field (point sources at excited cells).
+        # Pre-blur at NATIVE field resolution to round off the 1-cell box
+        # deposits so they don't appear as pixel squares post-upscale.
+        field_smooth = cv2.GaussianBlur(
+            self._camp.astype(np.float32), (0, 0), 1.2,
+            borderType=cv2.BORDER_REFLECT,
+        )
+        field_norm = np.clip(field_smooth * self._camp_reporter_gain / 8.0, 0, 1.0)
         field_8bit = (field_norm * 200).astype(np.float32)
         img = cv2.resize(field_8bit, (self._iw, self._ih),
-                         interpolation=cv2.INTER_LINEAR)
+                         interpolation=cv2.INTER_CUBIC)
 
         # Wavefront band — mirrors OD overlay so the reporter shows the
         # same expanding rings.  Only the bright (positive) part of the
@@ -1018,7 +1085,16 @@ class DictyosteliumSim(SimBase):
         # (cell rounding) and not a reporter feature.
         wave = self._compute_od_wave_overlay()
         if wave is not None:
-            wave_pos = np.maximum(wave, 0)
+            wave_pos = np.maximum(wave, 0).astype(np.float32)
+            # Soften Voronoi territory seams: small Gaussian feather so
+            # waves from adjacent pacemakers blend into each other along
+            # the collision boundary instead of meeting at a hard edge.
+            # ~3 internal-px sigma fades the seam without losing the
+            # ring shape.
+            wave_pos = cv2.GaussianBlur(
+                wave_pos, (0, 0), max(1.0, self.internal_scale * 0.75),
+                borderType=cv2.BORDER_REFLECT,
+            )
             # Scale: peak OD ~22 → reporter band peak ~180
             img = img + (wave_pos * 8.0 * self._camp_reporter_gain).astype(np.float32)
 
