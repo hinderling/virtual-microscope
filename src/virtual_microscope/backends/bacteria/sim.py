@@ -109,8 +109,19 @@ class BacteriaSim(SimBase):
 
         # ── Cold-induced filamentation ──
         # Tracks cumulative elongation per cell at cold temperatures.
-        # Below 10°C, cells grow longer without dividing (max 2× extra length).
+        # Below 10°C, cells grow longer without dividing.
+        # Cap at 5.0 → up to 6× normal length (≈ 9 wp = 0.9 µm-equiv at our
+        # scale). Real cold-shock E. coli filaments reach 5–10× normal
+        # length in 24h at 4°C (Ramos 2014 J Bacteriol; Margolin 2012 on
+        # FtsZ-arrest morphology); the previous v1–v6 cap of 2.0 (3×) was
+        # too low to be visually distinguishable from pre-division cells.
         self._cold_elongation = np.zeros(n_cells, dtype=np.float64)
+        # Per-cell intrinsic curvature for filaments. Real long filaments
+        # bend due to viscous drag + lack of rigid septa; signed so each
+        # filament curves either left or right of its long axis.
+        # Inherited at division with small mutation.
+        self._filament_curvature = self.rng.uniform(
+            -0.35, 0.35, n_cells).astype(np.float64)
 
         # ── Antibiotic disk diffusion ──
         self._antibiotic_disks = []  # list of (cx, cy, radius, strength)
@@ -356,13 +367,15 @@ class BacteriaSim(SimBase):
 
         # Cold-induced filamentation: below 10°C, cells elongate without
         # dividing. Rate: ~0.05 extra length per sim-second at 4°C.
+        # Cap 5.0 → up to 6× normal length (Ramos 2014 J Bacteriol;
+        # Zheng 2024 ASM on cold-shock E. coli filament length).
         temp = self._get_temperature()
         if temp < 10.0:
             rate = 0.05 * dt * (10.0 - temp) / 6.0  # max at 4°C
             n_alive = self.alive.sum()
             if n_alive > 0 and len(self._cold_elongation) == len(self.alive):
                 self._cold_elongation[self.alive] = np.minimum(
-                    self._cold_elongation[self.alive] + rate, 2.0)  # max 3× total
+                    self._cold_elongation[self.alive] + rate, 5.0)  # 6× total
 
         # Z-drift accumulation
         self._accumulate_z_drift(dt)
@@ -654,6 +667,17 @@ class BacteriaSim(SimBase):
         self._cold_elongation[i] = 0.0  # parent resets too
         self._cold_elongation = np.append(self._cold_elongation, 0.0)
 
+        # Inherit filament curvature with small mutation; sign can flip in
+        # daughter (sister cells often bend in different directions because
+        # initial growth fluctuations are independent post-division).
+        parent_curv = self._filament_curvature[i]
+        if self.rng.random() < 0.3:
+            new_curv = -parent_curv + self.rng.normal(0, 0.05)
+        else:
+            new_curv = parent_curv + self.rng.normal(0, 0.05)
+        new_curv = float(np.clip(new_curv, -0.35, 0.35))
+        self._filament_curvature = np.append(self._filament_curvature, new_curv)
+
         # In colony mode: daughter immediately joins parent's colony
         if self.colony_mode:
             if self.colony_id[i] >= 0:
@@ -703,6 +727,133 @@ class BacteriaSim(SimBase):
         pts = self._capsule_pts(cx, cy, half_len, half_wid, angle_rad, n_cap)
         cv2.fillPoly(img, [pts], color)
 
+    def _is_filament(self, cell_idx) -> bool:
+        """True if this cell has elongated enough to render as a curved
+        filament rather than a single straight capsule.
+        """
+        if cell_idx >= len(self._cold_elongation):
+            return False
+        return self._cold_elongation[cell_idx] > 1.5
+
+    def _filament_polyline(self, cell_idx, length, n_segments=None):
+        """Return a list of (cx, cy, angle_rad) for n_segments overlapping
+        capsule segments that together form a slightly curved filament.
+
+        Curvature comes from `_filament_curvature[cell_idx]`. Total
+        length is preserved (segments overlap by ~30%).
+        """
+        if n_segments is None:
+            # ~one segment per 0.8 wp of cell length, capped 4..14.
+            # More segments → smoother curve approximation; fewer →
+            # visible bead-on-string artifact at high mag.
+            n_segments = int(np.clip(length / (0.8 * self.internal_scale), 4, 14))
+        cx0 = self._s(self.x[cell_idx])
+        cy0 = self._s(self.y[cell_idx])
+        theta0 = float(self.theta[cell_idx]) if cell_idx < len(self.theta) else 0.0
+        kappa = float(self._filament_curvature[cell_idx]) if cell_idx < len(self._filament_curvature) else 0.0
+        # Total angular sweep of the arc: kappa * cold_elongation gives
+        # more bend for longer filaments. Cap to ±0.6 rad (~34°).
+        cold_e = float(self._cold_elongation[cell_idx]) if cell_idx < len(self._cold_elongation) else 0.0
+        sweep = float(np.clip(kappa * (1.0 + cold_e * 0.6), -0.6, 0.6))
+        # Per-segment length (with ~80% overlap so the chain is solid).
+        # High overlap is necessary at internal_scale=4 to avoid the
+        # bead-on-string look at high mag — a curved tube needs the
+        # segments to span well past their own midpoints.
+        seg_full = length / n_segments
+        seg_len = seg_full * 1.80
+        out = []
+        for k in range(n_segments):
+            # Position along arc: t goes from -0.5 to +0.5
+            t = (k + 0.5) / n_segments - 0.5
+            # Local tangent angle on the arc
+            angle = theta0 + sweep * t
+            # Position at this arc parameter — integrate tangent
+            # (small-angle approx: midpoint ≈ chord)
+            # Use circular arc geometry: radius R = length / |sweep|
+            # if sweep != 0; else straight line
+            if abs(sweep) > 1e-3:
+                R = length / sweep
+                # Center of arc is perpendicular to chord midpoint
+                # Approximate position with tangent integration
+                a_t = theta0 + sweep * t
+                # offset from cx0,cy0 along arc
+                dx = R * (np.sin(a_t) - np.sin(theta0 - sweep / 2 * (n_segments - 1) / n_segments))
+                dy = -R * (np.cos(a_t) - np.cos(theta0 - sweep / 2 * (n_segments - 1) / n_segments))
+                # Recenter on cell midpoint (subtract midpoint of arc)
+                # Compute midpoint over all segments
+            # Simpler: compute position by chord segments
+            # (recompute below using cumulative sum)
+            out.append((angle, t * length, seg_len))
+        # Now compute actual (cx, cy) for each segment by walking along
+        # the polyline starting from a tail end.
+        result = []
+        # Tail endpoint: start at -length/2 along theta0
+        # Walk segment by segment using each segment's local angle
+        # To keep midpoint at (cx0, cy0), do a forward + backward pass
+        # First compute positions assuming start at origin
+        positions = [(0.0, 0.0)]
+        for k in range(n_segments):
+            angle, _, _ = out[k]
+            step = length / n_segments
+            xprev, yprev = positions[-1]
+            positions.append((xprev + step * np.cos(angle),
+                              yprev + step * np.sin(angle)))
+        # Recenter so the polyline midpoint == (cx0, cy0)
+        mid_x = (positions[0][0] + positions[-1][0]) / 2
+        mid_y = (positions[0][1] + positions[-1][1]) / 2
+        for k in range(n_segments):
+            (x_a, y_a) = positions[k]
+            (x_b, y_b) = positions[k + 1]
+            # Segment center
+            sx = (x_a + x_b) / 2 - mid_x + cx0 / 1
+            sy = (y_a + y_b) / 2 - mid_y + cy0 / 1
+            angle, _, seg_len = out[k]
+            result.append((int(round(sx)), int(round(sy)), angle, seg_len))
+        return result
+
+    def _draw_filament_chain(self, img, cell_idx, half_len, half_wid,
+                             color, halo_pad=0):
+        """Draw a curved filament as a chain of overlapping capsule
+        segments. Used for cold-shock filaments that visually bend.
+        """
+        length = 2 * half_len
+        # Segments of length seg_len each, drawn as small capsules
+        polyline = self._filament_polyline(cell_idx, length)
+        for (sx, sy, angle, seg_len) in polyline:
+            self._draw_capsule(img, sx, sy,
+                               int(seg_len / 2 + halo_pad),
+                               half_wid + halo_pad, angle, color, n_cap=6)
+        return polyline
+
+    def _draw_filament_septa(self, img, cell_idx, half_len, half_wid,
+                             color):
+        """Draw faint perpendicular constrictions along filament — these
+        are the FtsZ rings that initiated division but couldn't complete
+        because cell-cycle inhibition (e.g. SOS or cold) blocks the
+        full septum closure (Margolin 2012 Nat Rev Microbiol).
+        """
+        length = 2 * half_len
+        # Number of incomplete septa: roughly 1 per 1 µm equiv
+        # cold_elongation ~5.0 → length ~6× → ~5 septa
+        cold_e = float(self._cold_elongation[cell_idx]) if cell_idx < len(self._cold_elongation) else 0.0
+        n_septa = int(min(8, max(0, cold_e * 1.0)))
+        if n_septa < 1:
+            return
+        polyline = self._filament_polyline(cell_idx, length)
+        # Place septa at ~uniform fractional positions along the chain
+        for k in range(n_septa):
+            f = (k + 1) / (n_septa + 1)  # 0..1 along filament
+            # Find which segment this falls in
+            seg_idx = int(f * len(polyline))
+            seg_idx = min(seg_idx, len(polyline) - 1)
+            sx, sy, angle, _ = polyline[seg_idx]
+            perp = angle + np.pi / 2
+            px0 = int(sx + np.cos(perp) * half_wid)
+            py0 = int(sy + np.sin(perp) * half_wid)
+            px1 = int(sx - np.cos(perp) * half_wid)
+            py1 = int(sy - np.sin(perp) * half_wid)
+            cv2.line(img, (px0, py0), (px1, py1), color, 1, cv2.LINE_AA)
+
     def _cell_size_px(self, cell_idx=None):
         """Rod dimensions in internal pixels.
 
@@ -722,8 +873,9 @@ class BacteriaSim(SimBase):
                 progress = 1.0 - self.division_timer[cell_idx] / (self.division_time * 0.3)
                 length = int(length * (1.0 + 0.5 * progress))  # up to 50% longer
             # Cold-induced filamentation: below 10°C, division is blocked
-            # and cells elongate without dividing. Filament length grows with
-            # cumulative time spent at low temperature (up to 3× normal length).
+            # and cells elongate without dividing. Filament length grows
+            # with cumulative time at low T (up to 6× normal — matching
+            # Ramos 2014 / Zheng 2024 cold-shock E. coli filaments).
             if hasattr(self, '_cold_elongation') and cell_idx < len(self._cold_elongation):
                 length = int(length * (1.0 + self._cold_elongation[cell_idx]))
         else:
@@ -842,6 +994,35 @@ class BacteriaSim(SimBase):
             cx, cy = self._s(self.x[i]), self._s(self.y[i])
             angle_rad = float(self.theta[i]) if i < len(self.theta) else 0.0
             hl, hw = length // 2, width // 2
+
+            # ── Cold-filament path: render long curved chain ──
+            # Real cold-shock filaments don't stay rigid sticks — viscous
+            # drag + lack of complete septa let them bow visibly
+            # (Margolin 2012 Nat Rev Microbiol Fig 3; Ramos 2014 J Bact
+            # Fig 1). Switch rendering when cold_elongation > 1.5
+            # (i.e. cell length > 2.5× normal).
+            if self._is_filament(i):
+                # Outer diffuse halo: chain of soft halo segments
+                self._draw_filament_chain(img, i, hl, hw,
+                                          (165, 165, 165),
+                                          halo_pad=halo_pad + 2)
+                # Inner bright halo
+                self._draw_filament_chain(img, i, hl, hw,
+                                          (195, 195, 195),
+                                          halo_pad=halo_pad)
+                # Cell body 3-layer
+                self._draw_filament_chain(img, i, hl, hw, (50, 50, 50))
+                # Mid layer (slightly thinner)
+                self._draw_filament_chain(img, i, hl, hw - 1, (68, 68, 68))
+                # Shade-off (thinner still)
+                self._draw_filament_chain(img, i, hl,
+                                          max(0, hw * 2 // 3),
+                                          (82, 82, 82))
+                # Incomplete septa: bright perpendicular constrictions
+                # at ~regular intervals along the filament. Visual
+                # signature of FtsZ-arrested cells (Margolin 2012).
+                self._draw_filament_septa(img, i, hl, hw, (115, 115, 115))
+                continue
 
             # Outer diffuse halo (slightly elliptical — wider perpendicular
             # to long axis where the refractive index gradient is steepest)
@@ -984,11 +1165,30 @@ class BacteriaSim(SimBase):
                                         base + int(self._noise_rng.integers(-15, 15))))
 
             if brightness > 0:
+                halo_pad = max(2, self.internal_scale // 2)
+                halo_bright = max(0, brightness // 6)
+
+                # Cold-filament path: chain of curved capsules for GFP
+                if self._is_filament(i):
+                    if halo_bright > 4:
+                        self._draw_filament_chain(
+                            img, i, length // 2, width // 2,
+                            (halo_bright, halo_bright, halo_bright),
+                            halo_pad=halo_pad)
+                    self._draw_filament_chain(
+                        img, i, length // 2, width // 2,
+                        (brightness, brightness, brightness))
+                    # Nucleoid-exclusion: dimmer midline along each segment
+                    dim_center = max(0, brightness - 25)
+                    if dim_center > 0:
+                        self._draw_filament_chain(
+                            img, i, length // 2, max(0, width // 3),
+                            (dim_center, dim_center, dim_center))
+                    continue
+
                 # Diffuse halo (out-of-focus cell contribution at adjacent
                 # z-planes — visible as a soft glow around bright cells at
                 # high NA).
-                halo_pad = max(2, self.internal_scale // 2)
-                halo_bright = max(0, brightness // 6)
                 if halo_bright > 4:
                     self._draw_capsule(img, cx, cy,
                                        length // 2 + halo_pad,
@@ -1066,6 +1266,40 @@ class BacteriaSim(SimBase):
             # weakly to RNA + has membrane background; visible under high
             # exposure as a dim cell silhouette).
             cyto_dim = int(28 + self._noise_rng.integers(-4, 4))
+
+            # Cold-filament path: cytoplasm renders as curved chain.
+            # Real cold-shock filaments contain multiple distributed
+            # nucleoids because DNA replication continues even when
+            # division is blocked (Bakshi 2014; Fishov & Norris 1999) —
+            # so we draw N evenly-spaced nucleoid lobes along the chain.
+            if self._is_filament(i):
+                self._draw_filament_chain(
+                    img, i, length // 2, max(1, width // 2),
+                    (cyto_dim, cyto_dim, cyto_dim))
+                # Per-cell brightness still drawn from cycle dist
+                cell_rng = np.random.default_rng((i * 2246822519) & 0xFFFFFFFF)
+                u = float(cell_rng.random())
+                cycle_phase = 1.0 - (self.division_timer[i] / max(1.0, self.division_time))
+                dna_factor = 0.55 + 0.55 * cycle_phase + 0.30 * u
+                base_bright = int(np.clip(195 * dna_factor, 60, 255))
+                # Number of distributed nucleoids: ~1 per ~3 wp of length
+                # (≈ 1 per µm-equivalent — Wery 2001 nucleoid spacing)
+                cold_e = float(self._cold_elongation[i])
+                n_nuc = int(min(8, max(2, 2 + int(cold_e))))
+                polyline = self._filament_polyline(i, length)
+                for k in range(n_nuc):
+                    f = (k + 0.5) / n_nuc
+                    seg_idx = min(int(f * len(polyline)), len(polyline) - 1)
+                    sx, sy, seg_a, _ = polyline[seg_idx]
+                    nuc_hl = max(2, int(length * 0.35 / n_nuc * 2))
+                    nuc_hw = max(1, int(width * 0.42))
+                    lobe_bright = int(np.clip(
+                        base_bright + self._noise_rng.integers(-15, 15),
+                        50, 255))
+                    self._draw_capsule(img, sx, sy, nuc_hl, nuc_hw, seg_a,
+                                       (lobe_bright, lobe_bright, lobe_bright))
+                continue
+
             self._draw_capsule(img, cx, cy,
                                max(1, length // 2), max(1, width // 2),
                                angle_rad, (cyto_dim, cyto_dim, cyto_dim))
