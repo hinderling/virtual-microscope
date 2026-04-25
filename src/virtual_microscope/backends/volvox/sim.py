@@ -92,6 +92,13 @@ class VolvoxSim(SimBase):
         self.n_somatic = n_somatic
         self.n_gonidia = n_gonidia
         self.colony_radius = colony_radius
+        # Daughter-colony count: real mature V. carteri carries 8-16 nested
+        # juveniles (Hoops 2006 Curr Top Dev Biol; Kirk 1998 monograph fig 1.3).
+        # The legacy `n_gonidia` parameter is kept for backwards compatibility
+        # of the API but the rendered juvenile count is what biologists see in
+        # 10x BF. Render a separate juvenile population whose count is decoupled
+        # from `n_gonidia` and lives between 8 and 16.
+        n_juvenile = int(np.clip(self.rng.integers(8, 17), 8, 16))
         self._ivw = viewport_width * internal_scale   # internal viewport width
         self._ivh = viewport_height * internal_scale   # internal viewport height
         self.seed = seed
@@ -150,6 +157,42 @@ class VolvoxSim(SimBase):
         self.gonidia_brightness = self.rng.uniform(0.8, 1.0, n_gonidia)
         self.somatic_radius_px = 2.5  # rendered dot size at 40x
         self.gonidia_radius_px = 6.0  # larger reproductive cells
+
+        # ── Juvenile (daughter) colonies — the visually defining feature
+        # of mature V. carteri at 10x. Each juvenile is a small hollow
+        # sphere of its own (radius ~ 0.18-0.28 R parent), positioned
+        # in the parent's interior, distributed roughly uniformly through
+        # the volume but not overlapping the outer surface. Rendered as
+        # nested spheres with their own thin shell + bright chlorophyll.
+        # Refs: Solari et al. 2006 PNAS (germ-soma division); Kirk 1998
+        # Volvox: Molecular-Genetic Origins fig 1.3.
+        self.n_juvenile = n_juvenile
+        # Sample positions on a ring within the parent (avoids overlap)
+        jr_local = np.zeros((n_juvenile, 3))
+        for i in range(n_juvenile):
+            for _attempt in range(20):
+                # Random direction, radius 0.30-0.55 R parent
+                dr = self.rng.normal(0, 1, 3)
+                dr /= np.linalg.norm(dr) + 1e-12
+                rad = self.rng.uniform(0.30, 0.55) * colony_radius
+                cand = dr * rad
+                # Reject if too close to existing juveniles
+                if i == 0 or all(
+                    np.linalg.norm(cand - jr_local[k]) >
+                    colony_radius * 0.30 for k in range(i)
+                ):
+                    jr_local[i] = cand
+                    break
+            else:
+                jr_local[i] = cand  # accept last candidate after 20 tries
+        self._juvenile_local = jr_local
+        # Per-juvenile radius — V. carteri juveniles range from very small
+        # gonidia (~5µm) to nearly-mature pre-release juveniles (~25% parent)
+        self._juvenile_radius = self.rng.uniform(
+            0.10, 0.26, n_juvenile
+        ) * colony_radius
+        # Per-juvenile somatic-cell density (~50 cells per medium juvenile)
+        self._juvenile_brightness = self.rng.uniform(0.85, 1.15, n_juvenile)
 
         # Chloroplast eccentric offset — real Chlamydomonas/Volvox somatic
         # cells have a single cup-shaped chloroplast displaced toward the
@@ -309,6 +352,7 @@ class VolvoxSim(SimBase):
         R = _rotation_matrix(self.colony_axis, self.rotation_angle)
         somatic_rotated = (R @ self._somatic_local.T).T
         gonidia_rotated = (R @ self._gonidia_local.T).T
+        juvenile_rotated = (R @ self._juvenile_local.T).T
 
         # Also rotate chloroplast / eyespot tangent vectors so they
         # co-rotate with the cells. Cached on self for renderers.
@@ -318,6 +362,7 @@ class VolvoxSim(SimBase):
         # Translate to colony position
         somatic_world = somatic_rotated + self.colony_pos
         gonidia_world = gonidia_rotated + self.colony_pos
+        self._juvenile_world = juvenile_rotated + self.colony_pos
 
         return somatic_world, gonidia_world
 
@@ -449,27 +494,65 @@ class VolvoxSim(SimBase):
             brightness = self.somatic_brightness[i] * 260.0 * opacity
             r = max(1, int(self.somatic_radius_px * mag * s))
 
-            # Eccentric cup-shape: shift the bright lobe in the chloroplast
-            # tangent direction. At low mag the offset collapses to subpixel
-            # so cells still look like dots; at 40x/100x the cup asymmetry
-            # becomes visible.
+            # Eccentric cup-shape (chloroplast on outside of somatic cell;
+            # Hoops 2006 Curr Top Dev Biol fig 2). Subpixel offset is
+            # accumulated in float so it survives at 20x/40x where the
+            # offset is a fraction of an internal-scale pixel.
             offset_px = max(0.6, self.somatic_radius_px * mag * s * 0.55)
             cdx = self._chloro_dir_world[i, 0]
             cdy = self._chloro_dir_world[i, 1]
-            ox_cup = int(cdx * offset_px)
-            oy_cup = int(cdy * offset_px)
+            ox_cup_f = cdx * offset_px
+            oy_cup_f = cdy * offset_px
 
             if sigma < 0.5:
-                # In-focus: bright crescent at the chloroplast lobe + dim
-                # halo over the cell body
-                self._add_circle(acc, x + ox_cup, y + oy_cup, r,
-                                 brightness * 1.05)
-                self._add_circle(acc, x, y, max(r + 1, int(r * 1.6)),
-                                 brightness * 0.30)
+                # Render as anti-aliased gaussian-radial cup at sub-pixel
+                # offset using the float accumulator. The cup is brighter
+                # on the offset side (lobe) and dimmer on the centre side.
+                cx_lobe = x + ox_cup_f
+                cy_lobe = y + oy_cup_f
+                # Render extent: ~1.6 r so the crescent + body halo overlap
+                rr = max(2, int(r * 1.8))
+                yy0 = max(0, int(y - rr)); yy1 = min(ih, int(y + rr + 1))
+                xx0 = max(0, int(x - rr)); xx1 = min(iw, int(x + rr + 1))
+                if yy0 < yy1 and xx0 < xx1:
+                    yy, xx = np.ogrid[yy0:yy1, xx0:xx1]
+                    # Distance from lobe centre (chloroplast cup bright pole)
+                    d_lobe = np.sqrt(
+                        (xx - cx_lobe) ** 2 + (yy - cy_lobe) ** 2
+                    ).astype(np.float32)
+                    # Distance from cell centre (basal pole — dim, no chl)
+                    d_cell = np.sqrt(
+                        (xx - x) ** 2 + (yy - y) ** 2
+                    ).astype(np.float32)
+                    # Lobe brightness: gaussian peaked at lobe centre,
+                    # σ ~ 0.6 r so the crescent has visible width
+                    sig_lobe = max(0.8, 0.6 * r)
+                    lobe = brightness * 1.20 * np.exp(
+                        -d_lobe ** 2 / (2 * sig_lobe ** 2)
+                    )
+                    # Cup masking: suppress signal on the basal-pole side
+                    # by multiplying with a sigmoid that's bright on the
+                    # lobe side and dim on the centre→opposite side.
+                    # Project (xx-x, yy-y) onto unit lobe direction.
+                    if cdx * cdx + cdy * cdy > 1e-6:
+                        ux, uy = cdx, cdy
+                        ulen = np.sqrt(ux * ux + uy * uy)
+                        ux, uy = ux / ulen, uy / ulen
+                        proj = ((xx - x) * ux + (yy - y) * uy) / max(1.0, r)
+                        cup_mask = 0.40 + 0.60 / (1 + np.exp(-2.5 * proj))
+                        lobe = lobe * cup_mask
+                    # Cell-body soft halo (dim, symmetric — represents
+                    # weak cytoplasm autofluorescence)
+                    halo = brightness * 0.20 * np.exp(
+                        -d_cell ** 2 / (2 * (r * 1.1) ** 2)
+                    )
+                    in_cell = d_cell < rr
+                    acc[yy0:yy1, xx0:xx1][in_cell] += (lobe + halo)[in_cell]
             else:
+                # Out of focus: smooth blur, lose the cup geometry
                 blur_r = max(r + 1, int(r + sigma * mag * s * 0.6))
-                self._add_circle(acc, x + ox_cup, y + oy_cup, blur_r,
-                                 brightness * 0.55)
+                self._add_circle(acc, x + int(ox_cup_f), y + int(oy_cup_f),
+                                 blur_r, brightness * 0.55)
 
         vp_gon = self._world_to_internal(gonidia_world)
         for i in range(self.n_gonidia):
@@ -493,6 +576,39 @@ class VolvoxSim(SimBase):
             else:
                 blur_r = max(r + 1, int(r + sigma * mag * s * 0.5))
                 self._add_circle(acc, x, y, blur_r, brightness * 0.5)
+
+        # ── Juvenile colonies — each glows as its own chlorophyll-rich
+        # nested sphere. Renders the diagnostic V. carteri "inner spheres"
+        # signature visible at 10x.
+        vp_juv = self._world_to_internal(self._juvenile_world)
+        for i in range(self.n_juvenile):
+            jx, jy = int(vp_juv[i, 0]), int(vp_juv[i, 1])
+            jr_world = self._juvenile_radius[i]
+            jr = max(2, int(jr_world * mag * s))
+            if jx < -jr - 5 or jx >= iw + jr + 5 or \
+               jy < -jr - 5 or jy >= ih + jr + 5:
+                continue
+            opacity, sigma = self._cell_visibility(self._juvenile_world[i, 2])
+            if opacity < 0.05:
+                continue
+
+            yy0 = max(0, jy - jr - 2)
+            yy1 = min(ih, jy + jr + 3)
+            xx0 = max(0, jx - jr - 2)
+            xx1 = min(iw, jx + jr + 3)
+            if yy0 >= yy1 or xx0 >= xx1:
+                continue
+            yy, xx = np.ogrid[yy0:yy1, xx0:xx1]
+            dd = np.sqrt((xx - jx) ** 2 + (yy - jy) ** 2).astype(np.float32)
+            j_in = dd < jr
+            # Hollow-sphere chlorophyll integration: bright at rim
+            # (longest tangential path through juvenile shell) + softer
+            # centre (front+back caps stack)
+            j_haze = self._juvenile_brightness[i] * 90.0 * opacity * (
+                np.exp(-((dd - jr * 0.92) ** 2) / (2 * (max(1.0, jr * 0.18)) ** 2))
+                + 0.45 * np.exp(-(dd ** 2) / (2 * (max(1.0, jr * 0.55)) ** 2))
+            )
+            acc[yy0:yy1, xx0:xx1][j_in] += j_haze[j_in]
 
         g = np.clip(acc, 0, 255).astype(np.uint8)
         img = np.zeros((ih, iw, 3), dtype=np.uint8)
@@ -605,6 +721,35 @@ class VolvoxSim(SimBase):
                 acc[yy0:yy1, xx0:xx1] += base_val * 0.45 * disk
             else:
                 acc[yy0:yy1, xx0:xx1] += base_val * disk
+
+        # 4) Juvenile colonies — each has its own pherophorin envelope
+        # (developing daughter colony's ECM). Renders as bright nested
+        # rings inside the parent: this is the key V. carteri PhII:YFP
+        # signal pattern (Heyde et al. 2020 confocal microscopy).
+        vp_juv = self._world_to_internal(self._juvenile_world)
+        for i in range(self.n_juvenile):
+            jx, jy = int(vp_juv[i, 0]), int(vp_juv[i, 1])
+            jr_world = self._juvenile_radius[i]
+            jr = max(2, int(jr_world * mag * s))
+            if jx < -jr - 5 or jx >= iw + jr + 5 or \
+               jy < -jr - 5 or jy >= ih + jr + 5:
+                continue
+            opacity, sigma = self._cell_visibility(self._juvenile_world[i, 2])
+            if opacity < 0.05:
+                continue
+
+            yy0 = max(0, jy - jr - 2); yy1 = min(ih, jy + jr + 3)
+            xx0 = max(0, jx - jr - 2); xx1 = min(iw, jx + jr + 3)
+            if yy0 >= yy1 or xx0 >= xx1:
+                continue
+            yy, xx = np.ogrid[yy0:yy1, xx0:xx1]
+            dd = np.sqrt((xx - jx) ** 2 + (yy - jy) ** 2).astype(np.float32)
+            ring_sigma = max(1.0, jr * 0.12)
+            ring = (
+                self._juvenile_brightness[i] * 110.0 * opacity *
+                np.exp(-((dd - jr) ** 2) / (2 * ring_sigma ** 2))
+            )
+            acc[yy0:yy1, xx0:xx1] += ring
 
         g = np.clip(acc, 0, 255).astype(np.uint8)
         img = np.zeros((ih, iw, 3), dtype=np.uint8)
@@ -781,6 +926,82 @@ class VolvoxSim(SimBase):
             cv2.circle(img, (x, y), inner_r,
                        (inner_gray, inner_gray + 4, inner_gray),
                        -1, cv2.LINE_AA)
+
+        # --- Juvenile colonies (nested daughter spheres) ---
+        # Mature V. carteri carries 8-16 juveniles inside, each a small
+        # hollow sphere of its own. They appear as distinct nested rings
+        # at 10x and are the diagnostic visual feature of the species.
+        # Render as: bright phase halo + dark thin shell + speckled interior
+        # (own somatic cells) + slightly darker centre.
+        vp_juv = self._world_to_internal(self._juvenile_world)
+        # Sort by Z so back juveniles render before front
+        zorder = np.argsort(self._juvenile_world[:, 2])[::-1]
+        for i in zorder:
+            jx, jy = int(vp_juv[i, 0]), int(vp_juv[i, 1])
+            jr_world = self._juvenile_radius[i]
+            jr = max(2, int(jr_world * mag * s))
+            if jx < -jr - 10 or jx >= iw + jr + 10 or \
+               jy < -jr - 10 or jy >= ih + jr + 10:
+                continue
+            opacity, sigma = self._cell_visibility(self._juvenile_world[i, 2])
+            if opacity < 0.08:
+                continue
+
+            # Hollow-sphere shading: dark rim + light interior
+            yy0 = max(0, jy - jr - 2)
+            yy1 = min(ih, jy + jr + 3)
+            xx0 = max(0, jx - jr - 2)
+            xx1 = min(iw, jx + jr + 3)
+            if yy0 >= yy1 or xx0 >= xx1:
+                continue
+            yy, xx = np.ogrid[yy0:yy1, xx0:xx1]
+            dd = np.sqrt((xx - jx) ** 2 + (yy - jy) ** 2).astype(np.float32)
+            j_in = dd < jr
+            roi = img[yy0:yy1, xx0:xx1]
+            # Subtract a darkening proportional to optical thickness through
+            # juvenile shell so the rim is darker than centre — same hollow-
+            # sphere optics as parent
+            j_thick = np.zeros_like(dd)
+            j_in_thick = dd < jr
+            r2 = (jr * 0.85) ** 2
+            in_shell = (dd < jr) & (dd >= jr * 0.85)
+            j_thick[in_shell] = 2.0 * np.sqrt(np.maximum(0.0, jr ** 2 - dd[in_shell] ** 2))
+            inner = dd < jr * 0.85
+            j_thick[inner] = 2.0 * (
+                np.sqrt(np.maximum(0.0, jr ** 2 - dd[inner] ** 2))
+                - np.sqrt(np.maximum(0.0, r2 - dd[inner] ** 2))
+            )
+            t_max_j = j_thick.max() if j_thick.max() > 0 else 1.0
+            j_dark = (j_thick / t_max_j) * (24.0 * opacity)
+            for c in range(3):
+                ch = roi[:, :, c].astype(np.float32)
+                ch[j_in_thick] -= j_dark[j_in_thick]
+                roi[:, :, c] = np.clip(ch, 0, 255).astype(np.uint8)
+
+            # Sprinkle a few small dark dots inside (juvenile somatic cells)
+            jrng = np.random.default_rng(self.seed + 1000 + int(i))
+            n_inner = max(6, int(20 * (jr_world / self.colony_radius) * 6))
+            for _ in range(n_inner):
+                # Pick random position on juvenile surface, projected
+                phi = jrng.uniform(0, 2 * np.pi)
+                cos_t = jrng.uniform(-1, 1)
+                sin_t = np.sqrt(max(0.0, 1.0 - cos_t * cos_t))
+                px = jx + int(jr * 0.92 * sin_t * np.cos(phi))
+                py = jy + int(jr * 0.92 * sin_t * np.sin(phi))
+                if 0 <= px < iw and 0 <= py < ih:
+                    pr = max(1, int(0.6 * mag * s))
+                    pg = max(60, int(115 - 50 * opacity))
+                    cv2.circle(img, (px, py), pr, (pg, pg + 3, pg),
+                               -1, cv2.LINE_AA)
+
+            # Bright phase halo just outside the juvenile (interface at
+            # juvenile ECM / parent ECM)
+            halo_w = max(1, int(s))
+            j_halo = (dd >= jr) & (dd < jr + halo_w + 1)
+            for c in range(3):
+                ch = roi[:, :, c].astype(np.int16)
+                ch[j_halo] = np.minimum(255, ch[j_halo] + int(18 * opacity))
+                roi[:, :, c] = ch.astype(np.uint8)
 
         return img
 
