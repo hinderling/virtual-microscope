@@ -744,12 +744,11 @@ class ColonySim:
     def _draw_colony_bf(self, img, colony):
         """Draw a single colony on the brightfield image.
 
-        Real top-down colony optics (reflected light): the convex agar-air
-        interface acts as a small lens. Light hitting the dome refracts
-        toward the center, producing a *bright* refractive halo at the rim
-        with a slightly darker pigment annulus just inside. This is the
-        opposite of the previous "dark shadow ring" which made colonies
-        look like printed dots.
+        v4 — replace separate hard cv2.circle halo + dark-rim dome (which
+        together made a visible bright-ring/dark-ring/bright-center
+        bullseye) with a continuous brightness profile: agar background →
+        smooth Gaussian outer glow (halo) → colony body shading. No
+        intermediate dip; no hard pixel rings.
         """
         x, y = int(colony["x"]), int(colony["y"])
         r = max(1, int(colony["radius"]))
@@ -758,31 +757,56 @@ class ColonySim:
 
         if colony["is_blue"]:
             base_val = int(COLONY_BLUE * brightness)
-            # Blue colonies still get a small bright refraction ring
-            halo_val = min(255, int(AGAR_LB + 28))
+            halo_amp = 14.0  # gentler glow on dark colonies
         else:
             # Ensure minimum contrast above agar background (~200)
             base_val = max(AGAR_LB + 15, int(COLONY_WHITE * brightness))
-            # Bright refractive edge (catchlight) — a few gray levels above agar
-            halo_val = min(255, int(AGAR_LB + 22 + 8 * brightness))
+            halo_amp = 22.0 + 8.0 * brightness
 
-        # Refractive halo (replaces the old dark shadow ring): a single
-        # bright outer pixel ring 1-2 px outside the colony edge.
-        halo_thick = 1 if r <= 5 else 2
-        cv2.circle(img, (x, y), r + halo_thick, halo_val, halo_thick)
+        # Smooth refractive halo — Gaussian glow centered on the colony
+        # extending 2-3 px outside, fading INTO the colony rim (so the
+        # rim is bright, not dark). This eliminates the "bright-ring +
+        # dark-ring + bright-center" bullseye combo.
+        self._draw_halo_glow(img, x, y, r, halo_amp)
 
         if morphology == "punctiform":
-            # Tiny circular colony
-            cv2.circle(img, (x, y), r, base_val, -1)
+            # Tiny rounded colony — small dome, no separate halo ring
+            cv2.circle(img, (x, y), r, int(np.clip(base_val * 0.96, 0, 255)), -1)
         elif morphology == "circular":
-            # Smooth round colony with slight dome effect
             self._draw_dome_colony(img, x, y, r, base_val)
         elif morphology == "irregular":
-            # Slightly irregular edges
             self._draw_irregular_colony(img, x, y, r, base_val, colony["idx"])
         elif morphology == "spreading":
-            # Large with fuzzy edges
             self._draw_spreading_colony(img, x, y, r, base_val, colony["idx"])
+
+    def _draw_halo_glow(self, img, x, y, r, amplitude):
+        """Smooth refractive-halo glow as additive Gaussian outside colony.
+
+        Real plate photographs show a soft brightness lift around each
+        colony (agar meniscus refraction) that fades smoothly back to
+        background — not a 1-2 px hard ring. By making the glow strongest
+        right at the rim and falling off outward over ~r/2 px, the colony
+        body's rim gets brightened too, so there's no dark-rim dip
+        between the halo and the dome.
+        """
+        glow_r = r + max(2, int(r * 0.45))
+        pad = glow_r + 1
+        x0, x1 = max(0, x - pad), min(img.shape[1], x + pad + 1)
+        y0, y1 = max(0, y - pad), min(img.shape[0], y + pad + 1)
+        if x1 <= x0 or y1 <= y0:
+            return
+        yy, xx = np.ogrid[y0 - y:y1 - y, x0 - x:x1 - x]
+        dist = np.sqrt(xx * xx + yy * yy).astype(np.float32)
+        # Glow profile: peak at the rim (dist == r), fall off to 0 at r-1
+        # inward and at glow_r outward. Used as an *additive* lift, only
+        # outside the colony body (so the dome shading owns the inside).
+        sigma_out = max(1.5, float(r) * 0.30)
+        outer = np.exp(-((dist - r) / sigma_out) ** 2) * amplitude
+        outer = np.where(dist >= r, outer, 0.0)
+        outer = np.where(dist <= glow_r, outer, 0.0)
+        roi = img[y0:y1, x0:x1].astype(np.float32)
+        roi += outer
+        img[y0:y1, x0:x1] = np.clip(roi, 0, 255).astype(np.uint8)
 
     def _draw_dome_colony(self, img, x, y, r, base_val):
         """Draw a circular colony with smooth dome shading + surface texture.
@@ -822,10 +846,12 @@ class ColonySim:
         height = np.where(d_norm < 1.0,
                           np.sqrt(np.clip(1.0 - d_norm * d_norm, 0.0, 1.0)) ** 0.6,
                           0.0)
-        # Map height in [0,1] → brightness range [0.85, 1.05] of base_val.
-        # This gives a smooth dome (~20% gradient across colony) with no
-        # visible step edges. Center catchlight slightly brighter than rim.
-        dome = base_val * (0.85 + 0.20 * height)
+        # v4: brightness range [0.94, 1.05] of base_val — much shallower
+        # dome gradient (~11%, well above visibility threshold but no
+        # longer creating a visible "dark rim" against the bright halo
+        # glow). Real top-down colonies on LB have a subtle dome, not a
+        # strong center hot-spot.
+        dome = base_val * (0.94 + 0.11 * height)
 
         # Per-colony surface stipple — real colony bodies are not flat
         # fills; they have polysaccharide micro-texture / sub-pixel
@@ -888,7 +914,7 @@ class ColonySim:
         height = np.where(d_norm < 1.0,
                           np.sqrt(np.clip(1.0 - d_norm * d_norm, 0.0, 1.0)) ** 0.55,
                           0.0)
-        dome = base_val * (0.82 + 0.22 * height)
+        dome = base_val * (0.92 + 0.13 * height)  # v4: shallower gradient, no bright center pop
 
         col_rng = np.random.default_rng(seed=int(x * 7919 + y * 31 + r + 17))
         stipple = col_rng.normal(0.0, 4.5, dist.shape).astype(np.float32)
@@ -941,7 +967,7 @@ class ColonySim:
         height = np.where(d_norm < 1.0,
                           np.sqrt(np.clip(1.0 - d_norm * d_norm, 0.0, 1.0)) ** 0.5,
                           0.0)
-        dome = base_val * (0.78 + 0.22 * height)
+        dome = base_val * (0.90 + 0.13 * height)  # v4: gentler dome
 
         # Thinner, more transparent at the edge (sparse spreading mat)
         edge_alpha = np.clip(1.0 - np.clip((dist - r * 0.6) / max(1.0, r * 0.55), 0.0, 1.0), 0.0, 1.0)
