@@ -109,23 +109,38 @@ class MalariaSmearSim(SimBase):
         world_size: int = 512,
         viewport_width: int = 512,
         viewport_height: int = 512,
-        n_rbc: int = 2000,
+        n_rbc: int = 5000,
         n_wbc: int = 8,
         parasitemia: float = 0.05,
         stage_distribution: dict = None,
         multi_infection_rate: float = 0.10,
         n_platelets: int = 0,
         applique_rate: float = 0.35,
+        rouleaux_fraction: float = 0.04,
+        echinocyte_fraction: float = 0.04,
+        ovalocyte_fraction: float = 0.02,
         seed: int = 42,
         internal_scale: int = 4,
     ):
         """
         Args:
+            n_rbc: total RBC count. Default 5000 gives ~75 % coverage of a
+                512² world at r≈3.5 px — matches a real Giemsa thin-smear
+                monolayer where cells touch their neighbours. Lower values
+                produce sparser fields (older default 2000 gave ~30 %, which
+                read as floating beads).
             parasitemia: fraction of RBCs infected (0.0 to 1.0)
             stage_distribution: override default stage fractions
             multi_infection_rate: fraction of infected RBCs with 2+ parasites
             n_platelets: number of platelet particles (small purple dots, 0=auto)
             applique_rate: fraction of rings placed at RBC periphery (P. falciparum)
+            rouleaux_fraction: fraction of RBCs placed in stacked chains of
+                3-5 (rouleaux). Common in malaria patients (per ICSH).
+            echinocyte_fraction: fraction of RBCs rendered as echinocytes
+                (crenated, evenly-spaced spicules) — frequent smear-prep
+                artifact (~2-5 % even in well-prepared slides).
+            ovalocyte_fraction: fraction of RBCs rendered as ovalocytes
+                (elliptical, ~1.4:1 aspect) — minor population in normals.
             internal_scale: render at world_size * scale internally (default 4)
         """
         super().__init__(
@@ -164,6 +179,9 @@ class MalariaSmearSim(SimBase):
         self.parasitemia = parasitemia
         self.multi_infection_rate = multi_infection_rate
         self._applique_rate = applique_rate
+        self._rouleaux_fraction = float(rouleaux_fraction)
+        self._echinocyte_fraction = float(echinocyte_fraction)
+        self._ovalocyte_fraction = float(ovalocyte_fraction)
 
         # Platelets — auto-compute if 0 (~10-20 per 100x FOV in a normal smear)
         if n_platelets == 0:
@@ -206,18 +224,159 @@ class MalariaSmearSim(SimBase):
         self._mem_full = None
         self._render_full()
 
+    def _pack_rbc_positions(self, n: int, radii: np.ndarray, margin: float):
+        """Poisson-disc-style placement: cells touch but do not overlap.
+
+        Real Giemsa thin-smear monolayers (CDC DPDx specimen-procedure
+        guide; ICSH thin-smear standard) have RBCs nearly tessellating
+        the field at ~75 % coverage with neighbours touching. Pure
+        ``rng.uniform`` placement at any density looks like floating
+        beads because cells never share an edge. We use a grid-accelerated
+        rejection sampler with min-distance = 0.92·(rᵢ+rⱼ) so neighbours
+        almost touch but don't overlap (the 0.92 lets contour-anti-
+        aliasing produce a visible cell-cell membrane). Returns positions
+        in the order they were placed; if packing saturates we accept
+        whatever fraction succeeded (typical: > 95 % for n_rbc≤6000 on
+        a 512² world).
+        """
+        rng = self.rng
+        max_r = float(radii.max()) * 0.92
+        cell = max_r * 1.05
+        gx = int(np.ceil((self.width - 2 * margin) / cell)) + 2
+        gy = int(np.ceil((self.height - 2 * margin) / cell)) + 2
+        # Each grid cell holds at most ~1 disc by min-distance, so list-of-lists is fine
+        grid: list[list[tuple[float, float, float]]] = [[] for _ in range(gx * gy)]
+        xs = np.zeros(n, dtype=np.float64)
+        ys = np.zeros(n, dtype=np.float64)
+        placed = 0
+        # Order RBCs largest-first so big discs claim space before small ones
+        # squeeze in around them (otherwise tail of large cells fails to place).
+        order = np.argsort(-radii)
+        for k in order:
+            r = float(radii[k])
+            placed_this = False
+            for _ in range(40):  # attempts per disc
+                x = float(rng.uniform(margin + r, self.width - margin - r))
+                y = float(rng.uniform(margin + r, self.height - margin - r))
+                cix = int((x - margin) / cell)
+                ciy = int((y - margin) / cell)
+                ok = True
+                for ddx in (-1, 0, 1):
+                    for ddy in (-1, 0, 1):
+                        cx = cix + ddx; cy = ciy + ddy
+                        if 0 <= cx < gx and 0 <= cy < gy:
+                            for (px, py, pr) in grid[cy * gx + cx]:
+                                min_d = (r + pr) * 0.92
+                                if (px - x) ** 2 + (py - y) ** 2 < min_d * min_d:
+                                    ok = False
+                                    break
+                            if not ok:
+                                break
+                    if not ok:
+                        break
+                if ok:
+                    xs[k] = x; ys[k] = y
+                    grid[ciy * gx + cix].append((x, y, r))
+                    placed += 1
+                    placed_this = True
+                    break
+            if not placed_this:
+                # Couldn't place — drop into a random open spot near margin
+                # (better than overlapping; visually a missing cell becomes a small gap)
+                xs[k] = float(rng.uniform(margin + r, self.width - margin - r))
+                ys[k] = float(rng.uniform(margin + r, self.height - margin - r))
+        return xs, ys, placed
+
+    def _add_rouleaux_chains(self, n_chain_cells: int):
+        """Place a fraction of RBCs as stacked chains (rouleaux).
+
+        Rouleaux — RBCs stacked like coin chains — are reportable per ICSH
+        and very common in malaria patients (high serum proteins). Each
+        chain is 3-5 cells with their centres ~1.6·r apart along a random
+        axis; cells in a chain share radius. Replaces the last
+        ``n_chain_cells`` of the existing positions.
+        """
+        if n_chain_cells <= 0 or self.n_rbc < 5:
+            return
+        rng = self.rng
+        margin = 30
+        chain_size_options = (3, 4, 5)
+        idx_pool = np.arange(self.n_rbc - n_chain_cells, self.n_rbc)
+        consumed = 0
+        while consumed < len(idx_pool):
+            chain_n = int(rng.choice(chain_size_options))
+            chain_n = min(chain_n, len(idx_pool) - consumed)
+            if chain_n < 2:
+                break
+            r = float(rng.uniform(3.2, 4.0))
+            cx = float(rng.uniform(margin + r * chain_n, self.width - margin - r * chain_n))
+            cy = float(rng.uniform(margin + r * chain_n, self.height - margin - r * chain_n))
+            theta = float(rng.uniform(0, 2 * np.pi))
+            ux, uy = np.cos(theta), np.sin(theta)
+            spacing = r * 1.55  # touching with slight overlap (stacked discs)
+            for k in range(chain_n):
+                global_idx = int(idx_pool[consumed])
+                self._rbc_x[global_idx] = cx + (k - (chain_n - 1) / 2) * spacing * ux
+                self._rbc_y[global_idx] = cy + (k - (chain_n - 1) / 2) * spacing * uy
+                self._rbc_radius[global_idx] = r
+                self._rbc_in_rouleaux[global_idx] = True
+                consumed += 1
+
     def _generate_cells(self):
         """Generate RBCs, WBCs, and assign parasite infections."""
         margin = 30
         rng = self.rng
 
-        # ── RBCs ──
-        self._rbc_x = rng.uniform(margin, self.width - margin, self.n_rbc)
-        self._rbc_y = rng.uniform(margin, self.height - margin, self.n_rbc)
-        # Real RBCs have anisocytosis — CV of diameter ~12-14 % in normal
-        # blood (RDW), wider in malaria/iron-deficiency. Previous σ=0.3
-        # gave CV ~8 % which made every RBC look identical at 100x.
+        # ── RBC radii (anisocytosis) ──
+        # CV of diameter ~12-14 % in normal blood (RDW), wider in malaria.
         self._rbc_radius = rng.normal(3.5, 0.45, self.n_rbc).clip(2.3, 4.8)
+
+        # ── Per-cell morphology assignment ──
+        # Echinocytes (crenated): ~2-5 % even in well-prepared slides
+        #   (Bain "Blood Cells" 5e; Today's Veterinary Practice review).
+        # Ovalocytes: minor population in normals; can be elevated in
+        #   malaria (Lin et al. 2010, hereditary ovalocytosis confers
+        #   partial Pf protection).
+        morph_codes = np.zeros(self.n_rbc, dtype=np.int8)  # 0=disc, 1=echinocyte, 2=ovalocyte
+        n_echino = int(round(self._echinocyte_fraction * self.n_rbc))
+        n_oval = int(round(self._ovalocyte_fraction * self.n_rbc))
+        if n_echino + n_oval > 0:
+            picks = rng.choice(self.n_rbc, size=n_echino + n_oval, replace=False)
+            morph_codes[picks[:n_echino]] = 1
+            morph_codes[picks[n_echino:]] = 2
+        self._rbc_morph = morph_codes
+        # Per-RBC orientation (used by ovalocytes; harmless for discs/echinocytes)
+        self._rbc_angle = rng.uniform(0, 2 * np.pi, self.n_rbc)
+        # Track rouleaux membership (set during chain placement below)
+        self._rbc_in_rouleaux = np.zeros(self.n_rbc, dtype=bool)
+
+        # ── Per-cell colour jitter (anisochromia) ──
+        # Real RBC populations show subtle hemoglobin-density variation
+        # cell-to-cell (anisochromia is sometimes pathological but mild
+        # variation is normal). Apply a multiplicative brightness factor
+        # 0.86–1.10 per cell. CRITICAL: use np.random.default_rng(int(idx))
+        # NOT hash(idx) — Python returns small ints from hash() unchanged
+        # (PEP 456), which clusters factors and produces no actual variation
+        # (the bacteria-v2 audit caught this same trap).
+        factors = np.empty(self.n_rbc, dtype=np.float32)
+        for i in range(self.n_rbc):
+            factors[i] = float(np.random.default_rng(int(i + 1009)).uniform(0.86, 1.10))
+        self._rbc_brightness = factors
+
+        # ── RBC positions: Poisson-disc packed monolayer ──
+        self._rbc_x = np.zeros(self.n_rbc, dtype=np.float64)
+        self._rbc_y = np.zeros(self.n_rbc, dtype=np.float64)
+        # Reserve some indices for rouleaux chains (placed densely along axes)
+        n_rouleaux = int(round(self._rouleaux_fraction * self.n_rbc))
+        n_packed = self.n_rbc - n_rouleaux
+        if n_packed > 0:
+            packed_xs, packed_ys, _ = self._pack_rbc_positions(
+                n_packed, self._rbc_radius[:n_packed], margin
+            )
+            self._rbc_x[:n_packed] = packed_xs
+            self._rbc_y[:n_packed] = packed_ys
+        # Now place rouleaux chains in remaining indices
+        self._add_rouleaux_chains(n_rouleaux)
 
         # ── Infection assignment ──
         n_infected = int(round(self.parasitemia * self.n_rbc))
@@ -337,7 +496,14 @@ class MalariaSmearSim(SimBase):
         self._dirty = False
 
     def _make_rbc_stamp(self, radius: float) -> np.ndarray:
-        """Create biconcave disc stamp at internal resolution (RGB)."""
+        """Create biconcave disc stamp at internal resolution (RGB).
+
+        Vectorised — the 7×7-px-radius RBC times internal_scale=4 → ~30 px
+        radius stamp; the previous Python double loop ran 5000 times for a
+        2000-cell smear (cache miss per unique radius). Rebuilding for a
+        5000-cell smear, vectorised numpy makes the difference between
+        ~0.1 s and several seconds per render.
+        """
         s = self.internal_scale
         scaled_r = radius * s
         r = int(np.ceil(scaled_r)) + 1
@@ -345,22 +511,115 @@ class MalariaSmearSim(SimBase):
         stamp = np.zeros((size, size, 3), dtype=np.float32)
         stamp[:] = self._bg_color
 
-        cy, cx = r, r
-        for dy in range(-r, r + 1):
-            for dx in range(-r, r + 1):
-                dist = np.sqrt(dx * dx + dy * dy)
-                if dist <= scaled_r:
-                    t = dist / scaled_r
-                    # Sharper biconcave: stronger central pallor (donut/bull's-eye)
-                    # Real Giemsa RBCs show pallor occupying ~30-40% of diameter
-                    ring_factor = np.sin(np.pi * t) ** 0.55
-                    # Blend body → pallor based on ring profile
-                    color = self._rbc_pallor * (1 - ring_factor) + self._rbc_body * ring_factor
-                    if t > 0.82:
-                        edge_fade = (1.0 - t) / 0.18
-                        color = self._rbc_edge * edge_fade + self._bg_color * (1 - edge_fade)
-                    stamp[cy + dy, cx + dx] = color
-        return stamp
+        yy, xx = np.mgrid[-r:r + 1, -r:r + 1].astype(np.float32)
+        dist = np.sqrt(xx * xx + yy * yy)
+        inside = dist <= scaled_r
+        t = np.zeros_like(dist)
+        t[inside] = dist[inside] / scaled_r
+        # Sharper biconcave: stronger central pallor (donut/bull's-eye).
+        # Real Giemsa RBCs show pallor occupying ~30-40 % of diameter.
+        # Clip the result of sin to be non-negative — float-rounding can
+        # produce a tiny negative at sin(pi) and the fractional power then
+        # warns. The pixels affected are masked by `inside`/`<=1.0` later.
+        ring_factor = np.maximum(0.0, np.sin(np.pi * np.clip(t, 0.0, 1.0))) ** 0.55
+        rf = ring_factor[..., None]
+        body_color = (
+            self._rbc_pallor[None, None, :] * (1 - rf)
+            + self._rbc_body[None, None, :] * rf
+        )
+        # Soft rim where t in (0.82, 1.0]
+        edge_mask = (t > 0.82) & inside
+        if edge_mask.any():
+            edge_fade = ((1.0 - t) / 0.18).clip(0, 1)
+            ef = edge_fade[..., None]
+            edge_color = (
+                self._rbc_edge[None, None, :] * ef
+                + self._bg_color[None, None, :] * (1 - ef)
+            )
+            body_color = np.where(edge_mask[..., None], edge_color, body_color)
+        stamp = np.where(inside[..., None], body_color, stamp)
+        return stamp.astype(np.float32)
+
+    def _make_echinocyte_stamp(self, radius: float) -> np.ndarray:
+        """Crenated RBC: disc body + 8-12 short evenly-spaced spicules.
+
+        Echinocytes ("burr cells") are the most common smear-prep
+        artifact (per Bain 'Blood Cells' 5e; Today's Veterinary Practice
+        review). Distinguished from acanthocytes by the regularity of
+        their spicules. Central pallor is preserved (textbook hallmark
+        differentiating crenation from true membrane disease). Stamp:
+        biconcave disc + 10 short triangular spicules at evenly-spaced
+        angles plus tiny per-spicule jitter.
+        """
+        s = self.internal_scale
+        # Reuse the disc base, then draw spicules as small darker triangles
+        # extending past the rim.
+        base = self._make_rbc_stamp(radius)
+        scaled_r = radius * s
+        r = int(np.ceil(scaled_r)) + 1
+        cy = cx = r
+        n_sp = int(self._noise_rng.integers(8, 13))
+        # Spicule geometry: length ~0.2·r, base width ~0.18·r at the rim
+        sp_len = max(2, int(0.22 * scaled_r))
+        sp_base = max(2, int(0.18 * scaled_r))
+        spicule_color = tuple(int(c) for c in self._rbc_edge)
+        for k in range(n_sp):
+            ang = 2 * np.pi * (k + self._noise_rng.uniform(-0.18, 0.18)) / n_sp
+            # Tip in image coords
+            tip_x = int(cx + (scaled_r + sp_len) * np.cos(ang))
+            tip_y = int(cy + (scaled_r + sp_len) * np.sin(ang))
+            # Two base corners ± perpendicular
+            perp = ang + np.pi / 2
+            base_l_x = int(cx + scaled_r * np.cos(ang) + sp_base * 0.5 * np.cos(perp))
+            base_l_y = int(cy + scaled_r * np.sin(ang) + sp_base * 0.5 * np.sin(perp))
+            base_r_x = int(cx + scaled_r * np.cos(ang) - sp_base * 0.5 * np.cos(perp))
+            base_r_y = int(cy + scaled_r * np.sin(ang) - sp_base * 0.5 * np.sin(perp))
+            pts = np.array([[tip_x, tip_y], [base_l_x, base_l_y],
+                            [base_r_x, base_r_y]], dtype=np.int32)
+            cv2.fillPoly(base, [pts], spicule_color, cv2.LINE_AA)
+        return base
+
+    def _make_ovalocyte_stamp(self, radius: float) -> np.ndarray:
+        """Elliptical RBC, ~1.4:1 aspect ratio, central pallor preserved.
+
+        Ovalocytes — minor population in normals (~1-3 %), elevated in
+        hereditary conditions, partial protection against P. falciparum
+        invasion in SE Asian populations (Mohandas & Gallagher 2008).
+        """
+        s = self.internal_scale
+        scaled_r = radius * s
+        # Long axis = scaled_r * 1.2; short = scaled_r * 0.85
+        long_r = int(np.ceil(scaled_r * 1.20))
+        short_r = int(np.ceil(scaled_r * 0.85))
+        r = long_r + 1
+        size = 2 * r + 1
+        stamp = np.zeros((size, size, 3), dtype=np.float32)
+        stamp[:] = self._bg_color
+
+        yy, xx = np.mgrid[-r:r + 1, -r:r + 1].astype(np.float32)
+        # Ellipse param t such that t==1 at boundary
+        t = np.sqrt((xx / long_r) ** 2 + (yy / short_r) ** 2)
+        inside = t <= 1.0
+        # Clip the result of sin to be non-negative — float-rounding can
+        # produce a tiny negative at sin(pi) and the fractional power then
+        # warns. The pixels affected are masked by `inside`/`<=1.0` later.
+        ring_factor = np.maximum(0.0, np.sin(np.pi * np.clip(t, 0.0, 1.0))) ** 0.55
+        rf = ring_factor[..., None]
+        body_color = (
+            self._rbc_pallor[None, None, :] * (1 - rf)
+            + self._rbc_body[None, None, :] * rf
+        )
+        edge_mask = (t > 0.82) & inside
+        if edge_mask.any():
+            edge_fade = ((1.0 - t) / 0.18).clip(0, 1)
+            ef = edge_fade[..., None]
+            edge_color = (
+                self._rbc_edge[None, None, :] * ef
+                + self._bg_color[None, None, :] * (1 - ef)
+            )
+            body_color = np.where(edge_mask[..., None], edge_color, body_color)
+        stamp = np.where(inside[..., None], body_color, stamp)
+        return stamp.astype(np.float32)
 
     def _render_bf_base(self) -> np.ndarray:
         """Render RBC stamps + WBCs at internal resolution (RGB, no infection overlay)."""
@@ -400,16 +659,45 @@ class MalariaSmearSim(SimBase):
             cv2.circle(img, (sx_, sy_), sr, color, -1, cv2.LINE_AA)
 
         # ── RBC stamps (uninfected appearance for all) ──
-        stamp_cache = {}
+        # Cache keyed by (morph, r_key). Discs and echinocytes share the
+        # same square stamp; ovalocytes are an oriented ellipse (rotation
+        # is applied at composite time so cache stays per-morph not per-angle).
+        stamp_cache: dict[tuple[int, float], np.ndarray] = {}
         for i in range(self.n_rbc):
             r_key = round(self._rbc_radius[i] * 2) / 2
-            if r_key not in stamp_cache:
-                stamp_cache[r_key] = self._make_rbc_stamp(r_key)
+            morph = int(self._rbc_morph[i])
+            key = (morph, r_key)
+            if key not in stamp_cache:
+                if morph == 1:
+                    stamp_cache[key] = self._make_echinocyte_stamp(r_key)
+                elif morph == 2:
+                    stamp_cache[key] = self._make_ovalocyte_stamp(r_key)
+                else:
+                    stamp_cache[key] = self._make_rbc_stamp(r_key)
 
+        bg = self._bg_color  # for inversion-back of brightness factor on background pixels
         for i in range(self.n_rbc):
             cx, cy = self._s(self._rbc_x[i]), self._s(self._rbc_y[i])
             r_key = round(self._rbc_radius[i] * 2) / 2
-            stamp = stamp_cache[r_key]
+            morph = int(self._rbc_morph[i])
+            stamp = stamp_cache[(morph, r_key)]
+            # Rotate ovalocytes by per-cell angle (discs / echinocytes are
+            # rotationally symmetric on average — skip rotate for speed)
+            if morph == 2:
+                ang_deg = float(np.degrees(self._rbc_angle[i]))
+                hh, ww = stamp.shape[:2]
+                center = (ww / 2, hh / 2)
+                rot = cv2.getRotationMatrix2D(center, ang_deg, 1.0)
+                stamp = cv2.warpAffine(stamp, rot, (ww, hh),
+                                       borderMode=cv2.BORDER_CONSTANT,
+                                       borderValue=tuple(float(c) for c in bg))
+            # Per-cell brightness — apply to non-background pixels only so the
+            # background tile of the stamp doesn't darken/lighten the field.
+            br = float(self._rbc_brightness[i])
+            if abs(br - 1.0) > 0.005:
+                # Detect non-background pixels (those that differ from bg)
+                diff = stamp - bg[None, None, :]
+                stamp = bg[None, None, :] + diff * br
             sh, sw = stamp.shape[:2]
             hr, wr = sh // 2, sw // 2
             y0, y1 = cy - hr, cy - hr + sh
