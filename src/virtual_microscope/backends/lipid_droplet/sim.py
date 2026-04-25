@@ -1,4 +1,20 @@
-"""Lipid droplet imaging — backend-specific tissue simulation."""
+"""Lipid droplet imaging — backend-specific tissue simulation.
+
+Realism v5 (2026-04-25):
+  - Macrovesicular size scaled down (1.4-1.9x rather than 1.6-2.4x of
+    upper micro) so that even small (40 µm radius) hepatocytes can fit
+    their target droplet count. Large macros are still distinctly
+    larger than micros and remain visible at 20x.
+  - Placement budget bumped from 30x to 80x per droplet, and falls back
+    to a relaxed-overlap second pass when the strict pass exhausts
+    without hitting the target. Real macrovesicular steatosis often
+    shows partial-overlap droplets right before fusion (Walther & Farese
+    2012 Annu Rev Biochem).
+  - ``_finalize_output`` override applies viewport-scale FPN, shot
+    noise, and DC pedestal to the BODIPY channel after downsample
+    (DV-wrapper extra-channel pipeline-skip pattern, see fucci v1 +
+    stress_granule v3 audits in skills/realism-audit.md).
+"""
 
 import numpy as np
 import cv2
@@ -57,7 +73,12 @@ class LipidDropletSim(DynamicVoronoiSim):
         self._ld_steatotic = []  # bool: is this cell steatotic?
 
         r_micro_lo, r_micro_hi = radius_range
-        r_macro_lo, r_macro_hi = r_micro_hi * 1.6, r_micro_hi * 2.4
+        # v5: macros are 1.4-1.9x of upper micro (was 1.6-2.4x). At
+        # default radius_range=(3.0, 8.0), micros 3-8 px and macros
+        # 11-15 px — distinctly larger but still small enough to pack
+        # 30+ into a 50-px-radius cell. Pre-v5 macros went up to 19 px,
+        # which left no room for siblings inside small (cell_r<50) cells.
+        r_macro_lo, r_macro_hi = r_micro_hi * 1.4, r_micro_hi * 1.9
 
         for i, center in enumerate(self.centers[:self.n_cells]):
             cx, cy = float(center[0]), float(center[1])
@@ -79,10 +100,13 @@ class LipidDropletSim(DynamicVoronoiSim):
             droplets = []
             n_macro = int(round(n_ld * macrovesicular_fraction)) if is_steatotic else 0
 
+            # v5: 80x attempts (was 30x) so the rejection sampler
+            # actually hits target_total inside small cells.
             attempts = 0
             target_macro = n_macro
             target_total = n_ld
-            while len(droplets) < target_total and attempts < target_total * 30:
+            max_attempts = max(800, target_total * 80)
+            while len(droplets) < target_total and attempts < max_attempts:
                 attempts += 1
                 draw_macro = len(droplets) < target_macro
                 angle = float(rng.uniform(0, 2 * np.pi))
@@ -113,6 +137,39 @@ class LipidDropletSim(DynamicVoronoiSim):
                         "intensity": intensity,
                         "is_macro": bool(draw_macro),
                     })
+
+            # v5: relaxed-overlap top-up for steatotic cells that
+            # underfilled. Real macrovesicular steatosis routinely shows
+            # partial-overlap droplets just before fusion (Walther &
+            # Farese 2012 Annu Rev Biochem fig 5; Listenberger 2007
+            # Methods Cell Biol fig 3). Allow up to 60% radius overlap
+            # in this second pass.
+            if is_steatotic and len(droplets) < target_total:
+                relaxed_attempts = 0
+                while len(droplets) < target_total and relaxed_attempts < target_total * 40:
+                    relaxed_attempts += 1
+                    angle = float(rng.uniform(0, 2 * np.pi))
+                    r_place = float(rng.uniform(nuc_r * 1.05, cell_r * 0.85))
+                    # Microvesicular only in the relaxed pass — keeps
+                    # the visual character "many small dots" rather than
+                    # piling more giant blobs on top of each other.
+                    ld_radius = float(rng.uniform(r_micro_lo, r_micro_hi * 0.85))
+                    lx = float(np.clip(cx + r_place * np.cos(angle), 2, self.width - 2))
+                    ly = float(np.clip(cy + r_place * np.sin(angle), 2, self.height - 2))
+                    intensity = float(np.clip(rng.normal(intensity_mean, intensity_std), 80, 255))
+                    # Allow partial overlap (centres at >= 0.4 sum-of-radii).
+                    too_close = False
+                    for existing in droplets:
+                        dist = np.sqrt((lx - existing["x"])**2 + (ly - existing["y"])**2)
+                        if dist < (ld_radius + existing["r"]) * 0.40:
+                            too_close = True
+                            break
+                    if not too_close:
+                        droplets.append({
+                            "x": lx, "y": ly, "r": ld_radius,
+                            "intensity": intensity,
+                            "is_macro": False,
+                        })
             self._ld_cells.append(droplets)
 
         # PSF edge-smoothing sigma: mild blur to simulate focus-plane PSF
@@ -209,3 +266,58 @@ class LipidDropletSim(DynamicVoronoiSim):
 
         img_g = np.clip(buf, 0, 255).astype(np.uint8)
         return cv2.merge([img_g, img_g, img_g])
+
+    # ------------------------------------------------------------------
+    # v5: viewport-scale camera grain on the BODIPY extra channel.
+    #
+    # The bodipy extra channel reads its image straight from
+    # ``_extra_channels[mode_id]["image"]`` and skips the parent
+    # OpticalPipeline. Without this override the BODIPY background is
+    # dead-flat (std ≈ 0.9 cnt at FOV corners) — internal-scale read
+    # noise gets damped 4x by the bilinear downsample, per fucci v1 +
+    # stress_granule v3 + spt v2 audits. This applies the same
+    # viewport-scale FPN + per-frame shot noise + DC pedestal pattern
+    # used by stress_granule, gated on ``self.mode == _ld_mode_id`` so
+    # phase-contrast / DAPI / membrane stay handled by the parent
+    # pipeline.
+    # ------------------------------------------------------------------
+
+    def _make_ld_fpn(self, shape) -> np.ndarray:
+        """Cached fixed-pattern dark-frame texture at viewport scale."""
+        cache = getattr(self, "_ld_fpn_cache", None)
+        if cache is not None and cache[0] == shape:
+            return cache[1]
+        rng = np.random.default_rng(int(self.seed) + 81317)
+        # Per-pixel FPN: sCMOS dark frame ~1.2-1.8 cnt RMS on uint8 scale.
+        fpn = rng.normal(0.0, 1.5, shape).astype(np.float32)
+        # Column stripe: Hamamatsu Orca / Andor Zyla line-readout pattern.
+        col = rng.normal(0.0, 0.40, (1, shape[1])).astype(np.float32)
+        composite = fpn + col
+        self._ld_fpn_cache = (shape, composite)
+        return composite
+
+    def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
+        """Add viewport-scale camera grain on the BODIPY channel only."""
+        # Convert BGR → grayscale first (parent default behaviour).
+        if viewport.ndim == 3:
+            viewport = cv2.cvtColor(viewport, cv2.COLOR_BGR2GRAY)
+        ld_id = getattr(self, "_ld_mode_id", None)
+        if ld_id is not None and self.mode == ld_id:
+            shape = viewport.shape
+            fpn = self._make_ld_fpn(shape)
+            shot_rng = np.random.default_rng(
+                int(self.seed) + int(getattr(self, "_snap_count", 0)) + 16447
+            )
+            v = viewport.astype(np.float32)
+            # sqrt-style scaling: dim cytoplasm ~1.4 cnt RMS, bright LDs
+            # ~3.5 cnt RMS — keeps droplets crisp against a textured
+            # background. Real GFP/BODIPY epifluorescence at 60-80 ms
+            # exposure on an 8-bit-displayed sCMOS frame matches this.
+            shot_sigma = 0.7 + 0.18 * np.sqrt(np.clip(v, 0.0, 255.0))
+            shot = shot_rng.normal(0.0, 1.0, shape).astype(np.float32) * shot_sigma
+            # DC pedestal so dark areas show grain instead of clipping
+            # to 0 — matches the typical 100-200 cnt sCMOS bias offset
+            # rescaled to uint8 display range.
+            out = v + fpn + shot + 5.0
+            return np.clip(out, 0, 255).astype(np.uint8)
+        return viewport
