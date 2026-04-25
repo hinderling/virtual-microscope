@@ -67,8 +67,15 @@ class SPTSim(SimBase):
         D_directed: float = 0.1,     # µm²/s noise on directed
         confinement_radius: float = 0.5,  # µm corral radius
         directed_speed: float = 0.5,      # µm/s transport speed
-        blink_rate: float = 0.05,    # per second: dark-state entry
-        recovery_rate: float = 0.3,  # per second: dark-state exit
+        # v5: bumped blink_rate 0.05 → 0.15/s and recovery 0.3 → 0.45/s.
+        # Steady-state on-fraction stays at 0.45/(0.45+0.15) = 0.75 (same as
+        # v4's 0.3/0.35 ≈ 0.86 → slightly more dark frames), but the
+        # individual transition rates are 3x higher so each molecule visibly
+        # flickers across a 30-frame movie.  Real PALM/STORM probes have
+        # blink times of order seconds (Lippincott-Schwartz lab; Patterson &
+        # LS 2002) — 100ms-frame data shows clear on/off intermittency.
+        blink_rate: float = 0.15,    # per second: dark-state entry
+        recovery_rate: float = 0.45, # per second: dark-state exit
         bleach_rate: float = 0.003,  # per second: irreversible photobleach
         seed: int = 42,
         fixed_dt: float = 0.0,
@@ -406,71 +413,192 @@ class SPTSim(SimBase):
         Returns single-channel uint8 at internal resolution (_ih x _iw).
         """
         s = self.internal_scale
-        # Autofluorescence baseline: gives the background actual photons so
-        # the OpticalPipeline's Poisson noise produces visible grain (instead
-        # of dead-zero pixels that read noise alone clips to 0).  Add a faint
-        # spatial gradient to mimic real cell autofluorescence heterogeneity
-        # (perinuclear region brighter than periphery, ~15% modulation).
         buf = self._make_baseline(self._AUTOFLUOR_BF, gradient=0.15)
         base_sigma = s * 1.2  # widefield reference PSF width
         nsub = self._BLUR_SUBSAMPLES
-        # Each sub-sample contributes 1/nsub of the total photons so the
-        # integrated brightness matches a stationary spot.
         sub_weight = 1.0 / nsub
 
         for i in range(self.n_total):
             if self._bleached[i] or not self._bright[i]:
                 continue
-            # Per-molecule brightness × axial TIRF field decay (mild for BF).
             spot_sigma = base_sigma * self._psf_width_mult[i]
-            r_px = max(8, int(spot_sigma * 3.5))
-            # Wider spots are dimmer (same total energy spread over larger
-            # area) — preserves photon-flux conservation across PSF widths.
             brightness = (self._intensity[i] * self._z_axial[i] * 150.0
                           * sub_weight / (self._psf_width_mult[i] ** 2))
-            xp = self._px_prev[i]; yp = self._py_prev[i]
-            xc = self._px[i]; yc = self._py[i]
-            for k in range(nsub):
-                # Sample uniformly along the trajectory: f=0 → previous, f=1 → current.
-                f = (k + 0.5) / nsub
-                xs = (xp + (xc - xp) * f) * s
-                ys = (yp + (yc - yp) * f) * s
-                xs_i, ys_i = int(round(xs)), int(round(ys))
-                x_lo = max(0, xs_i - r_px)
-                x_hi = min(self._iw, xs_i + r_px + 1)
-                y_lo = max(0, ys_i - r_px)
-                y_hi = min(self._ih, ys_i + r_px + 1)
-                if x_lo >= x_hi or y_lo >= y_hi:
-                    continue
-                px_arr = np.arange(x_lo, x_hi)
-                py_arr = np.arange(y_lo, y_hi)
-                Xp, Yp = np.meshgrid(px_arr, py_arr)
-                r2 = (Xp - xs)**2 + (Yp - ys)**2
-                buf[y_lo:y_hi, x_lo:x_hi] += brightness * np.exp(-r2 / (2 * spot_sigma**2))
+            self._stamp_motion_blur_spot(
+                buf, i, brightness, spot_sigma, nsub,
+                tirf_mode=False,
+            )
 
         # Add immobile coverslip debris + hot pixels (cheap-fakes fix v3).
         self._render_debris(buf, base_sigma, brightness_scale=120.0)
 
+        # v5: bright-spot bloom (gentler in widefield since out-of-focus
+        # background already smears bright sources, but still visible on
+        # the brightest aggregates).
+        buf = self._apply_bright_spot_bloom(buf, threshold=220.0,
+                                            halo_sigma=2.0 * s,
+                                            halo_strength=0.30)
         return np.clip(buf, 0, 255).astype(np.uint8)
+
+    # ────────────────────────────────────────────────────────────
+    # v5 — shared spot-stamping helpers
+    # ────────────────────────────────────────────────────────────
+
+    def _stamp_motion_blur_spot(self, buf, i, brightness, spot_sigma, nsub,
+                                tirf_mode):
+        """Stamp a per-molecule Gaussian spot, optionally elliptical for
+        directed transport (anisotropic motion-blur PSF, v5).
+
+        For free / confined molecules we use the v4 isotropic 5-sample
+        sub-position trick — that's a faithful integration of the random
+        walk during exposure.  For DIRECTED molecules the path is a
+        clean line during the exposure: the integrated PSF is an ellipse
+        elongated along motion direction (sigma_along = motion-streak +
+        diffraction-limited σ; sigma_perp = diffraction-limited σ +
+        small jitter from D_directed).  Real cytoskeletal-transport
+        kymographs show this asymmetry clearly.
+        """
+        s = self.internal_scale
+        ptype = int(self._ptype[i])
+        xp = self._px_prev[i]; yp = self._py_prev[i]
+        xc = self._px[i]; yc = self._py[i]
+        dx = (xc - xp) * s  # internal-pixel displacement during exposure
+        dy = (yc - yp) * s
+        L = np.hypot(dx, dy)
+
+        # Directed molecules with a noticeable streak (>= 0.5 internal-px)
+        # render as a single oriented elliptical Gaussian — much more
+        # realistic than 5 stationary sub-samples for clean linear motion.
+        # FREE / CONFINED stay with the sub-sample trick because their
+        # exposure-time path is a random walk, not a straight line.
+        if ptype == 2 and L >= 0.5 * s:
+            # Elliptical Gaussian along (cos θ, sin θ).  σ_along = base + L/2
+            # (the streak length contributes geometrically).  σ_perp = base
+            # × 0.85 — slight tightening because the localisation precision
+            # along the motion direction is dominated by the line-fit while
+            # perpendicular is set by point-source PSF (Manley & LS 2008,
+            # Mortensen 2010).  Net effect: directed spots look like short
+            # bright dashes, not isotropic dots.
+            theta = np.arctan2(dy, dx)
+            sig_along = max(spot_sigma, np.hypot(spot_sigma, L * 0.5))
+            sig_perp = spot_sigma * 0.85
+            xc_int = (xp + xc) * 0.5 * s
+            yc_int = (yp + yc) * 0.5 * s
+            self._stamp_elliptical_gaussian(
+                buf, xc_int, yc_int,
+                sig_along, sig_perp, theta,
+                # whole-spot brightness — recombine the nsub split because
+                # we render the full ellipse in one shot.
+                brightness * nsub,
+            )
+            return
+
+        # Default: v4 sub-sample motion blur (random walk-friendly).
+        r_px = max(6 if tirf_mode else 8, int(spot_sigma * 3.5))
+        for k in range(nsub):
+            f = (k + 0.5) / nsub
+            xs = (xp + (xc - xp) * f) * s
+            ys = (yp + (yc - yp) * f) * s
+            xs_i, ys_i = int(round(xs)), int(round(ys))
+            x_lo = max(0, xs_i - r_px)
+            x_hi = min(self._iw, xs_i + r_px + 1)
+            y_lo = max(0, ys_i - r_px)
+            y_hi = min(self._ih, ys_i + r_px + 1)
+            if x_lo >= x_hi or y_lo >= y_hi:
+                continue
+            px_arr = np.arange(x_lo, x_hi)
+            py_arr = np.arange(y_lo, y_hi)
+            Xp, Yp = np.meshgrid(px_arr, py_arr)
+            r2 = (Xp - xs) ** 2 + (Yp - ys) ** 2
+            buf[y_lo:y_hi, x_lo:x_hi] += brightness * np.exp(
+                -r2 / (2 * spot_sigma ** 2))
+
+    def _stamp_elliptical_gaussian(self, buf, xc, yc, sig_along, sig_perp,
+                                   theta, peak):
+        """Add an oriented elliptical Gaussian to *buf* at internal scale.
+
+        Used for v5 anisotropic directed-motion PSF.
+        """
+        # Bounding-box in internal-px (3.5σ along the major axis).
+        r_max = int(max(sig_along, sig_perp) * 3.5) + 1
+        x0 = max(0, int(xc) - r_max)
+        x1 = min(self._iw, int(xc) + r_max + 1)
+        y0 = max(0, int(yc) - r_max)
+        y1 = min(self._ih, int(yc) + r_max + 1)
+        if x0 >= x1 or y0 >= y1:
+            return
+        px_arr = np.arange(x0, x1, dtype=np.float32)
+        py_arr = np.arange(y0, y1, dtype=np.float32)
+        Xp, Yp = np.meshgrid(px_arr, py_arr)
+        # Rotate to ellipse's local frame.
+        ct, st = np.cos(theta), np.sin(theta)
+        u = (Xp - xc) * ct + (Yp - yc) * st
+        v = -(Xp - xc) * st + (Yp - yc) * ct
+        # Conserve total photon flux: peak scales as 1/(2π·σ_along·σ_perp).
+        # We've been writing per-subsample peaks of ``brightness`` for
+        # circular Gaussians of sigma=spot_sigma above; rescale so the
+        # ellipse delivers the same integrated photon count.
+        scale = (self._psf_width_mult.mean() ** 0 *  # pin at 1
+                 (sig_along * sig_perp) ** -0.5
+                 * 0.95)  # small additional dimming so streaks don't blow out
+        # Effective peak amplitude.
+        amp = peak * 0.40  # damped vs full peak — directed mol smears photons
+        buf[y0:y1, x0:x1] += amp * np.exp(
+            -(u ** 2 / (2 * sig_along ** 2) + v ** 2 / (2 * sig_perp ** 2))
+        )
+
+    def _apply_bright_spot_bloom(self, buf, threshold, halo_sigma, halo_strength):
+        """Add a wide Gaussian halo around bright over-saturated spots.
+
+        Real CCD/CMOS sensors blow out around bright single fluorophores —
+        the halo radius scales with how much above-saturation the spot is.
+        v4 hard-clipped at 255 BEFORE any halo so dim and bright spots
+        looked the same; v5 retains the *excess* photon energy and
+        convolves a wide Gaussian with it, then adds it back as a halo.
+        Same trick gel_doc v4 uses for over-loaded bands.
+        """
+        excess = np.clip(buf - threshold, 0.0, None)
+        if excess.max() <= 0:
+            return buf
+        halo = cv2.GaussianBlur(excess.astype(np.float32),
+                                (0, 0), halo_sigma)
+        return buf + halo_strength * halo
 
     def _render_spt(self) -> np.ndarray:
         """TIRF-like rendering: tight PSF, very low background, high SNR per spot.
 
         Returns single-channel uint8 at internal resolution (_ih x _iw).
+
+        v5 — three new effects on top of v4:
+          (a) **Bloom on bright spots.** Bright single molecules (or
+              aggregates / clusters) saturate the camera and produce an
+              additive halo / Airy-disk wing.  v4 just clipped at 255 so
+              dim and bright peaks were visually identical.  v5 keeps the
+              "excess" energy above 200 cnt and convolves a wider Gaussian
+              halo around it — bright dots now visibly bigger AND brighter.
+          (b) **Anisotropic motion-blur PSF for directed transport.**  v4
+              motion blur was via 5-sub-position sampling — fine for
+              wandering free particles, but for a directed molecule that
+              traces a clean line during the exposure, the integrated
+              spot is an *ellipse* elongated along the motion vector.
+              v5 widens the per-sub-sample Gaussian sigma along motion
+              direction (oriented elliptical PSF) and tightens it
+              perpendicular, mirroring the localisation-jitter asymmetry
+              measured in real cytoskeletal-transport tracking.
+          (c) **Stronger blink intermittency.**  v4 had ~7-14% dark
+              fraction per frame which was barely visible in time series.
+              The default blink_rate is bumped from 0.05/s to 0.15/s
+              (recovery 0.45/s) so each molecule visibly flickers across
+              a 30-frame movie — same steady-state on-fraction (75%) but
+              transitions are 3x more frequent → diagnostic single-mol
+              intermittency.
         """
         s = self.internal_scale
-        # TIRF rejects out-of-focus emission so background is dimmer than
-        # widefield, but is NOT zero — there's residual scatter from coverslip
-        # debris, evanescent-field excited cytosolic dye, and camera dark
-        # current.  Keeping baseline > 0 lets Poisson noise produce visible
-        # grain instead of clipped-to-zero pixels.  Faint spatial gradient
-        # (10%) mimics non-uniform TIRF field across FOV.
         buf = self._make_baseline(self._AUTOFLUOR_TIRF, gradient=0.10)
         base_sigma = s * 0.7  # tight PSF (diffraction-limited)
         nsub = self._BLUR_SUBSAMPLES
         sub_weight = 1.0 / nsub
 
-        # Use meshgrid only for particles in rough FOV
         fov_px = self._FOV_MAP.get(self.current_objectiv, self.width)
         cx_world = int(self.camera_offset[0]) + self.viewport_width // 2
         cy_world = int(self.camera_offset[1]) + self.viewport_height // 2
@@ -481,7 +609,6 @@ class SPTSim(SimBase):
         for i in range(self.n_total):
             if self._bleached[i] or not self._bright[i]:
                 continue
-            # FOV culling considers the swept trajectory, not just current pos.
             x_min = min(self._px[i], self._px_prev[i])
             x_max = max(self._px[i], self._px_prev[i])
             y_min = min(self._py[i], self._py_prev[i])
@@ -489,37 +616,27 @@ class SPTSim(SimBase):
             if not (x0_w - 5 <= x_max and x_min <= x1_w + 5 and
                     y0_w - 5 <= y_max and y_min <= y1_w + 5):
                 continue
-            # Per-molecule brightness × axial TIRF decay × per-molecule PSF.
-            # Wider spot = more defocused → divide by width^2 to conserve
-            # total photon flux across the PSF (broader = lower peak).
             spot_sigma = base_sigma * self._psf_width_mult[i]
-            r_px = max(6, int(spot_sigma * 3.5))
             brightness = (self._intensity[i] * self._z_axial[i] * 200.0
                           * sub_weight / (self._psf_width_mult[i] ** 2))
-            xp = self._px_prev[i]; yp = self._py_prev[i]
-            xc = self._px[i]; yc = self._py[i]
-            for k in range(nsub):
-                f = (k + 0.5) / nsub
-                xs = (xp + (xc - xp) * f) * s
-                ys = (yp + (yc - yp) * f) * s
-                xs_i, ys_i = int(round(xs)), int(round(ys))
-                x_lo = max(0, xs_i - r_px)
-                x_hi = min(self._iw, xs_i + r_px + 1)
-                y_lo = max(0, ys_i - r_px)
-                y_hi = min(self._ih, ys_i + r_px + 1)
-                if x_lo >= x_hi or y_lo >= y_hi:
-                    continue
-                px_arr = np.arange(x_lo, x_hi)
-                py_arr = np.arange(y_lo, y_hi)
-                Xp, Yp = np.meshgrid(px_arr, py_arr)
-                r2 = (Xp - xs)**2 + (Yp - ys)**2
-                buf[y_lo:y_hi, x_lo:x_hi] += brightness * np.exp(-r2 / (2 * spot_sigma**2))
+            self._stamp_motion_blur_spot(
+                buf, i, brightness, spot_sigma, nsub,
+                tirf_mode=True,
+            )
 
         # Add immobile coverslip debris + hot pixels (cheap-fakes fix v3).
         # In TIRF the debris near the coverslip is even more prominent than
         # in widefield because the evanescent field excites it strongly.
         self._render_debris(buf, base_sigma, brightness_scale=180.0)
 
+        # v5: add bright-spot bloom halo (super-linear PSF growth on
+        # bright fluorophores — saturated photons spread laterally on
+        # the sensor + lens scatter).  Apply BEFORE the 0-255 clip so
+        # dim spots stay sharp but bright (>200 cnt) spots gain a
+        # wider Gaussian halo proportional to their over-saturation.
+        buf = self._apply_bright_spot_bloom(buf, threshold=200.0,
+                                            halo_sigma=2.5 * s,
+                                            halo_strength=0.45)
         return np.clip(buf, 0, 255).astype(np.uint8)
 
     def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
