@@ -80,11 +80,14 @@ class FucciSim(DynamicVoronoiSim):
         # FUCCI intensity maps (phase → channel intensity on 0-1 scale)
         # Real FUCCI shows STRONG contrast between phases — Cdt1 is degraded
         # within ~30 min of S-phase onset by SCF^Skp2, so the G1→S transition
-        # is sharp. Boosted G1 intensity slightly so dim agents see it cleanly
-        # without saturating brighter cells.
+        # is sharp. S-phase Cdt1 raised to 0.55 so the merge with Geminin
+        # gives a clearly yellow nucleus (the FUCCI signature) — at the
+        # previous 0.45/0.30 split the overlap rendered as a muddy
+        # olive-green rather than the published bright yellow seen in
+        # Sakaue-Sawano et al. and Fucci2-CA imaging.
         self._fucci_nuc_intensity = {
             0: 0.95,   # G1: mCherry-Cdt1 bright (nuclear-localized)
-            1: 0.45,   # S: Cdt1 being degraded (overlap period — yellow merge)
+            1: 0.55,   # S: Cdt1 still abundant during overlap → yellow merge
             2: 0.06,   # G2: Cdt1 fully degraded
             3: 0.04,   # M: Cdt1 gone
         }
@@ -124,9 +127,11 @@ class FucciSim(DynamicVoronoiSim):
             # up our custom render.
 
         # Dedicated geminin intensity array (step function, no smooth interp)
-        # Avoids S/G2 boundary confusion. G1=0.04, S=0.30, G2=0.90, M=1.00.
-        # Sharper gap at threshold ~0.6 separates G1 from S/G2/M.
-        self._fucci_geminin_intensity_values = {0: 0.04, 1: 0.30, 2: 0.90, 3: 1.00}
+        # Avoids S/G2 boundary confusion. S bumped 0.30 → 0.45 so the
+        # overlap with Cdt1 in S-phase reads as a clean yellow rather than
+        # a muddy olive (the FUCCI yellow window is the canonical
+        # signature of the reporter — Sakaue-Sawano et al. 2008).
+        self._fucci_geminin_intensity_values = {0: 0.04, 1: 0.45, 2: 0.90, 3: 1.00}
         self._geminin_intensity = np.full(self.n_cells, 0.04, dtype=float)
 
         # Per-cell intercellular expression heterogeneity — real FUCCI cells
@@ -192,42 +197,81 @@ class FucciSim(DynamicVoronoiSim):
 
             # Elliptical nucleus — same shape RNG for both channels (same
             # nucleus across fluorophores) so Cdt1 and Geminin overlap
-            # geometrically when merged.
-            shape_rng = np.random.default_rng(self.seed + i * 17 + 991)
-            ax_a = max(2, int(round(nr_i * shape_rng.uniform(0.92, 1.10))))
-            ax_b = max(2, int(round(nr_i * shape_rng.uniform(0.78, 0.95))))
+            # geometrically when merged. Real interphase nuclei are
+            # visibly oblate (axes ratio ~0.6-0.8) — previous (0.92/0.78)
+            # split rendered nuclei as near-perfect circles. Widened to
+            # (0.95-1.20) major and (0.55-0.80) minor for a clear
+            # short/long-axis distinction.
+            # Per-cell RNG via np.random.default_rng(int(seed+...)) — never
+            # hash(small_int) which collapses to constant for low ints.
+            shape_rng = np.random.default_rng(int(self.seed) + i * 17 + 991)
+            ax_a = max(2, int(round(nr_i * shape_rng.uniform(0.95, 1.20))))
+            ax_b = max(2, int(round(nr_i * shape_rng.uniform(0.55, 0.80))))
             angle = float(shape_rng.uniform(0, 180))
             cv2.ellipse(buf, (cx_i, cy_i), (ax_a, ax_b),
                         angle, 0, 360, brightness, -1)
 
-            # Texture — per-fluorophore RNG (foci are not at identical
-            # positions across channels because the speckle is photon noise,
-            # not real chromatin co-localization at this resolution).
-            tex_rng = np.random.default_rng(self.seed + i * 17 + 991 + rng_offset)
-            if brightness > 30:
-                n_foci = int(tex_rng.integers(3, 8))
+            # Faint nucleoplasm texture — every nucleus shows a low-amplitude
+            # speckle pattern from chromatin packing density. Add per-pixel
+            # multiplicative noise inside the bounding box of the ellipse.
+            # Real DAPI / FUCCI nuclei have CV ~0.15-0.25 from chromocenter
+            # density variation; here we add ~12% modulation so the body
+            # doesn't read as a dead-flat fill. Per-cell RNG so the texture
+            # is stable across calls but different cell-to-cell.
+            if brightness > 25:
+                tex_seed = int(self.seed) + i * 17 + 991 + rng_offset
+                tex_rng = np.random.default_rng(tex_seed)
+                bbx = max(0, cx_i - ax_a)
+                bby = max(0, cy_i - ax_a)
+                bex = min(self._iw, cx_i + ax_a + 1)
+                bey = min(self._ih, cy_i + ax_a + 1)
+                if bex > bbx and bey > bby:
+                    h_box = bey - bby
+                    w_box = bex - bbx
+                    # Generate low-frequency speckle by upsampling small noise
+                    coarse = tex_rng.normal(
+                        0.0, 1.0, size=(max(2, h_box // 3), max(2, w_box // 3))
+                    ).astype(np.float32)
+                    speckle = cv2.resize(coarse, (w_box, h_box),
+                                         interpolation=cv2.INTER_LINEAR)
+                    # Mask to the existing nucleus body (only modulate filled px)
+                    sub = buf[bby:bey, bbx:bex]
+                    nuc_mask = sub > (brightness * 0.5)
+                    sub_mod = sub.copy()
+                    sub_mod[nuc_mask] *= (1.0 + 0.12 * speckle[nuc_mask])
+                    buf[bby:bey, bbx:bex] = sub_mod
+
+                # Bright chromocenters — denser than before (5-12 instead of
+                # 3-8) and slightly brighter so they read as chromatin foci
+                # rather than dust. Real FUCCI cells show 8-15 chromocenters
+                # per H&E nucleus (heterochromatin clumps at NL).
+                n_foci = int(tex_rng.integers(5, 12))
                 for _ in range(n_foci):
                     r = tex_rng.uniform(0.0, 0.7) * ax_b
                     th = tex_rng.uniform(0, 2 * np.pi)
                     fx = int(cx_i + r * np.cos(th))
                     fy = int(cy_i + r * np.sin(th))
-                    fr = max(1, int(s * tex_rng.uniform(0.4, 0.9)))
+                    fr = max(1, int(s * tex_rng.uniform(0.35, 0.85)))
                     if 0 <= fx < self._iw and 0 <= fy < self._ih:
-                        bright_focus = min(255.0, brightness * tex_rng.uniform(1.15, 1.35))
+                        bright_focus = min(255.0, brightness * tex_rng.uniform(1.20, 1.45))
                         cv2.circle(buf, (fx, fy), fr,
                                    float(bright_focus), -1, cv2.LINE_AA)
                 # Nucleolar exclusion — same RNG seed across channels so
                 # the dark nucleolus shows up at the same spot in both
                 # fluorophores (real biology: nucleoli are real holes).
-                n_nuclei = int(shape_rng.integers(1, 3))
+                # Slightly larger holes (×1.0-1.6) so they read at viewport
+                # scale, and 1-3 instead of 1-2 (real cells have 2-4).
+                n_nuclei = int(shape_rng.integers(1, 4))
                 for _ in range(n_nuclei):
-                    r = shape_rng.uniform(0.0, 0.4) * ax_b
+                    r = shape_rng.uniform(0.0, 0.45) * ax_b
                     th = shape_rng.uniform(0, 2 * np.pi)
                     nx = int(cx_i + r * np.cos(th))
                     ny = int(cy_i + r * np.sin(th))
-                    nr_holer = max(1, int(s * shape_rng.uniform(0.6, 1.2)))
+                    nr_holer = max(1, int(s * shape_rng.uniform(1.0, 1.6)))
                     if 0 <= nx < self._iw and 0 <= ny < self._ih:
-                        dark = brightness * 0.45
+                        # Deeper hole (×0.30 instead of ×0.45) so the
+                        # nucleolar shadow reads against bright nucleoplasm.
+                        dark = brightness * 0.30
                         cv2.circle(buf, (nx, ny), nr_holer,
                                    float(dark), -1, cv2.LINE_AA)
 
@@ -250,6 +294,73 @@ class FucciSim(DynamicVoronoiSim):
             getattr(self, '_geminin_intensity', None),
             rng_offset=0, brightness_scale=235.0,
         )
+
+    # ──────────────────────────────────────────────────────────
+    # Sensor-level camera grain for FUCCI fluorescence channels
+    # ──────────────────────────────────────────────────────────
+    #
+    # FUCCI extra channels are not in self._pipeline so they bypass the
+    # standard read-noise / shot-noise stage. Without this, dark areas
+    # render as dead-flat 0 — visibly fake against any real epi-fluorescence
+    # frame (e.g. Sakaue-Sawano FUCCI2 panels show ~1-2% dark-frame grain
+    # over a 0-65k counts range; on uint8 that's ~1.5 counts RMS).
+    #
+    # Apply at *viewport* scale (after the internal_scale=4 downsample)
+    # because per-pixel noise added at internal scale is averaged into
+    # invisibility by the resize. See realism-audit notes:
+    # "Pixel-scale noise applied at internal resolution gets damped ~4×".
+
+    def _make_fucci_fpn(self, shape) -> np.ndarray:
+        """Cached fixed-pattern dark-frame texture at viewport resolution.
+
+        Real sCMOS cameras (Hamamatsu Orca-Flash 4.0, Andor Zyla) have a
+        stable per-pixel offset texture: each pixel has a fixed dark
+        offset that survives flat-field correction. We model this with
+        a fixed Gaussian texture (~1.4 counts RMS) plus a faint column
+        stripe pattern characteristic of line-by-line readout.
+        """
+        cache = getattr(self, "_fucci_fpn_cache", None)
+        if cache is not None and cache[0] == shape:
+            return cache[1]
+        rng = np.random.default_rng(int(self.seed) + 5151)
+        fpn = rng.normal(0.0, 1.4, shape).astype(np.float32)
+        col = rng.normal(0.0, 0.35, (1, shape[1])).astype(np.float32)
+        composite = fpn + col
+        self._fucci_fpn_cache = (shape, composite)
+        return composite
+
+    def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
+        """Add viewport-scale camera grain on FUCCI extra channels only.
+
+        BF / phase-contrast (mode 0) and other voronoi channels are
+        handled by the parent pipeline (already noised). Modes 3 (Geminin)
+        and 4 (Cdt1) come straight from the extra-channel cache without
+        going through self._pipeline, so they would render dead-flat
+        without this override.
+        """
+        # Convert BGR→GRAY first if 3-channel
+        if viewport.ndim == 3:
+            viewport = cv2.cvtColor(viewport, cv2.COLOR_BGR2GRAY)
+        # Only the FUCCI extra channels need the synthetic grain — all
+        # other modes already have OpticalPipeline noise applied upstream.
+        gem_id = getattr(self, "_geminin_mode_id", None)
+        cdt1_id = getattr(self, "_cdt1_mode_id", None)
+        if self.mode in (gem_id, cdt1_id) and self.mode is not None:
+            shape = viewport.shape
+            fpn = self._make_fucci_fpn(shape)
+            # Per-frame shot-noise texture (independent each snap, scales
+            # weakly with signal level; here we just use a small additive
+            # term ~1.0 counts so the dark area never sits at exact 0).
+            shot_rng = np.random.default_rng(
+                int(self.seed) + int(getattr(self, "_snap_count", 0)) + 8888
+            )
+            shot = shot_rng.normal(0.0, 1.0, shape).astype(np.float32)
+            # Small pedestal so the darkest pixel isn't 0 — real cameras
+            # have a 100-200 count bias subtracted in software, but on
+            # uint8 a ~3-count floor produces visible dark-zone grain.
+            out = viewport.astype(np.float32) + fpn + shot + 3.0
+            return np.clip(out, 0, 255).astype(np.uint8)
+        return viewport
 
     def _render_fucci_cdt1_full(self) -> np.ndarray:
         """Render mCherry-Cdt1 channel (nuclear, G1-bright).
