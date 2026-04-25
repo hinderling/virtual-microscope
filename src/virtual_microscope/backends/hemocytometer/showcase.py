@@ -18,12 +18,12 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     from virtual_microscope.backends.hemocytometer import create_sim
 
     # High viability (95%)
-    sim_hi = create_sim(n_cells=150, viability=0.95, seed=seed)
+    sim_hi = create_sim(n_cells=700, viability=0.95, seed=seed)
     img1 = gray_to_rgb(snap_channel(sim_hi, mode=0, exposure=80.0), stretch=False)
     img2 = gray_to_rgb(snap_channel(sim_hi, mode=1, exposure=80.0), stretch=False)
 
     # Low viability (30%)
-    sim_lo = create_sim(n_cells=150, viability=0.30, seed=seed + 3)
+    sim_lo = create_sim(n_cells=700, viability=0.30, seed=seed + 3)
     img3 = gray_to_rgb(snap_channel(sim_lo, mode=0, exposure=80.0), stretch=False)
     img4 = gray_to_rgb(snap_channel(sim_lo, mode=1, exposure=80.0), stretch=False)
 
