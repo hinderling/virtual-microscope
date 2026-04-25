@@ -32,6 +32,15 @@ class ZebrafishSim(SimBase):
 
     continuous = True
 
+    def _apply_exposure(self, viewport, exposure, intensity):
+        """Clamped exposure scaling: fluo gets the same min(0.02*exp, 2.0)
+        cap as BF instead of the base class's unclamped 0.01*exp that silently
+        capped fluo at grey 127 at default exposure=50. Confirmed lift across
+        multiple backends (RD v3, yeast v6, calcium v5)."""
+        import numpy as np
+        scale = min(intensity * 0.02 * exposure, 2.0)
+        return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
+
     def __init__(self, n_rbc=30, cardiac_freq=2.5,
                  world_width=1024, world_height=512, seed=42,
                  viewport_width=512, viewport_height=512,

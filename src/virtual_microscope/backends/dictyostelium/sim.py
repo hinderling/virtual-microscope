@@ -37,6 +37,15 @@ class DictyosteliumSim(SimBase):
     STATE_STREAMING = 1
     STATE_AGGREGATED = 2
 
+    def _apply_exposure(self, viewport, exposure, intensity):
+        """Clamped exposure scaling: fluo gets the same min(0.02*exp, 2.0)
+        cap as BF instead of the base class's unclamped 0.01*exp that silently
+        capped fluo at grey 127 at default exposure=50. Confirmed lift across
+        multiple backends (RD v3, yeast v6, calcium v5)."""
+        import numpy as np
+        scale = min(intensity * 0.02 * exposure, 2.0)
+        return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
+
     def __init__(
         self,
         world_size: int = 512,
