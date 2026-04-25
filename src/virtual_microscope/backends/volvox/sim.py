@@ -225,16 +225,30 @@ class VolvoxSim(SimBase):
         en[en == 0] = 1.0
         self._eyespot_offset_local = eye_tang / en
 
-        # Background floaters / debris colonies — small out-of-focus
-        # specks scattered in the medium so the background isn't a
-        # uniform grey card. Real Volvox cultures always have stray
-        # cells, dust, and small daughter colonies adrift.
-        n_floaters = 18
+        # Background floaters / debris colonies — varied population: some
+        # tiny specks (single cells, dust), some medium debris (small
+        # daughter clusters), and a handful of small *colonies* (faint
+        # nested rings) drifting in the field. Pure dark dots all at the
+        # same brightness reads as digital noise; varied shapes look like
+        # a real Volvox culture.
+        # Refs: Kirk 1998 monograph chapter 1 (Volvox cultures always
+        # contain mixed-stage population).
+        n_floaters = 38
         self._floater_xy = self.rng.uniform(
             5.0, world_size - 5.0, (n_floaters, 2)
         )
-        self._floater_r = self.rng.uniform(0.8, 2.6, n_floaters)
-        self._floater_dark = self.rng.uniform(0.20, 0.65, n_floaters)
+        self._floater_r = self.rng.uniform(0.6, 4.5, n_floaters)
+        self._floater_dark = self.rng.uniform(0.12, 0.70, n_floaters)
+        # Floater types: 0=speck/dust, 1=cell-cluster, 2=small-colony
+        # ~60% specks, ~30% clusters, ~10% small colonies
+        ft_rng = np.random.default_rng(seed + 9911)
+        self._floater_kind = ft_rng.choice(
+            [0, 1, 2], size=n_floaters, p=[0.60, 0.30, 0.10]
+        )
+        # Per-floater elongation (specks aren't all spherical — debris is
+        # often oblong)
+        self._floater_aspect = ft_rng.uniform(1.0, 2.4, n_floaters)
+        self._floater_angle = ft_rng.uniform(0, 2 * np.pi, n_floaters)
 
         # SLM phototaxis
         self._current_slm_mask = None
@@ -660,9 +674,11 @@ class VolvoxSim(SimBase):
             acc[y0:y1, x0:x1] += 130.0 * env_profile
 
         # 2) Per-cell compartment honeycomb — annular ring drawn into the
-        # float accumulator (bright at boundary, dim at center).
+        # float accumulator (bright at boundary, dim at center). Uses a
+        # ring profile peaked at r_outer (the shared compartment edge)
+        # so adjacent cells reinforce each other into a true polygonal
+        # mesh instead of overlapping into a smear.
         vp_pos = self._world_to_internal(somatic_world)
-        ring_inner_factor = 0.62
         for i in range(self.n_somatic):
             x, y = int(vp_pos[i, 0]), int(vp_pos[i, 1])
             r_outer = max(2, int(compartment_r_world * mag * s))
@@ -673,7 +689,7 @@ class VolvoxSim(SimBase):
             if opacity < 0.05:
                 continue
 
-            base_val = 165.0 * opacity * self.somatic_brightness[i]
+            base_val = 220.0 * opacity * self.somatic_brightness[i]
 
             # Bounding box on accumulator
             yy0 = max(0, y - r_outer); yy1 = min(ih, y + r_outer + 1)
@@ -683,20 +699,20 @@ class VolvoxSim(SimBase):
             yy, xx = np.ogrid[yy0:yy1, xx0:xx1]
             dd = np.sqrt((xx - x) ** 2 + (yy - y) ** 2).astype(np.float32)
 
-            r_inner = r_outer * ring_inner_factor
-            # Annular profile peaked at (r_inner+r_outer)/2 — like a soft
-            # ring. Falls off with defocus blur.
-            ring_sigma = max(1.0, (r_outer - r_inner) * 0.45)
-            ring_center = 0.5 * (r_inner + r_outer)
-            profile = np.exp(-((dd - ring_center) ** 2) / (2 * ring_sigma ** 2))
+            # Edge ring peaked AT r_outer (compartment boundary). Adjacent
+            # cells share the same boundary radius, so two neighbours add
+            # constructively at their shared edge → bright honeycomb seam.
+            ring_sigma = max(0.7, r_outer * 0.18)
+            edge = base_val * np.exp(-((dd - r_outer) ** 2)
+                                     / (2 * ring_sigma ** 2))
 
             if sigma > 1.0:
                 # Out of focus → broaden + dim
-                profile = np.exp(-((dd - ring_center) ** 2)
-                                 / (2 * (ring_sigma + sigma * mag * s * 0.4) ** 2))
-                acc[yy0:yy1, xx0:xx1] += base_val * 0.35 * profile
-            else:
-                acc[yy0:yy1, xx0:xx1] += base_val * profile
+                edge = base_val * 0.45 * np.exp(
+                    -((dd - r_outer) ** 2)
+                    / (2 * (ring_sigma + sigma * mag * s * 0.4) ** 2)
+                )
+            acc[yy0:yy1, xx0:xx1] += edge
 
         # 3) Gonidia: ECM around each gonidium is also pherophorin-positive.
         # Render as a soft bright disk (developing ECM compartment).
@@ -789,23 +805,61 @@ class VolvoxSim(SimBase):
         vw, vh = self.viewport_width, self.viewport_height
         center_x = ox + vw / 2.0
         center_y = oy + vh / 2.0
-        for fx, fy, fr, fdark in zip(
+        for idx, (fx, fy, fr, fdark) in enumerate(zip(
             self._floater_xy[:, 0], self._floater_xy[:, 1],
             self._floater_r, self._floater_dark,
-        ):
+        )):
             ix = int((fx - center_x) * mag * s + self._ivw / 2.0)
             iy = int((fy - center_y) * mag * s + self._ivh / 2.0)
             if ix < -10 or ix >= iw + 10 or iy < -10 or iy >= ih + 10:
                 continue
+            kind = int(self._floater_kind[idx])
             r_px = max(1, int(fr * mag * s))
-            # Defocus-haze: dark blob with soft edge (drawn as darker
-            # filled circle on the bg, with a subtle halo)
             dark_val = int(bg_val * (1.0 - 0.25 * fdark))
             halo_val = int(bg_val + 15 * fdark)
-            cv2.circle(img, (ix, iy), r_px + max(1, s),
-                       (halo_val, halo_val, halo_val), max(1, s), cv2.LINE_AA)
-            cv2.circle(img, (ix, iy), r_px,
-                       (dark_val, dark_val, dark_val), -1, cv2.LINE_AA)
+
+            if kind == 0:
+                # Speck / dust — anisotropic ellipse (debris isn't round)
+                aspect = float(self._floater_aspect[idx])
+                angle_deg = float(np.degrees(self._floater_angle[idx]))
+                axes = (max(1, r_px), max(1, int(r_px / aspect)))
+                cv2.ellipse(img, (ix, iy), axes, angle_deg, 0, 360,
+                            (halo_val, halo_val, halo_val),
+                            max(1, s), cv2.LINE_AA)
+                cv2.ellipse(img, (ix, iy), axes, angle_deg, 0, 360,
+                            (dark_val, dark_val, dark_val), -1, cv2.LINE_AA)
+            elif kind == 1:
+                # Small cluster of dust grains — multiple touching dots
+                cluster_rng = np.random.default_rng(self.seed + 5000 + idx)
+                for _ in range(4):
+                    dx = int(cluster_rng.normal(0, max(1, r_px * 0.6)))
+                    dy = int(cluster_rng.normal(0, max(1, r_px * 0.6)))
+                    sub_r = max(1, int(r_px * cluster_rng.uniform(0.45, 0.85)))
+                    sub_dark = int(bg_val * (1.0 - 0.25 *
+                                              fdark * cluster_rng.uniform(0.7, 1.0)))
+                    cv2.circle(img, (ix + dx, iy + dy), sub_r,
+                               (sub_dark, sub_dark, sub_dark),
+                               -1, cv2.LINE_AA)
+            else:
+                # Small drifting colony — out-of-focus thin ring
+                # (heavy halo, faint dark interior)
+                ring_r = max(2, r_px)
+                ring_color = int(bg_val * (1.0 - 0.15 * fdark))
+                cv2.circle(img, (ix, iy), ring_r + max(1, s),
+                           (halo_val, halo_val, halo_val),
+                           max(1, s), cv2.LINE_AA)
+                cv2.circle(img, (ix, iy), ring_r,
+                           (ring_color, ring_color, ring_color),
+                           max(1, int(s * 0.5)), cv2.LINE_AA)
+                # Faint internal speckle (juvenile somatic cells)
+                colony_rng = np.random.default_rng(self.seed + 7000 + idx)
+                for _ in range(5):
+                    a = colony_rng.uniform(0, 2 * np.pi)
+                    rr = colony_rng.uniform(0, ring_r * 0.85)
+                    dx = int(rr * np.cos(a)); dy = int(rr * np.sin(a))
+                    cv2.circle(img, (ix + dx, iy + dy), max(1, int(s * 0.5)),
+                               (dark_val, dark_val, dark_val),
+                               -1, cv2.LINE_AA)
 
         colony_vp = self._world_to_internal(self.colony_pos.reshape(1, 3))
         cx, cy = int(colony_vp[0, 0]), int(colony_vp[0, 1])
