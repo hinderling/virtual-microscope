@@ -276,13 +276,27 @@ class NeuronSim(SimBase):
 
     def _grow_dendrite(self, neuron, x0, y0, angle, length, width,
                        branch_prob, depth, max_depth, rng,
-                       soma_r=None):
-        """Recursively grow a dendrite with random branching.
+                       soma_r=None, proximal_width=None):
+        """Recursively grow a dendrite with random branching and continuous taper.
 
-        For primary dendrites (depth=0), the start point is offset to the
-        soma surface and the proximal segment is thicker (cone-shaped
-        hillock), matching real neuron morphology where thick primary
-        dendrites taper away from the soma.
+        Real cortical pyramidal dendrites taper from ~2-3 μm proximal
+        (10-50 μm from soma) down to <1 μm distal (>150 μm from soma)
+        — about a 3-fold decrease (Spruston 2008 NRN; Pyramidal cell
+        review, Cerebral Cortex 2024). Previously the simulation
+        stayed at ~95% per segment which over only 5-7 segments lost
+        only ~25% width, so dendrites read as uniform-width tubes.
+
+        v3: replace the per-segment 0.95 multiplier with a smooth
+        path-distance-driven taper:
+          width(d) = max(distal_w, proximal_w * exp(-d / tau_taper))
+        where d is path length from the dendrite root, tau_taper is
+        ~80 world px (so width drops e-fold per ~80 px ≈ 80 μm at 10x),
+        and distal_w ≈ 0.6 px ≈ 0.6 μm — the real terminal-branch
+        floor.
+
+        For primary dendrites (depth=0) the proximal_cone bump
+        (1.6× wider at soma junction tapering off in first ~20 world
+        px) is preserved.
         """
         if depth > max_depth or length < 8:
             return
@@ -291,17 +305,25 @@ class NeuronSim(SimBase):
         if depth == 0 and soma_r is not None:
             x0 = x0 + soma_r * np.cos(angle)
             y0 = y0 + soma_r * np.sin(angle)
-            # Proximal cone: 1.6x wider at soma junction, tapers over
-            # first ~20px to normal width
-            width *= 1.6
 
-        # Grow in segments with slight curvature
+        # Proximal width = base width with cone bump for primary dendrites
+        if proximal_width is None:
+            proximal_width = width * (1.6 if depth == 0 else 1.0)
+
+        # Continuous taper parameters
+        # tau_taper sets the decay length of the soma-to-tip taper.
+        # 80 world px ≈ 80 μm at 10x, matching Spruston 2008 ~1.5 μm at 50 μm
+        # for apical dendrite (≈e^(-50/80)*proximal ≈ 0.5*proximal width).
+        tau_taper = 80.0
+        # Distal floor: real terminal branches stay ≥0.5-0.8 μm; we cap at 0.6
+        distal_floor = 0.6
+        # Hillock cone collapses over ~20px from 1.6× to 1.0×
+        hillock_zone = 20.0
+
         seg_len = min(length, rng.uniform(15, 30))
         remaining = length
         cx, cy = x0, y0
-        # Track distance from soma for proximal taper
         dist_from_start = 0.0
-        proximal_zone = 20.0  # world px over which hillock tapers
 
         while remaining > 5:
             seg = min(seg_len, remaining)
@@ -314,8 +336,17 @@ class NeuronSim(SimBase):
             nx = np.clip(nx, 2, self.width - 2)
             ny = np.clip(ny, 2, self.height - 2)
 
+            # Continuous taper: combine smooth distance decay + hillock cone
+            taper = float(np.exp(-dist_from_start / tau_taper))
+            base_w = max(distal_floor, proximal_width * taper)
+            # Add hillock-cone bump for primary dendrites: starts at +60% then
+            # decays linearly to zero over hillock_zone
+            if depth == 0 and dist_from_start < hillock_zone:
+                cone_bump = 0.6 * (1.0 - dist_from_start / hillock_zone)
+                base_w *= 1.0 + cone_bump
+
             # Subtle varicosities: random thickness modulation ±15%
-            seg_width = max(0.5, width * rng.uniform(0.85, 1.15))
+            seg_width = max(distal_floor, base_w * rng.uniform(0.85, 1.15))
             neuron["segments"].append(
                 (cx, cy, nx, ny, seg_width, True))
             remaining -= seg
@@ -324,22 +355,18 @@ class NeuronSim(SimBase):
             # Branch?
             if remaining > 15 and rng.random() < branch_prob:
                 neuron["branch_points"].append((nx, ny))
-                # Branch off
                 branch_angle = angle + rng.choice([-1, 1]) * rng.uniform(0.3, 1.3)
+                # Daughter branch starts at 0.7× current local width (Rall-like)
+                daughter_proximal = base_w * 0.7
                 self._grow_dendrite(
                     neuron, nx, ny, branch_angle,
                     length=remaining * rng.uniform(0.4, 0.7),
-                    width=width * 0.75,
+                    width=daughter_proximal,
                     branch_prob=branch_prob * 0.7,
-                    depth=depth + 1, max_depth=max_depth, rng=rng)
+                    depth=depth + 1, max_depth=max_depth, rng=rng,
+                    proximal_width=daughter_proximal)
 
             cx, cy = nx, ny
-
-            # Taper: faster in proximal cone zone, normal elsewhere
-            if depth == 0 and dist_from_start < proximal_zone:
-                width *= 0.90  # fast taper from hillock
-            else:
-                width *= 0.95
 
     def _grow_axon(self, neuron, x0, y0, angle, length, rng,
                    soma_r=None):
