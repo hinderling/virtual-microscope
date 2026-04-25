@@ -61,12 +61,13 @@ ASSAY_PRESETS = {
         "wavelength_reference": None,
         "units": "RLU",
         "blank_value": 50,
-        # v4: max bumped from 50000 → 80000 RLU so well-prepped pos
-        # controls actually clip the PMT (Promega CellTiter-Glo TM287
-        # routinely reports >1e5 RLU on pos controls; analyst response
-        # is "lower the gain, re-read". Saturation flat-tops at 62000 cnt
-        # are now visible in the heatmap.
-        "max_value": 80000,
+        # v4b: max bumped from 50000 → 95000 RLU so well-prepped pos
+        # controls actually clip the PMT after edge-effect attenuation
+        # (Promega CellTiter-Glo TM287 routinely reports >1e5 RLU on pos
+        # controls; analyst response is "lower the gain, re-read".)
+        # Saturation flat-tops at the 62000-cnt PMT ceiling are now
+        # visible in the heatmap on interior pos-ctrl wells.
+        "max_value": 95000,
         "noise_cv": 0.04,  # ~4% multiplicative reader CV (BMG spec)
         "layout": "dose_response",
     },
@@ -232,6 +233,20 @@ class PlateReaderSim:
         Second ring (rows B/G, cols 2/11): partial magnitude.
         Interior 4x8 block: ~1.0.
         Random per-well jitter so the pattern isn't perfectly symmetric.
+
+        v4b: CORNER COMPOUNDING. Lundholt 2003 and Walzl 2014 both report
+        that corner wells (A1, A12, H1, H12) show the WORST evaporation
+        because they have two exposed sides instead of one — typically
+        an extra 10% loss vs the rest of the outer ring. Without
+        amplification, corners read identically to mid-edge wells, which
+        an agent could (incorrectly) use to deduce the edge effect is
+        purely 1D.
+
+        v4b: LONG-AXIS BIAS. Real plate readers in incubators show
+        slightly worse evaporation along the long axis (cols 1+12) than
+        the short axis (rows A+H) because incubator airflow is typically
+        aligned with the long axis (Walzl 2014). Adds ~5% extra loss
+        on col-edges relative to row-edges.
         """
         rng = np.random.default_rng(self._seed + 200)
         factor = np.ones((N_ROWS, N_COLS), dtype=np.float64)
@@ -241,16 +256,24 @@ class PlateReaderSim:
                 d_row = min(r, N_ROWS - 1 - r)
                 d_col = min(c, N_COLS - 1 - c)
                 d = min(d_row, d_col)
+                # v4b: corner amplification (two exposed sides → ~10% worse)
+                is_corner = (d_row == 0 and d_col == 0)
+                # v4b: long-axis bias (col-edge worse than row-edge)
+                col_edge_amp = 1.0 + (0.05 if d_col < d_row else 0.0)
                 if absorbance:
                     if d == 0:    # outermost — concentrated chromogen
-                        base = rng.uniform(1.20, 1.40)
+                        base = rng.uniform(1.20, 1.40) * col_edge_amp
+                        if is_corner:
+                            base = base * 1.10
                     elif d == 1:  # second ring
                         base = rng.uniform(1.06, 1.14)
                     else:
                         base = rng.uniform(0.98, 1.02)
                 else:  # luminescence/fluorescence — viability loss
                     if d == 0:
-                        base = rng.uniform(0.65, 0.78)
+                        base = rng.uniform(0.65, 0.78) / col_edge_amp
+                        if is_corner:
+                            base = base * 0.90
                     elif d == 1:
                         base = rng.uniform(0.84, 0.92)
                     else:
@@ -593,8 +616,14 @@ class PlateReaderSim:
         # flat noise; instead it shows a faint shadow of the primary
         # pattern. The path-length correction step (primary − k*reference)
         # works because k is small and roughly known per chromogen.
-        leak = float(rng.uniform(0.05, 0.10))
-        ref_od = ref_od + leak * self._plate
+        # v4b: per-well leak variance — chromogen concentration drift across
+        # the plate means the spectral overlap fraction wobbles ~10-15%
+        # well-to-well. A perfectly uniform leak would let an agent
+        # subtract `0.07 * primary` and recover an artifact-free reference;
+        # the per-well variance breaks that shortcut.
+        leak_mean = float(rng.uniform(0.05, 0.10))
+        leak_per_well = leak_mean * (1.0 + rng.normal(0, 0.12, (N_ROWS, N_COLS)))
+        ref_od = ref_od + leak_per_well * self._plate
         # Per-well reader noise (small)
         ref_od *= 1.0 + rng.normal(0.0, 0.04, (N_ROWS, N_COLS))
         ref_od = np.clip(ref_od, 0.01, None)
