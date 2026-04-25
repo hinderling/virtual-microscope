@@ -45,12 +45,32 @@ import cv2
 #   - doublets (~3% of singlets) with ~2x FSC-A but ~1x FSC-H
 #   - debris smear from origin instead of a compact oval
 #   - FL1->FL2 spillover (~3%) and FL2->FL1 spillover (~12%, classic FITC/PE)
+# Per-population (mean, std) for FSC/SSC are linear-space; _lognormal()
+# converts to skewed log-normal and the resulting CV ≈ std/mean for
+# small CV, slightly larger for large CV (the lognormal tail amplifies).
+#
+# Literature CV ordering (Picot 2012, ICCS QC modules, Bio-Rad gating
+# guides): lymphocytes are the TIGHTEST scatter cluster (intra-subset
+# CV ~0.10–0.15), monocytes wider (~0.15–0.20), granulocytes the
+# WIDEST (~0.20–0.30) because the gate spans neutro+eosino+baso
+# sub-types with different sizes and granularity. Pre-v4 the std
+# values inverted this ordering — lymph std was set to 40 which after
+# the lognormal tail amplification gave CV~0.33 (twice the literature
+# value), while gran std was 60→CV~0.20 (artificially tight).
+#
+# Each population also carries an intra-population FSC↔SSC correlation
+# coefficient `fsc_ssc_r`: bigger cells in the same subset tend to
+# have slightly more granularity (positive r ~0.3–0.5). This adds the
+# tilted/elongated cluster shape real flow plots show; without it
+# every cluster is a perfect round Gaussian in log-log space.
 DEFAULT_POPULATIONS = [
     {
         "name": "lymphocyte",
         "fraction": 0.35,
-        "fsc": (200, 40),   # (mean, std) — interpreted as log-normal-ish
-        "ssc": (120, 30),
+        # Lymphocytes are the tightest scatter population (CV ~0.10).
+        "fsc": (200, 22),
+        "ssc": (120, 18),
+        "fsc_ssc_r": 0.35,
         "fl1": (400, 80),   # CD3-FITC (T cells: ~70% of lymphocytes)
         "fl2": (50, 20),    # CD14-PE (negative)
         "fl1_positive_frac": 0.70,
@@ -62,8 +82,10 @@ DEFAULT_POPULATIONS = [
     {
         "name": "monocyte",
         "fraction": 0.10,
-        "fsc": (350, 50),
-        "ssc": (250, 50),
+        # Monocytes intermediate scatter CV (~0.15–0.18).
+        "fsc": (350, 55),
+        "ssc": (250, 45),
+        "fsc_ssc_r": 0.45,
         "fl1": (50, 20),    # CD3 negative
         "fl2": (500, 100),  # CD14-PE positive
         "fl1_positive_frac": 0.0,
@@ -72,12 +94,25 @@ DEFAULT_POPULATIONS = [
     {
         "name": "granulocyte",
         "fraction": 0.45,
-        "fsc": (400, 60),
-        "ssc": (500, 80),
+        # Granulocytes the widest scatter (CV ~0.22–0.28) because the
+        # gate spans neutrophil/eosinophil/basophil sub-types of
+        # different size and granularity. We also carve out a 5%
+        # eosinophil sub-population at slightly larger FSC and
+        # markedly higher SSC + FL1 autofluorescence (eosinophils are
+        # famous for autofluorescing in the FITC channel due to
+        # crystalline granule contents — the source of "FITC-positive"
+        # false events on uncompensated panels).
+        "fsc": (400, 100),
+        "ssc": (500, 130),
+        "fsc_ssc_r": 0.55,
         "fl1": (40, 15),    # CD3 negative
         "fl2": (40, 15),    # CD14 negative
         "fl1_positive_frac": 0.0,
         "fl2_positive_frac": 0.0,
+        "eosinophil_fraction": 0.05,
+        "eosinophil_fsc": (450, 60),
+        "eosinophil_ssc": (700, 90),
+        "eosinophil_fl1_autofluo": (180, 60),  # FITC autofluorescence
     },
     {
         "name": "debris",
@@ -192,6 +227,9 @@ class FlowCytometrySim:
             ssc_mean, ssc_std = pop["ssc"]
             fl1_mean, fl1_std = pop["fl1"]
             fl2_mean, fl2_std = pop["fl2"]
+            # Reset per-iteration so the previous pop's eosinophil mask
+            # doesn't leak into the next pop's FL1 indexing.
+            eos_mask_local = np.zeros(n, dtype=bool)
 
             if pop.get("is_debris"):
                 # Debris: power-law smear from origin along both axes,
@@ -203,9 +241,62 @@ class FlowCytometrySim:
                 bright_frag = rng.random(n) < 0.05
                 ssc[bright_frag] *= rng.uniform(2.0, 4.0, bright_frag.sum())
             else:
-                # Cells: log-normal scatter (skew toward larger sizes)
+                # Cells: correlated log-normal scatter. Generate FSC and an
+                # independent SSC ratio, then mix per the population's
+                # `fsc_ssc_r` so larger cells in the same subset have
+                # slightly higher SSC. Real flow plots show this as a
+                # tilted/elongated cluster rather than a perfectly round
+                # one (Picot 2012 Cytometry A; FlowJo gating tutorials).
                 fsc = _lognormal(rng, fsc_mean, fsc_std, n)
-                ssc = _lognormal(rng, ssc_mean, ssc_std, n)
+                ssc_ind = _lognormal(rng, ssc_mean, ssc_std, n)
+                r = float(pop.get("fsc_ssc_r", 0.0))
+                if r > 0 and n > 5:
+                    # Cholesky-style log-log mixing so that
+                    # corr(log fsc, log ssc) ≈ r while the marginal
+                    # mean and std of SSC are preserved. Construct
+                    # log_ssc = mu_ssc + r·(sigma_ssc/sigma_fsc)·(log_fsc-mu_fsc)
+                    #         + sqrt(1-r²)·(log_ssc_ind - mu_ssc_ind)
+                    # This is the standard correlated-Gaussian mixer
+                    # applied in log-space; the geometric-mean of SSC
+                    # is unchanged and the cluster gains a tilt.
+                    log_fsc = np.log(np.maximum(fsc, 1e-3))
+                    log_ssc_ind = np.log(np.maximum(ssc_ind, 1e-3))
+                    mu_fsc = log_fsc.mean()
+                    mu_ssc = log_ssc_ind.mean()
+                    sigma_fsc = log_fsc.std() or 1.0
+                    sigma_ssc = log_ssc_ind.std() or 1.0
+                    log_ssc = (
+                        mu_ssc
+                        + r * (sigma_ssc / sigma_fsc) * (log_fsc - mu_fsc)
+                        + np.sqrt(max(1.0 - r * r, 0.0))
+                          * (log_ssc_ind - mu_ssc)
+                    )
+                    ssc = np.exp(log_ssc)
+                else:
+                    ssc = ssc_ind
+
+                # Granulocyte sub-population: eosinophils carved out of
+                # the granulocyte pool. Higher SSC (more granules) and
+                # markedly elevated FL1 autofluorescence — eosinophils
+                # are notorious for FITC false-positives in clinical
+                # panels (Mayeno 1992; Bio-Rad eosinophil tech-note).
+                eos_frac = pop.get("eosinophil_fraction", 0.0)
+                if eos_frac > 0 and n > 0:
+                    n_eos = int(eos_frac * n)
+                    if n_eos > 0:
+                        eos_idx = rng.choice(n, n_eos, replace=False)
+                        e_fsc_m, e_fsc_s = pop["eosinophil_fsc"]
+                        e_ssc_m, e_ssc_s = pop["eosinophil_ssc"]
+                        fsc[eos_idx] = _lognormal(rng, e_fsc_m, e_fsc_s, n_eos)
+                        ssc[eos_idx] = _lognormal(rng, e_ssc_m, e_ssc_s, n_eos)
+                        # Stash for later FL1 autofluo override after
+                        # the standard fl1 generation block runs.
+                        eos_mask_local = np.zeros(n, dtype=bool)
+                        eos_mask_local[eos_idx] = True
+                    else:
+                        eos_mask_local = np.zeros(n, dtype=bool)
+                else:
+                    eos_mask_local = np.zeros(n, dtype=bool)
 
             # Autofluorescence baseline: log-normal with mean ~30, std ~12
             # produces the long dim-positive tail that smears into the
@@ -253,6 +344,16 @@ class FlowCytometrySim:
                     fl2[dim_idx] = _lognormal(
                         rng, dim_mean, dim_mean * 0.5, len(dim_idx)
                     )
+
+            # Eosinophil FL1 autofluorescence override: replace whatever
+            # the autofluorescence draw produced for the eosinophil
+            # sub-population with a much brighter dim-positive draw.
+            # This produces a small "FITC-positive granulocyte" cluster
+            # in CD3-/CD14- gates — a classic uncompensated artifact
+            # any flow agent should learn to recognise.
+            if eos_mask_local.any():
+                e_m, e_s = pop.get("eosinophil_fl1_autofluo", (180.0, 60.0))
+                fl1[eos_mask_local] = _lognormal(rng, e_m, e_s, int(eos_mask_local.sum()))
 
             # CD4/CD8 substructure within CD3+ lymphocytes.
             # Real T-cell panels show ~60% CD4+ helper (dim PE-equivalent) and
@@ -323,21 +424,29 @@ class FlowCytometrySim:
         sample_fsc_h = np.clip(sample_fsc_h, 1.0, None)
 
         # ── Doublets ──
-        # Pick ~3% of non-debris singlets, pair them randomly, and create a
+        # Pick ~6% of non-debris singlets, pair them randomly, and create a
         # composite event: FSC-A ~ sum of pair, FSC-H ~ max of pair (laser
         # intercept doesn't double), SSC ~ sum, fluorescence ~ sum.
         # Doublet FSC-H heterogeneity: perfectly stacked pairs have ~1.0x
         # height, axially-separated pairs (more common) have 1.3-1.8x. Use a
-        # broad lognormal centred at 1.25x to match real flow doublet clouds
+        # broad lognormal centred at 1.30x to match real flow doublet clouds
         # rather than a tight 1.10x ± 0.05 line.
+        # 6% is the upper end of "good" sample doublet rate (Bio-Rad
+        # doublet-discrimination guide notes <10% Poisson coincidence is
+        # the operating target; PBMC samples typically run 3–7%). At 3% the
+        # off-diagonal cloud was too sparse to read as a clear doublet
+        # population in FSC-A vs FSC-H.
         non_debris = np.flatnonzero(sample_pop != 3)  # debris is index 3
-        n_doublets = int(0.03 * len(non_debris))
+        n_doublets = int(0.06 * len(non_debris))
         if n_doublets > 1:
             pair_a = rng.choice(non_debris, n_doublets, replace=False)
             pair_b = rng.choice(non_debris, n_doublets, replace=True)
             d_fsc = sample_fsc[pair_a] + sample_fsc[pair_b]
+            # Broader spread on the doublet FSC-H multiplier so the
+            # doublet cloud reads as a smear from 1.0x→1.8x of the
+            # singlet height, not a sparse halo at a fixed offset.
             d_fsc_h = np.maximum(sample_fsc_h[pair_a], sample_fsc_h[pair_b]) \
-                      * _lognormal(rng, 1.25, 0.20, n_doublets)
+                      * _lognormal(rng, 1.30, 0.30, n_doublets)
             d_ssc = sample_ssc[pair_a] + sample_ssc[pair_b]
             d_fl1 = sample_fl1[pair_a] + sample_fl1[pair_b]
             d_fl2 = sample_fl2[pair_a] + sample_fl2[pair_b]
