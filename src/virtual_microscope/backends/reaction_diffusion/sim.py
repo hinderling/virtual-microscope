@@ -350,6 +350,11 @@ class ReactionDiffusionSim(SimBase):
         Auto-stretches to the per-snap U dynamic range so all presets
         (whose U attractors sit at very different baselines: ~0.97 for coral
         vs. ~0.49 for spirals) render with comparable contrast.
+
+        Uses a raised baseline (~25) representing cytoplasmic
+        autofluorescence + bleed-through, so dim regions render as dark grey
+        rather than pure black — matches typical GCaMP / GFP-fused-channel
+        microscopy where even unactivated cells have a measurable floor.
         """
         u_smooth = cv2.GaussianBlur(self.U.astype(np.float32), (0, 0), 0.8)
 
@@ -362,15 +367,26 @@ class ReactionDiffusionSim(SimBase):
             u_norm_field = np.clip(
                 (u_smooth - u_lo) / (u_hi - u_lo), 0.0, 1.0
             )
-        # Soft sigmoid: punchier than linear, gentler than the old steep one.
-        u_norm = 1.0 / (1.0 + np.exp(-7.0 * (u_norm_field - 0.45)))
+        # Sigmoid centered at 0.35 (was 0.45) — most U fields are
+        # left-skewed (low-V regions dominate), so a midpoint of 0.45 puts
+        # the median pixel well into the dim tail. Centering at 0.35 lifts
+        # mid-range dim regions to ~80 grey instead of ~30, so background
+        # textures (concentration gradients, OOF haze) are visible rather
+        # than crushed to black.
+        u_norm = 1.0 / (1.0 + np.exp(-7.0 * (u_norm_field - 0.35)))
 
-        # Scale to fluorescence range: peak ~245, background ~3
-        u_img = (u_norm * 242 + 3).clip(0, 255)
+        # Scale to fluorescence range: raised baseline 50 (autofluorescence
+        # + bleed-through floor), peaks at ~245. After exposure scaling
+        # (~0.5× at default 50ms) the visible floor is ~25 grey which
+        # matches typical wide-field fluorescence backgrounds.
+        u_img = (u_norm * 195 + 50).clip(0, 255)
 
-        # OOF haze: faint broad glow around bright regions (defocused planes)
-        haze = cv2.GaussianBlur(u_img, (0, 0), 12.0)
-        u_img = u_img * 0.85 + haze * 0.15
+        # OOF haze: additive (not blended) so it adds illumination floor
+        # rather than pulling bright signal down. Real wide-field fluorescence
+        # has a low-frequency haze contribution from out-of-focus planes that
+        # raises the local background, doesn't multiply it.
+        haze = cv2.GaussianBlur(u_img, (0, 0), 14.0)
+        u_img = u_img + haze * 0.12
 
         u_img = u_img.clip(0, 255).astype(np.uint8)
         img = cv2.cvtColor(u_img, cv2.COLOR_GRAY2BGR)
@@ -382,6 +398,9 @@ class ReactionDiffusionSim(SimBase):
         Bright on wave fronts / pattern peaks (where V is high), dark
         background. Same percentile-based stretch as the U channel so all
         presets render with comparable visible contrast.
+
+        Raised baseline ~20 (slightly lower than U because mScarlet3 has
+        less cellular autofluorescence at 569 nm than TagGFP2 at 483 nm).
         """
         v_smooth = cv2.GaussianBlur(self.V.astype(np.float32), (0, 0), 0.8)
 
@@ -393,14 +412,16 @@ class ReactionDiffusionSim(SimBase):
             v_norm_field = np.clip(
                 (v_smooth - v_lo) / (v_hi - v_lo), 0.0, 1.0
             )
-        v_norm = 1.0 / (1.0 + np.exp(-7.0 * (v_norm_field - 0.45)))
+        # Sigmoid midpoint 0.40 — V fields are usually right-skewed (only
+        # active fronts have high V) so a slightly lower midpoint than U.
+        v_norm = 1.0 / (1.0 + np.exp(-7.0 * (v_norm_field - 0.40)))
 
-        # Scale to fluorescence range: peak ~235, background ~3
-        v_img = (v_norm * 232 + 3).clip(0, 255)
+        # Raised baseline 40, peaks at ~235. ~80% modulation depth.
+        v_img = (v_norm * 195 + 40).clip(0, 255)
 
-        # OOF haze
-        haze = cv2.GaussianBlur(v_img, (0, 0), 10.0)
-        v_img = v_img * 0.88 + haze * 0.12
+        # Additive OOF haze
+        haze = cv2.GaussianBlur(v_img, (0, 0), 12.0)
+        v_img = v_img + haze * 0.10
 
         v_img = v_img.clip(0, 255).astype(np.uint8)
         img = cv2.cvtColor(v_img, cv2.COLOR_GRAY2BGR)
