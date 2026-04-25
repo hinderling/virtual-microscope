@@ -17,6 +17,67 @@ class FishSim(DynamicVoronoiSim):
         scale = min(intensity * 0.02 * exposure, 2.0)
         return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
 
+    # --- v4 (2026-04-25): viewport-scale camera grain on the fish-channel.
+    #
+    # DV-wrapper extra channels read straight from
+    # ``_extra_channels[mode_id]["image"]`` and skip the OpticalPipeline,
+    # so without this override the Cy3 background reads dead-flat
+    # (σ ≈ 1 cnt) while the BF/DAPI panels of the same backend look
+    # photographic. We mirror the pattern used by FUCCI / lipid_droplet /
+    # stress_granule: cached per-pixel FPN + per-snap sqrt-shot-noise
+    # + small DC pedestal, all at viewport scale (so the 4× downsample
+    # damping documented in the realism-audit notes doesn't apply).
+    #
+    # References: Femino 1998 (Cy3 single-mRNA FISH), Levsky & Singer 2003
+    # (FISH review — granular tissue autofluorescence baseline);
+    # Hamamatsu Orca-Flash 4.0 / Andor Zyla sCMOS dark-frame characterisation.
+
+    def _make_fish_fpn(self, shape) -> np.ndarray:
+        """Cached fixed-pattern dark-frame texture at viewport resolution."""
+        cache = getattr(self, "_fish_fpn_cache", None)
+        if cache is not None and cache[0] == shape:
+            return cache[1]
+        rng = np.random.default_rng(int(self.seed) + 73019)
+        # Per-pixel FPN: sCMOS dark frame ~1-2 counts RMS on uint8 scale.
+        fpn = rng.normal(0.0, 1.6, shape).astype(np.float32)
+        # Column stripe: line-by-line readout asymmetry (Hamamatsu / Andor).
+        col = rng.normal(0.0, 0.42, (1, shape[1])).astype(np.float32)
+        composite = fpn + col
+        self._fish_fpn_cache = (shape, composite)
+        return composite
+
+    def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
+        """Add viewport-scale camera grain on the fish-channel only.
+
+        BF (mode 0), DAPI (mode 1), membrane (mode 2) are noised by the
+        parent OpticalPipeline; the fish extra channel is not, so without
+        this override its background sits dead-flat at σ ≈ 1 cnt and the
+        spots float on uniform black (a giveaway cheap-fake).
+        """
+        # Convert BGR → grayscale first (parent default).
+        if viewport.ndim == 3:
+            viewport = cv2.cvtColor(viewport, cv2.COLOR_BGR2GRAY)
+        fish_id = getattr(self, "_fish_mode_id", None)
+        if fish_id is not None and self.mode == fish_id:
+            shape = viewport.shape
+            fpn = self._make_fish_fpn(shape)
+            shot_rng = np.random.default_rng(
+                int(self.seed) + int(getattr(self, "_snap_count", 0)) + 41131
+            )
+            v = viewport.astype(np.float32)
+            # sqrt-style scaling: dim cytoplasm noise ~1.4 cnt, bright spots
+            # ~3.5 cnt — keeps sub-resolution puncta crisp against a
+            # textured background. Matches Cy3 epifluorescence at typical
+            # 60-100 ms exposures on an 8-bit-displayed sCMOS frame.
+            shot_sigma = 0.8 + 0.18 * np.sqrt(np.clip(v, 0.0, 255.0))
+            shot = shot_rng.normal(0.0, 1.0, shape).astype(np.float32) * shot_sigma
+            # DC pedestal: real sCMOS frames have a 100-200 cnt bias the
+            # acquisition software subtracts; on uint8 a ~5-cnt floor lets
+            # inter-cell gaps show grain instead of clipping to 0.
+            out = v + fpn + shot + 5.0
+            return np.clip(out, 0, 255).astype(np.uint8)
+        return viewport
+
     def enable_fish_probes(
         self,
         core=None,
