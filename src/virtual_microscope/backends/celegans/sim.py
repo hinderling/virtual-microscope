@@ -122,6 +122,27 @@ class CelegansSim(SimBase):
         self._seam_intensities = np.asarray(seam_intensities, dtype=np.int32)
         self._seam_jitter = np.asarray(seam_jitter, dtype=np.float32)
 
+        # Precompute per-muscle-cell brightness for mCherry-body. Real
+        # myo-3::mCherry shows clear cell-to-cell intensity variation —
+        # each of the ~24 mononucleate cells per quadrant has its own
+        # expression level. v2 used a single flat 115-grey fill which
+        # reads as a smooth painted band, not biological tissue.
+        # Use a fresh RNG seeded per side so dorsal/ventral diverge.
+        self._n_muscle_cells = 24
+        cell_rng_d = np.random.default_rng(seed=int(seed) + 5555)
+        cell_rng_v = np.random.default_rng(seed=int(seed) + 5556)
+        # Lognormal-ish around 115, σ ≈ 25 → range ~[80, 175], occasional
+        # bright cell at ~210. Clamped to [60, 220] for safety.
+        self._muscle_brightness_dorsal = np.clip(
+            cell_rng_d.normal(118, 28, self._n_muscle_cells), 60, 220
+        ).astype(np.float32)
+        self._muscle_brightness_ventral = np.clip(
+            cell_rng_v.normal(118, 28, self._n_muscle_cells), 60, 220
+        ).astype(np.float32)
+        # Per-cell nucleus offset (small jitter)
+        self._muscle_nuc_jitter_d = cell_rng_d.uniform(-0.3, 0.3, self._n_muscle_cells)
+        self._muscle_nuc_jitter_v = cell_rng_v.uniform(-0.3, 0.3, self._n_muscle_cells)
+
         # Compute initial body
         self._body_points = self._compute_body()
 
@@ -960,16 +981,49 @@ class CelegansSim(SimBase):
             if len(band_outer) < 3:
                 continue
 
-            # Smooth muscle quadrant fill (base brightness)
-            band_poly = np.array(band_outer + band_inner[::-1], dtype=np.int32)
-            cv2.fillPoly(img, [band_poly], (115, 115, 115))
+            # Per-cell muscle quadrant fill: ~24 mononucleate cells per
+            # quadrant, each with its own brightness (precomputed in
+            # __init__ from a per-side RNG so dorsal and ventral diverge).
+            # Each cell is a slice of the band along the body axis.
+            n_band = len(band_outer)
+            n_cells = self._n_muscle_cells
+            cell_brightness = (self._muscle_brightness_dorsal if side > 0
+                               else self._muscle_brightness_ventral)
+            nuc_jitter_arr = (self._muscle_nuc_jitter_d if side > 0
+                              else self._muscle_nuc_jitter_v)
 
-            # Brighter centerline stroke (highlights the muscle ridge)
-            centerline = np.array(band_centerline, dtype=np.int32)
-            if len(centerline) > 1:
-                cv2.polylines(img, [centerline], isClosed=False,
-                              color=(165, 165, 165), thickness=2,
-                              lineType=cv2.LINE_AA)
+            # Walk along the band, slice into n_cells chunks, fill each
+            # with its own grey value. This breaks the smooth-ribbon look.
+            for c in range(n_cells):
+                seg_start = int(c * n_band / n_cells)
+                seg_end = int((c + 1) * n_band / n_cells)
+                if seg_end - seg_start < 2:
+                    continue
+                cell_outer = band_outer[seg_start:seg_end + 1]
+                cell_inner = band_inner[seg_start:seg_end + 1]
+                cell_poly = np.array(cell_outer + cell_inner[::-1],
+                                     dtype=np.int32)
+                val = int(cell_brightness[c])
+                cv2.fillPoly(img, [cell_poly], (val, val, val))
+
+                # Per-cell nucleus: each muscle cell has one mononucleus
+                # visible as a brighter dot near the centre. Position is
+                # midway along the cell's slice with a small jitter.
+                mid_local = (seg_start + seg_end) // 2
+                if mid_local < len(band_centerline):
+                    cp = np.asarray(band_centerline[mid_local])
+                    # Nuc offset: slightly outward toward the outer edge
+                    if mid_local < len(band_outer):
+                        outer_dir = (np.asarray(band_outer[mid_local]) - cp)
+                        olen = np.linalg.norm(outer_dir)
+                        if olen > 1e-6:
+                            outer_dir = outer_dir / olen
+                            nuc_pos = cp + outer_dir * (1.5 + nuc_jitter_arr[c])
+                            nuc_val = min(255, val + 50)
+                            cv2.circle(img,
+                                       (int(nuc_pos[0]), int(nuc_pos[1])),
+                                       1, (nuc_val, nuc_val, nuc_val),
+                                       -1, cv2.LINE_AA)
 
             # Sparse oblique sarcomeric striations: every ~6 segments,
             # angled relative to the band normal (real sarcomeres are
