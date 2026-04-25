@@ -106,6 +106,7 @@ class BloodSmearSim(SimBase):
     RBC_MORPHOLOGIES = [
         "normal", "sickle", "target", "spherocyte",
         "polychromatic", "howell_jolly", "basophilic_stippling",
+        "echinocyte",
     ]
 
     # Baseline polychromasia even with no user-supplied abnormality dict
@@ -698,6 +699,56 @@ class BloodSmearSim(SimBase):
         cv2.circle(img, (cx, cy), r, body, -1)
         cv2.circle(img, (cx, cy), r, rim, lt)
 
+    def _render_echinocyte_rbc(self, img, cx, cy, radius_internal):
+        """Render an echinocyte (burr cell) in RGB.
+
+        Real echinocytes have 10-30 short, blunt, evenly spaced spicules
+        around the rim with central pallor preserved (ScienceDirect /
+        Wikipedia "Echinocyte"; ASH Image Bank). Most often an EDTA-storage
+        artifact (~5-20 % of routine smears) — also uremia, pyruvate-kinase
+        deficiency. Distinct from acanthocytes (fewer, irregular, longer).
+        """
+        s = self.internal_scale
+        r = max(2, int(round(radius_internal)))
+
+        # Substrate: a normal-looking RBC body (we keep the biconcave pallor
+        # because echinocytes preserve central pallor — they're shape-edge
+        # changes, not Hb changes). Use the cached body+pallor colours.
+        body = tuple(int(c) for c in (self._rbc_body * 0.92).clip(0, 255))
+        pallor = tuple(int(c) for c in self._rbc_pallor.clip(0, 255))
+        edge = tuple(int(c) for c in (self._rbc_edge * 0.95).clip(0, 255))
+        cv2.circle(img, (cx, cy), r, body, -1)
+        cv2.circle(img, (cx, cy), max(1, int(r * 0.45)), pallor, -1)
+
+        # Spicules: 14-22 short, blunt, evenly distributed around the rim,
+        # with mild jitter on length + angular spacing. Length ~25 % of r,
+        # tip width ~ s (small but visible after the PSF blur + downsample).
+        jit = np.random.default_rng(int(cx * 41 + cy * 43) & 0xFFFFFFFF)
+        n_spic = int(jit.integers(14, 23))
+        # Angular jitter < spacing/2 keeps the "evenly spaced" look while
+        # avoiding a perfect circle of pins.
+        base_angles = np.linspace(0, 2 * np.pi, n_spic, endpoint=False)
+        ang_jitter = jit.uniform(-np.pi / (1.6 * n_spic),
+                                 np.pi / (1.6 * n_spic), n_spic)
+        # Per-spicule length jitter (real echinocytes have slightly variable
+        # spicule lengths — never identical).
+        len_jitter = jit.uniform(0.18, 0.32, n_spic)
+        for k in range(n_spic):
+            a = base_angles[k] + ang_jitter[k]
+            ca, sa = np.cos(a), np.sin(a)
+            # Spicule base (just inside the rim)
+            bx = cx + int(r * 0.92 * ca)
+            by = cy + int(r * 0.92 * sa)
+            # Spicule tip (extends beyond rim)
+            tx = cx + int(r * (1.0 + len_jitter[k]) * ca)
+            ty = cy + int(r * (1.0 + len_jitter[k]) * sa)
+            cv2.line(img, (bx, by), (tx, ty), edge,
+                     thickness=max(1, s // 2))
+            # Blunt tip: small filled circle at the spicule end (so the
+            # spicule doesn't taper to a single pixel; real echinocyte
+            # spicules are blunt, not sharp like acanthocytes).
+            cv2.circle(img, (tx, ty), max(1, s // 4), edge, -1)
+
     # -- Brightfield rendering --
 
     def _render_bf(self) -> np.ndarray:
@@ -780,6 +831,8 @@ class BloodSmearSim(SimBase):
                 self._render_target_rbc(img, cx, cy, r_scaled)
             elif morph == "spherocyte":
                 self._render_spherocyte_rbc(img, cx, cy, r_scaled)
+            elif morph == "echinocyte":
+                self._render_echinocyte_rbc(img, cx, cy, r_scaled)
             elif morph == "polychromatic":
                 # Reticulocyte: gray-blue tinted RBC, no central pallor.
                 # Reuses the cell's per-cell ovality + angle for consistency.
@@ -1189,6 +1242,12 @@ class BloodSmearSim(SimBase):
                 cv2.circle(img, (cx, cy), max(1, int(r * 0.3)), 180, -1)
             elif morph == "spherocyte":
                 cv2.circle(img, (cx, cy), max(1, int(r)), 160, -1)
+            elif morph == "echinocyte":
+                # Burr cell — donut + faint rim spikes (membrane channel
+                # picks up the cell outline; spicules read as rim brightness)
+                cv2.circle(img, (cx, cy), max(1, int(r)), 180, lt)
+                cv2.circle(img, (cx, cy), max(1, int(r * 0.5)), 60, -1)
+                cv2.circle(img, (cx, cy), max(1, int(r * 1.18)), 90, lt)
             elif morph == "polychromatic":
                 # Reticulocyte — uniform brightness (no central pallor),
                 # slightly larger; lacks the donut signature.
