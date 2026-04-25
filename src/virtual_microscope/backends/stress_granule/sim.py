@@ -12,11 +12,11 @@ class StressGranuleSim(DynamicVoronoiSim):
         self,
         core=None,
         foci_radius_range: tuple = (2.0, 4.0),
-        max_foci_per_cell: int = 12,
-        formation_rate: float = 0.25,
-        dissolution_rate: float = 0.12,
+        max_foci_per_cell: int = 25,
+        formation_rate: float = 0.35,
+        dissolution_rate: float = 0.08,
         intensity_mean: float = 205.0,
-        intensity_std: float = 20.0,
+        intensity_std: float = 35.0,
         heterogeneity: float = 0.35,
         baseline_foci: int = 0,
     ):
@@ -247,3 +247,71 @@ class StressGranuleSim(DynamicVoronoiSim):
             "total_foci": int(sum(counts)),
             "per_cell_counts": counts,
         }
+
+    # ──────────────────────────────────────────────────────────────────
+    # Sensor-level camera grain for the granule extra channel (v3)
+    # ──────────────────────────────────────────────────────────────────
+    #
+    # The granule channel is registered via ``add_channel()`` and reads
+    # straight from ``_extra_channels[mode_id]['image']``. The base-class
+    # template's ``_apply_pipeline`` step is a no-op for this mode (the
+    # OpticalPipeline only knows about modes 0/1/2), so any per-pixel
+    # noise stamped at internal_scale gets ~4× damped by the bilinear
+    # downsample and the dark areas read as a flat dead-black band.
+    #
+    # Real GFP-G3BP1 epifluorescence acquisitions (Kedersha & Anderson
+    # 2002 reviews; Glauninger et al 2022 Mol Cell Fig 2; Markmiller
+    # et al 2018 Cell Fig 1) show ~1-2% dark-frame grain over the
+    # camera dynamic range — on uint8 that's ~1-2 counts RMS — plus a
+    # column-wise FPN stripe characteristic of sCMOS line readout.
+    #
+    # We mirror the FUCCI fix (commit 7a82100): apply at viewport scale
+    # in ``_finalize_output``, gate on ``self.mode == _sg_mode_id`` so
+    # phase-contrast / DAPI / membrane stay handled by the parent
+    # pipeline.
+
+    def _make_sg_fpn(self, shape) -> np.ndarray:
+        """Cached fixed-pattern dark-frame texture at viewport resolution."""
+        cache = getattr(self, "_sg_fpn_cache", None)
+        if cache is not None and cache[0] == shape:
+            return cache[1]
+        rng = np.random.default_rng(int(self.seed) + 91913)
+        # Per-pixel FPN: sCMOS dark frame ~1-2 counts RMS on uint8 scale.
+        fpn = rng.normal(0.0, 1.6, shape).astype(np.float32)
+        # Column stripe: Hamamatsu Orca-Flash / Andor Zyla line-by-line readout.
+        col = rng.normal(0.0, 0.45, (1, shape[1])).astype(np.float32)
+        composite = fpn + col
+        self._sg_fpn_cache = (shape, composite)
+        return composite
+
+    def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
+        """Add viewport-scale camera grain on the granule channel only.
+
+        BF (mode 0), DAPI (mode 1), membrane (mode 2) are noised by the
+        parent OpticalPipeline; the granule extra channel is not, so
+        without this override its background is dead-flat.
+        """
+        # Convert BGR → grayscale first (parent default).
+        if viewport.ndim == 3:
+            viewport = cv2.cvtColor(viewport, cv2.COLOR_BGR2GRAY)
+        sg_id = getattr(self, "_sg_mode_id", None)
+        if sg_id is not None and self.mode == sg_id:
+            shape = viewport.shape
+            fpn = self._make_sg_fpn(shape)
+            # Per-frame Poisson-style shot noise. GFP epifluorescence at
+            # exposure 60-80 ms typically reads ~3-5 counts RMS in dim
+            # cytoplasmic regions on an 8-bit-displayed sCMOS frame.
+            shot_rng = np.random.default_rng(
+                int(self.seed) + int(getattr(self, "_snap_count", 0)) + 26173
+            )
+            # sqrt-style scaling: dim cytoplasm noise ~1.5 cnt; bright foci
+            # noise ~3 cnt — keeps puncta crisp against a textured background.
+            v = viewport.astype(np.float32)
+            shot_sigma = 0.8 + 0.18 * np.sqrt(np.clip(v, 0.0, 255.0))
+            shot = shot_rng.normal(0.0, 1.0, shape).astype(np.float32) * shot_sigma
+            # DC pedestal: real sCMOS frames have a 100-200 cnt bias the
+            # acquisition software subtracts; on uint8 a ~4-cnt floor lets
+            # the inter-cell gaps show grain instead of clipping to 0.
+            out = v + fpn + shot + 4.0
+            return np.clip(out, 0, 255).astype(np.uint8)
+        return viewport

@@ -1,23 +1,33 @@
 """stress_granule backend for virtual-microscope (StressGranuleSim + stress granules).
 
-Realism v2 (2026-04-25): adds heterogeneity to G3BP1-GFP rendering scoped entirely
-to this wrapper file:
-  - Lognormal granule size distribution (mean 0.6 px world radius, but with a long
-    tail up to 6+ px) — replaces the flat uniform(2, 4) that made every focus look
-    identical.
-  - Size-coupled intensity (larger fused granules ~30% brighter) — replaces the
-    truncated Gaussian that compressed everything into a 120-255 band.
-  - Perinuclear placement bias (40% of foci within 1.4-1.8x nucleus radius;
-    polysomes accumulate around the nucleus, so SGs nucleate there preferentially).
-  - Per-cell baseline G3BP1 expression heterogeneity (~3x lognormal spread).
-  - Granular cytoplasmic G3BP1 background (multi-octave speckle, not uniform fill)
-    rather than a single flat cyto_level=35.
-  - Faint PSF halos around each focus from a second wider Gaussian pass on the
-    foci-only buffer (mimics diffraction skirt of bright puncta).
+Realism v3 (2026-04-25): widens the foci-brightness/size population so the
+puncta don't read clonal, raises the per-cell saturation cap from 12 → 25,
+and pairs the wrapper with a viewport-scale FPN/shot-noise pass on the
+granule extra channel (added to ``StressGranuleSim._finalize_output``, see
+sim.py).
 
-All changes wrap or replace methods on the StressGranuleSim instance — no edits
-to backends/stress_granule/sim.py or sims/voronoi/* — safe to run alongside other
-DV-wrapper subagents.
+  - Wider lognormal radius (sigma 0.55 → 0.70) — longer macro-granule tail
+    visible at 100x.
+  - Stronger size-coupled intensity boost (30% → 55%) and broader Gaussian
+    on intensity (std 1.4× → 1.8×), with the floor in the np.clip lowered
+    from 90 → 70 — real G3BP1 puncta show 3-5× brightness range
+    (Markmiller et al 2018 Cell Fig 1; Glauninger et al 2022 Mol Cell Fig 2).
+  - Increased perinuclear bias (60% → 70%) and tighter perinuclear band —
+    real polysome-derived SGs sit in a denser ring than v2 rendered.
+  - Faster onset: caller-side defaults shifted to formation_rate=0.35,
+    dissolution_rate=0.08, max_foci_per_cell=25 (in
+    backends/stress_granule/sim.py:enable_stress_granules — kinetics live
+    on the sim, the wrapper only edits the per-focus shape/intensity).
+
+Realism v2 (2026-04-25) — reference baseline:
+  - Lognormal granule size distribution (replacing uniform(2, 4)).
+  - Per-cell baseline G3BP1 expression heterogeneity (~3x lognormal spread).
+  - Granular cytoplasmic G3BP1 background (multi-octave speckle, not flat).
+  - Faint PSF halos around each focus.
+
+All wrapper changes scope to this file and to ``backends/stress_granule/sim.py``
+— no edits to ``sims/voronoi/*`` — safe to run alongside other DV-wrapper
+subagents.
 """
 
 BACKEND_INFO = {
@@ -41,8 +51,9 @@ BACKEND_INFO = {
     },
     "key_parameters": {
         "n_cells": "Number of cells (default 30)",
-        "formation_rate": "Stress granule formation rate (default 0.25)",
-        "dissolution_rate": "Stress granule dissolution rate (default 0.12)",
+        "formation_rate": "Stress granule formation rate (default 0.35)",
+        "dissolution_rate": "Stress granule dissolution rate (default 0.08)",
+        "max_foci_per_cell": "Saturation cap (default 25; literature 5-30 SG/cell)",
     },
 }
 
@@ -55,7 +66,7 @@ from virtual_microscope.backends.stress_granule.sim import StressGranuleSim
 from virtual_microscope._init_standard import load_cfg
 
 
-def create_sim(n_cells=30, seed=42, foci_radius_range=(2.0, 4.0), max_foci_per_cell=12, formation_rate=0.25, dissolution_rate=0.12, heterogeneity=0.35, width=512, height=512, internal_scale=4) -> StressGranuleSim:
+def create_sim(n_cells=30, seed=42, foci_radius_range=(2.0, 4.0), max_foci_per_cell=25, formation_rate=0.35, dissolution_rate=0.08, heterogeneity=0.35, width=512, height=512, internal_scale=4) -> StressGranuleSim:
     """Create a StressGranuleSim for stress granule imaging."""
     return StressGranuleSim(
         n_cells=n_cells,
@@ -87,10 +98,11 @@ def _install_heterogeneous_focus_factory(sim) -> None:
     """
 
     rmin, rmax = sim._sg_radius_range
-    # Lognormal: mean ~ rmin, ~10% above 2*rmin, ~1% above 3*rmin (the rare
-    # "fused macro-granules"). The tail is what makes the population look real.
+    # Lognormal: mean ~ rmin, ~15% above 2*rmin, ~3% above 3*rmin (the rare
+    # "fused macro-granules"). v3 widens sigma 0.55 → 0.70 so the largest
+    # macro-granules (rare 5-7 px world radius) are visible at 100x.
     log_mu = float(np.log(max(rmin * 0.85, 0.5)))
-    log_sigma = 0.55  # heavy enough to produce visible large outliers
+    log_sigma = 0.70
 
     def _heterogeneous_new_focus(cell_idx: int):
         rng = sim.rng
@@ -108,10 +120,11 @@ def _install_heterogeneous_focus_factory(sim) -> None:
 
         for attempt in range(40):
             angle = float(rng.uniform(0, 2 * np.pi))
-            # 60% perinuclear (just outside nucleus), 40% scattered cytoplasmic.
-            # Perinuclear band: r in [1.05, 1.45] * nuc_r — tight ring of polysomes.
-            if float(rng.random()) < 0.60:
-                r_place = float(rng.uniform(nuc_r * 1.05, max(nuc_r * 1.45, nuc_r * 1.2)))
+            # v3: 70% perinuclear (just outside nucleus), 30% scattered.
+            # Polysome-derived SGs nucleate denser around the nucleus
+            # (Kedersha & Anderson 2002; Markmiller 2018 Cell Fig 1).
+            if float(rng.random()) < 0.70:
+                r_place = float(rng.uniform(nuc_r * 1.05, max(nuc_r * 1.40, nuc_r * 1.2)))
             else:
                 r_place = float(rng.uniform(nuc_r * 1.45, cell_r * 0.82))
             # Clamp r_place inside cytoplasm
@@ -124,17 +137,22 @@ def _install_heterogeneous_focus_factory(sim) -> None:
             fy = float(np.clip(fy, 2, sim.height - 2))
 
             # Lognormal radius — clipped to a plausible band so we don't flood
-            # the cell with one giant blob at the start.
+            # the cell with one giant blob at the start. v3: widen upper cap
+            # 1.8×rmax → 2.4×rmax for the rare macro-granules.
             fr = float(np.exp(rng.normal(log_mu, log_sigma)))
-            fr = float(np.clip(fr, max(0.6, rmin * 0.5), rmax * 1.8))
+            fr = float(np.clip(fr, max(0.6, rmin * 0.5), rmax * 2.4))
 
-            # Size-coupled intensity: larger granules concentrate more G3BP1.
+            # Size-coupled intensity (v3): boost 30% → 55%; G3BP1 enrichment
+            # in fused macro-granules is dramatic in real images.
             size_norm = (fr - rmin) / max(rmax - rmin, 1e-6)
-            size_boost = 1.0 + 0.30 * float(np.clip(size_norm, -0.3, 1.5))
+            size_boost = 1.0 + 0.55 * float(np.clip(size_norm, -0.3, 1.5))
             intensity_mean = sim._sg_intensity_mean * size_boost
+            # v3: lower clip floor 90 → 70 so dim/early foci can read on
+            # the textured cytoplasm; widen sigma 1.4× → 1.8× for 3-5×
+            # brightness range across the population.
             intensity = float(np.clip(
-                rng.normal(intensity_mean, sim._sg_intensity_std * 1.4),
-                90, 255,
+                rng.normal(intensity_mean, sim._sg_intensity_std * 1.8),
+                70, 255,
             ))
 
             # Avoid overlap with existing foci (allow slight overlap for fusion look)
@@ -298,7 +316,7 @@ def _make_realistic_sg_renderer(sim, original_render):
     return render_with_realism
 
 
-def setup_stress_granule(n_cells=30, seed=42, foci_radius_range=(2.0, 4.0), max_foci_per_cell=12, formation_rate=0.25, dissolution_rate=0.12, heterogeneity=0.35, **kwargs):
+def setup_stress_granule(n_cells=30, seed=42, foci_radius_range=(2.0, 4.0), max_foci_per_cell=25, formation_rate=0.35, dissolution_rate=0.08, heterogeneity=0.35, **kwargs):
     """Programmatic setup — .cfg is single source of truth for devices/channels."""
     sim = create_sim(n_cells=n_cells, seed=seed, foci_radius_range=foci_radius_range, max_foci_per_cell=max_foci_per_cell, formation_rate=formation_rate, dissolution_rate=dissolution_rate, heterogeneity=heterogeneity)
     core = load_cfg(sim, Path(__file__).parent / "stress_granule.cfg")

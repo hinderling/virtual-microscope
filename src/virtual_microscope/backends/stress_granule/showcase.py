@@ -9,16 +9,24 @@ from virtual_microscope._showcase_utils import (
 
 
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
-    """Return 4 visually compelling 512x512 RGB images of the stress_granule backend."""
-    from virtual_microscope.backends.stress_granule import create_sim
+    """Return 4 visually compelling 512x512 RGB images of the stress_granule backend.
 
-    sim = create_sim(n_cells=30, seed=seed)
-    sim.enable_stress_granules(
-        foci_radius_range=(2.0, 4.0), max_foci_per_cell=12,
-        formation_rate=0.25, dissolution_rate=0.12,
-        heterogeneity=0.35, baseline_foci=0,
-    )
-    for _ in range(15):
+    v3: drives the showcase through ``setup_stress_granule`` so the realism
+    wrappers (heterogeneous foci, granular cytoplasm, viewport-scale FPN
+    in ``_finalize_output``) are installed; reads the granule channel from
+    the dynamic mode_id returned by ``enable_stress_granules`` (was 2,
+    actually 3 — that's the membrane vs. SG mis-stain trap from
+    viability v2). Activates SG formation explicitly so the panel shows
+    foci, not a baseline GFP frame.
+    """
+    from virtual_microscope.backends.stress_granule import setup_stress_granule
+
+    core, sim = setup_stress_granule(n_cells=30, seed=seed)
+    sg_mode_id = sim._sg_mode_id
+
+    # Trigger SG formation (Perfusion=Drug ≡ arsenite via auto-coupling).
+    sim.set_stress_granule_active(True)
+    for _ in range(40):  # ~enough to push >70% cells into the stressed state
         sim.step(dt=1.0)
 
     bf = snap_channel(sim, mode=0, exposure=50.0)
@@ -27,7 +35,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     nuc = snap_channel(sim, mode=1, exposure=60.0)
     img2 = apply_color(nuc, CYAN)
 
-    sg = snap_channel(sim, mode=2, exposure=60.0)
+    sg = snap_channel(sim, mode=sg_mode_id, exposure=60.0)
     img3 = apply_color(sg, GREEN)
 
     img4 = composite_max(img2, img3)
