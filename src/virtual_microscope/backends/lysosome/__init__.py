@@ -123,8 +123,9 @@ def _apply_perinuclear_bias_and_heterogeneity(sim, perinuclear_fraction=0.65,
             lyso["intensity"] = float(np.clip(rng.lognormal(intensity_mu, intensity_sigma), 60.0, 255.0))
 
 
-def _make_render_hook(sim, baseline_intensity=18.0, baseline_noise_amp=6.0,
-                      psf_sigma_internal=None):
+def _make_render_hook(sim, baseline_intensity=20.0, baseline_noise_amp=5.0,
+                      fine_grain_amp=4.0, nucleus_residual=4.0,
+                      membrane_dark=8.0, psf_sigma_internal=None):
     """Build a replacement render hook that restores brightness post-downsample
     and adds a faint cytoplasmic LysoTracker baseline.
 
@@ -136,31 +137,83 @@ def _make_render_hook(sim, baseline_intensity=18.0, baseline_noise_amp=6.0,
         soft diffraction-limited edges, not hard circles.
       - Overlay a faint cytoplasmic baseline inside each cell polygon
         (LysoTracker passive uptake + free-dye autofluorescence). Modulated
-        by low-frequency noise so the cytoplasm is not flat.
+        by low- AND high-frequency noise so the cytoplasm is not flat.
+      - Soft ellipsoidal nuclear depression (not hard circle) using the
+        sim's nuclear axes/orientation, with small residual signal — real
+        LysoTracker nuclei are darker than cytoplasm but not pure black.
+      - Faint dark membrane lines along cell-cell boundaries (LysoTracker
+        does not accumulate at the plasma membrane → confluent monolayers
+        show ~5-10 intensity dip along edges in confocal imaging).
     """
     s = sim.internal_scale
     if psf_sigma_internal is None:
         psf_sigma_internal = max(0.6 * s, 1.5)
 
-    # Pre-compute a per-cell cytoplasmic-baseline mask once. It depends only
-    # on cell_polygons and nucleus geometry, both of which are static.
     iw, ih = sim._iw, sim._ih
-    baseline_mask = np.zeros((ih, iw), dtype=np.float32)
-    if hasattr(sim, "cell_polygons"):
-        for i, poly in enumerate(sim.cell_polygons[: sim.n_cells]):
-            if not getattr(sim, "_renderable", np.ones(sim.n_cells, dtype=bool))[i]:
-                continue
-            if poly is None or len(poly) < 3:
+    n_cells = sim.n_cells
+    renderable = getattr(sim, "_renderable", np.ones(n_cells, dtype=bool))
+
+    # 1. Cytoplasm fill from cell polygons.
+    cyto_mask = np.zeros((ih, iw), dtype=np.float32)
+    has_polys = hasattr(sim, "cell_polygons")
+    if has_polys:
+        for i, poly in enumerate(sim.cell_polygons[:n_cells]):
+            if not renderable[i] or poly is None or len(poly) < 3:
                 continue
             pts = (np.asarray(poly) * s).astype(np.int32)
-            cv2.fillPoly(baseline_mask, [pts], baseline_intensity)
-            # Subtract nuclear region (no LysoTracker in nucleus).
-            cx = float(sim.centers[i][0])
-            cy = float(sim.centers[i][1])
-            nuc_r = float(sim.nucleus_radii[i]) if hasattr(sim, "nucleus_radii") else 6.0
-            cv2.circle(baseline_mask, (int(cx * s), int(cy * s)),
-                       int(max(2, nuc_r * s * 1.05)), 0.0, -1)
-    # Add low-frequency texture so cytoplasm is not flat.
+            cv2.fillPoly(cyto_mask, [pts], baseline_intensity)
+
+    # 2. Soft elliptical nucleus depression. Use sim's nuclear axes/orientation
+    #    so nuclei have realistic anisotropy + tilt + small offset from the
+    #    cell centroid (matches the DAPI channel exactly).
+    nuc_depression = np.zeros((ih, iw), dtype=np.float32)
+    for i in range(n_cells):
+        if not renderable[i]:
+            continue
+        cx = float(sim.centers[i][0])
+        cy = float(sim.centers[i][1])
+        nuc_r = float(sim.nucleus_radii[i]) if hasattr(sim, "nucleus_radii") else 6.0
+        aspect = float(sim._nuc_aspect[i]) if hasattr(sim, "_nuc_aspect") else 1.0
+        orient = float(sim._nuc_orient[i]) if hasattr(sim, "_nuc_orient") else 0.0
+        off_a = float(sim._nuc_offset_angle[i]) if hasattr(sim, "_nuc_offset_angle") else 0.0
+        off_f = float(sim._nuc_offset_frac[i]) if hasattr(sim, "_nuc_offset_frac") else 0.0
+        # Same offset rule as VoronoiSim._draw_nucleus.
+        ncx = cx + nuc_r * off_f * np.cos(off_a)
+        ncy = cy + nuc_r * off_f * np.sin(off_a)
+        ax_a = max(2, int(round(nuc_r * aspect * s)))
+        ax_b = max(2, int(round(nuc_r / aspect * s)))
+        # Slightly oversized so the depression edge isn't hard at the nuclear
+        # rim — real nuclei have cytoplasmic LysoTracker bleeding over the
+        # nuclear envelope under PSF blur.
+        cv2.ellipse(
+            nuc_depression,
+            (int(ncx * s), int(ncy * s)),
+            (int(ax_a * 1.04), int(ax_b * 1.04)),
+            float(np.degrees(orient)),
+            0, 360,
+            baseline_intensity - nucleus_residual,  # subtract so residual ≈ 4 inside nucleus
+            -1,
+        )
+
+    # 3. Faint membrane darkening — thin dark line along cell-cell boundaries.
+    #    LysoTracker doesn't accumulate at the plasma membrane, so confluent
+    #    cultures show a faint dark inter-cellular grid in confocal stacks.
+    membrane_mask = np.zeros((ih, iw), dtype=np.float32)
+    if has_polys:
+        for i, poly in enumerate(sim.cell_polygons[:n_cells]):
+            if not renderable[i] or poly is None or len(poly) < 3:
+                continue
+            pts = (np.asarray(poly) * s).astype(np.int32)
+            cv2.polylines(membrane_mask, [pts], True, membrane_dark,
+                          thickness=max(1, int(round(0.7 * s))))
+        # Soften edges so the line reads as natural plasma-membrane
+        # exclusion, not a sharp annotation overlay.
+        membrane_mask = cv2.GaussianBlur(
+            membrane_mask, (0, 0), sigmaX=max(1.0, 0.4 * s)
+        )
+
+    # 4. Multi-scale noise — both low-frequency drift and fine-grained
+    #    speckle (unresolved sub-resolution acidic compartments).
     texture_rng = np.random.default_rng(int(sim.rng.integers(0, 1 << 31)))
     coarse = texture_rng.normal(
         0.0, baseline_noise_amp,
@@ -168,13 +221,23 @@ def _make_render_hook(sim, baseline_intensity=18.0, baseline_noise_amp=6.0,
     ).astype(np.float32)
     coarse = cv2.resize(coarse, (iw, ih), interpolation=cv2.INTER_LINEAR)
     coarse = cv2.GaussianBlur(coarse, (0, 0), sigmaX=2.5 * s)
-    baseline = np.clip(baseline_mask + coarse * (baseline_mask > 0), 0, 60)
+    fine = texture_rng.normal(0.0, fine_grain_amp, size=(ih, iw)).astype(np.float32)
+    fine = cv2.GaussianBlur(fine, (0, 0), sigmaX=max(0.5, 0.3 * s))
+
+    # Compose static baseline. Order: cytoplasm fill, subtract nucleus,
+    # add multi-scale noise (only inside cytoplasm), subtract membrane.
+    has_cyto = cyto_mask > 0
+    static = cyto_mask.copy()
+    static -= nuc_depression
+    static += (coarse + fine) * has_cyto
+    static -= membrane_mask
+    static = np.clip(static, 0, 255)
 
     def render_hook():
         from scipy.ndimage import gaussian_filter
-        # Float buffer with cytoplasmic baseline.
-        buf = baseline.copy()
-        # Stamp each puncta as a filled disk of radius r * internal_scale.
+        # Float buffer starts with the static baseline (cytoplasm + nucleus
+        # depression + membrane lines + texture). Then stamp puncta.
+        buf = static.copy()
         for cell_lysosomes in sim._lyso_cells:
             for lyso in cell_lysosomes:
                 lx = int(round(lyso["x"] * s))
