@@ -454,6 +454,21 @@ class YeastSim(SimBase):
         self._aspect_ratio = np.concatenate([self._aspect_ratio, np.full(n, 1.1)])
         self._orientation = np.concatenate([self._orientation, np.zeros(n)])
 
+    # ── Exposure override ──
+    # The base SimBase._apply_exposure halves fluo modes vs BF: fluo uses
+    # 0.01 * exposure (no clamp), BF uses min(0.02 * exposure, 2.0). At the
+    # default exposure=50 fluo caps at 0.5× → grey 127 max. Real Calcofluor
+    # White and cytoplasmic GFP imagery routinely saturates the 8-bit
+    # detector — chitin scars hit 250+, GFP hot pixels hit 240+. Override
+    # to use BF's clamp on all modes so the published 8-bit dynamic range
+    # is actually reachable. Verified Apr 2026 audit: before fix peak fluo
+    # at exp=60 was 153; after fix peak fluo reaches 250+ across both
+    # CFW and GFP. Lesson per RD v3 / yeast v6 audit.
+    def _apply_exposure(self, viewport: np.ndarray, exposure: float,
+                        intensity: float) -> np.ndarray:
+        scale = min(intensity * 0.02 * exposure, 2.0)
+        return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
+
     # ── Rendering ──
 
     def _render_full(self):
