@@ -75,6 +75,7 @@ class DynamicVoronoiSim(VoronoiSim):
         self.alive = np.ones(self.n_cells, dtype=bool)
         self.velocities = np.zeros((self.n_cells, 2))
         self.frame_count = 0
+        self._time = 0.0  # bookkept simulation time (sec); read by Camera.SimTime
 
         # Apoptosis state: tracks dying cells through visible morphological stages
         # 0 = healthy, 1+ = apoptosis stage (higher = further along)
@@ -889,6 +890,7 @@ class DynamicVoronoiSim(VoronoiSim):
         # on next snap_frame(). This avoids expensive rendering during
         # background dynamics or rapid stepping.
         self.frame_count += 1
+        self._time += dt
 
     def step_autonomous(self, dt: float = 1.0):
         """Advance simulation without SLM-dependent effects.
@@ -934,6 +936,7 @@ class DynamicVoronoiSim(VoronoiSim):
         self._recompute_tissue()
         # Lazy rendering — snap_frame() will re-render on next call
         self.frame_count += 1
+        self._time += dt
 
     def _colonize_ghosts(self):
         """Gradual wound closure via ghost weight decay.
