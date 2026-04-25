@@ -442,6 +442,31 @@ class ZebrafishSim(SimBase):
             return opacity, blur
         return 0.0, 0.0
 
+    # ── Defocus override ──
+    # Zebrafish renders an analytical 3D cross-section per channel: each
+    # anatomy element (DA, PCV, ISVs, heart, eye, notochord, …) lives at a
+    # specific Z and is selected/dimmed/blurred per-element by
+    # `_defocus_weight(struct_z, extent)` against `focal_plane - tissue_z`.
+    # The base-class `_apply_defocus`, however, applies a *global* Gaussian
+    # blur whose sigma scales with `|focal_plane - tissue_z|` — so the
+    # exact intentional Z-stepping the agent uses to navigate the embryo
+    # silently smears every channel.  Measured on virgin sim at 10x:
+    # at trunk centre, GFP_max collapses 107 → 27 between focal_z=0 and
+    # focal_z=±30 (purely from this base-class blur), even though the
+    # in-plane element selection is correct.
+    # Same lesson as organoid v2 / spheroid v4.  Blur only against
+    # `tissue_z` mechanical drift, never against intentional Z-stepping.
+    def _apply_defocus(self, img: np.ndarray) -> np.ndarray:
+        drift = abs(getattr(self, "tissue_z", 0.0))
+        half_dof = self._dof / 2.0
+        if drift <= half_dof:
+            return img
+        sigma = min((drift - half_dof) * self._blur_scale_table.get(
+            self.current_objectiv, 0.5), 30.0)
+        if sigma < 0.3:
+            return img
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+
     def _rbc_positions(self):
         """Current (x, y, z) for all RBCs."""
         xs = np.empty(self._n_rbc)
