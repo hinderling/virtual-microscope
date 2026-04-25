@@ -210,15 +210,49 @@ class FlowCytometrySim:
             # Autofluorescence baseline: log-normal with mean ~30, std ~12
             # produces the long dim-positive tail that smears into the
             # threshold zone (the source of "ambiguous gate" events in real data).
+            # Dim-intermediate fraction: ~10% of "positive" cells are
+            # dim/intermediate expressors that sit between the neg and bright
+            # peaks (low antigen density, partial activation, weak labeling).
+            # This is the population that requires FMO controls to gate
+            # correctly in real flow data.
+            dim_frac = 0.10
             fl1 = _lognormal(rng, 30, 12, n)
             fl1_pos = rng.random(n) < pop["fl1_positive_frac"]
             if fl1_pos.any():
-                fl1[fl1_pos] = _lognormal(rng, fl1_mean, fl1_std, fl1_pos.sum())
+                pos_n = int(fl1_pos.sum())
+                pos_idx = np.flatnonzero(fl1_pos)
+                is_dim = rng.random(pos_n) < dim_frac
+                dim_idx = pos_idx[is_dim]
+                bright_idx = pos_idx[~is_dim]
+                if len(bright_idx) > 0:
+                    fl1[bright_idx] = _lognormal(
+                        rng, fl1_mean, fl1_std, len(bright_idx)
+                    )
+                if len(dim_idx) > 0:
+                    # Dim positives sit at ~25% of bright-mean, with the
+                    # broader CV of low-count fluorescence (~50%).
+                    dim_mean = max(fl1_mean * 0.25, 60.0)
+                    fl1[dim_idx] = _lognormal(
+                        rng, dim_mean, dim_mean * 0.5, len(dim_idx)
+                    )
 
             fl2 = _lognormal(rng, 30, 12, n)
             fl2_pos = rng.random(n) < pop["fl2_positive_frac"]
             if fl2_pos.any():
-                fl2[fl2_pos] = _lognormal(rng, fl2_mean, fl2_std, fl2_pos.sum())
+                pos_n = int(fl2_pos.sum())
+                pos_idx = np.flatnonzero(fl2_pos)
+                is_dim = rng.random(pos_n) < dim_frac
+                dim_idx = pos_idx[is_dim]
+                bright_idx = pos_idx[~is_dim]
+                if len(bright_idx) > 0:
+                    fl2[bright_idx] = _lognormal(
+                        rng, fl2_mean, fl2_std, len(bright_idx)
+                    )
+                if len(dim_idx) > 0:
+                    dim_mean = max(fl2_mean * 0.25, 60.0)
+                    fl2[dim_idx] = _lognormal(
+                        rng, dim_mean, dim_mean * 0.5, len(dim_idx)
+                    )
 
             # CD4/CD8 substructure within CD3+ lymphocytes.
             # Real T-cell panels show ~60% CD4+ helper (dim PE-equivalent) and
