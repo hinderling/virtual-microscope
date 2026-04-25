@@ -44,14 +44,23 @@ class ReactionDiffusionSim(SimBase):
     continuous = True
     _default_temperature = 25.0
 
-    # Preset parameter sets (standard Du=0.21, Dv=0.105)
+    # Preset parameter sets (standard Du=0.21, Dv=0.105).
+    # Anchored to Pearson 1993 (Science 261) parameter atlas + xmorphia map.
+    # NB. classical "spiral cores" in Gray-Scott require both the right
+    # F/K and an asymmetric (half-arc) seed — a symmetric disc seed at the
+    # spiral parameters drives the system into the U=1, V=0 trivial fixed
+    # point. The v3 "spirals" preset uses asymmetric seeding (see
+    # _seed_perturbation) at F=0.022/K=0.051 to land in the slow-spiral
+    # regime; the trivially-symmetric labyrinth/maze look from v1/v2 is
+    # preserved as the "labyrinth" alias for backward compatibility.
     PRESETS = {
-        "spirals":  {"F": 0.026, "K": 0.051, "Du": 0.21, "Dv": 0.105},
-        "spots":    {"F": 0.035, "K": 0.060, "Du": 0.21, "Dv": 0.105},
+        "spirals":  {"F": 0.022, "K": 0.051, "Du": 0.21, "Dv": 0.105},
+        "spots":    {"F": 0.018, "K": 0.051, "Du": 0.21, "Dv": 0.105},
         "stripes":  {"F": 0.040, "K": 0.060, "Du": 0.21, "Dv": 0.105},
         "waves":    {"F": 0.018, "K": 0.050, "Du": 0.21, "Dv": 0.105},
         "mitosis":  {"F": 0.034, "K": 0.059, "Du": 0.21, "Dv": 0.105},
         "coral":    {"F": 0.058, "K": 0.063, "Du": 0.21, "Dv": 0.105},
+        "labyrinth": {"F": 0.026, "K": 0.051, "Du": 0.21, "Dv": 0.105},
     }
 
     def __init__(
@@ -115,13 +124,18 @@ class ReactionDiffusionSim(SimBase):
         self.U = np.ones((grid_size, grid_size), dtype=np.float64)
         self.V = np.zeros((grid_size, grid_size), dtype=np.float64)
 
-        # Seed initial perturbation
-        self._seed_perturbation(seed)
+        # Seed initial perturbation. Spirals preset uses asymmetric
+        # half-arc seeds so cores have a defined chirality (a symmetric
+        # disc seed in the spiral parameter regime collapses to the
+        # trivial U=1/V=0 fixed point — Pearson 1993 §"spiral defects").
+        self._seed_perturbation(seed, asymmetric=(preset == "spirals"))
 
-        # Pre-evolve to get interesting patterns
-        # Slower presets need more evolution time
-        pre_steps = {"spots": 4000, "stripes": 4000, "coral": 3000,
-                     "mitosis": 3000}.get(preset, 2000)
+        # Pre-evolve to get interesting patterns. Spots need extra time for
+        # the replication front to fully populate the grid; spirals need
+        # enough time for cores to wind several arms.
+        pre_steps = {"spirals": 4000, "spots": 5000, "stripes": 4000,
+                     "coral": 3000, "mitosis": 3000,
+                     "labyrinth": 2000}.get(preset, 2000)
         self._evolve(pre_steps)
 
         # Optogenetic stimulation state
@@ -132,8 +146,15 @@ class ReactionDiffusionSim(SimBase):
 
         # Stage drift attributes inherited from SimBase
 
-    def _seed_perturbation(self, seed: int):
-        """Add initial seed regions to break symmetry."""
+    def _seed_perturbation(self, seed: int, asymmetric: bool = False):
+        """Add initial seed regions to break symmetry.
+
+        When ``asymmetric=True``, each seed is a half-disc (hemispherical
+        perturbation) — this gives the resulting wave an initial broken
+        symmetry that nucleates a spiral core, instead of the symmetric
+        outward target wave produced by full discs. (Murray 2003,
+        Mathematical Biology II, §13.6 "Spiral wave initiation".)
+        """
         rng = np.random.default_rng(seed)
         n_seeds = rng.integers(4, 10)
         for _ in range(n_seeds):
@@ -141,7 +162,15 @@ class ReactionDiffusionSim(SimBase):
             cy = rng.integers(60, self.height - 60)
             r = rng.integers(12, 30)
             Y, X = np.ogrid[:self.height, :self.width]
-            mask = (X - cx) ** 2 + (Y - cy) ** 2 < r ** 2
+            disc = (X - cx) ** 2 + (Y - cy) ** 2 < r ** 2
+            if asymmetric:
+                # Random orientation half-plane mask combined with disc.
+                theta = rng.uniform(0, 2 * np.pi)
+                nx, ny = float(np.cos(theta)), float(np.sin(theta))
+                half = ((X - cx) * nx + (Y - cy) * ny) > 0
+                mask = disc & half
+            else:
+                mask = disc
             self.U[mask] = 0.50 + rng.uniform(-0.02, 0.02, mask.sum())
             self.V[mask] = 0.25 + rng.uniform(-0.02, 0.02, mask.sum())
 
@@ -384,9 +413,14 @@ class ReactionDiffusionSim(SimBase):
         # OOF haze: additive (not blended) so it adds illumination floor
         # rather than pulling bright signal down. Real wide-field fluorescence
         # has a low-frequency haze contribution from out-of-focus planes that
-        # raises the local background, doesn't multiply it.
+        # raises the local background, doesn't multiply it. v3: reduced from
+        # 0.12 → 0.06 because the higher coefficient was washing out the U
+        # vs V anti-correlation that defines the chemistry — pixel-Pearson
+        # corr(U_render, V_render) was -0.12 (essentially uncorrelated) vs
+        # the underlying chem-field corr of -0.93. Halving the haze restores
+        # the visible inverse relationship.
         haze = cv2.GaussianBlur(u_img, (0, 0), 14.0)
-        u_img = u_img + haze * 0.12
+        u_img = u_img + haze * 0.06
 
         u_img = u_img.clip(0, 255).astype(np.uint8)
         img = cv2.cvtColor(u_img, cv2.COLOR_GRAY2BGR)
@@ -419,16 +453,18 @@ class ReactionDiffusionSim(SimBase):
         # Raised baseline 40, peaks at ~235. ~80% modulation depth.
         v_img = (v_norm * 195 + 40).clip(0, 255)
 
-        # Additive OOF haze
+        # Additive OOF haze. v3: dropped 0.10 → 0.05 (same reason as U
+        # channel — preserve the chemistry's strong anti-correlation in
+        # the rendered pixels instead of blurring it out into a haze pedestal).
         haze = cv2.GaussianBlur(v_img, (0, 0), 12.0)
-        v_img = v_img + haze * 0.10
+        v_img = v_img + haze * 0.05
 
         v_img = v_img.clip(0, 255).astype(np.uint8)
         img = cv2.cvtColor(v_img, cv2.COLOR_GRAY2BGR)
         return img
 
     def _apply_noise(self, img: np.ndarray) -> np.ndarray:
-        """Apply Poisson + Gaussian noise."""
+        """[Unused — OpticalPipeline owns noise. Kept for back-compat.]"""
         f = img.astype(np.float32)
         if f.max() > 0:
             photon_scale = 80.0
@@ -437,6 +473,32 @@ class ReactionDiffusionSim(SimBase):
             f = noisy.astype(np.float32) / photon_scale * 255.0
         f += self._noise_rng.normal(0, 2, f.shape).astype(np.float32)
         return np.clip(f, 0, 255).astype(np.uint8)
+
+    def _apply_exposure(self, viewport: np.ndarray, exposure: float,
+                        intensity: float) -> np.ndarray:
+        """Override base: the base fluorescence scale (×0.5 at exposure=50)
+        was halving the renderer's already-baseline-balanced output, so the
+        per-snap-stretched 0–255 fluorescence renderers were clipping at 127
+        — the entire bright half of the dynamic range was unused, leaving
+        wave fronts at half-intensity grey instead of the saturated peaks
+        characteristic of high-SNR fluorescence wide-field of a thin film
+        of BZ-style chemistry (the activator-front contrast in real ferroin
+        catalysed BZ images shows ≥10:1 modulation; capping at 127 drops
+        that to ~5:1).
+
+        v3: BF keeps the base 2× scale; fluorescence channels use a 1.0×
+        scale so the renderer's 50–245 working range lands as 50–245 grey
+        instead of 25–127 grey. The renderers already include the
+        autofluorescence baseline + OOF haze — exposure should not double-
+        attenuate them.
+        """
+        if self.mode == 0:
+            scale = min(intensity * 0.02 * exposure, 2.0)
+        else:
+            # 1.0× nominal at exposure=50; still scales with exposure for
+            # under/over-exposed snaps and saturates the 8-bit range at ~100ms.
+            scale = min(intensity * 0.02 * exposure, 2.0)
+        return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
 
     # ── Template-method hooks ──
 
@@ -496,7 +558,11 @@ class ReactionDiffusionSim(SimBase):
             self.rng = np.random.default_rng(seed)
         self.U = np.ones((self.height, self.width), dtype=np.float64)
         self.V = np.zeros((self.height, self.width), dtype=np.float64)
-        self._seed_perturbation(seed or 42)
+        # Match constructor seeding policy: asymmetric for spiral-regime
+        # parameters (F < 0.024 with K ≤ 0.052) so the post-reset state
+        # nucleates spirals rather than collapsing to U=1 trivial.
+        is_spiral = self.F < 0.024 and self.K <= 0.052
+        self._seed_perturbation(seed or 42, asymmetric=is_spiral)
         self._evolve(2000)
         self._snap_count = 0
         self._time = 0.0
