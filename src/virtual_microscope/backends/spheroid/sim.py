@@ -750,6 +750,13 @@ class SpheroidSim(SimBase):
         # cisplatin-treated MCTS show a distinct rim-ring of PI+ nuclei.
         # We render this as a second analytic shell glow scaled by the
         # number of newly-killed cells.
+        #
+        # v4: multiply the analytic ring glow by a punctate speckle so
+        # the ring reads as resolvable dying nuclei rather than a smooth
+        # halo. Without this the ring at 10x is a clean Gaussian fringe
+        # with no visible cell-level structure — agents segmenting it
+        # see "ring" not "n PI+ nuclei in band". Also widen the falloff
+        # window slightly so the speckle has room to express.
         if (self._drug_active or self._drug_washing_out) and self._drug_killed > 0:
             slice_r_sq = self.radius ** 2 - z_from_center ** 2
             if slice_r_sq > 0:
@@ -770,12 +777,30 @@ class SpheroidSim(SimBase):
                 # Brightness saturates with kill count
                 kill_frac = min(1.0, self._drug_killed / 200.0)
                 ring_amp = 130.0 * kill_frac * self._drug_effect
-                ring_glow = np.where(
-                    (d_from_rim >= 0) & (d_from_rim < ring_thick * 2.0),
+                ring_envelope = np.where(
+                    (d_from_rim >= 0) & (d_from_rim < ring_thick * 2.5),
                     ring_amp * np.exp(-d_from_rim / ring_thick),
                     0.0,
                 ).astype(np.float32)
-                img += ring_glow
+                # Punctate texture from the cached PI core speckle
+                # (sized for ~1 cell). Reuse the cache so off-equator
+                # slices stay consistent. If the core never rendered (no
+                # equatorial PI), build the speckle on demand.
+                if not hasattr(self, "_pi_core_speckle"):
+                    rng_sp = np.random.default_rng(self._seed + 4242)
+                    sp = rng_sp.normal(0, 1.0, (self.height, self.width))
+                    sp = np.clip(sp, -1.0, 3.5).astype(np.float32)
+                    if self.internal_scale > 1:
+                        sp = cv2.resize(sp, (iw, ih),
+                                        interpolation=cv2.INTER_LINEAR)
+                    sp = cv2.GaussianBlur(sp, (0, 0), sigmaX=1.0)
+                    self._pi_core_speckle = sp
+                # Modulate the ring envelope by the speckle:
+                # bright nuclei (~1.5×envelope), dim gaps (~0.4×envelope).
+                # Centred so spatial average ≈ envelope value.
+                modulator = 0.6 + 0.7 * np.clip(
+                    self._pi_core_speckle, -0.5, 1.5)
+                img += ring_envelope * modulator
 
         opacity, blur = self._visible_cells()
         depth_atten = self._depth_attenuation()
