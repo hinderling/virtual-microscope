@@ -222,7 +222,9 @@ class CalciumSim(SimBase):
         mask_bool = self._stim_mask
 
         if self._slm_mode == 0:
-            # EXCITE: inject positive current → nucleate waves
+            # EXCITE: inject positive current → nucleate waves. mask is
+            # float in [0, 1] (was bool); intensity scaling lets dose-
+            # response challenges modulate stim per pixel.
             stim = mask_bool.astype(np.float64) * self._stim_strength
             for _ in range(n_steps):
                 lu = self._laplacian(u)
@@ -995,12 +997,15 @@ class CalciumSim(SimBase):
             label = mode_dev.get("Label", mode_dev.get("label", "excite"))
             self._slm_mode = 1 if label == "inhibit" else 0
 
-        # Downsample mask to coarse grid
+        # Downsample mask to coarse grid. Preserve intensity as float in
+        # [0, 1] so dose-response challenges can scale the stim by mask
+        # values (was bool — every non-zero pixel got the same stim
+        # strength, which made intensity-dose challenges unworkable).
         if np.any(mask):
             coarse = cv2.resize(
                 mask.astype(np.uint8), (self.SIM_SIZE, self.SIM_SIZE),
                 interpolation=cv2.INTER_NEAREST,
-            ).astype(bool)
+            ).astype(np.float32) / 255.0
             self._stim_mask = coarse
         else:
             self._stim_mask = None
