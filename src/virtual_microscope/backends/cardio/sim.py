@@ -325,17 +325,52 @@ class CardioSim(SimBase):
             (self._cell_labels != shifted_r) | (self._cell_labels != shifted_d)
         )
 
+        # ── Anti-aliased boundary intensity field ──
+        # The internal-resolution boundary mask comes from INTER_NEAREST
+        # upsample of the world-res label map → 1-internal-px-wide
+        # stairstepped lines, clearly visible at 100x as 90° jaggies.
+        # Strategy: keep the boundary thin (1 world-px = 4 internal-px
+        # tall) BUT compute it at world-resolution then INTER_LINEAR
+        # upsample. INTER_LINEAR interpolation across the world-pixel
+        # grid naturally produces smooth diagonals from a stairstepped
+        # binary, so the upsampled boundary has clean anti-aliased lines
+        # at internal resolution without losing line crispness.
+        sr_w = np.roll(labels_world, 1, axis=1)
+        sd_w = np.roll(labels_world, 1, axis=0)
+        bmask_w = ((labels_world != sr_w) | (labels_world != sd_w)).astype(np.float32)
+        # Distance transform at world resolution
+        dist_w = cv2.distanceTransform(
+            (1 - bmask_w).astype(np.uint8), cv2.DIST_L2, 3,
+        )
+        # LINEAR upsample raw mask to internal — diagonals are interpolated
+        if s > 1:
+            self._boundary_intensity = cv2.resize(
+                bmask_w, (w_i, h_i), interpolation=cv2.INTER_LINEAR,
+            )
+        else:
+            self._boundary_intensity = bmask_w.copy()
+        # Tiny final blur to clean up residual aliasing without spreading
+        self._boundary_intensity = cv2.GaussianBlur(
+            self._boundary_intensity, (3, 3), 0.6,
+        )
+        # Renormalise so peak is 1.0
+        peak = float(self._boundary_intensity.max()) + 1e-6
+        self._boundary_intensity /= peak
+
         # Phase contrast halo: gradient-fading bright fringe flanking
         # the dark intercalated disc lines — where OPL changes abruptly.
-        # Use distance transform for a smooth falloff from boundary.
-        boundary_u8 = self._boundary_mask.astype(np.uint8)
-        dist_from_boundary = cv2.distanceTransform(
-            1 - boundary_u8, cv2.DIST_L2, 3,
-        )
-        # Halo fades over ~3 world px (12 internal px)
-        halo_width = 3.0 * s
-        halo_falloff = np.clip(1.0 - dist_from_boundary / halo_width, 0, 1)
-        halo_falloff[self._boundary_mask] = 0  # boundary itself is dark, not halo
+        # Compute halo at world-res from the world-res distance, then
+        # LINEAR-upsample (matches the boundary-intensity treatment, so
+        # halo and boundary stay aligned without stairstep artifacts).
+        halo_width_w = 3.0  # world px
+        halo_falloff_w = np.clip(1.0 - dist_w / halo_width_w, 0, 1)
+        halo_falloff_w[bmask_w > 0] = 0  # boundary itself is dark
+        if s > 1:
+            halo_falloff = cv2.resize(
+                halo_falloff_w, (w_i, h_i), interpolation=cv2.INTER_LINEAR,
+            )
+        else:
+            halo_falloff = halo_falloff_w
         self._halo_gradient = (halo_falloff ** 1.2 * 55.0).astype(np.float32)
 
         # Precompute nucleus mask + chromatin texture + nucleoli (visible at 20x+)
@@ -437,14 +472,27 @@ class CardioSim(SimBase):
         vis_map = sarc_visibility[self._cell_labels]
 
         # Modulate amplitude with low-freq noise → striation contrast varies
-        # locally within each cell (myofibril bundles separated by gaps).
-        bundle_noise = np.random.default_rng(self._seed + 333).normal(
-            0, 1.0, (h_i // 8, w_i // 8)).astype(np.float32)
-        bundle_noise = cv2.GaussianBlur(bundle_noise, (5, 5), 1.5)
-        bundle_mod = cv2.resize(bundle_noise, (w_i, h_i),
-                                interpolation=cv2.INTER_CUBIC)
-        # Map bundle modulation to [0.3, 1.4] amplitude
-        bundle_mod = 0.85 + 0.55 * np.tanh(bundle_mod * 0.8)
+        # locally within each cell. v5: stronger bundle/gap modulation so
+        # each cell has visible regions of dense myofibril packing
+        # alternating with sparser cytoplasm — real CMs don't show
+        # uniform sarcomere stripes from edge to edge (Bray et al. Cell
+        # Motil Cytoskeleton 2008; SarcGraph regional analysis paper
+        # arxiv:2511.11913). Two-octave bundle field:
+        bundle_rng = np.random.default_rng(self._seed + 333)
+        # Coarse bundles (~6-8 µm regions of dense packing)
+        coarse = bundle_rng.normal(0, 1.0, (h_i // 12, w_i // 12)).astype(np.float32)
+        coarse = cv2.GaussianBlur(coarse, (5, 5), 1.5)
+        coarse = cv2.resize(coarse, (w_i, h_i), interpolation=cv2.INTER_CUBIC)
+        # Fine bundle structure (~2-3 µm sub-regions)
+        fine = bundle_rng.normal(0, 1.0, (h_i // 6, w_i // 6)).astype(np.float32)
+        fine = cv2.GaussianBlur(fine, (3, 3), 1.0)
+        fine = cv2.resize(fine, (w_i, h_i), interpolation=cv2.INTER_CUBIC)
+        bundle_field = 0.7 * coarse + 0.3 * fine
+        # Map to [0.0, 1.4] — cells now have actual bundle gaps where
+        # bundle_field falls below threshold, giving visible breaks in
+        # the sarcomere pattern. Without this, every cell renders
+        # uniform parallel stripes from edge to edge.
+        bundle_mod = np.clip(0.7 + 0.9 * np.tanh(bundle_field * 0.9), 0.0, 1.4)
 
         self._striation_tex = (sarc * vis_map * bundle_mod * 8.0).astype(np.float32)
         # Mask out boundary pixels (no striations at cell edges)
@@ -693,9 +741,20 @@ class CardioSim(SimBase):
         # Brightest near the boundary edge, fading toward cell interior
         body += self._halo_gradient
 
-        # Intercalated discs: dark lines at cell-cell junctions
-        # These are the most prominent feature in CM monolayer BF images
-        body[self._boundary_mask] = 82.0
+        # Intercalated discs: anti-aliased dark lines at cell-cell junctions
+        # v5: soft Gaussian intensity profile instead of v4's hard 1-px
+        # line threshold — the hard line was clearly visible as stair-
+        # stepped 90° jaggies at 100x because the boundary mask itself
+        # comes from INTER_NEAREST upsample of the world-res label map.
+        # Lerp body toward the dark-disc value (60) by boundary_intensity:
+        # peak boundary → body=60, off-boundary → body unchanged.
+        # Discs at 60 (was 82 in v4) gives a stronger dark line that
+        # reads clearly even after the line is anti-aliased thinner.
+        # References: Drew et al. PMC4410286 hiPSC-CM phase contrast
+        # (intercalated discs as dark lines), Bray et al. Cell Motil
+        # Cytoskeleton 2008.
+        bi = self._boundary_intensity
+        body = body * (1.0 - bi) + 60.0 * bi
 
         # Contraction-dependent halo brightening: contracting cells
         # cause more phase shift → brighter halo
