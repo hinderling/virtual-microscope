@@ -288,7 +288,12 @@ class PlantCellSim(SimBase):
             wall_color = 165
             vacuole_color = 225  # bright clear vacuole
             cyto_color = 200
-            nuc_color = 110      # dark amber under iodine LUT
+            # nuc_color 110 was too dark — pre-LUT 110 → post-LUT
+            # B≈86, G≈101, R≈112: read as near-black blob in 40x BF.
+            # Real iodine-stained onion nucleus (Esau Pl.II): warm
+            # amber, brightness ~140 grey, distinctly visible against
+            # cytoplasm but not jet-black.
+            nuc_color = 140
             tissue_bg = 200
         elif self.staining == "toluidine":
             wall_color = 145
@@ -429,12 +434,15 @@ class PlantCellSim(SimBase):
 
             # Hechtian strands: thin membrane tubules connecting the
             # retracted protoplast to the cell wall. Real BF shows 3–8
-            # faint dark threads radiating from the protoplast, denser
-            # at higher plasmolysis levels (lit. ref: Lang 2014, "PM-CW
-            # nexus").  Per-cell deterministic count + angles.
+            # *faint* dark threads at the resolution limit — barely
+            # visible (Oparka 1994, Plant Cell Environ.; Lang 2014).
+            # v2 drew them as bold dark arrows (~2 px thick, contrast
+            # ~25 below cyto). v3: thinner (1 px even at internal_scale
+            # ≥ 4), lower contrast (~12 below cyto), random-length so
+            # most don't reach the wall.
             strand_rng = np.random.default_rng(cell_idx * 8753 + 6661)
             n_strands_h = max(3, int(plasm * 8))
-            strand_color = max(0, int(cyto_color) - 25)
+            strand_color = max(0, int(cyto_color) - 12)
             for hi in range(n_strands_h):
                 a = strand_rng.uniform(0, 2 * np.pi)
                 ca_h, sa_h = np.cos(a), np.sin(a)
@@ -461,11 +469,16 @@ class PlantCellSim(SimBase):
                                      - sa_h * cos_w * sin_w + ca_h * sin_w * sin_w)
                 p1y = cy + t_wall * (ca_h * cos_w * sin_w + sa_h * sin_w * sin_w
                                      + sa_h * cos_w * cos_w - ca_h * sin_w * cos_w)
-                # Fallback simpler projection (safer): march along ca/sa
-                p1x = cx + ca_h * t_wall * 1.0
-                p1y = cy + sa_h * t_wall * 1.0
+                # Fallback simpler projection (safer): march along ca/sa.
+                # Truncate length: only a fraction of strands fully
+                # bridge to the wall (random uniform 0.55–1.0 of full).
+                length_frac = float(strand_rng.uniform(0.55, 1.0))
+                p1x = cx + ca_h * t_wall * length_frac
+                p1y = cy + sa_h * t_wall * length_frac
+                # Width 1 px regardless of internal_scale: real Hechtian
+                # strands are sub-resolution.
                 cv2.line(img, (int(p0x), int(p0y)), (int(p1x), int(p1y)),
-                         float(strand_color), max(1, s // 4), cv2.LINE_AA)
+                         float(strand_color), 1, cv2.LINE_AA)
         else:
             # Normal turgid state
             cv2.fillPoly(img, [inner_pts], cyto_color)
@@ -693,10 +706,31 @@ class PlantCellSim(SimBase):
         return np.clip(img, 0, 255).astype(np.uint8)
 
     def _render_mem(self) -> np.ndarray:
-        """Render Calcofluor White cell walls at internal resolution."""
-        # Dim base for faint middle lamella fluorescence
-        img = np.full((self._ih, self._iw), 20.0, dtype=np.float32)
+        """Render Calcofluor White cell walls at internal resolution.
 
+        Real Calcofluor-White on plant walls (Hughes & McCully 1975)
+        shows a bright continuous wall outline with brighter
+        accumulation at three-cell junctions and a pronounced
+        gradient through the wall (brighter at the middle lamella,
+        dimmer at the protoplast face). v2 painted walls as flat
+        uniform polygons → segmented "barcode" look at low mag and
+        knife-edge polygons at high mag. v3 paints two concentric
+        bands so the wall has a brighter midline + dimmer borders,
+        and the per-cell intensity variation is reduced so adjacent
+        cells share a wall lamella rather than alternating brightness.
+        """
+        s = self.internal_scale
+        # Dim base for faint middle lamella fluorescence
+        img = np.full((self._ih, self._iw), 18.0, dtype=np.float32)
+        # Tiny background autofluorescence noise so empty regions don't
+        # read as pure black under any brightness slider.
+        bg_noise = self._noise_rng.normal(0, 1.5, (self.height, self.width)).astype(np.float32)
+        if self.internal_scale > 1:
+            bg_noise = cv2.resize(bg_noise, (self._iw, self._ih),
+                                  interpolation=cv2.INTER_LINEAR)
+        img += bg_noise
+
+        cell_rng = np.random.default_rng(54321)
         for ci, cell in enumerate(self._cells):
             cx, cy = self._sf(cell["cx"]), self._sf(cell["cy"])
             half_l = self._sf(cell["length"] / 2)
@@ -718,11 +752,62 @@ class PlantCellSim(SimBase):
                                                    ci, level=1)
             inner_pts = self._transform_contour(inner_local, cx, cy, angle)
 
-            wall_intensity = self.rng.uniform(170, 210)
-            cv2.fillPoly(img, [outer_pts], wall_intensity)
+            # Outer wall band (dimmer)
+            outer_intensity = float(140 + cell_rng.normal(0, 8))
+            cv2.fillPoly(img, [outer_pts], np.clip(outer_intensity, 110, 180))
+
+            # Middle lamella band (brighter — Calcofluor binds cellulose
+            # densest here). Thin inset between outer and inner.
+            mid_in_half_l = half_l - wt * 0.35
+            mid_in_half_w = half_w - wt * 0.35
+            mid_in_local = self._wavy_rect_contour(mid_in_half_l, mid_in_half_w,
+                                                     ci, level=4,
+                                                     amplitude_world=1.0)
+            mid_in_pts = self._transform_contour(mid_in_local, cx, cy, angle)
+            mid_intensity = float(195 + cell_rng.normal(0, 5))
+            cv2.fillPoly(img, [mid_in_pts], np.clip(mid_intensity, 175, 215))
+
+            # Inner wall band — gradient back down to inner cell boundary.
+            mid_inset = (mid_in_half_l + inner_half_l) / 2
+            mid_inset_w = (mid_in_half_w + inner_half_w) / 2
+            mid_inner_local = self._wavy_rect_contour(mid_inset, mid_inset_w,
+                                                       ci, level=5,
+                                                       amplitude_world=1.0)
+            mid_inner_pts = self._transform_contour(mid_inner_local, cx, cy, angle)
+            cv2.fillPoly(img, [mid_inner_pts],
+                         float(np.clip(150 + cell_rng.normal(0, 6), 125, 175)))
+
+            # Cell interior (vacuole) — empty/dark
             cv2.fillPoly(img, [inner_pts], 0)
 
+        # Bright junction spots (3-way wall meeting points)
+        self._add_calcofluor_junctions(img)
+
         return np.clip(img, 0, 255).astype(np.uint8)
+
+    def _add_calcofluor_junctions(self, img):
+        """Bright dots at cell corners — Calcofluor accumulates at junctions."""
+        s = self.internal_scale
+        r = max(2, int(self._sf(self.wall_thickness) * 0.55))
+        junc_color = 235.0
+        for ci, cell in enumerate(self._cells):
+            cx, cy = self._sf(cell["cx"]), self._sf(cell["cy"])
+            half_l = self._sf(cell["length"] / 2)
+            half_w = self._sf(cell["width"] / 2)
+            angle = cell["angle"]
+            taper_rng = np.random.default_rng(ci * 1237 + 99991)
+            taper = half_w * float(taper_rng.uniform(0.4, 0.65))
+            taper = min(taper, half_l * 0.4)
+            corners = np.array([
+                [-half_l + taper, -half_w], [half_l - taper, -half_w],
+                [half_l, 0], [half_l - taper, half_w],
+                [-half_l + taper, half_w], [-half_l, 0],
+            ], dtype=np.float32)
+            pts = self._transform_contour(corners, cx, cy, angle)
+            for px, py in pts:
+                if 0 <= px < img.shape[1] and 0 <= py < img.shape[0]:
+                    cv2.circle(img, (int(px), int(py)), r, junc_color,
+                               -1, cv2.LINE_AA)
 
     # ── Snap frame ──
 
