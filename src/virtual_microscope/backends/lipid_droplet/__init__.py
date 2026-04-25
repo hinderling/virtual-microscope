@@ -1,23 +1,44 @@
 """lipid_droplet backend for virtual-microscope (LipidDropletSim + lipid droplets).
 
-Realism v3 (2026-04-25, scoped to backends/lipid_droplet/__init__.py):
-The base ``LipidDropletSim._render_lipid_droplets_full`` produced perfectly
-flat, geometric droplets on a pitch-black background. Real BODIPY 493/503
-hepatocyte images show:
+Realism v5 (2026-04-25, scoped to backends/lipid_droplet/__init__.py):
+The v3-v4 wrapper made cytoplasm visibly bright (16-38 cnt baseline)
+under the assumption that BODIPY had a diffuse fill component. That was
+wrong for BODIPY 493/503 specifically — Qiu & Simon 2017 (PMC5448404)
+explicitly state the dye is "virtually non-fluorescent in water or
+other polar solvents", which is the whole reason it's preferred over
+Nile Red for LD work. Real BODIPY 493/503 hepatocyte images show:
 
-  - Diffuse cytoplasmic green from incomplete lipid partitioning + ER
-    membrane staining (Qiu & Simon 2017 PMC5448404; Listenberger et al.).
-  - Lipofuscin autofluorescence puncta — a well-known confound at the
-    BODIPY emission wavelength in hepatocytes.
+  - Near-zero / dark cytoplasm (mean ~5-15 cnt on uint8 scale), so the
+    droplets pop as bright punctate structures on a dark field with a
+    contrast ratio of 10:1 or better (Listenberger 2016 Curr Protocols
+    Cell Biol; Walther & Farese 2012 Annu Rev Biochem; Spangenburg
+    2011 PMC3180081 intramuscular LDs).
+  - Sparse autofluorescence (lipofuscin / mitochondrial flavins) in
+    aged or primary hepatocytes — but well-controlled BODIPY assays
+    minimise this; HepG2 / 3T3-L1 cell-line images show essentially no
+    autofluorescence puncta. v3-v4 oversold this.
+  - Punctate bright disks (microvesicles 1-3 µm, intermediate 3-9 µm,
+    macrovesicles > 9 µm — Qiu & Simon 2017). Steatotic cells routinely
+    show 30-100+ visible LDs at 100x; v3-v4 was placing 4-10 due to
+    over-aggressive macrovesicular sizing collapsing the rejection
+    sampler.
   - Bright peripheral phospholipid-monolayer rim with a slightly dimmer
-    triglyceride core in larger droplets.
-  - Diffuse out-of-focus halos from droplets in adjacent Z planes
-    (epifluorescence, hepatocytes are 20-30 µm thick).
-  - Sub-droplet shot noise / texture, not perfectly uniform fill.
+    triglyceride core in larger droplets — keep this from v2-v3, it is
+    correct.
+  - Per-frame camera grain. v3-v4 added grain at internal scale, which
+    gets damped ~4x by the bilinear downsample (per the fucci /
+    stress_granule audits). bodipy-channel skips OpticalPipeline like
+    every other DV-wrapper extra channel; v5 adds a ``_finalize_output``
+    override on LipidDropletSim so viewport-scale FPN + shot noise +
+    DC pedestal land on the camera frame.
 
-This fix wraps the sim's render hook from ``setup_lipid_droplet`` so the
-upstream sim file stays untouched (other parallel agents are editing
-shared voronoi files).
+v5 changes scoped to this file: cytoplasm fill 5-10x dimmer, lipofuscin
+2-4x sparser/dimmer, OOF halo 30% dimmer (still present, hepatocytes
+are 20 µm thick), default ``macrovesicular_fraction`` lowered from 0.5
+to 0.15 in setup_lipid_droplet so steatotic cells get a many-tiny-LDs
+look (microvesicular steatosis dominates in real disease early-stage).
+The proper viewport-scale grain pipeline lives in sim.py
+``_finalize_output``.
 """
 
 BACKEND_INFO = {
@@ -69,19 +90,18 @@ def create_sim(n_cells=25, seed=42, steatotic_fraction=0.4, normal_n_range=(1, 5
 
 
 def _install_realistic_bodipy_render(sim: LipidDropletSim) -> None:
-    """Wrap sim's BODIPY render hook with cytoplasm + lipofuscin + OOF halos.
+    """Install the v5 BODIPY render: dim cytoplasm, sparse autofluorescence,
+    out-of-focus halos, in-focus droplets with rim + dimmed core.
 
-    Adds the realism layers documented in the module docstring without
-    touching ``backends/lipid_droplet/sim.py``. The wrapper:
-
-      1. Pre-bakes a per-cell diffuse cytoplasm mask (Gaussian-feathered
-         fill of each ``cell_polygon``), brighter for steatotic cells.
-      2. Pre-samples lipofuscin spots inside each cell (sub-droplet
-         puncta scattered in the cytoplasm).
-      3. On every render call, builds the BODIPY frame as
-            background_AF + diffuse_cytoplasm + lipofuscin
-            + per-droplet (OOF halo + rim + dimmed core + noise),
-         then applies the existing PSF blur.
+    BODIPY 493/503 is environmentally quenched in polar solvents — the
+    cytoplasm should read as essentially dark, with droplets popping at
+    a 10:1+ contrast ratio. v3-v4 over-rendered the cytoplasm fill;
+    this v5 wrapper keeps the layered composition but pulls cytoplasm
+    intensity down ~5-10x and reduces lipofuscin so the dye's
+    selectivity is visible. Per-pixel camera grain is now applied at
+    viewport scale in ``LipidDropletSim._finalize_output`` (DV-wrapper
+    extra-channel pattern, see fucci / stress_granule lessons in
+    skills/realism-audit.md).
     """
     from scipy.ndimage import gaussian_filter
 
@@ -92,11 +112,12 @@ def _install_realistic_bodipy_render(sim: LipidDropletSim) -> None:
     H_int, W_int = sim._ih, sim._iw
     rng = np.random.default_rng(int(sim.seed) + 9133)
 
-    # ---- 1. Diffuse cytoplasmic background, baked once ----
-    # Real BODIPY hepatocytes have a smoothly varying cytoplasmic glow
-    # without sharp polygon-shaped intensity steps. We feather aggressively
-    # AND add a low-frequency intra-cell intensity gradient so the
-    # background reads as biological haze rather than tiled fills.
+    # ---- 1. Cytoplasmic BODIPY: minimal, near-baseline ----
+    # Qiu & Simon 2017 (PMC5448404): "virtually non-fluorescent in water
+    # or other polar solvents". Real BODIPY images show cytoplasm at
+    # ~5-12 cnt on uint8 scale — barely above background. Steatotic
+    # cells get a slight bump because diffuse ER lipid is present, but
+    # not the 26-38 cnt v3-v4 fill that drowned the punctate signal.
     cyto_buf = np.zeros((H_int, W_int), dtype=np.float32)
     cell_masks = []  # list of (cell_idx, contour_int, is_steatotic)
     for i in range(sim.n_cells):
@@ -109,33 +130,39 @@ def _install_realistic_bodipy_render(sim: LipidDropletSim) -> None:
         cell_mask = np.zeros((H_int, W_int), dtype=np.uint8)
         cv2.fillPoly(cell_mask, [contour_int], 1)
         is_st = bool(sim._ld_steatotic[i]) if i < len(sim._ld_steatotic) else False
-        # Slightly compressed steatotic vs normal range so polygon-step
-        # at cell boundaries is less obvious after feathering.
-        base = rng.uniform(26.0, 38.0) if is_st else rng.uniform(16.0, 24.0)
+        # 5-9 cnt for normal cells, 7-12 cnt for steatotic — within the
+        # "minimal cytoplasmic background" range published in real BODIPY
+        # protocols.
+        base = rng.uniform(7.0, 12.0) if is_st else rng.uniform(5.0, 9.0)
         cyto_buf += cell_mask.astype(np.float32) * base
         cell_masks.append((i, contour_int, is_st))
 
-    # Add a low-frequency cytoplasm texture (Perlin-like via gaussian
-    # blur of noise) so the diffuse stain isn't perfectly flat.
+    # Low-frequency cytoplasm texture: still want some intra-cell
+    # variation so the dim fill doesn't look painted-on.
     if cyto_buf.max() > 0:
         cyto_noise = rng.normal(0.0, 1.0, cyto_buf.shape).astype(np.float32)
         cyto_noise = gaussian_filter(cyto_noise, sigma=max(3.0, 4.0 * s))
-        # Normalise then modulate by ±25 % of local cytoplasm intensity.
         if np.abs(cyto_noise).max() > 0:
             cyto_noise = cyto_noise / np.abs(cyto_noise).max()
         cyto_buf = cyto_buf * (1.0 + 0.25 * cyto_noise)
 
-    # Heavy edge feather so polygon shape is fully dissolved (was 2.0*s,
-    # now 3.5*s) — prevents the hexagonal-tile look at 10x.
+    # Heavy edge feather so polygon shape is fully dissolved.
     cyto_buf = gaussian_filter(cyto_buf, sigma=max(1.5, 3.5 * s))
 
-    # ---- 2. Lipofuscin autofluorescence puncta, baked once ----
-    # Bumped count (was 2-6 + 3 for steatotic) and brightness so puncta
-    # read at 10x — the speckled background is a recognisable hepatocyte
-    # tell in real BODIPY images.
+    # ---- 2. Lipofuscin autofluorescence puncta — sparse and dim ----
+    # Real well-controlled BODIPY assays (HepG2, 3T3-L1, primary
+    # cultures < 1 week) show very little autofluorescence. v3-v4
+    # placed 4-13 puncta per cell at 60-110 cnt — visible enough to
+    # be confused with real LDs. v5: 0-3 puncta per cell at 30-55 cnt,
+    # only on a fraction of cells so it reads as a per-cell variant
+    # rather than a uniform speckle texture.
     lipo_buf = np.zeros((H_int, W_int), dtype=np.float32)
     for i, contour_int, is_st in cell_masks:
-        n_lipo = int(rng.integers(4, 9) + (4 if is_st else 0))
+        if rng.random() > 0.45:  # only ~45% of cells show any AF puncta
+            continue
+        n_lipo = int(rng.integers(0, 3) + (1 if is_st else 0))
+        if n_lipo <= 0:
+            continue
         cx, cy = float(sim.centers[i, 0]), float(sim.centers[i, 1])
         nuc_r = float(sim.nucleus_radii[i]) if hasattr(sim, "nucleus_radii") else 8.0
         cell_r_est = float(np.sqrt(sim.cell_areas[i] / np.pi)) if hasattr(sim, "cell_areas") else 25.0
@@ -146,36 +173,39 @@ def _install_realistic_bodipy_render(sim: LipidDropletSim) -> None:
             ly = float(np.clip(cy + r_place * np.sin(angle), 2, sim.height - 2))
             lx_i = int(round(lx * s))
             ly_i = int(round(ly * s))
-            r_i = max(1, int(round(rng.uniform(0.7, 1.6) * s)))
-            intens = float(rng.uniform(60.0, 110.0))
+            r_i = max(1, int(round(rng.uniform(0.6, 1.2) * s)))
+            intens = float(rng.uniform(30.0, 55.0))
             cv2.circle(lipo_buf, (lx_i, ly_i), r_i, intens, -1)
 
-    # Slight blur on lipofuscin so it doesn't look pixel-blocky.
     lipo_buf = gaussian_filter(lipo_buf, sigma=max(0.7, 0.3 * s))
 
-    # Stash baked layers on the sim so render hook is fast.
     sim._bodipy_cyto_buf = cyto_buf
     sim._bodipy_lipo_buf = lipo_buf
 
-    # Cache PSF sigma for reuse.
     sigma_internal = float(getattr(sim, "_ld_sigma_internal", max(1.0, 0.4 * s)))
 
-    def _render_bodipy_v3() -> np.ndarray:
-        """Composite: AF background + cytoplasm + lipofuscin + droplets."""
+    def _render_bodipy_v5() -> np.ndarray:
+        """Composite: AF baseline + dim cytoplasm + sparse lipofuscin
+        + dim OOF halos + in-focus droplets with rim + dimmed core."""
         buf = np.zeros((H_int, W_int), dtype=np.float32)
 
         # 0. Faint diffuse autofluorescence baseline (whole frame).
-        buf += rng.uniform(2.5, 5.5)
+        # Kept low — this represents extracellular medium AF; the
+        # viewport-scale read noise + DC pedestal is added later in
+        # ``_finalize_output``.
+        buf += rng.uniform(1.0, 2.0)
 
-        # 1. Per-cell diffuse cytoplasmic BODIPY (baked).
+        # 1. Per-cell diffuse cytoplasmic BODIPY (baked, dim).
         buf += sim._bodipy_cyto_buf
 
-        # 2. Lipofuscin puncta (baked).
+        # 2. Lipofuscin puncta (baked, sparse).
         buf += sim._bodipy_lipo_buf
 
-        # 3. Out-of-focus halos — wide, dim copies of each droplet.
-        # Real epifluorescence picks up LDs in adjacent Z planes; halos
-        # are ~2× radius and ~15-25 % core intensity.
+        # 3. Out-of-focus halos — slightly dimmer than v3-v4 (15% of
+        # core intensity vs 20%) since the brighter cytoplasm fill is
+        # gone and we want droplets to stay punctate. Real
+        # epifluorescence on 20 µm hepatocytes still shows OOF blur
+        # from LDs in adjacent Z planes — keep the layer.
         oof_buf = np.zeros((H_int, W_int), dtype=np.float32)
         for cell_droplets in sim._ld_cells:
             for ld in cell_droplets:
@@ -185,9 +215,8 @@ def _install_realistic_bodipy_render(sim: LipidDropletSim) -> None:
                 if not (0 <= lx_i < W_int and 0 <= ly_i < H_int):
                     continue
                 halo_r = int(r_i * 2.2)
-                halo_i = float(ld["intensity"]) * 0.20
+                halo_i = float(ld["intensity"]) * 0.15
                 cv2.circle(oof_buf, (lx_i, ly_i), halo_r, halo_i, -1)
-        # Heavy blur on the halos — they are out of focus by definition.
         oof_buf = gaussian_filter(oof_buf, sigma=max(2.0, 1.5 * s))
         buf += oof_buf
 
@@ -202,8 +231,9 @@ def _install_realistic_bodipy_render(sim: LipidDropletSim) -> None:
                     continue
                 core_intensity = float(ld["intensity"])
                 # Phospholipid monolayer fluoresces brighter than the
-                # neutral-lipid core: render core slightly dimmed
-                # (~85 %) then overlay a brighter rim at full intensity.
+                # neutral-lipid core (Walther & Farese 2012 Annu Rev
+                # Biochem fig 2): render core dimmed (~85 %) then
+                # overlay a brighter rim at full intensity.
                 core_dimmed = core_intensity * 0.85
                 cv2.circle(droplet_buf, (lx_i, ly_i), r_i, core_dimmed, -1)
                 if r_i >= 4:
@@ -212,8 +242,8 @@ def _install_realistic_bodipy_render(sim: LipidDropletSim) -> None:
                     cv2.circle(droplet_buf, (lx_i, ly_i), r_i,
                                rim_intensity, rim_thickness)
 
-        # Per-pixel speckle inside droplet regions: scale shot noise with
-        # local intensity so flat fills become slightly textured.
+        # Per-pixel speckle inside droplet regions: shot noise scaling
+        # with local intensity so flat fills become slightly textured.
         if droplet_buf.max() > 0:
             speckle = rng.normal(0.0, 1.0, droplet_buf.shape).astype(np.float32)
             droplet_buf = droplet_buf + speckle * np.sqrt(np.maximum(droplet_buf, 0.0)) * 0.6
@@ -224,8 +254,12 @@ def _install_realistic_bodipy_render(sim: LipidDropletSim) -> None:
         if buf.max() > 0:
             buf = gaussian_filter(buf, sigma=sigma_internal)
 
-        # Whole-frame Poisson-like read noise so background isn't dead-flat.
-        buf += rng.normal(0.0, 1.5, buf.shape).astype(np.float32)
+        # Note: per-frame camera grain (read noise, FPN, viewport-scale
+        # shot noise, DC pedestal) is added in
+        # ``LipidDropletSim._finalize_output`` AFTER the bilinear
+        # downsample so it survives at the camera's pixel scale.
+        # Internal-scale noise is damped 4x by the downsample (per
+        # spt v2 + fucci v1 audit lessons).
 
         img_g = np.clip(buf, 0, 255).astype(np.uint8)
         return cv2.merge([img_g, img_g, img_g])
@@ -233,12 +267,21 @@ def _install_realistic_bodipy_render(sim: LipidDropletSim) -> None:
     # Replace the hook so DynamicVoronoiSim's lazy renderer picks it up
     # on every tissue invalidation. Also overwrite the static cached
     # image so the first snap (before any step) shows the new look.
-    sim._render_hooks[sim._ld_mode_id] = _render_bodipy_v3
-    sim._extra_channels[sim._ld_mode_id]["image"] = _render_bodipy_v3()
+    sim._render_hooks[sim._ld_mode_id] = _render_bodipy_v5
+    sim._extra_channels[sim._ld_mode_id]["image"] = _render_bodipy_v5()
 
 
-def setup_lipid_droplet(n_cells=25, seed=42, steatotic_fraction=0.4, normal_n_range=(1, 5), steatotic_n_range=(15, 40), radius_range=(3.0, 8.0), **kwargs):
-    """Programmatic setup — .cfg is single source of truth for devices/channels."""
+def setup_lipid_droplet(n_cells=25, seed=42, steatotic_fraction=0.4,
+                         normal_n_range=(1, 5), steatotic_n_range=(15, 40),
+                         radius_range=(3.0, 8.0),
+                         macrovesicular_fraction=0.15, **kwargs):
+    """Programmatic setup — .cfg is single source of truth for devices/channels.
+
+    ``macrovesicular_fraction`` defaults to 0.15 (v5): real early-stage
+    steatosis is dominated by microvesicular droplets that displace the
+    nucleus rather than a few giant fused macrovesicles. Pass 0.5+ to
+    model advanced macrovesicular steatosis.
+    """
     sim = create_sim(n_cells=n_cells, seed=seed, steatotic_fraction=steatotic_fraction, normal_n_range=normal_n_range, steatotic_n_range=steatotic_n_range, radius_range=radius_range)
     core = load_cfg(sim, Path(__file__).parent / "lipid_droplet.cfg")
     sim.enable_lipid_droplets(
@@ -249,6 +292,7 @@ def setup_lipid_droplet(n_cells=25, seed=42, steatotic_fraction=0.4, normal_n_ra
         radius_range=radius_range,
         intensity_mean=210.0,
         intensity_std=25.0,
+        macrovesicular_fraction=macrovesicular_fraction,
     )
     _install_realistic_bodipy_render(sim)
     return core, sim
