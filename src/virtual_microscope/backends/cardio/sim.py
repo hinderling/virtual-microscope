@@ -774,26 +774,36 @@ class CardioSim(SimBase):
         # Saturate at 1.0 (peak ~ 1.0)
         np.clip(transient, 0, 1.0, out=transient)
 
-        # Upsample to internal resolution.
-        # First do a small isotropising morphological close on the PDE-
-        # resolution field — a round 3x3 kernel rounds the corners of the
-        # 8-connectivity diamond wavefront before the upsample.
-        kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        # Close on a thresholded mask (preserves the geometry of the
-        # active region without smearing low-amplitude background).
+        # ── Wavefront isotropisation (PDE-resolution preprocessing) ──
+        # The 8-connectivity automaton produces square/diamond wavefronts
+        # (Chebyshev-distance front geometry). We need to render circular
+        # wave fronts. Three-stage isotropisation:
+        #
+        # (1) PDE-resolution radial blur with an ELLIPSE-kernel close to
+        #     round the corners of the active region.
+        # (2) PDE-resolution Gaussian blur (sigma=1 PDE pixel) before
+        #     upsample — this softens the diamond geometry into a near-
+        #     circular profile.
+        # (3) Internal-resolution wider Gaussian (sigma 8*s ≈ 2 PDE pixels)
+        #     to fully erase the 16-internal-px lattice harmonic.
+        kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         active_mask = (transient > 0.05).astype(np.uint8)
         closed_mask = cv2.morphologyEx(active_mask, cv2.MORPH_CLOSE, kernel_close)
-        # Apply: keep transient where mask kept, fade where mask removed.
         transient = transient * (closed_mask.astype(np.float32) * 0.85 + 0.15)
+        # PDE-resolution pre-blur — sigma 1 PDE pixel softens the
+        # diamond-corner edges before the upsample, so cubic interpolation
+        # has a smoother field to work with.
+        transient = cv2.GaussianBlur(transient, (5, 5), 1.0)
 
         # Upsample with INTER_CUBIC (smoother than the bare automaton)
         gcamp_field = cv2.resize(
             transient, (w, h), interpolation=cv2.INTER_CUBIC,
         )
-        # Wider Gaussian blur — sigma 6*s (≈ 1.5 PDE pixels) erases the
-        # 16-internal-px lattice harmonic. v4's 4*s sigma still left a
-        # visible block lattice on Fourier-band analysis.
-        sigma = max(6.0, 6.0 * s)
+        # Bigger internal-resolution Gaussian — sigma 8*s (≈ 2 PDE
+        # pixels) reliably erases the 16-internal-px lattice. v4's 4*s
+        # and v5a's 6*s both still left visible block lattice on
+        # Fourier-band analysis.
+        sigma = max(8.0, 8.0 * s)
         ksize = int(2 * round(3 * sigma) + 1)
         gcamp_field = cv2.GaussianBlur(gcamp_field, (ksize, ksize), sigma)
         np.clip(gcamp_field, 0, 1.2, out=gcamp_field)
