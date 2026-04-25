@@ -88,7 +88,31 @@ class BloodSmearSim(SimBase):
     }
 
     # Abnormal RBC morphology types
-    RBC_MORPHOLOGIES = ["normal", "sickle", "target", "spherocyte"]
+    #
+    # Shape variants: sickle, target, spherocyte (existing).
+    # Inclusion variants (v4 — Wright-Giemsa references: StatPearls "Erythrocyte
+    # Inclusions", Wikipedia "Howell-Jolly body", "Basophilic stippling",
+    # eClinpath "Polychromasia vs reticulocytes"):
+    #   - polychromatic: young RBC retaining ribosomal RNA, stains gray-blue
+    #     instead of salmon-pink, slightly larger, no central pallor. Normal
+    #     smears carry ~0.5–2% (regenerative response baseline); elevated in
+    #     hemolytic anaemia and post-bleed recovery.
+    #   - howell_jolly: single eccentric ~0.5 µm dark-purple DNA inclusion in
+    #     an otherwise normal RBC. Normally cleared by the spleen, so seen in
+    #     splenectomy, sickle-cell crisis, megaloblastic anaemia.
+    #   - basophilic_stippling: multiple fine purple specks distributed across
+    #     the cytoplasm (precipitated rRNA aggregates). Lead poisoning
+    #     (coarse), thalassemia (fine), some haemoglobinopathies.
+    RBC_MORPHOLOGIES = [
+        "normal", "sickle", "target", "spherocyte",
+        "polychromatic", "howell_jolly", "basophilic_stippling",
+    ]
+
+    # Baseline polychromasia even with no user-supplied abnormality dict
+    # — real "normal" smears show 0.5–2 % polychromatophils as a healthy
+    # erythropoietic baseline. Picked 1.2 % for visual presence at typical
+    # n_rbc=600 (~7 cells per smear).
+    BASELINE_POLYCHROMASIA = 0.012
 
     def __init__(
         self,
@@ -207,10 +231,26 @@ class BloodSmearSim(SimBase):
                         self._rbc_morph[idx] = morph
         # Sickle cells get elongated shape + random angle
         self._rbc_angle = self.rng.uniform(0, np.pi, self.n_rbc)
-        # Spherocytes are smaller, denser
+        # Spherocytes are smaller, denser; polychromatic (reticulocytes) are
+        # larger because they're younger / less-mature RBCs.
         for i in range(self.n_rbc):
             if self._rbc_morph[i] == "spherocyte":
                 self._rbc_radius[i] *= 0.65
+            elif self._rbc_morph[i] == "polychromatic":
+                self._rbc_radius[i] *= 1.10
+
+        # Baseline polychromasia — sprinkle a small fraction of normal cells
+        # with the polychromatic flag so even an "untouched" smear shows the
+        # normal regenerative trace. User can dial it up via abnormal_rbc.
+        if "polychromatic" not in self._abnormal_rbc:
+            n_baseline = int(round(self.BASELINE_POLYCHROMASIA * self.n_rbc))
+            normal_idx = [i for i in range(self.n_rbc)
+                          if self._rbc_morph[i] == "normal"]
+            if n_baseline > 0 and len(normal_idx) >= n_baseline:
+                pick = self.rng.choice(normal_idx, n_baseline, replace=False)
+                for idx in pick:
+                    self._rbc_morph[idx] = "polychromatic"
+                    self._rbc_radius[idx] *= 1.10
 
         # Rouleaux: stacks of RBCs resembling coins stacked on edge.
         # Must be after morphology assignment (only normal RBCs form stacks).
@@ -403,6 +443,163 @@ class BloodSmearSim(SimBase):
         stamp[inside] = stamp_inside
         return stamp
 
+    # -- Inclusion overlays (paint over an already-stamped normal RBC) --
+
+    def _paint_howell_jolly(self, img, cx, cy, radius_internal):
+        """Paint a single eccentric Howell-Jolly body on an RBC.
+
+        Real HJ bodies are ~0.5–1 µm dark-purple DNA inclusions, single per
+        cell, eccentrically placed (often near the membrane). Wright-Giemsa
+        stains them deep purple from the basophilic dye binding DNA.
+        Distinguishable from overlying platelets because they lack the platelet
+        halo (StatPearls "Erythrocyte Inclusions"; Wikipedia).
+        """
+        s = self.internal_scale
+        iw, ih = self._iw, self._ih
+        # 0.5 µm at our 1 px/µm scale → 0.5 world px → 0.5*s internal px.
+        # We render a small but clearly-visible dot ~ 0.18*radius.
+        body_r = max(2, int(round(radius_internal * 0.18)))
+        # Eccentric placement in the outer half of the cell (typically
+        # peripheral but inside the membrane).
+        jit = np.random.default_rng(int(cx * 19 + cy * 11) & 0xFFFFFFFF)
+        ecc_d = jit.uniform(0.45, 0.70) * radius_internal
+        ecc_t = jit.uniform(0, 2 * np.pi)
+        px = int(cx + np.cos(ecc_t) * ecc_d)
+        py = int(cy + np.sin(ecc_t) * ecc_d)
+        # Deep purple — slightly darker than platelets so it reads as DNA.
+        hj_color = tuple(int(c) for c in (self._plt_color * 0.55).clip(0, 255))
+        if 0 <= px < iw and 0 <= py < ih:
+            cv2.circle(img, (px, py), body_r, hj_color, -1)
+
+    def _paint_basophilic_stippling(self, img, cx, cy, radius_internal):
+        """Paint many fine basophilic stippling dots throughout RBC cytoplasm.
+
+        Real basophilic stippling is precipitated rRNA aggregates: many
+        small purple-blue specks scattered DIFFUSELY across the cell
+        cytoplasm (no peripheral / nuclear bias — distinct from HJ).
+        Lead poisoning gives coarse stippling; thalassaemia / haemoglobinopathy
+        gives fine. We render a mid-density "diagnostic" stipple so it reads
+        clearly at 100× without obliterating the host RBC pallor.
+        """
+        s = self.internal_scale
+        iw, ih = self._iw, self._ih
+        jit = np.random.default_rng(int(cx * 23 + cy * 29) & 0xFFFFFFFF)
+        # Stipple density: ~ 12–20 specks per cell, uniform random over disc.
+        n_stipple = int(jit.integers(12, 22))
+        # Specks are tiny (about 1–2 internal px at scale=4, < 1 viewport px
+        # → small but visible after PSF blur and downsample).
+        speck_r = max(1, s // 4)
+        # Mid-purple — paler than HJ so the diffuse stippling pattern reads
+        # as a *background texture* rather than discrete inclusions.
+        st_color = tuple(int(c) for c in (self._plt_color * 0.75).clip(0, 255))
+        # Sample with rejection inside the disc (avoid edge to stay in the cell)
+        max_r = radius_internal * 0.78
+        for _ in range(n_stipple):
+            # Polar uniform-in-disc sample
+            t = jit.uniform(0, 2 * np.pi)
+            rr = max_r * np.sqrt(jit.uniform(0, 1))
+            px = int(cx + np.cos(t) * rr)
+            py = int(cy + np.sin(t) * rr)
+            if 0 <= px < iw and 0 <= py < ih:
+                cv2.circle(img, (px, py), speck_r, st_color, -1)
+
+    def _render_polychromatic_rbc(self, img, cx, cy, radius_internal,
+                                  axis_ratio, angle_rad):
+        """Render a polychromatophilic (reticulocyte) RBC — gray-blue, no pallor.
+
+        Young RBCs retain residual rRNA, which is acidic and binds the basic
+        (blue) Wright-Giemsa dye. The cell appears slightly larger, lacks the
+        biconcave central pallor (incomplete HbA fill), and shows a distinctive
+        gray-blue tint (eClinpath; Wikipedia "Polychromasia"). Compared with
+        the normal salmon-pink RBC, the polychromatic variant is the most
+        visually distinctive trace of erythropoiesis on a peripheral smear.
+        """
+        # Build an elliptical disc the same way as _make_rbc_stamp, but with
+        # the body colour shifted toward blue-gray and with no pallor.
+        r = int(np.ceil(radius_internal)) + 1
+        size = 2 * r + 1
+
+        # Polychromatic body: tilt the salmon-body toward blue (boost B,
+        # damp R). Aim for visible difference ≥ 30 counts in R-B, well over
+        # the 10 % visibility heuristic for a 255-range channel.
+        body_norm = self._rbc_body
+        poly_body = np.array([
+            body_norm[0] * 0.78,             # damp R
+            body_norm[1] * 0.92,             # mild G damp
+            min(255.0, body_norm[2] * 1.30), # boost B
+        ], dtype=np.float32)
+        poly_edge = poly_body * 0.85
+
+        ys, xs = np.mgrid[-r:r + 1, -r:r + 1].astype(np.float32)
+        ca, sa = np.cos(-angle_rad), np.sin(-angle_rad)
+        xr = xs * ca - ys * sa
+        yr = xs * sa + ys * ca
+        b = max(1.0, radius_internal * axis_ratio)
+        t = np.sqrt((xr / radius_internal) ** 2 + (yr / b) ** 2)
+
+        bg = self._bg_color
+        stamp = np.broadcast_to(bg, (size, size, 3)).copy()
+        inside = t <= 1.0
+        if not np.any(inside):
+            return stamp
+
+        ti = t[inside][:, None]
+        # No pallor — uniform blue-gray fill from centre to mid-radius,
+        # then ramp to edge color (the cell is more uniformly stained than
+        # mature RBCs because no central thinning).
+        color = poly_body[None, :].repeat(ti.shape[0], axis=0).copy()
+        edge_mask = ti > 0.70
+        if np.any(edge_mask):
+            edge_blend = np.clip((ti - 0.70) / 0.30, 0.0, 1.0)
+            color = color * (1 - edge_blend * 0.25) + poly_edge[None, :] * edge_blend * 0.25
+        rim = ti > 0.85
+        if np.any(rim):
+            edge_fade = np.clip((1.0 - ti) / 0.15, 0.0, 1.0)
+            color = color * edge_fade + bg[None, :] * (1 - edge_fade)
+        stamp_inside = stamp[inside]
+        stamp_inside[:] = color
+        stamp[inside] = stamp_inside
+
+        # Also paint diffuse fine puncta (residual ribosomes) — fewer than
+        # basophilic stippling but visibly textured under the blue tint.
+        # Reticulocytes shown with new methylene blue stain are the brilliant
+        # network reference; under W-G the puncta are still faintly visible.
+        rng_local = np.random.default_rng(int(cx * 37 + cy * 41) & 0xFFFFFFFF)
+        n_dots = int(rng_local.integers(4, 9))
+        speck_r = max(1, self.internal_scale // 4)
+        speck_color = poly_body * 0.65
+        max_rr = radius_internal * 0.72
+        for _ in range(n_dots):
+            theta = rng_local.uniform(0, 2 * np.pi)
+            rr = max_rr * np.sqrt(rng_local.uniform(0, 1))
+            sx = int(r + np.cos(theta) * rr)
+            sy = int(r + np.sin(theta) * rr)
+            if 0 <= sx < size and 0 <= sy < size and inside[sy, sx]:
+                cv2.circle(stamp, (sx, sy), speck_r,
+                           tuple(float(c) for c in speck_color), -1)
+
+        # Paste onto img (centred on cx, cy).
+        sh, sw = stamp.shape[:2]
+        hr, wr = sh // 2, sw // 2
+        iw, ih = self._iw, self._ih
+        y0, y1 = cy - hr, cy - hr + sh
+        x0, x1 = cx - wr, cx - wr + sw
+        sy0, sx0 = 0, 0
+        if y0 < 0:
+            sy0 = -y0
+            y0 = 0
+        if x0 < 0:
+            sx0 = -x0
+            x0 = 0
+        if y1 > ih:
+            y1 = ih
+        if x1 > iw:
+            x1 = iw
+        region = stamp[sy0: sy0 + (y1 - y0), sx0: sx0 + (x1 - x0)]
+        if region.size > 0:
+            target = img[y0:y1, x0:x1]
+            img[y0:y1, x0:x1] = np.minimum(target, region)
+
     def _render_sickle_rbc(self, img, cx, cy, radius, angle):
         """Render a sickle (drepanocyte) shaped RBC in RGB.
 
@@ -583,7 +780,17 @@ class BloodSmearSim(SimBase):
                 self._render_target_rbc(img, cx, cy, r_scaled)
             elif morph == "spherocyte":
                 self._render_spherocyte_rbc(img, cx, cy, r_scaled)
+            elif morph == "polychromatic":
+                # Reticulocyte: gray-blue tinted RBC, no central pallor.
+                # Reuses the cell's per-cell ovality + angle for consistency.
+                self._render_polychromatic_rbc(
+                    img, cx, cy, r_scaled,
+                    axis_ratio=self._rbc_axis_ratio[i],
+                    angle_rad=self._rbc_angle[i],
+                )
             else:
+                # Normal cell stamp paste — also the substrate for
+                # howell_jolly and basophilic_stippling overlays.
                 r_key = round(r_scaled * 2) / 2
                 ratio_key = round(self._rbc_axis_ratio[i] * 20) / 20
                 ang_key = round(self._rbc_angle[i] / (np.pi / 12)) % 12
@@ -618,6 +825,12 @@ class BloodSmearSim(SimBase):
                     else:
                         # Normal: per-channel minimum (darker wins)
                         img[y0:y1, x0:x1] = np.minimum(target, region)
+
+                # Inclusion overlays (after the body has been pasted)
+                if morph == "howell_jolly":
+                    self._paint_howell_jolly(img, cx, cy, r_scaled)
+                elif morph == "basophilic_stippling":
+                    self._paint_basophilic_stippling(img, cx, cy, r_scaled)
 
         # -- WBCs --
         for i in range(self.n_wbc):
@@ -976,10 +1189,20 @@ class BloodSmearSim(SimBase):
                 cv2.circle(img, (cx, cy), max(1, int(r * 0.3)), 180, -1)
             elif morph == "spherocyte":
                 cv2.circle(img, (cx, cy), max(1, int(r)), 160, -1)
+            elif morph == "polychromatic":
+                # Reticulocyte — uniform brightness (no central pallor),
+                # slightly larger; lacks the donut signature.
+                cv2.circle(img, (cx, cy), max(1, int(r)), 200, -1)
             else:
-                # Normal: donut (biconcave disc)
+                # Normal (and HJ + stippling) cells: donut shape (biconcave
+                # disc). For HJ / stippling we additionally mark a single
+                # bright dot near centre so the membrane channel still hints
+                # at "something inside".
                 cv2.circle(img, (cx, cy), max(1, int(r)), 180, lt)
                 cv2.circle(img, (cx, cy), max(1, int(r * 0.5)), 60, -1)
+                if morph in ("howell_jolly", "basophilic_stippling"):
+                    cv2.circle(img, (cx, cy), max(1, int(r * 0.18)),
+                               220, -1)
 
         return np.clip(img, 0, 255).astype(np.uint8)
 
