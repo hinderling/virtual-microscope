@@ -1001,11 +1001,19 @@ class CalciumSim(SimBase):
         # [0, 1] so dose-response challenges can scale the stim by mask
         # values (was bool — every non-zero pixel got the same stim
         # strength, which made intensity-dose challenges unworkable).
+        # Handle both uint8 (0-255) and float (0-1 or 0-N) masks: coerce
+        # to float32, then normalise so the maximum is 1.0 (preserves
+        # relative intensity within the mask while keeping the per-pixel
+        # scale predictable downstream).
         if np.any(mask):
+            arr = mask.astype(np.float32)
+            if arr.max() > 1.5:                # likely uint8 in [0,255]
+                arr = arr / 255.0
+            arr = np.clip(arr, 0.0, 1.0)
             coarse = cv2.resize(
-                mask.astype(np.uint8), (self.SIM_SIZE, self.SIM_SIZE),
-                interpolation=cv2.INTER_NEAREST,
-            ).astype(np.float32) / 255.0
+                arr, (self.SIM_SIZE, self.SIM_SIZE),
+                interpolation=cv2.INTER_LINEAR,
+            )
             self._stim_mask = coarse
         else:
             self._stim_mask = None
