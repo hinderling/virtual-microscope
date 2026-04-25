@@ -466,12 +466,41 @@ class CelegansSim(SimBase):
             img[halo_region].astype(np.int16) + 45, 0, 255
         ).astype(np.uint8)
 
-        # --- Semi-transparent body fill ---
-        # Worm body: slightly darker than background (phase object)
-        overlay = img.copy()
-        cv2.fillPoly(overlay, [outline], (150, 145, 140))
-        alpha = 0.30  # increased from 0.15 for better visibility
-        cv2.addWeighted(overlay, alpha, img, 1 - alpha, 0, img)
+        # --- DIC directional shading on body fill ---
+        # Real DIC images of C. elegans show a strong directional embossing:
+        # one side of the body (the side facing the optical shear axis) is
+        # noticeably brighter than background, the opposite side is darker.
+        # v1/v2 used a uniform mid-grey fill which read as "phase contrast",
+        # not DIC. Here we render the body as a smooth bright→dark gradient
+        # across the worm's local lateral axis (perpendicular to the
+        # centerline). The shading direction is fixed in WORLD coords so
+        # the embossing stays consistent as the worm bends — that matches
+        # how a microscope's Wollaston prism imposes a fixed shear axis on
+        # the whole field of view.
+        body_mask = np.zeros((self.height, self.width), dtype=np.uint8)
+        cv2.fillPoly(body_mask, [outline], 255)
+        ys, xs = np.where(body_mask > 0)
+        if ys.size > 0:
+            # Project pixels onto the DIC shear axis (here ~45° NE-SW).
+            # Use small bbox for efficiency: shading lookup is per-pixel.
+            yc = ys.mean(); xc = xs.mean()
+            # Shear unit vector: (dx, dy) in world coords. NE-SW = (1, -1)/√2.
+            sh_dx, sh_dy =  0.7071, -0.7071
+            proj = (xs - xc) * sh_dx + (ys - yc) * sh_dy
+            # Normalise per-worm so ends taper gracefully (use 95th percentile)
+            denom = max(1.0, np.percentile(np.abs(proj), 95))
+            shade = np.clip(proj / denom, -1.0, 1.0)
+            # Map to ±25 counts around mean=145 (body baseline). Bright side
+            # ~170 (lighter than 200 bg → bright ridge), dark side ~120
+            # (darker than bg → DIC shadow). Body interior alpha-blend at 0.55.
+            base = 145.0
+            amp = 28.0
+            grey = (base + amp * shade).astype(np.float32)
+            alpha = 0.55
+            for c in range(3):
+                src = img[ys, xs, c].astype(np.float32)
+                blended = src * (1 - alpha) + grey * alpha
+                img[ys, xs, c] = np.clip(blended, 0, 255).astype(np.uint8)
 
         # Internal structures (pharynx, gut, gonad)
         self._draw_internal_structures_bf(img, body)
@@ -631,32 +660,100 @@ class CelegansSim(SimBase):
                            (shade, shade - 5, shade - 15),
                            -1, cv2.LINE_AA)
 
-        # ── Gonad: faint reflexed tube along one side ──
-        gonad_start = int(n * 0.35)
+        # ── Gonad: stacked oocytes in the proximal arm ──
+        # Real adult hermaphrodite gonad has fully-cellularised oocytes in
+        # diakinesis arranged as a single-file row (assembly line) in the
+        # proximal arm. They appear in DIC as ovals roughly 30-40 µm long,
+        # each with a clearly visible nucleolus. v1/v2 rendered them as a
+        # thin polyline with periodic dots — not the iconic stacked-oocyte
+        # look. Here we draw 4-6 large rectangular-ish oocytes packed end
+        # to end along the proximal arm, each with a darker nucleolus dot.
+        gonad_start = int(n * 0.40)
         gonad_end = int(n * 0.62)
-        gonad_pts = []
-        for i in range(gonad_start, gonad_end, 2):
-            pt = body[i]
-            w = self._width_profile[i] * 0.30
+        # Collect centerline + lateral axis along proximal gonad
+        gonad_centers = []
+        gonad_normals = []
+        for i in range(gonad_start, gonad_end):
             if 1 <= i < n - 1:
                 tang = body[i + 1] - body[i - 1]
                 tang_len = np.linalg.norm(tang)
                 if tang_len > 1e-6:
-                    norm = np.array([-tang[1], tang[0]]) / tang_len
-                    gpt = pt + norm * w
-                    gonad_pts.append(gpt.astype(np.int32))
-        if len(gonad_pts) > 2:
-            gp_arr = np.array(gonad_pts, dtype=np.int32)
-            cv2.polylines(img, [gp_arr], isClosed=False,
-                          color=(150, 145, 135), thickness=2,
-                          lineType=cv2.LINE_AA)
-            # Eggs/oocytes inside gonad — small bright ellipses
-            n_eggs = len(gonad_pts) // 5
-            for k in range(n_eggs):
-                ep = gonad_pts[min((k + 1) * 5, len(gonad_pts) - 1)]
-                ew = max(2, int(ww * 0.18))
-                cv2.circle(img, (int(ep[0]), int(ep[1])), ew,
-                           (170, 165, 155), -1, cv2.LINE_AA)
+                    tang = tang / tang_len
+                    norm = np.array([-tang[1], tang[0]])
+                    # Place oocyte chain offset to one lateral side
+                    side_off = self._width_profile[i] * 0.22
+                    cpt = body[i] + norm * side_off
+                    gonad_centers.append(cpt)
+                    gonad_normals.append(norm)
+        if len(gonad_centers) > 6:
+            gc = np.array(gonad_centers)
+            gn = np.array(gonad_normals)
+            n_oocytes = 5  # typical visible row in adult hermaphrodite
+            stride = len(gc) // (n_oocytes + 1)
+            for k in range(1, n_oocytes + 1):
+                idx = min(k * stride, len(gc) - 1)
+                center = gc[idx]
+                norm = gn[idx]
+                # Tangent at this oocyte
+                if idx + 1 < len(gc):
+                    tang = gc[idx + 1] - gc[idx]
+                else:
+                    tang = gc[idx] - gc[idx - 1]
+                tlen = np.linalg.norm(tang)
+                if tlen < 1e-6:
+                    continue
+                tang = tang / tlen
+                # Oocyte ellipse: long axis along body, short axis lateral
+                long_r = max(4, int(ww * 0.55))
+                short_r = max(3, int(ww * 0.32))
+                # Build rotated rectangle for ellipse
+                angle_deg = float(np.degrees(np.arctan2(tang[1], tang[0])))
+                cv2.ellipse(img,
+                            (int(center[0]), int(center[1])),
+                            (long_r, short_r),
+                            angle_deg, 0, 360,
+                            (165, 160, 150), -1, cv2.LINE_AA)
+                # Cell membrane edge (slightly darker outline)
+                cv2.ellipse(img,
+                            (int(center[0]), int(center[1])),
+                            (long_r, short_r),
+                            angle_deg, 0, 360,
+                            (115, 110, 100), 1, cv2.LINE_AA)
+                # Nucleolus: small dark spot inside the oocyte, slightly
+                # offset from oocyte centre for realism
+                nuc_off = norm * (short_r * 0.25)
+                ncx = int(center[0] + nuc_off[0])
+                ncy = int(center[1] + nuc_off[1])
+                cv2.circle(img, (ncx, ncy), max(1, int(ww * 0.06)),
+                           (90, 85, 75), -1, cv2.LINE_AA)
+
+        # ── Vulva: ventral slit at ~50% body length (hermaphrodite) ──
+        # In lateral DIC view the vulva appears as a small lens-shaped dark
+        # invagination on the ventral surface. Without this an adult
+        # C. elegans looks juvenile-like. Real images show ~5-8 µm dark slit.
+        i_vulva = int(n * 0.50)
+        if 1 <= i_vulva < n - 1:
+            tang = body[i_vulva + 1] - body[i_vulva - 1]
+            tlen = np.linalg.norm(tang)
+            if tlen > 1e-6:
+                tang = tang / tlen
+                norm = np.array([-tang[1], tang[0]])
+                # Use the side OPPOSITE to gonad as ventral
+                ventral_off = -norm * (self._width_profile[i_vulva] * 0.45)
+                vp = body[i_vulva] + ventral_off
+                vx, vy = int(vp[0]), int(vp[1])
+                # Outer dark notch (cuticle invagination)
+                angle_deg = float(np.degrees(np.arctan2(tang[1], tang[0])))
+                cv2.ellipse(img, (vx, vy),
+                            (max(3, int(ww * 0.18)), max(2, int(ww * 0.10))),
+                            angle_deg, 0, 360,
+                            (75, 70, 60), -1, cv2.LINE_AA)
+                # Inner bright lumen line (the slit itself)
+                lp1 = vp + tang * (ww * 0.16)
+                lp2 = vp - tang * (ww * 0.16)
+                cv2.line(img, (int(lp1[0]), int(lp1[1])),
+                         (int(lp2[0]), int(lp2[1])),
+                         (180, 175, 165), 1, cv2.LINE_AA)
 
     def _render_nuc_full(self) -> np.ndarray:
         """Render GFP-pharynx (nucleus channel) with proper bipartite anatomy.
@@ -743,6 +840,46 @@ class CelegansSim(SimBase):
             r = max(2, int(ww * 0.25))
             cv2.circle(img, (int(pt[0]), int(pt[1])), r,
                        (60, 60, 60), -1, cv2.LINE_AA)
+
+        # ── Intestinal autofluorescence: lipofuscin gut granules ──
+        # The single most-iconic feature of C. elegans GFP imaging: even
+        # in a strain expressing pharyngeal-only myo-2::GFP, the intestine
+        # glows from autofluorescent gut granules (anthranilic acid /
+        # kynurenine pathway). This shows as a clustered, granular,
+        # ~3-cell-wide band running along the worm's mid-body. Without
+        # it, the GFP channel reads as a synthetic "two clean bulbs on
+        # black" — utterly unlike a real C. elegans GFP image.
+        # Reference: Coburn & Gems (2013) Front Genet 4:151; Pincus et
+        # al. (2018) PMC6067662.
+        rng = self._noise_rng
+        gut_start = int(n * 0.18)
+        gut_end = int(n * 0.78)
+        # Diffuse gut glow: dim bright band along intestine
+        gut_pts = body[gut_start:gut_end].astype(np.int32)
+        if len(gut_pts) > 1:
+            gut_w = max(3, int(ww * 0.42))
+            cv2.polylines(img, [gut_pts], isClosed=False,
+                          color=(28, 28, 28), thickness=gut_w,
+                          lineType=cv2.LINE_AA)
+        # Lipofuscin granules: clustered punctate autofluorescence.
+        # Real granules are ~0.5-2 µm; brighter than the diffuse gut glow.
+        n_clusters = max(8, (gut_end - gut_start) // 5)
+        for _ in range(n_clusters):
+            base_i = int(rng.integers(gut_start, gut_end))
+            pt = body[base_i]
+            cw = self._width_profile[base_i]
+            cluster_size = int(rng.integers(3, 7))
+            for _ in range(cluster_size):
+                gx = int(pt[0] + rng.integers(-int(cw * 0.28),
+                                              int(cw * 0.28) + 1))
+                gy = int(pt[1] + rng.integers(-3, 4))
+                gr = int(rng.integers(1, 3))
+                # Lipofuscin emits broadly (yellowish in real spectra);
+                # in a single-channel GFP filter set we see them as bright
+                # speckles in the same channel as the GFP signal.
+                shade = int(rng.uniform(85, 145))
+                cv2.circle(img, (gx, gy), gr,
+                           (shade, shade, shade), -1, cv2.LINE_AA)
 
         # Apply Gaussian blur for fluorescence spread
         img = cv2.GaussianBlur(img, (5, 5), 1.5)
