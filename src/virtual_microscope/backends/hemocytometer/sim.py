@@ -40,9 +40,15 @@ GRID_ORIGIN = int(PX_PER_MM)  # 1mm from edge = start of center 1mm square
 GRID_SIZE = int(PX_PER_MM)    # 1mm = ~171 pixels
 
 # Line colors / intensities (grayscale; broadcast to BGR at render time)
-LINE_THICK = 50      # Heavy border lines (etched, dark)
-LINE_MEDIUM = 80     # Medium subdivision lines
-LINE_FINE = 110      # Fine subdivision lines
+# v4 Bright-Line tuning: real Marshall AHC Bright-Line chambers (Marshall
+# Bright-Line manual, Hausser Scientific) have FINE reflective etched lines
+# that read as a soft mid-grey on illuminated backgrounds — the heavy black
+# bars in v3 were a cartoon. We push the heavy borders lighter (50→105),
+# halve their thickness, and lighten the medium/fine grids correspondingly
+# so cells aren't drowned by the lattice.
+LINE_THICK = 105     # Heavy border lines (1mm) — soft grey, was 50 (too dark)
+LINE_MEDIUM = 145    # Medium subdivision lines (0.25mm / 0.2mm)
+LINE_FINE = 175      # Fine subdivision lines (0.05mm in centre)
 CHAMBER_BG = 215     # Bright illuminated background (Köhler-lit chamber)
 CELL_LIVE = 235      # Live cell (bright, refractile)
 CELL_DEAD_BF = 130   # Dead cell in plain BF (darker grey, no dye)
@@ -78,13 +84,20 @@ class HemocytometerSim:
 
     def __init__(
         self,
-        n_cells: int = 150,
+        n_cells: int = 700,
         viability: float = 0.85,
         cell_radius_range: tuple = (3, 7),
         dilution_factor: int = 2,
         clump_fraction: float = 0.0,
         seed: int = 42,
     ):
+        # v4 default density: was n_cells=150 (≈17 cells per 1×1 mm corner
+        # square — well below the standard countable range of 25-250
+        # cells/sq, equivalent to 1.7×10⁵ cells/mL pre-dilution). Real
+        # cultures count at the ~10⁶ cells/mL recommendation (Marshall
+        # AHC Bright-Line manual; Strober 2001 Curr Protoc Immunol Trypan
+        # Blue exclusion), giving ~80-100 cells/sq. n_cells=700 yields
+        # ~78/sq (typical), which reads as a properly loaded chamber.
         self.rng = np.random.RandomState(seed)
         self.seed = seed
         self.n_cells = n_cells
@@ -148,6 +161,22 @@ class HemocytometerSim:
         def _place_cell(x, y, radius, is_clumped=False):
             nonlocal placed
             is_live = self.rng.random() < self.viability
+            # v4: per-cell radius jitter on top of the requested radius.
+            # Real suspensions show ~20-30% size scatter from the median
+            # (cell-cycle stage, daughter vs parent, occasional doublets).
+            # We also throw in occasional outliers (small debris, large
+            # leukocytes) at low probability so the FOV doesn't read as a
+            # monodisperse bead suspension.
+            r_jitter = self.rng.normal(1.0, 0.18)  # σ=18% radius scatter
+            r_jitter = float(np.clip(r_jitter, 0.55, 1.55))
+            radius = max(2.0, radius * r_jitter)
+            # 4% of cells are large outliers (e.g. WBCs in a blood mix, or
+            # large viable cells); 4% are small (apoptotic shrinkage, debris).
+            roll = self.rng.random()
+            if roll < 0.04:
+                radius *= self.rng.uniform(1.4, 1.8)
+            elif roll < 0.08:
+                radius *= self.rng.uniform(0.45, 0.7)
             # Ellipse axes: cells in suspension are mostly round but show
             # 5-15% aspect-ratio scatter (and dead cells often more so as
             # the membrane crenates).  Scale axes around `radius`.

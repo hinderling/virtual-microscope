@@ -16,7 +16,7 @@ BACKEND_INFO = {
     ),
     "device_effects": {},
     "key_parameters": {
-        "n_cells": "Total cells in the chamber (default 150)",
+        "n_cells": "Total cells in the chamber (default 700; ~78 cells/1mm² ≈ 7.8×10⁵/mL pre-dilution)",
         "viability": "Fraction of live cells (default 0.85)",
         "dilution_factor": "Dilution factor for concentration calculation (default 2)",
     },
@@ -25,7 +25,7 @@ BACKEND_INFO = {
 from virtual_microscope.backends.hemocytometer.sim import HemocytometerSim
 
 
-def create_sim(n_cells=150, viability=0.85, cell_radius_range=(3, 7), dilution_factor=2, clump_fraction=0.0, seed=42) -> HemocytometerSim:
+def create_sim(n_cells=700, viability=0.85, cell_radius_range=(3, 7), dilution_factor=2, clump_fraction=0.0, seed=42) -> HemocytometerSim:
     """Create a hemocytometer simulation."""
     return HemocytometerSim(
         n_cells=n_cells,
@@ -37,7 +37,7 @@ def create_sim(n_cells=150, viability=0.85, cell_radius_range=(3, 7), dilution_f
     )
 
 
-def setup_hemocytometer(n_cells=150, viability=0.85, cell_radius_range=(3, 7), dilution_factor=2, clump_fraction=0.0, seed=42):
+def setup_hemocytometer(n_cells=700, viability=0.85, cell_radius_range=(3, 7), dilution_factor=2, clump_fraction=0.0, seed=42):
     """Programmatic setup — .cfg is single source of truth for devices/channels."""
     from pathlib import Path
     from virtual_microscope._init_standard import load_cfg
