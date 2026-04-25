@@ -555,7 +555,39 @@ class CelegansSim(SimBase):
             # (darker than bg → DIC shadow). Body interior alpha-blend at 0.55.
             base = 145.0
             amp = 28.0
-            grey = (base + amp * shade).astype(np.float32)
+
+            # v5: cuticle annulations — transverse circumferential ridges
+            # spaced ~1 µm apart along the body. In our pixel scale
+            # (worm 250 px ≈ 1 mm body, 4 µm/px), 1 µm = ~0.25 px which
+            # is sub-resolution; visible annulations under DIC at 40-100x
+            # are oversampled by a factor of internal_scale * mag, so we
+            # use a 4 px period to give visible transverse striations
+            # without aliasing at low mag (Cox et al. 1981; Page &
+            # Johnstone 2007 WormBook). Compute per-pixel arc length s
+            # by projecting onto the local body tangent then summing.
+            # Cheap proxy: project onto the worm's principal axis using
+            # the centerline closest-point (PCA gives a global axis but
+            # the worm bends, so use a per-segment lookup table).
+            # Build a coarse arc-length raster: for each pixel, find the
+            # nearest centerline segment index k and use cumulative
+            # arc-length up to k.
+            seg_lengths = np.linalg.norm(np.diff(body, axis=0), axis=1)
+            cum_arc = np.concatenate([[0.0], np.cumsum(seg_lengths)])
+            # Closest centerline index per pixel (vectorised over body
+            # vertices, which is small: n_segments ~ 50).
+            # dist_sq has shape (n_pix, n_seg); arg-min gives the index.
+            px_xy = np.stack([xs, ys], axis=1).astype(np.float32)
+            # Memory: 50 * len(xs) * 4 bytes. For 250x18 worm body
+            # ~4500 px * 50 = 225K floats = manageable.
+            d2 = ((px_xy[:, None, 0] - body[None, :, 0]) ** 2
+                  + (px_xy[:, None, 1] - body[None, :, 1]) ** 2)
+            nearest = np.argmin(d2, axis=1)
+            arc_per_pixel = cum_arc[nearest]
+            annul_period = 6.0
+            annul_amp = 14.0  # ~10% of base — visible at 10x, prominent at 40x+
+            annul = annul_amp * np.cos(2 * np.pi * arc_per_pixel / annul_period)
+
+            grey = (base + amp * shade + annul).astype(np.float32)
             alpha = 0.55
             for c in range(3):
                 src = img[ys, xs, c].astype(np.float32)
@@ -1033,6 +1065,12 @@ class CelegansSim(SimBase):
 
             # Walk along the band, slice into n_cells chunks, fill each
             # with its own grey value. This breaks the smooth-ribbon look.
+            # v5: also draw a darker inter-cell membrane line between
+            # adjacent muscle cells (Moerman & Williams 2006 WormBook,
+            # Body wall muscle: real myo-3::mCherry shows transverse
+            # dark lines between mononucleate cells in each quadrant).
+            cell_polys = []
+            cell_vals = []
             for c in range(n_cells):
                 seg_start = int(c * n_band / n_cells)
                 seg_end = int((c + 1) * n_band / n_cells)
@@ -1043,7 +1081,21 @@ class CelegansSim(SimBase):
                 cell_poly = np.array(cell_outer + cell_inner[::-1],
                                      dtype=np.int32)
                 val = int(cell_brightness[c])
+                cell_polys.append((cell_poly, val, seg_start, seg_end))
                 cv2.fillPoly(img, [cell_poly], (val, val, val))
+
+            # v5: draw transverse cell-cell boundary lines from outer
+            # to inner band at each junction. Real myo-3::mCherry shows
+            # these as ~1 px dark gaps between cells.
+            for c in range(1, len(cell_polys)):
+                _, _, seg_start, _ = cell_polys[c]
+                if seg_start < len(band_outer):
+                    p_o = band_outer[seg_start]
+                    p_i = band_inner[seg_start]
+                    cv2.line(img,
+                             (int(p_o[0]), int(p_o[1])),
+                             (int(p_i[0]), int(p_i[1])),
+                             (10, 10, 10), 1, cv2.LINE_AA)
 
                 # Per-cell nucleus: each muscle cell has one mononucleus
                 # visible as a brighter dot near the centre. Position is
