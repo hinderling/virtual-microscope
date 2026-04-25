@@ -249,12 +249,35 @@ class FlowCytometrySim:
         sample_fl2 = np.concatenate(all_fl2)
         sample_pop = np.concatenate(all_pop)
 
-        # ── Spillover (uncompensated PE bleed into FITC, mild FITC into PE) ──
+        # ── Spillover + Spillover Spread Error (SSE) ──
         # Real FITC/PE pairs leak ~10-15% PE signal into the FITC detector
         # if uncompensated, producing the diagonal smear visible in raw data.
-        # We add a fraction of fl2 to fl1 and vice versa.
-        sample_fl1 = sample_fl1 + 0.12 * sample_fl2
-        sample_fl2 = sample_fl2 + 0.03 * sample_fl1
+        # Beyond the linear translation, photon-counting on the spilled signal
+        # adds noise: a CD14+ monocyte at FL2=500 spilling 12% into FL1 adds
+        # 60 mean counts AND ~sqrt(60)*k extra sigma. This is the "trumpet
+        # effect" / spillover spread error — the diagnostic widening of the
+        # negative population that grows with the spilling channel's signal.
+        # Refs: Nguyen 2013 (Cytometry A) on spillover spreading; Nature Sci
+        # Rep 2021 gain-independent index of spillover spread.
+        spill_21 = 0.12  # PE -> FITC fraction
+        spill_12 = 0.03  # FITC -> PE fraction
+        sse_k_21 = 1.4   # photon-shot-noise scale for PE leak into FITC
+        sse_k_12 = 0.7   # tighter for FITC into PE
+        # Use ORIGINAL (pre-spill) FL columns so spread is uncoupled.
+        fl1_orig = sample_fl1.copy()
+        fl2_orig = sample_fl2.copy()
+        sse_noise_in_fl1 = rng.normal(
+            0.0, sse_k_21 * np.sqrt(np.maximum(fl2_orig, 1.0))
+        )
+        sse_noise_in_fl2 = rng.normal(
+            0.0, sse_k_12 * np.sqrt(np.maximum(fl1_orig, 1.0))
+        )
+        sample_fl1 = fl1_orig + spill_21 * fl2_orig + sse_noise_in_fl1
+        sample_fl2 = fl2_orig + spill_12 * fl1_orig + sse_noise_in_fl2
+        # Floor at a small positive — biexponential displays handle <0 but our
+        # downstream renderers don't, and physical PMT counts are non-negative.
+        sample_fl1 = np.maximum(sample_fl1, 1.0)
+        sample_fl2 = np.maximum(sample_fl2, 1.0)
 
         # ── FSC-H column (pulse height) ──
         # For singlets, FSC-H ~ FSC-A * k where k is the pulse-shape constant
@@ -269,6 +292,10 @@ class FlowCytometrySim:
         # Pick ~3% of non-debris singlets, pair them randomly, and create a
         # composite event: FSC-A ~ sum of pair, FSC-H ~ max of pair (laser
         # intercept doesn't double), SSC ~ sum, fluorescence ~ sum.
+        # Doublet FSC-H heterogeneity: perfectly stacked pairs have ~1.0x
+        # height, axially-separated pairs (more common) have 1.3-1.8x. Use a
+        # broad lognormal centred at 1.25x to match real flow doublet clouds
+        # rather than a tight 1.10x ± 0.05 line.
         non_debris = np.flatnonzero(sample_pop != 3)  # debris is index 3
         n_doublets = int(0.03 * len(non_debris))
         if n_doublets > 1:
@@ -276,7 +303,7 @@ class FlowCytometrySim:
             pair_b = rng.choice(non_debris, n_doublets, replace=True)
             d_fsc = sample_fsc[pair_a] + sample_fsc[pair_b]
             d_fsc_h = np.maximum(sample_fsc_h[pair_a], sample_fsc_h[pair_b]) \
-                      * rng.normal(1.10, 0.05, n_doublets)
+                      * _lognormal(rng, 1.25, 0.20, n_doublets)
             d_ssc = sample_ssc[pair_a] + sample_ssc[pair_b]
             d_fl1 = sample_fl1[pair_a] + sample_fl1[pair_b]
             d_fl2 = sample_fl2[pair_a] + sample_fl2[pair_b]
@@ -293,6 +320,34 @@ class FlowCytometrySim:
             self._n_doublets = n_doublets
         else:
             self._n_doublets = 0
+
+        # ── Electronic noise floor ──
+        # Real flow data has a low-FSC/low-SSC noise cloud just above the
+        # acquisition threshold: stray light, fluidic micro-particles, dark
+        # current. These trigger as events but cluster near the origin with
+        # near-zero fluorescence and a roughly uniform spread. Add ~2% of the
+        # sample as noise events tagged with the debris population index.
+        # Refs: Bio-Rad Accuri threshold guide; Giesecke 2017 instrument
+        # noise floor characterization.
+        n_noise = int(0.02 * len(sample_fsc))
+        if n_noise > 0:
+            noise_fsc = rng.uniform(2, 35, n_noise)
+            noise_fsc_h = noise_fsc * rng.normal(1.0, 0.15, n_noise)
+            noise_fsc_h = np.clip(noise_fsc_h, 1.0, None)
+            noise_ssc = rng.uniform(2, 30, n_noise)
+            # Per-channel detector dark current — small lognormal floor
+            noise_fl1 = _lognormal(rng, 8, 4, n_noise)
+            noise_fl2 = _lognormal(rng, 8, 4, n_noise)
+            noise_pop = np.full(n_noise, 3, dtype=int)  # debris index
+            sample_fsc = np.concatenate([sample_fsc, noise_fsc])
+            sample_fsc_h = np.concatenate([sample_fsc_h, noise_fsc_h])
+            sample_ssc = np.concatenate([sample_ssc, noise_ssc])
+            sample_fl1 = np.concatenate([sample_fl1, noise_fl1])
+            sample_fl2 = np.concatenate([sample_fl2, noise_fl2])
+            sample_pop = np.concatenate([sample_pop, noise_pop])
+            self._n_noise_events = n_noise
+        else:
+            self._n_noise_events = 0
 
         self._sample_fsc = sample_fsc
         self._sample_fsc_h = sample_fsc_h
@@ -604,6 +659,7 @@ class FlowCytometrySim:
         return {
             "n_total": len(self._sample_fsc),
             "n_doublets": int(getattr(self, "_n_doublets", 0)),
+            "n_noise_events": int(getattr(self, "_n_noise_events", 0)),
             "populations": pop_counts,
             "population_fractions": pop_fracs,
             "t_cell_fraction": round(t_cell_frac, 3),
