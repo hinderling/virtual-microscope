@@ -294,7 +294,7 @@ Simulates mitochondrial networks with tubules undergoing fission and fusion. Fea
 
 **Experiment guide:** Observe mitochondrial networks stained with MitoTracker. Tubules undergo stochastic fission and fusion, dynamically remodelling the network. Increase fragmentation to simulate stress or drug treatment (e.g. CCCP). Track network topology changes over time for morphometric analysis.
 
-**Parameters:** `n_tubules` (Initial number of mitochondrial tubules (default 40)) · `fragmentation` (Baseline fragmentation level 0–1 (default 0.0)) · `fission_rate` (Fission event probability per step (default 0.03)) · `fusion_rate` (Fusion event probability per step (default 0.03))
+**Parameters:** `n_tubules` (Initial number of mitochondrial tubules (default 80)) · `fragmentation` (Baseline fragmentation level 0–1 (default 0.0)) · `fission_rate` (Fission event probability per step (default 0.03)) · `fusion_rate` (Fusion event probability per step (default 0.03))
 
 ## neuron
 
