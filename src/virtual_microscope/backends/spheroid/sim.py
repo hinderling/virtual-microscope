@@ -280,6 +280,14 @@ class SpheroidSim(SimBase):
         Creates the characteristic "bowl" pattern in confocal fluorescence:
         bright signal at the outer edge of the equatorial slice, dimmer
         toward center where out-of-focus planes contribute diffuse glow.
+
+        v4: tightened to the spheroid silhouette. v3 blurred the haze with
+        sigma 24 (= sf(6)) which spread bright fog ~1.5R beyond the actual
+        spheroid edge, polluting any Z-stack where the user navigates above
+        or below the spheroid. The haze must always have hard support inside
+        the spheroid silhouette projection so off-equator panels go
+        cleanly dark outside the cell mass instead of showing a low-level
+        smudge across the whole FOV.
         """
         ih, iw = self._ih, self._iw
         haze = np.zeros((ih, iw), dtype=np.float32)
@@ -290,6 +298,13 @@ class SpheroidSim(SimBase):
         cy_int = self._sf(self._cy)
         yy, xx = np.ogrid[:ih, :iw]
         dist = np.sqrt((xx - cx_int)**2 + (yy - cy_int)**2)
+
+        # Hard silhouette mask = projection of the whole sphere onto the
+        # focal-plane (the spheroid's apparent disc, not just the slice).
+        # We will mask the final haze with this so it doesn't bleed past
+        # the spheroid outline regardless of the GaussianBlur sigma.
+        silhouette_r_int = self._sf(R)
+        silhouette_mask = dist <= silhouette_r_int
 
         n_slices = 8
         for dz_frac in np.linspace(-1.0, 1.0, n_slices):
@@ -314,9 +329,35 @@ class SpheroidSim(SimBase):
             base = 5.0 if channel == "calcein" else 4.0
             haze += np.where(inside, base * atten, 0.0)
 
-        blur_sigma = max(3.0, self._sf(6.0))
+        blur_sigma = max(3.0, self._sf(3.0))  # was sf(6) — overspilled
         haze = cv2.GaussianBlur(haze, (0, 0), sigmaX=blur_sigma)
+        # Hard-clip to spheroid silhouette so haze can't bleed into
+        # regions of the field that, in a real widefield image, would be
+        # clean medium background.
+        haze = np.where(silhouette_mask, haze, 0.0)
         return haze
+
+    # ── Defocus override ──
+    # See organoid backend's `_patched_apply_defocus` for the same lesson:
+    # SimBase._apply_defocus blurs by `|focal_plane - tissue_z|`, but for
+    # spheroid every channel renders an analytical 3D *cross-section* at
+    # the user-selected `focal_plane` (Z-stack). Cells/glow drawn for that
+    # focal_plane are physically AT that Z and should be sharp. The base
+    # blur destroys off-equator Z-stack signal: at z=±60 the renderer
+    # computes a smaller chord (correct), then the base class smears it
+    # with sigma~28 px → fuzzy cloud, max channel value drops 153→47.
+    # We blur only against tissue_z drift (mechanical defocus), never
+    # against intentional Z-stepping.
+    def _apply_defocus(self, img: np.ndarray) -> np.ndarray:
+        drift = abs(getattr(self, "tissue_z", 0.0))
+        half_dof = self._dof / 2.0
+        if drift <= half_dof:
+            return img
+        sigma = min((drift - half_dof) * self._blur_scale_table.get(
+            self.current_objectiv, 0.5), 30.0)
+        if sigma < 0.3:
+            return img
+        return cv2.GaussianBlur(img, (0, 0), sigma)
 
     # ── Rendering ──
 
