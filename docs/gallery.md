@@ -440,7 +440,7 @@ Simulates stress granule formation and dissolution with G3BP1-GFP foci. Supports
 
 **Devices:** SLM — Triggers localised stress response in illuminated cells, inducing granule formation | Temperature — Heat shock (≥43°C) induces rapid stress granule assembly | Perfusion — Delivers chemical stressors (arsenite, thapsigargin) that trigger granule formation
 
-**Parameters:** `n_cells` (Number of cells (default 30)) · `formation_rate` (Stress granule formation rate (default 0.25)) · `dissolution_rate` (Stress granule dissolution rate (default 0.12))
+**Parameters:** `n_cells` (Number of cells (default 30)) · `formation_rate` (Stress granule formation rate (default 0.35)) · `dissolution_rate` (Stress granule dissolution rate (default 0.08)) · `max_foci_per_cell` (Saturation cap (default 25; literature 5-30 SG/cell))
 
 ## viability
 
