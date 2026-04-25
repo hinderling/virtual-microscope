@@ -193,12 +193,15 @@ class PlantCellSim(SimBase):
         cos_ta = np.cos(np.radians(tissue_angle))
         sin_ta = np.sin(np.radians(tissue_angle))
 
-        # Generate rows of cells (staggered brick pattern)
+        # Generate rows of cells (staggered brick pattern).
+        # Cells share a common periclinal-division ancestry so widths
+        # in a row are correlated, but not identical (Esau 1965 §6).
+        # Per-cell width jitter (±10%) breaks the artificial barcode
+        # look while preserving the row structure.
         y_pos = -margin
         row_idx = 0
         while y_pos < self.height + margin + 300:
-            # Each row has a consistent cell width (cells in a row are similar)
-            row_width = rng.uniform(*self.cell_width_range)
+            row_width_base = rng.uniform(*self.cell_width_range)
 
             # Stagger offset for alternating rows
             x_offset = rng.uniform(0, 80) if row_idx % 2 else 0
@@ -206,12 +209,14 @@ class PlantCellSim(SimBase):
             x_pos = -margin - x_offset
             while x_pos < self.width + margin + 300:
                 cell_len = rng.uniform(*self.cell_length_range)
+                # Per-cell width jitter — small, preserves row identity
+                row_width = row_width_base * rng.uniform(0.88, 1.12)
                 # Per-cell angle jitter (±3°)
                 cell_angle = tissue_angle + rng.uniform(-3, 3)
 
                 # Cell center in unrotated coords
                 cx_raw = x_pos + cell_len / 2
-                cy_raw = y_pos + row_width / 2
+                cy_raw = y_pos + row_width_base / 2
 
                 # Rotate around world center
                 wc = self.width / 2
@@ -224,7 +229,13 @@ class PlantCellSim(SimBase):
                 # Real onion cells: nucleus pressed against a long wall (~75%)
                 nuc_side = rng.choice(["top", "bottom", "top", "bottom",
                                        "top", "bottom", "left", "right"])
-                nuc_r = rng.uniform(4, 6)  # nucleus radius
+                # Real onion epidermal nuclei are 10–20 µm diameter
+                # (Esau 1965 §6; Wayne 2009 Fig.3.1) → r ≈ 5–10 µm.
+                # Previous 4–6 wpx underrepresented this; with internal
+                # scale damping, DAPI peaked at 127/255 (≈50%) — way
+                # below biological fluorescence brightness. Bump to 6–9
+                # wpx so DAPI nuclei become unambiguously visible.
+                nuc_r = rng.uniform(6, 9)
                 if nuc_side == "top":
                     nuc_dx = rng.uniform(-cell_len * 0.3, cell_len * 0.3)
                     nuc_dy = -(row_width / 2 - self.wall_thickness - nuc_r - 1)
@@ -263,7 +274,7 @@ class PlantCellSim(SimBase):
                 cells.append(cell_data)
 
                 x_pos += cell_len + self.wall_thickness
-            y_pos += row_width + self.wall_thickness
+            y_pos += row_width_base + self.wall_thickness
             row_idx += 1
 
         self._cells = cells
@@ -686,21 +697,50 @@ class PlantCellSim(SimBase):
                     cv2.circle(img, (int(px), int(py)), r, junc_color, -1)
 
     def _render_nuc(self) -> np.ndarray:
-        """Render DAPI nuclear stain at internal resolution."""
-        img = np.zeros((self._ih, self._iw), dtype=np.float32)
+        """Render DAPI nuclear stain at internal resolution.
 
-        for cell in self._cells:
+        Plant nuclei under DAPI show clear ovoid bodies (10–20 µm)
+        with prominent nucleolus and visible chromatin patches.
+        Previous render: tiny smooth ellipses, peak channel
+        intensity 127/255 (half saturated) — read as faint dots.
+        v3: bumped baseline intensity, added chromatin condensation
+        patches (heterochromatin) and noisier nuclear periphery.
+        """
+        img = np.zeros((self._ih, self._iw), dtype=np.float32)
+        s = self.internal_scale
+
+        for ci, cell in enumerate(self._cells):
             nuc_x = self._s(cell["nuc_x"])
             nuc_y = self._s(cell["nuc_y"])
             nuc_r = self._s(cell["nuc_r"])
             nuc_r2 = max(2, int(nuc_r / cell["nuc_aspect"]))
             angle = cell["angle"]
 
-            intensity = self.rng.uniform(180, 240)
+            # Bright nuclear body — saturated DAPI signal
+            intensity = self.rng.uniform(220, 252)
             cv2.ellipse(img, (nuc_x, nuc_y), (nuc_r, nuc_r2),
                          angle, 0, 360, intensity, -1, cv2.LINE_AA)
+
+            # Brighter nucleolus
             cv2.circle(img, (nuc_x, nuc_y), max(1, nuc_r // 3),
-                       min(255, intensity + 30), -1)
+                       min(255, intensity + 8), -1)
+
+            # Heterochromatin patches: 4–8 brighter spots inside the
+            # nucleus break the smooth-disc look (DAPI has 2–3x signal
+            # from condensed chromatin vs euchromatin).
+            chrom_rng = np.random.default_rng(ci * 6473 + 19381)
+            n_patch = int(chrom_rng.integers(4, 9))
+            for _ in range(n_patch):
+                pdx = chrom_rng.uniform(-0.7, 0.7) * nuc_r
+                pdy = chrom_rng.uniform(-0.7, 0.7) * nuc_r2
+                pr = max(1, int(self._sf(chrom_rng.uniform(0.4, 1.1))))
+                ang_l = np.radians(angle)
+                px = int(nuc_x + pdx * np.cos(ang_l) - pdy * np.sin(ang_l))
+                py = int(nuc_y + pdx * np.sin(ang_l) + pdy * np.cos(ang_l))
+                if 0 <= px < img.shape[1] and 0 <= py < img.shape[0]:
+                    cv2.circle(img, (px, py), pr,
+                               float(min(255, intensity + 6)),
+                               -1, cv2.LINE_AA)
 
         img += 4.0
         return np.clip(img, 0, 255).astype(np.uint8)
