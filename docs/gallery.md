@@ -204,7 +204,7 @@ Simulates a hemocytometer counting chamber with trypan-blue viability staining. 
 
 **Experiment guide:** A hemocytometer counting chamber loaded with a cell suspension and trypan-blue viability dye. Live cells exclude the dye and appear bright; dead cells stain blue. Count cells in the grid squares to estimate concentration. Useful for training cell-counting and viability-estimation algorithms.
 
-**Parameters:** `n_cells` (Total cells in the chamber (default 150)) · `viability` (Fraction of live cells (default 0.85)) · `dilution_factor` (Dilution factor for concentration calculation (default 2))
+**Parameters:** `n_cells` (Total cells in the chamber (default 700; ~78 cells/1mm² ≈ 7.8×10⁵/mL pre-dilution)) · `viability` (Fraction of live cells (default 0.85)) · `dilution_factor` (Dilution factor for concentration calculation (default 2))
 
 ## histology
 
