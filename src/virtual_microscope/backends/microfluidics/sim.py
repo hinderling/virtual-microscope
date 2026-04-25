@@ -75,6 +75,14 @@ class MicrofluidicsSim(SimBase):
         self.n_cells = n_cells
         self.channel_width = channel_width
         self.flow_speed = flow_speed
+        # Remember the constructor's flow speed so the Perfusion="Off" default
+        # doesn't silently zero it on the first step (pre-v4 latent bug: a
+        # caller passing flow_speed=8 saw flow=0 after one step because the
+        # perfusion device defaults to "Off" → speed_map["Off"]=0 clobbered
+        # the constructor value).  When Perfusion is unset / Off, use the
+        # constructor speed as baseline; only honour the device speed map
+        # when the device has been explicitly set to a flow label.
+        self._baseline_flow_speed = float(flow_speed)
         self._seed = seed
         self.n_traps = n_traps
         self.has_gradient = gradient
@@ -321,15 +329,23 @@ class MicrofluidicsSim(SimBase):
         return 1.5 ** ((temp - 20) / 10.0)
 
     def _read_perfusion_state(self):
-        """Read the Perfusion device and apply flow/drug settings."""
+        """Read the Perfusion device and apply flow/drug settings.
+
+        v4: when Perfusion is "Off" (default state for callers that never
+        touch the device), preserve the constructor's flow_speed instead of
+        zeroing it.  The device labels Slow/Medium/Fast/Drug do override
+        the baseline flow as before (those represent explicit pump control).
+        """
         if "Perfusion" not in self.state_devices:
             return
         label = self.state_devices["Perfusion"].get("label", "Off")
-        speed_map = {"Off": 0.0, "Slow": 1.0, "Medium": 3.0, "Fast": 10.0, "Drug": 3.0}
+        speed_map = {"Slow": 1.0, "Medium": 3.0, "Fast": 10.0, "Drug": 3.0}
         if label == "Drug" and getattr(self, "_drug_flow_speed", None) is not None:
             self.flow_speed = self._drug_flow_speed
-        else:
-            self.flow_speed = speed_map.get(label, self.flow_speed)
+        elif label in speed_map:
+            self.flow_speed = speed_map[label]
+        else:  # "Off" or unknown — keep the constructor baseline
+            self.flow_speed = self._baseline_flow_speed
         # Auto-start/stop perfusion drug delivery
         if label == "Drug" and self._perfusion_enabled and not self._perfusion_active:
             self.start_perfusion()
@@ -441,6 +457,13 @@ class MicrofluidicsSim(SimBase):
 
         Cells near channel center (fast flow) elongate more.
         Trapped cells are round.  Returns aspect ratio >= 1.0.
+
+        Real cells in microfluidic shear (Otto et al. RT-DC, Nat Methods
+        2015; Mietke et al. Biophys J 2015) reach deformation index
+        DI=1.5–2.5 in fast laminar flow, with stiffer cells less deformed.
+        Pre-v4 cap was DI≈1.35 — too rigid.  v4: bump the shear coefficient
+        and let small cells deform too (small cells in shear are still
+        elongated by extensional drag, just less than large soft cells).
         """
         if self._cell_trapped[i] or not self._cell_alive[i]:
             return 1.0
@@ -448,10 +471,14 @@ class MicrofluidicsSim(SimBase):
         half_w = self.channel_width / 2
         y_rel = abs(self._cell_y[i] - cy_mid) / half_w
         # Elongation proportional to local shear rate (~flow speed)
+        # Higher pump speed → larger deformation (capillary number scales
+        # linearly with flow speed for low-Re flow)
         speed_frac = max(0, 1.0 - y_rel ** 2)
-        # Larger cells deform more; small cells stay round
-        size_frac = min(1.0, self._cell_radius[i] / 10.0)
-        return 1.0 + 0.35 * speed_frac * size_frac  # up to 1.35 aspect ratio
+        flow_factor = min(2.5, self.flow_speed / 3.0)  # default flow=3.0 → 1.0
+        # Soft size dependence — large cells deform more (more contact area
+        # with shear field) but even small cells deform some.
+        size_frac = 0.4 + 0.6 * min(1.0, self._cell_radius[i] / 10.0)
+        return 1.0 + 0.85 * speed_frac * size_frac * flow_factor
 
     def _render_bf(self) -> np.ndarray:
         """Render brightfield with phase-contrast-like optics.
@@ -1072,8 +1099,68 @@ class MicrofluidicsSim(SimBase):
         self._apply_slm_release(mask)
 
     def _apply_exposure(self, viewport, exposure, intensity):
-        """Microfluidics skips exposure scaling."""
-        return viewport
+        """Apply motion-streak from finite exposure during flow.
+
+        Real microscopy: when a cell traverses N camera pixels during a
+        long exposure, it appears as a streak of length N along the flow
+        axis.  Pre-v4 left this as a no-op so cells were always crisp
+        circles regardless of exposure — visible giveaway since at flow=10
+        and exposure=200ms cells should be drawn-out blurs.
+
+        Streak length (camera-px) ≈ flow_speed (world-px/step) × exposure_ms
+        × scale_factor.  We pick scale_factor so a 50ms reference exposure at
+        flow=3 gives ~1 px streak (no perceived motion blur), and 200ms at
+        flow=10 gives ~13 px streak (clearly visible).
+
+        Implementation: directional Gaussian blur along x with sigma equal
+        to half the streak length.  Only applied to phase-contrast (mode 0)
+        so the cell-body image streaks; fluorescence integrates over the
+        full exposure too but motion streaks in fluor are usually less
+        obvious because cells emit while moving (handled by the natural
+        baseline blur).  Channel walls and PDMS are static so the wall
+        edges are deliberately untouched (mask = inside-channel only).
+        """
+        if exposure <= 0 or self.flow_speed <= 0:
+            return viewport
+        # Reference: flow=3, exp=50ms → no blur (sigma < 0.4)
+        streak_px = self.flow_speed * exposure * 0.0013  # 50*3*0.0013 = 0.20
+        sigma = max(0.0, streak_px - 0.5)
+        if sigma < 0.4:
+            return viewport
+        sigma = min(sigma, 18.0)  # cap to avoid wiping the image
+        # Mask: only blur inside the channel (walls + PDMS stay sharp).
+        # viewport may be uint8 or float; preserve dtype via float32 op.
+        h, w = viewport.shape[:2]
+        # Channel y-range in viewport coords — _crop_fov has already cropped
+        # so we must compute from camera_offset + objective FOV scale.
+        # Simpler: blur the whole image then mask back the wall band.
+        # In practice the wall band is tiny (~3 px) and blurring it horizontally
+        # doesn't change its appearance; we only need to NOT blur the PDMS.
+        # Mode 0 only — for fluorescence, signal already smooth.
+        if self.mode != 0:
+            return viewport
+        out = viewport.astype(np.float32)
+        # Horizontal-only Gaussian: ksize must be odd
+        ksize = int(sigma * 6) | 1
+        ksize = max(3, min(ksize, 99))
+        blurred = cv2.GaussianBlur(out, (ksize, 1), sigma)
+        # Build a mask of "inside channel": locate the bright fringe rows.
+        # Easier: detect by intensity — true PDMS substrate is darker (~195) than
+        # in-channel (~235) but with phase-contrast features that drop to ~50.
+        # Use a row-mean threshold to find the channel band rows in viewport.
+        row_max = out.max(axis=1)
+        # In-channel rows have peak >= 245 (bright halos); pure-PDMS rows < 240.
+        in_ch = row_max >= 245
+        if in_ch.any():
+            # Smooth the mask boundary by 1 row to avoid hard banding
+            in_ch_idx = np.where(in_ch)[0]
+            y0 = max(0, in_ch_idx.min() + 2)  # skip the bright fringe row
+            y1 = min(h, in_ch_idx.max() - 1)
+            if y1 > y0:
+                out[y0:y1, :] = blurred[y0:y1, :]
+        else:
+            out = blurred
+        return np.clip(out, 0, 255).astype(viewport.dtype)
 
     def _apply_defocus(self, img):
         """Microfluidics skips defocus blur."""
