@@ -32,7 +32,7 @@ class MitoSim(SimBase):
         world_size: int = 512,
         viewport_width: int = 512,
         viewport_height: int = 512,
-        n_tubules: int = 40,
+        n_tubules: int = 80,
         fragmentation: float = 0.0,
         fission_rate: float = 0.03,
         fusion_rate: float = 0.03,
@@ -285,8 +285,13 @@ class MitoSim(SimBase):
 
             points.append((x, y))
 
-        # Tubule properties
-        width = self.rng.uniform(2.5, 6.0)  # 0.25-0.6 µm
+        # Tubule properties.
+        # v6: widen distribution to 2.0-9.0 px (0.2-0.9 µm) — real mito
+        # tubules are heterogeneous (Westrate et al. 2014; Friedman &
+        # Nunnari 2014). Lognormal-ish so most are 3-5 px with occasional
+        # thicker swollen mitos at 8-9 px.
+        width = float(np.clip(self.rng.lognormal(mean=1.30, sigma=0.30),
+                              2.0, 9.0))
         # Heterogeneous membrane potential: ~15% dim/depolarized
         if self.rng.random() < 0.15:
             brightness = self.rng.uniform(50, 100)  # dim (low Δψ)
@@ -771,9 +776,14 @@ class MitoSim(SimBase):
         Includes:
          - Perinuclear brightness gradient (mito density higher near nucleus)
          - Cytoplasmic background with granular texture (unbound dye + organelles)
-         - Along-tubule intensity variation (cristae density gradients)
+         - Mild along-tubule intensity wobble (cristae density gradients —
+           sub-resolution at confocal/widefield, so no overt bead pattern)
          - Punctate morphology for short fragments (post-fission swelling)
          - Higher OOF haze for widefield simulation
+
+        v6: render brighter so post-pipeline (exposure*0.01*50 = 0.5x scale)
+        peaks reach ~220 cnt instead of capping at 127, matching real
+        widefield MitoTracker images where bright puncta saturate.
         """
         s = self.internal_scale
         iw, ih = self._iw, self._ih
@@ -795,13 +805,12 @@ class MitoSim(SimBase):
         )
         cyto = (dist_cell < cr) & (dist_nuc > nr)
         # Perinuclear gradient: brighter background closer to nucleus.
-        # Use a steeper falloff (square the perinuclear fraction) so the
-        # brightest dye background hugs the nuclear envelope rather than
-        # spreading uniformly across cytoplasm. Also bump the peak level
-        # so the perinuclear ring is visible at viewport scale.
+        # v6: bumped baseline 6→14 and amplitude 28→48 to lift the
+        # pre-pipeline floor; after the 0.5× exposure scale the perinuclear
+        # ring lands at ~30 cnt instead of ~17, visible against tubules.
         peri_norm = np.clip(1.0 - (dist_nuc - nr) / (cr - nr), 0, 1)
         peri_frac = peri_norm ** 1.8  # steeper toward envelope
-        bg_level = 6 + 28 * peri_frac * psi_scale
+        bg_level = 14 + 48 * peri_frac * psi_scale
         img[cyto] = bg_level[cyto]
 
         # Granular cytoplasmic texture (ER, vesicles, out-of-plane organelles)
@@ -871,8 +880,11 @@ class MitoSim(SimBase):
                     ang_deg = math.degrees(ang_rad) + prng.uniform(-15, 15)
                 else:
                     ang_deg = prng.uniform(0, 180)
+                # v6: bump punctum brightness 2.5x to compensate for
+                # the 0.5x exposure-pipeline scale; real CCCP-fragmented
+                # MitoTracker puncta saturate to camera max.
                 punctum_bright = min(255, int(
-                    brightness * peri_boost * prng.uniform(1.3, 1.7)
+                    brightness * peri_boost * prng.uniform(2.4, 3.2)
                 ))
                 cv2.ellipse(img, (px, py), (axis_a, axis_b),
                             float(ang_deg), 0, 360,
@@ -889,62 +901,76 @@ class MitoSim(SimBase):
                             -1, cv2.LINE_AA)
             else:
                 # Along-tubule intensity variation (cristae density)
+                # v6: tighter wobble (~12% amplitude) and slightly
+                # right-skewed bias (mean > 1) so segment cores stay
+                # bright; previous 0.6-1.3 walk dimmed too much of the
+                # tubule for fluorescent appearance.
                 n_seg = len(pts) - 1
-                # Random walk brightness modulation (smooth, ~20% amplitude)
                 seg_mods = np.ones(n_seg)
                 if n_seg > 1:
-                    walk = np.cumsum(self._noise_rng.normal(0, 0.08, n_seg))
+                    walk = np.cumsum(self._noise_rng.normal(0, 0.05, n_seg))
                     walk -= walk.mean()
-                    seg_mods = np.clip(1.0 + walk, 0.6, 1.3)
+                    seg_mods = np.clip(1.05 + walk, 0.85, 1.25)
 
+                # v6: brightness floor lifted from 0.85x to 0.95x and
+                # multiplied by 2.2 to compensate for the 0.5x pipeline
+                # exposure scale (default exposure=50ms gives scale 0.5
+                # in _apply_exposure). Real widefield MitoTracker
+                # tubules saturate peak puncta to camera max even at
+                # short exposure.
+                bright_boost = 2.2
                 for i in range(n_seg):
                     seg_bright = int(
-                        brightness * peri_boost * seg_mods[i]
-                        * self._noise_rng.uniform(0.85, 1.0)
+                        brightness * peri_boost * seg_mods[i] * bright_boost
+                        * self._noise_rng.uniform(0.95, 1.05)
                     )
                     seg_bright = min(255, seg_bright)
                     cv2.line(img, pts[i], pts[i + 1], float(seg_bright),
                              thickness, lineType=cv2.LINE_AA)
 
-                # Cristae-like punctate overlay: real STED imagery shows
-                # periodic ~100 nm bright dots along each tubule (cristae
-                # density modulation). At our world scale 1 px = 0.1 µm,
-                # so cristae-spacing ≈ 1 world px. We sample bright spots
-                # every ~3 world-px along the polyline at internal scale.
-                # Without this, tubules look like uniform painted lines.
-                if total_len > self._s(10) and thickness >= self._s(2):
-                    # rng seeded per-tubule for deterministic cristae
-                    # use id of points list (fresh per tubule) for variety
-                    # avoid hash(small_int) — use default_rng on point sum
-                    seed_val = int((pts[0][0] * 7919 + pts[0][1] * 7907) % (2**31))
+                # v6: Cristae beading REMOVED.
+                # Real cristae are ~100 nm features; confocal/widefield
+                # resolution is ~300 nm (Friedman & Nunnari 2014; PMC10746544
+                # "long-term super-res inner mito imaging"; PMC8569953
+                # phototoxicity beading). Standard MitoTracker imaging shows
+                # SMOOTH continuous tubules, not bead patterns. Earlier v5
+                # bead overlay produced a non-physical regular-spacing
+                # pattern detectable as a Fourier lattice peak (~16-20 cam-px
+                # period at 100x). Instead, add a SUBTLE off-tubule random
+                # punctum cluster every few tubules (real low-Δψ swelling
+                # spots, occasional autofluor blobs) — anisotropic jitter
+                # perpendicular >> along to break any line-pattern.
+                if total_len > self._s(20) and thickness >= self._s(2):
+                    seed_val = int((pts[0][0] * 7919 + pts[0][1] * 7907)
+                                   % (2**31))
                     crng = np.random.default_rng(seed_val)
-                    spacing_int = max(self._s(2.5), 4)
-                    n_dots = max(1, int(total_len / spacing_int))
-                    # Sample positions uniformly along the polyline
-                    seg_lens = [
-                        math.sqrt((pts[i+1][0]-pts[i][0])**2
-                                  + (pts[i+1][1]-pts[i][1])**2)
-                        for i in range(n_seg)
-                    ]
-                    cum = np.cumsum(seg_lens)
-                    if cum[-1] > 0:
-                        ts = crng.uniform(0, cum[-1], n_dots)
-                        for tl in ts:
-                            si = int(np.searchsorted(cum, tl))
-                            si = min(si, n_seg - 1)
-                            seg_start_l = cum[si - 1] if si > 0 else 0.0
-                            f = (tl - seg_start_l) / max(seg_lens[si], 1e-3)
-                            x = pts[si][0] + f * (pts[si+1][0] - pts[si][0])
-                            y = pts[si][1] + f * (pts[si+1][1] - pts[si][1])
-                            dot_r = max(1, thickness // 2)
-                            dot_b = float(min(
-                                255,
-                                brightness * peri_boost
-                                * seg_mods[si]
-                                * crng.uniform(1.05, 1.35)
-                            ))
-                            cv2.circle(img, (int(x), int(y)), dot_r,
-                                       dot_b, -1, cv2.LINE_AA)
+                    # Only ~1 in 4 tubules gets an off-axis swelling spot
+                    if crng.random() < 0.25:
+                        # Pick a midpoint, jitter perpendicular >> along
+                        si = crng.integers(1, n_seg)
+                        f = crng.uniform(0.2, 0.8)
+                        bx = pts[si - 1][0] + f * (pts[si][0] - pts[si - 1][0])
+                        by = pts[si - 1][1] + f * (pts[si][1] - pts[si - 1][1])
+                        dx = pts[si][0] - pts[si - 1][0]
+                        dy = pts[si][1] - pts[si - 1][1]
+                        seg_l = math.sqrt(dx * dx + dy * dy) + 1e-3
+                        # perpendicular unit, then jitter perp 3-6 internal px,
+                        # along ≤1 internal px (anisotropic — prevents any
+                        # along-axis bead lattice from re-appearing)
+                        perp_x, perp_y = -dy / seg_l, dx / seg_l
+                        along_x, along_y = dx / seg_l, dy / seg_l
+                        j_perp = crng.normal(0, self._sf(2.0))
+                        j_along = crng.normal(0, self._sf(0.5))
+                        sx2 = bx + perp_x * j_perp + along_x * j_along
+                        sy2 = by + perp_y * j_perp + along_y * j_along
+                        # heterogeneous spot size
+                        spot_r = max(1, int(thickness * crng.uniform(0.6, 1.1)))
+                        spot_b = float(min(
+                            255,
+                            brightness * peri_boost * crng.uniform(1.1, 1.4)
+                        ))
+                        cv2.circle(img, (int(sx2), int(sy2)), spot_r,
+                                   spot_b, -1, cv2.LINE_AA)
 
         # Network junctions: real mitochondrial networks are reticular,
         # with tubules connected at branchpoints. Render a thin connector
