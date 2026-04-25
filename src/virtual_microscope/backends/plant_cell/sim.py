@@ -277,25 +277,31 @@ class PlantCellSim(SimBase):
 
     def _render_bf(self) -> np.ndarray:
         """Render brightfield image at internal resolution."""
-        # Compressed palette — subtle contrast like real tissue
+        # Compressed palette — subtle contrast like real tissue.
+        # Real iodine-on-onion (e.g. Esau 1965 Pl.II, Wayne 2009 Fig.3.1)
+        # shows the vacuole interior as a near-clear pale-yellow wash,
+        # cell walls as thin tan lines, and the nucleus as a deep amber
+        # spot — not the dark brown we previously rendered.  Brighten
+        # vacuoles substantially so vacuole pixels actually show up
+        # when the BGR LUT is applied (tint_R=0.95 keeps highlights).
         if self.staining == "iodine":
-            wall_color = 140
-            vacuole_color = 195
-            cyto_color = 175
-            nuc_color = 130
-            tissue_bg = 155
+            wall_color = 165
+            vacuole_color = 225  # bright clear vacuole
+            cyto_color = 200
+            nuc_color = 110      # dark amber under iodine LUT
+            tissue_bg = 200
         elif self.staining == "toluidine":
-            wall_color = 135
-            vacuole_color = 195
-            cyto_color = 180
-            nuc_color = 110
-            tissue_bg = 155
+            wall_color = 145
+            vacuole_color = 215
+            cyto_color = 195
+            nuc_color = 105
+            tissue_bg = 195
         else:  # unstained — nearly transparent, very low contrast
             wall_color = 195
-            vacuole_color = 215
-            cyto_color = 210
+            vacuole_color = 225
+            cyto_color = 215
             nuc_color = 205
-            tissue_bg = 210
+            tissue_bg = 218
 
         self._tissue_bg = tissue_bg
 
@@ -492,7 +498,12 @@ class PlantCellSim(SimBase):
                     cv2.line(img, p0, p1, cyto_color, max(1, s // 2),
                              cv2.LINE_AA)
 
-        # Nucleus (lens-shaped ellipse at peripheral position)
+        # Nucleus (lens-shaped ellipse at peripheral position).
+        # Add a starch-granule cluster (leucoplasts) around the nucleus —
+        # a defining feature of iodine-stained onion epidermis: dark
+        # amber dots concentrated near the nuclear envelope (Esau 1965
+        # Pl.II; Wayne 2009 Fig.3.1).  Then chromatin texture on the
+        # nucleus body so it reads as biological tissue, not flat fill.
         nuc_x_raw, nuc_y_raw = cell["nuc_x"], cell["nuc_y"]
         if plasm > 0.01:
             nuc_x_raw = cell["cx"] + (nuc_x_raw - cell["cx"]) * (1.0 - plasm * 0.3)
@@ -501,10 +512,45 @@ class PlantCellSim(SimBase):
         nuc_y = self._s(nuc_y_raw)
         nuc_r = self._s(cell["nuc_r"])
         nuc_r2 = max(2, int(nuc_r / cell["nuc_aspect"]))
+
+        # Leucoplast cluster (only meaningful under iodine staining).
+        # 4–10 sub-resolution dark amber dots within ~2 nucleus-radii.
+        if self.staining == "iodine" and plasm < 0.5:
+            leuco_rng = np.random.default_rng(cell_idx * 5279 + 13337)
+            n_leuco = int(leuco_rng.integers(4, 11))
+            for _ in range(n_leuco):
+                ang = leuco_rng.uniform(0, 2 * np.pi)
+                r_off = leuco_rng.uniform(0.2, 2.2) * nuc_r
+                lx = int(nuc_x + r_off * np.cos(ang))
+                ly = int(nuc_y + r_off * np.sin(ang))
+                lr = max(1, int(self._sf(leuco_rng.uniform(0.6, 1.4))))
+                if 0 <= lx < img.shape[1] and 0 <= ly < img.shape[0]:
+                    cv2.circle(img, (lx, ly), lr,
+                               float(max(0, int(nuc_color) + 25)),
+                               -1, cv2.LINE_AA)
+
         cv2.ellipse(img, (nuc_x, nuc_y), (nuc_r, nuc_r2),
                      angle, 0, 360, nuc_color, -1, cv2.LINE_AA)
+
+        # Chromatin texture: 3–6 condensed patches inside the nucleus
+        # break the smooth-disk look that read as "drawn ellipse".
+        chrom_rng = np.random.default_rng(cell_idx * 9421 + 21341)
+        n_chrom = int(chrom_rng.integers(3, 7))
+        for _ in range(n_chrom):
+            cdx = chrom_rng.uniform(-0.6, 0.6) * nuc_r
+            cdy = chrom_rng.uniform(-0.6, 0.6) * nuc_r2
+            cr = max(1, int(self._sf(chrom_rng.uniform(0.6, 1.3))))
+            ang_local = np.radians(angle)
+            cx_local = int(nuc_x + cdx * np.cos(ang_local) - cdy * np.sin(ang_local))
+            cy_local = int(nuc_y + cdx * np.sin(ang_local) + cdy * np.cos(ang_local))
+            if 0 <= cx_local < img.shape[1] and 0 <= cy_local < img.shape[0]:
+                cv2.circle(img, (cx_local, cy_local), cr,
+                           float(max(0, int(nuc_color) - 15)),
+                           -1, cv2.LINE_AA)
+
+        # Nucleolus (denser darker spot, ~1/3 nucleus radius)
         cv2.circle(img, (nuc_x, nuc_y), max(1, nuc_r // 3),
-                   max(0, nuc_color - 20), -1)
+                   max(0, nuc_color - 25), -1)
 
     def _add_vacuole_texture(self, img, vac_pts, cell_idx, vacuole_color):
         """Add low-frequency noise and small tonoplast inclusions to vacuole."""
@@ -692,10 +738,18 @@ class PlantCellSim(SimBase):
             gray = self._bf_full
             bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR).astype(np.float32)
             if self.staining == "iodine":
-                # Amber-brown LUT in BGR (B, G, R) multipliers
-                tint = np.array([0.50, 0.78, 1.05], dtype=np.float32)
+                # Amber-brown LUT in BGR (B, G, R) multipliers.
+                # v3: previous (0.50, 0.78, 1.05) gave R/B ≈ 2.1 — vivid
+                # tangerine.  Real Lugol's-on-onion at 40x BF measured
+                # R/B ≈ 1.25–1.4 (Wayne 2009 Pl.3.1; Esau 1965 Pl.II;
+                # PlantingScience #onion-iodine reference photos).
+                # Pull B up + R down so the pale vacuole reads as cream,
+                # not orange, while the nucleus still reads warm amber.
+                tint = np.array([0.78, 0.92, 1.02], dtype=np.float32)
             elif self.staining == "toluidine":
-                tint = np.array([1.05, 0.55, 0.90], dtype=np.float32)
+                # Toluidine blue: pH-dependent metachromasia. Soften v2
+                # "neon purple" toward biological violet-blue.
+                tint = np.array([1.05, 0.78, 0.95], dtype=np.float32)
             else:
                 tint = np.array([1.0, 1.0, 1.0], dtype=np.float32)
             return np.clip(bgr * tint, 0, 255).astype(np.uint8)
