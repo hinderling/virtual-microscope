@@ -1210,13 +1210,17 @@ class HistologySim(SimBase):
         # interlacing fiber bundles dominate the loose-CT background.
         # Approach: sum of 3 anisotropic noise fields at random orientations,
         # applied as a stain-modulating darken/lighten to ALL tissue types.
-        fib_amp = 6.0  # base amplitude for all tissues (RMS-normalized darken/lighten)
+        # v2 audit: bumped 6→11 base (was ~3% of HE_STROMA red=225,
+        # below the 10% visibility threshold from the skill rule). Now
+        # ~5% RMS, ±15 peak — visible as wispy collagen across the
+        # H&E composite, not just the eosin-isolated channel.
+        fib_amp = 11.0  # base amplitude for all tissues (RMS-normalized darken/lighten)
         if self.tissue_type in ("connective", "mixed"):
-            fib_amp += 4.0  # denser fibrillar mat
+            fib_amp += 6.0  # denser fibrillar mat
         elif self.tissue_type == "adipose":
-            fib_amp += 2.5  # septae visible between adipocytes
+            fib_amp += 4.0  # septae visible between adipocytes
         if self.grade >= 2:
-            fib_amp += 1.5 * (self.grade - 1)  # desmoplasia
+            fib_amp += 2.0 * (self.grade - 1)  # desmoplasia
         fibril = self._fibrillar_texture(fib_amp, n_orient=3, seed_off=8800)
         img += fibril[:, :, np.newaxis] * ch_scale
 
@@ -1934,13 +1938,15 @@ class HistologySim(SimBase):
         # fibrillar mat must be visible in the eosin-only channel for ALL
         # tissue types. Without this the panel reads as a uniform grey wash
         # which contradicts what the agent expects when isolating eosin.
-        # Stronger amplitude than the H&E composite because there's no
-        # competing colour information to draw the eye away from texture.
-        fib_amp_eos = 10.0
+        # v2 audit: bumped from 10-14 → 22-30 (>10% of 195 bg = visible
+        # darken/lighten band), confirmed via dynamic-range check
+        # (skill rule 9: 10% minimum). Real H&E eosin-isolated channel
+        # shows clear directional fibrillar wisps even in lamina propria.
+        fib_amp_eos = 22.0
         if self.tissue_type in ("connective", "mixed"):
-            fib_amp_eos = 14.0
+            fib_amp_eos = 30.0
         elif self.tissue_type == "adipose":
-            fib_amp_eos = 12.0
+            fib_amp_eos = 26.0
         # Reuse same orientation seed so eosin/H&E are spatially coherent.
         img += self._fibrillar_texture(fib_amp_eos, n_orient=3, seed_off=8800)
 
@@ -1977,6 +1983,28 @@ class HistologySim(SimBase):
             lumen_c = self._circle_contour(vx, vy, vr, noise_amp=0.15,
                                            n_points=48, seed=20000 + vi)
             cv2.fillPoly(img, [lumen_c], float(rng.uniform(120, 145)))
+
+        # Cytoplasm patches around each nucleus — eosin binds protein,
+        # so cell cytoplasm registers as a faint darker patch in the
+        # eosin-only view. Painted last so the patches appear inside
+        # epithelial bands and over stroma alike (matches H&E composite).
+        # Without this the eosin channel showed only structural outlines
+        # and an agent isolating eosin couldn't see cellular density at all.
+        if len(self._nuclei_x) > 0:
+            cyto_alpha = 25.0  # ~13% of 195 bg → visible
+            for i in range(len(self._nuclei_x)):
+                wx = float(self._nuclei_x[i])
+                wy = float(self._nuclei_y[i])
+                wr = float(self._nuclei_r[i])
+                el = float(self._nuclei_elongation[i])
+                ang = float(self._nuclei_angle[i])
+                r_major = wr * el * 2.0
+                r_minor = wr * 2.0
+                contour = self._ellipse_contour(
+                    wx, wy, r_major, r_minor, ang,
+                    noise_amp=0.10, n_points=24, seed=60000 + i,
+                )
+                cv2.fillPoly(img, [contour], float(bg_val - cyto_alpha))
 
         # --- Tissue boundary: glass slide outside ---
         if self._tissue_mask is not None:
