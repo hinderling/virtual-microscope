@@ -456,7 +456,7 @@ class MicrofluidicsSim(SimBase):
         """Compute flow-induced cell elongation (aspect ratio) for cell i.
 
         Cells near channel center (fast flow) elongate more.
-        Trapped cells are round.  Returns aspect ratio >= 1.0.
+        Trapped cells deform against the constriction.
 
         Real cells in microfluidic shear (Otto et al. RT-DC, Nat Methods
         2015; Mietke et al. Biophys J 2015) reach deformation index
@@ -464,8 +464,33 @@ class MicrofluidicsSim(SimBase):
         Pre-v4 cap was DI≈1.35 — too rigid.  v4: bump the shear coefficient
         and let small cells deform too (small cells in shear are still
         elongated by extensional drag, just less than large soft cells).
+
+        v4c: trapped cells are NOT round — they deform against the trap
+        constriction (Hou et al. Lab Chip 2010, Sun et al. Lab Chip 2013).
+        The squeeze along the trap-narrow direction is the canonical
+        microfluidic-trap signature; rendering trapped cells as circles
+        was the most obvious cheap-fake of the trapping behaviour.
+        Returns aspect ratio >= 1.0 (long axis along flow direction).
         """
-        if self._cell_trapped[i] or not self._cell_alive[i]:
+        if not self._cell_alive[i]:
+            return 1.0
+        if self._cell_trapped[i]:
+            # Trapped cell: squashed against the perpendicular constriction.
+            # The trap is top+bottom pillars with a narrow gap of width tw.
+            # Cell with 2r > tw must deform from circle (r,r) to ellipse
+            # (a, b) with b ≤ tw/2 to fit.  Volume conservation: πr² ≈ πab,
+            # so a = r²/b.  Find the narrowest trap this cell could be in.
+            r = self._cell_radius[i]
+            min_tw = 16  # max trap width in _init_geometry
+            for trap in self._traps:
+                if abs(self._cell_x[i] - trap["x"]) < 18:
+                    min_tw = min(min_tw, trap["width"])
+            # Effective short axis = tw/2 - 0.5 (slight wall pressure)
+            b = max(1.5, min_tw / 2.0 - 0.5)
+            if r > b:
+                # Volume-conservation aspect (long/short = r²/b²)
+                aspect = (r / b) ** 2
+                return float(min(2.8, aspect))  # cap at DI=2.8
             return 1.0
         cy_mid = (self._channel_y0 + self._channel_y1) / 2
         half_w = self.channel_width / 2
