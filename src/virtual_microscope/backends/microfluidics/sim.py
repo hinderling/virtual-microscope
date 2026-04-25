@@ -778,8 +778,25 @@ class MicrofluidicsSim(SimBase):
         # PDMS pillar silhouettes have contrast to read against; also
         # matches real DAPI-filter empty-channel images which show 8-15%
         # of dynamic range as background haze, not pure black.
+        # v4: also paint a weaker PDMS-substrate autofluorescence above
+        # and below the channel.  Real PDMS has measurable UV emission
+        # (Piruska et al. Lab Chip 2005, "The autofluorescence of plastic
+        # materials and chips measured under laser irradiation").  Pre-v4
+        # rendered PDMS pure black, making the channel band float against
+        # vacuum — visible giveaway when scanning to 10x.  PDMS autofluor
+        # is ~50% of channel media autofluor for DAPI (PDMS UV emission
+        # is real but less than aqueous media + sample).
         base_rng = np.random.default_rng(self._seed + 1717)
         auto_w = self._noise_rng.normal(18, 2.0, (self.height, self.width)).astype(np.float32)
+        # PDMS substrate autofluor (above + below channel) — dimmer floor
+        # with low-frequency mottling matching the BF PDMS texture.
+        pdms_w = base_rng.normal(9.0, 1.5, (self.height, self.width)).astype(np.float32)
+        coarse_pdms = base_rng.normal(0, 1.0, (self.height // 12, self.width // 12)).astype(np.float32)
+        coarse_pdms = cv2.resize(coarse_pdms, (self.width, self.height),
+                                 interpolation=cv2.INTER_CUBIC) * 2.5
+        pdms_w += coarse_pdms
+        auto_w[:self._channel_y0, :] = pdms_w[:self._channel_y0, :]
+        auto_w[self._channel_y1:, :] = pdms_w[self._channel_y1:, :]
         # Long-wavelength horizontal streaks (advected DNA fragments / dust)
         x_stripe = 4.0 * np.sin(np.arange(self.width) * 2 * np.pi / 140.0)
         auto_w[self._channel_y0:self._channel_y1, :] += x_stripe[None, :]
@@ -787,9 +804,8 @@ class MicrofluidicsSim(SimBase):
             auto = cv2.resize(auto_w, (iw, ih), interpolation=cv2.INTER_LINEAR)
         else:
             auto = auto_w
-        channel_mask = np.zeros((ih, iw), dtype=bool)
-        channel_mask[iy0:iy1, :] = True
-        img[channel_mask] = auto[channel_mask]
+        # Paint everywhere (channel + PDMS) — no channel-only mask now.
+        img[:] = auto
         # Channel-edge wall-attenuation fringe (real DAPI shows a 2-3 px
         # darker band right against the wall edge from PDMS absorption).
         edge_w = max(1, s)
@@ -964,6 +980,13 @@ class MicrofluidicsSim(SimBase):
           channel band is at least visible against PDMS, matching real
           fluorescein-filter empty channels.
 
+        v4: PDMS substrate above and below the channel now has a low
+        autofluorescence floor too (~7 cnt with mottling).  Pre-v4 left
+        PDMS regions completely black (mean=4 counts world-wide), so the
+        channel band floated against vacuum.  Real PDMS-on-glass devices
+        in 488/525 fluorescein filter sets show a measurable PDMS floor
+        a few percent of the channel signal (Piruska et al. Lab Chip 2005).
+
         In all regimes, trap pillars cast dark silhouettes (light absorbed).
         """
         ih, iw = self._ih, self._iw
@@ -972,6 +995,24 @@ class MicrofluidicsSim(SimBase):
 
         iy0, iy1 = self._s(self._channel_y0), self._s(self._channel_y1)
         ch_width_int = iy1 - iy0
+
+        # v4: PDMS substrate autofluorescence (above + below channel band).
+        # Lower than channel signal, with low-frequency mottling matching
+        # the BF PDMS texture.  Painted first so channel signal renders on
+        # top.
+        pdms_rng = np.random.default_rng(self._seed + 9090)
+        pdms_w = pdms_rng.normal(7.0, 1.2, (self.height, self.width)).astype(np.float32)
+        coarse = pdms_rng.normal(0, 1.0, (self.height // 12, self.width // 12)).astype(np.float32)
+        coarse = cv2.resize(coarse, (self.width, self.height),
+                            interpolation=cv2.INTER_CUBIC) * 1.8
+        pdms_w += coarse
+        pdms_w = np.clip(pdms_w, 0, None)
+        if s > 1:
+            pdms_int = cv2.resize(pdms_w, (iw, ih), interpolation=cv2.INTER_LINEAR)
+        else:
+            pdms_int = pdms_w
+        img[:iy0, :] = pdms_int[:iy0, :]
+        img[iy1:, :] = pdms_int[iy1:, :]
 
         if self._perfusion_enabled and self._reagent_field is not None:
             # Render an advection-diffusion concentration field with visible
