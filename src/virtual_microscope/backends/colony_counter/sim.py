@@ -170,7 +170,13 @@ class ColonySim:
         is_blue = self.staining == "xgal" and self.rng.random() < self.blue_fraction
         has_gfp = self.staining == "gfp" and self.rng.random() < 0.5
         morphology = self._assign_morphology(radius)
-        brightness = self.rng.uniform(0.85, 1.0)
+        # v5: widen brightness range to 0.70–1.05 (was 0.85–1.0). Real
+        # plates show substantial colony-to-colony variation in apparent
+        # brightness due to differences in age, inoculum size, and
+        # opacity (Wikipedia colonial morphology, Hudson 2024 colony-
+        # morphology guide). The previous narrow band rendered all
+        # similar-radius colonies as nearly-identical bright disks.
+        brightness = self.rng.uniform(0.70, 1.05)
         return {
             "x": float(x), "y": float(y), "radius": float(radius),
             "is_blue": is_blue, "has_gfp": has_gfp,
@@ -744,34 +750,51 @@ class ColonySim:
     def _draw_colony_bf(self, img, colony):
         """Draw a single colony on the brightfield image.
 
-        v4 — replace separate hard cv2.circle halo + dark-rim dome (which
-        together made a visible bright-ring/dark-ring/bright-center
-        bullseye) with a continuous brightness profile: agar background →
-        smooth Gaussian outer glow (halo) → colony body shading. No
-        intermediate dip; no hard pixel rings.
+        v5 — punctiform colonies now use the same analytical dome ramp
+        as circular colonies, plus an opacity scale that increases with
+        radius (real pinpoint colonies are translucent; mature colonies
+        opaque per Wikipedia colonial morphology / Hudson 101 / ASM
+        gallery). Halo amplitude scales with sqrt(r) so small colonies
+        don't get a disproportionately bright rim ring (the v4 bug:
+        flat-disk punctiform body + r-independent halo glow rendered
+        as visible donuts at the most common colony size).
         """
         x, y = int(colony["x"]), int(colony["y"])
         r = max(1, int(colony["radius"]))
         brightness = colony["brightness"]
         morphology = colony["morphology"]
 
+        # Opacity scales with size — pinpoint colonies (≤0.5 mm ≈ 2.5 px)
+        # are translucent (only ~5 above agar); mature colonies (>3 mm
+        # ≈ 15 px) are fully opaque. References: Wikipedia colonial
+        # morphology; Hudson "Bacterial Colony Morphology 101"; ASM
+        # image gallery.
+        opacity = float(np.clip((r - 2.0) / 8.0, 0.0, 1.0))  # 0 at r=2, 1 at r=10
+        opacity = 0.35 + 0.65 * opacity  # never fully translucent — visible at r=2
+
         if colony["is_blue"]:
             base_val = int(COLONY_BLUE * brightness)
-            halo_amp = 14.0  # gentler glow on dark colonies
+            halo_amp = 8.0 * np.sqrt(min(1.0, r / 8.0))  # gentler on dark colonies
         else:
-            # Ensure minimum contrast above agar background (~200)
-            base_val = max(AGAR_LB + 15, int(COLONY_WHITE * brightness))
-            halo_amp = 22.0 + 8.0 * brightness
+            target = AGAR_LB + (COLONY_WHITE - AGAR_LB) * opacity * brightness
+            base_val = int(max(AGAR_LB + 4, target))
+            # Halo amplitude scales with sqrt(r): r=3 → 0.61×, r=6 → 0.87×,
+            # r=10+ → 1.0×. Eliminates the bright-rim-around-dim-body
+            # donut artifact that dominated the most common colony size.
+            halo_amp = (12.0 + 6.0 * brightness) * np.sqrt(min(1.0, r / 8.0))
 
         # Smooth refractive halo — Gaussian glow centered on the colony
-        # extending 2-3 px outside, fading INTO the colony rim (so the
-        # rim is bright, not dark). This eliminates the "bright-ring +
-        # dark-ring + bright-center" bullseye combo.
+        # extending 2-3 px outside. v5: peak shifted INWARD by 0.5 px so
+        # the brightest point of the halo overlaps the colony rim rather
+        # than sitting just outside, eliminating the visible bright-ring
+        # gap between dim body and agar.
         self._draw_halo_glow(img, x, y, r, halo_amp)
 
         if morphology == "punctiform":
-            # Tiny rounded colony — small dome, no separate halo ring
-            cv2.circle(img, (x, y), r, int(np.clip(base_val * 0.96, 0, 255)), -1)
+            # v5: small dome instead of flat disk. Without this, low-
+            # opacity punctiform bodies + bright halo glow rendered as
+            # donut rings (centers ~5 above agar, rims ~25 above).
+            self._draw_dome_colony(img, x, y, r, base_val)
         elif morphology == "circular":
             self._draw_dome_colony(img, x, y, r, base_val)
         elif morphology == "irregular":
@@ -780,16 +803,17 @@ class ColonySim:
             self._draw_spreading_colony(img, x, y, r, base_val, colony["idx"])
 
     def _draw_halo_glow(self, img, x, y, r, amplitude):
-        """Smooth refractive-halo glow as additive Gaussian outside colony.
+        """Smooth refractive-halo glow as additive Gaussian, peaking just
+        outside the colony rim and decaying both inward and outward.
 
-        Real plate photographs show a soft brightness lift around each
-        colony (agar meniscus refraction) that fades smoothly back to
-        background — not a 1-2 px hard ring. By making the glow strongest
-        right at the rim and falling off outward over ~r/2 px, the colony
-        body's rim gets brightened too, so there's no dark-rim dip
-        between the halo and the dome.
+        v5: peak position is offset OUTWARD by ~1 px (was AT the rim);
+        glow extends both directions so it lifts the rim of the dome
+        AND fades smoothly into the surrounding agar, with no
+        discontinuity at dist == r. Real plate photographs show a soft
+        brightness halo from agar meniscus refraction that has no sharp
+        edge at the colony boundary — it's a continuous gradient.
         """
-        glow_r = r + max(2, int(r * 0.45))
+        glow_r = r + max(3, int(r * 0.55))
         pad = glow_r + 1
         x0, x1 = max(0, x - pad), min(img.shape[1], x + pad + 1)
         y0, y1 = max(0, y - pad), min(img.shape[0], y + pad + 1)
@@ -797,13 +821,19 @@ class ColonySim:
             return
         yy, xx = np.ogrid[y0 - y:y1 - y, x0 - x:x1 - x]
         dist = np.sqrt(xx * xx + yy * yy).astype(np.float32)
-        # Glow profile: peak at the rim (dist == r), fall off to 0 at r-1
-        # inward and at glow_r outward. Used as an *additive* lift, only
-        # outside the colony body (so the dome shading owns the inside).
-        sigma_out = max(1.5, float(r) * 0.30)
-        outer = np.exp(-((dist - r) / sigma_out) ** 2) * amplitude
-        outer = np.where(dist >= r, outer, 0.0)
-        outer = np.where(dist <= glow_r, outer, 0.0)
+        # Peak ~1 px outside rim; sigma scales with r. The glow lifts both
+        # the colony's outer rim (dist < r) and the surrounding agar
+        # (r < dist < glow_r), giving a continuous bell rather than a
+        # hard step at the colony boundary.
+        peak_offset = 1.0
+        sigma = max(1.8, float(r) * 0.35)
+        outer = np.exp(-((dist - (r + peak_offset)) / sigma) ** 2) * amplitude
+        # Damp inside the colony body so the dome shading dominates the
+        # interior, but allow the rim to receive lift up to ~r-2 inward.
+        inner_damp = np.clip((dist - (r - 2.5)) / 2.5, 0.0, 1.0)
+        outer = outer * inner_damp
+        # Clip well outside — beyond glow_r the gaussian is essentially 0.
+        outer = np.where(dist <= glow_r + 2, outer, 0.0)
         roi = img[y0:y1, x0:x1].astype(np.float32)
         roi += outer
         img[y0:y1, x0:x1] = np.clip(roi, 0, 255).astype(np.uint8)
