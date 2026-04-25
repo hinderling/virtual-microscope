@@ -785,56 +785,176 @@ class ColonySim:
             self._draw_spreading_colony(img, x, y, r, base_val, colony["idx"])
 
     def _draw_dome_colony(self, img, x, y, r, base_val):
-        """Draw a circular colony with dome (brighter center) effect.
+        """Draw a circular colony with smooth dome shading + surface texture.
 
-        Real domed colonies show a 3-zone profile under reflected light:
-        a slightly darker pigment annulus inside the rim, a brighter mid
-        zone, and a bright catchlight at the apex (off-center toward the
-        light source). Approximate with three concentric fills.
+        v3 fix — replace 3 concentric cv2.circle fills (which produced a
+        bullseye-target artifact: 3 visible discrete rings on every colony)
+        with an analytical radial dome ramp blended into the image, plus
+        per-colony stipple texture. Real E. coli colonies under reflected
+        light show a smooth gradient dome (Lambertian shading off a
+        spherical cap) with a single bright apex catchlight, *not* three
+        step-edge rings. References: ASM colony morphology image gallery
+        (asm.org/image-gallery/colony-morphology); LibreTexts microbiology
+        lab manuals — colonies are convex domes with smooth shading.
         """
-        # Outer body — slightly darker pigment annulus (typical of E. coli
-        # cream colonies viewed from above)
-        cv2.circle(img, (x, y), r, int(base_val * 0.84), -1)
-        # Mid dome
-        mid_r = max(1, int(r * 0.7))
-        cv2.circle(img, (x, y), mid_r, int(base_val * 0.94), -1)
-        # Apex catchlight — small, slightly off-center
-        inner_r = max(1, int(r * 0.35))
-        cv2.circle(img, (x, y), inner_r, min(255, int(base_val * 1.02)), -1)
+        if r < 2:
+            cv2.circle(img, (x, y), r, int(np.clip(base_val * 0.95, 0, 255)), -1)
+            return
+
+        # Bounding box around the colony
+        pad = r + 1
+        x0, x1 = max(0, x - pad), min(img.shape[1], x + pad + 1)
+        y0, y1 = max(0, y - pad), min(img.shape[0], y + pad + 1)
+        if x1 <= x0 or y1 <= y0:
+            return
+
+        yy, xx = np.ogrid[y0 - y:y1 - y, x0 - x:x1 - x]
+        dist = np.sqrt(xx * xx + yy * yy).astype(np.float32)
+        mask = dist <= r
+        if not mask.any():
+            return
+
+        # Spherical-cap shading: brightness peaks at center, falls smoothly
+        # toward the rim. Single smooth ramp, no concentric rings.
+        # h(d) = sqrt(1 - (d/r)^2) is the height of a hemisphere; raise to
+        # 0.6 to flatten (real colony domes are flatter than a hemisphere).
+        d_norm = np.clip(dist / max(1.0, float(r)), 0.0, 1.0)
+        height = np.where(d_norm < 1.0,
+                          np.sqrt(np.clip(1.0 - d_norm * d_norm, 0.0, 1.0)) ** 0.6,
+                          0.0)
+        # Map height in [0,1] → brightness range [0.85, 1.05] of base_val.
+        # This gives a smooth dome (~20% gradient across colony) with no
+        # visible step edges. Center catchlight slightly brighter than rim.
+        dome = base_val * (0.85 + 0.20 * height)
+
+        # Per-colony surface stipple — real colony bodies are not flat
+        # fills; they have polysaccharide micro-texture / sub-pixel
+        # roughness. Use a per-colony RNG keyed on integer position so
+        # the same colony renders identically on re-snap.
+        col_rng = np.random.default_rng(seed=int(x * 7919 + y * 31 + r))
+        stipple_amp = 4.0 if r >= 6 else 2.5
+        stipple = col_rng.normal(0.0, stipple_amp, dist.shape).astype(np.float32)
+        # Damp stipple near the rim so it doesn't break the dome contour.
+        stipple *= np.clip(1.0 - d_norm, 0.0, 1.0)
+
+        # Off-center apex catchlight (light source upper-left in plate photos)
+        cx_off, cy_off = -r * 0.18, -r * 0.18
+        catch_dist = np.sqrt((xx - cx_off) ** 2 + (yy - cy_off) ** 2)
+        catch_sigma = max(1.5, r * 0.25)
+        catch = np.exp(-(catch_dist / catch_sigma) ** 2) * (base_val * 0.06)
+
+        new_vals = dome + stipple + catch
+        # Composite only inside the colony footprint
+        roi = img[y0:y1, x0:x1].astype(np.float32)
+        roi[mask] = np.clip(new_vals[mask], 0, 255)
+        img[y0:y1, x0:x1] = roi.astype(np.uint8)
 
     def _draw_irregular_colony(self, img, x, y, r, base_val, seed):
-        """Draw a colony with slightly irregular edges."""
+        """Draw a colony with irregular edges + smooth dome shading.
+
+        v3 fix — fillPoly produces a flat fill which then got a single
+        bright concentric circle slapped on top (visible bullseye). Now:
+        fillPoly to a temp mask, then composite the same smooth analytical
+        dome shading used in _draw_dome_colony.
+        """
         rng = np.random.RandomState(seed + 70000)
-        n_pts = 20
+        n_pts = 24
         angles = np.linspace(0, 2 * np.pi, n_pts, endpoint=False)
-        radii = r * (1.0 + rng.normal(0, 0.15, n_pts))
-        radii = np.clip(radii, r * 0.7, r * 1.3)
+        radii = r * (1.0 + rng.normal(0, 0.18, n_pts))
+        radii = np.clip(radii, r * 0.65, r * 1.35)
 
         pts = np.array([
             [int(x + ri * np.cos(a)), int(y + ri * np.sin(a))]
             for a, ri in zip(angles, radii)
         ], dtype=np.int32)
 
-        cv2.fillPoly(img, [pts], base_val)
-        # Dome highlight in center
-        cv2.circle(img, (x, y), max(1, r // 2), min(255, base_val + 10), -1)
+        # Bounding box (slightly padded for the irregular rim)
+        pad = int(r * 1.4) + 1
+        x0, x1 = max(0, x - pad), min(img.shape[1], x + pad + 1)
+        y0, y1 = max(0, y - pad), min(img.shape[0], y + pad + 1)
+        if x1 <= x0 or y1 <= y0:
+            return
+
+        # Build a mask of the irregular footprint
+        mask_full = np.zeros(img.shape[:2], dtype=np.uint8)
+        cv2.fillPoly(mask_full, [pts], 255)
+        mask = mask_full[y0:y1, x0:x1] > 0
+        if not mask.any():
+            return
+
+        yy, xx = np.ogrid[y0 - y:y1 - y, x0 - x:x1 - x]
+        dist = np.sqrt(xx * xx + yy * yy).astype(np.float32)
+        d_norm = np.clip(dist / max(1.0, float(r)), 0.0, 1.0)
+        height = np.where(d_norm < 1.0,
+                          np.sqrt(np.clip(1.0 - d_norm * d_norm, 0.0, 1.0)) ** 0.55,
+                          0.0)
+        dome = base_val * (0.82 + 0.22 * height)
+
+        col_rng = np.random.default_rng(seed=int(x * 7919 + y * 31 + r + 17))
+        stipple = col_rng.normal(0.0, 4.5, dist.shape).astype(np.float32)
+        stipple *= np.clip(1.0 - d_norm, 0.0, 1.0)
+
+        cx_off, cy_off = -r * 0.18, -r * 0.18
+        catch_dist = np.sqrt((xx - cx_off) ** 2 + (yy - cy_off) ** 2)
+        catch_sigma = max(1.5, r * 0.28)
+        catch = np.exp(-(catch_dist / catch_sigma) ** 2) * (base_val * 0.07)
+
+        new_vals = dome + stipple + catch
+        roi = img[y0:y1, x0:x1].astype(np.float32)
+        roi[mask] = np.clip(new_vals[mask], 0, 255)
+        img[y0:y1, x0:x1] = roi.astype(np.uint8)
 
     def _draw_spreading_colony(self, img, x, y, r, base_val, seed):
-        """Draw a large spreading colony with fuzzy edges."""
+        """Draw a spreading colony with rhizoid edge + smooth dome center.
+
+        v3 fix — was: hard cv2.circle + 5-12 straight cv2.line tendrils
+        (tendrils read as printed dashes radiating from a clean disk). Now:
+        smooth dome at the dense center + a noisy edge mask via thresholded
+        gaussian-blurred random field, giving the rhizoid/fuzzy outline of
+        real Bacillus/Proteus spreading colonies. References: ASM colony
+        morphology gallery (rhizoid form).
+        """
         rng = np.random.RandomState(seed + 80000)
 
-        # Dense center
-        cv2.circle(img, (x, y), max(1, int(r * 0.6)), base_val, -1)
+        pad = int(r * 1.5) + 2
+        x0, x1 = max(0, x - pad), min(img.shape[1], x + pad + 1)
+        y0, y1 = max(0, y - pad), min(img.shape[0], y + pad + 1)
+        if x1 <= x0 or y1 <= y0:
+            return
 
-        # Radiating tendrils
-        n_tendrils = rng.randint(5, 12)
-        for _ in range(n_tendrils):
-            angle = rng.uniform(0, 2 * np.pi)
-            length = r * rng.uniform(0.5, 1.0)
-            end_x = int(x + length * np.cos(angle))
-            end_y = int(y + length * np.sin(angle))
-            thickness = max(1, int(r * 0.15))
-            cv2.line(img, (x, y), (end_x, end_y), base_val - 15, thickness)
+        yy, xx = np.ogrid[y0 - y:y1 - y, x0 - x:x1 - x]
+        dist = np.sqrt(xx * xx + yy * yy).astype(np.float32)
+
+        # Spreading edge: random-field-thresholded mask gives a noisy,
+        # filamentous outline rather than a smooth circle. Real rhizoid
+        # colonies have ragged ~r/4-wide spreading frontiers.
+        noise_field = rng.normal(0, 1.0, dist.shape).astype(np.float32)
+        noise_field = cv2.GaussianBlur(noise_field, (0, 0), sigmaX=2.0, sigmaY=2.0)
+        # Effective radius = r + noise * (r * 0.20)
+        local_r = float(r) + noise_field * (float(r) * 0.22)
+        mask = dist <= local_r
+        if not mask.any():
+            return
+
+        # Smooth dome shading on the central dense region
+        d_norm = np.clip(dist / max(1.0, float(r)), 0.0, 1.0)
+        height = np.where(d_norm < 1.0,
+                          np.sqrt(np.clip(1.0 - d_norm * d_norm, 0.0, 1.0)) ** 0.5,
+                          0.0)
+        dome = base_val * (0.78 + 0.22 * height)
+
+        # Thinner, more transparent at the edge (sparse spreading mat)
+        edge_alpha = np.clip(1.0 - np.clip((dist - r * 0.6) / max(1.0, r * 0.55), 0.0, 1.0), 0.0, 1.0)
+
+        col_rng = np.random.default_rng(seed=int(x * 7919 + y * 31 + r + 41))
+        stipple = col_rng.normal(0.0, 5.5, dist.shape).astype(np.float32)
+        # Stipple fades near rim alongside the dome
+        stipple *= edge_alpha
+
+        roi = img[y0:y1, x0:x1].astype(np.float32)
+        composed = dome * edge_alpha + roi * (1.0 - edge_alpha) + stipple
+        roi[mask] = np.clip(composed[mask], 0, 255)
+        img[y0:y1, x0:x1] = roi.astype(np.uint8)
 
     def _render_xgal(self):
         """Render X-gal blue/white screening channel.
