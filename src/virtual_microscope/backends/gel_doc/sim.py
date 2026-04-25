@@ -289,13 +289,31 @@ class GelDocSim:
         # Gel "smile" — edge lanes migrate slightly faster (thermal gradient)
         # Migration offset per lane: edge lanes get +offset, center lanes 0
         center = (n_lanes - 1) / 2.0
-        smile_strength = 0.02 + self._rng.uniform(0, 0.015)
+        # v4: widen smile-strength range so different runs look meaningfully
+        # different. Real WB images at the same lab look noticeably different
+        # day-to-day; smile_strength clusters tightly when sampled from
+        # uniform(0.02, 0.035). Use uniform(0.015, 0.06) — some gels run
+        # almost flat, others have pronounced parabolic curvature.
+        smile_strength = self._rng.uniform(0.015, 0.06)
+        # Smile sign can flip (occasionally a "frown" — rare but real, e.g.
+        # uneven cooling in the apparatus)
+        smile_sign = 1.0 if self._rng.random() > 0.15 else -0.4
         self._lane_mig_offset = np.array([
-            smile_strength * ((i - center) / max(1, center)) ** 2
+            smile_sign * smile_strength * ((i - center) / max(1, center)) ** 2
             for i in range(n_lanes)
         ])
-        # Per-lane random migration jitter (loading/buffer variation)
-        self._lane_mig_offset += self._rng.normal(0, 0.005, n_lanes)
+        # Per-lane random migration jitter (loading/buffer variation).
+        # v4: bump 0.005 → 0.012 so neighbouring lanes visibly disagree on
+        # band Y by a few pixels (real loading variation).
+        self._lane_mig_offset += self._rng.normal(0, 0.012, n_lanes)
+        # Per-seed gel-running variation: gel concentration / run-time /
+        # voltage change the global migration calibration. Small but visible
+        # offset on the log-linear coefficients.
+        self._mig_a_jitter = self._rng.uniform(-0.04, 0.04)
+        self._mig_b_jitter = self._rng.uniform(-0.025, 0.025)
+        # Per-lane loading multiplier (sample concentration variation),
+        # cached so it stays consistent if rendered multiple times.
+        self._lane_loading = np.exp(self._rng.normal(0, 0.18, n_lanes))
 
         # Pre-render
         self._gel_full = None    # (ih, iw, 3) RGB gel image
@@ -318,7 +336,12 @@ class GelDocSim:
         """Convert molecular weight (kDa) to migration distance (0-1 fraction)."""
         if mw_kda <= 0:
             return 1.0
-        d = self._mig_a - self._mig_b * np.log10(mw_kda)
+        # v4: per-seed jitter on log-linear calibration (±gel concentration /
+        # voltage variation between runs). Falls through to no-op if the
+        # legacy attribute doesn't exist (back-compat).
+        a = self._mig_a + getattr(self, "_mig_a_jitter", 0.0)
+        b = self._mig_b + getattr(self, "_mig_b_jitter", 0.0)
+        d = a - b * np.log10(mw_kda)
         return float(np.clip(d, 0.02, 0.95))
 
     def _render_full(self):
@@ -348,25 +371,26 @@ class GelDocSim:
         img += noise
 
         # Uneven background (large-scale blotchiness from uneven destain
-        # / antibody settling). v1 used sigma=3 (~1% of dynamic range) →
-        # invisible after downsample. Bump to sigma=12 in low-frequency
-        # buffer + sigma=5 in mid-frequency, both blurred heavily so the
-        # composite reaches ~10% of dynamic range without looking grainy.
-        # Coomassie scans show pronounced blotch from incomplete destain;
-        # ECL westerns show weaker but still visible non-uniform background
-        # from antibody distribution.
+        # / antibody settling). v3 sampled at small grids (8×8, 32×32) then
+        # bilinear-upsampled, leaving a faint lattice harmonic visible in
+        # the FFT (`max-non-DC ≈ 9500` in blank panels). v4: sample at
+        # higher resolution AND blur after upsample to wipe the lattice.
         blotch_sigma_lo = 12.0 if self.gel_type == "coomassie" else 7.0
         blotch_lo = rng.normal(
-            0, blotch_sigma_lo, (ih // (16 * s), iw // (16 * s))
+            0, blotch_sigma_lo, (ih // (8 * s), iw // (8 * s))
         ).astype(np.float32)
-        blotch_lo = cv2.GaussianBlur(blotch_lo, (0, 0), 2)
-        blotch_lo = cv2.resize(blotch_lo, (iw, ih), interpolation=cv2.INTER_LINEAR)
-        # Mid-frequency mottle on top
+        blotch_lo = cv2.GaussianBlur(blotch_lo, (0, 0), 1.5)
+        blotch_lo = cv2.resize(blotch_lo, (iw, ih), interpolation=cv2.INTER_CUBIC)
+        # Wipe the upsample-lattice with a post-upsample blur (camera-res
+        # smoothing). Without this the 8-px-period harmonic stays visible.
+        blotch_lo = cv2.GaussianBlur(blotch_lo, (0, 0), s * 1.5)
+        # Mid-frequency mottle on top — denser sampling + post-blur
         blotch_mid = rng.normal(
-            0, 5.0, (ih // (4 * s), iw // (4 * s))
+            0, 4.0, (ih // (2 * s), iw // (2 * s))
         ).astype(np.float32)
-        blotch_mid = cv2.GaussianBlur(blotch_mid, (0, 0), 2)
-        blotch_mid = cv2.resize(blotch_mid, (iw, ih), interpolation=cv2.INTER_LINEAR)
+        blotch_mid = cv2.GaussianBlur(blotch_mid, (0, 0), 1.2)
+        blotch_mid = cv2.resize(blotch_mid, (iw, ih), interpolation=cv2.INTER_CUBIC)
+        blotch_mid = cv2.GaussianBlur(blotch_mid, (0, 0), s * 0.8)
         img += (blotch_lo + blotch_mid)[:, :, np.newaxis]
 
         # Antibody-distribution gradient on western blots: real ECL membranes
@@ -437,31 +461,74 @@ class GelDocSim:
         # === Bright-band halo / bloom ===
         # Real ECL westerns and EtBr UV photos exhibit a luminous halo
         # around saturated bands due to scattering in the camera lens
-        # and (for film) light spread within the emulsion. We synthesise
-        # this by extracting the band signal above background, blurring
-        # it heavily, and adding it back additively. Skip for Coomassie
-        # (subtractive stain — bands are dark, no light scattering).
+        # and (for film) light spread within the emulsion.
+        #
+        # v3 bug: bands above intensity ~1.0 produced pixel values >255
+        # which np.clip-ed to 255 BEFORE bloom convolved, so a "1×" and
+        # "50×" band looked identical. Measured peak luminance lane 1
+        # (1×) = 248.3, lane 5 (50×) = 250.3 — a 50× sample gain produced
+        # 0.8% more brightness. Bloom FWHM grew 30→36 px (20%) instead
+        # of the expected 2-3× growth.
+        #
+        # v4: defer the 0-255 clip until after the bloom; let the band
+        # signal stay un-clipped through the convolution so genuinely
+        # over-loaded bands generate proportionally larger bloom. Also
+        # add a third super-wide veil (15σ) at low strength for true
+        # "blown-out" bands — this is the diagnostic look of an
+        # overexposed Western.
         if self.gel_type in ("western", "agarose"):
             # Excess intensity above the lane background (per-channel)
+            # — DO NOT clip to 255 yet; bloom should see the full energy
             excess = img.astype(np.float32) - self._lane_bg.reshape(1, 1, 3)
             excess = np.clip(excess, 0, None)
-            # Two-scale glow: tight bright halo + wider soft bloom
+            # Three-scale glow: tight bright halo + wider soft bloom +
+            # super-wide veil for overloaded bands. The veil is intentionally
+            # weak (0.025) so a dim band only contributes a faint background
+            # but a hugely over-loaded band (excess > 1000) lights up several
+            # lane-widths around it.
             tight = cv2.GaussianBlur(excess, (0, 0), 1.5 * s)
             wide = cv2.GaussianBlur(excess, (0, 0), 5.0 * s)
-            img += 0.18 * tight + 0.10 * wide
+            veil = cv2.GaussianBlur(excess, (0, 0), 15.0 * s)
+            img += 0.18 * tight + 0.10 * wide + 0.025 * veil
 
-            # Saturation white-out: brightest band cores clip to near-white
-            # (CCD/film saturation). Compute per-pixel brightness and
-            # smoothly push the brightest pixels towards white.
+            # Saturation white-out with overshoot allowance: the
+            # *physical* saturated-pixel signal is whatever the bloom
+            # delivered (can exceed 255). Track the would-be over-bright
+            # pixels and force them to clip-white in a soft blob; the
+            # blob radius scales with the overshoot magnitude so a
+            # massively over-loaded band shows a wider "blown" core
+            # than a moderately bright one.
             lum = img.mean(axis=2)
-            sat_thresh = 200.0  # below this nothing changes
-            sat_strength = np.clip((lum - sat_thresh) / 50.0, 0, 1)
+            # Soft saturation knee starting at 220 (CCD knee), full
+            # white at 255+
+            sat_thresh = 220.0
+            sat_strength = np.clip((lum - sat_thresh) / 35.0, 0, 1)
             white = np.array([255, 255, 250], dtype=np.float32)
             for c in range(3):
                 img[:, :, c] = (
                     img[:, :, c] * (1 - sat_strength)
                     + white[c] * sat_strength
                 )
+
+            # Overshoot bloom: any pixel that would have exceeded 255
+            # *in the un-clipped composite* spreads a small puddle of
+            # saturated-white into adjacent pixels (charge bleed on a
+            # CCD; emulsion saturation halo on film). Detect overshoot
+            # via the lum image > 255 (rare unless overloaded), blur to
+            # spread the puddle, then push toward white.
+            if lum.max() > 255:
+                overshoot = np.clip(lum - 255.0, 0, None).astype(np.float32)
+                # Wider spread for larger overshoot (charge bleed grows
+                # super-linearly with over-saturation)
+                puddle = cv2.GaussianBlur(overshoot, (0, 0), 3.0 * s)
+                # Scale puddle to a 0-1 mask, push the affected pixels
+                # toward 250-255 white
+                puddle_norm = np.clip(puddle / 30.0, 0, 1)
+                for c in range(3):
+                    img[:, :, c] = (
+                        img[:, :, c] * (1 - 0.85 * puddle_norm)
+                        + white[c] * 0.85 * puddle_norm
+                    )
 
         # === Transilluminator vignette ===
         # UV transilluminators / blot imagers have non-uniform illumination
@@ -668,6 +735,27 @@ class GelDocSim:
             ).ravel()
             band_2d *= col_wobble[np.newaxis, :]
 
+        # v4: Coomassie granularity. Real Bradford-stained protein bands
+        # show a punctate "speckle" within them from BSA/protein-dye
+        # precipitate, often a darker rim and lighter centre (donut-style
+        # bull's-eye). Add high-frequency multiplicative noise restricted
+        # to the dark-stain (Coomassie) pathway. Western/Agarose bands
+        # already use band_noise+lumps+col_wobble for fine texture.
+        if self.gel_type == "coomassie":
+            # Per-pixel speckle (small dye particles) — only inside the
+            # band footprint (band_2d > 0.05). Multiplicative on band_2d
+            # so it shifts subtraction depth, not background.
+            speckle = rng.normal(1.0, 0.18, band_2d.shape).astype(np.float32)
+            speckle = cv2.GaussianBlur(speckle, (0, 0), 0.6)
+            band_2d *= np.clip(speckle, 0.6, 1.4)
+            # Subtle dark rim: edges of the band slightly heavier stain
+            # than the centre (donut artefact from dye accumulation at
+            # the protein boundary). 1D vertical profile boost at edges.
+            if band_2d.shape[0] > 6:
+                rim = np.linspace(-1, 1, band_2d.shape[0], dtype=np.float32) ** 2
+                rim_boost = 1.0 + 0.18 * rim
+                band_2d *= rim_boost[:, None]
+
         # Apply band color
         for c in range(3):
             channel = img[y0:y1, x0:x1, c]
@@ -706,14 +794,62 @@ class GelDocSim:
         band_w = right - left - 4 * s
         cx = (left + right) // 2
 
-        # Per-lane loading variation
-        loading = 1.0 + rng.normal(0, 0.08)
+        # v4: per-lane loading multiplier comes from cached log-normal
+        # sample-prep variation so the same lane always loads consistently
+        # (and across-lane spread is visibly larger than v3's σ=0.08).
+        loading = float(self._lane_loading[lane_idx]) if lane_idx < len(self._lane_loading) else (
+            1.0 + rng.normal(0, 0.18)
+        )
 
         # Reference size for band width scaling
         all_sizes = [float(k) for k in condition.get("bands", {}).keys()]
         max_size = max(all_sizes) if all_sizes else 100
 
         bands = condition.get("bands", {})
+        # === v4: lane-spanning non-specific signal ("lane streak") ===
+        # Real ECL Westerns and EtBr DNA gels show a faint vertical streak
+        # down each loaded lane between the labelled bands — secondary
+        # antibody non-specific binding for ECL, ladder smearing / sample
+        # carry-over for EtBr. Coomassie skips this (subtractive — no glow
+        # below background).
+        if self.gel_type in ("western", "agarose") and bands:
+            total_signal = float(sum(bands.values())) * loading
+            if total_signal > 0.1:
+                # Streak runs from just below the well rim to just above the
+                # dye front. Soft Gaussian profile across the lane width.
+                streak_top = gel_top + int(0.04 * gel_h)
+                streak_bot = gel_top + int(0.93 * gel_h)
+                streak_h = streak_bot - streak_top
+                # Per-column Gaussian (centre-bright, edges dim) so streak
+                # stays inside the lane geometry
+                xs = np.arange(left, right).astype(np.float32) - cx
+                lane_half = max(1.0, (right - left) * 0.35)
+                lane_profile = np.exp(-0.5 * (xs / lane_half) ** 2)
+                # Vertical taper: brighter near the well, fades toward the
+                # dye front (matches direction of antibody/ladder migration)
+                ys = np.linspace(0, 1, streak_h, dtype=np.float32)
+                vert_profile = (1.0 - 0.6 * ys)
+                # Add some low-frequency wobble down the streak so it isn't
+                # a smooth gradient
+                wobble_n = max(4, streak_h // (8 * s))
+                wobble = rng.normal(1.0, 0.18, wobble_n).astype(np.float32)
+                wobble = cv2.GaussianBlur(wobble.reshape(-1, 1), (1, 5), 0).ravel()
+                wobble = cv2.resize(
+                    wobble.reshape(-1, 1), (1, streak_h),
+                    interpolation=cv2.INTER_LINEAR,
+                ).ravel()
+                vert_profile *= wobble
+                # Streak amplitude scales with loading (overloaded lanes
+                # streak more); cap so a heavily-loaded lane doesn't
+                # outshine a real band.
+                streak_amp = float(np.clip(total_signal * 0.035, 0.015, 0.10))
+                streak_2d = (vert_profile[:, None] * lane_profile[None, :]
+                             * streak_amp).astype(np.float32)
+                for c in range(3):
+                    img[streak_top:streak_bot, left:right, c] += (
+                        streak_2d * self._band_color[c] * 0.55
+                    )
+
         for mw_kda, rel_intensity in bands.items():
             mw_kda = float(mw_kda)
             dist = self._mw_to_distance(mw_kda) + mig_offset
@@ -724,7 +860,7 @@ class GelDocSim:
             size_factor = np.log10(max(mw_kda, 1)) / np.log10(max(max_size, 10))
             bh = max(2, int((2.5 + 2.0 * size_factor) * s))
 
-            # Scale intensity by loading and add noise
+            # Scale intensity by loading and add per-band noise
             intensity = rel_intensity * loading * (0.85 + rng.uniform(0, 0.3))
 
             # Higher loading = more smearing
