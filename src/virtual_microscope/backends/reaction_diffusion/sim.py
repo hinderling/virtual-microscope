@@ -276,20 +276,23 @@ class ReactionDiffusionSim(SimBase):
     def _render_bf_full(self) -> np.ndarray:
         """Brightfield: transmitted-light view of thin-film chemical reaction.
 
-        Real BZ/CIMA reactions viewed under transmitted light show:
-        - Strong contrast at developed wave fronts (near-white background to
-          dark-grey troughs in published photographs)
-        - Smooth, diffuse pattern boundaries from chemical diffusion
-        - Asymmetric DIC-like shading relief at concentration gradients
-        - Low-frequency background variation from film thickness unevenness
+        Real BZ/CIMA reactions viewed under transmitted light (e.g. Wikipedia
+        "Belousov-Zhabotinsky reaction in dish", Mario Markus's photographs)
+        show smooth, fluid wave fronts with continuous gradients — not the
+        woodcut-with-Sobel-edges look the previous v1 render produced. The
+        DIC relief and Laplacian halo were each saturating their clip bands,
+        creating black outlines around every blob (visible in v2-before:
+        spirals row had "lily pad" edge artifacts).
 
-        The mapping percentile-stretches V to its current dynamic range so
-        that low-amplitude presets (spots, stripes) remain visible — not just
-        the high-amplitude ones (spirals).
+        v2: heavier upstream chemical-diffusion blur (sigma 1.2 → 2.0) so
+        binary-looking V boundaries become smooth gradients before the
+        sigmoid; DIC and Laplacian coefficients dropped ~3× and clipped
+        tighter so they add subtle relief instead of dominating.
         """
-        # Smooth the concentration fields slightly (chemical diffusion blur)
-        # to avoid overly sharp binary boundaries
-        v_smooth = cv2.GaussianBlur(self.V.astype(np.float32), (0, 0), 1.2)
+        # Smooth the concentration fields more aggressively (chemical
+        # diffusion blur) to avoid sharp binary-looking boundaries that the
+        # downstream sigmoid would amplify into hard edges.
+        v_smooth = cv2.GaussianBlur(self.V.astype(np.float32), (0, 0), 2.0)
 
         # Percentile stretch: map the current V distribution to the full
         # transmitted-light contrast range. Without this, the sigmoid is
@@ -303,12 +306,12 @@ class ReactionDiffusionSim(SimBase):
         else:
             v_norm = np.clip((v_smooth - v_lo) / (v_hi - v_lo), 0.0, 1.0)
 
-        # Soft sigmoid on the normalized field: keeps smooth transitions
-        # while producing punchy contrast where pattern is actually present.
-        v_sig = 1.0 / (1.0 + np.exp(-7.0 * (v_norm - 0.45)))
+        # Gentler sigmoid (slope 5 vs old 7) preserves smooth gradient ramps
+        # in the transition regions instead of snapping to binary.
+        v_sig = 1.0 / (1.0 + np.exp(-5.0 * (v_norm - 0.45)))
 
         # Transmitted light: V-rich regions absorb more (darker).
-        # Wider range: background ~205, pattern troughs ~55  (~60% modulation)
+        # Background ~205, pattern troughs ~55 (~60% modulation, unchanged).
         base = 205.0 - v_sig * 150.0
 
         # Low-frequency background variation (film thickness, illumination)
@@ -319,18 +322,20 @@ class ReactionDiffusionSim(SimBase):
         bg_noise = cv2.GaussianBlur(bg_noise, (0, 0), 8.0)
         base += bg_noise * 5.0  # ~2-3% amplitude variation
 
-        # Asymmetric DIC-like shading: directional gradient creates
-        # bright-on-one-side, dark-on-other relief appearance.
-        # Apply on the normalized field so relief stays consistent across
-        # presets regardless of absolute V magnitude.
+        # Subtle DIC-like shading. v1 had coefficient 0.7*90=63 clipped ±22 —
+        # at typical Sobel magnitudes this saturated the clip band on every
+        # wave-front edge, creating the etched-woodcut look. Drop ~3× and
+        # tighten the clip so it stays a hint of relief, not a hard rim.
         grad_x = cv2.Sobel(v_norm, cv2.CV_32F, 1, 0, ksize=3)
         grad_y = cv2.Sobel(v_norm, cv2.CV_32F, 0, 1, ksize=3)
-        dic_relief = (grad_x + grad_y) * 0.7 * 90
-        base += np.clip(dic_relief, -22, 22)
+        dic_relief = (grad_x + grad_y) * 22.0
+        base += np.clip(dic_relief, -8, 8)
 
-        # Faint refractive halo at sharp wavefronts (phase-like edge enhancement)
+        # Faint refractive halo. v1 had coeff 35 clipped ±12 — also
+        # dominant. Drop to coeff 12 clipped ±5 so wave fronts have a
+        # whisper of edge enhancement, not a Laplacian sharpening filter.
         laplacian_v = cv2.Laplacian(v_norm, cv2.CV_32F, ksize=3)
-        base += np.clip(laplacian_v * 35, -12, 12)
+        base += np.clip(laplacian_v * 12.0, -5, 5)
 
         combined = np.clip(base, 0, 255).astype(np.uint8)
         img = cv2.cvtColor(combined, cv2.COLOR_GRAY2BGR)
