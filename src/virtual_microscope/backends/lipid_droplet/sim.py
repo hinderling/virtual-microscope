@@ -122,7 +122,19 @@ class LipidDropletSim(DynamicVoronoiSim):
                 ly = cy + r_place * np.sin(angle)
                 lx = float(np.clip(lx, 2, self.width - 2))
                 ly = float(np.clip(ly, 2, self.height - 2))
-                intensity = float(np.clip(rng.normal(intensity_mean, intensity_std), 80, 255))
+                # v5c: per-droplet intensity heterogeneity. Real BODIPY
+                # brightness scales with TG content (Spangenburg 2011
+                # PMC3180081 fig 2; Listenberger 2007 fig 4) — within
+                # one cell some LDs are dim (50-130) while nascent /
+                # TG-rich LDs saturate. Use a log-normal so the long
+                # tail produces the bright-bead-on-dimmer-cluster look.
+                lognorm_log_mean = float(np.log(max(1.0, intensity_mean)))
+                lognorm_log_sigma = max(0.30,
+                    float(intensity_std) / max(1.0, float(intensity_mean)))
+                intensity = float(np.clip(
+                    rng.lognormal(mean=lognorm_log_mean, sigma=lognorm_log_sigma),
+                    50.0, 255.0,
+                ))
 
                 # Non-overlapping constraint (LDs don't fuse in healthy cells)
                 overlap = False
@@ -156,7 +168,14 @@ class LipidDropletSim(DynamicVoronoiSim):
                     ld_radius = float(rng.uniform(r_micro_lo, r_micro_hi * 0.85))
                     lx = float(np.clip(cx + r_place * np.cos(angle), 2, self.width - 2))
                     ly = float(np.clip(cy + r_place * np.sin(angle), 2, self.height - 2))
-                    intensity = float(np.clip(rng.normal(intensity_mean, intensity_std), 80, 255))
+                    intensity = float(np.clip(
+                        rng.lognormal(
+                            mean=float(np.log(max(1.0, intensity_mean))),
+                            sigma=max(0.30,
+                                float(intensity_std) / max(1.0, float(intensity_mean))),
+                        ),
+                        50.0, 255.0,
+                    ))
                     # Allow partial overlap (centres at >= 0.4 sum-of-radii).
                     too_close = False
                     for existing in droplets:
