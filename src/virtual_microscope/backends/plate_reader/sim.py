@@ -61,8 +61,13 @@ ASSAY_PRESETS = {
         "wavelength_reference": None,
         "units": "RLU",
         "blank_value": 50,
-        "max_value": 50000,
-        "noise_cv": 0.05,
+        # v4: max bumped from 50000 → 80000 RLU so well-prepped pos
+        # controls actually clip the PMT (Promega CellTiter-Glo TM287
+        # routinely reports >1e5 RLU on pos controls; analyst response
+        # is "lower the gain, re-read". Saturation flat-tops at 62000 cnt
+        # are now visible in the heatmap.
+        "max_value": 80000,
+        "noise_cv": 0.04,  # ~4% multiplicative reader CV (BMG spec)
         "layout": "dose_response",
     },
 }
@@ -281,21 +286,67 @@ class PlateReaderSim:
         return float(max(0, response))
 
     def _noisy_well(self, row, col, true_val, extra_cv=0.0):
-        """Apply heteroscedastic noise + reader-physics biases to one well.
+        """Apply heteroscedastic Poisson + multiplicative noise + biases.
 
-        Real assays are heteroscedastic: relative noise rises near the
-        baseline (read-noise floor) and falls as signal grows.  Model:
-            measured = (true * edge * gradient) * (1 + N(0, cv))
-                       + N(0, read_noise_floor)
-        where read_noise_floor is ~1% of max_val.
+        v4: PMT detection follows Poisson statistics (Sittampalam 2004
+        NCBI assay-guidance ch.5; Iversen et al. 2006 Assay Drug Dev
+        Technol 4:411-22). Real plate-reader noise has TWO independent
+        components, both heteroscedastic:
+
+          1. PMT shot noise: variance proportional to detected photons,
+             so sigma_shot = sqrt(N_photons) in counts. The relative CV
+             therefore SHRINKS as signal grows: 1/sqrt(N). For a 50000-RLU
+             well CV_shot ~0.45%; for a 100-RLU well CV_shot ~10%.
+          2. Multiplicative reader noise: pipetting volume, well-to-well
+             chromogen variation, lamp flicker. Constant CV regardless of
+             signal level (~3-5% per BMG / Molecular Devices specs).
+
+        Plus a small additive read-noise / dark-current floor (PMT dark
+        count rate; typical 10-50 cnt for luminescence, well below the
+        v3-era 1%-of-max value that destroyed neg-control SNR).
+
+        Model:
+            measured = (true * edge * gradient) * (1 + N(0, cv_mult))
+                       + N(0, sqrt(true * edge * gradient * shot_gain))
+                       + N(0, dark_floor)
+
+        shot_gain converts "signal counts" into "photons that produced
+        them": for absorbance (intensity-ratio measurement) the effective
+        shot scaling is small — the relevant statistic is really the
+        photon count at the detector, which is large even for OD~2.
+        For luminescence the encoded counts ARE photons, so shot_gain=1.
         """
         rng = self._rng
         cv = self._noise_cv + extra_cv
         edge = self._edge_factor[row, col]
         gradient = self._reader_gradient[row, col]
-        floor = self._max_val * 0.01  # additive read-noise floor
-        val = (true_val * edge * gradient) * (1.0 + rng.normal(0, cv))
-        val += rng.normal(0, floor)
+        biased = true_val * edge * gradient
+
+        # 1. multiplicative reader noise (pipette, lamp, well variation)
+        val = biased * (1.0 + rng.normal(0, cv))
+
+        # 2. shot noise sigma proportional to sqrt(signal). Encoded-domain
+        # so we work in units of the assay output (OD or RLU) and convert
+        # via shot_gain.
+        if self._readout == "luminescence":
+            # 1 cnt = 1 photon to first order; sigma = sqrt(N) in counts.
+            shot_sigma = np.sqrt(max(biased, 0.0))
+        else:
+            # OD = -log10(I/I0); for I0 ~10^6 photons typical and OD ~1
+            # we have I~10^5 photons → sigma_I/I ~0.3% → sigma_OD ~0.0014.
+            # Approximated as: sigma_OD = 0.0015 * sqrt(biased / 0.5)
+            # so a 0.5-OD well has 0.15% relative shot noise, 2.0-OD has
+            # 0.3%. Negligible vs cv_mult for normal absorbance, but
+            # present for completeness.
+            shot_sigma = 0.0015 * np.sqrt(max(biased, 0.0) / 0.5)
+        val += rng.normal(0, shot_sigma)
+
+        # 3. dark-current / read-noise floor
+        if self._readout == "luminescence":
+            dark_floor = 30.0  # ~30 RLU PMT dark count (BMG / Berthold spec)
+        else:
+            dark_floor = 0.002  # ~0.002 OD photometric noise floor
+        val += rng.normal(0, dark_floor)
         return val
 
     def _generate_plate(self):
@@ -366,7 +417,7 @@ class PlateReaderSim:
                 self._outliers.append((row, col))
 
     def _apply_crosstalk(self, plate: np.ndarray) -> np.ndarray:
-        """v3: Well-to-well cross-talk for luminescence assays.
+        """v3 + v4: Well-to-well cross-talk for luminescence assays.
 
         Promega application note (2019), Berthold "Minimizing Crosstalk",
         BMG LABTECH "What is cross-talk?": white microplates leak 1-5% of
@@ -374,20 +425,40 @@ class PlateReaderSim:
         diagonally, through plate plastic. Black plates lower this by ~10x
         but our default is the standard white luminescence plate.
 
-        Implemented as a small convolution against a 3x3 cross-talk kernel.
-        Center weight = 1.0 (well keeps own signal). 4 neighbours each get
-        ~3% of their neighbour's signal added (so the well is the SUM of
-        its own signal + 4*3% from neighbours + 4*0.7% from diagonals
-        ≈ original signal + 14% leak). Clamped at boundaries.
+        v4: Crosstalk is ANISOTROPIC, not symmetric. Real plates have
+        manufacturing variation: well-wall thickness, polymer scattering
+        properties, and even the carriage-incident angle differ between
+        the four rook neighbours. BMG measurements (TM287 fig 3) show
+        20-40% variation between the four rook-leak ratios for a single
+        bright well. Per-direction (above/below/left/right) leak is
+        sampled independently; the result is a stable plate-wide kernel
+        that is roughly the right magnitude but breaks the symmetry that
+        would let a smart agent cancel leak with a single subtract-the-
+        mean step.
+
+        v4: The kernel is sampled ONCE per plate (not per neighbour),
+        so the asymmetry is a fixed pattern of the instrument — agents
+        could in principle calibrate it with a single bright-well plate.
+        That matches real instruments where the leak pattern IS reproducible
+        across runs.
         """
-        # rook + diagonal kernel (kept loose; clamped if user changed defaults)
         rng = np.random.default_rng(self._seed + 400)
-        rook = float(rng.uniform(0.025, 0.04))
-        diag = float(rng.uniform(0.005, 0.012))
+        # v4: 4 independent rook-leak fractions (anisotropic).
+        # Range tightened to literature 1.5-3.5% (BMG / Berthold typical
+        # white-plate spec for adjacent wells).
+        leak_above = float(rng.uniform(0.015, 0.035))
+        leak_below = float(rng.uniform(0.015, 0.035))
+        leak_left  = float(rng.uniform(0.015, 0.035))
+        leak_right = float(rng.uniform(0.015, 0.035))
+        # 4 independent diag-leak fractions (smaller, 0.4-1.2% per BMG)
+        diag_NE = float(rng.uniform(0.004, 0.012))
+        diag_NW = float(rng.uniform(0.004, 0.012))
+        diag_SE = float(rng.uniform(0.004, 0.012))
+        diag_SW = float(rng.uniform(0.004, 0.012))
         kernel = np.array([
-            [diag, rook, diag],
-            [rook, 1.0, rook],
-            [diag, rook, diag],
+            [diag_NW, leak_above, diag_NE],
+            [leak_left, 1.0, leak_right],
+            [diag_SW, leak_below, diag_SE],
         ], dtype=np.float64)
         out = np.zeros_like(plate)
         H, W = plate.shape
@@ -418,8 +489,12 @@ class PlateReaderSim:
         direction each row.
         """
         rng = np.random.default_rng(self._seed + 600)
-        # Total signal lost over the whole read (5-10% typical, BMG)
-        total_decay = float(rng.uniform(0.05, 0.10))
+        # Total signal lost over the whole read (8-15% typical for a
+        # 60-sec full-plate read of CellTiter-Glo; Promega TM287 fig 5
+        # shows ~10% over 60s after substrate addition. v4: widened upper
+        # range so the read-order tilt is visibly distinguishable from
+        # the spatial edge effect.
+        total_decay = float(rng.uniform(0.08, 0.15))
         H, W = plate.shape
         n_wells = H * W
         decay = np.ones((H, W), dtype=np.float64)
