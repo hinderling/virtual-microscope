@@ -60,8 +60,15 @@ from virtual_microscope._init_standard import load_cfg
 
 
 def create_sim(n_cells=20, seed=42, n_lyso_min=5, n_lyso_max=20, diffusion_rate=0.3, width=512, height=512, internal_scale=4, **kwargs) -> LysosomeSim:
-    """Create a LysosomeSim for lysosome imaging."""
-    return LysosomeSim(
+    """Create a LysosomeSim for lysosome imaging.
+
+    The returned sim has its ``enable_lysosomes`` method wrapped so that
+    callers (including showcase.py) automatically get the realism v2-v4
+    upgrades (perinuclear bias + cytoplasmic baseline + lognormal
+    heterogeneity + soft elliptical nuclei + per-cell brightness).
+    Without this wrap, only ``setup_lysosome()`` would benefit.
+    """
+    sim = LysosomeSim(
         n_cells=n_cells,
         width=width,
         height=height,
@@ -73,6 +80,24 @@ def create_sim(n_cells=20, seed=42, n_lyso_min=5, n_lyso_max=20, diffusion_rate=
         internal_scale=internal_scale,
         textured_nuclei=True,
     )
+    _install_realism_wrap(sim)
+    return sim
+
+
+def _install_realism_wrap(sim):
+    """Wrap LysosomeSim.enable_lysosomes so realism passes apply automatically."""
+    original = sim.enable_lysosomes
+
+    def wrapped(*args, **kwargs):
+        result = original(*args, **kwargs)
+        _apply_perinuclear_bias_and_heterogeneity(sim)
+        sim._render_hooks[sim._lyso_mode_id] = _make_render_hook(sim)
+        sim._extra_channels[sim._lyso_mode_id]["image"] = (
+            sim._render_hooks[sim._lyso_mode_id]()
+        )
+        return result
+
+    sim.enable_lysosomes = wrapped
 
 
 def _apply_perinuclear_bias_and_heterogeneity(sim, perinuclear_fraction=0.65,
@@ -288,7 +313,8 @@ def _make_render_hook(sim, baseline_intensity=22.0, baseline_noise_amp=5.0,
 def setup_lysosome(n_cells=20, seed=42, n_lyso_min=5, n_lyso_max=20, diffusion_rate=0.3, **kwargs):
     """Programmatic setup — .cfg is single source of truth for devices/channels.
 
-    See module docstring for realism notes.
+    See module docstring for realism notes. ``create_sim`` wraps
+    ``enable_lysosomes`` so the realism pass applies automatically.
     """
     sim = create_sim(n_cells=n_cells, seed=seed, n_lyso_min=n_lyso_min, n_lyso_max=n_lyso_max, diffusion_rate=diffusion_rate)
     core = load_cfg(sim, Path(__file__).parent / "lysosome.cfg")
@@ -302,13 +328,4 @@ def setup_lysosome(n_cells=20, seed=42, n_lyso_min=5, n_lyso_max=20, diffusion_r
         intensity_std=20.0,
         diffusion_rate=diffusion_rate,
     )
-    # Realism pass: perinuclear bias + lognormal size/intensity heterogeneity,
-    # then swap in a richer render hook with cytoplasmic baseline + filled-disk
-    # puncta that survive the 4x INTER_AREA downsample.
-    _apply_perinuclear_bias_and_heterogeneity(sim)
-    sim._render_hooks[sim._lyso_mode_id] = _make_render_hook(sim)
-    # Force a re-render of the cached image so the first snap reflects the
-    # new puncta distribution + baseline (the original enable_lysosomes()
-    # render is now stale).
-    sim._extra_channels[sim._lyso_mode_id]["image"] = sim._render_hooks[sim._lyso_mode_id]()
     return core, sim
