@@ -161,6 +161,22 @@ class CalciumSim(SimBase):
         # Default pacemakers: ensure tissue always has activity
         self.add_pacemakers(n=3, period=150)
 
+    # ── Exposure override ──
+    # The base SimBase._apply_exposure halves fluo modes vs BF: fluo uses
+    # 0.01 * exposure (no clamp), BF uses min(0.02 * exposure, 2.0). At the
+    # default exposure=50 fluo caps at 0.5x → grey 127 max. Real GCaMP6s
+    # active-cell signal (Chen 2013 Nature) and mScarlet3 E-cadherin
+    # junctions (Bindels 2024) routinely saturate the 8-bit detector —
+    # active-wave GCaMP hits 240+, vertex-enriched ZA junctions hit 230+.
+    # Override to use BF's clamp on all modes so the published 8-bit
+    # dynamic range is actually reachable. Lesson per RD v3 / yeast v6
+    # audit; calcium v5 confirmed: BEFORE GCaMP@exp=60 MAX=103, E-cad@60
+    # MAX=94 — both <50% saturation despite renderer emitting 240+.
+    def _apply_exposure(self, viewport: np.ndarray, exposure: float,
+                        intensity: float) -> np.ndarray:
+        scale = min(intensity * 0.02 * exposure, 2.0)
+        return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
+
     def _laplacian(self, Z: np.ndarray) -> np.ndarray:
         """Discrete Laplacian with no-flux boundary conditions."""
         padded = np.pad(Z, 1, mode='edge')
