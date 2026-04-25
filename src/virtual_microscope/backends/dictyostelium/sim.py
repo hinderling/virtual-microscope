@@ -577,7 +577,15 @@ class DictyosteliumSim(SimBase):
 
         yy, xx = np.ogrid[0:h, 0:w]
 
-        # --- Assign each pixel to the nearest pacemaker (Voronoi) ---
+        # --- Build soft pacemaker territory weights (no hard angular
+        # Voronoi cuts: real cAMP wave collisions destructively
+        # interfere over a finite distance, not at a sharp polygon
+        # edge). Each pacemaker gets a per-pixel weight = softmax over
+        # negative squared-distances. The temperature controls how
+        # tightly each pacemaker dominates its own basin; large
+        # temperature ⇒ fully shared, small ⇒ hard Voronoi. We pick a
+        # temperature on the order of (territory_radius / 6)² so the
+        # transition zone is ~1/3 of a typical territory radius wide.
         pm_positions = []
         pm_lookup = {}
         for px, py, _pt in self._pulse_history:
@@ -586,17 +594,26 @@ class DictyosteliumSim(SimBase):
                 pm_lookup[key] = len(pm_positions)
                 pm_positions.append((px, py))
 
-        if len(pm_positions) == 1:
-            nearest_pm = np.zeros((h, w), dtype=np.int32)
+        n_pm = len(pm_positions)
+        if n_pm == 1:
+            soft_territory = np.ones((1, h, w), dtype=np.float32)
         else:
-            min_dist_sq = np.full((h, w), np.inf, dtype=np.float32)
-            nearest_pm = np.zeros((h, w), dtype=np.int32)
+            # Stack squared distances per pacemaker
+            d2_stack = np.empty((n_pm, h, w), dtype=np.float32)
             for pm_idx, (px, py) in enumerate(pm_positions):
-                d2 = ((xx - px).astype(np.float32)) ** 2 + \
-                     ((yy - py).astype(np.float32)) ** 2
-                mask = d2 < min_dist_sq
-                min_dist_sq = np.where(mask, d2, min_dist_sq)
-                nearest_pm = np.where(mask, pm_idx, nearest_pm)
+                d2_stack[pm_idx] = (
+                    ((xx - px).astype(np.float32)) ** 2 +
+                    ((yy - py).astype(np.float32)) ** 2
+                )
+            # Softmax over negative scaled squared-distance with a
+            # temperature ~(W/8)² so the seam transition spans ~W/8 px
+            # on either side of the equidistant locus.
+            T = (self.width / 8.0) ** 2
+            scaled = -d2_stack / T
+            # Numerical stability: subtract max across pacemakers
+            scaled -= scaled.max(axis=0, keepdims=True)
+            exps = np.exp(scaled)
+            soft_territory = exps / np.maximum(exps.sum(axis=0, keepdims=True), 1e-6)
 
         # --- Render waves, respecting territories ---
         overlay = np.zeros((h, w), dtype=np.float32)
@@ -643,8 +660,10 @@ class DictyosteliumSim(SimBase):
 
             key = (round(px, 1), round(py, 1))
             pm_idx = pm_lookup[key]
-            territory = nearest_pm == pm_idx
-            overlay[territory] += ring[territory]
+            # Soft-territory weighting blends adjacent waves smoothly
+            # along their collision zone instead of cutting them at a
+            # hard angular boundary.
+            overlay += ring * soft_territory[pm_idx]
 
         overlay = np.clip(overlay, -6, 22)
 
