@@ -490,18 +490,29 @@ class NeuronSim(SimBase):
 
         # Density target: ~0.25 puncta per world px ≈ 0.25/µm at 10x
         # (one punctum every ~4 world px of dendrite)
+        # v3: increased transverse jitter 1.0 → 2.5 (perpendicular to shaft).
+        # Real synaptic puncta sit at axon-dendrite contacts which scatter
+        # off-shaft when an axon crosses obliquely. Pure-line "beads on
+        # string" rendering was the dominant cheap-fakes signal at 100x.
         for neuron in self.neurons:
             for (x0, y0, x1, y1, w, is_dendrite) in neuron["segments"]:
                 if not is_dendrite:
                     continue
                 seg_len = np.hypot(x1 - x0, y1 - y0)
+                if seg_len < 1e-6:
+                    continue
+                # Unit perpendicular for transverse jitter
+                dxn, dyn = (x1 - x0) / seg_len, (y1 - y0) / seg_len
+                px_perp, py_perp = -dyn, dxn
                 n_puncta = rng.poisson(seg_len / 4.0)
                 for _ in range(n_puncta):
                     t = rng.uniform(0, 1)
-                    # Puncta sit on the dendrite shaft, jittered by ~1 px
-                    # (vesicle clusters at the synaptic cleft, not buried in shaft)
-                    px = x0 + t * (x1 - x0) + rng.normal(0, 1.0)
-                    py = y0 + t * (y1 - y0) + rng.normal(0, 1.0)
+                    # Anisotropic jitter: more perpendicular (axon crosses)
+                    # than along-shaft (uniform-density along dendrite)
+                    perp_off = rng.normal(0, 2.5)  # was 1.0 isotropic
+                    along_off = rng.normal(0, 0.8)
+                    px = x0 + t * (x1 - x0) + perp_off * px_perp + along_off * dxn
+                    py = y0 + t * (y1 - y0) + perp_off * py_perp + along_off * dyn
                     # Wide brightness distribution (vesicle pool variability).
                     # Floor raised 40→70 — below this, puncta sink into shot
                     # noise + haze floor and are physically undetectable.
@@ -817,6 +828,27 @@ class NeuronSim(SimBase):
             nucl_dy = int(nucl_off * np.sin(nucl_angle))
             cv2.circle(img, (isx + nucl_dx, isy + nucl_dy),
                        nucl_r, 55.0, -1, cv2.LINE_AA)
+
+            # v3: organelle inclusions (mitochondria, lipid droplets) in
+            # the perinuclear cytoplasm. Real phase-contrast neuron somata
+            # show 3-7 small darker dots scattered between the nucleus
+            # and membrane — phase-dense organelles. Without these the
+            # soma reads as a smooth grey disc with a pasted-on nucleus.
+            n_organelles = soma_rng.integers(3, 8)
+            for _ in range(n_organelles):
+                # Place in cytoplasm ring: between nuc_r and 0.92*sr*s
+                org_r_min = nuc_r + max(1, int(0.05 * sr * s))
+                org_r_max = max(org_r_min + 1, int(0.92 * sr * s))
+                org_dist = soma_rng.uniform(org_r_min, org_r_max)
+                org_angle = soma_rng.uniform(0, 2 * np.pi)
+                ox = int(isx + org_dist * np.cos(org_angle))
+                oy = int(isy + org_dist * np.sin(org_angle))
+                # Small dark dot (1-2 internal-px radius)
+                org_size = max(1, int(soma_rng.uniform(0.6, 1.6) * (s // 2 or 1)))
+                # Mitochondria are slightly darker than cytoplasm (~70 vs 85)
+                org_intensity = soma_rng.uniform(60, 78)
+                cv2.circle(img, (ox, oy), org_size, float(org_intensity),
+                           -1, cv2.LINE_AA)
 
         return np.clip(img, 0, 255).astype(np.uint8)
 
