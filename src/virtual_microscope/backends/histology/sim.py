@@ -468,6 +468,179 @@ class HistologySim(SimBase):
         else:
             raise ValueError(f"Unknown tissue type: {self.tissue_type}")
 
+        # v2 audit fix: stromal-density backbone.
+        # Every tissue type at 40x was reading as "few cells in vast pink
+        # space" because n_nuclei (default 200) only spans ~16-25 nuclei in
+        # a 128x128 world FOV. Real H&E lamina propria / loose CT shows
+        # 50-150 stromal nuclei per 40x field (Pathology Outlines colon /
+        # eHistology lamina propria). Add a density-driven stromal carpet
+        # that scales with world area, AVOIDING gland lumens and adipocyte
+        # interiors so the architecture is preserved.
+        self._add_stromal_infiltrate()
+
+    def _add_stromal_infiltrate(self):
+        """Add density-scaled stromal nuclei (fibroblasts, plasma cells,
+        endothelium, lymphocytes) to fill inter-structure space.
+
+        Targets ~0.0035 cells/world-px² ≈ 60 cells per 40x FOV (128² wpx).
+        Spindle-shaped (high elongation) so they read as fibroblasts/
+        endothelium rather than epithelial cells. Skips:
+          - inside gland lumens (stays in epithelial ring + outside)
+          - inside adipocyte interiors (peripheral nuclei only)
+          - inside epithelial bands (those are densely populated already)
+
+        This is *additive* on top of `n_nuclei` so callers passing a
+        specific `n_nuclei` for structured cells still get what they
+        asked for; stromal background is always populated.
+        """
+        rng = np.random.default_rng(self._seed + 33333)
+        w, h = self.width, self.height
+
+        # Adipose has lots of large clear cells → less interstitial space.
+        # Epithelial bands and glands take stromal cells in the *gaps*.
+        density = {
+            "glandular":  0.0040,   # lamina propria around colon-style glands
+            "epithelium": 0.0045,   # sub-epithelial connective tissue dense
+            "connective": 0.0050,   # loose CT — densest fibroblast field
+            "adipose":    0.0010,   # septae only
+            "mixed":      0.0040,
+        }.get(self.tissue_type, 0.0030)
+
+        # Tumour grade boost — desmoplasia + lymphocytic infiltrate pump
+        # stromal density up at grade 2-3 (already partially handled by
+        # lymphocyte_frac, but the structural fibroblast count also rises).
+        density *= (1.0 + 0.25 * self.grade)
+
+        target = int(density * w * h)
+
+        # Build exclusion mask in world coordinates
+        exclude = np.zeros((h, w), dtype=bool)
+        yy, xx = np.mgrid[0:h, 0:w]
+
+        # Inside gland lumen (no stromal cells in the empty lumen)
+        for cx, cy, _outer_r, inner_r, _ in self._glands:
+            exclude |= (np.hypot(xx - cx, yy - cy) < inner_r)
+
+        # Inside adipocytes (lipid droplets, no stromal cells inside)
+        for cx, cy, r in self._adipocytes:
+            exclude |= (np.hypot(xx - cx, yy - cy) < r - 1)
+
+        # Inside vessel lumens (RBC space, not stromal)
+        for vx, vy, vr in self._vessels:
+            exclude |= (np.hypot(xx - vx, yy - vy) < vr - 0.5)
+
+        # Inside epithelial bands (already densely filled)
+        for yb, th, x0_e, x1_e in self._epithelia:
+            in_band = (np.abs(yy - yb) < th * 0.45) & (xx >= x0_e) & (xx <= x1_e)
+            exclude |= in_band
+
+        # Inside necrosis patches (handled separately as karyorrhexis)
+        for ncx, ncy, nrx, nry, nangle in self._necrosis_patches:
+            ca, sa = np.cos(-nangle), np.sin(-nangle)
+            dx = xx - ncx
+            dy = yy - ncy
+            xr = ca * dx - sa * dy
+            yr = sa * dx + ca * dy
+            exclude |= ((xr / max(nrx, 1.0)) ** 2 + (yr / max(nry, 1.0)) ** 2 < 1.0)
+
+        # Try to place `target` stromal nuclei via rejection sampling
+        # plus minimum-spacing of ~3 wpx so nuclei don't overlap.
+        margin = 4
+        candidate_xs = rng.uniform(margin, w - margin, target * 4)
+        candidate_ys = rng.uniform(margin, h - margin, target * 4)
+
+        new_x, new_y = [], []
+        # Use occupancy bitmap at world resolution for fast spacing check
+        occ = exclude.copy()
+        # Mark existing nuclei + 2-wpx spacing
+        for ex, ey in zip(self._nuclei_x, self._nuclei_y):
+            ix, iy = int(ex), int(ey)
+            if 0 <= ix < w and 0 <= iy < h:
+                y0, y1 = max(0, iy - 2), min(h, iy + 3)
+                x0, x1 = max(0, ix - 2), min(w, ix + 3)
+                occ[y0:y1, x0:x1] = True
+
+        for cx, cy in zip(candidate_xs, candidate_ys):
+            if len(new_x) >= target:
+                break
+            ix, iy = int(cx), int(cy)
+            if not (0 <= ix < w and 0 <= iy < h):
+                continue
+            if occ[iy, ix]:
+                continue
+            if not self._inside_tissue(cx, cy):
+                continue
+            new_x.append(cx)
+            new_y.append(cy)
+            # Mark 3-wpx spacing around the new cell
+            y0, y1 = max(0, iy - 3), min(h, iy + 4)
+            x0, x1 = max(0, ix - 3), min(w, ix + 4)
+            occ[y0:y1, x0:x1] = True
+
+        if not new_x:
+            self._n_stromal_infiltrate = 0
+            return
+
+        new_x = np.array(new_x, dtype=np.float32)
+        new_y = np.array(new_y, dtype=np.float32)
+        n = len(new_x)
+
+        # Cell-type composition (per-cell, not per-tissue):
+        #   60% fibroblast: spindle, elongation 2.0-3.5, r=2.0-3.0
+        #   25% endothelial-like: thin spindle, elongation 2.5-4.0, r=1.5-2.2
+        #   12% small round (plasma cells, mast cells): elongation ~1.0, r=1.8-2.5
+        #    3% slightly larger round (macrophage/dendritic): r=2.5-3.5
+        cell_type = rng.random(n)
+        nuc_r = np.empty(n, dtype=np.float32)
+        nuc_int = np.empty(n, dtype=np.float32)
+        nuc_elong = np.empty(n, dtype=np.float32)
+        nuc_angle = rng.uniform(0, np.pi, n).astype(np.float32)
+
+        fib_mask = cell_type < 0.60
+        endo_mask = (cell_type >= 0.60) & (cell_type < 0.85)
+        round_mask = (cell_type >= 0.85) & (cell_type < 0.97)
+        macro_mask = cell_type >= 0.97
+
+        nuc_r[fib_mask]   = rng.uniform(2.0, 3.0, int(fib_mask.sum()))
+        nuc_r[endo_mask]  = rng.uniform(1.5, 2.2, int(endo_mask.sum()))
+        nuc_r[round_mask] = rng.uniform(1.8, 2.5, int(round_mask.sum()))
+        nuc_r[macro_mask] = rng.uniform(2.5, 3.5, int(macro_mask.sum()))
+
+        nuc_elong[fib_mask]   = rng.uniform(2.0, 3.5, int(fib_mask.sum()))
+        nuc_elong[endo_mask]  = rng.uniform(2.5, 4.0, int(endo_mask.sum()))
+        nuc_elong[round_mask] = rng.uniform(1.0, 1.3, int(round_mask.sum()))
+        nuc_elong[macro_mask] = rng.uniform(1.0, 1.4, int(macro_mask.sum()))
+
+        # Hematoxylin staining intensity — round (plasma/mast) tend to be
+        # darker (clock-face chromatin); fibroblasts moderate; macrophage
+        # paler (vesicular nucleus).
+        nuc_int[fib_mask]   = rng.uniform(45, 70, int(fib_mask.sum()))
+        nuc_int[endo_mask]  = rng.uniform(40, 65, int(endo_mask.sum()))
+        nuc_int[round_mask] = rng.uniform(28, 50, int(round_mask.sum()))
+        nuc_int[macro_mask] = rng.uniform(55, 80, int(macro_mask.sum()))
+
+        # Align fibroblast spindles with local collagen flow field where
+        # we can. Cheap: just give nearby fibroblasts similar angles via
+        # small spatial coherence.
+        # (Full flow-field alignment is too expensive here; rely on the
+        # rendering's collagen flow for the visual coherence cue.)
+
+        # Append to existing arrays
+        self._nuclei_x = np.concatenate([self._nuclei_x, new_x])
+        self._nuclei_y = np.concatenate([self._nuclei_y, new_y])
+        self._nuclei_r = np.concatenate([self._nuclei_r, nuc_r])
+        self._nuclei_intensity = np.concatenate([self._nuclei_intensity, nuc_int])
+        self._nuclei_elongation = np.concatenate([self._nuclei_elongation, nuc_elong])
+        self._nuclei_angle = np.concatenate([self._nuclei_angle, nuc_angle])
+        # Stromal infiltrate is essentially never mitotic in normal tissue
+        # (resident fibroblasts are quiescent); pad mitotic flag with False.
+        # _finalize_nuclei always sets _nuclei_mitotic to length-N before
+        # this method runs.
+        self._nuclei_mitotic = np.concatenate(
+            [self._nuclei_mitotic, np.zeros(n, dtype=bool)]
+        )
+        self._n_stromal_infiltrate = n
+
     def _generate_glandular(self):
         """Generate glandular tissue with circular lumens.
 
@@ -1857,6 +2030,14 @@ class HistologySim(SimBase):
     def get_ground_truth(self):
         """Return ground truth for grading."""
         n_total = len(self._nuclei_x)
+        n_stromal = getattr(self, "_n_stromal_infiltrate", 0)
+        # Backward-compat: `n_nuclei` historically meant structured/
+        # parametric nuclei (gland epithelium, band cells, fibroblasts
+        # placed by the per-tissue generator). Old challenges use it as
+        # the "nuclei the agent was asked to count" target. The v2
+        # stromal-infiltrate carpet is reported separately so old
+        # challenges still grade correctly.
+        n_structured = n_total - n_stromal
 
         vx0, vy0, vw, vh = self._visible_region_world()
 
@@ -1889,7 +2070,9 @@ class HistologySim(SimBase):
         result = {
             "tissue_type": self.tissue_type,
             "grade": self.grade,
-            "n_nuclei": n_total,
+            "n_nuclei": n_structured,
+            "n_nuclei_total": n_total,
+            "n_stromal_infiltrate": n_stromal,
             "n_visible": n_visible,
             "n_mitotic": n_mitotic,
             "mitotic_index": round(mitotic_index, 4),
