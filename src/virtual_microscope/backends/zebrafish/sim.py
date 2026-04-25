@@ -278,6 +278,30 @@ class ZebrafishSim(SimBase):
                               .astype(np.float32))
         self._isv_seg_gain = np.clip(self._isv_seg_gain, 0.65, 1.35)
 
+        # Endothelial cell-body bright spots along DA and PCV.
+        # Real flk1:GFP at >=20x shows cell bodies as ~12-20 µm-spaced
+        # local brightness peaks along the vessel axis (one cell per
+        # ~15-25 µm of vessel; cell bodies brighter than the thin tube
+        # between them). We pre-compute their positions here and render
+        # them on top of the tapered vessel polyline.
+        # Real DA at 48 hpf has ~30 endothelial cells along the trunk
+        # length (Isogai et al. 2003); 18 ISVs => ~1.5 cells per segment.
+        n_da_cells = 32
+        da_cell_t = np.linspace(0.0, 1.0, n_da_cells)
+        da_cell_t += rng.uniform(-0.012, 0.012, n_da_cells)
+        self._da_cell_t = np.clip(da_cell_t, 0.0, 1.0)
+        self._da_cell_gain = np.clip(
+            1.0 + 0.35 * rng.standard_normal(n_da_cells), 0.55, 1.7
+        ).astype(np.float32)
+        # PCV slightly fewer, slightly larger cell bodies.
+        n_pcv_cells = 28
+        pcv_cell_t = np.linspace(0.0, 1.0, n_pcv_cells)
+        pcv_cell_t += rng.uniform(-0.014, 0.014, n_pcv_cells)
+        self._pcv_cell_t = np.clip(pcv_cell_t, 0.0, 1.0)
+        self._pcv_cell_gain = np.clip(
+            1.0 + 0.32 * rng.standard_normal(n_pcv_cells), 0.55, 1.65
+        ).astype(np.float32)
+
     def _generate_heart(self):
         """Looped two-chamber heart (48hpf): ovoid chambers, AV canal, bulbus."""
         rng = self._rng
@@ -855,19 +879,59 @@ class ZebrafishSim(SimBase):
         img = np.zeros((ih, iw), dtype=np.float32)
 
         def _draw_tapered_vessel(xs, ys, r_head, r_tail, gfp, op):
-            """Draw a vessel as a tapered, slightly wobbly polyline."""
+            """Draw a vessel as a tapered, slightly wobbly polyline.
+
+            Per-segment radius and intensity jitter break the perfect-
+            cylinder look of cv2.line; combined with the cell-body
+            spots drawn afterwards, the vessel reads as endothelial
+            tissue rather than a CAD pipe.
+            """
             n = len(xs)
             for k in range(n - 1):
                 t = k / max(n - 2, 1)  # 0 at head, 1 at tail
                 r_k = r_head + t * (r_tail - r_head)
-                # Slight intensity variation along length (endothelial cells)
-                jitter = 1.0 + 0.07 * np.sin(k * 1.7)
-                stroke = max(1, self._s(r_k))
+                # Local radius wobble: ±15% so the tube is not perfectly
+                # cylindrical. Beat-frequency-style superposition.
+                r_jit = 1.0 + (0.10 * np.sin(k * 0.9 + 1.3)
+                               + 0.08 * np.sin(k * 2.1 + 0.4))
+                # Intensity jitter (slow, separate phase) so brightness
+                # also varies along length.
+                jitter = 1.0 + (0.12 * np.sin(k * 1.7)
+                                + 0.08 * np.sin(k * 0.6 + 0.7))
+                stroke = max(1, self._s(r_k * r_jit))
                 cv2.line(img,
                          (self._s(xs[k]), self._s(ys[k])),
                          (self._s(xs[k + 1]), self._s(ys[k + 1])),
                          float(gfp * op * jitter), stroke * 2,
                          lineType=cv2.LINE_AA)
+
+        def _draw_endo_cells(xs, ys, r_head, r_tail, gfp, op,
+                             cell_ts, cell_gains):
+            """Stamp endothelial cell-body bright spots along a vessel.
+
+            Real flk1:GFP at >=20x shows local brightness peaks every
+            ~15-25 µm along DA/PCV (one peak per endothelial cell body).
+            We sample the parametric vessel midline at pre-computed
+            arc-length fractions and draw a small bright disc whose
+            radius is slightly larger than the local tube radius.
+            """
+            n = len(xs)
+            if n < 2:
+                return
+            for ct, cg in zip(cell_ts, cell_gains):
+                k_f = ct * (n - 1)
+                k0 = int(np.floor(k_f))
+                k1 = min(k0 + 1, n - 1)
+                a = k_f - k0
+                cx = xs[k0] * (1 - a) + xs[k1] * a
+                cy = ys[k0] * (1 - a) + ys[k1] * a
+                # Local tube radius
+                r_local = r_head + ct * (r_tail - r_head)
+                # Cell body slightly larger than the tube radius (1.15x)
+                rr = max(1, self._s(r_local * 1.15))
+                val = float(gfp * op * cg)
+                cv2.circle(img, (self._s(cx), self._s(cy)), rr,
+                           val, -1, lineType=cv2.LINE_AA)
 
         # Low-mag: wider extent to mimic max-projection survey view.
         is_low_mag = self.current_objectiv <= 10
@@ -878,6 +942,10 @@ class ZebrafishSim(SimBase):
             _draw_tapered_vessel(self._da_wobble_xs, self._da_wobble_ys,
                                  self._da_r_head, self._da_r_tail,
                                  self._da_gfp, da_op)
+            _draw_endo_cells(self._da_wobble_xs, self._da_wobble_ys,
+                             self._da_r_head, self._da_r_tail,
+                             self._da_gfp, da_op,
+                             self._da_cell_t, self._da_cell_gain)
 
         # ── PCV (tapered, wobbly, slightly wider than DA) ──
         pcv_op, _ = self._defocus_weight(
@@ -886,6 +954,10 @@ class ZebrafishSim(SimBase):
             _draw_tapered_vessel(self._pcv_wobble_xs, self._pcv_wobble_ys,
                                  self._pcv_r_head, self._pcv_r_tail,
                                  self._pcv_gfp, pcv_op)
+            _draw_endo_cells(self._pcv_wobble_xs, self._pcv_wobble_ys,
+                             self._pcv_r_head, self._pcv_r_tail,
+                             self._pcv_gfp, pcv_op,
+                             self._pcv_cell_t, self._pcv_cell_gain)
 
         # ── ISVs (Z varies along length, respects growth fraction).
         # Per-segment intensity gain models endothelial cell-body brightness
@@ -994,7 +1066,47 @@ class ZebrafishSim(SimBase):
                 dark_val = float(1.5 * max(0.0, 1.0 - rop))
                 cv2.circle(img, (rx, ry), rr, dark_val, -1, lineType=cv2.LINE_AA)
 
-        img += 1.5  # autofluorescence
+        # Tissue autofluorescence: low-frequency spatial variation rather
+        # than a flat pedestal. Real fli1:GFP at 10x shows faint
+        # body-shaped autofluorescence (yolk autofluorescence in green
+        # channel is well-documented); the previous flat +1.5 read as
+        # uniform black background outside the vessels. We bias the
+        # noise to follow the body texture so the dorsal/ventral edges
+        # look like actual tissue, not paper.
+        if not hasattr(self, "_gfp_autofluor"):
+            rng_g = np.random.default_rng(self._seed + 3333)
+            af_low = rng_g.normal(0, 1, (self.height, self.width)).astype(
+                np.float32)
+            af_low = cv2.GaussianBlur(af_low, (0, 0), sigmaX=18.0)
+            af_low = af_low / (af_low.std() + 1e-6)
+            self._gfp_autofluor = af_low
+        if s > 1:
+            af_int = cv2.resize(self._gfp_autofluor,
+                                (self._iw, self._ih),
+                                interpolation=cv2.INTER_LINEAR)
+        else:
+            af_int = self._gfp_autofluor
+        # Pedestal 2.0 + ±2.0 fluctuation = range 0..4 (~1.5% dyn range)
+        img += 2.0 + af_int * 2.0
+        # Yolk autofluorescence is brighter — scale by yolk-region weight.
+        # Yolk centred at world (290, 330), radius (95, 55).
+        if not hasattr(self, "_gfp_yolk_mask"):
+            ym = np.zeros((self.height, self.width), dtype=np.float32)
+            cv2.ellipse(ym,
+                        (int(self._yolk_cx), int(self._yolk_cy)),
+                        (int(self._yolk_rx * 0.85), int(self._yolk_ry * 0.85)),
+                        0, 0, 360, 1.0, -1)
+            ym = cv2.GaussianBlur(ym, (0, 0), sigmaX=10.0)
+            self._gfp_yolk_mask = ym
+        if s > 1:
+            ym_int = cv2.resize(self._gfp_yolk_mask, (self._iw, self._ih),
+                                interpolation=cv2.INTER_LINEAR)
+        else:
+            ym_int = self._gfp_yolk_mask
+        # Yolk autofluorescence: dim broad signal, attenuated by defocus
+        # because yolk is at z=-60 (far from typical focal planes).
+        yolk_op, _ = self._defocus_weight(self._yolk_z, extent=90.0)
+        img += ym_int * 6.0 * yolk_op
         return np.clip(img, 0, 255).astype(np.uint8)
 
     def _render_cardiac_gfp(self):
