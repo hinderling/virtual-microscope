@@ -198,8 +198,16 @@ class HemocytometerSim:
                 "brightness": self.rng.uniform(0.95, 1.0) if is_live
                               else self.rng.uniform(0.85, 1.0),
                 # Per-cell dye uptake (dead cells): real cultures show a
-                # spread from light to deep blue depending on permeability.
-                "dye_intensity": self.rng.uniform(0.7, 1.1),
+                # WIDE spread from pale lavender (recently permeabilised,
+                # low Trypan accumulation) through mid-blue to deep navy
+                # (long dead, full intracellular Trypan binding).  v3
+                # used (0.7, 1.1) which clustered near deep navy; v4
+                # uses Beta(2,1.4) over [0.35, 1.20] — biased toward the
+                # deep-stain end (most dead cells in a typical assay are
+                # fully stained) but with a meaningful pale tail (~15%
+                # below k=0.65) per Strober (2001 Curr Protoc Immunol
+                # Trypan exclusion) "graded uptake" descriptions.
+                "dye_intensity": float(0.35 + 0.85 * self.rng.beta(2.0, 1.4)),
                 "is_clumped": is_clumped,
             })
             placed += 1
@@ -519,13 +527,22 @@ class HemocytometerSim:
                 self._draw_live_cell_refractile(bgr, c, rng_tb)
             else:
                 # Dead cell — dye-stained: NAVY BLUE filled disk.
-                # Per-cell dye uptake spread (light → deep blue).
-                k = float(np.clip(c["dye_intensity"], 0.5, 1.2))
-                # Lighter staining = paler blue (mix toward background).
-                if k < 0.85:
-                    body_col = TB_DEAD_BODY * 0.5 + np.array([170, 130, 110]) * 0.5
-                else:
-                    body_col = TB_DEAD_BODY * (0.9 + 0.1 * k)
+                # v4: continuous gradient from pale lavender (k=0.35) to
+                # deep navy (k=1.20), no sharp 0.85 threshold.  We linearly
+                # interpolate between a dilute-stain "lavender" colour and
+                # the saturated TB_DEAD_BODY.  The pale endpoint sits near
+                # background luminance (~170 BGR) but with the same hue
+                # angle, matching the gradual blue → background fadeout
+                # that real Trypan blue shows in fresh-killed cells.
+                k = float(np.clip(c["dye_intensity"], 0.35, 1.20))
+                # Map k linearly to interpolation weight w ∈ [0.0, 1.0]
+                # (k=0.35 → w=0; k=1.20 → w=1).  w<~0.4 = pale lavender.
+                w = (k - 0.35) / 0.85
+                pale = np.array([170, 110, 90], dtype=np.float32)  # BGR pale steel-blue
+                body_col = pale * (1.0 - w) + TB_DEAD_BODY * w
+                # Slight extra darkening when fully stained.
+                if w > 0.7:
+                    body_col = body_col * (1.0 - 0.10 * (w - 0.7) / 0.3)
                 body_col = np.clip(body_col * c["brightness"], 0, 255)
                 # Filled body
                 cv2.ellipse(bgr, (x, y), (ax_a, ax_b), angle, 0, 360,
