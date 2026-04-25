@@ -11,27 +11,21 @@ from virtual_microscope._showcase_utils import (
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     """Return 4 visually compelling 512x512 RGB images of wound_healing.
 
-    1. Brightfield at t=0 — wound gap visible
+    1. Brightfield at t=0 — fresh scratch with bright bare-substrate
+       stripe + ragged tear edges + debris
     2. Nucleus fluorescence (green) at t=0
     3. Brightfield after stepping — wound closing
     4. Nucleus fluorescence after stepping — migration front
-    """
-    from virtual_microscope.backends.wound_healing import create_sim
 
-    sim = create_sim(n_cells=100, seed=seed, wound_width=120, migration_speed=2.0)
-    # Pre-equilibrate tissue
-    for _ in range(5):
-        sim.step(dt=1.0)
-    # Create vertical scratch wound
-    sim.create_wound(
-        shape="rectangle",
-        center=(256, 256),
-        size=(120, 512),
-        jagged=0.2,
+    Uses ``setup_wound_healing`` (not ``create_sim``) so the v1 realism
+    overlay (substrate stripe, Becke halo, tear strands, macro debris)
+    is installed on the sim.
+    """
+    from virtual_microscope.backends.wound_healing import setup_wound_healing
+
+    core, sim = setup_wound_healing(
+        n_cells=100, seed=seed, wound_width=120, migration_speed=2.0,
     )
-    sim._bf_full = None
-    sim._nuc_full = None
-    sim._mem_full = None
 
     # 1 — Brightfield at t=0 (wound gap visible)
     bf0 = snap_channel(sim, mode=0, exposure=50.0)
