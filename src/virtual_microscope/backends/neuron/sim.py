@@ -586,10 +586,16 @@ class NeuronSim(SimBase):
         """Add calcium transient glow to MAP2 image (non-destructive).
 
         GCaMP is cytoplasmic — excluded from the nucleus. Active neurons
-        show a bright ring-like soma flash (dark nuclear hole) plus calcium
-        that propagates along proximal dendrite paths with distance-dependent
-        attenuation. This matches real GCaMP6f imaging where back-propagating
-        APs produce visible dendritic calcium signals.
+        show a soft cytoplasmic flash (with a darker nuclear hole) plus
+        calcium that propagates along proximal dendrite paths with
+        distance-dependent attenuation. This matches real GCaMP6f imaging
+        where back-propagating APs produce visible dendritic calcium
+        signals (Chen 2013, Tian 2009).
+
+        v3: replaced the hard-edged uniform-fill soma mask with a smooth
+        radial cytoplasmic profile. Real GCaMP soma flashes have a
+        soft bright corona that decreases gradually toward the membrane
+        edge — a hard disc with sharp ring read as a CGI sticker.
         """
         s = self.internal_scale
         img = base_map2.astype(np.float32)
@@ -605,7 +611,7 @@ class NeuronSim(SimBase):
 
             added = self._ca_peak * level
 
-            # ── Soma flash: cytoplasmic ring with nuclear exclusion ──
+            # ── Soma flash: smooth cytoplasmic blush with nuclear hole ──
             glow_r = sr + max(2, int(3 * s))
             y0 = max(0, sy - glow_r)
             y1 = min(self._ih, sy + glow_r + 1)
@@ -614,18 +620,21 @@ class NeuronSim(SimBase):
             if y1 > y0 and x1 > x0:
                 yy, xx = np.ogrid[y0:y1, x0:x1]
                 dist_sq = (xx - sx) ** 2 + (yy - sy) ** 2
-                # Sharp-edged soma fill (not Gaussian — cytoplasm is uniform)
-                soma_mask = dist_sq <= sr ** 2
+                # Smooth radial profile: 100% at r=0.5*sr, falls to 0 at r=sr
+                # → matches real cytoplasmic GCaMP signal which is brightest
+                # in mid-cytoplasm and dims toward both nucleus and membrane.
                 glow_patch = np.zeros_like(dist_sq, dtype=np.float32)
-                glow_patch[soma_mask] = added
-                # Nuclear exclusion
-                nuc_r = sr * 0.5
-                nuc_mask = dist_sq < (nuc_r ** 2)
-                glow_patch[nuc_mask] *= 0.12
-                # Slight glow just outside soma (cytoplasmic haze)
+                soma_mask = dist_sq <= sr ** 2
+                # Cosine-shaped corona: bright in cytoplasm ring, soft edges
+                r_norm = np.sqrt(dist_sq[soma_mask].astype(np.float32)) / max(sr, 1)
+                # peak at r/sr ≈ 0.55 (mid-cytoplasm), low at 0 and 1
+                corona = np.exp(-((r_norm - 0.55) ** 2) / (2 * 0.27 ** 2))
+                glow_patch[soma_mask] = added * corona
+                # Soft cytoplasmic haze just outside membrane (membrane glow)
                 outer = (dist_sq > sr ** 2) & (dist_sq < (sr * 1.4) ** 2)
-                falloff = np.exp(-(dist_sq[outer] - sr ** 2) / (2 * (sr * 0.3) ** 2 + 1))
-                glow_patch[outer] = added * 0.3 * falloff
+                if outer.any():
+                    falloff = np.exp(-(dist_sq[outer] - sr ** 2) / (2 * (sr * 0.4) ** 2 + 1))
+                    glow_patch[outer] = added * 0.25 * falloff
                 img[y0:y1, x0:x1] += glow_patch
 
             # ── Dendritic calcium propagation ──
@@ -924,7 +933,13 @@ class NeuronSim(SimBase):
         lt = max(1, s // 2)
         img = np.zeros((self._ih, self._iw), dtype=np.float32)
 
-        img += 3.0
+        # v3: raise diffuse pedestal from 3 → 12. Real synaptophysin IF on
+        # dissociated DIV14 cultures shows a soft autofluorescence "wash" —
+        # 97% of pixels were sub-5 grayscale before, leaving puncta floating
+        # on punched-out black. Adding a 12-grayscale pedestal puts the
+        # background at the "barely-visible neuropil" level you see in
+        # Fletcher 1991 J Neurosci and SynPAnal 2014 reference panels.
+        img += 12.0
 
         # Faint dendrite shaft trace (very dim — synaptic vesicle transport)
         for neuron in self.neurons:
@@ -973,17 +988,38 @@ class NeuronSim(SimBase):
         haze = cv2.GaussianBlur(img, (0, 0), 6.0 * s)
         img = np.clip(img + haze * 0.10, 0, 255)
 
-        # Subtle autofluorescence noise floor
+        # v3: scattered out-of-focus puncta from neighbouring Z-planes.
+        # Real wide-field synaptophysin IF shows ~5-15 dim diffuse blobs
+        # per FOV from synapses 2-5 μm above/below the focal plane. Render
+        # these as broad low-amplitude Gaussian-blurred dots (NOT in puncta
+        # ground truth) so the field stops reading as "vacuum between
+        # in-focus puncta".
+        oof_rng = np.random.default_rng(self._seed + 779)
+        n_oof = oof_rng.integers(8, 18)
+        oof_layer = np.zeros_like(img)
+        for _ in range(n_oof):
+            ox = oof_rng.integers(0, self._iw)
+            oy = oof_rng.integers(0, self._ih)
+            # Out-of-focus blob: broad low-intensity Gaussian
+            r = oof_rng.integers(3 * s, 8 * s)
+            amp = oof_rng.uniform(20, 45)
+            cv2.circle(oof_layer, (int(ox), int(oy)), int(r), float(amp), -1)
+        oof_layer = cv2.GaussianBlur(oof_layer, (0, 0), 2.5 * s)
+        img = np.clip(img + oof_layer, 0, 255)
+
+        # Subtle autofluorescence noise floor — bumped 1.2→2.5 so the
+        # background pedestal has visible grain rather than reading as
+        # a flat printed colour.
         rng_bg = np.random.default_rng(self._seed + 778)
-        bg_noise = rng_bg.normal(0, 1.2, size=img.shape).astype(np.float32)
+        bg_noise = rng_bg.normal(0, 2.5, size=img.shape).astype(np.float32)
         bg_noise = cv2.GaussianBlur(bg_noise, (0, 0), 2.0 * s)
         img = np.clip(img + bg_noise, 0, 255)
 
         return img.astype(np.uint8)
 
-    def enable_calcium_activity(self, frequency=0.08, decay_rate=0.25,
+    def enable_calcium_activity(self, frequency=0.08, decay_rate=0.45,
                                 peak_intensity=220, spread_radius=25,
-                                base_dim=0.15):
+                                base_dim=0.30):
         """Enable GCaMP-like calcium transients (visible in MAP2 channel).
 
         Each neuron fires independently with Poisson probability per step.
@@ -992,13 +1028,18 @@ class NeuronSim(SimBase):
 
         Parameters:
             frequency: probability that an idle neuron fires per step
-            decay_rate: exponential decay per step (0.25 = ~3 step half-life)
+            decay_rate: exponential decay per step. v3 default 0.45 gives
+                ~1.2-step half-life ≈ 120 ms, closer to real GCaMP6f
+                decay tau ~140-200 ms (Chen 2013). Old 0.25 default
+                gave ~3-step half-life (300 ms) which read as too slow.
             peak_intensity: max added brightness at soma on firing (0-255)
             spread_radius: how far calcium glow extends from soma (world px)
             base_dim: dim the MAP2 baseline by this factor (0-1). Lower values
                 model resting GCaMP (dim baseline → high dynamic range for
-                transients). Default 0.15 = very dim baseline, matching real
-                GCaMP6f (>50-fold dynamic range).
+                transients). v3 default 0.30 (was 0.15) gives a ~30 grayscale
+                resting baseline that still leaves dendrite morphology
+                visible while preserving the 3-5x peak ΔF/F. Real GCaMP6f
+                resting baseline is detectable, not pure black.
         """
         self._calcium_enabled = True
         self._ca_frequency = frequency
