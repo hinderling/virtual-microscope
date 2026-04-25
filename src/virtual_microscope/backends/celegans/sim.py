@@ -43,7 +43,12 @@ class CelegansSim(SimBase):
         speed: float = 40.0,
         wave_frequency: float = 0.6,
         wave_amplitude: float = 35.0,
-        wavelength: float = 200.0,
+        # v5: wavelength tuned to ~0.55 of body length so 1.7-1.8 full
+        # waves fit along the worm (Stephens et al. 2008 PLoS Comp Biol;
+        # Karbowski et al. 2008 PLoS ONE). Previous 200 px on a 250 px
+        # body gave only 1.25 wavelengths — adult crawling shows nearly
+        # 2 full bends.
+        wavelength: float = 140.0,
         seed: int = 42,
         fixed_dt: float = 0.0,
     ):
@@ -278,40 +283,74 @@ class CelegansSim(SimBase):
 
         self._time += dt
 
-        # Update turn dynamics
+        # v5: turn dynamics — softer + slower. The previous ±0.8 rad/s
+        # range gave a tightly looping random-walk trajectory (sinuosity
+        # ~5 over 40 steps) that doesn't look like real foraging crawl
+        # (Pierce-Shimomura et al. 1999 J Neurosci; sinuosity for
+        # exploring N2 worms ≈ 1.3-1.8 over the same timescale). Real
+        # locomotion is bias-direction stable for many seconds, with
+        # occasional Ω-turn / pirouette events. We model the gradual
+        # bias-drift only here; sharp reorientations could be added as
+        # a separate Poisson event in a future pass.
         self._turn_timer += dt
         if self._turn_timer >= self._next_turn_time:
-            # Start a new turn
-            self._turn_rate = self.rng.uniform(-0.8, 0.8)
-            self._next_turn_time = self.rng.uniform(3.0, 8.0)
+            self._turn_rate = self.rng.uniform(-0.18, 0.18)
+            self._next_turn_time = self.rng.uniform(6.0, 14.0)
             self._turn_timer = 0.0
 
         # Smooth turn decay
         self._heading += self._turn_rate * dt
-        self._turn_rate *= 0.98  # gentle decay
+        self._turn_rate *= 0.96  # decay slightly faster than v4
 
         # Advance phase (wave propagation) — temperature scales wave speed
         self._phase += 2 * np.pi * self.wave_frequency * dt * temp_factor
 
-        # Move head forward — temperature scales crawling speed
+        # v5: head undergoes a lateral sweep matching the body wave.
+        # Previously the head moved only along _heading, so the head
+        # trajectory was a smooth (sometimes looping) path with no
+        # wave imprint — but real C. elegans tracks on agar are visible
+        # sinusoidal grooves of width ≈ body diameter (Croll 1976;
+        # Berri et al. 2009 HFSP J). We track a *bias position* that
+        # drifts forward in the heading direction, and offset the head
+        # by a smooth lateral sway about that bias. This guarantees the
+        # head sweeps as a continuous sinusoid (not a sawtooth from
+        # velocity-derivative integration).
         effective_speed = self.speed * temp_factor
-        self._head_pos[0] += effective_speed * np.cos(self._heading) * dt
-        self._head_pos[1] += effective_speed * np.sin(self._heading) * dt
+        if not hasattr(self, "_bias_pos"):
+            self._bias_pos = self._head_pos.copy()
+        fwd_x = np.cos(self._heading)
+        fwd_y = np.sin(self._heading)
+        perp_x = -np.sin(self._heading)
+        perp_y = np.cos(self._heading)
+        self._bias_pos[0] += effective_speed * fwd_x * dt
+        self._bias_pos[1] += effective_speed * fwd_y * dt
+        # Head lateral sway ≈ 0.18 × wave_amplitude — keeps the agar
+        # track wave-width similar to body width (real worm tracks are
+        # ~1–1.5 body widths peak-to-peak).
+        sway = 0.18 * self.wave_amplitude * np.sin(-self._phase)
+        self._head_pos[0] = self._bias_pos[0] + perp_x * sway
+        self._head_pos[1] = self._bias_pos[1] + perp_y * sway
 
-        # Boundary reflection (soft — reverse heading near edges)
+        # Boundary reflection (soft — reverse heading near edges).
+        # Reflect both the head and the bias-position so they stay in
+        # sync after a wall bounce.
         margin = 200
         if self._head_pos[0] < margin:
             self._heading = np.pi - self._heading + self.rng.uniform(-0.3, 0.3)
             self._head_pos[0] = margin
+            self._bias_pos[0] = margin
         elif self._head_pos[0] > self.width - margin:
             self._heading = np.pi - self._heading + self.rng.uniform(-0.3, 0.3)
             self._head_pos[0] = self.width - margin
+            self._bias_pos[0] = self.width - margin
         if self._head_pos[1] < margin:
             self._heading = -self._heading + self.rng.uniform(-0.3, 0.3)
             self._head_pos[1] = margin
+            self._bias_pos[1] = margin
         elif self._head_pos[1] > self.height - margin:
             self._heading = -self._heading + self.rng.uniform(-0.3, 0.3)
             self._head_pos[1] = self.height - margin
+            self._bias_pos[1] = self.height - margin
 
         # Update drug effects on locomotion
         self._update_drug_effect()
@@ -1136,6 +1175,9 @@ class CelegansSim(SimBase):
         """Reset worm to initial state. Optionally with a new seed."""
         super().reset(seed)
         self._head_pos[:] = [self.width / 2.0, self.height / 2.0]
+        # v5: bias_pos drifts forward with the heading; head sways
+        # laterally about it.
+        self._bias_pos = self._head_pos.copy()
         self._heading = self.rng.uniform(0, 2 * np.pi)
         self._phase = 0.0
         self._time = 0.0
