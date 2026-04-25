@@ -1155,14 +1155,17 @@ class DictyosteliumSim(SimBase):
         return np.clip(img, 0, 255).astype(np.uint8)
 
     def _render_camp(self) -> np.ndarray:
-        """Render cAMP reporter: field + wavefront band as fluorescence.
+        """Render cAMP reporter: per-cell baseline + diffusing field + wavefront band.
 
         Real Flamindo2 / Epac-FRET cAMP reporters in Dictyostelium show
         outwardly propagating wave bands matching the OD waves
         (Hashimura et al 2019 Comm Biol 2:34; Kuwayama 2018 Comm Biol).
-        We composite the diffusing per-cell field with the same
-        wavefront geometry used for the dark-field OD overlay so the
-        reporter channel shows recognisable expanding ring waves.
+        We composite three contributions:
+          1. constitutive cytoplasmic reporter on every cell (so cells
+             stay visible between waves — Flamindo2 is expressed even
+             at baseline cAMP, just dim)
+          2. diffusing field from recently-excited cells
+          3. propagating OD-wave overlay (the bright wavefront band)
 
         Background has low autofluorescence noise.
 
@@ -1176,8 +1179,80 @@ class DictyosteliumSim(SimBase):
             territories in the OD overlay → soften by adding a small
             Gaussian blur on the wavefront sum so neighbouring waves
             fade into each other instead of meeting at a polygon edge.
+
+        v8: two surviving cheap-fakes after the b49f839 fluo MAX cap
+        lift:
+          - cells were INVISIBLE in the cAMP-reporter channel between
+            waves (raw max ~5 cnt at 40x on a real cell at t=0).
+            Real Flamindo2-expressing Dicty has constitutive cytoplasmic
+            reporter visible at baseline cAMP. Add per-cell baseline
+            body fill (~80 cnt body, brighter when excited) so cells
+            stay visible.
+          - peak cAMP signal during a wavefront passage maxed at ~176
+            cnt (wave_pos clipped at 22 × scale 8) — well below the 230
+            ceiling the fluo MAX fix unlocked. Bump wave overlay scale
+            to 12.0 and lift active-cell amplitude on excited cells so
+            peak passage hits saturation. Validates Hashimura 2019
+            Flamindo2 movies where the wavefront band saturates the
+            sensor at peak.
         """
-        # Per-cell deposited field (point sources at excited cells).
+        s = self.internal_scale
+
+        # ── 1. Per-cell baseline reporter (constitutive Flamindo2) ──
+        # Cells are visible between waves at baseline cAMP. Excited
+        # cells (currently firing) are brighter than non-excited.
+        body_layer = np.zeros((self._ih, self._iw), dtype=np.float32)
+        for i in range(self.n_cells):
+            cx = self._s(self._cell_x[i])
+            cy = self._s(self._cell_y[i])
+            cell_rng = np.random.default_rng(int(i) * 1373 + 11)
+            # Lognormal expression heterogeneity (Flamindo2 expression
+            # varies cell-to-cell after transfection).
+            expr_var = float(np.clip(cell_rng.lognormal(0.0, 0.40), 0.4, 2.2))
+            if self._cell_excited[i]:
+                base_int = 175 * expr_var  # firing cell: bright
+            elif self._cell_state[i] == self.STATE_AGGREGATED:
+                base_int = 105 * expr_var  # mound cell
+            elif self._cell_state[i] == self.STATE_STREAMING:
+                base_int = 90 * expr_var
+            else:
+                base_int = 70 * expr_var   # quiescent cell
+
+            contour = self._amoeboid_contour(i)
+            if contour is not None:
+                cv2.fillPoly(body_layer, [contour], float(base_int))
+                # Nuclear exclusion: dim hole inside cell (Flamindo2 is
+                # cytoplasmic; nucleoplasm has lower reporter signal).
+                axes, angle_deg = self._cell_shape(i)
+                nuc_r = max(2, int(min(axes) * 0.32))
+                ang = angle_deg * np.pi / 180.0
+                nuc_axes = (
+                    nuc_r,
+                    max(2, int(nuc_r * cell_rng.uniform(0.55, 0.85))),
+                )
+                cv2.ellipse(
+                    body_layer,
+                    (cx, cy),
+                    nuc_axes,
+                    float(angle_deg + cell_rng.uniform(-15, 15)),
+                    0, 360,
+                    float(base_int * 0.35),
+                    -1,
+                    lineType=cv2.LINE_AA,
+                )
+            else:
+                r = max(2, self._s(self._cell_size[i]))
+                cv2.circle(body_layer, (cx, cy), r, float(base_int), -1,
+                           lineType=cv2.LINE_AA)
+
+        # Soft glow halo so cells survive 4× downsample at 10x without
+        # banded fillPoly artefacts (same trick as the GFP renderer).
+        glow = cv2.GaussianBlur(
+            body_layer, (0, 0), max(1.0, s * 1.6),
+            borderType=cv2.BORDER_REFLECT,
+        )
+
+        # ── 2. Diffusing field from recently-excited cells ──
         # Pre-blur at NATIVE field resolution to round off the 1-cell box
         # deposits so they don't appear as pixel squares post-upscale.
         field_smooth = cv2.GaussianBlur(
@@ -1186,27 +1261,31 @@ class DictyosteliumSim(SimBase):
         )
         field_norm = np.clip(field_smooth * self._camp_reporter_gain / 8.0, 0, 1.0)
         field_8bit = (field_norm * 200).astype(np.float32)
-        img = cv2.resize(field_8bit, (self._iw, self._ih),
-                         interpolation=cv2.INTER_CUBIC)
+        field_up = cv2.resize(field_8bit, (self._iw, self._ih),
+                              interpolation=cv2.INTER_CUBIC)
 
-        # Wavefront band — mirrors OD overlay so the reporter shows the
-        # same expanding rings.  Only the bright (positive) part of the
-        # OD overlay is used; the precursor dark dip is OD-specific
-        # (cell rounding) and not a reporter feature.
+        # Compose: cell bodies + soft glow + diffusing field.
+        img = body_layer + glow * 0.45 + field_up
+
+        # ── 3. Wavefront band (propagating ring) ──
+        # Mirrors OD overlay so the reporter shows the same expanding
+        # rings. Only the bright (positive) part is used; the precursor
+        # dark dip is OD-specific (cell rounding) and not a reporter
+        # feature.
         wave = self._compute_od_wave_overlay()
         if wave is not None:
             wave_pos = np.maximum(wave, 0).astype(np.float32)
             # Soften Voronoi territory seams: small Gaussian feather so
             # waves from adjacent pacemakers blend into each other along
             # the collision boundary instead of meeting at a hard edge.
-            # ~3 internal-px sigma fades the seam without losing the
-            # ring shape.
             wave_pos = cv2.GaussianBlur(
-                wave_pos, (0, 0), max(1.0, self.internal_scale * 0.75),
+                wave_pos, (0, 0), max(1.0, s * 0.75),
                 borderType=cv2.BORDER_REFLECT,
             )
-            # Scale: peak OD ~22 → reporter band peak ~180
-            img = img + (wave_pos * 8.0 * self._camp_reporter_gain).astype(np.float32)
+            # v8 scale bump: 8.0 → 12.0 so peak (clipped at 22) yields
+            # ~265 cnt → clipped to 255, ensuring wavefront hits sensor
+            # ceiling per Hashimura 2019 Flamindo2 movies.
+            img = img + (wave_pos * 12.0 * self._camp_reporter_gain).astype(np.float32)
 
         # Autofluorescence + read noise
         noise = self._noise_rng.normal(0, 1.5, (self.height, self.width)).astype(np.float32)
