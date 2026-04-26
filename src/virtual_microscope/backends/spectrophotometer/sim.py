@@ -184,6 +184,19 @@ class SpectrophotometerSim:
         self._time += dt
         self._history.append((self._time, self._a340.copy()))
 
+    def step_autonomous(self, dt: float = None) -> None:
+        """No-op for the spectrophotometer backend.
+
+        The backend is event-driven — each agent snap advances exactly
+        `dt_per_snap_s` of sim time via `step()` inside `snap_frame()`.
+        We must NOT also tick the reaction in the RealtimeEngine
+        background thread, otherwise high-substrate cuvettes deplete
+        before the agent connects (caught on ch598 r1, agent message
+        2026-04-26).
+        """
+        # Intentionally do nothing.
+        return
+
     # ── State device hookup (called by ChannelDevice / SimServer) ─────
 
     def _update_mode(self) -> None:
