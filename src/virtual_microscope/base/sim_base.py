@@ -428,6 +428,33 @@ class SimBase(ABC):
             return tuple(z)
         return tuple(zi + si for zi, si in zip(z, sample))
 
+    def _active_off_axis_led_direction(self) -> tuple:
+        """Resolve the active OffAxisLED state to a (dx_unit, dy_unit)
+        unit-vector tuple. Returns (0.0, 0.0) when no OffAxisLED
+        device is registered (the common case — most backends don't
+        have one) or when the device is at state 0 ("Off"). The
+        renderer hook short-circuits on the zero vector, so this is
+        backwards-compatible across all 36 backends.
+
+        The OffAxisLEDDevice pushes the parsed unit-vector at the
+        ``direction`` key alongside ``state``/``label`` on every state
+        change, so this resolver is just dict-lookup.
+        """
+        oa = (self.state_devices.get("OffAxisLED")
+              if hasattr(self, "state_devices") else None)
+        if not oa:
+            return (0.0, 0.0)
+        d = oa.get("direction")
+        if d is not None:
+            return tuple(d)  # type: ignore[return-value]
+        # Fallback: parse from label (covers any non-device producer).
+        label = oa.get("label") or oa.get("Label")
+        try:
+            from virtual_microscope.devices.state import OffAxisLEDDevice
+            return OffAxisLEDDevice.parse_label(label)
+        except Exception:
+            return (0.0, 0.0)
+
     def set_sample_aberration(self, coeffs):
         """Pre-load a baseline 5-element Zernike-coefficient tuple
         representing sample-induced wavefront error. Read by

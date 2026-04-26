@@ -540,3 +540,71 @@ class DeformableMirrorDevice(GenericStateDevice):
                     "zernike": self.parse_label(self._current_label),
                 }
             })
+
+
+class OffAxisLEDDevice(GenericStateDevice):
+    """Off-axis LED illumination source for single-shot autofocus.
+
+    Maps to the Pinkard 2019 deep-learning single-shot autofocus
+    paper. Geometry: when the LED is biased off the optical axis (not
+    in standard Köhler position), an out-of-focus sample plane appears
+    laterally translated in the image — the translation magnitude
+    scales linearly with signed defocus, and the translation direction
+    matches the LED's offset direction. A single image carries enough
+    information to regress the *signed* defocus (above vs below focus)
+    in one shot, without the Z-sweep required by gradient-magnitude
+    autofocus.
+
+    States:
+      0 = "Off"   — standard on-axis Köhler illumination (no shift).
+      1 = "On_+x" — LED biased on the +x side; defocus shifts image +x.
+      2 = "On_-x" — LED biased on the -x side; defocus shifts image -x.
+      3 = "On_+y" — defocus shifts image +y.
+      4 = "On_-y" — defocus shifts image -y.
+
+    The renderer hook in ``SimBase`` reads the unit-direction tuple
+    pushed in the ``direction`` key alongside ``state``/``label``,
+    multiplies by signed defocus and a per-magnification coefficient,
+    and translates the viewport via ``cv2.warpAffine`` before the
+    optical-pipeline pass. Backwards-compatible: state 0 (default)
+    pushes ``(0.0, 0.0)`` so the renderer hook is a no-op.
+    """
+
+    MODES = {
+        0: "Off",
+        1: "On_+x",
+        2: "On_-x",
+        3: "On_+y",
+        4: "On_-y",
+    }
+
+    # Label → (dx_unit, dy_unit) unit vector. ``Off`` returns the
+    # zero vector so the renderer hook short-circuits.
+    DIRECTIONS = {
+        "Off":   (0.0, 0.0),
+        "On_+x": (1.0, 0.0),
+        "On_-x": (-1.0, 0.0),
+        "On_+y": (0.0, 1.0),
+        "On_-y": (0.0, -1.0),
+    }
+
+    def __init__(self) -> None:
+        super().__init__("OffAxisLED", self.MODES)
+
+    @classmethod
+    def parse_label(cls, label: str | None) -> tuple[float, float]:
+        """Translate a label to a 2-element unit-direction tuple."""
+        if not label:
+            return (0.0, 0.0)
+        return cls.DIRECTIONS.get(label, (0.0, 0.0))
+
+    def update_microscope_simulation(self) -> None:
+        bridge = bridge_module.GLOBAL_BRIDGE
+        if bridge is not None:
+            bridge.update_state({
+                self._name: {
+                    "state": str(self._current_state),
+                    "label": self._current_label,
+                    "direction": self.parse_label(self._current_label),
+                }
+            })
