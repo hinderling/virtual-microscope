@@ -267,6 +267,53 @@ class SimBase(ABC):
     # LED's offset angle.
     OFF_AXIS_SHIFT_PER_UM: float = 1.5
 
+    def _active_rotation_angle_rad(self) -> float:
+        """Resolve the active RotationStage state to an angle in radians.
+        Returns 0.0 when no RotationStage device is registered (the common
+        case) or when the device is at state 0 ("0"). The renderer hook
+        short-circuits on |angle| < 1e-6, so this is backwards-compatible
+        across all 36 backends.
+
+        The RotationStageDevice pushes the parsed angle at the
+        ``angle_rad`` key alongside ``state``/``label`` on every state
+        change, so this resolver is just dict-lookup.
+        """
+        rs = (self.state_devices.get("RotationStage")
+              if hasattr(self, "state_devices") else None)
+        if not rs:
+            return 0.0
+        a = rs.get("angle_rad")
+        if a is not None:
+            return float(a)
+        # Fallback: parse from label.
+        label = rs.get("label") or rs.get("Label")
+        try:
+            from virtual_microscope.devices.state import RotationStageDevice
+            return RotationStageDevice.parse_label(label)
+        except Exception:
+            return 0.0
+
+    def _apply_sample_rotation(self, img: np.ndarray) -> np.ndarray:
+        """Rotate the viewport in 2D about its centre by the active
+        RotationStage angle. Foundation-only: a 2D affine rotation is
+        geometrically right for thin-layer specimens (voronoi tissue,
+        yeast colonies) but does NOT model true 3D sample-orientation
+        rotation. Z-stack backends (volvox, zebrafish, organoid) will
+        eventually need a per-depth re-projection — tracked as a
+        follow-up wakeup; until those backends opt in, the
+        RotationStage is only wired on voronoi.
+
+        No-op when angle ~ 0 so all 36 backends without a RotationStage
+        device see byte-equivalent behavior.
+        """
+        angle_rad = self._active_rotation_angle_rad()
+        if abs(angle_rad) < 1e-6:
+            return img
+        h, w = img.shape[:2]
+        angle_deg = float(np.degrees(angle_rad))
+        M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
+        return cv2.warpAffine(img, M, (w, h), borderMode=cv2.BORDER_REPLICATE)
+
     def _apply_off_axis_lateral_shift(self, img: np.ndarray) -> np.ndarray:
         """Translate the viewport by a vector proportional to signed
         defocus and the off-axis-LED unit direction. No-op when the
@@ -622,6 +669,7 @@ class SimBase(ABC):
         viewport = self._crop_fov(full)
         viewport = self._apply_defocus(viewport)
         viewport = self._apply_off_axis_lateral_shift(viewport)
+        viewport = self._apply_sample_rotation(viewport)
         viewport = self._apply_pipeline(viewport, exposure)
         viewport = self._apply_exposure(viewport, exposure, intensity)
         return self._finalize_output(viewport)

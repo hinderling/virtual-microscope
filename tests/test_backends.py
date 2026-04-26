@@ -365,3 +365,56 @@ class TestOffAxisLEDLateralShift:
         shift, _ = cv2.phaseCorrelate(ref, pos)
         assert shift[1] > 4.0, f"+y shift too small: {shift[1]:.2f}"
         assert abs(shift[0]) < 1.0, f"+y leaked into x: {shift[0]:.2f}"
+
+
+# ── RotationStage device unit tests ───────────────────────────────────
+
+
+class TestRotationStage:
+    """RotationStage must produce a sign- and orientation-correct 2D
+    rotation about the FOV centre, and identity at angle 0."""
+
+    def _voronoi_with_rotation(self, state: int):
+        from virtual_microscope import setup_voronoi
+        core, sim = setup_voronoi(n_cells=20, seed=42)
+        core.setState("RotationStage", state)
+        core.snapImage()
+        return np.asarray(core.getImage())
+
+    def test_state0_byte_equiv_to_no_device(self):
+        # State 0 (angle 0) must produce a snap byte-identical to a
+        # fresh sim without ever touching the device.
+        from virtual_microscope import setup_voronoi
+        core1, _ = setup_voronoi(n_cells=20, seed=42)
+        core1.snapImage()
+        ref = np.asarray(core1.getImage())
+        rotated = self._voronoi_with_rotation(0)
+        assert int(np.abs(ref.astype(int)
+                          - rotated.astype(int)).max()) == 0
+
+    def test_180_matches_np_rot90_within_tolerance(self):
+        # State 4 (180°) ≈ np.rot90(ref, 2). Allow some bilinear-
+        # interpolation variance via mean-diff threshold; the test
+        # validates the *orientation convention*, not pixel-exactness.
+        ref = self._voronoi_with_rotation(0)
+        rot180 = self._voronoi_with_rotation(4)
+        np_rot180 = np.rot90(ref, 2)
+        # Centre-crop to avoid BORDER_REPLICATE edge pixels.
+        h, w = ref.shape[:2]
+        cy, cx = h // 4, w // 4
+        a = rot180[cy:-cy, cx:-cx].astype(int)
+        b = np_rot180[cy:-cy, cx:-cx].astype(int)
+        mean_diff = float(np.abs(a - b).mean())
+        assert mean_diff < 15.0, (
+            f"180° rotation diverges from np.rot90 by {mean_diff:.2f} "
+            f"ADU/px in centre crop")
+
+    def test_each_angle_differs_from_state0(self):
+        # All 7 non-zero states must produce visibly-different images.
+        ref = self._voronoi_with_rotation(0)
+        for s in range(1, 8):
+            rotated = self._voronoi_with_rotation(s)
+            mean_diff = float(np.abs(ref.astype(int)
+                                     - rotated.astype(int)).mean())
+            assert mean_diff > 1.0, (
+                f"state {s} produced no rotation: mean diff {mean_diff:.2f}")

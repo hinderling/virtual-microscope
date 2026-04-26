@@ -24,6 +24,7 @@ from virtual_microscope.devices.state import (
     FluidicsDevice,
     DeformableMirrorDevice,
     OffAxisLEDDevice,
+    RotationStageDevice,
 )
 from virtual_microscope.devices.sim_server import SimServer
 
@@ -47,5 +48,6 @@ __all__ = [
     "FluidicsDevice",
     "DeformableMirrorDevice",
     "OffAxisLEDDevice",
+    "RotationStageDevice",
     "SimServer",
 ]

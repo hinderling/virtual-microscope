@@ -174,7 +174,8 @@ class SimulationBridge:
         # devices (Filter Wheel, Channel, Objective) keep their existing
         # behavior because they only affect the render path through
         # `_apply_pipeline` which fires per-snap.
-        if "Modality" in dict_state or "DeformableMirror" in dict_state:
+        if ("Modality" in dict_state or "DeformableMirror" in dict_state
+                or "RotationStage" in dict_state):
             invalidate = getattr(self._sim, "_invalidate_render_cache", None)
             if callable(invalidate):
                 invalidate()

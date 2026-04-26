@@ -608,3 +608,73 @@ class OffAxisLEDDevice(GenericStateDevice):
                     "direction": self.parse_label(self._current_label),
                 }
             })
+
+
+class RotationStageDevice(GenericStateDevice):
+    """Continuous-rotation specimen stage (8 discrete labelled angles).
+
+    Maps to He 2020 (smart rotation light-sheet), Royer 2016
+    (AutoPilot 5-axis alignment), McDole 2018 (adaptive imaging
+    mouse embryo) — papers where a sample-rotation θ axis becomes
+    a real action knob alongside XYZ. The 8 quantised angles
+    (0/45/90/.../315°) match how every other state device exposes
+    a finite, agent-discoverable action space; a continuous-angle
+    subclass can layer on later if needed.
+
+    Foundation only: this wakeup ships the device + a 2D affine
+    placeholder rotation in the renderer (``cv2.warpAffine`` about
+    the FOV centre). That's geometrically right for thin-layer
+    specimens (voronoi tissue, yeast colonies) but obviously wrong
+    for 3D Z-stack backends (volvox, zebrafish, organoid). Real
+    sample-orientation rotation that re-projects per-depth content
+    lands when those backends explicitly opt in. Until then the
+    device is wired only on voronoi.
+
+    Bridge protocol:
+        update_state({
+            "RotationStage": {
+                "state": "<n>", "label": "<degrees>",
+                "angle_rad": <float, radians>,
+            }
+        })
+
+    Backwards-compatible: state 0 (default) pushes ``angle_rad=0.0``
+    so the renderer hook short-circuits and all 36 backends without
+    a RotationStage in their cfg see no behavior change.
+    """
+
+    MODES = {
+        0: "0",
+        1: "45",
+        2: "90",
+        3: "135",
+        4: "180",
+        5: "225",
+        6: "270",
+        7: "315",
+    }
+
+    def __init__(self) -> None:
+        super().__init__("RotationStage", self.MODES)
+
+    @classmethod
+    def parse_label(cls, label: str | None) -> float:
+        """Translate a degree-string label to radians."""
+        if not label:
+            return 0.0
+        try:
+            import math
+            return math.radians(float(label))
+        except (TypeError, ValueError):
+            return 0.0
+
+    def update_microscope_simulation(self) -> None:
+        bridge = bridge_module.GLOBAL_BRIDGE
+        if bridge is not None:
+            bridge.update_state({
+                self._name: {
+                    "state": str(self._current_state),
+                    "label": self._current_label,
+                    "angle_rad": self.parse_label(self._current_label),
+                }
+            })
