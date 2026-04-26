@@ -397,3 +397,53 @@ class ModalityDevice(GenericStateDevice):
 
     def __init__(self) -> None:
         super().__init__("Modality", self.MODES)
+
+
+class FluidicsDevice(GenericStateDevice):
+    """Programmable multi-reservoir fluidics controller.
+
+    Generalises ``PerfusionPumpDevice`` from a single drug channel to
+    a labelled-reservoir model with dead-volume + settle-time kinetics
+    and a sticky live→fixed transition. Maps to the Almada 2019
+    NanoJ-Fluidics + Alvelid 2022 + Conrad 2011 + Lugagne 2024 +
+    Mahecic 2022 family of papers where the agent must alternate
+    reagent exchanges (live drug → wash → fix → multi-round STORM
+    probe rounds) under a realistic dead-volume budget.
+
+    Distinct device from PerfusionPumpDevice — both can coexist.
+    Backends that wear ``FluidicsDevice`` should:
+
+      1. Read ``state_devices["Fluidics"]`` for the active label.
+      2. On label change, snapshot a `_fluidics_arrived_at = sim_time
+         + dead_volume_s` so the new reagent's biology kicks in only
+         AFTER dead-volume has cleared.
+      3. Use exponential relaxation (tau ≈ settle_time_s / 3) for
+         smooth transitions.
+      4. On label == "fix", set a sticky `_fluidics_fixed = True`
+         flag and freeze step()-driven biology (cell motion, division,
+         drug response). Bleach + chromatic continue (consistent with
+         real fixed samples).
+
+    Reservoir vocabulary (extensible by subclass):
+      - "buffer"   : neutral baseline (default)
+      - "drug_A"   : primary drug effect (alias for legacy "Drug")
+      - "drug_B"   : secondary drug effect
+      - "wash"     : flush; biology relaxes to baseline
+      - "probe"    : multi-round imaging buffer (STORM/DNA-PAINT)
+      - "fix"      : fixative; biology freezes (sticky)
+    """
+
+    MODES = {
+        0: "buffer",
+        1: "drug_A",
+        2: "drug_B",
+        3: "wash",
+        4: "probe",
+        5: "fix",
+    }
+
+    DEFAULT_DEAD_VOLUME_S: float = 5.0
+    DEFAULT_SETTLE_TIME_S: float = 30.0
+
+    def __init__(self) -> None:
+        super().__init__("Fluidics", self.MODES)

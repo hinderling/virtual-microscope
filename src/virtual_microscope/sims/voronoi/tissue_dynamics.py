@@ -618,6 +618,80 @@ class DynamicVoronoiSim(VoronoiSim):
         tau = 3.0
         self._perfusion_migration_factor = current + (target - current) * min(1.0, dt / tau)
 
+    def _sync_fluidics_state(self, dt: float = 1.0):
+        """Sync drug + fixation state with the Fluidics device label.
+
+        FluidicsDevice generalises PerfusionPumpDevice to a labelled-
+        reservoir model (buffer / drug_A / drug_B / wash / probe / fix).
+        On reagent change the new label's biology takes effect after
+        a dead-volume period (default 5 s sim-time), then exponentially
+        relaxes to the new target with tau ≈ settle_time/3.
+
+        ``fix`` is sticky: once set, ``self._fluidics_fixed = True``
+        until sim is reconstructed. step() callers should early-return
+        when ``self._fluidics_fixed`` is True (cell motion / division /
+        drug response stop; bleach + chromatic continue, matching real
+        fixed samples).
+
+        If both Perfusion and Fluidics are wired on a backend, Fluidics
+        wins (it's the more expressive controller).
+        """
+        fl = self.state_devices.get("Fluidics", {})
+        if not isinstance(fl, dict):
+            return
+        label = fl.get("label") or fl.get("Label") or "buffer"
+
+        # Sticky fix latch
+        if label == "fix":
+            self._fluidics_fixed = True
+            return
+
+        # Track reagent transition for dead-volume / settle dynamics
+        prev_target = getattr(self, "_fluidics_target_label", "buffer")
+        if label != prev_target:
+            self._fluidics_target_label = label
+            self._fluidics_arrived_at = self._time + 5.0  # dead_volume_s
+            return  # skip biology update during dead-volume period
+
+        # After dead-volume cleared, biology kicks in
+        if self._time < getattr(self, "_fluidics_arrived_at", 0.0):
+            return
+
+        # Map label → biology
+        drug_on = label in ("drug_A", "drug_B")
+        if self._transloc_enabled:
+            self._transloc_drug_active = drug_on
+        if hasattr(self, "_sg_stress_active"):
+            self._sg_stress_active = drug_on
+
+        # Drug_B has anti-migratory effect; drug_A has pro-migratory
+        if label == "drug_A":
+            target = 2.0
+        elif label == "drug_B":
+            target = 0.3
+        elif label == "wash":
+            target = 1.0  # decay back to baseline
+        elif label == "probe":
+            target = 1.0
+            self._probe_active = True
+        else:  # buffer
+            target = 1.0
+            self._probe_active = False
+
+        current = getattr(self, "_perfusion_migration_factor", 1.0)
+        tau = 3.0  # sim-seconds (settle_time_s / ~10)
+        self._perfusion_migration_factor = current + (target - current) * min(1.0, dt / tau)
+
+    def get_fluidics_state(self) -> dict:
+        """Return current Fluidics device state for GT scoring."""
+        return {
+            "label": getattr(self, "_fluidics_target_label", "buffer"),
+            "is_fixed": getattr(self, "_fluidics_fixed", False),
+            "probe_active": getattr(self, "_probe_active", False),
+            "time_since_exchange": max(
+                0.0, self._time - getattr(self, "_fluidics_arrived_at", 0.0)),
+        }
+
     def _apply_translocation(self, dt: float = 1.0):
         """Update nuclear fraction based on drug state."""
         if not self._transloc_enabled:
@@ -883,6 +957,14 @@ class DynamicVoronoiSim(VoronoiSim):
         4. Handle division and apoptosis
         5. Recompute Voronoi tessellation
         """
+        # Fluidics fixation latch: skip biology updates entirely once
+        # the sample has been fixed. Bleach + chromatic continue
+        # downstream because they live in the render pipeline, not
+        # step(). Matches real PFA-fixed sample behavior.
+        if getattr(self, "_fluidics_fixed", False):
+            self._time += dt  # advance clock so dose-budget still ticks
+            return
+
         # Scale effective dt by temperature factor
         temp_factor = self._temp_rate_factor()
         effective_dt = dt * temp_factor
@@ -914,6 +996,7 @@ class DynamicVoronoiSim(VoronoiSim):
 
         # Auto-couple Perfusion device to drug-dependent reporters
         self._sync_perfusion_drug_state(effective_dt)
+        self._sync_fluidics_state(effective_dt)
 
         # Drug-induced nuclear translocation (NF-kB, etc.)
         self._apply_translocation(effective_dt)
@@ -963,6 +1046,7 @@ class DynamicVoronoiSim(VoronoiSim):
 
         # Auto-couple Perfusion device to drug-dependent reporters
         self._sync_perfusion_drug_state(effective_dt)
+        self._sync_fluidics_state(effective_dt)
 
         # Translocation is drug-coupled (not SLM), so advance it
         self._apply_translocation(effective_dt)
