@@ -256,14 +256,46 @@ class SimBase(ABC):
 
     def _apply_pipeline(self, viewport: np.ndarray,
                         exposure: float) -> np.ndarray:
-        """Apply optical pipeline (noise, PSF, vignette, bleaching)."""
+        """Apply optical pipeline (noise, PSF, vignette, bleaching).
+
+        Looks up the active emission wavelength from the Filter Wheel
+        device label so OpticalPipeline can apply per-channel chromatic
+        aberration (LCA + axial-chromatic defocus). Pipelines without
+        a ``chromatic={...}`` config short-circuit on the wavelength
+        internally, so this is backwards-compatible — only backends
+        that opt-in get the new behavior.
+        """
         if self.mode in self._pipeline:
             pipe = self._pipeline[self.mode]
+            # mode=0 is brightfield (broadband illumination, no
+            # single-wavelength chromatic effect). Fluorescence modes
+            # (mode>=1) get the per-channel emission wavelength.
+            wl = self._active_wavelength_nm() if self.mode > 0 else 0.0
             if pipe.photobleach_rate > 0 and self.mode > 0:
-                viewport = pipe.apply_with_bleach(viewport, exposure_ms=exposure)
+                viewport = pipe.apply_with_bleach(
+                    viewport, exposure_ms=exposure, wavelength_nm=wl)
             else:
-                viewport = pipe.apply(viewport, exposure_ms=exposure)
+                viewport = pipe.apply(
+                    viewport, exposure_ms=exposure, wavelength_nm=wl)
         return viewport
+
+    def _active_wavelength_nm(self) -> float:
+        """Resolve the active Filter Wheel label to an emission wavelength.
+
+        Returns 0.0 (the OpticalPipeline's chromatic-off sentinel) when
+        no Filter Wheel device is registered, when the active label is
+        BF / phase-contrast, or when the label can't be parsed. Imports
+        the registry lazily so ``base/`` doesn't pull in ``pipeline/``
+        at module-import time.
+        """
+        fw = (self.state_devices.get("Filter Wheel")
+              if hasattr(self, "state_devices") else None)
+        if not fw:
+            return 0.0
+        label = fw.get("label") or fw.get("Label") or ""
+        from virtual_microscope.pipeline.fluorophores import wavelength_for_label
+        wl = wavelength_for_label(label)
+        return float(wl) if wl is not None else 0.0
 
     # ──────────────────────────────────────────────────────────
     # Auto-step
