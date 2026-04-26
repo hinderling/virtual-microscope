@@ -90,6 +90,31 @@ class NeuronSim(SimBase):
                 vignette=0.10, chromatic=chromatic_fl, rng_seed=seed + 602),
         }
 
+        # Modality profiles. STED depletion targets synaptophysin
+        # puncta only (mScarlet3 channel) — synaptic boutons are the
+        # right sub-diffraction target; MAP2-GFP shows dendritic
+        # morphology and doesn't reward STED depletion. Confocal is
+        # the moderate-detail middle ground for live MAP2 + synapsin
+        # co-imaging.
+        self._register_modality_profiles({
+            "widefield_scout": {
+                "psf_sigma_mult": 1.0,
+                "exposure_ceiling_ms": 200.0,
+                "bleach_rate_mult": 0.3,
+            },
+            "confocal": {
+                "psf_sigma_mult": 0.7,
+                "exposure_ceiling_ms": 500.0,
+                "bleach_rate_mult": 1.0,
+            },
+            "sted_burst": {
+                "psf_sigma_mult": 0.25,
+                "exposure_ceiling_ms": 50.0,
+                "bleach_rate_mult": 8.0,
+                "channels_allowed": ["mScarlet3(569/582)"],
+            },
+        })
+
         self._rng = np.random.default_rng(seed)
         self._generate_neurons(neuron_types)
 
