@@ -327,3 +327,14 @@ class PlateReaderChannelDevice(GenericStateDevice):
 
     def __init__(self) -> None:
         super().__init__("Channel", self.MODES)
+
+
+class SpectrophotometerChannelDevice(GenericStateDevice):
+    """Channel selector for spectrophotometer backend (rack visualisation
+    or spectral heatmap).
+    """
+
+    MODES = {0: "rack", 1: "spectrum"}
+
+    def __init__(self) -> None:
+        super().__init__("Channel", self.MODES)
