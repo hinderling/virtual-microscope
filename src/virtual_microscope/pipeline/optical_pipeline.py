@@ -150,7 +150,8 @@ class OpticalPipeline:
     # ---- Public API ----
 
     def apply(self, img: np.ndarray, exposure_ms: float = 50.0,
-              wavelength_nm: float = 0) -> np.ndarray:
+              wavelength_nm: float = 0,
+              psf_params: dict | None = None) -> np.ndarray:
         """Apply full optical pipeline to image (stateless — no photobleaching).
 
         Args:
@@ -158,13 +159,19 @@ class OpticalPipeline:
             exposure_ms: Exposure time in ms (affects noise level).
             wavelength_nm: Emission wavelength in nm (0 = skip chromatic effects).
                 Common values: DAPI=460, GFP=510, RFP=580, Cy5=670.
+            psf_params: Optional anisotropic-PSF dict from
+                ``zernike_to_psf_params``. When provided, replaces the
+                isotropic chromatic-sigma blur with an anisotropic
+                Gaussian + optional coma kernel. Defaults to None — all
+                pre-AO call sites pass nothing and behave byte-equivalent.
 
         Returns:
             Degraded image (uint8, same shape).
         """
         result = img.copy()
         psf_sigma = self._chromatic_psf_sigma(wavelength_nm)
-        result = self._apply_psf(result, sigma_override=psf_sigma)
+        result = self._apply_psf(result, sigma_override=psf_sigma,
+                                 psf_params=psf_params)
         result = self._apply_chromatic_lateral(result, wavelength_nm)
         result = self._apply_illumination(result)
         result = self._apply_vignette(result)
@@ -174,11 +181,14 @@ class OpticalPipeline:
         return result
 
     def apply_with_bleach(self, img: np.ndarray, exposure_ms: float = 50.0,
-                          wavelength_nm: float = 0) -> np.ndarray:
+                          wavelength_nm: float = 0,
+                          psf_params: dict | None = None) -> np.ndarray:
         """Apply pipeline with cumulative effects (photobleaching + focus drift).
 
         Each call may reduce signal (bleaching) and increase blur (focus drift).
-        Call reset_bleach() to start fresh.
+        Call reset_bleach() to start fresh. ``psf_params`` is the same
+        anisotropic-PSF dict as ``apply()``; when provided, the PSF
+        branch uses it instead of the isotropic chromatic-sigma path.
         """
         result = img.copy()
 
@@ -190,11 +200,13 @@ class OpticalPipeline:
         base_sigma = self._chromatic_psf_sigma(wavelength_nm)
         if self.focus_drift_rate > 0:
             effective_sigma = base_sigma + self._focus_drift_sigma
-            result = self._apply_psf(result, sigma_override=effective_sigma)
+            result = self._apply_psf(result, sigma_override=effective_sigma,
+                                     psf_params=psf_params)
             self._focus_drift_sigma += self.focus_drift_rate
             self._n_frames_applied += 1
         else:
-            result = self._apply_psf(result, sigma_override=base_sigma)
+            result = self._apply_psf(result, sigma_override=base_sigma,
+                                     psf_params=psf_params)
 
         result = self._apply_chromatic_lateral(result, wavelength_nm)
         result = self._apply_illumination(result)
@@ -369,15 +381,80 @@ class OpticalPipeline:
 
     # ---- Pipeline stages ----
 
-    def _apply_psf(self, img: np.ndarray, sigma_override: float | None = None) -> np.ndarray:
-        """Apply PSF convolution (Gaussian blur)."""
+    def _apply_psf(self, img: np.ndarray, sigma_override: float | None = None,
+                   psf_params: dict | None = None) -> np.ndarray:
+        """Apply PSF convolution (Gaussian blur, optionally anisotropic
+        + coma-skewed when ``psf_params`` is provided).
+
+        Two branches:
+          - ``psf_params is None`` (default, all pre-AO call sites):
+            isotropic Gaussian blur using ``sigma_override`` or
+            ``self.psf_sigma``. Byte-equivalent to the pre-AO behavior.
+          - ``psf_params is not None``: anisotropic Gaussian using
+            ``psf_params["sigma_x"]`` and ``["sigma_y"]``, optionally
+            convolved with a coma kernel built from ``coma_x`` /
+            ``coma_y``. ``shear`` is reserved for future astig_y
+            handling and currently no-ops.
+
+        With identity ``psf_params`` (sigma_x == sigma_y == base_sigma,
+        coma_x == coma_y == 0, shear == 0), the output matches the
+        scalar path within rounding.
+        """
+        if psf_params is not None:
+            sx = float(psf_params.get("sigma_x", 0.0))
+            sy = float(psf_params.get("sigma_y", 0.0))
+            coma_x = float(psf_params.get("coma_x", 0.0))
+            coma_y = float(psf_params.get("coma_y", 0.0))
+            if sx <= 0 and sy <= 0 and abs(coma_x) < 1e-3 and abs(coma_y) < 1e-3:
+                return img
+            # Anisotropic Gaussian. cv2 picks ksize from sigma when 0,
+            # so sx==sy is byte-equivalent to the scalar path.
+            kx = int(np.ceil(max(sx, 0.5) * 6)) | 1
+            ky = int(np.ceil(max(sy, 0.5) * 6)) | 1
+            kx = max(3, kx)
+            ky = max(3, ky)
+            out = cv2.GaussianBlur(img, (kx, ky), sigmaX=sx, sigmaY=sy)
+            # Coma: a small asymmetric kernel that biases the PSF tail.
+            if abs(coma_x) > 1e-3 or abs(coma_y) > 1e-3:
+                out = self._apply_coma(out, coma_x, coma_y, sx, sy)
+            return out
+        # Pre-AO path: isotropic blur.
         sigma = sigma_override if sigma_override is not None else self.psf_sigma
         if sigma <= 0:
             return img
-        # Kernel size must be odd and large enough for the sigma
-        ksize = int(np.ceil(sigma * 6)) | 1  # ensure odd
+        ksize = int(np.ceil(sigma * 6)) | 1
         ksize = max(3, ksize)
         return cv2.GaussianBlur(img, (ksize, ksize), sigma)
+
+    def _apply_coma(self, img: np.ndarray, coma_x: float, coma_y: float,
+                    sigma_x: float, sigma_y: float) -> np.ndarray:
+        """Convolve with a small Gaussian-tailed asymmetric kernel that
+        skews the PSF in the (coma_x, coma_y) direction.
+
+        The kernel is a 7×7 Gaussian (using ``max(sigma_x, sigma_y, 0.8)``
+        for the falloff) modulated by a linear-asymmetry factor
+        ``1 + coma_x * (c - mid) + coma_y * (r - mid)``, clipped to
+        non-negative and renormalised. Identity (coma_x == coma_y == 0)
+        is the centred Gaussian → convolution is a small no-op blur,
+        which is why callers branch on ``|coma| > 1e-3``.
+        """
+        k = 7
+        mid = k // 2
+        s = max(sigma_x, sigma_y, 0.8)
+        rr = np.arange(k) - mid
+        yy, xx = np.meshgrid(rr, rr, indexing="ij")
+        gauss = np.exp(-(xx * xx + yy * yy) / (2.0 * s * s))
+        # cv2.filter2D is correlation; kernel mass at +x produces output
+        # centroid shift toward -x. Flip sign so the user-facing
+        # convention "coma_x > 0 ⇒ PSF tail extends in +x" holds.
+        weight = 1.0 - coma_x * xx - coma_y * yy
+        weight = np.clip(weight, 0.0, None)
+        kernel = (gauss * weight).astype(np.float32)
+        s_kernel = float(kernel.sum())
+        if s_kernel <= 0:
+            return img
+        kernel /= s_kernel
+        return cv2.filter2D(img, ddepth=-1, kernel=kernel)
 
     def _apply_noise(self, img: np.ndarray, exposure_ms: float = 50.0) -> np.ndarray:
         """Apply Poisson-Gaussian noise model with optional banding.
