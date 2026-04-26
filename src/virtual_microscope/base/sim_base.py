@@ -405,18 +405,49 @@ class SimBase(ABC):
         """
         dm = (self.state_devices.get("DeformableMirror")
               if hasattr(self, "state_devices") else None)
-        if not dm:
-            return self._DEFAULT_ZERNIKE
-        z = dm.get("zernike")
-        if z is not None:
-            return tuple(z)  # type: ignore[return-value]
-        # Fallback: parse from label (covers any non-device producer).
-        label = dm.get("label") or dm.get("Label")
-        try:
-            from virtual_microscope.devices.state import DeformableMirrorDevice
-            return DeformableMirrorDevice.parse_label(label)
-        except Exception:
-            return self._DEFAULT_ZERNIKE
+        if dm is not None:
+            z = dm.get("zernike")
+            if z is None:
+                # Fallback: parse from label (non-device producers).
+                label = dm.get("label") or dm.get("Label")
+                try:
+                    from virtual_microscope.devices.state import (
+                        DeformableMirrorDevice)
+                    z = DeformableMirrorDevice.parse_label(label)
+                except Exception:
+                    z = self._DEFAULT_ZERNIKE
+        else:
+            z = self._DEFAULT_ZERNIKE
+        # Sample-induced aberration: a baseline wavefront error from
+        # specimen heterogeneity (refractive-index mismatch, agarose
+        # bowing, etc.) that the DM has to *cancel*. Without a sample
+        # aberration the optimal DM is always flat; with one, the
+        # optimal DM equals the negative of the sample aberration.
+        sample = getattr(self, "_sample_aberration_zernike", None)
+        if sample is None:
+            return tuple(z)
+        return tuple(zi + si for zi, si in zip(z, sample))
+
+    def set_sample_aberration(self, coeffs):
+        """Pre-load a baseline 5-element Zernike-coefficient tuple
+        representing sample-induced wavefront error. Read by
+        ``_active_zernike_coeffs`` and added to whatever the
+        DeformableMirror device contributes, so the optimal DM
+        state is the one that *cancels* this baseline rather than the
+        identity.
+
+        ``coeffs`` may be any iterable of 5 floats (defocus, astig_x,
+        astig_y, coma_x, coma_y). Pass ``None`` to clear.
+        """
+        if coeffs is None:
+            self._sample_aberration_zernike = None
+        else:
+            self._sample_aberration_zernike = tuple(float(c) for c in coeffs)
+        # Rendered images cached by voronoi-family backends must
+        # rebuild after this change so the aberration takes effect.
+        invalidate = getattr(self, "_invalidate_render_cache", None)
+        if callable(invalidate):
+            invalidate()
 
     def _active_wavelength_nm(self) -> float:
         """Resolve the active Filter Wheel label to an emission wavelength.
