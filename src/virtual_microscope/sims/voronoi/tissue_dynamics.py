@@ -121,6 +121,33 @@ class DynamicVoronoiSim(VoronoiSim):
 
         self.exclude_ghosts_from_voronoi = False
 
+        # Default modality profiles for the entire DynamicVoronoiSim
+        # family (voronoi-itself, fucci, fish, lipid_droplet, lysosome,
+        # stress_granule, viability, wound_healing). Subclasses can
+        # override by re-calling _register_modality_profiles() with
+        # biology-specific channel allow-lists. Default keeps the
+        # asymmetric scout/confocal/sted set; STED locks to mScarlet3
+        # (membrane channel) since most voronoi-family backends mark
+        # the punctate / sub-cellular target on that channel.
+        self._register_modality_profiles({
+            "widefield_scout": {
+                "psf_sigma_mult": 1.0,
+                "exposure_ceiling_ms": 200.0,
+                "bleach_rate_mult": 0.3,
+            },
+            "confocal": {
+                "psf_sigma_mult": 0.7,
+                "exposure_ceiling_ms": 500.0,
+                "bleach_rate_mult": 1.0,
+            },
+            "sted_burst": {
+                "psf_sigma_mult": 0.25,
+                "exposure_ceiling_ms": 50.0,
+                "bleach_rate_mult": 8.0,
+                "channels_allowed": ["mScarlet3(569/582)"],
+            },
+        })
+
         # Homeostatic mode: balanced division + apoptosis to maintain
         # a target cell count indefinitely. When enabled, the tissue
         # sustains interesting dynamics without growing or shrinking.
