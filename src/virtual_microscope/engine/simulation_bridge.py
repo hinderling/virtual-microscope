@@ -198,6 +198,19 @@ class SimulationBridge:
         self._last_frame_exposure_ms = 0.0
         self._last_frame_bleach_dose = 0.0
 
+    def get_cell_state(self) -> dict:
+        """Per-cell forward-model observability (Lugagne 2024 MPC).
+
+        Proxy passthrough to ``sim.get_cell_state()`` when the sim
+        supports it (DynamicVoronoiSim and subclasses). Returns ``{}``
+        on backends without the API. Reachable as
+        ``core._rpc('bridge.get_cell_state')`` once the proxy bridge
+        is exposed.
+        """
+        if hasattr(self._sim, "get_cell_state"):
+            return self._sim.get_cell_state()
+        return {}
+
     def get_dose_report(self) -> dict:
         """Return current dose accounting for agent inspection.
 

@@ -692,6 +692,66 @@ class DynamicVoronoiSim(VoronoiSim):
                 0.0, self._time - getattr(self, "_fluidics_arrived_at", 0.0)),
         }
 
+    def get_cell_state(self) -> dict:
+        """Per-cell forward-model observability for closed-loop control.
+
+        Maps to Lugagne 2024 (deep MPC for gene expression) — the agent
+        gets a vector of per-cell internal-state readouts they can pair
+        with their own forward model + reference trajectory to drive the
+        ensemble. Each ``cell_id`` key returns a dict of internal-state
+        scalars (expression, nuclear shuttling, cumulative illumination,
+        centroid). ``alive`` lets the agent skip ghost cells.
+
+        ``_meta`` carries tissue-global state (n_alive, sim time,
+        active fluidics label, gene-induction params) so the agent
+        doesn't have to re-derive them from snaps.
+
+        Subclassable: backends with extra per-cell observables (FUCCI
+        Cdt1/Geminin, stress-granule foci counts, etc.) can override
+        and extend the per-cell dicts.
+        """
+        n = self.n_cells
+        out: dict = {}
+        expr = (self._gene_expression[:n].copy()
+                if hasattr(self, "_gene_expression") else None)
+        cum_ill = (self._cumulative_illumination[:n].copy()
+                   if hasattr(self, "_cumulative_illumination") else None)
+        nuc_frac = (self._transloc_nuc_fraction[:n].copy()
+                    if hasattr(self, "_transloc_nuc_fraction") else None)
+        # Drug concentration is a tissue-global proxy via the perfusion
+        # migration factor. Per-cell gradient would require a spatial
+        # reservoir model — tracked as a wakeup-2 follow-up.
+        drug_global = float(getattr(self, "_perfusion_migration_factor", 1.0))
+        for i in range(n):
+            cell: dict = {
+                "alive": bool(self.alive[i]),
+                "centroid_xy": [float(self.centers[i, 0]),
+                                float(self.centers[i, 1])],
+                "intracellular_drug_conc": drug_global,
+            }
+            if expr is not None:
+                cell["expression"] = float(expr[i])
+            if cum_ill is not None:
+                cell["cumulative_illumination"] = float(cum_ill[i])
+            if nuc_frac is not None:
+                cell["nuclear_fraction"] = float(nuc_frac[i])
+            out[i] = cell
+        out["_meta"] = {
+            "n_cells": int(n),
+            "n_alive": int(self.alive[:n].sum()),
+            "t_sim": float(getattr(self, "_time", 0.0)),
+            "fluidics_label": getattr(
+                self, "_fluidics_target_label", "buffer"),
+            "gene_induction_rate": float(
+                getattr(self, "_gene_induction_rate", 0.0)),
+            "gene_decay_rate": float(
+                getattr(self, "_gene_decay_rate", 0.0)),
+            "gene_induction_max": float(
+                getattr(self, "_gene_induction_max", 0.0)),
+            "perfusion_migration_factor": drug_global,
+        }
+        return out
+
     def _apply_translocation(self, dt: float = 1.0):
         """Update nuclear fraction based on drug state."""
         if not self._transloc_enabled:

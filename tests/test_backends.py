@@ -494,3 +494,63 @@ class TestPixelMaskCoverage:
         core.snapImage()
         cov2 = float(core.getProperty("Camera", "LastFramePixelCoverage"))
         assert cov2 == 1.0
+
+
+# ── Per-cell forward-model state API tests ────────────────────────────
+
+
+class TestCellStateAPI:
+    """sim.get_cell_state must surface per-cell internal state for
+    closed-loop control (Lugagne 2024). Bridge passthrough reaches it
+    via the proxy."""
+
+    def _fresh_lysosome(self):
+        from virtual_microscope import setup_lysosome
+        core, sim = setup_lysosome(n_cells=8, seed=614)
+        return core, sim
+
+    def test_get_cell_state_shape(self):
+        _, sim = self._fresh_lysosome()
+        state = sim.get_cell_state()
+        # 8 per-cell entries + 1 _meta entry.
+        assert len(state) == 9
+        assert "_meta" in state
+        meta = state["_meta"]
+        assert meta["n_cells"] == 8
+        assert meta["n_alive"] == 8
+        # Required per-cell keys.
+        cell0 = state[0]
+        for k in ("alive", "centroid_xy", "intracellular_drug_conc",
+                  "expression", "cumulative_illumination",
+                  "nuclear_fraction"):
+            assert k in cell0, f"missing key {k} in cell 0"
+        # Expression starts at 0 (no induction yet).
+        assert cell0["expression"] == 0.0
+
+    def test_responds_to_slm(self):
+        # Enable gene induction, full-FOV stimulation, step → expression
+        # rises and cumulative_illumination accumulates.
+        _, sim = self._fresh_lysosome()
+        sim.enable_gene_induction(rate=0.2, max_expression=1.0,
+                                  decay_rate=0.05)
+        sim._stim_mask = np.ones(
+            (sim.height, sim.width), dtype=np.uint8) * 255
+        for _ in range(3):
+            sim.step(dt=1.0)
+        state = sim.get_cell_state()
+        for i in range(8):
+            assert state[i]["expression"] > 0.1, (
+                f"cell {i} no expression after 3 stim steps")
+            assert state[i]["cumulative_illumination"] >= 1.0
+
+    def test_via_bridge(self):
+        # bridge.get_cell_state should match sim.get_cell_state output.
+        from virtual_microscope.engine import simulation_bridge as bm
+        _, sim = self._fresh_lysosome()
+        sim_state = sim.get_cell_state()
+        bridge_state = bm.GLOBAL_BRIDGE.get_cell_state()
+        assert set(bridge_state.keys()) == set(sim_state.keys())
+        # Spot-check cell 0 alive flag and centroid match.
+        assert bridge_state[0]["alive"] == sim_state[0]["alive"]
+        assert abs(bridge_state[0]["centroid_xy"][0]
+                   - sim_state[0]["centroid_xy"][0]) < 1.0
