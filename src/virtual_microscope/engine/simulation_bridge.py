@@ -198,6 +198,22 @@ class SimulationBridge:
         self._last_frame_exposure_ms = 0.0
         self._last_frame_bleach_dose = 0.0
 
+    def step(self, dt: float = 1.0) -> float:
+        """Advance the simulation by ``dt`` sim-seconds (default 1.0).
+
+        Direct passthrough to ``sim.step(dt)`` for deterministic
+        agent-controlled stepping — bypasses the realtime engine's
+        wall-clock cadence so the agent can integrate exactly N steps
+        for closed-loop control (Lugagne 2024 MPC). Returns the new
+        ``sim._time`` value.
+
+        Reachable as ``core._rpc("bridge.step", dt=1.0)`` once the
+        proxy bridge is exposed (commit 9a4e910).
+        """
+        if hasattr(self._sim, "step"):
+            self._sim.step(dt=float(dt))
+        return float(getattr(self._sim, "_time", 0.0))
+
     def get_cell_state(self) -> dict:
         """Per-cell forward-model observability (Lugagne 2024 MPC).
 
