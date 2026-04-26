@@ -108,16 +108,26 @@ class ReactionDiffusionSim(SimBase):
         self._noise_rng = np.random.default_rng(seed + 7777)
 
         # Optical pipelines per channel
+        # Fluorescence channels (1, 2) get a fluorite-grade chromatic
+        # config — DAPI/blue (~470 nm) and red emission (~580 nm) sit on
+        # opposite sides of the 550 nm reference, so multi-channel coloc
+        # tasks pick up a sub-pixel-to-1px LCA offset at high mag.
+        chromatic_fl = {
+            "objective_type": "fluorite",
+            "reference_wavelength": 550,
+            "magnification": 40,
+        }
+
         self._pipeline = {
             0: OpticalPipeline(
                 psf_sigma=0.6, noise={"photon_scale": 6.0, "read_std": 2.0},
                 vignette=0.08, rng_seed=seed + 200),
             1: OpticalPipeline(
                 psf_sigma=1.0, noise={"photon_scale": 3.0, "read_std": 3.0},
-                vignette=0.12, rng_seed=seed + 201),
+                vignette=0.12, chromatic=chromatic_fl, rng_seed=seed + 201),
             2: OpticalPipeline(
                 psf_sigma=1.0, noise={"photon_scale": 3.0, "read_std": 3.0},
-                vignette=0.12, rng_seed=seed + 202),
+                vignette=0.12, chromatic=chromatic_fl, rng_seed=seed + 202),
         }
 
         # Initialize grid

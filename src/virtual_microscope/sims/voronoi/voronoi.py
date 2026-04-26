@@ -94,14 +94,24 @@ class VoronoiSim(SimBase):
         # Per-cell render visibility (False = ghost cell, skipped in all channels)
         self._renderable = np.ones(self.n_cells, dtype=bool)
 
-        # Optical pipelines per channel (standalone degradation)
+        # Optical pipelines per channel (standalone degradation).
+        # Fluorescence channels (1=nuc, 2=mem) get a fluorite-grade
+        # chromatic config — DAPI / SCFP2 (~474 nm) and mScarlet3
+        # (~582 nm) sit on opposite sides of the 550 nm reference, so
+        # multi-channel coloc tasks pick up a sub-pixel-to-1px LCA
+        # offset at high magnification. BF stays broadband.
+        chromatic_fl = {
+            "objective_type": "fluorite",
+            "reference_wavelength": 550,
+            "magnification": 40,
+        }
         self._bf_pipeline = OpticalPipeline(
             psf_sigma=0, noise={"photon_scale": 5.0, "read_std": 3.0},
             vignette=0.10, rng_seed=seed + 1000,
         )
         self._nuc_pipeline = OpticalPipeline(
             psf_sigma=1.0, noise={"photon_scale": 3.0, "read_std": 2.5},
-            rng_seed=seed + 2000,
+            chromatic=chromatic_fl, rng_seed=seed + 2000,
         )
         # Membrane PSF needs to be visible after the internal_scale (~4×)
         # downsample. Pure thin-line render + sigma=0.8 reads as a crisp
@@ -110,7 +120,7 @@ class VoronoiSim(SimBase):
         # _render_mem_full).
         self._mem_pipeline = OpticalPipeline(
             psf_sigma=2.5, noise={"photon_scale": 3.0, "read_std": 2.5},
-            rng_seed=seed + 3000,
+            chromatic=chromatic_fl, rng_seed=seed + 3000,
         )
 
         # Live pipeline mode: re-apply pipeline on each snap (for photobleaching)

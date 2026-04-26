@@ -83,16 +83,26 @@ class OrganoidSim(SimBase):
         self._initial_inner_radius = self.inner_radius
         self._initial_wall_thickness = wall_thickness
 
+        # Fluorescence channels (1, 2) get a fluorite-grade chromatic
+        # config — DAPI/blue (~470 nm) and red emission (~580 nm) sit on
+        # opposite sides of the 550 nm reference, so multi-channel coloc
+        # tasks pick up a sub-pixel-to-1px LCA offset at high mag.
+        chromatic_fl = {
+            "objective_type": "fluorite",
+            "reference_wavelength": 550,
+            "magnification": 40,
+        }
+
         self._pipeline = {
             0: OpticalPipeline(
                 psf_sigma=0.4, noise={"photon_scale": 8.0, "read_std": 2.0},
                 vignette=0.08, rng_seed=seed + 600),
             1: OpticalPipeline(
                 psf_sigma=0.7, noise={"photon_scale": 4.0, "read_std": 2.5},
-                vignette=0.12, rng_seed=seed + 601),
+                vignette=0.12, chromatic=chromatic_fl, rng_seed=seed + 601),
             2: OpticalPipeline(
                 psf_sigma=0.7, noise={"photon_scale": 4.0, "read_std": 2.5},
-                vignette=0.12, rng_seed=seed + 602),
+                vignette=0.12, chromatic=chromatic_fl, rng_seed=seed + 602),
         }
 
         self._rng = np.random.default_rng(seed)

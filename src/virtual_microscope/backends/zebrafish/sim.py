@@ -71,16 +71,26 @@ class ZebrafishSim(SimBase):
         # Anesthesia (Tricaine/MS-222)
         self._anesthesia_factor = 1.0  # 1.0 = no effect, 0.0 = full arrest
 
+        # Fluorescence channels (1, 2) get a fluorite-grade chromatic
+        # config — DAPI/blue (~470 nm) and red emission (~580 nm) sit on
+        # opposite sides of the 550 nm reference, so multi-channel coloc
+        # tasks pick up a sub-pixel-to-1px LCA offset at high mag.
+        chromatic_fl = {
+            "objective_type": "fluorite",
+            "reference_wavelength": 550,
+            "magnification": 40,
+        }
+
         self._pipeline = {
             0: OpticalPipeline(
                 psf_sigma=0.4, noise={"photon_scale": 8.0, "read_std": 2.0},
                 vignette=0.08, rng_seed=seed + 700),
             1: OpticalPipeline(
                 psf_sigma=0.6, noise={"photon_scale": 5.0, "read_std": 2.0},
-                vignette=0.10, rng_seed=seed + 701),
+                vignette=0.10, chromatic=chromatic_fl, rng_seed=seed + 701),
             2: OpticalPipeline(
                 psf_sigma=0.6, noise={"photon_scale": 5.0, "read_std": 2.0},
-                vignette=0.10, rng_seed=seed + 702),
+                vignette=0.10, chromatic=chromatic_fl, rng_seed=seed + 702),
         }
 
         self._rng = self.rng

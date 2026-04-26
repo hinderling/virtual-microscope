@@ -221,16 +221,26 @@ class CardioSim(SimBase):
         self._build_voronoi()
 
         # Optical pipelines
+        # Fluorescence channels (1, 2) get a fluorite-grade chromatic
+        # config — DAPI/blue (~470 nm) and red emission (~580 nm) sit on
+        # opposite sides of the 550 nm reference, so multi-channel coloc
+        # tasks pick up a sub-pixel-to-1px LCA offset at high mag.
+        chromatic_fl = {
+            "objective_type": "fluorite",
+            "reference_wavelength": 550,
+            "magnification": 40,
+        }
+
         self._pipeline = {
             0: OpticalPipeline(
                 psf_sigma=0.5, noise={"photon_scale": 8.0, "read_std": 2.0},
                 vignette=0.08, rng_seed=seed + 300),
             1: OpticalPipeline(
                 psf_sigma=0.8, noise={"photon_scale": 5.0, "read_std": 2.5},
-                vignette=0.10, rng_seed=seed + 301),
+                vignette=0.10, chromatic=chromatic_fl, rng_seed=seed + 301),
             2: OpticalPipeline(
                 psf_sigma=0.6, noise={"photon_scale": 6.0, "read_std": 2.0},
-                vignette=0.08, rng_seed=seed + 302),
+                vignette=0.08, chromatic=chromatic_fl, rng_seed=seed + 302),
         }
 
     # ── Cell generation ──

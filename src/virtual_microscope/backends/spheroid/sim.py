@@ -86,16 +86,26 @@ class SpheroidSim(SimBase):
         # Proliferating: quiescent_r to radius
 
         # ── Optical pipelines per channel ──
+        # Fluorescence channels (1, 2) get a fluorite-grade chromatic
+        # config — DAPI/blue (~470 nm) and red emission (~580 nm) sit on
+        # opposite sides of the 550 nm reference, so multi-channel coloc
+        # tasks pick up a sub-pixel-to-1px LCA offset at high mag.
+        chromatic_fl = {
+            "objective_type": "fluorite",
+            "reference_wavelength": 550,
+            "magnification": 40,
+        }
+
         self._pipeline = {
             0: OpticalPipeline(
                 psf_sigma=0.4, noise={"photon_scale": 8.0, "read_std": 2.0},
                 vignette=0.08, rng_seed=seed + 500),
             1: OpticalPipeline(
                 psf_sigma=0.7, noise={"photon_scale": 4.0, "read_std": 2.5},
-                vignette=0.12, rng_seed=seed + 501),
+                vignette=0.12, chromatic=chromatic_fl, rng_seed=seed + 501),
             2: OpticalPipeline(
                 psf_sigma=0.7, noise={"photon_scale": 4.0, "read_std": 2.5},
-                vignette=0.12, rng_seed=seed + 502),
+                vignette=0.12, chromatic=chromatic_fl, rng_seed=seed + 502),
         }
 
         # ── Growth dynamics (off by default) ──
