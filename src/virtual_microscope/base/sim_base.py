@@ -309,12 +309,20 @@ class SimBase(ABC):
             # (mode>=1) get the per-channel emission wavelength.
             wl = self._active_wavelength_nm() if self.mode > 0 else 0.0
 
+            # AO: wavefront aberration → effective PSF broadening.
+            # rms in radians-rms; identity at rms=0 (no DM device or flat).
+            zernike = self._active_zernike_coeffs()
+            ab_rms = float(np.sqrt(sum(c * c for c in zernike)))
+            ab_psf_mult = float(np.sqrt(1.0 + (ab_rms / 0.3) ** 2))
+
             # Apply modality knobs to the pipeline before snap.
             # Save and restore so other channels are unaffected.
             saved_psf = pipe.psf_sigma
             saved_bleach = pipe.photobleach_rate
             try:
-                pipe.psf_sigma = saved_psf * modality.get("psf_sigma_mult", 1.0)
+                pipe.psf_sigma = (saved_psf
+                                  * modality.get("psf_sigma_mult", 1.0)
+                                  * ab_psf_mult)
                 pipe.photobleach_rate = saved_bleach * modality.get(
                     "bleach_rate_mult", 1.0)
                 exposure_capped = min(
