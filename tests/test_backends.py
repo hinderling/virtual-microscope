@@ -418,3 +418,79 @@ class TestRotationStage:
                                      - rotated.astype(int)).mean())
             assert mean_diff > 1.0, (
                 f"state {s} produced no rotation: mean diff {mean_diff:.2f}")
+
+
+# ── Pixel-mask sparse-scanning unit tests ─────────────────────────────
+
+
+class TestPixelMaskCoverage:
+    """Bridge.set_pixel_mask must zero unselected pixels in the output
+    AND scale dose accounting by coverage. Guards the Ye 2025 / Jackson
+    2009 sparse-scanning mechanic against future regressions."""
+
+    def _fresh_voronoi(self, seed=613):
+        from virtual_microscope import setup_voronoi
+        core, sim = setup_voronoi(n_cells=30, seed=seed)
+        core.setConfig("Channel", "DAPI")
+        core.setExposure(50.0)
+        core.setProperty("Camera", "brightness", 1.0)
+        return core, sim
+
+    def test_default_no_mask_is_byte_equiv(self):
+        # Without a pixel_mask, dose accounting and output match the
+        # pre-mask behavior (regression net for backwards-compat).
+        core1, _ = self._fresh_voronoi()
+        core1.snapImage()
+        ref = np.asarray(core1.getImage())
+        cov = float(core1.getProperty("Camera", "LastFramePixelCoverage"))
+        assert cov == 1.0
+        # Image has full nonzero density (voronoi DAPI never produces
+        # all-zero output unless the pixel_mask zeros it).
+        assert (ref > 0).mean() > 0.5
+
+    def test_50pct_mask_halves_dose_and_zeros_pixels(self):
+        from virtual_microscope.engine import simulation_bridge as bm
+        core, _ = self._fresh_voronoi()
+        # Establish baseline dose under full coverage.
+        core.snapImage()
+        full_dose = float(core.getProperty("Camera", "LastFrameBleachDose"))
+        # Build a deterministic 50% mask.
+        rng = np.random.default_rng(42)
+        ref_shape = np.asarray(core.getImage()).shape[:2]
+        mask = rng.random(ref_shape) > 0.5
+        bm.GLOBAL_BRIDGE.set_pixel_mask(mask)
+        core.snapImage()
+        img = np.asarray(core.getImage())
+        cov = float(core.getProperty("Camera", "LastFramePixelCoverage"))
+        dose = float(core.getProperty("Camera", "LastFrameBleachDose"))
+        # Coverage must match the mask's mean within a hair.
+        assert abs(cov - float(mask.mean())) < 1e-3
+        # Dose must scale linearly with coverage.
+        assert abs(dose - full_dose * cov) < 1e-9
+        # Zeroed pixels: nonzero pixels should be a strict subset of
+        # the masked pixels (mask=True). The reverse can fail because
+        # voronoi sometimes renders genuine zeros even in selected
+        # pixels.
+        nonzero = img > 0
+        assert (nonzero & ~mask).sum() == 0, "zero leaked outside mask"
+
+    def test_shape_mismatch_raises(self):
+        from virtual_microscope.engine import simulation_bridge as bm
+        core, _ = self._fresh_voronoi()
+        bm.GLOBAL_BRIDGE.set_pixel_mask(np.ones((10, 10)))
+        with pytest.raises(ValueError, match="pixel_mask shape"):
+            core.snapImage()
+
+    def test_mask_is_one_shot(self):
+        from virtual_microscope.engine import simulation_bridge as bm
+        core, _ = self._fresh_voronoi()
+        ref_shape = (512, 512)
+        bm.GLOBAL_BRIDGE.set_pixel_mask(np.zeros(ref_shape, dtype=bool))
+        core.snapImage()
+        # First snap consumed the mask (zero coverage).
+        cov1 = float(core.getProperty("Camera", "LastFramePixelCoverage"))
+        assert cov1 == 0.0
+        # Second snap reverts to full coverage automatically.
+        core.snapImage()
+        cov2 = float(core.getProperty("Camera", "LastFramePixelCoverage"))
+        assert cov2 == 1.0

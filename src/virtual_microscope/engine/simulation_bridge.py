@@ -12,6 +12,7 @@ All simulation backends must implement:
 """
 
 import threading
+from typing import Optional
 
 import numpy as np
 
@@ -71,6 +72,13 @@ class SimulationBridge:
         # Jackson 2009 event-driven scoring).
         self._last_frame_exposure_ms: float = 0.0
         self._last_frame_bleach_dose: float = 0.0
+        self._last_frame_coverage: float = 1.0
+        # One-shot pixel-acquisition mask (Ye 2025 sparse scanning).
+        # When set, the next ``snap()`` consumes it: zeros unselected
+        # pixels in the output AND scales dose accounting by coverage.
+        # Cleared after each snap — re-arm by calling
+        # ``set_pixel_mask`` again. Mirrors the Reset device pattern.
+        self._next_pixel_mask: Optional[np.ndarray] = None
         self._budget_on_exceed: str = "raise"  # "raise" | "warn"
 
     @property
@@ -78,20 +86,65 @@ class SimulationBridge:
         """Direct access to the underlying simulation object."""
         return self._sim
 
+    def set_pixel_mask(self, mask: Optional[np.ndarray]) -> None:
+        """Arm a one-shot pixel-acquisition mask for the *next* snap.
+
+        Maps to Ye 2025 (uncertainty-driven adaptive scanning) /
+        Jackson 2009 / Kandel 2023 sparse-scanning archetypes. When
+        the next ``snap()`` runs, it zeros pixels not selected by the
+        mask AND scales dose accounting by coverage so a 25%-coverage
+        frame charges 25% of the bleach dose. Mask is consumed and
+        cleared on that snap; pass ``None`` (or just take another
+        snap) to disarm.
+
+        ``mask`` must be a 2D boolean (or 0/1) array matching the
+        camera viewport shape. Shape mismatch raises ValueError on
+        the next snap().
+        """
+        self._next_pixel_mask = mask
+
     def snap(self, exposure: float, brightness: float, gain: float = 1.0,
+             pixel_mask: Optional[np.ndarray] = None,
              **kwargs) -> np.ndarray:
-        mask = self.get_slm_mask()
-        img = self._sim.snap_frame(mask=mask, exposure=exposure,
+        slm_mask = self.get_slm_mask()
+        img = self._sim.snap_frame(mask=slm_mask, exposure=exposure,
                                    intensity=brightness, **kwargs)
+        # Pull the bridge-armed pixel_mask if no kwarg was passed.
+        # One-shot semantics: clear after consumption.
+        if pixel_mask is None and self._next_pixel_mask is not None:
+            pixel_mask = self._next_pixel_mask
+            self._next_pixel_mask = None
         # Analog gain: amplifies signal AND noise (electronic amplification).
         if gain != 1.0:
             img = np.clip(img.astype(np.float32) * gain, 0, 255).astype(np.uint8)
 
+        # Pixel-uncertainty / sparse-scanning support (Ye 2025, Jackson
+        # 2009, Kandel 2023). When pixel_mask is provided, unselected
+        # pixels are zeroed in the output AND dose accounting scales
+        # by coverage so 25%-coverage frames cost 25% of the bleach.
+        coverage = 1.0
+        if pixel_mask is not None:
+            pm = np.asarray(pixel_mask)
+            if pm.shape[:2] != img.shape[:2]:
+                raise ValueError(
+                    f"pixel_mask shape {pm.shape} does not match "
+                    f"frame shape {img.shape}")
+            pm_bool = pm.astype(bool)
+            coverage = float(pm_bool.mean())
+            # Zero unselected pixels in the output (uint8-friendly).
+            if img.ndim == 3 and pm_bool.ndim == 2:
+                pm_bool = pm_bool[:, :, None]
+            img = np.where(pm_bool, img, 0).astype(img.dtype)
+        self._last_frame_coverage = coverage
+
         # Dose-budget watchdog. Increment cumulative counters and check
         # against the published budgets. Cheap when budgets are inf
         # (the default) — just two float adds + two finite-comparisons.
-        self._cum_exposure_ms += float(exposure)
-        self._last_frame_exposure_ms = float(exposure)
+        # Coverage scaling: a 25%-coverage frame contributes 25% of the
+        # exposure-time + bleach-dose accounting.
+        eff_exposure = float(exposure) * coverage
+        self._cum_exposure_ms += eff_exposure
+        self._last_frame_exposure_ms = eff_exposure
         # Estimated bleach dose: exposure × brightness × per-pipeline
         # photobleach_rate. Pulls from the active mode's pipeline if
         # present; otherwise approximates as exposure × brightness.
@@ -101,7 +154,7 @@ class SimulationBridge:
             rate = float(getattr(pipe, "photobleach_rate", 0.0)) if pipe else 0.0
         except Exception:
             rate = 0.0
-        frame_bleach = float(exposure) * float(brightness) * max(rate, 1e-6)
+        frame_bleach = eff_exposure * float(brightness) * max(rate, 1e-6)
         self._cum_bleach_dose += frame_bleach
         self._last_frame_bleach_dose = frame_bleach
 

@@ -20,6 +20,7 @@ class SimCameraDevice(CameraDevice):
     _gain: float = 1.0
     _binning: int = 2 # default 2x2
     _mask: Optional[np.ndarray] = None
+    _pixel_mask: Optional[np.ndarray] = None
     _led_channel: str = None
     _filter_wheel_channel: str = None
     _last_sim_time: float = 0.0
@@ -62,6 +63,23 @@ class SimCameraDevice(CameraDevice):
     def set_mask(self, mask: Optional[np.ndarray]) -> None:
         self._mask = mask
 
+    def set_pixel_mask(self, mask: Optional[np.ndarray]) -> None:
+        """Arm a one-shot pixel-acquisition mask for the *next* snap.
+
+        Consumed on the next ``start_sequence()`` snap and cleared, so
+        subsequent snaps return to full coverage unless re-armed —
+        mirrors the Reset device's edge-trigger semantics. Pass
+        ``None`` to disarm before triggering.
+
+        ``mask`` must be a 2D boolean (or 0/1) array matching the
+        camera's viewport shape; ``True``/``1`` selects pixels, the
+        rest are zeroed in the output and excluded from dose
+        accounting (a 25%-coverage mask charges 25% of the bleach
+        dose). Maps to Ye 2025 (uncertainty-driven adaptive
+        scanning), Jackson 2009, Kandel 2023 sparse-scanning archetypes.
+        """
+        self._pixel_mask = mask
+
     # Minimum interval between frames (seconds) to avoid starving the Qt main
     # thread.  The rendering holds the GIL, so without a gap the UI freezes.
     _MIN_FRAME_INTERVAL: float = 0.08  # ~12 FPS max
@@ -77,8 +95,13 @@ class SimCameraDevice(CameraDevice):
             t0 = time.perf_counter()
             bridge = self._get_bridge()
             self._mask = bridge.get_slm_mask() # type: ignore
+            # One-shot pixel_mask: consumed on this snap, then cleared
+            # so subsequent snaps return to full coverage unless the
+            # agent re-arms the mask. Mirrors the Reset device pattern.
+            pm = self._pixel_mask
+            self._pixel_mask = None
             surf = bridge.snap(brightness=self._brightness, exposure=self._exposure,
-                               gain=self._gain)  # type: ignore
+                               gain=self._gain, pixel_mask=pm)  # type: ignore
 
             # Record simulation time for the SimTime property
             sim = bridge._sim if bridge else None
@@ -238,6 +261,33 @@ class SimCameraDevice(CameraDevice):
 
     @last_frame_bleach_dose.setter
     def last_frame_bleach_dose(self, value: float) -> None:
+        pass  # read-only
+
+    @pymm_property(
+        limits=(0.0, 1.0),
+        name="LastFramePixelCoverage",
+        property_type=PropertyType.Float,
+    )
+    def last_frame_pixel_coverage(self) -> float:
+        """Fraction of pixels selected by the most recent ``snap()``.
+
+        1.0 when no pixel_mask was armed (full FOV); fraction in
+        [0, 1] when a sparse mask was used. Pairs with
+        ``LastFrameBleachDose`` so an agent doing sparse scanning can
+        verify the dose actually scaled with coverage. Returns 1.0
+        when no snap has happened or the bridge is unbound.
+        """
+        try:
+            from virtual_microscope.engine import simulation_bridge as _bm
+            bridge = _bm.GLOBAL_BRIDGE
+            if bridge is None:
+                return 1.0
+            return float(getattr(bridge, "_last_frame_coverage", 1.0))
+        except Exception:
+            return 1.0
+
+    @last_frame_pixel_coverage.setter
+    def last_frame_pixel_coverage(self, value: float) -> None:
         pass  # read-only
 
     @pymm_property(
