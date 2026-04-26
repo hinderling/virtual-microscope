@@ -511,14 +511,28 @@ class VoronoiSim(SimBase):
         else:
             # BF renders with its pipeline (no crosstalk applies to BF)
             self._bf_full = self._render_bf_full()
-            if self.crosstalk:
-                # Render clean, apply crosstalk, then pipeline
+            bleed_on = getattr(self, "_spectral_bleed_enabled", False)
+            if self.crosstalk or bleed_on:
+                # Render clean, apply crosstalk/bleed, then pipeline.
                 self._skip_pipeline = True
                 nuc_clean = self._render_nuc_full()
                 mem_clean = self._render_mem_full()
                 self._skip_pipeline = False
-                nuc_clean, mem_clean = self._mix_crosstalk(
-                    nuc_clean, mem_clean, self.crosstalk)
+                if bleed_on:
+                    from virtual_microscope.pipeline.optical_pipeline import (
+                        apply_spectral_bleed)
+                    nuc_label = getattr(self, "_nuc_filter_label", None)
+                    mem_label = getattr(self, "_mem_filter_label", None)
+                    if nuc_label and mem_label:
+                        nuc_orig = nuc_clean
+                        mem_orig = mem_clean
+                        nuc_clean = apply_spectral_bleed(
+                            nuc_orig, [(mem_orig, mem_label)], nuc_label)
+                        mem_clean = apply_spectral_bleed(
+                            mem_orig, [(nuc_orig, nuc_label)], mem_label)
+                if self.crosstalk and not bleed_on:
+                    nuc_clean, mem_clean = self._mix_crosstalk(
+                        nuc_clean, mem_clean, self.crosstalk)
                 self._nuc_full = self._apply_voronoi_pipeline(
                     self._nuc_pipeline, nuc_clean,
                     wavelength_nm=self.nuc_wavelength, mode=1)
@@ -531,11 +545,75 @@ class VoronoiSim(SimBase):
                 self._mem_full = self._render_mem_full()
 
     def _apply_crosstalk_clean(self):
-        """Apply spectral crosstalk to clean (pre-pipeline) images."""
-        if not self.crosstalk or self._nuc_clean is None or self._mem_clean is None:
+        """Apply spectral crosstalk to clean (pre-pipeline) images.
+
+        Two paths:
+          1. Registry-derived (Lambert 2019 / Jameson 2017) — fires
+             when ``enable_spectral_bleed(nuc_label, mem_label)`` was
+             called. Computes leak coefficients via
+             ``bleed_coefficient`` from the Fluorophore registry and
+             uses ``apply_spectral_bleed`` to compose the mixed
+             clean images.
+          2. Legacy hand-keyed — fires when the registry path is OFF
+             but ``self.crosstalk`` dict is set. Preserves the
+             original ``_mix_crosstalk(nuc_to_mem, mem_to_nuc)``
+             behavior for back-compat.
+
+        Both paths write to ``self._nuc_clean`` / ``self._mem_clean``
+        so downstream pipeline application sees the mixed signal.
+        """
+        if self._nuc_clean is None or self._mem_clean is None:
             return
-        self._nuc_clean, self._mem_clean = self._mix_crosstalk(
-            self._nuc_clean, self._mem_clean, self.crosstalk)
+        if getattr(self, "_spectral_bleed_enabled", False):
+            from virtual_microscope.pipeline.optical_pipeline import (
+                apply_spectral_bleed)
+            nuc_label = getattr(self, "_nuc_filter_label", None)
+            mem_label = getattr(self, "_mem_filter_label", None)
+            if nuc_label and mem_label:
+                # Save originals — apply_spectral_bleed needs the
+                # CLEAN donor (not the post-mix observer) for both
+                # composition passes.
+                nuc_orig = self._nuc_clean
+                mem_orig = self._mem_clean
+                self._nuc_clean = apply_spectral_bleed(
+                    nuc_orig, [(mem_orig, mem_label)], nuc_label)
+                self._mem_clean = apply_spectral_bleed(
+                    mem_orig, [(nuc_orig, nuc_label)], mem_label)
+                return
+        if self.crosstalk:
+            self._nuc_clean, self._mem_clean = self._mix_crosstalk(
+                self._nuc_clean, self._mem_clean, self.crosstalk)
+
+    def enable_spectral_bleed(self, nuc_label: str, mem_label: str) -> None:
+        """Enable registry-derived spectral bleed-through between nuc + mem.
+
+        Replaces the hand-keyed ``self.crosstalk`` dict with leak
+        coefficients computed from the Fluorophore registry (Lambert
+        2019 / Jameson 2017 spectral overlap). Backends opt in by
+        passing the canonical Filter Wheel labels for nuc and mem
+        (e.g. "TagGFP2(483/506)" + "mScarlet3(569/582)") — close
+        em-pairs (TagGFP2 ↔ obeYFP) leak ~0.6, distant pairs
+        (mScarlet3 ↔ SCFP2) leak ~3e-5.
+
+        Identity-default at the backend level: backends that don't
+        call this method see no behaviour change. The legacy
+        ``self.crosstalk`` dict path is preserved for back-compat.
+        """
+        self._nuc_filter_label = nuc_label
+        self._mem_filter_label = mem_label
+        self._spectral_bleed_enabled = True
+        # Force render-cache + clean-cache rebuild on next snap so the
+        # bleed pass takes effect immediately. Clean caches are mixed
+        # in-place by _apply_crosstalk_clean, so re-mixing on top of
+        # already-mixed cleans would compound — invalidating both
+        # forces _render_full_tissue to re-render fresh cleans first,
+        # then apply the bleed pass once.
+        self._bf_full = None
+        self._nuc_full = None
+        self._mem_full = None
+        self._bf_clean = None
+        self._nuc_clean = None
+        self._mem_clean = None
 
     @staticmethod
     def _mix_crosstalk(nuc_img: np.ndarray, mem_img: np.ndarray,
