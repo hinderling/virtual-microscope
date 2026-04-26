@@ -27,6 +27,51 @@ from scipy.ndimage import map_coordinates
 from virtual_microscope.pipeline.debris_overlay import add_debris
 
 
+def apply_spectral_bleed(observer_clean: np.ndarray,
+                          donor_cleans_with_labels: list,
+                          observer_label: str) -> np.ndarray:
+    """Compose a leak-mixed observed channel from clean donor channels.
+
+    For each (donor_clean, donor_label) in ``donor_cleans_with_labels``,
+    computes the leak fraction
+    ``bleed_coefficient(donor_label, observer_label)`` and adds
+    ``leak_fraction * donor_clean`` to ``observer_clean``. Final result
+    is clipped to the observer's dtype range (typical uint8 saturates
+    at 255 — matches real-camera saturation).
+
+    Maps to Lambert 2019 / Jameson 2017 spectral-overlap model. Pairs
+    naturally with the existing ``Fluorophore`` registry: each donor
+    contributes a fraction of its own clean signal that depends on
+    the spectral distance between the donor's emission and the
+    observer's filter band. Backends opt in by gathering their
+    other-channel clean images and calling this BEFORE
+    ``OpticalPipeline.apply()``.
+
+    Identity-default when no donors are passed (returns observer_clean
+    unchanged), so backends without bleed wired see no behaviour change.
+    """
+    if not donor_cleans_with_labels:
+        return observer_clean
+    from virtual_microscope.pipeline.fluorophores import bleed_coefficient
+    out = observer_clean.astype(np.float32, copy=True)
+    for donor_clean, donor_label in donor_cleans_with_labels:
+        if donor_clean is None or donor_label == observer_label:
+            continue
+        leak = bleed_coefficient(donor_label, observer_label)
+        if leak <= 1e-6:
+            continue
+        out = out + leak * donor_clean.astype(np.float32)
+    info = np.iinfo(observer_clean.dtype) if np.issubdtype(
+        observer_clean.dtype, np.integer) else None
+    if info is not None:
+        out = np.clip(out, 0, info.max)
+        out = out.astype(observer_clean.dtype)
+    else:
+        out = np.clip(out, 0.0, 1.0)
+        out = out.astype(observer_clean.dtype)
+    return out
+
+
 def zernike_to_psf_params(coeffs: tuple, base_sigma: float) -> dict:
     """Translate a 5-element Zernike-coefficient tuple to per-axis
     PSF-kernel parameters for the optical pipeline.
