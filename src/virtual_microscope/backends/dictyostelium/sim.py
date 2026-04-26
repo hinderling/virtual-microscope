@@ -79,6 +79,7 @@ class DictyosteliumSim(SimBase):
             },
         )
 
+        self._seed = seed  # Saved for reset_sample()
         self._noise_rng = np.random.default_rng(seed + 7777)
         self._step_count = 0
         self.n_cells = n_cells
@@ -1323,6 +1324,58 @@ class DictyosteliumSim(SimBase):
         if (self.auto_step and self._snap_count > 0
                 and self._snap_count % self.snaps_per_step == 0):
             self.step(self.auto_step_dt if self.fixed_dt <= 0 else self.fixed_dt)
+
+    # ── Reset (ResetDevice hook) ──
+
+    def reset_sample(self, seed: int | None = None) -> None:
+        """Re-randomize cell positions, pacemakers, cAMP field, etc.
+
+        Triggered by ResetDevice → state=1 ('Trigger'). Returns the sim to
+        a fresh dispersed state with the same constructor distributions
+        (or a new RNG seed if provided). Does NOT recreate the core or
+        re-bind devices.
+        """
+        if seed is not None:
+            self.rng = np.random.default_rng(seed)
+            self._noise_rng = np.random.default_rng(seed + 7777)
+        else:
+            # Re-seed deterministically off the original seed + a counter
+            # so successive resets don't repeat the same draw.
+            self._reset_count = getattr(self, "_reset_count", 0) + 1
+            offset = self._reset_count * 9973
+            self.rng = np.random.default_rng(self._seed + offset)
+            self._noise_rng = np.random.default_rng(self._seed + 7777 + offset)
+
+        N = self.n_cells
+        margin = 30
+        # Re-distribute cells
+        self._cell_x = self.rng.uniform(margin, self.width - margin, N).astype(np.float64)
+        self._cell_y = self.rng.uniform(margin, self.height - margin, N).astype(np.float64)
+        self._cell_state = np.full(N, self.STATE_VEGETATIVE, dtype=np.int32)
+        self._cell_gfp = self.rng.random(N) < 0.7
+        self._cell_size = self.rng.uniform(3.0, 5.0, N)
+        self._cell_heading = self.rng.uniform(0, 2 * np.pi, N)
+        self._cell_excited[:] = False
+        self._cell_refractory[:] = 0.0
+        self._cell_streaming_time[:] = 0
+        self._chemo_dx[:] = 0.0
+        self._chemo_dy[:] = 0.0
+        self._wave_source_x[:] = 0.0
+        self._wave_source_y[:] = 0.0
+        self._has_source[:] = False
+        # Pacemakers
+        self._pacemaker_indices = self._select_pacemakers(self._n_pacemakers)
+        self._pacemaker_timer = self.rng.uniform(0, self._pulse_period, self._n_pacemakers)
+        self._pulse_history.clear()
+        self._wave_accum = 0.0
+        # cAMP field
+        self._camp[:] = 0.0
+        # Mounds
+        self._mound_centers = []
+        # Counters
+        self._step_count = 0
+        self._time = 0.0
+        self._snap_count = 0
 
     # ── Ground truth ──
 
