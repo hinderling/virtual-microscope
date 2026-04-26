@@ -203,3 +203,87 @@ class TestBackend:
         img = core.snap()
         assert isinstance(img, np.ndarray)
         assert img.dtype == np.uint8
+
+
+# ── Adaptive-Optics PSF unit tests ────────────────────────────────────
+
+
+class TestAxisDistinguishableAberrations:
+    """Each Zernike axis must produce a distinguishable PSF deformation
+    on a delta-function input. Guards against future regressions where
+    a refactor accidentally aliases two axes back together."""
+
+    def _pipe_and_delta(self):
+        from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+        pipe = OpticalPipeline(psf_sigma=2.0, rng_seed=42)
+        img = np.zeros((64, 64), dtype=np.uint8)
+        img[32, 32] = 200
+        return pipe, img
+
+    def test_flat_dm_byte_equiv_to_no_dm(self):
+        from virtual_microscope.pipeline.optical_pipeline import (
+            zernike_to_psf_params)
+        pipe, img = self._pipe_and_delta()
+        out_scalar = pipe._apply_psf(img.copy(), sigma_override=2.0)
+        out_ident = pipe._apply_psf(
+            img.copy(),
+            psf_params=zernike_to_psf_params((0, 0, 0, 0, 0), 2.0),
+        )
+        assert int(np.abs(out_scalar.astype(int)
+                          - out_ident.astype(int)).max()) == 0
+
+    def test_astig_x_anisotropic(self):
+        from virtual_microscope.pipeline.optical_pipeline import (
+            zernike_to_psf_params)
+        pipe, img = self._pipe_and_delta()
+        out = pipe._apply_psf(
+            img.copy(),
+            psf_params=zernike_to_psf_params((0, 0.5, 0, 0, 0), 2.0),
+        )
+        horiz_var = float(out[32, :].var())
+        vert_var = float(out[:, 32].var())
+        # sigma_x >> sigma_y → far more variance along the row
+        # passing through the centroid than down the column.
+        assert horiz_var > 3.0 * vert_var, (
+            f"astig_x should make horizontal variance dominate: "
+            f"horiz={horiz_var:.2f}, vert={vert_var:.2f}")
+
+    def test_astig_y_rotated_along_diagonal(self):
+        from virtual_microscope.pipeline.optical_pipeline import (
+            zernike_to_psf_params)
+        pipe, img = self._pipe_and_delta()
+        out = pipe._apply_psf(
+            img.copy(),
+            psf_params=zernike_to_psf_params((0, 0, 0.5, 0, 0), 2.0),
+        )
+        # Compute variance along ±45° diagonals.
+        yy, xx = np.mgrid[:64, :64]
+        u = (xx - 32) + (yy - 32)   # +x+y diagonal
+        v = -(xx - 32) + (yy - 32)  # -x+y perpendicular
+        total = float(out.sum())
+        var_u = float((u * u * out).sum() / total)
+        var_v = float((v * v * out).sum() / total)
+        # +shear stretches along +x+y, so var_u should dominate.
+        assert var_u > 5.0 * var_v, (
+            f"astig_y should stretch along +x+y diagonal: "
+            f"var_+x+y={var_u:.2f}, var_-x+y={var_v:.2f}")
+
+    def test_coma_x_centroid_shifts_positive(self):
+        from virtual_microscope.pipeline.optical_pipeline import (
+            zernike_to_psf_params)
+        pipe, img = self._pipe_and_delta()
+        out_pos = pipe._apply_psf(
+            img.copy(),
+            psf_params=zernike_to_psf_params((0, 0, 0, 0.5, 0), 2.0),
+        )
+        out_neg = pipe._apply_psf(
+            img.copy(),
+            psf_params=zernike_to_psf_params((0, 0, 0, -0.5, 0), 2.0),
+        )
+        yy, xx = np.mgrid[:64, :64]
+        cx_pos = float((xx * out_pos).sum() / out_pos.sum())
+        cx_neg = float((xx * out_neg).sum() / out_neg.sum())
+        # +coma shifts +x, -coma shifts -x; require ≥ 0.3 px each side
+        # of the original delta (32, 32).
+        assert cx_pos > 32.3, f"+coma_x centroid {cx_pos:.2f} not > 32.3"
+        assert cx_neg < 31.7, f"-coma_x centroid {cx_neg:.2f} not < 31.7"
