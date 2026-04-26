@@ -461,20 +461,25 @@ class VoronoiSim(SimBase):
             if label not in modality["channels_allowed"]:
                 import numpy as np
                 return np.zeros_like(img)
-        # AO: wavefront aberration → effective PSF broadening.
-        import numpy as np
+        # AO: build axis-distinguishable per-axis PSF parameters.
+        # Identity (flat / no DM) yields psf_params=None → unchanged.
         zernike = self._active_zernike_coeffs()
-        ab_rms = float(np.sqrt(sum(c * c for c in zernike)))
-        ab_psf_mult = float(np.sqrt(1.0 + (ab_rms / 0.3) ** 2))
+        modality_mult = modality.get("psf_sigma_mult", 1.0)
+        base_sigma = pipe.psf_sigma * modality_mult
+        psf_params = None
+        if any(abs(c) > 1e-9 for c in zernike):
+            from virtual_microscope.pipeline.optical_pipeline import (
+                zernike_to_psf_params)
+            psf_params = zernike_to_psf_params(zernike, base_sigma)
+
         saved_psf = pipe.psf_sigma
         saved_bleach = pipe.photobleach_rate
         try:
-            pipe.psf_sigma = (saved_psf
-                              * modality.get("psf_sigma_mult", 1.0)
-                              * ab_psf_mult)
+            pipe.psf_sigma = base_sigma
             pipe.photobleach_rate = saved_bleach * modality.get(
                 "bleach_rate_mult", 1.0)
-            return pipe.apply(img, wavelength_nm=wavelength_nm)
+            return pipe.apply(img, wavelength_nm=wavelength_nm,
+                              psf_params=psf_params)
         finally:
             pipe.psf_sigma = saved_psf
             pipe.photobleach_rate = saved_bleach

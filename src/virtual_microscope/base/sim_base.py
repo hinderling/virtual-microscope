@@ -309,30 +309,37 @@ class SimBase(ABC):
             # (mode>=1) get the per-channel emission wavelength.
             wl = self._active_wavelength_nm() if self.mode > 0 else 0.0
 
-            # AO: wavefront aberration → effective PSF broadening.
-            # rms in radians-rms; identity at rms=0 (no DM device or flat).
+            # AO: build axis-distinguishable per-axis PSF parameters.
+            # The all-zero identity tuple yields psf_params with
+            # sigma_x == sigma_y == base_sigma and zero coma — produces
+            # output byte-equivalent to the pre-AO scalar PSF path.
             zernike = self._active_zernike_coeffs()
-            ab_rms = float(np.sqrt(sum(c * c for c in zernike)))
-            ab_psf_mult = float(np.sqrt(1.0 + (ab_rms / 0.3) ** 2))
+            modality_mult = modality.get("psf_sigma_mult", 1.0)
+            base_sigma = pipe.psf_sigma * modality_mult
+            psf_params = None
+            if any(abs(c) > 1e-9 for c in zernike):
+                from virtual_microscope.pipeline.optical_pipeline import (
+                    zernike_to_psf_params)
+                psf_params = zernike_to_psf_params(zernike, base_sigma)
 
             # Apply modality knobs to the pipeline before snap.
             # Save and restore so other channels are unaffected.
             saved_psf = pipe.psf_sigma
             saved_bleach = pipe.photobleach_rate
             try:
-                pipe.psf_sigma = (saved_psf
-                                  * modality.get("psf_sigma_mult", 1.0)
-                                  * ab_psf_mult)
+                pipe.psf_sigma = base_sigma
                 pipe.photobleach_rate = saved_bleach * modality.get(
                     "bleach_rate_mult", 1.0)
                 exposure_capped = min(
                     exposure, modality.get("exposure_ceiling_ms", float("inf")))
                 if pipe.photobleach_rate > 0 and self.mode > 0:
                     viewport = pipe.apply_with_bleach(
-                        viewport, exposure_ms=exposure_capped, wavelength_nm=wl)
+                        viewport, exposure_ms=exposure_capped,
+                        wavelength_nm=wl, psf_params=psf_params)
                 else:
                     viewport = pipe.apply(
-                        viewport, exposure_ms=exposure_capped, wavelength_nm=wl)
+                        viewport, exposure_ms=exposure_capped,
+                        wavelength_nm=wl, psf_params=psf_params)
             finally:
                 pipe.psf_sigma = saved_psf
                 pipe.photobleach_rate = saved_bleach
