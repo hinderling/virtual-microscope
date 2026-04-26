@@ -1,10 +1,20 @@
-"""Fluorophore wavelength registry.
+"""Fluorophore registry: emission wavelength + photophysics.
 
 Resolves a Filter Wheel label string (e.g. ``"mScarlet3(569/582)"``) to
-the emission wavelength in nanometres. Used by ``base/sim_base.py`` to
-thread ``wavelength_nm`` into ``OpticalPipeline.apply()`` so chromatic
-aberration (LCA + axial-chromatic defocus) renders correctly per
-channel.
+either:
+  - the emission wavelength via ``wavelength_for_label()``
+    (back-compat path, used by ``sim_base._apply_pipeline`` to thread
+    ``wavelength_nm`` into chromatic aberration), or
+  - a full ``Fluorophore`` record via ``fluorophore_for_label()``
+    (peak_ex, peak_em, eps, qy, brightness, bleach_kx) for backends
+    that opt into per-fluorophore brightness or bleach kinetics.
+
+Maps to Weigert 2018 (CARE — training data must reflect realistic
+SNR per fluorophore) and Durand 2018 (STED — multi-objective bleach
+scoring needs per-fluorophore kx). Foundation: registry surface +
+brightness composition (eps × qy). Spectral bleed-through is a
+separate renderer pass (Jameson 2017 / Lambert 2019) — this module
+just provides the lookup.
 
 Canonical labels live on ``FilterWheelDevice.MODES`` in
 ``devices/state.py``; this module parses ``"name(EX/EM)"`` for any
@@ -19,30 +29,68 @@ to the chromatic-off default.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Optional
 
 
-# Common short names → emission wavelength (nm). Most scenarios use the
-# parenthesised filter labels directly; these aliases catch the few
-# pre-restart scenarios that still pass plain "DAPI" / "GFP" / etc.
-_ALIASES: dict[str, float] = {
-    "DAPI":   460.0,
-    "BFP":    460.0,
-    "CFP":    474.0,
-    "GFP":    510.0,
-    "FITC":   520.0,
-    "YFP":    528.0,
-    "RFP":    580.0,
-    "mCherry": 610.0,
-    "Cy5":    670.0,
-    "Cy3":    570.0,
-    "TagGFP2": 506.0,
-    "Electra1": 454.0,
-    "SCFP2":  474.0,
-    "obeYFP": 528.0,
-    "mScarlet3": 582.0,
-    "miRFP670": 670.0,
+@dataclass(frozen=True)
+class Fluorophore:
+    """Per-fluorophore photophysics record.
+
+    Fields:
+      name:      canonical short name (case-insensitive lookup key)
+      peak_ex:   excitation peak (nm)
+      peak_em:   emission peak (nm)
+      eps:       extinction coefficient at peak_ex (M⁻¹cm⁻¹)
+      qy:        fluorescence quantum yield (0..1)
+      bleach_kx: photobleach rate constant (relative to EGFP=1.0)
+
+    ``brightness`` (eps × qy / 1000) is a derived multiplier suitable
+    for scaling a render's per-fluorophore signal. Real values come
+    from FPbase / Lambert 2019 / Bindels 2017; the relative ordering
+    matters more than the absolute units.
+    """
+
+    name: str
+    peak_ex: float
+    peak_em: float
+    eps: float
+    qy: float
+    bleach_kx: float
+
+    @property
+    def brightness(self) -> float:
+        """Composite brightness = ε × Φ / 1000 (rough relative scale)."""
+        return self.eps * self.qy / 1000.0
+
+
+# Per-fluorophore photophysics registry. Numbers from FPbase / Lambert
+# 2019 rounded to two sig figs; bleach_kx normalised so EGFP = 1.0.
+_REGISTRY: dict[str, Fluorophore] = {
+    "DAPI":      Fluorophore("DAPI",      358, 460, 27000, 0.78, 0.30),
+    "BFP":       Fluorophore("BFP",       383, 460, 31000, 0.45, 1.30),
+    "CFP":       Fluorophore("CFP",       434, 474, 32500, 0.40, 1.00),
+    "SCFP2":     Fluorophore("SCFP2",     434, 474, 32500, 0.56, 0.90),
+    "Electra1":  Fluorophore("Electra1",  402, 454, 27000, 0.42, 1.10),
+    "GFP":       Fluorophore("GFP",       488, 510, 56000, 0.60, 1.00),
+    "EGFP":      Fluorophore("EGFP",      488, 510, 56000, 0.60, 1.00),
+    "FITC":      Fluorophore("FITC",      495, 520, 73000, 0.92, 1.50),
+    "TagGFP2":   Fluorophore("TagGFP2",   483, 506, 56500, 0.60, 0.95),
+    "YFP":       Fluorophore("YFP",       514, 528, 67000, 0.61, 1.05),
+    "obeYFP":    Fluorophore("obeYFP",    514, 528, 67000, 0.55, 1.05),
+    "RFP":       Fluorophore("RFP",       555, 580, 71000, 0.25, 1.50),
+    "mCherry":   Fluorophore("mCherry",   587, 610, 72000, 0.22, 1.40),
+    "mScarlet3": Fluorophore("mScarlet3", 569, 582, 104000, 0.69, 0.50),
+    "mRFP1":     Fluorophore("mRFP1",     549, 570, 50000, 0.25, 2.00),
+    "Cy3":       Fluorophore("Cy3",       550, 570, 150000, 0.10, 0.80),
+    "Cy5":       Fluorophore("Cy5",       649, 670, 250000, 0.27, 0.60),
+    "miRFP670":  Fluorophore("miRFP670",  642, 670, 87400, 0.14, 0.40),
 }
+
+
+# Back-compat alias map: name → emission wavelength (derived from
+# the registry so a single source of truth defines both surfaces).
+_ALIASES: dict[str, float] = {n: f.peak_em for n, f in _REGISTRY.items()}
 
 
 # Matches "name(ex/em)" — captures the EM number after the slash.
@@ -90,4 +138,42 @@ def wavelength_for_label(label: Optional[str]) -> Optional[float]:
         if alias.upper() == upper:
             return wl
 
+    return None
+
+
+def fluorophore_for_label(label: Optional[str]) -> Optional[Fluorophore]:
+    """Return the full ``Fluorophore`` record for a Filter Wheel label.
+
+    Looks up by short-name prefix (the part before ``(``), or the
+    raw alias if no parenthesised filter pattern is present. Returns
+    ``None`` for empty / brightfield labels or unknown fluorophores
+    so callers can short-circuit on the (eps, qy, kx) path the same
+    way ``wavelength_for_label`` short-circuits on (None / 0).
+
+    Examples:
+        >>> f = fluorophore_for_label("mScarlet3(569/582)")
+        >>> f.peak_em
+        582
+        >>> round(f.brightness, 1)
+        71.8
+        >>> fluorophore_for_label("DAPI").bleach_kx
+        0.3
+        >>> fluorophore_for_label("BF") is None
+        True
+    """
+    if not label:
+        return None
+    s = label.strip()
+    if not s or s.lower() in {"bf", "brightfield", "phase-contrast", "dic"}:
+        return None
+    # Strip the "(ex/em)" suffix if present so 'mScarlet3(569/582)'
+    # matches the 'mScarlet3' registry key.
+    name_part = s.split("(")[0].strip()
+    if name_part in _REGISTRY:
+        return _REGISTRY[name_part]
+    # Case-insensitive fallback.
+    upper = name_part.upper()
+    for key, fluor in _REGISTRY.items():
+        if key.upper() == upper:
+            return fluor
     return None
