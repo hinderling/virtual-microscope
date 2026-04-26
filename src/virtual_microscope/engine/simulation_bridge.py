@@ -66,6 +66,11 @@ class SimulationBridge:
         self._cum_bleach_dose: float = 0.0
         self._budget_exposure_ms: float = float("inf")
         self._budget_bleach_dose: float = float("inf")
+        # Per-frame deltas — populated on every snap() so agents can
+        # query the dose contributed by THE LAST frame (Mahecic 2022,
+        # Jackson 2009 event-driven scoring).
+        self._last_frame_exposure_ms: float = 0.0
+        self._last_frame_bleach_dose: float = 0.0
         self._budget_on_exceed: str = "raise"  # "raise" | "warn"
 
     @property
@@ -86,6 +91,7 @@ class SimulationBridge:
         # against the published budgets. Cheap when budgets are inf
         # (the default) — just two float adds + two finite-comparisons.
         self._cum_exposure_ms += float(exposure)
+        self._last_frame_exposure_ms = float(exposure)
         # Estimated bleach dose: exposure × brightness × per-pipeline
         # photobleach_rate. Pulls from the active mode's pipeline if
         # present; otherwise approximates as exposure × brightness.
@@ -95,7 +101,9 @@ class SimulationBridge:
             rate = float(getattr(pipe, "photobleach_rate", 0.0)) if pipe else 0.0
         except Exception:
             rate = 0.0
-        self._cum_bleach_dose += float(exposure) * float(brightness) * max(rate, 1e-6)
+        frame_bleach = float(exposure) * float(brightness) * max(rate, 1e-6)
+        self._cum_bleach_dose += frame_bleach
+        self._last_frame_bleach_dose = frame_bleach
 
         if (self._cum_exposure_ms > self._budget_exposure_ms or
                 self._cum_bleach_dose > self._budget_bleach_dose):
@@ -134,12 +142,16 @@ class SimulationBridge:
         self._budget_on_exceed = on_exceed
         self._cum_exposure_ms = 0.0
         self._cum_bleach_dose = 0.0
+        self._last_frame_exposure_ms = 0.0
+        self._last_frame_bleach_dose = 0.0
 
     def get_dose_report(self) -> dict:
         """Return current dose accounting for agent inspection."""
         return {
             "cum_exposure_ms": self._cum_exposure_ms,
             "cum_bleach_dose": self._cum_bleach_dose,
+            "last_frame_exposure_ms": self._last_frame_exposure_ms,
+            "last_frame_bleach_dose": self._last_frame_bleach_dose,
             "budget_exposure_ms": self._budget_exposure_ms,
             "budget_bleach_dose": self._budget_bleach_dose,
             "exposure_remaining_ms": max(0.0,

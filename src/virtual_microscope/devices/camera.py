@@ -184,6 +184,63 @@ class SimCameraDevice(CameraDevice):
         pass  # read-only; ignore writes
 
     @pymm_property(
+        limits=(0.0, 1e9),
+        name="LastFrameExposureMs",
+        property_type=PropertyType.Float,
+    )
+    def last_frame_exposure_ms(self) -> float:
+        """Exposure (ms) used by the most recent ``snap()`` call.
+
+        Mirrors the SimTime / EmissionWavelengthNm pattern — exposes a
+        per-frame value the bridge captures during snap. Useful for
+        agents doing event-driven scoring (Mahecic 2022, Jackson 2009)
+        where the per-frame dose informs the next acquisition decision.
+        Returns 0.0 if no snap has happened or no bridge is bound.
+        """
+        try:
+            from virtual_microscope.engine import simulation_bridge as _bm
+            bridge = _bm.GLOBAL_BRIDGE
+            if bridge is None:
+                return 0.0
+            return float(getattr(bridge, "_last_frame_exposure_ms", 0.0))
+        except Exception:
+            return 0.0
+
+    @last_frame_exposure_ms.setter
+    def last_frame_exposure_ms(self, value: float) -> None:
+        pass  # read-only
+
+    @pymm_property(
+        limits=(0.0, 1e9),
+        name="LastFrameBleachDose",
+        property_type=PropertyType.Float,
+    )
+    def last_frame_bleach_dose(self) -> float:
+        """Estimated photobleach dose contributed by the most recent
+        ``snap()`` (= exposure × brightness × pipeline.photobleach_rate).
+
+        Lets agents instrument per-frame bleach without subscribing to
+        the full ``bridge.get_dose_report()`` stream. Pairs naturally
+        with set_dose_budget() for a 'check after each snap' loop —
+        the agent sees the per-frame contribution and can decide
+        whether to stop or continue without re-querying cumulative
+        state. Returns 0.0 when no snap has happened or the bridge
+        is unbound.
+        """
+        try:
+            from virtual_microscope.engine import simulation_bridge as _bm
+            bridge = _bm.GLOBAL_BRIDGE
+            if bridge is None:
+                return 0.0
+            return float(getattr(bridge, "_last_frame_bleach_dose", 0.0))
+        except Exception:
+            return 0.0
+
+    @last_frame_bleach_dose.setter
+    def last_frame_bleach_dose(self, value: float) -> None:
+        pass  # read-only
+
+    @pymm_property(
         limits=(1.0, 32.0),
         sequence_max_length=100,
         name="Gain",
