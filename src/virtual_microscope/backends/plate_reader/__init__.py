@@ -23,22 +23,29 @@ BACKEND_INFO = {
 from virtual_microscope.backends.plate_reader.sim import PlateReaderSim
 
 
-def create_sim(assay_type="viability", seed=42) -> PlateReaderSim:
-    """Create a plate reader simulation."""
-    return PlateReaderSim(assay_type=assay_type, seed=seed)
+def create_sim(assay_type="viability", seed=42, experiment: dict = None) -> PlateReaderSim:
+    """Create a plate reader simulation.
+
+    Optional ``experiment`` dict overrides the default Staurosporine +
+    Doxorubicin layout — see ``DEFAULT_EXPERIMENT`` in sim.py for the
+    schema (compounds list with rows/ic50/hill/max_effect, plus
+    concentrations / pos_ctrl_cols / neg_ctrl_cols / drug_cols).
+    """
+    return PlateReaderSim(assay_type=assay_type, seed=seed, experiment=experiment)
 
 
-def setup_plate_reader(assay_type="viability", seed=42):
+def setup_plate_reader(assay_type="viability", seed=42, experiment: dict = None):
     """Programmatic setup — .cfg is single source of truth for devices/channels.
 
     Channel configs are added dynamically after loading the .cfg because
-    the available wavelengths depend on the assay preset.
+    the available wavelengths depend on the assay preset. Pass an
+    ``experiment`` dict to override the default 2-compound layout.
     """
     from pathlib import Path
     from virtual_microscope._init_standard import load_cfg
     from virtual_microscope.backends.plate_reader.sim import ASSAY_PRESETS
 
-    sim = create_sim(assay_type=assay_type, seed=seed)
+    sim = create_sim(assay_type=assay_type, seed=seed, experiment=experiment)
     core = load_cfg(sim, Path(__file__).parent / "plate_reader.cfg")
 
     # Add dynamic channel configs based on assay preset
