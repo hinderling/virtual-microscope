@@ -259,6 +259,45 @@ class SimBase(ABC):
             return img
         return cv2.GaussianBlur(img, (0, 0), sigma)
 
+    # Per-µm lateral shift coefficient, units = pixels per µm of
+    # signed defocus, at 100x reference (scaled per objective via
+    # _blur_scale_table). Matches the Pinkard 2019 single-shot AF
+    # geometry where an off-axis Köhler LED translates an out-of-
+    # focus sample plane by an amount linear in defocus and in the
+    # LED's offset angle.
+    OFF_AXIS_SHIFT_PER_UM: float = 1.5
+
+    def _apply_off_axis_lateral_shift(self, img: np.ndarray) -> np.ndarray:
+        """Translate the viewport by a vector proportional to signed
+        defocus and the off-axis-LED unit direction. No-op when the
+        OffAxisLED device is absent or at state ``Off``, so all
+        backends without the device see byte-equivalent behavior.
+
+        Simplification vs a faithful Pinkard 2019 render: a real rig
+        would superpose an in-focus component with a shifted
+        out-of-focus blur. We translate the whole viewport. For
+        single-thin-layer specimens (voronoi tissue, yeast colonies,
+        etc.) this is realistic enough to encode signed defocus in
+        one frame; thick-sample backends may want a follow-up
+        per-depth render.
+        """
+        dx_unit, dy_unit = self._active_off_axis_led_direction()
+        if dx_unit == 0.0 and dy_unit == 0.0:
+            return img
+        # Signed defocus: focal_plane > tissue_z → looking *above* the
+        # sample plane → shift toward +(unit) when LED biases that way.
+        dz = float(self.focal_plane - self.tissue_z)
+        if abs(dz) < 1e-6:
+            return img
+        scale = self._blur_scale_table.get(self.current_objectiv, 0.5)
+        tx = dz * self.OFF_AXIS_SHIFT_PER_UM * scale * dx_unit
+        ty = dz * self.OFF_AXIS_SHIFT_PER_UM * scale * dy_unit
+        if abs(tx) < 0.05 and abs(ty) < 0.05:
+            return img
+        h, w = img.shape[:2]
+        M = np.float32([[1.0, 0.0, tx], [0.0, 1.0, ty]])
+        return cv2.warpAffine(img, M, (w, h), borderMode=cv2.BORDER_REPLICATE)
+
     # ──────────────────────────────────────────────────────────
     # Exposure & pipeline helpers
     # ──────────────────────────────────────────────────────────
@@ -582,6 +621,7 @@ class SimBase(ABC):
 
         viewport = self._crop_fov(full)
         viewport = self._apply_defocus(viewport)
+        viewport = self._apply_off_axis_lateral_shift(viewport)
         viewport = self._apply_pipeline(viewport, exposure)
         viewport = self._apply_exposure(viewport, exposure, intensity)
         return self._finalize_output(viewport)
