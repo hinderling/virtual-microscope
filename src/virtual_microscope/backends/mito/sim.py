@@ -85,6 +85,30 @@ class MitoSim(SimBase):
                 vignette=0.15, chromatic=chromatic_fl, rng_seed=seed + 402),
         }
 
+        # Modality profiles. Mito's base PSF is large (1.5/1.8) so the
+        # STED 0.25x mult will produce visible sharpness gains here —
+        # cristae and fragmentation morphometry rewards sub-diffraction.
+        # STED limited to MitoTracker channel (mScarlet3); DAPI is for
+        # nuclear segmentation and doesn't need depletion.
+        self._register_modality_profiles({
+            "widefield_scout": {
+                "psf_sigma_mult": 1.0,
+                "exposure_ceiling_ms": 200.0,
+                "bleach_rate_mult": 0.3,
+            },
+            "confocal": {
+                "psf_sigma_mult": 0.7,
+                "exposure_ceiling_ms": 500.0,
+                "bleach_rate_mult": 1.0,
+            },
+            "sted_burst": {
+                "psf_sigma_mult": 0.25,
+                "exposure_ceiling_ms": 50.0,
+                "bleach_rate_mult": 8.0,
+                "channels_allowed": ["mScarlet3(569/582)"],
+            },
+        })
+
         # Dynamics
         self.fission_rate = fission_rate  # probability per tubule per step
         self.fusion_rate = fusion_rate    # probability per close pair per step
