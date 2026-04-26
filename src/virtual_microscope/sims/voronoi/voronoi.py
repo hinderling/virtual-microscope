@@ -1090,7 +1090,12 @@ class VoronoiSim(SimBase):
             return self._bf_pipeline.apply_with_bleach(
                 self._bf_clean.copy(), exposure_ms=exposure)
         else:
-            # Static mode (default): use pre-rendered images
+            # Static mode (default): use pre-rendered images.
+            # Lazy rebuild on cache miss — invalidations from
+            # _invalidate_render_cache (Modality switch) leave the
+            # caches None; rebuild here on the next snap.
+            if self._bf_full is None or self._nuc_full is None or self._mem_full is None:
+                self._render_full_tissue()
             if mode == 0:
                 return self._bf_full
             elif mode == 1:
