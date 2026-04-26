@@ -293,6 +293,49 @@ class SimBase(ABC):
         except Exception:
             return 0.0
 
+    def _apply_sim_pattern(self, img: np.ndarray) -> np.ndarray:
+        """Multiply viewport by a sinusoidal SIM illumination pattern.
+
+        Maps to Jin 2020 (deep-learning SIM). The active SIMPattern
+        device's (orientation, phase, k_lp_per_px) tuple defines a
+        cosine grating `0.5 * (1 + cos(2π k (x cos θ + y sin θ) + φ))`
+        applied multiplicatively. Identity (k = 0) for state
+        ``"off"`` or when no SIMPattern device is registered → all
+        backends without the device wired see no behaviour change.
+
+        Brightfield mode (mode == 0) bypasses — structured
+        illumination only modulates fluorescence emission.
+
+        Hook lives between ``_apply_sample_rotation`` and
+        ``_apply_pipeline`` so noise / chromatic / bleach see the
+        modulated frame (they should: real SIM cameras observe the
+        modulated emission, including its noise).
+        """
+        if getattr(self, "mode", 0) == 0:
+            return img
+        sim_state = (self.state_devices.get("SIMPattern")
+                     if hasattr(self, "state_devices") else None)
+        if not sim_state:
+            return img
+        k = float(sim_state.get("k_lp_per_px", 0.0))
+        if abs(k) < 1e-9:
+            return img
+        orient = float(sim_state.get("orientation_rad", 0.0))
+        phase = float(sim_state.get("phase_rad", 0.0))
+        h, w = img.shape[:2]
+        yy, xx = np.mgrid[:h, :w].astype(np.float32)
+        # 0.5*(1+cos(...)) ∈ [0, 1]; multiplied with img.
+        proj = (xx * np.cos(orient) + yy * np.sin(orient))
+        pattern = 0.5 * (1.0 + np.cos(2.0 * np.pi * k * proj + phase))
+        if img.ndim == 3 and pattern.ndim == 2:
+            pattern = pattern[:, :, None]  # broadcast over channel axis
+        out = img.astype(np.float32) * pattern
+        info = (np.iinfo(img.dtype) if np.issubdtype(img.dtype, np.integer)
+                else None)
+        if info is not None:
+            return np.clip(out, 0, info.max).astype(img.dtype)
+        return np.clip(out, 0.0, 1.0).astype(img.dtype)
+
     def _apply_sample_rotation(self, img: np.ndarray) -> np.ndarray:
         """Rotate the viewport in 2D about its centre by the active
         RotationStage angle. Foundation-only: a 2D affine rotation is
@@ -706,6 +749,7 @@ class SimBase(ABC):
         viewport = self._apply_defocus(viewport)
         viewport = self._apply_off_axis_lateral_shift(viewport)
         viewport = self._apply_sample_rotation(viewport)
+        viewport = self._apply_sim_pattern(viewport)
         viewport = self._apply_pipeline(viewport, exposure)
         viewport = self._apply_exposure(viewport, exposure, intensity)
         return self._finalize_output(viewport)

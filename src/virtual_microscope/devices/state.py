@@ -678,3 +678,79 @@ class RotationStageDevice(GenericStateDevice):
                     "angle_rad": self.parse_label(self._current_label),
                 }
             })
+
+
+class SIMPatternDevice(GenericStateDevice):
+    """Structured-illumination pattern selector (Jin 2020 DL-SIM).
+
+    9 active states encoding the canonical 3-orientation × 3-phase
+    raw-frame protocol that DL-SIM and SR-SIM reconstruction
+    pipelines consume. Plus state 0 ``"off"`` for identity (no
+    pattern, normal widefield illumination).
+
+    Each labelled state pushes ``(orientation_rad, phase_rad,
+    k_lp_per_px)`` to the bridge. The renderer hook
+    (``SimBase._apply_sim_pattern``) multiplies the per-pixel
+    fluorescence emission by ``0.5 * (1 + cos(2π·k·(x cos θ +
+    y sin θ) + φ))`` — a sinusoidal grating with period
+    ``1/k`` pixels along direction θ.
+
+    Default ``k_lp_per_px = 1/6`` gives a 6-pixel fringe period —
+    near the Abbe limit at 40×, distinguishable in the rendered
+    image without aliasing.
+
+    Maps to Jin 2020 (deep-learning SIM). The agent drives the 9
+    active states sequentially to acquire the raw frame set, then
+    applies their reconstruction (out of scope for the simulator —
+    this is renderer-side only). Identity at state 0 ``"off"`` so
+    backends without an SIM scenario see no behaviour change.
+    """
+
+    import math as _math
+
+    ORIENTATIONS = (0.0, _math.pi / 3.0, 2.0 * _math.pi / 3.0)
+    PHASES = (0.0, 2.0 * _math.pi / 3.0, 4.0 * _math.pi / 3.0)
+    DEFAULT_K_LP_PER_PX = 1.0 / 6.0
+
+    MODES = {
+        0: "off",
+        1: "o0_p0", 2: "o0_p1", 3: "o0_p2",
+        4: "o1_p0", 5: "o1_p1", 6: "o1_p2",
+        7: "o2_p0", 8: "o2_p1", 9: "o2_p2",
+    }
+
+    def __init__(self) -> None:
+        super().__init__("SIMPattern", self.MODES)
+
+    @classmethod
+    def parse_label(cls, label):
+        """Translate a label to (orientation_rad, phase_rad, k_lp_per_px).
+
+        Returns ``(0.0, 0.0, 0.0)`` for the ``"off"`` state — the
+        renderer hook treats k=0 as the identity short-circuit.
+        """
+        if not label or label == "off":
+            return (0.0, 0.0, 0.0)
+        # Label format: "o<i>_p<j>" with i, j ∈ {0, 1, 2}.
+        try:
+            o_part, p_part = label.split("_")
+            i = int(o_part[1:])
+            j = int(p_part[1:])
+            return (cls.ORIENTATIONS[i], cls.PHASES[j],
+                    cls.DEFAULT_K_LP_PER_PX)
+        except (ValueError, IndexError):
+            return (0.0, 0.0, 0.0)
+
+    def update_microscope_simulation(self) -> None:
+        bridge = bridge_module.GLOBAL_BRIDGE
+        if bridge is not None:
+            orient, phase, k = self.parse_label(self._current_label)
+            bridge.update_state({
+                self._name: {
+                    "state": str(self._current_state),
+                    "label": self._current_label,
+                    "orientation_rad": orient,
+                    "phase_rad": phase,
+                    "k_lp_per_px": k,
+                }
+            })
