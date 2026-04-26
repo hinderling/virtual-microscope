@@ -403,17 +403,26 @@ class OpticalPipeline:
         if psf_params is not None:
             sx = float(psf_params.get("sigma_x", 0.0))
             sy = float(psf_params.get("sigma_y", 0.0))
+            shear = float(psf_params.get("shear", 0.0))
             coma_x = float(psf_params.get("coma_x", 0.0))
             coma_y = float(psf_params.get("coma_y", 0.0))
-            if sx <= 0 and sy <= 0 and abs(coma_x) < 1e-3 and abs(coma_y) < 1e-3:
+            no_blur = sx <= 0 and sy <= 0 and abs(shear) < 1e-3
+            no_skew = abs(coma_x) < 1e-3 and abs(coma_y) < 1e-3
+            if no_blur and no_skew:
                 return img
-            # Anisotropic Gaussian. cv2 picks ksize from sigma when 0,
-            # so sx==sy is byte-equivalent to the scalar path.
-            kx = int(np.ceil(max(sx, 0.5) * 6)) | 1
-            ky = int(np.ceil(max(sy, 0.5) * 6)) | 1
-            kx = max(3, kx)
-            ky = max(3, ky)
-            out = cv2.GaussianBlur(img, (kx, ky), sigmaX=sx, sigmaY=sy)
+            # Shear-aware Gaussian. For |shear|>1e-3, blur with a
+            # 45°-rotated anisotropic kernel (astig_y phenomenology).
+            # Otherwise fall through to the axis-aligned GaussianBlur
+            # path (defocus / astig_x).
+            if abs(shear) > 1e-3:
+                base_sigma = max(sx, sy, 0.5)
+                out = self._apply_shear_psf(img, shear, base_sigma)
+            else:
+                kx = int(np.ceil(max(sx, 0.5) * 6)) | 1
+                ky = int(np.ceil(max(sy, 0.5) * 6)) | 1
+                kx = max(3, kx)
+                ky = max(3, ky)
+                out = cv2.GaussianBlur(img, (kx, ky), sigmaX=sx, sigmaY=sy)
             # Coma: a small asymmetric kernel that biases the PSF tail.
             if abs(coma_x) > 1e-3 or abs(coma_y) > 1e-3:
                 out = self._apply_coma(out, coma_x, coma_y, sx, sy)
@@ -425,6 +434,44 @@ class OpticalPipeline:
         ksize = int(np.ceil(sigma * 6)) | 1
         ksize = max(3, ksize)
         return cv2.GaussianBlur(img, (ksize, ksize), sigma)
+
+    def _apply_shear_psf(self, img: np.ndarray, shear: float,
+                         base_sigma: float) -> np.ndarray:
+        """45°-rotated anisotropic Gaussian PSF (astig_y phenomenology).
+
+        Builds a 2D Gaussian kernel whose principal axes are rotated 45°
+        from the image axes. ``shear > 0`` stretches along the +x+y
+        diagonal; ``shear < 0`` stretches along -x+y. The stretch is
+        constant-area: σ_+ = base_sigma * (1 + |shear|),
+        σ_- = base_sigma / (1 + |shear|), so total blur energy is
+        preserved while the elliptical PSF rotates.
+
+        Distinct from ``_apply_coma`` (asymmetric tail) and from the
+        axis-aligned ``GaussianBlur`` (which only handles sigma_x≠sigma_y
+        without rotation).
+        """
+        s_plus = base_sigma * (1.0 + abs(shear))
+        s_minus = base_sigma / (1.0 + abs(shear))
+        k = max(7, int(np.ceil(s_plus * 6)) | 1)
+        mid = k // 2
+        rr = np.arange(k) - mid
+        yy, xx = np.meshgrid(rr, rr, indexing="ij")
+        # Rotate by -45° to align with the natural Gaussian axes.
+        # u along the stretch direction, v perpendicular.
+        inv_sqrt2 = 1.0 / np.sqrt(2.0)
+        if shear >= 0:
+            u = inv_sqrt2 * (xx + yy)   # +x+y diagonal
+            v = inv_sqrt2 * (-xx + yy)  # -x+y perpendicular
+        else:
+            u = inv_sqrt2 * (-xx + yy)  # -x+y diagonal
+            v = inv_sqrt2 * (xx + yy)   # +x+y perpendicular
+        kernel = np.exp(-0.5 * ((u / s_plus) ** 2 + (v / s_minus) ** 2))
+        kernel = kernel.astype(np.float32)
+        s_kernel = float(kernel.sum())
+        if s_kernel <= 0:
+            return img
+        kernel /= s_kernel
+        return cv2.filter2D(img, ddepth=-1, kernel=kernel)
 
     def _apply_coma(self, img: np.ndarray, coma_x: float, coma_y: float,
                     sigma_x: float, sigma_y: float) -> np.ndarray:
