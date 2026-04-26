@@ -810,7 +810,14 @@ class VoronoiSim(SimBase):
                         vert_degree[vi] = vert_degree.get(vi, 0) + 1
                 tricell_vertices = {vi for vi, deg in vert_degree.items()
                                     if deg >= 3}
-            # Draw bright spots at vertices
+            # Draw modest bright spots at vertices. Real cadherin/ZO-1
+            # clustering at tricellular junctions runs ~1.3-1.5x the
+            # lateral-membrane intensity, NOT the 2-3x readout the old
+            # 220 produced (LUT max with lateral~80-150 was reading
+            # as discrete dots rather than gradients along the
+            # membrane). 160 sits in the right ratio relative to a
+            # typical lateral-membrane brightness while still drawing
+            # the eye to junctions.
             vertex_r = max(2, int(lt * 1.5))
             for vi in tricell_vertices:
                 vx, vy = self.vor.vertices[vi]
@@ -818,7 +825,7 @@ class VoronoiSim(SimBase):
                     vx_i = self._s(vx)
                     vy_i = self._s(vy)
                     cv2.circle(img, (vx_i, vy_i), vertex_r,
-                               (220, 220, 220), -1, cv2.LINE_AA)
+                               (160, 160, 160), -1, cv2.LINE_AA)
 
         self._draw_wound_debris(img, channel="mem")
 
