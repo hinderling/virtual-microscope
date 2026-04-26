@@ -429,6 +429,49 @@ class VoronoiSim(SimBase):
 
     # ---- Full tissue rendering ----
 
+    def _invalidate_render_cache(self) -> None:
+        """Null the cached per-channel renders so the next snap rebuilds.
+
+        Called by ``SimulationBridge.update_state`` when the Modality
+        device label changes — voronoi-family backends pre-render at
+        sim init / step time, so a modality switch needs to discard the
+        cache or the agent sees a stale frame from the prior modality.
+        """
+        self._bf_full = None
+        self._nuc_full = None
+        self._mem_full = None
+        self._bf_clean = None
+        self._nuc_clean = None
+        self._mem_clean = None
+
+    def _apply_voronoi_pipeline(self, pipe, img, wavelength_nm: float = 0,
+                                 mode: int = 0):
+        """Apply ``pipe.apply()`` with the active modality profile knobs
+        baked in. Mirrors ``SimBase._apply_pipeline`` but for the
+        cached-render call sites in ``_render_full_tissue`` /
+        ``_render_*_full``. Returns a possibly-modified image; if the
+        active modality's ``channels_allowed`` excludes this mode's
+        Filter Wheel label, returns a zero array (channel lockout)."""
+        modality = self._active_modality_profile()
+        # Channel lockout
+        if modality.get("channels_allowed") is not None:
+            fw = (self.state_devices.get("Filter Wheel")
+                  if hasattr(self, "state_devices") else None)
+            label = (fw.get("label") or fw.get("Label") or "") if fw else ""
+            if label not in modality["channels_allowed"]:
+                import numpy as np
+                return np.zeros_like(img)
+        saved_psf = pipe.psf_sigma
+        saved_bleach = pipe.photobleach_rate
+        try:
+            pipe.psf_sigma = saved_psf * modality.get("psf_sigma_mult", 1.0)
+            pipe.photobleach_rate = saved_bleach * modality.get(
+                "bleach_rate_mult", 1.0)
+            return pipe.apply(img, wavelength_nm=wavelength_nm)
+        finally:
+            pipe.psf_sigma = saved_psf
+            pipe.photobleach_rate = saved_bleach
+
     def _render_full_tissue(self):
         """Pre-render full tissue images for all 3 modes.
 
@@ -445,11 +488,14 @@ class VoronoiSim(SimBase):
             # Apply spectral crosstalk to clean images
             self._apply_crosstalk_clean()
             # Apply static pipeline for initial display
-            self._bf_full = self._bf_pipeline.apply(self._bf_clean.copy())
-            self._nuc_full = self._nuc_pipeline.apply(
-                self._nuc_clean.copy(), wavelength_nm=self.nuc_wavelength)
-            self._mem_full = self._mem_pipeline.apply(
-                self._mem_clean.copy(), wavelength_nm=self.mem_wavelength)
+            self._bf_full = self._apply_voronoi_pipeline(
+                self._bf_pipeline, self._bf_clean.copy(), wavelength_nm=0, mode=0)
+            self._nuc_full = self._apply_voronoi_pipeline(
+                self._nuc_pipeline, self._nuc_clean.copy(),
+                wavelength_nm=self.nuc_wavelength, mode=1)
+            self._mem_full = self._apply_voronoi_pipeline(
+                self._mem_pipeline, self._mem_clean.copy(),
+                wavelength_nm=self.mem_wavelength, mode=2)
         else:
             # BF renders with its pipeline (no crosstalk applies to BF)
             self._bf_full = self._render_bf_full()
@@ -461,10 +507,12 @@ class VoronoiSim(SimBase):
                 self._skip_pipeline = False
                 nuc_clean, mem_clean = self._mix_crosstalk(
                     nuc_clean, mem_clean, self.crosstalk)
-                self._nuc_full = self._nuc_pipeline.apply(
-                    nuc_clean, wavelength_nm=self.nuc_wavelength)
-                self._mem_full = self._mem_pipeline.apply(
-                    mem_clean, wavelength_nm=self.mem_wavelength)
+                self._nuc_full = self._apply_voronoi_pipeline(
+                    self._nuc_pipeline, nuc_clean,
+                    wavelength_nm=self.nuc_wavelength, mode=1)
+                self._mem_full = self._apply_voronoi_pipeline(
+                    self._mem_pipeline, mem_clean,
+                    wavelength_nm=self.mem_wavelength, mode=2)
             else:
                 # Standard path: render with pipeline baked in
                 self._nuc_full = self._render_nuc_full()
@@ -592,7 +640,8 @@ class VoronoiSim(SimBase):
         self._draw_wound_debris(img, channel="bf")
 
         if not self._skip_pipeline:
-            img = self._bf_pipeline.apply(img)
+            img = self._apply_voronoi_pipeline(
+                self._bf_pipeline, img, wavelength_nm=0, mode=0)
         return img
 
     def _draw_wound_debris(self, img, channel: str):
@@ -667,7 +716,9 @@ class VoronoiSim(SimBase):
         self._draw_wound_debris(img, channel="nuc")
 
         if not self._skip_pipeline:
-            img = self._nuc_pipeline.apply(img, wavelength_nm=self.nuc_wavelength)
+            img = self._apply_voronoi_pipeline(
+                self._nuc_pipeline, img,
+                wavelength_nm=self.nuc_wavelength, mode=1)
         return img
 
     def _render_mem_full(self) -> np.ndarray:
@@ -868,7 +919,9 @@ class VoronoiSim(SimBase):
         self._draw_wound_debris(img, channel="mem")
 
         if not self._skip_pipeline:
-            img = self._mem_pipeline.apply(img, wavelength_nm=self.mem_wavelength)
+            img = self._apply_voronoi_pipeline(
+                self._mem_pipeline, img,
+                wavelength_nm=self.mem_wavelength, mode=2)
         return img
 
     def _render_cyto_full(self) -> np.ndarray:

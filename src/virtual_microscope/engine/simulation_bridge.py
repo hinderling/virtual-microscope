@@ -168,6 +168,16 @@ class SimulationBridge:
 
     def update_state(self, dict_state: dict) -> None:
         self._sim.state_devices.update(dict_state)
+        # Modality change must invalidate any cached render — voronoi-
+        # family backends pre-render at sim init and would otherwise
+        # serve stale frames after a modality switch. Other state
+        # devices (Filter Wheel, Channel, Objective) keep their existing
+        # behavior because they only affect the render path through
+        # `_apply_pipeline` which fires per-snap.
+        if "Modality" in dict_state:
+            invalidate = getattr(self._sim, "_invalidate_render_cache", None)
+            if callable(invalidate):
+                invalidate()
 
     @property
     def slm_processor(self):
