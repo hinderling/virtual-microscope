@@ -89,14 +89,19 @@ DEFAULT_EXPERIMENT = {
             "rows": [0, 1, 2, 3],  # A-D
             "ic50": 0.5,      # uM
             "hill": 1.2,
-            "max_effect": 0.95,  # max inhibition fraction
+            # max_effect=1.0 so the constructor `ic50` matches what a free-
+            # bottom 4-PL fit on the rendered plate returns. Lower values
+            # (e.g. 0.85) make the curve bottom at non-zero, which silently
+            # shifts the apparent IC50 by (max_effect/(1-bottom))^(1/hill).
+            # See REALISM_LESSONS.md "Constructor params vs rendered IC50".
+            "max_effect": 1.0,
         },
         {
             "name": "Doxorubicin",
             "rows": [4, 5, 6, 7],  # E-H
             "ic50": 2.0,
             "hill": 0.8,
-            "max_effect": 0.85,
+            "max_effect": 1.0,  # was 0.85 — drove apparent IC50 to ~6.4 µM
         },
     ],
     "concentrations": [100, 33.3, 11.1, 3.7, 1.23, 0.41, 0.14, 0.046],  # uM
