@@ -565,3 +565,66 @@ class TestCellStateAPI:
         new_t = bm.GLOBAL_BRIDGE.step(dt=2.5)
         assert new_t == sim._time
         assert (new_t - t0) >= 2.5 - 1e-9
+
+
+# ── Spectral bleed-through unit tests ─────────────────────────────────
+
+
+class TestSpectralBleed:
+    """Voronoi enable_spectral_bleed must inject leak between channels
+    proportional to the registry's bleed_coefficient. Identity-default
+    when the method isn't called."""
+
+    def _fresh_voronoi(self, seed=615):
+        from virtual_microscope import setup_voronoi
+        core, sim = setup_voronoi(n_cells=20, seed=seed)
+        return core, sim
+
+    def test_off_byte_equiv(self):
+        # Without enable_spectral_bleed, voronoi snap matches a fresh
+        # voronoi without ever calling the method.
+        core1, _ = self._fresh_voronoi()
+        core1.setConfig("Channel", "DAPI")
+        core1.snapImage()
+        ref = np.asarray(core1.getImage())
+        core2, _ = self._fresh_voronoi()
+        core2.setConfig("Channel", "DAPI")
+        core2.snapImage()
+        same = np.asarray(core2.getImage())
+        assert int(np.abs(ref.astype(int) - same.astype(int)).max()) == 0
+
+    def test_close_pair_visible_leak(self):
+        # TagGFP2(506) ↔ obeYFP(528): ~22 nm gap, leak ~0.6.
+        # Snap nucleus channel: should see signal carry-over from
+        # mem cells via the bleed pass.
+        core, _ = self._fresh_voronoi()
+        core.setConfig("Channel", "DAPI")
+        core.snapImage()
+        no_bleed = np.asarray(core.getImage())
+        core2, sim2 = self._fresh_voronoi()
+        sim2.enable_spectral_bleed("TagGFP2(483/506)", "obeYFP(514/528)")
+        core2.setConfig("Channel", "DAPI")
+        core2.snapImage()
+        with_bleed = np.asarray(core2.getImage())
+        # Bleed should add positive signal on average (mem cells leak
+        # into the nuc channel).
+        diff = (with_bleed.astype(int) - no_bleed.astype(int)).mean()
+        assert diff > 1.0, (
+            f"close-pair bleed too weak: nuc mean delta {diff:.2f}")
+
+    def test_distant_pair_negligible_leak(self):
+        # SCFP2(474) ↔ mScarlet3(582): ~108 nm gap, leak ~3e-5.
+        # Snap nucleus channel: bleed should be ~0.
+        core, _ = self._fresh_voronoi()
+        core.setConfig("Channel", "DAPI")
+        core.snapImage()
+        no_bleed = np.asarray(core.getImage())
+        core2, sim2 = self._fresh_voronoi()
+        sim2.enable_spectral_bleed("SCFP2(434/474)", "mScarlet3(569/582)")
+        core2.setConfig("Channel", "DAPI")
+        core2.snapImage()
+        with_bleed = np.asarray(core2.getImage())
+        diff = float(
+            np.abs(with_bleed.astype(int) - no_bleed.astype(int)).mean())
+        assert diff < 0.5, (
+            f"distant pair leaked too much: {diff:.3f}")
