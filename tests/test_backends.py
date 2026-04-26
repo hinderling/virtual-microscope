@@ -554,3 +554,14 @@ class TestCellStateAPI:
         assert bridge_state[0]["alive"] == sim_state[0]["alive"]
         assert abs(bridge_state[0]["centroid_xy"][0]
                    - sim_state[0]["centroid_xy"][0]) < 1.0
+
+    def test_bridge_step_advances_time(self):
+        # bridge.step(dt) is a deterministic passthrough to sim.step,
+        # used by ch614 (Lugagne 2024 MPC) to integrate stim cycles
+        # without relying on the realtime engine's wall-clock cadence.
+        from virtual_microscope.engine import simulation_bridge as bm
+        _, sim = self._fresh_lysosome()
+        t0 = float(sim._time)
+        new_t = bm.GLOBAL_BRIDGE.step(dt=2.5)
+        assert new_t == sim._time
+        assert (new_t - t0) >= 2.5 - 1e-9
