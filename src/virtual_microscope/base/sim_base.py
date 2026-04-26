@@ -164,7 +164,29 @@ class SimBase(ABC):
             self._on_objective_changed(mag, dof)
 
     def _on_objective_changed(self, mag: int, dof: float):
-        """Hook called when the objective changes. Override in subclasses."""
+        """Hook called when the objective changes. Override in subclasses.
+
+        Base behaviour: walk every OpticalPipeline whose chromatic_cfg is
+        non-empty and update its ``magnification`` to the new value, so
+        100x snaps see ~3x heavier lateral chromatic aberration than 10x
+        snaps (the LCA scales with objective magnification per the
+        physical optics — `optical_pipeline.py:_apply_chromatic_lateral`
+        line 264). Backends that didn't opt into chromatic (chromatic_cfg
+        empty) are unaffected.
+        """
+        # Pattern 1: backend-style _pipeline dict {0: bf, 1: nuc, 2: mem}.
+        pipes = []
+        if hasattr(self, "_pipeline") and isinstance(self._pipeline, dict):
+            pipes.extend(self._pipeline.values())
+        # Pattern 2: voronoi-style named attributes _bf_pipeline / _nuc_
+        # pipeline / _mem_pipeline (sims/voronoi/voronoi.py).
+        for attr in ("_bf_pipeline", "_nuc_pipeline", "_mem_pipeline"):
+            pipe = getattr(self, attr, None)
+            if pipe is not None:
+                pipes.append(pipe)
+        for pipe in pipes:
+            if getattr(pipe, "chromatic_cfg", None):
+                pipe.chromatic_cfg["magnification"] = mag
 
     def set_focal_plane(self, z: float):
         """Set focal plane position (µm)."""
