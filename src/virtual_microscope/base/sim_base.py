@@ -371,6 +371,38 @@ class SimBase(ABC):
         return self._modality_profiles.get(
             label, self._DEFAULT_MODALITY_PROFILE)
 
+    _DEFAULT_ZERNIKE = (0.0, 0.0, 0.0, 0.0, 0.0)
+
+    def _active_zernike_coeffs(self) -> tuple:
+        """Resolve the active DeformableMirror state to a 5-tuple of
+        Zernike coefficients (defocus, astig_x, astig_y, coma_x, coma_y)
+        in radians-rms wavefront. Returns the all-zero identity tuple
+        when no DeformableMirror device is registered (the common case
+        — most backends don't have one), so renderer hooks that read
+        this resolver are backwards-compatible.
+
+        The DeformableMirrorDevice pushes the parsed tuple at the
+        ``zernike`` key alongside ``state``/``label`` on every state
+        change, so this resolver is just dict-lookup. If a non-DM
+        producer puts a ``DeformableMirror`` entry in state_devices
+        without a ``zernike`` key we fall back to the device's
+        label-parser as a safety net.
+        """
+        dm = (self.state_devices.get("DeformableMirror")
+              if hasattr(self, "state_devices") else None)
+        if not dm:
+            return self._DEFAULT_ZERNIKE
+        z = dm.get("zernike")
+        if z is not None:
+            return tuple(z)  # type: ignore[return-value]
+        # Fallback: parse from label (covers any non-device producer).
+        label = dm.get("label") or dm.get("Label")
+        try:
+            from virtual_microscope.devices.state import DeformableMirrorDevice
+            return DeformableMirrorDevice.parse_label(label)
+        except Exception:
+            return self._DEFAULT_ZERNIKE
+
     def _active_wavelength_nm(self) -> float:
         """Resolve the active Filter Wheel label to an emission wavelength.
 
