@@ -199,18 +199,27 @@ class SimulationBridge:
         self._last_frame_bleach_dose = 0.0
 
     def get_dose_report(self) -> dict:
-        """Return current dose accounting for agent inspection."""
+        """Return current dose accounting for agent inspection.
+
+        JSON-safe: when no budget has been set the corresponding
+        budget / remaining values are returned as ``None`` (rather
+        than ``inf``) so the report serialises cleanly across the
+        pymmcore-proxy boundary.
+        """
+        import math
+        be = self._budget_exposure_ms
+        bb = self._budget_bleach_dose
         return {
             "cum_exposure_ms": self._cum_exposure_ms,
             "cum_bleach_dose": self._cum_bleach_dose,
             "last_frame_exposure_ms": self._last_frame_exposure_ms,
             "last_frame_bleach_dose": self._last_frame_bleach_dose,
-            "budget_exposure_ms": self._budget_exposure_ms,
-            "budget_bleach_dose": self._budget_bleach_dose,
-            "exposure_remaining_ms": max(0.0,
-                self._budget_exposure_ms - self._cum_exposure_ms),
-            "bleach_remaining": max(0.0,
-                self._budget_bleach_dose - self._cum_bleach_dose),
+            "budget_exposure_ms": (None if math.isinf(be) else be),
+            "budget_bleach_dose": (None if math.isinf(bb) else bb),
+            "exposure_remaining_ms": (
+                None if math.isinf(be) else max(0.0, be - self._cum_exposure_ms)),
+            "bleach_remaining": (
+                None if math.isinf(bb) else max(0.0, bb - self._cum_bleach_dose)),
             "on_exceed": self._budget_on_exceed,
         }
 
