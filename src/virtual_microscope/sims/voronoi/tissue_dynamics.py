@@ -559,13 +559,20 @@ class DynamicVoronoiSim(VoronoiSim):
         """Set whether translocation-inducing drug is active."""
         self._transloc_drug_active = active
 
-    def _sync_perfusion_drug_state(self):
+    def _sync_perfusion_drug_state(self, dt: float = 1.0):
         """Sync drug-dependent reporters with Perfusion device state.
 
         Called once per step() to couple Perfusion state 4 ("Drug") to
         translocation, stress granule activation, and a wound-healing
         pro-migratory drug effect (2x migration_speed). This avoids
         requiring manual snap_frame hooks in challenge scenarios.
+
+        Hysteresis-aware: the migration factor exponentially relaxes
+        toward the target (2.0 for drug-on, 1.0 for drug-off) with a
+        time constant of ~3 sim-seconds, matching the dead-volume +
+        cell-response lag of a real perfusion system. Translocation
+        and stress-granule reporters already have their own internal
+        kinetics so they handle hysteresis natively.
         """
         perf = self.state_devices.get("Perfusion", {})
         if not isinstance(perf, dict):
@@ -575,8 +582,14 @@ class DynamicVoronoiSim(VoronoiSim):
             self._transloc_drug_active = drug_on
         if hasattr(self, '_sg_stress_active'):
             self._sg_stress_active = drug_on
-        # Pro-migratory drug effect: doubles wound-edge migration when on
-        self._perfusion_migration_factor = 2.0 if drug_on else 1.0
+        # Pro-migratory drug effect with first-order kinetics so the
+        # transition isn't a step. Real perfusion in a 100-µL chamber
+        # at 1 µL/s has dead-volume ~30-60 s; we use tau=3 s here as a
+        # compromise between realism and scenario tractability.
+        target = 2.0 if drug_on else 1.0
+        current = getattr(self, "_perfusion_migration_factor", 1.0)
+        tau = 3.0
+        self._perfusion_migration_factor = current + (target - current) * min(1.0, dt / tau)
 
     def _apply_translocation(self, dt: float = 1.0):
         """Update nuclear fraction based on drug state."""
@@ -873,7 +886,7 @@ class DynamicVoronoiSim(VoronoiSim):
         self._apply_laser_ablation()
 
         # Auto-couple Perfusion device to drug-dependent reporters
-        self._sync_perfusion_drug_state()
+        self._sync_perfusion_drug_state(effective_dt)
 
         # Drug-induced nuclear translocation (NF-kB, etc.)
         self._apply_translocation(effective_dt)
@@ -922,7 +935,7 @@ class DynamicVoronoiSim(VoronoiSim):
         self._apply_laser_ablation()
 
         # Auto-couple Perfusion device to drug-dependent reporters
-        self._sync_perfusion_drug_state()
+        self._sync_perfusion_drug_state(effective_dt)
 
         # Translocation is drug-coupled (not SLM), so advance it
         self._apply_translocation(effective_dt)
