@@ -24,6 +24,18 @@ GLOBAL_BRIDGE = None
 bridge_ready = threading.Event()
 
 
+class BudgetExceededError(RuntimeError):
+    """Raised by ``SimulationBridge.snap()`` when the cumulative exposure
+    or bleach budget has been exceeded.
+
+    Subclass of RuntimeError so existing test scenarios (which never set
+    a budget) keep passing — only scenarios that opt in via
+    ``set_dose_budget()`` ever see this raised. Mandal 2025
+    sleepwalking-mode prevention: the simulator stops the agent before
+    they bleach the sample beyond recovery.
+    """
+
+
 class SimulationBridge:
     """Bridge between pymmcore device adapters and simulation backends.
 
@@ -44,6 +56,18 @@ class SimulationBridge:
         self._factory = factory  # callable(**kw) -> new sim instance
         self._factory_kwargs: dict = {}  # params used to create current sim
 
+        # Bleach / exposure budget watchdog (Mandal 2025 sleepwalking-mode
+        # prevention). Defaults are infinity so existing scenarios keep
+        # passing byte-equivalent. Scenarios opt in by calling
+        # ``set_dose_budget(exposure_ms=…, bleach_dose=…)`` after sim
+        # creation. On exceed: raises BudgetExceededError. Counters are
+        # surfaced as Camera virtual properties for agent visibility.
+        self._cum_exposure_ms: float = 0.0
+        self._cum_bleach_dose: float = 0.0
+        self._budget_exposure_ms: float = float("inf")
+        self._budget_bleach_dose: float = float("inf")
+        self._budget_on_exceed: str = "raise"  # "raise" | "warn"
+
     @property
     def sim(self):
         """Direct access to the underlying simulation object."""
@@ -57,7 +81,73 @@ class SimulationBridge:
         # Analog gain: amplifies signal AND noise (electronic amplification).
         if gain != 1.0:
             img = np.clip(img.astype(np.float32) * gain, 0, 255).astype(np.uint8)
+
+        # Dose-budget watchdog. Increment cumulative counters and check
+        # against the published budgets. Cheap when budgets are inf
+        # (the default) — just two float adds + two finite-comparisons.
+        self._cum_exposure_ms += float(exposure)
+        # Estimated bleach dose: exposure × brightness × per-pipeline
+        # photobleach_rate. Pulls from the active mode's pipeline if
+        # present; otherwise approximates as exposure × brightness.
+        try:
+            mode = getattr(self._sim, "mode", 0)
+            pipe = self._sim._pipeline.get(mode) if hasattr(self._sim, "_pipeline") else None
+            rate = float(getattr(pipe, "photobleach_rate", 0.0)) if pipe else 0.0
+        except Exception:
+            rate = 0.0
+        self._cum_bleach_dose += float(exposure) * float(brightness) * max(rate, 1e-6)
+
+        if (self._cum_exposure_ms > self._budget_exposure_ms or
+                self._cum_bleach_dose > self._budget_bleach_dose):
+            msg = (f"Dose budget exceeded: cum_exposure_ms="
+                   f"{self._cum_exposure_ms:.1f} (limit "
+                   f"{self._budget_exposure_ms:.1f}), cum_bleach_dose="
+                   f"{self._cum_bleach_dose:.4f} (limit "
+                   f"{self._budget_bleach_dose:.4f}). Mandal 2025 "
+                   f"sleepwalking-mode prevention.")
+            if self._budget_on_exceed == "raise":
+                raise BudgetExceededError(msg)
+            elif self._budget_on_exceed == "warn":
+                import warnings
+                warnings.warn(msg, RuntimeWarning, stacklevel=2)
+
         return img
+
+    def set_dose_budget(self, exposure_ms: float = float("inf"),
+                         bleach_dose: float = float("inf"),
+                         on_exceed: str = "raise") -> None:
+        """Set cumulative-snap budgets enforced by ``snap()``.
+
+        Defaults to infinity = no enforcement (backwards-compatible).
+        Scenarios opt in by calling this after sim creation:
+
+            bridge.set_dose_budget(exposure_ms=5000, bleach_dose=0.5)
+
+        ``on_exceed``:
+          - ``"raise"`` (default): raise BudgetExceededError on next snap
+          - ``"warn"``: issue a RuntimeWarning, allow the snap
+
+        Resets the cumulative counters to 0 — call once at scenario start.
+        """
+        self._budget_exposure_ms = float(exposure_ms)
+        self._budget_bleach_dose = float(bleach_dose)
+        self._budget_on_exceed = on_exceed
+        self._cum_exposure_ms = 0.0
+        self._cum_bleach_dose = 0.0
+
+    def get_dose_report(self) -> dict:
+        """Return current dose accounting for agent inspection."""
+        return {
+            "cum_exposure_ms": self._cum_exposure_ms,
+            "cum_bleach_dose": self._cum_bleach_dose,
+            "budget_exposure_ms": self._budget_exposure_ms,
+            "budget_bleach_dose": self._budget_bleach_dose,
+            "exposure_remaining_ms": max(0.0,
+                self._budget_exposure_ms - self._cum_exposure_ms),
+            "bleach_remaining": max(0.0,
+                self._budget_bleach_dose - self._cum_bleach_dose),
+            "on_exceed": self._budget_on_exceed,
+        }
 
     def set_stage(self, x: float, y: float) -> None:
         """Stage position relative to world center; convert to rendering origin.
