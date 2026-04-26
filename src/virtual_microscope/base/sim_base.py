@@ -313,9 +313,20 @@ class SimBase(ABC):
           - the active label is BF / phase-contrast / DIC
           - the label can't be parsed
 
+        Refreshes ``self.mode`` from the live (Filter Wheel, LED) labels
+        before checking — the property is read pre-snap by the camera
+        adapter and the cached mode would otherwise reflect the previous
+        snap's channel rather than the configured one. ``_update_mode``
+        is idempotent and side-effect-only on ``self.mode``, which is
+        the same value the next ``snap_frame`` would compute anyway.
+
         Imports the registry lazily so ``base/`` doesn't pull in
         ``pipeline/`` at module-import time.
         """
+        try:
+            self._update_mode()
+        except Exception:
+            pass  # gracefully degrade if state_devices not yet populated
         if getattr(self, "mode", 0) == 0:
             return 0.0
         fw = (self.state_devices.get("Filter Wheel")
