@@ -27,6 +27,51 @@ from scipy.ndimage import map_coordinates
 from virtual_microscope.pipeline.debris_overlay import add_debris
 
 
+def zernike_to_psf_params(coeffs: tuple, base_sigma: float) -> dict:
+    """Translate a 5-element Zernike-coefficient tuple to per-axis
+    PSF-kernel parameters for the optical pipeline.
+
+    Coefficient order matches ``DeformableMirrorDevice.ZERNIKE_AXES``::
+
+        (defocus, astig_x, astig_y, coma_x, coma_y)
+
+    All coefficients are radians-rms wavefront. The axes act independently:
+
+    - ``defocus``  : isotropic Gaussian broadening (sigma_x and sigma_y
+                     both scale by ``1 + |z0|/0.3``).
+    - ``astig_x``  : anisotropic stretch along x — sigma_x grows by
+                     ``1 + |z1|/0.3`` while sigma_y shrinks by the same
+                     factor (constant-area astigmatism, the textbook
+                     "stretched ellipse" model).
+    - ``astig_y``  : same anisotropic stretch but at 45° (kernel ``shear``
+                     is set; sigma_x = sigma_y is preserved).
+    - ``coma_x``   : asymmetric kernel along x; signed amplitude.
+    - ``coma_y``   : asymmetric kernel along y; signed amplitude.
+
+    Returned dict keys: ``sigma_x``, ``sigma_y`` (both floats, both
+    ``>= 0``), ``shear`` (float, dimensionless 45°-stretch amplitude),
+    ``coma_x``, ``coma_y`` (signed floats, kernel-asymmetry magnitudes
+    in units of inverse pixels). With the all-zero identity tuple the
+    function returns
+    ``{"sigma_x": base_sigma, "sigma_y": base_sigma, "shear": 0.0,
+        "coma_x": 0.0, "coma_y": 0.0}`` so downstream code that asks for
+    "isotropic ``base_sigma``" gets exactly that.
+    """
+    z0, z1, z2, z3, z4 = coeffs
+    defocus_mult = 1.0 + abs(z0) / 0.3
+    astig_mult = 1.0 + abs(z1) / 0.3
+    sigma_x = base_sigma * defocus_mult * astig_mult
+    sigma_y = base_sigma * defocus_mult / astig_mult
+    shear = z2 / 0.3
+    return {
+        "sigma_x": sigma_x,
+        "sigma_y": sigma_y,
+        "shear": shear,
+        "coma_x": z3 / 0.3,
+        "coma_y": z4 / 0.3,
+    }
+
+
 class OpticalPipeline:
     """Configurable optical degradation pipeline."""
 
