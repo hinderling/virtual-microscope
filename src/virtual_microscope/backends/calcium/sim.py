@@ -1026,6 +1026,33 @@ class CalciumSim(SimBase):
         self._snap_count = 0
         self._time = 0.0
 
+    def reset_sample(self, seed: int = None):
+        """ResetDevice hook — return field to rest without touching pacemakers.
+
+        Used by SLM dose-response scenarios (ch595) where the agent
+        sweeps mask intensities and needs each trial to start from a
+        clean field. Distinct from `reset()` which also re-seeds
+        pacemakers and erases pacemaker positions; reset_sample()
+        keeps pacemakers, GCaMP cell layout, and the SLM mask intact
+        — only the PDE state itself is wiped to rest.
+        """
+        N = self.SIM_SIZE
+        self.u[:] = -1.0
+        self.w[:] = -0.6
+        # Wipe in-flight GCaMP indicator state too
+        if hasattr(self, '_gcamp_state'):
+            self._gcamp_state[:] = 0.0
+        # Reset pacemaker timers so the next trial doesn't inherit a
+        # mid-cycle phase
+        if self._pacemaker_configs:
+            for cfg in self._pacemaker_configs:
+                cfg["accum"] = 0.0
+                cfg.pop("next", None)
+        else:
+            self._pacemaker_accum = 0.0
+            self._pacemaker_next = None
+        self._time = 0.0
+
     # ── Ground truth helpers ──
 
     def get_wave_coverage(self, threshold: float = 0.0) -> float:
