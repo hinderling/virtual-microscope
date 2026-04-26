@@ -110,10 +110,20 @@ class SimulationBridge:
                 viewport_height=sim.viewport_height,
             )
 
-        # Backward compat: propagate to sim._stim_mask
-        if hasattr(self._sim, '_stim_mask'):
-            proc = self.slm_processor
-            self._sim._stim_mask = proc.raw_mask if mask is not None else None
+        # Backward compat: propagate to sim._stim_mask. Prefer the sim's
+        # own _handle_mask() if it has one (calcium / RD downsample to a
+        # coarse PDE grid, otherwise step_autonomous() blows up with a
+        # shape-mismatch broadcast error). Fall back to raw_mask for
+        # backends that just want the world-resolution mask as-is.
+        if mask is None:
+            if hasattr(self._sim, '_stim_mask'):
+                self._sim._stim_mask = None
+        else:
+            handler = getattr(self._sim, '_handle_mask', None)
+            if callable(handler):
+                handler(self.slm_processor.raw_mask)
+            elif hasattr(self._sim, '_stim_mask'):
+                self._sim._stim_mask = self.slm_processor.raw_mask
 
     def get_slm_mask(self) -> np.ndarray:
         """Called by camera device when capturing."""
