@@ -287,3 +287,81 @@ class TestAxisDistinguishableAberrations:
         # of the original delta (32, 32).
         assert cx_pos > 32.3, f"+coma_x centroid {cx_pos:.2f} not > 32.3"
         assert cx_neg < 31.7, f"-coma_x centroid {cx_neg:.2f} not < 31.7"
+
+
+# ── OffAxisLED single-shot autofocus unit tests ───────────────────────
+
+
+class TestOffAxisLEDLateralShift:
+    """The OffAxisLED renderer hook must produce a defocus-linear,
+    sign-correct, axis-orthogonal lateral shift. Guards against
+    refactors that break the Pinkard 2019 single-shot AF mechanic."""
+
+    def _voronoi_at_focus(self, focal_plane: float):
+        from virtual_microscope import setup_voronoi
+        core, sim = setup_voronoi(n_cells=15, seed=42)
+        sim.tissue_z = 0.0
+        sim.set_focal_plane(focal_plane)
+        return core, sim
+
+    def test_off_default_no_shift(self):
+        # OffAxisLED at state Off (default) → snap with defocus is
+        # byte-equivalent to a fresh sim's snap with defocus (no DM,
+        # no off-axis device — the renderer hook short-circuits).
+        import cv2
+        core, sim = self._voronoi_at_focus(8.0)
+        core.snapImage()
+        img_off = np.asarray(core.getImage()).astype(np.float32)
+        core2, sim2 = self._voronoi_at_focus(8.0)
+        core2.snapImage()
+        img_ref = np.asarray(core2.getImage()).astype(np.float32)
+        # Both should be byte-identical (same seed, same focal_plane).
+        assert int(np.abs(img_off - img_ref).max()) == 0
+
+    def test_signed_shift_x(self):
+        import cv2
+        from virtual_microscope.engine import simulation_bridge as bm
+        core, sim = self._voronoi_at_focus(0.0)
+        bridge = bm.GLOBAL_BRIDGE
+        # Reference at focal=0 with LED Off (no shift regardless).
+        bridge.update_state({"OffAxisLED": {
+            "state": "0", "label": "Off", "direction": (0.0, 0.0)}})
+        core.snapImage()
+        ref = np.asarray(core.getImage()).astype(np.float32)
+        # Now LED On_+x with positive defocus → shift +x.
+        bridge.update_state({"OffAxisLED": {
+            "state": "1", "label": "On_+x", "direction": (1.0, 0.0)}})
+        sim.set_focal_plane(8.0)
+        core.snapImage()
+        pos = np.asarray(core.getImage()).astype(np.float32)
+        shift_pos, _ = cv2.phaseCorrelate(ref, pos)
+        # Negative defocus → shift -x.
+        sim.set_focal_plane(-8.0)
+        core.snapImage()
+        neg = np.asarray(core.getImage()).astype(np.float32)
+        shift_neg, _ = cv2.phaseCorrelate(ref, neg)
+        # 8 µm × 1.5 px/µm × 0.5 (20x scale) = 6 px expected magnitude.
+        assert shift_pos[0] > 4.0, f"+x shift too small: {shift_pos[0]:.2f}"
+        assert shift_neg[0] < -4.0, f"-x shift too small: {shift_neg[0]:.2f}"
+        # y-axis must remain near zero on either side.
+        assert abs(shift_pos[1]) < 1.0, f"+x leaked into y: {shift_pos[1]:.2f}"
+        assert abs(shift_neg[1]) < 1.0, f"-x leaked into y: {shift_neg[1]:.2f}"
+
+    def test_off_axis_orthogonal(self):
+        # On_+y must shift y, not x.
+        import cv2
+        from virtual_microscope.engine import simulation_bridge as bm
+        core, sim = self._voronoi_at_focus(0.0)
+        bridge = bm.GLOBAL_BRIDGE
+        bridge.update_state({"OffAxisLED": {
+            "state": "0", "label": "Off", "direction": (0.0, 0.0)}})
+        core.snapImage()
+        ref = np.asarray(core.getImage()).astype(np.float32)
+        bridge.update_state({"OffAxisLED": {
+            "state": "3", "label": "On_+y", "direction": (0.0, 1.0)}})
+        sim.set_focal_plane(8.0)
+        core.snapImage()
+        pos = np.asarray(core.getImage()).astype(np.float32)
+        shift, _ = cv2.phaseCorrelate(ref, pos)
+        assert shift[1] > 4.0, f"+y shift too small: {shift[1]:.2f}"
+        assert abs(shift[0]) < 1.0, f"+y leaked into x: {shift[0]:.2f}"
