@@ -62,17 +62,27 @@ class MitoSim(SimBase):
 
         self._noise_rng = np.random.default_rng(seed + 6666)
 
-        # Optical pipelines per channel (higher PSF for organelle-level detail)
+        # Optical pipelines per channel (higher PSF for organelle-level detail).
+        # Fluorescence channels (1, 2) get a fluorite-grade chromatic config —
+        # DAPI (474 nm) and mScarlet3 (582 nm) sit on opposite sides of the
+        # ~550 nm reference, so a real fluorite objective at 40x produces a
+        # sub-pixel-to-1-px radial offset between the channels (LCA) plus
+        # mild axial-chromatic defocus on each. BF (mode 0) stays broadband.
+        chromatic_fl = {
+            "objective_type": "fluorite",
+            "reference_wavelength": 550,
+            "magnification": 40,
+        }
         self._pipeline = {
             0: OpticalPipeline(
                 psf_sigma=0.6, noise={"photon_scale": 8.0, "read_std": 2.0},
                 vignette=0.08, rng_seed=seed + 400),
             1: OpticalPipeline(
                 psf_sigma=1.5, noise={"photon_scale": 3.0, "read_std": 3.5},
-                vignette=0.12, rng_seed=seed + 401),
+                vignette=0.12, chromatic=chromatic_fl, rng_seed=seed + 401),
             2: OpticalPipeline(
                 psf_sigma=1.8, noise={"photon_scale": 2.5, "read_std": 4.0},
-                vignette=0.15, rng_seed=seed + 402),
+                vignette=0.15, chromatic=chromatic_fl, rng_seed=seed + 402),
         }
 
         # Dynamics
