@@ -447,3 +447,96 @@ class FluidicsDevice(GenericStateDevice):
 
     def __init__(self) -> None:
         super().__init__("Fluidics", self.MODES)
+
+
+class DeformableMirrorDevice(GenericStateDevice):
+    """Adaptive-optics deformable mirror — Zernike-coefficient state device.
+
+    Each labelled state encodes a 5-element Zernike-coefficient vector
+    ``(defocus, astig_x, astig_y, coma_x, coma_y)`` in radians-rms
+    wavefront. The ``flat`` state pushes ``(0, 0, 0, 0, 0)``; the
+    other states push a single non-zero coefficient at ±0.5 rad rms,
+    giving the renderer enough wavefront to bend a PSF noticeably
+    without making the image unrecognisable.
+
+    Maps to the Hu 2023 (DAOSM), Zhang 2023 (sensorless AO closed-loop),
+    Royer 2016 (lattice light-sheet AO) family of papers where the
+    agent must compensate sample-induced aberrations by sweeping a
+    DM and minimising a sharpness metric.
+
+    Bridge protocol:
+        update_state({
+            "DeformableMirror": {
+                "state": "<n>", "label": "<label>",
+                "zernike": (defocus, astig_x, astig_y, coma_x, coma_y),
+            }
+        })
+
+    Backwards-compatible: a backend that doesn't honour the
+    ``zernike`` key (most don't, today) sees an unchanged image —
+    only backends that explicitly read ``state_devices["DeformableMirror"]``
+    in their pipeline pass apply the wavefront.
+
+    Subclassing recipe: override ``MODES`` if you want a denser
+    coefficient grid (e.g. ±0.25, ±0.5, ±0.75 each), but stay within
+    the same 5-element Zernike vocabulary so the renderer hook
+    stays uniform across backends.
+    """
+
+    # 5-element coefficient vocabulary, in radians-rms wavefront.
+    # 0..10 covers identity + each of the 5 Zernikes at ±0.5 rad rms.
+    MODES = {
+        0: "flat",
+        1: "defocus_+0.5",
+        2: "defocus_-0.5",
+        3: "astig_x_+0.5",
+        4: "astig_x_-0.5",
+        5: "astig_y_+0.5",
+        6: "astig_y_-0.5",
+        7: "coma_x_+0.5",
+        8: "coma_x_-0.5",
+        9: "coma_y_+0.5",
+        10: "coma_y_-0.5",
+    }
+
+    # Order of axes in the 5-tuple; index → axis name.
+    ZERNIKE_AXES = ("defocus", "astig_x", "astig_y", "coma_x", "coma_y")
+
+    def __init__(self) -> None:
+        super().__init__("DeformableMirror", self.MODES)
+
+    @classmethod
+    def parse_label(cls, label: str | None) -> tuple[float, float, float, float, float]:
+        """Translate a label like ``"defocus_+0.5"`` to a 5-tuple."""
+        if not label or label == "flat":
+            return (0.0, 0.0, 0.0, 0.0, 0.0)
+        # Format: "<axis>_<sign><magnitude>" e.g. "coma_y_-0.5".
+        # Find the last '_' that separates the magnitude from the axis.
+        # Axis names contain '_' (astig_x, coma_y) so split from the right.
+        sep = label.rfind("_")
+        if sep < 0:
+            return (0.0, 0.0, 0.0, 0.0, 0.0)
+        axis = label[:sep]
+        mag_str = label[sep + 1:]
+        try:
+            mag = float(mag_str)
+        except ValueError:
+            return (0.0, 0.0, 0.0, 0.0, 0.0)
+        coeffs = [0.0, 0.0, 0.0, 0.0, 0.0]
+        try:
+            idx = cls.ZERNIKE_AXES.index(axis)
+        except ValueError:
+            return (0.0, 0.0, 0.0, 0.0, 0.0)
+        coeffs[idx] = mag
+        return tuple(coeffs)  # type: ignore[return-value]
+
+    def update_microscope_simulation(self) -> None:
+        bridge = bridge_module.GLOBAL_BRIDGE
+        if bridge is not None:
+            bridge.update_state({
+                self._name: {
+                    "state": str(self._current_state),
+                    "label": self._current_label,
+                    "zernike": self.parse_label(self._current_label),
+                }
+            })
