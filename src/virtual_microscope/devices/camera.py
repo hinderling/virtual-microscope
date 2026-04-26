@@ -148,6 +148,42 @@ class SimCameraDevice(CameraDevice):
         pass  # read-only; ignore writes
 
     @pymm_property(
+        limits=(0.0, 1500.0),
+        name="EmissionWavelengthNm",
+        property_type=PropertyType.Float,
+    )
+    def emission_wavelength_nm(self) -> float:
+        """Active emission wavelength (nm) for the current Filter Wheel
+        label.
+
+        Resolves the active fluorophore via
+        ``sim_base._active_wavelength_nm`` (which parses the Filter
+        Wheel label through ``pipeline/fluorophores.py``). Returns 0.0
+        for brightfield, unparseable labels, or when no Filter Wheel
+        device is registered — the optical pipeline treats 0.0 as
+        "chromatic effects off".
+
+        Useful for agents doing multi-channel co-localization who want
+        to compensate for lateral chromatic aberration without
+        hard-coding the wavelength registry.
+        """
+        try:
+            from virtual_microscope.engine import simulation_bridge as _bm
+            bridge = _bm.GLOBAL_BRIDGE
+            if bridge is None or bridge._sim is None:
+                return 0.0
+            sim = bridge._sim
+            if hasattr(sim, "_active_wavelength_nm"):
+                return float(sim._active_wavelength_nm())
+        except Exception:
+            pass
+        return 0.0
+
+    @emission_wavelength_nm.setter
+    def emission_wavelength_nm(self, value: float) -> None:
+        pass  # read-only; ignore writes
+
+    @pymm_property(
         limits=(1.0, 32.0),
         sequence_max_length=100,
         name="Gain",

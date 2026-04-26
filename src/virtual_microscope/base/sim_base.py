@@ -304,12 +304,20 @@ class SimBase(ABC):
     def _active_wavelength_nm(self) -> float:
         """Resolve the active Filter Wheel label to an emission wavelength.
 
-        Returns 0.0 (the OpticalPipeline's chromatic-off sentinel) when
-        no Filter Wheel device is registered, when the active label is
-        BF / phase-contrast, or when the label can't be parsed. Imports
-        the registry lazily so ``base/`` doesn't pull in ``pipeline/``
-        at module-import time.
+        Returns 0.0 (the OpticalPipeline's chromatic-off sentinel) when:
+          - the active mode is 0 (brightfield is broadband, no single
+            chromatic wavelength applies — even though the Channel
+            preset for BF still ships a Filter Wheel label like
+            Electra1/454, the underlying physics is broadband)
+          - no Filter Wheel device is registered
+          - the active label is BF / phase-contrast / DIC
+          - the label can't be parsed
+
+        Imports the registry lazily so ``base/`` doesn't pull in
+        ``pipeline/`` at module-import time.
         """
+        if getattr(self, "mode", 0) == 0:
+            return 0.0
         fw = (self.state_devices.get("Filter Wheel")
               if hasattr(self, "state_devices") else None)
         if not fw:
