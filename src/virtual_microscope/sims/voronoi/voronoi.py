@@ -43,6 +43,7 @@ class VoronoiSim(SimBase):
         textured_nuclei: bool = True,
         membrane_ruffle: float = 0.0,
         internal_scale: int = 4,
+        twin_stain_mode: bool = False,
         **kwargs,
     ):
         super().__init__(
@@ -61,6 +62,14 @@ class VoronoiSim(SimBase):
         self.seed = seed
         self.textured_nuclei = textured_nuclei
         self.membrane_ruffle = membrane_ruffle
+        # Twin-stain mode: when True, the membrane channel renders the
+        # SAME nucleus content as the nucleus channel, just routed through
+        # the membrane filter (mScarlet3 instead of SCFP2). Both channels
+        # show identical features at identical underlying world positions
+        # so any shift the agent measures between them is pure chromatic
+        # aberration (LCA + axial), not biology. Used by ch605 colocali-
+        # zation challenge to test chromatic-aware registration.
+        self.twin_stain_mode = twin_stain_mode
         self._last_time = time.perf_counter()
 
         # VoronoiSim uses different blur scales (higher mag = more defocus)
@@ -668,7 +677,26 @@ class VoronoiSim(SimBase):
         looks like CellMask / WGA fluorescence rather than a Voronoi
         vector diagram) and modest PSF blur from the optical pipeline
         rounds them off into a glow.
+
+        Twin-stain mode override: render the SAME content as the nucleus
+        channel, just routed through the membrane pipeline (mScarlet3
+        wavelength). The two channels then show identical underlying
+        positions and any apparent shift between them is pure chromatic
+        aberration — the test substrate for ch605 colocalization.
         """
+        if getattr(self, "twin_stain_mode", False):
+            # Render nucleus content through the membrane pipeline so
+            # the wavelength-dependent chromatic shift is the only
+            # difference between the two channels' rendered positions.
+            saved = self._skip_pipeline
+            self._skip_pipeline = True
+            base = self._render_nuc_full()
+            self._skip_pipeline = saved
+            if not self._skip_pipeline:
+                base = self._mem_pipeline.apply(
+                    base, wavelength_nm=self.mem_wavelength)
+            return base
+
         s = self.internal_scale
         # Thicker than the original ``s // 2``: the prior thin lines made
         # the channel read as a vector polygon mesh.
