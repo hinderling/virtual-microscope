@@ -349,3 +349,51 @@ class SpectrophotometerChannelDevice(GenericStateDevice):
 
     def __init__(self) -> None:
         super().__init__("Channel", self.MODES)
+
+
+class ModalityDevice(GenericStateDevice):
+    """Acquisition-modality state device — generalises ch594's
+    objective-swap proxy into a real first-class config.
+
+    Backends opt in by registering a profile dict via
+    ``SimBase._register_modality_profiles({label: {...}})`` with keys:
+
+        psf_sigma_mult       (float, default 1.0): multiplier on each
+                              OpticalPipeline's PSF sigma at apply time.
+                              0.25 = sub-diffraction (STED-like).
+        exposure_ceiling_ms  (float, default inf): clamps the snap's
+                              exposure_ms argument before noise pass.
+        bleach_rate_mult     (float, default 1.0): multiplier on each
+                              pipeline's photobleach_rate. STED bursts
+                              are typically 5-10x more bleachy than
+                              widefield.
+        channels_allowed     (list[str] | None): if set, modes whose
+                              FilterWheel label is NOT in this list
+                              render an empty frame (modality lock-out
+                              of unavailable channels).
+
+    Default labels (subset; a backend can subclass and add):
+        0: widefield_scout    — fast, low-detail, full channels
+        1: confocal           — slower, sharper, full channels
+        2: sted_burst         — sub-diffraction, GCaMP only, high bleach
+        3: lattice_lightsheet — fast Z-volume, full channels
+
+    Without a registered profile (or with the default ``widefield_scout``
+    profile, which is identity), behavior is byte-equivalent to a sim
+    that doesn't have a Modality device — backwards-compatible.
+
+    Maps to the Alvelid 2022 / Shi 2024 / Conrad 2011 / Mahecic 2022
+    family of adaptive-acquisition papers where the agent must alternate
+    between a fast scout regime and a slow detail regime under a fixed
+    sample-bleach budget.
+    """
+
+    MODES = {
+        0: "widefield_scout",
+        1: "confocal",
+        2: "sted_burst",
+        3: "lattice_lightsheet",
+    }
+
+    def __init__(self) -> None:
+        super().__init__("Modality", self.MODES)

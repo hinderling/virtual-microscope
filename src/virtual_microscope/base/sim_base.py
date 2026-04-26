@@ -286,20 +286,90 @@ class SimBase(ABC):
         a ``chromatic={...}`` config short-circuit on the wavelength
         internally, so this is backwards-compatible — only backends
         that opt-in get the new behavior.
+
+        Modality device (if registered): looks up the active modality
+        profile and applies psf_sigma_mult / exposure_ceiling_ms /
+        bleach_rate_mult / channels_allowed. Backends without a
+        Modality device or without registered profiles see identity.
         """
         if self.mode in self._pipeline:
+            # Resolve the modality profile (identity if none registered)
+            modality = self._active_modality_profile()
+            # Channel lockout: modality may exclude this channel entirely
+            if modality.get("channels_allowed") is not None:
+                fw = (self.state_devices.get("Filter Wheel")
+                      if hasattr(self, "state_devices") else None)
+                label = (fw.get("label") or fw.get("Label") or "") if fw else ""
+                if label not in modality["channels_allowed"]:
+                    return np.zeros_like(viewport)
+
             pipe = self._pipeline[self.mode]
             # mode=0 is brightfield (broadband illumination, no
             # single-wavelength chromatic effect). Fluorescence modes
             # (mode>=1) get the per-channel emission wavelength.
             wl = self._active_wavelength_nm() if self.mode > 0 else 0.0
-            if pipe.photobleach_rate > 0 and self.mode > 0:
-                viewport = pipe.apply_with_bleach(
-                    viewport, exposure_ms=exposure, wavelength_nm=wl)
-            else:
-                viewport = pipe.apply(
-                    viewport, exposure_ms=exposure, wavelength_nm=wl)
+
+            # Apply modality knobs to the pipeline before snap.
+            # Save and restore so other channels are unaffected.
+            saved_psf = pipe.psf_sigma
+            saved_bleach = pipe.photobleach_rate
+            try:
+                pipe.psf_sigma = saved_psf * modality.get("psf_sigma_mult", 1.0)
+                pipe.photobleach_rate = saved_bleach * modality.get(
+                    "bleach_rate_mult", 1.0)
+                exposure_capped = min(
+                    exposure, modality.get("exposure_ceiling_ms", float("inf")))
+                if pipe.photobleach_rate > 0 and self.mode > 0:
+                    viewport = pipe.apply_with_bleach(
+                        viewport, exposure_ms=exposure_capped, wavelength_nm=wl)
+                else:
+                    viewport = pipe.apply(
+                        viewport, exposure_ms=exposure_capped, wavelength_nm=wl)
+            finally:
+                pipe.psf_sigma = saved_psf
+                pipe.photobleach_rate = saved_bleach
         return viewport
+
+    _DEFAULT_MODALITY_PROFILE = {
+        "psf_sigma_mult": 1.0,
+        "exposure_ceiling_ms": float("inf"),
+        "bleach_rate_mult": 1.0,
+        "channels_allowed": None,
+    }
+
+    def _register_modality_profiles(self, profiles: dict) -> None:
+        """Backends call this from ``__init__`` to register their
+        modality property bundles, e.g.::
+
+            self._register_modality_profiles({
+                "widefield_scout": {"psf_sigma_mult": 1.0, ...},
+                "sted_burst":      {"psf_sigma_mult": 0.25,
+                                     "exposure_ceiling_ms": 50,
+                                     "bleach_rate_mult": 8.0,
+                                     "channels_allowed": ["TagGFP2(483/506)"]},
+            })
+
+        Each profile dict overrides any of the four
+        ``_DEFAULT_MODALITY_PROFILE`` keys.
+        """
+        if not hasattr(self, "_modality_profiles"):
+            self._modality_profiles = {}
+        self._modality_profiles.update(profiles)
+
+    def _active_modality_profile(self) -> dict:
+        """Resolve the currently-active modality label to a property
+        bundle. Returns the default identity profile when no Modality
+        device is present or no profile is registered for the active
+        label."""
+        if not hasattr(self, "_modality_profiles"):
+            return self._DEFAULT_MODALITY_PROFILE
+        mod = (self.state_devices.get("Modality")
+               if hasattr(self, "state_devices") else None)
+        if not mod:
+            return self._DEFAULT_MODALITY_PROFILE
+        label = mod.get("label") or mod.get("Label") or ""
+        return self._modality_profiles.get(
+            label, self._DEFAULT_MODALITY_PROFILE)
 
     def _active_wavelength_nm(self) -> float:
         """Resolve the active Filter Wheel label to an emission wavelength.

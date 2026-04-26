@@ -168,6 +168,37 @@ class CalciumSim(SimBase):
                 vignette=0.08, chromatic=chromatic_fl, rng_seed=seed + 302),
         }
 
+        # Modality-switching profiles. Each label changes per-snap PSF
+        # sigma, exposure ceiling, bleach rate, and channel allow-list.
+        # Maps to Alvelid 2022 / Shi 2024 / Conrad 2011 adaptive-acq
+        # papers: agent scouts in widefield then STED-bursts at events.
+        # STED bursts have ~8x higher bleach for ~3x tighter PSF.
+        self._register_modality_profiles({
+            "widefield_scout": {
+                "psf_sigma_mult": 1.0,
+                "exposure_ceiling_ms": 200.0,
+                "bleach_rate_mult": 0.3,
+            },
+            "confocal": {
+                "psf_sigma_mult": 0.7,
+                "exposure_ceiling_ms": 500.0,
+                "bleach_rate_mult": 1.0,
+            },
+            "sted_burst": {
+                "psf_sigma_mult": 0.25,
+                "exposure_ceiling_ms": 50.0,
+                "bleach_rate_mult": 8.0,
+                # STED limited to GCaMP — paired excitation+depletion
+                # only on the GCaMP optical path.
+                "channels_allowed": ["TagGFP2(483/506)"],
+            },
+            "lattice_lightsheet": {
+                "psf_sigma_mult": 0.6,
+                "exposure_ceiling_ms": 100.0,
+                "bleach_rate_mult": 0.5,
+            },
+        })
+
         # Default pacemakers: ensure tissue always has activity
         self.add_pacemakers(n=3, period=150)
 
