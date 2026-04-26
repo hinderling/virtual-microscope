@@ -148,9 +148,16 @@ class StretchDevice(GenericStateDevice):
 class PerfusionPumpDevice(GenericStateDevice):
     """Microfluidic perfusion pump controller.
 
-    Controls flow speed and drug delivery in microfluidic backends.
-    State 0 = off (no flow), states 1-3 = flow speeds, state 4 = drug delivery.
-    Backends read ``self.state_devices["Perfusion"]`` to get flow parameters.
+    Controls flow speed and reagent delivery in microfluidic backends.
+    States 0-4 are the original single-drug protocol. States 5-8 add
+    multi-reagent labels for scenarios that need to alternate between
+    treatments (e.g. Almada 2019 NanoJ-Fluidics, Conrad 2011 Micropilot,
+    Lugagne 2024 MPC) — backends that don't know about a label fall
+    back to the default flow behaviour, so the additions are
+    backwards-compatible.
+
+    Backends read ``self.state_devices["Perfusion"]`` (a dict with
+    'state' and 'label' keys) and dispatch on the label string.
     """
 
     MODES = {
@@ -158,7 +165,11 @@ class PerfusionPumpDevice(GenericStateDevice):
         1: "Slow",      # 1 px/s
         2: "Medium",    # 3 px/s (default)
         3: "Fast",      # 10 px/s
-        4: "Drug",      # 3 px/s + drug enabled
+        4: "Drug",      # 3 px/s + primary drug enabled (back-compat)
+        5: "Drug_B",    # 3 px/s + secondary drug enabled
+        6: "Wash",      # high flow + no drug (washout)
+        7: "Probe",     # 1 px/s + probe reagent (e.g. STORM imaging buffer)
+        8: "Fix",       # stop dynamics + apply fixative (live → fixed)
     }
 
     def __init__(self) -> None:
