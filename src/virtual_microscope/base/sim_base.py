@@ -408,14 +408,23 @@ class SimBase(ABC):
                     zernike_to_psf_params)
                 psf_params = zernike_to_psf_params(zernike, base_sigma)
 
+            # Per-fluorophore bleach kinetics (Weigert 2018 / Durand 2018).
+            # When the active fluorophore record is registered, multiply
+            # the pipeline's bleach rate by its EGFP-relative kx. mRFP1
+            # bleaches 2x faster than EGFP; DAPI 0.3x; mScarlet3 0.5x.
+            # Identity at kx=1.0 (or no fluorophore record).
+            fluor = self._active_fluorophore()
+            bleach_kx = float(fluor.bleach_kx) if fluor is not None else 1.0
+
             # Apply modality knobs to the pipeline before snap.
             # Save and restore so other channels are unaffected.
             saved_psf = pipe.psf_sigma
             saved_bleach = pipe.photobleach_rate
             try:
                 pipe.psf_sigma = base_sigma
-                pipe.photobleach_rate = saved_bleach * modality.get(
-                    "bleach_rate_mult", 1.0)
+                pipe.photobleach_rate = (saved_bleach
+                                         * modality.get("bleach_rate_mult", 1.0)
+                                         * bleach_kx)
                 exposure_capped = min(
                     exposure, modality.get("exposure_ceiling_ms", float("inf")))
                 if pipe.photobleach_rate > 0 and self.mode > 0:
@@ -561,6 +570,33 @@ class SimBase(ABC):
         invalidate = getattr(self, "_invalidate_render_cache", None)
         if callable(invalidate):
             invalidate()
+
+    def _active_fluorophore(self):
+        """Resolve the active Filter Wheel label to a Fluorophore record.
+
+        Returns ``None`` when the mode is brightfield, the label can't
+        be parsed, or no Filter Wheel device is registered. Backends
+        that opt into per-fluorophore brightness or bleach kinetics
+        read this and apply ``brightness`` (eps×qy/1000 vs EGFP) or
+        ``bleach_kx`` to scale the relevant pipeline knob — wakeup 2
+        of the fluorophore-registry arc will wire one backend into
+        this path; until then the resolver is just available for
+        smoke tests and the optional callers it grows.
+        """
+        try:
+            self._update_mode()
+        except Exception:
+            pass
+        if getattr(self, "mode", 0) == 0:
+            return None
+        fw = (self.state_devices.get("Filter Wheel")
+              if hasattr(self, "state_devices") else None)
+        if not fw:
+            return None
+        label = fw.get("label") or fw.get("Label") or ""
+        from virtual_microscope.pipeline.fluorophores import (
+            fluorophore_for_label)
+        return fluorophore_for_label(label)
 
     def _active_wavelength_nm(self) -> float:
         """Resolve the active Filter Wheel label to an emission wavelength.

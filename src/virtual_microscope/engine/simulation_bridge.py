@@ -146,15 +146,26 @@ class SimulationBridge:
         self._cum_exposure_ms += eff_exposure
         self._last_frame_exposure_ms = eff_exposure
         # Estimated bleach dose: exposure × brightness × per-pipeline
-        # photobleach_rate. Pulls from the active mode's pipeline if
-        # present; otherwise approximates as exposure × brightness.
+        # photobleach_rate × per-fluorophore bleach_kx. Pulls from the
+        # active mode's pipeline if present; otherwise approximates
+        # as exposure × brightness. Per-fluorophore kx (Weigert 2018 /
+        # Durand 2018) is fetched via sim._active_fluorophore() —
+        # mRFP1 bleaches 2× EGFP, DAPI 0.3× — so dose accounting
+        # tracks the realistic per-channel cost rather than treating
+        # all fluorophores as equally bleach-prone.
         try:
             mode = getattr(self._sim, "mode", 0)
             pipe = self._sim._pipeline.get(mode) if hasattr(self._sim, "_pipeline") else None
             rate = float(getattr(pipe, "photobleach_rate", 0.0)) if pipe else 0.0
         except Exception:
             rate = 0.0
-        frame_bleach = eff_exposure * float(brightness) * max(rate, 1e-6)
+        try:
+            fluor = (self._sim._active_fluorophore()
+                     if hasattr(self._sim, "_active_fluorophore") else None)
+            kx = float(fluor.bleach_kx) if fluor is not None else 1.0
+        except Exception:
+            kx = 1.0
+        frame_bleach = eff_exposure * float(brightness) * max(rate, 1e-6) * kx
         self._cum_bleach_dose += frame_bleach
         self._last_frame_bleach_dose = frame_bleach
 
