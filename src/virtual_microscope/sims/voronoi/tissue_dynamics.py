@@ -723,6 +723,18 @@ class DynamicVoronoiSim(VoronoiSim):
         # reservoir edge. Uses (target - 1.0) as the drug effect — the
         # baseline 1.0 is "no-drug migration" so the per-cell delta
         # tracks how much extra drug each cell has been exposed to.
+        #
+        # Skip when Fluidics is the active drug driver (it owns the
+        # gradient via _sync_fluidics_state). Without this guard, the
+        # two paths fight: Perfusion drives target=0 when its state
+        # isn't 4, decaying the field that Fluidics is trying to hold.
+        fl = self.state_devices.get("Fluidics")
+        if isinstance(fl, dict):
+            fl_label = fl.get("label") or fl.get("Label") or "buffer"
+            if fl_label in ("drug_A", "drug_B"):
+                return
+            if getattr(self, "_dual_perfusion_coflow", False):
+                return
         self._update_per_cell_drug_conc(max(target - 1.0, 0.0), dt)
 
     def _sync_fluidics_state(self, dt: float = 1.0):
