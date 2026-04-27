@@ -566,6 +566,38 @@ class TestCellStateAPI:
         assert new_t == sim._time
         assert (new_t - t0) >= 2.5 - 1e-9
 
+    def test_drug_gradient_off_default(self):
+        # Without enable_drug_gradient, get_cell_state returns the
+        # tissue-global scalar drug conc (existing pre-arc behavior).
+        _, sim = self._fresh_lysosome()
+        sim.state_devices["Perfusion"] = {"state": "4", "label": "Drug"}
+        for _ in range(5):
+            sim.step(dt=1.0)
+        state = sim.get_cell_state()
+        # All cells should report the same conc (scalar fallback).
+        concs = [state[i]["intracellular_drug_conc"] for i in range(8)]
+        assert max(concs) - min(concs) < 1e-9, (
+            "no-gradient mode should return uniform conc "
+            f"across cells: spread = {max(concs) - min(concs)}")
+
+    def test_drug_gradient_monotonic_with_distance(self):
+        # enable_drug_gradient + Perfusion drug + 30+ steps → cells
+        # nearer the reservoir edge have strictly higher conc than
+        # cells far from it. Correlation < -0.7.
+        from virtual_microscope import setup_lysosome
+        core, sim = setup_lysosome(n_cells=20, seed=618)
+        sim.enable_drug_gradient("left", lambda_px=180.0)
+        sim.state_devices["Perfusion"] = {"state": "4", "label": "Drug"}
+        for _ in range(30):
+            sim.step(dt=1.0)
+        state = sim.get_cell_state()
+        cxs = [state[i]["centroid_xy"][0] for i in range(20)]
+        concs = [state[i]["intracellular_drug_conc"] for i in range(20)]
+        corr = float(np.corrcoef(cxs, concs)[0, 1])
+        assert corr < -0.7, (
+            f"left-edge gradient should anti-correlate cx with conc: "
+            f"corr={corr:.3f}")
+
 
 # ── Spectral bleed-through unit tests ─────────────────────────────────
 
