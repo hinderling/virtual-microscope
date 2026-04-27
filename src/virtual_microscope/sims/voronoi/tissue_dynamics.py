@@ -586,6 +586,58 @@ class DynamicVoronoiSim(VoronoiSim):
         """Set whether translocation-inducing drug is active."""
         self._transloc_drug_active = active
 
+    def enable_drug_gradient(self, edge: str = "left",
+                             lambda_px: float = 200.0) -> None:
+        """Enable spatial drug-concentration gradient from a reservoir edge.
+
+        Maps to position-aware dosing scenarios (Lugagne 2024 MPC
+        wakeup 3). When a Perfusion drug or Fluidics drug_A label is
+        active, per-cell drug concentration falls off exponentially
+        with distance from the named edge:
+            conc[i] = target * exp(-distance_to_edge[i] / lambda_px)
+
+        ``edge`` ∈ {"left", "right", "top", "bottom"} — which side
+        of the FOV the reservoir is on.
+        ``lambda_px`` — 1/e diffusion length in viewport pixels.
+
+        Backwards-compatible: when this method is NOT called, the
+        existing scalar ``_perfusion_migration_factor`` path runs
+        unchanged (uniform drug exposure across the tissue).
+        """
+        assert edge in ("left", "right", "top", "bottom")
+        self._drug_reservoir_edge = edge
+        self._drug_lambda_px = float(lambda_px)
+        # Per-cell concentration array, populated lazily by
+        # _sync_perfusion_drug_state / _sync_fluidics_state once a
+        # drug label is active.
+        self._cell_drug_conc = np.zeros(self.n_cells, dtype=float)
+
+    def _distance_to_drug_edge(self) -> np.ndarray:
+        """Per-cell distance to the drug reservoir edge (px)."""
+        if not getattr(self, "_drug_reservoir_edge", None):
+            return np.zeros(self.n_cells)
+        edge = self._drug_reservoir_edge
+        if edge == "left":
+            return self.centers[:self.n_cells, 0]
+        if edge == "right":
+            return self.width - self.centers[:self.n_cells, 0]
+        if edge == "top":
+            return self.centers[:self.n_cells, 1]
+        if edge == "bottom":
+            return self.height - self.centers[:self.n_cells, 1]
+        return np.zeros(self.n_cells)
+
+    def _update_per_cell_drug_conc(self, target: float, dt: float) -> None:
+        """Update ``_cell_drug_conc`` toward the target via per-cell
+        exponential profile + first-order relaxation."""
+        if not getattr(self, "_drug_reservoir_edge", None):
+            return
+        d = self._distance_to_drug_edge()
+        steady = target * np.exp(-d / self._drug_lambda_px)
+        tau = 3.0
+        current = self._cell_drug_conc
+        self._cell_drug_conc = current + (steady - current) * min(1.0, dt / tau)
+
     def _sync_perfusion_drug_state(self, dt: float = 1.0):
         """Sync drug-dependent reporters with Perfusion device state.
 
@@ -617,6 +669,11 @@ class DynamicVoronoiSim(VoronoiSim):
         current = getattr(self, "_perfusion_migration_factor", 1.0)
         tau = 3.0
         self._perfusion_migration_factor = current + (target - current) * min(1.0, dt / tau)
+        # Spatial gradient: per-cell concentration falls off from the
+        # reservoir edge. Uses (target - 1.0) as the drug effect — the
+        # baseline 1.0 is "no-drug migration" so the per-cell delta
+        # tracks how much extra drug each cell has been exposed to.
+        self._update_per_cell_drug_conc(max(target - 1.0, 0.0), dt)
 
     def _sync_fluidics_state(self, dt: float = 1.0):
         """Sync drug + fixation state with the Fluidics device label.
@@ -681,6 +738,8 @@ class DynamicVoronoiSim(VoronoiSim):
         current = getattr(self, "_perfusion_migration_factor", 1.0)
         tau = 3.0  # sim-seconds (settle_time_s / ~10)
         self._perfusion_migration_factor = current + (target - current) * min(1.0, dt / tau)
+        # Spatial drug gradient (opt-in via enable_drug_gradient).
+        self._update_per_cell_drug_conc(max(target - 1.0, 0.0), dt)
 
     def get_fluidics_state(self) -> dict:
         """Return current Fluidics device state for GT scoring."""
@@ -722,12 +781,17 @@ class DynamicVoronoiSim(VoronoiSim):
         # migration factor. Per-cell gradient would require a spatial
         # reservoir model — tracked as a wakeup-2 follow-up.
         drug_global = float(getattr(self, "_perfusion_migration_factor", 1.0))
+        # Per-cell drug concentration takes precedence when the
+        # spatial-gradient mechanic is opted in via enable_drug_gradient.
+        cell_drug = getattr(self, "_cell_drug_conc", None)
         for i in range(n):
+            per_cell_drug = (float(cell_drug[i]) if cell_drug is not None
+                             else drug_global)
             cell: dict = {
                 "alive": bool(self.alive[i]),
                 "centroid_xy": [float(self.centers[i, 0]),
                                 float(self.centers[i, 1])],
-                "intracellular_drug_conc": drug_global,
+                "intracellular_drug_conc": per_cell_drug,
             }
             if expr is not None:
                 cell["expression"] = float(expr[i])
