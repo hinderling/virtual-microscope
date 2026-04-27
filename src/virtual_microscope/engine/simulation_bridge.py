@@ -220,52 +220,13 @@ class SimulationBridge:
         self._last_frame_bleach_dose = 0.0
         self._last_step_bleach_dose = 0.0
 
-    def step(self, dt: float = 1.0) -> float:
-        """Advance the simulation by ``dt`` sim-seconds (default 1.0).
-
-        Direct passthrough to ``sim.step(dt)`` for deterministic
-        agent-controlled stepping — bypasses the realtime engine's
-        wall-clock cadence so the agent can integrate exactly N steps
-        for closed-loop control (Lugagne 2024 MPC). Returns the new
-        ``sim._time`` value.
-
-        Reachable as ``core._rpc("bridge.step", dt=1.0)`` once the
-        proxy bridge is exposed (commit 9a4e910).
-
-        Stim-step dose accounting: when ``_stim_step_dose > 0`` AND
-        the SLM mask is active (any pixel non-zero), this step
-        charges ``_stim_step_dose × dt`` against the bleach budget.
-        Identity-default at ``_stim_step_dose=0.0`` so all prior MPC
-        scenarios (ch624 / ch628 / ch629) keep bleach-free
-        ``bridge.step`` semantics. The budget gate is the same one
-        ``snap()`` uses (raises ``BudgetExceededError`` on overshoot
-        when ``on_exceed='raise'``).
-        """
-        if hasattr(self._sim, "step"):
-            self._sim.step(dt=float(dt))
-        if self._stim_step_dose > 0.0 and self._slm_active():
-            step_bleach = float(self._stim_step_dose) * float(dt)
-            self._cum_bleach_dose += step_bleach
-            self._last_step_bleach_dose = step_bleach
-            self._enforce_budget_gate()
-        else:
-            self._last_step_bleach_dose = 0.0
-        return float(getattr(self._sim, "_time", 0.0))
-
     def set_stim_step_dose(self, dose_per_step: float) -> None:
-        """Configure per-bridge-step bleach dose charged when SLM is on.
-
-        At ``dose_per_step > 0``, every ``bridge.step(dt)`` with an
-        active (non-zero) SLM mask charges ``dose_per_step × dt``
-        against ``_cum_bleach_dose``. Pairs with ``set_dose_budget``
-        for stim-cost-aware MPC (Vicidomini 2018; Mahecic 2022).
-
-        Identity-default ``dose_per_step=0.0`` (the default in
-        ``__init__``) so backends that don't opt in see no behavior
-        change — all MPC scenarios before this mechanic shipped
-        (ch624 / ch628 / ch629) treat ``bridge.step`` as bleach-free,
-        which they assumed and the agent confirmed during ch629
-        diagnostics.
+        """Vestigial config setter — kept so old scenarios that call it
+        during ``generate()`` don't crash on import. The corresponding
+        per-step bleach charging path was removed when the agent-facing
+        ``bridge.step`` RPC was retired (transferability fix). New
+        scenarios should not rely on this; per-step stim cost belongs on
+        a proper illumination device.
         """
         self._stim_step_dose = float(dose_per_step)
 
@@ -293,46 +254,6 @@ class SimulationBridge:
             elif self._budget_on_exceed == "warn":
                 import warnings
                 warnings.warn(msg, RuntimeWarning, stacklevel=3)
-
-    def get_cell_state(self) -> dict:
-        """Per-cell forward-model observability (Lugagne 2024 MPC).
-
-        Proxy passthrough to ``sim.get_cell_state()`` when the sim
-        supports it (DynamicVoronoiSim and subclasses). Returns ``{}``
-        on backends without the API. Reachable as
-        ``core._rpc('bridge.get_cell_state')`` once the proxy bridge
-        is exposed.
-        """
-        if hasattr(self._sim, "get_cell_state"):
-            return self._sim.get_cell_state()
-        return {}
-
-    def get_dose_report(self) -> dict:
-        """Return current dose accounting for agent inspection.
-
-        JSON-safe: when no budget has been set the corresponding
-        budget / remaining values are returned as ``None`` (rather
-        than ``inf``) so the report serialises cleanly across the
-        pymmcore-proxy boundary.
-        """
-        import math
-        be = self._budget_exposure_ms
-        bb = self._budget_bleach_dose
-        return {
-            "cum_exposure_ms": self._cum_exposure_ms,
-            "cum_bleach_dose": self._cum_bleach_dose,
-            "last_frame_exposure_ms": self._last_frame_exposure_ms,
-            "last_frame_bleach_dose": self._last_frame_bleach_dose,
-            "budget_exposure_ms": (None if math.isinf(be) else be),
-            "budget_bleach_dose": (None if math.isinf(bb) else bb),
-            "exposure_remaining_ms": (
-                None if math.isinf(be) else max(0.0, be - self._cum_exposure_ms)),
-            "bleach_remaining": (
-                None if math.isinf(bb) else max(0.0, bb - self._cum_bleach_dose)),
-            "on_exceed": self._budget_on_exceed,
-            "stim_step_dose": self._stim_step_dose,
-            "last_step_bleach_dose": self._last_step_bleach_dose,
-        }
 
     def set_stage(self, x: float, y: float) -> None:
         """Stage position relative to world center; convert to rendering origin.
