@@ -21,6 +21,8 @@ Usage:
     degraded = pipeline.apply(perfect_image)
 """
 
+import math
+
 import numpy as np
 import cv2
 from scipy.ndimage import map_coordinates
@@ -70,6 +72,27 @@ def apply_spectral_bleed(observer_clean: np.ndarray,
         out = np.clip(out, 0.0, 1.0)
         out = out.astype(observer_clean.dtype)
     return out
+
+
+def sted_psf_sigma_mult(saturation: float, sat_gain: float = 80.0) -> float:
+    """STED PSF-narrowing multiplier from a saturation factor.
+
+    Uses the standard STED resolution model
+        FWHM_eff = FWHM_0 / sqrt(1 + ζ · SAT_GAIN)
+    so the per-pipeline sigma multiplier is
+        sigma_mult = 1.0 / sqrt(1 + saturation · sat_gain).
+
+    Identity at ``saturation == 0.0`` (byte-equivalent to a backend
+    without an STEDDepletion device). At ``saturation == 0.95``
+    with default SAT_GAIN=80 the multiplier is ~0.114 (≈ 9× FWHM
+    narrowing — matches typical real-STED resolution gains).
+
+    Maps to Hell 1994 (STED), Westphal 2008 (RESOLFT), Vicidomini
+    2018 (STED multi-objective scoring).
+    """
+    if saturation <= 0.0:
+        return 1.0
+    return 1.0 / math.sqrt(1.0 + saturation * sat_gain)
 
 
 def zernike_to_psf_params(coeffs: tuple, base_sigma: float) -> dict:

@@ -754,3 +754,78 @@ class SIMPatternDevice(GenericStateDevice):
                     "k_lp_per_px": k,
                 }
             })
+
+
+class STEDDepletionDevice(GenericStateDevice):
+    """STED depletion-beam state device — saturable PSF narrowing.
+
+    Each labelled state encodes a saturation factor ``ζ ∈ [0, 0.95]``
+    in the standard STED resolution model:
+        FWHM_eff = FWHM_0 / sqrt(1 + ζ · SAT_GAIN)
+    With SAT_GAIN ≈ 80 (matched to typical STED ~10× resolution gains
+    at saturation), the labelled states span widefield → ~3× narrower.
+    The ``off`` state pushes ζ=0.0 (identity, byte-equivalent to no
+    device); ``saturated`` pushes ζ=0.95 → ~9× FWHM reduction.
+
+    Maps to Hell 1994 (STED), Westphal 2008 (RESOLFT), Vicidomini 2018
+    (STED multi-objective bleach scoring) where the agent must trade
+    resolution gain against photobleaching cost.
+
+    Bridge protocol:
+        update_state({
+            "STEDDepletion": {
+                "state": "<n>", "label": "<label>",
+                "saturation_factor": float,
+            }
+        })
+
+    Backwards-compatible: a backend that doesn't honour the
+    ``saturation_factor`` key sees an unchanged image — only the
+    SimBase resolver hook applied in the snap path actually narrows
+    the PSF.
+
+    Composes cleanly with DeformableMirrorDevice: the SimBase snap
+    path multiplies both sigma_x and sigma_y by the STED narrowing
+    factor AFTER applying the DM Zernike-based PSF params, so a
+    saturated STED + flat DM produces a narrow round PSF, while
+    saturated STED + astigmatic DM produces a narrow elongated PSF.
+    """
+
+    SAT_GAIN = 80.0  # Calibrated so saturated (ζ=0.95) → ~9× FWHM gain
+
+    MODES = {
+        0: "off",
+        1: "mild",
+        2: "moderate",
+        3: "strong",
+        4: "saturated",
+    }
+
+    LABEL_TO_SATURATION = {
+        "off": 0.0,
+        "mild": 0.25,
+        "moderate": 0.5,
+        "strong": 0.75,
+        "saturated": 0.95,
+    }
+
+    def __init__(self) -> None:
+        super().__init__("STEDDepletion", self.MODES)
+
+    @classmethod
+    def parse_label(cls, label: str | None) -> float:
+        """Translate a label like ``"saturated"`` to a saturation float."""
+        if not label:
+            return 0.0
+        return cls.LABEL_TO_SATURATION.get(label, 0.0)
+
+    def update_microscope_simulation(self) -> None:
+        bridge = bridge_module.GLOBAL_BRIDGE
+        if bridge is not None:
+            bridge.update_state({
+                self._name: {
+                    "state": str(self._current_state),
+                    "label": self._current_label,
+                    "saturation_factor": self.parse_label(self._current_label),
+                }
+            })

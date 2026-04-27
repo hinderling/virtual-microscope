@@ -473,6 +473,12 @@ class VoronoiSim(SimBase):
         # Identity (flat / no DM) yields psf_params=None → unchanged.
         zernike = self._active_zernike_coeffs()
         modality_mult = modality.get("psf_sigma_mult", 1.0)
+        # STED depletion narrowing — composes with modality multiplier.
+        sted_sat = self._active_sted_saturation()
+        if sted_sat > 0.0:
+            from virtual_microscope.pipeline.optical_pipeline import (
+                sted_psf_sigma_mult)
+            modality_mult = modality_mult * sted_psf_sigma_mult(sted_sat)
         base_sigma = pipe.psf_sigma * modality_mult
         psf_params = None
         if any(abs(c) > 1e-9 for c in zernike):
@@ -574,8 +580,11 @@ class VoronoiSim(SimBase):
                     self._mem_pipeline, mem_clean,
                     wavelength_nm=self.mem_wavelength, mode=2)
                 if three_way and cyto_clean is not None:
-                    cyto_full = self._nuc_pipeline.apply(
-                        cyto_clean, wavelength_nm=self._cyto_wavelength)
+                    # Match _render_cyto_full's default — no
+                    # wavelength_nm — so the bleed-path output stays
+                    # byte-equivalent to the standard render path
+                    # when leak is ~0.
+                    cyto_full = self._nuc_pipeline.apply(cyto_clean)
                     self._extra_channels[self._cyto_mode_id]["image"] = (
                         cyto_full)
                     self._cyto_clean = cyto_clean

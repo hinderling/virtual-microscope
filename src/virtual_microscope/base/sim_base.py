@@ -451,6 +451,15 @@ class SimBase(ABC):
             # output byte-equivalent to the pre-AO scalar PSF path.
             zernike = self._active_zernike_coeffs()
             modality_mult = modality.get("psf_sigma_mult", 1.0)
+            # STED depletion multiplier (Hell 1994 / Vicidomini 2018):
+            # composes with modality multiplier so a sted_burst modality
+            # AND a saturated STEDDepletion device both narrow the PSF.
+            # Identity (1.0) when no STEDDepletion device is registered.
+            sted_sat = self._active_sted_saturation()
+            if sted_sat > 0.0:
+                from virtual_microscope.pipeline.optical_pipeline import (
+                    sted_psf_sigma_mult)
+                modality_mult = modality_mult * sted_psf_sigma_mult(sted_sat)
             base_sigma = pipe.psf_sigma * modality_mult
             psf_params = None
             if any(abs(c) > 1e-9 for c in zernike):
@@ -572,6 +581,35 @@ class SimBase(ABC):
         if sample is None:
             return tuple(z)
         return tuple(zi + si for zi, si in zip(z, sample))
+
+    def _active_sted_saturation(self) -> float:
+        """Resolve the active STEDDepletion state to a saturation factor
+        ζ ∈ [0, 0.95]. Returns 0.0 when no STEDDepletion device is
+        registered (the common case — most backends don't have one),
+        so renderer hooks that read this resolver are backwards-
+        compatible.
+
+        The STEDDepletionDevice pushes the parsed saturation float at
+        the ``saturation_factor`` key alongside ``state``/``label`` on
+        every state change, so this resolver is just dict-lookup. If a
+        non-device producer puts an ``STEDDepletion`` entry in
+        state_devices without a ``saturation_factor`` key, fall back
+        to the device's label-parser as a safety net.
+        """
+        sd = (self.state_devices.get("STEDDepletion")
+              if hasattr(self, "state_devices") else None)
+        if sd is None:
+            return 0.0
+        sat = sd.get("saturation_factor")
+        if sat is not None:
+            return float(sat)
+        # Fallback: parse from label.
+        label = sd.get("label") or sd.get("Label")
+        try:
+            from virtual_microscope.devices.state import STEDDepletionDevice
+            return float(STEDDepletionDevice.parse_label(label))
+        except Exception:
+            return 0.0
 
     def _active_off_axis_led_direction(self) -> tuple:
         """Resolve the active OffAxisLED state to a (dx_unit, dy_unit)
