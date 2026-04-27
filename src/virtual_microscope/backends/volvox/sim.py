@@ -370,9 +370,22 @@ class VolvoxSim(SimBase):
         Returns:
             somatic_world: (n_somatic, 3) positions in world coords
             gonidia_world: (n_gonidia, 3) positions in world coords
+
+        Composes the active RotationStage device angle into the
+        colony-axis rotation so a stage twist re-projects which
+        somatic cells sit "front" vs "back" — the geometrically
+        correct mapping for a 3D backend (vs voronoi's 2D affine).
+        Identity at angle 0 short-circuits, preserving byte-equiv
+        for legacy snaps.
         """
-        # Apply rotation around colony axis
-        R = _rotation_matrix(self.colony_axis, self.rotation_angle)
+        # Compose stage angle (about world-Y axis) with colony axis.
+        stage_angle = self._active_rotation_angle_rad()
+        R_colony = _rotation_matrix(self.colony_axis, self.rotation_angle)
+        if abs(stage_angle) > 1e-6:
+            R_stage = _rotation_matrix(np.array([0.0, 1.0, 0.0]), stage_angle)
+            R = R_stage @ R_colony
+        else:
+            R = R_colony
         somatic_rotated = (R @ self._somatic_local.T).T
         gonidia_rotated = (R @ self._gonidia_local.T).T
         juvenile_rotated = (R @ self._juvenile_local.T).T
@@ -388,6 +401,14 @@ class VolvoxSim(SimBase):
         self._juvenile_world = juvenile_rotated + self.colony_pos
 
         return somatic_world, gonidia_world
+
+    def _apply_sample_rotation(self, img):
+        """Override SimBase 2D affine rotation — volvox composes the
+        RotationStage angle into the 3D world projection in
+        ``_get_world_positions``, so the screen-space affine would
+        double-apply (and incorrectly rotate the chloro haze).
+        """
+        return img
 
     def _render_frame(self) -> np.ndarray:
         """Render the current scene at the current focal plane.
