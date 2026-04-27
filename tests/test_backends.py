@@ -419,6 +419,37 @@ class TestRotationStage:
             assert mean_diff > 1.0, (
                 f"state {s} produced no rotation: mean diff {mean_diff:.2f}")
 
+    def test_volvox_3d_rotation_state0_byte_equiv(self):
+        # Volvox state 0 (off) byte-equivalent to a fresh sim that
+        # never touched the device. Catches accidental double-applying
+        # of the 2D affine + 3D composition.
+        from virtual_microscope import setup_volvox
+        core1, _ = setup_volvox(seed=619)
+        core1.snapImage()
+        ref = np.asarray(core1.getImage())
+        core2, _ = setup_volvox(seed=619)
+        core2.setState("RotationStage", 0)
+        core2.snapImage()
+        on = np.asarray(core2.getImage())
+        assert int(np.abs(ref.astype(int) - on.astype(int)).max()) == 0
+
+    def test_volvox_3d_rotation_visible_at_90(self):
+        # Volvox state 2 (90°) produces a measurably different snap
+        # from state 0 — proves the 3D composition propagates through
+        # the per-Z-slice render path.
+        from virtual_microscope import setup_volvox
+        core, _ = setup_volvox(seed=619)
+        core.setConfig("Channel", "chlorophyll")
+        core.setState("RotationStage", 0)
+        core.snapImage()
+        off = np.asarray(core.getImage())
+        core.setState("RotationStage", 2)
+        core.snapImage()
+        rot90 = np.asarray(core.getImage())
+        diff = float(np.abs(off.astype(int) - rot90.astype(int)).mean())
+        assert diff > 1.0, (
+            f"volvox 90° rotation invisible: mean diff {diff:.2f}")
+
 
 # ── Pixel-mask sparse-scanning unit tests ─────────────────────────────
 
