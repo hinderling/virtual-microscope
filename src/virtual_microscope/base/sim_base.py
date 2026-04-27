@@ -398,11 +398,18 @@ class SimBase(ABC):
 
         BF (mode 0) uses 2x base so default exposure=50 gives full contrast.
         Fluorescence uses standard 1x photon-collection model.
+
+        Per-fluorophore brightness (Weigert 2018 SNR realism): for
+        fluorescence modes, multiply by the active fluorophore's
+        brightness relative to EGFP (eps × qy / 1000 / 33.6).
+        Identity at EGFP-baseline channels and at no-fluor; >1 for
+        mScarlet3 / FITC / Cy5; <1 for Electra1 / miRFP670.
         """
         if self.mode == 0:
             scale = min(intensity * 0.02 * exposure, 2.0)
         else:
             scale = intensity * 0.01 * exposure
+            scale *= self._brightness_scale_for_active_fluorophore()
         return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
 
     def _apply_pipeline(self, viewport: np.ndarray,
@@ -613,6 +620,36 @@ class SimBase(ABC):
         invalidate = getattr(self, "_invalidate_render_cache", None)
         if callable(invalidate):
             invalidate()
+
+    # EGFP normalises the brightness multiplier so identity at the
+    # GFP-baseline channel; brighter fluorophores (mScarlet3) scale
+    # the per-snap signal up, dimmer ones (Electra1, mRFP1) scale down.
+    _BRIGHTNESS_BASELINE_EGFP = 33.6  # EGFP eps×qy/1000 = 56*0.6/1000
+
+    def _brightness_scale_for_active_fluorophore(self) -> float:
+        """Per-fluorophore signal-scaling multiplier (Weigert 2018 SNR
+        realism). Returns 1.0 when no fluorophore is registered or
+        when the active fluorophore matches EGFP brightness; >1 for
+        bright FPs (mScarlet3 ~2.1×), <1 for dim ones (Electra1 ~0.34×).
+
+        Backends opt out by setting
+        ``self._brightness_scaling_enabled = False``.
+        """
+        if not getattr(self, "_brightness_scaling_enabled", True):
+            return 1.0
+        fluor = self._active_fluorophore()
+        if fluor is None:
+            return 1.0
+        return float(fluor.brightness) / self._BRIGHTNESS_BASELINE_EGFP
+
+    def disable_brightness_scaling(self) -> None:
+        """Opt out of per-fluorophore brightness scaling.
+
+        Useful for backends where existing scenario thresholds were
+        calibrated to the pre-change per-channel intensity. Default
+        is enabled (identity at EGFP-baseline channels).
+        """
+        self._brightness_scaling_enabled = False
 
     def _active_fluorophore(self):
         """Resolve the active Filter Wheel label to a Fluorophore record.

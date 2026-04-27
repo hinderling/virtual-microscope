@@ -612,6 +612,40 @@ class TestSpectralBleed:
         assert diff > 1.0, (
             f"close-pair bleed too weak: nuc mean delta {diff:.2f}")
 
+    def test_brightness_scaling_orders_channels(self):
+        # mScarlet3 (brightness 71.8) snaps brighter than SCFP2 / DAPI
+        # (brightness 18.2) at matched exposure. Per-fluorophore
+        # brightness scaling factor: 2.14× vs 0.54× rel to EGFP.
+        from virtual_microscope import setup_voronoi
+        core, sim = setup_voronoi(n_cells=20, seed=69)
+        core.setExposure(50.0)
+        core.setConfig("Channel", "DAPI")
+        core.snapImage()
+        dapi_mean = float(np.asarray(core.getImage()).mean())
+        core.setConfig("Channel", "membrane")
+        core.snapImage()
+        mem_mean = float(np.asarray(core.getImage()).mean())
+        # mScarlet3 (eps×qy=71.8) ÷ SCFP2 (eps×qy=18.2) = 3.95.
+        # Image content density differs slightly between channels so
+        # we accept any ratio > 1.5 as confirmation of the brightness
+        # ordering.
+        assert mem_mean > 1.5 * dapi_mean, (
+            f"mScarlet3 mean {mem_mean:.1f} should exceed SCFP2 "
+            f"mean {dapi_mean:.1f} by >1.5× (got {mem_mean/dapi_mean:.2f}×)")
+        # Disable: ratio should drop (both channels see the same scale=1)
+        sim.disable_brightness_scaling()
+        core.setConfig("Channel", "DAPI")
+        core.snapImage()
+        dapi_off = float(np.asarray(core.getImage()).mean())
+        core.setConfig("Channel", "membrane")
+        core.snapImage()
+        mem_off = float(np.asarray(core.getImage()).mean())
+        # Ratio without scaling should be much closer to 1
+        # (just content-density difference, no brightness boost).
+        ratio_off = mem_off / max(dapi_off, 1.0)
+        assert ratio_off < (mem_mean / dapi_mean), (
+            "disable_brightness_scaling should compress channel ratio")
+
     def test_distant_pair_negligible_leak(self):
         # SCFP2(474) ↔ mScarlet3(582): ~108 nm gap, leak ~3e-5.
         # Snap nucleus channel: bleed should be ~0.
