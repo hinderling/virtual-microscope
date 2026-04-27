@@ -587,7 +587,9 @@ class DynamicVoronoiSim(VoronoiSim):
         self._transloc_drug_active = active
 
     def enable_drug_gradient(self, edge: str = "left",
-                             lambda_px: float = 200.0) -> None:
+                             lambda_px: float = 200.0,
+                             edge_b: str | None = None,
+                             lambda_px_b: float | None = None) -> None:
         """Enable spatial drug-concentration gradient from a reservoir edge.
 
         Maps to position-aware dosing scenarios (Lugagne 2024 MPC
@@ -600,9 +602,18 @@ class DynamicVoronoiSim(VoronoiSim):
         of the FOV the reservoir is on.
         ``lambda_px`` — 1/e diffusion length in viewport pixels.
 
+        ``edge_b`` (optional) enables a SECOND opposing/orthogonal
+        reservoir holding drug B. When set, ``_cell_drug_conc_b``
+        is allocated alongside the A field and tracked independently:
+        drug_A label drives A→1.0, B→0.0; drug_B label drives the
+        opposite. Use ``set_dual_perfusion_coflow(True)`` to hold both
+        gradients simultaneously (Y-channel mixer geometry).
+
         Backwards-compatible: when this method is NOT called, the
         existing scalar ``_perfusion_migration_factor`` path runs
-        unchanged (uniform drug exposure across the tissue).
+        unchanged (uniform drug exposure across the tissue). Single-
+        reservoir calls (no ``edge_b``) preserve byte-equivalent
+        behavior with prior versions.
         """
         assert edge in ("left", "right", "top", "bottom")
         self._drug_reservoir_edge = edge
@@ -611,12 +622,40 @@ class DynamicVoronoiSim(VoronoiSim):
         # _sync_perfusion_drug_state / _sync_fluidics_state once a
         # drug label is active.
         self._cell_drug_conc = np.zeros(self.n_cells, dtype=float)
+        if edge_b is not None:
+            assert edge_b in ("left", "right", "top", "bottom")
+            assert edge_b != edge, "edge_b must differ from edge"
+            self._drug_reservoir_edge_b = edge_b
+            self._drug_lambda_px_b = float(
+                lambda_px_b if lambda_px_b is not None else lambda_px)
+            self._cell_drug_conc_b = np.zeros(self.n_cells, dtype=float)
+
+    def set_dual_perfusion_coflow(self, active: bool) -> None:
+        """Enable Y-channel mixer mode: both A and B reservoirs drive
+        their fields to 1.0 simultaneously, regardless of the active
+        Fluidics label. Requires ``enable_drug_gradient`` with
+        ``edge_b`` to have been called first.
+        """
+        if not getattr(self, "_drug_reservoir_edge_b", None):
+            raise RuntimeError(
+                "set_dual_perfusion_coflow requires a second reservoir "
+                "(call enable_drug_gradient with edge_b first)")
+        self._dual_perfusion_coflow = bool(active)
 
     def _distance_to_drug_edge(self) -> np.ndarray:
         """Per-cell distance to the drug reservoir edge (px)."""
         if not getattr(self, "_drug_reservoir_edge", None):
             return np.zeros(self.n_cells)
-        edge = self._drug_reservoir_edge
+        return self._distance_to_named_edge(self._drug_reservoir_edge)
+
+    def _distance_to_drug_edge_b(self) -> np.ndarray:
+        """Per-cell distance to the SECOND reservoir edge (px)."""
+        edge_b = getattr(self, "_drug_reservoir_edge_b", None)
+        if not edge_b:
+            return np.zeros(self.n_cells)
+        return self._distance_to_named_edge(edge_b)
+
+    def _distance_to_named_edge(self, edge: str) -> np.ndarray:
         if edge == "left":
             return self.centers[:self.n_cells, 0]
         if edge == "right":
@@ -637,6 +676,17 @@ class DynamicVoronoiSim(VoronoiSim):
         tau = 3.0
         current = self._cell_drug_conc
         self._cell_drug_conc = current + (steady - current) * min(1.0, dt / tau)
+
+    def _update_per_cell_drug_conc_b(self, target: float, dt: float) -> None:
+        """Update ``_cell_drug_conc_b`` toward the target via per-cell
+        exponential profile from the SECOND reservoir edge."""
+        if not getattr(self, "_drug_reservoir_edge_b", None):
+            return
+        d = self._distance_to_drug_edge_b()
+        steady = target * np.exp(-d / self._drug_lambda_px_b)
+        tau = 3.0
+        current = self._cell_drug_conc_b
+        self._cell_drug_conc_b = current + (steady - current) * min(1.0, dt / tau)
 
     def _sync_perfusion_drug_state(self, dt: float = 1.0):
         """Sync drug-dependent reporters with Perfusion device state.
@@ -739,7 +789,30 @@ class DynamicVoronoiSim(VoronoiSim):
         tau = 3.0  # sim-seconds (settle_time_s / ~10)
         self._perfusion_migration_factor = current + (target - current) * min(1.0, dt / tau)
         # Spatial drug gradient (opt-in via enable_drug_gradient).
-        self._update_per_cell_drug_conc(max(target - 1.0, 0.0), dt)
+        # Only update from this path when Fluidics is the active drug
+        # driver — otherwise Perfusion drives via _sync_perfusion_drug_
+        # state. Avoids the two paths fighting at gradient level.
+        has_b = getattr(self, "_drug_reservoir_edge_b", None) is not None
+        coflow = getattr(self, "_dual_perfusion_coflow", False)
+        if has_b and coflow:
+            # Y-channel mixer: both A and B fields hold steady at 1.0
+            # regardless of active label (other biology still gated
+            # by the exclusive label above).
+            self._update_per_cell_drug_conc(1.0, dt)
+            self._update_per_cell_drug_conc_b(1.0, dt)
+        elif has_b:
+            # Exclusive dual-reservoir: drug_A drives A, drug_B drives B
+            if label == "drug_A":
+                self._update_per_cell_drug_conc(1.0, dt)
+                self._update_per_cell_drug_conc_b(0.0, dt)
+            elif label == "drug_B":
+                self._update_per_cell_drug_conc(0.0, dt)
+                self._update_per_cell_drug_conc_b(1.0, dt)
+            else:
+                self._update_per_cell_drug_conc(0.0, dt)
+                self._update_per_cell_drug_conc_b(0.0, dt)
+        elif label in ("drug_A", "drug_B"):
+            self._update_per_cell_drug_conc(max(target - 1.0, 0.0), dt)
 
     def get_fluidics_state(self) -> dict:
         """Return current Fluidics device state for GT scoring."""
@@ -784,6 +857,7 @@ class DynamicVoronoiSim(VoronoiSim):
         # Per-cell drug concentration takes precedence when the
         # spatial-gradient mechanic is opted in via enable_drug_gradient.
         cell_drug = getattr(self, "_cell_drug_conc", None)
+        cell_drug_b = getattr(self, "_cell_drug_conc_b", None)
         for i in range(n):
             per_cell_drug = (float(cell_drug[i]) if cell_drug is not None
                              else drug_global)
@@ -793,6 +867,8 @@ class DynamicVoronoiSim(VoronoiSim):
                                 float(self.centers[i, 1])],
                 "intracellular_drug_conc": per_cell_drug,
             }
+            if cell_drug_b is not None:
+                cell["intracellular_drug_conc_b"] = float(cell_drug_b[i])
             if expr is not None:
                 cell["expression"] = float(expr[i])
             if cum_ill is not None:

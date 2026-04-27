@@ -629,6 +629,87 @@ class TestCellStateAPI:
             f"left-edge gradient should anti-correlate cx with conc: "
             f"corr={corr:.3f}")
 
+    def test_dual_gradient_orthogonal_independence(self):
+        # Left+top reservoirs should produce A and B fields whose
+        # spatial dependence is independent: A correlates with cx (not
+        # cy), B correlates with cy (not cx). Co-flow mode populates
+        # both simultaneously.
+        from virtual_microscope import setup_lysosome
+        core, sim = setup_lysosome(n_cells=24, seed=622)
+        sim.enable_drug_gradient(
+            "left", lambda_px=180.0, edge_b="top", lambda_px_b=180.0)
+        sim.set_dual_perfusion_coflow(True)
+        sim.state_devices["Fluidics"] = {"label": "drug_A"}
+        # Skip dead-volume window
+        for _ in range(40):
+            sim.step(dt=1.0)
+        state = sim.get_cell_state()
+        n = sim.n_cells
+        cxs = [state[i]["centroid_xy"][0] for i in range(n)]
+        cys = [state[i]["centroid_xy"][1] for i in range(n)]
+        a = [state[i]["intracellular_drug_conc"] for i in range(n)]
+        b = [state[i]["intracellular_drug_conc_b"] for i in range(n)]
+        corr_a_x = float(np.corrcoef(cxs, a)[0, 1])
+        corr_b_y = float(np.corrcoef(cys, b)[0, 1])
+        assert corr_a_x < -0.7, f"A should fall with cx: {corr_a_x:.3f}"
+        assert corr_b_y < -0.7, f"B should fall with cy: {corr_b_y:.3f}"
+        # Cross-axis correlations should be weak (independence)
+        corr_a_y = float(np.corrcoef(cys, a)[0, 1])
+        corr_b_x = float(np.corrcoef(cxs, b)[0, 1])
+        assert abs(corr_a_y) < 0.5, f"A vs cy weak: {corr_a_y:.3f}"
+        assert abs(corr_b_x) < 0.5, f"B vs cx weak: {corr_b_x:.3f}"
+
+    def test_dual_gradient_opposing_intersection(self):
+        # Left+right reservoirs with matched lambdas: A field high near
+        # x=0, B field high near x=width. Cells at the midline see
+        # similar A and B values, while edge cells see one >> the other.
+        from virtual_microscope import setup_lysosome
+        core, sim = setup_lysosome(n_cells=30, seed=6220)
+        sim.enable_drug_gradient(
+            "left", lambda_px=180.0, edge_b="right", lambda_px_b=180.0)
+        sim.set_dual_perfusion_coflow(True)
+        sim.state_devices["Fluidics"] = {"label": "drug_A"}
+        for _ in range(40):
+            sim.step(dt=1.0)
+        state = sim.get_cell_state()
+        n = sim.n_cells
+        midline = sim.width / 2.0
+        # The cell closest to the midline should have |A - B| < 0.10;
+        # the cell closest to the left edge should have A >> B.
+        diffs = [(abs(state[i]["centroid_xy"][0] - midline), i)
+                 for i in range(n)]
+        diffs.sort()
+        mid_id = diffs[0][1]
+        a_mid = state[mid_id]["intracellular_drug_conc"]
+        b_mid = state[mid_id]["intracellular_drug_conc_b"]
+        assert abs(a_mid - b_mid) < 0.10, (
+            f"midline cell {mid_id} A={a_mid:.3f} B={b_mid:.3f} should "
+            "be close (intersection band)")
+        # Find the cell with the smallest cx (nearest left edge).
+        left_id = min(range(n), key=lambda i: state[i]["centroid_xy"][0])
+        a_left = state[left_id]["intracellular_drug_conc"]
+        b_left = state[left_id]["intracellular_drug_conc_b"]
+        assert a_left > b_left + 0.20, (
+            f"leftmost cell {left_id} A={a_left:.3f} B={b_left:.3f} — "
+            "A should dominate near left edge")
+
+    def test_dual_gradient_backwards_compat(self):
+        # Single-reservoir call (no edge_b) must NOT add the B key to
+        # get_cell_state output. ch618 + earlier scenarios depend on
+        # this absence.
+        from virtual_microscope import setup_lysosome
+        core, sim = setup_lysosome(n_cells=12, seed=618)
+        sim.enable_drug_gradient("left", lambda_px=180.0)
+        sim.state_devices["Perfusion"] = {"state": "4", "label": "Drug"}
+        for _ in range(10):
+            sim.step(dt=1.0)
+        state = sim.get_cell_state()
+        for i in range(sim.n_cells):
+            assert "intracellular_drug_conc" in state[i]
+            assert "intracellular_drug_conc_b" not in state[i], (
+                f"cell {i} unexpectedly has B field in single-reservoir "
+                "mode — backward-compat broken")
+
 
 # ── Spectral bleed-through unit tests ─────────────────────────────────
 
