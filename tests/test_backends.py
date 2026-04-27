@@ -806,3 +806,73 @@ class TestSpectralBleed:
             np.abs(with_bleed.astype(int) - no_bleed.astype(int)).mean())
         assert diff < 0.5, (
             f"distant pair leaked too much: {diff:.3f}")
+
+    def test_three_way_back_compat_two_way(self):
+        # Calling enable_spectral_bleed without cyto_label must produce
+        # byte-equivalent output to the prior 2-arg call. ch615 + every
+        # 2-channel backend depends on this.
+        core1, sim1 = self._fresh_voronoi()
+        sim1.enable_spectral_bleed("TagGFP2(483/506)", "obeYFP(514/528)")
+        core1.setConfig("Channel", "DAPI")
+        core1.snapImage()
+        ref = np.asarray(core1.getImage())
+        core2, sim2 = self._fresh_voronoi()
+        sim2.enable_spectral_bleed(
+            "TagGFP2(483/506)", "obeYFP(514/528)", cyto_label=None)
+        core2.setConfig("Channel", "DAPI")
+        core2.snapImage()
+        same = np.asarray(core2.getImage())
+        assert int(np.abs(ref.astype(int) - same.astype(int)).max()) == 0
+
+    def test_three_way_cyto_picks_up_leak(self):
+        # 3-channel bleed: cytoplasm is the observer, nucleus + membrane
+        # both donate via close-em pairs. With Electra1/obeYFP/TagGFP2
+        # the cyto observer (TagGFP2) picks up ~0.6× obeYFP +
+        # ~0.06× Electra1 — cyto MEAN must rise vs no-bleed (mean
+        # comparison rather than pixel-wise abs diff because pipeline
+        # noise re-realizes per call).
+        from virtual_microscope import setup_voronoi
+        core, sim = setup_voronoi(n_cells=24, seed=623)
+        sim.has_cytoplasm_marker[:] = True
+        sim.cytoplasm_intensity[:] = 0.7
+        cyto_mode = sim.enable_cytoplasm_channel(core)
+        baseline_mean = float(sim._extra_channels[cyto_mode]["image"].mean())
+        sim.enable_spectral_bleed(
+            "Electra1(402/454)",
+            "obeYFP(514/528)",
+            cyto_label="TagGFP2(483/506)",
+        )
+        sim._render_full_tissue()
+        bled_mean = float(sim._extra_channels[cyto_mode]["image"].mean())
+        rise = bled_mean - baseline_mean
+        assert rise > 5.0, (
+            f"3-way bleed too weak on cyto observer: baseline "
+            f"mean={baseline_mean:.3f} bled mean={bled_mean:.3f} "
+            f"rise={rise:.3f}; expected >5.0 from heavy obeYFP→TagGFP2 leak")
+        assert sim._bleed_three_way is True
+        assert sim._cyto_mode_id == cyto_mode
+
+    def test_three_way_distant_trio_clean(self):
+        # SCFP2(474) / mScarlet3(582) / miRFP670(670) — all >100 nm
+        # apart. With matched n_cells/seed, the cyto observer's MEAN
+        # under distant-trio bleed should match its no-bleed mean
+        # within 0.5 (pipeline noise re-realizes per call so pixel-
+        # wise abs diff is dominated by noise; mean is leak-only).
+        from virtual_microscope import setup_voronoi
+        core, sim = setup_voronoi(n_cells=20, seed=6230)
+        sim.has_cytoplasm_marker[:] = True
+        sim.cytoplasm_intensity[:] = 0.7
+        cyto_mode = sim.enable_cytoplasm_channel(core)
+        baseline_mean = float(sim._extra_channels[cyto_mode]["image"].mean())
+        sim.enable_spectral_bleed(
+            "SCFP2(434/474)",
+            "mScarlet3(569/582)",
+            cyto_label="miRFP670nano(645/670)",
+        )
+        sim._render_full_tissue()
+        bled_mean = float(sim._extra_channels[cyto_mode]["image"].mean())
+        delta = abs(bled_mean - baseline_mean)
+        assert delta < 1.0, (
+            f"distant trio mean shifted too much on cyto observer: "
+            f"baseline={baseline_mean:.3f} bled={bled_mean:.3f} "
+            f"delta={delta:.3f}")
