@@ -138,6 +138,14 @@ class VoronoiSim(SimBase):
         self._bf_clean = None
         self._nuc_clean = None
         self._mem_clean = None
+        # 3-way spectral bleed (cytoplasm as first-class fluorescence
+        # channel): allocated lazily by enable_cytoplasm_channel +
+        # enable_spectral_bleed. _cyto_mode_id tracks the extra-channel
+        # mode so _render_full_tissue can refresh _extra_channels[mode]
+        # post-bleed.
+        self._cyto_clean = None
+        self._cyto_mode_id = None
+        self._cyto_wavelength = 0
 
         # Spectral crosstalk between fluorescence channels
         self.crosstalk = None
@@ -512,18 +520,44 @@ class VoronoiSim(SimBase):
             # BF renders with its pipeline (no crosstalk applies to BF)
             self._bf_full = self._render_bf_full()
             bleed_on = getattr(self, "_spectral_bleed_enabled", False)
+            three_way = (
+                bleed_on
+                and getattr(self, "_bleed_three_way", False)
+                and self._cyto_mode_id is not None
+            )
             if self.crosstalk or bleed_on:
                 # Render clean, apply crosstalk/bleed, then pipeline.
                 self._skip_pipeline = True
                 nuc_clean = self._render_nuc_full()
                 mem_clean = self._render_mem_full()
+                cyto_clean = self._render_cyto_full() if three_way else None
                 self._skip_pipeline = False
                 if bleed_on:
                     from virtual_microscope.pipeline.optical_pipeline import (
                         apply_spectral_bleed)
                     nuc_label = getattr(self, "_nuc_filter_label", None)
                     mem_label = getattr(self, "_mem_filter_label", None)
-                    if nuc_label and mem_label:
+                    cyto_label = getattr(self, "_cyto_filter_label", None)
+                    if three_way and nuc_label and mem_label and cyto_label:
+                        nuc_orig = nuc_clean
+                        mem_orig = mem_clean
+                        cyto_orig = cyto_clean
+                        nuc_clean = apply_spectral_bleed(
+                            nuc_orig,
+                            [(mem_orig, mem_label),
+                             (cyto_orig, cyto_label)],
+                            nuc_label)
+                        mem_clean = apply_spectral_bleed(
+                            mem_orig,
+                            [(nuc_orig, nuc_label),
+                             (cyto_orig, cyto_label)],
+                            mem_label)
+                        cyto_clean = apply_spectral_bleed(
+                            cyto_orig,
+                            [(nuc_orig, nuc_label),
+                             (mem_orig, mem_label)],
+                            cyto_label)
+                    elif nuc_label and mem_label:
                         nuc_orig = nuc_clean
                         mem_orig = mem_clean
                         nuc_clean = apply_spectral_bleed(
@@ -539,6 +573,14 @@ class VoronoiSim(SimBase):
                 self._mem_full = self._apply_voronoi_pipeline(
                     self._mem_pipeline, mem_clean,
                     wavelength_nm=self.mem_wavelength, mode=2)
+                if three_way and cyto_clean is not None:
+                    cyto_full = self._nuc_pipeline.apply(
+                        cyto_clean, wavelength_nm=self._cyto_wavelength)
+                    self._extra_channels[self._cyto_mode_id]["image"] = (
+                        cyto_full)
+                    self._cyto_clean = cyto_clean
+                self._nuc_clean = nuc_clean
+                self._mem_clean = mem_clean
             else:
                 # Standard path: render with pipeline baked in
                 self._nuc_full = self._render_nuc_full()
@@ -584,8 +626,10 @@ class VoronoiSim(SimBase):
             self._nuc_clean, self._mem_clean = self._mix_crosstalk(
                 self._nuc_clean, self._mem_clean, self.crosstalk)
 
-    def enable_spectral_bleed(self, nuc_label: str, mem_label: str) -> None:
-        """Enable registry-derived spectral bleed-through between nuc + mem.
+    def enable_spectral_bleed(self, nuc_label: str, mem_label: str,
+                              cyto_label: str | None = None) -> None:
+        """Enable registry-derived spectral bleed-through between nuc + mem
+        (and optionally cytoplasm as a 3rd fluorescence channel).
 
         Replaces the hand-keyed ``self.crosstalk`` dict with leak
         coefficients computed from the Fluorophore registry (Lambert
@@ -595,12 +639,21 @@ class VoronoiSim(SimBase):
         em-pairs (TagGFP2 ↔ obeYFP) leak ~0.6, distant pairs
         (mScarlet3 ↔ SCFP2) leak ~3e-5.
 
+        ``cyto_label`` (optional) promotes the cytoplasm channel
+        (registered via ``enable_cytoplasm_channel``) to a first-class
+        bleed donor/observer. Each of the three channels then receives
+        leak from the OTHER TWO, producing a 3×3 leak matrix the agent
+        can invert for unmixing. Order doesn't matter: call
+        enable_cytoplasm_channel before OR after this method.
+
         Identity-default at the backend level: backends that don't
         call this method see no behaviour change. The legacy
         ``self.crosstalk`` dict path is preserved for back-compat.
         """
         self._nuc_filter_label = nuc_label
         self._mem_filter_label = mem_label
+        self._cyto_filter_label = cyto_label
+        self._bleed_three_way = bool(cyto_label)
         self._spectral_bleed_enabled = True
         # Force render-cache + clean-cache rebuild on next snap so the
         # bleed pass takes effect immediately. Clean caches are mixed
@@ -614,6 +667,7 @@ class VoronoiSim(SimBase):
         self._bf_clean = None
         self._nuc_clean = None
         self._mem_clean = None
+        self._cyto_clean = None
 
     @staticmethod
     def _mix_crosstalk(nuc_img: np.ndarray, mem_img: np.ndarray,
@@ -1096,24 +1150,44 @@ class VoronoiSim(SimBase):
                               "Filter Wheel", "Label", "Electra1(402/454)")
         return mode_id
 
-    def enable_cytoplasm_channel(self, core=None):
+    def enable_cytoplasm_channel(self, core=None,
+                                 filter_label: str = "TagGFP2(483/506)",
+                                 led_label: str = "GREEN",
+                                 wavelength_nm: int = 488):
         """Render and register cytoplasm as an extra channel.
 
         Call after setting has_cytoplasm_marker and cytoplasm_intensity.
         Optionally pass a core object to register the Channel config.
+
+        ``filter_label`` is the canonical Filter Wheel label used both
+        for the Channel config AND as the cytoplasm donor/observer
+        label when 3-way spectral bleed is enabled (see
+        ``enable_spectral_bleed(cyto_label=...)``).
 
         Returns the mode_id assigned to this channel.
         """
         cyto_img = self._render_cyto_full()
         mode_id = self.add_channel(
             "cytoplasm", cyto_img,
-            filter_label="TagGFP2(483/506)", led_label="GREEN",
+            filter_label=filter_label, led_label=led_label,
         )
+        self._cyto_mode_id = mode_id
+        self._cyto_wavelength = wavelength_nm
         if core is not None:
             core.defineConfig("Channel", "cytoplasm-channel",
-                              "LED", "Label", "GREEN")
+                              "LED", "Label", led_label)
             core.defineConfig("Channel", "cytoplasm-channel",
-                              "Filter Wheel", "Label", "TagGFP2(483/506)")
+                              "Filter Wheel", "Label", filter_label)
+        # If 3-way bleed was enabled BEFORE the cytoplasm channel was
+        # registered, invalidate caches so the next snap composes the
+        # cytoplasm donor into the leak pass.
+        if (getattr(self, "_bleed_three_way", False)
+                and getattr(self, "_spectral_bleed_enabled", False)):
+            self._nuc_full = None
+            self._mem_full = None
+            self._nuc_clean = None
+            self._mem_clean = None
+            self._cyto_clean = None
         return mode_id
 
     def _render_translocation_full(self) -> np.ndarray:
