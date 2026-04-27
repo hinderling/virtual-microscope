@@ -954,3 +954,87 @@ class TestSpectralBleed:
             f"distant trio mean shifted too much on cyto observer: "
             f"baseline={baseline_mean:.3f} bled={bled_mean:.3f} "
             f"delta={delta:.3f}")
+
+
+# ── Stim-step budget unit tests ───────────────────────────────────────
+
+
+class TestStimStepBudget:
+    """Bridge.step charges _stim_step_dose × dt per step when SLM is
+    active. Identity-default at dose=0 so prior MPC scenarios stay
+    bleach-free under bridge.step."""
+
+    def _fresh(self):
+        from virtual_microscope import setup_voronoi
+        from virtual_microscope.engine import simulation_bridge as bm
+        core, sim = setup_voronoi(n_cells=10, seed=633)
+        return core, sim, bm.GLOBAL_BRIDGE
+
+    def test_zero_dose_default_byte_equiv(self):
+        # Without set_stim_step_dose, 100 bridge.steps with active mask
+        # charge zero — preserves the prior contract that
+        # bridge.step is bleach-free.
+        _, sim, bridge = self._fresh()
+        # Activate SLM mask
+        bridge._current_slm_mask = np.full((512, 512), 200, dtype=np.uint8)
+        before = bridge._cum_bleach_dose
+        for _ in range(100):
+            bridge.step(dt=1.0)
+        after = bridge._cum_bleach_dose
+        assert after == before, (
+            f"default dose=0 should not charge: before={before} "
+            f"after={after}")
+
+    def test_slm_on_charges_per_step(self):
+        # set_stim_step_dose + active mask → cum_bleach_dose advances by
+        # N × dose × dt over N steps.
+        _, sim, bridge = self._fresh()
+        bridge.set_stim_step_dose(0.001)
+        bridge._current_slm_mask = np.full((512, 512), 200, dtype=np.uint8)
+        bridge.set_dose_budget(bleach_dose=10.0)  # well above expected
+        for _ in range(5):
+            bridge.step(dt=1.0)
+        # 5 × 0.001 × 1.0 = 0.005
+        assert abs(bridge._cum_bleach_dose - 0.005) < 1e-9, (
+            f"5 steps at dose=0.001 dt=1 should charge 0.005 — "
+            f"got {bridge._cum_bleach_dose}")
+        assert bridge._last_step_bleach_dose == 0.001
+
+    def test_slm_off_no_charge(self):
+        # Dose set but mask is None or all zeros → no charge.
+        _, sim, bridge = self._fresh()
+        bridge.set_stim_step_dose(0.001)
+        bridge._current_slm_mask = None  # SLM off
+        bridge.set_dose_budget(bleach_dose=10.0)
+        for _ in range(50):
+            bridge.step(dt=1.0)
+        assert bridge._cum_bleach_dose == 0.0, (
+            f"SLM-off steps should not charge: "
+            f"got {bridge._cum_bleach_dose}")
+        # Also verify zero-mask doesn't charge
+        bridge._current_slm_mask = np.zeros((512, 512), dtype=np.uint8)
+        for _ in range(50):
+            bridge.step(dt=1.0)
+        assert bridge._cum_bleach_dose == 0.0, (
+            f"zero-mask steps should not charge: "
+            f"got {bridge._cum_bleach_dose}")
+
+    def test_budget_exceeded_raises(self):
+        # Tight budget + many SLM-on steps → BudgetExceededError.
+        from virtual_microscope.engine.simulation_bridge import (
+            BudgetExceededError)
+        _, sim, bridge = self._fresh()
+        bridge.set_stim_step_dose(0.01)
+        bridge._current_slm_mask = np.full((512, 512), 200, dtype=np.uint8)
+        bridge.set_dose_budget(bleach_dose=0.05)  # fits 5 steps
+        # 5 steps under budget
+        for _ in range(5):
+            bridge.step(dt=1.0)
+        # 6th raises
+        try:
+            bridge.step(dt=1.0)
+        except BudgetExceededError:
+            pass
+        else:
+            raise AssertionError(
+                "expected BudgetExceededError on 6th step over budget")

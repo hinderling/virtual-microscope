@@ -80,6 +80,16 @@ class SimulationBridge:
         # ``set_pixel_mask`` again. Mirrors the Reset device pattern.
         self._next_pixel_mask: Optional[np.ndarray] = None
         self._budget_on_exceed: str = "raise"  # "raise" | "warn"
+        # Stim-step dose: per-bridge-step bleach charge when the SLM
+        # mask is active (Vicidomini 2018 STED bleach budgeting; Mahecic
+        # 2022 event-driven dose accounting). Defaults to 0.0 — every
+        # MPC scenario before this mechanic shipped (ch624 / ch628 /
+        # ch629) treats bridge.step as bleach-free, which is the
+        # current contract. Scenarios opt in by calling
+        # ``set_stim_step_dose(d)`` and counters charge ``d × dt`` per
+        # step where SLM is active.
+        self._stim_step_dose: float = 0.0
+        self._last_step_bleach_dose: float = 0.0
 
     @property
     def sim(self):
@@ -208,6 +218,7 @@ class SimulationBridge:
         self._cum_bleach_dose = 0.0
         self._last_frame_exposure_ms = 0.0
         self._last_frame_bleach_dose = 0.0
+        self._last_step_bleach_dose = 0.0
 
     def step(self, dt: float = 1.0) -> float:
         """Advance the simulation by ``dt`` sim-seconds (default 1.0).
@@ -220,10 +231,68 @@ class SimulationBridge:
 
         Reachable as ``core._rpc("bridge.step", dt=1.0)`` once the
         proxy bridge is exposed (commit 9a4e910).
+
+        Stim-step dose accounting: when ``_stim_step_dose > 0`` AND
+        the SLM mask is active (any pixel non-zero), this step
+        charges ``_stim_step_dose × dt`` against the bleach budget.
+        Identity-default at ``_stim_step_dose=0.0`` so all prior MPC
+        scenarios (ch624 / ch628 / ch629) keep bleach-free
+        ``bridge.step`` semantics. The budget gate is the same one
+        ``snap()`` uses (raises ``BudgetExceededError`` on overshoot
+        when ``on_exceed='raise'``).
         """
         if hasattr(self._sim, "step"):
             self._sim.step(dt=float(dt))
+        if self._stim_step_dose > 0.0 and self._slm_active():
+            step_bleach = float(self._stim_step_dose) * float(dt)
+            self._cum_bleach_dose += step_bleach
+            self._last_step_bleach_dose = step_bleach
+            self._enforce_budget_gate()
+        else:
+            self._last_step_bleach_dose = 0.0
         return float(getattr(self._sim, "_time", 0.0))
+
+    def set_stim_step_dose(self, dose_per_step: float) -> None:
+        """Configure per-bridge-step bleach dose charged when SLM is on.
+
+        At ``dose_per_step > 0``, every ``bridge.step(dt)`` with an
+        active (non-zero) SLM mask charges ``dose_per_step × dt``
+        against ``_cum_bleach_dose``. Pairs with ``set_dose_budget``
+        for stim-cost-aware MPC (Vicidomini 2018; Mahecic 2022).
+
+        Identity-default ``dose_per_step=0.0`` (the default in
+        ``__init__``) so backends that don't opt in see no behavior
+        change — all MPC scenarios before this mechanic shipped
+        (ch624 / ch628 / ch629) treat ``bridge.step`` as bleach-free,
+        which they assumed and the agent confirmed during ch629
+        diagnostics.
+        """
+        self._stim_step_dose = float(dose_per_step)
+
+    def _slm_active(self) -> bool:
+        """True iff the current SLM mask has any non-zero pixel."""
+        mask = getattr(self, "_current_slm_mask", None)
+        if mask is None:
+            return False
+        try:
+            return bool(np.any(mask))
+        except Exception:
+            return False
+
+    def _enforce_budget_gate(self) -> None:
+        """Re-use the same budget-exceed gate as ``snap()`` for
+        stim-step dose accounting. Identity when budgets are inf."""
+        if (self._cum_exposure_ms > self._budget_exposure_ms or
+                self._cum_bleach_dose > self._budget_bleach_dose):
+            msg = (f"Dose budget exceeded (stim-step): "
+                   f"cum_bleach_dose={self._cum_bleach_dose:.4f} "
+                   f"(limit {self._budget_bleach_dose:.4f}). "
+                   f"Mandal 2025 sleepwalking-mode prevention.")
+            if self._budget_on_exceed == "raise":
+                raise BudgetExceededError(msg)
+            elif self._budget_on_exceed == "warn":
+                import warnings
+                warnings.warn(msg, RuntimeWarning, stacklevel=3)
 
     def get_cell_state(self) -> dict:
         """Per-cell forward-model observability (Lugagne 2024 MPC).
@@ -261,6 +330,8 @@ class SimulationBridge:
             "bleach_remaining": (
                 None if math.isinf(bb) else max(0.0, bb - self._cum_bleach_dose)),
             "on_exceed": self._budget_on_exceed,
+            "stim_step_dose": self._stim_step_dose,
+            "last_step_bleach_dose": self._last_step_bleach_dose,
         }
 
     def set_stage(self, x: float, y: float) -> None:
