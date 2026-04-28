@@ -139,6 +139,27 @@ class SpectrophotometerSim:
             self._cuvettes_def.append({"label": "Empty", "S_mM": 0.0,
                                         "has_enzyme": False})
 
+        # v2: per-cuvette enzyme-prep variability. Real wet-lab kinetics
+        # show ~5-10% Vmax scatter and ~10-15% Km scatter across cuvettes
+        # in the same run from pipetting + enzyme-stock aliquot CV. Without
+        # this jitter, all cuvettes had identical kinetics and an analyst
+        # fitting Vmax/Km from the data would learn implausibly tight
+        # confidence intervals. Per-cuvette parameters cached here so a
+        # single sim run reproduces consistently.
+        self._vmax_per_cuvette = self._vmax * (
+            1.0 + self._rng.normal(0, 0.07, N_CUVETTES))
+        self._km_per_cuvette = self._km * (
+            1.0 + self._rng.normal(0, 0.12, N_CUVETTES))
+        self._vmax_per_cuvette = np.clip(self._vmax_per_cuvette, 0.5 * self._vmax, 2.0 * self._vmax)
+        self._km_per_cuvette = np.clip(self._km_per_cuvette, 0.5 * self._km, 2.0 * self._km)
+
+        # v2: per-wavelength baseline ripples (~0.002 OD σ) from cuvette
+        # birefringence + solvent. Persistent across reads — cached here
+        # so an analyst doing blank-subtraction can in principle still
+        # see the structure. Without this, blank-cuvette spectra were
+        # mathematically flat at OD=0 (synthetic tell).
+        self._baseline_ripple = self._rng.normal(0, 0.002, N_WL).astype(np.float32)
+
         # Per-cuvette state: A340 evolves; substrate concentration is fixed
         self._a340 = np.array([
             self._initial_a340 if c.get("has_enzyme", True) else 0.0
@@ -170,14 +191,18 @@ class SpectrophotometerSim:
         """Advance one reaction time step (default dt_per_snap_s)."""
         if dt is None:
             dt = self.dt_per_snap_s
-        # Michaelis-Menten consumption per cuvette
+        # Michaelis-Menten consumption per cuvette. v2: uses per-cuvette
+        # Vmax / Km arrays so an analyst sees realistic run-to-run scatter
+        # in fitted parameters.
         for i in range(N_CUVETTES):
             if not self._has_enzyme[i]:
                 continue
             if self._a340[i] <= 0:
                 continue
             S = self._S_mM[i]
-            v0 = self._vmax * S / (self._km + S)  # abs / 30 s units
+            vmax_i = self._vmax_per_cuvette[i]
+            km_i = self._km_per_cuvette[i]
+            v0 = vmax_i * S / (km_i + S)  # abs / 30 s units
             # Scale to per-second if dt is not 30 s
             v0_per_s = v0 / 30.0
             self._a340[i] = max(0.0, self._a340[i] - v0_per_s * dt)
@@ -324,13 +349,42 @@ class SpectrophotometerSim:
         2.0 → ~white).  Resized up to viewport size for display.
         """
         H, W = self.viewport_height, self.viewport_width
-        # Build heatmap (cuvette × wavelength)
+        # Build heatmap (cuvette × wavelength) of true absorbance.
         heatmap = np.zeros((N_CUVETTES, N_WL), dtype=np.float32)
         for i in range(N_CUVETTES):
             heatmap[i, :] = _nadh_absorbance_spectrum(float(self._a340[i]))
 
+        # v2: stray light cap. Real UV-Vis instruments leak ~0.05-0.1%
+        # stray light → effective transmittance T_eff = T + s where
+        # T = 10^(-OD) and s ≈ 0.001. This caps the dynamic range at
+        # OD ≈ -log10(s) ≈ 3.0. Without this, OD scales linearly to
+        # any height and a synthetic tell vs real instruments was visible
+        # for high-A340 cuvettes.
+        STRAY = 0.001
+        T = np.power(10.0, -heatmap)
+        T_eff = T + STRAY
+        heatmap_eff = -np.log10(np.maximum(T_eff, 1e-6))
+
+        # v2: persistent per-wavelength baseline ripple (~0.002 OD σ)
+        # broadcasts across cuvettes — cuvette/solvent birefringence,
+        # detector pattern noise. A blank cuvette no longer reads OD=0
+        # exactly across all λ.
+        heatmap_eff = heatmap_eff + self._baseline_ripple[None, :]
+
+        # v2: heteroscedastic shot noise. At each (cuvette, λ) the
+        # transmitted-light intensity I = I0 * 10^(-OD); shot noise on
+        # detected photons σ_I = sqrt(N), and converting to OD:
+        # σ_OD = 1/(ln(10) * sqrt(N)) = (1/ln(10)) * 10^(OD/2) / sqrt(I0).
+        # In effect σ_OD grows with OD (low-light → noisy). With
+        # I0 ~ 1e6 photons (typical Xe lamp), σ_OD at OD=0 ≈ 4e-4,
+        # at OD=2 ≈ 4e-3, at OD=3 ≈ 1.3e-2 — the canonical heteroscedastic
+        # signature of UV-Vis spectra.
+        N_PHOTONS_REF = 1e6
+        sigma_od = (1.0 / np.log(10)) * np.power(10.0, heatmap_eff / 2.0) / np.sqrt(N_PHOTONS_REF)
+        heatmap_eff = heatmap_eff + self._rng.normal(0, 1, heatmap_eff.shape) * sigma_od
+
         # Map absorbance 0..2.0 → 0..255 grayscale
-        gray = np.clip(heatmap / 2.0 * 255.0, 0, 255).astype(np.uint8)
+        gray = np.clip(heatmap_eff / 2.0 * 255.0, 0, 255).astype(np.uint8)
 
         # Resize to viewport size
         # Use INTER_NEAREST so the agent gets a clean per-(cuvette, wavelength)
@@ -353,8 +407,12 @@ class SpectrophotometerSim:
             cv2.putText(img, f"#{i}", (4, cy + 4),
                         font, 0.35, 200, 1, cv2.LINE_AA)
 
-        # Light reader noise
-        noise = self._rng.normal(0, 0.8, img.shape)
+        # v2: small electronic-readout noise on top of the heteroscedastic
+        # shot noise applied in OD space above. ~0.4 grey level matches
+        # typical PMT readout noise after digitization. The previous
+        # σ=0.8 was too coarse and homoscedastic, drowning the
+        # signal-dependent noise pattern an analyst expects.
+        noise = self._rng.normal(0, 0.4, img.shape)
         img = np.clip(img.astype(np.float32) + noise, 0, 255).astype(np.uint8)
         return img
 
