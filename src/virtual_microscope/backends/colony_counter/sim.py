@@ -79,7 +79,7 @@ class ColonySim:
         staining: Optional[str] = None,
         blue_fraction: float = 0.3,
         zone_discs: Optional[list] = None,
-        satellite_fraction: float = 0.0,
+        satellite_fraction: float = 0.03,
         dynamic: bool = False,
         growth_rate: float = 0.1,
         max_colony_radius: float = 20.0,
@@ -134,6 +134,17 @@ class ColonySim:
                 c["initial_radius"] = c["radius"]
                 # Per-colony growth rate variation (±30%)
                 c["growth_rate"] = self.growth_rate * self.rng.uniform(0.7, 1.3)
+                # v5: maturity-modulated brightness applies from t=0,
+                # not just after the first step(). Without this, the
+                # pre-step render shows colonies at their full
+                # uniform-random brightness while post-step applies
+                # the scaling — a visible "first-frame brighter than
+                # second-frame" artefact. _base_brightness is the
+                # mature reference; apparent brightness at any time
+                # is base * (0.60 + 0.40 * mature_frac).
+                c["_base_brightness"] = c["brightness"]
+                mf = float(np.clip(c["radius"] / self.max_colony_radius, 0.0, 1.0))
+                c["brightness"] = c["_base_brightness"] * (0.60 + 0.40 * mf)
 
 
         # Pre-render plates
@@ -184,10 +195,18 @@ class ColonySim:
         }
 
     def _check_overlap(self, x, y, radius):
-        """Return True if (x, y, radius) overlaps existing colonies or zones."""
+        """Return True if (x, y, radius) overlaps existing colonies or zones.
+
+        v5: removed the +2 px forced gap between colonies. The buffer
+        produced Matérn-III-style uniformity (NN-CV ~0.2) which an
+        agent reads as "synthetic". Real spread plates show 5-10% of
+        colonies touching or fused at the rim from random CFU
+        placement; allowing tangent contact restores the clustered-
+        Poisson appearance.
+        """
         for c in self._colonies:
             dist = np.sqrt((x - c["x"]) ** 2 + (y - c["y"]) ** 2)
-            if dist < radius + c["radius"] + 2:
+            if dist < radius + c["radius"]:
                 return True
         for disc in self.zone_discs:
             dist = np.sqrt((x - disc["x"]) ** 2 + (y - disc["y"]) ** 2)
@@ -1088,6 +1107,20 @@ class ColonySim:
                 # Post-plateau: edge jitter (irregular growth front)
                 jitter = self.rng.normal(0, 0.3) * dt
                 c["radius"] = np.clip(r + jitter, r_max * 0.95, r_max * 1.05)
+
+            # v5: maturity-modulated apparent brightness. Real plates
+            # show pinpoint colonies (just emerged from inoculum) as
+            # translucent / pale-yellow, with full opaque white only
+            # at maturity. Without this scaling, every colony renders
+            # at its initial uniform-random brightness regardless of
+            # growth phase — an agent counting at early time-points
+            # would treat just-emerged 1-px-radius dots as if they
+            # were mature ones.
+            if "_base_brightness" not in c:
+                c["_base_brightness"] = c["brightness"]
+            mature_frac = float(np.clip(c["radius"] / r_max, 0.0, 1.0))
+            # 60% of base brightness when just emerged, 100% at plateau.
+            c["brightness"] = c["_base_brightness"] * (0.60 + 0.40 * mature_frac)
 
         self._dirty = True  # lazy re-render on next snap_frame()
 
