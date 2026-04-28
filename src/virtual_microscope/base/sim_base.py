@@ -379,13 +379,27 @@ class SimBase(ABC):
         Brightfield (mode == 0) bypasses — light-sheet illumination
         only modulates fluorescence emission.
 
-        Identity at all-zero offsets so backends without LightSheet
-        devices wired (or with all 3 devices at default state 2 = 0.0)
-        see byte-equivalent renders.
+        Effective offsets compose the LightSheet device offsets with
+        any cumulative bridge-side drift (McDole 2018) — drift
+        biases the alignment optimum off the device-default state.
+
+        Identity at all-zero offsets + zero drift so backends without
+        LightSheet devices wired (or with all 3 devices at default
+        state 2 = 0.0 and no drift) see byte-equivalent renders.
         """
         if getattr(self, "mode", 0) == 0:
             return img
-        offset_y, tilt_x, tilt_y = self._active_lightsheet_offsets()
+        # Try bridge-effective offsets first (device + drift composed).
+        try:
+            from virtual_microscope.engine.simulation_bridge import GLOBAL_BRIDGE
+            if GLOBAL_BRIDGE is not None and GLOBAL_BRIDGE._sim is self:
+                offset_y, tilt_x, tilt_y = (
+                    GLOBAL_BRIDGE.get_effective_lightsheet_offsets()
+                )
+            else:
+                offset_y, tilt_x, tilt_y = self._active_lightsheet_offsets()
+        except Exception:
+            offset_y, tilt_x, tilt_y = self._active_lightsheet_offsets()
         if (abs(offset_y) < 1e-6 and abs(tilt_x) < 1e-6
                 and abs(tilt_y) < 1e-6):
             return img

@@ -90,6 +90,19 @@ class SimulationBridge:
         # step where SLM is active.
         self._stim_step_dose: float = 0.0
         self._last_step_bleach_dose: float = 0.0
+        # Sample drift on light-sheet alignment axes (McDole 2018 active
+        # imaging). When non-zero, a hidden drift vector accumulates per
+        # bridge.step and per snap, additively biasing the effective
+        # LightSheetY / LightSheetTiltX / LightSheetTiltY offsets so the
+        # alignment optimum walks under the agent's feet between snaps.
+        # Defaults to 0.0 = no drift (backwards-compatible; ch664/665
+        # remain byte-equivalent).
+        self._drift_dy_per_step: float = 0.0
+        self._drift_dtx_per_step: float = 0.0
+        self._drift_dty_per_step: float = 0.0
+        self._cum_drift_dy: float = 0.0
+        self._cum_drift_dtx: float = 0.0
+        self._cum_drift_dty: float = 0.0
 
     @property
     def sim(self):
@@ -116,6 +129,9 @@ class SimulationBridge:
     def snap(self, exposure: float, brightness: float, gain: float = 1.0,
              pixel_mask: Optional[np.ndarray] = None,
              **kwargs) -> np.ndarray:
+        # Advance hidden sample drift before the snap renders, so the
+        # snapped frame reflects the post-drift effective alignment.
+        self._advance_drift(n_steps=1.0)
         slm_mask = self.get_slm_mask()
         img = self._sim.snap_frame(mask=slm_mask, exposure=exposure,
                                    intensity=brightness, **kwargs)
@@ -219,6 +235,64 @@ class SimulationBridge:
         self._last_frame_exposure_ms = 0.0
         self._last_frame_bleach_dose = 0.0
         self._last_step_bleach_dose = 0.0
+
+    def set_sample_drift_rate(self, dy: float = 0.0,
+                              dtx: float = 0.0,
+                              dty: float = 0.0) -> None:
+        """Configure hidden sample drift on the LightSheet alignment axes.
+
+        Drift accumulates one step per ``snap()``, additively biasing
+        the effective LightSheetY / LightSheetTiltX / LightSheetTiltY
+        offsets so the alignment optimum walks under the agent's feet
+        between snaps (McDole 2018 mouse-embryo adaptive imaging —
+        the "optimum moves while you image" abstraction). Each snap
+        is the unit of drift progress; non-snap clock-time does not
+        advance drift (the agent-facing ``bridge.step`` RPC was
+        retired separately).
+
+        Drift values are normalised offset-units per simulation step
+        (matching the LightSheet device offset space [-1, +1]); a
+        rate of 0.05 dy means after 20 steps the effective Y-offset
+        has drifted by +1.0 (one full quantised step).
+
+        Resets cumulative counters to 0. Call once at scenario start
+        AFTER device initialisation (in generate(), pre-serve).
+
+        Defaults to 0.0 = no drift (backwards-compat: ch664/665
+        snaps remain byte-equivalent).
+        """
+        self._drift_dy_per_step = float(dy)
+        self._drift_dtx_per_step = float(dtx)
+        self._drift_dty_per_step = float(dty)
+        self._cum_drift_dy = 0.0
+        self._cum_drift_dtx = 0.0
+        self._cum_drift_dty = 0.0
+
+    def _advance_drift(self, n_steps: float = 1.0) -> None:
+        """Advance the cumulative drift on each axis by n_steps."""
+        if (self._drift_dy_per_step == 0.0
+                and self._drift_dtx_per_step == 0.0
+                and self._drift_dty_per_step == 0.0):
+            return  # identity short-circuit
+        self._cum_drift_dy += self._drift_dy_per_step * n_steps
+        self._cum_drift_dtx += self._drift_dtx_per_step * n_steps
+        self._cum_drift_dty += self._drift_dty_per_step * n_steps
+
+    def get_effective_lightsheet_offsets(self) -> tuple:
+        """Return (dy, dtx, dty) = device offset + cumulative drift.
+
+        Used by the renderer hook in SimBase via ``_active_lightsheet_
+        offsets``; backwards-compatible (returns zeros if no drift +
+        no devices).
+        """
+        sim = self._sim
+        if not hasattr(sim, "_active_lightsheet_offsets"):
+            return (self._cum_drift_dy, self._cum_drift_dtx,
+                    self._cum_drift_dty)
+        device_dy, device_dtx, device_dty = sim._active_lightsheet_offsets()
+        return (device_dy + self._cum_drift_dy,
+                device_dtx + self._cum_drift_dtx,
+                device_dty + self._cum_drift_dty)
 
     def set_stim_step_dose(self, dose_per_step: float) -> None:
         """Vestigial config setter — kept so old scenarios that call it
