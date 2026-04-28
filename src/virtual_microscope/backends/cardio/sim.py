@@ -96,7 +96,17 @@ class CardioSim(SimBase):
         # Automaton parameters
         self._APD = 4           # excited for 4 steps
         self._RRP = 8           # refractory for 8 more steps (min cycle = 12)
-        self.steps_per_snap = 20  # automaton steps per step()
+        # v6 (2026-04-28): reduced from 20 → 8 substeps/snap. The old
+        # rate compressed wave nucleation + propagation across the entire
+        # 128×128 grid into ~3 frames; pacemaker/ectopic focal spots were
+        # invisible on rendered output because the very first rendered
+        # frame already showed a wave 20 PDE-px (160 world-px) wide. With
+        # 8 substeps/snap, the pacemaker firing spreads ~8 PDE-px per
+        # frame so the first 1-2 post-fire frames show a focal bright
+        # spot localised at the pacemaker site. Pacemaker period scales
+        # accordingly (see _pacemaker_period_steps below) so the
+        # observable beat frequency is preserved.
+        self.steps_per_snap = 8  # automaton steps per step()
 
         # State field: 0=resting, 1.._APD=excited, _APD+1.._APD+_RRP=refractory
         self._ca_state = np.zeros((N, N), dtype=np.int32)
@@ -214,8 +224,28 @@ class CardioSim(SimBase):
         self._cell_pde_x = np.clip(
             (self.centers[:, 0] / self._pde_scale).astype(int), 0, N - 1)
 
-        # Pre-run to establish wave pattern (100 frames = 2000 steps)
-        self._evolve(2000)
+        # Pre-run: advance to a clean quiescent baseline JUST BEFORE the
+        # primary pacemaker's next fire. This makes the first rendered
+        # frame after construct (or after reset) deterministically show
+        # the wave nucleating at the pacemaker site — load-bearing for
+        # any scenario that asks the agent to identify the pacemaker
+        # location from a single early-cycle GCaMP frame (e.g. the
+        # cardio-two-pacemaker variants).
+        # Run ~1 cycle minus a few substeps so pacemaker_accum lands
+        # just below period_steps; next step() fires the pacemaker
+        # within the first few substeps and the focal spot is visible.
+        self._evolve(self._pacemaker_period_steps - 4)
+        # Suppress any residual GCaMP from the warmup so the first
+        # post-construct snap shows a clean baseline (otherwise the
+        # exponential decay from the warmup wave still glows).
+        self._gcamp[:] = 0.0
+        self._t_since_ex[:] = 1e6
+        self._ca_state[:] = 0
+        # Re-seed pacemaker accum so it fires within the first 1-2
+        # substeps of the first user step() call.
+        self._pacemaker_accum = self._pacemaker_period_steps - 1
+        self._ectopic_accum = round(self._ectopic_period_steps * 0.3)
+        self._update_intensities()
 
         # Precompute Voronoi tessellation for rendering
         self._build_voronoi()
@@ -864,24 +894,38 @@ class CardioSim(SimBase):
         #     circular profile.
         # (3) Internal-resolution wider Gaussian (sigma 8*s ≈ 2 PDE pixels)
         #     to fully erase the 16-internal-px lattice harmonic.
-        kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        # v6: stronger PDE-resolution rounding so we can keep the
+        # internal-resolution blur small and preserve the focal
+        # pacemaker spot. 7×7 ellipse close (was 5×5) plus sigma=2 PDE
+        # pixel blur (was 1) does most of the diamond-front correction
+        # at PDE resolution.
+        kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
         active_mask = (transient > 0.05).astype(np.uint8)
         closed_mask = cv2.morphologyEx(active_mask, cv2.MORPH_CLOSE, kernel_close)
         transient = transient * (closed_mask.astype(np.float32) * 0.85 + 0.15)
-        # PDE-resolution pre-blur — sigma 1 PDE pixel softens the
-        # diamond-corner edges before the upsample, so cubic interpolation
-        # has a smoother field to work with.
-        transient = cv2.GaussianBlur(transient, (5, 5), 1.0)
+        # PDE-resolution pre-blur with sigma=2.5 PDE pixels — this is
+        # the main isotropisation pass. Doing it at PDE-res means the
+        # focal pacemaker spot (radius 6 PDE-px) survives as a
+        # localised peak; doing it at internal-res with the same FWHM
+        # would dilute the spot 4x harder (sigma×s). 2.5-PDE-px sigma
+        # rounds the diamond front while still preserving sub-grid
+        # locality of the pacemaker on the first AP cycle.
+        transient = cv2.GaussianBlur(transient, (9, 9), 2.5)
 
         # Upsample with INTER_CUBIC (smoother than the bare automaton)
         gcamp_field = cv2.resize(
             transient, (w, h), interpolation=cv2.INTER_CUBIC,
         )
-        # Bigger internal-resolution Gaussian — sigma 8*s (≈ 2 PDE
-        # pixels) reliably erases the 16-internal-px lattice. v4's 4*s
-        # and v5a's 6*s both still left visible block lattice on
-        # Fourier-band analysis.
-        sigma = max(8.0, 8.0 * s)
+        # v6: dropped sigma from 8*s → 3*s. The 8*s (=32 internal-px =
+        # 8 PDE-px FWHM ~19 PDE-px) was so wide it swallowed the
+        # 24-world-px-radius pacemaker focal spot into the surrounding
+        # tissue baseline, defeating the "wave nucleates at this site"
+        # visual contract. The PDE-resolution pre-blur (sigma 1 PDE-px)
+        # plus the morphological close already break the diamond-front
+        # geometry. The internal-res blur only needs to suppress the
+        # 4-internal-px upsample lattice from INTER_CUBIC, not erase a
+        # 16-internal-px lattice (that was a v4/v5 leftover artifact).
+        sigma = max(3.0, 3.0 * s)
         ksize = int(2 * round(3 * sigma) + 1)
         gcamp_field = cv2.GaussianBlur(gcamp_field, (ksize, ksize), sigma)
         np.clip(gcamp_field, 0, 1.2, out=gcamp_field)
@@ -1072,7 +1116,7 @@ class CardioSim(SimBase):
         self._ca_state[:] = 0
         self._gcamp[:] = 0.0
         self._t_since_ex[:] = 1e6
-        self._pacemaker_accum = 0
+        self._pacemaker_accum = self._pacemaker_period_steps - 1
         self._ectopic_accum = round(self._ectopic_period_steps * 0.3)
         self._snap_count = 0
         self._time = 0.0
@@ -1082,7 +1126,11 @@ class CardioSim(SimBase):
         self._drug_amplitude_mult = 1.0
         self._pacemaker_period_steps = self._base_pm_period_steps
         self._ectopic_period_steps = self._base_ec_period_steps
-        self._evolve(2000)  # re-establish wave pattern
+        # v6: don't re-burn-in to mid-cycle. Reset state lands at
+        # quiescent-just-before-fire, so first user step() shows the
+        # wave nucleating from the pacemaker site (focal-source
+        # contract). See __init__ for rationale.
+        self._update_intensities()
 
     # ── Drug response ──
 
