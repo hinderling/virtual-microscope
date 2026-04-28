@@ -89,14 +89,14 @@ class FucciSim(DynamicVoronoiSim):
         # FUCCI intensity maps (phase → channel intensity on 0-1 scale)
         # Real FUCCI shows STRONG contrast between phases — Cdt1 is degraded
         # within ~30 min of S-phase onset by SCF^Skp2, so the G1→S transition
-        # is sharp. S-phase Cdt1 raised to 0.55 so the merge with Geminin
+        # is sharp. S-phase Cdt1 raised to 0.70 so the merge with Geminin
         # gives a clearly yellow nucleus (the FUCCI signature) — at the
-        # previous 0.45/0.30 split the overlap rendered as a muddy
+        # previous 0.55/0.45 split the overlap rendered as a muddy
         # olive-green rather than the published bright yellow seen in
-        # Sakaue-Sawano et al. and Fucci2-CA imaging.
+        # Sakaue-Sawano et al. 2008 Cell and Fucci2-CA imaging.
         self._fucci_nuc_intensity = {
             0: 0.95,   # G1: mCherry-Cdt1 bright (nuclear-localized)
-            1: 0.55,   # S: Cdt1 still abundant during overlap → yellow merge
+            1: 0.70,   # S: Cdt1 still abundant during overlap → yellow merge
             2: 0.06,   # G2: Cdt1 fully degraded
             3: 0.04,   # M: Cdt1 gone
         }
@@ -136,12 +136,28 @@ class FucciSim(DynamicVoronoiSim):
             # up our custom render.
 
         # Dedicated geminin intensity array (step function, no smooth interp)
-        # Avoids S/G2 boundary confusion. S bumped 0.30 → 0.45 so the
+        # Avoids S/G2 boundary confusion. S bumped 0.30 → 0.60 so the
         # overlap with Cdt1 in S-phase reads as a clean yellow rather than
         # a muddy olive (the FUCCI yellow window is the canonical
         # signature of the reporter — Sakaue-Sawano et al. 2008).
-        self._fucci_geminin_intensity_values = {0: 0.04, 1: 0.45, 2: 0.90, 3: 1.00}
+        # M-phase value (1.00) is the *total* Geminin protein still present —
+        # the renderer redistributes it diffusely after NEBD (see
+        # `_render_fucci_nuclear_full` M-phase branch).
+        self._fucci_geminin_intensity_values = {0: 0.04, 1: 0.60, 2: 0.90, 3: 1.00}
         self._geminin_intensity = np.full(self.n_cells, 0.04, dtype=float)
+
+        # Post-mitotic dark gap. After cytokinesis there is a brief window
+        # (~30 min, ≈ 10-20 % of G1) where both Cdt1 and Geminin are absent
+        # — daughters appear unstained until SCF^Cdh1 has cleared residual
+        # Geminin and Cdt1 begins to accumulate (Sakaue-Sawano et al. 2008
+        # Cell, Fig. 3 timecourse). Without this, every freshly-divided
+        # nucleus jumps straight to Cdt1=0.95 and the gallery never shows
+        # the canonical "dark daughter pair → red doublet" sequence.
+        # Per-cell timer counts down from `_post_mitotic_gap_steps`.
+        self._fucci_post_mitotic_gap_steps = max(
+            1.0, 0.20 * float(self._fucci_durations[0])
+        )
+        self._fucci_post_mitotic_timer = np.zeros(self.n_cells, dtype=float)
 
         # Per-cell intercellular expression heterogeneity — real FUCCI cells
         # vary 2-3x in expression level due to integration site / lentiviral
@@ -166,19 +182,28 @@ class FucciSim(DynamicVoronoiSim):
     def _render_fucci_nuclear_full(self, intensity_arr,
                                     rng_offset: int = 0,
                                     brightness_scale: float = 235.0,
-                                    apply_expr_noise: bool = True) -> np.ndarray:
+                                    apply_expr_noise: bool = True,
+                                    mitotic_redistribute: bool = False) -> np.ndarray:
         """Generic FUCCI nuclear render — used by both Cdt1 and Geminin.
 
-        Both channels are NLS-fusion proteins (nuclear-only). Render style:
-        elliptical nuclei (not perfect circles), per-cell deterministic
-        chromatin texture, nucleolar exclusion spots, faint shot-noise
-        floor. Texture seed differs per channel via `rng_offset` so the
-        two channels don't have identical speckle (they correspond to
-        different fluorophores, so noise is independent).
+        Both channels are NLS-fusion proteins (nuclear-only) during
+        interphase. Render style: elliptical nuclei (not perfect circles),
+        per-cell deterministic chromatin texture, nucleolar exclusion spots,
+        faint shot-noise floor. Texture seed differs per channel via
+        `rng_offset` so the two channels don't have identical speckle.
 
         Set apply_expr_noise=False if `intensity_arr` already incorporates
         per-cell heterogeneity (e.g. `nucleus_intensity`, which is
         multiplied by expr_noise inside _apply_fucci_intensities).
+
+        `mitotic_redistribute=True` (Geminin only) switches the rendering
+        for cells in M-phase to a DIFFUSE cell-wide signal — the canonical
+        post-NEBD appearance: real Geminin escapes the dissolved nuclear
+        envelope and floods the cytoplasm before APC^Cdh1 clears it
+        (Sakaue-Sawano et al. 2008 Cell, Fig. 1; Frontiers Cardiovasc Med
+        2022 cardiomyocyte FUCCI). This is the most diagnostic visual
+        difference between G2 and M in 2-color FUCCI imaging — without
+        it, G2 and M nuclei are indistinguishable.
         """
         from scipy.ndimage import gaussian_filter
         s = self.internal_scale
@@ -187,6 +212,8 @@ class FucciSim(DynamicVoronoiSim):
         n_cells = len(self.alive)
         nuc_radii = getattr(self, 'nucleus_radii', None)
         expr_noise = getattr(self, '_fucci_expr_noise', None)
+        phases = getattr(self, '_fucci_phase', None)
+        nuc_fraction = float(getattr(self, 'nucleus_fraction', 0.30) or 0.30)
 
         for i in range(n_cells):
             if not self.alive[i]:
@@ -203,6 +230,49 @@ class FucciSim(DynamicVoronoiSim):
 
             if not (0 <= cx_i < self._iw and 0 <= cy_i < self._ih and nr_i > 0):
                 continue
+
+            # M-phase NEBD redistribution (Geminin channel only). Geminin
+            # escapes the nucleus when the envelope dissolves; total signal
+            # spreads over the whole cell footprint, so per-pixel peak drops
+            # ~3× while the affected area grows ~5-10×. Render a soft
+            # diffuse disk (no chromocenters, no nucleolar holes) at the
+            # cell footprint scale and continue to the next cell.
+            in_mitosis = (mitotic_redistribute and phases is not None
+                          and i < len(phases) and int(phases[i]) == 3)
+            if in_mitosis:
+                # Diffuse cytoplasmic Geminin pool. Real M-phase cells
+                # round up; the dispersed signal occupies ~2× the nucleus
+                # footprint, not the full Voronoi cell — at 20× confluent
+                # density the Voronoi-sized halo merges every cell into a
+                # featureless green field. Keep the diffuse disk to ~1.7×
+                # nucleus radius so neighbouring nuclei stay distinguishable.
+                cr_i = max(nr_i + 2, int(round(nr_i * 1.7)))
+                # Diffuse signal: peak ~0.55× the original nucleus brightness
+                # (same protein pool spread over ~2.9× area). The result is
+                # a soft round-up glow — visibly different from the oblate
+                # nuclear ellipse of G2 (which is tight + textured).
+                diffuse_b = brightness * 0.55
+                shape_rng = np.random.default_rng(int(self.seed) + i * 17 + 991)
+                ax_a_m = max(nr_i + 2, int(round(cr_i * shape_rng.uniform(0.92, 1.06))))
+                ax_b_m = max(nr_i + 2, int(round(cr_i * shape_rng.uniform(0.80, 0.92))))
+                angle_m = float(shape_rng.uniform(0, 180))
+                cv2.ellipse(buf, (cx_i, cy_i), (ax_a_m, ax_b_m),
+                            angle_m, 0, 360, float(diffuse_b), -1)
+                # Bright residual at the metaphase plate / spindle midline —
+                # condensed chromosomes still bind a residue of Geminin in
+                # real cells (visible as a compact bar against the diffuse
+                # cytoplasmic glow). One short bar per cell, oriented at
+                # the metaphase plate angle.
+                if diffuse_b > 8:
+                    plate_rng = np.random.default_rng(
+                        int(self.seed) + i * 23 + 4242 + rng_offset)
+                    bar_len = max(2, int(s * plate_rng.uniform(0.8, 1.4)))
+                    bar_ang = float(plate_rng.uniform(0, 180))
+                    bar_b = min(255.0, brightness * plate_rng.uniform(0.85, 1.0))
+                    cv2.ellipse(buf, (cx_i, cy_i),
+                                (bar_len, max(1, bar_len // 3)),
+                                bar_ang, 0, 360, float(bar_b), -1)
+                continue  # skip the interphase nucleus draw + texture
 
             # Elliptical nucleus — same shape RNG for both channels (same
             # nucleus across fluorophores) so Cdt1 and Geminin overlap
@@ -298,10 +368,15 @@ class FucciSim(DynamicVoronoiSim):
         return cv2.merge([img_g, img_g, img_g])
 
     def _render_fucci_geminin_full(self) -> np.ndarray:
-        """Render mVenus-Geminin channel (nuclear, S/G2/M-bright)."""
+        """Render mVenus-Geminin channel.
+
+        Nuclear in S/G2 (NLS-fusion); diffuses into the cytoplasm during
+        M-phase after nuclear-envelope breakdown (mitotic_redistribute=True).
+        """
         return self._render_fucci_nuclear_full(
             getattr(self, '_geminin_intensity', None),
             rng_offset=0, brightness_scale=235.0,
+            mitotic_redistribute=True,
         )
 
     # ──────────────────────────────────────────────────────────
@@ -423,6 +498,18 @@ class FucciSim(DynamicVoronoiSim):
             # Apply per-cell expression heterogeneity (Cdt1 channel)
             if expr_noise is not None and i < len(expr_noise):
                 nuc_val = nuc_val * float(expr_noise[i])
+
+            # Post-mitotic dark gap — cells fresh out of cytokinesis are
+            # transiently dark in BOTH channels. Smooth fade-in over the
+            # gap window so the ramp doesn't pop discontinuously.
+            gap_remaining = float(getattr(self, '_fucci_post_mitotic_timer',
+                                           np.zeros(self.n_cells))[i]) \
+                if hasattr(self, '_fucci_post_mitotic_timer') \
+                and i < len(self._fucci_post_mitotic_timer) else 0.0
+            gap_full = float(getattr(self, '_fucci_post_mitotic_gap_steps', 1.0))
+            if gap_remaining > 0:
+                gap_scale = max(0.0, 1.0 - gap_remaining / max(1e-3, gap_full))
+                nuc_val *= gap_scale
             self.nucleus_intensity[i] = float(np.clip(nuc_val, 0.0, 1.0))
 
             mem_curr = self._fucci_mem_intensity[phase]
@@ -433,7 +520,12 @@ class FucciSim(DynamicVoronoiSim):
             if hasattr(self, '_geminin_intensity') and i < len(self._geminin_intensity):
                 gem_vals = getattr(self, '_fucci_geminin_intensity_values',
                                    {0: 0.04, 1: 0.30, 2: 0.90, 3: 1.00})
-                self._geminin_intensity[i] = gem_vals.get(phase, 0.04)
+                gem_v = gem_vals.get(phase, 0.04)
+                # Geminin also dark during the post-mitotic gap (real Geminin
+                # is degraded by APC^Cdh1 at anaphase before Cdt1 reappears).
+                if gap_remaining > 0:
+                    gem_v *= max(0.0, 1.0 - gap_remaining / max(1e-3, gap_full))
+                self._geminin_intensity[i] = gem_v
 
     def _advance_fucci(self, dt: float):
         """Advance cell cycle phases by dt time units."""
@@ -451,6 +543,14 @@ class FucciSim(DynamicVoronoiSim):
             drug_active = False
 
         divisions = []  # (parent_idx,) for cells that complete M phase
+
+        # Decrement post-mitotic dark-gap timer for every alive cell (clamped
+        # at 0). Cells that just divided will have this set to gap_steps in
+        # the division block below.
+        if hasattr(self, '_fucci_post_mitotic_timer'):
+            self._fucci_post_mitotic_timer = np.maximum(
+                0.0, self._fucci_post_mitotic_timer - dt
+            )
 
         for i in range(self.n_cells):
             if not self.alive[i]:
@@ -480,6 +580,7 @@ class FucciSim(DynamicVoronoiSim):
                     self._fucci_phase[i] = phase + 1
 
         # Handle divisions from M-phase completion
+        gap_steps = float(getattr(self, '_fucci_post_mitotic_gap_steps', 1.0))
         for parent in divisions:
             angle = self.rng.uniform(0, 2 * np.pi)
             offset = 5.0
@@ -488,6 +589,11 @@ class FucciSim(DynamicVoronoiSim):
             ]) * offset
             new_center[0] = np.clip(new_center[0], 10, self.width - 10)
             new_center[1] = np.clip(new_center[1], 10, self.height - 10)
+
+            # Parent enters post-mitotic dark gap too (it's now a daughter).
+            if hasattr(self, '_fucci_post_mitotic_timer') \
+                    and parent < len(self._fucci_post_mitotic_timer):
+                self._fucci_post_mitotic_timer[parent] = gap_steps
 
             # Try to recycle a ghost cell slot
             ghost_indices = np.where(~self.alive & ~self._renderable)[0]
@@ -502,11 +608,14 @@ class FucciSim(DynamicVoronoiSim):
                 # Daughter starts in G1
                 self._fucci_phase[gi] = 0
                 self._fucci_timer[gi] = 0
+                if hasattr(self, '_fucci_post_mitotic_timer') \
+                        and gi < len(self._fucci_post_mitotic_timer):
+                    self._fucci_post_mitotic_timer[gi] = gap_steps
             else:
+                # Array extension handled by _fucci_on_divide hook
+                # (registered in enable_fucci_reporter), which fires from
+                # inside _divide_append_one.
                 self._divide_append_one(parent, new_center)
-                # Extend FUCCI arrays for new cell
-                self._fucci_phase = np.concatenate([self._fucci_phase, [0]])
-                self._fucci_timer = np.concatenate([self._fucci_timer, [0]])
 
         # Update intensities after phase changes
         self._apply_fucci_intensities()
@@ -589,8 +698,10 @@ class FucciSim(DynamicVoronoiSim):
     def _fucci_on_divide(self, parent_idx: int):
         """Propagate FUCCI state to newly appended daughter cell.
 
-        Daughter inherits parent's expression-level noise (lineage coherence)
-        and starts in G1 with corresponding geminin intensity.
+        Daughter inherits parent's expression-level noise (lineage coherence),
+        starts in G1, and enters the post-mitotic dark gap so both probes
+        are transiently absent (the canonical "dark daughter pair" interval
+        between cytokinesis and Cdt1 reaccumulation — Sakaue-Sawano 2008).
         """
         if hasattr(self, '_geminin_intensity'):
             gem_vals = getattr(self, '_fucci_geminin_intensity_values',
@@ -606,3 +717,27 @@ class FucciSim(DynamicVoronoiSim):
                                          0.4, 2.5))
             self._fucci_expr_noise = np.concatenate([
                 self._fucci_expr_noise, [child_noise]])
+        # Extend the post-mitotic dark-gap timer for the daughter and reset
+        # the parent's so both freshly-divided cells are transiently dark.
+        # This handles the case where _divide_append_one is invoked from a
+        # path other than the FucciSim M-phase block (e.g. voronoi's own
+        # division loop in tissue_dynamics) — the hook fires once per
+        # newly-added cell.
+        if hasattr(self, '_fucci_post_mitotic_timer'):
+            gap_steps = float(getattr(self, '_fucci_post_mitotic_gap_steps', 1.0))
+            if parent_idx < len(self._fucci_post_mitotic_timer):
+                self._fucci_post_mitotic_timer[parent_idx] = gap_steps
+            self._fucci_post_mitotic_timer = np.concatenate([
+                self._fucci_post_mitotic_timer, [gap_steps]])
+        # Phase / timer arrays must also extend to cover the new cell when
+        # division happens through the voronoi path (FucciSim's internal
+        # divisions handle their own extension, but the voronoi-path
+        # divisions in tissue_dynamics call _divide_append_one without
+        # touching the FUCCI arrays).
+        if hasattr(self, '_fucci_phase') \
+                and len(self._fucci_phase) < self.n_cells:
+            n_missing = self.n_cells - len(self._fucci_phase)
+            self._fucci_phase = np.concatenate([
+                self._fucci_phase, np.zeros(n_missing, dtype=int)])
+            self._fucci_timer = np.concatenate([
+                self._fucci_timer, np.zeros(n_missing, dtype=float)])
