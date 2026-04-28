@@ -218,7 +218,7 @@ class FibroblastSim(SimBase):
                     end_frac = self.rng.uniform(0.3, 0.45)
                 angle_dev = self.rng.uniform(-0.15, 0.15)
                 fiber_width = self.rng.uniform(1.0, 2.0)
-                brightness = self.rng.uniform(140, 190)
+                brightness = self.rng.uniform(170, 215)  # was 140-190 — too dim against cyto
                 fibers.append({
                     "type": "dorsal",
                     "lat_offset": lat_offset,
@@ -702,7 +702,7 @@ class FibroblastSim(SimBase):
             #    cell body, gives a smooth silhouette at low mag.
             halo_axes = (self._s(cell["length"] / 2 + 4),
                          self._s(cell["width"] / 2 + 3))
-            halo_b = int(15 * max(0.2, 1 - de * 0.5))
+            halo_b = int(8 * max(0.2, 1 - de * 0.5))  # was 15 — too bright halo washed silhouette
             halo_mask = np.zeros((self._ih, self._iw), dtype=np.uint8)
             cv2.ellipse(halo_mask, center, halo_axes, angle_deg, 0, 360,
                         255, -1)
@@ -714,14 +714,43 @@ class FibroblastSim(SimBase):
                     img[:, :, ch].astype(np.float32) + halo_add, 0, 255
                 ).astype(np.uint8)
 
-            # 2. Diffuse cytoplasmic fill — visible cell body
-            cyto_b = int(55 * max(0.2, 1 - de * 0.5))  # was 30
+            # 2. Diffuse cytoplasmic fill — visible cell body but dim.
+            # Real phalloidin: cytoplasmic F-actin pool reads ~10-15% of
+            # stress-fiber peak (Burnette 2011 JCB, Lehtimäki 2017 PNAS).
+            # Previous cyto_b=55 + cortex_b=85 created a near-uniform bright
+            # cell silhouette where fibers (peak ~200) only stood +160 above
+            # an 80-ish floor → fiber/cyto contrast = 1.58, far below the
+            # real 5-10× ratio. Drop fill to 25 and rim to 50; fibers now
+            # pop sharply on a dim cell body.
+            cyto_b = int(25 * max(0.2, 1 - de * 0.5))
             cv2.ellipse(img, center, axes, angle_deg, 0, 360,
                         (cyto_b, cyto_b, cyto_b), -1)
 
-            # 3. Cortical actin rim — slightly brighter ring just inside
-            #    the membrane (subcortical actin meshwork)
-            cortex_b = int(85 * max(0.2, 1 - de * 0.55))
+            # 2b. Subtle cytoplasmic actin texture — granular meshwork at
+            # high mag, otherwise a flat fill reads as fake. Sparse small
+            # specks (cortical actin patches) at slightly higher brightness
+            # than the diffuse fill.
+            ca = math.cos(cell["angle"])
+            sa = math.sin(cell["angle"])
+            n_specks = self._noise_rng.integers(60, 110)
+            for _ in range(n_specks):
+                t = self._noise_rng.uniform(-0.45, 0.45) * cell["length"]
+                lat = self._noise_rng.uniform(-0.4, 0.4) * cell["width"]
+                sx = self._sf(cell["cx"] + t * ca - lat * sa)
+                sy = self._sf(cell["cy"] + t * sa + lat * ca)
+                ix2, iy2 = int(sx), int(sy)
+                if 0 <= ix2 < self._iw and 0 <= iy2 < self._ih:
+                    sr = max(1, self._s(self._noise_rng.uniform(0.3, 0.9)))
+                    sb = int(self._noise_rng.uniform(40, 70) *
+                             max(0.2, 1 - de * 0.6))
+                    cv2.circle(img, (ix2, iy2), sr, (sb, sb, sb), -1,
+                               lineType=cv2.LINE_AA)
+
+            # 3. Cortical actin rim — modest brighter ring just inside the
+            # membrane. Was 85 (way too bright — competed with fibers);
+            # 50 is bright enough to delineate the cell edge in 10x/20x
+            # views without erasing the dark inter-fiber gaps at high mag.
+            cortex_b = int(50 * max(0.2, 1 - de * 0.55))
             rim_thick = max(1, self._s(0.8))
             cv2.ellipse(img, center, axes, angle_deg, 0, 360,
                         (cortex_b, cortex_b, cortex_b), rim_thick,
