@@ -966,6 +966,11 @@ class VolvoxSim(SimBase):
 
         # --- Individual somatic cells ---
         vp_pos = self._world_to_internal(somatic_world)
+        # Eyespot offset world-px (tangent to local sphere). ~1µm in real
+        # V. carteri = ~0.5× somatic cell radius offset from the cell's
+        # geometric centre (Kreimer 2009 Photochem Photobiol Sci on
+        # Chlamydomonas eyespot; Hoops 2006 Curr Top Dev Biol on Volvox).
+        eyespot_world_off = self.somatic_radius_px * 0.5
         for i in range(self.n_somatic):
             x, y = int(vp_pos[i, 0]), int(vp_pos[i, 1])
             if x < -20 * s or x > iw + 20 * s or y < -20 * s or y > ih + 20 * s:
@@ -984,6 +989,39 @@ class VolvoxSim(SimBase):
                 cv2.circle(img, (x, y), r + max(1, s),
                            (halo_gray, halo_gray + 3, halo_gray),
                            max(1, s), cv2.LINE_AA)
+
+            # Eyespot pigment — orange/red carotenoid speck on the anterior
+            # side of the somatic cell. Closes a long-standing dead-code
+            # path: `_has_eyespot` and `_eyespot_dir_world` were generated
+            # and rotated per step but never rendered. Visible only on
+            # cells whose eyespot tangent has a +Z component (eyespot
+            # facing the camera; otherwise hidden behind the cell). The
+            # carotenoid layer reads in BF as a small dark/coloured speck
+            # offset from the cell body centre. Sub-cellular feature so
+            # gated to ≥40× and resolvable cell radius.
+            if (self._has_eyespot[i] and opacity > 0.55
+                    and self._eyespot_dir_world[i, 2] >= -0.25
+                    and r >= 2 and mag >= 2.0):
+                edx = self._eyespot_dir_world[i, 0] * eyespot_world_off
+                edy = self._eyespot_dir_world[i, 1] * eyespot_world_off
+                ex = x + int(edx * mag * s)
+                ey = y + int(edy * mag * s)
+                # Eyespot radius ≈ 0.3-0.4× somatic cell radius
+                er = max(1, int(self.somatic_radius_px * mag * s * 0.35))
+                # Carotenoid pigment in BGR (cv2 order): low B/G with
+                # moderate R, and dark overall — real phase-contrast
+                # Volvox eyespots are distinctly darker than the
+                # surrounding cell body because the carotenoid layer
+                # is optically dense (Kreimer 2009 fig 3). Underlying
+                # _finalize_output runs BGR→GRAY so the eyespot reads
+                # as a darker speck on the anterior side of the cell;
+                # variants that keep RGB output see the orange-red
+                # tint preserved in the buffer.
+                eye_dark = max(40, int(gray * 0.55))
+                if 0 <= ex < iw and 0 <= ey < ih:
+                    cv2.circle(img, (ex, ey), er,
+                               (eye_dark - 10, eye_dark, eye_dark + 60),
+                               -1, cv2.LINE_AA)
 
         # --- Gonidia (large reproductive cells) ---
         vp_gon = self._world_to_internal(gonidia_world)
