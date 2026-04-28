@@ -118,8 +118,14 @@ class DictyosteliumSim(SimBase):
         # ── Pacemakers ──
         self._n_pacemakers = n_pacemakers
         self._pacemaker_indices = self._select_pacemakers(n_pacemakers)
-        self._pacemaker_timer = self.rng.uniform(0, pulse_period, n_pacemakers)
-        self._pulse_period = pulse_period
+        # pulse_period accepts a scalar (uniform) or a length-n_pacemakers
+        # sequence (per-pm periods). Per-pm support enables multi-source
+        # pick-slowest tasks (transfer of cardio→calcium recipe).
+        self._pulse_periods = self._resolve_pulse_periods(pulse_period, n_pacemakers)
+        self._pacemaker_timer = self.rng.uniform(0, self._pulse_periods, n_pacemakers).astype(np.float64)
+        # Scalar back-compat: kept for the dark-field ring age-decay tau
+        # where a single representative period is enough.
+        self._pulse_period = float(self._pulse_periods.mean())
 
         # ── Wave ring history (for dark-field OD visualization) ──
         # Each entry: (pacemaker_x, pacemaker_y, pulse_time)
@@ -170,6 +176,33 @@ class DictyosteliumSim(SimBase):
             selected.append(int(np.argmax(min_dists)))
 
         return np.array(selected, dtype=np.int32)
+
+    @staticmethod
+    def _resolve_pulse_periods(value, n: int) -> np.ndarray:
+        """Coerce pulse_period (scalar or sequence) to a length-n float array."""
+        arr = np.atleast_1d(np.asarray(value, dtype=np.float64))
+        if arr.size == 1:
+            arr = np.full(n, float(arr.item()))
+        elif arr.size != n:
+            raise ValueError(
+                f"pulse_period sequence has length {arr.size}, expected {n} "
+                f"(one per pacemaker)"
+            )
+        if (arr <= 0).any():
+            raise ValueError("pulse_period entries must be > 0")
+        return arr
+
+    def set_pacemaker_periods(self, periods) -> None:
+        """Override per-pacemaker pulse periods at runtime.
+
+        Enables asymmetric pacemaker rates for multi-source pick-slowest
+        transfer tests. Resets each pacemaker's timer to a uniform random
+        offset within its new period so the first fire isn't synchronised.
+        """
+        self._pulse_periods = self._resolve_pulse_periods(periods, self._n_pacemakers)
+        self._pacemaker_timer = self.rng.uniform(0, self._pulse_periods,
+                                                 self._n_pacemakers).astype(np.float64)
+        self._pulse_period = float(self._pulse_periods.mean())
 
     # ── Temperature ──
 
@@ -265,7 +298,7 @@ class DictyosteliumSim(SimBase):
         for i, cell_idx in enumerate(self._pacemaker_indices):
             self._pacemaker_timer[i] -= dt
             if self._pacemaker_timer[i] <= 0:
-                self._pacemaker_timer[i] = self._pulse_period
+                self._pacemaker_timer[i] = self._pulse_periods[i]
                 # Excite this cell (trigger relay cascade)
                 if self._cell_refractory[cell_idx] <= 0:
                     self._cell_excited[cell_idx] = True
@@ -1365,7 +1398,7 @@ class DictyosteliumSim(SimBase):
         self._has_source[:] = False
         # Pacemakers
         self._pacemaker_indices = self._select_pacemakers(self._n_pacemakers)
-        self._pacemaker_timer = self.rng.uniform(0, self._pulse_period, self._n_pacemakers)
+        self._pacemaker_timer = self.rng.uniform(0, self._pulse_periods, self._n_pacemakers).astype(np.float64)
         self._pulse_history.clear()
         self._wave_accum = 0.0
         # cAMP field
