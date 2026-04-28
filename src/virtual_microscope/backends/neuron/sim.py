@@ -116,6 +116,10 @@ class NeuronSim(SimBase):
         })
 
         self._rng = np.random.default_rng(seed)
+        # v4 realism: _generate_neurons now builds curved polylines after
+        # the skeleton is generated and BEFORE spines/puncta, so the
+        # protrusion structures get placed on the actual rendered curve
+        # rather than the straight skeleton. See _build_curved_paths.
         self._generate_neurons(neuron_types)
 
         # Pre-render all channels at internal resolution
@@ -230,6 +234,12 @@ class NeuronSim(SimBase):
 
             neuron = self._build_neuron(sx, sy, ntype, rng)
             self.neurons.append(neuron)
+
+        # v4: build curved polylines BEFORE spines/puncta so those structures
+        # get placed along the actual rendered curve, not the straight skeleton.
+        # Otherwise spines visually float off-axis and puncta drift off the
+        # curving dendrite.
+        self._build_curved_paths()
 
         # Generate dendritic spines (tiny protrusions along dendrites)
         self._generate_spines(rng)
@@ -463,27 +473,28 @@ class NeuronSim(SimBase):
         """
         self.spines = []  # list of (x, y, head_r, type) in world coords
 
-        for neuron in self.neurons:
-            for (x0, y0, x1, y1, w, is_dend) in neuron["segments"]:
+        # v4: walk the curved polyline so spines sit perpendicular to the
+        # local tangent of the visible dendrite curve, not the straight
+        # skeleton.
+        for ni, neuron in enumerate(self.neurons):
+            for si, (x0, y0, x1, y1, w, is_dend) in enumerate(neuron["segments"]):
                 if not is_dend:
                     continue
                 seg_len = np.hypot(x1 - x0, y1 - y0)
                 if seg_len < 3:
                     continue
                 # Spine density: ~0.5-1.0 per world px of dendrite
-                # (at our scale, world px ≈ µm at 10x)
                 n_spines = rng.poisson(max(1, seg_len * 0.6))
-                dx, dy = x1 - x0, y1 - y0
-                norm = np.hypot(dx, dy) + 1e-6
-                # Perpendicular direction
-                px, py = -dy / norm, dx / norm
                 for _ in range(n_spines):
                     t = rng.uniform(0.05, 0.95)
-                    sx = x0 + t * dx + rng.choice([-1, 1]) * px * rng.uniform(1.0, 2.5)
-                    sy = y0 + t * dy + rng.choice([-1, 1]) * py * rng.uniform(1.0, 2.5)
+                    sx, sy, tx, ty = self._sample_curved_segment(ni, si, t)
+                    # Perpendicular to local tangent
+                    perp_x, perp_y = -ty, tx
+                    off = rng.choice([-1, 1]) * rng.uniform(1.0, 2.5)
+                    sx = sx + perp_x * off
+                    sy = sy + perp_y * off
                     # Spine head radius (0.3-0.8 world px)
                     head_r = rng.uniform(0.3, 0.8)
-                    # Morphology type
                     stype = rng.choice(["mushroom", "thin", "stubby"],
                                        p=[0.3, 0.5, 0.2])
                     self.spines.append((sx, sy, head_r, stype))
@@ -529,25 +540,26 @@ class NeuronSim(SimBase):
         # Real synaptic puncta sit at axon-dendrite contacts which scatter
         # off-shaft when an axon crosses obliquely. Pure-line "beads on
         # string" rendering was the dominant cheap-fakes signal at 100x.
-        for neuron in self.neurons:
-            for (x0, y0, x1, y1, w, is_dendrite) in neuron["segments"]:
+        # v4: walk the curved polyline so puncta sit perpendicular to the
+        # local tangent of the visible dendrite curve, not the straight
+        # skeleton. The anisotropic jitter convention is preserved.
+        for ni, neuron in enumerate(self.neurons):
+            for si, (x0, y0, x1, y1, w, is_dendrite) in enumerate(neuron["segments"]):
                 if not is_dendrite:
                     continue
                 seg_len = np.hypot(x1 - x0, y1 - y0)
                 if seg_len < 1e-6:
                     continue
-                # Unit perpendicular for transverse jitter
-                dxn, dyn = (x1 - x0) / seg_len, (y1 - y0) / seg_len
-                px_perp, py_perp = -dyn, dxn
                 n_puncta = rng.poisson(seg_len / 4.0)
                 for _ in range(n_puncta):
                     t = rng.uniform(0, 1)
-                    # Anisotropic jitter: more perpendicular (axon crosses)
-                    # than along-shaft (uniform-density along dendrite)
-                    perp_off = rng.normal(0, 2.5)  # was 1.0 isotropic
+                    cx, cy, tx, ty = self._sample_curved_segment(ni, si, t)
+                    # Anisotropic jitter: perpendicular >> along-tangent
+                    perp_x, perp_y = -ty, tx
+                    perp_off = rng.normal(0, 2.5)
                     along_off = rng.normal(0, 0.8)
-                    px = x0 + t * (x1 - x0) + perp_off * px_perp + along_off * dxn
-                    py = y0 + t * (y1 - y0) + perp_off * py_perp + along_off * dyn
+                    px = cx + perp_off * perp_x + along_off * tx
+                    py = cy + perp_off * perp_y + along_off * ty
                     # Wide brightness distribution (vesicle pool variability).
                     # Floor raised 40→70 — below this, puncta sink into shot
                     # noise + haze floor and are physically undetectable.
@@ -582,6 +594,152 @@ class NeuronSim(SimBase):
                 dim_boost = max(0.0, (130 - brightness) / 130.0) * 0.3
                 size_factor = base_size + dim_boost
                 self.puncta.append((px, py, brightness, size_factor))
+
+    # ── Curved-path generation (v4 realism) ──
+
+    def _build_curved_paths(self):
+        """Build a smoothly-curving polyline for each neurite segment.
+
+        Each ``segments`` entry is (x0, y0, x1, y1, width, is_dend) and was
+        rendered prior to v4 as a single straight ``cv2.line`` between
+        endpoints. At 40x/100x mag (4-8 internal-px per world-px) a 22 px
+        median segment becomes an 88-176-camera-px straight run with sharp
+        ~10° kinks at every connection — visibly machine-drawn.
+
+        Real cortical dendrites/axons curve smoothly along their length
+        (microtubule cytoskeleton + membrane tension produce continuous
+        bends with curvature radius ~30-100 µm; Bray 1979, Vannini 2018).
+        We model this by sub-dividing each segment into N≈8 sub-points
+        and perturbing each sub-point perpendicular to the segment axis
+        with a 1D random walk of σ ~0.6 world px. This gives:
+
+          - smooth visible curvature at all magnifications
+          - each segment's endpoints unchanged → length GT preserved
+          - kink at branch_points → reduced (because both sides curve)
+
+        ``self._curved_paths`` is a list parallel to the flattened
+        segments-across-all-neurons; each entry is an (M, 2) float array
+        of world-px polyline points. Renderers iterate self.neurons →
+        segments and look up by ``self._segment_idx[(neuron_idx, seg_idx)]``.
+
+        Width perturbation: also generate a per-sub-point width array
+        modulating the segment width with low-frequency noise (varicosity
+        beading). Range ±15% over ~3 sub-points — gives the natural
+        beaded appearance of fine processes.
+        """
+        rng = np.random.default_rng(self._seed + 4242)
+        self._curved_paths = []     # list of (pts, widths, is_dend) per segment
+        self._segment_idx = {}      # (neuron_idx, seg_idx_in_neuron) → flat idx
+
+        flat_idx = 0
+        for ni, neuron in enumerate(self.neurons):
+            for si, (x0, y0, x1, y1, w, is_dend) in enumerate(neuron["segments"]):
+                seg_len = float(np.hypot(x1 - x0, y1 - y0))
+                if seg_len < 1e-3:
+                    pts = np.array([[x0, y0], [x1, y1]], dtype=np.float32)
+                    widths = np.array([w, w], dtype=np.float32)
+                else:
+                    # Sub-divide every ~3 world px so the curvature samples
+                    # densely; clamped to 4-12 sub-segments per segment.
+                    n_sub = int(np.clip(seg_len / 3.0, 4, 12))
+                    ts = np.linspace(0.0, 1.0, n_sub + 1)
+                    base_x = x0 + ts * (x1 - x0)
+                    base_y = y0 + ts * (y1 - y0)
+                    # Perpendicular unit vector
+                    px = -(y1 - y0) / seg_len
+                    py = (x1 - x0) / seg_len
+                    # 1D random walk perpendicular: cumulative gaussian
+                    # steps, then anchor the endpoints to zero offset by
+                    # subtracting a linear ramp (Brownian-bridge construction).
+                    # Larger sigma for dendrites than axons — dendrites are
+                    # mechanically thicker and bend on a longer length scale,
+                    # but in dissociated culture both processes show clear
+                    # micro-curvature.
+                    sigma_step = 0.45 if is_dend else 0.30
+                    walk = rng.normal(0.0, sigma_step, size=n_sub + 1)
+                    walk[0] = 0.0
+                    walk = np.cumsum(walk)
+                    # Brownian bridge: subtract linear ramp so endpoints land
+                    # exactly on the original (x0,y0)→(x1,y1) anchors. This
+                    # preserves segment length GT and branch_point continuity.
+                    walk -= walk[-1] * ts
+                    pts = np.stack([base_x + px * walk, base_y + py * walk],
+                                   axis=-1).astype(np.float32)
+                    # Per-sub-point width modulation: low-frequency noise
+                    # produces visible varicosities/beading along the shaft.
+                    # Convolve white noise with a small kernel for smoothness.
+                    raw = rng.normal(0.0, 1.0, size=n_sub + 1)
+                    # 3-tap moving average smooths the width profile
+                    kernel = np.array([0.25, 0.5, 0.25])
+                    pad = np.concatenate([[raw[0]], raw, [raw[-1]]])
+                    smooth = np.convolve(pad, kernel, mode="valid")
+                    widths = (w * (1.0 + 0.15 * smooth)).astype(np.float32)
+                    widths = np.maximum(widths, 0.6)  # distal floor
+                self._curved_paths.append((pts, widths, is_dend))
+                self._segment_idx[(ni, si)] = flat_idx
+                flat_idx += 1
+
+    def _curved_pts_internal(self, neuron_idx, seg_idx_in_neuron):
+        """Return curved polyline points scaled to internal pixel grid."""
+        flat_idx = self._segment_idx[(neuron_idx, seg_idx_in_neuron)]
+        pts, widths, is_dend = self._curved_paths[flat_idx]
+        s = self.internal_scale
+        scaled = (pts * s).astype(np.int32).reshape(-1, 1, 2)
+        return scaled, widths, is_dend
+
+    def _sample_curved_segment(self, neuron_idx, seg_idx_in_neuron, t):
+        """Sample (x, y, tangent_x, tangent_y) at fractional position t∈[0,1]
+        along the curved polyline, in world-px coordinates.
+
+        Used by _generate_spines and _generate_puncta so protrusions/puncta
+        sit on the actual rendered curve rather than the straight skeleton.
+        Returns the local tangent unit vector for perpendicular jitter.
+        """
+        flat_idx = self._segment_idx[(neuron_idx, seg_idx_in_neuron)]
+        pts, _, _ = self._curved_paths[flat_idx]
+        if len(pts) < 2:
+            return float(pts[0, 0]), float(pts[0, 1]), 1.0, 0.0
+        # Find which sub-segment t lands in (uniform parametrisation by index)
+        n_sub = len(pts) - 1
+        u = np.clip(t, 0.0, 1.0) * n_sub
+        i = int(np.floor(u))
+        if i >= n_sub:
+            i = n_sub - 1
+        frac = u - i
+        p0 = pts[i]
+        p1 = pts[i + 1]
+        x = float(p0[0] + frac * (p1[0] - p0[0]))
+        y = float(p0[1] + frac * (p1[1] - p0[1]))
+        dx = float(p1[0] - p0[0])
+        dy = float(p1[1] - p0[1])
+        norm = np.hypot(dx, dy) + 1e-9
+        return x, y, dx / norm, dy / norm
+
+    def _draw_curved_neurite(self, img, neuron_idx, seg_idx_in_neuron,
+                              base_thickness, color, taper_thickness=False):
+        """Draw a curved neurite segment as a smoothly varying polyline.
+
+        Uses ``cv2.polylines`` for a single uniform-thickness draw, OR
+        if ``taper_thickness=True`` draws each sub-segment with its own
+        thickness from the per-sub-point width profile (creates visible
+        varicosities/beading).
+        """
+        flat_idx = self._segment_idx[(neuron_idx, seg_idx_in_neuron)]
+        pts, widths, _ = self._curved_paths[flat_idx]
+        s = self.internal_scale
+        scaled = (pts * s).astype(np.int32)
+        if not taper_thickness or len(scaled) < 3:
+            cv2.polylines(img, [scaled.reshape(-1, 1, 2)], False,
+                          float(color), int(max(1, base_thickness)),
+                          cv2.LINE_AA)
+            return
+        # Per-sub-segment varying thickness — draw as overlapping line segments.
+        # Each sub-segment uses the average of its endpoint widths.
+        for i in range(len(scaled) - 1):
+            avg_w = 0.5 * (widths[i] + widths[i + 1])
+            t = max(1, int(round(avg_w * s * (base_thickness / max(widths[0] * s, 1.0)))))
+            cv2.line(img, tuple(scaled[i]), tuple(scaled[i + 1]),
+                     float(color), t, cv2.LINE_AA)
 
     # ── Rendering ──
 
@@ -690,7 +848,7 @@ class NeuronSim(SimBase):
             soma_wy = neuron["soma_y"]
             decay_length = 60.0  # world px — calcium fades over ~60px
 
-            for (x0s, y0s, x1s, y1s, w, is_dend) in neuron["segments"]:
+            for si, (x0s, y0s, x1s, y1s, w, is_dend) in enumerate(neuron["segments"]):
                 if not is_dend:
                     continue
                 # Distance of segment midpoint from soma
@@ -702,10 +860,10 @@ class NeuronSim(SimBase):
                     continue
                 seg_bright = added * atten * 0.7  # 70% of soma intensity
                 thickness = max(2, int(w * 1.3 * s))
-                ix0, iy0 = self._s(x0s), self._s(y0s)
-                ix1, iy1 = self._s(x1s), self._s(y1s)
-                cv2.line(img, (ix0, iy0), (ix1, iy1),
-                         float(seg_bright), thickness, cv2.LINE_AA)
+                # v4: GCaMP propagation also follows the curved polyline.
+                scaled, _, _ = self._curved_pts_internal(i, si)
+                cv2.polylines(img, [scaled], False,
+                              float(seg_bright), thickness, cv2.LINE_AA)
 
         return np.clip(img, 0, 255).astype(np.uint8)
 
@@ -747,21 +905,20 @@ class NeuronSim(SimBase):
             cv2.circle(img, (int(dx), int(dy)), dr, 130.0, -1)
 
         # ── Neurite processes with phase contrast halos ──
-        for neuron in self.neurons:
-            for (x0, y0, x1, y1, w, is_dend) in neuron["segments"]:
-                ix0, iy0 = self._s(x0), self._s(y0)
-                ix1, iy1 = self._s(x1), self._s(y1)
+        # v4: draw the smoothly-curved polyline cached in
+        # self._curved_paths instead of a single straight cv2.line.
+        for ni, neuron in enumerate(self.neurons):
+            for si, (x0, y0, x1, y1, w, is_dend) in enumerate(neuron["segments"]):
+                scaled, _, _ = self._curved_pts_internal(ni, si)
                 thickness = max(lt, int(w * s))
-
-                # Bright halo edges (draw wider bright line first)
                 halo_t = thickness + max(2, s)
-                cv2.line(img, (ix0, iy0), (ix1, iy1),
-                         195.0, halo_t, cv2.LINE_AA)
-
+                # Bright halo edges (draw wider bright line first)
+                cv2.polylines(img, [scaled], False, 195.0,
+                              halo_t, cv2.LINE_AA)
                 # Dark process core
                 dark = 130.0 if is_dend else 148.0
-                cv2.line(img, (ix0, iy0), (ix1, iy1),
-                         dark, thickness, cv2.LINE_AA)
+                cv2.polylines(img, [scaled], False, float(dark),
+                              thickness, cv2.LINE_AA)
 
         # ── Axon varicosities: small dark swellings (en passant boutons) ──
         for neuron in self.neurons:
@@ -901,12 +1058,16 @@ class NeuronSim(SimBase):
 
         img += 4.0
 
-        for neuron in self.neurons:
+        for ni, neuron in enumerate(self.neurons):
             sx, sy = self._sf(neuron["soma_x"]), self._sf(neuron["soma_y"])
             sr = self._sf(neuron["soma_r"])
             isx, isy = int(round(sx)), int(round(sy))
 
-            for (x0, y0, x1, y1, w, is_dend) in neuron["segments"]:
+            for si, (x0, y0, x1, y1, w, is_dend) in enumerate(neuron["segments"]):
+                # v4: render the smoothly-curved polyline (cached) instead
+                # of a straight cv2.line — eliminates piecewise-linear
+                # appearance at 40x/100x.
+                scaled, _, _ = self._curved_pts_internal(ni, si)
                 if is_dend:
                     thickness = max(lt, int(w * 1.2 * s))
                     # Proximal-distal gradient: brighter near soma
@@ -916,14 +1077,12 @@ class NeuronSim(SimBase):
                                     midy - neuron["soma_y"])
                     prox_frac = max(0.15, 1.0 - dist / 120.0)
                     brightness = (140.0 + 60.0 * min(w / 2.5, 1.0)) * prox_frac
-                    cv2.line(img, (self._s(x0), self._s(y0)),
-                             (self._s(x1), self._s(y1)),
-                             brightness, thickness, cv2.LINE_AA)
+                    cv2.polylines(img, [scaled], False, float(brightness),
+                                  thickness, cv2.LINE_AA)
                 else:
                     thickness = max(lt, int(w * 0.8 * s))
-                    cv2.line(img, (self._s(x0), self._s(y0)),
-                             (self._s(x1), self._s(y1)),
-                             20.0, thickness, cv2.LINE_AA)
+                    cv2.polylines(img, [scaled], False, 20.0,
+                                  thickness, cv2.LINE_AA)
 
             # Soma: bright fill with dark nuclear hole (MAP2 is cytoplasmic)
             is_pyramidal = neuron["type"] == "pyramidal"
@@ -1008,13 +1167,15 @@ class NeuronSim(SimBase):
         # Fletcher 1991 J Neurosci and SynPAnal 2014 reference panels.
         img += 12.0
 
-        # Faint dendrite shaft trace (very dim — synaptic vesicle transport)
-        for neuron in self.neurons:
-            for (x0, y0, x1, y1, w, is_dend) in neuron["segments"]:
+        # Faint dendrite shaft trace (very dim — synaptic vesicle transport).
+        # v4: use the curved polyline so the shaft trace follows the same
+        # micro-curvature visible in MAP2 / phase-contrast.
+        for ni, neuron in enumerate(self.neurons):
+            for si, (x0, y0, x1, y1, w, is_dend) in enumerate(neuron["segments"]):
                 if is_dend:
-                    cv2.line(img, (self._s(x0), self._s(y0)),
-                             (self._s(x1), self._s(y1)),
-                             14.0, lt, cv2.LINE_AA)
+                    scaled, _, _ = self._curved_pts_internal(ni, si)
+                    cv2.polylines(img, [scaled], False, 14.0,
+                                  lt, cv2.LINE_AA)
 
         # Punctate decoration. Each punctum is sub-resolution: rendered as
         # a small filled disc; PSF blur in the optical pipeline diffraction-
