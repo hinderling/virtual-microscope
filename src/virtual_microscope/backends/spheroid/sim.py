@@ -253,6 +253,46 @@ class SpheroidSim(SimBase):
         # Total amplitude scaled to ~3% of radius (≈2-3 px at r=80)
         return 0.03 * self.radius * delta
 
+    def _build_cell_field(self, seed_offset, n_spots, spot_radius_world,
+                          amp_range=(0.5, 1.0)):
+        """Build a cached cell-body texture at internal resolution.
+
+        Returns a float32 image (ih, iw) with bright disc-shaped spots
+        at random positions across the spheroid silhouette. Used by
+        Calcein/PI rim and core renderers in place of smooth Gaussian
+        noise — gives resolvable cell bodies at high mag instead of a
+        soft-mottled glow that reads as sensor noise.
+        """
+        ih, iw = self._ih, self._iw
+        cx_int = self._sf(self._cx)
+        cy_int = self._sf(self._cy)
+        R_int = self._sf(self.radius)
+        rng = np.random.default_rng(self._seed + seed_offset)
+
+        field = np.zeros((ih, iw), dtype=np.float32)
+        # Sample uniformly inside a disc of radius R_int at internal scale
+        # (rejection sample). Each spot is a small filled circle whose
+        # value is randomly modulated.
+        n = int(n_spots)
+        if n <= 0:
+            return field
+        spot_r = max(1, int(self._sf(spot_radius_world)))
+        # Generate 4× extras and reject outside disc
+        u = rng.uniform(-1.0, 1.0, size=(n * 3, 2))
+        keep = (u ** 2).sum(axis=1) < 1.0
+        pts = u[keep][:n] * R_int
+        amps = rng.uniform(amp_range[0], amp_range[1], size=len(pts))
+        for (px, py), amp in zip(pts, amps):
+            cx = int(cx_int + px)
+            cy = int(cy_int + py)
+            if cx < 0 or cy < 0 or cx >= iw or cy >= ih:
+                continue
+            cv2.circle(field, (cx, cy), spot_r, float(amp), -1)
+        # Mild blur so the spots have a slight halo (out of pure rim
+        # cells), not a hard binary disc.
+        field = cv2.GaussianBlur(field, (0, 0), sigmaX=max(0.6, spot_r * 0.4))
+        return field
+
     def _calcein_penetration_factor(self):
         """Per-cell calcein signal attenuation from poor AM-ester diffusion.
 
@@ -629,40 +669,51 @@ class SpheroidSim(SimBase):
             # (smaller line-of-sight chord through the loaded shell).
             z_frac = abs(z_from_center) / max(self.radius, 1)
             z_fade = np.clip(1.0 - z_frac**1.5, 0.15, 1.0)
-            # Bright rim ~saturating (real widefield calcein at the rim
-            # is often clipped to saturation). Wider taper than v1 so the
-            # ring survives PSF + downsample averaging.
+            # v5: tighten the smooth rim glow so it stays inside the
+            # AM-loaded shell. Real spheroid calcein is a sharp annular
+            # ring with the necrotic core dark. Previous (v2) used
+            # exp(-d / shell_px*1.4) extending 5×shell_px inward = 110
+            # world-px, which leaked smooth glow 2.5× past the quiescent
+            # boundary into the necrotic core. Use a steeper exponential
+            # falloff with a hard cutoff at the quiescent boundary —
+            # depth-from-surface must be < (radius - necrotic_r) for
+            # the analytic glow to contribute.
+            viable_depth_world = max(8.0, self.radius - self._necrotic_r)
+            viable_depth_int = self._sf(viable_depth_world)
+            tau = max(2.0, shell_px * 0.7)  # tighter falloff than v2's 1.4
             rim_glow = np.where(
-                (d_from_rim >= 0) & (d_from_rim < shell_px * 5.0),
-                (210.0 * z_fade) * np.exp(-d_from_rim / (shell_px * 1.4)),
+                (d_from_rim >= 0) & (d_from_rim < viable_depth_int),
+                (210.0 * z_fade) * np.exp(-d_from_rim / tau),
                 0.0,
             ).astype(np.float32)
             img += rim_glow
 
             # Outer-shell speckle: real MCTS calcein shows resolvable
             # bright cell bodies in the bright rim, not a smooth glow.
-            # Cache a per-slice random texture (deterministic per Z) and
-            # mask it to the loaded shell.
-            shell_mask = (d_from_rim >= 0) & (d_from_rim < shell_px * 3.0)
+            # v5: replace the smooth Gaussian-noise speckle (which
+            # rendered as soft mottled texture) with a Poisson-disc
+            # spot field at cell-radius scale. Cached per-Z so off-equator
+            # slices stay coherent. Each spot is ~4-5 world-px (matches
+            # cell radius), drawn at internal scale so 40x viewport
+            # shows resolvable bright cell bodies inside the rim.
+            shell_mask = (d_from_rim >= 0) & (d_from_rim < viable_depth_int)
             if shell_mask.any():
-                # Cache speckle keyed to internal-resolution buffer
-                if not hasattr(self, "_calcein_speckle"):
-                    rng_sp = np.random.default_rng(self._seed + 6363)
-                    speck = rng_sp.normal(0, 1.0, (self.height, self.width))
-                    speck = np.clip(speck, -1.0, 3.0).astype(np.float32)
-                    if self.internal_scale > 1:
-                        speck = cv2.resize(speck, (iw, ih),
-                                           interpolation=cv2.INTER_LINEAR)
-                    # Sharpen-by-noise so speckle reads at viewport scale
-                    speck = cv2.GaussianBlur(speck, (0, 0), sigmaX=1.2)
-                    self._calcein_speckle = speck
-                # Speckle amplitude tied to loaded shell + Z-fade
+                if not hasattr(self, "_calcein_cellfield"):
+                    self._calcein_cellfield = self._build_cell_field(
+                        seed_offset=6363,
+                        n_spots=int(8 * np.pi * self.radius),
+                        spot_radius_world=2.5,
+                        amp_range=(0.55, 1.0),
+                    )
                 speck_falloff = np.where(
                     shell_mask,
-                    np.exp(-d_from_rim / (shell_px * 1.6)),
+                    np.exp(-d_from_rim / max(2.0, shell_px * 0.9)),
                     0.0,
                 ).astype(np.float32)
-                img += 70.0 * z_fade * speck_falloff * self._calcein_speckle
+                # The cell-field is a [-0.2, 1.0]-ish texture; multiply
+                # by falloff so cell bodies dim further from the rim,
+                # matching the AM-loading gradient.
+                img += 110.0 * z_fade * speck_falloff * self._calcein_cellfield
 
         opacity, blur = self._visible_cells()
         depth_atten = self._depth_attenuation()
@@ -751,17 +802,20 @@ class SpheroidSim(SimBase):
 
             # Necrotic-core speckle: real PI signal in the core is
             # punctate (individual condensed nuclei) rather than smooth.
-            if not hasattr(self, "_pi_core_speckle"):
-                rng_sp = np.random.default_rng(self._seed + 4242)
-                sp = rng_sp.normal(0, 1.0, (self.height, self.width))
-                sp = np.clip(sp, -1.0, 3.5).astype(np.float32)
-                if self.internal_scale > 1:
-                    sp = cv2.resize(sp, (iw, ih),
-                                    interpolation=cv2.INTER_LINEAR)
-                sp = cv2.GaussianBlur(sp, (0, 0), sigmaX=1.0)
-                self._pi_core_speckle = sp
+            # v5: build a cell-field texture (Poisson-disc-like spots
+            # with cell-sized radius) instead of Gaussian noise so the
+            # core reads as resolvable condensed nuclei at 40-100x.
+            if not hasattr(self, "_pi_core_cellfield"):
+                # Density: ~4× per-area of the rim because the necrotic
+                # core is densely populated by dying cells.
+                self._pi_core_cellfield = self._build_cell_field(
+                    seed_offset=4242,
+                    n_spots=int(6 * np.pi * self.radius),
+                    spot_radius_world=2.0,
+                    amp_range=(0.45, 1.0),
+                )
             speck_mask = chord_norm.astype(np.float32)
-            img += 45.0 * speck_mask * self._pi_core_speckle
+            img += 70.0 * speck_mask * self._pi_core_cellfield
 
         # ── Drug-killed rim ring ──
         # When chemotherapy killed cells in the outer rim, those cells
@@ -801,24 +855,21 @@ class SpheroidSim(SimBase):
                     ring_amp * np.exp(-d_from_rim / ring_thick),
                     0.0,
                 ).astype(np.float32)
-                # Punctate texture from the cached PI core speckle
+                # Punctate texture from the cached PI core cell-field
                 # (sized for ~1 cell). Reuse the cache so off-equator
                 # slices stay consistent. If the core never rendered (no
-                # equatorial PI), build the speckle on demand.
-                if not hasattr(self, "_pi_core_speckle"):
-                    rng_sp = np.random.default_rng(self._seed + 4242)
-                    sp = rng_sp.normal(0, 1.0, (self.height, self.width))
-                    sp = np.clip(sp, -1.0, 3.5).astype(np.float32)
-                    if self.internal_scale > 1:
-                        sp = cv2.resize(sp, (iw, ih),
-                                        interpolation=cv2.INTER_LINEAR)
-                    sp = cv2.GaussianBlur(sp, (0, 0), sigmaX=1.0)
-                    self._pi_core_speckle = sp
-                # Modulate the ring envelope by the speckle:
-                # bright nuclei (~1.5×envelope), dim gaps (~0.4×envelope).
-                # Centred so spatial average ≈ envelope value.
-                modulator = 0.6 + 0.7 * np.clip(
-                    self._pi_core_speckle, -0.5, 1.5)
+                # equatorial PI), build the cell-field on demand.
+                if not hasattr(self, "_pi_core_cellfield"):
+                    self._pi_core_cellfield = self._build_cell_field(
+                        seed_offset=4242,
+                        n_spots=int(6 * np.pi * self.radius),
+                        spot_radius_world=2.0,
+                        amp_range=(0.45, 1.0),
+                    )
+                # Modulate the ring envelope by the cell-field:
+                # bright nuclei (~1.6×envelope), dim gaps (~0.3×envelope).
+                modulator = 0.3 + 1.3 * np.clip(
+                    self._pi_core_cellfield, 0.0, 1.0)
                 img += ring_envelope * modulator
 
         opacity, blur = self._visible_cells()
