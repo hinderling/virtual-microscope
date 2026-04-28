@@ -199,15 +199,33 @@ class PollenTubeSim(SimBase):
         new_tip_x = self._tip_x + dx
         new_tip_y = self._tip_y + dy
 
-        # Stall on world edge
+        # Stall on world edge — but RESPAWN when stalled, so a long
+        # wall-clock idle (e.g. queue-wait between serve and agent
+        # connect) doesn't permanently strand all tubes at the FOV
+        # corners.  When a tube hits an edge, it gets a fresh start
+        # at its grain (a new pollen tube emerging from the same
+        # gametophyte).  Heading + oscillation phase re-randomised
+        # so we don't immediately re-strike the same edge.
         margin = 6
         hit = (
             (new_tip_x <= margin) | (new_tip_x >= self.width - margin)
             | (new_tip_y <= margin) | (new_tip_y >= self.height - margin)
         )
-        self._stalled = self._stalled | hit
+        if hit.any():
+            for i in np.where(hit)[0]:
+                new_tip_x[i] = self._grain_x[i] + self.rng.uniform(8, 16)
+                new_tip_y[i] = self._grain_y[i]
+                self._heading[i] = self.rng.uniform(-0.35, 0.35)
+                self._osc_phase[i] = self.rng.uniform(0, 2 * np.pi)
+                self._paths[i] = [
+                    (float(self._grain_x[i]), float(self._grain_y[i])),
+                    (float(new_tip_x[i]), float(new_tip_y[i])),
+                ]
         new_tip_x = np.clip(new_tip_x, margin, self.width - margin)
         new_tip_y = np.clip(new_tip_y, margin, self.height - margin)
+        # Stalled mask is now transient — clear after respawn so the
+        # tube grows again immediately next step.
+        self._stalled = np.zeros(self.n_tubes, dtype=bool)
 
         # Append to per-tube paths every step (cheap; tubes < 500 points)
         for i in range(self.n_tubes):
