@@ -767,15 +767,42 @@ class SimBase(ABC):
     # Photobleaching
     # ──────────────────────────────────────────────────────────
 
+    def _all_pipelines(self):
+        """Yield every OpticalPipeline this sim owns.
+
+        Voronoi-family backends keep their fluorescence pipelines on
+        attribute names (`_nuc_pipeline`, `_mem_pipeline`, `_bf_pipeline`)
+        rather than in `self._pipeline`, so iterating only `_pipeline`
+        misses them — `enable_photobleaching` / `reset_photobleaching`
+        silently no-op'd on voronoi for that reason.
+        """
+        seen = set()
+        for pipe in self._pipeline.values():
+            if id(pipe) not in seen:
+                seen.add(id(pipe))
+                yield pipe
+        for attr in ("_nuc_pipeline", "_mem_pipeline", "_bf_pipeline"):
+            pipe = getattr(self, attr, None)
+            if pipe is not None and id(pipe) not in seen:
+                seen.add(id(pipe))
+                yield pipe
+
     def enable_photobleaching(self, rate: float = 0.001):
         """Enable photobleaching on fluorescence channels."""
+        # Voronoi-family: nuc + mem are the fluorescence pipelines (BF
+        # is mode 0). Other backends register channel pipelines in
+        # `_pipeline[1]` / `_pipeline[2]`. Both layouts get updated.
         for ch in [1, 2]:
             if ch in self._pipeline:
                 self._pipeline[ch].photobleach_rate = rate
+        for attr in ("_nuc_pipeline", "_mem_pipeline"):
+            pipe = getattr(self, attr, None)
+            if pipe is not None:
+                pipe.photobleach_rate = rate
 
     def reset_photobleaching(self):
         """Reset accumulated photobleaching on all channels."""
-        for pipe in self._pipeline.values():
+        for pipe in self._all_pipelines():
             pipe.reset_bleach()
 
     # ──────────────────────────────────────────────────────────
