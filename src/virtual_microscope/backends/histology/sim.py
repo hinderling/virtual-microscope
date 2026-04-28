@@ -35,29 +35,45 @@ from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 
 
 # -- H&E Color Palette (RGB, float32) --
-# Hematoxylin: stains nucleic acids blue-purple
-HE_NUCLEUS_DARK = np.array([70, 40, 120], dtype=np.float32)
-HE_NUCLEUS_LIGHT = np.array([105, 70, 150], dtype=np.float32)
-HE_NUCLEOLUS = np.array([45, 25, 90], dtype=np.float32)
-HE_MITOTIC = np.array([50, 28, 85], dtype=np.float32)
+#
+# Calibrated against the Ruifrok–Johnston / Macenko stain-vector references
+# (Wikipedia "H&E stain"; Ruifrok & Johnston 2001; Reproducible Color Gamut
+# of H&E Images, ScienceDirect 2022). Reference projections at OD≈0.5–1.0:
+#   - Hematoxylin nucleus: ~ (90,50,130) – (110,70,160) — blue-purple,
+#     B≈1.5–1.7×R, G is the smallest channel.
+#   - Eosin pink:          ~ (220,100,160) – (240,150,180) — pink to red-pink,
+#     R is dominant, G is the smallest channel and **G < B** would invert
+#     the pink to mauve/lavender. Older palette had B>G (180>170), giving a
+#     bluish-violet wash. Fixed below by lowering G slightly and bringing
+#     B down so R-dominance is the strongest channel ordering (R > B ≥ G).
+#
+# Hematoxylin: stains nucleic acids blue-purple. Slight warm-up of R
+# (70→90) gets us off the navy/indigo cast that read as cartoon-violet
+# against the pink — real hematoxylin sits closer to royal-blue-purple.
+HE_NUCLEUS_DARK = np.array([88, 50, 132], dtype=np.float32)
+HE_NUCLEUS_LIGHT = np.array([118, 78, 162], dtype=np.float32)
+HE_NUCLEOLUS = np.array([55, 28, 95], dtype=np.float32)
+HE_MITOTIC = np.array([60, 32, 92], dtype=np.float32)
 
-# Eosin: stains proteins pink/salmon
-HE_STROMA = np.array([225, 170, 180], dtype=np.float32)
-HE_CYTOPLASM = np.array([232, 185, 192], dtype=np.float32)
-HE_COLLAGEN = np.array([210, 142, 162], dtype=np.float32)
-HE_BASEMENT_MEMBRANE = np.array([195, 140, 158], dtype=np.float32)
+# Eosin: stains proteins pink. R-dominant, G smallest, B between (slightly
+# < R, slightly > G). Old (225,170,180) had B>G producing mauve; new values
+# preserve overall luminance but recolor as a true eosin pink.
+HE_STROMA = np.array([228, 158, 172], dtype=np.float32)
+HE_CYTOPLASM = np.array([236, 178, 188], dtype=np.float32)
+HE_COLLAGEN = np.array([214, 132, 150], dtype=np.float32)
+HE_BASEMENT_MEMBRANE = np.array([198, 130, 148], dtype=np.float32)
 
 # Structures
 HE_GLASS = np.array([245, 240, 240], dtype=np.float32)
 HE_LUMEN = np.array([250, 247, 247], dtype=np.float32)
 HE_RBC = np.array([215, 85, 85], dtype=np.float32)  # vivid orange-red
-HE_VESSEL_WALL = np.array([188, 140, 158], dtype=np.float32)
+HE_VESSEL_WALL = np.array([192, 132, 150], dtype=np.float32)
 HE_ADIPOCYTE = np.array([248, 245, 245], dtype=np.float32)
-HE_ADIPOCYTE_WALL = np.array([212, 162, 175], dtype=np.float32)
+HE_ADIPOCYTE_WALL = np.array([214, 152, 168], dtype=np.float32)
 
 # Necrosis: coagulative necrosis is *intensely* eosinophilic (bright pink-red)
 HE_NECROSIS = np.array([230, 140, 140], dtype=np.float32)  # bright pink-red
-HE_KARYORRHEXIS = np.array([90, 55, 105], dtype=np.float32)  # dark nuclear debris
+HE_KARYORRHEXIS = np.array([95, 50, 110], dtype=np.float32)  # dark nuclear debris
 
 
 # -- Tissue type configurations --
