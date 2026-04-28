@@ -27,7 +27,16 @@ class YeastSim(SimBase):
       - mode 2: GFP reporter (cytoplasmic fluorescence)
     """
 
-    continuous = True
+    # Frame-driven (NOT wall-clock-driven) — same fix pattern as
+    # pollen_tube (standalone 51b277a). Without this, a long
+    # queue-wait between serve and agent-connect saturates the
+    # colony at max_cells=800 (~500 sim-steps at 10 ticks/sec → 50s
+    # wall-clock), making growth-rate scenarios unobservable. The
+    # poor agent scores on Q10 yeast scenarios (ch523/525 = 3-4/10)
+    # were partly from connecting to an already-saturated colony.
+    # With ``continuous=False`` the engine doesn't auto-start, and
+    # ``auto_step=True`` advances one sim-step per snap.
+    continuous = False
     _default_temperature = 20.0
 
     # Cell cycle phases
@@ -51,7 +60,7 @@ class YeastSim(SimBase):
             width=world_size, height=world_size,
             viewport_width=viewport_width, viewport_height=viewport_height,
             seed=seed, internal_scale=internal_scale, fixed_dt=fixed_dt,
-            auto_step=False, snaps_per_step=2,
+            auto_step=True, snaps_per_step=2,
             mode_map={
                 ("SCFP2(434/474)", "UV"): 1,
                 ("TagGFP2(483/506)", "GREEN"): 2,
