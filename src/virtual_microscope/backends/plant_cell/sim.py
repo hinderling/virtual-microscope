@@ -546,20 +546,36 @@ class PlantCellSim(SimBase):
         nuc_r = self._s(cell["nuc_r"])
         nuc_r2 = max(2, int(nuc_r / cell["nuc_aspect"]))
 
-        # Leucoplast cluster (only meaningful under iodine staining).
-        # 4–10 sub-resolution dark amber dots within ~2 nucleus-radii.
+        # Leucoplasts (starch-bearing plastids).  Real iodine-stained
+        # onion epidermis at 40x BF shows 0–3 *very faint* sub-resolution
+        # amber spots scattered in the cytoplasm — not a halo of dots
+        # tightly packed around the nucleus.  v3 drew 4–10 dots within
+        # 2× nucleus radius, contrast +25 above nucleus colour, which
+        # read as a perinuclear "ant trail" — an artificial-looking
+        # signature that doesn't exist in real micrographs (Esau 1965
+        # Pl.II; Wayne 2009 Fig.3.1; Microscopy-UK April 2011 onion
+        # plate).  v4: 0–3 leucoplasts, scattered anywhere in the
+        # cytoplasm (not anchored to nucleus), 1 internal-px each,
+        # contrast +12 above nucleus colour so they read as faint
+        # dots not hard discs.
         if self.staining == "iodine" and plasm < 0.5:
             leuco_rng = np.random.default_rng(cell_idx * 5279 + 13337)
-            n_leuco = int(leuco_rng.integers(4, 11))
+            n_leuco = int(leuco_rng.integers(0, 4))
+            # Pick scatter positions across the cell interior, not
+            # around the nucleus.
+            inner_l_int = inner_half_l * 0.85
+            inner_w_int = inner_half_w * 0.85
             for _ in range(n_leuco):
-                ang = leuco_rng.uniform(0, 2 * np.pi)
-                r_off = leuco_rng.uniform(0.2, 2.2) * nuc_r
-                lx = int(nuc_x + r_off * np.cos(ang))
-                ly = int(nuc_y + r_off * np.sin(ang))
-                lr = max(1, int(self._sf(leuco_rng.uniform(0.6, 1.4))))
+                # Local cytoplasm coords, then rotate into world.
+                lx_loc = leuco_rng.uniform(-inner_l_int, inner_l_int)
+                ly_loc = leuco_rng.uniform(-inner_w_int, inner_w_int)
+                ang_l = np.radians(angle)
+                lx = int(cx + lx_loc * np.cos(ang_l) - ly_loc * np.sin(ang_l))
+                ly = int(cy + lx_loc * np.sin(ang_l) + ly_loc * np.cos(ang_l))
+                lr = max(1, int(self._sf(leuco_rng.uniform(0.4, 0.9))))
                 if 0 <= lx < img.shape[1] and 0 <= ly < img.shape[0]:
                     cv2.circle(img, (lx, ly), lr,
-                               float(max(0, int(nuc_color) + 25)),
+                               float(max(0, int(nuc_color) + 12)),
                                -1, cv2.LINE_AA)
 
         cv2.ellipse(img, (nuc_x, nuc_y), (nuc_r, nuc_r2),
@@ -675,9 +691,24 @@ class PlantCellSim(SimBase):
                      intensity, 1, cv2.LINE_AA)
 
     def _add_junctions(self, img, wall_color):
-        """Add dark spots at cell corners where 3+ walls converge."""
-        r = max(2, int(self._sf(self.wall_thickness) * 0.6))
-        junc_color = float(wall_color - 15)
+        """Subtle wall thickening at three-cell junctions.
+
+        v3 drew dark discs of radius ~0.6× wall_thickness at every
+        hexagonal vertex with `wall_color - 15` contrast — at 40x
+        these read as 3D balls glued to wall corners (ball-and-stick
+        cartoon look).  Real iodine-stained onion epidermis (Esau
+        1965 Pl.II; Wayne 2009 Fig.3.1) shows the middle lamella as
+        a continuous thin tan line; three-cell junctions have a
+        small extra darkening because three anticlinal walls sum
+        in the optical path, not a discrete circle.
+
+        v4: shrink radius to ~0.25× wall_thickness (sub-resolution
+        at viewport scale) and drop contrast to wall_color - 5 so
+        the spot blends into the wall texture rather than reading
+        as a separate object.
+        """
+        r = max(1, int(self._sf(self.wall_thickness) * 0.25))
+        junc_color = float(wall_color - 5)
 
         for ci, cell in enumerate(self._cells):
             cx, cy = self._sf(cell["cx"]), self._sf(cell["cy"])
@@ -835,10 +866,29 @@ class PlantCellSim(SimBase):
         return np.clip(img, 0, 255).astype(np.uint8)
 
     def _add_calcofluor_junctions(self, img):
-        """Bright dots at cell corners — Calcofluor accumulates at junctions."""
-        s = self.internal_scale
-        r = max(2, int(self._sf(self.wall_thickness) * 0.55))
-        junc_color = 235.0
+        """Subtle wall-thickening at tricellular vertices.
+
+        Real Calcofluor on onion epidermis stains the wall *evenly*
+        (Zhang et al. 2016 PMC9678952; Hughes & McCully 1975) — there
+        is no discrete bright spot at three-cell junctions, only a
+        slight extra thickness because three anticlinal walls converge
+        in the optical path. v3 painted ~LUT-max (235/255) discs of
+        radius ~0.55× wall_thickness, which read as a ball-and-stick
+        molecular cartoon: each cell rendered as a hexagon outlined
+        by white snowballs at every vertex.
+
+        v4: drop the brightness to ~1.05× the mid-lamella mean (so
+        junctions blend into the wall) and shrink the radius to
+        ~0.25× wall_thickness so the spot stays sub-resolution at
+        viewport scale. With internal_scale=4 and wall_thickness=7,
+        r drops from 15 internal-px → 7 internal-px = <2 viewport-px.
+        Same junction-LUT-max pattern flagged in REALISM_LESSONS.md
+        and previously fixed for voronoi (standalone commit 9d37266).
+        """
+        r = max(2, int(self._sf(self.wall_thickness) * 0.25))
+        # 1.05× the mid-lamella band (195) → 205, well below the
+        # outer-wall band's brightest excursion (~215). Subtle.
+        junc_color = 205.0
         for ci, cell in enumerate(self._cells):
             cx, cy = self._sf(cell["cx"]), self._sf(cell["cy"])
             half_l = self._sf(cell["length"] / 2)
