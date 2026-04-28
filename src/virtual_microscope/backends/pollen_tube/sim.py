@@ -51,7 +51,16 @@ from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 class PollenTubeSim(SimBase):
     """Apical tip-growth pollen tubes with oscillatory rate + tip Ca2+."""
 
-    continuous = True
+    # Frame-driven (NOT wall-clock-driven) to keep tip growth bound to
+    # snap count, not real time elapsed. With ``continuous=False`` the
+    # realtime engine doesn't auto-start, and ``auto_step=True``
+    # advances one sim-step per snap_frame. This makes the timelapse
+    # GT (80 sim-steps for 80 frames) line up with the agent's MDA
+    # regardless of how long they probe / edit / queue-wait between
+    # serve and connect (reported by agent in ch660 — pre-MDA wall-
+    # clock probes were accelerating tubes off-FOV under wall-clock-
+    # driven mode).
+    continuous = False
 
     def __init__(
         self,
@@ -77,7 +86,7 @@ class PollenTubeSim(SimBase):
             width=world_size, height=world_size,
             viewport_width=viewport_width, viewport_height=viewport_height,
             seed=seed, internal_scale=internal_scale, fixed_dt=fixed_dt,
-            auto_step=False, snaps_per_step=1,
+            auto_step=True, snaps_per_step=1,
             mode_map={
                 ("Electra1(402/454)", "CYAN"): 0,         # brightfield
                 ("TagGFP2(483/506)", "BLUE"): 1,          # calcium (GCaMP-like)
