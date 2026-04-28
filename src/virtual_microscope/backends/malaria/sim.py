@@ -863,44 +863,52 @@ class MalariaSmearSim(SimBase):
                 dot_angle = angle + d * np.pi * 0.7
                 dx = int(ring_r * np.cos(dot_angle))
                 dy = int(ring_r * np.sin(dot_angle))
-                # Compact dot: ~20% of ring radius, with a darker rim and
-                # a slightly lighter centre (Romanowsky chromatin shows
-                # slight internal substructure at high mag).
+                # Compact dot: ~20% of ring radius. Real Romanowsky
+                # chromatin at 100x reads as a uniformly dense red-purple
+                # disc — the previous "+25 lighter centre" highlight made
+                # each dot look like a fried egg / cartoon eye, which is
+                # not how chromatin appears on real Giemsa smears.
                 dot_r = max(lt, int(ring_r * 0.22))
-                # Outer dark-purple body
                 cv2.circle(img, (px + dx, py + dy), dot_r,
                            color_chrom, -1, cv2.LINE_AA)
-                # Inner highlight (1 px lighter centre — prevents flat disc)
-                inner = max(1, dot_r - lt)
-                hi = tuple(min(255, c + 25) for c in color_chrom)
-                if inner < dot_r:
-                    cv2.circle(img, (px + dx, py + dy), inner, hi, -1,
-                               cv2.LINE_AA)
 
         elif stage == "trophozoite":
-            # Real Pf trophozoites are amoeboid — irregular blobby cytoplasm
-            # with several "fingers" reaching out (CDC DPDx Pfalciparum
-            # benchaid; parasitology.ou.ac.lk amoeboid stage). Previous
-            # render drew a smooth ellipse → looked like a flat blue lens.
-            # Build the shape from a perturbed-radius polygon so each
-            # parasite looks unique.
+            # P. falciparum trophozoites are COMPACT, NOT amoeboid (CDC
+            # DPDx P. falciparum thin-smear bench aid; WHO Bench Aids for
+            # the Diagnosis of Malaria Infections, 2nd ed.). The amoeboid /
+            # irregular "spread" form is the textbook diagnostic feature
+            # of *P. vivax*, not P. falciparum — confusing the two is a
+            # classic species-ID error. The previous render drew a heavily
+            # perturbed polygon with "fingers" extending outward, which
+            # mis-identifies the parasite as P. vivax. Real Pf trophozoites
+            # are small, dense, roughly round/oval blobs with only mild
+            # contour perturbation. Reference morphology:
+            #   - compact rounded shape (slight ovality, no fingers)
+            #   - dense blue cytoplasm
+            #   - single chromatin mass
+            #   - 1-2 yellow-brown hemozoin granules (less than schizont)
             rng_t = self._render_rng
-            base_r = max(2 * s, int(size * 1.05))
+            base_r = max(2 * s, int(size * 0.95))
             n_pts = 28
             angles_t = np.linspace(0, 2 * np.pi, n_pts, endpoint=False)
-            # Per-parasite radial perturbation (low-freq + a couple of fingers)
+            # Mild contour perturbation only — Pf trophozoites are not
+            # geometrically smooth either, but their irregularity is a
+            # subtle membrane wobble (~5-10 % radius variation), not the
+            # fingered amoeboid form of P. vivax.
             perturb = (
-                0.30 * np.sin(2 * angles_t + float(rng_t.uniform(0, 2 * np.pi)))
-                + 0.20 * np.sin(3 * angles_t + float(rng_t.uniform(0, 2 * np.pi)))
-                + 0.12 * np.sin(5 * angles_t + float(rng_t.uniform(0, 2 * np.pi)))
+                0.06 * np.sin(2 * angles_t + float(rng_t.uniform(0, 2 * np.pi)))
+                + 0.04 * np.sin(3 * angles_t + float(rng_t.uniform(0, 2 * np.pi)))
             )
-            # Add a small per-vertex jitter so the contour is not analytically smooth
-            perturb = perturb + rng_t.uniform(-0.10, 0.10, n_pts)
-            radii = base_r * (1.0 + perturb)
+            perturb = perturb + rng_t.uniform(-0.04, 0.04, n_pts)
+            # Slight ovality (real compact trophozoites are not perfect
+            # circles) — stretch along a per-parasite axis.
+            ovality = float(rng_t.uniform(0.92, 1.08))
+            radii_x = base_r * (1.0 + perturb) * ovality
+            radii_y = base_r * (1.0 + perturb) / ovality
             # Rotate by angle
             cos_a, sin_a = np.cos(angle), np.sin(angle)
-            xs = radii * np.cos(angles_t)
-            ys = radii * np.sin(angles_t)
+            xs = radii_x * np.cos(angles_t)
+            ys = radii_y * np.sin(angles_t)
             rxs = (xs * cos_a - ys * sin_a + px).astype(np.int32)
             rys = (xs * sin_a + ys * cos_a + py).astype(np.int32)
             pts = np.column_stack([rxs, rys]).reshape((-1, 1, 2))
@@ -908,25 +916,26 @@ class MalariaSmearSim(SimBase):
             # Slightly darker rim for cytoplasmic boundary
             rim_color = tuple(max(0, int(c) - 18) for c in color_cyto)
             cv2.polylines(img, [pts], True, rim_color, lt, cv2.LINE_AA)
-            # Digestive vacuole — small lighter spot offset from chromatin
+            # Small digestive vacuole — Pf compact trophozoites do show a
+            # tiny pale spot in the cytoplasm (food vacuole), but it's
+            # subtle, not a prominent crescent like P. vivax.
             vac_off_a = float(rng_t.uniform(0, 2 * np.pi))
-            vac_r = max(1, int(base_r * 0.22))
-            vac_dx = int(base_r * 0.30 * np.cos(vac_off_a))
-            vac_dy = int(base_r * 0.30 * np.sin(vac_off_a))
-            vac_color = tuple(min(255, int(c) + 25) for c in color_cyto)
+            vac_r = max(1, int(base_r * 0.16))
+            vac_dx = int(base_r * 0.20 * np.cos(vac_off_a))
+            vac_dy = int(base_r * 0.20 * np.sin(vac_off_a))
+            vac_color = tuple(min(255, int(c) + 18) for c in color_cyto)
             cv2.circle(img, (px + vac_dx, py + vac_dy), vac_r,
                        vac_color, -1, cv2.LINE_AA)
-            # Chromatin: compact dot, off-centre (single nucleus)
-            chrom_r = max(lt, int(size * 0.22))
+            # Chromatin: compact dot, off-centre (single nucleus). No
+            # +25 inner-bright halo — the previous "Romanowsky substructure"
+            # highlight rendered each chromatin as a fried-egg shape; real
+            # chromatin at 100x is a uniformly dense red-purple disc.
+            chrom_r = max(lt, int(size * 0.20))
             chrom_off_a = vac_off_a + np.pi  # opposite side of vacuole
-            ch_dx = int(base_r * 0.25 * np.cos(chrom_off_a))
-            ch_dy = int(base_r * 0.25 * np.sin(chrom_off_a))
+            ch_dx = int(base_r * 0.22 * np.cos(chrom_off_a))
+            ch_dy = int(base_r * 0.22 * np.sin(chrom_off_a))
             cv2.circle(img, (px + ch_dx, py + ch_dy), chrom_r,
                        color_chrom, -1, cv2.LINE_AA)
-            if chrom_r > lt:
-                hi = tuple(min(255, c + 25) for c in color_chrom)
-                cv2.circle(img, (px + ch_dx, py + ch_dy),
-                           max(1, chrom_r - lt), hi, -1, cv2.LINE_AA)
             # Hemozoin granules — coarse, golden-brown, varying sizes,
             # tend to cluster near the digestive vacuole
             n_hem = int(rng_t.integers(3, 6))
@@ -985,11 +994,10 @@ class MalariaSmearSim(SimBase):
                                    for k, c in enumerate(color_chrom))
                 placed.append((mx, my, this_r))
                 cv2.circle(img, (mx, my), this_r, this_color, -1, cv2.LINE_AA)
-                # 1-px lighter inner spot to break the flat disc
-                if this_r > lt:
-                    inner_r = max(1, this_r - lt)
-                    hi = tuple(min(255, c + 25) for c in this_color)
-                    cv2.circle(img, (mx, my), inner_r, hi, -1, cv2.LINE_AA)
+                # No fried-egg inner highlight — merozoite chromatin reads
+                # as uniformly dense red-purple at 100x. The per-merozoite
+                # tint variation (`shade`) above already breaks rosette
+                # uniformity without an artificial bright centre.
             # Hemozoin pigment — irregular off-centre clump rather than a
             # perfect concentric circle. Compose 3-5 overlapping blobs.
             n_pig_blobs = int(rng.integers(3, 6))
@@ -1070,16 +1078,10 @@ class MalariaSmearSim(SimBase):
             # gametocytes look like cartoon mouths.
             rng_gam = self._render_rng
             if gam_sex == "macro":
-                # Compact dot, ~12 % of crescent length
+                # Compact dot, ~12 % of crescent length, uniformly dense.
                 chr_r = max(lt, int(gam_len * 0.12))
-                # Slight off-centre toward middle of arc
                 cv2.circle(img, (px, py), chr_r, chrom_color,
                            -1, cv2.LINE_AA)
-                # 1-px lighter centre highlight (Romanowsky substructure)
-                if chr_r > lt:
-                    hi = tuple(min(255, c + 25) for c in chrom_color)
-                    cv2.circle(img, (px, py), max(1, chr_r - lt),
-                               hi, -1, cv2.LINE_AA)
             else:
                 # Microgametocyte: scatter 4–6 small chromatin specks
                 # along the long axis (reticular pattern)
