@@ -416,16 +416,34 @@ class PlateReaderSim:
           - Missed pipette: single near-zero well.
           - Wet/contaminated tip: 2-3 ADJACENT wells in the same row all
             biased the same direction (operator carries error along a row).
+
+        v5: Outliers DO NOT land in control columns. Real plates with
+        contaminants in pos/neg controls are flagged at QC and either
+        re-run or excluded — so the corpus of analyzable plate data is
+        biased away from control-well outliers. Without this, ~30% of
+        seeds produced Z' < 0.2 from a single bright contaminant in
+        pos_ctrl/neg_ctrl bleeding via crosstalk, which is realistic
+        as raw data but unrealistic for plates that have passed QC.
+        Bright outliers in drug wells are kept — those are what an
+        analyst actually looks for.
         """
         rng = self._rng
+        # Drug columns + non-control wells only: outliers visible to the
+        # analyst as data, not as a failed-QC pos_ctrl/neg_ctrl.
+        drug_cols = self._drug_cols
         # 1-2 isolated outliers (single-well events)
         n_isolated = int(rng.integers(1, 3))
         for _ in range(n_isolated):
             row = int(rng.integers(0, N_ROWS))
-            col = int(rng.integers(0, N_COLS))
+            col = int(rng.choice(drug_cols))
             if rng.random() < 0.5:
                 # bubble / fluorescent contaminant — bright spike
-                self._plate[row, col] = self._max_val * rng.uniform(1.3, 1.8)
+                # v5: range tightened from 1.3-1.8 to 1.1-1.4. Above
+                # 1.4× the brightest legitimate well is physically
+                # implausible for a bubble (refractive lensing effect)
+                # or a fluorescent contaminant (extra ATP would have
+                # to come from somewhere).
+                self._plate[row, col] = self._max_val * rng.uniform(1.1, 1.4)
             else:
                 # missed well — near-zero
                 self._plate[row, col] = self._blank * rng.uniform(0.2, 0.8)
@@ -434,15 +452,19 @@ class PlateReaderSim:
         # ~50% chance: a 2-3 well adjacent cluster from a wet/bad tip in one row
         if rng.random() < 0.5:
             row = int(rng.integers(0, N_ROWS))
-            start_col = int(rng.integers(0, N_COLS - 2))
-            cluster_len = int(rng.integers(2, 4))
-            direction = rng.uniform(0.55, 0.85)  # all wells biased low together
-            for k in range(cluster_len):
-                col = start_col + k
-                if col >= N_COLS:
-                    break
-                self._plate[row, col] *= direction
-                self._outliers.append((row, col))
+            # v5: cluster confined to drug columns so it represents a
+            # bad-tip carryover within the dose-response part of the plate.
+            start_col_options = [c for c in drug_cols if c <= drug_cols[-1] - 1]
+            if start_col_options:
+                start_col = int(rng.choice(start_col_options))
+                cluster_len = int(rng.integers(2, 4))
+                direction = rng.uniform(0.55, 0.85)  # biased low together
+                for k in range(cluster_len):
+                    col = start_col + k
+                    if col not in drug_cols:
+                        break
+                    self._plate[row, col] *= direction
+                    self._outliers.append((row, col))
 
     def _apply_crosstalk(self, plate: np.ndarray) -> np.ndarray:
         """v3 + v4: Well-to-well cross-talk for luminescence assays.
@@ -626,7 +648,14 @@ class PlateReaderSim:
         # well-to-well. A perfectly uniform leak would let an agent
         # subtract `0.07 * primary` and recover an artifact-free reference;
         # the per-well variance breaks that shortcut.
-        leak_mean = float(rng.uniform(0.05, 0.10))
+        # v5: leak_mean tightened from 0.05-0.10 to 0.02-0.04. Real
+        # ELISA HRP/TMB peaks at 450 nm with ~1-3% spectral overlap at
+        # 620 nm reference; MTT formazan ~5% at 690 nm. The 5-10% range
+        # made the reference channel a near-mirror of the primary plate
+        # rather than a faint shadow, which would let an agent extract
+        # the dose-response purely from the reference channel — the
+        # opposite of what dual-wavelength path-length correction is for.
+        leak_mean = float(rng.uniform(0.02, 0.04))
         leak_per_well = leak_mean * (1.0 + rng.normal(0, 0.12, (N_ROWS, N_COLS)))
         ref_od = ref_od + leak_per_well * self._plate
         # Per-well reader noise (small)
