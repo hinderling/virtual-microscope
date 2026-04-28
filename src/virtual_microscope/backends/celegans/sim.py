@@ -114,6 +114,17 @@ class CelegansSim(SimBase):
         self._next_turn_time = self.rng.uniform(3.0, 8.0)
         self._next_turn_rate = 0.0
 
+        # v6: reversal / pirouette events (Pierce-Shimomura et al. 1999;
+        # Gray, Hill, Bargmann 2005). Real N2 worms reverse for 1-3s
+        # at intervals of ~20-60s during basal foraging, then often
+        # turn (the "pirouette") before resuming forward locomotion.
+        # We model this as a Poisson process: schedule next reversal,
+        # flip heading by π for `_reversal_remaining` seconds, then
+        # add a random small turn at re-emergence.
+        self._reversing = False
+        self._reversal_remaining = 0.0
+        self._next_reversal_time = self.rng.uniform(20.0, 60.0)
+
         # Precompute width profile (tapered at ends)
         self._width_profile = self._compute_width_profile()
 
@@ -311,6 +322,24 @@ class CelegansSim(SimBase):
         self._heading += self._turn_rate * dt
         self._turn_rate *= 0.96  # decay slightly faster than v4
 
+        # v6: reversal / pirouette state machine. See _reversal_remaining
+        # init for citation; without this, prior versions had no sharp
+        # direction changes — only smooth bias-drift. Locomotion-pattern
+        # analysis (forward bouts vs reversals vs pirouettes) was
+        # impossible to test on synthetic data.
+        if self._reversing:
+            self._reversal_remaining -= dt
+            if self._reversal_remaining <= 0:
+                # End of reversal — flip back forward + small pirouette turn
+                self._heading += np.pi + self.rng.uniform(-1.5, 1.5)
+                self._reversing = False
+                self._next_reversal_time = self._time + self.rng.uniform(20.0, 60.0)
+        elif self._time >= self._next_reversal_time:
+            # Begin reversal: flip heading, hold for 1-3 s
+            self._heading += np.pi
+            self._reversing = True
+            self._reversal_remaining = self.rng.uniform(1.0, 3.0)
+
         # Advance phase (wave propagation) — temperature scales wave speed
         self._phase += 2 * np.pi * self.wave_frequency * dt * temp_factor
 
@@ -340,26 +369,32 @@ class CelegansSim(SimBase):
         self._head_pos[0] = self._bias_pos[0] + perp_x * sway
         self._head_pos[1] = self._bias_pos[1] + perp_y * sway
 
-        # Boundary reflection (soft — reverse heading near edges).
-        # Reflect both the head and the bias-position so they stay in
-        # sync after a wall bounce.
-        margin = 200
-        if self._head_pos[0] < margin:
-            self._heading = np.pi - self._heading + self.rng.uniform(-0.3, 0.3)
-            self._head_pos[0] = margin
-            self._bias_pos[0] = margin
-        elif self._head_pos[0] > self.width - margin:
-            self._heading = np.pi - self._heading + self.rng.uniform(-0.3, 0.3)
-            self._head_pos[0] = self.width - margin
-            self._bias_pos[0] = self.width - margin
-        if self._head_pos[1] < margin:
-            self._heading = -self._heading + self.rng.uniform(-0.3, 0.3)
-            self._head_pos[1] = margin
-            self._bias_pos[1] = margin
-        elif self._head_pos[1] > self.height - margin:
-            self._heading = -self._heading + self.rng.uniform(-0.3, 0.3)
-            self._head_pos[1] = self.height - margin
-            self._bias_pos[1] = self.height - margin
+        # v6: replaced abrupt reflection with U-turn nudge inside a
+        # wide margin. Real worms don't "bounce" off the FOV — but we
+        # also can't let the head wander outside the world buffer
+        # without breaking rendering. The compromise: when the head
+        # gets within ~40 px of the world edge, gently bend the
+        # heading inward over several steps (no instantaneous π flip).
+        # This produces a smooth U-curve that looks like the worm
+        # exploring near a barrier rather than the prior phantom-bounce.
+        soft = 40
+        cx, cy = self.width * 0.5, self.height * 0.5
+        # Distance to nearest world edge along x and y.
+        dx_edge = min(self._head_pos[0], self.width - self._head_pos[0])
+        dy_edge = min(self._head_pos[1], self.height - self._head_pos[1])
+        if dx_edge < soft or dy_edge < soft:
+            # Inward bias: small heading nudge toward world centre,
+            # weighted by how close to the edge we are.
+            to_centre = np.arctan2(cy - self._head_pos[1],
+                                   cx - self._head_pos[0])
+            ang_diff = (to_centre - self._heading + np.pi) % (2 * np.pi) - np.pi
+            urgency = 1.0 - min(dx_edge, dy_edge) / soft  # 0..1
+            self._heading += ang_diff * 0.15 * urgency
+        # Hard clamp inside world (no head outside the buffer).
+        self._head_pos[0] = float(np.clip(self._head_pos[0], 5, self.width - 5))
+        self._head_pos[1] = float(np.clip(self._head_pos[1], 5, self.height - 5))
+        self._bias_pos[0] = float(np.clip(self._bias_pos[0], 5, self.width - 5))
+        self._bias_pos[1] = float(np.clip(self._bias_pos[1], 5, self.height - 5))
 
         # Update drug effects on locomotion
         self._update_drug_effect()

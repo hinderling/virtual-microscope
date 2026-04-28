@@ -377,7 +377,11 @@ class MicrofluidicsSim(SimBase):
             if not self._cell_alive[i]:
                 # Dead cells drift with flow but no active behavior
                 y_rel = (self._cell_y[i] - cy_mid) / half_w
-                y_rel = np.clip(y_rel, -0.95, 0.95)
+                # v5: clip to [-1.0, 1.0] not [-0.95, 0.95]. The 0.95
+                # cap meant cells touching walls still moved at ~10%
+                # of v_max instead of zero, breaking quantitative
+                # shear / wall-velocity profile analysis.
+                y_rel = np.clip(y_rel, -1.0, 1.0)
                 v_flow = self.flow_speed * (1.0 - y_rel ** 2) * 0.5
                 self._cell_x[i] += v_flow * dt
                 if self._cell_x[i] > self.width + 20:
@@ -391,9 +395,10 @@ class MicrofluidicsSim(SimBase):
                     )
                 continue
 
-            # Parabolic flow profile: v(y) = v_max * (1 - ((y-center)/half_w)^2)
+            # Parabolic flow profile: v(y) = v_max * (1 - ((y-center)/half_w)^2).
+            # v5: clip to [-1.0, 1.0] for true no-slip (v=0 at walls).
             y_rel = (self._cell_y[i] - cy_mid) / half_w
-            y_rel = np.clip(y_rel, -0.95, 0.95)
+            y_rel = np.clip(y_rel, -1.0, 1.0)
             v_flow = self.flow_speed * (1.0 - y_rel ** 2)
 
             # Larger cells experience more drag (slower)

@@ -603,6 +603,27 @@ class MitoSim(SimBase):
             self._cleanup_accum = 0.0
             self._tubules = [t for t in self._tubules if t["alive"]]
 
+        # v3: photobleaching. The bleach_rate_mult was registered per
+        # modality profile (line ~93) but never applied — long
+        # time-lapses showed constant-brightness tubules instead of
+        # the ~10-20%-per-30s loss real MitoTracker confocal shows
+        # (Friedman & Nunnari 2014). Base 0.5%/sim-second at confocal
+        # baseline. With the backend's default fixed_dt=5.0, that's
+        # 2.5%/step → ~15% over 30s of imaging → 47% over 150s burst.
+        # Per-tubule with a 10%-of-initial floor so dim tubules don't
+        # bleach to zero (real cells have baseline autofluorescence
+        # holding ~10% signal under prolonged illumination).
+        profile = self._active_modality_profile()
+        bleach_mult = float(profile.get("bleach_rate_mult", 1.0))
+        if bleach_mult > 0:
+            bleach_step = 0.005 * bleach_mult * dt
+            survive = max(0.0, 1.0 - bleach_step)
+            for t in alive:
+                base = t.get("_brightness_floor",
+                             max(20.0, t["brightness"] * 0.10))
+                t["_brightness_floor"] = base
+                t["brightness"] = base + (t["brightness"] - base) * survive
+
         self._dirty = True
 
     def _do_fission(self, tubule):
