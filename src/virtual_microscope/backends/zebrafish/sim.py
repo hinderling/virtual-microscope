@@ -164,11 +164,20 @@ class ZebrafishSim(SimBase):
         self._yolk_ry = 55.0
         self._yolk_z = -60.0
 
-        # Yolk extension (thin tube connecting yolk to trunk)
+        # Yolk extension (tapered tube connecting yolk to trunk).  At 48
+        # hpf the yolk extension is the diagnostic ventral landmark — a
+        # long tapered tube running along the ventral midline from the
+        # yolk-ball to roughly somite ~14-16 (Kimmel 1995 Long-pec stage;
+        # ZFIN atlas).  Pre-fix stopped at x=480 (one third of the trunk)
+        # — extended to x=560 with a taper so the ventral profile reads
+        # correctly at low mag.
         self._yolk_ext_x0 = 350.0
-        self._yolk_ext_x1 = 480.0
+        self._yolk_ext_x1 = 560.0
         self._yolk_ext_y = 286.0
         self._yolk_ext_hy = 8.0
+        # Ventral half-height of yolk extension tapers from anterior
+        # (full-thickness, joined to yolk ball) to posterior (thin tail).
+        self._yolk_ext_hy_tail = 3.5
 
         # Notochord (bright rod, main landmark)
         self._noto_y = 256.0
@@ -262,10 +271,16 @@ class ZebrafishSim(SimBase):
                                                + rng.uniform(0, 2 * np.pi))
                                + rng.uniform(-0.5, 0.5, n_wobble_pts))
 
-        # Intersegmental vessels (18 along the trunk)
-        n_isv = 18
-        self._isv_xs = np.linspace(265.0, 770.0, n_isv)
-        self._isv_xs += rng.uniform(-1.5, 1.5, n_isv)
+        # Intersegmental vessels.  Literature: 48 hpf zebrafish has ~30
+        # ISVs per side along the full trunk + tail (one per somite pair;
+        # Isogai 2001/2003).  Pre-fix used n=18 which read as a sparse
+        # ladder at 10x; bumped to 26 to match the regular-array pattern
+        # described in fli1:GFP imaging protocols (Tobia 2014, PMID
+        # 25468604).  Spacing along the trunk is ~20 px (=40 µm), close
+        # to one ISV per somite at this scale.
+        n_isv = 26
+        self._isv_xs = np.linspace(260.0, 785.0, n_isv)
+        self._isv_xs += rng.uniform(-1.2, 1.2, n_isv)
         self._isv_y_bot = self._da_y
         self._isv_y_top = 200.0
         self._isv_z_bot = self._da_z
@@ -663,18 +678,27 @@ class ZebrafishSim(SimBase):
                         float(125 * yolk_op),
                         max(1, self._s(1.2)), lineType=cv2.LINE_AA)
 
-        # ── Yolk extension (thin tube connecting yolk to trunk) ──
+        # ── Yolk extension (tapered tube connecting yolk to trunk) ──
+        # Render as a tapered polygon so the ventral profile reads as a
+        # gradually-thinning tube anchored at the yolk-ball.
         if yolk_op > 0.08:
             ye_x0 = self._s(self._yolk_ext_x0)
             ye_x1 = self._s(self._yolk_ext_x1)
             ye_y = self._s(self._yolk_ext_y)
-            ye_hy = self._s(self._yolk_ext_hy)
+            ye_hy_head = self._s(self._yolk_ext_hy)
+            ye_hy_tail = max(1, self._s(self._yolk_ext_hy_tail))
             ye_val = float(158 * yolk_op)
-            cv2.rectangle(img, (ye_x0, ye_y - ye_hy),
-                          (ye_x1, ye_y + ye_hy), ye_val, -1)
-            cv2.rectangle(img, (ye_x0, ye_y - ye_hy),
-                          (ye_x1, ye_y + ye_hy),
-                          float(138 * yolk_op), max(1, self._s(0.5)))
+            # Tapered polygon (head wide, tail narrow).
+            ye_poly = np.array([
+                [ye_x0, ye_y - ye_hy_head],
+                [ye_x1, ye_y - ye_hy_tail],
+                [ye_x1, ye_y + ye_hy_tail],
+                [ye_x0, ye_y + ye_hy_head],
+            ], dtype=np.int32)
+            cv2.fillPoly(img, [ye_poly], ye_val, lineType=cv2.LINE_AA)
+            cv2.polylines(img, [ye_poly], True,
+                          float(138 * yolk_op),
+                          max(1, self._s(0.5)), lineType=cv2.LINE_AA)
 
         # ── Eye (dark pigmented — most visible landmark) ──
         eye_op, _ = self._defocus_weight(self._eye_z, extent=45.0)
@@ -764,14 +788,23 @@ class ZebrafishSim(SimBase):
                              float(190.0 * noto_op), 1)
 
         # ── Somites (chevron lines — clearly segmented) ──
+        # Real 48 hpf lateral-view BF (Kimmel 1995 staging series; ZFIN
+        # Long-pec atlas) shows the trunk as a stack of ~28 bold V-shaped
+        # myomeres pointing anteriorly along the horizontal myoseptum.
+        # Pre-fix rendered them at val=165 over a body fill of ~172 →
+        # contrast ~3 grey-levels after alpha-blend, essentially invisible.
+        # Use val=110 (~60 grey-levels darker than fill) and keep them
+        # thin so the chevron pattern reads as bold myotomal segmentation,
+        # not a fence.  Half-height set to 24 (vs 28) to keep the V apex
+        # inside the body polygon at default mag.
         som_op, _ = self._defocus_weight(self._somite_z, extent=20.0)
         if som_op > 0.03:
             ny_int = self._s(self._noto_y)
-            half_h = self._s(28)
+            half_h = self._s(24)
             ang = np.radians(self._somite_chevron_angle)
             dx = int(half_h * np.tan(ang))
-            thick = max(1, self._s(0.5))
-            val = float(165 * som_op)
+            thick = max(1, self._s(0.6))
+            val = float(110 * som_op)
 
             for sx in self._somite_xs:
                 sxi = self._s(sx)
