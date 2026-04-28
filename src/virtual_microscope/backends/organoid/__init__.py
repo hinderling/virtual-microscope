@@ -18,6 +18,23 @@ Realism patches (applied via monkey-patch in setup_organoid):
       visible ladder-of-identical-dots cheap-fake at 20x/40x.
     * E-cad dashes: per-dash length jitter (±25%) and amplitude-vs-position
       modulation, removing the "identical-rung ladder" pattern.
+  - v5 (2026-04-28):
+    * DAPI wall is now TWO rings at equator (basal + sub-apical), not one,
+      so the wall reads as a thick band of cells matching columnar
+      epithelium (~20-µm wall covers 2-3 cell rows). Dropout reduced
+      12%→5% on basal, cell spacing tightened 6.0-8.5 → 4.5-6.5 µm; the
+      circumferential count rises from ~50 sparse beads to ~120 packed
+      nuclei across the two rings.
+    * Cap rings now trigger at r_in_base <= 8 (was <= 2) so off-equator
+      slices properly transition annular → disk before the lumen closes
+      to a point. Z-stack progression becomes visible to the agent.
+    * E-cadherin gets explicit LATERAL junction signal — short radial
+      segments connecting apical to basal at every cell boundary, giving
+      the "honeycomb / zipper" look of real E-cad IF instead of just a
+      contour pair. Lateral amplitude ~0.55-0.65× apical.
+    * Boundary shape: 3× lobe amplitude was visibly cookie-cutter star;
+      relaxed to 1.6× and added 6 high-frequency modes (freqs 14-25) at
+      small amplitude for multi-scale roughness without geometric cusps.
 """
 
 BACKEND_INFO = {
@@ -97,13 +114,23 @@ def _patched_render_dapi_ring(self, img, r_out_base, r_in_base, depth_2d):
     rng = np.random.default_rng(self._seed + 7777 + z_hash)
 
     # Decide ring layout:
-    #   r_in_base > 2  → single annular ring (equatorial / mid sections)
-    #   r_in_base <= 2 → solid disk: many concentric rings
-    if r_in_base > 2:
-        ring_radii = [r_in_base + (r_out_base - r_in_base) * 0.75]
+    #   r_in_base >  8  → TWO annular rings: basal + sub-apical
+    #   r_in_base <= 8  → solid disk: many concentric rings
+    # v5: 8-px threshold (was 2) so off-equator slices that still cut
+    # the wall but with a thinned annulus correctly transition to disk
+    # rendering before the lumen fully closes — Z-stack progression
+    # becomes visible to the agent.
+    if r_in_base > 8:
         wall_w = r_out_base - r_in_base
+        # v5: TWO rings — basal at 0.78 of wall, sub-apical at 0.42.
+        # Real columnar epithelium has nuclei basally biased but the wall
+        # is 2-3 cells thick; a single ring reads as a thin necklace.
+        ring_radii = [
+            r_in_base + wall_w * 0.78,   # basal (brighter, denser)
+            r_in_base + wall_w * 0.42,   # sub-apical (dimmer, sparser)
+        ]
     else:
-        # Cap section: stack 4–6 concentric rings to fill the disk.
+        # Cap section: stack concentric rings to fill the disk.
         # Real cap views show densely packed nuclei across the entire
         # projected polar cap — the columnar cells lie nearly tangent
         # to the focal plane so MANY nuclei contribute per pixel.
@@ -118,11 +145,13 @@ def _patched_render_dapi_ring(self, img, r_out_base, r_in_base, depth_2d):
         (self.focal_plane - self.tissue_z) / max(self.outer_radius, 1e-6),
         -1, 1)))
 
-    # v4: variable cell-spacing breaks the rigid-ladder periodicity.
-    # Real columnar epithelium has 5-10 µm cells, not a uniform 7 µm.
-    cell_spacing = float(rng.uniform(6.0, 8.5))
+    # v5: tighter spacing (4.5–6.5 µm vs 6.0–8.5) so circumferential
+    # nuclear count rises ~30%, matching dense confluent monolayer
+    # (Karve iHIO, Bio-Techne mouse colon) rather than sparse necklace.
+    cell_spacing = float(rng.uniform(4.5, 6.5))
 
-    for ring_r in ring_radii:
+    is_annular = r_in_base > 8
+    for ring_idx, ring_r in enumerate(ring_radii):
         circumference = 2 * np.pi * ring_r
         n_nuclei = max(8, int(circumference / cell_spacing))
 
@@ -134,10 +163,20 @@ def _patched_render_dapi_ring(self, img, r_out_base, r_in_base, depth_2d):
 
         radial_scatter = rng.normal(0, max(wall_w * 0.10, 0.7), n_nuclei)
 
-        # Per-angle dropout: ~12% of the slots are empty (apoptosis,
-        # extruded cells, or simply between cells).  Avoids the dense
-        # uniform necklace appearance.
-        keep_mask = rng.random(n_nuclei) > 0.12
+        # v5: dropout dropped 12% → 5% on basal ring; sub-apical stays
+        # sparser (18%) since real polarised epithelium has fewer nuclei
+        # apically.  Cap-disk rendering uses a moderate 10%.
+        if is_annular:
+            dropout = 0.05 if ring_idx == 0 else 0.18
+        else:
+            dropout = 0.10
+        keep_mask = rng.random(n_nuclei) > dropout
+
+        # Per-ring brightness modulation: basal ring is the brightest
+        # nuclear band; sub-apical runs ~0.72×.
+        ring_brightness = 1.0
+        if is_annular and ring_idx == 1:
+            ring_brightness = 0.72
 
         # Cell-cycle intensity distribution.
         phase = rng.random(n_nuclei)
@@ -146,15 +185,16 @@ def _patched_render_dapi_ring(self, img, r_out_base, r_in_base, depth_2d):
             np.where(phase < 0.80, rng.uniform(160, 195, n_nuclei),
                      np.where(phase < 0.95, rng.uniform(195, 225, n_nuclei),
                               rng.uniform(225, 250, n_nuclei))))
+        intensity = intensity * ring_brightness
 
         for k in range(n_nuclei):
             if not keep_mask[k]:
-                continue  # v4: dropout
+                continue  # v4/v5: dropout
             theta = float(angles[k])
             r_local = ring_r + radial_scatter[k]
 
             # Skip if outside the perturbed wall at this angle (annular only).
-            if r_in_base > 2:
+            if is_annular:
                 r_out_local = self._perturbed_radius(
                     np.array([theta]), phi, r_out_base)[0]
                 r_in_local = self._perturbed_radius(
@@ -306,6 +346,15 @@ def _patched_render_ecadherin(self):
     if r_out_base > 2:
         _draw_bright_ecad_dashes(self, img, r_out_base, r_in_base)
 
+    # v5: Lateral E-cad junctions — short radial segments at every
+    # cell-cell boundary.  Real E-cadherin IF shows the wall as a
+    # "honeycomb / zipper": apical belt brightest, lateral junctions at
+    # each boundary running apical→basal at ~0.6× apical brightness,
+    # basal outline dimmest.  Without this layer the wall reads as a
+    # hollow contour pair instead of a tessellated monolayer.
+    if r_in_base > 8:
+        _draw_lateral_ecad_junctions(self, img, r_out_base, r_in_base, depth_2d)
+
     # ── Bud cross-section E-cadherin (apical ring around bud lumen) ──
     z_focal = self.focal_plane - self.tissue_z
     for bud in getattr(self, '_bud_info', []):
@@ -395,6 +444,83 @@ def _draw_bright_ecad_dashes(self, img, r_out_base, r_in_base):
         cv2.line(img, (ix, iy), (ox, oy), val, thickness, cv2.LINE_AA)
 
 
+def _draw_lateral_ecad_junctions(self, img, r_out_base, r_in_base, depth_2d):
+    """v5: Lateral E-cadherin junctions — the "honeycomb / zipper" signal.
+
+    Real E-cadherin IF in confocal mid-slices shows the wall as a
+    tessellated monolayer: bright apical belt at the lumen-facing edge
+    plus a column of LATERAL adherens junctions at every cell-cell
+    boundary, running radially from apical to basal.  Without this layer
+    the wall reads as a hollow contour pair (apical + basal rings);
+    with it, the eye reads "monolayer of polarised cells".
+
+    Geometry: ~one junction per cell along the circumference (cell
+    spacing ~6 µm), each rendered as a thin radial segment from just
+    inside the apical belt to just outside the basal outline.  Amplitude
+    ~0.55-0.65× the apical belt so the polarity contract is preserved.
+    """
+    ih, iw = self._ih, self._iw
+    cx_int = self._sf(self._cx)
+    cy_int = self._sf(self._cy)
+
+    cell_spacing = 6.0  # ~one junction per cell
+    ring_r = (r_out_base + r_in_base) / 2.0
+    circumference = 2 * np.pi * ring_r
+    n_junctions = max(12, int(circumference / cell_spacing))
+
+    z_hash = int(abs(self.focal_plane - self.tissue_z) * 100) % 10000
+    rng = np.random.default_rng(self._seed + 4242 + z_hash)
+
+    angles = np.linspace(0, 2 * np.pi, n_junctions, endpoint=False)
+    # Mild angular jitter; cells are tightly packed so spacing is regular.
+    angles += rng.uniform(-0.30, 0.30, n_junctions) * (2 * np.pi / n_junctions)
+
+    span = r_out_base - r_in_base
+    inner_off = 1.5                       # leave space for apical belt
+    outer_off = max(2.5, span * 0.18)     # leave space for basal outline
+
+    # ~6% missing junctions (cell-cell boundary occasionally not in plane).
+    keep = rng.random(n_junctions) > 0.06
+
+    phi = float(np.arcsin(np.clip(
+        (self.focal_plane - self.tissue_z) / max(self.outer_radius, 1e-6),
+        -1, 1)))
+
+    for k in range(n_junctions):
+        if not keep[k]:
+            continue
+        theta = float(angles[k])
+        cos_t, sin_t = np.cos(theta), np.sin(theta)
+        # Use the perturbed boundary so junctions follow the lobed wall.
+        r_out_local = float(self._perturbed_radius(
+            np.array([theta]), phi, r_out_base)[0])
+        r_in_local = float(self._perturbed_radius(
+            np.array([theta]), phi, r_in_base)[0])
+        i_r = r_in_local + inner_off
+        o_r = r_out_local - outer_off
+        if o_r - i_r < 1.5:
+            continue
+        # Per-junction trim — not every junction reaches all the way.
+        i_r += float(rng.uniform(0.0, span * 0.10))
+        o_r -= float(rng.uniform(0.0, span * 0.10))
+        if o_r - i_r < 1.5:
+            continue
+        ix = int(round(cx_int + self._sf(i_r) * cos_t))
+        iy = int(round(cy_int + self._sf(i_r) * sin_t))
+        ox = int(round(cx_int + self._sf(o_r) * cos_t))
+        oy = int(round(cy_int + self._sf(o_r) * sin_t))
+        if not (0 <= ix < iw and 0 <= iy < ih and
+                0 <= ox < iw and 0 <= oy < ih):
+            continue
+        mid_y = (iy + oy) / 2
+        y_frac = mid_y / ih
+        depth_factor = max(0.45, 0.55 + 0.45 * y_frac)
+        # ~0.55-0.65× apical (200) → 95-140 base, with per-junction jitter.
+        val = float(rng.uniform(95, 140) * depth_factor)
+        thickness = max(1, self._s(float(rng.uniform(0.6, 1.0))))
+        cv2.line(img, (ix, iy), (ox, oy), val, thickness, cv2.LINE_AA)
+
+
 def _patched_apply_defocus(self, img):
     """Override SimBase defocus blur for the organoid backend.
 
@@ -427,7 +553,7 @@ def _patched_apply_defocus(self, img):
 
 
 def _bump_shape_perturbation(sim: OrganoidSim) -> None:
-    """v4: amplify shape harmonics so the boundary is visibly lobed.
+    """Amplify shape harmonics for organic, multi-scale lobed boundary.
 
     sim.py samples ``_shape_amp = uniform(-0.06, +0.06)`` which yields a
     near-circular outline (radial CV ≈ 7%).  Real organoid photographs
@@ -435,26 +561,35 @@ def _bump_shape_perturbation(sim: OrganoidSim) -> None:
     organoids; Drost 2018 Nat Rev Cancer review imagery) show CV 15–25%
     with clear finger-like protrusions and lobed outlines.
 
-    We multiply the amplitudes by 3× and add a few high-frequency
-    "lobe" harmonics so the boundary undulates without becoming chaotic.
-    All mode bookkeeping stays consistent with ``_perturbed_radius``.
+    v5: 3× amplitude with 4 mid-freq lobes was a clean cookie-cutter
+    star at every seed.  Relaxed to 1.6× on existing modes plus
+        - 4 mid-freq lobes (freqs 3-6) at amp ±0.05  (broad lobes)
+        - 6 high-freq modes (freqs 14-25) at amp ±0.022  (fine roughness)
+    so the outline carries multi-scale roughness rather than a single
+    dominant lobe count.  All mode bookkeeping stays consistent with
+    ``_perturbed_radius``.
     """
     import numpy as np
     rng = np.random.default_rng(sim._seed + 9090)
-    n_modes = len(sim._shape_amp)
-    # 3× amplitude on existing low-freq modes (pre-existing freqs 2..9)
-    sim._shape_amp = sim._shape_amp.astype(np.float64) * 3.0
-    # Append 4 lobe-scale modes (freqs 3, 4, 5, 6) with moderate amplitude
-    extra_freqs = np.array([3, 4, 5, 6], dtype=int)
-    extra_amp = rng.uniform(-0.07, 0.07, len(extra_freqs))
-    extra_phase_t = rng.uniform(0, 2 * np.pi, len(extra_freqs))
-    extra_phase_p = rng.uniform(0, 2 * np.pi, len(extra_freqs))
-    sim._shape_amp = np.concatenate([sim._shape_amp, extra_amp])
-    sim._shape_freq = np.concatenate([sim._shape_freq, extra_freqs])
+    # 1.6× amplitude on existing low-freq modes (pre-existing freqs 2..9)
+    sim._shape_amp = sim._shape_amp.astype(np.float64) * 1.6
+    # Mid-freq lobes (3-6): broad finger-like protrusions
+    mid_freqs = np.array([3, 4, 5, 6], dtype=int)
+    mid_amp = rng.uniform(-0.05, 0.05, len(mid_freqs))
+    mid_phase_t = rng.uniform(0, 2 * np.pi, len(mid_freqs))
+    mid_phase_p = rng.uniform(0, 2 * np.pi, len(mid_freqs))
+    # High-freq roughness (14-25): per-cell-scale wall undulation,
+    # stops the boundary from reading as a smooth polygon.
+    hi_freqs = np.array([14, 16, 18, 20, 22, 25], dtype=int)
+    hi_amp = rng.uniform(-0.022, 0.022, len(hi_freqs))
+    hi_phase_t = rng.uniform(0, 2 * np.pi, len(hi_freqs))
+    hi_phase_p = rng.uniform(0, 2 * np.pi, len(hi_freqs))
+    sim._shape_amp = np.concatenate([sim._shape_amp, mid_amp, hi_amp])
+    sim._shape_freq = np.concatenate([sim._shape_freq, mid_freqs, hi_freqs])
     sim._shape_phase_theta = np.concatenate(
-        [sim._shape_phase_theta, extra_phase_t])
+        [sim._shape_phase_theta, mid_phase_t, hi_phase_t])
     sim._shape_phase_phi = np.concatenate(
-        [sim._shape_phase_phi, extra_phase_p])
+        [sim._shape_phase_phi, mid_phase_p, hi_phase_p])
 
 
 def _apply_realism_patches(sim: OrganoidSim) -> None:
