@@ -829,3 +829,115 @@ class STEDDepletionDevice(GenericStateDevice):
                     "saturation_factor": self.parse_label(self._current_label),
                 }
             })
+
+
+class _LightSheetAxisDevice(GenericStateDevice):
+    """Base class for the 3 light-sheet alignment axes (Y / TiltX / TiltY).
+
+    Maps to Royer 2016 (AutoPilot 5-axis alignment) and McDole 2018
+    (adaptive imaging mouse embryo) — papers where the light-sheet
+    illumination plane needs continuous alignment with the detection
+    focal plane to avoid stripe artefacts and brightness-gradient
+    illumination.
+
+    Each device exposes 5 quantised offsets (-2/-1/0/+1/+2) in
+    half-unit steps (-1.0 / -0.5 / 0.0 / +0.5 / +1.0) of a normalised
+    misalignment magnitude.  State 2 ("0.0") is the well-aligned
+    default and pushes ``offset=0.0``, so backends without the device
+    wired (or with the device at default) see byte-equivalent renders.
+
+    The renderer hook (``SimBase._apply_lightsheet_envelope``, added
+    in a later wakeup) multiplies the viewport by a 2D envelope:
+      - LightSheetY     -> Gaussian peak shifted laterally by offset_y
+      - LightSheetTiltX -> linear brightness gradient along Y
+                            (sheet pitched so it hits y_top brighter
+                            than y_bot or vice versa)
+      - LightSheetTiltY -> linear brightness gradient along X
+
+    Identity at all-zero state for all 3 axes.
+
+    Bridge protocol:
+        update_state({
+            "<DeviceName>": {
+                "state": "<n>", "label": "<offset string>",
+                "offset": <float in [-1.0, +1.0]>,
+            }
+        })
+    """
+
+    LABEL_TO_OFFSET = {
+        "-1.0": -1.0,
+        "-0.5": -0.5,
+        "0.0": 0.0,
+        "+0.5": +0.5,
+        "+1.0": +1.0,
+    }
+    MODES = {
+        0: "-1.0",
+        1: "-0.5",
+        2: "0.0",
+        3: "+0.5",
+        4: "+1.0",
+    }
+    DEFAULT_STATE = 2
+
+    @classmethod
+    def parse_label(cls, label: str | None) -> float:
+        if not label:
+            return 0.0
+        return cls.LABEL_TO_OFFSET.get(label, 0.0)
+
+    def update_microscope_simulation(self) -> None:
+        bridge = bridge_module.GLOBAL_BRIDGE
+        if bridge is not None:
+            bridge.update_state({
+                self._name: {
+                    "state": str(self._current_state),
+                    "label": self._current_label,
+                    "offset": self.parse_label(self._current_label),
+                }
+            })
+
+
+class LightSheetYDevice(_LightSheetAxisDevice):
+    """Lateral Y offset of the light-sheet illumination peak.
+
+    State 2 ("0.0") is centred (well-aligned). Non-zero states shift
+    the Gaussian illumination envelope's peak away from the FOV centre
+    along the Y axis — the off-peak side of the FOV dims.
+
+    Matches Royer 2016 AutoPilot's first alignment axis.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("LightSheetY", self.MODES)
+        # Default to well-aligned (state 2 = "0.0")
+        self.set_state(self.DEFAULT_STATE)
+
+
+class LightSheetTiltXDevice(_LightSheetAxisDevice):
+    """Tilt of the light sheet about the X axis.
+
+    State 2 is well-aligned (sheet parallel to detection plane).
+    Non-zero states pitch the sheet so it intersects the detection
+    plane along a line, producing a linear brightness gradient along
+    the Y axis of the camera.
+
+    Maps to Royer 2016 / McDole 2018 tilt-X alignment axis.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("LightSheetTiltX", self.MODES)
+        self.set_state(self.DEFAULT_STATE)
+
+
+class LightSheetTiltYDevice(_LightSheetAxisDevice):
+    """Tilt of the light sheet about the Y axis.
+
+    Mirror image of LightSheetTiltX — non-zero states produce a linear
+    brightness gradient along the X axis of the camera.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("LightSheetTiltY", self.MODES)
+        self.set_state(self.DEFAULT_STATE)

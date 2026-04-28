@@ -336,6 +336,81 @@ class SimBase(ABC):
             return np.clip(out, 0, info.max).astype(img.dtype)
         return np.clip(out, 0.0, 1.0).astype(img.dtype)
 
+    def _active_lightsheet_offsets(self) -> tuple:
+        """Return (offset_y, tilt_x, tilt_y) in [-1, +1] from the 3
+        light-sheet alignment-axis devices.  All zero when no devices
+        are registered.
+
+        offset_y: lateral peak shift along Y (Royer 2016 AutoPilot Y axis)
+        tilt_x:   sheet pitched about X -> brightness gradient along Y
+        tilt_y:   sheet pitched about Y -> brightness gradient along X
+        """
+        if not hasattr(self, "state_devices"):
+            return (0.0, 0.0, 0.0)
+        sd = self.state_devices
+
+        def _read(name):
+            d = sd.get(name)
+            if not d:
+                return 0.0
+            v = d.get("offset")
+            if v is not None:
+                return float(v)
+            label = d.get("label") or d.get("Label")
+            try:
+                from virtual_microscope.devices.state import _LightSheetAxisDevice
+                return _LightSheetAxisDevice.parse_label(label)
+            except Exception:
+                return 0.0
+
+        return (_read("LightSheetY"), _read("LightSheetTiltX"),
+                _read("LightSheetTiltY"))
+
+    def _apply_lightsheet_envelope(self, img: np.ndarray) -> np.ndarray:
+        """Multiply viewport by a light-sheet illumination envelope.
+
+        Composes a 2D modulation:
+          envelope(x, y) = gauss(y - cy_off, sigma) × (1 + tiltY × x_n)
+                                                  × (1 + tiltX × y_n)
+        where ``x_n``, ``y_n`` are normalised viewport coordinates
+        in [-1, +1] and ``cy_off = (h/2) + offset_y * h * 0.45`` shifts
+        the Gaussian peak along Y.  ``sigma = h * 0.6`` (broad).
+
+        Brightfield (mode == 0) bypasses — light-sheet illumination
+        only modulates fluorescence emission.
+
+        Identity at all-zero offsets so backends without LightSheet
+        devices wired (or with all 3 devices at default state 2 = 0.0)
+        see byte-equivalent renders.
+        """
+        if getattr(self, "mode", 0) == 0:
+            return img
+        offset_y, tilt_x, tilt_y = self._active_lightsheet_offsets()
+        if (abs(offset_y) < 1e-6 and abs(tilt_x) < 1e-6
+                and abs(tilt_y) < 1e-6):
+            return img
+        h, w = img.shape[:2]
+        yy, xx = np.mgrid[:h, :w].astype(np.float32)
+        # Normalised viewport coords in [-1, +1]
+        x_n = (xx - w / 2.0) / (w / 2.0)
+        y_n = (yy - h / 2.0) / (h / 2.0)
+        # Gaussian Y envelope (peak shifted by offset_y * 0.45)
+        sigma = h * 0.6
+        cy_off = (h / 2.0) + offset_y * h * 0.45
+        env = np.exp(-((yy - cy_off) ** 2) / (2.0 * sigma ** 2))
+        # Multiplicative tilt gradients (small linear terms; max ~30%)
+        env = env * (1.0 + 0.3 * tilt_y * x_n)
+        env = env * (1.0 + 0.3 * tilt_x * y_n)
+        env = np.clip(env, 0.0, 2.0)
+        if img.ndim == 3 and env.ndim == 2:
+            env = env[:, :, None]
+        out = img.astype(np.float32) * env
+        info = (np.iinfo(img.dtype) if np.issubdtype(img.dtype, np.integer)
+                else None)
+        if info is not None:
+            return np.clip(out, 0, info.max).astype(img.dtype)
+        return np.clip(out, 0.0, 1.0).astype(img.dtype)
+
     def _apply_sample_rotation(self, img: np.ndarray) -> np.ndarray:
         """Rotate the viewport in 2D about its centre by the active
         RotationStage angle. Foundation-only: a 2D affine rotation is
@@ -851,6 +926,7 @@ class SimBase(ABC):
         viewport = self._apply_defocus(viewport)
         viewport = self._apply_off_axis_lateral_shift(viewport)
         viewport = self._apply_sample_rotation(viewport)
+        viewport = self._apply_lightsheet_envelope(viewport)
         viewport = self._apply_sim_pattern(viewport)
         viewport = self._apply_pipeline(viewport, exposure)
         viewport = self._apply_exposure(viewport, exposure, intensity)

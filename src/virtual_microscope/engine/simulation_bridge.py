@@ -282,7 +282,10 @@ class SimulationBridge:
         # `_apply_pipeline` which fires per-snap.
         if ("Modality" in dict_state or "DeformableMirror" in dict_state
                 or "RotationStage" in dict_state
-                or "STEDDepletion" in dict_state):
+                or "STEDDepletion" in dict_state
+                or "LightSheetY" in dict_state
+                or "LightSheetTiltX" in dict_state
+                or "LightSheetTiltY" in dict_state):
             invalidate = getattr(self._sim, "_invalidate_render_cache", None)
             if callable(invalidate):
                 invalidate()
