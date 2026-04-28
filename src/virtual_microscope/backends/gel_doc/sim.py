@@ -320,17 +320,35 @@ class GelDocSim:
         self._render_full()
 
     def _compute_lane_geometry(self):
-        """Compute lane positions and widths."""
+        """Compute lane positions and widths.
+
+        v5: per-lane width jitter (~6% σ). Real combs have tooth-width
+        variation from manufacturing tolerance + casting imperfections,
+        so adjacent lanes are visibly NOT pixel-identical in width.
+        Total width is preserved so end-margins stay correct; centres
+        shift slightly accordingly.
+        """
         n = self.n_lanes
         total_margin = 2 * self._lane_margin
         total_gap = (n - 1) * self._lane_gap
         available = 1.0 - total_margin - total_gap
-        self._lane_width = available / n
+        nominal_w = available / n
+        self._lane_width = nominal_w  # kept for back-compat callers
+
+        # Sample per-lane scale factors with mean 1, σ~6%, then renormalise
+        # so the total available width is exactly preserved (no end-margin
+        # drift).
+        scales = self._rng.normal(1.0, 0.06, n)
+        scales = np.clip(scales, 0.85, 1.15)
+        scales = scales / scales.mean()  # preserve total
+        self._lane_widths = nominal_w * scales
 
         self._lane_centers = []
+        x = self._lane_margin
         for i in range(n):
-            cx = self._lane_margin + (i + 0.5) * self._lane_width + i * self._lane_gap
+            cx = x + self._lane_widths[i] / 2
             self._lane_centers.append(cx)
+            x += self._lane_widths[i] + self._lane_gap
 
     def _mw_to_distance(self, mw_kda):
         """Convert molecular weight (kDa) to migration distance (0-1 fraction)."""
@@ -411,8 +429,12 @@ class GelDocSim:
         for lane_idx, (cx_frac, condition) in enumerate(
             zip(self._lane_centers, self._conditions)
         ):
-            lane_left = int((cx_frac - self._lane_width / 2) * iw)
-            lane_right = int((cx_frac + self._lane_width / 2) * iw)
+            # v5: use per-lane width (variable). Falls back to the
+            # uniform width if the new attribute is missing (back-compat).
+            lw = (self._lane_widths[lane_idx]
+                  if hasattr(self, "_lane_widths") else self._lane_width)
+            lane_left = int((cx_frac - lw / 2) * iw)
+            lane_right = int((cx_frac + lw / 2) * iw)
             lane_w = lane_right - lane_left
 
             # Well (loading slot at top) — sharp dark rectangular slot
@@ -774,17 +796,44 @@ class GelDocSim:
         cx = (left + right) // 2
 
         max_size = max(self._ladder)
+        min_size = min(self._ladder)
+        # v5: commercial ladders (NEB 1kb Plus, Thermo PageRuler) have
+        # designed brightness variation — small fragments accumulate
+        # more dye-per-fragment (more ends per unit mass) and reference
+        # bands are intentionally darker. Apparent intensity peaks at
+        # the SMALL end (DNA/EtBr) or at the MID-sized "reference" band
+        # (protein ladders). We use a smooth function biased to small
+        # fragments for DNA, mid-band for protein.
+        log_mw = np.log10([mw for mw in self._ladder])
         for mw in self._ladder:
             dist = self._mw_to_distance(mw) + mig_offset
             dist = np.clip(dist, 0.02, 0.95)
             cy = gel_top + int(dist * gel_h)
 
-            # Size-dependent band height: larger fragments diffuse more
+            # Size-dependent band height: larger fragments diffuse less
+            # (bigger MW = less migration distance = sharper band). v5
+            # also adds a migration-distance term — bands that ran far
+            # diffuse more (longer time in gel = more lateral diffusion).
             size_factor = np.log10(mw) / np.log10(max_size)  # 0..1
-            bh = max(2, int((2.0 + 1.5 * size_factor) * s))
+            bh = max(2, int((2.0 + 1.5 * size_factor + 1.2 * dist) * s))
 
-            # Ladder bands are moderately bright, uniform
-            intensity = 0.65 + rng.uniform(-0.05, 0.05)
+            # v5: per-band intensity profile. Range 0.45-0.95 instead
+            # of flat 0.6-0.7. For agarose: small bands brightest (more
+            # EtBr per fragment for the same loaded mass). For protein:
+            # slight bias toward mid-MW reference bands.
+            lf = float(np.log10(mw))
+            log_min = float(np.log10(min_size))
+            log_max = float(np.log10(max_size))
+            log_norm = (lf - log_min) / max(1e-3, log_max - log_min)
+            if self.gel_type == "agarose":
+                # Brightest at small (log_norm=0), dimmest at large (log_norm=1)
+                base_int = 0.85 - 0.35 * log_norm
+            elif self.gel_type == "western":
+                # PageRuler-style: peak at mid-MW reference band
+                base_int = 0.80 - 0.35 * abs(log_norm - 0.5) * 2
+            else:  # coomassie / generic
+                base_int = 0.75 - 0.20 * abs(log_norm - 0.5) * 2
+            intensity = base_int + rng.uniform(-0.08, 0.08)
             self._draw_band(img, cx, cy, band_w, bh, intensity, rng)
 
     def _draw_sample_lane(self, img, left, right, gel_top, gel_h,
@@ -856,9 +905,13 @@ class GelDocSim:
             dist = np.clip(dist, 0.02, 0.95)
             cy = gel_top + int(dist * gel_h)
 
-            # Size-dependent band height: larger fragments = broader bands
+            # Size-dependent band height: larger fragments = broader bands.
+            # v5 adds migration-distance broadening: bands that ran far
+            # spend more time in the gel and diffuse laterally more, so
+            # bands near the dye-front are visibly thicker than bands
+            # near the wells.
             size_factor = np.log10(max(mw_kda, 1)) / np.log10(max(max_size, 10))
-            bh = max(2, int((2.5 + 2.0 * size_factor) * s))
+            bh = max(2, int((2.5 + 2.0 * size_factor + 1.5 * dist) * s))
 
             # Scale intensity by loading and add per-band noise
             intensity = rel_intensity * loading * (0.85 + rng.uniform(0, 0.3))
