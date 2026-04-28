@@ -140,12 +140,18 @@ class ReactionDiffusionSim(SimBase):
         # trivial U=1/V=0 fixed point — Pearson 1993 §"spiral defects").
         self._seed_perturbation(seed, asymmetric=(preset == "spirals"))
 
-        # Pre-evolve to get interesting patterns. Spots need extra time for
-        # the replication front to fully populate the grid; spirals need
-        # enough time for cores to wind several arms.
-        pre_steps = {"spirals": 4000, "spots": 5000, "stripes": 4000,
-                     "coral": 3000, "mitosis": 3000,
-                     "labyrinth": 2000}.get(preset, 2000)
+        # Pre-evolve to get interesting patterns. Each preset needs enough
+        # PDE time for the seeded perturbations to grow / replicate / spiral
+        # until they fully populate the 512×512 grid — otherwise the
+        # default-mag snap shows half a sparse field of un-developed seeds
+        # next to a flat homogeneous trivial-attractor region.
+        # Empirical convergence (V coverage > 30% AND replication-front past
+        # the grid edge): coral/mitosis/spots all need ~15-20k steps; the
+        # earlier 3-5k values left coral at ~9% coverage and mitosis with
+        # an obvious half-empty hemisphere at the periodic boundary.
+        pre_steps = {"spirals": 8000, "spots": 12000, "stripes": 8000,
+                     "coral": 18000, "mitosis": 15000, "waves": 4000,
+                     "labyrinth": 4000}.get(preset, 4000)
         self._evolve(pre_steps)
 
         # Optogenetic stimulation state
@@ -164,9 +170,17 @@ class ReactionDiffusionSim(SimBase):
         symmetry that nucleates a spiral core, instead of the symmetric
         outward target wave produced by full discs. (Murray 2003,
         Mathematical Biology II, §13.6 "Spiral wave initiation".)
+
+        v4: bumped seed count from 4-10 to 8-16. The 4-10 range was
+        engineered for spiral nucleation (each seed needs space to wind
+        cores) but on slow-replicating presets (coral, mitosis, spots) the
+        sparse seeds left big homogeneous hemispheres trivial-attractor-
+        locked even after ~5k pre-evolve. Denser seeding fills the grid
+        faster without affecting spiral chirality (each asymmetric seed
+        still nucleates one spiral; agents just see more cores).
         """
         rng = np.random.default_rng(seed)
-        n_seeds = rng.integers(4, 10)
+        n_seeds = rng.integers(8, 16)
         for _ in range(n_seeds):
             cx = rng.integers(60, self.width - 60)
             cy = rng.integers(60, self.height - 60)
@@ -573,7 +587,18 @@ class ReactionDiffusionSim(SimBase):
         # nucleates spirals rather than collapsing to U=1 trivial.
         is_spiral = self.F < 0.024 and self.K <= 0.052
         self._seed_perturbation(seed or 42, asymmetric=is_spiral)
-        self._evolve(2000)
+        # Match constructor pre-evolve. Coral / mitosis / spots are the slow
+        # replicating regimes that need extra time to populate the grid.
+        # Detect by F/K parameters since reset() doesn't know the preset name.
+        if self.F > 0.05 and self.K > 0.06:  # coral-like
+            n_pre = 18000
+        elif self.F > 0.03 and self.K > 0.058:  # mitosis-like
+            n_pre = 15000
+        elif self.F < 0.025 and self.K < 0.055:  # spots-like
+            n_pre = 12000
+        else:
+            n_pre = 4000
+        self._evolve(n_pre)
         self._snap_count = 0
         self._time = 0.0
 
