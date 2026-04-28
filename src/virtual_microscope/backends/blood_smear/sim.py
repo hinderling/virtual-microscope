@@ -968,36 +968,78 @@ class BloodSmearSim(SimBase):
         rng_local = np.random.default_rng(idx * 1000 + 42)
 
         if wtype == "neutrophil":
-            n_lobes = rng_local.integers(2, 5)
-            # Wider separation (0.50r) + smaller lobes (0.26r) ensures no overlap
-            # even for 4-lobe cells: min gap = 2×0.50r×sin(45°) - 2×0.26r = 0.188r > 0
-            lobe_r = r * 0.26
-            dist_from_center = r * 0.50
+            # "Sausages on a string" — 3-5 elongated kidney-shaped lobes
+            # joined by thin chromatin filaments. Real PMN nuclei are NOT a
+            # ring of separated balls (the previous renderer's flower-petal
+            # arrangement); they are a CHAIN curling within the cell. References:
+            # Univ Leeds Histology Guide, ASH Image Bank, StatPearls (2024)
+            # "lobes connected by a thin filament that contains no internal
+            # chromatin, giving it the appearance of a solid, dark, thread-like
+            # line".
+            n_lobes = int(rng_local.integers(3, 6))
+            # Lobe geometry: elongated ellipse (a > b), oriented along the chain.
+            lobe_a = r * 0.32        # major (along chain)
+            lobe_b = r * 0.22        # minor (perpendicular)
+            # Chain step: lobes ALMOST TOUCH (centre-to-centre = ~1.4 lobe_a),
+            # connected by a visible chromatin filament between them.
+            step = lobe_a * 1.45
+            # Build a curved chain (Brownian-bridge-style) inside the cell.
+            # Start at the cell centre, take a random initial heading, and
+            # turn ±20-50° between each lobe so the chain curls (and
+            # frequently doubles back into a horseshoe / W shape).
+            heading = rng_local.uniform(0, 2 * np.pi)
+            # Anchor the chain so its bbox sits inside the cell (tilted backward
+            # half a chain length from the cell centre).
+            chain_len = step * (n_lobes - 1)
+            ax = cx - int(0.5 * chain_len * np.cos(heading))
+            ay = cy - int(0.5 * chain_len * np.sin(heading))
             lobe_positions = []
+            lobe_angles = []
+            cur_x, cur_y = float(ax), float(ay)
             for j in range(n_lobes):
-                angle = (2 * np.pi * j / n_lobes) + rng_local.normal(0, 0.12)
-                lx = cx + int(dist_from_center * np.cos(angle))
-                ly = cy + int(dist_from_center * np.sin(angle))
+                # Clamp the lobe centre inside the cell radius (-0.6 r so the
+                # lobe doesn't poke out past the membrane).
+                dx = cur_x - cx
+                dy = cur_y - cy
+                d = np.sqrt(dx * dx + dy * dy)
+                if d > r * 0.6:
+                    cur_x = cx + dx * (r * 0.6) / d
+                    cur_y = cy + dy * (r * 0.6) / d
+                lx = int(round(cur_x))
+                ly = int(round(cur_y))
+                # Per-lobe size jitter (real lobes vary 0.85-1.15× in volume)
+                size_jit = rng_local.uniform(0.85, 1.15)
+                a_j = max(2, int(lobe_a * size_jit))
+                b_j = max(2, int(lobe_b * size_jit))
+                ang_deg = float(np.degrees(heading))
+                cv2.ellipse(img, (lx, ly), (a_j, b_j), ang_deg, 0, 360,
+                            nuc_rgb, -1)
                 lobe_positions.append((lx, ly))
-                cv2.circle(img, (lx, ly), max(2, int(lobe_r)), nuc_rgb, -1)
+                lobe_angles.append(heading)
                 # Heterochromatin clumps + parachromatin gaps inside the lobe
                 self._add_chromatin_texture(
-                    img, lx, ly, lobe_r, nuc_rgb, rng_local
+                    img, lx, ly, max(b_j, int(lobe_b)),
+                    nuc_rgb, rng_local
                 )
-                # Lobe rim (slightly lighter) to emphasise each lobe boundary
+                # Lobe rim (slightly lighter) emphasises each lobe boundary
                 lobe_rim = tuple(min(255, c + 18) for c in nuc_rgb)
-                cv2.circle(img, (lx, ly), max(2, int(lobe_r)), lobe_rim, lt)
+                cv2.ellipse(img, (lx, ly), (a_j, b_j), ang_deg, 0, 360,
+                            lobe_rim, lt)
+                # Advance chain: turn by 25-60° (signed), step forward.
+                turn = rng_local.uniform(0.45, 1.10) * (1 if rng_local.random() < 0.5 else -1)
+                heading += turn
+                cur_x += step * np.cos(heading)
+                cur_y += step * np.sin(heading)
 
-            # Thin chromatin strands connecting adjacent lobes
-            strand_rgb = tuple(min(255, c + 45) for c in nuc_rgb)
-            for j in range(len(lobe_positions)):
+            # Thin DARK chromatin filaments between adjacent lobes (no gaps —
+            # real PMNs show solid dark threads, not cytoplasm pinches).
+            # Strand colour = nuclear colour but slightly lighter, drawn at
+            # internal-scale-aware thickness so it survives PSF + downsample.
+            strand_rgb = tuple(max(0, c - 10) for c in nuc_rgb)
+            for j in range(len(lobe_positions) - 1):
                 p1 = lobe_positions[j]
-                p2 = lobe_positions[(j + 1) % len(lobe_positions)]
-                # Cytoplasm-coloured pinch at the inter-lobe waist makes gap visible
-                mx = (p1[0] + p2[0]) // 2
-                my = (p1[1] + p2[1]) // 2
-                cv2.circle(img, (mx, my), max(1, lt), cyto_rgb, -1)
-                cv2.line(img, p1, p2, strand_rgb, max(1, lt // 2))
+                p2 = lobe_positions[j + 1]
+                cv2.line(img, p1, p2, strand_rgb, max(1, lt))
 
             # Granules (fine pink/lilac)
             if gran_rgb:
@@ -1026,23 +1068,49 @@ class BloodSmearSim(SimBase):
             )
 
         elif wtype == "monocyte":
-            nuc_r = r * 0.50
-            offset = int(nuc_r * 0.55)
-            cv2.circle(img, (cx - offset, cy), max(2, int(nuc_r)),
-                       nuc_rgb, -1)
-            cv2.circle(img, (cx + offset, cy), max(2, int(nuc_r)),
-                       nuc_rgb, -1)
-            # Lighter chromatin bridge
-            lighter_nuc = tuple(min(255, c + 30) for c in nuc_rgb)
-            cv2.circle(img, (cx, cy - int(nuc_r * 0.3)),
-                       max(1, int(nuc_r * 0.45)), lighter_nuc, -1)
-            # Lacy chromatin (monocyte-style — many pale gaps, few clumps)
-            for (lx, ly) in [(cx - offset, cy), (cx + offset, cy)]:
-                self._add_chromatin_texture(
-                    img, lx, ly, nuc_r, nuc_rgb, rng_local,
-                    n_clumps_range=(2, 4), n_pale_range=(4, 7)
-                )
-            # Cytoplasmic vacuoles
+            # Single kidney/horseshoe-shaped nucleus, eccentrically placed,
+            # with PALER chromatin than other WBCs ("soft, spongy, lighter
+            # staining" per StatPearls / labCE / Histology of Leeds). The
+            # previous bilobed renderer was drawing eosinophil morphology —
+            # malaria-audit lesson, sibling-subtype contamination.
+            # Reference shape: ellipse with one circular indentation (bite
+            # taken out by overdrawing in cytoplasm colour at the indent).
+            nuc_a = r * 0.72         # major axis (large, fills ~3:1 N:C)
+            nuc_b = r * 0.55         # minor axis
+            # Eccentric placement (offset from cell centre)
+            ecc_d = rng_local.uniform(0.08, 0.20) * r
+            ecc_t = rng_local.uniform(0, 2 * np.pi)
+            ncx = cx + int(np.cos(ecc_t) * ecc_d)
+            ncy = cy + int(np.sin(ecc_t) * ecc_d)
+            # Random nuclear orientation (+ "bite" direction perpendicular)
+            nuc_ang = rng_local.uniform(0, np.pi)
+            nuc_ang_deg = float(np.degrees(nuc_ang))
+            cv2.ellipse(img, (ncx, ncy), (int(nuc_a), int(nuc_b)),
+                        nuc_ang_deg, 0, 360, nuc_rgb, -1)
+            # Carve the indentation: place a cytoplasm-coloured ellipse
+            # offset perpendicular to the nuclear major axis. This is what
+            # makes the kidney/bean shape — a CONCAVE bite into the nucleus.
+            bite_ang = nuc_ang + np.pi / 2 * (1 if rng_local.random() < 0.5 else -1)
+            bite_dx = np.cos(bite_ang) * nuc_b * 0.85
+            bite_dy = np.sin(bite_ang) * nuc_b * 0.85
+            bite_cx = ncx + int(bite_dx)
+            bite_cy = ncy + int(bite_dy)
+            bite_a = int(nuc_a * 0.65)
+            bite_b = int(nuc_b * 0.85)
+            cv2.ellipse(img, (bite_cx, bite_cy), (bite_a, bite_b),
+                        nuc_ang_deg, 0, 360, cyto_rgb, -1)
+            # Soft nuclear rim (slightly darker outline of the kidney shape)
+            rim_rgb = tuple(max(0, c - 12) for c in nuc_rgb)
+            cv2.ellipse(img, (ncx, ncy), (int(nuc_a), int(nuc_b)),
+                        nuc_ang_deg, 0, 360, rim_rgb, lt)
+            # Lacy/reticulate chromatin — many pale gaps, few clumps. The
+            # texture is the diagnostic "ground glass" / "spongy" appearance.
+            self._add_chromatin_texture(
+                img, ncx, ncy, max(nuc_b, 4.0), nuc_rgb, rng_local,
+                n_clumps_range=(2, 4), n_pale_range=(5, 9)
+            )
+            # Cytoplasmic vacuoles (monocyte signature) — keep the existing
+            # 3 small vacuole pattern.
             vac_r = max(1, s // 2)
             vac_rgb = tuple(min(255, c + 10) for c in cyto_rgb)
             for _ in range(3):
@@ -1051,22 +1119,45 @@ class BloodSmearSim(SimBase):
                 cv2.circle(img, (vx, vy), vac_r, vac_rgb, -1)
 
         elif wtype == "eosinophil":
-            lobe_r = r * 0.35
-            offset = int(r * 0.38)
-            cv2.circle(img, (cx - offset, cy), max(2, int(lobe_r)),
-                       nuc_rgb, -1)
-            cv2.circle(img, (cx + offset, cy), max(2, int(lobe_r)),
-                       nuc_rgb, -1)
-            # Heterochromatin clumps in each lobe (a bit fewer than neutrophil)
-            for (lx, ly) in [(cx - offset, cy), (cx + offset, cy)]:
+            # Bilobed nucleus with two POTATO-SHAPED (elongated ovoid) lobes
+            # joined by a visible thick chromatin bridge. ~80 % of eosinophils
+            # show this classic shape (Blood Project; ASH Image Bank). Lobes
+            # are round-to-ovoid with dense compact chromatin. The previous
+            # renderer drew two perfect circles — looked like a snowman, not
+            # a potato pair.
+            lobe_a = r * 0.40        # major (along bridge axis)
+            lobe_b = r * 0.30        # minor
+            # Random orientation of the bridge axis (0-180°)
+            bridge_ang = rng_local.uniform(0, np.pi)
+            ang_deg = float(np.degrees(bridge_ang))
+            offset = r * 0.40
+            ox = np.cos(bridge_ang) * offset
+            oy = np.sin(bridge_ang) * offset
+            l1 = (cx - int(ox), cy - int(oy))
+            l2 = (cx + int(ox), cy + int(oy))
+            # Per-lobe size jitter (the two lobes are NOT perfectly equal —
+            # ~10-20 % size variation is normal)
+            sj1 = rng_local.uniform(0.90, 1.10)
+            sj2 = rng_local.uniform(0.90, 1.10)
+            cv2.ellipse(img, l1,
+                        (max(2, int(lobe_a * sj1)),
+                         max(2, int(lobe_b * sj1))),
+                        ang_deg, 0, 360, nuc_rgb, -1)
+            cv2.ellipse(img, l2,
+                        (max(2, int(lobe_a * sj2)),
+                         max(2, int(lobe_b * sj2))),
+                        ang_deg, 0, 360, nuc_rgb, -1)
+            # Heterochromatin clumps in each lobe (dense, compact chromatin)
+            for (lx, ly) in [l1, l2]:
                 self._add_chromatin_texture(
-                    img, lx, ly, lobe_r, nuc_rgb, rng_local,
+                    img, lx, ly, lobe_b, nuc_rgb, rng_local,
                     n_clumps_range=(2, 5), n_pale_range=(1, 3)
                 )
-            # Chromatin bridge
-            bridge_rgb = tuple(min(255, c + 10) for c in nuc_rgb)
-            cv2.line(img, (cx - offset, cy), (cx + offset, cy),
-                     bridge_rgb, lt)
+            # Visible chromatin bridge — slightly darker than nucleus so it
+            # reads as a real connecting strand, drawn at full lobe-rim
+            # thickness so it survives PSF + downsample.
+            bridge_rgb = tuple(max(0, c - 8) for c in nuc_rgb)
+            cv2.line(img, l1, l2, bridge_rgb, max(2, lt + 1))
 
             # Eosinophil granules: LARGE, coarse, densely packed orange-red.
             # Real eosinophil granules are REFRACTILE — variable size, variable
@@ -1084,10 +1175,13 @@ class BloodSmearSim(SimBase):
                         d = np.sqrt((gx - cx) ** 2 + (gy - cy) ** 2)
                         if d < r * 0.90:
                             d_lobe1 = np.sqrt(
-                                (gx - (cx - offset)) ** 2 + (gy - cy) ** 2)
+                                (gx - l1[0]) ** 2 + (gy - l1[1]) ** 2)
                             d_lobe2 = np.sqrt(
-                                (gx - (cx + offset)) ** 2 + (gy - cy) ** 2)
-                            if d_lobe1 > lobe_r * 0.8 and d_lobe2 > lobe_r * 0.8:
+                                (gx - l2[0]) ** 2 + (gy - l2[1]) ** 2)
+                            # Avoid placing granules on top of either lobe.
+                            # Use lobe_b (minor axis) as exclusion radius; close
+                            # enough since granules sample isotropically.
+                            if d_lobe1 > lobe_b * 0.95 and d_lobe2 > lobe_b * 0.95:
                                 # Per-granule size + color jitter
                                 size_jit = rng_local.uniform(0.7, 1.3)
                                 color_jit = rng_local.uniform(0.85, 1.15)
@@ -1156,45 +1250,87 @@ class BloodSmearSim(SimBase):
             rng_local = np.random.default_rng(i * 1000 + 42)
 
             if wtype == "neutrophil":
-                n_lobes = rng_local.integers(2, 5)
-                lobe_r = r * 0.30
-                dist_from_center = r * 0.48
+                # Mirror BF chain layout (sausage chain with strands), so the
+                # nuclei-aux fluorescence channel agrees with the BF nucleus.
+                n_lobes = int(rng_local.integers(3, 6))
+                lobe_a = r * 0.32
+                lobe_b = r * 0.22
+                step = lobe_a * 1.45
+                heading = rng_local.uniform(0, 2 * np.pi)
+                chain_len = step * (n_lobes - 1)
+                ax = cx - int(0.5 * chain_len * np.cos(heading))
+                ay = cy - int(0.5 * chain_len * np.sin(heading))
+                cur_x, cur_y = float(ax), float(ay)
+                lobe_pts = []
                 for j in range(n_lobes):
-                    angle = (2 * np.pi * j / n_lobes) + rng_local.normal(0, 0.15)
-                    lx = cx + int(dist_from_center * np.cos(angle))
-                    ly = cy + int(dist_from_center * np.sin(angle))
-                    cv2.circle(img, (lx, ly), max(2, int(lobe_r)), nuc_bright, -1)
+                    dx = cur_x - cx
+                    dy = cur_y - cy
+                    d = np.sqrt(dx * dx + dy * dy)
+                    if d > r * 0.6:
+                        cur_x = cx + dx * (r * 0.6) / d
+                        cur_y = cy + dy * (r * 0.6) / d
+                    lx = int(round(cur_x))
+                    ly = int(round(cur_y))
+                    sj = rng_local.uniform(0.85, 1.15)
+                    a_j = max(2, int(lobe_a * sj))
+                    b_j = max(2, int(lobe_b * sj))
+                    cv2.ellipse(img, (lx, ly), (a_j, b_j),
+                                float(np.degrees(heading)), 0, 360,
+                                nuc_bright, -1)
+                    lobe_pts.append((lx, ly))
+                    turn = rng_local.uniform(0.45, 1.10) * (1 if rng_local.random() < 0.5 else -1)
+                    heading += turn
+                    cur_x += step * np.cos(heading)
+                    cur_y += step * np.sin(heading)
+                # Connecting strands
+                for j in range(len(lobe_pts) - 1):
+                    cv2.line(img, lobe_pts[j], lobe_pts[j + 1],
+                             nuc_bright, max(1, s // 2))
 
             elif wtype == "lymphocyte":
                 nuc_r = r * 0.75
                 cv2.circle(img, (cx, cy), max(2, int(nuc_r)), nuc_bright, -1)
 
             elif wtype == "monocyte":
-                nuc_r = r * 0.50
-                offset = int(nuc_r * 0.55)
-                cv2.circle(
-                    img, (cx - offset, cy), max(2, int(nuc_r)), nuc_bright, -1
-                )
-                cv2.circle(
-                    img, (cx + offset, cy), max(2, int(nuc_r)), nuc_bright, -1
-                )
-                cv2.circle(
-                    img,
-                    (cx, cy - int(nuc_r * 0.3)),
-                    max(1, int(nuc_r * 0.35)),
-                    nuc_bright * 0.4,
-                    -1,
-                )
+                # Single kidney/bean-shaped nucleus — mirror the new BF
+                # rendering. Eccentric ellipse with cytoplasm-coloured
+                # indentation = aux channel zero (nucleus absent at indent).
+                nuc_a = r * 0.72
+                nuc_b = r * 0.55
+                ecc_d = rng_local.uniform(0.08, 0.20) * r
+                ecc_t = rng_local.uniform(0, 2 * np.pi)
+                ncx = cx + int(np.cos(ecc_t) * ecc_d)
+                ncy = cy + int(np.sin(ecc_t) * ecc_d)
+                nuc_ang = rng_local.uniform(0, np.pi)
+                nuc_ang_deg = float(np.degrees(nuc_ang))
+                cv2.ellipse(img, (ncx, ncy), (int(nuc_a), int(nuc_b)),
+                            nuc_ang_deg, 0, 360, nuc_bright, -1)
+                # Bite (indentation) — fill with 0
+                bite_ang = nuc_ang + np.pi / 2 * (1 if rng_local.random() < 0.5 else -1)
+                bite_dx = np.cos(bite_ang) * nuc_b * 0.85
+                bite_dy = np.sin(bite_ang) * nuc_b * 0.85
+                bite_cx = ncx + int(bite_dx)
+                bite_cy = ncy + int(bite_dy)
+                cv2.ellipse(img, (bite_cx, bite_cy),
+                            (int(nuc_a * 0.65), int(nuc_b * 0.85)),
+                            nuc_ang_deg, 0, 360, 0, -1)
 
             elif wtype == "eosinophil":
-                lobe_r = r * 0.32
-                offset = int(r * 0.48)
-                cv2.circle(
-                    img, (cx - offset, cy), max(2, int(lobe_r)), nuc_bright, -1
-                )
-                cv2.circle(
-                    img, (cx + offset, cy), max(2, int(lobe_r)), nuc_bright, -1
-                )
+                # Bilobed potato-shaped lobes joined by visible bridge.
+                lobe_a = r * 0.40
+                lobe_b = r * 0.30
+                bridge_ang = rng_local.uniform(0, np.pi)
+                ang_deg = float(np.degrees(bridge_ang))
+                offset = r * 0.40
+                ox = np.cos(bridge_ang) * offset
+                oy = np.sin(bridge_ang) * offset
+                l1 = (cx - int(ox), cy - int(oy))
+                l2 = (cx + int(ox), cy + int(oy))
+                cv2.ellipse(img, l1, (int(lobe_a), int(lobe_b)),
+                            ang_deg, 0, 360, nuc_bright, -1)
+                cv2.ellipse(img, l2, (int(lobe_a), int(lobe_b)),
+                            ang_deg, 0, 360, nuc_bright, -1)
+                cv2.line(img, l1, l2, nuc_bright, max(1, s // 2))
 
             elif wtype == "basophil":
                 # Bilobed nucleus, largely obscured by granules in BF
