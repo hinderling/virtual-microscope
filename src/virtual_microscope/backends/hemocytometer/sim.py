@@ -202,26 +202,69 @@ class HemocytometerSim:
                 # low Trypan accumulation) through mid-blue to deep navy
                 # (long dead, full intracellular Trypan binding).  v3
                 # used (0.7, 1.1) which clustered near deep navy; v4
-                # uses Beta(2,1.4) over [0.35, 1.20] — biased toward the
-                # deep-stain end (most dead cells in a typical assay are
-                # fully stained) but with a meaningful pale tail (~15%
-                # below k=0.65) per Strober (2001 Curr Protoc Immunol
-                # Trypan exclusion) "graded uptake" descriptions.
-                "dye_intensity": float(0.35 + 0.85 * self.rng.beta(2.0, 1.4)),
+                # used Beta(2,1.4) over [0.35, 1.20] which produced a
+                # ~15% pale tail.  v5 lifts the lower bound to 0.55:
+                # the very-pale tail at k≤0.5 produced cells with
+                # luminance ~130 against background ~190 — an analyst
+                # would call those "ambiguous" and exclude rather than
+                # call dead, so they shouldn't be a meaningful fraction
+                # of dead-classified cells in graded image data.
+                "dye_intensity": float(0.55 + 0.65 * self.rng.beta(2.0, 1.4)),
                 "is_clumped": is_clumped,
             })
             placed += 1
 
-        def _check_overlap(x, y, radius, min_gap=1.5):
+        def _check_overlap(x, y, radius, min_gap=0.0):
+            # v5: min_gap default reduced from 1.5 to 0.0. The 1.5-px
+            # buffer pushed cells apart enough to flatten the
+            # nearest-neighbour distribution (CV~0.20 — Matérn-III-ish
+            # uniformity). Real cell suspensions sediment as a clustered
+            # Poisson process (Cox/Thomas), with NN CV >0.5. Allowing
+            # tangent-touching singles + the loose-cluster pool below
+            # restores multi-scale heterogeneity.
             for c in self._cells:
                 dist = np.sqrt((x - c["x"])**2 + (y - c["y"])**2)
                 if dist < radius + c["radius"] + min_gap:
                     return True
             return False
 
-        # Place single cells (with normal spacing)
-        for _ in range(n_single * 30):
-            if placed >= n_single:
+        # Place single cells. v5: a fraction of "singles" sediment as
+        # loose clusters around a few centres (real suspensions show
+        # convective-current pooling that's tighter than uniformly
+        # random placement but looser than the touching `is_clumped`
+        # cells above). The remainder go down as Poisson-random
+        # (no min_gap).
+        loose_frac = 0.35
+        n_loose = int(n_single * loose_frac)
+        n_random = n_single - n_loose
+
+        # Loose-cluster centres: one centre per ~12-20 loose cells
+        n_centres = max(1, n_loose // self.rng.randint(12, 20))
+        centres = []
+        for _ in range(n_centres):
+            cx = self.rng.uniform(margin + 30, self.width - margin - 30)
+            cy = self.rng.uniform(margin + 30, self.height - margin - 30)
+            centres.append((cx, cy))
+
+        # Place loose-cluster cells (Gaussian around a centre, σ ~30 px)
+        for _ in range(n_loose * 30):
+            if placed >= n_loose:
+                break
+            cx, cy = centres[self.rng.randint(0, len(centres))]
+            x = cx + self.rng.normal(0, 30)
+            y = cy + self.rng.normal(0, 30)
+            if not (margin <= x <= self.width - margin and
+                    margin <= y <= self.height - margin):
+                continue
+            radius = self.rng.uniform(min_r, max_r)
+            if _check_overlap(x, y, radius):
+                continue
+            _place_cell(x, y, radius)
+
+        # Place purely random singles (no clustering, no min_gap)
+        target = placed + n_random
+        for _ in range(n_random * 30):
+            if placed >= target:
                 break
             x = self.rng.uniform(margin, self.width - margin)
             y = self.rng.uniform(margin, self.height - margin)
@@ -269,7 +312,7 @@ class HemocytometerSim:
         self._bf_image = self._render_bf()
         self._tb_image = self._render_trypan_blue()
 
-    def _make_background(self, seed_offset, base=CHAMBER_BG, vignette_strength=0.12):
+    def _make_background(self, seed_offset, base=CHAMBER_BG, vignette_strength=0.22):
         """Build a 3-channel BGR background with illumination falloff,
         scratches, dust, and a few debris specks (lint, bubbles).
 
@@ -285,7 +328,11 @@ class HemocytometerSim:
         cx = self.width / 2 + rng_tex.uniform(-30, 30)
         cy = self.height / 2 + rng_tex.uniform(-30, 30)
         r2 = (X - cx) ** 2 + (Y - cy) ** 2
-        sigma = max(self.width, self.height) * 0.55
+        # v5: sigma tightened from 0.55→0.38 max(H,W). At 0.55 the
+        # falloff was so broad it produced ~6% corner darkening despite
+        # vignette_strength=0.12; real Köhler-illuminated chambers show
+        # 15-20%. With sigma=0.38 + strength=0.22, corners drop ~14-18%.
+        sigma = max(self.width, self.height) * 0.38
         falloff = np.exp(-r2 / (2 * sigma ** 2)).astype(np.float32)
         gray = gray * (1.0 - vignette_strength) + gray * vignette_strength * falloff
 
@@ -534,11 +581,18 @@ class HemocytometerSim:
                 # background luminance (~170 BGR) but with the same hue
                 # angle, matching the gradual blue → background fadeout
                 # that real Trypan blue shows in fresh-killed cells.
-                k = float(np.clip(c["dye_intensity"], 0.35, 1.20))
+                k = float(np.clip(c["dye_intensity"], 0.55, 1.20))
                 # Map k linearly to interpolation weight w ∈ [0.0, 1.0]
-                # (k=0.35 → w=0; k=1.20 → w=1).  w<~0.4 = pale lavender.
-                w = (k - 0.35) / 0.85
-                pale = np.array([170, 110, 90], dtype=np.float32)  # BGR pale steel-blue
+                # (k=0.55 → w=0; k=1.20 → w=1).
+                w = (k - 0.55) / 0.65
+                # v5: pale endpoint darkened from [170,110,90]
+                # (luminance ~125, near background 192) to [125,75,55]
+                # (luminance ~85). Real lightly-stained TB-positive
+                # cells are still distinctly darker than background;
+                # the previous endpoint produced cells indistinguishable
+                # from live cells at low dye_intensity, which an agent
+                # would fail to count as dead.
+                pale = np.array([125, 75, 55], dtype=np.float32)  # BGR mid steel-blue
                 body_col = pale * (1.0 - w) + TB_DEAD_BODY * w
                 # Slight extra darkening when fully stained.
                 if w > 0.7:
