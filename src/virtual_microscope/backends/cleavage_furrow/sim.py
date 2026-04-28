@@ -50,7 +50,17 @@ from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 class CleavageFurrowSim(SimBase):
     """Dividing cells with actomyosin contractile ring + ingressing furrow."""
 
-    continuous = True
+    # Frame-driven (NOT wall-clock-driven) — same fix pattern as
+    # pollen_tube (51b277a) and yeast (a3e72c4). Agent reported ch655
+    # cleavage_furrow frozen with all cells already completed
+    # cytokinesis: at 10 ticks/sec with 0.3 px/step ingression, rings
+    # shrink to scission in ~6 wall-clock seconds. Long queue-wait
+    # between serve and connect leaves the agent looking at a static
+    # post-cytokinesis world (myosin rings == 0 because
+    # _has_completed; BF dumbbells fully separated).
+    # ``continuous=False`` keeps engine off; ``auto_step=True``
+    # advances one sim-step per snap.
+    continuous = False
     _default_temperature = 20.0
 
     def __init__(
@@ -76,7 +86,7 @@ class CleavageFurrowSim(SimBase):
             width=world_size, height=world_size,
             viewport_width=viewport_width, viewport_height=viewport_height,
             seed=seed, internal_scale=internal_scale, fixed_dt=fixed_dt,
-            auto_step=False, snaps_per_step=1,
+            auto_step=True, snaps_per_step=1,
             mode_map={
                 ("Electra1(402/454)", "CYAN"): 0,         # brightfield
                 ("mScarlet3(569/582)", "ORANGE"): 1,      # myosin-mRFP
