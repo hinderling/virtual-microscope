@@ -12,6 +12,28 @@ v1 realism (2026-04-25):
     cytoplasm strands trailing into the gap) so the ragged-edge signature
     of a real torn monolayer is visible at 10x without breaking the
     bounded Voronoi tessellation.
+
+v2 realism (2026-04-28):
+  - Leading-edge lamellipodia: per-edge-cell broad fan-shaped dark
+    protrusions extending 4-12 wpx into the gap (Tks5/BEAS-2B figure;
+    Jonkman 2014 Fig 2; clyte.tech protocol). Fans rendered in BF at
+    ~120 grey (darker than 158 substrate, lighter than ~95 cell-body)
+    so the dim-protrusion-against-bright-glass phase-contrast signal
+    reads at 10× and 40×.
+  - Leader cells: 15-25% of edge cells displaced 10-20 wpx into the
+    gap, drawn as elongated dark ellipses with their own nucleus
+    (DAPI) and membrane outline (membrane channel) so the multi-
+    channel story is consistent — these are the "outrunner" cells the
+    real scratch-assay literature highlights as detached migration
+    leaders ahead of the collective front.
+  - Edge-cell elongation: short dark stress-fibre striations drawn
+    inside the cytoplasm of edge cells, oriented along the migration
+    axis (perpendicular to the wound edge). Real phase-contrast shows
+    cells aligned toward the wound centre with prominent F-actin
+    bundles running edge-to-rear (clyte.tech; Jonkman 2014). Without
+    this, every edge cell is a perfect Voronoi hexagon with no major
+    axis — the bulk-monolayer "lattice-regular spacing" cheap-fakes
+    signal that the v1 substrate stripe didn't address.
 """
 
 BACKEND_INFO = {
@@ -67,6 +89,319 @@ def create_sim(n_cells=100, seed=42, wound_width=120, migration_speed=2.0, width
     return sim
 
 
+def _select_edge_cells(sim, region, max_dist=40.0):
+    """Return per-side lists of (idx, x, y) for cells within ``max_dist``
+    world-px outside the wound mask, sorted along the wound's long axis.
+
+    Used for leading-edge protrusion drawing. Only alive cells are returned.
+    """
+    shape, center, size = region
+    if shape != "rectangle":
+        return [], []
+    cx, cy = center
+    ww, hh = size
+    xL = cx - ww / 2.0
+    xR = cx + ww / 2.0
+    xs = sim.centers[:, 0]
+    ys = sim.centers[:, 1]
+    alive = sim.alive
+    left = []
+    right = []
+    for i in range(sim.n_cells):
+        if not alive[i]:
+            continue
+        x, y = xs[i], ys[i]
+        if abs(y - cy) > hh / 2.0:
+            continue
+        if (x < xL) and (x > xL - max_dist):
+            left.append((i, float(x), float(y)))
+        elif (x > xR) and (x < xR + max_dist):
+            right.append((i, float(x), float(y)))
+    left.sort(key=lambda t: t[2])
+    right.sort(key=lambda t: t[2])
+    return left, right
+
+
+def _draw_lamellipodia_bf(out, sim, region, edge_left, edge_right):
+    """Draw fan-shaped lamellipodial protrusions extending into the wound.
+
+    Real scratch-assay phase-contrast at the leading edge shows broad,
+    actin-rich, dark fan-shapes pointing into the gap (Tks5/BEAS-2B
+    high-mag figure; Jonkman 2014 Cell Adh Migr Fig 2). Lamellipodia
+    are darker than the bare substrate but lighter than the cell body
+    (~120 grey on a 158 substrate / 90 cell-body scale).
+    """
+    s = sim.internal_scale
+    rng = np.random.default_rng(int(getattr(sim, "seed", 0)) + 4747)
+    h_i, w_i = out.shape[:2]
+    shape, (cx, cy), (ww, hh) = region
+    xL = cx - ww / 2.0
+    xR = cx + ww / 2.0
+
+    for edge_list, sgn, x_anchor in (
+        (edge_left, +1, xL),
+        (edge_right, -1, xR),
+    ):
+        for (idx, x, y) in edge_list:
+            # Skip ~20% of edge cells to avoid the "every cell extends
+            # a fan" overdrawn look — real fronts have lamellipodia on
+            # most but not all leading cells (Jonkman 2014 Fig 2).
+            if rng.random() < 0.20:
+                continue
+            # Fan length 7-18 wpx into wound; width 14-26 wpx perpendicular.
+            # Real lamellipodia at the wound edge are 20-50 µm long and
+            # ~30-80 µm wide (Burnette 2011 JCB; Tks5/BEAS-2B figure);
+            # at our ~1 µm/wpx scale that is ~20 wpx so we sit at the
+            # lower end of literature to leave room for the
+            # leader-cell fans without occluding the substrate stripe.
+            length_w = rng.uniform(7.0, 18.0)
+            width_w = rng.uniform(14.0, 26.0)
+            # Anchor at the wound edge directly in line with the cell
+            # centre, slightly offset by ±1-3 wpx to avoid a perfect
+            # row-of-fans.
+            ax = x_anchor + sgn * rng.uniform(-1.5, 0.0)
+            ay = y + rng.uniform(-3.0, 3.0)
+            # Tip of the fan (centre of the leading lobe).
+            tip_x = ax + sgn * length_w
+            tip_y = ay + rng.uniform(-1.0, 1.0)
+            # Convert to internal-scale ints.
+            ax_i = int(ax * s); ay_i = int(ay * s)
+            tip_x_i = int(tip_x * s); tip_y_i = int(tip_y * s)
+            # Lamellipodium colour — darker than 158 substrate (~+50
+            # below) but lighter than ~80 cell-body so it reads as
+            # protrusion, not cell. Real phase-contrast lamellipodia
+            # show up as ~30-50 grey-level dimmer than substrate
+            # (Tks5/BEAS-2B figure; Jonkman 2014 Fig 2 inset).
+            lam_gray = int(rng.integers(95, 125))
+            # Draw fan as a filled ellipse oriented along the migration
+            # axis. cv2.ellipse takes (center, axes, angle, startAngle,
+            # endAngle). Use a shallow tapered ellipse to mimic the
+            # fan profile, then a darker leading edge line to define
+            # the outer boundary.
+            ellipse_cx = int((ax + sgn * length_w * 0.5) * s)
+            ellipse_cy = int(ay * s)
+            axes_a = max(2, int(length_w * 0.55 * s))  # along migration axis
+            axes_b = max(2, int(width_w * 0.5 * s))    # perpendicular
+            cv2.ellipse(
+                out,
+                (ellipse_cx, ellipse_cy),
+                (axes_a, axes_b),
+                0, 0, 360,
+                (lam_gray, lam_gray, lam_gray) if out.ndim == 3 else lam_gray,
+                -1, cv2.LINE_AA,
+            )
+            # Rim — the leading edge of a phase-contrast lamellipodium
+            # is slightly darker (Becke-ring effect on the membrane).
+            rim_gray = max(60, lam_gray - 35)
+            cv2.ellipse(
+                out,
+                (ellipse_cx, ellipse_cy),
+                (axes_a, axes_b),
+                0,
+                # Draw only the gap-facing half of the rim arc so the
+                # rear (cell-body side) blends into the cytoplasm.
+                90 if sgn > 0 else -90,
+                270 if sgn > 0 else 90,
+                (rim_gray, rim_gray, rim_gray) if out.ndim == 3 else rim_gray,
+                max(1, s // 2), cv2.LINE_AA,
+            )
+            # Sub-resolution actin-bundle striations within the fan,
+            # radiating from the cell-body anchor toward the leading
+            # edge — mimics the parallel-bundle texture visible on
+            # high-mag phase-contrast lamellipodia.
+            n_striae = int(rng.integers(2, 5))
+            stria_gray = max(80, lam_gray - 25)
+            for _ in range(n_striae):
+                ox = ax + rng.uniform(0.5, length_w - 0.5) * sgn
+                oy = ay + rng.uniform(-width_w * 0.4, width_w * 0.4)
+                ex = ox + sgn * rng.uniform(1.0, 3.0)
+                ey = oy + rng.uniform(-0.6, 0.6)
+                cv2.line(
+                    out,
+                    (int(ox * s), int(oy * s)),
+                    (int(ex * s), int(ey * s)),
+                    (stria_gray, stria_gray, stria_gray)
+                    if out.ndim == 3 else stria_gray,
+                    max(1, s // 3), cv2.LINE_AA,
+                )
+
+
+def _draw_leader_cells_bf(out, sim, region, edge_left, edge_right):
+    """Draw a small sub-population of cells displaced into the wound gap.
+
+    Real scratch assays show occasional "leader cells" several cell
+    diameters ahead of the collective front (clyte.tech protocol;
+    PMC10514857 sector analysis). These are NOT lamellipodia — they
+    are full elongated cell bodies with a nucleus that pulled away
+    from the monolayer. Drawing 1-2 per side at ~12-22 wpx into the
+    wound on a 140-wpx wound gives the diagnostic "outrunner" cue
+    without occluding the bright substrate stripe.
+    """
+    s = sim.internal_scale
+    rng = np.random.default_rng(int(getattr(sim, "seed", 0)) + 1313)
+    leader_records = []
+    shape, (cx, cy), (ww, hh) = region
+    xL = cx - ww / 2.0
+    xR = cx + ww / 2.0
+
+    for edge_list, sgn, x_anchor in (
+        (edge_left, +1, xL),
+        (edge_right, -1, xR),
+    ):
+        if not edge_list:
+            continue
+        n_leaders = max(1, int(round(len(edge_list) * 0.18)))
+        chosen = rng.choice(len(edge_list), size=min(n_leaders, len(edge_list)),
+                            replace=False)
+        for k in chosen:
+            idx, x, y = edge_list[int(k)]
+            forward = rng.uniform(10.0, 22.0)
+            lcx = x_anchor + sgn * forward
+            lcy = y + rng.uniform(-3.0, 3.0)
+            # Long axis ~10-16 wpx (elongated migrating cell), short
+            # axis ~5-8 wpx — major axis aligned with migration.
+            major = rng.uniform(10.0, 16.0)
+            minor = rng.uniform(4.5, 7.0)
+            tilt = rng.normal(0, 8.0)  # degrees off horizontal
+            angle = 0.0 + tilt  # major axis aligned with x (migration dir)
+            cell_gray = int(rng.integers(85, 115))
+            # Body
+            cv2.ellipse(
+                out,
+                (int(lcx * s), int(lcy * s)),
+                (max(3, int(major * 0.5 * s)),
+                 max(2, int(minor * 0.5 * s))),
+                angle, 0, 360,
+                (cell_gray, cell_gray, cell_gray) if out.ndim == 3 else cell_gray,
+                -1, cv2.LINE_AA,
+            )
+            # Brighter membrane rim (phase-contrast cell outline ~+25)
+            rim_gray = min(225, cell_gray + 60)
+            cv2.ellipse(
+                out,
+                (int(lcx * s), int(lcy * s)),
+                (max(3, int(major * 0.5 * s)),
+                 max(2, int(minor * 0.5 * s))),
+                angle, 0, 360,
+                (rim_gray, rim_gray, rim_gray) if out.ndim == 3 else rim_gray,
+                max(1, s // 2), cv2.LINE_AA,
+            )
+            # Nucleus — small dark disc near the trailing pole.
+            nuc_off_x = -sgn * major * 0.18  # toward the rear (monolayer side)
+            nuc_x = int((lcx + nuc_off_x) * s)
+            nuc_y = int(lcy * s)
+            nuc_r = max(2, int(minor * 0.35 * s))
+            nuc_gray = max(30, cell_gray - 50)
+            cv2.circle(out, (nuc_x, nuc_y), nuc_r,
+                       (nuc_gray, nuc_gray, nuc_gray) if out.ndim == 3 else nuc_gray,
+                       -1, cv2.LINE_AA)
+            # Front-of-cell lamellipodium (already moving forward, so
+            # the leader has a fan on its leading pole).
+            fan_x = lcx + sgn * major * 0.55
+            fan_gray = int(rng.integers(120, 145))
+            cv2.ellipse(
+                out,
+                (int(fan_x * s), int(lcy * s)),
+                (max(2, int(major * 0.32 * s)),
+                 max(2, int(minor * 0.65 * s))),
+                angle, 0, 360,
+                (fan_gray, fan_gray, fan_gray) if out.ndim == 3 else fan_gray,
+                -1, cv2.LINE_AA,
+            )
+            leader_records.append({
+                "x": float(lcx),
+                "y": float(lcy),
+                "major_w": float(major),
+                "minor_w": float(minor),
+                "angle_deg": float(angle),
+                "cell_gray": cell_gray,
+                "side": "L" if sgn > 0 else "R",
+            })
+    return leader_records
+
+
+def _draw_edge_cell_striations_bf(out, sim, region, edge_left, edge_right):
+    """Stress-fibre striations across the rear edge cells, perpendicular
+    to the wound — gives the elongation/alignment cue the literature
+    highlights (clyte.tech) without rebuilding the Voronoi tessellation.
+    """
+    s = sim.internal_scale
+    rng = np.random.default_rng(int(getattr(sim, "seed", 0)) + 6262)
+    shape, (cx, cy), (ww, hh) = region
+
+    for edge_list, sgn in ((edge_left, +1), (edge_right, -1)):
+        for (idx, x, y) in edge_list:
+            # 2-4 short dark striations inside each edge cell, oriented
+            # along the migration axis. Length 4-9 wpx, internal-scale
+            # thickness so they survive PSF + downsample.
+            n_str = int(rng.integers(2, 5))
+            for _ in range(n_str):
+                # Anchor inside the cell body — rear-facing offset (away
+                # from wound) by 4-10 wpx, ±5 wpx perpendicular.
+                ox = x + (-sgn) * rng.uniform(4.0, 11.0)
+                oy = y + rng.uniform(-5.0, 5.0)
+                length = rng.uniform(4.0, 9.0)
+                # Mostly aligned with migration axis (small tilt).
+                tilt = rng.normal(0, 0.18)
+                dx = sgn * length * np.cos(tilt)
+                dy = length * np.sin(tilt)
+                gray = int(rng.integers(55, 90))
+                cv2.line(
+                    out,
+                    (int(ox * s), int(oy * s)),
+                    (int((ox + dx) * s), int((oy + dy) * s)),
+                    (gray, gray, gray) if out.ndim == 3 else gray,
+                    max(1, s // 3), cv2.LINE_AA,
+                )
+
+
+def _stamp_leaders_dapi(base_img, sim, leaders):
+    """Paint leader-cell nuclei onto the DAPI channel so the multi-channel
+    story is consistent: a leader cell visible in BF must also show as
+    a faint nucleus in DAPI at the same x,y.
+    """
+    if not leaders:
+        return base_img
+    s = sim.internal_scale
+    out = base_img.copy()
+    for L in leaders:
+        nuc_off_x = (-1.0 if L["side"] == "L" else 1.0) * L["major_w"] * 0.18
+        nx = int((L["x"] + nuc_off_x) * s)
+        ny = int(L["y"] * s)
+        nr = max(2, int(L["minor_w"] * 0.35 * s))
+        # DAPI is a fluorescence channel — on this DV-wrapper the BF
+        # cache is colour BGR but DAPI _nuc_full is also RGB-ish stack;
+        # paint a dim red-channel-zero blue-ish nucleus value (DAPI tint
+        # is applied downstream). Use a moderate intensity so the
+        # leader nucleus is visible but doesn't dominate the panel.
+        if out.ndim == 3:
+            cv2.circle(out, (nx, ny), nr, (45, 75, 165), -1, cv2.LINE_AA)
+        else:
+            cv2.circle(out, (nx, ny), nr, 110, -1, cv2.LINE_AA)
+    return out
+
+
+def _stamp_leaders_membrane(base_img, sim, leaders):
+    """Paint leader-cell membrane outlines onto the membrane channel."""
+    if not leaders:
+        return base_img
+    s = sim.internal_scale
+    out = base_img.copy()
+    for L in leaders:
+        cx = int(L["x"] * s)
+        cy = int(L["y"] * s)
+        a = max(3, int(L["major_w"] * 0.5 * s))
+        b = max(2, int(L["minor_w"] * 0.5 * s))
+        ang = L["angle_deg"]
+        # Membrane channel uses tint applied later; use a moderate
+        # white value here so the post-tint result reads as a clear
+        # ellipse outline at the leader-cell location.
+        col = (200, 200, 200) if out.ndim == 3 else 200
+        cv2.ellipse(out, (cx, cy), (a, b), ang, 0, 360, col,
+                    max(1, s // 2), cv2.LINE_AA)
+    return out
+
+
 def _wound_realism_overlay(sim, base_img, mode):
     """Apply wound-zone realism to a freshly-rendered full-resolution image.
 
@@ -80,28 +415,63 @@ def _wound_realism_overlay(sim, base_img, mode):
           time-lapse galleries). Pre-fix the wound stripe was +7 grey
           levels above cytoplasm — ~3% dynamic range, invisible. Real
           scratch substrate is ~+50 brighter, 20% range, diagnostic.
-        - Add macro debris (large enough to survive at 10x) plus a
-          jagged tear band along each wound edge — irregular dark
-          strands of stretched cytoplasm trailing into the gap.
+        - Lamellipodial fans on edge cells extending into the gap
+          (v2). Each fan is a darker-than-substrate ellipse with a
+          dim leading rim and 2-4 sub-resolution actin striae.
+        - Leader cells: 15-25% of edge cells displaced 10-22 wpx into
+          the wound, drawn as elongated dark ellipses with their own
+          nucleus (also painted into DAPI) and membrane outline (also
+          into membrane channel) so the multi-channel story is
+          consistent across panels.
+        - Edge-cell stress-fibre striations along the migration axis
+          (v2) — gives the elongation/alignment cue without
+          rebuilding the underlying Voronoi tessellation.
+        - Macro debris (large enough to survive at 10x) plus a jagged
+          tear band along each wound edge — irregular dark strands
+          of stretched cytoplasm trailing into the gap.
         - A wide gradient lightens the wound boundary so cells appear
           to be sitting on a lifted edge of substrate, matching the
           phase-contrast halo around a bare-glass / cell-monolayer
           interface.
 
-      mode 1 (DAPI) — leave the existing dark-stripe rendering intact;
-      the substrate is non-fluorescent, so the existing "no nuclei
-      inside the wound" already reads correctly.
+      mode 1 (DAPI) — leader-cell nuclei stamped at the same x,y as
+      mode 0 leaders so the agent sees a consistent picture across
+      channels (v2).
 
-      mode 2 (membrane) — also no overlay; the alive↔ghost ridge
-      brightening already gives a leading-edge band.
+      mode 2 (membrane) — leader-cell membrane outlines stamped at
+      the same x,y as mode 0 leaders (v2).
     """
-    if mode != 0:
-        return base_img
-    wound_mask = getattr(sim, "_wound_mask", None)
-    if wound_mask is None:
-        return base_img
     region = getattr(sim, "wound_region", None)
-    if region is None:
+    wound_mask = getattr(sim, "_wound_mask", None)
+    if wound_mask is None or region is None:
+        return base_img
+
+    # Cache the leader-cell list & edge-cell selection per (frame, region)
+    # so DAPI / membrane stamps see the same leaders as BF.
+    cache_key = (sim.frame_count, id(wound_mask))
+    leader_cache = getattr(sim, "_wound_leader_cache", None)
+    if leader_cache is None or leader_cache.get("key") != cache_key:
+        edge_left, edge_right = _select_edge_cells(sim, region, max_dist=40.0)
+        leader_cache = {
+            "key": cache_key,
+            "edge_left": edge_left,
+            "edge_right": edge_right,
+            "leaders": None,  # populated when BF renders
+        }
+        sim._wound_leader_cache = leader_cache
+
+    if mode == 1:
+        # DAPI — stamp leader nuclei if BF has rendered the leaders
+        # this frame; otherwise skip (BF is rendered first by the
+        # scenarios we care about).
+        leaders = leader_cache.get("leaders") or []
+        return _stamp_leaders_dapi(base_img, sim, leaders)
+
+    if mode == 2:
+        leaders = leader_cache.get("leaders") or []
+        return _stamp_leaders_membrane(base_img, sim, leaders)
+
+    if mode != 0:
         return base_img
 
     s = sim.internal_scale
@@ -162,6 +532,18 @@ def _wound_realism_overlay(sim, base_img, mode):
         out = np.stack([out_int, out_int, out_int], axis=-1)
     else:
         out = out_int
+
+    # ---- 2b. Leading-edge realism (v2) ----
+    # Order matters: striations first (drawn inside cell-body region),
+    # then lamellipodia (drawn into the wound just past the edge), then
+    # leader cells (drawn well into the wound). Tear band + macro
+    # debris layer on top of all of these.
+    edge_left = leader_cache["edge_left"]
+    edge_right = leader_cache["edge_right"]
+    _draw_edge_cell_striations_bf(out, sim, region, edge_left, edge_right)
+    _draw_lamellipodia_bf(out, sim, region, edge_left, edge_right)
+    leaders = _draw_leader_cells_bf(out, sim, region, edge_left, edge_right)
+    leader_cache["leaders"] = leaders
 
     # ---- 3. Jagged tear band — irregular dark strands trailing into wound ----
     # Real torn-monolayer edges are not smooth Voronoi polygons. The
@@ -265,20 +647,38 @@ def _patch_render_for_wound(sim):
 
     def patched(mode):
         img = base_render(mode)
-        # Cache invalidation: the base path returns the cached _bf_full
-        # which has already been overlay-stamped on previous calls. Use a
-        # frame-count guard so we only stamp once per (re)render.
-        cache_key = (mode, sim.frame_count, id(img))
-        if getattr(sim, "_wound_overlay_key", None) == cache_key:
+        # Per-mode cache key — stamp once per (mode, frame, underlying-cache-id)
+        # so subsequent snaps return the already-stamped image.
+        keys = getattr(sim, "_wound_overlay_keys", None)
+        if keys is None:
+            keys = {}
+            sim._wound_overlay_keys = keys
+        ck = (sim.frame_count, id(img))
+        if keys.get(mode) == ck:
             return img
+
+        # BF must be rendered first per frame so leader_cache["leaders"]
+        # is populated before DAPI / membrane try to read it.
+        if mode in (1, 2):
+            cache = getattr(sim, "_wound_leader_cache", None)
+            if cache is None or cache.get("leaders") is None:
+                # Force a BF stamp pass to populate the cache, then
+                # re-render the requested fluo channel underneath.
+                bf = base_render(0)
+                _ = _wound_realism_overlay(sim, bf, 0)
+                # Restore the BF cache (we discard the stamped BF here
+                # since the next mode==0 call will re-stamp anyway —
+                # cheap to recompute and avoids stale-cache bugs).
+
+        new_img = _wound_realism_overlay(sim, img, mode)
         if mode == 0:
-            new_img = _wound_realism_overlay(sim, img, mode)
-            # Replace the cache so subsequent calls see the stamped
-            # version (avoids re-stamping & accumulating).
             sim._bf_full = new_img
-            sim._wound_overlay_key = (mode, sim.frame_count, id(new_img))
-            return new_img
-        return img
+        elif mode == 1:
+            sim._nuc_full = new_img
+        elif mode == 2:
+            sim._mem_full = new_img
+        keys[mode] = (sim.frame_count, id(new_img))
+        return new_img
 
     sim._render_for_mode = patched
     sim._wound_render_patched = True
