@@ -1,50 +1,255 @@
-"""Viability staining — backend-specific tissue simulation."""
+"""Viability staining — photorealistic Live/Dead tissue simulation.
 
-import numpy as np
+Simulates mammalian epithelial monolayer viability staining under widefield
+epifluorescence + phase-contrast microscopy:
+  - Phase-contrast (mode 0): VoronoiSim organic epithelial morphology.
+  - Calcein-AM (live, green): esterase-cleaved cytoplasmic fluorophore rendered
+    strictly on VoronoiSim's organic curved `render_polygons` with a 3D optical
+    thickness dome (luminous perinuclear cushion tapering toward soft dark
+    intercellular junction clefts), per-cell anchored cytoplasmic/vesicular
+    granularity, lognormal esterase activity heterogeneity, subtle nuclear
+    modulation, two-scale widefield bloom, and sCMOS shot+read noise.
+  - Ethidium homodimer-1 / PI (dead, red): membrane-impermeant nuclear DNA
+    stain aligned pixel-for-pixel with VoronoiSim's `_build_nucleus_geometry()`
+    and `_render_nucleoli_field()`, featuring pyknotic chromatin condensation,
+    clumpy heterochromatin mottling, brighter peripheral chromatin rim,
+    occasional apoptotic karyorrhexis / nuclear blebs, faint dead-cell RNA
+    haze, widefield red PSF glow, and sCMOS noise.
+  - Smooth dt-scaled cytotoxicity dynamics: extreme heat (Temperature >= 45 C)
+    or cytotoxic perfusion (Perfusion Drug / Drug_B, Fluidics drug_A / drug_B)
+    drives stochastic cell death initiation followed by smooth membrane
+    permeabilization as Calcein-AM leaks out while EthD-1/PI enters, producing
+    authentic brief dual-stained yellow/orange transitional dying cells.
+"""
+
+from __future__ import annotations
+
 import cv2
+import numpy as np
+
 from virtual_microscope.sims.voronoi.tissue_dynamics import DynamicVoronoiSim
+from virtual_microscope.sims.voronoi.voronoi import (
+    _fast_blur,
+    _get_texture_tiles,
+    _paint_quantized,
+    _sample_morphing_tile,
+    _tile_full,
+)
+
+
+def _smoothstep_arr(x: np.ndarray) -> np.ndarray:
+    """Vectorized C1-smooth Hermite ramp on [0, 1]."""
+    t = np.clip(x, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
 
 
 class ViabilitySim(DynamicVoronoiSim):
-    """DynamicVoronoiSim with Calcein-AM / PI viability staining."""
+    """DynamicVoronoiSim with photorealistic Calcein-AM / EthD-1 (PI) staining."""
 
-    def _apply_exposure(self, viewport, exposure, intensity):
-        """Clamped exposure scaling: fluo gets the same min(0.02*exp, 2.0)
-        cap as BF instead of the base class's unclamped 0.01*exp that silently
-        capped fluo at grey 127 at default exposure=50. Confirmed lift across
-        multiple backends (RD v3, yeast v6, calcium v5)."""
-        import numpy as np
-        scale = min(intensity * 0.02 * exposure, 2.0)
-        return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
+    # ── Exposure & sCMOS sensor readout ───────────────────────────────────
 
-    def _finalize_output(self, viewport):
-        """Override: extra channels (calcein/PI mode_ids) skip OpticalPipeline.
-        Stamp viewport-scale read noise + small DC pedestal so the dead-cell
-        and live-cell panels don't show dead-flat black backgrounds with
-        nuclei floating on perfectly uniform fields. Pattern from
-        skills/realism-audit.md (fucci v1, stress_granule, fish v* notes).
+    def _apply_exposure(self, viewport: np.ndarray, exposure: float,
+                        intensity: float) -> np.ndarray:
+        """Linear photon-collection scaling: ``(exposure / 50.0) * intensity``.
 
-        For BF/DAPI/membrane (modes 0/1/2) the base SimBase pipeline (when
-        present) already adds noise — but ViabilitySim's _pipeline dict is
-        empty (DV wrappers don't register channel pipelines), so we apply
-        a uniform low-amplitude grain to every channel here at viewport
-        scale (post-downsample) — that survives the 4x downsample."""
-        import numpy as np
-        viewport = super()._finalize_output(viewport)
-        if viewport.ndim == 2:
-            H, W = viewport.shape
-            mode_id = getattr(self, "mode", 0)
-            # Calcein & PI extra channels: faint pedestal + read noise.
-            # BF stays untouched (already textured).
-            if mode_id in getattr(self, "_extra_channels", {}):
-                # 8-bit camera read noise: sigma ~1.5 cnt is realistic for
-                # a cooled CCD/sCMOS at 16-bit binned to 8-bit.
-                read_noise = self.rng.normal(0.0, 1.5, (H, W)).astype(np.float32)
-                # Small DC pedestal (~3 cnt) — every CCD has a bias offset.
-                pedestal = 3.0
-                out = viewport.astype(np.float32) + pedestal + read_noise
-                viewport = np.clip(out, 0, 255).astype(np.uint8)
+        - ``intensity=0`` or ``exposure=0`` returns a strictly dark frame.
+        - ``exposure=50, intensity=1`` is unity gain (full 8-bit dynamic range).
+        - Scales linearly across ``exposure=10 / 50 / 150`` and
+          ``intensity=0 / 1 / 2`` with natural sensor saturation at 255.
+        """
+        scale = max(0.0, float(exposure) / 50.0) * max(0.0, float(intensity))
+        self._last_exposure_scale = scale
+        if scale <= 1e-6:
+            return np.zeros_like(viewport)
+        return np.clip(viewport.astype(np.float32) * scale, 0.0, 255.0).astype(np.uint8)
+
+    def _make_viab_fpn(self, shape: tuple[int, int]) -> np.ndarray:
+        """Cached sCMOS fixed-pattern dark-offset + faint column FPN."""
+        cache = getattr(self, "_viab_fpn_cache", None)
+        if cache is not None and cache[0] == shape:
+            return cache[1]
+        rng = np.random.default_rng(int(self.seed) + 6197)
+        fpn = rng.normal(0.0, 0.65, shape).astype(np.float32)
+        col = rng.normal(0.0, 0.22, (1, shape[1])).astype(np.float32)
+        composite = fpn + col
+        self._viab_fpn_cache = (shape, composite)
+        return composite
+
+    def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
+        """Convert to grayscale sensor output and add viewport-scale sCMOS noise.
+
+        BF / DAPI / membrane channels already pass through VoronoiSim's
+        OpticalPipeline. Calcein-AM and EthD-1/PI extra channels receive
+        realistic signal-dependent shot noise, read noise, and subtle column
+        FPN here at viewport scale so noise stays crisp after downsampling
+        and vanishes cleanly when ``intensity=0``.
+        """
+        if viewport.ndim == 3:
+            viewport = cv2.cvtColor(viewport, cv2.COLOR_BGR2GRAY)
+
+        cal_id = getattr(self, "_calcein_mode_id", None)
+        pi_id = getattr(self, "_pi_mode_id", None)
+        if self.mode in (cal_id, pi_id) and self.mode is not None:
+            scale = float(getattr(self, "_last_exposure_scale", 1.0))
+            if scale <= 1e-6:
+                return np.zeros(viewport.shape, dtype=np.uint8)
+            shape = viewport.shape
+            sig = viewport.astype(np.float32)
+            fpn = self._make_viab_fpn(shape)
+            shot_rng = np.random.default_rng(
+                int(self.seed)
+                + int(getattr(self, "_snap_count", 0)) * 131
+                + (7001 if self.mode == cal_id else 8009)
+            )
+            # Signal-dependent sCMOS shot noise + low read noise floor
+            sigma_map = np.sqrt(np.maximum(sig, 0.0) * 0.14 + 0.85)
+            shot = shot_rng.normal(0.0, 1.0, shape).astype(np.float32) * sigma_map
+            gain_lim = min(scale, 1.0)
+            pedestal = 1.6 * gain_lim
+            out = sig + fpn * gain_lim + shot + pedestal
+            return np.clip(out, 0.0, 255.0).astype(np.uint8)
         return viewport
+
+    # ── Lazy per-channel caching & invalidation ───────────────────────────
+
+    def _invalidate_viability_cache(self) -> None:
+        """Mark Calcein-AM and EthD-1/PI channel renders dirty."""
+        self._viab_calcein_dirty = True
+        self._viab_pi_dirty = True
+
+    def _recompute_tissue(self):
+        """Recompute Voronoi geometry and mark viability renders dirty."""
+        super()._recompute_tissue()
+        self._invalidate_viability_cache()
+
+    def _invalidate_render_cache(self) -> None:
+        """Invalidate all cached renders (e.g. on modality switch)."""
+        super()._invalidate_render_cache()
+        self._invalidate_viability_cache()
+
+    def _render_for_mode(self, mode):
+        """True lazy per-channel rendering: only render the snapped channel.
+
+        Avoids re-rendering all 5 channels (BF, DAPI, membrane, Calcein, PI)
+        on every step when only 1 or 2 channels are acquired.
+        """
+        use_lazy = (
+            hasattr(self, "_viab_dead_set")
+            and not self.live_pipeline
+            and not self.crosstalk
+            and not getattr(self, "_spectral_bleed_enabled", False)
+        )
+        if use_lazy:
+            cal_id = getattr(self, "_calcein_mode_id", None)
+            pi_id = getattr(self, "_pi_mode_id", None)
+            if mode == 0:
+                if self._bf_full is None:
+                    self._bf_full = self._render_bf_full()
+                return self._bf_full
+            if mode == 1:
+                if self._nuc_z_layers is not None:
+                    return self._composite_z_nuc()
+                if self._nuc_full is None:
+                    self._nuc_full = self._render_nuc_full()
+                return self._nuc_full
+            if mode == 2:
+                if self._mem_full is None:
+                    self._mem_full = self._render_mem_full()
+                return self._mem_full
+            if mode == cal_id and cal_id is not None:
+                if (getattr(self, "_viab_calcein_dirty", True)
+                        or self._extra_channels[cal_id]["image"] is None):
+                    self._extra_channels[cal_id]["image"] = self._render_calcein_full()
+                    self._viab_calcein_dirty = False
+                return self._extra_channels[cal_id]["image"]
+            if mode == pi_id and pi_id is not None:
+                if (getattr(self, "_viab_pi_dirty", True)
+                        or self._extra_channels[pi_id]["image"] is None):
+                    self._extra_channels[pi_id]["image"] = self._render_pi_full()
+                    self._viab_pi_dirty = False
+                return self._extra_channels[pi_id]["image"]
+        return super()._render_for_mode(mode)
+
+    # ── Per-cell viability parameters & division hook ─────────────────────
+
+    def _ensure_viability_arrays(self) -> None:
+        """Ensure per-cell viability state & appearance arrays match n_cells."""
+        n = self.n_cells
+        if not hasattr(self, "_viab_death_progress"):
+            return
+        cur = len(self._viab_death_progress)
+        if cur >= n:
+            return
+        add = n - cur
+        self._viab_death_progress = np.concatenate([
+            self._viab_death_progress, np.zeros(add, dtype=np.float32)
+        ])
+        self._viab_dying = np.concatenate([
+            self._viab_dying, np.zeros(add, dtype=bool)
+        ])
+
+        new_cal_act = np.empty(add, dtype=np.float32)
+        new_pi_act = np.empty(add, dtype=np.float32)
+        new_shrink = np.empty(add, dtype=np.float32)
+        new_frag = np.empty(add, dtype=bool)
+        new_blebs = []
+        new_susc = np.empty(add, dtype=np.float32)
+        new_trans_rate = np.empty(add, dtype=np.float32)
+
+        for k in range(add):
+            idx = cur + k
+            crng = np.random.default_rng(int(self.seed) * 1009 + idx * 7919 + 37)
+            new_cal_act[k] = float(np.clip(crng.lognormal(0.0, 0.21), 0.56, 1.38))
+            new_pi_act[k] = float(np.clip(crng.lognormal(0.0, 0.17), 0.66, 1.38))
+            new_shrink[k] = float(crng.uniform(0.78, 0.93))
+            is_frag = bool(crng.random() < 0.26)
+            new_frag[k] = is_frag
+            # Precompute deterministic apoptotic body / micronuclear bleb layout
+            blebs = []
+            if is_frag:
+                # Karyorrhexis: 2-3 tightly clustered condensed chromatin bodies
+                n_bodies = int(crng.integers(2, 4))
+                base_ang = float(crng.uniform(0.0, 2.0 * np.pi))
+                for b_i in range(n_bodies):
+                    ang = base_ang + b_i * (2.0 * np.pi / n_bodies) + float(crng.uniform(-0.45, 0.45))
+                    dist_f = float(crng.uniform(0.24, 0.54))
+                    rad_f = float(crng.uniform(0.46, 0.64))
+                    blebs.append((ang, dist_f, rad_f, float(crng.uniform(0.95, 1.18))))
+                # Occasional tiny peripheral chromatin speck
+                if crng.random() < 0.55:
+                    blebs.append((
+                        float(crng.uniform(0.0, 2.0 * np.pi)),
+                        float(crng.uniform(0.75, 1.15)),
+                        float(crng.uniform(0.16, 0.25)),
+                        float(crng.uniform(0.75, 1.05)),
+                    ))
+            elif crng.random() < 0.35:
+                # Single pyknotic nucleus + 1-2 tiny eccentric micronuclear bleb dots
+                n_specks = int(crng.integers(1, 3))
+                for _ in range(n_specks):
+                    blebs.append((
+                        float(crng.uniform(0.0, 2.0 * np.pi)),
+                        float(crng.uniform(0.95, 1.38)),
+                        float(crng.uniform(0.14, 0.24)),
+                        float(crng.uniform(0.70, 1.00)),
+                    ))
+            new_blebs.append(blebs)
+            new_susc[k] = float(np.clip(crng.lognormal(0.0, 0.32), 0.45, 2.2))
+            new_trans_rate[k] = float(crng.uniform(0.19, 0.33))
+
+        self._viab_calcein_activity = np.concatenate([self._viab_calcein_activity, new_cal_act])
+        self._viab_pi_activity = np.concatenate([self._viab_pi_activity, new_pi_act])
+        self._viab_pyknosis_shrink = np.concatenate([self._viab_pyknosis_shrink, new_shrink])
+        self._viab_is_fragmented = np.concatenate([self._viab_is_fragmented, new_frag])
+        self._viab_blebs.extend(new_blebs)
+        self._viab_susceptibility = np.concatenate([self._viab_susceptibility, new_susc])
+        self._viab_trans_rate = np.concatenate([self._viab_trans_rate, new_trans_rate])
+
+    def _viability_on_divide(self, parent_idx: int) -> None:
+        """Extend viability arrays when DynamicVoronoiSim appends a daughter cell."""
+        self._ensure_viability_arrays()
+
+    # ── Viability staining setup ──────────────────────────────────────────
 
     def enable_viability_staining(
         self,
@@ -55,63 +260,96 @@ class ViabilitySim(DynamicVoronoiSim):
         calcein_dead_fraction: float = 0.05,
         rng_seed: int = None,
     ):
-        """Add live/dead viability staining (Calcein-AM / Propidium Iodide).
+        """Add live/dead viability staining (Calcein-AM / EthD-1 / PI).
 
         Dead cells (fraction = 1 - live_fraction) are randomly selected.
-        - Calcein-AM (green, 'calcein-channel'): bright in LIVE cells,
-            very dim in dead cells (calcein is excluded from dead cell cytoplasm).
-        - PI (red, 'pi-channel'): absent in live cells, bright in DEAD cells
-            (PI intercalates into DNA of cells with compromised membranes).
-
-        Typical appearance:
-          - Live cell: bright uniform green fill (calcein throughout cytoplasm)
-          - Dead cell: bright red nuclear blob (PI), very dim green background
+        - Calcein-AM (green, 'calcein-channel'): bright 3D-domed cytoplasmic
+          fluorescence in live cells; leaks out smoothly during cell death to
+          a faint residual haze in dead cells.
+        - EthD-1 / PI (red, 'pi-channel'): excluded from live cells; enters
+          compromised membranes to stain pyknotic/fragmented dead nuclei.
 
         Args:
             core: Optional UniMMCore — registers 'calcein-channel' and 'pi-channel'.
             live_fraction: Fraction of cells that are alive (0-1).
-            calcein_intensity: Calcein brightness in live cells (0-255).
-            pi_intensity: PI brightness in dead cells (0-255).
+            calcein_intensity: Calcein brightness reference (default 130.0).
+            pi_intensity: PI brightness reference (default 160.0).
             calcein_dead_fraction: Residual calcein in dead cells (0-0.2).
             rng_seed: Optional RNG seed for dead cell selection.
 
         Returns:
-            dict with calcein_mode_id, pi_mode_id, dead_cell_indices.
+            dict with calcein_mode_id, pi_mode_id, dead_cell_indices, n_dead,
+            n_alive, actual_live_fraction.
         """
         rng = np.random.default_rng(rng_seed) if rng_seed is not None else self.rng
 
-        # Randomly assign dead/live status
         n_cells = self.n_cells
-        renderable_cells = [i for i in range(n_cells) if
-                            (self._renderable[i] if hasattr(self, '_renderable') else True)]
+        renderable_cells = [
+            i for i in range(n_cells)
+            if (self._renderable[i] if hasattr(self, "_renderable") else True)
+        ]
         n_renderable = len(renderable_cells)
-        n_dead = max(0, round(n_renderable * (1.0 - live_fraction)))
+        n_dead = max(0, min(n_renderable, round(n_renderable * (1.0 - live_fraction))))
 
-        dead_indices_rel = rng.choice(n_renderable, size=n_dead, replace=False)
-        dead_set = set(renderable_cells[i] for i in dead_indices_rel)
+        dead_indices_rel = rng.choice(n_renderable, size=n_dead, replace=False) if n_dead > 0 else []
+        dead_set = set(int(renderable_cells[i]) for i in dead_indices_rel)
 
         self._viab_dead_set = dead_set
-        self._viab_live_fraction = live_fraction
-        self._calcein_intensity = calcein_intensity
-        self._pi_intensity = pi_intensity
-        self._calcein_dead_fraction = calcein_dead_fraction
+        self._viab_live_fraction = float(live_fraction)
+        self._calcein_intensity = float(calcein_intensity)
+        self._pi_intensity = float(pi_intensity)
+        self._calcein_dead_fraction = float(calcein_dead_fraction)
+        self._viab_manual_cytotoxic = False
+        self._viab_manual_hazard = 0.0
+        self._viab_cytotox_rng = np.random.default_rng(
+            (int(rng_seed) if rng_seed is not None else int(self.seed)) + 90210
+        )
 
-        # Render both channels
+        # Initialize continuous per-cell death progress & stable visual attributes
+        self._viab_death_progress = np.zeros(0, dtype=np.float32)
+        self._viab_dying = np.zeros(0, dtype=bool)
+        self._viab_calcein_activity = np.zeros(0, dtype=np.float32)
+        self._viab_pi_activity = np.zeros(0, dtype=np.float32)
+        self._viab_pyknosis_shrink = np.zeros(0, dtype=np.float32)
+        self._viab_is_fragmented = np.zeros(0, dtype=bool)
+        self._viab_blebs = []
+        self._viab_susceptibility = np.zeros(0, dtype=np.float32)
+        self._viab_trans_rate = np.zeros(0, dtype=np.float32)
+        self._ensure_viability_arrays()
+
+        for idx in dead_set:
+            if idx < len(self._viab_death_progress):
+                self._viab_death_progress[idx] = 1.0
+                self._viab_dying[idx] = True
+
+        # Render initial channel buffers
         calcein_img = self._render_calcein_full()
         pi_img = self._render_pi_full()
+        self._viab_calcein_dirty = False
+        self._viab_pi_dirty = False
 
-        # Register channels
-        calcein_mode_id = self.add_channel(
-            "calcein", calcein_img,
-            filter_label="obeYFP(514/528)", led_label="GREEN",
-        )
-        self._calcein_mode_id = calcein_mode_id
+        # Register (or update in-place on reset_sample) both extra channels
+        if (hasattr(self, "_calcein_mode_id")
+                and self._calcein_mode_id in self._extra_channels):
+            calcein_mode_id = self._calcein_mode_id
+            self._extra_channels[calcein_mode_id]["image"] = calcein_img
+        else:
+            calcein_mode_id = self.add_channel(
+                "calcein", calcein_img,
+                filter_label="obeYFP(514/528)", led_label="GREEN",
+            )
+            self._calcein_mode_id = calcein_mode_id
 
-        pi_mode_id = self.add_channel(
-            "pi", pi_img,
-            filter_label="mRFP1-Q667(549/570)", led_label="ORANGE",
-        )
-        self._pi_mode_id = pi_mode_id
+        if (hasattr(self, "_pi_mode_id")
+                and self._pi_mode_id in self._extra_channels):
+            pi_mode_id = self._pi_mode_id
+            self._extra_channels[pi_mode_id]["image"] = pi_img
+        else:
+            pi_mode_id = self.add_channel(
+                "pi", pi_img,
+                filter_label="mRFP1-Q667(549/570)", led_label="ORANGE",
+            )
+            self._pi_mode_id = pi_mode_id
 
         if core is not None:
             core.defineConfig("Channel", "calcein-channel",
@@ -123,9 +361,11 @@ class ViabilitySim(DynamicVoronoiSim):
             core.defineConfig("Channel", "pi-channel",
                               "Filter Wheel", "Label", "mRFP1-Q667(549/570)")
 
-        # Register render hooks (viability is static — no step hook needed)
         self._render_hooks[self._calcein_mode_id] = self._render_calcein_full
         self._render_hooks[self._pi_mode_id] = self._render_pi_full
+
+        if self._viability_on_divide not in self._divide_hooks:
+            self._divide_hooks.append(self._viability_on_divide)
 
         return {
             "calcein_mode_id": calcein_mode_id,
@@ -136,289 +376,823 @@ class ViabilitySim(DynamicVoronoiSim):
             "actual_live_fraction": (n_renderable - n_dead) / max(1, n_renderable),
         }
 
+    # ── Smooth cytotoxicity dynamics (Temperature >= 45 C, Perfusion) ─────
+
+    def set_cytotoxic_drug(self, active: bool, hazard_rate: float = 0.08) -> None:
+        """Programmatically toggle cytotoxic drug exposure."""
+        self._viab_manual_cytotoxic = bool(active)
+        self._viab_manual_hazard = float(hazard_rate) if active else 0.0
+
+    def _compute_cytotoxic_hazard(self) -> float:
+        """Compute instantaneous per-cell death initiation hazard (1 / sim-s).
+
+        Combines:
+          - Thermal cytotoxicity when Temperature >= 45 C
+          - Cytotoxic perfusion when Perfusion is Drug / Drug_B (states 4/5)
+            or Fluidics is drug_A / drug_B
+          - Optional programmatic cytotoxic trigger via `set_cytotoxic_drug`
+        """
+        hazard = 0.0
+
+        # 1. Thermal shock (Temperature >= 45 C)
+        temp = self._get_temperature()
+        if temp >= 45.0:
+            # Smoothly escalates with heat excess: 0.045/s at 45 C, ~0.27/s at 50 C
+            hazard += 0.045 * (temp - 44.0)
+
+        # 2. Cytotoxic perfusion drug
+        perf = self.state_devices.get("Perfusion", {})
+        if isinstance(perf, dict):
+            p_label = str(perf.get("label") or perf.get("Label") or "")
+            p_state = str(perf.get("state", "0"))
+            if p_state in ("4", "5") or p_label.lower() in ("drug", "drug_b", "cytotoxic"):
+                hazard += 0.085
+
+        # 3. Fluidics cytotoxic reagent (after dead-volume arrival)
+        fl = self.state_devices.get("Fluidics", {})
+        if isinstance(fl, dict):
+            f_label = str(fl.get("label") or fl.get("Label") or "buffer")
+            if f_label in ("drug_A", "drug_B"):
+                arrived = float(getattr(self, "_fluidics_arrived_at", 0.0))
+                if self._time >= arrived:
+                    hazard += 0.085
+
+        # 4. Programmatic override
+        if getattr(self, "_viab_manual_cytotoxic", False):
+            hazard += float(getattr(self, "_viab_manual_hazard", 0.08))
+
+        return hazard
+
+    def _step_viability(self, raw_dt: float) -> None:
+        """Advance smooth dt-scaled cytotoxicity and membrane permeabilization."""
+        if not hasattr(self, "_viab_death_progress") or raw_dt <= 0.0:
+            return
+        self._ensure_viability_arrays()
+
+        n = self.n_cells
+        renderable = getattr(self, "_renderable", None)
+        hazard = self._compute_cytotoxic_hazard()
+        changed = False
+
+        # 1. Stochastic death initiation under cytotoxic insult (dt-invariant Poisson hazard)
+        if hazard > 0.0:
+            rng = getattr(self, "_viab_cytotox_rng", self.rng)
+            eligible = ~self._viab_dying[:n]
+            if renderable is not None:
+                eligible &= np.asarray(renderable[:n], dtype=bool)
+            cand = np.flatnonzero(eligible)
+            if len(cand) > 0:
+                p_init = 1.0 - np.exp(-hazard * self._viab_susceptibility[cand] * raw_dt)
+                hits = rng.random(len(cand)) < p_init
+                if np.any(hits):
+                    newly_dying = cand[hits]
+                    self._viab_dying[newly_dying] = True
+                    # Start just above 0 so the very first step begins smooth leakage
+                    self._viab_death_progress[newly_dying] = np.maximum(
+                        self._viab_death_progress[newly_dying], 0.02
+                    )
+                    changed = True
+
+        # 2. Smooth membrane permeabilization progress for all committed dying cells
+        in_transition = self._viab_dying[:n] & (self._viab_death_progress[:n] < 1.0)
+        if np.any(in_transition):
+            t_idx = np.flatnonzero(in_transition)
+            self._viab_death_progress[t_idx] = np.minimum(
+                1.0,
+                self._viab_death_progress[t_idx] + self._viab_trans_rate[t_idx] * raw_dt,
+            )
+            changed = True
+
+        if changed:
+            # Synchronize _viab_dead_set once cells cross the 50% permeabilization mark
+            dead_mask = self._viab_death_progress[:n] >= 0.5
+            if renderable is not None:
+                dead_mask &= np.asarray(renderable[:n], dtype=bool)
+            self._viab_dead_set = set(int(i) for i in np.flatnonzero(dead_mask))
+            self._invalidate_viability_cache()
+
+    def step(self, dt: float = 1.0):
+        """Advance tissue dynamics and smooth dt-scaled viability transitions."""
+        if getattr(self, "_fluidics_fixed", False):
+            self._time += dt
+            return
+        super().step(dt=dt)
+        self._step_viability(float(dt))
+
+    def step_autonomous(self, dt: float = 1.0):
+        """Advance background dynamics and smooth dt-scaled viability transitions."""
+        if getattr(self, "_fluidics_fixed", False):
+            self._time += dt
+            return
+        super().step_autonomous(dt=dt)
+        self._step_viability(float(dt))
+
+    # ── Shared fast periodic texture sampler at working resolution ────────
+
+    def _sample_tile_scaled(
+        self,
+        tile2x: np.ndarray,
+        tile_n: int,
+        wh: int,
+        ww: int,
+        idxs: np.ndarray,
+        polys_list: list,
+        anchors: np.ndarray,
+    ) -> np.ndarray:
+        """Anchor a periodic noise tile per cell/nucleus on a (wh, ww) canvas."""
+        tex = np.zeros((wh, ww), dtype=np.float32)
+        for idx, pts, anc in zip(idxs, polys_list, anchors):
+            if len(pts) < 3:
+                continue
+            x0 = max(0, int(pts[:, 0].min()) - 1)
+            y0 = max(0, int(pts[:, 1].min()) - 1)
+            x1 = min(ww, int(pts[:, 0].max()) + 2)
+            y1 = min(wh, int(pts[:, 1].max()) + 2)
+            bw, bh = x1 - x0, y1 - y0
+            if bw <= 0 or bh <= 0:
+                continue
+            ox_cell = int(self._cell_tex_off[idx, 0] * tile_n)
+            oy_cell = int(self._cell_tex_off[idx, 1] * tile_n)
+            ox = (x0 - int(round(float(anc[0]))) + ox_cell) % tile_n
+            oy = (y0 - int(round(float(anc[1]))) + oy_cell) % tile_n
+            if bw <= tile_n and bh <= tile_n:
+                tex[y0:y1, x0:x1] = tile2x[oy:oy + bh, ox:ox + bw]
+            else:
+                ix = (np.arange(bw) + ox) % tile_n
+                iy = (np.arange(bh) + oy) % tile_n
+                tex[y0:y1, x0:x1] = tile2x[:tile_n, :tile_n][iy[:, None], ix[None, :]]
+        return tex
+
+    def _work_resolution(self) -> tuple[int, float, int, int]:
+        """Choose crisp band-limited working scale (up to 2 px/world) for speed."""
+        ws_int = max(1, min(int(self.internal_scale), 2))
+        ws = float(ws_int)
+        wh = self.height * ws_int
+        ww = self.width * ws_int
+        return ws_int, ws, wh, ww
+
+    def _finish_channel_bgr(self, img_f: np.ndarray) -> np.ndarray:
+        """Clamp float32 working canvas, upsample to internal scale, return BGR."""
+        img_u8 = np.clip(img_f, 0.0, 255.0).astype(np.uint8)
+        H, W = self._ih, self._iw
+        if img_u8.shape[0] != H or img_u8.shape[1] != W:
+            img_u8 = cv2.resize(img_u8, (W, H), interpolation=cv2.INTER_LINEAR)
+        return cv2.cvtColor(img_u8, cv2.COLOR_GRAY2BGR)
+
+    # ── Photorealistic Calcein-AM (live green cytoplasm) renderer ─────────
+
     def _render_calcein_full(self) -> np.ndarray:
-        """Render Calcein-AM channel: bright cytoplasmic fill in live cells.
+        """Render Calcein-AM channel: organic 3D-domed live epithelial cytoplasm.
 
-        Realism (v2 — 2026-04-25):
-        - Cell territories rendered as Voronoi polygons (cell_polygons),
-          not perfect circles. Confluent epithelia tessellate; the old
-          per-cell disks looked like pearl necklaces with overlap halos.
-        - Per-cell esterase-activity heterogeneity (lognormal, sigma 0.25)
-          drives ~2x dynamic range across the live population. Real
-          Calcein-AM cytoplasmic intensity varies cell-to-cell with
-          esterase load and AM-ester loading time. Seeded per-cell
-          via np.random.default_rng(int(idx)) — NOT hash(idx) because
-          PEP 456 makes hash(small_int) collide.
-        - Multi-scale cytoplasmic granularity (organelle exclusion +
-          mitochondrial autofluorescence) breaks the flat-disk look.
-        - Softer nuclear exclusion (esterase-loaded calcein partially
-          fills nucleoplasm — not a sharp dark hole).
-
-        Live cells: bright textured polygonal cytoplasm with per-cell
-        intensity heterogeneity. Dead cells: very dim residual signal.
-        Returns 3-channel BGR uint8 image (same format as other channels).
+        Visual hallmarks matched to real mammalian Live/Dead micrographs:
+          - Uses VoronoiSim's organically warped `render_polygons` (flush with
+            phase-contrast cell walls, zero straight Voronoi edges).
+          - True 3D cytoplasmic thickness dome via Euclidean distance transform
+            from curved intercellular boundaries + eccentric perinuclear cushion
+            centered on each cell's actual nucleus (`_build_nucleus_geometry`).
+          - Soft, narrow dark intercellular junction clefts separating adjacent
+            live cobblestone cells.
+          - Subtle nuclear modulation (translucent oval slightly softer than the
+            bright surrounding perinuclear collar, never a hard black cutout).
+          - Per-cell anchored cytoplasmic + vesicular micro-granularity via
+            cached periodic Fourier tiles.
+          - Natural lognormal cell-to-cell esterase heterogeneity.
+          - Smooth Calcein leakage during cytotoxic dying transition.
+          - Two-scale widefield optical bloom (fast pyramid blur).
         """
-        s = self.internal_scale
         H, W = self._ih, self._iw
-        img = np.zeros((H, W), dtype=np.float32)
-
-        if not hasattr(self, '_viab_dead_set'):
-            out = np.zeros((H, W, 3), dtype=np.uint8)
-            return out
-
-        # Render using membrane channel as territory reference
-        if self._mem_full is None:
-            self._render_full_tissue()
-
-        dead_set = self._viab_dead_set
-        calcein_bright = self._calcein_intensity
-        calcein_dim = calcein_bright * self._calcein_dead_fraction
-
-        renderable = getattr(self, '_renderable', None)
-        polys = getattr(self, 'render_polygons', None)
-
-        # Pass 1: fill polygonal cytoplasm with per-cell heterogeneous intensity
-        for i in range(self.n_cells):
-            if renderable is not None and not renderable[i]:
-                continue
-            is_dead = i in dead_set
-            base = calcein_dim if is_dead else calcein_bright
-            # Per-cell esterase activity (lognormal). Seeded per-cell
-            # with default_rng to avoid hash(small_int) collision.
-            cell_rng = np.random.default_rng(int(i) * 7 + 11)
-            if is_dead:
-                # Dead cells: tighter spread around the residual baseline.
-                activity = float(np.clip(cell_rng.lognormal(0.0, 0.15), 0.5, 1.5))
-            else:
-                # Live cells: ~2x range across the population.
-                activity = float(np.clip(cell_rng.lognormal(0.0, 0.25), 0.5, 1.8))
-            intensity = base * activity
-            if intensity < 2:
-                continue
-
-            if polys is not None and i < len(polys) and len(polys[i]) >= 3:
-                pts = (np.asarray(polys[i]) * s).astype(np.int32).reshape(-1, 1, 2)
-                cv2.fillPoly(img, [pts], float(intensity))
-            else:
-                cx = int(round(float(self.centers[i][0]) * s))
-                cy = int(round(float(self.centers[i][1]) * s))
-                if hasattr(self, 'cell_areas'):
-                    cell_r = int(round(float(np.sqrt(self.cell_areas[i] / np.pi)) * s * 0.88))
-                else:
-                    cell_r = int(30 * s)
-                cv2.circle(img, (cx, cy), max(1, cell_r), float(intensity), -1)
-
-        # Pass 2: cytoplasmic texture (organelle exclusion + granularity).
-        # Multi-scale low-frequency texture modulates the cytoplasm by
-        # +/-15% — mimics the heterogeneous appearance of esterase-cleaved
-        # calcein in living cytoplasm (not flat fill).
-        if img.max() > 5:
-            mask = (img > 2).astype(np.float32)
-            # Low-frequency: slow gradients within cells (~10 px world scale)
-            tex_lf = self.rng.normal(0.0, 1.0, (H, W)).astype(np.float32)
-            tex_lf = cv2.GaussianBlur(tex_lf, (0, 0), sigmaX=3.0 * s)
-            # High-frequency: fine granularity (~2 px world scale)
-            tex_hf = self.rng.normal(0.0, 1.0, (H, W)).astype(np.float32)
-            tex_hf = cv2.GaussianBlur(tex_hf, (0, 0), sigmaX=0.7 * s)
-            # Normalize to roughly +/-1 amplitude
-            if tex_lf.std() > 0:
-                tex_lf /= tex_lf.std()
-            if tex_hf.std() > 0:
-                tex_hf /= tex_hf.std()
-            # 12% LF + 6% HF modulation, only inside cells
-            modulation = 1.0 + (0.12 * tex_lf + 0.06 * tex_hf) * mask
-            img = img * modulation
-
-        # Soft nuclear exclusion: dimmer in nucleus but not absent
-        # (calcein partially fills nucleoplasm; the dark hole was an artefact).
-        if self._nuc_full is not None:
-            nuc_gray = self._nuc_full[:, :, 0] if self._nuc_full.ndim == 3 else self._nuc_full
-            nuc_mask = (nuc_gray.astype(np.float32) / 255.0)
-            # Smooth the mask edges so the exclusion isn't a hard ring
-            nuc_soft = cv2.GaussianBlur(nuc_mask, (0, 0), sigmaX=0.6 * s)
-            # Reduce by up to 30% in nucleus (was 45% — too strong/dark)
-            img = img * (1.0 - 0.30 * nuc_soft)
-
-        # Apply blur for realism (slightly tighter — preserves polygon shape hints)
-        img = cv2.GaussianBlur(img, (0, 0), sigmaX=1.2 * s)
-
-        # Shot noise (Poisson on signal)
-        noise = self.rng.poisson(np.maximum(0, img * 0.08)).astype(np.float32)
-        img = np.clip(img + noise * 0.25, 0, 255).astype(np.uint8)
-
-        # Return 3-channel BGR (required by snap_frame → cvtColor)
-        return cv2.merge([img, img, img])
-
-    def _render_pi_full(self) -> np.ndarray:
-        """Render PI channel: nuclear staining in dead cells only.
-
-        Realism (v3 — 2026-04-25):
-        - Chromatin-condensation texture: instead of a flat-bright disk,
-          each PI-positive nucleus has a multi-scale random texture with
-          peripheral chromatin condensation (brighter at the nuclear
-          envelope, dimmer at nucleolar exclusion regions). Real PI
-          staining shows DNA distribution, not a uniform fill.
-        - Removed the hard concentric outer ring — replaced with a smooth
-          Gaussian glow that decays radially without a banded boundary.
-        - Per-cell intensity heterogeneity (lognormal sigma=0.20):
-          chromatin amount and PI-binding vary with cell state.
-          Seeded per-cell via np.random.default_rng(int(idx)) — NOT
-          hash(idx) which collides for small ints.
-
-        Realism (v2 — 2026-04-24):
-        - ~30% of dead cells show apoptotic-body fragmentation
-          (karyorrhexis): 2-3 small condensed bodies near the original
-          nuclear centre.
-        - Remaining ~70% render as one slightly-shrunken nucleus
-          (necrotic / early apoptotic).
-
-        Returns 3-channel BGR uint8 image.
-        """
-        s = self.internal_scale
-        H, W = self._ih, self._iw
-        img = np.zeros((H, W), dtype=np.float32)
-
-        if not hasattr(self, '_viab_dead_set'):
+        if not hasattr(self, "_viab_dead_set"):
             return np.zeros((H, W, 3), dtype=np.uint8)
 
-        dead_set = self._viab_dead_set
-        pi_intensity_base = float(self._pi_intensity)
-        # Stable per-render decisions for fragmentation / shrinkage —
-        # seeded from a fixed parameter so rendering is reproducible.
-        rng = np.random.default_rng(int(self._calcein_intensity * 7919))
+        self._ensure_cell_looks()
+        self._ensure_viability_arrays()
 
-        # Chromatin-texture buffer (filled per-nucleus and pasted in).
-        # We accumulate all nuclei into img directly.
-        for i in sorted(dead_set):
-            if i >= self.n_cells:
+        ws_int, ws, wh, ww = self._work_resolution()
+        tiles = _get_texture_tiles(ws_int)
+        tile_n = tiles["n"]
+
+        renderable = getattr(self, "_renderable", None)
+        polys = getattr(self, "render_polygons", None)
+        if polys is None or len(polys) < self.n_cells:
+            polys = self.cell_polygons
+
+        n = self.n_cells
+        progress = self._viab_death_progress[:n]
+        dead_frac = float(self._calcein_dead_fraction)
+        # Smooth cytoplasmic Calcein retention curve as membrane permeabilizes
+        calcein_ret = dead_frac + (1.0 - dead_frac) * np.power(
+            np.clip(1.0 - progress, 0.0, 1.0), 1.35
+        )
+        # Scale proportionally to configured calcein_intensity (calibrated at 130)
+        gain = float(self._calcein_intensity) / 130.0
+
+        all_polys = []
+        all_idxs = []
+        all_anchors = []
+        live_polys = []
+        live_vals = []
+        dead_polys = []
+        dead_vals = []
+
+        for i in range(n):
+            if renderable is not None and not renderable[i]:
                 continue
-            # Per-cell intensity heterogeneity. Use default_rng(int(idx))
-            # — hash(small_int) collides on small ints (PEP 456).
-            cell_rng = np.random.default_rng(int(i) * 13 + 5)
-            pi_intensity = pi_intensity_base * float(
-                np.clip(cell_rng.lognormal(0.0, 0.20), 0.55, 1.6)
-            )
+            poly = polys[i]
+            if len(poly) < 3:
+                continue
+            pts_i = np.rint(poly * ws).astype(np.int32)
+            all_polys.append(pts_i)
+            all_idxs.append(i)
+            all_anchors.append(self.cell_centroids[i] * ws)
 
-            cx = int(round(float(self.centers[i][0]) * s))
-            cy = int(round(float(self.centers[i][1]) * s))
-            if hasattr(self, 'nucleus_radii'):
-                nuc_r = max(2, int(round(float(self.nucleus_radii[i]) * s)))
-            elif hasattr(self, 'cell_areas'):
-                nuc_r = max(2, int(round(float(np.sqrt(self.cell_areas[i] / np.pi)) * s * 0.3)))
+            ret = float(calcein_ret[i])
+            act = float(self._viab_calcein_activity[i])
+            if progress[i] >= 0.99:
+                # Fully dead cell: very faint residual esterase / autofluorescence haze
+                dead_polys.append(pts_i)
+                dead_vals.append(min(1.0, ret * act))
             else:
-                nuc_r = max(2, int(12 * s))
+                # Live or actively dying cell
+                live_polys.append(pts_i)
+                live_vals.append(ret * act)
 
-            is_apoptotic = float(rng.random()) < 0.30
+        # Near-black epifluorescence media baseline (scales linearly with exposure)
+        img = np.full((wh, ww), 2.5 * min(gain, 1.5), dtype=np.float32)
 
-            if is_apoptotic:
-                # Karyorrhexis: 2-3 small condensed bodies.
-                n_bodies = int(rng.integers(2, 4))
-                body_r = max(2, int(round(nuc_r * 0.55)))
-                cluster_r = max(1, int(round(nuc_r * 0.45)))
-                for k in range(n_bodies):
-                    angle = float(rng.uniform(0, 2 * np.pi))
-                    offset = float(rng.uniform(0, cluster_r))
-                    bx = cx + int(round(offset * np.cos(angle)))
-                    by = cy + int(round(offset * np.sin(angle)))
-                    self._paint_pi_body(img, bx, by, body_r,
-                                        pi_intensity * 1.10, cell_rng,
-                                        peripheral=False)
-            else:
-                # Necrotic / early apoptotic: one slightly-shrunken nucleus
-                # with chromatin-condensation texture.
-                shrink = float(rng.uniform(0.85, 1.0))
-                r_use = max(2, int(round(nuc_r * shrink)))
-                self._paint_pi_body(img, cx, cy, r_use, pi_intensity,
-                                    cell_rng, peripheral=True)
+        if not all_polys:
+            return self._finish_channel_bgr(img)
 
-        # Smooth halo (replaces the old hard concentric ring) — cheap glow
-        # via a soft second blur of the bright signal.
-        glow = cv2.GaussianBlur(img, (0, 0), sigmaX=2.5 * s) * 0.18
-        img = np.maximum(img, glow)
+        # 1. Curved cell mask + Euclidean distance transform for smooth 3D edge dome
+        mask_u8 = np.zeros((wh, ww), dtype=np.uint8)
+        cv2.fillPoly(mask_u8, all_polys, 255, lineType=cv2.LINE_AA)
 
-        # Tight overall blur (PSF-like)
-        img = cv2.GaussianBlur(img, (0, 0), sigmaX=0.9 * s)
+        # Carve narrow intercellular junction seams before distance transform so
+        # every individual cobblestone cell gets its own organic pillowed margin
+        cleft_u8 = np.zeros((wh, ww), dtype=np.uint8)
+        seam_t = max(1, int(round(0.95 * ws)))
+        cv2.polylines(cleft_u8, all_polys, True, 255, thickness=seam_t, lineType=cv2.LINE_AA)
 
-        # Minimal autofluorescence floor (Poisson) so empty space isn't
-        # dead-flat black. Kept low so dead nuclei still pop against it.
-        noise_floor = self.rng.poisson(3.0, size=(H, W)).astype(np.float32)
-        img = np.clip(img + noise_floor, 0, 255).astype(np.uint8)
+        # Keep outer frame borders flush (avoid artificial dark border vignette)
+        b = max(3, int(round(2.4 * ws)))
+        cleft_u8[:b, :] = 0
+        cleft_u8[-b:, :] = 0
+        cleft_u8[:, :b] = 0
+        cleft_u8[:, -b:] = 0
 
-        # Return 3-channel BGR
-        return cv2.merge([img, img, img])
+        inner_u8 = mask_u8.copy()
+        inner_u8[cleft_u8 > 0] = 0
+        # Replicate-pad before distanceTransform so cells touching frame edges
+        # do not artificially darken along the 4 image borders
+        dt_pad = max(16, int(round(18.0 * ws)))
+        inner_pad = cv2.copyMakeBorder(
+            inner_u8, dt_pad, dt_pad, dt_pad, dt_pad, cv2.BORDER_REPLICATE
+        )
+        dist_px = cv2.distanceTransform(inner_pad, cv2.DIST_L2, 5)[
+            dt_pad:dt_pad + wh, dt_pad:dt_pad + ww
+        ]
 
-    def _paint_pi_body(self, img, cx, cy, r, intensity, rng, peripheral=True):
-        """Paint a single PI-stained nucleus with chromatin texture.
+        # Characteristic cell radius at working scale
+        mean_area = float(np.mean(self.cell_areas[:n])) if len(self.cell_areas) >= n else 4000.0
+        avg_r_w = max(8.0, float(np.sqrt(mean_area / np.pi))) * ws
 
-        Texture model:
-        - Base disk fill at `intensity * 0.6` so the texture peaks ride
-          on top up to ~`intensity * 1.1`.
-        - Multi-scale Perlin-like noise (Gaussian-blurred uniform) inside
-          the disk creates chromatin granularity.
-        - If peripheral=True (necrotic), bias intensity toward the
-          nuclear envelope: real apoptotic chromatin condenses against
-          the membrane.
-        """
-        s = self.internal_scale
-        H, W = img.shape
-        if r < 1:
-            return
-        # Crop window
-        pad = max(2, int(round(r * 1.6)))
-        x0, x1 = max(0, cx - pad), min(W, cx + pad + 1)
-        y0, y1 = max(0, cy - pad), min(H, cy + pad + 1)
-        if x1 <= x0 or y1 <= y0:
-            return
-        win_h, win_w = y1 - y0, x1 - x0
-        # Distance from centre, normalised to r
-        yy, xx = np.mgrid[0:win_h, 0:win_w].astype(np.float32)
-        dy = yy - (cy - y0)
-        dx = xx - (cx - x0)
-        dist = np.sqrt(dx * dx + dy * dy)
-        # Soft-edged disk mask (cosine falloff in last 15% of radius)
-        edge = max(1.0, r * 0.15)
-        mask = np.clip(1.0 - (dist - r + edge) / edge, 0.0, 1.0)
-        mask = mask * (dist <= r + edge)
+        # Smooth pillowed 3D optical thickness profile from cell margin to interior:
+        # 0 at junction cleft, rises smoothly to ~0.48 in peripheral skirt, ~1.0 at center
+        u_dist = dist_px / (0.34 * avg_r_w)
+        edge_dome = np.tanh(u_dist) ** 0.70
+        # Soften edge_dome slightly so margins have realistic optical softness
+        edge_dome = _fast_blur(edge_dome.astype(np.float32), 0.70 * ws)
 
-        # Chromatin texture: two scales, normalised, summed.
-        tex_a = rng.normal(0.0, 1.0, (win_h, win_w)).astype(np.float32)
-        sigma_a = max(0.4, 0.18 * r)
-        tex_a = cv2.GaussianBlur(tex_a, (0, 0), sigmaX=sigma_a)
-        tex_b = rng.normal(0.0, 1.0, (win_h, win_w)).astype(np.float32)
-        sigma_b = max(0.3, 0.07 * r)
-        tex_b = cv2.GaussianBlur(tex_b, (0, 0), sigmaX=sigma_b)
-        if tex_a.std() > 0:
-            tex_a /= tex_a.std()
-        if tex_b.std() > 0:
-            tex_b /= tex_b.std()
-        # +/- 0.35 amplitude texture on top of base (broad + fine)
-        texture = 0.22 * tex_a + 0.13 * tex_b
+        # Organically morphing narrow intercellular cleft attenuation
+        sim_t = float(getattr(self, "_time", 0.0))
+        mem_tex = _sample_morphing_tile(
+            tiles["membrane"],
+            tiles["membrane_b"],
+            tiles["phase"],
+            tile_n, wh, ww, sim_t,
+            vel_a=(0.30 * ws, -0.22 * ws),
+            vel_b=(-0.25 * ws, 0.28 * ws),
+            omega=0.42,
+            phase_amp=1.25,
+            ox=int(self.seed * 19),
+            oy=int(self.seed * 23),
+        )
+        cleft_mod = np.clip(0.76 + 0.34 * mem_tex, 0.42, 1.22)
+        cleft_soft = _fast_blur(cleft_u8.astype(np.float32) * (1.0 / 255.0), 0.55 * ws)
 
-        # Peripheral chromatin condensation: brighter near rim, dimmer
-        # near centre (nucleoli excluded). Centre radial falloff.
-        if peripheral:
-            radial = 0.55 + 0.45 * np.clip(dist / max(1e-6, r), 0.0, 1.0)
+        # 2. Per-cell esterase intensity, death-progress, and independent morphing phase maps
+        cell_int = np.zeros((wh, ww), dtype=np.float32)
+        if live_polys:
+            lv = np.asarray(live_vals, dtype=np.float32)
+            vmax = max(1.0, float(lv.max()))
+            q_u8 = np.zeros((wh, ww), dtype=np.uint8)
+            _paint_quantized(q_u8, live_polys, lv / vmax, bins=48)
+            cell_int = q_u8.astype(np.float32) * (vmax / 255.0)
+
+        # Faint dead-cell residual haze (so dead territories aren't flat digital zero)
+        dead_haze = np.zeros((wh, ww), dtype=np.float32)
+        if dead_polys:
+            dv = np.asarray(dead_vals, dtype=np.float32)
+            dv_max = max(0.05, float(dv.max()))
+            dq_u8 = np.zeros((wh, ww), dtype=np.uint8)
+            _paint_quantized(dq_u8, dead_polys, dv / dv_max, bins=16)
+            dead_haze = dq_u8.astype(np.float32) * (dv_max / 255.0)
+
+        # Per-cell independent phase map (ensures adjacent cells morph out of phase
+        # with zero rigid integer-pixel sliding) + smooth death-progress map
+        idx_arr = np.asarray(all_idxs, dtype=np.int32)
+        phase_u8 = np.zeros((wh, ww), dtype=np.uint8)
+        _paint_quantized(phase_u8, all_polys, self._cell_tex_off[idx_arr, 0], bins=32)
+        cell_phase = phase_u8.astype(np.float32) * (2.0 * np.pi / 255.0)
+
+        prog_vals = np.clip(progress[idx_arr], 0.0, 1.0).astype(np.float32)
+        if float(prog_vals.max()) > 0.01:
+            prog_u8 = np.zeros((wh, ww), dtype=np.uint8)
+            _paint_quantized(prog_u8, all_polys, prog_vals, bins=32)
+            prog_map = _fast_blur(prog_u8.astype(np.float32) * (1.0 / 255.0), 0.75 * ws)
         else:
-            radial = np.ones_like(dist)
+            prog_map = np.zeros((wh, ww), dtype=np.float32)
 
-        body = mask * radial * (0.85 + texture)
-        body = np.clip(body, 0.0, 1.4)
-        # Composite (additive — multiple bodies in apoptosis can overlap)
-        img[y0:y1, x0:x1] = np.maximum(img[y0:y1, x0:x1],
-                                       (body * intensity).astype(np.float32))
+        # 3. Exact eccentric nucleus geometry (shared with phase-contrast & DAPI!)
+        nuc_idxs, nuc_centers_int, nuc_radii_int, nuc_polys_int = (
+            self._build_nucleus_geometry(renderable=renderable)
+        )
+        scale_ratio = ws / float(self.internal_scale)
+        peri_dome = np.zeros((wh, ww), dtype=np.float32)
+        peri_ring = np.zeros((wh, ww), dtype=np.float32)
+        nuc_field = np.zeros((wh, ww), dtype=np.float32)
+        nucleoli_w = np.zeros((wh, ww), dtype=np.float32)
+
+        if len(nuc_idxs) > 0:
+            nc_w = nuc_centers_int * scale_ratio
+            np_w = nuc_polys_int * scale_ratio
+            nr_w = nuc_radii_int * scale_ratio
+
+            # Only build bright perinuclear cushions for live/dying cells
+            live_n_mask = progress[nuc_idxs] < 0.99
+            if np.any(live_n_mask):
+                l_polys = np_w[live_n_mask]
+                l_centers = nc_w[live_n_mask]
+                l_idxs = nuc_idxs[live_n_mask]
+                l_radii = nr_w[live_n_mask]
+
+                # Perinuclear apical dome (1.75x nuclear footprint, soft wide Gaussian)
+                peri_outer_i = [
+                    np.rint(c[None, :] + 1.78 * (p - c[None, :])).astype(np.int32)
+                    for p, c in zip(l_polys, l_centers)
+                ]
+                peri_mid_i = [
+                    np.rint(c[None, :] + 1.28 * (p - c[None, :])).astype(np.int32)
+                    for p, c in zip(l_polys, l_centers)
+                ]
+                pd_u8 = np.zeros((wh, ww), dtype=np.uint8)
+                cv2.fillPoly(pd_u8, peri_outer_i, 150, lineType=cv2.LINE_AA)
+                cv2.fillPoly(pd_u8, peri_mid_i, 255, lineType=cv2.LINE_AA)
+                peri_dome = _fast_blur(pd_u8.astype(np.float32) * (1.0 / 255.0), 3.6 * ws)
+
+                # Nuclear interior footprint
+                nuc_i = [np.rint(p).astype(np.int32) for p in l_polys]
+                nuc_inner_i = [
+                    np.rint(c[None, :] + 0.65 * (p - c[None, :])).astype(np.int32)
+                    for p, c in zip(l_polys, l_centers)
+                ]
+                nm_u8 = np.zeros((wh, ww), dtype=np.uint8)
+                cv2.fillPoly(nm_u8, nuc_i, 195, lineType=cv2.LINE_AA)
+                cv2.fillPoly(nm_u8, nuc_inner_i, 255, lineType=cv2.LINE_AA)
+                nuc_field = _fast_blur(nm_u8.astype(np.float32) * (1.0 / 255.0), 0.95 * ws)
+                np.minimum(nuc_field, 1.0, out=nuc_field)
+
+                # Luminous perinuclear organelle collar (right around nuclear envelope)
+                collar_u8 = np.zeros((wh, ww), dtype=np.uint8)
+                collar_t = max(2, int(round(2.1 * ws)))
+                collar_polys = [
+                    np.rint(c[None, :] + 1.09 * (p - c[None, :])).astype(np.int32)
+                    for p, c in zip(l_polys, l_centers)
+                ]
+                cv2.polylines(collar_u8, collar_polys, True, 255,
+                              thickness=collar_t, lineType=cv2.LINE_AA)
+                peri_ring = _fast_blur(collar_u8.astype(np.float32) * (1.0 / 255.0), 1.50 * ws)
+
+                # Subtle dark nucleolar hints inside live nuclei (matches BF/DAPI!)
+                nuc_dot_u8 = np.zeros((wh, ww), dtype=np.uint8)
+                for idx, (ncx, ncy), r_i in zip(l_idxs, l_centers, l_radii):
+                    asp = float(self._nuc_aspect[idx])
+                    ori = float(self._nuc_orient[idx])
+                    co, so = np.cos(ori), np.sin(ori)
+                    for ang, dist_f, rad_f in self._cell_nucleoli[idx]:
+                        nr_dot = rad_f * r_i
+                        if nr_dot < 0.6:
+                            continue
+                        lx = dist_f * r_i * asp * np.cos(ang)
+                        ly = dist_f * r_i * np.sin(ang)
+                        px = ncx + lx * co - ly * so
+                        py = ncy + lx * so + ly * co
+                        cv2.circle(
+                            nuc_dot_u8,
+                            (int(round(px * 4.0)), int(round(py * 4.0))),
+                            max(1, int(round(nr_dot * 4.0))),
+                            255, -1, lineType=cv2.LINE_AA, shift=2,
+                        )
+                nucleoli_w = _fast_blur(nuc_dot_u8.astype(np.float32) * (1.0 / 255.0), 0.55 * ws)
+
+        # 4. Locally morphing intracellular cytoplasmic & vesicular granularity
+        #    Sub-pixel smooth opposing-flow phase mixing gives organic local
+        #    remodeling inside every cell with zero rigid whole-cell jitter.
+        cyto_med = _sample_morphing_tile(
+            tiles["cyto_med"],
+            tiles["cyto_med_b"],
+            tiles["phase"],
+            tile_n, wh, ww, sim_t,
+            vel_a=(0.55 * ws, 0.32 * ws),
+            vel_b=(-0.42 * ws, 0.48 * ws),
+            omega=0.55,
+            phase_amp=1.55,
+            ox=int(self.seed * 11),
+            oy=int(self.seed * 17),
+            extra_phase=cell_phase,
+        )
+        cyto_fine = _sample_morphing_tile(
+            tiles["cyto_fine"],
+            tiles["cyto_fine_b"],
+            tiles["phase"],
+            tile_n, wh, ww, sim_t,
+            vel_a=(-0.85 * ws, 0.52 * ws),
+            vel_b=(0.68 * ws, -0.74 * ws),
+            omega=0.95,
+            phase_amp=1.85,
+            ox=int(self.seed * 29),
+            oy=int(self.seed * 7),
+            extra_phase=cell_phase * np.float32(1.7),
+        )
+
+        # 5. Compose physical 3D optical thickness + dynamic death retraction + morphing organelles
+        # Actively dying cells retract smoothly from polygonal corners and form
+        # patchy cytoplasmic vacuoles / membrane blebbing as Calcein leaks out.
+        trans_act = 4.0 * prog_map * (1.0 - prog_map)  # peaks during active death transition
+        eff_dome = np.power(np.clip(edge_dome, 1e-4, 1.0), 1.0 + 1.35 * prog_map)
+        # Subtle local cortical undulation on the 3D dome & perinuclear ER cushion
+        thickness = (0.34 + 0.51 * eff_dome) * (0.76 + 0.44 * peri_dome * np.clip(1.0 + 0.14 * cyto_med, 0.78, 1.24))
+        # Luminous perinuclear ER/vesicle collar surrounding the nuclear envelope
+        thickness = thickness + 0.25 * peri_ring * eff_dome * np.clip(1.0 + 0.16 * cyto_med, 0.76, 1.28)
+        # Gentle translucent nuclear modulation: calcein penetrates nucleoplasm
+        # so the nucleus reads as a subtly softer oval inside the perinuclear halo
+        nuc_mod = 1.0 - 0.22 * nuc_field * (1.0 - 0.42 * peri_ring)
+        nuc_mod = nuc_mod * (1.0 - 0.16 * nucleoli_w * nuc_field)
+
+        # Locally morphing cytoplasmic granularity + dynamic perinuclear vesicles
+        granularity = np.clip(
+            1.0 + (0.16 + 0.08 * trans_act) * cyto_med + (0.14 + 0.10 * trans_act) * cyto_fine,
+            0.55, 1.54,
+        )
+        vesicles = (
+            (0.32 + 0.16 * trans_act)
+            * np.clip(cyto_fine - 0.72, 0.0, 2.4)
+            * (0.32 + 0.68 * peri_dome)
+            * (1.0 - 0.72 * nuc_field)
+        )
+        # Patchy cytoplasmic vacuolation & uneven peripheral leakage during cell death
+        vac_atten = np.clip(1.0 - 0.52 * prog_map * np.clip(cyto_med + 0.35, 0.0, 1.5), 0.28, 1.0)
+
+        # Apply narrow organically modulated intercellular junction clefts
+        cleft_atten = np.clip(1.0 - 0.66 * cleft_soft * cleft_mod, 0.26, 1.0)
+
+        # Live + dying cytoplasmic signal (calibrated so peaks stay rich without flat clipping)
+        sig_live = (
+            cell_int
+            * (134.0 * gain)
+            * thickness
+            * nuc_mod
+            * (granularity + vesicles)
+            * vac_atten
+            * cleft_atten
+        )
+
+        # Faint dead-cell residual haze (softly domed, heavily attenuated)
+        sig_dead = (
+            dead_haze
+            * (105.0 * gain)
+            * (0.45 + 0.55 * eff_dome)
+            * np.clip(1.0 + 0.15 * cyto_med, 0.7, 1.3)
+            * cleft_atten
+        )
+
+        sig = sig_live + sig_dead
+
+        # 6. Two-scale widefield epifluorescence PSF + optical bloom
+        core = _fast_blur(sig, 0.48 * ws)
+        bloom = _fast_blur(sig, 3.6 * ws)
+        img += 0.86 * core + 0.18 * bloom
+
+        return self._finish_channel_bgr(img)
+
+    # ── Photorealistic EthD-1 / PI (dead red nuclei) renderer ─────────────
+
+    def _render_pi_full(self) -> np.ndarray:
+        """Render EthD-1 / PI channel: condensed dead/dying nuclei.
+
+        Visual hallmarks matched to real mammalian Live/Dead micrographs:
+          - Exact spatial alignment with VoronoiSim's `_build_nucleus_geometry()`
+            (same eccentric center, aspect ratio, orientation, harmonic wobble).
+          - Smooth EthD-1 nuclear uptake as cells transition through death.
+          - Pyknotic nuclear condensation (slight shrinkage), clumpy
+            heterochromatin mottling, dark nucleolar exclusion dimples, and a
+            brighter condensed chromatin rim along the nuclear envelope.
+          - ~26% apoptotic karyorrhexis (2-3 tight condensed nuclear bodies)
+            and occasional peripheral micronuclear chromatin blebs.
+          - Ultra-faint cytoplasmic RNA staining in permeabilized dead cells.
+          - Two-scale widefield red PSF glow (fast pyramid blur).
+        """
+        H, W = self._ih, self._iw
+        if not hasattr(self, "_viab_dead_set"):
+            return np.zeros((H, W, 3), dtype=np.uint8)
+
+        self._ensure_cell_looks()
+        self._ensure_viability_arrays()
+
+        ws_int, ws, wh, ww = self._work_resolution()
+        tiles = _get_texture_tiles(ws_int)
+        tile_n = tiles["n"]
+
+        renderable = getattr(self, "_renderable", None)
+        polys = getattr(self, "render_polygons", None)
+        if polys is None or len(polys) < self.n_cells:
+            polys = self.cell_polygons
+
+        n = self.n_cells
+        progress = self._viab_death_progress[:n]
+        # Smooth EthD-1/PI uptake curve (begins entering around p=0.10, saturates by p=0.90)
+        pi_uptake = _smoothstep_arr((progress - 0.10) / 0.80)
+        gain = float(self._pi_intensity) / 160.0
+
+        # Near-black epifluorescence background floor
+        img = np.full((wh, ww), 2.0 * min(gain, 1.5), dtype=np.float32)
+
+        pos_mask = pi_uptake > 0.01
+        if not np.any(pos_mask):
+            return self._finish_channel_bgr(img)
+
+        # 1. Ultra-faint cytoplasmic RNA staining in permeabilized dead/dying cells
+        rna_polys = []
+        rna_vals = []
+        for i in np.flatnonzero(pos_mask):
+            if renderable is not None and not renderable[i]:
+                continue
+            poly = polys[i]
+            if len(poly) < 3:
+                continue
+            rna_polys.append(np.rint(poly * ws).astype(np.int32))
+            rna_vals.append(float(pi_uptake[i] * self._viab_pi_activity[i]))
+
+        if rna_polys:
+            rv = np.asarray(rna_vals, dtype=np.float32)
+            rmax = max(1.0, float(rv.max()))
+            rna_u8 = np.zeros((wh, ww), dtype=np.uint8)
+            _paint_quantized(rna_u8, rna_polys, rv / rmax, bins=16)
+            rna_f = _fast_blur(rna_u8.astype(np.float32) * (rmax / 255.0), 1.4 * ws)
+            # ~5-7 ADU faint dark maroon silhouette around dead nuclei
+            img += rna_f * (6.2 * gain)
+
+        # 2. Exact organic nuclear geometry from VoronoiSim for PI-positive cells
+        nuc_idxs, nuc_centers_int, nuc_radii_int, nuc_polys_int = (
+            self._build_nucleus_geometry(renderable=renderable, positive_mask=pos_mask)
+        )
+        if len(nuc_idxs) == 0:
+            return self._finish_channel_bgr(img)
+
+        scale_ratio = ws / float(self.internal_scale)
+        nc_w = nuc_centers_int * scale_ratio
+        nr_w = nuc_radii_int * scale_ratio
+        np_w = nuc_polys_int * scale_ratio
+
+        # Build main pyknotic nuclei vs karyorrhectic fragmented bodies
+        main_idxs = []
+        main_centers = []
+        main_radii = []
+        main_polys_f = []
+        main_vals = []
+
+        frag_polys_i = []
+        frag_inner_i = []
+        frag_vals = []
+        frag_idxs = []
+        frag_centers = []
+
+        for j, idx in enumerate(nuc_idxs):
+            p = float(progress[idx])
+            uptake = float(pi_uptake[idx])
+            val = uptake * float(self._viab_pi_activity[idx])
+            if val <= 0.01:
+                continue
+
+            c = nc_w[j]
+            r = float(nr_w[j])
+            poly_f = np_w[j]
+            shrink_target = float(self._viab_pyknosis_shrink[idx])
+            shrink = 1.0 - p * (1.0 - shrink_target)
+
+            is_frag = bool(self._viab_is_fragmented[idx]) and p >= 0.65
+            blebs = self._viab_blebs[idx]
+
+            if is_frag and blebs:
+                # Apoptotic karyorrhexis: cluster of condensed chromatin bodies
+                frag_blend = min(1.0, (p - 0.65) / 0.25)
+                asp = float(self._nuc_aspect[idx])
+                ori = float(self._nuc_orient[idx])
+                co, so = np.cos(ori), np.sin(ori)
+                # Blend smoothly from intact shrinking nucleus to fragmented bodies
+                if frag_blend < 0.85:
+                    shrunk = c[None, :] + (shrink * (1.0 - 0.35 * frag_blend)) * (poly_f - c[None, :])
+                    main_idxs.append(idx)
+                    main_centers.append(c)
+                    main_radii.append(r * shrink)
+                    main_polys_f.append(shrunk)
+                    main_vals.append(val * (1.0 - frag_blend))
+
+                for ang, dist_f, rad_f, b_gain in blebs:
+                    lx = dist_f * r * asp * np.cos(ang) * (0.4 + 0.6 * frag_blend)
+                    ly = dist_f * r * np.sin(ang) * (0.4 + 0.6 * frag_blend)
+                    bx = c[0] + lx * co - ly * so
+                    by = c[1] + lx * so + ly * co
+                    bc = np.array([bx, by], dtype=np.float32)
+                    # Deform original organic contour into a smaller condensed bleb
+                    b_poly = bc[None, :] + rad_f * (poly_f - c[None, :])
+                    b_in = bc[None, :] + (rad_f * 0.58) * (poly_f - c[None, :])
+                    frag_polys_i.append(np.rint(b_poly).astype(np.int32))
+                    frag_inner_i.append(np.rint(b_in).astype(np.int32))
+                    frag_vals.append(val * b_gain * frag_blend)
+                    frag_idxs.append(idx)
+                    frag_centers.append(bc)
+            else:
+                # Intact pyknotic / necrotic nucleus with organic oval contour
+                shrunk = c[None, :] + shrink * (poly_f - c[None, :])
+                main_idxs.append(idx)
+                main_centers.append(c)
+                main_radii.append(r * shrink)
+                main_polys_f.append(shrunk)
+                main_vals.append(val)
+
+                # Optional tiny micronuclear bleb specks beside dead nucleus
+                if blebs and p >= 0.70:
+                    speck_blend = min(1.0, (p - 0.70) / 0.25)
+                    asp = float(self._nuc_aspect[idx])
+                    ori = float(self._nuc_orient[idx])
+                    co, so = np.cos(ori), np.sin(ori)
+                    for ang, dist_f, rad_f, b_gain in blebs:
+                        lx = dist_f * r * asp * np.cos(ang)
+                        ly = dist_f * r * np.sin(ang)
+                        bx = c[0] + lx * co - ly * so
+                        by = c[1] + lx * so + ly * co
+                        bc = np.array([bx, by], dtype=np.float32)
+                        b_poly = bc[None, :] + rad_f * (poly_f - c[None, :])
+                        b_in = bc[None, :] + (rad_f * 0.55) * (poly_f - c[None, :])
+                        frag_polys_i.append(np.rint(b_poly).astype(np.int32))
+                        frag_inner_i.append(np.rint(b_in).astype(np.int32))
+                        frag_vals.append(val * b_gain * speck_blend)
+                        frag_idxs.append(idx)
+                        frag_centers.append(bc)
+
+        sig = np.zeros((wh, ww), dtype=np.float32)
+
+        # 3. Render intact pyknotic nuclei (domed body + condensed peripheral rim + chromatin mottling)
+        if main_polys_f:
+            mv = np.asarray(main_vals, dtype=np.float32)
+            mv_max = max(1.0, float(mv.max()))
+            mv_norm = mv / mv_max
+
+            main_polys_i = [np.rint(p).astype(np.int32) for p in main_polys_f]
+            main_inner_i = [
+                np.rint(c[None, :] + 0.62 * (p - c[None, :])).astype(np.int32)
+                for p, c in zip(main_polys_f, main_centers)
+            ]
+
+            dome_u8 = np.zeros((wh, ww), dtype=np.uint8)
+            _paint_quantized(dome_u8, main_polys_i, 0.72 * mv_norm, bins=32)
+            _paint_quantized(dome_u8, main_inner_i, mv_norm, bins=32)
+            dome = _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 0.70 * ws) * mv_max
+
+            # Condensed peripheral chromatin rim (margination at nuclear envelope)
+            rim_u8 = np.zeros((wh, ww), dtype=np.uint8)
+            rim_t = max(1, int(round(0.85 * ws)))
+            q_rim = np.clip(np.rint(mv_norm * 20), 0, 20).astype(np.int32)
+            for k in np.unique(q_rim):
+                if k <= 0:
+                    continue
+                grp = [main_polys_i[m_i] for m_i in np.flatnonzero(q_rim == k)]
+                cv2.polylines(
+                    rim_u8, grp, True, int(round(k * 255.0 / 20.0)),
+                    thickness=rim_t, lineType=cv2.LINE_AA,
+                )
+            rim = _fast_blur(rim_u8.astype(np.float32) * (1.0 / 255.0), 0.58 * ws) * mv_max
+
+            main_sig = (156.0 * dome + 38.0 * rim) * gain
+
+            # Sub-pixel smooth gently morphing heterochromatin mottling (no integer-px snapping)
+            sim_t = float(getattr(self, "_time", 0.0))
+            chrom_tex = _sample_morphing_tile(
+                tiles["chromatin"],
+                tiles["cyto_med_b"],
+                tiles["phase"],
+                tile_n, wh, ww, sim_t,
+                vel_a=(0.14 * ws, 0.09 * ws),
+                vel_b=(-0.11 * ws, 0.13 * ws),
+                omega=0.22,
+                phase_amp=1.1,
+                ox=int(self.seed * 31),
+                oy=int(self.seed * 13),
+            )
+            # Pronounced condensed chromatin clumps (brighter heterochromatin foci)
+            chrom_mod = np.clip(0.88 + 0.44 * chrom_tex + 0.16 * np.clip(chrom_tex - 0.50, 0.0, 2.0), 0.30, 1.52)
+            main_sig *= chrom_mod
+
+            # Shared nucleolar dimples (scaled with pyknotic shrinkage)
+            nuc_dot_u8 = np.zeros((wh, ww), dtype=np.uint8)
+            for idx, c, r_s in zip(main_idxs, main_centers, main_radii):
+                asp = float(self._nuc_aspect[idx])
+                ori = float(self._nuc_orient[idx])
+                co, so = np.cos(ori), np.sin(ori)
+                for ang, dist_f, rad_f in self._cell_nucleoli[idx]:
+                    nr_dot = rad_f * r_s
+                    if nr_dot < 0.6:
+                        continue
+                    lx = dist_f * r_s * asp * np.cos(ang)
+                    ly = dist_f * r_s * np.sin(ang)
+                    px = c[0] + lx * co - ly * so
+                    py = c[1] + lx * so + ly * co
+                    cv2.circle(
+                        nuc_dot_u8,
+                        (int(round(px * 4.0)), int(round(py * 4.0))),
+                        max(1, int(round(nr_dot * 4.0))),
+                        255, -1, lineType=cv2.LINE_AA, shift=2,
+                    )
+            nucleoli_f = _fast_blur(nuc_dot_u8.astype(np.float32) * (1.0 / 255.0), 0.40 * ws)
+            main_sig *= (1.0 - 0.52 * nucleoli_f)
+
+            sig += main_sig
+
+        # 4. Render apoptotic karyorrhexis bodies & micronuclear blebs
+        if frag_polys_i:
+            fv = np.asarray(frag_vals, dtype=np.float32)
+            fv_max = max(1.0, float(fv.max()))
+            fv_norm = fv / fv_max
+
+            fd_u8 = np.zeros((wh, ww), dtype=np.uint8)
+            _paint_quantized(fd_u8, frag_polys_i, 0.74 * fv_norm, bins=24)
+            _paint_quantized(fd_u8, frag_inner_i, fv_norm, bins=24)
+            fd = _fast_blur(fd_u8.astype(np.float32) * (1.0 / 255.0), 0.55 * ws) * fv_max
+
+            sim_t = float(getattr(self, "_time", 0.0))
+            f_chrom = _sample_morphing_tile(
+                tiles["chromatin"],
+                tiles["cyto_med_b"],
+                tiles["phase"],
+                tile_n, wh, ww, sim_t,
+                vel_a=(0.14 * ws, 0.09 * ws),
+                vel_b=(-0.11 * ws, 0.13 * ws),
+                omega=0.22,
+                phase_amp=1.1,
+                ox=int(self.seed * 37),
+                oy=int(self.seed * 19),
+            )
+            frag_sig = (176.0 * fd) * gain * np.clip(0.90 + 0.36 * f_chrom, 0.42, 1.44)
+            sig = np.maximum(sig, frag_sig)
+
+        # 5. Two-scale widefield red PSF + optical glow halo
+        core = _fast_blur(sig, 0.52 * ws)
+        glow = _fast_blur(sig, 3.2 * ws)
+        img += 0.90 * core + 0.20 * glow
+
+        return self._finish_channel_bgr(img)
+
+    # ── Ground truth API ──────────────────────────────────────────────────
 
     def get_viability_state(self) -> dict:
         """Get ground truth viability information.
 
         Returns:
-            dict with n_alive, n_dead, live_fraction, dead_cell_positions.
+            dict with n_alive, n_dead, n_dying, live_fraction,
+            dead_cell_positions.
         """
-        if not hasattr(self, '_viab_dead_set'):
+        if not hasattr(self, "_viab_dead_set"):
             return {"error": "viability staining not enabled"}
 
+        self._ensure_viability_arrays()
+        n = self.n_cells
+        renderable = getattr(self, "_renderable", None)
         dead_set = self._viab_dead_set
         n_dead = len(dead_set)
-        n_alive = self.n_cells - n_dead
+        n_total = (
+            int(np.asarray(renderable[:n], dtype=bool).sum())
+            if renderable is not None else n
+        )
+        n_alive = max(0, n_total - n_dead)
+
+        if hasattr(self, "_viab_death_progress"):
+            prog = self._viab_death_progress[:n]
+            dying_mask = (prog > 0.01) & (prog < 0.99)
+            if renderable is not None:
+                dying_mask &= np.asarray(renderable[:n], dtype=bool)
+            n_dying = int(dying_mask.sum())
+        else:
+            n_dying = 0
 
         dead_positions = []
         for i in sorted(dead_set):
@@ -433,6 +1207,7 @@ class ViabilitySim(DynamicVoronoiSim):
         return {
             "n_dead": n_dead,
             "n_alive": n_alive,
+            "n_dying": n_dying,
             "live_fraction": round(n_alive / max(1, n_alive + n_dead), 3),
             "dead_cell_positions": dead_positions,
         }

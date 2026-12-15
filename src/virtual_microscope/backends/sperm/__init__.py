@@ -1,23 +1,26 @@
 """sperm backend for virtual-microscope.
 
-Free-swimming sperm cells with oval head + flagellar tail; CASA
-(Computer-Assisted Sperm Analysis) workflow. v1 stub — basic free-swim
-with traveling tail wave; hyperactivation / acrosome reaction / Membrane
-channel are v2+ extensions.
+CASA (Computer-Assisted Sperm Analysis) phase-contrast + DAPI microscopy
+simulator of motile mammalian spermatozoa in a wet-mount counting chamber.
+Features pyriform heads with acrosomal cap / post-acrosomal contrast,
+3D longitudinal tumbling, gradient-derived phase-contrast halos, tapered
+midpiece-to-end-piece flagella with traveling bending waves, background
+round cells / micro-debris, and posterior DAPI nuclear chromatin staining.
 """
 
 BACKEND_INFO = {
     "description": (
-        "Free-swimming sperm cells (~30 per FOV) with oval heads and "
-        "flagellar tails. Tail beats at ~6 Hz with traveling sine wave; "
-        "heads move forward at 30-60 µm/s with slight curvilinear bias. "
-        "Workflow: CASA — measure VSL / VAP / VCL / LIN / WOB."
+        "Motile mammalian spermatozoa (~30 per FOV) in a wet-mount CASA "
+        "phase-contrast + DAPI chamber. Pyriform heads with phase halos, "
+        "acrosomal/post-acrosomal contrast, and 3D tumbling; tapered "
+        "midpiece-to-end-piece flagella beating at ~6 Hz; progressive "
+        "curvilinear motility (30-60 µm/s) for WHO VSL/VAP/VCL/LIN/WOB."
     ),
     "channels": ["brightfield", "DAPI"],
     "continuous": True,
     "extra_devices": [],
-    "specimen": "Motile mammalian sperm (free-swimming preparation)",
-    "modality": "Brightfield + epifluorescence (chromatin stain)",
+    "specimen": "Motile mammalian sperm (CASA wet-mount preparation)",
+    "modality": "Phase-contrast brightfield + epifluorescence (DAPI chromatin)",
     "experiment_guide": (
         "Acquire a 30-100 frame timelapse at 10× or 20×, ~100ms per "
         "frame. Detect head centroids per frame, link nearest-neighbor "

@@ -4,24 +4,34 @@ from __future__ import annotations
 
 import numpy as np
 from virtual_microscope._showcase_utils import (
-    apply_cmap, apply_color, composite_max, snap_channel, RED, GREEN,
+    apply_cmap, composite_add, snap_channel, to_gray,
 )
+
+# Photorealistic FUCCI2 emission LUTs:
+#   mCherry-hCdt1 (610 nm): warm vermilion-crimson red
+#   mVenus-hGem   (528 nm): natural yellow-green / chartreuse-emerald
+_MCHERRY_LUT = np.array([250.0, 52.0, 18.0], dtype=np.float32) / 255.0
+_MVENUS_LUT = np.array([122.0, 238.0, 34.0], dtype=np.float32) / 255.0
+
+
+def _tint_fluorescence(img: np.ndarray, lut_rgb: np.ndarray,
+                       gain: float = 1.08) -> np.ndarray:
+    """Apply a realistic linear fluorescence LUT without clipping dark floor."""
+    gray = to_gray(img).astype(np.float32)
+    # Preserve authentic sCMOS background floor & 3D domed highlight roll-off
+    norm = np.clip((gray * gain) / 255.0, 0.0, 1.0)
+    rgb = norm[:, :, None] * (lut_rgb[None, None, :] * 255.0)
+    return np.clip(rgb, 0.0, 255.0).astype(np.uint8)
 
 
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     """Return 4 visually compelling 512x512 RGB images of the fucci backend.
 
-    Both FUCCI channels are NUCLEAR (Cdt1 and Geminin are NLS-fusion proteins).
-    1. Brightfield — tissue monolayer
-    2. mCherry-Cdt1 (red) — G1 phase nuclei bright
-    3. mVenus-Geminin (green) — S/G2/M phase nuclei bright
-    4. Composite: red G1 + green S/G2/M (yellow = early S overlap)
+    1. Phase-contrast — epithelial monolayer with organic nuclei & nucleoli
+    2. mCherry-Cdt1 — G1 phase nuclear fluorescence (red-orange)
+    3. mVenus-Geminin — S/G2 nuclear & M-phase diffuse cytoplasmic fluorescence
+    4. Dual-color FUCCI merge — red G1, amber/yellow early-S, green S/G2/M
     """
-    # Use create_sim + manual enable_fucci_reporter (no core) so the
-    # showcase can drive sim.mode directly without _update_mode() resetting
-    # it. We need to register the FUCCI extra channels manually here, but
-    # since no core is available we just call _render_fucci_*_full() and
-    # snap them directly via mode IDs that we know FucciSim assigns.
     from virtual_microscope.backends.fucci import create_sim
 
     sim = create_sim(n_cells=60, seed=seed)
@@ -29,39 +39,24 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
         g1_duration=30, s_duration=15, g2_duration=10, m_duration=8,
         core=None,
     )
-    # Manually register the FUCCI extra channels (no core = enable_fucci
-    # skips them). We only need them in _extra_channels so _render_for_mode
-    # can find them by mode id.
-    geminin_img = sim._render_fucci_geminin_full()
-    sim._geminin_mode_id = sim.add_channel(
-        "mVenus-Geminin", geminin_img,
-        filter_label="TagGFP2(483/506)", led_label="GREEN",
-    )
-    sim._render_hooks[sim._geminin_mode_id] = sim._render_fucci_geminin_full
-    cdt1_img = sim._render_fucci_cdt1_full()
-    sim._cdt1_mode_id = sim.add_channel(
-        "mCherry-Cdt1", cdt1_img,
-        filter_label="mScarlet3(569/582)", led_label="ORANGE",
-    )
-    sim._render_hooks[sim._cdt1_mode_id] = sim._render_fucci_cdt1_full
 
-    # Run more steps for good phase distribution
+    # Advance for natural tissue relaxation & full asynchronous cell-cycle mix
     for _ in range(25):
         sim.step(dt=1.0)
 
-    # 1 — Brightfield tissue
+    # 1 — Phase-contrast tissue monolayer
     bf = snap_channel(sim, mode=0, exposure=50.0)
     img1 = apply_cmap(bf, "gray")
 
-    # 2 — mCherry-Cdt1 (red hot LUT) — G1 cells bright
-    rfp = snap_channel(sim, mode=sim._cdt1_mode_id, exposure=60.0)
-    img2 = apply_color(rfp, RED)
+    # 2 — mCherry-Cdt1 (G1 nuclear fluorescence)
+    rfp = snap_channel(sim, mode=sim._cdt1_mode_id, exposure=50.0)
+    img2 = _tint_fluorescence(rfp, _MCHERRY_LUT, gain=1.08)
 
-    # 3 — mVenus-Geminin (green hot LUT) — S/G2/M cells bright (NUCLEAR)
-    gfp = snap_channel(sim, mode=sim._geminin_mode_id, exposure=60.0)
-    img3 = apply_color(gfp, GREEN)
+    # 3 — mVenus-Geminin (S/G2 nuclear + M diffuse cytoplasmic fluorescence)
+    gfp = snap_channel(sim, mode=sim._geminin_mode_id, exposure=50.0)
+    img3 = _tint_fluorescence(gfp, _MVENUS_LUT, gain=1.08)
 
-    # 4 — Composite: red + green + yellow mix (proper FUCCI dual reporter)
-    img4 = composite_max(img2, img3)
+    # 4 — Additive dual-color FUCCI merge (natural amber/yellow G1→S transition)
+    img4 = composite_add(img2, img3)
 
     return [img1, img2, img3, img4]

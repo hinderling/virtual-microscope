@@ -3,56 +3,75 @@
 from __future__ import annotations
 
 import numpy as np
-from virtual_microscope._showcase_utils import (
-    apply_cmap, apply_color, composite_max, snap_channel, GREEN,
-)
+from virtual_microscope._showcase_utils import apply_cmap, snap_channel
+
+
+def _tint(gray: np.ndarray, rgb: tuple[float, float, float],
+          gain: float = 1.0) -> np.ndarray:
+    """Convert raw uint8 fluorescence frame to clean false-color RGB without
+    noise-amplifying percentile stretches."""
+    f = np.clip(gray.astype(np.float32) * gain, 0.0, 255.0)
+    out = np.empty((*gray.shape, 3), dtype=np.uint8)
+    out[..., 0] = np.clip(f * rgb[0], 0, 255).astype(np.uint8)
+    out[..., 1] = np.clip(f * rgb[1], 0, 255).astype(np.uint8)
+    out[..., 2] = np.clip(f * rgb[2], 0, 255).astype(np.uint8)
+    return out
 
 
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     """Return 4 visually compelling 512x512 RGB images of the bacteria backend.
 
-    1. Phase contrast — rod-shaped cells with halo
-    2. GFP fluorescence (green) — glowing rods on dark background
-    3. After 20 steps — colony has grown, cells dividing (phase contrast)
-    4. Composite: phase contrast + GFP overlay
+    1. Phase contrast (100x agarose pad) — growing E. coli microcolonies with
+       dark phase-dense rods, luminous halos, and dividing septa
+    2. GFP fluorescence (green) — cytoplasmic GFP rods on a clean dark floor
+    3. Grown & dividing microcolonies (phase contrast after growth at 37°C)
+    4. Composite: phase contrast + GFP (green) + DAPI nucleoids (blue-cyan)
     """
     from virtual_microscope.backends.bacteria import create_sim
 
     sim = create_sim(n_cells=30, seed=seed, world_size=512, internal_scale=4)
-    sim.auto_step = False  # decouple imaging from simulation
-    # Use 40x objective for showcase frames: at default 10x, individual
-    # bacteria render as ~3 viewport pixels — invisible at thumbnail
-    # size in the gallery. 40x crops a 128 world-px FOV into the same
-    # 512-px viewport, so each bacterium becomes ~12 viewport pixels and
-    # is clearly resolvable. This is also closer to how labs actually
-    # image E. coli (40x air or 100x oil immersion).
-    sim.current_objectiv = 40
-    sim._dof = sim._dof_table.get(40, 6.0)
+    sim.auto_step = False
+    sim.current_objectiv = 100
+    sim._dof = sim._dof_table.get(100, 0.6)
 
-    # 1 — Phase contrast
-    bf = snap_channel(sim, mode=0, exposure=50.0)
-    img1 = apply_cmap(bf, "gray")
+    # Organic asymmetric microcolony placement across the 100x FOV (64 um):
+    # hero colony upper-left/center, medium colonies lower-right & lower-left,
+    # and an emerging cluster upper-right
+    cx0, cy0 = sim.width * 0.5, sim.height * 0.5
+    sim.seed_microcolonies(
+        centers=[
+            (cx0 - 9.0, cy0 - 7.0),
+            (cx0 + 13.0, cy0 + 9.0),
+            (cx0 - 14.0, cy0 + 15.0),
+            (cx0 + 15.0, cy0 - 15.0),
+            (cx0 + 1.0, cy0 + 19.0),
+        ],
+        growth_steps=68,
+        dt=1.0,
+        temperature=37.0,
+    )
 
-    # 2 — GFP fluorescence
-    # Use a higher exposure than the original 20 ms: at exp=20 the brightest
-    # cell pixel raw is ~18/255, so contrast_stretch in apply_color pins its
-    # 99.5 percentile to noise (the cell-occupied area is <0.2% of the FOV).
-    # exp=120 puts the brightest cells comfortably in the 100+/255 range
-    # while autofluor bg stays around 5-8/255, so contrast_stretch maps
-    # cells to bright green and noise stays dim.
-    gfp = snap_channel(sim, mode=1, exposure=120.0)
-    img2 = apply_color(gfp, GREEN)
+    # 1 — Phase contrast (t = 0)
+    bf = snap_channel(sim, mode=0, exposure=50.0, intensity=1.0)
+    img1 = apply_cmap(bf, "gray", stretch=False)
 
-    # 3 — After growth steps: larger colony
-    for _ in range(20):
+    # 2 — Cytoplasmic GFP fluorescence (t = 0, green)
+    gfp = snap_channel(sim, mode=1, exposure=55.0, intensity=1.0)
+    img2 = _tint(gfp, (0.07, 1.0, 0.08), gain=1.04)
+
+    # 3 — Grown & dividing microcolonies (advance at 37°C)
+    sim.state_devices["Temperature"] = {"label": "37.0"}
+    for _ in range(28):
         sim.step(dt=1.0)
-    bf_grown = snap_channel(sim, mode=0, exposure=50.0)
-    img3 = apply_cmap(bf_grown, "gray")
+    bf_grown = snap_channel(sim, mode=0, exposure=50.0, intensity=1.0)
+    img3 = apply_cmap(bf_grown, "gray", stretch=False)
 
-    # 4 — Composite: brightfield + GFP overlay
-    gfp_grown = snap_channel(sim, mode=1, exposure=120.0)
-    gray_bg = apply_cmap(bf_grown, "gray")
-    green_fg = apply_color(gfp_grown, GREEN)
-    img4 = composite_max(gray_bg, green_fg)
+    # 4 — Multi-channel composite: subtle phase + emerald GFP + vivid blue DAPI nucleoids
+    gfp_grown = snap_channel(sim, mode=1, exposure=50.0, intensity=1.0)
+    dapi_grown = snap_channel(sim, mode=2, exposure=55.0, intensity=1.0)
+    phase_base = (bf_grown.astype(np.float32) * 0.28)[..., None]
+    gfp_rgb = _tint(gfp_grown, (0.02, 0.78, 0.03), gain=0.88).astype(np.float32)
+    dapi_rgb = _tint(dapi_grown, (0.12, 0.38, 1.0), gain=1.10).astype(np.float32)
+    img4 = np.clip(phase_base + gfp_rgb + dapi_rgb, 0.0, 255.0).astype(np.uint8)
 
     return [img1, img2, img3, img4]

@@ -1,58 +1,199 @@
 """
-CardioSim — Beating cardiomyocyte monolayer with wave propagation.
+CardioSim — Photorealistic beating iPSC-derived cardiomyocyte monolayer syncytium.
 
-Dense confluent tissue with excitable-wave cellular automaton on a
-128×128 grid, overlaid with ~300 packed cells for rendering.
-Produces visible propagating calcium wavefronts (GCaMP-like signal).
+Models a confluent monolayer of elongated, swirling human iPSC-derived
+cardiomyocytes with continuous anisotropic cardiac electrophysiology
+(Aliev-Panfilov reaction-diffusion PDE + excitation-contraction coupling):
 
-Key features:
-  - Planar calcium waves from a primary pacemaker site
-  - Arrhythmic ectopic focus with faster firing rate
-  - SLM optogenetic pacing: illuminate region to trigger waves
-  - Drug response: frequency, coupling, amplitude modifiers
-  - Dense tissue rendering: Voronoi-like at high magnification
+  - Mode 0 (Phase-contrast): Swirling sheets of elongated/branching
+    cardiomyocytes with thin asymmetric phase-contrast halos (blur(T) - T),
+    longitudinal myofibril bundles and transverse sarcomeric Z-disc
+    striations, translucent oval/binucleate nuclei with crisp dark nucleoli,
+    perinuclear organelle granularity, and smooth elastic mechanical
+    contraction ripples during each beat.
+  - Mode 1 (GCaMP6f epifluorescence): Luminous cytoplasmic calcium transient
+    waves sweeping smoothly across the elongated syncytium with soft oval
+    nuclear exclusion, myofibrillar cytoplasmic mottling, lognormal
+    cell-to-cell expression variation, synchronous pacemaker waves vs
+    arrhythmic ectopic focus, widefield optical bloom, and sCMOS noise.
+  - Mode 2 (Cell junctions — Cx43 / N-cadherin): Organic curved glowing
+    cell-cell junctions with bright scalloped intercalated-disc plaques
+    concentrated at end-to-end junctions, delicate punctate lateral borders,
+    and sparse cytoplasmic trafficking vesicles.
 
-Wave model: 3-state cellular automaton (resting → excited → refractory)
-with nearest-neighbor propagation.  GCaMP fluorescence accumulates
-during excitation and decays exponentially, giving wide bright bands.
-
-Usage via SimulationBridge:
-    sim = CardioSim(grid_size=512, seed=42)
-    bridge = SimulationBridge(sim)
+Supports SLM optogenetic pacing, Temperature Q10 kinetics, Perfusion drug
+delivery (isoproterenol, verapamil, lidocaine, caffeine), objective switching
+(10x/20x/40x/100x), Z-focus defocus, exact XY pan, and linear exposure /
+intensity scaling.
 """
 
-import numpy as np
+from __future__ import annotations
+
+import math
 import cv2
+import numpy as np
+
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 
 
-class CardioSim(SimBase):
-    """Beating cardiomyocyte monolayer with FHN-based wave propagation.
+# ---------------------------------------------------------------------------
+# Fast pyramid Gaussian blur & fast OpticalPipeline
+# ---------------------------------------------------------------------------
 
-    A confluent monolayer of ~300 cardiomyocytes coupled by gap junctions.
-    Calcium dynamics on a 128×128 PDE grid produce visible propagating
-    wavefronts. Each cell samples its intensity from the calcium field.
+def _blur(img: np.ndarray, sigma: float) -> np.ndarray:
+    """Fast Gaussian blur for float32 2D images at any sigma."""
+    if sigma <= 0.3:
+        return img
+    if sigma < 3.5:
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+    h, w = img.shape[:2]
+    k = 1 << int(math.log2(sigma / 1.8))
+    while k > 1 and (w % k or h % k):
+        k >>= 1
+    if k <= 1:
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
+    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def _smoothstep(edge0, edge1, x: np.ndarray) -> np.ndarray:
+    denom = edge1 - edge0
+    if np.isscalar(denom):
+        denom = denom if abs(denom) > 1e-6 else 1e-6
+    else:
+        denom = np.where(np.abs(denom) > 1e-6, denom, 1e-6)
+    t = np.clip((x - edge0) / denom, 0.0, 1.0)
+    return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+
+
+class _FastOpticalPipeline(OpticalPipeline):
+    """OpticalPipeline with cached cv2.remap chromatic shift and fast sCMOS noise."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._remap_cache: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
+
+    def _apply_chromatic_lateral(self, img: np.ndarray, wavelength_nm: float) -> np.ndarray:
+        if not self.chromatic_cfg or wavelength_nm <= 0:
+            return img
+
+        ref_wl = self.chromatic_cfg.get("reference_wavelength", 550)
+        obj_type = self.chromatic_cfg.get("objective_type", "fluorite")
+        lateral_coeff = self._LATERAL_COEFF.get(obj_type, 0.008)
+        wl_diff = (wavelength_nm - ref_wl) / 100.0
+
+        h, w = img.shape[:2]
+        cx, cy = w * 0.5, h * 0.5
+        corner_r = math.hypot(cx, cy)
+        if corner_r * lateral_coeff * abs(wl_diff) < 0.2:
+            return img
+
+        key = (h, w, obj_type, round(wl_diff, 5))
+        maps = self._remap_cache.get(key)
+        if maps is None:
+            y_grid, x_grid = np.mgrid[:h, :w].astype(np.float32)
+            dx = x_grid - cx
+            dy = y_grid - cy
+            factor = float(lateral_coeff * wl_diff)
+            map_x = (x_grid - factor * dx).astype(np.float32)
+            map_y = (y_grid - factor * dy).astype(np.float32)
+            maps = (map_x, map_y)
+            self._remap_cache[key] = maps
+
+        map_x, map_y = maps
+        return cv2.remap(
+            img, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+        )
+
+    def _apply_noise(self, img: np.ndarray, exposure_ms: float = 50.0) -> np.ndarray:
+        photon_scale = self.noise_cfg.get("photon_scale", 0)
+        read_std = self.noise_cfg.get("read_std", 0)
+        dark_current = self.noise_cfg.get("dark_current", 0)
+        banding_std = self.noise_cfg.get("banding_std", 0)
+
+        if photon_scale <= 0 and read_std <= 0 and dark_current <= 0 and banding_std <= 0:
+            return img
+
+        f = img.astype(np.float32)
+        if dark_current > 0:
+            f += float(dark_current * (exposure_ms / 100.0))
+
+        if photon_scale > 0 or read_std > 0:
+            if photon_scale > 0:
+                eff_scale = float(photon_scale * max(exposure_ms / 50.0, 0.1))
+                var = np.maximum(f, 0.0) * (1.0 / eff_scale) + float(read_std * read_std)
+                std = np.sqrt(var)
+            else:
+                std = float(read_std)
+            if f.ndim == 3:
+                z = self.rng.standard_normal(f.shape[:2], dtype=np.float32)
+                f += z[:, :, None] * std
+            else:
+                z = self.rng.standard_normal(f.shape, dtype=np.float32)
+                f += z * std
+
+        if banding_std > 0:
+            row_offsets = self.rng.normal(0, banding_std, f.shape[0]).astype(np.float32)
+            if f.ndim == 3:
+                f += row_offsets[:, None, None]
+            else:
+                f += row_offsets[:, None]
+
+        return np.clip(f, 0.0, 255.0).astype(np.uint8)
+
+
+# ---------------------------------------------------------------------------
+# CardioSim
+# ---------------------------------------------------------------------------
+
+class CardioSim(SimBase):
+    """Beating iPSC-derived cardiomyocyte monolayer with anisotropic PDE wave propagation.
 
     Channels:
-      - mode 0: Brightfield — dense cell outlines, contraction visible
-      - mode 1: GCaMP (nucleus channel) — calcium transient (bright = systole)
-      - mode 2: Membrane channel — cell boundaries (gap junctions)
+      - mode 0: Phase-contrast — swirling elongated cardiomyocytes, myofibrils,
+                nuclei with nucleoli, phase halos, smooth contraction motion
+      - mode 1: GCaMP6f — cytoplasmic calcium transient waves with soft oval
+                nuclear exclusion and widefield optical bloom
+      - mode 2: Cell junctions — Cx43 / N-cadherin intercalated discs
     """
 
     continuous = True
 
-    # PDE grid size (coarse for speed)
+    # Exposed PDE grid size (for ground-truth / SLM / legacy compatibility)
     SIM_SIZE = 128
+    # Internal smooth Aliev-Panfilov PDE grid (fast & smooth; upsampled to SIM_SIZE)
+    _PDE_N = 64
+    # High-resolution static tissue atlas (1024x1024 for 512 um dish -> 2 px/um)
+    _ATLAS_SIZE = 1024
 
-    def _apply_exposure(self, viewport, exposure, intensity):
-        """Clamped exposure scaling: fluo gets the same min(0.02*exp, 2.0)
-        cap as BF instead of the base class's unclamped 0.01*exp that silently
-        capped fluo at grey 127 at default exposure=50. Confirmed lift across
-        multiple backends (RD v3, yeast v6, calcium v5)."""
-        import numpy as np
-        scale = min(intensity * 0.02 * exposure, 2.0)
-        return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
+    def _apply_exposure(self, viewport: np.ndarray, exposure: float,
+                        intensity: float) -> np.ndarray:
+        """Linear exposure & illumination scaling: (exposure / 50) * intensity."""
+        scale = (float(exposure) / 50.0) * float(intensity)
+        if scale <= 0.0:
+            return np.zeros_like(viewport)
+        if abs(scale - 1.0) < 1e-6:
+            return viewport
+        return np.clip(viewport.astype(np.float32) * scale, 0.0, 255.0).astype(np.uint8)
+
+    def _apply_defocus(self, img: np.ndarray) -> np.ndarray:
+        """Fast pyramid Gaussian defocus blur based on distance from focal plane."""
+        dz = abs(self.focal_plane - self.tissue_z)
+        half_dof = self._dof / 2.0
+        if dz <= half_dof:
+            return img
+        sigma = min(
+            (dz - half_dof) * self._blur_scale_table.get(self.current_objectiv, 0.5),
+            30.0,
+        )
+        if sigma < 0.3:
+            return img
+        if img.ndim == 2:
+            return np.clip(_blur(img.astype(np.float32), sigma), 0, 255).astype(np.uint8)
+        ch0 = np.clip(_blur(img[:, :, 0].astype(np.float32), sigma), 0, 255).astype(np.uint8)
+        return np.stack([ch0, ch0, ch0], axis=2)
 
     def __init__(
         self,
@@ -74,131 +215,133 @@ class CardioSim(SimBase):
             seed=seed, internal_scale=internal_scale, fixed_dt=fixed_dt,
             auto_step=True, snaps_per_step=1,
             mode_map={
-                ("TagGFP2(483/506)", "GREEN"): 1,      # GCaMP
-                ("mScarlet3(569/582)", "ORANGE"): 2,   # cell-junctions
+                ("TagGFP2(483/506)", "GREEN"): 1,      # GCaMP6f
+                ("mScarlet3(569/582)", "ORANGE"): 2,   # cell-junctions (Cx43/N-cad)
             },
         )
 
         self.n_cells = n_cells
         self._noise_rng = np.random.default_rng(seed + 7777)
         self._seed = seed
-        self.normal_freq = normal_freq
-        self.arrhythmia_freq = arrhythmia_freq
-        self.coupling_strength = coupling_strength
+        self.normal_freq = float(normal_freq)
+        self.arrhythmia_freq = float(arrhythmia_freq)
+        self.coupling_strength = float(coupling_strength)
+        self._last_was_direct_vp = False
 
-        # ── Dense cell layout (Poisson-disk-like) ──
+        # ── Build organic swirling cardiomyocyte syncytium atlas ──
+        self._build_director_field()
         self._generate_cells(n_cells, grid_size)
+        self._build_tissue_atlas()
 
-        # ── Excitable-wave cellular automaton ──
+        # ── Continuous anisotropic Aliev-Panfilov cardiac PDE ──
         N = self.SIM_SIZE
-        self._pde_scale = grid_size / N  # world px per PDE pixel (4.0)
+        M = self._PDE_N
+        self._pde_scale = grid_size / N  # world px per SIM_SIZE pixel (4.0)
 
-        # Automaton parameters
-        self._APD = 4           # excited for 4 steps
-        self._RRP = 8           # refractory for 8 more steps (min cycle = 12)
-        # v6 (2026-04-28): reduced from 20 → 8 substeps/snap. The old
-        # rate compressed wave nucleation + propagation across the entire
-        # 128×128 grid into ~3 frames; pacemaker/ectopic focal spots were
-        # invisible on rendered output because the very first rendered
-        # frame already showed a wave 20 PDE-px (160 world-px) wide. With
-        # 8 substeps/snap, the pacemaker firing spreads ~8 PDE-px per
-        # frame so the first 1-2 post-fire frames show a focal bright
-        # spot localised at the pacemaker site. Pacemaker period scales
-        # accordingly (see _pacemaker_period_steps below) so the
-        # observable beat frequency is preserved.
-        self.steps_per_snap = 8  # automaton steps per step()
+        # Backwards-compat parameters
+        self.steps_per_snap = 8
+        self.Du = 1.0
+        self.pde_dt = 0.005
 
-        # State field: 0=resting, 1.._APD=excited, _APD+1.._APD+_RRP=refractory
-        self._ca_state = np.zeros((N, N), dtype=np.int32)
+        # Aliev-Panfilov parameters tuned for rhythmic cardiac excitation
+        self._ap_k = 8.0
+        self._ap_a = 0.12
+        self._ap_eps0 = 0.012
+        self._ap_mu1 = 0.16
+        self._ap_mu2 = 0.30
+        # 1 beat at 1.0 Hz = 6.0 dt units = 48.0 tau units (8.0 tau per dt=1.0)
+        self._tau_per_dt = 8.0
+        self._beat_dt_unit = 6.0
 
-        # GCaMP fluorescence (accumulates during excitation, decays)
-        self._gcamp = np.zeros((N, N), dtype=np.float64)
-        self._tau_gcamp = 40.0    # decay time constant (steps)
-        self._alpha_gcamp = 0.25  # accumulation rate per excited step
-        self._gcamp_decay = np.exp(-1.0 / self._tau_gcamp)
+        # Anisotropic diffusion tensor on PDE grid aligned with swirling fibers
+        q1_pde = cv2.resize(self._q1_atlas, (M, M), interpolation=cv2.INTER_AREA)
+        q2_pde = cv2.resize(self._q2_atlas, (M, M), interpolation=cv2.INTER_AREA)
+        th_pde = 0.5 * np.arctan2(q2_pde, q1_pde)
+        c_th = np.cos(th_pde).astype(np.float32)
+        s_th = np.sin(th_pde).astype(np.float32)
 
-        # Time since last excitation onset (per PDE pixel).
-        # Used at render time to shape the calcium transient as a sharp
-        # upstroke + slower decay (Cell Reports / Circ Res GCaMP6f traces:
-        # rise ~30-50 ms, decay tau ~250-400 ms). Without this, the bare
-        # _gcamp accumulation field renders as a uniform plateau across
-        # the whole excited region — no leading bright edge, no recovery
-        # trail. Sentinel: large value = never fired (or fired long ago).
-        self._t_since_ex = np.full((N, N), 1e6, dtype=np.float32)
-        # Per-PDE-pixel excitability (heterogeneous coupling). Real CM
-        # cultures have weakly-coupled patches that fire weakly even
-        # mid-wave; bake one noise field at sim-construct time so the
-        # wavefront is amplitude-modulated.
         ex_rng = np.random.default_rng(seed + 1313)
-        ex_field = ex_rng.normal(0, 1.0, (N, N)).astype(np.float32)
-        ex_field = cv2.GaussianBlur(ex_field, (5, 5), 1.5)
-        # Map to [0.55, 1.15] excitability gain — most cells normal, tail
-        # of weak responders gives "spark"-like dim regions.
-        self._excitability = (0.85 + 0.30 * np.tanh(ex_field * 0.7)).astype(np.float32)
+        ex_raw = ex_rng.normal(0.0, 1.0, (M, M)).astype(np.float32)
+        ex_smooth = cv2.GaussianBlur(ex_raw, (0, 0), 1.6)
+        het_pde = (0.90 + 0.24 * np.tanh(ex_smooth * 0.85)).astype(np.float32)
 
-        # Backward-compat aliases (some code reads self.u / self.Du)
-        self.Du = 1.0   # nominal diffusion (for GT/drug interface)
-        self.pde_dt = 0.005  # nominal PDE dt (for GT calculations)
+        d_par, d_perp = 1.38, 0.66
+        self._Dxx = ((d_par * c_th * c_th + d_perp * s_th * s_th) * het_pde).astype(np.float32)
+        self._Dyy = ((d_par * s_th * s_th + d_perp * c_th * c_th) * het_pde).astype(np.float32)
+        self._Dxy = (((d_par - d_perp) * c_th * s_th) * het_pde).astype(np.float32)
 
-        # Pacemaker sites (on automaton grid)
-        # Primary pacemaker: cluster at bottom-left quadrant
+        self._excitability = cv2.resize(het_pde, (N, N), interpolation=cv2.INTER_LINEAR)
+
+        # PDE state fields on M x M
+        self._u = np.zeros((M, M), dtype=np.float32)
+        self._v = np.zeros((M, M), dtype=np.float32)
+        self._ca_pde = np.zeros((M, M), dtype=np.float32)
+        self._strain_pde = np.zeros((M, M), dtype=np.float32)
+
+        # Exposed SIM_SIZE fields for compatibility
+        self._ca_state = np.zeros((N, N), dtype=np.int32)
+        self._gcamp = np.zeros((N, N), dtype=np.float64)
+        self._t_since_ex = np.full((N, N), 1e6, dtype=np.float32)
+
+        # Pacemaker & ectopic sites (coordinates in SIM_SIZE space for GT compat)
         self._pacemaker_main = (N // 4, N // 4)
         self._pacemaker_radius = 6
-        # Period in automaton steps: steps_per_snap * frames_per_beat
-        # At 1 Hz with 10 frames/s (steps_per_snap=20 per step, step=1 frame):
-        # pm_period = steps_per_snap / normal_freq * 10  -- but simplified:
-        # We want PM to fire every N steps → frequency = steps_per_snap/pm_period Hz
-        self._pacemaker_period_steps = round(self.steps_per_snap * 10.0 / normal_freq)
-        self._pacemaker_accum = 0
-
-        # Arrhythmic ectopic focus: cluster at top-right
-        n_arrhythmic = max(1, int(n_cells * arrhythmia_fraction))
         self._ectopic_center = (3 * N // 4, 3 * N // 4)
         self._ectopic_radius = 4
-        self._ectopic_period_steps = round(self.steps_per_snap * 10.0 / arrhythmia_freq)
-        self._ectopic_accum = round(self._ectopic_period_steps * 0.3)
         self._ectopic_active = True
 
-        # Build pacemaker/ectopic masks on grid
-        Y, X = np.ogrid[:N, :N]
+        # Masks on internal M x M PDE grid
+        Ym, Xm = np.ogrid[:M, :M]
+        pm_x = self._pacemaker_main[0] * (M / N)
+        pm_y = self._pacemaker_main[1] * (M / N)
+        ec_x = self._ectopic_center[0] * (M / N)
+        ec_y = self._ectopic_center[1] * (M / N)
+        self._pm_mask_pde = ((Xm - pm_x) ** 2 + (Ym - pm_y) ** 2) < (3.2 ** 2)
+        self._ec_mask_pde = ((Xm - ec_x) ** 2 + (Ym - ec_y) ** 2) < (2.6 ** 2)
+
+        # Exposed masks on SIM_SIZE
+        Yn, Xn = np.ogrid[:N, :N]
         self._pm_mask = (
-            (X - self._pacemaker_main[0]) ** 2
-            + (Y - self._pacemaker_main[1]) ** 2
+            (Xn - self._pacemaker_main[0]) ** 2
+            + (Yn - self._pacemaker_main[1]) ** 2
             < self._pacemaker_radius ** 2
         )
         self._ec_mask = (
-            (X - self._ectopic_center[0]) ** 2
-            + (Y - self._ectopic_center[1]) ** 2
+            (Xn - self._ectopic_center[0]) ** 2
+            + (Yn - self._ectopic_center[1]) ** 2
             < self._ectopic_radius ** 2
         )
 
-        # Backward-compat period properties (in seconds for GT)
-        self._pacemaker_period = 1.0 / normal_freq
-        self._ectopic_period = 1.0 / arrhythmia_freq
+        # Periods (in biological seconds for GT)
+        self._pacemaker_period = 1.0 / max(0.05, self.normal_freq)
+        self._ectopic_period = 1.0 / max(0.05, self.arrhythmia_freq)
+        self._pm_phase = 0.0
+        self._ec_phase = 0.32
 
-        # Mark arrhythmic cells (those near ectopic focus)
+        # Mark arrhythmic cells near ectopic focus
+        n_arrhythmic = max(1, int(self.n_cells * arrhythmia_fraction))
         ectopic_world = (
             self._ectopic_center[0] * self._pde_scale,
             self._ectopic_center[1] * self._pde_scale,
         )
-        dist_to_ectopic = np.sqrt(
-            (self.centers[:, 0] - ectopic_world[0]) ** 2
-            + (self.centers[:, 1] - ectopic_world[1]) ** 2
+        dist_to_ectopic = np.hypot(
+            self.centers[:, 0] - ectopic_world[0],
+            self.centers[:, 1] - ectopic_world[1],
         )
         sorted_idx = np.argsort(dist_to_ectopic)
-        self._is_arrhythmic = np.zeros(n_cells, dtype=bool)
+        self._is_arrhythmic = np.zeros(self.n_cells, dtype=bool)
         self._is_arrhythmic[sorted_idx[:n_arrhythmic]] = True
 
-        # SLM stimulation
-        self._stim_mask = None  # bool array on SIM_SIZE grid
+        # SLM stimulation masks
+        self._stim_mask = None
+        self._stim_mask_pde = None
         self._stim_strength = 2.0
 
-        # Cell intensity cache
-        self._cell_intensities = np.zeros(n_cells)
-        # Per-cell dye loading variation (heterogeneous baseline)
-        self._dye_loading = 0.6 + 0.4 * self.rng.random(n_cells)
+        # Per-cell calcium intensity & dye loading
+        self._cell_intensities = np.zeros(self.n_cells, dtype=np.float64)
+        self._dye_loading = np.clip(self._cell_expr_gcamp * 0.78, 0.45, 1.15)
 
-        # Drug response
+        # Drug response state
         self._drug_active = False
         self._drug_name = None
         self._drug_effect = 0.0
@@ -208,8 +351,6 @@ class CardioSim(SimBase):
         self._base_Du = self.Du
         self._base_pacemaker_period = self._pacemaker_period
         self._base_ectopic_period = self._ectopic_period
-        self._base_pm_period_steps = self._pacemaker_period_steps
-        self._base_ec_period_steps = self._ectopic_period_steps
         self._drug_profiles = {
             "isoproterenol": {"freq_mult": 1.5, "Du_mult": 1.0, "amplitude_mult": 1.0},
             "verapamil": {"freq_mult": 0.7, "Du_mult": 0.6, "amplitude_mult": 0.8},
@@ -217,370 +358,566 @@ class CardioSim(SimBase):
             "caffeine": {"freq_mult": 1.3, "Du_mult": 0.85, "amplitude_mult": 1.1},
         }
         self._drug_amplitude_mult = 1.0
+        self._perfusion_fixed = False
+        self._last_perfusion_label = None
 
-        # Cell-to-PDE coordinate mapping (precomputed)
+        # Precompute cell-to-PDE coordinates
         self._cell_pde_y = np.clip(
-            (self.centers[:, 1] / self._pde_scale).astype(int), 0, N - 1)
+            (self.centers[:, 1] / self._pde_scale).astype(int), 0, N - 1
+        )
         self._cell_pde_x = np.clip(
-            (self.centers[:, 0] / self._pde_scale).astype(int), 0, N - 1)
+            (self.centers[:, 0] / self._pde_scale).astype(int), 0, N - 1
+        )
+        self._cell_m_y = np.clip(
+            (self.centers[:, 1] * (M / grid_size)).astype(int), 0, M - 1
+        )
+        self._cell_m_x = np.clip(
+            (self.centers[:, 0] * (M / grid_size)).astype(int), 0, M - 1
+        )
 
-        # Pre-run: advance to a clean quiescent baseline JUST BEFORE the
-        # primary pacemaker's next fire. This makes the first rendered
-        # frame after construct (or after reset) deterministically show
-        # the wave nucleating at the pacemaker site — load-bearing for
-        # any scenario that asks the agent to identify the pacemaker
-        # location from a single early-cycle GCaMP frame (e.g. the
-        # cardio-two-pacemaker variants).
-        # Run ~1 cycle minus a few substeps so pacemaker_accum lands
-        # just below period_steps; next step() fires the pacemaker
-        # within the first few substeps and the focal spot is visible.
-        self._evolve(self._pacemaker_period_steps - 4)
-        # Suppress any residual GCaMP from the warmup so the first
-        # post-construct snap shows a clean baseline (otherwise the
-        # exponential decay from the warmup wave still glows).
-        self._gcamp[:] = 0.0
-        self._t_since_ex[:] = 1e6
-        self._ca_state[:] = 0
-        # Re-seed pacemaker accum so it fires within the first 1-2
-        # substeps of the first user step() call.
-        self._pacemaker_accum = self._pacemaker_period_steps - 1
-        self._ectopic_accum = round(self._ectopic_period_steps * 0.3)
-        self._update_intensities()
+        # Start quiescent just before primary pacemaker fires so the first step()
+        # deterministically nucleates a focal wave at the pacemaker site
+        self._pm_phase = 0.96
+        self._ec_phase = 0.32
+        self._sync_exposed_fields()
 
-        # Precompute Voronoi tessellation for rendering
-        self._build_voronoi()
+        # Viewport coordinate & crop caches
+        self._vp_grid_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+        self._vp_crop_cache: dict[tuple, dict] = {}
 
         # Optical pipelines
-        # Fluorescence channels (1, 2) get a fluorite-grade chromatic
-        # config — DAPI/blue (~470 nm) and red emission (~580 nm) sit on
-        # opposite sides of the 550 nm reference, so multi-channel coloc
-        # tasks pick up a sub-pixel-to-1px LCA offset at high mag.
         chromatic_fl = {
             "objective_type": "fluorite",
             "reference_wavelength": 550,
             "magnification": 40,
         }
-
         self._pipeline = {
-            0: OpticalPipeline(
-                psf_sigma=0.5, noise={"photon_scale": 8.0, "read_std": 2.0},
-                vignette=0.08, rng_seed=seed + 300),
-            1: OpticalPipeline(
-                psf_sigma=0.8, noise={"photon_scale": 5.0, "read_std": 2.5},
-                vignette=0.10, chromatic=chromatic_fl, rng_seed=seed + 301),
-            2: OpticalPipeline(
-                psf_sigma=0.6, noise={"photon_scale": 6.0, "read_std": 2.0},
-                vignette=0.08, chromatic=chromatic_fl, rng_seed=seed + 302),
+            0: _FastOpticalPipeline(
+                psf_sigma=0.48, noise={"photon_scale": 15.0, "read_std": 1.5},
+                vignette=0.11, rng_seed=seed + 300),
+            1: _FastOpticalPipeline(
+                psf_sigma=0.70, noise={"photon_scale": 6.5, "read_std": 1.8},
+                vignette=0.11, chromatic=chromatic_fl, rng_seed=seed + 301),
+            2: _FastOpticalPipeline(
+                psf_sigma=0.58, noise={"photon_scale": 7.5, "read_std": 1.6},
+                vignette=0.09, chromatic=chromatic_fl, rng_seed=seed + 302),
         }
 
-    # ── Cell generation ──
+    # ------------------------------------------------------------------
+    # Swirling director field & cell generation
+    # ------------------------------------------------------------------
 
-    def _generate_cells(self, n_cells, grid_size):
-        """Generate dense packed cell layout using jittered grid."""
-        side = int(np.ceil(np.sqrt(n_cells * 1.1)))
-        spacing = grid_size / side
-        self.cell_radius = spacing * 0.45  # nearly touching
+    def _build_director_field(self):
+        """Generate a smooth swirling nematic orientation field for myofibrillar sheets."""
+        A = self._ATLAS_SIZE
+        rng = np.random.default_rng(self._seed + 101)
+        g = 12
+        q1_lo = rng.normal(0.0, 1.0, (g, g)).astype(np.float32)
+        q2_lo = rng.normal(0.0, 1.0, (g, g)).astype(np.float32)
+        bias_angle = rng.uniform(0.0, math.pi)
+        q1_lo += 0.16 * math.cos(2.0 * bias_angle)
+        q2_lo += 0.16 * math.sin(2.0 * bias_angle)
+        q1_lo = cv2.GaussianBlur(q1_lo, (5, 5), 1.30)
+        q2_lo = cv2.GaussianBlur(q2_lo, (5, 5), 1.30)
+
+        q1 = cv2.resize(q1_lo, (A, A), interpolation=cv2.INTER_CUBIC)
+        q2 = cv2.resize(q2_lo, (A, A), interpolation=cv2.INTER_CUBIC)
+        mag = np.hypot(q1, q2) + 1e-6
+        self._q1_atlas = (q1 / mag).astype(np.float32)
+        self._q2_atlas = (q2 / mag).astype(np.float32)
+        self._theta_atlas = (0.5 * np.arctan2(self._q2_atlas, self._q1_atlas)).astype(np.float32)
+
+    def _generate_cells(self, n_cells: int, grid_size: int):
+        """Generate organic blue-noise-like packed cardiomyocyte centroids & traits."""
+        area_per_cell = (grid_size * grid_size) / max(1, n_cells)
+        spacing_y = math.sqrt(area_per_cell * math.sqrt(3.0) / 2.0)
+        spacing_x = area_per_cell / spacing_y
+        self.cell_radius = math.sqrt(area_per_cell / math.pi) * 0.92
+
+        n_rows = max(2, int(math.ceil(grid_size / spacing_y)))
+        n_cols = max(2, int(math.ceil(grid_size / spacing_x)))
+        dy = grid_size / n_rows
+        dx = grid_size / n_cols
 
         candidates = []
-        for row in range(side):
-            for col in range(side):
-                x = (col + 0.5) * spacing + self.rng.uniform(-spacing * 0.15, spacing * 0.15)
-                y = (row + 0.5) * spacing + self.rng.uniform(-spacing * 0.15, spacing * 0.15)
-                x = np.clip(x, 2, grid_size - 2)
-                y = np.clip(y, 2, grid_size - 2)
+        for r in range(n_rows):
+            x_off = 0.5 * dx if (r % 2 == 1) else 0.0
+            for c in range(n_cols):
+                x = (c + 0.5) * dx + x_off + self.rng.uniform(-0.36 * dx, 0.36 * dx)
+                y = (r + 0.5) * dy + self.rng.uniform(-0.36 * dy, 0.36 * dy)
+                x = float(np.clip(x % grid_size, 3.0, grid_size - 3.0))
+                y = float(np.clip(y, 3.0, grid_size - 3.0))
                 candidates.append([x, y])
 
-        candidates = np.array(candidates)
-        # Randomly select n_cells from candidates
+        candidates = np.asarray(candidates, dtype=np.float64)
         if len(candidates) > n_cells:
             idx = self.rng.choice(len(candidates), n_cells, replace=False)
             self.centers = candidates[idx]
         else:
-            self.centers = candidates[:n_cells]
+            self.centers = candidates
             self.n_cells = len(self.centers)
 
-    def _build_voronoi(self):
-        """Precompute Voronoi cell labels and sarcomere texture.
+        A = self._ATLAS_SIZE
+        scale_a = A / float(grid_size)
+        ix = np.clip((self.centers[:, 0] * scale_a).astype(int), 0, A - 1)
+        iy = np.clip((self.centers[:, 1] * scale_a).astype(int), 0, A - 1)
+        base_orient = self._theta_atlas[iy, ix]
 
-        Computed at world resolution (512×512) and upscaled to internal
-        resolution for speed. Cell boundaries are warped by a low-frequency
-        Perlin-like noise field so they read as wobbly biological membranes
-        rather than perfect polygons. Sarcomere striations computed per
-        cell orientation.
-        """
-        s = self.internal_scale
-        h_w, w_w = self.height, self.width  # world resolution
-        h_i, w_i = self._ih, self._iw      # internal resolution
+        trait_rng = np.random.default_rng(self._seed + 202)
+        self._cell_orientation = (
+            base_orient + trait_rng.normal(0.0, 0.13, self.n_cells)
+        ).astype(np.float32)
+        self._cell_cos = np.cos(self._cell_orientation).astype(np.float32)
+        self._cell_sin = np.sin(self._cell_orientation).astype(np.float32)
 
-        # ── Boundary-warp displacement field (multi-scale) ──
-        # Real cardiomyocyte membranes are not straight lines. We add a
-        # multi-octave 2D displacement field to the lookup coordinates so
-        # the nearest-centroid assignment produces wavy biological
-        # boundaries instead of perfect Voronoi polygons.
+        # Strongly elongated spindle cardiomyocytes (aspect ratio 3.2 to 6.0)
+        self._cell_aspect = trait_rng.uniform(3.2, 6.0, self.n_cells).astype(np.float32)
+        r_perp_base = math.sqrt(area_per_cell / (math.pi * 4.35)) * 1.08
+        self._r_perp_base = float(r_perp_base)
+        self._cell_width = (
+            r_perp_base * trait_rng.uniform(0.76, 1.28, self.n_cells)
+        ).astype(np.float32)
+        # Gentle organic spindle curvature
+        self._cell_curv = trait_rng.normal(0.0, 0.0048, self.n_cells).astype(np.float32)
+
+        # Biological cell-to-cell heterogeneity
+        expr = trait_rng.lognormal(mean=0.0, sigma=0.30, size=self.n_cells)
+        self._cell_expr_gcamp = np.clip(expr, 0.42, 1.55).astype(np.float32)
+        # Phase-contrast optical thickness & refractive contrast per cell
+        self._cell_phase_den = trait_rng.normal(0.0, 1.0, self.n_cells).astype(np.float32)
+        # Per-cell myofibril & sarcomere maturity
+        self._cell_sarc_vis = trait_rng.beta(2.4, 1.3, self.n_cells).astype(np.float32)
+        self._cell_sarc_period = (
+            2.15 * (1.0 + 0.11 * trait_rng.normal(0.0, 1.0, self.n_cells))
+        ).astype(np.float32)
+        self._cell_sarc_phase = trait_rng.uniform(0.0, 2.0 * math.pi, self.n_cells).astype(np.float32)
+        self._cell_myo_period = trait_rng.uniform(1.65, 2.45, self.n_cells).astype(np.float32)
+        self._cell_myo_phase = trait_rng.uniform(0.0, 2.0 * math.pi, self.n_cells).astype(np.float32)
+
+        # Nuclei parameters in exact cell-local (u_par, u_perp) coordinates!
+        # ~22% binucleate cardiomyocytes (tandem nuclei along long axis)
+        self._cell_binucleate = trait_rng.random(self.n_cells) < 0.22
+        self._nuc_off_par = trait_rng.normal(0.0, 2.2, self.n_cells).astype(np.float32)
+        self._nuc_off_perp = trait_rng.normal(0.0, 0.50, self.n_cells).astype(np.float32)
+        self._nuc_rx = (
+            self._cell_width * trait_rng.uniform(0.82, 1.08, self.n_cells)
+        ).astype(np.float32)
+        self._nuc_ry = (
+            self._cell_width * trait_rng.uniform(0.43, 0.58, self.n_cells)
+        ).astype(np.float32)
+        # 2 nucleoli per nucleus in normalized nuclear coords (n_u, n_v)
+        self._nucl1_u = trait_rng.uniform(-0.42, 0.42, self.n_cells).astype(np.float32)
+        self._nucl1_v = trait_rng.uniform(-0.36, 0.36, self.n_cells).astype(np.float32)
+        self._nucl2_u = trait_rng.uniform(-0.42, 0.42, self.n_cells).astype(np.float32)
+        self._nucl2_v = trait_rng.uniform(-0.36, 0.36, self.n_cells).astype(np.float32)
+        self._nucl2_has = (trait_rng.random(self.n_cells) < 0.42).astype(np.float32)
+
+        # Cx43 expression heterogeneity
+        self._cell_cx43_expr = np.clip(
+            trait_rng.lognormal(0.0, 0.28, self.n_cells), 0.48, 1.65
+        ).astype(np.float32)
+
+    # ------------------------------------------------------------------
+    # High-resolution static tissue atlas (baked once at __init__)
+    # ------------------------------------------------------------------
+
+    def _build_tissue_atlas(self):
+        """Precompute curved elongated cardiomyocyte syncytium maps at 1024x1024."""
+        A = self._ATLAS_SIZE
+        W = float(self.width)
+        px_per_um = A / W  # 2.0 for 512 um dish
+
+        # ── 1. Multi-scale curvilinear warp field (world um) ──
         warp_rng = np.random.default_rng(self._seed + 222)
 
-        def _make_octave(noise_grid, sigma_blur):
-            n = warp_rng.normal(0, 1.0, (noise_grid, noise_grid)).astype(np.float32)
-            n = cv2.GaussianBlur(n, (5, 5), sigma_blur)
-            return cv2.resize(n, (w_w, h_w), interpolation=cv2.INTER_CUBIC)
+        def _octave(ng: int, sig: float) -> np.ndarray:
+            n = warp_rng.normal(0.0, 1.0, (ng, ng)).astype(np.float32)
+            n = cv2.GaussianBlur(n, (5, 5), sig)
+            return cv2.resize(n, (A, A), interpolation=cv2.INTER_CUBIC)
 
-        # Octave 1: coarse warp (wavelength ~ grid_size/8 ≈ 64 world px)
-        warp_x = _make_octave(8, 1.0) * 1.0
-        warp_y = _make_octave(8, 1.0) * 1.0
-        # Octave 2: medium warp (wavelength ~ 32 world px)
-        warp_x += _make_octave(16, 1.2) * 0.6
-        warp_y += _make_octave(16, 1.2) * 0.6
-        # Octave 3: fine warp (wavelength ~ 16 world px → membrane ruffle)
-        warp_x += _make_octave(32, 1.0) * 0.35
-        warp_y += _make_octave(32, 1.0) * 0.35
+        wx = _octave(8, 1.1) * 1.0 + _octave(18, 1.1) * 0.50 + _octave(40, 1.0) * 0.22
+        wy = _octave(8, 1.1) * 1.0 + _octave(18, 1.1) * 0.50 + _octave(40, 1.0) * 0.22
+        warp_amp_um = 3.8
+        wx *= warp_amp_um / (float(np.std(wx)) + 1e-6)
+        wy *= warp_amp_um / (float(np.std(wy)) + 1e-6)
 
-        # Renormalize to target amplitude. 8 world-px ≈ ~8 µm membrane
-        # wobble, comparable to in-vitro hiPSC-CM membrane irregularity.
-        warp_amp = 8.0
-        warp_x *= warp_amp / max(1e-6, np.std(warp_x))
-        warp_y *= warp_amp / max(1e-6, np.std(warp_y))
+        coords_1d = (np.arange(A, dtype=np.float32) + 0.5) / px_per_um
+        yy_um, xx_um = np.meshgrid(coords_1d, coords_1d, indexing="ij")
+        xw_um = xx_um + wx
+        yw_um = yy_um + wy
 
-        # Compute label map at world resolution (fast)
-        yy, xx = np.mgrid[:h_w, :w_w]
-        # Apply warp to lookup coords — each pixel "looks" from a slightly
-        # displaced position, bending boundaries.
-        xx_w = (xx.astype(np.float32) + warp_x)
-        yy_w = (yy.astype(np.float32) + warp_y)
+        # ── 2. Fast spatial-tiled curved anisotropic Voronoi tessellation ──
         cx = self.centers[:, 0].astype(np.float32)
         cy = self.centers[:, 1].astype(np.float32)
+        cos_c = self._cell_cos
+        sin_c = self._cell_sin
+        inv_l = 1.0 / (self._cell_aspect * self._cell_width)
+        inv_w = 1.0 / self._cell_width
+        curv = self._cell_curv
 
-        labels_world = np.zeros((h_w, w_w), dtype=np.int32)
-        chunk = 64
-        for y0 in range(0, h_w, chunk):
-            y1 = min(y0 + chunk, h_w)
-            dy = yy_w[y0:y1, :, None] - cy[None, None, :]
-            dx = xx_w[y0:y1, :, None] - cx[None, None, :]
-            labels_world[y0:y1] = np.argmin(dy ** 2 + dx ** 2, axis=2)
+        labels = np.zeros((A, A), dtype=np.int16)
+        d1_map = np.empty((A, A), dtype=np.float32)
+        d2_map = np.empty((A, A), dtype=np.float32)
+        u_par_map = np.empty((A, A), dtype=np.float32)
+        u_perp_map = np.empty((A, A), dtype=np.float32)
 
-        # Upscale to internal resolution using nearest-neighbor
-        if s > 1:
-            self._cell_labels = cv2.resize(
-                labels_world.astype(np.float32), (w_i, h_i),
-                interpolation=cv2.INTER_NEAREST,
-            ).astype(np.int32)
-        else:
-            self._cell_labels = labels_world
+        # Fine 16x16 tiles (64x64 px = 32x32 um each) with tight candidate radius -> ~3x faster init!
+        tile_px = 64
+        tile_um = tile_px / px_per_um
+        search_r = min(115.0, float(np.percentile(self._cell_aspect * self._cell_width, 95)) * 1.85 + tile_um * 0.85)
+        search_r2 = search_r * search_r
 
-        # Precompute boundary mask (pixels where neighbors differ)
-        # Use 4-connectivity for thin boundaries (intercalated discs)
-        shifted_r = np.roll(self._cell_labels, 1, axis=1)
-        shifted_d = np.roll(self._cell_labels, 1, axis=0)
-        self._boundary_mask = (
-            (self._cell_labels != shifted_r) | (self._cell_labels != shifted_d)
+        rr_base = np.arange(tile_px)[:, None]
+        cc_base = np.arange(tile_px)[None, :]
+
+        for y0 in range(0, A, tile_px):
+            y1 = min(y0 + tile_px, A)
+            cy_tile = (y0 + y1) * 0.5 / px_per_um
+            rr = rr_base[: y1 - y0]
+            for x0 in range(0, A, tile_px):
+                x1 = min(x0 + tile_px, A)
+                cx_tile = (x0 + x1) * 0.5 / px_per_um
+                cc_i = cc_base[:, : x1 - x0]
+
+                dist2_tile = (cx - cx_tile) ** 2 + (cy - cy_tile) ** 2
+                cand = np.flatnonzero(dist2_tile <= search_r2)
+                if len(cand) < 4:
+                    cand = np.argsort(dist2_tile)[: min(24, self.n_cells)]
+
+                tx = xw_um[y0:y1, x0:x1, None] - cx[cand][None, None, :]
+                ty = yw_um[y0:y1, x0:x1, None] - cy[cand][None, None, :]
+
+                cc = cos_c[cand][None, None, :]
+                ss = sin_c[cand][None, None, :]
+                up = tx * cc + ty * ss
+                un = -tx * ss + ty * cc + curv[cand][None, None, :] * (up * up)
+
+                dsq = (up * inv_l[cand][None, None, :]) ** 2 + (un * inv_w[cand][None, None, :]) ** 2
+
+                idx1 = np.argmin(dsq, axis=2)
+                min1_sq = dsq[rr, cc_i, idx1]
+                u_par_map[y0:y1, x0:x1] = up[rr, cc_i, idx1]
+                u_perp_map[y0:y1, x0:x1] = un[rr, cc_i, idx1]
+                labels[y0:y1, x0:x1] = cand[idx1].astype(np.int16)
+
+                dsq[rr, cc_i, idx1] = 1e12
+                min2_sq = np.min(dsq, axis=2)
+
+                d1_map[y0:y1, x0:x1] = np.sqrt(np.maximum(min1_sq, 0.0))
+                d2_map[y0:y1, x0:x1] = np.sqrt(np.maximum(min2_sq, 0.0))
+
+        self._labels_atlas = labels
+        gap = np.maximum(d2_map - d1_map, 0.0)
+
+        # ── 3. Multi-scale noise textures (shared across channels) ──
+        tex_rng = np.random.default_rng(self._seed + 333)
+        fine_noise = cv2.GaussianBlur(
+            cv2.resize(tex_rng.normal(0.0, 1.0, (320, 320)).astype(np.float32),
+                       (A, A), interpolation=cv2.INTER_CUBIC),
+            (0, 0), 0.9,
         )
-
-        # ── Anti-aliased boundary intensity field ──
-        # The internal-resolution boundary mask comes from INTER_NEAREST
-        # upsample of the world-res label map → 1-internal-px-wide
-        # stairstepped lines, clearly visible at 100x as 90° jaggies.
-        # Strategy: keep the boundary thin (1 world-px = 4 internal-px
-        # tall) BUT compute it at world-resolution then INTER_LINEAR
-        # upsample. INTER_LINEAR interpolation across the world-pixel
-        # grid naturally produces smooth diagonals from a stairstepped
-        # binary, so the upsampled boundary has clean anti-aliased lines
-        # at internal resolution without losing line crispness.
-        sr_w = np.roll(labels_world, 1, axis=1)
-        sd_w = np.roll(labels_world, 1, axis=0)
-        bmask_w = ((labels_world != sr_w) | (labels_world != sd_w)).astype(np.float32)
-        # Distance transform at world resolution
-        dist_w = cv2.distanceTransform(
-            (1 - bmask_w).astype(np.uint8), cv2.DIST_L2, 3,
+        med_noise = cv2.GaussianBlur(
+            cv2.resize(tex_rng.normal(0.0, 1.0, (96, 96)).astype(np.float32),
+                       (A, A), interpolation=cv2.INTER_CUBIC),
+            (0, 0), 1.6,
         )
-        # LINEAR upsample raw mask to internal — diagonals are interpolated
-        if s > 1:
-            self._boundary_intensity = cv2.resize(
-                bmask_w, (w_i, h_i), interpolation=cv2.INTER_LINEAR,
-            )
-        else:
-            self._boundary_intensity = bmask_w.copy()
-        # Tiny final blur to clean up residual aliasing without spreading
-        self._boundary_intensity = cv2.GaussianBlur(
-            self._boundary_intensity, (3, 3), 0.6,
+        coarse_noise = _octave(24, 1.2)
+        fine_noise /= float(np.std(fine_noise)) + 1e-6
+        med_noise /= float(np.std(med_noise)) + 1e-6
+        coarse_noise /= float(np.std(coarse_noise)) + 1e-6
+
+        # ── 4. Tight organic intercellular seams & sparse interstitial spaces ──
+        # Smoothly tapered cell-cell borders (no 1-px white chalk outline or thick grout!)
+        seam_w_bf = np.clip(0.16 + 0.05 * med_noise, 0.09, 0.24)
+        cleft_bf = _smoothstep(0.0, seam_w_bf, gap)
+        seam_w_gc = np.clip(0.14 + 0.05 * med_noise, 0.07, 0.22)
+        cleft_gc = _smoothstep(0.0, seam_w_gc, gap)
+
+        # Occasional small dark extracellular spaces where diverging spindle tips pull apart
+        pocket_thresh = 1.62 + 0.16 * np.tanh(coarse_noise * 0.85)
+        reach = _smoothstep(pocket_thresh, pocket_thresh - 0.30, d1_map)
+
+        cell_mask_bf = (cleft_bf * reach).astype(np.float32)
+        # In widefield GCaMP, touching cell margins soften gently (~10% floor) while
+        # extracellular pockets remain dark (reach -> 0).
+        cell_mask_gc = ((0.10 + 0.90 * cleft_gc) * reach).astype(np.float32)
+
+        # Asymmetric optical thickness T per cell: adjacent cells differ in optical
+        # height, creating authentic bright/dark directional phase-contrast relief!
+        soma_dome = np.exp(-0.62 * (d1_map ** 1.65)).astype(np.float32)
+        per_cell_den = self._cell_phase_den[labels]
+        cell_opl = np.clip(0.90 + 0.30 * per_cell_den, 0.40, 1.55)
+        T_body = (0.38 + 0.62 * cleft_bf) * reach * (0.36 + 0.64 * soma_dome) * cell_opl
+
+        # ── 5. End-to-end vs lateral boundary orientation (Cx43 intercalated discs) ──
+        gx = cv2.Sobel(gap, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gap, cv2.CV_32F, 0, 1, ksize=3)
+        gmag = np.hypot(gx, gy) + 1e-6
+        nx = gx / gmag
+        ny = gy / gmag
+        cell_dir_x = self._cell_cos[labels]
+        cell_dir_y = self._cell_sin[labels]
+        end_align = np.abs(nx * cell_dir_x + ny * cell_dir_y).astype(np.float32)
+
+        # ── 6. Exact cell-centered oval / binucleate nuclei, nucleoli & granules ──
+        # Computed analytically in exact cell-local (u_par, u_perp) coordinates so
+        # every single nucleus sits naturally inside its warped elongated spindle belly!
+        is_bi = self._cell_binucleate[labels]
+        rx_map = np.where(is_bi, self._nuc_rx[labels] * 0.82, self._nuc_rx[labels])
+        ry_map = np.where(is_bi, self._nuc_ry[labels] * 0.85, self._nuc_ry[labels])
+        off_p = self._nuc_off_par[labels]
+        off_n = self._nuc_off_perp[labels]
+        bi_shift = self._nuc_rx[labels] * 1.15
+
+        # Distance^2 to nucleus center (for binucleate: min of tandem pair)
+        du_single = (u_par_map - off_p) / np.maximum(rx_map, 1.5)
+        dv_single = (u_perp_map - off_n) / np.maximum(ry_map, 1.0)
+        r2_single = du_single * du_single + dv_single * dv_single
+
+        du_bi1 = (u_par_map - (off_p - bi_shift)) / np.maximum(rx_map, 1.5)
+        du_bi2 = (u_par_map - (off_p + bi_shift)) / np.maximum(rx_map, 1.5)
+        r2_bi1 = du_bi1 * du_bi1 + dv_single * dv_single
+        r2_bi2 = du_bi2 * du_bi2 + dv_single * dv_single
+        # Use whichever tandem lobe is closer
+        use_lobe2 = r2_bi2 < r2_bi1
+        r2_bi = np.minimum(r2_bi1, r2_bi2)
+        du_bi = np.where(use_lobe2, du_bi2, du_bi1)
+
+        nuc_r2 = np.where(is_bi, r2_bi, r2_single)
+        nuc_du = np.where(is_bi, du_bi, du_single)
+        nuc_dv = dv_single
+        # Slight organic nuclear contour irregularity
+        nuc_r = np.sqrt(np.maximum(nuc_r2, 0.0)) + 0.05 * fine_noise
+
+        # Clip softly inside cell so nuclei never cross cell-cell seams
+        inner_safe = _smoothstep(0.03, 0.16, gap) * reach
+        nuc_bf = _smoothstep(1.06, 0.72, nuc_r) * inner_safe
+        # Soft, feathered oval nuclear shadow for GCaMP6f (diffuse edges, clearly visible!)
+        nuc_gcamp = cv2.GaussianBlur(
+            _smoothstep(1.18, 0.50, nuc_r) * inner_safe, (0, 0), 1.65
         )
-        # Renormalise so peak is 1.0
-        peak = float(self._boundary_intensity.max()) + 1e-6
-        self._boundary_intensity /= peak
+        # Subtle nuclear envelope rim in phase-contrast
+        nuc_rim = (np.exp(-((nuc_r - 0.98) / 0.11) ** 2) * inner_safe).astype(np.float32)
 
-        # Phase contrast halo: gradient-fading bright fringe flanking
-        # the dark intercalated disc lines — where OPL changes abruptly.
-        # Compute halo at world-res from the world-res distance, then
-        # LINEAR-upsample (matches the boundary-intensity treatment, so
-        # halo and boundary stay aligned without stairstep artifacts).
-        halo_width_w = 3.0  # world px
-        halo_falloff_w = np.clip(1.0 - dist_w / halo_width_w, 0, 1)
-        halo_falloff_w[bmask_w > 0] = 0  # boundary itself is dark
-        if s > 1:
-            halo_falloff = cv2.resize(
-                halo_falloff_w, (w_i, h_i), interpolation=cv2.INTER_LINEAR,
-            )
-        else:
-            halo_falloff = halo_falloff_w
-        self._halo_gradient = (halo_falloff ** 1.2 * 55.0).astype(np.float32)
+        # 1-2 crisp small phase-dark nucleoli centered inside each oval nucleus
+        n1_u = self._nucl1_u[labels]
+        n1_v = self._nucl1_v[labels]
+        n2_u = self._nucl2_u[labels]
+        n2_v = self._nucl2_v[labels]
+        has2 = self._nucl2_has[labels]
+        # Normalized radius ~0.22 of nuclear minor axis (~1.0-1.3 um diameter)
+        d_nucl1 = ((nuc_du - n1_u) * 1.45) ** 2 + ((nuc_dv - n1_v) * 0.95) ** 2
+        d_nucl2 = ((nuc_du - n2_u) * 1.45) ** 2 + ((nuc_dv - n2_v) * 0.95) ** 2
+        nucl1 = np.exp(-d_nucl1 / 0.065)
+        nucl2 = np.exp(-d_nucl2 / 0.055) * has2
+        nucleolus = (np.maximum(nucl1, nucl2) * nuc_bf).astype(np.float32)
 
-        # Precompute nucleus mask + chromatin texture + nucleoli (visible at 20x+)
-        # CM nuclei: ~10 µm diameter, slightly offset from cell centroid,
-        # ovoid (not circular), with internal chromatin speckles and 1-2
-        # bright perinucleolar dense spots. References:
-        # PMC10487505 (mechanosensing in CM nuclei), Specialized compartments
-        # of cardiac nuclei (PMC3013444): heterochromatin patchy at periphery,
-        # nucleoli visible as dense phase-contrast structures.
-        nuc_mask = np.zeros((h_i, w_i), dtype=np.float32)
-        nucleolus_mask = np.zeros((h_i, w_i), dtype=np.float32)
-        nuc_world_centers = np.zeros((self.n_cells, 2), dtype=np.float32)
-        nuc_world_radii = np.zeros(self.n_cells, dtype=np.float32)
-        nuc_rng = np.random.default_rng(self._seed + 4242)
-        nuc_radius_world = 4.0  # world px ≈ 4 µm radius
-        for ci in range(self.n_cells):
-            # Slight offset from cell centroid (real nuclei aren't perfectly centered)
-            off_x = nuc_rng.normal(0, 1.5)
-            off_y = nuc_rng.normal(0, 1.5)
-            cx_world = self.centers[ci, 0] + off_x
-            cy_world = self.centers[ci, 1] + off_y
-            cx_i = int(cx_world * s)
-            cy_i = int(cy_world * s)
-            # Ovoid: separate radii on x/y axes
-            r_world = nuc_radius_world + nuc_rng.normal(0, 0.5)
-            r_world = max(2.5, r_world)
-            ax_x = max(2 * s, int(r_world * s * nuc_rng.uniform(0.85, 1.15)))
-            ax_y = max(2 * s, int(r_world * s * nuc_rng.uniform(0.85, 1.15)))
-            angle_deg = float(nuc_rng.uniform(0, 180))
-            cv2.ellipse(nuc_mask, (cx_i, cy_i), (ax_x, ax_y),
-                        angle_deg, 0, 360, 1.0, -1)
-            nuc_world_centers[ci] = (cx_world, cy_world)
-            nuc_world_radii[ci] = r_world
-            # Nucleoli: 1-2 bright dense spots inside nucleus (~0.8-1.5 µm)
-            n_nucleoli = nuc_rng.choice([1, 1, 2], p=[0.4, 0.4, 0.2])
-            for _ in range(n_nucleoli):
-                # Random spot inside nucleus (within 0.55 of radius)
-                rho = nuc_rng.uniform(0, 0.55) * r_world * s
-                phi = nuc_rng.uniform(0, 2 * np.pi)
-                nx_i = int(cx_i + rho * np.cos(phi))
-                ny_i = int(cy_i + rho * np.sin(phi))
-                nr = max(1, int(nuc_rng.uniform(0.7, 1.4) * s))
-                cv2.circle(nucleolus_mask, (nx_i, ny_i), nr, 1.0, -1)
-        # Soften nucleus boundary slightly (real nuclei have a fuzzy envelope edge)
-        nuc_mask = cv2.GaussianBlur(nuc_mask, (3, 3), 0.6)
-        nucleolus_mask = cv2.GaussianBlur(nucleolus_mask, (3, 3), 0.7)
-        self._nuc_mask = nuc_mask
-        self._nucleolus_mask = nucleolus_mask
-        self._nuc_world_centers = nuc_world_centers
-        self._nuc_world_radii = nuc_world_radii
+        # Perinuclear phase-dark granules/vesicles clustered near nuclear poles!
+        # Polar zone: 1.0 < nuc_r < 2.3 and |nuc_dv| < 1.25
+        perinuc_zone = (
+            _smoothstep(0.88, 1.12, nuc_r)
+            * _smoothstep(2.45, 1.45, nuc_r)
+            * _smoothstep(1.35, 0.65, np.abs(nuc_dv))
+            * cell_mask_bf
+        )
+        # Sharp high-freq speckle dots gated by perinuclear zone
+        gran_rng = np.random.default_rng(self._seed + 5151)
+        gran_hi = gran_rng.normal(0.0, 1.0, (A // 2, A // 2)).astype(np.float32)
+        gran_hi = cv2.resize(gran_hi, (A, A), interpolation=cv2.INTER_LINEAR)
+        gran_hi = cv2.GaussianBlur(gran_hi, (3, 3), 0.7)
+        gran_hi /= float(np.std(gran_hi)) + 1e-6
+        gran_dots = _smoothstep(1.25, 2.35, gran_hi) * perinuc_zone
+        # Also faint scattered cytoplasmic granules everywhere outside nuclei
+        cyto_specks = _smoothstep(1.75, 2.65, gran_hi) * cell_mask_bf * (1.0 - nuc_bf) * 0.45
+        granules = (gran_dots + cyto_specks).astype(np.float32)
 
-        # Per-pixel chromatin texture inside nuclei (heterochromatin speckles).
-        # Two octaves of low-pass noise modulated by the nucleus mask.
-        chrom_rng = np.random.default_rng(self._seed + 8181)
-        # Coarse heterochromatin patches (~1.5 µm clumps)
-        coarse = chrom_rng.normal(0, 1.0,
-                                  (max(8, h_i // 6), max(8, w_i // 6))).astype(np.float32)
-        coarse = cv2.resize(coarse, (w_i, h_i), interpolation=cv2.INTER_CUBIC)
-        coarse = cv2.GaussianBlur(coarse, (5, 5), 1.5)
-        # Fine speckle (chromocenters, ~0.4 µm)
-        fine = chrom_rng.normal(0, 1.0,
-                                (max(8, h_i // 3), max(8, w_i // 3))).astype(np.float32)
-        fine = cv2.resize(fine, (w_i, h_i), interpolation=cv2.INTER_CUBIC)
-        fine = cv2.GaussianBlur(fine, (3, 3), 0.8)
-        self._chromatin_texture = (0.65 * coarse + 0.35 * fine).astype(np.float32)
-        # Normalize to roughly unit std so amplitude scaling is predictable.
-        cstd = float(np.std(self._chromatin_texture)) + 1e-6
-        self._chromatin_texture /= cstd
+        # Sparse tiny bright phase-refractile rounding blebs / culture debris
+        blebs = np.zeros((A, A), dtype=np.float32)
+        for _ in range(16):
+            bx = int(gran_rng.integers(14, A - 14))
+            by = int(gran_rng.integers(14, A - 14))
+            br = int(gran_rng.integers(2, 4))
+            cv2.circle(blebs, (bx, by), br, float(gran_rng.uniform(0.55, 1.0)), -1, cv2.LINE_AA)
+        blebs = cv2.GaussianBlur(blebs, (0, 0), 1.0)
 
-        # Precompute sarcomere striation texture (visible at 40x)
-        # Per-cell myofibril orientation (random, 0..π) — but with a weak
-        # global preference (anisotropic monolayers tend to align).
-        global_orient = self.rng.uniform(0, np.pi)
-        per_cell_jitter = self.rng.normal(0, 0.6, self.n_cells)  # rad
-        self._cell_orientation = np.mod(global_orient + per_cell_jitter, np.pi)
+        # ── 7. Longitudinal myofibril bundles & transverse sarcomere striations ──
+        myo_per = self._cell_myo_period[labels]
+        myo_ph = self._cell_myo_phase[labels]
+        # Gently wavy longitudinal myofibrils flowing around the nucleus
+        myo_coord = u_perp_map + 0.85 * med_noise
+        myo_strands = (
+            0.60 * np.sin((2.0 * math.pi / myo_per) * myo_coord + myo_ph)
+            + 0.40 * np.sin((2.0 * math.pi / (myo_per * 1.63)) * myo_coord + 1.8 * myo_ph)
+        ).astype(np.float32)
 
-        # Per-cell phase offset — sarcomere bands don't align across cell-cell
-        # boundaries (each cell builds myofibrils independently).
-        per_cell_phase = self.rng.uniform(0, 2 * np.pi, self.n_cells)
+        bundle_env = np.clip(0.72 + 0.50 * np.tanh(med_noise * 0.85), 0.22, 1.25).astype(np.float32)
+        cyto_no_nuc = cell_mask_bf * (1.0 - 0.88 * nuc_bf)
 
-        orient_map = self._cell_orientation[self._cell_labels]
-        phase_map = per_cell_phase[self._cell_labels]
-        yy, xx = np.mgrid[:h_i, :w_i]
+        # Transverse sarcomeric Z-disc cross-striations (~2.0-2.3 um spacing)
+        sarc_per = self._cell_sarc_period[labels]
+        sarc_ph = self._cell_sarc_phase[labels]
+        sarc_vis = self._cell_sarc_vis[labels]
+        sarc_wave = np.sin((2.0 * math.pi / sarc_per) * (u_par_map + 0.30 * fine_noise) + sarc_ph)
+        myo_ridge = np.clip(0.52 + 0.48 * myo_strands, 0.0, 1.0)
+        sarcomeres = (sarc_wave * sarc_vis * bundle_env * myo_ridge * cyto_no_nuc).astype(np.float32)
+        myofibrils = (myo_strands * bundle_env * cyto_no_nuc).astype(np.float32)
 
-        # Sarcomere period ≈ 1.8-2.2 µm ≈ 2.5 world px ≈ 10 internal px
-        # Add per-cell period jitter (myofibril spacing varies cell-to-cell
-        # depending on maturation state).
-        per_cell_period = 2.5 * (1.0 + 0.15 * self.rng.normal(0, 1.0, self.n_cells))
-        period_map = per_cell_period[self._cell_labels] * s
+        # ── 8. Bake Mode 0: Phase-Contrast Base Atlas (float32, 0..255) ──
+        # Optical path length T: asymmetric cell thickness + myofibril ridges + nuclear dome
+        T_total = (
+            T_body
+            + 0.17 * myofibrils
+            + 0.08 * nuc_bf
+            - 0.09 * granules
+        ).astype(np.float32)
 
-        phase = (xx * np.cos(orient_map) + yy * np.sin(orient_map)) \
-            * (2.0 * np.pi / period_map) + phase_map
-        sarc = np.sin(phase)
+        # Multi-scale physical phase-contrast halo: blur(T) - T
+        # Smooth organic silvery phase halos flanking thick curved spindle ridges
+        halo_fine = _blur(T_total, 1.35 * px_per_um) - T_total
+        halo_broad = _blur(T_total, 3.40 * px_per_um) - T_total
 
-        # Per-cell sarcomere visibility (some cells have organised myofibrils,
-        # others are immature with weak striations). Beta-distributed: most
-        # cells have moderate-to-good striation, a tail of immature cells.
-        sarc_visibility = self.rng.beta(2.5, 1.5, self.n_cells)
-        vis_map = sarc_visibility[self._cell_labels]
+        # Subtle directional optical relief gradient (authentic phase-ring asymmetry)
+        dT_x = cv2.Sobel(T_total, cv2.CV_32F, 1, 0, ksize=3)
+        dT_y = cv2.Sobel(T_total, cv2.CV_32F, 0, 1, ksize=3)
+        relief = _blur(0.70 * dT_x + 0.70 * dT_y, 0.8 * px_per_um)
 
-        # Modulate amplitude with low-freq noise → striation contrast varies
-        # locally within each cell. v5: stronger bundle/gap modulation so
-        # each cell has visible regions of dense myofibril packing
-        # alternating with sparser cytoplasm — real CMs don't show
-        # uniform sarcomere stripes from edge to edge (Bray et al. Cell
-        # Motil Cytoskeleton 2008; SarcGraph regional analysis paper
-        # arxiv:2511.11913). Two-octave bundle field:
-        bundle_rng = np.random.default_rng(self._seed + 333)
-        # Coarse bundles (~6-8 µm regions of dense packing)
-        coarse = bundle_rng.normal(0, 1.0, (h_i // 12, w_i // 12)).astype(np.float32)
-        coarse = cv2.GaussianBlur(coarse, (5, 5), 1.5)
-        coarse = cv2.resize(coarse, (w_i, h_i), interpolation=cv2.INTER_CUBIC)
-        # Fine bundle structure (~2-3 µm sub-regions)
-        fine = bundle_rng.normal(0, 1.0, (h_i // 6, w_i // 6)).astype(np.float32)
-        fine = cv2.GaussianBlur(fine, (3, 3), 1.0)
-        fine = cv2.resize(fine, (w_i, h_i), interpolation=cv2.INTER_CUBIC)
-        bundle_field = 0.7 * coarse + 0.3 * fine
-        # Map to [0.0, 1.4] — cells now have actual bundle gaps where
-        # bundle_field falls below threshold, giving visible breaks in
-        # the sarcomere pattern. Without this, every cell renders
-        # uniform parallel stripes from edge to edge.
-        bundle_mod = np.clip(0.7 + 0.9 * np.tanh(bundle_field * 0.9), 0.0, 1.4)
+        # Build authentic inverted phase-contrast gray field (~126 midtone)
+        bf = np.full((A, A), 126.0, dtype=np.float32)
+        # Smooth substrate pockets where diverging spindles expose dish
+        bf += (1.0 - reach) * 8.0
+        # Cell body phase darkness + organic per-cell refractive diversity
+        bf -= T_body * 18.0
+        bf += cell_mask_bf * per_cell_den * 9.5
+        # Soft luminous asymmetric phase-contrast halos (blur(T) - T) + relief
+        bf += halo_fine * 102.0 + halo_broad * 48.0 + relief * 18.0
+        # Subtle dark intercellular contact shadow (soft, varied, NOT etched lines)
+        soft_seam = np.exp(-((gap / 0.065) ** 2)) * reach * (0.65 + 0.35 * np.tanh(med_noise))
+        bf -= soft_seam * 18.0
+        # Longitudinal myofibril fiber relief + delicate transverse sarcomeric striations
+        bf += myofibrils * 10.5
+        bf += sarcomeres * 8.2
+        # Translucent oval nuclei: subtle lighter shade-off + envelope + crisp dark nucleoli
+        bf += nuc_bf * 12.5
+        bf += nuc_bf * fine_noise * 2.8
+        bf -= nuc_rim * 16.5
+        bf -= nucleolus * 48.0
+        # Crisp perinuclear phase-dark vesicles / mitochondrial granules
+        bf -= granules * 44.0
+        # Fine cytoplasmic optical granularity
+        bf += cyto_no_nuc * fine_noise * 4.2
+        bf += cyto_no_nuc * med_noise * 3.8
+        # Sparse bright refractile rounding blebs (haloed)
+        bleb_halo = _blur(blebs, 2.2 * px_per_um)
+        bf += blebs * 55.0 + bleb_halo * 22.0
 
-        self._striation_tex = (sarc * vis_map * bundle_mod * 8.0).astype(np.float32)
-        # Mask out boundary pixels (no striations at cell edges)
-        self._striation_tex[self._boundary_mask] = 0
+        self._bf_base_atlas = np.clip(bf, 14.0, 245.0).astype(np.float32)
+        # Subtle OPL thickening modulation during contraction (NO dark quadrant!)
+        self._bf_strain_mod_atlas = (
+            halo_fine * 16.0 + myofibrils * 3.2 + sarcomeres * 3.4
+        ).astype(np.float32)
 
-    # ── Backwards-compatible properties ──
+        # ── 9. Bake Mode 1: GCaMP6f Static Cytoplasmic Map (float32) ──
+        expr_map = self._cell_expr_gcamp[labels]
+        # Rich elongated cell body with tapered spindle tips & thin organic borders
+        cyto_profile = (0.46 + 0.54 * soma_dome) * cell_mask_gc
+        # Prominent longitudinal myofibril streaks + delicate sarcomere cross-striations
+        cyto_tex = (
+            1.0
+            + 0.26 * myo_strands * (1.0 - 0.80 * nuc_gcamp)
+            + 0.17 * sarcomeres
+            + 0.13 * med_noise
+            + 0.05 * fine_noise
+        )
+        cyto_tex = np.clip(cyto_tex, 0.38, 1.68)
+        # Soft, feathered, unmistakable oval nuclear exclusion (~56% dimmer green oval,
+        # smooth widefield transition — ZERO harsh black pinholes!)
+        nuc_excl = 1.0 - (0.56 + 0.05 * np.tanh(fine_noise * 0.7)) * nuc_gcamp
+        self._gcamp_cyto_atlas = (
+            cyto_profile * expr_map * cyto_tex * nuc_excl
+        ).astype(np.float32)
+
+        # ── 10. Bake Mode 2: Cx43 / N-Cadherin Intercalated Discs (float32, 0..255) ──
+        mem_rng = np.random.default_rng(self._seed + 444)
+        cx_expr = self._cell_cx43_expr[labels]
+
+        # Organic curved boundary ribbons along thin gap ~ 0
+        bnd_thin = np.exp(-((gap / 0.085) ** 2)) * reach
+        bnd_disc = np.exp(-((gap / 0.19) ** 2)) * reach
+
+        plaque_lo = mem_rng.normal(0.0, 1.0, (220, 220)).astype(np.float32)
+        plaque_lo = cv2.GaussianBlur(plaque_lo, (5, 5), 0.9)
+        plaque_hi = cv2.resize(plaque_lo, (A, A), interpolation=cv2.INTER_CUBIC)
+        plaque_hi /= float(np.std(plaque_hi)) + 1e-6
+        plaques_bright = _smoothstep(0.05, 1.30, plaque_hi)
+        plaques_fine = _smoothstep(-0.20, 1.05, fine_noise)
+
+        # End-to-end intercalated discs: bright scalloped plaques at transverse junctions
+        endcap_weight = _smoothstep(0.42, 0.86, end_align)
+        intercalated_discs = bnd_disc * endcap_weight * (0.45 + 0.95 * plaques_bright)
+        # Lateral borders: delicate glowing N-cadherin + punctate Cx43 dots tracing the syncytium
+        lateral_junctions = bnd_thin * (1.0 - 0.45 * endcap_weight) * (0.30 + 0.65 * plaques_fine)
+
+        # Sparse trafficking Cx43 vesicles in perinuclear cytoplasm
+        vesicles = np.zeros((A, A), dtype=np.float32)
+        n_ves = max(120, int(self.n_cells * 6))
+        vys = mem_rng.integers(4, A - 4, n_ves)
+        vxs = mem_rng.integers(4, A - 4, n_ves)
+        for vy, vx in zip(vys, vxs):
+            if cell_mask_bf[vy, vx] > 0.5 and nuc_bf[vy, vx] < 0.25:
+                vr = int(mem_rng.integers(1, 3))
+                cv2.circle(vesicles, (int(vx), int(vy)), vr, float(mem_rng.uniform(0.4, 1.0)), -1, cv2.LINE_AA)
+        vesicles = cv2.GaussianBlur(vesicles, (0, 0), 0.85) * cyto_no_nuc
+
+        mem = np.full((A, A), 3.0, dtype=np.float32)
+        mem += cell_mask_bf * cx_expr * (7.5 + 2.5 * med_noise) * (1.0 - 0.50 * nuc_gcamp)
+        mem += vesicles * cx_expr * 34.0
+        mem += lateral_junctions * cx_expr * 98.0
+        mem += intercalated_discs * cx_expr * 165.0
+        mem += 0.22 * _blur(mem, 2.8 * px_per_um) + 0.08 * _blur(mem, 8.0 * px_per_um)
+        self._mem_base_atlas = np.clip(mem, 0.0, 248.0).astype(np.float32)
+
+        # Smooth elastic contraction pull vectors along cell long axes
+        pull_mag = np.clip(
+            u_par_map / (self._cell_aspect[labels] * self._cell_width[labels] + 1e-4),
+            -1.0, 1.0,
+        )
+        pull_x = _blur(pull_mag * cell_dir_x * cell_mask_bf, 3.2 * px_per_um)
+        pull_y = _blur(pull_mag * cell_dir_y * cell_mask_bf, 3.2 * px_per_um)
+        self._pull_x_atlas = pull_x.astype(np.float32)
+        self._pull_y_atlas = pull_y.astype(np.float32)
+
+    # ------------------------------------------------------------------
+    # Backwards-compatible properties
+    # ------------------------------------------------------------------
 
     @property
     def theta(self):
-        """Backwards compat: cell phases derived from calcium intensity."""
-        return self._cell_intensities * 2 * np.pi
+        return self._cell_intensities * 2.0 * math.pi
 
     @theta.setter
     def theta(self, val):
-        """Accept theta writes for backward compat (resets automaton)."""
-        self._ca_state[:] = 0
-        self._gcamp[:] = 0.0
-        self._t_since_ex[:] = 1e6
-        self._pacemaker_accum = 0
-        self._ectopic_accum = round(self._ectopic_period_steps * 0.3)
-        self._update_intensities()
+        self._u[:] = 0.0
+        self._v[:] = 0.0
+        self._ca_pde[:] = 0.0
+        self._strain_pde[:] = 0.0
+        self._pm_phase = 0.0
+        self._ec_phase = 0.32
+        self._sync_exposed_fields()
 
     @property
     def omega(self):
-        """Backwards compat: frequency array (same as pacemaker freq)."""
-        freqs = np.full(self.n_cells, 2 * np.pi * self.get_pacemaker_freq())
-        freqs[self._is_arrhythmic] = 2 * np.pi * self.get_ectopic_freq()
+        freqs = np.full(self.n_cells, 2.0 * math.pi * self.get_pacemaker_freq())
+        freqs[self._is_arrhythmic] = 2.0 * math.pi * self.get_ectopic_freq()
         return freqs
 
     @omega.setter
     def omega(self, val):
-        """Accept omega writes — maps to pacemaker period."""
-        mean_omega = np.mean(val)
+        mean_omega = float(np.mean(val))
         if mean_omega > 0:
-            self._pacemaker_period = 2 * np.pi / mean_omega
+            self._pacemaker_period = 2.0 * math.pi / mean_omega
 
     @property
     def _base_omega(self):
-        """Backwards compat."""
         return self.omega
 
     @_base_omega.setter
@@ -589,567 +926,407 @@ class CardioSim(SimBase):
 
     @property
     def _base_coupling(self):
-        """Backwards compat."""
         return self.coupling_strength
 
     @_base_coupling.setter
     def _base_coupling(self, val):
-        self.coupling_strength = val
+        self.coupling_strength = float(val)
 
-    # ── Cellular automaton wave dynamics ──
+    # ------------------------------------------------------------------
+    # Continuous anisotropic cardiac PDE dynamics
+    # ------------------------------------------------------------------
 
-    def _evolve(self, n_steps):
-        """Advance excitable-wave automaton for n_steps.
+    def _evolve_continuous(self, dt_eff: float):
+        """Advance Aliev-Panfilov electrophysiology + Ca2+ + mechanical strain smoothly."""
+        if dt_eff <= 0.0 or self._perfusion_fixed:
+            return
 
-        3-state model per grid point:
-          0         = resting (can be triggered by excited neighbor)
-          1.._APD   = excited (emits GCaMP, triggers resting neighbors)
-          _APD+1.._APD+_RRP = refractory (unresponsive)
+        tau_total = float(dt_eff) * self._tau_per_dt
+        du_mult = max(0.15, float(self.Du))
+        dt_max = 0.092 / max(du_mult, 0.5)
+        n_sub = max(1, int(math.ceil(tau_total / dt_max)))
+        dt_tau = tau_total / n_sub
+        dt_sub_clock = float(dt_eff) / n_sub
 
-        Wave propagation: resting cells become excited if any
-        nearest-neighbor is in early excitation (state 1..2).
-        """
-        state = self._ca_state
-        gcamp = self._gcamp
-        APD, RRP = self._APD, self._RRP
-        total_cycle = APD + RRP
-        gc_decay = self._gcamp_decay
-        gc_alpha = self._alpha_gcamp
+        pm_rate = 1.0 / max(0.25, self._beat_dt_unit * self._pacemaker_period)
+        ec_rate = 1.0 / max(0.25, self._beat_dt_unit * self._ectopic_period)
 
-        # Prepare SLM mask (resize if needed)
-        stim = None
-        if self._stim_mask is not None and np.any(self._stim_mask):
-            stim = self._stim_mask
-            N = self.SIM_SIZE
-            if stim.shape != (N, N):
-                stim = cv2.resize(
-                    stim.astype(np.uint8), (N, N),
-                    interpolation=cv2.INTER_NEAREST,
-                ).astype(bool)
+        u = self._u
+        v = self._v
+        ca = self._ca_pde
+        strain = self._strain_pde
+        Dxx, Dyy, Dxy = self._Dxx, self._Dyy, self._Dxy
+        k, a, eps0, mu1, mu2 = (
+            self._ap_k, self._ap_a, self._ap_eps0, self._ap_mu1, self._ap_mu2
+        )
+        pm_mask = self._pm_mask_pde
+        ec_mask = self._ec_mask_pde
+        stim = self._stim_mask_pde
 
-        for _ in range(n_steps):
-            # Advance all active cells
-            active = state > 0
-            state[active] += 1
+        for _ in range(n_sub):
+            self._pm_phase += dt_sub_clock * pm_rate
+            if self._pm_phase >= 1.0:
+                self._pm_phase -= math.floor(self._pm_phase)
+                if float(v[pm_mask].mean()) < 0.45:
+                    u[pm_mask] = np.maximum(u[pm_mask], 0.96)
 
-            # Cells that complete refractory → resting
-            state[state > total_cycle] = 0
-
-            # Trigger: resting cells excited by neighbors in early excitation
-            # 8-connectivity for isotropic (circular) wavefront propagation
-            resting = state == 0
-            early_ex = (state >= 1) & (state <= 2)
-            # Cardinal neighbors
-            trigger = (
-                np.roll(early_ex, 1, 0) | np.roll(early_ex, -1, 0)
-                | np.roll(early_ex, 1, 1) | np.roll(early_ex, -1, 1)
-            )
-            # Diagonal neighbors
-            trigger |= (
-                np.roll(np.roll(early_ex, 1, 0), 1, 1)
-                | np.roll(np.roll(early_ex, 1, 0), -1, 1)
-                | np.roll(np.roll(early_ex, -1, 0), 1, 1)
-                | np.roll(np.roll(early_ex, -1, 0), -1, 1)
-            )
-            state[resting & trigger] = 1
-
-            # Pacemaker firing
-            self._pacemaker_accum += 1
-            if self._pacemaker_accum >= self._pacemaker_period_steps:
-                self._pacemaker_accum = 0
-                resting_pm = (state[self._pm_mask] == 0)
-                if resting_pm.sum() > 0.5 * self._pm_mask.sum():
-                    state[self._pm_mask & (state == 0)] = 1
-
-            # Ectopic focus firing
             if self._ectopic_active:
-                self._ectopic_accum += 1
-                if self._ectopic_accum >= self._ectopic_period_steps:
-                    self._ectopic_accum = 0
-                    resting_ec = (state[self._ec_mask] == 0)
-                    if resting_ec.sum() > 0.5 * self._ec_mask.sum():
-                        state[self._ec_mask & (state == 0)] = 1
+                self._ec_phase += dt_sub_clock * ec_rate
+                if self._ec_phase >= 1.0:
+                    self._ec_phase -= math.floor(self._ec_phase)
+                    if float(v[ec_mask].mean()) < 0.45:
+                        u[ec_mask] = np.maximum(u[ec_mask], 0.96)
 
-            # SLM stimulation: trigger resting cells under illumination
             if stim is not None:
-                state[stim & (state == 0)] = 1
+                excitable = stim & (v < 0.32) & (u < 0.75)
+                if np.any(excitable):
+                    u[excitable] = np.minimum(1.0, u[excitable] + 0.55 * dt_tau * self._stim_strength)
 
-            # GCaMP fluorescence
-            excited = (state >= 1) & (state <= APD)
-            gcamp[excited] += gc_alpha
-            gcamp *= gc_decay
-            np.clip(gcamp, 0, 1.5, out=gcamp)
+            up = np.pad(u, 1, mode="edge")
+            uxx = up[1:-1, 2:] + up[1:-1, :-2] - 2.0 * u
+            uyy = up[2:, 1:-1] + up[:-2, 1:-1] - 2.0 * u
+            uxy = 0.25 * (up[2:, 2:] - up[2:, :-2] - up[:-2, 2:] + up[:-2, :-2])
+            diff = du_mult * (Dxx * uxx + Dyy * uyy + 2.0 * Dxy * uxy)
 
-            # Track time-since-excitation-onset (state==1 = onset).
-            # Tracks per-pixel age of the most recent calcium upstroke so
-            # the renderer can shape the transient as a sharp leading
-            # edge with a trailing recovery dim, instead of the bare
-            # gcamp accumulator's uniform plateau.
-            self._t_since_ex += 1.0
-            self._t_since_ex[state == 1] = 0.0
+            du = diff - k * u * (u - a) * (u - 1.0) - u * v
+            eps = eps0 + mu1 * v / (u + mu2)
+            dv = eps * (-v - k * u * (u - a - 1.0))
 
-        self._ca_state = state
-        self._gcamp = gcamp
-        self._time += n_steps
+            u = np.clip(u + dt_tau * du, 0.0, 1.15)
+            v = np.clip(v + dt_tau * dv, 0.0, 4.0)
+
+            drive = np.maximum(u - 0.22, 0.0)
+            dca = 0.78 * drive * (1.0 - ca) - 0.095 * ca
+            ca = np.clip(ca + dt_tau * dca, 0.0, 1.0)
+
+            strain += dt_tau * 0.28 * (ca - strain)
+
+        self._u = u
+        self._v = v
+        self._ca_pde = ca
+        self._strain_pde = np.clip(strain, 0.0, 1.0)
+        self._time += float(dt_eff)
+        self._sync_exposed_fields()
+
+    def _sync_exposed_fields(self):
+        N = self.SIM_SIZE
+        ca_128 = cv2.resize(self._ca_pde, (N, N), interpolation=cv2.INTER_LINEAR)
+        u_128 = cv2.resize(self._u, (N, N), interpolation=cv2.INTER_LINEAR)
+        v_128 = cv2.resize(self._v, (N, N), interpolation=cv2.INTER_LINEAR)
+        self._gcamp = ca_128.astype(np.float64)
+        self._ca_state = np.where(u_128 > 0.35, 1, np.where(v_128 > 0.35, 5, 0)).astype(np.int32)
         self._update_intensities()
 
     def _update_intensities(self):
-        """Sample GCaMP field at each cell's position."""
-        gc_vals = self._gcamp[self._cell_pde_y, self._cell_pde_x]
+        gc_vals = self._ca_pde[self._cell_m_y, self._cell_m_x]
         self._cell_intensities = (
-            np.clip(gc_vals, 0, 1) * self._dye_loading * self._drug_amplitude_mult
+            np.clip(gc_vals, 0.0, 1.0) * self._dye_loading * self._drug_amplitude_mult
         )
 
     def _get_stimulated_cells(self) -> np.ndarray:
-        """Check which cells are under SLM illumination."""
-        stimulated = np.zeros(self.n_cells, dtype=bool)
         if self._stim_mask is None:
-            return stimulated
-        for i in range(self.n_cells):
-            gx = self._cell_pde_x[i]
-            gy = self._cell_pde_y[i]
-            if self._stim_mask[gy, gx]:
-                stimulated[i] = True
-        return stimulated
+            return np.zeros(self.n_cells, dtype=bool)
+        return self._stim_mask[self._cell_pde_y, self._cell_pde_x].copy()
 
-    # ── Temperature response ──
+    # ------------------------------------------------------------------
+    # Temperature & Perfusion coupling
+    # ------------------------------------------------------------------
 
     def _temp_rate_factor(self) -> float:
-        """Beating-rate multiplier. Cardiomyocytes optimal at 37°C.
-
-        Q10 ≈ 2.5 for cardiac conduction. Hypothermia slows beating;
-        hyperthermia speeds it up. Below 20°C cells are essentially
-        quiescent; above 42°C heat damage begins.
-        """
+        """Beating-rate multiplier (Q10 ≈ 2.5 around 37°C)."""
         temp = self._get_temperature()
-        if temp < 15:
-            return 0.05  # near-quiescent
-        factor = 2.5 ** ((temp - 37) / 10.0)
-        if temp > 42:
-            factor *= max(0.1, 1.0 - (temp - 42) * 0.3)
-        return factor
+        if temp < 15.0:
+            return 0.05
+        factor = 2.5 ** ((temp - 37.0) / 10.0)
+        if temp > 42.0:
+            factor *= max(0.1, 1.0 - (temp - 42.0) * 0.3)
+        return float(factor)
+
+    def _sync_perfusion_device(self):
+        """Couple Perfusion state device (if changed) to cardiac pharmacology."""
+        perf = self.state_devices.get("Perfusion")
+        if not perf:
+            return
+        label = perf.get("label", perf.get("Label", ""))
+        if label == self._last_perfusion_label:
+            return
+        self._last_perfusion_label = label
+        if label == "Drug":
+            self._perfusion_fixed = False
+            if not self._drug_active or self._drug_washing_out:
+                self.apply_drug("isoproterenol")
+        elif label == "Drug_B":
+            self._perfusion_fixed = False
+            if self._drug_name != "verapamil" or self._drug_washing_out:
+                self.apply_drug("verapamil")
+        elif label == "Wash":
+            self._perfusion_fixed = False
+            if self._drug_active:
+                self.remove_drug(washout_rate=0.06)
+        elif label == "Fix":
+            self._perfusion_fixed = True
+        else:
+            self._perfusion_fixed = False
 
     def step(self, dt: float = 1.0):
-        """Advance simulation, scaling PDE steps proportional to dt."""
+        """Advance simulation smoothly by dt (supports dt=0.05..1.0+)."""
+        self._sync_perfusion_device()
         temp_factor = self._temp_rate_factor()
-        n_steps = max(1, round(dt * self.steps_per_snap * temp_factor))
         self._accumulate_z_drift(dt)
-        self._update_drug_effect()
-        self._evolve(n_steps)
+        self._update_drug_effect(dt)
+        self._evolve_continuous(dt * temp_factor)
 
     def step_autonomous(self, dt: float = 1.0):
-        """Advance PDE WITH continuous SLM optogenetic pacing.
+        """Advance continuous PDE + SLM pacing + drug kinetics for RealtimeEngine."""
+        self.step(dt)
 
-        Used by RealtimeEngine for background dynamics. SLM stimulation
-        triggers resting cells under illumination — this is continuous
-        optogenetic pacing and must be applied during background stepping.
-        Drug effects and pacemakers also continue firing.
-        """
-        temp_factor = self._temp_rate_factor()
-        n_steps = max(1, round(dt * self.steps_per_snap * temp_factor))
-        self._accumulate_z_drift(dt)
-        self._update_drug_effect()
-        self._evolve(n_steps)
+    # ------------------------------------------------------------------
+    # Viewport geometry & cached static crop helper
+    # ------------------------------------------------------------------
 
-    # ── Rendering ──
+    def _viewport_params(self) -> tuple[float, float, float, int, int]:
+        out_w, out_h = self.viewport_width, self.viewport_height
+        obj = self.current_objectiv
+        fov_world = float(self._FOV_MAP.get(obj, min(512, self.width)))
+        cx_world = float(self.camera_offset[0] + self._drift_accumulator[0]) + out_w * 0.5
+        cy_world = float(self.camera_offset[1] + self._drift_accumulator[1]) + out_h * 0.5
+        half = fov_world * 0.5
+        max_x0 = max(0.0, float(self.width) - fov_world)
+        max_y0 = max(0.0, float(self.height) - fov_world)
+        x0 = max(0.0, min(cx_world - half, max_x0))
+        y0 = max(0.0, min(cy_world - half, max_y0))
+        scale = out_w / fov_world
+        return x0, y0, scale, out_h, out_w
 
-    def _render_bf_full(self) -> np.ndarray:
-        """Brightfield: dense confluent tissue with phase contrast rendering.
-
-        Phase contrast cardiomyocyte monolayer:
-          - Cell bodies are darker than background (higher refractive index)
-          - Intercalated discs (cell-cell junctions) are prominent dark lines
-          - Phase halos flank boundaries (bright ring from OPL gradient)
-          - Sarcomere striations visible at 40x (~2 µm period)
-          - Nuclei lighter (less dense, shade-off)
-          - Contraction: cells darken + boundary gaps widen during systole
-        """
-        h, w = self._ih, self._iw
-
-        # Base: cell bodies with contraction-dependent darkening
-        # Resting ~120 gray, contracting ~95 gray (darker in phase contrast)
-        cell_vals = 120.0 - 25.0 * self._cell_intensities
-        body = cell_vals[self._cell_labels].astype(np.float32)
-
-        # Nuclei: lighter ovals (nuclear shade-off, less dense cytoplasm)
-        # then add chromatin texture and dark nucleoli (PC nucleoli are
-        # bright phase-dense → appear DARK in positive PC convention here).
-        body += self._nuc_mask * 16.0
-        # Heterochromatin speckles inside nuclei: ±5 grey amplitude, modulated
-        # by nucleus mask so cytoplasm is unaffected. Real CM nuclei show
-        # patchy heterochromatin even in PC.
-        body += self._nuc_mask * self._chromatin_texture * 5.0
-        # Nucleoli: dense phase-contrast structures → darker spots inside
-        # the bright nuclear shade. Subtract ~20 grey at nucleolus pixels.
-        body -= self._nucleolus_mask * 22.0
-
-        # Sarcomere striations (visible at 40x, averaged out at 10x)
-        body += self._striation_tex
-
-        # Phase contrast halo: gradient bright fringe flanking cell boundaries
-        # Brightest near the boundary edge, fading toward cell interior
-        body += self._halo_gradient
-
-        # Intercalated discs: anti-aliased dark lines at cell-cell junctions
-        # v5: soft Gaussian intensity profile instead of v4's hard 1-px
-        # line threshold — the hard line was clearly visible as stair-
-        # stepped 90° jaggies at 100x because the boundary mask itself
-        # comes from INTER_NEAREST upsample of the world-res label map.
-        # Lerp body toward the dark-disc value (60) by boundary_intensity:
-        # peak boundary → body=60, off-boundary → body unchanged.
-        # Discs at 60 (was 82 in v4) gives a stronger dark line that
-        # reads clearly even after the line is anti-aliased thinner.
-        # References: Drew et al. PMC4410286 hiPSC-CM phase contrast
-        # (intercalated discs as dark lines), Bray et al. Cell Motil
-        # Cytoskeleton 2008.
-        bi = self._boundary_intensity
-        body = body * (1.0 - bi) + 60.0 * bi
-
-        # Contraction-dependent halo brightening: contracting cells
-        # cause more phase shift → brighter halo
-        px_calcium = self._cell_intensities[self._cell_labels]
-        body += self._halo_gradient * px_calcium * 0.3
-
-        # Subcellular texture: faint granular cytoplasm (mitochondria,
-        # myofibril bundles edge-on). Two-tier: small global granularity
-        # plus stronger cell-modulated organelle texture so cells don't
-        # render as flat polygons. Mask out boundary so junctions remain
-        # crisp dark lines.
-        if not hasattr(self, '_bf_texture'):
-            tex_rng = np.random.default_rng(self._seed + 555)
-            # Fine grain (read noise of the image, organelle haze)
-            self._bf_texture = tex_rng.normal(0, 2.5, (h, w)).astype(np.float32)
-            # Coarser cytoplasmic granularity (~2-3 µm patches: mito clusters)
-            coarse = tex_rng.normal(0, 1.0, (max(16, h // 8), max(16, w // 8))).astype(np.float32)
-            coarse = cv2.resize(coarse, (w, h), interpolation=cv2.INTER_CUBIC)
-            coarse = cv2.GaussianBlur(coarse, (5, 5), 1.2)
-            self._bf_organelles = coarse * 4.0
-            # Damp organelle texture inside nuclei (nuclei are organelle-poor).
-            self._bf_organelles_cyto_only = self._bf_organelles * (1.0 - 0.85 * self._nuc_mask)
-        body += self._bf_texture
-        body += self._bf_organelles_cyto_only
-
-        body = np.clip(body, 0, 255).astype(np.uint8)
-        img = np.stack([body, body, body], axis=2)
-        return img
-
-    def _render_nuc_full(self) -> np.ndarray:
-        """GCaMP channel: calcium wave with proper transient shape.
-
-        v5 (this audit) changes over v3+v4:
-          * Wave field is now built from `_t_since_ex` (per-pixel age of
-            the most recent excitation onset) instead of the bare `_gcamp`
-            accumulator. The age field is mapped through a GCaMP6f-style
-            transient response (sharp 50ms upstroke, 250-400ms decay) so
-            the rendered wave has a bright leading edge and a darker
-            recovery trail behind it — instead of a uniform plateau over
-            the whole excited region (Sun et al., Cell Reports
-            10.1016/j.celrep.2020.108097; Chen et al. Nature 2013 GCaMP6).
-          * Two-pass isotropisation: a small morphological close (round
-            kernel) on the upsampled field rounds the diamond-front
-            corners produced by the 8-connectivity automaton, then a
-            wider Gaussian (sigma ~6*s ≈ 1.5 PDE pixels) suppresses the
-            16-internal-px lattice harmonic. v4's 4*s sigma still left a
-            visible block lattice.
-          * Per-pixel excitability: bakes a low-frequency noise field
-            during construct and modulates the wave amplitude per PDE
-            pixel — so the wavefront is amplitude-bumpy (mimicking the
-            patchy coupling of in-vitro hiPSC-CM monolayers; PMC4410286).
-            Without this, every cell mid-wave fires at the same brightness.
-          * Cytoplasmic microdomain texture (carry-over from v3).
-        """
-        h, w = self._ih, self._iw
-        s = self.internal_scale
-
-        # ── Per-PDE-pixel transient shape from age field ──
-        # Map age (PDE-substeps since last excitation onset) to a GCaMP
-        # response amplitude. Two regimes:
-        #   age < APD : rising — linear ramp (sharp upstroke)
-        #   age >= APD : decaying — exponential with tau_gcamp
-        # APD = 4 substeps (≈ 50 ms at 10 substeps/s real time scale).
-        # Decay tau_gcamp = 40 substeps (≈ 400 ms).
-        APD = self._APD
-        age = self._t_since_ex
-        # Rising fraction (0..1) over APD substeps
-        rise = np.clip(age / max(1.0, APD), 0.0, 1.0)
-        # Exponential decay after the peak
-        decay_age = np.maximum(0.0, age - APD)
-        decay = np.exp(-decay_age / self._tau_gcamp).astype(np.float32)
-        # Modulate by per-pixel excitability so weakly-coupled patches
-        # fire dimmer. Multiply only the rising/peak region to preserve
-        # the basal F0 in dark regions.
-        transient = (rise * decay) * self._excitability
-        # Saturate at 1.0 (peak ~ 1.0)
-        np.clip(transient, 0, 1.0, out=transient)
-
-        # ── Wavefront isotropisation (PDE-resolution preprocessing) ──
-        # The 8-connectivity automaton produces square/diamond wavefronts
-        # (Chebyshev-distance front geometry). We need to render circular
-        # wave fronts. Three-stage isotropisation:
-        #
-        # (1) PDE-resolution radial blur with an ELLIPSE-kernel close to
-        #     round the corners of the active region.
-        # (2) PDE-resolution Gaussian blur (sigma=1 PDE pixel) before
-        #     upsample — this softens the diamond geometry into a near-
-        #     circular profile.
-        # (3) Internal-resolution wider Gaussian (sigma 8*s ≈ 2 PDE pixels)
-        #     to fully erase the 16-internal-px lattice harmonic.
-        # v6: stronger PDE-resolution rounding so we can keep the
-        # internal-resolution blur small and preserve the focal
-        # pacemaker spot. 7×7 ellipse close (was 5×5) plus sigma=2 PDE
-        # pixel blur (was 1) does most of the diamond-front correction
-        # at PDE resolution.
-        kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-        active_mask = (transient > 0.05).astype(np.uint8)
-        closed_mask = cv2.morphologyEx(active_mask, cv2.MORPH_CLOSE, kernel_close)
-        transient = transient * (closed_mask.astype(np.float32) * 0.85 + 0.15)
-        # PDE-resolution pre-blur with sigma=2.5 PDE pixels — this is
-        # the main isotropisation pass. Doing it at PDE-res means the
-        # focal pacemaker spot (radius 6 PDE-px) survives as a
-        # localised peak; doing it at internal-res with the same FWHM
-        # would dilute the spot 4x harder (sigma×s). 2.5-PDE-px sigma
-        # rounds the diamond front while still preserving sub-grid
-        # locality of the pacemaker on the first AP cycle.
-        transient = cv2.GaussianBlur(transient, (9, 9), 2.5)
-
-        # Upsample with INTER_CUBIC (smoother than the bare automaton)
-        gcamp_field = cv2.resize(
-            transient, (w, h), interpolation=cv2.INTER_CUBIC,
+    def _crop_world_array(self, arr: np.ndarray, x0: float, y0: float,
+                          fov_world: float, out_w: int, out_h: int,
+                          interp: int = cv2.INTER_LINEAR) -> np.ndarray:
+        ah, aw = arr.shape[:2]
+        sx = aw / float(self.width)
+        sy = ah / float(self.height)
+        fx0 = x0 * sx
+        fy0 = y0 * sy
+        fw = fov_world * sx
+        fh = fov_world * sy
+        ix0, iy0 = int(round(fx0)), int(round(fy0))
+        iw, ih = max(1, int(round(fw))), max(1, int(round(fh)))
+        if (abs(fx0 - ix0) < 0.05 and abs(fy0 - iy0) < 0.05
+                and abs(fw - iw) < 0.05 and abs(fh - ih) < 0.05
+                and ix0 >= 0 and iy0 >= 0 and ix0 + iw <= aw and iy0 + ih <= ah):
+            sub = arr[iy0:iy0 + ih, ix0:ix0 + iw]
+            if sub.shape[0] == out_h and sub.shape[1] == out_w:
+                return sub
+            use_interp = cv2.INTER_AREA if (interp != cv2.INTER_NEAREST and iw > out_w) else interp
+            return cv2.resize(sub, (out_w, out_h), interpolation=use_interp)
+        M = np.array([
+            [out_w / fw, 0.0, -fx0 * (out_w / fw)],
+            [0.0, out_h / fh, -fy0 * (out_h / fh)],
+        ], dtype=np.float32)
+        return cv2.warpAffine(
+            arr, M, (out_w, out_h), flags=interp, borderMode=cv2.BORDER_REPLICATE
         )
-        # v6: dropped sigma from 8*s → 3*s. The 8*s (=32 internal-px =
-        # 8 PDE-px FWHM ~19 PDE-px) was so wide it swallowed the
-        # 24-world-px-radius pacemaker focal spot into the surrounding
-        # tissue baseline, defeating the "wave nucleates at this site"
-        # visual contract. The PDE-resolution pre-blur (sigma 1 PDE-px)
-        # plus the morphological close already break the diamond-front
-        # geometry. The internal-res blur only needs to suppress the
-        # 4-internal-px upsample lattice from INTER_CUBIC, not erase a
-        # 16-internal-px lattice (that was a v4/v5 leftover artifact).
-        sigma = max(3.0, 3.0 * s)
-        ksize = int(2 * round(3 * sigma) + 1)
-        gcamp_field = cv2.GaussianBlur(gcamp_field, (ksize, ksize), sigma)
-        np.clip(gcamp_field, 0, 1.2, out=gcamp_field)
 
-        # ── Per-cell intensity (cellular-resolution sample of PDE) ──
-        # Smooth this map slightly too so adjacent cells with different
-        # PDE-pixel samples blend at the cell-cell boundary instead of
-        # tiling sharply.
-        per_cell_raw = self._cell_intensities[self._cell_labels]
-        per_cell = cv2.GaussianBlur(per_cell_raw, (5, 5), 1.5)
+    def _get_vp_static(self, x0: float, y0: float, fov_world: float,
+                       out_w: int, out_h: int) -> dict:
+        key = (round(x0, 2), round(y0, 2), round(fov_world, 2), out_w, out_h)
+        entry = self._vp_crop_cache.get(key)
+        if entry is not None:
+            return entry
+        if len(self._vp_crop_cache) >= 6:
+            self._vp_crop_cache.clear()
+        entry = {
+            "bf": self._crop_world_array(self._bf_base_atlas, x0, y0, fov_world, out_w, out_h, cv2.INTER_LINEAR),
+            "bf_mod": self._crop_world_array(self._bf_strain_mod_atlas, x0, y0, fov_world, out_w, out_h, cv2.INTER_LINEAR),
+            "gcamp_cyto": self._crop_world_array(self._gcamp_cyto_atlas, x0, y0, fov_world, out_w, out_h, cv2.INTER_LINEAR),
+            "mem": self._crop_world_array(self._mem_base_atlas, x0, y0, fov_world, out_w, out_h, cv2.INTER_LINEAR),
+            "labels": self._crop_world_array(self._labels_atlas, x0, y0, fov_world, out_w, out_h, cv2.INTER_NEAREST),
+            "pull_x": self._crop_world_array(self._pull_x_atlas, x0, y0, fov_world, out_w, out_h, cv2.INTER_LINEAR),
+            "pull_y": self._crop_world_array(self._pull_y_atlas, x0, y0, fov_world, out_w, out_h, cv2.INTER_LINEAR),
+        }
+        self._vp_crop_cache[key] = entry
+        return entry
 
-        # Per-pixel dye loading (multiplicative gain — quiescent cells stay
-        # dark, not flashed at their loading baseline).
-        dye = (self._dye_loading * self._drug_amplitude_mult)[self._cell_labels]
+    def _get_base_grid(self, out_h: int, out_w: int) -> tuple[np.ndarray, np.ndarray]:
+        key = (out_h, out_w)
+        grid = self._vp_grid_cache.get(key)
+        if grid is None:
+            gy, gx = np.mgrid[:out_h, :out_w].astype(np.float32)
+            grid = (gx, gy)
+            self._vp_grid_cache[key] = grid
+        return grid
 
-        # Wave amplitude: smooth field carries the wavefront (85%) plus a
-        # small cellular sharpening (15%) for per-cell discreteness without
-        # tiling the wavefront.
-        wave = 0.85 * gcamp_field + 0.15 * per_cell
+    def _apply_contraction_warp(self, img_f: np.ndarray, strain_vp: np.ndarray,
+                                pull_x: np.ndarray, pull_y: np.ndarray,
+                                scale: float) -> np.ndarray:
+        """Apply smooth mechanical contraction displacement along myofibril axes."""
+        if float(strain_vp.max()) < 0.015:
+            return img_f
+        out_h, out_w = img_f.shape[:2]
+        gx, gy = self._get_base_grid(out_h, out_w)
+        amp_px = 2.4 * scale
+        map_x = gx + (strain_vp * pull_x * amp_px)
+        map_y = gy + (strain_vp * pull_y * amp_px)
+        return cv2.remap(
+            img_f, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+        )
 
-        # ── Cytoplasmic microdomain texture (active-only) ──
-        # Real GCaMP shows ~5-12% bright speckle modulation during firing
-        # from local SR Ca²⁺ release events. Static texture pre-baked,
-        # gated by current activity so it only appears when wave is on.
-        if not hasattr(self, '_gcamp_microdomain'):
-            md_rng = np.random.default_rng(self._seed + 6161)
-            md = md_rng.normal(0, 1.0,
-                               (max(16, h // 4), max(16, w // 4))).astype(np.float32)
-            md = cv2.resize(md, (w, h), interpolation=cv2.INTER_CUBIC)
-            md = cv2.GaussianBlur(md, (5, 5), 1.0)
-            mstd = float(np.std(md)) + 1e-6
-            self._gcamp_microdomain = md / mstd
-        # Gate microdomain noise by local wave amplitude — speckle only
-        # visible where calcium is firing (wave ≥ ~0.2).
-        microdomain_gain = np.clip((wave - 0.15) * 1.5, 0, 1)
-        wave = wave + self._gcamp_microdomain * 0.10 * microdomain_gain
+    # ------------------------------------------------------------------
+    # Direct-to-viewport 2D sensor renderers (3x faster than 3-channel)
+    # ------------------------------------------------------------------
 
-        # Apply dye loading as multiplicative gain — but compress the
-        # variation so very low-loading cells aren't invisible. Map
-        # _dye_loading [0.6, 1.0] to effective gain [0.75, 1.05].
-        eff_gain = 0.75 + 0.30 * (dye - 0.6) / 0.4
-        signal = wave * np.clip(eff_gain, 0.5, 1.3)
+    def _render_bf_viewport(self, vp: dict, x0: float, y0: float,
+                            fov_world: float, scale: float,
+                            out_w: int, out_h: int) -> np.ndarray:
+        """Mode 0: Phase-contrast cardiomyocyte monolayer with mechanical contraction."""
+        strain_vp = self._crop_world_array(
+            self._strain_pde, x0, y0, fov_world, out_w, out_h, cv2.INTER_CUBIC
+        )
+        np.clip(strain_vp, 0.0, 1.0, out=strain_vp)
 
-        # Resting baseline: real GCaMP shows ~F0 = 15-20% of peak even at
-        # rest (basal Ca²⁺). Add a small per-cell baseline so quiescent
-        # cells aren't pitch black — they show their dye-loading baseline.
-        # F0 modulated by per-cell dye loading.
-        f0 = 0.10 * dye
-        signal = signal + f0
-        np.clip(signal, 0, 1.5, out=signal)
+        body = self._apply_contraction_warp(
+            vp["bf"], strain_vp, vp["pull_x"], vp["pull_y"], scale
+        )
+        if float(strain_vp.max()) > 0.015:
+            body = body + strain_vp * vp["bf_mod"]
 
-        # Map to pixel intensity: baseline + signal * scale
-        base = 12.0
-        img_f = base + signal * 200.0
+        return np.clip(body, 0.0, 255.0).astype(np.uint8)
 
-        # ── Nuclear exclusion (GCaMP is cytoplasmic) ──
-        # Real iPSC-CM GCaMP nuclei show ~60-70% of cytoplasmic intensity
-        # (small NLS-free leak through nuclear pores). Apply 30% reduction
-        # plus chromatin texture so nuclei aren't smooth flat ovals.
-        nuc_loss_frac = 0.30 + 0.10 * self._chromatin_texture  # 20-40% loss
-        img_f -= self._nuc_mask * signal * nuc_loss_frac * 200.0
-        # Nucleoli are dense protein bodies ⇒ ~70% GCaMP exclusion (small
-        # dark spots inside the nucleus).
-        img_f -= self._nucleolus_mask * (signal * 70.0 + 8.0)
+    def _render_gcamp_viewport(self, vp: dict, x0: float, y0: float,
+                               fov_world: float, scale: float,
+                               out_w: int, out_h: int) -> np.ndarray:
+        """Mode 1: GCaMP6f cytoplasmic calcium transient fluorescence."""
+        # Slight PDE pre-blur softens wavefront edge for realistic widefield glow
+        ca_soft = cv2.GaussianBlur(self._ca_pde, (0, 0), 1.1)
+        ca_vp = self._crop_world_array(
+            ca_soft, x0, y0, fov_world, out_w, out_h, cv2.INTER_CUBIC
+        )
+        np.clip(ca_vp, 0.0, 1.0, out=ca_vp)
 
-        # Subtle boundary dimming (cell-cell gaps attenuate signal)
-        img_f[self._boundary_mask] -= 4.0
+        # Blend smooth propagating wavefront with per-cell coherent Ca2+ level
+        cell_ca_raw = self._ca_pde[self._cell_m_y, self._cell_m_x]
+        cell_ca_vp = cell_ca_raw[vp["labels"]]
+        wave = (0.76 * ca_vp + 0.24 * cell_ca_vp).astype(np.float32)
 
-        np.clip(img_f, 0, 255, out=img_f)
-        gcamp_img = img_f.astype(np.uint8)
-        img = np.stack([gcamp_img, gcamp_img, gcamp_img], axis=2)
-        return img
+        # Resting diastolic baseline F0 (~14% of peak) + systolic transient
+        amp = float(self._drug_amplitude_mult)
+        sig = vp["gcamp_cyto"] * (0.14 + 1.06 * wave * amp)
 
-    def _render_mem_full(self) -> np.ndarray:
-        """Membrane channel: punctate intercalated discs (Cx43 / N-cadherin).
+        # Match contraction warp so multi-channel overlays stay registered
+        strain_vp = self._crop_world_array(
+            self._strain_pde, x0, y0, fov_world, out_w, out_h, cv2.INTER_LINEAR
+        )
+        np.clip(strain_vp, 0.0, 1.0, out=strain_vp)
+        sig = self._apply_contraction_warp(
+            sig, strain_vp, vp["pull_x"], vp["pull_y"], scale
+        )
 
-        Real Cx43/N-cadherin staining is concentrated at end-to-end cell
-        junctions (intercalated discs) as puncta, not continuous lines —
-        plus weak diffuse cytoplasmic staining. Compute by:
-          1. faint diffuse cytoplasm baseline
-          2. boundary skeleton dilated for visible width
-          3. random per-pixel punctation along boundaries (Cx43 plaques)
-          4. extra brightness at boundary "endcap" regions where many
-             cells meet (where intercalated discs are concentrated)
-        """
-        h, w = self._ih, self._iw
+        # Soft widefield epifluorescence bloom / out-of-focus scatter
+        bloom_med = _blur(sig, 6.0 * scale)
+        bloom_wide = _blur(sig, 16.0 * scale)
+        sig = sig + 0.24 * bloom_med + 0.10 * bloom_wide
 
-        if not hasattr(self, '_mem_static'):
-            mem_rng = np.random.default_rng(self._seed + 444)
-            s = self.internal_scale
+        # Filmic Reinhard highlight rolloff preserves nuclear shadows & myofibril
+        # detail even inside the brightest systolic cells (never flat neon polygons!)
+        sig_tone = sig / (1.0 + 0.34 * sig)
+        img_f = 3.0 + sig_tone * 228.0
+        return np.clip(img_f, 0.0, 255.0).astype(np.uint8)
 
-            # Diffuse cytoplasm
-            base = np.full((h, w), 14, dtype=np.float32)
+    def _render_mem_viewport(self, vp: dict, x0: float, y0: float,
+                             fov_world: float, scale: float,
+                             out_w: int, out_h: int) -> np.ndarray:
+        """Mode 2: Cx43 / N-cadherin intercalated disc junction fluorescence."""
+        strain_vp = self._crop_world_array(
+            self._strain_pde, x0, y0, fov_world, out_w, out_h, cv2.INTER_LINEAR
+        )
+        np.clip(strain_vp, 0.0, 1.0, out=strain_vp)
+        mem = self._apply_contraction_warp(
+            vp["mem"], strain_vp, vp["pull_x"], vp["pull_y"], scale
+        )
+        return np.clip(mem, 0.0, 255.0).astype(np.uint8)
 
-            # Dilate boundary 1-2 px so it has visible width at native scale
-            boundary_u8 = self._boundary_mask.astype(np.uint8) * 255
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-            dilated = cv2.dilate(boundary_u8, kernel, iterations=1)
-            boundary_thick = dilated > 0
-
-            # Punctate Cx43 plaques along boundary — random clustering
-            puncta_field = mem_rng.uniform(0, 1, (h, w)).astype(np.float32)
-            # Smooth slightly so puncta have ~3-5px size
-            puncta_field = cv2.GaussianBlur(puncta_field, (5, 5), 1.0)
-            # Threshold to plaques
-            plaques = (puncta_field > 0.55).astype(np.float32)
-            # Smooth plaques to give them soft edges
-            plaques = cv2.GaussianBlur(plaques, (3, 3), 0.7)
-
-            # Find triple-junctions: places where many neighbouring cells
-            # meet — Cx43 is concentrated there in real intercalated discs.
-            cross = cv2.boxFilter(boundary_u8.astype(np.float32) / 255.0,
-                                  -1, (5, 5))
-            triple_junctions = (cross > 0.35).astype(np.float32)
-            triple_junctions = cv2.GaussianBlur(triple_junctions, (5, 5), 1.0)
-
-            # Cytoplasmic Cx43-vesicle field — Cx43 has a half-life of ~1-3h
-            # so in real IF a substantial pool is en-route to the membrane in
-            # cytoplasmic vesicles. Sparse bright dots scattered through the
-            # cytoplasm (NOT at boundary, NOT in nucleus).
-            cytoplasm_only = (~boundary_thick) & (self._nuc_mask < 0.3)
-            n_vesicles = max(50, int(self.n_cells * 8))
-            vesicle_field = np.zeros((h, w), dtype=np.float32)
-            # Sample vesicle positions inside cells
-            ys = mem_rng.integers(0, h, n_vesicles)
-            xs = mem_rng.integers(0, w, n_vesicles)
-            for yy, xx in zip(ys, xs):
-                if cytoplasm_only[yy, xx]:
-                    rad = mem_rng.integers(max(1, s // 2), max(2, s))
-                    cv2.circle(vesicle_field, (int(xx), int(yy)),
-                               int(rad), 1.0, -1)
-            vesicle_field = cv2.GaussianBlur(vesicle_field, (3, 3), 0.7)
-
-            # Diffuse cytoplasmic Cx43 (low-level haze, modulated per-cell —
-            # some cells express more)
-            cyto_haze_rng = np.random.default_rng(self._seed + 909)
-            per_cell_expr = 0.5 + 0.7 * cyto_haze_rng.random(self.n_cells)
-            per_cell_expr_map = per_cell_expr[self._cell_labels].astype(np.float32)
-
-            # Diffuse base + plaque-boundary modulation + triple-junction boost
-            mem = base.copy()
-            # Cytoplasmic haze (per-cell varying low-level signal, ~0-12 grey)
-            mem += per_cell_expr_map * cytoplasm_only.astype(np.float32) * 8.0
-            # Cytoplasmic vesicles (bright dots ~30-50 grey)
-            mem += vesicle_field * 38.0 * per_cell_expr_map
-            # Boundary region: intermediate signal (~80) modulated by plaques
-            mem[boundary_thick] = 65.0
-            mem += plaques * boundary_thick * 100.0
-            mem += triple_junctions * 50.0
-            # Add subtle granular noise everywhere
-            mem += mem_rng.normal(0, 2.0, (h, w)).astype(np.float32)
-
-            np.clip(mem, 0, 255, out=mem)
-            self._mem_static = mem.astype(np.uint8)
-
-        membrane = self._mem_static
-        img = np.stack([membrane, membrane, membrane], axis=2)
-        return img
-
-    # ── Template-method hooks ──
+    # ------------------------------------------------------------------
+    # Template-method hooks
+    # ------------------------------------------------------------------
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
-        """Return full-resolution BGR image for the active channel."""
-        if mode == 0:
-            return self._render_bf_full()
-        elif mode == 1:
-            return self._render_nuc_full()
-        elif mode == 2:
-            return self._render_mem_full()
-        elif mode in self._extra_channels:
+        """Render the active channel directly into 2D viewport sensor pixels."""
+        if mode in self._extra_channels:
+            self._last_was_direct_vp = False
             return self._extra_channels[mode]["image"]
-        else:
-            return self._render_bf_full()
 
-    def _handle_mask(self, mask) -> None:
-        """Handle SLM mask -- map to PDE grid."""
-        if np.any(mask):
-            pde_mask = cv2.resize(
-                mask.astype(np.uint8), (self.SIM_SIZE, self.SIM_SIZE),
+        x0, y0, scale, out_h, out_w = self._viewport_params()
+        fov_world = out_w / scale
+        vp = self._get_vp_static(x0, y0, fov_world, out_w, out_h)
+        self._last_was_direct_vp = True
+
+        if mode == 0:
+            return self._render_bf_viewport(vp, x0, y0, fov_world, scale, out_w, out_h)
+        elif mode == 1:
+            return self._render_gcamp_viewport(vp, x0, y0, fov_world, scale, out_w, out_h)
+        elif mode == 2:
+            return self._render_mem_viewport(vp, x0, y0, fov_world, scale, out_w, out_h)
+        return self._render_bf_viewport(vp, x0, y0, fov_world, scale, out_w, out_h)
+
+    def _crop_fov(self, full: np.ndarray) -> np.ndarray:
+        if self._last_was_direct_vp:
+            return full
+        return super()._crop_fov(full)
+
+    def _handle_mask(self, mask: np.ndarray) -> None:
+        """Handle SLM optogenetic pacing mask — map viewport mask to world & PDE grids."""
+        if mask is not None and np.any(mask):
+            world_mask = self._map_slm_to_world(mask)
+            self._stim_mask = cv2.resize(
+                world_mask.astype(np.uint8), (self.SIM_SIZE, self.SIM_SIZE),
                 interpolation=cv2.INTER_NEAREST,
             ).astype(bool)
-            self._stim_mask = pde_mask
+            self._stim_mask_pde = cv2.resize(
+                world_mask.astype(np.uint8), (self._PDE_N, self._PDE_N),
+                interpolation=cv2.INTER_NEAREST,
+            ).astype(bool)
         else:
             self._stim_mask = None
+            self._stim_mask_pde = None
 
     def reset(self, seed: int = None):
         super().reset(seed)
-        self._ca_state[:] = 0
-        self._gcamp[:] = 0.0
-        self._t_since_ex[:] = 1e6
-        self._pacemaker_accum = self._pacemaker_period_steps - 1
-        self._ectopic_accum = round(self._ectopic_period_steps * 0.3)
+        self._u[:] = 0.0
+        self._v[:] = 0.0
+        self._ca_pde[:] = 0.0
+        self._strain_pde[:] = 0.0
+        self._pm_phase = 0.96
+        self._ec_phase = 0.32
         self._snap_count = 0
         self._time = 0.0
         self._stim_mask = None
+        self._stim_mask_pde = None
         self._drug_active = False
+        self._drug_name = None
         self._drug_effect = 0.0
+        self._drug_washing_out = False
         self._drug_amplitude_mult = 1.0
-        self._pacemaker_period_steps = self._base_pm_period_steps
-        self._ectopic_period_steps = self._base_ec_period_steps
-        # v6: don't re-burn-in to mid-cycle. Reset state lands at
-        # quiescent-just-before-fire, so first user step() shows the
-        # wave nucleating from the pacemaker site (focal-source
-        # contract). See __init__ for rationale.
-        self._update_intensities()
+        self._perfusion_fixed = False
+        self._last_perfusion_label = None
+        self.Du = self._base_Du
+        self._pacemaker_period = self._base_pacemaker_period
+        self._ectopic_period = self._base_ectopic_period
+        self._sync_exposed_fields()
 
-    # ── Drug response ──
+    # ------------------------------------------------------------------
+    # Drug response
+    # ------------------------------------------------------------------
 
     def apply_drug(self, drug_name: str, onset_rate: float = 0.05):
-        """Apply a cardiac drug with gradual onset.
-
-        Drugs modify pacemaker frequency and/or conduction velocity:
-          - isoproterenol: +50% freq (beta agonist, positive chronotropy)
-          - verapamil: -30% freq, -40% conduction (Ca channel blocker)
-          - lidocaine: -60% conduction (Na channel blocker)
-          - caffeine: +30% freq, -15% conduction (mild stimulant)
-        """
+        """Apply a cardiac drug with gradual onset."""
         if drug_name not in self._drug_profiles:
-            raise ValueError(f"Unknown drug: {drug_name}. "
-                             f"Available: {list(self._drug_profiles.keys())}")
+            raise ValueError(
+                f"Unknown drug: {drug_name}. "
+                f"Available: {list(self._drug_profiles.keys())}"
+            )
         self._drug_active = True
         self._drug_name = drug_name
         self._drug_effect = 0.0
-        self._drug_onset_rate = onset_rate
+        self._drug_onset_rate = float(onset_rate)
         self._drug_washing_out = False
 
     def remove_drug(self, washout_rate: float = 0.03):
@@ -1157,15 +1334,14 @@ class CardioSim(SimBase):
         if not self._drug_active:
             return
         self._drug_washing_out = True
-        self._drug_washout_rate = washout_rate
+        self._drug_washout_rate = float(washout_rate)
 
-    def _update_drug_effect(self):
-        """Update drug effect level and apply to automaton parameters."""
+    def _update_drug_effect(self, dt: float = 1.0):
         if not self._drug_active:
             return
 
         if self._drug_washing_out:
-            self._drug_effect = max(0.0, self._drug_effect - self._drug_washout_rate)
+            self._drug_effect = max(0.0, self._drug_effect - self._drug_washout_rate * dt)
             if self._drug_effect <= 0.001:
                 self._drug_active = False
                 self._drug_name = None
@@ -1174,43 +1350,28 @@ class CardioSim(SimBase):
                 self.Du = self._base_Du
                 self._pacemaker_period = self._base_pacemaker_period
                 self._ectopic_period = self._base_ectopic_period
-                self._pacemaker_period_steps = self._base_pm_period_steps
-                self._ectopic_period_steps = self._base_ec_period_steps
                 self._drug_amplitude_mult = 1.0
                 return
         else:
-            self._drug_effect = min(1.0, self._drug_effect + self._drug_onset_rate)
+            self._drug_effect = min(1.0, self._drug_effect + self._drug_onset_rate * dt)
 
         profile = self._drug_profiles[self._drug_name]
         e = self._drug_effect
 
-        # Interpolate pacemaker frequency
         freq_mult = 1.0 + e * (profile["freq_mult"] - 1.0)
         self._pacemaker_period = self._base_pacemaker_period / max(0.1, freq_mult)
         self._ectopic_period = self._base_ectopic_period / max(0.1, freq_mult)
 
-        # Update automaton period steps (what _evolve actually uses)
-        self._pacemaker_period_steps = max(
-            self._APD + self._RRP + 1,
-            round(self._base_pm_period_steps / max(0.1, freq_mult)),
-        )
-        self._ectopic_period_steps = max(
-            self._APD + self._RRP + 1,
-            round(self._base_ec_period_steps / max(0.1, freq_mult)),
-        )
-
-        # Interpolate conduction velocity (nominal — automaton uses
-        # nearest-neighbor propagation so Du only affects GT reporting)
         Du_mult = 1.0 + e * (profile["Du_mult"] - 1.0)
         self.Du = self._base_Du * Du_mult
 
-        # Amplitude multiplier for rendering
         self._drug_amplitude_mult = 1.0 + e * (profile["amplitude_mult"] - 1.0)
 
-    # ── Ground truth / analysis ──
+    # ------------------------------------------------------------------
+    # Ground truth / analysis
+    # ------------------------------------------------------------------
 
     def get_mean_calcium(self, group: str = "all") -> float:
-        """Mean calcium level for a group of cells."""
         if group == "normal":
             idx = ~self._is_arrhythmic
         elif group == "arrhythmic":
@@ -1220,43 +1381,31 @@ class CardioSim(SimBase):
         return round(float(self._cell_intensities[idx].mean()), 4)
 
     def get_active_fraction(self, threshold: float = 0.3) -> float:
-        """Fraction of cells currently above calcium threshold (systole)."""
         return round(float((self._cell_intensities > threshold).mean()), 4)
 
     def get_pacemaker_freq(self) -> float:
-        """Current pacemaker firing frequency (Hz)."""
         return round(1.0 / max(0.01, self._pacemaker_period), 3)
 
     def get_ectopic_freq(self) -> float:
-        """Current ectopic focus frequency (Hz)."""
         return round(1.0 / max(0.01, self._ectopic_period), 3)
 
     def get_order_parameter(self) -> float:
-        """Spatial synchrony measure: fraction of tissue in the same state.
-
-        Analogous to the Kuramoto order parameter. Computed from the
-        calcium field: 1.0 = all cells in same phase, 0.0 = desynchronised.
-        """
-        # Use complex-valued order parameter on calcium intensities
-        # Map intensity [0,1] → phase [0, 2π]
-        phases = self._cell_intensities * 2 * np.pi
+        phases = self._cell_intensities * 2.0 * math.pi
         z = np.exp(1j * phases)
         return round(float(abs(z.mean())), 4)
 
     def get_group_order(self, group: str = "all") -> float:
-        """Order parameter for a subset of cells."""
         if group == "normal":
             idx = ~self._is_arrhythmic
         elif group == "arrhythmic":
             idx = self._is_arrhythmic
         else:
             idx = np.ones(self.n_cells, dtype=bool)
-        phases = self._cell_intensities[idx] * 2 * np.pi
+        phases = self._cell_intensities[idx] * 2.0 * math.pi
         z = np.exp(1j * phases)
         return round(float(abs(z.mean())), 4)
 
     def get_mean_frequency(self, group: str = "all") -> float:
-        """Pacemaker frequency for a group (Hz)."""
         if group == "arrhythmic":
             return self.get_ectopic_freq()
         return self.get_pacemaker_freq()

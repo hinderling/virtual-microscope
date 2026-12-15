@@ -1,18 +1,20 @@
 """flow_cytometry backend for virtual-microscope."""
 
 BACKEND_INFO = {
-    "description": "Simulates a flow cytometer producing scatter and fluorescence dot-plot images. Generates multi-population event data with FITC and PE channels.",
+    "description": "Simulates an imaging flow cytometer with hydrodynamically focused human blood leukocytes flowing through a microfluidic sheath-flow channel in brightfield and FITC/PE epifluorescence, while collecting FSC/SSC/FL1/FL2 event data.",
     "channels": ["scatter", "FITC", "PE"],
     "continuous": False,
     "extra_devices": [],
-    "specimen": "Cell suspension (multi-population)",
-    "modality": "Flow cytometry scatter + fluorescence",
+    "specimen": "Suspended blood leukocytes in microfluidic sheath flow (lymphocytes, monocytes, granulocytes, doublets, debris)",
+    "modality": "Imaging flow cytometry (brightfield + FITC/PE epifluorescence)",
     "experiment_guide": (
-        "Simulates a flow cytometer acquiring scatter and fluorescence events "
-        "from a mixed cell population. Each snap adds a batch of events to the "
-        "dot-plot image. Observe distinct populations in FSC/SSC scatter and "
-        "FITC/PE fluorescence channels. Useful for training gating and clustering "
-        "algorithms."
+        "Simulates an imaging flow cytometer acquiring multi-population blood "
+        "leukocytes flowing through a glass/PDMS microfluidic channel. Each snap "
+        "images a hydrodynamically focused batch of cells in brightfield (size=FSC, "
+        "granularity=SSC, population-specific nuclear morphology) or epifluorescence "
+        "(CD3-FITC surface staining on T lymphocytes, CD14-PE on monocytes) while "
+        "accumulating FSC-A/FSC-H/SSC/FL1/FL2 event measurements with realistic "
+        "spillover and doublets for gating and clustering."
     ),
     "device_effects": {},
     "key_parameters": {

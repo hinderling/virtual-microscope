@@ -55,7 +55,7 @@ BACKEND_INFO = {
         "base_growth_rate_px": "Mean tip extension per step in world px (default 1.4)",
         "oscillation_period_steps": "Cycle period (default 25)",
         "oscillation_amplitude": "+/- fraction of base rate (default 0.55)",
-        "tube_width_px": "Tube diameter in world px (default 3)",
+        "tube_width_px": "Tube diameter in world px (default 7.5)",
         "ca_decay_length_px": "Tip-gradient e-folding distance (default 12)",
         "ca_phase_lead": "Tip-Ca leads growth by this radians (default pi/2)",
         "seed": "RNG seed",

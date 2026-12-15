@@ -1,82 +1,260 @@
-"""FISH probe imaging — backend-specific tissue simulation."""
+"""FISH probe imaging — backend-specific tissue simulation.
 
-import numpy as np
+Simulates clinical interphase Fluorescence In Situ Hybridisation (FISH), e.g.,
+HER2 SpectrumOrange/Cy3 probes counterstained with DAPI on fixed epithelial
+tissue sections.
+
+Key optical & biological features:
+- Exact pixel-locked alignment with VoronoiSim's organic DAPI nuclei
+  (`_nuc_center`, `_nuc_aspect`, `_nuc_orient`, `_cell_nuc_harmonics`,
+  `_cell_nucleoli`).
+- Realistic interphase gene copy number distributions:
+  - Normal diploid cells: 2 crisp, well-separated diffraction-limited puncta.
+  - Amplified cells: 1-2 normal alleles + 1-2 tight HSR/double-minute
+    micro-clusters of partially overlapping pinpoint signals.
+  - Deleted / LOH cells: 0 or 1 punctum.
+- Per-spot 3D nuclear Z depth: realistic focal-plane variation across probes
+  inside the ~4-6 um interphase nucleus, with energy-conserving 3D axial PSF
+  defocus when scanning Z.
+- Subtle non-specific Cy3 chromatin/tissue autofluorescence (~20x dimmer than
+  probe puncta, no artificial nuclear rim rings) + realistic sCMOS sensor noise
+  (Poisson shot noise, read noise, mild FPN, sparse warm pixels).
+- Linear `(exposure / 50.0) * intensity` response (`intensity=0` dark).
+"""
+
+from __future__ import annotations
+
 import cv2
+import numpy as np
+
 from virtual_microscope.sims.voronoi.tissue_dynamics import DynamicVoronoiSim
+from virtual_microscope.sims.voronoi.voronoi import _fast_blur, _get_texture_tiles
 
 
 class FishSim(DynamicVoronoiSim):
-    """DynamicVoronoiSim with FISH probes for gene copy number analysis."""
+    """DynamicVoronoiSim with photorealistic 3D-Z-aware interphase FISH probes."""
+
+    def __init__(
+        self,
+        migration_speed: float = 0.0,
+        random_motility: float = 0.0,
+        division_rate: float = 0.0,
+        apoptosis_rate: float = 0.0,
+        **kwargs,
+    ):
+        super().__init__(
+            migration_speed=migration_speed,
+            random_motility=random_motility,
+            division_rate=division_rate,
+            apoptosis_rate=apoptosis_rate,
+            **kwargs,
+        )
+        self._last_exposure_scale: float = 1.0
+        self._fish_bg_full: np.ndarray | None = None
+        self._fish_fwhm_world_px: float = 1.25
+
+    def _is_static_tissue(self) -> bool:
+        """True when specimen is a static fixed FISH tissue section."""
+        return (
+            self.migration_speed == 0.0
+            and self.random_motility == 0.0
+            and self.division_rate == 0.0
+            and self.apoptosis_rate == 0.0
+            and self.wound_region is None
+        )
+
+    def step(self, dt: float = 1.0):
+        """Advance simulation clock on fixed FISH tissue without migrating cells.
+
+        Fixed FISH sections are static specimens; skipping unnecessary Voronoi
+        re-tessellation keeps DAPI nuclei and FISH probes locked together and
+        keeps RealtimeEngine snaps fast.
+        """
+        if self._is_static_tissue():
+            self._time += dt
+            self.frame_count += 1
+            if self.z_drift_rate != 0 or self.z_drift_noise > 0:
+                self._accumulate_z_drift(dt)
+            return
+        super().step(dt=dt)
+
+    def step_autonomous(self, dt: float = 1.0):
+        """Background RealtimeEngine tick — no-op migration on fixed FISH tissue."""
+        if self._is_static_tissue():
+            self._time += dt
+            self.frame_count += 1
+            if self.z_drift_rate != 0 or self.z_drift_noise > 0:
+                self._accumulate_z_drift(dt)
+            return
+        super().step_autonomous(dt=dt)
+
+    # ── Exposure & sCMOS sensor readout ──────────────────────────────────
 
     def _apply_exposure(self, viewport, exposure, intensity):
-        """Clamped exposure scaling: fluo gets the same min(0.02*exp, 2.0)
-        cap as BF instead of the base class's unclamped 0.01*exp that silently
-        capped fluo at grey 127 at default exposure=50. Confirmed lift across
-        multiple backends (RD v3, yeast v6, calcium v5)."""
-        import numpy as np
-        scale = min(intensity * 0.02 * exposure, 2.0)
-        return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
+        """Linear exposure & illumination scaling: `(exposure / 50.0) * intensity`."""
+        scale = max(0.0, float(intensity) * (float(exposure) / 50.0))
+        self._last_exposure_scale = scale
+        if scale <= 0.0:
+            return np.zeros_like(viewport)
+        return np.clip(viewport.astype(np.float32) * scale, 0.0, 255.0).astype(np.uint8)
 
-    # --- v4 (2026-04-25): viewport-scale camera grain on the fish-channel.
-    #
-    # DV-wrapper extra channels read straight from
-    # ``_extra_channels[mode_id]["image"]`` and skip the OpticalPipeline,
-    # so without this override the Cy3 background reads dead-flat
-    # (σ ≈ 1 cnt) while the BF/DAPI panels of the same backend look
-    # photographic. We mirror the pattern used by FUCCI / lipid_droplet /
-    # stress_granule: cached per-pixel FPN + per-snap sqrt-shot-noise
-    # + small DC pedestal, all at viewport scale (so the 4× downsample
-    # damping documented in the realism-audit notes doesn't apply).
-    #
-    # References: Femino 1998 (Cy3 single-mRNA FISH), Levsky & Singer 2003
-    # (FISH review — granular tissue autofluorescence baseline);
-    # Hamamatsu Orca-Flash 4.0 / Andor Zyla sCMOS dark-frame characterisation.
-
-    def _make_fish_fpn(self, shape) -> np.ndarray:
-        """Cached fixed-pattern dark-frame texture at viewport resolution."""
-        cache = getattr(self, "_fish_fpn_cache", None)
+    def _make_fish_sensor_maps(self, shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
+        """Cached sCMOS fixed-pattern dark texture + sparse warm/hot pixels."""
+        cache = getattr(self, "_fish_sensor_cache", None)
         if cache is not None and cache[0] == shape:
-            return cache[1]
+            return cache[1], cache[2]
+
+        h, w = shape
         rng = np.random.default_rng(int(self.seed) + 73019)
-        # Per-pixel FPN: sCMOS dark frame ~1-2 counts RMS on uint8 scale.
-        fpn = rng.normal(0.0, 1.6, shape).astype(np.float32)
-        # Column stripe: line-by-line readout asymmetry (Hamamatsu / Andor).
-        col = rng.normal(0.0, 0.42, (1, shape[1])).astype(np.float32)
-        composite = fpn + col
-        self._fish_fpn_cache = (shape, composite)
-        return composite
+        # Subtle per-pixel FPN + weak column readout asymmetry (sCMOS)
+        fpn = rng.normal(0.0, 0.55, (h, w)).astype(np.float32)
+        col = rng.normal(0.0, 0.22, (1, w)).astype(np.float32)
+        fpn_map = fpn + col
+
+        # Sparse sCMOS warm/hot pixels (~18 single-pixel sensor defects)
+        hot_map = np.zeros((h, w), dtype=np.float32)
+        n_hot = max(8, int((h * w) / 16384))
+        hy = rng.integers(0, h, size=n_hot)
+        hx = rng.integers(0, w, size=n_hot)
+        hot_vals = rng.uniform(10.0, 32.0, size=n_hot).astype(np.float32)
+        hot_map[hy, hx] = hot_vals
+
+        self._fish_sensor_cache = (shape, fpn_map, hot_map)
+        return fpn_map, hot_map
 
     def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
-        """Add viewport-scale camera grain on the fish-channel only.
-
-        BF (mode 0), DAPI (mode 1), membrane (mode 2) are noised by the
-        parent OpticalPipeline; the fish extra channel is not, so without
-        this override its background sits dead-flat at σ ≈ 1 cnt and the
-        spots float on uniform black (a giveaway cheap-fake).
-        """
-        # Convert BGR → grayscale first (parent default).
+        """Convert to grayscale and add realistic sCMOS sensor noise on FISH mode."""
         if viewport.ndim == 3:
             viewport = cv2.cvtColor(viewport, cv2.COLOR_BGR2GRAY)
+
         fish_id = getattr(self, "_fish_mode_id", None)
         if fish_id is not None and self.mode == fish_id:
+            scale = float(getattr(self, "_last_exposure_scale", 1.0))
+            if scale <= 0.0:
+                # Excitation off (intensity=0 or exposure=0): dark frame
+                return np.zeros_like(viewport)
+
             shape = viewport.shape
-            fpn = self._make_fish_fpn(shape)
+            fpn_map, hot_map = self._make_fish_sensor_maps(shape)
             shot_rng = np.random.default_rng(
-                int(self.seed) + int(getattr(self, "_snap_count", 0)) + 41131
+                int(self.seed) + int(getattr(self, "_snap_count", 0)) * 997 + 41131
             )
             v = viewport.astype(np.float32)
-            # sqrt-style scaling: dim cytoplasm noise ~1.4 cnt, bright spots
-            # ~3.5 cnt — keeps sub-resolution puncta crisp against a
-            # textured background. Matches Cy3 epifluorescence at typical
-            # 60-100 ms exposures on an 8-bit-displayed sCMOS frame.
-            shot_sigma = 0.8 + 0.18 * np.sqrt(np.clip(v, 0.0, 255.0))
-            shot = shot_rng.normal(0.0, 1.0, shape).astype(np.float32) * shot_sigma
-            # DC pedestal: real sCMOS frames have a 100-200 cnt bias the
-            # acquisition software subtracts; on uint8 a ~5-cnt floor lets
-            # inter-cell gaps show grain instead of clipping to 0.
-            out = v + fpn + shot + 5.0
-            return np.clip(out, 0, 255).astype(np.uint8)
+
+            # Temperature mildly modulates dark/read noise (static fixed specimen)
+            temp_c = self._get_temperature()
+            temp_mult = 1.0 + 0.012 * max(0.0, temp_c - 20.0)
+
+            # Poisson photon shot noise + sCMOS read noise
+            read_sigma = 0.95 * temp_mult
+            shot_sigma = np.sqrt(read_sigma * read_sigma + 0.065 * np.maximum(v, 0.0))
+            noise = shot_rng.standard_normal(shape, dtype=np.float32) * shot_sigma
+
+            # Hot pixels scale gently with exposure time (dark current)
+            exp_ratio = max(0.1, float(getattr(self, "_current_exposure", 50.0)) / 50.0)
+            hot = hot_map * (min(exp_ratio, 3.0) * temp_mult)
+
+            # Subtle dark-frame pedestal (~1.2 ADU) keeps background natural, never muddy
+            pedestal = 1.2 * min(1.0, scale)
+            out = v + fpn_map * temp_mult + noise + hot + pedestal
+            return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
         return viewport
+
+    # ── Exact organic nuclear geometry helpers (matching VoronoiSim) ─────
+
+    def _nuc_local_radius(self, i: int, theta: float) -> float:
+        """Organic contour modulation factor at local polar angle theta."""
+        h = self._cell_nuc_harmonics[i]
+        return float(
+            1.0
+            + h[0] * np.cos(2.0 * theta + h[1])
+            + h[2] * np.cos(3.0 * theta + h[3])
+        )
+
+    def _nuc_polar_to_world(self, i: int, rho: float, theta: float) -> tuple[float, float]:
+        """Map normalized nuclear polar coords (rho in [0, 1], theta) to world (x, y)."""
+        ncx, ncy = self._nuc_center(i)
+        r_w = max(3.0, float(self.nucleus_radii[i]))
+        asp = float(self._nuc_aspect[i])
+        ori = float(self._nuc_orient[i])
+        wobble = self._nuc_local_radius(i, theta)
+        lx = rho * (r_w * asp) * wobble * np.cos(theta)
+        ly = rho * r_w * wobble * np.sin(theta)
+        co, so = np.cos(ori), np.sin(ori)
+        return float(ncx + lx * co - ly * so), float(ncy + lx * so + ly * co)
+
+    def _is_inside_nucleus(self, i: int, wx: float, wy: float, margin: float = 0.78) -> bool:
+        """Return True iff world point (wx, wy) lies strictly inside nucleus i."""
+        ncx, ncy = self._nuc_center(i)
+        r_w = max(3.0, float(self.nucleus_radii[i]))
+        asp = float(self._nuc_aspect[i])
+        ori = float(self._nuc_orient[i])
+        dx = wx - ncx
+        dy = wy - ncy
+        co, so = np.cos(ori), np.sin(ori)
+        lx = dx * co + dy * so
+        ly = -dx * so + dy * co
+        ux = lx / (r_w * asp)
+        uy = ly / r_w
+        theta = float(np.arctan2(uy, ux))
+        wobble = self._nuc_local_radius(i, theta)
+        return float(np.hypot(ux, uy)) <= margin * wobble
+
+    def _hits_nucleolus(self, i: int, wx: float, wy: float) -> bool:
+        """Return True if world point (wx, wy) falls inside a dark nucleolus core."""
+        if i >= len(self._cell_nucleoli):
+            return False
+        ncx, ncy = self._nuc_center(i)
+        r_w = max(3.0, float(self.nucleus_radii[i]))
+        asp = float(self._nuc_aspect[i])
+        ori = float(self._nuc_orient[i])
+        co, so = np.cos(ori), np.sin(ori)
+        for ang, dist_f, rad_f in self._cell_nucleoli[i]:
+            lx = dist_f * r_w * asp * np.cos(ang)
+            ly = dist_f * r_w * np.sin(ang)
+            px = ncx + lx * co - ly * so
+            py = ncy + lx * so + ly * co
+            if np.hypot(wx - px, wy - py) < 0.85 * rad_f * r_w:
+                return True
+        return False
+
+    def _sample_spot_in_nucleus(
+        self,
+        rng: np.random.Generator,
+        i: int,
+        existing: list[tuple[float, float]],
+        min_sep: float = 0.0,
+        rho_min: float = 0.10,
+        rho_max: float = 0.72,
+    ) -> tuple[float, float]:
+        """Sample a spot strictly inside organic nucleus i, avoiding nucleoli & collisions."""
+        best_pt = None
+        best_score = -1.0
+        for _ in range(28):
+            theta = float(rng.uniform(0.0, 2.0 * np.pi))
+            # Uniform area sampling in annulus [rho_min, rho_max]
+            u = float(rng.uniform(rho_min * rho_min, rho_max * rho_max))
+            rho = float(np.sqrt(u))
+            sx, sy = self._nuc_polar_to_world(i, rho, theta)
+            if not (1.0 <= sx < self.width - 1.0 and 1.0 <= sy < self.height - 1.0):
+                continue
+            in_nuc_core = self._hits_nucleolus(i, sx, sy)
+            if existing:
+                d_min = min(float(np.hypot(sx - ex, sy - ey)) for ex, ey in existing)
+            else:
+                d_min = 1e6
+            if not in_nuc_core and d_min >= min_sep:
+                return sx, sy
+            score = d_min - (100.0 if in_nuc_core else 0.0)
+            if score > best_score:
+                best_score = score
+                best_pt = (sx, sy)
+        if best_pt is not None:
+            return best_pt
+        return self._nuc_polar_to_world(i, 0.25, float(rng.uniform(0.0, 2.0 * np.pi)))
+
+    # ── FISH probe generation ────────────────────────────────────────────
 
     def enable_fish_probes(
         self,
@@ -84,101 +262,219 @@ class FishSim(DynamicVoronoiSim):
         locus_copies: int = 2,
         amplified_fraction: float = 0.15,
         deleted_fraction: float = 0.10,
-        amplified_copies_range: tuple = (3, 6),
-        probe_intensity: float = 215.0,
-        probe_intensity_std: float = 20.0,
-        fwhm_world_px: float = 1.8,
+        amplified_copies_range: tuple = (5, 10),
+        probe_intensity: float = 235.0,
+        probe_intensity_std: float = 16.0,
+        fwhm_world_px: float = 1.25,
+        cluster_amplified: bool = True,
     ):
-        """Add FISH probes for gene copy number analysis (Cy3-labeled, 'fish-channel').
+        """Add clinical HER2/SpectrumOrange FISH probes ('fish-channel').
 
-        Simulates FISH (Fluorescence In Situ Hybridization) with a gene-of-interest
-        locus probe.  Bright, sub-resolution Gaussian spots appear inside each
-        nucleus — one spot per gene copy:
+        Simulates interphase FISH with sub-resolution diffraction-limited
+        Cy3/SpectrumOrange probe puncta aligned pixel-for-pixel inside the
+        organic DAPI nuclei:
 
-          Normal diploid cells:  2 spots (locus_copies=2)
-          Amplified cells:       3–6 spots (oncogene amplification)
-          Deleted / LOH cells:   0–1 spots
+          Normal diploid cells:  2 crisp well-separated dots (`locus_copies=2`)
+          Amplified cells:       1-2 normal dots + 1-2 tight HSR micro-clusters
+                                 of partially overlapping pinpoint copies
+          Deleted / LOH cells:   0 or 1 dot
 
         Args:
             core: Optional UniMMCore — registers 'fish-channel' config.
             locus_copies: Normal diploid copy number (typically 2).
-            amplified_fraction: Fraction of cells with copy number amplification.
+            amplified_fraction: Fraction of cells with gene amplification.
             deleted_fraction: Fraction of cells with deletion (0–1 copies).
             amplified_copies_range: (min, max) copy numbers for amplified cells.
-            probe_intensity: Mean spot brightness (0–255).
-            probe_intensity_std: Cell-to-cell brightness heterogeneity.
-            fwhm_world_px: Full-width at half-maximum per spot in world px.
+            probe_intensity: Mean peak spot brightness (0–255).
+            probe_intensity_std: Spot-to-spot brightness heterogeneity.
+            fwhm_world_px: Full-width at half-maximum per in-focus spot in world px.
+            cluster_amplified: Cluster extra amplified copies into HSR micro-foci.
 
         Returns:
             mode_id for the fish channel.
         """
+        self._ensure_cell_looks()
         rng = self.rng
         s = self.internal_scale
 
-        # Convert FWHM to Gaussian σ in internal pixels
+        self._fish_fwhm_world_px = float(fwhm_world_px)
         sigma_internal = (fwhm_world_px * s) / 2.355
+        self._fish_sigma_internal = sigma_internal
 
-        self._fish_spots = []        # List[List[dict]]: per cell, per spot
-        self._fish_copy_numbers = [] # GT copy number per cell
-        self._fish_locus_copies = locus_copies
+        self._fish_spots = []         # List[List[dict]]: per cell, per spot
+        self._fish_copy_numbers = []  # GT copy number per cell
+        self._fish_locus_copies = int(locus_copies)
+        self._fish_n_amplified_clusters = 0
 
-        renderable = getattr(self, '_renderable', None)
+        renderable = getattr(self, "_renderable", None)
+        alive = getattr(self, "alive", None)
 
         for i in range(self.n_cells):
-            cx, cy = float(self.centers[i][0]), float(self.centers[i][1])
-            nuc_r = (float(self.nucleus_radii[i])
-                     if hasattr(self, 'nucleus_radii') else 20.0)
-
             # Determine copy number for this cell
             rv = float(rng.random())
             if rv < amplified_fraction:
-                n_copies = int(rng.integers(amplified_copies_range[0],
-                                            amplified_copies_range[1] + 1))
+                lo_c, hi_c = int(amplified_copies_range[0]), int(amplified_copies_range[1])
+                n_copies = int(rng.integers(lo_c, max(lo_c, hi_c) + 1))
             elif rv < amplified_fraction + deleted_fraction:
-                n_copies = int(rng.integers(0, 2))   # 0 or 1 (deletion/LOH)
+                # Clinical LOH: mostly hemizygous (1 copy), occasional homozygous (0)
+                n_copies = 0 if float(rng.random()) < 0.25 else 1
             else:
-                n_copies = locus_copies
+                n_copies = int(locus_copies)
 
             self._fish_copy_numbers.append(n_copies)
 
-            # Ghost / non-renderable cells: record count, skip rendering
-            if renderable is not None and not renderable[i]:
+            # Skip non-renderable / dead cells
+            if (renderable is not None and not renderable[i]) or (
+                alive is not None and not alive[i]
+            ):
                 self._fish_spots.append([])
                 continue
 
-            # Place n_copies spots randomly within the nucleus (uniform disc)
-            spots = []
-            for _ in range(n_copies):
-                angle = float(rng.uniform(0, 2 * np.pi))
-                r_place = float(rng.uniform(0, nuc_r * 0.80))
-                sx = cx + r_place * np.cos(angle)
-                sy = cy + r_place * np.sin(angle)
-                intensity = float(np.clip(
-                    rng.normal(probe_intensity, probe_intensity_std), 100, 255))
-                spots.append({"x": sx, "y": sy, "intensity": intensity})
+            ncx, ncy = self._nuc_center(i)
+            if not (0.0 <= ncx < self.width and 0.0 <= ncy < self.height):
+                self._fish_spots.append([])
+                continue
+
+            r_w = max(3.0, float(self.nucleus_radii[i]))
+            spots: list[dict] = []
+            placed_xy: list[tuple[float, float]] = []
+
+            def _sample_z(base_z: float = 0.0, tight: bool = False) -> float:
+                if tight:
+                    return float(np.clip(base_z + rng.normal(0.0, 0.24), -1.6, 1.6))
+                # ~76% razor sharp near focal midplane, ~24% slightly out of plane
+                if float(rng.random()) < 0.76:
+                    return float(np.clip(rng.normal(0.0, 0.22), -0.60, 0.60))
+                sign = -1.0 if float(rng.random()) < 0.5 else 1.0
+                return float(sign * rng.uniform(0.80, 1.55))
+
+            is_amp = cluster_amplified and (n_copies > locus_copies)
+
+            if not is_amp:
+                min_sep = max(2.0 * fwhm_world_px, 0.42 * r_w) if n_copies == 2 else 1.5 * fwhm_world_px
+                for _ in range(n_copies):
+                    sx, sy = self._sample_spot_in_nucleus(
+                        rng, i, placed_xy, min_sep=min_sep, rho_min=0.12, rho_max=0.70,
+                    )
+                    placed_xy.append((sx, sy))
+                    intensity = float(
+                        np.clip(rng.normal(probe_intensity, probe_intensity_std), 145.0, 255.0)
+                    )
+                    spots.append({
+                        "x": sx,
+                        "y": sy,
+                        "z": _sample_z(),
+                        "intensity": intensity,
+                        "cluster": False,
+                    })
+            else:
+                # Amplified nucleus: 1-2 scattered normal alleles + 1-2 tight HSR micro-clusters
+                n_scattered = min(max(1, int(locus_copies)), n_copies - 2) if n_copies >= 4 else 1
+                n_extra = n_copies - n_scattered
+                n_clusters = 2 if (n_extra >= 7 and float(rng.random()) < 0.42) else 1
+
+                # Place normal/scattered copies first
+                min_sep = max(1.8 * fwhm_world_px, 0.35 * r_w)
+                for _ in range(n_scattered):
+                    sx, sy = self._sample_spot_in_nucleus(
+                        rng, i, placed_xy, min_sep=min_sep, rho_min=0.22, rho_max=0.72,
+                    )
+                    placed_xy.append((sx, sy))
+                    intensity = float(
+                        np.clip(rng.normal(probe_intensity * 0.96, probe_intensity_std), 145.0, 255.0)
+                    )
+                    spots.append({
+                        "x": sx,
+                        "y": sy,
+                        "z": _sample_z(),
+                        "intensity": intensity,
+                        "cluster": False,
+                    })
+
+                # Split extra copies across 1 or 2 tight micro-clusters
+                cluster_sizes = (
+                    [n_extra]
+                    if n_clusters == 1
+                    else [n_extra // 2, n_extra - n_extra // 2]
+                )
+                cluster_anchors: list[tuple[float, float]] = []
+                # Cluster spatial spread scales smoothly with nucleus size so
+                # sub-foci form tight grape-like HER2 micro-clusters without fusing
+                # into a single flat-topped blob.
+                jitter_w = max(1.35, min(2.8, 0.175 * r_w))
+                min_sub_sep = max(1.15 * fwhm_world_px, 0.135 * r_w)
+
+                for c_size in cluster_sizes:
+                    ax, ay = self._sample_spot_in_nucleus(
+                        rng, i, cluster_anchors,
+                        min_sep=max(3.5 * fwhm_world_px, 0.45 * r_w),
+                        rho_min=0.10, rho_max=0.48,
+                    )
+                    cluster_anchors.append((ax, ay))
+                    z_cluster = float(np.clip(rng.normal(0.0, 0.25), -0.65, 0.65))
+                    sub_pts: list[tuple[float, float]] = []
+
+                    for _ in range(c_size):
+                        chosen = (ax, ay)
+                        for attempt in range(25):
+                            spread = jitter_w * (1.0 + 0.05 * attempt)
+                            cand_x = ax + float(rng.normal(0.0, spread))
+                            cand_y = ay + float(rng.normal(0.0, spread))
+                            if not self._is_inside_nucleus(i, cand_x, cand_y, margin=0.78):
+                                continue
+                            if sub_pts:
+                                d_sub = min(
+                                    float(np.hypot(cand_x - px, cand_y - py))
+                                    for px, py in sub_pts
+                                )
+                                if d_sub < min_sub_sep and attempt < 18:
+                                    continue
+                            chosen = (cand_x, cand_y)
+                            break
+                        sub_pts.append(chosen)
+                        placed_xy.append(chosen)
+                        # Slight brightness heterogeneity across cluster sub-foci
+                        intensity = float(
+                            np.clip(
+                                rng.normal(probe_intensity * 1.03, probe_intensity_std * 1.15),
+                                155.0,
+                                255.0,
+                            )
+                        )
+                        spots.append({
+                            "x": chosen[0],
+                            "y": chosen[1],
+                            "z": _sample_z(base_z=z_cluster, tight=True),
+                            "intensity": intensity,
+                            "cluster": True,
+                        })
+
+                self._fish_n_amplified_clusters += 1
+
             self._fish_spots.append(spots)
 
-        self._fish_sigma_internal = sigma_internal
+        # Build subtle, anatomically aligned Cy3 autofluorescence background once
+        self._fish_bg_full = self._build_fish_bg_full()
 
-        # Render initial FISH image and register channel
+        # Render full-res FISH image and register extra channel
         fish_img = self._render_fish_full()
 
-        # Cy3-like emission (550/570 nm) → orange/red filter wheel slot
+        # Cy3 / SpectrumOrange emission (549/570 nm) -> orange/red filter wheel slot
         mode_id = self.add_channel(
-            "fish", fish_img,
-            filter_label="mRFP1-Q667(549/570)", led_label="ORANGE",
+            "fish",
+            fish_img,
+            filter_label="mRFP1-Q667(549/570)",
+            led_label="ORANGE",
         )
         self._fish_mode_id = mode_id
 
         if core is not None:
-            core.defineConfig("Channel", "fish-channel",
-                              "LED", "Label", "ORANGE")
-            core.defineConfig("Channel", "fish-channel",
-                              "Filter Wheel", "Label", "mRFP1-Q667(549/570)")
+            core.defineConfig("Channel", "fish-channel", "LED", "Label", "ORANGE")
+            core.defineConfig(
+                "Channel", "fish-channel", "Filter Wheel", "Label", "mRFP1-Q667(549/570)"
+            )
 
-        # Register render hook (FISH is static — no step hook needed)
         self._render_hooks[self._fish_mode_id] = self._render_fish_full
-
         return mode_id
 
     def get_fish_copy_numbers(self) -> dict:
@@ -188,26 +484,30 @@ class FishSim(DynamicVoronoiSim):
           n_cells, locus_copies_normal, copy_number_histogram,
           n_normal / n_amplified / n_deleted, per_cell list.
         """
-        if not hasattr(self, '_fish_copy_numbers'):
+        if not hasattr(self, "_fish_copy_numbers"):
             return {"enabled": False}
 
         counts = self._fish_copy_numbers
-        locus = getattr(self, '_fish_locus_copies', 2)
+        locus = getattr(self, "_fish_locus_copies", 2)
 
         from collections import Counter
+
         cn_hist = Counter(counts)
 
         per_cell = []
         for i, n in enumerate(counts):
             cx, cy = 0.0, 0.0
-            if i < len(self.centers):
+            if i < len(self.cell_centroids):
+                cx, cy = self._nuc_center(i)
+            elif i < len(self.centers):
                 cx, cy = float(self.centers[i][0]), float(self.centers[i][1])
             spots = self._fish_spots[i] if i < len(self._fish_spots) else []
             per_cell.append({
                 "cell_id": int(i),
                 "copy_number": int(n),
                 "n_spots": int(len(spots)),
-                "x": round(cx, 1), "y": round(cy, 1),
+                "x": round(float(cx), 1),
+                "y": round(float(cy), 1),
                 "is_amplified": bool(n > locus),
                 "is_deleted": bool(n < locus),
             })
@@ -219,8 +519,9 @@ class FishSim(DynamicVoronoiSim):
             "enabled": True,
             "n_cells": int(len(per_cell)),
             "locus_copies_normal": int(locus),
-            "copy_number_histogram": {int(k): int(v)
-                                       for k, v in sorted(cn_hist.items())},
+            "copy_number_histogram": {
+                int(k): int(v) for k, v in sorted(cn_hist.items())
+            },
             "n_normal": int(len(per_cell) - n_amp - n_del),
             "n_amplified": int(n_amp),
             "n_deleted": int(n_del),
@@ -229,32 +530,307 @@ class FishSim(DynamicVoronoiSim):
             "per_cell": per_cell,
         }
 
-    def _render_fish_full(self) -> np.ndarray:
-        """Render FISH channel: tight sub-resolution Gaussians inside nuclei."""
-        s = self.internal_scale
-        sigma = float(getattr(self, '_fish_sigma_internal', 2.5))
-        r_px = max(4, int(sigma * 4.0))
+    # ── Subtle Cy3 autofluorescence background (NO donut rings!) ─────────
 
-        buf = np.zeros((self._ih, self._iw), dtype=np.float32)
+    def _build_fish_bg_full(self) -> np.ndarray:
+        """Pre-bake ultra-faint Cy3 tissue/chromatin autofluorescence at internal res.
 
-        for cell_spots in self._fish_spots:
+        Matches real clinical SpectrumOrange micrographs: pitch-dark background
+        with barely-visible (~4-9 ADU, 20-30x dimmer than bright FISH spots)
+        mottled chromatin autofluorescence strictly aligned to VoronoiSim's
+        organic nuclei, plus gentle local widefield scatter around dense
+        amplified probe clusters. Zero bright nuclear envelope rings!
+        """
+        s = float(self.internal_scale)
+        h, w = self._ih, self._iw
+        renderable = getattr(self, "_renderable", None)
+        alive = getattr(self, "alive", None)
+
+        self._ensure_cell_looks()
+        tiles = _get_texture_tiles(self.internal_scale)
+        tile_n = tiles["n"]
+
+        bg = np.zeros((h, w), dtype=np.float32)
+
+        # 1. Whisper-faint non-specific tissue cytoplasm autofluorescence (~1.2 ADU)
+        cell_polys = [
+            np.rint(poly * s).astype(np.int32)
+            for i, poly in enumerate(self.render_polygons[: self.n_cells])
+            if len(poly) >= 3
+            and (renderable is None or renderable[i])
+            and (alive is None or alive[i])
+        ]
+        if cell_polys:
+            cm = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(cm, cell_polys, 255, lineType=cv2.LINE_AA)
+            cyto_f = _fast_blur(cm.astype(np.float32) * (1.0 / 255.0), 1.2 * s)
+            bg += 1.2 * cyto_f
+
+        # 2. Ultra-faint mottled nuclear chromatin bleed/autofluorescence (~4-8 ADU)
+        pos_mask = self.has_nucleus_marker.copy()
+        if alive is not None:
+            pos_mask &= alive[: self.n_cells]
+        nuc_idxs, nuc_centers, nuc_radii, nuc_polys_f = self._build_nucleus_geometry(
+            renderable=renderable, positive_mask=pos_mask,
+        )
+        if len(nuc_idxs) > 0:
+            nuc_polys_i = [np.rint(p).astype(np.int32) for p in nuc_polys_f]
+            nuc_u8 = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(nuc_u8, nuc_polys_i, 255, lineType=cv2.LINE_AA)
+            nuc_soft = _fast_blur(nuc_u8.astype(np.float32) * (1.0 / 255.0), 0.9 * s)
+
+            chrom_tex = self._sample_cell_texture(
+                tiles["chromatin"], tile_n, nuc_idxs, nuc_polys_i, nuc_centers,
+            )
+            nucleoli = self._render_nucleoli_field(nuc_idxs, nuc_centers, nuc_radii)
+
+            # Very faint mottled chromatin shadow (~4.5-8 ADU, dark nucleolar voids)
+            chrom_mod = np.clip(0.85 + 0.45 * chrom_tex, 0.25, 1.65)
+            bg += 5.5 * nuc_soft * chrom_mod * (1.0 - 0.65 * nucleoli)
+
+        # 3. Subtle widefield out-of-focus scatter glow right around amplified clusters
+        cluster_scatter = np.zeros((h, w), dtype=np.float32)
+        has_cluster = False
+        for cell_spots in getattr(self, "_fish_spots", []):
+            for sp in cell_spots:
+                if sp.get("cluster", False):
+                    has_cluster = True
+                    ix = int(round(sp["x"] * s))
+                    iy = int(round(sp["y"] * s))
+                    if 0 <= ix < w and 0 <= iy < h:
+                        cluster_scatter[iy, ix] += 1.0
+        if has_cluster:
+            # Convolve cluster density into a soft ~3.0-world-px local red bloom
+            bloom = _fast_blur(cluster_scatter, 3.0 * s)
+            peak_b = float(bloom.max())
+            if peak_b > 1e-6:
+                bg += np.clip(bloom / peak_b * 14.0, 0.0, 14.0)
+
+        return np.clip(bg, 0.0, 22.0)
+
+    # ── Fast Airy/Gaussian 3D-PSF spot rendering ─────────────────────────
+
+    def _splat_fish_spots(
+        self,
+        buf: np.ndarray,
+        x0_world: float,
+        y0_world: float,
+        px_per_world: float,
+        half_px_bias: float,
+        focal_plane: float,
+        dof: float,
+        blur_scale: float,
+    ) -> None:
+        """Splat all visible FISH spots onto float32 `buf` with exact 3D Z-defocus.
+
+        Each spot uses a physically motivated 2-component Airy/Gaussian PSF:
+        - Crisp diffraction core (88% weight)
+        - Delicate widefield Airy wing (12% weight, 2.3x radius)
+        Axial defocus `dz = |focal_plane - (tissue_z + spot.z)|` smoothly
+        broadens the PSF and reduces peak amplitude (energy conservation).
+        """
+        h, w = buf.shape
+        fwhm_w = float(getattr(self, "_fish_fwhm_world_px", 1.45))
+        sigma_world = fwhm_w / 2.355
+        # Diffraction-limited spot width in target buffer pixels (floor avoids aliasing)
+        sigma0 = float(np.hypot(sigma_world * px_per_world, 0.58))
+
+        # Smooth Rayleigh axial range (~half DOF, capped so 3D intra-nuclear Z shows cleanly)
+        z_rayleigh = max(0.45, min(1.35, dof * 0.42))
+        defocus_gain = max(0.65, blur_scale)
+
+        far_buf: np.ndarray | None = None
+        far_sigmas: list[float] = []
+        ds = 4  # 1/4-res fast path for heavily defocused frames (sigma > 10 px)
+
+        tissue_z = float(self.tissue_z)
+        x_lo_w = x0_world - 20.0 / max(px_per_world, 0.25)
+        x_hi_w = x0_world + (w + 20.0) / max(px_per_world, 0.25)
+        y_lo_w = y0_world - 20.0 / max(px_per_world, 0.25)
+        y_hi_w = y0_world + (h + 20.0) / max(px_per_world, 0.25)
+
+        for cell_spots in getattr(self, "_fish_spots", []):
             for spot in cell_spots:
-                xi = spot["x"] * s
-                yi = spot["y"] * s
-                intensity = float(spot["intensity"])
-                xi_i, yi_i = int(round(xi)), int(round(yi))
+                wx = float(spot["x"])
+                wy = float(spot["y"])
+                if wx < x_lo_w or wx > x_hi_w or wy < y_lo_w or wy > y_hi_w:
+                    continue
+
+                vx = (wx - x0_world) * px_per_world + half_px_bias
+                vy = (wy - y0_world) * px_per_world + half_px_bias
+
+                dz = abs(focal_plane - (tissue_z + float(spot.get("z", 0.0))))
+                # Smooth axial PSF broadening: negligible near dz=0, smooth ramp for
+                # intra-nuclear 3D Z (~0.6-1.3 um), strong linear defocus for large dz.
+                if dz < 0.15:
+                    defocus_px = 0.0
+                else:
+                    # Smooth transition through Rayleigh range
+                    axial_fac = dz * (0.28 + 0.72 * dz / (dz + z_rayleigh))
+                    defocus_px = min(28.0, axial_fac * defocus_gain)
+
+                sigma_eff = float(np.hypot(sigma0, defocus_px))
+                # Energy-conserving axial peak attenuation (mild for tiny Z, strong for large Z)
+                spread_ratio = sigma_eff / sigma0
+                amp_atten = 1.0 / (1.0 + 0.52 * (spread_ratio * spread_ratio - 1.0))
+                amp = float(spot["intensity"]) * amp_atten
+
+                if amp < 1.5:
+                    continue
+
+                if sigma_eff > 10.0:
+                    # Fast pyramid path for heavily defocused spots
+                    if far_buf is None:
+                        far_buf = np.zeros((h // ds, w // ds), dtype=np.float32)
+                    fx = int(round(vx / ds))
+                    fy = int(round(vy / ds))
+                    if 0 <= fx < w // ds and 0 <= fy < h // ds:
+                        # Preserve integrated flux when splatting onto downsampled grid
+                        far_buf[fy, fx] += amp * (2.0 * np.pi * sigma_eff * sigma_eff) / (ds * ds)
+                        far_sigmas.append(sigma_eff)
+                    continue
+
+                # Direct exact sub-pixel 2-component Airy/Gaussian splat
+                sigma_wing = sigma_eff * 2.25
+                r_px = max(3, int(np.ceil(sigma_wing * 2.6)))
+                xi_i = int(round(vx))
+                yi_i = int(round(vy))
                 x_lo = max(0, xi_i - r_px)
-                x_hi = min(self._iw, xi_i + r_px + 1)
+                x_hi = min(w, xi_i + r_px + 1)
                 y_lo = max(0, yi_i - r_px)
-                y_hi = min(self._ih, yi_i + r_px + 1)
+                y_hi = min(h, yi_i + r_px + 1)
                 if x_lo >= x_hi or y_lo >= y_hi:
                     continue
-                px_arr = np.arange(x_lo, x_hi, dtype=np.float32)
-                py_arr = np.arange(y_lo, y_hi, dtype=np.float32)
-                Xp, Yp = np.meshgrid(px_arr, py_arr)
-                r2 = (Xp - xi) ** 2 + (Yp - yi) ** 2
-                buf[y_lo:y_hi, x_lo:x_hi] += intensity * np.exp(
-                    -r2 / (2 * sigma ** 2))
 
-        img_g = np.clip(buf, 0, 255).astype(np.uint8)
+                dx2 = (np.arange(x_lo, x_hi, dtype=np.float32) - vx) ** 2
+                dy2 = (np.arange(y_lo, y_hi, dtype=np.float32) - vy) ** 2
+
+                inv_c = -0.5 / (sigma_eff * sigma_eff)
+                inv_w = -0.5 / (sigma_wing * sigma_wing)
+                # Separable outer product is ~4x faster than 2D meshgrid exp
+                core = np.outer(np.exp(dy2 * inv_c), np.exp(dx2 * inv_c))
+                wing = np.outer(np.exp(dy2 * inv_w), np.exp(dx2 * inv_w))
+                buf[y_lo:y_hi, x_lo:x_hi] += amp * (0.88 * core + 0.12 * wing)
+
+        if far_buf is not None and far_sigmas:
+            mean_s = float(np.mean(far_sigmas))
+            s_small = max(0.8, mean_s / ds)
+            blurred_small = cv2.GaussianBlur(far_buf, (0, 0), s_small)
+            # Normalize Gaussian kernel integral back to peak amplitude
+            blurred_full = cv2.resize(blurred_small, (w, h), interpolation=cv2.INTER_LINEAR)
+            buf += blurred_full
+
+    def _render_fish_full(self) -> np.ndarray:
+        """Render full-tissue FISH image at internal resolution (for _extra_channels)."""
+        s = float(self.internal_scale)
+        if self._fish_bg_full is None or self._fish_bg_full.shape != (self._ih, self._iw):
+            self._fish_bg_full = self._build_fish_bg_full()
+
+        buf = self._fish_bg_full.copy()
+        self._splat_fish_spots(
+            buf=buf,
+            x0_world=0.0,
+            y0_world=0.0,
+            px_per_world=s,
+            half_px_bias=0.0,
+            focal_plane=float(self.tissue_z),
+            dof=float(self._dof),
+            blur_scale=float(self._blur_scale_table.get(self.current_objectiv, 0.5)),
+        )
+        img_g = np.clip(buf, 0.0, 255.0).astype(np.uint8)
         return cv2.merge([img_g, img_g, img_g])
+
+    # ── Viewport-native FISH cropping & 3D Z-focus ───────────────────────
+
+    def _crop_fov(self, full):
+        """Crop FOV for standard modes; render pixel-locked 3D-Z FISH at viewport res."""
+        fish_id = getattr(self, "_fish_mode_id", None)
+        if fish_id is None or self.mode != fish_id:
+            return super()._crop_fov(full)
+
+        # Apply the exact same stage drift + crop window math as SimBase._crop_fov
+        if self.stage_drift_rate > 0 or self.stage_drift_noise > 0:
+            self._apply_stage_drift()
+
+        s = self.internal_scale
+        ih, iw = self._ih, self._iw
+        out_w, out_h = self.viewport_width, self.viewport_height
+        obj = self.current_objectiv
+
+        fov_world = self._FOV_MAP.get(obj, min(512, self.width))
+        fov_int = fov_world * s
+
+        cx_world = int(self.camera_offset[0] + self._drift_accumulator[0]) + out_w // 2
+        cy_world = int(self.camera_offset[1] + self._drift_accumulator[1]) + out_h // 2
+        cx_int = int(cx_world * s)
+        cy_int = int(cy_world * s)
+
+        half = fov_int // 2
+        x0 = max(0, min(cx_int - half, iw - fov_int))
+        y0 = max(0, min(cy_int - half, ih - fov_int))
+
+        # 1. Crop & resize subtle Cy3 autofluorescence background identically to DAPI
+        if self._fish_bg_full is None or self._fish_bg_full.shape != (ih, iw):
+            self._fish_bg_full = self._build_fish_bg_full()
+
+        bg_crop = self._fish_bg_full[y0 : y0 + fov_int, x0 : x0 + fov_int]
+        if bg_crop.shape[0] < fov_int or bg_crop.shape[1] < fov_int:
+            padded = np.zeros((fov_int, fov_int), dtype=np.float32)
+            padded[: bg_crop.shape[0], : bg_crop.shape[1]] = bg_crop
+            bg_crop = padded
+
+        if bg_crop.shape[0] > out_h:
+            vp = cv2.resize(bg_crop, (out_w, out_h), interpolation=cv2.INTER_AREA)
+        elif bg_crop.shape[0] < out_h:
+            vp = cv2.resize(bg_crop, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+        else:
+            vp = bg_crop.copy()
+
+        # Apply tissue-plane defocus to the faint background layer
+        dz_bg = abs(float(self.focal_plane) - float(self.tissue_z))
+        half_dof = self._dof / 2.0
+        blur_scale = float(self._blur_scale_table.get(obj, 0.5))
+        if dz_bg > half_dof:
+            defocus_um = dz_bg - half_dof
+            bg_sigma = min(30.0, defocus_um * blur_scale)
+            if bg_sigma >= 0.4:
+                vp = _fast_blur(vp, bg_sigma)
+            bg_op = max(0.25, 1.0 / (1.0 + 0.3 * (defocus_um / max(0.5, self._dof))))
+            vp *= bg_op
+
+        # 2. Splat FISH spots directly in viewport coords — exact match to cv2.resize centers:
+        #    vx = (wx * s - x0 + 0.5) * (out_w / fov_int) - 0.5
+        #       = (wx - x0/s) * (out_w / fov_world) + (0.5 * out_w / fov_int - 0.5)
+        px_per_world = float(out_w) / float(fov_world)
+        half_px_bias = 0.5 * (float(out_w) / float(fov_int)) - 0.5
+
+        self._splat_fish_spots(
+            buf=vp,
+            x0_world=float(x0) / float(s),
+            y0_world=float(y0) / float(s),
+            px_per_world=px_per_world,
+            half_px_bias=half_px_bias,
+            focal_plane=float(self.focal_plane),
+            dof=float(self._dof),
+            blur_scale=blur_scale,
+        )
+
+        # Gentle widefield bloom on bright overlapping amplified clusters + soft shoulder
+        # so tightly packed cluster spots retain crisp individual peaks instead of clipping flat
+        hot_excess = np.maximum(vp - 195.0, 0.0)
+        if float(hot_excess.max()) > 1.0:
+            vp += 0.14 * _fast_blur(hot_excess, max(1.4, 1.15 * px_per_world))
+
+        # Soft photographic highlight compression above 215 ADU preserves sub-spot separation
+        over = np.maximum(vp - 215.0, 0.0)
+        vp = np.minimum(vp, 215.0) + 40.0 * np.tanh(over / 65.0)
+
+        vp_u8 = np.clip(vp, 0.0, 255.0).astype(np.uint8)
+        return cv2.merge([vp_u8, vp_u8, vp_u8])
+
+    def _apply_defocus(self, img: np.ndarray) -> np.ndarray:
+        """Skip uniform 2D defocus on FISH mode (3D per-spot Z defocus applied in _crop_fov)."""
+        fish_id = getattr(self, "_fish_mode_id", None)
+        if fish_id is not None and self.mode == fish_id:
+            return img
+        return super()._apply_defocus(img)

@@ -2,33 +2,47 @@
 DictyosteliumSim — Dictyostelium discoideum collective aggregation simulator.
 
 Simulates social amoebae that aggregate via cAMP-mediated chemotaxis:
-  - Individual cells with random motility
-  - Pacemaker cells emit periodic cAMP pulses that propagate as waves
+  - Individual cells with persistent amoeboid motility & undulating pseudopodia
+  - Pacemaker cells emit periodic cAMP pulses that propagate as spiral/target waves
   - Signal relay: cells amplify cAMP waves (excitable medium)
-  - Chemotaxis: cells migrate up cAMP gradients → streaming → mound formation
-  - cAMP field rendered as fluorescent reporter channel
+  - Chemotaxis + head-to-tail stream cohesion: cells elongate, polarize along
+    the gradient, form branching dendritic streaming chains, and coalesce into
+    dense aggregation mounds
+  - SLM optogenetics (bPAC: light -> local cAMP) creates artificial wave centers
+  - Temperature modulates relay kinetics, wave frequency, and cell motility
 
 Channels:
-  - mode 0: Dark-field — cells as bright dots on dark background
-  - mode 1: GFP fluorescence — GFP+ cell bodies
-  - mode 2: cAMP reporter — cAMP field intensity
+  - mode 0: Dark-field — bright scattered-light cortical rims, translucent
+    amoeboid bodies, dendritic streaming chains, and luminous mound halos
+  - mode 1: GFP fluorescence — polarized Lifeact/cytosolic GFP with bright
+    leading-edge actin enrichment, granular cytoplasm, and nuclear exclusion
+  - mode 2: cAMP reporter — Flamindo2/Epac-style granular cellular fluorescence
+    modulated by smooth asymmetric spiral & concentric target waves
 
 Usage via SimulationBridge:
     sim = DictyosteliumSim(n_cells=300, seed=42)
     bridge = SimulationBridge(sim)
 """
 
-import numpy as np
+from __future__ import annotations
+
 import cv2
+import numpy as np
+
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.backends.dictyostelium.render import (
+    DictyosteliumRenderer,
+    fast_blur,
+)
 
 
 class DictyosteliumSim(SimBase):
     """Dictyostelium discoideum aggregation simulation.
 
     Models the starvation response: scattered amoebae begin signaling via
-    cAMP, form streams, and aggregate into mounds around pacemaker centers.
+    cAMP, form branching head-to-tail streams, and aggregate into mounds
+    around pacemaker (or SLM-illuminated) centers.
     """
 
     continuous = True
@@ -36,15 +50,6 @@ class DictyosteliumSim(SimBase):
     STATE_VEGETATIVE = 0
     STATE_STREAMING = 1
     STATE_AGGREGATED = 2
-
-    def _apply_exposure(self, viewport, exposure, intensity):
-        """Clamped exposure scaling: fluo gets the same min(0.02*exp, 2.0)
-        cap as BF instead of the base class's unclamped 0.01*exp that silently
-        capped fluo at grey 127 at default exposure=50. Confirmed lift across
-        multiple backends (RD v3, yeast v6, calcium v5)."""
-        import numpy as np
-        scale = min(intensity * 0.02 * exposure, 2.0)
-        return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
 
     def __init__(
         self,
@@ -58,8 +63,8 @@ class DictyosteliumSim(SimBase):
         internal_scale: int = 4,
         # cAMP wave parameters
         relay_radius: float = 40.0,     # cell-to-cell signaling radius (world px)
-        relay_refractory: int = 8,      # refractory period after relay (steps)
-        pulse_period: int = 10,         # steps between pacemaker pulses
+        relay_refractory: int = 8,      # refractory period after relay (sim-s)
+        pulse_period: int = 10,         # sim-s between pacemaker pulses
         # Cell motility
         random_speed: float = 0.8,      # random walk speed (px/step)
         chemo_speed: float = 3.0,       # max chemotaxis speed (px/step)
@@ -83,6 +88,7 @@ class DictyosteliumSim(SimBase):
         self._noise_rng = np.random.default_rng(seed + 7777)
         self._step_count = 0
         self.n_cells = n_cells
+        self._current_intensity = 1.0
 
         # Auto-step dt override
         self.auto_step_dt = 1.0
@@ -100,41 +106,52 @@ class DictyosteliumSim(SimBase):
         self._cell_heading = self.rng.uniform(0, 2 * np.pi, n_cells)
 
         # Excitable relay state per cell
-        self._cell_excited = np.zeros(n_cells, dtype=bool)     # currently firing
+        self._cell_excited = np.zeros(n_cells, dtype=bool)
         self._cell_refractory = np.zeros(n_cells, dtype=np.float64)
         self._relay_radius = relay_radius
         self._relay_refractory = relay_refractory
         self._random_speed = random_speed
         self._chemo_speed = chemo_speed
-        self._cell_streaming_time = np.zeros(n_cells, dtype=np.int32)
+        self._cell_streaming_time = np.zeros(n_cells, dtype=np.float64)
 
-        # Per-cell chemotactic direction: persistent gradient toward wave source
+        # Per-cell chemotactic direction & wave source tracking
         self._chemo_dx = np.zeros(n_cells, dtype=np.float64)
         self._chemo_dy = np.zeros(n_cells, dtype=np.float64)
-        self._wave_source_x = np.zeros(n_cells, dtype=np.float64)  # best-known source position
+        self._wave_source_x = np.zeros(n_cells, dtype=np.float64)
         self._wave_source_y = np.zeros(n_cells, dtype=np.float64)
         self._has_source = np.zeros(n_cells, dtype=bool)
 
-        # ── Pacemakers ──
+        # ── Pacemakers (anchored at future aggregation mound centers) ──
         self._n_pacemakers = n_pacemakers
         self._pacemaker_indices = self._select_pacemakers(n_pacemakers)
-        # pulse_period accepts a scalar (uniform) or a length-n_pacemakers
-        # sequence (per-pm periods). Per-pm support enables multi-source
-        # pick-slowest tasks (transfer of cardio→calcium recipe).
+        self._pacemaker_anchor_x = (
+            self._cell_x[self._pacemaker_indices].copy()
+            if n_pacemakers > 0 else np.array([], dtype=np.float64)
+        )
+        self._pacemaker_anchor_y = (
+            self._cell_y[self._pacemaker_indices].copy()
+            if n_pacemakers > 0 else np.array([], dtype=np.float64)
+        )
         self._pulse_periods = self._resolve_pulse_periods(pulse_period, n_pacemakers)
-        self._pacemaker_timer = self.rng.uniform(0, self._pulse_periods, n_pacemakers).astype(np.float64)
-        # Scalar back-compat: kept for the dark-field ring age-decay tau
-        # where a single representative period is enough.
-        self._pulse_period = float(self._pulse_periods.mean())
+        self._pacemaker_timer = self._init_pacemaker_timers(self._pulse_periods)
+        self._pulse_period = float(self._pulse_periods.mean()) if n_pacemakers > 0 else float(pulse_period)
 
-        # ── Wave ring history (for dark-field OD visualization) ──
-        # Each entry: (pacemaker_x, pacemaker_y, pulse_time)
+        # Pacemakers know themselves as wave sources from t=0
+        for i, cell_idx in enumerate(self._pacemaker_indices):
+            self._wave_source_x[cell_idx] = self._pacemaker_anchor_x[i]
+            self._wave_source_y[cell_idx] = self._pacemaker_anchor_y[i]
+            self._has_source[cell_idx] = True
+
+        # ── Wave pulse history (for smooth continuous wave propagation) ──
+        # Each entry: (source_x, source_y, pulse_time)
         self._pulse_history: list[tuple[float, float, float]] = []
-        self._wave_speed = relay_radius * 0.8  # apparent wave speed (world px/step)
-        self._wave_ring_width = 30.0  # width of each OD ring (world px)
-        self._wave_accum = 0.0  # accumulates dt; fires one hop per sim-second
+        self._pulse_chirality_map: dict[tuple[float, float], float] = {}
+        self._pulse_period_map: dict[tuple[float, float], float] = {}
+        self._wave_speed = relay_radius * 0.65  # apparent wave speed (world px/sim-s)
+        self._wave_ring_width = 24.0            # characteristic wave band width (world px)
+        self._wave_accum = 0.0                  # accumulates dt; fires one relay hop per sim-s
 
-        # ── cAMP visualization field ──
+        # ── cAMP PDE visualization field ──
         self._field_scale = 4
         self._fw = world_size // self._field_scale
         self._fh = world_size // self._field_scale
@@ -146,34 +163,166 @@ class DictyosteliumSim(SimBase):
         # ── Mound tracking ──
         self._mound_centers = []
 
-        # ── SLM optogenetics (bPAC: light → cAMP) ──
-        self._slm_mask = None  # world-coordinate bool mask
-        self._slm_excitation_strength = 5.0  # cAMP units per illuminated step
+        # ── SLM optogenetics (bPAC: light -> cAMP) ──
+        self._slm_mask = None
+        self._slm_excitation_strength = 5.0
+        self._slm_pulse_cooldown = 0.0
 
-        # ── Optical pipeline ──
-        p = OpticalPipeline()
-        self._pipeline = {0: p, 1: p, 2: p}
+        # ── Smooth morphology, polarization & expression state (dedicated RNG) ──
+        self._init_appearance_state(seed)
+
+        # ── Fast viewport renderer & lightweight optical pipelines ──
+        self._renderer = DictyosteliumRenderer(seed=seed)
+        self._pipeline = {
+            0: OpticalPipeline(psf_sigma=0.35, rng_seed=seed),
+            1: OpticalPipeline(psf_sigma=0.55, rng_seed=seed + 1),
+            2: OpticalPipeline(psf_sigma=0.55, rng_seed=seed + 2),
+        }
+
+    def _init_appearance_state(self, seed: int) -> None:
+        """Initialize smooth continuous morphology, polarity, and expression arrays."""
+        n = self.n_cells
+        app_rng = np.random.default_rng(seed + 4242)
+
+        # Continuous visual orientation, elongation & cAMP activation (zero popping)
+        self._cell_orient = self._cell_heading.copy()
+        self._cell_elongation = app_rng.uniform(0.10, 0.28, n)
+        self._cell_camp_level = np.zeros(n, dtype=np.float64)
+
+        # Smooth pseudopod undulation phase & angular frequency
+        self._pseudo_phase = app_rng.uniform(0.0, 2.0 * np.pi, n)
+        self._pseudo_omega = app_rng.uniform(0.55, 1.05, n) * app_rng.choice([-1.0, 1.0], n)
+
+        # Precomputed per-cell gentle organic shape harmonics (no pointy stars)
+        self._cell_body_scale = app_rng.uniform(0.90, 1.18, n)
+        self._cell_amp2 = app_rng.uniform(0.06, 0.16, n)
+        self._cell_amp3 = app_rng.uniform(0.04, 0.12, n)
+        self._cell_ph2 = app_rng.uniform(0.0, 2.0 * np.pi, n)
+        self._cell_ph3 = app_rng.uniform(0.0, 2.0 * np.pi, n)
+        self._cell_nuc_aspect = app_rng.uniform(0.62, 0.88, n)
+        self._cell_nuc_angle_off = app_rng.uniform(-18.0, 18.0, n)
+
+        # Per-cell biological expression & dark-field scattering heterogeneity
+        self._cell_gfp_expr = np.clip(app_rng.lognormal(0.0, 0.42, n), 0.38, 2.05)
+        self._cell_camp_expr = np.clip(app_rng.lognormal(0.0, 0.34, n), 0.45, 1.85)
+        self._cell_scatter_var = np.clip(app_rng.normal(1.0, 0.14, n), 0.72, 1.32)
+
+        # Concentric target waves radiating cleanly from each aggregation mound
+        self._pm_chirality = np.zeros(max(0, self._n_pacemakers), dtype=np.float64)
+
+    # ── Exposure & optics overrides ──
+
+    def _apply_exposure(
+        self, viewport: np.ndarray, exposure: float, intensity: float
+    ) -> np.ndarray:
+        """Linear (exposure / 50) * intensity scaling (intensity=0 -> dark)."""
+        self._current_intensity = float(intensity)
+        scale = (float(exposure) / 50.0) * float(intensity)
+        return np.rint(np.clip(viewport.astype(np.float32) * scale, 0.0, 255.0)).astype(np.uint8)
+
+    def _apply_defocus(self, img: np.ndarray) -> np.ndarray:
+        """Real Z-focus defocus blur using fast pyramid Gaussian blur."""
+        dz = abs(self.focal_plane - self.tissue_z)
+        half_dof = self._dof / 2.0
+        if dz <= half_dof:
+            return img
+        sigma = min(
+            (dz - half_dof) * self._blur_scale_table.get(self.current_objectiv, 0.5),
+            30.0,
+        )
+        if sigma < 0.3:
+            return img
+        f = fast_blur(img.astype(np.float32), float(sigma))
+        return np.clip(f, 0.0, 255.0).astype(np.uint8)
+
+    def _viewport_params(self) -> tuple[tuple[float, float], float, tuple[int, int]]:
+        """World origin, px-per-world-px scale, and output (H, W) with exact XY pan."""
+        out_w, out_h = int(self.viewport_width), int(self.viewport_height)
+        fov_world = float(self._FOV_MAP.get(self.current_objectiv, min(512, self.width)))
+        cx_world = float(self.camera_offset[0] + self._drift_accumulator[0]) + out_w * 0.5
+        cy_world = float(self.camera_offset[1] + self._drift_accumulator[1]) + out_h * 0.5
+        half = fov_world * 0.5
+        x0 = max(0.0, min(cx_world - half, float(self.width) - fov_world))
+        y0 = max(0.0, min(cy_world - half, float(self.height) - fov_world))
+        scale = out_w / fov_world
+        return (x0, y0), scale, (out_h, out_w)
+
+    def _crop_fov(self, full: np.ndarray) -> np.ndarray:
+        """Pass viewport-sized renders through without redundant crop/resize."""
+        if full.shape[0] == self.viewport_height and full.shape[1] == self.viewport_width:
+            return full
+        return super()._crop_fov(full)
+
+    def _get_pad_bg(self) -> int:
+        return int(self._renderer.DF_BG) if self.mode == 0 else 0
+
+    def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
+        """Apply realistic fast sCMOS read + photon shot noise and dark-current hot pixels."""
+        gray = viewport if viewport.ndim == 2 else cv2.cvtColor(viewport, cv2.COLOR_BGR2GRAY)
+        f = gray.astype(np.float32)
+        exp_ratio = float(getattr(self, "_current_exposure", 50.0)) / 50.0
+        intensity = float(getattr(self, "_current_intensity", 1.0))
+
+        if self.mode == 0:
+            read_std = 1.05
+            photon_k = 0.22 / np.sqrt(max(exp_ratio, 0.15))
+            offset = 0.4
+        else:
+            read_std = 1.25
+            photon_k = 0.34 / np.sqrt(max(exp_ratio, 0.15))
+            offset = 1.0
+            if intensity > 0.0:
+                idx, amp = self._renderer.get_hot_pixels(f.shape)
+                f.reshape(-1)[idx] += amp * max(exp_ratio, 0.1)
+
+        f += offset
+        noise = self._noise_rng.standard_normal(f.shape, dtype=np.float32)
+        f += noise * (read_std + photon_k * np.sqrt(np.maximum(f, 0.0)))
+        return np.clip(f, 0.0, 255.0).astype(np.uint8)
+
+    # ── Pacemaker helpers ──
+
+    def _init_pacemaker_timers(self, periods: np.ndarray) -> np.ndarray:
+        """Stagger initial pacemaker timers so all mounds emit early, natural waves."""
+        n = len(periods)
+        if n == 0:
+            return np.array([], dtype=np.float64)
+        base = np.linspace(0.6, 0.55 * float(np.mean(periods)), n)
+        jitter = self.rng.uniform(-0.4, 0.4, n)
+        return np.clip(base + jitter, 0.25, periods * 0.85).astype(np.float64)
 
     def _select_pacemakers(self, n: int) -> np.ndarray:
-        """Select well-spaced pacemaker cells using farthest-first."""
+        """Select well-spaced pacemaker cells inside a well-framed interior zone."""
         if n <= 0:
             return np.array([], dtype=np.int32)
 
-        cx, cy = self.width / 2, self.height / 2
-        dists_to_center = np.hypot(self._cell_x - cx, self._cell_y - cy)
-        # Pick from inner 2/3 of the field
-        candidates = np.argsort(dists_to_center)[:self.n_cells * 2 // 3]
-        selected = [self.rng.choice(candidates)]
+        # Keep aggregation centers well inside the FOV so branching streams surround them
+        m_lo_x = self.width * 0.20
+        m_hi_x = self.width * 0.80
+        m_lo_y = self.height * 0.20
+        m_hi_y = self.height * 0.80
+        interior = np.flatnonzero(
+            (self._cell_x >= m_lo_x) & (self._cell_x <= m_hi_x)
+            & (self._cell_y >= m_lo_y) & (self._cell_y <= m_hi_y)
+        )
+        pool = interior if len(interior) >= n else np.arange(self.n_cells, dtype=np.int32)
+
+        cx, cy = self.width / 2.0, self.height / 2.0
+        dists_to_center = np.hypot(self._cell_x[pool] - cx, self._cell_y[pool] - cy)
+        first_pool = pool[np.argsort(dists_to_center)[:max(1, len(pool) * 2 // 3)]]
+        selected = [int(self.rng.choice(first_pool))]
 
         for _ in range(n - 1):
-            min_dists = np.full(self.n_cells, np.inf)
+            min_dists = np.full(len(pool), np.inf)
             for s in selected:
-                d = np.hypot(self._cell_x - self._cell_x[s],
-                             self._cell_y - self._cell_y[s])
+                d = np.hypot(
+                    self._cell_x[pool] - self._cell_x[s],
+                    self._cell_y[pool] - self._cell_y[s],
+                )
                 min_dists = np.minimum(min_dists, d)
             for s in selected:
-                min_dists[s] = -1
-            selected.append(int(np.argmax(min_dists)))
+                min_dists[pool == s] = -1.0
+            selected.append(int(pool[int(np.argmax(min_dists))]))
 
         return np.array(selected, dtype=np.int32)
 
@@ -193,16 +342,12 @@ class DictyosteliumSim(SimBase):
         return arr
 
     def set_pacemaker_periods(self, periods) -> None:
-        """Override per-pacemaker pulse periods at runtime.
-
-        Enables asymmetric pacemaker rates for multi-source pick-slowest
-        transfer tests. Resets each pacemaker's timer to a uniform random
-        offset within its new period so the first fire isn't synchronised.
-        """
+        """Override per-pacemaker pulse periods at runtime."""
         self._pulse_periods = self._resolve_pulse_periods(periods, self._n_pacemakers)
-        self._pacemaker_timer = self.rng.uniform(0, self._pulse_periods,
-                                                 self._n_pacemakers).astype(np.float64)
-        self._pulse_period = float(self._pulse_periods.mean())
+        self._pacemaker_timer = self.rng.uniform(
+            0, self._pulse_periods, self._n_pacemakers
+        ).astype(np.float64)
+        self._pulse_period = float(self._pulse_periods.mean()) if self._n_pacemakers > 0 else 10.0
 
     # ── Temperature ──
 
@@ -215,49 +360,57 @@ class DictyosteliumSim(SimBase):
             factor *= max(0.1, 1.0 - (temp - 30) * 0.15)
         return factor
 
-    def _apply_slm_excitation(self):
+    def _apply_slm_excitation(self, dt: float = 1.0):
         """Excite cells under SLM illumination (bPAC optogenetics).
 
         Light-activated adenylyl cyclase produces cAMP locally, exciting
         illuminated cells and making them act as artificial signal sources.
-        The centroid of the illuminated region becomes the wave source.
         """
         if self._slm_mask is None:
             return
 
-        # Find illuminated region centroid
         ys, xs = np.where(self._slm_mask)
         if len(xs) == 0:
             return
         src_x = float(np.mean(xs))
         src_y = float(np.mean(ys))
 
-        # Excite non-refractory cells within illuminated region
-        for i in range(self.n_cells):
-            ix = int(self._cell_x[i])
-            iy = int(self._cell_y[i])
-            if (0 <= ix < self.width and 0 <= iy < self.height
-                    and self._slm_mask[iy, ix]
-                    and self._cell_refractory[i] <= 0):
-                self._cell_excited[i] = True
-                self._cell_refractory[i] = self._relay_refractory
-                self._wave_source_x[i] = src_x
-                self._wave_source_y[i] = src_y
-                self._has_source[i] = True
+        # Vectorized lookup of non-refractory cells inside SLM mask
+        ix = np.clip(self._cell_x.astype(np.int32), 0, self.width - 1)
+        iy = np.clip(self._cell_y.astype(np.int32), 0, self.height - 1)
+        in_mask = self._slm_mask[iy, ix] & (self._cell_refractory <= 0.0)
+        if np.any(in_mask):
+            self._cell_excited[in_mask] = True
+            self._cell_refractory[in_mask] = self._relay_refractory
+            self._wave_source_x[in_mask] = src_x
+            self._wave_source_y[in_mask] = src_y
+            self._has_source[in_mask] = True
 
-        # Also deposit cAMP on the field for visualization
-        camp_ys = ys // self._field_scale
-        camp_xs = xs // self._field_scale
-        camp_ys = np.clip(camp_ys, 0, self._fh - 1)
-        camp_xs = np.clip(camp_xs, 0, self._fw - 1)
-        np.add.at(self._camp, (camp_ys, camp_xs), self._slm_excitation_strength / len(xs))
+        # Deposit cAMP on PDE field (dt-scaled for smooth high-FPS behavior)
+        camp_ys = np.clip(ys // self._field_scale, 0, self._fh - 1)
+        camp_xs = np.clip(xs // self._field_scale, 0, self._fw - 1)
+        np.add.at(
+            self._camp,
+            (camp_ys, camp_xs),
+            (self._slm_excitation_strength * dt) / len(xs),
+        )
+
+        # Periodically launch a propagating cAMP wave from the SLM centroid
+        self._slm_pulse_cooldown -= dt
+        if self._slm_pulse_cooldown <= 0.0:
+            self._slm_pulse_cooldown = max(4.0, self._pulse_period * 0.75)
+            key = (round(src_x, 1), round(src_y, 1))
+            self._pulse_history.append((src_x, src_y, float(self._time)))
+            self._pulse_chirality_map[key] = 0.0
+            self._pulse_period_map[key] = float(self._pulse_period)
 
     # ── Dynamics ──
 
     def step(self, dt: float = 1.0):
-        """Advance simulation by one time step."""
+        """Advance simulation by dt sim-seconds (smooth at dt=0.2 and dt=1.0)."""
         if self.fixed_dt > 0:
             dt = self.fixed_dt
+        dt = float(dt)
         self._time += dt
         self._step_count += 1
 
@@ -266,1068 +419,513 @@ class DictyosteliumSim(SimBase):
         # Z-drift
         self._accumulate_z_drift(dt)
 
-        # 1. SLM optogenetic stimulation (bPAC: light → local cAMP)
+        # 1. SLM optogenetic stimulation (bPAC: light -> local cAMP)
         if self._slm_mask is not None:
-            self._apply_slm_excitation()
+            self._apply_slm_excitation(dt)
+        else:
+            self._slm_pulse_cooldown = 0.0
 
-        # 2. Pacemaker pulses: excite nearby cells
+        # 2. Pacemaker pulses: excite nearby cells and record waves
         self._pacemaker_step(temp_factor, dt)
 
-        # 3. Wave propagation: one relay hop per sim-second.
-        # Accumulator ensures the same apparent wave speed regardless of tick rate.
-        self._wave_accum += dt
+        # 3. Wave propagation: one relay hop per sim-second (dt-invariant)
+        self._wave_accum += dt * temp_factor
         while self._wave_accum >= 1.0:
             self._wave_accum -= 1.0
             self._wave_propagation_step()
 
-        # 4. Update cAMP field (for visualization + gradient)
+        # 4. Update cAMP PDE field (diffusion + decay)
         self._update_camp_field(dt, temp_factor)
 
-        # 5. Chemotaxis: move cells toward cAMP sources
+        # 5. Chemotaxis + head-to-tail stream cohesion + smooth morphology update
         self._move_cells(dt, temp_factor)
 
-        # 6. Update cell states
-        self._update_states()
+        # 6. Update cell states (streaming -> aggregated)
+        self._update_states(dt)
 
         # 7. Decrement refractory counters (dt-scaled)
-        mask = self._cell_refractory > 0
-        self._cell_refractory[mask] -= dt
+        mask = self._cell_refractory > 0.0
+        self._cell_refractory[mask] = np.maximum(0.0, self._cell_refractory[mask] - dt * temp_factor)
 
     def _pacemaker_step(self, temp_factor: float, dt: float = 1.0):
-        """Pacemaker cells periodically excite nearby cells."""
+        """Pacemaker mounds periodically emit cAMP pulses that relay outward along streams."""
         for i, cell_idx in enumerate(self._pacemaker_indices):
-            self._pacemaker_timer[i] -= dt
-            if self._pacemaker_timer[i] <= 0:
-                self._pacemaker_timer[i] = self._pulse_periods[i]
-                # Excite this cell (trigger relay cascade)
-                if self._cell_refractory[cell_idx] <= 0:
+            self._pacemaker_timer[i] -= dt * temp_factor
+            if self._pacemaker_timer[i] <= 0.0:
+                self._pacemaker_timer[i] += self._pulse_periods[i]
+                if self._pacemaker_timer[i] <= 0.0:
+                    self._pacemaker_timer[i] = self._pulse_periods[i]
+                if self._cell_refractory[cell_idx] <= 0.0:
+                    # Emit from the exact anchored aggregation mound center
+                    px = float(self._pacemaker_anchor_x[i])
+                    py = float(self._pacemaker_anchor_y[i])
                     self._cell_excited[cell_idx] = True
                     self._cell_refractory[cell_idx] = self._relay_refractory
-                    # Pacemaker is its own wave source
-                    self._wave_source_x[cell_idx] = self._cell_x[cell_idx]
-                    self._wave_source_y[cell_idx] = self._cell_y[cell_idx]
+                    self._wave_source_x[cell_idx] = px
+                    self._wave_source_y[cell_idx] = py
                     self._has_source[cell_idx] = True
-                    # Record pulse for dark-field wave ring visualization
-                    self._pulse_history.append((
-                        float(self._cell_x[cell_idx]),
-                        float(self._cell_y[cell_idx]),
-                        self._time,
-                    ))
-        # Prune old pulses (keep only those whose wavefront is still in field)
-        max_radius = self.width * 1.5
+                    # Also ignite immediate mound-core neighbors so the mound visibly fires first
+                    d_core = np.hypot(self._cell_x - px, self._cell_y - py)
+                    core_nbrs = (d_core < 18.0) & (self._cell_refractory <= 0.0)
+                    if np.any(core_nbrs):
+                        self._cell_excited[core_nbrs] = True
+                        self._cell_refractory[core_nbrs] = self._relay_refractory
+                        need_s = core_nbrs & ~self._has_source
+                        self._wave_source_x[need_s] = px
+                        self._wave_source_y[need_s] = py
+                        self._has_source[need_s] = True
+                        veg_c = core_nbrs & (self._cell_state == self.STATE_VEGETATIVE)
+                        self._cell_state[veg_c] = self.STATE_STREAMING
+                    self._pulse_history.append((px, py, float(self._time)))
+                    key = (round(px, 1), round(py, 1))
+                    self._pulse_period_map[key] = float(self._pulse_periods[i])
+                    if i < len(self._pm_chirality):
+                        self._pulse_chirality_map[key] = float(self._pm_chirality[i])
+
+        # Prune old pulses whose wavefront has completely left the field
+        max_radius = self.width * 1.35
         self._pulse_history = [
             (px, py, pt) for px, py, pt in self._pulse_history
             if (self._time - pt) * self._wave_speed < max_radius
         ]
 
     def _wave_propagation_step(self):
-        """Propagate cAMP wave: excited cells excite non-refractory neighbors.
-
-        The wavefront advances one hop per step. Old excited cells are cleared
-        and replaced by newly excited neighbors, creating a propagating wave
-        at ~relay_radius px per step (limited by refractory period to prevent
-        backward propagation).
-        """
-        excited_idx = np.where(self._cell_excited)[0]
+        """Propagate cAMP wave: excited cells excite non-refractory neighbors."""
+        excited_idx = np.flatnonzero(self._cell_excited)
         if len(excited_idx) == 0:
             return
 
-        new_excited = np.zeros(self.n_cells, dtype=bool)
+        # Vectorized distance matrix: (M_excited, N_cells)
+        ex = self._cell_x[excited_idx][:, None]
+        ey = self._cell_y[excited_idx][:, None]
+        d2 = (self._cell_x[None, :] - ex) ** 2 + (self._cell_y[None, :] - ey) ** 2
+        within = d2 < (self._relay_radius ** 2)
 
-        for ei in excited_idx:
-            ex, ey = self._cell_x[ei], self._cell_y[ei]
-            dx = self._cell_x - ex
-            dy = self._cell_y - ey
-            dists = np.sqrt(dx * dx + dy * dy)
+        eligible = (self._cell_refractory <= 0.0) & ~self._cell_excited
+        can_relay_mat = within & eligible[None, :]
+        new_excited = np.any(can_relay_mat, axis=0)
 
-            # Excite non-refractory, non-excited cells within radius
-            can_relay = ((dists < self._relay_radius)
-                         & (self._cell_refractory <= 0)
-                         & ~self._cell_excited)
-            new_excited |= can_relay
+        # Propagate wave source from nearest exciting cell to newly relayed cells
+        need_src = new_excited & ~self._has_source
+        if np.any(need_src):
+            ns_idx = np.flatnonzero(need_src)
+            sub_d2 = np.where(can_relay_mat[:, ns_idx], d2[:, ns_idx], np.inf)
+            best_row = np.argmin(sub_d2, axis=0)
+            src_cell = excited_idx[best_row]
+            has_s = self._has_source[src_cell]
+            self._wave_source_x[ns_idx] = np.where(
+                has_s, self._wave_source_x[src_cell], self._cell_x[src_cell]
+            )
+            self._wave_source_y[ns_idx] = np.where(
+                has_s, self._wave_source_y[src_cell], self._cell_y[src_cell]
+            )
+            self._has_source[ns_idx] = True
 
-            # Propagate wave source info: newly excited cells inherit the
-            # source position from the cell that excited them.
-            # This means all cells in a wave trace back to the pacemaker.
-            src_x = self._wave_source_x[ei] if self._has_source[ei] else ex
-            src_y = self._wave_source_y[ei] if self._has_source[ei] else ey
-            newly_relayed = can_relay & ~self._has_source
-            self._wave_source_x[newly_relayed] = src_x
-            self._wave_source_y[newly_relayed] = src_y
-            self._has_source[newly_relayed] = True
-
-        # Clear old wavefront (they've already propagated)
+        # Advance wavefront
         self._cell_excited[:] = False
-        # Set new wavefront
         self._cell_excited[new_excited] = True
         self._cell_refractory[new_excited] = self._relay_refractory
 
-        # Transition vegetative → streaming on first excitation
+        # Transition vegetative -> streaming on first excitation
         veg_and_excited = new_excited & (self._cell_state == self.STATE_VEGETATIVE)
         self._cell_state[veg_and_excited] = self.STATE_STREAMING
 
     def _update_camp_field(self, dt: float, temp_factor: float):
-        """Update cAMP visualization field from excited cells."""
-        # Add cAMP at excited cell positions
-        excited_idx = np.where(self._cell_excited)[0]
-        for i in excited_idx:
-            fx = int(self._cell_x[i] / self._field_scale)
-            fy = int(self._cell_y[i] / self._field_scale)
-            fx = np.clip(fx, 1, self._fw - 2)
-            fy = np.clip(fy, 1, self._fh - 2)
-            for ddx in range(-1, 2):
-                for ddy in range(-1, 2):
-                    w = 3.0 if (ddx == 0 and ddy == 0) else 1.0
-                    self._camp[fy + ddy, fx + ddx] += w
+        """Update diffusing cAMP PDE field from excited cells."""
+        excited_idx = np.flatnonzero(self._cell_excited)
+        if len(excited_idx) > 0:
+            fx = np.clip((self._cell_x[excited_idx] / self._field_scale).astype(np.int32), 1, self._fw - 2)
+            fy = np.clip((self._cell_y[excited_idx] / self._field_scale).astype(np.int32), 1, self._fh - 2)
+            scale_dep = dt  # dt-invariant total deposition per sim-second
+            for ddx in (-1, 0, 1):
+                for ddy in (-1, 0, 1):
+                    w = (3.0 if (ddx == 0 and ddy == 0) else 1.0) * scale_dep
+                    np.add.at(self._camp, (fy + ddy, fx + ddx), w)
 
-        # Diffuse
-        sigma = np.sqrt(2 * self._camp_diffusion * dt * temp_factor) / self._field_scale
-        if sigma > 0.3:
+        # Diffuse (sub-pixel safe for small dt)
+        sigma = float(np.sqrt(max(2.0 * self._camp_diffusion * dt * temp_factor, 0.0))) / self._field_scale
+        if sigma > 0.15:
             self._camp = cv2.GaussianBlur(
                 self._camp, (0, 0), sigma, borderType=cv2.BORDER_REFLECT
             )
-        # Decay
-        self._camp *= (1.0 - self._camp_decay * dt * temp_factor)
-        np.clip(self._camp, 0, 30.0, out=self._camp)
+        # Exponential decay (exact dt-invariance)
+        self._camp *= float(np.exp(-self._camp_decay * dt * temp_factor))
+        np.clip(self._camp, 0.0, 30.0, out=self._camp)
+
+    def eval_pulse_wave_at(
+        self, xs: np.ndarray, ys: np.ndarray
+    ) -> np.ndarray:
+        """Evaluate causal, mound-centered cAMP wave amplitude at world coords (xs, ys).
+
+        Waves originate strictly at actual pacemaker mound centers (or SLM
+        illumination spots), travel outward with a crisp rising front and
+        exponential trailing decay, and annihilate smoothly at territory
+        boundaries between neighboring mounds.
+        """
+        out = np.zeros(xs.shape, dtype=np.float32)
+        if not self._pulse_history:
+            return out
+
+        # Collect unique active source centers to compute soft Voronoi territories
+        src_coords: list[tuple[float, float]] = []
+        src_index: dict[tuple[float, float], int] = {}
+        for px, py, _ in self._pulse_history:
+            key = (round(px, 1), round(py, 1))
+            if key not in src_index:
+                src_index[key] = len(src_coords)
+                src_coords.append((float(px), float(py)))
+
+        n_src = len(src_coords)
+        dists = np.empty((n_src,) + xs.shape, dtype=np.float32)
+        for k_idx, (sx, sy) in enumerate(src_coords):
+            dists[k_idx] = np.hypot(xs - np.float32(sx), ys - np.float32(sy))
+
+        if n_src == 1:
+            terr = np.ones((1,) + xs.shape, dtype=np.float32)
+        else:
+            d2 = dists * dists
+            # Sharp yet smooth Voronoi collision/annihilation boundary
+            temp = np.float32((self.width / 12.0) ** 2)
+            scaled = -d2 / temp
+            scaled -= scaled.max(axis=0, keepdims=True)
+            exps = np.exp(np.clip(scaled, -40.0, 0.0))
+            terr = exps / np.maximum(exps.sum(axis=0, keepdims=True), 1e-6)
+
+        wave_speed = np.float32(self._wave_speed)
+        sigma_front = np.float32(max(7.5, self._wave_ring_width * 0.36))
+        lam_tail = np.float32(max(22.0, self._wave_ring_width * 1.45))
+        inv_atten = np.float32(1.0 / (self.width * 1.25))
+
+        for px, py, pt in self._pulse_history:
+            dt_el = float(self._time - pt)
+            if dt_el < 0.0:
+                continue
+            k_idx = src_index[(round(px, 1), round(py, 1))]
+            d_pm = dists[k_idx]
+            front_r = np.float32(dt_el) * wave_speed
+            delta = front_r - d_pm  # >0 behind front, <0 ahead of front
+
+            # Steep Gaussian leading rise ahead of front, exponential decay behind
+            rise = np.exp(-0.5 * np.minimum(delta / sigma_front, np.float32(0.0)) ** 2)
+            tail = np.exp(-np.maximum(delta, np.float32(0.0)) / lam_tail)
+            prof = np.where(delta < 0.0, rise, tail)
+
+            # Mound-center ignition flash when pulse fires (dt_el in 0..2.2 sim-s)
+            if dt_el < 3.0:
+                core_flash = np.exp(-0.5 * (d_pm / np.float32(18.0)) ** 2) * np.float32(
+                    np.exp(-dt_el / 1.35)
+                )
+                prof = np.maximum(prof, core_flash)
+
+            # Mild radial attenuation + smooth territory annihilation
+            val = prof * np.exp(-d_pm * inv_atten) * terr[k_idx]
+            out = np.maximum(out, val)
+
+        return np.clip(out, 0.0, 1.15)
 
     def _move_cells(self, dt: float, temp_factor: float):
-        """Move cells: random walk + chemotaxis toward aggregation centers."""
-        for i in range(self.n_cells):
-            if self._cell_state[i] == self.STATE_AGGREGATED:
-                # Slow drift toward wave source (mound coalescence)
-                if self._has_source[i]:
-                    dx_src = self._wave_source_x[i] - self._cell_x[i]
-                    dy_src = self._wave_source_y[i] - self._cell_y[i]
-                    dist_src = np.hypot(dx_src, dy_src) + 1e-8
-                    drift = 0.5 * temp_factor * min(1.0, dist_src / 20.0)
-                    self._cell_x[i] += drift * (dx_src / dist_src) + self.rng.normal(0, 0.1)
-                    self._cell_y[i] += drift * (dy_src / dist_src) + self.rng.normal(0, 0.1)
-                else:
-                    self._cell_x[i] += self.rng.normal(0, 0.15)
-                    self._cell_y[i] += self.rng.normal(0, 0.15)
-                continue
+        """Vectorized dt-invariant chemotaxis, dendritic stream bundling, and smooth morphology."""
+        n = self.n_cells
+        if n == 0:
+            return
 
-            # Chemotaxis toward known wave source (pacemaker center)
-            if self._has_source[i]:
-                dx_src = self._wave_source_x[i] - self._cell_x[i]
-                dy_src = self._wave_source_y[i] - self._cell_y[i]
-                dist_src = np.hypot(dx_src, dy_src) + 1e-8
-                chemo_vx = self._chemo_speed * (dx_src / dist_src) * temp_factor
-                chemo_vy = self._chemo_speed * (dy_src / dist_src) * temp_factor
-                # Slow down as cell approaches source
-                chemo_strength = min(1.0, dist_src / 30.0)
-                chemo_vx *= chemo_strength
-                chemo_vy *= chemo_strength
-            else:
-                chemo_vx = 0.0
-                chemo_vy = 0.0
+        sqrt_dt = float(np.sqrt(max(dt, 1e-6)))
+        cx = self._cell_x
+        cy = self._cell_y
+        state = self._cell_state
+        has_src = self._has_source
 
-            # Random walk with persistence
-            self._cell_heading[i] += self.rng.normal(0, 0.4)
-            rand_vx = self._random_speed * np.cos(self._cell_heading[i]) * temp_factor
-            rand_vy = self._random_speed * np.sin(self._cell_heading[i]) * temp_factor
+        # Pairwise vectors between all cells: (N, N)
+        dx_all = cx[None, :] - cx[:, None]
+        dy_all = cy[None, :] - cy[:, None]
+        d2_all = dx_all * dx_all + dy_all * dy_all
+        np.fill_diagonal(d2_all, 1e12)
+        dist_all = np.sqrt(d2_all)
 
-            # Streaming cells: strong chemotaxis, weak random
-            if self._cell_state[i] == self.STATE_STREAMING:
-                vx = chemo_vx * 1.0 + rand_vx * 0.2
-                vy = chemo_vy * 1.0 + rand_vy * 0.2
-            else:
-                vx = chemo_vx * 0.3 + rand_vx * 1.0
-                vy = chemo_vy * 0.3 + rand_vy * 1.0
+        # Evaluate real mound-originated cAMP wave at every cell position FIRST
+        local_wave = self.eval_pulse_wave_at(
+            cx.astype(np.float32), cy.astype(np.float32)
+        ).astype(np.float64)
 
-            self._cell_x[i] += vx * dt
-            self._cell_y[i] += vy * dt
+        # Wake vegetative cells touched by a propagating cAMP wavefront from their nearest active source
+        if self._pulse_history:
+            veg_no_src = (state == self.STATE_VEGETATIVE) & (local_wave > 0.42)
+            if np.any(veg_no_src):
+                vn_idx = np.flatnonzero(veg_no_src)
+                # Assign to nearest active source in pulse history
+                src_pts = list({(round(px, 1), round(py, 1)): (px, py) for px, py, _ in self._pulse_history}.values())
+                sx_arr = np.array([p[0] for p in src_pts], dtype=np.float64)
+                sy_arr = np.array([p[1] for p in src_pts], dtype=np.float64)
+                d_to_s = np.hypot(
+                    cx[vn_idx][:, None] - sx_arr[None, :],
+                    cy[vn_idx][:, None] - sy_arr[None, :],
+                )
+                best_s = np.argmin(d_to_s, axis=1)
+                self._wave_source_x[vn_idx] = sx_arr[best_s]
+                self._wave_source_y[vn_idx] = sy_arr[best_s]
+                self._has_source[vn_idx] = True
+                self._cell_state[vn_idx] = self.STATE_STREAMING
+                state = self._cell_state
+                has_src = self._has_source
 
-            # Boundary reflection
-            margin = 10
-            if self._cell_x[i] < margin:
-                self._cell_x[i] = margin + 1
-                self._cell_heading[i] = self.rng.uniform(-np.pi / 2, np.pi / 2)
-            elif self._cell_x[i] > self.width - margin:
-                self._cell_x[i] = self.width - margin - 1
-                self._cell_heading[i] = self.rng.uniform(np.pi / 2, 3 * np.pi / 2)
-            if self._cell_y[i] < margin:
-                self._cell_y[i] = margin + 1
-                self._cell_heading[i] = self.rng.uniform(0, np.pi)
-            elif self._cell_y[i] > self.height - margin:
-                self._cell_y[i] = self.height - margin - 1
-                self._cell_heading[i] = self.rng.uniform(-np.pi, 0)
+        # Soft short-range steric repulsion (keeps streaming chains and 3D mounds natural)
+        rep_radius = 5.4
+        rep_mask = dist_all < rep_radius
+        rep_vx = np.zeros(n, dtype=np.float64)
+        rep_vy = np.zeros(n, dtype=np.float64)
+        if np.any(rep_mask):
+            overlap = np.where(rep_mask, (rep_radius - dist_all) / rep_radius, 0.0)
+            inv_d = 1.0 / np.maximum(dist_all, 0.5)
+            rep_vx = -np.sum(overlap * dx_all * inv_d, axis=1) * 1.40 * temp_factor
+            rep_vy = -np.sum(overlap * dy_all * inv_d, axis=1) * 1.40 * temp_factor
 
-    def _update_states(self):
-        """Update cell states: streaming cells with enough neighbors → aggregated."""
+        # Base vector toward known wave source (pacemaker mound / SLM)
+        dx_src = self._wave_source_x - cx
+        dy_src = self._wave_source_y - cy
+        dist_src = np.hypot(dx_src, dy_src) + 1e-8
+        ux_src = np.where(has_src, dx_src / dist_src, 0.0)
+        uy_src = np.where(has_src, dy_src / dist_src, 0.0)
+
+        # Strong dendritic head-to-tail + lateral stream-bundling cohesion:
+        # Cells steer toward forward neighbors AND zipper laterally with adjacent
+        # streaming cells of the same mound, forming lush branching dendritic rivers!
+        coh_vx = np.zeros(n, dtype=np.float64)
+        coh_vy = np.zeros(n, dtype=np.float64)
+        bundle_vx = np.zeros(n, dtype=np.float64)
+        bundle_vy = np.zeros(n, dtype=np.float64)
+        stream_mask = (state == self.STATE_STREAMING) & has_src
+        if np.count_nonzero(stream_mask) >= 2:
+            same_src = (
+                np.hypot(
+                    self._wave_source_x[None, :] - self._wave_source_x[:, None],
+                    self._wave_source_y[None, :] - self._wave_source_y[:, None],
+                ) < 55.0
+            )
+            inv_d = 1.0 / np.maximum(dist_all, 1e-4)
+            fwd_cos = (dx_all * ux_src[:, None] + dy_all * uy_src[:, None]) * inv_d
+
+            # 1) Head-to-tail forward stream following
+            nbr_fwd = (
+                stream_mask[:, None]
+                & (state[None, :] >= self.STATE_STREAMING)
+                & has_src[None, :]
+                & same_src
+                & (dist_all > 4.5)
+                & (dist_all < 38.0)
+                & (dist_src[None, :] < dist_src[:, None] - 1.2)
+                & (fwd_cos > 0.25)
+            )
+            if np.any(nbr_fwd):
+                w_coh = np.where(nbr_fwd, (1.0 - dist_all / 38.0) * (np.maximum(fwd_cos, 0.0) ** 1.2), 0.0)
+                w_sum = np.sum(w_coh, axis=1)
+                has_coh = w_sum > 1e-6
+                if np.any(has_coh):
+                    tx = np.sum(w_coh * dx_all * inv_d, axis=1) / np.maximum(w_sum, 1e-6)
+                    ty = np.sum(w_coh * dy_all * inv_d, axis=1) / np.maximum(w_sum, 1e-6)
+                    t_norm = np.hypot(tx, ty) + 1e-8
+                    coh_vx = np.where(has_coh, (tx / t_norm) * self._chemo_speed * temp_factor, 0.0)
+                    coh_vy = np.where(has_coh, (ty / t_norm) * self._chemo_speed * temp_factor, 0.0)
+
+            # 2) Lateral river-tributary bundling (pulls nearby parallel cells into shared dendritic streams)
+            nbr_lat = (
+                stream_mask[:, None]
+                & (state[None, :] == self.STATE_STREAMING)
+                & has_src[None, :]
+                & same_src
+                & (dist_all > 6.5)
+                & (dist_all < 30.0)
+                & (dist_src[:, None] > 24.0)
+                & (fwd_cos > -0.25)
+                & (fwd_cos < 0.78)
+            )
+            if np.any(nbr_lat):
+                # Project neighbor vector onto perpendicular to radial direction
+                px_src = -uy_src
+                py_src = ux_src
+                lat_proj = dx_all * px_src[:, None] + dy_all * py_src[:, None]
+                w_lat = np.where(nbr_lat, (1.0 - dist_all / 30.0), 0.0)
+                w_lsum = np.sum(w_lat, axis=1)
+                has_lat = w_lsum > 1e-6
+                if np.any(has_lat):
+                    avg_lat = np.sum(w_lat * np.sign(lat_proj), axis=1) / np.maximum(w_lsum, 1e-6)
+                    lat_mag = np.clip(avg_lat, -1.0, 1.0) * self._chemo_speed * 0.42 * temp_factor
+                    bundle_vx = np.where(has_lat, px_src * lat_mag, 0.0)
+                    bundle_vy = np.where(has_lat, py_src * lat_mag, 0.0)
+
+        # Chemotaxis velocity toward wave source — pulses clearly faster when cAMP wave arrives
+        # (authentic periodic chemotactic surging of Dictyostelium!)
+        wave_surge = 0.44 + 0.62 * np.clip(local_wave, 0.0, 1.0)
+        chemo_strength = np.minimum(1.0, dist_src / 24.0) * wave_surge
+        chemo_vx = np.where(has_src, self._chemo_speed * ux_src * temp_factor * chemo_strength, 0.0)
+        chemo_vy = np.where(has_src, self._chemo_speed * uy_src * temp_factor * chemo_strength, 0.0)
+
+        # Blend direct chemotaxis + head-to-tail following + lateral tributary bundling
+        has_coh_vec = (coh_vx * coh_vx + coh_vy * coh_vy) > 1e-6
+        stream_chemo_vx = np.where(
+            has_coh_vec,
+            0.44 * chemo_vx + 0.56 * coh_vx * wave_surge,
+            chemo_vx,
+        ) + bundle_vx
+        stream_chemo_vy = np.where(
+            has_coh_vec,
+            0.44 * chemo_vy + 0.56 * coh_vy * wave_surge,
+            chemo_vy,
+        ) + bundle_vy
+
+        # Persistent random walk (dt-invariant angular diffusion)
+        self._cell_heading += self.rng.normal(0.0, 0.40 * sqrt_dt, n)
+        rand_vx = self._random_speed * np.cos(self._cell_heading) * temp_factor
+        rand_vy = self._random_speed * np.sin(self._cell_heading) * temp_factor
+
+        # Combine velocity by cell state
+        agg_mask = state == self.STATE_AGGREGATED
+        veg_mask = state == self.STATE_VEGETATIVE
+
+        vx = np.zeros(n, dtype=np.float64)
+        vy = np.zeros(n, dtype=np.float64)
+
+        # Vegetative cells
+        vx[veg_mask] = chemo_vx[veg_mask] * 0.30 + rand_vx[veg_mask] + rep_vx[veg_mask] * 0.6
+        vy[veg_mask] = chemo_vy[veg_mask] * 0.30 + rand_vy[veg_mask] + rep_vy[veg_mask] * 0.6
+
+        # Streaming cells
+        vx[stream_mask] = stream_chemo_vx[stream_mask] + rand_vx[stream_mask] * 0.16 + rep_vx[stream_mask] * 0.60
+        vy[stream_mask] = stream_chemo_vy[stream_mask] + rand_vy[stream_mask] * 0.16 + rep_vy[stream_mask] * 0.60
+
+        # Aggregated mound cells: compact 3D mound packing centered tightly on their pacemaker
+        if np.any(agg_mask):
+            mound_drift = 0.72 * temp_factor * np.minimum(1.0, dist_src[agg_mask] / 14.0)
+            has_s_agg = has_src[agg_mask]
+            vx[agg_mask] = (
+                np.where(has_s_agg, mound_drift * ux_src[agg_mask], 0.0)
+                + rep_vx[agg_mask] * 0.45
+            )
+            vy[agg_mask] = (
+                np.where(has_s_agg, mound_drift * uy_src[agg_mask], 0.0)
+                + rep_vy[agg_mask] * 0.45
+            )
+
+        # Keep pacemaker cells gently anchored at their exact mound centers
+        if len(self._pacemaker_indices) > 0:
+            pm = self._pacemaker_indices
+            vx[pm] = (self._pacemaker_anchor_x - cx[pm]) * 0.8
+            vy[pm] = (self._pacemaker_anchor_y - cy[pm]) * 0.8
+
+        # Integrate positions (exact dt scaling + sqrt(dt) thermal jitter in mounds)
+        self._cell_x += vx * dt
+        self._cell_y += vy * dt
+        if np.any(agg_mask):
+            n_agg = int(np.count_nonzero(agg_mask))
+            self._cell_x[agg_mask] += self.rng.normal(0.0, 0.10 * sqrt_dt, n_agg)
+            self._cell_y[agg_mask] += self.rng.normal(0.0, 0.10 * sqrt_dt, n_agg)
+
+        # Store chemotactic direction for inspection
+        self._chemo_dx = stream_chemo_vx
+        self._chemo_dy = stream_chemo_vy
+
+        # Boundary reflection
+        margin = 10.0
+        lo_x = self._cell_x < margin
+        hi_x = self._cell_x > self.width - margin
+        lo_y = self._cell_y < margin
+        hi_y = self._cell_y > self.height - margin
+        if np.any(lo_x):
+            self._cell_x[lo_x] = margin + 1.0
+            self._cell_heading[lo_x] = self.rng.uniform(-np.pi / 2, np.pi / 2, int(np.count_nonzero(lo_x)))
+        if np.any(hi_x):
+            self._cell_x[hi_x] = self.width - margin - 1.0
+            self._cell_heading[hi_x] = self.rng.uniform(np.pi / 2, 3 * np.pi / 2, int(np.count_nonzero(hi_x)))
+        if np.any(lo_y):
+            self._cell_y[lo_y] = margin + 1.0
+            self._cell_heading[lo_y] = self.rng.uniform(0.0, np.pi, int(np.count_nonzero(lo_y)))
+        if np.any(hi_y):
+            self._cell_y[hi_y] = self.height - margin - 1.0
+            self._cell_heading[hi_y] = self.rng.uniform(-np.pi, 0.0, int(np.count_nonzero(hi_y)))
+
+        # ── Smooth continuous visual orientation, elongation, cAMP & pseudopod phase ──
+        speed = np.hypot(vx, vy)
+        moving = speed > 0.12
+        target_angle = np.where(
+            moving,
+            np.arctan2(vy, vx),
+            np.where(has_src, np.arctan2(uy_src, ux_src), self._cell_heading),
+        )
+        d_ang = np.arctan2(
+            np.sin(target_angle - self._cell_orient),
+            np.cos(target_angle - self._cell_orient),
+        )
+        turn_alpha = 1.0 - np.exp(-dt * 1.85 * temp_factor)
+        self._cell_orient = (self._cell_orient + d_ang * turn_alpha) % (2.0 * np.pi)
+
+        if np.any(stream_mask):
+            d_h = np.arctan2(
+                np.sin(self._cell_orient[stream_mask] - self._cell_heading[stream_mask]),
+                np.cos(self._cell_orient[stream_mask] - self._cell_heading[stream_mask]),
+            )
+            self._cell_heading[stream_mask] += d_h * (1.0 - np.exp(-dt * 0.9 * temp_factor))
+
+        # Smooth intracellular cAMP level (fast rise on wave arrival, realistic exponential decay)
+        # Re-evaluate at updated cell positions so rendering is 100% locked to cells
+        local_wave_now = self.eval_pulse_wave_at(
+            self._cell_x.astype(np.float32), self._cell_y.astype(np.float32)
+        ).astype(np.float64)
+        target_camp = np.maximum(local_wave_now, self._cell_excited.astype(np.float64) * 1.05)
+        rise = target_camp > self._cell_camp_level
+        alpha_rise = 1.0 - np.exp(-dt * 2.6 * temp_factor)
+        alpha_decay = 1.0 - np.exp(-dt * 0.52 * temp_factor)
+        self._cell_camp_level = np.where(
+            rise,
+            self._cell_camp_level + (target_camp - self._cell_camp_level) * alpha_rise,
+            self._cell_camp_level + (target_camp - self._cell_camp_level) * alpha_decay,
+        )
+
+        # Smooth polarization / elongation state:
+        # Streaming amoebae strongly elongate as the cAMP wave crest sweeps through them!
+        target_elong = np.where(
+            agg_mask,
+            0.26,
+            np.where(stream_mask, 0.72 + 0.24 * np.minimum(local_wave_now, 1.0), 0.18),
+        )
+        elong_alpha = 1.0 - np.exp(-dt * 0.85 * temp_factor)
+        self._cell_elongation += (target_elong - self._cell_elongation) * elong_alpha
+
+        # Continuous pseudopod ruffling phase
+        self._pseudo_phase = (
+            self._pseudo_phase + self._pseudo_omega * dt * temp_factor
+        ) % (2.0 * np.pi)
+
+    def _update_states(self, dt: float = 1.0):
+        """Update cell states: streaming cells arriving at dense mounds -> aggregated."""
         streaming_mask = self._cell_state == self.STATE_STREAMING
-        self._cell_streaming_time[streaming_mask] += 1
+        self._cell_streaming_time[streaming_mask] += dt
 
-        for i in range(self.n_cells):
-            if self._cell_state[i] != self.STATE_STREAMING:
-                continue
-            if self._cell_streaming_time[i] < 20:
-                continue
+        candidates = np.flatnonzero(streaming_mask & (self._cell_streaming_time >= 10.0))
+        if len(candidates) == 0:
+            return
 
-            dx = self._cell_x - self._cell_x[i]
-            dy = self._cell_y - self._cell_y[i]
-            dists = np.sqrt(dx * dx + dy * dy)
-            nearby = (dists < 20) & (self._cell_state >= self.STATE_STREAMING)
-            neighbors = np.sum(nearby) - 1
+        # Cells reaching close to their mound pacemaker OR densely crowded become aggregated
+        d_src = np.hypot(
+            self._cell_x[candidates] - self._wave_source_x[candidates],
+            self._cell_y[candidates] - self._wave_source_y[candidates],
+        )
+        active_mask = self._cell_state >= self.STATE_STREAMING
+        active_x = self._cell_x[active_mask]
+        active_y = self._cell_y[active_mask]
 
-            if neighbors >= 6:
-                self._cell_state[i] = self.STATE_AGGREGATED
+        dx = active_x[None, :] - self._cell_x[candidates][:, None]
+        dy = active_y[None, :] - self._cell_y[candidates][:, None]
+        neighbors = np.sum((dx * dx + dy * dy) < (20.0 ** 2), axis=1) - 1
+        # Only aggregate once a cell actually arrives near its mound/SLM center
+        # (prevents mid-stream cells from stalling prematurely!)
+        to_agg = candidates[((d_src < 28.0) & (neighbors >= 4)) | (d_src < 14.0)]
+        if len(to_agg) > 0:
+            self._cell_state[to_agg] = self.STATE_AGGREGATED
 
     def step_autonomous(self, dt: float = 1.0):
         """Background dynamics — SLM mask is cached between snaps."""
         self.step(dt)
 
     # ── Rendering ──
-
-    def _cell_shape(self, i: int) -> tuple:
-        """Return (major_axis, minor_axis, angle_deg) for cell i.
-
-        Streaming cells elongate along their heading (real Dictyostelium
-        stretch from ~10µm round to ~15-20µm polarized during chemotaxis).
-        Excited cells momentarily round up (cAMP response).
-        """
-        r = max(2, self._s(self._cell_size[i]))
-        angle = self._cell_heading[i] * 180 / np.pi
-
-        if self._cell_state[i] == self.STATE_AGGREGATED:
-            r = int(r * 1.3)
-            aspect = 0.7 + 0.15 * abs(np.sin(i * 0.37))
-        elif self._cell_state[i] == self.STATE_STREAMING:
-            if self._cell_excited[i]:
-                aspect = 0.8
-            else:
-                aspect = 0.45 + 0.1 * abs(np.sin(i * 0.37))
-            r = int(r * 1.15)
-        else:
-            aspect = 0.6 + 0.3 * abs(np.sin(self._cell_heading[i] + i * 0.1))
-
-        axes = (r, max(2, int(r * aspect)))
-        return axes, angle
-
-    def _amoeboid_contour(self, i: int) -> np.ndarray | None:
-        """Generate irregular amoeboid contour with pseudopod bumps.
-
-        Real Dictyostelium cells have 1-3 pseudopods extending from an
-        irregular cell body — NOT smooth ellipses. This creates a polygon
-        contour with bumps along the leading edge.
-        Returns int32 array of shape (N, 1, 2) for cv2.fillPoly, or None if
-        cell is too small at current scale.
-        """
-        axes, angle_deg = self._cell_shape(i)
-        major, minor = axes
-        if major < 3:
-            return None
-
-        angle_rad = angle_deg * np.pi / 180.0
-        cx = self._s(self._cell_x[i])
-        cy = self._s(self._cell_y[i])
-
-        # Per-cell deterministic seed for consistent shape per cell
-        seed_val = (i * 7919 + 3571) & 0xFFFFFF
-        local_rng = np.random.default_rng(seed_val)
-
-        # Base ellipse with angular perturbation
-        n_pts = 24
-        theta = np.linspace(0, 2 * np.pi, n_pts, endpoint=False)
-
-        # Radial perturbation: smooth bumps for pseudopods
-        # Streaming/vegetative cells get 1-3 pseudopod lobes
-        state = self._cell_state[i]
-        if state == self.STATE_AGGREGATED:
-            # Compact in mound — minimal perturbation
-            n_lobes = 0
-            perturb_amp = 0.08
-        elif state == self.STATE_STREAMING:
-            # Leading pseudopod at front + smaller lateral ones
-            n_lobes = 1 + int(local_rng.random() < 0.4)  # 1-2 lobes
-            perturb_amp = 0.20
-        else:
-            # Vegetative: 1-3 pseudopods, more irregular
-            n_lobes = 1 + int(local_rng.random() * 2.5)  # 1-3 lobes
-            perturb_amp = 0.25
-
-        # Smooth base perturbation (general irregularity)
-        r_perturb = np.ones(n_pts)
-        harmonics = local_rng.normal(0, perturb_amp, 4)
-        phases = local_rng.uniform(0, 2 * np.pi, 4)
-        for h_idx in range(4):
-            freq = h_idx + 2
-            r_perturb += harmonics[h_idx] * np.cos(freq * theta + phases[h_idx])
-
-        # Add pseudopod lobes (bumps in specific directions)
-        for lobe in range(n_lobes):
-            if lobe == 0:
-                # Leading pseudopod: in direction of heading (theta=0 in cell frame)
-                lobe_angle = 0.0 + local_rng.normal(0, 0.3)
-                lobe_width = 0.6  # radians
-                lobe_height = 0.35 + local_rng.random() * 0.2
-            else:
-                # Lateral pseudopods
-                lobe_angle = local_rng.uniform(-np.pi, np.pi)
-                lobe_width = 0.5
-                lobe_height = 0.15 + local_rng.random() * 0.15
-
-            # Smooth bump using cos²
-            d_angle = np.arctan2(np.sin(theta - lobe_angle),
-                                 np.cos(theta - lobe_angle))
-            bump = np.maximum(0, np.cos(d_angle / lobe_width * np.pi / 2)) ** 2
-            bump[np.abs(d_angle) > lobe_width] = 0
-            r_perturb += bump * lobe_height
-
-        # Construct contour in cell-local frame, then rotate
-        rx = major * r_perturb * np.cos(theta)
-        ry = minor * r_perturb * np.sin(theta)
-
-        # Rotate to heading
-        cos_a, sin_a = np.cos(angle_rad), np.sin(angle_rad)
-        px = cx + (rx * cos_a - ry * sin_a)
-        py = cy + (rx * sin_a + ry * cos_a)
-
-        pts = np.stack([px, py], axis=-1).astype(np.int32)
-        return pts.reshape(-1, 1, 2)
-
-    def _compute_od_wave_overlay(self) -> np.ndarray | None:
-        """Compute analytical OD wave rings for dark-field visualization.
-
-        Real Dictyostelium dark-field OD waves (Siegert/Weijer 1991,
-        Cell Sci 93:325; Lee et al 1996, Curr Biol 5:1119) appear as
-        narrow expanding annular bands ~50-100 µm wide, NOT filled
-        discs.  Profile across the wavefront (radially):
-
-          ahead of front (delta < 0):   small dark dip from cell cringe
-          AT the front (delta ≈ 0):     bright peak from cell elongation
-          behind front (delta > 0):     narrow bright trail decaying
-                                        fast (refractory recovery)
-
-        We model the wavefront as a TIGHT Gaussian centered on delta=0
-        (so brightness lives in a band ~ring_width wide on both sides
-        of the front, not a filled half-disc inward).  A small dark
-        precursor sits just ahead.
-
-        Wave collision annihilation: each pixel is assigned to its
-        nearest pacemaker (Voronoi territory) and only renders waves
-        from that pacemaker, creating natural collision boundaries.
-
-        Computed at world resolution, then upscaled.
-
-        Returns internal-resolution float32 image, or None.
-        """
-        if not self._pulse_history:
-            return None
-
-        s = self.internal_scale
-        h, w = self.height, self.width
-
-        yy, xx = np.ogrid[0:h, 0:w]
-
-        # --- Build soft pacemaker territory weights (no hard angular
-        # Voronoi cuts: real cAMP wave collisions destructively
-        # interfere over a finite distance, not at a sharp polygon
-        # edge). Each pacemaker gets a per-pixel weight = softmax over
-        # negative squared-distances. The temperature controls how
-        # tightly each pacemaker dominates its own basin; large
-        # temperature ⇒ fully shared, small ⇒ hard Voronoi. We pick a
-        # temperature on the order of (territory_radius / 6)² so the
-        # transition zone is ~1/3 of a typical territory radius wide.
-        pm_positions = []
-        pm_lookup = {}
-        for px, py, _pt in self._pulse_history:
-            key = (round(px, 1), round(py, 1))
-            if key not in pm_lookup:
-                pm_lookup[key] = len(pm_positions)
-                pm_positions.append((px, py))
-
-        n_pm = len(pm_positions)
-        if n_pm == 1:
-            soft_territory = np.ones((1, h, w), dtype=np.float32)
-        else:
-            # Stack squared distances per pacemaker
-            d2_stack = np.empty((n_pm, h, w), dtype=np.float32)
-            for pm_idx, (px, py) in enumerate(pm_positions):
-                d2_stack[pm_idx] = (
-                    ((xx - px).astype(np.float32)) ** 2 +
-                    ((yy - py).astype(np.float32)) ** 2
-                )
-            # Softmax over negative scaled squared-distance with a
-            # temperature ~(W/8)² so the seam transition spans ~W/8 px
-            # on either side of the equidistant locus.
-            T = (self.width / 8.0) ** 2
-            scaled = -d2_stack / T
-            # Numerical stability: subtract max across pacemakers
-            scaled -= scaled.max(axis=0, keepdims=True)
-            exps = np.exp(scaled)
-            soft_territory = exps / np.maximum(exps.sum(axis=0, keepdims=True), 1e-6)
-
-        # --- Render waves, respecting territories ---
-        overlay = np.zeros((h, w), dtype=np.float32)
-        # Tight band: full bright FWHM ~ 2.355 * ring_sigma.
-        # ring_width=30 → leading ring_sigma=12 → FWHM≈28 px.
-        ring_sigma = self._wave_ring_width / 2.5
-        # Asymmetric trail: brightness behind the front decays a bit
-        # slower than ahead (refractory recovery is gradual).
-        trail_sigma = self._wave_ring_width / 1.6
-        # Narrow dark precursor just ahead of the front.
-        precursor_sigma = self._wave_ring_width / 3.5
-
-        for px, py, pt in self._pulse_history:
-            dt_elapsed = self._time - pt
-            if dt_elapsed < 0.5:
-                continue
-
-            front_r = dt_elapsed * self._wave_speed
-
-            dist = np.sqrt(
-                ((xx - px).astype(np.float32)) ** 2 +
-                ((yy - py).astype(np.float32)) ** 2
-            )
-
-            delta = front_r - dist  # >0 inside (behind) front, <0 outside (ahead)
-
-            # Bright wavefront: Gaussian centered on delta=0, with the
-            # trailing side (delta > 0) using a wider sigma to mimic the
-            # asymmetric refractory tail.
-            sigma_band = np.where(delta >= 0, trail_sigma, ring_sigma).astype(np.float32)
-            bright = np.exp(-0.5 * (delta / sigma_band) ** 2)
-
-            # Dark precursor: only just ahead of the front (delta<0)
-            dark = np.exp(-0.5 * (delta / precursor_sigma) ** 2)
-            dark *= (delta < 0).astype(np.float32)
-
-            ring = bright * 18.0 - dark * 5.0
-
-            # Radial brightness falloff (light scattering attenuates
-            # over distance) — gentle so distant rings stay visible.
-            ring *= np.exp(-dist / (self.width * 1.2))
-            # Age decay
-            ring *= np.exp(-dt_elapsed / (self._pulse_period * 5))
-
-            key = (round(px, 1), round(py, 1))
-            pm_idx = pm_lookup[key]
-            # Soft-territory weighting blends adjacent waves smoothly
-            # along their collision zone instead of cutting them at a
-            # hard angular boundary.
-            overlay += ring * soft_territory[pm_idx]
-
-        overlay = np.clip(overlay, -6, 22)
-
-        # Upscale to internal resolution
-        if s > 1:
-            overlay = cv2.resize(overlay, (self._iw, self._ih),
-                                 interpolation=cv2.INTER_LINEAR)
-        return overlay
-
-    def _render_darkfield(self) -> np.ndarray:
-        """Render dark-field: cells as bright scattering objects on dark background.
-
-        Real dark-field Dictyostelium imaging:
-        - Dark substrate with faint agar texture (position-seeded)
-        - OD waves as broad brightness modulation bands
-        - Individual cells scatter light → bright edges, dimmer centers
-        - Nucleus visible as darker region within bright cell body
-        - Streaming cells connected by pseudopod extensions
-        - Excited cells momentarily brighter (cringe/rounding increases scattering)
-        """
-        s = self.internal_scale
-
-        # 1. Agar substrate: position-seeded heterogeneous texture
-        # Real dark-field on a Dicty/agar plate is NOT uniform — there are:
-        #   - large slow brightness variations (refractive-index streaks,
-        #     uneven lawn density)
-        #   - sparse debris specks (bacterial fragments, dust)
-        #   - occasional micro-bubbles trapped in agar (faint bright rings)
-        #   - rare scratches from inoculation
-        img = self._render_agar_substrate()
-
-        # 2. OD wave overlay
-        if self._pulse_history:
-            wave_overlay = self._compute_od_wave_overlay()
-            if wave_overlay is not None:
-                img += wave_overlay
-
-        # 3. Draw pseudopod streams UNDER cells (so cells draw on top)
-        self._draw_streams(img)
-
-        # 4. Draw cells with dark-field scattering and internal structure
-        for i in range(self.n_cells):
-            cx = self._s(self._cell_x[i])
-            cy = self._s(self._cell_y[i])
-            axes, angle_deg = self._cell_shape(i)
-
-            # Base scattering intensity depends on state
-            if self._cell_state[i] == self.STATE_AGGREGATED:
-                body_int = 160
-                edge_int = 210
-            elif self._cell_state[i] == self.STATE_STREAMING:
-                body_int = 130 if not self._cell_excited[i] else 160
-                edge_int = 180 if not self._cell_excited[i] else 210
-            else:
-                body_int = 85 if not self._cell_excited[i] else 115
-                edge_int = 120 if not self._cell_excited[i] else 155
-
-            contour = self._amoeboid_contour(i)
-            if contour is not None:
-                # Fill cell body
-                cv2.fillPoly(img, [contour], float(body_int))
-
-                # Per-cell granularity: 5-9 small bright/dim refractile
-                # vesicles + food-vacuole specks scattered inside the
-                # body. Real DF Dictyostelium cytoplasm shows internal
-                # contrast — granules and vacuoles scatter light.
-                # Without these, the body fill looks like a flat painted
-                # disc — a cheap-fakes signal.
-                cell_rng = np.random.default_rng(int(i) * 631 + 13)
-                n_grain = int(cell_rng.integers(5, 10))
-                ang_rad = angle_deg * np.pi / 180.0
-                cos_a, sin_a = np.cos(ang_rad), np.sin(ang_rad)
-                gx_local = cell_rng.uniform(-0.7, 0.7, n_grain) * axes[0]
-                gy_local = cell_rng.uniform(-0.7, 0.7, n_grain) * axes[1]
-                gx = cx + (gx_local * cos_a - gy_local * sin_a)
-                gy = cy + (gx_local * sin_a + gy_local * cos_a)
-                # Mix of brighter (refractile vesicles) and dimmer
-                # (food vacuoles) granules.
-                grain_signs = cell_rng.choice([-1.0, 1.0], n_grain,
-                                              p=[0.4, 0.6])
-                grain_amp = cell_rng.uniform(0.20, 0.45, n_grain)
-                grain_int = body_int + grain_signs * grain_amp * body_int
-                grain_r = max(1, int(s * 0.55))
-                for gx_i, gy_i, gi in zip(gx, gy, grain_int):
-                    cv2.circle(
-                        img,
-                        (int(gx_i), int(gy_i)),
-                        grain_r,
-                        float(np.clip(gi, 0, 255)),
-                        -1,
-                        lineType=cv2.LINE_AA,
-                    )
-
-                # Bright edge (dark-field: edges scatter more) — vary
-                # along the contour so the outline is brighter on the
-                # leading edge (where the cell is pushing forward and
-                # piling up cortex) and dimmer on the trailing edge.
-                # Avoids the uniform painted-outline look.
-                pts = contour.reshape(-1, 2).astype(np.float32)
-                # angle of each contour point relative to cell heading
-                vx = pts[:, 0] - cx
-                vy = pts[:, 1] - cy
-                pt_angle = np.arctan2(vy, vx) - ang_rad
-                # leading-edge brightness boost (cos ~ 1 ahead, -1 behind)
-                edge_mod = 1.0 + 0.20 * np.cos(pt_angle)
-                # add small per-point jitter so the line isn't perfectly
-                # smooth in intensity
-                edge_mod *= cell_rng.uniform(0.85, 1.05, len(pts))
-                # Draw outline as a series of short segments with varying
-                # intensity rather than a single uniform polylines call.
-                for k in range(len(pts)):
-                    p1 = pts[k]
-                    p2 = pts[(k + 1) % len(pts)]
-                    seg_int = float(min(255.0, edge_int * edge_mod[k]))
-                    cv2.line(
-                        img,
-                        (int(p1[0]), int(p1[1])),
-                        (int(p2[0]), int(p2[1])),
-                        seg_int,
-                        max(1, s // 2),
-                        lineType=cv2.LINE_AA,
-                    )
-
-                # Outer bright halo (scattering fringe) — keep but
-                # modulate the same way for visual consistency.
-                halo_pts = contour.copy().astype(np.float64)
-                centroid = halo_pts.mean(axis=0)
-                halo_pts = centroid + (halo_pts - centroid) * 1.15
-                halo_pts_i = halo_pts.astype(np.int32).reshape(-1, 2)
-                halo_int_base = float(min(255, edge_int * 1.1))
-                for k in range(len(halo_pts_i)):
-                    p1 = halo_pts_i[k]
-                    p2 = halo_pts_i[(k + 1) % len(halo_pts_i)]
-                    cv2.line(
-                        img,
-                        (int(p1[0]), int(p1[1])),
-                        (int(p2[0]), int(p2[1])),
-                        halo_int_base * float(edge_mod[k]),
-                        1,
-                        lineType=cv2.LINE_AA,
-                    )
-
-                # Nucleus: darker irregular oval near cell center.
-                # Real Dicty nuclei in DF show as a soft dark patch — not
-                # a perfect dot. Use rotated ellipse with per-cell
-                # eccentricity + small angle jitter so neighbouring
-                # cells don't show identical dot geometry.
-                nuc_r = max(2, int(min(axes) * 0.35))
-                nuc_ox = int(-np.cos(ang_rad) * axes[0] * 0.1)
-                nuc_oy = int(-np.sin(ang_rad) * axes[0] * 0.1)
-                nuc_int = body_int * 0.6
-                nuc_axes = (
-                    nuc_r,
-                    max(2, int(nuc_r * cell_rng.uniform(0.55, 0.85))),
-                )
-                cv2.ellipse(
-                    img,
-                    (cx + nuc_ox, cy + nuc_oy),
-                    nuc_axes,
-                    float(angle_deg + cell_rng.uniform(-25, 25)),
-                    0,
-                    360,
-                    float(nuc_int),
-                    -1,
-                    lineType=cv2.LINE_AA,
-                )
-            else:
-                # Fallback for very small cells: simple circle
-                r = max(2, axes[0])
-                cv2.circle(img, (cx, cy), r, float(body_int), -1)
-                cv2.circle(img, (cx, cy), r + 1, float(edge_int), 1)
-
-        return np.clip(img, 0, 255).astype(np.uint8)
-
-    def _render_agar_substrate(self) -> np.ndarray:
-        """Render heterogeneous agar substrate as the dark-field background.
-
-        Position-seeded so the substrate is consistent across frames within
-        the same world. Real dark-field plate substrates show:
-          - low-frequency refractive index streaks (~50-100 px scale)
-          - sparse debris specks (~3-5 px bright dots, density ~0.0005/px²)
-          - rare micro-bubble rings (faint bright circles ~10-20 px radius)
-          - occasional scratches (thin bright lines from inoculation)
-        """
-        sub_rng = np.random.default_rng(12345)
-
-        # 1. Multi-octave background: very-low-freq drift + medium texture
-        # Very low frequency drift (refractive index variation): ~100 px scale
-        very_coarse = sub_rng.normal(
-            0, 4.0, (self.height // 16, self.width // 16)
-        ).astype(np.float32)
-        very_coarse = cv2.resize(
-            very_coarse, (self._iw, self._ih), interpolation=cv2.INTER_CUBIC
-        )
-        # Medium frequency (microscale agar texture): ~16 px scale
-        bg_coarse = sub_rng.normal(
-            22, 2.0, (self.height // 4, self.width // 4)
-        ).astype(np.float32)
-        bg_coarse = cv2.resize(
-            bg_coarse, (self._iw, self._ih), interpolation=cv2.INTER_LINEAR
-        )
-        bg_fine = self._noise_rng.normal(
-            0, 1.8, (self._ih, self._iw)
-        ).astype(np.float32)
-        img = np.clip(bg_coarse + bg_fine + very_coarse, 5, 50).astype(np.float64)
-
-        # 2. Sparse debris specks (bacterial fragments / dust)
-        n_debris = max(8, int(self.width * self.height * 0.0006))
-        debris_x = sub_rng.uniform(0, self.width, n_debris)
-        debris_y = sub_rng.uniform(0, self.height, n_debris)
-        debris_r = sub_rng.uniform(0.6, 1.8, n_debris)  # world px
-        debris_int = sub_rng.uniform(35, 65, n_debris)
-        for dx, dy, dr, di in zip(debris_x, debris_y, debris_r, debris_int):
-            cv2.circle(
-                img,
-                (int(dx * self.internal_scale), int(dy * self.internal_scale)),
-                max(1, int(dr * self.internal_scale)),
-                float(di),
-                -1,
-                lineType=cv2.LINE_AA,
-            )
-
-        # 3. Micro-bubbles: faint bright rings (light refraction)
-        n_bubbles = sub_rng.integers(1, 4)
-        for _ in range(int(n_bubbles)):
-            bx = float(sub_rng.uniform(50, self.width - 50))
-            by = float(sub_rng.uniform(50, self.height - 50))
-            br = float(sub_rng.uniform(8, 20))  # world px
-            ring_int = float(sub_rng.uniform(45, 60))
-            cv2.circle(
-                img,
-                (int(bx * self.internal_scale), int(by * self.internal_scale)),
-                int(br * self.internal_scale),
-                ring_int,
-                max(1, self.internal_scale // 2),
-                lineType=cv2.LINE_AA,
-            )
-
-        # 4. Rare scratches (linear streaks from inoculation loop)
-        if sub_rng.random() < 0.7:
-            sxw = float(sub_rng.uniform(0, self.width))
-            syw = float(sub_rng.uniform(0, self.height))
-            angle = float(sub_rng.uniform(0, 2 * np.pi))
-            length = float(sub_rng.uniform(60, 180))
-            ex = sxw + length * np.cos(angle)
-            ey = syw + length * np.sin(angle)
-            cv2.line(
-                img,
-                (int(sxw * self.internal_scale), int(syw * self.internal_scale)),
-                (int(ex * self.internal_scale), int(ey * self.internal_scale)),
-                float(sub_rng.uniform(32, 42)),
-                max(1, self.internal_scale // 3),
-                lineType=cv2.LINE_AA,
-            )
-
-        return img
-
-    def _draw_streams(self, img: np.ndarray):
-        """Draw tapered pseudopod chains between streaming cells.
-
-        Real Dictyostelium streams form long head-to-tail trains of cells
-        marching toward the aggregation centre — visible as continuous bright
-        lines snaking inward, NOT a sparse mesh of pairwise bridges.
-
-        Strategy: for each streaming cell, find the nearest forward neighbour
-        (closer to wave source) AND the nearest backward neighbour
-        (farther from source). This builds chains that follow the gradient
-        rather than isolated nearest-pair links.
-        """
-        s = self.internal_scale
-        streaming = np.where(
-            (self._cell_state == self.STATE_STREAMING) & self._has_source
-        )[0]
-        if len(streaming) < 2:
-            return
-
-        sx = self._cell_x[streaming]
-        sy = self._cell_y[streaming]
-        src_x = self._wave_source_x[streaming]
-        src_y = self._wave_source_y[streaming]
-
-        # Per-cell distance to its source (used for forward/backward ordering)
-        d_to_src = np.hypot(sx - src_x, sy - src_y)
-
-        max_dist = 22.0       # tighter linkage for chain following
-        drawn = set()
-
-        for idx in range(len(streaming)):
-            dx = sx - sx[idx]
-            dy = sy - sy[idx]
-            dists = np.sqrt(dx * dx + dy * dy)
-            dsrc = np.hypot(src_x - src_x[idx], src_y - src_y[idx])
-            same_field = (dists > 0.1) & (dists < max_dist) & (dsrc < 60)
-            if not np.any(same_field):
-                continue
-
-            # Forward neighbour: closer to source than self (along chain)
-            forward = same_field & (d_to_src < d_to_src[idx])
-            # Backward neighbour: farther from source than self
-            backward = same_field & (d_to_src > d_to_src[idx])
-
-            for mask in (forward, backward):
-                if not np.any(mask):
-                    continue
-                cdists = dists.copy()
-                cdists[~mask] = 1e9
-                neighbour = int(np.argmin(cdists))
-                edge = (min(idx, neighbour), max(idx, neighbour))
-                if edge in drawn:
-                    continue
-                drawn.add(edge)
-                self._draw_one_pseudopod(img, sx[idx], sy[idx],
-                                         sx[neighbour], sy[neighbour], s)
-
-    def _draw_one_pseudopod(self, img, x1w, y1w, x2w, y2w, s):
-        """Draw a tapered, slightly brighter pseudopod link between two cells."""
-        x1, y1 = self._s(x1w), self._s(y1w)
-        x2, y2 = self._s(x2w), self._s(y2w)
-        dx_line = x2 - x1
-        dy_line = y2 - y1
-        length = max(1, np.hypot(dx_line, dy_line))
-        nx, ny = -dy_line / length, dx_line / length
-
-        # Slightly thicker chains so they read as continuous lines
-        w_end = max(1, s * 1.0)
-        w_mid = max(1, s * 0.45)
-        mx, my = (x1 + x2) / 2, (y1 + y2) / 2
-
-        pts = np.array(
-            [
-                [x1 + nx * w_end, y1 + ny * w_end],
-                [mx + nx * w_mid, my + ny * w_mid],
-                [x2 + nx * w_end, y2 + ny * w_end],
-                [x2 - nx * w_end, y2 - ny * w_end],
-                [mx - nx * w_mid, my - ny * w_mid],
-                [x1 - nx * w_end, y1 - ny * w_end],
-            ],
-            dtype=np.int32,
-        ).reshape(-1, 1, 2)
-
-        # Stronger contrast vs bg=22 → stream_int 75 (~30% range)
-        stream_int = 75.0
-        cv2.fillPoly(img, [pts], stream_int)
-        # Bright pseudopod edge — close to cell-edge intensity
-        cv2.polylines(img, [pts], True, 95.0, max(1, s // 3),
-                      lineType=cv2.LINE_AA)
-
-    def _render_gfp(self) -> np.ndarray:
-        """Render GFP fluorescence: cytoplasmic GFP in GFP+ cells.
-
-        GFP is a cytoplasmic marker — nucleus appears as dark hole inside
-        bright cell body.  Cell shape uses amoeboid contour. Per-cell
-        brightness heterogeneity from expression level variation.
-
-        v3: lift base intensity (was below internal-PSF + downsample noise
-        floor at 10x → invisible) and add a wider OOF halo so cells survive
-        the internal_scale=4 downsample. Use np.random.default_rng(idx) for
-        per-cell expression — hash(small_int)==int collapses heterogeneity.
-
-        v5: replaced banded dual-fillPoly halo (visible step contours
-        readable as cheap-fakes) with a single body draw + Gaussian-blurred
-        glow layer composited back in. The blurred halo gives smooth
-        radial falloff — no flat-color polygon edges. Also adds per-cell
-        cytoplasmic granularity (vesicles / autofluorescent specks) so the
-        body isn't a uniformly-filled blob.
-        """
-        s = self.internal_scale
-        img = np.zeros((self._ih, self._iw), dtype=np.float64)
-        # Separate body buffer used to synthesise the glow halo without
-        # introducing nested fillPoly contour bands.
-        body_layer = np.zeros((self._ih, self._iw), dtype=np.float32)
-
-        # Slightly higher autofluorescence (real Dicty has 500-650 nm
-        # autofluorescence overlapping GFP — cells emerge from a dim haze,
-        # not from black).
-        bg = self._noise_rng.normal(8, 1.4, (self._ih, self._iw)).astype(np.float64)
-        img += np.clip(bg, 0, 16)
-
-        for i in range(self.n_cells):
-            if not self._cell_gfp[i]:
-                continue
-            cx = self._s(self._cell_x[i])
-            cy = self._s(self._cell_y[i])
-
-            # Per-cell expression heterogeneity (proper RNG, not hash(int))
-            cell_rng = np.random.default_rng(int(i) * 911 + 7)
-            # Lognormal-like: most cells near 1.0, some bright outliers
-            expr_var = float(np.clip(cell_rng.lognormal(0.0, 0.45), 0.35, 2.4))
-
-            if self._cell_state[i] == self.STATE_AGGREGATED:
-                intensity = 240 * expr_var
-            elif self._cell_state[i] == self.STATE_STREAMING:
-                intensity = 215 * expr_var
-            else:
-                intensity = 185 * expr_var
-
-            contour = self._amoeboid_contour(i)
-            if contour is not None:
-                # Single-layer cell body — draw into body_layer (then a
-                # Gaussian blur of body_layer provides the smooth halo).
-                cv2.fillPoly(body_layer, [contour], float(intensity))
-
-                # Per-cell cytoplasmic granularity: 4-7 small bright/dim
-                # spots scattered inside the contour to break the flat
-                # body fill. Real Dicty cytoplasm shows vesicles, food
-                # vacuoles, granules — never a uniform fluorescent disc.
-                axes, angle_deg = self._cell_shape(i)
-                n_grain = int(cell_rng.integers(4, 8))
-                # Sample inside an inscribed ellipse around the cell
-                ang = angle_deg * np.pi / 180.0
-                cos_a, sin_a = np.cos(ang), np.sin(ang)
-                gx_local = cell_rng.uniform(-0.7, 0.7, n_grain) * axes[0]
-                gy_local = cell_rng.uniform(-0.7, 0.7, n_grain) * axes[1]
-                gx = cx + (gx_local * cos_a - gy_local * sin_a)
-                gy = cy + (gx_local * sin_a + gy_local * cos_a)
-                grain_int = cell_rng.uniform(-0.30, 0.25, n_grain) * intensity
-                grain_r = max(1, int(s * 0.5))
-                for gx_i, gy_i, gi in zip(gx, gy, grain_int):
-                    cv2.circle(
-                        body_layer,
-                        (int(gx_i), int(gy_i)),
-                        grain_r,
-                        float(intensity + gi),
-                        -1,
-                        lineType=cv2.LINE_AA,
-                    )
-
-                # Nuclear exclusion: GFP doesn't enter nucleus → dark hole
-                # Slight per-cell nucleus aspect / offset to avoid a
-                # perfectly-circular dot every time.
-                nuc_r = max(2, int(min(axes) * 0.35))
-                nuc_ox = int(-cos_a * axes[0] * 0.1)
-                nuc_oy = int(-sin_a * axes[0] * 0.1)
-                # Elliptical nucleus, oriented along cell heading.
-                nuc_axes = (
-                    nuc_r,
-                    max(2, int(nuc_r * cell_rng.uniform(0.55, 0.85))),
-                )
-                nuc_int = intensity * 0.15  # residual fluorescence in nucleus
-                cv2.ellipse(
-                    body_layer,
-                    (cx + nuc_ox, cy + nuc_oy),
-                    nuc_axes,
-                    float(angle_deg + cell_rng.uniform(-15, 15)),
-                    0,
-                    360,
-                    float(nuc_int),
-                    -1,
-                    lineType=cv2.LINE_AA,
-                )
-            else:
-                # Fallback for very small cells: simple disc, no halo bands.
-                r = max(2, self._cell_shape(i)[0][0])
-                cv2.circle(body_layer, (cx, cy), r, float(intensity), -1,
-                           lineType=cv2.LINE_AA)
-
-        # Gaussian halo from blurred body layer — gives smooth radial
-        # falloff without visible polygon contour bands. PSF blur in the
-        # OpticalPipeline further smooths viewport-scale.
-        # Radius matches old ×1.75 outer halo footprint.
-        halo_sigma_outer = max(1.0, s * 2.2)
-        halo_sigma_inner = max(1.0, s * 1.0)
-        outer_halo = cv2.GaussianBlur(
-            body_layer, (0, 0), halo_sigma_outer,
-            borderType=cv2.BORDER_REFLECT,
-        )
-        inner_halo = cv2.GaussianBlur(
-            body_layer, (0, 0), halo_sigma_inner,
-            borderType=cv2.BORDER_REFLECT,
-        )
-        # Total contribution: original body + smooth glow. Halo amplitudes
-        # tuned so 10x p95 stays ≥10% of dynamic range (was the v3-v4
-        # rationale) but no flat polygon contours. Stronger inner halo
-        # makes individual cells survive the 4× downsample at low mag
-        # without restoring the banded fillPoly artefact.
-        img += body_layer.astype(np.float64)
-        img += outer_halo.astype(np.float64) * 0.55
-        img += inner_halo.astype(np.float64) * 0.95
-
-        return np.clip(img, 0, 255).astype(np.uint8)
-
-    def _render_camp(self) -> np.ndarray:
-        """Render cAMP reporter: per-cell baseline + diffusing field + wavefront band.
-
-        Real Flamindo2 / Epac-FRET cAMP reporters in Dictyostelium show
-        outwardly propagating wave bands matching the OD waves
-        (Hashimura et al 2019 Comm Biol 2:34; Kuwayama 2018 Comm Biol).
-        We composite three contributions:
-          1. constitutive cytoplasmic reporter on every cell (so cells
-             stay visible between waves — Flamindo2 is expressed even
-             at baseline cAMP, just dim)
-          2. diffusing field from recently-excited cells
-          3. propagating OD-wave overlay (the bright wavefront band)
-
-        Background has low autofluorescence noise.
-
-        v5: smoothed two artefacts that read as 'rendered' rather than
-        'imaged':
-          - per-cell field deposits showed visible 4×4-px square blocks
-            after INTER_LINEAR upscale from the field_scale=4 grid →
-            blur the field at native resolution before upscale and use
-            INTER_CUBIC.
-          - hard angular boundaries between Voronoi pacemaker
-            territories in the OD overlay → soften by adding a small
-            Gaussian blur on the wavefront sum so neighbouring waves
-            fade into each other instead of meeting at a polygon edge.
-
-        v8: two surviving cheap-fakes after the b49f839 fluo MAX cap
-        lift:
-          - cells were INVISIBLE in the cAMP-reporter channel between
-            waves (raw max ~5 cnt at 40x on a real cell at t=0).
-            Real Flamindo2-expressing Dicty has constitutive cytoplasmic
-            reporter visible at baseline cAMP. Add per-cell baseline
-            body fill (~80 cnt body, brighter when excited) so cells
-            stay visible.
-          - peak cAMP signal during a wavefront passage maxed at ~176
-            cnt (wave_pos clipped at 22 × scale 8) — well below the 230
-            ceiling the fluo MAX fix unlocked. Bump wave overlay scale
-            to 12.0 and lift active-cell amplitude on excited cells so
-            peak passage hits saturation. Validates Hashimura 2019
-            Flamindo2 movies where the wavefront band saturates the
-            sensor at peak.
-        """
-        s = self.internal_scale
-
-        # ── 1. Per-cell baseline reporter (constitutive Flamindo2) ──
-        # Cells are visible between waves at baseline cAMP. Excited
-        # cells (currently firing) are brighter than non-excited.
-        body_layer = np.zeros((self._ih, self._iw), dtype=np.float32)
-        for i in range(self.n_cells):
-            cx = self._s(self._cell_x[i])
-            cy = self._s(self._cell_y[i])
-            cell_rng = np.random.default_rng(int(i) * 1373 + 11)
-            # Lognormal expression heterogeneity (Flamindo2 expression
-            # varies cell-to-cell after transfection).
-            expr_var = float(np.clip(cell_rng.lognormal(0.0, 0.40), 0.4, 2.2))
-            if self._cell_excited[i]:
-                base_int = 175 * expr_var  # firing cell: bright
-            elif self._cell_state[i] == self.STATE_AGGREGATED:
-                base_int = 105 * expr_var  # mound cell
-            elif self._cell_state[i] == self.STATE_STREAMING:
-                base_int = 90 * expr_var
-            else:
-                base_int = 70 * expr_var   # quiescent cell
-
-            contour = self._amoeboid_contour(i)
-            if contour is not None:
-                cv2.fillPoly(body_layer, [contour], float(base_int))
-                # Nuclear exclusion: dim hole inside cell (Flamindo2 is
-                # cytoplasmic; nucleoplasm has lower reporter signal).
-                axes, angle_deg = self._cell_shape(i)
-                nuc_r = max(2, int(min(axes) * 0.32))
-                ang = angle_deg * np.pi / 180.0
-                nuc_axes = (
-                    nuc_r,
-                    max(2, int(nuc_r * cell_rng.uniform(0.55, 0.85))),
-                )
-                cv2.ellipse(
-                    body_layer,
-                    (cx, cy),
-                    nuc_axes,
-                    float(angle_deg + cell_rng.uniform(-15, 15)),
-                    0, 360,
-                    float(base_int * 0.35),
-                    -1,
-                    lineType=cv2.LINE_AA,
-                )
-            else:
-                r = max(2, self._s(self._cell_size[i]))
-                cv2.circle(body_layer, (cx, cy), r, float(base_int), -1,
-                           lineType=cv2.LINE_AA)
-
-        # Soft glow halo so cells survive 4× downsample at 10x without
-        # banded fillPoly artefacts (same trick as the GFP renderer).
-        glow = cv2.GaussianBlur(
-            body_layer, (0, 0), max(1.0, s * 1.6),
-            borderType=cv2.BORDER_REFLECT,
-        )
-
-        # ── 2. Diffusing field from recently-excited cells ──
-        # Pre-blur at NATIVE field resolution to round off the 1-cell box
-        # deposits so they don't appear as pixel squares post-upscale.
-        field_smooth = cv2.GaussianBlur(
-            self._camp.astype(np.float32), (0, 0), 1.2,
-            borderType=cv2.BORDER_REFLECT,
-        )
-        field_norm = np.clip(field_smooth * self._camp_reporter_gain / 8.0, 0, 1.0)
-        field_8bit = (field_norm * 200).astype(np.float32)
-        field_up = cv2.resize(field_8bit, (self._iw, self._ih),
-                              interpolation=cv2.INTER_CUBIC)
-
-        # Compose: cell bodies + soft glow + diffusing field.
-        img = body_layer + glow * 0.45 + field_up
-
-        # ── 3. Wavefront band (propagating ring) ──
-        # Mirrors OD overlay so the reporter shows the same expanding
-        # rings. Only the bright (positive) part is used; the precursor
-        # dark dip is OD-specific (cell rounding) and not a reporter
-        # feature.
-        wave = self._compute_od_wave_overlay()
-        if wave is not None:
-            wave_pos = np.maximum(wave, 0).astype(np.float32)
-            # Soften Voronoi territory seams: small Gaussian feather so
-            # waves from adjacent pacemakers blend into each other along
-            # the collision boundary instead of meeting at a hard edge.
-            wave_pos = cv2.GaussianBlur(
-                wave_pos, (0, 0), max(1.0, s * 0.75),
-                borderType=cv2.BORDER_REFLECT,
-            )
-            # v8 scale bump: 8.0 → 12.0 so peak (clipped at 22) yields
-            # ~265 cnt → clipped to 255, ensuring wavefront hits sensor
-            # ceiling per Hashimura 2019 Flamindo2 movies.
-            img = img + (wave_pos * 12.0 * self._camp_reporter_gain).astype(np.float32)
-
-        # Autofluorescence + read noise
-        noise = self._noise_rng.normal(0, 1.5, (self.height, self.width)).astype(np.float32)
-        if self.internal_scale > 1:
-            noise = cv2.resize(noise, (self._iw, self._ih),
-                               interpolation=cv2.INTER_LINEAR)
-        img = np.clip(img + noise, 0, 255).astype(np.uint8)
-        return img
 
     def _read_temperature(self):
         temp_state = self.state_devices.get("Temperature", {})
@@ -1337,12 +935,14 @@ class DictyosteliumSim(SimBase):
         except (ValueError, AttributeError):
             pass
 
-    def _render_for_mode(self, mode):
+    def _render_for_mode(self, mode: int) -> np.ndarray:
+        """Render directly into viewport pixels for the requested channel mode."""
+        origin, scale, shape = self._viewport_params()
         if mode == 1:
-            return self._render_gfp()
-        elif mode == 2:
-            return self._render_camp()
-        return self._render_darkfield()
+            return self._renderer.render_gfp(self, origin, scale, shape)
+        if mode == 2:
+            return self._renderer.render_camp(self, origin, scale, shape)
+        return self._renderer.render_darkfield(self, origin, scale, shape)
 
     def _handle_mask(self, mask):
         """Map SLM mask to world coordinates for bPAC optogenetics."""
@@ -1361,50 +961,63 @@ class DictyosteliumSim(SimBase):
     # ── Reset (ResetDevice hook) ──
 
     def reset_sample(self, seed: int | None = None) -> None:
-        """Re-randomize cell positions, pacemakers, cAMP field, etc.
-
-        Triggered by ResetDevice → state=1 ('Trigger'). Returns the sim to
-        a fresh dispersed state with the same constructor distributions
-        (or a new RNG seed if provided). Does NOT recreate the core or
-        re-bind devices.
-        """
+        """Re-randomize cell positions, pacemakers, cAMP field, etc."""
         if seed is not None:
+            new_seed = seed
             self.rng = np.random.default_rng(seed)
             self._noise_rng = np.random.default_rng(seed + 7777)
         else:
-            # Re-seed deterministically off the original seed + a counter
-            # so successive resets don't repeat the same draw.
             self._reset_count = getattr(self, "_reset_count", 0) + 1
             offset = self._reset_count * 9973
-            self.rng = np.random.default_rng(self._seed + offset)
+            new_seed = self._seed + offset
+            self.rng = np.random.default_rng(new_seed)
             self._noise_rng = np.random.default_rng(self._seed + 7777 + offset)
 
-        N = self.n_cells
+        n = self.n_cells
         margin = 30
-        # Re-distribute cells
-        self._cell_x = self.rng.uniform(margin, self.width - margin, N).astype(np.float64)
-        self._cell_y = self.rng.uniform(margin, self.height - margin, N).astype(np.float64)
-        self._cell_state = np.full(N, self.STATE_VEGETATIVE, dtype=np.int32)
-        self._cell_gfp = self.rng.random(N) < 0.7
-        self._cell_size = self.rng.uniform(3.0, 5.0, N)
-        self._cell_heading = self.rng.uniform(0, 2 * np.pi, N)
+        self._cell_x = self.rng.uniform(margin, self.width - margin, n).astype(np.float64)
+        self._cell_y = self.rng.uniform(margin, self.height - margin, n).astype(np.float64)
+        self._cell_state = np.full(n, self.STATE_VEGETATIVE, dtype=np.int32)
+        self._cell_gfp = self.rng.random(n) < 0.7
+        self._cell_size = self.rng.uniform(3.0, 5.0, n)
+        self._cell_heading = self.rng.uniform(0, 2 * np.pi, n)
         self._cell_excited[:] = False
         self._cell_refractory[:] = 0.0
-        self._cell_streaming_time[:] = 0
+        self._cell_streaming_time[:] = 0.0
         self._chemo_dx[:] = 0.0
         self._chemo_dy[:] = 0.0
         self._wave_source_x[:] = 0.0
         self._wave_source_y[:] = 0.0
         self._has_source[:] = False
+
         # Pacemakers
         self._pacemaker_indices = self._select_pacemakers(self._n_pacemakers)
-        self._pacemaker_timer = self.rng.uniform(0, self._pulse_periods, self._n_pacemakers).astype(np.float64)
+        self._pacemaker_anchor_x = (
+            self._cell_x[self._pacemaker_indices].copy()
+            if self._n_pacemakers > 0 else np.array([], dtype=np.float64)
+        )
+        self._pacemaker_anchor_y = (
+            self._cell_y[self._pacemaker_indices].copy()
+            if self._n_pacemakers > 0 else np.array([], dtype=np.float64)
+        )
+        self._pacemaker_timer = self._init_pacemaker_timers(self._pulse_periods)
+        for i, cell_idx in enumerate(self._pacemaker_indices):
+            self._wave_source_x[cell_idx] = self._pacemaker_anchor_x[i]
+            self._wave_source_y[cell_idx] = self._pacemaker_anchor_y[i]
+            self._has_source[cell_idx] = True
         self._pulse_history.clear()
+        self._pulse_chirality_map.clear()
+        self._pulse_period_map.clear()
         self._wave_accum = 0.0
-        # cAMP field
+        self._slm_pulse_cooldown = 0.0
+
+        # cAMP field & mounds
         self._camp[:] = 0.0
-        # Mounds
         self._mound_centers = []
+
+        # Appearance state
+        self._init_appearance_state(new_seed)
+
         # Counters
         self._step_count = 0
         self._time = 0.0
@@ -1452,9 +1065,8 @@ class DictyosteliumSim(SimBase):
         for i in range(len(agg_indices)):
             if assigned[i] >= 0:
                 continue
-            # Seed from this cell, iterate to find cluster center
             cx, cy = ax[i], ay[i]
-            for _ in range(5):  # mean-shift iterations
+            for _ in range(5):
                 dists = np.hypot(ax - cx, ay - cy)
                 mask = dists < radius
                 if not np.any(mask):
@@ -1462,7 +1074,6 @@ class DictyosteliumSim(SimBase):
                 cx = np.mean(ax[mask])
                 cy = np.mean(ay[mask])
 
-            # Assign all cells near final center
             dists = np.hypot(ax - cx, ay - cy)
             near = dists < radius
             unassigned_near = near & (assigned < 0)
@@ -1482,4 +1093,3 @@ class DictyosteliumSim(SimBase):
                 })
 
         return centers
-

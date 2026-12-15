@@ -17,7 +17,7 @@ BACKEND_INFO = {
     "device_effects": {},
     "key_parameters": {
         "parasitemia": "Fraction of infected RBCs (default 0.05)",
-        "n_rbc": "Total red blood cell count (default 2000)",
+        "n_rbc": "Total red blood cell count (default 5000)",
         "hours_per_step": "Hours of parasite development per step (default 2.0)",
     },
 }

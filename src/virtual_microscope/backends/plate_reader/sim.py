@@ -54,6 +54,17 @@ ASSAY_PRESETS = {
         "noise_cv": 0.08,
         "layout": "dose_response",
     },
+    "bradford": {
+        "name": "Coomassie Bradford Protein Assay",
+        "readout": "absorbance",
+        "wavelength_primary": 595,
+        "wavelength_reference": 690,
+        "units": "OD",
+        "blank_value": 0.12,
+        "max_value": 1.6,
+        "noise_cv": 0.05,
+        "layout": "dose_response",
+    },
     "fluorescence": {
         "name": "CellTiter-Glo Luminescence",
         "readout": "luminescence",
@@ -69,6 +80,17 @@ ASSAY_PRESETS = {
         # visible in the heatmap on interior pos-ctrl wells.
         "max_value": 95000,
         "noise_cv": 0.04,  # ~4% multiplicative reader CV (BMG spec)
+        "layout": "dose_response",
+    },
+    "kinase": {
+        "name": "Fluorogenic Kinase Assay",
+        "readout": "fluorescence",
+        "wavelength_primary": 535,
+        "wavelength_reference": 620,
+        "units": "RFU",
+        "blank_value": 180,
+        "max_value": 58000,
+        "noise_cv": 0.045,
         "layout": "dose_response",
     },
 }
@@ -151,12 +173,17 @@ class PlateReaderSim:
         preset = ASSAY_PRESETS.get(assay_type, ASSAY_PRESETS["viability"])
         self._assay_name = preset["name"]
         self._readout = preset["readout"]
+        self._is_absorbance = (self._readout == "absorbance")
+        self._is_luminescence = (self._readout == "luminescence")
         self._wavelength_primary = preset["wavelength_primary"]
         self._wavelength_reference = preset["wavelength_reference"]
         self._units = preset["units"]
         self._blank = preset["blank_value"]
         self._max_val = preset["max_value"]
         self._noise_cv = preset["noise_cv"]
+
+        # Live detector read RNG (for per-snap shot & read noise)
+        self._read_rng = np.random.default_rng(self._seed + 900)
 
         # Experiment
         self._experiment = experiment or DEFAULT_EXPERIMENT
@@ -180,7 +207,7 @@ class PlateReaderSim:
         self._edge_factor = self._make_edge_factor()
         self._reader_gradient = self._make_reader_gradient()
 
-        # Generate plate data (float64 OD / RLU values)
+        # Generate plate data (float64 OD / RLU / RFU values)
         self._plate = np.zeros((N_ROWS, N_COLS), dtype=np.float64)
         self._generate_plate()
 
@@ -188,14 +215,11 @@ class PlateReaderSim:
         self._outliers = []
         self._add_outliers()
 
-        # v3: Well-to-well cross-talk for luminescence (Promega 2019, BMG /
-        # Berthold guides). Bright wells bleed photons into neighbours
-        # through the plate plastic. Negligible for absorbance/fluorescence
-        # — the well is excited by a directional LED and emission decays
-        # within ns; only luminescence has long-lived omnidirectional photon
-        # emission that travels through the well wall.
-        if self._readout == "luminescence":
-            self._plate = self._apply_crosstalk(self._plate)
+        # Well-to-well optical cross-talk through plate plastic / optical bottom.
+        # Strongest on white luminescence plates (1.5-3.5% rook), subtle on
+        # black-walled fluorescence plates (0.3-0.8%) and clear absorbance
+        # plates (0.4-0.9% refractive scatter between adjacent wells).
+        self._plate = self._apply_crosstalk(self._plate)
 
         # v4: Substrate-decay along read order (luminescence only).
         # CellTiter-Glo / BrightGlo / NanoGlo signals decay ~5-10% over a
@@ -206,22 +230,26 @@ class PlateReaderSim:
         # the same true ATP/luciferase concentration. This is the canonical
         # "Z' degraded over a long read" complaint and is independent of
         # edge-effect or reader-gradient (which are spatial, not temporal).
-        if self._readout == "luminescence":
+        if self._is_luminescence:
             self._plate = self._apply_substrate_decay(self._plate)
 
-        # v3: Detector saturation / PMT non-linearity. Real PMTs flatten
-        # near the top of the dynamic range — saturating wells clip to a
-        # ceiling with a tiny amount of jitter from electronics. We push
-        # the brightest wells past the ceiling on purpose by inflating the
-        # max so a few saturating flat-tops show up in the heatmap (the
-        # canonical "your positive controls maxed out" complaint). Applied
-        # in the float domain before _encode_plate so OD-encoded absorbance
-        # also clips at a realistic ceiling, not just at uint16 max.
-        self._plate = self._apply_detector_saturation(self._plate)
+        # Instrument stray light: Beer-Lambert monochromator stray-light
+        # ceiling for absorbance; faint excitation/ambient pedestal for
+        # fluorescence and luminescence.
+        self._plate = self._apply_stray_light(self._plate)
 
-        # Pre-compute encoded plates
+        # Store pre-saturation linear plate for live exposure/intensity scaling
+        self._plate_linear_primary = self._plate.copy()
+
+        # v3: Detector saturation / PMT non-linearity at nominal gain.
+        self._plate = self._apply_detector_saturation(self._plate_linear_primary)
+
+        # Pre-compute reference plate (linear float + nominal encoded uint16)
         self._plate_primary = self._encode_plate(self._plate)
-        self._plate_reference = self._make_reference_plate()
+        self._plate_linear_reference = self._make_reference_plate_linear()
+        self._plate_reference = self._encode_plate(
+            self._apply_detector_saturation(self._plate_linear_reference)
+        )
 
     def _make_edge_factor(self) -> np.ndarray:
         """Per-well multiplier capturing evaporation / edge-temperature loss.
@@ -255,7 +283,7 @@ class PlateReaderSim:
         """
         rng = np.random.default_rng(self._seed + 200)
         factor = np.ones((N_ROWS, N_COLS), dtype=np.float64)
-        absorbance = (self._readout != "luminescence")
+        absorbance = self._is_absorbance
         for r in range(N_ROWS):
             for c in range(N_COLS):
                 d_row = min(r, N_ROWS - 1 - r)
@@ -354,9 +382,8 @@ class PlateReaderSim:
         val = biased * (1.0 + rng.normal(0, cv))
 
         # 2. shot noise sigma proportional to sqrt(signal). Encoded-domain
-        # so we work in units of the assay output (OD or RLU) and convert
-        # via shot_gain.
-        if self._readout == "luminescence":
+        # so we work in units of the assay output (OD, RLU, or RFU).
+        if not self._is_absorbance:
             # 1 cnt = 1 photon to first order; sigma = sqrt(N) in counts.
             shot_sigma = np.sqrt(max(biased, 0.0))
         else:
@@ -370,8 +397,8 @@ class PlateReaderSim:
         val += rng.normal(0, shot_sigma)
 
         # 3. dark-current / read-noise floor
-        if self._readout == "luminescence":
-            dark_floor = 30.0  # ~30 RLU PMT dark count (BMG / Berthold spec)
+        if not self._is_absorbance:
+            dark_floor = 30.0 if self._is_luminescence else 25.0
         else:
             dark_floor = 0.002  # ~0.002 OD photometric noise floor
         val += rng.normal(0, dark_floor)
@@ -467,44 +494,39 @@ class PlateReaderSim:
                     self._outliers.append((row, col))
 
     def _apply_crosstalk(self, plate: np.ndarray) -> np.ndarray:
-        """v3 + v4: Well-to-well cross-talk for luminescence assays.
+        """Anisotropic well-to-well optical cross-talk through plate plastic.
 
         Promega application note (2019), Berthold "Minimizing Crosstalk",
-        BMG LABTECH "What is cross-talk?": white microplates leak 1-5% of
-        each well's signal into each rook-adjacent neighbour, plus ~0.5-1%
-        diagonally, through plate plastic. Black plates lower this by ~10x
-        but our default is the standard white luminescence plate.
+        BMG LABTECH "What is cross-talk?":
+          - White luminescence plates leak 1.5-3.5% into rook-adjacent wells
+            and 0.4-1.2% diagonally through omnidirectional photon scatter.
+          - Black-walled fluorescence plates leak ~0.3-0.8% rook / 0.1-0.3%
+            diagonally through the clear optical bottom window.
+          - Clear absorbance plates show subtle ~0.4-0.8% rook / 0.1-0.25%
+            diagonal refractive scatter between adjacent wells.
 
-        v4: Crosstalk is ANISOTROPIC, not symmetric. Real plates have
-        manufacturing variation: well-wall thickness, polymer scattering
-        properties, and even the carriage-incident angle differ between
-        the four rook neighbours. BMG measurements (TM287 fig 3) show
-        20-40% variation between the four rook-leak ratios for a single
-        bright well. Per-direction (above/below/left/right) leak is
-        sampled independently; the result is a stable plate-wide kernel
-        that is roughly the right magnitude but breaks the symmetry that
-        would let a smart agent cancel leak with a single subtract-the-
-        mean step.
-
-        v4: The kernel is sampled ONCE per plate (not per neighbour),
-        so the asymmetry is a fixed pattern of the instrument — agents
-        could in principle calibrate it with a single bright-well plate.
-        That matches real instruments where the leak pattern IS reproducible
-        across runs.
+        Per-direction leak is sampled independently once per plate to capture
+        real well-wall thickness and carriage-angle anisotropy.
         """
         rng = np.random.default_rng(self._seed + 400)
-        # v4: 4 independent rook-leak fractions (anisotropic).
-        # Range tightened to literature 1.5-3.5% (BMG / Berthold typical
-        # white-plate spec for adjacent wells).
-        leak_above = float(rng.uniform(0.015, 0.035))
-        leak_below = float(rng.uniform(0.015, 0.035))
-        leak_left  = float(rng.uniform(0.015, 0.035))
-        leak_right = float(rng.uniform(0.015, 0.035))
-        # 4 independent diag-leak fractions (smaller, 0.4-1.2% per BMG)
-        diag_NE = float(rng.uniform(0.004, 0.012))
-        diag_NW = float(rng.uniform(0.004, 0.012))
-        diag_SE = float(rng.uniform(0.004, 0.012))
-        diag_SW = float(rng.uniform(0.004, 0.012))
+        if self._is_luminescence:
+            rook_lo, rook_hi = 0.015, 0.035
+            diag_lo, diag_hi = 0.004, 0.012
+        elif self._readout == "fluorescence":
+            rook_lo, rook_hi = 0.003, 0.008
+            diag_lo, diag_hi = 0.001, 0.003
+        else:
+            rook_lo, rook_hi = 0.004, 0.008
+            diag_lo, diag_hi = 0.001, 0.0025
+
+        leak_above = float(rng.uniform(rook_lo, rook_hi))
+        leak_below = float(rng.uniform(rook_lo, rook_hi))
+        leak_left = float(rng.uniform(rook_lo, rook_hi))
+        leak_right = float(rng.uniform(rook_lo, rook_hi))
+        diag_NE = float(rng.uniform(diag_lo, diag_hi))
+        diag_NW = float(rng.uniform(diag_lo, diag_hi))
+        diag_SE = float(rng.uniform(diag_lo, diag_hi))
+        diag_SW = float(rng.uniform(diag_lo, diag_hi))
         kernel = np.array([
             [diag_NW, leak_above, diag_NE],
             [leak_left, 1.0, leak_right],
@@ -522,6 +544,28 @@ class PlateReaderSim:
                             acc += kernel[dr + 1, dc + 1] * plate[rr, cc]
                 out[r, c] = acc
         return out
+
+    def _apply_stray_light(self, plate: np.ndarray) -> np.ndarray:
+        """Model instrument stray light in the optical path.
+
+        - Absorbance: finite monochromator/filter stray-light fraction
+          ``S_stray ~ 0.06-0.14%`` of incident beam compresses very high OD:
+              T_meas = (10^(-OD) + S_stray) / (1 + S_stray)
+              OD_meas = -log10(T_meas)
+        - Luminescence / fluorescence: faint uniform ambient / excitation
+          bleed-through pedestal across the well array.
+        """
+        rng = np.random.default_rng(self._seed + 450)
+        if self._is_absorbance:
+            s_stray = float(rng.uniform(0.0006, 0.0014))
+            trans = (np.power(10.0, -np.clip(plate, 0.0, 6.0)) + s_stray) / (1.0 + s_stray)
+            return -np.log10(np.clip(trans, 1e-6, 1.0))
+        elif self._is_luminescence:
+            pedestal = float(rng.uniform(12.0, 28.0))
+            return plate + pedestal
+        else:
+            pedestal = float(rng.uniform(35.0, 70.0))
+            return plate + pedestal
 
     def _apply_substrate_decay(self, plate: np.ndarray) -> np.ndarray:
         """v4: Time-of-read substrate decay for luminescence assays.
@@ -557,38 +601,37 @@ class PlateReaderSim:
                 decay[r, c] = 1.0 - total_decay * t
         return plate * decay
 
-    def _apply_detector_saturation(self, plate: np.ndarray) -> np.ndarray:
+    def _apply_detector_saturation(
+        self, plate: np.ndarray, rng: np.random.Generator | None = None
+    ) -> np.ndarray:
         """v3: PMT / photodiode saturation near the top of the dynamic range.
 
         Real plate readers (BMG "Enhanced Dynamic Range" page; Promega
         GloMax docs) show flat-top clipping when bright wells exceed the
         detector linear range — analyst response is "lower the gain and
-        re-read." We model this with a soft-knee ceiling at ~92-95% of
-        the assay max, with small per-well electronics jitter so saturated
-        wells aren't all mathematically identical (they cluster within a
-        narrow band ~0.5% wide, which is what the histogram of a saturated
-        plate actually looks like).
+        re-read." We model this with a soft-knee ceiling with small
+        per-well electronics jitter so saturated wells cluster within a
+        narrow ~0.5% band.
         """
-        rng = np.random.default_rng(self._seed + 500)
-        if self._readout == "luminescence":
-            # raw RLU domain, ceiling near uint16 top
+        if rng is None:
+            rng = np.random.default_rng(self._seed + 500)
+        if not self._is_absorbance:
+            # raw RLU / RFU domain, ceiling near uint16 top
             ceiling = 62000.0
             knee = 0.85 * ceiling
         else:
-            # OD domain; max_val ~1.8-2.5; reader linear up to ~OD 3 then
-            # saturates. We saturate ABOVE the assay max (for outliers /
-            # cross-talk-amplified wells) so normal wells are unaffected.
-            ceiling = max(self._max_val * 1.25, 3.0)
-            knee = 0.85 * ceiling
+            # OD domain; linear up to ~OD 3.0-3.5 then smoothly rolls off
+            # toward ADC / photometric stray-light ceiling (~4.5 OD at
+            # elevated exposure/gain so exposure scaling remains monotonic
+            # while saturating wells compress smoothly below 65535).
+            ceiling = max(self._max_val * 1.6, 4.2)
+            knee = 0.78 * ceiling
 
         out = plate.copy()
-        # Soft-knee compression: values above knee get compressed
-        # asymptotically toward ceiling. Adds ~0.5% jitter at saturation.
         mask = out > knee
         if mask.any():
             excess = out[mask] - knee
             head = ceiling - knee
-            # 1 - exp(-x/head) saturates smoothly to head
             compressed = head * (1.0 - np.exp(-excess / head))
             jitter = 1.0 + rng.normal(0.0, 0.005, mask.sum())
             out[mask] = (knee + compressed) * jitter
@@ -598,70 +641,53 @@ class PlateReaderSim:
         """Encode float plate values to uint16.
 
         Absorbance: OD * 10000 (e.g. 1.234 OD → 12340)
-        Luminescence: raw RLU clamped to 0-65535
+        Luminescence / fluorescence: raw RLU / RFU clamped to 0-65535
         """
-        if self._readout == "luminescence":
+        if not self._is_absorbance:
             return np.clip(plate, 0, 65535).astype(np.uint16)
         else:
-            return np.clip(plate * 10000, 0, 65535).astype(np.uint16)
+            return np.clip(plate * 10000.0, 0, 65535).astype(np.uint16)
 
-    def _make_reference_plate(self) -> np.ndarray:
-        """Generate reference wavelength plate.
+    def _make_reference_plate_linear(self) -> np.ndarray:
+        """Generate linear float reference-wavelength plate.
 
-        Reference wavelength has low uniform background (no dose-response
-        pattern) — used for path-length correction.  For luminescence
-        instruments there is no reference, so return the primary plate.
-
-        Critically, reference wavelength sees the SAME geometric biases
-        (edge evaporation, path-length, meniscus) as the primary — that's
-        why the dual-wavelength path-length correction works.  So we apply
-        the same edge_factor + reader_gradient as the primary plate.
+        Reference wavelength has low uniform background (no strong
+        dose-response) — used for path-length correction. For luminescence
+        instruments there is no reference wavelength, so return primary.
         """
-        if self._readout == "luminescence":
-            return self._plate_primary.copy()
+        if self._is_luminescence:
+            return self._plate_linear_primary.copy()
 
         rng = np.random.default_rng(self._seed + 100)
+        if not self._is_absorbance:
+            # Fluorescence reference channel (e.g. 620 nm background / bleed)
+            base_ref = rng.uniform(120.0, 260.0, (N_ROWS, N_COLS))
+            evap_boost = 1.0 + (1.0 - self._edge_factor) * 0.35
+            ref_val = base_ref * evap_boost * self._reader_gradient
+            leak_mean = float(rng.uniform(0.015, 0.03))
+            leak_per_well = leak_mean * (1.0 + rng.normal(0, 0.12, (N_ROWS, N_COLS)))
+            ref_val = ref_val + leak_per_well * self._plate_linear_primary
+            ref_val *= 1.0 + rng.normal(0.0, 0.03, (N_ROWS, N_COLS))
+            return np.clip(ref_val, 10.0, None)
+
         # Low OD background with slight noise
         base_od = rng.uniform(0.04, 0.12, (N_ROWS, N_COLS))
-        # Apply the same reader gradient as the primary plate (both
-        # wavelengths share LED/detector path).  For evaporation: edge
-        # wells have higher OD at all wavelengths because the concentrated
-        # medium has a higher path-length absorbance.  Independent of
-        # whether the primary edge_factor is >1 (absorbance) or <1
-        # (fluorescence), evaporation always boosts reference OD.
         if (self._edge_factor > 1.0).any():
-            # Absorbance edge_factor: use it directly (already >1 at edges).
             evap_boost = 1.0 + (self._edge_factor - 1.0) * 0.5
         else:
             evap_boost = 1.0 + (1.0 - self._edge_factor) * 0.5
         ref_od = base_od * evap_boost * self._reader_gradient
-        # v3: spectral leak from primary chromogen. Real chromogens absorb
-        # weakly at the reference wavelength too — e.g. yellow MTT formazan
-        # has ~5-10% of its peak absorbance at 690 nm. So reference OD
-        # rises with TRUE primary signal in dose-response columns. Without
-        # this the reference channel of a real ELISA / MTT plate would be
-        # flat noise; instead it shows a faint shadow of the primary
-        # pattern. The path-length correction step (primary − k*reference)
-        # works because k is small and roughly known per chromogen.
-        # v4b: per-well leak variance — chromogen concentration drift across
-        # the plate means the spectral overlap fraction wobbles ~10-15%
-        # well-to-well. A perfectly uniform leak would let an agent
-        # subtract `0.07 * primary` and recover an artifact-free reference;
-        # the per-well variance breaks that shortcut.
-        # v5: leak_mean tightened from 0.05-0.10 to 0.02-0.04. Real
-        # ELISA HRP/TMB peaks at 450 nm with ~1-3% spectral overlap at
-        # 620 nm reference; MTT formazan ~5% at 690 nm. The 5-10% range
-        # made the reference channel a near-mirror of the primary plate
-        # rather than a faint shadow, which would let an agent extract
-        # the dose-response purely from the reference channel — the
-        # opposite of what dual-wavelength path-length correction is for.
         leak_mean = float(rng.uniform(0.02, 0.04))
         leak_per_well = leak_mean * (1.0 + rng.normal(0, 0.12, (N_ROWS, N_COLS)))
-        ref_od = ref_od + leak_per_well * self._plate
-        # Per-well reader noise (small)
+        ref_od = ref_od + leak_per_well * self._plate_linear_primary
         ref_od *= 1.0 + rng.normal(0.0, 0.04, (N_ROWS, N_COLS))
-        ref_od = np.clip(ref_od, 0.01, None)
-        return self._encode_plate(ref_od)
+        return np.clip(ref_od, 0.01, None)
+
+    def _make_reference_plate(self) -> np.ndarray:
+        """Generate nominal uint16 reference wavelength plate."""
+        return self._encode_plate(
+            self._apply_detector_saturation(self._make_reference_plate_linear())
+        )
 
     # -- SimulationBridge interface --
 
@@ -680,24 +706,57 @@ class PlateReaderSim:
     def set_focal_plane(self, z):
         pass
 
-    def snap_frame(self, mask=None, exposure=50, intensity=100, **kwargs):
+    def snap_frame(self, mask=None, exposure=50.0, intensity=1.0, **kwargs):
         """Return an 8x12 uint16 plate reading.
 
         mode 0: primary wavelength
         mode 1: reference wavelength
+
+        Honors ``exposure`` (nominal 50.0 ms) and ``intensity`` (nominal 1.0):
+          - ``intensity <= 0`` or ``exposure <= 0`` returns a dark reading
+            (electronic dark current + read noise floor only).
+          - Positive exposure / intensity scales the integrated detector signal
+            through soft-knee saturation and heteroscedastic shot + read noise.
         """
         self._update_mode()
 
-        if self.mode == 1:
-            return self._plate_reference.copy()
-        return self._plate_primary.copy()
+        scale = max(0.0, (float(exposure) / 50.0) * float(intensity))
+        rng = self._read_rng
+
+        # Dark frame when shutter closed / lamp off / zero integration
+        if scale <= 0.0:
+            dark = rng.normal(6.0, 2.5, (N_ROWS, N_COLS))
+            return np.clip(dark, 0.0, 65535.0).astype(np.uint16)
+
+        base = self._plate_linear_reference if self.mode == 1 else self._plate_linear_primary
+        scaled = base * scale
+        saturated = self._apply_detector_saturation(scaled, rng=rng)
+
+        # Live per-read heteroscedastic shot noise + electronic read noise.
+        # At lower exposure/intensity, relative shot/read noise naturally rises.
+        if not self._is_absorbance:
+            shot_sigma = np.sqrt(np.maximum(saturated, 0.0)) * 0.5
+            read_sigma = 8.0
+            measured = saturated + rng.normal(0.0, shot_sigma) + rng.normal(0.0, read_sigma, (N_ROWS, N_COLS))
+        else:
+            # Photometric repeatability (~0.0012 OD shot + 0.0005 OD dark floor)
+            shot_sigma = 0.0012 * np.sqrt(np.maximum(saturated, 0.0) / 0.5)
+            read_sigma = 0.0005
+            measured = saturated + rng.normal(0.0, shot_sigma) + rng.normal(0.0, read_sigma, (N_ROWS, N_COLS))
+
+        return self._encode_plate(measured)
 
     def get_ground_truth(self):
         """Return ground truth for grading."""
         pos_vals = [self._plate[r, c] for c in self._pos_cols for r in range(N_ROWS)]
         neg_vals = [self._plate[r, c] for c in self._neg_cols for r in range(N_ROWS)]
 
-        encoding = "OD_x_10000" if self._readout != "luminescence" else "raw_RLU"
+        if self._is_absorbance:
+            encoding = "OD_x_10000"
+        elif self._is_luminescence:
+            encoding = "raw_RLU"
+        else:
+            encoding = "raw_RFU"
 
         return {
             "assay_name": self._assay_name,

@@ -1,32 +1,43 @@
 """
-HistologySim — H&E stained tissue section simulation.
+HistologySim — Photorealistic H&E stained histopathology simulation.
 
-Simulates hematoxylin & eosin stained tissue sections with:
-  - Nuclei (hematoxylin = dark blue-purple -> dark gray in BF)
-  - Cytoplasm/stroma (eosin = pink -> medium-light gray in BF)
-  - Tissue architectures: epithelium, glandular, connective, adipose
+Uses a physically grounded Beer-Lambert optical density (OD) model with
+Ruifrok & Johnston / WSI-calibrated Hematoxylin & Eosin stain vectors:
 
-This is a FIXED, STAINED preparation — no dynamics, no fluorescence.
-Brightfield-only. The challenge is tissue architecture recognition
-and nuclear counting/measurement.
+    I_rgb(x, y) = I_0 * exp(-(OD_H(x, y) * VEC_H + OD_E(x, y) * VEC_E))
 
-High-resolution rendering: all channels rendered at internal_scale x world_size
-(default 4x). Higher objectives crop from the high-res buffer:
-  - 10x: 4:1 bin (overview)
-  - 20x: 2:1 bin (cell-level)
-  - 40x: native internal resolution (nuclear detail, chromatin texture)
+where:
+  - OD_H(x, y): continuous hematoxylin optical density (basophilic nuclear
+    chromatin, nuclear envelopes, nucleoli, mitotic chromosomes, karyorrhexis,
+    mildly basophilic cytoplasm in dysplastic/malignant epithelium)
+  - OD_E(x, y): continuous eosin optical density (acidophilic fibrous collagen
+    stroma, basement membranes, epithelial cytoplasm, smooth muscle/vessel
+    walls, bright cherry-pink erythrocytes, coagulative necrosis)
 
-Grayscale mapping (brightfield transmitted light):
-  - Background/lumen: ~230-245 (bright, minimal stain)
-  - Cytoplasm/ECM: ~180-200 (eosin, medium-light)
-  - Nuclei: ~40-80 (hematoxylin, dark)
-  - Blood/RBCs in vessels: ~120-140 (medium)
-  - Adipocyte interior: ~220-240 (clear, bright)
+Because all 3 channels derive directly from the cached (OD_H, OD_E) fields:
+  - mode 0 ("H-and-E"):     full composite brightfield H&E (RGB)
+  - mode 1 ("hematoxylin"): physically deconvolved hematoxylin-only (RGB)
+  - mode 2 ("eosin"):       physically deconvolved eosin-only (RGB)
+
+Supported tissue architectures:
+  - "glandular":  polarized colonic/breast glandular acini & crypts with
+                  basement membrane, basal vesicular nuclei, translucent goblet
+                  mucin vacuoles, wavy directional collagenous stroma,
+                  capillaries, and tumour grades 0 (normal) -> 3 (high-grade)
+  - "epithelium": undulating columnar epithelial ribbons on wavy basement
+                  membrane with lamina propria
+  - "connective": flowing directional wavy collagen fiber bundles, aligned
+                  spindle fibroblasts, and capillaries
+  - "adipose":    closely packed clear adipocytes with thin eosinophilic walls,
+                  peripheral crescentic nuclei, and vascularized fibrous septa
+  - "mixed":      multi-region tissue section combining 3 architectures
 
 Usage via SimulationBridge:
     sim = HistologySim(tissue_type="glandular", seed=42)
     bridge = SimulationBridge(sim)
 """
+
+from __future__ import annotations
 
 import numpy as np
 import cv2
@@ -34,49 +45,28 @@ from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 
 
-# -- H&E Color Palette (RGB, float32) --
+# -- Beer-Lambert H&E Stain Vectors (RGB, unit L2 norm) --
 #
-# Calibrated against the Ruifrok–Johnston / Macenko stain-vector references
-# (Wikipedia "H&E stain"; Ruifrok & Johnston 2001; Reproducible Color Gamut
-# of H&E Images, ScienceDirect 2022). Reference projections at OD≈0.5–1.0:
-#   - Hematoxylin nucleus: ~ (90,50,130) – (110,70,160) — blue-purple,
-#     B≈1.5–1.7×R, G is the smallest channel.
-#   - Eosin pink:          ~ (220,100,160) – (240,150,180) — pink to red-pink,
-#     R is dominant, G is the smallest channel and **G < B** would invert
-#     the pink to mauve/lavender. Older palette had B>G (180>170), giving a
-#     bluish-violet wash. Fixed below by lowering G slightly and bringing
-#     B down so R-dominance is the strongest channel ordering (R > B ≥ G).
-#
-# Hematoxylin: stains nucleic acids blue-purple. Slight warm-up of R
-# (70→90) gets us off the navy/indigo cast that read as cartoon-violet
-# against the pink — real hematoxylin sits closer to royal-blue-purple.
-HE_NUCLEUS_DARK = np.array([88, 50, 132], dtype=np.float32)
-HE_NUCLEUS_LIGHT = np.array([118, 78, 162], dtype=np.float32)
-HE_NUCLEOLUS = np.array([55, 28, 95], dtype=np.float32)
-HE_MITOTIC = np.array([60, 32, 92], dtype=np.float32)
+# Calibrated from Ruifrok & Johnston (2001) / Macenko (2009) whole-slide H&E
+# optical-density stain deconvolution:
+#   - Incident brightfield illumination I_0: slightly warm clean white slide
+#   - VEC_H (Hematoxylin): absorbs G & R strongly, transmits blue-violet
+#   - VEC_E (Eosin):       absorbs G strongly, B moderately, R weakly ->
+#                          soft rose-pink at OD 0.25-0.55, vivid cherry-pink
+#                          erythrocytes at OD 1.25-1.55
+HE_I0 = np.array([251.0, 246.0, 248.0], dtype=np.float32)
+HE_VEC_H = np.array([0.555, 0.752, 0.356], dtype=np.float32)
+HE_VEC_E = np.array([0.065, 0.850, 0.523], dtype=np.float32)
 
-# Eosin: stains proteins pink. R-dominant, G smallest, B between (slightly
-# < R, slightly > G). Old (225,170,180) had B>G producing mauve; new values
-# preserve overall luminance but recolor as a true eosin pink.
-HE_STROMA = np.array([228, 158, 172], dtype=np.float32)
-HE_CYTOPLASM = np.array([236, 178, 188], dtype=np.float32)
-HE_COLLAGEN = np.array([214, 132, 150], dtype=np.float32)
-HE_BASEMENT_MEMBRANE = np.array([198, 130, 148], dtype=np.float32)
+# Precomputed Beer-Lambert transmission LUTs (4096 bins over OD in [0, 3.2])
+_OD_LUT_MAX = 3.2
+_OD_LUT_N = 4096
+_OD_LUT_SCALE = (_OD_LUT_N - 1) / _OD_LUT_MAX
+_OD_GRID = np.linspace(0.0, _OD_LUT_MAX, _OD_LUT_N, dtype=np.float32)
+_LUT_TH = np.exp(-_OD_GRID[:, None] * HE_VEC_H[None, :]).astype(np.float32)  # (4096, 3)
+_LUT_TE = np.exp(-_OD_GRID[:, None] * HE_VEC_E[None, :]).astype(np.float32)  # (4096, 3)
 
-# Structures
-HE_GLASS = np.array([245, 240, 240], dtype=np.float32)
-HE_LUMEN = np.array([250, 247, 247], dtype=np.float32)
-HE_RBC = np.array([215, 85, 85], dtype=np.float32)  # vivid orange-red
-HE_VESSEL_WALL = np.array([192, 132, 150], dtype=np.float32)
-HE_ADIPOCYTE = np.array([248, 245, 245], dtype=np.float32)
-HE_ADIPOCYTE_WALL = np.array([214, 152, 168], dtype=np.float32)
-
-# Necrosis: coagulative necrosis is *intensely* eosinophilic (bright pink-red)
-HE_NECROSIS = np.array([230, 140, 140], dtype=np.float32)  # bright pink-red
-HE_KARYORRHEXIS = np.array([95, 50, 110], dtype=np.float32)  # dark nuclear debris
-
-
-# -- Tissue type configurations --
+# Tissue-type presets (preserved for backwards compatibility)
 TISSUE_TYPES = {
     "epithelium": {
         "description": "Simple columnar epithelium on basement membrane",
@@ -84,30 +74,54 @@ TISSUE_TYPES = {
         "stroma_noise": 8,
     },
     "glandular": {
-        "description": "Glandular tissue with circular lumens lined by epithelial cells",
+        "description": "Glandular tissue with polarized epithelial crypts and fibrous stroma",
         "stroma_intensity": 190,
         "stroma_noise": 10,
     },
     "connective": {
-        "description": "Loose connective tissue with scattered fibroblast nuclei",
+        "description": "Fibrous connective tissue with wavy collagen bundles and fibroblasts",
         "stroma_intensity": 200,
         "stroma_noise": 12,
     },
     "adipose": {
-        "description": "Adipose tissue — large clear cells with peripheral nuclei",
+        "description": "Adipose tissue — large clear adipocytes with peripheral nuclei",
         "stroma_intensity": 205,
         "stroma_noise": 6,
     },
 }
 
+# Nuclear subtype constants
+_NUC_EPITHELIAL = 0
+_NUC_FIBROBLAST = 1
+_NUC_LYMPHOCYTE = 2
+_NUC_ENDOTHELIAL = 3
+_NUC_ADIPOCYTE = 4
+
+
+def _fast_pyramid_blur(img: np.ndarray, sigma: float) -> np.ndarray:
+    """Fast Gaussian blur for any sigma using power-of-2 pyramid downsampling."""
+    if sigma <= 0.3:
+        return img
+    if sigma < 4.0:
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+    h, w = img.shape[:2]
+    k = 1 << int(np.log2(sigma / 2.0))
+    while k > 1 and (w % k or h % k):
+        k >>= 1
+    if k <= 1:
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
+    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+
 
 class HistologySim(SimBase):
-    """H&E stained tissue section simulation with high-resolution rendering.
+    """H&E stained tissue section simulation with Beer-Lambert OD rendering.
 
     Channels:
-      - mode 0: Brightfield (H&E stain) — the primary channel
-      - mode 1: "nucleus channel" — hematoxylin only (nuclei isolated)
-      - mode 2: "membrane channel" — eosin only (stroma/cytoplasm)
+      - mode 0: Brightfield H&E composite (RGB)
+      - mode 1: Hematoxylin stain channel (RGB)
+      - mode 2: Eosin stain channel (RGB)
 
     Parameters
     ----------
@@ -116,60 +130,82 @@ class HistologySim(SimBase):
     world_size : int
         Size of the tissue section in world units.
     n_nuclei : int
-        Approximate number of nuclei.
+        Approximate number of structured nuclei.
     internal_scale : int
         Rendering resolution multiplier (default 4). Internal images are
-        world_size * internal_scale pixels. At 40x, output is native resolution.
+        world_size * internal_scale pixels.
     seed : int
         Random seed for reproducibility.
+    grade : int
+        Tumour differentiation grade (0 = normal, 1 = low-grade dysplasia,
+        2 = moderately differentiated adenocarcinoma, 3 = poorly differentiated).
     """
 
-    # Grade-dependent nuclear properties
-    # (r_range, intensity_range, mitotic_frac, elongation_range, n_nucleoli_pct)
+    # Grade-dependent histological & cytological profiles
     GRADE_PROFILES = {
-        0: {  # Normal
-            "r_range": (2.5, 5.5),
-            "intensity_range": (40, 85),
-            "mitotic_frac": (0.02, 0.05),
-            "elong_range": (1.0, 2.5),
-            "nucleolus_pct": 0.35,
-            "gland_noise_amp": 0.12,
-            "gland_spacing": 15,
+        0: {  # Normal glandular epithelium
+            "r_range": (2.5, 3.4),
+            "od_h_range": (0.86, 1.18),
+            "intensity_range": (45, 80),
+            "mitotic_frac": (0.005, 0.015),
+            "elong_range": (1.10, 1.38),
+            "nucleolus_pct": 0.32,
+            "gland_noise_amp": 0.07,
+            "gland_spacing": 12,
             "necrosis_frac": 0.0,
-            "lymphocyte_frac": 0.0,
+            "lymphocyte_frac": 0.06,
+            "mucin_frac": 0.90,
+            "stratification": 1.0,
+            "cribriform_prob": 0.0,
+            "desmoplasia": 0.0,
         },
-        1: {  # Low-grade dysplasia
-            "r_range": (2.0, 7.0),
-            "intensity_range": (30, 80),
-            "mitotic_frac": (0.05, 0.10),
-            "elong_range": (1.0, 3.0),
+        1: {  # Low-grade dysplasia / adenoma
+            "r_range": (2.6, 3.9),
+            "od_h_range": (0.95, 1.32),
+            "intensity_range": (35, 72),
+            "mitotic_frac": (0.025, 0.055),
+            "elong_range": (1.20, 1.72),
             "nucleolus_pct": 0.50,
-            "gland_noise_amp": 0.20,
-            "gland_spacing": 10,
+            "gland_noise_amp": 0.14,
+            "gland_spacing": 7,
             "necrosis_frac": 0.0,
-            "lymphocyte_frac": 0.10,
+            "lymphocyte_frac": 0.16,
+            "mucin_frac": 0.40,
+            "stratification": 1.45,
+            "cribriform_prob": 0.18,
+            "desmoplasia": 0.25,
         },
-        2: {  # High-grade
-            "r_range": (2.0, 9.0),
-            "intensity_range": (22, 70),
-            "mitotic_frac": (0.10, 0.18),
-            "elong_range": (1.0, 4.0),
-            "nucleolus_pct": 0.70,
-            "gland_noise_amp": 0.35,
-            "gland_spacing": 5,
-            "necrosis_frac": 0.08,
-            "lymphocyte_frac": 0.30,
-        },
-        3: {  # Undifferentiated
-            "r_range": (2.5, 12.0),
-            "intensity_range": (18, 55),
-            "mitotic_frac": (0.15, 0.25),
-            "elong_range": (1.0, 5.0),
-            "nucleolus_pct": 0.85,
-            "gland_noise_amp": 0.50,
+        2: {  # Moderately differentiated adenocarcinoma
+            "r_range": (2.7, 4.6),
+            "od_h_range": (0.98, 1.48),
+            "intensity_range": (24, 64),
+            "mitotic_frac": (0.055, 0.100),
+            "elong_range": (1.10, 1.65),
+            "nucleolus_pct": 0.72,
+            "gland_noise_amp": 0.22,
             "gland_spacing": 0,
-            "necrosis_frac": 0.15,
-            "lymphocyte_frac": 0.50,
+            "necrosis_frac": 0.04,
+            "lymphocyte_frac": 0.30,
+            "mucin_frac": 0.10,
+            "stratification": 2.2,
+            "cribriform_prob": 0.58,
+            "desmoplasia": 0.65,
+        },
+        3: {  # Poorly differentiated / high-grade carcinoma
+            "r_range": (2.8, 5.2),
+            "od_h_range": (1.05, 1.65),
+            "intensity_range": (18, 55),
+            "mitotic_frac": (0.095, 0.160),
+            "elong_range": (1.05, 1.75),
+            "nucleolus_pct": 0.85,
+            "gland_noise_amp": 0.28,
+            "gland_spacing": -7,
+            "necrosis_frac": 0.09,
+            "lymphocyte_frac": 0.45,
+            "mucin_frac": 0.02,
+            "stratification": 3.0,
+            "cribriform_prob": 0.80,
+            "desmoplasia": 1.0,
         },
     }
 
@@ -198,22 +234,27 @@ class HistologySim(SimBase):
         self.n_nuclei = n_nuclei
         self._seed = seed
         self._rng = np.random.default_rng(seed)
-        self.grade = max(0, min(3, grade))
+        self._sensor_rng = np.random.default_rng(seed + 104729)
+        self.grade = max(0, min(3, int(grade)))
         self._grade_profile = self.GRADE_PROFILES[self.grade]
 
         # RGB camera mode — snap_frame returns (H, W, 3) uint8
         self.rgb_mode = True
 
-        # Optical pipeline — shared across all modes (stained slide)
-        # psf_sigma=1.0 (viewport px) gives subtle diffraction-limited blur:
-        # smooths the stair-stepped polygon edges of nuclei and gland walls
-        # without sacrificing chromatin / nucleolar detail. Real H&E imaged
-        # on a 0.65-1.4 NA objective shows ~250-400 nm Airy radius which at
-        # 40x (165 nm/px) is roughly 1.5-2.5 viewport px FWHM (sigma ~0.7-1.0).
-        p = OpticalPipeline(psf_sigma=1.0)
+        # Optical pipeline: subtle diffraction-limited brightfield PSF
+        # (Köhler vignetting + exposure + sensor noise fused in _apply_exposure for <2 ms snap)
+        p = OpticalPipeline(psf_sigma=0.60, rng_seed=seed + 17)
         self._pipeline = {0: p, 1: p, 2: p}
 
-        # Storage for nuclei positions and properties (world coordinates)
+        # Cached Köhler illumination vignette & pre-split uint8 sensor noise tiles
+        # (for <1 ms SIMD snap_frame)
+        self._vignette_strength = 0.06
+        self._vignette_cache: dict[tuple[int, int, int], np.ndarray] = {}
+        self._noise_pos: np.ndarray | None = None
+        self._noise_neg: np.ndarray | None = None
+        self._dark_pos: np.ndarray | None = None
+
+        # Nuclei storage (world coordinates)
         self._nuclei_x = np.array([], dtype=np.float32)
         self._nuclei_y = np.array([], dtype=np.float32)
         self._nuclei_r = np.array([], dtype=np.float32)
@@ -221,17 +262,26 @@ class HistologySim(SimBase):
         self._nuclei_elongation = np.array([], dtype=np.float32)
         self._nuclei_angle = np.array([], dtype=np.float32)
         self._nuclei_mitotic = np.array([], dtype=bool)
+        self._nuclei_type = np.array([], dtype=np.int8)
+        self._nuclei_od_h = np.array([], dtype=np.float32)
 
         # Tissue-specific structures (world coordinates)
-        self._glands = []
-        self._vessels = []
-        self._adipocytes = []
-        self._epithelia = []
-        self._regions = []
+        self._glands = []         # (cx, cy, outer_r, inner_r, n_cells)
+        self._gland_specs = []    # rich dict per gland
+        self._vessels = []        # (vx, vy, vr)
+        self._vessel_specs = []   # rich dict per vessel
+        self._adipocytes = []     # (cx, cy, r)
+        self._epithelia = []      # (y_base, thickness, x_start, x_end)
+        self._regions = []        # (tissue_type, (x0, y0, x1, y1))
+        self._necrosis_patches = []
+
+        # Counts for ground truth
+        self._n_stromal_infiltrate = 0
+        self._n_lymphocytes = 0
 
         # Tissue boundary (only for world > 512)
-        self._tissue_boundary = None  # (N, 2) int32 polygon
-        self._tissue_mask = None      # (H, W) uint8
+        self._tissue_boundary = None
+        self._tissue_mask = None
 
         # Auto-reduce internal_scale for large worlds to stay under memory limits
         max_dim = world_size * self.internal_scale
@@ -240,237 +290,199 @@ class HistologySim(SimBase):
             self._iw = world_size * self.internal_scale
             self._ih = world_size * self.internal_scale
 
-        # Pre-rendered images at internal resolution
+        # Cached optical-density fields & pre-rendered RGB buffers
+        self._od_h = None
+        self._od_e = None
         self._bf_full = None
         self._nuc_full = None
         self._eos_full = None
+        self._flow_angle = None
 
-        # Necrosis patches (world coordinates)
-        self._necrosis_patches = []
-
-        # Generate tissue boundary for larger worlds
         if world_size > 512:
             self._generate_tissue_boundary()
 
-        # Generate and render
         self._generate_tissue()
         self._generate_necrosis()
         self._render_full()
 
-    # -- Irregular contour generation --
+    # ──────────────────────────────────────────────────────────────────────
+    # Geometry & smooth contour helpers
+    # ──────────────────────────────────────────────────────────────────────
+
+    def _harmonic_params(self, n_harmonics: int, seed: int):
+        """Return (ks, amps, phases) for smooth periodic radial deformation."""
+        rng = np.random.default_rng(self._seed + seed + 7777)
+        ks = np.arange(2, n_harmonics + 2, dtype=np.float32)
+        amps = (rng.normal(0.0, 1.0, n_harmonics) / (ks ** 1.15)).astype(np.float32)
+        phases = rng.uniform(0.0, 2.0 * np.pi, n_harmonics).astype(np.float32)
+        test_t = np.linspace(0.0, 2.0 * np.pi, 64, endpoint=False, dtype=np.float32)
+        vals = np.zeros_like(test_t)
+        for k, a, ph in zip(ks, amps, phases):
+            vals += a * np.sin(k * test_t + ph)
+        peak = max(float(np.abs(vals).max()), 1e-4)
+        return ks, amps / peak, phases
+
+    @staticmethod
+    def _eval_harmonics(theta: np.ndarray, ks, amps, phases) -> np.ndarray:
+        """Evaluate normalized harmonic deformation in [-1, 1] at angles theta."""
+        out = np.zeros_like(theta, dtype=np.float32)
+        for k, a, ph in zip(ks, amps, phases):
+            out += a * np.sin(k * theta + ph)
+        return out
 
     def _radial_noise(self, n_points, n_harmonics=5, seed=0):
-        """Smooth radial noise for contour deformation. Returns array in [-1, 1]."""
-        rng = np.random.default_rng(self._seed + seed + 7777)
-        theta = np.linspace(0, 2 * np.pi, n_points, endpoint=False)
-        noise = np.zeros(n_points, dtype=np.float32)
-        for k in range(2, n_harmonics + 2):
-            amp = rng.normal(0, 1.0 / k)
-            phase = rng.uniform(0, 2 * np.pi)
-            noise += float(amp) * np.sin(k * theta + float(phase))
-        mx = max(abs(noise.max()), abs(noise.min()), 1e-6)
-        return noise / mx
+        """Smooth radial noise in [-1, 1] (back-compat helper)."""
+        ks, amps, phases = self._harmonic_params(n_harmonics, seed)
+        theta = np.linspace(0.0, 2.0 * np.pi, n_points, endpoint=False, dtype=np.float32)
+        return self._eval_harmonics(theta, ks, amps, phases)
 
-    def _circle_contour(self, cx, cy, radius, noise_amp=0.15,
-                        n_points=48, seed=0):
-        """Irregular circle contour at internal resolution. Returns (N, 2) int32."""
+    def _circle_contour(self, cx, cy, radius, noise_amp=0.12, n_points=48, seed=0):
+        """Irregular closed contour at internal resolution. Returns (N, 2) int32."""
         s = self.internal_scale
         noise = self._radial_noise(n_points, seed=seed)
-        theta = np.linspace(0, 2 * np.pi, n_points, endpoint=False)
-        r = radius * s * (1 + noise_amp * noise)
+        theta = np.linspace(0.0, 2.0 * np.pi, n_points, endpoint=False)
+        r = radius * s * (1.0 + noise_amp * noise)
         xs = cx * s + r * np.cos(theta)
         ys = cy * s + r * np.sin(theta)
         return np.column_stack([xs, ys]).astype(np.int32)
 
     def _ellipse_contour(self, cx, cy, r_major, r_minor, angle,
-                         noise_amp=0.12, n_points=32, seed=0):
+                         noise_amp=0.10, n_points=32, seed=0):
         """Irregular ellipse contour at internal resolution. Returns (N, 2) int32."""
         s = self.internal_scale
         noise = self._radial_noise(n_points, seed=seed)
-        theta = np.linspace(0, 2 * np.pi, n_points, endpoint=False)
-        lx = r_major * s * np.cos(theta) * (1 + noise_amp * noise)
-        ly = r_minor * s * np.sin(theta) * (1 + noise_amp * noise)
+        theta = np.linspace(0.0, 2.0 * np.pi, n_points, endpoint=False)
+        lx = r_major * s * np.cos(theta) * (1.0 + noise_amp * noise)
+        ly = r_minor * s * np.sin(theta) * (1.0 + noise_amp * noise)
         ca, sa = np.cos(angle), np.sin(angle)
         xs = cx * s + lx * ca - ly * sa
         ys = cy * s + lx * sa + ly * ca
         return np.column_stack([xs, ys]).astype(np.int32)
 
-    def _generate_fiber_field(self, rng):
-        """Generate smooth fiber orientation field at world resolution.
-
-        Returns (height, width) float32 angle map in radians.
-        Near glands: tangential at grade 0-1, radial at grade 2-3 (TACS).
-        """
-        w, h = self.width, self.height
-
-        # Base: layered smooth noise for random orientations
-        angle_map = np.zeros((h, w), dtype=np.float32)
-        for octave in range(3):
-            freq = 2 ** octave
-            gs = max(3, w // (16 * freq))
-            noise = rng.normal(0, 1, (gs + 2, gs + 2)).astype(np.float32)
-            noise = cv2.GaussianBlur(noise, (0, 0), 1.5)
-            noise_up = cv2.resize(noise, (w, h), interpolation=cv2.INTER_CUBIC)
-            angle_map += noise_up * (0.6 ** octave)
-        angle_map *= np.pi
-
-        # Gland-proximal orientation (TACS framework)
-        if self._glands and self.grade >= 1:
-            yy, xx = np.mgrid[0:h, 0:w]
-            for cx, cy, outer_r, _, _ in self._glands:
-                dx = (xx - cx).astype(np.float32)
-                dy = (yy - cy).astype(np.float32)
-                dist = np.sqrt(dx ** 2 + dy ** 2)
-                zone = (dist > outer_r) & (dist < outer_r + 40)
-                if not zone.any():
-                    continue
-                radial = np.arctan2(dy, dx)
-                if self.grade <= 1:
-                    target = radial + np.pi / 2  # tangential (TACS-1/2)
-                else:
-                    target = radial  # radial / perpendicular (TACS-3)
-                strength = np.clip(1.0 - (dist - outer_r) / 40, 0, 1)
-                blend = strength * 0.6
-                angle_map[zone] = (
-                    angle_map[zone] * (1 - blend[zone])
-                    + target[zone] * blend[zone]
-                )
-
-        return angle_map
-
-    def _draw_collagen_fibers(self, img, rgb=True):
-        """Draw grade-dependent collagen fiber bundles across the stroma.
-
-        Uses a flow field for natural alignment.  Grade-dependent:
-          Grade 0: sparse, wavy, thin (loose connective tissue)
-          Grade 1: moderate density, semi-wavy, tangential near glands
-          Grade 2: dense, straighter, thick keloid-like bundles
-          Grade 3: very dense, straight invasion corridors
-        """
-        s = self.internal_scale
-        rng = np.random.default_rng(self._seed + 5555)
-        iw, ih = self._iw, self._ih
-        w, h = self.width, self.height
-
-        # Grade-dependent fibre parameters
-        _gp = {
-            0: {"density": 1.0, "waviness": 0.14, "lt_range": (1, 1),
-                "bundle": (2, 5), "keloid_prob": 0.0, "length": (25, 70)},
-            1: {"density": 1.5, "waviness": 0.10, "lt_range": (1, 2),
-                "bundle": (3, 6), "keloid_prob": 0.0, "length": (30, 80)},
-            2: {"density": 2.5, "waviness": 0.05, "lt_range": (1, 3),
-                "bundle": (3, 8), "keloid_prob": 0.15, "length": (35, 90)},
-            3: {"density": 3.0, "waviness": 0.03, "lt_range": (2, 4),
-                "bundle": (4, 10), "keloid_prob": 0.25, "length": (40, 100)},
-        }[self.grade]
-
-        # Flow field
-        angle_field = self._generate_fiber_field(rng)
-
-        # Structure exclusion mask (world coords)
-        exclusion = np.zeros((h, w), dtype=bool)
-        yy, xx = np.mgrid[0:h, 0:w]
-        for cx, cy, outer_r, _, _ in self._glands:
-            exclusion |= (np.hypot(xx - cx, yy - cy) < outer_r + 3)
-        for vx, vy, vr in self._vessels:
-            exclusion |= (np.hypot(xx - vx, yy - vy) < vr + 3)
-        for ax, ay, ar in self._adipocytes:
-            exclusion |= (np.hypot(xx - ax, yy - ay) < ar + 2)
-
-        n_bundles = max(5, int(w * h / 5000 * _gp["density"]))
-        lt_lo = max(1, _gp["lt_range"][0] * s // 2)
-        lt_hi = max(lt_lo, _gp["lt_range"][1] * s // 2)
-
-        for _ in range(n_bundles):
-            # Find valid start position (world coords)
-            bx_w, by_w = -1.0, -1.0
-            for _att in range(10):
-                bx_w = rng.uniform(5, w - 5)
-                by_w = rng.uniform(5, h - 5)
-                ix, iy = int(bx_w) % w, int(by_w) % h
-                if not exclusion[iy, ix]:
-                    break
-            else:
-                continue
-
-            base_angle = angle_field[int(by_w) % h, int(bx_w) % w]
-            n_fibers = rng.integers(_gp["bundle"][0], _gp["bundle"][1] + 1)
-            lt = rng.integers(lt_lo, lt_hi + 1)
-
-            # Occasional keloid-like thick bundles at high grades
-            if rng.random() < _gp["keloid_prob"]:
-                lt = max(lt, int(3 * s // 2))
-
-            for _fi in range(n_fibers):
-                offset = rng.normal(0, 2.5 * s)
-                fx = bx_w * s + offset * np.cos(base_angle + np.pi / 2)
-                fy = by_w * s + offset * np.sin(base_angle + np.pi / 2)
-
-                length = rng.uniform(_gp["length"][0] * s, _gp["length"][1] * s)
-                n_seg = 15
-                step = length / n_seg
-                pts = []
-                a = base_angle
-
-                for _si in range(n_seg + 1):
-                    pts.append([int(fx), int(fy)])
-                    # Follow flow field
-                    wx, wy = fx / s, fy / s
-                    if 0 <= wx < w and 0 <= wy < h:
-                        fa = angle_field[int(wy) % h, int(wx) % w]
-                        diff = (fa - a + np.pi) % (2 * np.pi) - np.pi
-                        a += 0.3 * diff  # blend toward field direction
-                    a += float(rng.normal(0, _gp["waviness"]))
-                    fx += step * np.cos(a)
-                    fy += step * np.sin(a)
-
-                if len(pts) >= 2:
-                    arr = np.array(pts, dtype=np.int32).reshape(-1, 1, 2)
-                    if rgb:
-                        fc = np.clip(
-                            HE_COLLAGEN + rng.uniform(-6, 6, 3), 0, 255
-                        )
-                        cv2.polylines(img, [arr], False, fc.tolist(),
-                                      lt, cv2.LINE_AA)
-                    else:
-                        cv2.polylines(img, [arr], False,
-                                      float(180 + rng.uniform(-8, 8)),
-                                      lt, cv2.LINE_AA)
-
     def _generate_tissue_boundary(self):
-        """Generate irregular tissue section boundary for large worlds.
-
-        Creates a smooth blob covering ~80% of the world area.
-        Structures will only be placed inside this boundary.
-        """
+        """Generate irregular tissue section boundary for large worlds."""
         w, h = self.width, self.height
-        cx, cy = w / 2, h / 2
-        base_r = min(w, h) * 0.40
-
+        cx, cy = w / 2.0, h / 2.0
+        base_r = min(w, h) * 0.42
         n_pts = 128
         noise = self._radial_noise(n_pts, n_harmonics=8, seed=99999)
-        theta = np.linspace(0, 2 * np.pi, n_pts, endpoint=False)
-        radii = base_r * (1 + 0.18 * noise)
+        theta = np.linspace(0.0, 2.0 * np.pi, n_pts, endpoint=False)
+        radii = base_r * (1.0 + 0.16 * noise)
         xs = cx + radii * np.cos(theta)
         ys = cy + radii * np.sin(theta)
         self._tissue_boundary = np.column_stack([xs, ys]).astype(np.int32)
-
-        # World-resolution binary mask
         self._tissue_mask = np.zeros((h, w), dtype=np.uint8)
         cv2.fillPoly(self._tissue_mask, [self._tissue_boundary], 255)
 
-    def _inside_tissue(self, x, y):
-        """Check if (x, y) world coordinate is inside the tissue section."""
+    def _inside_tissue(self, x, y) -> bool:
         if self._tissue_mask is None:
             return True
         ix = int(np.clip(x, 0, self.width - 1))
         iy = int(np.clip(y, 0, self.height - 1))
-        return self._tissue_mask[iy, ix] > 0
+        return bool(self._tissue_mask[iy, ix] > 0)
 
-    # -- Tissue generation (all in world coordinates) --
+    # ──────────────────────────────────────────────────────────────────────
+    # Smooth collagen flow field (deflected tangentially around glands/vessels)
+    # ──────────────────────────────────────────────────────────────────────
+
+    def _compute_flow_field(self) -> np.ndarray:
+        """Compute smooth world-res collagen orientation angle map (H, W) float32.
+
+        Uses double-angle (nematic) blending so fiber direction has no +/-pi
+        discontinuities and wraps smoothly around every gland and vessel.
+        """
+        w, h = self.width, self.height
+        rng = np.random.default_rng(self._seed + 5555)
+
+        base_angle = np.zeros((h, w), dtype=np.float32)
+        g_angle = float(rng.uniform(0.0, np.pi))
+        for cells, amp in [(3, 0.9), (6, 0.45), (12, 0.22)]:
+            gh = max(3, int(h / (512.0 / cells))) + 2
+            gw = max(3, int(w / (512.0 / cells))) + 2
+            n = rng.normal(0.0, 1.0, (gh, gw)).astype(np.float32)
+            n = cv2.GaussianBlur(n, (0, 0), 1.0)
+            up = cv2.resize(n, (w, h), interpolation=cv2.INTER_CUBIC)
+            base_angle += up * amp
+        base_angle += g_angle
+
+        nx = np.cos(2.0 * base_angle)
+        ny = np.sin(2.0 * base_angle)
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+        # Deflect collagen fibers tangentially around glands
+        for spec in self._gland_specs:
+            cx, cy = spec["cx"], spec["cy"]
+            a, b, phi = spec["a"], spec["b"], spec["phi"]
+            r_eff = max(a, b)
+            margin = 48.0
+            x0 = max(0, int(cx - r_eff - margin))
+            x1 = min(w, int(cx + r_eff + margin) + 1)
+            y0 = max(0, int(cy - r_eff - margin))
+            y1 = min(h, int(cy + r_eff + margin) + 1)
+            if x1 <= x0 or y1 <= y0:
+                continue
+
+            dx = xx[y0:y1, x0:x1] - cx
+            dy = yy[y0:y1, x0:x1] - cy
+            cp, sp = np.cos(-phi), np.sin(-phi)
+            lx = dx * cp - dy * sp
+            ly = dx * sp + dy * cp
+            er = np.hypot(lx / max(a, 1.0), ly / max(b, 1.0))
+            d_out = (er - 1.0) * np.sqrt(a * b)
+            weight = np.where(
+                d_out > -4.0,
+                0.90 * np.exp(-((np.maximum(d_out, 0.0)) / 26.0) ** 2),
+                0.0,
+            ).astype(np.float32)
+
+            gx_l = lx / max(a * a, 1.0)
+            gy_l = ly / max(b * b, 1.0)
+            cp2, sp2 = np.cos(phi), np.sin(phi)
+            gx_w = gx_l * cp2 - gy_l * sp2
+            gy_w = gx_l * sp2 + gy_l * cp2
+            tan_ang = np.arctan2(gy_w, gx_w) + (np.pi * 0.5)
+
+            nx[y0:y1, x0:x1] = nx[y0:y1, x0:x1] * (1.0 - weight) + np.cos(2.0 * tan_ang) * weight
+            ny[y0:y1, x0:x1] = ny[y0:y1, x0:x1] * (1.0 - weight) + np.sin(2.0 * tan_ang) * weight
+
+        # Deflect around epithelial bands
+        for yb, th, x0_e, x1_e in self._epithelia:
+            y0 = max(0, int(yb - th - 40))
+            y1 = min(h, int(yb + th + 40))
+            x0 = max(0, int(x0_e))
+            x1 = min(w, int(x1_e))
+            if y1 <= y0 or x1 <= x0:
+                continue
+            dist = np.abs(yy[y0:y1, x0:x1] - yb) - th * 0.5
+            weight = (0.78 * np.exp(-((np.maximum(dist, 0.0)) / 26.0) ** 2)).astype(np.float32)
+            nx[y0:y1, x0:x1] = nx[y0:y1, x0:x1] * (1.0 - weight) + weight
+            ny[y0:y1, x0:x1] = ny[y0:y1, x0:x1] * (1.0 - weight)
+
+        # Deflect around blood vessels
+        for vx, vy, vr in self._vessels:
+            margin = 24.0
+            x0 = max(0, int(vx - vr - margin))
+            x1 = min(w, int(vx + vr + margin) + 1)
+            y0 = max(0, int(vy - vr - margin))
+            y1 = min(h, int(vy + vr + margin) + 1)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            dx = xx[y0:y1, x0:x1] - vx
+            dy = yy[y0:y1, x0:x1] - vy
+            dist = np.hypot(dx, dy) - vr
+            weight = (0.72 * np.exp(-((np.maximum(dist, 0.0)) / 12.0) ** 2)).astype(np.float32)
+            tan_ang = np.arctan2(dy, dx) + (np.pi * 0.5)
+            nx[y0:y1, x0:x1] = nx[y0:y1, x0:x1] * (1.0 - weight) + np.cos(2.0 * tan_ang) * weight
+            ny[y0:y1, x0:x1] = ny[y0:y1, x0:x1] * (1.0 - weight) + np.sin(2.0 * tan_ang) * weight
+
+        return (0.5 * np.arctan2(ny, nx)).astype(np.float32)
+
+    # ──────────────────────────────────────────────────────────────────────
+    # Tissue generation (all in world coordinates)
+    # ──────────────────────────────────────────────────────────────────────
 
     def _generate_tissue(self):
-        """Generate tissue architecture and place nuclei."""
+        """Generate tissue architecture and place all cellular nuclei."""
         if self.tissue_type == "mixed":
             self._generate_mixed()
         elif self.tissue_type == "glandular":
@@ -484,451 +496,504 @@ class HistologySim(SimBase):
         else:
             raise ValueError(f"Unknown tissue type: {self.tissue_type}")
 
-        # v2 audit fix: stromal-density backbone.
-        # Every tissue type at 40x was reading as "few cells in vast pink
-        # space" because n_nuclei (default 200) only spans ~16-25 nuclei in
-        # a 128x128 world FOV. Real H&E lamina propria / loose CT shows
-        # 50-150 stromal nuclei per 40x field (Pathology Outlines colon /
-        # eHistology lamina propria). Add a density-driven stromal carpet
-        # that scales with world area, AVOIDING gland lumens and adipocyte
-        # interiors so the architecture is preserved.
+        self._flow_angle = self._compute_flow_field()
+        self._align_stromal_nuclei_to_flow()
         self._add_stromal_infiltrate()
 
-    def _add_stromal_infiltrate(self):
-        """Add density-scaled stromal nuclei (fibroblasts, plasma cells,
-        endothelium, lymphocytes) to fill inter-structure space.
-
-        Targets ~0.0035 cells/world-px² ≈ 60 cells per 40x FOV (128² wpx).
-        Spindle-shaped (high elongation) so they read as fibroblasts/
-        endothelium rather than epithelial cells. Skips:
-          - inside gland lumens (stays in epithelial ring + outside)
-          - inside adipocyte interiors (peripheral nuclei only)
-          - inside epithelial bands (those are densely populated already)
-
-        This is *additive* on top of `n_nuclei` so callers passing a
-        specific `n_nuclei` for structured cells still get what they
-        asked for; stromal background is always populated.
-        """
-        rng = np.random.default_rng(self._seed + 33333)
-        w, h = self.width, self.height
-
-        # Adipose has lots of large clear cells → less interstitial space.
-        # Epithelial bands and glands take stromal cells in the *gaps*.
-        density = {
-            "glandular":  0.0040,   # lamina propria around colon-style glands
-            "epithelium": 0.0045,   # sub-epithelial connective tissue dense
-            "connective": 0.0050,   # loose CT — densest fibroblast field
-            "adipose":    0.0010,   # septae only
-            "mixed":      0.0040,
-        }.get(self.tissue_type, 0.0030)
-
-        # Tumour grade boost — desmoplasia + lymphocytic infiltrate pump
-        # stromal density up at grade 2-3 (already partially handled by
-        # lymphocyte_frac, but the structural fibroblast count also rises).
-        density *= (1.0 + 0.25 * self.grade)
-
-        target = int(density * w * h)
-
-        # Build exclusion mask in world coordinates
-        exclude = np.zeros((h, w), dtype=bool)
-        yy, xx = np.mgrid[0:h, 0:w]
-
-        # Inside gland lumen (no stromal cells in the empty lumen)
-        for cx, cy, _outer_r, inner_r, _ in self._glands:
-            exclude |= (np.hypot(xx - cx, yy - cy) < inner_r)
-
-        # Inside adipocytes (lipid droplets, no stromal cells inside)
-        for cx, cy, r in self._adipocytes:
-            exclude |= (np.hypot(xx - cx, yy - cy) < r - 1)
-
-        # Inside vessel lumens (RBC space, not stromal)
-        for vx, vy, vr in self._vessels:
-            exclude |= (np.hypot(xx - vx, yy - vy) < vr - 0.5)
-
-        # Inside epithelial bands (already densely filled)
-        for yb, th, x0_e, x1_e in self._epithelia:
-            in_band = (np.abs(yy - yb) < th * 0.45) & (xx >= x0_e) & (xx <= x1_e)
-            exclude |= in_band
-
-        # Inside necrosis patches (handled separately as karyorrhexis)
-        for ncx, ncy, nrx, nry, nangle in self._necrosis_patches:
-            ca, sa = np.cos(-nangle), np.sin(-nangle)
-            dx = xx - ncx
-            dy = yy - ncy
-            xr = ca * dx - sa * dy
-            yr = sa * dx + ca * dy
-            exclude |= ((xr / max(nrx, 1.0)) ** 2 + (yr / max(nry, 1.0)) ** 2 < 1.0)
-
-        # Try to place `target` stromal nuclei via rejection sampling
-        # plus minimum-spacing of ~3 wpx so nuclei don't overlap.
-        margin = 4
-        candidate_xs = rng.uniform(margin, w - margin, target * 4)
-        candidate_ys = rng.uniform(margin, h - margin, target * 4)
-
-        new_x, new_y = [], []
-        # Use occupancy bitmap at world resolution for fast spacing check
-        occ = exclude.copy()
-        # Mark existing nuclei + 2-wpx spacing
-        for ex, ey in zip(self._nuclei_x, self._nuclei_y):
-            ix, iy = int(ex), int(ey)
-            if 0 <= ix < w and 0 <= iy < h:
-                y0, y1 = max(0, iy - 2), min(h, iy + 3)
-                x0, x1 = max(0, ix - 2), min(w, ix + 3)
-                occ[y0:y1, x0:x1] = True
-
-        for cx, cy in zip(candidate_xs, candidate_ys):
-            if len(new_x) >= target:
-                break
-            ix, iy = int(cx), int(cy)
-            if not (0 <= ix < w and 0 <= iy < h):
-                continue
-            if occ[iy, ix]:
-                continue
-            if not self._inside_tissue(cx, cy):
-                continue
-            new_x.append(cx)
-            new_y.append(cy)
-            # Mark 3-wpx spacing around the new cell
-            y0, y1 = max(0, iy - 3), min(h, iy + 4)
-            x0, x1 = max(0, ix - 3), min(w, ix + 4)
-            occ[y0:y1, x0:x1] = True
-
-        if not new_x:
-            self._n_stromal_infiltrate = 0
+    def _align_stromal_nuclei_to_flow(self):
+        """Align existing fibroblast nuclei to the local collagen flow field."""
+        if self._flow_angle is None or len(self._nuclei_x) == 0:
             return
+        h, w = self._flow_angle.shape
+        rng = np.random.default_rng(self._seed + 44111)
+        fib = (self._nuclei_type == _NUC_FIBROBLAST)
+        if not np.any(fib):
+            return
+        ix = np.clip(self._nuclei_x[fib].astype(np.int32), 0, w - 1)
+        iy = np.clip(self._nuclei_y[fib].astype(np.int32), 0, h - 1)
+        flow_a = self._flow_angle[iy, ix]
+        self._nuclei_angle[fib] = flow_a + rng.normal(0.0, 0.15, int(fib.sum())).astype(np.float32)
 
-        new_x = np.array(new_x, dtype=np.float32)
-        new_y = np.array(new_y, dtype=np.float32)
-        n = len(new_x)
-
-        # Cell-type composition (per-cell, not per-tissue):
-        #   60% fibroblast: spindle, elongation 2.0-3.5, r=2.0-3.0
-        #   25% endothelial-like: thin spindle, elongation 2.5-4.0, r=1.5-2.2
-        #   12% small round (plasma cells, mast cells): elongation ~1.0, r=1.8-2.5
-        #    3% slightly larger round (macrophage/dendritic): r=2.5-3.5
-        cell_type = rng.random(n)
-        nuc_r = np.empty(n, dtype=np.float32)
-        nuc_int = np.empty(n, dtype=np.float32)
-        nuc_elong = np.empty(n, dtype=np.float32)
-        nuc_angle = rng.uniform(0, np.pi, n).astype(np.float32)
-
-        fib_mask = cell_type < 0.60
-        endo_mask = (cell_type >= 0.60) & (cell_type < 0.85)
-        round_mask = (cell_type >= 0.85) & (cell_type < 0.97)
-        macro_mask = cell_type >= 0.97
-
-        nuc_r[fib_mask]   = rng.uniform(2.0, 3.0, int(fib_mask.sum()))
-        nuc_r[endo_mask]  = rng.uniform(1.5, 2.2, int(endo_mask.sum()))
-        nuc_r[round_mask] = rng.uniform(1.8, 2.5, int(round_mask.sum()))
-        nuc_r[macro_mask] = rng.uniform(2.5, 3.5, int(macro_mask.sum()))
-
-        nuc_elong[fib_mask]   = rng.uniform(2.0, 3.5, int(fib_mask.sum()))
-        nuc_elong[endo_mask]  = rng.uniform(2.5, 4.0, int(endo_mask.sum()))
-        nuc_elong[round_mask] = rng.uniform(1.0, 1.3, int(round_mask.sum()))
-        nuc_elong[macro_mask] = rng.uniform(1.0, 1.4, int(macro_mask.sum()))
-
-        # Hematoxylin staining intensity — round (plasma/mast) tend to be
-        # darker (clock-face chromatin); fibroblasts moderate; macrophage
-        # paler (vesicular nucleus).
-        nuc_int[fib_mask]   = rng.uniform(45, 70, int(fib_mask.sum()))
-        nuc_int[endo_mask]  = rng.uniform(40, 65, int(endo_mask.sum()))
-        nuc_int[round_mask] = rng.uniform(28, 50, int(round_mask.sum()))
-        nuc_int[macro_mask] = rng.uniform(55, 80, int(macro_mask.sum()))
-
-        # Align fibroblast spindles with local collagen flow field where
-        # we can. Cheap: just give nearby fibroblasts similar angles via
-        # small spatial coherence.
-        # (Full flow-field alignment is too expensive here; rely on the
-        # rendering's collagen flow for the visual coherence cue.)
-
-        # Append to existing arrays
-        self._nuclei_x = np.concatenate([self._nuclei_x, new_x])
-        self._nuclei_y = np.concatenate([self._nuclei_y, new_y])
-        self._nuclei_r = np.concatenate([self._nuclei_r, nuc_r])
-        self._nuclei_intensity = np.concatenate([self._nuclei_intensity, nuc_int])
-        self._nuclei_elongation = np.concatenate([self._nuclei_elongation, nuc_elong])
-        self._nuclei_angle = np.concatenate([self._nuclei_angle, nuc_angle])
-        # Stromal infiltrate is essentially never mitotic in normal tissue
-        # (resident fibroblasts are quiescent); pad mitotic flag with False.
-        # _finalize_nuclei always sets _nuclei_mitotic to length-N before
-        # this method runs.
-        self._nuclei_mitotic = np.concatenate(
-            [self._nuclei_mitotic, np.zeros(n, dtype=bool)]
-        )
-        self._n_stromal_infiltrate = n
+    def _gland_point_inside(self, x: float, y: float, pad: float = 0.0) -> bool:
+        """Return True if world point (x, y) is inside any gland (expanded by pad)."""
+        for spec in self._gland_specs:
+            dx = x - spec["cx"]
+            dy = y - spec["cy"]
+            cp, sp = np.cos(-spec["phi"]), np.sin(-spec["phi"])
+            lx = dx * cp - dy * sp
+            ly = dx * sp + dy * cp
+            if (lx / (spec["a"] + pad)) ** 2 + (ly / (spec["b"] + pad)) ** 2 < 1.0:
+                return True
+        return False
 
     def _generate_glandular(self):
-        """Generate glandular tissue with circular lumens.
+        """Generate polarized glandular crypts/acini (Grade 0) progressing to
+        crowded irregular/cribriform invasive adenocarcinoma (Grades 1-3)."""
+        rng = self._rng
+        w, h = self.width, self.height
+        gp = self._grade_profile
+        area_scale = (w * h) / (512.0 * 512.0)
 
-        At higher grades, glands are more irregular, crowded (back-to-back),
-        and have smaller lumens. Grade 3 replaces some glands with solid nests.
-        """
+        base_glands = int(round([12, 14, 16, 17][self.grade] * area_scale))
+        n_target = max(3, base_glands)
+        min_gap = gp["gland_spacing"]
+
+        gland_specs = []
+        margin = 14.0
+        for _ in range(n_target * 50):
+            if len(gland_specs) >= n_target:
+                break
+            cx = float(rng.uniform(margin, w - margin))
+            cy = float(rng.uniform(margin, h - margin))
+            if not self._inside_tissue(cx, cy):
+                continue
+
+            if self.grade == 0:
+                b = float(rng.uniform(36.0, 52.0))
+                aspect = float(rng.uniform(1.04, 1.95)) if rng.random() < 0.65 else float(rng.uniform(1.0, 1.16))
+            elif self.grade == 1:
+                b = float(rng.uniform(34.0, 54.0))
+                aspect = float(rng.uniform(1.12, 2.15))
+            elif self.grade == 2:
+                b = float(rng.uniform(30.0, 54.0))
+                aspect = float(rng.uniform(1.20, 2.35))
+            else:
+                b = float(rng.uniform(26.0, 50.0))
+                aspect = float(rng.uniform(1.12, 2.25))
+
+            a = min(b * aspect, min(w, h) * 0.25)
+            phi = float(rng.uniform(0.0, np.pi))
+            r_eff = 0.5 * (a + b)
+
+            ok = True
+            for gs in gland_specs:
+                dist = float(np.hypot(cx - gs["cx"], cy - gs["cy"]))
+                req = (r_eff + gs["r_eff"]) * (0.94 if self.grade <= 1 else 0.80) + min_gap
+                if dist < max(16.0, req):
+                    ok = False
+                    break
+            if not ok:
+                continue
+
+            if self.grade == 0:
+                inner_frac = float(rng.uniform(0.28, 0.42))
+                n_lumens = 1
+            elif self.grade == 1:
+                inner_frac = float(rng.uniform(0.26, 0.40))
+                n_lumens = 2 if (rng.random() < gp["cribriform_prob"] and a > 54) else 1
+            elif self.grade == 2:
+                inner_frac = float(rng.uniform(0.22, 0.38))
+                n_lumens = int(rng.choice([1, 2, 3], p=[0.38, 0.42, 0.20])) if rng.random() < gp["cribriform_prob"] else 1
+            else:
+                if rng.random() < 0.35:
+                    inner_frac = 0.0
+                    n_lumens = 0
+                else:
+                    inner_frac = float(rng.uniform(0.16, 0.30))
+                    n_lumens = int(rng.choice([1, 2, 3], p=[0.35, 0.40, 0.25]))
+
+            idx = len(gland_specs)
+            n_harm = [4, 5, 6, 6][self.grade]
+            ks_o, amps_o, ph_o = self._harmonic_params(n_harm, 10000 + idx)
+            ks_i, amps_i, ph_i = self._harmonic_params(n_harm, 10500 + idx)
+
+            sub_lumens = []
+            if n_lumens == 1:
+                l_aspect = float(rng.uniform(1.05, 1.38)) if self.grade <= 1 else float(rng.uniform(1.25, 2.2))
+                sub_lumens.append({
+                    "u": float(rng.normal(0.0, 0.04 if self.grade == 0 else 0.10)),
+                    "v": float(rng.normal(0.0, 0.04 if self.grade == 0 else 0.10)),
+                    "ra": inner_frac * a * min(1.28, l_aspect ** 0.4),
+                    "rb": inner_frac * b / min(1.28, l_aspect ** 0.4),
+                    "ks": ks_i, "amps": amps_i, "phases": ph_i,
+                    "has_debris": (self.grade >= 2 and rng.random() < 0.62),
+                    "has_mucin": (self.grade <= 1 and rng.random() < 0.42),
+                })
+            elif n_lumens >= 2:
+                for li in range(n_lumens):
+                    ang_l = 2.0 * np.pi * li / n_lumens + float(rng.uniform(-0.3, 0.3))
+                    off_r = float(rng.uniform(0.28, 0.42))
+                    ksl, al, pl = self._harmonic_params(4, 12000 + idx * 10 + li)
+                    sub_lumens.append({
+                        "u": off_r * np.cos(ang_l),
+                        "v": off_r * np.sin(ang_l),
+                        "ra": float(rng.uniform(0.15, 0.25)) * a,
+                        "rb": float(rng.uniform(0.15, 0.25)) * b,
+                        "ks": ksl, "amps": al, "phases": pl,
+                        "has_debris": (rng.random() < 0.68),
+                        "has_mucin": False,
+                    })
+
+            perim = np.pi * (3.0 * (a + b) - np.sqrt((3.0 * a + b) * (a + 3.0 * b)))
+            cell_pitch = [8.2, 7.5, 6.8, 6.4][self.grade]
+            n_cells = max(16, int(round(perim / cell_pitch)))
+
+            spec = {
+                "cx": cx, "cy": cy, "a": a, "b": b, "phi": phi,
+                "r_eff": r_eff,
+                "inner_r": inner_frac * r_eff,
+                "inner_frac": inner_frac,
+                "n_cells": n_cells,
+                "noise_amp": gp["gland_noise_amp"],
+                "ks_o": ks_o, "amps_o": amps_o, "phases_o": ph_o,
+                "lumens": sub_lumens,
+                "seed": self._seed + 15000 + idx,
+            }
+            gland_specs.append(spec)
+            self._glands.append((cx, cy, r_eff, inner_frac * r_eff, n_cells))
+
+        self._gland_specs = gland_specs
+
+        # Place epithelial nuclei in each gland with grade-dependent polarity & stratification
+        nuc_x, nuc_y, nuc_r, nuc_int, nuc_elong, nuc_angle = [], [], [], [], [], []
+        nuc_type, nuc_od = [], []
+        r_lo, r_hi = gp["r_range"]
+        od_lo, od_hi = gp["od_h_range"]
+        el_lo, el_hi = gp["elong_range"]
+        int_lo, int_hi = gp["intensity_range"]
+
+        for spec in gland_specs:
+            cx, cy = spec["cx"], spec["cy"]
+            a, b, phi = spec["a"], spec["b"], spec["phi"]
+            ca, sa = np.cos(phi), np.sin(phi)
+            n_cells = spec["n_cells"]
+            ks_o, amps_o, ph_o = spec["ks_o"], spec["amps_o"], spec["phases_o"]
+            n_amp = spec["noise_amp"]
+            lumens = spec["lumens"]
+
+            n_rows = 1 if self.grade <= 1 else (2 if self.grade == 2 else 3)
+
+            for row in range(n_rows):
+                row_count = n_cells if row == 0 else max(8, int(n_cells * (0.74 if row == 1 else 0.46)))
+                phase_off = float(rng.uniform(0.0, 2.0 * np.pi / max(row_count, 1)))
+                for ci in range(row_count):
+                    th = 2.0 * np.pi * ci / row_count + phase_off + float(rng.normal(0.0, 0.04 if self.grade == 0 else 0.09))
+                    r_mod = 1.0 + n_amp * float(self._eval_harmonics(np.array([th], dtype=np.float32), ks_o, amps_o, ph_o)[0])
+
+                    if self.grade == 0:
+                        r_frac = float(rng.uniform(0.84, 0.90))
+                    elif self.grade == 1:
+                        r_frac = float(rng.uniform(0.73, 0.91))
+                    elif self.grade == 2:
+                        r_frac = float(rng.uniform(0.75, 0.91)) if row == 0 else float(rng.uniform(0.48, 0.72))
+                    else:
+                        if row == 0:
+                            r_frac = float(rng.uniform(0.74, 0.92))
+                        elif row == 1:
+                            r_frac = float(rng.uniform(0.46, 0.72))
+                        else:
+                            r_frac = float(rng.uniform(0.14, 0.44))
+
+                    lx = r_frac * r_mod * a * np.cos(th)
+                    ly = r_frac * r_mod * b * np.sin(th)
+
+                    in_lumen = False
+                    for lum in lumens:
+                        du = lx - lum["u"] * a
+                        dv = ly - lum["v"] * b
+                        if np.hypot(du / max(lum["ra"] + 2.8, 1.0), dv / max(lum["rb"] + 2.8, 1.0)) < 1.0:
+                            in_lumen = True
+                            break
+                    if in_lumen:
+                        continue
+
+                    nx = cx + lx * ca - ly * sa
+                    ny = cy + lx * sa + ly * ca
+                    if not (2.0 <= nx < w - 2.0 and 2.0 <= ny < h - 2.0):
+                        continue
+
+                    rad_world = np.arctan2(ly * ca + lx * sa, lx * ca - ly * sa)
+                    if self.grade == 0:
+                        ang = rad_world + float(rng.normal(0.0, 0.22))
+                    elif self.grade == 1:
+                        ang = rad_world + float(rng.normal(0.0, 0.30))
+                    else:
+                        ang = rad_world + float(rng.normal(0.0, 0.75 if self.grade == 2 else 1.4))
+
+                    nr = float(rng.uniform(r_lo, r_hi))
+                    if self.grade >= 2 and rng.random() < 0.16:
+                        nr *= float(rng.uniform(1.10, 1.28))
+                    el = float(rng.uniform(el_lo, el_hi))
+                    od = float(rng.uniform(od_lo, od_hi))
+                    inten = float(np.clip(int_hi - (od - od_lo) / max(od_hi - od_lo, 0.1) * (int_hi - int_lo), 18, 90))
+
+                    nuc_x.append(nx)
+                    nuc_y.append(ny)
+                    nuc_r.append(nr)
+                    nuc_int.append(inten)
+                    nuc_elong.append(el)
+                    nuc_angle.append(ang)
+                    nuc_type.append(_NUC_EPITHELIAL)
+                    nuc_od.append(od)
+
+            if self.grade == 3 and not lumens:
+                n_core = max(4, int(a * b / 280))
+                for _ in range(n_core):
+                    rr = float(np.sqrt(rng.uniform(0.0, 0.35)))
+                    th = float(rng.uniform(0.0, 2.0 * np.pi))
+                    lx = rr * a * np.cos(th)
+                    ly = rr * b * np.sin(th)
+                    nx = cx + lx * ca - ly * sa
+                    ny = cy + lx * sa + ly * ca
+                    if not (2.0 <= nx < w - 2.0 and 2.0 <= ny < h - 2.0):
+                        continue
+                    nuc_x.append(nx)
+                    nuc_y.append(ny)
+                    nuc_r.append(float(rng.uniform(r_lo, r_hi)))
+                    nuc_int.append(float(rng.uniform(int_lo, int_hi)))
+                    nuc_elong.append(float(rng.uniform(el_lo, el_hi)))
+                    nuc_angle.append(float(rng.uniform(0.0, np.pi)))
+                    nuc_type.append(_NUC_EPITHELIAL)
+                    nuc_od.append(float(rng.uniform(od_lo, od_hi)))
+
+        # Place thin-walled capillaries in interglandular stroma
+        n_vessels = max(3, int(round(5 * area_scale)))
+        for _ in range(n_vessels * 45):
+            if len(self._vessels) >= n_vessels:
+                break
+            vx = float(rng.uniform(22, w - 22))
+            vy = float(rng.uniform(22, h - 22))
+            if not self._inside_tissue(vx, vy):
+                continue
+            vr = float(rng.uniform(6.5, 13.0))
+            if self._gland_point_inside(vx, vy, pad=vr + 3.5):
+                continue
+            if any(np.hypot(vx - ex, vy - ey) < vr + er + 8.0 for ex, ey, er in self._vessels):
+                continue
+            va = vr * float(rng.uniform(1.15, 2.15))
+            vb = vr * float(rng.uniform(0.62, 0.92))
+            vphi = float(rng.uniform(0.0, np.pi))
+            self._vessels.append((vx, vy, vr))
+            self._vessel_specs.append({"cx": vx, "cy": vy, "r": vr, "a": va, "b": vb, "phi": vphi})
+
+        n_stromal_req = max(0, self.n_nuclei - len(nuc_x))
+        for _ in range(n_stromal_req * 6):
+            if len(nuc_x) >= self.n_nuclei:
+                break
+            nx = float(rng.uniform(6, w - 6))
+            ny = float(rng.uniform(6, h - 6))
+            if not self._inside_tissue(nx, ny):
+                continue
+            if self._gland_point_inside(nx, ny, pad=4.0):
+                continue
+            if any(np.hypot(nx - vx, ny - vy) < vr + 2.5 for vx, vy, vr in self._vessels):
+                continue
+            nuc_x.append(nx)
+            nuc_y.append(ny)
+            nuc_r.append(float(rng.uniform(1.4, 2.1)))
+            nuc_int.append(float(rng.uniform(52, 78)))
+            nuc_elong.append(float(rng.uniform(2.3, 3.6)))
+            nuc_angle.append(float(rng.uniform(0.0, np.pi)))
+            nuc_type.append(_NUC_FIBROBLAST)
+            nuc_od.append(float(rng.uniform(0.85, 1.15)))
+
+        self._finalize_nuclei(
+            nuc_x, nuc_y, nuc_r, nuc_int, nuc_elong, nuc_angle,
+            nuc_type=nuc_type, nuc_od=nuc_od,
+        )
+
+    def _generate_epithelium(self):
+        """Generate undulating columnar epithelial ribbons on a wavy basement membrane."""
         rng = self._rng
         w, h = self.width, self.height
         gp = self._grade_profile
 
-        # Higher grades: more glands, closer together
-        base_max = max(1, min(8, int(min(w, h) / 80)))
-        grade_extra = [0, 2, 4, 6][self.grade]
-        max_glands = base_max + grade_extra
-        n_glands = rng.integers(max(1, max_glands - 2), max_glands + 1)
-        gland_positions = []
-
-        # Minimum spacing decreases with grade (back-to-back at high grade)
-        min_spacing = gp["gland_spacing"]
-
-        margin = min(60, min(w, h) * 0.12)
-        for _ in range(n_glands * 30):
-            if len(gland_positions) >= n_glands:
-                break
-            cx = rng.uniform(margin, w - margin)
-            cy = rng.uniform(margin, h - margin)
-            if not self._inside_tissue(cx, cy):
-                continue
-            outer_r = rng.uniform(25, 55) if self.grade < 3 else rng.uniform(15, 40)
-            ok = True
-            for gx, gy, gr, _, _ in gland_positions:
-                dist = np.hypot(cx - gx, cy - gy)
-                if dist < gr + outer_r + min_spacing:
-                    ok = False
-                    break
-            if ok:
-                # Lumen shrinks with grade (solid nests at grade 3)
-                if self.grade >= 3 and rng.random() < 0.4:
-                    inner_r = outer_r * rng.uniform(0.05, 0.15)  # near-solid
-                elif self.grade >= 2:
-                    inner_r = outer_r * rng.uniform(0.15, 0.45)
-                else:
-                    inner_r = outer_r * rng.uniform(0.4, 0.65)
-                n_cells = int(2 * np.pi * (outer_r + inner_r) / 2 / 10)
-                gland_positions.append((cx, cy, outer_r, inner_r, n_cells))
-
-        self._glands = gland_positions
-
         nuc_x, nuc_y, nuc_r, nuc_int, nuc_elong, nuc_angle = [], [], [], [], [], []
+        nuc_type, nuc_od = [], []
 
-        for cx, cy, outer_r, inner_r, n_cells in gland_positions:
-            # Basal polarity: nuclei sit toward the outer (basal) side
-            # In real columnar epithelium, nuclei are basally located
-            basal_r = inner_r + (outer_r - inner_r) * 0.65
-            for i in range(n_cells):
-                angle = 2 * np.pi * i / n_cells + rng.normal(0, 0.1)
-                r_offset = rng.normal(0, 1.5)
-                nx = cx + (basal_r + r_offset) * np.cos(angle)
-                ny = cy + (basal_r + r_offset) * np.sin(angle)
-                nuc_x.append(nx)
-                nuc_y.append(ny)
-                nuc_r.append(rng.uniform(3.0, 5.0))
-                nuc_int.append(rng.uniform(45, 75))
-                nuc_elong.append(rng.uniform(1.0, 1.4))
-                nuc_angle.append(angle + np.pi / 2)
+        margin = min(45, h * 0.16)
+        max_layers = max(1, min(3, int(h / 130)))
+        n_layers = int(rng.integers(max(1, max_layers - 1), max_layers + 1))
+        layer_ys = np.linspace(margin + 35, h - margin - 35, n_layers) + rng.uniform(-18, 18, n_layers)
+
+        r_lo, r_hi = gp["r_range"]
+        od_lo, od_hi = gp["od_h_range"]
+
+        for y_base in layer_ys:
+            thickness = float(rng.uniform(32.0, 48.0))
+            self._epithelia.append((float(y_base), thickness, 0.0, float(w)))
+
+            pitch = float(rng.uniform(8.0, 10.5))
+            n_cells = int(w / pitch)
+            n_rows = 1 if self.grade == 0 else (2 if self.grade <= 2 else 3)
+            for row in range(n_rows):
+                for i in range(n_cells):
+                    nx = (i + 0.5) * pitch + float(rng.normal(0.0, 1.0))
+                    wave = 6.0 * np.sin(2.0 * np.pi * nx / 180.0 + y_base * 0.05)
+                    if row == 0:
+                        y_off = thickness * float(rng.uniform(0.22, 0.34))
+                    elif row == 1:
+                        y_off = thickness * float(rng.uniform(-0.08, 0.16))
+                    else:
+                        y_off = thickness * float(rng.uniform(-0.34, -0.10))
+                    ny = float(y_base) + wave + y_off
+                    if not (2 <= nx < w - 2 and 2 <= ny < h - 2):
+                        continue
+                    nuc_x.append(nx)
+                    nuc_y.append(ny)
+                    nuc_r.append(float(rng.uniform(r_lo, r_hi)))
+                    nuc_int.append(float(rng.uniform(40, 72)))
+                    nuc_elong.append(float(rng.uniform(1.2, 1.65)))
+                    nuc_angle.append(float(np.pi / 2 + rng.normal(0.0, 0.16)))
+                    nuc_type.append(_NUC_EPITHELIAL)
+                    nuc_od.append(float(rng.uniform(od_lo, od_hi)))
+
+        for _ in range(18):
+            if len(self._vessels) >= 3:
+                break
+            vx = float(rng.uniform(30, w - 30))
+            vy = float(rng.uniform(30, h - 30))
+            vr = float(rng.uniform(7.0, 13.0))
+            if any(abs(vy - yb) < th * 0.75 + vr for yb, th, _, _ in self._epithelia):
+                continue
+            self._vessels.append((vx, vy, vr))
+            self._vessel_specs.append({
+                "cx": vx, "cy": vy, "r": vr,
+                "a": vr * float(rng.uniform(1.2, 1.9)),
+                "b": vr * float(rng.uniform(0.7, 0.95)),
+                "phi": float(rng.uniform(0.0, np.pi)),
+            })
 
         n_stromal = max(0, self.n_nuclei - len(nuc_x))
         for _ in range(n_stromal * 3):
             if len(nuc_x) >= self.n_nuclei:
                 break
-            nx = rng.uniform(10, w - 10)
-            ny = rng.uniform(10, h - 10)
-            if not self._inside_tissue(nx, ny):
-                continue
-            inside_gland = False
-            for cx, cy, outer_r, _, _ in gland_positions:
-                if np.hypot(nx - cx, ny - cy) < outer_r + 5:
-                    inside_gland = True
-                    break
-            if not inside_gland:
-                nuc_x.append(nx)
-                nuc_y.append(ny)
-                nuc_r.append(rng.uniform(2.5, 4.0))
-                nuc_int.append(rng.uniform(55, 85))
-                nuc_elong.append(rng.uniform(1.3, 2.5))
-                nuc_angle.append(rng.uniform(0, np.pi))
-
-        n_vessels = rng.integers(1, 4)
-        for _ in range(n_vessels * 5):
-            if len(self._vessels) >= n_vessels:
-                break
-            vx = rng.uniform(30, w - 30)
-            vy = rng.uniform(30, h - 30)
-            vr = rng.uniform(8, 18)
-            ok = True
-            for cx, cy, outer_r, _, _ in gland_positions:
-                if np.hypot(vx - cx, vy - cy) < outer_r + vr + 5:
-                    ok = False
-                    break
-            if ok:
-                self._vessels.append((vx, vy, vr))
-
-        self._finalize_nuclei(nuc_x, nuc_y, nuc_r, nuc_int, nuc_elong, nuc_angle)
-
-    def _generate_epithelium(self):
-        """Generate epithelial layers."""
-        rng = self._rng
-        w, h = self.width, self.height
-
-        nuc_x, nuc_y, nuc_r, nuc_int, nuc_elong, nuc_angle = [], [], [], [], [], []
-
-        margin = min(40, h * 0.15)
-        max_layers = max(1, min(4, int(h / 60)))
-        n_layers = rng.integers(1, max_layers + 1)
-        layer_ys = sorted(rng.uniform(margin, h - margin, size=n_layers))
-
-        for y_base in layer_ys:
-            thickness = rng.uniform(20, 40)
-            self._epithelia.append((y_base, thickness, 0, w))
-
-            cell_spacing = rng.uniform(12, 16)
-            n_cells = int(w / cell_spacing)
-            for i in range(n_cells):
-                nx = i * cell_spacing + rng.normal(0, 1.5)
-                ny = y_base + rng.normal(0, thickness * 0.15)
-                nuc_x.append(nx)
-                nuc_y.append(ny)
-                nuc_r.append(rng.uniform(3.5, 5.5))
-                nuc_int.append(rng.uniform(40, 70))
-                nuc_elong.append(rng.uniform(1.0, 1.8))
-                nuc_angle.append(np.pi / 2 + rng.normal(0, 0.15))
-
-        n_stromal = max(0, self.n_nuclei - len(nuc_x))
-        for _ in range(n_stromal):
-            nx = rng.uniform(10, w - 10)
-            ny = rng.uniform(10, h - 10)
-            near_layer = False
-            for yb, th, _, _ in self._epithelia:
-                if abs(ny - yb) < th * 0.6:
-                    near_layer = True
-                    break
-            if not near_layer:
-                nuc_x.append(nx)
-                nuc_y.append(ny)
-                nuc_r.append(rng.uniform(2.5, 4.0))
-                nuc_int.append(rng.uniform(60, 90))
-                nuc_elong.append(rng.uniform(1.5, 3.0))
-                nuc_angle.append(rng.uniform(0, np.pi))
-
-        self._finalize_nuclei(nuc_x, nuc_y, nuc_r, nuc_int, nuc_elong, nuc_angle)
-
-    def _generate_connective(self):
-        """Generate loose connective tissue with scattered nuclei."""
-        rng = self._rng
-        w, h = self.width, self.height
-
-        nuc_x, nuc_y, nuc_r, nuc_int, nuc_elong, nuc_angle = [], [], [], [], [], []
-
-        for _ in range(self.n_nuclei * 3):
-            if len(nuc_x) >= self.n_nuclei:
-                break
-            nx = rng.uniform(10, w - 10)
-            ny = rng.uniform(10, h - 10)
-            if not self._inside_tissue(nx, ny):
+            nx = float(rng.uniform(8, w - 8))
+            ny = float(rng.uniform(8, h - 8))
+            if any(abs(ny - yb) < th * 0.65 for yb, th, _, _ in self._epithelia):
                 continue
             nuc_x.append(nx)
             nuc_y.append(ny)
-            nuc_r.append(rng.uniform(2.5, 4.5))
-            nuc_int.append(rng.uniform(50, 85))
-            nuc_elong.append(rng.uniform(1.5, 3.5))
-            nuc_angle.append(rng.uniform(0, np.pi))
+            nuc_r.append(float(rng.uniform(1.5, 2.2)))
+            nuc_int.append(float(rng.uniform(55, 82)))
+            nuc_elong.append(float(rng.uniform(2.2, 3.6)))
+            nuc_angle.append(float(rng.uniform(0.0, np.pi)))
+            nuc_type.append(_NUC_FIBROBLAST)
+            nuc_od.append(float(rng.uniform(0.85, 1.15)))
 
-        n_bundles = rng.integers(2, 4)
-        for _ in range(n_bundles):
-            bx = rng.uniform(50, w - 50)
-            by = rng.uniform(50, h - 50)
-            b_angle = rng.uniform(0, np.pi)
-            b_radius = rng.uniform(40, 80)
-            for i in range(len(nuc_x)):
-                dist = np.hypot(nuc_x[i] - bx, nuc_y[i] - by)
-                if dist < b_radius:
-                    nuc_angle[i] = b_angle + rng.normal(0, 0.2)
+        self._finalize_nuclei(
+            nuc_x, nuc_y, nuc_r, nuc_int, nuc_elong, nuc_angle,
+            nuc_type=nuc_type, nuc_od=nuc_od,
+        )
 
-        n_vessels = rng.integers(2, 5)
-        for _ in range(n_vessels * 10):
+    def _generate_connective(self):
+        """Generate fibrous connective tissue with wavy collagen bundles and fibroblasts."""
+        rng = self._rng
+        w, h = self.width, self.height
+
+        nuc_x, nuc_y, nuc_r, nuc_int, nuc_elong, nuc_angle = [], [], [], [], [], []
+        nuc_type, nuc_od = [], []
+
+        n_vessels = int(rng.integers(3, 6))
+        for _ in range(n_vessels * 15):
             if len(self._vessels) >= n_vessels:
                 break
-            vx = rng.uniform(30, w - 30)
-            vy = rng.uniform(30, h - 30)
+            vx = float(rng.uniform(28, w - 28))
+            vy = float(rng.uniform(28, h - 28))
             if not self._inside_tissue(vx, vy):
                 continue
-            vr = rng.uniform(10, 25)
-            ok = all(
-                np.hypot(vx - ex, vy - ey) > er + vr + 10
-                for ex, ey, er in self._vessels
-            )
-            if ok:
-                self._vessels.append((vx, vy, vr))
-                n_endo = int(2 * np.pi * vr / 12)
-                for j in range(n_endo):
-                    a = 2 * np.pi * j / n_endo + rng.normal(0, 0.1)
-                    nuc_x.append(vx + vr * np.cos(a))
-                    nuc_y.append(vy + vr * np.sin(a))
-                    nuc_r.append(rng.uniform(2.0, 3.0))
-                    nuc_int.append(rng.uniform(45, 65))
-                    nuc_elong.append(rng.uniform(1.8, 3.0))
-                    nuc_angle.append(a + np.pi / 2)
+            vr = float(rng.uniform(9.0, 18.0))
+            if any(np.hypot(vx - ex, vy - ey) < er + vr + 14.0 for ex, ey, er in self._vessels):
+                continue
+            va = vr * float(rng.uniform(1.2, 2.0))
+            vb = vr * float(rng.uniform(0.7, 0.95))
+            vphi = float(rng.uniform(0.0, np.pi))
+            self._vessels.append((vx, vy, vr))
+            self._vessel_specs.append({"cx": vx, "cy": vy, "r": vr, "a": va, "b": vb, "phi": vphi})
 
-        self._finalize_nuclei(nuc_x, nuc_y, nuc_r, nuc_int, nuc_elong, nuc_angle)
+        for _ in range(self.n_nuclei * 4):
+            if len(nuc_x) >= self.n_nuclei:
+                break
+            nx = float(rng.uniform(8, w - 8))
+            ny = float(rng.uniform(8, h - 8))
+            if not self._inside_tissue(nx, ny):
+                continue
+            if any(np.hypot(nx - vx, ny - vy) < vr + 2.5 for vx, vy, vr in self._vessels):
+                continue
+            is_lymph = rng.random() < 0.14
+            nuc_x.append(nx)
+            nuc_y.append(ny)
+            if is_lymph:
+                nuc_r.append(float(rng.uniform(1.8, 2.5)))
+                nuc_int.append(float(rng.uniform(28, 46)))
+                nuc_elong.append(float(rng.uniform(1.0, 1.2)))
+                nuc_type.append(_NUC_LYMPHOCYTE)
+                nuc_od.append(float(rng.uniform(1.25, 1.55)))
+            else:
+                nuc_r.append(float(rng.uniform(1.5, 2.3)))
+                nuc_int.append(float(rng.uniform(48, 78)))
+                nuc_elong.append(float(rng.uniform(2.4, 3.8)))
+                nuc_type.append(_NUC_FIBROBLAST)
+                nuc_od.append(float(rng.uniform(0.88, 1.22)))
+            nuc_angle.append(float(rng.uniform(0.0, np.pi)))
+
+        self._finalize_nuclei(
+            nuc_x, nuc_y, nuc_r, nuc_int, nuc_elong, nuc_angle,
+            nuc_type=nuc_type, nuc_od=nuc_od,
+        )
 
     def _generate_adipose(self):
-        """Generate adipose tissue — large clear cells with peripheral nuclei."""
+        """Generate adipose tissue — closely packed clear fat cells with peripheral nuclei."""
         rng = self._rng
         w, h = self.width, self.height
 
         adipocytes = []
-        max_adipo = max(5, int(w * h / (50 * 50)))
-        margin_a = min(30, min(w, h) * 0.1)
-        for _ in range(max_adipo * 12):
+        max_adipo = max(16, int(w * h / (38 * 38)))
+        margin_a = 12.0
+        for _ in range(max_adipo * 28):
             if len(adipocytes) >= max_adipo:
                 break
-            cx = rng.uniform(margin_a, w - margin_a)
-            cy = rng.uniform(margin_a, h - margin_a)
+            cx = float(rng.uniform(margin_a, w - margin_a))
+            cy = float(rng.uniform(margin_a, h - margin_a))
             if not self._inside_tissue(cx, cy):
                 continue
-            r = rng.uniform(18, 35)
-            ok = True
-            for ax, ay, ar in adipocytes:
-                if np.hypot(cx - ax, cy - ay) < r + ar + 3:
-                    ok = False
-                    break
-            if ok:
-                adipocytes.append((cx, cy, r))
+            r = float(rng.uniform(20.0, 38.0))
+            if any(np.hypot(cx - ax, cy - ay) < (r + ar) * 0.90 + 1.5 for ax, ay, ar in adipocytes):
+                continue
+            adipocytes.append((cx, cy, r))
 
         self._adipocytes = adipocytes
 
         nuc_x, nuc_y, nuc_r, nuc_int, nuc_elong, nuc_angle = [], [], [], [], [], []
+        nuc_type, nuc_od = [], []
 
         for cx, cy, r in adipocytes:
-            angle = rng.uniform(0, 2 * np.pi)
-            nx = cx + (r - 3) * np.cos(angle)
-            ny = cy + (r - 3) * np.sin(angle)
+            angle = float(rng.uniform(0.0, 2.0 * np.pi))
+            nx = cx + (r - 1.8) * np.cos(angle)
+            ny = cy + (r - 1.8) * np.sin(angle)
             nuc_x.append(nx)
             nuc_y.append(ny)
-            nuc_r.append(rng.uniform(2.5, 4.0))
-            nuc_int.append(rng.uniform(45, 70))
-            nuc_elong.append(rng.uniform(1.5, 2.5))
-            nuc_angle.append(angle + np.pi / 2)
+            nuc_r.append(float(rng.uniform(1.5, 2.2)))
+            nuc_int.append(float(rng.uniform(42, 68)))
+            nuc_elong.append(float(rng.uniform(2.3, 3.3)))
+            nuc_angle.append(angle + np.pi * 0.5)
+            nuc_type.append(_NUC_ADIPOCYTE)
+            nuc_od.append(float(rng.uniform(0.95, 1.30)))
 
-        n_extra = max(0, self.n_nuclei - len(nuc_x))
-        for _ in range(n_extra * 3):
-            if len(nuc_x) >= self.n_nuclei:
+        n_extra = max(0, min(self.n_nuclei - len(nuc_x), int(max_adipo * 0.5)))
+        for _ in range(n_extra * 8):
+            if len(nuc_x) >= len(adipocytes) + n_extra:
                 break
-            nx = rng.uniform(10, w - 10)
-            ny = rng.uniform(10, h - 10)
-            inside = False
-            for cx, cy, r in adipocytes:
-                if np.hypot(nx - cx, ny - cy) < r - 2:
-                    inside = True
-                    break
-            if not inside:
-                nuc_x.append(nx)
-                nuc_y.append(ny)
-                nuc_r.append(rng.uniform(2.0, 3.5))
-                nuc_int.append(rng.uniform(55, 80))
-                nuc_elong.append(rng.uniform(1.5, 3.0))
-                nuc_angle.append(rng.uniform(0, np.pi))
+            nx = float(rng.uniform(8, w - 8))
+            ny = float(rng.uniform(8, h - 8))
+            if any(np.hypot(nx - cx, ny - cy) < r - 0.5 for cx, cy, r in adipocytes):
+                continue
+            nuc_x.append(nx)
+            nuc_y.append(ny)
+            nuc_r.append(float(rng.uniform(1.4, 2.0)))
+            nuc_int.append(float(rng.uniform(50, 76)))
+            nuc_elong.append(float(rng.uniform(2.2, 3.4)))
+            nuc_angle.append(float(rng.uniform(0.0, np.pi)))
+            nuc_type.append(_NUC_FIBROBLAST)
+            nuc_od.append(float(rng.uniform(0.88, 1.18)))
 
-        self._finalize_nuclei(nuc_x, nuc_y, nuc_r, nuc_int, nuc_elong, nuc_angle)
+        self._finalize_nuclei(
+            nuc_x, nuc_y, nuc_r, nuc_int, nuc_elong, nuc_angle,
+            nuc_type=nuc_type, nuc_od=nuc_od,
+        )
 
     def _generate_mixed(self):
-        """Generate a mixed tissue section with 2-3 regions."""
+        """Generate a mixed tissue section with 3 distinct architectural regions."""
         rng = self._rng
         w, h = self.width, self.height
 
@@ -938,18 +1003,17 @@ class HistologySim(SimBase):
             replace=False,
         )
         min_h = max(120, h // 4)
-        b1 = rng.uniform(min_h, h - 2 * min_h)
-        b2 = rng.uniform(b1 + min_h, h - min_h)
-        boundaries = [0, b1, b2, h]
+        b1 = float(rng.uniform(min_h, h - 2 * min_h))
+        b2 = float(rng.uniform(b1 + min_h, h - min_h))
+        boundaries = [0.0, b1, b2, float(h)]
 
-        all_nuc = {"x": [], "y": [], "r": [], "int": [], "elong": [], "angle": []}
+        all_nuc = {"x": [], "y": [], "r": [], "int": [], "elong": [], "angle": [], "type": [], "od": []}
 
         for i, ttype in enumerate(types):
             y_start = boundaries[i]
             y_end = boundaries[i + 1]
             region_h = y_end - y_start
-
-            self._regions.append((ttype, (0, y_start, w, y_end)))
+            self._regions.append((str(ttype), (0, y_start, w, y_end)))
 
             sub = HistologySim.__new__(HistologySim)
             sub._rng = np.random.default_rng(self._seed + i + 100)
@@ -957,9 +1021,12 @@ class HistologySim(SimBase):
             sub.height = int(region_h)
             sub.n_nuclei = int(self.n_nuclei * region_h / h)
             sub._glands = []
+            sub._gland_specs = []
             sub._vessels = []
+            sub._vessel_specs = []
             sub._adipocytes = []
             sub._epithelia = []
+            sub._necrosis_patches = []
             sub._tissue_boundary = None
             sub._tissue_mask = None
             sub._grade_profile = self._grade_profile
@@ -985,1106 +1052,1122 @@ class HistologySim(SimBase):
                 all_nuc["int"].append(float(sub._nuclei_intensity[j]))
                 all_nuc["elong"].append(float(sub._nuclei_elongation[j]))
                 all_nuc["angle"].append(float(sub._nuclei_angle[j]))
+                all_nuc["type"].append(int(sub._nuclei_type[j]))
+                all_nuc["od"].append(float(sub._nuclei_od_h[j]))
 
-            for g in sub._glands:
+            for g, gs in zip(sub._glands, sub._gland_specs):
                 self._glands.append((g[0], g[1] + y_start, g[2], g[3], g[4]))
-            for v in sub._vessels:
+                gs_copy = dict(gs)
+                gs_copy["cy"] = gs["cy"] + y_start
+                self._gland_specs.append(gs_copy)
+            for v, vs in zip(sub._vessels, sub._vessel_specs):
                 self._vessels.append((v[0], v[1] + y_start, v[2]))
+                vs_copy = dict(vs)
+                vs_copy["cy"] = vs["cy"] + y_start
+                self._vessel_specs.append(vs_copy)
             for a in sub._adipocytes:
                 self._adipocytes.append((a[0], a[1] + y_start, a[2]))
             for e in sub._epithelia:
                 self._epithelia.append((e[0] + y_start, e[1], e[2], e[3]))
 
         self._finalize_nuclei(
-            all_nuc["x"],
-            all_nuc["y"],
-            all_nuc["r"],
-            all_nuc["int"],
-            all_nuc["elong"],
-            all_nuc["angle"],
+            all_nuc["x"], all_nuc["y"], all_nuc["r"],
+            all_nuc["int"], all_nuc["elong"], all_nuc["angle"],
+            nuc_type=all_nuc["type"], nuc_od=all_nuc["od"],
         )
 
-    def _finalize_nuclei(self, nuc_x, nuc_y, nuc_r, nuc_int, nuc_elong, nuc_angle):
-        """Convert nuclei lists to arrays, apply grade-dependent features."""
+    def _finalize_nuclei(self, nuc_x, nuc_y, nuc_r, nuc_int, nuc_elong, nuc_angle,
+                         nuc_type=None, nuc_od=None):
+        """Convert nuclei lists to arrays and apply grade-dependent mitoses & lymphocytes."""
         self._nuclei_x = np.array(nuc_x, dtype=np.float32)
         self._nuclei_y = np.array(nuc_y, dtype=np.float32)
         self._nuclei_r = np.array(nuc_r, dtype=np.float32)
         self._nuclei_intensity = np.array(nuc_int, dtype=np.float32)
         self._nuclei_elongation = np.array(nuc_elong, dtype=np.float32)
         self._nuclei_angle = np.array(nuc_angle, dtype=np.float32)
-
         n = len(self._nuclei_x)
+        self._nuclei_type = np.zeros(n, dtype=np.int8) if nuc_type is None else np.array(nuc_type, dtype=np.int8)
+        self._nuclei_od_h = np.full(n, 1.05, dtype=np.float32) if nuc_od is None else np.array(nuc_od, dtype=np.float32)
+
         gp = self._grade_profile
 
-        # --- Grade-dependent pleomorphism ---
-        if self.grade > 0 and n > 0:
-            r_lo, r_hi = gp["r_range"]
-            int_lo, int_hi = gp["intensity_range"]
-            el_lo, el_hi = gp["elong_range"]
-            # Re-draw nuclear sizes with wider variance
-            self._nuclei_r = self._rng.uniform(r_lo, r_hi, n).astype(np.float32)
-            self._nuclei_intensity = self._rng.uniform(int_lo, int_hi, n).astype(
-                np.float32
-            )
-            self._nuclei_elongation = self._rng.uniform(el_lo, el_hi, n).astype(
-                np.float32
-            )
-
-        # --- Mitotic figures (grade-dependent frequency) ---
-        mf_lo, mf_hi = gp["mitotic_frac"]
-        n_mitotic = max(0, int(n * self._rng.uniform(mf_lo, mf_hi)))
-        if n_mitotic > 0:
-            mitotic_idx = self._rng.choice(n, size=n_mitotic, replace=False)
-        else:
-            mitotic_idx = np.array([], dtype=int)
+        # Mitotic figures (preferentially in epithelial cells)
         self._nuclei_mitotic = np.zeros(n, dtype=bool)
-        if len(mitotic_idx) > 0:
-            self._nuclei_mitotic[mitotic_idx] = True
-            self._nuclei_intensity[mitotic_idx] = self._rng.uniform(
-                25, 45, len(mitotic_idx)
-            )
-            self._nuclei_r[mitotic_idx] *= 1.2
+        if n > 0:
+            epi_idx = np.where(self._nuclei_type == _NUC_EPITHELIAL)[0]
+            pool = epi_idx if len(epi_idx) > 0 else np.arange(n)
+            mf_lo, mf_hi = gp["mitotic_frac"]
+            n_mitotic = max(0, int(round(len(pool) * float(self._rng.uniform(mf_lo, mf_hi)))))
+            if n_mitotic > 0:
+                mit_idx = self._rng.choice(pool, size=min(n_mitotic, len(pool)), replace=False)
+                self._nuclei_mitotic[mit_idx] = True
+                self._nuclei_intensity[mit_idx] = self._rng.uniform(22, 38, len(mit_idx)).astype(np.float32)
+                self._nuclei_od_h[mit_idx] = self._rng.uniform(1.62, 1.92, len(mit_idx)).astype(np.float32)
+                self._nuclei_r[mit_idx] *= 1.15
 
-        # --- Lymphocyte infiltrate (small, round, dark nuclei) ---
+        # Lymphocyte infiltrate in stroma (periglandular clusters + scattered cells)
         lymph_frac = gp["lymphocyte_frac"]
         if lymph_frac > 0 and n > 0:
-            n_lymph = max(0, int(n * lymph_frac))
-            lx, ly, lr, li, le, la = [], [], [], [], [], []
-            for _ in range(n_lymph * 3):
+            n_lymph = max(0, int(round(min(n, 240) * lymph_frac)))
+            lx, ly, lr, li, le, la, lt_arr, lod = [], [], [], [], [], [], [], []
+            n_clusters = max(2, n_lymph // 12)
+            clusters = []
+            for _ in range(n_clusters * 15):
+                if len(clusters) >= n_clusters:
+                    break
+                cx_c = float(self._rng.uniform(18, self.width - 18))
+                cy_c = float(self._rng.uniform(18, self.height - 18))
+                if self._inside_tissue(cx_c, cy_c) and not self._gland_point_inside(cx_c, cy_c, pad=3.0):
+                    clusters.append((cx_c, cy_c))
+
+            for _ in range(n_lymph * 6):
                 if len(lx) >= n_lymph:
                     break
-                x = self._rng.uniform(10, self.width - 10)
-                y = self._rng.uniform(10, self.height - 10)
+                if clusters and self._rng.random() < 0.65:
+                    ccx, ccy = clusters[int(self._rng.integers(0, len(clusters)))]
+                    x = ccx + float(self._rng.normal(0.0, 22.0))
+                    y = ccy + float(self._rng.normal(0.0, 22.0))
+                else:
+                    x = float(self._rng.uniform(8, self.width - 8))
+                    y = float(self._rng.uniform(8, self.height - 8))
+                if not (4 <= x < self.width - 4 and 4 <= y < self.height - 4):
+                    continue
                 if not self._inside_tissue(x, y):
+                    continue
+                if self._gland_point_inside(x, y, pad=2.0):
+                    continue
+                if any(np.hypot(x - vx, y - vy) < vr + 1.5 for vx, vy, vr in self._vessels):
+                    continue
+                if any(np.hypot(x - ax, y - ay) < ar - 1.0 for ax, ay, ar in self._adipocytes):
                     continue
                 lx.append(x)
                 ly.append(y)
-                lr.append(self._rng.uniform(1.5, 2.5))
-                li.append(self._rng.uniform(25, 45))
-                le.append(self._rng.uniform(1.0, 1.3))
-                la.append(self._rng.uniform(0, np.pi))
+                lr.append(float(self._rng.uniform(1.5, 2.2)))
+                li.append(float(self._rng.uniform(24, 42)))
+                le.append(float(self._rng.uniform(1.0, 1.22)))
+                la.append(float(self._rng.uniform(0.0, np.pi)))
+                lt_arr.append(_NUC_LYMPHOCYTE)
+                lod.append(float(self._rng.uniform(1.22, 1.52)))
+
             if lx:
-                self._nuclei_x = np.concatenate(
-                    [self._nuclei_x, np.array(lx, dtype=np.float32)]
-                )
-                self._nuclei_y = np.concatenate(
-                    [self._nuclei_y, np.array(ly, dtype=np.float32)]
-                )
-                self._nuclei_r = np.concatenate(
-                    [self._nuclei_r, np.array(lr, dtype=np.float32)]
-                )
-                self._nuclei_intensity = np.concatenate(
-                    [self._nuclei_intensity, np.array(li, dtype=np.float32)]
-                )
-                self._nuclei_elongation = np.concatenate(
-                    [self._nuclei_elongation, np.array(le, dtype=np.float32)]
-                )
-                self._nuclei_angle = np.concatenate(
-                    [self._nuclei_angle, np.array(la, dtype=np.float32)]
-                )
-                self._nuclei_mitotic = np.concatenate(
-                    [self._nuclei_mitotic, np.zeros(len(lx), dtype=bool)]
-                )
+                self._nuclei_x = np.concatenate([self._nuclei_x, np.array(lx, dtype=np.float32)])
+                self._nuclei_y = np.concatenate([self._nuclei_y, np.array(ly, dtype=np.float32)])
+                self._nuclei_r = np.concatenate([self._nuclei_r, np.array(lr, dtype=np.float32)])
+                self._nuclei_intensity = np.concatenate([self._nuclei_intensity, np.array(li, dtype=np.float32)])
+                self._nuclei_elongation = np.concatenate([self._nuclei_elongation, np.array(le, dtype=np.float32)])
+                self._nuclei_angle = np.concatenate([self._nuclei_angle, np.array(la, dtype=np.float32)])
+                self._nuclei_mitotic = np.concatenate([self._nuclei_mitotic, np.zeros(len(lx), dtype=bool)])
+                self._nuclei_type = np.concatenate([self._nuclei_type, np.array(lt_arr, dtype=np.int8)])
+                self._nuclei_od_h = np.concatenate([self._nuclei_od_h, np.array(lod, dtype=np.float32)])
                 self._n_lymphocytes = len(lx)
             else:
                 self._n_lymphocytes = 0
         else:
             self._n_lymphocytes = 0
 
-    def _generate_necrosis(self):
-        """Generate necrosis patches for high-grade tumors.
+    def _add_stromal_infiltrate(self):
+        """Add biologically realistic, flow-aligned stromal fibroblast and lamina
+        propria nuclei in inter-structure spaces."""
+        rng = np.random.default_rng(self._seed + 33333)
+        w, h = self.width, self.height
 
-        Necrosis appears as amorphous eosinophilic (pink) areas with
-        ghost nuclei (faint outlines of dead cells). Placed in stroma,
-        avoiding gland centers.
-        """
+        base_density = {
+            "glandular":  0.00072,
+            "epithelium": 0.00078,
+            "connective": 0.00062,
+            "adipose":    0.00022,
+            "mixed":      0.00068,
+        }.get(self.tissue_type, 0.00068)
+
+        density = base_density * (1.0 + 0.18 * self.grade)
+        target = int(round(density * w * h))
+        if target <= 0:
+            self._n_stromal_infiltrate = 0
+            return
+
+        occ = np.zeros((h, w), dtype=bool)
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+        for spec in self._gland_specs:
+            dx = xx - spec["cx"]
+            dy = yy - spec["cy"]
+            cp, sp = np.cos(-spec["phi"]), np.sin(-spec["phi"])
+            lx = dx * cp - dy * sp
+            ly = dx * sp + dy * cp
+            occ |= ((lx / (spec["a"] + 3.0)) ** 2 + (ly / (spec["b"] + 3.0)) ** 2 < 1.0)
+
+        for cx, cy, r in self._adipocytes:
+            occ |= (np.hypot(xx - cx, yy - cy) < r - 0.5)
+
+        for vx, vy, vr in self._vessels:
+            occ |= (np.hypot(xx - vx, yy - vy) < vr + 1.5)
+
+        for yb, th, x0_e, x1_e in self._epithelia:
+            wave = 6.0 * np.sin(2.0 * np.pi * xx / 180.0 + yb * 0.05)
+            occ |= ((np.abs(yy - (yb + wave)) < th * 0.52) & (xx >= x0_e) & (xx <= x1_e))
+
+        for ex, ey in zip(self._nuclei_x, self._nuclei_y):
+            ix, iy = int(ex), int(ey)
+            if 0 <= ix < w and 0 <= iy < h:
+                occ[max(0, iy - 5):min(h, iy + 6), max(0, ix - 5):min(w, ix + 6)] = True
+
+        margin = 5
+        cand_x = rng.uniform(margin, w - margin, target * 6)
+        cand_y = rng.uniform(margin, h - margin, target * 6)
+
+        new_x, new_y = [], []
+        for cx, cy in zip(cand_x, cand_y):
+            if len(new_x) >= target:
+                break
+            ix, iy = int(cx), int(cy)
+            if occ[iy, ix] or not self._inside_tissue(cx, cy):
+                continue
+            new_x.append(cx)
+            new_y.append(cy)
+            occ[max(0, iy - 7):min(h, iy + 8), max(0, ix - 7):min(w, ix + 8)] = True
+
+        if not new_x:
+            self._n_stromal_infiltrate = 0
+            return
+
+        new_x = np.array(new_x, dtype=np.float32)
+        new_y = np.array(new_y, dtype=np.float32)
+        n = len(new_x)
+
+        ct = rng.random(n)
+        fib_mask = ct < 0.76
+        round_mask = ~fib_mask
+
+        nuc_r = np.empty(n, dtype=np.float32)
+        nuc_int = np.empty(n, dtype=np.float32)
+        nuc_elong = np.empty(n, dtype=np.float32)
+        nuc_type = np.empty(n, dtype=np.int8)
+        nuc_od = np.empty(n, dtype=np.float32)
+
+        nf = int(fib_mask.sum())
+        nr = int(round_mask.sum())
+
+        nuc_r[fib_mask] = rng.uniform(1.3, 1.95, nf)
+        nuc_elong[fib_mask] = rng.uniform(2.4, 3.9, nf)
+        nuc_int[fib_mask] = rng.uniform(48, 76, nf)
+        nuc_type[fib_mask] = _NUC_FIBROBLAST
+        nuc_od[fib_mask] = rng.uniform(0.82, 1.15, nf)
+
+        nuc_r[round_mask] = rng.uniform(1.6, 2.2, nr)
+        nuc_elong[round_mask] = rng.uniform(1.0, 1.24, nr)
+        nuc_int[round_mask] = rng.uniform(28, 48, nr)
+        nuc_type[round_mask] = _NUC_LYMPHOCYTE
+        nuc_od[round_mask] = rng.uniform(1.12, 1.45, nr)
+
+        nuc_angle = rng.uniform(0.0, np.pi, n).astype(np.float32)
+        if self._flow_angle is not None and nf > 0:
+            ix = np.clip(new_x[fib_mask].astype(np.int32), 0, w - 1)
+            iy = np.clip(new_y[fib_mask].astype(np.int32), 0, h - 1)
+            nuc_angle[fib_mask] = (
+                self._flow_angle[iy, ix] + rng.normal(0.0, 0.14, nf).astype(np.float32)
+            )
+
+        self._nuclei_x = np.concatenate([self._nuclei_x, new_x])
+        self._nuclei_y = np.concatenate([self._nuclei_y, new_y])
+        self._nuclei_r = np.concatenate([self._nuclei_r, nuc_r])
+        self._nuclei_intensity = np.concatenate([self._nuclei_intensity, nuc_int])
+        self._nuclei_elongation = np.concatenate([self._nuclei_elongation, nuc_elong])
+        self._nuclei_angle = np.concatenate([self._nuclei_angle, nuc_angle])
+        self._nuclei_mitotic = np.concatenate([self._nuclei_mitotic, np.zeros(n, dtype=bool)])
+        self._nuclei_type = np.concatenate([self._nuclei_type, nuc_type])
+        self._nuclei_od_h = np.concatenate([self._nuclei_od_h, nuc_od])
+        self._n_stromal_infiltrate = n
+
+    def _generate_necrosis(self):
+        """Generate subtle irregular coagulative necrosis zones for high-grade tumours."""
         nf = self._grade_profile["necrosis_frac"]
         if nf <= 0:
             return
-
         rng = self._rng
         w, h = self.width, self.height
         target_area = w * h * nf
-        placed_area = 0
+        placed_area = 0.0
 
-        for _ in range(50):
+        for _ in range(35):
             if placed_area >= target_area:
                 break
-            cx = rng.uniform(40, w - 40)
-            cy = rng.uniform(40, h - 40)
+            cx = float(rng.uniform(40, w - 40))
+            cy = float(rng.uniform(40, h - 40))
             if not self._inside_tissue(cx, cy):
                 continue
-            # Avoid gland centers
-            near_gland = False
-            for gx, gy, gr, _, _ in self._glands:
-                if np.hypot(cx - gx, cy - gy) < gr + 10:
-                    near_gland = True
-                    break
-            if near_gland:
+            if self._gland_point_inside(cx, cy, pad=10.0):
                 continue
-            rx = rng.uniform(15, 40)
-            ry = rng.uniform(15, 40)
-            angle = rng.uniform(0, np.pi)
+            rx = float(rng.uniform(22, 42))
+            ry = float(rng.uniform(16, 34))
+            angle = float(rng.uniform(0.0, np.pi))
             self._necrosis_patches.append((cx, cy, rx, ry, angle))
             placed_area += np.pi * rx * ry
 
-    # -- Rendering (all at internal resolution) --
+    # ──────────────────────────────────────────────────────────────────────
+    # Beer-Lambert Optical-Density Field Rendering (OD_H, OD_E)
+    # ──────────────────────────────────────────────────────────────────────
 
-    def _fibrillar_texture(self, amplitude, n_orient=3, seed_off=0):
-        """Generate a wispy fibrillar collagen modulation map at internal res.
+    def _generate_wavy_collagen_lic(self) -> tuple[np.ndarray, np.ndarray]:
+        """Generate silky wavy directional collagen fiber OD_E fields via fast
+        2-pass flow-aligned Line Integral Convolution (LIC).
 
-        Returns (ih, iw) float32 in roughly [-amplitude, +amplitude]. The
-        result is a sum of n_orient anisotropic Gaussian-blurred noise fields
-        at random orientations — visually reads as crossing wisps of
-        collagen, the textural backdrop of every real H&E stroma.
-
-        Generated at world-resolution and bilinearly upscaled to (ih, iw)
-        for memory efficiency; the elongated kernel is wider than typical
-        nuclei so upscale aliasing is invisible.
+        Computed at 768x768 (or <= iw) for crisp fibrillar flow in ~35 ms.
         """
-        h, w = self.height, self.width
         iw, ih = self._iw, self._ih
-        s = self.internal_scale
-        rng = np.random.default_rng(self._seed + seed_off)
+        lw = min(768, iw)
+        lh = min(768, ih)
+        rng = np.random.default_rng(self._seed + 8800)
 
-        # Render at internal resolution so fibrils are not washed out by the
-        # 4x upscale + PSF blur at the end of the pipeline. World-res
-        # generation produced wisps too smooth to read at 40x.
-        out = np.zeros((ih, iw), dtype=np.float32)
-        for k in range(n_orient):
-            # White noise base at internal res, but coarse enough not to
-            # alias under PSF blur. Generate at internal_scale*world then
-            # we already are there.
-            n = rng.normal(0, 1.0, (ih, iw)).astype(np.float32)
-            # Anisotropic Gaussian (sigmas in internal-pixel units):
-            # long  ~ 18-30 internal px ≈ 4-7 world px (a fiber-bundle length)
-            # short ~ 1.0-2.0 internal px (sub-world-px width — a fine wisp)
-            sig_long = float(rng.uniform(18, 30))
-            sig_short = float(rng.uniform(1.0, 2.0))
-            angle_deg = float(rng.uniform(0, 180))
-            blurred = cv2.GaussianBlur(n, (0, 0), sig_long, sig_short)
-            M = cv2.getRotationMatrix2D((iw / 2, ih / 2), angle_deg, 1.0)
-            rotated = cv2.warpAffine(
-                blurred, M, (iw, ih),
-                flags=cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_REFLECT,
-            )
-            # Normalize this orientation to unit RMS and accumulate.
-            rms = float(np.sqrt(np.mean(rotated * rotated)) + 1e-6)
-            out += rotated / rms
+        ang_w = self._flow_angle
+        c2 = cv2.resize(np.cos(2.0 * ang_w), (lw, lh), interpolation=cv2.INTER_LINEAR)
+        s2 = cv2.resize(np.sin(2.0 * ang_w), (lw, lh), interpolation=cv2.INTER_LINEAR)
+        ang = 0.5 * np.arctan2(s2, c2)
 
-        # Scale to target amplitude (RMS-based, so amplitude is roughly the
-        # 1-sigma intensity-modulation depth).
-        out_rms = float(np.sqrt(np.mean(out * out)) + 1e-6)
-        out = out * (amplitude / out_rms)
-        return out
+        # Microscopic collagen crimp (gentle periodic waviness along bundles)
+        yy, xx = np.mgrid[0:lh, 0:lw].astype(np.float32)
+        crimp_freq = 2.0 * np.pi / max(16.0, lw / 36.0)
+        crimp_amp = [0.24, 0.18, 0.12, 0.08][self.grade]
+        phase = xx * np.cos(ang) + yy * np.sin(ang)
+        ang_wavy = ang + crimp_amp * np.sin(crimp_freq * phase)
 
-    def _render_full(self):
-        """Pre-render all channels at internal resolution."""
-        self._bf_full = self._render_he()
-        self._nuc_full = self._render_nuclei_only()
-        self._eos_full = self._render_eosin_only()
+        vx = np.cos(ang_wavy).astype(np.float32)
+        vy = np.sin(ang_wavy).astype(np.float32)
 
-    def _render_he(self):
-        """Render H&E stained brightfield as RGB at internal resolution.
+        # Multi-scale fibrous noise (broad bundles + delicate silky fibrils)
+        coarse_n = rng.normal(0.0, 1.0, (lh // 2, lw // 2)).astype(np.float32)
+        coarse_n = cv2.GaussianBlur(coarse_n, (0, 0), 1.0)
+        coarse_n = cv2.resize(coarse_n, (lw, lh), interpolation=cv2.INTER_LINEAR)
 
-        Returns (ih, iw, 3) uint8 array in RGB color order.
-        """
-        s = self.internal_scale
-        iw, ih = self._iw, self._ih
-        rng = self._rng
+        fine_n = rng.normal(0.0, 1.0, (lh, lw)).astype(np.float32)
+        fine_n = cv2.GaussianBlur(fine_n, (0, 0), 0.55)
+        field = 0.58 * coarse_n + 0.42 * fine_n
 
-        base = TISSUE_TYPES.get(
-            self.tissue_type if self.tissue_type != "mixed" else "connective", {}
-        )
-        noise_std = base.get("stroma_noise", 10)
-
-        # --- Background: eosin-stained stroma (pink) ---
-        img = np.empty((ih, iw, 3), dtype=np.float32)
-        img[:, :] = HE_STROMA
-
-        # Stromal texture — generate at world res, upscale
-        noise = rng.normal(0, noise_std, (self.height, self.width)).astype(
-            np.float32
-        )
-        noise = cv2.GaussianBlur(noise, (15, 15), 4.0)
-        if s > 1:
-            noise = cv2.resize(noise, (iw, ih), interpolation=cv2.INTER_LINEAR)
-        # Correlated staining variation: R varies most, B least
-        ch_scale = np.array([1.0, 0.8, 0.7], dtype=np.float32)
-        img += noise[:, :, np.newaxis] * ch_scale
-
-        # --- Always-on fibrillar collagen texture in stroma ---
-        # Real H&E stroma at 40x is *never* a flat pink wash — even glandular
-        # interstitium and adipose interlobular space show wispy collagen
-        # fibrils everywhere. Gap c4bbe0e/2125a81 left this open: only
-        # connective/grade>=2 got fiber bundle drawing, leaving every other
-        # tissue with a uniform pink BG that reads as watercolor.
-        # Refs: Pathology Outlines white-fat — "loose connective tissue
-        # matrix rich in collagen fibers"; Liposuction101 — "septa contain
-        # collagen fibers"; histologyguide.com mesentery slide — wavy
-        # interlacing fiber bundles dominate the loose-CT background.
-        # Approach: sum of 3 anisotropic noise fields at random orientations,
-        # applied as a stain-modulating darken/lighten to ALL tissue types.
-        # v2 audit: bumped 6→11 base (was ~3% of HE_STROMA red=225,
-        # below the 10% visibility threshold from the skill rule). Now
-        # ~5% RMS, ±15 peak — visible as wispy collagen across the
-        # H&E composite, not just the eosin-isolated channel.
-        fib_amp = 11.0  # base amplitude for all tissues (RMS-normalized darken/lighten)
-        if self.tissue_type in ("connective", "mixed"):
-            fib_amp += 6.0  # denser fibrillar mat
-        elif self.tissue_type == "adipose":
-            fib_amp += 4.0  # septae visible between adipocytes
-        if self.grade >= 2:
-            fib_amp += 2.0 * (self.grade - 1)  # desmoplasia
-        fibril = self._fibrillar_texture(fib_amp, n_orient=3, seed_off=8800)
-        img += fibril[:, :, np.newaxis] * ch_scale
-
-        # Legacy single-axis fiber overlay — kept for connective/grade>=2 to
-        # preserve the established look on top of new fibrillar base.
-        if self.tissue_type in ("connective", "mixed") or self.grade >= 2:
-            amp = 4 if self.tissue_type in ("connective", "mixed") else 3
-            if self.grade >= 2:
-                amp += self.grade  # denser stroma at higher grade
-            fiber = rng.normal(0, amp, (self.height, self.width)).astype(
-                np.float32
-            )
-            fiber = cv2.GaussianBlur(fiber, (21, 3), 6.0)
-            if s > 1:
-                fiber = cv2.resize(fiber, (iw, ih), interpolation=cv2.INTER_LINEAR)
-            img += fiber[:, :, np.newaxis] * ch_scale
-
-        # Mixed regions — vary background per region
-        if self._regions:
-            for ttype, (x0, y0, x1, y1) in self._regions:
-                y0i = self._s(y0)
-                y1i = self._s(y1)
-                cfg = TISSUE_TYPES.get(ttype, {})
-                rh = max(1, int(y1 - y0))
-                rnoise = rng.normal(
-                    0, cfg.get("stroma_noise", 10), (rh, self.width)
-                ).astype(np.float32)
-                rnoise = cv2.GaussianBlur(rnoise, (15, 15), 4.0)
-                if s > 1:
-                    rnoise = cv2.resize(
-                        rnoise, (iw, y1i - y0i), interpolation=cv2.INTER_LINEAR
+        def _lic_pass(src: np.ndarray, n_steps: int, step_px: float) -> np.ndarray:
+            acc = src.copy()
+            w_sum = 1.0
+            for sign in (-1.0, 1.0):
+                px = xx.copy()
+                py = yy.copy()
+                for st in range(1, n_steps + 1):
+                    px = np.clip(px + sign * step_px * vx, 0.0, lw - 1.001)
+                    py = np.clip(py + sign * step_px * vy, 0.0, lh - 1.001)
+                    sampled = cv2.remap(
+                        src, px, py,
+                        interpolation=cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_REFLECT,
                     )
-                img[y0i:y1i, :] = HE_STROMA
-                img[y0i:y1i] += rnoise[:, :, np.newaxis] * ch_scale
+                    wt = 1.0 - 0.45 * (st / (n_steps + 1))
+                    acc += wt * sampled
+                    w_sum += wt
+            return acc / w_sum
 
-        # --- Collagen fiber bundles in stroma ---
-        self._draw_collagen_fibers(img, rgb=True)
+        lic1 = _lic_pass(field, n_steps=4, step_px=1.5)
+        lic2 = _lic_pass(lic1, n_steps=4, step_px=2.8)
 
-        lt = max(1, s // 2)  # scaled line thickness
+        lic_norm = (lic2 - float(lic2.mean())) / (float(lic2.std()) + 1e-6)
+        wisp_norm = (lic1 - float(lic1.mean())) / (float(lic1.std()) + 1e-6)
+        combined = 0.68 * lic_norm + 0.32 * wisp_norm
 
-        # --- Epithelial bands ---
+        if (lw, lh) != (iw, ih):
+            combined = cv2.resize(combined, (iw, ih), interpolation=cv2.INTER_CUBIC)
+            lic_norm = cv2.resize(lic_norm, (iw, ih), interpolation=cv2.INTER_CUBIC)
+
+        return combined.astype(np.float32), lic_norm.astype(np.float32)
+
+    def _paint_stroma_od(self, od_h: np.ndarray, od_e: np.ndarray):
+        """Initialize continuous wavy fibrous eosinophilic stroma optical density."""
+        iw, ih = self._iw, self._ih
+        rng = np.random.default_rng(self._seed + 8810)
+
+        fib_detail, fib_bundle = self._generate_wavy_collagen_lic()
+
+        desmo = self._grade_profile["desmoplasia"]
+        if self.tissue_type == "connective":
+            base_e = 0.35 + 0.07 * desmo
+            bundle_amp = 0.13
+            cleft_thresh = -1.05
+        elif self.tissue_type == "adipose":
+            base_e = 0.30
+            bundle_amp = 0.10
+            cleft_thresh = -1.10
+        else:
+            base_e = 0.32 + 0.08 * desmo
+            bundle_amp = 0.105 + 0.035 * desmo
+            cleft_thresh = -1.05 - 0.15 * desmo
+
+        # Rich continuous wavy pink collagen bundles
+        stroma_e = base_e + bundle_amp * fib_detail
+
+        # Delicate hairline pale tissue-cleft spaces between collagen ribbons
+        cleft = np.clip((cleft_thresh - fib_bundle) / 0.85, 0.0, 1.0)
+        stroma_e -= cleft * (0.14 - 0.04 * desmo)
+
+        # Gentle macro staining thickness variation across the tissue
+        macro = rng.normal(0.0, 0.038, (max(4, self.height // 24), max(4, self.width // 24))).astype(np.float32)
+        macro = cv2.GaussianBlur(macro, (0, 0), 1.2)
+        macro = cv2.resize(macro, (iw, ih), interpolation=cv2.INTER_CUBIC)
+        stroma_e += macro
+
+        stroma_h = np.clip(0.025 + 0.012 * fib_bundle + 0.014 * desmo, 0.005, 0.09)
+
+        od_e[:, :] = np.clip(stroma_e, 0.03, 0.85)
+        od_h[:, :] = stroma_h
+
+    def _paint_epithelia_od(self, od_h: np.ndarray, od_e: np.ndarray):
+        """Paint undulating columnar epithelial bands with basement membrane and mucin droplets."""
+        if not self._epithelia:
+            return
+        s = self.internal_scale
+        iw, ih = self._iw, self._ih
+
         for y_base, thickness, x_start, x_end in self._epithelia:
-            y0 = max(0, self._s(y_base - thickness / 2))
-            y1 = min(ih, self._s(y_base + thickness / 2))
             x0 = max(0, self._s(x_start))
             x1 = min(iw, self._s(x_end))
-            bh, bw = y1 - y0, x1 - x0
-            if bh <= 0 or bw <= 0:
+            y0 = max(0, self._s(y_base - thickness * 0.85))
+            y1 = min(ih, self._s(y_base + thickness * 0.85))
+            if y1 <= y0 or x1 <= x0:
                 continue
-            band = np.empty((bh, bw, 3), dtype=np.float32)
-            band[:, :] = HE_CYTOPLASM
-            bnoise = rng.normal(0, 5, (max(1, bh // s), max(1, bw // s))).astype(
-                np.float32
-            )
-            if s > 1:
-                bnoise = cv2.resize(bnoise, (bw, bh), interpolation=cv2.INTER_LINEAR)
-            band += bnoise[:, :, np.newaxis] * ch_scale
 
-            # Vertical inter-cellular striations: although light microscopy
-            # cannot truly resolve plasma membranes (Kenhub, AnatomyLearner),
-            # real H&E columnar epithelium shows visible vertical light/dark
-            # variations between cells from lateral junctional density and
-            # apical mucin/glycocalyx differences. Without these the band
-            # reads as pink jelly with floating nuclei.
-            cell_spacing = float(rng.uniform(12, 16))  # match nuclei spacing
-            cs_px = max(2 * s, int(cell_spacing * s))
-            n_cells_band = max(1, bw // cs_px)
-            phase = float(rng.uniform(0, 2 * np.pi))
-            xs_band = np.arange(bw, dtype=np.float32)
-            stripe = (
-                4.0 * np.sin(2 * np.pi * xs_band / cs_px + phase)
-                + 1.5 * rng.normal(0, 1, bw).astype(np.float32)
-            )
-            band -= stripe[np.newaxis, :, np.newaxis] * ch_scale
-            # Sparse darker pale-purple punctuation at random cell boundaries
-            # (lateral junction densities). Frequency ~ 1 per 2-3 cells.
-            for ci in range(n_cells_band):
-                if rng.random() > 0.45:
-                    continue
-                xb = int((ci + 0.5) * cs_px + rng.normal(0, 1.5))
-                if 0 <= xb < bw:
-                    line_c = HE_BASEMENT_MEMBRANE * 0.92
-                    cv2.line(
-                        band, (xb, 0), (xb, bh - 1),
-                        line_c.tolist(), max(1, s // 3), cv2.LINE_AA,
-                    )
+            yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+            wx = xx / s
+            wy = yy / s
+            wave = 6.0 * np.sin(2.0 * np.pi * wx / 180.0 + y_base * 0.05)
+            v = (wy - (y_base + wave)) / (thickness * 0.5)
 
-            # Apical brush border: thin darker pink stripe at the lumen-
-            # facing edge (~1-2 viewport-px). Epithelial bands face the
-            # band's "top" (lower y) — orientation in this sim is generic
-            # so we apply at the row closest to y_base - thickness/2.
-            brush_h = max(1, int(s * 0.6))
-            if brush_h < bh:
-                brush_c = np.clip(HE_BASEMENT_MEMBRANE * 0.95
-                                  + rng.uniform(-3, 3, 3), 0, 255)
-                band[:brush_h, :] = brush_c
+            in_band = np.clip((1.0 - np.abs(v)) / 0.08, 0.0, 1.0)
+            if not np.any(in_band > 0):
+                continue
 
-            img[y0:y1, x0:x1] = band
-            # Basement membrane
-            bm_y = min(ih - 1, self._s(y_base + thickness / 2 + 1))
-            if bm_y < ih and bm_y - lt >= 0:
-                img[max(0, bm_y - lt) : bm_y, x0:x1] = HE_BASEMENT_MEMBRANE
+            pitch = 9.0
+            cell_phase = np.cos(2.0 * np.pi * wx / pitch)
+            apical_zone = np.exp(-((v + 0.30) / 0.36) ** 2)
+            mucin_drop = np.clip(cell_phase, 0.0, 1.0) ** 1.5 * apical_zone * self._grade_profile["mucin_frac"]
 
-        # --- Adipose interlobular capillaries (drawn before adipocytes
-        # so cell fill paints over crossings — capillaries live in the
-        # inter-adipocyte gaps). Real adipose at 40x: thin red/pink
-        # capillary lines weaving between fat cells with occasional
-        # endothelial/fibroblast spindle nuclei in the septae. ---
-        if self._adipocytes:
-            self._draw_adipose_septae(img, lt)
+            cyto_e = 0.35 + 0.04 * np.sin(2.0 * np.pi * wx / pitch) - 0.26 * mucin_drop
+            cyto_h = 0.12 + 0.045 * self.grade - 0.08 * mucin_drop
 
-        # --- Adipocytes (mostly round, noise_amp=0.08) ---
-        for ai, (cx, cy, r) in enumerate(self._adipocytes):
-            inner = self._circle_contour(cx, cy, r - 1, noise_amp=0.08,
-                                         n_points=48, seed=30000 + ai)
-            outer = self._circle_contour(cx, cy, r, noise_amp=0.08,
-                                         n_points=48, seed=30000 + ai)
-            jit = rng.uniform(-3, 3, 3)
-            color = np.clip(HE_ADIPOCYTE + jit, 0, 255)
-            cv2.fillPoly(img, [inner], color.tolist())
-            wall = np.clip(HE_ADIPOCYTE_WALL + rng.uniform(-5, 5, 3), 0, 255)
-            cv2.polylines(img, [outer], True, wall.tolist(), lt, cv2.LINE_AA)
+            bm = np.exp(-((v - 0.99) / 0.055) ** 2)
+            brush = np.exp(-((v + 0.98) / 0.045) ** 2)
 
-        # --- Gland lumens (scalloped lumen, smoother outer) ---
-        gland_noise = self._grade_profile["gland_noise_amp"]
-        for gi, (cx, cy, outer_r, inner_r, n_cells) in enumerate(self._glands):
-            outer = self._circle_contour(cx, cy, outer_r, noise_amp=gland_noise,
-                                         n_points=64, seed=10000 + gi)
-            inner = self._circle_contour(cx, cy, inner_r,
-                                         noise_amp=min(0.50, gland_noise * 2),
-                                         n_points=64, seed=10500 + gi)
+            od_e[y0:y1, x0:x1] = od_e[y0:y1, x0:x1] * (1.0 - in_band) + cyto_e * in_band + 0.30 * bm + 0.14 * brush
+            od_h[y0:y1, x0:x1] = od_h[y0:y1, x0:x1] * (1.0 - in_band) + cyto_h * in_band + 0.03 * bm
 
-            # Retraction artifact: thin white gap around gland (fixation shrinkage)
-            retract = self._circle_contour(cx, cy, outer_r + 1.5,
-                                           noise_amp=gland_noise * 0.5,
-                                           n_points=64, seed=10200 + gi)
-            retract_c = np.clip(HE_GLASS * 0.98 + rng.uniform(-2, 2, 3), 0, 255)
-            cv2.polylines(img, [retract], True, retract_c.tolist(),
-                          max(1, s), cv2.LINE_AA)
+            above = np.clip((-1.02 - v) / 0.10, 0.0, 1.0) * np.clip((v + 1.55) / 0.25, 0.0, 1.0)
+            od_e[y0:y1, x0:x1] *= (1.0 - 0.86 * above)
+            od_h[y0:y1, x0:x1] *= (1.0 - 0.90 * above)
 
-            # Epithelial ring (pale eosin cytoplasm)
-            cyto = np.clip(HE_CYTOPLASM + rng.uniform(-8, 8, 3), 0, 255)
-            cv2.fillPoly(img, [outer], cyto.tolist())
-
-            # Lumen with mucin (pale blue-pink secretion product)
-            grng = np.random.default_rng(self._seed + 15000 + gi)
-            has_mucin = grng.random() < 0.6
-            if has_mucin and inner_r > 3:
-                mucin_c = np.array([230, 218, 235], dtype=np.float32)
-                mucin_c = np.clip(mucin_c + grng.uniform(-5, 5, 3), 0, 255)
-                cv2.fillPoly(img, [inner], mucin_c.tolist())
-                # Mucin has slight texture variation
-                icx_m, icy_m = self._sf(cx), self._sf(cy)
-                ir_m = int(inner_r * s)
-                for _ in range(max(2, int(inner_r))):
-                    ma = grng.uniform(0, 2 * np.pi)
-                    mr = grng.uniform(0, inner_r * 0.7) * s
-                    mx = int(icx_m + mr * np.cos(ma))
-                    my = int(icy_m + mr * np.sin(ma))
-                    mrc = max(1, int(grng.uniform(1, 3) * s))
-                    mc_j = np.clip(mucin_c + grng.uniform(-8, 8, 3), 0, 255)
-                    cv2.circle(img, (mx, my), mrc, mc_j.tolist(), -1, cv2.LINE_AA)
-            else:
-                lumen = np.clip(HE_LUMEN + rng.uniform(-3, 3, 3), 0, 255)
-                cv2.fillPoly(img, [inner], lumen.tolist())
-
-            # Outer basement membrane
-            bm = np.clip(HE_BASEMENT_MEMBRANE + rng.uniform(-5, 5, 3), 0, 255)
-            cv2.polylines(img, [outer], True, bm.tolist(), lt, cv2.LINE_AA)
-            # Epithelial cell boundaries — thin radial lines
-            icx, icy = self._sf(cx), self._sf(cy)
-            cell_line = np.clip(HE_BASEMENT_MEMBRANE * 0.92, 0, 255)
-            for ci in range(n_cells):
-                a = 2 * np.pi * ci / n_cells + rng.normal(0, 0.08)
-                x1 = int(icx + inner_r * s * np.cos(a))
-                y1 = int(icy + inner_r * s * np.sin(a))
-                x2 = int(icx + outer_r * s * np.cos(a))
-                y2 = int(icy + outer_r * s * np.sin(a))
-                cv2.line(img, (x1, y1), (x2, y2),
-                         cell_line.tolist(), max(1, s // 3), cv2.LINE_AA)
-
-        # --- Blood vessels with individual RBCs ---
-        for vi, (vx, vy, vr) in enumerate(self._vessels):
-            self._draw_vessel_rgb(img, vi, vx, vy, vr, lt)
-
-        # --- Necrosis patches (amorphous pink with ghost nuclei) ---
-        for ni, (ncx, ncy, nrx, nry, nangle) in enumerate(self._necrosis_patches):
-            self._draw_necrosis_rgb(img, ni, ncx, ncy, nrx, nry, nangle)
-
-        # --- Cytoplasm around each nucleus (pale pink halo) ---
-        for i in range(len(self._nuclei_x)):
-            self._draw_cytoplasm_rgb(img, i)
-
-        # --- Nuclei (hematoxylin blue-purple) ---
-        for i in range(len(self._nuclei_x)):
-            self._draw_nucleus_rgb(img, i)
-
-        # Staining gradient — real H&E always has subtle unevenness across
-        # the section (uneven thickness, fixation, staining bath flow)
-        grad_rng = np.random.default_rng(self._seed + 99000)
-        grad_angle = grad_rng.uniform(0, 2 * np.pi)
-        yy, xx = np.mgrid[0:ih, 0:iw]
-        grad = (np.cos(grad_angle) * (xx - iw / 2) +
-                np.sin(grad_angle) * (yy - ih / 2))
-        grad = grad / max(1, grad.max() - grad.min())  # normalize to [-0.5, 0.5]
-        # Subtle staining intensity modulation (±3% brightness + ±2 color shift)
-        stain_mod = 1.0 + grad * 0.06
-        img *= stain_mod[:, :, np.newaxis]
-        # Slight hue shift along gradient (warmer on thick side, cooler on thin)
-        img[:, :, 0] += grad * 3   # R: warmer where thicker
-        img[:, :, 2] -= grad * 2   # B: cooler where thinner
-
-        # Subtle overall texture
-        texture = rng.normal(0, 2, (self.height, self.width)).astype(np.float32)
-        if s > 1:
-            texture = cv2.resize(texture, (iw, ih), interpolation=cv2.INTER_LINEAR)
-        img += texture[:, :, np.newaxis]
-
-        # --- Tissue boundary: glass slide outside, edge darkening ---
-        if self._tissue_mask is not None:
-            mask_int = cv2.resize(
-                self._tissue_mask, (iw, ih), interpolation=cv2.INTER_LINEAR
-            )
-            # Glass slide outside tissue
-            glass = mask_int < 128
-            glass_color = HE_GLASS + rng.normal(0, 1.5, (ih, iw, 3)).astype(
-                np.float32
-            )
-            img[glass] = glass_color[glass]
-
-            # Edge darkening: darker staining at tissue periphery
-            dist = cv2.distanceTransform(
-                (mask_int >= 128).astype(np.uint8), cv2.DIST_L2, 5
-            )
-            edge_zone = (dist > 0) & (dist < 15 * s)
-            if edge_zone.any():
-                darken = np.clip(dist / (15 * s), 0, 1)
-                for c in range(3):
-                    ch = img[:, :, c]
-                    ch[edge_zone] *= (0.88 + 0.12 * darken[edge_zone])
-
-        return np.clip(img, 0, 255).astype(np.uint8)
-
-    def _draw_nucleus(self, img, idx):
-        """Draw a single nucleus (dark irregular shape) at internal resolution."""
-        x = self._sf(self._nuclei_x[idx])
-        y = self._sf(self._nuclei_y[idx])
-        r = self._sf(self._nuclei_r[idx])
-        intensity = self._nuclei_intensity[idx]
-        elongation = self._nuclei_elongation[idx]
-        angle = self._nuclei_angle[idx]
-        is_mitotic = (
-            self._nuclei_mitotic[idx]
-            if idx < len(self._nuclei_mitotic)
-            else False
-        )
-
-        # World-coord params
-        wx = self._nuclei_x[idx]
-        wy = self._nuclei_y[idx]
-        wr = self._nuclei_r[idx]
-
-        contour = self._ellipse_contour(
-            wx, wy, wr * elongation, wr, angle,
-            noise_amp=0.15 if not is_mitotic else 0.20,
-            n_points=32, seed=40000 + idx,
-        )
-
-        if is_mitotic:
-            cv2.fillPoly(img, [contour], float(intensity))
-            rng = self._rng
-            for _ in range(3):
-                spike_angle = rng.uniform(0, 2 * np.pi)
-                spike_r = r * rng.uniform(0.3, 0.6)
-                sx = x + spike_r * np.cos(spike_angle)
-                sy = y + spike_r * np.sin(spike_angle)
-                cv2.circle(
-                    img, (int(sx), int(sy)),
-                    max(1, int(r * 0.35)),
-                    float(max(20, intensity - 10)), -1, cv2.LINE_AA,
-                )
-        else:
-            cv2.fillPoly(img, [contour], float(intensity))
-            # Chromatin clumps (darker patches)
-            crng = np.random.default_rng(self._seed + 50000 + idx)
-            n_clumps = crng.integers(2, 5)
-            for _ in range(n_clumps):
-                cr = r * crng.uniform(0.1, 0.6)
-                ca = crng.uniform(0, 2 * np.pi)
-                ccx = int(x + cr * np.cos(ca))
-                ccy = int(y + cr * np.sin(ca))
-                clump_r = max(1, int(r * crng.uniform(0.12, 0.30)))
-                cv2.circle(img, (ccx, ccy), clump_r,
-                           float(max(20, intensity * 0.78)), -1, cv2.LINE_AA)
-            # Nucleolus
-            if crng.random() < self._grade_profile["nucleolus_pct"] and r > 3 * self.internal_scale:
-                nx_off = crng.normal(0, r * 0.2)
-                ny_off = crng.normal(0, r * 0.2)
-                cv2.circle(
-                    img, (int(x + nx_off), int(y + ny_off)),
-                    max(1, int(r * 0.25)),
-                    float(max(20, intensity - 15)), -1, cv2.LINE_AA,
-                )
-
-    def _draw_adipose_septae(self, img, lt):
-        """Draw thin capillaries weaving through adipose interlobular space.
-
-        Adipose tissue between fat cells contains a fine network of
-        capillaries and small spindle endothelial/fibroblast nuclei in
-        the connective-tissue septae. Without this, the inter-adipocyte
-        gaps read as flat pink instead of the ribbon of red-streaked
-        connective tissue real H&E shows at 40x.
-
-        Strategy: pick random pairs of adipocyte centroids, draw a thin
-        wavy red-pink polyline through the midpoint between them; place
-        a few small dark spindle nuclei along the line. The adipocyte
-        fillPoly that follows will paint over any portion that strays
-        into a cell, leaving only the inter-cell segments visible.
-        """
-        s = self.internal_scale
-        rng = np.random.default_rng(self._seed + 88500)
-        n_ad = len(self._adipocytes)
-        if n_ad < 2:
+    def _paint_glands_od(self, od_h: np.ndarray, od_e: np.ndarray):
+        """Paint smooth polarized glandular acini/crypts with organic goblet mucin
+        vacuoles, thin pink basement membrane, and clean/debris-filled lumens."""
+        if not self._gland_specs:
             return
-        cap_color = np.array([212, 110, 120], dtype=np.float32)  # dilute RBC
-        spindle_color = HE_NUCLEUS_DARK * 0.92
-
-        # Number of capillary segments scales with adipocyte count
-        n_caps = max(3, n_ad // 2)
-        for _ in range(n_caps):
-            i, j = rng.integers(0, n_ad, 2)
-            if i == j:
-                continue
-            cx_a, cy_a, r_a = self._adipocytes[i]
-            cx_b, cy_b, r_b = self._adipocytes[j]
-            dx, dy = cx_b - cx_a, cy_b - cy_a
-            dist = float(np.hypot(dx, dy))
-            if dist < 1e-3:
-                continue
-            # Build a wavy polyline through the gap between the two cells.
-            n_seg = max(8, int(dist / 4))
-            ts = np.linspace(0, 1, n_seg)
-            base_xs = cx_a + ts * dx
-            base_ys = cy_a + ts * dy
-            # Sinusoidal wobble perpendicular to the line
-            perp_x, perp_y = -dy / dist, dx / dist
-            wobble = (
-                rng.uniform(2, 5) * np.sin(
-                    np.linspace(0, rng.uniform(2 * np.pi, 5 * np.pi), n_seg)
-                    + rng.uniform(0, 2 * np.pi)
-                )
-            )
-            xs = base_xs + perp_x * wobble
-            ys = base_ys + perp_y * wobble
-            # Convert to internal coords
-            pts = np.column_stack([xs * s, ys * s]).astype(np.int32)
-            cap_thickness = max(1, int(s * rng.uniform(0.6, 1.2)))
-            jcol = np.clip(cap_color + rng.uniform(-12, 12, 3), 0, 255)
-            cv2.polylines(img, [pts.reshape(-1, 1, 2)], False,
-                          jcol.tolist(), cap_thickness, cv2.LINE_AA)
-
-            # 1-3 spindle endothelial/fibroblast nuclei along the line
-            n_nuc = rng.integers(1, 4)
-            for _ in range(n_nuc):
-                k = rng.integers(int(0.15 * n_seg), int(0.85 * n_seg))
-                nx, ny = float(xs[k]), float(ys[k])
-                # Tangent angle
-                if 0 < k < n_seg - 1:
-                    tan_x = xs[k + 1] - xs[k - 1]
-                    tan_y = ys[k + 1] - ys[k - 1]
-                    nuc_angle = float(np.arctan2(tan_y, tan_x))
-                else:
-                    nuc_angle = float(np.arctan2(dy, dx))
-                axes_a = (max(1, int(s * rng.uniform(2.5, 3.5))),
-                          max(1, int(s * rng.uniform(0.8, 1.3))))
-                col = np.clip(spindle_color + rng.uniform(-8, 8, 3), 0, 255)
-                cv2.ellipse(img, (int(nx * s), int(ny * s)), axes_a,
-                            int(np.degrees(nuc_angle)), 0, 360,
-                            col.tolist(), -1, cv2.LINE_AA)
-
-    def _draw_vessel_rgb(self, img, vi, vx, vy, vr, lt):
-        """Draw a blood vessel with wall, individual RBCs, and endothelial nuclei."""
         s = self.internal_scale
-        vrng = np.random.default_rng(self._seed + 70000 + vi)
+        iw, ih = self._iw, self._ih
+        mucin_frac = self._grade_profile["mucin_frac"]
 
-        # Retraction artifact around vessel (fixation shrinkage)
-        retract_c = self._circle_contour(vx, vy, vr + 3.5, noise_amp=0.12,
-                                         n_points=48, seed=20200 + vi)
-        retract_col = np.clip(HE_GLASS * 0.97 + vrng.uniform(-2, 2, 3), 0, 255)
-        cv2.polylines(img, [retract_c], True, retract_col.tolist(),
-                      max(1, s), cv2.LINE_AA)
+        for gi, spec in enumerate(self._gland_specs):
+            grng = np.random.default_rng(spec["seed"])
+            cx, cy = spec["cx"], spec["cy"]
+            a, b, phi = spec["a"], spec["b"], spec["phi"]
+            n_amp = spec["noise_amp"]
+            ks_o, amps_o, ph_o = spec["ks_o"], spec["amps_o"], spec["phases_o"]
+            n_cells = spec["n_cells"]
+            lumens = spec["lumens"]
 
-        # Outer wall and lumen contours
-        wall_c = self._circle_contour(vx, vy, vr + 2, noise_amp=0.15,
-                                      n_points=48, seed=20000 + vi)
-        lumen_c = self._circle_contour(vx, vy, vr, noise_amp=0.15,
-                                       n_points=48, seed=20000 + vi)
-
-        # Wall (pink-purple endothelium)
-        wall_color = np.clip(HE_VESSEL_WALL + vrng.uniform(-5, 5, 3), 0, 255)
-        cv2.fillPoly(img, [wall_c], wall_color.tolist())
-
-        # Lumen background (pale plasma, near-white with slight yellow tint)
-        plasma = np.array([248, 240, 235], dtype=np.float32)
-        plasma_jit = np.clip(plasma + vrng.uniform(-3, 3, 3), 0, 255)
-        cv2.fillPoly(img, [lumen_c], plasma_jit.tolist())
-
-        # Individual RBCs as small eosinophilic discs with pale centers
-        cx_i, cy_i = self._sf(vx), self._sf(vy)
-        r_i = vr * s  # lumen radius in internal pixels
-        rbc_r = max(2, int(2.5 * s))  # RBC radius ~2.5 world units
-
-        # Pack RBCs using Poisson disc sampling (approximate)
-        n_rbcs = max(3, int(np.pi * (vr - 1) ** 2 / (3.5 ** 2)))
-        placed = []
-        for _ in range(n_rbcs * 5):
-            if len(placed) >= n_rbcs:
-                break
-            a = vrng.uniform(0, 2 * np.pi)
-            dr = vrng.uniform(0, (vr - 3)) * s
-            rx = cx_i + dr * np.cos(a)
-            ry = cy_i + dr * np.sin(a)
-            # Check distance from center (stay inside lumen)
-            if np.hypot(rx - cx_i, ry - cy_i) > r_i - rbc_r:
+            pad = max(a, b) * (1.0 + n_amp) + 8.0
+            x0 = max(0, int(np.floor((cx - pad) * s)))
+            x1 = min(iw, int(np.ceil((cx + pad) * s)))
+            y0 = max(0, int(np.floor((cy - pad) * s)))
+            y1 = min(ih, int(np.ceil((cy + pad) * s)))
+            if x1 <= x0 or y1 <= y0:
                 continue
-            # Minimum spacing between RBCs
-            too_close = False
-            for px, py in placed:
-                if np.hypot(rx - px, ry - py) < rbc_r * 1.6:
-                    too_close = True
+
+            yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+            dx = xx / s - cx
+            dy = yy / s - cy
+            cp, sp = np.cos(-phi), np.sin(-phi)
+            lx = dx * cp - dy * sp
+            ly = dx * sp + dy * cp
+
+            theta = np.arctan2(ly / max(b, 1.0), lx / max(a, 1.0))
+            r_mod = 1.0 + n_amp * self._eval_harmonics(theta, ks_o, amps_o, ph_o)
+            r_norm = np.hypot(lx / max(a, 1.0), ly / max(b, 1.0)) / np.maximum(r_mod, 0.35)
+
+            px_w = max(0.015, 1.35 / (min(a, b) * s))
+            gh, gw = y1 - y0, x1 - x0
+
+            # 1. Partial subtle periglandular retraction cleft
+            cleft_phase = float(grng.uniform(0.0, 2.0 * np.pi))
+            cleft_ang_mask = np.clip(
+                np.sin(theta + cleft_phase) + 0.35 * np.sin(2.0 * theta - cleft_phase) - 0.30,
+                0.0, 1.0,
+            )
+            cleft_band = np.exp(-((r_norm - 1.03) / 0.022) ** 2) * cleft_ang_mask
+            od_e[y0:y1, x0:x1] *= (1.0 - 0.55 * cleft_band)
+            od_h[y0:y1, x0:x1] *= (1.0 - 0.45 * cleft_band)
+
+            # 2. Epithelial compartment mask
+            gland_mask = np.clip((1.0 - r_norm) / (px_w * 2.0), 0.0, 1.0)
+
+            base_cyto_e = float(grng.uniform(0.32, 0.38)) + 0.035 * self.grade
+            base_cyto_h = float(grng.uniform(0.13, 0.18)) + 0.045 * self.grade
+
+            c_noise = grng.normal(0.0, 0.038, (max(4, gh // 4), max(4, gw // 4))).astype(np.float32)
+            c_noise = cv2.resize(c_noise, (gw, gh), interpolation=cv2.INTER_LINEAR)
+
+            radial_grad = np.clip((r_norm - 0.32) / 0.68, 0.0, 1.0)
+            cyto_e = base_cyto_e * (0.86 + 0.28 * radial_grad) + c_noise
+            cyto_h = base_cyto_h * (0.76 + 0.44 * radial_grad) + 0.45 * c_noise
+
+            # Subtle organic inter-cellular cytoplasmic variation (non-uniform!)
+            if self.grade <= 1:
+                phase_c = float(grng.uniform(0.0, 2.0 * np.pi))
+                warp = 0.25 * np.sin(3.0 * theta + phase_c)
+                septa = np.clip(-np.cos(n_cells * (theta + warp * 0.05) + phase_c), 0.0, 1.0) ** 2.6
+                cyto_e += 0.055 * septa
+                cyto_h += 0.035 * septa
+
+            od_e[y0:y1, x0:x1] = od_e[y0:y1, x0:x1] * (1.0 - gland_mask) + cyto_e * gland_mask
+            od_h[y0:y1, x0:x1] = od_h[y0:y1, x0:x1] * (1.0 - gland_mask) + cyto_h * gland_mask
+
+            # 3. Organic plump translucent goblet-cell mucin vacuoles (prominent in Grade 0,
+            #    reduced in Grade 1, rare in Grade 2-3 — breaks uniform radial-spoke look!)
+            if mucin_frac > 0.08 and len(lumens) == 1:
+                inner_f = spec["inner_frac"]
+                n_gob = max(14, int(round(n_cells * 0.92)))
+                ca_g, sa_g = np.cos(phi), np.sin(phi)
+                wall_span = max(6.0, (0.78 - inner_f) * min(a, b))
+                for vi in range(n_gob):
+                    if grng.random() > mucin_frac:
+                        continue
+                    v_th = 2.0 * np.pi * vi / n_gob + float(grng.normal(0.0, 0.12))
+                    rm = 1.0 + n_amp * float(self._eval_harmonics(np.array([v_th], dtype=np.float32), ks_o, amps_o, ph_o)[0])
+                    rf = inner_f + (0.79 - inner_f) * float(grng.uniform(0.32, 0.62))
+                    vlx = rf * rm * a * np.cos(v_th)
+                    vly = rf * rm * b * np.sin(v_th)
+                    vwx = cx + vlx * ca_g - vly * sa_g
+                    vwy = cy + vlx * sa_g + vly * ca_g
+                    # Plump teardrop/oval vacuole oriented radially
+                    rad_ang = float(np.arctan2(vly * ca_g + vlx * sa_g, vlx * ca_g - vly * sa_g))
+                    vr_rad = float(grng.uniform(0.32, 0.46)) * wall_span
+                    vr_tan = float(grng.uniform(3.0, 4.8))
+                    self._stamp_mucin_vacuole_od(od_h, od_e, vwx, vwy, vr_rad, vr_tan, rad_ang, grng)
+
+            # 4. Distinct continuous thin pink basement membrane right at r_norm ≈ 0.995
+            bm_width = max(0.015, 1.35 / min(a, b))
+            bm = np.exp(-((r_norm - 0.995) / bm_width) ** 2)
+            od_e[y0:y1, x0:x1] += (0.28 - 0.05 * self.grade) * bm
+            od_h[y0:y1, x0:x1] += 0.035 * bm
+
+            # 5. Lumens (clean bright white spaces + optional pale mucin / grade 2-3 dirty debris)
+            for lum in lumens:
+                du = lx - lum["u"] * a
+                dv = ly - lum["v"] * b
+                l_th = np.arctan2(dv / max(lum["rb"], 1.0), du / max(lum["ra"], 1.0))
+                l_amp = min(0.30, n_amp * 1.5 + 0.06)
+                l_mod = 1.0 + l_amp * self._eval_harmonics(l_th, lum["ks"], lum["amps"], lum["phases"])
+                l_r = np.hypot(du / max(lum["ra"], 1.0), dv / max(lum["rb"], 1.0)) / np.maximum(l_mod, 0.35)
+
+                l_px = max(0.03, 1.2 / (min(lum["ra"], lum["rb"]) * s))
+                lumen_mask = np.clip((1.0 - l_r) / (l_px * 2.0), 0.0, 1.0) * gland_mask
+
+                apical_rim = np.exp(-((l_r - 1.01) / max(0.05, l_px * 2.2)) ** 2) * gland_mask
+                od_e[y0:y1, x0:x1] += 0.08 * apical_rim
+
+                lum_e = np.full((gh, gw), 0.010, dtype=np.float32)
+                lum_h = np.full((gh, gw), 0.003, dtype=np.float32)
+
+                if lum["has_mucin"]:
+                    wisp = grng.normal(0.0, 1.0, (max(4, gh // 8), max(4, gw // 8))).astype(np.float32)
+                    wisp = cv2.GaussianBlur(wisp, (0, 0), 1.2)
+                    wisp = cv2.resize(wisp, (gw, gh), interpolation=cv2.INTER_CUBIC)
+                    cloud = np.clip(wisp * 0.65 + 0.10, 0.0, 1.0) * np.clip(1.0 - l_r, 0.0, 1.0)
+                    lum_e += 0.085 * cloud
+                    lum_h += 0.020 * cloud
+                elif lum["has_debris"]:
+                    deb = grng.normal(0.0, 1.0, (max(4, gh // 6), max(4, gw // 6))).astype(np.float32)
+                    deb = cv2.GaussianBlur(deb, (0, 0), 1.0)
+                    deb = cv2.resize(deb, (gw, gh), interpolation=cv2.INTER_CUBIC)
+                    gran = grng.normal(0.0, 0.10, (max(4, gh // 2), max(4, gw // 2))).astype(np.float32)
+                    gran = cv2.resize(gran, (gw, gh), interpolation=cv2.INTER_LINEAR)
+                    blob = np.clip((deb + 0.10) * 1.05, 0.0, 1.0) * np.clip((0.90 - l_r) / 0.32, 0.0, 1.0)
+                    lum_e += np.clip(blob * (0.36 + gran), 0.0, 0.72)
+                    lum_h += np.clip(blob * 0.06, 0.0, 0.16)
+
+                od_e[y0:y1, x0:x1] = od_e[y0:y1, x0:x1] * (1.0 - lumen_mask) + lum_e * lumen_mask
+                od_h[y0:y1, x0:x1] = od_h[y0:y1, x0:x1] * (1.0 - lumen_mask) + lum_h * lumen_mask
+
+                if lum["has_debris"]:
+                    n_dots = int(grng.integers(4, 10))
+                    cp2, sp2 = np.cos(phi), np.sin(phi)
+                    for _ in range(n_dots):
+                        da = float(grng.uniform(0.0, 2.0 * np.pi))
+                        dr = float(np.sqrt(grng.uniform(0.0, 0.52)))
+                        dlx = lum["u"] * a + dr * lum["ra"] * np.cos(da)
+                        dly = lum["v"] * b + dr * lum["rb"] * np.sin(da)
+                        dwx = cx + dlx * cp2 - dly * sp2
+                        dwy = cy + dlx * sp2 + dly * cp2
+                        dr_px = max(1, int(grng.uniform(0.55, 1.15) * s))
+                        cv2.circle(od_h, (int(dwx * s), int(dwy * s)), dr_px, float(grng.uniform(0.80, 1.28)), -1, cv2.LINE_AA)
+
+    def _stamp_mucin_vacuole_od(
+        self, od_h: np.ndarray, od_e: np.ndarray,
+        wx: float, wy: float, r_major: float, r_minor: float, angle: float,
+        rng: np.random.Generator,
+    ):
+        """Stamp one translucent pale-lilac apical goblet-cell mucin droplet."""
+        s = self.internal_scale
+        iw, ih = self._iw, self._ih
+        pad = int(np.ceil(max(r_major, r_minor) * 1.25 * s)) + 2
+        cx_i, cy_i = int(round(wx * s)), int(round(wy * s))
+        x0, x1 = max(0, cx_i - pad), min(iw, cx_i + pad + 1)
+        y0, y1 = max(0, cy_i - pad), min(ih, cy_i + pad + 1)
+        if x1 <= x0 or y1 <= y0:
+            return
+        yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+        dx = (xx - wx * s) / s
+        dy = (yy - wy * s) / s
+        ca, sa = np.cos(-angle), np.sin(-angle)
+        u = (dx * ca - dy * sa) / max(r_major, 1.0)
+        v = (dx * sa + dy * ca) / max(r_minor, 1.0)
+        # Subtle teardrop taper (plumper toward lumen, narrower toward basal nucleus)
+        taper = np.clip(1.0 - 0.18 * u, 0.72, 1.22)
+        rho = np.hypot(u, v / taper)
+        # Soft translucent vacuole clearing
+        vac = np.clip((1.0 - rho) / 0.24, 0.0, 1.0)
+        rim = np.exp(-((rho - 0.96) / 0.12) ** 2)
+        vac_e = float(rng.uniform(0.055, 0.115))
+        vac_h = float(rng.uniform(0.025, 0.065))
+
+        sub_e = od_e[y0:y1, x0:x1]
+        sub_h = od_h[y0:y1, x0:x1]
+        od_e[y0:y1, x0:x1] = sub_e * (1.0 - 0.78 * vac) + vac_e * (0.78 * vac) + 0.045 * rim
+        od_h[y0:y1, x0:x1] = sub_h * (1.0 - 0.75 * vac) + vac_h * (0.75 * vac) + 0.030 * rim
+
+    def _paint_adipocytes_od(self, od_h: np.ndarray, od_e: np.ndarray):
+        """Paint packed clear adipocytes with thin eosinophilic walls and subtle septal vessels."""
+        if not self._adipocytes:
+            return
+        s = self.internal_scale
+        iw, ih = self._iw, self._ih
+
+        # Track adipocyte interior so interstitial septa stay strictly outside lipid droplets
+        for ai, (cx, cy, r) in enumerate(self._adipocytes):
+            ks, amps, phs = self._harmonic_params(4, 30000 + ai)
+            pad = r * 1.15 + 4.0
+            x0 = max(0, int(np.floor((cx - pad) * s)))
+            x1 = min(iw, int(np.ceil((cx + pad) * s)))
+            y0 = max(0, int(np.floor((cy - pad) * s)))
+            y1 = min(ih, int(np.ceil((cy + pad) * s)))
+            if x1 <= x0 or y1 <= y0:
+                continue
+            yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+            dx = xx / s - cx
+            dy = yy / s - cy
+            th = np.arctan2(dy, dx)
+            r_mod = 1.0 + 0.08 * self._eval_harmonics(th, ks, amps, phs)
+            rn = np.hypot(dx, dy) / np.maximum(r * r_mod, 1.0)
+
+            inner = np.clip((0.97 - rn) / 0.05, 0.0, 1.0)
+            wall = np.exp(-((rn - 0.99) / 0.032) ** 2)
+
+            od_e[y0:y1, x0:x1] = od_e[y0:y1, x0:x1] * (1.0 - inner) + 0.012 * inner + 0.38 * wall
+            od_h[y0:y1, x0:x1] = od_h[y0:y1, x0:x1] * (1.0 - inner) + 0.004 * inner + 0.03 * wall
+
+    def _paint_vessels_od(self, od_h: np.ndarray, od_e: np.ndarray):
+        """Paint thin-walled capillaries/venules packed with cherry-pink erythrocytes."""
+        if not self._vessel_specs:
+            return
+        s = self.internal_scale
+        iw, ih = self._iw, self._ih
+
+        for vi, vs in enumerate(self._vessel_specs):
+            vrng = np.random.default_rng(self._seed + 70000 + vi)
+            cx, cy = vs["cx"], vs["cy"]
+            a, b, phi = vs["a"], vs["b"], vs["phi"]
+            ks, amps, phs = self._harmonic_params(4, 20000 + vi)
+
+            pad = max(a, b) * 1.25 + 6.0
+            x0 = max(0, int(np.floor((cx - pad) * s)))
+            x1 = min(iw, int(np.ceil((cx + pad) * s)))
+            y0 = max(0, int(np.floor((cy - pad) * s)))
+            y1 = min(ih, int(np.ceil((cy + pad) * s)))
+            if x1 <= x0 or y1 <= y0:
+                continue
+
+            yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+            dx = xx / s - cx
+            dy = yy / s - cy
+            cp, sp = np.cos(-phi), np.sin(-phi)
+            lx = dx * cp - dy * sp
+            ly = dx * sp + dy * cp
+            th = np.arctan2(ly / max(b, 1.0), lx / max(a, 1.0))
+            r_mod = 1.0 + 0.10 * self._eval_harmonics(th, ks, amps, phs)
+            rn = np.hypot(lx / max(a, 1.0), ly / max(b, 1.0)) / np.maximum(r_mod, 0.4)
+
+            lumen_m = np.clip((0.96 - rn) / 0.08, 0.0, 1.0)
+            wall_m = np.exp(-((rn - 1.02) / 0.09) ** 2)
+
+            od_e[y0:y1, x0:x1] = od_e[y0:y1, x0:x1] * (1.0 - lumen_m) + 0.04 * lumen_m + 0.28 * wall_m
+            od_h[y0:y1, x0:x1] = od_h[y0:y1, x0:x1] * (1.0 - lumen_m) + 0.008 * lumen_m + 0.04 * wall_m
+
+            rbc_r = float(vrng.uniform(2.0, 2.5))
+            n_rbcs = max(4, int(np.pi * a * b / (rbc_r * rbc_r * 2.4)))
+            placed = []
+            cp2, sp2 = np.cos(phi), np.sin(phi)
+            for _ in range(n_rbcs * 6):
+                if len(placed) >= n_rbcs:
                     break
-            if too_close:
-                continue
-            placed.append((rx, ry))
+                ang_r = float(vrng.uniform(0.0, 2.0 * np.pi))
+                rr = float(np.sqrt(vrng.uniform(0.0, 0.68)))
+                rlx = rr * a * np.cos(ang_r)
+                rly = rr * b * np.sin(ang_r)
+                rwx = cx + rlx * cp2 - rly * sp2
+                rwy = cy + rlx * sp2 + rly * cp2
+                if any(np.hypot(rwx - px, rwy - py) < rbc_r * 1.45 for px, py in placed):
+                    continue
+                placed.append((rwx, rwy))
+                self._stamp_rbc_od(od_h, od_e, rwx, rwy, rbc_r, vrng)
 
-            # Draw RBC: dark red disc with pale center
-            rbc_color = np.clip(
-                HE_RBC + vrng.uniform(-12, 12, 3), 0, 255
-            )
-            cv2.circle(img, (int(rx), int(ry)), rbc_r,
-                       rbc_color.tolist(), -1, cv2.LINE_AA)
-            # Pale center (biconcave disc artifact)
-            if rbc_r >= 3:
-                center_c = np.clip(rbc_color * 1.25, 0, 255)
-                cv2.circle(img, (int(rx), int(ry)), max(1, rbc_r // 3),
-                           center_c.tolist(), -1, cv2.LINE_AA)
+            n_endo = max(2, min(5, int(np.pi * (a + b) / 22.0)))
+            for ei in range(n_endo):
+                ea = 2.0 * np.pi * ei / n_endo + float(vrng.normal(0.0, 0.25))
+                rm = 1.0 + 0.10 * float(self._eval_harmonics(np.array([ea], dtype=np.float32), ks, amps, phs)[0])
+                elx = 1.02 * rm * a * np.cos(ea)
+                ely = 1.02 * rm * b * np.sin(ea)
+                ewx = cx + elx * cp2 - ely * sp2
+                ewy = cy + elx * sp2 + ely * cp2
+                tx_l = -a * np.sin(ea)
+                ty_l = b * np.cos(ea)
+                tx_w = tx_l * cp2 - ty_l * sp2
+                ty_w = tx_l * sp2 + ty_l * cp2
+                e_ang = float(np.arctan2(ty_w, tx_w))
+                self._stamp_single_nucleus_od(
+                    od_h, od_e, ewx, ewy,
+                    wr=1.15, elong=3.2, angle=e_ang,
+                    od_peak=1.15, ntype=_NUC_ENDOTHELIAL,
+                    is_mitotic=False, seed_i=75000 + vi * 20 + ei,
+                )
 
-        # Endothelial nuclei lining the wall (thin, elongated, dark)
-        n_endo = max(3, int(2 * np.pi * vr / 8))
-        for ei in range(n_endo):
-            a = 2 * np.pi * ei / n_endo + vrng.normal(0, 0.15)
-            ex = cx_i + (vr + 0.5) * s * np.cos(a)
-            ey = cy_i + (vr + 0.5) * s * np.sin(a)
-            # Thin elongated endothelial nucleus (tangent to wall)
-            endo_r = max(1, int(1.5 * s))
-            elong = 2.5
-            perp_a = a + np.pi / 2
-            axes_a = (int(endo_r * elong), int(endo_r))
-            angle_deg = int(np.degrees(perp_a))
-            endo_c = np.clip(HE_NUCLEUS_DARK * 0.95 + vrng.uniform(-5, 5, 3),
-                             0, 255)
-            cv2.ellipse(img, (int(ex), int(ey)), axes_a, angle_deg,
-                        0, 360, endo_c.tolist(), -1, cv2.LINE_AA)
-
-    def _draw_necrosis_rgb(self, img, ni, cx, cy, rx, ry, angle):
-        """Draw a necrosis patch: intensely eosinophilic with nuclear debris.
-
-        Coagulative necrosis in H&E:
-          - Bright pink-red (stronger eosin uptake than surrounding stroma)
-          - Homogeneous amorphous texture (loss of cellular architecture)
-          - Karyorrhexis: dark small fragments of nuclear debris
-          - Ghost nuclei: faint pale outlines where nuclei were
-          - Inflammatory rim: lymphocytes cluster at necrosis border
-        """
+    def _stamp_rbc_od(self, od_h: np.ndarray, od_e: np.ndarray,
+                      wx: float, wy: float, wr: float, rng: np.random.Generator):
+        """Stamp a single cherry-pink biconcave erythrocyte into OD_E."""
         s = self.internal_scale
-        nrng = np.random.default_rng(self._seed + 80000 + ni)
+        iw, ih = self._iw, self._ih
+        rx = wr * float(rng.uniform(0.92, 1.15))
+        ry = wr * float(rng.uniform(0.82, 1.05))
+        ang = float(rng.uniform(0.0, np.pi))
+        pad = int(np.ceil(max(rx, ry) * s)) + 2
+        cx_i, cy_i = int(round(wx * s)), int(round(wy * s))
+        x0, x1 = max(0, cx_i - pad), min(iw, cx_i + pad + 1)
+        y0, y1 = max(0, cy_i - pad), min(ih, cy_i + pad + 1)
+        if x1 <= x0 or y1 <= y0:
+            return
+        yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+        dx = (xx - wx * s) / s
+        dy = (yy - wy * s) / s
+        ca, sa = np.cos(-ang), np.sin(-ang)
+        u = (dx * ca - dy * sa) / max(rx, 0.5)
+        v = (dy * ca + dx * sa) / max(ry, 0.5)
+        rho = np.hypot(u, v)
+        mask = np.clip((1.0 - rho) / 0.16, 0.0, 1.0)
+        peak_e = float(rng.uniform(1.25, 1.52))
+        biconcave = peak_e * (0.62 + 0.38 * np.exp(-((rho - 0.68) / 0.32) ** 2))
+        od_e[y0:y1, x0:x1] = od_e[y0:y1, x0:x1] * (1.0 - mask) + biconcave * mask
+        od_h[y0:y1, x0:x1] = od_h[y0:y1, x0:x1] * (1.0 - mask) + 0.02 * mask
 
-        # Irregular elliptical boundary
-        contour = self._ellipse_contour(
-            cx, cy, rx, ry, angle,
-            noise_amp=0.25, n_points=48, seed=80000 + ni,
-        )
+    def _paint_necrosis_od(self, od_h: np.ndarray, od_e: np.ndarray):
+        """Paint softly feathered amorphous eosinophilic coagulative necrosis."""
+        if not self._necrosis_patches:
+            return
+        s = self.internal_scale
+        iw, ih = self._iw, self._ih
 
-        # Base necrotic color: intensely eosinophilic (bright pink-red)
-        nec_base = HE_NECROSIS.copy()
-        nec_color = np.clip(nec_base + nrng.uniform(-8, 8, 3), 0, 255)
-        cv2.fillPoly(img, [contour], nec_color.tolist())
+        for ni, (cx, cy, rx, ry, angle) in enumerate(self._necrosis_patches):
+            nrng = np.random.default_rng(self._seed + 80000 + ni)
+            ks, amps, phs = self._harmonic_params(5, 80000 + ni)
+            pad = max(rx, ry) * 1.45 + 6.0
+            x0 = max(0, int(np.floor((cx - pad) * s)))
+            x1 = min(iw, int(np.ceil((cx + pad) * s)))
+            y0 = max(0, int(np.floor((cy - pad) * s)))
+            y1 = min(ih, int(np.ceil((cy + pad) * s)))
+            if x1 <= x0 or y1 <= y0:
+                continue
+            yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+            dx = xx / s - cx
+            dy = yy / s - cy
+            ca, sa = np.cos(-angle), np.sin(-angle)
+            lx = dx * ca - dy * sa
+            ly = dx * sa + dy * ca
+            th = np.arctan2(ly / max(ry, 1.0), lx / max(rx, 1.0))
+            rm = 1.0 + 0.25 * self._eval_harmonics(th, ks, amps, phs)
+            rn = np.hypot(lx / max(rx, 1.0), ly / max(ry, 1.0)) / np.maximum(rm, 0.35)
+            # Soft feathered irregular boundary (blends organically into stroma)
+            mask = np.clip((1.0 - rn) / 0.38, 0.0, 1.0) ** 1.4
 
-        # Build mask for the necrosis region
-        mask = np.zeros((self._ih, self._iw), dtype=np.uint8)
-        cv2.fillPoly(mask, [contour], 255)
-        y_idx, x_idx = np.where(mask > 0)
-        if len(x_idx) == 0:
+            gh, gw = y1 - y0, x1 - x0
+            gran = nrng.normal(0.0, 0.08, (max(4, gh // 4), max(4, gw // 4))).astype(np.float32)
+            gran = cv2.GaussianBlur(gran, (0, 0), 1.0)
+            gran = cv2.resize(gran, (gw, gh), interpolation=cv2.INTER_LINEAR)
+            nec_e = np.clip(0.54 + gran, 0.30, 0.78)
+            nec_h = np.full((gh, gw), 0.04, dtype=np.float32)
+
+            od_e[y0:y1, x0:x1] = od_e[y0:y1, x0:x1] * (1.0 - 0.75 * mask) + nec_e * (0.75 * mask)
+            od_h[y0:y1, x0:x1] = od_h[y0:y1, x0:x1] * (1.0 - 0.65 * mask) + nec_h * (0.65 * mask)
+
+            # Sparse fine nuclear dust (karyorrhexis)
+            n_frag = max(3, int(np.pi * rx * ry / 140))
+            ca2, sa2 = np.cos(angle), np.sin(angle)
+            for _ in range(n_frag):
+                fa = float(nrng.uniform(0.0, 2.0 * np.pi))
+                fr = float(np.sqrt(nrng.uniform(0.0, 0.55)))
+                flx = fr * rx * np.cos(fa)
+                fly = fr * ry * np.sin(fa)
+                fwx = cx + flx * ca2 - fly * sa2
+                fwy = cy + flx * sa2 + fly * ca2
+                fr_px = max(1, int(nrng.uniform(0.45, 0.95) * s))
+                cv2.circle(od_h, (int(fwx * s), int(fwy * s)), fr_px, float(nrng.uniform(0.65, 1.05)), -1, cv2.LINE_AA)
+
+    def _stamp_single_nucleus_od(
+        self,
+        od_h: np.ndarray,
+        od_e: np.ndarray,
+        wx: float,
+        wy: float,
+        wr: float,
+        elong: float,
+        angle: float,
+        od_peak: float,
+        ntype: int,
+        is_mitotic: bool,
+        seed_i: int,
+    ):
+        """Stamp one photorealistic chromatin-textured nucleus into OD_H & OD_E."""
+        s = self.internal_scale
+        iw, ih = self._iw, self._ih
+        crng = np.random.default_rng(self._seed + seed_i)
+
+        r_minor = float(np.clip(wr, 1.0, 5.4))
+        r_major = float(np.clip(wr * elong, r_minor, 9.2))
+
+        pad = int(np.ceil(r_major * 1.28 * s)) + 2
+        cx_i = int(round(wx * s))
+        cy_i = int(round(wy * s))
+        x0, x1 = max(0, cx_i - pad), min(iw, cx_i + pad + 1)
+        y0, y1 = max(0, cy_i - pad), min(ih, cy_i + pad + 1)
+        if x1 <= x0 or y1 <= y0:
             return
 
-        # Amorphous granular texture (subtle eosin variation)
-        n_blobs = max(8, len(x_idx) // 30)
-        for _ in range(n_blobs):
-            dx = int(nrng.choice(x_idx))
-            dy = int(nrng.choice(y_idx))
-            dot_r = max(1, int(nrng.uniform(1, 4) * s))
-            # Slight color variation within necrosis (eosinophilic)
-            dot_c = np.clip(nec_base + nrng.uniform(-12, 12, 3), 0, 255)
-            cv2.circle(img, (dx, dy), dot_r,
-                       dot_c.tolist(), -1, cv2.LINE_AA)
+        yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+        dx = (xx - wx * s) / s
+        dy = (yy - wy * s) / s
+        ca, sa = np.cos(-angle), np.sin(-angle)
+        u = (dx * ca - dy * sa) / max(r_major, 0.5)
+        v = (dx * sa + dy * ca) / max(r_minor, 0.5)
 
-        # Karyorrhexis: small dark nuclear debris fragments
-        n_fragments = max(5, int(np.pi * rx * ry / 50))
-        for _ in range(n_fragments):
-            fa = nrng.uniform(0, 2 * np.pi)
-            fr = nrng.uniform(0, 0.8)
-            fx = cx + fr * rx * np.cos(fa) * np.cos(angle) - \
-                 fr * ry * np.sin(fa) * np.sin(angle)
-            fy = cy + fr * rx * np.cos(fa) * np.sin(angle) + \
-                 fr * ry * np.sin(fa) * np.cos(angle)
-            frag_r = max(1, int(nrng.uniform(0.5, 2.0) * s))
-            # Dark hematoxylin debris
-            frag_c = np.clip(
-                HE_KARYORRHEXIS + nrng.uniform(-12, 12, 3), 0, 255
-            )
-            cv2.circle(img, (self._s(fx), self._s(fy)), frag_r,
-                       frag_c.tolist(), -1, cv2.LINE_AA)
+        if ntype in (_NUC_FIBROBLAST, _NUC_ENDOTHELIAL, _NUC_ADIPOCYTE):
+            bend = float(crng.uniform(-0.18, 0.18))
+            v_curved = v - bend * (u * u - 0.3)
+            taper = np.maximum(0.32, 1.0 - 0.55 * np.minimum(u * u, 1.0))
+            rho = np.hypot(u, v_curved / taper)
+            aa = max(0.14, 0.9 / max(r_minor * s, 2.0))
+            mask = np.clip((1.0 - rho) / aa, 0.0, 1.0)
+            chrom = od_peak * (0.82 + 0.24 * np.exp(-((rho - 0.72) / 0.28) ** 2))
+            nuc_h = chrom * mask
+            od_h[y0:y1, x0:x1] = np.maximum(od_h[y0:y1, x0:x1], nuc_h)
+            return
 
-        # Ghost nuclei: pale outlines of dead cells (karyolysis)
-        n_ghosts = max(3, int(np.pi * rx * ry / 100))
-        for gi in range(n_ghosts):
-            ga = nrng.uniform(0, 2 * np.pi)
-            gr = nrng.uniform(0, 0.7)
-            gx = cx + gr * rx * np.cos(ga) * np.cos(angle) - \
-                 gr * ry * np.sin(ga) * np.sin(angle)
-            gy = cy + gr * rx * np.cos(ga) * np.sin(angle) + \
-                 gr * ry * np.sin(ga) * np.cos(angle)
-            ghost_r = max(1, int(nrng.uniform(2, 5) * s))
-            # Faint hematoxylin outline (karyolysis — pale, washed-out)
-            ghost_c = np.clip(
-                np.array([170, 130, 155], dtype=np.float32)
-                + nrng.uniform(-8, 8, 3), 0, 255
-            )
-            cv2.circle(img, (self._s(gx), self._s(gy)), ghost_r,
-                       ghost_c.tolist(), max(1, s // 2), cv2.LINE_AA)
+        ang_local = np.arctan2(v, u)
+        p2 = float(crng.uniform(0.0, 2.0 * np.pi))
+        p3 = float(crng.uniform(0.0, 2.0 * np.pi))
+        amp_c = 0.05 if (ntype == _NUC_LYMPHOCYTE) else (0.06 + 0.025 * self.grade)
+        r_mod = 1.0 + amp_c * (0.65 * np.sin(2.0 * ang_local + p2) + 0.35 * np.sin(3.0 * ang_local + p3))
+        rho = np.hypot(u, v) / r_mod
 
-        # Inflammatory rim: scatter lymphocytes near necrosis border
-        n_rim_lymph = max(3, int(np.sqrt(rx * ry) * 0.8))
-        for _ in range(n_rim_lymph):
-            la = nrng.uniform(0, 2 * np.pi)
-            lr = nrng.uniform(0.7, 1.15)  # just inside/outside boundary
-            lx = cx + lr * rx * np.cos(la) * np.cos(angle) - \
-                 lr * ry * np.sin(la) * np.sin(angle)
-            ly = cy + lr * rx * np.cos(la) * np.sin(angle) + \
-                 lr * ry * np.sin(la) * np.cos(angle)
-            lr_px = max(1, int(nrng.uniform(1.5, 2.5) * s))
-            lymph_c = np.clip(
-                HE_NUCLEUS_DARK + nrng.uniform(-8, 8, 3), 0, 255
-            )
-            cv2.circle(img, (self._s(lx), self._s(ly)), lr_px,
-                       lymph_c.tolist(), -1, cv2.LINE_AA)
-
-    def _draw_cytoplasm_rgb(self, img, idx):
-        """Draw cytoplasm halo around nucleus idx on RGB canvas.
-
-        Real H&E shows visible cytoplasm around epithelial cells (gland
-        linings, sheets) but stromal fibroblasts have **near-invisible**
-        cytoplasm — their thin, fibrillar processes blend into the
-        surrounding collagen-rich stroma.  We use elongation as a proxy:
-          - round (elong < 1.5)  → epithelial-like → bright pink halo
-          - elongated (elong>=1.5) → fibroblast-like → near-stroma color
-                                     so only the spindle nucleus stands out
-        """
-        wx = self._nuclei_x[idx]
-        wy = self._nuclei_y[idx]
-        wr = self._nuclei_r[idx]
-        elongation = self._nuclei_elongation[idx]
-        angle = self._nuclei_angle[idx]
-
-        # Cytoplasm is 1.8-2.5x nuclear radius, with per-cell jitter
-        crng = np.random.default_rng(self._seed + 60000 + idx)
-        cyto_scale = crng.uniform(1.8, 2.5)
-        r_major = wr * elongation * cyto_scale
-        r_minor = wr * cyto_scale
-
-        contour = self._ellipse_contour(
-            wx, wy, r_major, r_minor, angle,
-            noise_amp=0.10, n_points=24, seed=60000 + idx,
-        )
-
-        jitter = crng.uniform(-6, 6, 3).astype(np.float32)
-        if elongation < 1.5:
-            # Epithelial-style: visible pale-pink cytoplasm
-            color = np.clip(HE_CYTOPLASM + jitter, 0, 255)
-        else:
-            # Fibroblast-style: blend toward stroma color (slight tint)
-            # so only the spindle nucleus stands out, no bright halo.
-            blend = HE_STROMA * 0.8 + HE_CYTOPLASM * 0.2
-            color = np.clip(blend + jitter * 0.5, 0, 255)
-        cv2.fillPoly(img, [contour], color.tolist())
-
-    def _draw_nucleus_rgb(self, img, idx):
-        """Draw a hematoxylin-stained nucleus with irregular boundary on RGB canvas."""
-        x = self._sf(self._nuclei_x[idx])
-        y = self._sf(self._nuclei_y[idx])
-        r = self._sf(self._nuclei_r[idx])
-        intensity = self._nuclei_intensity[idx]
-        elongation = self._nuclei_elongation[idx]
-        angle = self._nuclei_angle[idx]
-        is_mitotic = (
-            self._nuclei_mitotic[idx]
-            if idx < len(self._nuclei_mitotic)
-            else False
-        )
-
-        # Map grayscale intensity (30-90) → hematoxylin color blend
-        t = np.clip((intensity - 30) / 60, 0, 1)
-        base_color = HE_NUCLEUS_DARK * (1 - t) + HE_NUCLEUS_LIGHT * t
-        jitter = self._rng.uniform(-8, 8, 3).astype(np.float32)
-
-        # World-coord nucleus params for contour generation
-        wx = self._nuclei_x[idx]
-        wy = self._nuclei_y[idx]
-        wr = self._nuclei_r[idx]
-        r_major = wr * elongation
-        r_minor = wr
-
-        contour = self._ellipse_contour(
-            wx, wy, r_major, r_minor, angle,
-            noise_amp=0.15 if not is_mitotic else 0.20,
-            n_points=32, seed=40000 + idx,
-        )
+        aa = max(0.11, 0.85 / max(r_minor * s, 2.0))
+        mask = np.clip((1.0 - rho) / aa, 0.0, 1.0)
 
         if is_mitotic:
-            mc = np.clip(HE_MITOTIC + jitter, 0, 255)
-            cv2.fillPoly(img, [contour], mc.tolist())
-            # Condensed chromosome blobs
-            for _ in range(3):
-                sa = self._rng.uniform(0, 2 * np.pi)
-                sr = r * self._rng.uniform(0.3, 0.6)
-                sx, sy = x + sr * np.cos(sa), y + sr * np.sin(sa)
-                bc = np.clip(HE_MITOTIC * 0.75 + jitter, 0, 255)
-                cv2.circle(img, (int(sx), int(sy)), max(1, int(r * 0.35)),
-                           bc.tolist(), -1, cv2.LINE_AA)
-        else:
-            nc = np.clip(base_color + jitter, 0, 255)
-            cv2.fillPoly(img, [contour], nc.tolist())
-            crng = np.random.default_rng(self._seed + 50000 + idx)
+            halo = np.clip((1.25 - rho) / 0.25, 0.0, 1.0) * (1.0 - mask * 0.5)
+            od_e[y0:y1, x0:x1] *= (1.0 - 0.30 * halo)
+            arms = 0.55 + 0.45 * np.cos(float(crng.integers(4, 7)) * ang_local + p2)
+            mit_core = np.clip((0.88 - rho * (0.85 + 0.35 * arms)) / 0.22, 0.0, 1.0)
+            nuc_h = od_peak * (0.55 * mask + 0.62 * mit_core)
+            od_h[y0:y1, x0:x1] = np.maximum(od_h[y0:y1, x0:x1], nuc_h)
+            return
 
-            # Peripheral chromatin condensation (dark rim along nuclear envelope)
-            # — the most recognizable feature of real euchromatic nuclei
-            if r > 2 * self.internal_scale:
-                rim_c = np.clip(nc * 0.72, 0, 255)
-                rim_t = max(1, int(r * 0.15))
-                cv2.ellipse(img, (int(x), int(y)),
-                            (max(1, int(r * elongation - rim_t * 0.5)),
-                             max(1, int(r - rim_t * 0.5))),
-                            int(np.degrees(angle)), 0, 360,
-                            rim_c.tolist(), rim_t, cv2.LINE_AA)
+        if ntype == _NUC_LYMPHOCYTE:
+            chrom = od_peak * (0.84 + 0.22 * np.exp(-((rho - 0.78) / 0.22) ** 2))
+            nuc_h = chrom * mask
+            od_h[y0:y1, x0:x1] = np.maximum(od_h[y0:y1, x0:x1], nuc_h)
+            return
 
-            # Chromatin clumps: 2-4 darker patches within nucleus
-            n_clumps = crng.integers(2, 5)
-            for _ in range(n_clumps):
-                cr = r * crng.uniform(0.1, 0.6)
-                ca = crng.uniform(0, 2 * np.pi)
-                ccx = int(x + cr * np.cos(ca))
-                ccy = int(y + cr * np.sin(ca))
-                clump_r = max(1, int(r * crng.uniform(0.12, 0.30)))
-                clump_c = np.clip(nc * 0.78 + crng.uniform(-3, 3, 3), 0, 255)
-                cv2.circle(img, (ccx, ccy), clump_r,
-                           clump_c.tolist(), -1, cv2.LINE_AA)
-            # Nucleolus (very dark, prominent)
-            if crng.random() < self._grade_profile["nucleolus_pct"] and r > 3 * self.internal_scale:
-                nx_off = crng.normal(0, r * 0.2)
-                ny_off = crng.normal(0, r * 0.2)
-                nlc = np.clip(HE_NUCLEOLUS + jitter, 0, 255)
-                cv2.circle(img, (int(x + nx_off), int(y + ny_off)),
-                           max(1, int(r * 0.25)), nlc.tolist(), -1, cv2.LINE_AA)
+        # Epithelial nucleus: vesicular euchromatin interior + nuclear membrane rim + clumps + nucleolus
+        openness = 0.52 + 0.04 * self.grade
+        rim = 0.46 * np.exp(-((rho - 0.86) / 0.14) ** 2)
+        chrom = openness + rim
 
-    def _render_nuclei_only(self):
-        """Render hematoxylin channel (nuclei only) at internal resolution."""
-        iw, ih = self._iw, self._ih
-        img = np.full((ih, iw), 240, dtype=np.float32)
+        n_clumps = int(crng.integers(2, 5))
+        for _ in range(n_clumps):
+            cu = float(crng.uniform(-0.55, 0.55))
+            cv_c = float(crng.uniform(-0.55, 0.55))
+            csig = float(crng.uniform(0.18, 0.32))
+            camp = float(crng.uniform(0.16, 0.28))
+            chrom += camp * np.exp(-((u - cu) ** 2 + (v - cv_c) ** 2) / (2.0 * csig * csig))
 
+        has_nucleolus = (crng.random() < self._grade_profile["nucleolus_pct"]) and (r_minor >= 2.3)
+        nuc_e_boost = None
+        if has_nucleolus:
+            nu = float(crng.normal(0.0, 0.22))
+            nv = float(crng.normal(0.0, 0.22))
+            nsig = 0.16 if self.grade <= 1 else 0.22
+            n_dot = np.exp(-((u - nu) ** 2 + (v - nv) ** 2) / (2.0 * nsig * nsig))
+            chrom += (0.44 if self.grade <= 1 else 0.58) * n_dot
+            nuc_e_boost = 0.22 * n_dot * mask
+
+        nuc_h = (od_peak * chrom) * mask
+        sub_h = od_h[y0:y1, x0:x1]
+        # Gentle overlap darkening preserves vesicular chromatin detail even in crowded glands
+        od_h[y0:y1, x0:x1] = np.maximum(sub_h, nuc_h) + 0.06 * np.minimum(sub_h, nuc_h)
+        if nuc_e_boost is not None:
+            od_e[y0:y1, x0:x1] += nuc_e_boost
+
+    def _paint_all_nuclei_od(self, od_h: np.ndarray, od_e: np.ndarray):
+        """Stamp all generated nuclei into the optical-density fields."""
         for i in range(len(self._nuclei_x)):
-            self._draw_nucleus(img, i)
-
-        img = np.clip(img, 0, 255)
-        img = 255 - img
-
-        # Glass slide outside tissue boundary (black = no nuclei)
-        if self._tissue_mask is not None:
-            mask_int = cv2.resize(
-                self._tissue_mask, (iw, ih), interpolation=cv2.INTER_LINEAR
+            self._stamp_single_nucleus_od(
+                od_h, od_e,
+                wx=float(self._nuclei_x[i]),
+                wy=float(self._nuclei_y[i]),
+                wr=float(self._nuclei_r[i]),
+                elong=float(self._nuclei_elongation[i]),
+                angle=float(self._nuclei_angle[i]),
+                od_peak=float(self._nuclei_od_h[i]),
+                ntype=int(self._nuclei_type[i]),
+                is_mitotic=bool(self._nuclei_mitotic[i]),
+                seed_i=50000 + i,
             )
-            img[mask_int < 128] = 0
 
-        return img.astype(np.uint8)
-
-    def _render_eosin_only(self):
-        """Render eosin channel (stroma/cytoplasm only) at internal resolution."""
-        s = self.internal_scale
+    def _apply_section_finishing_od(self, od_h: np.ndarray, od_e: np.ndarray):
+        """Apply subtle staining-bath gradient, micro-texture, and large-world glass slide."""
         iw, ih = self._iw, self._ih
-        lt = max(1, s // 2)
-        rng = np.random.default_rng(self._seed + 999)
+        grad_rng = np.random.default_rng(self._seed + 99000)
 
-        base = TISSUE_TYPES.get(
-            self.tissue_type if self.tissue_type != "mixed" else "connective", {}
-        )
-        bg_val = base.get("stroma_intensity", 195)
+        ang = float(grad_rng.uniform(0.0, 2.0 * np.pi))
+        gx = np.linspace(-0.5, 0.5, iw, dtype=np.float32) * np.cos(ang)
+        gy = np.linspace(-0.5, 0.5, ih, dtype=np.float32) * np.sin(ang)
+        g2d = gx[np.newaxis, :] + gy[:, np.newaxis]
+        od_e *= (1.0 + 0.06 * g2d)
+        od_h *= (1.0 + 0.04 * g2d)
 
-        img = np.full((ih, iw), bg_val, dtype=np.float32)
-        noise = rng.normal(0, 8, (self.height, self.width)).astype(np.float32)
-        noise = cv2.GaussianBlur(noise, (11, 11), 3.0)
-        if s > 1:
-            noise = cv2.resize(noise, (iw, ih), interpolation=cv2.INTER_LINEAR)
-        img += noise
+        micro = grad_rng.normal(0.0, 0.013, (self.height, self.width)).astype(np.float32)
+        if self.internal_scale > 1:
+            micro = cv2.resize(micro, (iw, ih), interpolation=cv2.INTER_LINEAR)
+        od_e = np.clip(od_e + micro, 0.0, _OD_LUT_MAX, out=od_e)
+        od_h = np.clip(od_h, 0.0, _OD_LUT_MAX, out=od_h)
 
-        # Fibrillar collagen texture — eosin stains collagen strongly, so the
-        # fibrillar mat must be visible in the eosin-only channel for ALL
-        # tissue types. Without this the panel reads as a uniform grey wash
-        # which contradicts what the agent expects when isolating eosin.
-        # v2 audit: bumped from 10-14 → 22-30 (>10% of 195 bg = visible
-        # darken/lighten band), confirmed via dynamic-range check
-        # (skill rule 9: 10% minimum). Real H&E eosin-isolated channel
-        # shows clear directional fibrillar wisps even in lamina propria.
-        fib_amp_eos = 22.0
-        if self.tissue_type in ("connective", "mixed"):
-            fib_amp_eos = 30.0
-        elif self.tissue_type == "adipose":
-            fib_amp_eos = 26.0
-        # Reuse same orientation seed so eosin/H&E are spatially coherent.
-        img += self._fibrillar_texture(fib_amp_eos, n_orient=3, seed_off=8800)
-
-        # Collagen fibers
-        self._draw_collagen_fibers(img, rgb=False)
-
-        # Epithelial bands
-        for y_base, thickness, x_start, x_end in self._epithelia:
-            y0 = max(0, self._s(y_base - thickness / 2))
-            y1 = min(ih, self._s(y_base + thickness / 2))
-            img[y0:y1, self._s(x_start) : self._s(x_end)] = bg_val - 15
-
-        # Glands (same contours as RGB via deterministic seed)
-        for gi, (cx, cy, outer_r, inner_r, _) in enumerate(self._glands):
-            outer = self._circle_contour(cx, cy, outer_r, noise_amp=0.12,
-                                         n_points=64, seed=10000 + gi)
-            inner = self._circle_contour(cx, cy, inner_r, noise_amp=0.25,
-                                         n_points=64, seed=10500 + gi)
-            cv2.fillPoly(img, [outer], float(rng.uniform(170, 185)))
-            cv2.fillPoly(img, [inner], float(rng.uniform(230, 245)))
-
-        # Adipocytes
-        for ai, (cx, cy, r) in enumerate(self._adipocytes):
-            inner_c = self._circle_contour(cx, cy, r - 1, noise_amp=0.08,
-                                           n_points=48, seed=30000 + ai)
-            outer_c = self._circle_contour(cx, cy, r, noise_amp=0.08,
-                                           n_points=48, seed=30000 + ai)
-            cv2.fillPoly(img, [inner_c], float(rng.uniform(225, 240)))
-            cv2.polylines(img, [outer_c], True,
-                          float(rng.uniform(140, 160)), lt)
-
-        # Vessels
-        for vi, (vx, vy, vr) in enumerate(self._vessels):
-            lumen_c = self._circle_contour(vx, vy, vr, noise_amp=0.15,
-                                           n_points=48, seed=20000 + vi)
-            cv2.fillPoly(img, [lumen_c], float(rng.uniform(120, 145)))
-
-        # Cytoplasm patches around each nucleus — eosin binds protein,
-        # so cell cytoplasm registers as a faint darker patch in the
-        # eosin-only view. Painted last so the patches appear inside
-        # epithelial bands and over stroma alike (matches H&E composite).
-        # Without this the eosin channel showed only structural outlines
-        # and an agent isolating eosin couldn't see cellular density at all.
-        if len(self._nuclei_x) > 0:
-            cyto_alpha = 25.0  # ~13% of 195 bg → visible
-            for i in range(len(self._nuclei_x)):
-                wx = float(self._nuclei_x[i])
-                wy = float(self._nuclei_y[i])
-                wr = float(self._nuclei_r[i])
-                el = float(self._nuclei_elongation[i])
-                ang = float(self._nuclei_angle[i])
-                r_major = wr * el * 2.0
-                r_minor = wr * 2.0
-                contour = self._ellipse_contour(
-                    wx, wy, r_major, r_minor, ang,
-                    noise_amp=0.10, n_points=24, seed=60000 + i,
-                )
-                cv2.fillPoly(img, [contour], float(bg_val - cyto_alpha))
-
-        # --- Tissue boundary: glass slide outside ---
         if self._tissue_mask is not None:
-            mask_int = cv2.resize(
-                self._tissue_mask, (iw, ih), interpolation=cv2.INTER_LINEAR
-            )
+            mask_int = cv2.resize(self._tissue_mask, (iw, ih), interpolation=cv2.INTER_LINEAR)
             glass = mask_int < 128
-            img[glass] = 245  # glass slide (near-white)
+            od_h[glass] = 0.0
+            od_e[glass] = 0.0
 
-        return np.clip(img, 0, 255).astype(np.uint8)
+            dist = cv2.distanceTransform((mask_int >= 128).astype(np.uint8), cv2.DIST_L2, 5)
+            edge_w = 14.0 * self.internal_scale
+            edge = (dist > 0) & (dist < edge_w)
+            if np.any(edge):
+                boost = 1.0 + 0.22 * (1.0 - dist[edge] / edge_w)
+                od_h[edge] *= boost
+                od_e[edge] *= boost
 
-    # -- SimulationBridge interface --
+    def _render_full(self):
+        """Build cached (OD_H, OD_E) fields and pre-render all 3 Beer-Lambert RGB channels
+        via exact LUT transmission multiplication (I_bf = I_0 * T_H * T_E)."""
+        iw, ih = self._iw, self._ih
+        od_h = np.zeros((ih, iw), dtype=np.float32)
+        od_e = np.zeros((ih, iw), dtype=np.float32)
+
+        self._paint_stroma_od(od_h, od_e)
+        self._paint_epithelia_od(od_h, od_e)
+        self._paint_adipocytes_od(od_h, od_e)
+        self._paint_glands_od(od_h, od_e)
+        self._paint_vessels_od(od_h, od_e)
+        self._paint_necrosis_od(od_h, od_e)
+        self._paint_all_nuclei_od(od_h, od_e)
+        self._apply_section_finishing_od(od_h, od_e)
+
+        self._od_h = od_h
+        self._od_e = od_e
+
+        # Fast exact Beer-Lambert LUT conversion for all 3 RGB channels
+        idx_h = np.clip((od_h * _OD_LUT_SCALE).astype(np.int32), 0, _OD_LUT_N - 1)
+        idx_e = np.clip((od_e * _OD_LUT_SCALE).astype(np.int32), 0, _OD_LUT_N - 1)
+
+        th = _LUT_TH[idx_h]  # (ih, iw, 3) float32 in (0, 1]
+        te = _LUT_TE[idx_e]  # (ih, iw, 3) float32 in (0, 1]
+
+        self._nuc_full = np.clip(th * HE_I0, 0.0, 255.0).astype(np.uint8)
+        self._eos_full = np.clip(te * HE_I0, 0.0, 255.0).astype(np.uint8)
+        th *= te  # in-place product T_H * T_E = exp(-(OD_H*VEC_H + OD_E*VEC_E))
+        th *= HE_I0
+        self._bf_full = np.clip(th, 0.0, 255.0).astype(np.uint8)
+
+    # ──────────────────────────────────────────────────────────────────────
+    # SimulationBridge / Optics interface
+    # ──────────────────────────────────────────────────────────────────────
 
     def _render_for_mode(self, mode):
         if mode == 1:
             return self._nuc_full
-        elif mode == 2:
+        if mode == 2:
             return self._eos_full
         return self._bf_full
 
-    def _apply_exposure(self, viewport, exposure, intensity):
-        """Histology is a stained slide — no exposure scaling."""
-        return viewport
+    def _get_vignette_u8(self, h: int, w: int, ch: int) -> np.ndarray:
+        """Cached Köhler illumination radial falloff quantized to uint8 (255 = 1.0)."""
+        key = (h, w, ch)
+        if key not in self._vignette_cache:
+            cy, cx = h * 0.5, w * 0.5
+            yy, xx = np.ogrid[:h, :w]
+            r2 = ((xx - cx) ** 2 + (yy - cy) ** 2) / (cx * cx + cy * cy)
+            vig_u8 = np.clip(np.round((1.0 - self._vignette_strength * r2) * 255.0), 0, 255).astype(np.uint8)
+            if ch > 1:
+                vig_u8 = np.repeat(vig_u8[:, :, np.newaxis], ch, axis=2)
+            self._vignette_cache[key] = vig_u8
+        return self._vignette_cache[key]
 
-    def _finalize_output(self, viewport):
-        """Return RGB for H&E stain."""
+    def _ensure_noise_tiles(self, h: int, w: int):
+        """Ensure pre-generated 2x sensor noise tiles exist for fast SIMD per-frame noise."""
+        th, tw = h * 2, w * 2
+        if self._noise_pos is not None and self._noise_pos.shape[0] >= th and self._noise_pos.shape[1] >= tw:
+            return
+        g = self._sensor_rng.normal(0.0, 1.55, (th, tw)).astype(np.float32)
+        pos = np.clip(np.round(np.maximum(g, 0.0)), 0, 255).astype(np.uint8)
+        neg = np.clip(np.round(np.maximum(-g, 0.0)), 0, 255).astype(np.uint8)
+        dark = np.clip(np.round(np.maximum(g * 0.35, 0.0)), 0, 255).astype(np.uint8)
+        self._noise_pos = np.repeat(pos[:, :, np.newaxis], 3, axis=2)
+        self._noise_neg = np.repeat(neg[:, :, np.newaxis], 3, axis=2)
+        self._dark_pos = np.repeat(dark[:, :, np.newaxis], 3, axis=2)
+
+    def _crop_fov(self, full: np.ndarray) -> np.ndarray:
+        """Exact XY-pan FOV crop with clean brightfield glass padding outside slide bounds."""
+        s = self.internal_scale
+        ih, iw = full.shape[:2]
+        out_w, out_h = self.viewport_width, self.viewport_height
+        obj = self.current_objectiv
+
+        fov_world = self._FOV_MAP.get(obj, min(512, self.width))
+        fov_int = int(fov_world * s)
+
+        cx_world = float(self.camera_offset[0] + self._drift_accumulator[0]) + out_w * 0.5
+        cy_world = float(self.camera_offset[1] + self._drift_accumulator[1]) + out_h * 0.5
+        x0 = int(round(cx_world * s)) - fov_int // 2
+        y0 = int(round(cy_world * s)) - fov_int // 2
+        x1 = x0 + fov_int
+        y1 = y0 + fov_int
+
+        if x0 >= 0 and y0 >= 0 and x1 <= iw and y1 <= ih:
+            crop = full[y0:y1, x0:x1]
+        else:
+            bg = np.clip(HE_I0, 0, 255).astype(np.uint8)
+            if full.ndim == 3:
+                crop = np.broadcast_to(bg, (fov_int, fov_int, 3)).copy()
+            else:
+                crop = np.full((fov_int, fov_int), int(HE_I0.mean()), dtype=full.dtype)
+
+            sx0 = max(0, x0)
+            sy0 = max(0, y0)
+            sx1 = min(iw, x1)
+            sy1 = min(ih, y1)
+            if sx1 > sx0 and sy1 > sy0:
+                dx0 = sx0 - x0
+                dy0 = sy0 - y0
+                crop[dy0:dy0 + (sy1 - sy0), dx0:dx0 + (sx1 - sx0)] = full[sy0:sy1, sx0:sx1]
+
+        if crop.shape[0] > out_h or crop.shape[1] > out_w:
+            return cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_AREA)
+        if crop.shape[0] < out_h or crop.shape[1] < out_w:
+            return cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+        return crop.copy()
+
+    def _apply_defocus(self, img: np.ndarray) -> np.ndarray:
+        """Apply fast pyramid-accelerated Gaussian defocus from Z-stage offset."""
+        dz = abs(self.focal_plane - self.tissue_z)
+        half_dof = self._dof * 0.5
+        if dz <= half_dof:
+            return img
+        sigma = min((dz - half_dof) * self._blur_scale_table.get(self.current_objectiv, 0.5), 30.0)
+        if sigma < 0.3:
+            return img
+        return _fast_pyramid_blur(img, sigma)
+
+    def _apply_exposure(self, viewport: np.ndarray, exposure: float,
+                        intensity: float) -> np.ndarray:
+        """SIMD-accelerated Köhler vignette, linear exposure/intensity scaling,
+        and subtle CMOS sensor noise (~0.25 ms per 512x512 RGB frame).
+
+        Nominal brightfield exposure is 50 ms at intensity=1.0 -> gain=1.0.
+        At intensity=0 (lamp off) or exposure=0, signal goes dark.
+        """
+        h, w = viewport.shape[:2]
+        ch = viewport.shape[2] if viewport.ndim == 3 else 1
+        gain = max(0.0, (float(exposure) / 50.0) * float(intensity))
+        self._ensure_noise_tiles(h, w)
+        oy = int(self._sensor_rng.integers(0, self._noise_pos.shape[0] - h + 1))
+        ox = int(self._sensor_rng.integers(0, self._noise_pos.shape[1] - w + 1))
+
+        if gain <= 1e-6:
+            d = self._dark_pos[oy:oy + h, ox:ox + w]
+            return d.copy() if ch == 3 else d[:, :, 0].copy()
+
+        vig = self._get_vignette_u8(h, w, ch)
+        out = cv2.multiply(viewport, vig, scale=gain / 255.0)
+
+        pos = self._noise_pos[oy:oy + h, ox:ox + w]
+        neg = self._noise_neg[oy:oy + h, ox:ox + w]
+        if ch == 1:
+            pos = pos[:, :, 0]
+            neg = neg[:, :, 0]
+        if gain >= 0.5:
+            cv2.add(out, pos, dst=out)
+            cv2.subtract(out, neg, dst=out)
+        else:
+            # Lower shot noise at dim exposure
+            s_n = 0.4 + 0.6 * float(np.sqrt(gain))
+            cv2.addWeighted(out, 1.0, pos, s_n, 0.0, dst=out)
+            cv2.addWeighted(out, 1.0, neg, -s_n, 0.0, dst=out)
+        return out
+
+    def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
+        """Return true RGB uint8 output."""
         if viewport.ndim == 2:
             return np.stack([viewport, viewport, viewport], axis=-1)
         return viewport
 
-    # -- Ground truth --
+    # ──────────────────────────────────────────────────────────────────────
+    # Ground truth & morphometry APIs (preserved)
+    # ──────────────────────────────────────────────────────────────────────
 
     def _visible_region_world(self):
         """Get visible region in world coordinates for current objective."""
         ox = int(self.camera_offset[0])
         oy = int(self.camera_offset[1])
         obj = self.current_objectiv
-
-        # Stage center in world coords
         cx = ox + self.viewport_width // 2
         cy = oy + self.viewport_height // 2
-
-        # FOV in world units
-        fov = self._FOV_MAP.get(obj, 512)
-
+        fov = self._FOV_MAP.get(obj, min(512, self.width))
         half = fov // 2
-        vx0 = max(0, cx - half)
-        vy0 = max(0, cy - half)
+        vx0 = cx - half
+        vy0 = cy - half
         return vx0, vy0, fov, fov
 
     def get_ground_truth(self):
-        """Return ground truth for grading."""
+        """Return ground truth metrics for grading."""
         n_total = len(self._nuclei_x)
         n_stromal = getattr(self, "_n_stromal_infiltrate", 0)
-        # Backward-compat: `n_nuclei` historically meant structured/
-        # parametric nuclei (gland epithelium, band cells, fibroblasts
-        # placed by the per-tissue generator). Old challenges use it as
-        # the "nuclei the agent was asked to count" target. The v2
-        # stromal-infiltrate carpet is reported separately so old
-        # challenges still grade correctly.
         n_structured = n_total - n_stromal
 
         vx0, vy0, vw, vh = self._visible_region_world()
-
         visible = (
             (self._nuclei_x >= vx0)
             & (self._nuclei_x < vx0 + vw)
@@ -2096,19 +2179,8 @@ class HistologySim(SimBase):
         areas = np.pi * self._nuclei_r**2 * self._nuclei_elongation
         mean_area = float(areas.mean()) if n_total > 0 else 0.0
 
-        n_mitotic = (
-            int(self._nuclei_mitotic.sum())
-            if len(self._nuclei_mitotic) > 0
-            else 0
-        )
-
-        # Pleomorphism score: coefficient of variation of nuclear area
-        if n_total > 1:
-            area_cv = float(areas.std() / max(areas.mean(), 1e-6))
-        else:
-            area_cv = 0.0
-
-        # Mitotic index: mitoses per total nuclei
+        n_mitotic = int(self._nuclei_mitotic.sum()) if len(self._nuclei_mitotic) > 0 else 0
+        area_cv = float(areas.std() / max(areas.mean(), 1e-6)) if n_total > 1 else 0.0
         mitotic_index = n_mitotic / max(1, n_total)
 
         result = {
@@ -2142,8 +2214,7 @@ class HistologySim(SimBase):
         """Return detailed nuclear morphometry for the current viewport."""
         vx0, vy0, vw, vh = self._visible_region_world()
         obj = self.current_objectiv
-
-        zoom = {10: 1, 20: 2, 40: 4}.get(obj, 1)
+        zoom = {10: 1, 20: 2, 40: 4, 100: 8}.get(obj, 1)
 
         visible = (
             (self._nuclei_x >= vx0)
@@ -2153,21 +2224,7 @@ class HistologySim(SimBase):
         )
         vis_idx = np.where(visible)[0]
 
-        # Classify: epithelial = near glands or epithelial bands
-        is_epithelial = np.zeros(len(self._nuclei_x), dtype=bool)
-
-        for cx, cy, outer_r, inner_r, n_cells in self._glands:
-            dist = np.hypot(self._nuclei_x - cx, self._nuclei_y - cy)
-            ring = (dist >= inner_r - 2) & (dist <= outer_r + 5)
-            is_epithelial |= ring
-
-        for y_base, thickness, x_start, x_end in self._epithelia:
-            in_band = (
-                (np.abs(self._nuclei_y - y_base) < thickness * 0.7)
-                & (self._nuclei_x >= x_start)
-                & (self._nuclei_x <= x_end)
-            )
-            is_epithelial |= in_band
+        is_epithelial = (self._nuclei_type == _NUC_EPITHELIAL)
 
         world_areas = np.pi * self._nuclei_r**2 * self._nuclei_elongation
         rendered_areas = world_areas * (zoom**2)
@@ -2188,9 +2245,7 @@ class HistologySim(SimBase):
             "mean_area_px": float(vis_areas.mean()) if n_vis > 0 else 0.0,
             "std_area_px": float(vis_areas.std()) if n_vis > 0 else 0.0,
             "mean_elongation": float(vis_elong.mean()) if n_vis > 0 else 0.0,
-            "fraction_elongated": (
-                float((vis_elong > 1.5).sum() / n_vis) if n_vis > 0 else 0.0
-            ),
+            "fraction_elongated": float((vis_elong > 1.5).sum() / n_vis) if n_vis > 0 else 0.0,
             "n_mitotic_visible": int(vis_mitotic.sum()),
             "n_epithelial": int(epi_mask.sum()),
             "n_stromal": int(stro_mask.sum()),

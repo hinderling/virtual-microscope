@@ -1,38 +1,265 @@
-"""Fibroblast simulator with subcellular structure.
+"""Fibroblast simulator with realistic adherent morphology and subcellular structure.
 
-Large elongated cells with stress fibers, focal adhesions, and
-lamellipodia. The key feature is multi-scale detail:
-  - 10x: cell shapes and distribution (elongated blobs)
-  - 20x: stress fibers become visible (bright lines)
-  - 40x: individual stress fibers and focal adhesions (bright dots)
+Models primary / NIH-3T3 adherent fibroblasts on glass in:
+  - Phase-contrast brightfield (mode 0): 3D perinuclear optical thickness dome
+    thinning into translucent ruffling lamellipodia, concave catenary cell
+    margins under cortical tension, refractive phase halo strongest at thicker
+    concave flanks and faint at thin lamellipodia, translucent oval nuclei with
+    dark nucleoli, perinuclear organelle granularity, subtle stress-fiber
+    streaks, and substrate debris.
+  - DAPI nuclei (mode 1): organically textured lens-domed oval nuclei with
+    chromatin mottling, bright heterochromatin chromocenters, dark nucleolar
+    voids matching phase contrast, and per-cell expression variation.
+  - Phalloidin F-actin (mode 2): organically mottled cytoplasmic actin pool
+    with subtle nuclear exclusion shadow, concave cortical actin cables along
+    inward-bowing margins, coherent curving sheaves of ventral and dorsal
+    stress fibers anchored at elongated focal-adhesion plaques near adhesion
+    tips, perinuclear actin cap, transverse arcs, feathered leading-edge
+    lamellipodium ruffles, and subtle widefield optical glow.
 
-World scale: ~1 pixel = 1 µm. Typical fibroblast ~90 × 15 µm.
+Renders directly into camera pixels at the active objective magnification
+(10x, 20x, 40x, 100x) with cached periodic Fourier noise tiles and fast
+pyramid Gaussian blurs for crisp multi-scale detail and low frame latency.
 
-Channels:
-  - BF (mode 0): cell body as dark shape on bright agar
-  - Nucleus (mode 1): DAPI-stained nuclei (bright oval at cell center)
-  - Actin (mode 2): phalloidin staining — stress fibers + lamellipodia
+World scale: ~1 pixel = 1 µm. Typical spread fibroblast ~90–140 µm long.
 """
 
+from __future__ import annotations
+
 import math
-import numpy as np
 import cv2
+import numpy as np
+
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 
 
+# ---------------------------------------------------------------------------
+# Fast pyramid Gaussian blur & cached periodic Fourier noise tiles
+# ---------------------------------------------------------------------------
+
+def _blur(img: np.ndarray, sigma: float) -> np.ndarray:
+    """Fast Gaussian blur for float32 2D images at any sigma.
+
+    Uses power-of-two INTER_AREA downsampling for large sigmas so runtime
+    stays nearly constant instead of scaling with kernel radius.
+    """
+    if sigma <= 0.3:
+        return img
+    if sigma < 3.5:
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+    h, w = img.shape[:2]
+    k = 1 << int(math.log2(sigma / 1.8))
+    while k > 1 and (w % k or h % k):
+        k >>= 1
+    if k <= 1:
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
+    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+_TEX_UM = 128.0
+_TEX_PX_PER_UM = 4.0
+_BASE_TILES: tuple[np.ndarray, np.ndarray] | None = None
+_SCALED_TILE_CACHE: dict[tuple[str, float], np.ndarray] = {}
+
+
+def _get_base_tiles() -> tuple[np.ndarray, np.ndarray]:
+    """Generate two tileable periodic Gaussian-filtered noise fields once.
+
+    Returns (fine_tile, med_tile) at _TEX_PX_PER_UM resolution, zero-mean
+    unit-std float32:
+      - fine_tile (~0.50 µm): crisp perinuclear granules, vesicles, fine chromatin
+      - med_tile  (~2.0 µm):  chromatin domains, cytoplasmic actin mottling
+    """
+    global _BASE_TILES
+    if _BASE_TILES is not None:
+        return _BASE_TILES
+
+    rng = np.random.default_rng(20260409)
+    n = int(_TEX_UM * _TEX_PX_PER_UM)  # 512
+    k = np.fft.fftfreq(n)
+    k2 = k[:, None] ** 2 + k[None, :] ** 2
+
+    def _make(sig_um: float) -> np.ndarray:
+        sig_px = sig_um * _TEX_PX_PER_UM
+        g = np.exp(-2.0 * (np.pi * sig_px) ** 2 * k2)
+        white = rng.standard_normal((n, n))
+        tile = np.real(np.fft.ifft2(np.fft.fft2(white) * g))
+        tile = (tile - tile.mean()) / (tile.std() + 1e-8)
+        return tile.astype(np.float32)
+
+    _BASE_TILES = (_make(0.50), _make(2.0))
+    return _BASE_TILES
+
+
+def _get_tile(kind: str, scale: float) -> np.ndarray:
+    """Return periodic noise tile resampled to `scale` px/µm (cached)."""
+    key = (kind, round(scale, 3))
+    tile = _SCALED_TILE_CACHE.get(key)
+    if tile is not None:
+        return tile
+    fine, med = _get_base_tiles()
+    src = fine if kind == "fine" else med
+    n = max(16, int(round(_TEX_UM * scale)))
+    interp = cv2.INTER_AREA if scale < _TEX_PX_PER_UM else cv2.INTER_LINEAR
+    tile = cv2.resize(src, (n, n), interpolation=interp).astype(np.float32)
+    _SCALED_TILE_CACHE[key] = tile
+    return tile
+
+
+# ---------------------------------------------------------------------------
+# Fast OpticalPipeline subclass (100% API-compatible with SimBase)
+# ---------------------------------------------------------------------------
+
+class _FastOpticalPipeline(OpticalPipeline):
+    """OpticalPipeline with cached cv2.remap chromatic shift and fast shot/read noise."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._remap_cache: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
+
+    def _apply_chromatic_lateral(self, img: np.ndarray, wavelength_nm: float) -> np.ndarray:
+        if not self.chromatic_cfg or wavelength_nm <= 0:
+            return img
+
+        ref_wl = self.chromatic_cfg.get("reference_wavelength", 550)
+        obj_type = self.chromatic_cfg.get("objective_type", "fluorite")
+        lateral_coeff = self._LATERAL_COEFF.get(obj_type, 0.008)
+        wl_diff = (wavelength_nm - ref_wl) / 100.0
+
+        h, w = img.shape[:2]
+        cx, cy = w * 0.5, h * 0.5
+        corner_r = math.hypot(cx, cy)
+        if corner_r * lateral_coeff * abs(wl_diff) < 0.2:
+            return img
+
+        key = (h, w, obj_type, round(wl_diff, 5))
+        maps = self._remap_cache.get(key)
+        if maps is None:
+            y_grid, x_grid = np.mgrid[:h, :w].astype(np.float32)
+            dx = x_grid - cx
+            dy = y_grid - cy
+            factor = float(lateral_coeff * wl_diff)
+            map_x = (x_grid - factor * dx).astype(np.float32)
+            map_y = (y_grid - factor * dy).astype(np.float32)
+            maps = (map_x, map_y)
+            self._remap_cache[key] = maps
+
+        map_x, map_y = maps
+        return cv2.remap(img, map_x, map_y, cv2.INTER_LINEAR,
+                         borderMode=cv2.BORDER_REPLICATE)
+
+    def _apply_noise(self, img: np.ndarray, exposure_ms: float = 50.0) -> np.ndarray:
+        photon_scale = self.noise_cfg.get("photon_scale", 0)
+        read_std = self.noise_cfg.get("read_std", 0)
+        dark_current = self.noise_cfg.get("dark_current", 0)
+        banding_std = self.noise_cfg.get("banding_std", 0)
+
+        if photon_scale <= 0 and read_std <= 0 and dark_current <= 0 and banding_std <= 0:
+            return img
+
+        f = img.astype(np.float32)
+        if dark_current > 0:
+            f += float(dark_current * (exposure_ms / 100.0))
+
+        if photon_scale > 0 or read_std > 0:
+            if photon_scale > 0:
+                eff_scale = float(photon_scale * max(exposure_ms / 50.0, 0.1))
+                var = np.maximum(f, 0.0) * (1.0 / eff_scale) + float(read_std * read_std)
+                std = np.sqrt(var)
+            else:
+                std = float(read_std)
+            if f.ndim == 3:
+                z = self.rng.standard_normal(f.shape[:2], dtype=np.float32)
+                f += z[:, :, None] * std
+            else:
+                z = self.rng.standard_normal(f.shape, dtype=np.float32)
+                f += z * std
+
+        if banding_std > 0:
+            row_offsets = self.rng.normal(0, banding_std, f.shape[0]).astype(np.float32)
+            if f.ndim == 3:
+                f += row_offsets[:, None, None]
+            else:
+                f += row_offsets[:, None]
+
+        return np.clip(f, 0.0, 255.0).astype(np.uint8)
+
+
+# ---------------------------------------------------------------------------
+# Bezier & geometry helpers
+# ---------------------------------------------------------------------------
+
+def _quad_bezier(p0: np.ndarray, ctrl: np.ndarray, p1: np.ndarray,
+                 u: np.ndarray) -> np.ndarray:
+    """Evaluate quadratic Bezier curve at parameter array u in [0, 1]."""
+    om = 1.0 - u
+    return (om * om)[:, None] * p0 + (2.0 * om * u)[:, None] * ctrl + (u * u)[:, None] * p1
+
+
+_U_ARC = np.linspace(0.0, 1.0, 16, dtype=np.float64)[1:-1]
+_U_ARC_ENV = np.sin(_U_ARC * np.pi)  # 0 at endpoints, 1 at midpoint
+_U_FIBER = np.linspace(0.0, 1.0, 13, dtype=np.float64)
+_U_TIP_NARROW = np.linspace(-1.0, 1.0, 9, dtype=np.float64)
+_U_TIP_LAM = np.linspace(-1.0, 1.0, 20, dtype=np.float64)
+_NUC_ANGLES = np.linspace(0.0, 2.0 * np.pi, 32, endpoint=False)
+_NUC_COS = np.cos(_NUC_ANGLES)
+_NUC_SIN = np.sin(_NUC_ANGLES)
+_POLAR_ANGLES = np.linspace(-np.pi, np.pi, 128, endpoint=False, dtype=np.float64)
+_POLAR_COS = np.cos(_POLAR_ANGLES)
+_POLAR_SIN = np.sin(_POLAR_ANGLES)
+
+
+def _nematic_diff(a: float, b: float) -> float:
+    """Smallest signed angular difference between axes a and b in [-pi/2, pi/2]."""
+    d = a - b
+    return 0.5 * math.atan2(math.sin(2.0 * d), math.cos(2.0 * d))
+
+
+def _sample_contour_polar(
+    pts_w: np.ndarray,
+    lam_w: np.ndarray,
+    cx: float,
+    cy: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample a star-shaped closed world polygon & lamella weights on _POLAR_ANGLES."""
+    dx = pts_w[:, 0] - cx
+    dy = pts_w[:, 1] - cy
+    ang = np.arctan2(dy, dx)
+    rad = np.hypot(dx, dy)
+    order = np.argsort(ang)
+    ang = ang[order]
+    rad = rad[order]
+    lw = lam_w[order]
+    # Remove any duplicate angles to keep np.interp strictly monotonic
+    keep = np.concatenate(([True], np.diff(ang) > 1e-6))
+    ang = ang[keep]
+    rad = rad[keep]
+    lw = lw[keep]
+    ang_pad = np.concatenate(([ang[-1] - 2.0 * math.pi], ang, [ang[0] + 2.0 * math.pi]))
+    rad_pad = np.concatenate(([rad[-1]], rad, [rad[0]]))
+    lw_pad = np.concatenate(([lw[-1]], lw, [lw[0]]))
+    r_grid = np.interp(_POLAR_ANGLES, ang_pad, rad_pad)
+    l_grid = np.interp(_POLAR_ANGLES, ang_pad, lw_pad)
+    return r_grid, l_grid
+
+
+# ---------------------------------------------------------------------------
+# FibroblastSim
+# ---------------------------------------------------------------------------
+
 class FibroblastSim(SimBase):
-    """Virtual fibroblast culture with subcellular detail."""
+    """Virtual adherent fibroblast culture with realistic morphology and cytoskeleton."""
 
     continuous = True
 
     def _apply_exposure(self, viewport, exposure, intensity):
-        """Clamped exposure scaling: fluo gets the same min(0.02*exp, 2.0)
-        cap as BF instead of the base class's unclamped 0.01*exp that silently
-        capped fluo at grey 127 at default exposure=50. Confirmed lift across
-        multiple backends (RD v3, yeast v6, calcium v5)."""
-        import numpy as np
+        """Clamped exposure scaling: 1.0x at nominal exposure=50, intensity=1."""
         scale = min(intensity * 0.02 * exposure, 2.0)
+        if abs(scale - 1.0) < 1e-6:
+            return viewport
         return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
 
     def __init__(
@@ -58,11 +285,6 @@ class FibroblastSim(SimBase):
 
         self._noise_rng = np.random.default_rng(seed + 5555)
 
-        # Optical pipelines per channel
-        # Fluorescence channels (1, 2) get a fluorite-grade chromatic
-        # config — DAPI/blue (~470 nm) and red emission (~580 nm) sit on
-        # opposite sides of the 550 nm reference, so multi-channel coloc
-        # tasks pick up a sub-pixel-to-1px LCA offset at high mag.
         chromatic_fl = {
             "objective_type": "fluorite",
             "reference_wavelength": 550,
@@ -70,22 +292,24 @@ class FibroblastSim(SimBase):
         }
 
         self._pipeline = {
-            0: OpticalPipeline(
-                psf_sigma=0.8, noise={"photon_scale": 8.0, "read_std": 2.0},
-                vignette=0.10, rng_seed=seed + 300),
-            1: OpticalPipeline(
-                psf_sigma=1.5, noise={"photon_scale": 3.5, "read_std": 3.0},
-                vignette=0.12, chromatic=chromatic_fl, rng_seed=seed + 301),
-            2: OpticalPipeline(
-                psf_sigma=1.2, noise={"photon_scale": 3.5, "read_std": 3.0},
-                vignette=0.12, chromatic=chromatic_fl, rng_seed=seed + 302),
+            0: _FastOpticalPipeline(
+                psf_sigma=0.58, noise={"photon_scale": 15.0, "read_std": 1.25},
+                vignette=0.08, rng_seed=seed + 300),
+            1: _FastOpticalPipeline(
+                psf_sigma=0.85, noise={"photon_scale": 5.0, "read_std": 2.0},
+                vignette=0.09, chromatic=chromatic_fl, rng_seed=seed + 301),
+            2: _FastOpticalPipeline(
+                psf_sigma=0.68, noise={"photon_scale": 5.0, "read_std": 2.0},
+                vignette=0.09, chromatic=chromatic_fl, rng_seed=seed + 302),
         }
 
         # Drug response state
         self._drug_active = False
         self._drug_name = None
-        self._drug_effect = 0.0  # 0=no effect, 1=full
+        self._drug_effect = 0.0
         self._drug_washing_out = False
+        self._drug_onset_rate = 0.08
+        self._drug_washout_rate = 0.04
         self._drug_profiles = {
             "cytochalasin_d": {
                 "target_effect": 1.0,
@@ -111,260 +335,246 @@ class FibroblastSim(SimBase):
                 "washout_rate": 0.05,
                 "fiber_dimming": 0.6,
                 "fa_dimming": 0.5,
-                "cell_swelling": 0.10,  # ROCK inhibition → slight cell spreading
+                "cell_swelling": 0.10,
                 "lamellipodium_loss": False,
             },
             "nocodazole": {
                 "target_effect": 1.0,
                 "onset_rate": 0.07,
                 "washout_rate": 0.04,
-                "fiber_dimming": -0.4,   # negative = ENHANCEMENT via RhoA/GEF-H1
-                "fa_dimming": -0.3,      # focal adhesions also enhanced
-                "cell_swelling": -0.15,  # cell area shrinks (retraction)
-                "lamellipodium_loss": True,  # lamellipodia retract
+                "fiber_dimming": -0.4,   # RhoA/GEF-H1 enhancement
+                "fa_dimming": -0.3,
+                "cell_swelling": -0.15,
+                "lamellipodium_loss": True,
             },
         }
         self._step_count = 0
-        self._actin_dirty = True
+        self._actin_dirty = False
+        self._bf_dirty = False
+        self._state_version = 0
 
         # Temperature-induced actin effects (cold shock)
-        self._cold_actin_loss = 0.0  # 0=normal, 1=fully depolymerized
+        self._cold_actin_loss = 0.0
 
         # Mechanical stretch state
-        self._stretch_strain = 0.0     # current strain (0-0.20)
-        self._stretch_direction = 0.0  # stretch axis angle (radians), 0=horizontal
-        self._bf_dirty = False  # BF needs re-render when cells reorient
+        self._stretch_strain = 0.0
+        self._stretch_direction = 0.0
+
+        # Viewport render cache (key -> uint8 2D array)
+        self._vp_cache: dict[tuple, np.ndarray] = {}
+        self._last_was_direct_vp = False
+
+        # Warm up shared periodic noise tiles once
+        _get_base_tiles()
 
         # Generate cells
-        self._cells = []
+        self._cells: list[dict] = []
         self._generate_cells(n_cells)
         self._original_angles = [c["angle"] for c in self._cells]
 
-        # Dead cells: small bright refractile spheres (always present in culture)
-        n_dead = max(1, self.rng.poisson(max(1, n_cells // 5)))
+        # Static substrate debris (tiny crisp specks on coverslip in phase)
+        n_debris = max(20, int(self.width * self.height / 10000))
+        self._debris = []
+        for _ in range(n_debris):
+            self._debris.append({
+                "x": float(self.rng.uniform(8, self.width - 8)),
+                "y": float(self.rng.uniform(8, self.height - 8)),
+                "r": float(self.rng.uniform(0.45, 1.35)),
+                "dark": float(self.rng.uniform(12.0, 28.0)),
+            })
+
+        # Sparse floating / rounded refractile debris/dead cells
+        n_dead = max(1, int(self.rng.poisson(max(1, n_cells // 8))))
         self._dead_cells = []
         for _ in range(n_dead):
             self._dead_cells.append({
-                "cx": self.rng.uniform(10, self.width - 10),
-                "cy": self.rng.uniform(10, self.height - 10),
-                "radius": self.rng.uniform(3.0, 6.0),
+                "cx": float(self.rng.uniform(22, self.width - 22)),
+                "cy": float(self.rng.uniform(22, self.height - 22)),
+                "radius": float(self.rng.uniform(2.3, 3.8)),
             })
 
-        # Pre-render full-world images
+        # Gentle uneven illumination gradient across coverslip
+        self._bg_grad_x = float(self.rng.uniform(-4.5, 4.5))
+        self._bg_grad_y = float(self.rng.uniform(-4.5, 4.5))
+
+        # Legacy attribute stubs
         self._bf_full = None
         self._nuc_full = None
         self._actin_full = None
-        self._render_all()
-        self._actin_dirty = False
+
+    # ------------------------------------------------------------------
+    # Cell population & organic geometry generation
+    # ------------------------------------------------------------------
 
     def _generate_cells(self, n_cells: int):
-        """Generate fibroblast positions, shapes, and subcellular features."""
-        margin = 60
-        for _ in range(n_cells):
-            # Place cells with non-overlapping check
-            for _attempt in range(100):
-                cx = self.rng.uniform(margin, self.width - margin)
-                cy = self.rng.uniform(margin, self.height - margin)
-                if not self._overlaps(cx, cy):
+        """Generate realistic spread polygonal, tripolar, and spindle fibroblasts."""
+        margin = max(40, min(58, self.width // 9))
+        morph_choices = ("spindle", "tripolar", "spread")
+        morph_probs = (0.24, 0.38, 0.38)
+
+        for idx in range(n_cells):
+            # Non-overlapping placement with graceful relaxation for dense cultures
+            cx, cy = float(margin), float(margin)
+            placed = False
+            for min_dist in (96.0, 82.0, 68.0, 52.0):
+                for _ in range(90):
+                    cand_x = float(self.rng.uniform(margin, self.width - margin))
+                    cand_y = float(self.rng.uniform(margin, self.height - margin))
+                    if not self._overlaps(cand_x, cand_y, min_dist=min_dist):
+                        cx, cy = cand_x, cand_y
+                        placed = True
+                        break
+                if placed:
                     break
+            if not placed:
+                cx = float(self.rng.uniform(margin, self.width - margin))
+                cy = float(self.rng.uniform(margin, self.height - margin))
 
-            angle = self.rng.uniform(0, math.pi)  # orientation
-            length = self.rng.uniform(70, 110)  # µm (long axis)
-            width = self.rng.uniform(12, 22)  # µm (short axis)
+            morph = str(self.rng.choice(morph_choices, p=morph_probs))
+            angle = float(self.rng.uniform(0.0, math.pi))
 
-            # Nucleus: oval at center, ~15×10 µm
-            nuc_length = self.rng.uniform(12, 18)
-            nuc_width = self.rng.uniform(8, 12)
-            nuc_offset = self.rng.uniform(-5, 5)  # slight off-center
+            if morph == "spindle":
+                length = float(self.rng.uniform(102.0, 140.0))
+                width = float(self.rng.uniform(26.0, 38.0))
+            elif morph == "tripolar":
+                length = float(self.rng.uniform(92.0, 130.0))
+                width = float(self.rng.uniform(44.0, 64.0))
+            else:  # spread polygonal
+                length = float(self.rng.uniform(86.0, 122.0))
+                width = float(self.rng.uniform(52.0, 74.0))
 
-            # Stress fibers — four biological subtypes
-            fibers = []
+            # Nucleus: realistic fibroblast oval (~18-24 x 12-16 µm) near soma center
+            nuc_length = float(self.rng.uniform(18.0, 23.5))
+            nuc_width = float(self.rng.uniform(12.0, 16.0))
+            nuc_offset = float(self.rng.uniform(-4.5, 4.5))
+            nuc_lat_offset = float(self.rng.uniform(-2.5, 2.5))
+            nuc_angle_dev = float(self.rng.uniform(-0.22, 0.22))
+            nuc_wobble = (
+                float(self.rng.uniform(-0.04, 0.04)),
+                float(self.rng.uniform(0.0, 2.0 * np.pi)),
+                float(self.rng.uniform(-0.025, 0.025)),
+                float(self.rng.uniform(0.0, 2.0 * np.pi)),
+            )
 
-            # 1. Ventral stress fibers: thick, span full cell,
-            #    anchored at focal adhesions at both ends. Bow slightly
-            #    under tension (gentle deflection perpendicular to axis).
-            n_ventral = self.rng.integers(2, 5)
-            for _ in range(n_ventral):
-                lat_offset = self.rng.uniform(-width * 0.35, width * 0.35)
-                start_frac = self.rng.uniform(-0.45, -0.35)
-                end_frac = self.rng.uniform(0.35, 0.45)
-                angle_dev = self.rng.uniform(-0.05, 0.05)
-                fiber_width = self.rng.uniform(2.0, 3.5)
-                brightness = self.rng.uniform(190, 240)
-                # Bow toward the cell midline — ventral fibers sag inward
-                bow_dir = -1.0 if lat_offset > 0 else 1.0
-                bow_amp = bow_dir * self.rng.uniform(0.5, 2.5)  # µm
-                fibers.append({
-                    "type": "ventral",
-                    "lat_offset": lat_offset,
-                    "start_frac": start_frac,
-                    "end_frac": end_frac,
-                    "angle_dev": angle_dev,
-                    "width": fiber_width,
-                    "brightness": brightness,
-                    "bow_amp": bow_amp,
+            # 1-3 crisp dark nucleoli (shared exact coordinates in phase & DAPI)
+            n_nucleoli = int(self.rng.choice([1, 2, 2, 2, 3]))
+            nucleoli = []
+            for _ in range(n_nucleoli):
+                for _try in range(16):
+                    nx = float(self.rng.uniform(-0.42, 0.42))
+                    ny = float(self.rng.uniform(-0.36, 0.36))
+                    if nx * nx + ny * ny > 0.40:
+                        continue
+                    if all(math.hypot(nx - ex, ny - ey) > 0.30 for ex, ey, _ in nucleoli):
+                        nr = float(self.rng.uniform(1.8, 2.9))
+                        nucleoli.append((nx, ny, nr))
+                        break
+
+            # 5-8 heterochromatin chromocenters for realistic NIH-3T3 DAPI texture
+            n_cc = int(self.rng.integers(5, 9))
+            chromocenters = []
+            for _ in range(n_cc):
+                fx = float(self.rng.uniform(-0.62, 0.62))
+                fy = float(self.rng.uniform(-0.58, 0.58))
+                if fx * fx + fy * fy < 0.68:
+                    chromocenters.append((
+                        fx, fy,
+                        float(self.rng.uniform(0.9, 1.85)),
+                        float(self.rng.uniform(0.24, 0.44)),
+                    ))
+
+            has_lamellipodium = bool(self.rng.random() < 0.80)
+            lamellipodium_extent = float(self.rng.uniform(10.0, 18.0)) if has_lamellipodium else 0.0
+            lamellipodium_side = int(self.rng.choice([-1, 1]))
+
+            # Build 2-5 asymmetric organic adhesion lobes sorted by polar angle
+            lobes = self._build_lobes(
+                morph, length, width,
+                has_lamellipodium, lamellipodium_extent, lamellipodium_side,
+            )
+
+            # Concave catenary arc metadata between consecutive lobes
+            n_lobes = len(lobes)
+            arc_meta = []
+            for i in range(n_lobes):
+                j = (i + 1) % n_lobes
+                dtheta = (lobes[j]["theta"] - lobes[i]["theta"]) % (2.0 * math.pi)
+                # Deep graceful inward curve on wide bays between extended arms
+                base_k = 0.64 if dtheta > 1.35 else (0.52 if dtheta > 0.85 else 0.36)
+                k_val = float(np.clip(base_k + self.rng.uniform(-0.08, 0.10), 0.24, 0.78))
+                # Gentle organic wave along the concave margin + optional tiny cortical pin-point
+                arc_meta.append({
+                    "concavity": k_val,
+                    "wave_amp": float(self.rng.uniform(-1.6, 1.6)),
+                    "wave_freq": float(self.rng.uniform(1.5, 2.8)),
+                    "wave_phase": float(self.rng.uniform(0.0, 2.0 * math.pi)),
+                    # Natural variation in cortical cable brightness (not uniform neon outline!)
+                    "cortex_b": float(self.rng.uniform(110.0, 205.0)),
+                    "cortex_w": float(self.rng.uniform(0.55, 1.10)),
+                    # Optional subtle secondary adhesion micro-point along wide arcs
+                    "has_pin": bool(dtheta > 1.15 and self.rng.random() < 0.45),
+                    "pin_u": float(self.rng.uniform(0.30, 0.70)),
+                    "pin_len": float(self.rng.uniform(2.2, 4.8)),
                 })
 
-            # 2. Dorsal stress fibers: thinner, from edge to center,
-            #    anchored at one focal adhesion
-            n_dorsal = self.rng.integers(2, 6)
-            for _ in range(n_dorsal):
-                lat_offset = self.rng.uniform(-width * 0.4, width * 0.4)
-                if self.rng.random() < 0.5:
-                    start_frac = self.rng.uniform(-0.45, -0.3)
-                    end_frac = self.rng.uniform(-0.1, 0.1)
-                else:
-                    start_frac = self.rng.uniform(-0.1, 0.1)
-                    end_frac = self.rng.uniform(0.3, 0.45)
-                angle_dev = self.rng.uniform(-0.15, 0.15)
-                fiber_width = self.rng.uniform(1.0, 2.0)
-                brightness = self.rng.uniform(170, 215)  # was 140-190 — too dim against cyto
-                fibers.append({
-                    "type": "dorsal",
-                    "lat_offset": lat_offset,
-                    "start_frac": start_frac,
-                    "end_frac": end_frac,
-                    "angle_dev": angle_dev,
-                    "width": fiber_width,
-                    "brightness": brightness,
-                })
+            # Coherent fanning stress-fiber sheaves + focal adhesions anchored in world coords
+            fibers, arcs, focal_adhesions = self._build_cytoskeleton(
+                lobes, length, width, nuc_length, nuc_width,
+                nuc_offset, has_lamellipodium, lamellipodium_side,
+            )
+            self._bake_world_cytoskeleton(
+                cx, cy, angle, fibers, arcs, focal_adhesions,
+                generation=0, initial_maturity=1.0,
+            )
 
-            # 3. Perinuclear actin cap: thick fibers over nucleus
-            n_cap = self.rng.integers(0, 3)
-            nuc_frac_half = nuc_length / (2 * length)
-            for _ in range(n_cap):
-                lat_offset = self.rng.uniform(-nuc_width * 0.3, nuc_width * 0.3)
-                start_frac = self.rng.uniform(
-                    -nuc_frac_half - 0.12, -nuc_frac_half)
-                end_frac = self.rng.uniform(
-                    nuc_frac_half, nuc_frac_half + 0.12)
-                angle_dev = self.rng.uniform(-0.03, 0.03)
-                fiber_width = self.rng.uniform(2.5, 4.0)
-                brightness = self.rng.uniform(200, 250)
-                fibers.append({
-                    "type": "perinuclear_cap",
-                    "lat_offset": lat_offset,
-                    "start_frac": start_frac,
-                    "end_frac": end_frac,
-                    "angle_dev": angle_dev,
-                    "width": fiber_width,
-                    "brightness": brightness,
-                })
-
-            # 4. Transverse arcs: curved fibers perpendicular to cell axis
-            n_arcs = self.rng.integers(1, 4)
-            arcs = []
-            for _ in range(n_arcs):
-                t_frac = self.rng.uniform(-0.15, 0.15)
-                half_span = self.rng.uniform(width * 0.25, width * 0.4)
-                curvature = self.rng.uniform(0.01, 0.04)
-                arc_w = self.rng.uniform(1.0, 2.0)
-                arc_b = self.rng.uniform(120, 170)
-                arcs.append({
-                    "type": "transverse_arc",
-                    "t_frac": t_frac,
-                    "half_span": half_span,
-                    "curvature": curvature,
-                    "width": arc_w,
-                    "brightness": arc_b,
-                })
-
-            # Focal adhesions: bright dots at fiber termini and cell ends
-            # Real FAs cluster strongly at the polar ends of stress fibers
-            # (Burridge & Guilluy 2016, Geiger et al 2009). They are
-            # PUNCTATE and POLARIZED — not a uniform belt around the cell.
-            focal_adhesions = []
-
-            # 1. Co-locate the dominant FAs with VENTRAL stress fiber termini.
-            #    Ventral fibers anchor at FAs at BOTH ends; this is the
-            #    canonical fibroblast pattern (mature elongated FAs, ~2-5 µm).
-            #    Brightness is bumped here so mature FAs visibly POP above
-            #    the fiber bundle they sit at the end of (real paxillin /
-            #    vinculin densities at FAs are 1.5-3× the fiber-body actin
-            #    density — Geiger 2009, Burnette 2011 JCB; Kim et al 2024
-            #    Nat Commun for FA actin nano-architecture).
-            for f in fibers:
-                if f["type"] != "ventral":
-                    continue
-                lat = f["lat_offset"]
-                # Track each ventral fiber's terminal FA size so the fiber
-                # can be drawn TRUNCATED before the FA — the FA should be
-                # the brightest, sharpest object at the fiber tip, not a
-                # blob fused with the fiber's anti-aliased endpoint cap.
-                f["terminal_fa_size"] = {}
-                for end_frac in (f["start_frac"], f["end_frac"]):
-                    # Slight jitter so FAs aren't exactly co-linear with fiber
-                    fa_t = end_frac + self.rng.uniform(-0.02, 0.02)
-                    fa_lat = lat + self.rng.uniform(-1.5, 1.5)
-                    fa_size = self.rng.uniform(2.5, 5.0)  # mature: elongated
-                    fa_brightness = self.rng.uniform(235, 255)  # was 200-255
-                    focal_adhesions.append({
-                        "t": fa_t,
-                        "lat": fa_lat,
-                        "size": fa_size,
-                        "brightness": fa_brightness,
-                        "elongated": True,
-                        "angle_dev": f["angle_dev"],  # aligned with fiber
-                    })
-                    # Cache so _draw_stress_fiber can retract its tip
-                    key = "start" if end_frac == f["start_frac"] else "end"
-                    f["terminal_fa_size"][key] = fa_size
-
-            # 2. Smaller nascent/peripheral FAs sprinkled at cell poles
-            n_pole_fa = self.rng.integers(4, 10)
-            for _ in range(n_pole_fa):
-                pole = self.rng.choice([-1, 1])
-                t = pole * self.rng.uniform(0.30, 0.48)
-                lat = self.rng.uniform(-width * 0.35, width * 0.35)
-                fa_size = self.rng.uniform(1.5, 3.0)
-                fa_brightness = self.rng.uniform(170, 230)
-                focal_adhesions.append({
-                    "t": t,
-                    "lat": lat,
-                    "size": fa_size,
-                    "brightness": fa_brightness,
-                    "elongated": False,
-                    "angle_dev": 0.0,
-                })
-
-            # 3. A few small lateral nascent adhesions (not a belt — sparse)
-            n_lat_fa = self.rng.integers(2, 6)
-            for _ in range(n_lat_fa):
-                t = self.rng.uniform(-0.30, 0.30)
-                side = self.rng.choice([-1, 1])
-                lat = side * width * self.rng.uniform(0.32, 0.48)
-                fa_size = self.rng.uniform(1.0, 2.0)
-                fa_brightness = self.rng.uniform(150, 200)
-                focal_adhesions.append({
-                    "t": t,
-                    "lat": lat,
-                    "size": fa_size,
-                    "brightness": fa_brightness,
-                    "elongated": False,
-                    "angle_dev": 0.0,
-                })
-
-            # Lamellipodia: thin sheet at leading edge
-            has_lamellipodium = self.rng.random() < 0.6
-            lamellipodium_extent = self.rng.uniform(8, 20) if has_lamellipodium else 0
-            lamellipodium_side = self.rng.choice([-1, 1])  # which end
-
-            # Filopodia: thin finger-like protrusions from lamellipodium
+            # Delicate wispy microspikes / filopodia along lamellipodia & adhesion tips
             filopodia = []
             if has_lamellipodium:
-                n_filo = self.rng.integers(3, 8)
+                n_filo = int(self.rng.integers(3, 8))
                 for _ in range(n_filo):
                     filopodia.append({
-                        "angle_offset": self.rng.uniform(-0.35, 0.35),
-                        "length": self.rng.uniform(5, 15),
-                        "curvature": self.rng.uniform(-0.02, 0.02),
+                        "angle_offset": float(self.rng.uniform(-0.34, 0.34)),
+                        "u": float(self.rng.uniform(-0.85, 0.85)),
+                        "length": float(self.rng.uniform(4.5, 11.5)),
+                        "curvature": float(self.rng.uniform(-0.16, 0.16)),
                     })
 
+            # Per-cell expression variation & static texture offset
+            expr_dapi = float(np.clip(np.exp(self.rng.normal(0.0, 0.16)), 0.76, 1.24))
+            expr_actin = float(np.clip(np.exp(self.rng.normal(0.0, 0.20)), 0.72, 1.28))
+            tex_off = (float(self.rng.uniform(0.0, 1.0)),
+                       float(self.rng.uniform(0.0, 1.0)))
+
+            # Deterministic CytoD/LatA aggregate positions
+            agg_pts = []
+            for _ in range(36):
+                ang_a = float(self.rng.uniform(0.0, 2.0 * math.pi))
+                rad_a = float(math.sqrt(self.rng.uniform(0.02, 0.78)))
+                agg_pts.append((
+                    rad_a * math.cos(ang_a),
+                    rad_a * math.sin(ang_a),
+                    float(self.rng.uniform(0.8, 2.0)),
+                    float(self.rng.uniform(0.7, 1.0)),
+                ))
+
             cell = {
-                "cx": cx, "cy": cy, "angle": angle,
-                "length": length, "width": width,
-                "nuc_length": nuc_length, "nuc_width": nuc_width,
+                "cx": cx,
+                "cy": cy,
+                "angle": angle,
+                "base_angle": angle,
+                "length": length,
+                "width": width,
+                "morph": morph,
+                "nuc_length": nuc_length,
+                "nuc_width": nuc_width,
                 "nuc_offset": nuc_offset,
+                "nuc_lat_offset": nuc_lat_offset,
+                "nuc_angle_dev": nuc_angle_dev,
+                "nuc_wobble": nuc_wobble,
+                "nucleoli": nucleoli,
+                "chromocenters": chromocenters,
+                "lobes": lobes,
+                "arc_meta": arc_meta,
                 "fibers": fibers,
                 "arcs": arcs,
                 "focal_adhesions": focal_adhesions,
@@ -372,920 +582,2180 @@ class FibroblastSim(SimBase):
                 "lamellipodium_extent": lamellipodium_extent,
                 "lamellipodium_side": lamellipodium_side,
                 "filopodia": filopodia,
-                "nuc_brightness": self.rng.uniform(180, 240),
+                "nuc_brightness": float(195.0 * expr_dapi),
+                "expr_dapi": expr_dapi,
+                "expr_actin": expr_actin,
+                "tex_off": tex_off,
+                "agg_pts": agg_pts,
+                "seed_id": idx,
+                "remodel": None,
+                "reinforce": None,
+                "stretch_time": 0.0,
             }
             self._cells.append(cell)
 
-    def _overlaps(self, cx, cy, min_dist=80):
-        """Check if new position overlaps existing cells."""
+    def _build_lobes(
+        self,
+        morph: str,
+        length: float,
+        width: float,
+        has_lam: bool,
+        lam_extent: float,
+        lam_side: int,
+    ) -> list[dict]:
+        """Build organic, asymmetric fibroblast lobes (never rigid geometric kites)."""
+        lead_theta = 0.0 if lam_side > 0 else math.pi
+        trail_theta = math.pi if lam_side > 0 else 0.0
+        half_l = length * 0.5
+        half_w = width * 0.5
+        lobes = []
+
+        if morph == "spindle":
+            # Classic graceful elongated bipolar spindle: 2 opposing slender/fanned poles
+            # with slight gentle curvature (S or C bend), NO awkward middle diamond spike!
+            bend = float(self.rng.uniform(-0.22, 0.22))
+            lobes.append({
+                "theta": lead_theta + bend,
+                "reach": half_l * float(self.rng.uniform(0.95, 1.12)) + (lam_extent * 0.35 if has_lam else 0.0),
+                "half_span": float(self.rng.uniform(0.16, 0.28) if has_lam else self.rng.uniform(0.05, 0.10)),
+                "is_lam": has_lam,
+                "role": "lead",
+                "ruffle_freq": float(self.rng.uniform(1.6, 2.4)),
+                "ruffle_phase": float(self.rng.uniform(0.0, 6.28)),
+                "ruffle_amp": float(self.rng.uniform(0.015, 0.032)),
+            })
+            lobes.append({
+                "theta": trail_theta + bend * float(self.rng.uniform(-0.8, 0.8)),
+                "reach": half_l * float(self.rng.uniform(0.98, 1.18)),
+                "half_span": float(self.rng.uniform(0.04, 0.085)),
+                "is_lam": False,
+                "role": "trail",
+                "ruffle_freq": 1.5,
+                "ruffle_phase": float(self.rng.uniform(0.0, 6.28)),
+                "ruffle_amp": 0.015,
+            })
+            # Optional slight off-axis anterior/posterior fork (makes a slender Y-spindle ~45% of time)
+            if self.rng.random() < 0.45:
+                sgn = int(self.rng.choice([-1, 1]))
+                ang = lead_theta + sgn * float(self.rng.uniform(0.45, 0.85))
+                lobes.append({
+                    "theta": ang,
+                    "reach": half_l * float(self.rng.uniform(0.68, 0.90)),
+                    "half_span": float(self.rng.uniform(0.06, 0.13)),
+                    "is_lam": False,
+                    "role": "wing",
+                    "ruffle_freq": 1.8,
+                    "ruffle_phase": float(self.rng.uniform(0.0, 6.28)),
+                    "ruffle_amp": 0.02,
+                })
+        elif morph == "tripolar":
+            # Classic Y-shaped / triangular spread fibroblast with 3 substantial arms
+            # (broad leading fan or forked anterior wings + long trailing tail + strong wing)
+            sgn = int(self.rng.choice([-1, 1]))
+            # Leading arm (often tilted off-axis slightly for natural asymmetry)
+            lead_ang = lead_theta + sgn * float(self.rng.uniform(0.18, 0.52))
+            lobes.append({
+                "theta": lead_ang,
+                "reach": half_l * float(self.rng.uniform(0.88, 1.06)) + (lam_extent * 0.35 if has_lam else 0.0),
+                "half_span": float(self.rng.uniform(0.22, 0.36) if has_lam else self.rng.uniform(0.08, 0.15)),
+                "is_lam": has_lam,
+                "role": "lead",
+                "ruffle_freq": float(self.rng.uniform(1.6, 2.5)),
+                "ruffle_phase": float(self.rng.uniform(0.0, 6.28)),
+                "ruffle_amp": float(self.rng.uniform(0.018, 0.036)),
+            })
+            # Second strong wing at ~100-140 deg from leading arm
+            wing_ang = lead_ang - sgn * float(self.rng.uniform(1.45, 2.15))
+            is_wing_lam = bool(has_lam and self.rng.random() < 0.45)
+            lobes.append({
+                "theta": wing_ang,
+                "reach": max(half_w * float(self.rng.uniform(1.15, 1.48)), half_l * 0.78),
+                "half_span": float(self.rng.uniform(0.18, 0.30) if is_wing_lam else self.rng.uniform(0.06, 0.14)),
+                "is_lam": is_wing_lam,
+                "role": "wing",
+                "ruffle_freq": float(self.rng.uniform(1.6, 2.4)),
+                "ruffle_phase": float(self.rng.uniform(0.0, 6.28)),
+                "ruffle_amp": float(self.rng.uniform(0.015, 0.032)),
+            })
+            # Trailing tail opposite the centroid of the two anterior wings
+            trail_ang = trail_theta + sgn * float(self.rng.uniform(-0.35, 0.35))
+            lobes.append({
+                "theta": trail_ang,
+                "reach": half_l * float(self.rng.uniform(0.95, 1.18)),
+                "half_span": float(self.rng.uniform(0.045, 0.10)),
+                "is_lam": False,
+                "role": "trail",
+                "ruffle_freq": 1.6,
+                "ruffle_phase": float(self.rng.uniform(0.0, 6.28)),
+                "ruffle_amp": 0.018,
+            })
+            # Occasional small 4th focal corner
+            if self.rng.random() < 0.40:
+                ang4 = lead_ang + sgn * float(self.rng.uniform(0.95, 1.45))
+                lobes.append({
+                    "theta": ang4,
+                    "reach": half_w * float(self.rng.uniform(0.85, 1.15)),
+                    "half_span": float(self.rng.uniform(0.06, 0.12)),
+                    "is_lam": False,
+                    "role": "lateral",
+                    "ruffle_freq": 1.6,
+                    "ruffle_phase": 0.0,
+                    "ruffle_amp": 0.018,
+                })
+        else:
+            # Spread polygonal fibroblast (4-5 polarized asymmetric corners:
+            # 2-3 broad/fanned anterior-flank corners + 1-2 trailing/posterior corners,
+            # elongated along major axis — organic polygonal, NEVER a radial starfish!)
+            n_front = int(self.rng.choice([2, 2, 3]))
+            n_back = int(self.rng.choice([2, 2, 1]))
+            # Anterior fan angles around lead_theta
+            if n_front == 2:
+                front_angs = [
+                    lead_theta + float(self.rng.uniform(0.28, 0.72)),
+                    lead_theta - float(self.rng.uniform(0.28, 0.78)),
+                ]
+            else:
+                front_angs = [
+                    lead_theta + float(self.rng.uniform(-0.18, 0.18)),
+                    lead_theta + float(self.rng.uniform(0.68, 1.18)),
+                    lead_theta - float(self.rng.uniform(0.68, 1.18)),
+                ]
+            # Posterior / trailing angles around trail_theta
+            if n_back == 1:
+                back_angs = [trail_theta + float(self.rng.uniform(-0.26, 0.26))]
+            else:
+                back_angs = [
+                    trail_theta + float(self.rng.uniform(0.22, 0.75)),
+                    trail_theta - float(self.rng.uniform(0.25, 0.85)),
+                ]
+
+            for fi, ang in enumerate(front_angs):
+                is_lead = (fi == 0)
+                is_lam_lobe = bool(
+                    (is_lead and has_lam)
+                    or (fi == 1 and has_lam and self.rng.random() < 0.45)
+                )
+                align = abs(math.cos(ang - lead_theta))
+                reach = (half_w * (0.95 + 0.25 * (1.0 - align)) + half_l * (0.52 * align))
+                reach *= float(self.rng.uniform(0.84, 1.12))
+                if is_lam_lobe:
+                    reach += lam_extent * 0.32
+                lobes.append({
+                    "theta": ang,
+                    "reach": max(reach, 34.0),
+                    "half_span": float(
+                        self.rng.uniform(0.20, 0.34) if is_lam_lobe
+                        else self.rng.uniform(0.06, 0.14)
+                    ),
+                    "is_lam": is_lam_lobe,
+                    "role": "lead" if is_lead else "front",
+                    "ruffle_freq": float(self.rng.uniform(1.6, 2.5)),
+                    "ruffle_phase": float(self.rng.uniform(0.0, 6.28)),
+                    "ruffle_amp": float(self.rng.uniform(0.016, 0.034)),
+                })
+
+            for bi, ang in enumerate(back_angs):
+                align = abs(math.cos(ang - lead_theta))
+                reach = (half_w * (0.85 + 0.25 * (1.0 - align)) + half_l * (0.56 * align))
+                reach *= float(self.rng.uniform(0.84, 1.16))
+                lobes.append({
+                    "theta": ang,
+                    "reach": max(reach, 32.0),
+                    "half_span": float(self.rng.uniform(0.045, 0.11)),
+                    "is_lam": False,
+                    "role": "trail" if bi == 0 else "back",
+                    "ruffle_freq": 1.6,
+                    "ruffle_phase": float(self.rng.uniform(0.0, 6.28)),
+                    "ruffle_amp": float(self.rng.uniform(0.014, 0.028)),
+                })
+
+        for lb in lobes:
+            lb["theta"] = math.atan2(math.sin(lb["theta"]), math.cos(lb["theta"]))
+        lobes.sort(key=lambda d: d["theta"])
+
+        # Guarantee non-overlapping lobe angular spans
+        for i in range(len(lobes)):
+            j = (i + 1) % len(lobes)
+            gap = (lobes[j]["theta"] - lobes[i]["theta"]) % (2.0 * math.pi)
+            max_sum = max(0.12, gap * 0.56)
+            cur_sum = lobes[i]["half_span"] + lobes[j]["half_span"]
+            if cur_sum > max_sum:
+                ratio = max_sum / cur_sum
+                lobes[i]["half_span"] *= ratio
+                lobes[j]["half_span"] *= ratio
+
+        return lobes
+
+    def _build_cytoskeleton(
+        self,
+        lobes: list[dict],
+        length: float,
+        width: float,
+        nuc_length: float,
+        nuc_width: float,
+        nuc_offset: float,
+        has_lam: bool,
+        lam_side: int,
+    ) -> tuple[list[dict], list[dict], list[dict]]:
+        """Build coherent fanning sheaves of fine-to-medium stress fibers & FAs."""
+        fibers: list[dict] = []
+        focal_adhesions: list[dict] = []
+        n_lobes = len(lobes)
+
+        def _lobe_anchor(lobe: dict, rad_frac: float, span_u: float) -> tuple[float, float]:
+            th = lobe["theta"] + span_u * lobe["half_span"]
+            r = lobe["reach"] * rad_frac
+            return r * math.cos(th), r * math.sin(th)
+
+        lead_idx = next((i for i, l in enumerate(lobes) if l["role"] == "lead"), 0)
+        trail_idx = next((i for i, l in enumerate(lobes) if l["role"] == "trail"),
+                         (lead_idx + max(1, n_lobes // 2)) % n_lobes)
+
+        # 1. Ventral stress fibers: polarized coherent sheaves spanning primarily
+        #    between anterior/leading lobes and posterior/trailing lobes (matching real
+        #    fibroblast uniaxial tension alignment — NEVER a radial pentagram!).
+        lead_cos = 1.0 if lam_side > 0 else -1.0
+        front_idxs = [i for i, l in enumerate(lobes) if math.cos(l["theta"]) * lead_cos >= -0.05]
+        back_idxs = [i for i, l in enumerate(lobes) if i not in front_idxs]
+        if not front_idxs:
+            front_idxs = [lead_idx]
+        if not back_idxs:
+            back_idxs = [trail_idx]
+
+        # Pair front lobes with back lobes cleanly (sorted by lateral y so sheaves don't cross!)
+        front_sorted = sorted(front_idxs, key=lambda i: math.sin(lobes[i]["theta"]))
+        back_sorted = sorted(back_idxs, key=lambda i: math.sin(lobes[i]["theta"]))
+
+        pairs: list[tuple[int, int, int, int]] = []
+        # Primary aligned pairs (same lateral side: top-front <-> top-back, bottom-front <-> bottom-back)
+        for fi, idx_a in enumerate(front_sorted):
+            bi = int(round(fi * (len(back_sorted) - 1) / max(1, len(front_sorted) - 1))) if len(front_sorted) > 1 else 0
+            idx_b = back_sorted[bi]
+            pairs.append((idx_a, idx_b, int(self.rng.integers(3, 5)), int(self.rng.integers(5, 9))))
+        # Ensure every back lobe receives a sheaf
+        covered_back = {b for _, b, _, _ in pairs}
+        for bi, idx_b in enumerate(back_sorted):
+            if idx_b not in covered_back:
+                fi = int(round(bi * (len(front_sorted) - 1) / max(1, len(back_sorted) - 1))) if len(back_sorted) > 1 else 0
+                pairs.append((front_sorted[fi], idx_b, int(self.rng.integers(2, 4)), int(self.rng.integers(4, 7))))
+        # Add at most one gentle diagonal cross-sheaf (mostly fine fibrils) for natural interconnectedness
+        if len(front_sorted) >= 2 and len(back_sorted) >= 1:
+            pairs.append((front_sorted[0], back_sorted[-1], 1, int(self.rng.integers(3, 5))))
+
+        for idx_a, idx_b, n_pri, n_sec in pairs:
+            la, lb = lobes[idx_a], lobes[idx_b]
+            total_k = n_pri + n_sec
+            u_seq = np.linspace(-0.88, 0.88, total_k) + self.rng.uniform(-0.06, 0.06, total_k)
+            u_seq = np.clip(u_seq, -0.92, 0.92)
+            pri_slots = set(self.rng.choice(total_k, size=min(n_pri, total_k), replace=False).tolist())
+
+            for k in range(total_k):
+                is_primary = (k in pri_slots)
+                u_a = float(u_seq[k])
+                # Opposite sign on opposing lobe keeps fibers gracefully parallel across the soma
+                u_b = float(np.clip(-u_a + self.rng.uniform(-0.16, 0.16), -0.92, 0.92))
+                ra = float(self.rng.uniform(0.66, 0.85) if la["is_lam"] else self.rng.uniform(0.78, 0.94))
+                rb = float(self.rng.uniform(0.66, 0.85) if lb["is_lam"] else self.rng.uniform(0.78, 0.94))
+                p0 = _lobe_anchor(la, ra, u_a)
+                p1 = _lobe_anchor(lb, rb, u_b)
+
+                # Fine silky filaments: hair-fine secondary threads + slender primary cables
+                fw = float(self.rng.uniform(0.50, 0.88) if is_primary else self.rng.uniform(0.26, 0.48))
+                fb = float(self.rng.uniform(125.0, 205.0) if is_primary else self.rng.uniform(55.0, 115.0))
+
+                # Fan fibers softly across the cell soma width (spread perpendicular to chord)
+                mid_x = 0.5 * (p0[0] + p1[0])
+                mid_y = 0.5 * (p0[1] + p1[1])
+                dx = p1[0] - p0[0]
+                dy = p1[1] - p0[1]
+                ch_len = max(1.0, math.hypot(dx, dy))
+                nx_p, ny_p = -dy / ch_len, dx / ch_len
+                # Bow gently outward/inward in proportion to u_a so fibers fill the soma like a harp!
+                harp_spread = u_a * (width * 0.18) + float(self.rng.uniform(-2.5, 2.5))
+                pull = float(self.rng.uniform(0.10, 0.28))
+                jx = nx_p * harp_spread
+                jy = ny_p * harp_spread
+                ctrl_x = mid_x * (1.0 - pull) + jx
+                ctrl_y = mid_y * (1.0 - pull) + jy
+
+                angle_dev = float(math.atan2(p1[1] - p0[1], p1[0] - p0[0]))
+                if angle_dev > math.pi / 2:
+                    angle_dev -= math.pi
+                elif angle_dev < -math.pi / 2:
+                    angle_dev += math.pi
+
+                fa_size_a = float(self.rng.uniform(2.4, 4.2)) if is_primary else float(self.rng.uniform(1.5, 2.5))
+                fa_size_b = float(self.rng.uniform(2.4, 4.2)) if is_primary else float(self.rng.uniform(1.5, 2.5))
+
+                fibers.append({
+                    "type": "ventral",
+                    "lobe_a": idx_a, "ra": ra, "ua": u_a,
+                    "lobe_b": idx_b, "rb": rb, "ub": u_b,
+                    "pull": pull,
+                    "jitter": (jx, jy),
+                    "p0": p0, "p1": p1, "ctrl": (ctrl_x, ctrl_y),
+                    "width": fw,
+                    "brightness": fb,
+                    "angle_dev": angle_dev,
+                    "lat_offset": mid_y,
+                    "start_frac": p0[0] / length,
+                    "end_frac": p1[0] / length,
+                    "bow_amp": pull * 5.0,
+                    "terminal_fa_size": {"start": fa_size_a, "end": fa_size_b},
+                })
+
+                # Sleek mature elongated focal adhesion plaques at primary ventral termini
+                if is_primary:
+                    parent_f = fibers[-1]
+                    for (px, py), (tx, ty), fsz, lidx, rf, su in (
+                        (p0, (ctrl_x - p0[0], ctrl_y - p0[1]), fa_size_a, idx_a, ra, u_a),
+                        (p1, (ctrl_x - p1[0], ctrl_y - p1[1]), fa_size_b, idx_b, rb, u_b),
+                    ):
+                        t_ang = math.atan2(ty, tx)
+                        focal_adhesions.append({
+                            "x": px, "y": py,
+                            "t": px / length, "lat": py,
+                            "size": fsz,
+                            "brightness": float(self.rng.uniform(185.0, 242.0)),
+                            "elongated": True,
+                            "angle_dev": t_ang,
+                            "lobe": lidx,
+                            "rad_frac": rf,
+                            "span_u": su,
+                            "fiber_ref": parent_f,
+                        })
+
+        # 2. Dorsal stress fibers: fine tapering filaments radiating inward from peripheral tips
+        n_dorsal = int(self.rng.integers(8, 14))
+        for _ in range(n_dorsal):
+            li = int(self.rng.integers(0, n_lobes))
+            lobe = lobes[li]
+            u_a = float(self.rng.uniform(-0.88, 0.88))
+            ra = float(self.rng.uniform(0.70, 0.88) if lobe["is_lam"] else self.rng.uniform(0.76, 0.92))
+            p0 = _lobe_anchor(lobe, ra, u_a)
+            inward_frac = float(self.rng.uniform(0.20, 0.55))
+            ejx = float(self.rng.uniform(-6.0, 6.0))
+            ejy = float(self.rng.uniform(-6.0, 6.0))
+            p1 = (p0[0] * inward_frac + ejx, p0[1] * inward_frac + ejy)
+            cjx = float(self.rng.uniform(-3.0, 3.0))
+            cjy = float(self.rng.uniform(-3.0, 3.0))
+            ctrl = (0.5 * (p0[0] + p1[0]) + cjx, 0.5 * (p0[1] + p1[1]) + cjy)
+            t_ang = math.atan2(p1[1] - p0[1], p1[0] - p0[0])
+            fibers.append({
+                "type": "dorsal",
+                "lobe_a": li, "ra": ra, "ua": u_a,
+                "inward_frac": inward_frac,
+                "end_jitter": (ejx, ejy),
+                "ctrl_jitter": (cjx, cjy),
+                "p0": p0, "p1": p1, "ctrl": ctrl,
+                "width": float(self.rng.uniform(0.30, 0.65)),
+                "brightness": float(self.rng.uniform(68.0, 140.0)),
+                "angle_dev": t_ang * 0.25,
+                "lat_offset": 0.5 * (p0[1] + p1[1]),
+                "start_frac": p0[0] / length,
+                "end_frac": p1[0] / length,
+            })
+            if self.rng.random() < 0.65:
+                focal_adhesions.append({
+                    "x": p0[0], "y": p0[1],
+                    "t": p0[0] / length, "lat": p0[1],
+                    "size": float(self.rng.uniform(1.5, 2.6)),
+                    "brightness": float(self.rng.uniform(145.0, 205.0)),
+                    "elongated": True,
+                    "angle_dev": t_ang,
+                    "lobe": li, "rad_frac": ra, "span_u": u_a,
+                    "fiber_ref": fibers[-1],
+                })
+
+        # 3. Perinuclear actin cap: delicate slender fibers arching over the nucleus
+        n_cap = int(self.rng.integers(2, 5))
+        for _ in range(n_cap):
+            lat = float(self.rng.uniform(-nuc_width * 0.44, nuc_width * 0.44))
+            t0 = nuc_offset - nuc_length * float(self.rng.uniform(0.85, 1.45))
+            t1 = nuc_offset + nuc_length * float(self.rng.uniform(0.85, 1.45))
+            bow = float(self.rng.uniform(-2.5, 2.5))
+            fibers.append({
+                "type": "perinuclear_cap",
+                "p0": (t0, lat),
+                "p1": (t1, lat + float(self.rng.uniform(-2.0, 2.0))),
+                "ctrl": (0.5 * (t0 + t1), lat + bow),
+                "width": float(self.rng.uniform(0.38, 0.72)),
+                "brightness": float(self.rng.uniform(85.0, 145.0)),
+                "angle_dev": float(self.rng.uniform(-0.06, 0.06)),
+                "lat_offset": lat,
+                "start_frac": t0 / length,
+                "end_frac": t1 / length,
+            })
+
+        # 4. Transverse arcs: fine curved bundles sweeping across lamella behind leading edge
+        n_arcs = int(self.rng.integers(3, 6))
+        arcs: list[dict] = []
+        for _ in range(n_arcs):
+            t_frac = lam_side * float(self.rng.uniform(0.10, 0.34))
+            half_span = float(self.rng.uniform(width * 0.22, width * 0.44))
+            curvature = -lam_side * float(self.rng.uniform(0.04, 0.11))
+            arcs.append({
+                "type": "transverse_arc",
+                "t_frac": t_frac,
+                "half_span": half_span,
+                "curvature": curvature,
+                "width": float(self.rng.uniform(0.30, 0.58)),
+                "brightness": float(self.rng.uniform(55.0, 105.0)),
+            })
+
+        # 5. Sparse nascent peripheral focal complexes
+        n_nascent = int(self.rng.integers(3, 7))
+        for _ in range(n_nascent):
+            li = int(self.rng.integers(0, n_lobes))
+            lobe = lobes[li]
+            u_a = float(self.rng.uniform(-0.85, 0.85))
+            ra = float(self.rng.uniform(0.72, 0.88))
+            px, py = _lobe_anchor(lobe, ra, u_a)
+            focal_adhesions.append({
+                "x": px, "y": py,
+                "t": px / length, "lat": py,
+                "size": float(self.rng.uniform(1.0, 1.8)),
+                "brightness": float(self.rng.uniform(130.0, 185.0)),
+                "elongated": False,
+                "angle_dev": lobe["theta"],
+                "lobe": li, "rad_frac": ra, "span_u": u_a,
+            })
+
+        return fibers, arcs, focal_adhesions
+
+    def _bake_world_cytoskeleton(
+        self,
+        cx: float,
+        cy: float,
+        frame_angle: float,
+        fibers: list[dict],
+        arcs: list[dict],
+        focal_adhesions: list[dict],
+        generation: int = 0,
+        initial_maturity: float = 1.0,
+        max_reach: float = 65.0,
+        rng: np.random.Generator | None = None,
+    ) -> None:
+        """Pin stress fibers and focal adhesions into immutable world/substrate coordinates."""
+        ca = math.cos(frame_angle)
+        sa = math.sin(frame_angle)
+
+        def to_w(lx: float, ly: float) -> tuple[float, float]:
+            return (cx + lx * ca - ly * sa, cy + lx * sa + ly * ca)
+
+        local_rng = rng if rng is not None else self.rng
+
+        for f in fibers:
+            p0 = np.array(f["p0"], dtype=np.float64)
+            p1 = np.array(f["p1"], dtype=np.float64)
+            ctrl = np.array(f["ctrl"], dtype=np.float64)
+            if f["type"] == "ventral":
+                vec = p1 - p0
+                dist = float(np.hypot(vec[0], vec[1]))
+                tfa = f.get("terminal_fa_size", {})
+                if dist > 8.0 and tfa:
+                    uvec = vec / dist
+                    p0 = p0 + uvec * (0.30 * tfa.get("start", 0.0))
+                    p1 = p1 - uvec * (0.30 * tfa.get("end", 0.0))
+            p0_w = to_w(float(p0[0]), float(p0[1]))
+            p1_w = to_w(float(p1[0]), float(p1[1]))
+            ctrl_w = to_w(float(ctrl[0]), float(ctrl[1]))
+            dx = p1_w[0] - p0_w[0]
+            dy = p1_w[1] - p0_w[1]
+            f["p0_world"] = p0_w
+            f["p1_world"] = p1_w
+            f["ctrl_world"] = ctrl_w
+            f["orientation_angle"] = math.atan2(dy, dx) % math.pi
+            f["length_world"] = float(math.hypot(dx, dy))
+            f["maturity"] = float(initial_maturity)
+            f["generation"] = int(generation)
+            if generation > 0:
+                # Staggered de novo nucleation threshold based on radial anchor reach
+                r_end = max(math.hypot(p0_w[0] - cx, p0_w[1] - cy),
+                            math.hypot(p1_w[0] - cx, p1_w[1] - cy))
+                r_frac = float(np.clip(r_end / max(max_reach, 15.0), 0.15, 0.92))
+                if f["type"] == "perinuclear_cap":
+                    nuc_th = float(np.clip(0.14 + local_rng.uniform(0.0, 0.14), 0.08, 0.35))
+                elif f["type"] == "dorsal":
+                    nuc_th = float(np.clip(0.24 + 0.34 * r_frac + local_rng.uniform(-0.06, 0.06), 0.18, 0.68))
+                else:
+                    nuc_th = float(np.clip(0.22 + 0.44 * r_frac + local_rng.uniform(-0.07, 0.07), 0.16, 0.72))
+                f["nucleation_ext"] = nuc_th
+            else:
+                f["nucleation_ext"] = 0.0
+
+        for fa in focal_adhesions:
+            wx, wy = to_w(float(fa["x"]), float(fa["y"]))
+            fa["wx"] = wx
+            fa["wy"] = wy
+            fa["world_angle"] = float(frame_angle + fa.get("angle_dev", 0.0))
+            fa["maturity"] = float(initial_maturity)
+            fa["generation"] = int(generation)
+            if generation > 0:
+                r_fa = math.hypot(wx - cx, wy - cy)
+                r_frac = float(np.clip(r_fa / max(max_reach, 15.0), 0.15, 0.95))
+                fa["nucleation_ext"] = float(np.clip(0.16 + 0.44 * r_frac, 0.12, 0.72))
+            else:
+                fa["nucleation_ext"] = 0.0
+
+        for arc in arcs:
+            arc["frame_angle"] = float(frame_angle)
+            arc["maturity"] = float(initial_maturity)
+            arc["generation"] = int(generation)
+
+    def _build_remodel_scaffold(self, cell: dict, target_perp: float) -> dict:
+        """Create a new world-anchored protrusion & cytoskeleton scaffold along target_perp."""
+        seed_val = int(getattr(self, "_seed", 42)) * 1009 + int(cell["seed_id"]) * 131 + int(round(math.degrees(target_perp) * 10)) + 77777
+        local_rng = np.random.default_rng(abs(seed_val) % (2 ** 31))
+        # Realistic biological angular spread around perpendicular target (~±8 deg)
+        jitter = float(local_rng.uniform(-0.14, 0.14))
+        remodel_angle = (target_perp + jitter) % math.pi
+
+        # Stretched fibroblasts tend toward polarized spindle / tripolar spread along target axis
+        morph = cell["morph"]
+        if morph == "spread" and local_rng.random() < 0.55:
+            new_morph = "tripolar"
+        else:
+            new_morph = morph
+        new_length = cell["length"] * float(local_rng.uniform(0.96, 1.08))
+        new_width = cell["width"] * float(local_rng.uniform(0.84, 1.00))
+        has_lam = cell["has_lamellipodium"]
+        lam_ext = cell["lamellipodium_extent"]
+        lam_side = int(local_rng.choice([-1, 1]))
+
+        orig_rng = self.rng
+        self.rng = local_rng
+        try:
+            new_lobes = self._build_lobes(
+                new_morph, new_length, new_width,
+                has_lam, lam_ext, lam_side,
+            )
+            n_lobes = len(new_lobes)
+            new_arc_meta = []
+            for i in range(n_lobes):
+                j = (i + 1) % n_lobes
+                dtheta = (new_lobes[j]["theta"] - new_lobes[i]["theta"]) % (2.0 * math.pi)
+                base_k = 0.64 if dtheta > 1.35 else (0.52 if dtheta > 0.85 else 0.36)
+                k_val = float(np.clip(base_k + local_rng.uniform(-0.08, 0.10), 0.24, 0.78))
+                new_arc_meta.append({
+                    "concavity": k_val,
+                    "wave_amp": float(local_rng.uniform(-1.5, 1.5)),
+                    "wave_freq": float(local_rng.uniform(1.5, 2.8)),
+                    "wave_phase": float(local_rng.uniform(0.0, 2.0 * math.pi)),
+                    "cortex_b": float(local_rng.uniform(115.0, 205.0)),
+                    "cortex_w": float(local_rng.uniform(0.55, 1.08)),
+                    "has_pin": bool(dtheta > 1.15 and local_rng.random() < 0.40),
+                    "pin_u": float(local_rng.uniform(0.30, 0.70)),
+                    "pin_len": float(local_rng.uniform(2.0, 4.4)),
+                })
+
+            new_fibers, new_arcs, new_fas = self._build_cytoskeleton(
+                new_lobes, new_length, new_width,
+                cell["nuc_length"], cell["nuc_width"],
+                0.0, has_lam, lam_side,
+            )
+        finally:
+            self.rng = orig_rng
+
+        max_reach = max((lb["reach"] for lb in new_lobes), default=new_length * 0.5)
+        self._bake_world_cytoskeleton(
+            cell["cx"], cell["cy"], remodel_angle,
+            new_fibers, new_arcs, new_fas,
+            generation=1, initial_maturity=0.0,
+            max_reach=max_reach, rng=local_rng,
+        )
+
+        # Replace any prior generation-1 fibers if stretch direction changed
+        cell["fibers"] = [f for f in cell["fibers"] if f.get("generation", 0) == 0] + new_fibers
+        cell["focal_adhesions"] = [fa for fa in cell["focal_adhesions"] if fa.get("generation", 0) == 0] + new_fas
+        cell["arcs"] = [a for a in cell["arcs"] if a.get("generation", 0) == 0] + new_arcs
+
+        diff = _nematic_diff(cell["base_angle"], target_perp)
+        misalign = abs(math.sin(diff))
+        rate_scale = float(local_rng.uniform(0.84, 1.18))
+        hypertrophy_max = float(local_rng.uniform(1.12, 1.24))
+        return {
+            "target_perp": float(target_perp % math.pi),
+            "remodel_angle": float(remodel_angle),
+            "lobes": new_lobes,
+            "arc_meta": new_arc_meta,
+            "length": float(new_length),
+            "width": float(new_width),
+            "old_ext": 1.0,
+            "new_ext": 0.0,
+            "misalign": float(misalign),
+            "rate_scale": rate_scale,
+            "hypertrophy_max": hypertrophy_max,
+        }
+
+    def _cell_fiber_misalign(self, cell: dict, target_perp: float) -> float:
+        """Weighted mean misalignment of generation-0 ventral/cap fibers vs target_perp."""
+        w_tot = 0.0
+        wm_tot = 0.0
+        for f in cell["fibers"]:
+            if f.get("generation", 0) != 0:
+                continue
+            if f["type"] not in ("ventral", "perinuclear_cap"):
+                continue
+            w = float(f["brightness"]) * max(6.0, float(f.get("length_world", 20.0)))
+            fm = abs(math.sin(_nematic_diff(f["orientation_angle"], target_perp)))
+            w_tot += w
+            wm_tot += w * fm
+        return wm_tot / w_tot if w_tot > 1e-6 else 0.0
+
+    def _build_reinforce_scaffold(self, cell: dict, target_perp: float) -> dict:
+        """Build mechanotransduction reinforcement & subtle partial-remodeling state.
+
+        Used for already-aligned and mixed-angle stellate/polygonal cells under
+        uniaxial stretch so every cell exhibits live mechanobiological dynamics
+        (off-axis wing retraction + fiber fading, subtle axial elongation,
+        aligned fiber hypertrophy, and de novo substrate-anchored parallel
+        stress fibers & focal adhesions) with zero rigid rotation or FA drift.
+        """
+        seed_val = (
+            int(getattr(self, "_seed", 42)) * 1013
+            + int(cell["seed_id"]) * 197
+            + int(round(math.degrees(target_perp) * 10))
+            + 54321
+        )
+        local_rng = np.random.default_rng(abs(seed_val) % (2 ** 31))
+
+        cx, cy = cell["cx"], cell["cy"]
+        base_ang = cell.get("base_angle", cell["angle"])
+        ca, sa = math.cos(base_ang), math.sin(base_ang)
+        f_mis_mean = self._cell_fiber_misalign(cell, target_perp)
+        is_mixed = (cell["morph"] != "spindle") or (f_mis_mean > 0.22)
+
+        rate_scale = float(local_rng.uniform(0.78, 1.24))
+        partial_extent = float(local_rng.uniform(0.45, 0.70)) if is_mixed else float(local_rng.uniform(0.32, 0.52))
+        hypertrophy_max = float(local_rng.uniform(1.22, 1.38))
+        elong_max = float(local_rng.uniform(0.09, 0.16))
+
+        # 1. Per-lobe radial remodeling targets (retract off-axis wings, elongate aligned poles)
+        lobe_target_mults: list[float] = []
+        lobe_world_angles: list[float] = []
+        for lb in cell["lobes"]:
+            w_th = (base_ang + lb["theta"]) % (2.0 * math.pi)
+            lobe_world_angles.append(w_th)
+            lobe_mis = abs(math.sin(_nematic_diff(w_th, target_perp)))
+            lobe_align = abs(math.cos(_nematic_diff(w_th, target_perp)))
+            if lobe_mis > 0.46:
+                retract = (0.14 + 0.24 * ((lobe_mis - 0.46) / 0.54)) * (0.72 + 0.48 * partial_extent)
+                t_mult = max(0.66, 1.0 - retract)
+            elif lobe_mis < 0.38:
+                t_mult = 1.0 + elong_max * (0.55 + 0.45 * lobe_align)
+            else:
+                # Smooth transition band
+                u_tr = (lobe_mis - 0.38) / 0.08
+                t_hi = 1.0 + elong_max * 0.72
+                t_lo = 1.0 - 0.10 * (0.72 + 0.48 * partial_extent)
+                t_mult = t_hi * (1.0 - u_tr) + t_lo * u_tr
+            lobe_target_mults.append(float(t_mult))
+
+        # 2. Gentle vertical/aligned polar bud if a stellate/polygonal cell lacks a pole near +/-target_perp
+        polar_buds: list[dict] = []
+        if is_mixed:
+            for p_dir in (target_perp % (2.0 * math.pi), (target_perp + math.pi) % (2.0 * math.pi)):
+                min_d = min(
+                    abs(math.atan2(math.sin(wa - p_dir), math.cos(wa - p_dir)))
+                    for wa in lobe_world_angles
+                )
+                if min_d > 0.46:
+                    bud_ang = (p_dir + float(local_rng.uniform(-0.08, 0.08))) % (2.0 * math.pi)
+                    target_r = cell["length"] * float(local_rng.uniform(0.46, 0.54))
+                    polar_buds.append({
+                        "world_angle": float(bud_ang),
+                        "target_reach": float(target_r),
+                        "half_width": float(local_rng.uniform(0.46, 0.58)),
+                        "ruffle_phase": float(local_rng.uniform(0.0, 2.0 * math.pi)),
+                    })
+
+        # 3. Compute initial & target world-polar contours to anchor fresh parallel fibers strictly inside cell
+        ncx_l = cell["nuc_offset"]
+        ncy_l = cell["nuc_lat_offset"]
+        nuc_c_world = np.array([cx + ncx_l * ca - ncy_l * sa, cy + ncx_l * sa + ncy_l * ca], dtype=np.float64)
+        n_rx = cell["nuc_length"] * 0.5
+        n_ry = cell["nuc_width"] * 0.5
+        nuc_angle_world = base_ang + cell["nuc_angle_dev"]
+
+        sc_init = self._eval_scaffold_world(
+            cx, cy, base_ang, cell["lobes"], cell["arc_meta"], cell["length"],
+            nuc_c_world, n_rx, n_ry, nuc_angle_world,
+            1.0, 1.0, 0.0, False, ext_scale=1.0,
+        )
+        r_init, _ = _sample_contour_polar(sc_init["body_w"], sc_init["lam_weights"], cx, cy)
+
+        sc_targ = self._eval_scaffold_world(
+            cx, cy, base_ang, cell["lobes"], cell["arc_meta"], cell["length"],
+            nuc_c_world, n_rx, n_ry, nuc_angle_world,
+            1.0, 1.0, 0.0, False, ext_scale=1.0,
+            lobe_reach_mults=lobe_target_mults,
+        )
+        r_targ, _ = _sample_contour_polar(sc_targ["body_w"], sc_targ["lam_weights"], cx, cy)
+        for bud in polar_buds:
+            da = np.arctan2(
+                np.sin(_POLAR_ANGLES - bud["world_angle"]),
+                np.cos(_POLAR_ANGLES - bud["world_angle"]),
+            )
+            env = np.exp(-0.5 * (da / bud["half_width"]) ** 2)
+            r_targ = r_targ + np.maximum(0.0, bud["target_reach"] - r_targ) * env
+
+        ang_pad = np.concatenate(([_POLAR_ANGLES[-1] - 2.0 * math.pi], _POLAR_ANGLES, [_POLAR_ANGLES[0] + 2.0 * math.pi]))
+        r_init_pad = np.concatenate(([r_init[-1]], r_init, [r_init[0]]))
+        r_targ_pad = np.concatenate(([r_targ[-1]], r_targ, [r_targ[0]]))
+
+        def _rad_at(wx: float, wy: float, pad: np.ndarray) -> float:
+            a = math.atan2(wy - cy, wx - cx)
+            return float(np.interp(a, ang_pad, pad))
+
+        def _ray_extent(ox_r: float, oy_r: float, ux: float, uy: float, sgn: float) -> float:
+            # Find farthest distance s >= 0 from (ox_r, oy_r) along sgn*(ux, uy) still inside r_targ
+            s_max = cell["length"] * 0.75
+            s_in = 0.0
+            for step_i in range(1, 32):
+                s = s_max * (step_i / 31.0)
+                px = ox_r + sgn * s * ux
+                py = oy_r + sgn * s * uy
+                if math.hypot(px - cx, py - cy) <= _rad_at(px, py, r_targ_pad) - 2.2:
+                    s_in = s
+                elif step_i > 2:
+                    break
+            return s_in
+
+        def _needed_prog(px: float, py: float) -> float:
+            r_pt = math.hypot(px - cx, py - cy)
+            r0 = _rad_at(px, py, r_init_pad)
+            r1 = _rad_at(px, py, r_targ_pad)
+            if r_pt <= r0 - 1.5:
+                return 0.0
+            if r1 <= r0 + 1e-3:
+                return 0.0
+            return float(np.clip((r_pt - r0 + 1.5) / max(1.0, r1 - r0), 0.0, 0.85))
+
+        # 4. Nucleate fresh substrate-anchored parallel stress-fiber sheaves & elongated FAs (generation=1)
+        new_fibers: list[dict] = []
+        new_fas: list[dict] = []
+
+        n_pri = int(local_rng.integers(3, 5)) if is_mixed else int(local_rng.integers(2, 4))
+        n_sec = int(local_rng.integers(4, 7)) if is_mixed else int(local_rng.integers(2, 4))
+        n_vent = n_pri + n_sec
+        lat_span = min(cell["width"] * 0.34, 22.0) if is_mixed else min(cell["width"] * 0.26, 14.0)
+        lat_seq = np.linspace(-lat_span, lat_span, n_vent) + local_rng.uniform(-1.8, 1.8, n_vent)
+        pri_slots = set(local_rng.choice(n_vent, size=min(n_pri, n_vent), replace=False).tolist())
+
+        for k_i, lat in enumerate(lat_seq):
+            f_ang = target_perp + float(local_rng.uniform(-0.09, 0.09))
+            ux, uy = math.cos(f_ang), math.sin(f_ang)
+            nx_p, ny_p = -uy, ux
+            ox_r = cx + float(lat) * nx_p
+            oy_r = cy + float(lat) * ny_p
+            if math.hypot(ox_r - cx, oy_r - cy) > _rad_at(ox_r, oy_r, r_targ_pad) - 3.5:
+                continue
+            s_pos = _ray_extent(ox_r, oy_r, ux, uy, 1.0)
+            s_neg = _ray_extent(ox_r, oy_r, ux, uy, -1.0)
+            if s_pos + s_neg < 24.0:
+                continue
+
+            frac0 = float(local_rng.uniform(0.76, 0.91))
+            frac1 = float(local_rng.uniform(0.76, 0.91))
+            p0_w = (ox_r - s_neg * frac0 * ux, oy_r - s_neg * frac0 * uy)
+            p1_w = (ox_r + s_pos * frac1 * ux, oy_r + s_pos * frac1 * uy)
+            # Gentle harp-like outward bow matching native fibroblast stress-fiber curvature
+            bow = (float(lat) / max(lat_span, 1.0)) * 3.2 + float(local_rng.uniform(-2.0, 2.0))
+            ctrl_w = (0.5 * (p0_w[0] + p1_w[0]) + bow * nx_p, 0.5 * (p0_w[1] + p1_w[1]) + bow * ny_p)
+
+            is_pri = (k_i in pri_slots)
+            fw = float(local_rng.uniform(0.52, 0.84) if is_pri else local_rng.uniform(0.28, 0.46))
+            fb = float(local_rng.uniform(130.0, 198.0) if is_pri else local_rng.uniform(62.0, 114.0))
+            dx, dy = p1_w[0] - p0_w[0], p1_w[1] - p0_w[1]
+            req_p = max(_needed_prog(*p0_w), _needed_prog(*p1_w))
+            stagger = float(local_rng.uniform(0.08, 0.60))
+            nuc_th = float(np.clip(max(req_p + 0.06, stagger), 0.08, 0.74))
+
+            f_dict = {
+                "type": "ventral",
+                "p0": (0.0, 0.0), "p1": (0.0, 0.0), "ctrl": (0.0, 0.0),
+                "p0_world": p0_w,
+                "p1_world": p1_w,
+                "ctrl_world": ctrl_w,
+                "orientation_angle": float(math.atan2(dy, dx) % math.pi),
+                "length_world": float(math.hypot(dx, dy)),
+                "width": fw,
+                "brightness": fb,
+                "angle_dev": 0.0,
+                "maturity": 0.0,
+                "hypertrophy": 1.0,
+                "generation": 1,
+                "nucleation_ext": nuc_th,
+            }
+            new_fibers.append(f_dict)
+
+            if is_pri:
+                fa_sz = float(local_rng.uniform(2.2, 3.7))
+                for (px, py), (tx, ty) in (
+                    (p0_w, (ctrl_w[0] - p0_w[0], ctrl_w[1] - p0_w[1])),
+                    (p1_w, (ctrl_w[0] - p1_w[0], ctrl_w[1] - p1_w[1])),
+                ):
+                    new_fas.append({
+                        "x": 0.0, "y": 0.0,
+                        "wx": px, "wy": py,
+                        "size": fa_sz,
+                        "brightness": float(local_rng.uniform(178.0, 235.0)),
+                        "elongated": True,
+                        "angle_dev": 0.0,
+                        "world_angle": float(math.atan2(ty, tx)),
+                        "maturity": 0.0,
+                        "generation": 1,
+                        "nucleation_ext": max(0.05, nuc_th - 0.05),
+                        "fiber_ref": f_dict,
+                    })
+
+        # Add 2-4 dorsal reinforcement fibers anchoring inside the elongated vertical poles / buds
+        n_dors = int(local_rng.integers(2, 5)) if is_mixed else int(local_rng.integers(1, 3))
+        for d_i in range(n_dors):
+            sgn = 1.0 if (d_i % 2 == 0) else -1.0
+            f_ang = target_perp + float(local_rng.uniform(-0.16, 0.16))
+            ux, uy = math.cos(f_ang), math.sin(f_ang)
+            nx_p, ny_p = -uy, ux
+            lat = float(local_rng.uniform(-lat_span * 0.75, lat_span * 0.75))
+            ox_r = cx + lat * nx_p
+            oy_r = cy + lat * ny_p
+            s_out = _ray_extent(ox_r, oy_r, ux, uy, sgn)
+            if s_out < 18.0:
+                continue
+            s0 = s_out * float(local_rng.uniform(0.80, 0.92))
+            s1 = s0 * float(local_rng.uniform(0.24, 0.50))
+            p0_w = (ox_r + sgn * s0 * ux, oy_r + sgn * s0 * uy)
+            p1_w = (ox_r + sgn * s1 * ux + float(local_rng.uniform(-3.0, 3.0)),
+                    oy_r + sgn * s1 * uy + float(local_rng.uniform(-3.0, 3.0)))
+            ctrl_w = (0.5 * (p0_w[0] + p1_w[0]) + float(local_rng.uniform(-2.0, 2.0)),
+                      0.5 * (p0_w[1] + p1_w[1]) + float(local_rng.uniform(-2.0, 2.0)))
+            dx, dy = p1_w[0] - p0_w[0], p1_w[1] - p0_w[1]
+            req_p = _needed_prog(*p0_w)
+            nuc_th = float(np.clip(max(req_p + 0.06, float(local_rng.uniform(0.14, 0.62))), 0.10, 0.75))
+            d_dict = {
+                "type": "dorsal",
+                "p0": (0.0, 0.0), "p1": (0.0, 0.0), "ctrl": (0.0, 0.0),
+                "p0_world": p0_w,
+                "p1_world": p1_w,
+                "ctrl_world": ctrl_w,
+                "orientation_angle": float(math.atan2(dy, dx) % math.pi),
+                "length_world": float(math.hypot(dx, dy)),
+                "width": float(local_rng.uniform(0.34, 0.62)),
+                "brightness": float(local_rng.uniform(82.0, 145.0)),
+                "angle_dev": 0.0,
+                "maturity": 0.0,
+                "hypertrophy": 1.0,
+                "generation": 1,
+                "nucleation_ext": nuc_th,
+            }
+            new_fibers.append(d_dict)
+            new_fas.append({
+                "x": 0.0, "y": 0.0,
+                "wx": p0_w[0], "wy": p0_w[1],
+                "size": float(local_rng.uniform(1.6, 2.7)),
+                "brightness": float(local_rng.uniform(155.0, 215.0)),
+                "elongated": True,
+                "angle_dev": 0.0,
+                "world_angle": float(math.atan2(dy, dx)),
+                "maturity": 0.0,
+                "generation": 1,
+                "nucleation_ext": max(0.05, nuc_th - 0.05),
+                "fiber_ref": d_dict,
+            })
+
+        # Add 1-2 perinuclear cap fibers aligned along target_perp
+        n_cap = 2 if is_mixed else 1
+        for _ in range(n_cap):
+            f_ang = target_perp + float(local_rng.uniform(-0.07, 0.07))
+            ux, uy = math.cos(f_ang), math.sin(f_ang)
+            nx_p, ny_p = -uy, ux
+            lat = float(local_rng.uniform(-n_ry * 0.55, n_ry * 0.55))
+            half_span = max(n_rx, n_ry) * float(local_rng.uniform(1.15, 1.55))
+            ox_c = float(nuc_c_world[0]) + lat * nx_p
+            oy_c = float(nuc_c_world[1]) + lat * ny_p
+            p0_w = (ox_c - half_span * ux, oy_c - half_span * uy)
+            p1_w = (ox_c + half_span * ux, oy_c + half_span * uy)
+            ctrl_w = (ox_c + float(local_rng.uniform(-2.0, 2.0)) * nx_p,
+                      oy_c + float(local_rng.uniform(-2.0, 2.0)) * ny_p)
+            dx, dy = p1_w[0] - p0_w[0], p1_w[1] - p0_w[1]
+            new_fibers.append({
+                "type": "perinuclear_cap",
+                "p0": (0.0, 0.0), "p1": (0.0, 0.0), "ctrl": (0.0, 0.0),
+                "p0_world": p0_w,
+                "p1_world": p1_w,
+                "ctrl_world": ctrl_w,
+                "orientation_angle": float(math.atan2(dy, dx) % math.pi),
+                "length_world": float(math.hypot(dx, dy)),
+                "width": float(local_rng.uniform(0.42, 0.72)),
+                "brightness": float(local_rng.uniform(95.0, 152.0)),
+                "angle_dev": 0.0,
+                "maturity": 0.0,
+                "hypertrophy": 1.0,
+                "generation": 1,
+                "nucleation_ext": float(local_rng.uniform(0.10, 0.34)),
+            })
+
+        # Replace any prior generation-1 items if stretch direction changed
+        cell["fibers"] = [f for f in cell["fibers"] if f.get("generation", 0) == 0] + new_fibers
+        cell["focal_adhesions"] = [fa for fa in cell["focal_adhesions"] if fa.get("generation", 0) == 0] + new_fas
+        cell["arcs"] = [a for a in cell["arcs"] if a.get("generation", 0) == 0]
+
+        return {
+            "target_perp": float(target_perp % math.pi),
+            "progress": 0.0,
+            "bud_ext": 0.0,
+            "lobe_mults": [1.0] * len(cell["lobes"]),
+            "lobe_target_mults": lobe_target_mults,
+            "polar_buds": polar_buds,
+            "rate_scale": rate_scale,
+            "partial_extent": partial_extent,
+            "hypertrophy_max": hypertrophy_max,
+            "is_mixed": is_mixed,
+        }
+
+    def _overlaps(self, cx: float, cy: float, min_dist: float = 90.0) -> bool:
         for c in self._cells:
             dx = cx - c["cx"]
             dy = cy - c["cy"]
-            if math.sqrt(dx * dx + dy * dy) < min_dist:
+            if dx * dx + dy * dy < min_dist * min_dist:
                 return True
         return False
 
-    def _cell_to_world(self, cell, t, lat):
-        """Convert cell-local coords (t=along axis, lat=perpendicular) to world."""
-        ca = math.cos(cell["angle"])
-        sa = math.sin(cell["angle"])
-        x = cell["cx"] + t * ca - lat * sa
-        y = cell["cy"] + t * sa + lat * ca
-        return x, y
+    def _cell_to_world(self, cell: dict, t: float, lat: float) -> tuple[float, float]:
+        ang = cell.get("base_angle", cell["angle"])
+        ca = math.cos(ang)
+        sa = math.sin(ang)
+        return (cell["cx"] + t * ca - lat * sa,
+                cell["cy"] + t * sa + lat * ca)
 
-    def _cell_to_internal(self, cell, t, lat):
-        """Convert cell-local coords to internal resolution."""
-        x, y = self._cell_to_world(cell, t, lat)
-        return self._sf(x), self._sf(y)
+    # ------------------------------------------------------------------
+    # Dynamic cell polygon & curve evaluation (world coords -> px)
+    # ------------------------------------------------------------------
 
-    def _render_all(self):
-        """Pre-render all full-world channel images."""
-        self._bf_full = self._render_bf_full()
-        self._nuc_full = self._render_nuc_full()
-        self._actin_full = self._render_actin_full()
-
-    def _render_bf_full(self) -> np.ndarray:
-        """Render brightfield with phase-contrast-like optics.
-
-        Features:
-        - Phase halo: bright rim around cell boundary (phase contrast artifact)
-        - Shade-off: interior lightens toward center (thick phase objects)
-        - Cytoplasmic organelle texture: granularity visible at 40x
-        - Nucleus: dense with visible nucleolus
-        """
-        bg_val = 140  # phase contrast background (medium gray)
-        img = np.full((self._ih, self._iw, 3), bg_val, dtype=np.uint8)
-
-        # Substrate texture (generate at world res, upscale)
-        noise = self._noise_rng.normal(0, 2.5, (self.height, self.width)).astype(np.float32)
-        if self.internal_scale > 1:
-            noise = cv2.resize(noise, (self._iw, self._ih),
-                               interpolation=cv2.INTER_LINEAR)
-        for ch in range(3):
-            img[:, :, ch] = np.clip(img[:, :, ch].astype(float) + noise, 0, 255)
-
-        s = self.internal_scale
-        blur_k = max(3, s * 3) | 1
-
-        # Drug-induced morphology: cell_swelling adjusts dimensions
+    def _drug_morph_params(self) -> tuple[float, float, float, bool]:
+        """Return (length_mult, width_mult, round_frac, lam_lost)."""
         de = self._drug_effect
         profile = (self._drug_profiles.get(self._drug_name, {})
                    if self._drug_name else {})
         swell = profile.get("cell_swelling", 0.0) * de
-        # Positive swell → rounding up: width increases, length decreases
-        # Negative swell → retraction: both decrease
-        if swell >= 0:
-            width_mult = 1.0 + swell * 1.5
-            length_mult = 1.0 - swell * 0.5
+        if swell >= 0.0:
+            width_mult = 1.0 + swell * 1.15
+            length_mult = 1.0 - swell * 0.45
+            round_frac = min(0.85, swell * 2.2)
         else:
-            width_mult = 1.0 + swell   # shrinks (swell is negative)
-            length_mult = 1.0 + swell * 0.7
+            width_mult = max(0.55, 1.0 + swell * 0.8)
+            length_mult = max(0.60, 1.0 + swell * 0.65)
+            round_frac = 0.0
+        lam_lost = (de > 0.45 and profile.get("lamellipodium_loss", False)) or (
+            self._cold_actin_loss > 0.4
+        )
+        return length_mult, width_mult, round_frac, lam_lost
 
-        for cell in self._cells:
-            center = (self._s(cell["cx"]), self._s(cell["cy"]))
-            half_len = self._s(cell["length"] / 2 * length_mult)
-            half_wid = self._s(cell["width"] / 2 * width_mult)
-            angle_deg = math.degrees(cell["angle"])
+    def _eval_scaffold_world(
+        self,
+        cx: float,
+        cy: float,
+        frame_angle: float,
+        lobes: list[dict],
+        arc_meta: list[dict],
+        cell_length: float,
+        nuc_c_world: np.ndarray,
+        n_rx: float,
+        n_ry: float,
+        nuc_angle_world: float,
+        length_mult: float,
+        width_mult: float,
+        round_frac: float,
+        lam_lost: bool,
+        ext_scale: float = 1.0,
+        lobe_reach_mults: list[float] | None = None,
+        ruffle_time: float = 0.0,
+    ) -> dict:
+        """Evaluate one lobe scaffold (original or remodeling) in fixed world coords."""
+        ca = math.cos(frame_angle)
+        sa = math.sin(frame_angle)
 
-            # --- Phase halo: bright rim around cell boundary ---
-            halo_axes = (half_len + self._s(3), half_wid + self._s(3))
-            halo_mask = np.zeros((self._ih, self._iw), dtype=np.uint8)
-            cv2.ellipse(halo_mask, center, halo_axes, angle_deg, 0, 360, 255, -1)
-            inner_mask = np.zeros((self._ih, self._iw), dtype=np.uint8)
-            cv2.ellipse(inner_mask, center, (half_len, half_wid),
-                        angle_deg, 0, 360, 255, -1)
-            halo_ring = cv2.subtract(halo_mask, inner_mask)
-            halo_ring = cv2.GaussianBlur(halo_ring, (blur_k, blur_k), 1.2 * s)
-            halo_add = (halo_ring.astype(np.float32) / 255.0) * 55  # bright halo
-            for ch in range(3):
-                img[:, :, ch] = np.clip(
-                    img[:, :, ch].astype(np.float32) + halo_add, 0, 255
-                ).astype(np.uint8)
+        def to_world(lx: np.ndarray | float, ly: np.ndarray | float):
+            return cx + lx * ca - ly * sa, cy + lx * sa + ly * ca
 
-            # --- Cell body: dark with shade-off (interior brightening) ---
-            # Real fibroblasts are very thin at the periphery (<1µm) and
-            # thick over the nucleus (~5-10µm). Phase contrast darkening
-            # is proportional to optical path length → thin edges are
-            # nearly transparent, thick center is darker.
-            cell_mask = np.zeros((self._ih, self._iw), dtype=np.uint8)
-            cv2.ellipse(cell_mask, center, (half_len, half_wid),
-                        angle_deg, 0, 360, 255, -1)
+        # Nucleus center expressed in this scaffold's local frame
+        dnx = float(nuc_c_world[0] - cx)
+        dny = float(nuc_c_world[1] - cy)
+        nuc_c_local = np.array([dnx * ca + dny * sa, -dnx * sa + dny * ca], dtype=np.float64)
+        nuc_angle_local = nuc_angle_world - frame_angle
 
-            # Distance-from-edge mask: 0 at boundary, 1 deep inside
-            erode_k = max(3, self._s(8)) | 1
-            interior = cv2.erode(cell_mask, np.ones((erode_k, erode_k), np.uint8))
-            interior = cv2.GaussianBlur(interior, (blur_k, blur_k), 2.0 * s)
-            depth_frac = interior.astype(np.float32) / 255.0
+        n_lobes = len(lobes)
+        mean_reach = float(np.mean([lb["reach"] for lb in lobes]))
+        soma_r = max(n_rx, n_ry) * 1.40 + 4.5
+        eff_reaches = []
+        for idx_lb, lb in enumerate(lobes):
+            r = lb["reach"]
+            if lobe_reach_mults is not None and idx_lb < len(lobe_reach_mults):
+                r = r * float(lobe_reach_mults[idx_lb])
+            if lb["is_lam"] and lam_lost:
+                r = max(r * 0.72, cell_length * 0.34)
+            ct = math.cos(lb["theta"])
+            st = math.sin(lb["theta"])
+            r_scaled = r * math.hypot(ct * length_mult, st * width_mult)
+            if round_frac > 0.0:
+                r_scaled = r_scaled * (1.0 - round_frac) + (mean_reach * 0.68) * round_frac
+            if ext_scale < 0.999:
+                r_scaled = soma_r + max(0.0, r_scaled - soma_r) * ext_scale
+            # Subtle live peripheral lamellipodial breathing under active stretch
+            if ruffle_time > 0.0 and round_frac < 0.4:
+                breath_amp = 0.024 if lb["is_lam"] else 0.008
+                r_scaled *= 1.0 + breath_amp * math.sin(ruffle_time * 0.11 + lb["ruffle_phase"])
+            eff_reaches.append(r_scaled)
 
-            # Phase contrast: cell interior is darker than background.
-            # Shade-off makes the very center slightly lighter, but edges
-            # of the cell body are darker (steepest phase gradient).
-            body_edge = 65    # cell body edge: dark phase contrast
-            body_center = 95  # shade-off: center trends back toward bg
-            body_val = body_edge + depth_frac * (body_center - body_edge)
+        lobe_pts_local: list[np.ndarray] = []
+        lobe_end_angles: list[tuple[float, float]] = []
+        lobe_is_lam: list[bool] = []
+        lobe_lam_rims_w: list[np.ndarray] = []
+        lobe_lam_polys_w: list[np.ndarray] = []
 
-            # Thickness-dependent opacity: periphery is nearly transparent
-            # (thin cytoplasm), nucleus region is opaque (thick)
-            thickness = depth_frac ** 0.6  # nonlinear: fast rise from edge
-            cell_alpha = cell_mask.astype(np.float32) / 255.0
-            cell_alpha = cv2.GaussianBlur(cell_alpha, (blur_k, blur_k), 1.0 * s)
-            # Modulate opacity by thickness: thin edges barely visible
-            cell_alpha *= (0.15 + 0.85 * thickness)
+        for i, lb in enumerate(lobes):
+            r_eff = eff_reaches[i]
+            is_lam_active = lb["is_lam"] and not lam_lost and round_frac < 0.4 and ext_scale > 0.35
+            lobe_is_lam.append(is_lam_active)
+            u_arr = _U_TIP_LAM if is_lam_active else _U_TIP_NARROW
+            ths = lb["theta"] + u_arr * lb["half_span"]
+            r_phase = lb["ruffle_phase"] + (ruffle_time * 0.14 if ruffle_time > 0.0 else 0.0)
+            if is_lam_active:
+                env = 0.85 + 0.15 * np.cos(u_arr * (math.pi * 0.5))
+                ruf = (
+                    lb["ruffle_amp"] * np.sin(u_arr * lb["ruffle_freq"] * math.pi + r_phase)
+                    + 0.45 * lb["ruffle_amp"] * np.cos(u_arr * (lb["ruffle_freq"] + 1.4) * math.pi - 0.6 * ruffle_time * 0.14)
+                )
+                rs = r_eff * (env + ruf)
+            else:
+                env = 0.88 + 0.12 * np.cos(u_arr * (math.pi * 0.5))
+                ruf = lb["ruffle_amp"] * np.sin(u_arr * 1.5 * math.pi + r_phase * 0.5)
+                rs = r_eff * (env + ruf)
+            pts_l = np.stack([rs * np.cos(ths), rs * np.sin(ths)], axis=1)
+            lobe_pts_local.append(pts_l)
+            lobe_end_angles.append((float(ths[0]), float(ths[-1])))
+            if is_lam_active:
+                wx, wy = to_world(pts_l[:, 0], pts_l[:, 1])
+                rim_w = np.stack([wx, wy], axis=1)
+                lobe_lam_rims_w.append(rim_w)
+                inner_l = pts_l * 0.72 + nuc_c_local * 0.28
+                iwx, iwy = to_world(inner_l[::-1, 0], inner_l[::-1, 1])
+                crescent_w = np.vstack([rim_w, np.stack([iwx, iwy], axis=1)])
+                lobe_lam_polys_w.append(crescent_w)
 
-            for ch in range(3):
-                img[:, :, ch] = (
-                    cell_alpha * body_val +
-                    (1 - cell_alpha) * img[:, :, ch].astype(np.float32)
-                ).clip(0, 255).astype(np.uint8)
+        poly_local_chunks: list[np.ndarray] = []
+        lam_weights_chunks: list[np.ndarray] = []
+        concave_arcs_w: list[tuple[np.ndarray, dict]] = []
 
-            # --- Cytoplasmic organelle texture (visible at 40x) ---
-            # Small dark spots for mitochondria/vesicles
-            n_organelles = self._noise_rng.integers(30, 60)
-            ca = math.cos(cell["angle"])
-            sa = math.sin(cell["angle"])
-            for _ in range(n_organelles):
-                # Random position inside cell ellipse
-                t = self._noise_rng.uniform(-0.4, 0.4) * cell["length"]
-                lat = self._noise_rng.uniform(-0.35, 0.35) * cell["width"]
-                ox = self._sf(cell["cx"] + t * ca - lat * sa)
-                oy = self._sf(cell["cy"] + t * sa + lat * ca)
-                ix, iy = int(ox), int(oy)
-                if 0 <= ix < self._iw and 0 <= iy < self._ih:
-                    r = max(1, self._s(self._noise_rng.uniform(0.5, 1.5)))
-                    dark = int(self._noise_rng.uniform(40, 65))
-                    cv2.circle(img, (ix, iy), r, (dark, dark, dark), -1,
-                               lineType=cv2.LINE_AA)
+        for i in range(n_lobes):
+            pts_i = lobe_pts_local[i]
+            poly_local_chunks.append(pts_i)
+            if lobe_is_lam[i]:
+                lam_gain = min(1.0, max(0.0, (ext_scale - 0.35) / 0.45)) if ext_scale < 0.999 else 1.0
+                w_lam = (np.cos(_U_TIP_LAM * (math.pi * 0.45)) ** 1.15) * lam_gain
+                lam_weights_chunks.append(w_lam)
+            else:
+                lam_weights_chunks.append(np.zeros(len(pts_i), dtype=np.float64))
 
-            # --- Nucleus: dense phase object, darker with nucleolus ---
-            nuc_center, nuc_axes = self._get_nucleus_ellipse(cell)
-            # Nucleus body (dense, dark in phase contrast)
-            cv2.ellipse(img, nuc_center, nuc_axes, angle_deg, 0, 360,
-                        (55, 55, 55), -1)
-            # Slight shade-off inside nucleus
-            inner_nuc = (max(1, nuc_axes[0] - self._s(2)),
-                         max(1, nuc_axes[1] - self._s(1.5)))
-            cv2.ellipse(img, nuc_center, inner_nuc, angle_deg, 0, 360,
-                        (65, 65, 65), -1)
-            # Nucleolus: 1-2 dark round spots
-            n_nucleoli = self._noise_rng.integers(1, 3)
-            for _ in range(n_nucleoli):
-                nx = self._noise_rng.uniform(-nuc_axes[0] * 0.4, nuc_axes[0] * 0.4)
-                ny = self._noise_rng.uniform(-nuc_axes[1] * 0.4, nuc_axes[1] * 0.4)
-                px = int(nuc_center[0] + nx * ca - ny * sa)
-                py = int(nuc_center[1] + nx * sa + ny * ca)
-                if 0 <= px < self._iw and 0 <= py < self._ih:
-                    nr = max(2, self._s(1.5))
-                    cv2.circle(img, (px, py), nr, (35, 35, 35), -1,
-                               lineType=cv2.LINE_AA)
+            j = (i + 1) % n_lobes
+            a_pt = pts_i[-1]
+            b_pt = lobe_pts_local[j][0]
+            am = arc_meta[i]
+            k_eff = am["concavity"] * (1.0 - 0.80 * round_frac) * (0.25 + 0.75 * ext_scale)
 
-            # --- Stress fibers in BF (subtle dark lines, visible at 40x+) ---
-            # In phase contrast, actin bundles are dense → slight dark streaks
-            for fiber in cell["fibers"]:
-                self._draw_stress_fiber_bf(img, cell, fiber)
-            for arc in cell.get("arcs", []):
-                self._draw_transverse_arc_bf(img, cell, arc)
+            th_a = lobe_end_angles[i][1]
+            th_b = lobe_end_angles[j][0]
+            dth = (th_b - th_a) % (2.0 * math.pi)
+            th_mid = th_a + 0.5 * dth
+            u_out = np.array([math.cos(th_mid), math.sin(th_mid)], dtype=np.float64)
+            t_mid = np.array([-u_out[1], u_out[0]], dtype=np.float64)
 
-            # Lamellipodium: very thin, nearly transparent leading edge
-            if cell["has_lamellipodium"]:
-                self._draw_lamellipodium_bf(img, cell)
+            rel_th = th_mid - nuc_angle_local
+            r_nuc_dir = (n_rx * n_ry) / max(
+                1e-4, math.hypot(n_ry * math.cos(rel_th), n_rx * math.sin(rel_th))
+            )
+            min_clear = r_nuc_dir * 1.34 + 3.8
 
-        # Dead cells: bright refractile spheres (floating, out-of-focus)
+            mid_rel = 0.5 * (a_pt + b_pt) - nuc_c_local
+            d_chord = float(np.dot(mid_rel, u_out))
+            t_chord = float(np.dot(mid_rel, t_mid))
+
+            if d_chord > min_clear:
+                d_target = d_chord * (1.0 - k_eff) + min_clear * k_eff
+            else:
+                d_target = min_clear * (1.04 + 0.16 * (1.0 - k_eff))
+
+            q_target = nuc_c_local + d_target * u_out + (0.55 * t_chord) * t_mid
+            ctrl = 2.0 * q_target - 0.5 * (a_pt + b_pt)
+
+            arc_inner = _quad_bezier(a_pt, ctrl, b_pt, _U_ARC)
+
+            if round_frac < 0.35 and ext_scale > 0.25:
+                wave = (
+                    am["wave_amp"]
+                    * ext_scale
+                    * _U_ARC_ENV
+                    * np.sin(_U_ARC * am["wave_freq"] * math.pi + am["wave_phase"] + ruffle_time * 0.06)
+                )
+                arc_inner = arc_inner + wave[:, None] * u_out[None, :]
+                if am["has_pin"]:
+                    pin_bump = am["pin_len"] * ext_scale * np.exp(-((_U_ARC - am["pin_u"]) / 0.11) ** 2)
+                    arc_inner = arc_inner + pin_bump[:, None] * u_out[None, :]
+
+            poly_local_chunks.append(arc_inner)
+            lam_weights_chunks.append(np.zeros(len(arc_inner), dtype=np.float64))
+
+            arc_full_l = np.vstack([a_pt[None, :], arc_inner, b_pt[None, :]])
+            awx, awy = to_world(arc_full_l[:, 0], arc_full_l[:, 1])
+            concave_arcs_w.append((np.stack([awx, awy], axis=1), am))
+
+        poly_local = np.vstack(poly_local_chunks)
+        lam_weights = np.concatenate(lam_weights_chunks)
+        bwx, bwy = to_world(poly_local[:, 0], poly_local[:, 1])
+        body_w = np.stack([bwx, bwy], axis=1)
+
+        return {
+            "body_w": body_w,
+            "lam_weights": lam_weights,
+            "concave_arcs_w": concave_arcs_w,
+            "lam_rims_w": lobe_lam_rims_w,
+            "lam_polys_w": lobe_lam_polys_w,
+            "eff_reaches": eff_reaches,
+            "lobe_is_lam": lobe_is_lam,
+        }
+
+    def _eval_cell_geometry(
+        self,
+        cell: dict,
+        origin_x: float,
+        origin_y: float,
+        scale: float,
+        length_mult: float,
+        width_mult: float,
+        round_frac: float,
+        lam_lost: bool,
+    ) -> dict:
+        """Compute organic concave-arc cell polygon, arcs, and nucleus in viewport px.
+
+        Uses the cell's immutable substrate base_angle (and fixed remodel_angle when
+        extending new protrusions under stretch) so the cell body and nucleus NEVER
+        spin rigidly like a propeller.
+        """
+        base_ang = cell.get("base_angle", cell["angle"])
+        ca = math.cos(base_ang)
+        sa = math.sin(base_ang)
+        cx, cy = cell["cx"], cell["cy"]
+        cx_px = (cx - origin_x) * scale
+        cy_px = (cy - origin_y) * scale
+
+        def to_px(lx: np.ndarray | float, ly: np.ndarray | float):
+            wx = cx + lx * ca - ly * sa
+            wy = cy + lx * sa + ly * ca
+            return (wx - origin_x) * scale, (wy - origin_y) * scale
+
+        def world_to_px(pts_w: np.ndarray) -> np.ndarray:
+            return np.stack([(pts_w[:, 0] - origin_x) * scale,
+                             (pts_w[:, 1] - origin_y) * scale], axis=1)
+
+        # Nucleus center & mildly irregular oval polygon (stationary in substrate frame)
+        ncx_l = cell["nuc_offset"] * length_mult
+        ncy_l = cell["nuc_lat_offset"] * width_mult
+        n_rx = cell["nuc_length"] * 0.5
+        n_ry = cell["nuc_width"] * 0.5
+        a1, p1, a2, p2 = cell["nuc_wobble"]
+        wob = 1.0 + a1 * np.cos(2.0 * _NUC_ANGLES + p1) + a2 * np.cos(3.0 * _NUC_ANGLES + p2)
+        na_c = math.cos(cell["nuc_angle_dev"])
+        na_s = math.sin(cell["nuc_angle_dev"])
+        nx_u = n_rx * wob * _NUC_COS
+        ny_u = n_ry * wob * _NUC_SIN
+        nuc_lx = ncx_l + nx_u * na_c - ny_u * na_s
+        nuc_ly = ncy_l + nx_u * na_s + ny_u * na_c
+        nuc_px_x, nuc_px_y = to_px(nuc_lx, nuc_ly)
+        nuc_poly = np.stack([nuc_px_x, nuc_px_y], axis=1)
+        nuc_center_px = np.array(to_px(ncx_l, ncy_l), dtype=np.float64)
+        nuc_c_world = np.array([
+            cx + ncx_l * ca - ncy_l * sa,
+            cy + ncx_l * sa + ncy_l * ca,
+        ], dtype=np.float64)
+        nuc_angle_world = base_ang + cell["nuc_angle_dev"]
+
+        rem = cell.get("remodel")
+        reinf = cell.get("reinforce")
+        ruffle_time = float(cell.get("stretch_time", 0.0))
+
+        def _outer_arc_segments(arc_w: np.ndarray, r_env_grid: np.ndarray) -> list[np.ndarray]:
+            adx = arc_w[:, 0] - cx
+            ady = arc_w[:, 1] - cy
+            a_ang = np.arctan2(ady, adx)
+            a_rad = np.hypot(adx, ady)
+            r_env = np.interp(
+                a_ang,
+                np.concatenate(([_POLAR_ANGLES[-1] - 2.0 * math.pi], _POLAR_ANGLES, [_POLAR_ANGLES[0] + 2.0 * math.pi])),
+                np.concatenate(([r_env_grid[-1]], r_env_grid, [r_env_grid[0]])),
+            )
+            on_edge = a_rad >= (r_env - 2.2)
+            segs = []
+            start = None
+            for k_i, flag in enumerate(on_edge):
+                if flag and start is None:
+                    start = k_i
+                elif not flag and start is not None:
+                    if k_i - start >= 2:
+                        segs.append(arc_w[start:k_i])
+                    start = None
+            if start is not None and len(arc_w) - start >= 2:
+                segs.append(arc_w[start:])
+            return segs
+
+        if rem is None or (rem["new_ext"] <= 1e-4 and rem["old_ext"] >= 0.999):
+            lobe_mults = reinf["lobe_mults"] if reinf is not None else None
+            sc = self._eval_scaffold_world(
+                cx, cy, base_ang, cell["lobes"], cell["arc_meta"], cell["length"],
+                nuc_c_world, n_rx, n_ry, nuc_angle_world,
+                length_mult, width_mult, round_frac, lam_lost, ext_scale=1.0,
+                lobe_reach_mults=lobe_mults, ruffle_time=ruffle_time,
+            )
+            has_buds = (
+                reinf is not None
+                and bool(reinf.get("polar_buds"))
+                and float(reinf.get("bud_ext", 0.0)) > 1e-4
+                and round_frac < 0.45
+            )
+            if not has_buds:
+                body_poly = world_to_px(sc["body_w"])
+                lam_weights = sc["lam_weights"]
+                concave_arcs_px = [(world_to_px(aw), am, 1.0) for aw, am in sc["concave_arcs_w"]]
+                lobe_lam_rims_px = [world_to_px(rw) for rw in sc["lam_rims_w"]]
+                lobe_lam_polys_px = [world_to_px(pw) for pw in sc["lam_polys_w"]]
+            else:
+                bud_ext = float(reinf["bud_ext"])
+                r_blend, lw_blend = _sample_contour_polar(sc["body_w"], sc["lam_weights"], cx, cy)
+                lobe_lam_rims_px = [world_to_px(rw) for rw in sc["lam_rims_w"]]
+                lobe_lam_polys_px = [world_to_px(pw) for pw in sc["lam_polys_w"]]
+                for bud in reinf["polar_buds"]:
+                    da = np.arctan2(
+                        np.sin(_POLAR_ANGLES - bud["world_angle"]),
+                        np.cos(_POLAR_ANGLES - bud["world_angle"]),
+                    )
+                    env = np.exp(-0.5 * (da / bud["half_width"]) ** 2)
+                    ruf = 1.0 + 0.025 * np.sin(da * 7.0 + bud["ruffle_phase"] + ruffle_time * 0.14)
+                    delta_r = np.maximum(0.0, bud["target_reach"] - r_blend) * bud_ext * env * ruf
+                    r_blend = r_blend + delta_r
+                    if not lam_lost:
+                        lw_bud = (env ** 1.4) * min(1.0, bud_ext * 1.35)
+                        lw_blend = np.maximum(lw_blend, lw_bud)
+                        if bud_ext > 0.25:
+                            u_bud = np.linspace(-1.0, 1.0, 17)
+                            th_bud = bud["world_angle"] + u_bud * (bud["half_width"] * 1.15)
+                            r_bud_rim = np.interp(
+                                np.arctan2(np.sin(th_bud), np.cos(th_bud)),
+                                np.concatenate(([_POLAR_ANGLES[-1] - 2.0 * math.pi], _POLAR_ANGLES, [_POLAR_ANGLES[0] + 2.0 * math.pi])),
+                                np.concatenate(([r_blend[-1]], r_blend, [r_blend[0]])),
+                            )
+                            rim_w = np.stack([cx + r_bud_rim * np.cos(th_bud), cy + r_bud_rim * np.sin(th_bud)], axis=1)
+                            inner_w = rim_w * 0.72 + nuc_c_world * 0.28
+                            crescent_w = np.vstack([rim_w, inner_w[::-1]])
+                            lobe_lam_rims_px.append(world_to_px(rim_w))
+                            lobe_lam_polys_px.append(world_to_px(crescent_w))
+
+                bx_w = cx + r_blend * _POLAR_COS
+                by_w = cy + r_blend * _POLAR_SIN
+                body_poly = np.stack([(bx_w - origin_x) * scale, (by_w - origin_y) * scale], axis=1)
+                lam_weights = lw_blend
+                concave_arcs_px = []
+                for aw, am in sc["concave_arcs_w"]:
+                    for seg in _outer_arc_segments(aw, r_blend):
+                        concave_arcs_px.append((world_to_px(seg), am, 1.0))
+
+            eff_reaches = sc["eff_reaches"]
+            lobe_is_lam = sc["lobe_is_lam"]
+        else:
+            old_ext = float(rem["old_ext"])
+            new_ext = float(rem["new_ext"])
+            sc_old = self._eval_scaffold_world(
+                cx, cy, base_ang, cell["lobes"], cell["arc_meta"], cell["length"],
+                nuc_c_world, n_rx, n_ry, nuc_angle_world,
+                length_mult, width_mult, round_frac, lam_lost, ext_scale=old_ext,
+                ruffle_time=ruffle_time,
+            )
+            sc_new = self._eval_scaffold_world(
+                cx, cy, rem["remodel_angle"], rem["lobes"], rem["arc_meta"], rem["length"],
+                nuc_c_world, n_rx, n_ry, nuc_angle_world,
+                length_mult, width_mult, round_frac, lam_lost, ext_scale=new_ext,
+                ruffle_time=ruffle_time,
+            )
+
+            # Smooth non-rotating world-polar union of retracting old lobes & extending new lobes
+            r_old, lw_old = _sample_contour_polar(sc_old["body_w"], sc_old["lam_weights"], cx, cy)
+            r_new, lw_new = _sample_contour_polar(sc_new["body_w"], sc_new["lam_weights"], cx, cy)
+            eps = 2.8
+            r_blend = 0.5 * (r_old + r_new + np.sqrt((r_old - r_new) ** 2 + eps * eps)) - 0.5 * eps
+            r_blend = np.maximum(r_blend, np.maximum(r_old, r_new))
+            bx_w = cx + r_blend * _POLAR_COS
+            by_w = cy + r_blend * _POLAR_SIN
+            body_poly = np.stack([(bx_w - origin_x) * scale, (by_w - origin_y) * scale], axis=1)
+            lam_weights = np.maximum(lw_old, lw_new)
+
+            concave_arcs_px = []
+            if old_ext > 0.12:
+                a_old = float(old_ext ** 1.35)
+                for aw, am in sc_old["concave_arcs_w"]:
+                    for seg in _outer_arc_segments(aw, r_blend):
+                        concave_arcs_px.append((world_to_px(seg), am, a_old))
+            if new_ext > 0.12:
+                a_new = float(new_ext ** 1.20)
+                for aw, am in sc_new["concave_arcs_w"]:
+                    for seg in _outer_arc_segments(aw, r_blend):
+                        concave_arcs_px.append((world_to_px(seg), am, a_new))
+
+            lobe_lam_rims_px = []
+            lobe_lam_polys_px = []
+            if old_ext > 0.40:
+                lobe_lam_rims_px.extend(world_to_px(rw) for rw in sc_old["lam_rims_w"])
+                lobe_lam_polys_px.extend(world_to_px(pw) for pw in sc_old["lam_polys_w"])
+            if new_ext > 0.40:
+                lobe_lam_rims_px.extend(world_to_px(rw) for rw in sc_new["lam_rims_w"])
+                lobe_lam_polys_px.extend(world_to_px(pw) for pw in sc_new["lam_polys_w"])
+
+            eff_reaches = sc_old["eff_reaches"]
+            lobe_is_lam = sc_old["lobe_is_lam"]
+
+        return {
+            "body_poly": body_poly,
+            "lam_weights": lam_weights,
+            "nuc_poly": nuc_poly,
+            "nuc_center_px": nuc_center_px,
+            "cell_center_px": np.array([cx_px, cy_px], dtype=np.float64),
+            "concave_arcs_px": concave_arcs_px,
+            "lam_rims_px": lobe_lam_rims_px,
+            "lam_polys_px": lobe_lam_polys_px,
+            "eff_reaches": eff_reaches,
+            "lobe_is_lam": lobe_is_lam,
+            "to_px": to_px,
+            "origin_x": origin_x,
+            "origin_y": origin_y,
+            "scale": scale,
+            "ca": ca,
+            "sa": sa,
+            "ncx_l": ncx_l,
+            "ncy_l": ncy_l,
+        }
+
+    # ------------------------------------------------------------------
+    # Direct-to-viewport rendering (all 3 channels)
+    # ------------------------------------------------------------------
+
+    def _viewport_params(self) -> tuple[float, float, float, int, int]:
+        """Compute (origin_x, origin_y, scale, out_h, out_w) matching SimBase._crop_fov."""
+        out_w, out_h = self.viewport_width, self.viewport_height
+        obj = self.current_objectiv
+        fov_world = float(self._FOV_MAP.get(obj, min(512, self.width)))
+        cx_world = float(int(self.camera_offset[0] + self._drift_accumulator[0]) + out_w // 2)
+        cy_world = float(int(self.camera_offset[1] + self._drift_accumulator[1]) + out_h // 2)
+        half = fov_world * 0.5
+        max_x0 = max(0.0, float(self.width) - fov_world)
+        max_y0 = max(0.0, float(self.height) - fov_world)
+        x0 = max(0.0, min(cx_world - half, max_x0))
+        y0 = max(0.0, min(cy_world - half, max_y0))
+        scale = out_w / fov_world
+        return x0, y0, scale, out_h, out_w
+
+    def _visible_cells(self, x0: float, y0: float, fov_world: float) -> list[dict]:
+        vis = []
+        pad = 110.0
+        x1 = x0 + fov_world + pad
+        y1 = y0 + fov_world + pad
+        for c in self._cells:
+            if (x0 - pad) <= c["cx"] <= x1 and (y0 - pad) <= c["cy"] <= y1:
+                vis.append(c)
+        return vis
+
+    def _paste_texture(
+        self,
+        shape: tuple[int, int],
+        cells: list[dict],
+        geoms: list[dict],
+        kind: str,
+        scale: float,
+        anchor_key: str = "cell_center_px",
+    ) -> np.ndarray:
+        """Paste periodic Fourier noise tile over each visible cell's bounding box."""
+        h, w = shape
+        tex = np.zeros((h, w), dtype=np.float32)
+        tile = _get_tile(kind, scale)
+        n = tile.shape[0]
+        for c, g in zip(cells, geoms):
+            pts = g["nuc_poly"] if anchor_key == "nuc_center_px" else g["body_poly"]
+            x0 = max(0, int(pts[:, 0].min()) - 2)
+            y0 = max(0, int(pts[:, 1].min()) - 2)
+            x1 = min(w, int(pts[:, 0].max()) + 3)
+            y1 = min(h, int(pts[:, 1].max()) + 3)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            a = g[anchor_key]
+            ox = int(c["tex_off"][0] * n)
+            oy = int(c["tex_off"][1] * n)
+            ix = (np.arange(x0, x1) - int(round(a[0])) + ox) % n
+            iy = (np.arange(y0, y1) - int(round(a[1])) + oy) % n
+            tex[y0:y1, x0:x1] = tile[iy[:, None], ix[None, :]]
+        return tex
+
+    def _build_thickness_and_masks(
+        self,
+        shape: tuple[int, int],
+        geoms: list[dict],
+        scale: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute 3D perinuclear thickness dome T, soft body mask, and lamellipodium mask."""
+        h, w = shape
+        mask_u8 = np.zeros((h, w), dtype=np.uint8)
+        dome_u8 = np.zeros((h, w), dtype=np.uint8)
+        lam_u8 = np.zeros((h, w), dtype=np.uint8)
+
+        body_i = [np.rint(g["body_poly"]).astype(np.int32) for g in geoms]
+        cv2.fillPoly(mask_u8, body_i, 255, lineType=cv2.LINE_AA)
+
+        lam_polys = [
+            np.rint(lp).astype(np.int32)
+            for g in geoms
+            for lp in g["lam_polys_px"]
+        ]
+        if lam_polys:
+            cv2.fillPoly(lam_u8, lam_polys, 255, lineType=cv2.LINE_AA)
+
+        # Nested contour rings pulling lamellipodium vertices strongly inward so
+        # lamellipodia stay razor-thin while the perinuclear soma rises to T ~ 1.0
+        ring_specs = (
+            (1.00, 0.15, 0.28),
+            (0.75, 0.42, 0.60),
+            (0.54, 0.70, 0.80),
+            (0.35, 0.94, 0.90),
+        )
+        for s_ring, lv, lam_pull in ring_specs:
+            polys = []
+            for g in geoms:
+                anchor = g["nuc_center_px"]
+                pts = g["body_poly"]
+                lw = g["lam_weights"][:, None]
+                eff_s = s_ring * (1.0 - lam_pull * lw)
+                ring_pts = anchor + eff_s * (pts - anchor)
+                polys.append(np.rint(ring_pts).astype(np.int32))
+            cv2.fillPoly(dome_u8, polys, int(round(lv * 255)), lineType=cv2.LINE_AA)
+
+        nuc_i = [np.rint(g["nuc_poly"]).astype(np.int32) for g in geoms]
+        cv2.fillPoly(dome_u8, nuc_i, 255, lineType=cv2.LINE_AA)
+
+        mask_f = mask_u8.astype(np.float32) / 255.0
+        lam_f = _blur(lam_u8.astype(np.float32) / 255.0, 2.2 * scale) * mask_f
+        dome_f = _blur(dome_u8.astype(np.float32) / 255.0, 3.0 * scale)
+        T = np.maximum(dome_f, 0.08 * mask_f) * mask_f
+        return T, mask_f, lam_f
+
+    def _build_nuclei_fields(
+        self,
+        shape: tuple[int, int],
+        cells: list[dict],
+        geoms: list[dict],
+        scale: float,
+        weights: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute soft lens-domed nucleus field and nucleoli mask."""
+        h, w = shape
+        nuc_u8 = np.zeros((h, w), dtype=np.uint8)
+        nucl_u8 = np.zeros((h, w), dtype=np.uint8)
+
+        max_w = 1.0 if weights is None else float(max(weights.max(), 1e-6))
+
+        for idx, (c, g) in enumerate(zip(cells, geoms)):
+            w_norm = 1.0 if weights is None else float(weights[idx] / max_w)
+            npoly = g["nuc_poly"]
+            nc = g["nuc_center_px"]
+
+            outer_v = int(round(192.0 * w_norm))
+            inner_v = int(round(255.0 * w_norm))
+            cv2.fillPoly(nuc_u8, [np.rint(npoly).astype(np.int32)], outer_v, lineType=cv2.LINE_AA)
+            inner = np.rint(nc + 0.62 * (npoly - nc)).astype(np.int32)
+            cv2.fillPoly(nuc_u8, [inner], inner_v, lineType=cv2.LINE_AA)
+
+            na_c = math.cos(c["nuc_angle_dev"])
+            na_s = math.sin(c["nuc_angle_dev"])
+            n_rx = c["nuc_length"] * 0.5
+            n_ry = c["nuc_width"] * 0.5
+            to_px = g["to_px"]
+            for nx_f, ny_f, nr_um in c["nucleoli"]:
+                rpx = nr_um * scale
+                if rpx < 0.7:
+                    continue
+                ux = nx_f * n_rx
+                uy = ny_f * n_ry
+                lx = g["ncx_l"] + ux * na_c - uy * na_s
+                ly = g["ncy_l"] + ux * na_s + uy * na_c
+                px, py = to_px(lx, ly)
+                cv2.circle(
+                    nucl_u8,
+                    (int(round(px * 4.0)), int(round(py * 4.0))),
+                    max(1, int(round(rpx * 4.0))),
+                    255, -1, lineType=cv2.LINE_AA, shift=2,
+                )
+
+        nuc_f = _blur(nuc_u8.astype(np.float32) * (max_w / 255.0), 0.80 * scale)
+        nucl_f = _blur(nucl_u8.astype(np.float32) / 255.0, 0.35 * scale)
+        return nuc_f, nucl_f
+
+    def _fiber_points_px(self, cell: dict, g: dict, fiber: dict,
+                         length_mult: float, width_mult: float,
+                         round_frac: float) -> np.ndarray:
+        """Evaluate substrate-pinned stress fiber polyline in viewport px.
+
+        Stress fibers are anchored to the glass via fixed focal adhesions stored in
+        world coordinates (p0_world, ctrl_world, p1_world) so they disassemble and
+        reassemble in place without ever gliding or rotating rigidly.
+        """
+        if "p0_world" in fiber:
+            p0_w = np.array(fiber["p0_world"], dtype=np.float64)
+            p1_w = np.array(fiber["p1_world"], dtype=np.float64)
+            ctrl_w = np.array(fiber["ctrl_world"], dtype=np.float64)
+            pts_w = _quad_bezier(p0_w, ctrl_w, p1_w, _U_FIBER)
+            ox = g["origin_x"]
+            oy = g["origin_y"]
+            sc = g["scale"]
+            return np.stack([(pts_w[:, 0] - ox) * sc, (pts_w[:, 1] - oy) * sc], axis=1)
+
+        to_px = g["to_px"]
+        p0 = np.array([fiber["p0"][0] * length_mult, fiber["p0"][1] * width_mult], dtype=np.float64)
+        p1 = np.array([fiber["p1"][0] * length_mult, fiber["p1"][1] * width_mult], dtype=np.float64)
+        ctrl = np.array([fiber["ctrl"][0] * length_mult, fiber["ctrl"][1] * width_mult], dtype=np.float64)
+        pts_l = _quad_bezier(p0, ctrl, p1, _U_FIBER)
+        px, py = to_px(pts_l[:, 0], pts_l[:, 1])
+        return np.stack([px, py], axis=1)
+
+    @staticmethod
+    def _draw_tapered_polyline(
+        canvas: np.ndarray,
+        pts: np.ndarray,
+        val: int,
+        lw: int,
+        fade_start: bool = True,
+        fade_end: bool = True,
+    ) -> None:
+        """Draw a polyline with softly tapered endpoints to avoid harsh stick tips."""
+        n = len(pts)
+        if n < 4:
+            pts_s = np.rint(pts * 4.0).astype(np.int32)
+            cv2.polylines(canvas, [pts_s], False, val, lw, lineType=cv2.LINE_AA, shift=2)
+            return
+        k = max(2, n // 5)
+        mid_s = np.rint(pts[k - 1 : n - k + 1] * 4.0).astype(np.int32)
+        cv2.polylines(canvas, [mid_s], False, val, lw, lineType=cv2.LINE_AA, shift=2)
+        v_s = int(val * 0.62) if fade_start else val
+        v_e = int(val * 0.58) if fade_end else val
+        lw_end = max(1, lw - 1) if lw > 1 else 1
+        cv2.polylines(canvas, [np.rint(pts[:k] * 4.0).astype(np.int32)],
+                      False, v_s, lw_end, lineType=cv2.LINE_AA, shift=2)
+        cv2.polylines(canvas, [np.rint(pts[n - k:] * 4.0).astype(np.int32)],
+                      False, v_e, lw_end, lineType=cv2.LINE_AA, shift=2)
+
+    # ── Mode 0: Phase-Contrast Brightfield ─────────────────────────────
+
+    def _render_phase_vp(
+        self,
+        cells: list[dict],
+        geoms: list[dict],
+        x0: float,
+        y0: float,
+        scale: float,
+        shape: tuple[int, int],
+        length_mult: float,
+        width_mult: float,
+        round_frac: float,
+        lam_lost: bool,
+    ) -> np.ndarray:
+        """Render realistic phase-contrast micrograph straight into viewport pixels."""
+        h, w = shape
+        yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
+        xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+        img = np.full((h, w), 149.0, dtype=np.float32)
+        img += self._bg_grad_x * xx + self._bg_grad_y * yy
+
+        # Faint background optical shading
+        bg_tile = _get_tile("med", scale)
+        bn = bg_tile.shape[0]
+        bix = (np.arange(w) + int(round(x0 * scale))) % bn
+        biy = (np.arange(h) + int(round(y0 * scale))) % bn
+        img += 0.9 * bg_tile[biy[:, None], bix[None, :]]
+
+        extra = np.zeros((h, w), dtype=np.float32)
+
+        # Static substrate debris (tiny crisp specks with micro phase halo)
+        dbr_u8 = np.zeros((h, w), dtype=np.uint8)
+        has_dbr = False
+        for d in self._debris:
+            px = (d["x"] - x0) * scale
+            py = (d["y"] - y0) * scale
+            rp = d["r"] * scale
+            if -rp < px < w + rp and -rp < py < h + rp and rp >= 0.45:
+                val = int(np.clip(d["dark"] * 6.5, 45, 255))
+                cv2.circle(
+                    dbr_u8,
+                    (int(round(px * 4.0)), int(round(py * 4.0))),
+                    max(1, int(round(rp * 4.0))),
+                    val, -1, lineType=cv2.LINE_AA, shift=2,
+                )
+                has_dbr = True
+        if has_dbr:
+            d_f = _blur(dbr_u8.astype(np.float32) / 255.0, 0.35 * scale)
+            img -= 25.0 * d_f
+            extra += 0.45 * d_f
+
+        if cells:
+            T, mask_f, lam_f = self._build_thickness_and_masks(shape, geoms, scale)
+            mask_soft = _blur(mask_f, 0.45 * scale)
+            nm, nucl = self._build_nuclei_fields(shape, cells, geoms, scale)
+            nm = np.minimum(nm, 1.0)
+
+            # Rich perinuclear organelle granularity (mitochondria, vesicles, refractile droplets)
+            if scale >= 0.5:
+                fine_tex = self._paste_texture(shape, cells, geoms, "fine", scale)
+                med_tex = self._paste_texture(shape, cells, geoms, "med", scale)
+                perinuc_env = np.clip((T ** 1.15) * (1.0 - 0.96 * nm) * (1.0 - 0.85 * lam_f), 0.0, 1.0)
+                dark_gran = np.clip(fine_tex - 0.62, 0.0, 2.7) * perinuc_env
+                bright_ves = np.clip(-fine_tex - 1.38, 0.0, 2.1) * perinuc_env
+                cyto_mottle = med_tex * T * (1.0 - 0.85 * nm)
+            else:
+                dark_gran = 0.0
+                bright_ves = 0.0
+                cyto_mottle = 0.0
+
+            # Faint phase-contrast stress-fiber streaks & taut concave margin density
+            fiber_bf = np.zeros((h, w), dtype=np.uint8)
+            cortex_extra = np.zeros((h, w), dtype=np.uint8)
+            for c, g in zip(cells, geoms):
+                for f in c["fibers"]:
+                    mat = float(f.get("maturity", 1.0))
+                    if mat < 0.04 or f["type"] not in ("ventral", "perinuclear_cap") or f["brightness"] < 115:
+                        continue
+                    hyp = float(f.get("hypertrophy", 1.0))
+                    pts = self._fiber_points_px(c, g, f, length_mult, width_mult, round_frac)
+                    pts_s = np.rint(pts * 4.0).astype(np.int32)
+                    lw = max(1, int(round(f["width"] * 0.55 * (0.5 + 0.5 * hyp) * scale)))
+                    cov = min(1.0, (f["width"] * 0.55 * (0.5 + 0.5 * hyp) * scale) / lw)
+                    val = int(round(min(255.0, 135.0 * cov * mat * hyp)))
+                    if val >= 4:
+                        cv2.polylines(fiber_bf, [pts_s], False, val, lw,
+                                      lineType=cv2.LINE_AA, shift=2)
+                for arc_px, _am, arc_alpha in g["concave_arcs_px"]:
+                    pts_s = np.rint(arc_px * 4.0).astype(np.int32)
+                    lw = max(1, int(round(1.5 * scale)))
+                    val_c = int(round(225.0 * arc_alpha))
+                    if val_c >= 8:
+                        cv2.polylines(cortex_extra, [pts_s], False, val_c, lw,
+                                      lineType=cv2.LINE_AA, shift=2)
+                for rim_px in g["lam_rims_px"]:
+                    pts_s = np.rint(rim_px * 4.0).astype(np.int32)
+                    cv2.polylines(fiber_bf, [pts_s], False, 75,
+                                  max(1, int(round(0.6 * scale))),
+                                  lineType=cv2.LINE_AA, shift=2)
+                if c["has_lamellipodium"] and not lam_lost and c.get("filopodia"):
+                    self._draw_filopodia_canvas(fiber_bf, c, g, scale, val=90, width_um=0.35)
+
+            fiber_f = _blur(fiber_bf.astype(np.float32) / 255.0, 0.35 * scale) * mask_soft
+            cortex_f = _blur(cortex_extra.astype(np.float32) / 255.0, 0.65 * scale)
+
+            # Crisp translucent oval nuclear envelope rim + bright nucleolar halo
+            nuc_rim = np.clip(_blur(nm, 0.90 * scale) - nm, 0.0, None)
+            nucl_halo = np.clip(_blur(nucl, 0.85 * scale) - nucl, 0.0, None)
+
+            img += (
+                -24.0 * T
+                - 6.0 * mask_soft
+                + 17.0 * nm
+                - 52.0 * nucl
+                + 18.0 * nucl_halo
+                - 54.0 * dark_gran
+                + 26.0 * bright_ves
+                - 4.0 * cyto_mottle
+                - 72.0 * nuc_rim
+                - 11.0 * fiber_f
+            )
+
+            # Optical path height driving refractive phase halo:
+            # Strong along thick soma & taut concave flanks, suppressed at razor-thin lamellipodia!
+            non_lam = 1.0 - 0.78 * lam_f
+            extra += (0.10 * mask_soft + 0.88 * T + 0.38 * cortex_f + 0.16 * nm) * non_lam
+
+        # Refractive phase halo: luminous white glow outside steep optical gradients
+        if cells or has_dbr:
+            halo_sig = 2.0 * scale
+            halo = _blur(extra, halo_sig) - extra
+            img += 265.0 * np.clip(halo, 0.0, None)
+            img -= 22.0 * np.clip(-halo, 0.0, None) * (extra > 0.22)
+
+        # Sparse small refractile rounded debris/dead cells
         for dc in self._dead_cells:
-            dcx = self._s(dc["cx"])
-            dcy = self._s(dc["cy"])
-            dcr = self._s(dc["radius"])
-            # Bright sphere with dark rim (refractile)
-            cv2.circle(img, (dcx, dcy), dcr + self._s(1),
-                       (100, 100, 100), -1, cv2.LINE_AA)
-            cv2.circle(img, (dcx, dcy), dcr,
-                       (220, 220, 220), -1, cv2.LINE_AA)
-            # Central highlight
-            cv2.circle(img, (dcx - dcr // 3, dcy - dcr // 3),
-                       max(1, dcr // 3), (240, 240, 240), -1, cv2.LINE_AA)
+            dcx = (dc["cx"] - x0) * scale
+            dcy = (dc["cy"] - y0) * scale
+            dcr = dc["radius"] * scale
+            if -dcr * 3 < dcx < w + dcr * 3 and -dcr * 3 < dcy < h + dcr * 3:
+                self._draw_refractile_sphere(img, dcx, dcy, dcr)
 
-        return img
+        return np.clip(img, 0.0, 255.0).astype(np.uint8)
 
-    def _render_nuc_full(self) -> np.ndarray:
-        """Render nucleus channel — DAPI-stained nuclei with textured detail.
+    @staticmethod
+    def _draw_refractile_sphere(img: np.ndarray, cx: float, cy: float, r: float):
+        """Draw a soft realistic refractile rounded particle/dead cell in phase contrast."""
+        h, w = img.shape
+        rad = int(math.ceil(r * 2.4)) + 2
+        x0 = max(0, int(cx) - rad)
+        y0 = max(0, int(cy) - rad)
+        x1 = min(w, int(cx) + rad + 1)
+        y1 = min(h, int(cy) + rad + 1)
+        if x1 <= x0 or y1 <= y0:
+            return
+        yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+        dist = np.hypot(xx - cx, yy - cy) / max(r, 1.0)
+        bright_halo = 34.0 * np.exp(-((dist - 1.10) / 0.52) ** 2)
+        dark_ring = -14.0 * np.exp(-((dist - 0.72) / 0.30) ** 2)
+        bright_core = 48.0 * np.exp(-(dist / 0.62) ** 2)
+        img[y0:y1, x0:x1] += bright_halo + dark_ring + bright_core
 
-        Features matching real DAPI fluorescence:
-        - Nuclear envelope brightening (DNA-rich periphery)
-        - Nucleoli as dark voids (rRNA, not DNA-dense)
-        - Heterochromatin foci (bright condensed spots)
-        - Coarse chromatin texture (lumpy pattern)
-        """
-        img = np.full((self._ih, self._iw, 3), 5, dtype=np.uint8)
+    # ── Mode 1: DAPI Nuclear Fluorescence ──────────────────────────────
 
-        s = self.internal_scale
+    def _render_dapi_vp(
+        self,
+        cells: list[dict],
+        geoms: list[dict],
+        scale: float,
+        shape: tuple[int, int],
+    ) -> np.ndarray:
+        """Render organically textured DAPI nuclei with chromatin mottling & dark nucleoli."""
+        h, w = shape
+        bg = 4.0
+        if not cells:
+            return np.full((h, w), int(bg), dtype=np.uint8)
 
-        for cell in self._cells:
-            nuc_center, nuc_axes = self._get_nucleus_ellipse(cell)
-            angle_deg = math.degrees(cell["angle"])
-            brightness = int(cell["nuc_brightness"])
-            ca = math.cos(cell["angle"])
-            sa = math.sin(cell["angle"])
+        exprs = np.array([c["expr_dapi"] for c in cells], dtype=np.float32)
+        nd, nucl = self._build_nuclei_fields(shape, cells, geoms, scale, weights=exprs)
+        nd_unit = np.clip(nd / np.maximum(exprs.max(), 1.0), 0.0, 1.0)
 
-            # --- Base nucleus fill (BRIGHT — chromatin DAPI signal) ---
-            # Real DAPI signal is bright across the chromatin area; the
-            # nuclear envelope is a thin lamina that doesn't dominate.
-            # Previous code rendered base=0.7×brightness with envelope
-            # +20 → a hollow-donut look. Now base = full brightness×0.95.
-            base_b = int(brightness * 0.95)
-            cv2.ellipse(img, nuc_center, nuc_axes, angle_deg, 0, 360,
-                        (base_b, base_b, base_b), -1)
+        if scale >= 0.45:
+            med_tex = self._paste_texture(shape, cells, geoms, "med", scale,
+                                          anchor_key="nuc_center_px")
+            fine_tex = self._paste_texture(shape, cells, geoms, "fine", scale,
+                                           anchor_key="nuc_center_px")
+            chromatin = (
+                1.0
+                + 0.22 * np.clip(med_tex, -2.0, 2.0)
+                + 0.11 * np.clip(fine_tex, -2.0, 2.0)
+            )
+        else:
+            chromatin = 1.0
 
-            # --- Nuclear lamina rim — thin, only modestly brighter ---
-            envelope_thick = max(1, self._s(0.8))
-            envelope_b = min(255, brightness + 8)
-            cv2.ellipse(img, nuc_center, nuc_axes, angle_deg, 0, 360,
-                        (envelope_b, envelope_b, envelope_b), envelope_thick,
-                        lineType=cv2.LINE_AA)
-
-            # --- Coarse chromatin texture (lumpy DAPI pattern) ---
-            # Real DAPI nuclei show a lumpy, granular texture — both
-            # slightly dim regions (euchromatin) and slightly brighter
-            # patches (densely-packed chromatin). Symmetric brightness
-            # excursions around the base, not just bright.
-            n_blobs = self._noise_rng.integers(10, 18)
-            for _ in range(n_blobs):
-                bx = self._noise_rng.uniform(-0.75, 0.75) * nuc_axes[0]
-                by = self._noise_rng.uniform(-0.75, 0.75) * nuc_axes[1]
-                if (bx / nuc_axes[0]) ** 2 + (by / nuc_axes[1]) ** 2 > 0.85:
+        # Bright pericentric heterochromatin chromocenters
+        cc_u8 = np.zeros((h, w), dtype=np.uint8)
+        for c, g in zip(cells, geoms):
+            na_c = math.cos(c["nuc_angle_dev"])
+            na_s = math.sin(c["nuc_angle_dev"])
+            n_rx = c["nuc_length"] * 0.5
+            n_ry = c["nuc_width"] * 0.5
+            to_px = g["to_px"]
+            for fx, fy, fr_um, famp in c["chromocenters"]:
+                rpx = fr_um * scale
+                if rpx < 0.5:
                     continue
-                px = int(nuc_center[0] + bx * ca - by * sa)
-                py = int(nuc_center[1] + bx * sa + by * ca)
-                if 0 <= px < self._iw and 0 <= py < self._ih:
-                    blob_r = max(2, self._s(self._noise_rng.uniform(1.0, 3.5)))
-                    # Symmetric +/- modulation around base, ~±15%
-                    mod = self._noise_rng.uniform(0.85, 1.15)
-                    blob_b = min(255, max(0, int(base_b * mod)))
-                    cv2.circle(img, (px, py), blob_r,
-                               (blob_b, blob_b, blob_b), -1,
-                               lineType=cv2.LINE_AA)
+                ux = fx * n_rx
+                uy = fy * n_ry
+                lx = g["ncx_l"] + ux * na_c - uy * na_s
+                ly = g["ncy_l"] + ux * na_s + uy * na_c
+                px, py = to_px(lx, ly)
+                cv2.circle(
+                    cc_u8,
+                    (int(round(px * 4.0)), int(round(py * 4.0))),
+                    max(1, int(round(rpx * 4.0))),
+                    int(round(famp * 255.0)), -1, lineType=cv2.LINE_AA, shift=2,
+                )
+        cc_f = _blur(cc_u8.astype(np.float32) / 255.0, 0.55 * scale)
 
-            # --- Chromocenters (3-7 bright pericentric heterochromatin
-            #     foci — DAPI signal ~6× higher than surrounding regions
-            #     in real fibroblasts, Snapp 2013 J Anat). ---
-            n_chromocenters = self._noise_rng.integers(3, 8)
-            for _ in range(n_chromocenters):
-                fx = self._noise_rng.uniform(-0.55, 0.55) * nuc_axes[0]
-                fy = self._noise_rng.uniform(-0.55, 0.55) * nuc_axes[1]
-                if (fx / nuc_axes[0]) ** 2 + (fy / nuc_axes[1]) ** 2 > 0.7:
-                    continue
-                px = int(nuc_center[0] + fx * ca - fy * sa)
-                py = int(nuc_center[1] + fx * sa + fy * ca)
-                if 0 <= px < self._iw and 0 <= py < self._ih:
-                    foci_r = max(2, self._s(self._noise_rng.uniform(0.8, 1.8)))
-                    foci_b = min(255, int(brightness * 1.15))
-                    cv2.circle(img, (px, py), foci_r,
-                               (foci_b, foci_b, foci_b), -1,
-                               lineType=cv2.LINE_AA)
+        rim = np.clip(_blur(nd_unit, 0.95 * scale) - nd_unit, 0.0, None)
 
-            # --- Nucleoli (dark voids — rRNA-rich, DAPI-dim) ---
-            n_nucleoli = self._noise_rng.integers(1, 3)
-            for _ in range(n_nucleoli):
-                nx = self._noise_rng.uniform(-0.30, 0.30) * nuc_axes[0]
-                ny = self._noise_rng.uniform(-0.30, 0.30) * nuc_axes[1]
-                px = int(nuc_center[0] + nx * ca - ny * sa)
-                py = int(nuc_center[1] + nx * sa + ny * ca)
-                if 0 <= px < self._iw and 0 <= py < self._ih:
-                    nuc_r = max(2, self._s(self._noise_rng.uniform(1.5, 2.5)))
-                    # Dark void: ~40% of base (visible but not black)
-                    dark_b = int(base_b * 0.4)
-                    cv2.circle(img, (px, py), nuc_r,
-                               (dark_b, dark_b, dark_b), -1,
-                               lineType=cv2.LINE_AA)
+        sig = 162.0 * nd * chromatin * (1.0 - 0.74 * nucl)
+        sig += 82.0 * cc_f * (nd > 0.14) * (1.0 - 0.80 * nucl)
+        sig += 16.0 * rim * (nd > 0.05)
 
-        # Faint background noise (generate at world res, upscale)
-        noise = self._noise_rng.normal(0, 2, (self.height, self.width, 3)).astype(np.float32)
-        if s > 1:
-            noise = cv2.resize(noise, (self._iw, self._ih),
-                               interpolation=cv2.INTER_LINEAR)
-        img = np.clip(img.astype(float) + noise, 0, 255).astype(np.uint8)
+        # Subtle widefield nuclear glow
+        sig += 0.11 * _blur(sig, 4.0 * scale)
 
-        return img
+        return np.clip(bg + sig, 0.0, 255.0).astype(np.uint8)
 
-    def _render_actin_full(self) -> np.ndarray:
-        """Render actin channel — stress fibers, lamellipodia, focal adhesions.
+    # ── Mode 2: Phalloidin F-Actin Cytoskeleton ────────────────────────
 
-        Drug effect modulates brightness of stress fibers, focal adhesions,
-        and cytoplasmic actin. Lamellipodia retract with some drugs.
-        """
-        img = np.full((self._ih, self._iw, 3), 3, dtype=np.uint8)
+    def _render_actin_vp(
+        self,
+        cells: list[dict],
+        geoms: list[dict],
+        scale: float,
+        shape: tuple[int, int],
+        length_mult: float,
+        width_mult: float,
+        round_frac: float,
+        lam_lost: bool,
+    ) -> np.ndarray:
+        """Render realistic phalloidin F-actin web, cortical arcs, FAs, and lamellipodia."""
+        h, w = shape
+        bg = 4.0
+        if not cells:
+            return np.full((h, w), int(bg), dtype=np.uint8)
 
-        s = self.internal_scale
         de = self._drug_effect
-        profile = self._drug_profiles.get(self._drug_name, {}) if self._drug_name else {}
-        fiber_mult = 1.0 - de * profile.get("fiber_dimming", 0)
-        fa_mult = 1.0 - de * profile.get("fa_dimming", 0)
-        lam_lost = de > 0.5 and profile.get("lamellipodium_loss", False)
+        profile = (self._drug_profiles.get(self._drug_name, {})
+                   if self._drug_name else {})
+        fiber_mult = max(0.0, 1.0 - de * profile.get("fiber_dimming", 0.0))
+        fa_mult = max(0.0, 1.0 - de * profile.get("fa_dimming", 0.0))
 
-        # Cold-induced actin depolymerization stacks with drug effects
         cold = self._cold_actin_loss
-        if cold > 0:
+        if cold > 0.0:
             fiber_mult *= (1.0 - cold * 0.85)
-            fa_mult *= (1.0 - cold * 0.7)
-            if cold > 0.4:
-                lam_lost = True  # lamellipodia retract in cold
+            fa_mult *= (1.0 - cold * 0.70)
 
-        for cell in self._cells:
-            # Diffuse cytoplasmic actin pool — cortical meshwork + free
-            # G-actin gives cells a visible silhouette even before stress
-            # fibers are resolved (Pollard & Cooper 2009 Science). Real
-            # phalloidin shows the whole cell area as dim-bright, with
-            # bundles standing out brighter on top.
-            center = (self._s(cell["cx"]), self._s(cell["cy"]))
-            axes = (self._s(cell["length"] / 2), self._s(cell["width"] / 2))
-            angle_deg = math.degrees(cell["angle"])
+        cyto_mult = max(0.24, 1.0 - de * 0.45) * (1.0 - cold * 0.35)
 
-            # 1. Soft outer halo (very faint) — extends slightly beyond
-            #    cell body, gives a smooth silhouette at low mag.
-            halo_axes = (self._s(cell["length"] / 2 + 4),
-                         self._s(cell["width"] / 2 + 3))
-            halo_b = int(8 * max(0.2, 1 - de * 0.5))  # was 15 — too bright halo washed silhouette
-            halo_mask = np.zeros((self._ih, self._iw), dtype=np.uint8)
-            cv2.ellipse(halo_mask, center, halo_axes, angle_deg, 0, 360,
-                        255, -1)
-            blur_k = max(3, s * 4) | 1
-            halo_blur = cv2.GaussianBlur(halo_mask, (blur_k, blur_k), 1.5 * s)
-            halo_add = (halo_blur.astype(np.float32) / 255.0) * halo_b
-            for ch in range(3):
-                img[:, :, ch] = np.clip(
-                    img[:, :, ch].astype(np.float32) + halo_add, 0, 255
-                ).astype(np.uint8)
+        # 1. Thickness dome, body mask, lamellipodium mask, and nuclear shadow
+        T, mask_f, lam_f = self._build_thickness_and_masks(shape, geoms, scale)
+        mask_soft = _blur(mask_f, 0.55 * scale)
+        nm, _ = self._build_nuclei_fields(shape, cells, geoms, scale)
+        nm = np.minimum(nm, 1.0)
 
-            # 2. Diffuse cytoplasmic fill — visible cell body but dim.
-            # Real phalloidin: cytoplasmic F-actin pool reads ~10-15% of
-            # stress-fiber peak (Burnette 2011 JCB, Lehtimäki 2017 PNAS).
-            # Previous cyto_b=55 + cortex_b=85 created a near-uniform bright
-            # cell silhouette where fibers (peak ~200) only stood +160 above
-            # an 80-ish floor → fiber/cyto contrast = 1.58, far below the
-            # real 5-10× ratio. Drop fill to 25 and rim to 50; fibers now
-            # pop sharply on a dim cell body.
-            cyto_b = int(25 * max(0.2, 1 - de * 0.5))
-            cv2.ellipse(img, center, axes, angle_deg, 0, 360,
-                        (cyto_b, cyto_b, cyto_b), -1)
+        # Fast per-cell expression map
+        expr_u8 = np.zeros((h, w), dtype=np.uint8)
+        for c, g in zip(cells, geoms):
+            ev = int(np.clip(round(c["expr_actin"] * 180.0), 1, 255))
+            cv2.fillPoly(expr_u8, [np.rint(g["body_poly"]).astype(np.int32)],
+                         ev, lineType=cv2.LINE_AA)
+        expr_map = _blur(expr_u8.astype(np.float32) * (1.0 / 180.0), 0.8 * scale)
 
-            # 2b. Subtle cytoplasmic actin texture — granular meshwork at
-            # high mag, otherwise a flat fill reads as fake. Sparse small
-            # specks (cortical actin patches) at slightly higher brightness
-            # than the diffuse fill.
-            ca = math.cos(cell["angle"])
-            sa = math.sin(cell["angle"])
-            n_specks = self._noise_rng.integers(60, 110)
-            for _ in range(n_specks):
-                t = self._noise_rng.uniform(-0.45, 0.45) * cell["length"]
-                lat = self._noise_rng.uniform(-0.4, 0.4) * cell["width"]
-                sx = self._sf(cell["cx"] + t * ca - lat * sa)
-                sy = self._sf(cell["cy"] + t * sa + lat * ca)
-                ix2, iy2 = int(sx), int(sy)
-                if 0 <= ix2 < self._iw and 0 <= iy2 < self._ih:
-                    sr = max(1, self._s(self._noise_rng.uniform(0.3, 0.9)))
-                    sb = int(self._noise_rng.uniform(40, 70) *
-                             max(0.2, 1 - de * 0.6))
-                    cv2.circle(img, (ix2, iy2), sr, (sb, sb, sb), -1,
-                               lineType=cv2.LINE_AA)
-
-            # 3. Cortical actin rim — modest brighter ring just inside the
-            # membrane. Was 85 (way too bright — competed with fibers);
-            # 50 is bright enough to delineate the cell edge in 10x/20x
-            # views without erasing the dark inter-fiber gaps at high mag.
-            cortex_b = int(50 * max(0.2, 1 - de * 0.55))
-            rim_thick = max(1, self._s(0.8))
-            cv2.ellipse(img, center, axes, angle_deg, 0, 360,
-                        (cortex_b, cortex_b, cortex_b), rim_thick,
-                        lineType=cv2.LINE_AA)
-
-            # Stress fibers (dimmed by drug)
-            for fiber in cell["fibers"]:
-                self._draw_stress_fiber(img, cell, fiber,
-                                        brightness_mult=fiber_mult)
-
-            # Transverse arcs (dimmed by drug)
-            for arc in cell.get("arcs", []):
-                self._draw_transverse_arc(img, cell, arc,
-                                          brightness_mult=fiber_mult)
-
-            # Focal adhesions (dimmed by drug)
-            for fa in cell["focal_adhesions"]:
-                self._draw_focal_adhesion(img, cell, fa,
-                                          brightness_mult=fa_mult)
-
-            # Lamellipodium: retracted with some drugs
-            if cell["has_lamellipodium"] and not lam_lost:
-                self._draw_lamellipodium_actin(img, cell)
-
-            # CytoD / LatA actin aggregates: bright puncta appear as fibers
-            # disassemble. Free G-actin oligomerizes into visible clumps.
-            # Only for strong depolymerizers (>0.8 dimming), not ROCK inhibitors.
-            if de > 0.3 and profile.get("fiber_dimming", 0) > 0.8:
-                self._draw_actin_aggregates(img, cell, de)
-
-        # Add noise (generate at world res, upscale)
-        noise = self._noise_rng.normal(0, 2, (self.height, self.width, 3)).astype(np.float32)
-        if s > 1:
-            noise = cv2.resize(noise, (self._iw, self._ih),
-                               interpolation=cv2.INTER_LINEAR)
-        img = np.clip(img.astype(float) + noise, 0, 255).astype(np.uint8)
-
-        return img
-
-    def _draw_actin_aggregates(self, img, cell, drug_effect):
-        """Draw CytoD-induced actin aggregates as bright puncta.
-
-        When CytoD caps barbed ends, depolymerized G-actin accumulates
-        and oligomerizes into visible clumps throughout the cytoplasm.
-        Density and brightness increase with drug effect.
-        """
-        ca = math.cos(cell["angle"])
-        sa = math.sin(cell["angle"])
-        half_l = cell["length"] * 0.42
-        half_w = cell["width"] * 0.38
-
-        # Number of aggregates scales with cell area and drug effect
-        # At full effect: ~15-25 aggregates per cell
-        frac = (drug_effect - 0.3) / 0.7  # 0 at de=0.3, 1 at de=1.0
-        n_agg = int(cell["length"] * cell["width"] * 0.003 * frac)
-        n_agg = max(0, min(n_agg, 40))
-
-        for _ in range(n_agg):
-            # Random position in cell body (local coords)
-            t = self.rng.uniform(-half_l, half_l)
-            lat = self.rng.uniform(-half_w, half_w)
-            # Rotate to world coords
-            wx = cell["cx"] + t * ca - lat * sa
-            wy = cell["cy"] + t * sa + lat * ca
-            px = self._s(wx)
-            py = self._s(wy)
-
-            # Bright aggregate — brighter than dimmed fibers
-            base_b = 120 + int(100 * frac)  # 120-220
-            brightness = int(base_b * self.rng.uniform(0.7, 1.0))
-            radius = max(1, self._s(self.rng.uniform(0.8, 2.2)))
-
-            cv2.circle(img, (int(px), int(py)), radius,
-                       (brightness, brightness, brightness), -1,
-                       lineType=cv2.LINE_AA)
-
-    def _get_nucleus_ellipse(self, cell):
-        """Get nucleus center and axes in internal coordinates."""
-        ca = math.cos(cell["angle"])
-        sa = math.sin(cell["angle"])
-        nuc_off = cell["nuc_offset"]
-        nuc_cx = self._s(cell["cx"] + nuc_off * ca)
-        nuc_cy = self._s(cell["cy"] + nuc_off * sa)
-        nuc_axes = (self._s(cell["nuc_length"] / 2), self._s(cell["nuc_width"] / 2))
-        return (nuc_cx, nuc_cy), nuc_axes
-
-    def _draw_stress_fiber(self, img, cell, fiber, brightness_mult=1.0):
-        """Draw a single stress fiber with subtle α-actinin banding.
-
-        Real stress fibers under tension are not perfectly straight —
-        ventral fibers bow slightly between their two FA anchors due to
-        contractile tension and substrate compliance (Lehtimäki et al
-        2017 PNAS, Burridge & Wittchen 2013 JCB).
-        """
-        total_angle = cell["angle"] + fiber["angle_dev"]
-        ca = math.cos(total_angle)
-        sa = math.sin(total_angle)
-        cell_ca = math.cos(cell["angle"])
-        cell_sa = math.sin(cell["angle"])
-
-        # Start and end in world coords, then scale to internal.
-        # If this fiber has terminal mature FAs (ventral type), retract
-        # each endpoint by ~40% of the corresponding FA size so the fiber
-        # visibly TERMINATES before its FA — the FA then sits at the tip
-        # as a distinct, sharp, bright object instead of being merged with
-        # the fiber's anti-aliased endpoint cap. This is the single biggest
-        # contributor to FA-detector confusion: when a FA's outline is
-        # smeared into a continuous bright fiber-end, segmentation can't
-        # split the two structures.
-        t_start = fiber["start_frac"] * cell["length"]
-        t_end = fiber["end_frac"] * cell["length"]
-        lat = fiber["lat_offset"]
-
-        terminal_fa = fiber.get("terminal_fa_size", {})
-        if terminal_fa:
-            # retract along the fiber axis (in µm of cell length)
-            # +0.4 × fa_size on the start side (which is at negative t) means
-            # MOVING TOWARD the cell center → larger t_start
-            start_fa = terminal_fa.get("start", 0.0)
-            end_fa = terminal_fa.get("end", 0.0)
-            t_start = t_start + 0.4 * start_fa  # toward cell center
-            t_end = t_end - 0.4 * end_fa        # toward cell center
-
-        x1 = self._sf(cell["cx"] + t_start * ca - lat * cell_sa)
-        y1 = self._sf(cell["cy"] + t_start * sa + lat * cell_ca)
-        x2 = self._sf(cell["cx"] + t_end * ca - lat * cell_sa)
-        y2 = self._sf(cell["cy"] + t_end * sa + lat * cell_ca)
-
-        brightness = int(fiber["brightness"] * brightness_mult)
-        if brightness < 5:
-            return  # fiber effectively invisible
-        thickness = max(1, self._s(fiber["width"]))
-        base_b = int(brightness * 0.85)
-
-        # Bow / sag the fiber slightly — ventral fibers especially
-        # show a gentle deflection perpendicular to the long axis.
-        bow_amp = fiber.get("bow_amp", 0.0)
-        if abs(bow_amp) > 0.01:
-            n_pts = 14
-            perp_lat_dir_x = -cell_sa  # perpendicular to cell axis
-            perp_lat_dir_y = cell_ca
-            pts = []
-            for i in range(n_pts):
-                u = i / (n_pts - 1)  # 0..1 along fiber
-                # Parabolic bow, max at midpoint
-                bow = bow_amp * 4.0 * u * (1 - u)  # amp at u=0.5
-                bx = x1 + u * (x2 - x1) + self._sf(bow * perp_lat_dir_x)
-                by = y1 + u * (y2 - y1) + self._sf(bow * perp_lat_dir_y)
-                pts.append([int(bx), int(by)])
-            pts_arr = np.array(pts, dtype=np.int32)
-            cv2.polylines(img, [pts_arr], False,
-                          (base_b, base_b, base_b), thickness,
-                          lineType=cv2.LINE_AA)
+        # 2. Lush organically mottled cytoplasmic F-actin veil with clear nuclear exclusion shadow
+        if scale >= 0.45:
+            med_tex = self._paste_texture(shape, cells, geoms, "med", scale)
+            fine_tex = self._paste_texture(shape, cells, geoms, "fine", scale)
+            cyto_tex = (
+                1.0
+                + 0.28 * np.clip(med_tex, -1.8, 1.8)
+                + 0.16 * np.clip(fine_tex, -1.8, 1.8)
+            )
         else:
-            cv2.line(img, (int(x1), int(y1)), (int(x2), int(y2)),
-                     (base_b, base_b, base_b), thickness,
-                     lineType=cv2.LINE_AA)
+            cyto_tex = 1.0
 
-        # α-actinin banding — kept very subtle to avoid spurious puncta
-        # that confuse FA detectors. With phalloidin (binds F-actin along
-        # the whole bundle), classical confocal sees mostly continuous
-        # fibers; the sarcomeric ~1 µm banding is only faint modulation
-        # at this resolution (Burnette 2011 JCB). Previously we drew bright
-        # circular spots every µm at +5% brightness — those circles were
-        # similar in size and brightness to small nascent FAs and produced
-        # ~20 false positives per cell in downstream FA-segmentation.
-        # Now: skip every other band (sparser), only on long bright fibers,
-        # and modulate brightness with a tiny inline polyline thickening
-        # rather than a separate filled circle.
-        fiber_len = math.hypot(x2 - x1, y2 - y1)
-        band_period = self._sf(2.0)  # ~2 µm spacing — sparser
-        if fiber_len > band_period * 2.5 and brightness >= 80:
-            n_bands = max(1, int(fiber_len / band_period))
-            for i in range(n_bands):
-                f = (i + 0.5) / n_bands
-                bx = x1 + f * (x2 - x1)
-                by = y1 + f * (y2 - y1)
-                # Very subtle: +2% over the fiber base, half-thickness pixel
-                # width — reads as a fluctuation along the fiber, not a dot.
-                spot_b = min(255, int(brightness * 1.02))
-                spot_r = max(1, thickness // 4)  # much narrower
-                cv2.circle(img, (int(bx), int(by)), spot_r,
-                           (spot_b, spot_b, spot_b), -1,
-                           lineType=cv2.LINE_AA)
+        cyto_sig = (
+            (28.0 + 46.0 * T)
+            * (1.0 - 0.56 * nm)
+            * (1.0 - 0.22 * lam_f)
+            * cyto_tex
+            * expr_map
+            * cyto_mult
+            * mask_soft
+        )
 
-    def _draw_stress_fiber_bf(self, img, cell, fiber):
-        """Draw a stress fiber in BF as a subtle dark line.
+        # 3. Delicate multi-scale stress-fiber sheaves, cortical cables, FAs, lamellipodia
+        pri_acc = np.zeros((h, w), dtype=np.float32)
+        sec_acc = np.zeros((h, w), dtype=np.float32)
+        fa_u8 = np.zeros((h, w), dtype=np.uint8)
+        lam_u8 = np.zeros((h, w), dtype=np.uint8)
 
-        In phase contrast, actin bundles have higher refractive index than
-        surrounding cytoplasm, so they appear as faint dark streaks.
-        Only really visible at 40x+ magnification.
-        """
-        total_angle = cell["angle"] + fiber["angle_dev"]
-        ca = math.cos(total_angle)
-        sa = math.sin(total_angle)
-        cell_ca = math.cos(cell["angle"])
-        cell_sa = math.sin(cell["angle"])
+        scratch_pri = np.zeros((h, w), dtype=np.uint8)
+        scratch_sec = np.zeros((h, w), dtype=np.uint8)
 
-        t_start = fiber["start_frac"] * cell["length"]
-        t_end = fiber["end_frac"] * cell["length"]
-        lat = fiber["lat_offset"]
+        for c, g in zip(cells, geoms):
+            ce = c["expr_actin"]
+            bp = g["body_poly"]
+            bx0 = max(0, int(bp[:, 0].min()) - 14)
+            by0 = max(0, int(bp[:, 1].min()) - 14)
+            bx1 = min(w, int(bp[:, 0].max()) + 15)
+            by1 = min(h, int(bp[:, 1].max()) + 15)
+            if bx1 <= bx0 or by1 <= by0:
+                continue
 
-        x1 = self._sf(cell["cx"] + t_start * ca - lat * cell_sa)
-        y1 = self._sf(cell["cy"] + t_start * sa + lat * cell_ca)
-        x2 = self._sf(cell["cx"] + t_end * ca - lat * cell_sa)
-        y2 = self._sf(cell["cy"] + t_end * sa + lat * cell_ca)
+            scratch_pri[by0:by1, bx0:bx1] = 0
+            scratch_sec[by0:by1, bx0:bx1] = 0
 
-        # Faint dark line (subtle contrast against ~80-95 shade-off interior)
-        dark_val = int(55 + (fiber["brightness"] / 240.0) * 15)  # 55-70 range
-        thickness = max(1, self._s(fiber["width"] * 0.6))  # thinner than actin
+            if fiber_mult > 0.05:
+                # 3a. Concave cortical actin cables with organic per-arc intensity variation
+                nc = g["nuc_center_px"]
+                for arc_px, am, arc_alpha in g["concave_arcs_px"]:
+                    if arc_alpha < 0.04:
+                        continue
+                    phys_w = am["cortex_w"] * scale
+                    lw = max(1, int(round(phys_w)))
+                    cov = min(1.0, phys_w / lw)
+                    cb = int(np.clip(am["cortex_b"] * fiber_mult * ce * cov * arc_alpha, 0, 255))
+                    if cb < 5:
+                        continue
+                    self._draw_tapered_polyline(scratch_pri, arc_px, cb, lw,
+                                                fade_start=True, fade_end=True)
+                    # Fine companion sub-cortical fibrils curving inside the margin
+                    for frac_in, b_fac in ((0.032, 0.56), (0.068, 0.36)):
+                        in_arc = arc_px + frac_in * (nc - arc_px)
+                        w_in = max(1, int(round(0.40 * scale)))
+                        cov_in = min(1.0, (0.40 * scale) / w_in)
+                        c_in = int(np.clip(am["cortex_b"] * fiber_mult * ce * b_fac * cov_in * arc_alpha, 0, 255))
+                        self._draw_tapered_polyline(scratch_sec, in_arc, c_in, w_in)
 
-        cv2.line(img, (int(x1), int(y1)), (int(x2), int(y2)),
-                 (dark_val, dark_val, dark_val), thickness,
-                 lineType=cv2.LINE_AA)
+                # 3b. Substrate-anchored ventral, dorsal, and perinuclear cap stress fibers
+                for f in c["fibers"]:
+                    mat = float(f.get("maturity", 1.0))
+                    if mat < 0.03:
+                        continue
+                    hyp = float(f.get("hypertrophy", 1.0))
+                    phys_w = f["width"] * (0.55 + 0.45 * mat) * (0.45 + 0.55 * hyp) * scale
+                    lw = max(1, int(round(phys_w)))
+                    cov = min(1.0, phys_w / lw)
+                    fb = int(np.clip(f["brightness"] * mat * hyp * fiber_mult * ce * cov, 0, 255))
+                    if fb < 5:
+                        continue
+                    pts = self._fiber_points_px(c, g, f, length_mult, width_mult, round_frac)
+                    is_fine = (f["width"] < 0.56 or f["type"] == "dorsal")
+                    target = scratch_sec if is_fine else scratch_pri
+                    if f["type"] == "dorsal":
+                        # Dorsal fibers anchor strongly at the outer FA and fade smoothly inward
+                        mid_i = len(pts) // 2
+                        p_out = np.rint(pts[:mid_i + 1] * 4.0).astype(np.int32)
+                        p_in = np.rint(pts[mid_i:] * 4.0).astype(np.int32)
+                        cv2.polylines(target, [p_out], False, fb, lw,
+                                      lineType=cv2.LINE_AA, shift=2)
+                        cv2.polylines(target, [p_in], False, int(fb * 0.48), 1,
+                                      lineType=cv2.LINE_AA, shift=2)
+                    else:
+                        self._draw_tapered_polyline(target, pts, fb, lw,
+                                                    fade_start=True, fade_end=True)
 
-    def _draw_transverse_arc(self, img, cell, arc, brightness_mult=1.0):
-        """Draw a transverse arc — curved fiber perpendicular to cell axis.
+                # 3c. Fine curved transverse arcs across lamella
+                u_ta = np.linspace(-1.0, 1.0, 11)
+                ox, oy = g["origin_x"], g["origin_y"]
+                for arc in c["arcs"]:
+                    amat = float(arc.get("maturity", 1.0))
+                    if amat < 0.04:
+                        continue
+                    phys_w = arc["width"] * scale
+                    lw = max(1, int(round(phys_w)))
+                    cov = min(1.0, phys_w / lw)
+                    ab = int(np.clip(arc["brightness"] * amat * fiber_mult * ce * cov, 0, 255))
+                    if ab < 5:
+                        continue
+                    ang_a = float(arc.get("frame_angle", c.get("base_angle", c["angle"])))
+                    caa, saa = math.cos(ang_a), math.sin(ang_a)
+                    lats = u_ta * arc["half_span"] * width_mult
+                    ts = (arc["t_frac"] + arc["curvature"] * (u_ta * u_ta)) * c["length"] * length_mult
+                    wx_a = c["cx"] + ts * caa - lats * saa
+                    wy_a = c["cy"] + ts * saa + lats * caa
+                    pts_a = np.stack([(wx_a - ox) * scale, (wy_a - oy) * scale], axis=1)
+                    self._draw_tapered_polyline(scratch_sec, pts_a, ab, lw)
 
-        Transverse arcs are contractile actin bundles that run across the
-        cell width in the lamella region.  They curve gently (convex toward
-        the cell edge) and sweep centripetally.
-        """
-        brightness = int(arc["brightness"] * brightness_mult)
-        if brightness < 5:
+            sp = scratch_pri[by0:by1, bx0:bx1].astype(np.float32)
+            ss = scratch_sec[by0:by1, bx0:bx1].astype(np.float32)
+            p_roi = pri_acc[by0:by1, bx0:bx1]
+            s_roi = sec_acc[by0:by1, bx0:bx1]
+            pri_acc[by0:by1, bx0:bx1] = np.maximum(p_roi, sp) + 0.14 * np.minimum(p_roi, sp)
+            sec_acc[by0:by1, bx0:bx1] = np.maximum(s_roi, ss) + 0.30 * np.minimum(s_roi, ss)
+
+            # 3d. Sleek elongated substrate-pinned focal adhesion plaques
+            if fa_mult > 0.05:
+                ox, oy = g["origin_x"], g["origin_y"]
+                for fa in c["focal_adhesions"]:
+                    fmat = float(fa.get("maturity", 1.0))
+                    if fmat < 0.04:
+                        continue
+                    pref = fa.get("fiber_ref")
+                    fhyp = (1.0 + 0.55 * (float(pref.get("hypertrophy", 1.0)) - 1.0)) if pref is not None else 1.0
+                    fb = int(np.clip(fa["brightness"] * fmat * fhyp * fa_mult * ce, 0, 255))
+                    if fb < 8:
+                        continue
+                    if "wx" in fa:
+                        px = (fa["wx"] - ox) * scale
+                        py = (fa["wy"] - oy) * scale
+                        ang_deg = math.degrees(fa["world_angle"])
+                    else:
+                        lx, ly = fa["x"] * length_mult, fa["y"] * width_mult
+                        px, py = g["to_px"](lx, ly)
+                        ang_deg = math.degrees(c.get("base_angle", c["angle"]) + fa.get("angle_dev", 0.0))
+                    if not (-10 < px < w + 10 and -10 < py < h + 10):
+                        continue
+                    sz_scale = (0.45 + 0.55 * fmat) * (0.65 + 0.35 * fhyp)
+                    if fa.get("elongated", False):
+                        hl = max(1, int(round(fa["size"] * sz_scale * 0.48 * scale)))
+                        hw = max(1, int(round(fa["size"] * sz_scale * 0.12 * scale)))
+                        cv2.ellipse(fa_u8, (int(round(px)), int(round(py))),
+                                    (hl, hw), ang_deg, 0, 360, int(fb * 0.74), -1,
+                                    lineType=cv2.LINE_AA)
+                        cv2.ellipse(fa_u8, (int(round(px)), int(round(py))),
+                                    (max(1, int(hl * 0.55)), max(1, int(hw * 0.70))),
+                                    ang_deg, 0, 360, fb, -1, lineType=cv2.LINE_AA)
+                    else:
+                        rad = max(1, int(round(fa["size"] * sz_scale * 0.36 * scale)))
+                        cv2.circle(fa_u8, (int(round(px)), int(round(py))),
+                                   rad, fb, -1, lineType=cv2.LINE_AA)
+
+            # 3e. Feathered lamellipodium actin meshwork & delicate leading-edge ruffle
+            if c["has_lamellipodium"] and not lam_lost and round_frac < 0.4:
+                nc = g["nuc_center_px"]
+                for rim_px in g["lam_rims_px"]:
+                    pts_s = np.rint(rim_px * 4.0).astype(np.int32)
+                    cv2.polylines(lam_u8, [pts_s], False,
+                                  int(np.clip(88.0 * ce, 0, 255)),
+                                  max(1, int(round(1.1 * scale))),
+                                  lineType=cv2.LINE_AA, shift=2)
+                    inner_rim = rim_px + 0.09 * (nc - rim_px)
+                    pts_in = np.rint(inner_rim * 4.0).astype(np.int32)
+                    cv2.polylines(lam_u8, [pts_in], False,
+                                  int(np.clip(50.0 * ce, 0, 255)),
+                                  max(2, int(round(3.6 * scale))),
+                                  lineType=cv2.LINE_AA, shift=2)
+                self._draw_filopodia_canvas(
+                    lam_u8, c, g, scale,
+                    val=int(np.clip(82.0 * ce, 0, 255)),
+                    width_um=0.32,
+                )
+
+            # 3f. CytoD / LatA depolymerized G-actin aggregates
+            if de > 0.3 and profile.get("fiber_dimming", 0.0) > 0.8:
+                frac = (de - 0.3) / 0.7
+                n_agg = max(0, min(len(c["agg_pts"]), int(26 * frac)))
+                to_px = g["to_px"]
+                hl = c["length"] * 0.38 * length_mult
+                hw = c["width"] * 0.36 * width_mult
+                for k_a in range(n_agg):
+                    ax_u, ay_u, ar_um, ab_u = c["agg_pts"][k_a]
+                    px, py = to_px(ax_u * hl, ay_u * hw)
+                    if 0 <= px < w and 0 <= py < h:
+                        val = int((115 + 110 * frac) * ab_u)
+                        rad = max(1, int(round(ar_um * scale)))
+                        cv2.circle(fa_u8, (int(round(px)), int(round(py))),
+                                   rad, val, -1, lineType=cv2.LINE_AA)
+
+        # Soft optical clipping to cell silhouette
+        mask_fiber = np.clip(_blur(mask_f, 1.0 * scale) * 1.45, 0.0, 1.0)
+        pri_sig = _blur(pri_acc, 0.42 * scale) * mask_fiber
+        sec_sig = _blur(sec_acc, 0.35 * scale) * mask_fiber
+        lam_sig = _blur(lam_u8.astype(np.float32), 1.05 * scale)
+        fa_sig = _blur(fa_u8.astype(np.float32), 0.30 * scale) * mask_fiber
+
+        # Optical superposition with subtle nuclear attenuation on ventral fibers
+        # so the nucleus shadow reads authentically (perinuclear cap stays visible!)
+        sig = cyto_sig + (0.78 * sec_sig + 0.80 * pri_sig) * (1.0 - 0.20 * nm) + 0.56 * lam_sig
+        sig = np.maximum(sig, fa_sig * 0.90) + 0.14 * fa_sig
+
+        # Photographic tone-curve compression
+        sig = 248.0 * (sig / (sig + 190.0)) * 1.48
+
+        # Subtle widefield out-of-focus fluorescence haze
+        sig += 0.16 * _blur(sig, 5.5 * scale)
+
+        return np.clip(bg + sig, 0.0, 255.0).astype(np.uint8)
+
+    def _draw_filopodia_canvas(
+        self,
+        canvas: np.ndarray,
+        cell: dict,
+        g: dict,
+        scale: float,
+        val: int,
+        width_um: float,
+    ) -> None:
+        """Draw delicate thin gently-curved filopodia extending from the leading lamellipodium."""
+        filos = cell.get("filopodia")
+        if not filos:
             return
-        thickness = max(1, self._s(arc["width"]))
+        lead_idx = next((i for i, l in enumerate(cell["lobes"]) if l["role"] == "lead"), 0)
+        lb = cell["lobes"][lead_idx]
+        r_base = g["eff_reaches"][lead_idx] * 0.96
+        to_px = g["to_px"]
+        phys_w = width_um * scale
+        lw = max(1, int(round(phys_w)))
+        eff_val = max(1, int(round(val * min(1.0, phys_w / lw))))
+        u_f = np.linspace(0.0, 1.0, 5)
+        st_time = float(cell.get("stretch_time", 0.0))
+        for f_idx, filo in enumerate(filos):
+            u_span = filo.get("u", filo["angle_offset"] * 2.0)
+            sway = 0.03 * math.sin(st_time * 0.13 + f_idx * 1.9) if st_time > 0.0 else 0.0
+            th = lb["theta"] + u_span * lb["half_span"] * 0.90 + sway
+            ct, st = math.cos(th), math.sin(th)
+            flen = filo["length"] * (1.0 + 0.18 * math.sin(st_time * 0.16 + f_idx * 1.37) if st_time > 0.0 else 1.0)
+            curv = filo["curvature"]
+            p0 = np.array([r_base * ct, r_base * st], dtype=np.float64)
+            p1 = np.array([(r_base + flen) * ct - curv * flen * st,
+                           (r_base + flen) * st + curv * flen * ct], dtype=np.float64)
+            ctrl = 0.5 * (p0 + p1) + np.array([-curv * flen * 0.35 * st,
+                                               curv * flen * 0.35 * ct], dtype=np.float64)
+            pts_l = _quad_bezier(p0, ctrl, p1, u_f)
+            px, py = to_px(pts_l[:, 0], pts_l[:, 1])
+            pts_s = np.rint(np.stack([px, py], axis=1) * 4.0).astype(np.int32)
+            cv2.polylines(canvas, [pts_s], False, eff_val, lw,
+                          lineType=cv2.LINE_AA, shift=2)
 
-        # Sample the arc as a polyline
-        n_pts = 12
-        pts = []
-        for i in range(n_pts):
-            frac = (i / (n_pts - 1)) * 2 - 1  # -1 to 1
-            lat = frac * arc["half_span"]
-            # Quadratic curvature: arc bows along the long axis
-            t = (arc["t_frac"] + arc["curvature"] * frac * frac) * cell["length"]
-            x, y = self._cell_to_internal(cell, t, lat)
-            pts.append([int(x), int(y)])
-
-        pts_arr = np.array(pts, dtype=np.int32)
-        cv2.polylines(img, [pts_arr], False,
-                      (brightness, brightness, brightness), thickness,
-                      lineType=cv2.LINE_AA)
-
-    def _draw_transverse_arc_bf(self, img, cell, arc):
-        """Draw a transverse arc in BF as a faint dark curve."""
-        n_pts = 12
-        pts = []
-        for i in range(n_pts):
-            frac = (i / (n_pts - 1)) * 2 - 1
-            lat = frac * arc["half_span"]
-            t = (arc["t_frac"] + arc["curvature"] * frac * frac) * cell["length"]
-            x, y = self._cell_to_internal(cell, t, lat)
-            pts.append([int(x), int(y)])
-
-        dark_val = int(60 + (arc["brightness"] / 170.0) * 10)
-        thickness = max(1, self._s(arc["width"] * 0.6))
-        pts_arr = np.array(pts, dtype=np.int32)
-        cv2.polylines(img, [pts_arr], False,
-                      (dark_val, dark_val, dark_val), thickness,
-                      lineType=cv2.LINE_AA)
-
-    def _draw_focal_adhesion(self, img, cell, fa, brightness_mult=1.0):
-        """Draw a focal adhesion.
-
-        Mature FAs at fiber termini are ELONGATED ellipses ~2-5 µm long,
-        oriented along the parent stress fiber, with a brighter inner
-        core (paxillin / vinculin densities are highest in the proximal
-        half of the FA — Hoffmann 2014 Sci Rep, Kim 2024 Nat Commun).
-        Nascent / peripheral adhesions are smaller round dots.
-
-        Visual goal: a mature FA must visibly POP above the fiber it
-        anchors. Strategy: dimmer outer halo (FA periphery) + much
-        brighter solid inner core (FA proximal cluster). After PSF
-        convolution this still reads as a SHARP elongated bright object
-        with a smaller, even brighter pearl at its centre — easy for an
-        FA segmenter to lock onto without merging with the fiber body.
-        """
-        t = fa["t"] * cell["length"]
-        lat = fa["lat"]
-        x, y = self._cell_to_internal(cell, t, lat)
-        ix, iy = int(x), int(y)
-        if not (0 <= ix < self._iw and 0 <= iy < self._ih):
-            return
-        brightness = int(fa["brightness"] * brightness_mult)
-        if brightness < 5:
-            return
-
-        if fa.get("elongated", False):
-            # Elongated mature FA: outer ellipse + bright inner core
-            half_len = max(2, self._s(fa["size"] / 2))
-            half_wid = max(1, self._s(fa["size"] / 5))  # 5:1 aspect
-            angle_deg = math.degrees(cell["angle"] + fa.get("angle_dev", 0.0))
-
-            # Outer body: full FA footprint at ~80% brightness — this is
-            # the "diffuse vinculin" envelope, slightly less than peak.
-            outer_b = int(brightness * 0.82)
-            cv2.ellipse(img, (ix, iy), (half_len, half_wid), angle_deg,
-                        0, 360, (outer_b, outer_b, outer_b), -1,
-                        lineType=cv2.LINE_AA)
-
-            # Inner core: ~55% of length, ~70% of width, peak brightness.
-            # This is the dense paxillin cluster. After PSF the image
-            # shows a sharp bright spot inside a slightly dimmer halo —
-            # the canonical mature-FA signature.
-            inner_len = max(1, int(half_len * 0.55))
-            inner_wid = max(1, int(half_wid * 0.70))
-            inner_b = min(255, int(brightness))
-            cv2.ellipse(img, (ix, iy), (inner_len, inner_wid), angle_deg,
-                        0, 360, (inner_b, inner_b, inner_b), -1,
-                        lineType=cv2.LINE_AA)
-        else:
-            # Nascent / peripheral: small round dot. Bump brightness a bit
-            # so even small FAs are detectable against cytoplasmic actin.
-            radius = max(1, self._s(fa["size"] / 2))
-            inner_radius = max(1, int(radius * 0.6))
-            outer_b = int(brightness * 0.85)
-            cv2.circle(img, (ix, iy), radius,
-                       (outer_b, outer_b, outer_b), -1,
-                       lineType=cv2.LINE_AA)
-            cv2.circle(img, (ix, iy), inner_radius,
-                       (brightness, brightness, brightness), -1,
-                       lineType=cv2.LINE_AA)
-
-    def _draw_lamellipodium_bf(self, img, cell):
-        """Draw lamellipodium in BF — thin phase object with ruffled edge.
-
-        Real lamellipodia in phase contrast show:
-        - Very thin sheet (nearly transparent)
-        - Ruffled membrane at leading edge (bright/dark fringe)
-        - Filopodia extending as thin dark hair-like protrusions
-        """
-        side = cell["lamellipodium_side"]
-        extent = cell["lamellipodium_extent"]
-
-        # Fan-shaped region at one end of the cell
-        base_t = side * cell["length"] / 2
-        tip_t = base_t + side * extent
-        n_pts = 8
-        pts = []
-        half_w = cell["width"] * 0.6
-        for i in range(n_pts):
-            frac = i / (n_pts - 1)
-            t = base_t + (tip_t - base_t) * frac
-            w = half_w * (1 - 0.5 * frac)  # tapers outward
-            for sv in [-1, 1]:
-                x, y = self._cell_to_internal(cell, t, sv * w)
-                pts.append([int(x), int(y)])
-
-        if len(pts) >= 3:
-            hull = cv2.convexHull(np.array(pts, dtype=np.int32))
-            overlay = img.copy()
-            # Lamellipodium: slightly darker than background (thin phase object)
-            cv2.fillConvexPoly(overlay, hull, (115, 115, 115))
-            alpha = 0.25
-            cv2.addWeighted(overlay, alpha, img, 1 - alpha, 0, img)
-
-            # Ruffled leading edge: undulating bright fringe at the tip
-            n_ruffle = 12
-            ruffle_pts = []
-            for i in range(n_ruffle):
-                frac = i / (n_ruffle - 1)
-                lat = half_w * 0.5 * (2 * frac - 1)
-                # Undulating distance from base
-                ruffle_d = extent * (0.85 + 0.15 *
-                                     math.sin(frac * 3 * math.pi))
-                t = base_t + side * ruffle_d
-                x, y = self._cell_to_internal(cell, t, lat)
-                ruffle_pts.append([int(x), int(y)])
-            if len(ruffle_pts) >= 2:
-                pts_arr = np.array(ruffle_pts, dtype=np.int32)
-                # Bright fringe (phase halo at thin edge)
-                cv2.polylines(img, [pts_arr], False, (175, 175, 175),
-                              max(1, self._s(0.8)), lineType=cv2.LINE_AA)
-
-        # Filopodia: thin dark protrusions extending from lamellipodium
-        self._draw_filopodia_bf(img, cell)
-
-    def _draw_lamellipodium_actin(self, img, cell):
-        """Draw lamellipodium in actin channel — branched actin meshwork.
-
-        Real phalloidin-stained lamellipodia show:
-        - Dense granular fluorescence (Arp2/3-branched meshwork)
-        - Brighter leading edge band (nascent actin polymerization)
-        - Radial filament fans extending from the cell body
-        - Filopodia as thin bright lines beyond the edge
-        """
-        side = cell["lamellipodium_side"]
-        extent = cell["lamellipodium_extent"]
-        s = self.internal_scale
-
-        base_t = side * cell["length"] / 2
-        tip_t = base_t + side * extent
-        n_pts = 8
-        pts = []
-        half_w = cell["width"] * 0.7
-        for i in range(n_pts):
-            frac = i / (n_pts - 1)
-            t = base_t + (tip_t - base_t) * frac
-            w = half_w * (1 - 0.3 * frac)
-            for sv in [-1, 1]:
-                x, y = self._cell_to_internal(cell, t, sv * w)
-                pts.append([int(x), int(y)])
-
-        if len(pts) >= 3:
-            hull = cv2.convexHull(np.array(pts, dtype=np.int32))
-
-            # Base diffuse fill (dimmer than before — let structure pop)
-            mask = np.zeros((self._ih, self._iw), dtype=np.uint8)
-            cv2.fillConvexPoly(mask, hull, 255)
-            blur_k = max(3, s * 9) | 1
-            mask_blur = cv2.GaussianBlur(mask, (blur_k, blur_k), 3 * s)
-            brightness = 55  # dimmer base, structure adds the rest
-            for c in range(3):
-                img[:, :, c] = np.clip(
-                    img[:, :, c].astype(float) + mask_blur * (brightness / 255.0),
-                    0, 255
-                ).astype(np.uint8)
-
-            # Bright leading edge band (nascent actin, brightest region)
-            n_edge = 16
-            edge_pts = []
-            for i in range(n_edge):
-                frac = i / (n_edge - 1)
-                lat = half_w * 0.6 * (2 * frac - 1)
-                t = tip_t - side * extent * 0.1  # just behind the edge
-                x, y = self._cell_to_internal(cell, t, lat)
-                edge_pts.append([int(x), int(y)])
-            if len(edge_pts) >= 2:
-                pts_arr = np.array(edge_pts, dtype=np.int32)
-                cv2.polylines(img, [pts_arr], False, (130, 130, 130),
-                              max(2, self._s(1.5)), lineType=cv2.LINE_AA)
-
-            # Radial actin filament fans (branching meshwork texture)
-            n_rays = self._noise_rng.integers(8, 15)
-            for _ in range(n_rays):
-                # Start at base, extend toward tip
-                lat = self._noise_rng.uniform(-half_w * 0.5, half_w * 0.5)
-                ray_frac = self._noise_rng.uniform(0.4, 0.95)
-                t_start = base_t
-                t_end = base_t + side * extent * ray_frac
-                x1, y1 = self._cell_to_internal(cell, t_start, lat)
-                # Fan out slightly
-                lat_end = lat + self._noise_rng.uniform(-3, 3)
-                x2, y2 = self._cell_to_internal(cell, t_end, lat_end)
-                ray_b = int(self._noise_rng.uniform(50, 90))
-                cv2.line(img, (int(x1), int(y1)), (int(x2), int(y2)),
-                         (ray_b, ray_b, ray_b), max(1, self._s(0.5)),
-                         lineType=cv2.LINE_AA)
-
-        # Filopodia in actin channel: thin bright lines
-        self._draw_filopodia_actin(img, cell)
-
-    def _draw_filopodia_bf(self, img, cell):
-        """Draw filopodia in BF as thin dark hair-like protrusions."""
-        if not cell.get("filopodia"):
-            return
-        side = cell["lamellipodium_side"]
-        extent = cell["lamellipodium_extent"]
-        base_t = side * cell["length"] / 2 + side * extent
-
-        for filo in cell["filopodia"]:
-            # Start from the lamellipodium edge
-            filo_angle = cell["angle"] + filo["angle_offset"] * side
-            filo_len = filo["length"]
-            x1, y1 = self._cell_to_internal(cell, base_t, 0)
-            # Offset start position laterally based on angle_offset
-            lat_off = filo["angle_offset"] * cell["width"] * 0.5
-            x1, y1 = self._cell_to_internal(cell, base_t, lat_off)
-            # End point extends outward
-            ca = math.cos(filo_angle)
-            sa = math.sin(filo_angle)
-            x2 = x1 + self._sf(side * filo_len * ca)
-            y2 = y1 + self._sf(side * filo_len * sa)
-            # Thin dark line (phase contrast: thin protrusion is dark)
-            cv2.line(img, (int(x1), int(y1)), (int(x2), int(y2)),
-                     (75, 75, 75), max(1, self._s(0.4)),
-                     lineType=cv2.LINE_AA)
-
-    def _draw_filopodia_actin(self, img, cell):
-        """Draw filopodia in actin channel as thin bright lines."""
-        if not cell.get("filopodia"):
-            return
-        side = cell["lamellipodium_side"]
-        extent = cell["lamellipodium_extent"]
-        base_t = side * cell["length"] / 2 + side * extent
-
-        for filo in cell["filopodia"]:
-            filo_angle = cell["angle"] + filo["angle_offset"] * side
-            filo_len = filo["length"]
-            lat_off = filo["angle_offset"] * cell["width"] * 0.5
-            x1, y1 = self._cell_to_internal(cell, base_t, lat_off)
-            ca = math.cos(filo_angle)
-            sa = math.sin(filo_angle)
-            x2 = x1 + self._sf(side * filo_len * ca)
-            y2 = y1 + self._sf(side * filo_len * sa)
-            # Bright thin line (F-actin bundle inside filopodium)
-            cv2.line(img, (int(x1), int(y1)), (int(x2), int(y2)),
-                     (120, 120, 120), max(1, self._s(0.5)),
-                     lineType=cv2.LINE_AA)
-
-    # ----------------------------------------------------------------
+    # ------------------------------------------------------------------
     # Template-method hooks
-    # ----------------------------------------------------------------
+    # ------------------------------------------------------------------
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
-        """Return full-resolution BGR image for the active channel."""
-        # Re-render if cell geometry changed (stretch, drug)
-        if self._bf_dirty:
-            self._bf_full = self._render_bf_full()
-            self._nuc_full = self._render_nuc_full()
+        """Render the active channel directly into viewport pixels (cached)."""
+        if mode in self._extra_channels:
+            self._last_was_direct_vp = False
+            return self._extra_channels[mode]["image"]
+
+        if self._bf_dirty or self._actin_dirty:
+            self._state_version += 1
+            self._vp_cache.clear()
             self._bf_dirty = False
-        if self._actin_dirty:
-            self._actin_full = self._render_actin_full()
             self._actin_dirty = False
 
-        # Select pre-rendered image
-        if mode == 0:
-            return self._bf_full
-        elif mode == 1:
-            return self._nuc_full
+        x0, y0, scale, out_h, out_w = self._viewport_params()
+        key = (mode, round(x0, 2), round(y0, 2), round(scale, 4),
+               out_h, out_w, self._state_version)
+        cached = self._vp_cache.get(key)
+        if cached is not None:
+            self._last_was_direct_vp = True
+            return cached
+
+        fov_world = out_w / scale
+        vis_cells = self._visible_cells(x0, y0, fov_world)
+        length_mult, width_mult, round_frac, lam_lost = self._drug_morph_params()
+        geoms = [
+            self._eval_cell_geometry(
+                c, x0, y0, scale, length_mult, width_mult, round_frac, lam_lost
+            )
+            for c in vis_cells
+        ]
+
+        shape = (out_h, out_w)
+        if mode == 1:
+            img = self._render_dapi_vp(vis_cells, geoms, scale, shape)
         elif mode == 2:
-            return self._actin_full
-        elif mode in self._extra_channels:
-            return self._extra_channels[mode]["image"]
+            img = self._render_actin_vp(
+                vis_cells, geoms, scale, shape,
+                length_mult, width_mult, round_frac, lam_lost,
+            )
         else:
-            return self._bf_full
+            img = self._render_phase_vp(
+                vis_cells, geoms, x0, y0, scale, shape,
+                length_mult, width_mult, round_frac, lam_lost,
+            )
+
+        if len(self._vp_cache) >= 16:
+            self._vp_cache.clear()
+        self._vp_cache[key] = img
+        self._last_was_direct_vp = True
+        return img
+
+    def _crop_fov(self, full: np.ndarray) -> np.ndarray:
+        """Bypass redundant resize when _render_for_mode already rendered the exact viewport."""
+        if self._last_was_direct_vp:
+            return full
+        return super()._crop_fov(full)
+
+    # ------------------------------------------------------------------
+    # Drug perturbation dynamics
+    # ------------------------------------------------------------------
 
     def apply_drug(self, drug_name: str, onset_rate: float = None):
-        """Apply an actin-disrupting drug.
-
-        Supported drugs:
-          - cytochalasin_d: F-actin capping, severe fiber/FA loss, cell rounding
-          - latrunculin_a: G-actin sequestering, severe fiber/FA loss
-          - y27632: ROCK inhibitor, moderate fiber reduction, slight shrinkage
-        """
+        """Apply an actin-disrupting or microtubule-destabilizing drug."""
         drug_name = drug_name.lower().replace("-", "_").replace(" ", "_")
         if drug_name not in self._drug_profiles:
             raise ValueError(f"Unknown drug: {drug_name}")
@@ -1293,11 +2763,7 @@ class FibroblastSim(SimBase):
         self._drug_active = True
         self._drug_name = drug_name
         self._drug_washing_out = False
-        if onset_rate is not None:
-            # Use custom rate but keep rest of profile
-            self._drug_onset_rate = onset_rate
-        else:
-            self._drug_onset_rate = profile["onset_rate"]
+        self._drug_onset_rate = onset_rate if onset_rate is not None else profile["onset_rate"]
 
     def remove_drug(self, washout_rate: float = None):
         """Remove the current drug (begin washout)."""
@@ -1309,11 +2775,6 @@ class FibroblastSim(SimBase):
         self._drug_washout_rate = washout_rate or profile.get("washout_rate", 0.04)
 
     def _update_drug_effect(self, effective_dt: float = 1.0):
-        """Update drug effect level (exponential approach to target or zero).
-
-        effective_dt incorporates temperature scaling — drug kinetics
-        slow down at low temperatures.
-        """
         if self._drug_active:
             profile = self._drug_profiles[self._drug_name]
             target = profile["target_effect"]
@@ -1327,50 +2788,41 @@ class FibroblastSim(SimBase):
                 self._drug_washing_out = False
                 self._drug_name = None
 
-    # ── Temperature response ──
+    # ------------------------------------------------------------------
+    # Temperature response
+    # ------------------------------------------------------------------
 
     def _temperature_factor(self) -> float:
-        """Kinetics multiplier — Q10=2.0, reference 37°C.
-
-        Fibroblasts are mammalian cells: 37°C optimal.
-        Below 10°C: near-arrest.  Above 42°C: heat shock.
-        """
+        """Kinetics multiplier — Q10=2.0, reference 37°C."""
         temp = self._get_temperature()
         if temp < 8:
-            return 0.05  # cold arrest
-        factor = 2.0 ** ((temp - 37) / 10.0)
+            return 0.05
+        factor = 2.0 ** ((temp - 37.0) / 10.0)
         if temp > 42:
-            factor *= max(0.1, 1.0 - (temp - 42) * 0.3)
+            factor *= max(0.1, 1.0 - (temp - 42.0) * 0.3)
         return max(0.01, min(factor, 4.0))
 
     def _update_cold_actin(self, dt: float):
-        """Cold-induced actin depolymerization.
-
-        Below ~15°C, actin filaments gradually depolymerize — this is a
-        real biological phenomenon used in cold-shock experiments.
-        Recovery occurs when warmed back.
-        """
+        """Cold-induced actin depolymerization below 15°C."""
         temp = self._get_temperature()
         old_loss = self._cold_actin_loss
         if temp < 15:
-            # Depolymerization rate increases with coldness
-            severity = (15 - temp) / 15.0  # 0 at 15°C, 1 at 0°C
-            max_loss = min(0.95, severity)  # 4°C → 0.73, 10°C → 0.33
+            severity = (15.0 - temp) / 15.0
+            max_loss = min(0.95, severity)
             rate = 0.03 * severity * dt
-            self._cold_actin_loss = min(max_loss,
-                                        self._cold_actin_loss + rate)
+            self._cold_actin_loss = min(max_loss, self._cold_actin_loss + rate)
         elif self._cold_actin_loss > 0:
-            # Recovery at warm temperature (slower than loss)
             rate = 0.015 * dt
-            self._cold_actin_loss = max(0, self._cold_actin_loss - rate)
+            self._cold_actin_loss = max(0.0, self._cold_actin_loss - rate)
 
         if abs(self._cold_actin_loss - old_loss) > 0.001:
             self._actin_dirty = True
 
-    # ── Mechanical stretch response ──
+    # ------------------------------------------------------------------
+    # Mechanical stretch response
+    # ------------------------------------------------------------------
 
     def _read_stretch(self):
-        """Read stretch strain from the Stretch device."""
         stretch_state = self.state_devices.get("Stretch", {})
         label = stretch_state.get("label", stretch_state.get("Label", "Off"))
         if label == "Off":
@@ -1382,36 +2834,272 @@ class FibroblastSim(SimBase):
                 self._stretch_strain = 0.0
 
     def _update_stretch_reorientation(self, dt: float):
-        """Reorient cells perpendicular to stretch axis.
+        """Remodel cytoskeleton via focal-adhesion-anchored disassembly & de novo reassembly.
 
-        Real fibroblasts align perpendicular to uniaxial cyclic stretch
-        over 2-6 hours. Rate scales with strain magnitude.
-        The target angle is 90 deg from the stretch direction (horizontal).
+        Under uniaxial cyclic stretch along self._stretch_direction, stress fibers
+        NEVER glide or rotate rigidly:
+          - Misoriented existing fibers disassemble in place (maturity -> 0) while
+            their world focal-adhesion coordinates remain pinned to the glass.
+          - Strongly misoriented cells retract old lobes and extend new protrusions
+            along the strain-avoidance axis (target_perp), nucleating new world-
+            anchored focal adhesions & stress fibers (maturity 0 -> 1).
+          - Moderately angled / stellate / already-aligned cells exhibit live
+            mechanotransduction response: off-axis fibers & transverse arcs fade
+            in place, off-axis wings gently retract, aligned poles subtly elongate
+            (~9-16%), aligned stress fibers & FAs undergo mechanotransduction
+            hypertrophy, and fresh substrate-anchored parallel fibers nucleate.
         """
         if self._stretch_strain <= 0:
             return
 
-        target_perp = self._stretch_direction + math.pi / 2
-        # Reorientation rate: ~0.02 rad/step at 10% strain
-        rate = 0.02 * (self._stretch_strain / 0.10) * dt
+        target_perp = (self._stretch_direction + math.pi / 2.0) % math.pi
+        strain_scale = self._stretch_strain / 0.10
+        # CytoD/LatA depolymerization suppresses de novo polymerization until washout
+        profile = self._drug_profiles.get(self._drug_name, {}) if self._drug_name else {}
+        is_depol_drug = profile.get("fiber_dimming", 0.0) > 0.5
+        drug_suppress = max(0.15, 1.0 - 0.85 * self._drug_effect) if is_depol_drug else 1.0
         any_changed = False
 
         for cell in self._cells:
-            angle = cell["angle"]
-            # Angle difference to perpendicular (cells have 180 deg symmetry)
-            diff = angle - target_perp
-            diff = math.atan2(math.sin(2 * diff), math.cos(2 * diff)) / 2
-            if abs(diff) < 0.02:
-                continue
+            # Advance live stretch clock for subtle lamellipodial breathing / ruffling
+            if dt > 0.0:
+                cell["stretch_time"] = float(cell.get("stretch_time", 0.0)) + dt * min(strain_scale, 2.0) * drug_suppress
+                any_changed = True
 
-            step_angle = -diff * rate + self.rng.normal(0, 0.005)
-            cell["angle"] += step_angle
-            cell["angle"] = cell["angle"] % math.pi
-            any_changed = True
+            base_diff = _nematic_diff(cell.get("base_angle", cell["angle"]), target_perp)
+            base_mis = abs(math.sin(base_diff))
+            f_mis_mean = self._cell_fiber_misalign(cell, target_perp)
+            eff_misalign = max(base_mis, 0.85 * f_mis_mean)
 
-            # Stress fibers also realign (reduce deviation from cell axis)
-            for fiber in cell["fibers"]:
-                fiber["angle_dev"] *= (1 - rate * 0.3)
+            # Classify into full remodeling vs. mechanotransduction reinforcement / partial remodeling
+            rem = cell.get("remodel")
+            reinf = cell.get("reinforce")
+            if eff_misalign > 0.34:
+                if reinf is not None:
+                    cell["reinforce"] = None
+                    reinf = None
+                if rem is None or abs(_nematic_diff(rem["target_perp"], target_perp)) > 0.22:
+                    rem = self._build_remodel_scaffold(cell, target_perp)
+                    cell["remodel"] = rem
+                    any_changed = True
+            else:
+                if rem is not None:
+                    cell["remodel"] = None
+                    rem = None
+                if reinf is None or abs(_nematic_diff(reinf["target_perp"], target_perp)) > 0.22:
+                    reinf = self._build_reinforce_scaffold(cell, target_perp)
+                    cell["reinforce"] = reinf
+                    any_changed = True
+
+            rate_scale = float(rem["rate_scale"]) if rem is not None else float(reinf["rate_scale"])
+            hyp_max = float(rem["hypertrophy_max"]) if rem is not None else float(reinf["hypertrophy_max"])
+
+            # 1. Disassemble misoriented generation-0 fibers IN PLACE & hypertrophy aligned ones
+            max_old_ventral_mat = 0.0
+            for f in cell["fibers"]:
+                if f.get("generation", 0) != 0:
+                    continue
+                old_mat = float(f.get("maturity", 1.0))
+                f_mis = abs(math.sin(_nematic_diff(f["orientation_angle"], target_perp)))
+                if f_mis > 0.21:
+                    if rem is not None:
+                        target_mat = 0.0
+                        k_dis = (
+                            0.044 * (f_mis ** 1.30) * strain_scale * rate_scale
+                            + (0.045 * self._drug_effect if is_depol_drug else 0.0)
+                        ) * dt
+                    else:
+                        # Strongly off-axis fibers disassemble fully; mild oblique fibers partially fade
+                        target_mat = 0.0 if f_mis > 0.45 else max(0.0, ((0.45 - f_mis) / 0.24) * 0.28)
+                        k_dis = (
+                            0.052 * (f_mis ** 1.15) * strain_scale * rate_scale
+                            + (0.045 * self._drug_effect if is_depol_drug else 0.0)
+                        ) * dt
+                    if old_mat > target_mat + 1e-4:
+                        new_mat = max(target_mat, old_mat - k_dis * (0.38 + 0.62 * (old_mat - target_mat)))
+                        f["maturity"] = new_mat
+                        any_changed = True
+                    else:
+                        new_mat = old_mat
+                    if f["type"] == "ventral" and new_mat > max_old_ventral_mat:
+                        max_old_ventral_mat = new_mat
+                else:
+                    # Mechanotransduction hypertrophy on aligned stress fibers (thickening & maturation)
+                    align_gain = 1.0 - (f_mis / 0.21) * 0.45
+                    target_hyp = 1.0 + (hyp_max - 1.0) * align_gain * drug_suppress
+                    old_hyp = float(f.get("hypertrophy", 1.0))
+                    k_hyp = 0.032 * strain_scale * rate_scale * dt
+                    new_hyp = old_hyp + (target_hyp - old_hyp) * min(1.0, k_hyp)
+                    if abs(new_hyp - old_hyp) > 1e-4:
+                        f["hypertrophy"] = float(new_hyp)
+                        any_changed = True
+
+            # 2. Full remodeling path (strongly misoriented cells)
+            if rem is not None:
+                old_ext = float(rem["old_ext"])
+                new_ext = float(rem["new_ext"])
+
+                k_ret = (
+                    0.036 * max(rem["misalign"], 0.45) * strain_scale * rate_scale
+                    + (0.038 * self._drug_effect if is_depol_drug else 0.0)
+                ) * dt
+                # Retraction follows focal-adhesion disassembly so fading fibers stay inside cell
+                floor_ext = max_old_ventral_mat * 0.72 if max_old_ventral_mat > 0.08 else 0.0
+                next_old_ext = max(floor_ext, old_ext - k_ret * (0.45 + 0.55 * old_ext))
+                if abs(next_old_ext - old_ext) > 1e-4:
+                    rem["old_ext"] = next_old_ext
+                    any_changed = True
+
+                k_ext = 0.036 * strain_scale * rate_scale * drug_suppress * dt
+                next_new_ext = min(1.0, new_ext + k_ext * (1.12 - 0.52 * new_ext))
+                if abs(next_new_ext - new_ext) > 1e-4:
+                    rem["new_ext"] = next_new_ext
+                    any_changed = True
+
+                # 3. Nucleate & polymerize new substrate-anchored generation-1 fibers IN PLACE
+                cur_new_ext = rem["new_ext"]
+                k_asm = 0.072 * strain_scale * rate_scale * drug_suppress * dt
+                for f in cell["fibers"]:
+                    if f.get("generation", 0) != 1:
+                        continue
+                    nuc_th = float(f.get("nucleation_ext", 0.25))
+                    if cur_new_ext < nuc_th:
+                        continue
+                    cap = min(1.0, (cur_new_ext - nuc_th) / 0.24)
+                    old_mat = float(f.get("maturity", 0.0))
+                    if old_mat < cap - 1e-4:
+                        new_mat = min(cap, old_mat + k_asm * (1.0 - 0.35 * old_mat))
+                        f["maturity"] = new_mat
+                        any_changed = True
+                    # Gentle post-maturation hypertrophy once new aligned fibers establish tension
+                    if cur_new_ext > 0.65:
+                        old_hyp = float(f.get("hypertrophy", 1.0))
+                        t_hyp = 1.0 + (hyp_max - 1.0) * ((cur_new_ext - 0.65) / 0.35) * drug_suppress
+                        new_hyp = old_hyp + (t_hyp - old_hyp) * min(1.0, 0.028 * strain_scale * dt)
+                        if abs(new_hyp - old_hyp) > 1e-4:
+                            f["hypertrophy"] = float(new_hyp)
+                            any_changed = True
+
+                # 4. Update transverse arcs maturity
+                for arc in cell["arcs"]:
+                    gen = arc.get("generation", 0)
+                    target_a = rem["old_ext"] if gen == 0 else max(0.0, (cur_new_ext - 0.30) / 0.70)
+                    if abs(arc.get("maturity", 1.0) - target_a) > 1e-4:
+                        arc["maturity"] = float(target_a)
+                        any_changed = True
+
+            # 2b. Reinforcement & subtle partial-remodeling path (aligned / stellate cells)
+            elif reinf is not None:
+                prog = float(reinf["progress"])
+                k_prog = 0.022 * strain_scale * rate_scale * drug_suppress * dt
+                next_prog = min(1.0, prog + k_prog * (1.08 - 0.45 * prog))
+                if abs(next_prog - prog) > 1e-4:
+                    reinf["progress"] = next_prog
+                    any_changed = True
+
+                bud_ext = float(reinf["bud_ext"])
+                k_bud = 0.021 * strain_scale * rate_scale * drug_suppress * dt
+                next_bud = min(1.0, bud_ext + k_bud * (1.05 - 0.42 * bud_ext))
+                if abs(next_bud - bud_ext) > 1e-4:
+                    reinf["bud_ext"] = next_bud
+                    any_changed = True
+
+                # Smoothly evolve per-lobe radial multipliers (retract off-axis wings, elongate aligned poles)
+                cur_mults = reinf["lobe_mults"]
+                targ_mults = reinf["lobe_target_mults"]
+                for i_lb in range(len(cur_mults)):
+                    cm = float(cur_mults[i_lb])
+                    tm = float(targ_mults[i_lb])
+                    if tm < cm:
+                        # Off-axis retraction proceeds gently with stretch & FA disassembly
+                        k_lb = (0.023 * strain_scale * rate_scale + (0.03 * self._drug_effect if is_depol_drug else 0.0)) * dt
+                    else:
+                        # Aligned axial elongation depends on active actin polymerization
+                        k_lb = 0.021 * strain_scale * rate_scale * drug_suppress * dt
+                    nm_val = cm + (tm - cm) * min(1.0, k_lb)
+                    if abs(nm_val - cm) > 1e-4:
+                        cur_mults[i_lb] = float(nm_val)
+                        any_changed = True
+
+                # Nucleate & polymerize fresh substrate-anchored parallel reinforcement fibers IN PLACE
+                cur_prog = reinf["progress"]
+                k_asm = 0.062 * strain_scale * rate_scale * drug_suppress * dt
+                for f in cell["fibers"]:
+                    if f.get("generation", 0) != 1:
+                        continue
+                    nuc_th = float(f.get("nucleation_ext", 0.20))
+                    if cur_prog < nuc_th:
+                        continue
+                    cap = min(1.0, (cur_prog - nuc_th) / 0.24)
+                    old_mat = float(f.get("maturity", 0.0))
+                    if old_mat < cap - 1e-4:
+                        new_mat = min(cap, old_mat + k_asm * (1.0 - 0.35 * old_mat))
+                        f["maturity"] = new_mat
+                        any_changed = True
+                    if cur_prog > 0.60:
+                        old_hyp = float(f.get("hypertrophy", 1.0))
+                        t_hyp = 1.0 + (hyp_max - 1.0) * 0.65 * ((cur_prog - 0.60) / 0.40) * drug_suppress
+                        new_hyp = old_hyp + (t_hyp - old_hyp) * min(1.0, 0.025 * strain_scale * dt)
+                        if abs(new_hyp - old_hyp) > 1e-4:
+                            f["hypertrophy"] = float(new_hyp)
+                            any_changed = True
+
+                # Fade misaligned transverse arcs (which run perpendicular to base_angle, i.e. along stretch!)
+                for arc in cell["arcs"]:
+                    if arc.get("generation", 0) != 0:
+                        continue
+                    arc_orient = (float(arc.get("frame_angle", cell.get("base_angle", cell["angle"]))) + math.pi / 2.0) % math.pi
+                    arc_mis = abs(math.sin(_nematic_diff(arc_orient, target_perp)))
+                    if arc_mis > 0.30:
+                        old_a = float(arc.get("maturity", 1.0))
+                        target_a = max(0.08, 0.25 * (1.0 - arc_mis))
+                        k_a = 0.042 * arc_mis * strain_scale * rate_scale * dt
+                        new_a = max(target_a, old_a - k_a * (0.40 + 0.60 * old_a))
+                        if abs(new_a - old_a) > 1e-4:
+                            arc["maturity"] = float(new_a)
+                            any_changed = True
+
+            # 5. Update focal adhesion maturity coupled to parent fibers (world coords immutable!)
+            cur_gen1_ext = (
+                rem["new_ext"] if rem is not None
+                else (reinf["progress"] if reinf is not None else 0.0)
+            )
+            for fa in cell["focal_adhesions"]:
+                pref = fa.get("fiber_ref")
+                if pref is not None:
+                    fmat = float(pref.get("maturity", 1.0))
+                    # Nascent FAs nucleate slightly ahead of stress-fiber maturation
+                    target_fa = min(1.0, fmat * 1.28) if fa.get("generation", 0) == 1 else fmat
+                else:
+                    if fa.get("generation", 0) == 0:
+                        fa_mis = abs(math.sin(_nematic_diff(fa["world_angle"], target_perp)))
+                        if fa_mis > 0.22:
+                            target_fa = max(0.0, fa.get("maturity", 1.0) - 0.045 * fa_mis * strain_scale * dt)
+                        else:
+                            target_fa = fa.get("maturity", 1.0)
+                    else:
+                        nuc_th = float(fa.get("nucleation_ext", 0.20))
+                        target_fa = min(1.0, max(0.0, (cur_gen1_ext - nuc_th) / 0.22))
+                if abs(fa.get("maturity", 1.0) - target_fa) > 1e-4:
+                    fa["maturity"] = float(target_fa)
+                    any_changed = True
+
+            # 6. Recompute effective nematic stress-fiber orientation cell["angle"]
+            sum_c = 0.0
+            sum_s = 0.0
+            for f in cell["fibers"]:
+                mat = float(f.get("maturity", 1.0))
+                if mat < 0.02:
+                    continue
+                hyp = float(f.get("hypertrophy", 1.0))
+                type_w = 1.0 if f["type"] in ("ventral", "perinuclear_cap") else 0.30
+                w = mat * hyp * f["brightness"] * max(6.0, float(f.get("length_world", 20.0))) * type_w
+                th2 = 2.0 * float(f["orientation_angle"])
+                sum_c += w * math.cos(th2)
+                sum_s += w * math.sin(th2)
+            if math.hypot(sum_c, sum_s) > 1e-6:
+                eff_ang = (0.5 * math.atan2(sum_s, sum_c)) % math.pi
+                cell["angle"] = eff_ang
 
         if any_changed:
             self._actin_dirty = True
@@ -1421,23 +3109,16 @@ class FibroblastSim(SimBase):
         """Advance simulation by one time step."""
         dt = dt or (self.fixed_dt if self.fixed_dt else 1.0)
 
-        # Read devices
         self._read_stretch()
-
-        # Z-drift accumulation
         self._accumulate_z_drift(dt)
 
-        # Temperature-scaled effective dt for kinetics
         tfactor = self._temperature_factor()
         effective_dt = dt * tfactor
 
         self._time += dt
         self._step_count += 1
 
-        # Cold-induced actin depolymerization
         self._update_cold_actin(dt)
-
-        # Mechanical stretch reorientation
         self._update_stretch_reorientation(effective_dt)
 
         if self._drug_active or self._drug_washing_out:
@@ -1445,28 +3126,68 @@ class FibroblastSim(SimBase):
             self._update_drug_effect(effective_dt)
             if abs(self._drug_effect - old_effect) > 0.001:
                 self._actin_dirty = True
+                self._bf_dirty = True
 
     def step_autonomous(self, dt: float = 1.0):
-        """Background dynamics — same as step (no SLM effects)."""
         self.step(dt)
 
-    # ----------------------------------------------------------------
-    # Ground truth
-    # ----------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Ground truth & introspection APIs
+    # ------------------------------------------------------------------
+
+    def get_orientation_order(self) -> dict:
+        """Compute nematic order parameter and mean orientation of active stress fibers."""
+        if not self._cells:
+            return {
+                "cell_nematic_order": 0.0,
+                "fiber_nematic_order": 0.0,
+                "mean_orientation_deg": 0.0,
+            }
+        c_sum = sum(math.cos(2.0 * c["angle"]) for c in self._cells)
+        s_sum = sum(math.sin(2.0 * c["angle"]) for c in self._cells)
+        cell_order = math.hypot(c_sum, s_sum) / len(self._cells)
+
+        fc_sum = 0.0
+        fs_sum = 0.0
+        fw_tot = 0.0
+        for c in self._cells:
+            for f in c["fibers"]:
+                mat = float(f.get("maturity", 1.0))
+                if mat < 0.05:
+                    continue
+                hyp = float(f.get("hypertrophy", 1.0))
+                w = mat * hyp * f["brightness"] * max(5.0, float(f.get("length_world", 20.0)))
+                th2 = 2.0 * float(f["orientation_angle"])
+                fc_sum += w * math.cos(th2)
+                fs_sum += w * math.sin(th2)
+                fw_tot += w
+        if fw_tot > 1e-6:
+            fiber_order = math.hypot(fc_sum, fs_sum) / fw_tot
+            mean_orient = math.degrees((0.5 * math.atan2(fs_sum, fc_sum)) % math.pi)
+        else:
+            fiber_order = cell_order
+            mean_orient = math.degrees((0.5 * math.atan2(s_sum, c_sum)) % math.pi)
+        return {
+            "cell_nematic_order": round(float(cell_order), 4),
+            "fiber_nematic_order": round(float(fiber_order), 4),
+            "mean_orientation_deg": round(float(mean_orient), 1),
+        }
 
     def get_ground_truth(self) -> dict:
         """Return ground truth for all cells."""
         cells = []
         for i, cell in enumerate(self._cells):
-            # Count fiber subtypes
-            fiber_counts = {t: 0 for t in
-                            ("ventral", "dorsal", "perinuclear_cap")}
-            arc_count = 0
+            fiber_counts = {t: 0 for t in ("ventral", "dorsal", "perinuclear_cap")}
+            active_fibers = 0
             for f in cell["fibers"]:
+                if float(f.get("maturity", 1.0)) < 0.05:
+                    continue
+                active_fibers += 1
                 ft = f.get("type", "ventral")
                 if ft in fiber_counts:
                     fiber_counts[ft] += 1
-            arc_count = len(cell.get("arcs", []))
+            arc_count = sum(1 for a in cell.get("arcs", []) if float(a.get("maturity", 1.0)) >= 0.05)
+            fa_count = sum(1 for fa in cell["focal_adhesions"] if float(fa.get("maturity", 1.0)) >= 0.05)
             cells.append({
                 "id": i,
                 "cx": round(cell["cx"], 1),
@@ -1474,12 +3195,12 @@ class FibroblastSim(SimBase):
                 "angle_deg": round(math.degrees(cell["angle"]), 1),
                 "length": round(cell["length"], 1),
                 "width": round(cell["width"], 1),
-                "n_fibers": len(cell["fibers"]),
+                "n_fibers": active_fibers,
                 "n_ventral": fiber_counts["ventral"],
                 "n_dorsal": fiber_counts["dorsal"],
                 "n_perinuclear_cap": fiber_counts["perinuclear_cap"],
                 "n_transverse_arcs": arc_count,
-                "n_focal_adhesions": len(cell["focal_adhesions"]),
+                "n_focal_adhesions": fa_count,
                 "has_lamellipodium": cell["has_lamellipodium"],
             })
         gt = {
@@ -1504,34 +3225,32 @@ class FibroblastSim(SimBase):
             "cold_actin_loss": round(self._cold_actin_loss, 3),
         }
         if self._stretch_strain > 0:
+            order_info = self.get_orientation_order()
             angles = [math.degrees(c["angle"]) for c in self._cells]
-            mean_angle = float(np.mean(angles))
-            # Circular std dev (for orientation data with 180° symmetry)
-            doubled = [2 * math.radians(a) for a in angles]
+            doubled = [2.0 * math.radians(a) for a in angles]
             R = abs(sum(complex(math.cos(d), math.sin(d)) for d in doubled)) / len(doubled)
-            circ_std = math.degrees(math.sqrt(-2 * math.log(max(R, 1e-6)))) / 2
+            circ_std = math.degrees(math.sqrt(-2.0 * math.log(max(R, 1e-6)))) / 2.0
             gt["stretch"] = {
-                "strain_pct": round(self._stretch_strain * 100, 1),
+                "strain_pct": round(self._stretch_strain * 100.0, 1),
                 "direction_deg": round(math.degrees(self._stretch_direction), 1),
-                "mean_cell_angle_deg": round(mean_angle, 1),
+                "mean_cell_angle_deg": order_info["mean_orientation_deg"],
                 "cell_angle_std_deg": round(circ_std, 1),
+                "nematic_order": order_info["fiber_nematic_order"],
             }
         return gt
 
     def get_fiber_type_stats(self) -> dict:
-        """Return aggregate fiber type statistics across all cells.
-
-        Returns counts and per-cell means for ventral, dorsal,
-        perinuclear_cap, and transverse_arc subtypes.
-        """
-        totals = {t: 0 for t in
-                  ("ventral", "dorsal", "perinuclear_cap", "transverse_arc")}
+        """Return aggregate fiber type statistics across all cells."""
+        totals = {t: 0 for t in ("ventral", "dorsal", "perinuclear_cap", "transverse_arc")}
         for cell in self._cells:
             for f in cell.get("fibers", []):
+                if float(f.get("maturity", 1.0)) < 0.05:
+                    continue
                 ft = f.get("type", "ventral")
                 totals[ft] = totals.get(ft, 0) + 1
             for a in cell.get("arcs", []):
-                totals["transverse_arc"] += 1
+                if float(a.get("maturity", 1.0)) >= 0.05:
+                    totals["transverse_arc"] += 1
         n = max(len(self._cells), 1)
         return {
             "n_cells": len(self._cells),
@@ -1547,19 +3266,17 @@ class FibroblastSim(SimBase):
         }
 
     def get_cell_positions(self) -> list:
-        """Return cell center positions as [[x,y], ...]."""
         return [[c["cx"], c["cy"]] for c in self._cells]
 
     def get_cell_orientations(self) -> list:
-        """Return cell orientations in degrees."""
         return [math.degrees(c["angle"]) for c in self._cells]
 
     def add_channel(self, name: str, image: np.ndarray, mode_id: int):
-        """Add an extra rendering channel."""
         self._extra_channels[mode_id] = {"name": name, "image": image}
 
     def reset(self, seed: int = None):
-        """Reset simulation state."""
         super().reset(seed)
         if seed is not None:
             self._noise_rng = np.random.default_rng(seed + 5555)
+        self._vp_cache.clear()
+        self._state_version += 1

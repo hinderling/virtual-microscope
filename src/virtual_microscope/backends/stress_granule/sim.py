@@ -1,21 +1,39 @@
 """Stress granule dynamics — backend-specific tissue simulation."""
 
-import numpy as np
+from __future__ import annotations
+
 import cv2
+import numpy as np
+
 from virtual_microscope.sims.voronoi.tissue_dynamics import DynamicVoronoiSim
+from virtual_microscope.sims.voronoi.voronoi import (
+    _fast_blur,
+    _get_texture_tiles,
+    _paint_quantized,
+    _tile_full,
+)
 
 
 class StressGranuleSim(DynamicVoronoiSim):
-    """DynamicVoronoiSim with G3BP1-GFP stress granule dynamics."""
+    """DynamicVoronoiSim with realistic G3BP1-GFP stress granule dynamics.
+
+    Stress granules (SGs) are cytoplasmic biomolecular condensates that
+    assemble in response to cellular stress:
+      - Chemical stress via ``Perfusion`` (``Drug`` / ``Drug_B``) or
+        ``Fluidics`` (``drug_A`` / ``drug_B``)
+      - Heat shock via ``Temperature`` (≥ 42 °C, including 42 °C preset and ≥ 43 °C)
+      - Localised optogenetic stress via ``SLM`` illumination mask
+      - Programmatic toggle via ``set_stress_granule_active(True/False)``
+    """
 
     def _apply_exposure(self, viewport, exposure, intensity):
-        """Clamped exposure scaling: fluo gets the same min(0.02*exp, 2.0)
-        cap as BF instead of the base class's unclamped 0.01*exp that silently
-        capped fluo at grey 127 at default exposure=50. Confirmed lift across
-        multiple backends (RD v3, yeast v6, calcium v5)."""
-        import numpy as np
+        """Clamped exposure scaling matching brightfield and epifluorescence range."""
         scale = min(intensity * 0.02 * exposure, 2.0)
         return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
+
+    # ──────────────────────────────────────────────────────────────────
+    # Stress granule setup & ground truth
+    # ──────────────────────────────────────────────────────────────────
 
     def enable_stress_granules(
         self,
@@ -31,24 +49,19 @@ class StressGranuleSim(DynamicVoronoiSim):
     ):
         """Enable GFP-tagged stress granule dynamics (G3BP1-GFP model).
 
-        Stress granules (SGs) are biomolecular condensates that form in the
-        cytoplasm in response to stress (arsenite, heat shock, UV). G3BP1-GFP
-        is a canonical SG marker visible as bright puncta appearing within
-        minutes of stress onset.
-
         Dynamics:
-          - Baseline: diffuse cytoplasmic GFP, 0–1 foci per cell.
-          - Under stress (``_sg_stress_active=True``): foci form stochastically
-            with probability ``formation_rate × sensitivity_i`` per step.
-          - Washout: foci dissolve with probability ``dissolution_rate`` per
-            focus per step.
+          - Baseline: diffuse cytoplasmic GFP with nuclear exclusion, 0 foci.
+          - Under stress (Perfusion Drug, Fluidics drug_A/drug_B, Temperature
+            ≥ 42 °C heat shock, SLM mask, or ``set_stress_granule_active(True)``):
+            heterogeneous perinuclear condensates nucleate stochastically.
+          - Washout: foci dissolve exponentially at ``dissolution_rate``.
 
         Args:
             core: Optional UniMMCore — registers 'granule-channel' (GFP).
-            foci_radius_range: (min, max) granule radius in world px.
+            foci_radius_range: (min, max) nominal granule radius in world px.
             max_foci_per_cell: Maximum foci count per cell.
-            formation_rate: Per-stressed-cell probability of new focus per step.
-            dissolution_rate: Per-focus dissolution probability per step (washout).
+            formation_rate: Per-stressed-cell expected new foci per step.
+            dissolution_rate: Per-focus dissolution rate per step (washout).
             intensity_mean/std: Peak GFP brightness per focus (0–255).
             heterogeneity: Cell-to-cell variation in stress sensitivity (σ rel.).
             baseline_foci: Initial foci per cell (0 = fully pre-stress).
@@ -59,19 +72,39 @@ class StressGranuleSim(DynamicVoronoiSim):
         rng = self.rng
 
         self._sg_stress_active = False
-        self._sg_formation_rate = formation_rate
-        self._sg_dissolution_rate = dissolution_rate
-        self._sg_max_foci = max_foci_per_cell
-        self._sg_radius_range = foci_radius_range
-        self._sg_intensity_mean = intensity_mean
-        self._sg_intensity_std = intensity_std
+        self._sg_manual_stress = False
+        self._sg_formation_rate = float(formation_rate)
+        self._sg_dissolution_rate = float(dissolution_rate)
+        self._sg_max_foci = int(max_foci_per_cell)
+        self._sg_radius_range = tuple(foci_radius_range)
+        self._sg_intensity_mean = float(intensity_mean)
+        self._sg_intensity_std = float(intensity_std)
+        self._sg_heterogeneity = float(heterogeneity)
+        self._sg_step_dt = None
 
-        # Per-cell stress sensitivity (heterogeneity in SG response)
-        raw_sens = 1.0 + rng.normal(0, heterogeneity, self.n_cells)
-        self._sg_sensitivity = np.clip(raw_sens, 0.2, 1.8).astype(np.float32)
+        # Per-cell stress sensitivity (heterogeneity in SG assembly kinetics)
+        raw_sens = 1.0 + rng.normal(0.0, heterogeneity, self.n_cells)
+        self._sg_sensitivity = np.clip(raw_sens, 0.25, 1.85).astype(np.float32)
+
+        # Per-cell baseline G3BP1-GFP expression heterogeneity (~2.5-3x lognormal spread)
+        expr_rng = np.random.default_rng(int(self.seed) + 51827)
+        self._sg_cell_brightness = np.clip(
+            expr_rng.lognormal(mean=0.0, sigma=0.35, size=self.n_cells),
+            0.38, 2.05,
+        ).astype(np.float32)
+
+        # Per-cell preferred perinuclear clustering hotspot angles (1-2 crescents per cell)
+        self._sg_cluster_angles = expr_rng.uniform(
+            0.0, 2.0 * np.pi, (self.n_cells, 2)
+        ).astype(np.float32)
+
+        # Track last nucleus centers so foci advect cleanly with moving cells
+        self._sg_last_nuc_centers = np.array(
+            [self._nuc_center(i) for i in range(self.n_cells)], dtype=np.float64
+        )
 
         # Initialise foci (list-of-lists)
-        self._sg_cells = []
+        self._sg_cells: list[list[dict]] = []
         for i in range(self.n_cells):
             cell_foci = []
             if baseline_foci > 0:
@@ -82,9 +115,12 @@ class StressGranuleSim(DynamicVoronoiSim):
             self._sg_cells.append(cell_foci)
 
         self._sg_mode_id = None
+        self._sg_bg_cache = None
+        self._sg_dirty = True
 
         # Render initial GFP image and register channel
         sg_img = self._render_stress_granules_full()
+        self._sg_dirty = False
         mode_id = self.add_channel(
             "granule", sg_img,
             filter_label="TagGFP2(483/506)", led_label="GREEN",
@@ -97,160 +133,179 @@ class StressGranuleSim(DynamicVoronoiSim):
             core.defineConfig("Channel", "granule-channel",
                               "Filter Wheel", "Label", "TagGFP2(483/506)")
 
-        # Register hooks
-        self._step_hooks.append(self._apply_stress_granules)
+        # Register hooks (avoid duplicate registration on repeated calls)
+        if self._apply_stress_granules not in self._step_hooks:
+            self._step_hooks.append(self._apply_stress_granules)
+        if self._sg_on_divide not in self._divide_hooks:
+            self._divide_hooks.append(self._sg_on_divide)
         self._render_hooks[self._sg_mode_id] = self._render_stress_granules_full
 
         return mode_id
 
-    def _sg_new_focus(self, cell_idx: int):
-        """Place a new stress granule in the cytoplasm of cell_idx.
-
-        Returns a dict {x, y, r, intensity} or None if placement fails.
-        """
-        rng = self.rng
-        i = cell_idx
-        cx, cy = float(self.centers[i][0]), float(self.centers[i][1])
-        cell_r = float(np.sqrt(self.cell_areas[i] / np.pi)) if hasattr(self, 'cell_areas') else 30.0
-        nuc_r = float(self.nucleus_radii[i]) if hasattr(self, 'nucleus_radii') else cell_r * 0.3
-        existing = self._sg_cells[i]
-
-        for _ in range(40):
-            angle = float(rng.uniform(0, 2 * np.pi))
-            r_place = float(rng.uniform(nuc_r * 1.1, cell_r * 0.82))
-            fx = cx + r_place * np.cos(angle)
-            fy = cy + r_place * np.sin(angle)
-            fx = float(np.clip(fx, 2, self.width - 2))
-            fy = float(np.clip(fy, 2, self.height - 2))
-            fr = float(rng.uniform(self._sg_radius_range[0], self._sg_radius_range[1]))
-            intensity = float(np.clip(
-                rng.normal(self._sg_intensity_mean, self._sg_intensity_std),
-                120, 255,
-            ))
-            # Check overlap with existing foci
-            overlap = False
-            for ef in existing:
-                d = np.sqrt((fx - ef['x'])**2 + (fy - ef['y'])**2)
-                if d < fr + ef['r'] + 1.0:
-                    overlap = True
-                    break
-            if not overlap:
-                return {'x': fx, 'y': fy, 'r': fr, 'intensity': intensity}
-        return None
-
-    def _apply_stress_granules(self, dt: float = 1.0):
-        """Update stress granule state based on current stress flag.
-
-        Called every step(). Forms new foci when stressed, dissolves foci
-        during washout. Re-renders the granule channel.
-        """
-        if not hasattr(self, '_sg_cells') or self._sg_mode_id is None:
+    def _sg_on_divide(self, parent_idx: int) -> None:
+        """Extend stress granule per-cell arrays when a cell divides."""
+        if not hasattr(self, "_sg_cells"):
             return
-
         rng = self.rng
-        changed = False
+        new_sens = float(np.clip(1.0 + rng.normal(0.0, self._sg_heterogeneity), 0.25, 1.85))
+        self._sg_sensitivity = np.concatenate(
+            [self._sg_sensitivity, np.array([new_sens], dtype=np.float32)]
+        )
+        parent_b = float(self._sg_cell_brightness[parent_idx])
+        new_b = float(np.clip(parent_b * rng.lognormal(0.0, 0.12), 0.38, 2.05))
+        self._sg_cell_brightness = np.concatenate(
+            [self._sg_cell_brightness, np.array([new_b], dtype=np.float32)]
+        )
+        new_ang = rng.uniform(0.0, 2.0 * np.pi, (1, 2)).astype(np.float32)
+        self._sg_cluster_angles = np.vstack([self._sg_cluster_angles, new_ang])
+        self._sg_cells.append([])
+        idx = self.n_cells - 1
+        nc = np.array([self._nuc_center(idx)], dtype=np.float64)
+        self._sg_last_nuc_centers = np.vstack([self._sg_last_nuc_centers, nc])
+        self._sg_bg_cache = None
+        self._sg_dirty = True
 
-        for i in range(self.n_cells):
-            if not self.alive[i]:
-                continue
+    def _ensure_sg_cell_arrays(self) -> None:
+        """Ensure per-cell SG arrays cover ``self.n_cells`` (handles _divide path)."""
+        if not hasattr(self, "_sg_cells"):
+            return
+        cur = len(self._sg_cells)
+        if cur >= self.n_cells:
+            return
+        n_add = self.n_cells - cur
+        rng = self.rng
+        self._sg_sensitivity = np.concatenate([
+            self._sg_sensitivity,
+            np.clip(
+                1.0 + rng.normal(0.0, self._sg_heterogeneity, n_add), 0.25, 1.85
+            ).astype(np.float32),
+        ])
+        self._sg_cell_brightness = np.concatenate([
+            self._sg_cell_brightness,
+            np.clip(rng.lognormal(0.0, 0.35, n_add), 0.38, 2.05).astype(np.float32),
+        ])
+        self._sg_cluster_angles = np.vstack([
+            self._sg_cluster_angles,
+            rng.uniform(0.0, 2.0 * np.pi, (n_add, 2)).astype(np.float32),
+        ])
+        for _ in range(n_add):
+            self._sg_cells.append([])
+        new_nc = np.array(
+            [self._nuc_center(i) for i in range(cur, self.n_cells)], dtype=np.float64
+        )
+        self._sg_last_nuc_centers = np.vstack([self._sg_last_nuc_centers, new_nc])
+
+    # ──────────────────────────────────────────────────────────────────
+    # Stress-source synchronization (Perfusion, Fluidics, Temperature, SLM, Manual)
+    # ──────────────────────────────────────────────────────────────────
+
+    def _is_perfusion_drug_active(self) -> bool:
+        """True when Perfusion device is delivering a chemical stressor."""
+        perf = self.state_devices.get("Perfusion")
+        if not isinstance(perf, dict):
+            return False
+        state = str(perf.get("state", "0"))
+        label = str(perf.get("label", perf.get("Label", "")))
+        return state in ("4", "5") or label in ("Drug", "Drug_B")
+
+    def _is_fluidics_drug_active(self) -> bool:
+        """True when Fluidics device has an arrived drug reagent."""
+        fl = self.state_devices.get("Fluidics")
+        if not isinstance(fl, dict):
+            return False
+        label = str(fl.get("label", fl.get("Label", "buffer")))
+        if label not in ("drug_A", "drug_B"):
+            return False
+        arrived_at = getattr(self, "_fluidics_arrived_at", 0.0)
+        return self._time >= arrived_at
+
+    def _is_heat_shock_active(self) -> bool:
+        """True when stage-top incubator temperature is in heat-shock range (≥ 42 °C)."""
+        return self._get_temperature() >= 42.0
+
+    def _sync_sg_stress_state(self) -> None:
+        """Combine all global stress triggers without letting idle Fluidics clobber Perfusion."""
+        if not hasattr(self, "_sg_stress_active"):
+            return
+        self._sg_stress_active = bool(
+            getattr(self, "_sg_manual_stress", False)
+            or self._is_perfusion_drug_active()
+            or self._is_fluidics_drug_active()
+            or self._is_heat_shock_active()
+        )
+
+    def _sync_perfusion_drug_state(self, dt: float = 1.0):
+        super()._sync_perfusion_drug_state(dt)
+        self._sync_sg_stress_state()
+
+    def _sync_fluidics_state(self, dt: float = 1.0):
+        super()._sync_fluidics_state(dt)
+        # Re-resolve combined SG stress so default Fluidics="buffer" never
+        # clobbers Perfusion="Drug", Temperature heat-shock, or manual override.
+        self._sync_sg_stress_state()
+
+    def step(self, dt: float = 1.0):
+        self._sg_step_dt = float(dt)
+        try:
+            super().step(dt=dt)
+        finally:
+            self._sg_step_dt = None
+
+    def step_autonomous(self, dt: float = 1.0):
+        self._sg_step_dt = float(dt)
+        try:
+            super().step_autonomous(dt=dt)
+        finally:
+            self._sg_step_dt = None
+
+    def _recompute_tissue(self):
+        """Recompute Voronoi geometry, advect existing foci with cells, mark SG dirty."""
+        super()._recompute_tissue()
+        if hasattr(self, "_sg_cells"):
+            self._ensure_sg_cell_arrays()
+            self._advect_sg_foci()
+            self._sg_bg_cache = None
+            self._sg_dirty = True
+
+    def _advect_sg_foci(self) -> None:
+        """Keep stress granules locked to their host cell's perinuclear cytoplasm."""
+        n = min(self.n_cells, len(self._sg_cells), len(self._sg_last_nuc_centers))
+        for i in range(n):
+            ncx, ncy = self._nuc_center(i)
+            old_x, old_y = self._sg_last_nuc_centers[i]
+            dx = ncx - old_x
+            dy = ncy - old_y
+            self._sg_last_nuc_centers[i, 0] = ncx
+            self._sg_last_nuc_centers[i, 1] = ncy
             foci = self._sg_cells[i]
-            sens = float(self._sg_sensitivity[i])
-
-            if self._sg_stress_active:
-                # Stochastic formation (capped)
-                if len(foci) < self._sg_max_foci:
-                    prob = self._sg_formation_rate * sens * dt
-                    if float(rng.random()) < prob:
-                        foc = self._sg_new_focus(i)
-                        if foc is not None:
-                            foci.append(foc)
-                            changed = True
-            else:
-                # Stochastic dissolution
-                if foci:
-                    survive = [
-                        f for f in foci
-                        if float(rng.random()) >= self._sg_dissolution_rate * dt
-                    ]
-                    if len(survive) < len(foci):
-                        self._sg_cells[i] = survive
-                        changed = True
-
-        if changed:
-            # Update cached channel image in _extra_channels dict
-            new_img = self._render_stress_granules_full()
-            if hasattr(self, '_extra_channels') and self._sg_mode_id in self._extra_channels:
-                self._extra_channels[self._sg_mode_id]['image'] = new_img
-
-    def _render_stress_granules_full(self) -> np.ndarray:
-        """Render G3BP1-GFP channel: diffuse cytoplasmic + bright puncta.
-
-        Cytoplasm dim (G3BP1 diffuse ~30 intensity), nucleus excluded (~15),
-        foci bright (peak ~200). Uses cv2.circle + Gaussian blur.
-        """
-        from scipy.ndimage import gaussian_filter
-        s = self.internal_scale
-        buf = np.zeros((self._ih, self._iw), dtype=np.float32)
-
-        # --- Diffuse cytoplasmic GFP background ---
-        cyto_level = 35.0
-        nuc_level = 12.0
-
-        # Paint each alive cell's cytoplasm dim and nucleus very dim
-        for i in range(self.n_cells):
-            if not self.alive[i]:
+            if not foci or (abs(dx) < 1e-6 and abs(dy) < 1e-6):
                 continue
-            cx_i = int(round(float(self.centers[i][0]) * s))
-            cy_i = int(round(float(self.centers[i][1]) * s))
-            cell_r = float(np.sqrt(self.cell_areas[i] / np.pi)) if hasattr(self, 'cell_areas') else 30.0
-            nuc_r = float(self.nucleus_radii[i]) if hasattr(self, 'nucleus_radii') else cell_r * 0.3
-            cr_i = int(round(cell_r * s))
-            nr_i = max(2, int(round(nuc_r * s)))
-            if cr_i > 0:
-                cv2.circle(buf, (cx_i, cy_i), cr_i, cyto_level, -1)
-            if nr_i > 0:
-                cv2.circle(buf, (cx_i, cy_i), nr_i, nuc_level, -1)
-
-        # --- Stress granule puncta (bright) ---
-        if hasattr(self, '_sg_cells'):
-            for cell_foci in self._sg_cells:
-                for f in cell_foci:
-                    fx_i = int(round(f['x'] * s))
-                    fy_i = int(round(f['y'] * s))
-                    fr_i = max(2, int(round(f['r'] * s)))
-                    if 0 <= fx_i < self._iw and 0 <= fy_i < self._ih:
-                        cv2.circle(buf, (fx_i, fy_i), fr_i,
-                                   float(f['intensity']), -1)
-
-        # PSF blur
-        sigma = max(0.5 * s, 1.0)
-        if buf.max() > 0:
-            buf = gaussian_filter(buf, sigma=sigma)
-
-        img_g = np.clip(buf, 0, 255).astype(np.uint8)
-        return cv2.merge([img_g, img_g, img_g])
+            for f in foci:
+                f["x"] = float(np.clip(f["x"] + dx, 1.5, self.width - 1.5))
+                f["y"] = float(np.clip(f["y"] + dy, 1.5, self.height - 1.5))
 
     def set_stress_granule_active(self, active: bool):
-        """Set whether arsenite/heat stress is active (triggers SG formation)."""
-        if hasattr(self, '_sg_stress_active'):
-            self._sg_stress_active = active
+        """Programmatically toggle global arsenite/heat stress."""
+        if hasattr(self, "_sg_stress_active"):
+            self._sg_manual_stress = bool(active)
+            self._sync_sg_stress_state()
 
     def get_stress_granule_state(self) -> dict:
-        """Return ground truth stress granule statistics.
-
-        Returns:
-            dict with per-cell foci counts, n_stressed (≥3 foci), mean_foci.
-        """
-        if not hasattr(self, '_sg_cells'):
+        """Return ground truth stress granule statistics."""
+        if not hasattr(self, "_sg_cells"):
             return {"enabled": False}
-        counts = [len(self._sg_cells[i]) for i in range(self.n_cells)
-                  if self.alive[i]]
+        self._ensure_sg_cell_arrays()
+        counts = [
+            len(self._sg_cells[i])
+            for i in range(self.n_cells)
+            if self.alive[i]
+        ]
         n_stressed = sum(1 for c in counts if c >= 3)
         return {
             "enabled": True,
             "stress_active": bool(self._sg_stress_active),
             "n_alive": len(counts),
-            "n_stressed_cells": n_stressed,  # ≥3 foci
+            "n_stressed_cells": n_stressed,
             "stress_fraction": round(n_stressed / max(1, len(counts)), 3),
             "mean_foci_per_cell": round(float(np.mean(counts)), 2) if counts else 0.0,
             "total_foci": int(sum(counts)),
@@ -258,69 +313,461 @@ class StressGranuleSim(DynamicVoronoiSim):
         }
 
     # ──────────────────────────────────────────────────────────────────
-    # Sensor-level camera grain for the granule extra channel (v3)
+    # Condensate nucleation & kinetics
     # ──────────────────────────────────────────────────────────────────
-    #
-    # The granule channel is registered via ``add_channel()`` and reads
-    # straight from ``_extra_channels[mode_id]['image']``. The base-class
-    # template's ``_apply_pipeline`` step is a no-op for this mode (the
-    # OpticalPipeline only knows about modes 0/1/2), so any per-pixel
-    # noise stamped at internal_scale gets ~4× damped by the bilinear
-    # downsample and the dark areas read as a flat dead-black band.
-    #
-    # Real GFP-G3BP1 epifluorescence acquisitions (Kedersha & Anderson
-    # 2002 reviews; Glauninger et al 2022 Mol Cell Fig 2; Markmiller
-    # et al 2018 Cell Fig 1) show ~1-2% dark-frame grain over the
-    # camera dynamic range — on uint8 that's ~1-2 counts RMS — plus a
-    # column-wise FPN stripe characteristic of sCMOS line readout.
-    #
-    # We mirror the FUCCI fix (commit 7a82100): apply at viewport scale
-    # in ``_finalize_output``, gate on ``self.mode == _sg_mode_id`` so
-    # phase-contrast / DAPI / membrane stay handled by the parent
-    # pipeline.
 
-    def _make_sg_fpn(self, shape) -> np.ndarray:
-        """Cached fixed-pattern dark-frame texture at viewport resolution."""
+    def _sg_new_focus(self, cell_idx: int) -> dict | None:
+        """Nucleate a heterogeneous, organically shaped stress granule in cell_idx.
+
+        Strictly confined inside the cell's warped organic polygon and outside
+        its elliptical nucleus. Preferentially enriched in perinuclear clusters,
+        with lognormal size distribution spanning sub-resolution micro-puncta
+        to irregular/lobed coalesced macro-granules.
+        """
+        rng = self.rng
+        i = cell_idx
+        if i >= len(self.render_polygons):
+            return None
+        poly = self.render_polygons[i]
+        if len(poly) < 3:
+            return None
+        poly_f32 = np.asarray(poly, dtype=np.float32)
+
+        ncx, ncy = self._nuc_center(i)
+        cell_r = (
+            float(np.sqrt(self.cell_areas[i] / np.pi))
+            if hasattr(self, "cell_areas") else 30.0
+        )
+        nuc_r = (
+            max(3.0, float(self.nucleus_radii[i]))
+            if hasattr(self, "nucleus_radii") else cell_r * 0.3
+        )
+        asp = float(self._nuc_aspect[i])
+        ori = float(self._nuc_orient[i])
+        co, so = float(np.cos(ori)), float(np.sin(ori))
+
+        # Scale visual radius smoothly with cell size so granule-to-nucleus
+        # proportions remain realistic across cell densities (n_cells=30..120).
+        size_scale = float(np.clip(cell_r / 42.0, 0.55, 1.12))
+        rmin, rmax = self._sg_radius_range
+        r_lo = max(0.50, rmin * 0.28 * size_scale)
+        r_hi = max(r_lo + 0.8, rmax * 0.78 * size_scale)
+        log_mu = float(np.log(max(rmin * 0.50 * size_scale, 0.50)))
+        log_sigma = 0.56
+
+        existing = self._sg_cells[i]
+        hot_angles = self._sg_cluster_angles[i]
+        cell_expr = float(self._sg_cell_brightness[i])
+
+        for _ in range(45):
+            # Lognormal radius: rich constellation of crisp tiny puncta,
+            # medium oval granules, and occasional irregular macro-granules.
+            fr = float(np.clip(np.exp(rng.normal(log_mu, log_sigma)), r_lo, r_hi))
+
+            # Angular placement: 62% biased toward perinuclear crescent hotspots
+            if float(rng.random()) < 0.62:
+                base_ang = float(hot_angles[0 if rng.random() < 0.65 else 1])
+                theta = base_ang + float(rng.normal(0.0, 0.78))
+            else:
+                theta = float(rng.uniform(0.0, 2.0 * np.pi))
+
+            # Radial placement in nuclear-ellipse normalized coordinates:
+            # 76% perinuclear ring (just outside nuclear envelope), 24% mid-cytoplasm
+            min_norm = 1.12 + (fr * 0.55) / max(nuc_r, 3.0)
+            if float(rng.random()) < 0.76:
+                r_norm = float(rng.uniform(min_norm, max(min_norm + 0.20, 1.78)))
+            else:
+                max_norm = max(min_norm + 0.35, min(2.85, (cell_r * 0.90) / max(nuc_r, 3.0)))
+                r_norm = float(rng.uniform(min(1.68, max_norm - 0.1), max_norm))
+
+            lx = r_norm * (nuc_r * asp) * float(np.cos(theta))
+            ly = r_norm * nuc_r * float(np.sin(theta))
+            fx = ncx + lx * co - ly * so
+            fy = ncy + lx * so + ly * co
+
+            if not (2.0 <= fx <= self.width - 2.0 and 2.0 <= fy <= self.height - 2.0):
+                continue
+
+            # Strictly inside this cell's warped organic polygon (with cortical margin)
+            edge_dist = cv2.pointPolygonTest(poly_f32, (float(fx), float(fy)), True)
+            if edge_dist < max(1.6, fr * 0.90):
+                continue
+
+            # Soft overlap check (allow slight proximity for realistic condensate clusters)
+            overlap = False
+            for ef in existing:
+                d = float(np.hypot(fx - ef["x"], fy - ef["y"]))
+                if d < (fr + ef["r"]) * 0.68:
+                    overlap = True
+                    break
+            if overlap:
+                continue
+
+            # Size-coupled brightness spanning ~3-4x dynamic range (unclipped 3D cores)
+            size_norm = (fr - r_lo) / max(r_hi - r_lo, 1e-6)
+            bright_mean = (
+                self._sg_intensity_mean
+                * (0.58 + 0.62 * size_norm)
+                * (0.80 + 0.26 * min(cell_expr, 1.6))
+            )
+            intensity = float(np.clip(
+                rng.normal(bright_mean, self._sg_intensity_std * 1.1),
+                75.0, 250.0,
+            ))
+
+            # Organic shape: elongated oval + optional fused lobes for larger condensates
+            f_aspect = float(np.clip(1.0 + rng.exponential(0.26), 1.0, 1.75))
+            f_angle = float(rng.uniform(0.0, 180.0))
+            lobes = []
+            if fr >= r_lo + 0.32 * (r_hi - r_lo) and float(rng.random()) < 0.72:
+                n_lobes = 1 if float(rng.random()) < 0.65 else 2
+                for _ in range(n_lobes):
+                    l_ang = float(rng.uniform(0.0, 2.0 * np.pi))
+                    l_dist = fr * float(rng.uniform(0.42, 0.80))
+                    l_rad = fr * float(rng.uniform(0.45, 0.74))
+                    l_rel = float(rng.uniform(0.70, 0.94))
+                    lobes.append((
+                        l_dist * float(np.cos(l_ang)),
+                        l_dist * float(np.sin(l_ang)),
+                        l_rad,
+                        l_rel,
+                    ))
+
+            return {
+                "x": float(fx),
+                "y": float(fy),
+                "r": fr,
+                "intensity": intensity,
+                "aspect": f_aspect,
+                "angle": f_angle,
+                "lobes": lobes,
+            }
+
+        return None
+
+    def _apply_stress_granules(self, dt: float = 1.0):
+        """Update stress granule state based on global + SLM stress triggers.
+
+        Marks the SG channel dirty when foci change; actual rendering is
+        deferred lazily until ``_render_for_mode`` or ``_render_stress_granules_full``.
+        """
+        if not hasattr(self, "_sg_cells") or self._sg_mode_id is None:
+            return
+
+        self._ensure_sg_cell_arrays()
+        self._sync_sg_stress_state()
+
+        raw_dt = float(self._sg_step_dt) if self._sg_step_dt is not None else float(dt)
+        if raw_dt <= 0.0:
+            return
+
+        temp = self._get_temperature()
+        heat_shock = temp >= 42.0
+        if heat_shock:
+            sg_dt = raw_dt * (1.25 + 0.15 * min(temp - 42.0, 5.0))
+        elif temp >= 18.0:
+            sg_dt = max(float(dt), raw_dt * 0.75)
+        else:
+            sg_dt = float(dt)
+
+        stim_mask = getattr(self, "_stim_mask", None)
+        rng = self.rng
+        changed = False
+        global_stress = bool(self._sg_stress_active)
+
+        for i in range(self.n_cells):
+            if not self.alive[i]:
+                continue
+
+            slm_hit = False
+            if stim_mask is not None:
+                cx, cy = self.cell_centroids[i]
+                px = int(np.clip(round(float(cx)), 0, self.width - 1))
+                py = int(np.clip(round(float(cy)), 0, self.height - 1))
+                slm_hit = bool(stim_mask[py, px])
+
+            foci = self._sg_cells[i]
+            if global_stress or slm_hit:
+                if len(foci) < self._sg_max_foci:
+                    eff_dt = max(sg_dt, raw_dt) if slm_hit else sg_dt
+                    sens = float(self._sg_sensitivity[i])
+                    lam = self._sg_formation_rate * sens * eff_dt
+                    n_new = int(rng.poisson(max(0.0, lam)))
+                    n_new = min(n_new, self._sg_max_foci - len(foci))
+                    for _ in range(n_new):
+                        foc = self._sg_new_focus(i)
+                        if foc is not None:
+                            foci.append(foc)
+                            changed = True
+            else:
+                if foci:
+                    p_survive = float(np.exp(-self._sg_dissolution_rate * sg_dt))
+                    survive = [f for f in foci if float(rng.random()) < p_survive]
+                    if len(survive) < len(foci):
+                        self._sg_cells[i] = survive
+                        changed = True
+
+        if changed:
+            self._sg_dirty = True
+
+    # ──────────────────────────────────────────────────────────────────
+    # Fast organic G3BP1-GFP epifluorescence renderer
+    # ──────────────────────────────────────────────────────────────────
+
+    def _build_sg_cyto_background(self) -> np.ndarray:
+        """Render diffuse cytoplasmic G3BP1-GFP confined to organic cell polygons
+        with soft oval nuclear exclusion, subtle intercellular cortical seams,
+        per-cell expression heterogeneity, and fine cytoplasmic granularity.
+
+        Computed at half internal resolution (≤ 2 px/world) for ~6× faster
+        background generation, then smoothly upsampled to internal resolution.
+        """
+        s_full = float(self.internal_scale)
+        h_full, w_full = self._ih, self._iw
+        # Diffuse cytoplasm is band-limited by the widefield PSF (~1 world px),
+        # so building at <= 2 px/world gives identical optics at 1/4 pixel cost.
+        bg_scale = min(2, max(1, int(self.internal_scale)))
+        s = float(bg_scale)
+        h = self.height * bg_scale
+        w = self.width * bg_scale
+
+        renderable = getattr(self, "_renderable", None)
+        self._ensure_cell_looks()
+        self._ensure_sg_cell_arrays()
+        tiles = _get_texture_tiles(bg_scale)
+        tile_n = tiles["n"]
+
+        polys = []
+        anchors = []
+        expr_vals = []
+
+        for i, poly in enumerate(self.render_polygons[: self.n_cells]):
+            if len(poly) < 3 or not self.alive[i]:
+                continue
+            if renderable is not None and not renderable[i]:
+                continue
+            polys.append(np.rint(poly * s).astype(np.int32))
+            anchors.append(self.cell_centroids[i] * s)
+            expr_vals.append(float(self._sg_cell_brightness[i]))
+
+        cyto = np.full((h, w), 2.5, dtype=np.float32)
+        if not polys:
+            if (h, w) != (h_full, w_full):
+                return cv2.resize(cyto, (w_full, h_full), interpolation=cv2.INTER_LINEAR)
+            return cyto
+
+        expr_arr = np.array(expr_vals, dtype=np.float32)
+
+        # 1. Per-cell expression intensity strictly inside each organic warped polygon
+        expr_max = max(2.2, float(expr_arr.max()))
+        expr_u8 = np.zeros((h, w), dtype=np.uint8)
+        _paint_quantized(expr_u8, polys, expr_arr / expr_max, bins=32)
+        cell_expr_field = (expr_u8.astype(np.float32) * (1.0 / 255.0)) * expr_max
+
+        # 2. 3D cell thickness dome (thicker perinuclear cytoplasm, thinner cortex)
+        dome_u8 = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillPoly(dome_u8, polys, 150, lineType=cv2.LINE_AA)
+        inner_polys = [
+            np.rint(anc[None, :] + 0.66 * (p.astype(np.float32) - anc[None, :])).astype(np.int32)
+            for p, anc in zip(polys, anchors)
+        ]
+        cv2.fillPoly(dome_u8, inner_polys, 255, lineType=cv2.LINE_AA)
+        dome = _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 2.4 * s)
+
+        # 3. Soft dark intercellular cortical seams along cell boundaries
+        seam_u8 = np.zeros((h, w), dtype=np.uint8)
+        seam_t = max(1, int(round(0.85 * s)))
+        cv2.polylines(seam_u8, polys, True, 255, thickness=seam_t, lineType=cv2.LINE_AA)
+        b = max(2, int(round(1.1 * s)))
+        seam_u8[:b, :] = 0
+        seam_u8[-b:, :] = 0
+        seam_u8[:, :b] = 0
+        seam_u8[:, -b:] = 0
+        seam = _fast_blur(seam_u8.astype(np.float32) * (1.0 / 255.0), 0.72 * s)
+
+        # 4. Fine multi-scale cytoplasmic G3BP1 oligomer granularity (fast O(1) tiled noise)
+        cyto_fine = _tile_full(tiles["cyto_fine"], tile_n, h, w, ox=self.seed * 11, oy=self.seed * 17)
+        cyto_med = _tile_full(tiles["cyto_med"], tile_n, h, w, ox=self.seed * 29, oy=self.seed * 31)
+        tex_mod = np.clip(1.0 + 0.085 * cyto_med + 0.16 * cyto_fine, 0.65, 1.42)
+
+        # Assemble diffuse cytoplasmic pool (~24-68 ADU across cell expression spread)
+        cell_mask = (expr_u8 > 0).astype(np.float32)
+        diffuse = cell_expr_field * (40.0 * (0.42 + 0.58 * dome)) * tex_mod
+        diffuse *= np.clip(1.0 - 0.64 * seam, 0.22, 1.0)
+        diffuse *= cell_mask
+
+        # 5. Organic elliptical nuclear exclusion cutout (exact match to DAPI nuclei!)
+        alive_render = self.alive[: self.n_cells].copy()
+        if renderable is not None:
+            alive_render &= np.asarray(renderable[: self.n_cells], dtype=bool)
+        nuc_idxs, _, _, nuc_polys_f = self._build_nucleus_geometry(renderable=alive_render)
+        if len(nuc_idxs) > 0:
+            scale_ratio = s / s_full
+            nuc_polys_i = [np.rint(p * scale_ratio).astype(np.int32) for p in nuc_polys_f]
+            nuc_u8 = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(nuc_u8, nuc_polys_i, 255, lineType=cv2.LINE_AA)
+            nuc_mask = _fast_blur(nuc_u8.astype(np.float32) * (1.0 / 255.0), 0.90 * s)
+            np.minimum(nuc_mask, 1.0, out=nuc_mask)
+            # Exclude ~82% from nuclear interior, leaving ~18% realistic widefield
+            # out-of-focus cytoplasmic glow above/below the nucleus.
+            diffuse *= (1.0 - 0.82 * nuc_mask)
+
+        # 6. Soft optical PSF + faint widefield cytoplasmic glow
+        diffuse = _fast_blur(diffuse, 0.55 * s)
+        diffuse += 0.11 * _fast_blur(diffuse, 3.6 * s)
+        cyto += diffuse
+        np.clip(cyto, 0.0, 105.0, out=cyto)
+
+        if (h, w) != (h_full, w_full):
+            return cv2.resize(cyto, (w_full, h_full), interpolation=cv2.INTER_LINEAR)
+        return cyto
+
+    def _render_stress_granules_full(self) -> np.ndarray:
+        """Render full-tissue G3BP1-GFP epifluorescence image at internal resolution."""
+        s = float(self.internal_scale)
+        h, w = self._ih, self._iw
+
+        if getattr(self, "_sg_bg_cache", None) is None:
+            self._sg_bg_cache = self._build_sg_cyto_background()
+
+        out = self._sg_bg_cache.copy()
+
+        # Render heterogeneous 3D-domed stress granule condensates (foci)
+        foci_buf = np.zeros((h, w), dtype=np.float32)
+        has_foci = False
+        renderable = getattr(self, "_renderable", None)
+
+        if hasattr(self, "_sg_cells"):
+            for i, cell_foci in enumerate(self._sg_cells[: self.n_cells]):
+                if not cell_foci or not self.alive[i]:
+                    continue
+                if renderable is not None and not renderable[i]:
+                    continue
+                for f in cell_foci:
+                    fx = float(f["x"]) * s
+                    fy = float(f["y"]) * s
+                    fr = float(f["r"]) * s
+                    if not (0.0 <= fx < w and 0.0 <= fy < h):
+                        continue
+                    has_foci = True
+                    intensity = float(f["intensity"])
+                    aspect = float(f.get("aspect", 1.0))
+                    angle = float(f.get("angle", 0.0))
+
+                    # Sub-pixel ellipse (shift=2 -> 1/4 px precision) with 3D soft dome
+                    ax_maj = max(2, int(round(fr * aspect * 4.0)))
+                    ax_min = max(2, int(round((fr / max(aspect ** 0.5, 1.0)) * 4.0)))
+                    ctr = (int(round(fx * 4.0)), int(round(fy * 4.0)))
+
+                    # Outer soft body
+                    cv2.ellipse(
+                        foci_buf, ctr, (ax_maj, ax_min), angle, 0.0, 360.0,
+                        intensity * 0.56, -1, lineType=cv2.LINE_AA, shift=2,
+                    )
+
+                    # Fused secondary lobes for irregular/amoeboid macro-granules
+                    lobes = f.get("lobes")
+                    if lobes:
+                        for ldx, ldy, lrad, lrel in lobes:
+                            lx = fx + float(ldx) * s
+                            ly = fy + float(ldy) * s
+                            lr = max(2, int(round(float(lrad) * s * 4.0)))
+                            if 0.0 <= lx < w and 0.0 <= ly < h:
+                                lctr = (int(round(lx * 4.0)), int(round(ly * 4.0)))
+                                cv2.circle(
+                                    foci_buf, lctr, lr,
+                                    intensity * float(lrel) * 0.58, -1,
+                                    lineType=cv2.LINE_AA, shift=2,
+                                )
+                                cv2.circle(
+                                    foci_buf, lctr, max(1, int(round(lr * 0.62))),
+                                    intensity * float(lrel) * 0.94, -1,
+                                    lineType=cv2.LINE_AA, shift=2,
+                                )
+
+                    # Mid body & bright 3D condensate peak core
+                    cv2.ellipse(
+                        foci_buf, ctr,
+                        (max(1, int(round(ax_maj * 0.72))), max(1, int(round(ax_min * 0.72)))),
+                        angle, 0.0, 360.0,
+                        intensity * 0.86, -1, lineType=cv2.LINE_AA, shift=2,
+                    )
+                    cv2.ellipse(
+                        foci_buf, ctr,
+                        (max(1, int(round(ax_maj * 0.42))), max(1, int(round(ax_min * 0.42)))),
+                        angle, 0.0, 360.0,
+                        intensity, -1, lineType=cv2.LINE_AA, shift=2,
+                    )
+
+        if has_foci:
+            # Diffraction-limited PSF + widefield out-of-focus glow halo
+            psf_sigma = max(0.56 * s, 1.0)
+            foci_psf = _fast_blur(foci_buf, psf_sigma)
+            foci_halo = 0.24 * _fast_blur(foci_psf, 2.3 * s)
+            out += foci_psf + foci_halo
+
+        img_g = np.clip(out, 0.0, 255.0).astype(np.uint8)
+        return cv2.cvtColor(img_g, cv2.COLOR_GRAY2BGR)
+
+    def _render_for_mode(self, mode):
+        """Lazy per-channel rendering: snapping SG never forces BF/DAPI/Membrane rebuild."""
+        sg_id = getattr(self, "_sg_mode_id", None)
+        if sg_id is not None and mode == sg_id:
+            if getattr(self, "_sg_dirty", True) or self._extra_channels[sg_id]["image"] is None:
+                self._extra_channels[sg_id]["image"] = self._render_stress_granules_full()
+                self._sg_dirty = False
+            return self._extra_channels[sg_id]["image"]
+
+        # For non-SG channels, rebuild base tissue lazily if needed, without eagerly
+        # rendering SG until someone actually requests the SG channel.
+        if self._bf_full is None:
+            self._render_full_tissue()
+            if self._transloc_enabled and self._transloc_mode_id is not None:
+                self._extra_channels[self._transloc_mode_id]["image"] = self._render_translocation_full()
+            for mode_id, render_fn in self._render_hooks.items():
+                if mode_id == sg_id:
+                    self._sg_dirty = True
+                    continue
+                self._extra_channels[mode_id]["image"] = render_fn()
+        return super()._render_for_mode(mode)
+
+    # ──────────────────────────────────────────────────────────────────
+    # Sensor-level sCMOS camera optics & noise for the granule channel
+    # ──────────────────────────────────────────────────────────────────
+
+    def _make_sg_fpn(self, shape) -> tuple[np.ndarray, np.ndarray]:
+        """Cached fixed-pattern dark-frame texture & epi-illumination vignette."""
         cache = getattr(self, "_sg_fpn_cache", None)
         if cache is not None and cache[0] == shape:
-            return cache[1]
+            return cache[1], cache[2]
+        h, w = shape
         rng = np.random.default_rng(int(self.seed) + 91913)
-        # Per-pixel FPN: sCMOS dark frame ~1-2 counts RMS on uint8 scale.
-        fpn = rng.normal(0.0, 1.6, shape).astype(np.float32)
-        # Column stripe: Hamamatsu Orca-Flash / Andor Zyla line-by-line readout.
-        col = rng.normal(0.0, 0.45, (1, shape[1])).astype(np.float32)
+        fpn = rng.standard_normal(shape, dtype=np.float32) * 1.35
+        col = rng.standard_normal((1, w), dtype=np.float32) * 0.38
         composite = fpn + col
-        self._sg_fpn_cache = (shape, composite)
-        return composite
+
+        # Gentle uneven widefield epi-illumination vignette (~6.5% corner falloff)
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        r2 = ((xx - w * 0.5) / (w * 0.5)) ** 2 + ((yy - h * 0.5) / (h * 0.5)) ** 2
+        vignette = (1.0 - 0.065 * r2).astype(np.float32)
+
+        self._sg_fpn_cache = (shape, composite, vignette)
+        return composite, vignette
 
     def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
-        """Add viewport-scale camera grain on the granule channel only.
-
-        BF (mode 0), DAPI (mode 1), membrane (mode 2) are noised by the
-        parent OpticalPipeline; the granule extra channel is not, so
-        without this override its background is dead-flat.
-        """
-        # Convert BGR → grayscale first (parent default).
+        """Add viewport-scale sCMOS noise and illumination shading on granule channel."""
         if viewport.ndim == 3:
             viewport = cv2.cvtColor(viewport, cv2.COLOR_BGR2GRAY)
         sg_id = getattr(self, "_sg_mode_id", None)
         if sg_id is not None and self.mode == sg_id:
             shape = viewport.shape
-            fpn = self._make_sg_fpn(shape)
-            # Per-frame Poisson-style shot noise. GFP epifluorescence at
-            # exposure 60-80 ms typically reads ~3-5 counts RMS in dim
-            # cytoplasmic regions on an 8-bit-displayed sCMOS frame.
+            fpn, vignette = self._make_sg_fpn(shape)
             shot_rng = np.random.default_rng(
                 int(self.seed) + int(getattr(self, "_snap_count", 0)) + 26173
             )
-            # sqrt-style scaling: dim cytoplasm noise ~1.5 cnt; bright foci
-            # noise ~3 cnt — keeps puncta crisp against a textured background.
-            v = viewport.astype(np.float32)
-            shot_sigma = 0.8 + 0.18 * np.sqrt(np.clip(v, 0.0, 255.0))
-            shot = shot_rng.normal(0.0, 1.0, shape).astype(np.float32) * shot_sigma
-            # DC pedestal: real sCMOS frames have a 100-200 cnt bias the
-            # acquisition software subtracts; on uint8 a ~4-cnt floor lets
-            # the inter-cell gaps show grain instead of clipping to 0.
-            out = v + fpn + shot + 4.0
-            return np.clip(out, 0, 255).astype(np.uint8)
+            v = viewport.astype(np.float32) * vignette
+            shot_sigma = 0.75 + 0.16 * np.sqrt(np.clip(v, 0.0, 255.0))
+            shot = shot_rng.standard_normal(shape, dtype=np.float32) * shot_sigma
+            out = v + fpn + shot + 3.0
+            return np.clip(out, 0.0, 255.0).astype(np.uint8)
         return viewport

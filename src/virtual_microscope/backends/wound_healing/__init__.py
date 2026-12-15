@@ -1,39 +1,24 @@
 """wound_healing backend for virtual-microscope (DynamicVoronoiSim with wound).
 
-v1 realism (2026-04-25):
-  - Bright bare-substrate stripe in BF inside the wound zone (Liang 2007
-    Nat Protoc; Jonkman 2014 Cell Adh Migr) — real phase-contrast scratches
-    show ~+50 grey-level brighter substrate vs cellular zone, not the
-    current ~+7 (was effectively invisible at 10x).
-  - Macro debris pass at internal scale (visible at 10x) — small dark
-    organelle shadows + dim membrane vesicles + occasional bright
-    "bubble" refraction artefacts (Becke ring around membrane fragments).
-  - Jagged tear band along the wound edges (irregular finger-of-death
-    cytoplasm strands trailing into the gap) so the ragged-edge signature
-    of a real torn monolayer is visible at 10x without breaking the
-    bounded Voronoi tessellation.
-
-v2 realism (2026-04-28):
-  - Leading-edge lamellipodia: per-edge-cell broad fan-shaped dark
-    protrusions extending 4-12 wpx into the gap (Tks5/BEAS-2B figure;
-    Jonkman 2014 Fig 2; clyte.tech protocol). Fans rendered in BF at
-    ~120 grey (darker than 158 substrate, lighter than ~95 cell-body)
-    so the dim-protrusion-against-bright-glass phase-contrast signal
-    reads at 10× and 40×.
-  - Leader cells: 15-25% of edge cells displaced 10-20 wpx into the
-    gap, drawn as elongated dark ellipses with their own nucleus
-    (DAPI) and membrane outline (membrane channel) so the multi-
-    channel story is consistent — these are the "outrunner" cells the
-    real scratch-assay literature highlights as detached migration
-    leaders ahead of the collective front.
-  - Edge-cell elongation: short dark stress-fibre striations drawn
-    inside the cytoplasm of edge cells, oriented along the migration
-    axis (perpendicular to the wound edge). Real phase-contrast shows
-    cells aligned toward the wound centre with prominent F-actin
-    bundles running edge-to-rear (clyte.tech; Jonkman 2014). Without
-    this, every edge cell is a perfect Voronoi hexagon with no major
-    axis — the bulk-monolayer "lattice-regular spacing" cheap-fakes
-    signal that the v1 substrate stripe didn't address.
+Realistic epithelial monolayer scratch-wound assay (MDCK / HaCaT / HeLa):
+  - Organic irregular scalloped wound margins derived directly from the
+    live migrating Voronoi cell fronts (no static ruler-straight stripe).
+  - Smooth bare tissue-culture polystyrene substrate with subtle flat-field
+    shading and delicate parallel pipette micro-scratches along the wound
+    axis (cached once per wound for fast per-frame rendering).
+  - Organic multi-lobed lamellipodia and fine filopodial tips extending
+    from true leading-edge cells into the bare gap, plus prominent
+    organically modulated phase-contrast Becke halos along scalloped bays.
+  - Sparse, realistic out-of-focus detached rounded/blebbing dead cells
+    (phase-bright core + dark diffraction ring) and subtle cellular
+    vesicles near the fresh tear margin.
+  - Clean epifluorescence channels: DAPI (mode 1) shows crisp glowing
+    chromatin-textured nuclei strictly on the confluent/migrating cell
+    sheets flanking a dark cell-free wound gap (at most 2–3 ultra-faint
+    pyknotic nuclear specks); membrane/E-cadherin (mode 2) shows crisp
+    cell-cell junctions with a clean dark wound gap.
+  - Lazy per-channel rendering and pyramid-blurred vectorized overlay for
+    fast time-lapse acquisition.
 """
 
 BACKEND_INFO = {
@@ -65,590 +50,877 @@ BACKEND_INFO = {
 
 from pathlib import Path
 
-import numpy as np
 import cv2
+import numpy as np
 
-from virtual_microscope.sims.voronoi.tissue_dynamics import DynamicVoronoiSim
 from virtual_microscope._init_standard import load_cfg
+from virtual_microscope.sims.voronoi.tissue_dynamics import DynamicVoronoiSim
 
 
-def create_sim(n_cells=100, seed=42, wound_width=120, migration_speed=2.0, width=512, height=512, internal_scale=4) -> DynamicVoronoiSim:
-    """Create a DynamicVoronoiSim for wound healing assay."""
-    sim = DynamicVoronoiSim(
-        n_cells=n_cells,
-        width=width,
-        height=height,
-        viewport_width=512,
-        viewport_height=512,
-        seed=seed,
-        jitter=0.7,
-        nucleus_fraction=0.3,
-        internal_scale=internal_scale,
+# ── Fast pyramid Gaussian blur ────────────────────────────────────────────
+
+def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
+    """Fast pyramid Gaussian blur for 2D float32 arrays (~O(1) for large sigma)."""
+    if sigma <= 0.3:
+        return img
+    if sigma < 2.2:
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+    h, w = img.shape[:2]
+    k = max(2, 1 << int(np.log2(sigma / 1.4)))
+    while k > 1 and (w % k or h % k):
+        k >>= 1
+    if k <= 1:
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
+    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+# ── Static bare-substrate & pipette-scratch texture cache ─────────────────
+
+def _build_static_wound_cache(sim, ov_s: int) -> dict:
+    """Precompute static bare-plastic substrate, pipette micro-scratches,
+    organic modulation fields, and wound envelope at overlay scale ``ov_s``.
+    """
+    h_ov = sim.height * ov_s
+    w_ov = sim.width * ov_s
+    region = sim.wound_region
+    wound_mask = sim._wound_mask
+    seed = int(getattr(sim, "seed", 0))
+    rng = np.random.default_rng(seed + 51519)
+
+    # Smooth wound envelope: generously dilated wound mask so we never
+    # alter outer frame edges while cleanly covering the entire organic
+    # jagged wound margin.
+    wm_small = cv2.resize(
+        wound_mask.astype(np.float32),
+        (sim.width // 2, sim.height // 2),
+        interpolation=cv2.INTER_AREA,
     )
-    sim.migration_speed = migration_speed
-    return sim
+    wm_dil = cv2.GaussianBlur(wm_small, (0, 0), 32.0)
+    env_small = np.clip(wm_dil * 8.0, 0.0, 1.0)
+    wound_env = cv2.resize(env_small, (w_ov, h_ov), interpolation=cv2.INTER_LINEAR)
 
+    # Smooth low-frequency optical flat-field shading + subtle polystyrene grain
+    n_low = rng.standard_normal((h_ov // 8, w_ov // 8)).astype(np.float32)
+    shading = cv2.resize(
+        cv2.GaussianBlur(n_low, (0, 0), 3.2),
+        (w_ov, h_ov),
+        interpolation=cv2.INTER_LINEAR,
+    )
+    shading = shading / max(float(shading.std()), 1e-5)
 
-def _select_edge_cells(sim, region, max_dist=40.0):
-    """Return per-side lists of (idx, x, y) for cells within ``max_dist``
-    world-px outside the wound mask, sorted along the wound's long axis.
+    n_med = rng.standard_normal((h_ov // 4, w_ov // 4)).astype(np.float32)
+    med_field = cv2.resize(
+        cv2.GaussianBlur(n_med, (0, 0), 1.8),
+        (w_ov, h_ov),
+        interpolation=cv2.INTER_LINEAR,
+    )
+    med_field = med_field / max(float(med_field.std()), 1e-5)
 
-    Used for leading-edge protrusion drawing. Only alive cells are returned.
-    """
+    n_fine = rng.standard_normal((h_ov // 2, w_ov // 2)).astype(np.float32)
+    fine_grain = cv2.resize(
+        cv2.GaussianBlur(n_fine, (0, 0), 0.7),
+        (w_ov, h_ov),
+        interpolation=cv2.INTER_LINEAR,
+    )
+    fine_grain = fine_grain / max(float(fine_grain.std()), 1e-5)
+
+    # Delicate parallel pipette micro-scratches etched into tissue-culture
+    # plastic along the scratch axis (rectangular scratch wounds only).
+    scratch_field = np.zeros((h_ov, w_ov), dtype=np.float32)
     shape, center, size = region
-    if shape != "rectangle":
-        return [], []
+    if shape == "rectangle":
+        cx, cy = center
+        ww, hh = size
+        vertical = hh >= ww
+        s_rng = np.random.default_rng(seed + 73731)
+        n_grooves = int(s_rng.integers(5, 9))
+        # Generate faint continuous parallel micro-grooves with a subtle
+        # phase-contrast bright/dark dipole profile.
+        bright_layer = np.zeros((h_ov, w_ov), dtype=np.float32)
+        dark_layer = np.zeros((h_ov, w_ov), dtype=np.float32)
+        base_tilt = float(s_rng.uniform(-0.028, 0.028))  # ~±1.6 deg pipette track
+        for g in range(n_grooves):
+            # Spread across the inner 80% of the scratch width
+            frac = (g + 0.5) / n_grooves + float(s_rng.uniform(-0.06, 0.06))
+            offset = (frac - 0.5) * (ww if vertical else hh) * 0.85
+            tilt = base_tilt + float(s_rng.uniform(-0.008, 0.008))
+            strength = float(s_rng.uniform(4.8, 9.2))
+            if g in (n_grooves // 2, n_grooves // 2 - 1):
+                strength *= 1.30  # 1-2 slightly clearer central tip grooves
+            thick = max(1, int(round(0.75 * ov_s)))
+            dipole_shift = max(1, int(round(0.95 * ov_s)))
+            if vertical:
+                x0 = (cx + offset - 0.5 * sim.height * tilt) * ov_s
+                x1 = (cx + offset + 0.5 * sim.height * tilt) * ov_s
+                cv2.line(
+                    bright_layer,
+                    (int(round(x0)), 0),
+                    (int(round(x1)), h_ov - 1),
+                    strength,
+                    thickness=thick,
+                    lineType=cv2.LINE_AA,
+                )
+                cv2.line(
+                    dark_layer,
+                    (int(round(x0 + dipole_shift)), 0),
+                    (int(round(x1 + dipole_shift)), h_ov - 1),
+                    strength * 0.85,
+                    thickness=thick,
+                    lineType=cv2.LINE_AA,
+                )
+            else:
+                y0 = (cy + offset - 0.5 * sim.width * tilt) * ov_s
+                y1 = (cy + offset + 0.5 * sim.width * tilt) * ov_s
+                cv2.line(
+                    bright_layer,
+                    (0, int(round(y0))),
+                    (w_ov - 1, int(round(y1))),
+                    strength,
+                    thickness=thick,
+                    lineType=cv2.LINE_AA,
+                )
+                cv2.line(
+                    dark_layer,
+                    (0, int(round(y0 + dipole_shift))),
+                    (w_ov - 1, int(round(y1 + dipole_shift))),
+                    strength * 0.85,
+                    thickness=thick,
+                    lineType=cv2.LINE_AA,
+                )
+        # Gentle longitudinal modulation so grooves subtly vary along track
+        mod_long = np.clip(0.72 + 0.35 * shading, 0.30, 1.20)
+        scratch_field = _fast_blur(bright_layer - dark_layer, 0.75 * ov_s) * mod_long
+
+    # Net bare-plastic delta over voronoi.py's neutral 130.0 background:
+    # silky ~139–144 bare tissue-culture polystyrene + delicate scratches.
+    plastic_delta = (
+        10.5
+        + 2.6 * shading
+        + 1.0 * fine_grain
+        + scratch_field
+    ).astype(np.float32)
+
+    # Organic modulation for free-edge Becke halo and actin texture
+    halo_mod = np.clip(0.82 + 0.34 * med_field, 0.40, 1.38).astype(np.float32)
+    lam_tex = (0.55 * med_field + 0.45 * fine_grain).astype(np.float32)
+
+    return {
+        "key": (id(wound_mask), region, ov_s),
+        "wound_env": wound_env,
+        "plastic_delta": plastic_delta,
+        "halo_mod": halo_mod,
+        "lam_tex": lam_tex,
+    }
+
+
+def _generate_sparse_debris(sim) -> list[dict]:
+    """Generate a realistic, sparse population of detached dead cells and
+    out-of-focus cellular fragments near the freshly scratched wound margins.
+
+    Real phase-contrast scratch wounds have only a small handful (~8–15)
+    of rounded refractile dead/blebbing cells and tiny vesicles in the bare
+    gap — NOT hundreds of dense TV-static dots.
+    """
+    region = getattr(sim, "wound_region", None)
+    if region is None:
+        return []
+    shape, center, size = region
     cx, cy = center
-    ww, hh = size
-    xL = cx - ww / 2.0
-    xR = cx + ww / 2.0
-    xs = sim.centers[:, 0]
-    ys = sim.centers[:, 1]
-    alive = sim.alive
-    left = []
-    right = []
-    for i in range(sim.n_cells):
-        if not alive[i]:
-            continue
-        x, y = xs[i], ys[i]
-        if abs(y - cy) > hh / 2.0:
-            continue
-        if (x < xL) and (x > xL - max_dist):
-            left.append((i, float(x), float(y)))
-        elif (x > xR) and (x < xR + max_dist):
-            right.append((i, float(x), float(y)))
-    left.sort(key=lambda t: t[2])
-    right.sort(key=lambda t: t[2])
-    return left, right
+    rng = np.random.default_rng(int(getattr(sim, "seed", 0)) + 92927)
+    items: list[dict] = []
 
-
-def _draw_lamellipodia_bf(out, sim, region, edge_left, edge_right):
-    """Draw fan-shaped lamellipodial protrusions extending into the wound.
-
-    Real scratch-assay phase-contrast at the leading edge shows broad,
-    actin-rich, dark fan-shapes pointing into the gap (Tks5/BEAS-2B
-    high-mag figure; Jonkman 2014 Cell Adh Migr Fig 2). Lamellipodia
-    are darker than the bare substrate but lighter than the cell body
-    (~120 grey on a 158 substrate / 90 cell-body scale).
-    """
-    s = sim.internal_scale
-    rng = np.random.default_rng(int(getattr(sim, "seed", 0)) + 4747)
-    h_i, w_i = out.shape[:2]
-    shape, (cx, cy), (ww, hh) = region
-    xL = cx - ww / 2.0
-    xR = cx + ww / 2.0
-
-    for edge_list, sgn, x_anchor in (
-        (edge_left, +1, xL),
-        (edge_right, -1, xR),
-    ):
-        for (idx, x, y) in edge_list:
-            # Skip ~20% of edge cells to avoid the "every cell extends
-            # a fan" overdrawn look — real fronts have lamellipodia on
-            # most but not all leading cells (Jonkman 2014 Fig 2).
-            if rng.random() < 0.20:
-                continue
-            # Fan length 7-18 wpx into wound; width 14-26 wpx perpendicular.
-            # Real lamellipodia at the wound edge are 20-50 µm long and
-            # ~30-80 µm wide (Burnette 2011 JCB; Tks5/BEAS-2B figure);
-            # at our ~1 µm/wpx scale that is ~20 wpx so we sit at the
-            # lower end of literature to leave room for the
-            # leader-cell fans without occluding the substrate stripe.
-            length_w = rng.uniform(7.0, 18.0)
-            width_w = rng.uniform(14.0, 26.0)
-            # Anchor at the wound edge directly in line with the cell
-            # centre, slightly offset by ±1-3 wpx to avoid a perfect
-            # row-of-fans.
-            ax = x_anchor + sgn * rng.uniform(-1.5, 0.0)
-            ay = y + rng.uniform(-3.0, 3.0)
-            # Tip of the fan (centre of the leading lobe).
-            tip_x = ax + sgn * length_w
-            tip_y = ay + rng.uniform(-1.0, 1.0)
-            # Convert to internal-scale ints.
-            ax_i = int(ax * s); ay_i = int(ay * s)
-            tip_x_i = int(tip_x * s); tip_y_i = int(tip_y * s)
-            # Lamellipodium colour — darker than 158 substrate (~+50
-            # below) but lighter than ~80 cell-body so it reads as
-            # protrusion, not cell. Real phase-contrast lamellipodia
-            # show up as ~30-50 grey-level dimmer than substrate
-            # (Tks5/BEAS-2B figure; Jonkman 2014 Fig 2 inset).
-            lam_gray = int(rng.integers(95, 125))
-            # Draw fan as a filled ellipse oriented along the migration
-            # axis. cv2.ellipse takes (center, axes, angle, startAngle,
-            # endAngle). Use a shallow tapered ellipse to mimic the
-            # fan profile, then a darker leading edge line to define
-            # the outer boundary.
-            ellipse_cx = int((ax + sgn * length_w * 0.5) * s)
-            ellipse_cy = int(ay * s)
-            axes_a = max(2, int(length_w * 0.55 * s))  # along migration axis
-            axes_b = max(2, int(width_w * 0.5 * s))    # perpendicular
-            cv2.ellipse(
-                out,
-                (ellipse_cx, ellipse_cy),
-                (axes_a, axes_b),
-                0, 0, 360,
-                (lam_gray, lam_gray, lam_gray) if out.ndim == 3 else lam_gray,
-                -1, cv2.LINE_AA,
-            )
-            # Rim — the leading edge of a phase-contrast lamellipodium
-            # is slightly darker (Becke-ring effect on the membrane).
-            rim_gray = max(60, lam_gray - 35)
-            cv2.ellipse(
-                out,
-                (ellipse_cx, ellipse_cy),
-                (axes_a, axes_b),
-                0,
-                # Draw only the gap-facing half of the rim arc so the
-                # rear (cell-body side) blends into the cytoplasm.
-                90 if sgn > 0 else -90,
-                270 if sgn > 0 else 90,
-                (rim_gray, rim_gray, rim_gray) if out.ndim == 3 else rim_gray,
-                max(1, s // 2), cv2.LINE_AA,
-            )
-            # Sub-resolution actin-bundle striations within the fan,
-            # radiating from the cell-body anchor toward the leading
-            # edge — mimics the parallel-bundle texture visible on
-            # high-mag phase-contrast lamellipodia.
-            n_striae = int(rng.integers(2, 5))
-            stria_gray = max(80, lam_gray - 25)
-            for _ in range(n_striae):
-                ox = ax + rng.uniform(0.5, length_w - 0.5) * sgn
-                oy = ay + rng.uniform(-width_w * 0.4, width_w * 0.4)
-                ex = ox + sgn * rng.uniform(1.0, 3.0)
-                ey = oy + rng.uniform(-0.6, 0.6)
-                cv2.line(
-                    out,
-                    (int(ox * s), int(oy * s)),
-                    (int(ex * s), int(ey * s)),
-                    (stria_gray, stria_gray, stria_gray)
-                    if out.ndim == 3 else stria_gray,
-                    max(1, s // 3), cv2.LINE_AA,
-                )
-
-
-def _draw_leader_cells_bf(out, sim, region, edge_left, edge_right):
-    """Draw a small sub-population of cells displaced into the wound gap.
-
-    Real scratch assays show occasional "leader cells" several cell
-    diameters ahead of the collective front (clyte.tech protocol;
-    PMC10514857 sector analysis). These are NOT lamellipodia — they
-    are full elongated cell bodies with a nucleus that pulled away
-    from the monolayer. Drawing 1-2 per side at ~12-22 wpx into the
-    wound on a 140-wpx wound gives the diagnostic "outrunner" cue
-    without occluding the bright substrate stripe.
-    """
-    s = sim.internal_scale
-    rng = np.random.default_rng(int(getattr(sim, "seed", 0)) + 1313)
-    leader_records = []
-    shape, (cx, cy), (ww, hh) = region
-    xL = cx - ww / 2.0
-    xR = cx + ww / 2.0
-
-    for edge_list, sgn, x_anchor in (
-        (edge_left, +1, xL),
-        (edge_right, -1, xR),
-    ):
-        if not edge_list:
-            continue
-        n_leaders = max(1, int(round(len(edge_list) * 0.18)))
-        chosen = rng.choice(len(edge_list), size=min(n_leaders, len(edge_list)),
-                            replace=False)
-        for k in chosen:
-            idx, x, y = edge_list[int(k)]
-            forward = rng.uniform(10.0, 22.0)
-            lcx = x_anchor + sgn * forward
-            lcy = y + rng.uniform(-3.0, 3.0)
-            # Long axis ~10-16 wpx (elongated migrating cell), short
-            # axis ~5-8 wpx — major axis aligned with migration.
-            major = rng.uniform(10.0, 16.0)
-            minor = rng.uniform(4.5, 7.0)
-            tilt = rng.normal(0, 8.0)  # degrees off horizontal
-            angle = 0.0 + tilt  # major axis aligned with x (migration dir)
-            cell_gray = int(rng.integers(85, 115))
-            # Body
-            cv2.ellipse(
-                out,
-                (int(lcx * s), int(lcy * s)),
-                (max(3, int(major * 0.5 * s)),
-                 max(2, int(minor * 0.5 * s))),
-                angle, 0, 360,
-                (cell_gray, cell_gray, cell_gray) if out.ndim == 3 else cell_gray,
-                -1, cv2.LINE_AA,
-            )
-            # Brighter membrane rim (phase-contrast cell outline ~+25)
-            rim_gray = min(225, cell_gray + 60)
-            cv2.ellipse(
-                out,
-                (int(lcx * s), int(lcy * s)),
-                (max(3, int(major * 0.5 * s)),
-                 max(2, int(minor * 0.5 * s))),
-                angle, 0, 360,
-                (rim_gray, rim_gray, rim_gray) if out.ndim == 3 else rim_gray,
-                max(1, s // 2), cv2.LINE_AA,
-            )
-            # Nucleus — small dark disc near the trailing pole.
-            nuc_off_x = -sgn * major * 0.18  # toward the rear (monolayer side)
-            nuc_x = int((lcx + nuc_off_x) * s)
-            nuc_y = int(lcy * s)
-            nuc_r = max(2, int(minor * 0.35 * s))
-            nuc_gray = max(30, cell_gray - 50)
-            cv2.circle(out, (nuc_x, nuc_y), nuc_r,
-                       (nuc_gray, nuc_gray, nuc_gray) if out.ndim == 3 else nuc_gray,
-                       -1, cv2.LINE_AA)
-            # Front-of-cell lamellipodium (already moving forward, so
-            # the leader has a fan on its leading pole).
-            fan_x = lcx + sgn * major * 0.55
-            fan_gray = int(rng.integers(120, 145))
-            cv2.ellipse(
-                out,
-                (int(fan_x * s), int(lcy * s)),
-                (max(2, int(major * 0.32 * s)),
-                 max(2, int(minor * 0.65 * s))),
-                angle, 0, 360,
-                (fan_gray, fan_gray, fan_gray) if out.ndim == 3 else fan_gray,
-                -1, cv2.LINE_AA,
-            )
-            leader_records.append({
-                "x": float(lcx),
-                "y": float(lcy),
-                "major_w": float(major),
-                "minor_w": float(minor),
-                "angle_deg": float(angle),
-                "cell_gray": cell_gray,
-                "side": "L" if sgn > 0 else "R",
+    if shape == "rectangle":
+        ww, hh = size
+        vertical = hh >= ww
+        # 5–7 bright refractile detached rounded/blebbing dead cells,
+        # mostly hugging within 6–34 wpx of the torn margins.
+        n_bright = int(rng.integers(5, 8))
+        for k in range(n_bright):
+            side = -1.0 if (k % 2 == 0) else 1.0
+            if k < n_bright - 1:
+                margin_in = float(rng.uniform(4.0, min(32.0, ww * 0.42)))
+                if vertical:
+                    x = cx + side * (ww * 0.5 - margin_in)
+                    y = float(rng.uniform(max(14.0, cy - hh * 0.48), min(sim.height - 14.0, cy + hh * 0.48)))
+                else:
+                    y = cy + side * (hh * 0.5 - margin_in)
+                    x = float(rng.uniform(max(14.0, cx - ww * 0.48), min(sim.width - 14.0, cx + ww * 0.48)))
+            else:
+                # 1 occasional floating refractile cell closer to mid-gap
+                x = float(cx + rng.uniform(-ww * 0.25, ww * 0.25))
+                y = float(rng.uniform(max(20.0, cy - hh * 0.45), min(sim.height - 20.0, cy + hh * 0.45)))
+            items.append({
+                "kind": "refractile",
+                "x": x,
+                "y": y,
+                "r": float(rng.uniform(2.2, 4.0)),
+                "bright": float(rng.uniform(68.0, 96.0)),
+                "ring": float(rng.uniform(40.0, 56.0)),
+                "bleb": bool(rng.random() < 0.35),
+                "bleb_ang": float(rng.uniform(0.0, 2.0 * np.pi)),
+                "has_dapi": bool(k < 2),  # at most 2 ultra-faint pyknotic specks
+                "dapi_val": int(rng.integers(24, 44)),
+                "drift": (float(rng.normal(0.0, 0.12)), float(rng.normal(0.0, 0.15))),
             })
-    return leader_records
+
+        # 5–8 subtle small out-of-focus cellular fragments / vesicles
+        n_ves = int(rng.integers(5, 9))
+        for _ in range(n_ves):
+            if vertical:
+                x = float(cx + rng.uniform(-ww * 0.44, ww * 0.44))
+                y = float(rng.uniform(max(12.0, cy - hh * 0.48), min(sim.height - 12.0, cy + hh * 0.48)))
+            else:
+                x = float(rng.uniform(max(12.0, cx - ww * 0.48), min(sim.width - 12.0, cx + ww * 0.48)))
+                y = float(cy + rng.uniform(-hh * 0.44, hh * 0.44))
+            items.append({
+                "kind": "vesicle",
+                "x": x,
+                "y": y,
+                "r": float(rng.uniform(1.0, 2.2)),
+                "shade": float(rng.uniform(18.0, 34.0)),
+                "has_dapi": False,
+                "drift": (float(rng.normal(0.0, 0.10)), float(rng.normal(0.0, 0.12))),
+            })
+    elif shape == "circle":
+        rad = float(size[0] if isinstance(size, tuple) else size)
+        n_bright = int(rng.integers(3, 6))
+        for k in range(n_bright):
+            ang = float(rng.uniform(0.0, 2.0 * np.pi))
+            rr = float(rng.uniform(0.35, 0.85) * rad)
+            items.append({
+                "kind": "refractile",
+                "x": float(cx + rr * np.cos(ang)),
+                "y": float(cy + rr * np.sin(ang)),
+                "r": float(rng.uniform(2.2, 3.8)),
+                "bright": float(rng.uniform(68.0, 96.0)),
+                "ring": float(rng.uniform(40.0, 56.0)),
+                "bleb": bool(rng.random() < 0.35),
+                "bleb_ang": float(rng.uniform(0.0, 2.0 * np.pi)),
+                "has_dapi": bool(k < 2),
+                "dapi_val": int(rng.integers(24, 42)),
+                "drift": (float(rng.normal(0.0, 0.10)), float(rng.normal(0.0, 0.10))),
+            })
+        n_ves = int(rng.integers(4, 7))
+        for _ in range(n_ves):
+            ang = float(rng.uniform(0.0, 2.0 * np.pi))
+            rr = float(rng.uniform(0.15, 0.85) * rad)
+            items.append({
+                "kind": "vesicle",
+                "x": float(cx + rr * np.cos(ang)),
+                "y": float(cy + rr * np.sin(ang)),
+                "r": float(rng.uniform(1.0, 2.0)),
+                "shade": float(rng.uniform(18.0, 32.0)),
+                "has_dapi": False,
+                "drift": (float(rng.normal(0.0, 0.08)), float(rng.normal(0.0, 0.08))),
+            })
+    return items
 
 
-def _draw_edge_cell_striations_bf(out, sim, region, edge_left, edge_right):
-    """Stress-fibre striations across the rear edge cells, perpendicular
-    to the wound — gives the elongation/alignment cue the literature
-    highlights (clyte.tech) without rebuilding the Voronoi tessellation.
+# ── Organic leading-edge lamellipodia & filopodia ─────────────────────────
+
+def _sample_bilinear(field: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+    """Bilinearly sample a 2D float32 array at continuous coordinates ``(xs, ys)``."""
+    h, w = field.shape
+    x = np.clip(xs, 0.0, float(w - 1))
+    y = np.clip(ys, 0.0, float(h - 1))
+    x0 = np.floor(x).astype(np.int32)
+    y0 = np.floor(y).astype(np.int32)
+    x1 = np.minimum(x0 + 1, w - 1)
+    y1 = np.minimum(y0 + 1, h - 1)
+    fx = (x - x0).astype(np.float32)
+    fy = (y - y0).astype(np.float32)
+    v00 = field[y0, x0]
+    v10 = field[y0, x1]
+    v01 = field[y1, x0]
+    v11 = field[y1, x1]
+    return (
+        v00 * (1.0 - fx) * (1.0 - fy)
+        + v10 * fx * (1.0 - fy)
+        + v01 * (1.0 - fx) * fy
+        + v11 * fx * fy
+    )
+
+
+def _render_leading_edge_protrusions(
+    sim,
+    cell_u8: np.ndarray,
+    bare_gap: np.ndarray,
+    wound_env: np.ndarray,
+    ov_s: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Render organic ruffled lamellipodia, fine filopodial tips, and subtle
+    polarized actin stress fibers for true free-edge cells bordering the wound.
+
+    Uses continuous bilinear gap-exposure weights and time-filtered per-cell
+    protrusion state driven by continuous ``sim._time`` so high-framerate
+    (``dt=0.1``–``0.25``) and normal-framerate (``dt=1.0``) videos animate
+    smoothly with zero popping or snapping.
+
+    Returns ``(lam_mask, filo_mask, stress_field)`` as 2D float32 arrays at
+    overlay scale ``ov_s``.
     """
-    s = sim.internal_scale
-    rng = np.random.default_rng(int(getattr(sim, "seed", 0)) + 6262)
-    shape, (cx, cy), (ww, hh) = region
+    h_ov, w_ov = cell_u8.shape
+    lam_u8 = np.zeros((h_ov, w_ov), dtype=np.uint8)
+    filo_u8 = np.zeros((h_ov, w_ov), dtype=np.uint8)
+    stress_u8 = np.zeros((h_ov, w_ov), dtype=np.uint8)
 
-    for edge_list, sgn in ((edge_left, +1), (edge_right, -1)):
-        for (idx, x, y) in edge_list:
-            # 2-4 short dark striations inside each edge cell, oriented
-            # along the migration axis. Length 4-9 wpx, internal-scale
-            # thickness so they survive PSF + downsample.
-            n_str = int(rng.integers(2, 5))
-            for _ in range(n_str):
-                # Anchor inside the cell body — rear-facing offset (away
-                # from wound) by 4-10 wpx, ±5 wpx perpendicular.
-                ox = x + (-sgn) * rng.uniform(4.0, 11.0)
-                oy = y + rng.uniform(-5.0, 5.0)
-                length = rng.uniform(4.0, 9.0)
-                # Mostly aligned with migration axis (small tilt).
-                tilt = rng.normal(0, 0.18)
-                dx = sgn * length * np.cos(tilt)
-                dy = length * np.sin(tilt)
-                gray = int(rng.integers(55, 90))
+    # Smooth continuous gap-proximity field (0 inside sheet, ~0.5 on free edge, ~1 in gap)
+    gap_prox = _fast_blur(bare_gap, 3.2 * ov_s)
+
+    renderable = getattr(sim, "_renderable", None)
+    seed = int(getattr(sim, "seed", 0))
+    cur_time = float(getattr(sim, "_time", 0.0))
+    created_time = float(getattr(sim, "_wound_created_time", cur_time))
+    mig_time = max(0.0, cur_time - created_time)
+    # Nascent spreading ruffles at t=0 -> fuller protruding leader fans as cells migrate
+    mig_scale = 0.65 + 0.55 * min(1.0, mig_time / 18.0)
+
+    # Smooth per-cell protrusion state dictionary
+    lam_state = getattr(sim, "_wound_lam_state", None)
+    if lam_state is None:
+        lam_state = {}
+        sim._wound_lam_state = lam_state
+    last_time = getattr(sim, "_wound_lam_last_time", None)
+    is_init = last_time is None
+    if is_init:
+        dt_elapsed = 0.0
+        alpha_amp = 1.0
+        alpha_geom = 1.0
+        alpha_filo = 1.0
+    else:
+        dt_elapsed = max(0.0, cur_time - float(last_time))
+        if dt_elapsed > 0.0:
+            alpha_amp = float(1.0 - np.exp(-dt_elapsed / 2.2))
+            alpha_geom = float(1.0 - np.exp(-dt_elapsed / 1.6))
+            alpha_filo = float(1.0 - np.exp(-dt_elapsed / 2.6))
+        else:
+            alpha_amp = 0.0
+            alpha_geom = 0.0
+            alpha_filo = 0.0
+
+    # Estimate typical cell radius for proportional lamellipodia sizing
+    area_per_cell = (sim.width * sim.height) / max(1, sim.n_cells)
+    cell_r_typ = float(np.sqrt(area_per_cell / np.pi))
+
+    # Exposure arc-length smoothstep thresholds (world px)
+    s_lo = 0.22 * cell_r_typ
+    s_hi = 0.85 * cell_r_typ
+    s_range = max(s_hi - s_lo, 1.0)
+
+    # Base fan angle parameter (half-fan centered on outward normal)
+    n_arc = 18
+    u_param = np.linspace(-1.0, 1.0, n_arc, dtype=np.float32)
+    bell = np.maximum(0.0, np.cos(0.5 * np.pi * u_param)) ** 1.15  # 0 at ends, 1 at apex
+
+    n_polys = min(len(sim.render_polygons), sim.n_cells)
+    seen_cells: set[int] = set()
+
+    for i in range(n_polys):
+        poly = sim.render_polygons[i]
+        if len(poly) < 3:
+            continue
+        if renderable is not None and not renderable[i]:
+            continue
+        # Use continuous Voronoi seed center (not unweighted vertex mean cell_centroids,
+        # which jumps when a short Voronoi edge appears/disappears).
+        cx, cy = float(sim.centers[i, 0]), float(sim.centers[i, 1])
+        icx = max(0, min(w_ov - 1, int(round(cx * ov_s))))
+        icy = max(0, min(h_ov - 1, int(round(cy * ov_s))))
+        if wound_env[icy, icx] < 0.05 and i not in lam_state:
+            continue
+
+        # Continuous bilinear gap-exposure weight per vertex, weighted by local
+        # perimeter arc length so vertex-count changes never cause snapping.
+        pts_ov = poly * ov_s
+        g_vals = _sample_bilinear(gap_prox, pts_ov[:, 0], pts_ov[:, 1])
+        w_raw = np.clip((g_vals - 0.14) / 0.36, 0.0, 1.0)
+        w_v = w_raw * w_raw * (3.0 - 2.0 * w_raw)
+
+        prev_p = np.roll(poly, 1, axis=0)
+        next_p = np.roll(poly, -1, axis=0)
+        ds = 0.5 * (
+            np.linalg.norm(poly - prev_p, axis=1)
+            + np.linalg.norm(next_p - poly, axis=1)
+        )
+        w = w_v * ds
+        w_sum = float(w.sum())
+
+        exp_t = float(np.clip((w_sum - s_lo) / s_range, 0.0, 1.0))
+        target_amp = exp_t * exp_t * (3.0 - 2.0 * exp_t)
+
+        # Compute continuous geometry targets whenever cell has measurable gap weight
+        has_geom = False
+        target_ux = 1.0
+        target_uy = 0.0
+        target_off_x = 0.0
+        target_off_y = 0.0
+        target_half_span = 4.5
+        if w_sum > 1e-3:
+            mid = (poly * w[:, None]).sum(axis=0) / w_sum
+            dx_m = float(mid[0]) - cx
+            dy_m = float(mid[1]) - cy
+            dnorm = float(np.hypot(dx_m, dy_m))
+            if dnorm >= 1.5:
+                has_geom = True
+                target_ux = dx_m / dnorm
+                target_uy = dy_m / dnorm
+                target_off_x = dx_m
+                target_off_y = dy_m
+                tx_t, ty_t = -target_uy, target_ux
+                rel = poly - mid[None, :]
+                proj_t = rel[:, 0] * tx_t + rel[:, 1] * ty_t
+                var_t = float((w * proj_t * proj_t).sum() / w_sum)
+                # 1.45 * std matches 0.42 * (max - min) for a uniform edge, smoothly
+                span_raw = 1.45 * float(np.sqrt(max(var_t, 0.0)))
+                target_half_span = max(4.5, min(cell_r_typ * 0.85, span_raw))
+        if not has_geom:
+            target_amp = 0.0
+
+        # Update or initialize smooth per-cell protrusion state
+        st = lam_state.get(i)
+        target_filo_amp = target_amp * (0.45 + 0.55 * min(1.0, mig_time / 12.0))
+        if st is None:
+            if target_amp <= 0.005 or not has_geom:
+                continue
+            if is_init:
+                init_amp = target_amp
+                init_filo = target_filo_amp
+            else:
+                # Newly emerging free-edge cell grows smoothly from 0
+                init_amp = alpha_amp * target_amp
+                init_filo = alpha_filo * target_filo_amp
+            st = {
+                "amp": init_amp,
+                "filo_amp": init_filo,
+                "ux": target_ux,
+                "uy": target_uy,
+                "off_x": target_off_x,
+                "off_y": target_off_y,
+                "half_span": target_half_span,
+            }
+            lam_state[i] = st
+        else:
+            if dt_elapsed > 0.0:
+                st["amp"] += alpha_amp * (target_amp - st["amp"])
+                st["filo_amp"] += alpha_filo * (target_filo_amp - st["filo_amp"])
+                if has_geom:
+                    ux_new = st["ux"] + alpha_geom * (target_ux - st["ux"])
+                    uy_new = st["uy"] + alpha_geom * (target_uy - st["uy"])
+                    un = float(np.hypot(ux_new, uy_new))
+                    if un > 1e-4:
+                        st["ux"] = ux_new / un
+                        st["uy"] = uy_new / un
+                    st["off_x"] += alpha_geom * (target_off_x - st["off_x"])
+                    st["off_y"] += alpha_geom * (target_off_y - st["off_y"])
+                    st["half_span"] += alpha_geom * (target_half_span - st["half_span"])
+
+        seen_cells.add(i)
+        amp = float(st["amp"])
+        if amp < 0.015:
+            if target_amp <= 0.005:
+                lam_state.pop(i, None)
+            continue
+
+        ux, uy = float(st["ux"]), float(st["uy"])
+        tx, ty = -uy, ux  # tangent along wound margin
+
+        # Deterministic per-cell protrusion phenotype (stable across steps)
+        crng = np.random.default_rng(seed + i * 7907 + 313)
+
+        # Subtle intracellular F-actin stress fibers aligned toward the wound
+        n_fibers = int(crng.integers(2, 4))
+        for _ in range(n_fibers):
+            lat = float(crng.uniform(-0.35, 0.35)) * cell_r_typ
+            rear = float(crng.uniform(-0.45, 0.05)) * cell_r_typ
+            flen = float(crng.uniform(0.32, 0.62)) * cell_r_typ
+            ang_jit = float(crng.normal(0.0, 0.14))
+            s_val = int(round(int(crng.integers(140, 230)) * amp))
+            if s_val < 4:
+                continue
+            ca, sa = float(np.cos(ang_jit)), float(np.sin(ang_jit))
+            fx = ux * ca - uy * sa
+            fy = ux * sa + uy * ca
+            sx = cx + ux * rear + tx * lat
+            sy = cy + uy * rear + ty * lat
+            ex = sx + fx * flen
+            ey = sy + fy * flen
+            cv2.line(
+                stress_u8,
+                (int(round(sx * ov_s)), int(round(sy * ov_s))),
+                (int(round(ex * ov_s)), int(round(ey * ov_s))),
+                s_val,
+                max(1, int(round(0.65 * ov_s))),
+                cv2.LINE_AA,
+            )
+
+        # ~65% of free-edge cells extend an organic ruffled lamellipodium;
+        # the remaining ~35% stay as crisp concave scalloped bays (as in
+        # real MDCK scratch-wound microscopy!).
+        if crng.random() > 0.65:
+            continue
+
+        half_span = float(st["half_span"]) * (0.45 + 0.55 * amp)
+
+        is_leader = crng.random() < 0.30
+        reach_base = (
+            float(crng.uniform(0.45, 0.80)) if is_leader
+            else float(crng.uniform(0.22, 0.46))
+        ) * cell_r_typ * mig_scale
+        reach_base = max(3.5, min(19.0, reach_base))
+
+        # Smooth multi-lobed organic ruffle harmonics + gentle continuous motion
+        h1 = float(crng.uniform(-0.22, 0.22))
+        h2 = float(crng.uniform(-0.16, 0.16))
+        p1 = float(crng.uniform(0.0, 2.0 * np.pi))
+        p2 = float(crng.uniform(0.0, 2.0 * np.pi))
+        skew = float(crng.uniform(-0.25, 0.25))
+
+        p1_t = p1 + 0.14 * mig_time
+        p2_t = p2 - 0.19 * mig_time
+        breathe = 1.0 + 0.07 * float(np.sin(0.20 * mig_time + p1))
+        reach = reach_base * amp * breathe
+
+        # Anchor slightly inside cell body so fan merges seamlessly with cell edge
+        anchor_x = cx + float(st["off_x"]) - ux * 2.2
+        anchor_y = cy + float(st["off_y"]) - uy * 2.2
+
+        # Outer ruffled arc + inner anchor arc
+        lobe_mod = np.clip(
+            1.0 + h1 * np.sin(np.pi * u_param + p1_t) + h2 * np.cos(2.0 * np.pi * u_param + p2_t),
+            0.45, 1.45,
+        )
+        out_r = reach * bell * lobe_mod
+        lat_u = (u_param + skew * (1.0 - u_param * u_param)) * half_span
+
+        outer_x = anchor_x + tx * lat_u + ux * (out_r + 2.2)
+        outer_y = anchor_y + ty * lat_u + uy * (out_r + 2.2)
+        inner_x = anchor_x + tx * (u_param[::-1] * half_span * 0.90)
+        inner_y = anchor_y + ty * (u_param[::-1] * half_span * 0.90)
+
+        fan = np.column_stack([
+            np.concatenate([outer_x, inner_x]),
+            np.concatenate([outer_y, inner_y]),
+        ])
+        lam_val = int(round(255.0 * min(1.0, amp * 1.25)))
+        if lam_val >= 2:
+            poly_i32 = np.rint(fan * ov_s).astype(np.int32)
+            if lam_val >= 253:
+                cv2.fillPoly(lam_u8, [poly_i32], 255, lineType=cv2.LINE_AA)
+            else:
+                # Avoid overwriting a brighter neighboring fan
+                tmp = np.zeros_like(lam_u8)
+                cv2.fillPoly(tmp, [poly_i32], lam_val, lineType=cv2.LINE_AA)
+                np.maximum(lam_u8, tmp, out=lam_u8)
+
+        # Occasional delicate tapered filopodial tip / microspike on leader fans
+        filo_amp = float(st["filo_amp"])
+        if is_leader and crng.random() < 0.65:
+            n_tips = int(crng.integers(1, 3))
+            for _ in range(n_tips):
+                k_pt = int(crng.integers(4, n_arc - 4))
+                tip_ang = float(crng.normal(0.0, 0.35))
+                flen_base = float(crng.uniform(3.5, 8.0))
+                p_tip = float(crng.uniform(0.0, 2.0 * np.pi))
+                flen = flen_base * mig_scale * filo_amp
+                filo_val = int(round(210.0 * filo_amp))
+                if filo_amp < 0.05 or flen < 0.8 or filo_val < 6:
+                    continue
+                bx, by = float(outer_x[k_pt]), float(outer_y[k_pt])
+                tip_ang_t = tip_ang + 0.10 * float(np.sin(0.24 * mig_time + p_tip))
+                ca, sa = float(np.cos(tip_ang_t)), float(np.sin(tip_ang_t))
+                fx = ux * ca - uy * sa
+                fy = ux * sa + uy * ca
                 cv2.line(
-                    out,
-                    (int(ox * s), int(oy * s)),
-                    (int((ox + dx) * s), int((oy + dy) * s)),
-                    (gray, gray, gray) if out.ndim == 3 else gray,
-                    max(1, s // 3), cv2.LINE_AA,
+                    filo_u8,
+                    (int(round(bx * ov_s)), int(round(by * ov_s))),
+                    (int(round((bx + fx * flen) * ov_s)), int(round((by + fy * flen) * ov_s))),
+                    filo_val,
+                    max(1, int(round(0.70 * ov_s))),
+                    cv2.LINE_AA,
                 )
 
+    # Prune stale cells no longer renderable
+    for stale_id in [cid for cid in lam_state if cid not in seen_cells]:
+        lam_state.pop(stale_id, None)
 
-def _stamp_leaders_dapi(base_img, sim, leaders):
-    """Paint leader-cell nuclei onto the DAPI channel so the multi-channel
-    story is consistent: a leader cell visible in BF must also show as
-    a faint nucleus in DAPI at the same x,y.
-    """
-    if not leaders:
-        return base_img
-    s = sim.internal_scale
-    out = base_img.copy()
-    for L in leaders:
-        nuc_off_x = (-1.0 if L["side"] == "L" else 1.0) * L["major_w"] * 0.18
-        nx = int((L["x"] + nuc_off_x) * s)
-        ny = int(L["y"] * s)
-        nr = max(2, int(L["minor_w"] * 0.35 * s))
-        # DAPI is a fluorescence channel — on this DV-wrapper the BF
-        # cache is colour BGR but DAPI _nuc_full is also RGB-ish stack;
-        # paint a dim red-channel-zero blue-ish nucleus value (DAPI tint
-        # is applied downstream). Use a moderate intensity so the
-        # leader nucleus is visible but doesn't dominate the panel.
-        if out.ndim == 3:
-            cv2.circle(out, (nx, ny), nr, (45, 75, 165), -1, cv2.LINE_AA)
-        else:
-            cv2.circle(out, (nx, ny), nr, 110, -1, cv2.LINE_AA)
-    return out
+    sim._wound_lam_last_time = cur_time
+
+    lam_mask = _fast_blur(lam_u8.astype(np.float32) * (1.0 / 255.0), 0.70 * ov_s)
+    lam_mask *= bare_gap  # strictly outside neighboring cells
+    filo_mask = _fast_blur(filo_u8.astype(np.float32) * (1.0 / 255.0), 0.45 * ov_s)
+    filo_mask *= bare_gap
+    stress_field = _fast_blur(stress_u8.astype(np.float32) * (1.0 / 255.0), 0.55 * ov_s)
+    stress_field *= (cell_u8.astype(np.float32) * (1.0 / 255.0))
+    return lam_mask, filo_mask, stress_field
 
 
-def _stamp_leaders_membrane(base_img, sim, leaders):
-    """Paint leader-cell membrane outlines onto the membrane channel."""
-    if not leaders:
-        return base_img
-    s = sim.internal_scale
-    out = base_img.copy()
-    for L in leaders:
-        cx = int(L["x"] * s)
-        cy = int(L["y"] * s)
-        a = max(3, int(L["major_w"] * 0.5 * s))
-        b = max(2, int(L["minor_w"] * 0.5 * s))
-        ang = L["angle_deg"]
-        # Membrane channel uses tint applied later; use a moderate
-        # white value here so the post-tint result reads as a clear
-        # ellipse outline at the leader-cell location.
-        col = (200, 200, 200) if out.ndim == 3 else 200
-        cv2.ellipse(out, (cx, cy), (a, b), ang, 0, 360, col,
-                    max(1, s // 2), cv2.LINE_AA)
-    return out
-
+# ── Main per-channel wound realism overlay ────────────────────────────────
 
 def _wound_realism_overlay(sim, base_img, mode):
-    """Apply wound-zone realism to a freshly-rendered full-resolution image.
+    """Apply realistic scratch-wound microscopy optics to a full-res channel.
 
-    Operates at internal scale (``sim._iw × sim._ih``) before FOV cropping
-    so the overlay survives the down-sample. Channel-specific:
-
-      mode 0 (BF / phase-contrast)
-        - Brighten the wound substrate stripe so the bare-glass region
-          stands out as a clearly-visible bright band (Liang 2007 Nat
-          Protoc Fig 1; Jonkman 2014 Cell Adh Migr Fig 2; CytoSMART
-          time-lapse galleries). Pre-fix the wound stripe was +7 grey
-          levels above cytoplasm — ~3% dynamic range, invisible. Real
-          scratch substrate is ~+50 brighter, 20% range, diagnostic.
-        - Lamellipodial fans on edge cells extending into the gap
-          (v2). Each fan is a darker-than-substrate ellipse with a
-          dim leading rim and 2-4 sub-resolution actin striae.
-        - Leader cells: 15-25% of edge cells displaced 10-22 wpx into
-          the wound, drawn as elongated dark ellipses with their own
-          nucleus (also painted into DAPI) and membrane outline (also
-          into membrane channel) so the multi-channel story is
-          consistent across panels.
-        - Edge-cell stress-fibre striations along the migration axis
-          (v2) — gives the elongation/alignment cue without
-          rebuilding the underlying Voronoi tessellation.
-        - Macro debris (large enough to survive at 10x) plus a jagged
-          tear band along each wound edge — irregular dark strands
-          of stretched cytoplasm trailing into the gap.
-        - A wide gradient lightens the wound boundary so cells appear
-          to be sitting on a lifted edge of substrate, matching the
-          phase-contrast halo around a bare-glass / cell-monolayer
-          interface.
-
-      mode 1 (DAPI) — leader-cell nuclei stamped at the same x,y as
-      mode 0 leaders so the agent sees a consistent picture across
-      channels (v2).
-
-      mode 2 (membrane) — leader-cell membrane outlines stamped at
-      the same x,y as mode 0 leaders (v2).
+    - mode 0 (phase-contrast):
+        Smooth bare tissue-culture plastic with faint parallel pipette
+        micro-scratches, organic leading-edge lamellipodia & filopodia,
+        prominent organically modulated phase-contrast Becke halo hugging
+        the true scalloped cell borders, and sparse detached refractile
+        dead-cell debris.
+    - mode 1 (DAPI):
+        Clean dark cell-free wound gap flanked by glowing nuclei, with at
+        most 2 ultra-faint pyknotic nuclear debris specks in bare gap.
+    - mode 2 (membrane / E-cadherin):
+        Clean dark cell-free wound gap with organic cell-cell junctions.
     """
     region = getattr(sim, "wound_region", None)
     wound_mask = getattr(sim, "_wound_mask", None)
     if wound_mask is None or region is None:
         return base_img
 
-    # Cache the leader-cell list & edge-cell selection per (frame, region)
-    # so DAPI / membrane stamps see the same leaders as BF.
-    cache_key = (sim.frame_count, id(wound_mask))
-    leader_cache = getattr(sim, "_wound_leader_cache", None)
-    if leader_cache is None or leader_cache.get("key") != cache_key:
-        edge_left, edge_right = _select_edge_cells(sim, region, max_dist=40.0)
-        leader_cache = {
-            "key": cache_key,
-            "edge_left": edge_left,
-            "edge_right": edge_right,
-            "leaders": None,  # populated when BF renders
-        }
-        sim._wound_leader_cache = leader_cache
+    s = int(getattr(sim, "internal_scale", 1))
+    h_i, w_i = base_img.shape[:2]
 
-    if mode == 1:
-        # DAPI — stamp leader nuclei if BF has rendered the leaders
-        # this frame; otherwise skip (BF is rendered first by the
-        # scenarios we care about).
-        leaders = leader_cache.get("leaders") or []
-        return _stamp_leaders_dapi(base_img, sim, leaders)
-
+    # ---- Mode 2 (membrane): keep clean dark cell-free wound gap ----
     if mode == 2:
-        leaders = leader_cache.get("leaders") or []
-        return _stamp_leaders_membrane(base_img, sim, leaders)
+        return base_img
+
+    # ---- Mode 1 (DAPI): clean dark gap + at most 2 ultra-faint pyknotic specks ----
+    if mode == 1:
+        debris = getattr(sim, "_wound_sparse_debris", None)
+        if not debris:
+            return base_img
+        cur_time = float(getattr(sim, "_time", 0.0))
+        created_time = float(getattr(sim, "_wound_created_time", cur_time))
+        mig_time = max(0.0, cur_time - created_time)
+        alive_centers = sim.centers[sim.alive[: sim.n_cells]]
+        out = None
+        for d in debris:
+            if not d.get("has_dapi", False):
+                continue
+            dx, dy = d["drift"]
+            px = d["x"] + dx * min(mig_time, 20.0)
+            py = d["y"] + dy * min(mig_time, 20.0)
+            # Smoothly fade out once migrating cells approach
+            vis = 1.0
+            if len(alive_centers) > 0:
+                d2 = (alive_centers[:, 0] - px) ** 2 + (alive_centers[:, 1] - py) ** 2
+                d_min = float(np.sqrt(d2.min()))
+                vis = float(np.clip((d_min - 14.0) / 8.0, 0.0, 1.0))
+                if vis < 0.05:
+                    continue
+            ix, iy = int(round(px * s)), int(round(py * s))
+            ir = max(1, int(round(d["r"] * 0.45 * s)))
+            if 0 <= ix < w_i and 0 <= iy < h_i:
+                if out is None:
+                    out = base_img.copy()
+                val = int(round(int(d["dapi_val"]) * vis))
+                col = (val, val, val) if out.ndim == 3 else val
+                cv2.circle(out, (ix, iy), ir, col, -1, cv2.LINE_AA)
+        return out if out is not None else base_img
 
     if mode != 0:
         return base_img
 
-    s = sim.internal_scale
-    h_i, w_i = base_img.shape[:2]
+    # ---- Mode 0 (phase-contrast): fast vectorized overlay at world scale ----
+    ov_s = 1
+    h_ov = sim.height * ov_s
+    w_ov = sim.width * ov_s
 
-    # ---- 1. Bright substrate stripe inside the wound ----
-    # Real scratch wounds: bare glass / PDMS scatters far less light than
-    # cells, so the stripe is markedly brighter than the cell-covered
-    # zone. We boost pixels inside the wound mask toward 175.
-    # Resize the wound mask to internal scale.
-    wm_internal = cv2.resize(
-        wound_mask.astype(np.uint8), (w_i, h_i),
-        interpolation=cv2.INTER_NEAREST,
-    ).astype(bool)
+    cache = getattr(sim, "_wound_static_cache", None)
+    cache_key = (id(wound_mask), region, ov_s)
+    if cache is None or cache.get("key") != cache_key:
+        cache = _build_static_wound_cache(sim, ov_s)
+        sim._wound_static_cache = cache
 
-    if base_img.ndim == 3:
-        cur = base_img[:, :, 0].astype(np.int16)
-    else:
-        cur = base_img.astype(np.int16)
-    # Substrate base brightness — bright enough that the stripe is clearly
-    # visible against the cytoplasm grey (cell_gray ~100-155, base bg=128)
-    # without saturating to pure white. Real bare-substrate phase-contrast
-    # is in the 155-175 range with subtle texture from coverslip dust /
-    # PDMS roughness.
-    target = 158
-    boosted = np.where(wm_internal, np.maximum(cur, target), cur)
-    # Add subtle textural noise inside the wound (substrate dust /
-    # micro-scratches / non-uniform illumination shading) so the stripe
-    # is not a flat dead-grey.
-    noise_rng = np.random.default_rng(int(getattr(sim, "seed", 0)) + 5151)
-    sub_noise = noise_rng.normal(0, 6, boosted.shape).astype(np.int16)
-    boosted = np.where(wm_internal, boosted + sub_noise, boosted)
-    boosted = np.clip(boosted, 0, 255).astype(np.uint8)
-    if base_img.ndim == 3:
-        out = np.stack([boosted, boosted, boosted], axis=-1)
-    else:
-        out = boosted
+    wound_env = cache["wound_env"]
+    plastic_delta = cache["plastic_delta"]
+    halo_mod = cache["halo_mod"]
+    lam_tex = cache["lam_tex"]
 
-    # ---- 2. Bright Becke-line halo at the wound boundary ----
-    # Phase-contrast at any refractive-index discontinuity creates a
-    # bright halo. The cell-monolayer edge against bare substrate is a
-    # massive RI step → very pronounced halo. Use morphological gradient
-    # on the wound mask to extract the boundary, dilate slightly, then
-    # brighten.
-    wm_u8 = wm_internal.astype(np.uint8)
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3 * s, 3 * s))
-    eroded = cv2.erode(wm_u8, kernel, iterations=1)
-    dilated = cv2.dilate(wm_u8, kernel, iterations=1)
-    boundary = (dilated > 0) & (eroded == 0)  # halo band
-    out_int = out.astype(np.int16) if out.ndim == 2 else out[:, :, 0].astype(np.int16)
-    # Halo brighter than substrate stripe but not pure white — preserves
-    # readable contrast with both substrate (158) and saturated camera
-    # range so the boundary line stays diagnostic, not blown.
-    halo_val = 200
-    out_int = np.where(boundary, np.maximum(out_int, halo_val), out_int)
-    out_int = np.clip(out_int, 0, 255).astype(np.uint8)
-    if out.ndim == 3:
-        out = np.stack([out_int, out_int, out_int], axis=-1)
-    else:
-        out = out_int
+    # 1. Exact organic cell-covered mask from live render_polygons
+    renderable = getattr(sim, "_renderable", None)
+    cell_u8 = np.zeros((h_ov, w_ov), dtype=np.uint8)
+    vis_polys = [
+        np.rint(poly * ov_s).astype(np.int32)
+        for i, poly in enumerate(sim.render_polygons[: sim.n_cells])
+        if len(poly) >= 3 and (renderable is None or renderable[i])
+    ]
+    if vis_polys:
+        cv2.fillPoly(cell_u8, vis_polys, 255, lineType=cv2.LINE_AA)
 
-    # ---- 2b. Leading-edge realism (v2) ----
-    # Order matters: striations first (drawn inside cell-body region),
-    # then lamellipodia (drawn into the wound just past the edge), then
-    # leader cells (drawn well into the wound). Tear band + macro
-    # debris layer on top of all of these.
-    edge_left = leader_cache["edge_left"]
-    edge_right = leader_cache["edge_right"]
-    _draw_edge_cell_striations_bf(out, sim, region, edge_left, edge_right)
-    _draw_lamellipodia_bf(out, sim, region, edge_left, edge_right)
-    leaders = _draw_leader_cells_bf(out, sim, region, edge_left, edge_right)
-    leader_cache["leaders"] = leaders
+    cell_mask = cell_u8.astype(np.float32) * (1.0 / 255.0)
+    bare_gap = (1.0 - cell_mask) * wound_env
 
-    # ---- 3. Jagged tear band — irregular dark strands trailing into wound ----
-    # Real torn-monolayer edges are not smooth Voronoi polygons. The
-    # bounded tessellation gives us a straight-ish wound edge; we paint
-    # short dark strands and finger-projections sticking into the gap
-    # along each edge. Seeded RNG keeps the appearance stable across
-    # render passes within one sim instance.
-    shape, center, size = region
-    if shape == "rectangle":
-        cx, cy = center
-        ww, hh = size
-        x_left = (cx - ww / 2) * s
-        x_right = (cx + ww / 2) * s
-        y_lo = max(0, int((cy - hh / 2) * s))
-        y_hi = min(h_i, int((cy + hh / 2) * s))
+    # 2. Organic leading-edge lamellipodia, filopodia, and subtle stress fibers
+    lam_mask, filo_mask, stress_field = _render_leading_edge_protrusions(
+        sim, cell_u8, bare_gap, wound_env, ov_s,
+    )
 
-        tear_rng = np.random.default_rng(int(getattr(sim, "seed", 0)) + 8181)
-        # Density: ~1 strand per 3-wpx of edge → ~170 strands per 512wpx
-        # edge per side. That's the per-side density of "fingers of dead
-        # cytoplasm" trailing into the wound that makes a real scratch
-        # edge look ragged at 10x. With internal_scale=4 each strand is
-        # 4-20 internal-px long, surviving the bilinear down-sample.
-        n_strands = int((y_hi - y_lo) / (3 * s))
-        for _ in range(n_strands):
-            y = tear_rng.integers(y_lo, y_hi)
-            for x_anchor, sgn in ((x_left, +1), (x_right, -1)):
-                # Finger length: 1-8 world px → 4-32 internal px.
-                length = tear_rng.uniform(1.5, 8.0) * s
-                # Tilt heavily off horizontal so strands branch into the
-                # gap at random angles, not parallel to the edge.
-                tilt = tear_rng.normal(0, 0.55)
-                dx = sgn * length * np.cos(tilt)
-                dy = length * np.sin(tilt)
-                x_end = int(x_anchor + dx)
-                y_end = int(y + dy)
-                # Dark strand — must be dark enough to read against the
-                # bright substrate (158). Real torn cytoplasm shows up
-                # as ~50-90 grey-level streaks against bright glass.
-                gray = int(tear_rng.integers(50, 95))
-                thick = max(1, int(s * tear_rng.uniform(0.4, 1.1)))
-                cv2.line(out, (int(x_anchor), int(y)), (x_end, y_end),
-                         (gray, gray, gray), thick, cv2.LINE_AA)
-                # Optional small bulge at the strand tip — torn membrane
-                # often retracts into a small bead at the free end.
-                if tear_rng.random() < 0.35:
-                    cv2.circle(out, (x_end, y_end),
-                               max(1, int(s * tear_rng.uniform(0.5, 1.0))),
-                               (gray, gray, gray), -1, cv2.LINE_AA)
+    # 3. Assemble smooth delta + lamellipodium-alpha fields at overlay scale.
+    # Adding delta to base_img preserves voronoi.py's vignette, sensor noise,
+    # and full-res cell interiors; alpha-blending lamellipodia cleanly melts
+    # voronoi.py's free-edge Becke wall where a translucent lamellipodium
+    # extends continuously out of the parent cell body.
+    delta = np.zeros((h_ov, w_ov), dtype=np.float32)
 
-    # ---- 4. Macro debris — visible at 10x ----
-    # The existing _wound_debris fragments are 0.8-2.2 wpx; at 10x that's
-    # below the contrast threshold. Add a parallel population at world-
-    # scale 2-5 wpx (8-20 internal px) that survives down-sample:
-    #   - dim dark organelle shadows (gray 70-100) — most of population
-    #   - bright "membrane vesicle" highlights (gray 200-235, with
-    #     dark ring) — diagnostic of phase-contrast on lipid debris
-    if shape == "rectangle":
-        debris_rng = np.random.default_rng(int(getattr(sim, "seed", 0)) + 9292)
-        # Density: dense enough to read as "wound is full of debris" at
-        # 10x but not so dense it occludes the bright substrate stripe.
-        # ~1 fragment per 80 wpx² of wound area gives ~80 fragments in a
-        # 120×512 wound — visible but not over-stamped.
-        wound_area_wpx = ww * hh
-        n_macro = int(wound_area_wpx / 80)
-        for _ in range(n_macro):
-            ox = debris_rng.uniform(cx - ww / 2 + 2, cx + ww / 2 - 2)
-            oy = debris_rng.uniform(max(0, cy - hh / 2 + 2),
-                                     min(sim.height, cy + hh / 2 - 2))
-            ix, iy = int(ox * s), int(oy * s)
-            kind = debris_rng.random()
-            if kind < 0.85:
-                # Dim dark organelle shadow — small, scattered
-                r_world = debris_rng.uniform(0.8, 2.5)
-                ir = max(2, int(r_world * s))
-                gray = int(debris_rng.integers(70, 110))
-                cv2.circle(out, (ix, iy), ir, (gray, gray, gray),
-                           -1, cv2.LINE_AA)
+    # 3a. Bare tissue-culture plastic + pipette micro-scratches (only where no cell/lamellipodium)
+    bare_plastic = bare_gap * np.clip(1.0 - lam_mask * 1.15, 0.0, 1.0)
+    delta += plastic_delta * bare_plastic
+
+    # 3b. Translucent flat lamellipodial sheets & delicate filopodial tips
+    has_lam = float(lam_mask.max()) > 0.01
+    lam_alpha = np.zeros((h_ov, w_ov), dtype=np.float32)
+    lam_target = np.zeros((h_ov, w_ov), dtype=np.float32)
+    if has_lam:
+        # Smooth feathered alpha so the lamellipodium merges organically into
+        # its parent cell edge and fades softly onto bare plastic.
+        lam_blur = _fast_blur(lam_mask, 1.25 * ov_s)
+        lam_rim = np.maximum(lam_mask - lam_blur, 0.0) * 2.1
+        lam_alpha = np.clip(lam_mask * 0.90, 0.0, 0.92)
+        # Translucent sheet ~114–124 (darker than ~140 plastic, lighter than thick cell body)
+        lam_target = np.clip(
+            118.0 + 5.0 * lam_tex - 18.0 * lam_rim,
+            78.0, 145.0,
+        )
+        # Soft outer phase-contrast halo around the tip of the lamellipodium
+        lam_outer_halo = np.maximum(_fast_blur(lam_mask, 2.2 * ov_s) - lam_mask, 0.0) * bare_plastic
+        delta += 34.0 * lam_outer_halo * halo_mod
+    if float(filo_mask.max()) > 0.01:
+        delta -= 18.0 * filo_mask
+
+    # Subtle F-actin polarization streaks inside leading-edge cell bodies
+    delta -= 6.5 * stress_field
+
+    # 3c. Silky, organically modulated phase-contrast Becke halo hugging
+    # the retracted concave cell bays (suppressed under protruding lamellipodia
+    # so the lamellipodium blends seamlessly out of the cell body).
+    halo_wide = _fast_blur(cell_mask, 2.7 * ov_s)
+    halo_tight = _fast_blur(cell_mask, 0.75 * ov_s)
+    becke = np.maximum(halo_wide - halo_tight, 0.0) * bare_plastic
+    delta += 76.0 * becke * halo_mod
+
+    # Subtle dark internal phase rim just inside non-lamellipodial free borders
+    lam_near = _fast_blur(lam_mask, 1.8 * ov_s) if has_lam else 0.0
+    bay_weight = np.clip(1.0 - 2.2 * lam_near, 0.0, 1.0)
+    inner_rim = np.maximum(halo_tight - halo_wide, 0.0) * cell_mask * wound_env * bay_weight
+    delta -= 24.0 * inner_rim
+
+    # 3d. Sparse realistic detached dead cells & subtle out-of-focus vesicles
+    debris = getattr(sim, "_wound_sparse_debris", None)
+    if debris:
+        cur_time = float(getattr(sim, "_time", 0.0))
+        created_time = float(getattr(sim, "_wound_created_time", cur_time))
+        mig_time = max(0.0, cur_time - created_time)
+        deb_bright = np.zeros((h_ov, w_ov), dtype=np.float32)
+        deb_dark = np.zeros((h_ov, w_ov), dtype=np.float32)
+
+        for d in debris:
+            dx, dy = d["drift"]
+            px = d["x"] + dx * min(mig_time, 20.0)
+            py = d["y"] + dy * min(mig_time, 20.0)
+            ix, iy = int(round(px * ov_s)), int(round(py * ov_s))
+            if not (0 <= ix < w_ov and 0 <= iy < h_ov):
+                continue
+            # Smoothly fade out as migrating cells cover that location
+            vis = float(np.clip((bare_plastic[iy, ix] - 0.35) / 0.45, 0.0, 1.0))
+            if vis < 0.02:
+                continue
+            if d["kind"] == "refractile":
+                ir = max(2, int(round(d["r"] * ov_s)))
+                br_val = float(d.get("bright", 82.0)) * vis
+                rg_val = float(d.get("ring", 48.0)) * vis
+                # Outer dark phase-diffraction ring + glowing bright refractile core
+                cv2.circle(
+                    deb_dark, (ix, iy),
+                    ir + max(1, int(round(0.8 * ov_s))),
+                    rg_val, max(1, int(round(1.15 * ov_s))), cv2.LINE_AA,
+                )
+                cv2.circle(
+                    deb_bright, (ix, iy),
+                    max(1, int(round(ir * 0.88))),
+                    br_val, -1, cv2.LINE_AA,
+                )
+                if d.get("bleb", False):
+                    ang = d["bleb_ang"]
+                    bx = int(round((px + np.cos(ang) * d["r"] * 0.85) * ov_s))
+                    by = int(round((py + np.sin(ang) * d["r"] * 0.85) * ov_s))
+                    br = max(1, int(round(d["r"] * 0.52 * ov_s)))
+                    cv2.circle(deb_dark, (bx, by), br + 1, rg_val * 0.8, max(1, ov_s), cv2.LINE_AA)
+                    cv2.circle(deb_bright, (bx, by), br, br_val * 0.82, -1, cv2.LINE_AA)
             else:
-                # Membrane vesicle — bright core + dark Becke ring.
-                # Keep these small (1.0-2.5 wpx); larger bubbles look
-                # like beads-on-paper artefacts at 40x and dominate the
-                # frame. Real membrane vesicles in scratch wounds are
-                # 1-5µm = 0.5-2.5 wpx at 1µm/wpx.
-                r_world = debris_rng.uniform(1.0, 2.5)
-                ir = max(2, int(r_world * s))
-                bright = int(debris_rng.integers(210, 240))
-                ring = int(debris_rng.integers(55, 85))
-                cv2.circle(out, (ix, iy), ir + max(1, s // 3),
-                           (ring, ring, ring), max(1, s // 3), cv2.LINE_AA)
-                cv2.circle(out, (ix, iy), max(1, ir - s // 3),
-                           (bright, bright, bright), -1, cv2.LINE_AA)
+                ir = max(1, int(round(d["r"] * ov_s)))
+                cv2.circle(deb_dark, (ix, iy), ir, float(d["shade"]) * vis, -1, cv2.LINE_AA)
 
-    return out
+        # Out-of-focus optical softness for floating detached debris + faint outer halo
+        deb_bright_s = _fast_blur(deb_bright, 0.90 * ov_s)
+        deb_outer = 0.25 * _fast_blur(deb_bright, 2.4 * ov_s)
+        deb_dark_s = _fast_blur(deb_dark, 0.85 * ov_s)
+        delta += (deb_bright_s + deb_outer - deb_dark_s) * bare_plastic
 
+    # 4. Fast uint8 SIMD compositing (avoids allocating full-res float32 arrays)
+    is_3ch = base_img.ndim == 3
+    gray_u8 = base_img[:, :, 0] if is_3ch else base_img
+
+    # Blend translucent lamellipodia first (replaces base Becke wall seamlessly
+    # while preserving fine camera noise via 10% base pass-through)
+    if has_lam:
+        # Compute lamellipodium residual directly against downsampled base_img
+        # so the full-res blend is still a single fast uint8 add/subtract!
+        base_ov = cv2.resize(gray_u8, (w_ov, h_ov), interpolation=cv2.INTER_AREA).astype(np.float32)
+        delta += lam_alpha * (lam_target - base_ov)
+
+    pos_ov = np.clip(delta, 0.0, 255.0).astype(np.uint8)
+    neg_ov = np.clip(-delta, 0.0, 255.0).astype(np.uint8)
+    if (h_ov, w_ov) != (h_i, w_i):
+        pos_full = cv2.resize(pos_ov, (w_i, h_i), interpolation=cv2.INTER_LINEAR)
+        neg_full = cv2.resize(neg_ov, (w_i, h_i), interpolation=cv2.INTER_LINEAR)
+    else:
+        pos_full = pos_ov
+        neg_full = neg_ov
+
+    out_u8 = cv2.subtract(cv2.add(gray_u8, pos_full), neg_full)
+    return cv2.cvtColor(out_u8, cv2.COLOR_GRAY2BGR) if is_3ch else out_u8
+
+
+# ── Render & wound-creation hooks ─────────────────────────────────────────
 
 def _patch_render_for_wound(sim):
-    """Wrap sim._render_for_mode so it post-processes BF inside wound zone."""
+    """Wrap ``sim._render_for_mode`` for lazy per-channel rendering and
+    realistic scratch-wound post-processing.
+    """
     if getattr(sim, "_wound_render_patched", False):
         return
     base_render = sim._render_for_mode
 
     def patched(mode):
-        img = base_render(mode)
-        # Per-mode cache key — stamp once per (mode, frame, underlying-cache-id)
-        # so subsequent snaps return the already-stamped image.
+        # Fast lazy single-channel path when no multi-channel coupling is active
+        simple_pipeline = (
+            mode in (0, 1, 2)
+            and not getattr(sim, "live_pipeline", False)
+            and not getattr(sim, "crosstalk", None)
+            and not getattr(sim, "_spectral_bleed_enabled", False)
+            and not getattr(sim, "_transloc_enabled", False)
+            and not getattr(sim, "_render_hooks", None)
+            and not (mode == 1 and getattr(sim, "_nuc_z_layers", None) is not None)
+        )
+
+        if simple_pipeline:
+            if mode == 0:
+                if sim._bf_full is None:
+                    sim._bf_full = sim._render_bf_full()
+                img = sim._bf_full
+            elif mode == 1:
+                if sim._nuc_full is None:
+                    sim._nuc_full = sim._render_nuc_full()
+                img = sim._nuc_full
+            else:
+                if sim._mem_full is None:
+                    sim._mem_full = sim._render_mem_full()
+                img = sim._mem_full
+        else:
+            img = base_render(mode)
+
         keys = getattr(sim, "_wound_overlay_keys", None)
         if keys is None:
             keys = {}
@@ -656,19 +928,6 @@ def _patch_render_for_wound(sim):
         ck = (sim.frame_count, id(img))
         if keys.get(mode) == ck:
             return img
-
-        # BF must be rendered first per frame so leader_cache["leaders"]
-        # is populated before DAPI / membrane try to read it.
-        if mode in (1, 2):
-            cache = getattr(sim, "_wound_leader_cache", None)
-            if cache is None or cache.get("leaders") is None:
-                # Force a BF stamp pass to populate the cache, then
-                # re-render the requested fluo channel underneath.
-                bf = base_render(0)
-                _ = _wound_realism_overlay(sim, bf, 0)
-                # Restore the BF cache (we discard the stamped BF here
-                # since the next mode==0 call will re-stamp anyway —
-                # cheap to recompute and avoids stale-cache bugs).
 
         new_img = _wound_realism_overlay(sim, img, mode)
         if mode == 0:
@@ -684,29 +943,102 @@ def _patch_render_for_wound(sim):
     sim._wound_render_patched = True
 
 
-def setup_wound_healing(n_cells=100, seed=42, wound_width=120, migration_speed=2.0, **kwargs):
+def _patch_create_wound(sim):
+    """Wrap ``sim.create_wound`` so every scratch wound replaces the dense
+    uniform debris array with sparse realistic debris and resets caches.
+    """
+    if getattr(sim, "_wound_create_patched", False):
+        return
+    base_create_wound = sim.create_wound
+
+    def wrapped_create_wound(*args, **kwargs):
+        res = base_create_wound(*args, **kwargs)
+        # Clear voronoi.py's dense ~120 pepper-dot debris; our overlay draws
+        # sparse, realistic detached refractile dead cells and vesicles.
+        sim._wound_debris = []
+        sim._wound_sparse_debris = _generate_sparse_debris(sim)
+        sim._wound_created_frame = int(getattr(sim, "frame_count", 0))
+        sim._wound_created_time = float(getattr(sim, "_time", 0.0))
+        sim._wound_lam_state = {}
+        sim._wound_lam_last_time = None
+        sim._wound_static_cache = None
+        sim._wound_overlay_keys = {}
+        # Recompute tessellation immediately so t=0 uses the exact phantom
+        # cushion with zero jump on the first step().
+        sim._recompute_tissue()
+        return res
+
+    sim.create_wound = wrapped_create_wound
+    sim._wound_create_patched = True
+
+
+# ── Public factory & setup ────────────────────────────────────────────────
+
+def create_sim(
+    n_cells=100,
+    seed=42,
+    wound_width=120,
+    migration_speed=2.0,
+    width=512,
+    height=512,
+    internal_scale=4,
+) -> DynamicVoronoiSim:
+    """Create a DynamicVoronoiSim configured for realistic scratch-wound healing."""
+    sim = DynamicVoronoiSim(
+        n_cells=n_cells,
+        width=width,
+        height=height,
+        viewport_width=512,
+        viewport_height=512,
+        seed=seed,
+        jitter=0.7,
+        nucleus_fraction=0.3,
+        internal_scale=internal_scale,
+    )
+    sim.migration_speed = migration_speed
+    # Use the persistent, smoothly yielding wound phantom cushion instead of
+    # drifting ghost seeds (which crush and explode leading-edge Voronoi cells).
+    sim.exclude_ghosts_from_voronoi = True
+    _patch_create_wound(sim)
+    _patch_render_for_wound(sim)
+    return sim
+
+
+def setup_wound_healing(
+    n_cells=100,
+    seed=42,
+    wound_width=120,
+    migration_speed=2.0,
+    **kwargs,
+):
     """Programmatic setup — .cfg is single source of truth for devices/channels."""
-    sim = create_sim(n_cells=n_cells, seed=seed, wound_width=wound_width, migration_speed=migration_speed)
+    sim = create_sim(
+        n_cells=n_cells,
+        seed=seed,
+        wound_width=wound_width,
+        migration_speed=migration_speed,
+    )
     core = load_cfg(sim, Path(__file__).parent / "wound_healing.cfg")
 
-    # Capture init params on the sim so reset_sample() can rebuild
-    # the same starting state when triggered by the Reset device.
     sim._wound_init_params = {
-        "n_cells": n_cells, "seed": seed,
-        "wound_width": wound_width, "migration_speed": migration_speed,
+        "n_cells": n_cells,
+        "seed": seed,
+        "wound_width": wound_width,
+        "migration_speed": migration_speed,
     }
 
     sim.migration_speed = migration_speed
     # Pre-equilibrate tissue (without wound)
     for _ in range(5):
         sim.step(dt=1.0)
-    # Snapshot the post-equilibration / pre-wound state so reset_sample
-    # can restore it before re-cutting the same wound.
+
+    # Snapshot post-equilibration / pre-wound state for Reset device
     sim._wound_init_state = {
         "centers": sim.centers.copy(),
         "alive": sim.alive.copy(),
     }
-    # Now cut the initial wound
+
+    # Cut the initial organic scratch wound
     sim.create_wound(
         shape="rectangle",
         center=(512 // 2, 512 // 2),
@@ -717,11 +1049,6 @@ def setup_wound_healing(n_cells=100, seed=42, wound_width=120, migration_speed=2
     sim._nuc_full = None
     sim._mem_full = None
 
-    # Bind a reset_sample() bound method so the Reset state device can
-    # call sim.reset_sample() to rebuild the scratch from the snapshot —
-    # analogous to moving to a new region of the well plate.  We
-    # restore the saved (post-equilibration, pre-step) cell positions
-    # and revivify every cell, then re-cut the wound.
     def reset_sample(seed_override=None):
         snap = sim._wound_init_state
         sim.centers[:] = snap["centers"]
@@ -740,10 +1067,7 @@ def setup_wound_healing(n_cells=100, seed=42, wound_width=120, migration_speed=2
         sim._bf_full = None
         sim._nuc_full = None
         sim._mem_full = None
-    sim.reset_sample = reset_sample
 
-    # Install the wound-zone realism overlay (BF substrate stripe, Becke
-    # halo, jagged tear band, macro debris) — wraps _render_for_mode so
-    # any subsequent re-render also gets the overlay.
+    sim.reset_sample = reset_sample
     _patch_render_for_wound(sim)
     return core, sim

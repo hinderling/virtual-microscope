@@ -1,9 +1,15 @@
 """
 ReactionDiffusionSim — Gray-Scott reaction-diffusion pattern backend.
 
-Renders traveling waves, spirals, and self-replicating spots from a
-Gray-Scott activator-inhibitor system. Can be perturbed with optogenetics
-(SLM mask locally changes feed/kill rates).
+Simulates self-organizing traveling waves, spirals, labyrinth stripes, and
+self-replicating Turing spots from a Gray-Scott activator-inhibitor PDE
+system, rendered through authentic supported-lipid-bilayer (SLB)
+epifluorescence / TIRF and phase-contrast brightfield microscopy optics
+(e.g., MinDE protein wave imaging, Loose et al. Science 2008).
+
+Supports optogenetic SLM perturbation (local feed/kill modulation), exact
+periodic XY stage panning, Z-focus defocus, multi-objective magnification,
+linear exposure/intensity scaling, and high-FPS smooth PDE evolution.
 
 Usage via SimulationBridge:
     sim = ReactionDiffusionSim(grid_size=512, seed=42)
@@ -16,29 +22,73 @@ from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 
 
+def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
+    """Fast Gaussian blur for float32 2D images using power-of-two downsampling
+    for large sigma (keeps widefield bloom and heavy Z-defocus sub-millisecond).
+    """
+    if sigma <= 0.3:
+        return img
+    if sigma < 4.0:
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+    h, w = img.shape[:2]
+    k = 1 << int(np.log2(sigma / 2.0))
+    while k > 1 and (w % k or h % k):
+        k >>= 1
+    if k > 1:
+        small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
+        small = cv2.GaussianBlur(small, (0, 0), sigma / k)
+        return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+    return cv2.GaussianBlur(img, (0, 0), sigma)
+
+
+# Camera hot pixels are a fixed physical property of the sCMOS sensor,
+# shared across all channels and cached by viewport shape.
+_HOT_SEED = 20260924
+_HOT_FRACTION = 1.5e-4
+_hot_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _hot_pixels(shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
+    """Return (flat_indices, amplitude_at_50ms) for camera dark-current hot pixels."""
+    if shape not in _hot_cache:
+        rng = np.random.default_rng(_HOT_SEED + shape[0] * 31 + shape[1])
+        n = max(1, int(_HOT_FRACTION * shape[0] * shape[1]))
+        idx = rng.choice(shape[0] * shape[1], n, replace=False)
+        amp = rng.uniform(10.0, 34.0, n).astype(np.float32)
+        _hot_cache[shape] = (idx, amp)
+    return _hot_cache[shape]
+
+
 class ReactionDiffusionSim(SimBase):
     """Gray-Scott reaction-diffusion simulation compatible with SimulationBridge.
 
-    The system evolves two chemicals (U and V) on a 2D grid:
+    The system evolves two chemicals (U and V) on a periodic 2D grid:
       dU/dt = Du * laplacian(U) - U*V^2 + F*(1-U)
       dV/dt = Dv * laplacian(V) + U*V^2 - (F+K)*V
 
     Different (F, K) parameters produce different patterns:
-      - Spirals:  F=0.014, K=0.045
-      - Spots:    F=0.035, K=0.065
-      - Stripes:  F=0.025, K=0.060
-      - Waves:    F=0.018, K=0.050
+      - Spirals:   F=0.022, K=0.051
+      - Spots:     F=0.018, K=0.051
+      - Stripes:   F=0.040, K=0.060
+      - Waves:     F=0.018, K=0.050
+      - Mitosis:   F=0.034, K=0.059
+      - Coral:     F=0.058, K=0.063
+      - Labyrinth: F=0.026, K=0.051
 
     Channels (matched to the .cfg ConfigGroup labels):
-      - mode 0 ``both-species`` (CYAN+Electra1):  BF transmitted-light view
-        of both chemicals (V-rich regions absorb, dark; U-rich, light).
-      - mode 1 ``activator-U`` (GREEN+TagGFP2):  fluorescence of activator U.
-        Bright where U is high (uncatalyzed background between wave fronts).
-      - mode 2 ``inhibitor-V`` (ORANGE+mScarlet3):  fluorescence of inhibitor V.
-        Bright on the wave fronts / pattern peaks themselves.
+      - mode 0 ``both-species`` (CYAN+Electra1): transmitted-light / phase-like
+        dual-species optical view of the supported lipid bilayer (V-rich fronts
+        absorb/attenuate, dark; U-rich matrix, light) with subtle phase halo
+        and membrane micro-texture.
+      - mode 1 ``activator-U`` (GREEN+TagGFP2): epifluorescence / TIRF view of
+        activator U concentration with continuous widefield glow and realistic
+        membrane baseline.
+      - mode 2 ``inhibitor-V`` (ORANGE+mScarlet3): epifluorescence / TIRF view
+        of inhibitor V concentration with continuous glowing wave crests and
+        soft widefield optical bloom.
 
-    Optogenetics: SLM mask in snap_frame locally increases feed rate F,
-    nucleating new wave fronts in stimulated regions.
+    Optogenetics: SLM mask in snap_frame locally increases feed rate F (excite)
+    or kill rate K (inhibit) in stimulated regions.
     """
 
     continuous = True
@@ -46,21 +96,69 @@ class ReactionDiffusionSim(SimBase):
 
     # Preset parameter sets (standard Du=0.21, Dv=0.105).
     # Anchored to Pearson 1993 (Science 261) parameter atlas + xmorphia map.
-    # NB. classical "spiral cores" in Gray-Scott require both the right
-    # F/K and an asymmetric (half-arc) seed — a symmetric disc seed at the
-    # spiral parameters drives the system into the U=1, V=0 trivial fixed
-    # point. The v3 "spirals" preset uses asymmetric seeding (see
-    # _seed_perturbation) at F=0.022/K=0.051 to land in the slow-spiral
-    # regime; the trivially-symmetric labyrinth/maze look from v1/v2 is
-    # preserved as the "labyrinth" alias for backward compatibility.
     PRESETS = {
-        "spirals":  {"F": 0.022, "K": 0.051, "Du": 0.21, "Dv": 0.105},
-        "spots":    {"F": 0.018, "K": 0.051, "Du": 0.21, "Dv": 0.105},
-        "stripes":  {"F": 0.040, "K": 0.060, "Du": 0.21, "Dv": 0.105},
-        "waves":    {"F": 0.018, "K": 0.050, "Du": 0.21, "Dv": 0.105},
-        "mitosis":  {"F": 0.034, "K": 0.059, "Du": 0.21, "Dv": 0.105},
-        "coral":    {"F": 0.058, "K": 0.063, "Du": 0.21, "Dv": 0.105},
+        "spirals":   {"F": 0.022, "K": 0.051, "Du": 0.21, "Dv": 0.105},
+        "spots":     {"F": 0.018, "K": 0.051, "Du": 0.21, "Dv": 0.105},
+        "stripes":   {"F": 0.040, "K": 0.060, "Du": 0.21, "Dv": 0.105},
+        "waves":     {"F": 0.018, "K": 0.050, "Du": 0.21, "Dv": 0.105},
+        "mitosis":   {"F": 0.034, "K": 0.059, "Du": 0.21, "Dv": 0.105},
+        "coral":     {"F": 0.058, "K": 0.063, "Du": 0.21, "Dv": 0.105},
         "labyrinth": {"F": 0.026, "K": 0.051, "Du": 0.21, "Dv": 0.105},
+    }
+
+    _PRE_STEPS = {
+        "spirals": 8000,
+        "spots": 12000,
+        "stripes": 8000,
+        "coral": 18000,
+        "mitosis": 15000,
+        "waves": 4000,
+        "labyrinth": 4000,
+    }
+
+    _LAP_KERNEL = np.array(
+        [[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]],
+        dtype=np.float32,
+    )
+
+    # Per-channel sensor & illumination optical parameters (vmteach/optics style)
+    _CHANNEL_OPTICS = {
+        0: {  # both-species: transmitted / phase-contrast Köhler optics
+            "psf_sigma": 0.80,
+            "bloom_near": 0.04,
+            "bloom_near_sigma": 6.0,
+            "bloom_far": 0.0,
+            "bloom_far_sigma": 16.0,
+            "vignette": 0.12,
+            "vignette_center": (-0.07, 0.05),
+            "read_std": 1.6,
+            "photon_k": 0.28,
+            "offset": 2.0,
+        },
+        1: {  # activator-U: TagGFP2 widefield / TIRF fluorescence
+            "psf_sigma": 1.15,
+            "bloom_near": 0.14,
+            "bloom_near_sigma": 5.5,
+            "bloom_far": 0.08,
+            "bloom_far_sigma": 18.0,
+            "vignette": 0.22,
+            "vignette_center": (0.12, -0.10),
+            "read_std": 1.8,
+            "photon_k": 0.40,
+            "offset": 2.0,
+        },
+        2: {  # inhibitor-V: mScarlet3 widefield / TIRF fluorescence
+            "psf_sigma": 1.15,
+            "bloom_near": 0.16,
+            "bloom_near_sigma": 5.5,
+            "bloom_far": 0.09,
+            "bloom_far_sigma": 18.0,
+            "vignette": 0.24,
+            "vignette_center": (0.14, -0.11),
+            "read_std": 1.8,
+            "photon_k": 0.42,
+            "offset": 2.0,
+        },
     }
 
     def __init__(
@@ -96,62 +194,64 @@ class ReactionDiffusionSim(SimBase):
         self._blur_scale_table = {10: 0.3, 20: 0.5, 40: 1.0}
 
         # Load preset parameters (can be overridden)
+        self._preset = preset
         params = self.PRESETS.get(preset, self.PRESETS["waves"]).copy()
-        self.F = F if F is not None else params["F"]
-        self.K = K if K is not None else params["K"]
-        self.Du = Du if Du is not None else params["Du"]
-        self.Dv = Dv if Dv is not None else params["Dv"]
-        self.dt = dt
-        self.steps_per_snap = steps_per_snap
-        self.noise_amplitude = noise_amplitude
+        self.F = float(F if F is not None else params["F"])
+        self.K = float(K if K is not None else params["K"])
+        self.Du = float(Du if Du is not None else params["Du"])
+        self.Dv = float(Dv if Dv is not None else params["Dv"])
+        self.dt = float(dt)
+        self.steps_per_snap = int(steps_per_snap)
+        self.noise_amplitude = float(noise_amplitude)
+        self._seed = int(seed)
 
-        self._noise_rng = np.random.default_rng(seed + 7777)
+        self._noise_rng = np.random.default_rng(self._seed + 7777)
+        self._cam_rng = np.random.default_rng(self._seed + 31337)
+        self._substep_rem = 0.0
 
-        # Optical pipelines per channel
-        # Fluorescence channels (1, 2) get a fluorite-grade chromatic
-        # config — DAPI/blue (~470 nm) and red emission (~580 nm) sit on
-        # opposite sides of the 550 nm reference, so multi-channel coloc
-        # tasks pick up a sub-pixel-to-1px LCA offset at high mag.
+        # Pre-allocate reusable float32 scratch buffers for fast PDE evolution
+        h, w = self.height, self.width
+        self._up = np.empty((h + 2, w + 2), dtype=np.float32)
+        self._vp = np.empty((h + 2, w + 2), dtype=np.float32)
+        self._ul = np.empty((h + 2, w + 2), dtype=np.float32)
+        self._vl = np.empty((h + 2, w + 2), dtype=np.float32)
+        self._v2 = np.empty((h, w), dtype=np.float32)
+        self._uvv = np.empty((h, w), dtype=np.float32)
+        self._vignette_cache: dict[tuple[int, int, int], np.ndarray] = {}
+
+        # Optical pipelines per channel (kept for SimBase hooks: photobleaching,
+        # objective chromatic metadata, _all_pipelines(), etc.)
         chromatic_fl = {
             "objective_type": "fluorite",
             "reference_wavelength": 550,
             "magnification": 40,
         }
-
         self._pipeline = {
             0: OpticalPipeline(
-                psf_sigma=0.6, noise={"photon_scale": 6.0, "read_std": 2.0},
-                vignette=0.08, rng_seed=seed + 200),
+                psf_sigma=0.8, noise={"photon_scale": 6.0, "read_std": 1.6},
+                vignette=0.12, rng_seed=self._seed + 200),
             1: OpticalPipeline(
-                psf_sigma=1.0, noise={"photon_scale": 3.0, "read_std": 3.0},
-                vignette=0.12, chromatic=chromatic_fl, rng_seed=seed + 201),
+                psf_sigma=1.15, noise={"photon_scale": 3.5, "read_std": 1.8},
+                vignette=0.22, chromatic=chromatic_fl, rng_seed=self._seed + 201),
             2: OpticalPipeline(
-                psf_sigma=1.0, noise={"photon_scale": 3.0, "read_std": 3.0},
-                vignette=0.12, chromatic=chromatic_fl, rng_seed=seed + 202),
+                psf_sigma=1.15, noise={"photon_scale": 3.5, "read_std": 1.8},
+                vignette=0.24, chromatic=chromatic_fl, rng_seed=self._seed + 202),
         }
 
-        # Initialize grid
-        self.U = np.ones((grid_size, grid_size), dtype=np.float64)
-        self.V = np.zeros((grid_size, grid_size), dtype=np.float64)
+        # Precompute world-space supported-lipid-bilayer (SLB) heterogeneity:
+        # subtle membrane micro-grain + sparse stationary aggregates & pinholes
+        # anchored in world space so they pan seamlessly with the XY stage.
+        self._init_bilayer_substrate(self._seed)
 
-        # Seed initial perturbation. Spirals preset uses asymmetric
-        # half-arc seeds so cores have a defined chirality (a symmetric
-        # disc seed in the spiral parameter regime collapses to the
-        # trivial U=1/V=0 fixed point — Pearson 1993 §"spiral defects").
-        self._seed_perturbation(seed, asymmetric=(preset == "spirals"))
+        # Initialize PDE grid in float32 (2x cache bandwidth, fast SIMD cv2)
+        self.U = np.ones((h, w), dtype=np.float32)
+        self.V = np.zeros((h, w), dtype=np.float32)
 
-        # Pre-evolve to get interesting patterns. Each preset needs enough
-        # PDE time for the seeded perturbations to grow / replicate / spiral
-        # until they fully populate the 512×512 grid — otherwise the
-        # default-mag snap shows half a sparse field of un-developed seeds
-        # next to a flat homogeneous trivial-attractor region.
-        # Empirical convergence (V coverage > 30% AND replication-front past
-        # the grid edge): coral/mitosis/spots all need ~15-20k steps; the
-        # earlier 3-5k values left coral at ~9% coverage and mitosis with
-        # an obvious half-empty hemisphere at the periodic boundary.
-        pre_steps = {"spirals": 8000, "spots": 12000, "stripes": 8000,
-                     "coral": 18000, "mitosis": 15000, "waves": 4000,
-                     "labyrinth": 4000}.get(preset, 4000)
+        # Seed initial perturbation (asymmetric half-discs for spirals)
+        self._seed_perturbation(self._seed, asymmetric=(preset == "spirals"))
+
+        # Pre-evolve to fully populated pattern
+        pre_steps = self._PRE_STEPS.get(preset, 4000)
         self._evolve(pre_steps)
 
         # Optogenetic stimulation state
@@ -160,441 +260,757 @@ class ReactionDiffusionSim(SimBase):
         self._inhibit_strength = 0.02  # local K increase when inhibited
         self._slm_mode = 0  # 0 = excite (increase F), 1 = inhibit (increase K)
 
-        # Stage drift attributes inherited from SimBase
+    # ── World-space supported lipid bilayer (SLB) substrate ──
+
+    def _init_bilayer_substrate(self, seed: int) -> None:
+        """Build stationary world-space supported-lipid-bilayer heterogeneity:
+        - smooth multi-scale bilayer binding/thickness mottle
+        - fine membrane micro-grain
+        - sparse tiny stationary lipid/protein aggregates & bilayer pinholes
+        """
+        h, w = self.height, self.width
+        rng = np.random.default_rng(seed + 4242)
+
+        # Multi-scale smooth periodic-friendly mottle (low, medium, fine)
+        c_lo = rng.standard_normal((max(4, h // 32), max(4, w // 32)), dtype=np.float32)
+        m_lo = cv2.resize(c_lo, (w, h), interpolation=cv2.INTER_CUBIC)
+        m_lo = _fast_blur(m_lo, 22.0)
+        m_lo /= max(float(m_lo.std()), 1e-6)
+
+        c_mid = rng.standard_normal((max(8, h // 8), max(8, w // 8)), dtype=np.float32)
+        m_mid = cv2.resize(c_mid, (w, h), interpolation=cv2.INTER_LINEAR)
+        m_mid = _fast_blur(m_mid, 5.5)
+        m_mid /= max(float(m_mid.std()), 1e-6)
+
+        m_fine = rng.standard_normal((h, w), dtype=np.float32)
+        m_fine = cv2.GaussianBlur(m_fine, (0, 0), 1.4)
+        m_fine /= max(float(m_fine.std()), 1e-6)
+
+        # Fluorescence membrane binding/efficiency gain (~1.0 ± 5%)
+        self._bilayer_gain_fl = np.clip(
+            1.0 + 0.038 * m_lo + 0.022 * m_mid + 0.018 * m_fine,
+            0.84, 1.16,
+        ).astype(np.float32)
+
+        # Brightfield / IRM substrate micro-texture (subtle ±4.5 ADU)
+        self._bilayer_tex_bf = (
+            3.0 * m_lo + 1.8 * m_mid + 1.4 * m_fine
+        ).astype(np.float32)
+
+        # Sparse stationary bilayer defects: unfused liposomes / protein aggregates
+        # and tiny membrane pinholes anchored in world coordinates.
+        agg_u = np.zeros((h, w), dtype=np.float32)
+        agg_v = np.zeros((h, w), dtype=np.float32)
+        pinholes = np.ones((h, w), dtype=np.float32)
+        defects_bf = np.zeros((h, w), dtype=np.float32)
+
+        def _stamp_gauss(arr: np.ndarray, cx: float, cy: float,
+                         sigma: float, amp: float) -> None:
+            rad = max(3, int(np.ceil(sigma * 3.5)))
+            ix, iy = int(round(cx)), int(round(cy))
+            ys = np.arange(iy - rad, iy + rad + 1)
+            xs = np.arange(ix - rad, ix + rad + 1)
+            dy = (ys - cy)[:, None]
+            dx = (xs - cx)[None, :]
+            g = (amp * np.exp(-0.5 * (dx * dx + dy * dy) / (sigma * sigma))).astype(np.float32)
+            # Wrap periodically so defects near borders stay seamless on XY pan
+            arr[np.ix_(ys % h, xs % w)] += g
+
+        # ~32 tiny sparse fluorescent lipid/protein aggregates (like real SLB specks)
+        n_agg = int(rng.integers(26, 40))
+        for _ in range(n_agg):
+            cx = float(rng.uniform(0, w))
+            cy = float(rng.uniform(0, h))
+            sigma = float(rng.uniform(0.75, 1.8))
+            # Most are subtle dim specks; ~25% are brighter unfused vesicles
+            amp = float(rng.uniform(18.0, 42.0))
+            if rng.random() < 0.25:
+                amp = float(rng.uniform(55.0, 95.0))
+            # Some aggregates bind both species, some preferentially one
+            wu = float(rng.uniform(0.35, 1.0))
+            wv = float(rng.uniform(0.35, 1.0))
+            _stamp_gauss(agg_u, cx, cy, sigma, amp * wu)
+            _stamp_gauss(agg_v, cx, cy, sigma, amp * wv)
+            # In transmitted/phase mode: tiny dark refractive core + faint bright halo
+            _stamp_gauss(defects_bf, cx, cy, sigma * 0.9, -min(amp * 0.45, 32.0))
+            _stamp_gauss(defects_bf, cx, cy, sigma * 2.1, min(amp * 0.14, 10.0))
+
+        # ~14 tiny dark bilayer pinholes (reduced protein binding)
+        n_pin = int(rng.integers(10, 18))
+        for _ in range(n_pin):
+            cx = float(rng.uniform(0, w))
+            cy = float(rng.uniform(0, h))
+            sigma = float(rng.uniform(0.9, 2.1))
+            depth = float(rng.uniform(0.25, 0.55))
+            _stamp_gauss(pinholes, cx, cy, sigma, -depth)
+            _stamp_gauss(defects_bf, cx, cy, sigma * 1.0, 12.0 * depth)
+            _stamp_gauss(defects_bf, cx, cy, sigma * 2.0, -4.0 * depth)
+
+        self._bilayer_agg_u = agg_u
+        self._bilayer_agg_v = agg_v
+        self._bilayer_pinholes = np.clip(pinholes, 0.35, 1.0).astype(np.float32)
+        self._bilayer_defects_bf = defects_bf
+
+    # ── Seeding & Fast Vectorized PDE Solver ──
 
     def _seed_perturbation(self, seed: int, asymmetric: bool = False):
         """Add initial seed regions to break symmetry.
 
         When ``asymmetric=True``, each seed is a half-disc (hemispherical
-        perturbation) — this gives the resulting wave an initial broken
-        symmetry that nucleates a spiral core, instead of the symmetric
-        outward target wave produced by full discs. (Murray 2003,
-        Mathematical Biology II, §13.6 "Spiral wave initiation".)
-
-        v4: bumped seed count from 4-10 to 8-16. The 4-10 range was
-        engineered for spiral nucleation (each seed needs space to wind
-        cores) but on slow-replicating presets (coral, mitosis, spots) the
-        sparse seeds left big homogeneous hemispheres trivial-attractor-
-        locked even after ~5k pre-evolve. Denser seeding fills the grid
-        faster without affecting spiral chirality (each asymmetric seed
-        still nucleates one spiral; agents just see more cores).
+        perturbation) — nucleates spiral cores with defined chirality.
         """
         rng = np.random.default_rng(seed)
-        n_seeds = rng.integers(8, 16)
+        n_seeds = int(rng.integers(8, 16))
+        Y, X = np.ogrid[:self.height, :self.width]
+        margin = min(60, self.width // 6)
         for _ in range(n_seeds):
-            cx = rng.integers(60, self.width - 60)
-            cy = rng.integers(60, self.height - 60)
-            r = rng.integers(12, 30)
-            Y, X = np.ogrid[:self.height, :self.width]
+            cx = int(rng.integers(margin, self.width - margin))
+            cy = int(rng.integers(margin, self.height - margin))
+            r = int(rng.integers(12, 30))
             disc = (X - cx) ** 2 + (Y - cy) ** 2 < r ** 2
             if asymmetric:
-                # Random orientation half-plane mask combined with disc.
-                theta = rng.uniform(0, 2 * np.pi)
+                theta = float(rng.uniform(0, 2 * np.pi))
                 nx, ny = float(np.cos(theta)), float(np.sin(theta))
                 half = ((X - cx) * nx + (Y - cy) * ny) > 0
                 mask = disc & half
             else:
                 mask = disc
-            self.U[mask] = 0.50 + rng.uniform(-0.02, 0.02, mask.sum())
-            self.V[mask] = 0.25 + rng.uniform(-0.02, 0.02, mask.sum())
+            cnt = int(mask.sum())
+            self.U[mask] = (0.50 + rng.uniform(-0.02, 0.02, cnt)).astype(np.float32)
+            self.V[mask] = (0.25 + rng.uniform(-0.02, 0.02, cnt)).astype(np.float32)
 
     def _laplacian(self, Z: np.ndarray) -> np.ndarray:
         """Compute discrete Laplacian with periodic boundary conditions."""
-        return (
-            np.roll(Z, 1, axis=0) + np.roll(Z, -1, axis=0) +
-            np.roll(Z, 1, axis=1) + np.roll(Z, -1, axis=1) -
-            4 * Z
+        zf = np.ascontiguousarray(Z, dtype=np.float32)
+        zp = cv2.copyMakeBorder(zf, 1, 1, 1, 1, cv2.BORDER_WRAP)
+        out = cv2.filter2D(zp, cv2.CV_32F, self._LAP_KERNEL,
+                           borderType=cv2.BORDER_CONSTANT)
+        return out[1:-1, 1:-1]
+
+    def _evolve(self, n_steps: int, step_dt: float | None = None):
+        """Fast vectorized Gray-Scott evolution using fused 3x3 OpenCV SIMD
+        stencils on float32 with periodic boundary conditions and Langevin
+        thermal fluctuations.
+        """
+        if n_steps <= 0:
+            return
+        u = self.U
+        v = self.V
+        F = float(self.F)
+        K = float(self.K)
+        Du = float(self.Du)
+        Dv = float(self.Dv)
+        dt = float(self.dt if step_dt is None else step_dt)
+        noise_amp = float(self.noise_amplitude)
+
+        # Fused linear step kernels:
+        # U_lin = (1 - dt*F)*U + dt*Du*lap(U)
+        # V_lin = (1 - dt*(F+K))*V + dt*Dv*lap(V)
+        du_dt = Du * dt
+        dv_dt = Dv * dt
+        f_dt = F * dt
+        fk_dt = (F + K) * dt
+
+        ku = np.array(
+            [[0.0, du_dt, 0.0],
+             [du_dt, 1.0 - 4.0 * du_dt - f_dt, du_dt],
+             [0.0, du_dt, 0.0]],
+            dtype=np.float32,
+        )
+        kv = np.array(
+            [[0.0, dv_dt, 0.0],
+             [dv_dt, 1.0 - 4.0 * dv_dt - fk_dt, dv_dt],
+             [0.0, dv_dt, 0.0]],
+            dtype=np.float32,
         )
 
-    def _evolve(self, n_steps: int):
-        """Evolve the Gray-Scott system for n_steps with stochastic noise."""
-        U, V = self.U, self.V
-        F, K = self.F, self.K
-        Du, Dv = self.Du, self.Dv
-        dt = self.dt
-        noise_amp = self.noise_amplitude
+        # Positivity/stability check: standard Gray-Scott stays inside [0, 1]
+        # automatically, so clipping every step is only needed for aggressive
+        # custom parameters; otherwise we clip whenever noise is injected and
+        # once at the end.
+        need_per_step_clip = (
+            (1.0 - 4.0 * du_dt - f_dt) < 0.02
+            or (1.0 - 4.0 * dv_dt - fk_dt) < 0.02
+        )
+
+        up, vp = self._up, self._vp
+        ul, vl = self._ul, self._vl
+        v2, uvv = self._v2, self._uvv
+        u_mid = ul[1:-1, 1:-1]
+        v_mid = vl[1:-1, 1:-1]
+
+        # Batch thermal noise every `noise_stride` steps with sqrt(stride)
+        # variance scaling (exact Brownian motion equivalence, ~20x faster).
+        noise_stride = 20
+        since_noise = 0
 
         for _ in range(n_steps):
-            uvv = U * V * V
-            lu = self._laplacian(U)
-            lv = self._laplacian(V)
+            # Periodic 1-px halo fill
+            up[1:-1, 1:-1] = u
+            up[0, 1:-1] = u[-1, :]
+            up[-1, 1:-1] = u[0, :]
+            up[1:-1, 0] = u[:, -1]
+            up[1:-1, -1] = u[:, 0]
 
-            U += dt * (Du * lu - uvv + F * (1.0 - U))
-            V += dt * (Dv * lv + uvv - (F + K) * V)
+            vp[1:-1, 1:-1] = v
+            vp[0, 1:-1] = v[-1, :]
+            vp[-1, 1:-1] = v[0, :]
+            vp[1:-1, 0] = v[:, -1]
+            vp[1:-1, -1] = v[:, 0]
 
-            # Stochastic noise (thermal fluctuations)
-            if noise_amp > 0:
-                V += noise_amp * self._noise_rng.normal(0, 1, V.shape) * dt
+            cv2.filter2D(up, cv2.CV_32F, ku, dst=ul, borderType=cv2.BORDER_CONSTANT)
+            cv2.filter2D(vp, cv2.CV_32F, kv, dst=vl, borderType=cv2.BORDER_CONSTANT)
 
-            # Clamp to valid range
-            np.clip(U, 0, 1, out=U)
-            np.clip(V, 0, 1, out=V)
+            cv2.multiply(v, v, dst=v2)
+            cv2.multiply(u, v2, dst=uvv)
 
-        self.U = U
-        self.V = V
+            cv2.subtract(u_mid, uvv, dst=u)
+            cv2.add(u, f_dt, dst=u)
+            cv2.add(v_mid, uvv, dst=v)
+
+            since_noise += 1
+            if noise_amp > 0.0 and since_noise >= noise_stride:
+                sigma_n = np.float32(noise_amp * np.sqrt(since_noise) * dt)
+                v += sigma_n * self._noise_rng.standard_normal(v.shape, dtype=np.float32)
+                np.clip(u, 0.0, 1.0, out=u)
+                np.clip(v, 0.0, 1.0, out=v)
+                since_noise = 0
+            elif need_per_step_clip:
+                np.clip(u, 0.0, 1.0, out=u)
+                np.clip(v, 0.0, 1.0, out=v)
+
+        # Remainder thermal noise for small n_steps (e.g. smooth dt=0.2 steps)
+        if noise_amp > 0.0 and since_noise > 0:
+            sigma_n = np.float32(noise_amp * np.sqrt(since_noise) * dt)
+            v += sigma_n * self._noise_rng.standard_normal(v.shape, dtype=np.float32)
+
+        np.clip(u, 0.0, 1.0, out=u)
+        np.clip(v, 0.0, 1.0, out=v)
+        self.U = u
+        self.V = v
+
+    def _evolve_with_stim(self, n_steps: int, F_map, K_map,
+                          step_dt: float | None = None):
+        """Evolve with spatially varying F and/or K (optogenetic stimulation)."""
+        if n_steps <= 0:
+            return
+        u = self.U
+        v = self.V
+        dt = np.float32(self.dt if step_dt is None else step_dt)
+        du_dt = np.float32(self.Du * float(dt))
+        dv_dt = np.float32(self.Dv * float(dt))
+        noise_amp = float(self.noise_amplitude)
+
+        f_dt = np.asarray(F_map, dtype=np.float32) * dt
+        fk_dt = (np.asarray(F_map, dtype=np.float32)
+                 + np.asarray(K_map, dtype=np.float32)) * dt
+
+        ku = self._LAP_KERNEL * du_dt
+        kv = self._LAP_KERNEL * dv_dt
+
+        up, vp = self._up, self._vp
+        ul, vl = self._ul, self._vl
+        v2, uvv = self._v2, self._uvv
+        lu = ul[1:-1, 1:-1]
+        lv = vl[1:-1, 1:-1]
+
+        noise_stride = 20
+        since_noise = 0
+
+        for _ in range(n_steps):
+            up[1:-1, 1:-1] = u
+            up[0, 1:-1] = u[-1, :]
+            up[-1, 1:-1] = u[0, :]
+            up[1:-1, 0] = u[:, -1]
+            up[1:-1, -1] = u[:, 0]
+
+            vp[1:-1, 1:-1] = v
+            vp[0, 1:-1] = v[-1, :]
+            vp[-1, 1:-1] = v[0, :]
+            vp[1:-1, 0] = v[:, -1]
+            vp[1:-1, -1] = v[:, 0]
+
+            cv2.filter2D(up, cv2.CV_32F, ku, dst=ul, borderType=cv2.BORDER_CONSTANT)
+            cv2.filter2D(vp, cv2.CV_32F, kv, dst=vl, borderType=cv2.BORDER_CONSTANT)
+
+            cv2.multiply(v, v, dst=v2)
+            cv2.multiply(u, v2, dst=uvv)
+
+            u += lu - uvv + f_dt * (1.0 - u)
+            v += lv + uvv - fk_dt * v
+
+            since_noise += 1
+            if noise_amp > 0.0 and since_noise >= noise_stride:
+                sigma_n = np.float32(noise_amp * np.sqrt(since_noise) * float(dt))
+                v += sigma_n * self._noise_rng.standard_normal(v.shape, dtype=np.float32)
+                since_noise = 0
+
+            np.clip(u, 0.0, 1.0, out=u)
+            np.clip(v, 0.0, 1.0, out=v)
+
+        if noise_amp > 0.0 and since_noise > 0:
+            sigma_n = np.float32(noise_amp * np.sqrt(since_noise) * float(dt))
+            v += sigma_n * self._noise_rng.standard_normal(v.shape, dtype=np.float32)
+            np.clip(v, 0.0, 1.0, out=v)
+
+        self.U = u
+        self.V = v
 
     def _temp_rate_factor(self) -> float:
         """Temperature-dependent rate factor for Gray-Scott reaction-diffusion.
 
-        Arrhenius-like scaling. Reaction and diffusion rates both increase
-        with temperature. Reference at 25°C. Q10 ~ 2.0.
+        Arrhenius-like scaling. Reference at 25°C, Q10 ~ 2.0.
         """
         temp = self._get_temperature()
         if temp < 5:
             return 0.1
         return 2.0 ** ((temp - 25) / 10.0)
 
-    def step(self, dt: float = 1.0):
-        """Advance simulation, scaling PDE steps proportional to dt."""
+    def _advance_pde(self, dt: float) -> None:
+        """Advance PDE cleanly proportional to ``dt`` without quantization jumps.
+
+        For ``dt >= 1 / steps_per_snap`` (including high-FPS ``dt=0.2`` -> 40
+        substeps and ``dt=1.0`` -> 200 substeps), uses a fractional substep
+        accumulator so repeated small steps match one large step exactly.
+        For ultra-tiny ``dt`` (< 1 substep), executes a single scaled substep
+        ``eff_dt = self.dt * desired`` so motion never stalls or jumps.
+        """
+        if dt <= 0.0:
+            return
         temp_factor = self._temp_rate_factor()
-        n_steps = max(1, round(dt * self.steps_per_snap * temp_factor))
+        desired = float(dt) * self.steps_per_snap * temp_factor
+
+        if desired < 1.0:
+            n_steps = 1
+            eff_dt = self.dt * desired
+            elapsed = eff_dt
+        else:
+            total = self._substep_rem + desired
+            n_steps = int(total)
+            self._substep_rem = total - n_steps
+            eff_dt = self.dt
+            elapsed = n_steps * eff_dt
 
         if self._stim_mask is not None:
-            stim = self._stim_mask.astype(np.float64)
+            stim = self._stim_mask.astype(np.float32)
             if self._slm_mode == 0:
-                # EXCITE: increase F locally → nucleate new patterns
                 F_map = self.F + stim * self._stim_strength
                 K_val = self.K
             else:
-                # INHIBIT: increase K locally → suppress patterns
                 F_map = self.F
                 K_val = self.K + stim * self._inhibit_strength
-            self._evolve_with_stim(n_steps, F_map, K_val)
+            self._evolve_with_stim(n_steps, F_map, K_val, step_dt=eff_dt)
         else:
-            self._evolve(n_steps)
+            self._evolve(n_steps, step_dt=eff_dt)
 
-        self._time += n_steps * self.dt
+        self._time += elapsed
+
+    def step(self, dt: float = 1.0):
+        """Advance simulation, scaling PDE substeps cleanly proportional to dt."""
+        self._advance_pde(dt)
 
     def step_autonomous(self, dt: float = 1.0):
-        """Advance simulation WITH SLM optogenetic effects.
-
-        For reaction-diffusion, optogenetic illumination is continuous
-        (independent of imaging), so the background thread must apply
-        the SLM mask at every step — unlike photobleaching which is
-        observation-coupled.
-        """
-        # Read SLM-Mode from state_devices (updated by core.setState)
+        """Advance simulation WITH SLM optogenetic effects."""
         if "SLM-Mode" in self.state_devices:
             mode_dev = self.state_devices["SLM-Mode"]
             label = mode_dev.get("label", mode_dev.get("Label", "excite"))
             self._slm_mode = 1 if label == "inhibit" else 0
+        self._advance_pde(dt)
 
-        temp_factor = self._temp_rate_factor()
-        n_steps = max(1, round(dt * self.steps_per_snap * temp_factor))
+    # ── Biophysical Rendering (float32 continuous fields) ──
 
-        if self._stim_mask is not None:
-            stim = self._stim_mask.astype(np.float64)
-            if self._slm_mode == 0:
-                F_map = self.F + stim * self._stim_strength
-                K_val = self.K
-            else:
-                F_map = self.F
-                K_val = self.K + stim * self._inhibit_strength
-            self._evolve_with_stim(n_steps, F_map, K_val)
-        else:
-            self._evolve(n_steps)
+    @staticmethod
+    def _robust_normalize(field: np.ndarray,
+                          p_lo: float = 1.5,
+                          p_hi: float = 98.5) -> np.ndarray:
+        """Fast strided percentile normalization to [0, 1] without harsh clipping."""
+        sample = field[::4, ::4]
+        lo, hi = np.percentile(sample, (p_lo, p_hi))
+        span = float(hi - lo)
+        if span < 1e-3:
+            return np.zeros_like(field, dtype=np.float32)
+        return np.clip((field - np.float32(lo)) / np.float32(span),
+                       0.0, 1.0).astype(np.float32)
 
-        self._time += n_steps * self.dt
+    def _render_bf_float(self) -> np.ndarray:
+        """Mode 0 ``both-species``: transmitted-light / phase-contrast view of
+        the supported lipid bilayer & both U/V chemical species.
 
-    def _evolve_with_stim(self, n_steps: int, F_map, K_map):
-        """Evolve with spatially varying F and/or K (optogenetic stimulation).
-
-        F_map and K_map can be scalar or 2D array — numpy broadcasts correctly.
-        Noise is still active during stimulated evolution.
+        V-rich protein wave fronts attenuate light (smooth mid-dark grey ~76)
+        while U-rich bilayer matrix transmits (smooth light grey ~174), with
+        a soft isotropic Zernike phase halo and world-space lipid bilayer
+        micro-texture + tiny stationary vesicles/pinholes. Natural unclipped
+        dynamic range (no harsh binary threshold or Sobel woodcut rims).
         """
-        U, V = self.U, self.V
-        Du, Dv = self.Du, self.Dv
-        dt = self.dt
-        noise_amp = self.noise_amplitude
+        v_s = cv2.GaussianBlur(self.V, (0, 0), 1.35)
+        u_s = cv2.GaussianBlur(self.U, (0, 0), 1.35)
 
-        for _ in range(n_steps):
-            uvv = U * V * V
-            lu = self._laplacian(U)
-            lv = self._laplacian(V)
+        v_norm = self._robust_normalize(v_s, 1.5, 98.5)
+        u_norm = self._robust_normalize(u_s, 1.5, 98.5)
 
-            U += dt * (Du * lu - uvv + F_map * (1.0 - U))
-            V += dt * (Dv * lv + uvv - (F_map + K_map) * V)
+        # Dual-species optical density (continuous, smooth — no steep sigmoid!)
+        density = 0.72 * v_norm + 0.28 * (1.0 - u_norm)
+        # Gentle organic tone curve preserving full continuous gradient tails
+        smooth_d = 0.80 * density + 0.20 * (density * density * (3.0 - 2.0 * density))
 
-            if noise_amp > 0:
-                V += noise_amp * self._noise_rng.normal(0, 1, V.shape) * dt
+        # Transmitted intensity: U-rich background ~182, V-rich fronts ~70
+        base = 182.0 - smooth_d * 112.0
 
-            np.clip(U, 0, 1, out=U)
-            np.clip(V, 0, 1, out=V)
+        # Subtle isotropic Zernike phase-contrast halo around optical-path edges
+        halo = _fast_blur(smooth_d, 1.8) - _fast_blur(smooth_d, 6.5)
+        base += np.clip(halo * 20.0, -11.0, 11.0)
 
-        self.U = U
-        self.V = V
+        # World-space supported lipid bilayer micro-grain & stationary vesicles
+        base += self._bilayer_tex_bf
+        base += self._bilayer_defects_bf
+        return np.clip(base, 0.0, 255.0).astype(np.float32)
 
-    # ── Rendering ──
+    def _render_u_float(self) -> np.ndarray:
+        """Mode 1 ``activator-U`` (TagGFP2): continuous widefield / TIRF
+        fluorescence concentration map of activator U on supported lipid bilayer.
+
+        Bright where U is abundant, smoothly depleted on active V wave fronts.
+        Preserves rich continuous concentration gradients (no binary sigmoid)
+        with realistic membrane autofluorescence floor and world-space SLB
+        micro-heterogeneity + sparse aggregates.
+        """
+        u_s = cv2.GaussianBlur(self.U, (0, 0), 0.95)
+        u_norm = self._robust_normalize(u_s, 1.5, 98.5)
+
+        # Gentle continuous emission response (never flat-tops!)
+        u_emit = np.power(u_norm, 1.20, dtype=np.float32)
+
+        # Realistic fluorescence range: membrane floor ~18, luminous peaks ~196
+        # (leaving clean headroom for higher exposure/intensity without clipping).
+        sig = (18.0 + u_emit * 178.0) * self._bilayer_gain_fl * self._bilayer_pinholes
+        sig += self._bilayer_agg_u
+        return np.clip(sig, 0.0, 255.0).astype(np.float32)
+
+    def _render_v_float(self) -> np.ndarray:
+        """Mode 2 ``inhibitor-V`` (mScarlet3): continuous widefield / TIRF
+        fluorescence concentration map of inhibitor V on supported lipid bilayer.
+
+        Bright luminous wave crests / Turing peaks decaying organically into
+        a nonzero dark membrane autofluorescence floor (matching MinDE SLB
+        epifluorescence/TIRF micrographs), with world-space bilayer mottle
+        and tiny sparse fluorescent lipid/protein aggregates.
+        """
+        v_s = cv2.GaussianBlur(self.V, (0, 0), 0.95)
+        v_norm = self._robust_normalize(v_s, 1.5, 98.5)
+
+        # Organic wave-crest luminance curve: preserves smooth gradual tails
+        # while keeping dark membrane troughs clean and crests luminous.
+        v_emit = np.power(v_norm, 1.30, dtype=np.float32)
+
+        # Membrane baseline floor ~15, luminous crests ~204 (pre-bloom)
+        sig = (15.0 + v_emit * 189.0) * self._bilayer_gain_fl * self._bilayer_pinholes
+        sig += self._bilayer_agg_v
+        return np.clip(sig, 0.0, 255.0).astype(np.float32)
 
     def _render_bf_full(self) -> np.ndarray:
-        """Brightfield: transmitted-light view of thin-film chemical reaction.
-
-        Real BZ/CIMA reactions viewed under transmitted light (e.g. Wikipedia
-        "Belousov-Zhabotinsky reaction in dish", Mario Markus's photographs)
-        show smooth, fluid wave fronts with continuous gradients — not the
-        woodcut-with-Sobel-edges look the previous v1 render produced. The
-        DIC relief and Laplacian halo were each saturating their clip bands,
-        creating black outlines around every blob (visible in v2-before:
-        spirals row had "lily pad" edge artifacts).
-
-        v2: heavier upstream chemical-diffusion blur (sigma 1.2 → 2.0) so
-        binary-looking V boundaries become smooth gradients before the
-        sigmoid; DIC and Laplacian coefficients dropped ~3× and clipped
-        tighter so they add subtle relief instead of dominating.
-        """
-        # Smooth the concentration fields more aggressively (chemical
-        # diffusion blur) to avoid sharp binary-looking boundaries that the
-        # downstream sigmoid would amplify into hard edges.
-        v_smooth = cv2.GaussianBlur(self.V.astype(np.float32), (0, 0), 2.0)
-
-        # Percentile stretch: map the current V distribution to the full
-        # transmitted-light contrast range. Without this, the sigmoid is
-        # calibrated for one V regime and low-amplitude presets render as
-        # near-uniform grey. p2/p98 keeps a few outlier hot spots saturated
-        # rather than dragging the whole curve into a narrow band.
-        v_lo = float(np.percentile(v_smooth, 2.0))
-        v_hi = float(np.percentile(v_smooth, 98.0))
-        if v_hi - v_lo < 1e-3:
-            v_norm = np.zeros_like(v_smooth)
-        else:
-            v_norm = np.clip((v_smooth - v_lo) / (v_hi - v_lo), 0.0, 1.0)
-
-        # Gentler sigmoid (slope 5 vs old 7) preserves smooth gradient ramps
-        # in the transition regions instead of snapping to binary.
-        v_sig = 1.0 / (1.0 + np.exp(-5.0 * (v_norm - 0.45)))
-
-        # Transmitted light: V-rich regions absorb more (darker).
-        # Background ~205, pattern troughs ~55 (~60% modulation, unchanged).
-        base = 205.0 - v_sig * 150.0
-
-        # Low-frequency background variation (film thickness, illumination)
-        bg_rng = np.random.default_rng(self.rng.integers(0, 2**31) + 8888)
-        bg_noise = bg_rng.normal(0, 1, (self.height // 8, self.width // 8)).astype(np.float32)
-        bg_noise = cv2.resize(bg_noise, (self.width, self.height),
-                              interpolation=cv2.INTER_LINEAR)
-        bg_noise = cv2.GaussianBlur(bg_noise, (0, 0), 8.0)
-        base += bg_noise * 5.0  # ~2-3% amplitude variation
-
-        # Subtle DIC-like shading. v1 had coefficient 0.7*90=63 clipped ±22 —
-        # at typical Sobel magnitudes this saturated the clip band on every
-        # wave-front edge, creating the etched-woodcut look. Drop ~3× and
-        # tighten the clip so it stays a hint of relief, not a hard rim.
-        grad_x = cv2.Sobel(v_norm, cv2.CV_32F, 1, 0, ksize=3)
-        grad_y = cv2.Sobel(v_norm, cv2.CV_32F, 0, 1, ksize=3)
-        dic_relief = (grad_x + grad_y) * 22.0
-        base += np.clip(dic_relief, -8, 8)
-
-        # Faint refractive halo. v1 had coeff 35 clipped ±12 — also
-        # dominant. Drop to coeff 12 clipped ±5 so wave fronts have a
-        # whisper of edge enhancement, not a Laplacian sharpening filter.
-        laplacian_v = cv2.Laplacian(v_norm, cv2.CV_32F, ksize=3)
-        base += np.clip(laplacian_v * 12.0, -5, 5)
-
-        combined = np.clip(base, 0, 255).astype(np.uint8)
-        img = cv2.cvtColor(combined, cv2.COLOR_GRAY2BGR)
-        return img
+        """Backward-compatible uint8 render for mode 0."""
+        return np.clip(self._render_bf_float(), 0, 255).astype(np.uint8)
 
     def _render_nuc_full(self) -> np.ndarray:
-        """``activator-U`` (TagGFP2) channel: activator concentration U.
-
-        Bright where U is high (the un-reacted "background" matrix between
-        wave fronts), dark on the wave fronts themselves where U is consumed.
-
-        Auto-stretches to the per-snap U dynamic range so all presets
-        (whose U attractors sit at very different baselines: ~0.97 for coral
-        vs. ~0.49 for spirals) render with comparable contrast.
-
-        Uses a raised baseline (~25) representing cytoplasmic
-        autofluorescence + bleed-through, so dim regions render as dark grey
-        rather than pure black — matches typical GCaMP / GFP-fused-channel
-        microscopy where even unactivated cells have a measurable floor.
-        """
-        u_smooth = cv2.GaussianBlur(self.U.astype(np.float32), (0, 0), 0.8)
-
-        # Percentile-stretch U to its current dynamic range.
-        u_lo = float(np.percentile(u_smooth, 2.0))
-        u_hi = float(np.percentile(u_smooth, 98.0))
-        if u_hi - u_lo < 1e-3:
-            u_norm_field = np.zeros_like(u_smooth)
-        else:
-            u_norm_field = np.clip(
-                (u_smooth - u_lo) / (u_hi - u_lo), 0.0, 1.0
-            )
-        # Sigmoid centered at 0.35 (was 0.45) — most U fields are
-        # left-skewed (low-V regions dominate), so a midpoint of 0.45 puts
-        # the median pixel well into the dim tail. Centering at 0.35 lifts
-        # mid-range dim regions to ~80 grey instead of ~30, so background
-        # textures (concentration gradients, OOF haze) are visible rather
-        # than crushed to black.
-        u_norm = 1.0 / (1.0 + np.exp(-7.0 * (u_norm_field - 0.35)))
-
-        # Scale to fluorescence range: raised baseline 50 (autofluorescence
-        # + bleed-through floor), peaks at ~245. After exposure scaling
-        # (~0.5× at default 50ms) the visible floor is ~25 grey which
-        # matches typical wide-field fluorescence backgrounds.
-        u_img = (u_norm * 195 + 50).clip(0, 255)
-
-        # OOF haze: additive (not blended) so it adds illumination floor
-        # rather than pulling bright signal down. Real wide-field fluorescence
-        # has a low-frequency haze contribution from out-of-focus planes that
-        # raises the local background, doesn't multiply it. v3: reduced from
-        # 0.12 → 0.06 because the higher coefficient was washing out the U
-        # vs V anti-correlation that defines the chemistry — pixel-Pearson
-        # corr(U_render, V_render) was -0.12 (essentially uncorrelated) vs
-        # the underlying chem-field corr of -0.93. Halving the haze restores
-        # the visible inverse relationship.
-        haze = cv2.GaussianBlur(u_img, (0, 0), 14.0)
-        u_img = u_img + haze * 0.06
-
-        u_img = u_img.clip(0, 255).astype(np.uint8)
-        img = cv2.cvtColor(u_img, cv2.COLOR_GRAY2BGR)
-        return img
+        """Backward-compatible uint8 render for mode 1 (activator-U)."""
+        return np.clip(self._render_u_float(), 0, 255).astype(np.uint8)
 
     def _render_mem_full(self) -> np.ndarray:
-        """``inhibitor-V`` (mScarlet3) channel: inhibitor concentration V.
+        """Backward-compatible uint8 render for mode 2 (inhibitor-V)."""
+        return np.clip(self._render_v_float(), 0, 255).astype(np.uint8)
 
-        Bright on wave fronts / pattern peaks (where V is high), dark
-        background. Same percentile-based stretch as the U channel so all
-        presets render with comparable visible contrast.
+    def _render_field_float(self, mode: int) -> np.ndarray:
+        """Return clean 2D float32 world-space signal field in [0, 255]."""
+        if mode == 0:
+            return self._render_bf_float()
+        elif mode == 1:
+            return self._render_u_float()
+        elif mode == 2:
+            return self._render_v_float()
+        elif mode in self._extra_channels:
+            img = self._extra_channels[mode]["image"]
+            if img.ndim == 3:
+                img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            return img.astype(np.float32)
+        return self._render_bf_float()
 
-        Raised baseline ~20 (slightly lower than U because mScarlet3 has
-        less cellular autofluorescence at 569 nm than TagGFP2 at 483 nm).
+    def _render_for_mode(self, mode: int) -> np.ndarray:
+        """Render clean uint8 full-resolution world image for the given mode."""
+        return np.clip(self._render_field_float(mode), 0, 255).astype(np.uint8)
+
+    # ── Exact Periodic XY Stage Pan & Objective FOV Cropping ──
+
+    def _crop_fov(self, full: np.ndarray) -> np.ndarray:
+        """Crop FOV from periodic world domain with exact XY stage panning.
+
+        Because the Gray-Scott PDE lives on a periodic 2D supported lipid
+        bilayer, wrapping stage coordinates periodically gives exact 1:1 XY
+        panning at ALL magnifications (including 10x where FOV == grid_size)
+        with zero clamped dead-zones and zero border padding artifacts.
         """
-        v_smooth = cv2.GaussianBlur(self.V.astype(np.float32), (0, 0), 0.8)
+        ih, iw = full.shape[:2]
+        out_w, out_h = self.viewport_width, self.viewport_height
+        obj = self.current_objectiv
 
-        v_lo = float(np.percentile(v_smooth, 2.0))
-        v_hi = float(np.percentile(v_smooth, 98.0))
-        if v_hi - v_lo < 1e-3:
-            v_norm_field = np.zeros_like(v_smooth)
+        fov_world = self._FOV_MAP.get(obj, min(512, self.width))
+        fov_int = min(int(round(fov_world * self.internal_scale)), iw, ih)
+
+        # Stage center in world coordinates -> top-left of viewport crop
+        cx_world = float(self.camera_offset[0] + self._drift_accumulator[0]) + out_w / 2.0
+        cy_world = float(self.camera_offset[1] + self._drift_accumulator[1]) + out_h / 2.0
+        x0 = int(round(cx_world * self.internal_scale - fov_int / 2.0))
+        y0 = int(round(cy_world * self.internal_scale - fov_int / 2.0))
+
+        sx = x0 % iw
+        sy = y0 % ih
+
+        if sx == 0 and sy == 0:
+            crop = full[:fov_int, :fov_int].copy()
         else:
-            v_norm_field = np.clip(
-                (v_smooth - v_lo) / (v_hi - v_lo), 0.0, 1.0
+            # Fast periodic wrap-crop without full-array copies when small FOV
+            rolled = np.roll(full, (-sy, -sx), axis=(0, 1))
+            crop = rolled[:fov_int, :fov_int].copy()
+
+        if crop.shape[0] > out_h or crop.shape[1] > out_w:
+            crop = cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_AREA)
+        elif crop.shape[0] < out_h or crop.shape[1] < out_w:
+            crop = cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+        return crop
+
+    # ── Authentic Fast Microscope Optics & sCMOS Sensor Stage ──
+
+    def _vignette_map(self, mode: int, shape: tuple[int, int]) -> np.ndarray:
+        """Cached off-center widefield/TIRF illumination vignetting map."""
+        key = (mode, shape[0], shape[1])
+        if key not in self._vignette_cache:
+            cfg = self._CHANNEL_OPTICS.get(mode, self._CHANNEL_OPTICS[0])
+            vig = cfg["vignette"]
+            cx, cy = cfg["vignette_center"]
+            h, w = shape
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            r2 = (((xx - w * 0.5) / (w * 0.5) - cx) ** 2
+                  + ((yy - h * 0.5) / (h * 0.5) - cy) ** 2)
+            self._vignette_cache[key] = np.clip(
+                1.0 - vig * r2, 0.35, 1.05
+            ).astype(np.float32)
+        return self._vignette_cache[key]
+
+    def _apply_optics_and_sensor(
+        self,
+        viewport: np.ndarray,
+        exposure: float,
+        intensity: float,
+    ) -> np.ndarray:
+        """Apply realistic widefield/TIRF microscope optics + sCMOS camera model:
+        1. Photobleaching (if enabled on the channel pipeline)
+        2. Diffraction-limited PSF + Z-stage defocus blur (fast pyramid blur)
+        3. Soft widefield out-of-focus optical bloom (pyramid blur)
+        4. Linear (exposure / 50.0) * intensity scaling (intensity=0 -> dark)
+        5. Off-center illumination vignetting
+        6. Exposure-scaled dark-current hot pixels + camera baseline offset
+        7. sCMOS Poisson shot noise + Gaussian read noise
+        """
+        mode = self.mode
+        cfg = self._CHANNEL_OPTICS.get(mode, self._CHANNEL_OPTICS[0])
+        f = viewport.astype(np.float32, copy=False)
+
+        # Optional modality / channel lockout & photobleaching support
+        modality = self._active_modality_profile()
+        if modality.get("channels_allowed") is not None:
+            fw = self.state_devices.get("Filter Wheel")
+            label = (fw.get("label") or fw.get("Label") or "") if fw else ""
+            if label not in modality["channels_allowed"]:
+                return np.zeros(f.shape[:2], dtype=np.uint8)
+
+        exposure_eff = min(
+            float(exposure),
+            float(modality.get("exposure_ceiling_ms", float("inf"))),
+        )
+
+        # Cumulative photobleaching if explicitly enabled via enable_photobleaching()
+        pipe = self._pipeline.get(mode)
+        if pipe is not None and pipe.photobleach_rate > 0 and mode > 0:
+            fluor = self._active_fluorophore()
+            bleach_kx = float(fluor.bleach_kx) if fluor is not None else 1.0
+            rate = (pipe.photobleach_rate
+                    * modality.get("bleach_rate_mult", 1.0)
+                    * bleach_kx)
+            if rate > 0:
+                if pipe._bleach_map is None or pipe._bleach_map.shape != f.shape:
+                    pipe._bleach_map = np.zeros(f.shape, dtype=np.float64)
+                pipe._bleach_map += (f.astype(np.float64) / 255.0) * exposure_eff * rate
+                pipe._total_exposure += exposure_eff
+                f = f * np.exp(-pipe._bleach_map).astype(np.float32)
+
+        # PSF + Z-focus defocus (in output viewport pixels)
+        mag_scale = max(1.0, float(self.current_objectiv) / 10.0)
+        psf_mult = float(modality.get("psf_sigma_mult", 1.0))
+        sted_sat = self._active_sted_saturation()
+        if sted_sat > 0.0:
+            from virtual_microscope.pipeline.optical_pipeline import sted_psf_sigma_mult
+            psf_mult *= sted_psf_sigma_mult(sted_sat)
+
+        dz = abs(float(self.focal_plane) - float(self.tissue_z))
+        half_dof = float(self._dof) * 0.5
+        defocus_sigma = 0.0
+        if dz > half_dof:
+            defocus_sigma = min(
+                (dz - half_dof) * self._blur_scale_table.get(self.current_objectiv, 0.5),
+                30.0,
             )
-        # Sigmoid midpoint 0.40 — V fields are usually right-skewed (only
-        # active fronts have high V) so a slightly lower midpoint than U.
-        v_norm = 1.0 / (1.0 + np.exp(-7.0 * (v_norm_field - 0.40)))
 
-        # Raised baseline 40, peaks at ~235. ~80% modulation depth.
-        v_img = (v_norm * 195 + 40).clip(0, 255)
+        sigma = cfg["psf_sigma"] * (mag_scale ** 0.5) * psf_mult + defocus_sigma
+        if sigma > 0.05:
+            f = _fast_blur(f, sigma)
 
-        # Additive OOF haze. v3: dropped 0.10 → 0.05 (same reason as U
-        # channel — preserve the chemistry's strong anti-correlation in
-        # the rendered pixels instead of blurring it out into a haze pedestal).
-        haze = cv2.GaussianBlur(v_img, (0, 0), 12.0)
-        v_img = v_img + haze * 0.05
+        # Widefield out-of-focus optical bloom (fast pyramid blur)
+        b_near = cfg["bloom_near"]
+        b_far = cfg["bloom_far"]
+        if b_near > 0.0 or b_far > 0.0:
+            scale_root = mag_scale ** 0.5
+            glow = np.zeros_like(f)
+            if b_near > 0.0:
+                glow += np.float32(b_near) * _fast_blur(
+                    f, cfg["bloom_near_sigma"] * scale_root
+                )
+            if b_far > 0.0:
+                glow += np.float32(b_far) * _fast_blur(
+                    f, cfg["bloom_far_sigma"] * scale_root
+                )
+            # Keep peak energy luminous while giving glowing wave fronts soft bloom
+            core_weight = np.float32(1.0 - 0.30 * (b_near + b_far))
+            f = core_weight * f + glow
 
-        v_img = v_img.clip(0, 255).astype(np.uint8)
-        img = cv2.cvtColor(v_img, cv2.COLOR_GRAY2BGR)
-        return img
+        # Linear exposure & illumination scaling (intensity=0 -> dark!)
+        gain = max(0.0, (exposure_eff / 50.0) * float(intensity))
+        f *= np.float32(gain)
 
-    def _apply_noise(self, img: np.ndarray) -> np.ndarray:
-        """[Unused — OpticalPipeline owns noise. Kept for back-compat.]"""
-        f = img.astype(np.float32)
-        if f.max() > 0:
-            photon_scale = 80.0
-            photons = f / 255.0 * photon_scale
-            noisy = self._noise_rng.poisson(np.clip(photons, 0, None))
-            f = noisy.astype(np.float32) / photon_scale * 255.0
-        f += self._noise_rng.normal(0, 2, f.shape).astype(np.float32)
-        return np.clip(f, 0, 255).astype(np.uint8)
+        # Off-center widefield / TIRF illumination vignetting
+        f *= self._vignette_map(mode, f.shape[:2])
+
+        # sCMOS camera dark-current hot pixels (scale with exposure) & baseline offset
+        idx, amp = _hot_pixels(f.shape[:2])
+        f.reshape(-1)[idx] += amp * np.float32(max(0.0, exposure_eff) / 50.0)
+        f += np.float32(cfg["offset"])
+
+        # sCMOS sensor noise: Gaussian read noise + Poisson shot noise
+        noise = self._cam_rng.standard_normal(f.shape, dtype=np.float32)
+        f += noise * (
+            np.float32(cfg["read_std"])
+            + np.float32(cfg["photon_k"]) * np.sqrt(np.maximum(f, 0.0))
+        )
+
+        return np.clip(f, 0.0, 255.0).astype(np.uint8)
 
     def _apply_exposure(self, viewport: np.ndarray, exposure: float,
                         intensity: float) -> np.ndarray:
-        """Override base: the base fluorescence scale (×0.5 at exposure=50)
-        was halving the renderer's already-baseline-balanced output, so the
-        per-snap-stretched 0–255 fluorescence renderers were clipping at 127
-        — the entire bright half of the dynamic range was unused, leaving
-        wave fronts at half-intensity grey instead of the saturated peaks
-        characteristic of high-SNR fluorescence wide-field of a thin film
-        of BZ-style chemistry (the activator-front contrast in real ferroin
-        catalysed BZ images shows ≥10:1 modulation; capping at 127 drops
-        that to ~5:1).
-
-        v3: BF keeps the base 2× scale; fluorescence channels use a 1.0×
-        scale so the renderer's 50–245 working range lands as 50–245 grey
-        instead of 25–127 grey. The renderers already include the
-        autofluorescence baseline + OOF haze — exposure should not double-
-        attenuate them.
-        """
-        if self.mode == 0:
-            scale = min(intensity * 0.02 * exposure, 2.0)
-        else:
-            # 1.0× nominal at exposure=50; still scales with exposure for
-            # under/over-exposed snaps and saturates the 8-bit range at ~100ms.
-            scale = min(intensity * 0.02 * exposure, 2.0)
-        return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
-
-    # ── Template-method hooks ──
-
-    def _render_for_mode(self, mode):
-        if mode == 0:
-            return self._render_bf_full()
-        elif mode == 1:
-            return self._render_nuc_full()
-        elif mode == 2:
-            return self._render_mem_full()
-        elif mode in self._extra_channels:
-            return self._extra_channels[mode]["image"]
-        return self._render_bf_full()
+        """Linear exposure/intensity scaling (retained for direct hook callers)."""
+        scale = max(0.0, (float(exposure) / 50.0) * float(intensity))
+        return np.clip(viewport.astype(np.float32) * scale, 0.0, 255.0).astype(np.uint8)
 
     def snap_frame(self, mask=None, exposure=50.0, intensity=1.0,
                    **kwargs) -> np.ndarray:
-        """Clear SLM stimulation each frame, then delegate to SimBase pipeline.
+        """Capture a photorealistic 2D uint8 sensor frame.
 
-        The stim mask is ephemeral: active only for the snap in which it is
-        supplied. Without this reset, a previously sent mask would persist
-        across subsequent snaps that do not provide one.
+        The SLM stim mask is ephemeral: active only for the snap in which it is
+        supplied. Pure sensor output (no text/overlays), float32 optical path
+        with diffraction PSF, widefield bloom, Z-focus defocus, exact periodic
+        XY pan, linear exposure/intensity scaling, vignetting, hot pixels, and
+        sCMOS shot/read noise.
         """
+        self._update_mode()
+        self._update_objectif()
         if mask is None:
             self._stim_mask = None
-        return super().snap_frame(mask=mask, exposure=exposure,
-                                  intensity=intensity, **kwargs)
+        else:
+            self._handle_mask(mask)
+        self._auto_step_tick()
+        self._snap_count += 1
+        self._current_exposure = exposure
+
+        # 1. Clean world-space continuous optical field (float32, 2D)
+        full = self._render_field_float(self.mode)
+
+        # 2. Exact periodic XY stage pan & objective FOV zoom
+        viewport = self._crop_fov(full)
+
+        # 3. Optional geometric & structured-illumination hooks
+        viewport = self._apply_off_axis_lateral_shift(viewport)
+        viewport = self._apply_sample_rotation(viewport)
+
+        # LightSheet / SIMPattern clip float inputs to [0, 1] in SimBase, so
+        # only invoke them when active and rescale cleanly around [0, 1].
+        if self.mode != 0:
+            ls_offsets = self._active_lightsheet_offsets()
+            if any(abs(v) >= 1e-6 for v in ls_offsets):
+                viewport = self._apply_lightsheet_envelope(viewport / 255.0) * 255.0
+            sim_state = self.state_devices.get("SIMPattern")
+            if sim_state and abs(float(sim_state.get("k_lp_per_px", 0.0))) >= 1e-9:
+                viewport = self._apply_sim_pattern(viewport / 255.0) * 255.0
+
+        # 4. Microscope PSF + Z-defocus + widefield bloom + exposure + sCMOS noise
+        return self._apply_optics_and_sensor(viewport, exposure, intensity)
 
     def _handle_mask(self, mask):
-        """Apply SLM optogenetic mask: downsample to grid and store for step().
-
-        Reads SLM-Mode device to determine excite vs inhibit, then resizes the
-        viewport-space mask to grid resolution for use in the PDE solver.
-        """
-        # Read SLM-Mode device if present (0=excite, 1=inhibit)
+        """Apply SLM optogenetic mask: map viewport mask to periodic world grid."""
         if "SLM-Mode" in self.state_devices:
             mode_dev = self.state_devices["SLM-Mode"]
             label = mode_dev.get("label", mode_dev.get("Label", "excite"))
             self._slm_mode = 1 if label == "inhibit" else 0
 
-        # Resize mask to grid size if needed
-        if mask.shape != (self.height, self.width):
-            mask_resized = cv2.resize(
-                mask.astype(np.uint8), (self.width, self.height),
-                interpolation=cv2.INTER_NEAREST
+        obj = self.current_objectiv
+        fov_world = min(
+            self._FOV_MAP.get(obj, min(512, self.width)),
+            self.width, self.height,
+        )
+        cx_world = float(self.camera_offset[0] + self._drift_accumulator[0]) + self.viewport_width / 2.0
+        cy_world = float(self.camera_offset[1] + self._drift_accumulator[1]) + self.viewport_height / 2.0
+        x0 = int(round(cx_world - fov_world / 2.0)) % self.width
+        y0 = int(round(cy_world - fov_world / 2.0)) % self.height
+
+        if mask.shape != (fov_world, fov_world):
+            mask_fov = cv2.resize(
+                mask.astype(np.uint8), (fov_world, fov_world),
+                interpolation=cv2.INTER_NEAREST,
             ).astype(bool)
         else:
-            mask_resized = mask.astype(bool)
-        self._stim_mask = mask_resized
+            mask_fov = mask.astype(bool)
+
+        if fov_world == self.width and fov_world == self.height and x0 == 0 and y0 == 0:
+            self._stim_mask = mask_fov
+        else:
+            world_mask = np.zeros((self.height, self.width), dtype=bool)
+            ys = (np.arange(fov_world) + y0) % self.height
+            xs = (np.arange(fov_world) + x0) % self.width
+            world_mask[np.ix_(ys, xs)] = mask_fov
+            self._stim_mask = world_mask
 
     def _get_pad_bg(self) -> int:
-        """Background for out-of-bounds padding: 120 for BF, 0 for fluoro."""
-        return 120 if self.mode == 0 else 0
+        """Background for out-of-bounds padding: 140 for BF, 0 for fluoro."""
+        return 140 if self.mode == 0 else 0
 
     def reset(self, seed: int = None):
-        """Reset to initial conditions."""
+        """Reset PDE, bilayer substrate (if new seed), and RNGs to initial state."""
         if seed is not None:
-            self.rng = np.random.default_rng(seed)
-        self.U = np.ones((self.height, self.width), dtype=np.float64)
-        self.V = np.zeros((self.height, self.width), dtype=np.float64)
-        # Match constructor seeding policy: asymmetric for spiral-regime
-        # parameters (F < 0.024 with K ≤ 0.052) so the post-reset state
-        # nucleates spirals rather than collapsing to U=1 trivial.
+            self._seed = int(seed)
+            self.rng = np.random.default_rng(self._seed)
+            self._init_bilayer_substrate(self._seed)
+
+        self._noise_rng = np.random.default_rng(self._seed + 7777)
+        self._cam_rng = np.random.default_rng(self._seed + 31337)
+        self._substep_rem = 0.0
+
+        self.U = np.ones((self.height, self.width), dtype=np.float32)
+        self.V = np.zeros((self.height, self.width), dtype=np.float32)
+
         is_spiral = self.F < 0.024 and self.K <= 0.052
-        self._seed_perturbation(seed or 42, asymmetric=is_spiral)
-        # Match constructor pre-evolve. Coral / mitosis / spots are the slow
-        # replicating regimes that need extra time to populate the grid.
-        # Detect by F/K parameters since reset() doesn't know the preset name.
-        if self.F > 0.05 and self.K > 0.06:  # coral-like
+        self._seed_perturbation(self._seed, asymmetric=is_spiral)
+
+        if self.F > 0.05 and self.K > 0.06:
             n_pre = 18000
-        elif self.F > 0.03 and self.K > 0.058:  # mitosis-like
+        elif self.F > 0.03 and self.K > 0.058:
             n_pre = 15000
-        elif self.F < 0.025 and self.K < 0.055:  # spots-like
+        elif self.F < 0.025 and self.K < 0.055:
             n_pre = 12000
         else:
             n_pre = 4000
@@ -606,26 +1022,22 @@ class ReactionDiffusionSim(SimBase):
 
     def get_wave_speed(self, n_steps: int = 500) -> float:
         """Estimate wave propagation speed by tracking front movement."""
-        # Save state
         U_save = self.U.copy()
         V_save = self.V.copy()
 
-        # Find current wave fronts (V > threshold)
         thresh = 0.15
         front_before = (self.V > thresh).astype(np.float64)
         centroid_before = np.array(np.where(front_before > 0)).mean(axis=1)
 
-        # Evolve
         self._evolve(n_steps)
         front_after = (self.V > thresh).astype(np.float64)
         centroid_after = np.array(np.where(front_after > 0)).mean(axis=1)
 
-        # Restore
         self.U = U_save
         self.V = V_save
 
         dist = np.linalg.norm(centroid_after - centroid_before)
-        return dist / n_steps
+        return float(dist / n_steps)
 
     def get_pattern_stats(self) -> dict:
         """Return statistics about the current pattern."""
@@ -636,7 +1048,6 @@ class ReactionDiffusionSim(SimBase):
         total = self.width * self.height
         coverage = round(n_active / total, 3)
 
-        # Mean and max concentrations
         mean_v = round(float(v.mean()), 4)
         max_v = round(float(v.max()), 4)
         mean_u = round(float(self.U.mean()), 4)

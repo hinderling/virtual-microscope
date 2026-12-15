@@ -16,10 +16,12 @@ BACKEND_INFO = {
         "12 dividing cells starting at anaphase + 1 frame.  Each cell "
         "has an equatorial actomyosin contractile ring that constricts "
         "at ~0.3 px/step (modelling 2-4 um/min ingression per Mabuchi "
-        "1994 / Carvalho 2009).  BF channel shows pale mother cells "
-        "with two dark equatorial notches at the furrow; myosin-mRFP "
-        "channel shows a bright ring whose intensity peaks mid-"
-        "ingression then fades at scission (Schroeder 1968)."
+        "1994 / Carvalho 2009).  BF channel shows phase-contrast dividing "
+        "cells pinching smoothly into organic dumbbells with bright phase "
+        "halos, granular cytoplasm, and reforming daughter nuclei; "
+        "myosin-mRFP channel shows a faint cortical myosin rim and a bright "
+        "contractile ring whose intensity peaks mid-ingression then fades "
+        "at scission (Schroeder 1968)."
     ),
     "channels": ["brightfield", "myosin"],
     "continuous": True,

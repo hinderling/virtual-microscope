@@ -1,13 +1,18 @@
-"""SpermSim — free-swimming sperm cells with flagellar tail.
+"""SpermSim — CASA phase-contrast & DAPI simulator of motile mammalian sperm.
 
-Simulates 20–40 motile sperm cells in a 512×512 world.  Each sperm has:
-  - an oval head (~3×6 world-px) carrying a DAPI-stainable nucleus;
-  - a ~30 world-px flagellar tail attached to the head's posterior
-    pole, animated with a traveling sine wave (beat frequency ~4–8 Hz);
-  - a forward velocity along the head's heading axis (~30–60 µm/s in
-    the literature; here simplified to per-step world-px velocity).
+Simulates 20–40 motile spermatozoa in a wet-mount counting chamber
+(512×512 world). Each spermatozoon has:
+  - a pyriform/pear-shaped head (~6×3 world-px) with distinct translucent
+    acrosomal cap, darker chromatin-dense post-acrosomal base, 3D
+    longitudinal roll/tumbling, and a DAPI-stainable posterior nucleus
+    exhibiting acrosomal exclusion;
+  - a ~30 world-px flagellum with a thicker mitochondrial midpiece
+    tapering smoothly into a fine principal piece and delicate end piece,
+    driven by an organic traveling wave (~6 Hz);
+  - forward propulsion along the heading axis (~30–60 µm/s scaled) with
+    curvilinear bias and head wobble.
 
-Workflow class: CASA — Computer-Assisted Sperm Analysis.  Per the
+Workflow class: CASA — Computer-Assisted Sperm Analysis. Per the
 WHO 2021 manual, the canonical motility metrics are:
   - VSL  straight-line velocity  (start→end displacement / total time)
   - VAP  average path velocity   (smoothed-path arc length / total time)
@@ -16,13 +21,11 @@ WHO 2021 manual, the canonical motility metrics are:
   - WOB  wobble                   (= VAP / VCL)
 
 Channels:
-  - mode 0 (brightfield): head + tail visible against a uniform background
-  - mode 1 (DAPI):        head only (chromatin nuclear stain)
-
-This is a v1 STUB — basic free-swim with head wobble + traveling
-flagellar wave.  Extensions (hyperactivation, head wobble amplitude
-modulation, agglutination, Membrane channel for acrosome reaction)
-will land in v2+.
+  - mode 0 (brightfield / phase-contrast): refractile heads with phase
+    halos, tapered flagella, background fluid texture, and sparse
+    non-motile round cells / micro-debris
+  - mode 1 (DAPI): posterior oval chromatin nuclei with per-cell
+    heterogeneity and realistic fluorescence PSF + shot/read noise
 
 Reference: WHO Laboratory Manual for the Examination and Processing
 of Human Semen, 6th ed (2021); Mortimer 1997 Hum Reprod Update CASA
@@ -31,15 +34,16 @@ review.
 
 from __future__ import annotations
 
-import numpy as np
 import cv2
+import numpy as np
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.backends.sperm.render import SpermRenderer
 
 
 class SpermSim(SimBase):
-    """Free-swimming sperm cells with head + flagellar tail."""
+    """Free-swimming mammalian sperm cells with phase-contrast & DAPI optics."""
 
     continuous = True
 
@@ -67,7 +71,7 @@ class SpermSim(SimBase):
             seed=seed, internal_scale=internal_scale, fixed_dt=fixed_dt,
             auto_step=False, snaps_per_step=1,
             mode_map={
-                ("Electra1(402/454)", "CYAN"): 0,      # brightfield
+                ("Electra1(402/454)", "CYAN"): 0,      # phase-contrast BF
                 ("SCFP2(434/474)", "UV"): 1,           # DAPI nucleus
             },
         )
@@ -92,19 +96,67 @@ class SpermSim(SimBase):
         # (curvature radius ~50-200 world-px) — keeps VCL > VSL.
         self._curve_omega = self.rng.uniform(-0.05, 0.05, n_sperm)
 
+        # Dedicated appearance & background-artifact RNG so motility RNG stays intact
+        app_rng = np.random.default_rng(seed + 101)
+        self._noise_rng = np.random.default_rng(seed + 202)
+        self._debris_rng = np.random.default_rng(seed + 303)
+
+        # Mild biological heterogeneity across sperm
+        self._head_len_scale = app_rng.uniform(0.92, 1.09, n_sperm)
+        self._head_wid_scale = app_rng.uniform(0.91, 1.10, n_sperm)
+        self._tail_len_scale = app_rng.uniform(0.88, 1.14, n_sperm)
+        # Faster cells tend to beat slightly faster
+        sp_norm = (self._speed - np.mean(self._speed)) / (np.std(self._speed) + 1e-6)
+        self._beat_freq_scale = np.clip(
+            1.0 + 0.10 * sp_norm + app_rng.normal(0.0, 0.06, n_sperm),
+            0.80, 1.25,
+        )
+        # 3D longitudinal roll phase (causes realistic periodic head flashing)
+        self._roll_phase = app_rng.uniform(0.0, 2.0 * np.pi, n_sperm)
+        self._roll_omega = app_rng.uniform(0.22, 0.42, n_sperm) * app_rng.choice(
+            [-1.0, 1.0], size=n_sperm
+        )
+        # Per-cell DAPI chromatin staining heterogeneity
+        self._dapi_expr = np.clip(
+            np.exp(app_rng.normal(0.0, 0.16, n_sperm)), 0.72, 1.32
+        )
+        # Subtle focal-plane depth variation inside the counting chamber:
+        # ~82% sharp in-focus, ~18% slightly out-of-focus
+        self._z_layer = (app_rng.random(n_sperm) < 0.18).astype(np.float32)
+
+        # Non-motile wet-mount semen artifacts anchored to chamber floor
+        # (phase-contrast only): ~6 round cells + ~30 micro-debris specks
+        n_rc = max(3, int(round(6 * (world_size / 512.0) ** 2)))
+        self._round_cells = np.column_stack([
+            app_rng.uniform(24.0, world_size - 24.0, n_rc),
+            app_rng.uniform(24.0, world_size - 24.0, n_rc),
+            app_rng.uniform(2.8, 4.5, n_rc),
+            app_rng.uniform(0.68, 1.00, n_rc),
+        ])
+        n_deb = max(14, int(round(32 * (world_size / 512.0) ** 2)))
+        self._debris = np.column_stack([
+            app_rng.uniform(10.0, world_size - 10.0, n_deb),
+            app_rng.uniform(10.0, world_size - 10.0, n_deb),
+            app_rng.uniform(0.42, 1.25, n_deb),
+            app_rng.uniform(0.35, 0.85, n_deb),
+            (app_rng.random(n_deb) < 0.55).astype(np.float64),
+        ])
+
+        self._renderer = SpermRenderer(seed=seed)
+
+        # Optical pipelines handle PSF (+ optional AO/STED/bleach hooks).
+        # Fast camera shot+read noise is applied in _finalize_output.
         self._pipeline[0] = OpticalPipeline(
-            psf_sigma=1.0,
-            noise={"poisson_scale": 1500.0, "gaussian_std": 1.2},
+            psf_sigma=0.55,
             rng_seed=seed,
         )
         self._pipeline[1] = OpticalPipeline(
-            psf_sigma=1.2,
-            noise={"poisson_scale": 800.0, "gaussian_std": 1.5},
+            psf_sigma=0.85,
             rng_seed=seed + 1,
         )
 
     def step(self, dt: float = 1.0):
-        """Advance sperm positions, headings, and tail-wave phases."""
+        """Advance sperm positions, headings, roll, and tail-wave phases."""
         # Head wobble: independent random heading jitter
         self._heading += self.rng.normal(0, self._head_wobble, self.n_sperm) * dt
         # Slight curvilinear bias per cell
@@ -112,78 +164,79 @@ class SpermSim(SimBase):
         # Forward propulsion
         self._head_x += np.cos(self._heading) * self._speed * dt
         self._head_y += np.sin(self._heading) * self._speed * dt
-        # Wrap or reflect at world edges (reflect to keep cells on-screen)
+        # Reflect at world edges to keep cells on-screen
         self._head_x = np.clip(self._head_x, 5, self.width - 5)
         self._head_y = np.clip(self._head_y, 5, self.height - 5)
-        # Reflect heading on edge contact
         edge_hit_x = (self._head_x <= 6) | (self._head_x >= self.width - 6)
         edge_hit_y = (self._head_y <= 6) | (self._head_y >= self.height - 6)
         self._heading[edge_hit_x] = np.pi - self._heading[edge_hit_x]
         self._heading[edge_hit_y] = -self._heading[edge_hit_y]
 
-        # Beat phase advance (continuous-time-ish: beat_freq * dt cycles)
-        self._beat_phase = (self._beat_phase + 2 * np.pi * self._beat_freq * dt * 0.1) % (2 * np.pi)
+        # Beat phase & 3D longitudinal roll advance
+        self._beat_phase = (
+            self._beat_phase
+            + 2.0 * np.pi * self._beat_freq * self._beat_freq_scale * dt * 0.1
+        ) % (2.0 * np.pi)
+        self._roll_phase = (
+            self._roll_phase + 2.0 * np.pi * self._roll_omega * dt * 0.1
+        ) % (2.0 * np.pi)
+
         self._step_count += 1
         self._time += dt
 
-    # ── Rendering ──
+    # ── Viewport-space rendering ──
+
+    def _viewport_params(self) -> tuple[tuple[float, float], float, tuple[int, int]]:
+        """World origin, px-per-world-px scale, and output (H, W) for active FOV."""
+        out_w, out_h = self.viewport_width, self.viewport_height
+        fov_world = float(self._FOV_MAP.get(self.current_objectiv, min(512, self.width)))
+        cx_world = float(int(self.camera_offset[0] + self._drift_accumulator[0]) + out_w // 2)
+        cy_world = float(int(self.camera_offset[1] + self._drift_accumulator[1]) + out_h // 2)
+        half = fov_world * 0.5
+        x0 = max(0.0, min(cx_world - half, float(self.width) - fov_world))
+        y0 = max(0.0, min(cy_world - half, float(self.height) - fov_world))
+        scale = out_w / fov_world
+        return (x0, y0), scale, (out_h, out_w)
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
-        """Return an internal-resolution image for the requested mode.
+        """Render directly into viewport pixels for the requested channel mode.
 
-        mode 0: brightfield (head + tail)
-        mode 1: DAPI (head only, nuclear stain)
+        mode 0: phase-contrast CASA wet-mount (heads + halos + tapered tails + debris)
+        mode 1: DAPI epifluorescence (posterior oval chromatin nuclei)
         """
-        s = self.internal_scale
-        H, W = self.height * s, self.width * s
-
+        origin, scale, shape = self._viewport_params()
         if mode == 0:
-            img = np.full((H, W), 230, dtype=np.float32)  # bright BF background
-            self._draw_heads(img, scale=s, intensity=80, dark_on_light=True)
-            self._draw_tails(img, scale=s, intensity=140, dark_on_light=True)
+            return self._renderer.render_phase_contrast(self, origin, scale, shape)
+        return self._renderer.render_dapi(self, origin, scale, shape)
+
+    def _crop_fov(self, full: np.ndarray) -> np.ndarray:
+        """Pass viewport-sized renders through without redundant crop/resize."""
+        if full.shape[0] == self.viewport_height and full.shape[1] == self.viewport_width:
+            return full
+        return super()._crop_fov(full)
+
+    def _get_pad_bg(self) -> int:
+        return int(self._renderer.PHASE_BG) if self.mode == 0 else int(self._renderer.DAPI_BG)
+
+    def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
+        """Apply realistic fast sCMOS shot + read noise & camera offset."""
+        gray = viewport if viewport.ndim == 2 else cv2.cvtColor(viewport, cv2.COLOR_BGR2GRAY)
+        f = gray.astype(np.float32)
+        exp_ratio = float(getattr(self, "_current_exposure", 50.0)) / 50.0
+
+        if self.mode == 0:
+            read_std = 1.15
+            photon_k = 0.14 / np.sqrt(max(exp_ratio, 0.15))
         else:
-            # DAPI nucleus only
-            img = np.full((H, W), 8, dtype=np.float32)
-            self._draw_heads(img, scale=s, intensity=210, dark_on_light=False)
-        return img
+            read_std = 1.45
+            photon_k = 0.34 / np.sqrt(max(exp_ratio, 0.15))
+            idx, amp = self._renderer.get_hot_pixels(f.shape)
+            f.reshape(-1)[idx] += amp * max(exp_ratio, 0.1)
+            f += 1.5  # subtle sCMOS black-level offset
 
-    def _draw_heads(self, img: np.ndarray, scale: int, intensity: int,
-                    dark_on_light: bool):
-        """Oval heads, oriented along heading axis."""
-        for i in range(self.n_sperm):
-            cx, cy = self._head_x[i] * scale, self._head_y[i] * scale
-            angle_deg = float(np.degrees(self._heading[i]))
-            ax = max(2, int(self._head_length * scale / 2))
-            ay = max(1, int(self._head_width * scale / 2))
-            colour = float(intensity)
-            cv2.ellipse(img, (int(cx), int(cy)), (ax, ay),
-                        angle_deg, 0, 360, colour, -1)
-
-    def _draw_tails(self, img: np.ndarray, scale: int, intensity: int,
-                    dark_on_light: bool):
-        """Sinusoidal tail polyline starting at head's posterior pole."""
-        n_pts = 16
-        s_grid = np.linspace(0, self._tail_length, n_pts)
-        for i in range(self.n_sperm):
-            heading = self._heading[i]
-            # Tail base = head posterior (opposite to heading)
-            base_x = self._head_x[i] - np.cos(heading) * (self._head_length / 2)
-            base_y = self._head_y[i] - np.sin(heading) * (self._head_length / 2)
-            # Local axis: tx, ty along tail (= -heading direction);
-            # px, py perpendicular for the wave displacement.
-            tx, ty = -np.cos(heading), -np.sin(heading)
-            px, py = -ty, tx
-            phase = self._beat_phase[i]
-            # Traveling wave: amp(s) * sin(2π s / λ - phase) * envelope(s)
-            envelope = (s_grid / self._tail_length) * 1.0   # tip wider
-            disp = self._wave_amp * np.sin(
-                2 * np.pi * s_grid / self._wave_lam - phase
-            ) * envelope
-            xs = (base_x + tx * s_grid + px * disp) * scale
-            ys = (base_y + ty * s_grid + py * disp) * scale
-            pts = np.stack([xs, ys], axis=-1).astype(np.int32)
-            cv2.polylines(img, [pts], isClosed=False, color=float(intensity),
-                          thickness=max(1, scale // 2))
+        noise = self._noise_rng.standard_normal(f.shape, dtype=np.float32)
+        f += noise * (read_std + photon_k * np.sqrt(np.maximum(f, 0.0)))
+        return np.clip(f, 0.0, 255.0).astype(np.uint8)
 
     def get_motility_state(self) -> dict:
         """Per-sperm head positions + heading — for GT in CASA scenarios."""

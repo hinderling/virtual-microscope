@@ -30,7 +30,12 @@ Usage via SimulationBridge:
 """
 
 import numpy as np
-import cv2
+
+from virtual_microscope.backends.flow_cytometry.render import (
+    FlowChannelRenderer,
+    _hash_u01,
+    fsc_to_radius_vec,
+)
 
 
 # Population definitions.
@@ -201,6 +206,25 @@ class FlowCytometrySim:
         self._batch_start = 0
         self._batch_end = 0
         self._batch_positions = []  # list of (x, y) per cell in batch
+        self._batch_snapped_modes: set[int] = set()
+
+        # Continuous laminar stream state (activated when step() is called)
+        self._stream_mode = False
+        self._stream_initialized = False
+        self._stream_margin = 44.0
+        self._stream_flow_speed = 9.2
+        self._stream_spacing = 17.5
+        self._stream_next_id = 0
+        self._stream_ids = np.empty(0, dtype=np.int64)
+        self._stream_x = np.empty(0, dtype=np.float64)
+        self._stream_y = np.empty(0, dtype=np.float64)
+        self._stream_vx = np.empty(0, dtype=np.float64)
+        self._stream_time = 0.0
+
+        # Fast optical imaging flow cytometry renderer
+        self._renderer = FlowChannelRenderer(
+            width=viewport_width, height=viewport_height, seed=seed
+        )
 
     def _generate_sample(self):
         """Generate the full cell sample with all scatter/fluorescence values.
@@ -217,7 +241,7 @@ class FlowCytometrySim:
              uncompensated-flow-data diagonal.
         """
         rng = self._rng
-        all_fsc, all_ssc, all_fl1, all_fl2, all_pop = [], [], [], [], []
+        all_fsc, all_ssc, all_fl1, all_fl2, all_pop, all_eos = [], [], [], [], [], []
 
         for pop_idx, pop in enumerate(self._populations):
             n = int(self.n_total * pop["fraction"])
@@ -377,12 +401,14 @@ class FlowCytometrySim:
             all_fl1.append(fl1)
             all_fl2.append(fl2)
             all_pop.append(np.full(n, pop_idx, dtype=int))
+            all_eos.append(eos_mask_local)
 
         sample_fsc = np.concatenate(all_fsc)
         sample_ssc = np.concatenate(all_ssc)
         sample_fl1 = np.concatenate(all_fl1)
         sample_fl2 = np.concatenate(all_fl2)
         sample_pop = np.concatenate(all_pop)
+        sample_is_eos = np.concatenate(all_eos)
 
         # ── Spillover + Spillover Spread Error (SSE) ──
         # Real FITC/PE pairs leak ~10-15% PE signal into the FITC detector
@@ -438,6 +464,21 @@ class FlowCytometrySim:
         # population in FSC-A vs FSC-H.
         non_debris = np.flatnonzero(sample_pop != 3)  # debris is index 3
         n_doublets = int(0.06 * len(non_debris))
+        sample_is_doublet = np.zeros(n_singlets, dtype=bool)
+        pair_meta_singlet = {
+            "fsc_a": np.zeros(n_singlets, dtype=np.float32),
+            "fsc_b": np.zeros(n_singlets, dtype=np.float32),
+            "ssc_a": np.zeros(n_singlets, dtype=np.float32),
+            "ssc_b": np.zeros(n_singlets, dtype=np.float32),
+            "fl1_a": np.zeros(n_singlets, dtype=np.float32),
+            "fl1_b": np.zeros(n_singlets, dtype=np.float32),
+            "fl2_a": np.zeros(n_singlets, dtype=np.float32),
+            "fl2_b": np.zeros(n_singlets, dtype=np.float32),
+            "pop_a": np.zeros(n_singlets, dtype=np.int32),
+            "pop_b": np.zeros(n_singlets, dtype=np.int32),
+            "eos_a": np.zeros(n_singlets, dtype=bool),
+            "eos_b": np.zeros(n_singlets, dtype=bool),
+        }
         if n_doublets > 1:
             pair_a = rng.choice(non_debris, n_doublets, replace=False)
             pair_b = rng.choice(non_debris, n_doublets, replace=True)
@@ -454,14 +495,36 @@ class FlowCytometrySim:
             # dominant one in each pair); use pair_a's pop as identifier.
             d_pop = sample_pop[pair_a]
 
+            pair_meta_dbl = {
+                "fsc_a": sample_fsc[pair_a].astype(np.float32),
+                "fsc_b": sample_fsc[pair_b].astype(np.float32),
+                "ssc_a": sample_ssc[pair_a].astype(np.float32),
+                "ssc_b": sample_ssc[pair_b].astype(np.float32),
+                "fl1_a": sample_fl1[pair_a].astype(np.float32),
+                "fl1_b": sample_fl1[pair_b].astype(np.float32),
+                "fl2_a": sample_fl2[pair_a].astype(np.float32),
+                "fl2_b": sample_fl2[pair_b].astype(np.float32),
+                "pop_a": sample_pop[pair_a].astype(np.int32),
+                "pop_b": sample_pop[pair_b].astype(np.int32),
+                "eos_a": sample_is_eos[pair_a].copy(),
+                "eos_b": sample_is_eos[pair_b].copy(),
+            }
+            pair_meta = {
+                k: np.concatenate([pair_meta_singlet[k], pair_meta_dbl[k]])
+                for k in pair_meta_singlet
+            }
+
             sample_fsc = np.concatenate([sample_fsc, d_fsc])
             sample_fsc_h = np.concatenate([sample_fsc_h, d_fsc_h])
             sample_ssc = np.concatenate([sample_ssc, d_ssc])
             sample_fl1 = np.concatenate([sample_fl1, d_fl1])
             sample_fl2 = np.concatenate([sample_fl2, d_fl2])
             sample_pop = np.concatenate([sample_pop, d_pop])
+            sample_is_eos = np.concatenate([sample_is_eos, sample_is_eos[pair_a]])
+            sample_is_doublet = np.concatenate([sample_is_doublet, np.ones(n_doublets, dtype=bool)])
             self._n_doublets = n_doublets
         else:
+            pair_meta = pair_meta_singlet
             self._n_doublets = 0
 
         # ── Electronic noise floor ──
@@ -488,6 +551,12 @@ class FlowCytometrySim:
             sample_fl1 = np.concatenate([sample_fl1, noise_fl1])
             sample_fl2 = np.concatenate([sample_fl2, noise_fl2])
             sample_pop = np.concatenate([sample_pop, noise_pop])
+            sample_is_eos = np.concatenate([sample_is_eos, np.zeros(n_noise, dtype=bool)])
+            sample_is_doublet = np.concatenate([sample_is_doublet, np.zeros(n_noise, dtype=bool)])
+            pair_meta = {
+                k: np.concatenate([pair_meta[k], np.zeros(n_noise, dtype=pair_meta[k].dtype)])
+                for k in pair_meta
+            }
             self._n_noise_events = n_noise
         else:
             self._n_noise_events = 0
@@ -498,6 +567,9 @@ class FlowCytometrySim:
         self._sample_fl1 = sample_fl1
         self._sample_fl2 = sample_fl2
         self._sample_pop = sample_pop
+        self._sample_is_eos = sample_is_eos
+        self._sample_is_doublet = sample_is_doublet
+        self._pair_meta = pair_meta
 
         # Shuffle
         perm = rng.permutation(len(self._sample_fsc))
@@ -507,6 +579,9 @@ class FlowCytometrySim:
         self._sample_fl1 = self._sample_fl1[perm]
         self._sample_fl2 = self._sample_fl2[perm]
         self._sample_pop = self._sample_pop[perm]
+        self._sample_is_eos = self._sample_is_eos[perm]
+        self._sample_is_doublet = self._sample_is_doublet[perm]
+        self._pair_meta = {k: v[perm] for k, v in self._pair_meta.items()}
 
     # ── SimulationBridge interface ──
 
@@ -516,25 +591,34 @@ class FlowCytometrySim:
         Supports both:
           - New Detector device: FSC-SSC / FL1-FITC / FL2-PE
           - Legacy LED/Filter Wheel: CYAN / ORANGE / RED
+
+        If no mode-controlling device is registered in ``state_devices``
+        (e.g. direct ``sim.mode = 1; sim.snap_frame()`` calls), leaves
+        ``self.mode`` unchanged.
         """
         # New-style: Detector device
-        det = self.state_devices.get("Detector", {})
-        det_label = det.get("label", det.get("Label", ""))
-        if det_label:
-            if "FL2" in det_label or "PE" in det_label:
-                self.mode = 2
-            elif "FL1" in det_label or "FITC" in det_label:
-                self.mode = 1
-            else:
-                self.mode = 0
-            return
+        if "Detector" in self.state_devices:
+            det = self.state_devices["Detector"]
+            det_label = det.get("label", det.get("Label", ""))
+            if det_label:
+                if "FL2" in det_label or "PE" in det_label:
+                    self.mode = 2
+                elif "FL1" in det_label or "FITC" in det_label:
+                    self.mode = 1
+                else:
+                    self.mode = 0
+                return
 
-        # Legacy: LED + Filter Wheel
+        # Legacy: LED + Filter Wheel (only override if present)
+        if "LED" not in self.state_devices and "Filter Wheel" not in self.state_devices:
+            return
         led = self.state_devices.get("LED", {})
         led_label = led.get("label", led.get("Label", ""))
         fw = self.state_devices.get("Filter Wheel", {})
         fw_label = fw.get("label", fw.get("Label", ""))
-        combined = led_label + " " + fw_label
+        combined = (led_label + " " + fw_label).strip()
+        if not combined:
+            return
 
         if "ORANGE" in combined or "mScarlet3" in combined:
             self.mode = 1
@@ -556,12 +640,163 @@ class FlowCytometrySim:
         """No Z for flow cytometry."""
         pass
 
+    def _poiseuille_vx(self, y: np.ndarray | float) -> np.ndarray | float:
+        """Parabolic Poiseuille laminar flow velocity profile across channel width."""
+        h = self.viewport_height
+        ch_y0 = h // 4
+        ch_y1 = 3 * h // 4
+        y_center = 0.5 * (ch_y0 + ch_y1)
+        half_h = max(1.0, 0.5 * (ch_y1 - ch_y0))
+        y_norm = np.clip((y - y_center) / half_h, -1.0, 1.0)
+        return self._stream_flow_speed * (1.0 - 0.34 * (y_norm ** 2))
+
+    def _stream_y_for_ids(self, ids: np.ndarray) -> np.ndarray:
+        """Deterministic hydrodynamically focused Y coordinate for given event IDs."""
+        h = self.viewport_height
+        ch_y0 = h // 4
+        ch_y1 = 3 * h // 4
+        y_center = 0.5 * (ch_y0 + ch_y1)
+        ch_h = ch_y1 - ch_y0
+        u1 = np.clip(_hash_u01(ids, self._seed + 6113), 1e-6, 1.0 - 1e-6)
+        u2 = _hash_u01(ids, self._seed + 6227)
+        z_y = np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * np.pi * u2)
+        return np.clip(y_center + z_y * (ch_h * 0.165), ch_y0 + 26.0, ch_y1 - 26.0).astype(np.float64)
+
+    def _record_collected_indices(self, sample_indices: np.ndarray) -> None:
+        """Append sampled events into the collected buffers."""
+        if len(sample_indices) == 0:
+            return
+        self._collected_fsc.extend(self._sample_fsc[sample_indices])
+        self._collected_fsc_h.extend(self._sample_fsc_h[sample_indices])
+        self._collected_ssc.extend(self._sample_ssc[sample_indices])
+        self._collected_fl1.extend(self._sample_fl1[sample_indices])
+        self._collected_fl2.extend(self._sample_fl2[sample_indices])
+        self._collected_pop.extend(self._sample_pop[sample_indices])
+        self._n_collected += len(sample_indices)
+
+    def _init_stream(self) -> None:
+        """Initialize continuous laminar stream spanning [-margin, width + margin]."""
+        w, h = self.viewport_width, self.viewport_height
+        ch_y0, ch_y1 = h // 4, 3 * h // 4
+        margin = self._stream_margin
+        span = w + 2.0 * margin
+        n_init = max(12, int(round(span / self._stream_spacing)))
+        n_pool = len(self._sample_fsc)
+        if n_pool == 0:
+            self._stream_initialized = True
+            return
+
+        ids = np.arange(self._stream_next_id, self._stream_next_id + n_init, dtype=np.int64)
+        self._stream_next_id += n_init
+        sample_idx = ids % n_pool
+
+        u_x = (np.arange(n_init, dtype=np.float64) + _hash_u01(ids, self._seed + 6001) * 0.72) / n_init
+        x0 = -margin + u_x * span
+        y0 = self._stream_y_for_ids(ids)
+
+        # Relax accidental initial overlaps so singlets remain distinct
+        rad = fsc_to_radius_vec(self._sample_fsc[sample_idx], self._sample_pop[sample_idx] == 3)
+        rad = np.where(self._sample_is_doublet[sample_idx], rad * 1.48, rad)
+        min_sep = rad[:, None] + rad[None, :] + 7.0
+        for _ in range(5):
+            dx = x0[:, None] - x0[None, :]
+            dy = y0[:, None] - y0[None, :]
+            dist = np.hypot(dx, dy)
+            np.fill_diagonal(dist, 1e6)
+            overlap = min_sep - dist
+            mask = overlap > 0.0
+            if not np.any(mask):
+                break
+            inv_d = np.where(mask, 1.0 / np.maximum(dist, 0.5), 0.0)
+            push = np.where(mask, overlap * 0.50, 0.0)
+            x0 += np.sum(dx * inv_d * push, axis=1)
+            y0 = np.clip(y0 + np.sum(dy * inv_d * push, axis=1), ch_y0 + 26.0, ch_y1 - 26.0)
+
+        self._stream_ids = ids
+        self._stream_x = x0.astype(np.float64)
+        self._stream_y = y0.astype(np.float64)
+        self._stream_vx = np.asarray(self._poiseuille_vx(self._stream_y), dtype=np.float64)
+        self._stream_initialized = True
+        self._record_collected_indices(sample_idx)
+
+    def step(self, dt: float = 1.0):
+        """Advance cells smoothly rightward along laminar Poiseuille streamlines.
+
+        Events enter strictly off the left edge (x < -margin), glide rightward at
+        vx(y) with zero backward jumps or teleportation, and despawn only after
+        fully clearing the right edge (x > viewport_width + margin).
+        """
+        dt = float(dt)
+        self._stream_mode = True
+        if not self._stream_initialized:
+            self._init_stream()
+        if dt <= 0.0 or len(self._sample_fsc) == 0:
+            return
+
+        self._stream_time += dt
+        w = float(self.viewport_width)
+        margin = self._stream_margin
+        n_pool = len(self._sample_fsc)
+
+        # Advance all active stream cells strictly rightward
+        if len(self._stream_x) > 0:
+            self._stream_x = self._stream_x + self._stream_vx * dt
+            # Despawn ONLY events completely past the right boundary
+            keep = self._stream_x <= (w + margin)
+            self._stream_ids = self._stream_ids[keep]
+            self._stream_x = self._stream_x[keep]
+            self._stream_y = self._stream_y[keep]
+            self._stream_vx = self._stream_vx[keep]
+
+        # Spawn new events smoothly off the left boundary (x < -margin)
+        new_ids_list = []
+        new_x_list = []
+        new_y_list = []
+        new_vx_list = []
+        leftmost = float(self._stream_x.min()) if len(self._stream_x) > 0 else (w + margin)
+        while leftmost > (-margin + self._stream_spacing * 0.5):
+            eid = np.array([self._stream_next_id], dtype=np.int64)
+            self._stream_next_id += 1
+            jitter = float(_hash_u01(eid, self._seed + 6001)[0])
+            step_gap = self._stream_spacing * (0.65 + 0.70 * jitter)
+            nx = min(-margin - 0.5, leftmost - step_gap)
+            ny = float(self._stream_y_for_ids(eid)[0])
+            nvx = float(self._poiseuille_vx(ny))
+            new_ids_list.append(int(eid[0]))
+            new_x_list.append(nx)
+            new_y_list.append(ny)
+            new_vx_list.append(nvx)
+            leftmost = nx
+
+        if new_ids_list:
+            new_ids = np.asarray(new_ids_list, dtype=np.int64)
+            self._stream_ids = np.concatenate([new_ids, self._stream_ids])
+            self._stream_x = np.concatenate([np.asarray(new_x_list, dtype=np.float64), self._stream_x])
+            self._stream_y = np.concatenate([np.asarray(new_y_list, dtype=np.float64), self._stream_y])
+            self._stream_vx = np.concatenate([np.asarray(new_vx_list, dtype=np.float64), self._stream_vx])
+            self._record_collected_indices(new_ids % n_pool)
+
+    def step_autonomous(self, dt: float = 1.0):
+        """Background dynamics — advances the laminar stream smoothly."""
+        self.step(dt)
+
+    def get_stream_positions(self) -> dict[int, tuple[float, float]]:
+        """Return mapping event_id -> (x, y) for all currently active stream events."""
+        return {
+            int(eid): (float(x), float(y))
+            for eid, x, y in zip(self._stream_ids, self._stream_x, self._stream_y)
+        }
+
     def snap_frame(self, mask=None, exposure=50, intensity=100, **kwargs):
         """Collect events and return stream visualization.
 
-        Each snap collects a batch of events from the sample tube.
-        All three modes show the same cells at the same positions,
-        allowing the agent to co-register measurements across channels.
+        In continuous stream mode (after step() is called), renders the exact
+        current laminar stream positions across all channels (mode 0, 1, 2)
+        without advancing cell positions.
+
+        In legacy batch-snap mode, switching channels (mode 0 -> 1 -> 2)
+        renders the exact same cells at identical coordinates before advancing
+        to the next batch on the following acquisition cycle.
 
         Returns a 512x512 image:
           - mode 0: brightfield stream (size=FSC, darkness=SSC)
@@ -571,191 +806,202 @@ class FlowCytometrySim:
         self._update_mode()
         self._update_objectif()
 
-        # Determine events per snap based on objective
-        obj_multiplier = {10: 1, 20: 2, 40: 5}
-        n_events = self.events_per_snap * obj_multiplier.get(self.current_objectiv, 1)
+        if self._stream_mode:
+            self._snap_count += 1
+            return self._render_active_stream(exposure=exposure, intensity=intensity)
 
-        # Collect new events from the sample
-        start = self._n_collected
-        end = min(start + n_events, len(self._sample_fsc))
-        if end > start:
-            self._collected_fsc.extend(self._sample_fsc[start:end])
-            self._collected_fsc_h.extend(self._sample_fsc_h[start:end])
-            self._collected_ssc.extend(self._sample_ssc[start:end])
-            self._collected_fl1.extend(self._sample_fl1[start:end])
-            self._collected_fl2.extend(self._sample_fl2[start:end])
-            self._collected_pop.extend(self._sample_pop[start:end])
-            self._n_collected = end
+        # Legacy batch acquisition: reuse current batch across distinct channels
+        # so snapping mode=0, 1, 2 at the same timestep shows identical cell positions.
+        need_new_batch = (
+            self._batch_end <= self._batch_start
+            or self.mode in self._batch_snapped_modes
+        )
+        if need_new_batch:
+            obj_multiplier = {10: 1, 20: 2, 40: 5}
+            n_events = self.events_per_snap * obj_multiplier.get(self.current_objectiv, 1)
 
-        # Generate deterministic cell positions for this batch
-        self._batch_start = start
-        self._batch_end = end
-        self._batch_positions = self._generate_batch_positions(start, end)
+            start = self._n_collected
+            end = min(start + n_events, len(self._sample_fsc))
+            if end > start:
+                self._collected_fsc.extend(self._sample_fsc[start:end])
+                self._collected_fsc_h.extend(self._sample_fsc_h[start:end])
+                self._collected_ssc.extend(self._sample_ssc[start:end])
+                self._collected_fl1.extend(self._sample_fl1[start:end])
+                self._collected_fl2.extend(self._sample_fl2[start:end])
+                self._collected_pop.extend(self._sample_pop[start:end])
+                self._n_collected = end
+
+            self._batch_start = start
+            self._batch_end = end
+            self._batch_positions = self._generate_batch_positions(start, end)
+            self._batch_snapped_modes = {self.mode}
+        else:
+            self._batch_snapped_modes.add(self.mode)
 
         self._snap_count += 1
 
         if self.mode == 0:
-            return self._render_stream_bf()
+            return self._render_stream_bf(exposure=exposure, intensity=intensity)
         elif self.mode == 1:
-            return self._render_stream_fl1()
+            return self._render_stream_fl1(exposure=exposure, intensity=intensity)
         elif self.mode == 2:
-            return self._render_stream_fl2()
-        return self._render_stream_bf()
+            return self._render_stream_fl2(exposure=exposure, intensity=intensity)
+        return self._render_stream_bf(exposure=exposure, intensity=intensity)
+
+    def _render_active_stream(self, exposure: float = 50.0, intensity: float = 100.0):
+        """Render the live continuous stream with stable event_ids across all channels."""
+        w = float(self.viewport_width)
+        margin = self._stream_margin
+        vis = np.flatnonzero((self._stream_x >= -margin) & (self._stream_x <= w + margin))
+        if len(vis) == 0:
+            vis_pos: list[tuple[float, float]] = []
+            ev_ids = np.empty(0, dtype=np.int64)
+            s_idx = np.empty(0, dtype=np.int64)
+        else:
+            vis_pos = [(float(self._stream_x[k]), float(self._stream_y[k])) for k in vis]
+            ev_ids = self._stream_ids[vis]
+            s_idx = ev_ids % len(self._sample_fsc)
+
+        pair_meta = (
+            {key: arr[s_idx] for key, arr in self._pair_meta.items()}
+            if self._pair_meta is not None
+            else None
+        )
+        common = dict(
+            positions=vis_pos,
+            batch_start=0,
+            sample_fsc=self._sample_fsc[s_idx],
+            sample_ssc=self._sample_ssc[s_idx],
+            sample_fl1=self._sample_fl1[s_idx],
+            sample_fl2=self._sample_fl2[s_idx],
+            sample_pop=self._sample_pop[s_idx],
+            sample_is_doublet=self._sample_is_doublet[s_idx],
+            sample_is_eos=self._sample_is_eos[s_idx],
+            pair_meta=pair_meta,
+            snap_count=self._snap_count,
+            exposure=exposure,
+            intensity=intensity,
+            event_ids=ev_ids,
+        )
+        if self.mode == 1:
+            return self._renderer.render_fl(channel=1, **common)
+        elif self.mode == 2:
+            return self._renderer.render_fl(channel=2, **common)
+        return self._renderer.render_bf(**common)
 
     def _generate_batch_positions(self, start, end):
         """Generate deterministic cell positions for the current batch.
 
-        Positions are seeded from event indices so the same cells
-        appear at the same positions regardless of which channel
-        is being rendered.
+        Positions are derived deterministically from event indices so the
+        same cells appear at identical pixel coordinates across brightfield,
+        FL1-FITC, and FL2-PE channels.
         """
+        n = max(0, end - start)
+        if n == 0:
+            return []
+
         w, h = self.viewport_width, self.viewport_height
         ch_y0 = h // 4
         ch_y1 = 3 * h // 4
-        y_center = (ch_y0 + ch_y1) / 2
+        y_center = 0.5 * (ch_y0 + ch_y1)
         ch_h = ch_y1 - ch_y0
 
-        positions = []
-        for idx in range(start, end):
-            # Deterministic RNG per cell (seeded from event index)
-            cell_rng = np.random.default_rng(self._seed + 5000 + idx)
-            x = cell_rng.uniform(20, w - 20)
-            y = y_center + cell_rng.normal(0, ch_h * 0.15)
-            y = np.clip(y, ch_y0 + 10, ch_y1 - 10)
-            positions.append((float(x), float(y)))
+        ids = np.arange(start, end, dtype=np.int64)
+        u_x = _hash_u01(ids, self._seed + 5001)
+        # Box-Muller transform for deterministic hydrodynamic sheath focusing in Y
+        u1 = np.clip(_hash_u01(ids, self._seed + 5113), 1e-6, 1.0 - 1e-6)
+        u2 = _hash_u01(ids, self._seed + 5227)
+        z_y = np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * np.pi * u2)
 
-        return positions
+        x = 24.0 + u_x * (w - 48.0)
+        y = np.clip(y_center + z_y * (ch_h * 0.145), ch_y0 + 24.0, ch_y1 - 24.0)
 
-    def _draw_channel_background(self, img):
-        """Draw the flow channel walls and laminar flow gradient."""
-        w, h = self.viewport_width, self.viewport_height
-        ch_y0 = h // 4
-        ch_y1 = 3 * h // 4
-        ch_h = ch_y1 - ch_y0
+        # Gentle deterministic non-overlap separation for uncrowded batches so
+        # independent singlets do not accidentally overlap and mimic doublets.
+        if 1 < n <= 60:
+            fsc_b = self._sample_fsc[start:end]
+            pop_b = self._sample_pop[start:end]
+            dbl_b = self._sample_is_doublet[start:end]
+            rad = fsc_to_radius_vec(fsc_b, pop_b == 3)
+            rad = np.where(dbl_b, rad * 1.48, rad)
+            min_sep = rad[:, None] + rad[None, :] + 6.0
+            for _ in range(5):
+                dx = x[:, None] - x[None, :]
+                dy = y[:, None] - y[None, :]
+                dist = np.hypot(dx, dy)
+                np.fill_diagonal(dist, 1e6)
+                overlap = min_sep - dist
+                mask = overlap > 0.0
+                if not np.any(mask):
+                    break
+                inv_d = np.where(mask, 1.0 / np.maximum(dist, 0.5), 0.0)
+                push = np.where(mask, overlap * 0.52, 0.0)
+                x = np.clip(x + np.sum(dx * inv_d * push, axis=1), 24.0, w - 24.0)
+                y = np.clip(y + np.sum(dy * inv_d * push, axis=1), ch_y0 + 26.0, ch_y1 - 26.0)
 
-        for y in range(ch_y0, ch_y1):
-            dist = abs(y - (ch_y0 + ch_h // 2)) / (ch_h // 2)
-            shade = int(180 - 40 * (1 - dist ** 2))
-            img[y, :] = shade
+        return [(float(xi), float(yi)) for xi, yi in zip(x, y)]
 
-        cv2.line(img, (0, ch_y0), (w, ch_y0), 100, 2)
-        cv2.line(img, (0, ch_y1), (w, ch_y1), 100, 2)
+    def _render_stream_bf(self, exposure: float = 50.0, intensity: float = 100.0):
+        """Render realistic brightfield / phase-contrast imaging flow frame."""
+        ev_ids = np.arange(self._batch_start, self._batch_end, dtype=np.int64)
+        return self._renderer.render_bf(
+            positions=self._batch_positions,
+            batch_start=self._batch_start,
+            sample_fsc=self._sample_fsc,
+            sample_ssc=self._sample_ssc,
+            sample_fl1=self._sample_fl1,
+            sample_fl2=self._sample_fl2,
+            sample_pop=self._sample_pop,
+            sample_is_doublet=self._sample_is_doublet,
+            sample_is_eos=self._sample_is_eos,
+            pair_meta=self._pair_meta,
+            snap_count=self._snap_count,
+            exposure=exposure,
+            intensity=intensity,
+            event_ids=ev_ids,
+        )
 
-        # Laser line
-        laser_x = w // 2
-        cv2.line(img, (laser_x, ch_y0 + 5), (laser_x, ch_y1 - 5), 240, 1)
+    def _render_stream_fl1(self, exposure: float = 50.0, intensity: float = 100.0):
+        """Render realistic FL1-FITC epifluorescence imaging flow frame."""
+        ev_ids = np.arange(self._batch_start, self._batch_end, dtype=np.int64)
+        return self._renderer.render_fl(
+            channel=1,
+            positions=self._batch_positions,
+            batch_start=self._batch_start,
+            sample_fsc=self._sample_fsc,
+            sample_ssc=self._sample_ssc,
+            sample_fl1=self._sample_fl1,
+            sample_fl2=self._sample_fl2,
+            sample_pop=self._sample_pop,
+            sample_is_doublet=self._sample_is_doublet,
+            sample_is_eos=self._sample_is_eos,
+            pair_meta=self._pair_meta,
+            snap_count=self._snap_count,
+            exposure=exposure,
+            intensity=intensity,
+            event_ids=ev_ids,
+        )
 
-    def _render_stream_bf(self):
-        """Render brightfield stream: cells sized by FSC, darkened by SSC."""
-        w, h = self.viewport_width, self.viewport_height
-        img = np.full((h, w), 200, dtype=np.uint8)
-
-        self._draw_channel_background(img)
-        img_f = img.astype(np.float32)
-
-        for i, (x, y) in enumerate(self._batch_positions):
-            idx = self._batch_start + i
-            if idx >= len(self._sample_fsc):
-                break
-
-            fsc = self._sample_fsc[idx]
-            ssc = self._sample_ssc[idx]
-
-            # Size proportional to FSC (forward scatter = cell size)
-            r = max(2, int(fsc / 60))
-            # Darkness proportional to SSC (side scatter = granularity)
-            gray = max(30, min(160, int(170 - ssc / 4)))
-
-            # Phase-contrast halo
-            cv2.circle(img_f, (int(x), int(y)), r + 2, 250, 2, cv2.LINE_AA)
-            # Cell body
-            cv2.circle(img_f, (int(x), int(y)), r, float(gray), -1, cv2.LINE_AA)
-
-        img = np.clip(img_f, 0, 255).astype(np.uint8)
-        return img
-
-    def _render_stream_fl1(self):
-        """Render FL1-FITC fluorescence stream.
-
-        Dark background. Cells glow proportional to FL1 signal.
-        FL1+ cells (CD3-FITC, T lymphocytes) are bright.
-        FL1- cells are dim.
-        """
-        w, h = self.viewport_width, self.viewport_height
-        img = np.zeros((h, w), dtype=np.float32)
-
-        # Faint channel walls for orientation
-        ch_y0, ch_y1 = h // 4, 3 * h // 4
-        cv2.line(img, (0, ch_y0), (w, ch_y0), 30, 1)
-        cv2.line(img, (0, ch_y1), (w, ch_y1), 30, 1)
-
-        # Autofluorescence background in channel
-        noise_rng = np.random.default_rng(self._seed + 3000 + self._snap_count)
-        noise = noise_rng.normal(3, 1.5, (h, w)).astype(np.float32)
-        mask = np.zeros((h, w), dtype=bool)
-        mask[ch_y0:ch_y1, :] = True
-        img[mask] = np.clip(noise[mask], 0, 10)
-
-        for i, (x, y) in enumerate(self._batch_positions):
-            idx = self._batch_start + i
-            if idx >= len(self._sample_fl1):
-                break
-
-            fsc = self._sample_fsc[idx]
-            fl1 = self._sample_fl1[idx]
-
-            r = max(2, int(fsc / 60))
-            # FL1 brightness: scale 0-700 → 0-255
-            brightness = min(255, fl1 * 255 / 500)
-
-            cv2.circle(img, (int(x), int(y)), r, float(brightness), -1, cv2.LINE_AA)
-            # Slight halo for bright cells
-            if brightness > 100:
-                cv2.circle(img, (int(x), int(y)), r + 1,
-                           float(brightness * 0.3), 1, cv2.LINE_AA)
-
-        return np.clip(img, 0, 255).astype(np.uint8)
-
-    def _render_stream_fl2(self):
-        """Render FL2-PE fluorescence stream.
-
-        Dark background. Cells glow proportional to FL2 signal.
-        FL2+ cells (CD14-PE, monocytes) are bright.
-        FL2- cells are dim.
-        """
-        w, h = self.viewport_width, self.viewport_height
-        img = np.zeros((h, w), dtype=np.float32)
-
-        # Faint channel walls
-        ch_y0, ch_y1 = h // 4, 3 * h // 4
-        cv2.line(img, (0, ch_y0), (w, ch_y0), 30, 1)
-        cv2.line(img, (0, ch_y1), (w, ch_y1), 30, 1)
-
-        # Autofluorescence
-        noise_rng = np.random.default_rng(self._seed + 4000 + self._snap_count)
-        noise = noise_rng.normal(3, 1.5, (h, w)).astype(np.float32)
-        mask = np.zeros((h, w), dtype=bool)
-        mask[ch_y0:ch_y1, :] = True
-        img[mask] = np.clip(noise[mask], 0, 10)
-
-        for i, (x, y) in enumerate(self._batch_positions):
-            idx = self._batch_start + i
-            if idx >= len(self._sample_fl2):
-                break
-
-            fsc = self._sample_fsc[idx]
-            fl2 = self._sample_fl2[idx]
-
-            r = max(2, int(fsc / 60))
-            # FL2 brightness: scale 0-700 → 0-255
-            brightness = min(255, fl2 * 255 / 500)
-
-            cv2.circle(img, (int(x), int(y)), r, float(brightness), -1, cv2.LINE_AA)
-            if brightness > 100:
-                cv2.circle(img, (int(x), int(y)), r + 1,
-                           float(brightness * 0.3), 1, cv2.LINE_AA)
-
-        return np.clip(img, 0, 255).astype(np.uint8)
+    def _render_stream_fl2(self, exposure: float = 50.0, intensity: float = 100.0):
+        """Render realistic FL2-PE epifluorescence imaging flow frame."""
+        ev_ids = np.arange(self._batch_start, self._batch_end, dtype=np.int64)
+        return self._renderer.render_fl(
+            channel=2,
+            positions=self._batch_positions,
+            batch_start=self._batch_start,
+            sample_fsc=self._sample_fsc,
+            sample_ssc=self._sample_ssc,
+            sample_fl1=self._sample_fl1,
+            sample_fl2=self._sample_fl2,
+            sample_pop=self._sample_pop,
+            sample_is_doublet=self._sample_is_doublet,
+            sample_is_eos=self._sample_is_eos,
+            pair_meta=self._pair_meta,
+            snap_count=self._snap_count,
+            exposure=exposure,
+            intensity=intensity,
+            event_ids=ev_ids,
+        )
 
     def reset_collection(self):
         """Reset collected events (start fresh acquisition)."""
@@ -770,6 +1016,15 @@ class FlowCytometrySim:
         self._batch_start = 0
         self._batch_end = 0
         self._batch_positions = []
+        self._batch_snapped_modes = set()
+        self._stream_mode = False
+        self._stream_initialized = False
+        self._stream_next_id = 0
+        self._stream_ids = np.empty(0, dtype=np.int64)
+        self._stream_x = np.empty(0, dtype=np.float64)
+        self._stream_y = np.empty(0, dtype=np.float64)
+        self._stream_vx = np.empty(0, dtype=np.float64)
+        self._stream_time = 0.0
         # Re-shuffle sample for fresh order
         rng = np.random.default_rng(self._seed + 200)
         perm = rng.permutation(len(self._sample_fsc))
@@ -779,6 +1034,9 @@ class FlowCytometrySim:
         self._sample_fl1 = self._sample_fl1[perm]
         self._sample_fl2 = self._sample_fl2[perm]
         self._sample_pop = self._sample_pop[perm]
+        self._sample_is_eos = self._sample_is_eos[perm]
+        self._sample_is_doublet = self._sample_is_doublet[perm]
+        self._pair_meta = {k: v[perm] for k, v in self._pair_meta.items()}
 
     # ── Ground truth ──
 

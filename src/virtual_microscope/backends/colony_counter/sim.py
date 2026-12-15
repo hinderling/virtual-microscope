@@ -1,18 +1,18 @@
 """
-Colony Counter Simulator — Bacterial colonies on agar plates.
+Colony Counter Simulator — Photorealistic bacterial colonies on agar plates.
 
-Renders a top-down view of a petri dish with bacterial colonies.
-Fundamentally different from microscopy backends: macroscopic imaging,
-no stage movement, colony-level features instead of cell-level.
+Renders a top-down laboratory macro / GelDoc photograph of a polystyrene Petri
+dish with bacterial colonies on translucent agar.
 
 Applications:
   - Colony counting (transformation efficiency)
-  - Blue/white screening (X-gal, β-galactosidase)
+  - Blue/white screening (X-gal, β-galactosidase / lacZ)
+  - GFP fluorescence colony screening (blue-LED / UV transilluminator)
   - Antibiotic susceptibility (Kirby-Bauer disk diffusion)
   - Colony morphology classification
 
-Devices: Camera + Channel. Single zoom level, whole-plate view.
-World: 512×512 pixel camera image of a circular petri dish.
+Devices: Camera (RGB) + Channel + Shutter. Single zoom level, whole-plate view.
+World: 512×512×3 RGB camera image of a circular Petri dish.
 
 Plate types:
   - "spread": isolated colonies (dilution plating / transformation)
@@ -20,30 +20,86 @@ Plate types:
   - "lawn": confluent bacterial lawn (for disk diffusion / susceptibility)
 """
 
-import numpy as np
-import cv2
+from __future__ import annotations
+
 from typing import Optional
+import cv2
+import numpy as np
 
 
-# ── Agar plate color constants ──────────────────────────────────────────
-AGAR_LB = 200           # LB agar: pale beige (grayscale)
-AGAR_XGAL = 195         # X-gal agar: slightly bluer
-COLONY_WHITE = 240       # White colony (E. coli on LB)
-COLONY_CREAM = 225       # Cream colony (slightly off-white)
-COLONY_BLUE = 140        # Blue colony (β-gal+ on X-gal)
-# Confluent lawn: heavily turbid/opaque off-white. Real Kirby-Bauer
-# plates show ~30-50 gray-level contrast between confluent growth and
-# clear agar in inhibition zones; previous LAWN_COLOR=215 (only +15 vs
-# agar) was barely visible.
-LAWN_COLOR = 235         # Bacterial lawn: opaque off-white
-LAWN_CLEAR = 175         # Clear agar in inhibition zone (darker than untouched agar)
-PETRI_EDGE_GRAY = 160    # Plastic rim of petri dish
-DISC_COLOR = 245         # Antibiotic paper disc — bright white paper
-DISC_BORDER = 175        # Disc edge — slight shadow from disc thickness
+# ── Legacy grayscale constants (kept for API backwards compatibility) ───
+AGAR_LB = 200
+AGAR_XGAL = 195
+COLONY_WHITE = 240
+COLONY_CREAM = 225
+COLONY_BLUE = 140
+LAWN_COLOR = 235
+LAWN_CLEAR = 175
+PETRI_EDGE_GRAY = 160
+DISC_COLOR = 245
+DISC_BORDER = 175
+
+
+# ── Photometric RGB color palettes (empirically matched to lab macro photos) ──
+# Warm translucent backlit LB agar on matte dark bench
+_LB_AGAR_RGB = np.array([186.0, 170.0, 132.0], dtype=np.float32)
+_LB_AGAR_EDGE_RGB = np.array([156.0, 142.0, 108.0], dtype=np.float32)
+_LB_COLONY_CORE_RGB = np.array([242.0, 230.0, 196.0], dtype=np.float32)
+_LB_COLONY_RIM_RGB = np.array([214.0, 201.0, 168.0], dtype=np.float32)
+_LB_LAWN_RGB = np.array([222.0, 210.0, 180.0], dtype=np.float32)
+_LB_CLEAR_RGB = np.array([148.0, 135.0, 104.0], dtype=np.float32)
+
+# X-gal blue-white screening agar (warm translucent pale ivory-amber LB+X-gal gel,
+# matching real backlit blue-white screening plates with rich cerulean-teal LacZ+ domes)
+_XGAL_AGAR_RGB = np.array([182.0, 173.0, 146.0], dtype=np.float32)
+_XGAL_AGAR_EDGE_RGB = np.array([154.0, 147.0, 124.0], dtype=np.float32)
+_XGAL_WHITE_CORE_RGB = np.array([242.0, 234.0, 210.0], dtype=np.float32)
+_XGAL_WHITE_RIM_RGB = np.array([208.0, 200.0, 178.0], dtype=np.float32)
+_XGAL_BLUE_CORE_RGB = np.array([10.0, 92.0, 118.0], dtype=np.float32)
+_XGAL_BLUE_MID_RGB = np.array([68.0, 144.0, 156.0], dtype=np.float32)
+_XGAL_BLUE_RIM_RGB = np.array([198.0, 206.0, 192.0], dtype=np.float32)
+
+# Mode 1: Blue-white screening filter / cool backlit lightbox
+_BLUE_CH_AGAR_RGB = np.array([158.0, 168.0, 162.0], dtype=np.float32)
+_BLUE_CH_AGAR_EDGE_RGB = np.array([134.0, 144.0, 138.0], dtype=np.float32)
+_BLUE_CH_WHITE_CORE_RGB = np.array([240.0, 238.0, 224.0], dtype=np.float32)
+_BLUE_CH_WHITE_RIM_RGB = np.array([202.0, 208.0, 200.0], dtype=np.float32)
+_BLUE_CH_BLUE_CORE_RGB = np.array([12.0, 104.0, 148.0], dtype=np.float32)
+_BLUE_CH_BLUE_MID_RGB = np.array([62.0, 148.0, 172.0], dtype=np.float32)
+_BLUE_CH_BLUE_RIM_RGB = np.array([186.0, 210.0, 208.0], dtype=np.float32)
+
+# Mode 2: GFP fluorescence (GelDoc blue-LED transilluminator + green emission)
+_GFP_BENCH_RGB = np.array([4.5, 5.5, 4.5], dtype=np.float32)
+_GFP_AGAR_RGB = np.array([23.0, 44.0, 24.0], dtype=np.float32)
+_GFP_AGAR_EDGE_RGB = np.array([14.0, 28.0, 15.0], dtype=np.float32)
+_GFP_DIM_COLONY_RGB = np.array([36.0, 62.0, 34.0], dtype=np.float32)
+_GFP_POS_CORE_RGB = np.array([112.0, 250.0, 122.0], dtype=np.float32)
+_GFP_POS_RIM_RGB = np.array([40.0, 180.0, 50.0], dtype=np.float32)
+
+# Directional key light (upper-left overhead studio/lightbox illumination)
+_LIGHT_DIR = np.array([-0.50, -0.56, 0.66], dtype=np.float32)
+_LIGHT_DIR /= np.linalg.norm(_LIGHT_DIR)
+_HALF_DIR = _LIGHT_DIR + np.array([0.0, 0.0, 1.0], dtype=np.float32)
+_HALF_DIR /= np.linalg.norm(_HALF_DIR)
+
+
+def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
+    """Fast Gaussian blur for 2D or 3D float32 arrays via power-of-2 pyramid."""
+    if sigma <= 0.3:
+        return img
+    if sigma < 4.0:
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+    h, w = img.shape[:2]
+    k = 1 << int(np.log2(sigma / 2.0))
+    while k > 1 and (w % k or h % k):
+        k >>= 1
+    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
+    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
 class ColonySim:
-    """Simulates a bacterial colony plate for top-down imaging.
+    """Simulates a bacterial colony plate for top-down RGB imaging.
 
     Parameters
     ----------
@@ -57,9 +113,10 @@ class ColonySim:
         "spread" (isolated colonies), "streak" (quadrant streak),
         "lawn" (confluent bacterial lawn for disk diffusion testing).
     staining : str or None
-        None (plain LB), "xgal" (blue/white screening), "gfp" (GFP expression).
+        None (plain LB), "xgal" or "blue-white" (blue/white lacZ screening),
+        "gfp" (GFP fluorescence expression).
     blue_fraction : float
-        Fraction of colonies that are blue (for X-gal). 0.0-1.0.
+        Fraction of colonies that are blue (for X-gal / blue-white). 0.0-1.0.
     zone_discs : list or None
         List of dicts with {x, y, radius, antibiotic, disc_radius} for
         zones of inhibition. radius = zone of inhibition radius in pixels.
@@ -94,6 +151,7 @@ class ColonySim:
         self.plate_type = plate_type
         self.distribution = distribution  # "random", "clustered", "regular"
         self.staining = staining
+        self._is_xgal = staining in ("xgal", "blue-white")
         self.blue_fraction = blue_fraction
         self.zone_discs = zone_discs or []
         self.satellite_fraction = satellite_fraction
@@ -112,18 +170,23 @@ class ColonySim:
         self.cx = self.width // 2
         self.cy = self.height // 2
 
-        # Mode: 0=BF, 1=blue channel (X-gal), 2=GFP fluorescence
+        # Mode: 0=BF/plate-image, 1=blue-channel (X-gal), 2=GFP fluorescence
         self.mode = 0
 
-        # Camera properties (match other backends)
+        # Camera properties (true RGB camera sensor)
+        self.rgb_mode = True
         self.pixel_dtype = np.uint8
         self.camera_offset = [0, 0]
         self.objective_state = 0  # single zoom
+        self.focal_plane = 0.0    # Z-focus defocus offset (0.0 = sharp focus)
         self.state_devices = {}   # populated by bridge.update_state()
 
-        # Colony data
-        self._colonies = []  # list of dicts
-        self._streak_paths = []  # populated by _generate_streak_colonies
+        # Sensor noise RNG (deterministic per seed, fresh noise each snap)
+        self._sensor_rng = np.random.default_rng(seed + 104729)
+
+        # Colony data (preserve exact RNG draw order for ground-truth parity)
+        self._colonies = []
+        self._streak_paths = []
         self._generate_colonies()
         if self.satellite_fraction > 0:
             self._add_satellite_colonies()
@@ -132,27 +195,96 @@ class ColonySim:
         if self.dynamic:
             for c in self._colonies:
                 c["initial_radius"] = c["radius"]
-                # Per-colony growth rate variation (±30%)
                 c["growth_rate"] = self.growth_rate * self.rng.uniform(0.7, 1.3)
-                # v5: maturity-modulated brightness applies from t=0,
-                # not just after the first step(). Without this, the
-                # pre-step render shows colonies at their full
-                # uniform-random brightness while post-step applies
-                # the scaling — a visible "first-frame brighter than
-                # second-frame" artefact. _base_brightness is the
-                # mature reference; apparent brightness at any time
-                # is base * (0.60 + 0.40 * mature_frac).
                 c["_base_brightness"] = c["brightness"]
                 mf = float(np.clip(c["radius"] / self.max_colony_radius, 0.0, 1.0))
                 c["brightness"] = c["_base_brightness"] * (0.60 + 0.40 * mf)
 
+        # Precompute shared polar coordinate grids & static caches
+        self._init_geometry_grids()
+        self._shape_param_cache: dict[int, tuple] = {}
+        self._static_bg_cache: dict[int, np.ndarray] = {}
+        self._clean_frame_cache: dict[int, np.ndarray] = {}
 
-        # Pre-render plates
-        self._bf_image = None
-        self._blue_image = None
-        self._gfp_image = None
-        self._dirty = True
-        self._render_all()
+        # Legacy image attributes populated lazily / for mode 0
+        self._bf_image: Optional[np.ndarray] = None
+        self._blue_image: Optional[np.ndarray] = None
+        self._gfp_image: Optional[np.ndarray] = None
+        self._dirty = False
+
+        # Pre-warm mode 0 so first snap is instant
+        self._get_clean_frame(0)
+
+    # ── Geometry grids & static plate caching ───────────────────────────
+
+    def _init_geometry_grids(self) -> None:
+        """Precompute 512×512 polar & lighting maps once per sim instance."""
+        yy, xx = np.mgrid[0:self.height, 0:self.width].astype(np.float32)
+        dx = xx - float(self.cx)
+        dy = yy - float(self.cy)
+        self._dx = dx
+        self._dy = dy
+        self._r_px = np.hypot(dx, dy)
+        self._theta = np.arctan2(dy, dx)
+        self._r_norm = self._r_px / max(1.0, float(self.plate_radius))
+
+        # Subtle uneven lightbox / overhead illumination map (fixed per plate)
+        rng_illum = np.random.RandomState(self.seed + 51001)
+        ox = float(rng_illum.uniform(-0.14, 0.14))
+        oy = float(rng_illum.uniform(-0.14, 0.14))
+        nx = dx / max(1.0, float(self.plate_radius))
+        ny = dy / max(1.0, float(self.plate_radius))
+        # Soft vignette + slight off-center illumination hotspot
+        d2 = (nx - ox) ** 2 + (ny - oy) ** 2
+        self._illum_map = np.clip(1.04 - 0.11 * d2, 0.78, 1.06).astype(np.float32)
+        # Subtle directional overhead gradient (upper-left slightly brighter)
+        self._dir_grad = np.clip(
+            1.0 - 0.055 * (nx * 0.7 + ny * 0.7), 0.90, 1.08
+        ).astype(np.float32)
+
+        # Shared organic agar micro-texture & gentle pour ripples (cached once)
+        rng_tex = np.random.RandomState(self.seed + 9000)
+        low_var = rng_tex.normal(0.0, 1.0, (12, 12)).astype(np.float32)
+        low_var = cv2.resize(
+            low_var, (self.width, self.height), interpolation=cv2.INTER_CUBIC
+        )
+        mid_var = rng_tex.normal(0.0, 1.0, (64, 64)).astype(np.float32)
+        mid_var = cv2.resize(
+            mid_var, (self.width, self.height), interpolation=cv2.INTER_LINEAR
+        )
+        fine_var = rng_tex.normal(0.0, 1.0, (self.height, self.width)).astype(np.float32)
+        fine_var = cv2.GaussianBlur(fine_var, (0, 0), 0.70)
+        self._agar_texture = (
+            low_var * 1.4 + mid_var * 0.75 + fine_var * 0.95
+        ).astype(np.float32)
+
+        # Tiny occasional micro-condensation / agar bubbles (very subtle, realistic lab gel)
+        self._condensation = np.zeros((self.height, self.width), dtype=np.float32)
+        n_specks = int(rng_tex.randint(28, 56))
+        for _ in range(n_specks):
+            ang = rng_tex.uniform(0.0, 2.0 * np.pi)
+            rr = rng_tex.uniform(0.10, 0.96) * self.plate_radius
+            sx = int(self.cx + rr * np.cos(ang))
+            sy = int(self.cy + rr * np.sin(ang))
+            if 2 <= sx < self.width - 2 and 2 <= sy < self.height - 2:
+                amp = float(rng_tex.uniform(3.5, 11.5))
+                cv2.circle(self._condensation, (sx, sy), 1, amp, -1)
+        self._condensation = cv2.GaussianBlur(self._condensation, (0, 0), 0.85)
+
+        # Reusable smooth colony biofilm micro-grain field (avoids per-colony RNG!)
+        col_g = rng_tex.normal(0.0, 1.0, (128, 128)).astype(np.float32)
+        self._colony_microtex = cv2.resize(
+            col_g, (self.width, self.height), interpolation=cv2.INTER_CUBIC
+        )
+
+        # Bench matte micro-grain
+        bench_grain = rng_tex.normal(0.0, 1.6, (self.height, self.width)).astype(np.float32)
+        self._bench_grain = cv2.GaussianBlur(bench_grain, (0, 0), 0.55)
+
+        # Dish molding lug phase
+        self._lug_phase = float(rng_tex.uniform(0.0, 2.0 * np.pi / 3.0))
+
+    # ── Colony generation (exact ground-truth & RNG contract preserved) ─
 
     def _generate_colonies(self):
         """Generate colony positions, sizes, and properties."""
@@ -178,15 +310,9 @@ class ColonySim:
         min_r, max_r = self.colony_size_range
         radius = min_r + self.rng.lognormal(0.5, 0.6)
         radius = np.clip(radius, min_r, max_r)
-        is_blue = self.staining == "xgal" and self.rng.random() < self.blue_fraction
+        is_blue = self._is_xgal and self.rng.random() < self.blue_fraction
         has_gfp = self.staining == "gfp" and self.rng.random() < 0.5
         morphology = self._assign_morphology(radius)
-        # v5: widen brightness range to 0.70–1.05 (was 0.85–1.0). Real
-        # plates show substantial colony-to-colony variation in apparent
-        # brightness due to differences in age, inoculum size, and
-        # opacity (Wikipedia colonial morphology, Hudson 2024 colony-
-        # morphology guide). The previous narrow band rendered all
-        # similar-radius colonies as nearly-identical bright disks.
         brightness = self.rng.uniform(0.70, 1.05)
         return {
             "x": float(x), "y": float(y), "radius": float(radius),
@@ -195,15 +321,7 @@ class ColonySim:
         }
 
     def _check_overlap(self, x, y, radius):
-        """Return True if (x, y, radius) overlaps existing colonies or zones.
-
-        v5: removed the +2 px forced gap between colonies. The buffer
-        produced Matérn-III-style uniformity (NN-CV ~0.2) which an
-        agent reads as "synthetic". Real spread plates show 5-10% of
-        colonies touching or fused at the rim from random CFU
-        placement; allowing tangent contact restores the clustered-
-        Poisson appearance.
-        """
+        """Return True if (x, y, radius) overlaps existing colonies or zones."""
         for c in self._colonies:
             dist = np.sqrt((x - c["x"]) ** 2 + (y - c["y"]) ** 2)
             if dist < radius + c["radius"]:
@@ -241,17 +359,11 @@ class ColonySim:
         self.n_colonies = len(self._colonies)
 
     def _generate_clustered_colonies(self):
-        """Clustered placement — colonies near a few parent positions.
-
-        Models nutrient hotspots or localized contamination.  Produces a
-        Thomas cluster process: Poisson parent points, each surrounded by
-        a Gaussian daughter scatter.
-        """
+        """Clustered placement — Thomas cluster process."""
         min_r, max_r = self.colony_size_range
         n_clusters = max(3, self.n_colonies // 15)
-        cluster_sigma = 30.0  # px spread around each parent
+        cluster_sigma = 30.0
 
-        # Place cluster parents within plate
         parents = []
         for _ in range(n_clusters):
             angle = self.rng.uniform(0, 2 * np.pi)
@@ -266,7 +378,6 @@ class ColonySim:
         for _ in range(max_attempts):
             if placed >= self.n_colonies:
                 break
-            # Pick a random parent
             px, py = parents[self.rng.randint(0, len(parents))]
             x = px + self.rng.normal(0, cluster_sigma)
             y = py + self.rng.normal(0, cluster_sigma)
@@ -281,19 +392,12 @@ class ColonySim:
         self.n_colonies = len(self._colonies)
 
     def _generate_regular_colonies(self):
-        """Regular (inhibitory) placement — quasi-hexagonal spacing.
-
-        Models competitive exclusion where colonies suppress neighbours
-        via nutrient depletion.  Uses a jittered hexagonal grid, then
-        prunes to fit the target count and plate boundary.
-        """
+        """Regular (inhibitory) placement — quasi-hexagonal spacing."""
         min_r, max_r = self.colony_size_range
-        # Compute grid spacing from target count and plate area
         plate_area = np.pi * self.plate_radius ** 2
         area_per_colony = plate_area / max(1, self.n_colonies)
-        spacing = np.sqrt(area_per_colony / 0.9)  # hex packing factor
+        spacing = np.sqrt(area_per_colony / 0.9)
 
-        # Generate hex grid positions
         candidates = []
         row = 0
         y = self.cy - self.plate_radius + spacing * 0.5
@@ -302,22 +406,19 @@ class ColonySim:
             x = self.cx - self.plate_radius + offset + spacing * 0.5
             while x < self.cx + self.plate_radius:
                 if self._in_plate(x, y, margin=max_r + 5):
-                    # Small jitter for realism (±15% of spacing)
                     jx = x + self.rng.uniform(-0.15, 0.15) * spacing
                     jy = y + self.rng.uniform(-0.15, 0.15) * spacing
                     if self._in_plate(jx, jy, margin=max_r + 5):
                         candidates.append((jx, jy))
                 x += spacing
-            y += spacing * 0.866  # hex row height = spacing * sqrt(3)/2
+            y += spacing * 0.866
             row += 1
 
-        # Randomly subsample to target count
         self.rng.shuffle(candidates)
         candidates = candidates[:self.n_colonies]
 
         for idx, (x, y) in enumerate(candidates):
             col = self._place_colony(x, y, idx)
-            # Override: regular plates tend to have more uniform sizes
             col["radius"] = float(np.clip(
                 self.rng.normal((min_r + max_r) / 2, (max_r - min_r) * 0.15),
                 min_r, max_r))
@@ -326,40 +427,20 @@ class ColonySim:
         self.n_colonies = len(self._colonies)
 
     def _generate_streak_colonies(self):
-        """Generate colonies + streak loop trajectories in quadrant pattern.
-
-        A real quadrant-streak plate shows continuous bacterial mats along
-        the path of the inoculation loop, not just scattered points.
-        Density falls dramatically across quadrants because each quadrant
-        is inoculated by 1-3 strokes that *cross back* into the previous
-        quadrant before moving on.
-
-        Stores streak path polylines in self._streak_paths for rendering
-        in _render_bf(); also generates isolated colonies that grew along
-        the loop trajectory + a few that drifted off (true single-clone
-        isolates, dominant in Q3-Q4).
-        """
+        """Generate colonies + streak loop trajectories in quadrant pattern."""
         min_r, max_r = self.colony_size_range
 
-        # 4 quadrants with decreasing density
         quadrant_angles = [
             (0, np.pi / 2),
             (np.pi / 2, np.pi),
             (np.pi, 3 * np.pi / 2),
             (3 * np.pi / 2, 2 * np.pi),
         ]
-        densities = [0.6, 0.3, 0.15, 0.05]  # colonies per attempt
+        densities = [0.6, 0.3, 0.15, 0.05]
 
-        # ── Build streak paths (polylines) ───────────────────────────────
-        # Each quadrant has 2-4 sweep strokes traced by the loop. Real
-        # streaks are smooth, gently curved arcs (a thin metal loop
-        # rotated about a wrist pivot), not zig-zag lines. Each stroke
-        # picks up inoculum from the previous quadrant and sweeps inward
-        # then outward in a Z-shape.
         self._streak_paths = []
-        # Per-quadrant turbidity: Q1 confluent → Q4 invisible mat
-        path_intensities = [222, 215, 208, 0]  # 0 = no visible mat
-        path_widths      = [10, 6, 3, 0]       # px
+        path_intensities = [222, 215, 208, 0]
+        path_widths = [10, 6, 3, 0]
 
         for qi, (a_start, a_end) in enumerate(quadrant_angles):
             if path_widths[qi] <= 0:
@@ -367,18 +448,13 @@ class ColonySim:
             n_strokes = self.rng.randint(3, 5)
             prev_a_mid = (quadrant_angles[(qi - 1) % 4][0]
                           + quadrant_angles[(qi - 1) % 4][1]) / 2
-            for s in range(n_strokes):
-                # Each stroke is a smooth arc from a pickup point in the
-                # previous quadrant, sweeping across the current quadrant.
+            for _ in range(n_strokes):
                 pickup_a = prev_a_mid + self.rng.uniform(-0.25, 0.25)
                 pickup_r = self.rng.uniform(0.55, 0.85) * (self.plate_radius - 20)
                 end_a = self.rng.uniform(a_start + 0.1, a_end - 0.1)
                 end_r = self.rng.uniform(0.55, 0.88) * (self.plate_radius - 20)
-                # Curvature: arc bends through a control point at ~mid-radius
                 ctrl_a = (pickup_a + end_a) / 2 + self.rng.uniform(-0.15, 0.15)
                 ctrl_r = self.rng.uniform(0.30, 0.55) * (self.plate_radius - 20)
-                # Sample a quadratic Bezier in polar coords (smoother than
-                # raw angular sweep) → returns smooth arc, not zig-zag.
                 n_pts = 18
                 pts = []
                 for k in range(n_pts + 1):
@@ -390,7 +466,6 @@ class ColonySim:
                     rr = (one_t * one_t * pickup_r
                           + 2 * one_t * t * ctrl_r
                           + t * t * end_r)
-                    # Tiny per-point jitter to break perfect Bezier
                     aa += self.rng.normal(0, 0.012)
                     rr += self.rng.normal(0, 1.5)
                     pts.append((self.cx + rr * np.cos(aa),
@@ -399,12 +474,9 @@ class ColonySim:
                     "pts": np.array(pts, dtype=np.int32),
                     "intensity": path_intensities[qi],
                     "width": path_widths[qi],
+                    "quadrant": qi,
                 })
 
-        # ── Isolated / on-path colonies ─────────────────────────────────
-        # In Q1-Q2 most colonies are buried in the mat; in Q3-Q4 they're
-        # the dominant feature. Place colonies along the streak paths
-        # plus some scattered drift.
         for qi, (a_start, a_end) in enumerate(quadrant_angles):
             n_target = max(3, int(self.n_colonies * densities[qi]))
             placed = 0
@@ -412,9 +484,7 @@ class ColonySim:
                 if placed >= n_target:
                     break
 
-                # 70% along a path, 30% scattered drift
                 if self._streak_paths and self.rng.random() < 0.7:
-                    # Pick a path in this quadrant if any
                     qpaths = [p for p in self._streak_paths
                               if p["intensity"] > 0
                               and self._point_in_quadrant(p["pts"][-1],
@@ -423,7 +493,6 @@ class ColonySim:
                         path = qpaths[self.rng.randint(0, len(qpaths))]
                         idx = self.rng.randint(0, len(path["pts"]))
                         bx, by = path["pts"][idx]
-                        # Jitter perpendicular to path
                         x = bx + self.rng.normal(0, path["width"] * 0.7)
                         y = by + self.rng.normal(0, path["width"] * 0.7)
                     else:
@@ -442,7 +511,6 @@ class ColonySim:
                 radius = min_r + self.rng.exponential(1.5)
                 radius = np.clip(radius, min_r, max_r * (1.0 - qi * 0.15))
 
-                # Check overlap
                 ok = True
                 for c in self._colonies:
                     dist = np.sqrt((x - c["x"]) ** 2 + (y - c["y"]) ** 2)
@@ -452,11 +520,10 @@ class ColonySim:
                 if not ok:
                     continue
 
-                # Must stay inside dish
                 if not self._in_plate(x, y, margin=max_r + 5):
                     continue
 
-                is_blue = self.staining == "xgal" and self.rng.random() < self.blue_fraction
+                is_blue = self._is_xgal and self.rng.random() < self.blue_fraction
                 has_gfp = self.staining == "gfp" and self.rng.random() < 0.5
 
                 self._colonies.append({
@@ -476,45 +543,34 @@ class ColonySim:
     @staticmethod
     def _point_in_quadrant(pt, a_start, a_end):
         """Return True if pt = (x, y) lies inside the angular wedge."""
-        # Plate centered at (256, 256) by construction
         dx = pt[0] - 256
         dy = pt[1] - 256
         a = np.arctan2(dy, dx) % (2 * np.pi)
         return a_start <= a <= a_end
 
     def _generate_lawn_edge_colonies(self):
-        """Generate visible individual colonies at zone boundaries.
-
-        On lawn plates, the confluent growth is rendered as texture.
-        At the edge of inhibition zones, individual colonies may be visible
-        where growth is just barely possible (resistant mutants or MIC boundary).
-        These are sparse, small colonies that help define the zone edge.
-        """
+        """Generate visible individual colonies at zone boundaries."""
         for disc in self.zone_discs:
             zone_r = disc["radius"]
             dx, dy = disc["x"], disc["y"]
-            # Place 5-15 small colonies at the zone boundary
             n_edge = self.rng.randint(5, 16)
             for _ in range(n_edge * 5):
                 if len([c for c in self._colonies
-                        if np.sqrt((c["x"]-dx)**2 + (c["y"]-dy)**2) > zone_r - 5]) >= n_edge:
+                        if np.sqrt((c["x"] - dx) ** 2 + (c["y"] - dy) ** 2) > zone_r - 5]) >= n_edge:
                     break
                 angle = self.rng.uniform(0, 2 * np.pi)
-                # Place just outside the zone radius (within 5px of boundary)
                 r_pos = zone_r + self.rng.uniform(-3, 8)
                 x = dx + r_pos * np.cos(angle)
                 y = dy + r_pos * np.sin(angle)
 
-                # Must be within dish
-                if np.sqrt((x - self.cx)**2 + (y - self.cy)**2) > self.plate_radius - 5:
+                if np.sqrt((x - self.cx) ** 2 + (y - self.cy) ** 2) > self.plate_radius - 5:
                     continue
 
-                # Must not be inside another zone
                 in_other_zone = False
                 for other in self.zone_discs:
                     if other is disc:
                         continue
-                    d = np.sqrt((x - other["x"])**2 + (y - other["y"])**2)
+                    d = np.sqrt((x - other["x"]) ** 2 + (y - other["y"]) ** 2)
                     if d < other["radius"] - 3:
                         in_other_zone = True
                         break
@@ -533,30 +589,24 @@ class ColonySim:
         self.n_colonies = len(self._colonies)
 
     def _add_satellite_colonies(self):
-        """Add tiny satellite colonies near some existing colonies.
-
-        Satellites are very small (1-2px) and appear 2-6px from parent.
-        Common in some species (e.g., Proteus, Clostridium).
-        """
+        """Add tiny satellite colonies near some existing colonies."""
         parents = [c for c in self._colonies
                    if self.rng.random() < self.satellite_fraction and c["radius"] > 4]
         for parent in parents:
-            n_sat = self.rng.randint(1, 4)  # 1-3 satellites
+            n_sat = self.rng.randint(1, 4)
             for _ in range(n_sat):
                 angle = self.rng.uniform(0, 2 * np.pi)
                 gap = parent["radius"] + self.rng.uniform(2, 6)
                 sx = parent["x"] + gap * np.cos(angle)
                 sy = parent["y"] + gap * np.sin(angle)
 
-                # Check within dish
-                dist_center = np.sqrt((sx - self.cx)**2 + (sy - self.cy)**2)
+                dist_center = np.sqrt((sx - self.cx) ** 2 + (sy - self.cy) ** 2)
                 if dist_center > self.plate_radius - 5:
                     continue
 
-                # Check not in zone
                 in_zone = False
                 for disc in self.zone_discs:
-                    d = np.sqrt((sx - disc["x"])**2 + (sy - disc["y"])**2)
+                    d = np.sqrt((sx - disc["x"]) ** 2 + (sy - disc["y"]) ** 2)
                     if d < disc["radius"]:
                         in_zone = True
                         break
@@ -585,509 +635,769 @@ class ColonySim:
             choices = ["circular", "irregular", "spreading"]
             return self.rng.choice(choices, p=[0.3, 0.4, 0.3])
 
-    def _render_all(self):
-        """Pre-render all channels."""
-        self._bf_image = self._render_bf()
-        if self.staining == "xgal":
-            self._blue_image = self._render_xgal()
-        if self.staining == "gfp":
-            self._gfp_image = self._render_gfp()
+    # ── Static Petri Dish + Agar Background Rendering (cached per mode) ──
 
-    def _render_bf(self):
-        """Render brightfield (transmitted light) view of plate."""
-        img = np.full((self.height, self.width), AGAR_LB, dtype=np.uint8)
+    def _get_static_bg(self, mode: int) -> np.ndarray:
+        """Build (or return cached) static bench + Petri dish rim + agar base."""
+        if mode in self._static_bg_cache:
+            return self._static_bg_cache[mode]
 
-        # Petri dish mask
-        dish_mask = np.zeros((self.height, self.width), dtype=np.uint8)
-        cv2.circle(dish_mask, (self.cx, self.cy), self.plate_radius, 255, -1)
+        if mode == 2:
+            bg = self._build_static_gfp_bg()
+        else:
+            bg = self._build_static_plate_bg(mode)
 
-        # Agar texture: grain + radial gradient (uneven pour)
-        rng_tex = np.random.RandomState(self.seed + 9000)
-        texture = rng_tex.normal(0, 2.5, (self.height, self.width))
-        # Slight radial gradient — agar slightly thicker in center (brighter)
-        Y, X = np.ogrid[:self.height, :self.width]
-        rdist = np.sqrt((X - self.cx) ** 2 + (Y - self.cy) ** 2).astype(np.float32)
-        rdist /= max(1, self.plate_radius)
-        # Off-center pour: gradient shifted by a random offset
-        ox = rng_tex.uniform(-0.15, 0.15)
-        oy = rng_tex.uniform(-0.15, 0.15)
-        pour_dist = np.sqrt(((X / self.width - 0.5 - ox)) ** 2 +
-                            ((Y / self.height - 0.5 - oy)) ** 2)
-        pour_gradient = -5.0 * pour_dist  # center brighter by ~3-5 gray levels
-        texture += pour_gradient
-        img = np.clip(img.astype(np.float32) + texture, 0, 255).astype(np.uint8)
+        self._static_bg_cache[mode] = bg
+        return bg
 
-        # Bacterial lawn for "lawn" plate type (Kirby-Bauer background)
-        if self.plate_type == "lawn":
-            self._render_lawn(img, dish_mask)
-
-        # Petri dish edge (plastic rim)
-        cv2.circle(img, (self.cx, self.cy), self.plate_radius + 4, PETRI_EDGE_GRAY, 8)
-
-        # Outside dish = dark (bench surface)
-        outside = dish_mask == 0
-        img[outside] = 40
-
-        # Zone of inhibition discs (antibiotic paper)
-        for disc in self.zone_discs:
-            self._draw_disc(img, disc)
-
-        # Streak loop trajectories (rendered under colonies)
-        if self._streak_paths:
-            self._draw_streak_paths(img)
-
-        # Draw individual colonies (for spread/streak plates)
-        for c in self._colonies:
-            self._draw_colony_bf(img, c)
-
-        # Soft optical blur — real plate photography is captured at low NA
-        # with imperfect focus across a curved meniscus. A small gaussian
-        # softens the cv2.circle pixel staircase and turns the bright
-        # halos into realistic refraction glow.
-        img = cv2.GaussianBlur(img, (0, 0), sigmaX=0.7, sigmaY=0.7)
-
-        # Light vignetting
-        Y, X = np.ogrid[:self.height, :self.width]
-        dist = np.sqrt((X - self.cx) ** 2 + (Y - self.cy) ** 2) / self.plate_radius
-        vignette = 1.0 - 0.08 * dist ** 2
-        img = np.clip(img.astype(np.float32) * vignette, 0, 255).astype(np.uint8)
-
-        return img
-
-    def _render_lawn(self, img, dish_mask):
-        """Render a confluent bacterial lawn over the agar.
-
-        Real Kirby-Bauer plates have a turbid, opaque off-white lawn with
-        ~30-50 gray-level contrast against clear (zone-of-inhibition)
-        agar.  The lawn is patchy at 1-3 mm scales (uneven swab pressure
-        and wrist motion when spreading) and stippled at sub-mm scales
-        (individual confluent microcolonies).  Zone edges are not sharp:
-        antibiotic concentration falls off log-linearly with distance,
-        producing a 10-25 px gradient where growth thins out.
+    def _build_static_plate_bg(self, mode: int) -> np.ndarray:
+        """Render photorealistic dark bench, double-walled polystyrene Petri
+        dish rim, curved agar meniscus, translucent agar, optional lawn & discs.
         """
-        rng_lawn = np.random.RandomState(self.seed + 9500)
+        h, w = self.height, self.width
+        r_px = self._r_px
+        theta = self._theta
+        R = float(self.plate_radius)
+        dr = r_px - R  # 0 at agar inner edge; +16 at outer lid wall
 
-        # Base lawn — heavily opaque
-        lawn = np.full_like(img, LAWN_COLOR, dtype=np.float32)
+        # Select agar palette
+        if mode == 1:
+            agar_center = _BLUE_CH_AGAR_RGB
+            agar_edge = _BLUE_CH_AGAR_EDGE_RGB
+            bench_tl = np.array([46.0, 50.0, 56.0], dtype=np.float32)
+            bench_br = np.array([14.0, 15.0, 18.0], dtype=np.float32)
+        elif self._is_xgal:
+            agar_center = _XGAL_AGAR_RGB
+            agar_edge = _XGAL_AGAR_EDGE_RGB
+            bench_tl = np.array([54.0, 57.0, 62.0], dtype=np.float32)
+            bench_br = np.array([15.0, 16.0, 18.0], dtype=np.float32)
+        else:
+            agar_center = _LB_AGAR_RGB
+            agar_edge = _LB_AGAR_EDGE_RGB
+            bench_tl = np.array([68.0, 71.0, 75.0], dtype=np.float32)
+            bench_br = np.array([16.0, 16.5, 17.0], dtype=np.float32)
 
-        # Sub-mm stipple — individual microcolonies in the confluent mat
-        stipple = rng_lawn.normal(0, 5.0, img.shape)
-        lawn += stipple
+        # 1. Matte dark laboratory bench / lightbox surround
+        diag = np.clip(0.5 - 0.55 * (self._dx + self._dy) / float(w), 0.0, 1.0)
+        bench = bench_br[None, None, :] + diag[:, :, None] * (bench_tl - bench_br)[None, None, :]
+        bench += self._bench_grain[:, :, None]
 
-        # Mid-scale patchiness — uneven swab spreading (3-10 mm patches)
-        mid = rng_lawn.normal(0, 1.0, (32, 32))
-        mid = cv2.resize(mid, (self.width, self.height),
-                         interpolation=cv2.INTER_CUBIC)
-        lawn += mid * 6.0
+        # Soft cast shadow of the Petri dish on the lower-right bench
+        sh_dist = np.hypot(self._dx - 6.0, self._dy - 7.0)
+        R_outer = R + 16.5
+        dish_shadow = 1.0 - 0.58 * np.exp(-np.maximum(0.0, sh_dist - (R_outer - 2.0)) ** 2 / 48.0)
+        dish_shadow = np.where(r_px > R_outer - 1.0, dish_shadow, 1.0)
+        bench *= dish_shadow[:, :, None]
 
-        # Streak marks from the cotton swab — long faint linear features
-        # crossing the dish at random angles. These are characteristic of
-        # spread-and-rotate swabbing technique.
-        for _ in range(rng_lawn.randint(3, 7)):
-            angle = rng_lawn.uniform(0, 2 * np.pi)
-            offset = rng_lawn.uniform(-self.plate_radius * 0.6,
-                                       self.plate_radius * 0.6)
-            # Line equation: x*cos + y*sin = c
-            Y, X = np.ogrid[:self.height, :self.width]
-            d = (X - self.cx) * np.cos(angle) + (Y - self.cy) * np.sin(angle) - offset
-            # Soft band ±3 px wide, +4 to +8 brightness
-            streak = np.exp(-(d / 4.0) ** 2) * rng_lawn.uniform(4, 8)
-            lawn += streak
+        # 2. Translucent agar interior (r <= R + 3)
+        r_frac = np.clip(self._r_norm, 0.0, 1.0)
+        # Smooth radial depth shading (slightly brighter warm center, cooler/darker near wall)
+        edge_t = r_frac ** 2.2
+        agar = (
+            agar_center[None, None, :] * (1.0 - edge_t[:, :, None])
+            + agar_edge[None, None, :] * edge_t[:, :, None]
+        )
+        # Apply subtle uneven illumination + overhead directional gradient + pour texture
+        agar *= (self._illum_map * self._dir_grad)[:, :, None]
+        agar += self._agar_texture[:, :, None]
+        # Ultra-delicate condensation sheen
+        agar += self._condensation[:, :, None] * np.array([0.85, 0.85, 0.80], dtype=np.float32)
 
-        # Build zone mask: 0 inside inhibition zone (clear agar), 1 in
-        # full lawn. Antibiotic diffusion gives a 15-25 px transition.
-        zone_mask = np.ones((self.height, self.width), dtype=np.float32)
-        Y, X = np.ogrid[:self.height, :self.width]
+        # Curved agar meniscus near the inner wall (dr in [-10, +3])
+        light_ang = np.arctan2(-0.56, -0.50)  # upper-left key light angle
+        ang_cos = np.cos(theta - light_ang)
+        ang_caustic = 0.45 + 0.35 * ang_cos + 0.25 * np.cos(2.0 * (theta - light_ang))
+        ang_caustic_pos = np.clip(ang_caustic, 0.0, 1.35)
+        meniscus_dark = np.exp(-((dr + 6.0) / 4.2) ** 2) * 10.0
+        meniscus_glow = np.exp(-((dr + 0.4) / 2.6) ** 2) * (16.0 + 30.0 * ang_caustic_pos)
+        agar -= meniscus_dark[:, :, None]
+        agar += meniscus_glow[:, :, None] * np.array([1.06, 1.00, 0.88], dtype=np.float32)
+
+        # Optional confluent bacterial lawn (Kirby-Bauer disk diffusion)
+        if self.plate_type == "lawn":
+            agar = self._apply_lawn_rgb(agar, mode)
+
+        # 3. Composite agar inside dish over dark bench
+        inside_alpha = np.clip((R + 3.0 - r_px) * 0.65, 0.0, 1.0)
+        img = bench * (1.0 - inside_alpha[:, :, None]) + agar * inside_alpha[:, :, None]
+
+        # 4. Refracting translucent double-walled clear polystyrene Petri dish rim
+        # Inner wall transmits warm agar glow; outer lid skirt transmits darker bench
+        wall_band = np.clip((dr - 0.5) / 1.8, 0.0, 1.0) * np.clip((17.2 - dr) / 1.4, 0.0, 1.0)
+        inner_wall_w = np.clip((8.5 - dr) / 6.5, 0.0, 1.0)
+        # Subtle 3-point molding/stacking lugs on outer lid wall
+        lug = np.exp(-((np.sin(1.5 * (theta - self._lug_phase))) ** 2) / 0.0022)
+        lug_band = np.exp(-((dr - 12.0) / 2.2) ** 2) * lug
+
+        if mode == 1:
+            plastic_inner = np.array([134.0, 144.0, 138.0], dtype=np.float32)
+            plastic_outer = np.array([88.0, 93.0, 94.0], dtype=np.float32)
+            spec_tint = np.array([0.97, 1.01, 1.04], dtype=np.float32)
+        elif self._is_xgal:
+            plastic_inner = np.array([152.0, 146.0, 126.0], dtype=np.float32)
+            plastic_outer = np.array([94.0, 93.0, 88.0], dtype=np.float32)
+            spec_tint = np.array([1.02, 1.01, 0.97], dtype=np.float32)
+        else:
+            plastic_inner = np.array([154.0, 143.0, 118.0], dtype=np.float32)
+            plastic_outer = np.array([94.0, 92.0, 85.0], dtype=np.float32)
+            spec_tint = np.array([1.03, 1.01, 0.96], dtype=np.float32)
+
+        plastic_col = (
+            plastic_outer[None, None, :] * (1.0 - inner_wall_w[:, :, None])
+            + plastic_inner[None, None, :] * inner_wall_w[:, :, None]
+        ) * (0.72 + 0.34 * ang_caustic_pos[:, :, None])
+        wall_alpha = wall_band * 0.62
+        img = img * (1.0 - wall_alpha[:, :, None]) + plastic_col * wall_alpha[:, :, None]
+
+        # Soft glassy optical refraction bands (asymmetric, natural clear plastic):
+        # (a) Gentle refraction crease at agar-wall junction (dr ≈ 3.2)
+        groove_in = np.exp(-((dr - 3.2) / 1.3) ** 2) * 0.22
+        img *= (1.0 - groove_in[:, :, None])
+
+        # (b) Inner base-dish wall glassy reflection arc (dr ≈ 5.6)
+        spec_inner = np.exp(-((dr - 5.6) / 1.45) ** 2) * (18.0 + 48.0 * ang_caustic_pos)
+        # (c) Air gap shadow between base wall & lid skirt (dr ≈ 8.8)
+        groove_mid = np.exp(-((dr - 8.8) / 1.35) ** 2) * 0.28
+        img *= (1.0 - groove_mid[:, :, None])
+
+        # (d) Outer lid inner-wall reflection (dr ≈ 11.8)
+        ang_lid = np.clip(0.32 + 0.42 * np.cos(theta - light_ang) + 0.32 * np.cos(2.0 * (theta - light_ang)), 0.0, 1.3)
+        spec_mid = np.exp(-((dr - 11.8) / 1.4) ** 2) * (14.0 + 42.0 * ang_lid)
+        # (e) Soft dark bevel just inside outer lip (dr ≈ 14.0)
+        groove_out = np.exp(-((dr - 14.0) / 1.0) ** 2) * 0.20
+        img *= (1.0 - groove_out[:, :, None])
+
+        # (f) Crisp outer lid lip highlight (dr ≈ 15.8) — bright on light-facing & caustic arcs
+        ang_outer = np.clip(0.28 + 0.50 * np.cos(theta - light_ang) + 0.32 * np.cos(2.0 * (theta - light_ang)), 0.0, 1.4)
+        spec_outer = np.exp(-((dr - 15.8) / 1.1) ** 2) * (26.0 + 78.0 * ang_outer)
+
+        # (g) Subtle specular catch on the 3 tiny stacking lugs
+        spec_lug = lug_band * (18.0 + 22.0 * ang_caustic_pos)
+
+        total_rim_spec = spec_inner + spec_mid + spec_outer + spec_lug
+        img += total_rim_spec[:, :, None] * spec_tint[None, None, :]
+
+        # 5. Antibiotic paper discs (if any)
+        for disc in self.zone_discs:
+            self._draw_disc_rgb(img, disc)
+
+        return np.clip(img, 0.0, 255.0).astype(np.float32)
+
+    def _build_static_gfp_bg(self) -> np.ndarray:
+        """Render dark GelDoc fluorescence transilluminator cabinet, faintly
+        autofluorescent dark olive agar, and subtle scattered-light Petri rim.
+        """
+        r_px = self._r_px
+        theta = self._theta
+        R = float(self.plate_radius)
+        dr = r_px - R
+
+        # Very dark GelDoc cabinet interior
+        img = np.broadcast_to(_GFP_BENCH_RGB, (self.height, self.width, 3)).copy()
+
+        # Subtle olive-green agar autofluorescence inside dish
+        r_frac = np.clip(self._r_norm, 0.0, 1.0)
+        edge_t = r_frac ** 1.8
+        agar = (
+            _GFP_AGAR_RGB[None, None, :] * (1.0 - edge_t[:, :, None])
+            + _GFP_AGAR_EDGE_RGB[None, None, :] * edge_t[:, :, None]
+        )
+        agar *= self._illum_map[:, :, None]
+        agar += self._agar_texture[:, :, None] * np.array([0.18, 0.35, 0.18], dtype=np.float32)
+
+        # Very faint dark meniscus scatter
+        meniscus = np.exp(-((dr + 1.0) / 2.5) ** 2) * 8.0
+        agar += meniscus[:, :, None] * np.array([0.65, 1.0, 0.60], dtype=np.float32)
+
+        inside_alpha = np.clip((R + 1.5 - r_px) * 0.8, 0.0, 1.0)
+        img = img * (1.0 - inside_alpha[:, :, None]) + agar * inside_alpha[:, :, None]
+
+        # Faint circular polystyrene rim catching green scattered excitation/emission
+        ang_var = 0.68 + 0.32 * np.cos(2.0 * (theta + 0.65))
+        rim_r1 = np.exp(-((dr - 4.5) / 1.35) ** 2) * 26.0
+        rim_r2 = np.exp(-((dr - 9.8) / 1.55) ** 2) * 20.0
+        rim_r3 = np.exp(-((dr - 15.4) / 1.15) ** 2) * 32.0
+        rim_glow = (rim_r1 + rim_r2 + rim_r3) * ang_var
+        img += rim_glow[:, :, None] * np.array([0.62, 0.94, 0.60], dtype=np.float32)
+
+        # Antibiotic paper discs slightly autofluoresce dimly under blue/UV light
         for disc in self.zone_discs:
             dx, dy = int(disc["x"]), int(disc["y"])
-            zone_r = float(disc["radius"])
-            transition_w = max(8.0, zone_r * 0.3)  # wider transition for big zones
-            dist = np.sqrt((X - dx)**2 + (Y - dy)**2).astype(np.float32)
-            # Smooth sigmoid at zone boundary
-            transition = np.clip(
-                (dist - zone_r + transition_w) / transition_w, 0, 1
-            )
-            zone_mask = np.minimum(zone_mask, transition)
+            dr_disc = int(disc.get("disc_radius", 6))
+            cv2.circle(img, (dx, dy), dr_disc, (28.0, 48.0, 30.0), -1, lineType=cv2.LINE_AA)
 
-        # Build clear-zone agar layer (darker than ambient agar — clear
-        # regions back-scatter less light from the bench surface).
-        agar_layer = img.astype(np.float32)
-        clear_layer = agar_layer + (LAWN_CLEAR - AGAR_LB)  # shift darker
+        return np.clip(img, 0.0, 255.0).astype(np.float32)
 
-        # Three-way blend: outside dish → unchanged, inside dish + lawn
-        # area → bright lawn, inside dish + zone center → clear/dark agar.
-        dish_f = (dish_mask / 255.0).astype(np.float32)
-        lawn_layer = np.clip(lawn, 0, 255)
-
-        # First substitute the agar inside the dish with the darker clear
-        # version where the zone is fully clear (zone_mask=0); fade back
-        # to the original agar away from any zone.
-        agar_in_dish = agar_layer * (1 - dish_f) + (
-            clear_layer * (1 - zone_mask) + agar_layer * zone_mask
-        ) * dish_f
-
-        blended = agar_in_dish * (1 - zone_mask * dish_f) + lawn_layer * (zone_mask * dish_f)
-        np.copyto(img, np.clip(blended, 0, 255).astype(np.uint8))
-
-    def _draw_streak_paths(self, img):
-        """Draw inoculation-loop trajectories as bacterial mats.
-
-        Each path is a polyline traced by the loop; bacterial growth
-        along the path produces a visible turbid streak (Q1 confluent,
-        Q2 thinner, Q3 faint, Q4 invisible).
+    def _apply_lawn_rgb(self, agar: np.ndarray, mode: int) -> np.ndarray:
+        """Render a realistic turbid off-white bacterial lawn with Kirby-Bauer
+        zones of inhibition over the agar base.
         """
+        rng_lawn = np.random.RandomState(self.seed + 9500)
+        h, w = self.height, self.width
+
+        # Turbid creamy-buff lawn with sub-mm stipple and cotton-swab streaks
+        lawn_base = _LB_LAWN_RGB.copy()
+        if self._is_xgal or mode == 1:
+            lawn_base = np.array([206.0, 208.0, 198.0], dtype=np.float32)
+
+        lawn = np.broadcast_to(lawn_base, (h, w, 3)).copy()
+        stipple = rng_lawn.normal(0.0, 3.8, (h, w)).astype(np.float32)
+        mid = rng_lawn.normal(0.0, 1.0, (32, 32)).astype(np.float32)
+        mid = cv2.resize(mid, (w, h), interpolation=cv2.INTER_CUBIC) * 5.0
+        tex = stipple + mid
+
+        # Subtle swab streaks
+        for _ in range(rng_lawn.randint(4, 8)):
+            angle = rng_lawn.uniform(0.0, 2.0 * np.pi)
+            offset = rng_lawn.uniform(-self.plate_radius * 0.6, self.plate_radius * 0.6)
+            d = self._dx * np.cos(angle) + self._dy * np.sin(angle) - offset
+            tex += np.exp(-(d / 4.5) ** 2) * float(rng_lawn.uniform(3.5, 7.5))
+
+        lawn += tex[:, :, None]
+        lawn *= (self._illum_map * self._dir_grad)[:, :, None]
+
+        # Inhibition zone mask: 0 = clear agar inside zone, 1 = confluent lawn
+        zone_mask = np.ones((h, w), dtype=np.float32)
+        for disc in self.zone_discs:
+            dx = float(disc["x"]) - float(self.cx)
+            dy = float(disc["y"]) - float(self.cy)
+            zone_r = float(disc["radius"])
+            tw = max(8.0, zone_r * 0.28)
+            dist = np.hypot(self._dx - dx, self._dy - dy)
+            t = np.clip((dist - (zone_r - tw * 0.5)) / tw, 0.0, 1.0)
+            # Smooth Hermite S-curve for realistic antibiotic diffusion gradient
+            t = t * t * (3.0 - 2.0 * t)
+            zone_mask = np.minimum(zone_mask, t)
+
+        clear_agar = agar * 0.84
+        blended = clear_agar * (1.0 - zone_mask[:, :, None]) + lawn * zone_mask[:, :, None]
+        return blended
+
+    def _draw_disc_rgb(self, img: np.ndarray, disc: dict) -> None:
+        """Draw a realistic matte filter-paper antibiotic disc with cast shadow."""
+        cx_d = float(disc["x"])
+        cy_d = float(disc["y"])
+        dr = float(disc.get("disc_radius", 6))
+        pad = int(dr) + 6
+        x0, x1 = max(0, int(cx_d) - pad), min(self.width, int(cx_d) + pad + 1)
+        y0, y1 = max(0, int(cy_d) - pad), min(self.height, int(cy_d) + pad + 1)
+        if x1 <= x0 or y1 <= y0:
+            return
+
+        yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+        ux = xx - cx_d
+        uy = yy - cy_d
+        dist = np.hypot(ux, uy)
+
+        # Soft cast shadow shifted lower-right
+        sdist = np.hypot(ux - 1.6, uy - 1.8)
+        sh = 1.0 - 0.30 * np.exp(-np.maximum(0.0, sdist - (dr - 0.5)) ** 2 / 4.5)
+        roi = img[y0:y1, x0:x1]
+        roi *= sh[:, :, None]
+
+        # Anti-aliased paper disc body
+        alpha = np.clip(dr + 0.5 - dist, 0.0, 1.0)
+        if not np.any(alpha > 0.0):
+            return
+        rng_d = np.random.default_rng(int(cx_d * 131 + cy_d * 17))
+        paper_tex = rng_d.normal(0.0, 2.5, dist.shape).astype(np.float32)
+        # Subtle bevel shading
+        bevel = 1.0 - 0.06 * np.clip(dist / max(1.0, dr), 0.0, 1.0) ** 3
+        paper = (
+            np.array([242.0, 240.0, 232.0], dtype=np.float32)[None, None, :] * bevel[:, :, None]
+            + paper_tex[:, :, None]
+        )
+        # Subtle beveled edge ring
+        edge = np.exp(-((dist - (dr - 0.6)) / 0.7) ** 2)
+        paper -= edge[:, :, None] * 14.0
+
+        roi[:] = roi * (1.0 - alpha[:, :, None]) + paper * alpha[:, :, None]
+
+    # ── Streak Path Rendering ───────────────────────────────────────────
+
+    def _draw_streak_paths_rgb(self, img: np.ndarray, mode: int) -> None:
+        """Render inoculation-loop bacterial mats as smooth translucent creamy
+        (or X-gal / GFP tinted) biofilms along curved streak arcs.
+        """
+        if not self._streak_paths:
+            return
+
+        density = np.zeros((self.height, self.width), dtype=np.float32)
+        rng_st = np.random.RandomState(self.seed + 77100)
+
         for path in self._streak_paths:
             pts = path["pts"]
             intensity = path["intensity"]
             width = path["width"]
             if intensity <= 0 or len(pts) < 2:
                 continue
-            # Slightly jittered intensity per stroke
-            jitter = self.rng.randint(-6, 7)
-            v = int(np.clip(intensity + jitter, 0, 255))
-            # Draw thick polyline = bacterial mat. Anti-alias for smooth edge.
+            # Relative opacity by quadrant: Q1 heavy mat, Q2 moderate, Q3 light wisp
+            strength = np.clip((intensity - 202.0) / 24.0, 0.18, 0.88)
+            strength *= float(rng_st.uniform(0.85, 1.12))
+
+            stroke = np.zeros((self.height, self.width), dtype=np.float32)
             for i in range(len(pts) - 1):
-                cv2.line(img, tuple(pts[i]), tuple(pts[i + 1]),
-                         v, width, lineType=cv2.LINE_AA)
-            # Brighter inner core (the densest growth along the loop)
-            if width >= 5:
-                for i in range(len(pts) - 1):
-                    cv2.line(img, tuple(pts[i]), tuple(pts[i + 1]),
-                             min(255, v + 8), max(1, width // 2),
-                             lineType=cv2.LINE_AA)
+                # Taper density slightly along each sweep
+                t = 1.0 - 0.35 * (i / max(1, len(pts) - 1))
+                cv2.line(
+                    stroke, tuple(pts[i]), tuple(pts[i + 1]),
+                    float(strength * t), max(1, int(width)), lineType=cv2.LINE_AA
+                )
+                if width >= 5:
+                    cv2.line(
+                        stroke, tuple(pts[i]), tuple(pts[i + 1]),
+                        float(min(1.0, strength * t * 1.25)),
+                        max(1, int(width // 2)), lineType=cv2.LINE_AA
+                    )
+            density = np.maximum(density, stroke)
 
-    def _draw_disc(self, img, disc):
-        """Draw an antibiotic paper disc with realistic appearance."""
-        dx, dy = int(disc["x"]), int(disc["y"])
-        dr = int(disc.get("disc_radius", 6))
-        # White paper disc with slight texture
-        cv2.circle(img, (dx, dy), dr, DISC_COLOR, -1)
-        cv2.circle(img, (dx, dy), dr, DISC_BORDER, 1)
-        # Subtle center mark (where antibiotic was applied)
-        cv2.circle(img, (dx, dy), max(1, dr // 3), DISC_COLOR - 10, -1)
+        # Soften edges & add organic biofilm stipple
+        density = cv2.GaussianBlur(density, (0, 0), 1.6)
+        bio_noise = rng_st.normal(1.0, 0.14, (self.height, self.width)).astype(np.float32)
+        bio_noise = cv2.GaussianBlur(bio_noise, (0, 0), 1.0)
+        density = np.clip(density * bio_noise, 0.0, 0.82)
+        # Keep inside dish
+        density *= np.clip((self.plate_radius - 3.0 - self._r_px) * 0.5, 0.0, 1.0)
 
-    def _draw_colony_bf(self, img, colony):
-        """Draw a single colony on the brightfield image.
-
-        v5 — punctiform colonies now use the same analytical dome ramp
-        as circular colonies, plus an opacity scale that increases with
-        radius (real pinpoint colonies are translucent; mature colonies
-        opaque per Wikipedia colonial morphology / Hudson 101 / ASM
-        gallery). Halo amplitude scales with sqrt(r) so small colonies
-        don't get a disproportionately bright rim ring (the v4 bug:
-        flat-disk punctiform body + r-independent halo glow rendered
-        as visible donuts at the most common colony size).
-        """
-        x, y = int(colony["x"]), int(colony["y"])
-        r = max(1, int(colony["radius"]))
-        brightness = colony["brightness"]
-        morphology = colony["morphology"]
-
-        # Opacity scales with size — pinpoint colonies (≤0.5 mm ≈ 2.5 px)
-        # are translucent (only ~5 above agar); mature colonies (>3 mm
-        # ≈ 15 px) are fully opaque. References: Wikipedia colonial
-        # morphology; Hudson "Bacterial Colony Morphology 101"; ASM
-        # image gallery.
-        opacity = float(np.clip((r - 2.0) / 8.0, 0.0, 1.0))  # 0 at r=2, 1 at r=10
-        opacity = 0.35 + 0.65 * opacity  # never fully translucent — visible at r=2
-
-        if colony["is_blue"]:
-            base_val = int(COLONY_BLUE * brightness)
-            halo_amp = 8.0 * np.sqrt(min(1.0, r / 8.0))  # gentler on dark colonies
-        else:
-            target = AGAR_LB + (COLONY_WHITE - AGAR_LB) * opacity * brightness
-            base_val = int(max(AGAR_LB + 4, target))
-            # Halo amplitude scales with sqrt(r): r=3 → 0.61×, r=6 → 0.87×,
-            # r=10+ → 1.0×. Eliminates the bright-rim-around-dim-body
-            # donut artifact that dominated the most common colony size.
-            halo_amp = (12.0 + 6.0 * brightness) * np.sqrt(min(1.0, r / 8.0))
-
-        # Smooth refractive halo — Gaussian glow centered on the colony
-        # extending 2-3 px outside. v5: peak shifted INWARD by 0.5 px so
-        # the brightest point of the halo overlaps the colony rim rather
-        # than sitting just outside, eliminating the visible bright-ring
-        # gap between dim body and agar.
-        self._draw_halo_glow(img, x, y, r, halo_amp)
-
-        if morphology == "punctiform":
-            # v5: small dome instead of flat disk. Without this, low-
-            # opacity punctiform bodies + bright halo glow rendered as
-            # donut rings (centers ~5 above agar, rims ~25 above).
-            self._draw_dome_colony(img, x, y, r, base_val)
-        elif morphology == "circular":
-            self._draw_dome_colony(img, x, y, r, base_val)
-        elif morphology == "irregular":
-            self._draw_irregular_colony(img, x, y, r, base_val, colony["idx"])
-        elif morphology == "spreading":
-            self._draw_spreading_colony(img, x, y, r, base_val, colony["idx"])
-
-    def _draw_halo_glow(self, img, x, y, r, amplitude):
-        """Smooth refractive-halo glow as additive Gaussian, peaking just
-        outside the colony rim and decaying both inward and outward.
-
-        v5: peak position is offset OUTWARD by ~1 px (was AT the rim);
-        glow extends both directions so it lifts the rim of the dome
-        AND fades smoothly into the surrounding agar, with no
-        discontinuity at dist == r. Real plate photographs show a soft
-        brightness halo from agar meniscus refraction that has no sharp
-        edge at the colony boundary — it's a continuous gradient.
-        """
-        glow_r = r + max(3, int(r * 0.55))
-        pad = glow_r + 1
-        x0, x1 = max(0, x - pad), min(img.shape[1], x + pad + 1)
-        y0, y1 = max(0, y - pad), min(img.shape[0], y + pad + 1)
-        if x1 <= x0 or y1 <= y0:
-            return
-        yy, xx = np.ogrid[y0 - y:y1 - y, x0 - x:x1 - x]
-        dist = np.sqrt(xx * xx + yy * yy).astype(np.float32)
-        # Peak ~1 px outside rim; sigma scales with r. The glow lifts both
-        # the colony's outer rim (dist < r) and the surrounding agar
-        # (r < dist < glow_r), giving a continuous bell rather than a
-        # hard step at the colony boundary.
-        peak_offset = 1.0
-        sigma = max(1.8, float(r) * 0.35)
-        outer = np.exp(-((dist - (r + peak_offset)) / sigma) ** 2) * amplitude
-        # Damp inside the colony body so the dome shading dominates the
-        # interior, but allow the rim to receive lift up to ~r-2 inward.
-        inner_damp = np.clip((dist - (r - 2.5)) / 2.5, 0.0, 1.0)
-        outer = outer * inner_damp
-        # Clip well outside — beyond glow_r the gaussian is essentially 0.
-        outer = np.where(dist <= glow_r + 2, outer, 0.0)
-        roi = img[y0:y1, x0:x1].astype(np.float32)
-        roi += outer
-        img[y0:y1, x0:x1] = np.clip(roi, 0, 255).astype(np.uint8)
-
-    def _draw_dome_colony(self, img, x, y, r, base_val):
-        """Draw a circular colony with smooth dome shading + surface texture.
-
-        v3 fix — replace 3 concentric cv2.circle fills (which produced a
-        bullseye-target artifact: 3 visible discrete rings on every colony)
-        with an analytical radial dome ramp blended into the image, plus
-        per-colony stipple texture. Real E. coli colonies under reflected
-        light show a smooth gradient dome (Lambertian shading off a
-        spherical cap) with a single bright apex catchlight, *not* three
-        step-edge rings. References: ASM colony morphology image gallery
-        (asm.org/image-gallery/colony-morphology); LibreTexts microbiology
-        lab manuals — colonies are convex domes with smooth shading.
-        """
-        if r < 2:
-            cv2.circle(img, (x, y), r, int(np.clip(base_val * 0.95, 0, 255)), -1)
-            return
-
-        # Bounding box around the colony
-        pad = r + 1
-        x0, x1 = max(0, x - pad), min(img.shape[1], x + pad + 1)
-        y0, y1 = max(0, y - pad), min(img.shape[0], y + pad + 1)
-        if x1 <= x0 or y1 <= y0:
-            return
-
-        yy, xx = np.ogrid[y0 - y:y1 - y, x0 - x:x1 - x]
-        dist = np.sqrt(xx * xx + yy * yy).astype(np.float32)
-        mask = dist <= r
-        if not mask.any():
-            return
-
-        # Spherical-cap shading: brightness peaks at center, falls smoothly
-        # toward the rim. Single smooth ramp, no concentric rings.
-        # h(d) = sqrt(1 - (d/r)^2) is the height of a hemisphere; raise to
-        # 0.6 to flatten (real colony domes are flatter than a hemisphere).
-        d_norm = np.clip(dist / max(1.0, float(r)), 0.0, 1.0)
-        height = np.where(d_norm < 1.0,
-                          np.sqrt(np.clip(1.0 - d_norm * d_norm, 0.0, 1.0)) ** 0.6,
-                          0.0)
-        # v4: brightness range [0.94, 1.05] of base_val — much shallower
-        # dome gradient (~11%, well above visibility threshold but no
-        # longer creating a visible "dark rim" against the bright halo
-        # glow). Real top-down colonies on LB have a subtle dome, not a
-        # strong center hot-spot.
-        dome = base_val * (0.94 + 0.11 * height)
-
-        # Per-colony surface stipple — real colony bodies are not flat
-        # fills; they have polysaccharide micro-texture / sub-pixel
-        # roughness. Use a per-colony RNG keyed on integer position so
-        # the same colony renders identically on re-snap.
-        col_rng = np.random.default_rng(seed=int(x * 7919 + y * 31 + r))
-        stipple_amp = 4.0 if r >= 6 else 2.5
-        stipple = col_rng.normal(0.0, stipple_amp, dist.shape).astype(np.float32)
-        # Damp stipple near the rim so it doesn't break the dome contour.
-        stipple *= np.clip(1.0 - d_norm, 0.0, 1.0)
-
-        # Off-center apex catchlight (light source upper-left in plate photos)
-        cx_off, cy_off = -r * 0.18, -r * 0.18
-        catch_dist = np.sqrt((xx - cx_off) ** 2 + (yy - cy_off) ** 2)
-        catch_sigma = max(1.5, r * 0.25)
-        catch = np.exp(-(catch_dist / catch_sigma) ** 2) * (base_val * 0.06)
-
-        new_vals = dome + stipple + catch
-        # Composite only inside the colony footprint
-        roi = img[y0:y1, x0:x1].astype(np.float32)
-        roi[mask] = np.clip(new_vals[mask], 0, 255)
-        img[y0:y1, x0:x1] = roi.astype(np.uint8)
-
-    def _draw_irregular_colony(self, img, x, y, r, base_val, seed):
-        """Draw a colony with irregular edges + smooth dome shading.
-
-        v3 fix — fillPoly produces a flat fill which then got a single
-        bright concentric circle slapped on top (visible bullseye). Now:
-        fillPoly to a temp mask, then composite the same smooth analytical
-        dome shading used in _draw_dome_colony.
-        """
-        rng = np.random.RandomState(seed + 70000)
-        n_pts = 24
-        angles = np.linspace(0, 2 * np.pi, n_pts, endpoint=False)
-        radii = r * (1.0 + rng.normal(0, 0.18, n_pts))
-        radii = np.clip(radii, r * 0.65, r * 1.35)
-
-        pts = np.array([
-            [int(x + ri * np.cos(a)), int(y + ri * np.sin(a))]
-            for a, ri in zip(angles, radii)
-        ], dtype=np.int32)
-
-        # Bounding box (slightly padded for the irregular rim)
-        pad = int(r * 1.4) + 1
-        x0, x1 = max(0, x - pad), min(img.shape[1], x + pad + 1)
-        y0, y1 = max(0, y - pad), min(img.shape[0], y + pad + 1)
-        if x1 <= x0 or y1 <= y0:
-            return
-
-        # Build a mask of the irregular footprint
-        mask_full = np.zeros(img.shape[:2], dtype=np.uint8)
-        cv2.fillPoly(mask_full, [pts], 255)
-        mask = mask_full[y0:y1, x0:x1] > 0
-        if not mask.any():
-            return
-
-        yy, xx = np.ogrid[y0 - y:y1 - y, x0 - x:x1 - x]
-        dist = np.sqrt(xx * xx + yy * yy).astype(np.float32)
-        d_norm = np.clip(dist / max(1.0, float(r)), 0.0, 1.0)
-        height = np.where(d_norm < 1.0,
-                          np.sqrt(np.clip(1.0 - d_norm * d_norm, 0.0, 1.0)) ** 0.55,
-                          0.0)
-        dome = base_val * (0.92 + 0.13 * height)  # v4: shallower gradient, no bright center pop
-
-        col_rng = np.random.default_rng(seed=int(x * 7919 + y * 31 + r + 17))
-        stipple = col_rng.normal(0.0, 4.5, dist.shape).astype(np.float32)
-        stipple *= np.clip(1.0 - d_norm, 0.0, 1.0)
-
-        cx_off, cy_off = -r * 0.18, -r * 0.18
-        catch_dist = np.sqrt((xx - cx_off) ** 2 + (yy - cy_off) ** 2)
-        catch_sigma = max(1.5, r * 0.28)
-        catch = np.exp(-(catch_dist / catch_sigma) ** 2) * (base_val * 0.07)
-
-        new_vals = dome + stipple + catch
-        roi = img[y0:y1, x0:x1].astype(np.float32)
-        roi[mask] = np.clip(new_vals[mask], 0, 255)
-        img[y0:y1, x0:x1] = roi.astype(np.uint8)
-
-    def _draw_spreading_colony(self, img, x, y, r, base_val, seed):
-        """Draw a spreading colony with rhizoid edge + smooth dome center.
-
-        v3 fix — was: hard cv2.circle + 5-12 straight cv2.line tendrils
-        (tendrils read as printed dashes radiating from a clean disk). Now:
-        smooth dome at the dense center + a noisy edge mask via thresholded
-        gaussian-blurred random field, giving the rhizoid/fuzzy outline of
-        real Bacillus/Proteus spreading colonies. References: ASM colony
-        morphology gallery (rhizoid form).
-        """
-        rng = np.random.RandomState(seed + 80000)
-
-        pad = int(r * 1.5) + 2
-        x0, x1 = max(0, x - pad), min(img.shape[1], x + pad + 1)
-        y0, y1 = max(0, y - pad), min(img.shape[0], y + pad + 1)
-        if x1 <= x0 or y1 <= y0:
-            return
-
-        yy, xx = np.ogrid[y0 - y:y1 - y, x0 - x:x1 - x]
-        dist = np.sqrt(xx * xx + yy * yy).astype(np.float32)
-
-        # Spreading edge: random-field-thresholded mask gives a noisy,
-        # filamentous outline rather than a smooth circle. Real rhizoid
-        # colonies have ragged ~r/4-wide spreading frontiers.
-        noise_field = rng.normal(0, 1.0, dist.shape).astype(np.float32)
-        noise_field = cv2.GaussianBlur(noise_field, (0, 0), sigmaX=2.0, sigmaY=2.0)
-        # Effective radius = r + noise * (r * 0.20)
-        local_r = float(r) + noise_field * (float(r) * 0.22)
-        mask = dist <= local_r
-        if not mask.any():
-            return
-
-        # Smooth dome shading on the central dense region
-        d_norm = np.clip(dist / max(1.0, float(r)), 0.0, 1.0)
-        height = np.where(d_norm < 1.0,
-                          np.sqrt(np.clip(1.0 - d_norm * d_norm, 0.0, 1.0)) ** 0.5,
-                          0.0)
-        dome = base_val * (0.90 + 0.13 * height)  # v4: gentler dome
-
-        # Thinner, more transparent at the edge (sparse spreading mat)
-        edge_alpha = np.clip(1.0 - np.clip((dist - r * 0.6) / max(1.0, r * 0.55), 0.0, 1.0), 0.0, 1.0)
-
-        col_rng = np.random.default_rng(seed=int(x * 7919 + y * 31 + r + 41))
-        stipple = col_rng.normal(0.0, 5.5, dist.shape).astype(np.float32)
-        # Stipple fades near rim alongside the dome
-        stipple *= edge_alpha
-
-        roi = img[y0:y1, x0:x1].astype(np.float32)
-        composed = dome * edge_alpha + roi * (1.0 - edge_alpha) + stipple
-        roi[mask] = np.clip(composed[mask], 0, 255)
-        img[y0:y1, x0:x1] = roi.astype(np.uint8)
-
-    def _render_xgal(self):
-        """Render X-gal blue/white screening channel.
-
-        Returns image where blue colonies are bright, white colonies are dim.
-        This is the "blue channel" — useful for distinguishing insert+ from insert-.
-        """
-        img = np.zeros((self.height, self.width), dtype=np.uint8)
-
-        for c in self._colonies:
-            x, y = int(c["x"]), int(c["y"])
-            r = max(1, int(c["radius"]))
-            if c["is_blue"]:
-                # Blue colony: bright in blue channel
-                intensity = int(200 * c["brightness"])
-                cv2.circle(img, (x, y), r, intensity, -1)
+        if mode == 2:
+            if self.staining == "gfp":
+                mat_col = _GFP_POS_RIM_RGB * 0.72
             else:
-                # White colony: dim in blue channel
-                intensity = int(40 * c["brightness"])
-                cv2.circle(img, (x, y), r, intensity, -1)
+                mat_col = _GFP_DIM_COLONY_RGB
+            img[:] = np.clip(img + density[:, :, None] * mat_col[None, None, :], 0.0, 255.0)
+        else:
+            if mode == 1:
+                mat_col = _BLUE_CH_WHITE_RIM_RGB
+            elif self._is_xgal:
+                mat_col = _XGAL_WHITE_RIM_RGB
+            else:
+                mat_col = _LB_COLONY_RIM_RGB
+            mat_col = mat_col * 1.03
+            a = (density * 0.72)[:, :, None]
+            img[:] = img * (1.0 - a) + mat_col[None, None, :] * a
 
-        return img
+    # ── Photorealistic 3D Colony Rendering ──────────────────────────────
 
-    def _render_gfp(self):
-        """Render GFP fluorescence channel.
+    def _colony_shape_params(self, colony: dict):
+        """Deterministic smooth low-frequency harmonic outline parameters (cached).
 
-        Returns image where GFP+ colonies are bright.
+        Produces subtle authentic biological irregularity (slightly wavy non-circular
+        margins) on every colony without scalloped or gear-tooth artifacts.
         """
-        img = np.zeros((self.height, self.width), dtype=np.uint8)
+        idx = int(colony["idx"])
+        cached = self._shape_param_cache.get(idx)
+        if cached is not None:
+            return cached
+
+        morph = colony["morphology"]
+        rng_c = np.random.default_rng(self.seed * 100003 + idx * 7919 + 13)
+        p2 = float(rng_c.uniform(0.0, 2.0 * np.pi))
+        p3 = float(rng_c.uniform(0.0, 2.0 * np.pi))
+        p4 = float(rng_c.uniform(0.0, 2.0 * np.pi))
+        p5 = float(rng_c.uniform(0.0, 2.0 * np.pi))
+        # Natural biological tint variation along cream/warmth & luminance axes (never pink/magenta)
+        lum_shift = float(rng_c.normal(0.0, 4.0))
+        warm_shift = float(rng_c.normal(0.0, 2.8))
+        tint = np.array(
+            [lum_shift + warm_shift, lum_shift + 0.45 * warm_shift, lum_shift - 1.1 * warm_shift],
+            dtype=np.float32,
+        )
+
+        if morph == "punctiform":
+            a2 = float(rng_c.uniform(0.015, 0.045))
+            a3 = float(rng_c.uniform(0.008, 0.028))
+            a4 = 0.0
+            a5 = 0.0
+        elif morph == "circular":
+            a2 = float(rng_c.uniform(0.022, 0.058))
+            a3 = float(rng_c.uniform(0.012, 0.036))
+            a4 = float(rng_c.uniform(0.005, 0.018))
+            a5 = float(rng_c.uniform(0.0, 0.010))
+        elif morph == "irregular":
+            a2 = float(rng_c.uniform(0.042, 0.088))
+            a3 = float(rng_c.uniform(0.028, 0.064))
+            a4 = float(rng_c.uniform(0.012, 0.036))
+            a5 = float(rng_c.uniform(0.006, 0.022))
+        else:  # "spreading"
+            a2 = float(rng_c.uniform(0.052, 0.105))
+            a3 = float(rng_c.uniform(0.035, 0.075))
+            a4 = float(rng_c.uniform(0.016, 0.042))
+            a5 = float(rng_c.uniform(0.008, 0.026))
+
+        res = (a2, a3, a4, a5, p2, p3, p4, p5, tint)
+        self._shape_param_cache[idx] = res
+        return res
+
+    @staticmethod
+    def _smooth_max(a: np.ndarray, b: np.ndarray, k: float = 0.24) -> np.ndarray:
+        """Polynomial smooth-maximum creating realistic liquid-wet meniscus bridges."""
+        h = np.clip(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+        return a * (1.0 - h) + b * h + k * h * (1.0 - h)
+
+    def _render_colonies_bf(self, img: np.ndarray, mode: int) -> None:
+        """Render all colonies in brightfield (mode 0) or blue-channel (mode 1)
+        using a unified smooth-meniscus heightfield for photographic realism:
+          Pass 1: Subtle soft directional cast shadows onto translucent agar.
+          Pass 2: Accumulate smooth-max 3D dome heightfield (forming natural
+                  merging menisci where adjacent colonies touch), translucent
+                  thin spreading outer halo rims, and weighted biofilm albedo.
+          Pass 3: Compute continuous unified surface normals from the heightfield
+                  for glossy wet-dome specular highlights and subsurface shading.
+        """
+        if not self._colonies:
+            return
+
+        h, w = self.height, self.width
+
+        if mode == 1:
+            w_core = _BLUE_CH_WHITE_CORE_RGB
+            w_rim = _BLUE_CH_WHITE_RIM_RGB
+            b_core = _BLUE_CH_BLUE_CORE_RGB
+            b_mid = _BLUE_CH_BLUE_MID_RGB
+            b_rim = _BLUE_CH_BLUE_RIM_RGB
+        elif self._is_xgal:
+            w_core = _XGAL_WHITE_CORE_RGB
+            w_rim = _XGAL_WHITE_RIM_RGB
+            b_core = _XGAL_BLUE_CORE_RGB
+            b_mid = _XGAL_BLUE_MID_RGB
+            b_rim = _XGAL_BLUE_RIM_RGB
+        else:
+            w_core = _LB_COLONY_CORE_RGB
+            w_rim = _LB_COLONY_RIM_RGB
+            b_core = _XGAL_BLUE_CORE_RGB
+            b_mid = _XGAL_BLUE_MID_RGB
+            b_rim = _XGAL_BLUE_RIM_RGB
+
+        lx, ly, lz = float(_LIGHT_DIR[0]), float(_LIGHT_DIR[1]), float(_LIGHT_DIR[2])
+        hx, hy, hz = float(_HALF_DIR[0]), float(_HALF_DIR[1]), float(_HALF_DIR[2])
+
+        # Pass 1: Subtle soft directional cast shadows (low convex wet domes)
+        shadow_map = np.ones((h, w), dtype=np.float32)
+        for c in self._colonies:
+            cx_c = float(c["x"])
+            cy_c = float(c["y"])
+            r = max(1.0, float(c["radius"]))
+            sh_ox = 0.14 * r + 0.45
+            sh_oy = 0.17 * r + 0.50
+            sh_r = r * 1.06
+            pad = int(np.ceil(sh_r + 3.5))
+            sx_i, sy_i = int(round(cx_c + sh_ox)), int(round(cy_c + sh_oy))
+            x0, x1 = max(0, sx_i - pad), min(w, sx_i + pad + 1)
+            y0, y1 = max(0, sy_i - pad), min(h, sy_i + pad + 1)
+            if x1 <= x0 or y1 <= y0:
+                continue
+
+            yy, xx = np.ogrid[y0:y1, x0:x1]
+            ux = (xx - (cx_c + sh_ox)).astype(np.float32)
+            uy = (yy - (cy_c + sh_oy)).astype(np.float32)
+            sdist = np.sqrt(ux * ux + uy * uy)
+            sigma = max(1.35, 0.32 * r)
+            depth = 0.075 + 0.095 * np.clip((r - 1.5) / 9.0, 0.0, 1.0)
+            falloff = np.exp(-np.maximum(0.0, sdist - sh_r * 0.72) ** 2 / (2.0 * sigma * sigma))
+            shadow_map[y0:y1, x0:x1] *= (1.0 - depth * falloff)
+
+        img *= np.clip(shadow_map, 0.76, 1.0)[:, :, None]
+
+        # Pass 2: Unified smooth-meniscus heightfield + translucent outer halo + weighted albedo
+        height_map = np.zeros((h, w), dtype=np.float32)
+        alpha_map = np.zeros((h, w), dtype=np.float32)
+        spec_mask = np.zeros((h, w), dtype=np.float32)
+        blue_mask = np.zeros((h, w), dtype=np.float32)
+        col_num = np.zeros((h, w, 3), dtype=np.float32)
+        col_den = np.zeros((h, w), dtype=np.float32)
 
         for c in self._colonies:
-            if not c["has_gfp"]:
+            cx_c = float(c["x"])
+            cy_c = float(c["y"])
+            r = max(1.0, float(c["radius"]))
+            brightness = float(c["brightness"])
+            morph = c["morphology"]
+            is_blue = bool(c["is_blue"])
+            has_gfp = bool(c["has_gfp"])
+
+            a2, a3, a4, a5, p2, p3, p4, p5, tint = self._colony_shape_params(c)
+            is_spread = (morph == "spreading")
+            # Extend bounding box to include delicate translucent spreading outer halo rim
+            halo_mult = 1.36 if is_spread else 1.20
+            reach = r * (halo_mult + 0.14) + 3.0
+            pad = int(np.ceil(reach))
+            x0, x1 = max(0, int(cx_c) - pad), min(w, int(cx_c) + pad + 1)
+            y0, y1 = max(0, int(cy_c) - pad), min(h, int(cy_c) + pad + 1)
+            if x1 <= x0 or y1 <= y0:
                 continue
-            x, y = int(c["x"]), int(c["y"])
-            r = max(1, int(c["radius"]))
-            intensity = int(180 * c["brightness"])
-            # Bright center, dimmer edge (simple two-circle approach)
-            cv2.circle(img, (x, y), r + 1, max(0, intensity // 3), -1)
-            cv2.circle(img, (x, y), r, intensity, -1)
-            cv2.circle(img, (x, y), max(1, r // 2), min(255, int(intensity * 1.1)), -1)
 
-        # Slight Gaussian blur for natural falloff
-        img = cv2.GaussianBlur(img, (3, 3), 0.8)
+            yy, xx = np.ogrid[y0:y1, x0:x1]
+            ux = (xx - cx_c).astype(np.float32)
+            uy = (yy - cy_c).astype(np.float32)
+            dist = np.sqrt(ux * ux + uy * uy)
 
-        # Add faint read noise
-        noise = self.rng.normal(0, 3, img.shape)
-        img = np.clip(img.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+            ang = np.arctan2(uy, ux)
+            wobble = (
+                a2 * np.cos(2.0 * ang + p2)
+                + a3 * np.cos(3.0 * ang + p3)
+                + a4 * np.cos(4.0 * ang + p4)
+                + a5 * np.cos(5.0 * ang + p5)
+            )
+            r_eff = np.maximum(0.8, r * (1.0 + wobble))
+            r_halo = r_eff * halo_mult
+            d_norm = dist / r_eff
+            d_halo = dist / r_halo
 
-        return img
+            # Soft outer coverage including thin translucent spreading rim halo
+            edge_soft = max(1.15, 0.18 * r) if is_spread else max(0.95, 0.13 * r)
+            cov_halo = np.clip((r_halo + 0.5 * edge_soft - dist) / edge_soft, 0.0, 1.0)
+            cov_halo = cov_halo * cov_halo * (3.0 - 2.0 * cov_halo)
+            if not np.any(cov_halo > 0.004):
+                continue
+
+            cov_dome = np.clip((r_eff + 0.5 * max(0.85, 0.11 * r) - dist) / max(0.85, 0.11 * r), 0.0, 1.0)
+            cov_dome = cov_dome * cov_dome * (3.0 - 2.0 * cov_dome)
+
+            d_clamped = np.clip(d_norm, 0.0, 1.0)
+            dome_h = np.power(np.maximum(0.0, 1.0 - d_clamped * d_clamped), 0.54)
+
+            # Physical dome height in pixels (for continuous unified normal & merging meniscus!)
+            peak_h = (0.48 + 0.24 * np.clip((r - 2.0) / 8.0, 0.0, 1.0)) * r
+            # Gentle skirt tail so adjacent touching colonies form a realistic liquid meniscus bridge
+            meniscus_skirt = np.exp(-np.maximum(0.0, d_norm - 0.85) ** 2 / 0.12) * (0.18 * peak_h)
+            h_local = np.maximum(dome_h * peak_h, meniscus_skirt) * cov_halo
+
+            # Size-dependent opacity: translucent thin spreading halo + creamy raised dome
+            size_op = 0.50 + 0.44 * np.clip((r - 1.2) / 5.5, 0.0, 1.0)
+            halo_apron = np.clip(1.0 - d_halo, 0.0, 1.0) ** 0.78 * (0.46 if is_spread else 0.34)
+            dome_op = size_op * (0.34 + 0.66 * np.clip((1.0 - d_clamped) / 0.32, 0.0, 1.0) ** 0.55)
+            alpha_local = np.clip(np.maximum(cov_dome * dome_op, cov_halo * halo_apron), 0.0, 0.95)
+
+            # Subtle internal organic biofilm texture
+            mtex = self._colony_microtex[y0:y1, x0:x1]
+
+            if is_blue:
+                # Authentic X-gal LacZ+ colony (matched to ref_colony_counter.jpg):
+                # Deep rich cerulean-turquoise precipitate in central ~54% core with delicate
+                # organic radial/mottled variation, fading smoothly through translucent sky-teal
+                # into a soft pale creamy-ivory/turquoise outer halo rim!
+                d_mod = np.clip(d_clamped + 0.035 * mtex, 0.0, 1.0)
+                core_w = np.clip((0.56 - d_mod) / 0.38, 0.0, 1.0) ** 1.30
+                mid_w = np.clip((0.84 - d_mod) / 0.34, 0.0, 1.0) ** 0.92
+                col_rgb = (
+                    b_rim[None, None, :] * (1.0 - mid_w[:, :, None])
+                    + b_mid[None, None, :] * mid_w[:, :, None]
+                )
+                col_rgb = (
+                    col_rgb * (1.0 - core_w[:, :, None])
+                    + b_core[None, None, :] * core_w[:, :, None]
+                )
+                b_scale = 0.88 + 0.16 * np.clip(brightness, 0.65, 1.1)
+                col_rgb = col_rgb * b_scale + tint[None, None, :] * 0.45 + mtex[:, :, None] * 2.5
+                blue_local = cov_dome * (0.35 + 0.65 * mid_w)
+            else:
+                # Creamy translucent warm-ivory LacZ- dome with soft thinning translucent halo
+                core_w = np.clip(dome_h, 0.0, 1.0) ** 0.78
+                col_rgb = (
+                    w_rim[None, None, :] * (1.0 - core_w[:, :, None])
+                    + w_core[None, None, :] * core_w[:, :, None]
+                )
+                if has_gfp and mode == 0:
+                    col_rgb = col_rgb * np.array([0.97, 1.02, 0.90], dtype=np.float32)
+                b_scale = 0.88 + 0.15 * np.clip(brightness, 0.65, 1.1)
+                col_rgb = col_rgb * b_scale + tint[None, None, :] + mtex[:, :, None] * 2.0
+                blue_local = np.zeros_like(cov_dome)
+
+            # Smooth-max union into unified heightfield (creates continuous merging menisci!)
+            h_roi = height_map[y0:y1, x0:x1]
+            k_merge = max(0.32, 0.14 * peak_h)
+            height_map[y0:y1, x0:x1] = self._smooth_max(h_roi, h_local, k=k_merge)
+
+            # Smooth alpha union (overlapping translucent halos brighten/coalesce gently)
+            a_roi = alpha_map[y0:y1, x0:x1]
+            alpha_map[y0:y1, x0:x1] = np.clip(a_roi + alpha_local * (1.0 - a_roi * 0.85), 0.0, 0.96)
+
+            # Weighted biofilm color accumulation (smooth blending across touching meniscus!)
+            w_col = (alpha_local * (0.20 + dome_h * 1.4)) ** 2 + 1e-6 * cov_halo
+            col_num[y0:y1, x0:x1] += col_rgb * w_col[:, :, None]
+            col_den[y0:y1, x0:x1] += w_col
+
+            s_loc = cov_dome * np.clip((r - 1.8) / 4.8, 0.0, 1.0) * (0.68 if is_spread else 1.0)
+            spec_mask[y0:y1, x0:x1] = np.maximum(spec_mask[y0:y1, x0:x1], s_loc)
+            blue_mask[y0:y1, x0:x1] = np.maximum(blue_mask[y0:y1, x0:x1], blue_local)
+
+        # Pass 3: Continuous unified 3D wet-dome lighting & specular from smooth heightfield
+        active = alpha_map > 0.004
+        if not np.any(active):
+            return
+
+        # Mild smoothing on height_map yields silky wet-glossy biofilm normals across menisci
+        h_smooth = cv2.GaussianBlur(height_map, (0, 0), 0.55)
+        gx = cv2.Sobel(h_smooth, cv2.CV_32F, 1, 0, ksize=3) * 0.125
+        gy = cv2.Sobel(h_smooth, cv2.CV_32F, 0, 1, ksize=3) * 0.125
+        # Surface normal n = normalize(-gx, -gy, 1) with gentle physically-calibrated dome slope
+        slope_gain = 1.24
+        nx = -gx * slope_gain
+        ny = -gy * slope_gain
+        inv_len = 1.0 / np.sqrt(nx * nx + ny * ny + 1.0)
+        nx *= inv_len
+        ny *= inv_len
+        nz = inv_len
+
+        ndotl = np.clip(nx * lx + ny * ly + nz * lz, 0.0, 1.0)
+        # Soft subsurface-scattered creamy dome illumination (never hard plastic)
+        shade = 0.80 + 0.24 * ndotl
+
+        # Crisp wet-glossy directional specular catchlight on dome crowns
+        ndoth = np.clip(nx * hx + ny * hy + nz * hz, 0.0, 1.0)
+        spec_tight = (ndoth ** 42.0) * (0.56 * spec_mask)
+        spec_broad = (ndoth ** 8.0) * (0.08 * spec_mask)
+
+        albedo = col_num / np.maximum(col_den[:, :, None], 1e-5)
+        # Subtle translucent backlit edge glow (thin margins scatter warm agar backlight)
+        shaded = albedo * shade[:, :, None]
+
+        spec_white = np.array([255.0, 253.0, 246.0], dtype=np.float32)[None, None, :]
+        spec_blue = np.array([234.0, 249.0, 254.0], dtype=np.float32)[None, None, :]
+        spec_rgb = spec_white * (1.0 - blue_mask[:, :, None]) + spec_blue * blue_mask[:, :, None]
+
+        shaded = shaded * (1.0 - spec_tight[:, :, None]) + spec_rgb * spec_tight[:, :, None]
+        shaded += spec_broad[:, :, None] * 22.0
+
+        a3d = alpha_map[:, :, None]
+        img[:] = np.clip(img * (1.0 - a3d) + shaded * a3d, 0.0, 255.0)
+
+    def _render_colonies_gfp(self, img: np.ndarray) -> None:
+        """Render GFP fluorescence colonies + dim autofluorescent non-GFP colonies
+        with organic margins, soft merging menisci, and multi-scale optical bloom.
+        """
+        if not self._colonies:
+            return
+
+        h, w = self.height, self.width
+        emit_layer = np.zeros((h, w, 3), dtype=np.float32)
+
+        for c in self._colonies:
+            cx_c = float(c["x"])
+            cy_c = float(c["y"])
+            r = max(1.0, float(c["radius"]))
+            brightness = float(c["brightness"])
+            has_gfp = bool(c["has_gfp"])
+
+            a2, a3, a4, a5, p2, p3, p4, p5, _ = self._colony_shape_params(c)
+            pad = int(np.ceil(r * 1.32 + 2.5))
+            x0, x1 = max(0, int(cx_c) - pad), min(w, int(cx_c) + pad + 1)
+            y0, y1 = max(0, int(cy_c) - pad), min(h, int(cy_c) + pad + 1)
+            if x1 <= x0 or y1 <= y0:
+                continue
+
+            yy, xx = np.ogrid[y0:y1, x0:x1]
+            ux = (xx - cx_c).astype(np.float32)
+            uy = (yy - cy_c).astype(np.float32)
+            dist = np.sqrt(ux * ux + uy * uy)
+
+            ang = np.arctan2(uy, ux)
+            r_eff = np.maximum(
+                0.8,
+                r * (
+                    1.0
+                    + a2 * np.cos(2.0 * ang + p2)
+                    + a3 * np.cos(3.0 * ang + p3)
+                    + a4 * np.cos(4.0 * ang + p4)
+                    + a5 * np.cos(5.0 * ang + p5)
+                ),
+            )
+
+            d_norm = dist / r_eff
+            edge_soft = max(0.95, 0.16 * r)
+            cov = np.clip((r_eff + 0.5 * edge_soft - dist) / edge_soft, 0.0, 1.0)
+            cov = cov * cov * (3.0 - 2.0 * cov)
+            if not np.any(cov > 0.005):
+                continue
+
+            d_clamped = np.clip(d_norm, 0.0, 1.0)
+            dome_h = np.power(np.maximum(0.0, 1.0 - d_clamped * d_clamped), 0.55)
+            mtex = self._colony_microtex[y0:y1, x0:x1]
+
+            if has_gfp:
+                # Glowing emerald/lime-green GFP colony: denser brighter core, softer green rim
+                core_w = dome_h ** 0.75
+                col_rgb = (
+                    _GFP_POS_RIM_RGB[None, None, :] * (1.0 - core_w[:, :, None])
+                    + _GFP_POS_CORE_RGB[None, None, :] * core_w[:, :, None]
+                )
+                size_gain = 0.65 + 0.42 * np.clip((r - 1.5) / 7.0, 0.0, 1.0)
+                amp = np.clip(brightness * size_gain, 0.45, 1.15) * (1.0 + 0.04 * mtex)
+                sig = col_rgb * (amp * cov * (0.42 + 0.58 * dome_h))[:, :, None]
+                emit_layer[y0:y1, x0:x1] = np.maximum(emit_layer[y0:y1, x0:x1], sig)
+            else:
+                # Faint dim endogenous flavin autofluorescence (realistic dark ghost colonies)
+                dim_alpha = cov * (0.28 + 0.45 * dome_h) * np.clip(brightness, 0.7, 1.0)
+                roi = img[y0:y1, x0:x1]
+                a3d = dim_alpha[:, :, None]
+                roi[:] = roi * (1.0 - a3d * 0.45) + _GFP_DIM_COLONY_RGB[None, None, :] * a3d * 0.55
+
+        # Multi-scale optical bloom from bright GFP colonies (fast pyramid blur)
+        bloom_tight = _fast_blur(emit_layer, 4.2) * 0.34
+        bloom_wide = _fast_blur(emit_layer, 12.5) * 0.16
+        # Slightly tint wide scatter halo emerald-green
+        bloom_wide *= np.array([0.68, 1.06, 0.70], dtype=np.float32)
+
+        # Keep bloom mostly inside dish with faint rim spill
+        dish_spill = np.clip((self.plate_radius + 14.0 - self._r_px) / 14.0, 0.0, 1.0)
+        total_gfp = emit_layer + (bloom_tight + bloom_wide) * dish_spill[:, :, None]
+
+        # Subtle soft optical PSF on emission layer so colony boundaries look photographic
+        img[:] = np.clip(img + total_gfp, 0.0, 255.0)
+
+    # ── Clean Scene Rendering & Cache Management ────────────────────────
+
+    def _render_mode_clean(self, mode: int) -> np.ndarray:
+        """Render clean nominal (exposure=50, intensity=1) float32 RGB scene."""
+        img = self._get_static_bg(mode).copy()
+
+        # Streak loop mats under isolated colonies
+        if self._streak_paths:
+            self._draw_streak_paths_rgb(img, mode)
+
+        # Colonies
+        if mode == 2:
+            self._render_colonies_gfp(img)
+        else:
+            self._render_colonies_bf(img, mode)
+
+        # Subtle camera lens PSF (0.45 px) for natural optical cohesion
+        img = cv2.GaussianBlur(img, (0, 0), 0.45)
+        return np.clip(img, 0.0, 255.0).astype(np.float32)
+
+    def _get_clean_frame(self, mode: int) -> np.ndarray:
+        """Return cached clean float32 RGB scene for `mode`, rebuilding if dirty."""
+        if self._dirty:
+            self._clean_frame_cache.clear()
+            self._dirty = False
+
+        if mode not in self._clean_frame_cache:
+            clean = self._render_mode_clean(mode)
+            self._clean_frame_cache[mode] = clean
+            # Keep legacy attributes up-to-date
+            u8 = np.clip(clean, 0, 255).astype(np.uint8)
+            if mode == 0:
+                self._bf_image = u8
+            elif mode == 1:
+                self._blue_image = u8
+            elif mode == 2:
+                self._gfp_image = u8
+        return self._clean_frame_cache[mode]
+
+    def _render_all(self):
+        """Pre-render active channels (backwards-compatible helper)."""
+        self._clean_frame_cache.clear()
+        self._dirty = False
+        self._get_clean_frame(0)
+        if self._is_xgal:
+            self._get_clean_frame(1)
+        if self.staining == "gfp":
+            self._get_clean_frame(2)
+
+    # ── Growth Dynamics ─────────────────────────────────────────────────
 
     def step(self, dt: float = 1.0):
-        """Advance colony growth by one time step.
-
-        Uses logistic growth: dr/dt = rate * r * (1 - r/r_max)
-        Each colony grows independently toward max_colony_radius.
-        After reaching max radius, colony edges fluctuate (morphology jitter).
-        Only has effect when dynamic=True.
-        """
+        """Advance colony growth by one time step (logistic growth)."""
         if not self.dynamic:
             return
 
@@ -1098,41 +1408,27 @@ class ColonySim:
             rate = c.get("growth_rate", self.growth_rate)
 
             if r < r_max * 0.98:
-                # Active growth: logistic model
                 dr = rate * r * (1.0 - r / r_max) * dt
                 dr += self.rng.normal(0, abs(dr) * 0.05)
                 c["radius"] = max(c.get("initial_radius", 1.0),
                                   min(r_max, r + dr))
             else:
-                # Post-plateau: edge jitter (irregular growth front)
                 jitter = self.rng.normal(0, 0.3) * dt
                 c["radius"] = np.clip(r + jitter, r_max * 0.95, r_max * 1.05)
 
-            # v5: maturity-modulated apparent brightness. Real plates
-            # show pinpoint colonies (just emerged from inoculum) as
-            # translucent / pale-yellow, with full opaque white only
-            # at maturity. Without this scaling, every colony renders
-            # at its initial uniform-random brightness regardless of
-            # growth phase — an agent counting at early time-points
-            # would treat just-emerged 1-px-radius dots as if they
-            # were mature ones.
             if "_base_brightness" not in c:
                 c["_base_brightness"] = c["brightness"]
             mature_frac = float(np.clip(c["radius"] / r_max, 0.0, 1.0))
-            # 60% of base brightness when just emerged, 100% at plateau.
             c["brightness"] = c["_base_brightness"] * (0.60 + 0.40 * mature_frac)
 
-        self._dirty = True  # lazy re-render on next snap_frame()
+        self._dirty = True
 
     def step_autonomous(self, dt: float = 1.0):
-        """Background dynamics — same as step (no SLM effects)."""
+        """Background dynamics — same as step."""
         self.step(dt)
 
     def get_growth_data(self):
-        """Return colony size data for growth tracking.
-
-        Returns dict with per-colony radii and time step.
-        """
+        """Return colony size data for growth tracking."""
         return {
             "time_step": self._time_step,
             "radii": [round(c["radius"], 2) for c in self._colonies],
@@ -1142,14 +1438,16 @@ class ColonySim:
                              for c in self._colonies],
         }
 
-    def set_focal_plane(self, z):
-        """No-op: colony counter has fixed focus."""
-        pass
+    # ── Focus, Channel & Camera Readout ─────────────────────────────────
+
+    def set_focal_plane(self, z: float):
+        """Set lens focus offset (0.0 = sharp focus; nonzero adds Z defocus)."""
+        self.focal_plane = float(z)
 
     def _update_mode(self):
         """Update rendering mode from device state (Channel device)."""
         if "Channel" not in self.state_devices:
-            return  # keep current mode when no devices are registered
+            return
         channel = self.state_devices["Channel"]
         label = channel.get("label", channel.get("Label", "transmitted"))
         if "transmitted" in label:
@@ -1159,25 +1457,50 @@ class ColonySim:
         elif "GFP" in label:
             self.mode = 2
 
-    def snap_frame(self, **kwargs):
-        """Return current frame based on mode."""
-        # Lazy re-render if dirty (dynamics changed state)
-        if self._dirty:
-            self._render_all()
-            self._dirty = False
-
+    def snap_frame(
+        self,
+        mask=None,
+        exposure: float = 50.0,
+        intensity: float = 1.0,
+        **kwargs,
+    ) -> np.ndarray:
+        """Capture a 512×512×3 uint8 RGB camera frame with realistic exposure,
+        illumination scaling, Z-focus defocus, and sensor shot+read noise.
+        """
         self._update_mode()
-        if self.mode == 0:
-            return self._bf_image.copy()
-        elif self.mode == 1:
-            if self._blue_image is not None:
-                return self._blue_image.copy()
-            return np.zeros((self.height, self.width), dtype=np.uint8)
-        elif self.mode == 2:
-            if self._gfp_image is not None:
-                return self._gfp_image.copy()
-            return np.zeros((self.height, self.width), dtype=np.uint8)
-        return self._bf_image.copy()
+        mode = self.mode if self.mode in (0, 1, 2) else 0
+        clean = self._get_clean_frame(mode)
+
+        # Optional Z-focus defocus blur
+        defocus_sigma = abs(float(self.focal_plane)) * 0.45
+        if defocus_sigma > 0.08:
+            f = _fast_blur(clean, defocus_sigma)
+        else:
+            f = clean.copy()
+
+        # Linear exposure & illumination scaling: (exposure / 50.0) * intensity
+        scale = max(0.0, float(exposure) / 50.0) * max(0.0, float(intensity))
+        f *= scale
+
+        # Camera baseline offset + realistic sensor read + photon shot noise
+        if mode == 2:
+            # Low-light GelDoc fluorescence sensor: slightly more read & shot grain
+            offset = 1.2 if scale > 0.0 else 0.5
+            read_std = 1.6 if scale > 0.0 else 0.7
+            photon_k = 0.24
+        else:
+            # Macro lightbox CMOS sensor
+            offset = 0.8 if scale > 0.0 else 0.4
+            read_std = 0.9 if scale > 0.0 else 0.5
+            photon_k = 0.14
+
+        f += offset
+        noise = self._sensor_rng.standard_normal(f.shape, dtype=np.float32)
+        f += noise * (read_std + photon_k * np.sqrt(np.maximum(f, 0.0)))
+
+        return np.clip(f, 0.0, 255.0).astype(np.uint8)
+
+    # ── Ground Truth ────────────────────────────────────────────────────
 
     def get_ground_truth(self):
         """Return colony data for grading."""
@@ -1194,7 +1517,6 @@ class ColonySim:
         mean_radius = np.mean([c["radius"] for c in self._colonies]) if self._colonies else 0
         size_std = np.std([c["radius"] for c in self._colonies]) if self._colonies else 0
 
-        # Zone data
         zone_data = []
         for disc in self.zone_discs:
             zone_data.append({

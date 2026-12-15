@@ -3,15 +3,21 @@ ZebrafishSim — 48hpf zebrafish embryo simulation backend.
 
 Simulates a zebrafish embryo (pharyngula stage, 48 hours post-fertilization)
 in lateral view:
-  - Transparent body with yolk sac, pigmented eye, bright notochord
-  - Beating 2-chamber heart (~150 bpm at 28°C, Q10=2.0)
-  - Blood cells flowing through vasculature (DA, PCV, ISVs, DLAV)
+  - Transparent body with smooth organic contour, granular yolk sac &
+    tapered yolk extension, pigmented eye with iridophore ring & lens,
+    otic vesicle with twin otoliths, vacuolated brick-like notochord,
+    chevron V-somite myotomes, transparent dorsal/ventral median fin fold
+    with actinotrichia rays, and feathery dendritic stellate melanophores
+  - Beating 2-chamber looped heart (~150 bpm at 28°C, Q10=2.0) with
+    myocardial trabeculation
+  - Blood cells flowing through curved vasculature (cranial plexus, DA,
+    PCV, honeycombed caudal vein plexus, chevron S-curved ISVs, DLAV)
   - Z-stack navigation through different tissue layers
 
 Channels:
   - mode 0 (brightfield): Transparent embryo, anatomical landmarks
-  - mode 1 (nucleus-channel): Tg(flk1:GFP) — all vascular endothelium
-  - mode 2 (membrane-channel): Tg(myl7:mCherry) — cardiac myocytes only
+  - mode 1 (flk1-GFP): Tg(flk1:GFP) — vascular endothelium + cranial vessels
+  - mode 2 (myl7-mCherry): Tg(myl7:mCherry) — cardiac myocytes
 
 World: 1024x512 pixels (wide, embryo runs left-to-right).
 At 10x FOV=512, agent sees half the body; must tile to survey full embryo.
@@ -21,10 +27,67 @@ Usage:
     bridge = SimulationBridge(sim)
 """
 
-import numpy as np
+from __future__ import annotations
+
 import cv2
+import numpy as np
+
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+
+
+# ── Fast optical & spline helpers ────────────────────────────────────────
+
+
+def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
+    """Fast Gaussian blur using power-of-two downsampling for large sigmas."""
+    if sigma <= 0.3:
+        return img
+    if sigma < 4.0:
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+    h, w = img.shape[:2]
+    k = 1 << int(np.log2(sigma / 2.0))
+    while k > 1 and (w // k < 8 or h // k < 8):
+        k >>= 1
+    if k <= 1:
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+    sw, sh = max(4, w // k), max(4, h // k)
+    small = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
+    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def _catmull_rom(pts: np.ndarray, samples_per_seg: int = 10,
+                 closed: bool = False) -> np.ndarray:
+    """Smooth Catmull-Rom spline through 2D control points (pure NumPy)."""
+    pts = np.asarray(pts, dtype=np.float32)
+    n = len(pts)
+    if n < 3:
+        return pts
+    if closed:
+        p = np.vstack([pts[-1:], pts, pts[:2]])
+        n_seg = n
+    else:
+        p0 = 2.0 * pts[0] - pts[1]
+        p_end = 2.0 * pts[-1] - pts[-2]
+        p = np.vstack([p0[None, :], pts, p_end[None, :]])
+        n_seg = n - 1
+
+    t = np.linspace(0.0, 1.0, samples_per_seg, endpoint=False, dtype=np.float32)
+    t2 = t * t
+    t3 = t2 * t
+
+    w0 = (-0.5 * t3 + t2 - 0.5 * t)[:, None]
+    w1 = (1.5 * t3 - 2.5 * t2 + 1.0)[:, None]
+    w2 = (-1.5 * t3 + 2.0 * t2 + 0.5 * t)[:, None]
+    w3 = (0.5 * t3 - 0.5 * t2)[:, None]
+
+    segs = []
+    for i in range(n_seg):
+        segs.append(w0 * p[i] + w1 * p[i + 1] + w2 * p[i + 2] + w3 * p[i + 3])
+    if not closed:
+        segs.append(pts[-1:])
+    return np.vstack(segs)
 
 
 class ZebrafishSim(SimBase):
@@ -34,10 +97,7 @@ class ZebrafishSim(SimBase):
 
     def _apply_exposure(self, viewport, exposure, intensity):
         """Clamped exposure scaling: fluo gets the same min(0.02*exp, 2.0)
-        cap as BF instead of the base class's unclamped 0.01*exp that silently
-        capped fluo at grey 127 at default exposure=50. Confirmed lift across
-        multiple backends (RD v3, yeast v6, calcium v5)."""
-        import numpy as np
+        cap as BF instead of the base class's unclamped 0.01*exp."""
         scale = min(intensity * 0.02 * exposure, 2.0)
         return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
 
@@ -57,6 +117,11 @@ class ZebrafishSim(SimBase):
         )
 
         self._seed = seed
+        # Frame anterior-to-mid embryo by default so BF, flk1-GFP vasculature,
+        # and myl7-mCherry beating heart are all visible immediately at 10x.
+        if world_width >= 1024 and viewport_width == 512:
+            self.camera_offset = np.array([75.0, 0.0])
+
         # Override DOF table (zebrafish uses 3.0 for 20x instead of default 4.0)
         self._dof_table = {10: 6.0, 20: 3.0, 40: 1.5, 100: 0.6}
 
@@ -71,10 +136,6 @@ class ZebrafishSim(SimBase):
         # Anesthesia (Tricaine/MS-222)
         self._anesthesia_factor = 1.0  # 1.0 = no effect, 0.0 = full arrest
 
-        # Fluorescence channels (1, 2) get a fluorite-grade chromatic
-        # config — DAPI/blue (~470 nm) and red emission (~580 nm) sit on
-        # opposite sides of the 550 nm reference, so multi-channel coloc
-        # tasks pick up a sub-pixel-to-1px LCA offset at high mag.
         chromatic_fl = {
             "objective_type": "fluorite",
             "reference_wavelength": 550,
@@ -83,336 +144,790 @@ class ZebrafishSim(SimBase):
 
         self._pipeline = {
             0: OpticalPipeline(
-                psf_sigma=0.4, noise={"photon_scale": 8.0, "read_std": 2.0},
-                vignette=0.08, rng_seed=seed + 700),
+                psf_sigma=0.42, noise={"photon_scale": 28.0, "read_std": 1.2},
+                vignette=0.11, rng_seed=seed + 700),
             1: OpticalPipeline(
-                psf_sigma=0.6, noise={"photon_scale": 5.0, "read_std": 2.0},
+                psf_sigma=0.65, noise={"photon_scale": 6.5, "read_std": 1.6},
                 vignette=0.10, chromatic=chromatic_fl, rng_seed=seed + 701),
             2: OpticalPipeline(
-                psf_sigma=0.6, noise={"photon_scale": 5.0, "read_std": 2.0},
+                psf_sigma=0.65, noise={"photon_scale": 6.5, "read_std": 1.6},
                 vignette=0.10, chromatic=chromatic_fl, rng_seed=seed + 702),
         }
 
         self._rng = self.rng
+
+        # Cache version counters & static-layer caches
+        self._isv_version = 0
+        self._edema_version = 0
+        self._bf_static_cache: dict = {}
+        self._gfp_static_cache: dict = {}
+        self._mch_bg_cache: dict = {}
 
         self._generate_body()
         self._generate_vasculature()
         self._generate_heart()
         self._generate_blood_cells(n_rbc)
         self._generate_somites()
+        self._precompute_textures()
+
+    # ── Spine & contour lookup helpers ──
+
+    def _spine_y_at(self, x):
+        return np.interp(x, self._spine_xs, self._spine_ys)
+
+    def _dorsal_y_at(self, x):
+        return np.interp(x, self._dorsal_xs, self._dorsal_ys)
+
+    def _ventral_y_at(self, x):
+        return np.interp(x, self._ventral_xs, self._ventral_ys)
+
+    def _noto_hw_at(self, x):
+        t = np.clip((x - self._noto_x0) / max(self._noto_x1 - self._noto_x0, 1.0), 0.0, 1.0)
+        return 6.2 * (1.0 - t) + 2.1 * t
+
+    def _da_y_at(self, x):
+        return np.interp(x, self._da_wobble_xs, self._da_wobble_ys)
+
+    def _pcv_y_at(self, x):
+        return np.interp(x, self._pcv_wobble_xs, self._pcv_wobble_ys)
+
+    def _dlav_y_at(self, x):
+        return np.interp(x, self._dlav_xs, self._dlav_ys)
+
+    def _isv_curve_xy(self, j: int, f):
+        """Parametric chevron/S-curved (x, y) along ISV j for f in [0, 1]."""
+        f_arr = np.asarray(f, dtype=np.float32)
+        f_c = np.clip(f_arr, 0.0, 1.0)
+        ix_w = float(self._isv_xs[j])
+        y_bot = float(self._isv_y_bot_arr[j])
+        y_top = float(self._isv_y_top_arr[j])
+        y = y_bot - f_c * (y_bot - y_top)
+        chevron_amp = float(self._isv_chevron_amp[j])
+        top_dx = float(self._isv_top_dx[j])
+        wob = float(self._isv_wobble[j])
+        # Smooth organic S-curve following chevron myosepta into dorsal T-arch
+        dx = (-chevron_amp * np.sin(np.pi * np.power(f_c, 0.88))
+              + top_dx * np.power(f_c, 1.45)
+              + wob * np.sin(2.0 * np.pi * f_c + float(self._isv_phase[j])))
+        x = ix_w + dx
+        return x, y
 
     # ── Anatomy generation ──
 
     def _generate_body(self):
-        """Define embryo body outline, eye, yolk, notochord, brain, melanophores."""
+        """Define smooth organic embryo body contour, eye, otic vesicle,
+        yolk sac + extension, swim bladder, notochord, fin fold, melanophores."""
         rng = self._rng
 
-        # Body outline control points (lateral view: head left, tail right)
-        # Dorsal edge
-        self._dorsal_pts = np.array([
-            [120, 248], [140, 228], [160, 218], [190, 215],
-            [220, 218], [260, 220], [350, 222], [500, 226],
-            [650, 234], [750, 242], [830, 250], [850, 253],
+        # Gently arched organic spine (notochord midline, lateral view)
+        spine_ctrl = np.array([
+            [210, 240], [265, 234], [345, 230], [450, 232],
+            [565, 237], [685, 243], [795, 248], [868, 251], [898, 252],
         ], dtype=np.float32)
-        # Ventral edge (includes yolk bulge)
-        self._ventral_pts = np.array([
-            [120, 258], [140, 268], [160, 275], [190, 282],
-            [220, 288], [260, 292], [350, 288], [500, 278],
-            [650, 268], [750, 260], [830, 256], [850, 253],
+        spine_curve = _catmull_rom(spine_ctrl, samples_per_seg=14, closed=False)
+        self._spine_xs = spine_curve[:, 0]
+        self._spine_ys = spine_curve[:, 1]
+
+        # Smooth dorsal contour (snout -> head dome -> trunk -> tail tip)
+        dorsal_ctrl = np.array([
+            [96, 246], [104, 224], [124, 203], [156, 192],
+            [196, 190], [238, 193], [290, 195], [375, 195],
+            [475, 199], [585, 207], [695, 218], [790, 230],
+            [858, 242], [890, 249], [902, 252],
         ], dtype=np.float32)
+        self._dorsal_pts = _catmull_rom(dorsal_ctrl, samples_per_seg=8, closed=False)
+        self._dorsal_xs = self._dorsal_pts[:, 0]
+        self._dorsal_ys = self._dorsal_pts[:, 1]
 
-        # Eye (prominent dark pigmented structure)
-        self._eye_x = 172.0
-        self._eye_y = 228.0
-        self._eye_radius = 26.0
-        self._lens_radius = 10.0
-        self._eye_z = 15.0  # slightly dorsal
+        # Smooth ventral body contour (snout -> mouth/jaw -> throat -> trunk -> tail tip)
+        ventral_ctrl = np.array([
+            [96, 246], [98, 255], [107, 257], [103, 263],
+            [122, 275], [154, 285], [186, 290], [218, 293],
+            [252, 284], [320, 276], [420, 273], [535, 272],
+            [645, 269], [755, 266], [840, 261], [888, 256], [902, 252],
+        ], dtype=np.float32)
+        self._ventral_pts = _catmull_rom(ventral_ctrl, samples_per_seg=8, closed=False)
+        order_v = np.argsort(self._ventral_pts[:, 0])
+        self._ventral_xs = self._ventral_pts[order_v, 0]
+        self._ventral_ys = self._ventral_pts[order_v, 1]
 
-        # Otic vesicle (small circle behind eye, visible at 20x+)
-        self._otic_x = 230.0
-        self._otic_y = 240.0
-        self._otic_r = 12.0
-        self._otic_z = 10.0
-
-        # Brain region (head — darker translucent area)
-        self._brain_x0 = 140.0
-        self._brain_x1 = 235.0
-        self._brain_y0 = 218.0
-        self._brain_y1 = 260.0
-        self._brain_z = 12.0
-
-        # Melanophore pigment spots along body and head
-        n_melano = 35
-        melano_xs = np.concatenate([
-            rng.uniform(140, 210, 8),     # head melanophores
-            rng.uniform(250, 800, 22),     # trunk lateral line
-            rng.uniform(160, 230, 5),      # dorsal head
-        ])
-        melano_ys = np.concatenate([
-            rng.uniform(218, 250, 8),      # head (near dorsal)
-            rng.uniform(224, 246, 22),      # trunk near dorsal midline
-            rng.uniform(214, 222, 5),       # above dorsal edge
-        ])
-        melano_r = rng.uniform(1.5, 4.0, n_melano)
-        self._melanophores = np.column_stack([melano_xs, melano_ys, melano_r])
-        self._melanophore_z = 5.0  # superficial
-
-        # Yolk sac (large, ventral-anterior, granular)
-        self._yolk_cx = 290.0
-        self._yolk_cy = 330.0
-        self._yolk_rx = 95.0
-        self._yolk_ry = 55.0
+        # Unified smooth teardrop yolk sac + tapered yolk extension
+        yolk_ctrl = np.array([
+            [248, 287], [282, 276], [336, 273], [402, 273],
+            [468, 275], [520, 279], [552, 285], [558, 289],
+            [548, 295], [510, 301], [462, 307], [420, 315],
+            [388, 338], [358, 363], [318, 375], [278, 368],
+            [252, 344], [244, 314],
+        ], dtype=np.float32)
+        self._yolk_poly = _catmull_rom(yolk_ctrl, samples_per_seg=8, closed=True)
+        self._yolk_cx = 316.0
+        self._yolk_cy = 324.0
+        self._yolk_rx = 76.0
+        self._yolk_ry = 51.0
         self._yolk_z = -60.0
 
-        # Yolk extension (tapered tube connecting yolk to trunk).  At 48
-        # hpf the yolk extension is the diagnostic ventral landmark — a
-        # long tapered tube running along the ventral midline from the
-        # yolk-ball to roughly somite ~14-16 (Kimmel 1995 Long-pec stage;
-        # ZFIN atlas).  Pre-fix stopped at x=480 (one third of the trunk)
-        # — extended to x=560 with a taper so the ventral profile reads
-        # correctly at low mag.
-        self._yolk_ext_x0 = 350.0
-        self._yolk_ext_x1 = 560.0
-        self._yolk_ext_y = 286.0
-        self._yolk_ext_hy = 8.0
-        # Ventral half-height of yolk extension tapers from anterior
-        # (full-thickness, joined to yolk ball) to posterior (thin tail).
+        self._yolk_ext_x0 = 385.0
+        self._yolk_ext_x1 = 558.0
+        self._yolk_ext_y = 289.0
+        self._yolk_ext_hy = 12.0
         self._yolk_ext_hy_tail = 3.5
 
-        # Notochord (bright rod, main landmark)
-        self._noto_y = 256.0
-        self._noto_x0 = 165.0
-        self._noto_x1 = 835.0
-        self._noto_hw = 5.0  # half-width in pixels
+        # Pigmented eye
+        self._eye_x = 152.0
+        self._eye_y = 242.0
+        self._eye_radius = 27.0
+        self._lens_radius = 11.5
+        self._eye_z = 15.0
+
+        # Otic vesicle
+        self._otic_x = 212.0
+        self._otic_y = 228.0
+        self._otic_r = 14.0
+        self._otic_z = 10.0
+
+        # Brain region
+        self._brain_x0 = 118.0
+        self._brain_x1 = 230.0
+        self._brain_y0 = 194.0
+        self._brain_y1 = 244.0
+        self._brain_z = 12.0
+
+        # Notochord
+        self._noto_x0 = 222.0
+        self._noto_x1 = 888.0
+        self._noto_y = 236.0
+        self._noto_hw = 5.0
         self._noto_z = 0.0
 
-        # Pre-generate yolk texture (coarse + fine granules)
-        rng_y = np.random.default_rng(self._seed + 1111)
-        fine = rng_y.normal(0, 1,
-                            (self.height, self.width)).astype(np.float32)
-        coarse = rng_y.normal(0, 1,
-                              (self.height, self.width)).astype(np.float32)
-        coarse = cv2.GaussianBlur(coarse, (0, 0), sigmaX=3.5)
-        fine = cv2.GaussianBlur(fine, (0, 0), sigmaX=1.0)
-        self._yolk_tex = coarse * 0.6 + fine * 0.4
+        # Swim bladder primordia
+        self._sb_x = 336.0
+        self._sb_y = 263.0
+        self._sb_r = 14.0
+        self._sb_rx = 29.0
+        self._sb_ry = 12.5
+        self._sb_z = -5.0
 
-        # Pre-generate body-interior muscle-striation texture: anisotropic
-        # noise blurred more along x than y so it reads as fibre direction.
-        # Real zebrafish trunk under BF shows myomere fibres running
-        # antero-posteriorly within each somite.
-        rng_b = np.random.default_rng(self._seed + 2222)
-        body_noise = rng_b.normal(0, 1,
-                                  (self.height, self.width)).astype(np.float32)
-        # Anisotropic blur: sigma_x larger than sigma_y -> horizontal streaks
-        body_tex_x = cv2.GaussianBlur(body_noise, (0, 0),
-                                       sigmaX=4.0, sigmaY=0.8)
-        body_tex_fine = cv2.GaussianBlur(body_noise, (0, 0), sigmaX=1.2)
-        self._body_tex = body_tex_x * 0.7 + body_tex_fine * 0.3
-
-        # Swim bladder primordia (48 hpf: just forming as a small round sac)
-        # Located anterior trunk, just ventral to the notochord, between DA and gut.
-        # At 48hpf: ~25 px diameter, partially inflated.  Appears as a round clear
-        # region with dark refractile walls (thin epithelium) in brightfield.
-        self._sb_x = 465.0   # anterior trunk (between somites 12-15)
-        self._sb_y = 272.0   # ventral to DA (y=247), dorsal to gut
-        self._sb_r = 13.0    # primordia radius (~25 µm at 48hpf, 1px=2µm here)
-        self._sb_z = -5.0    # slightly ventral (lower Z)
-
-        # Median fin fold (transparent membrane, dorsal + ventral from mid-trunk to tail)
-        # Dorsal fin fold: extends above dorsal edge from trunk to tail tip
-        self._fin_dorsal_pts = np.array([
-            [350, 222], [500, 215], [650, 218], [750, 228],
-            [830, 240], [855, 252],  # outer edge (above body)
-            [850, 253], [830, 250], [750, 242], [650, 234],
-            [500, 226], [350, 222],  # body edge (inner)
+        # Continuous transparent median fin fold
+        fin_outer_ctrl = np.array([
+            [315, 195], [390, 187], [485, 183], [595, 188],
+            [705, 199], [800, 212], [868, 224], [906, 236],
+            [920, 252], [906, 269], [868, 281], [795, 290],
+            [695, 294], [595, 297], [552, 305], [510, 314],
+            [455, 320], [412, 324], [386, 336],
         ], dtype=np.float32)
-        # Ventral fin fold: extends below ventral edge
-        self._fin_ventral_pts = np.array([
-            [400, 288], [500, 290], [650, 282], [750, 272],
-            [830, 262], [855, 254],  # outer edge (below body)
-            [850, 253], [830, 256], [750, 260], [650, 268],
-            [500, 278], [400, 288],  # body edge (inner)
-        ], dtype=np.float32)
+        self._fin_outer_pts = _catmull_rom(fin_outer_ctrl, samples_per_seg=8, closed=False)
+        self._fin_dorsal_pts = self._fin_outer_pts[:len(self._fin_outer_pts) // 2]
+        self._fin_ventral_pts = self._fin_outer_pts[len(self._fin_outer_pts) // 2:]
         self._fin_z = 0.0
 
+        self._generate_melanophores(rng)
+
+    def _generate_melanophores(self, rng):
+        """Generate photorealistic, organic, granular dendritic melanophores
+        strictly positioned inside the embryo body and yolk compartments
+        (dorsal head/trunk stripe, lateral myoseptum stripe, swim bladder cap,
+        ventral stripe, and sparse yolk surface patches)."""
+        mel_records = []
+        mel_simple = []
+
+        def _slope_deg(fn, x):
+            y0 = float(fn(x - 3.0))
+            y1 = float(fn(x + 3.0))
+            return float(np.degrees(np.arctan2(y1 - y0, 6.0)))
+
+        def _make_organic_patch(cx, cy, rx_base, ry_base, tangent_deg, style):
+            """Build organic multi-lobed granular melanin patch + short feathered wisps."""
+            lobes = []
+            wisps = []
+            granules = []
+            ang_rad = np.radians(tangent_deg)
+            ct, st = float(np.cos(ang_rad)), float(np.sin(ang_rad))
+
+            if style == "stripe":
+                n_lobes = int(rng.integers(5, 9))
+                for k in range(n_lobes):
+                    along = rng.uniform(-1.15, 1.15) * rx_base
+                    across = rng.uniform(-0.42, 0.42) * ry_base
+                    lx = cx + along * ct - across * st
+                    ly = cy + along * st + across * ct
+                    lrx = rx_base * rng.uniform(0.35, 0.78)
+                    lry = ry_base * rng.uniform(0.42, 0.88)
+                    la = tangent_deg + float(rng.uniform(-22.0, 22.0))
+                    alpha = float(rng.uniform(0.55, 0.92) * (1.0 - 0.25 * abs(along) / max(rx_base * 1.2, 0.5)))
+                    lobes.append((lx, ly, lrx, lry, la, alpha))
+
+                # Short ruffled pigment wisps mostly hugging the stripe tangent
+                n_w = int(rng.integers(2, 5))
+                for _ in range(n_w):
+                    side = float(rng.choice([-1.0, 1.0]))
+                    wa = ang_rad + (0.0 if side > 0 else np.pi) + float(rng.uniform(-0.42, 0.42))
+                    wlen = rx_base * float(rng.uniform(0.65, 1.35))
+                    pts = [(cx + rng.uniform(-0.3, 0.3) * rx_base, cy + rng.uniform(-0.25, 0.25) * ry_base)]
+                    px, py = pts[0]
+                    cur_a = wa
+                    for _ in range(3):
+                        cur_a += float(rng.uniform(-0.45, 0.45))
+                        px += np.cos(cur_a) * (wlen / 3.0)
+                        py += np.sin(cur_a) * (wlen / 3.0) * 0.62
+                        pts.append((px, py))
+                    wisps.append((pts, float(ry_base * rng.uniform(0.28, 0.48)), float(rng.uniform(0.40, 0.72))))
+
+                # Fine peripheral melanosome granules
+                n_g = int(rng.integers(6, 12))
+                for _ in range(n_g):
+                    along = rng.uniform(-1.55, 1.55) * rx_base
+                    across = rng.uniform(-0.85, 0.85) * ry_base
+                    gx = cx + along * ct - across * st
+                    gy = cy + along * st + across * ct
+                    granules.append((gx, gy, float(rng.uniform(0.45, 1.05)), float(rng.uniform(0.35, 0.82))))
+
+            elif style in ("cranial", "yolk"):
+                n_lobes = int(rng.integers(6, 10))
+                for _ in range(n_lobes):
+                    rad_off = rx_base * float(rng.uniform(0.0, 0.72))
+                    theta = float(rng.uniform(0.0, 2.0 * np.pi))
+                    lx = cx + np.cos(theta) * rad_off
+                    ly = cy + np.sin(theta) * rad_off * (ry_base / max(rx_base, 0.5))
+                    lrx = rx_base * float(rng.uniform(0.30, 0.65))
+                    lry = ry_base * float(rng.uniform(0.28, 0.60))
+                    la = float(rng.uniform(0.0, 180.0))
+                    lobes.append((lx, ly, lrx, lry, la, float(rng.uniform(0.48, 0.88))))
+
+                # Soft, short, organic wavy dendritic clouds (NOT long stiff neuron spikes)
+                n_w = int(rng.integers(4, 7))
+                base_a = np.linspace(0.0, 2.0 * np.pi, n_w, endpoint=False) + rng.uniform(-0.45, 0.45, n_w)
+                for wa in base_a:
+                    wlen = rx_base * float(rng.uniform(0.80, 1.55))
+                    pts = [(cx, cy)]
+                    px, py = cx, cy
+                    cur_a = float(wa)
+                    n_st = int(rng.integers(3, 5))
+                    for st_i in range(n_st):
+                        cur_a += float(rng.uniform(-0.55, 0.55))
+                        px += np.cos(cur_a) * (wlen / n_st)
+                        py += np.sin(cur_a) * (wlen / n_st) * (ry_base / max(rx_base, 0.5))
+                        pts.append((px, py))
+                        if st_i == 1 and rng.random() < 0.45:
+                            fa = cur_a + float(rng.choice([-1.0, 1.0]) * rng.uniform(0.45, 0.95))
+                            fl = (wlen / n_st) * float(rng.uniform(0.7, 1.15))
+                            fx = px + np.cos(fa) * fl
+                            fy = py + np.sin(fa) * fl * (ry_base / max(rx_base, 0.5))
+                            wisps.append(([(px, py), (fx, fy)], float(rx_base * 0.22), float(rng.uniform(0.32, 0.58))))
+                    wisps.append((pts, float(rx_base * rng.uniform(0.24, 0.42)), float(rng.uniform(0.42, 0.74))))
+
+                n_g = int(rng.integers(9, 16))
+                for _ in range(n_g):
+                    gr_d = rx_base * float(rng.uniform(0.35, 1.65))
+                    ga = float(rng.uniform(0.0, 2.0 * np.pi))
+                    gx = cx + np.cos(ga) * gr_d
+                    gy = cy + np.sin(ga) * gr_d * (ry_base / max(rx_base, 0.5))
+                    granules.append((gx, gy, float(rng.uniform(0.45, 1.15)), float(rng.uniform(0.30, 0.78))))
+
+            else:  # "cap" — mottled granular saddle above swim bladder
+                n_lobes = int(rng.integers(6, 10))
+                for _ in range(n_lobes):
+                    lx = cx + float(rng.uniform(-1.1, 1.1) * rx_base)
+                    ly = cy + float(rng.uniform(-0.55, 0.55) * ry_base)
+                    lrx = rx_base * float(rng.uniform(0.36, 0.75))
+                    lry = ry_base * float(rng.uniform(0.38, 0.78))
+                    lobes.append((lx, ly, lrx, lry, float(rng.uniform(-25.0, 25.0)), float(rng.uniform(0.50, 0.88))))
+                n_g = int(rng.integers(8, 14))
+                for _ in range(n_g):
+                    gx = cx + float(rng.uniform(-1.35, 1.35) * rx_base)
+                    gy = cy + float(rng.uniform(-0.85, 0.85) * ry_base)
+                    granules.append((gx, gy, float(rng.uniform(0.50, 1.10)), float(rng.uniform(0.35, 0.82))))
+
+            return lobes, wisps, granules
+
+        # 1. Cranial dorsal head patches (strictly inset beneath dorsal dome, clear of eye)
+        head_spots = [
+            (114.0, 6.2, 5.2, 3.4, 1),
+            (132.0, 5.8, 6.2, 3.8, 0),
+            (152.0, 5.6, 6.6, 4.0, 0),
+            (172.0, 7.0, 6.0, 3.8, 1),
+            (191.0, 5.8, 6.4, 3.8, 0),
+            (210.0, 5.4, 5.8, 3.4, 0),
+            (228.0, 6.0, 5.4, 3.0, 1),
+        ]
+        for bx, inset, rx_b, ry_b, d_layer in head_spots:
+            mx = bx + float(rng.uniform(-4.5, 4.5))
+            dy = float(self._dorsal_y_at(mx))
+            my = dy + inset + float(rng.uniform(0.0, 3.2))
+            # Keep strictly clear of the eye socket
+            if np.hypot(mx - self._eye_x, my - self._eye_y) < self._eye_radius + 5.5:
+                my = dy + 4.8
+            rx = rx_b * float(rng.uniform(0.84, 1.18))
+            ry = ry_b * float(rng.uniform(0.84, 1.15))
+            ang = _slope_deg(self._dorsal_y_at, mx)
+            lobes, wisps, granules = _make_organic_patch(mx, my, rx, ry, ang, "cranial")
+            mel_records.append({
+                "x": mx, "y": my, "r": rx,
+                "compartment": "body",
+                "depth_layer": d_layer,
+                "density": float(rng.uniform(0.76, 0.96) if d_layer == 0 else rng.uniform(0.46, 0.68)),
+                "lobes": lobes, "wisps": wisps, "granules": granules,
+            })
+            mel_simple.append([mx, my, rx])
+
+        # 2. Dorsal trunk & tail stripe (elongated flattened mossy patches strictly inside dorsal rim)
+        dorsal_xs = np.linspace(246.0, 868.0, 26) + rng.uniform(-6.5, 6.5, 26)
+        for mx in dorsal_xs:
+            mx = float(np.clip(mx, 242.0, 876.0))
+            t_tail = np.clip((mx - 242.0) / 634.0, 0.0, 1.0)
+            dy = float(self._dorsal_y_at(mx))
+            inset = (3.2 + rng.uniform(0.2, 2.0)) * (1.0 - 0.35 * t_tail)
+            my = dy + inset
+            rx = float(rng.uniform(4.8, 8.2) * (1.0 - 0.45 * t_tail))
+            ry = float(rng.uniform(1.8, 2.7) * (1.0 - 0.42 * t_tail))
+            ang = _slope_deg(self._dorsal_y_at, mx)
+            d_layer = 1 if rng.random() < 0.25 else 0
+            lobes, wisps, granules = _make_organic_patch(mx, my, rx, ry, ang, "stripe")
+            mel_records.append({
+                "x": mx, "y": my, "r": rx,
+                "compartment": "body",
+                "depth_layer": d_layer,
+                "density": float(rng.uniform(0.76, 0.96) if d_layer == 0 else rng.uniform(0.45, 0.66)),
+                "lobes": lobes, "wisps": wisps, "granules": granules,
+            })
+            mel_simple.append([mx, my, rx])
+
+        # 3. Lateral midline stripe (sparse, delicate horizontal flecks along horizontal myoseptum)
+        lat_xs = np.linspace(325.0, 775.0, 11) + rng.uniform(-12.0, 12.0, 11)
+        for mx in lat_xs:
+            mx = float(mx)
+            t_tail = np.clip((mx - 325.0) / 450.0, 0.0, 1.0)
+            my = float(self._spine_y_at(mx) + self._noto_hw_at(mx) + rng.uniform(0.8, 3.2))
+            rx = float(rng.uniform(2.8, 5.2) * (1.0 - 0.35 * t_tail))
+            ry = float(rng.uniform(1.2, 1.9) * (1.0 - 0.30 * t_tail))
+            ang = _slope_deg(self._spine_y_at, mx)
+            d_layer = 1 if rng.random() < 0.35 else 0
+            lobes, wisps, granules = _make_organic_patch(mx, my, rx, ry, ang, "stripe")
+            mel_records.append({
+                "x": mx, "y": my, "r": rx,
+                "compartment": "body",
+                "depth_layer": d_layer,
+                "density": float(rng.uniform(0.52, 0.78) if d_layer == 0 else rng.uniform(0.32, 0.52)),
+                "lobes": lobes, "wisps": wisps, "granules": granules,
+            })
+            mel_simple.append([mx, my, rx])
+
+        # 4. Dorsal swim bladder pigment cap (dense mottled saddle hugging dorsal swim bladder)
+        sb_xs = np.linspace(self._sb_x - 24.0, self._sb_x + 25.0, 6) + rng.uniform(-3.0, 3.0, 6)
+        for mx in sb_xs:
+            mx = float(mx)
+            dx_sb = (mx - self._sb_x) / max(self._sb_rx, 1.0)
+            dome_h = float(self._sb_ry * np.sqrt(max(0.05, 1.0 - min(0.92, dx_sb * dx_sb))))
+            my = float(self._sb_y - dome_h * rng.uniform(0.55, 0.92))
+            rx = float(rng.uniform(4.2, 6.4))
+            ry = float(rng.uniform(2.2, 3.4))
+            d_layer = 1 if rng.random() < 0.35 else 0
+            lobes, wisps, granules = _make_organic_patch(mx, my, rx, ry, -4.0, "cap")
+            mel_records.append({
+                "x": mx, "y": my, "r": rx,
+                "compartment": "body",
+                "depth_layer": d_layer,
+                "density": float(rng.uniform(0.65, 0.88) if d_layer == 0 else rng.uniform(0.45, 0.65)),
+                "lobes": lobes, "wisps": wisps, "granules": granules,
+            })
+            mel_simple.append([mx, my, rx])
+
+        # 5. Ventral trunk & tail stripe (elongated granular dashes strictly inside ventral boundary)
+        vent_xs = np.linspace(396.0, 864.0, 17) + rng.uniform(-7.0, 7.0, 17)
+        for mx in vent_xs:
+            mx = float(np.clip(mx, 392.0, 872.0))
+            t_tail = np.clip((mx - 392.0) / 480.0, 0.0, 1.0)
+            vy = float(self._ventral_y_at(mx))
+            inset = (3.0 + rng.uniform(0.3, 2.0)) * (1.0 - 0.35 * t_tail)
+            my = vy - inset
+            rx = float(rng.uniform(4.0, 6.8) * (1.0 - 0.45 * t_tail))
+            ry = float(rng.uniform(1.5, 2.3) * (1.0 - 0.40 * t_tail))
+            ang = _slope_deg(self._ventral_y_at, mx)
+            d_layer = 1 if rng.random() < 0.30 else 0
+            lobes, wisps, granules = _make_organic_patch(mx, my, rx, ry, ang, "stripe")
+            mel_records.append({
+                "x": mx, "y": my, "r": rx,
+                "compartment": "body",
+                "depth_layer": d_layer,
+                "density": float(rng.uniform(0.64, 0.88) if d_layer == 0 else rng.uniform(0.38, 0.60)),
+                "lobes": lobes, "wisps": wisps, "granules": granules,
+            })
+            mel_simple.append([mx, my, rx])
+
+        # 6. Sparse organic yolk sac & yolk extension melanophores (well inset inside yolk)
+        yolk_spots = [
+            (282.0, 306.0, 6.8, 5.6, 0),
+            (318.0, 302.0, 5.6, 4.6, 1),
+            (354.0, 314.0, 6.2, 5.2, 0),
+            (296.0, 350.0, 7.0, 5.6, 0),
+            (340.0, 346.0, 5.8, 4.8, 1),
+            (392.0, 294.0, 5.0, 3.6, 0),
+            (442.0, 290.0, 4.6, 3.0, 1),
+            (494.0, 288.0, 4.2, 2.6, 0),
+        ]
+        for bx, by, rx_b, ry_b, d_layer in yolk_spots:
+            mx = bx + float(rng.uniform(-6.0, 6.0))
+            my = by + float(rng.uniform(-4.0, 4.0))
+            rx = rx_b * float(rng.uniform(0.84, 1.16))
+            ry = ry_b * float(rng.uniform(0.84, 1.15))
+            lobes, wisps, granules = _make_organic_patch(mx, my, rx, ry, float(rng.uniform(-25.0, 25.0)), "yolk")
+            mel_records.append({
+                "x": mx, "y": my, "r": rx,
+                "compartment": "yolk",
+                "depth_layer": d_layer,
+                "density": float(rng.uniform(0.68, 0.88) if d_layer == 0 else rng.uniform(0.42, 0.62)),
+                "lobes": lobes, "wisps": wisps, "granules": granules,
+            })
+            mel_simple.append([mx, my, rx])
+
+        self._melanophore_dendrites = mel_records
+        self._melanophores = np.array(mel_simple, dtype=np.float32)
+        self._melanophore_z = 5.0
+
     def _generate_vasculature(self):
-        """Generate vessel network: DA, PCV, ISVs, DLAV."""
+        """Generate organically curved vessel network: rich cranial capillary
+        plexus, DA, PCV, honeycombed caudal vein plexus (CVP), chevron S-curved
+        ISVs with smooth dorsal T-arches, curved DLAV, and looping yolk SIV."""
         rng = self._rng
 
-        # Dorsal aorta — tapers from anterior (thicker, near heart) to tail.
-        self._da_y = 247.0
-        self._da_x0 = 220.0
-        self._da_x1 = 790.0
+        # Dorsal aorta
+        self._da_x0 = 235.0
+        self._da_x1 = 852.0
         self._da_z = 8.0
-        self._da_r = 3.5
-        # Anterior:posterior radius ratio (real DA is ~1.4x thicker near heart).
-        self._da_r_head = 4.5
-        self._da_r_tail = 2.6
+        self._da_r = 3.4
+        self._da_r_head = 3.7
+        self._da_r_tail = 1.85
 
-        # Posterior cardinal vein — wider lumen than DA, also tapers.
-        self._pcv_y = 265.0
-        self._pcv_x0 = 220.0
-        self._pcv_x1 = 790.0
+        n_pts = 52
+        self._da_wobble_xs = np.linspace(self._da_x0, self._da_x1, n_pts, dtype=np.float32)
+        da_base_y = self._spine_y_at(self._da_wobble_xs) + self._noto_hw_at(self._da_wobble_xs) + 4.5
+        self._da_wobble_ys = (
+            da_base_y
+            + 0.75 * np.sin(np.linspace(0, 3.2 * np.pi, n_pts) + rng.uniform(0, 2 * np.pi))
+            + rng.uniform(-0.35, 0.35, n_pts)
+        ).astype(np.float32)
+        self._da_y = float(np.median(self._da_wobble_ys))
+
+        # Posterior cardinal vein
+        self._pcv_x0 = 240.0
+        self._pcv_x1 = 850.0
         self._pcv_z = -8.0
         self._pcv_r = 3.0
-        self._pcv_r_head = 4.2
-        self._pcv_r_tail = 2.4
+        self._pcv_r_head = 3.5
+        self._pcv_r_tail = 1.75
 
-        # Wobble profiles for vessel midlines (low-freq, ~1-2 px amplitude).
-        n_wobble_pts = 24
-        self._da_wobble_xs = np.linspace(self._da_x0, self._da_x1, n_wobble_pts)
-        self._da_wobble_ys = (self._da_y
-                              + 0.7 * np.sin(np.linspace(0, 2.5 * np.pi, n_wobble_pts)
-                                              + rng.uniform(0, 2 * np.pi))
-                              + rng.uniform(-0.4, 0.4, n_wobble_pts))
-        self._pcv_wobble_xs = np.linspace(self._pcv_x0, self._pcv_x1, n_wobble_pts)
-        self._pcv_wobble_ys = (self._pcv_y
-                               + 0.9 * np.sin(np.linspace(0, 2.0 * np.pi, n_wobble_pts)
-                                               + rng.uniform(0, 2 * np.pi))
-                               + rng.uniform(-0.5, 0.5, n_wobble_pts))
+        self._pcv_wobble_xs = np.linspace(self._pcv_x0, self._pcv_x1, n_pts, dtype=np.float32)
+        t_pcv = (self._pcv_wobble_xs - self._pcv_x0) / (self._pcv_x1 - self._pcv_x0)
+        pcv_sep = 12.0 * (1.0 - 0.55 * t_pcv)
+        pcv_base_y = self._da_y_at(self._pcv_wobble_xs) + pcv_sep
+        self._pcv_wobble_ys = (
+            pcv_base_y
+            + 0.9 * np.sin(np.linspace(0, 2.5 * np.pi, n_pts) + rng.uniform(0, 2 * np.pi))
+            + rng.uniform(-0.4, 0.4, n_pts)
+        ).astype(np.float32)
+        self._pcv_y = float(np.median(self._pcv_wobble_ys))
 
-        # Intersegmental vessels.  Literature: 48 hpf zebrafish has ~30
-        # ISVs per side along the full trunk + tail (one per somite pair;
-        # Isogai 2001/2003).  Pre-fix used n=18 which read as a sparse
-        # ladder at 10x; bumped to 26 to match the regular-array pattern
-        # described in fli1:GFP imaging protocols (Tobia 2014, PMID
-        # 25468604).  Spacing along the trunk is ~20 px (=40 µm), close
-        # to one ISV per somite at this scale.
+        # Honeycombed Caudal Vein Plexus (CVP) starting near posterior yolk extension
+        self._cvp_x0 = 468.0
+        self._cvp_x1 = 842.0
+        self._cvp_segments = self._build_caudal_plexus(rng)
+
+        # Curved DLAV following dorsal neural tube contour
+        n_dlav = 52
+        self._dlav_xs = np.linspace(248.0, 848.0, n_dlav, dtype=np.float32)
+        t_dl = (self._dlav_xs - 248.0) / (848.0 - 248.0)
+        dlav_inset = 7.5 * (1.0 - 0.45 * t_dl)
+        self._dlav_ys = (
+            self._dorsal_y_at(self._dlav_xs) + dlav_inset
+            + 0.7 * np.sin(np.linspace(0, 5.5 * np.pi, n_dlav) + rng.uniform(0, 2 * np.pi))
+        ).astype(np.float32)
+        self._dlav_y = float(np.median(self._dlav_ys))
+        self._dlav_z = 30.0
+        self._dlav_r = 1.45
+
+        # 26 Chevron / S-curved Intersegmental Vessels (ISVs)
         n_isv = 26
-        self._isv_xs = np.linspace(260.0, 785.0, n_isv)
-        self._isv_xs += rng.uniform(-1.2, 1.2, n_isv)
-        self._isv_y_bot = self._da_y
-        self._isv_y_top = 200.0
+        u = np.linspace(0.0, 1.0, n_isv)
+        u_warped = u - 0.05 * np.sin(np.pi * u)
+        self._isv_xs = (256.0 + u_warped * (836.0 - 256.0)
+                        + rng.uniform(-1.8, 1.8, n_isv)).astype(np.float64)
+        self._isv_y_bot_arr = self._da_y_at(self._isv_xs).astype(np.float32)
+        self._isv_y_top_arr = self._dlav_y_at(self._isv_xs).astype(np.float32)
+        self._isv_y_bot = float(np.median(self._isv_y_bot_arr))
+        self._isv_y_top = float(np.median(self._isv_y_top_arr))
         self._isv_z_bot = self._da_z
         self._isv_z_top = 30.0
-        self._isv_r = 1.7  # bumped from 1.5 so visible at 10x
+        self._isv_r = 1.4
         self._n_isv = n_isv
-        # Per-ISV slight x-wobble at top so ISVs aren't perfectly vertical
-        self._isv_top_dx = rng.uniform(-3.0, 3.0, n_isv)
-        # Per-ISV growth fraction: 1.0 = normal, 0.0 = absent
+
+        self._isv_chevron_amp = (9.8 - 3.8 * u + rng.uniform(-1.6, 1.6, n_isv)).astype(np.float32)
+        self._isv_top_dx = (3.8 + rng.uniform(-2.6, 2.8, n_isv)).astype(np.float32)
+        self._isv_wobble = rng.uniform(-1.8, 1.8, n_isv).astype(np.float32)
+        self._isv_phase = rng.uniform(0.0, 2.0 * np.pi, n_isv).astype(np.float32)
         self._isv_growth = np.ones(n_isv, dtype=np.float64)
 
-        # DLAV (dorsal longitudinal anastomotic vessel)
-        self._dlav_y = self._isv_y_top
-        self._dlav_x0 = self._isv_xs[0] - 5
-        self._dlav_x1 = self._isv_xs[-1] + 5
-        self._dlav_z = 30.0
-        self._dlav_r = 1.6  # bumped from 1.2
+        self._dlav_x0 = float(self._isv_xs[0] - 5)
+        self._dlav_x1 = float(self._isv_xs[-1] + 5)
 
-        # GFP intensities (vessels)
-        self._da_gfp = 185.0   # bumped from 175 for visibility at 10x
-        self._pcv_gfp = 165.0
-        self._isv_gfp = 150.0 + rng.uniform(-10, 10, n_isv)  # bumped from 135
-        self._dlav_gfp = 140.0
-        # Per-ISV per-segment intensity variation (endothelial cell bodies)
-        # 6 segments to match render loop. Slightly brighter at junctions.
-        n_seg = 6
-        self._isv_seg_gain = (1.0
-                              + 0.18 * rng.standard_normal((n_isv, n_seg))
-                              .astype(np.float32))
-        self._isv_seg_gain = np.clip(self._isv_seg_gain, 0.65, 1.35)
+        # GFP intensities
+        self._da_gfp = 192.0
+        self._pcv_gfp = 152.0
+        self._isv_gfp = 148.0 + rng.uniform(-18, 18, n_isv)
+        self._dlav_gfp = 136.0
 
-        # Endothelial cell-body bright spots along DA and PCV.
-        # Real flk1:GFP at >=20x shows cell bodies as ~12-20 µm-spaced
-        # local brightness peaks along the vessel axis (one cell per
-        # ~15-25 µm of vessel; cell bodies brighter than the thin tube
-        # between them). We pre-compute their positions here and render
-        # them on top of the tapered vessel polyline.
-        # Real DA at 48 hpf has ~30 endothelial cells along the trunk
-        # length (Isogai et al. 2003); 18 ISVs => ~1.5 cells per segment.
-        n_da_cells = 32
-        da_cell_t = np.linspace(0.0, 1.0, n_da_cells)
-        da_cell_t += rng.uniform(-0.012, 0.012, n_da_cells)
-        self._da_cell_t = np.clip(da_cell_t, 0.0, 1.0)
+        n_seg = 10
+        self._isv_n_seg = n_seg
+        self._isv_seg_gain = np.clip(
+            1.0 + 0.24 * rng.standard_normal((n_isv, n_seg)).astype(np.float32),
+            0.55, 1.48
+        )
+
+        # Endothelial cell-body peaks along DA & PCV
+        n_da_cells = 38
+        self._da_cell_t = np.clip(
+            np.linspace(0.0, 1.0, n_da_cells) + rng.uniform(-0.01, 0.01, n_da_cells),
+            0.0, 1.0
+        )
         self._da_cell_gain = np.clip(
-            1.0 + 0.35 * rng.standard_normal(n_da_cells), 0.55, 1.7
+            1.0 + 0.34 * rng.standard_normal(n_da_cells), 0.58, 1.70
         ).astype(np.float32)
-        # PCV slightly fewer, slightly larger cell bodies.
+
         n_pcv_cells = 28
-        pcv_cell_t = np.linspace(0.0, 1.0, n_pcv_cells)
-        pcv_cell_t += rng.uniform(-0.014, 0.014, n_pcv_cells)
-        self._pcv_cell_t = np.clip(pcv_cell_t, 0.0, 1.0)
+        self._pcv_cell_t = np.clip(
+            np.linspace(0.0, 1.0, n_pcv_cells) + rng.uniform(-0.012, 0.012, n_pcv_cells),
+            0.0, 1.0
+        )
         self._pcv_cell_gain = np.clip(
-            1.0 + 0.32 * rng.standard_normal(n_pcv_cells), 0.55, 1.65
+            1.0 + 0.30 * rng.standard_normal(n_pcv_cells), 0.58, 1.62
         ).astype(np.float32)
+
+        self._cranial_vessels = self._build_cranial_and_yolk_vessels(rng)
+
+    def _build_caudal_plexus(self, rng):
+        """Build a realistic honeycombed looping caudal vein plexus (CVP)
+        with organic polygonal/oval venous fenestrations."""
+        curves = []
+        x0, x1 = self._cvp_x0, self._cvp_x1
+
+        n_nodes = 28
+        xs = np.linspace(x0, x1, n_nodes)
+        t = (xs - x0) / (x1 - x0)
+        envelope = np.sin(np.pi * np.power(t, 0.80)) ** 0.72
+        da_ys = self._da_y_at(xs)
+        vent_ys = self._ventral_y_at(xs) - 1.5
+        avail = np.maximum(7.0, vent_ys - da_ys - 3.5)
+
+        tier_ys = []
+        for tier, frac in enumerate([0.28, 0.62, 0.96]):
+            wob = rng.uniform(-1.8, 1.8, n_nodes) * envelope
+            ys = da_ys + 3.5 + avail * frac * (0.32 + 0.68 * envelope) + wob
+            tier_ys.append(ys)
+            sm = _catmull_rom(np.column_stack([xs, ys]), samples_per_seg=4, closed=False)
+            curves.append((sm, 1.55 - 0.22 * tier, 0.82 - 0.08 * tier))
+
+        # Oblique curved cross-anastomoses forming honeycomb fenestrations
+        for tier in range(2):
+            y_top = tier_ys[tier]
+            y_bot = tier_ys[tier + 1]
+            for k in range(1, n_nodes - 2):
+                if envelope[k] < 0.16:
+                    continue
+                shift = 1 if (k + tier) % 2 == 0 else -1
+                k2 = int(np.clip(k + shift, 0, n_nodes - 1))
+                xm = 0.5 * (xs[k] + xs[k2]) + rng.uniform(-2.2, 2.2)
+                ym = 0.5 * (y_top[k] + y_bot[k2]) + rng.uniform(-1.5, 1.5)
+                strut = _catmull_rom(
+                    np.array([[xs[k], y_top[k]], [xm, ym], [xs[k2], y_bot[k2]]],
+                             dtype=np.float32),
+                    samples_per_seg=4, closed=False
+                )
+                curves.append((strut, float(rng.uniform(0.95, 1.35)), float(rng.uniform(0.60, 0.88))))
+                if tier == 0 and k % 2 == 0:
+                    link = _catmull_rom(
+                        np.array([[xs[k], da_ys[k]],
+                                  [xs[k] + rng.uniform(-2.5, 2.5), 0.5 * (da_ys[k] + y_top[k])],
+                                  [xs[k] + rng.uniform(-2.0, 2.0), y_top[k]]], dtype=np.float32),
+                        samples_per_seg=3, closed=False
+                    )
+                    curves.append((link, 1.0, 0.72))
+        return curves
+
+    def _build_cranial_and_yolk_vessels(self, rng):
+        """Build realistic intricate branching cranial capillary/venous plexus,
+        pharyngeal aortic arches, Duct of Cuvier, and organic looping SIV."""
+        curves = []  # (pts_Nx2, radius, gfp_scale, z_depth)
+
+        def _add(pts, rad, gfp_s, vz, jitter=1.4):
+            arr = np.array(pts, dtype=np.float32)
+            if jitter > 0:
+                arr += rng.uniform(-jitter, jitter, arr.shape).astype(np.float32)
+            curves.append((_catmull_rom(arr, samples_per_seg=5), rad, gfp_s, vz))
+
+        # 1. Major cranial venous/arterial trunks (PHBC, LDA, midbrain veins)
+        _add([[110, 232], [128, 210], [158, 198], [192, 200], [220, 212], [238, 236], [252, 245]],
+             1.75, 0.88, 10.0)
+        _add([[104, 244], [116, 222], [138, 203], [168, 194], [198, 196], [226, 206], [248, 224]],
+             1.35, 0.72, 16.0)
+        _add([[116, 260], [140, 274], [172, 278], [202, 270], [226, 256], [244, 247]],
+             1.60, 0.80, 6.0)
+        _add([[102, 252], [120, 266], [148, 274], [178, 272], [206, 260], [232, 248]],
+             1.25, 0.65, 14.0)
+
+        # 2. Intricate central arteries (CtAs) & anastomosing midbrain/hindbrain capillary loops
+        brain_loops = [
+            [[126, 214], [138, 204], [154, 202], [164, 212]],
+            [[144, 200], [156, 212], [166, 200], [180, 202]],
+            [[162, 196], [170, 210], [178, 222], [188, 216]],
+            [[176, 196], [184, 208], [186, 226], [196, 236]],
+            [[190, 198], [198, 210], [208, 204], [218, 214]],
+            [[196, 210], [202, 224], [194, 238], [204, 248]],
+            [[210, 206], [218, 220], [228, 214], [238, 226]],
+            [[218, 218], [224, 234], [234, 242], [244, 234]],
+            [[178, 224], [190, 232], [206, 234], [222, 230]],
+            [[182, 244], [194, 248], [208, 244], [224, 246]],
+            [[114, 234], [124, 224], [134, 218], [144, 210]],
+            [[108, 244], [118, 240], [124, 228]],
+            [[130, 268], [144, 266], [158, 274], [170, 266]],
+            [[174, 268], [186, 258], [196, 266], [210, 258]],
+            [[228, 210], [240, 214], [248, 205], [258, 202]],  # anterior DLAV connection
+            [[236, 226], [246, 218], [254, 208]],
+        ]
+        for pts in brain_loops:
+            _add(pts, float(rng.uniform(0.9, 1.35)),
+                 float(rng.uniform(0.48, 0.82)),
+                 float(rng.uniform(4.0, 20.0)), jitter=1.6)
+
+        # 3. Periocular & hyaloid eye plexus (irregular ring + fine radial vessels)
+        thetas = np.linspace(0, 2 * np.pi, 20, endpoint=False)
+        ex, ey, er = self._eye_x, self._eye_y, self._eye_radius
+        wob = 1.0 + 0.06 * np.sin(3 * thetas + 0.4) + 0.04 * np.cos(5 * thetas)
+        eye_ring = np.column_stack([
+            ex + er * 0.98 * wob * np.cos(thetas),
+            ey + er * 0.90 * wob * np.sin(thetas),
+        ]).astype(np.float32)
+        curves.append((_catmull_rom(eye_ring, samples_per_seg=3, closed=True), 1.3, 0.68, 15.0))
+        # Inner optic vessel arc
+        for ang0 in [0.4, 2.2, 4.1]:
+            arc = np.array([
+                [ex + er * 0.95 * np.cos(ang0), ey + er * 0.88 * np.sin(ang0)],
+                [ex + er * 0.62 * np.cos(ang0 + 0.4), ey + er * 0.58 * np.sin(ang0 + 0.4)],
+                [ex + er * 0.92 * np.cos(ang0 + 0.9), ey + er * 0.85 * np.sin(ang0 + 0.9)],
+            ], dtype=np.float32)
+            curves.append((_catmull_rom(arc, samples_per_seg=4), 0.95, 0.42, 16.0))
+
+        # 4. Pharyngeal aortic arches + ventral aorta connecting heart outflow to DA
+        _add([[232, 294], [228, 282], [222, 270], [216, 258]], 1.7, 0.78, 2.0, jitter=0.8)
+        for k, ax in enumerate([194, 204, 214, 224]):
+            _add([[228 - k * 2, 284], [ax - 3, 268], [ax + 3, 255], [234 + k * 5, 246]],
+                 1.25, 0.68, 4.0 + k * 2.0, jitter=1.1)
+
+        # 5. Common cardinal vein (Duct of Cuvier) sweeping broadly across anterior yolk
+        for dv in [-3.5, 0.0, 3.5]:
+            _add([[248 + dv, 258], [262 + dv * 1.4, 276], [264 + dv * 1.3, 296], [248 + dv, 312]],
+                 1.5, 0.46 if dv != 0 else 0.62, -16.0, jitter=1.0)
+
+        # 6. Delicate organic looping Subintestinal Vein (SIV) plexus along dorsal yolk
+        # (wavy anastomosing basket hugging the yolk roof — NOT vertical comb ticks!)
+        siv_xs = np.linspace(278, 488, 12)
+        siv_top_y = 276.0 + 3.0 * np.sin(np.linspace(0, 2.2 * np.pi, 12)) + rng.uniform(-1.5, 1.5, 12)
+        siv_bot_y = siv_top_y + 11.0 * np.sin(np.linspace(0.25, np.pi - 0.25, 12)) + rng.uniform(-1.5, 2.5, 12)
+        curves.append((_catmull_rom(np.column_stack([siv_xs, siv_top_y]), samples_per_seg=4), 1.05, 0.42, -20.0))
+        curves.append((_catmull_rom(np.column_stack([siv_xs[1:-1], siv_bot_y[1:-1]]), samples_per_seg=4), 0.95, 0.34, -22.0))
+        for k in range(1, len(siv_xs) - 2):
+            if k % 2 == 0 or rng.random() < 0.55:
+                xm = 0.5 * (siv_xs[k] + siv_xs[k + 1]) + rng.uniform(-3, 3)
+                ym = 0.5 * (siv_top_y[k] + siv_bot_y[k + 1])
+                _add([[siv_xs[k], siv_top_y[k]], [xm, ym], [siv_xs[k + 1], siv_bot_y[k + 1]]],
+                     0.85, 0.32, -22.0, jitter=1.0)
+
+        return curves
 
     def _generate_heart(self):
-        """Looped two-chamber heart (48hpf): ovoid chambers, AV canal, bulbus."""
+        """Looped two-chamber heart (48hpf): trabeculated ventricle, atrium,
+        AV canal, bulbus arteriosus tucked in pericardial cavity."""
         rng = self._rng
-        self._heart_x = 198.0
-        self._heart_y = 290.0
+        self._heart_x = 228.0
+        self._heart_y = 307.0
         self._heart_z = -5.0
 
-        # Ventricle: ovoid (ellipse), tilted ~25° from horizontal (S-loop).
-        self._vent_x = 206.0
-        self._vent_y = 284.0
-        self._vent_r0 = 13.0          # mean radius (kept for backward compat)
-        self._vent_rx0 = 14.5         # major axis (along loop)
-        self._vent_ry0 = 11.0         # minor axis
-        self._vent_angle_deg = 25.0   # tilt of major axis
+        self._vent_x = 236.0
+        self._vent_y = 315.0
+        self._vent_r0 = 13.5
+        self._vent_rx0 = 16.5
+        self._vent_ry0 = 12.8
+        self._vent_angle_deg = 32.0
 
-        # Atrium: more spherical, sits dorsal/posterior to ventricle.
-        self._atri_x = 184.0
-        self._atri_y = 298.0
-        self._atri_r0 = 15.0
-        self._atri_rx0 = 15.5
-        self._atri_ry0 = 13.0
-        self._atri_angle_deg = -15.0
+        self._atri_x = 212.0
+        self._atri_y = 300.0
+        self._atri_r0 = 13.0
+        self._atri_rx0 = 14.8
+        self._atri_ry0 = 12.2
+        self._atri_angle_deg = -22.0
 
-        # AV canal: narrow constriction between chambers.
-        self._avc_x = (self._vent_x + self._atri_x) / 2.0
-        self._avc_y = (self._vent_y + self._atri_y) / 2.0
-        self._avc_w = 5.5             # width of AV constriction (perpendicular to flow)
-        self._avc_h = 3.5             # length along flow
+        self._avc_x = 0.5 * (self._vent_x + self._atri_x)
+        self._avc_y = 0.5 * (self._vent_y + self._atri_y)
+        self._avc_w = 5.5
+        self._avc_h = 3.8
 
-        # Bulbus arteriosus: small bright outflow tract from ventricle (top-right).
-        avx = np.radians(self._vent_angle_deg)
-        self._bulb_x = self._vent_x + np.cos(avx) * (self._vent_rx0 + 4.5)
-        self._bulb_y = self._vent_y + np.sin(avx) * (self._vent_rx0 + 4.5) - 2.0
-        self._bulb_rx = 5.5
-        self._bulb_ry = 4.0
+        self._bulb_x = 233.0
+        self._bulb_y = 294.0
+        self._bulb_rx = 6.5
+        self._bulb_ry = 4.5
 
         self._atri_phase_lead = np.pi / 4
 
-        # Per-chamber outline irregularity: low-freq sinusoidal wobble in radius
-        # so contours read as biological tissue, not CAD circles.
-        self._n_wobble = 36
+        self._n_wobble = 40
+        th = np.linspace(0, 2 * np.pi, self._n_wobble, endpoint=False)
         self._vent_wobble = (
-            0.10 * np.sin(np.linspace(0, 2 * np.pi, self._n_wobble) * 3
-                          + rng.uniform(0, 2 * np.pi))
-            + 0.06 * np.sin(np.linspace(0, 2 * np.pi, self._n_wobble) * 5
-                            + rng.uniform(0, 2 * np.pi))
+            0.09 * np.sin(th * 3 + rng.uniform(0, 2 * np.pi))
+            + 0.05 * np.sin(th * 5 + rng.uniform(0, 2 * np.pi))
         )
         self._atri_wobble = (
-            0.09 * np.sin(np.linspace(0, 2 * np.pi, self._n_wobble) * 3
-                          + rng.uniform(0, 2 * np.pi))
-            + 0.05 * np.sin(np.linspace(0, 2 * np.pi, self._n_wobble) * 4
-                            + rng.uniform(0, 2 * np.pi))
+            0.08 * np.sin(th * 3 + rng.uniform(0, 2 * np.pi))
+            + 0.05 * np.sin(th * 4 + rng.uniform(0, 2 * np.pi))
         )
 
-        # Pericardial edema (normal=0, edema inflates pericardial sac)
-        self._pericardial_edema = 0.0  # 0=normal, 1=mild, 2=moderate, 3=severe
-        self._cardiac_gfp = 195.0
+        # Precompute high-contrast spongy trabecular ridge texture for mCherry ROI
+        s = self.internal_scale
+        pad_w = 72.0
+        hx0 = max(0, self._s(self._heart_x - pad_w))
+        hx1 = min(self._iw, self._s(self._heart_x + pad_w))
+        hy0 = max(0, self._s(self._heart_y - pad_w))
+        hy1 = min(self._ih, self._s(self._heart_y + pad_w))
+        self._heart_roi_box = (hx0, hy0, hx1, hy1)
+        rh, rw = hy1 - hy0, hx1 - hx0
 
-    def _chamber_polygon(self, cx, cy, rx, ry, angle_deg, wobble, scale=1.0):
-        """Return (N,2) int polygon of an irregular ellipse in world coords."""
+        rng_h = np.random.default_rng(self._seed + 4444)
+        trab = rng_h.normal(0, 1, (max(16, rh // 2), max(16, rw // 2))).astype(np.float32)
+        t_c = cv2.GaussianBlur(trab, (0, 0), sigmaX=2.6)
+        t_f = cv2.GaussianBlur(trab, (0, 0), sigmaX=1.0)
+        # Ridged trabecular bundles (abs-ridge pattern gives muscular fibers!)
+        ridge = 1.0 - np.abs(t_c) * 1.4
+        ridge = np.clip(ridge, 0.0, 1.0) * 0.65 + np.clip(0.5 + 0.35 * t_f, 0.0, 1.0) * 0.35
+        ridge = (ridge - ridge.min()) / (ridge.max() - ridge.min() + 1e-6)
+        self._trab_roi = cv2.resize(ridge, (rw, rh), interpolation=cv2.INTER_LINEAR)
+
+        self._pericardial_edema = 0.0
+        self._cardiac_gfp = 205.0
+
+    def _chamber_polygon(self, cx, cy, rx, ry, angle_deg, wobble, scale=1.0,
+                         ox=0.0, oy=0.0):
+        """Return (N, 2) int polygon of an irregular ellipse in internal coords."""
         ang = np.radians(angle_deg)
         cos_a, sin_a = np.cos(ang), np.sin(ang)
         thetas = np.linspace(0, 2 * np.pi, self._n_wobble, endpoint=False)
         wob = 1.0 + wobble
         ex = rx * scale * np.cos(thetas) * wob
         ey = ry * scale * np.sin(thetas) * wob
-        # Rotate
         wx = cx + ex * cos_a - ey * sin_a
         wy = cy + ex * sin_a + ey * cos_a
+        s = self.internal_scale
         pts = np.empty((self._n_wobble, 2), dtype=np.int32)
-        for k in range(self._n_wobble):
-            pts[k, 0] = self._s(wx[k])
-            pts[k, 1] = self._s(wy[k])
+        pts[:, 0] = np.rint(wx * s - ox).astype(np.int32)
+        pts[:, 1] = np.rint(wy * s - oy).astype(np.int32)
         return pts
 
     def _generate_blood_cells(self, n_rbc):
-        """RBCs on parametric vessel paths."""
+        """RBCs on parametric curved vessel paths."""
         rng = self._rng
         self._n_rbc = n_rbc
 
@@ -426,19 +941,19 @@ class ZebrafishSim(SimBase):
         isv_dir = []
 
         for _ in range(n_da):
-            path_type.append(0)  # DA
+            path_type.append(0)
             path_param.append(rng.uniform(0, 1))
             isv_idx.append(-1)
             isv_dir.append(0)
 
         for _ in range(n_pcv):
-            path_type.append(1)  # PCV
+            path_type.append(1)
             path_param.append(rng.uniform(0, 1))
             isv_idx.append(-1)
             isv_dir.append(0)
 
         for _ in range(n_isv):
-            path_type.append(2)  # ISV
+            path_type.append(2)
             path_param.append(rng.uniform(0, 1))
             isv_idx.append(int(rng.integers(0, self._n_isv)))
             isv_dir.append(int(rng.choice([-1, 1])))
@@ -447,25 +962,156 @@ class ZebrafishSim(SimBase):
         self._rbc_param = np.array(path_param, dtype=np.float64)
         self._rbc_isv_idx = np.array(isv_idx, dtype=np.int32)
         self._rbc_isv_dir = np.array(isv_dir, dtype=np.int32)
-        self._rbc_size = rng.uniform(1.5, 2.5, n_rbc).astype(np.float32)
-        # Small fixed lateral offsets within vessel lumen
-        self._rbc_y_off = rng.uniform(-1.0, 1.0, n_rbc).astype(np.float32)
+        self._rbc_size = rng.uniform(1.6, 2.4, n_rbc).astype(np.float32)
+        self._rbc_y_off = rng.uniform(-0.9, 0.9, n_rbc).astype(np.float32)
 
-        # Base speeds (world px/s). 5 µm/px scale.
-        self._da_speed = 40.0   # ~200 µm/s
-        self._pcv_speed = 30.0  # ~150 µm/s
-        self._isv_speed = 10.0  # ~50 µm/s
+        self._da_speed = 40.0
+        self._pcv_speed = 30.0
+        self._isv_speed = 10.0
 
     def _generate_somites(self):
-        """Somite boundary positions (chevron pattern)."""
+        """Somite boundary positions (chevron pattern matching ISVs)."""
         rng = self._rng
         n = 28
-        self._somite_xs = np.linspace(255.0, 785.0, n)
-        self._somite_xs += rng.uniform(-1.2, 1.2, n)
+        u = np.linspace(0.0, 1.0, n)
+        u_warped = u - 0.05 * np.sin(np.pi * u)
+        self._somite_xs = 248.0 + u_warped * (862.0 - 248.0) + rng.uniform(-1.0, 1.0, n)
         self._somite_z = 0.0
-        self._somite_chevron_angle = 12.0
+        self._somite_chevron_angle = 26.0
 
-    # ── Helpers ──
+    def _precompute_textures(self):
+        """Precompute textures & tight embryo-ROI masks for fast rendering."""
+        h, w = self.height, self.width
+        s = self.internal_scale
+        ih, iw = self._ih, self._iw
+
+        # Tight bounding box around entire embryo (including fin fold + yolk)
+        # Processing inside this ROI cuts cold-build memory/blur cost ~3x!
+        ex0 = max(0, self._s(80))
+        ex1 = min(iw, self._s(936))
+        ey0 = max(0, self._s(168))
+        ey1 = min(ih, self._s(396))
+        self._emb_box = (ex0, ey0, ex1, ey1)
+        eh, ew = ey1 - ey0, ex1 - ex0
+
+        # Multi-scale granular yolk platelet texture (generated at world res, cropped to ROI)
+        rng_y = np.random.default_rng(self._seed + 1111)
+        n_y = rng_y.normal(0, 1, (h, w)).astype(np.float32)
+        c1 = _fast_blur(n_y, 7.5)
+        c2 = cv2.GaussianBlur(n_y, (0, 0), sigmaX=2.6)
+        c3 = cv2.GaussianBlur(n_y, (0, 0), sigmaX=1.0)
+        yolk_tex = c1 * 0.42 + c2 * 0.38 + c3 * 0.20
+        yolk_tex /= (yolk_tex.std() + 1e-6)
+        self._yolk_tex = yolk_tex
+
+        # Anisotropic muscle-fiber striation texture
+        rng_b = np.random.default_rng(self._seed + 2222)
+        n_b = rng_b.normal(0, 1, (h, w)).astype(np.float32)
+        b_x = cv2.GaussianBlur(n_b, (0, 0), sigmaX=4.8, sigmaY=0.8)
+        b_f = cv2.GaussianBlur(n_b, (0, 0), sigmaX=1.4)
+        body_tex = b_x * 0.72 + b_f * 0.28
+        body_tex /= (body_tex.std() + 1e-6)
+        self._body_tex = body_tex
+
+        # Subtle background brightfield illumination grain
+        rng_bg = np.random.default_rng(self._seed + 5555)
+        bg_n = rng_bg.normal(0, 1, (h // 4, w // 4)).astype(np.float32)
+        bg_n = cv2.GaussianBlur(bg_n, (0, 0), sigmaX=8.0)
+        bg_n /= (bg_n.std() + 1e-6)
+        self._bf_bg_tex = cv2.resize(bg_n, (iw, ih), interpolation=cv2.INTER_LINEAR)
+
+        # Low-frequency tissue autofluorescence texture
+        rng_g = np.random.default_rng(self._seed + 3333)
+        af = rng_g.normal(0, 1, (h // 2, w // 2)).astype(np.float32)
+        af = cv2.GaussianBlur(af, (0, 0), sigmaX=8.0)
+        af /= (af.std() + 1e-6)
+        self._gfp_autofluor = cv2.resize(af, (w, h), interpolation=cv2.INTER_LINEAR)
+
+        # Pre-slice ROI textures at internal scale (avoid resizing on every build)
+        wx0, wy0, wx1, wy1 = ex0 // s, ey0 // s, (ex1 + s - 1) // s, (ey1 + s - 1) // s
+        self._yolk_tex_roi = cv2.resize(yolk_tex[wy0:wy1, wx0:wx1], (ew, eh),
+                                        interpolation=cv2.INTER_LINEAR)
+        self._body_tex_roi = cv2.resize(body_tex[wy0:wy1, wx0:wx1], (ew, eh),
+                                        interpolation=cv2.INTER_LINEAR)
+
+        # Embryo polygons shifted into ROI coordinates
+        d_pts = np.rint(self._dorsal_pts * s).astype(np.int32)
+        v_pts = np.rint(self._ventral_pts * s).astype(np.int32)
+        body_poly_full = np.vstack([d_pts, v_pts[::-1]])
+        yolk_poly_full = np.rint(self._yolk_poly * s).astype(np.int32)
+        fin_outer_full = np.rint(self._fin_outer_pts * s).astype(np.int32)
+
+        off = np.array([ex0, ey0], dtype=np.int32)
+        self._body_poly_roi = body_poly_full - off
+        self._yolk_poly_roi = yolk_poly_full - off
+        self._fin_outer_roi = fin_outer_full - off
+
+        body_mask = np.zeros((eh, ew), dtype=np.uint8)
+        cv2.fillPoly(body_mask, [self._body_poly_roi], 255, lineType=cv2.LINE_AA)
+        self._body_mask_roi = body_mask.astype(np.float32) / 255.0
+
+        yolk_mask = np.zeros((eh, ew), dtype=np.uint8)
+        cv2.fillPoly(yolk_mask, [self._yolk_poly_roi], 255, lineType=cv2.LINE_AA)
+        self._yolk_mask_roi = yolk_mask.astype(np.float32) / 255.0
+
+        embryo_u8 = np.maximum(body_mask, yolk_mask)
+        fin_mask = np.zeros((eh, ew), dtype=np.uint8)
+        cv2.fillPoly(fin_mask, [self._fin_outer_roi], 255, lineType=cv2.LINE_AA)
+        fin_mask = cv2.subtract(fin_mask, embryo_u8)
+        self._fin_mask_roi = fin_mask.astype(np.float32) / 255.0
+
+        # Strict inner anatomical clipping masks for melanophores (zero pixels outside outline!)
+        k_body = max(3, int(round(2.4 * s)) | 1)
+        ker_b = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_body, k_body))
+        mel_body_u8 = cv2.erode(body_mask, ker_b)
+        # Keep cranial melanophores strictly off the pigmented eye globe
+        cv2.ellipse(
+            mel_body_u8,
+            (self._s(self._eye_x) - ex0, self._s(self._eye_y) - ey0),
+            (self._s(self._eye_radius * 1.06), self._s(self._eye_radius * 0.98)),
+            0.0, 0, 360, 0, -1,
+        )
+        mel_body_soft = cv2.GaussianBlur(mel_body_u8.astype(np.float32) / 255.0, (0, 0), sigmaX=max(0.6, 0.55 * s))
+        self._mel_body_clip_roi = mel_body_soft * (body_mask > 0).astype(np.float32)
+
+        k_yolk = max(3, int(round(3.2 * s)) | 1)
+        ker_y = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_yolk, k_yolk))
+        mel_yolk_u8 = cv2.erode(yolk_mask, ker_y)
+        mel_yolk_soft = cv2.GaussianBlur(mel_yolk_u8.astype(np.float32) / 255.0, (0, 0), sigmaX=max(0.7, 0.65 * s))
+        self._mel_yolk_clip_roi = mel_yolk_soft * (yolk_mask > 0).astype(np.float32)
+
+        # Fine organic melanosome granule texture (gives mossy/granular melanin substructure)
+        rng_m = np.random.default_rng(self._seed + 6666)
+        mg_raw = rng_m.normal(0.0, 1.0, (eh, ew)).astype(np.float32)
+        mg_fine = cv2.GaussianBlur(mg_raw, (0, 0), sigmaX=max(0.6, 0.55 * s))
+        mg_mid = cv2.GaussianBlur(mg_raw, (0, 0), sigmaX=max(1.4, 1.45 * s))
+        mg = 0.62 * (mg_fine / (mg_fine.std() + 1e-6)) + 0.38 * (mg_mid / (mg_mid.std() + 1e-6))
+        self._mel_grain_roi = np.clip(0.84 + 0.30 * mg, 0.28, 1.38).astype(np.float32)
+
+        # Trunk muscle mask for clean somite clipping
+        muscle_u8 = body_mask.copy()
+        cut_x = max(0, self._s(235) - ex0)
+        muscle_u8[:, :cut_x] = 0
+        muscle_u8 = cv2.subtract(muscle_u8, yolk_mask)
+        muscle_f = muscle_u8.astype(np.float32) / 255.0
+        fade_x1 = max(cut_x, self._s(262) - ex0)
+        if fade_x1 > cut_x:
+            ramp = np.linspace(0.0, 1.0, fade_x1 - cut_x, dtype=np.float32)
+            muscle_f[:, cut_x:fade_x1] *= ramp[None, :]
+        self._muscle_mask_roi = muscle_f
+
+        # Soft yolk & body autofluorescence masks (world res)
+        ym_full = np.zeros((h, w), dtype=np.float32)
+        cv2.fillPoly(ym_full, [np.rint(self._yolk_poly).astype(np.int32)], 1.0, lineType=cv2.LINE_AA)
+        self._gfp_yolk_mask = _fast_blur(ym_full, 6.0)
+
+        bm_full = np.zeros((h, w), dtype=np.float32)
+        cv2.fillPoly(bm_full, [np.rint(np.vstack([self._dorsal_pts, self._ventral_pts[::-1]])).astype(np.int32)],
+                     1.0, lineType=cv2.LINE_AA)
+        bm_full = np.maximum(bm_full, ym_full)
+        self._gfp_body_mask = _fast_blur(bm_full, 4.0)
+
+    # ── Cardiac & Z-defocus helpers ──
 
     def _cardiac_phase(self):
         return 2 * np.pi * self._cardiac_freq * self._time
@@ -474,18 +1120,18 @@ class ZebrafishSim(SimBase):
         phi = self._cardiac_phase()
         contraction = 0.20 * np.sin(phi)
         r = self._vent_r0 * (1.0 - contraction)
-        wall_factor = 1.0 + 0.4 * np.sin(phi)
+        wall_factor = 1.0 + 0.35 * np.sin(phi)
         return r, wall_factor
 
     def _atrium_state(self):
         phi = self._cardiac_phase() - self._atri_phase_lead
         contraction = 0.18 * np.sin(phi)
         r = self._atri_r0 * (1.0 - contraction)
-        wall_factor = 1.0 + 0.35 * np.sin(phi)
+        wall_factor = 1.0 + 0.30 * np.sin(phi)
         return r, wall_factor
 
     def _defocus_weight(self, struct_z, extent=5.0):
-        """Visibility weight for a structure at given Z depth."""
+        """Smooth visibility weight and defocus blur for a structure at Z depth."""
         focal_z = self.focal_plane - self.tissue_z
         dz = abs(focal_z - struct_z)
         half_dof = self._dof / 2.0
@@ -493,28 +1139,17 @@ class ZebrafishSim(SimBase):
 
         if dz <= threshold:
             return 1.0, 0.0
-        elif dz < half_dof * 6:
-            frac = (dz - threshold) / (half_dof * 5)
+        over = dz - threshold
+        fade_span = half_dof * 5.0 + extent * 0.35
+        if over < fade_span:
+            frac = over / max(fade_span, 1e-6)
             opacity = max(0.05, 1.0 - frac)
-            blur = max(0.0, (dz - threshold) * 0.5)
+            blur = max(0.0, over * 0.45)
             return opacity, blur
         return 0.0, 0.0
 
-    # ── Defocus override ──
-    # Zebrafish renders an analytical 3D cross-section per channel: each
-    # anatomy element (DA, PCV, ISVs, heart, eye, notochord, …) lives at a
-    # specific Z and is selected/dimmed/blurred per-element by
-    # `_defocus_weight(struct_z, extent)` against `focal_plane - tissue_z`.
-    # The base-class `_apply_defocus`, however, applies a *global* Gaussian
-    # blur whose sigma scales with `|focal_plane - tissue_z|` — so the
-    # exact intentional Z-stepping the agent uses to navigate the embryo
-    # silently smears every channel.  Measured on virgin sim at 10x:
-    # at trunk centre, GFP_max collapses 107 → 27 between focal_z=0 and
-    # focal_z=±30 (purely from this base-class blur), even though the
-    # in-plane element selection is correct.
-    # Same lesson as organoid v2 / spheroid v4.  Blur only against
-    # `tissue_z` mechanical drift, never against intentional Z-stepping.
     def _apply_defocus(self, img: np.ndarray) -> np.ndarray:
+        """Blur only against mechanical tissue_z drift, never intentional Z-stepping."""
         drift = abs(getattr(self, "tissue_z", 0.0))
         half_dof = self._dof / 2.0
         if drift <= half_dof:
@@ -523,41 +1158,42 @@ class ZebrafishSim(SimBase):
             self.current_objectiv, 0.5), 30.0)
         if sigma < 0.3:
             return img
-        return cv2.GaussianBlur(img, (0, 0), sigma)
+        return _fast_blur(img.astype(np.float32), sigma).clip(0, 255).astype(np.uint8)
 
     def _rbc_positions(self):
-        """Current (x, y, z) for all RBCs."""
-        xs = np.empty(self._n_rbc)
-        ys = np.empty(self._n_rbc)
-        zs = np.empty(self._n_rbc)
+        """Current (x, y, z) for all RBCs along curved vessels."""
+        xs = np.empty(self._n_rbc, dtype=np.float64)
+        ys = np.empty(self._n_rbc, dtype=np.float64)
+        zs = np.empty(self._n_rbc, dtype=np.float64)
 
-        for i in range(self._n_rbc):
-            t = self._rbc_param[i] % 1.0
-            pt = self._rbc_ptype[i]
-            off = self._rbc_y_off[i]
+        t = self._rbc_param % 1.0
+        da_m = self._rbc_ptype == 0
+        pcv_m = self._rbc_ptype == 1
+        isv_m = self._rbc_ptype == 2
 
-            if pt == 0:  # DA
-                xs[i] = self._da_x0 + t * (self._da_x1 - self._da_x0)
-                ys[i] = self._da_y + off
-                zs[i] = self._da_z
-            elif pt == 1:  # PCV (flows left)
-                xs[i] = self._pcv_x1 - t * (self._pcv_x1 - self._pcv_x0)
-                ys[i] = self._pcv_y + off
-                zs[i] = self._pcv_z
-            else:  # ISV
-                idx = self._rbc_isv_idx[i]
-                ix = self._isv_xs[idx]
-                xs[i] = ix + off * 0.5
-                if self._rbc_isv_dir[i] > 0:  # up
-                    ys[i] = self._isv_y_bot - t * (self._isv_y_bot - self._isv_y_top)
-                    zs[i] = self._isv_z_bot + t * (self._isv_z_top - self._isv_z_bot)
-                else:  # down
-                    ys[i] = self._isv_y_top + t * (self._isv_y_bot - self._isv_y_top)
-                    zs[i] = self._isv_z_top - t * (self._isv_z_top - self._isv_z_bot)
+        if np.any(da_m):
+            xs[da_m] = self._da_x0 + t[da_m] * (self._da_x1 - self._da_x0)
+            ys[da_m] = self._da_y_at(xs[da_m]) + self._rbc_y_off[da_m]
+            zs[da_m] = self._da_z
+
+        if np.any(pcv_m):
+            xs[pcv_m] = self._pcv_x1 - t[pcv_m] * (self._pcv_x1 - self._pcv_x0)
+            ys[pcv_m] = self._pcv_y_at(xs[pcv_m]) + self._rbc_y_off[pcv_m]
+            zs[pcv_m] = self._pcv_z
+
+        if np.any(isv_m):
+            for i in np.flatnonzero(isv_m):
+                idx = int(self._rbc_isv_idx[i])
+                ti = float(t[i])
+                f = ti if self._rbc_isv_dir[i] > 0 else (1.0 - ti)
+                cx, cy = self._isv_curve_xy(idx, f)
+                xs[i] = float(cx) + float(self._rbc_y_off[i]) * 0.45
+                ys[i] = float(cy)
+                zs[i] = self._isv_z_bot + f * (self._isv_z_top - self._isv_z_bot)
 
         return xs, ys, zs
 
-    # ── Rendering ──
+    # ── Rendering dispatch ──
 
     def _render_for_mode(self, mode):
         if mode == 0:
@@ -574,399 +1210,521 @@ class ZebrafishSim(SimBase):
         self._read_anesthesia()
         super()._auto_step_tick()
 
-    def _render_bf(self):
-        """Brightfield: transparent embryo, high-contrast landmarks."""
+    # ── Brightfield (Mode 0) ──
+
+    def _build_bf_static(self, focal_key, mag):
+        """Build cached uint8 static brightfield embryo inside tight embryo ROI."""
         s = self.internal_scale
-        ih, iw = self._ih, self._iw
-        img = np.full((ih, iw), 195.0, dtype=np.float32)  # bright BF background
+        ex0, ey0, ex1, ey1 = self._emb_box
+        eh, ew = ey1 - ey0, ex1 - ex0
 
-        # ── Body outline (clearly visible boundary) ──
+        # Full canvas background (clean transmitted illumination)
+        full_u8 = np.clip(213.0 + self._bf_bg_tex * 1.8, 0, 255).astype(np.uint8)
+        img = full_u8[ey0:ey1, ex0:ex1].astype(np.float32)
+
+        # Reusable scratch buffers inside compact embryo ROI
+        scratch_a = np.zeros((eh, ew), dtype=np.float32)
+        scratch_b = np.zeros((eh, ew), dtype=np.float32)
+
+        def _rx(wx):
+            return self._s(wx) - ex0
+
+        def _ry(wy):
+            return self._s(wy) - ey0
+
+        # ── 1. Median fin fold (gossamer transparent membrane + actinotrichia) ──
+        fin_op, fin_bl = self._defocus_weight(self._fin_z, extent=18.0)
+        if fin_op > 0.08:
+            fin_f = self._fin_mask_roi
+            if fin_bl > 0.5:
+                fin_f = _fast_blur(fin_f, self._sf(fin_bl))
+            img -= fin_f * (6.5 * fin_op)
+
+            scratch_a.fill(0.0)
+            cv2.polylines(scratch_a, [self._fin_outer_roi], False, 1.0,
+                          max(1, self._s(0.7)), lineType=cv2.LINE_AA)
+            fe = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=max(0.65, self._sf(0.55 + fin_bl * 0.25)))
+            img -= fe * (25.0 * fin_op)
+
+            # Delicate radial actinotrichia rays
+            scratch_a.fill(0.0)
+            idxs = np.linspace(2, len(self._fin_outer_pts) - 3, 56).astype(int)
+            for k in idxs:
+                ox, oy = self._fin_outer_pts[k]
+                sy = float(self._spine_y_at(ox))
+                dx = (ox - min(ox, 895.0)) * 0.4
+                dy = oy - sy
+                norm = np.hypot(dx, dy) + 1e-6
+                cv2.line(scratch_a,
+                         (_rx(ox - (dx / norm) * 1.5), _ry(oy - (dy / norm) * 1.5)),
+                         (_rx(ox - (dx / norm) * 13.0), _ry(oy - (dy / norm) * 13.0)),
+                         1.0, 1, lineType=cv2.LINE_AA)
+            img -= (scratch_a * fin_f) * (6.5 * fin_op)
+
+        # ── 2. Translucent body silhouette with optical depth & Becke-line edge ──
         body_op, _ = self._defocus_weight(0.0, extent=240.0)
-        if body_op > 0.1:
-            d_pts = np.array([[self._s(p[0]), self._s(p[1])]
-                              for p in self._dorsal_pts], dtype=np.int32)
-            v_pts = np.array([[self._s(p[0]), self._s(p[1])]
-                              for p in self._ventral_pts], dtype=np.int32)
-            body_poly = np.concatenate([d_pts, v_pts[::-1]])
+        if body_op > 0.08:
+            body_f = self._body_mask_roi
+            body_soft = _fast_blur(body_f, self._sf(4.5))
+            edge_band = np.clip(body_f - body_soft, 0.0, 1.0)
+            outer_halo = np.clip(body_soft - body_f, 0.0, 1.0)
 
-            # Body fill: semi-transparent tissue with myomere texture so the
-            # interior reads as muscle fibre, not flat grey.
-            overlay = img.copy()
-            cv2.fillPoly(overlay, [body_poly], 172.0)
-            # Sample body-interior texture (resized to internal resolution)
-            if s > 1:
-                body_tex_int = cv2.resize(self._body_tex, (iw, ih),
-                                          interpolation=cv2.INTER_LINEAR)
-            else:
-                body_tex_int = self._body_tex
-            # Mask texture to body polygon
-            body_mask = np.zeros((ih, iw), dtype=np.float32)
-            cv2.fillPoly(body_mask, [body_poly], 1.0)
-            # Apply textured tissue inside body
-            tex_amp = 9.0  # +/-9 grey-level swings inside body
-            overlay = overlay + body_tex_int * tex_amp * body_mask
-            alpha = 0.45 * body_op
-            img = img * (1 - alpha) + overlay * alpha
+            body_base = 195.0 + self._body_tex_roi * 4.2
+            al = body_f * (0.72 * body_op)
+            img = img * (1.0 - al) + body_base * al
 
-            # Body edge lines (distinct, dark outlines)
-            thick = max(1, self._s(0.8))
-            edge_val = float(130 * body_op)
-            cv2.polylines(img, [d_pts], False, edge_val,
-                          thick, lineType=cv2.LINE_AA)
-            cv2.polylines(img, [v_pts], False, edge_val,
-                          thick, lineType=cv2.LINE_AA)
+            img -= edge_band * (48.0 * body_op)
+            img += outer_halo * (9.0 * body_op)
 
-        # ── Median fin fold (very faint transparent membrane) ──
-        fin_op, _ = self._defocus_weight(self._fin_z, extent=15.0)
-        if fin_op > 0.1:
-            for fin_pts in [self._fin_dorsal_pts, self._fin_ventral_pts]:
-                fp = np.array([[self._s(p[0]), self._s(p[1])]
-                               for p in fin_pts], dtype=np.int32)
-                fin_overlay = img.copy()
-                cv2.fillPoly(fin_overlay, [fp], 190.0)
-                al = 0.12 * fin_op  # very faint
-                img = img * (1 - al) + fin_overlay * al
-                # Thin edge line
-                cv2.polylines(img, [fp[:len(fp)//2]], False,
-                              float(175 * fin_op),
-                              max(1, self._s(0.3)), lineType=cv2.LINE_AA)
+            scratch_a.fill(0.0)
+            cv2.polylines(scratch_a, [self._body_poly_roi], True, 1.0,
+                          max(1, self._s(0.65)), lineType=cv2.LINE_AA)
+            rim = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=max(0.6, self._sf(0.5)))
+            img -= rim * (32.0 * body_op)
 
-        # ── Brain region (darker head interior) ──
-        brain_op, _ = self._defocus_weight(self._brain_z, extent=35.0)
-        if brain_op > 0.1:
-            bx0 = self._s(self._brain_x0)
-            bx1 = self._s(self._brain_x1)
-            by0 = self._s(self._brain_y0)
-            by1 = self._s(self._brain_y1)
-            brain_mask = np.zeros((ih, iw), dtype=np.float32)
-            cv2.ellipse(brain_mask,
-                        ((bx0 + bx1) // 2, (by0 + by1) // 2),
-                        ((bx1 - bx0) // 2, (by1 - by0) // 2),
-                        0, 0, 360, 1.0, -1)
-            brain_mask = cv2.GaussianBlur(brain_mask, (0, 0),
-                                          sigmaX=self._sf(5.0))
-            al = brain_mask * brain_op * 0.25
-            img = img * (1 - al) + 155.0 * al
+        # ── 3. Brain translucent compartments & midbrain-hindbrain fold ──
+        brain_op, brain_bl = self._defocus_weight(self._brain_z, extent=35.0)
+        if brain_op > 0.08:
+            scratch_a.fill(0.0)
+            for cx, cy, rx, ry, ang in [
+                (136, 214, 22, 14, -22),
+                (174, 208, 25, 16, -5),
+                (212, 214, 24, 15, 10),
+            ]:
+                cv2.ellipse(scratch_a, (_rx(cx), _ry(cy)),
+                            (self._s(rx), self._s(ry)), ang, 0, 360, 1.0, -1)
+            bmask = _fast_blur(scratch_a, self._sf(4.0 + brain_bl * 0.4))
+            img -= (bmask * self._body_mask_roi) * (13.0 * brain_op)
 
-        # ── Yolk sac ──
-        yolk_op, yolk_bl = self._defocus_weight(self._yolk_z, extent=90.0)
-        if yolk_op > 0.08:
-            yx = self._s(self._yolk_cx)
-            yy = self._s(self._yolk_cy)
-            yrx = self._s(self._yolk_rx)
-            yry = self._s(self._yolk_ry)
-
-            yolk_mask = np.zeros((ih, iw), dtype=np.float32)
-            cv2.ellipse(yolk_mask, (yx, yy), (yrx, yry), 0, 0, 360, 1.0, -1)
-
-            # Granular lipid droplet texture
-            if s > 1:
-                tex = cv2.resize(self._yolk_tex, (iw, ih),
-                                 interpolation=cv2.INTER_LINEAR)
-            else:
-                tex = self._yolk_tex
-            yolk_val = 148.0 + tex * 8.0  # more granular contrast
-
-            al = yolk_mask * yolk_op * 0.65
-            if yolk_bl > 0.5:
-                al = cv2.GaussianBlur(al, (0, 0),
-                                       sigmaX=max(1, self._sf(yolk_bl)))
-            img = img * (1 - al) + yolk_val * al
-
-            # Yolk edge (prominent)
-            cv2.ellipse(img, (yx, yy), (yrx, yry), 0, 0, 360,
-                        float(125 * yolk_op),
-                        max(1, self._s(1.2)), lineType=cv2.LINE_AA)
-
-        # ── Yolk extension (tapered tube connecting yolk to trunk) ──
-        # Render as a tapered polygon so the ventral profile reads as a
-        # gradually-thinning tube anchored at the yolk-ball.
-        if yolk_op > 0.08:
-            ye_x0 = self._s(self._yolk_ext_x0)
-            ye_x1 = self._s(self._yolk_ext_x1)
-            ye_y = self._s(self._yolk_ext_y)
-            ye_hy_head = self._s(self._yolk_ext_hy)
-            ye_hy_tail = max(1, self._s(self._yolk_ext_hy_tail))
-            ye_val = float(158 * yolk_op)
-            # Tapered polygon (head wide, tail narrow).
-            ye_poly = np.array([
-                [ye_x0, ye_y - ye_hy_head],
-                [ye_x1, ye_y - ye_hy_tail],
-                [ye_x1, ye_y + ye_hy_tail],
-                [ye_x0, ye_y + ye_hy_head],
+            scratch_a.fill(0.0)
+            mhb_pts = np.array([
+                [_rx(192), _ry(194)], [_rx(188), _ry(210)], [_rx(195), _ry(226)],
             ], dtype=np.int32)
-            cv2.fillPoly(img, [ye_poly], ye_val, lineType=cv2.LINE_AA)
-            cv2.polylines(img, [ye_poly], True,
-                          float(138 * yolk_op),
-                          max(1, self._s(0.5)), lineType=cv2.LINE_AA)
+            cv2.polylines(scratch_a, [mhb_pts], False, 1.0, max(1, self._s(0.9)), lineType=cv2.LINE_AA)
+            mhb = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=max(0.9, self._sf(0.9)))
+            img -= mhb * (18.0 * brain_op)
 
-        # ── Eye (dark pigmented — most visible landmark) ──
-        eye_op, _ = self._defocus_weight(self._eye_z, extent=45.0)
-        if eye_op > 0.08:
-            ex = self._s(self._eye_x)
-            ey = self._s(self._eye_y)
-            er = self._s(self._eye_radius)
-            lr = self._s(self._lens_radius)
-
-            # Retinal pigment epithelium (very dark ring)
-            cv2.circle(img, (ex, ey), er,
-                       float(65 - 20 * eye_op), -1, lineType=cv2.LINE_AA)
-            # Choroid fissure (thin dark line across retina)
-            cv2.line(img, (ex - er + self._s(2), ey),
-                     (ex + er - self._s(2), ey),
-                     float(50 * eye_op), max(1, self._s(0.5)),
-                     lineType=cv2.LINE_AA)
-            # Lens (brighter center disc — refractive)
-            cv2.circle(img, (ex, ey), lr,
-                       float(95 - 15 * eye_op), -1, lineType=cv2.LINE_AA)
-            # Lens edge ring
-            cv2.circle(img, (ex, ey), lr,
-                       float(45 * eye_op), max(1, self._s(0.6)),
-                       lineType=cv2.LINE_AA)
-
-        # ── Otic vesicle (small circle behind eye) ──
-        otic_op, _ = self._defocus_weight(self._otic_z, extent=20.0)
-        if otic_op > 0.1 and self.current_objectiv >= 20:
-            ox = self._s(self._otic_x)
-            oy = self._s(self._otic_y)
-            ore = self._s(self._otic_r)
-            # Hollow circle with faint interior
-            cv2.circle(img, (ox, oy), ore, float(160 * otic_op),
-                       -1, lineType=cv2.LINE_AA)
-            cv2.circle(img, (ox, oy), ore, float(135 * otic_op),
-                       max(1, self._s(0.8)), lineType=cv2.LINE_AA)
-            # Otolith (tiny bright spot inside)
-            cv2.circle(img, (ox + self._s(2), oy - self._s(1)),
-                       max(1, self._s(2.0)),
-                       float(200 * otic_op), -1)
-
-        # ── Melanophore pigment spots ──
-        mel_op, _ = self._defocus_weight(self._melanophore_z, extent=8.0)
-        if mel_op > 0.1:
-            for mx, my, mr in self._melanophores:
-                imx = self._s(mx)
-                imy = self._s(my)
-                imr = max(1, self._s(mr))
-                # Dendritic shape approximation: dark blob + extensions
-                cv2.circle(img, (imx, imy), imr,
-                           float(75 - 30 * mel_op), -1, lineType=cv2.LINE_AA)
-                if mr > 2.5 and self.current_objectiv >= 20:
-                    # Dendritic arms at high magnification
-                    arm_len = self._s(mr * 1.5)
-                    for ang in [0, 60, 120, 200, 280]:
-                        dx = int(arm_len * np.cos(np.radians(ang)))
-                        dy = int(arm_len * np.sin(np.radians(ang)))
-                        cv2.line(img, (imx, imy), (imx + dx, imy + dy),
-                                 float(100 - 25 * mel_op), 1,
-                                 lineType=cv2.LINE_AA)
-
-        # ── Notochord (bright rod) ──
-        noto_op, _ = self._defocus_weight(self._noto_z, extent=10.0)
-        if noto_op > 0.1:
-            nx0 = self._s(self._noto_x0)
-            nx1 = self._s(self._noto_x1)
-            ny = self._s(self._noto_y)
-            nw = max(1, self._s(self._noto_hw))
-
-            nval = 208.0 * noto_op
-            cv2.rectangle(img, (nx0, ny - nw), (nx1, ny + nw),
-                          float(nval), -1)
-            # Notochord edges (visible boundary lines)
-            cv2.line(img, (nx0, ny - nw), (nx1, ny - nw),
-                     float(175 * noto_op), 1, lineType=cv2.LINE_AA)
-            cv2.line(img, (nx0, ny + nw), (nx1, ny + nw),
-                     float(175 * noto_op), 1, lineType=cv2.LINE_AA)
-
-            # Vacuolated cell boundaries (visible at high mag)
-            if self.current_objectiv >= 20:
-                n_cells = 55
-                cell_xs = np.linspace(nx0 + self._s(3), nx1 - self._s(3),
-                                      n_cells)
-                for cx in cell_xs:
-                    cv2.line(img, (int(cx), ny - nw + 1),
-                             (int(cx), ny + nw - 1),
-                             float(190.0 * noto_op), 1)
-
-        # ── Somites (chevron lines — clearly segmented) ──
-        # Real 48 hpf lateral-view BF (Kimmel 1995 staging series; ZFIN
-        # Long-pec atlas) shows the trunk as a stack of ~28 bold V-shaped
-        # myomeres pointing anteriorly along the horizontal myoseptum.
-        # Pre-fix rendered them at val=165 over a body fill of ~172 →
-        # contrast ~3 grey-levels after alpha-blend, essentially invisible.
-        # Use val=110 (~60 grey-levels darker than fill) and keep them
-        # thin so the chevron pattern reads as bold myotomal segmentation,
-        # not a fence.  Half-height set to 24 (vs 28) to keep the V apex
-        # inside the body polygon at default mag.
-        som_op, _ = self._defocus_weight(self._somite_z, extent=20.0)
-        if som_op > 0.03:
-            ny_int = self._s(self._noto_y)
-            half_h = self._s(24)
-            ang = np.radians(self._somite_chevron_angle)
-            dx = int(half_h * np.tan(ang))
-            thick = max(1, self._s(0.6))
-            val = float(110 * som_op)
+        # ── 4. Chevron V-somite myotomes (clipped strictly inside trunk muscle) ──
+        som_op, som_bl = self._defocus_weight(self._somite_z, extent=22.0)
+        if som_op > 0.05:
+            scratch_a.fill(0.0)
+            scratch_b.fill(0.0)
+            thick = max(1, self._s(0.7))
+            tan_ang = np.tan(np.radians(self._somite_chevron_angle))
+            shift = max(1, self._s(1.2))
+            f_vals = np.linspace(0.0, 1.0, 7)
+            curve_f = 0.85 * f_vals + 0.15 * np.sin(0.5 * np.pi * f_vals)
 
             for sx in self._somite_xs:
-                sxi = self._s(sx)
-                cv2.line(img, (sxi, ny_int), (sxi + dx, ny_int - half_h),
-                         val, thick, lineType=cv2.LINE_AA)
-                cv2.line(img, (sxi, ny_int), (sxi + dx, ny_int + half_h),
-                         val, thick, lineType=cv2.LINE_AA)
+                sy = float(self._spine_y_at(sx))
+                y_top = float(self._dorsal_y_at(sx)) + 1.0
+                y_bot = float(self._ventral_y_at(sx)) - 1.0
+                h_up = max(4.0, sy - y_top)
+                h_dn = max(4.0, y_bot - sy)
 
-        # ── Swim bladder primordia (48 hpf — just inflating) ──
-        # Clear round structure visible ventral to notochord, between DA and gut.
-        # Appears as a bright lumen (air-filled = optically clear) with thin dark wall.
-        sb_op, _ = self._defocus_weight(self._sb_z, extent=14.0)
-        if sb_op > 0.05:
-            sbx = self._s(self._sb_x)
-            sby = self._s(self._sb_y)
-            sbr = max(2, self._s(self._sb_r))
-            # Bright lumen (partially inflated — bright because optically clear)
-            cv2.circle(img, (sbx, sby), sbr,
-                       float(215.0 * sb_op), -1, lineType=cv2.LINE_AA)
-            # Thin dark epithelial wall (single-cell layer)
-            wall_thick = max(1, self._s(0.8))
-            cv2.circle(img, (sbx, sby), sbr,
-                       float(155.0 * sb_op), wall_thick, lineType=cv2.LINE_AA)
-            # Slight blur for glass-like transparency
-            if sb_op > 0.5 and self.current_objectiv <= 20:
-                # At low mag, just a bright oval
-                pass
-            # Inner highlight (reflection/refraction at top of sphere)
-            highlight_x = sbx - self._s(self._sb_r * 0.3)
-            highlight_y = sby - self._s(self._sb_r * 0.25)
-            highlight_r = max(1, self._s(self._sb_r * 0.25))
-            cv2.circle(img, (highlight_x, highlight_y), highlight_r,
-                       float(220.0 * sb_op), -1, lineType=cv2.LINE_AA)
+                xs_up = sx + h_up * tan_ang * curve_f
+                ys_up = sy - h_up * f_vals
+                xs_dn = sx + h_dn * tan_ang * curve_f
+                ys_dn = sy + h_dn * f_vals
 
-        # ── Pericardial cavity (scales with edema) ──
-        h_op, _ = self._defocus_weight(self._heart_z, extent=28.0)
-        if h_op > 0.1:
-            # Pericardial space — inflated by edema (fluid accumulation)
+                pts_up = np.column_stack([np.rint(xs_up * s) - ex0, np.rint(ys_up * s) - ey0]).astype(np.int32)
+                pts_dn = np.column_stack([np.rint(xs_dn * s) - ex0, np.rint(ys_dn * s) - ey0]).astype(np.int32)
+
+                cv2.polylines(scratch_a, [pts_up], False, 1.0, thick, lineType=cv2.LINE_AA)
+                cv2.polylines(scratch_a, [pts_dn], False, 1.0, thick, lineType=cv2.LINE_AA)
+
+                pts_up[:, 0] += shift
+                pts_dn[:, 0] += shift
+                cv2.polylines(scratch_b, [pts_up], False, 1.0, thick, lineType=cv2.LINE_AA)
+                cv2.polylines(scratch_b, [pts_dn], False, 1.0, thick, lineType=cv2.LINE_AA)
+
+            blur_s = max(0.55, self._sf(0.55 + som_bl * 0.25))
+            dark_l = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=blur_s)
+            light_l = cv2.GaussianBlur(scratch_b, (0, 0), sigmaX=blur_s)
+            img -= dark_l * self._muscle_mask_roi * (46.0 * som_op)
+            img += light_l * self._muscle_mask_roi * (18.0 * som_op)
+
+        # ── 5. Vacuolated Notochord (glassy sheath + stacked coin/brick cells) ──
+        noto_op, noto_bl = self._defocus_weight(self._noto_z, extent=12.0)
+        if noto_op > 0.06:
+            n_xs = np.linspace(self._noto_x0, self._noto_x1, 120)
+            n_ys = self._spine_y_at(n_xs)
+            n_hw = self._noto_hw_at(n_xs)
+
+            top_edge = np.column_stack([np.rint(n_xs * s) - ex0, np.rint((n_ys - n_hw) * s) - ey0]).astype(np.int32)
+            bot_edge = np.column_stack([np.rint(n_xs * s) - ex0, np.rint((n_ys + n_hw) * s) - ey0]).astype(np.int32)
+            noto_poly = np.vstack([top_edge, bot_edge[::-1]])
+
+            noto_mask = np.zeros((eh, ew), dtype=np.float32)
+            cv2.fillPoly(noto_mask, [noto_poly], 1.0, lineType=cv2.LINE_AA)
+
+            al_n = noto_mask * (0.68 * noto_op)
+            img = img * (1.0 - al_n) + 215.0 * al_n
+
+            scratch_a.fill(0.0)  # septa
+            scratch_b.fill(0.0)  # vacuole cores
+            cell_xs = np.linspace(self._noto_x0 + 4.0, self._noto_x1 - 4.0, 96)
+            rng_n = np.random.default_rng(self._seed + 7777)
+            cell_xs += rng_n.uniform(-1.0, 1.0, len(cell_xs))
+            septa_thick = max(1, self._s(0.48))
+
+            for ci, cx in enumerate(cell_xs):
+                cy = float(self._spine_y_at(cx))
+                hw = float(self._noto_hw_at(cx))
+                slant = float(rng_n.uniform(-1.2, 1.2))
+                bow = float(rng_n.uniform(-1.0, 1.0))
+                p0 = (_rx(cx - slant * 0.5), _ry(cy - hw + 0.5))
+                pm = (_rx(cx + bow), _ry(cy))
+                p1 = (_rx(cx + slant * 0.5), _ry(cy + hw - 0.5))
+                cv2.polylines(scratch_a, [np.array([p0, pm, p1], dtype=np.int32)],
+                              False, 1.0, septa_thick, lineType=cv2.LINE_AA)
+                if ci % 3 == 0 and hw > 3.5:
+                    p_mid = (_rx(cx + 3.2), _ry(cy + rng_n.uniform(-hw * 0.2, hw * 0.2)))
+                    cv2.line(scratch_a, pm, p_mid, 0.75, septa_thick, lineType=cv2.LINE_AA)
+                if ci < len(cell_xs) - 1:
+                    vx = 0.5 * (cx + cell_xs[ci + 1])
+                    cv2.circle(scratch_b, (_rx(vx), _ry(cy)),
+                               max(1, self._s(hw * 0.45)), 1.0, -1, lineType=cv2.LINE_AA)
+
+            septa = cv2.GaussianBlur(scratch_a * noto_mask, (0, 0),
+                                     sigmaX=max(0.45, self._sf(0.35 + noto_bl * 0.35)))
+            img += (scratch_b * noto_mask) * (8.0 * noto_op)
+            img -= septa * (32.0 * noto_op)
+
+            scratch_a.fill(0.0)
+            cv2.polylines(scratch_a, [top_edge], False, 1.0, max(1, self._s(0.8)), lineType=cv2.LINE_AA)
+            cv2.polylines(scratch_a, [bot_edge], False, 1.0, max(1, self._s(0.8)), lineType=cv2.LINE_AA)
+            sheath = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=max(0.6, self._sf(0.5 + noto_bl * 0.25)))
+            img -= sheath * (38.0 * noto_op)
+
+        # ── 6. Swim bladder primordia (translucent refractive ovoid + dorsal shadow) ──
+        sb_op, sb_bl = self._defocus_weight(self._sb_z, extent=16.0)
+        if sb_op > 0.06:
+            sbx, sby = _rx(self._sb_x), _ry(self._sb_y)
+            sbrx, sbry = self._s(self._sb_rx), self._s(self._sb_ry)
+            pad = sbrx + self._s(14)
+            sy0, sy1 = max(0, sby - pad), min(eh, sby + pad)
+            sx0, sx1 = max(0, sbx - pad), min(ew, sbx + pad)
+            sroi = img[sy0:sy1, sx0:sx1]
+            sh_r, sw_r = sroi.shape
+            sb_m = np.zeros((sh_r, sw_r), dtype=np.float32)
+            cv2.ellipse(sb_m, (sbx - sx0, sby - sy0), (sbrx, sbry), -4.0, 0, 360, 1.0, -1, lineType=cv2.LINE_AA)
+            sb_soft = cv2.GaussianBlur(sb_m, (0, 0), sigmaX=max(1.0, self._sf(3.5 + sb_bl * 0.3)))
+            sb_rim = np.clip(sb_m - sb_soft, 0.0, 1.0)
+            # Subtle darker dorsal cap + translucent glassy body
+            sroi[:] = sroi * (1.0 - sb_soft * 0.28 * sb_op) + 162.0 * (sb_soft * 0.28 * sb_op)
+            hl = np.zeros((sh_r, sw_r), dtype=np.float32)
+            cv2.ellipse(hl, (sbx - sx0 - self._s(2), sby - sy0 + self._s(2)),
+                        (int(sbrx * 0.52), int(sbry * 0.38)), -4.0, 0, 360, 1.0, -1)
+            hl = cv2.GaussianBlur(hl, (0, 0), sigmaX=max(1.0, self._sf(3.0)))
+            sroi[:] += hl * (20.0 * sb_op)
+            sroi[:] -= sb_rim * (58.0 * sb_op)
+
+        # ── 7. Granular translucent yolk sac & seamless yolk extension ──
+        yolk_op, yolk_bl = self._defocus_weight(self._yolk_z, extent=90.0)
+        if yolk_op > 0.06:
+            yf = self._yolk_mask_roi
+            y_deep = _fast_blur(yf, self._sf(11.0))
+            y_rim = np.clip(yf - _fast_blur(yf, self._sf(4.5)), 0.0, 1.0)
+            y_halo = np.clip(_fast_blur(yf, self._sf(3.5)) - yf, 0.0, 1.0)
+
+            yolk_val = 158.0 + y_deep * 17.0 + self._yolk_tex_roi * 13.0
+            al_y = yf * (0.83 * yolk_op)
+            if yolk_bl > 0.6:
+                al_y = _fast_blur(al_y, self._sf(min(yolk_bl * 0.45, 5.0)))
+            img = img * (1.0 - al_y) + yolk_val * al_y
+
+            img -= y_rim * (58.0 * yolk_op)
+            img += y_halo * (8.0 * yolk_op)
+
+            scratch_a.fill(0.0)
+            cv2.polylines(scratch_a, [self._yolk_poly_roi], True, 1.0,
+                          max(1, self._s(0.9)), lineType=cv2.LINE_AA)
+            ym_line = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=max(0.8, self._sf(0.75 + yolk_bl * 0.15)))
+            img -= ym_line * (36.0 * yolk_op)
+
+        # ── 8. Otic vesicle (translucent oval + twin refractile otoliths) ──
+        otic_op, otic_bl = self._defocus_weight(self._otic_z, extent=24.0)
+        if otic_op > 0.08:
+            ox, oy = _rx(self._otic_x), _ry(self._otic_y)
+            orx, ory = self._s(self._otic_r * 1.25), self._s(self._otic_r * 0.95)
+            pad = orx + self._s(8)
+            oy0, oy1 = max(0, oy - pad), min(eh, oy + pad)
+            ox0, ox1 = max(0, ox - pad), min(ew, ox + pad)
+            oroi = img[oy0:oy1, ox0:ox1]
+            oh_r, ow_r = oroi.shape
+            om = np.zeros((oh_r, ow_r), dtype=np.float32)
+            cv2.ellipse(om, (ox - ox0, oy - oy0), (orx, ory), -12.0, 0, 360, 1.0, -1, lineType=cv2.LINE_AA)
+            osoft = cv2.GaussianBlur(om, (0, 0), sigmaX=max(1.0, self._sf(2.0 + otic_bl * 0.25)))
+            oroi[:] = oroi * (1.0 - osoft * 0.18 * otic_op) + 206.0 * (osoft * 0.18 * otic_op)
+
+            owall = np.zeros((oh_r, ow_r), dtype=np.float32)
+            cv2.ellipse(owall, (ox - ox0, oy - oy0), (orx, ory), -12.0, 0, 360, 1.0,
+                        max(1, self._s(0.85)), lineType=cv2.LINE_AA)
+            owall = cv2.GaussianBlur(owall, (0, 0), sigmaX=max(0.6, self._sf(0.55 + otic_bl * 0.2)))
+            oroi[:] -= owall * (34.0 * otic_op)
+
+            for dx, dy, rrx, rry, oang in [(-4.2, 2.2, 2.5, 2.0, -15.0), (3.8, 1.4, 2.9, 2.3, 18.0)]:
+                px, py = (ox - ox0) + self._s(dx), (oy - oy0) + self._s(dy)
+                prx, pry = max(1, self._s(rrx)), max(1, self._s(rry))
+                ot_m = np.zeros((oh_r, ow_r), dtype=np.float32)
+                cv2.ellipse(ot_m, (px, py), (prx, pry), oang, 0, 360, 1.0, -1, lineType=cv2.LINE_AA)
+                ot_rim = np.zeros((oh_r, ow_r), dtype=np.float32)
+                cv2.ellipse(ot_rim, (px, py), (prx, pry), oang, 0, 360, 1.0,
+                            max(1, self._s(0.65)), lineType=cv2.LINE_AA)
+                sig_o = max(0.55, self._sf(0.5 + otic_bl * 0.2))
+                ot_m = cv2.GaussianBlur(ot_m, (0, 0), sigmaX=sig_o)
+                ot_rim = cv2.GaussianBlur(ot_rim, (0, 0), sigmaX=sig_o)
+                oroi[:] = oroi * (1.0 - ot_m * 0.35 * otic_op) + 188.0 * (ot_m * 0.35 * otic_op)
+                oroi[:] -= ot_rim * (52.0 * otic_op)
+
+        # ── 9. Pigmented Eye (dark melanin RPE + organic silvery iridophore ring + lens) ──
+        eye_op, eye_bl = self._defocus_weight(self._eye_z, extent=45.0)
+        if eye_op > 0.08:
+            ex, ey = _rx(self._eye_x), _ry(self._eye_y)
+            erx, ery = self._s(self._eye_radius), self._s(self._eye_radius * 0.92)
+            lr = self._s(self._lens_radius)
+
+            pad = erx + self._s(10)
+            y0, y1 = max(0, ey - pad), min(eh, ey + pad)
+            x0, x1 = max(0, ex - pad), min(ew, ex + pad)
+            yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+            dx = (xx - ex) / max(erx, 1.0)
+            dy = (yy - ey) / max(ery, 1.0)
+            r_norm = np.hypot(dx, dy)
+            r_lens = np.hypot(xx - ex, yy - ey) / max(lr, 1.0)
+
+            socket = np.exp(-np.maximum(0.0, r_norm - 0.95) ** 2 / 0.06) * (r_norm >= 0.95)
+            eroi = img[y0:y1, x0:x1]
+            eroi -= socket * (22.0 * eye_op)
+
+            eye_mask = np.clip((1.02 - r_norm) * 14.0, 0.0, 1.0)
+            # Soft organic granular iridophore iris glow inside deep melanin RPE (no spoked pattern!)
+            iris_band = np.exp(-((r_norm - 0.62) / 0.22) ** 2)
+            iris_grain = self._mel_grain_roi[y0:y1, x0:x1]
+            # Subtle directional illumination crescent on ventral-posterior iris
+            iris_dir = 0.72 + 0.38 * np.clip(dx * 0.65 + dy * 0.45 + 0.35, 0.0, 1.0)
+            rpe_val = (22.0
+                       + iris_band * (52.0 * iris_dir * iris_grain)
+                       - np.clip((r_norm - 0.82) * 5.0, 0.0, 1.0) * 14.0)
+
+            lens_mask = np.clip((1.03 - r_lens) * 10.0, 0.0, 1.0)
+            lens_rim = np.exp(-((r_lens - 0.92) / 0.10) ** 2)
+            spec = np.exp(-((xx - (ex - lr * 0.24)) ** 2 + (yy - (ey - lr * 0.22)) ** 2)
+                          / max(2.0 * (lr * 0.36) ** 2, 1.0))
+            lens_val = 28.0 + spec * 78.0 + lens_rim * 54.0
+
+            eye_val = rpe_val * (1.0 - lens_mask) + lens_val * lens_mask
+            al_e = eye_mask * (0.95 * eye_op)
+            if eye_bl > 0.5:
+                al_e = cv2.GaussianBlur(al_e, (0, 0), sigmaX=self._sf(eye_bl * 0.35))
+            eroi[:] = eroi * (1.0 - al_e) + eye_val * al_e
+
+        # ── 10. Photorealistic Organic Granular Melanophores (strictly clipped inside anatomy) ──
+        mel_op, mel_bl = self._defocus_weight(self._melanophore_z, extent=16.0)
+        if mel_op > 0.08:
+            body_sharp = np.zeros((eh, ew), dtype=np.float32)
+            body_soft = np.zeros((eh, ew), dtype=np.float32)
+            yolk_sharp = np.zeros((eh, ew), dtype=np.float32)
+            yolk_soft = np.zeros((eh, ew), dtype=np.float32)
+
+            for rec in self._melanophore_dendrites:
+                dens = rec["density"]
+                if rec["compartment"] == "body":
+                    buf = body_sharp if rec["depth_layer"] == 0 else body_soft
+                else:
+                    buf = yolk_sharp if rec["depth_layer"] == 0 else yolk_soft
+
+                for lx, ly, lrx, lry, la, alpha in rec["lobes"]:
+                    cv2.ellipse(
+                        buf,
+                        (_rx(lx), _ry(ly)),
+                        (max(1, self._s(lrx)), max(1, self._s(lry))),
+                        float(la), 0, 360,
+                        float(dens * alpha), -1, lineType=cv2.LINE_AA,
+                    )
+                for pts, w_r, alpha in rec["wisps"]:
+                    n_p = len(pts)
+                    for k in range(n_p - 1):
+                        frac = 1.0 - k / max(n_p, 1)
+                        p0 = (_rx(pts[k][0]), _ry(pts[k][1]))
+                        p1 = (_rx(pts[k + 1][0]), _ry(pts[k + 1][1]))
+                        t_px = max(1, self._s(w_r * (0.45 + 0.55 * frac)))
+                        cv2.line(buf, p0, p1,
+                                 float(dens * alpha * (0.40 + 0.60 * frac)),
+                                 t_px, lineType=cv2.LINE_AA)
+                for gx, gy, gr, alpha in rec["granules"]:
+                    cv2.circle(
+                        buf, (_rx(gx), _ry(gy)),
+                        max(1, self._s(gr)),
+                        float(dens * alpha), -1, lineType=cv2.LINE_AA,
+                    )
+
+            sig_sharp = max(0.65, self._sf(0.68 + mel_bl * 0.28))
+            sig_soft = max(1.5, self._sf(1.65 + mel_bl * 0.38))
+
+            grain_sharp = self._mel_grain_roi
+            grain_soft = 0.80 + 0.24 * grain_sharp
+
+            # Strictly clip body melanophores inside eroded body mask, yolk inside eroded yolk mask
+            b_sh = np.clip(cv2.GaussianBlur(body_sharp, (0, 0), sigmaX=sig_sharp) * grain_sharp, 0.0, 1.0)
+            b_sf = np.clip(cv2.GaussianBlur(body_soft, (0, 0), sigmaX=sig_soft) * grain_soft, 0.0, 1.0)
+            mel_body = np.clip(b_sh + b_sf * 0.72, 0.0, 1.0) * self._mel_body_clip_roi
+
+            y_sh = np.clip(cv2.GaussianBlur(yolk_sharp, (0, 0), sigmaX=sig_sharp * 1.15) * grain_sharp, 0.0, 1.0)
+            y_sf = np.clip(cv2.GaussianBlur(yolk_soft, (0, 0), sigmaX=sig_soft * 1.15) * grain_soft, 0.0, 1.0)
+            mel_yolk = np.clip(y_sh + y_sf * 0.70, 0.0, 1.0) * self._mel_yolk_clip_roi
+
+            # Blend organically into brightfield tissue (rich charcoal-sepia melanin absorption)
+            mel_total = np.clip(np.maximum(mel_body, mel_yolk), 0.0, 1.0)
+            # Soft depth-modulated pigment darkness (denser cores ~18, softer feathered edges ~48)
+            al_m = (mel_total ** 0.84) * (0.91 * mel_op)
+            mel_tone = 18.0 + (1.0 - mel_total) * 32.0
+            img = img * (1.0 - al_m) + mel_tone * al_m
+
+        full_u8[ey0:ey1, ex0:ex1] = np.clip(img, 0, 255).astype(np.uint8)
+        return full_u8
+
+    def _render_bf(self):
+        """Brightfield: cached static transparent embryo + dynamic beating
+        heart (patched on small ROI) + circulating pale elliptical RBCs."""
+        focal_z = round(float(self.focal_plane - self.tissue_z), 1)
+        mag = self.current_objectiv
+        key = (focal_z, mag)
+        if key not in self._bf_static_cache:
+            if len(self._bf_static_cache) >= 8:
+                self._bf_static_cache.clear()
+            self._bf_static_cache[key] = self._build_bf_static(focal_z, mag)
+
+        img_u8 = self._bf_static_cache[key].copy()
+        s = self.internal_scale
+        ih, iw = self._ih, self._iw
+
+        # ── Dynamic Pericardial Cavity & Beating Heart (fast small-ROI patch) ──
+        h_op, h_bl = self._defocus_weight(self._heart_z, extent=28.0)
+        if h_op > 0.08:
             edema = self._pericardial_edema
-            pcx = self._s((self._vent_x + self._atri_x) / 2)
-            pcy = self._s((self._vent_y + self._atri_y) / 2)
-            # Normal: 24px radius; edema adds 8px per severity level
-            pcr = self._s(24.0 + edema * 8.0)
-            peri_mask = np.zeros((ih, iw), dtype=np.float32)
-            cv2.circle(peri_mask, (pcx, pcy), pcr, 1.0, -1)
-            peri_mask = cv2.GaussianBlur(peri_mask, (0, 0),
-                                          sigmaX=self._sf(4.0 + edema))
-            # More transparent with edema (fluid is watery)
-            al = peri_mask * h_op * (0.15 + edema * 0.12)
-            img = img * (1 - al) + (195.0 + edema * 2) * al
+            pad_w = 52.0 + edema * 14.0
+            hx0 = max(0, self._s(self._heart_x - pad_w))
+            hx1 = min(iw, self._s(self._heart_x + pad_w))
+            hy0 = max(0, self._s(self._heart_y - pad_w))
+            hy1 = min(ih, self._s(self._heart_y + pad_w))
+            rh, rw = hy1 - hy0, hx1 - hx0
+            if rh > 4 and rw > 4:
+                roi = img_u8[hy0:hy1, hx0:hx1].astype(np.float32)
 
-            # Heart chambers — looped tube: ovoid ventricle + atrium + AV canal
-            # + bulbus arteriosus.  Contraction scales the chamber radii.
-            v_r, _ = self._ventricle_state()
-            a_r, _ = self._atrium_state()
-            v_scale = v_r / max(self._vent_r0, 1e-6)
-            a_scale = a_r / max(self._atri_r0, 1e-6)
+                peri_ctrl = np.array([
+                    [184 - edema * 4, 289],
+                    [196 - edema * 5, 314 + edema * 4],
+                    [216, 336 + edema * 9],
+                    [244 + edema * 4, 340 + edema * 8],
+                    [254 + edema * 3, 316 + edema * 3],
+                    [250, 287],
+                ], dtype=np.float32)
+                peri_poly = np.rint(_catmull_rom(peri_ctrl, samples_per_seg=6, closed=True) * s).astype(np.int32)
+                peri_poly[:, 0] -= hx0
+                peri_poly[:, 1] -= hy0
 
-            vent_poly = self._chamber_polygon(
-                self._vent_x, self._vent_y,
-                self._vent_rx0, self._vent_ry0,
-                self._vent_angle_deg, self._vent_wobble, scale=v_scale)
-            atri_poly = self._chamber_polygon(
-                self._atri_x, self._atri_y,
-                self._atri_rx0, self._atri_ry0,
-                self._atri_angle_deg, self._atri_wobble, scale=a_scale)
+                pmask = np.zeros((rh, rw), dtype=np.float32)
+                cv2.fillPoly(pmask, [peri_poly], 1.0, lineType=cv2.LINE_AA)
+                psoft = cv2.GaussianBlur(pmask, (0, 0), sigmaX=max(1.0, self._sf(2.5 + edema * 0.8)))
+                al_p = psoft * h_op * (0.26 + edema * 0.10)
+                roi = roi * (1.0 - al_p) + (206.0 + edema * 2.0) * al_p
 
-            # Atrium first (drawn behind, slightly lighter)
-            cv2.fillPoly(img, [atri_poly], float(132 - 28 * h_op),
-                         lineType=cv2.LINE_AA)
-            cv2.fillPoly(img, [vent_poly], float(128 - 35 * h_op),
-                         lineType=cv2.LINE_AA)
-            # Myocardial walls
-            cv2.polylines(img, [atri_poly], True, float(155 * h_op),
-                          max(1, self._s(1.0)), lineType=cv2.LINE_AA)
-            cv2.polylines(img, [vent_poly], True, float(165 * h_op),
-                          max(1, self._s(1.2)), lineType=cv2.LINE_AA)
+                pwall = np.zeros((rh, rw), dtype=np.float32)
+                cv2.polylines(pwall, [peri_poly], True, 1.0, max(1, self._s(0.75)), lineType=cv2.LINE_AA)
+                pwall = cv2.GaussianBlur(pwall, (0, 0), sigmaX=max(0.6, self._sf(0.55)))
+                roi -= pwall * (26.0 * h_op)
 
-            # AV canal — narrow constriction (slightly darker line between chambers)
-            avcx = self._s(self._avc_x)
-            avcy = self._s(self._avc_y)
-            avc_w = max(1, self._s(self._avc_w))
-            avc_h = max(1, self._s(self._avc_h))
-            cv2.ellipse(img, (avcx, avcy), (avc_h, avc_w),
-                        float(np.degrees(np.arctan2(
-                            self._vent_y - self._atri_y,
-                            self._vent_x - self._atri_x))),
-                        0, 360, float(120 - 30 * h_op), -1, lineType=cv2.LINE_AA)
+                v_r, _ = self._ventricle_state()
+                a_r, _ = self._atrium_state()
+                v_scale = v_r / max(self._vent_r0, 1e-6)
+                a_scale = a_r / max(self._atri_r0, 1e-6)
 
-            # Bulbus arteriosus — small bright outflow tract
-            bx = self._s(self._bulb_x)
-            by = self._s(self._bulb_y)
-            brx = max(1, self._s(self._bulb_rx))
-            bry = max(1, self._s(self._bulb_ry))
-            cv2.ellipse(img, (bx, by), (brx, bry),
-                        self._vent_angle_deg, 0, 360,
-                        float(165 - 25 * h_op), -1, lineType=cv2.LINE_AA)
-            cv2.ellipse(img, (bx, by), (brx, bry),
-                        self._vent_angle_deg, 0, 360,
-                        float(140 * h_op),
-                        max(1, self._s(0.6)), lineType=cv2.LINE_AA)
+                vent_poly = self._chamber_polygon(
+                    self._vent_x, self._vent_y, self._vent_rx0, self._vent_ry0,
+                    self._vent_angle_deg, self._vent_wobble, scale=v_scale, ox=hx0, oy=hy0)
+                atri_poly = self._chamber_polygon(
+                    self._atri_x, self._atri_y, self._atri_rx0, self._atri_ry0,
+                    self._atri_angle_deg, self._atri_wobble, scale=a_scale, ox=hx0, oy=hy0)
 
-        # ── Blood cells (faint at 20x, clear at 40x+) ──
-        if self.current_objectiv >= 20:
+                heart_fill = np.zeros((rh, rw), dtype=np.float32)
+                heart_wall = np.zeros((rh, rw), dtype=np.float32)
+                cv2.fillPoly(heart_fill, [atri_poly], 0.68, lineType=cv2.LINE_AA)
+                cv2.fillPoly(heart_fill, [vent_poly], 1.0, lineType=cv2.LINE_AA)
+                cv2.polylines(heart_wall, [atri_poly], True, 0.72,
+                              max(1, self._s(1.0)), lineType=cv2.LINE_AA)
+                cv2.polylines(heart_wall, [vent_poly], True, 0.92,
+                              max(1, self._s(1.3)), lineType=cv2.LINE_AA)
+
+                bx = self._s(self._bulb_x) - hx0
+                by = self._s(self._bulb_y) - hy0
+                cv2.ellipse(heart_fill, (bx, by),
+                            (max(1, self._s(self._bulb_rx)), max(1, self._s(self._bulb_ry))),
+                            -70.0, 0, 360, 0.50, -1, lineType=cv2.LINE_AA)
+
+                sig_h = max(0.8, self._sf(0.95 + h_bl * 0.3))
+                heart_fill = cv2.GaussianBlur(heart_fill, (0, 0), sigmaX=sig_h)
+                heart_wall = cv2.GaussianBlur(heart_wall, (0, 0), sigmaX=sig_h)
+
+                roi -= heart_fill * (21.0 * h_op)
+                roi -= heart_wall * (20.0 * h_op)
+                img_u8[hy0:hy1, hx0:hx1] = np.clip(roi, 0, 255).astype(np.uint8)
+
+        # ── Dynamic Circulating Elliptical RBCs (>=20x) ──
+        if mag >= 20:
             rbc_xs, rbc_ys, rbc_zs = self._rbc_positions()
-            # Contrast scales with magnification
-            contrast = 0.3 if self.current_objectiv == 20 else 1.0
+            contrast = 0.35 if mag == 20 else 0.90
             for i in range(self._n_rbc):
-                rop, _ = self._defocus_weight(rbc_zs[i], extent=2.0)
+                rop, _ = self._defocus_weight(rbc_zs[i], extent=2.5)
                 if rop < 0.15:
                     continue
                 rx = self._s(rbc_xs[i])
                 ry = self._s(rbc_ys[i])
-                rr = max(1, self._s(self._rbc_size[i]))
-                val = float(img.mean() - (img.mean() - 100 + 50 * rop) * contrast)
-                cv2.circle(img, (rx, ry), rr, val, -1)
+                if rx < 0 or rx >= iw or ry < 0 or ry >= ih:
+                    continue
+                r_maj = max(1, self._s(self._rbc_size[i] * 1.15))
+                r_min = max(1, self._s(self._rbc_size[i] * 0.72))
+                ang = 85.0 if self._rbc_ptype[i] == 2 else 3.0
+                val = int(np.clip(188.0 - 48.0 * rop * contrast, 95, 200))
+                cv2.ellipse(img_u8, (rx, ry), (r_maj, r_min), ang, 0, 360,
+                            val, -1, lineType=cv2.LINE_AA)
 
-        return np.clip(img, 0, 255).astype(np.uint8)
+        return img_u8
 
-    def _render_vascular_gfp(self):
-        """Tg(flk1:GFP) — all vascular endothelium glows."""
+    # ── Tg(flk1:GFP) Vasculature (Mode 1) ──
+
+    def _build_gfp_static(self, focal_key, mag):
+        """Build cached uint8 static flk1-GFP vasculature + widefield glow
+        + subtle granular yolk & tissue autofluorescence."""
         s = self.internal_scale
         ih, iw = self._ih, self._iw
-        img = np.zeros((ih, iw), dtype=np.float32)
+        ex0, ey0, ex1, ey1 = self._emb_box
+        eh, ew = ey1 - ey0, ex1 - ex0
+
+        img = np.zeros((eh, ew), dtype=np.float32)
+        is_low_mag = mag <= 10
+
+        def _rx(wx):
+            return self._s(wx) - ex0
+
+        def _ry(wy):
+            return self._s(wy) - ey0
 
         def _draw_tapered_vessel(xs, ys, r_head, r_tail, gfp, op):
-            """Draw a vessel as a tapered, slightly wobbly polyline.
-
-            Per-segment radius and intensity jitter break the perfect-
-            cylinder look of cv2.line; combined with the cell-body
-            spots drawn afterwards, the vessel reads as endothelial
-            tissue rather than a CAD pipe.
-            """
             n = len(xs)
             for k in range(n - 1):
-                t = k / max(n - 2, 1)  # 0 at head, 1 at tail
+                t = k / max(n - 2, 1)
                 r_k = r_head + t * (r_tail - r_head)
-                # Local radius wobble: ±15% so the tube is not perfectly
-                # cylindrical. Beat-frequency-style superposition.
-                r_jit = 1.0 + (0.10 * np.sin(k * 0.9 + 1.3)
-                               + 0.08 * np.sin(k * 2.1 + 0.4))
-                # Intensity jitter (slow, separate phase) so brightness
-                # also varies along length.
-                jitter = 1.0 + (0.12 * np.sin(k * 1.7)
-                                + 0.08 * np.sin(k * 0.6 + 0.7))
-                stroke = max(1, self._s(r_k * r_jit))
+                r_jit = 1.0 + 0.09 * np.sin(k * 0.8 + 1.1) + 0.06 * np.sin(k * 1.9 + 0.4)
+                jitter = 1.0 + 0.13 * np.sin(k * 1.4) + 0.08 * np.sin(k * 0.55 + 0.8)
+                stroke = max(1, self._s(r_k * r_jit * 1.45))
                 cv2.line(img,
-                         (self._s(xs[k]), self._s(ys[k])),
-                         (self._s(xs[k + 1]), self._s(ys[k + 1])),
-                         float(gfp * op * jitter), stroke * 2,
-                         lineType=cv2.LINE_AA)
+                         (_rx(xs[k]), _ry(ys[k])),
+                         (_rx(xs[k + 1]), _ry(ys[k + 1])),
+                         float(gfp * op * jitter), stroke, lineType=cv2.LINE_AA)
 
-        def _draw_endo_cells(xs, ys, r_head, r_tail, gfp, op,
-                             cell_ts, cell_gains):
-            """Stamp endothelial cell-body bright spots along a vessel.
-
-            Real flk1:GFP at >=20x shows local brightness peaks every
-            ~15-25 µm along DA/PCV (one peak per endothelial cell body).
-            We sample the parametric vessel midline at pre-computed
-            arc-length fractions and draw a small bright disc whose
-            radius is slightly larger than the local tube radius.
-            """
+        def _draw_endo_cells(xs, ys, r_head, r_tail, gfp, op, cell_ts, cell_gains):
             n = len(xs)
             if n < 2:
                 return
@@ -977,19 +1735,24 @@ class ZebrafishSim(SimBase):
                 a = k_f - k0
                 cx = xs[k0] * (1 - a) + xs[k1] * a
                 cy = ys[k0] * (1 - a) + ys[k1] * a
-                # Local tube radius
-                r_local = r_head + ct * (r_tail - r_head)
-                # Cell body slightly larger than the tube radius (1.15x)
-                rr = max(1, self._s(r_local * 1.15))
-                val = float(gfp * op * cg)
-                cv2.circle(img, (self._s(cx), self._s(cy)), rr,
-                           val, -1, lineType=cv2.LINE_AA)
+                r_loc = r_head + ct * (r_tail - r_head)
+                rx = max(1, self._s(r_loc * 1.4))
+                ry = max(1, self._s(r_loc * 0.88))
+                cv2.ellipse(img, (_rx(cx), _ry(cy)), (rx, ry), 2.0, 0, 360,
+                            float(gfp * op * cg), -1, lineType=cv2.LINE_AA)
 
-        # Low-mag: wider extent to mimic max-projection survey view.
-        is_low_mag = self.current_objectiv <= 10
-        # ── DA (tapered, wobbly) ──
-        da_op, _ = self._defocus_weight(
-            self._da_z, extent=20.0 if is_low_mag else 7.0)
+        # 1. Cranial vascular plexus & subintestinal yolk basket
+        off = np.array([ex0, ey0], dtype=np.int32)
+        for pts, rad, gfp_s, vz in self._cranial_vessels:
+            v_op, _ = self._defocus_weight(vz, extent=40.0 if is_low_mag else 10.0)
+            if v_op < 0.05:
+                continue
+            pts_i = np.rint(pts * s).astype(np.int32) - off
+            cv2.polylines(img, [pts_i], False, float(170.0 * gfp_s * v_op),
+                          max(1, self._s(rad * 1.35)), lineType=cv2.LINE_AA)
+
+        # 2. Dorsal Aorta (DA)
+        da_op, _ = self._defocus_weight(self._da_z, extent=24.0 if is_low_mag else 7.0)
         if da_op > 0.05:
             _draw_tapered_vessel(self._da_wobble_xs, self._da_wobble_ys,
                                  self._da_r_head, self._da_r_tail,
@@ -999,234 +1762,303 @@ class ZebrafishSim(SimBase):
                              self._da_gfp, da_op,
                              self._da_cell_t, self._da_cell_gain)
 
-        # ── PCV (tapered, wobbly, slightly wider than DA) ──
-        pcv_op, _ = self._defocus_weight(
-            self._pcv_z, extent=20.0 if is_low_mag else 6.0)
+        # 3. Posterior Cardinal Vein (PCV) + Honeycombed Caudal Vein Plexus (CVP)
+        pcv_op, _ = self._defocus_weight(self._pcv_z, extent=24.0 if is_low_mag else 6.0)
         if pcv_op > 0.05:
-            _draw_tapered_vessel(self._pcv_wobble_xs, self._pcv_wobble_ys,
-                                 self._pcv_r_head, self._pcv_r_tail,
+            pcv_mask = self._pcv_wobble_xs <= (self._cvp_x0 + 28.0)
+            _draw_tapered_vessel(self._pcv_wobble_xs[pcv_mask], self._pcv_wobble_ys[pcv_mask],
+                                 self._pcv_r_head, self._pcv_r_tail * 1.15,
                                  self._pcv_gfp, pcv_op)
-            _draw_endo_cells(self._pcv_wobble_xs, self._pcv_wobble_ys,
-                             self._pcv_r_head, self._pcv_r_tail,
-                             self._pcv_gfp, pcv_op,
-                             self._pcv_cell_t, self._pcv_cell_gain)
+            sub_m = self._pcv_cell_t <= 0.45
+            if np.any(sub_m):
+                _draw_endo_cells(self._pcv_wobble_xs[pcv_mask], self._pcv_wobble_ys[pcv_mask],
+                                 self._pcv_r_head, self._pcv_r_tail * 1.15,
+                                 self._pcv_gfp, pcv_op,
+                                 self._pcv_cell_t[sub_m] / 0.45,
+                                 self._pcv_cell_gain[sub_m])
 
-        # ── ISVs (Z varies along length, respects growth fraction).
-        # Per-segment intensity gain models endothelial cell-body brightness
-        # variation; ISV tilts slightly toward dorsal x-offset.
-        # At low mag (10x) the user sees an effective max-projection — widen
-        # extent so the full ISV ladder reads, as in published fli1:GFP
-        # confocal Z-stacks and 10x widefield surveys.
-        n_segs = 6
-        isv_extent = 30.0 if self.current_objectiv <= 10 else 6.0
-        for j, ix_w in enumerate(self._isv_xs):
+            for pts, rad, gfp_s in self._cvp_segments:
+                pts_i = np.rint(pts * s).astype(np.int32) - off
+                cv2.polylines(img, [pts_i], False,
+                              float(self._pcv_gfp * gfp_s * pcv_op),
+                              max(1, self._s(rad * 1.3)), lineType=cv2.LINE_AA)
+
+        # 4. Chevron S-Curved Intersegmental Vessels (ISVs) with beaded endothelial bodies
+        n_segs = self._isv_n_seg
+        isv_extent = 42.0 if is_low_mag else 7.0
+        for j in range(self._n_isv):
             growth = self._isv_growth[j]
             if growth < 0.01:
-                continue  # absent ISV
+                continue
             for seg in range(n_segs):
                 f0 = seg / n_segs
-                f1 = (seg + 1) / n_segs
-                # Skip segments beyond the growth fraction
                 if f0 >= growth:
                     break
-                f1 = min(f1, growth)
-                fm = (f0 + f1) / 2.0
-
-                y0 = self._isv_y_bot - f0 * (self._isv_y_bot - self._isv_y_top)
-                y1 = self._isv_y_bot - f1 * (self._isv_y_bot - self._isv_y_top)
-                # Slight tilt: x-offset grows toward DLAV
-                x0_w = ix_w + f0 * self._isv_top_dx[j]
-                x1_w = ix_w + f1 * self._isv_top_dx[j]
-                z_seg = (self._isv_z_bot
-                         + fm * (self._isv_z_top - self._isv_z_bot))
-
+                f1 = min((seg + 1) / n_segs, growth)
+                fm = 0.5 * (f0 + f1)
+                z_seg = self._isv_z_bot + fm * (self._isv_z_top - self._isv_z_bot)
                 iop, _ = self._defocus_weight(z_seg, extent=isv_extent)
                 if iop < 0.05:
                     continue
 
-                ix0 = self._s(x0_w)
-                ix1 = self._s(x1_w)
-                iy0 = self._s(y0)
-                iy1 = self._s(y1)
-                ir = max(1, self._s(self._isv_r))
+                x0_w, y0_w = self._isv_curve_xy(j, f0)
+                x1_w, y1_w = self._isv_curve_xy(j, f1)
+                taper = 1.0 + 0.18 * (1.0 - fm)
+                thick = max(1, self._s(self._isv_r * 1.45 * taper))
                 gain = float(self._isv_seg_gain[j, seg])
-                cv2.line(img, (ix0, iy0), (ix1, iy1),
+                cv2.line(img,
+                         (_rx(float(x0_w)), _ry(float(y0_w))),
+                         (_rx(float(x1_w)), _ry(float(y1_w))),
                          float(self._isv_gfp[j] * iop * gain),
-                         ir * 2, lineType=cv2.LINE_AA)
-            # Bright endothelial cell body where ISV meets DA (sprout origin)
-            iop_base, _ = self._defocus_weight(self._isv_z_bot, extent=3.0)
-            if iop_base > 0.05 and growth > 0.05:
-                cv2.circle(img,
-                           (self._s(ix_w), self._s(self._isv_y_bot)),
-                           max(1, self._s(self._isv_r * 1.4)),
-                           float(self._isv_gfp[j] * iop_base * 1.15), -1,
-                           lineType=cv2.LINE_AA)
+                         thick, lineType=cv2.LINE_AA)
 
-        # ── DLAV (gaps where ISVs are absent/truncated) ──
-        dlav_extent = 35.0 if self.current_objectiv <= 10 else 4.0
+            # Endothelial cell body peaks at sprout base & mid-shaft
+            iop_b, _ = self._defocus_weight(self._isv_z_bot, extent=isv_extent)
+            if iop_b > 0.05 and growth > 0.05:
+                xb, yb = self._isv_curve_xy(j, 0.0)
+                cv2.circle(img, (_rx(float(xb)), _ry(float(yb))),
+                           max(1, self._s(self._isv_r * 1.25)),
+                           float(self._isv_gfp[j] * iop_b * 1.18), -1, lineType=cv2.LINE_AA)
+            if growth > 0.55:
+                iop_m, _ = self._defocus_weight(0.5 * (self._isv_z_bot + self._isv_z_top), extent=isv_extent)
+                if iop_m > 0.05:
+                    xm, ym = self._isv_curve_xy(j, 0.45)
+                    cv2.circle(img, (_rx(float(xm)), _ry(float(ym))),
+                               max(1, self._s(self._isv_r * 1.05)),
+                               float(self._isv_gfp[j] * iop_m * 1.22), -1, lineType=cv2.LINE_AA)
+
+        # 5. Curved DLAV with smooth rounded T-arch bifurcations from ISVs
+        dlav_extent = 48.0 if is_low_mag else 5.0
         dlav_op, _ = self._defocus_weight(self._dlav_z, extent=dlav_extent)
         if dlav_op > 0.05:
-            dly = self._s(self._dlav_y)
-            dlr = max(1, self._s(self._dlav_r))
+            dlr = max(1, self._s(self._dlav_r * 1.45))
             dlav_val = float(self._dlav_gfp * dlav_op)
-            # Draw DLAV segments between ISVs that reach the top
             for j in range(self._n_isv - 1):
-                # Only draw segment if both flanking ISVs reach full growth
-                if (self._isv_growth[j] >= 0.95
-                        and self._isv_growth[j + 1] >= 0.95):
-                    sx0 = self._s(self._isv_xs[j])
-                    sx1 = self._s(self._isv_xs[j + 1])
-                    cv2.line(img, (sx0, dly), (sx1, dly),
-                             dlav_val, dlr * 2, lineType=cv2.LINE_AA)
+                if self._isv_growth[j] >= 0.95 and self._isv_growth[j + 1] >= 0.95:
+                    # Arch smoothly from f=0.88 on ISV j up across DLAV into f=0.88 on ISV j+1
+                    x0_a, y0_a = self._isv_curve_xy(j, 0.90)
+                    x0_t, y0_t = self._isv_curve_xy(j, 1.0)
+                    x1_t, y1_t = self._isv_curve_xy(j + 1, 1.0)
+                    x1_a, y1_a = self._isv_curve_xy(j + 1, 0.90)
+                    xm = 0.5 * (float(x0_t) + float(x1_t))
+                    ym = float(self._dlav_y_at(xm)) - 1.6
+                    arc = _catmull_rom(
+                        np.array([[float(x0_a), float(y0_a)],
+                                  [float(x0_t) + 2.5, float(y0_t) - 0.8],
+                                  [xm, ym],
+                                  [float(x1_t) - 2.5, float(y1_t) - 0.8],
+                                  [float(x1_a), float(y1_a)]], dtype=np.float32),
+                        samples_per_seg=4, closed=False
+                    )
+                    cv2.polylines(img, [np.rint(arc * s).astype(np.int32) - off], False,
+                                  dlav_val, dlr, lineType=cv2.LINE_AA)
 
-        # ── Heart endocardium (matches BF chamber polygons) ──
-        h_op, _ = self._defocus_weight(self._heart_z, extent=28.0)
+        # Widefield epifluorescence PSF + multi-scale out-of-focus haze (inside ROI)
+        core = cv2.GaussianBlur(img, (0, 0), sigmaX=max(0.7, self._sf(0.75)))
+        glow_mid = _fast_blur(core, self._sf(5.5))
+        glow_wide = _fast_blur(core, self._sf(18.0))
+        img = core * 0.94 + glow_mid * 0.34 + glow_wide * 0.14
+
+        # Place ROI into full canvas + add granular yolk & tissue autofluorescence
+        full = np.full((ih, iw), 1.2, dtype=np.float32)
+        full[ey0:ey1, ex0:ex1] += img
+
+        yolk_op, _ = self._defocus_weight(self._yolk_z, extent=90.0)
+        af_w = self._gfp_autofluor
+        ym_w = self._gfp_yolk_mask
+        bm_w = self._gfp_body_mask
+        # Subtle granular yolk autofluorescence + faint body tissue glow
+        auto_w = (bm_w * (5.2 + af_w * 2.0)
+                  + ym_w * (13.5 + self._yolk_tex * 3.8 + af_w * 2.5) * max(0.38, yolk_op))
+        if s > 1:
+            full += cv2.resize(auto_w, (iw, ih), interpolation=cv2.INTER_LINEAR)
+        else:
+            full += auto_w
+
+        return np.clip(full, 0, 255).astype(np.uint8)
+
+    def _render_vascular_gfp(self):
+        """Tg(flk1:GFP) — cached static vasculature + soft dynamic endocardium
+        + dynamic RBC dark shadows in vessel lumens (>=20x)."""
+        focal_z = round(float(self.focal_plane - self.tissue_z), 1)
+        mag = self.current_objectiv
+        key = (focal_z, mag, self._isv_version)
+        if key not in self._gfp_static_cache:
+            if len(self._gfp_static_cache) >= 8:
+                self._gfp_static_cache.clear()
+            self._gfp_static_cache[key] = self._build_gfp_static(focal_z, mag)
+
+        img_u8 = self._gfp_static_cache[key].copy()
+        ih, iw = self._ih, self._iw
+
+        # Soft out-of-focus heart endocardium on small ROI (blends organically with heart)
+        h_op, h_bl = self._defocus_weight(self._heart_z, extent=28.0)
         if h_op > 0.08:
+            hx0, hy0, hx1, hy1 = self._heart_roi_box
+            rh, rw = hy1 - hy0, hx1 - hx0
             v_r, _ = self._ventricle_state()
             a_r, _ = self._atrium_state()
             v_scale = v_r / max(self._vent_r0, 1e-6)
             a_scale = a_r / max(self._atri_r0, 1e-6)
             vent_poly = self._chamber_polygon(
-                self._vent_x, self._vent_y,
-                self._vent_rx0, self._vent_ry0,
-                self._vent_angle_deg, self._vent_wobble, scale=v_scale)
+                self._vent_x, self._vent_y, self._vent_rx0 * 0.72, self._vent_ry0 * 0.72,
+                self._vent_angle_deg, self._vent_wobble, scale=v_scale, ox=hx0, oy=hy0)
             atri_poly = self._chamber_polygon(
-                self._atri_x, self._atri_y,
-                self._atri_rx0, self._atri_ry0,
-                self._atri_angle_deg, self._atri_wobble, scale=a_scale)
-            endo_val = 115.0 * h_op
-            cv2.polylines(img, [vent_poly], True, float(endo_val),
-                          max(1, self._s(1.3)), lineType=cv2.LINE_AA)
-            cv2.polylines(img, [atri_poly], True, float(endo_val),
-                          max(1, self._s(1.3)), lineType=cv2.LINE_AA)
+                self._atri_x, self._atri_y, self._atri_rx0 * 0.72, self._atri_ry0 * 0.72,
+                self._atri_angle_deg, self._atri_wobble, scale=a_scale, ox=hx0, oy=hy0)
 
-        # ── RBC dark shadows in GFP lumen (≥20x) ──
-        # In Tg(flk1:GFP) images, RBCs displace GFP+ endothelium and appear
-        # as dark moving voids inside the bright vessel lumen.  This is one of
-        # the most characteristic features of in vivo zebrafish vascular imaging.
-        if self.current_objectiv >= 20:
+            endo = np.zeros((rh, rw), dtype=np.float32)
+            endo_val = float(52.0 * h_op)
+            cv2.fillPoly(endo, [vent_poly], endo_val * 0.45, lineType=cv2.LINE_AA)
+            cv2.fillPoly(endo, [atri_poly], endo_val * 0.35, lineType=cv2.LINE_AA)
+            cv2.polylines(endo, [vent_poly], True, endo_val,
+                          max(1, self._s(1.4)), lineType=cv2.LINE_AA)
+            cv2.polylines(endo, [atri_poly], True, endo_val * 0.8,
+                          max(1, self._s(1.2)), lineType=cv2.LINE_AA)
+            endo *= (0.65 + 0.55 * self._trab_roi)
+            endo = _fast_blur(endo, max(1.5, self._sf(2.0 + h_bl * 0.35)))
+            roi = img_u8[hy0:hy1, hx0:hx1].astype(np.float32) + endo
+            img_u8[hy0:hy1, hx0:hx1] = np.clip(roi, 0, 255).astype(np.uint8)
+
+        # Dynamic RBC dark voids inside bright GFP lumen (>=20x)
+        if mag >= 20:
             rbc_xs, rbc_ys, rbc_zs = self._rbc_positions()
             for i in range(self._n_rbc):
-                rop, _ = self._defocus_weight(rbc_zs[i], extent=2.0)
+                rop, _ = self._defocus_weight(rbc_zs[i], extent=2.5)
                 if rop < 0.15:
                     continue
                 rx = self._s(rbc_xs[i])
                 ry = self._s(rbc_ys[i])
-                # Slightly smaller radius than BF (only displaces inner lumen GFP)
+                if rx < 0 or rx >= iw or ry < 0 or ry >= ih:
+                    continue
                 rr = max(1, self._s(self._rbc_size[i] * 0.85))
-                # Dark shadow: near-zero GFP where RBC occludes the lumen
-                dark_val = float(1.5 * max(0.0, 1.0 - rop))
-                cv2.circle(img, (rx, ry), rr, dark_val, -1, lineType=cv2.LINE_AA)
+                dark_val = int(max(2.0, 22.0 * (1.0 - rop)))
+                cv2.circle(img_u8, (rx, ry), rr, dark_val, -1, lineType=cv2.LINE_AA)
 
-        # Tissue autofluorescence: low-frequency spatial variation rather
-        # than a flat pedestal. Real fli1:GFP at 10x shows faint
-        # body-shaped autofluorescence (yolk autofluorescence in green
-        # channel is well-documented); the previous flat +1.5 read as
-        # uniform black background outside the vessels. We bias the
-        # noise to follow the body texture so the dorsal/ventral edges
-        # look like actual tissue, not paper.
-        if not hasattr(self, "_gfp_autofluor"):
-            rng_g = np.random.default_rng(self._seed + 3333)
-            af_low = rng_g.normal(0, 1, (self.height, self.width)).astype(
-                np.float32)
-            af_low = cv2.GaussianBlur(af_low, (0, 0), sigmaX=18.0)
-            af_low = af_low / (af_low.std() + 1e-6)
-            self._gfp_autofluor = af_low
-        if s > 1:
-            af_int = cv2.resize(self._gfp_autofluor,
-                                (self._iw, self._ih),
-                                interpolation=cv2.INTER_LINEAR)
-        else:
-            af_int = self._gfp_autofluor
-        # Pedestal 2.0 + ±2.0 fluctuation = range 0..4 (~1.5% dyn range)
-        img += 2.0 + af_int * 2.0
-        # Yolk autofluorescence is brighter — scale by yolk-region weight.
-        # Yolk centred at world (290, 330), radius (95, 55).
-        if not hasattr(self, "_gfp_yolk_mask"):
-            ym = np.zeros((self.height, self.width), dtype=np.float32)
-            cv2.ellipse(ym,
-                        (int(self._yolk_cx), int(self._yolk_cy)),
-                        (int(self._yolk_rx * 0.85), int(self._yolk_ry * 0.85)),
-                        0, 0, 360, 1.0, -1)
-            ym = cv2.GaussianBlur(ym, (0, 0), sigmaX=10.0)
-            self._gfp_yolk_mask = ym
-        if s > 1:
-            ym_int = cv2.resize(self._gfp_yolk_mask, (self._iw, self._ih),
-                                interpolation=cv2.INTER_LINEAR)
-        else:
-            ym_int = self._gfp_yolk_mask
-        # Yolk autofluorescence: dim broad signal, attenuated by defocus
-        # because yolk is at z=-60 (far from typical focal planes).
+        return img_u8
+
+    # ── Tg(myl7:mCherry) Cardiac Myocytes (Mode 2) ──
+
+    def _build_mch_bg(self, focal_key):
+        """Build cached dark background + ultra-faint granular yolk autofluorescence."""
+        s = self.internal_scale
+        ih, iw = self._ih, self._iw
         yolk_op, _ = self._defocus_weight(self._yolk_z, extent=90.0)
-        img += ym_int * 6.0 * yolk_op
-        return np.clip(img, 0, 255).astype(np.uint8)
+        bg_w = 0.8 + self._gfp_yolk_mask * (2.6 + self._yolk_tex * 0.6) * max(0.3, yolk_op)
+        if s > 1:
+            bg = cv2.resize(bg_w, (iw, ih), interpolation=cv2.INTER_LINEAR)
+        else:
+            bg = bg_w
+        return np.clip(bg, 0, 255).astype(np.uint8)
 
     def _render_cardiac_gfp(self):
-        """Tg(myl7:mCherry) — cardiac myocytes, oscillating brightness."""
-        ih, iw = self._ih, self._iw
-        img = np.zeros((ih, iw), dtype=np.float32)
+        """Tg(myl7:mCherry) — muscular beating 2-chamber heart with rich
+        myocardial trabeculation and widefield red fluorescence glow."""
+        focal_z = round(float(self.focal_plane - self.tissue_z), 1)
+        if focal_z not in self._mch_bg_cache:
+            if len(self._mch_bg_cache) >= 8:
+                self._mch_bg_cache.clear()
+            self._mch_bg_cache[focal_z] = self._build_mch_bg(focal_z)
 
-        h_op, h_blur = self._defocus_weight(self._heart_z, extent=28.0)
+        img_u8 = self._mch_bg_cache[focal_z].copy()
+
+        h_op, h_blur = self._defocus_weight(self._heart_z, extent=32.0)
         if h_op > 0.05:
+            hx0, hy0, hx1, hy1 = self._heart_roi_box
+            rh, rw = hy1 - hy0, hx1 - hx0
             v_r, v_wf = self._ventricle_state()
             a_r, a_wf = self._atrium_state()
             v_scale = v_r / max(self._vent_r0, 1e-6)
             a_scale = a_r / max(self._atri_r0, 1e-6)
 
-            # Ventricle myocardium (filled ring with irregular outline)
+            trab = self._trab_roi
+
+            # Ventricle: thick bright outer compact wall + spongy trabecular ridges + dark lumen
             vent_outer = self._chamber_polygon(
-                self._vent_x, self._vent_y,
-                self._vent_rx0, self._vent_ry0,
-                self._vent_angle_deg, self._vent_wobble, scale=v_scale)
+                self._vent_x, self._vent_y, self._vent_rx0, self._vent_ry0,
+                self._vent_angle_deg, self._vent_wobble, scale=v_scale, ox=hx0, oy=hy0)
             vent_inner = self._chamber_polygon(
-                self._vent_x, self._vent_y,
-                self._vent_rx0 * 0.62, self._vent_ry0 * 0.62,
-                self._vent_angle_deg, self._vent_wobble, scale=v_scale)
+                self._vent_x, self._vent_y, self._vent_rx0 * 0.58, self._vent_ry0 * 0.58,
+                self._vent_angle_deg, self._vent_wobble, scale=v_scale, ox=hx0, oy=hy0)
+
+            v_mask = np.zeros((rh, rw), dtype=np.float32)
+            v_lumen = np.zeros((rh, rw), dtype=np.float32)
+            cv2.fillPoly(v_mask, [vent_outer], 1.0, lineType=cv2.LINE_AA)
+            cv2.fillPoly(v_lumen, [vent_inner], 1.0, lineType=cv2.LINE_AA)
+            v_lumen = cv2.GaussianBlur(v_lumen, (0, 0), sigmaX=max(1.0, self._sf(2.0)))
+            v_wall = np.clip(v_mask - v_lumen * 0.82, 0.0, 1.0)
             v_val = self._cardiac_gfp * h_op * v_wf
-            cv2.fillPoly(img, [vent_outer], float(v_val), lineType=cv2.LINE_AA)
-            cv2.fillPoly(img, [vent_inner], 0.0, lineType=cv2.LINE_AA)
 
-            # Atrium (slightly dimmer, thinner wall)
+            # Distinct spongy trabecular ridges in wall + fine interlacing inner trabeculae
+            vent_sig = v_mask * v_val * (0.20 + 0.80 * v_wall) * (0.45 + 0.88 * trab)
+            # Subtle radial trabecular bands protruding from compact wall into lumen
+            trab_bands = np.zeros((rh, rw), dtype=np.float32)
+            vcx, vcy = self._s(self._vent_x) - hx0, self._s(self._vent_y) - hy0
+            for k in range(0, len(vent_outer), 6):
+                px, py = int(vent_outer[k, 0]), int(vent_outer[k, 1])
+                mx = int(round(px * 0.58 + vcx * 0.42))
+                my = int(round(py * 0.58 + vcy * 0.42))
+                cv2.line(trab_bands, (px, py), (mx, my), 1.0,
+                         max(1, self._s(1.1)), lineType=cv2.LINE_AA)
+            trab_bands = cv2.GaussianBlur(trab_bands, (0, 0), sigmaX=max(0.8, self._sf(0.9)))
+            vent_sig += (trab_bands * v_mask) * (v_val * 0.28)
+            v_rim = np.zeros((rh, rw), dtype=np.float32)
+            cv2.polylines(v_rim, [vent_outer], True, 1.0,
+                          max(1, self._s(2.4)), lineType=cv2.LINE_AA)
+            v_rim = cv2.GaussianBlur(v_rim, (0, 0), sigmaX=max(0.9, self._sf(1.0)))
+            vent_sig += v_rim * (v_val * 0.45)
+
+            # Atrium: thinner-walled, softer translucent sac (phase-led)
             atri_outer = self._chamber_polygon(
-                self._atri_x, self._atri_y,
-                self._atri_rx0, self._atri_ry0,
-                self._atri_angle_deg, self._atri_wobble, scale=a_scale)
+                self._atri_x, self._atri_y, self._atri_rx0, self._atri_ry0,
+                self._atri_angle_deg, self._atri_wobble, scale=a_scale, ox=hx0, oy=hy0)
             atri_inner = self._chamber_polygon(
-                self._atri_x, self._atri_y,
-                self._atri_rx0 * 0.66, self._atri_ry0 * 0.66,
-                self._atri_angle_deg, self._atri_wobble, scale=a_scale)
-            a_val = self._cardiac_gfp * h_op * a_wf * 0.85
-            cv2.fillPoly(img, [atri_outer], float(a_val), lineType=cv2.LINE_AA)
-            cv2.fillPoly(img, [atri_inner], 0.0, lineType=cv2.LINE_AA)
+                self._atri_x, self._atri_y, self._atri_rx0 * 0.68, self._atri_ry0 * 0.68,
+                self._atri_angle_deg, self._atri_wobble, scale=a_scale, ox=hx0, oy=hy0)
 
-            # AV canal — narrow band of myocardium between chambers
-            avcx = self._s(self._avc_x)
-            avcy = self._s(self._avc_y)
-            avc_w = max(1, self._s(self._avc_w * 0.7))
-            avc_h = max(1, self._s(self._avc_h * 0.7))
-            cv2.ellipse(img, (avcx, avcy), (avc_h, avc_w),
-                        float(np.degrees(np.arctan2(
-                            self._vent_y - self._atri_y,
-                            self._vent_x - self._atri_x))),
-                        0, 360,
-                        float((v_val + a_val) * 0.35), -1, lineType=cv2.LINE_AA)
+            a_mask = np.zeros((rh, rw), dtype=np.float32)
+            a_lumen = np.zeros((rh, rw), dtype=np.float32)
+            cv2.fillPoly(a_mask, [atri_outer], 1.0, lineType=cv2.LINE_AA)
+            cv2.fillPoly(a_lumen, [atri_inner], 1.0, lineType=cv2.LINE_AA)
+            a_lumen = cv2.GaussianBlur(a_lumen, (0, 0), sigmaX=max(1.0, self._sf(2.0)))
+            a_wall = np.clip(a_mask - a_lumen * 0.78, 0.0, 1.0)
+            a_val = self._cardiac_gfp * h_op * a_wf * 0.72
+            atri_sig = a_mask * a_val * (0.20 + 0.80 * a_wall) * (0.58 + 0.65 * trab)
+            a_rim = np.zeros((rh, rw), dtype=np.float32)
+            cv2.polylines(a_rim, [atri_outer], True, 1.0,
+                          max(1, self._s(1.6)), lineType=cv2.LINE_AA)
+            a_rim = cv2.GaussianBlur(a_rim, (0, 0), sigmaX=max(0.9, self._sf(1.0)))
+            atri_sig += a_rim * (a_val * 0.34)
 
-            # Bulbus arteriosus — much dimmer in myl7 (bulbus is non-myocardial)
-            bx = self._s(self._bulb_x)
-            by = self._s(self._bulb_y)
-            brx = max(1, self._s(self._bulb_rx * 0.85))
-            bry = max(1, self._s(self._bulb_ry * 0.85))
-            cv2.ellipse(img, (bx, by), (brx, bry),
-                        self._vent_angle_deg, 0, 360,
-                        float(v_val * 0.20),  # faint outline only
-                        max(1, self._s(0.6)), lineType=cv2.LINE_AA)
+            h_sig = np.maximum(vent_sig, atri_sig)
 
-            if h_blur > 0.5:
-                sigma = max(1, self._sf(h_blur))
-                img = cv2.GaussianBlur(img, (0, 0), sigmaX=sigma)
+            # AV canal muscular constriction ring
+            avcx = self._s(self._avc_x) - hx0
+            avcy = self._s(self._avc_y) - hy0
+            avc_ang = float(np.degrees(np.arctan2(
+                self._vent_y - self._atri_y, self._vent_x - self._atri_x)))
+            cv2.ellipse(h_sig, (avcx, avcy),
+                        (max(1, self._s(self._avc_h * 1.1)), max(1, self._s(self._avc_w * 0.85))),
+                        avc_ang, 0, 360, float((v_val + a_val) * 0.50), -1, lineType=cv2.LINE_AA)
 
-        img += 1.0
-        return np.clip(img, 0, 255).astype(np.uint8)
+            # Outflow collar (bulbus arteriosus — softer ascending cone)
+            bx = self._s(self._bulb_x) - hx0
+            by = self._s(self._bulb_y) - hy0
+            cv2.ellipse(h_sig, (bx, by),
+                        (max(1, self._s(self._bulb_rx * 0.95)), max(1, self._s(self._bulb_ry * 0.85))),
+                        -70.0, 0, 360, float(v_val * 0.34), -1, lineType=cv2.LINE_AA)
+
+            # Fast PSF + widefield out-of-focus red fluorescence bloom
+            psf_s = max(0.9, self._sf(0.95 + h_blur * 0.45))
+            core = _fast_blur(h_sig, psf_s)
+            glow_mid = _fast_blur(core, self._sf(5.5))
+            glow_wide = _fast_blur(core, self._sf(16.0))
+            total = core * 0.92 + glow_mid * 0.38 + glow_wide * 0.20
+
+            roi = img_u8[hy0:hy1, hx0:hx1].astype(np.float32) + total
+            img_u8[hy0:hy1, hx0:hx1] = np.clip(roi, 0, 255).astype(np.uint8)
+
+        return img_u8
 
     def _crop_fov(self, full_img):
         s = self.internal_scale
@@ -1235,7 +2067,6 @@ class ZebrafishSim(SimBase):
 
         ih, iw = full_img.shape[:2]
 
-        # Center FOV on stage position (camera_offset + viewport//2 = stage_pos)
         cx = (int(self.camera_offset[0]) + self.viewport_width // 2) * s
         cy = (int(self.camera_offset[1]) + self.viewport_height // 2) * s
         half = fov_int // 2
@@ -1245,7 +2076,7 @@ class ZebrafishSim(SimBase):
         crop = full_img[oy:oy + fov_int, ox:ox + fov_int]
 
         if crop.shape[0] < fov_int or crop.shape[1] < fov_int:
-            bg = 192 if self.mode == 0 else 0
+            bg = 212 if self.mode == 0 else 0
             padded = np.full((fov_int, fov_int), bg, dtype=crop.dtype)
             padded[:crop.shape[0], :crop.shape[1]] = crop
             crop = padded
@@ -1270,7 +2101,7 @@ class ZebrafishSim(SimBase):
         self._update_cardiac_freq()
 
     def _read_anesthesia(self):
-        """Read Tricaine anesthesia state → cardiac suppression factor."""
+        """Read Tricaine anesthesia state -> cardiac suppression factor."""
         if "Anesthesia" not in self.state_devices:
             return
         ts = self.state_devices["Anesthesia"]
@@ -1280,7 +2111,6 @@ class ZebrafishSim(SimBase):
                 state = int(state)
             except (ValueError, TypeError):
                 state = 0
-        # State 0=None(1.0), 1=0.01%(0.5), 2=0.02%(0.2), 3=0.04%(0.05)
         factors = [1.0, 0.50, 0.20, 0.05]
         new_factor = factors[min(state, len(factors) - 1)]
         if new_factor != self._anesthesia_factor:
@@ -1298,10 +2128,9 @@ class ZebrafishSim(SimBase):
     def step(self, dt: float = 1.0):
         """Advance: cardiac phase, blood cell positions, Z-drift."""
         q10 = self._q10 ** ((self._temperature - 28.0) / 10.0)
-        af = self._anesthesia_factor  # cardiac & flow suppression
+        af = self._anesthesia_factor
         self._time += dt
 
-        # Move blood cells (pulsatile flow, suppressed by anesthesia)
         phi = self._cardiac_phase()
         da_spd = self._da_speed * (1.0 + 0.4 * np.sin(phi)) * q10 * af
         pcv_spd = self._pcv_speed * (1.0 + 0.15 * np.sin(phi)) * q10 * af
@@ -1309,7 +2138,7 @@ class ZebrafishSim(SimBase):
 
         da_len = self._da_x1 - self._da_x0
         pcv_len = self._pcv_x1 - self._pcv_x0
-        isv_len = self._isv_y_bot - self._isv_y_top
+        isv_len = max(1.0, self._isv_y_bot - self._isv_y_top)
 
         da_mask = self._rbc_ptype == 0
         pcv_mask = self._rbc_ptype == 1
@@ -1320,7 +2149,6 @@ class ZebrafishSim(SimBase):
         self._rbc_param[isv_mask] += isv_spd * dt / isv_len
         self._rbc_param %= 1.0
 
-        # Z-drift
         self._accumulate_z_drift(dt)
 
     def step_autonomous(self, dt: float = 1.0):
@@ -1330,14 +2158,7 @@ class ZebrafishSim(SimBase):
 
     def set_isv_defects(self, n_absent=0, n_truncated=0,
                         truncation_range=(0.2, 0.6), seed=None):
-        """Introduce ISV growth defects (angiogenesis inhibitor phenotype).
-
-        Args:
-            n_absent: Number of ISVs to remove completely (growth=0)
-            n_truncated: Number of ISVs with partial growth
-            truncation_range: (min, max) fraction for truncated ISVs
-            seed: Optional RNG seed for reproducibility
-        """
+        """Introduce ISV growth defects (angiogenesis inhibitor phenotype)."""
         rng = np.random.default_rng(seed or self._seed + 9999)
         self._isv_growth[:] = 1.0
 
@@ -1349,6 +2170,7 @@ class ZebrafishSim(SimBase):
             self._isv_growth[i] = 0.0
         for i in indices[n_a:n_a + n_t]:
             self._isv_growth[i] = rng.uniform(*truncation_range)
+        self._isv_version += 1
 
     def get_isv_state(self):
         """Return per-ISV growth fractions and defect counts."""
@@ -1366,14 +2188,9 @@ class ZebrafishSim(SimBase):
     # ── Pericardial edema ──
 
     def set_pericardial_edema(self, severity=1.0):
-        """Set pericardial edema severity (toxicity phenotype).
-
-        Args:
-            severity: 0=normal, 1=mild, 2=moderate, 3=severe
-                Edema inflates the pericardial sac, creating a visible
-                fluid-filled space around the heart in BF.
-        """
+        """Set pericardial edema severity (toxicity phenotype)."""
         self._pericardial_edema = float(severity)
+        self._edema_version += 1
 
     def get_pericardial_edema(self):
         return self._pericardial_edema

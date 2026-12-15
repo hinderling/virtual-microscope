@@ -36,10 +36,34 @@ Usage:
     bridge = SimulationBridge(sim)
 """
 
+import math
 import numpy as np
 import cv2
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+
+
+def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
+    """Fast Gaussian blur for float32 arrays (downsamples for large sigma)."""
+    if sigma <= 0.3:
+        return img
+    if sigma < 4.0:
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+    h, w = img.shape[:2]
+    k = 1 << int(np.log2(sigma / 2.0))
+    while k > 1 and (w % k or h % k):
+        k >>= 1
+    if k <= 1:
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
+    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+_N_POLY = 48
+_POLY_ANG = np.linspace(0.0, 2.0 * np.pi, _N_POLY, endpoint=False, dtype=np.float32)
+_POLY_COS = np.cos(_POLY_ANG)
+_POLY_SIN = np.sin(_POLY_ANG)
 
 
 class MicrofluidicsSim(SimBase):
@@ -87,12 +111,28 @@ class MicrofluidicsSim(SimBase):
         self.n_traps = n_traps
         self.has_gradient = gradient
 
-        # Optical pipeline per channel
+        # Optical pipeline per channel (fast sensor shot+read noise is applied
+        # in _apply_exposure; OpticalPipeline handles PSF, photobleaching,
+        # chromatic aberration, and AO/STED hooks).
         self._pipeline = {
-            0: OpticalPipeline.fluorescence(),
-            1: OpticalPipeline.fluorescence(),
-            2: OpticalPipeline.fluorescence(),
+            0: OpticalPipeline(psf_sigma=0.55, noise={}, vignette=0.0, rng_seed=seed + 100),
+            1: OpticalPipeline(psf_sigma=0.75, noise={}, vignette=0.0, rng_seed=seed + 101),
+            2: OpticalPipeline(psf_sigma=0.70, noise={}, vignette=0.0, rng_seed=seed + 102),
         }
+
+        # Render caches (static PDMS substrate, walls, traps, textures, vignette)
+        self._bf_static_cache = None
+        self._nuc_static_cache = None
+        self._grad_static_cache = None
+        self._vignette_cache: dict = {}
+        self._cell_tile_cache: dict = {}
+        self._rendered_viewport_ready = False
+        self._defocus_applied_in_render = False
+        self._current_exposure = 50.0
+
+        # Z-focus optical defocus parameters (cells distributed in ±3 µm around channel z=0)
+        self._cell_z_span_um = 3.0
+        self._defocus_blur_table = {10: 1.1, 20: 1.5, 40: 2.2, 100: 3.5}
 
         # Perfusion (off by default)
         self._perfusion_enabled = False
@@ -116,7 +156,7 @@ class MicrofluidicsSim(SimBase):
         self._init_cell_morphology()
 
     def _init_geometry(self):
-        """Set up channel geometry."""
+        """Set up channel geometry (exact single source of truth for walls & trap pillars)."""
         w, h = self.width, self.height
         # Main channel: horizontal, centered vertically
         self._channel_y0 = h // 2 - self.channel_width // 2
@@ -128,22 +168,46 @@ class MicrofluidicsSim(SimBase):
             (0, self._channel_y1, w, self._channel_y1),  # bottom wall
         ]
 
-        # Traps: narrow constrictions in the channel
+        # Traps: narrow constrictions in the channel with exact rounded-capsule geometry
         self._traps = []
+        self._trap_render_params = []
         if self.n_traps > 0:
             rng = self._rng
+            trap_rng = np.random.default_rng(self._seed + 1234)
             trap_spacing = w // (self.n_traps + 1)
             for i in range(self.n_traps):
                 tx = (i + 1) * trap_spacing + int(rng.normal(0, 10))
-                trap_width = rng.integers(8, 16)  # narrow opening
+                trap_width = int(rng.integers(12, 18))  # narrow central opening
+                # Subtle organic vertical offset while preserving exact opening == trap_width
+                max_shift = max(1, min(4, (self.channel_width - trap_width) // 6))
+                v_shift = int(rng.integers(-max_shift, max_shift + 1))
+                protrusion_top = int(max(6, (self.channel_width - trap_width) // 2 + v_shift))
+                protrusion_bot = int(max(6, self.channel_width - trap_width - protrusion_top))
+                actual_gap = int((self._channel_y1 - protrusion_bot) - (self._channel_y0 + protrusion_top))
+
+                pw_top = max(2.2, 4.0 + float(trap_rng.normal(0.0, 0.35)))
+                pw_bot = max(2.2, 4.0 + float(trap_rng.normal(0.0, 0.35)))
+                p_top_end = float(self._channel_y0 + protrusion_top)
+                p_bot_start = float(self._channel_y1 - protrusion_bot)
+                stem_end_top = max(float(self._channel_y0), p_top_end - pw_top)
+                stem_start_bot = min(float(self._channel_y1), p_bot_start + pw_bot)
+
                 self._traps.append({
-                    "x": tx,
-                    "width": trap_width,
+                    "x": int(tx),
+                    "width": actual_gap,
                     "y_top": self._channel_y0,
                     "y_bot": self._channel_y1,
-                    "protrusion_top": self.channel_width // 2 - trap_width // 2 - rng.integers(0, 5),
-                    "protrusion_bot": self.channel_width // 2 - trap_width // 2 - rng.integers(0, 5),
+                    "protrusion_top": protrusion_top,
+                    "protrusion_bot": protrusion_bot,
+                    "pw_top": pw_top,
+                    "pw_bot": pw_bot,
+                    "p_top_end": p_top_end,
+                    "p_bot_start": p_bot_start,
+                    "stem_end_top": stem_end_top,
+                    "stem_start_bot": stem_start_bot,
+                    "gap_y_mid": 0.5 * (p_top_end + p_bot_start),
                 })
+                self._trap_render_params.append((pw_top, pw_bot))
 
         # Gradient: linear across channel width (top = low, bottom = high)
         if self.has_gradient:
@@ -151,11 +215,200 @@ class MicrofluidicsSim(SimBase):
         else:
             self._gradient_strength = 0.0
 
+    # ── Exact analytic solid-boundary SDF & incompressible streamline field ──
+
+    def solid_sdf_and_normal(self, x: float, y: float) -> tuple[float, float, float]:
+        """Exact signed distance (positive in fluid, <=0 in PDMS) and outward normal."""
+        # Main horizontal channel walls
+        d_top = y - float(self._channel_y0)
+        d_bot = float(self._channel_y1) - y
+        if d_top <= d_bot:
+            min_d, nx, ny = d_top, 0.0, 1.0
+        else:
+            min_d, nx, ny = d_bot, 0.0, -1.0
+
+        # Rounded-capsule PDMS trap pillars (exact match to _build_pdms_mask)
+        for trap in self._traps:
+            tx = float(trap["x"])
+            dx = x - tx
+            # Quick horizontal reject
+            max_pw = max(trap["pw_top"], trap["pw_bot"])
+            if abs(dx) - max_pw >= min_d:
+                continue
+
+            # Top pillar capsule: spine (tx, -inf)..(tx, stem_end_top), radius pw_top
+            qy_t = min(y, trap["stem_end_top"])
+            dy_t = y - qy_t
+            dc_t = math.hypot(dx, dy_t)
+            d_pt = dc_t - trap["pw_top"]
+            if d_pt < min_d:
+                min_d = d_pt
+                if dc_t > 1e-6:
+                    nx, ny = dx / dc_t, dy_t / dc_t
+                else:
+                    nx, ny = -1.0, 0.0
+
+            # Bottom pillar capsule: spine (tx, stem_start_bot)..(tx, +inf), radius pw_bot
+            qy_b = max(y, trap["stem_start_bot"])
+            dy_b = y - qy_b
+            dc_b = math.hypot(dx, dy_b)
+            d_pb = dc_b - trap["pw_bot"]
+            if d_pb < min_d:
+                min_d = d_pb
+                if dc_b > 1e-6:
+                    nx, ny = dx / dc_b, dy_b / dc_b
+                else:
+                    nx, ny = -1.0, 0.0
+
+        return min_d, nx, ny
+
+    def min_solid_distance(self, x: float, y: float) -> float:
+        """Return exact signed distance from (x, y) to nearest channel wall or PDMS pillar."""
+        d, _, _ = self.solid_sdf_and_normal(x, y)
+        return d
+
+    def _project_outside_solids(self, x: float, y: float, min_dist: float,
+                                n_iters: int = 4) -> tuple[float, float]:
+        """Hard Gauss-Seidel geometric projection enforcing sdf(x, y) >= min_dist."""
+        y0_lim = float(self._channel_y0) + min_dist
+        y1_lim = float(self._channel_y1) - min_dist
+        if y0_lim > y1_lim:
+            y_mid = 0.5 * (self._channel_y0 + self._channel_y1)
+            y0_lim = y1_lim = y_mid
+
+        for _ in range(n_iters):
+            changed = False
+            # Channel top & bottom walls
+            if y < y0_lim:
+                y = y0_lim
+                changed = True
+            elif y > y1_lim:
+                y = y1_lim
+                changed = True
+
+            # Every trap's top & bottom rounded pillar
+            for trap in self._traps:
+                tx = float(trap["x"])
+                dx = x - tx
+                pw_t = trap["pw_top"]
+                pw_b = trap["pw_bot"]
+                if abs(dx) > max(pw_t, pw_b) + min_dist + 1.0:
+                    continue
+
+                # Top pillar capsule
+                qy_t = min(y, trap["stem_end_top"])
+                dy_t = y - qy_t
+                dc_t = math.hypot(dx, dy_t)
+                req_t = pw_t + min_dist
+                if dc_t < req_t:
+                    if dc_t > 1e-6:
+                        nx_t, ny_t = dx / dc_t, dy_t / dc_t
+                    else:
+                        nx_t, ny_t = (-1.0 if dx <= 0.0 else 1.0), 0.0
+                    push = req_t - dc_t
+                    x += nx_t * push
+                    y += ny_t * push
+                    dx = x - tx
+                    changed = True
+
+                # Bottom pillar capsule
+                qy_b = max(y, trap["stem_start_bot"])
+                dy_b = y - qy_b
+                dc_b = math.hypot(dx, dy_b)
+                req_b = pw_b + min_dist
+                if dc_b < req_b:
+                    if dc_b > 1e-6:
+                        nx_b, ny_b = dx / dc_b, dy_b / dc_b
+                    else:
+                        nx_b, ny_b = (-1.0 if dx <= 0.0 else 1.0), 0.0
+                    push = req_b - dc_b
+                    x += nx_b * push
+                    y += ny_b * push
+                    changed = True
+
+            if not changed:
+                break
+
+        # Final clamp to channel bounds
+        if y < y0_lim:
+            y = y0_lim
+        elif y > y1_lim:
+            y = y1_lim
+        return x, y
+
+    def _flow_velocity(self, x: float, y: float) -> tuple[float, float]:
+        """Incompressible laminar Poiseuille flow with smooth streamline funneling around traps."""
+        v_max = float(self.flow_speed)
+        if v_max <= 0.0:
+            return 0.0, 0.0
+
+        y_top = float(self._channel_y0)
+        y_bot = float(self._channel_y1)
+        half_w0 = 0.5 * (y_bot - y_top)
+
+        # Accumulate smooth constriction envelope from nearby traps
+        y_lo = y_top
+        y_hi = y_bot
+        dy_lo_dx = 0.0
+        dy_hi_dx = 0.0
+        sigma_x = 20.0
+        inv_s2 = 1.0 / (sigma_x * sigma_x)
+        near_trap = None
+        near_b = 0.0
+
+        for trap in self._traps:
+            dx = x - float(trap["x"])
+            if abs(dx) > 72.0:
+                continue
+            b = math.exp(-0.5 * dx * dx * inv_s2)
+            db_dx = -b * dx * inv_s2
+            pt = float(trap["protrusion_top"])
+            pb = float(trap["protrusion_bot"])
+            y_lo += b * pt
+            y_hi -= b * pb
+            dy_lo_dx += db_dx * pt
+            dy_hi_dx -= db_dx * pb
+            if b > near_b:
+                near_b = b
+                near_trap = trap
+
+        y_mid = 0.5 * (y_lo + y_hi)
+        h_eff = max(2.5, 0.5 * (y_hi - y_lo))
+        dy_mid_dx = 0.5 * (dy_lo_dx + dy_hi_dx)
+        dh_eff_dx = 0.5 * (dy_hi_dx - dy_lo_dx)
+
+        eta = (y - y_mid) / h_eff
+        if abs(eta) < 1.0:
+            # Continuity boost through narrow throat (capped for clean numerical stability)
+            flux_boost = min(2.35, half_w0 / h_eff)
+            vx = v_max * flux_boost * (1.0 - eta * eta)
+            vy = vx * (dy_mid_dx + eta * dh_eff_dx)
+            # Gentle transverse slip along upstream pillar shoulder into the throat
+            if near_trap is not None and x < float(near_trap["x"]) and near_b > 0.15:
+                gap_mid = float(near_trap["gap_y_mid"])
+                vy += (gap_mid - y) * 0.045 * v_max * near_b
+            return vx, vy
+
+        # Upstream/downstream baffle corner outside main jet: smoothly sweep toward gap opening
+        if near_trap is not None:
+            gap_mid = float(near_trap["gap_y_mid"])
+            sgn = 1.0 if gap_mid > y else -1.0
+            if x <= float(near_trap["x"]):
+                # Upstream of pillar: sweep along face into central constriction opening
+                vx = 0.20 * v_max * (1.0 - 0.5 * near_b)
+                vy = sgn * v_max * (0.58 * near_b + 0.15)
+            else:
+                # Downstream recirculation wake: gently drift rightward and rejoin lumen
+                vx = 0.25 * v_max
+                vy = sgn * 0.15 * v_max * near_b
+            return vx, vy
+
+        # Standard channel wall no-slip fallback
+        return 0.0, 0.0
+
     def _init_cells(self):
-        """Place cells in the channel."""
+        """Place cells strictly inside the fluid lumen with zero wall or pillar overlap."""
         rng = self._rng
-        cy_mid = (self._channel_y0 + self._channel_y1) / 2
-        margin = 5
 
         # Cell properties
         self._cell_x = np.zeros(self.n_cells)
@@ -163,30 +416,64 @@ class MicrofluidicsSim(SimBase):
         self._cell_radius = np.zeros(self.n_cells)
         self._cell_type = []  # 'small', 'medium', 'large'
         self._cell_trapped = np.zeros(self.n_cells, dtype=bool)
+        self._cell_trap_idx = np.full(self.n_cells, -1, dtype=np.int32)
         self._cell_intensity = np.zeros(self.n_cells)  # nuclear staining
         self._cell_alive = np.ones(self.n_cells, dtype=bool)
 
-        for i in range(self.n_cells):
-            # Distribute along the channel
-            self._cell_x[i] = rng.uniform(20, self.width - 20)
-            self._cell_y[i] = rng.uniform(
-                self._channel_y0 + margin,
-                self._channel_y1 - margin
-            )
+        # Continuous viscoelastic deformation & velocity states (C1-smooth across
+        # approach, pillar contact, trapping, hydrodynamic bulge, and release)
+        self._cell_vx = np.zeros(self.n_cells, dtype=np.float64)
+        self._cell_vy = np.zeros(self.n_cells, dtype=np.float64)
+        self._cell_aspect = np.ones(self.n_cells, dtype=np.float64)
+        self._cell_trap_strain = np.zeros(self.n_cells, dtype=np.float64)
+        self._cell_bulge = np.zeros(self.n_cells, dtype=np.float64)
+        self._cell_rear_flat = np.zeros(self.n_cells, dtype=np.float64)
+        self._cell_squeeze_y = np.zeros(self.n_cells, dtype=np.float64)
+        self._cell_teardrop_state = np.zeros(self.n_cells, dtype=np.float64)
+        self._cell_nuc_shift = np.zeros(self.n_cells, dtype=np.float64)
+        self._cell_deform_angle = np.zeros(self.n_cells, dtype=np.float64)
+        self._cell_softness = np.ones(self.n_cells, dtype=np.float64)
 
+        for i in range(self.n_cells):
             # Cell types with different sizes
             ctype = rng.choice(["small", "medium", "large"], p=[0.4, 0.4, 0.2])
             self._cell_type.append(ctype)
 
             if ctype == "small":
-                self._cell_radius[i] = rng.uniform(3, 5)
+                r = float(rng.uniform(3, 5))
                 self._cell_intensity[i] = rng.uniform(160, 200)
             elif ctype == "medium":
-                self._cell_radius[i] = rng.uniform(5, 8)
+                r = float(rng.uniform(5, 8))
                 self._cell_intensity[i] = rng.uniform(175, 215)
             else:  # large
-                self._cell_radius[i] = rng.uniform(8, 12)
+                r = float(rng.uniform(8, 12))
                 self._cell_intensity[i] = rng.uniform(190, 230)
+            self._cell_radius[i] = r
+
+            # Sample strictly inside open fluid lumen (clear of walls, pillars, and other cells)
+            margin_y = r + 1.5
+            y_lo = min(self._channel_y0 + margin_y, 0.5 * (self._channel_y0 + self._channel_y1))
+            y_hi = max(self._channel_y1 - margin_y, 0.5 * (self._channel_y0 + self._channel_y1))
+            best_x, best_y = 20.0, 0.5 * (self._channel_y0 + self._channel_y1)
+            placed = False
+            for _try in range(80):
+                cx = float(rng.uniform(20.0, self.width - 20.0))
+                cy = float(rng.uniform(y_lo, y_hi))
+                if self.min_solid_distance(cx, cy) < r + 1.5:
+                    continue
+                if _try < 50 and i > 0:
+                    dx = self._cell_x[:i] - cx
+                    dy = self._cell_y[:i] - cy
+                    min_sep = self._cell_radius[:i] + r + 1.0
+                    if np.any(dx * dx + dy * dy < min_sep * min_sep):
+                        continue
+                best_x, best_y = cx, cy
+                placed = True
+                break
+            if not placed:
+                best_x, best_y = self._project_outside_solids(best_x, best_y, r + 1.0)
+            self._cell_x[i] = best_x
+            self._cell_y[i] = best_y
 
         # Track cells that have exited (for counting throughput)
         self._cells_exited = 0
@@ -197,15 +484,251 @@ class MicrofluidicsSim(SimBase):
         self._slm_release_threshold = 100  # minimum SLM pixel value to trigger release
 
     def _init_cell_morphology(self):
-        """Pre-compute per-cell rendering details (nucleolus, texture seed)."""
+        """Pre-compute per-cell rendering details (nucleolus, Z height, texture, shape)."""
         rng = self._rng
         n = self.n_cells
         # Each cell gets a nucleolus offset and size (visible at 40x+)
-        self._nuc_offset_x = rng.uniform(-0.2, 0.2, n)
-        self._nuc_offset_y = rng.uniform(-0.2, 0.2, n)
+        self._nuc_offset_x = rng.uniform(-0.18, 0.18, n)
+        self._nuc_offset_y = rng.uniform(-0.18, 0.18, n)
         self._nucleolus_r_frac = rng.uniform(0.15, 0.25, n)
-        # Per-cell texture seed for chromatin pattern
+        # Per-cell texture seed for chromatin / cytoplasmic granule pattern
         self._cell_texture_seed = rng.integers(0, 100000, n)
+
+        # Separate deterministic RNG for rich optical appearance so core
+        # physics / cell positions remain identical to earlier versions.
+        morph_rng = np.random.default_rng(self._seed + 31415)
+        # Cell Z-height relative to focal plane in [-1, 1]:
+        # |z| small -> sharp translucent granular interior;
+        # |z| larger -> bright refractile phase-contrast center + broader halo.
+        self._cell_z_offset = morph_rng.uniform(-1.0, 1.0, n).astype(np.float32)
+        # Rigid tile-offset per cell so internal granules & chromatin move with cell
+        self._cell_tex_off = morph_rng.uniform(0.0, 1.0, (n, 2)).astype(np.float32)
+        # Organic subtle contour wobble harmonics (2nd & 3rd modes)
+        self._cell_wobble_a2 = morph_rng.uniform(0.015, 0.045, n).astype(np.float32)
+        self._cell_wobble_p2 = morph_rng.uniform(0.0, 2.0 * np.pi, n).astype(np.float32)
+        self._cell_wobble_a3 = morph_rng.uniform(0.01, 0.035, n).astype(np.float32)
+        self._cell_wobble_p3 = morph_rng.uniform(0.0, 2.0 * np.pi, n).astype(np.float32)
+        # Subtle hydrodynamic teardrop asymmetry when elongated in shear flow
+        self._cell_teardrop = morph_rng.uniform(0.04, 0.14, n).astype(np.float32)
+        # Slight flow tilt jitter (radians)
+        self._cell_tilt = morph_rng.uniform(-0.07, 0.07, n).astype(np.float32)
+        # Realistic DAPI nuclear brightness heterogeneity (lognormal spread)
+        self._cell_dapi_gain = np.clip(
+            np.exp(morph_rng.normal(0.0, 0.22, n)), 0.62, 1.32
+        ).astype(np.float32)
+        # Precomputed per-cell nucleoli & heterochromatin foci (avoids per-frame RNG)
+        self._cell_nucleoli = []
+        self._cell_foci = []
+        for i in range(n):
+            k_nl = int(morph_rng.choice([1, 1, 2]))
+            nls = [
+                (float(morph_rng.uniform(0, 2 * np.pi)),
+                 float(morph_rng.uniform(0.10, 0.42)),
+                 float(self._nucleolus_r_frac[i] * morph_rng.uniform(0.75, 1.05)))
+                for _ in range(k_nl)
+            ]
+            self._cell_nucleoli.append(nls)
+            k_f = int(morph_rng.integers(2, 5))
+            foci = [
+                (float(morph_rng.uniform(0, 2 * np.pi)),
+                 float(morph_rng.uniform(0.15, 0.72)),
+                 float(morph_rng.uniform(0.14, 0.24)),
+                 float(morph_rng.uniform(0.10, 0.24)))
+                for _ in range(k_f)
+            ]
+            self._cell_foci.append(foci)
+
+        # Precompute periodic Fourier-filtered cellular texture tile (128 world px @ 2px/world)
+        tile_rng = np.random.default_rng(self._seed + 4242)
+        self._tex_world = 128.0
+        self._tex_base_ppw = 2.0
+        tn = int(self._tex_world * self._tex_base_ppw)
+        kf = np.fft.fftfreq(tn)
+        sig = 0.85 * self._tex_base_ppw
+        filt = np.exp(-2.0 * (np.pi * sig) ** 2 * (kf[:, None] ** 2 + kf[None, :] ** 2))
+        tile = np.real(np.fft.ifft2(np.fft.fft2(tile_rng.standard_normal((tn, tn))) * filt))
+        self._base_cell_tile = ((tile - tile.mean()) / (tile.std() + 1e-6)).astype(np.float32)
+
+        # Precompute world-resolution PDMS cast-elastomer texture & dust specks
+        self._init_pdms_textures()
+
+        # Per-cell cortical softness heterogeneity & steady-state initial deformation
+        self._cell_softness = morph_rng.uniform(0.84, 1.20, n).astype(np.float64)
+        self._init_viscoelastic_states()
+
+    def _free_shear_aspect(self, i: int) -> float:
+        """Steady-state free-flow laminar shear aspect ratio for cell i."""
+        if not self._cell_alive[i]:
+            return 1.0
+        cy_mid = 0.5 * (self._channel_y0 + self._channel_y1)
+        half_w = max(1.0, 0.5 * float(self.channel_width))
+        y_rel = min(1.0, abs(float(self._cell_y[i]) - cy_mid) / half_w)
+        speed_frac = max(0.0, 1.0 - y_rel * y_rel)
+        flow_factor = min(2.5, max(0.0, float(self.flow_speed)) / 3.0)
+        size_frac = 0.4 + 0.6 * min(1.0, float(self._cell_radius[i]) / 10.0)
+        return 1.0 + 0.85 * speed_frac * size_frac * flow_factor
+
+    def _init_viscoelastic_states(self):
+        """Initialize each cell's viscoelastic state at steady free-flow equilibrium."""
+        for i in range(self.n_cells):
+            vx_fl, vy_fl = self._flow_velocity(float(self._cell_x[i]), float(self._cell_y[i]))
+            drag = 1.0 / (1.0 + 0.05 * float(self._cell_radius[i]))
+            self._cell_vx[i] = vx_fl * drag
+            self._cell_vy[i] = vy_fl * drag
+            asp = self._free_shear_aspect(i)
+            self._cell_aspect[i] = asp
+            self._cell_trap_strain[i] = 0.0
+            self._cell_bulge[i] = 0.0
+            self._cell_rear_flat[i] = 0.0
+            self._cell_squeeze_y[i] = 0.0
+            self._cell_nuc_shift[i] = 0.0
+            self._cell_teardrop_state[i] = float(self._cell_teardrop[i]) * min(
+                1.0, max(0.0, (asp - 1.15) * 1.15)
+            )
+            self._cell_deform_angle[i] = float(self._cell_tilt[i])
+
+    def _update_viscoelastic_state(self, dt_sub: float):
+        """Advance Kelvin-Voigt viscoelastic deformation states smoothly over dt_sub."""
+        if dt_sub <= 0.0:
+            return
+        a_aspect = 1.0 - math.exp(-dt_sub / 3.2)
+        a_strain = 1.0 - math.exp(-dt_sub / 4.2)
+        a_nuc = 1.0 - math.exp(-dt_sub / 5.0)
+        a_td = 1.0 - math.exp(-dt_sub / 2.6)
+        a_ang = 1.0 - math.exp(-dt_sub / 2.2)
+
+        v_flow = max(0.0, float(self.flow_speed))
+        # Michaelis-Menten hydrodynamic pressure drive (0 at no flow, saturates at fast flow)
+        flow_drive = v_flow / (v_flow + 1.05) if v_flow > 0.0 else 0.0
+        n_traps = len(self._traps)
+
+        for i in range(self.n_cells):
+            if not self._cell_alive[i]:
+                asp_t = 1.0
+                strain_t = 0.0
+                bulge_t = 0.0
+                rear_t = 0.0
+                squeeze_t = 0.0
+                nuc_t = 0.0
+                td_t = 0.0
+                ang_t = float(self._cell_tilt[i])
+            elif self._cell_trapped[i]:
+                t_idx = int(self._cell_trap_idx[i])
+                if t_idx < 0 or t_idx >= n_traps:
+                    if n_traps > 0:
+                        cx_i = float(self._cell_x[i])
+                        t_idx = min(range(n_traps), key=lambda k: abs(float(self._traps[k]["x"]) - cx_i))
+                        self._cell_trap_idx[i] = t_idx
+                if 0 <= t_idx < n_traps:
+                    trap = self._traps[t_idx]
+                    tx = float(trap["x"])
+                    tw = float(trap["width"])
+                    gap_mid = float(trap["gap_y_mid"])
+                    dy_gap = gap_mid - float(self._cell_y[i])
+                    mouth_align = math.exp(-0.5 * (dy_gap / max(3.5, 0.48 * tw)) ** 2)
+                    dx_aim = max(2.5, (tx + 5.0) - float(self._cell_x[i]))
+                    ang_gap = max(-0.32, min(0.32, math.atan2(dy_gap, dx_aim)))
+                    ang_t = ang_gap + 0.5 * float(self._cell_tilt[i])
+                else:
+                    tw = 14.0
+                    mouth_align = 1.0
+                    ang_t = float(self._cell_tilt[i])
+
+                r = float(self._cell_radius[i])
+                soft = float(self._cell_softness[i])
+                size_comp = 0.78 + 0.22 * min(1.0, r / 10.0)
+                conf = max(0.30, min(1.0, (2.0 * r - tw + 2.5) / max(tw, 6.0)))
+
+                strain_t = min(1.0, flow_drive * soft * size_comp)
+                bulge_t = min(0.88, 0.85 * strain_t * mouth_align)
+                rear_t = min(0.36, 0.32 * strain_t)
+                squeeze_t = min(0.72, 0.65 * strain_t * (0.50 + 0.50 * conf) * mouth_align)
+                asp_t = 1.0 + 0.72 * strain_t
+                nuc_t = min(0.38, 0.46 * bulge_t)
+                td_t = 0.0
+            else:
+                asp_t = self._free_shear_aspect(i)
+                strain_t = 0.0
+                bulge_t = 0.0
+                rear_t = 0.0
+                squeeze_t = 0.0
+                nuc_t = 0.0
+                td_t = float(self._cell_teardrop[i]) * min(1.0, max(0.0, (asp_t - 1.15) * 1.15))
+                vx_i = float(self._cell_vx[i])
+                vy_i = float(self._cell_vy[i])
+                if vx_i > 0.25:
+                    flow_ang = max(-0.28, min(0.28, math.atan2(vy_i, max(vx_i, 0.8))))
+                else:
+                    flow_ang = 0.0
+                ang_t = flow_ang + float(self._cell_tilt[i])
+
+            self._cell_aspect[i] += (asp_t - self._cell_aspect[i]) * a_aspect
+            self._cell_trap_strain[i] += (strain_t - self._cell_trap_strain[i]) * a_strain
+            self._cell_bulge[i] += (bulge_t - self._cell_bulge[i]) * a_strain
+            self._cell_rear_flat[i] += (rear_t - self._cell_rear_flat[i]) * a_strain
+            self._cell_squeeze_y[i] += (squeeze_t - self._cell_squeeze_y[i]) * a_strain
+            self._cell_nuc_shift[i] += (nuc_t - self._cell_nuc_shift[i]) * a_nuc
+            self._cell_teardrop_state[i] += (td_t - self._cell_teardrop_state[i]) * a_td
+            self._cell_deform_angle[i] += (ang_t - self._cell_deform_angle[i]) * a_ang
+
+    def _init_pdms_textures(self):
+        """Precompute static world-space PDMS elastomer texture and channel debris."""
+        w, h = self.width, self.height
+        rng = np.random.default_rng(self._seed + 777)
+
+        # Smooth multi-scale PDMS cast waviness (matte molded silicone elastomer)
+        low = rng.standard_normal((max(4, h // 32), max(4, w // 32))).astype(np.float32)
+        low = cv2.resize(low, (w, h), interpolation=cv2.INTER_CUBIC)
+        mid = rng.standard_normal((max(8, h // 10), max(8, w // 10))).astype(np.float32)
+        mid = cv2.resize(mid, (w, h), interpolation=cv2.INTER_CUBIC)
+        fine = rng.standard_normal((h, w)).astype(np.float32)
+        fine = cv2.GaussianBlur(fine, (0, 0), 0.7)
+        # Subtle horizontal soft-lithography mold striations in PDMS
+        row_var = rng.standard_normal((h, 1)).astype(np.float32)
+        row_var = cv2.GaussianBlur(row_var, (1, 15), 2.5)
+        self._pdms_tex_world = (1.35 * low + 0.75 * mid + 0.45 * fine + 0.55 * row_var).astype(np.float32)
+
+        # Ultra-subtle SU-8 mold wall micro-roughness (straight at channel scale)
+        wx_rough = rng.standard_normal((1, max(16, w // 16))).astype(np.float32)
+        self._wall_rough_top = (
+            cv2.resize(wx_rough, (w, 1), interpolation=cv2.INTER_CUBIC).flatten() * 0.10
+        )
+        wx_rough2 = rng.standard_normal((1, max(16, w // 16))).astype(np.float32)
+        self._wall_rough_bot = (
+            cv2.resize(wx_rough2, (w, 1), interpolation=cv2.INTER_CUBIC).flatten() * 0.10
+        )
+
+        # Static PDMS & channel out-of-focus dust specks: (x, y, radius, darkness, blur_r)
+        self._pdms_specks = []
+        n_pdms_specks = max(4, (w * h) // 35000)
+        for _ in range(n_pdms_specks):
+            sx = float(rng.uniform(10, w - 10))
+            if rng.random() < 0.5:
+                sy = float(rng.uniform(8, max(10, self._channel_y0 - 12)))
+            else:
+                sy = float(rng.uniform(min(h - 10, self._channel_y1 + 12), h - 8))
+            sr = float(rng.uniform(0.8, 2.2))
+            sd = float(rng.uniform(10.0, 24.0))
+            sb = float(rng.uniform(0.8, 2.2))
+            self._pdms_specks.append((sx, sy, sr, sd, sb))
+
+        # Sparse tiny floating/stuck flecks inside the aqueous channel
+        self._ch_specks = []
+        n_ch_specks = max(2, w // 180)
+        for _ in range(n_ch_specks):
+            fx = float(rng.uniform(15, w - 15))
+            fy = float(rng.uniform(self._channel_y0 + 8, self._channel_y1 - 8))
+            fr = float(rng.uniform(0.7, 1.4))
+            fd = float(rng.uniform(12.0, 22.0))
+            self._ch_specks.append((fx, fy, fr, fd))
+
+        # Trap render params are precomputed in _init_geometry so physics SDF and
+        # PDMS rendering share the exact same pillar dimensions.
+
+        # Patchy PDMS edge scatter modulation along x (for realistic fluorescence wall scatter)
+        sc = rng.standard_normal((1, max(16, w // 12))).astype(np.float32)
+        sc = cv2.resize(sc, (w, 1), interpolation=cv2.INTER_CUBIC).flatten()
+        self._wall_scatter_mod = np.clip(0.85 + 0.35 * sc, 0.25, 1.65).astype(np.float32)
 
     # ── Perfusion ──
 
@@ -353,7 +876,8 @@ class MicrofluidicsSim(SimBase):
             self._perfusion_active = False
 
     def step(self, dt: float = 1.0):
-        """Advance simulation by one timestep."""
+        """Advance simulation by one timestep with substepped wall/pillar collision resolution."""
+        dt = float(dt)
         self.time += dt
         rng = self._rng
 
@@ -367,86 +891,178 @@ class MicrofluidicsSim(SimBase):
         # Z-drift
         self._accumulate_z_drift(dt)
 
-        cy_mid = (self._channel_y0 + self._channel_y1) / 2
-        half_w = self.channel_width / 2
+        # Substep whenever flow speed * dt could otherwise tunnel across a pillar
+        max_disp = max(1.0, float(self.flow_speed) * 2.4) * max(dt, 0.0)
+        n_sub = max(1, int(math.ceil(max_disp / 1.25)))
+        dt_sub = dt / n_sub
+        sqrt_dt_sub = math.sqrt(max(dt_sub, 1e-6))
+        a_vel = 1.0 - math.exp(-dt_sub / 0.8) if dt_sub > 0.0 else 0.0
 
+        trap_occupied = [False] * len(self._traps)
         for i in range(self.n_cells):
             if self._cell_trapped[i]:
-                continue
-            # Dead cells still flow but slower (no active movement)
-            if not self._cell_alive[i]:
-                # Dead cells drift with flow but no active behavior
-                y_rel = (self._cell_y[i] - cy_mid) / half_w
-                # v5: clip to [-1.0, 1.0] not [-0.95, 0.95]. The 0.95
-                # cap meant cells touching walls still moved at ~10%
-                # of v_max instead of zero, breaking quantitative
-                # shear / wall-velocity profile analysis.
-                y_rel = np.clip(y_rel, -1.0, 1.0)
-                v_flow = self.flow_speed * (1.0 - y_rel ** 2) * 0.5
-                self._cell_x[i] += v_flow * dt
-                if self._cell_x[i] > self.width + 20:
-                    self._cell_x[i] = -10
+                ti = int(self._cell_trap_idx[i])
+                if 0 <= ti < len(self._traps):
+                    trap_occupied[ti] = True
+
+        for _sub in range(n_sub):
+            for i in range(self.n_cells):
+                x = float(self._cell_x[i])
+                y = float(self._cell_y[i])
+                r = float(self._cell_radius[i])
+
+                if self._cell_trapped[i]:
+                    # Overdamped hydrodynamic seating creep into exact dual-pillar
+                    # equilibrium (zero jump, zero penetration).
+                    t_idx = int(self._cell_trap_idx[i])
+                    if 0 <= t_idx < len(self._traps) and self.flow_speed > 0.0 and self._cell_alive[i]:
+                        trap = self._traps[t_idx]
+                        v_flow = float(self.flow_speed)
+                        dx_t = min(0.35, 0.14 * v_flow) * dt_sub
+                        dy_t = max(-0.45, min(0.45, 0.22 * (float(trap["gap_y_mid"]) - y))) * dt_sub
+                        nx_pos, ny_pos = self._project_outside_solids(
+                            x + dx_t, y + dy_t, r + 0.20, n_iters=6
+                        )
+                        if dt_sub > 1e-6:
+                            self._cell_vx[i] += ((nx_pos - x) / dt_sub - self._cell_vx[i]) * a_vel
+                            self._cell_vy[i] += ((ny_pos - y) / dt_sub - self._cell_vy[i]) * a_vel
+                        self._cell_x[i] = nx_pos
+                        self._cell_y[i] = ny_pos
+                    else:
+                        self._cell_vx[i] *= (1.0 - a_vel)
+                        self._cell_vy[i] *= (1.0 - a_vel)
+                    continue
+
+                vx_fl, vy_fl = self._flow_velocity(x, y)
+
+                if not self._cell_alive[i]:
+                    # Dead cells drift passively along streamlines (no Brownian/chemotaxis)
+                    dx = vx_fl * 0.5 * dt_sub
+                    dy = vy_fl * 0.5 * dt_sub
+                    r_req = r * 1.12 + 0.30
+                else:
+                    # Larger cells experience more Stokes drag
+                    drag_factor = 1.0 / (1.0 + 0.05 * r)
+                    vx = vx_fl * drag_factor
+                    vy = vy_fl * drag_factor
+
+                    # Brownian diffusion (smaller cells diffuse more)
+                    diff_scale = 0.5 / (r ** 0.5) * temp_factor * sqrt_dt_sub
+                    dx = vx * dt_sub + float(rng.normal(0.0, diff_scale))
+                    dy = vy * dt_sub + float(rng.normal(0.0, diff_scale * 0.5))
+
+                    # Gradient chemotaxis: cells drift toward high concentration (bottom)
+                    if self.has_gradient:
+                        dy += self._gradient_strength * 0.3 * dt_sub * temp_factor
+                    r_req = r + 0.20
+
+                # No-penetration velocity slip + gentle lubrication slowdown near solid surfaces
+                d_now, nx, ny = self.solid_sdf_and_normal(x, y)
+                if d_now < r_req + 1.8:
+                    vn = dx * nx + dy * ny
+                    if vn < 0.0:
+                        dx -= vn * nx
+                        dy -= vn * ny
+                    # Gentle wall lubrication drag
+                    lub = 0.86 + 0.14 * max(0.0, (d_now - r_req) / 1.8)
+                    dx *= lub
+                    dy *= lub
+
+                nx_pos = x + dx
+                ny_pos = y + dy
+
+                # Hard geometric projection against all walls and rounded PDMS trap pillars
+                nx_pos, ny_pos = self._project_outside_solids(nx_pos, ny_pos, r_req, n_iters=6)
+
+                if dt_sub > 1e-6:
+                    self._cell_vx[i] += ((nx_pos - x) / dt_sub - self._cell_vx[i]) * a_vel
+                    self._cell_vy[i] += ((ny_pos - y) / dt_sub - self._cell_vy[i]) * a_vel
+
+                # Smooth zero-jump trap capture: engage ONLY once a cell too large for
+                # the constriction physically wedges into dual-pillar contact at the mouth.
+                # Position is NOT snapped or teleported.
+                if self._cell_alive[i]:
+                    for t_idx, trap in enumerate(self._traps):
+                        if trap_occupied[t_idx]:
+                            continue
+                        tw = float(trap["width"])
+                        if 2.0 * r <= tw - 0.4:
+                            continue
+                        tx = float(trap["x"])
+                        dx_t = nx_pos - tx
+                        max_pw = max(trap["pw_top"], trap["pw_bot"])
+                        if dx_t < -(max_pw + r + 2.5) or dx_t > 0.6:
+                            continue
+                        dy_top = ny_pos - min(ny_pos, float(trap["stem_end_top"]))
+                        d_top_p = math.hypot(dx_t, dy_top) - float(trap["pw_top"])
+                        dy_bot = ny_pos - max(ny_pos, float(trap["stem_start_bot"]))
+                        d_bot_p = math.hypot(dx_t, dy_bot) - float(trap["pw_bot"])
+                        if d_top_p <= r + 1.05 and d_bot_p <= r + 1.05:
+                            self._cell_trapped[i] = True
+                            self._cell_trap_idx[i] = t_idx
+                            trap_occupied[t_idx] = True
+                            break
+
+                self._cell_x[i] = nx_pos
+                self._cell_y[i] = ny_pos
+
+            # Gentle cell-cell steric repulsion (free cells avoid stacking; trapped cells anchor)
+            if 1 < self.n_cells <= 200:
+                xs = self._cell_x
+                ys = self._cell_y
+                rs = self._cell_radius
+                trapped = self._cell_trapped
+                for _rep in range(2):
+                    dx_m = xs[:, None] - xs[None, :]
+                    dy_m = ys[:, None] - ys[None, :]
+                    dist_m = np.hypot(dx_m, dy_m)
+                    np.fill_diagonal(dist_m, 1e6)
+                    min_sep = rs[:, None] + rs[None, :] + 0.5
+                    overlap = min_sep - dist_m
+                    mask = overlap > 0.0
+                    if not np.any(mask):
+                        break
+                    inv_d = np.where(mask, 1.0 / np.maximum(dist_m, 0.25), 0.0)
+                    # Push weight: free cells share half; free cell pushed fully away from trapped cell
+                    push_frac = np.where(trapped[None, :], 0.65, 0.38)
+                    push = np.where(mask, overlap * push_frac, 0.0)
+                    push = np.where(trapped[:, None], 0.0, push)
+                    xs += np.sum(dx_m * inv_d * push, axis=1)
+                    ys += np.sum(dy_m * inv_d * push, axis=1)
+
+            # Final hard SDF projection after steric repulsion so ZERO cells ever penetrate walls/pillars
+            for i in range(self.n_cells):
+                r = float(self._cell_radius[i])
+                r_req = (r * 1.12 + 0.30) if not self._cell_alive[i] else (r + 0.20)
+                px_i, py_i = self._project_outside_solids(
+                    float(self._cell_x[i]), float(self._cell_y[i]), r_req, n_iters=6
+                )
+                self._cell_x[i] = px_i
+                self._cell_y[i] = py_i
+
+                # Wrap around smoothly only once completely past right edge
+                if not self._cell_trapped[i] and self._cell_x[i] > self.width + r + 14.0:
+                    self._cell_x[i] = -r - 12.0
                     self._cells_exited += 1
                     self._cells_entered += 1
-                    r = self._cell_radius[i]
-                    self._cell_y[i] = rng.uniform(
-                        self._channel_y0 + r + 2,
-                        self._channel_y1 - r - 2
+                    y_lo = min(self._channel_y0 + r + 2.0, 0.5 * (self._channel_y0 + self._channel_y1))
+                    y_hi = max(self._channel_y1 - r - 2.0, 0.5 * (self._channel_y0 + self._channel_y1))
+                    self._cell_y[i] = float(rng.uniform(y_lo, y_hi))
+                    # Reset viscoelastic state for newly entering cell off-screen
+                    asp_new = self._free_shear_aspect(i)
+                    self._cell_aspect[i] = asp_new
+                    self._cell_trap_strain[i] = 0.0
+                    self._cell_bulge[i] = 0.0
+                    self._cell_rear_flat[i] = 0.0
+                    self._cell_squeeze_y[i] = 0.0
+                    self._cell_nuc_shift[i] = 0.0
+                    self._cell_teardrop_state[i] = float(self._cell_teardrop[i]) * min(
+                        1.0, max(0.0, (asp_new - 1.15) * 1.15)
                     )
-                continue
+                    self._cell_deform_angle[i] = float(self._cell_tilt[i])
 
-            # Parabolic flow profile: v(y) = v_max * (1 - ((y-center)/half_w)^2).
-            # v5: clip to [-1.0, 1.0] for true no-slip (v=0 at walls).
-            y_rel = (self._cell_y[i] - cy_mid) / half_w
-            y_rel = np.clip(y_rel, -1.0, 1.0)
-            v_flow = self.flow_speed * (1.0 - y_rel ** 2)
-
-            # Larger cells experience more drag (slower)
-            drag_factor = 1.0 / (1.0 + 0.05 * self._cell_radius[i])
-            v_x = v_flow * drag_factor
-
-            # Brownian diffusion (smaller cells diffuse more)
-            # Temperature scales diffusion coefficient
-            diff_scale = 0.5 / (self._cell_radius[i] ** 0.5) * temp_factor
-            dx = v_x * dt + rng.normal(0, diff_scale)
-            dy = rng.normal(0, diff_scale * 0.5)
-
-            # Gradient chemotaxis: cells drift toward high concentration (bottom)
-            if self.has_gradient:
-                dy += self._gradient_strength * 0.3 * dt * temp_factor
-
-            self._cell_x[i] += dx
-            self._cell_y[i] += dy
-
-            # Keep cells in channel
-            r = self._cell_radius[i]
-            self._cell_y[i] = np.clip(
-                self._cell_y[i],
-                self._channel_y0 + r + 1,
-                self._channel_y1 - r - 1
-            )
-
-            # Check trap collisions
-            for trap in self._traps:
-                tx = trap["x"]
-                tw = trap["width"]
-                if abs(self._cell_x[i] - tx) < 15:
-                    # Cell is near trap — check if it fits through
-                    if self._cell_radius[i] * 2 > tw:
-                        # Cell is too large — trapped!
-                        self._cell_trapped[i] = True
-                        self._cell_x[i] = tx - self._cell_radius[i] - 1
-
-            # Wrap around (cells that exit right re-enter from left)
-            if self._cell_x[i] > self.width + 20:
-                self._cell_x[i] = -10
-                self._cells_exited += 1
-                self._cells_entered += 1
-                # Re-randomize Y position
-                self._cell_y[i] = rng.uniform(
-                    self._channel_y0 + r + 2,
-                    self._channel_y1 - r - 2
-                )
+            # Advance continuous Kelvin-Voigt viscoelastic deformation states
+            self._update_viscoelastic_state(dt_sub)
 
         # Update reagent field
         self._update_reagent(dt)
@@ -458,674 +1074,966 @@ class MicrofluidicsSim(SimBase):
     # ── Rendering ──
 
     def _cell_elongation(self, i: int) -> float:
-        """Compute flow-induced cell elongation (aspect ratio) for cell i.
+        """Return continuous viscoelastic aspect ratio >= 1.0 for cell i.
 
-        Cells near channel center (fast flow) elongate more.
-        Trapped cells deform against the constriction.
-
-        Real cells in microfluidic shear (Otto et al. RT-DC, Nat Methods
-        2015; Mietke et al. Biophys J 2015) reach deformation index
-        DI=1.5–2.5 in fast laminar flow, with stiffer cells less deformed.
-        Pre-v4 cap was DI≈1.35 — too rigid.  v4: bump the shear coefficient
-        and let small cells deform too (small cells in shear are still
-        elongated by extensional drag, just less than large soft cells).
-
-        v4c: trapped cells are NOT round — they deform against the trap
-        constriction (Hou et al. Lab Chip 2010, Sun et al. Lab Chip 2013).
-        The squeeze along the trap-narrow direction is the canonical
-        microfluidic-trap signature; rendering trapped cells as circles
-        was the most obvious cheap-fake of the trapping behaviour.
-        Returns aspect ratio >= 1.0 (long axis along flow direction).
+        Evolved smoothly every substep by _update_viscoelastic_state() so there
+        is zero discontinuous shape jump on trap entry, flow change, or release.
         """
-        if not self._cell_alive[i]:
-            return 1.0
-        if self._cell_trapped[i]:
-            # Trapped cell: squashed against the perpendicular constriction.
-            # The trap is top+bottom pillars with a narrow gap of width tw.
-            # Cell with 2r > tw must deform from circle (r,r) to ellipse
-            # (a, b) with b ≤ tw/2 to fit.  Volume conservation: πr² ≈ πab,
-            # so a = r²/b.  Find the narrowest trap this cell could be in.
-            r = self._cell_radius[i]
-            min_tw = 16  # max trap width in _init_geometry
+        return float(max(1.0, self._cell_aspect[i]))
+
+    # ── Viewport & texture helpers ──
+
+    def _current_fov(self):
+        """Return (x0, y0, fov_world, out_h, out_w, scale) matching SimBase._crop_fov."""
+        out_w, out_h = int(self.viewport_width), int(self.viewport_height)
+        fov_world = float(self._FOV_MAP.get(self.current_objectiv, min(512, self.width)))
+        cx_world = int(self.camera_offset[0] + self._drift_accumulator[0]) + out_w // 2
+        cy_world = int(self.camera_offset[1] + self._drift_accumulator[1]) + out_h // 2
+        half = fov_world / 2.0
+        x0 = max(0.0, min(cx_world - half, float(self.width) - fov_world))
+        y0 = max(0.0, min(cy_world - half, float(self.height) - fov_world))
+        scale = out_w / fov_world
+        return x0, y0, fov_world, out_h, out_w, scale
+
+    def _get_cell_tile(self, scale: float) -> np.ndarray:
+        """Return periodic cellular granule/chromatin noise tile resampled to `scale`."""
+        key = round(scale, 3)
+        tile = self._cell_tile_cache.get(key)
+        if tile is None:
+            n = max(16, int(round(self._tex_world * scale)))
+            interp = cv2.INTER_AREA if scale < self._tex_base_ppw else cv2.INTER_LINEAR
+            tile = cv2.resize(self._base_cell_tile, (n, n), interpolation=interp)
+            self._cell_tile_cache[key] = tile
+        return tile
+
+    def _get_vignette(self, h: int, w: int, strength: float,
+                      center: tuple[float, float]) -> np.ndarray:
+        """Return cached off-center widefield illumination vignette map."""
+        key = (h, w, round(strength, 3), round(center[0], 3), round(center[1], 3))
+        vig = self._vignette_cache.get(key)
+        if vig is None:
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            nx = (xx - w * 0.5) / (w * 0.5) - center[0]
+            ny = (yy - h * 0.5) / (h * 0.5) - center[1]
+            r2 = nx * nx + ny * ny
+            vig = np.clip(1.0 - strength * r2, 0.55, 1.05).astype(np.float32)
+            self._vignette_cache[key] = vig
+        return vig
+
+    def _sample_world_map(self, world_arr: np.ndarray, x0: float, y0: float,
+                          fov_world: float, out_h: int, out_w: int) -> np.ndarray:
+        """Crop and resample a world-space (H, W) float32 array to the active FOV."""
+        wh, ww = world_arr.shape[:2]
+        ix0 = max(0, int(np.floor(x0)))
+        iy0 = max(0, int(np.floor(y0)))
+        ix1 = min(ww, int(np.ceil(x0 + fov_world)))
+        iy1 = min(wh, int(np.ceil(y0 + fov_world)))
+        crop = world_arr[iy0:iy1, ix0:ix1]
+        if crop.shape == (out_h, out_w):
+            return crop
+        interp = cv2.INTER_LINEAR if crop.shape[0] <= out_h else cv2.INTER_AREA
+        return cv2.resize(crop, (out_w, out_h), interpolation=interp)
+
+    def _build_pdms_mask(self, x0: float, y0: float, fov_world: float,
+                         out_h: int, out_w: int, scale: float):
+        """Build smooth float32 PDMS mask (1=PDMS/trap, 0=fluid) in viewport coords."""
+        # Sample world x coordinates for each output column
+        wx = x0 + (np.arange(out_w, dtype=np.float32) + 0.5) / scale
+        wx_idx = np.clip(wx, 0.0, self.width - 1.001)
+        i0 = wx_idx.astype(np.int32)
+        fr = wx_idx - i0
+        r_top = self._wall_rough_top[i0] * (1.0 - fr) + self._wall_rough_top[np.minimum(i0 + 1, self.width - 1)] * fr
+        r_bot = self._wall_rough_bot[i0] * (1.0 - fr) + self._wall_rough_bot[np.minimum(i0 + 1, self.width - 1)] * fr
+
+        # Wall y positions in viewport pixels
+        wall_top_px = (self._channel_y0 + r_top - y0) * scale  # (out_w,)
+        wall_bot_px = (self._channel_y1 + r_bot - y0) * scale  # (out_w,)
+
+        py = np.arange(out_h, dtype=np.float32)[:, None]
+        # Smooth sub-pixel anti-aliased edge (width ~1 px)
+        top_pdms = np.clip(wall_top_px[None, :] - py + 0.5, 0.0, 1.0)
+        bot_pdms = np.clip(py - wall_bot_px[None, :] + 0.5, 0.0, 1.0)
+        pdms_mask = np.maximum(top_pdms, bot_pdms).astype(np.float32)
+
+        # Render SU-8-molded rounded PDMS trap pillars directly into pdms_mask
+        # using the exact analytic capsule SDF matching solid_sdf_and_normal()
+        # (sub-pixel anti-aliased, zero integer-rounding mismatch with physics).
+        if self._traps:
+            # Use the exact same pixel-index -> world mapping (x0 + idx / scale) as
+            # top_pdms/bot_pdms and OpenCV cell rasterization so physics SDF and
+            # rendered PDMS pillars agree to 0.00 px.
+            px_w = x0 + np.arange(out_w, dtype=np.float32) / scale
+            py_w = y0 + np.arange(out_h, dtype=np.float32) / scale
+            pad_w = 2.0 / max(scale, 1e-3)
             for trap in self._traps:
-                if abs(self._cell_x[i] - trap["x"]) < 18:
-                    min_tw = min(min_tw, trap["width"])
-            # Effective short axis = tw/2 - 0.5 (slight wall pressure)
-            b = max(1.5, min_tw / 2.0 - 0.5)
-            if r > b:
-                # Volume-conservation aspect (long/short = r²/b²)
-                aspect = (r / b) ** 2
-                return float(min(2.8, aspect))  # cap at DI=2.8
-            return 1.0
-        cy_mid = (self._channel_y0 + self._channel_y1) / 2
-        half_w = self.channel_width / 2
-        y_rel = abs(self._cell_y[i] - cy_mid) / half_w
-        # Elongation proportional to local shear rate (~flow speed)
-        # Higher pump speed → larger deformation (capillary number scales
-        # linearly with flow speed for low-Re flow)
-        speed_frac = max(0, 1.0 - y_rel ** 2)
-        flow_factor = min(2.5, self.flow_speed / 3.0)  # default flow=3.0 → 1.0
-        # Soft size dependence — large cells deform more (more contact area
-        # with shear field) but even small cells deform some.
-        size_frac = 0.4 + 0.6 * min(1.0, self._cell_radius[i] / 10.0)
-        return 1.0 + 0.85 * speed_frac * size_frac * flow_factor
+                tx_w = float(trap["x"])
+                pw_t = float(trap["pw_top"])
+                pw_b = float(trap["pw_bot"])
+                max_pw = max(pw_t, pw_b)
+                col_mask = np.abs(px_w - tx_w) <= (max_pw + pad_w)
+                if not np.any(col_mask):
+                    continue
+                cols = np.where(col_mask)[0]
+                dx_c = (px_w[cols] - tx_w).astype(np.float32)[None, :]  # (1, nc)
+
+                # Top pillar capsule: spine (tx, -inf)..(tx, stem_end_top), radius pw_t
+                dy_t = np.maximum(0.0, py_w - float(trap["stem_end_top"]))[:, None]
+                d_t = np.hypot(dx_c, dy_t) - pw_t
+                m_t = np.clip(0.5 - d_t * scale, 0.0, 1.0)
+
+                # Bottom pillar capsule: spine (tx, stem_start_bot)..(tx, +inf), radius pw_b
+                dy_b = np.minimum(0.0, py_w - float(trap["stem_start_bot"]))[:, None]
+                d_b = np.hypot(dx_c, dy_b) - pw_b
+                m_b = np.clip(0.5 - d_b * scale, 0.0, 1.0)
+
+                pdms_mask[:, cols] = np.maximum(pdms_mask[:, cols], np.maximum(m_t, m_b))
+
+        return pdms_mask, wall_top_px, wall_bot_px
+
+    def _cell_polygon(self, i: int, px: float, py: float, r_px: float,
+                      aspect: float, x0: float | None = None,
+                      y0_band: float | None = None,
+                      scale: float = 1.0) -> tuple[np.ndarray, float, float]:
+        """Organic 36-vertex cell outline in viewport px, with continuous viscoelastic
+        hydrodynamic deformation and elastic PDMS wall conformance."""
+        strain = float(self._cell_trap_strain[i])
+        bulge = float(self._cell_bulge[i])
+        rear_flat = float(self._cell_rear_flat[i])
+        squeeze_y = float(self._cell_squeeze_y[i])
+        taper = float(self._cell_teardrop_state[i])
+        ang = float(self._cell_deform_angle[i])
+
+        # Smooth area-preserving axes (zero discrete branching on trapped state!)
+        if aspect > 1.001:
+            ax_long = r_px * (aspect ** (0.62 - 0.08 * strain))
+            ax_short = max(1.6, r_px * (aspect ** (-0.22 - 0.20 * strain)))
+        else:
+            ax_long = ax_short = r_px
+
+        ax_short = max(1.6, ax_short * (1.0 - 0.16 * squeeze_y))
+
+        # Subtle organic membrane waviness (gently tautens as cortical strain builds)
+        wobble_amp = 1.0 - 0.35 * strain
+        wobble = (
+            1.0
+            + wobble_amp * self._cell_wobble_a2[i] * np.cos(2.0 * _POLY_ANG + self._cell_wobble_p2[i])
+            + wobble_amp * self._cell_wobble_a3[i] * np.cos(3.0 * _POLY_ANG + self._cell_wobble_p3[i])
+        )
+        lx = ax_long * _POLY_COS * wobble
+        ly = ax_short * _POLY_SIN * wobble
+
+        # Continuous free-flow hydrodynamic teardrop taper
+        if taper > 1e-4:
+            ly = ly * (1.0 + taper * _POLY_COS)
+
+        # Continuous hydrodynamic constriction deformation:
+        #   - Upstream rear face (-x) gently flattens & broadens under fluid drag
+        #   - Downstream leading front (+x) smoothly necks and herniates forward
+        #     into the narrow open constriction gap
+        if bulge > 1e-4 or rear_flat > 1e-4 or squeeze_y > 1e-4:
+            front_w = np.maximum(0.0, _POLY_COS)
+            rear_w = np.maximum(0.0, -_POLY_COS)
+            if bulge > 1e-4:
+                lx = lx + (bulge * r_px) * (front_w ** 1.75)
+            if rear_flat > 1e-4:
+                lx = lx + (rear_flat * r_px) * (rear_w ** 1.60)
+                ly = ly * (1.0 + 0.16 * rear_flat * (rear_w ** 1.40))
+            if squeeze_y > 1e-4:
+                ly = ly * (1.0 - 0.52 * squeeze_y * (front_w ** 1.25))
+
+        ct, st = math.cos(ang), math.sin(ang)
+        pts = np.empty((_N_POLY, 2), dtype=np.float32)
+        pts[:, 0] = px + lx * ct - ly * st
+        pts[:, 1] = py + lx * st + ly * ct
+
+        # Strict elastic membrane conformance against nearby PDMS walls & pillars so
+        # zero rendered cell pixels ever overlap solid PDMS boundaries:
+        #   1) Radial sphere-tracing from (cx_w, cy_w) prevents any vertex from ever
+        #      crossing to the far side of a solid PDMS pillar stem.
+        #   2) Adaptive midpoint wrapping along any edge grazing a convex pillar tip
+        #      prevents chords from cutting across rounded pillar corners.
+        if x0 is not None and y0_band is not None and scale > 0.0:
+            cx_w = float(self._cell_x[i])
+            cy_w = float(self._cell_y[i])
+            bulge_px = bulge * r_px
+            reach_w = (max(ax_long + bulge_px, ax_short) * 1.18) / scale + 2.5
+            if self.min_solid_distance(cx_w, cy_w) < reach_w:
+                inv_s = 1.0 / scale
+                clearance = max(0.50, 0.35 + 0.65 * inv_s)
+                world_pts: list[tuple[float, float]] = []
+                for k in range(_N_POLY):
+                    wx = x0 + float(pts[k, 0]) * inv_s
+                    wy = y0_band + float(pts[k, 1]) * inv_s
+                    dx = wx - cx_w
+                    dy = wy - cy_w
+                    dist = math.hypot(dx, dy)
+                    if dist > 1e-5:
+                        ux = dx / dist
+                        uy = dy / dist
+                        t = 0.0
+                        for _st in range(8):
+                            d_cur = self.min_solid_distance(cx_w + t * ux, cy_w + t * uy) - clearance
+                            if d_cur <= 0.02:
+                                break
+                            t_next = t + d_cur
+                            if t_next >= dist:
+                                t = dist
+                                break
+                            t = t_next
+                        wx = cx_w + t * ux
+                        wy = cy_w + t * uy
+                        if self.min_solid_distance(wx, wy) < clearance:
+                            wx, wy = self._project_outside_solids(wx, wy, clearance, n_iters=6)
+                    world_pts.append((wx, wy))
+
+                # 3-pass adaptive chord wrapping around convex rounded pillar tips
+                for _sub_pass in range(3):
+                    n_wp = len(world_pts)
+                    new_pts: list[tuple[float, float]] = []
+                    inserted = False
+                    for k in range(n_wp):
+                        p0 = world_pts[k]
+                        p1 = world_pts[(k + 1) % n_wp]
+                        new_pts.append(p0)
+                        mx = 0.5 * (p0[0] + p1[0])
+                        my = 0.5 * (p0[1] + p1[1])
+                        if self.min_solid_distance(mx, my) < clearance:
+                            mx, my = self._project_outside_solids(mx, my, clearance, n_iters=6)
+                            new_pts.append((mx, my))
+                            inserted = True
+                    world_pts = new_pts
+                    if not inserted:
+                        break
+
+                pts = np.empty((len(world_pts), 2), dtype=np.float32)
+                for k, (wx, wy) in enumerate(world_pts):
+                    pts[k, 0] = (wx - x0) * scale
+                    pts[k, 1] = (wy - y0_band) * scale
+        return pts, ax_long, ax_short
+
+    def _flow_streak_sigma(self, scale: float, exposure: float) -> float:
+        """Horizontal motion-blur sigma (output px) for flowing cells."""
+        if exposure <= 0.0 or self.flow_speed <= 0.0:
+            return 0.0
+        # Subtle directional softness even at default flow=3, exp=50ms (~0.35 world px),
+        # growing into dramatic streaks at flow=10, exp=200ms (~9+ world px).
+        raw = self.flow_speed * (exposure / 50.0) * 0.14 * scale
+        if raw < 0.25:
+            return 0.0
+        return float(min(raw, 18.0 * scale))
+
+    def _horizontal_blur(self, arr: np.ndarray, sigma_x: float) -> np.ndarray:
+        """1D horizontal Gaussian blur along the flow axis."""
+        if sigma_x < 0.25:
+            return arr
+        kx = int(np.ceil(sigma_x * 6.0)) | 1
+        kx = max(3, min(kx, 101))
+        return cv2.GaussianBlur(arr, (kx, 1), sigmaX=sigma_x, sigmaY=0.0)
+
+    def _channel_y_slice(self, y0: float, out_h: int, scale: float,
+                         pad_world: float = 20.0) -> tuple[int, int]:
+        """Return tight vertical pixel slice [sy0, sy1) covering the channel + halo pad."""
+        sy0 = max(0, int(np.floor((self._channel_y0 - pad_world - y0) * scale)))
+        sy1 = min(out_h, int(np.ceil((self._channel_y1 + pad_world - y0) * scale)))
+        return sy0, sy1
+
+    def _defocus_sigma(self, dz_um: float) -> float:
+        """Optical defocus Gaussian sigma (viewport px) for |z - focal_plane| in µm."""
+        half_dof = self._dof * 0.5
+        excess = abs(float(dz_um)) - half_dof
+        if excess <= 0.0:
+            return 0.0
+        blur_scale = self._defocus_blur_table.get(self.current_objectiv, 1.1)
+        sigma = min(excess * blur_scale, 30.0)
+        return float(sigma) if sigma >= 0.3 else 0.0
+
+    def _cell_dz_um(self, i: int) -> float:
+        """Signed defocus distance (µm) from focal plane to cell i's Z plane."""
+        cell_z_um = float(self.tissue_z) + float(self._cell_z_offset[i]) * self._cell_z_span_um
+        return float(self.focal_plane) - cell_z_um
+
+    @staticmethod
+    def _defocus_bin_key(sigma: float) -> int:
+        """Bucket similar defocus sigmas (~1.6x step) for fast depth-aware rendering."""
+        if sigma < 0.3:
+            return -1
+        return int(np.floor(np.log2(sigma) * 1.5))
+
+    def _build_bf_static(self, x0: float, y0: float, fov_world: float,
+                         out_h: int, out_w: int, scale: float):
+        """Build & cache static PDMS substrate, refractive walls, traps, and specks."""
+        key = (round(x0, 2), round(y0, 2), round(fov_world, 2), out_h, out_w)
+        if self._bf_static_cache is not None and self._bf_static_cache[0] == key:
+            return self._bf_static_cache[1]
+
+        pdms_mask, wall_top_px, wall_bot_px = self._build_pdms_mask(
+            x0, y0, fov_world, out_h, out_w, scale
+        )
+
+        # Realistic phase-contrast mid-gray luminance balance (PDMS n=1.41 vs water n=1.33):
+        # Channel interior is only ~16 gray levels brighter than PDMS elastomer.
+        bg_pdms = 130.0
+        bg_channel = 146.0
+
+        # Multi-scale blurs of the PDMS geometry mask model the thick,
+        # out-of-focus vertical PDMS-water channel sidewall & traps automatically.
+        m_narrow = _fast_blur(pdms_mask, 1.55 * scale)
+        m_med = _fast_blur(pdms_mask, 3.8 * scale)
+        m_wide = _fast_blur(pdms_mask, 8.2 * scale)
+
+        base = bg_channel * (1.0 - m_narrow) + bg_pdms * m_narrow
+
+        # Deep, softly graded dark refraction band at every PDMS-fluid boundary
+        edge_med = 4.0 * m_med * (1.0 - m_med)
+        edge_core = 4.0 * m_narrow * (1.0 - m_narrow)
+        dark_band = 76.0 * edge_med + 46.0 * edge_core
+
+        # Luminous inner Becke / phase fringe inside the aqueous channel
+        inner_fringe = np.clip(m_wide - m_narrow, 0.0, None) * (1.0 - m_narrow)
+        # Subtle outer bright shoulder in the PDMS right outside the dark band
+        outer_fringe = np.clip(m_narrow - m_wide, 0.0, None) * m_narrow
+
+        base = base - dark_band + 116.0 * inner_fringe + 54.0 * outer_fringe
+
+        # Subtle secondary out-of-focus PDMS top-edge shelf line (~15 world px outside wall)
+        py = np.arange(out_h, dtype=np.float32)[:, None]
+        d_top_outer = (wall_top_px[None, :] - py) / max(scale, 1e-3)
+        d_bot_outer = (py - wall_bot_px[None, :]) / max(scale, 1e-3)
+        shelf_top = np.exp(-0.5 * ((d_top_outer - 16.0) / 3.5) ** 2)
+        shelf_bot = np.exp(-0.5 * ((d_bot_outer - 16.0) / 3.5) ** 2)
+        base += (shelf_top + shelf_bot) * 3.4 - (
+            np.exp(-0.5 * ((d_top_outer - 12.0) / 2.4) ** 2)
+            + np.exp(-0.5 * ((d_bot_outer - 12.0) / 2.4) ** 2)
+        ) * 2.8
+
+        # Apply subtle smooth PDMS elastomer texture (outside channel) + cleaner aqueous interior
+        pdms_tex = self._sample_world_map(
+            self._pdms_tex_world, x0, y0, fov_world, out_h, out_w
+        )
+        base += pdms_tex * (0.16 + 0.84 * pdms_mask)
+
+        # Out-of-focus embedded dust specks in PDMS and sparse tiny flecks in channel
+        speck_layer = np.zeros((out_h, out_w), dtype=np.float32)
+        for sx, sy, sr, sd, _sb in self._pdms_specks:
+            px, py_s = (sx - x0) * scale, (sy - y0) * scale
+            rp = sr * scale
+            if -rp - 4 < px < out_w + rp + 4 and -rp - 4 < py_s < out_h + rp + 4:
+                cv2.circle(
+                    speck_layer,
+                    (int(round(px * 4)), int(round(py_s * 4))),
+                    max(1, int(round(rp * 4))),
+                    float(sd), -1, cv2.LINE_AA, shift=2,
+                )
+        for fx, fy, fr, fd in self._ch_specks:
+            px, py_s = (fx - x0) * scale, (fy - y0) * scale
+            rp = fr * scale
+            if -rp - 4 < px < out_w + rp + 4 and -rp - 4 < py_s < out_h + rp + 4:
+                cv2.circle(
+                    speck_layer,
+                    (int(round(px * 4)), int(round(py_s * 4))),
+                    max(1, int(round(rp * 4))),
+                    float(fd), -1, cv2.LINE_AA, shift=2,
+                )
+        if np.any(speck_layer > 0.0):
+            sp_soft = _fast_blur(speck_layer, 1.15 * scale)
+            sp_halo = np.clip(_fast_blur(sp_soft, 2.2 * scale) - sp_soft, 0.0, None)
+            base = base - sp_soft + 0.65 * sp_halo
+
+        # Suppress cell painting over solid PDMS walls
+        ch_allow = (1.0 - 0.88 * pdms_mask).astype(np.float32)
+        result = (base.astype(np.float32), pdms_mask, ch_allow)
+        self._bf_static_cache = (key, result)
+        return result
+
+    def _render_bf_view(self, x0: float, y0: float, fov_world: float,
+                        out_h: int, out_w: int, scale: float) -> np.ndarray:
+        """Render realistic phase-contrast PDMS channel + suspended flowing cells."""
+        static_base, _pdms_mask, ch_allow = self._build_bf_static(
+            x0, y0, fov_world, out_h, out_w, scale
+        )
+        dz_ch = float(self.focal_plane) - float(self.tissue_z)
+        sigma_ch = self._defocus_sigma(dz_ch)
+        img = _fast_blur(static_base, sigma_ch) if sigma_ch >= 0.3 else static_base.copy()
+
+        # Restrict per-frame cell rasterization & Gaussian blurs to the channel band
+        # (expanded when defocused so wide out-of-focus halos don't clip at band edges)
+        max_cell_sigma = self._defocus_sigma(abs(dz_ch) + self._cell_z_span_um)
+        pad_world = 18.0 + min(48.0, 2.5 * max_cell_sigma / max(scale, 1e-3))
+        sy0, sy1 = self._channel_y_slice(y0, out_h, scale, pad_world=pad_world)
+        band_h = sy1 - sy0
+        if band_h > 0:
+            mov_bins: dict[int, list] = {}
+            stat_bins: dict[int, list] = {}
+            margin_px = (24.0 + min(48.0, 2.5 * max_cell_sigma / max(scale, 1e-3))) * scale
+            for i in range(self.n_cells):
+                px = (self._cell_x[i] - x0) * scale
+                py = (self._cell_y[i] - y0) * scale - sy0
+                if -margin_px <= px <= out_w + margin_px and -margin_px <= py <= band_h + margin_px:
+                    dz_cell = self._cell_dz_um(i)
+                    z_rel = abs(dz_cell) / self._cell_z_span_um
+                    sig_i = self._defocus_sigma(dz_cell)
+                    bkey = self._defocus_bin_key(sig_i)
+                    entry = (i, px, py, z_rel, sig_i)
+                    speed_i = math.hypot(float(self._cell_vx[i]), float(self._cell_vy[i]))
+                    is_slow = self._cell_trapped[i] or speed_i < 0.35 * max(float(self.flow_speed), 0.1)
+                    target = stat_bins if is_slow else mov_bins
+                    target.setdefault(bkey, []).append(entry)
+
+            tile = self._get_cell_tile(scale)
+            tile_n = tile.shape[0]
+
+            def render_cell_group(group) -> np.ndarray | None:
+                if not group:
+                    return None
+                dome_u8 = np.zeros((band_h, out_w), dtype=np.uint8)
+                mask_u8 = np.zeros((band_h, out_w), dtype=np.uint8)
+                rim_u8 = np.zeros((band_h, out_w), dtype=np.uint8)
+                refract_u8 = np.zeros((band_h, out_w), dtype=np.uint8)
+                nuc_u8 = np.zeros((band_h, out_w), dtype=np.uint8)
+                nl_u8 = np.zeros((band_h, out_w), dtype=np.uint8)
+                dead_u8 = np.zeros((band_h, out_w), dtype=np.uint8)
+                dead_rim_u8 = np.zeros((band_h, out_w), dtype=np.uint8)
+                tex_field = np.zeros((band_h, out_w), dtype=np.float32)
+                gran_weight = np.zeros((band_h, out_w), dtype=np.float32)
+
+                rim_thick = max(1, int(round(1.15 * scale)))
+                dome_levels = ((1.0, 90), (0.80, 165), (0.58, 224), (0.36, 255))
+                any_refract = False
+                any_nl = False
+                any_dead = False
+
+                for i, px, py, z_rel, _sig_i in group:
+                    r_px = max(2.2, float(self._cell_radius[i]) * scale)
+                    aspect = self._cell_elongation(i)
+                    alive = bool(self._cell_alive[i])
+
+                    if not alive:
+                        any_dead = True
+                        # Dead cell: swollen, pale ghost-like phase contrast
+                        y0_b = y0 + sy0 / scale
+                        pts_d, _, _ = self._cell_polygon(i, px, py, r_px * 1.15, aspect, x0, y0_b, scale)
+                        pts_ds = np.rint(pts_d * 4.0).astype(np.int32)
+                        cv2.fillPoly(dead_u8, [pts_ds], 180, lineType=cv2.LINE_AA, shift=2)
+                        cv2.polylines(dead_rim_u8, [pts_ds], True, 200,
+                                      max(1, int(round(0.9 * scale))), lineType=cv2.LINE_AA, shift=2)
+                        continue
+
+                    y0_b = y0 + sy0 / scale
+                    pts, ax_l, ax_s = self._cell_polygon(i, px, py, r_px, aspect, x0, y0_b, scale)
+                    anchor = pts.mean(axis=0).astype(np.float32)
+                    pts_s = np.rint(pts * 4.0).astype(np.int32)
+
+                    # Focus variation relative to active focal plane
+                    z_rel_c = min(z_rel, 1.5)
+                    rim_val = int(round(255 * (1.0 - 0.22 * z_rel_c)))
+                    cv2.fillPoly(mask_u8, [pts_s], 255, lineType=cv2.LINE_AA, shift=2)
+                    cv2.polylines(rim_u8, [pts_s], True, rim_val, rim_thick, lineType=cv2.LINE_AA, shift=2)
+
+                    # 3D optical thickness dome (nested polygons scaled toward deformed centroid)
+                    for sc, lv in dome_levels:
+                        sp = pts_s if sc == 1.0 else np.rint((anchor + sc * (pts - anchor)) * 4.0).astype(np.int32)
+                        cv2.fillPoly(dome_u8, [sp], lv, lineType=cv2.LINE_AA, shift=2)
+
+                    # Suspended cells slightly away from focal plane act as phase microlenses
+                    # with a bright refractile center
+                    if z_rel_c > 0.35:
+                        any_refract = True
+                        refr_amp = int(round(min(255.0, 255.0 * (z_rel_c - 0.30) / 0.70)))
+                        inner_pts = np.rint((anchor + 0.56 * (pts - anchor)) * 4.0).astype(np.int32)
+                        cv2.fillPoly(refract_u8, [inner_pts], refr_amp, lineType=cv2.LINE_AA, shift=2)
+
+                    # Internal nucleus + dark nucleolus (shifts slightly downstream &
+                    # elongates smoothly with viscoelastic trap strain)
+                    focus_vis = max(0.10, 1.0 - 0.68 * min(z_rel, 1.32))
+                    strain_i = float(self._cell_trap_strain[i])
+                    ang_i = float(self._cell_deform_angle[i])
+                    shift_px = float(self._cell_nuc_shift[i]) * r_px
+                    nox = px + float(self._nuc_offset_x[i]) * ax_l * 0.6 + shift_px * math.cos(ang_i)
+                    noy = py + float(self._nuc_offset_y[i]) * ax_s * 0.6 + shift_px * math.sin(ang_i)
+                    nr_lf = max(1.0, ax_l * 0.46 * (1.0 + 0.24 * strain_i))
+                    nr_sf = max(1.0, ax_s * 0.46 * (1.0 - 0.16 * strain_i))
+                    cv2.ellipse(
+                        nuc_u8,
+                        (int(round(nox * 4.0)), int(round(noy * 4.0))),
+                        (max(2, int(round(nr_lf * 4.0))), max(2, int(round(nr_sf * 4.0)))),
+                        float(np.degrees(ang_i)),
+                        0, 360, int(round(255 * focus_vis)), -1, cv2.LINE_AA, shift=2,
+                    )
+                    for ang_nl, dist_nl, rfrac_nl in self._cell_nucleoli[i]:
+                        nl_r = rfrac_nl * min(ax_l, ax_s) * 0.55
+                        if nl_r >= 0.7:
+                            any_nl = True
+                            nlx = nox + np.cos(ang_nl) * dist_nl * nr_lf
+                            nly = noy + np.sin(ang_nl) * dist_nl * nr_sf
+                            cv2.circle(
+                                nl_u8,
+                                (int(round(nlx * 4)), int(round(nly * 4))),
+                                max(1, int(round(nl_r * 4))),
+                                int(round(255 * focus_vis)), -1, cv2.LINE_AA, shift=2,
+                            )
+
+                    # Rigid per-cell cytoplasmic granule texture
+                    bx0 = max(0, int(np.floor(pts[:, 0].min())) - 1)
+                    by0 = max(0, int(np.floor(pts[:, 1].min())) - 1)
+                    bx1 = min(out_w, int(np.ceil(pts[:, 0].max())) + 2)
+                    by1 = min(band_h, int(np.ceil(pts[:, 1].max())) + 2)
+                    if bx1 > bx0 and by1 > by0:
+                        ox = int(self._cell_tex_off[i, 0] * tile_n)
+                        oy = int(self._cell_tex_off[i, 1] * tile_n)
+                        ix = (np.arange(bx0, bx1) - int(round(px)) + ox) % tile_n
+                        iy = (np.arange(by0, by1) - int(round(py)) + oy) % tile_n
+                        tex_field[by0:by1, bx0:bx1] = tile[iy[:, None], ix[None, :]]
+                        gran_weight[by0:by1, bx0:bx1] = focus_vis
+
+                inv255 = np.float32(1.0 / 255.0)
+                mask_f = _fast_blur(mask_u8.astype(np.float32) * inv255, 0.42 * scale)
+                dome_f = _fast_blur(dome_u8.astype(np.float32) * inv255, 0.85 * scale) * mask_f
+                rim_f = _fast_blur(rim_u8.astype(np.float32) * inv255, 0.48 * scale)
+                nuc_f = _fast_blur(nuc_u8.astype(np.float32) * inv255, 0.60 * scale) * mask_f
+
+                nuc_rim = np.clip(_fast_blur(nuc_f, 0.85 * scale) - nuc_f, 0.0, None)
+                cyto_gran = tex_field * dome_f * gran_weight * 16.0
+
+                delta = (
+                    -22.0 * dome_f
+                    - 56.0 * rim_f
+                    + 8.0 * nuc_f
+                    - 30.0 * nuc_rim
+                    + cyto_gran
+                )
+                if any_refract:
+                    refract_f = _fast_blur(refract_u8.astype(np.float32) * inv255, 0.90 * scale) * mask_f
+                    delta += 54.0 * refract_f
+                if any_nl:
+                    nl_f = _fast_blur(nl_u8.astype(np.float32) * inv255, 0.38 * scale) * mask_f
+                    delta -= 16.0 * nl_f
+
+                # Luminous outer phase halo from thickness/mask gradient: blur(extra) - extra
+                extra = 0.56 * mask_f + 0.54 * dome_f
+                if any_dead:
+                    dead_f = _fast_blur(dead_u8.astype(np.float32) * inv255, 0.75 * scale)
+                    dead_rim_f = _fast_blur(dead_rim_u8.astype(np.float32) * inv255, 0.60 * scale)
+                    delta += -9.0 * dead_f - 18.0 * dead_rim_f + tex_field * dead_f * 5.0
+                    extra += 0.22 * dead_f
+
+                halo = np.clip(_fast_blur(extra, 1.90 * scale) - extra, 0.0, None)
+                delta += 285.0 * halo
+                return delta
+
+            streak_sigma = self._flow_streak_sigma(scale, getattr(self, "_current_exposure", 50.0))
+            ch_band = ch_allow[sy0:sy1, :]
+
+            for bkey, items in mov_bins.items():
+                delta_mov = render_cell_group(items)
+                if delta_mov is None:
+                    continue
+                if streak_sigma >= 0.25:
+                    delta_mov = self._horizontal_blur(delta_mov, streak_sigma)
+                delta_mov *= ch_band
+                if bkey >= 0:
+                    bin_sigma = float(np.mean([it[4] for it in items]))
+                    delta_mov = _fast_blur(delta_mov, bin_sigma)
+                img[sy0:sy1, :] += delta_mov
+
+            for bkey, items in stat_bins.items():
+                delta_stat = render_cell_group(items)
+                if delta_stat is None:
+                    continue
+                delta_stat *= ch_band
+                if bkey >= 0:
+                    bin_sigma = float(np.mean([it[4] for it in items]))
+                    delta_stat = _fast_blur(delta_stat, bin_sigma)
+                img[sy0:sy1, :] += delta_stat
+
+        # Gentle off-center widefield Köhler illumination vignetting
+        vig = self._get_vignette(out_h, out_w, strength=0.11, center=(-0.08, -0.05))
+        img *= vig
+
+        return np.clip(img, 0, 255).astype(np.uint8)
 
     def _render_bf(self) -> np.ndarray:
-        """Render brightfield with phase-contrast-like optics.
+        """Render brightfield/phase-contrast at full internal resolution."""
+        return self._render_bf_view(
+            0.0, 0.0, float(self.width), self._ih, self._iw, float(self.internal_scale)
+        )
 
-        PDMS walls show bright inner refraction edge.  Cells show dark body
-        with shade-off gradient, bright phase halo, and visible nucleus.
-        Traps rendered as pillar-like constrictions.
-        """
-        s = self.internal_scale
-        ih, iw = self._ih, self._iw
-        bg_pdms = 195   # PDMS substrate (slightly darker than channel)
-        bg_channel = 235  # aqueous medium in channel (bright)
+    def _build_nuc_static(self, x0: float, y0: float, fov_world: float,
+                          out_h: int, out_w: int, scale: float):
+        """Build & cache static DAPI autofluorescence floor (PDMS + aqueous channel + traps)."""
+        key = (round(x0, 2), round(y0, 2), round(fov_world, 2), out_h, out_w)
+        if self._nuc_static_cache is not None and self._nuc_static_cache[0] == key:
+            return self._nuc_static_cache[1]
 
-        img = np.full((ih, iw), bg_pdms, dtype=np.float32)
+        pdms_mask, _, _ = self._build_pdms_mask(x0, y0, fov_world, out_h, out_w, scale)
+        ch_soft = _fast_blur(1.0 - pdms_mask, 1.0 * scale)
+        m_narrow = _fast_blur(pdms_mask, 1.1 * scale)
+        wall_edge = 4.0 * m_narrow * (1.0 - m_narrow)
 
-        iy0, iy1 = self._s(self._channel_y0), self._s(self._channel_y1)
-        img[iy0:iy1, :] = bg_channel
+        pdms_tex = self._sample_world_map(
+            self._pdms_tex_world, x0, y0, fov_world, out_h, out_w
+        )
+        # Subtle PDMS UV autofluorescence (~4.5 ADU) and aqueous media floor (~8.5 ADU)
+        base = 4.2 + 4.4 * ch_soft + 0.30 * pdms_tex * pdms_mask
+        # Subtle PDMS wall absorption band at the interface
+        base *= (1.0 - 0.35 * wall_edge)
+        base = np.clip(base, 0.0, 255.0).astype(np.float32)
 
-        # --- PDMS wall rendering ---
-        # Real PDMS walls: thick dark edge with bright refraction fringe on
-        # channel side.  Wall thickness ~6-8 world px.
-        wall_thick = max(2, 6 * s)
-        fringe_thick = max(1, 3 * s)
+        ch_allow = (1.0 - 0.90 * pdms_mask).astype(np.float32)
+        result = (base, ch_allow)
+        self._nuc_static_cache = (key, result)
+        return result
 
-        # Top wall: dark band then bright fringe below
-        wt0 = max(0, iy0 - wall_thick)
-        img[wt0:iy0, :] = 65   # dark PDMS edge
-        img[iy0:iy0 + fringe_thick, :] = 250  # bright refraction fringe
+    def _render_nuc_view(self, x0: float, y0: float, fov_world: float,
+                         out_h: int, out_w: int, scale: float) -> np.ndarray:
+        """Render realistic DAPI nuclear epifluorescence with 3D dome, chromatin, and PSF."""
+        static_base, ch_allow = self._build_nuc_static(
+            x0, y0, fov_world, out_h, out_w, scale
+        )
+        dz_ch = float(self.focal_plane) - float(self.tissue_z)
+        sigma_ch = self._defocus_sigma(dz_ch)
+        img = _fast_blur(static_base, sigma_ch) if sigma_ch >= 0.3 else static_base.copy()
 
-        # Bottom wall: bright fringe above then dark band
-        wb1 = min(ih, iy1 + wall_thick)
-        img[iy1:wb1, :] = 65
-        img[iy1 - fringe_thick:iy1, :] = 250
+        max_cell_sigma = self._defocus_sigma(abs(dz_ch) + self._cell_z_span_um)
+        pad_world = 22.0 + min(48.0, 2.5 * max_cell_sigma / max(scale, 1e-3))
+        sy0, sy1 = self._channel_y_slice(y0, out_h, scale, pad_world=pad_world)
+        band_h = sy1 - sy0
+        if band_h > 0:
+            tile = self._get_cell_tile(scale)
+            tile_n = tile.shape[0]
+            margin_px = (20.0 + min(48.0, 2.5 * max_cell_sigma / max(scale, 1e-3))) * scale
 
-        # PDMS texture (fine granular pattern from casting + low-freq mottling
-        # from cure/dust at the substrate interface, plus occasional darker
-        # specks for embedded particulate)
-        pdms_rng = np.random.default_rng(self._seed + 777)
-        pdms_noise_w = pdms_rng.normal(0, 2.5, (self.height, self.width))
-        # Low-frequency mottling: blur a coarse noise pattern at world scale
-        coarse_w = pdms_rng.normal(0, 1.0, (self.height // 8, self.width // 8))
-        coarse_w = cv2.resize(coarse_w.astype(np.float32),
-                              (self.width, self.height),
-                              interpolation=cv2.INTER_CUBIC) * 4.0
-        pdms_noise_w = pdms_noise_w + coarse_w
-        if s > 1:
-            pdms_noise = cv2.resize(pdms_noise_w.astype(np.float32), (iw, ih),
-                                    interpolation=cv2.INTER_LINEAR)
-        else:
-            pdms_noise = pdms_noise_w.astype(np.float32)
-        mask_pdms = np.ones((ih, iw), dtype=bool)
-        mask_pdms[iy0:iy1, :] = False
-        img[mask_pdms] += pdms_noise[mask_pdms]
-
-        # Sparse darker specks in the PDMS substrate (dust/embedded debris)
-        n_specks = max(2, (self.width * self.height) // 40000)
-        for _ in range(n_specks):
-            sx = pdms_rng.integers(0, self.width)
-            sy_top_or_bot = pdms_rng.choice([0, 1])
-            if sy_top_or_bot == 0:
-                sy = pdms_rng.integers(0, max(1, self._channel_y0 - 8))
-            else:
-                sy = pdms_rng.integers(min(self.height - 1,
-                                           self._channel_y1 + 8),
-                                       self.height)
-            sr = max(1, int(pdms_rng.uniform(0.6, 1.8) * s))
-            cv2.circle(img, (self._s(sx), self._s(sy)), sr,
-                       float(bg_pdms - pdms_rng.uniform(20, 45)),
-                       -1, cv2.LINE_AA)
-
-        # Channel interior: subtle aqueous noise (less than PDMS) + a few
-        # tiny floating debris flecks (dust, focus artefacts)
-        ch_noise_w = self._noise_rng.normal(0, 1.5, (self.height, self.width))
-        if s > 1:
-            ch_noise = cv2.resize(ch_noise_w.astype(np.float32), (iw, ih),
-                                  interpolation=cv2.INTER_LINEAR)
-        else:
-            ch_noise = ch_noise_w.astype(np.float32)
-        mask_ch = ~mask_pdms
-        img[mask_ch] += ch_noise[mask_ch]
-
-        n_flecks = max(1, self.width // 256)
-        for _ in range(n_flecks):
-            fx = pdms_rng.integers(0, self.width)
-            fy = pdms_rng.integers(self._channel_y0 + 4,
-                                   self._channel_y1 - 4)
-            fr = max(1, int(pdms_rng.uniform(0.4, 1.0) * s))
-            cv2.circle(img, (self._s(fx), self._s(fy)), fr,
-                       float(bg_channel - pdms_rng.uniform(30, 60)),
-                       -1, cv2.LINE_AA)
-
-        # --- Traps as pillar-like constrictions ---
-        # Real PDMS pillars are SU-8-mould-defined, so they have rounded
-        # corners (mould radius ~1-3 µm) and a graded refractive edge — not
-        # a 1-px hard line.  Render: tapered pillar body (rounded tip,
-        # straight sides at root) with a soft refractive halo on the channel
-        # side and a thin dark contour.
-        trap_rng = np.random.default_rng(self._seed + 1234)
-        for trap in self._traps:
-            tx = self._s(trap["x"])
-            pt = self._s(trap["protrusion_top"])
-            pb = self._s(trap["protrusion_bot"])
-            pw = max(2, 4 * s)  # pillar half-width
-            tip_r = max(2, int(pw * 0.85))  # rounded tip radius
-            halo_w = max(1, int(2 * s))
-
-            # Slight per-trap jitter in stem width to avoid lattice look
-            pw_top = pw + int(trap_rng.normal(0, 0.4 * s))
-            pw_bot = pw + int(trap_rng.normal(0, 0.4 * s))
-            pw_top = max(2, pw_top)
-            pw_bot = max(2, pw_bot)
-
-            # ── Top pillar ──
-            p_top_end = iy0 + pt
-            # Body (straight stem ending before the tip)
-            stem_end_top = max(iy0 + 1, p_top_end - tip_r)
-            cv2.rectangle(img, (tx - pw_top, iy0),
-                          (tx + pw_top, stem_end_top), 75, -1)
-            # Rounded tip
-            cv2.ellipse(img, (tx, stem_end_top),
-                        (pw_top, tip_r), 0, 0, 180, 75, -1, cv2.LINE_AA)
-            # Soft bright refractive halo just below tip (on channel side)
-            cv2.ellipse(img, (tx, p_top_end + halo_w),
-                        (pw_top + halo_w, tip_r + halo_w),
-                        0, 0, 180, 248, halo_w, cv2.LINE_AA)
-            # Thin graded dark contour on body sides (smooth, AA)
-            cv2.line(img, (tx - pw_top, iy0), (tx - pw_top, stem_end_top),
-                     58, max(1, s), cv2.LINE_AA)
-            cv2.line(img, (tx + pw_top, iy0), (tx + pw_top, stem_end_top),
-                     58, max(1, s), cv2.LINE_AA)
-            # Tip contour
-            cv2.ellipse(img, (tx, stem_end_top),
-                        (pw_top, tip_r), 0, 0, 180, 58,
-                        max(1, s), cv2.LINE_AA)
-
-            # ── Bottom pillar (mirror) ──
-            p_bot_start = iy1 - pb
-            stem_start_bot = min(iy1 - 1, p_bot_start + tip_r)
-            cv2.rectangle(img, (tx - pw_bot, stem_start_bot),
-                          (tx + pw_bot, iy1), 75, -1)
-            cv2.ellipse(img, (tx, stem_start_bot),
-                        (pw_bot, tip_r), 0, 180, 360, 75, -1, cv2.LINE_AA)
-            cv2.ellipse(img, (tx, p_bot_start - halo_w),
-                        (pw_bot + halo_w, tip_r + halo_w),
-                        0, 180, 360, 248, halo_w, cv2.LINE_AA)
-            cv2.line(img, (tx - pw_bot, stem_start_bot),
-                     (tx - pw_bot, iy1), 58, max(1, s), cv2.LINE_AA)
-            cv2.line(img, (tx + pw_bot, stem_start_bot),
-                     (tx + pw_bot, iy1), 58, max(1, s), cv2.LINE_AA)
-            cv2.ellipse(img, (tx, stem_start_bot),
-                        (pw_bot, tip_r), 0, 180, 360, 58,
-                        max(1, s), cv2.LINE_AA)
-
-        # --- Phase-contrast cells ---
-        for alive_pass in (False, True):
+            nuc_bins: dict[int, list] = {}
             for i in range(self.n_cells):
-                if self._cell_alive[i] != alive_pass:
+                px = (self._cell_x[i] - x0) * scale
+                py = (self._cell_y[i] - y0) * scale - sy0
+                if not (-margin_px <= px <= out_w + margin_px and -margin_px <= py <= band_h + margin_px):
                     continue
-                cx = self._s(self._cell_x[i])
-                cy = self._s(self._cell_y[i])
-                r = max(2, self._s(self._cell_radius[i]))
+                dz_cell = self._cell_dz_um(i)
+                z_rel = abs(dz_cell) / self._cell_z_span_um
+                sig_i = self._defocus_sigma(dz_cell)
+                bkey = self._defocus_bin_key(sig_i)
+                nuc_bins.setdefault(bkey, []).append((i, px, py, z_rel, sig_i))
 
-                if not (0 <= cx < iw and iy0 < cy < iy1):
-                    continue
+            streak_sigma = self._flow_streak_sigma(scale, getattr(self, "_current_exposure", 50.0))
+            ch_band = ch_allow[sy0:sy1, :]
 
-                # Flow-induced elongation
-                aspect = self._cell_elongation(i)
+            for bkey, items in nuc_bins.items():
+                sharp_f = np.zeros((band_h, out_w), dtype=np.float32)
+                soft_f = np.zeros((band_h, out_w), dtype=np.float32)
+                nl_f = np.zeros((band_h, out_w), dtype=np.float32)
+                foci_f = np.zeros((band_h, out_w), dtype=np.float32)
+                tex_f = np.zeros((band_h, out_w), dtype=np.float32)
+                any_sharp = False
+                any_soft = False
+                any_nl = False
+                any_foci = False
 
-                if not self._cell_alive[i]:
-                    # Dead cell: faint, swollen, no halo, blebbed outline
-                    dead_r = int(r * 1.15)
-                    if aspect > 1.05:
-                        axes = (int(dead_r * aspect), dead_r)
-                        cv2.ellipse(img, (cx, cy), axes, 0, 0, 360,
-                                    205.0, -1, cv2.LINE_AA)
-                        cv2.ellipse(img, (cx, cy), axes, 0, 0, 360,
-                                    195.0, max(1, s), cv2.LINE_AA)
+                for i, px, py, z_rel, _sig_i in items:
+                    r_px = max(2.0, float(self._cell_radius[i]) * scale)
+                    aspect = self._cell_elongation(i)
+                    strain_i = float(self._cell_trap_strain[i])
+                    ang_i = float(self._cell_deform_angle[i])
+                    tilt_deg = float(np.degrees(ang_i))
+                    z_rel_c = min(z_rel, 1.5)
+                    dst = sharp_f if z_rel_c < 0.52 else soft_f
+                    if z_rel_c < 0.52:
+                        any_sharp = True
                     else:
-                        cv2.circle(img, (cx, cy), dead_r, 205.0, -1, cv2.LINE_AA)
-                        cv2.circle(img, (cx, cy), dead_r, 195.0,
-                                   max(1, s), cv2.LINE_AA)
-                    continue
+                        any_soft = True
 
-                # --- Alive cell: phase-contrast rendering ---
-                # Halo width scales with cell size (larger cells → wider halos)
-                halo_w = max(1, int(1.5 * s + r * 0.15))
-                body_val = 55 if self._cell_trapped[i] else 65
+                    if not self._cell_alive[i]:
+                        pr = max(1.5, r_px * 0.40)
+                        cv2.circle(
+                            dst,
+                            (int(round(px * 4)), int(round(py * 4))),
+                            max(1, int(round(pr * 4))),
+                            232.0, -1, cv2.LINE_AA, shift=2,
+                        )
+                        continue
 
-                # Smooth shade-off: 5-band radial gradient from dark edge
-                # to lighter center (real PC shade-off is continuous)
-                shade_bands = [
-                    (1.00, body_val),
-                    (0.80, body_val + 8),
-                    (0.60, body_val + 18),
-                    (0.40, body_val + 26),
-                    (0.20, body_val + 32),
-                ]
+                    nuc_aspect = 1.0 + 0.55 * (aspect - 1.0) + 0.35 * strain_i
+                    nr = max(2.0, r_px * 0.54)
+                    ax_l = max(2.0, nr * (nuc_aspect ** 0.58))
+                    ax_s = max(1.6, nr * (nuc_aspect ** -0.26))
 
-                # Per-cell texture rng for organelle / cytoplasm speckle
-                ctex = np.random.default_rng(self._cell_texture_seed[i])
+                    shift_px = float(self._cell_nuc_shift[i]) * r_px
+                    cx = px + float(self._nuc_offset_x[i]) * ax_l * 0.35 + shift_px * math.cos(ang_i)
+                    cy = py + float(self._nuc_offset_y[i]) * ax_s * 0.35 + shift_px * math.sin(ang_i)
 
-                if aspect > 1.05:
-                    ax_long = int(r * aspect)
-                    ax_short = r
+                    peak = float(np.clip(self._cell_intensity[i] * self._cell_dapi_gain[i], 95.0, 235.0))
+                    if z_rel_c >= 0.52:
+                        peak *= (1.0 - 0.16 * (z_rel_c - 0.50))
 
-                    # Bright halo (wider perpendicular to long axis).  Use AA
-                    # ellipse with a stroke; let the OpticalPipeline blur
-                    # handle the soft refractive falloff.
-                    halo_axes = (ax_long + halo_w, ax_short + halo_w + max(1, s))
-                    cv2.ellipse(img, (cx, cy), halo_axes, 0, 0, 360,
-                                250.0, halo_w, cv2.LINE_AA)
+                    # Smooth 3D lens-shaped optical dome (nested subpixel ellipses)
+                    for frac, mult in ((1.0, 0.48), (0.74, 0.78), (0.45, 1.00)):
+                        cv2.ellipse(
+                            dst,
+                            (int(round(cx * 4.0)), int(round(cy * 4.0))),
+                            (max(2, int(round(ax_l * frac * 4.0))), max(2, int(round(ax_s * frac * 4.0)))),
+                            tilt_deg, 0, 360, float(peak * mult), -1, cv2.LINE_AA, shift=2,
+                        )
 
-                    # Smooth shade-off bands (outer → inner)
-                    for frac, val in shade_bands:
-                        ba = (max(1, int(ax_long * frac)),
-                              max(1, int(ax_short * frac)))
-                        cv2.ellipse(img, (cx, cy), ba, 0, 0, 360,
-                                    float(val), -1, cv2.LINE_AA)
+                    for ang_nl, dist_nl, rfrac_nl in self._cell_nucleoli[i]:
+                        nl_r = rfrac_nl * min(ax_l, ax_s) * 0.65
+                        if nl_r >= 0.7:
+                            any_nl = True
+                            nx = cx + np.cos(ang_nl) * dist_nl * ax_l * 0.7
+                            ny = cy + np.sin(ang_nl) * dist_nl * ax_s * 0.7
+                            cv2.circle(
+                                nl_f,
+                                (int(round(nx * 4)), int(round(ny * 4))),
+                                max(1, int(round(nl_r * 4))),
+                                0.38, -1, cv2.LINE_AA, shift=2,
+                            )
 
-                    # Soft nucleus: smaller, lower-contrast, off-centre.
-                    # Real PC nucleus has only ~5-8 grey-level contrast vs
-                    # cytoplasm, not a hard 15-level dip.
-                    nuc_r = max(1, int(r * 0.35))
-                    nox = int(self._nuc_offset_x[i] * r * aspect)
-                    noy = int(self._nuc_offset_y[i] * r)
-                    nuc_val = body_val - 8
-                    cv2.ellipse(img, (cx + nox, cy + noy),
-                                (max(1, int(nuc_r * aspect * 0.8)), nuc_r),
-                                0, 0, 360, float(nuc_val), -1, cv2.LINE_AA)
+                    for ang_fc, dist_fc, rfrac_fc, amp_fc in self._cell_foci[i]:
+                        fc_r = rfrac_fc * min(ax_l, ax_s)
+                        if fc_r >= 0.7:
+                            any_foci = True
+                            fx = cx + np.cos(ang_fc) * dist_fc * ax_l * 0.75
+                            fy = cy + np.sin(ang_fc) * dist_fc * ax_s * 0.75
+                            cv2.circle(
+                                foci_f,
+                                (int(round(fx * 4)), int(round(fy * 4))),
+                                max(1, int(round(fc_r * 4))),
+                                float(amp_fc * 1.25), -1, cv2.LINE_AA, shift=2,
+                            )
 
-                    # Cytoplasmic granular speckle (organelles)
-                    if r >= 4:
-                        for _ in range(int(ctex.integers(2, 5))):
-                            ga = ctex.uniform(0, 2 * np.pi)
-                            gr = ctex.uniform(0.4, 0.85) * r
-                            gx = cx + int(gr * np.cos(ga) * aspect)
-                            gy = cy + int(gr * np.sin(ga))
-                            gv = body_val + int(ctex.uniform(-6, 12))
-                            cv2.circle(img, (gx, gy), max(1, int(s * 0.6)),
-                                       float(gv), -1, cv2.LINE_AA)
-                else:
-                    # Round cell — circles
-                    cv2.circle(img, (cx, cy), r + halo_w, 250.0,
-                               halo_w, cv2.LINE_AA)
+                    bx0 = max(0, int(np.floor(cx - ax_l)) - 2)
+                    by0 = max(0, int(np.floor(cy - ax_s)) - 2)
+                    bx1 = min(out_w, int(np.ceil(cx + ax_l)) + 3)
+                    by1 = min(band_h, int(np.ceil(cy + ax_s)) + 3)
+                    if bx1 > bx0 and by1 > by0:
+                        ox = int(self._cell_tex_off[i, 0] * tile_n)
+                        oy = int(self._cell_tex_off[i, 1] * tile_n)
+                        ix = (np.arange(bx0, bx1) - int(round(cx)) + ox) % tile_n
+                        iy = (np.arange(by0, by1) - int(round(cy)) + oy) % tile_n
+                        tex_f[by0:by1, bx0:bx1] = tile[iy[:, None], ix[None, :]]
 
-                    for frac, val in shade_bands:
-                        band_r = max(1, int(r * frac))
-                        cv2.circle(img, (cx, cy), band_r,
-                                   float(val), -1, cv2.LINE_AA)
+                sig = np.zeros((band_h, out_w), dtype=np.float32)
+                if any_sharp:
+                    sig += _fast_blur(sharp_f, 0.80 * scale)
+                if any_soft:
+                    sig += _fast_blur(soft_f, 1.50 * scale)
 
-                    nuc_r = max(1, int(r * 0.35))
-                    nox = int(self._nuc_offset_x[i] * r)
-                    noy = int(self._nuc_offset_y[i] * r)
-                    nuc_val = body_val - 8
-                    cv2.circle(img, (cx + nox, cy + noy), nuc_r,
-                               float(nuc_val), -1, cv2.LINE_AA)
+                if any_sharp or any_soft:
+                    mod = 1.0 + 0.19 * tex_f
+                    if any_nl:
+                        mod -= _fast_blur(nl_f, 0.50 * scale)
+                    if any_foci:
+                        mod += _fast_blur(foci_f, 0.60 * scale)
+                    sig *= np.clip(mod, 0.45, 1.50)
 
-                    # Cytoplasmic granular speckle
-                    if r >= 4:
-                        for _ in range(int(ctex.integers(2, 5))):
-                            ga = ctex.uniform(0, 2 * np.pi)
-                            gr = ctex.uniform(0.4, 0.85) * r
-                            gx = cx + int(gr * np.cos(ga))
-                            gy = cy + int(gr * np.sin(ga))
-                            gv = body_val + int(ctex.uniform(-6, 12))
-                            cv2.circle(img, (gx, gy), max(1, int(s * 0.6)),
-                                       float(gv), -1, cv2.LINE_AA)
+                    if streak_sigma >= 0.4:
+                        sig = self._horizontal_blur(sig, streak_sigma * 0.85)
 
-                    # Trapped cell: extra dark outline from compression
-                    if self._cell_trapped[i]:
-                        cv2.circle(img, (cx, cy), r, 50.0,
-                                   max(1, s), cv2.LINE_AA)
+                    # Widefield epifluorescence out-of-focus nuclear haze
+                    sig += 0.09 * _fast_blur(sig, 5.0 * scale)
+                    sig *= ch_band
+                    if bkey >= 0:
+                        bin_sigma = float(np.mean([it[4] for it in items]))
+                        sig = _fast_blur(sig, bin_sigma)
+                    img[sy0:sy1, :] += sig
 
-        # BF exposure scaling (transmitted light, 2× fluorescence base)
-        # Applied in snap_frame via pipeline
+        # Off-center widefield epifluorescence vignetting
+        vig = self._get_vignette(out_h, out_w, strength=0.16, center=(-0.10, -0.05))
+        img *= vig
 
         return np.clip(img, 0, 255).astype(np.uint8)
 
     def _render_nuc(self) -> np.ndarray:
-        """Render nuclear staining (DAPI-like).
-
-        Real DAPI of mammalian nuclei in microfluidic channels: filled bright
-        body (no bright "envelope ring"), heterogeneous chromatin texture
-        (a handful of bright heterochromatin foci, a few dim regions of
-        euchromatin), 1-2 small dark nucleolar voids (rRNA-rich, low DAPI).
-        Pyknotic (dead) cells are smaller, brighter, more uniform.
-        """
-        s = self.internal_scale
-        ih, iw = self._ih, self._iw
-        img = np.zeros((ih, iw), dtype=np.float32)
-
-        iy0, iy1 = self._s(self._channel_y0), self._s(self._channel_y1)
-
-        # Autofluorescence inside channel (low PDMS + media UV emission +
-        # subtle horizontal striping from advected debris).  Bumped from a
-        # mean=4 floor (invisible) to mean=18 + 6-px sin variation so that
-        # PDMS pillar silhouettes have contrast to read against; also
-        # matches real DAPI-filter empty-channel images which show 8-15%
-        # of dynamic range as background haze, not pure black.
-        # v4: also paint a weaker PDMS-substrate autofluorescence above
-        # and below the channel.  Real PDMS has measurable UV emission
-        # (Piruska et al. Lab Chip 2005, "The autofluorescence of plastic
-        # materials and chips measured under laser irradiation").  Pre-v4
-        # rendered PDMS pure black, making the channel band float against
-        # vacuum — visible giveaway when scanning to 10x.  PDMS autofluor
-        # is ~50% of channel media autofluor for DAPI (PDMS UV emission
-        # is real but less than aqueous media + sample).
-        base_rng = np.random.default_rng(self._seed + 1717)
-        auto_w = self._noise_rng.normal(18, 2.0, (self.height, self.width)).astype(np.float32)
-        # PDMS substrate autofluor (above + below channel) — dimmer floor
-        # with low-frequency mottling matching the BF PDMS texture.
-        pdms_w = base_rng.normal(9.0, 1.5, (self.height, self.width)).astype(np.float32)
-        coarse_pdms = base_rng.normal(0, 1.0, (self.height // 12, self.width // 12)).astype(np.float32)
-        coarse_pdms = cv2.resize(coarse_pdms, (self.width, self.height),
-                                 interpolation=cv2.INTER_CUBIC) * 2.5
-        pdms_w += coarse_pdms
-        auto_w[:self._channel_y0, :] = pdms_w[:self._channel_y0, :]
-        auto_w[self._channel_y1:, :] = pdms_w[self._channel_y1:, :]
-        # Long-wavelength horizontal streaks (advected DNA fragments / dust)
-        x_stripe = 4.0 * np.sin(np.arange(self.width) * 2 * np.pi / 140.0)
-        auto_w[self._channel_y0:self._channel_y1, :] += x_stripe[None, :]
-        if s > 1:
-            auto = cv2.resize(auto_w, (iw, ih), interpolation=cv2.INTER_LINEAR)
-        else:
-            auto = auto_w
-        # Paint everywhere (channel + PDMS) — no channel-only mask now.
-        img[:] = auto
-        # Channel-edge wall-attenuation fringe (real DAPI shows a 2-3 px
-        # darker band right against the wall edge from PDMS absorption).
-        edge_w = max(1, s)
-        img[iy0:iy0 + edge_w, :] *= 0.45
-        img[iy1 - edge_w:iy1, :] *= 0.45
-
-        for i in range(self.n_cells):
-            cx = self._s(self._cell_x[i])
-            cy = self._s(self._cell_y[i])
-
-            if not (0 <= cx < iw and iy0 < cy < iy1):
-                continue
-
-            aspect = self._cell_elongation(i)
-            crng = np.random.default_rng(self._cell_texture_seed[i])
-
-            if not self._cell_alive[i]:
-                # Pyknotic nucleus: small, bright, uniform; faint apoptotic halo
-                r = max(2, self._s(self._cell_radius[i] * 0.42))
-                halo_r = r + max(1, self._s(2))
-                cv2.circle(img, (cx, cy), halo_r, 35.0, -1, cv2.LINE_AA)
-                # Slightly brighter rim (chromatin condensed at periphery)
-                cv2.circle(img, (cx, cy), r, 250.0, -1, cv2.LINE_AA)
-                # Few tiny darker patches inside (chromatin clumps)
-                for _ in range(3):
-                    pa = crng.uniform(0, 2 * np.pi)
-                    pr = crng.uniform(0.1, 0.5) * r
-                    px = cx + int(pr * np.cos(pa))
-                    py = cy + int(pr * np.sin(pa))
-                    cv2.circle(img, (px, py), max(1, s),
-                               225.0, -1, cv2.LINE_AA)
-                continue
-
-            nuc_r = max(3, self._s(self._cell_radius[i] * 0.65))
-            nuc_val = float(min(225, self._cell_intensity[i] * 1.05))
-
-            # Determine elliptical axes
-            if aspect > 1.05:
-                ax_long = max(3, int(nuc_r * aspect * 0.9))
-                ax_short = nuc_r
-            else:
-                ax_long = ax_short = nuc_r
-
-            # ── Filled body (no bright envelope ring) ──
-            # Slight intensity falloff from centre to edge to mimic the
-            # ~Gaussian-ish DAPI body profile, achieved by stacking 3 ellipse
-            # fills at decreasing radii and slightly increasing brightness.
-            body_bands = [
-                (1.00, nuc_val * 0.85),
-                (0.78, nuc_val * 0.95),
-                (0.50, nuc_val * 1.00),
-            ]
-            for frac, val in body_bands:
-                axes = (max(1, int(ax_long * frac)),
-                        max(1, int(ax_short * frac)))
-                cv2.ellipse(img, (cx, cy), axes, 0, 0, 360,
-                            float(min(245, val)), -1, cv2.LINE_AA)
-
-            # ── Heterochromatin foci (bright punctate spots) ──
-            n_foci = int(crng.integers(3, 7))
-            for _ in range(n_foci):
-                fa = crng.uniform(0, 2 * np.pi)
-                fr = crng.uniform(0.15, 0.75) * min(ax_long, ax_short)
-                fx = cx + int(fr * np.cos(fa))
-                fy = cy + int(fr * np.sin(fa))
-                fsize = max(1, int(s * crng.uniform(0.8, 1.6)))
-                bright = float(min(250, nuc_val * crng.uniform(1.10, 1.28)))
-                cv2.circle(img, (fx, fy), fsize, bright, -1, cv2.LINE_AA)
-
-            # ── Euchromatin dim patches (slight darker speckle) ──
-            n_dim = int(crng.integers(2, 4))
-            for _ in range(n_dim):
-                da = crng.uniform(0, 2 * np.pi)
-                dr = crng.uniform(0.1, 0.7) * min(ax_long, ax_short)
-                dx_ = cx + int(dr * np.cos(da))
-                dy_ = cy + int(dr * np.sin(da))
-                dsize = max(1, int(s * crng.uniform(0.6, 1.2)))
-                cv2.circle(img, (dx_, dy_), dsize,
-                           float(nuc_val * crng.uniform(0.65, 0.82)),
-                           -1, cv2.LINE_AA)
-
-            # ── Nucleolar void (1-2 small dark spots, rRNA-rich) ──
-            n_nucleoli = int(crng.choice([1, 1, 2]))
-            for _ in range(n_nucleoli):
-                noff_a = crng.uniform(0, 2 * np.pi)
-                noff_r = crng.uniform(0.05, 0.35) * min(ax_long, ax_short)
-                nx = cx + int(noff_r * np.cos(noff_a))
-                ny = cy + int(noff_r * np.sin(noff_a))
-                nlr = max(1, int(min(ax_long, ax_short) *
-                                 self._nucleolus_r_frac[i] * 0.7))
-                cv2.circle(img, (nx, ny), nlr,
-                           float(nuc_val * 0.50), -1, cv2.LINE_AA)
-
-        # PDMS pillars cast dark silhouettes in DAPI too (same physics: light
-        # blocked by elastomer above the channel — visible as dark constrictions
-        # poking into the bright nuclear stain field).
-        self._paint_pdms_silhouettes(img, fluor_mode=True)
-
-        return np.clip(img, 0, 255).astype(np.uint8)
+        """Render nuclear staining (DAPI) at full internal resolution."""
+        return self._render_nuc_view(
+            0.0, 0.0, float(self.width), self._ih, self._iw, float(self.internal_scale)
+        )
 
     def _paint_pdms_silhouettes(self, img: np.ndarray, fluor_mode: bool = True):
-        """Paint dark silhouettes for trap pillars in fluorescence channels.
+        """Legacy helper retained for API compatibility (traps are now baked into pdms_mask)."""
+        return img
 
-        PDMS pillars partially absorb / scatter excitation + emission light, so
-        in DAPI/fluorescein they appear as visible darker shapes against the
-        bright channel signal — not invisible. Paints pillar bodies at ~30%
-        of local intensity, with a soft refractive AA edge. The wall-edge
-        autofluorescence brightening is rendered separately by the calling
-        function so it tracks the channel signal level.
-        """
-        s = self.internal_scale
-        ih, iw = self._ih, self._iw
-        iy0, iy1 = self._s(self._channel_y0), self._s(self._channel_y1)
-        if not self._traps:
-            return
-        # Use a deterministic per-trap rng matched to BF for shape coherence.
-        trap_rng = np.random.default_rng(self._seed + 1234)
-        for trap in self._traps:
-            tx = self._s(trap["x"])
-            pt = self._s(trap["protrusion_top"])
-            pb = self._s(trap["protrusion_bot"])
-            pw = max(2, 4 * s)
-            tip_r = max(2, int(pw * 0.85))
-            pw_top = max(2, pw + int(trap_rng.normal(0, 0.4 * s)))
-            pw_bot = max(2, pw + int(trap_rng.normal(0, 0.4 * s)))
+    def _build_grad_static(self, x0: float, y0: float, fov_world: float,
+                           out_h: int, out_w: int, scale: float):
+        """Build & cache static fluorescein PDMS base, laminar gradient, and wall optics."""
+        key = (
+            round(x0, 2), round(y0, 2), round(fov_world, 2),
+            out_h, out_w, bool(self.has_gradient),
+            round(float(self._gradient_strength), 4),
+        )
+        if self._grad_static_cache is not None and self._grad_static_cache[0] == key:
+            return self._grad_static_cache[1]
 
-            # Top pillar — paint as dark silhouette overlay
-            p_top_end = iy0 + pt
-            stem_end_top = max(iy0 + 1, p_top_end - tip_r)
-            # Sample local intensity around tip → silhouette is ~30% of it.
-            tip_band = img[max(iy0, stem_end_top - 2): min(ih, p_top_end + 4),
-                           max(0, tx - pw_top - 4): min(iw, tx + pw_top + 4)]
-            local_v = float(tip_band.mean()) if tip_band.size else 0.0
-            sil_v = max(2.0, local_v * 0.30)
-            cv2.rectangle(img, (tx - pw_top, iy0),
-                          (tx + pw_top, stem_end_top), sil_v, -1)
-            cv2.ellipse(img, (tx, stem_end_top),
-                        (pw_top, tip_r), 0, 0, 180, sil_v, -1, cv2.LINE_AA)
-            # Soft edge — slightly brighter rim from refractive scatter
-            rim_v = min(255.0, max(local_v * 0.55, sil_v + 6))
-            cv2.ellipse(img, (tx, stem_end_top),
-                        (pw_top, tip_r), 0, 0, 180, rim_v,
-                        max(1, s), cv2.LINE_AA)
+        pdms_mask, wall_top_px, wall_bot_px = self._build_pdms_mask(
+            x0, y0, fov_world, out_h, out_w, scale
+        )
+        ch_mask = 1.0 - pdms_mask
+        # Soft vertical sidewall roll-off (out-of-focus channel depth)
+        ch_soft = _fast_blur(ch_mask, 1.15 * scale)
+        # Thin dark refraction/meniscus line right at the PDMS-water wall interface
+        m_narrow = _fast_blur(pdms_mask, 1.0 * scale)
+        wall_line = 4.0 * m_narrow * (1.0 - m_narrow)
 
-            # Bottom pillar (mirror)
-            p_bot_start = iy1 - pb
-            stem_start_bot = min(iy1 - 1, p_bot_start + tip_r)
-            tip_band2 = img[max(iy0, p_bot_start - 4): min(ih, stem_start_bot + 2),
-                            max(0, tx - pw_bot - 4): min(iw, tx + pw_bot + 4)]
-            local_v2 = float(tip_band2.mean()) if tip_band2.size else 0.0
-            sil_v2 = max(2.0, local_v2 * 0.30)
-            cv2.rectangle(img, (tx - pw_bot, stem_start_bot),
-                          (tx + pw_bot, iy1), sil_v2, -1)
-            cv2.ellipse(img, (tx, stem_start_bot),
-                        (pw_bot, tip_r), 0, 180, 360, sil_v2, -1, cv2.LINE_AA)
-            rim_v2 = min(255.0, max(local_v2 * 0.55, sil_v2 + 6))
-            cv2.ellipse(img, (tx, stem_start_bot),
-                        (pw_bot, tip_r), 0, 180, 360, rim_v2,
-                        max(1, s), cv2.LINE_AA)
+        # Smooth, low PDMS autofluorescence floor (~3.8 ADU)
+        pdms_tex = self._sample_world_map(
+            self._pdms_tex_world, x0, y0, fov_world, out_h, out_w
+        )
+        pdms_floor = np.clip(3.8 + 0.28 * pdms_tex, 1.0, 9.0) * pdms_mask
 
-    def _render_gradient(self) -> np.ndarray:
-        """Render chemical gradient / reagent concentration (membrane channel).
+        # Patchy wall-scatter factor along x (models slight PDMS wall roughness / TIRF scatter)
+        wx = x0 + (np.arange(out_w, dtype=np.float32) + 0.5) / scale
+        wx_idx = np.clip(wx, 0.0, self.width - 1.001)
+        i0 = wx_idx.astype(np.int32)
+        fr = wx_idx - i0
+        sc_x = (
+            self._wall_scatter_mod[i0] * (1.0 - fr)
+            + self._wall_scatter_mod[np.minimum(i0 + 1, self.width - 1)] * fr
+        )
 
-        Three regimes:
-        - perfusion active → 1D advection-diffusion field (rendered with
-          channel-width modulation, advection ripples, shot noise, soft
-          wavefront from extra render-side Gaussian smoothing).
-        - has_gradient → top→bottom linear ramp with shot noise + subtle
-          horizontal advection streaks (real fluorescein under flow shows
-          intensity striping, not a perfectly smooth ramp).
-        - default → low PDMS+media autofluorescence (~25 counts) so the
-          channel band is at least visible against PDMS, matching real
-          fluorescein-filter empty channels.
+        # Distance into PDMS outside top & bottom walls (for optical scatter decay)
+        py = np.arange(out_h, dtype=np.float32)[:, None]
+        d_out_top = np.maximum(0.0, (wall_top_px[None, :] - py) / max(scale, 1e-3))
+        d_out_bot = np.maximum(0.0, (py - wall_bot_px[None, :]) / max(scale, 1e-3))
+        d_out = np.minimum(d_out_top, d_out_bot)
+        # Exponential optical scatter decay in PDMS (~7 world px characteristic length)
+        scatter_decay = np.exp(-d_out / 7.5) * pdms_mask * sc_x[None, :]
 
-        v4: PDMS substrate above and below the channel now has a low
-        autofluorescence floor too (~7 cnt with mottling).  Pre-v4 left
-        PDMS regions completely black (mean=4 counts world-wide), so the
-        channel band floated against vacuum.  Real PDMS-on-glass devices
-        in 488/525 fluorescein filter sets show a measurable PDMS floor
-        a few percent of the channel signal (Piruska et al. Lab Chip 2005).
+        # Precompute steady laminar gradient or empty-channel dye field (when not perfusing)
+        wy = y0 + (np.arange(out_h, dtype=np.float32) + 0.5) / scale
+        u_y = np.clip((wy - self._channel_y0) / max(1.0, float(self.channel_width)), 0.0, 1.0)
+        x_frac = np.clip(wx / max(1.0, float(self.width)), 0.0, 1.0)
 
-        In all regimes, trap pillars cast dark silhouettes (light absorbed).
-        """
-        ih, iw = self._ih, self._iw
-        s = self.internal_scale
-        img = np.zeros((ih, iw), dtype=np.float32)
-
-        iy0, iy1 = self._s(self._channel_y0), self._s(self._channel_y1)
-        ch_width_int = iy1 - iy0
-
-        # v4: PDMS substrate autofluorescence (above + below channel band).
-        # Lower than channel signal, with low-frequency mottling matching
-        # the BF PDMS texture.  Painted first so channel signal renders on
-        # top.
-        pdms_rng = np.random.default_rng(self._seed + 9090)
-        pdms_w = pdms_rng.normal(7.0, 1.2, (self.height, self.width)).astype(np.float32)
-        coarse = pdms_rng.normal(0, 1.0, (self.height // 12, self.width // 12)).astype(np.float32)
-        coarse = cv2.resize(coarse, (self.width, self.height),
-                            interpolation=cv2.INTER_CUBIC) * 1.8
-        pdms_w += coarse
-        pdms_w = np.clip(pdms_w, 0, None)
-        if s > 1:
-            pdms_int = cv2.resize(pdms_w, (iw, ih), interpolation=cv2.INTER_LINEAR)
+        if self.has_gradient:
+            # Authentic Y-junction laminar co-flow diffusion profile:
+            # top (u=0) = low dye, bottom (u=1) = high dye; diffusion zone subtly
+            # broadens along the flow axis x from inlet (left) to outlet (right).
+            w_diff = 0.24 + 0.16 * x_frac[None, :]
+            sig_prof = 0.5 * (1.0 + np.tanh((u_y[:, None] - 0.48) / w_diff))
+            # Blend 60% diffusive sigmoid + 40% linear so top->bottom stays
+            # smoothly monotonic across the full channel width
+            conc = 0.60 * sig_prof + 0.40 * u_y[:, None]
+            # Very subtle laminar streamlines (parallel to flow)
+            sl_rng = np.random.default_rng(self._seed + 555)
+            sl_raw = sl_rng.standard_normal((self.channel_width, 1)).astype(np.float32)
+            sl_raw = cv2.GaussianBlur(sl_raw, (1, 9), 2.0).flatten()
+            sl_y = np.interp(u_y * (self.channel_width - 1), np.arange(self.channel_width), sl_raw)
+            streamlines = 1.0 + 0.025 * sl_y[:, None] * (0.8 + 0.2 * np.cos(x_frac[None, :] * np.pi))
+            base_int = 212.0 * float(self._gradient_strength)
+            dye_ch = (base_int * conc * streamlines + 9.0) * ch_soft
         else:
-            pdms_int = pdms_w
-        img[:iy0, :] = pdms_int[:iy0, :]
-        img[iy1:, :] = pdms_int[iy1:, :]
+            # Empty channel: subtle media autofluorescence (~20 ADU) vs dark PDMS
+            dye_ch = (19.5 + 1.5 * np.sin(x_frac[None, :] * 2.0 * np.pi)) * ch_soft
+
+        result = (
+            pdms_mask, ch_soft, wall_line, pdms_floor.astype(np.float32),
+            scatter_decay.astype(np.float32), dye_ch.astype(np.float32),
+            u_y.astype(np.float32), wx.astype(np.float32),
+        )
+        self._grad_static_cache = (key, result)
+        return result
+
+    def _render_grad_view(self, x0: float, y0: float, fov_world: float,
+                          out_h: int, out_w: int, scale: float) -> np.ndarray:
+        """Render realistic fluorescein epifluorescence (gradient, perfusion, or empty)."""
+        (
+            pdms_mask, ch_soft, wall_line, pdms_floor,
+            scatter_decay, static_dye_ch, u_y, wx,
+        ) = self._build_grad_static(x0, y0, fov_world, out_h, out_w, scale)
 
         if self._perfusion_enabled and self._reagent_field is not None:
-            # Render an advection-diffusion concentration field with visible
-            # shot-noise ripples and a softened wavefront.
-            rf_row = self._reagent_field.copy().astype(np.float32)
-            # Extra render-side smoothing of the wavefront (the upwind scheme
-            # produces a sharp edge that visually looks like a step function;
-            # broaden it to ~6 world-px FWHM).
-            if rf_row.max() > 0.05:
-                rf_row = cv2.GaussianBlur(rf_row.reshape(1, -1),
-                                          (9, 1), 2.5).flatten()
-            rf_int = cv2.resize(
-                rf_row.reshape(1, -1), (iw, 1),
-                interpolation=cv2.INTER_LINEAR
-            ).flatten()
-            # Channel signal: bright reagent + low PDMS autofluorescence floor
-            base_signal = rf_int * 195 + 18
-            # Tiny y-modulation: parabolic profile (slightly brighter mid-channel
-            # because optical section is thicker at centre)
-            y_idx = np.arange(iy0, iy1)
-            y_rel = (y_idx - 0.5 * (iy0 + iy1 - 1)) / max(1, ch_width_int / 2)
-            y_mod = (1.0 - 0.18 * y_rel ** 2)[:, None]  # column vector
-            band = base_signal[None, :] * y_mod
-            # Advection ripples — low-frequency cosine streaks moving with flow,
-            # only where reagent is present
-            ripple_rng = np.random.default_rng(self._seed + 4242)
-            ripple = (
-                3.0 * np.cos(2 * np.pi * (np.arange(iw) - self.time * 4.0 * s) / (24 * s))
-                * (rf_int > 0.05)
-            )
-            band = band + ripple[None, :]
-            # Shot-noise (Poisson-like) scaled with sqrt of intensity
-            sigma_shot = 0.18 * np.sqrt(np.maximum(band, 1.0))
-            band = band + ripple_rng.normal(0, 1.0, band.shape) * sigma_shot
-            img[iy0:iy1, :] = band
-        elif self.has_gradient:
-            # Top→bottom linear ramp + flow-induced horizontal striping
-            base_int = 180.0 * float(self._gradient_strength)
-            grad_rng = np.random.default_rng(self._seed + 555)
-            for y in range(iy0, iy1):
-                frac = (y - iy0) / max(1, ch_width_int - 1)
-                img[y, :] = frac * base_int + 12  # +12 baseline floor
-            # Horizontal advection streaks (laminar flow stretches concentration
-            # variations into long stripes parallel to flow direction)
-            stripe_seed = grad_rng.normal(0, 1.0, ch_width_int)
-            stripe_amp = base_int * 0.05  # ~5% modulation
-            stripes = stripe_seed[:, None] * stripe_amp
-            # Replicate across x with slight long-wavelength variation
-            x_var = 1.0 + 0.4 * np.cos(np.arange(iw) * 2 * np.pi / (180 * s))
-            img[iy0:iy1, :] += stripes * x_var[None, :]
-            # Shot noise scaled with intensity
-            sigma_shot = 0.20 * np.sqrt(np.maximum(img[iy0:iy1, :], 1.0))
-            img[iy0:iy1, :] += grad_rng.normal(0, 1.0, (ch_width_int, iw)) * sigma_shot
+            # Dynamic advection-diffusion wavefront with parabolic Taylor-Aris
+            # dispersion curvature (center leads slightly, walls lag)
+            rf_row = self._reagent_field.astype(np.float32)
+            if rf_row.max() > 0.02:
+                rf_row = cv2.GaussianBlur(rf_row.reshape(1, -1), (9, 1), 2.5).flatten()
+            y_rel = (u_y - 0.5) * 2.0  # [-1, 1]
+            # Effective x lags near walls by up to ~6 world px
+            lag_x = 6.0 * (y_rel ** 2)
+            x_sample = np.clip(wx[None, :] + lag_x[:, None], 0.0, self.width - 1.001)
+            xi = x_sample.astype(np.int32)
+            xf = x_sample - xi
+            conc = rf_row[xi] * (1.0 - xf) + rf_row[np.minimum(xi + 1, self.width - 1)] * xf
+            # Subtle parabolic optical thickness modulation across channel depth
+            y_mod = (1.0 - 0.14 * (y_rel ** 2))[:, None]
+            dye_ch = (conc * 205.0 * y_mod + 12.0) * ch_soft
         else:
-            # Empty channel — PDMS+media baseline autofluorescence (~25 counts,
-            # ~10% of dynamic range so channel is visible against PDMS).
-            base_rng = np.random.default_rng(self._seed + 777)
-            band_base = 22.0 + 4.0 * np.sin(np.arange(iw) * 2 * np.pi / (160 * s))
-            img[iy0:iy1, :] = band_base[None, :]
-            sigma_shot = 0.6  # constant low shot-noise floor
-            img[iy0:iy1, :] += base_rng.normal(0, sigma_shot, (ch_width_int, iw))
+            dye_ch = static_dye_ch.copy()
 
-        # Trap pillars cast dark silhouettes in fluorescence
-        self._paint_pdms_silhouettes(img, fluor_mode=True)
+        # Cell negative-contrast dye exclusion shadows (channel-band ROI, depth-aware):
+        dz_ch = float(self.focal_plane) - float(self.tissue_z)
+        sigma_ch = self._defocus_sigma(dz_ch)
+        max_cell_sigma = self._defocus_sigma(abs(dz_ch) + self._cell_z_span_um)
+        pad_world = 16.0 + min(48.0, 2.5 * max_cell_sigma / max(scale, 1e-3))
+        sy0, sy1 = self._channel_y_slice(y0, out_h, scale, pad_world=pad_world)
+        band_h = sy1 - sy0
+        excl_total = None
+        if band_h > 0:
+            margin_px = (18.0 + min(48.0, 2.5 * max_cell_sigma / max(scale, 1e-3))) * scale
+            excl_bins: dict[int, list] = {}
+            for i in range(self.n_cells):
+                px = (self._cell_x[i] - x0) * scale
+                py = (self._cell_y[i] - y0) * scale - sy0
+                if not (-margin_px <= px <= out_w + margin_px and -margin_px <= py <= band_h + margin_px):
+                    continue
+                sig_i = self._defocus_sigma(self._cell_dz_um(i))
+                bkey = self._defocus_bin_key(sig_i)
+                excl_bins.setdefault(bkey, []).append((i, px, py, sig_i))
 
-        # Channel-wall absorption: thin dark band immediately at the wall edge
-        # (PDMS edge attenuates signal — real fluorescence channels show a 2-3
-        # px dark fringe right against each wall).
-        edge_w = max(1, s)
-        if iy0 < ih:
-            img[iy0:iy0 + edge_w, :] *= 0.55
-        if iy1 - 1 >= 0:
-            img[iy1 - edge_w:iy1, :] *= 0.55
+            if excl_bins:
+                streak_sigma = self._flow_streak_sigma(scale, getattr(self, "_current_exposure", 50.0))
+                excl_total = np.zeros((band_h, out_w), dtype=np.float32)
+                for bkey, items in excl_bins.items():
+                    excl_u8 = np.zeros((band_h, out_w), dtype=np.uint8)
+                    for i, px, py, _sig_i in items:
+                        r_w = float(self._cell_radius[i])
+                        r_px = max(2.0, r_w * scale)
+                        aspect = self._cell_elongation(i)
+                        y0_b = y0 + sy0 / scale
+                        pts, _, _ = self._cell_polygon(i, px, py, r_px, aspect, x0, y0_b, scale)
+                        depth_frac = min(1.0, 0.30 + 0.70 * (r_w / 10.5))
+                        if not self._cell_alive[i]:
+                            depth_frac *= 0.50
+                        cv2.fillPoly(
+                            excl_u8, [np.rint(pts * 4.0).astype(np.int32)],
+                            int(round(255 * depth_frac)), lineType=cv2.LINE_AA, shift=2,
+                        )
+                    bin_sigma = 0.0 if bkey < 0 else float(np.mean([it[3] for it in items]))
+                    eff_sigma = float(np.hypot(1.65 * scale, bin_sigma)) if bin_sigma >= 0.3 else 1.65 * scale
+                    excl_f = _fast_blur(excl_u8.astype(np.float32) * (1.0 / 255.0), eff_sigma)
+                    if streak_sigma >= 0.4:
+                        excl_f = self._horizontal_blur(excl_f, streak_sigma * 0.85)
+                    excl_total += excl_f
+                np.clip(excl_total, 0.0, 1.2, out=excl_total)
 
-        # Optical-train read-noise on top of everything (low constant)
-        noise_w = self._noise_rng.normal(0, 2.0, (self.height, self.width)).astype(np.float32)
-        if s > 1:
-            noise = cv2.resize(noise_w, (iw, ih), interpolation=cv2.INTER_LINEAR)
-        else:
-            noise = noise_w
-        img += noise
+        if sigma_ch < 0.3 and excl_total is not None:
+            dye_ch[sy0:sy1, :] *= (1.0 - 0.23 * excl_total)
+
+        # Optical wall scatter / reflection glow bleeding gently into adjacent PDMS
+        # Compute only in the vertical band around the channel + scatter decay
+        gy0, gy1 = self._channel_y_slice(y0, out_h, scale, pad_world=28.0)
+        img = pdms_floor.copy()
+        if gy1 > gy0:
+            dye_band = dye_ch[gy0:gy1, :]
+            wall_glow = _fast_blur(dye_band, 5.5 * scale) * 0.25 * scatter_decay[gy0:gy1, :]
+            haze = 0.06 * _fast_blur(dye_band, 7.0 * scale) * ch_soft[gy0:gy1, :]
+            img[gy0:gy1, :] += dye_band + haze + wall_glow
+        # Subtle dark refraction line right at the PDMS-water wall interface
+        img *= (1.0 - 0.34 * wall_line)
+
+        if sigma_ch >= 0.3:
+            img = _fast_blur(img, sigma_ch)
+            if excl_total is not None:
+                img[sy0:sy1, :] *= (1.0 - 0.23 * excl_total)
+
+        # Off-center widefield epifluorescence illumination vignetting
+        vig = self._get_vignette(out_h, out_w, strength=0.22, center=(-0.14, -0.06))
+        img *= vig
 
         return np.clip(img, 0, 255).astype(np.uint8)
+
+    def _render_gradient(self) -> np.ndarray:
+        """Render chemical gradient / reagent concentration at full internal resolution."""
+        return self._render_grad_view(
+            0.0, 0.0, float(self.width), self._ih, self._iw, float(self.internal_scale)
+        )
 
     def _apply_slm_release(self, mask: np.ndarray):
         """Release trapped cells that are illuminated by SLM mask.
@@ -1147,8 +2055,23 @@ class MicrofluidicsSim(SimBase):
             val = int(mask[my, mx]) if mask.ndim == 2 else int(mask[my, mx, 0])
             if val >= self._slm_release_threshold:
                 self._cell_trapped[i] = False
-                # Push cell downstream past the trap
-                self._cell_x[i] += 20 + self._cell_radius[i]
+                self._cell_trap_idx[i] = -1
+                r_i = float(self._cell_radius[i])
+                # Push cell cleanly downstream past the nearest trap (zero pillar overlap)
+                nearest_trap = min(
+                    self._traps,
+                    key=lambda t: abs(float(t["x"]) - float(self._cell_x[i])),
+                ) if self._traps else None
+                if nearest_trap is not None:
+                    max_pw = max(nearest_trap["pw_top"], nearest_trap["pw_bot"])
+                    nx_rel = float(nearest_trap["x"]) + max_pw + r_i + 10.0
+                    ny_rel = float(nearest_trap["gap_y_mid"])
+                else:
+                    nx_rel = float(self._cell_x[i]) + 20.0 + r_i
+                    ny_rel = float(self._cell_y[i])
+                nx_rel, ny_rel = self._project_outside_solids(nx_rel, ny_rel, r_i + 0.5)
+                self._cell_x[i] = nx_rel
+                self._cell_y[i] = ny_rel
                 self._release_events.append({
                     "cell_idx": int(i),
                     "cell_type": self._cell_type[i],
@@ -1158,84 +2081,64 @@ class MicrofluidicsSim(SimBase):
                 })
 
     def _render_for_mode(self, mode):
+        """Render directly into viewport resolution for the active FOV & objective."""
+        x0, y0, fov_world, out_h, out_w, scale = self._current_fov()
+        self._rendered_viewport_ready = True
+        self._defocus_applied_in_render = True
         if mode == 1:
-            return self._render_nuc()
+            return self._render_nuc_view(x0, y0, fov_world, out_h, out_w, scale)
         elif mode == 2:
-            return self._render_gradient()
-        return self._render_bf()
+            return self._render_grad_view(x0, y0, fov_world, out_h, out_w, scale)
+        return self._render_bf_view(x0, y0, fov_world, out_h, out_w, scale)
 
+    def _crop_fov(self, full):
+        """Return pre-cropped viewport frame directly, or fall back to SimBase._crop_fov."""
+        if self._rendered_viewport_ready:
+            self._rendered_viewport_ready = False
+            return full
+        return super()._crop_fov(full)
 
     def _handle_mask(self, mask):
         """Release trapped cells illuminated by SLM mask."""
         self._apply_slm_release(mask)
 
     def _apply_exposure(self, viewport, exposure, intensity):
-        """Apply motion-streak from finite exposure during flow.
+        """Scale optical signal by exposure & intensity, then add camera shot + read noise.
 
-        Real microscopy: when a cell traverses N camera pixels during a
-        long exposure, it appears as a streak of length N along the flow
-        axis.  Pre-v4 left this as a no-op so cells were always crisp
-        circles regardless of exposure — visible giveaway since at flow=10
-        and exposure=200ms cells should be drawn-out blurs.
-
-        Streak length (camera-px) ≈ flow_speed (world-px/step) × exposure_ms
-        × scale_factor.  We pick scale_factor so a 50ms reference exposure at
-        flow=3 gives ~1 px streak (no perceived motion blur), and 200ms at
-        flow=10 gives ~13 px streak (clearly visible).
-
-        Implementation: directional Gaussian blur along x with sigma equal
-        to half the streak length.  Only applied to phase-contrast (mode 0)
-        so the cell-body image streaks; fluorescence integrates over the
-        full exposure too but motion streaks in fluor are usually less
-        obvious because cells emit while moving (handled by the natural
-        baseline blur).  Channel walls and PDMS are static so the wall
-        edges are deliberately untouched (mask = inside-channel only).
+        Directional motion streaks for flowing cells are already physically
+        integrated in the cell optical delta before compositing onto the static
+        PDMS walls and trapped cells.
         """
-        if exposure <= 0 or self.flow_speed <= 0:
-            return viewport
-        # Reference: flow=3, exp=50ms → no blur (sigma < 0.4)
-        streak_px = self.flow_speed * exposure * 0.0013  # 50*3*0.0013 = 0.20
-        sigma = max(0.0, streak_px - 0.5)
-        if sigma < 0.4:
-            return viewport
-        sigma = min(sigma, 18.0)  # cap to avoid wiping the image
-        # Mask: only blur inside the channel (walls + PDMS stay sharp).
-        # viewport may be uint8 or float; preserve dtype via float32 op.
-        h, w = viewport.shape[:2]
-        # Channel y-range in viewport coords — _crop_fov has already cropped
-        # so we must compute from camera_offset + objective FOV scale.
-        # Simpler: blur the whole image then mask back the wall band.
-        # In practice the wall band is tiny (~3 px) and blurring it horizontally
-        # doesn't change its appearance; we only need to NOT blur the PDMS.
-        # Mode 0 only — for fluorescence, signal already smooth.
-        if self.mode != 0:
-            return viewport
-        out = viewport.astype(np.float32)
-        # Horizontal-only Gaussian: ksize must be odd
-        ksize = int(sigma * 6) | 1
-        ksize = max(3, min(ksize, 99))
-        blurred = cv2.GaussianBlur(out, (ksize, 1), sigma)
-        # Build a mask of "inside channel": locate the bright fringe rows.
-        # Easier: detect by intensity — true PDMS substrate is darker (~195) than
-        # in-channel (~235) but with phase-contrast features that drop to ~50.
-        # Use a row-mean threshold to find the channel band rows in viewport.
-        row_max = out.max(axis=1)
-        # In-channel rows have peak >= 245 (bright halos); pure-PDMS rows < 240.
-        in_ch = row_max >= 245
-        if in_ch.any():
-            # Smooth the mask boundary by 1 row to avoid hard banding
-            in_ch_idx = np.where(in_ch)[0]
-            y0 = max(0, in_ch_idx.min() + 2)  # skip the bright fringe row
-            y1 = min(h, in_ch_idx.max() - 1)
-            if y1 > y0:
-                out[y0:y1, :] = blurred[y0:y1, :]
+        scale = max(0.0, (float(exposure) / 50.0) * float(intensity))
+        f = viewport.astype(np.float32) * scale
+
+        if self.mode == 0:
+            # Transmitted-light brightfield/phase-contrast: higher photon flux -> cleaner SNR
+            read_std = 1.6
+            photon_gain = 8.0
+        elif self.mode == 1:
+            # DAPI epifluorescence: moderate shot + read noise
+            read_std = 1.8
+            photon_gain = 3.5
         else:
-            out = blurred
-        return np.clip(out, 0, 255).astype(viewport.dtype)
+            # Fluorescein epifluorescence: realistic widefield shot + read noise
+            read_std = 1.8
+            photon_gain = 3.8
+
+        noise = self._noise_rng.standard_normal(f.shape, dtype=np.float32)
+        std = np.sqrt(read_std * read_std + np.maximum(f, 0.0) / photon_gain)
+        f += noise * std
+        return np.clip(f, 0, 255).astype(viewport.dtype)
 
     def _apply_defocus(self, img):
-        """Microfluidics skips defocus blur."""
-        return img
+        """Apply optical defocus blur (already applied depth-aware in _render_*_view)."""
+        if self._defocus_applied_in_render:
+            self._defocus_applied_in_render = False
+            return img
+        sigma = self._defocus_sigma(float(self.focal_plane) - float(self.tissue_z))
+        if sigma < 0.3:
+            return img
+        return np.clip(_fast_blur(img.astype(np.float32), sigma), 0, 255).astype(img.dtype)
 
     def get_ground_truth(self) -> dict:
         """Return ground truth for grading."""

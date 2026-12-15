@@ -1,9 +1,9 @@
 """PollenTubeSim — apical tip-growth backend.
 
-Simulates ~8-15 germinating pollen tubes growing from grains at the
-left edge of a 512x512 world.  Each tube extends along its heading at
-an *oscillatory* growth rate (period ~25 sim-steps, modelling the
-~30-60 s growth oscillations reported by Pierson 1996, Holdaway-Clarke
+Simulates ~8-15 germinating pollen tubes growing from organically scattered
+pollen grains near the left side of a 512x512 world.  Each tube extends along
+its heading at an *oscillatory* growth rate (period ~25 sim-steps, modelling
+the ~30-60 s growth oscillations reported by Pierson 1996, Holdaway-Clarke
 1997, Cárdenas 2008 in lily / tobacco / Arabidopsis pollen).
 
 A *tip-focused Ca2+ gradient* is the canonical readout — cytoplasmic
@@ -14,8 +14,15 @@ PRECEDES the growth-rate peak), matching the Holdaway-Clarke 1997
 phase shift.
 
 Channels:
-  - mode 0 (brightfield): tubes visible as pale shafts against bright bg
-  - mode 1 (calcium):     dark bg + bright Gaussian tip + faint shaft
+  - mode 0 (brightfield): phase-contrast / brightfield transmitted light with
+                          sculpted exine grains, translucent refractive tube
+                          walls, apical clear-zone, granular cytoplasmic
+                          vesicles/amyloplasts, callose plugs, phase halos,
+                          uneven illumination, and agar debris
+  - mode 1 (calcium):     YC3.6 / GCaMP widefield fluorescence with bright
+                          tip-focused apical dome gradient decaying smoothly
+                          into granular shank fluorescence, out-of-focus glow,
+                          faint grain exine autofluorescence, and sCMOS noise
 
 Drug response via Perfusion device:
   - state 4 ("Drug")   = latrunculin-B  (cytoskeleton inhibitor)
@@ -46,6 +53,7 @@ import cv2
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.backends.pollen_tube.render import PollenTubeRenderer
 
 
 class PollenTubeSim(SimBase):
@@ -54,12 +62,7 @@ class PollenTubeSim(SimBase):
     # Frame-driven (NOT wall-clock-driven) to keep tip growth bound to
     # snap count, not real time elapsed. With ``continuous=False`` the
     # realtime engine doesn't auto-start, and ``auto_step=True``
-    # advances one sim-step per snap_frame. This makes the timelapse
-    # GT (80 sim-steps for 80 frames) line up with the agent's MDA
-    # regardless of how long they probe / edit / queue-wait between
-    # serve and connect (reported by agent in ch660 — pre-MDA wall-
-    # clock probes were accelerating tubes off-FOV under wall-clock-
-    # driven mode).
+    # advances one sim-step per snap_frame.
     continuous = False
 
     def __init__(
@@ -75,7 +78,7 @@ class PollenTubeSim(SimBase):
         growth_rate_jitter: float = 0.25,        # per-tube growth-rate spread
         oscillation_period_steps: float = 25.0,  # sim-step period of growth/Ca cycle
         oscillation_amplitude: float = 0.55,     # +/- fraction of base rate
-        tube_width_px: float = 3.0,              # tube outer diameter (world px)
+        tube_width_px: float = 7.5,              # tube outer diameter (world px)
         ca_decay_length_px: float = 12.0,        # tip-gradient e-folding distance
         ca_baseline: float = 0.18,               # baseline shaft Ca (fraction of peak)
         ca_phase_lead: float = np.pi / 2,        # tip-Ca leads growth by ~90 deg
@@ -104,39 +107,99 @@ class PollenTubeSim(SimBase):
         self._heading_jitter = heading_jitter_rad
         self._heading_curve_amp = heading_curvature
 
-        # ── Per-tube state ─────────────────────────────────────────
-        # Grain (origin) anchored along left edge; heading roughly +x.
-        margin = 30
-        ys = np.linspace(margin, world_size - margin, n_tubes)
-        ys = ys + self.rng.uniform(-15, 15, n_tubes)
-        self._grain_x = np.full(n_tubes, 18.0)
-        self._grain_y = np.clip(ys, margin, world_size - margin)
-        # Initial tip = grain + small forward stub so it's visible right away
-        self._tip_x = self._grain_x + self.rng.uniform(8, 16, n_tubes)
-        self._tip_y = self._grain_y.copy()
-        self._heading = self.rng.uniform(-0.35, 0.35, n_tubes)  # mostly +x
-        self._curve_omega = self.rng.uniform(-1, 1, n_tubes) * heading_curvature
-        # Per-tube growth-rate baseline
+        # ── Per-grain morphology ───────────────────────────────────
+        self._grain_rx = self.rng.uniform(13.5, 17.2, n_tubes)
+        self._grain_ry = self._grain_rx * self.rng.uniform(0.69, 0.83, n_tubes)
+        self._grain_angle = self.rng.uniform(-0.85, 0.85, n_tubes)
+
+        # Precompute 48-pt sculpted exine silhouette per grain (world px)
+        phi = np.linspace(0.0, 2.0 * np.pi, 48, endpoint=False)
+        self._grain_contour_x = np.empty((n_tubes, 48), dtype=np.float32)
+        self._grain_contour_y = np.empty((n_tubes, 48), dtype=np.float32)
+        for i in range(n_tubes):
+            p1 = self.rng.uniform(0.0, 2.0 * np.pi)
+            p2 = self.rng.uniform(0.0, 2.0 * np.pi)
+            n_lobes = int(self.rng.integers(14, 21))
+            mod = (
+                1.0
+                + 0.042 * np.sin(n_lobes * phi + p1)
+                + 0.028 * np.cos(5.0 * phi + p2)
+            )
+            lx = self._grain_rx[i] * mod * np.cos(phi)
+            ly = self._grain_ry[i] * mod * np.sin(phi)
+            ca, sa = np.cos(self._grain_angle[i]), np.sin(self._grain_angle[i])
+            self._grain_contour_x[i] = (ca * lx - sa * ly).astype(np.float32)
+            self._grain_contour_y[i] = (sa * lx + ca * ly).astype(np.float32)
+
+        # Per-tube outer diameter, wall undulation phase, reporter expression
+        self._tube_widths = tube_width_px * self.rng.uniform(0.90, 1.12, n_tubes)
+        self._wall_phase = self.rng.uniform(0.0, 2.0 * np.pi, n_tubes)
+        self._expr = np.clip(
+            np.exp(self.rng.normal(0.0, 0.14, n_tubes)), 0.78, 1.28
+        )
+
+        # ── Per-tube spatial placement (organic left-zone scatter) ─
+        margin_y = 34.0
+        x_lo = 26.0
+        x_hi = min(118.0, world_size * 0.24)
+        ys_base = np.linspace(margin_y, world_size - margin_y, n_tubes)
+        y_span = (world_size - 2.0 * margin_y) / max(n_tubes, 1)
+        min_sep = min(38.0, 0.85 * y_span)
+
+        grain_x = np.empty(n_tubes, dtype=np.float64)
+        grain_y = np.empty(n_tubes, dtype=np.float64)
+        for i in range(n_tubes):
+            best_x = float(self.rng.uniform(x_lo, x_hi))
+            best_y = float(np.clip(
+                ys_base[i] + self.rng.uniform(-0.42 * y_span, 0.42 * y_span),
+                margin_y, world_size - margin_y,
+            ))
+            for _ in range(25):
+                cand_x = float(self.rng.uniform(x_lo, x_hi))
+                cand_y = float(np.clip(
+                    ys_base[i] + self.rng.uniform(-0.45 * y_span, 0.45 * y_span),
+                    margin_y, world_size - margin_y,
+                ))
+                if i == 0:
+                    best_x, best_y = cand_x, cand_y
+                    break
+                dists = np.hypot(grain_x[:i] - cand_x, grain_y[:i] - cand_y)
+                if float(dists.min()) >= min_sep:
+                    best_x, best_y = cand_x, cand_y
+                    break
+            grain_x[i] = best_x
+            grain_y[i] = best_y
+
+        self._grain_x = grain_x
+        self._grain_y = grain_y
+
+        # Initial heading mostly +x with organic fan-out
+        self._heading = self.rng.uniform(-0.34, 0.34, n_tubes)
+        self._curve_omega = self.rng.uniform(-1.0, 1.0, n_tubes) * heading_curvature
+
+        # Per-tube growth-rate baseline & oscillation phase
         self._base_rate = self.rng.normal(
             base_growth_rate_px, growth_rate_jitter, n_tubes
         ).clip(0.4, base_growth_rate_px * 2.0)
-        # Random per-tube oscillation phase
-        self._osc_phase = self.rng.uniform(0, 2 * np.pi, n_tubes)
-        # Tube length in world-px (for reporting)
+        self._osc_phase = self.rng.uniform(0.0, 2.0 * np.pi, n_tubes)
+
+        # Build initial emerging stubs from each grain
+        self._tip_x = np.empty(n_tubes, dtype=np.float64)
+        self._tip_y = np.empty(n_tubes, dtype=np.float64)
+        self._paths: list[list[tuple[float, float]]] = []
+        self._path_s: list[list[float]] = []
+        self._arc_len = np.zeros(n_tubes, dtype=np.float64)
+        self._callose_plugs: list[list[float]] = [[] for _ in range(n_tubes)]
+        self._next_plug_s = self.rng.uniform(68.0, 96.0, n_tubes)
+
+        for i in range(n_tubes):
+            self._init_stub(i)
+
         self._length = np.linalg.norm(
             np.stack([self._tip_x - self._grain_x, self._tip_y - self._grain_y]),
             axis=0,
         )
-        # Centreline path: list-per-tube of (x, y) points for rendering shaft.
-        # Start with grain + initial tip so v1 has a visible stub.
-        self._paths: list[list[tuple[float, float]]] = [
-            [(float(self._grain_x[i]), float(self._grain_y[i])),
-             (float(self._tip_x[i]), float(self._tip_y[i]))]
-            for i in range(n_tubes)
-        ]
-        # Per-tube last instantaneous growth rate (for reporting)
         self._last_rate = np.zeros(n_tubes)
-        # Stalled mask (tip hit a wall)
         self._stalled = np.zeros(n_tubes, dtype=bool)
 
         # ── Drug state ─────────────────────────────────────────────
@@ -145,17 +208,48 @@ class PollenTubeSim(SimBase):
         self._osc_scale = 1.0      # mult applied to oscillation amp (BAPTA -> 0)
         self._ca_amp_scale = 1.0   # mult applied to peak Ca intensity (BAPTA dim)
 
-        # ── Optical pipelines ──────────────────────────────────────
+        # ── Viewport-space renderer & fast optics ──────────────────
+        self._renderer = PollenTubeRenderer(world_size, world_size, seed=seed)
+        self._noise_rng = np.random.default_rng(seed + 4099)
+
+        # Keep real OpticalPipeline instances for PSF, vignetting, and full
+        # SimBase compatibility (photobleaching, AO, STED, chromatic, etc.).
+        # Shot+read sensor noise is applied with a fast vectorized Gaussian
+        # approximation in _finalize_output (~0.7 ms vs ~15 ms for rng.poisson).
         self._pipeline[0] = OpticalPipeline(
-            psf_sigma=1.0,
-            noise={"poisson_scale": 1500.0, "gaussian_std": 1.0},
+            psf_sigma=0.65,
+            vignette=0.11,
             rng_seed=seed,
         )
         self._pipeline[1] = OpticalPipeline(
-            psf_sigma=1.1,
-            noise={"poisson_scale": 600.0, "gaussian_std": 1.5},
+            psf_sigma=0.85,
+            vignette=0.09,
             rng_seed=seed + 1,
         )
+
+    def _init_stub(self, i: int) -> None:
+        """Initialize or respawn a short emerging pollen tube stub for grain ``i``."""
+        stub_len = float(self._grain_rx[i] + self.rng.uniform(12.0, 24.0))
+        ang = float(self._heading[i])
+        n_seg = max(6, int(round(stub_len / 2.2)))
+        gx, gy = float(self._grain_x[i]), float(self._grain_y[i])
+        dx = np.cos(ang) * (stub_len / n_seg)
+        dy = np.sin(ang) * (stub_len / n_seg)
+        ds = float(np.hypot(dx, dy))
+
+        pts = [(gx + k * dx, gy + k * dy) for k in range(n_seg + 1)]
+        s_list = [k * ds for k in range(n_seg + 1)]
+        if i < len(self._paths):
+            self._paths[i] = pts
+            self._path_s[i] = s_list
+        else:
+            self._paths.append(pts)
+            self._path_s.append(s_list)
+        self._tip_x[i] = pts[-1][0]
+        self._tip_y[i] = pts[-1][1]
+        self._arc_len[i] = s_list[-1]
+        self._callose_plugs[i] = []
+        self._next_plug_s[i] = float(self.rng.uniform(68.0, 96.0))
 
     # ──────────────────────────────────────────────────────────
     # Drug coupling (Perfusion device)
@@ -208,38 +302,40 @@ class PollenTubeSim(SimBase):
         new_tip_x = self._tip_x + dx
         new_tip_y = self._tip_y + dy
 
-        # Stall on world edge — but RESPAWN when stalled, so a long
-        # wall-clock idle (e.g. queue-wait between serve and agent
-        # connect) doesn't permanently strand all tubes at the FOV
-        # corners.  When a tube hits an edge, it gets a fresh start
-        # at its grain (a new pollen tube emerging from the same
-        # gametophyte).  Heading + oscillation phase re-randomised
-        # so we don't immediately re-strike the same edge.
-        margin = 6
+        # Respawn tube when its tip reaches the world edge
+        margin = 8.0
         hit = (
             (new_tip_x <= margin) | (new_tip_x >= self.width - margin)
             | (new_tip_y <= margin) | (new_tip_y >= self.height - margin)
         )
         if hit.any():
             for i in np.where(hit)[0]:
-                new_tip_x[i] = self._grain_x[i] + self.rng.uniform(8, 16)
-                new_tip_y[i] = self._grain_y[i]
-                self._heading[i] = self.rng.uniform(-0.35, 0.35)
-                self._osc_phase[i] = self.rng.uniform(0, 2 * np.pi)
-                self._paths[i] = [
-                    (float(self._grain_x[i]), float(self._grain_y[i])),
-                    (float(new_tip_x[i]), float(new_tip_y[i])),
-                ]
+                self._heading[i] = float(self.rng.uniform(-0.34, 0.34))
+                self._osc_phase[i] = float(self.rng.uniform(0.0, 2.0 * np.pi))
+                self._init_stub(int(i))
+                new_tip_x[i] = self._tip_x[i]
+                new_tip_y[i] = self._tip_y[i]
+
         new_tip_x = np.clip(new_tip_x, margin, self.width - margin)
         new_tip_y = np.clip(new_tip_y, margin, self.height - margin)
-        # Stalled mask is now transient — clear after respawn so the
-        # tube grows again immediately next step.
         self._stalled = np.zeros(self.n_tubes, dtype=bool)
 
-        # Append to per-tube paths every step (cheap; tubes < 500 points)
+        # Append to per-tube paths & spawn mature callose plugs behind tip
         for i in range(self.n_tubes):
+            if hit[i]:
+                continue
             if rate[i] > 1e-3:
-                self._paths[i].append((float(new_tip_x[i]), float(new_tip_y[i])))
+                px_prev, py_prev = self._paths[i][-1]
+                nx, ny = float(new_tip_x[i]), float(new_tip_y[i])
+                ds = float(np.hypot(nx - px_prev, ny - py_prev))
+                if ds > 1e-4:
+                    self._arc_len[i] += ds
+                    self._paths[i].append((nx, ny))
+                    self._path_s[i].append(float(self._arc_len[i]))
+                    # Form periodic callose plugs well behind the growing apex
+                    if self._arc_len[i] >= self._next_plug_s[i] + 55.0:
+                        self._callose_plugs[i].append(float(self._next_plug_s[i]))
+                        self._next_plug_s[i] += float(self.rng.uniform(75.0, 108.0))
 
         self._tip_x = new_tip_x
         self._tip_y = new_tip_y
@@ -253,100 +349,54 @@ class PollenTubeSim(SimBase):
         self._time += dt
 
     # ──────────────────────────────────────────────────────────
-    # Rendering
+    # Viewport-space rendering (fast, scale-independent)
     # ──────────────────────────────────────────────────────────
 
+    def _viewport_params(self) -> tuple[tuple[float, float], float, tuple[int, int]]:
+        """Compute ``((origin_x, origin_y), scale, (out_h, out_w))`` matching SimBase."""
+        out_w, out_h = self.viewport_width, self.viewport_height
+        obj = self.current_objectiv
+        fov_world = float(self._FOV_MAP.get(obj, min(512, self.width)))
+        cx_world = float(int(self.camera_offset[0] + self._drift_accumulator[0]) + out_w // 2)
+        cy_world = float(int(self.camera_offset[1] + self._drift_accumulator[1]) + out_h // 2)
+        half = fov_world * 0.5
+        x0 = max(0.0, min(cx_world - half, float(self.width) - fov_world))
+        y0 = max(0.0, min(cy_world - half, float(self.height) - fov_world))
+        scale = out_w / fov_world
+        return (x0, y0), scale, (out_h, out_w)
+
     def _render_for_mode(self, mode: int) -> np.ndarray:
-        s = self.internal_scale
-        H, W = self.height * s, self.width * s
-        thick = max(1, int(self._tube_width * s * 0.5) * 2 - 1)  # odd
-        ca_amp_pulse = (
-            0.5
-            + 0.5 * self._osc_scale
-            * np.sin(self._osc_phase + self._ca_phase_lead)
-        ) * self._ca_amp_scale  # in [0, 1]
-
+        origin, scale, shape = self._viewport_params()
         if mode == 0:
-            # Brightfield: pale tubes on bright bg, dark grain dots.
-            img = np.full((H, W), 230, dtype=np.float32)
-            self._draw_shafts(img, scale=s, thickness=thick,
-                              line_intensity=185, edge_intensity=155)
-            self._draw_grains(img, scale=s, intensity=120)
-            self._draw_tip_caps(img, scale=s, intensity=170,
-                                thickness=thick)
-            return img
+            return self._renderer.render_brightfield(self, origin, scale, shape)
+        return self._renderer.render_calcium(self, origin, scale, shape)
 
-        # Calcium channel: dark bg + faint shafts + bright tip Gaussians.
-        img = np.full((H, W), 4, dtype=np.float32)
-        # Faint shaft: scaled by baseline + small phase modulation
-        for i in range(self.n_tubes):
-            shaft_intensity = 18 + 30 * self._ca_base * self._ca_amp_scale
-            self._draw_one_shaft(
-                img, i, scale=s, thickness=thick,
-                line_intensity=float(shaft_intensity),
-                edge_intensity=float(shaft_intensity * 0.5),
-            )
-        # Tip Gaussians
-        for i in range(self.n_tubes):
-            self._draw_tip_gradient(
-                img, i, scale=s,
-                peak=180.0 * float(ca_amp_pulse[i]) + 28.0,
-            )
-        return img
+    def _crop_fov(self, full: np.ndarray) -> np.ndarray:
+        """Pass viewport-sized renders through without redundant crop/resize."""
+        if full.shape[0] == self.viewport_height and full.shape[1] == self.viewport_width:
+            return full
+        return super()._crop_fov(full)
 
-    def _draw_shafts(self, img, *, scale, thickness, line_intensity,
-                     edge_intensity):
-        for i in range(self.n_tubes):
-            self._draw_one_shaft(
-                img, i, scale=scale, thickness=thickness,
-                line_intensity=float(line_intensity),
-                edge_intensity=float(edge_intensity),
-            )
+    def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
+        """Apply realistic fast sCMOS read+shot noise & hot pixels."""
+        gray = viewport if viewport.ndim == 2 else cv2.cvtColor(viewport, cv2.COLOR_BGR2GRAY)
+        f = gray.astype(np.float32)
+        exp_ratio = float(getattr(self, "_current_exposure", 50.0)) / 50.0
 
-    def _draw_one_shaft(self, img, i, *, scale, thickness, line_intensity,
-                        edge_intensity):
-        path = self._paths[i]
-        if len(path) < 2:
-            return
-        pts = np.array([(x * scale, y * scale) for (x, y) in path],
-                       dtype=np.int32)
-        # Outer (thicker) stroke = wall edge, inner (thinner) = lumen colour
-        outer = max(thickness + 2, thickness)
-        cv2.polylines(img, [pts], False, edge_intensity, outer, cv2.LINE_AA)
-        cv2.polylines(img, [pts], False, line_intensity, thickness, cv2.LINE_AA)
+        if self.mode == 0:
+            read_std = 1.25
+            photon_k = 0.14
+        else:
+            read_std = 1.65
+            photon_k = 0.36
+            # Subtle camera hot pixels (dark current grows with exposure)
+            idx, amp = self._renderer.get_hot_pixels(f.shape)
+            f.reshape(-1)[idx] += amp * max(exp_ratio, 0.1)
+            f += 2.0  # sCMOS black-level offset
 
-    def _draw_grains(self, img, *, scale, intensity):
-        r = max(2, int(4 * scale))
-        for i in range(self.n_tubes):
-            cx = int(self._grain_x[i] * scale)
-            cy = int(self._grain_y[i] * scale)
-            cv2.circle(img, (cx, cy), r, float(intensity), -1, cv2.LINE_AA)
-
-    def _draw_tip_caps(self, img, *, scale, intensity, thickness):
-        # Round dome cap at the tip — a tiny circle slightly brighter than shaft.
-        r = max(2, int(self._tube_width * scale * 0.45))
-        for i in range(self.n_tubes):
-            cx = int(self._tip_x[i] * scale)
-            cy = int(self._tip_y[i] * scale)
-            cv2.circle(img, (cx, cy), r, float(intensity), -1, cv2.LINE_AA)
-
-    def _draw_tip_gradient(self, img, i, *, scale, peak):
-        """Gaussian Ca2+ blob centred on tip, decay = ca_decay_length_px."""
-        sigma_internal = self._ca_decay * scale * 0.6
-        # Render footprint: 3-sigma box
-        r = int(3 * sigma_internal)
-        cx = int(self._tip_x[i] * scale)
-        cy = int(self._tip_y[i] * scale)
-        x0 = max(0, cx - r)
-        x1 = min(img.shape[1], cx + r + 1)
-        y0 = max(0, cy - r)
-        y1 = min(img.shape[0], cy + r + 1)
-        if x1 <= x0 or y1 <= y0:
-            return
-        ys, xs = np.mgrid[y0:y1, x0:x1]
-        d2 = (xs - cx) ** 2 + (ys - cy) ** 2
-        blob = peak * np.exp(-d2 / (2.0 * sigma_internal ** 2))
-        img[y0:y1, x0:x1] = np.maximum(img[y0:y1, x0:x1], blob)
+        noise = self._noise_rng.standard_normal(f.shape, dtype=np.float32)
+        f += noise * (read_std + photon_k * np.sqrt(np.maximum(f, 0.0)))
+        return np.clip(f, 0.0, 255.0).astype(np.uint8)
 
     # ──────────────────────────────────────────────────────────
     # Ground-truth API
