@@ -13,3 +13,4 @@ venv/
 .DS_Store
 *.ipynb_checkpoints/
 examples/*.mp4
+docs/gallery/movies/
