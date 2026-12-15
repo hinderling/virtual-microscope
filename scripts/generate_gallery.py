@@ -52,12 +52,20 @@ def _dynamics_badge(continuous: bool) -> str:
 def generate_md(
     results: list[tuple[str, list[str]]],
     backend_info: dict[str, dict],
+    movies_dir: Path | None = None,
 ) -> str:
     """Build gallery.md content from render results and BACKEND_INFO."""
     lines = ["# Virtual Microscope — Backend Gallery\n"]
-    lines.append(
-        f"Showcase images and short description for **{len(results)}** backends.\n"
+    has_movies = movies_dir is not None and any((movies_dir / f"{n}.mp4").exists() for n, _ in results)
+    subtitle = (
+        f"Showcase images, movies, and short descriptions for **{len(results)}** backends.\n"
+        if has_movies
+        else (
+            f"Showcase images and short descriptions for **{len(results)}** backends. "
+            "Run `python scripts/generate_movies.py` locally to render showcase MP4 movies.\n"
+        )
     )
+    lines.append(subtitle)
     # Legend
     lines.append(
         f"Dynamics: {_dynamics_badge(True)} {_dynamics_badge(False)}\n"
@@ -96,6 +104,10 @@ def generate_md(
             for f in frame_files
         )
         lines.append(f'<p style="display:flex;gap:4px">{imgs}</p>\n')
+
+        # Showcase movie link (if generated)
+        if movies_dir is not None and (movies_dir / f"{name}.mp4").exists():
+            lines.append(f"**Showcase movie:** [{name}.mp4](gallery/movies/{name}.mp4)\n")
 
         # Badges row
         badges: list[str] = []
@@ -162,6 +174,7 @@ def main():
     parser.add_argument("--backends", default=None, help="Comma-separated list of backends (default: all)")
     parser.add_argument("--seed", type=int, default=0, help="Random seed for showcase images")
     parser.add_argument("--md-only", action="store_true", help="Regenerate gallery.md without re-rendering images")
+    parser.add_argument("--link-movies", action="store_true", help="Include local gallery/movies/*.mp4 links in gallery.md")
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir)
@@ -219,7 +232,8 @@ def main():
             gc.collect()
 
     # Generate gallery.md
-    md_content = generate_md(results, backend_info)
+    movies_dir = (output_dir / "movies") if args.link_movies else None
+    md_content = generate_md(results, backend_info, movies_dir=movies_dir)
     md_path = output_dir.parent / "gallery.md"
     md_path.write_text(md_content)
     print(f"\nGallery written to {md_path}")

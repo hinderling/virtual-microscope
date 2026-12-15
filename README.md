@@ -5,11 +5,11 @@
 A fully simulated microscope platform that generates realistic microscopy images — no hardware required. Each backend simulates a different biological specimen with brightfield, fluorescence, and specialty imaging modes, all compatible with the [pymmcore-plus](https://github.com/pymmcore-plus/pymmcore-plus) device interface. Samples can be perturbed via photo-activation (SLM), temperature shifts, and drug perfusion, making the platform suitable for testing and training closed-loop feedback workflows. See the [feedback control notebook](examples/03_feedback_control.ipynb) for a complete example.
 
 ## Gallery
-**[See the full gallery and description of all 35 backends →](docs/gallery.md)**
+**[See the full gallery and description of all 36 backends →](docs/gallery.md)**
 
 <table>
   <tr>
-    <td align="center" width="33%"><img src="docs/gallery/frames/fucci_04.png" width="100%"><br><b>fucci</b></td>
+    <td align="center" width="33%"><img src="docs/gallery/frames/celegans_01.png" width="100%"><br><b>celegans</b></td>
     <td align="center" width="33%"><img src="docs/gallery/frames/histology_03.png" width="100%"><br><b>histology</b></td>
     <td align="center" width="33%"><img src="docs/gallery/frames/lipid_droplet_04.png" width="100%"><br><b>lipid_droplet</b></td>
   </tr>
@@ -19,6 +19,8 @@ A fully simulated microscope platform that generates realistic microscopy images
     <td align="center" width="33%"><img src="docs/gallery/frames/plant_cell_01.png" width="100%"><br><b>plant_cell</b></td>
   </tr>
 </table>
+
+*Want to preview live timelapses and 3D scans locally? Run `python scripts/generate_movies.py` (requires `ffmpeg`) to render showcase MP4s into `docs/gallery/movies/`.*
 
 ## Installation
 
@@ -123,7 +125,7 @@ core.setProperty("NewExperiment", "Action", "New")
 
 ## Backends
 
-Each of the 35 backends embeds rich documentation in its `BACKEND_INFO` dict (specimen, modality, experiment guide, device effects, key parameters). Access it programmatically:
+Each of the 36 backends embeds rich documentation in its `BACKEND_INFO` dict (specimen, modality, experiment guide, device effects, key parameters). Access it programmatically:
 
 ```python
 from virtual_microscope.backends import describe_backends
@@ -216,7 +218,7 @@ src/virtual_microscope/
 │   │   ├── voronoi.py           # VoronoiSim: Voronoi tessellation tissue
 │   │   └── tissue_dynamics.py   # DynamicVoronoiSim: migration, division, wound healing, hooks
 │   └── cell/
-│       ├── sim.py               # ScatteredCellSim (particle backend)
+│       ├── sim.py               # ScatteredCellSim (optogenetic fibroblast backend)
 │       ├── renderer.py          # Cell cycle rendering (brightfield, nucleus, membrane)
 │       ├── chromatin.py         # Chromatin/chromosome drawing functions
 │       ├── apoptosis.py         # Apoptosis phase rendering
@@ -238,12 +240,12 @@ src/virtual_microscope/
 │   └── nuclear_texture.py       # Textured nuclear rendering
 ├── backends/
 │   ├── __init__.py              # load_backend(), list_backends(), describe_backends()
-│   ├── bacteria/                # one directory per backend (35 total)
+│   ├── bacteria/                # one directory per backend (36 total)
 │   │   ├── __init__.py          #   BACKEND_INFO + create_sim() + setup_bacteria()
 │   │   ├── sim.py               #   BacteriaSim(SimBase)
 │   │   ├── bacteria.cfg         #   device & channel config
 │   │   └── showcase.py          #   gallery image generator
-│   └── .../                     # 34 more backends
+│   └── .../                     # 35 more backends
 ├── devices/
 │   ├── sim_server.py            # SimServer: main pymmcore device adapter
 │   ├── new_experiment.py        # NewExperimentDevice: reset/recreate

@@ -1,6 +1,6 @@
 # Virtual Microscope — Backend Gallery
 
-Showcase images and short description for **35** backends.
+Showcase images and short descriptions for **36** backends. Run `python scripts/generate_movies.py` locally to render showcase MP4 movies.
 
 Dynamics: ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![static](https://img.shields.io/badge/static-CBCBCC)
 Available imaging channels: ![channel](https://img.shields.io/badge/channel-ADD3FF)
@@ -86,6 +86,26 @@ Simulates a crawling C. elegans nematode with sinusoidal body bending. Features 
 
 **Parameters:** `worm_length` (Worm body length in pixels (default 250)) · `worm_width` (Worm body width in pixels (default 18)) · `speed` (Crawling speed in px/s (default 40))
 
+## cleavage_furrow
+
+*Dividing cells in cytokinesis (post-anaphase) — Brightfield + myosin-mRFP fluorescence*
+
+12 dividing cells starting at anaphase + 1 frame.  Each cell has an equatorial actomyosin contractile ring that constricts at ~0.3 px/step (modelling 2-4 um/min ingression per Mabuchi 1994 / Carvalho 2009).  BF channel shows phase-contrast dividing cells pinching smoothly into organic dumbbells with bright phase halos, granular cytoplasm, and reforming daughter nuclei; myosin-mRFP channel shows a faint cortical myosin rim and a bright contractile ring whose intensity peaks mid-ingression then fades at scission (Schroeder 1968).
+
+<p style="display:flex;gap:4px"><img src="gallery/frames/cleavage_furrow_01.png" width="24%"> <img src="gallery/frames/cleavage_furrow_02.png" width="24%"> <img src="gallery/frames/cleavage_furrow_03.png" width="24%"> <img src="gallery/frames/cleavage_furrow_04.png" width="24%"></p>
+
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![myosin](https://img.shields.io/badge/myosin-ADD3FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF)
+
+**Experiment guide:** Acquire a 60-frame timelapse at 10x or 20x.  Detect rings per frame (myosin channel — bright thin ring per cell — is the cleanest readout); link nearest-neighbour and fit a circle/ellipse to read the ring radius.  Per-cell quantities:
+  - ingression rate dR/dt (px/step) from the ring-radius     timeseries
+  - time-to-scission (ring radius < 10% R_equator)
+  - drug response: 100% rate suppression under Perfusion=Drug     (blebbistatin); ~50% reduction under Drug_B (Y-27632).
+  - Q10 ~ 2.3 on rate when Temperature is varied.
+
+**Devices:** Perfusion=Drug — Blebbistatin (myosin II inhibitor): ingression rate -> 0. Rings stall in place; cells do not complete cytokinesis. | Perfusion=Drug_B — Y-27632 (ROCK inhibitor): ingression rate scaled to 0.5x. Cells still divide but more slowly. | Perfusion=Wash — Drug cleared; ingression resumes. | Temperature — Q10 = 2.3, reference 20 deg C (room temp / device default). T=30 -> 2.3x base rate; T=10 -> 0.43x base rate.  Mesophilic actomyosin.
+
+**Parameters:** `n_cells` (Number of dividing cells (default 12)) · `base_ingression_rate_px` (Mean ring-closure rate per step in world px (default 0.30)) · `ingression_rate_jitter` (Per-cell rate spread (default 0.08)) · `ring_initial_fraction` (ring_radius/R_equator at t=0 (default 0.95)) · `scission_fraction` (ring_radius/R_equator threshold for completion (default 0.10)) · `myosin_peak_fraction` (Fraction at which myosin signal peaks (default 0.50)) · `q10` (Temperature Q10 on rate (default 2.3)) · `ref_temperature_c` (Reference temperature for Q10 (default 20)) · `seed` (RNG seed)
+
 ## colony_counter
 
 *Bacterial colony plate (agar) — Brightfield plate imaging*
@@ -142,7 +162,7 @@ Simulates fluorescence in situ hybridisation (FISH) with punctate probe signals 
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Electrode](https://img.shields.io/badge/Electrode-DBC8FF)
 
-**Experiment guide:** Examine fluorescence in situ hybridisation (FISH) signals in an epithelial tissue section. Each nucleus contains punctate probe signals indicating gene copy number. A fraction of cells show amplification (extra copies) or deletion (fewer copies). Useful for training HER2-FISH scoring algorithms.
+**Experiment guide:** Examine fluorescence in situ hybridisation (FISH) signals in an epithelial tissue section. Each nucleus contains punctate probe signals indicating gene copy number. A fraction of cells show amplification (extra copies forming tight HSR clusters) or deletion (fewer copies). Useful for training HER2-FISH scoring algorithms.
 
 **Devices:** Temperature — No biological effect (static specimen); adjusts thermal noise | Perfusion — No biological effect on fixed tissue | Electrode — No biological effect on fixed tissue
 
@@ -150,15 +170,15 @@ Simulates fluorescence in situ hybridisation (FISH) with punctate probe signals 
 
 ## flow_cytometry
 
-*Cell suspension (multi-population) — Flow cytometry scatter + fluorescence*
+*Suspended blood leukocytes in microfluidic sheath flow (lymphocytes, monocytes, granulocytes, doublets, debris) — Imaging flow cytometry (brightfield + FITC/PE epifluorescence)*
 
-Simulates a flow cytometer producing scatter and fluorescence dot-plot images. Generates multi-population event data with FITC and PE channels.
+Simulates an imaging flow cytometer with hydrodynamically focused human blood leukocytes flowing through a microfluidic sheath-flow channel in brightfield and FITC/PE epifluorescence, while collecting FSC/SSC/FL1/FL2 event data.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/flow_cytometry_01.png" width="24%"> <img src="gallery/frames/flow_cytometry_02.png" width="24%"> <img src="gallery/frames/flow_cytometry_03.png" width="24%"> <img src="gallery/frames/flow_cytometry_04.png" width="24%"></p>
 
 ![static](https://img.shields.io/badge/static-CBCBCC) ![scatter](https://img.shields.io/badge/scatter-ADD3FF) ![FITC](https://img.shields.io/badge/FITC-ADD3FF) ![PE](https://img.shields.io/badge/PE-ADD3FF)
 
-**Experiment guide:** Simulates a flow cytometer acquiring scatter and fluorescence events from a mixed cell population. Each snap adds a batch of events to the dot-plot image. Observe distinct populations in FSC/SSC scatter and FITC/PE fluorescence channels. Useful for training gating and clustering algorithms.
+**Experiment guide:** Simulates an imaging flow cytometer acquiring multi-population blood leukocytes flowing through a glass/PDMS microfluidic channel. Each snap images a hydrodynamically focused batch of cells in brightfield (size=FSC, granularity=SSC, population-specific nuclear morphology) or epifluorescence (CD3-FITC surface staining on T lymphocytes, CD14-PE on monocytes) while accumulating FSC-A/FSC-H/SSC/FL1/FL2 event measurements with realistic spillover and doublets for gating and clustering.
 
 **Parameters:** `n_total` (Total events to acquire (default 10000)) · `events_per_snap` (Events added per snap (default 100))
 
@@ -182,29 +202,15 @@ Simulates FUCCI cell-cycle reporter with mCherry-Cdt1 (G1) and mVenus-Geminin (S
 
 *Electrophoresis gel (western, DNA agarose, or Coomassie) — Gel documentation (transillumination / chemiluminescence)*
 
-Simulates a gel electrophoresis documentation system for western or DNA gels. Renders multi-lane band patterns with configurable lane count and gel type.
+Simulates a gel electrophoresis documentation system for western, DNA agarose, or Coomassie SDS-PAGE gels. Renders photorealistic multi-lane band patterns with configurable lane count and gel type.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/gel_doc_01.png" width="24%"> <img src="gallery/frames/gel_doc_02.png" width="24%"> <img src="gallery/frames/gel_doc_03.png" width="24%"> <img src="gallery/frames/gel_doc_04.png" width="24%"></p>
 
 ![static](https://img.shields.io/badge/static-CBCBCC) ![gel-image](https://img.shields.io/badge/gel--image-ADD3FF)
 
-**Experiment guide:** A gel electrophoresis documentation image. View multi-lane band patterns from western blots, DNA agarose gels, or Coomassie-stained protein gels. Navigate the gel with XY stage and zoom with objectives. Useful for training lane-detection and band-quantification pipelines.
+**Experiment guide:** A gel electrophoresis documentation image. View multi-lane band patterns from western blots, DNA agarose gels, or Coomassie-stained protein gels. Navigate the gel with XY stage, adjust exposure/focus, and zoom with objectives. Useful for training lane-detection and band-quantification pipelines.
 
-**Parameters:** `n_lanes` (Number of gel lanes (default 8)) · `gel_type` (Gel type: 'western', 'dna', or 'coomassie' (default 'western'))
-
-## hemocytometer
-
-*Cell suspension in Neubauer counting chamber — Brightfield with trypan blue*
-
-Simulates a hemocytometer counting chamber with trypan-blue viability staining. Supports cell clumps and configurable dilution factor.
-
-<p style="display:flex;gap:4px"><img src="gallery/frames/hemocytometer_01.png" width="24%"> <img src="gallery/frames/hemocytometer_02.png" width="24%"> <img src="gallery/frames/hemocytometer_03.png" width="24%"> <img src="gallery/frames/hemocytometer_04.png" width="24%"></p>
-
-![static](https://img.shields.io/badge/static-CBCBCC) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![trypan-blue](https://img.shields.io/badge/trypan--blue-ADD3FF)
-
-**Experiment guide:** A hemocytometer counting chamber loaded with a cell suspension and trypan-blue viability dye. Live cells exclude the dye and appear bright; dead cells stain blue. Count cells in the grid squares to estimate concentration. Useful for training cell-counting and viability-estimation algorithms.
-
-**Parameters:** `n_cells` (Total cells in the chamber (default 700; ~78 cells/1mm² ≈ 7.8×10⁵/mL pre-dilution)) · `viability` (Fraction of live cells (default 0.85)) · `dilution_factor` (Dilution factor for concentration calculation (default 2))
+**Parameters:** `n_lanes` (Number of gel lanes (default 8)) · `gel_type` (Gel type: 'western', 'dna'/'agarose', or 'coomassie' (default 'western'))
 
 ## histology
 
@@ -264,7 +270,7 @@ Simulates a Giemsa-stained malaria blood smear with intra-erythrocytic Plasmodiu
 
 **Experiment guide:** A Giemsa-stained thin blood smear with intra-erythrocytic Plasmodium parasites at various developmental stages (ring, trophozoite, schizont). Navigate the smear to find infected RBCs and count parasitemia. Useful for training malaria diagnostic algorithms and studying parasite morphology including appliqué (accolé) forms.
 
-**Parameters:** `parasitemia` (Fraction of infected RBCs (default 0.05)) · `n_rbc` (Total red blood cell count (default 2000)) · `hours_per_step` (Hours of parasite development per step (default 2.0))
+**Parameters:** `parasitemia` (Fraction of infected RBCs (default 0.05)) · `n_rbc` (Total red blood cell count (default 5000)) · `hours_per_step` (Hours of parasite development per step (default 2.0))
 
 ## microfluidics
 
@@ -312,19 +318,19 @@ Simulates cultured neurons with branching dendrites and axons. Features MAP2-GFP
 
 ## optogenetic
 
-*Vertex-model epithelial cells with optogenetic actuator — Phase-contrast + epifluorescence*
+*Polarized migrating fibroblasts with PA-Rac1 optogenetic actuator — Phase-contrast + epifluorescence*
 
-Simulates vertex-based cells with optogenetic SLM stimulation driving cell motility. Uses ScatteredCellSim with light-activated morphological responses.
+Simulates polarized migrating fibroblasts with optogenetic PA-Rac1-like SLM stimulation driving directional protrusion, re-polarization, and crawling migration with tethered rear-tail retraction.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/optogenetic_01.png" width="24%"> <img src="gallery/frames/optogenetic_02.png" width="24%"> <img src="gallery/frames/optogenetic_03.png" width="24%"> <img src="gallery/frames/optogenetic_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF)
 
-**Experiment guide:** Vertex-based cells respond to SLM illumination with increased motility and morphological changes. Draw SLM masks to selectively activate cells and observe directed migration. Useful for studying optogenetic control of cell mechanics and collective migration.
+**Experiment guide:** Adherent fibroblasts exhibit front-rear polarity with broad ruffling lamellipodia, ovoid nuclei with nucleoli, perinuclear granules, and contractile trailing tails. Draw SLM illumination masks to locally activate Rac1 protrusion, steer cell polarity, and induce directed crawling migration.
 
-**Devices:** SLM — Activates optogenetic actuator in illuminated cells, increasing contractility and motility
+**Devices:** SLM — Locally activates PA-Rac1 protrusion in illuminated cell margins, steering polarity and crawling motility
 
-**Parameters:** `n_cells` (Number of cells (default 30)) · `world_size` (World size in pixels (default 600)) · `base_radius` (Base cell radius in pixels (default 20))
+**Parameters:** `n_cells` (Number of cells (default 30)) · `world_size` (World size in pixels (default 600)) · `base_radius` (Base cell soma scale in pixels (default 20))
 
 ## organoid
 
@@ -339,20 +345,6 @@ Simulates a 3D organoid cross-section with lumen, wall cells, and optional buddi
 **Experiment guide:** View a cross-section through a 3D organoid with a central lumen, polarised wall cells, and optional budding crypts. E-cadherin highlights cell–cell junctions; DAPI labels nuclei. Track organoid growth and morphogenesis over time. Useful for training organoid segmentation and morphometric analysis pipelines.
 
 **Parameters:** `outer_radius` (Organoid outer radius in pixels (default 120)) · `n_cells` (Number of cells in the organoid wall (default 400)) · `n_buds` (Number of crypt buds (default 0))
-
-## particle
-
-*Generic scattered cells (vertex model) — Phase-contrast + epifluorescence*
-
-Simulates scattered vertex-based cells as generic particles for basic microscopy. Provides phase-contrast, DAPI, and membrane channels.
-
-<p style="display:flex;gap:4px"><img src="gallery/frames/particle_01.png" width="24%"> <img src="gallery/frames/particle_02.png" width="24%"> <img src="gallery/frames/particle_03.png" width="24%"> <img src="gallery/frames/particle_04.png" width="24%"></p>
-
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF)
-
-**Experiment guide:** A generic cell simulation using the vertex-based scattered-cell model. Cells undergo cell-cycle progression with division and apoptosis. Provides phase-contrast, DAPI, and membrane channels as a baseline for testing image-analysis pipelines on simple cell populations.
-
-**Parameters:** `n_cells` (Initial cell count (default 50)) · `world_size` (World size in pixels (default 1500)) · `base_radius` (Base cell radius in pixels (default 20))
 
 ## plant_cell
 
@@ -382,6 +374,26 @@ Simulates a microplate reader producing well-based absorbance or fluorescence he
 
 **Parameters:** `assay_type` (Assay preset: 'viability', 'elisa', 'bradford', etc. (default 'viability'))
 
+## pollen_tube
+
+*Germinating pollen tubes (in vitro tip-growth assay) — Brightfield + GCaMP-like tip Ca2+ fluorescence*
+
+8-15 germinating pollen tubes growing from grains at the left edge of the FOV.  Each tube extends along its heading at an oscillatory rate (period ~25 steps, amplitude +/-55%); tip [Ca2+] oscillates at the same period and leads growth by ~90 deg.  Latrunculin-B (Perfusion=Drug) stalls growth; BAPTA-AM (Perfusion=Drug_B) flattens the Ca2+ oscillation and dims the tip gradient.
+
+<p style="display:flex;gap:4px"><img src="gallery/frames/pollen_tube_01.png" width="24%"> <img src="gallery/frames/pollen_tube_02.png" width="24%"> <img src="gallery/frames/pollen_tube_03.png" width="24%"> <img src="gallery/frames/pollen_tube_04.png" width="24%"></p>
+
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![calcium](https://img.shields.io/badge/calcium-ADD3FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF)
+
+**Experiment guide:** Acquire a 30-100 frame timelapse at 10x or 20x.  Detect tip positions per frame (calcium channel — bright Gaussian at tip — is the clean readout); link nearest-neighbour to track each tube. Per-tube quantities of interest:
+  - extension rate dL/dt (px/step)
+  - oscillation period (autocorrelation of dL/dt or tip-Ca peak)
+  - tip Ca2+ peak vs shaft baseline (gradient strength)
+  - drug response: % growth-rate reduction under Perfusion=Drug,     oscillation suppression under Perfusion=Drug_B.
+
+**Devices:** Perfusion=Drug — Latrunculin-B: tip extension scales to 0.05x base rate (near-stall).  Oscillation persists in growth-rate signal. | Perfusion=Drug_B — BAPTA-AM: tip Ca2+ gradient flattens (oscillation amp -> 0, peak intensity -> 0.35x base).  Growth continues. | Perfusion=Off|Slow|Medium|Fast|Wash — Drug cleared / not active.
+
+**Parameters:** `n_tubes` (Number of pollen tubes (default 10)) · `base_growth_rate_px` (Mean tip extension per step in world px (default 1.4)) · `oscillation_period_steps` (Cycle period (default 25)) · `oscillation_amplitude` (+/- fraction of base rate (default 0.55)) · `tube_width_px` (Tube diameter in world px (default 7.5)) · `ca_decay_length_px` (Tip-gradient e-folding distance (default 12)) · `ca_phase_lead` (Tip-Ca leads growth by this radians (default pi/2)) · `seed` (RNG seed)
+
 ## reaction_diffusion
 
 *Gray–Scott reaction–diffusion system — Pseudo-fluorescence (activator / inhibitor concentration maps)*
@@ -397,6 +409,26 @@ Simulates Gray-Scott reaction-diffusion Turing patterns with activator and inhib
 **Devices:** SLM — Locally perturbs species concentrations in illuminated regions | SLM-Mode — Toggles perturbation target between activator (U) and inhibitor (V)
 
 **Parameters:** `grid_size` (Simulation grid size in pixels (default 512)) · `preset` (Pattern preset: 'waves', 'spots', 'stripes', etc. (default 'waves')) · `F` (Feed rate (default depends on preset)) · `K` (Kill rate (default depends on preset))
+
+## sperm
+
+*Motile mammalian sperm (CASA wet-mount preparation) — Phase-contrast brightfield + epifluorescence (DAPI chromatin)*
+
+Motile mammalian spermatozoa (~30 per FOV) in a wet-mount CASA phase-contrast + DAPI chamber. Pyriform heads with phase halos, acrosomal/post-acrosomal contrast, and 3D tumbling; tapered midpiece-to-end-piece flagella beating at ~6 Hz; progressive curvilinear motility (30-60 µm/s) for WHO VSL/VAP/VCL/LIN/WOB.
+
+<p style="display:flex;gap:4px"><img src="gallery/frames/sperm_01.png" width="24%"> <img src="gallery/frames/sperm_02.png" width="24%"> <img src="gallery/frames/sperm_03.png" width="24%"> <img src="gallery/frames/sperm_04.png" width="24%"></p>
+
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF)
+
+**Experiment guide:** Acquire a 30-100 frame timelapse at 10× or 20×, ~100ms per frame. Detect head centroids per frame, link nearest-neighbor across frames, compute per-track:
+  - VSL = displacement(start→end) / total time
+  - VCL = sum of step distances / total time
+  - VAP = sum of smoothed-path step distances / total time
+  - LIN = VSL / VCL  (1.0 = perfectly straight)
+  - WOB = VAP / VCL  (close to 1.0 = smooth path)
+Per WHO 6th ed thresholds: progressively-motile sperm have VSL > 25 µm/s and LIN > 0.5.
+
+**Parameters:** `n_sperm` (Number of sperm cells (default 30)) · `head_length_px` (Head major axis in world px (default 6)) · `head_width_px` (Head minor axis in world px (default 3)) · `tail_length_px` (Flagellar tail length in world px (default 30)) · `beat_frequency_hz` (Flagellar beat rate (default 6 Hz)) · `forward_speed_range_px` (Per-cell forward velocity range in world px / step (default 3–6)) · `head_wobble_rad` (Per-step heading jitter (default 0.15 rad)) · `seed` (RNG seed)
 
 ## spheroid
 
@@ -460,19 +492,19 @@ Simulates live/dead viability staining with Calcein-AM and Ethidium homodimer-1.
 
 ## volvox
 
-*Volvox carteri (colonial green alga) — Brightfield + epifluorescence*
+*Volvox carteri (colonial green alga) — Brightfield / DIC + epifluorescence*
 
-Simulates a swimming Volvox colony with somatic cells and gonidia. Features SLM phototaxis control with chlorophyll and pherophorin channels.
+Simulates a swimming Volvox carteri colony with 3D spherical somatic cells and internal daughter colonies (gonidia). Features SLM phototaxis control with chlorophyll autofluorescence and pherophorin ECM honeycomb channels.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/volvox_01.png" width="24%"> <img src="gallery/frames/volvox_02.png" width="24%"> <img src="gallery/frames/volvox_03.png" width="24%"> <img src="gallery/frames/volvox_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![chlorophyll](https://img.shields.io/badge/chlorophyll-ADD3FF) ![pherophorin](https://img.shields.io/badge/pherophorin-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF)
 
-**Experiment guide:** Watch a Volvox colony swim and rotate. Somatic cells on the surface beat flagella for locomotion; large gonidia inside develop into daughter colonies. Chlorophyll autofluorescence labels all cells; pherophorin marks the extracellular matrix. SLM phototaxis steers the colony toward or away from light.
+**Experiment guide:** Watch a Volvox carteri colony swim and roll in 3D. Somatic cells on the surface beat flagella for locomotion; large internal gonidia / daughter colonies sit suspended at distinct 3D Z depths inside the translucent gelatinous sphere. Chlorophyll autofluorescence labels cup-shaped chloroplasts and dense daughter colonies; pherophorin marks the extracellular matrix boundary shell and honeycomb compartment lattice. SLM phototaxis steers the colony toward light.
 
 **Devices:** SLM — Directional light cue that steers phototactic swimming toward illuminated region | Temperature — Affects flagellar beat frequency and swimming speed
 
-**Parameters:** `n_somatic` (Number of somatic cells (default 300)) · `n_gonidia` (Number of reproductive gonidia (default 4)) · `colony_radius` (Colony radius in pixels (default 60)) · `swim_speed` (Swimming speed in px/step (default 3.0))
+**Parameters:** `n_somatic` (Number of somatic cells (default 300)) · `n_gonidia` (Number of internal daughter colonies / gonidia (default 6)) · `colony_radius` (Colony radius in pixels (default 60)) · `swim_speed` (Swimming speed in px/step (default 3.0))
 
 ## voronoi
 
