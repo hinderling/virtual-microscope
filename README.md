@@ -151,7 +151,7 @@ class MySim(SimBase):
             width=512, height=512, seed=seed,
             internal_scale=4,
             mode_map={
-                ("TagGFP2(483/506)", "GREEN"): 1,
+                ("TagGFP2(483/506)", "BLUE"): 1,
                 ("SCFP2(434/474)", "UV"): 2,
             },
         )
@@ -258,3 +258,8 @@ src/virtual_microscope/
 ├── _init_standard.py            # load_cfg() — wires everything together
 └── _showcase_utils.py           # Shared helpers for showcase image generation
 ```
+
+## Acknowledgements
+
+- Fluorophore excitation/emission spectra, extinction coefficients, and quantum yields are cross-referenced against [FPbase](https://www.fpbase.org/) (Lambert, T. J., *FPbase: a community-editable fluorescent protein database*, Nature Methods 16, 277–278, 2019).
+- Built on the [pymmcore-plus](https://github.com/pymmcore-plus/pymmcore-plus) microscope device interface.

@@ -123,13 +123,13 @@ class StressGranuleSim(DynamicVoronoiSim):
         self._sg_dirty = False
         mode_id = self.add_channel(
             "granule", sg_img,
-            filter_label="TagGFP2(483/506)", led_label="GREEN",
+            filter_label="TagGFP2(483/506)", led_label="BLUE",
         )
         self._sg_mode_id = mode_id
 
         if core is not None:
             core.defineConfig("Channel", "granule-channel",
-                              "LED", "Label", "GREEN")
+                              "LED", "Label", "BLUE")
             core.defineConfig("Channel", "granule-channel",
                               "Filter Wheel", "Label", "TagGFP2(483/506)")
 

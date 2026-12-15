@@ -70,8 +70,8 @@ class YeastSim(SimBase):
             auto_step=True,
             snaps_per_step=2,
             mode_map={
-                ("SCFP2(434/474)", "UV"): 1,
-                ("TagGFP2(483/506)", "GREEN"): 2,
+                ("Electra1(402/454)", "UV"): 1,
+                ("TagGFP2(483/506)", "BLUE"): 2,
             },
         )
 

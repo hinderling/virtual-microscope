@@ -836,12 +836,12 @@ class LipidDropletSim(DynamicVoronoiSim):
         else:
             mode_id = self.add_channel(
                 "bodipy", ld_img,
-                filter_label="TagGFP2(483/506)", led_label="GREEN",
+                filter_label="TagGFP2(483/506)", led_label="BLUE",
             )
             self._ld_mode_id = mode_id
 
         if core is not None:
-            core.defineConfig("Channel", "bodipy-channel", "LED", "Label", "GREEN")
+            core.defineConfig("Channel", "bodipy-channel", "LED", "Label", "BLUE")
             core.defineConfig("Channel", "bodipy-channel", "Filter Wheel", "Label", "TagGFP2(483/506)")
 
         # Register render, step, and division hooks (avoid duplicates on re-enable)

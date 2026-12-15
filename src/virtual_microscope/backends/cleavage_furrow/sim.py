@@ -169,7 +169,7 @@ class CleavageFurrowSim(SimBase):
             auto_step=True, snaps_per_step=1,
             mode_map={
                 ("Open", "WHITE"): 0,                     # brightfield
-                ("mScarlet3(569/582)", "ORANGE"): 1,      # myosin-mRFP
+                ("mScarlet3(569/592)", "GREEN"): 1,      # myosin-mRFP
             },
         )
 

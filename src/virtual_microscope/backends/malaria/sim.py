@@ -154,7 +154,7 @@ class MalariaSmearSim(SimBase):
             auto_step=False,
             snaps_per_step=2,
             mode_map={
-                ("mScarlet3(569/582)", "ORANGE"): 1,  # chromatin-aid
+                ("mScarlet3(569/592)", "GREEN"): 1,  # chromatin-aid
                 ("miRFP670(642/670)", "RED"): 2,      # RBC-overlay
             },
         )

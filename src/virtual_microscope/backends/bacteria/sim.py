@@ -58,7 +58,7 @@ class BacteriaSim(SimBase):
             seed=seed, internal_scale=internal_scale, fixed_dt=fixed_dt,
             auto_step=True, snaps_per_step=1,
             mode_map={
-                ("TagGFP2(483/506)", "GREEN"): 1,  # GFP
+                ("TagGFP2(483/506)", "BLUE"): 1,  # GFP
                 ("SCFP2(434/474)", "UV"): 2,       # DAPI
             },
         )

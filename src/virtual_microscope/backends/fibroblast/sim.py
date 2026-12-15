@@ -279,7 +279,7 @@ class FibroblastSim(SimBase):
             auto_step=False, snaps_per_step=1,
             mode_map={
                 ("SCFP2(434/474)", "UV"): 1,           # DAPI
-                ("TagGFP2(483/506)", "GREEN"): 2,      # phalloidin
+                ("TagGFP2(483/506)", "BLUE"): 2,      # phalloidin
             },
         )
 

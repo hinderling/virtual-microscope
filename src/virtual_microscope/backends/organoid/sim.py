@@ -112,7 +112,7 @@ class OrganoidSim(SimBase):
             auto_step=False, snaps_per_step=1,
             mode_map={
                 ("SCFP2(434/474)", "UV"): 1,
-                ("TagGFP2(483/506)", "GREEN"): 2,
+                ("TagGFP2(483/506)", "BLUE"): 2,
             },
         )
 

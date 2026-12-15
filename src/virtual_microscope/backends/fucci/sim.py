@@ -218,20 +218,24 @@ class FucciSim(DynamicVoronoiSim):
         # Populate initial continuous intensities BEFORE registering channels
         self._apply_fucci_intensities()
 
-        # Register both FUCCI fluorescence extra channels
+        # Register both FUCCI fluorescence extra channels (FPbase exact: mVenus 515/527, mCherry 587/610)
         self._geminin_mode_id = self.add_channel(
             "mVenus-Geminin", None,
-            filter_label="TagGFP2(483/506)", led_label="GREEN",
+            filter_label="mVenus(515/527)", led_label="CYAN",
         )
         self._cdt1_mode_id = self.add_channel(
             "mCherry-Cdt1", None,
-            filter_label="mScarlet3(569/582)", led_label="ORANGE",
+            filter_label="mCherry(587/610)", led_label="ORANGE",
         )
         if core is not None:
             core.defineConfig("Channel", "mVenus-Geminin",
-                              "LED", "Label", "GREEN")
+                              "LED", "Label", "CYAN")
             core.defineConfig("Channel", "mVenus-Geminin",
-                              "Filter Wheel", "Label", "TagGFP2(483/506)")
+                              "Filter Wheel", "Label", "mVenus(515/527)")
+            core.defineConfig("Channel", "mCherry-Cdt1",
+                              "LED", "Label", "ORANGE")
+            core.defineConfig("Channel", "mCherry-Cdt1",
+                              "Filter Wheel", "Label", "mCherry(587/610)")
 
         # Register simulation hooks
         self._step_hooks.append(self._advance_fucci)

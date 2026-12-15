@@ -336,7 +336,7 @@ class ViabilitySim(DynamicVoronoiSim):
         else:
             calcein_mode_id = self.add_channel(
                 "calcein", calcein_img,
-                filter_label="obeYFP(514/528)", led_label="GREEN",
+                filter_label="TagGFP2(483/506)", led_label="BLUE",
             )
             self._calcein_mode_id = calcein_mode_id
 
@@ -347,19 +347,19 @@ class ViabilitySim(DynamicVoronoiSim):
         else:
             pi_mode_id = self.add_channel(
                 "pi", pi_img,
-                filter_label="mRFP1-Q667(549/570)", led_label="ORANGE",
+                filter_label="mCherry(587/610)", led_label="GREEN",
             )
             self._pi_mode_id = pi_mode_id
 
         if core is not None:
             core.defineConfig("Channel", "calcein-channel",
-                              "LED", "Label", "GREEN")
+                              "LED", "Label", "BLUE")
             core.defineConfig("Channel", "calcein-channel",
-                              "Filter Wheel", "Label", "obeYFP(514/528)")
+                              "Filter Wheel", "Label", "TagGFP2(483/506)")
             core.defineConfig("Channel", "pi-channel",
-                              "LED", "Label", "ORANGE")
+                              "LED", "Label", "GREEN")
             core.defineConfig("Channel", "pi-channel",
-                              "Filter Wheel", "Label", "mRFP1-Q667(549/570)")
+                              "Filter Wheel", "Label", "mCherry(587/610)")
 
         self._render_hooks[self._calcein_mode_id] = self._render_calcein_full
         self._render_hooks[self._pi_mode_id] = self._render_pi_full

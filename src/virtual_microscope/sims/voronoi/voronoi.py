@@ -293,7 +293,7 @@ class VoronoiSim(SimBase):
             seed=seed, internal_scale=internal_scale,
             mode_map={
                 ("SCFP2(434/474)", "UV"): 1,           # DAPI
-                ("mScarlet3(569/582)", "ORANGE"): 2,   # membrane
+                ("mScarlet3(569/592)", "GREEN"): 2,    # membrane
             },
         )
 
@@ -1160,8 +1160,8 @@ class VoronoiSim(SimBase):
         coefficients computed from the Fluorophore registry (Lambert
         2019 / Jameson 2017 spectral overlap). Backends opt in by
         passing the canonical Filter Wheel labels for nuc and mem
-        (e.g. "TagGFP2(483/506)" + "mScarlet3(569/582)") — close
-        em-pairs (TagGFP2 ↔ obeYFP) leak ~0.6, distant pairs
+        (e.g. "TagGFP2(483/506)" + "mScarlet3(569/592)") — close
+        em-pairs (TagGFP2 ↔ mVenus) leak ~0.6, distant pairs
         (mScarlet3 ↔ SCFP2) leak ~3e-5.
 
         ``cyto_label`` (optional) promotes the cytoplasm channel
@@ -1890,7 +1890,7 @@ class VoronoiSim(SimBase):
 
     def enable_cytoplasm_channel(self, core=None,
                                  filter_label: str = "TagGFP2(483/506)",
-                                 led_label: str = "GREEN",
+                                 led_label: str = "BLUE",
                                  wavelength_nm: int = 488):
         """Render and register cytoplasm as an extra channel.
 

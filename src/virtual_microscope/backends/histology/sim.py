@@ -226,7 +226,7 @@ class HistologySim(SimBase):
             seed=seed, internal_scale=internal_scale,
             mode_map={
                 ("SCFP2(434/474)", "UV"): 1,           # hematoxylin
-                ("obeYFP(514/528)", "GREEN"): 2,       # eosin
+                ("mVenus(515/527)", "CYAN"): 2,        # eosin (524/544 nm)
             },
         )
 

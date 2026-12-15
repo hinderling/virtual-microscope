@@ -102,7 +102,7 @@ class SPTSim(SimBase):
             auto_step=False,
             snaps_per_step=1,
             mode_map={
-                ("TagGFP2(483/506)", "GREEN"): 1,
+                ("TagGFP2(483/506)", "BLUE"): 1,
             },
         )
 

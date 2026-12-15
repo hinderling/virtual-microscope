@@ -177,7 +177,7 @@ class PlantCellSim(SimBase):
             auto_step=False, snaps_per_step=2,
             mode_map={
                 ("SCFP2(434/474)", "UV"): 1,
-                ("Electra1(402/454)", "BLUE"): 2,
+                ("Electra1(402/454)", "UV"): 2,
             },
         )
 

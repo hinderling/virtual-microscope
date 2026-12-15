@@ -510,7 +510,7 @@ class TestSpectralBleed:
         assert int(np.abs(ref.astype(int) - same.astype(int)).max()) == 0
 
     def test_close_pair_visible_leak(self):
-        # TagGFP2(506) ↔ obeYFP(528): ~22 nm gap, leak ~0.6.
+        # TagGFP2(506) ↔ mVenus(527): ~21 nm gap, leak ~0.6.
         # Snap nucleus channel: should see signal carry-over from
         # mem cells via the bleed pass.
         core, _ = self._fresh_voronoi()
@@ -518,7 +518,7 @@ class TestSpectralBleed:
         core.snapImage()
         no_bleed = np.asarray(core.getImage())
         core2, sim2 = self._fresh_voronoi()
-        sim2.enable_spectral_bleed("TagGFP2(483/506)", "obeYFP(514/528)")
+        sim2.enable_spectral_bleed("TagGFP2(483/506)", "mVenus(515/527)")
         core2.setConfig("Channel", "DAPI")
         core2.snapImage()
         with_bleed = np.asarray(core2.getImage())
@@ -529,9 +529,8 @@ class TestSpectralBleed:
             f"close-pair bleed too weak: nuc mean delta {diff:.2f}")
 
     def test_brightness_scaling_orders_channels(self):
-        # mScarlet3 (brightness 71.8) snaps brighter than SCFP2 / DAPI
-        # (brightness 18.2) at matched exposure. Per-fluorophore
-        # brightness scaling factor: 2.14× vs 0.54× rel to EGFP.
+        # mScarlet3 (FPbase brightness 78.0) snaps brighter than SCFP2 / DAPI
+        # (FPbase brightness 11.9) at matched exposure.
         from virtual_microscope import setup_voronoi
         core, sim = setup_voronoi(n_cells=20, seed=69)
         core.setExposure(50.0)
@@ -541,7 +540,7 @@ class TestSpectralBleed:
         core.setConfig("Channel", "membrane")
         core.snapImage()
         mem_mean = float(np.asarray(core.getImage()).mean())
-        # mScarlet3 (eps×qy=71.8) ÷ SCFP2 (eps×qy=18.2) = 3.95.
+        # mScarlet3 (eps×qy=78.0) ÷ SCFP2 (eps×qy=11.9) = 6.56.
         # Image content density differs slightly between channels so
         # we accept any ratio > 1.5 as confirmation of the brightness
         # ordering.
@@ -563,14 +562,14 @@ class TestSpectralBleed:
             "disable_brightness_scaling should compress channel ratio")
 
     def test_distant_pair_negligible_leak(self):
-        # SCFP2(474) ↔ mScarlet3(582): ~108 nm gap, leak ~3e-5.
+        # SCFP2(474) ↔ mScarlet3(592): ~118 nm gap, leak ~1e-5.
         # Snap nucleus channel: bleed should be ~0.
         core, _ = self._fresh_voronoi()
         core.setConfig("Channel", "DAPI")
         core.snapImage()
         no_bleed = np.asarray(core.getImage())
         core2, sim2 = self._fresh_voronoi()
-        sim2.enable_spectral_bleed("SCFP2(434/474)", "mScarlet3(569/582)")
+        sim2.enable_spectral_bleed("SCFP2(434/474)", "mScarlet3(569/592)")
         core2.setConfig("Channel", "DAPI")
         core2.snapImage()
         with_bleed = np.asarray(core2.getImage())
@@ -584,13 +583,13 @@ class TestSpectralBleed:
         # byte-equivalent output to the prior 2-arg call. ch615 + every
         # 2-channel backend depends on this.
         core1, sim1 = self._fresh_voronoi()
-        sim1.enable_spectral_bleed("TagGFP2(483/506)", "obeYFP(514/528)")
+        sim1.enable_spectral_bleed("TagGFP2(483/506)", "mVenus(515/527)")
         core1.setConfig("Channel", "DAPI")
         core1.snapImage()
         ref = np.asarray(core1.getImage())
         core2, sim2 = self._fresh_voronoi()
         sim2.enable_spectral_bleed(
-            "TagGFP2(483/506)", "obeYFP(514/528)", cyto_label=None)
+            "TagGFP2(483/506)", "mVenus(515/527)", cyto_label=None)
         core2.setConfig("Channel", "DAPI")
         core2.snapImage()
         same = np.asarray(core2.getImage())
@@ -598,8 +597,8 @@ class TestSpectralBleed:
 
     def test_three_way_cyto_picks_up_leak(self):
         # 3-channel bleed: cytoplasm is the observer, nucleus + membrane
-        # both donate via close-em pairs. With Electra1/obeYFP/TagGFP2
-        # the cyto observer (TagGFP2) picks up ~0.6× obeYFP +
+        # both donate via close-em pairs. With Electra1/mVenus/TagGFP2
+        # the cyto observer (TagGFP2) picks up ~0.6× mVenus +
         # ~0.06× Electra1 — cyto MEAN must rise vs no-bleed (mean
         # comparison rather than pixel-wise abs diff because pipeline
         # noise re-realizes per call).
@@ -611,7 +610,7 @@ class TestSpectralBleed:
         baseline_mean = float(sim._extra_channels[cyto_mode]["image"].mean())
         sim.enable_spectral_bleed(
             "Electra1(402/454)",
-            "obeYFP(514/528)",
+            "mVenus(515/527)",
             cyto_label="TagGFP2(483/506)",
         )
         sim._render_full_tissue()
@@ -620,7 +619,7 @@ class TestSpectralBleed:
         assert rise > 5.0, (
             f"3-way bleed too weak on cyto observer: baseline "
             f"mean={baseline_mean:.3f} bled mean={bled_mean:.3f} "
-            f"rise={rise:.3f}; expected >5.0 from heavy obeYFP→TagGFP2 leak")
+            f"rise={rise:.3f}; expected >5.0 from heavy mVenus→TagGFP2 leak")
         assert sim._bleed_three_way is True
         assert sim._cyto_mode_id == cyto_mode
 
@@ -716,7 +715,7 @@ class TestSpectralBleed:
         baseline_mean = float(sim._extra_channels[cyto_mode]["image"].mean())
         sim.enable_spectral_bleed(
             "SCFP2(434/474)",
-            "mScarlet3(569/582)",
+            "mScarlet3(569/592)",
             cyto_label="miRFP670nano(645/670)",
         )
         sim._render_full_tissue()

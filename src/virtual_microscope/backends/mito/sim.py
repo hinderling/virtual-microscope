@@ -114,7 +114,7 @@ class MitoSim(SimBase):
             auto_step=True, snaps_per_step=2,
             mode_map={
                 ("SCFP2(434/474)", "UV"): 1,           # DAPI
-                ("mScarlet3(569/582)", "ORANGE"): 2,   # MitoTracker
+                ("TagGFP2(483/506)", "BLUE"): 2,       # MitoTracker Green FM (490/516 nm)
             },
         )
 
@@ -160,7 +160,7 @@ class MitoSim(SimBase):
                 "psf_sigma_mult": 0.25,
                 "exposure_ceiling_ms": 50.0,
                 "bleach_rate_mult": 8.0,
-                "channels_allowed": ["mScarlet3(569/582)"],
+                "channels_allowed": ["TagGFP2(483/506)"],
             },
         })
 

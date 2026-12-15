@@ -171,8 +171,8 @@ class CalciumSim(SimBase):
             seed=seed, internal_scale=internal_scale, fixed_dt=fixed_dt,
             auto_step=True, snaps_per_step=1,
             mode_map={
-                ("TagGFP2(483/506)", "GREEN"): 1,      # GCaMP
-                ("mScarlet3(569/582)", "ORANGE"): 2,   # E-cadherin
+                ("TagGFP2(483/506)", "BLUE"): 1,      # GCaMP
+                ("mScarlet3(569/592)", "GREEN"): 2,   # E-cadherin
             },
         )
 

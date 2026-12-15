@@ -630,7 +630,7 @@ class LysosomeSim(DynamicVoronoiSim):
         if getattr(self, "_lyso_mode_id", None) is None:
             mode_id = self.add_channel(
                 "lysotracker", lyso_img,
-                filter_label="mRFP1-Q667(549/570)", led_label="ORANGE",
+                filter_label="mScarlet3(569/592)", led_label="YELLOW",
             )
             self._lyso_mode_id = mode_id
         else:
@@ -639,9 +639,9 @@ class LysosomeSim(DynamicVoronoiSim):
 
         if core is not None:
             core.defineConfig("Channel", "lysotracker-channel",
-                              "LED", "Label", "ORANGE")
+                              "LED", "Label", "YELLOW")
             core.defineConfig("Channel", "lysotracker-channel",
-                              "Filter Wheel", "Label", "mRFP1-Q667(549/570)")
+                              "Filter Wheel", "Label", "mScarlet3(569/592)")
 
         # Register hooks (avoid duplicates on repeated enable calls)
         if self._drift_lysosomes not in self._step_hooks:

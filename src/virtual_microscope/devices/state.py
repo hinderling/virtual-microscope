@@ -53,18 +53,19 @@ class GenericStateDevice(StateDevice):
 
 
 class FilterWheelDevice(GenericStateDevice):
-    """Fluorescence microscope filter wheel (7 emission filters + Open transmitted slot)."""
+    """Fluorescence microscope filter wheel (8 FPbase-referenced emission filters + Open)."""
 
     def __init__(self) -> None:
         super().__init__("Filter Wheel", {
             0: "Electra1(402/454)",
             1: "SCFP2(434/474)",
             2: "TagGFP2(483/506)",
-            3: "obeYFP(514/528)",
-            4: "mRFP1-Q667(549/570)",
-            5: "mScarlet3(569/582)",
-            6: "miRFP670(642/670)",
-            7: "Open",
+            3: "mVenus(515/527)",
+            4: "mRFP1-Q66T(549/570)",
+            5: "mScarlet3(569/592)",
+            6: "mCherry(587/610)",
+            7: "miRFP670(642/670)",
+            8: "Open",
         })
 
 

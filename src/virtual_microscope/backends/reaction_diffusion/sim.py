@@ -80,10 +80,10 @@ class ReactionDiffusionSim(SimBase):
         dual-species optical view of the supported lipid bilayer (V-rich fronts
         absorb/attenuate, dark; U-rich matrix, light) with subtle phase halo
         and membrane micro-texture.
-      - mode 1 ``activator-U`` (GREEN+TagGFP2): epifluorescence / TIRF view of
+      - mode 1 ``activator-U`` (BLUE+TagGFP2): epifluorescence / TIRF view of
         activator U concentration with continuous widefield glow and realistic
         membrane baseline.
-      - mode 2 ``inhibitor-V`` (ORANGE+mScarlet3): epifluorescence / TIRF view
+      - mode 2 ``inhibitor-V`` (GREEN+mScarlet3): epifluorescence / TIRF view
         of inhibitor V concentration with continuous glowing wave crests and
         soft widefield optical bloom.
 
@@ -183,8 +183,8 @@ class ReactionDiffusionSim(SimBase):
             seed=seed, internal_scale=1, fixed_dt=fixed_dt,
             auto_step=True, snaps_per_step=1,
             mode_map={
-                ("TagGFP2(483/506)", "GREEN"): 1,
-                ("mScarlet3(569/582)", "ORANGE"): 2,
+                ("TagGFP2(483/506)", "BLUE"): 1,
+                ("mScarlet3(569/592)", "GREEN"): 2,
             },
         )
 

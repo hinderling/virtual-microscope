@@ -1,6 +1,6 @@
 """Fluorophore registry: emission wavelength + photophysics.
 
-Resolves a Filter Wheel label string (e.g. ``"mScarlet3(569/582)"``) to
+Resolves a Filter Wheel label string (e.g. ``"mScarlet3(569/592)"``) to
 either:
   - the emission wavelength via ``wavelength_for_label()``
     (back-compat path, used by ``sim_base._apply_pipeline`` to thread
@@ -64,28 +64,46 @@ class Fluorophore:
         return self.eps * self.qy / 1000.0
 
 
-# Per-fluorophore photophysics registry. Numbers from FPbase / Lambert
-# 2019 rounded to two sig figs; bleach_kx normalised so EGFP = 1.0.
+# Per-fluorophore photophysics registry cross-referenced against FPbase
+# (https://www.fpbase.org/, Lambert 2019) and primary dye literature;
+# bleach_kx is normalized so EGFP = 1.0.
 _REGISTRY: dict[str, Fluorophore] = {
-    "DAPI":      Fluorophore("DAPI",      358, 460, 27000, 0.78, 0.30),
-    "BFP":       Fluorophore("BFP",       383, 460, 31000, 0.45, 1.30),
-    "CFP":       Fluorophore("CFP",       434, 474, 32500, 0.40, 1.00),
-    "SCFP2":     Fluorophore("SCFP2",     434, 474, 32500, 0.56, 0.90),
-    "Electra1":  Fluorophore("Electra1",  402, 454, 27000, 0.42, 1.10),
-    "GFP":       Fluorophore("GFP",       488, 510, 56000, 0.60, 1.00),
-    "EGFP":      Fluorophore("EGFP",      488, 510, 56000, 0.60, 1.00),
-    "FITC":      Fluorophore("FITC",      495, 520, 73000, 0.92, 1.50),
-    "TagGFP2":   Fluorophore("TagGFP2",   483, 506, 56500, 0.60, 0.95),
-    "YFP":       Fluorophore("YFP",       514, 528, 67000, 0.61, 1.05),
-    "obeYFP":    Fluorophore("obeYFP",    514, 528, 67000, 0.55, 1.05),
-    "RFP":       Fluorophore("RFP",       555, 580, 71000, 0.25, 1.50),
-    "mCherry":   Fluorophore("mCherry",   587, 610, 72000, 0.22, 1.40),
-    "mScarlet3": Fluorophore("mScarlet3", 569, 582, 104000, 0.69, 0.50),
-    "mRFP1":     Fluorophore("mRFP1",     549, 570, 50000, 0.25, 2.00),
-    "mRFP1-Q667": Fluorophore("mRFP1-Q667", 549, 570, 50000, 0.25, 2.00),
-    "Cy3":       Fluorophore("Cy3",       550, 570, 150000, 0.10, 0.80),
-    "Cy5":       Fluorophore("Cy5",       649, 670, 250000, 0.27, 0.60),
-    "miRFP670":  Fluorophore("miRFP670",  642, 670, 87400, 0.14, 0.40),
+    # Blue / UV dyes & FPs
+    "Calcofluor-White": Fluorophore("Calcofluor-White", 350, 431, 30000, 0.50, 0.60),
+    "DAPI":        Fluorophore("DAPI",        358, 461, 27000, 0.58, 0.30),
+    "BFP":         Fluorophore("BFP",         383, 460, 31000, 0.45, 1.30),
+    "Electra1":    Fluorophore("Electra1",    402, 454, 69750, 0.74, 1.10),
+    # Cyan FPs
+    "CFP":         Fluorophore("CFP",         434, 474, 32500, 0.40, 1.00),
+    "SCFP2":       Fluorophore("SCFP2",       434, 474, 29000, 0.41, 0.90),
+    # Green FPs & dyes
+    "TagGFP2":     Fluorophore("TagGFP2",     483, 506, 56500, 0.60, 0.95),
+    "GFP":         Fluorophore("GFP",         488, 507, 55900, 0.60, 1.00),
+    "EGFP":        Fluorophore("EGFP",        488, 507, 55900, 0.60, 1.00),
+    "MitoTracker": Fluorophore("MitoTracker", 490, 516, 70000, 0.70, 1.10),
+    "BODIPY":      Fluorophore("BODIPY",      493, 503, 80000, 0.90, 0.60),
+    "Calcein":     Fluorophore("Calcein",     495, 515, 75000, 0.92, 1.20),
+    "FITC":        Fluorophore("FITC",        495, 519, 73000, 0.92, 1.50),
+    "GCaMP6f":     Fluorophore("GCaMP6f",     497, 512, 60000, 0.59, 1.00),
+    # Yellow FPs & dyes
+    "YFP":         Fluorophore("YFP",         514, 527, 83400, 0.61, 1.05),
+    "mVenus":      Fluorophore("mVenus",      515, 527, 105000, 0.64, 1.05),
+    "obeYFP":      Fluorophore("obeYFP",      514, 528, 67000, 0.55, 1.05),
+    "Eosin":       Fluorophore("Eosin",       524, 544, 95000, 0.67, 0.90),
+    # Orange / Red FPs & dyes
+    "mRFP1-Q66T":  Fluorophore("mRFP1-Q66T",  549, 570, 38100, 0.43, 1.50),
+    "mRFP1-Q667":  Fluorophore("mRFP1-Q66T",  549, 570, 38100, 0.43, 1.50),  # legacy alias
+    "mRFP1":       Fluorophore("mRFP1",       584, 607, 50000, 0.25, 2.00),
+    "Cy3":         Fluorophore("Cy3",         550, 570, 150000, 0.15, 0.80),
+    "RFP":         Fluorophore("RFP",         555, 584, 71000, 0.25, 1.50),
+    "mScarlet3":   Fluorophore("mScarlet3",   569, 592, 104000, 0.75, 0.50),
+    "LysoTracker": Fluorophore("LysoTracker", 577, 590, 90000, 0.70, 0.90),
+    "mCherry":     Fluorophore("mCherry",     587, 610, 72000, 0.22, 1.40),
+    "PI":          Fluorophore("PI",          535, 617, 5400,  0.13, 0.50),
+    # Far-red / NIR FPs & pigments
+    "miRFP670":    Fluorophore("miRFP670",    642, 670, 87400, 0.14, 0.40),
+    "Cy5":         Fluorophore("Cy5",         649, 670, 250000, 0.27, 0.60),
+    "Chlorophyll": Fluorophore("Chlorophyll", 662, 670, 85000, 0.30, 0.80),
 }
 
 
@@ -108,17 +126,17 @@ def wavelength_for_label(label: Optional[str]) -> Optional[float]:
     Examples:
         >>> wavelength_for_label("SCFP2(434/474)")
         474.0
-        >>> wavelength_for_label("mScarlet3(569/582)")
-        582.0
+        >>> wavelength_for_label("mScarlet3(569/592)")
+        592.0
         >>> wavelength_for_label("DAPI")
-        460.0
-        >>> wavelength_for_label("BF") is None
+        461.0
+        >>> wavelength_for_label("Open") is None
         True
     """
     if not label:
         return None
     s = label.strip()
-    if not s or s.lower() in {"bf", "brightfield", "phase-contrast", "dic"}:
+    if not s or s.lower() in {"bf", "brightfield", "phase-contrast", "dic", "open"}:
         return None
 
     # Try the "name(ex/em)" filter pattern first.
@@ -233,22 +251,22 @@ def fluorophore_for_label(label: Optional[str]) -> Optional[Fluorophore]:
     way ``wavelength_for_label`` short-circuits on (None / 0).
 
     Examples:
-        >>> f = fluorophore_for_label("mScarlet3(569/582)")
+        >>> f = fluorophore_for_label("mScarlet3(569/592)")
         >>> f.peak_em
-        582
+        592
         >>> round(f.brightness, 1)
-        71.8
+        78.0
         >>> fluorophore_for_label("DAPI").bleach_kx
         0.3
-        >>> fluorophore_for_label("BF") is None
+        >>> fluorophore_for_label("Open") is None
         True
     """
     if not label:
         return None
     s = label.strip()
-    if not s or s.lower() in {"bf", "brightfield", "phase-contrast", "dic"}:
+    if not s or s.lower() in {"bf", "brightfield", "phase-contrast", "dic", "open"}:
         return None
-    # Strip the "(ex/em)" suffix if present so 'mScarlet3(569/582)'
+    # Strip the "(ex/em)" suffix if present so 'mScarlet3(569/592)'
     # matches the 'mScarlet3' registry key.
     name_part = s.split("(")[0].strip()
     if name_part in _REGISTRY:

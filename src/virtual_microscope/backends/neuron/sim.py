@@ -90,8 +90,8 @@ class NeuronSim(SimBase):
             seed=seed, internal_scale=internal_scale, fixed_dt=1.0,
             auto_step=False, snaps_per_step=1,
             mode_map={
-                ("TagGFP2(483/506)", "GREEN"): 1,
-                ("mScarlet3(569/582)", "ORANGE"): 2,
+                ("TagGFP2(483/506)", "BLUE"): 1,
+                ("mScarlet3(569/592)", "GREEN"): 2,
             },
         )
 
@@ -154,7 +154,7 @@ class NeuronSim(SimBase):
                 "psf_sigma_mult": 0.25,
                 "exposure_ceiling_ms": 50.0,
                 "bleach_rate_mult": 8.0,
-                "channels_allowed": ["mScarlet3(569/582)"],
+                "channels_allowed": ["mScarlet3(569/592)"],
             },
         })
 

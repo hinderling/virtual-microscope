@@ -79,8 +79,8 @@ class DictyosteliumSim(SimBase):
             seed=seed, internal_scale=internal_scale, fixed_dt=fixed_dt,
             auto_step=False, snaps_per_step=2,
             mode_map={
-                ("TagGFP2(483/506)", "GREEN"): 1,      # GFP
-                ("mScarlet3(569/582)", "ORANGE"): 2,   # cAMP-reporter
+                ("TagGFP2(483/506)", "BLUE"): 1,      # GFP
+                ("mScarlet3(569/592)", "GREEN"): 2,   # cAMP-reporter
             },
         )
 

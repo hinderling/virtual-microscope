@@ -31,7 +31,7 @@ class ScatteredCellSim(SimBase):
             fixed_dt=0.005,
             mode_map={
                 ("SCFP2(434/474)", "UV"): 1,           # DAPI
-                ("mScarlet3(569/582)", "ORANGE"): 2,   # membrane
+                ("mScarlet3(569/592)", "GREEN"): 2,    # membrane
             },
         )
 

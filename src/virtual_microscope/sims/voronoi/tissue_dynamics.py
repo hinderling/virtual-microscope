@@ -151,7 +151,7 @@ class DynamicVoronoiSim(VoronoiSim):
                 "psf_sigma_mult": 0.25,
                 "exposure_ceiling_ms": 50.0,
                 "bleach_rate_mult": 8.0,
-                "channels_allowed": ["mScarlet3(569/582)"],
+                "channels_allowed": ["mScarlet3(569/592)"],
             },
         })
 
@@ -579,12 +579,12 @@ class DynamicVoronoiSim(VoronoiSim):
         gfp_img = self._render_translocation_full()
         mode_id = self.add_channel(
             "gfp", gfp_img,
-            filter_label="TagGFP2(483/506)", led_label="GREEN",
+            filter_label="TagGFP2(483/506)", led_label="BLUE",
         )
         self._transloc_mode_id = mode_id
         if core is not None:
             core.defineConfig("Channel", "gfp-channel",
-                              "LED", "Label", "GREEN")
+                              "LED", "Label", "BLUE")
             core.defineConfig("Channel", "gfp-channel",
                               "Filter Wheel", "Label", "TagGFP2(483/506)")
         return mode_id

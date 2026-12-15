@@ -97,8 +97,8 @@ class SpheroidSim(SimBase):
             auto_step=False,
             snaps_per_step=1,
             mode_map={
-                ("TagGFP2(483/506)", "GREEN"): 1,
-                ("mRFP1-Q667(549/570)", "ORANGE"): 2,
+                ("TagGFP2(483/506)", "BLUE"): 1,
+                ("mCherry(587/610)", "GREEN"): 2,
             },
         )
 

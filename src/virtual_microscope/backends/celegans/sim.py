@@ -84,8 +84,8 @@ class CelegansSim(SimBase):
             seed=seed, internal_scale=1, fixed_dt=fixed_dt,
             auto_step=True, snaps_per_step=1,
             mode_map={
-                ("TagGFP2(483/506)", "GREEN"): 1,      # GFP-pharynx
-                ("mScarlet3(569/582)", "ORANGE"): 2,   # mCherry-body
+                ("TagGFP2(483/506)", "BLUE"): 1,       # GFP-pharynx
+                ("mCherry(587/610)", "ORANGE"): 2,     # mCherry-body
             },
         )
 

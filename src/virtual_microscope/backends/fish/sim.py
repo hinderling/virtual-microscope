@@ -459,19 +459,19 @@ class FishSim(DynamicVoronoiSim):
         # Render full-res FISH image and register extra channel
         fish_img = self._render_fish_full()
 
-        # Cy3 / SpectrumOrange emission (549/570 nm) -> orange/red filter wheel slot
+        # Cy3 / SpectrumOrange emission (549/570 nm) -> green-excited orange/red filter slot
         mode_id = self.add_channel(
             "fish",
             fish_img,
-            filter_label="mRFP1-Q667(549/570)",
-            led_label="ORANGE",
+            filter_label="mRFP1-Q66T(549/570)",
+            led_label="GREEN",
         )
         self._fish_mode_id = mode_id
 
         if core is not None:
-            core.defineConfig("Channel", "fish-channel", "LED", "Label", "ORANGE")
+            core.defineConfig("Channel", "fish-channel", "LED", "Label", "GREEN")
             core.defineConfig(
-                "Channel", "fish-channel", "Filter Wheel", "Label", "mRFP1-Q667(549/570)"
+                "Channel", "fish-channel", "Filter Wheel", "Label", "mRFP1-Q66T(549/570)"
             )
 
         self._render_hooks[self._fish_mode_id] = self._render_fish_full
