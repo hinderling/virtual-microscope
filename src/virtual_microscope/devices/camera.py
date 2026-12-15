@@ -111,7 +111,20 @@ class SimCameraDevice(CameraDevice):
             # agent re-arms the mask. Mirrors the Reset device pattern.
             pm = self._pixel_mask
             self._pixel_mask = None
-            surf = bridge.snap(brightness=self._brightness, exposure=self._exposure,
+            # Honor Shutter when AutoShutter is disabled: a closed shutter
+            # blocks illumination (effective intensity = 0.0 -> dark frame).
+            eff_brightness = self._brightness
+            try:
+                core_ref = getattr(bridge, "_core_ref", None)
+                core_obj = core_ref() if core_ref is not None else None
+                if (core_obj is not None
+                        and core_obj.getShutterDevice()
+                        and not core_obj.getAutoShutter()
+                        and not core_obj.getShutterOpen()):
+                    eff_brightness = 0.0
+            except Exception:
+                pass
+            surf = bridge.snap(brightness=eff_brightness, exposure=self._exposure,
                                gain=self._gain, pixel_mask=pm)  # type: ignore
 
             # Digital ROI: crop the rendered full-frame to the requested

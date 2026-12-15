@@ -78,6 +78,8 @@ def load_cfg(sim, cfg_path: Path, *,
     set_global_bridge(bridge)
     core = UniMMCore()
     core.loadSystemConfiguration(str(cfg_path))
+    import weakref
+    bridge._core_ref = weakref.ref(core)
     _install_pixel_size(core, sim)
 
     # Auto-start real-time engine for continuous sims

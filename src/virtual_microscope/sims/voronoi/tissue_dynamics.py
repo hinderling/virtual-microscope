@@ -74,6 +74,11 @@ class DynamicVoronoiSim(VoronoiSim):
         # Cell state
         self.alive = np.ones(self.n_cells, dtype=bool)
         self.velocities = np.zeros((self.n_cells, 2))
+        # Temporally correlated Ornstein-Uhlenbeck motility velocities (eliminates
+        # frame-to-frame white-noise cell jitter while preserving smooth migration).
+        self._motility_vel = np.zeros((self.n_cells, 2), dtype=float)
+        self._motility_initialized = False
+        self._galvano_lat_vel = np.zeros(self.n_cells, dtype=float)
         self.frame_count = 0
         self._time = 0.0  # bookkept simulation time (sec); read by Camera.SimTime
 
@@ -92,6 +97,8 @@ class DynamicVoronoiSim(VoronoiSim):
         # Wound state
         self.wound_region = None  # (shape, center, size) or None
         self._wound_mask = None   # bool array [height, width]
+        self._wound_phantoms = None  # persistent smoothly yielding phantom seeds
+        self._wound_phantom_spacing = None
 
         # Auto-step mode: advance dynamics automatically on snap_frame()
         self.auto_step = False         # enable auto-advancing
@@ -1074,6 +1081,9 @@ class DynamicVoronoiSim(VoronoiSim):
             Y, X = np.ogrid[:self.height, :self.width]
             self._wound_mask = ((X - cx)**2 + (Y - cy)**2) < r**2
 
+        # Initialize persistent, smoothly yielding phantom-seed cushion
+        self._init_wound_phantoms(wounded=wounded)
+
         # Invalidate render cache (ghost cells now skip rendering)
         self._bf_full = None
         self._nuc_full = None
@@ -1083,64 +1093,180 @@ class DynamicVoronoiSim(VoronoiSim):
         n_alive = int(self.alive.sum())
         return {"n_killed": n_wounded, "n_alive": n_alive}
 
-    def _wound_phantom_seeds(self) -> np.ndarray | None:
-        """Grid of phantom seeds inside the wound to bound the Voronoi.
+    def _init_wound_phantoms(self, wounded: list[int] | None = None):
+        """Initialize persistent phantom seeds inside ``_wound_mask``.
 
-        Without these, alive cells at the wound edge get balloon-shaped
-        Voronoi territories that span the empty gap (and ghost cells which
-        have drifted onto alive neighbours leave a true void). Phantoms sit
-        on a regular grid inside ``_wound_mask`` and act as Voronoi-only
-        seeds — not rendered, not counted as cells. Phantoms within
-        ``exclude_radius`` of any active seed (alive or ghost) are dropped
-        so the tessellation locally follows the cells, and so cells
-        migrating into the gap can occupy the freed space.
+        Uses a slightly finer staggered cushion grid (``~0.65 * sqrt(cell_area)``)
+        plus, when ghosts are excluded from Voronoi, the initial positions of
+        freshly wounded cells so the organic jagged wound edge is preserved at
+        ``t=0`` with zero sudden popping on subsequent steps.
         """
-        if self._wound_mask is None:
-            return None
-        if self.wound_region is None:
-            return None
+        if self._wound_mask is None or self.wound_region is None:
+            self._wound_phantoms = None
+            self._wound_phantom_spacing = None
+            return
 
-        # Spacing matches typical inter-cell distance for this density.
-        # Too tight → phantoms create their own micro-territories that
-        # crowd alive cells. Too loose → balloon polygons reappear.
         cell_area = (self.width * self.height) / max(self.n_cells, 1)
-        spacing = max(20.0, 0.85 * np.sqrt(cell_area))
-        exclude_radius = spacing * 0.9
+        expected_spacing = float(np.sqrt(cell_area))
+        spacing = max(14.0, 0.65 * expected_spacing)
+        self._wound_phantom_spacing = spacing
 
         h, w = self._wound_mask.shape
-        ys = np.arange(spacing * 0.5, h, spacing)
-        xs = np.arange(spacing * 0.5, w, spacing)
-        gx, gy = np.meshgrid(xs, ys)
-        grid = np.column_stack([gx.ravel(), gy.ravel()])
+        dy = spacing * 0.8660254  # hex-staggered rows for isotropic margins
+        ys = np.arange(dy * 0.5, h, dy)
+        pts_list = []
+        for row_idx, y in enumerate(ys):
+            x_off = (0.5 * spacing) if (row_idx % 2 == 1) else 0.0
+            xs = np.arange(spacing * 0.5 + x_off, w, spacing)
+            if len(xs) > 0:
+                pts_list.append(np.column_stack([xs, np.full_like(xs, y)]))
 
-        # Keep only phantoms inside the wound mask
-        ix = np.clip(grid[:, 0].astype(int), 0, w - 1)
-        iy = np.clip(grid[:, 1].astype(int), 0, h - 1)
-        inside = self._wound_mask[iy, ix]
-        grid = grid[inside]
-        if len(grid) == 0:
+        if pts_list:
+            grid = np.vstack(pts_list)
+            ix = np.clip(grid[:, 0].astype(int), 0, w - 1)
+            iy = np.clip(grid[:, 1].astype(int), 0, h - 1)
+            grid = grid[self._wound_mask[iy, ix]]
+        else:
+            grid = np.empty((0, 2), dtype=float)
+
+        # Active cell seeds to keep a clean buffer around at t=0
+        if self.exclude_ghosts_from_voronoi:
+            active_seeds = self.centers[: self.n_cells][self.alive[: self.n_cells]]
+        else:
+            active_seeds = self.centers[: self.n_cells]
+
+        init_buffer = 0.72 * expected_spacing
+        if len(grid) > 0 and len(active_seeds) > 0:
+            tree = cKDTree(active_seeds)
+            d, _ = tree.query(grid, k=1)
+            grid = grid[d > init_buffer]
+
+        # When ghosts are excluded from Voronoi, seed with the exact positions
+        # of the freshly wounded cells first so t=0 preserves the exact organic
+        # jagged wound margin, then top up interior voids with the cushion grid.
+        if self.exclude_ghosts_from_voronoi and wounded:
+            wounded_pts = self.centers[np.asarray(wounded, dtype=int)].copy()
+            if len(grid) > 0 and len(wounded_pts) > 0:
+                w_tree = cKDTree(wounded_pts)
+                dw, _ = w_tree.query(grid, k=1)
+                grid = grid[dw > 0.55 * spacing]
+            phantoms = (
+                np.vstack([wounded_pts, grid])
+                if len(grid) > 0
+                else wounded_pts
+            )
+        else:
+            phantoms = grid
+
+        if len(phantoms) == 0:
+            self._wound_phantoms = None
+        else:
+            self._wound_phantoms = phantoms.astype(float, copy=True)
+
+    def _update_wound_phantoms(self, dt: float):
+        """Smoothly yield persistent wound phantom seeds away from approaching cells.
+
+        Instead of abruptly deleting coarse grid seeds when a cell crosses a
+        fixed exclusion radius (which causes single-frame Voronoi area jumps
+        and sharp edge kinks), phantoms smoothly glide away proportional to
+        ``dt`` under soft repulsion from approaching cells and gentle elastic
+        phantom-phantom spacing. A phantom is only culled once compressed to a
+        tiny sliver (``d < r_cull``).
+        """
+        if self._wound_mask is None or self.wound_region is None:
+            self._wound_phantoms = None
+            return
+        if self._wound_phantoms is None:
+            self._init_wound_phantoms()
+        if self._wound_phantoms is None or len(self._wound_phantoms) == 0:
+            return
+        if dt <= 0.0:
+            return
+
+        phantoms = self._wound_phantoms
+        cell_area = (self.width * self.height) / max(self.n_cells, 1)
+        expected_spacing = float(np.sqrt(cell_area))
+        spacing = float(self._wound_phantom_spacing or max(14.0, 0.65 * expected_spacing))
+
+        if self.exclude_ghosts_from_voronoi:
+            active_seeds = self.centers[: self.n_cells][self.alive[: self.n_cells]]
+        else:
+            active_seeds = self.centers[: self.n_cells]
+        if len(active_seeds) == 0:
+            return
+
+        base_speed = max(1.0, float(self.migration_speed))
+        r_push = 0.95 * expected_spacing
+        r_inner = 0.55 * expected_spacing
+
+        n_sub = max(1, int(np.ceil(dt / 0.25)))
+        sub_dt = dt / n_sub
+        for _ in range(n_sub):
+            if len(phantoms) == 0:
+                break
+            # Smooth repulsion from approaching active cells
+            diff = phantoms[:, None, :] - active_seeds[None, :, :]  # (M, N, 2)
+            dist = np.sqrt(np.maximum((diff * diff).sum(axis=2), 1e-12))
+            u_outer = np.maximum(0.0, (r_push - dist) / r_push)
+            u_inner = np.maximum(0.0, (r_inner - dist) / r_inner)
+            mag = (u_outer ** 1.5) * (1.8 * base_speed) + (u_inner ** 2) * (3.6 * base_speed)
+            inv_dist = 1.0 / np.maximum(dist, 1e-6)
+            vel = (diff * (mag * inv_dist)[:, :, None]).sum(axis=1)
+
+            # Gentle phantom-phantom repulsion so the cushion compresses cleanly
+            # as the wound narrows without pushing outward into leading-edge cells.
+            m = len(phantoms)
+            if m > 1:
+                r_pp = 0.45 * spacing
+                diff_pp = phantoms[:, None, :] - phantoms[None, :, :]
+                dist_pp = np.sqrt(np.maximum((diff_pp * diff_pp).sum(axis=2), 1e-12))
+                u_pp = np.maximum(0.0, (r_pp - dist_pp) / r_pp)
+                np.fill_diagonal(u_pp, 0.0)
+                mag_pp = u_pp * (0.20 * base_speed)
+                inv_dpp = 1.0 / np.maximum(dist_pp, 1e-6)
+                vel += (diff_pp * (mag_pp * inv_dpp)[:, :, None]).sum(axis=1)
+
+            # Cap velocity magnitude to match advancing sheet speed so phantoms
+            # glide smoothly without whipping leading-edge Voronoi boundaries.
+            spd = np.linalg.norm(vel, axis=1, keepdims=True)
+            max_v = 1.05 * base_speed
+            scale = np.minimum(1.0, max_v / np.maximum(spd, 1e-8))
+            phantoms = phantoms + vel * scale * sub_dt
+
+            # Keep inside image bounds
+            phantoms[:, 0] = np.clip(phantoms[:, 0], 4.0, self.width - 4.0)
+            phantoms[:, 1] = np.clip(phantoms[:, 1], 4.0, self.height - 4.0)
+
+        # Cull a phantom only once compressed to a tiny sliver against an active cell
+        # (or pinched tightly between opposing fronts).
+        diff_after = phantoms[:, None, :] - active_seeds[None, :, :]
+        dists_after = np.sqrt(np.maximum((diff_after * diff_after).sum(axis=2), 1e-12))
+        min_d = dists_after.min(axis=1)
+        r_cull = max(4.0, 0.16 * expected_spacing)
+        keep = min_d >= r_cull
+        if dists_after.shape[1] >= 2:
+            two_d = np.partition(dists_after, 1, axis=1)[:, :2]
+            pinched = (two_d[:, 0] < 0.26 * expected_spacing) & (two_d[:, 1] < 0.55 * expected_spacing)
+            keep &= ~pinched
+        phantoms = phantoms[keep]
+
+        self._wound_phantoms = phantoms if len(phantoms) > 0 else None
+
+    def _wound_phantom_seeds(self) -> np.ndarray | None:
+        """Return persistent phantom seeds inside the wound to bound the Voronoi.
+
+        Phantoms are initialized on ``create_wound()`` inside ``_wound_mask``
+        and smoothly yield away from approaching cells during ``step(dt)``.
+        They act as Voronoi-only seeds — not rendered, not counted as cells.
+        """
+        if self._wound_mask is None or self.wound_region is None:
+            self._wound_phantoms = None
             return None
-
-        # Drop phantoms close to any active seed (alive cell or ghost still
-        # holding a position in the gap). Both must displace phantoms or
-        # we'd get spurious tiny ridges where a phantom sits on top of a
-        # real seed.
-        seeds = self.centers[: self.n_cells]
-        if len(seeds) > 0:
-            try:
-                from scipy.spatial import cKDTree
-                tree = cKDTree(seeds)
-                d, _ = tree.query(grid, k=1)
-                grid = grid[d > exclude_radius]
-            except Exception:
-                # Fallback: vectorised brute-force distance check
-                diff = grid[:, None, :] - seeds[None, :, :]
-                d = np.sqrt((diff * diff).sum(axis=2)).min(axis=1)
-                grid = grid[d > exclude_radius]
-
-        if len(grid) == 0:
+        if self._wound_phantoms is None:
+            self._init_wound_phantoms()
+        if self._wound_phantoms is None or len(self._wound_phantoms) == 0:
             return None
-        return grid
+        return self._wound_phantoms
 
     # ---- Temperature response ----
 
@@ -1182,6 +1308,7 @@ class DynamicVoronoiSim(VoronoiSim):
         effective_dt = dt * temp_factor
 
         self._migrate(effective_dt)
+        self._update_wound_phantoms(effective_dt)
         self._colonize_ghosts()
 
         # Homeostatic feedback: adjust rates to maintain target cell count
@@ -1238,6 +1365,7 @@ class DynamicVoronoiSim(VoronoiSim):
         effective_dt = dt * temp_factor
 
         self._migrate(effective_dt)
+        self._update_wound_phantoms(effective_dt)
         self._colonize_ghosts()
 
         if self.homeostatic:
@@ -1331,151 +1459,276 @@ class DynamicVoronoiSim(VoronoiSim):
                 self.centers[gi, 0] += dx * step
                 self.centers[gi, 1] += dy * step
 
+    def _ensure_motility_state(self) -> None:
+        """Ensure per-cell OU motility & galvanotaxis velocity arrays match n_cells."""
+        n = self.n_cells
+        if not hasattr(self, "_motility_vel") or self._motility_vel is None:
+            self._motility_vel = np.zeros((n, 2), dtype=float)
+            self._motility_initialized = False
+        elif len(self._motility_vel) < n:
+            pad = np.zeros((n - len(self._motility_vel), 2), dtype=float)
+            self._motility_vel = np.vstack([self._motility_vel, pad])
+        if not hasattr(self, "_galvano_lat_vel") or self._galvano_lat_vel is None:
+            self._galvano_lat_vel = np.zeros(n, dtype=float)
+        elif len(self._galvano_lat_vel) < n:
+            pad = np.zeros(n - len(self._galvano_lat_vel), dtype=float)
+            self._galvano_lat_vel = np.concatenate([self._galvano_lat_vel, pad])
+
     def _migrate(self, dt: float):
-        """Move cells based on forces.
+        """Move cells smoothly based on overdamped forces and persistent OU motility.
+
+        Uses temporally correlated Ornstein-Uhlenbeck motility (tau ~ 8 sim units)
+        instead of uncorrelated frame-to-frame white noise, plus sub-stepped
+        steric neighbor repulsion so cells glide organically without jitter or
+        Voronoi bisector whipping.
 
         If an SLM stimulation mask is active, cells whose centroid falls
         under illuminated pixels have their migration speed multiplied by
-        ``stim_speed_multiplier`` (default 2x). This simulates optogenetic
-        acceleration of wound-edge cell migration.
+        ``stim_speed_multiplier`` (default 2x).
         """
-        # Pre-compute all repulsion forces in O(N log N) via KDTree
-        repulsion_forces = self._batch_neighbor_repulsion()
+        dt = float(max(dt, 0.0))
+        if dt <= 0.0:
+            return
+
+        n = self.n_cells
+        self._ensure_motility_state()
+
+        # 1. Update temporally correlated Ornstein-Uhlenbeck motility velocity once per step
+        tau_mot = 8.0
+        if self.random_motility > 0:
+            sigma_v = 0.30 * float(self.random_motility)
+            if not getattr(self, "_motility_initialized", False):
+                self._motility_vel[:n] = self.rng.normal(0.0, sigma_v * 0.6, (n, 2))
+                self._motility_initialized = True
+            decay = float(np.exp(-dt / tau_mot))
+            innov = sigma_v * float(np.sqrt(max(0.0, 1.0 - decay * decay)))
+            self._motility_vel[:n] = (
+                self._motility_vel[:n] * decay
+                + self.rng.normal(0.0, innov, (n, 2))
+            )
+        else:
+            self._motility_vel[:n] = 0.0
+
+        # Smooth lateral Ornstein-Uhlenbeck component for galvanotaxis
+        galvano_strength = float(getattr(self, "_galvanotaxis_strength", 0.0))
+        field_vec = None
+        perp_vec = None
+        if galvano_strength > 0.0:
+            elec_label = self.state_devices.get("Electrode", {}).get("label", "Off")
+            field_vec = _ELECTRODE_VECTORS.get(elec_label)
+            if field_vec is not None:
+                perp_vec = np.array([-field_vec[1], field_vec[0]])
+                noise_frac = float(getattr(self, "_galvanotaxis_noise", 0.3))
+                g_decay = float(np.exp(-dt / 6.0))
+                g_sigma = galvano_strength * noise_frac * 0.55
+                g_innov = g_sigma * float(np.sqrt(max(0.0, 1.0 - g_decay * g_decay)))
+                self._galvano_lat_vel[:n] = (
+                    self._galvano_lat_vel[:n] * g_decay
+                    + self.rng.normal(0.0, g_innov, n)
+                )
 
         # Perfusion-drug pro-migratory factor (set by _sync_perfusion_drug_state)
-        perf_factor = getattr(self, "_perfusion_migration_factor", 1.0)
+        perf_factor = float(getattr(self, "_perfusion_migration_factor", 1.0))
 
-        for i in range(self.n_cells):
-            if not self.alive[i]:
-                continue
+        # Sub-step overdamped mechanics for unconditionally smooth, non-oscillating motion
+        n_sub = max(1, int(np.ceil(dt / 0.25)))
+        sub_dt = dt / n_sub
+        margin = 10.0
+        wall_pad = 8.0
+        alive_mask = self.alive[:n]
+        alive_idx = np.flatnonzero(alive_mask)
+        if len(alive_idx) == 0:
+            return
+        base_n = n if self._wound_mask is not None else len(alive_idx)
+        expected_spacing = float(np.sqrt((self.width * self.height) / max(1, base_n)))
+        max_sub_disp = min(2.8, 0.18 * expected_spacing)
 
-            # Check if cell is illuminated by SLM
-            speed_mult = 1.0
-            if self._stim_mask is not None:
-                px, py = int(self.centers[i][0]), int(self.centers[i][1])
-                px = np.clip(px, 0, self.width - 1)
-                py = np.clip(py, 0, self.height - 1)
-                if self._stim_mask[py, px]:
-                    speed_mult = self.stim_speed_multiplier
+        # Precompute gentle Lloyd centroidal tension (SPV epithelial elasticity)
+        # so Voronoi seeds stay organically centered within their cell bodies,
+        # preventing eccentric sliver polygons and sudden T1 boundary jumps.
+        has_centroids = (
+            hasattr(self, "cell_centroids")
+            and len(self.cell_centroids) >= n
+            and self._wound_mask is None
+        )
 
-            force = repulsion_forces[i].copy()
+        for _ in range(n_sub):
+            repulsion_forces = self._batch_neighbor_repulsion()
+            for i in alive_idx:
+                speed_mult = 1.0
+                if self._stim_mask is not None:
+                    px = int(np.clip(self.centers[i][0], 0, self.width - 1))
+                    py = int(np.clip(self.centers[i][1], 0, self.height - 1))
+                    if self._stim_mask[py, px]:
+                        speed_mult = self.stim_speed_multiplier
 
-            # Directed migration toward wound (scaled by perfusion drug)
-            if self.wound_region is not None and self.migration_speed > 0:
-                wound_force = self._wound_attraction(i)
-                force += wound_force * self.migration_speed * speed_mult * perf_factor
+                force = repulsion_forces[i].copy()
 
-            # Random motility (also boosted by stimulation)
-            if self.random_motility > 0:
-                force += self.rng.normal(0, self.random_motility * speed_mult, 2)
+                # Gentle centroidal relaxation (only in confluent non-wound tissues)
+                if has_centroids:
+                    dc_x = float(self.cell_centroids[i, 0] - self.centers[i, 0])
+                    dc_y = float(self.cell_centroids[i, 1] - self.centers[i, 1])
+                    dc_n = float(np.hypot(dc_x, dc_y))
+                    if dc_n > 1e-4:
+                        lloyd_cap = min(dc_n * 0.10, 1.2)
+                        force[0] += (dc_x / dc_n) * lloyd_cap
+                        force[1] += (dc_y / dc_n) * lloyd_cap
 
-            # Galvanotaxis: directed migration in electric field (toward cathode)
-            galvano_strength = getattr(self, "_galvanotaxis_strength", 0.0)
-            if galvano_strength > 0.0:
-                elec_label = self.state_devices.get("Electrode", {}).get("label", "Off")
-                field_vec = _ELECTRODE_VECTORS.get(elec_label)
+                # Directed migration toward wound (scaled by perfusion drug)
+                if self.wound_region is not None and self.migration_speed > 0:
+                    wound_force = self._wound_attraction(i)
+                    force += wound_force * self.migration_speed * speed_mult * perf_factor
+
+                # Smooth persistent OU motility
+                if self.random_motility > 0:
+                    force += self._motility_vel[i] * speed_mult
+
+                # Galvanotaxis: directed migration in electric field (toward cathode)
                 if field_vec is not None:
-                    noise_frac = getattr(self, "_galvanotaxis_noise", 0.3)
-                    # Primary component: along field direction
-                    galvano_force = field_vec * galvano_strength
-                    # Lateral noise: perpendicular to field direction
-                    perp = np.array([-field_vec[1], field_vec[0]])
-                    galvano_force += perp * self.rng.normal(0, galvano_strength * noise_frac)
-                    force += galvano_force
+                    force += field_vec * galvano_strength + perp_vec * self._galvano_lat_vel[i]
 
-            # Apply force with damping
-            self.centers[i] += force * dt
+                # Gentle soft boundary cushion prevents hard-wall pinning jumps
+                cx_i, cy_i = float(self.centers[i, 0]), float(self.centers[i, 1])
+                if cx_i < margin + wall_pad:
+                    force[0] += 0.35 * ((margin + wall_pad - cx_i) / wall_pad)
+                elif cx_i > self.width - margin - wall_pad:
+                    force[0] -= 0.35 * ((cx_i - (self.width - margin - wall_pad)) / wall_pad)
+                if cy_i < margin + wall_pad:
+                    force[1] += 0.35 * ((margin + wall_pad - cy_i) / wall_pad)
+                elif cy_i > self.height - margin - wall_pad:
+                    force[1] -= 0.35 * ((cy_i - (self.height - margin - wall_pad)) / wall_pad)
 
-            # Keep within bounds
-            margin = 10
-            self.centers[i][0] = np.clip(self.centers[i][0], margin, self.width - margin)
-            self.centers[i][1] = np.clip(self.centers[i][1], margin, self.height - margin)
+                disp = force * sub_dt
+                disp_norm = float(np.hypot(disp[0], disp[1]))
+                if disp_norm > max_sub_disp:
+                    disp *= (max_sub_disp / disp_norm)
+
+                self.centers[i] += disp
+                self.centers[i, 0] = np.clip(self.centers[i, 0], margin, self.width - margin)
+                self.centers[i, 1] = np.clip(self.centers[i, 1], margin, self.height - margin)
 
     def _wound_attraction(self, cell_idx: int) -> np.ndarray:
-        """Compute attraction force toward nearest wound edge.
+        """Compute smooth C1-continuous attraction force into the wound gap.
 
-        Only cells near the wound edge feel this force.
-        Force magnitude decreases with distance from wound.
+        Cells outside the wound edge are pulled inward with strength decaying
+        smoothly into the monolayer; cells migrating inside the wound continue
+        gliding smoothly toward the wound centerline and taper gently to zero
+        near the centerline so opposing sheets meet cleanly without pile-up or
+        boundary discontinuities.
         """
         if self._wound_mask is None:
             return np.zeros(2)
 
-        px, py = self.centers[cell_idx]
-
-        # Find nearest wound pixel (approximate: check cardinal directions)
+        px, py = float(self.centers[cell_idx, 0]), float(self.centers[cell_idx, 1])
         shape, center, size = self.wound_region
-        cx, cy = center
+        cx, cy = float(center[0]), float(center[1])
+        expected_spacing = float(np.sqrt((self.width * self.height) / max(1, self.n_cells)))
+        taper_c = max(22.0, 0.72 * expected_spacing)
 
         if shape == "rectangle":
-            w, h = size
-            # Distance to wound edges (0 if cell is already inside the wound)
-            dx_edge = abs(px - cx) - w / 2
-            dy_edge = abs(py - cy) - h / 2
-            dx = max(0, dx_edge)
-            dy = max(0, dy_edge)
-            dist = np.sqrt(dx**2 + dy**2)
+            w, h = float(size[0]), float(size[1])
+            vertical = h >= w
 
-            # Already inside the wound rectangle → cell has arrived; no
-            # further centerline attraction (otherwise opposing fronts
-            # over-shoot the centre and pile up on top of each other).
-            if dx_edge <= 0 and dy_edge <= 0:
-                return np.zeros(2)
+            if vertical:
+                dx_c = cx - px
+                abs_dx = abs(dx_c)
+                dx_out = max(0.0, abs_dx - 0.5 * w)
+                dy_out = max(0.0, abs(py - cy) - 0.5 * h)
+                reach = max(0.65 * w, 2.2 * expected_spacing)
+                dist_out = float(np.hypot(dx_out, dy_out))
+                if dist_out >= reach:
+                    return np.zeros(2)
 
-            if dist > w:  # too far from wound, no attraction
-                return np.zeros(2)
+                # Smooth centerline taper (0 at centerline, 1 past taper_c)
+                u_c = min(1.0, abs_dx / taper_c)
+                s_in = u_c * u_c * (3.0 - 2.0 * u_c)
+                # Smooth outer monolayer falloff (1 at wound edge, 0 at reach)
+                u_out = 1.0 - dist_out / reach
+                s_out = u_out * u_out * (3.0 - 2.0 * u_out)
 
-            # Pull toward the closest point on the wound boundary, not the
-            # wound centre. This keeps the migration directional ("inward")
-            # without funnelling every cell to the same (cx, cy) point.
-            target_x = np.clip(px, cx - w / 2, cx + w / 2)
-            target_y = np.clip(py, cy - h / 2, cy + h / 2)
-            direction = np.array([target_x - px, target_y - py])
-            norm = np.linalg.norm(direction)
-            if norm < 1:
-                return np.zeros(2)
-            direction /= norm
+                if dy_out <= 0.0:
+                    if abs_dx < 1e-4:
+                        return np.zeros(2)
+                    dir_x = 1.0 if dx_c > 0.0 else -1.0
+                    # Smooth 0.32 speed scale gives realistic collective closure
+                    # across long timelapses without crushing leading-edge cells.
+                    return np.array([dir_x * 0.32 * s_in * s_out, 0.0])
+                target_x = cx
+                target_y = float(np.clip(py, cy - 0.5 * h, cy + 0.5 * h))
+                vx, vy = target_x - px, target_y - py
+                vn = float(np.hypot(vx, vy))
+                if vn < 1e-4:
+                    return np.zeros(2)
+                return np.array([vx / vn, vy / vn]) * (0.32 * s_out)
+            else:
+                dy_c = cy - py
+                abs_dy = abs(dy_c)
+                dy_out = max(0.0, abs_dy - 0.5 * h)
+                dx_out = max(0.0, abs(px - cx) - 0.5 * w)
+                reach = max(0.65 * h, 2.2 * expected_spacing)
+                dist_out = float(np.hypot(dx_out, dy_out))
+                if dist_out >= reach:
+                    return np.zeros(2)
 
-            strength = max(0, 1.0 - dist / (w * 0.5))
-            return direction * strength
+                u_c = min(1.0, abs_dy / taper_c)
+                s_in = u_c * u_c * (3.0 - 2.0 * u_c)
+                u_out = 1.0 - dist_out / reach
+                s_out = u_out * u_out * (3.0 - 2.0 * u_out)
+
+                if dx_out <= 0.0:
+                    if abs_dy < 1e-4:
+                        return np.zeros(2)
+                    dir_y = 1.0 if dy_c > 0.0 else -1.0
+                    return np.array([0.0, dir_y * 0.32 * s_in * s_out])
+                target_x = float(np.clip(px, cx - 0.5 * w, cx + 0.5 * w))
+                target_y = cy
+                vx, vy = target_x - px, target_y - py
+                vn = float(np.hypot(vx, vy))
+                if vn < 1e-4:
+                    return np.zeros(2)
+                return np.array([vx / vn, vy / vn]) * (0.32 * s_out)
 
         elif shape == "circle":
-            r = size[0] if isinstance(size, tuple) else size
-            dist = np.hypot(px - cx, py - cy)
-
-            # Inside the wound disk → arrived; stop pulling
-            if dist <= r:
+            r = float(size[0] if isinstance(size, tuple) else size)
+            vx, vy = cx - px, cy - py
+            dist = float(np.hypot(vx, vy))
+            if dist < 1e-4 or dist > r * 2.2:
                 return np.zeros(2)
-
-            if dist > r * 2:  # too far
-                return np.zeros(2)
-
-            direction = np.array([cx - px, cy - py])
-            norm = np.linalg.norm(direction)
-            if norm < 1:
-                return np.zeros(2)
-            direction /= norm
-
-            strength = max(0, 1.0 - (dist - r) / r)
-            return direction * strength
+            u_c = min(1.0, dist / taper_c)
+            s_in = u_c * u_c * (3.0 - 2.0 * u_c)
+            d_out = max(0.0, dist - r)
+            u_out = max(0.0, 1.0 - d_out / max(r * 1.2, 1.0))
+            s_out = u_out * u_out * (3.0 - 2.0 * u_out)
+            return np.array([vx / dist, vy / dist]) * (0.32 * s_in * s_out)
 
         return np.zeros(2)
 
     def _batch_neighbor_repulsion(self) -> np.ndarray:
-        """Compute repulsion forces for all cells at once using KDTree (O(N log N))."""
+        """Compute smooth two-zone steric neighbor repulsion via KDTree (O(N log N)).
+
+        Combines a gentle outer monolayer-spacing push with a stronger smooth
+        quadratic inner steric core barrier so cells never crush within a few
+        pixels of each other (which otherwise causes rapid Voronoi bisector
+        rotation and frame-to-frame boundary/nucleus jumping).
+        """
         forces = np.zeros((self.n_cells, 2))
         alive_mask = self.alive[:self.n_cells]
-        n_alive = alive_mask.sum()
+        n_alive = int(alive_mask.sum())
         if n_alive < 2:
             return forces
 
         alive_idx = np.where(alive_mask)[0]
         alive_centers = self.centers[alive_idx]
 
-        expected_spacing = np.sqrt(self.width * self.height / max(1, n_alive))
-        radius = expected_spacing * 0.8
+        # When a wound is present, use total tissue cell count for the true
+        # monolayer spacing rather than inflating spacing due to empty wound area.
+        base_n = self.n_cells if self._wound_mask is not None else n_alive
+        expected_spacing = float(np.sqrt((self.width * self.height) / max(1, base_n)))
+        r_outer = expected_spacing * 0.85
+        r_core = expected_spacing * 0.58
 
         tree = cKDTree(alive_centers)
-        pairs = tree.query_pairs(radius, output_type='ndarray')
+        pairs = tree.query_pairs(r_outer, output_type='ndarray')
         if len(pairs) == 0:
             return forces
 
@@ -1487,13 +1740,19 @@ class DynamicVoronoiSim(VoronoiSim):
 
         # Filter out near-zero distances
         valid = dist > 0.1
+        if not np.any(valid):
+            return forces
         pairs = pairs[valid]
         delta = delta[valid]
         dist = dist[valid]
 
-        strength = (radius - dist) / radius  # linear falloff
-        fx = (delta[:, 0] / dist) * strength * 0.5
-        fy = (delta[:, 1] / dist) * strength * 0.5
+        u_outer = (r_outer - dist) / r_outer
+        u_core = np.maximum(0.0, (r_core - dist) / r_core)
+        k_core = max(3.5, 1.8 * float(self.migration_speed))
+        mag = 0.65 * u_outer + k_core * (u_core * u_core)
+
+        fx = (delta[:, 0] / dist) * mag
+        fy = (delta[:, 1] / dist) * mag
 
         # Accumulate forces (Newton's 3rd law: equal and opposite)
         alive_forces = np.zeros((len(alive_idx), 2))
@@ -1501,6 +1760,13 @@ class DynamicVoronoiSim(VoronoiSim):
         np.add.at(alive_forces[:, 1], pairs[:, 0], fy)
         np.add.at(alive_forces[:, 0], pairs[:, 1], -fx)
         np.add.at(alive_forces[:, 1], pairs[:, 1], -fy)
+
+        # Smoothly cap per-cell repulsion magnitude for overdamped stability
+        max_rep = max(4.5, 2.2 * float(self.migration_speed))
+        fnorm = np.hypot(alive_forces[:, 0], alive_forces[:, 1])
+        over = fnorm > max_rep
+        if np.any(over):
+            alive_forces[over] *= (max_rep / fnorm[over])[:, None]
 
         # Map back to full array
         forces[alive_idx] = alive_forces

@@ -18,6 +18,247 @@ from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.nuclear_texture import render_textured_nuclei
 
 
+# ── Fast optical blur & cached periodic texture tiles ─────────────────────
+
+_NUC_VERTS = 24
+_NUC_ANGLES = np.linspace(0.0, 2.0 * np.pi, _NUC_VERTS, endpoint=False)
+_NUC_COS = np.cos(_NUC_ANGLES)
+_NUC_SIN = np.sin(_NUC_ANGLES)
+
+# Tile side in world pixels; cached per internal_scale (pre-tiled 2x2 for O(1) slices)
+_TILE_WORLD_PX = 128
+_TILE_CACHE: dict[int, dict[str, np.ndarray]] = {}
+
+
+def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
+    """Fast pyramid Gaussian blur for 2D float32 arrays (~O(1) for sigma >= 2.2)."""
+    if sigma <= 0.3:
+        return img
+    if sigma < 2.2:
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+    h, w = img.shape[:2]
+    k = max(2, 1 << int(np.log2(sigma / 1.4)))
+    while k > 1 and (w % k or h % k):
+        k >>= 1
+    if k <= 1:
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
+    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def _make_periodic_tile(n: int, sigma_px: float, rng: np.random.Generator) -> np.ndarray:
+    """Zero-mean unit-std periodic 2D Gaussian-filtered noise tile."""
+    k = np.fft.fftfreq(n)
+    g = np.exp(-2.0 * (np.pi * sigma_px) ** 2 * (k[:, None] ** 2 + k[None, :] ** 2))
+    raw = np.real(np.fft.ifft2(np.fft.fft2(rng.standard_normal((n, n))) * g))
+    std = float(raw.std())
+    if std > 1e-6:
+        raw = (raw - float(raw.mean())) / std
+    return raw.astype(np.float32)
+
+
+def _clip_polygon_to_box(
+    poly: np.ndarray,
+    x_min: float,
+    y_min: float,
+    x_max: float,
+    y_max: float,
+) -> np.ndarray:
+    """Exact continuous Sutherland-Hodgman clipping of a 2D polygon to an axis-aligned box.
+
+    Avoids the area/centroid discontinuities caused by naive component-wise
+    ``np.clip(verts, ...)`` when Voronoi vertices cross domain boundaries.
+    """
+    pts = poly
+    if len(pts) < 3:
+        return pts
+
+    # Fast path: already strictly inside box
+    if (
+        pts[:, 0].min() >= x_min
+        and pts[:, 0].max() <= x_max
+        and pts[:, 1].min() >= y_min
+        and pts[:, 1].max() <= y_max
+    ):
+        return pts
+
+    def _clip_halfplane(verts: np.ndarray, axis: int, bound: float, keep_ge: bool) -> np.ndarray:
+        m = len(verts)
+        if m == 0:
+            return verts
+        out = []
+        s = verts[-1]
+        s_in = (s[axis] >= bound) if keep_ge else (s[axis] <= bound)
+        for e in verts:
+            e_in = (e[axis] >= bound) if keep_ge else (e[axis] <= bound)
+            if e_in:
+                if not s_in:
+                    denom = e[axis] - s[axis]
+                    t = (bound - s[axis]) / denom if abs(denom) > 1e-12 else 0.0
+                    out.append(s + t * (e - s))
+                out.append(e)
+            elif s_in:
+                denom = e[axis] - s[axis]
+                t = (bound - s[axis]) / denom if abs(denom) > 1e-12 else 0.0
+                out.append(s + t * (e - s))
+            s = e
+            s_in = e_in
+        if not out:
+            return np.empty((0, 2), dtype=np.float64)
+        return np.asarray(out, dtype=np.float64)
+
+    pts = _clip_halfplane(pts, 0, x_min, True)
+    pts = _clip_halfplane(pts, 0, x_max, False)
+    pts = _clip_halfplane(pts, 1, y_min, True)
+    pts = _clip_halfplane(pts, 1, y_max, False)
+
+    # Deduplicate consecutive near-coincident vertices
+    if len(pts) >= 2:
+        nxt = np.roll(pts, -1, axis=0)
+        keep = np.hypot(pts[:, 0] - nxt[:, 0], pts[:, 1] - nxt[:, 1]) > 1e-6
+        pts = pts[keep]
+    return pts
+
+
+def _shift_tile_bilinear(tile2x: np.ndarray, tile_n: int, dx: float, dy: float) -> np.ndarray:
+    """Return a (tile_n, tile_n) sub-pixel-smoothly shifted periodic tile.
+
+    Uses exact periodic bilinear interpolation so continuous time-driven
+    advection never snaps to integer pixels.
+    """
+    sx = float(dx) % tile_n
+    sy = float(dy) % tile_n
+    x0 = int(np.floor(sx))
+    y0 = int(np.floor(sy))
+    fx = np.float32(sx - x0)
+    fy = np.float32(sy - y0)
+    omx = np.float32(1.0) - fx
+    omy = np.float32(1.0) - fy
+    t00 = tile2x[y0:y0 + tile_n, x0:x0 + tile_n]
+    t10 = tile2x[y0:y0 + tile_n, x0 + 1:x0 + 1 + tile_n]
+    t01 = tile2x[y0 + 1:y0 + 1 + tile_n, x0:x0 + tile_n]
+    t11 = tile2x[y0 + 1:y0 + 1 + tile_n, x0 + 1:x0 + 1 + tile_n]
+    return (t00 * (omx * omy) + t10 * (fx * omy) + t01 * (omx * fy) + t11 * (fx * fy)).astype(np.float32)
+
+
+def _sample_morphing_tile(
+    tile_a2x: np.ndarray,
+    tile_b2x: np.ndarray,
+    phase_tile: np.ndarray,
+    tile_n: int,
+    h: int,
+    w: int,
+    t: float,
+    vel_a: tuple[float, float],
+    vel_b: tuple[float, float],
+    omega: float,
+    phase_amp: float = 1.4,
+    ox: int = 0,
+    oy: int = 0,
+    extra_phase: np.ndarray | None = None,
+) -> np.ndarray:
+    """Synthesize a stationary, locally morphing 2D noise field on (h, w).
+
+    Combines two independent periodic Gaussian noise tiles drifting slowly
+    with sub-pixel bilinear interpolation in opposing directions, blended
+    via a spatially and temporally varying phase angle:
+        F(x, y, t) = cos(theta) * A(x + va*t) + sin(theta) * B(x + vb*t)
+    Since cos^2 + sin^2 == 1, the field preserves exact zero mean and unit
+    variance at every pixel and time while organically morphing locally.
+    """
+    a_tile = _shift_tile_bilinear(tile_a2x, tile_n, ox + vel_a[0] * t, oy + vel_a[1] * t)
+    b_tile = _shift_tile_bilinear(tile_b2x, tile_n, ox + vel_b[0] * t, oy + vel_b[1] * t)
+    ry = (h + tile_n - 1) // tile_n
+    rx = (w + tile_n - 1) // tile_n
+    a_full = np.tile(a_tile, (ry, rx))[:h, :w]
+    b_full = np.tile(b_tile, (ry, rx))[:h, :w]
+    p_base = phase_tile[:tile_n, :tile_n]
+    if ox or oy:
+        p_base = np.roll(np.roll(p_base, oy % tile_n, axis=0), ox % tile_n, axis=1)
+    p_full = np.tile(p_base, (ry, rx))[:h, :w]
+    theta = np.float32(omega * t) + np.float32(phase_amp) * p_full
+    if extra_phase is not None:
+        theta = theta + extra_phase
+    return (np.cos(theta) * a_full + np.sin(theta) * b_full).astype(np.float32)
+
+
+def _get_texture_tiles(internal_scale: int) -> dict[str, np.ndarray]:
+    """Return cached 2x2-tiled periodic Fourier noise fields for this scale."""
+    s = max(1, int(internal_scale))
+    cached = _TILE_CACHE.get(s)
+    if cached is not None:
+        return cached
+
+    # Generate at base resolution (2 px/world) then resample to internal_scale
+    base_res = 2
+    bn = _TILE_WORLD_PX * base_res  # 256
+    rng = np.random.default_rng(424201)
+
+    t_fine = _make_periodic_tile(bn, 0.85 * base_res, rng)
+    t_med = _make_periodic_tile(bn, 3.2 * base_res, rng)
+    t_chrom_c = _make_periodic_tile(bn, 2.4 * base_res, rng)
+    t_chrom_f = _make_periodic_tile(bn, 0.9 * base_res, rng)
+    t_chrom = 0.65 * t_chrom_c + 0.35 * t_chrom_f
+    t_chrom = ((t_chrom - t_chrom.mean()) / max(float(t_chrom.std()), 1e-6)).astype(np.float32)
+    t_mem = _make_periodic_tile(bn, 2.2 * base_res, rng)
+
+    # Independent companion tiles for smooth local temporal morphing
+    rng_b = np.random.default_rng(424202)
+    t_fine_b = _make_periodic_tile(bn, 0.85 * base_res, rng_b)
+    t_med_b = _make_periodic_tile(bn, 3.2 * base_res, rng_b)
+    t_mem_b = _make_periodic_tile(bn, 2.2 * base_res, rng_b)
+    t_phase = _make_periodic_tile(bn, 7.5 * base_res, rng_b)
+
+    n = _TILE_WORLD_PX * s
+    interp = cv2.INTER_AREA if s < base_res else cv2.INTER_LINEAR
+
+    def _prep(tile: np.ndarray) -> np.ndarray:
+        if tile.shape[0] != n:
+            tile = cv2.resize(tile, (n, n), interpolation=interp)
+        # 2x2 periodic tiling allows zero-copy contiguous bbox slicing
+        return np.tile(tile, (2, 2))
+
+    cached = {
+        "n": n,
+        "cyto_fine": _prep(t_fine),
+        "cyto_fine_b": _prep(t_fine_b),
+        "cyto_med": _prep(t_med),
+        "cyto_med_b": _prep(t_med_b),
+        "chromatin": _prep(t_chrom),
+        "membrane": _prep(t_mem),
+        "membrane_b": _prep(t_mem_b),
+        "phase": _prep(t_phase),
+    }
+    _TILE_CACHE[s] = cached
+    return cached
+
+
+def _tile_full(tile2x: np.ndarray, n: int, h: int, w: int, ox: int = 0, oy: int = 0) -> np.ndarray:
+    """Tile a periodic tile cleanly across an (h, w) canvas."""
+    base = tile2x[:n, :n]
+    ox %= n
+    oy %= n
+    if ox or oy:
+        base = np.roll(np.roll(base, oy, axis=0), ox, axis=1)
+    ry = (h + n - 1) // n
+    rx = (w + n - 1) // n
+    return np.tile(base, (ry, rx))[:h, :w]
+
+
+def _paint_quantized(canvas: np.ndarray, polys: list, values: np.ndarray,
+                     bins: int = 32) -> None:
+    """Fill polygons with per-polygon values in [0, 1] using batched cv2 calls."""
+    if not polys:
+        return
+    q = np.clip(np.rint(np.asarray(values, dtype=np.float32) * bins), 0, bins).astype(np.int32)
+    for k in np.unique(q):
+        if k <= 0:
+            continue
+        group = [polys[idx] for idx in np.flatnonzero(q == k)]
+        cv2.fillPoly(canvas, group, int(round(k * 255.0 / bins)), lineType=cv2.LINE_AA)
+
+
 class VoronoiSim(SimBase):
     """Confluent tissue simulation compatible with SimulationBridge.
 
@@ -77,6 +318,13 @@ class VoronoiSim(SimBase):
 
         # Generate tissue
         self.nucleus_fraction = nucleus_fraction
+
+        # Lazy per-cell appearance cache (auto-extends on cell division)
+        self._cell_nucleoli: list = []
+        self._cell_nuc_harmonics: np.ndarray = np.zeros((0, 4), dtype=np.float32)
+        self._cell_tex_off: np.ndarray = np.zeros((0, 2), dtype=np.float32)
+        self._cell_golgi_angle: np.ndarray = np.zeros(0, dtype=np.float32)
+        self._init_warp_field()
 
         self.centers = self._generate_centers(jitter)
         self._compute_voronoi()
@@ -262,6 +510,22 @@ class VoronoiSim(SimBase):
             np.column_stack([pts[:, 0], -pts[:, 1]]),
             np.column_stack([pts[:, 0], 2 * self.height - pts[:, 1]]),
         ]
+        # Corner mirrors for points in each quadrant ensure corner Voronoi cells
+        # meet all 4 frame corners cleanly without clipping discontinuities.
+        hw = 0.5 * self.width
+        hh = 0.5 * self.height
+        m_tl = (pts[:, 0] < hw) & (pts[:, 1] < hh)
+        m_tr = (pts[:, 0] >= hw) & (pts[:, 1] < hh)
+        m_bl = (pts[:, 0] < hw) & (pts[:, 1] >= hh)
+        m_br = (pts[:, 0] >= hw) & (pts[:, 1] >= hh)
+        if np.any(m_tl):
+            mirror.append(np.column_stack([-pts[m_tl, 0], -pts[m_tl, 1]]))
+        if np.any(m_tr):
+            mirror.append(np.column_stack([2 * self.width - pts[m_tr, 0], -pts[m_tr, 1]]))
+        if np.any(m_bl):
+            mirror.append(np.column_stack([-pts[m_bl, 0], 2 * self.height - pts[m_bl, 1]]))
+        if np.any(m_br):
+            mirror.append(np.column_stack([2 * self.width - pts[m_br, 0], 2 * self.height - pts[m_br, 1]]))
 
         extras = list(mirror)
         phantoms = getattr(self, "_phantom_seeds", None)
@@ -273,23 +537,26 @@ class VoronoiSim(SimBase):
 
         self.cell_regions = []
         self.cell_polygons = []
+        x_hi = float(self.width - 1)
+        y_hi = float(self.height - 1)
         for i in range(n):
             region_idx = self.vor.point_region[i]
             region = self.vor.regions[region_idx]
             if -1 not in region and len(region) > 0:
-                verts = self.vor.vertices[region].copy()
-                verts[:, 0] = np.clip(verts[:, 0], 0, self.width - 1)
-                verts[:, 1] = np.clip(verts[:, 1], 0, self.height - 1)
-                self.cell_polygons.append(verts)
-            else:
-                # Fallback: small hexagon at center
-                cx, cy = self.centers[i]
-                r = 10
-                angles = np.linspace(0, 2 * np.pi, 6, endpoint=False)
-                poly = np.column_stack(
-                    [cx + r * np.cos(angles), cy + r * np.sin(angles)]
+                verts = _clip_polygon_to_box(
+                    self.vor.vertices[region].copy(), 0.0, 0.0, x_hi, y_hi
                 )
-                self.cell_polygons.append(poly)
+                if len(verts) >= 3:
+                    self.cell_polygons.append(verts)
+                    continue
+            # Fallback: small hexagon at center
+            cx, cy = self.centers[i]
+            r = 10
+            angles = np.linspace(0, 2 * np.pi, 6, endpoint=False)
+            poly = np.column_stack(
+                [cx + r * np.cos(angles), cy + r * np.sin(angles)]
+            )
+            self.cell_polygons.append(poly)
 
         # Pad if fewer valid regions than cells
         while len(self.cell_polygons) < self.n_cells:
@@ -339,13 +606,16 @@ class VoronoiSim(SimBase):
         return contacts
 
     def _compute_cell_properties(self):
-        """Compute areas, centroids, nucleus radii."""
+        """Compute areas, area-weighted shoelace centroids, and nucleus radii."""
         self.cell_areas = np.zeros(self.n_cells)
         self.cell_centroids = np.zeros((self.n_cells, 2))
         self.nucleus_radii = np.zeros(self.n_cells)
 
         for i, poly in enumerate(self.cell_polygons[: self.n_cells]):
-            # Area (shoelace)
+            # Area and exact area-weighted centroid (shoelace formula).
+            # Unlike unweighted vertex mean ``poly.mean(axis=0)``, the true
+            # polygon centroid is continuous across T1 edge flips and boundary
+            # vertex creation/removal, preventing sudden nucleus jumps.
             n = len(poly)
             if n < 3:
                 self.cell_areas[i] = 100.0
@@ -353,56 +623,120 @@ class VoronoiSim(SimBase):
                 self.nucleus_radii[i] = 5.0
                 continue
             x, y = poly[:, 0], poly[:, 1]
-            area = 0.5 * abs(
-                np.sum(x[:-1] * y[1:] - x[1:] * y[:-1])
-                + x[-1] * y[0]
-                - x[0] * y[-1]
-            )
+            x2 = np.roll(x, -1)
+            y2 = np.roll(y, -1)
+            cross = x * y2 - x2 * y
+            signed_area = 0.5 * float(np.sum(cross))
+            area = abs(signed_area)
             self.cell_areas[i] = max(area, 1.0)
-            self.cell_centroids[i] = poly.mean(axis=0)
-            self.nucleus_radii[i] = np.sqrt(area / np.pi) * self.nucleus_fraction
+            if area > 1e-6:
+                inv_6a = 1.0 / (6.0 * signed_area)
+                cx = float(np.sum((x + x2) * cross)) * inv_6a
+                cy = float(np.sum((y + y2) * cross)) * inv_6a
+                self.cell_centroids[i] = (cx, cy)
+            else:
+                self.cell_centroids[i] = self.centers[i]
+            self.nucleus_radii[i] = np.sqrt(self.cell_areas[i] / np.pi) * self.nucleus_fraction
+
+    # ---- Smooth organic boundary warp & per-cell look ----
+
+    def _init_warp_field(self):
+        """Build a deterministic low-frequency 2D diffeomorphic warp field.
+
+        Evaluating the same continuous displacement field W(x, y) on subdivided
+        Voronoi edges curves every cell boundary organically while keeping
+        neighboring polygons 100% flush with zero gaps or overlaps.
+        """
+        area_per_cell = (self.width * self.height) / max(1, self.n_cells)
+        spacing = float(np.sqrt(area_per_cell / 0.866))
+        self._warp_spacing = spacing
+        self._warp_margin = max(6.0, min(20.0, spacing * 0.35))
+
+        wrng = np.random.default_rng(self.seed + 31337)
+        # 3 spatial scales x 2 orientations = 6 harmonic components for dx and dy
+        # Total RMS gradient stays < 0.38 so the warp is guaranteed fold-free.
+        scale_specs = [
+            (0.85 * spacing, min(3.0, 0.036 * spacing)),
+            (0.46 * spacing, min(1.5, 0.015 * spacing)),
+            (0.24 * spacing, min(0.7, 0.0055 * spacing) + 0.35 * max(0.0, self.membrane_ruffle)),
+        ]
+        kx_list, ky_list, px_list, py_list, ax_list, ay_list = [], [], [], [], [], []
+        for wl, amp in scale_specs:
+            k_mag = 2.0 * np.pi / max(6.0, wl)
+            base_ang = wrng.uniform(0.0, np.pi)
+            for d_ang in (0.0, 0.5 * np.pi + wrng.uniform(-0.25, 0.25)):
+                ang = base_ang + d_ang
+                kx_list.append(k_mag * np.cos(ang))
+                ky_list.append(k_mag * np.sin(ang))
+                px_list.append(wrng.uniform(0.0, 2.0 * np.pi))
+                py_list.append(wrng.uniform(0.0, 2.0 * np.pi))
+                ax_list.append(amp)
+                ay_list.append(amp)
+        self._warp_kx = np.array(kx_list, dtype=np.float64)
+        self._warp_ky = np.array(ky_list, dtype=np.float64)
+        self._warp_px = np.array(px_list, dtype=np.float64)
+        self._warp_py = np.array(py_list, dtype=np.float64)
+        self._warp_ax = np.array(ax_list, dtype=np.float64)
+        self._warp_ay = np.array(ay_list, dtype=np.float64)
+
+    def _warp_points(self, pts: np.ndarray) -> np.ndarray:
+        """Apply the smooth organic boundary displacement to an (N, 2) array."""
+        pts = np.asarray(pts, dtype=np.float64)
+        if len(pts) == 0:
+            return pts
+        x = pts[:, 0]
+        y = pts[:, 1]
+        # Smooth border taper so boundary edges stay flush with frame edges
+        m = self._warp_margin
+        tx = np.minimum(np.clip(x / m, 0.0, 1.0), np.clip((self.width - 1.0 - x) / m, 0.0, 1.0))
+        ty = np.minimum(np.clip(y / m, 0.0, 1.0), np.clip((self.height - 1.0 - y) / m, 0.0, 1.0))
+        taper = tx * ty
+
+        phase = x[:, None] * self._warp_kx[None, :] + y[:, None] * self._warp_ky[None, :]
+        dx = np.sin(phase + self._warp_px[None, :]) @ self._warp_ax
+        dy = np.sin(phase + self._warp_py[None, :]) @ self._warp_ay
+
+        out = np.empty_like(pts)
+        out[:, 0] = np.clip(x + dx * taper, 0.0, self.width - 1.0)
+        out[:, 1] = np.clip(y + dy * taper, 0.0, self.height - 1.0)
+        return out
+
+    def _subdivide_and_warp_segment(self, v1: np.ndarray, v2: np.ndarray) -> np.ndarray:
+        """Subdivide edge (v1, v2) symmetrically and apply the shared organic warp."""
+        edge = v2 - v1
+        edge_len = float(np.hypot(edge[0], edge[1]))
+        n_sub = max(3, min(10, int(np.ceil(edge_len / 5.0))))
+        t = np.linspace(0.0, 1.0, n_sub + 1)[:, None]
+        pts = v1[None, :] + t * edge[None, :]
+        return self._warp_points(pts)
 
     def _compute_ruffled_polygons(self):
-        """Create ruffled versions of cell polygons for realistic rendering.
+        """Create organic curved cell polygons for realistic epithelial rendering.
 
-        Subdivides each edge and adds perpendicular noise to create wavy,
-        organic-looking cell boundaries. The original cell_polygons are
-        kept for GT calculations; render_polygons are used for drawing.
+        Subdivides every Voronoi edge symmetrically and applies the continuous
+        2D spatial warp field so neighboring cells stay 100% flush with zero
+        gaps or overlaps. Original ``cell_polygons`` are kept intact for GT.
         """
-        if self.membrane_ruffle <= 0:
-            self.render_polygons = self.cell_polygons
-            return
+        if not hasattr(self, "_warp_kx"):
+            self._init_warp_field()
 
         self.render_polygons = []
         for i, poly in enumerate(self.cell_polygons[:self.n_cells]):
-            if len(poly) < 3:
+            n_verts = len(poly)
+            if n_verts < 3:
                 self.render_polygons.append(poly)
                 continue
-            rng = np.random.default_rng(self.seed + i * 1000 + 7777)
-            ruffled = []
-            n_verts = len(poly)
-            subdivisions = 4  # each edge gets 4 sub-segments
+            segs = []
             for j in range(n_verts):
                 v1 = poly[j]
                 v2 = poly[(j + 1) % n_verts]
                 edge = v2 - v1
-                edge_len = np.linalg.norm(edge)
-                if edge_len < 2:
-                    ruffled.append(v1)
-                    continue
-                perp = np.array([-edge[1], edge[0]])
-                perp /= edge_len  # unit perpendicular
-                ruffled.append(v1)
-                for k in range(1, subdivisions):
-                    t = k / subdivisions
-                    mid = v1 + t * edge
-                    offset = rng.normal(0, self.membrane_ruffle) * perp
-                    mid = mid + offset
-                    # Clip to image bounds
-                    mid[0] = np.clip(mid[0], 0, self.width - 1)
-                    mid[1] = np.clip(mid[1], 0, self.height - 1)
-                    ruffled.append(mid)
-            self.render_polygons.append(np.array(ruffled))
+                edge_len = float(np.hypot(edge[0], edge[1]))
+                n_sub = max(2, min(10, int(np.ceil(edge_len / 5.0))))
+                t = np.linspace(0.0, 1.0, n_sub, endpoint=False)[:, None]
+                segs.append(v1[None, :] + t * edge[None, :])
+            dense = np.vstack(segs)
+            self.render_polygons.append(self._warp_points(dense))
 
         # Pad if needed
         while len(self.render_polygons) < self.n_cells:
@@ -411,6 +745,167 @@ class VoronoiSim(SimBase):
                 self.render_polygons.append(self.cell_polygons[idx])
             else:
                 self.render_polygons.append(self.cell_polygons[-1])
+
+    def _ensure_cell_looks(self):
+        """Lazily populate deterministic per-cell nucleoli, wobble, and texture offsets.
+
+        Safe under DynamicVoronoiSim cell division (auto-extends whenever
+        ``self.n_cells`` grows).
+        """
+        cur = len(self._cell_nucleoli)
+        if cur >= self.n_cells:
+            return
+        new_n = self.n_cells - cur
+        harmonics = np.empty((new_n, 4), dtype=np.float32)
+        tex_off = np.empty((new_n, 2), dtype=np.float32)
+        golgi_ang = np.empty(new_n, dtype=np.float32)
+        for k in range(new_n):
+            idx = cur + k
+            lrng = np.random.default_rng(self.seed + idx * 7919 + 17)
+            # 1-3 nucleoli per cell: (angle, dist_frac, radius_frac)
+            n_nuc = int(lrng.choice([1, 1, 2, 2, 3]))
+            nucs = []
+            for _ in range(n_nuc):
+                nucs.append((
+                    float(lrng.uniform(0.0, 2.0 * np.pi)),
+                    float(lrng.uniform(0.14, 0.50)),
+                    float(lrng.uniform(0.15, 0.23)),
+                ))
+            self._cell_nucleoli.append(nucs)
+            # Subtle organic nuclear contour irregularity (2nd & 3rd harmonics)
+            harmonics[k, 0] = lrng.uniform(0.015, 0.055)
+            harmonics[k, 1] = lrng.uniform(0.0, 2.0 * np.pi)
+            harmonics[k, 2] = lrng.uniform(0.010, 0.035)
+            harmonics[k, 3] = lrng.uniform(0.0, 2.0 * np.pi)
+            tex_off[k, 0] = lrng.uniform(0.0, 1.0)
+            tex_off[k, 1] = lrng.uniform(0.0, 1.0)
+            golgi_ang[k] = lrng.uniform(0.0, 2.0 * np.pi)
+
+        self._cell_nuc_harmonics = (
+            np.vstack([self._cell_nuc_harmonics, harmonics])
+            if len(self._cell_nuc_harmonics) else harmonics
+        )
+        self._cell_tex_off = (
+            np.vstack([self._cell_tex_off, tex_off])
+            if len(self._cell_tex_off) else tex_off
+        )
+        self._cell_golgi_angle = (
+            np.concatenate([self._cell_golgi_angle, golgi_ang])
+            if len(self._cell_golgi_angle) else golgi_ang
+        )
+
+    def _build_nucleus_geometry(self, renderable=None, positive_mask=None):
+        """Vectorized organic oval polygons for all visible nuclei at internal scale.
+
+        Returns (indices, centers_int, radii_int, polys_float) where
+        polys_float has shape (M, _NUC_VERTS, 2).
+        """
+        self._ensure_cell_looks()
+        n = self.n_cells
+        mask = np.ones(n, dtype=bool)
+        if renderable is not None:
+            mask &= np.asarray(renderable[:n], dtype=bool)
+        if positive_mask is not None:
+            mask &= np.asarray(positive_mask[:n], dtype=bool)
+
+        idxs = np.flatnonzero(mask)
+        if len(idxs) == 0:
+            return (idxs, np.zeros((0, 2), dtype=np.float32),
+                    np.zeros(0, dtype=np.float32),
+                    np.zeros((0, _NUC_VERTS, 2), dtype=np.float32))
+
+        s = float(self.internal_scale)
+        cx = self.cell_centroids[idxs, 0]
+        cy = self.cell_centroids[idxs, 1]
+        r_w = self.nucleus_radii[idxs]
+        off = self._nuc_offset_frac[idxs] * r_w
+        ang = self._nuc_offset_angle[idxs]
+        ncx = cx + off * np.cos(ang)
+        ncy = cy + off * np.sin(ang)
+
+        in_bounds = (ncx >= 0) & (ncx < self.width) & (ncy >= 0) & (ncy < self.height)
+        idxs = idxs[in_bounds]
+        if len(idxs) == 0:
+            return (idxs, np.zeros((0, 2), dtype=np.float32),
+                    np.zeros(0, dtype=np.float32),
+                    np.zeros((0, _NUC_VERTS, 2), dtype=np.float32))
+
+        ncx = ncx[in_bounds] * s
+        ncy = ncy[in_bounds] * s
+        r_i = np.maximum(3.0 * s, r_w[in_bounds] * s)
+        asp = self._nuc_aspect[idxs]
+        ori = self._nuc_orient[idxs]
+
+        # Organic wobble
+        h = self._cell_nuc_harmonics[idxs]
+        wobble = (1.0
+                  + h[:, 0:1] * np.cos(2.0 * _NUC_ANGLES[None, :] + h[:, 1:2])
+                  + h[:, 2:3] * np.cos(3.0 * _NUC_ANGLES[None, :] + h[:, 3:4]))
+
+        lx = (r_i * asp)[:, None] * wobble * _NUC_COS[None, :]
+        ly = r_i[:, None] * wobble * _NUC_SIN[None, :]
+        co = np.cos(ori)[:, None]
+        so = np.sin(ori)[:, None]
+
+        polys = np.empty((len(idxs), _NUC_VERTS, 2), dtype=np.float32)
+        polys[..., 0] = ncx[:, None] + lx * co - ly * so
+        polys[..., 1] = ncy[:, None] + lx * so + ly * co
+
+        centers = np.column_stack([ncx, ncy]).astype(np.float32)
+        return idxs, centers, r_i.astype(np.float32), polys
+
+    def _render_nucleoli_field(self, idxs: np.ndarray, centers: np.ndarray,
+                               radii: np.ndarray) -> np.ndarray:
+        """Render soft 2D float32 nucleoli field in [0, 1] for given nuclei."""
+        canvas = np.zeros((self._ih, self._iw), dtype=np.uint8)
+        s = float(self.internal_scale)
+        for idx, (ncx, ncy), r_i in zip(idxs, centers, radii):
+            asp = float(self._nuc_aspect[idx])
+            ori = float(self._nuc_orient[idx])
+            co, so = np.cos(ori), np.sin(ori)
+            for ang, dist_f, rad_f in self._cell_nucleoli[idx]:
+                nr = rad_f * r_i
+                if nr < 0.7:
+                    continue
+                lx = dist_f * r_i * asp * np.cos(ang)
+                ly = dist_f * r_i * np.sin(ang)
+                px = ncx + lx * co - ly * so
+                py = ncy + lx * so + ly * co
+                cv2.circle(
+                    canvas,
+                    (int(round(px * 4.0)), int(round(py * 4.0))),
+                    max(1, int(round(nr * 4.0))),
+                    255, -1, lineType=cv2.LINE_AA, shift=2,
+                )
+        return _fast_blur(canvas.astype(np.float32) * (1.0 / 255.0), 0.42 * s)
+
+    def _sample_cell_texture(self, tile2x: np.ndarray, tile_n: int,
+                             idxs: np.ndarray, polys_list: list,
+                             anchors: np.ndarray) -> np.ndarray:
+        """Anchor periodic noise tile per cell using fast contiguous slices."""
+        h, w = self._ih, self._iw
+        tex = np.zeros((h, w), dtype=np.float32)
+        for idx, pts, anc in zip(idxs, polys_list, anchors):
+            if len(pts) < 3:
+                continue
+            x0 = max(0, int(pts[:, 0].min()) - 1)
+            y0 = max(0, int(pts[:, 1].min()) - 1)
+            x1 = min(w, int(pts[:, 0].max()) + 2)
+            y1 = min(h, int(pts[:, 1].max()) + 2)
+            bw, bh = x1 - x0, y1 - y0
+            if bw <= 0 or bh <= 0:
+                continue
+            ox_cell = int(self._cell_tex_off[idx, 0] * tile_n)
+            oy_cell = int(self._cell_tex_off[idx, 1] * tile_n)
+            ox = (x0 - int(round(float(anc[0]))) + ox_cell) % tile_n
+            oy = (y0 - int(round(float(anc[1]))) + oy_cell) % tile_n
+            if bw <= tile_n and bh <= tile_n:
+                tex[y0:y1, x0:x1] = tile2x[oy:oy + bh, ox:ox + bw]
+            else:
+                ix = (np.arange(bw) + ox) % tile_n
+                iy = (np.arange(bh) + oy) % tile_n
+                tex[y0:y1, x0:x1] = tile2x[:tile_n, :tile_n][iy[:, None], ix[None, :]]
+        return tex
 
     def _make_scaled_proxy(self):
         """Create a proxy object with scaled coordinates for external renderers."""
@@ -467,7 +962,6 @@ class VoronoiSim(SimBase):
                   if hasattr(self, "state_devices") else None)
             label = (fw.get("label") or fw.get("Label") or "") if fw else ""
             if label not in modality["channels_allowed"]:
-                import numpy as np
                 return np.zeros_like(img)
         # AO: build axis-distinguishable per-axis PSF parameters.
         # Identity (flat / no DM) yields psf_params=None → unchanged.
@@ -488,15 +982,37 @@ class VoronoiSim(SimBase):
 
         saved_psf = pipe.psf_sigma
         saved_bleach = pipe.photobleach_rate
+        saved_noise = pipe.noise_cfg
+        is_3ch = img.ndim == 3
+        work = img[:, :, 0] if is_3ch else img
+        use_fast_noise = (
+            bool(saved_noise)
+            and saved_noise.get("photon_scale", 0) > 0
+            and saved_noise.get("dark_current", 0) <= 0
+            and saved_noise.get("banding_std", 0) <= 0
+            and not pipe.camera_cfg
+            and pipe.debris_cfg is None
+        )
         try:
             pipe.psf_sigma = base_sigma
             pipe.photobleach_rate = saved_bleach * modality.get(
                 "bleach_rate_mult", 1.0)
-            return pipe.apply(img, wavelength_nm=wavelength_nm,
-                              psf_params=psf_params)
+            if use_fast_noise:
+                pipe.noise_cfg = {}
+            out = pipe.apply(work, wavelength_nm=wavelength_nm,
+                             psf_params=psf_params)
+            if use_fast_noise:
+                f = out.astype(np.float32)
+                ps = float(saved_noise.get("photon_scale", 0.0))
+                rs = float(saved_noise.get("read_std", 0.0))
+                var = np.maximum(f, 0.0) / ps + rs * rs
+                noise = pipe.rng.standard_normal(f.shape, dtype=np.float32)
+                out = np.clip(f + noise * np.sqrt(var), 0.0, 255.0).astype(np.uint8)
+            return cv2.cvtColor(out, cv2.COLOR_GRAY2BGR) if is_3ch else out
         finally:
             pipe.psf_sigma = saved_psf
             pipe.photobleach_rate = saved_bleach
+            pipe.noise_cfg = saved_noise
 
     def _render_full_tissue(self):
         """Pre-render full tissue images for all 3 modes.
@@ -715,87 +1231,234 @@ class VoronoiSim(SimBase):
         return 0
 
     def _render_bf_full(self) -> np.ndarray:
-        """Render full brightfield/phase-contrast image at internal resolution."""
-        s = self.internal_scale
-        lt = max(1, s // 2)
-        img = np.full((self._ih, self._iw, 3), 128, dtype=np.uint8)
+        """Render full brightfield/phase-contrast epithelial monolayer at internal resolution."""
+        s = float(self.internal_scale)
+        h, w = self._ih, self._iw
         renderable = getattr(self, '_renderable', None)
+        self._ensure_cell_looks()
+        tiles = _get_texture_tiles(self.internal_scale)
+        tile_n = tiles["n"]
+
+        # 1. Neutral phase-contrast substrate (visible in wounds / ghost gaps)
+        base_bg = 130.0
+        img = np.full((h, w), base_bg, dtype=np.float32)
+
+        # Collect visible cells (normal polygonal vs stage >= 3 rounded apoptotic)
+        normal_idxs = []
+        normal_polys = []
+        normal_anchors = []
+        normal_shades = []
+        apo_cells = []  # (i, cx, cy, cell_r, stage, shade)
 
         for i, poly in enumerate(self.render_polygons[: self.n_cells]):
             if len(poly) < 3 or (renderable is not None and not renderable[i]):
                 continue
             stage = self._get_apoptosis_stage(i)
-            pts = (poly * s).astype(np.int32).reshape(-1, 1, 2)
-            gray = int(self.cell_gray[i])
+            # Subtle realistic cell-to-cell optical density variation (~111-125)
+            shade = 118.0 + (float(self.cell_gray[i]) - 127.5) * 0.24
             if stage >= 2:
-                gray = min(128, gray + 15 * stage)
-            cv2.fillPoly(img, [pts], (gray, gray, gray))
-
+                shade = min(132.0, shade + 8.0 * stage)
             if stage >= 3:
-                cx, cy = self._s(self.cell_centroids[i][0]), self._s(self.cell_centroids[i][1])
-                cell_r = max(8 * s, self._s(self.nucleus_radii[i] * 2.5))
-                cv2.fillPoly(img, [pts], (128, 128, 128))
-                cv2.circle(img, (cx, cy), cell_r,
-                           (gray, gray, gray), -1, cv2.LINE_AA)
-
-        # Phase-contrast halo on cell periphery (Becke line). Real phase
-        # contrast images show pronounced bright rings — bumped from
-        # halo_val=155 to 195 so the contrast against the 128 background
-        # is genuinely visible.
-        for i, poly in enumerate(self.render_polygons[: self.n_cells]):
-            if len(poly) < 3 or (renderable is not None and not renderable[i]):
-                continue
-            stage = self._get_apoptosis_stage(i)
-            pts = (poly * s).astype(np.int32).reshape(-1, 1, 2)
-            halo_val = 195 + min(30, 10 * stage)
-            if stage >= 3:
-                cx, cy = self._s(self.cell_centroids[i][0]), self._s(self.cell_centroids[i][1])
-                cell_r = max(8 * s, self._s(self.nucleus_radii[i] * 2.5))
-                cv2.circle(img, (cx, cy), cell_r + 2 * s,
-                           (halo_val, halo_val, halo_val), max(4, 4 * lt), cv2.LINE_AA)
+                cx = self._sf(self.cell_centroids[i][0])
+                cy = self._sf(self.cell_centroids[i][1])
+                cell_r = max(8.0 * s, self._sf(self.nucleus_radii[i] * 2.5))
+                apo_cells.append((i, cx, cy, cell_r, stage, shade))
             else:
-                cv2.polylines(img, [pts], True, (halo_val, halo_val, halo_val),
-                              thickness=max(4, 4 * lt), lineType=cv2.LINE_AA)
+                pts_i = np.rint(poly * s).astype(np.int32)
+                normal_idxs.append(i)
+                normal_polys.append(pts_i)
+                normal_anchors.append(self.cell_centroids[i] * s)
+                normal_shades.append(shade)
 
-        # Junctions
-        for i, poly in enumerate(self.render_polygons[: self.n_cells]):
-            if len(poly) < 3 or (renderable is not None and not renderable[i]):
-                continue
-            stage = self._get_apoptosis_stage(i)
-            pts = (poly * s).astype(np.int32).reshape(-1, 1, 2)
-            if stage >= 3:
-                cx, cy = self._s(self.cell_centroids[i][0]), self._s(self.cell_centroids[i][1])
-                cell_r = max(8 * s, self._s(self.nucleus_radii[i] * 2.5))
-                cv2.circle(img, (cx, cy), cell_r,
-                           (40, 40, 40), max(2, lt), cv2.LINE_AA)
+        # 2. Cell mask, subtle cell-to-cell base fill, and 3D thickness dome T
+        cell_mask_u8 = np.zeros((h, w), dtype=np.uint8)
+        dome_u8 = np.zeros((h, w), dtype=np.uint8)
+
+        if normal_polys:
+            cv2.fillPoly(cell_mask_u8, normal_polys, 255, lineType=cv2.LINE_AA)
+            # Quantized per-cell shade fill (values in [0, 1] scaled from 85..150)
+            sh_norm = np.clip((np.array(normal_shades, dtype=np.float32) - 85.0) / 65.0, 0.0, 1.0)
+            sh_canvas = np.zeros((h, w), dtype=np.uint8)
+            _paint_quantized(sh_canvas, normal_polys, sh_norm, bins=24)
+            inside = cell_mask_u8 > 0
+            img[inside] = 85.0 + sh_canvas[inside].astype(np.float32) * (65.0 / 255.0)
+
+            # 3-layer concentric optical thickness dome scaled toward each cell centroid
+            for sc, lv in ((1.0, 90), (0.72, 180), (0.45, 255)):
+                if sc == 1.0:
+                    cv2.fillPoly(dome_u8, normal_polys, lv, lineType=cv2.LINE_AA)
+                else:
+                    scaled_polys = [
+                        np.rint(anc[None, :] + sc * (p.astype(np.float32) - anc[None, :])).astype(np.int32)
+                        for p, anc in zip(normal_polys, normal_anchors)
+                    ]
+                    cv2.fillPoly(dome_u8, scaled_polys, lv, lineType=cv2.LINE_AA)
+
+        # Apoptotic rounded stage >= 3 cells
+        for i, cx, cy, cell_r, stage, shade in apo_cells:
+            icx, icy, ir = int(round(cx)), int(round(cy)), max(1, int(round(cell_r)))
+            cv2.circle(cell_mask_u8, (icx, icy), ir, 255, -1, cv2.LINE_AA)
+            cv2.circle(dome_u8, (icx, icy), ir, 240, -1, cv2.LINE_AA)
+            y0, y1 = max(0, icy - ir - 1), min(h, icy + ir + 2)
+            x0, x1 = max(0, icx - ir - 1), min(w, icx + ir + 2)
+            if y1 > y0 and x1 > x0:
+                yy, xx = np.ogrid[y0:y1, x0:x1]
+                cm = (xx - icx) ** 2 + (yy - icy) ** 2 <= ir * ir
+                img[y0:y1, x0:x1][cm] = shade
+
+        cell_mask = cell_mask_u8.astype(np.float32) * (1.0 / 255.0)
+        T = _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 2.5 * s)
+        T *= cell_mask
+        # Subtle optical-path darkening at thicker cell core
+        img -= 9.5 * T
+
+        # 3. Locally morphing cytoplasmic texture + perinuclear granules
+        #    Evaluated at band-limited working scale (<=2 px/world) with sub-pixel
+        #    bilinear drift and per-cell independent phase so live phase-contrast
+        #    granules evolve organically with zero integer-pixel snapping.
+        if normal_polys:
+            sim_t = float(getattr(self, "_time", 0.0))
+            ws_bf = max(1, min(int(self.internal_scale), 2))
+            wh_bf = self.height * ws_bf
+            ww_bf = self.width * ws_bf
+            tiles_bf = _get_texture_tiles(ws_bf)
+            tn_bf = tiles_bf["n"]
+            idx_arr = np.array(normal_idxs, dtype=np.int32)
+            bf_ratio = float(ws_bf) / s
+            polys_bf = (
+                normal_polys if ws_bf == int(self.internal_scale)
+                else [np.rint(p * bf_ratio).astype(np.int32) for p in normal_polys]
+            )
+            ph_u8 = np.zeros((wh_bf, ww_bf), dtype=np.uint8)
+            _paint_quantized(ph_u8, polys_bf, self._cell_tex_off[idx_arr, 0], bins=32)
+            cell_ph = ph_u8.astype(np.float32) * (2.0 * np.pi / 255.0)
+            cf_w = _sample_morphing_tile(
+                tiles_bf["cyto_fine"], tiles_bf["cyto_fine_b"], tiles_bf["phase"],
+                tn_bf, wh_bf, ww_bf, sim_t,
+                vel_a=(-0.38 * ws_bf, 0.24 * ws_bf),
+                vel_b=(0.30 * ws_bf, -0.34 * ws_bf),
+                omega=0.38, phase_amp=1.55,
+                ox=int(self.seed * 29), oy=int(self.seed * 7),
+                extra_phase=cell_ph * np.float32(1.5),
+            )
+            cm_w = _sample_morphing_tile(
+                tiles_bf["cyto_med"], tiles_bf["cyto_med_b"], tiles_bf["phase"],
+                tn_bf, wh_bf, ww_bf, sim_t,
+                vel_a=(0.26 * ws_bf, 0.16 * ws_bf),
+                vel_b=(-0.22 * ws_bf, 0.24 * ws_bf),
+                omega=0.26, phase_amp=1.35,
+                ox=int(self.seed * 11), oy=int(self.seed * 17),
+                extra_phase=cell_ph,
+            )
+            if (wh_bf, ww_bf) != (h, w):
+                cyto_fine = cv2.resize(cf_w, (w, h), interpolation=cv2.INTER_LINEAR)
+                cyto_med = cv2.resize(cm_w, (w, h), interpolation=cv2.INTER_LINEAR)
             else:
-                cv2.polylines(img, [pts], True, (40, 40, 40), thickness=max(2, lt),
-                              lineType=cv2.LINE_AA)
+                cyto_fine = cf_w
+                cyto_med = cm_w
+        else:
+            cyto_fine = np.zeros((h, w), dtype=np.float32)
+            cyto_med = np.zeros((h, w), dtype=np.float32)
 
-        # Nuclei (ellipsoidal, offset from centroid)
-        for i in range(self.n_cells):
-            if renderable is not None and not renderable[i]:
-                continue
-            ncx, ncy = self._nuc_center(i)
-            if 0 <= ncx < self.width and 0 <= ncy < self.height:
-                # Bright phase-contrast ring around the dense nucleus
-                # (Becke line — characteristic of phase optics).
-                r = max(3 * s, self._s(self.nucleus_radii[i]))
-                ix, iy = self._s(ncx), self._s(ncy)
-                cv2.circle(img, (ix, iy), int(r + 1.5 * s),
-                           (185, 185, 185), max(2, lt), cv2.LINE_AA)
-                self._draw_nucleus(img, i, (60, 60, 60), -1)
-                # Brighter inner region
-                inner_r = max(1, r // 2)
-                cv2.circle(img, (ix, iy), inner_r, (50, 50, 50), -1, cv2.LINE_AA)
+        # Gentle substrate grain outside cells + cytoplasmic heterogeneity inside
+        sub_tex = _tile_full(tiles["cyto_fine"], tile_n, h, w, ox=self.seed * 13, oy=self.seed * 7)
+        img += (1.0 - cell_mask) * (1.2 * sub_tex)
+        img += cell_mask * (4.0 * cyto_med + 3.4 * cyto_fine)
+
+        # 4. Translucent lighter nuclei + dark nuclear envelope rim + dark nucleoli + perinuclear granules
+        nuc_idxs, nuc_centers, nuc_radii, nuc_polys_f = self._build_nucleus_geometry(renderable=renderable)
+        if len(nuc_idxs) > 0:
+            nuc_polys_i = [np.rint(p).astype(np.int32) for p in nuc_polys_f]
+            inner_polys_i = [
+                np.rint(c[None, :] + 0.62 * (p - c[None, :])).astype(np.int32)
+                for p, c in zip(nuc_polys_f, nuc_centers)
+            ]
+            nm_u8 = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(nm_u8, nuc_polys_i, 195, lineType=cv2.LINE_AA)
+            cv2.fillPoly(nm_u8, inner_polys_i, 255, lineType=cv2.LINE_AA)
+            nm = _fast_blur(nm_u8.astype(np.float32) * (1.0 / 255.0), 0.85 * s)
+            np.minimum(nm, 1.0, out=nm)
+
+            # Perinuclear organelle ring (1.0x to 1.85x nuclear radius, outside nucleus)
+            peri_u8 = np.zeros((h, w), dtype=np.uint8)
+            peri_polys_i = [
+                np.rint(c[None, :] + 1.85 * (p - c[None, :])).astype(np.int32)
+                for p, c in zip(nuc_polys_f, nuc_centers)
+            ]
+            cv2.fillPoly(peri_u8, peri_polys_i, 255, lineType=cv2.LINE_AA)
+            peri_ring = _fast_blur(peri_u8.astype(np.float32) * (1.0 / 255.0), 1.8 * s)
+            peri_ring *= cell_mask
+            peri_ring *= np.clip(1.0 - nm * 1.4, 0.0, 1.0)
+
+            # Dark perinuclear phase granules + occasional tiny bright refractile vesicles
+            img -= 22.0 * np.clip(cyto_fine - 0.85, 0.0, None) * peri_ring
+            img += 20.0 * np.clip(-cyto_fine - 1.45, 0.0, None) * peri_ring
+
+            # Translucent pale nucleus interior (lighter than cytoplasm like real MDCK phase-contrast)
+            img += (24.0 + 3.8 * cyto_med) * nm
+
+            # Subtle dark nuclear envelope rim from optical-path gradient
+            nuc_env = _fast_blur(nm, 1.15 * s)
+            nuc_env -= nm
+            np.clip(nuc_env, 0.0, None, out=nuc_env)
+            img -= 42.0 * nuc_env
+
+            # 1-3 dark nucleoli inside each translucent nucleus (shared with DAPI!)
+            nucleoli = self._render_nucleoli_field(nuc_idxs, nuc_centers, nuc_radii)
+            img -= 46.0 * nucleoli * np.clip(nm * 1.6, 0.0, 1.0)
+
+        # 5. Organic cell-cell junctions & soft luminous phase-contrast Becke halo
+        junc_halo_u8 = np.zeros((h, w), dtype=np.uint8)
+        junc_seam_u8 = np.zeros((h, w), dtype=np.uint8)
+        if normal_polys:
+            halo_t = max(2, int(round(1.7 * s)))
+            seam_t = max(1, int(round(0.55 * s)))
+            cv2.polylines(junc_halo_u8, normal_polys, True, 255, thickness=halo_t, lineType=cv2.LINE_AA)
+            cv2.polylines(junc_seam_u8, normal_polys, True, 255, thickness=seam_t, lineType=cv2.LINE_AA)
+        for i, cx, cy, cell_r, stage, shade in apo_cells:
+            icx, icy, ir = int(round(cx)), int(round(cy)), max(1, int(round(cell_r)))
+            cv2.circle(junc_halo_u8, (icx, icy), ir + max(1, int(round(1.2 * s))),
+                       255, max(2, int(round(2.0 * s))), cv2.LINE_AA)
+            cv2.circle(junc_seam_u8, (icx, icy), ir,
+                       255, max(1, int(round(0.8 * s))), cv2.LINE_AA)
+
+        # Suppress artificial junction lines along the clipped outer frame edges
+        b = max(2, int(round(1.25 * s)))
+        for jc in (junc_halo_u8, junc_seam_u8):
+            jc[:b, :] = 0
+            jc[-b:, :] = 0
+            jc[:, :b] = 0
+            jc[:, -b:] = 0
+
+        # Modulate junctions with smooth periodic field so brightness varies organically
+        mem_mod = _tile_full(tiles["membrane"], tile_n, h, w, ox=self.seed * 19, oy=self.seed * 23)
+        j_mod = np.clip(0.76 + 0.34 * mem_mod, 0.42, 1.32)
+
+        halo_field = _fast_blur(junc_halo_u8.astype(np.float32) * (1.0 / 255.0), 1.85 * s)
+        seam_field = _fast_blur(junc_seam_u8.astype(np.float32) * (1.0 / 255.0), 0.45 * s)
+        img += 68.0 * halo_field * j_mod
+        img -= 38.0 * seam_field * np.clip(0.80 + 0.25 * mem_mod, 0.55, 1.25)
+
+        # Free-edge Becke halo (wound edges & rounded apoptotic cells)
+        extra = 0.55 * _fast_blur(cell_mask, 0.6 * s) + 0.45 * T
+        edge_halo = _fast_blur(extra, 2.0 * s)
+        edge_halo -= extra
+        np.clip(edge_halo, 0.0, None, out=edge_halo)
+        img += 185.0 * edge_halo
+
+        # Gentle overall optical-system softness
+        img = _fast_blur(img, 0.36 * s)
+        img_u8 = np.clip(img, 0.0, 255.0).astype(np.uint8)
 
         # Wound debris (BF: small dark fragments)
-        self._draw_wound_debris(img, channel="bf")
+        self._draw_wound_debris(img_u8, channel="bf")
 
         if not self._skip_pipeline:
-            img = self._apply_voronoi_pipeline(
-                self._bf_pipeline, img, wavelength_nm=0, mode=0)
-        return img
+            return self._apply_voronoi_pipeline(
+                self._bf_pipeline, cv2.cvtColor(img_u8, cv2.COLOR_GRAY2BGR),
+                wavelength_nm=0, mode=0,
+            )
+        return cv2.cvtColor(img_u8, cv2.COLOR_GRAY2BGR)
 
     def _draw_wound_debris(self, img, channel: str):
         """Draw shed cellular fragments inside the wound mask.
@@ -812,6 +1475,7 @@ class VoronoiSim(SimBase):
         if not debris:
             return
         s = self.internal_scale
+        is_3ch = img.ndim == 3
         for ox, oy, r_world, bright in debris:
             ix, iy = self._s(ox), self._s(oy)
             ir = max(1, int(r_world * s))
@@ -822,159 +1486,224 @@ class VoronoiSim(SimBase):
                     val = int(bright * 90)              # dim ~20–50
                 else:  # mem
                     val = int(bright * 110)             # dim ~25–60
-                cv2.circle(img, (ix, iy), ir,
-                           (val, val, val), -1, cv2.LINE_AA)
+                color = (val, val, val) if is_3ch else val
+                cv2.circle(img, (ix, iy), ir, color, -1, cv2.LINE_AA)
 
     def _render_nuc_full(self) -> np.ndarray:
-        """Render full nuclear fluorescence image at internal resolution."""
-        s = self.internal_scale
-        img = np.zeros((self._ih, self._iw, 3), dtype=np.uint8)
-
+        """Render full DAPI nuclear fluorescence image at internal resolution."""
+        s = float(self.internal_scale)
+        h, w = self._ih, self._iw
         renderable = getattr(self, '_renderable', None)
+        self._ensure_cell_looks()
+        tiles = _get_texture_tiles(self.internal_scale)
+        tile_n = tiles["n"]
 
-        if self.textured_nuclei:
-            # Textured nuclei renders into img using sim coordinates
-            # Pass scaled coordinates via a proxy
-            render_textured_nuclei(
-                img, self._make_scaled_proxy(),
-                positive=self.has_nucleus_marker,
-                intensities=self.nucleus_intensity,
-                rng=np.random.default_rng(self.seed + 5000),
-                renderable=renderable,
-            )
-        else:
-            for i, poly in enumerate(self.render_polygons[: self.n_cells]):
-                if len(poly) < 3 or (renderable is not None and not renderable[i]):
-                    continue
-                pts = (poly * s).astype(np.int32).reshape(-1, 1, 2)
-                auto_level = int(self.rng.uniform(5, 12))
-                cv2.fillPoly(img, [pts], (auto_level, auto_level, auto_level))
+        # Near-black epifluorescence baseline (~4 ADU) + ultra-faint cell autofluorescence
+        img = np.full((h, w), 4.0, dtype=np.float32)
 
-            for i in range(self.n_cells):
-                if renderable is not None and not renderable[i]:
-                    continue
-                if not self.has_nucleus_marker[i]:
-                    continue
-                ncx, ncy = self._nuc_center(i)
-                if 0 <= ncx < self.width and 0 <= ncy < self.height:
-                    intensity = int(self.nucleus_intensity[i] * 200)
-                    self._draw_nucleus(img, i, (intensity, intensity, intensity), -1)
-                    # Brighter inner region
-                    r = max(3 * s, self._s(self.nucleus_radii[i]))
-                    ix, iy = self._s(ncx), self._s(ncy)
-                    bright = min(255, int(intensity * 1.2))
-                    cv2.circle(img, (ix, iy), max(1, r // 2),
-                               (bright, bright, bright), -1, cv2.LINE_AA)
+        cell_polys = [
+            np.rint(poly * s).astype(np.int32)
+            for i, poly in enumerate(self.render_polygons[: self.n_cells])
+            if len(poly) >= 3 and (renderable is None or renderable[i])
+        ]
+        if cell_polys:
+            cm = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(cm, cell_polys, 255, lineType=cv2.LINE_AA)
+            img += 2.0 * (cm.astype(np.float32) * (1.0 / 255.0))
 
-        self._draw_wound_debris(img, channel="nuc")
+        # Vectorized domed nuclei (bright on dark background)
+        nuc_idxs, nuc_centers, nuc_radii, nuc_polys_f = self._build_nucleus_geometry(
+            renderable=renderable, positive_mask=self.has_nucleus_marker,
+        )
+        if len(nuc_idxs) > 0:
+            vals = np.clip(self.nucleus_intensity[nuc_idxs], 0.0, 1.25).astype(np.float32)
+            vmax = max(1.0, float(vals.max()))
+            v_norm = vals / vmax
+
+            nuc_polys_i = [np.rint(p).astype(np.int32) for p in nuc_polys_f]
+            inner_polys_i = [
+                np.rint(c[None, :] + 0.62 * (p - c[None, :])).astype(np.int32)
+                for p, c in zip(nuc_polys_f, nuc_centers)
+            ]
+
+            dome_u8 = np.zeros((h, w), dtype=np.uint8)
+            _paint_quantized(dome_u8, nuc_polys_i, 0.74 * v_norm, bins=32)
+            _paint_quantized(dome_u8, inner_polys_i, v_norm, bins=32)
+            dome = _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 0.95 * s) * vmax
+
+            # Subtle nuclear lamina brightening near periphery
+            rim_u8 = np.zeros((h, w), dtype=np.uint8)
+            rim_t = max(1, int(round(0.65 * s)))
+            q_rim = np.clip(np.rint(v_norm * 16), 0, 16).astype(np.int32)
+            for k in np.unique(q_rim):
+                if k <= 0:
+                    continue
+                grp = [nuc_polys_i[j] for j in np.flatnonzero(q_rim == k)]
+                cv2.polylines(rim_u8, grp, True, int(round(k * 255.0 / 16.0)),
+                              thickness=rim_t, lineType=cv2.LINE_AA)
+            rim = _fast_blur(rim_u8.astype(np.float32) * (1.0 / 255.0), 0.75 * s) * vmax
+
+            sig = 205.0 * dome + 18.0 * rim
+
+            if self.textured_nuclei:
+                # Chromatin mottling (heterochromatin clumps + euchromatin)
+                chrom_tex = self._sample_cell_texture(
+                    tiles["chromatin"], tile_n, nuc_idxs, nuc_polys_i, nuc_centers,
+                )
+                # Shared dark nucleolar dimples (exact same positions as phase-contrast!)
+                nucleoli = self._render_nucleoli_field(nuc_idxs, nuc_centers, nuc_radii)
+                sig *= np.clip(1.0 + 0.30 * chrom_tex, 0.58, 1.44)
+                sig *= (1.0 - 0.58 * nucleoli)
+
+            # Soft widefield epifluorescence glow
+            sig += 0.16 * _fast_blur(sig, 4.5 * s)
+            img += sig
+
+        img_u8 = np.clip(img, 0.0, 255.0).astype(np.uint8)
+        self._draw_wound_debris(img_u8, channel="nuc")
 
         if not self._skip_pipeline:
-            img = self._apply_voronoi_pipeline(
-                self._nuc_pipeline, img,
-                wavelength_nm=self.nuc_wavelength, mode=1)
-        return img
+            return self._apply_voronoi_pipeline(
+                self._nuc_pipeline, cv2.cvtColor(img_u8, cv2.COLOR_GRAY2BGR),
+                wavelength_nm=self.nuc_wavelength, mode=1,
+            )
+        return cv2.cvtColor(img_u8, cv2.COLOR_GRAY2BGR)
 
     def _render_mem_full(self) -> np.ndarray:
-        """Render full membrane fluorescence image at internal resolution.
+        """Render full E-cadherin / membrane junction fluorescence at internal resolution.
 
-        Membrane ridges are drawn as a thick base band (so the channel
-        looks like CellMask / WGA fluorescence rather than a Voronoi
-        vector diagram) and modest PSF blur from the optical pipeline
-        rounds them off into a glow.
+        Glowing cell-cell junctions trace the exact same organic curved boundaries
+        as phase-contrast, with subtle micro-clustered intensity variation,
+        brighter tricellular vertices, faint mottled cytoplasmic ER/Golgi pool,
+        and soft widefield PSF glow.
 
         Twin-stain mode override: render the SAME content as the nucleus
         channel, just routed through the membrane pipeline (mScarlet3
-        wavelength). The two channels then show identical underlying
-        positions and any apparent shift between them is pure chromatic
-        aberration — the test substrate for ch605 colocalization.
+        wavelength) for pure chromatic-aberration benchmarking.
         """
         if getattr(self, "twin_stain_mode", False):
-            # Render nucleus content through the membrane pipeline so
-            # the wavelength-dependent chromatic shift is the only
-            # difference between the two channels' rendered positions.
             saved = self._skip_pipeline
             self._skip_pipeline = True
             base = self._render_nuc_full()
             self._skip_pipeline = saved
             if not self._skip_pipeline:
-                base = self._mem_pipeline.apply(
-                    base, wavelength_nm=self.mem_wavelength)
+                base = self._apply_voronoi_pipeline(
+                    self._mem_pipeline, base,
+                    wavelength_nm=self.mem_wavelength, mode=2,
+                )
             return base
 
-        s = self.internal_scale
-        # Thicker than the original ``s // 2``: the prior thin lines made
-        # the channel read as a vector polygon mesh.
-        lt = max(2, s)
-        img = np.zeros((self._ih, self._iw, 3), dtype=np.uint8)
+        s = float(self.internal_scale)
+        h, w = self._ih, self._iw
+        lt = max(2, int(round(0.95 * s)))
         renderable = getattr(self, '_renderable', None)
+        self._ensure_cell_looks()
+        tiles = _get_texture_tiles(self.internal_scale)
+        tile_n = tiles["n"]
 
-        # Autofluorescence + cytoplasmic E-cadherin (ER/Golgi pool)
+        # Near-black epifluorescence background
+        img = np.full((h, w), 3.0, dtype=np.float32)
+
+        # 1. Faint mottled cytoplasmic E-cadherin / ER-Golgi pool (NOT flat bright polygons!)
+        pos_polys = []
+        pos_idxs = []
+        pos_anchors = []
+        neg_polys = []
         for i, poly in enumerate(self.render_polygons[: self.n_cells]):
             if len(poly) < 3 or (renderable is not None and not renderable[i]):
                 continue
-            pts = (poly * s).astype(np.int32).reshape(-1, 1, 2)
-            # Cells with membrane marker have faint cytoplasmic E-cadherin
+            pts_i = np.rint(poly * s).astype(np.int32)
             if self.has_membrane_marker[i]:
-                auto_level = int(self.rng.uniform(10, 20))
+                pos_polys.append(pts_i)
+                pos_idxs.append(i)
+                pos_anchors.append(self.cell_centroids[i] * s)
             else:
-                auto_level = int(self.rng.uniform(3, 8))
-            cv2.fillPoly(img, [pts], (auto_level, auto_level, auto_level))
+                neg_polys.append(pts_i)
 
-        # Base membrane signal
+        if neg_polys:
+            neg_m = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(neg_m, neg_polys, 255, lineType=cv2.LINE_AA)
+            img += 2.5 * (neg_m.astype(np.float32) * (1.0 / 255.0))
+
+        if pos_polys:
+            pos_m = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(pos_m, pos_polys, 255, lineType=cv2.LINE_AA)
+            cyto_med = self._sample_cell_texture(
+                tiles["cyto_med"], tile_n,
+                np.array(pos_idxs, dtype=np.int32),
+                pos_polys,
+                np.array(pos_anchors, dtype=np.float32),
+            )
+            # Subtle cytoplasmic autofluorescence (~8-16 ADU)
+            img += (pos_m.astype(np.float32) * (1.0 / 255.0)) * np.clip(11.5 + 4.5 * cyto_med, 4.0, 20.0)
+
+            # Subtle perinuclear Golgi E-cadherin secretory pool
+            golgi_u8 = np.zeros((h, w), dtype=np.uint8)
+            for idx in pos_idxs:
+                ncx, ncy = self._nuc_center(idx)
+                nr = max(3.0, float(self.nucleus_radii[idx]))
+                ga = float(self._cell_golgi_angle[idx])
+                gx = (ncx + np.cos(ga) * nr * 1.15) * s
+                gy = (ncy + np.sin(ga) * nr * 1.15) * s
+                gr = max(1, int(round(nr * 0.42 * s)))
+                val = int(round(np.clip(self.membrane_intensity[idx], 0.0, 1.0) * 180))
+                if 0 <= gx < w and 0 <= gy < h:
+                    cv2.circle(golgi_u8, (int(round(gx)), int(round(gy))), gr, val, -1, cv2.LINE_AA)
+            img += 0.085 * _fast_blur(golgi_u8.astype(np.float32), 2.2 * s) * (pos_m.astype(np.float32) * (1.0 / 255.0))
+
+        # 2. Glowing cell-cell junctions along organic warped cell boundaries
+        junc_u8 = np.zeros((h, w), dtype=np.uint8)
+
+        # Base polygon junctions (covers free/outer boundaries & apoptotic blebs)
         for i, poly in enumerate(self.render_polygons[: self.n_cells]):
             if len(poly) < 3 or not self.has_membrane_marker[i]:
                 continue
             if renderable is not None and not renderable[i]:
                 continue
             stage = self._get_apoptosis_stage(i)
-            intensity = int(self.membrane_intensity[i] * 140)
-            pts = (poly * s).astype(np.int32).reshape(-1, 1, 2)
+            intensity = int(np.clip(self.membrane_intensity[i] * 145, 0, 255))
+            pts = np.rint(poly * s).astype(np.int32).reshape(-1, 1, 2)
 
             if stage >= 3:
                 cx, cy = self.cell_centroids[i]
-                bleb_r = max(8 * s, self._s(self.nucleus_radii[i] * 2.0))
+                bleb_r = max(8.0 * s, self._sf(self.nucleus_radii[i] * 2.0))
                 n_blebs = 5 + stage * 2
                 bleb_intensity = max(30, intensity // 2)
-                rng = np.random.default_rng(self.seed + i * 1000 + stage)
+                brng = np.random.default_rng(self.seed + i * 1000 + stage)
                 for _ in range(n_blebs):
-                    angle = rng.uniform(0, 2 * np.pi)
-                    dist = rng.uniform(bleb_r * 0.5, bleb_r * 1.3)
+                    angle = brng.uniform(0, 2 * np.pi)
+                    dist = brng.uniform(bleb_r * 0.5, bleb_r * 1.3)
                     bx = int(self._sf(cx) + np.cos(angle) * dist)
                     by = int(self._sf(cy) + np.sin(angle) * dist)
-                    br = rng.integers(2, 5) * s
-                    if 0 <= bx < self._iw and 0 <= by < self._ih:
-                        cv2.circle(img, (bx, by), br,
-                                   (bleb_intensity, bleb_intensity, bleb_intensity),
-                                   lt, cv2.LINE_AA)
+                    br = int(brng.integers(2, 5) * s)
+                    if 0 <= bx < w and 0 <= by < h:
+                        cv2.circle(junc_u8, (bx, by), br, bleb_intensity, lt, cv2.LINE_AA)
             elif stage >= 2:
                 dim_intensity = max(20, intensity // 2)
-                cv2.polylines(img, [pts], True,
-                              (dim_intensity, dim_intensity, dim_intensity),
+                cv2.polylines(junc_u8, [pts], True, dim_intensity,
                               thickness=max(2, lt), lineType=cv2.LINE_AA)
             else:
-                cv2.polylines(img, [pts], True,
-                              (intensity, intensity, intensity),
+                cv2.polylines(junc_u8, [pts], True, intensity,
                               thickness=max(2, lt), lineType=cv2.LINE_AA)
 
-        # Tricellular junction vertices
-        tricell_vertices = set()
+        # Identify tricellular vertices
         junction_gap = getattr(self, 'junction_gap_radius', 0)
-        if junction_gap > 0:
-            vert_degree = {}
-            n = self.n_cells
-            for ridge_idx, (p1, p2) in enumerate(self.vor.ridge_points):
-                if p1 >= n or p2 >= n:
-                    continue
-                vert_indices = self.vor.ridge_vertices[ridge_idx]
-                if -1 in vert_indices:
-                    continue
-                for vi in vert_indices:
-                    vert_degree[vi] = vert_degree.get(vi, 0) + 1
-            tricell_vertices = {vi for vi, deg in vert_degree.items() if deg >= 3}
-
-        # Shared-boundary brightness with per-ridge width variability
-        ridge_rng = np.random.default_rng(self.seed + 7777)
+        vert_degree = {}
         n = self.n_cells
+        for ridge_idx, (p1, p2) in enumerate(self.vor.ridge_points):
+            if p1 >= n or p2 >= n:
+                continue
+            vert_indices = self.vor.ridge_vertices[ridge_idx]
+            if -1 in vert_indices:
+                continue
+            for vi in vert_indices:
+                vert_degree[vi] = vert_degree.get(vi, 0) + 1
+        tricell_vertices = {vi for vi, deg in vert_degree.items() if deg >= 3}
+
+        # Shared-boundary ridges (subdivided + warped to match render_polygons exactly!)
+        # Hash (seed, min(p1, p2), max(p1, p2)) deterministically so junction
+        # brightness/thickness never flickers when Qhull reorders ridges after a T1 swap.
+        seed_i = int(self.seed)
         for ridge_idx, (p1, p2) in enumerate(self.vor.ridge_points):
             if p1 >= n or p2 >= n:
                 continue
@@ -983,8 +1712,7 @@ class VoronoiSim(SimBase):
             p1_ok = renderable is None or renderable[p1]
             p2_ok = renderable is None or renderable[p2]
             if not p1_ok and not p2_ok:
-                continue  # Both ghost: skip
-            # wound_edge = exactly one side is a ghost (alive↔ghost boundary)
+                continue
             wound_edge = p1_ok != p2_ok
             alive_idx = p1 if p1_ok else p2
             if self._get_apoptosis_stage(alive_idx) >= 2:
@@ -992,14 +1720,12 @@ class VoronoiSim(SimBase):
             vert_indices = self.vor.ridge_vertices[ridge_idx]
             if -1 in vert_indices:
                 continue
-            v1 = self.vor.vertices[vert_indices[0]].copy()
-            v2 = self.vor.vertices[vert_indices[1]].copy()
-            v1 = np.clip(v1, [0, 0], [self.width - 1, self.height - 1])
-            v2 = np.clip(v2, [0, 0], [self.width - 1, self.height - 1])
+            v1 = np.clip(self.vor.vertices[vert_indices[0]].copy(), [0, 0], [self.width - 1, self.height - 1])
+            v2 = np.clip(self.vor.vertices[vert_indices[1]].copy(), [0, 0], [self.width - 1, self.height - 1])
 
             if not wound_edge and junction_gap > 0:
                 direction = v2 - v1
-                length = np.linalg.norm(direction)
+                length = float(np.linalg.norm(direction))
                 if length > 0:
                     unit = direction / length
                     if vert_indices[0] in tricell_vertices:
@@ -1007,75 +1733,78 @@ class VoronoiSim(SimBase):
                     if vert_indices[1] in tricell_vertices:
                         v2 = v2 - unit * min(junction_gap, length * 0.4)
 
-            avg_int = self.membrane_intensity[alive_idx] if wound_edge else \
-                (self.membrane_intensity[p1] + self.membrane_intensity[p2]) / 2
-            # Per-ridge intensity variation (mechanical heterogeneity)
-            int_var = ridge_rng.uniform(0.8, 1.2)
-            bright = min(255, int(avg_int * 220 * int_var))
+            avg_int = (
+                self.membrane_intensity[alive_idx] if wound_edge
+                else 0.5 * (self.membrane_intensity[p1] + self.membrane_intensity[p2])
+            )
+            a_id, b_id = (int(p1), int(p2)) if p1 < p2 else (int(p2), int(p1))
+            h1 = ((seed_i * 73856093) ^ (a_id * 19349663) ^ (b_id * 83492791)) & 0xFFFFFFFF
+            h1 = ((h1 ^ (h1 >> 16)) * 0x45D9F3B) & 0xFFFFFFFF
+            u1 = ((h1 ^ (h1 >> 16)) & 0xFFFF) / 65535.0
+            h2 = ((h1 * 0x45D9F3B) ^ 0x9E3779B9) & 0xFFFFFFFF
+            u2 = ((h2 ^ (h2 >> 16)) & 0xFFFF) / 65535.0
+            int_var = 0.80 + 0.40 * u1
+            bright = min(255, int(avg_int * 215 * int_var))
             if wound_edge:
-                # Wound edge: bright lamellipodia-like leading edge (60% intensity,
-                # thicker than normal junctions to be visible in wound zone)
-                bright = int(bright * 0.60)
-                ridge_thick = max(3, int(lt * 1.5))
+                bright = int(bright * 0.65)
+                ridge_thick = max(3, int(round(lt * 1.4)))
             else:
-                # Per-ridge thickness variation
-                ridge_thick = max(2, int(lt * ridge_rng.uniform(0.7, 1.5)))
-            pt1 = (self._s(v1[0]), self._s(v1[1]))
-            pt2 = (self._s(v2[0]), self._s(v2[1]))
-            cv2.line(img, pt1, pt2, (bright, bright, bright),
-                     thickness=ridge_thick, lineType=cv2.LINE_AA)
+                ridge_thick = max(2, int(round(lt * (0.75 + 0.60 * u2))))
 
-        # Erase at tricellular junctions (gap mode)
-        if junction_gap > 0 and tricell_vertices:
-            gap_s = junction_gap * s
-            for vi in tricell_vertices:
-                vx, vy = self.vor.vertices[vi]
-                vx_i = self._s(np.clip(vx, 0, self.width - 1))
-                vy_i = self._s(np.clip(vy, 0, self.height - 1))
-                cv2.circle(img, (vx_i, vy_i), int(gap_s),
-                           (5, 5, 5), -1, cv2.LINE_AA)
+            curved = self._subdivide_and_warp_segment(v1, v2)
+            pts_seg = np.rint(curved * s).astype(np.int32).reshape(-1, 1, 2)
+            cv2.polylines(junc_u8, [pts_seg], False, bright,
+                          thickness=ridge_thick, lineType=cv2.LINE_AA)
 
-        # Tricellular vertex brightening — cadherin clusters are larger
-        # at 3-way junctions, creating bright spots (real E-cadherin feature)
-        if junction_gap <= 0:
-            # Identify tricellular vertices if not already done
-            if not tricell_vertices:
-                vert_degree = {}
-                nn = self.n_cells
-                for ridge_idx, (p1, p2) in enumerate(self.vor.ridge_points):
-                    if p1 >= nn or p2 >= nn:
-                        continue
-                    vert_indices = self.vor.ridge_vertices[ridge_idx]
-                    if -1 in vert_indices:
-                        continue
-                    for vi in vert_indices:
-                        vert_degree[vi] = vert_degree.get(vi, 0) + 1
-                tricell_vertices = {vi for vi, deg in vert_degree.items()
-                                    if deg >= 3}
-            # Draw modest bright spots at vertices. Real cadherin/ZO-1
-            # clustering at tricellular junctions runs ~1.3-1.5x the
-            # lateral-membrane intensity, NOT the 2-3x readout the old
-            # 220 produced (LUT max with lateral~80-150 was reading
-            # as discrete dots rather than gradients along the
-            # membrane). 160 sits in the right ratio relative to a
-            # typical lateral-membrane brightness while still drawing
-            # the eye to junctions.
-            vertex_r = max(2, int(lt * 1.5))
-            for vi in tricell_vertices:
-                vx, vy = self.vor.vertices[vi]
-                if 0 <= vx < self.width and 0 <= vy < self.height:
-                    vx_i = self._s(vx)
-                    vy_i = self._s(vy)
-                    cv2.circle(img, (vx_i, vy_i), vertex_r,
-                               (160, 160, 160), -1, cv2.LINE_AA)
+        # Tricellular junction gaps vs soft cadherin vertex enrichment
+        tri_glow = 0.0
+        if tricell_vertices:
+            tri_arr = np.array(
+                [np.clip(self.vor.vertices[vi], [0, 0], [self.width - 1, self.height - 1])
+                 for vi in tricell_vertices],
+                dtype=np.float64,
+            )
+            tri_warped = self._warp_points(tri_arr)
+            if junction_gap > 0:
+                gap_r = max(1, int(round(junction_gap * s)))
+                for vx, vy in tri_warped:
+                    cv2.circle(junc_u8, (int(round(vx * s)), int(round(vy * s))),
+                               gap_r, 0, -1, cv2.LINE_AA)
+            else:
+                # Modest soft brightening at tricellular vertices (~1.35x lateral E-cadherin)
+                tri_u8 = np.zeros((h, w), dtype=np.uint8)
+                vertex_r = max(2, int(round(1.35 * s)))
+                for vx, vy in tri_warped:
+                    if 0 <= vx < self.width and 0 <= vy < self.height:
+                        cv2.circle(tri_u8, (int(round(vx * s)), int(round(vy * s))),
+                                   vertex_r, 255, -1, cv2.LINE_AA)
+                tri_glow = _fast_blur(tri_u8.astype(np.float32) * (1.0 / 255.0), 1.1 * s)
 
-        self._draw_wound_debris(img, channel="mem")
+        # Suppress artificial junction lines along the clipped outer frame edges
+        b = max(2, int(round(1.15 * s)))
+        junc_u8[:b, :] = 0
+        junc_u8[-b:, :] = 0
+        junc_u8[:, :b] = 0
+        junc_u8[:, -b:] = 0
+
+        # Organic E-cadherin micro-clustering along junctions + widefield PSF glow
+        mem_tex = _tile_full(tiles["membrane"], tile_n, h, w, ox=self.seed * 19, oy=self.seed * 23)
+        j_mod = np.clip(0.84 + 0.32 * mem_tex, 0.50, 1.38)
+        junc_f = junc_u8.astype(np.float32) * j_mod + 68.0 * tri_glow
+        junc_soft = 1.18 * _fast_blur(junc_f, 0.52 * s)
+        junc_glow = 0.24 * _fast_blur(junc_f, 4.2 * s)
+
+        img += junc_soft + junc_glow
+        img_u8 = np.clip(img, 0.0, 255.0).astype(np.uint8)
+
+        self._draw_wound_debris(img_u8, channel="mem")
 
         if not self._skip_pipeline:
-            img = self._apply_voronoi_pipeline(
-                self._mem_pipeline, img,
-                wavelength_nm=self.mem_wavelength, mode=2)
-        return img
+            return self._apply_voronoi_pipeline(
+                self._mem_pipeline, cv2.cvtColor(img_u8, cv2.COLOR_GRAY2BGR),
+                wavelength_nm=self.mem_wavelength, mode=2,
+            )
+        return cv2.cvtColor(img_u8, cv2.COLOR_GRAY2BGR)
 
     def _render_cyto_full(self) -> np.ndarray:
         """Render cytoplasm fluorescence channel at internal resolution."""

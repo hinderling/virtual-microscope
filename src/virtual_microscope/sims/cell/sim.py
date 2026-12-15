@@ -146,31 +146,38 @@ class ScatteredCellSim(SimBase):
 
         For each cell, rejection-sample a new position until it is at
         least ``base_r_i + base_r_j + min_gap`` from every previously
-        placed cell (with periodic wrapping).  Falls back to the
-        original position if *max_attempts* is exhausted.
+        placed cell (with periodic wrapping).  For elongated optogenetic
+        fibroblasts, prefers slightly wider spacing and falls back smoothly
+        if the field is crowded.
         """
         placed: list[tuple[np.ndarray, float]] = []  # (center, base_r)
         w, h = self.width, self.height
+        pref_gap = max(min_gap, 16.0) if self.cell_type == "optogenetic" else min_gap
 
         for cell in self._cells:
-            for _ in range(max_attempts):
-                candidate = np.array([
-                    self._rng.uniform(0, w),
-                    self._rng.uniform(0, h),
-                ], dtype=np.float64)
+            found = False
+            for gap in (pref_gap, max(min_gap, pref_gap * 0.45), min_gap):
+                for _ in range(max_attempts // 2):
+                    candidate = np.array([
+                        self._rng.uniform(0, w),
+                        self._rng.uniform(0, h),
+                    ], dtype=np.float64)
 
-                ok = True
-                for other_center, other_r in placed:
-                    dvec = candidate - other_center
-                    dvec[0] -= w * round(dvec[0] / w)
-                    dvec[1] -= h * round(dvec[1] / h)
-                    dist = np.sqrt(dvec[0] ** 2 + dvec[1] ** 2)
-                    if dist < cell.base_r + other_r + min_gap:
-                        ok = False
+                    ok = True
+                    for other_center, other_r in placed:
+                        dvec = candidate - other_center
+                        dvec[0] -= w * round(dvec[0] / w)
+                        dvec[1] -= h * round(dvec[1] / h)
+                        dist = np.sqrt(dvec[0] ** 2 + dvec[1] ** 2)
+                        if dist < cell.base_r + other_r + gap:
+                            ok = False
+                            break
+
+                    if ok:
+                        cell.center = candidate
+                        found = True
                         break
-
-                if ok:
-                    cell.center = candidate
+                if found:
                     break
 
             placed.append((cell.center.copy(), cell.base_r))
@@ -226,29 +233,49 @@ class ScatteredCellSim(SimBase):
 
     def step(self, dt: float = 0.005) -> None:
         """Advance physics by *dt*.  Called by RealtimeEngine or manually."""
-        update_all_cells_parallel(
-            self.centers, self.velocities, self.radii, self.angles,
-            self.base_radii, self.areas, self.width, self.height, dt,
-            step_count=self._step_count,
-        )
-        self._step_count += 1
+        if self.cell_type == "optogenetic" and self.cell_mix is None:
+            # Polarized fibroblast crawling physics (replaces isotropic circular Brownian motion)
+            for cell in self._cells:
+                if hasattr(cell, "update_behavior"):
+                    cell.update_behavior(dt)  # type: ignore
+            self._step_count += 1
+        else:
+            # Snapshot optogenetic cells in mixed populations so circular physics doesn't overwrite them
+            opto_backup = [
+                (i, c.center.copy(), c.vel.copy(), c.r.copy())
+                for i, c in enumerate(self._cells)
+                if isinstance(c, OptogeneticCell)
+            ]
+            update_all_cells_parallel(
+                self.centers, self.velocities, self.radii, self.angles,
+                self.base_radii, self.areas, self.width, self.height, dt,
+                step_count=self._step_count,
+            )
+            self._step_count += 1
 
-        # Sync back to cell objects
-        self._sync_arrays_to_cells()
+            # Sync back to cell objects
+            self._sync_arrays_to_cells()
 
-        # Call cell-specific behaviours (safe - no list modification during iteration)
-        for cell in self._cells:
-            if hasattr(cell, "update_behavior"):
-                cell.update_behavior(dt) # type: ignore
+            # Restore optogenetic cells before their own polarized crawling update
+            for i, c_pos, c_vel, c_r in opto_backup:
+                self._cells[i].center = c_pos
+                self._cells[i].vel = c_vel
+                self._cells[i].r = c_r
+
+            # Call cell-specific behaviours (safe - no list modification during iteration)
+            for cell in self._cells:
+                if hasattr(cell, "update_behavior"):
+                    cell.update_behavior(dt)  # type: ignore
 
         # Handle collisions
         self._handle_collisions_with_spatial_grid()
 
         # Sync collision/behavior changes back to arrays so next step
-        # starts from the corrected positions and velocities
+        # starts from the corrected positions, velocities, and radii
         for i, cell in enumerate(self._cells):
             self.centers[i] = cell.center
             self.velocities[i] = cell.vel
+            self.radii[i] = cell.r
 
         # Update cell cycle dynamics (divisions, apoptosis)
         # This modifies self._cells (adds/removes cells), so do it last
@@ -349,9 +376,19 @@ class ScatteredCellSim(SimBase):
             img = self.renderer.render_cells(
                 self._cells, mode,  # type: ignore
                 tuple(self.camera_offset),
-                self.focal_plane)
+                self.focal_plane,
+                world_size=(self.width, self.height))
 
         return img
+
+    def _crop_fov(self, full: np.ndarray) -> np.ndarray:
+        """Pass viewport-sized renders through without double-cropping.
+
+        CellCycleRenderer already applies camera_offset and objective
+        magnification (_crop_and_rescale), so SimBase._crop_fov must NOT
+        crop and upscale a second time at 20x/40x/100x.
+        """
+        return full
 
     def _apply_exposure(self, viewport: np.ndarray, exposure: float,
                         intensity: float) -> np.ndarray:
