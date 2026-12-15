@@ -6,7 +6,7 @@ objectives, FOV cropping, defocus, etc.) should inherit from SimBase and
 implement :meth:`_render_for_mode`.
 
 Non-microscope sims (PlateReaderSim, FlowCytometrySim, GelDocSim,
-HemocytometerSim, ColonySim) stay duck-typed and do NOT need this base.
+ColonySim) stay duck-typed and do NOT need this base.
 """
 
 from abc import ABC, abstractmethod

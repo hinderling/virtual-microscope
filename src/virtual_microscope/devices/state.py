@@ -304,15 +304,6 @@ class ResetDevice(GenericStateDevice):
         self.update_microscope_simulation()
 
 
-class HemocytometerChannelDevice(GenericStateDevice):
-    """Channel selector for hemocytometer backend (brightfield / trypan-blue)."""
-
-    MODES = {0: "brightfield", 1: "trypan-blue"}
-
-    def __init__(self) -> None:
-        super().__init__("Channel", self.MODES)
-
-
 class ColonyCounterChannelDevice(GenericStateDevice):
     """Channel selector for colony counter backend (transmitted / blue-filter / GFP)."""
 
@@ -335,17 +326,6 @@ class PlateReaderChannelDevice(GenericStateDevice):
     """Channel selector for plate reader backend (wavelengths set dynamically)."""
 
     MODES = {0: "primary", 1: "reference"}
-
-    def __init__(self) -> None:
-        super().__init__("Channel", self.MODES)
-
-
-class SpectrophotometerChannelDevice(GenericStateDevice):
-    """Channel selector for spectrophotometer backend (rack visualisation
-    or spectral heatmap).
-    """
-
-    MODES = {0: "rack", 1: "spectrum"}
 
     def __init__(self) -> None:
         super().__init__("Channel", self.MODES)

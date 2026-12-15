@@ -32,7 +32,7 @@ def load_backend(name: str, **kwargs):
         **kwargs: Forwarded to the backend's setup_<name>() function.
 
     Returns:
-        (core, sim) tuple — or just core for the particle backend.
+        (core, sim) tuple.
     """
     mod = importlib.import_module(f"virtual_microscope.backends.{name}")
     fn_name = f"setup_{name}"
