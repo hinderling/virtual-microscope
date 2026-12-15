@@ -76,7 +76,7 @@ class ReactionDiffusionSim(SimBase):
       - Labyrinth: F=0.026, K=0.051
 
     Channels (matched to the .cfg ConfigGroup labels):
-      - mode 0 ``both-species`` (CYAN+Electra1): transmitted-light / phase-like
+      - mode 0 ``both-species`` (WHITE+Open): transmitted-light / phase-like
         dual-species optical view of the supported lipid bilayer (V-rich fronts
         absorb/attenuate, dark; U-rich matrix, light) with subtle phase halo
         and membrane micro-texture.

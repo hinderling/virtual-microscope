@@ -250,7 +250,7 @@ Simulates lysosomal trafficking with LysoTracker-stained puncta undergoing Brown
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/lysosome_01.png" width="24%"> <img src="gallery/frames/lysosome_02.png" width="24%"> <img src="gallery/frames/lysosome_03.png" width="24%"> <img src="gallery/frames/lysosome_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![lysotracker-channel](https://img.shields.io/badge/lysotracker--channel-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF)
 
 **Experiment guide:** Watch LysoTracker-stained lysosomes undergoing Brownian diffusion inside epithelial cells. Track individual puncta over time for single-particle analysis. Temperature modulates diffusion rate; perfusion delivers agents that alter lysosomal trafficking (e.g. chloroquine, bafilomycin).
 
@@ -452,9 +452,11 @@ Simulates single-particle tracking with free, confined, and directed diffusion m
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/spt_01.png" width="24%"> <img src="gallery/frames/spt_02.png" width="24%"> <img src="gallery/frames/spt_03.png" width="24%"> <img src="gallery/frames/spt_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![widefield](https://img.shields.io/badge/widefield-ADD3FF) ![TIRF](https://img.shields.io/badge/TIRF-ADD3FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![widefield](https://img.shields.io/badge/widefield-ADD3FF) ![TIRF](https://img.shields.io/badge/TIRF-ADD3FF) ![Illumination](https://img.shields.io/badge/Illumination-DBC8FF)
 
 **Experiment guide:** Track single fluorescent particles undergoing free diffusion, confined diffusion, or directed transport. Particles exhibit stochastic blinking and irreversible photobleaching. Compare widefield vs. TIRF illumination for signal-to-noise. Useful for benchmarking single-particle tracking algorithms.
+
+**Devices:** Illumination — Switches optical path between Widefield epifluorescence and evanescent-wave TIRF
 
 **Parameters:** `n_free` (Free-diffusion particles (default 20)) · `n_confined` (Confined-diffusion particles (default 10)) · `n_directed` (Directed-transport particles (default 5)) · `D_free` (Free diffusion coefficient (default 0.1))
 

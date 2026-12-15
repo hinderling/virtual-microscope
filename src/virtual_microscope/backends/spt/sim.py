@@ -852,6 +852,19 @@ class SPTSim(SimBase):
 
         return np.clip(frame, 0.0, 255.0).astype(np.uint8)
 
+    def _update_mode(self):
+        """Select Widefield (0) vs TIRF (1) from the Illumination optical-path device."""
+        illum = self.state_devices.get("Illumination")
+        if illum is not None:
+            label = str(illum.get("label", illum.get("Label", ""))).strip().lower()
+            if label == "tirf":
+                self.mode = 1
+                return
+            if label == "widefield":
+                self.mode = 0
+                return
+        super()._update_mode()
+
     def snap_frame(
         self, mask=None, exposure: float = 50.0, intensity: float = 1.0, **kwargs
     ) -> np.ndarray:

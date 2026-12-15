@@ -53,7 +53,7 @@ class GenericStateDevice(StateDevice):
 
 
 class FilterWheelDevice(GenericStateDevice):
-    """Fluorescence microscope filter wheel (7 emission filters)."""
+    """Fluorescence microscope filter wheel (7 emission filters + Open transmitted slot)."""
 
     def __init__(self) -> None:
         super().__init__("Filter Wheel", {
@@ -64,11 +64,12 @@ class FilterWheelDevice(GenericStateDevice):
             4: "mRFP1-Q667(549/570)",
             5: "mScarlet3(569/582)",
             6: "miRFP670(642/670)",
+            7: "Open",
         })
 
 
 class LEDDevice(GenericStateDevice):
-    """Fluorescence microscope LED excitation source (7 wavelengths)."""
+    """Microscope LED light source (7 excitation wavelengths + WHITE transmitted light)."""
 
     def __init__(self) -> None:
         super().__init__("LED", {
@@ -79,7 +80,20 @@ class LEDDevice(GenericStateDevice):
             4: "YELLOW",
             5: "ORANGE",
             6: "RED",
+            7: "WHITE",
         })
+
+
+class IlluminationModeDevice(GenericStateDevice):
+    """Epifluorescence illumination path selector (Widefield vs TIRF)."""
+
+    MODES = {
+        0: "Widefield",
+        1: "TIRF",
+    }
+
+    def __init__(self) -> None:
+        super().__init__("Illumination", self.MODES)
 
 
 class ObjectiveDevice(GenericStateDevice):

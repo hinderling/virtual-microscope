@@ -809,10 +809,9 @@ class SimBase(ABC):
         """Resolve the active Filter Wheel label to an emission wavelength.
 
         Returns 0.0 (the OpticalPipeline's chromatic-off sentinel) when:
-          - the active mode is 0 (brightfield is broadband, no single
-            chromatic wavelength applies — even though the Channel
-            preset for BF still ships a Filter Wheel label like
-            Electra1/454, the underlying physics is broadband)
+          - the active mode is 0 (brightfield is broadband transmitted
+            light — Filter Wheel is ``Open`` / LED is ``WHITE`` — so no
+            single emission wavelength applies)
           - no Filter Wheel device is registered
           - the active label is BF / phase-contrast / DIC
           - the label can't be parsed

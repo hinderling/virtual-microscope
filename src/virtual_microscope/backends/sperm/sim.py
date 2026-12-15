@@ -71,7 +71,7 @@ class SpermSim(SimBase):
             seed=seed, internal_scale=internal_scale, fixed_dt=fixed_dt,
             auto_step=False, snaps_per_step=1,
             mode_map={
-                ("Electra1(402/454)", "CYAN"): 0,      # phase-contrast BF
+                ("Open", "WHITE"): 0,                  # phase-contrast BF
                 ("SCFP2(434/474)", "UV"): 1,           # DAPI nucleus
             },
         )

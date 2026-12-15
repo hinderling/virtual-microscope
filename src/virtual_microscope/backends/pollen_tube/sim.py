@@ -91,7 +91,7 @@ class PollenTubeSim(SimBase):
             seed=seed, internal_scale=internal_scale, fixed_dt=fixed_dt,
             auto_step=True, snaps_per_step=1,
             mode_map={
-                ("Electra1(402/454)", "CYAN"): 0,         # brightfield
+                ("Open", "WHITE"): 0,                     # brightfield
                 ("TagGFP2(483/506)", "BLUE"): 1,          # calcium (GCaMP-like)
             },
         )

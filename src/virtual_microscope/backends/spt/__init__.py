@@ -4,7 +4,7 @@ BACKEND_INFO = {
     "description": "Simulates single-particle tracking with free, confined, and directed diffusion modes. Features blinking, bleaching, and widefield/TIRF illumination.",
     "channels": ["widefield", "TIRF"],
     "continuous": True,
-    "extra_devices": [],
+    "extra_devices": ["Illumination"],
     "specimen": "Fluorescent nanoparticles / single molecules",
     "modality": "Widefield + TIRF epifluorescence",
     "experiment_guide": (
@@ -14,7 +14,9 @@ BACKEND_INFO = {
         "for signal-to-noise. Useful for benchmarking single-particle tracking "
         "algorithms."
     ),
-    "device_effects": {},
+    "device_effects": {
+        "Illumination": "Switches optical path between Widefield epifluorescence and evanescent-wave TIRF",
+    },
     "key_parameters": {
         "n_free": "Free-diffusion particles (default 20)",
         "n_confined": "Confined-diffusion particles (default 10)",

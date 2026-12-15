@@ -2,7 +2,7 @@
 
 BACKEND_INFO = {
     "description": "Simulates lysosomal trafficking with LysoTracker-stained puncta undergoing Brownian motion. Features configurable lysosome count and diffusion rate with temperature and perfusion.",
-    "channels": ["phase-contrast", "DAPI", "membrane"],
+    "channels": ["phase-contrast", "DAPI", "membrane", "lysotracker-channel"],
     "continuous": True,
     "extra_devices": ["Temperature", "Perfusion"],
     "specimen": "Epithelial cells with LysoTracker-stained lysosomes",

@@ -102,7 +102,7 @@ class VolvoxSim(SimBase):
             auto_step=False,
             snaps_per_step=1,
             mode_map={
-                ("TagGFP2(483/506)", "GREEN"): 1,
+                ("miRFP670(642/670)", "RED"): 1,
                 ("mScarlet3(569/582)", "ORANGE"): 2,
             },
         )
