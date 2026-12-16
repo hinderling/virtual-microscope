@@ -35,9 +35,9 @@ def _build_top_mask(sim) -> np.ndarray:
 
     for cell in sim._cells:
         r_cell = float(getattr(cell, "base_r", sim.base_radius))
-        r_spot = max(4, int(round(r_cell * 0.57)))
+        r_spot = max(5, int(round(r_cell * 0.60)))
         cx = int(round(cell.center[0] - ox))
-        cy = int(round(cell.center[1] - oy - r_cell * 1.03))
+        cy = int(round(cell.center[1] - oy - r_cell * 1.02))
         if wrap_world:
             for dx in (-w, 0, w):
                 for dy in (-h, 0, h):
@@ -64,34 +64,46 @@ def _overlay_mask(
 
 
 def _merge_fluo_rgb(dapi: np.ndarray, membrane: np.ndarray) -> np.ndarray:
-    """Additive scientific fluorescence composite: DAPI (blue) + mScarlet3 (orange-red)."""
-    d = np.clip((dapi.astype(np.float32) - 5.0) / 215.0, 0.0, 1.0) ** 0.94
-    m = np.clip((membrane.astype(np.float32) - 5.0) / 205.0, 0.0, 1.0) ** 0.92
+    """Additive scientific fluorescence composite: DAPI (deep sapphire royal blue) + Phalloidin (copper/fiery orange-red).
+
+    Preserves subtle dark sCMOS sensor floor (~2-5 RGB) and avoids lavender/white
+    clipping on DAPI chromatin peaks.
+    """
+    d_raw = dapi.astype(np.float32)
+    m_raw = membrane.astype(np.float32)
+    d_bg = np.clip(d_raw * 0.32, 0.0, 2.2)
+    m_bg = np.clip(m_raw * 0.50, 0.0, 4.0)
+
+    d = np.clip((d_raw - 3.5) / 225.0, 0.0, 1.0) ** 0.96
+    m = np.clip((m_raw - 3.0) / 196.0, 0.0, 1.0) ** 0.92
+
     rgb = np.zeros((*dapi.shape[:2], 3), dtype=np.float32)
-    rgb[..., 0] = 48.0 * d + 252.0 * m
-    rgb[..., 1] = 158.0 * d + 118.0 * m
-    rgb[..., 2] = 255.0 * d + 48.0 * m
-    # Gentle realistic highlight desaturation on bright actin/chromatin peaks
-    peak_d = np.clip((d - 0.72) / 0.28, 0.0, 1.0) ** 1.4
-    peak_m = np.clip((m - 0.72) / 0.28, 0.0, 1.0) ** 1.4
-    rgb[..., 0] += 55.0 * peak_d + 25.0 * peak_m
-    rgb[..., 1] += 40.0 * peak_d + 75.0 * peak_m
-    rgb[..., 2] += 15.0 * peak_d + 55.0 * peak_m
+    # Deep rich royal-cobalt blue DAPI (NEVER electric sky-blue/cyan!) + crimson-vermilion-to-copper F-actin!
+    rgb[..., 0] = 16.0 * d + 236.0 * m + m_bg
+    rgb[..., 1] = 56.0 * d + 72.0 * m + 0.25 * m_bg
+    rgb[..., 2] = 228.0 * d + 14.0 * m + d_bg
+    # Gentle royal-blue chromatin peak lift (caps naturally ~235, zero cyan washout!) + warm copper actin highlights
+    peak_d = np.clip((d - 0.72) / 0.28, 0.0, 1.0) ** 1.5
+    peak_m = np.clip((m - 0.58) / 0.42, 0.0, 1.0) ** 1.45
+    rgb[..., 0] += 10.0 * peak_d + 18.0 * peak_m
+    rgb[..., 1] += 24.0 * peak_d + 36.0 * peak_m
+    rgb[..., 2] += 10.0 * peak_d + 6.0 * peak_m
     return np.clip(rgb, 0, 255).astype(np.uint8)
 
 
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
-    """Return 4 pure-microscopy 512x512 RGB showcase frames."""
+    """Return 4 pure-microscopy 512x512 RGB showcase frames from an oversized 768x768 coverslip."""
     from virtual_microscope.backends.optogenetic import create_sim
 
-    sim = create_sim(n_cells=24, world_size=512, base_radius=20.0, seed=seed)
+    sim = create_sim(n_cells=92, world_size=768, base_radius=19.5, seed=seed)
+    sim.camera_offset = np.array([128.0, 128.0], dtype=np.float64)
     sim.auto_step = False
 
     dt = 0.02
     frames: list[np.ndarray] = []
 
     # Frame 0: Unstimulated migrating fibroblasts in pure phase contrast
-    bf0 = snap_channel(sim, mode=0, exposure=85.0)
+    bf0 = snap_channel(sim, mode=0, exposure=100.0)
     frames.append(apply_cmap(bf0, "gray", stretch=False))
 
     # Advance into early SLM stimulation (cells turning & extending fans upward)
@@ -102,7 +114,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
         sim.step(dt=dt)
 
     mask1 = _build_top_mask(sim)
-    bf1 = snap_channel(sim, mode=0, exposure=85.0)
+    bf1 = snap_channel(sim, mode=0, exposure=100.0)
     frames.append(_overlay_mask(apply_cmap(bf1, "gray", stretch=False), mask1, alpha=0.26))
 
     # Continue directed crawling migration (polarized fronts, stretched/snapping tails)
@@ -113,12 +125,12 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
         sim.step(dt=dt)
 
     mask2 = _build_top_mask(sim)
-    bf2 = snap_channel(sim, mode=0, exposure=85.0)
+    bf2 = snap_channel(sim, mode=0, exposure=100.0)
     frames.append(_overlay_mask(apply_cmap(bf2, "gray", stretch=False), mask2, alpha=0.26))
 
     # Frame 3: Co-registered fluorescence composite (DAPI + mScarlet3 membrane/actin)
     dapi = snap_channel(sim, mode=1, exposure=95.0)
-    mem = snap_channel(sim, mode=2, exposure=105.0)
+    mem = snap_channel(sim, mode=2, exposure=100.0)
     frames.append(_merge_fluo_rgb(dapi, mem))
 
     return frames

@@ -46,17 +46,30 @@ class ScatteredCellSim(SimBase):
         self.spatial_grid = SpatialGrid(width, height, base_radius * 3)
 
         # Per-channel optical pipelines (noise, PSF, vignette)
-        self._pipeline = {
-            0: OpticalPipeline(
-                psf_sigma=0.4, noise={"photon_scale": 8.0, "read_std": 2.0},
-                vignette=0.08, rng_seed=seed + 300),
-            1: OpticalPipeline(
-                psf_sigma=0.6, noise={"photon_scale": 5.0, "read_std": 2.5},
-                vignette=0.10, rng_seed=seed + 301),
-            2: OpticalPipeline(
-                psf_sigma=0.6, noise={"photon_scale": 5.0, "read_std": 2.5},
-                vignette=0.10, rng_seed=seed + 302),
-        }
+        if cell_type == "optogenetic":
+            self._pipeline = {
+                0: OpticalPipeline(
+                    psf_sigma=0.28, noise={"photon_scale": 14.0, "read_std": 1.3},
+                    vignette=0.10, rng_seed=seed + 300),
+                1: OpticalPipeline(
+                    psf_sigma=0.30, noise={"photon_scale": 10.0, "read_std": 1.5},
+                    vignette=0.08, rng_seed=seed + 301),
+                2: OpticalPipeline(
+                    psf_sigma=0.30, noise={"photon_scale": 10.0, "read_std": 1.5},
+                    vignette=0.08, rng_seed=seed + 302),
+            }
+        else:
+            self._pipeline = {
+                0: OpticalPipeline(
+                    psf_sigma=0.4, noise={"photon_scale": 8.0, "read_std": 2.0},
+                    vignette=0.08, rng_seed=seed + 300),
+                1: OpticalPipeline(
+                    psf_sigma=0.6, noise={"photon_scale": 5.0, "read_std": 2.5},
+                    vignette=0.10, rng_seed=seed + 301),
+                2: OpticalPipeline(
+                    psf_sigma=0.6, noise={"photon_scale": 5.0, "read_std": 2.5},
+                    vignette=0.10, rng_seed=seed + 302),
+            }
 
         # Initialize cells based on type
         self._rng = np.random.RandomState(seed)
@@ -150,13 +163,19 @@ class ScatteredCellSim(SimBase):
         fibroblasts, prefers slightly wider spacing and falls back smoothly
         if the field is crowded.
         """
-        placed: list[tuple[np.ndarray, float]] = []  # (center, base_r)
+        placed: list[tuple[np.ndarray, float]] = []  # (center, effective_r)
         w, h = self.width, self.height
-        pref_gap = max(min_gap, 16.0) if self.cell_type == "optogenetic" else min_gap
+        is_opto = self.cell_type == "optogenetic"
+        gaps = (8.0, 2.0, -4.0, -10.0) if is_opto else (min_gap,)
 
         for cell in self._cells:
+            c_eff = (
+                max(cell.base_r * 1.15, float(getattr(cell, "_max_reach_px", cell.base_r * 1.45)) * 0.62)
+                if is_opto
+                else cell.base_r
+            )
             found = False
-            for gap in (pref_gap, max(min_gap, pref_gap * 0.45), min_gap):
+            for gap in gaps:
                 for _ in range(max_attempts // 2):
                     candidate = np.array([
                         self._rng.uniform(0, w),
@@ -169,7 +188,7 @@ class ScatteredCellSim(SimBase):
                         dvec[0] -= w * round(dvec[0] / w)
                         dvec[1] -= h * round(dvec[1] / h)
                         dist = np.sqrt(dvec[0] ** 2 + dvec[1] ** 2)
-                        if dist < cell.base_r + other_r + gap:
+                        if dist < c_eff + other_r + gap:
                             ok = False
                             break
 
@@ -180,7 +199,7 @@ class ScatteredCellSim(SimBase):
                 if found:
                     break
 
-            placed.append((cell.center.copy(), cell.base_r))
+            placed.append((cell.center.copy(), c_eff))
 
     def _init_numpy_arrays(self):
         """Initialize numpy arrays from cell objects for fast physics."""

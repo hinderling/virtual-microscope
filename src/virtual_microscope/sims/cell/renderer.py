@@ -121,6 +121,31 @@ def _make_periodic_tile(size: int, sigma_px: float, seed: int) -> np.ndarray:
     return tile.astype(np.float32)
 
 
+def _make_anisotropic_tile(
+    size: int,
+    sigma_along: float,
+    sigma_across: float,
+    angle_rad: float,
+    seed: int,
+) -> np.ndarray:
+    """Create a zero-mean, unit-variance periodic oriented fibrous noise tile."""
+    rng = np.random.default_rng(seed)
+    k = np.fft.fftfreq(size)
+    kx = k[None, :]
+    ky = k[:, None]
+    ca = float(np.cos(angle_rad))
+    sa = float(np.sin(angle_rad))
+    k_along = kx * ca + ky * sa
+    k_across = -kx * sa + ky * ca
+    g = np.exp(
+        -2.0 * (np.pi ** 2)
+        * ((sigma_along * k_along) ** 2 + (sigma_across * k_across) ** 2)
+    )
+    tile = np.real(np.fft.ifft2(np.fft.fft2(rng.standard_normal((size, size))) * g))
+    tile = (tile - tile.mean()) / max(float(tile.std()), 1e-6)
+    return tile.astype(np.float32)
+
+
 class _CellLook:
     """Deterministic per-cell visual traits (organic shape, expression, nucleoli, Golgi).
 
@@ -268,6 +293,10 @@ class CellCycleRenderer:
         # Pre-blended multi-scale tiles (1 lookup per frame instead of 2)
         self._tile_nuc = (0.78 * tile_fine + 0.50 * tile_coarse).astype(np.float32)
         self._tile_substrate = _make_periodic_tile(_TEX_SIZE, sigma_px=12.0, seed=1337)
+        # Lazily built high-frequency chromatin, micro-organelle, & 12-angle fibrous tiles
+        self._tile_chrom: np.ndarray | None = None
+        self._tile_organelle: np.ndarray | None = None
+        self._tiles_fibrous: List[np.ndarray] | None = None
 
         # Precomputed unit circle for contour upsampling
         ang = np.arange(_SMOOTH_PTS, dtype=np.float64) * (2.0 * np.pi / _SMOOTH_PTS)
@@ -464,6 +493,242 @@ class CellCycleRenderer:
             ix = (np.arange(x0, x1) - int(round(anchor[0])) + ox) % n
             iy = (np.arange(y0, y1) - int(round(anchor[1])) + oy) % n
             tex[y0:y1, x0:x1] = tile[iy[:, None], ix[None, :]]
+        return tex
+
+    def _sample_texture_morphing(
+        self,
+        tile: np.ndarray,
+        outlines: Sequence[np.ndarray],
+        anchors: np.ndarray,
+        looks: List[_CellLook],
+        morph_times: Sequence[float],
+        freq: float = 0.28,
+    ) -> np.ndarray:
+        """Sample periodic texture with smooth unit-variance ping-pong crossfading.
+
+        Two half-cycle-shifted tile layers blend via ``w0 = sin(pi * f0)`` and
+        ``w1 = sin(pi * f1)`` (so ``w0^2 + w1^2 == 1`` identically). Each layer's
+        integer tile offset updates strictly at its zero-crossing, giving
+        completely smooth, pop-free live-cell cytosolic & nuclear morphing.
+        """
+        h, w = self.height, self.width
+        tex = np.zeros((h, w), dtype=np.float32)
+        n = tile.shape[0]
+        pi = np.pi
+        for pts, anchor, lk, mt in zip(outlines, anchors, looks, morph_times):
+            x0 = max(0, int(pts[:, 0].min()) - 1)
+            y0 = max(0, int(pts[:, 1].min()) - 1)
+            x1 = min(w, int(pts[:, 0].max()) + 2)
+            y1 = min(h, int(pts[:, 1].max()) + 2)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            ox = int(lk.tex_off[0] * n)
+            oy = int(lk.tex_off[1] * n)
+            ax = int(round(anchor[0]))
+            ay = int(round(anchor[1]))
+            xs = np.arange(x0, x1) - ax + ox
+            ys = np.arange(y0, y1) - ay + oy
+
+            u0 = mt * freq
+            k0 = int(np.floor(u0))
+            w0 = np.float32(np.sin(pi * (u0 - k0)))
+            u1 = u0 + 0.5
+            k1 = int(np.floor(u1))
+            w1 = np.float32(np.sin(pi * (u1 - k1)))
+
+            ix0 = (xs + k0 * 37) % n
+            iy0 = (ys + k0 * 53) % n
+            ix1 = (xs + k1 * 71 + 19) % n
+            iy1 = (ys + k1 * 29 + 43) % n
+            tex[y0:y1, x0:x1] = w0 * tile[iy0[:, None], ix0[None, :]] + w1 * tile[iy1[:, None], ix1[None, :]]
+        return tex
+
+    def _sample_oriented_texture_morphing(
+        self,
+        tiles: List[np.ndarray],
+        outlines: Sequence[np.ndarray],
+        anchors: np.ndarray,
+        looks: List[_CellLook],
+        angles: Sequence[float],
+        morph_times: Sequence[float],
+        freq: float = 0.22,
+    ) -> np.ndarray:
+        """Angle-matched anisotropic fibrous tile with smooth zero-popping live turnover."""
+        h, w = self.height, self.width
+        tex = np.zeros((h, w), dtype=np.float32)
+        n = tiles[0].shape[0]
+        n_ang = len(tiles)
+        pi = np.pi
+        for pts, anchor, lk, ang, mt in zip(outlines, anchors, looks, angles, morph_times):
+            x0 = max(0, int(pts[:, 0].min()) - 1)
+            y0 = max(0, int(pts[:, 1].min()) - 1)
+            x1 = min(w, int(pts[:, 0].max()) + 2)
+            y1 = min(h, int(pts[:, 1].max()) + 2)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            k = int(round((ang % pi) * (n_ang / pi))) % n_ang
+            tile = tiles[k]
+            ox = int(lk.tex_off[0] * n)
+            oy = int(lk.tex_off[1] * n)
+            ax = int(round(anchor[0]))
+            ay = int(round(anchor[1]))
+            xs = np.arange(x0, x1) - ax + ox
+            ys = np.arange(y0, y1) - ay + oy
+
+            u0 = mt * freq
+            k0 = int(np.floor(u0))
+            w0 = np.float32(np.sin(pi * (u0 - k0)))
+            u1 = u0 + 0.5
+            k1 = int(np.floor(u1))
+            w1 = np.float32(np.sin(pi * (u1 - k1)))
+
+            ix0 = (xs + k0 * 41) % n
+            iy0 = (ys + k0 * 67) % n
+            ix1 = (xs + k1 * 59 + 23) % n
+            iy1 = (ys + k1 * 31 + 47) % n
+            tex[y0:y1, x0:x1] = w0 * tile[iy0[:, None], ix0[None, :]] + w1 * tile[iy1[:, None], ix1[None, :]]
+        return tex
+
+    def _ensure_fibroblast_tiles(self) -> Tuple[np.ndarray, np.ndarray, List[np.ndarray]]:
+        """Lazily build high-frequency chromatin, sub-pixel organelle, and 12-angle fibrous tiles."""
+        if self._tile_chrom is None:
+            # Fine delicate chromatin mottling (ZERO coarse dark cracks!)
+            t_micro = _make_periodic_tile(_TEX_SIZE, sigma_px=0.68, seed=5511)
+            t_med = _make_periodic_tile(_TEX_SIZE, sigma_px=1.48, seed=7733)
+            self._tile_chrom = (0.58 * t_micro + 0.42 * t_med).astype(np.float32)
+        if self._tile_organelle is None:
+            # Soft multi-scale perinuclear organelles (ZERO harsh binary 1-px salt-and-pepper confetti!)
+            t_org1 = _make_periodic_tile(_TEX_SIZE, sigma_px=0.78, seed=8123)
+            t_org2 = _make_periodic_tile(_TEX_SIZE, sigma_px=1.55, seed=8451)
+            self._tile_organelle = (0.52 * t_org1 + 0.48 * t_org2).astype(np.float32)
+        if self._tiles_fibrous is None:
+            self._tiles_fibrous = [
+                _make_anisotropic_tile(_TEX_SIZE, sigma_along=4.8, sigma_across=0.72, angle_rad=k * (np.pi / 12.0), seed=6100 + k * 37)
+                for k in range(12)
+            ]
+        return self._tile_chrom, self._tile_organelle, self._tiles_fibrous
+
+    def _sample_oriented_texture(
+        self,
+        tiles: List[np.ndarray],
+        outlines: Sequence[np.ndarray],
+        anchors: np.ndarray,
+        looks: List[_CellLook],
+        angles: Sequence[float],
+    ) -> np.ndarray:
+        """Paste angle-matched anisotropic fibrous tile rigidly anchored to each cell."""
+        h, w = self.height, self.width
+        tex = np.zeros((h, w), dtype=np.float32)
+        n = tiles[0].shape[0]
+        n_ang = len(tiles)
+        for pts, anchor, lk, ang in zip(outlines, anchors, looks, angles):
+            x0 = max(0, int(pts[:, 0].min()) - 1)
+            y0 = max(0, int(pts[:, 1].min()) - 1)
+            x1 = min(w, int(pts[:, 0].max()) + 2)
+            y1 = min(h, int(pts[:, 1].max()) + 2)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            k = int(round((ang % np.pi) * (n_ang / np.pi))) % n_ang
+            tile = tiles[k]
+            ox = int(lk.tex_off[0] * n)
+            oy = int(lk.tex_off[1] * n)
+            ix = (np.arange(x0, x1) - int(round(anchor[0])) + ox) % n
+            iy = (np.arange(y0, y1) - int(round(anchor[1])) + oy) % n
+            tex[y0:y1, x0:x1] = tile[iy[:, None], ix[None, :]]
+        return tex
+
+    def _sample_texture_morphing(
+        self,
+        tile: np.ndarray,
+        outlines: Sequence[np.ndarray],
+        anchors: np.ndarray,
+        looks: List[_CellLook],
+        morph_times: Sequence[float],
+        freq: float = 0.28,
+    ) -> np.ndarray:
+        """Sample periodic texture with smooth unit-variance ping-pong crossfading.
+
+        Two half-cycle-shifted tile layers blend via ``w0 = sin(pi * f0)`` and
+        ``w1 = sin(pi * f1)`` (so ``w0^2 + w1^2 == 1`` identically). Each layer's
+        integer tile offset updates strictly at its zero-crossing, giving
+        completely smooth, pop-free live-cell cytosolic & nuclear morphing.
+        """
+        h, w = self.height, self.width
+        tex = np.zeros((h, w), dtype=np.float32)
+        n = tile.shape[0]
+        pi = np.pi
+        for pts, anchor, lk, mt in zip(outlines, anchors, looks, morph_times):
+            x0 = max(0, int(pts[:, 0].min()) - 1)
+            y0 = max(0, int(pts[:, 1].min()) - 1)
+            x1 = min(w, int(pts[:, 0].max()) + 2)
+            y1 = min(h, int(pts[:, 1].max()) + 2)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            ox = int(lk.tex_off[0] * n)
+            oy = int(lk.tex_off[1] * n)
+            ax = int(round(anchor[0]))
+            ay = int(round(anchor[1]))
+            xs = np.arange(x0, x1) - ax + ox
+            ys = np.arange(y0, y1) - ay + oy
+
+            u0 = mt * freq
+            k0 = int(np.floor(u0))
+            w0 = np.float32(np.sin(pi * (u0 - k0)))
+            u1 = u0 + 0.5
+            k1 = int(np.floor(u1))
+            w1 = np.float32(np.sin(pi * (u1 - k1)))
+
+            ix0 = (xs + k0 * 37) % n
+            iy0 = (ys + k0 * 53) % n
+            ix1 = (xs + k1 * 71 + 19) % n
+            iy1 = (ys + k1 * 29 + 43) % n
+            tex[y0:y1, x0:x1] = w0 * tile[iy0[:, None], ix0[None, :]] + w1 * tile[iy1[:, None], ix1[None, :]]
+        return tex
+
+    def _sample_oriented_texture_morphing(
+        self,
+        tiles: List[np.ndarray],
+        outlines: Sequence[np.ndarray],
+        anchors: np.ndarray,
+        looks: List[_CellLook],
+        angles: Sequence[float],
+        morph_times: Sequence[float],
+        freq: float = 0.22,
+    ) -> np.ndarray:
+        """Angle-matched anisotropic fibrous tile with smooth zero-popping live turnover."""
+        h, w = self.height, self.width
+        tex = np.zeros((h, w), dtype=np.float32)
+        n = tiles[0].shape[0]
+        n_ang = len(tiles)
+        pi = np.pi
+        for pts, anchor, lk, ang, mt in zip(outlines, anchors, looks, angles, morph_times):
+            x0 = max(0, int(pts[:, 0].min()) - 1)
+            y0 = max(0, int(pts[:, 1].min()) - 1)
+            x1 = min(w, int(pts[:, 0].max()) + 2)
+            y1 = min(h, int(pts[:, 1].max()) + 2)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            k = int(round((ang % pi) * (n_ang / pi))) % n_ang
+            tile = tiles[k]
+            ox = int(lk.tex_off[0] * n)
+            oy = int(lk.tex_off[1] * n)
+            ax = int(round(anchor[0]))
+            ay = int(round(anchor[1]))
+            xs = np.arange(x0, x1) - ax + ox
+            ys = np.arange(y0, y1) - ay + oy
+
+            u0 = mt * freq
+            k0 = int(np.floor(u0))
+            w0 = np.float32(np.sin(pi * (u0 - k0)))
+            u1 = u0 + 0.5
+            k1 = int(np.floor(u1))
+            w1 = np.float32(np.sin(pi * (u1 - k1)))
+
+            ix0 = (xs + k0 * 41) % n
+            iy0 = (ys + k0 * 67) % n
+            ix1 = (xs + k1 * 59 + 23) % n
+            iy1 = (ys + k1 * 31 + 47) % n
+            tex[y0:y1, x0:x1] = w0 * tile[iy0[:, None], ix0[None, :]] + w1 * tile[iy1[:, None], ix1[None, :]]
         return tex
 
     def _nucleus_dome(
@@ -821,12 +1086,12 @@ class CellCycleRenderer:
         cam_cy = oy + vcy
         half_w = (self.width * 0.5) / max(scale, 1e-6)
         half_h = (self.height * 0.5) / max(scale, 1e-6)
-        pad = 60.0  # covers stretched tail / lamellipodium crossing viewport edges
+        base_pad = 36.0 if mode == 1 else 84.0
 
-        x_lo = cam_cx - half_w - pad
-        x_hi = cam_cx + half_w + pad
-        y_lo = cam_cy - half_h - pad
-        y_hi = cam_cy + half_h + pad
+        x_lo = cam_cx - half_w - base_pad
+        x_hi = cam_cx + half_w + base_pad
+        y_lo = cam_cy - half_h - base_pad
+        y_hi = cam_cy + half_h + base_pad
 
         shifts: List[Tuple[float, float]] = [(0.0, 0.0)]
         if world_size is not None:
@@ -843,10 +1108,15 @@ class CellCycleRenderer:
         for c in cells:
             cx0, cy0 = float(c.center[0]), float(c.center[1])
             lk = self._get_look(c)
+            c_pad = (c.base_r * 0.85) if mode == 1 else float(getattr(c, "_max_reach_px", base_pad))
+            cx_lo = cam_cx - half_w - c_pad
+            cx_hi = cam_cx + half_w + c_pad
+            cy_lo = cam_cy - half_h - c_pad
+            cy_hi = cam_cy + half_h + c_pad
             for sx, sy in shifts:
                 wx = cx0 + sx
                 wy = cy0 + sy
-                if x_lo <= wx <= x_hi and y_lo <= wy <= y_hi:
+                if cx_lo <= wx <= cx_hi and cy_lo <= wy <= cy_hi:
                     geom = c.build_fibroblast_geometry(  # type: ignore[attr-defined]
                         camera_offset=camera_offset,
                         scale=scale,
@@ -879,8 +1149,10 @@ class CellCycleRenderer:
         world_size: Tuple[float, float] | None = None,
         scale: float = 1.0,
     ) -> np.ndarray:
-        """Photorealistic phase-contrast rendering of polarized migrating fibroblasts."""
+        """Photorealistic Zernike phase-contrast rendering of polarized migrating fibroblasts."""
         img = self._phase_substrate_scaled(camera_offset, scale).copy()
+        # Darker neutral optical glass (~116-120 gray at 100% exposure -> matches ref_phase_20x 116 & 10x 122!)
+        img -= np.float32(25.0)
         if not cells:
             return np.clip(img, 0, 255).astype(np.uint8)
 
@@ -900,36 +1172,39 @@ class CellCycleRenderer:
         insts: List[Tuple[CellBase, _CellLook, Dict[str, object]]],
         scale: float,
     ) -> np.ndarray:
-        """Compute realistic phase-contrast modulation for polarized fibroblasts.
+        """Compute physical Zernike phase-contrast modulation via continuous multi-scale DoG PSF.
 
-        Physical Zernike phase-contrast model:
-          - Smooth continuous 3D optical thickness T from thick perinuclear dome
-            and concave flanks/tail tapering gently into the thin translucent
-            fan lamellipodium (zero sharp internal white seam!)
-          - Outer positive phase halo concentrated along thick concave flanks,
-            elongated spindle bodies, and contracted tails — virtually absent on
-            the thin flat leading lamellipodium edge
-          - Delicate phase-dark ruffling leading rim, faint retrograde waves,
-            and subtle radial actin micro-ribs inside the translucent fan
-          - Crisp axis-aligned ovoid nuclei with dark nuclear envelope & 1-2
-            prominent dark nucleoli
-          - Vectorized pinpoint perinuclear dark organelles & bright refractile
-            lipid/secretory vesicles
-          - Ultra-fine curved trailing retraction fibers
+        Matches live 10x & 20x NIH 3T3 phase-contrast microscopy:
+          - Continuous smoothly-sloping 2D OPD heightmap (thick perinuclear dome
+            & contracted flanks/spindles sloping down to gossamer ruffled veils).
+          - True physical Zernike phase-ring DoG filter on ``OPD**1.5``: produces
+            BOTH paired dark inner phase rim AND soft-falloff luminous outer white
+            halo strictly along thick steep margins (ZERO halo on flat veils!).
+          - Oriented anisotropic fibrous cytoplasmic texture (zero flat plastic gray!).
+          - 35-50 dark curved mitochondrial/ER filaments + 75-110 asymmetric,
+            gradually-fading varied-size granules & sparkling refractile lipid
+            droplets (with tiny dark phase cores inside the largest droplets).
+          - Crisp ovoid nucleus with razor-thin dark nuclear envelope + subtle
+            lighter inner phase edge, fine chromatin mottling, and 1-3 irregular-
+            sized tilted slightly-ovoid dark nucleoli.
         """
         h, w = self.height, self.width
+        tile_chrom, tile_org, tiles_fib = self._ensure_fibroblast_tiles()
         body_polys: List[np.ndarray] = []
         soma_polys: List[np.ndarray] = []
         dome_polys: List[np.ndarray] = []
         dome_inner_polys: List[np.ndarray] = []
+        org_cloud_polys: List[np.ndarray] = []
         nuc_polys: List[np.ndarray] = []
         nuc_inner_polys: List[np.ndarray] = []
         lam_arcs: List[Tuple[np.ndarray, float]] = []
         ruf_arcs: List[Tuple[np.ndarray, float]] = []
-        outlines_arr: List[np.ndarray] = []
+        ruf_in_arcs: List[Tuple[np.ndarray, float]] = []
+        outlines_list: List[np.ndarray] = []
         anchors_arr: List[np.ndarray] = []
         looks: List[_CellLook] = []
-
+        angles_list: List[float] = []
+        morph_times: List[float] = []
         gran_chunks: List[np.ndarray] = []
 
         for _c, lk, g in insts:
@@ -939,7 +1214,8 @@ class CellCycleRenderer:
             d_pts = g["dome"]
             nc = g["ncent"]
             dome_polys.append(np.rint(d_pts).astype(np.int32))
-            dome_inner_polys.append(np.rint(nc + 0.60 * (d_pts - nc)).astype(np.int32))
+            dome_inner_polys.append(np.rint(nc + 0.56 * (d_pts - nc)).astype(np.int32))
+            org_cloud_polys.append(np.rint(g["org_cloud"]).astype(np.int32))
             n_pts = g["nucleus"]
             nuc_polys.append(np.rint(n_pts).astype(np.int32))
             nuc_inner_polys.append(np.rint(nc + 0.56 * (n_pts - nc)).astype(np.int32))
@@ -947,176 +1223,216 @@ class CellCycleRenderer:
                 lam_arcs.append((np.rint(seg_pts).astype(np.int32), float(seg_w)))
             for seg_pts, seg_w in g["ruffle_arcs"]:
                 ruf_arcs.append((np.rint(seg_pts).astype(np.int32), float(seg_w)))
-            outlines_arr.append(b_pts)
+            for seg_pts, seg_w in g["ruffle_arcs_inner"]:
+                ruf_in_arcs.append((np.rint(seg_pts).astype(np.int32), float(seg_w)))
+            outlines_list.append(b_pts)
             anchors_arr.append(nc)
             looks.append(lk)
+            angles_list.append(float(g["angle"]))
+            morph_times.append(float(g.get("morph_time", 0.0)))
             gran_chunks.append(g["granules"])
 
         s_blur = max(1.0, scale * 0.78)
 
-        # 1) Union footprint mask + smooth additive-saturated 3D optical thickness T
-        #    Draw each polygon individually so overlapping cells NEVER trigger
-        #    OpenCV's even-odd hole inversion, and accumulate per-cell coverage
-        #    in small ROIs so overlapping cells physically combine optical depth.
+        # 1) Single-pass ROI union footprint + overlap accumulation (zero even-odd inversion)
         body_u8 = self._u8_a
         body_u8.fill(0)
         body_acc = self._f32_acc
         body_acc.fill(0.0)
+        roi_scratch = self._u8_e
         for poly in body_polys:
-            cv2.fillPoly(body_u8, [poly], 255, lineType=cv2.LINE_AA)
             x0 = max(0, int(poly[:, 0].min()) - 1)
             y0 = max(0, int(poly[:, 1].min()) - 1)
             x1 = min(w, int(poly[:, 0].max()) + 2)
             y1 = min(h, int(poly[:, 1].max()) + 2)
             if x1 > x0 and y1 > y0:
-                roi = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
-                cv2.fillPoly(roi, [poly - np.array([x0, y0], dtype=np.int32)], 255, lineType=cv2.LINE_AA)
-                body_acc[y0:y1, x0:x1] += roi.astype(np.float32) * (1.0 / 255.0)
-        body_f = body_u8.astype(np.float32) * (1.0 / 255.0)
+                sub_roi = roi_scratch[: y1 - y0, : x1 - x0]
+                sub_roi.fill(0)
+                cv2.fillPoly(sub_roi, [poly - np.array([x0, y0], dtype=np.int32)], 255, lineType=cv2.LINE_AA)
+                np.maximum(body_u8[y0:y1, x0:x1], sub_roi, out=body_u8[y0:y1, x0:x1])
+                body_acc[y0:y1, x0:x1] += sub_roi * np.float32(1.0 / 255.0)
+        body_f = body_u8.astype(np.float32) * np.float32(1.0 / 255.0)
 
-        soma_u8 = self._u8_b
-        soma_u8.fill(0)
-        _fill_polys_union(soma_u8, soma_polys, 255)
-        # Smoothly feather soma into thin protruded lamellipodium (zero internal white seam)
-        soma_soft = _fast_blur(soma_u8.astype(np.float32) * (1.0 / 255.0), 2.9 * s_blur)
+        # 2) Continuous smoothly-sloping 2D OPD heightmap:
+        #    thin ruffled lamellipodia ~0.12, sloping thick flanks/arms/spindles ~0.60, dome ~1.0
+        sd_u8 = self._u8_b
+        sd_u8.fill(0)
+        _fill_polys_union(sd_u8, soma_polys, 152)
+        _fill_polys_union(sd_u8, dome_polys, 214)
+        _fill_polys_union(sd_u8, dome_inner_polys, 255)
+        sd_soft = _fast_blur(sd_u8.astype(np.float32) * np.float32(1.0 / 255.0), 2.45 * s_blur)
 
-        dome_u8 = self._u8_c
-        dome_u8.fill(0)
-        _fill_polys_union(dome_u8, dome_polys, 175)
-        _fill_polys_union(dome_u8, dome_inner_polys, 255)
-        dome_soft = _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 2.6 * s_blur)
+        overlap_f = np.clip(body_acc - 1.0, 0.0, 2.0) * body_f
+        OPD = np.minimum(1.24, body_f * (0.12 + 0.88 * sd_soft) + 0.22 * overlap_f)
 
-        # Continuous combined physical thickness field across all cells:
-        # ~0.14 on thin lamellipodium, ~0.58 on soma/flanks/tail, ~0.98 over dome,
-        # and smoothly slightly denser where two cells overlap.
-        overlap_f = _fast_blur(np.clip(body_acc - 1.0, 0.0, 2.0), 1.0 * s_blur) * body_f
-        T = np.minimum(1.26, body_f * (0.14 + 0.44 * soma_soft + 0.40 * dome_soft) + 0.22 * overlap_f)
-
-        # 2) True outer Zernike phase halo derived from the COMBINED thickness field
-        #    (wraps cleanly around union of touching cells, zero halo inside overlaps!)
-        halo_sig = self.HALO_SIGMA * max(1.0, scale ** 0.65)
-        halo_raw = _fast_blur(T, halo_sig) - T
+        # 3) Optically crisp Zernike phase halo driven strictly by thick soma + dome + spindle
+        #    thickness (tighter PSF 1.65 / 3.70 -> zero airbrushed haze, zero 1-px stroke, zero Rubin's vase!).
+        thick_opd = np.clip((OPD - np.float32(0.24)) * np.float32(1.32), 0.0, 1.0)
+        thick_nl = thick_opd * np.sqrt(thick_opd)
+        s_h = 1.0 if scale < 1.5 else 1.28
+        dog = (0.48 * _fast_blur(thick_nl, 1.65 * s_h) + 0.52 * _fast_blur(thick_nl, 3.70 * s_h)) - thick_nl
         outer_mask = np.clip(1.0 - 0.96 * body_f, 0.0, 1.0)
-        outer_halo = np.clip(halo_raw, 0.0, None) * outer_mask
-        inner_shade = np.clip(-halo_raw, 0.0, None) * body_f
+        halo_pos = np.clip(dog - np.float32(0.012), 0.0, None) * outer_mask
+        outer_halo = halo_pos / (np.float32(1.0) + np.float32(1.00) * halo_pos)
+        inner_rim = np.clip(-dog, 0.0, None) * body_f
 
-        # 3) Delicate phase-dark leading ruffling edge + retrograde waves + subtle radial ribs
-        #    (strictly weighted by local lamellipodial / PA-Rac1 activation!)
-        lam_u8 = self._u8_d
+        # 4) Delicate phase-dark scalloped leading edge + translucent membrane-ruffle folds + subtle ribs
+        lam_u8 = self._u8_c
         lam_u8.fill(0)
-        th_lam = max(1, int(round(1.05 * scale)))
+        ruf_bright_u8 = self._u8_d
+        ruf_bright_u8.fill(0)
+        th_lam = max(1, int(round(0.85 * scale)))
         for seg_pts, seg_w in lam_arcs:
-            val = int(np.clip(round(seg_w * 255.0), 40, 255))
+            val = min(215, max(55, int(round((0.46 + 0.54 * seg_w) * 190.0))))
             cv2.polylines(lam_u8, [seg_pts], False, val, th_lam, lineType=cv2.LINE_AA)
-        lam_rim = _fast_blur(lam_u8.astype(np.float32) * (1.0 / 255.0), 0.50 * s_blur)
-
-        ruf_u8 = self._u8_e
-        ruf_u8.fill(0)
-        th_ruf = max(1, int(round(1.0 * scale)))
         for seg_pts, seg_w in ruf_arcs:
-            val = int(np.clip(round(seg_w * 210.0), 45, 220))
-            cv2.polylines(ruf_u8, [seg_pts], False, val, th_ruf, lineType=cv2.LINE_AA)
+            val = min(145, max(35, int(round(seg_w * 135.0))))
+            cv2.polylines(lam_u8, [seg_pts], False, val, th_lam, lineType=cv2.LINE_AA)
+            cv2.polylines(ruf_bright_u8, [seg_pts], False, int(val * 0.85), max(1, th_lam + 1), lineType=cv2.LINE_AA)
+        for seg_pts, seg_w in ruf_in_arcs:
+            val = min(115, max(25, int(round(seg_w * 105.0))))
+            cv2.polylines(lam_u8, [seg_pts], False, val, 1, lineType=cv2.LINE_AA)
         for _c, _lk, g in insts:
             for p0, p1 in g["radial_ribs"]:
                 cv2.line(
-                    ruf_u8,
+                    lam_u8,
                     (int(round(p0[0] * 4.0)), int(round(p0[1] * 4.0))),
                     (int(round(p1[0] * 4.0)), int(round(p1[1] * 4.0))),
-                    135,
-                    max(1, int(round(0.85 * scale))),
+                    78,
+                    1,
                     lineType=cv2.LINE_AA,
                     shift=2,
                 )
-        lam_detail = (
-            _fast_blur(ruf_u8.astype(np.float32) * (1.0 / 255.0), 0.80 * s_blur)
-            * body_f
-            * np.clip(1.0 - 0.78 * soma_soft, 0.0, 1.0)
-        )
+        lam_detail = _fast_blur(lam_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.45 * s_blur)
+        ruf_light = np.clip(
+            _fast_blur(ruf_bright_u8.astype(np.float32) * np.float32(1.0 / 255.0), 1.35 * s_blur) - lam_detail,
+            0.0,
+            None,
+        ) * body_f
 
-        # 4) Crisp axis-aligned ovoid nucleus + dark nuclear envelope + smooth round dark nucleoli
+        # 5) Crisp ovoid nucleus + razor-thin dark nuclear envelope + lighter inner phase edge + diverse nucleoli
         nuc_u8 = self._u8_d
         nuc_u8.fill(0)
-        _fill_polys_union(nuc_u8, nuc_polys, 188)
+        _fill_polys_union(nuc_u8, nuc_polys, 208)
         _fill_polys_union(nuc_u8, nuc_inner_polys, 255)
-        nm = np.minimum(_fast_blur(nuc_u8.astype(np.float32) * (1.0 / 255.0), 0.75 * s_blur), 1.0) * body_f
-        nuc_rim = np.clip(_fast_blur(nm, 0.95 * s_blur) - nm, 0.0, None) * 4.6 * body_f
+        nm = np.minimum(_fast_blur(nuc_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.36 * s_blur), 1.0) * body_f
 
-        ncl_u8 = self._u8_e
+        nrim_u8 = self._u8_c
+        nrim_u8.fill(0)
+        cv2.polylines(nrim_u8, nuc_polys, True, 255, 1, lineType=cv2.LINE_AA)
+        nuc_rim = nrim_u8.astype(np.float32) * np.float32(1.0 / 255.0) * body_f
+        nuc_in_bright = np.clip(_fast_blur(nm, 1.20 * s_blur) - nm, 0.0, None) * (nm > 0.18)
+
+        ncl_u8 = self._u8_d
         ncl_u8.fill(0)
         for _c, _lk, g in insts:
-            for nx, ny, nrad in g["nucleoli"]:
+            for nx, ny, nrad, nasp, nang, ndk in g["nucleoli"]:
                 if nrad < 0.65:
                     continue
-                # Use cv2.ellipse with float-rounded axes + gentle Gaussian blur for perfectly round nucleoli
-                r_sub = max(3, int(round(nrad * 4.0)))
+                rx_sub = max(3, int(round(nrad * 4.0)))
+                ry_sub = max(3, int(round(nrad * nasp * 4.0)))
+                v_ncl = min(255, max(105, int(round(ndk * 238.0))))
                 cv2.ellipse(
                     ncl_u8,
                     (int(round(nx * 4.0)), int(round(ny * 4.0))),
-                    (r_sub, r_sub),
-                    0.0,
+                    (rx_sub, ry_sub),
+                    nang,
                     0.0,
                     360.0,
-                    255,
+                    v_ncl,
                     -1,
                     lineType=cv2.LINE_AA,
                     shift=2,
                 )
-        ncl = _fast_blur(ncl_u8.astype(np.float32) * (1.0 / 255.0), 0.62 * max(1.0, scale * 0.65))
+        ncl = _fast_blur(ncl_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.42 * max(1.0, scale * 0.56)) * nm
 
-        # 5) Vectorized pinpoint perinuclear organelles (dark granules + bright refractile vesicles)
+        # 6) Soft multi-scale perinuclear organelle cloud grading smoothly into thick processes
+        #    (ZERO binary 1-px salt-and-pepper confetti & ZERO narrow cutoff ring!)
+        oc_u8 = self._u8_c
+        oc_u8.fill(0)
+        _fill_polys_union(oc_u8, org_cloud_polys, 255)
+        org_cloud_f = _fast_blur(oc_u8.astype(np.float32) * np.float32(1.0 / 255.0), 3.8 * s_blur)
+        nuc_halo = _fast_blur(nm, 4.4 * s_blur) * np.clip(1.0 - 0.96 * nm, 0.0, 1.0)
+        peri_mask = body_f * np.clip(1.0 - 0.96 * nm, 0.0, 1.0) * np.clip((sd_soft - 0.10) * 1.75, 0.0, 1.0)
+        org_density = peri_mask * np.clip(0.32 + 0.68 * org_cloud_f + 0.72 * nuc_halo, 0.0, 1.32)
+
         gran_buf = self._f32_gran
         gran_buf.fill(0.0)
         if gran_chunks:
             all_g = np.vstack(gran_chunks)
-            ix = np.rint(all_g[:, 0]).astype(np.int32)
-            iy = np.rint(all_g[:, 1]).astype(np.int32)
-            valid = (ix >= 1) & (ix < w - 1) & (iy >= 1) & (iy < h - 1)
-            ix = ix[valid]
-            iy = iy[valid]
-            pol = all_g[valid, 2].astype(np.float32)
-            gran_buf[iy, ix] = pol
-            if scale >= 1.5:
-                gran_buf[iy, ix + 1] += 0.55 * pol
-                gran_buf[iy + 1, ix] += 0.55 * pol
-                gran_buf[iy + 1, ix + 1] += 0.35 * pol
-            gran_field = _fast_blur(gran_buf, 0.42 * max(1.0, scale * 0.65))
+            gx = all_g[:, 0]
+            gy = all_g[:, 1]
+            pol = all_g[:, 2].astype(np.float32)
+            valid = (gx >= 1.0) & (gx < w - 1.0) & (gy >= 1.0) & (gy < h - 1.0)
+            ix = np.rint(gx[valid]).astype(np.int32)
+            iy = np.rint(gy[valid]).astype(np.int32)
+            gran_buf[iy, ix] = pol[valid]
+            gran_field = _fast_blur(gran_buf, 0.48)
         else:
             gran_field = gran_buf
-        peri_mask = body_f * np.clip(1.0 - 0.92 * nm, 0.0, 1.0)
 
-        # 6) Ultra-fine curved trailing retraction fibers & delicate lateral filopodia
-        fib_u8 = self._u8_d
+        # 7) Smooth 7-point fading spline retraction fibers & filopodia (3 progressively dimming segments!)
+        fib_u8 = self._u8_c
         fib_u8.fill(0)
+        fib_s0: List[np.ndarray] = []
+        fib_s1: List[np.ndarray] = []
+        fib_s2: List[np.ndarray] = []
         for _c, _lk, g in insts:
-            for pts, alpha in g["retract_fibers"]:
-                val = int(np.clip(round(alpha * 215.0), 25, 225))
+            for pts, _alpha in g["retract_fibers"]:
                 ip = np.rint(pts * 4.0).astype(np.int32)
-                cv2.polylines(fib_u8, [ip], False, val, 1, lineType=cv2.LINE_AA, shift=2)
-        fibers = _fast_blur(fib_u8.astype(np.float32) * (1.0 / 255.0), 0.32) * outer_mask
+                if len(ip) >= 5:
+                    fib_s0.append(ip[:3])
+                    fib_s1.append(ip[2:5])
+                    fib_s2.append(ip[4:])
+                else:
+                    fib_s1.append(ip)
+            for pts, _alpha in g["filopodia"]:
+                ip = np.rint(pts * 4.0).astype(np.int32)
+                if len(ip) >= 5:
+                    fib_s0.append(ip[:3])
+                    fib_s1.append(ip[2:5])
+                    fib_s2.append(ip[4:])
+                else:
+                    fib_s1.append(ip)
+        if fib_s2:
+            cv2.polylines(fib_u8, fib_s2, False, 52, 1, lineType=cv2.LINE_AA, shift=2)
+        if fib_s1:
+            cv2.polylines(fib_u8, fib_s1, False, 118, 1, lineType=cv2.LINE_AA, shift=2)
+        if fib_s0:
+            cv2.polylines(fib_u8, fib_s0, False, 188, 1, lineType=cv2.LINE_AA, shift=2)
+        fibers = fib_u8.astype(np.float32) * np.float32(1.0 / 255.0) * outer_mask
 
-        # 7) Fine cytoplasmic texture anchored to each cell
-        tex = self._sample_texture(
-            self._tile_fine,
-            np.asarray(outlines_arr, dtype=np.float64),
-            np.asarray(anchors_arr, dtype=np.float64),
-            looks,
-        )
+        # 8) Living, smoothly morphing multi-scale organelle & nucleoplasm texture (zero frozen sticker!)
+        anchors_np = np.asarray(anchors_arr, dtype=np.float64)
+        tex_org = self._sample_texture_morphing(tile_org, outlines_list, anchors_np, looks, morph_times, freq=0.34)
+        tex_chr = self._sample_texture_morphing(tile_chrom, outlines_list, anchors_np, looks, morph_times, freq=0.18)
 
-        # In-place accumulation of optical phase components (fewer temporary buffers)
-        delta = -11.5 * body_f * (1.0 - 0.50 * soma_soft)
-        delta -= 33.5 * T
-        delta += 22.0 * nm
-        delta -= 42.0 * ncl
-        delta -= 18.5 * nuc_rim
-        delta -= 14.5 * lam_rim
-        delta -= 6.5 * lam_detail
-        delta -= 34.0 * np.clip(-gran_field, 0.0, 1.2) * peri_mask
-        delta += 36.0 * np.clip(gran_field, 0.0, 1.2) * peri_mask
-        delta -= 18.0 * np.clip(tex - 0.88, 0.0, None) * (T * T) * peri_mask
-        delta -= tex * (2.5 * T + 1.0 * body_f)
-        delta -= 12.5 * fibers
-        delta += 305.0 * outer_halo
-        delta -= 11.0 * inner_shade
+        # Continuous translucent multi-scale granules + tiny bright refractile vesicles with subtle dark ring!
+        micro_dark = np.clip(tex_org - 0.34, 0.0, 2.1) * org_density
+        micro_bright = np.clip(-tex_org - 0.92, 0.0, 1.8) * org_density
+        gran_pos = np.clip(gran_field, 0.0, 1.45) * org_density
+        gran_neg = np.clip(-gran_field, 0.0, 1.45) * org_density
+        gran_ring = np.clip(_fast_blur(gran_pos, 1.30) - gran_pos, 0.0, 0.8)
+        cyto_cloud = body_f * np.clip(1.0 - 0.92 * nm, 0.0, 1.0) * (np.float32(0.42) + np.float32(0.58) * sd_soft)
+
+        # Gossamer translucent lamellipodia with delicate faint translucent ruffled edge (NO dark pencil border!)
+        delta = -5.5 * body_f * (1.0 - 0.58 * sd_soft)
+        delta -= 25.5 * OPD
+        delta += 24.5 * nm
+        delta += 13.0 * nuc_in_bright
+        delta -= 58.0 * ncl
+        delta -= 22.0 * nuc_rim
+        delta -= 8.5 * lam_detail * np.clip(1.0 - 0.50 * sd_soft, 0.24, 1.0)
+        delta += 6.5 * ruf_light * np.clip(1.0 - 0.55 * sd_soft, 0.22, 1.0)
+        delta -= 36.0 * micro_dark
+        delta += 20.0 * micro_bright
+        delta -= 42.0 * gran_neg
+        delta += 54.0 * gran_pos
+        delta -= 20.0 * gran_ring
+        delta -= tex_chr * (3.0 * nm + 3.2 * cyto_cloud)
+        delta -= 22.0 * fibers
+        delta += 445.0 * outer_halo
+        delta -= 24.0 * inner_rim
         return delta
 
     def _render_fibroblast_nuclei(
@@ -1127,9 +1443,10 @@ class CellCycleRenderer:
         world_size: Tuple[float, float] | None = None,
         scale: float = 1.0,
     ) -> np.ndarray:
-        """Co-registered DAPI nuclear chromatin fluorescence aligned with fibroblast polarity."""
+        """Razor-crisp royal-blue DAPI nuclear chromatin with native-resolution stippling & chromocenters."""
         h, w = self.height, self.width
-        img = np.full((h, w), self.FLUO_BG, dtype=np.float32)
+        tile_chrom, _, _ = self._ensure_fibroblast_tiles()
+        img = np.full((h, w), self.FLUO_BG * 0.50, dtype=np.float32)
 
         labeled = [c for c in cells if getattr(c, "nucleus_fluorescence", 0.0) > 0.0]
         if not labeled:
@@ -1145,51 +1462,101 @@ class CellCycleRenderer:
             nuc_outlines: List[np.ndarray] = []
             ncents: List[np.ndarray] = []
             looks: List[_CellLook] = []
+            morph_times_n: List[float] = []
             vals: List[float] = []
 
             for c, lk, g in insts:
                 n_pts = g["nucleus"]
                 nc = g["ncent"]
                 nuc_polys.append(np.rint(n_pts).astype(np.int32))
-                nuc_inner.append(np.rint(nc + 0.56 * (n_pts - nc)).astype(np.int32))
+                nuc_inner.append(np.rint(nc + 0.68 * (n_pts - nc)).astype(np.int32))
                 nuc_outlines.append(n_pts)
                 ncents.append(nc)
                 looks.append(lk)
+                morph_times_n.append(float(g.get("morph_time", 0.0)))
                 vals.append(float(c.nucleus_fluorescence) * lk.expr[1])
 
+            s_edge = 0.28 if scale < 1.5 else 0.38
             v_arr = np.asarray(vals, dtype=np.float64) / _EXPR_MAX
             canvas = self._u8_a
             canvas.fill(0)
-            _paint_values(canvas, nuc_polys, 0.72 * v_arr)
-            _paint_values(canvas, nuc_inner, v_arr)
-            nd = _fast_blur(canvas.astype(np.float32) * (1.0 / 255.0), 0.90 * max(1.0, scale * 0.7)) * _EXPR_MAX
+            _paint_values(canvas, nuc_polys, v_arr)
+            nd = _fast_blur(canvas.astype(np.float32) * np.float32(1.0 / 255.0), s_edge) * _EXPR_MAX
 
-            ncl_u8 = self._u8_b
-            ncl_u8.fill(0)
+            # True 3D ellipsoidal dome brightness falloff (bright luminous center -> crisp smooth rim!)
+            dome_u8 = self._u8_e
+            dome_u8.fill(0)
+            _fill_polys_union(dome_u8, nuc_inner, 255)
+            dome_s = _fast_blur(dome_u8.astype(np.float32) * np.float32(1.0 / 255.0), 2.4 * max(1.0, scale * 0.72))
+            dome_3d = np.float32(0.68) + np.float32(0.38) * np.sqrt(np.clip(dome_s, 0.0, 1.0))
+
+            rim_u8 = self._u8_c
+            rim_u8.fill(0)
+            cv2.polylines(rim_u8, nuc_polys, True, 255, 1, lineType=cv2.LINE_AA)
+            nuc_rim = _fast_blur(rim_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.34) * (nd > 0.08)
+
+            cc_u8 = self._u8_d
+            cc_u8.fill(0)
             for _c, _lk, g in insts:
-                for nx, ny, nrad in g["nucleoli"]:
-                    if nrad < 0.65:
-                        continue
+                for cx_c, cy_c, crad, cstr in g["chromocenters"]:
+                    r_sub = max(2, int(round(crad * 4.0)))
+                    v_cc = min(235, max(85, int(cstr * 215.0)))
                     cv2.circle(
-                        ncl_u8,
-                        (int(round(nx * 4.0)), int(round(ny * 4.0))),
-                        max(1, int(round(nrad * 4.0))),
-                        255,
+                        cc_u8,
+                        (int(round(cx_c * 4.0)), int(round(cy_c * 4.0))),
+                        r_sub,
+                        v_cc,
                         -1,
                         lineType=cv2.LINE_AA,
                         shift=2,
                     )
-            ncl = _fast_blur(ncl_u8.astype(np.float32) * (1.0 / 255.0), 0.40 * max(1.0, scale * 0.6))
+            cc_f = _fast_blur(cc_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.36 if scale < 1.5 else 0.48)
 
-            tex = self._sample_texture(
-                self._tile_nuc,
-                np.asarray(nuc_outlines, dtype=np.float64),
+            ncl_u8 = self._u8_b
+            ncl_u8.fill(0)
+            for _c, _lk, g in insts:
+                for nx, ny, nrad, nasp, nang, ndk in g["nucleoli"]:
+                    if nrad < 0.65:
+                        continue
+                    rx_sub = max(3, int(round(nrad * 4.0)))
+                    ry_sub = max(3, int(round(nrad * nasp * 4.0)))
+                    v_ncl = min(245, max(120, int(round(ndk * 230.0))))
+                    cv2.ellipse(
+                        ncl_u8,
+                        (int(round(nx * 4.0)), int(round(ny * 4.0))),
+                        (rx_sub, ry_sub),
+                        nang,
+                        0.0,
+                        360.0,
+                        v_ncl,
+                        -1,
+                        lineType=cv2.LINE_AA,
+                        shift=2,
+                    )
+            ncl = _fast_blur(ncl_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.45 if scale < 1.5 else 0.62)
+            # Subtly brighter perinucleolar heterochromatin rim around rounded dark-blue nucleolar voids!
+            ncl_ring = np.clip(_fast_blur(ncl, 1.55 * max(1.0, scale * 0.65)) - ncl, 0.0, 0.65)
+
+            tex = self._sample_texture_morphing(
+                tile_chrom,
+                nuc_outlines,
                 np.asarray(ncents, dtype=np.float64),
                 looks,
+                morph_times_n,
+                freq=0.15,
             )
-            chromatin = np.clip(1.0 + 0.15 * tex + 0.11 * np.clip(tex - 1.15, 0.0, None), 0.55, 1.55)
-            sig = self.H2B_LEVEL * nd * (1.0 - 0.52 * ncl) * chromatin
-            sig += 0.11 * _fast_blur(sig, 5.5 * max(1.0, scale * 0.7))
+            # Fine granular chromatin + perinucleolar heterochromatin rim + luminous 3D dome shading
+            chromatin = np.clip(
+                np.float32(0.92)
+                + np.float32(0.12) * tex
+                + np.float32(0.24) * cc_f
+                + np.float32(0.28) * ncl_ring
+                + np.float32(0.08) * nuc_rim,
+                0.70,
+                1.36,
+            )
+            sig = self.H2B_LEVEL * nd * dome_3d * (np.float32(1.0) - np.float32(0.50) * ncl) * chromatin
+            sig += np.float32(0.045) * _fast_blur(sig, 2.8 * max(1.0, scale * 0.55))
 
             if ks > 0:
                 sig = _fast_blur(sig, ks * 0.6 * max(1.0, scale * 0.7))
@@ -1205,9 +1572,24 @@ class CellCycleRenderer:
         world_size: Tuple[float, float] | None = None,
         scale: float = 1.0,
     ) -> np.ndarray:
-        """Co-registered membrane / cortical actin fluorescence with feathered ruffling leading edges."""
+        """Lush, velvety silky F-actin / Phalloidin / Lifeact-mScarlet3 cytoskeleton fluorescence.
+
+        Eliminates wireframe borders & ruler-straight string-art:
+          - 48-68 ultra-fine low-opacity curving ventral stress fibers arranged
+            in coherent parallel/fanning sheets across 3 additive layers, softly
+            tone-compressed BEFORE scaling so overlaps glow rich fiery copper/red-orange
+            with crisp dynamic range and zero garish yellow-white clipping.
+          - Deep smoky dark-umber cytoplasmic troughs + near-complete basal nuclear
+            exclusion so DAPI stays pure deep royal-sapphire blue with only 2-4 crisp
+            faint apical actin-cap filaments sweeping over the nucleus.
+          - Signature 3-zone leading lamellipodium: (1) bright finely scalloped
+            Arp2/3 ruffled leading rim, (2) darker lamella transition crossed by
+            delicate radial micro-ribs & 2-3 crisp curved transverse dorsal arcs,
+            (3) bright elongated focal-adhesion streaks + spiky filopodial tufts.
+        """
         h, w = self.height, self.width
-        img = np.full((h, w), self.FLUO_BG, dtype=np.float32)
+        _, tile_org, tiles_fib = self._ensure_fibroblast_tiles()
+        img = np.full((h, w), self.FLUO_BG * 0.50, dtype=np.float32)
 
         labeled = [c for c in cells if np.any(c.membrane_fluorescence > 0.0)]
         if not labeled:
@@ -1219,130 +1601,239 @@ class CellCycleRenderer:
                 continue
 
             body_polys: List[np.ndarray] = []
+            soma_polys: List[np.ndarray] = []
             nuc_polys: List[np.ndarray] = []
             nuc_inner: List[np.ndarray] = []
-            outlines: List[np.ndarray] = []
+            outlines_list: List[np.ndarray] = []
             ncents: List[np.ndarray] = []
             looks: List[_CellLook] = []
+            angles_list: List[float] = []
+            morph_times_m: List[float] = []
             e_norms: List[float] = []
 
             for c, lk, g in insts:
                 body_polys.append(np.rint(g["body"]).astype(np.int32))
+                soma_polys.append(np.rint(g["soma"]).astype(np.int32))
                 n_pts = g["nucleus"]
                 nc = g["ncent"]
                 nuc_polys.append(np.rint(n_pts).astype(np.int32))
-                nuc_inner.append(np.rint(nc + 0.56 * (n_pts - nc)).astype(np.int32))
-                outlines.append(g["body"])
+                nuc_inner.append(np.rint(nc + 0.62 * (n_pts - nc)).astype(np.int32))
+                outlines_list.append(g["body"])
                 ncents.append(nc)
                 looks.append(lk)
+                angles_list.append(float(g["angle"]))
+                morph_times_m.append(float(g.get("morph_time", 0.0)))
                 fl = float(np.mean(c.membrane_fluorescence))
                 e_norms.append((fl * lk.expr[2]) / _EXPR_MAX)
 
             e_arr = np.asarray(e_norms, dtype=np.float64)
-            s_blur = max(1.0, scale * 0.75)
+            # Silky high-NA optical PSF (crisp gossamer filaments, never aliased pixel wires!)
+            s_sharp = 0.34 if scale < 1.5 else 0.44
+            s_blur = max(1.0, scale * 0.68)
 
-            # 1) Dim continuous dorsal/ventral plasma membrane sheet
+            # 1) Cytoplasmic G-actin footprint + soma mask (for darker lamella transition zone)
             fill = self._u8_a
             fill.fill(0)
             _paint_values(fill, body_polys, e_arr)
-            fill_f = fill.astype(np.float32) * (_EXPR_MAX / 255.0)
+            fill_f = _fast_blur(fill.astype(np.float32) * np.float32(_EXPR_MAX / 255.0), 0.30 * s_blur)
             body_mask = (fill > 0).astype(np.float32)
 
-            # 2) Subtle cortical plasma-membrane rim around full perimeter
-            rim = self._u8_b
-            rim.fill(0)
-            q = np.clip(np.rint(e_arr * 32.0), 0, 32).astype(int)
-            thick_rim = max(1, int(round(1.35 * scale)))
-            for k in np.unique(q):
-                if k == 0:
-                    continue
-                grp_polys = [body_polys[i] for i in np.flatnonzero(q == k)]
-                cv2.polylines(rim, grp_polys, True, int(round(k * 255 / 32)), thick_rim, lineType=cv2.LINE_AA)
-            rim_f = _fast_blur(rim.astype(np.float32) * (1.0 / 255.0), 0.70 * s_blur) * _EXPR_MAX
+            soma_u8 = self._u8_d
+            soma_u8.fill(0)
+            _fill_polys_union(soma_u8, soma_polys, 255)
+            soma_f = _fast_blur(soma_u8.astype(np.float32) * np.float32(1.0 / 255.0), 2.4 * s_blur)
+            # Smooth continuous lamella transition (ZERO dark moat behind leading rim!)
+            lamella_dim = np.float32(0.82) + np.float32(0.18) * soma_f
 
-            # 3) Feathered actin-rich ruffling leading lamellipodium band (localized to active arcs)
-            lam_u8 = self._u8_c
-            lam_u8.fill(0)
-            thick_lam = max(1, int(round(1.85 * scale)))
-            thick_ruf = max(1, int(round(1.30 * scale)))
-            for (_c, _lk, g), ev in zip(insts, e_norms):
-                for seg_pts, seg_w in g["lam_arcs"]:
-                    v_lam = int(np.clip(round(ev * (0.45 + 0.85 * seg_w) * 215.0), 0, 245))
-                    if v_lam > 0:
-                        cv2.polylines(lam_u8, [np.rint(seg_pts).astype(np.int32)], False, v_lam, thick_lam, lineType=cv2.LINE_AA)
-                for seg_pts, seg_w in g["ruffle_arcs"]:
-                    v_ruf = int(np.clip(round(ev * (0.40 + 0.80 * seg_w) * 145.0), 0, 200))
-                    if v_ruf > 0:
-                        cv2.polylines(lam_u8, [np.rint(seg_pts).astype(np.int32)], False, v_ruf, thick_ruf, lineType=cv2.LINE_AA)
-            lam_f = (
-                _fast_blur(lam_u8.astype(np.float32) * (1.0 / 255.0), 1.35 * s_blur)
-                * _EXPR_MAX
-                * np.clip(0.30 + 0.70 * body_mask, 0.0, 1.0)
-            )
-
-            # 4) Smoothly curved cortical & ventral stress fibers + delicate retraction fibers
-            sf_u8 = self._u8_d
-            sf_u8.fill(0)
-            sf_th = max(1, int(round(0.95 * scale)))
-            for (_c, _lk, g), ev in zip(insts, e_norms):
-                v_sf = int(np.clip(round(ev * 170.0), 0, 220))
-                if v_sf == 0:
-                    continue
-                for curve in g["stress_curves"]:
-                    ip = np.rint(curve * 4.0).astype(np.int32)
-                    cv2.polylines(sf_u8, [ip], False, v_sf, sf_th, lineType=cv2.LINE_AA, shift=2)
-                for pts, alpha in g["retract_fibers"]:
-                    v_rf = int(np.clip(round(ev * alpha * 125.0), 0, 200))
-                    ip = np.rint(pts * 4.0).astype(np.int32)
-                    cv2.polylines(sf_u8, [ip], False, v_rf, 1, lineType=cv2.LINE_AA, shift=2)
-            sf_f = _fast_blur(sf_u8.astype(np.float32) * (1.0 / 255.0), 0.65 * s_blur) * _EXPR_MAX
-
-            # 5) Anterior perinuclear Golgi cluster (in front of nucleus)
-            golgi_u8 = self._u8_e
-            golgi_u8.fill(0)
-            for (_c, _lk, g), ev in zip(insts, e_norms):
-                val = int(np.clip(round(ev * 235.0), 0, 255))
-                if val == 0:
-                    continue
-                gx, gy, gr = g["golgi"]
-                cv2.circle(
-                    golgi_u8,
-                    (int(round(gx * 4.0)), int(round(gy * 4.0))),
-                    max(1, int(round(gr * 4.0))),
-                    val,
-                    -1,
-                    lineType=cv2.LINE_AA,
-                    shift=2,
-                )
-            golgi_f = _fast_blur(golgi_u8.astype(np.float32) * (1.0 / 255.0), 1.05 * s_blur) * _EXPR_MAX
-
-            # 6) Nuclear exclusion shadow + punctate vesicles
-            nuc_u8 = self._u8_a
+            # 2) Clean basal nuclear exclusion void (tight crisp edge -> zero orange bleed into DAPI!)
+            nuc_u8 = self._u8_b
             nuc_u8.fill(0)
-            _fill_polys_union(nuc_u8, nuc_polys, 185)
+            _fill_polys_union(nuc_u8, nuc_polys, 212)
             _fill_polys_union(nuc_u8, nuc_inner, 255)
-            nm = np.minimum(_fast_blur(nuc_u8.astype(np.float32) * (1.0 / 255.0), 0.90), 1.0)
+            nm = np.minimum(_fast_blur(nuc_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.42 * s_blur), 1.0)
 
-            tex = self._sample_texture(
-                self._tile_fine,
-                np.asarray(outlines, dtype=np.float64),
-                np.asarray(ncents, dtype=np.float64),
-                looks,
+            # 3) Razor-sharp 1-pixel silky stress fibers + focal adhesions + transverse arcs + radial ribs
+            sf_soft_u8 = self._u8_e
+            sf_mid_u8 = self._u8_c
+            sf_soft_u8.fill(0)
+            sf_mid_u8.fill(0)
+
+            th_hair = 1
+            th_fa = max(1, int(round(1.05 * scale)))
+
+            sc_chunks: List[np.ndarray] = []
+            sw_chunks: List[np.ndarray] = []
+            cap_chunks: List[np.ndarray] = []
+            fa_chunks: List[np.ndarray] = []
+            tr_polys: List[np.ndarray] = []
+            rib_segs: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+            for (_c, _lk, g), ev in zip(insts, e_norms):
+                if ev <= 0.01:
+                    continue
+                sc_arr = g["stress_curves_arr"]
+                if len(sc_arr):
+                    sc_chunks.append(sc_arr)
+                    sw_chunks.append(g["stress_weights_arr"] * ev)
+                cap_arr = g["dorsal_cap_arr"]
+                if len(cap_arr):
+                    cap_chunks.append(cap_arr)
+                fa_arr = g["fa_arr"]
+                if len(fa_arr):
+                    fa_chunks.append(fa_arr)
+                for seg_pts, _seg_w in g["transverse_arcs"]:
+                    tr_polys.append(np.rint(seg_pts * 4.0).astype(np.int32))
+                rib_segs.extend(g["radial_ribs"])
+
+            if sc_chunks:
+                all_sc = np.rint(np.concatenate(sc_chunks, axis=0) * 4.0).astype(np.int32)
+                all_sw = np.concatenate(sw_chunks, axis=0)
+                b0 = all_sw < 0.28
+                b1 = (all_sw >= 0.28) & (all_sw < 0.50)
+                b2 = (all_sw >= 0.50) & (all_sw < 0.76)
+                b3 = all_sw >= 0.76
+                if np.any(b0):
+                    cv2.polylines(sf_soft_u8, list(all_sc[b0]), False, 78, th_hair, lineType=cv2.LINE_AA, shift=2)
+                if np.any(b1):
+                    cv2.polylines(sf_soft_u8, list(all_sc[b1]), False, 142, th_hair, lineType=cv2.LINE_AA, shift=2)
+                if np.any(b2):
+                    cv2.polylines(sf_mid_u8, list(all_sc[b2]), False, 152, th_hair, lineType=cv2.LINE_AA, shift=2)
+                if np.any(b3):
+                    cv2.polylines(sf_mid_u8, list(all_sc[b3]), False, 224, th_hair, lineType=cv2.LINE_AA, shift=2)
+
+            if fa_chunks:
+                all_fa = np.rint(np.concatenate(fa_chunks, axis=0) * 4.0).astype(np.int32)
+                cv2.polylines(sf_mid_u8, list(all_fa), False, 174, 1, lineType=cv2.LINE_AA, shift=2)
+
+            # Strictly clip ALL internal ventral stress fibers & tip FAs to cell footprint!
+            zero_bg = fill == 0
+            sf_soft_u8[zero_bg] = 0
+            sf_mid_u8[zero_bg] = 0
+
+            # Slender concave cortical cables + smooth 3-segment progressively fading filopodia & retraction splines!
+            conc_polys: List[np.ndarray] = []
+            fl_s0: List[np.ndarray] = []
+            fl_s1: List[np.ndarray] = []
+            fl_s2: List[np.ndarray] = []
+            for (_c, _lk, g), ev in zip(insts, e_norms):
+                if ev <= 0.01:
+                    continue
+                for seg_pts, _seg_w in g["concave_arcs"]:
+                    conc_polys.append(np.rint(seg_pts * 4.0).astype(np.int32))
+                for pts, _alpha in g["retract_fibers"]:
+                    ip = np.rint(pts * 4.0).astype(np.int32)
+                    if len(ip) >= 5:
+                        fl_s0.append(ip[:3])
+                        fl_s1.append(ip[2:5])
+                        fl_s2.append(ip[4:])
+                    else:
+                        fl_s1.append(ip)
+                for pts, _alpha in g["filopodia"]:
+                    ip = np.rint(pts * 4.0).astype(np.int32)
+                    if len(ip) >= 5:
+                        fl_s0.append(ip[:3])
+                        fl_s1.append(ip[2:5])
+                        fl_s2.append(ip[4:])
+                    else:
+                        fl_s1.append(ip)
+
+            if conc_polys:
+                cv2.polylines(sf_mid_u8, conc_polys, False, 178, 1, lineType=cv2.LINE_AA, shift=2)
+            if fl_s2:
+                cv2.polylines(sf_soft_u8, fl_s2, False, 44, 1, lineType=cv2.LINE_AA, shift=2)
+            if fl_s1:
+                cv2.polylines(sf_soft_u8, fl_s1, False, 102, 1, lineType=cv2.LINE_AA, shift=2)
+            if fl_s0:
+                cv2.polylines(sf_soft_u8, fl_s0, False, 162, 1, lineType=cv2.LINE_AA, shift=2)
+
+            sf_soft_f = _fast_blur(sf_soft_u8.astype(np.float32) * np.float32(1.0 / 255.0), s_sharp) * _EXPR_MAX
+            sf_mid_f = _fast_blur(sf_mid_u8.astype(np.float32) * np.float32(1.0 / 255.0), s_sharp) * _EXPR_MAX
+
+            # Faint discrete apical actin-cap filaments sweeping cleanly over the nuclear dome
+            cap_u8 = self._u8_d
+            cap_u8.fill(0)
+            if cap_chunks:
+                all_cap = np.rint(np.concatenate(cap_chunks, axis=0) * 4.0).astype(np.int32)
+                cv2.polylines(cap_u8, list(all_cap), False, 92, 1, lineType=cv2.LINE_AA, shift=2)
+                cap_u8[zero_bg] = 0
+            cap_f = _fast_blur(cap_u8.astype(np.float32) * np.float32(1.0 / 255.0), s_sharp + 0.06) * _EXPR_MAX
+
+            # 4) Crisp, organically scalloped, patchy Arp2/3 ruffled leading edge (ZERO murky border & ZERO onion rings!)
+            lam_u8 = self._u8_d
+            lam_u8.fill(0)
+            th_lam = max(1, int(round(1.70 * scale)))
+            th_ruf = max(1, int(round(1.20 * scale)))
+            for (_c, _lk, g), ev in zip(insts, e_norms):
+                if ev <= 0.01:
+                    continue
+                for seg_pts, seg_w in g["lam_arcs"]:
+                    v_lam = min(225, max(0, int(ev * (0.42 + 0.68 * seg_w) * 198.0)))
+                    if v_lam > 0:
+                        cv2.polylines(
+                            lam_u8,
+                            [np.rint(seg_pts * 4.0).astype(np.int32)],
+                            False,
+                            v_lam,
+                            th_lam,
+                            lineType=cv2.LINE_AA,
+                            shift=2,
+                        )
+                for seg_pts, seg_w in g["ruffle_arcs"]:
+                    v_ruf = min(135, max(0, int(ev * (0.32 + 0.54 * seg_w) * 112.0)))
+                    if v_ruf > 0:
+                        cv2.polylines(
+                            lam_u8,
+                            [np.rint(seg_pts * 4.0).astype(np.int32)],
+                            False,
+                            v_ruf,
+                            th_ruf,
+                            lineType=cv2.LINE_AA,
+                            shift=2,
+                        )
+            if tr_polys:
+                cv2.polylines(lam_u8, tr_polys, False, 56, max(1, th_ruf), lineType=cv2.LINE_AA, shift=2)
+
+            lam_sigma = 0.88 if scale < 1.5 else 1.22
+            lam_f = (
+                _fast_blur(lam_u8.astype(np.float32) * np.float32(1.0 / 255.0), lam_sigma)
+                * _EXPR_MAX
+                * np.clip(0.28 + 0.72 * body_mask, 0.0, 1.0)
             )
 
-            sheet = fill_f * (0.20 + 0.03 * tex) * (1.0 - 0.30 * nm)
-            vesicles = np.clip(tex - 1.50, 0.0, None) * fill_f
-            golgi_sig = 0.25 * golgi_f * np.clip(1.0 + 0.40 * tex, 0.3, 2.0)
-
-            sig = self.MEMBRANE_LEVEL * (
-                sheet
-                + 0.28 * rim_f * np.clip(1.0 + 0.14 * tex, 0.8, 1.3)
-                + 0.48 * lam_f * np.clip(1.0 + 0.22 * tex, 0.65, 1.45)
-                + 0.22 * sf_f
-                + golgi_sig
-                + 0.34 * vesicles
+            # 5) Living, morphing oriented fibrous cytoplasmic texture + velvety Arp2/3 meshwork!
+            anchors_np = np.asarray(ncents, dtype=np.float64)
+            tex_fib = self._sample_oriented_texture_morphing(
+                tiles_fib, outlines_list, anchors_np, looks, angles_list, morph_times_m, freq=0.22
             )
-            sig += 0.09 * _fast_blur(sig, 5.0 * s_blur)
+            tex_org = self._sample_texture_morphing(
+                self._tile_nuc, outlines_list, anchors_np, looks, morph_times_m, freq=0.24
+            )
+            tex_speck = self._sample_texture_morphing(
+                tile_org, outlines_list, anchors_np, looks, morph_times_m, freq=0.30
+            )
+
+            # Velvety crimson-to-copper cytoplasmic G-actin haze + semi-transparent ~16% dorsal nuclear overlap!
+            speck_hi = np.clip(-tex_speck - 0.80, 0.0, 1.5) * np.float32(0.14)
+            veil_mod = np.clip(0.86 + 0.30 * tex_fib + 0.16 * tex_org + speck_hi, 0.40, 1.58)
+            sheet = fill_f * (np.float32(0.165) * veil_mod * lamella_dim) * (np.float32(1.0) - np.float32(0.83) * nm)
+
+            # Silky coherent parallel ventral stress fibers + translucent apical cap
+            sf_comb = (np.float32(0.46) * sf_soft_f + np.float32(0.68) * sf_mid_f) * np.clip(
+                np.float32(0.94) + np.float32(0.22) * tex_org, 0.58, 1.32
+            )
+            cytoskel = sf_comb * (np.float32(1.0) - np.float32(0.82) * nm) + np.float32(0.26) * cap_f * (
+                np.float32(0.32) + np.float32(0.68) * nm
+            )
+
+            # Crisp patchy Arp2/3 scalloped leading edge (glows organically on ruffle crests!)
+            ruffle_patch = np.clip(
+                np.float32(0.44) + np.float32(0.84) * np.clip(tex_org + np.float32(0.45), 0.0, 1.32) + np.float32(0.26) * tex_speck,
+                0.24,
+                1.42,
+            )
+            raw_actin = sheet + np.float32(0.76) * cytoskel + np.float32(0.48) * lam_f * ruffle_patch
+            comp_actin = (np.float32(1.56) * raw_actin) / (np.float32(1.0) + np.float32(0.58) * raw_actin)
+            sig = self.MEMBRANE_LEVEL * comp_actin
+            sig += np.float32(0.055) * _fast_blur(sig, 3.2 * s_blur)
 
             if ks > 0:
                 sig = _fast_blur(sig, ks * 0.55 * s_blur)

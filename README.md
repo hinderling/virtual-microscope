@@ -15,7 +15,7 @@ A fully simulated microscope platform that generates realistic microscopy images
   </tr>
   <tr>
     <td align="center" width="33%"><img src="docs/gallery/frames/volvox_01.png" width="100%"><br><b>volvox</b></td>
-    <td align="center" width="33%"><img src="docs/gallery/frames/neuron_04.png" width="100%"><br><b>neuron</b></td>
+    <td align="center" width="33%"><img src="docs/gallery/frames/optogenetic_hero.png" width="100%"><br><b>optogenetic</b></td>
     <td align="center" width="33%"><img src="docs/gallery/frames/plant_cell_01.png" width="100%"><br><b>plant_cell</b></td>
   </tr>
 </table>
