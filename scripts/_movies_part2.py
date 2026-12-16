@@ -1,7 +1,7 @@
 """Showcase movie recipes (part 2 of 3) for virtual-microscope backends.
 
-Backends (13):
-    histology, lipid_droplet, lysosome, malaria,
+Backends (9):
+    histology, lipid_droplet,
     microfluidics, mito, neuron, optogenetic, organoid,
     plant_cell, plate_reader.
 
@@ -241,128 +241,6 @@ def _movie_lipid_droplet(seed: int = 0) -> list[np.ndarray]:
         bf_w = 1.0 - 0.76 * fluo_mix
         fl_w = 1.05 * fluo_mix
         frames.append(overlay_fluo_on_bf(bf, fluo, bf_weight=bf_w, fluo_weight=fl_w))
-
-    del sim
-    return frames
-
-
-# ── 4. lysosome ──────────────────────────────────────────────────────────────
-
-
-def _movie_lysosome(seed: int = 0) -> list[np.ndarray]:
-    """20x live epithelial cells: LysoTracker (hot magenta) + DAPI trafficking & chloroquine swelling."""
-    from virtual_microscope.backends.lysosome import create_sim
-
-    stop_realtime_engine()
-    sim = create_sim(n_cells=20, seed=seed)
-    sim.enable_lysosomes(
-        n_min=10,
-        n_max=22,
-        radius_min=1.2,
-        radius_max=2.4,
-        intensity_mean=210.0,
-        intensity_std=35.0,
-        diffusion_rate=0.55,
-    )
-    sim.current_objectiv = 20
-    sim.camera_offset = np.array([0.0, 0.0], dtype=np.float64)
-
-    n_frames = 96
-    frames: list[np.ndarray] = []
-
-    for i in range(n_frames):
-        if i == 40:
-            # Perfuse chloroquine to induce osmotic lysosome swelling/vacuolation
-            sim.state_devices["Perfusion"] = {"label": "Drug", "state": "4"}
-        if i > 0:
-            dt = 0.85 if i < 40 else 1.05
-            sim.step(dt=dt)
-
-        bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
-        dapi_raw = snap_mode(sim, mode=1, exposure=55.0)
-        lyso_raw = snap_mode(sim, mode=3, exposure=58.0)
-
-        dapi_rgb = _dapi_lyso_lut_fixed(dapi_raw)
-        lyso_rgb = _lysotracker_lut_fixed(lyso_raw)
-        fluo = screen_merge(lyso_rgb, dapi_rgb)
-
-        # Brief phase-contrast intro -> luminous LysoTracker + DAPI over faint phase-contrast
-        fluo_mix = smoothstep(0.0, 14.0, float(i))
-        bf_w = 1.0 - 0.82 * fluo_mix
-        fl_w = 1.02 * fluo_mix
-        frames.append(overlay_fluo_on_bf(bf, fluo, bf_weight=bf_w, fluo_weight=fl_w))
-
-    del sim
-    return frames
-
-
-# ── 5. malaria ───────────────────────────────────────────────────────────────
-
-
-def _movie_malaria(seed: int = 0) -> list[np.ndarray]:
-    """100x oil-immersion Giemsa thin smear XY scan -> chromatin-aid + RBC-overlay reveal."""
-    from virtual_microscope.backends.malaria.sim import MalariaSmearSim
-
-    stop_realtime_engine()
-    sim = MalariaSmearSim(
-        world_size=512,
-        n_rbc=5000,
-        n_wbc=14,
-        parasitemia=0.20,
-        stage_distribution={
-            "ring": 0.34,
-            "trophozoite": 0.26,
-            "schizont": 0.22,
-            "gametocyte": 0.18,
-        },
-        multi_infection_rate=0.18,
-        applique_rate=0.35,
-        seed=seed + 23,
-    )
-    sim.current_objectiv = 100
-
-    # Locate an interior segmented neutrophil to anchor the end of our diagnostic scan
-    end_off = np.array([15.0, -10.0], dtype=np.float64)
-    for i_w in range(sim.n_wbc):
-        if sim._wbc_types[i_w] == "neutrophil":
-            wx, wy = float(sim._wbc_x[i_w]), float(sim._wbc_y[i_w])
-            if 105.0 < wx < 405.0 and 105.0 < wy < 405.0:
-                end_off = np.array([wx - 256.0 - 8.0, wy - 256.0 + 4.0], dtype=np.float64)
-                break
-
-    # Start offset ~78 world px away (~1.5 FOV widths at 100x) staying safely inside smear
-    dx = -76.0 if end_off[0] > 0 else 76.0
-    dy = -26.0 if end_off[1] > 0 else 26.0
-    start_off = np.clip(end_off + np.array([dx, dy]), -165.0, 165.0)
-
-    n_frames = 96
-    frames: list[np.ndarray] = []
-
-    # Pre-compute aligned end-of-scan Giemsa & auxiliary channels
-    sim.camera_offset = end_off.copy()
-    giemsa_end = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
-    nuc_end = snap_mode(sim, mode=1, exposure=50.0)
-    rbc_end = snap_mode(sim, mode=2, exposure=50.0)
-    aid_end = _composite_max(
-        tint_linear(nuc_end, LUT_MAGENTA, gain=1.08),
-        tint_linear(rbc_end, LUT_CYAN, gain=0.95),
-    )
-
-    for i in range(n_frames):
-        if i < 68:
-            # Smooth S-curve XY diagnostic slide scan across 100x Giemsa thin smear
-            s = smoothstep(0.0, 67.0, float(i))
-            arc = np.sin(s * np.pi) * 14.0
-            off = start_off * (1.0 - s) + end_off * s + np.array([0.0, arc])
-            sim.camera_offset = off
-            frames.append(to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0)))
-        elif i < 80:
-            # Smooth cross-fade from Giemsa -> crisp pixel-aligned chromatin-aid (magenta) + RBC-overlay (cyan)
-            a = smoothstep(68.0, 79.0, float(i))
-            frames.append(crossfade(giemsa_end, aid_end, a))
-        else:
-            # Hold crisp 100% aligned magenta chromatin-aid + cyan RBC-overlay composite
-            frames.append(aid_end)
 
     del sim
     return frames
@@ -837,8 +715,6 @@ def _movie_plate_reader(seed: int = 0) -> list[np.ndarray]:
 RECIPES = {
     "histology": _movie_histology,
     "lipid_droplet": _movie_lipid_droplet,
-    "lysosome": _movie_lysosome,
-    "malaria": _movie_malaria,
     "microfluidics": _movie_microfluidics,
     "mito": _movie_mito,
     "neuron": _movie_neuron,

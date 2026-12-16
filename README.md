@@ -5,7 +5,7 @@
 A fully simulated microscope platform that generates realistic microscopy images — no hardware required. Each backend simulates a different biological specimen with brightfield, fluorescence, and specialty imaging modes, all compatible with the [pymmcore-plus](https://github.com/pymmcore-plus/pymmcore-plus) device interface. Samples can be perturbed via photo-activation (SLM), temperature shifts, and drug perfusion, making the platform suitable for testing and training closed-loop feedback workflows. See the minimal [feedback control notebook](examples/03_feedback_control.ipynb) for a quick example, or follow the full [NEUBIAS Smart Microscopy Feedback Photomanipulation](https://neubias.github.io/training-resources/smart_microscopy_photomanipulation/index.html) course (and [FARO](https://github.com/pertzlab/faro) for real hardware).
 
 ## Gallery
-**[See the full gallery and description of all 37 backends →](docs/gallery.md)**
+**[See the full gallery and description of all 34 backends →](docs/gallery.md)**
 
 <table>
   <tr>
@@ -125,7 +125,7 @@ core.setProperty("NewExperiment", "Action", "New")
 
 ## Backends
 
-Each of the 37 backends embeds rich documentation in its `BACKEND_INFO` dict (specimen, modality, experiment guide, device effects, key parameters). Access it programmatically:
+Each of the 34 backends embeds rich documentation in its `BACKEND_INFO` dict (specimen, modality, experiment guide, device effects, key parameters). Access it programmatically:
 
 ```python
 from virtual_microscope.backends import describe_backends
@@ -240,12 +240,12 @@ src/virtual_microscope/
 │   └── nuclear_texture.py       # Textured nuclear rendering
 ├── backends/
 │   ├── __init__.py              # load_backend(), list_backends(), describe_backends()
-│   ├── bacteria/                # one directory per backend (37 total)
+│   ├── bacteria/                # one directory per backend (34 total)
 │   │   ├── __init__.py          #   BACKEND_INFO + create_sim() + setup_bacteria()
 │   │   ├── sim.py               #   BacteriaSim(SimBase)
 │   │   ├── bacteria.cfg         #   device & channel config
 │   │   └── showcase.py          #   gallery image generator
-│   └── .../                     # 36 more backends
+│   └── .../                     # 33 more backends
 ├── devices/
 │   ├── sim_server.py            # SimServer: main pymmcore device adapter
 │   ├── new_experiment.py        # NewExperimentDevice: reset/recreate

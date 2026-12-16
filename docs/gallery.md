@@ -1,6 +1,6 @@
 # Virtual Microscope — Backend Gallery
 
-Showcase images and short descriptions for **37** backends. Run `python scripts/generate_movies.py` locally to render showcase MP4 movies.
+Showcase images and short descriptions for **34** backends. Run `python scripts/generate_movies.py` locally to render showcase MP4 movies.
 
 Dynamics: ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![static](https://img.shields.io/badge/static-CBCBCC)
 Available imaging channels: ![channel](https://img.shields.io/badge/channel-ADD3FF)
@@ -184,20 +184,6 @@ Simulates fluorescence in situ hybridisation (FISH) with punctate probe signals 
 
 **Parameters:** `n_cells` (Number of cells in the tissue section (default 40)) · `locus_copies` (Normal gene copy number (default 2)) · `amplified_fraction` (Fraction of cells with gene amplification (default 0.15))
 
-## flow_cytometry
-
-*Suspended blood leukocytes in microfluidic sheath flow (lymphocytes, monocytes, granulocytes, doublets, debris) — Imaging flow cytometry (brightfield + FITC/PE epifluorescence)*
-
-Simulates an imaging flow cytometer with hydrodynamically focused human blood leukocytes flowing through a microfluidic sheath-flow channel in brightfield and FITC/PE epifluorescence, while collecting FSC/SSC/FL1/FL2 event data.
-
-<p style="display:flex;gap:4px"><img src="gallery/frames/flow_cytometry_01.png" width="24%"> <img src="gallery/frames/flow_cytometry_02.png" width="24%"> <img src="gallery/frames/flow_cytometry_03.png" width="24%"> <img src="gallery/frames/flow_cytometry_04.png" width="24%"></p>
-
-![static](https://img.shields.io/badge/static-CBCBCC) ![scatter](https://img.shields.io/badge/scatter-ADD3FF) ![FITC](https://img.shields.io/badge/FITC-ADD3FF) ![PE](https://img.shields.io/badge/PE-ADD3FF)
-
-**Experiment guide:** Simulates an imaging flow cytometer acquiring multi-population blood leukocytes flowing through a glass/PDMS microfluidic channel. Each snap images a hydrodynamically focused batch of cells in brightfield (size=FSC, granularity=SSC, population-specific nuclear morphology) or epifluorescence (CD3-FITC surface staining on T lymphocytes, CD14-PE on monocytes) while accumulating FSC-A/FSC-H/SSC/FL1/FL2 event measurements with realistic spillover and doublets for gating and clustering.
-
-**Parameters:** `n_total` (Total events to acquire (default 10000)) · `events_per_snap` (Events added per snap (default 100))
-
 ## fucci
 
 *Epithelial cells with FUCCI cell-cycle reporter — Phase-contrast + epifluorescence*
@@ -257,36 +243,6 @@ Simulates intracellular lipid droplets stained with BODIPY for hepatic steatosis
 **Devices:** Temperature — Higher temperature increases lipid metabolism rate | Perfusion — Delivers oleic acid (lipogenic) or forskolin (lipolytic) to modulate steatosis
 
 **Parameters:** `n_cells` (Number of hepatocytes (default 25)) · `steatotic_fraction` (Fraction of steatotic cells (default 0.4))
-
-## lysosome
-
-*Epithelial cells with LysoTracker-stained lysosomes — Phase-contrast + epifluorescence*
-
-Simulates lysosomal trafficking with LysoTracker-stained puncta undergoing Brownian motion. Features configurable lysosome count and diffusion rate with temperature and perfusion.
-
-<p style="display:flex;gap:4px"><img src="gallery/frames/lysosome_01.png" width="24%"> <img src="gallery/frames/lysosome_02.png" width="24%"> <img src="gallery/frames/lysosome_03.png" width="24%"> <img src="gallery/frames/lysosome_04.png" width="24%"></p>
-
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![lysotracker-channel](https://img.shields.io/badge/lysotracker--channel-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF)
-
-**Experiment guide:** Watch LysoTracker-stained lysosomes undergoing Brownian diffusion inside epithelial cells. Track individual puncta over time for single-particle analysis. Temperature modulates diffusion rate; perfusion delivers agents that alter lysosomal trafficking (e.g. chloroquine, bafilomycin).
-
-**Devices:** Temperature — Higher temperature increases lysosomal diffusion rate | Perfusion — Delivers agents that alter lysosomal pH or trafficking (chloroquine, bafilomycin)
-
-**Parameters:** `n_cells` (Number of cells (default 20)) · `n_lyso_min` (Minimum lysosomes per cell (default 5)) · `n_lyso_max` (Maximum lysosomes per cell (default 20)) · `diffusion_rate` (Brownian diffusion coefficient (default 0.3))
-
-## malaria
-
-*Giemsa-stained thin blood smear with Plasmodium parasites — Brightfield histology (RGB output)*
-
-Simulates a Giemsa-stained malaria blood smear with intra-erythrocytic Plasmodium parasites. Features configurable parasitemia, stage progression, and appliqué forms.
-
-<p style="display:flex;gap:4px"><img src="gallery/frames/malaria_01.png" width="24%"> <img src="gallery/frames/malaria_02.png" width="24%"> <img src="gallery/frames/malaria_03.png" width="24%"> <img src="gallery/frames/malaria_04.png" width="24%"></p>
-
-![static](https://img.shields.io/badge/static-CBCBCC) ![giemsa](https://img.shields.io/badge/giemsa-ADD3FF) ![chromatin-aid](https://img.shields.io/badge/chromatin--aid-ADD3FF) ![RBC-overlay](https://img.shields.io/badge/RBC--overlay-ADD3FF)
-
-**Experiment guide:** A Giemsa-stained thin blood smear with intra-erythrocytic Plasmodium parasites at various developmental stages (ring, trophozoite, schizont). Navigate the smear to find infected RBCs and count parasitemia. Useful for training malaria diagnostic algorithms and studying parasite morphology including appliqué (accolé) forms.
-
-**Parameters:** `parasitemia` (Fraction of infected RBCs (default 0.05)) · `n_rbc` (Total red blood cell count (default 5000)) · `hours_per_step` (Hours of parasite development per step (default 2.0))
 
 ## microfluidics
 

@@ -1,9 +1,9 @@
-"""Showcase movie recipes (part 1 of 3): 14 backends.
+"""Showcase movie recipes (part 1 of 3): 13 backends.
 
 Backends:
     bacteria, blood_smear, calcium, cardio, celegans, cleavage_furrow,
     colony_counter, dictyostelium, erk_ktr, fibroblast, fish,
-    flow_cytometry, fucci, gel_doc.
+    fucci, gel_doc.
 
 Every recipe takes ``seed: int = 0`` and returns a list of 96 RGB uint8
 (512, 512, 3) frames (4.8 s @ 20 fps) containing pure microscopy imagery
@@ -741,138 +741,6 @@ def movie_fish(seed: int = 0) -> list[np.ndarray]:
     return frames
 
 
-# ── 11. flow_cytometry ───────────────────────────────────────────────────────
-
-def movie_flow_cytometry(seed: int = 0) -> list[np.ndarray]:
-    """10x imaging flow cytometry: smooth laminar hydrodynamic stream in BF + FITC + PE."""
-    from virtual_microscope.backends.flow_cytometry import create_sim
-    from virtual_microscope.backends.flow_cytometry.render import _hash_u01, fsc_to_radius_vec
-
-    stop_realtime_engine()
-    sim = create_sim(n_total=10000, events_per_snap=22, seed=seed)
-
-    # Construct a continuous stream of 90 real events laid out horizontally along [-760, 560]
-    batch_start = 44
-    n_stream = 90
-    ids = np.arange(batch_start, batch_start + n_stream, dtype=np.int64)
-    w, h = sim.viewport_width, sim.viewport_height
-    ch_y0, ch_y1 = h // 4, 3 * h // 4
-    y_center = 0.5 * (ch_y0 + ch_y1)
-    ch_h = ch_y1 - ch_y0
-
-    # Stratified horizontal positions + Box-Muller hydrodynamic sheath focusing in Y
-    u_x = (np.arange(n_stream, dtype=np.float64) + _hash_u01(ids, seed + 6001) * 0.72) / n_stream
-    x0 = -760.0 + u_x * 1300.0
-    u1 = np.clip(_hash_u01(ids, seed + 6113), 1e-6, 1.0 - 1e-6)
-    u2 = _hash_u01(ids, seed + 6227)
-    z_y = np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * np.pi * u2)
-    y0 = np.clip(y_center + z_y * (ch_h * 0.165), ch_y0 + 26.0, ch_y1 - 26.0)
-
-    # Relax any accidental initial overlaps so singlets stay crisp and separated
-    sl = slice(batch_start, batch_start + n_stream)
-    rad = fsc_to_radius_vec(sim._sample_fsc[sl], sim._sample_pop[sl] == 3)
-    rad = np.where(sim._sample_is_doublet[sl], rad * 1.48, rad)
-    min_sep = rad[:, None] + rad[None, :] + 7.0
-    for _ in range(6):
-        dx = x0[:, None] - x0[None, :]
-        dy = y0[:, None] - y0[None, :]
-        dist = np.hypot(dx, dy)
-        np.fill_diagonal(dist, 1e6)
-        overlap = min_sep - dist
-        mask = overlap > 0.0
-        if not np.any(mask):
-            break
-        inv_d = np.where(mask, 1.0 / np.maximum(dist, 0.5), 0.0)
-        push = np.where(mask, overlap * 0.52, 0.0)
-        x0 += np.sum(dx * inv_d * push, axis=1)
-        y0 = np.clip(y0 + np.sum(dy * inv_d * push, axis=1), ch_y0 + 26.0, ch_y1 - 26.0)
-
-    # Parabolic Poiseuille laminar velocity profile across the channel (faster on centerline)
-    y_norm = (y0 - y_center) / (0.5 * ch_h)
-    vx = 9.2 * (1.0 - 0.34 * (y_norm ** 2))
-
-    n_frames = 96
-    frames: list[np.ndarray] = []
-    for i in range(n_frames):
-        xs = x0 + vx * float(i)
-        # Keep only events near/inside the viewport for fast rendering while preserving indices
-        # (Use a mask to slice contiguous arrays cleanly into render_bf / render_fl)
-        vis = np.flatnonzero((xs >= -38.0) & (xs <= w + 38.0))
-        vis_pos = [(float(xs[k]), float(y0[k])) for k in vis]
-        ev_idx = batch_start + vis
-
-        # Build compact per-frame event views so FlowChannelRenderer draws only visible cells
-        pair_meta = None
-        if sim._pair_meta is not None:
-            pair_meta = {key: arr[ev_idx] for key, arr in sim._pair_meta.items()}
-
-        bf_raw = sim._renderer.render_bf(
-            positions=vis_pos,
-            batch_start=0,
-            event_ids=ev_idx,
-            sample_fsc=sim._sample_fsc[ev_idx],
-            sample_ssc=sim._sample_ssc[ev_idx],
-            sample_fl1=sim._sample_fl1[ev_idx],
-            sample_fl2=sim._sample_fl2[ev_idx],
-            sample_pop=sim._sample_pop[ev_idx],
-            sample_is_doublet=sim._sample_is_doublet[ev_idx],
-            sample_is_eos=sim._sample_is_eos[ev_idx],
-            pair_meta=pair_meta,
-            snap_count=i + 1,
-            exposure=50.0,
-            intensity=100.0,
-        )
-        bf_rgb = to_rgb_gray(bf_raw)
-
-        alpha = smoothstep(20, 36, i)
-        if alpha <= 0.0:
-            frames.append(bf_rgb)
-            continue
-
-        fl1_raw = sim._renderer.render_fl(
-            channel=1,
-            positions=vis_pos,
-            batch_start=0,
-            event_ids=ev_idx,
-            sample_fsc=sim._sample_fsc[ev_idx],
-            sample_ssc=sim._sample_ssc[ev_idx],
-            sample_fl1=sim._sample_fl1[ev_idx],
-            sample_fl2=sim._sample_fl2[ev_idx],
-            sample_pop=sim._sample_pop[ev_idx],
-            sample_is_doublet=sim._sample_is_doublet[ev_idx],
-            sample_is_eos=sim._sample_is_eos[ev_idx],
-            pair_meta=pair_meta,
-            snap_count=i + 1,
-            exposure=78.0,
-            intensity=100.0,
-        )
-        fl2_raw = sim._renderer.render_fl(
-            channel=2,
-            positions=vis_pos,
-            batch_start=0,
-            event_ids=ev_idx,
-            sample_fsc=sim._sample_fsc[ev_idx],
-            sample_ssc=sim._sample_ssc[ev_idx],
-            sample_fl1=sim._sample_fl1[ev_idx],
-            sample_fl2=sim._sample_fl2[ev_idx],
-            sample_pop=sim._sample_pop[ev_idx],
-            sample_is_doublet=sim._sample_is_doublet[ev_idx],
-            sample_is_eos=sim._sample_is_eos[ev_idx],
-            pair_meta=pair_meta,
-            snap_count=i + 1,
-            exposure=78.0,
-            intensity=100.0,
-        )
-
-        fitc_rgb = _linear_lut(fl1_raw, (35.0, 255.0, 65.0), lo=1.0, hi=246.0)
-        pe_rgb = _linear_lut(fl2_raw, (255.0, 60.0, 22.0), lo=1.0, hi=246.0)
-        fluo = screen_merge(fitc_rgb, pe_rgb)
-        comp = overlay_fluo_on_bf(bf_rgb, fluo, bf_weight=0.40, fluo_weight=1.0)
-        frames.append(crossfade(bf_rgb, comp, alpha))
-
-    return frames
-
-
 # ── 12. fucci ────────────────────────────────────────────────────────────────
 
 def movie_fucci(seed: int = 0) -> list[np.ndarray]:
@@ -1060,7 +928,6 @@ RECIPES = {
     "erk_ktr": movie_erk_ktr,
     "fibroblast": movie_fibroblast,
     "fish": movie_fish,
-    "flow_cytometry": movie_flow_cytometry,
     "fucci": movie_fucci,
     "gel_doc": movie_gel_doc,
 }
