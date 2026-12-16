@@ -1,6 +1,6 @@
 # Virtual Microscope — Backend Gallery
 
-Showcase images and short descriptions for **36** backends. Run `python scripts/generate_movies.py` locally to render showcase MP4 movies.
+Showcase images and short descriptions for **37** backends. Run `python scripts/generate_movies.py` locally to render showcase MP4 movies.
 
 Dynamics: ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![static](https://img.shields.io/badge/static-CBCBCC)
 Available imaging channels: ![channel](https://img.shields.io/badge/channel-ADD3FF)
@@ -135,6 +135,22 @@ Simulates Dictyostelium discoideum chemotaxis with cAMP wave relay. Features pac
 **Devices:** SLM — Creates artificial cAMP point sources in illuminated regions | Temperature — Modulates cAMP relay kinetics and cell motility speed
 
 **Parameters:** `n_cells` (Number of amoebae (default 100)) · `n_pacemakers` (Number of pacemaker cells (default 3)) · `relay_radius` (cAMP relay radius in pixels (default 40))
+
+## erk_ktr
+
+*Multi-well adherent cells with optoFGFR + ERK-KTR translocation reporter — Phase-contrast + 3-channel epifluorescence + SLM projection*
+
+Simulates a multi-well culture of crawling cells expressing the optoFGFR optogenetic actuator (mVenus), an ERK-KTR nuclear-to-cytosolic translocation biosensor (mScarlet3), and an H2B nuclear marker (miRFP670), with a projected CyanStim SLM light path for closed-loop feedback control.
+
+<p style="display:flex;gap:4px"><img src="gallery/frames/erk_ktr_01.png" width="24%"> <img src="gallery/frames/erk_ktr_02.png" width="24%"> <img src="gallery/frames/erk_ktr_03.png" width="24%"> <img src="gallery/frames/erk_ktr_04.png" width="24%"></p>
+
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![miRFP](https://img.shields.io/badge/miRFP-ADD3FF) ![mVenus](https://img.shields.io/badge/mVenus-ADD3FF) ![mScarlet](https://img.shields.io/badge/mScarlet-ADD3FF) ![CyanStim](https://img.shields.io/badge/CyanStim-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![NewExperiment](https://img.shields.io/badge/NewExperiment-DBC8FF)
+
+**Experiment guide:** Cells crawl inside rounded-square wells with contact inhibition and retraction fibres. Segment nuclei in miRFP (H2B-miRFP670), read out pathway activity via the cytoplasm-to-nucleus (C/N) ratio of ERK-KTR in mScarlet (bright nuclei when resting, exporting to the cytoplasm after stimulation), inspect optoFGFR expression in mVenus, and deliver spatially patterned blue light pulses through the SLM in the CyanStim channel. Use sim.well_positions to visit multiple wells and sim.slm_affine for DMD calibration exercises.
+
+**Devices:** SLM — Delivers patterned blue stimulation light in the CyanStim channel, activating optoFGFR to trigger ERK-KTR nuclear export and directed protrusion/migration | NewExperiment — Resets or recreates the cell population with a fresh deterministic seed
+
+**Parameters:** `n_cells` (Cell density per 10x field of view (default 20)) · `n_wells` (Number of wells or (nx, ny) grid (default 2)) · `well_size` (Side length of each rounded-square well in um (default 2048)) · `base_radius` (Mean cell radius in um (default 20))
 
 ## fibroblast
 

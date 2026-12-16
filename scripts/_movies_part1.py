@@ -1,9 +1,9 @@
-"""Showcase movie recipes (part 1 of 3): 13 backends.
+"""Showcase movie recipes (part 1 of 3): 14 backends.
 
 Backends:
     bacteria, blood_smear, calcium, cardio, celegans, cleavage_furrow,
-    colony_counter, dictyostelium, fibroblast, fish, flow_cytometry,
-    fucci, gel_doc.
+    colony_counter, dictyostelium, erk_ktr, fibroblast, fish,
+    flow_cytometry, fucci, gel_doc.
 
 Every recipe takes ``seed: int = 0`` and returns a list of 96 RGB uint8
 (512, 512, 3) frames (4.8 s @ 20 fps) containing pure microscopy imagery
@@ -971,6 +971,81 @@ def movie_gel_doc(seed: int = 0) -> list[np.ndarray]:
     return frames
 
 
+# ── 8b. erk_ktr ──────────────────────────────────────────────────────────────
+
+def _erk_ktr_lut(ktr: np.ndarray) -> np.ndarray:
+    """Warm amber-vermilion ERK-KTR-mScarlet3 LUT preserving nuclear & cytosolic texture."""
+    k = np.clip((ktr.astype(np.float32) - 4.0) / 215.0, 0.0, 1.0) ** 0.90
+    rgb = np.zeros((*k.shape, 3), dtype=np.float32)
+    rgb[..., 0] = 248.0 * k
+    rgb[..., 1] = 104.0 * (k ** 1.15)
+    rgb[..., 2] = 24.0 * (k ** 1.45)
+    hi = np.clip((k - 0.70) / 0.30, 0.0, 1.0) ** 1.4
+    rgb[..., 0] += 10.0 * hi
+    rgb[..., 1] += 40.0 * hi
+    rgb[..., 2] += 14.0 * hi
+    return np.clip(rgb, 0.0, 255.0).astype(np.uint8)
+
+
+def movie_erk_ktr(seed: int = 0) -> list[np.ndarray]:
+    """OptoFGFR + ERK-KTR reversible translocation under targeted CyanStim SLM pulses."""
+    from virtual_microscope.backends.erk_ktr import create_sim
+
+    stop_realtime_engine()
+    sim = create_sim(n_cells=32, well_size=1024.0, n_wells=1, base_radius=23.0, seed=seed + 7)
+    for _ in range(40):
+        sim.step(0.05)
+
+    stim_mask = np.zeros((512, 512), dtype=np.uint8)
+    stim_mask[32:480, 264:488] = 255
+    soft_stim = cv2.GaussianBlur(stim_mask.astype(np.float32) / 255.0, (0, 0), 2.5)
+    cyan_col = np.array([42.0, 192.0, 255.0], dtype=np.float32)[None, None, :]
+
+    n_frames = 96
+    frames: list[np.ndarray] = []
+    for i in range(n_frames):
+        # Advance dynamics (~0.35 s per video frame -> ~33 s total biology)
+        if i > 0:
+            stim_on = 20 <= i <= 54
+            for sub in range(7):
+                if stim_on and sub == 0:
+                    sim.stimulate(stim_mask)
+                elif not stim_on and sub == 0:
+                    sim.stimulate(None)
+                sim.step(0.05)
+
+        alpha_fluo = smoothstep(8, 18, i)
+        if alpha_fluo <= 0.0:
+            sim.mode = 0
+            bf = sim.snap_frame(exposure=52.0)
+            frames.append(to_rgb_gray(bf))
+            continue
+
+        sim.mode = 4
+        ktr = sim.snap_frame(exposure=62.0)
+        comp = _erk_ktr_lut(ktr)
+
+        # Subtle pulsing cyan beam overlay while SLM is illuminating the right ROI
+        if 20 <= i <= 56:
+            env = smoothstep(19, 23, i) * (1.0 - smoothstep(52, 57, i))
+            pulse = 0.72 + 0.28 * np.sin(2.0 * np.pi * (i - 20) / 8.0)
+            wash = (soft_stim * (0.26 * env * pulse))[..., None]
+            comp = np.clip(
+                comp.astype(np.float32) * (1.0 - 0.28 * wash) + cyan_col * wash,
+                0.0,
+                255.0,
+            ).astype(np.uint8)
+
+        if alpha_fluo < 1.0:
+            sim.mode = 0
+            bf = to_rgb_gray(sim.snap_frame(exposure=52.0))
+            comp = crossfade(bf, comp, alpha_fluo)
+
+        frames.append(comp)
+
+    return frames
+
+
 # ── Recipe registry ──────────────────────────────────────────────────────────
 
 RECIPES = {
@@ -982,6 +1057,7 @@ RECIPES = {
     "cleavage_furrow": movie_cleavage_furrow,
     "colony_counter": movie_colony_counter,
     "dictyostelium": movie_dictyostelium,
+    "erk_ktr": movie_erk_ktr,
     "fibroblast": movie_fibroblast,
     "fish": movie_fish,
     "flow_cytometry": movie_flow_cytometry,
