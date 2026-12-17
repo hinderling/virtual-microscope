@@ -192,9 +192,9 @@ Simulates FUCCI cell-cycle reporter with mCherry-Cdt1 (G1) and mVenus-Geminin (S
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/fucci_01.png" width="24%"> <img src="gallery/frames/fucci_02.png" width="24%"> <img src="gallery/frames/fucci_03.png" width="24%"> <img src="gallery/frames/fucci_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![mCherry-Cdt1](https://img.shields.io/badge/mCherry--Cdt1-ADD3FF) ![mVenus-Geminin](https://img.shields.io/badge/mVenus--Geminin-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![mCherry-Cdt1](https://img.shields.io/badge/mCherry--Cdt1-ADD3FF) ![mVenus-Geminin](https://img.shields.io/badge/mVenus--Geminin-ADD3FF) ![H2B-miRFP670](https://img.shields.io/badge/H2B--miRFP670-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF)
 
-**Experiment guide:** Track cell-cycle progression using the FUCCI dual-colour reporter. G1-phase cells express mCherry-Cdt1 (red) while S/G2/M cells express mVenus-Geminin (green). Watch the monolayer as cells cycle and divide. Temperature accelerates or slows cell-cycle progression; perfusion can deliver cell-cycle inhibitors.
+**Experiment guide:** Track cell-cycle progression and continuous mitotic chromatin dynamics using the FUCCI2 dual-colour reporter plus far-red H2B-miRFP670 histone chromatin. G1-phase cells express mCherry-Cdt1 (red) while S/G2/M cells express mVenus-Geminin (green), and H2B-miRFP670 reveals interphase chromatin, prophase condensation, metaphase plate alignment, anaphase sister-chromatid separation, and telophase nuclear reformation. Temperature accelerates or slows cell-cycle progression; perfusion can deliver cell-cycle inhibitors (e.g. thymidine block, nocodazole).
 
 **Devices:** Temperature — Higher temperature accelerates cell-cycle progression | Perfusion — Delivers cell-cycle inhibitors (e.g. thymidine block, nocodazole)
 

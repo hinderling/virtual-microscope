@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 from generate_movies import (
+    add_scmos_floor,
     crossfade,
     overlay_fluo_on_bf,
     screen_merge,
@@ -35,10 +36,16 @@ def _linear_lut(
     hi: float = 255.0,
     gamma: float = 1.0,
 ) -> np.ndarray:
-    """Fixed-calibration linear/gamma LUT (no per-frame auto-stretch flicker)."""
+    """Fixed-calibration linear/gamma LUT preserving subtle sub-floor camera noise."""
     g = gray[:, :, 0] if gray.ndim == 3 else gray
+    gf = g.astype(np.float32)
     denom = max(hi - lo, 1.0)
-    t = np.clip((g.astype(np.float32) - lo) / denom, 0.0, 1.0)
+    if lo > 0.0:
+        above = np.maximum(gf - lo, 0.0)
+        sub = np.clip(gf / max(lo, 1.0), 0.0, 1.0) * min(lo * 0.25, 2.5)
+        t = np.clip((above + sub) / denom, 0.0, 1.0)
+    else:
+        t = np.clip(gf / denom, 0.0, 1.0)
     if gamma != 1.0:
         t = np.power(t, gamma)
     out = np.empty((*t.shape, 3), dtype=np.uint8)
@@ -377,18 +384,24 @@ def movie_celegans(seed: int = 0) -> list[np.ndarray]:
         _center_camera(sim, cam_x, cam_y)
 
         dic = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0))
-        alpha = smoothstep(28, 48, i)
-        if alpha <= 0.0:
+        alpha_gfp = smoothstep(26, 42, i)
+        alpha_mch = smoothstep(56, 70, i)
+        if alpha_gfp <= 0.0:
             frames.append(dic)
             continue
 
-        gfp = snap_mode(sim, mode=1, exposure=55.0, intensity=1.0)
-        mch = snap_mode(sim, mode=2, exposure=55.0, intensity=1.0)
-        gfp_rgb = _linear_lut(gfp, (30.0, 255.0, 50.0))
-        mch_rgb = _linear_lut(mch, (255.0, 35.0, 95.0))
-        fluo = screen_merge(gfp_rgb, mch_rgb)
-        comp = overlay_fluo_on_bf(dic, fluo, bf_weight=0.38, fluo_weight=1.0)
-        frames.append(crossfade(dic, comp, alpha))
+        gfp = snap_mode(sim, mode=1, exposure=58.0, intensity=1.0)
+        gfp_rgb = _linear_lut(gfp, (42.0, 248.0, 56.0))
+        if alpha_mch > 0.0:
+            mch = snap_mode(sim, mode=2, exposure=55.0, intensity=1.0)
+            mch_rgb = _linear_lut(mch, (235.0, 58.0, 92.0))
+            mch_scaled = (mch_rgb.astype(np.float32) * alpha_mch).astype(np.uint8)
+            fluo = screen_merge(gfp_rgb, mch_scaled)
+        else:
+            fluo = add_scmos_floor(gfp_rgb, pedestal=2.2, read_sigma=1.2)
+        bf_w = 0.28 * alpha_mch
+        comp = overlay_fluo_on_bf(dic, fluo, bf_weight=bf_w, fluo_weight=1.0)
+        frames.append(crossfade(dic, comp, alpha_gfp))
 
     return frames
 
@@ -439,9 +452,15 @@ def movie_cleavage_furrow(seed: int = 0) -> list[np.ndarray]:
             sim.step(dt=0.90)
 
         bf_raw = snap_mode(sim, mode=0, exposure=50.0, intensity=1.0).astype(np.float32)
-        # Gentle calibrated tone mapping preserves crisp halos without amplifying sensor grain
-        bf_norm = np.clip((bf_raw - 32.0) / 196.0, 0.0, 1.0) * 255.0
-        base = np.stack([bf_norm, bf_norm, bf_norm], axis=-1) * 0.88
+        # Gentle calibrated tone mapping preserves crisp DIC halos & spread interphase monolayer
+        bf_norm = np.clip((bf_raw - 16.0) / 228.0, 0.0, 1.0) * 255.0
+        base = np.stack([bf_norm, bf_norm, bf_norm], axis=-1)
+
+        # Pure DIC/BF live cytokinesis intro (f=0..24), then smoothly fade in Myosin-II-mRFP ring
+        fl_alpha = smoothstep(22.0, 42.0, float(i))
+        if fl_alpha <= 0.0:
+            frames.append(np.clip(base, 0.0, 255.0).astype(np.uint8))
+            continue
 
         myo_raw = snap_mode(sim, mode=1, exposure=100.0, intensity=1.0).astype(np.float32)
         norm = np.clip((myo_raw - myo_lo) / (myo_hi - myo_lo), 0.0, 1.0)
@@ -453,7 +472,7 @@ def movie_cleavage_furrow(seed: int = 0) -> list[np.ndarray]:
         glow[..., 1] = vis * 52.0 + core * 165.0
         glow[..., 2] = vis * 22.0 + core * 55.0
 
-        comp = np.clip(base + glow, 0.0, 255.0).astype(np.uint8)
+        comp = np.clip(base * (1.0 - 0.14 * fl_alpha) + glow * fl_alpha, 0.0, 255.0).astype(np.uint8)
         frames.append(comp)
 
     return frames
@@ -504,22 +523,21 @@ def movie_colony_counter(seed: int = 0) -> list[np.ndarray]:
         if i < 18:
             # LB agar whole-plate gentle push-in
             t = smoothstep(0, 18, i)
-            fr = _zoom_pan(img_lb, zoom=1.0 + 0.07 * t, cx=256.0, cy=256.0)
-        elif i < 27:
-            # Seamless cross-fade LB -> whole-plate blue-white X-gal plate
-            a = smoothstep(18, 27, i)
-            lb_f = _zoom_pan(img_lb, zoom=1.07, cx=256.0, cy=256.0)
-            fr = crossfade(lb_f, img_bw, a)
-        elif i < 33:
-            # Brief hold on whole-plate blue-white X-gal before zooming in
-            fr = img_bw
+            fr = _zoom_pan(img_lb, zoom=1.0 + 0.08 * t, cx=256.0, cy=256.0)
+        elif i < 28:
+            # Seamless cross-fade LB -> whole-plate blue-white X-gal plate (continuous zoom)
+            a = smoothstep(18, 28, i)
+            t_lb = 0.08 + 0.02 * a
+            lb_f = _zoom_pan(img_lb, zoom=1.0 + t_lb, cx=256.0, cy=256.0)
+            bw_f = _zoom_pan(img_bw, zoom=1.0 + 0.04 * a, cx=256.0 - 2.0 * a, cy=256.0 + 1.5 * a)
+            fr = crossfade(lb_f, bw_f, a)
         elif i < 68:
-            # Smooth 2.15x zoom-in onto glossy turquoise & cream colonies, glide, ease back out
+            # Smooth continuous 2.15x zoom-in onto glossy turquoise & cream colonies, glide, ease out
             if i < 47:
-                t = smoothstep(33, 47, i)
-                z = 1.0 + 1.15 * t
-                cx = 256.0 - 18.0 * t
-                cy = 256.0 + 14.0 * t
+                t = smoothstep(28, 47, i)
+                z = 1.04 + 1.11 * t
+                cx = 254.0 - 16.0 * t
+                cy = 257.5 + 12.5 * t
             elif i < 57:
                 t = smoothstep(47, 57, i)
                 z = 2.15
@@ -534,11 +552,12 @@ def movie_colony_counter(seed: int = 0) -> list[np.ndarray]:
         elif i < 77:
             # Cross-fade blue-white plate -> glowing emerald GelDoc GFP plate
             a = smoothstep(68, 77, i)
-            fr = crossfade(img_bw, img_gfp, a)
+            gfp_f = _zoom_pan(img_gfp, zoom=1.0 + 0.03 * a, cx=256.0 + 2.0 * a, cy=256.0 - 1.5 * a)
+            fr = crossfade(img_bw, gfp_f, a)
         else:
             # Glowing GFP plate gentle push-in
             t = smoothstep(77, n_frames - 1, i)
-            fr = _zoom_pan(img_gfp, zoom=1.0 + 0.14 * t, cx=256.0 + 12.0 * t, cy=256.0 - 8.0 * t)
+            fr = _zoom_pan(img_gfp, zoom=1.03 + 0.12 * t, cx=258.0 + 10.0 * t, cy=254.5 - 6.5 * t)
 
         frames.append(fr)
 
@@ -557,13 +576,13 @@ def _dicty_composite(gfp_gray: np.ndarray, camp_gray: np.ndarray) -> np.ndarray:
     peak = np.clip((c - 0.55) / 0.45, 0.0, 1.0) ** 1.3
 
     rgb = (
-        g[..., None] * (gfp_mid * 0.72)[None, None, :]
-        + c[..., None] * (camp_gold * 0.95)[None, None, :]
-        + peak[..., None] * (camp_core * 0.40)[None, None, :]
+        g[..., None] * (gfp_mid * 0.82)[None, None, :]
+        + c[..., None] * (camp_gold * 0.78)[None, None, :]
+        + peak[..., None] * (camp_core * 0.34)[None, None, :]
     )
     over = np.maximum(rgb - 220.0, 0.0)
     rgb = np.where(rgb > 220.0, 220.0 + 35.0 * np.tanh(over / 35.0), rgb)
-    return np.clip(rgb, 0.0, 255.0).astype(np.uint8)
+    return add_scmos_floor(np.clip(rgb, 0.0, 255.0).astype(np.uint8), pedestal=2.2, read_sigma=1.2)
 
 
 def movie_dictyostelium(seed: int = 0) -> list[np.ndarray]:
@@ -587,7 +606,7 @@ def movie_dictyostelium(seed: int = 0) -> list[np.ndarray]:
         if i > 0:
             sim.step(dt=0.35)
 
-        alpha = smoothstep(22, 40, i)
+        alpha = smoothstep(42, 60, i)
         if alpha <= 0.0:
             df = snap_mode(sim, mode=0, exposure=56.0, intensity=1.0)
             frames.append(to_rgb_gray(df))
@@ -626,14 +645,14 @@ def movie_fibroblast(seed: int = 0) -> list[np.ndarray]:
     n_frames = 96
     frames: list[np.ndarray] = []
     for i in range(n_frames):
-        # Hold intact randomly oriented stress fibers through f=24, then apply 15% uniaxial
-        # stretch so old substrate-anchored fibers disassemble in place while new perpendicular
-        # stress fibers & focal adhesions assemble along the strain-avoidance axis (f=24..95).
+        # Subtle baseline lamellipodial ruffling & stress-fiber micro-remodeling (f=0..23),
+        # then apply 15% uniaxial stretch so old substrate-anchored fibers disassemble in place
+        # while new perpendicular stress fibers & focal adhesions assemble along strain axis.
         if i == 24:
             sim.state_devices["Stretch"] = {"label": "15%"}
 
-        if i >= 24:
-            sim.step(dt=1.0)
+        if i > 0:
+            sim.step(dt=0.6 if i < 24 else 1.0)
 
         bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0))
         alpha = smoothstep(10, 20, i)
@@ -660,6 +679,7 @@ def movie_fish(seed: int = 0) -> list[np.ndarray]:
     from virtual_microscope.backends.fish.showcase import (
         _merge_dapi_fish,
         _tint_dapi,
+        _tint_spectrum_green,
         _tint_spectrum_orange,
     )
 
@@ -715,27 +735,30 @@ def movie_fish(seed: int = 0) -> list[np.ndarray]:
     n_frames = 96
     frames: list[np.ndarray] = []
     for i in range(n_frames):
-        if i < 48:
-            # Smooth 3D Z-focus rack: -4.2 -> +1.3 (through intranuclear depth) -> settle cleanly at 0.0
-            if i < 34:
-                t = smoothstep(0.0, 34.0, float(i))
-                z = -4.2 + 5.5 * t
-            else:
-                t = smoothstep(34.0, 48.0, float(i))
-                z = 1.3 - 1.3 * t
-            sim.focal_plane = float(sim.tissue_z + z)
-            wx, wy = x0, y0
+        # Smooth overlapping 3D Z-focus rack (-4.2 -> +1.3 -> 0.0) & continuous XY glide (zero pivot pause)
+        if i < 34:
+            tz = smoothstep(0.0, 34.0, float(i))
+            z = -4.2 + 5.5 * tz
+        elif i < 52:
+            tz = smoothstep(34.0, 52.0, float(i))
+            z = 1.3 - 1.3 * tz
         else:
-            # Smooth gentle XY slide glide at crisp focus z = 0.0
-            sim.focal_plane = float(sim.tissue_z)
-            t = smoothstep(48.0, float(n_frames - 1), float(i))
-            wx = x0 + (x1 - x0) * t
-            wy = y0 + (y1 - y0) * t
+            z = 0.0
+        sim.focal_plane = float(sim.tissue_z + z)
+
+        txy = smoothstep(26.0, float(n_frames - 1), float(i))
+        wx = x0 + (x1 - x0) * txy
+        wy = y0 + (y1 - y0) * txy
 
         _center_camera(sim, wx, wy)
         dapi = snap_mode(sim, mode=1, exposure=55.0, intensity=1.0)
         fish = snap_mode(sim, mode=sim._fish_mode_id, exposure=55.0, intensity=1.0)
-        comp = _merge_dapi_fish(_tint_dapi(dapi), _tint_spectrum_orange(fish))
+        fish_g = snap_mode(sim, mode=sim._fish_green_mode_id, exposure=55.0, intensity=1.0)
+        comp = _merge_dapi_fish(
+            _tint_dapi(dapi),
+            _tint_spectrum_orange(fish),
+            _tint_spectrum_green(fish_g),
+        )
         frames.append(comp)
 
     return frames
@@ -744,8 +767,9 @@ def movie_fish(seed: int = 0) -> list[np.ndarray]:
 # ── 12. fucci ────────────────────────────────────────────────────────────────
 
 def movie_fucci(seed: int = 0) -> list[np.ndarray]:
-    """20x live FUCCI2 monolayer: mCherry-Cdt1 (red G1) + mVenus-Geminin (green S/G2/M)."""
+    """20x live 3-color FUCCI2 + Far-Red H2B-miRFP670 monolayer with continuous mitosis."""
     from virtual_microscope.backends.fucci import create_sim
+    from virtual_microscope.backends.fucci.showcase import compose_fucci_h2b_rgb
 
     stop_realtime_engine()
     sim = create_sim(n_cells=60, seed=seed)
@@ -768,7 +792,7 @@ def movie_fucci(seed: int = 0) -> list[np.ndarray]:
     frames: list[np.ndarray] = []
     for i in range(n_frames):
         if i > 0:
-            sim.step(dt=0.72)
+            sim.step(dt=0.60)
 
         bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0))
         alpha = smoothstep(10, 22, i)
@@ -778,12 +802,10 @@ def movie_fucci(seed: int = 0) -> list[np.ndarray]:
 
         rfp = snap_mode(sim, mode=sim._cdt1_mode_id, exposure=50.0, intensity=1.0)
         gfp = snap_mode(sim, mode=sim._geminin_mode_id, exposure=50.0, intensity=1.0)
+        h2b = snap_mode(sim, mode=sim._h2b_mode_id, exposure=50.0, intensity=1.0)
 
-        # Photorealistic FUCCI2 emission LUTs from fucci/showcase.py
-        rfp_rgb = _linear_lut(rfp, (250.0, 52.0, 18.0), lo=0.0, hi=236.0)
-        gfp_rgb = _linear_lut(gfp, (122.0, 238.0, 34.0), lo=0.0, hi=236.0)
-        fluo = screen_merge(rfp_rgb, gfp_rgb)
-        comp = overlay_fluo_on_bf(bf, fluo, bf_weight=0.26, fluo_weight=1.0)
+        fluo = compose_fucci_h2b_rgb(rfp, gfp, h2b)
+        comp = overlay_fluo_on_bf(bf, fluo, bf_weight=0.22, fluo_weight=1.0)
         frames.append(crossfade(bf, comp, alpha))
 
     return frames
@@ -792,47 +814,62 @@ def movie_fucci(seed: int = 0) -> list[np.ndarray]:
 # ── 13. gel_doc ──────────────────────────────────────────────────────────────
 
 def movie_gel_doc(seed: int = 0) -> list[np.ndarray]:
-    """Stationary GelDoc showcase: Western exposure ramp -> DNA digest -> PCR 10-lane -> Coomassie -> Western signaling."""
+    """Stationary GelDoc showcase: live Western exposure ramp -> DNA electrophoresis -> PCR -> Coomassie."""
     from virtual_microscope.backends.gel_doc import create_sim
 
     stop_realtime_engine()
     sim_w1 = create_sim(n_lanes=8, gel_type="western", experiment="apoptosis", seed=seed)
-    sim_d1 = create_sim(n_lanes=8, gel_type="dna", experiment="dna_default", seed=seed + 1)
+    sim_d1 = create_sim(
+        n_lanes=8, gel_type="dna", experiment="dna_default",
+        migration_progress=0.42, migration_speed=0.036, seed=seed + 1,
+    )
     sim_d2 = create_sim(n_lanes=7, gel_type="dna", experiment="pcr", seed=seed + 3)
     sim_c1 = create_sim(n_lanes=8, gel_type="coomassie", experiment="expression", seed=seed + 2)
     sim_c2 = create_sim(n_lanes=8, gel_type="coomassie", experiment="dose_response", seed=seed + 4)
-
-    # Pre-snap stationary full-gel frames for crisp cross-fades (zero zoom/pan)
-    w1_hi = to_rgb_gray(snap_mode(sim_w1, mode=0, exposure=80.0, intensity=1.0))
-    d1_fr = to_rgb_gray(snap_mode(sim_d1, mode=0, exposure=52.0, intensity=1.0))
-    d2_fr = to_rgb_gray(snap_mode(sim_d2, mode=0, exposure=54.0, intensity=1.0))
-    c1_fr = to_rgb_gray(snap_mode(sim_c1, mode=0, exposure=50.0, intensity=1.0))
-    c2_fr = to_rgb_gray(snap_mode(sim_c2, mode=0, exposure=50.0, intensity=1.0))
 
     n_frames = 96
     frames: list[np.ndarray] = []
     for i in range(n_frames):
         if i < 24:
             # Smooth chemiluminescent Western blot exposure ramp (dim -> crisp isoforms)
-            t = smoothstep(0.0, 22.0, float(i))
+            t = smoothstep(0.0, 23.0, float(i))
             exp_ms = 6.0 + 74.0 * (t ** 1.15)
             fr = to_rgb_gray(snap_mode(sim_w1, mode=0, exposure=exp_ms, intensity=1.0))
         elif i < 31:
-            fr = crossfade(w1_hi, d1_fr, smoothstep(24.0, 30.0, float(i)))
-        elif i < 42:
-            fr = d1_fr
-        elif i < 49:
-            fr = crossfade(d1_fr, d2_fr, smoothstep(42.0, 48.0, float(i)))
-        elif i < 60:
-            fr = d2_fr
-        elif i < 67:
-            fr = crossfade(d2_fr, c1_fr, smoothstep(60.0, 66.0, float(i)))
-        elif i < 78:
-            fr = c1_fr
-        elif i < 85:
-            fr = crossfade(c1_fr, c2_fr, smoothstep(78.0, 84.0, float(i)))
+            a = smoothstep(24.0, 30.0, float(i))
+            w1_cur = to_rgb_gray(snap_mode(sim_w1, mode=0, exposure=80.0, intensity=1.0))
+            sim_d1.step(1.0)
+            d1_cur = to_rgb_gray(snap_mode(sim_d1, mode=0, exposure=52.0, intensity=1.0))
+            fr = crossfade(w1_cur, d1_cur, a)
+        elif i < 44:
+            # Live agarose electrophoresis migration with genuine per-frame sCMOS noise
+            sim_d1.step(1.0)
+            fr = to_rgb_gray(snap_mode(sim_d1, mode=0, exposure=52.0, intensity=1.0))
+        elif i < 51:
+            a = smoothstep(44.0, 50.0, float(i))
+            d1_cur = to_rgb_gray(snap_mode(sim_d1, mode=0, exposure=52.0, intensity=1.0))
+            d2_cur = to_rgb_gray(snap_mode(sim_d2, mode=0, exposure=46.0 + 8.0 * a, intensity=1.0))
+            fr = crossfade(d1_cur, d2_cur, a)
+        elif i < 62:
+            # Live PCR EtBr gel with gentle exposure integration ramp + live camera noise
+            t = smoothstep(51.0, 61.0, float(i))
+            fr = to_rgb_gray(snap_mode(sim_d2, mode=0, exposure=48.0 + 10.0 * t, intensity=1.0))
+        elif i < 69:
+            a = smoothstep(62.0, 68.0, float(i))
+            d2_cur = to_rgb_gray(snap_mode(sim_d2, mode=0, exposure=58.0, intensity=1.0))
+            c1_cur = to_rgb_gray(snap_mode(sim_c1, mode=0, exposure=48.0 + 4.0 * a, intensity=1.0))
+            fr = crossfade(d2_cur, c1_cur, a)
+        elif i < 79:
+            t = smoothstep(69.0, 78.0, float(i))
+            fr = to_rgb_gray(snap_mode(sim_c1, mode=0, exposure=48.0 + 6.0 * t, intensity=1.0))
+        elif i < 86:
+            a = smoothstep(79.0, 85.0, float(i))
+            c1_cur = to_rgb_gray(snap_mode(sim_c1, mode=0, exposure=54.0, intensity=1.0))
+            c2_cur = to_rgb_gray(snap_mode(sim_c2, mode=0, exposure=48.0 + 4.0 * a, intensity=1.0))
+            fr = crossfade(c1_cur, c2_cur, a)
         else:
-            fr = c2_fr
+            t = smoothstep(86.0, 95.0, float(i))
+            fr = to_rgb_gray(snap_mode(sim_c2, mode=0, exposure=48.0 + 6.0 * t, intensity=1.0))
         frames.append(fr)
 
     del sim_w1, sim_d1, sim_d2, sim_c1, sim_c2
@@ -858,6 +895,7 @@ def _erk_ktr_lut(ktr: np.ndarray) -> np.ndarray:
 def movie_erk_ktr(seed: int = 0) -> list[np.ndarray]:
     """OptoFGFR + ERK-KTR reversible translocation under targeted CyanStim SLM pulses."""
     from virtual_microscope.backends.erk_ktr import create_sim
+    from virtual_microscope.backends.erk_ktr.showcase import _tint_ktr
 
     stop_realtime_engine()
     sim = create_sim(n_cells=32, well_size=1024.0, n_wells=1, base_radius=23.0, seed=seed + 7)
@@ -866,8 +904,8 @@ def movie_erk_ktr(seed: int = 0) -> list[np.ndarray]:
 
     stim_mask = np.zeros((512, 512), dtype=np.uint8)
     stim_mask[32:480, 264:488] = 255
-    soft_stim = cv2.GaussianBlur(stim_mask.astype(np.float32) / 255.0, (0, 0), 2.5)
-    cyan_col = np.array([42.0, 192.0, 255.0], dtype=np.float32)[None, None, :]
+    soft_stim = cv2.GaussianBlur(stim_mask.astype(np.float32) / 255.0, (0, 0), 10.0)
+    cyan_col = np.array([38.0, 186.0, 255.0], dtype=np.float32)[None, None, :]
 
     n_frames = 96
     frames: list[np.ndarray] = []
@@ -891,15 +929,15 @@ def movie_erk_ktr(seed: int = 0) -> list[np.ndarray]:
 
         sim.mode = 4
         ktr = sim.snap_frame(exposure=62.0)
-        comp = _erk_ktr_lut(ktr)
+        comp = _tint_ktr(ktr)
 
-        # Subtle pulsing cyan beam overlay while SLM is illuminating the right ROI
+        # Delicate optical 470 nm DMD beam halo while SLM illuminates the right ROI
         if 20 <= i <= 56:
             env = smoothstep(19, 23, i) * (1.0 - smoothstep(52, 57, i))
-            pulse = 0.72 + 0.28 * np.sin(2.0 * np.pi * (i - 20) / 8.0)
-            wash = (soft_stim * (0.26 * env * pulse))[..., None]
+            pulse = 0.74 + 0.26 * np.sin(2.0 * np.pi * (i - 20) / 8.0)
+            wash = (soft_stim * (0.12 * env * pulse))[..., None]
             comp = np.clip(
-                comp.astype(np.float32) * (1.0 - 0.28 * wash) + cyan_col * wash,
+                comp.astype(np.float32) + cyan_col * wash,
                 0.0,
                 255.0,
             ).astype(np.uint8)

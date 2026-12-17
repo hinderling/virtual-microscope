@@ -64,7 +64,10 @@ def _subpixel_zoom_crop(
 def _bodipy_lut_fixed(img: np.ndarray, lo: float = 2.0, hi: float = 220.0) -> np.ndarray:
     """Calibrated BODIPY 493/503 emerald-to-chartreuse-gold LUT with fixed gain."""
     g = img[:, :, 0] if img.ndim == 3 else img
-    t = np.clip((g.astype(np.float32) - lo) / max(hi - lo, 1.0), 0.0, 1.0)
+    gf = g.astype(np.float32)
+    above = np.maximum(gf - lo, 0.0)
+    sub = np.clip(gf / max(lo, 1.0), 0.0, 1.0) * min(lo * 0.35, 2.0)
+    t = np.clip((above + sub) / max(hi - lo, 1.0), 0.0, 1.0)
     r = np.clip((t ** 1.40) * 0.86 * 255.0, 0.0, 255.0)
     g_c = np.clip((t ** 0.90) * 1.00 * 255.0, 0.0, 255.0)
     b = np.clip((t ** 2.15) * 0.20 * 255.0, 0.0, 255.0)
@@ -74,7 +77,10 @@ def _bodipy_lut_fixed(img: np.ndarray, lo: float = 2.0, hi: float = 220.0) -> np
 def _dapi_cobalt_fixed(img: np.ndarray, lo: float = 2.0, hi: float = 225.0) -> np.ndarray:
     """Calibrated DAPI royal/cobalt-blue epifluorescence LUT with fixed gain."""
     g = img[:, :, 0] if img.ndim == 3 else img
-    t = np.clip((g.astype(np.float32) - lo) / max(hi - lo, 1.0), 0.0, 1.0)
+    gf = g.astype(np.float32)
+    above = np.maximum(gf - lo, 0.0)
+    sub = np.clip(gf / max(lo, 1.0), 0.0, 1.0) * min(lo * 0.35, 2.0)
+    t = np.clip((above + sub) / max(hi - lo, 1.0), 0.0, 1.0)
     r = np.clip((t ** 1.60) * 0.24 * 255.0, 0.0, 255.0)
     g_c = np.clip((t ** 1.15) * 0.56 * 255.0, 0.0, 255.0)
     b = np.clip((t ** 0.90) * 1.00 * 255.0, 0.0, 255.0)
@@ -289,8 +295,8 @@ def _movie_microfluidics(seed: int = 0) -> list[np.ndarray]:
             sim.step(dt=0.55)
 
         bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
-        if i < 24:
-            # Pure phase-contrast laminar streaming past PDMS trapping posts
+        if i < 28:
+            # Pure phase-contrast laminar streaming past beveled Zernike PDMS trapping posts
             frames.append(bf)
         else:
             dapi_raw = snap_mode(sim, mode=1, exposure=60.0)
@@ -299,22 +305,22 @@ def _movie_microfluidics(seed: int = 0) -> list[np.ndarray]:
             grad_rgb = _tint_fixed_range(grad_raw, fluo_col, grad_lo, grad_hi)
             fluo_comp = _composite_max(dapi_rgb, grad_rgb)
 
-            if i < 42:
+            if i < 44:
                 # Smoothly blend fluorescence over phase-contrast
-                a = smoothstep(24.0, 41.0, float(i))
+                a = smoothstep(28.0, 43.0, float(i))
                 frames.append(
                     overlay_fluo_on_bf(bf, fluo_comp, bf_weight=1.0 - 0.80 * a, fluo_weight=a)
                 )
             elif i < 78:
                 # Crisp multicolor fluorescence (DAPI nuclei + fluorescein gradient with cell shadows)
                 # Keep a hint of BF fading out then holding pure fluorescence
-                bf_w = 0.20 * (1.0 - smoothstep(42.0, 50.0, float(i)))
+                bf_w = 0.20 * (1.0 - smoothstep(44.0, 52.0, float(i)))
                 frames.append(overlay_fluo_on_bf(bf, fluo_comp, bf_weight=bf_w, fluo_weight=1.0))
             else:
-                # Smooth blend back to BF + fluorescence overlay
-                a = smoothstep(78.0, 93.0, float(i))
+                # Smooth blend back to BF for clean loop continuity
+                a = smoothstep(78.0, 95.0, float(i))
                 frames.append(
-                    overlay_fluo_on_bf(bf, fluo_comp, bf_weight=0.35 * a, fluo_weight=1.0 - 0.12 * a)
+                    overlay_fluo_on_bf(bf, fluo_comp, bf_weight=a, fluo_weight=1.0 - a)
                 )
 
     del sim
@@ -390,27 +396,28 @@ def _movie_neuron(seed: int = 0) -> list[np.ndarray]:
         base_dim=0.38,
     )
 
-    # Pre-snap static phase-contrast and synaptophysin channels (only MAP2/GCaMP6f changes!)
-    bf_rgb = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
-    syn_raw = snap_mode(sim, mode=2, exposure=55.0)
-    syn_rgb = tint_linear(syn_raw, LUT_MAGENTA, gain=1.12, floor=1.0)
-
     n_frames = 96
     frames: list[np.ndarray] = []
 
     for i in range(n_frames):
-        if i >= 10:
-            sim.step(dt=1.0)
+        if i > 0:
+            sim.step(dt=0.65 if i < 20 else 1.0)
 
-        map2_raw = snap_mode(sim, mode=1, exposure=55.0)
-        map2_rgb = tint_linear(map2_raw, LUT_GFP, gain=1.15, floor=1.0)
-        fluo = _composite_max(map2_rgb, syn_rgb)
-
-        if i < 20:
-            a = smoothstep(4.0, 19.0, float(i))
-            frames.append(crossfade(bf_rgb, fluo, a))
+        a = smoothstep(14.0, 32.0, float(i))
+        if a <= 0.0:
+            # Live 20x phase-contrast showing axonal vesicle transport, somas & growth cones
+            frames.append(to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0)))
         else:
-            frames.append(fluo)
+            map2_raw = snap_mode(sim, mode=1, exposure=55.0)
+            syn_raw = snap_mode(sim, mode=2, exposure=55.0)
+            map2_rgb = tint_linear(map2_raw, LUT_GFP, gain=1.15, floor=1.0)
+            syn_rgb = tint_linear(syn_raw, LUT_MAGENTA, gain=1.12, floor=1.0)
+            fluo = screen_merge(map2_rgb, syn_rgb)
+            if a < 1.0:
+                bf_rgb = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
+                frames.append(crossfade(bf_rgb, fluo, a))
+            else:
+                frames.append(fluo)
 
     del sim
     return frames
@@ -441,12 +448,12 @@ def _movie_optogenetic(seed: int = 0) -> list[np.ndarray]:
         mask = _build_top_mask(sim)
         bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=95.0))
 
-        # Smoothly turn on blue SLM illumination discs over frames 6..15, fade before fluo reveal
+        # Smoothly turn on soft optical blue SLM illumination discs over frames 6..15
         slm_on = smoothstep(6.0, 15.0, float(i))
         slm_off = 1.0 - smoothstep(54.0, 66.0, float(i))
-        slm_alpha = 0.28 * slm_on * slm_off
+        slm_alpha = 0.15 * slm_on * slm_off
         if slm_alpha > 0.005:
-            bf_view = _overlay_mask(bf, mask, color=(55, 145, 255), alpha=slm_alpha)
+            bf_view = _overlay_mask(bf, mask, color=(36, 178, 255), alpha=slm_alpha)
         else:
             bf_view = bf
 
@@ -506,24 +513,24 @@ def _movie_organoid(seed: int = 0) -> list[np.ndarray]:
     ecad_hi = max(float(np.percentile(ecad_eq, 99.8)), 165.0)
 
     def _snap_fluo_slice() -> np.ndarray:
-        d = _tint_fixed_range(snap_mode(sim, mode=1, exposure=55.0), dapi_col, 1.0, dapi_hi)
-        e = _tint_fixed_range(snap_mode(sim, mode=2, exposure=55.0), ecad_col, 1.0, ecad_hi)
-        return _composite_max(d, e)
+        d = _tint_fixed_range(snap_mode(sim, mode=1, exposure=55.0), dapi_col, 0.0, dapi_hi)
+        e = _tint_fixed_range(snap_mode(sim, mode=2, exposure=55.0), ecad_col, 0.0, ecad_hi)
+        return screen_merge(d, e)
 
     n_frames = 96
     frames: list[np.ndarray] = []
 
     for i in range(n_frames):
         if i < 44:
-            # Phase 1a: Confocal Z-stack sweep lower cobblestone pole (-88) -> equatorial (0) -> upper pole (+88)
+            # Phase 1a: Confocal Z-stack sweep lower off-plane buds (-68) -> equatorial (0) -> upper (+68)
             s = smoothstep(0.0, 43.0, float(i))
-            z = -88.0 + 176.0 * s
+            z = -68.0 + 136.0 * s
             sim.set_focal_plane(z)
             frames.append(_snap_fluo_slice())
         elif i < 56:
-            # Phase 1b: Smooth return glide from upper pole (+88) back to equatorial lumen (0)
+            # Phase 1b: Smooth return glide from upper plane (+68) back to equatorial lumen (0)
             s = smoothstep(44.0, 55.0, float(i))
-            z = 88.0 * (1.0 - s)
+            z = 68.0 * (1.0 - s)
             sim.set_focal_plane(z)
             frames.append(_snap_fluo_slice())
         else:
@@ -654,56 +661,49 @@ def _movie_plate_reader(seed: int = 0) -> list[np.ndarray]:
         cur = baseline + (target - baseline) * p_well
         return _render_clear_plate(cur, assay_style=style, seed=plate_seed)
 
-    # Pre-render end states for smooth crossfades between the 4 plates
-    # Note: for clear plates, _render_clear_plate uses absolute Beer-Lambert OD (no percentile
-    # re-normalization!), so animating `cur` from baseline -> target is 100% physically faithful!
-    v_full = _render_clear_plate(data_v, assay_style="viability", seed=seed)
-    e_full = _render_clear_plate(data_e, assay_style="elisa", seed=seed + 1)
-    b_full = _render_clear_plate(data_b, assay_style="bradford", seed=seed + 2)
-
-    # For black fluorescence plate, render dark-well baseline (all wells at low basal)
-    # and full glowing plate, plus intermediate kinetic stages where brighter wells ignite first!
-    f_dark = _render_black_fluorescence_plate(np.zeros_like(data_f), seed=seed + 3)
-    f_full = _render_black_fluorescence_plate(data_f, seed=seed + 3)
-
-    # 4 segments of 24 frames each = 96 frames total (with smooth 6-frame crossfades)
+    # 4 segments of 24 frames each = 96 frames total (continuous kinetic ramps, 0 frozen frames)
     n_frames = 96
     frames: list[np.ndarray] = []
 
     for i in range(n_frames):
         if i < 23:
-            # Segment 1 (0..22): MTT formazan purple viability development
-            prog = smoothstep(0.0, 17.0, float(i))
-            p = 0.18 + 0.82 * prog
+            # Segment 1 (0..22): MTT formazan purple viability continuous kinetic development
+            prog = smoothstep(0.0, 22.0, float(i))
+            p = 0.16 + 0.84 * prog
             frames.append(_develop_clear(data_v, 700.0, p, "viability", seed))
         elif i < 46:
-            # Segment 2 (23..45): Crossfade into TMB/HRP golden-amber ELISA development
+            # Segment 2 (23..45): Crossfade into TMB/HRP golden-amber ELISA continuous development
             t_local = i - 23
-            p = 0.15 + 0.85 * smoothstep(2.0, 18.0, float(t_local))
+            p = 0.14 + 0.86 * smoothstep(0.0, 22.0, float(t_local))
             e_cur = _develop_clear(data_e, 450.0, p, "elisa", seed + 1)
-            if t_local < 5:
-                a = smoothstep(0.0, 4.0, float(t_local))
-                frames.append(crossfade(v_full, e_cur, a))
+            if t_local < 6:
+                a = smoothstep(0.0, 5.0, float(t_local))
+                v_live = _develop_clear(data_v, 700.0, 1.0, "viability", seed)
+                frames.append(crossfade(v_live, e_cur, a))
             else:
                 frames.append(e_cur)
         elif i < 68:
             # Segment 3 (46..67): Crossfade into Coomassie Bradford metachromatic blue-to-brown shift
             t_local = i - 46
-            p = 0.12 + 0.88 * smoothstep(2.0, 17.0, float(t_local))
+            p = 0.12 + 0.88 * smoothstep(0.0, 21.0, float(t_local))
             b_cur = _develop_clear(data_b, 1200.0, p, "bradford", seed + 2)
-            if t_local < 5:
-                a = smoothstep(0.0, 4.0, float(t_local))
-                frames.append(crossfade(e_full, b_cur, a))
+            if t_local < 6:
+                a = smoothstep(0.0, 5.0, float(t_local))
+                e_live = _develop_clear(data_e, 450.0, 1.0, "elisa", seed + 1)
+                frames.append(crossfade(e_live, b_cur, a))
             else:
                 frames.append(b_cur)
         else:
-            # Segment 4 (68..95): Crossfade onto black-walled glowing emerald fluorescence plate
+            # Segment 4 (68..95): Crossfade onto black-walled glowing emerald kinetic fluorescence plate
             t_local = i - 68
-            p = 0.25 + 0.75 * smoothstep(4.0, 22.0, float(t_local))
-            f_cur = crossfade(f_dark, f_full, p)
-            if t_local < 5:
-                a = smoothstep(0.0, 4.0, float(t_local))
-                frames.append(crossfade(b_full, f_cur, a))
+            prog = smoothstep(0.0, 27.0, float(t_local))
+            p_well = np.clip((prog * 1.25 - 0.12 * col_idx - 0.08 * row_idx), 0.0, 1.0)
+            p_well = 0.12 + 0.88 * (p_well * p_well * (3.0 - 2.0 * p_well))
+            f_cur = _render_black_fluorescence_plate(data_f * p_well, seed=seed + 3)
+            if t_local < 6:
+                a = smoothstep(0.0, 5.0, float(t_local))
+                b_live = _develop_clear(data_b, 1200.0, 1.0, "bradford", seed + 2)
+                frames.append(crossfade(b_live, f_cur, a))
             else:
                 frames.append(f_cur)
 

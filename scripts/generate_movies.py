@@ -58,6 +58,38 @@ def to_rgb_gray(img: np.ndarray) -> np.ndarray:
     return np.stack([g, g, g], axis=-1)
 
 
+_SCMOS_RNG = np.random.default_rng(1337)
+
+
+def reset_scmos_rng(seed: int = 1337) -> None:
+    """Reset deterministic per-frame sCMOS floor noise generator."""
+    global _SCMOS_RNG
+    _SCMOS_RNG = np.random.default_rng(int(seed) + 1337)
+
+
+def add_scmos_floor(
+    rgb: np.ndarray,
+    pedestal: float = 2.6,
+    read_sigma: float = 1.35,
+) -> np.ndarray:
+    """Preserve a realistic live sCMOS dark pedestal and uncorrelated read noise.
+
+    Real epifluorescence/confocal cameras never output flat digital (0, 0, 0) voids:
+    dark background pixels carry a faint ~2-4 ADU offset with temporally
+    uncorrelated read noise that subtly shimmers from frame to frame.
+    """
+    h, w = rgb.shape[:2]
+    arr = rgb.astype(np.float32)
+    # Only lift truly dark/clipped regions so bright structures are unaffected
+    luma = arr.max(axis=-1, keepdims=True)
+    dark_w = np.clip(1.0 - luma / 24.0, 0.0, 1.0)
+    noise = _SCMOS_RNG.normal(0.0, read_sigma, size=(h, w, 3)).astype(np.float32)
+    # Slight neutral/cool sCMOS bias (very dark charcoal-navy ~2-4/255)
+    base = np.array([pedestal * 0.85, pedestal * 0.95, pedestal * 1.10], dtype=np.float32)
+    out = arr + dark_w * (base + noise)
+    return np.clip(out, 1.0, 255.0).astype(np.uint8)
+
+
 def tint_linear(
     img: np.ndarray,
     color: tuple[float, float, float],
@@ -65,9 +97,16 @@ def tint_linear(
     floor: float = 0.0,
     gamma: float = 1.0,
 ) -> np.ndarray:
-    """Apply a linear (or gentle gamma) fluorescence LUT without clipping stretch."""
+    """Apply a linear (or gentle gamma) fluorescence LUT without hard zero-clipping."""
     g = img[:, :, 0] if img.ndim == 3 else img
-    f = np.clip((g.astype(np.float32) - floor) * (gain / 255.0), 0.0, 1.0)
+    gf = g.astype(np.float32)
+    # Softly preserve sub-floor camera read noise instead of crushing it to 0
+    if floor > 0.0:
+        above = np.maximum(gf - floor, 0.0)
+        sub = np.clip(gf / max(floor, 1.0), 0.0, 1.0) * min(floor * 0.25, 2.5)
+        f = np.clip((above + sub) * (gain / 255.0), 0.0, 1.0)
+    else:
+        f = np.clip(gf * (gain / 255.0), 0.0, 1.0)
     if gamma != 1.0:
         f = np.power(f, gamma)
     out = np.empty((*f.shape, 3), dtype=np.uint8)
@@ -77,12 +116,18 @@ def tint_linear(
     return out
 
 
-def screen_merge(*imgs: np.ndarray) -> np.ndarray:
-    """Photographic additive merge with soft highlight roll-off (no harsh flat clip)."""
+def screen_merge(*imgs: np.ndarray, scmos_floor: bool = True) -> np.ndarray:
+    """Photographic additive merge with soft highlight roll-off and authentic sCMOS floor."""
     acc = np.zeros((*imgs[0].shape[:2], 3), dtype=np.float32)
     for im in imgs:
         acc += im.astype(np.float32)
-    return np.clip(acc, 0, 255).astype(np.uint8)
+    # Gentle photographic highlight compression above 235 to avoid flat pastel clipping
+    over = np.maximum(acc - 235.0, 0.0)
+    acc = np.minimum(acc, 235.0) + 20.0 * (1.0 - np.exp(-over / 35.0))
+    out = np.clip(acc, 0, 255).astype(np.uint8)
+    if scmos_floor:
+        return add_scmos_floor(out)
+    return out
 
 
 def overlay_fluo_on_bf(
@@ -249,6 +294,7 @@ def main() -> None:
         t0 = time.perf_counter()
         print(f"[{idx}/{len(targets)}] {name}...", flush=True)
         try:
+            reset_scmos_rng(args.seed + idx * 97)
             frames = recipes[name](args.seed)
             out_path = out_dir / f"{name}.mp4"
             write_mp4(frames, out_path, fps=args.fps, crf=args.crf)

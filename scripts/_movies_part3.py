@@ -12,6 +12,7 @@ import numpy as np
 from generate_movies import (
     LUT_DAPI,
     LUT_MAGENTA,
+    add_scmos_floor,
     crossfade,
     overlay_fluo_on_bf,
     screen_merge,
@@ -39,9 +40,14 @@ def _lut_fixed(
     gamma: float = 1.0,
     highlight_white: float = 0.0,
 ) -> np.ndarray:
-    """Fixed-scale fluorescence LUT (no per-frame percentile stretch flicker)."""
+    """Fixed-scale fluorescence LUT preserving subtle sub-floor camera noise."""
     f = _gray2d(img)
-    norm = np.clip((f - lo) / max(hi - lo, 1.0), 0.0, 1.0)
+    if lo > 0.0:
+        above = np.maximum(f - lo, 0.0)
+        sub = np.clip(f / max(lo, 1.0), 0.0, 1.0) * min(lo * 0.30, 2.2)
+        norm = np.clip((above + sub) / max(hi - lo, 1.0), 0.0, 1.0)
+    else:
+        norm = np.clip(f / max(hi, 1.0), 0.0, 1.0)
     if gamma != 1.0:
         norm = np.power(norm, gamma)
     out = np.empty((*f.shape, 3), dtype=np.float32)
@@ -66,34 +72,43 @@ def _format_phase_fixed(img: np.ndarray, lo: float = 18.0, hi: float = 238.0) ->
 # ── 1. pollen_tube ───────────────────────────────────────────────────────────
 
 def movie_pollen_tube(seed: int = 0) -> list[np.ndarray]:
-    """10x germinating pollen tubes: live BF + oscillating apical Ca2+ timelapse."""
+    """10x germinating pollen tubes: true-color RGB BF -> oscillating apical Ca2+ timelapse."""
     from virtual_microscope.backends.pollen_tube import create_sim
 
     sim = create_sim(n_tubes=10, seed=seed)
     sim.auto_step = False
 
-    # Warm up to early germination so sculpted grains already have emerging tips
-    for _ in range(26):
+    # Warm up so sculpted golden grains already have graceful undulating tubes on frame 0
+    for _ in range(42):
         sim.step(dt=1.0)
 
     n_frames = 96
     frames: list[np.ndarray] = []
-    for _ in range(n_frames):
+    for i in range(n_frames):
         bf = snap_mode(sim, mode=0, exposure=50.0)
-        ca = snap_mode(sim, mode=1, exposure=95.0)
-
         bf_rgb = to_rgb_gray(bf)
-        # Fixed-scale Ca2+ LUT preserves authentic pulsing apical oscillation
-        f = _gray2d(ca)
-        norm = np.clip((f - 2.0) / 188.0, 0.0, 1.0)
-        g = np.power(norm, 0.85)
-        core = np.clip((norm - 0.72) / 0.28, 0.0, 1.0) ** 1.4
-        ca_rgb = np.empty((*f.shape, 3), dtype=np.uint8)
-        ca_rgb[..., 0] = np.clip(core * 115.0, 0.0, 255.0).astype(np.uint8)
-        ca_rgb[..., 1] = np.clip(g * 255.0, 0.0, 255.0).astype(np.uint8)
-        ca_rgb[..., 2] = np.clip(core * 65.0 + g * 18.0, 0.0, 255.0).astype(np.uint8)
 
-        frames.append(overlay_fluo_on_bf(bf_rgb, ca_rgb, bf_weight=0.75, fluo_weight=1.02))
+        fl_alpha = smoothstep(28.0, 46.0, float(i))
+        if fl_alpha <= 0.0:
+            frames.append(bf_rgb)
+        else:
+            ca = snap_mode(sim, mode=1, exposure=95.0)
+            f = _gray2d(ca)
+            norm = np.clip((f - 2.0) / 188.0, 0.0, 1.0)
+            g = np.power(norm, 0.85)
+            core = np.clip((norm - 0.72) / 0.28, 0.0, 1.0) ** 1.4
+            ca_rgb = np.empty((*f.shape, 3), dtype=np.uint8)
+            ca_rgb[..., 0] = np.clip(core * 115.0, 0.0, 255.0).astype(np.uint8)
+            ca_rgb[..., 1] = np.clip(g * 255.0, 0.0, 255.0).astype(np.uint8)
+            ca_rgb[..., 2] = np.clip(core * 65.0 + g * 18.0, 0.0, 255.0).astype(np.uint8)
+            frames.append(
+                overlay_fluo_on_bf(
+                    bf_rgb,
+                    ca_rgb,
+                    bf_weight=1.0 - 0.25 * fl_alpha,
+                    fluo_weight=1.02 * fl_alpha,
+                )
+            )
         sim.step(dt=1.55)
 
     return frames
@@ -169,7 +184,7 @@ def movie_reaction_diffusion(seed: int = 0) -> list[np.ndarray]:
 # ── 4. sperm ─────────────────────────────────────────────────────────────────
 
 def movie_sperm(seed: int = 0) -> list[np.ndarray]:
-    """20x CASA mammalian spermatozoa: high-FPS phase-contrast swimming + DAPI chromatin blend."""
+    """20x CASA mammalian spermatozoa: crisp positive phase-contrast -> royal-blue DAPI fluorescence."""
     from virtual_microscope.backends.sperm import create_sim
     from virtual_microscope.backends.sperm.showcase import _best_cluster_offset
 
@@ -179,29 +194,25 @@ def movie_sperm(seed: int = 0) -> list[np.ndarray]:
     sim._dof = sim._dof_table.get(20, 4.0)
     sim.camera_offset = _best_cluster_offset(sim, fov_world=256.0, min_sep=10.0)
 
-    dapi_blue = np.array([65.0, 180.0, 255.0], dtype=np.float32)
-
     n_frames = 96
     frames: list[np.ndarray] = []
     for i in range(n_frames):
-        bf = snap_mode(sim, mode=0, exposure=50.0)
-        bf_rgb = to_rgb_gray(bf)
-
-        alpha = smoothstep(30.0, 52.0, float(i))
-        if alpha > 0.0:
-            dapi = snap_mode(sim, mode=1, exposure=100.0)
-            f = _gray2d(dapi)
-            # Fixed-scale DAPI signal (preserves chromatin intensity without flicker)
-            sig = np.clip((f - 7.0) / 118.0, 0.0, 1.0)
-            base = bf_rgb.astype(np.float32)
-            a = (0.86 * alpha) * sig
-            out = base.copy()
-            out[..., 0] = base[..., 0] * (1.0 - 0.65 * a) + dapi_blue[0] * a
-            out[..., 1] = base[..., 1] * (1.0 - 0.25 * a) + dapi_blue[1] * a
-            out[..., 2] = base[..., 2] * (1.0 - 0.05 * a) + dapi_blue[2] * a
-            frame = np.clip(out, 0.0, 255.0).astype(np.uint8)
+        alpha = smoothstep(52.0, 68.0, float(i))
+        if alpha <= 0.0:
+            bf = snap_mode(sim, mode=0, exposure=50.0)
+            frame = to_rgb_gray(bf)
         else:
-            frame = bf_rgb
+            dapi = snap_mode(sim, mode=1, exposure=100.0)
+            dapi_rgb = add_scmos_floor(
+                _lut_fixed(dapi, (52.0, 126.0, 250.0), lo=2.0, hi=195.0, gamma=0.92),
+                pedestal=2.2,
+                read_sigma=1.2,
+            )
+            if alpha < 1.0:
+                bf_rgb = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
+                frame = crossfade(bf_rgb, dapi_rgb, alpha)
+            else:
+                frame = dapi_rgb
 
         frames.append(frame)
         sim.step(dt=0.25)
@@ -237,8 +248,8 @@ def movie_spheroid(seed: int = 0) -> list[np.ndarray]:
             sim.focal_plane = float(z)
             cal = snap_mode(sim, mode=1, exposure=52.0)
             pi = snap_mode(sim, mode=2, exposure=52.0)
-            cal_rgb = _lut_fixed(cal, (18.0, 245.0, 58.0), lo=2.0, hi=255.0)
-            pi_rgb = _lut_fixed(pi, (255.0, 24.0, 20.0), lo=2.0, hi=255.0)
+            cal_rgb = _lut_fixed(cal, (18.0, 245.0, 58.0), lo=0.0, hi=255.0)
+            pi_rgb = _lut_fixed(pi, (255.0, 24.0, 20.0), lo=0.0, hi=255.0)
             frames.append(screen_merge(cal_rgb, pi_rgb))
         else:
             # Phase 2: Smooth 360° 3D volumetric rotation in Live/Dead fluo -> rotating 3D brightfield
@@ -264,8 +275,8 @@ def movie_spheroid(seed: int = 0) -> list[np.ndarray]:
                 cal = snap_mode(sim, mode=1, exposure=52.0)
                 pi = snap_mode(sim, mode=2, exposure=52.0)
                 eq_2d = screen_merge(
-                    _lut_fixed(cal, (18.0, 245.0, 58.0), lo=2.0, hi=255.0),
-                    _lut_fixed(pi, (255.0, 24.0, 20.0), lo=2.0, hi=255.0),
+                    _lut_fixed(cal, (18.0, 245.0, 58.0), lo=0.0, hi=255.0),
+                    _lut_fixed(pi, (255.0, 24.0, 20.0), lo=0.0, hi=255.0),
                 )
                 ld_frame = crossfade(eq_2d, ld_3d, v3d_alpha)
             else:
@@ -309,9 +320,8 @@ def movie_spt(seed: int = 0) -> list[np.ndarray]:
     )
 
     def _clean_tirf(raw: np.ndarray) -> np.ndarray:
-        # Subtract camera dark pedestal so TIRF background is velvety black
-        ped_sub = np.clip((raw.astype(np.float32) - 13.0) * (255.0 / 242.0), 0.0, 255.0)
-        return _tirf_green_lut(ped_sub)
+        # Soft-knee sCMOS dark pedestal preserves velvety live background noise
+        return _tirf_green_lut(raw, pedestal=11.0)
 
     n_frames = 96
     frames: list[np.ndarray] = []
@@ -396,17 +406,16 @@ def movie_stress_granule(seed: int = 0) -> list[np.ndarray]:
         core.setExposure(52.0)
         dapi_raw = core.snap()
 
-        # Fixed calibration preserves diffuse cytoplasm baseline & blazing granule nucleation
+        # Fixed calibration preserves diffuse cytoplasm baseline, sCMOS floor & granule nucleation
         sg_rgb = _lut_fixed(
-            sg_raw, (24.0, 255.0, 52.0), lo=7.0, hi=248.0, gamma=0.90, highlight_white=0.38
+            sg_raw, (24.0, 255.0, 52.0), lo=2.0, hi=248.0, gamma=0.90, highlight_white=0.38
         )
         dapi_rgb = _lut_fixed(
-            dapi_raw, (30.0, 108.0, 255.0), lo=5.0, hi=250.0, gamma=1.05
+            dapi_raw, (22.0, 82.0, 248.0), lo=1.5, hi=250.0, gamma=1.05
         )
         frames.append(screen_merge(dapi_rgb, sg_rgb))
 
-        if i >= 8:
-            sim.step(dt=0.62)
+        sim.step(dt=0.45 if i < 8 else 0.62)
 
     return frames
 
@@ -435,13 +444,12 @@ def movie_viability(seed: int = 0) -> list[np.ndarray]:
         cal = snap_mode(sim, mode=calcein_mode, exposure=50.0)
         pi = snap_mode(sim, mode=pi_mode, exposure=55.0)
 
-        cal_rgb = _lut_fixed(cal, (14.0, 245.0, 26.0), lo=6.0, hi=218.0, gamma=0.95)
-        pi_rgb = _lut_fixed(pi, (255.0, 26.0, 14.0), lo=2.0, hi=205.0, gamma=0.92)
+        cal_rgb = _lut_fixed(cal, (14.0, 245.0, 26.0), lo=2.0, hi=218.0, gamma=0.95)
+        pi_rgb = _lut_fixed(pi, (255.0, 26.0, 14.0), lo=1.5, hi=205.0, gamma=0.92)
         # Additive merge makes transitioning dual-stained cells glow vivid amber/orange
         frames.append(screen_merge(cal_rgb, pi_rgb))
 
-        if i >= 8:
-            sim.step(dt=0.16)
+        sim.step(dt=0.16)
 
     return frames
 
@@ -541,12 +549,12 @@ def movie_voronoi(seed: int = 0) -> list[np.ndarray]:
         dapi_rgb = None
         if (w_dapi_solo + w_comp) > 0.0:
             nuc_raw = snap_mode(sim, mode=1, exposure=100.0)
-            dapi_rgb = tint_linear(nuc_raw, LUT_DAPI, gain=1.08, floor=5.0, gamma=0.95)
+            dapi_rgb = tint_linear(nuc_raw, LUT_DAPI, gain=1.08, floor=1.5, gamma=0.95)
 
         ecad_rgb = None
         if (w_ecad_solo + w_comp) > 0.0:
             mem_raw = snap_mode(sim, mode=2, exposure=100.0)
-            ecad_rgb = tint_linear(mem_raw, LUT_MAGENTA, gain=1.28, floor=7.0, gamma=0.95)
+            ecad_rgb = tint_linear(mem_raw, LUT_MAGENTA, gain=1.28, floor=2.0, gamma=0.95)
 
         acc = np.zeros((512, 512, 3), dtype=np.float32)
         if w_bf > 0.0 and bf_rgb is not None:
@@ -697,8 +705,8 @@ def movie_zebrafish(seed: int = 0) -> list[np.ndarray]:
         if fluo_in > 0.0:
             gfp_raw = snap_mode(sim, mode=1, exposure=60.0)
             mch_raw = snap_mode(sim, mode=2, exposure=60.0)
-            gfp_rgb = _lut_fixed(gfp_raw, (24.0, 255.0, 42.0), lo=1.5, hi=250.0, gamma=0.90)
-            mch_rgb = _lut_fixed(mch_raw, (255.0, 34.0, 72.0), lo=1.5, hi=250.0, gamma=0.88)
+            gfp_rgb = _lut_fixed(gfp_raw, (24.0, 255.0, 42.0), lo=0.0, hi=250.0, gamma=0.90)
+            mch_rgb = _lut_fixed(mch_raw, (255.0, 34.0, 72.0), lo=0.0, hi=250.0, gamma=0.88)
             fluo_rgb = screen_merge(gfp_rgb, mch_rgb)
 
         if fluo_in <= 0.0:
