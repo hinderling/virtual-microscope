@@ -126,6 +126,14 @@ class ColonySim:
         Random seed for reproducibility.
     """
 
+    instrument_class: str = "colony_counter"
+    supports_transmitted: bool = False
+    sample_capabilities: dict = {
+        "instrument_class": "colony_counter",
+        "supports_transmitted": False,
+        "supports_epi": False,
+    }
+
     def __init__(
         self,
         n_colonies: int = 200,

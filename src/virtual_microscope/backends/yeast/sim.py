@@ -22,6 +22,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.backends.yeast.render import (
     YeastRenderer,
     bud_geometry,
@@ -93,6 +94,14 @@ class YeastSim(SimBase):
 
         # Viewport-space renderer (cached tiles + pyramid blur)
         self._renderer = YeastRenderer(seed=seed)
+
+        # Modular rig optics declarations (Phase default + Calcofluor-White & eGFP)
+        self._default_transmitted_modality = "phase"
+        self._transmitted_bg_level = 158.0
+        self._sample_fluorophores = [
+            SampleFluorophore("calcofluor", 1, "Calcofluor-White", relative_brightness=9.0),
+            SampleFluorophore("gfp", 2, "eGFP", relative_brightness=1.10),
+        ]
 
         # ── Cell state arrays (natural microcolonies + budding pairs) ──
         self.n_cells = int(n_cells)
@@ -889,6 +898,17 @@ class YeastSim(SimBase):
         y0 = max(0.0, min(cy_world - half, float(self.height) - fov_world))
         return x0, y0, fov_world
 
+    def _render_transmitted_fields(self):
+        """Return viewport-space physical OpticalPathField for unified condenser optics."""
+        x0, y0, fov = self._viewport_world_bounds()
+        return self._renderer.render_transmitted_fields(
+            self, x0, y0, fov, self.viewport_height, self.viewport_width
+        )
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field without sCMOS read noise."""
+        return self._render_viewport(mode_id).astype(np.float32, copy=False)
+
     def _render_viewport(self, mode: int) -> np.ndarray:
         """Render the current camera viewport directly at output resolution (float32)."""
         x0, y0, fov = self._viewport_world_bounds()
@@ -962,6 +982,10 @@ class YeastSim(SimBase):
         self._auto_step_tick()
         self._snap_count += 1
         self._current_exposure = exposure
+
+        modular_out = self._try_modular_snap(exposure, intensity)
+        if modular_out is not None:
+            return modular_out
 
         # Fast-path viewport rendering for native modes 0, 1, 2
         if self.mode in (0, 1, 2):

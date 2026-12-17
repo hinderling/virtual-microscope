@@ -22,6 +22,7 @@ import numpy as np
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.backends.bacteria.renderer import BacteriaRenderer, fast_blur
 
 
@@ -213,6 +214,14 @@ class BacteriaSim(SimBase):
 
         # Fast viewport-space optical renderer
         self._renderer = BacteriaRenderer(seed=seed, world_size=world_size)
+
+        # Modular rig optics declarations (Phase default + FPbase eGFP/DAPI)
+        self._default_transmitted_modality = "phase"
+        self._transmitted_bg_level = float(self._renderer.PHASE_BG)
+        self._sample_fluorophores = [
+            SampleFluorophore("gfp", 1, "eGFP", relative_brightness=1.10),
+            SampleFluorophore("dapi", 2, "DAPI", relative_brightness=2.20),
+        ]
 
         # Gently relax any overlaps among initial starter cells
         if n_center >= 2:
@@ -1036,6 +1045,20 @@ class BacteriaSim(SimBase):
         oy = cy_world - fov_h / 2.0
         return ox, oy, scale, out_h, out_w
 
+    def _render_transmitted_fields(self):
+        """Return viewport-space physical OpticalPathField for unified condenser optics."""
+        ox, oy, scale, h, w = self._viewport_transform()
+        return self._renderer.render_transmitted_fields(self, ox, oy, scale, (h, w))
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field without sCMOS read noise."""
+        raw = self._render_viewport(mode_id).astype(np.float32, copy=False)
+        if mode_id == 1:
+            return np.maximum(raw - np.float32(self._renderer.GFP_BG), np.float32(0.0))
+        if mode_id == 2 and not self._attractant_channel_active:
+            return np.maximum(raw - np.float32(self._renderer.DAPI_BG), np.float32(0.0))
+        return raw
+
     def _render_viewport(self, mode: int) -> np.ndarray:
         """Render the active channel directly into viewport float32 (H, W)."""
         ox, oy, scale, h, w = self._viewport_transform()
@@ -1223,6 +1246,10 @@ class BacteriaSim(SimBase):
         self._auto_step_tick()
         self._snap_count += 1
         self._current_exposure = exposure
+
+        modular_out = self._try_modular_snap(exposure, intensity)
+        if modular_out is not None:
+            return modular_out
 
         if self.mode in (0, 1, 2):
             viewport = self._render_viewport(self.mode)

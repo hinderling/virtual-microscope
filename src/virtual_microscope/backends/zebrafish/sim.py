@@ -34,6 +34,8 @@ import numpy as np
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 
 # ── Fast optical & spline helpers ────────────────────────────────────────
@@ -160,8 +162,17 @@ class ZebrafishSim(SimBase):
         self._isv_version = 0
         self._edema_version = 0
         self._bf_static_cache: dict = {}
+        self._tx_static_cache: dict = {}
         self._gfp_static_cache: dict = {}
         self._mch_bg_cache: dict = {}
+
+        # Modular rig optics declarations (48 hpf zebrafish transmitted optics + FPbase eGFP/mCherry)
+        self._default_transmitted_modality = "brightfield"
+        self._transmitted_bg_level = 154.0
+        self._sample_fluorophores = [
+            SampleFluorophore("vasculature", 1, "eGFP"),
+            SampleFluorophore("heart", 2, "mCherry"),
+        ]
 
         self._generate_body()
         self._generate_vasculature()
@@ -1714,7 +1725,619 @@ class ZebrafishSim(SimBase):
 
         return img_u8
 
-    # ── Tg(flk1:GFP) Vasculature (Mode 1) ──
+    # ── Unified Transmitted Condenser Optics (Physical OpticalPathField) ──
+
+    def _build_tx_static(self, focal_key, mag):
+        """Build cached float32 (opd, absorb, scatter) strictly inside tight embryo ROI."""
+        s = self.internal_scale
+        ex0, ey0, ex1, ey1 = self._emb_box
+        eh, ew = ey1 - ey0, ex1 - ex0
+
+        opd = np.zeros((eh, ew), dtype=np.float32)
+        absorb = np.zeros((eh, ew), dtype=np.float32)
+        scatter = np.zeros((eh, ew), dtype=np.float32)
+
+        scratch_a = np.zeros((eh, ew), dtype=np.float32)
+        scratch_b = np.zeros((eh, ew), dtype=np.float32)
+
+        def _rx(wx):
+            return self._s(wx) - ex0
+
+        def _ry(wy):
+            return self._s(wy) - ey0
+
+        # ── 1. Median dorsal/ventral/caudal fin fold + actinotrichia rays ──
+        fin_op, fin_bl = self._defocus_weight(self._fin_z, extent=18.0)
+        if fin_op > 0.08:
+            fin_f = self._fin_mask_roi
+            if fin_bl > 0.5:
+                fin_f = _fast_blur(fin_f, self._sf(fin_bl))
+            opd += fin_f * np.float32(0.14 * fin_op)
+            absorb += fin_f * np.float32(0.03 * fin_op)
+
+            scratch_a.fill(0.0)
+            cv2.polylines(scratch_a, [self._fin_outer_roi], False, 1.0,
+                          max(1, self._s(0.55)), lineType=cv2.LINE_AA)
+            fe = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=max(0.75, self._sf(0.65 + fin_bl * 0.25)))
+            opd += fe * np.float32(0.16 * fin_op)
+            absorb += fe * np.float32(0.14 * fin_op)
+            scatter += fe * np.float32(0.24 * fin_op)
+
+            scratch_a.fill(0.0)
+            idxs = np.linspace(2, len(self._fin_outer_pts) - 3, 76).astype(int)
+            for k in idxs:
+                ox, oy = self._fin_outer_pts[k]
+                sy = float(self._spine_y_at(ox))
+                dx = (ox - min(ox, 895.0)) * 0.4
+                dy = oy - sy
+                norm = np.hypot(dx, dy) + 1e-6
+                cv2.line(scratch_a,
+                         (_rx(ox - (dx / norm) * 1.2), _ry(oy - (dy / norm) * 1.2)),
+                         (_rx(ox - (dx / norm) * 14.5), _ry(oy - (dy / norm) * 14.5)),
+                         1.0, 1, lineType=cv2.LINE_AA)
+            rays = scratch_a * fin_f
+            opd += rays * np.float32(0.09 * fin_op)
+            scatter += rays * np.float32(0.16 * fin_op)
+
+        # ── 2. Cylindrical translucent trunk & head body ──
+        body_op, _ = self._defocus_weight(0.0, extent=240.0)
+        if body_op > 0.08:
+            body_f = self._body_mask_roi
+            body_deep = _fast_blur(body_f, self._sf(9.0))
+            body_soft = _fast_blur(body_f, self._sf(5.5))
+            edge_band = np.clip(body_f - body_soft, 0.0, 1.0)
+
+            cyl_prof = np.sqrt(np.clip(body_deep, 0.0, 1.0))
+            opd += body_f * (np.float32(0.28) + np.float32(0.42) * cyl_prof + self._body_tex_roi * np.float32(0.045)) * np.float32(body_op)
+            absorb += body_f * np.float32(0.08 * body_op) + edge_band * np.float32(0.24 * body_op)
+            scatter += edge_band * np.float32(0.22 * body_op)
+
+            scratch_a.fill(0.0)
+            cv2.polylines(scratch_a, [self._body_poly_roi], True, 1.0,
+                          max(1, self._s(0.55)), lineType=cv2.LINE_AA)
+            rim = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=max(0.85, self._sf(0.75)))
+            opd += rim * np.float32(0.16 * body_op)
+            absorb += rim * np.float32(0.22 * body_op)
+            scatter += rim * np.float32(0.32 * body_op)
+
+        # ── 3. Brain translucent compartments & MHB fold ──
+        brain_op, brain_bl = self._defocus_weight(self._brain_z, extent=35.0)
+        if brain_op > 0.08:
+            scratch_a.fill(0.0)
+            for cx, cy, rx, ry, ang in [
+                (136, 214, 22, 14, -22),
+                (174, 208, 25, 16, -5),
+                (212, 214, 24, 15, 10),
+            ]:
+                cv2.ellipse(scratch_a, (_rx(cx), _ry(cy)),
+                            (self._s(rx), self._s(ry)), ang, 0, 360, 1.0, -1)
+            bmask = _fast_blur(scratch_a, self._sf(4.0 + brain_bl * 0.4)) * self._body_mask_roi
+            opd += bmask * np.float32(0.14 * brain_op)
+            absorb += bmask * np.float32(0.08 * brain_op)
+
+            scratch_a.fill(0.0)
+            mhb_pts = np.array([
+                [_rx(192), _ry(194)], [_rx(188), _ry(210)], [_rx(195), _ry(226)],
+            ], dtype=np.int32)
+            cv2.polylines(scratch_a, [mhb_pts], False, 1.0, max(1, self._s(0.9)), lineType=cv2.LINE_AA)
+            mhb = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=max(0.9, self._sf(0.9)))
+            opd -= mhb * np.float32(0.14 * brain_op)
+            absorb += mhb * np.float32(0.18 * brain_op)
+            scatter += mhb * np.float32(0.16 * brain_op)
+
+        # ── 4. Fine chevron V-somite myotomes ──
+        som_op, som_bl = self._defocus_weight(self._somite_z, extent=22.0)
+        if som_op > 0.05:
+            scratch_a.fill(0.0)
+            scratch_b.fill(0.0)
+            thick = max(1, self._s(0.7))
+            tan_ang = np.tan(np.radians(self._somite_chevron_angle))
+            shift = max(1, self._s(1.2))
+            f_vals = np.linspace(0.0, 1.0, 7)
+            curve_f = 0.85 * f_vals + 0.15 * np.sin(0.5 * np.pi * f_vals)
+
+            for sx in self._somite_xs:
+                sy = float(self._spine_y_at(sx))
+                y_top = float(self._dorsal_y_at(sx)) + 1.0
+                y_bot = float(self._ventral_y_at(sx)) - 1.0
+                h_up = max(4.0, sy - y_top)
+                h_dn = max(4.0, y_bot - sy)
+
+                xs_up = sx + h_up * tan_ang * curve_f
+                ys_up = sy - h_up * f_vals
+                xs_dn = sx + h_dn * tan_ang * curve_f
+                ys_dn = sy + h_dn * f_vals
+
+                pts_up = np.column_stack([np.rint(xs_up * s) - ex0, np.rint(ys_up * s) - ey0]).astype(np.int32)
+                pts_dn = np.column_stack([np.rint(xs_dn * s) - ex0, np.rint(ys_dn * s) - ey0]).astype(np.int32)
+                cv2.polylines(scratch_a, [pts_up], False, 1.0, thick, lineType=cv2.LINE_AA)
+                cv2.polylines(scratch_a, [pts_dn], False, 1.0, thick, lineType=cv2.LINE_AA)
+                pts_up[:, 0] += shift
+                pts_dn[:, 0] += shift
+                cv2.polylines(scratch_b, [pts_up], False, 1.0, thick, lineType=cv2.LINE_AA)
+                cv2.polylines(scratch_b, [pts_dn], False, 1.0, thick, lineType=cv2.LINE_AA)
+
+            blur_s = max(0.50, self._sf(0.50 + som_bl * 0.25))
+            dark_l = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=blur_s) * self._muscle_mask_roi
+            light_l = cv2.GaussianBlur(scratch_b, (0, 0), sigmaX=blur_s) * self._muscle_mask_roi
+            opd += (light_l * np.float32(0.14) - dark_l * np.float32(0.24)) * np.float32(som_op)
+            absorb += dark_l * np.float32(0.20 * som_op)
+            scatter += dark_l * np.float32(0.28 * som_op)
+
+        # ── 5. Glassy vacuolated notochord ──
+        noto_op, noto_bl = self._defocus_weight(self._noto_z, extent=12.0)
+        if noto_op > 0.06:
+            n_xs = np.linspace(self._noto_x0, self._noto_x1, 120)
+            n_ys = self._spine_y_at(n_xs)
+            n_hw = self._noto_hw_at(n_xs)
+
+            top_edge = np.column_stack([np.rint(n_xs * s) - ex0, np.rint((n_ys - n_hw) * s) - ey0]).astype(np.int32)
+            bot_edge = np.column_stack([np.rint(n_xs * s) - ex0, np.rint((n_ys + n_hw) * s) - ey0]).astype(np.int32)
+            noto_poly = np.vstack([top_edge, bot_edge[::-1]])
+
+            noto_mask = np.zeros((eh, ew), dtype=np.float32)
+            cv2.fillPoly(noto_mask, [noto_poly], 1.0, lineType=cv2.LINE_AA)
+            opd += noto_mask * np.float32(0.24 * noto_op)
+
+            scratch_a.fill(0.0)
+            scratch_b.fill(0.0)
+            cell_xs = np.linspace(self._noto_x0 + 4.0, self._noto_x1 - 4.0, 92)
+            rng_n = np.random.default_rng(self._seed + 7777)
+            cell_xs += rng_n.uniform(-1.0, 1.0, len(cell_xs))
+            septa_thick = max(1, self._s(0.42))
+
+            for ci, cx in enumerate(cell_xs):
+                cy = float(self._spine_y_at(cx))
+                hw = float(self._noto_hw_at(cx))
+                slant = float(rng_n.uniform(-1.4, 1.4))
+                bow = float(rng_n.uniform(-1.2, 1.2))
+                p0 = (_rx(cx - slant * 0.5), _ry(cy - hw + 0.5))
+                pm = (_rx(cx + bow), _ry(cy))
+                p1 = (_rx(cx + slant * 0.5), _ry(cy + hw - 0.5))
+                cv2.polylines(scratch_a, [np.array([p0, pm, p1], dtype=np.int32)],
+                              False, 1.0, septa_thick, lineType=cv2.LINE_AA)
+                if ci < len(cell_xs) - 1:
+                    vx = 0.5 * (cx + cell_xs[ci + 1])
+                    cv2.circle(scratch_b, (_rx(vx), _ry(cy)),
+                               max(1, self._s(hw * 0.42)), 1.0, -1, lineType=cv2.LINE_AA)
+
+            septa = cv2.GaussianBlur(scratch_a * noto_mask, (0, 0),
+                                     sigmaX=max(0.55, self._sf(0.48 + noto_bl * 0.35)))
+            opd += (scratch_b * noto_mask) * np.float32(0.11 * noto_op) - septa * np.float32(0.16 * noto_op)
+            absorb += septa * np.float32(0.14 * noto_op)
+            scatter += septa * np.float32(0.18 * noto_op)
+
+            scratch_a.fill(0.0)
+            cv2.polylines(scratch_a, [top_edge], False, 1.0, max(1, self._s(0.65)), lineType=cv2.LINE_AA)
+            cv2.polylines(scratch_a, [bot_edge], False, 1.0, max(1, self._s(0.65)), lineType=cv2.LINE_AA)
+            sheath = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=max(0.75, self._sf(0.65 + noto_bl * 0.25)))
+            opd += sheath * np.float32(0.22 * noto_op)
+            absorb += sheath * np.float32(0.22 * noto_op)
+            scatter += sheath * np.float32(0.28 * noto_op)
+
+        # ── 6. Swim bladder primordia ──
+        sb_op, sb_bl = self._defocus_weight(self._sb_z, extent=16.0)
+        if sb_op > 0.06:
+            sbx, sby = _rx(self._sb_x), _ry(self._sb_y)
+            sbrx, sbry = self._s(self._sb_rx), self._s(self._sb_ry)
+            pad = sbrx + self._s(14)
+            sy0, sy1 = max(0, sby - pad), min(eh, sby + pad)
+            sx0, sx1 = max(0, sbx - pad), min(ew, sbx + pad)
+            sh_r, sw_r = sy1 - sy0, sx1 - sx0
+            sb_m = np.zeros((sh_r, sw_r), dtype=np.float32)
+            cv2.ellipse(sb_m, (sbx - sx0, sby - sy0), (sbrx, sbry), -4.0, 0, 360, 1.0, -1, lineType=cv2.LINE_AA)
+            sb_soft = cv2.GaussianBlur(sb_m, (0, 0), sigmaX=max(1.0, self._sf(3.5 + sb_bl * 0.3)))
+            sb_rim = np.clip(sb_m - sb_soft, 0.0, 1.0)
+            opd[sy0:sy1, sx0:sx1] += sb_soft * np.float32(0.32 * sb_op)
+            absorb[sy0:sy1, sx0:sx1] += (sb_soft * np.float32(0.14) + sb_rim * np.float32(0.45)) * np.float32(sb_op)
+            scatter[sy0:sy1, sx0:sx1] += sb_rim * np.float32(0.42 * sb_op)
+
+        # ── 7. Dense granular yolk sac & tapered yolk extension ──
+        yolk_op, yolk_bl = self._defocus_weight(self._yolk_z, extent=90.0)
+        if yolk_op > 0.06:
+            yf = self._yolk_mask_roi
+            y_deep = _fast_blur(yf, self._sf(17.0))
+            y_rim = np.clip(yf - _fast_blur(yf, self._sf(7.5)), 0.0, 1.0)
+            al_y = yf * np.float32(yolk_op)
+            if yolk_bl > 0.6:
+                al_y = _fast_blur(al_y, self._sf(min(yolk_bl * 0.45, 5.0)))
+
+            ytex = self._yolk_tex_roi
+            opd += al_y * (np.float32(0.54) + np.float32(0.40) * y_deep + np.float32(0.14) * ytex)
+            absorb += al_y * (np.float32(0.46) + np.float32(0.36) * (np.float32(1.0) - y_deep) + np.float32(0.18) * np.maximum(-ytex, np.float32(0.0)))
+            absorb += y_rim * np.float32(0.56 * yolk_op)
+            scatter += al_y * (np.float32(0.46) + np.float32(0.32) * np.abs(ytex)) + y_rim * np.float32(0.44 * yolk_op)
+
+            scratch_a.fill(0.0)
+            cv2.polylines(scratch_a, [self._yolk_poly_roi], True, 1.0,
+                          max(1, self._s(0.7)), lineType=cv2.LINE_AA)
+            ym_line = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=max(0.95, self._sf(0.9 + yolk_bl * 0.15)))
+            opd += ym_line * np.float32(0.20 * yolk_op)
+            absorb += ym_line * np.float32(0.28 * yolk_op)
+            scatter += ym_line * np.float32(0.34 * yolk_op)
+
+        # ── 8. Transparent otic vesicle + twin mineralized high-OPD/absorb otoliths ──
+        otic_op, otic_bl = self._defocus_weight(self._otic_z, extent=24.0)
+        if otic_op > 0.08:
+            ox, oy = _rx(self._otic_x), _ry(self._otic_y)
+            orx, ory = self._s(self._otic_r * 1.25), self._s(self._otic_r * 0.95)
+            pad = orx + self._s(8)
+            oy0, oy1 = max(0, oy - pad), min(eh, oy + pad)
+            ox0, ox1 = max(0, ox - pad), min(ew, ox + pad)
+            oh_r, ow_r = oy1 - oy0, ox1 - ox0
+            om = np.zeros((oh_r, ow_r), dtype=np.float32)
+            cv2.ellipse(om, (ox - ox0, oy - oy0), (orx, ory), -12.0, 0, 360, 1.0, -1, lineType=cv2.LINE_AA)
+            osoft = cv2.GaussianBlur(om, (0, 0), sigmaX=max(1.2, self._sf(2.4 + otic_bl * 0.25)))
+            opd[oy0:oy1, ox0:ox1] -= osoft * np.float32(0.16 * otic_op)
+
+            owall = np.zeros((oh_r, ow_r), dtype=np.float32)
+            cv2.ellipse(owall, (ox - ox0, oy - oy0), (orx, ory), -12.0, 0, 360, 1.0,
+                        max(1, self._s(0.65)), lineType=cv2.LINE_AA)
+            owall = cv2.GaussianBlur(owall, (0, 0), sigmaX=max(0.8, self._sf(0.75 + otic_bl * 0.2)))
+            opd[oy0:oy1, ox0:ox1] += owall * np.float32(0.22 * otic_op)
+            absorb[oy0:oy1, ox0:ox1] += owall * np.float32(0.22 * otic_op)
+            scatter[oy0:oy1, ox0:ox1] += owall * np.float32(0.32 * otic_op)
+
+            for dx_o, dy_o, rrx, rry, oang in [(-4.2, 2.2, 2.2, 1.8, -15.0), (3.8, 1.4, 2.6, 2.0, 18.0)]:
+                px, py = (ox - ox0) + self._s(dx_o), (oy - oy0) + self._s(dy_o)
+                prx, pry = max(1, self._s(rrx)), max(1, self._s(rry))
+                ot_m = np.zeros((oh_r, ow_r), dtype=np.float32)
+                cv2.ellipse(ot_m, (px, py), (prx, pry), oang, 0, 360, 1.0, -1, lineType=cv2.LINE_AA)
+                ot_rim = np.zeros((oh_r, ow_r), dtype=np.float32)
+                cv2.ellipse(ot_rim, (px, py), (prx, pry), oang, 0, 360, 1.0,
+                            max(1, self._s(0.60)), lineType=cv2.LINE_AA)
+                sig_o = max(0.55, self._sf(0.5 + otic_bl * 0.2))
+                ot_m = cv2.GaussianBlur(ot_m, (0, 0), sigmaX=sig_o)
+                ot_rim = cv2.GaussianBlur(ot_rim, (0, 0), sigmaX=sig_o)
+                opd[oy0:oy1, ox0:ox1] += ot_m * np.float32(0.90 * otic_op)
+                absorb[oy0:oy1, ox0:ox1] += (ot_m * np.float32(1.55) + ot_rim * np.float32(0.65)) * np.float32(otic_op)
+                scatter[oy0:oy1, ox0:ox1] += (ot_m * np.float32(0.95) + ot_rim * np.float32(0.85)) * np.float32(otic_op)
+
+        # ── 9. Pigmented Eye (strongly absorbing pupil/RPE + metallic high-scatter iridophore iris) ──
+        eye_op, eye_bl = self._defocus_weight(self._eye_z, extent=45.0)
+        if eye_op > 0.08:
+            ex, ey = _rx(self._eye_x), _ry(self._eye_y)
+            erx, ery = self._s(self._eye_radius), self._s(self._eye_radius * 0.92)
+            lr = self._s(self._lens_radius)
+
+            pad = erx + self._s(10)
+            y0, y1 = max(0, ey - pad), min(eh, ey + pad)
+            x0, x1 = max(0, ex - pad), min(ew, ex + pad)
+            yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+            dx_e = (xx - ex) / max(erx, 1.0)
+            dy_e = (yy - ey) / max(ery, 1.0)
+            r_norm = np.hypot(dx_e, dy_e)
+            r_lens = np.hypot(xx - ex, yy - ey) / max(lr, 1.0)
+
+            socket = np.exp(-np.maximum(0.0, r_norm - 0.96) ** 2 / 0.05) * (r_norm >= 0.96)
+            absorb[y0:y1, x0:x1] += socket * np.float32(0.28 * eye_op)
+
+            eye_mask = np.clip((1.02 - r_norm) * 14.0, 0.0, 1.0)
+            al_e = eye_mask * np.float32(eye_op)
+            if eye_bl > 0.5:
+                al_e = cv2.GaussianBlur(al_e, (0, 0), sigmaX=self._sf(eye_bl * 0.35))
+
+            iris_band = np.exp(-((r_norm - 0.70) / 0.17) ** 2)
+            iris_grain = self._mel_grain_roi[y0:y1, x0:x1]
+            iris_dir = 0.62 + 0.50 * np.clip(dx_e * 0.55 + dy_e * 0.55 + 0.35, 0.0, 1.0)
+            iris_sheen = iris_band * iris_dir * (0.60 + 0.65 * iris_grain)
+
+            lens_mask = np.clip((1.02 - r_lens) * 12.0, 0.0, 1.0)
+            lens_dome = np.sqrt(np.maximum(0.0, 1.0 - np.minimum(r_lens, 1.0) ** 2))
+            lens_rim = np.exp(-((r_lens - 0.94) / 0.08) ** 2)
+
+            eye_opd = (
+                np.float32(0.42) * np.sqrt(np.maximum(0.0, 1.0 - np.minimum(r_norm, 1.0) ** 2))
+                + np.float32(0.68) * lens_dome * lens_mask
+                + np.float32(0.22) * lens_rim
+            )
+            # Jet-black RPE & pupil (absorb ~ 3.6) with shimmering lighter iridophore iris band
+            eye_abs = (
+                np.float32(3.55)
+                - np.float32(1.95) * np.clip(iris_sheen, 0.0, 1.15) * (np.float32(1.0) - lens_mask)
+                + np.float32(0.65) * lens_mask
+            )
+            # Metallic high-scatter iridophore iris rim + glistening lens rim
+            eye_sct = (
+                np.float32(1.45) * iris_sheen * (np.float32(1.0) - lens_mask)
+                + np.float32(0.85) * lens_rim
+                + np.float32(0.18) * eye_mask
+            )
+
+            opd[y0:y1, x0:x1] = opd[y0:y1, x0:x1] * (np.float32(1.0) - al_e) + eye_opd * al_e
+            absorb[y0:y1, x0:x1] = absorb[y0:y1, x0:x1] * (np.float32(1.0) - al_e) + np.maximum(eye_abs, np.float32(0.4)) * al_e
+            scatter[y0:y1, x0:x1] = scatter[y0:y1, x0:x1] * (np.float32(1.0) - al_e) + eye_sct * al_e
+
+        # ── 10. Branching stellate melanophores (high optical absorption) ──
+        mel_op, mel_bl = self._defocus_weight(self._melanophore_z, extent=16.0)
+        if mel_op > 0.08:
+            body_sharp = np.zeros((eh, ew), dtype=np.float32)
+            body_soft = np.zeros((eh, ew), dtype=np.float32)
+            yolk_sharp = np.zeros((eh, ew), dtype=np.float32)
+            yolk_soft = np.zeros((eh, ew), dtype=np.float32)
+
+            for rec in self._melanophore_dendrites:
+                dens = rec["density"]
+                if rec["compartment"] == "body":
+                    buf = body_sharp if rec["depth_layer"] == 0 else body_soft
+                else:
+                    buf = yolk_sharp if rec["depth_layer"] == 0 else yolk_soft
+
+                for lx, ly, lrx, lry, la, alpha in rec["lobes"]:
+                    cv2.ellipse(
+                        buf, (_rx(lx), _ry(ly)),
+                        (max(1, self._s(lrx)), max(1, self._s(lry))),
+                        float(la), 0, 360, float(dens * alpha), -1, lineType=cv2.LINE_AA,
+                    )
+                for pts, w_r, alpha in rec["wisps"]:
+                    n_p = len(pts)
+                    for k in range(n_p - 1):
+                        frac = 1.0 - k / max(n_p, 1)
+                        p0 = (_rx(pts[k][0]), _ry(pts[k][1]))
+                        p1 = (_rx(pts[k + 1][0]), _ry(pts[k + 1][1]))
+                        t_px = max(1, self._s(w_r * (0.45 + 0.55 * frac)))
+                        cv2.line(buf, p0, p1,
+                                 float(dens * alpha * (0.40 + 0.60 * frac)),
+                                 t_px, lineType=cv2.LINE_AA)
+                for gx, gy, gr, alpha in rec["granules"]:
+                    cv2.circle(
+                        buf, (_rx(gx), _ry(gy)),
+                        max(1, self._s(gr)), float(dens * alpha), -1, lineType=cv2.LINE_AA,
+                    )
+
+            sig_sharp = max(0.45, self._sf(0.48 + mel_bl * 0.26))
+            sig_soft = max(1.3, self._sf(1.45 + mel_bl * 0.36))
+            grain_sharp = self._mel_grain_roi
+            grain_soft = 0.80 + 0.24 * grain_sharp
+
+            b_sh = np.clip(cv2.GaussianBlur(body_sharp, (0, 0), sigmaX=sig_sharp) * grain_sharp, 0.0, 1.0)
+            b_sf = np.clip(cv2.GaussianBlur(body_soft, (0, 0), sigmaX=sig_soft) * grain_soft, 0.0, 1.0)
+            mel_body = np.clip(b_sh + b_sf * 0.72, 0.0, 1.0) * self._mel_body_clip_roi
+
+            y_sh = np.clip(cv2.GaussianBlur(yolk_sharp, (0, 0), sigmaX=sig_sharp * 1.1) * grain_sharp, 0.0, 1.0)
+            y_sf = np.clip(cv2.GaussianBlur(yolk_soft, (0, 0), sigmaX=sig_soft * 1.1) * grain_soft, 0.0, 1.0)
+            mel_yolk = np.clip(y_sh + y_sf * 0.70, 0.0, 1.0) * self._mel_yolk_clip_roi
+
+            mel_total = np.clip(np.maximum(mel_body, mel_yolk), 0.0, 1.0)
+            absorb += np.power(mel_total, np.float32(0.80)) * np.float32(3.15 * mel_op)
+            opd += mel_total * np.float32(0.22 * mel_op)
+            scatter += mel_total * np.float32(0.30 * mel_op)
+
+        return opd, absorb, scatter
+
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Return viewport-space 48 hpf zebrafish OpticalPathField(opd, absorb, scatter)
+        with cached static anatomy + live beating pericardial heart & circulating RBCs."""
+        focal_z = round(float(self.focal_plane - self.tissue_z), 1)
+        mag = self.current_objectiv
+        key = (focal_z, mag)
+        if key not in self._tx_static_cache:
+            if len(self._tx_static_cache) >= 8:
+                self._tx_static_cache.clear()
+            self._tx_static_cache[key] = self._build_tx_static(focal_z, mag)
+
+        opd_roi, abs_roi, sct_roi = self._tx_static_cache[key]
+
+        s = self.internal_scale
+        fov_world = self._FOV_MAP.get(mag, 512)
+        fov_int = fov_world * s
+        ih, iw = self._ih, self._iw
+        out_w, out_h = self.viewport_width, self.viewport_height
+
+        cx = (int(self.camera_offset[0]) + out_w // 2) * s
+        cy = (int(self.camera_offset[1]) + out_h // 2) * s
+        half = fov_int // 2
+        ox = max(0, min(cx - half, iw - fov_int))
+        oy = max(0, min(cy - half, ih - fov_int))
+
+        opd_crop = np.zeros((fov_int, fov_int), dtype=np.float32)
+        abs_crop = np.zeros((fov_int, fov_int), dtype=np.float32)
+        sct_crop = np.zeros((fov_int, fov_int), dtype=np.float32)
+
+        # Blit intersection of cached embryo ROI into viewport crop (zero full-canvas copy!)
+        ex0, ey0, ex1, ey1 = self._emb_box
+        ix0, iy0 = max(ox, ex0), max(oy, ey0)
+        ix1, iy1 = min(ox + fov_int, ex1), min(oy + fov_int, ey1)
+        if ix1 > ix0 and iy1 > iy0:
+            opd_crop[iy0 - oy:iy1 - oy, ix0 - ox:ix1 - ox] = opd_roi[iy0 - ey0:iy1 - ey0, ix0 - ex0:ix1 - ex0]
+            abs_crop[iy0 - oy:iy1 - oy, ix0 - ox:ix1 - ox] = abs_roi[iy0 - ey0:iy1 - ey0, ix0 - ex0:ix1 - ex0]
+            sct_crop[iy0 - oy:iy1 - oy, ix0 - ox:ix1 - ox] = sct_roi[iy0 - ey0:iy1 - ey0, ix0 - ex0:ix1 - ex0]
+
+        # ── Live Dynamic Pericardial Cavity & Beating 2-Chamber Heart ──
+        h_op, h_bl = self._defocus_weight(self._heart_z, extent=28.0)
+        if h_op > 0.08:
+            edema = self._pericardial_edema
+            pad_w = 52.0 + edema * 14.0
+            hx0 = max(ox, self._s(self._heart_x - pad_w))
+            hx1 = min(ox + fov_int, self._s(self._heart_x + pad_w))
+            hy0 = max(oy, self._s(self._heart_y - pad_w))
+            hy1 = min(oy + fov_int, self._s(self._heart_y + pad_w))
+            rh, rw = hy1 - hy0, hx1 - hx0
+            if rh > 4 and rw > 4:
+                peri_ctrl = np.array([
+                    [184 - edema * 4, 289],
+                    [196 - edema * 5, 314 + edema * 4],
+                    [216, 336 + edema * 9],
+                    [244 + edema * 4, 340 + edema * 8],
+                    [254 + edema * 3, 316 + edema * 3],
+                    [250, 287],
+                ], dtype=np.float32)
+                peri_poly = np.rint(_catmull_rom(peri_ctrl, samples_per_seg=6, closed=True) * s).astype(np.int32)
+                peri_poly[:, 0] -= hx0
+                peri_poly[:, 1] -= hy0
+
+                pwall = np.zeros((rh, rw), dtype=np.float32)
+                cv2.polylines(pwall, [peri_poly], True, 1.0, max(1, self._s(0.6)), lineType=cv2.LINE_AA)
+                pwall = cv2.GaussianBlur(pwall, (0, 0), sigmaX=max(1.5, self._sf(1.6)))
+
+                v_r, _ = self._ventricle_state()
+                a_r, _ = self._atrium_state()
+                v_scale = v_r / max(self._vent_r0, 1e-6)
+                a_scale = a_r / max(self._atri_r0, 1e-6)
+
+                vent_poly = self._chamber_polygon(
+                    self._vent_x, self._vent_y, self._vent_rx0, self._vent_ry0,
+                    self._vent_angle_deg, self._vent_wobble, scale=v_scale, ox=hx0, oy=hy0)
+                atri_poly = self._chamber_polygon(
+                    self._atri_x, self._atri_y, self._atri_rx0, self._atri_ry0,
+                    self._atri_angle_deg, self._atri_wobble, scale=a_scale, ox=hx0, oy=hy0)
+
+                heart_fill = np.zeros((rh, rw), dtype=np.float32)
+                heart_wall = np.zeros((rh, rw), dtype=np.float32)
+                cv2.fillPoly(heart_fill, [atri_poly], 0.65, lineType=cv2.LINE_AA)
+                cv2.fillPoly(heart_fill, [vent_poly], 1.0, lineType=cv2.LINE_AA)
+                cv2.polylines(heart_wall, [atri_poly], True, 0.68,
+                              max(1, self._s(0.85)), lineType=cv2.LINE_AA)
+                cv2.polylines(heart_wall, [vent_poly], True, 0.88,
+                              max(1, self._s(1.1)), lineType=cv2.LINE_AA)
+
+                bx = self._s(self._bulb_x) - hx0
+                by = self._s(self._bulb_y) - hy0
+                cv2.ellipse(heart_fill, (bx, by),
+                            (max(1, self._s(self._bulb_rx)), max(1, self._s(self._bulb_ry))),
+                            -70.0, 0, 360, 0.48, -1, lineType=cv2.LINE_AA)
+
+                sig_h = max(1.4, self._sf(1.6 + h_bl * 0.35))
+                heart_fill = cv2.GaussianBlur(heart_fill, (0, 0), sigmaX=sig_h)
+                heart_wall = cv2.GaussianBlur(heart_wall, (0, 0), sigmaX=sig_h)
+
+                cy0, cy1 = hy0 - oy, hy1 - oy
+                cx0, cx1 = hx0 - ox, hx1 - ox
+                opd_crop[cy0:cy1, cx0:cx1] += (heart_fill * np.float32(0.28) + heart_wall * np.float32(0.20) + pwall * np.float32(0.10)) * np.float32(h_op)
+                abs_crop[cy0:cy1, cx0:cx1] += (heart_fill * np.float32(0.22) + heart_wall * np.float32(0.24) + pwall * np.float32(0.12)) * np.float32(h_op)
+                sct_crop[cy0:cy1, cx0:cx1] += (heart_wall * np.float32(0.32) + pwall * np.float32(0.16)) * np.float32(h_op)
+
+        # ── Live Dynamic Circulating Elliptical RBCs ──
+        rbc_xs, rbc_ys, rbc_zs = self._rbc_positions()
+        contrast = 0.28 if mag <= 10 else (0.55 if mag == 20 else 0.95)
+        for i in range(self._n_rbc):
+            rop, _ = self._defocus_weight(rbc_zs[i], extent=3.0)
+            if rop < 0.15:
+                continue
+            rx = self._s(rbc_xs[i]) - ox
+            ry = self._s(rbc_ys[i]) - oy
+            if rx < -4 or rx >= fov_int + 4 or ry < -4 or ry >= fov_int + 4:
+                continue
+            r_maj = max(1, self._s(self._rbc_size[i] * 1.15))
+            r_min = max(1, self._s(self._rbc_size[i] * 0.72))
+            ang = 85.0 if self._rbc_ptype[i] == 2 else 3.0
+            w_rbc = float(rop * contrast)
+            cv2.ellipse(opd_crop, (rx, ry), (r_maj, r_min), ang, 0, 360,
+                        float(0.34 * w_rbc), -1, lineType=cv2.LINE_AA)
+            cv2.ellipse(abs_crop, (rx, ry), (r_maj, r_min), ang, 0, 360,
+                        float(0.45 * w_rbc), -1, lineType=cv2.LINE_AA)
+            cv2.ellipse(sct_crop, (rx, ry), (r_maj, r_min), ang, 0, 360,
+                        float(0.48 * w_rbc), -1, lineType=cv2.LINE_AA)
+
+        interp = cv2.INTER_AREA if fov_int > out_w else cv2.INTER_LINEAR
+        if fov_int != out_w or fov_int != out_h:
+            opd_vp = cv2.resize(opd_crop, (out_w, out_h), interpolation=interp)
+            abs_vp = cv2.resize(abs_crop, (out_w, out_h), interpolation=interp)
+            sct_vp = cv2.resize(sct_crop, (out_w, out_h), interpolation=interp)
+        else:
+            opd_vp, abs_vp, sct_vp = opd_crop, abs_crop, sct_crop
+
+        return OpticalPathField(
+            opd=opd_vp,
+            absorb=np.maximum(abs_vp, np.float32(0.0)),
+            scatter=np.maximum(sct_vp, np.float32(0.0)),
+            scale=float(out_w) / float(fov_world),
+        )
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field without baked-in dark pedestal."""
+        full = self._render_vascular_gfp() if mode_id == 1 else self._render_cardiac_gfp()
+        saved_mode = self.mode
+        try:
+            self.mode = mode_id
+            vp = self._crop_fov(full)
+        finally:
+            self.mode = saved_mode
+        if vp.ndim == 3:
+            vp = cv2.cvtColor(vp, cv2.COLOR_BGR2GRAY)
+        # Subtract static 5-6 ADU background floor so SpectralChannelMixer adds sCMOS pedestal once
+        ped = np.float32(6.0 if mode_id == 1 else 5.0)
+        return np.maximum(vp.astype(np.float32) - ped, np.float32(0.0))
+
+    def _spectral_state_key(self) -> tuple:
+        return (
+            round(float(getattr(self, "_time", 0.0)), 6),
+            round(float(self.focal_plane - self.tissue_z), 4),
+            tuple(np.round(self.camera_offset, 3)),
+            int(self.current_objectiv),
+            int(self._isv_version),
+            int(self._edema_version),
+        )
+
+    def _apply_spectral_optics(
+        self,
+        raw_mixed: np.ndarray,
+        exposure: float,
+        intensity: float,
+        *,
+        is_dark: bool = False,
+    ) -> np.ndarray:
+        """3D-aware spectral optics: only blur mechanical tissue_z drift, preserving 3D Z-slicing."""
+        saved_fp = self.focal_plane
+        try:
+            self.focal_plane = 0.0
+            return super()._apply_spectral_optics(
+                raw_mixed, exposure, intensity, is_dark=is_dark
+            )
+        finally:
+            self.focal_plane = saved_fp
+
+    def _try_modular_snap(
+        self,
+        exposure: float,
+        intensity: float,
+    ) -> np.ndarray | None:
+        """3D-aware modular snap: preserves crisp per-layer 3D Z-focus through zebrafish larva."""
+        sd = self.state_devices
+        has_tx_dev = "TransmittedLED" in sd
+        has_epi_dev = "EpiLED" in sd
+        has_cond_dev = "Condenser" in sd
+        use_tx = bool(self._use_unified_transmitted or has_cond_dev or has_tx_dev)
+        if use_tx:
+            epi = sd.get("EpiLED") or {}
+            epi_label = epi.get("label") or epi.get("Label") or "Off"
+            epi_power = float(epi.get("power", 100.0)) / 100.0
+            epi_on = (epi_label not in ("Off", "", None)) and (epi_power > 0.0)
+            if has_tx_dev:
+                tx = sd.get("TransmittedLED") or {}
+                tx_label = tx.get("label") or tx.get("Label") or "Off"
+                tx_power = float(tx.get("power", 100.0)) / 100.0
+                tx_on = (tx_label not in ("Off", "", None)) and (tx_power > 0.0)
+            elif not has_epi_dev:
+                tx_power = 1.0
+                tx_on = (self.mode == 0)
+            else:
+                tx_power = 0.0
+                tx_on = False
+            if tx_on and not epi_on:
+                fields = self._render_transmitted_fields()
+                cond = sd.get("Condenser") or {}
+                modality = (
+                    cond.get("label")
+                    or cond.get("Label")
+                    or getattr(self, "_default_transmitted_modality", "brightfield")
+                )
+                dic_angle = float(cond.get("dic_angle", 45.0))
+                defocus_um = -float(self.tissue_z)
+                engine = self._get_transmitted_engine()
+                frame = engine.render(
+                    fields,
+                    modality=modality,
+                    defocus_um=defocus_um,
+                    dic_angle_deg=dic_angle,
+                    bg_level=float(getattr(self, "_transmitted_bg_level", 154.0)),
+                    illumination_power=tx_power * float(intensity),
+                    exposure_scale=float(exposure) / 50.0,
+                )
+                frame = self._apply_off_axis_lateral_shift(frame)
+                frame = self._apply_sample_rotation(frame)
+                return np.clip(frame, 0.0, 255.0).astype(np.uint8)
+        return super()._try_modular_snap(exposure, intensity)
 
     def _build_gfp_static(self, focal_key, mag):
         """Build cached uint8 static flk1-GFP vasculature + widefield glow

@@ -7,6 +7,7 @@ BACKEND_INFO = {
     "extra_devices": [],
     "specimen": "Bacterial colony plate (agar)",
     "modality": "Brightfield plate imaging",
+    "instrument_class": "colony_counter",
     "experiment_guide": (
         "A bacterial colony plate viewed from above. Count colonies on spread or "
         "streak plates, with optional blue-white screening (lacZ) or GFP "

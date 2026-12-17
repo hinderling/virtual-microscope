@@ -11,6 +11,7 @@ from virtual_microscope.sims.cell.normal import NormalCell
 from virtual_microscope.sims.cell.cycle import CellCycleNormal
 from virtual_microscope.sims.cell.cycle_manager import CellCycleManager
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
 import cv2
 
 
@@ -79,6 +80,15 @@ class ScatteredCellSim(SimBase):
         self._resolve_initial_overlaps()
         self._init_numpy_arrays()
         self._step_count = 0
+
+        # Modular rig optics declarations (Phase default + FPbase DAPI/mScarlet3)
+        self._default_transmitted_modality = "phase"
+        self._transmitted_bg_level = 136.0
+        self._sample_fluorophores = [
+            SampleFluorophore("dapi", 1, "DAPI"),
+            SampleFluorophore("actin", 2, "mScarlet3"),
+        ]
+        self._tx_fields_cache = None
 
         # Initialize cell cycle manager if using cell cycle cells
         self.cycle_manager: Optional[CellCycleManager] = None
@@ -371,6 +381,8 @@ class ScatteredCellSim(SimBase):
         """
         if self.cell_type != "optogenetic":
             return
+        if mask is None or not np.any(mask):
+            return
 
         offset = tuple(self.camera_offset)
 
@@ -382,6 +394,7 @@ class ScatteredCellSim(SimBase):
         for i, cell in enumerate(self._cells):
             self.radii[i] = cell.r
             self.velocities[i] = cell.vel
+        self._tx_fields_cache = None
 
 
     def apply_drug(self, concentration: float, drug_type: str = "growth") -> None:
@@ -398,6 +411,7 @@ class ScatteredCellSim(SimBase):
             self.base_radii[i] = cell.base_r
             self.radii[i] = cell.r
             self.areas[i] = cell.area0
+        self._tx_fields_cache = None
 
     
     def _handle_mask(self, mask: np.ndarray) -> None:
@@ -407,6 +421,52 @@ class ScatteredCellSim(SimBase):
         elif self.cell_type == "drug":
             if np.any(mask):
                 self.apply_drug(self.concentration, self.drug_type)
+
+    def _render_transmitted_fields(self):
+        """Return cached viewport-space OpticalPathField for unified condenser optics."""
+        cache_key = (
+            int(self._step_count),
+            tuple(np.round(self.camera_offset, 3)),
+            int(self.current_objectiv),
+        )
+        cached = getattr(self, "_tx_fields_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+
+        scale = float(self.current_objectiv) / 10.0
+        fields = self.renderer.render_transmitted_fields(
+            self._cells,
+            camera_offset=tuple(self.camera_offset),
+            focal_plane=0.0,
+            world_size=(self.width, self.height),
+            scale=scale,
+        )
+        self._tx_fields_cache = (cache_key, fields)
+        return fields
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field with FLUO_BG pedestal removed."""
+        for cell in self._cells:
+            self._update_cell_fluorescence(cell, mode_id)
+        if self.cell_type == "cycle":
+            img = self.renderer.render_cell_cycle(
+                self._cells, mode_id,  # type: ignore
+                tuple(self.camera_offset),
+                0.0,
+            )
+        else:
+            img = self.renderer.render_cells(
+                self._cells, mode_id,  # type: ignore
+                tuple(self.camera_offset),
+                0.0,
+                world_size=(self.width, self.height),
+            )
+        if img.ndim == 3:
+            img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        return np.maximum(
+            img.astype(np.float32) - np.float32(self.renderer.FLUO_BG),
+            np.float32(0.0),
+        )
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
         """Render the current cell state for the given channel mode.
@@ -494,3 +554,4 @@ class ScatteredCellSim(SimBase):
         self._resolve_initial_overlaps()
         self._init_numpy_arrays()
         self._step_count = 0
+        self._tx_fields_cache = None

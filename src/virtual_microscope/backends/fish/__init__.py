@@ -44,7 +44,7 @@ def create_sim(
     internal_scale=4,
 ) -> FishSim:
     """Create a FishSim for clinical interphase FISH probe imaging."""
-    return FishSim(
+    sim = FishSim(
         n_cells=n_cells,
         width=width,
         height=height,
@@ -56,6 +56,13 @@ def create_sim(
         internal_scale=internal_scale,
         textured_nuclei=True,
     )
+    sim._fish_init_kwargs = {
+        "locus_copies": locus_copies,
+        "amplified_fraction": amplified_fraction,
+        "deleted_fraction": deleted_fraction,
+        "amplified_copies_range": amplified_copies_range,
+    }
+    return sim
 
 
 def setup_fish(

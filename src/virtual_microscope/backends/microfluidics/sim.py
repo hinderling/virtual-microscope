@@ -41,6 +41,8 @@ import numpy as np
 import cv2
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 
 def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
@@ -122,8 +124,17 @@ class MicrofluidicsSim(SimBase):
 
         # Render caches (static PDMS substrate, walls, traps, textures, vignette)
         self._bf_static_cache = None
+        self._tx_static_cache = None
         self._nuc_static_cache = None
         self._grad_static_cache = None
+
+        # Modular rig optics declarations (TransmittedOpticsEngine + FPbase spectral mixing)
+        self._default_transmitted_modality = "phase"
+        self._transmitted_bg_level = 148.0
+        self._sample_fluorophores = [
+            SampleFluorophore("dapi", 1, "DAPI"),
+            SampleFluorophore("fluorescein", 2, "FITC"),
+        ]
         self._vignette_cache: dict = {}
         self._cell_tile_cache: dict = {}
         self._rendered_viewport_ready = False
@@ -2192,6 +2203,297 @@ class MicrofluidicsSim(SimBase):
                     "x": float(self._cell_x[i]),
                     "y": float(self._cell_y[i]),
                 })
+
+    # ── Modular Rig Optics Hooks ──
+
+    def _build_tx_static(self, x0: float, y0: float, fov_world: float,
+                         out_h: int, out_w: int, scale: float):
+        """Build & cache static physical PDMS refractive-index step, beveled walls,
+        rounded trapping pillars, molding micro-roughness, and embedded dust specks."""
+        key = (round(x0, 2), round(y0, 2), round(fov_world, 2), out_h, out_w)
+        if self._tx_static_cache is not None and self._tx_static_cache[0] == key:
+            return self._tx_static_cache[1]
+
+        pdms_mask, wall_top_px, wall_bot_px = self._build_pdms_mask(
+            x0, y0, fov_world, out_h, out_w, scale
+        )
+        # Smooth beveled PDMS refractive-index step (n_PDMS=1.41 vs n_water=1.33 -> opd ~ 1.35)
+        m_bevel = _fast_blur(pdms_mask, 0.85 * scale)
+        wall_edge = np.float32(4.0) * m_bevel * (np.float32(1.0) - m_bevel)
+
+        opd = np.float32(1.35) * m_bevel
+        absorb = np.float32(0.03) * m_bevel + np.float32(0.24) * wall_edge
+        scatter = np.float32(0.46) * wall_edge
+
+        # Subtle secondary out-of-focus PDMS molding shelf line (~14 world px outside wall)
+        py = np.arange(out_h, dtype=np.float32)[:, None]
+        d_top_outer = (wall_top_px[None, :] - py) / max(scale, 1e-3)
+        d_bot_outer = (py - wall_bot_px[None, :]) / max(scale, 1e-3)
+        shelf = (
+            np.exp(-0.5 * ((d_top_outer - 14.5) / 3.2) ** 2)
+            + np.exp(-0.5 * ((d_bot_outer - 14.5) / 3.2) ** 2)
+        ).astype(np.float32)
+        opd += np.float32(0.055) * shelf
+
+        # Fine PDMS elastomer molding micro-roughness + clean aqueous lumen
+        pdms_tex = self._sample_world_map(
+            self._pdms_tex_world, x0, y0, fov_world, out_h, out_w
+        )
+        opd += pdms_tex * (np.float32(0.004) + np.float32(0.011) * pdms_mask)
+
+        # Embedded PDMS dust specks & channel flecks
+        speck_sharp = np.zeros((out_h, out_w), dtype=np.float32)
+        speck_blur = np.zeros((out_h, out_w), dtype=np.float32)
+        for sx, sy, sr, sd, sb in self._pdms_specks:
+            px, py_s = (sx - x0) * scale, (sy - y0) * scale
+            rp = sr * scale
+            if -rp - 6 < px < out_w + rp + 6 and -rp - 6 < py_s < out_h + rp + 6:
+                dst = speck_blur if sb > 1.5 else speck_sharp
+                cv2.circle(
+                    dst,
+                    (int(round(px * 4)), int(round(py_s * 4))),
+                    max(1, int(round(rp * 4))),
+                    float(sd) / 45.0, -1, cv2.LINE_AA, shift=2,
+                )
+        for fx, fy, fr, fd in self._ch_specks:
+            px, py_s = (fx - x0) * scale, (fy - y0) * scale
+            rp = fr * scale
+            if -rp - 4 < px < out_w + rp + 4 and -rp - 4 < py_s < out_h + rp + 4:
+                cv2.circle(
+                    speck_sharp,
+                    (int(round(px * 4)), int(round(py_s * 4))),
+                    max(1, int(round(rp * 4))),
+                    float(fd) / 45.0, -1, cv2.LINE_AA, shift=2,
+                )
+        if np.any(speck_sharp > 0.0):
+            sp_s = _fast_blur(speck_sharp, 0.70 * scale)
+            opd += np.float32(0.32) * sp_s
+            absorb += np.float32(0.22) * sp_s
+            scatter += np.float32(0.42) * sp_s
+        if np.any(speck_blur > 0.0):
+            sp_b = _fast_blur(speck_blur, 2.2 * scale)
+            opd += np.float32(0.22) * sp_b
+            absorb += np.float32(0.14) * sp_b
+            scatter += np.float32(0.24) * sp_b
+
+        np.clip(opd, 0.0, None, out=opd)
+        np.clip(absorb, 0.0, None, out=absorb)
+        np.clip(scatter, 0.0, None, out=scatter)
+        ch_allow = (1.0 - 0.88 * pdms_mask).astype(np.float32)
+
+        result = (opd, absorb, scatter, ch_allow)
+        self._tx_static_cache = (key, result)
+        return result
+
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Return viewport-space physical OpticalPathField for PDMS channel + flowing cells."""
+        x0, y0, fov_world, out_h, out_w, scale = self._current_fov()
+        opd_s, abs_s, scat_s, ch_allow = self._build_tx_static(
+            x0, y0, fov_world, out_h, out_w, scale
+        )
+        opd = opd_s.copy()
+        absorb = abs_s.copy()
+        scatter = scat_s.copy()
+
+        sy0, sy1 = self._channel_y_slice(y0, out_h, scale, pad_world=18.0)
+        band_h = sy1 - sy0
+        if band_h > 0:
+            ch_band = ch_allow[sy0:sy1, :]
+            margin_px = 24.0 * scale
+            mov_items = []
+            stat_items = []
+            for i in range(self.n_cells):
+                px = (self._cell_x[i] - x0) * scale
+                py = (self._cell_y[i] - y0) * scale - sy0
+                if -margin_px <= px <= out_w + margin_px and -margin_px <= py <= band_h + margin_px:
+                    speed_i = math.hypot(float(self._cell_vx[i]), float(self._cell_vy[i]))
+                    is_slow = self._cell_trapped[i] or speed_i < 0.35 * max(float(self.flow_speed), 0.1)
+                    (stat_items if is_slow else mov_items).append((i, px, py))
+
+            tile = self._get_cell_tile(scale)
+            tile_n = tile.shape[0]
+            streak_sigma = self._flow_streak_sigma(scale, getattr(self, "_current_exposure", 50.0))
+
+            def _rasterize_cells(group):
+                if not group:
+                    return None
+                dome_u8 = np.zeros((band_h, out_w), dtype=np.uint8)
+                mask_u8 = np.zeros((band_h, out_w), dtype=np.uint8)
+                rim_u8 = np.zeros((band_h, out_w), dtype=np.uint8)
+                nuc_u8 = np.zeros((band_h, out_w), dtype=np.uint8)
+                nl_u8 = np.zeros((band_h, out_w), dtype=np.uint8)
+                dead_u8 = np.zeros((band_h, out_w), dtype=np.uint8)
+                tex_field = np.zeros((band_h, out_w), dtype=np.float32)
+
+                rim_thick = max(1, int(round(1.05 * scale)))
+                dome_levels = ((1.0, 96), (0.80, 172), (0.58, 226), (0.36, 255))
+                any_nl = False
+                any_dead = False
+                y0_b = y0 + sy0 / scale
+
+                for i, px, py in group:
+                    r_px = max(2.2, float(self._cell_radius[i]) * scale)
+                    aspect = self._cell_elongation(i)
+                    if not self._cell_alive[i]:
+                        any_dead = True
+                        pts_d, _, _ = self._cell_polygon(i, px, py, r_px * 1.15, aspect, x0, y0_b, scale)
+                        cv2.fillPoly(dead_u8, [np.rint(pts_d * 4.0).astype(np.int32)], 200,
+                                     lineType=cv2.LINE_AA, shift=2)
+                        continue
+
+                    pts, ax_l, ax_s = self._cell_polygon(i, px, py, r_px, aspect, x0, y0_b, scale)
+                    anchor = pts.mean(axis=0).astype(np.float32)
+                    pts_s = np.rint(pts * 4.0).astype(np.int32)
+                    cv2.fillPoly(mask_u8, [pts_s], 255, lineType=cv2.LINE_AA, shift=2)
+                    cv2.polylines(rim_u8, [pts_s], True, 255, rim_thick, lineType=cv2.LINE_AA, shift=2)
+                    for sc, lv in dome_levels:
+                        sp = pts_s if sc == 1.0 else np.rint((anchor + sc * (pts - anchor)) * 4.0).astype(np.int32)
+                        cv2.fillPoly(dome_u8, [sp], lv, lineType=cv2.LINE_AA, shift=2)
+
+                    strain_i = float(self._cell_trap_strain[i])
+                    ang_i = float(self._cell_deform_angle[i])
+                    shift_px = float(self._cell_nuc_shift[i]) * r_px
+                    nox = px + float(self._nuc_offset_x[i]) * ax_l * 0.6 + shift_px * math.cos(ang_i)
+                    noy = py + float(self._nuc_offset_y[i]) * ax_s * 0.6 + shift_px * math.sin(ang_i)
+                    nr_lf = max(1.0, ax_l * 0.46 * (1.0 + 0.24 * strain_i))
+                    nr_sf = max(1.0, ax_s * 0.46 * (1.0 - 0.16 * strain_i))
+                    cv2.ellipse(
+                        nuc_u8,
+                        (int(round(nox * 4.0)), int(round(noy * 4.0))),
+                        (max(2, int(round(nr_lf * 4.0))), max(2, int(round(nr_sf * 4.0)))),
+                        float(np.degrees(ang_i)), 0, 360, 255, -1, cv2.LINE_AA, shift=2,
+                    )
+                    for ang_nl, dist_nl, rfrac_nl in self._cell_nucleoli[i]:
+                        nl_r = rfrac_nl * min(ax_l, ax_s) * 0.55
+                        if nl_r >= 0.7:
+                            any_nl = True
+                            nlx = nox + np.cos(ang_nl) * dist_nl * nr_lf
+                            nly = noy + np.sin(ang_nl) * dist_nl * nr_sf
+                            cv2.circle(
+                                nl_u8,
+                                (int(round(nlx * 4)), int(round(nly * 4))),
+                                max(1, int(round(nl_r * 4))), 255, -1, cv2.LINE_AA, shift=2,
+                            )
+
+                    bx0 = max(0, int(np.floor(pts[:, 0].min())) - 1)
+                    by0 = max(0, int(np.floor(pts[:, 1].min())) - 1)
+                    bx1 = min(out_w, int(np.ceil(pts[:, 0].max())) + 2)
+                    by1 = min(band_h, int(np.ceil(pts[:, 1].max())) + 2)
+                    if bx1 > bx0 and by1 > by0:
+                        ox = int(self._cell_tex_off[i, 0] * tile_n)
+                        oy = int(self._cell_tex_off[i, 1] * tile_n)
+                        ix = (np.arange(bx0, bx1) - int(round(px)) + ox) % tile_n
+                        iy = (np.arange(by0, by1) - int(round(py)) + oy) % tile_n
+                        tex_field[by0:by1, bx0:bx1] = tile[iy[:, None], ix[None, :]]
+
+                inv255 = np.float32(1.0 / 255.0)
+                mask_f = _fast_blur(mask_u8.astype(np.float32) * inv255, 0.34 * scale)
+                dome_f = _fast_blur(dome_u8.astype(np.float32) * inv255, 0.70 * scale) * mask_f
+                rim_f = _fast_blur(rim_u8.astype(np.float32) * inv255, 0.30 * scale)
+                nuc_f = _fast_blur(nuc_u8.astype(np.float32) * inv255, 0.48 * scale) * mask_f
+                nuc_rim = np.clip(_fast_blur(nuc_f, 0.70 * scale) - nuc_f, 0.0, None)
+                gran = tex_field * dome_f
+
+                c_opd = (
+                    np.float32(0.24) * mask_f
+                    + np.float32(0.50) * dome_f
+                    + np.float32(0.14) * rim_f
+                    + np.float32(0.16) * nuc_f
+                    + np.float32(0.12) * nuc_rim
+                    + np.float32(0.10) * gran
+                )
+                c_abs = (
+                    np.float32(0.06) * dome_f
+                    + np.float32(0.16) * rim_f
+                    + np.float32(0.09) * nuc_rim
+                    + np.float32(0.09) * np.clip(gran, 0.0, None)
+                )
+                c_scat = (
+                    np.float32(0.32) * rim_f
+                    + np.float32(0.16) * nuc_rim
+                    + np.float32(0.28) * np.abs(gran)
+                )
+                if any_nl:
+                    nl_f = _fast_blur(nl_u8.astype(np.float32) * inv255, 0.32 * scale) * mask_f
+                    c_opd += np.float32(0.26) * nl_f
+                    c_abs += np.float32(0.18) * nl_f
+                    c_scat += np.float32(0.32) * nl_f
+                if any_dead:
+                    dead_f = _fast_blur(dead_u8.astype(np.float32) * inv255, 0.70 * scale)
+                    c_opd += np.float32(0.22) * dead_f
+                    c_abs += np.float32(0.06) * dead_f
+                    c_scat += np.float32(0.14) * dead_f
+                return c_opd, c_abs, c_scat
+
+            # Fluid-borne laminar micro-debris streaking in Poiseuille flow
+            if hasattr(self, "_debris_x"):
+                deb_layer = np.zeros((band_h, out_w), dtype=np.float32)
+                exp_fac = max(0.0, float(getattr(self, "_current_exposure", 50.0)) / 50.0)
+                any_deb = False
+                for k in range(len(self._debris_x)):
+                    dx_w = float(self._debris_x[k])
+                    dy_w = float(self._debris_y[k])
+                    px_d = (dx_w - x0) * scale
+                    py_d = (dy_w - y0) * scale - sy0
+                    if -14.0 <= px_d <= out_w + 14.0 and -6.0 <= py_d <= band_h + 6.0:
+                        vx_d, vy_d = self._flow_velocity(dx_w, dy_w)
+                        sl_x = vx_d * exp_fac * 0.52 * scale
+                        sl_y = vy_d * exp_fac * 0.52 * scale
+                        amp_d = (float(self._debris_amp[k]) / 45.0) / (1.0 + 0.16 * math.hypot(sl_x, sl_y))
+                        p0 = (int(round((px_d - 0.5 * sl_x) * 4)), int(round((py_d - 0.5 * sl_y) * 4)))
+                        p1 = (int(round((px_d + 0.5 * sl_x) * 4)), int(round((py_d + 0.5 * sl_y) * 4)))
+                        rad_d = max(1, int(round(float(self._debris_r[k]) * scale)))
+                        cv2.line(deb_layer, p0, p1, amp_d, rad_d, cv2.LINE_AA, shift=2)
+                        any_deb = True
+                if any_deb:
+                    deb_soft = _fast_blur(deb_layer, 0.55 * scale) * ch_band
+                    opd[sy0:sy1, :] += np.float32(0.32) * deb_soft
+                    absorb[sy0:sy1, :] += np.float32(0.18) * deb_soft
+                    scatter[sy0:sy1, :] += np.float32(0.45) * deb_soft
+
+            for items, apply_streak in ((mov_items, True), (stat_items, False)):
+                res = _rasterize_cells(items)
+                if res is None:
+                    continue
+                c_opd, c_abs, c_scat = res
+                if apply_streak and streak_sigma >= 0.25:
+                    c_opd = self._horizontal_blur(c_opd, streak_sigma)
+                    c_abs = self._horizontal_blur(c_abs, streak_sigma)
+                    c_scat = self._horizontal_blur(c_scat, streak_sigma)
+                opd[sy0:sy1, :] += c_opd * ch_band
+                absorb[sy0:sy1, :] += c_abs * ch_band
+                scatter[sy0:sy1, :] += c_scat * ch_band
+
+        np.clip(opd, 0.0, None, out=opd)
+        np.clip(absorb, 0.0, None, out=absorb)
+        np.clip(scatter, 0.0, None, out=scatter)
+        return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=scale)
+
+    def _spectral_state_key(self) -> tuple:
+        return super()._spectral_state_key() + (
+            round(float(self.time), 6),
+            bool(self.has_gradient),
+            bool(self._perfusion_active),
+        )
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field without baked dark floor or double defocus."""
+        if mode_id in (1, 2):
+            x0, y0, fov_world, out_h, out_w, scale = self._current_fov()
+            saved_fp = self.focal_plane
+            try:
+                # Let SimBase._apply_spectral_optics apply global defocus once
+                self.focal_plane = self.tissue_z
+                if mode_id == 1:
+                    raw = self._render_nuc_view(x0, y0, fov_world, out_h, out_w, scale).astype(np.float32)
+                    floor = np.float32(4.2)
+                else:
+                    raw = self._render_grad_view(x0, y0, fov_world, out_h, out_w, scale).astype(np.float32)
+                    floor = np.float32(3.8)
+            finally:
+                self.focal_plane = saved_fp
+            return np.maximum(raw - floor, np.float32(0.0))
+        return super()._render_raw_fluo_channel(mode_id)
 
     def _render_for_mode(self, mode):
         """Render directly into viewport resolution for the active FOV & objective."""

@@ -53,6 +53,7 @@ import cv2
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.backends.pollen_tube.render import PollenTubeRenderer
 
 
@@ -276,6 +277,13 @@ class PollenTubeSim(SimBase):
         # ── Viewport-space renderer & fast optics ──────────────────
         self._renderer = PollenTubeRenderer(world_size, world_size, seed=seed)
         self._noise_rng = np.random.default_rng(seed + 4099)
+
+        # Modular rig optics declarations (RGB Brightfield default + FPbase GCaMP6f)
+        self._default_transmitted_modality = "brightfield"
+        self._transmitted_bg_level = 164.0
+        self._sample_fluorophores = [
+            SampleFluorophore("calcium", 1, "GCaMP6f", relative_brightness=1.35),
+        ]
 
         # Keep real OpticalPipeline instances for PSF, vignetting, and full
         # SimBase compatibility (photobleaching, AO, STED, chromatic, etc.).
@@ -592,6 +600,7 @@ class PollenTubeSim(SimBase):
                 self._ungerm_y[idx_u] = uy
         self._renderer._static_bf_cache = None
         self._renderer._static_ca_cache = None
+        self._renderer._static_opt_cache = None
         self._length = np.linalg.norm(
             np.stack([self._tip_x - self._grain_x, self._tip_y - self._grain_y]),
             axis=0,
@@ -613,6 +622,17 @@ class PollenTubeSim(SimBase):
         y0 = max(0.0, min(cy_world - half, float(self.height) - fov_world))
         scale = out_w / fov_world
         return (x0, y0), scale, (out_h, out_w)
+
+    def _render_transmitted_fields(self):
+        """Return viewport-space physical OpticalPathField with golden-amber rgb_absorb."""
+        origin, scale, shape = self._viewport_params()
+        return self._renderer.render_transmitted_fields(self, origin, scale, shape)
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field without sCMOS read noise."""
+        origin, scale, shape = self._viewport_params()
+        raw = self._renderer.render_calcium(self, origin, scale, shape).astype(np.float32)
+        return np.maximum(raw - np.float32(self._renderer.FLUO_BG), np.float32(0.0))
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
         origin, scale, shape = self._viewport_params()

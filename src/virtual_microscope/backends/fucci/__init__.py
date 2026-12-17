@@ -35,7 +35,7 @@ from virtual_microscope._init_standard import load_cfg
 
 def create_sim(n_cells=60, seed=42, g1_duration=30, s_duration=15, g2_duration=10, m_duration=8, division_on_m=True, width=512, height=512, internal_scale=4) -> FucciSim:
     """Create a FucciSim for FUCCI cell cycle imaging."""
-    return FucciSim(
+    sim = FucciSim(
         n_cells=n_cells,
         width=width,
         height=height,
@@ -47,6 +47,14 @@ def create_sim(n_cells=60, seed=42, g1_duration=30, s_duration=15, g2_duration=1
         internal_scale=internal_scale,
         textured_nuclei=True,
     )
+    sim._fucci_init_kwargs = dict(
+        g1_duration=g1_duration,
+        s_duration=s_duration,
+        g2_duration=g2_duration,
+        m_duration=m_duration,
+        division_on_m=division_on_m,
+    )
+    return sim
 
 
 def setup_fucci(n_cells=60, seed=42, g1_duration=30, s_duration=15, g2_duration=10, m_duration=8, division_on_m=True, **kwargs):

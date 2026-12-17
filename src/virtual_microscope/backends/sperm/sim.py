@@ -39,6 +39,7 @@ import numpy as np
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.backends.sperm.render import SpermRenderer
 
 
@@ -144,6 +145,13 @@ class SpermSim(SimBase):
 
         self._renderer = SpermRenderer(seed=seed)
 
+        # Modular rig optics declarations (Phase default + FPbase DAPI)
+        self._default_transmitted_modality = "phase"
+        self._transmitted_bg_level = float(self._renderer.PHASE_BG)
+        self._sample_fluorophores = [
+            SampleFluorophore("dapi", 1, "DAPI", relative_brightness=2.20),
+        ]
+
         # Optical pipelines handle PSF (+ optional AO/STED/bleach hooks).
         # Fast camera shot+read noise is applied in _finalize_output.
         self._pipeline[0] = OpticalPipeline(
@@ -233,6 +241,17 @@ class SpermSim(SimBase):
         y0 = max(0.0, min(cy_world - half, float(self.height) - fov_world))
         scale = out_w / fov_world
         return (x0, y0), scale, (out_h, out_w)
+
+    def _render_transmitted_fields(self):
+        """Return viewport-space physical OpticalPathField for unified condenser optics."""
+        origin, scale, shape = self._viewport_params()
+        return self._renderer.render_transmitted_fields(self, origin, scale, shape)
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field without sCMOS read noise."""
+        origin, scale, shape = self._viewport_params()
+        raw = self._renderer.render_dapi(self, origin, scale, shape).astype(np.float32)
+        return np.maximum(raw - np.float32(self._renderer.DAPI_BG), np.float32(0.0))
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
         """Render directly into viewport pixels for the requested channel mode.

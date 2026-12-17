@@ -36,6 +36,8 @@ import numpy as np
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 
 def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
@@ -59,6 +61,8 @@ class SPTSim(SimBase):
     """Single-particle tracking simulation with widefield & TIRF optics."""
 
     continuous = True
+    instrument_class: str = "compound_microscope"
+    supports_transmitted: bool = False
 
     PX_SCALE = 0.1  # µm per world pixel
 
@@ -107,6 +111,17 @@ class SPTSim(SimBase):
         )
 
         self.world_pixel_size_um = 0.1  # 0.1 µm per world pixel (SPT nanoscale)
+        self.supports_transmitted = False
+        self.sample_capabilities = {
+            "instrument_class": "compound_microscope",
+            "supports_transmitted": False,
+            "supports_tirf": True,
+        }
+        self._default_transmitted_modality = "brightfield"
+        self._transmitted_bg_level = 162.0
+        self._sample_fluorophores = [
+            SampleFluorophore("molecules", 0, "TagGFP2"),
+        ]
         self._noise_rng = np.random.default_rng(seed + 9999)
         self._bg_rng = np.random.default_rng(seed + 54321)
         self._step_count = 0
@@ -628,7 +643,7 @@ class SPTSim(SimBase):
         return x0_w, y0_w, fov_world, scale_x, scale_y
 
     def _render_viewport_float(
-        self, mode: int, exposure: float, intensity: float
+        self, mode: int, exposure: float, intensity: float, *, raw_only: bool = False
     ) -> np.ndarray:
         """Render full physical viewport signal + optics + EMCCD/sCMOS readout."""
         out_h, out_w = self.viewport_height, self.viewport_width
@@ -796,6 +811,9 @@ class SPTSim(SimBase):
             optical = emit_buf + bg
 
         # ── 3. Illumination spatial profile (vignette + subtle TIRF fringes) ─
+        if raw_only:
+            return np.maximum(optical, np.float32(0.0))
+
         illum = self._get_illumination_map(mode, out_h, out_w)
         optical *= illum
 
@@ -872,6 +890,43 @@ class SPTSim(SimBase):
                 return
         super()._update_mode()
 
+    def _is_tirf_illumination(self) -> bool:
+        """True when an Illumination device is explicitly set to TIRF."""
+        illum = self.state_devices.get("Illumination")
+        if illum is None:
+            return False
+        label = str(illum.get("label", illum.get("Label", ""))).strip().lower()
+        return label == "tirf"
+
+    def get_sample_fluorophores(self) -> list:
+        """Declare TagGFP2 single-molecule fluorophore (TIRF mode 1 if Illumination=TIRF)."""
+        mode_id = 1 if self._is_tirf_illumination() else 0
+        return [SampleFluorophore("molecules", mode_id, "TagGFP2")]
+
+    def _spectral_state_key(self) -> tuple:
+        """Include TIRF vs Widefield optical path in the spectral field cache key."""
+        return super()._spectral_state_key() + (int(self._is_tirf_illumination()),)
+
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Clean empty glass coverslip (transparent single molecules have ~0 transmitted contrast)."""
+        h, w = self.viewport_height, self.viewport_width
+        zeros = np.zeros((h, w), dtype=np.float32)
+        return OpticalPathField(
+            opd=zeros,
+            absorb=zeros,
+            scatter=zeros,
+            scale=float(self.current_objectiv) / 10.0,
+        )
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean pre-noise float32 single-molecule photon field for spectral mixing."""
+        return self._render_viewport_float(
+            mode_id,
+            getattr(self, "_current_exposure", 50.0),
+            1.0,
+            raw_only=True,
+        )
+
     def snap_frame(
         self, mask=None, exposure: float = 50.0, intensity: float = 1.0, **kwargs
     ) -> np.ndarray:
@@ -883,6 +938,11 @@ class SPTSim(SimBase):
         self._auto_step_tick()
         self._snap_count += 1
         self._current_exposure = float(exposure)
+
+        modular_out = self._try_modular_snap(exposure, intensity)
+        if modular_out is not None:
+            return modular_out
+
         return self._render_viewport_float(self.mode, exposure, intensity)
 
     def _render_for_mode(self, mode: int) -> np.ndarray:

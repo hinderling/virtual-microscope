@@ -300,6 +300,14 @@ class GelDocSim:
         Output camera image dimensions.
     """
 
+    instrument_class: str = "gel_doc"
+    supports_transmitted: bool = False
+    sample_capabilities: dict = {
+        "instrument_class": "gel_doc",
+        "supports_transmitted": False,
+        "supports_epi": False,
+    }
+
     def __init__(
         self,
         n_lanes: int = 8,

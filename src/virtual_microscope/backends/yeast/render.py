@@ -678,6 +678,205 @@ class YeastRenderer:
 
         return np.clip(img, 0.0, 255.0)
 
+    def render_transmitted_fields(
+        self, sim, x0: float, y0: float, fov: float, h: int, w: int
+    ):
+        """Return viewport-space ``OpticalPathField`` for unified condenser optics."""
+        from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
+
+        scale = w / float(fov)
+        coarse = self._sample_tile_world(
+            self._pad_tile, _PAD_TILE_UM, x0, y0, scale, h, w
+        )
+        fine = self._sample_tile_world(
+            self._pad_fine_tile, _PAD_TILE_UM, x0, y0, scale, h, w
+        )
+        opd = (0.010 * coarse + 0.004 * fine).astype(np.float32)
+        absorb = np.zeros((h, w), dtype=np.float32)
+        scatter = np.zeros((h, w), dtype=np.float32)
+
+        indices = self._visible_cells(sim, x0, y0, fov)
+        if len(indices) == 0:
+            return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=float(scale))
+
+        geom = self._collect_geometry(sim, indices, x0, y0, scale)
+        hi_res = geom["hi_res"]
+        dome_scales = _DOME_SCALES_HI if hi_res else _DOME_SCALES_LO
+        dome_levels = _DOME_LEVELS_HI if hi_res else _DOME_LEVELS_LO
+
+        dome_u8 = np.zeros((h, w), dtype=np.uint8)
+        mask_u8 = np.zeros((h, w), dtype=np.uint8)
+        dead_u8 = np.zeros((h, w), dtype=np.uint8)
+        wall_u8 = np.zeros((h, w), dtype=np.uint8)
+        neck_u8 = np.zeros((h, w), dtype=np.uint8)
+        pc_u8 = np.zeros((h, w), dtype=np.uint8)
+
+        live_outer: list[np.ndarray] = []
+        live_inset: list[np.ndarray] = []
+        tiny_bud_inset: list[np.ndarray] = []
+        live_pcs: list[float] = []
+        dead_polys: list[np.ndarray] = []
+        shell_polys: list[list[np.ndarray]] = [[] for _ in dome_scales]
+
+        for (_, mx, my, a_px, b_px, ori, pc, is_dead, _, taper, wamp, wph, _zoff) in geom["mothers"]:
+            pts_f = _ellipse_pts_float(mx, my, a_px, b_px, ori, hi_res, taper, wamp, wph)
+            outer = _to_fixed(pts_f)
+            if is_dead:
+                dead_polys.append(outer)
+                continue
+            live_outer.append(outer)
+            live_inset.append(_scaled_fixed(pts_f, mx, my, 0.94))
+            live_pcs.append(float(np.clip(pc, 0.40, 1.0)))
+            shell_polys[0].append(outer)
+            for s_idx in range(1, len(dome_scales)):
+                shell_polys[s_idx].append(_scaled_fixed(pts_f, mx, my, dome_scales[s_idx]))
+
+        for (_, bx, by, ba_px, bb_px, bori, pc, is_dead, _, bsize, wamp, wph, _zoff) in geom["buds"]:
+            if bb_px < 0.45:
+                continue
+            pts_f = _ellipse_pts_float(bx, by, ba_px, bb_px, bori, hi_res, 0.08, wamp, wph)
+            outer = _to_fixed(pts_f)
+            if is_dead:
+                dead_polys.append(outer)
+                continue
+            live_outer.append(outer)
+            if bsize < 0.25:
+                tiny_bud_inset.append(_scaled_fixed(pts_f, bx, by, 0.95))
+            else:
+                live_inset.append(_scaled_fixed(pts_f, bx, by, 0.94))
+            live_pcs.append(float(np.clip(pc, 0.40, 1.0)))
+            shell_polys[0].append(outer)
+            for s_idx in range(1, len(dome_scales)):
+                shell_polys[s_idx].append(_scaled_fixed(pts_f, bx, by, dome_scales[s_idx]))
+
+        # Bud-neck bridge & dense chitin constriction
+        neck_thick = max(1, int(round(0.20 * scale)))
+        for (nx, ny, bang, nhw_px, _bsize, is_dead) in geom["necks"]:
+            if is_dead or nhw_px < 0.65:
+                continue
+            ca, sa = float(np.cos(bang)), float(np.sin(bang))
+            pa, pb = -sa * nhw_px * 0.72, ca * nhw_px * 0.72
+            ax_len = max(0.7, min(nhw_px * 0.62, 0.34 * scale))
+            n_quad = np.array([
+                [nx - ca * ax_len - pa, ny - sa * ax_len - pb],
+                [nx + ca * ax_len - pa, ny + sa * ax_len - pb],
+                [nx + ca * ax_len + pa, ny + sa * ax_len + pb],
+                [nx - ca * ax_len + pa, ny - sa * ax_len + pb],
+            ], dtype=np.float32)
+            n_fixed = _to_fixed(n_quad)
+            cv2.fillPoly(mask_u8, [n_fixed], 255, lineType=cv2.LINE_AA, shift=_SHIFT)
+            cv2.fillPoly(dome_u8, [n_fixed], 150, lineType=cv2.LINE_AA, shift=_SHIFT)
+            px_v = -sa * nhw_px * 0.88
+            py_v = ca * nhw_px * 0.88
+            p1 = (int(round((nx - px_v) * _SHIFT_MULT)), int(round((ny - py_v) * _SHIFT_MULT)))
+            p2 = (int(round((nx + px_v) * _SHIFT_MULT)), int(round((ny + py_v) * _SHIFT_MULT)))
+            cv2.line(neck_u8, p1, p2, 255, thickness=neck_thick, lineType=cv2.LINE_AA, shift=_SHIFT)
+
+        if dead_polys:
+            _fill_polys_union(dead_u8, dead_polys, 255)
+            dead_f = fast_blur(dead_u8.astype(np.float32) / 255.0, max(0.4, 0.25 * scale))
+            dead_rim = np.zeros((h, w), dtype=np.uint8)
+            cv2.polylines(
+                dead_rim, dead_polys, True, 255, max(1, int(round(0.18 * scale))),
+                lineType=cv2.LINE_AA, shift=_SHIFT,
+            )
+            dead_rim_f = fast_blur(dead_rim.astype(np.float32) / 255.0, max(0.35, 0.20 * scale))
+            opd += 0.16 * dead_f + 0.12 * dead_rim_f
+            absorb += 0.02 * dead_f + 0.03 * dead_rim_f
+            scatter += 0.22 * dead_rim_f
+
+        if not live_outer:
+            return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=float(scale))
+
+        _fill_polys_union(mask_u8, live_outer, 255)
+        _fill_polys_values(pc_u8, live_outer, live_pcs)
+        for sc_polys, lv in zip(shell_polys, dome_levels):
+            _fill_polys_union(dome_u8, sc_polys, int(round(lv * 255.0)))
+
+        wall_thick = max(1, int(round(0.22 * scale)))
+        if live_inset:
+            cv2.polylines(
+                wall_u8, live_inset, True, 255, thickness=wall_thick,
+                lineType=cv2.LINE_AA, shift=_SHIFT,
+            )
+        if tiny_bud_inset:
+            cv2.polylines(
+                wall_u8, tiny_bud_inset, True, 215, thickness=max(1, int(round(0.16 * scale))),
+                lineType=cv2.LINE_AA, shift=_SHIFT,
+            )
+
+        mask_f = mask_u8.astype(np.float32) / 255.0
+        pc_f = pc_u8.astype(np.float32) / 255.0
+        T = fast_blur(dome_u8.astype(np.float32) / 255.0, max(0.48, 0.30 * scale)) * mask_f
+        wall_f = fast_blur(wall_u8.astype(np.float32) / 255.0, max(0.36, 0.15 * scale)) * np.clip(
+            fast_blur(mask_f, max(0.35, 0.14 * scale)) * 1.15, 0.0, 1.0
+        )
+        neck_f = fast_blur(neck_u8.astype(np.float32) / 255.0, max(0.35, 0.15 * scale))
+
+        # Lower-OPD internal vacuole pockets + faint tonoplast rim
+        vac_f = np.zeros((h, w), dtype=np.float32)
+        vac_rim_f = np.zeros((h, w), dtype=np.float32)
+        if geom["vacuoles"]:
+            vac_u8 = np.zeros((h, w), dtype=np.uint8)
+            vac_core_u8 = np.zeros((h, w), dtype=np.uint8)
+            vac_edge_u8 = np.zeros((h, w), dtype=np.uint8)
+            v_outer_polys = []
+            v_core_polys = []
+            v_vals = []
+            for (vx, vy, va_px, vb_px, vori, vstrength) in geom["vacuoles"]:
+                vpts_f = _ellipse_pts_float(vx, vy, va_px, vb_px, vori, hi_res)
+                v_outer_polys.append(_to_fixed(vpts_f))
+                v_core_polys.append(_scaled_fixed(vpts_f, vx, vy, 0.68))
+                v_vals.append(vstrength)
+            _fill_polys_values(vac_u8, v_outer_polys, v_vals)
+            _fill_polys_values(vac_core_u8, v_core_polys, v_vals)
+            cv2.polylines(
+                vac_edge_u8, v_outer_polys, True, 255,
+                thickness=max(1, int(round(0.14 * scale))),
+                lineType=cv2.LINE_AA, shift=_SHIFT,
+            )
+            v_outer = fast_blur(vac_u8.astype(np.float32) / 255.0, max(0.50, 0.30 * scale))
+            v_inner = fast_blur(vac_core_u8.astype(np.float32) / 255.0, max(0.60, 0.38 * scale))
+            vac_f = (0.58 * v_outer + 0.42 * v_inner) * mask_f
+            vac_rim_f = fast_blur(vac_edge_u8.astype(np.float32) / 255.0, max(0.45, 0.25 * scale)) * mask_f
+
+        tex = self._cyto_texture(x0, y0, scale, h, w)
+        cyto_region = mask_f * (1.0 - 0.80 * np.clip(vac_f, 0.0, 1.0))
+
+        # Ellipsoidal yeast OPD dome + elevated thick chitin cell wall (~0.90–1.10) + dense bud neck
+        opd += (
+            0.52 * mask_f * (0.72 + 0.28 * pc_f)
+            + 0.32 * T
+            + 0.30 * wall_f
+            + 0.24 * neck_f
+            - 0.30 * vac_f
+            + 0.06 * vac_rim_f
+            + 0.055 * tex * cyto_region
+        )
+        absorb += 0.045 * mask_f + 0.075 * wall_f + 0.06 * neck_f
+        scatter += 0.68 * wall_f + 0.55 * neck_f + 0.14 * cyto_region + 0.22 * vac_rim_f
+
+        # Subtle refractive cytoplasmic granules / lipid droplets
+        if geom["droplets"] and scale >= 3.0:
+            gran_u8 = np.zeros((h, w), dtype=np.uint8)
+            dr_g = max(1, int(round(0.15 * scale * _SHIFT_MULT)))
+            for (lx, ly, is_bright) in geom["droplets"]:
+                pt = (int(round(lx * _SHIFT_MULT)), int(round(ly * _SHIFT_MULT)))
+                cv2.circle(
+                    gran_u8, pt, dr_g, 255 if is_bright else 170, -1,
+                    lineType=cv2.LINE_AA, shift=_SHIFT,
+                )
+            gran_f = fast_blur(gran_u8.astype(np.float32) / 255.0, max(0.35, 0.14 * scale)) * cyto_region
+            opd += 0.18 * gran_f
+            scatter += 0.58 * gran_f
+
+        return OpticalPathField(
+            opd=opd,
+            absorb=absorb,
+            scatter=scatter,
+            scale=float(scale),
+        )
+
     # ── Channel 1: Calcofluor-White (Cell Wall + Septum Rings + Bud Scars) ──
 
     def render_calcofluor(

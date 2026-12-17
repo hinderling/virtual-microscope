@@ -32,7 +32,7 @@ from virtual_microscope._init_standard import load_cfg
 
 def create_sim(n_cells=60, seed=42, live_fraction=0.85, width=512, height=512, internal_scale=4) -> ViabilitySim:
     """Create a ViabilitySim for viability staining."""
-    return ViabilitySim(
+    sim = ViabilitySim(
         n_cells=n_cells,
         width=width,
         height=height,
@@ -44,6 +44,11 @@ def create_sim(n_cells=60, seed=42, live_fraction=0.85, width=512, height=512, i
         internal_scale=internal_scale,
         textured_nuclei=True,
     )
+    sim._viab_init_kwargs = {
+        "live_fraction": live_fraction,
+        "rng_seed": seed + 1000,
+    }
+    return sim
 
 
 def setup_viability(n_cells=60, seed=42, live_fraction=0.85, **kwargs):

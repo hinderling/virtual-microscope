@@ -20,6 +20,8 @@ import numpy as np
 import cv2
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 
 def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
@@ -93,6 +95,8 @@ class ReactionDiffusionSim(SimBase):
 
     continuous = True
     _default_temperature = 25.0
+    instrument_class: str = "compound_microscope"
+    supports_transmitted: bool = False
 
     # Preset parameter sets (standard Du=0.21, Dv=0.105).
     # Anchored to Pearson 1993 (Science 261) parameter atlas + xmorphia map.
@@ -204,6 +208,17 @@ class ReactionDiffusionSim(SimBase):
         self.steps_per_snap = int(steps_per_snap)
         self.noise_amplitude = float(noise_amplitude)
         self._seed = int(seed)
+        self.supports_transmitted = False
+        self.sample_capabilities = {
+            "instrument_class": "compound_microscope",
+            "supports_transmitted": False,
+        }
+        self._default_transmitted_modality = "brightfield"
+        self._transmitted_bg_level = 162.0
+        self._sample_fluorophores = [
+            SampleFluorophore("activator_u", 1, "TagGFP2"),
+            SampleFluorophore("inhibitor_v", 2, "mScarlet3"),
+        ]
 
         self._noise_rng = np.random.default_rng(self._seed + 7777)
         self._cam_rng = np.random.default_rng(self._seed + 31337)
@@ -941,6 +956,22 @@ class ReactionDiffusionSim(SimBase):
         scale = max(0.0, (float(exposure) / 50.0) * float(intensity))
         return np.clip(viewport.astype(np.float32) * scale, 0.0, 255.0).astype(np.uint8)
 
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Clean empty supported-lipid-bilayer coverslip (transparent chemical waves)."""
+        h, w = self.viewport_height, self.viewport_width
+        zeros = np.zeros((h, w), dtype=np.float32)
+        return OpticalPathField(
+            opd=zeros,
+            absorb=zeros,
+            scatter=zeros,
+            scale=float(self.current_objectiv) / 10.0,
+        )
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field for activator U / inhibitor V."""
+        full = self._render_field_float(mode_id)
+        return self._crop_fov(full).astype(np.float32, copy=False)
+
     def snap_frame(self, mask=None, exposure=50.0, intensity=1.0,
                    **kwargs) -> np.ndarray:
         """Capture a photorealistic 2D uint8 sensor frame.
@@ -960,6 +991,10 @@ class ReactionDiffusionSim(SimBase):
         self._auto_step_tick()
         self._snap_count += 1
         self._current_exposure = exposure
+
+        modular_out = self._try_modular_snap(exposure, intensity)
+        if modular_out is not None:
+            return modular_out
 
         # 1. Clean world-space continuous optical field (float32, 2D)
         full = self._render_field_float(self.mode)
@@ -1048,6 +1083,8 @@ class ReactionDiffusionSim(SimBase):
         else:
             n_pre = 4000
         self._evolve(n_pre)
+        if self._spectral_mixer is not None:
+            self._spectral_mixer.invalidate()
         self._snap_count = 0
         self._time = 0.0
 

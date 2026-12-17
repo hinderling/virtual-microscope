@@ -27,6 +27,7 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.sims.voronoi.tissue_dynamics import DynamicVoronoiSim
 from virtual_microscope.sims.voronoi.voronoi import _fast_blur, _get_texture_tiles
 
@@ -557,7 +558,59 @@ class FishSim(DynamicVoronoiSim):
 
         self._render_hooks[self._fish_mode_id] = self._render_fish_full
         self._render_hooks[self._fish_green_mode_id] = self._render_fish_green_full
+
+        # Declare FPbase fluorophores for modular MicroscopeRig spectral mixing
+        self._sample_fluorophores = [
+            SampleFluorophore("dapi", 1, "DAPI", relative_brightness=1.45),
+            SampleFluorophore("her2", self._fish_mode_id, "mRFP1-Q66T", relative_brightness=1.25),
+            SampleFluorophore("cep17", self._fish_green_mode_id, "TagGFP2", relative_brightness=1.10),
+        ]
+        self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+        self._tx_fields_cache = None
         return mode_id
+
+    def on_mount(self, rig) -> None:
+        """Auto-enable HER2/CEP17 FISH probes when mounted directly onto a MicroscopeRig."""
+        if getattr(self, "_fish_mode_id", None) is None:
+            kw = getattr(self, "_fish_init_kwargs", None) or {}
+            self.enable_fish_probes(
+                core=None,
+                locus_copies=kw.get("locus_copies", 2),
+                amplified_fraction=kw.get("amplified_fraction", 0.15),
+                deleted_fraction=kw.get("deleted_fraction", 0.10),
+                amplified_copies_range=kw.get("amplified_copies_range", (5, 10)),
+                probe_intensity=235.0,
+                probe_intensity_std=16.0,
+                fwhm_world_px=1.25,
+                cluster_amplified=True,
+            )
+
+    def _augment_transmitted_fields_full(
+        self,
+        opd: np.ndarray,
+        absorb: np.ndarray,
+        scatter: np.ndarray,
+        tx_scale: int,
+    ) -> None:
+        """Subtle flat alcohol-fixed tissue profile for interphase FISH sections."""
+        if self._is_static_tissue():
+            opd *= np.float32(0.92)
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean un-noised float32 viewport photon field for FISH/DAPI modes."""
+        fish_id = getattr(self, "_fish_mode_id", None)
+        green_id = getattr(self, "_fish_green_mode_id", None)
+        if mode_id is not None and mode_id in (fish_id, green_id):
+            saved_mode = self.mode
+            try:
+                self.mode = mode_id
+                vp = self._crop_fov(None)
+            finally:
+                self.mode = saved_mode
+            if vp.ndim == 3:
+                vp = vp[:, :, 0]
+            return vp.astype(np.float32, copy=False)
+        return super()._render_raw_fluo_channel(mode_id)
 
     def get_fish_copy_numbers(self) -> dict:
         """Return FISH ground truth: copy number per cell.

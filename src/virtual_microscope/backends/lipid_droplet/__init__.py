@@ -46,7 +46,7 @@ def create_sim(
     internal_scale=4,
 ) -> LipidDropletSim:
     """Create a LipidDropletSim for lipid droplet imaging."""
-    return LipidDropletSim(
+    sim = LipidDropletSim(
         n_cells=n_cells,
         width=width,
         height=height,
@@ -59,6 +59,14 @@ def create_sim(
         textured_nuclei=True,
         random_motility=0.04,
     )
+    sim._ld_init_kwargs = {
+        "steatotic_fraction": steatotic_fraction,
+        "normal_n_range": normal_n_range,
+        "steatotic_n_range": steatotic_n_range,
+        "radius_range": radius_range,
+        "macrovesicular_fraction": 0.15,
+    }
+    return sim
 
 
 def _install_realistic_bodipy_render(sim: LipidDropletSim) -> None:

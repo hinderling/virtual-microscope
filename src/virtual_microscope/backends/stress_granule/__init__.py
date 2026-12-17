@@ -60,7 +60,7 @@ def create_sim(
     internal_scale=4,
 ) -> StressGranuleSim:
     """Create a StressGranuleSim for stress granule imaging."""
-    return StressGranuleSim(
+    sim = StressGranuleSim(
         n_cells=n_cells,
         width=width,
         height=height,
@@ -72,6 +72,14 @@ def create_sim(
         internal_scale=internal_scale,
         textured_nuclei=True,
     )
+    sim._sg_init_kwargs = {
+        "foci_radius_range": foci_radius_range,
+        "max_foci_per_cell": max_foci_per_cell,
+        "formation_rate": formation_rate,
+        "dissolution_rate": dissolution_rate,
+        "heterogeneity": heterogeneity,
+    }
+    return sim
 
 
 def setup_stress_granule(

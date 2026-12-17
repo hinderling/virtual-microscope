@@ -43,6 +43,8 @@ import numpy as np
 import cv2
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 
 # -- Beer-Lambert H&E Stain Vectors (RGB, unit L2 norm) --
@@ -140,6 +142,8 @@ class HistologySim(SimBase):
         Tumour differentiation grade (0 = normal, 1 = low-grade dysplasia,
         2 = moderately differentiated adenocarcinoma, 3 = poorly differentiated).
     """
+
+    instrument_class: str = "compound_microscope"
 
     # Grade-dependent histological & cytological profiles
     GRADE_PROFILES = {
@@ -240,6 +244,16 @@ class HistologySim(SimBase):
 
         # RGB camera mode — snap_frame returns (H, W, 3) uint8
         self.rgb_mode = True
+        self.instrument_class = "compound_microscope"
+
+        # Modular rig optics declarations (H&E Beer-Lambert BF RGB + Phase/DIC/DF + H/E channels)
+        self._default_transmitted_modality = "brightfield"
+        self._transmitted_bg_level = 182.0
+        self._sample_fluorophores = [
+            SampleFluorophore("hematoxylin", 1, "SCFP2", relative_brightness=2.4),
+            SampleFluorophore("eosin", 2, "mVenus", relative_brightness=1.25),
+        ]
+        self._tx_fields_cache: tuple | None = None
 
         # Optical pipeline: subtle diffraction-limited brightfield PSF
         # (Köhler vignetting + exposure + sensor noise fused in _apply_exposure for <2 ms snap)
@@ -2015,6 +2029,87 @@ class HistologySim(SimBase):
     # ──────────────────────────────────────────────────────────────────────
     # SimulationBridge / Optics interface
     # ──────────────────────────────────────────────────────────────────────
+
+    def _crop_od_fov(self, od_full: np.ndarray) -> np.ndarray:
+        """Crop a 2D float32 optical-density map to the active viewport, padding glass with 0.0."""
+        s = self.internal_scale
+        ih, iw = od_full.shape[:2]
+        out_w, out_h = self.viewport_width, self.viewport_height
+        obj = self.current_objectiv
+
+        fov_world = self._FOV_MAP.get(obj, min(512, self.width))
+        fov_int = int(fov_world * s)
+
+        cx_world = float(self.camera_offset[0] + self._drift_accumulator[0]) + out_w * 0.5
+        cy_world = float(self.camera_offset[1] + self._drift_accumulator[1]) + out_h * 0.5
+        x0 = int(round(cx_world * s)) - fov_int // 2
+        y0 = int(round(cy_world * s)) - fov_int // 2
+        x1 = x0 + fov_int
+        y1 = y0 + fov_int
+
+        if x0 >= 0 and y0 >= 0 and x1 <= iw and y1 <= ih:
+            crop = od_full[y0:y1, x0:x1]
+        else:
+            crop = np.zeros((fov_int, fov_int), dtype=np.float32)
+            sx0, sy0 = max(0, x0), max(0, y0)
+            sx1, sy1 = min(iw, x1), min(ih, y1)
+            if sx1 > sx0 and sy1 > sy0:
+                crop[sy0 - y0:sy0 - y0 + (sy1 - sy0), sx0 - x0:sx0 - x0 + (sx1 - sx0)] = od_full[sy0:sy1, sx0:sx1]
+
+        if crop.shape[0] > out_h or crop.shape[1] > out_w:
+            return cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_AREA).astype(np.float32, copy=False)
+        if crop.shape[0] < out_h or crop.shape[1] < out_w:
+            return cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_LINEAR).astype(np.float32, copy=False)
+        return crop.astype(np.float32, copy=True)
+
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Return viewport-space OpticalPathField with Beer-Lambert H&E RGB absorption
+        (for Brightfield) and physical unstained tissue OPD & scatter (for Phase/DIC/DF)."""
+        key = (
+            tuple(np.round(self.camera_offset + self._drift_accumulator, 3)),
+            int(self.current_objectiv),
+            self.viewport_width,
+            self.viewport_height,
+        )
+        cached = self._tx_fields_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
+        rgb = self._crop_fov(self._bf_full).astype(np.float32)
+        od_h = self._crop_od_fov(self._od_h)
+        od_e = self._crop_od_fov(self._od_e)
+
+        bg_max = float(np.max(HE_I0))
+        rgb_absorb = (-np.log(np.clip(rgb / bg_max, 0.03, 1.0)) / 0.85).astype(np.float32)
+
+        # Physical tissue optical relief: glandular epithelium + stromal collagen + dense nuclei
+        opd = np.clip(np.float32(0.68) * od_e + np.float32(0.88) * od_h, 0.0, 1.65).astype(np.float32)
+        absorb = np.clip(np.float32(0.14) * od_e + np.float32(0.22) * od_h, 0.0, 0.42).astype(np.float32)
+        od_tot = od_e + np.float32(1.2) * od_h
+        fine = np.abs(od_tot - cv2.GaussianBlur(od_tot, (0, 0), 1.8))
+        scatter = np.clip(
+            fine * np.float32(2.2) + np.float32(0.32) * od_h + np.float32(0.12) * od_e,
+            0.0,
+            1.4,
+        ).astype(np.float32)
+
+        field = OpticalPathField(
+            opd=opd,
+            absorb=absorb,
+            scatter=scatter,
+            rgb_absorb=rgb_absorb,
+            scale=float(self.current_objectiv) / 10.0,
+        )
+        self._tx_fields_cache = (key, field)
+        return field
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render dark-background emission field from hematoxylin (mode 1) or eosin (mode 2) OD."""
+        if mode_id == 1:
+            return np.clip(self._crop_od_fov(self._od_h) * np.float32(165.0), 0.0, 245.0)
+        if mode_id == 2:
+            return np.clip(self._crop_od_fov(self._od_e) * np.float32(185.0), 0.0, 245.0)
+        return np.zeros((self.viewport_height, self.viewport_width), dtype=np.float32)
 
     def _render_for_mode(self, mode):
         if mode == 1:

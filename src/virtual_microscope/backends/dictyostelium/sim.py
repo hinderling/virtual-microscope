@@ -31,6 +31,7 @@ import numpy as np
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.backends.dictyostelium.render import (
     DictyosteliumRenderer,
     fast_blur,
@@ -173,6 +174,14 @@ class DictyosteliumSim(SimBase):
 
         # ── Fast viewport renderer & lightweight optical pipelines ──
         self._renderer = DictyosteliumRenderer(seed=seed)
+
+        # Modular rig optics declarations (Darkfield default + Lifeact-GFP & cAMP mScarlet3)
+        self._default_transmitted_modality = "darkfield"
+        self._transmitted_bg_level = 148.0
+        self._sample_fluorophores = [
+            SampleFluorophore("lifeact_gfp", 1, "eGFP", relative_brightness=1.10),
+            SampleFluorophore("camp", 2, "mScarlet3", relative_brightness=1.05),
+        ]
         self._pipeline = {
             0: OpticalPipeline(psf_sigma=0.35, rng_seed=seed),
             1: OpticalPipeline(psf_sigma=0.55, rng_seed=seed + 1),
@@ -966,6 +975,20 @@ class DictyosteliumSim(SimBase):
             self._temperature = float(label.replace("°C", ""))
         except (ValueError, AttributeError):
             pass
+
+    def _render_transmitted_fields(self):
+        """Return viewport-space physical OpticalPathField for unified condenser optics."""
+        origin, scale, shape = self._viewport_params()
+        return self._renderer.render_transmitted_fields(self, origin, scale, shape)
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field without sCMOS read noise."""
+        origin, scale, shape = self._viewport_params()
+        if mode_id == 1:
+            raw = self._renderer.render_gfp(self, origin, scale, shape).astype(np.float32)
+            return np.maximum(raw - np.float32(self._renderer.GFP_BG), np.float32(0.0))
+        raw = self._renderer.render_camp(self, origin, scale, shape).astype(np.float32)
+        return np.maximum(raw - np.float32(self._renderer.CAMP_BG), np.float32(0.0))
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
         """Render directly into viewport pixels for the requested channel mode."""

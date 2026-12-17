@@ -7,6 +7,7 @@ BACKEND_INFO = {
     "extra_devices": [],
     "specimen": "Peripheral blood smear (Wright-Giemsa stain)",
     "modality": "Brightfield histology (RGB output)",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "A fixed, stained peripheral blood smear. Navigate the slide to find "
         "RBCs, WBCs (neutrophils, lymphocytes, monocytes), and platelets. Switch "

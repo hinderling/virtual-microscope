@@ -38,6 +38,7 @@ from scipy.spatial import SphericalVoronoi, cKDTree
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.backends.volvox.render import VolvoxRenderer
 
 
@@ -237,6 +238,14 @@ class VolvoxSim(SimBase):
         self._renderer = VolvoxRenderer(seed=self.seed)
         self._noise_rng = np.random.default_rng(self.seed + 8888)
         self._current_intensity = 1.0
+
+        # Modular rig optics declarations (3D Volvox transmitted optics + FPbase Chlorophyll/mScarlet3)
+        self._default_transmitted_modality = "brightfield"
+        self._transmitted_bg_level = 158.0
+        self._sample_fluorophores = [
+            SampleFluorophore("chlorophyll", 1, "Chlorophyll"),
+            SampleFluorophore("ecm", 2, "mScarlet3"),
+        ]
 
         # Compatibility attributes
         self._cells = []
@@ -587,6 +596,114 @@ class VolvoxSim(SimBase):
     def _apply_sample_rotation(self, img: np.ndarray) -> np.ndarray:
         """No-op — RotationStage is composed directly in 3D _get_world_positions."""
         return img
+
+    def _render_transmitted_fields(self):
+        """Return viewport-space 3D physical OpticalPathField for unified condenser optics."""
+        somatic_world, gonidia_world = self._get_world_positions()
+        center_xy, scale, shape = self._viewport_geometry()
+        return self._renderer.render_transmitted_fields(
+            self, somatic_world, gonidia_world, self._daughter_emb_world,
+            center_xy, scale, shape,
+        )
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field without sCMOS noise or pedestal."""
+        somatic_world, gonidia_world = self._get_world_positions()
+        center_xy, scale, shape = self._viewport_geometry()
+        if mode_id == 2:
+            raw = self._renderer.render_pherophorin(
+                self, somatic_world, gonidia_world,
+                self._voronoi_verts_world, self._voronoi_mid_world,
+                center_xy, scale, shape,
+            )
+        else:
+            raw = self._renderer.render_chlorophyll(
+                self, somatic_world, gonidia_world, self._daughter_emb_world,
+                center_xy, scale, shape,
+            )
+        return raw.astype(np.float32, copy=False)
+
+    def _spectral_state_key(self) -> tuple:
+        return (
+            round(float(getattr(self, "_time", 0.0)), 6),
+            round(float(self.focal_plane - self.tissue_z), 4),
+            round(float(self.rotation_angle), 5),
+            round(float(self._active_rotation_angle_rad()), 5),
+            tuple(np.round(self.camera_offset, 3)),
+            int(self.current_objectiv),
+        )
+
+    def _apply_spectral_optics(
+        self,
+        raw_mixed: np.ndarray,
+        exposure: float,
+        intensity: float,
+        *,
+        is_dark: bool = False,
+    ) -> np.ndarray:
+        """3D-aware spectral optics: Volvox handles per-cell 3D Z-defocus natively."""
+        saved_fp = self.focal_plane
+        saved_tz = self.tissue_z
+        try:
+            self.focal_plane = 0.0
+            self.tissue_z = 0.0
+            return super()._apply_spectral_optics(
+                raw_mixed, exposure, intensity, is_dark=is_dark
+            )
+        finally:
+            self.focal_plane = saved_fp
+            self.tissue_z = saved_tz
+
+    def _try_modular_snap(
+        self,
+        exposure: float,
+        intensity: float,
+    ) -> np.ndarray | None:
+        """3D-aware modular snap: Volvox renders full per-cell 3D Z-defocus internally."""
+        sd = self.state_devices
+        has_tx_dev = "TransmittedLED" in sd
+        has_epi_dev = "EpiLED" in sd
+        has_cond_dev = "Condenser" in sd
+        use_tx = bool(self._use_unified_transmitted or has_cond_dev or has_tx_dev)
+        if use_tx:
+            epi = sd.get("EpiLED") or {}
+            epi_label = epi.get("label") or epi.get("Label") or "Off"
+            epi_power = float(epi.get("power", 100.0)) / 100.0
+            epi_on = (epi_label not in ("Off", "", None)) and (epi_power > 0.0)
+            if has_tx_dev:
+                tx = sd.get("TransmittedLED") or {}
+                tx_label = tx.get("label") or tx.get("Label") or "Off"
+                tx_power = float(tx.get("power", 100.0)) / 100.0
+                tx_on = (tx_label not in ("Off", "", None)) and (tx_power > 0.0)
+            elif not has_epi_dev:
+                tx_power = 1.0
+                tx_on = (self.mode == 0)
+            else:
+                tx_power = 0.0
+                tx_on = False
+            if tx_on and not epi_on:
+                fields = self._render_transmitted_fields()
+                cond = sd.get("Condenser") or {}
+                modality = (
+                    cond.get("label")
+                    or cond.get("Label")
+                    or getattr(self, "_default_transmitted_modality", "brightfield")
+                )
+                dic_angle = float(cond.get("dic_angle", 45.0))
+                engine = self._get_transmitted_engine()
+                frame = engine.render(
+                    fields,
+                    modality=modality,
+                    defocus_um=0.0,
+                    dic_angle_deg=dic_angle,
+                    bg_level=float(getattr(self, "_transmitted_bg_level", 158.0)),
+                    illumination_power=tx_power * float(intensity),
+                    exposure_scale=float(exposure) / 50.0,
+                )
+                frame = self._apply_off_axis_lateral_shift(frame)
+                frame = self._apply_sample_rotation(frame)
+                return np.clip(frame, 0.0, 255.0).astype(np.uint8)
+        return super()._try_modular_snap(exposure, intensity)
 
     def _render_frame(self) -> np.ndarray:
         """Render current channel directly at viewport resolution (H, W) uint8."""

@@ -25,6 +25,7 @@ import numpy as np
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.backends.celegans.render import (
     CelegansRenderer,
     fast_blur,
@@ -116,6 +117,14 @@ class CelegansSim(SimBase):
 
         # Fast viewport-space photorealistic renderer
         self._renderer = CelegansRenderer(seed=seed)
+
+        # Modular rig optics declarations (DIC default + FPbase eGFP/mCherry fluorophores)
+        self._default_transmitted_modality = "dic"
+        self._transmitted_bg_level = float(self._renderer.BG_MEAN)
+        self._sample_fluorophores = [
+            SampleFluorophore("gfp", 1, "eGFP"),
+            SampleFluorophore("mcherry", 2, "mCherry"),
+        ]
 
         # Worm state: position and heading
         self._head_pos = np.array([
@@ -523,6 +532,38 @@ class CelegansSim(SimBase):
             return True
         return False
 
+    def _render_transmitted_fields(self):
+        """Return viewport-space physical OpticalPathField for unified condenser optics."""
+        x0, y0, scale, _fov = self._renderer._compute_viewport_transform(
+            width=self.width,
+            height=self.height,
+            viewport_width=self.viewport_width,
+            viewport_height=self.viewport_height,
+            camera_offset=self.camera_offset,
+            drift=self._drift_accumulator,
+            objective=self.current_objectiv,
+            fov_map=self._FOV_MAP,
+        )
+        trail_arr = (
+            np.asarray(self._trail_points, dtype=np.float32)
+            if self._trail_points
+            else None
+        )
+        return self._renderer.render_transmitted_fields(
+            self._body_points,
+            self.worm_width,
+            x0,
+            y0,
+            scale,
+            self.viewport_width,
+            self.viewport_height,
+            trail_points=trail_arr,
+        )
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field without sCMOS read noise."""
+        return self._render_viewport(mode_id).astype(np.float32, copy=False)
+
     def _render_viewport(self, mode: int) -> np.ndarray:
         """Render the current viewport directly at native sensor resolution."""
         if mode in self._extra_channels:
@@ -592,6 +633,10 @@ class CelegansSim(SimBase):
         self._snap_count += 1
 
         self._current_exposure = exposure
+
+        modular_out = self._try_modular_snap(exposure, intensity)
+        if modular_out is not None:
+            return modular_out
 
         # Fast native viewport-space render (float32 512x512)
         viewport = self._render_viewport(self.mode)

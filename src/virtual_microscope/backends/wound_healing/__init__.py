@@ -54,6 +54,7 @@ import cv2
 import numpy as np
 
 from virtual_microscope._init_standard import load_cfg
+from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.sims.voronoi.tissue_dynamics import DynamicVoronoiSim
 
 
@@ -966,10 +967,160 @@ def _patch_create_wound(sim):
         # Recompute tessellation immediately so t=0 uses the exact phantom
         # cushion with zero jump on the first step().
         sim._recompute_tissue()
+        sim._tx_geometry_version = getattr(sim, "_tx_geometry_version", 0) + 1
+        sim._tx_fields_cache = None
         return res
 
     sim.create_wound = wrapped_create_wound
     sim._wound_create_patched = True
+
+
+class WoundHealingSim(DynamicVoronoiSim):
+    """DynamicVoronoiSim subclass for scratch-wound assays with modular rig support."""
+
+    def _recompute_tissue(self):
+        super()._recompute_tissue()
+        self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+        self._tx_fields_cache = None
+
+    def on_mount(self, rig) -> None:
+        """Auto-cut a centered scratch wound when mounted directly onto a MicroscopeRig."""
+        if getattr(self, "wound_region", None) is None:
+            kw = getattr(self, "_wound_init_kwargs", None) or {}
+            wound_width = int(kw.get("wound_width", 120))
+            for _ in range(5):
+                self.step(dt=1.0)
+            self._wound_init_state = {
+                "centers": self.centers.copy(),
+                "alive": self.alive.copy(),
+            }
+            self.create_wound(
+                shape="rectangle",
+                center=(self.width // 2, self.height // 2),
+                size=(wound_width, self.height),
+                jagged=0.5,
+            )
+            self._bf_full = None
+            self._nuc_full = None
+            self._mem_full = None
+            self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+            self._tx_fields_cache = None
+
+    def _augment_transmitted_fields_full(
+        self,
+        opd: np.ndarray,
+        absorb: np.ndarray,
+        scatter: np.ndarray,
+        tx_scale: int,
+    ) -> None:
+        """Ensure clean flat coverslip substrate in the scratch wound gap,
+        translucent organic leading-edge lamellipodia, and sparse refractile debris.
+        """
+        region = getattr(self, "wound_region", None)
+        wound_mask = getattr(self, "_wound_mask", None)
+        if region is None or wound_mask is None:
+            return
+
+        h, w = opd.shape
+        s = float(tx_scale)
+        ov_s = 1
+        h_ov = self.height * ov_s
+        w_ov = self.width * ov_s
+
+        cache = getattr(self, "_wound_static_cache", None)
+        cache_key = (id(wound_mask), region, ov_s)
+        if cache is None or cache.get("key") != cache_key:
+            cache = _build_static_wound_cache(self, ov_s)
+            self._wound_static_cache = cache
+
+        wound_env_ov = cache["wound_env"]
+
+        renderable = getattr(self, "_renderable", None)
+        cell_u8_ov = np.zeros((h_ov, w_ov), dtype=np.uint8)
+        vis_polys_ov = [
+            np.rint(poly * ov_s).astype(np.int32)
+            for i, poly in enumerate(self.render_polygons[: self.n_cells])
+            if len(poly) >= 3 and (renderable is None or renderable[i])
+        ]
+        if vis_polys_ov:
+            cv2.fillPoly(cell_u8_ov, vis_polys_ov, 255, lineType=cv2.LINE_AA)
+
+        cell_mask_ov = cell_u8_ov.astype(np.float32) * (1.0 / 255.0)
+        bare_gap_ov = (1.0 - cell_mask_ov) * wound_env_ov
+
+        lam_ov, filo_ov, _ = _render_leading_edge_protrusions(
+            self, cell_u8_ov, bare_gap_ov, wound_env_ov, ov_s,
+        )
+        bare_plastic_ov = bare_gap_ov * np.clip(1.0 - lam_ov * 1.15, 0.0, 1.0)
+
+        if (h_ov, w_ov) != (h, w):
+            bare_plastic = cv2.resize(bare_plastic_ov, (w, h), interpolation=cv2.INTER_LINEAR)
+            lam_mask = cv2.resize(lam_ov, (w, h), interpolation=cv2.INTER_LINEAR)
+            filo_mask = cv2.resize(filo_ov, (w, h), interpolation=cv2.INTER_LINEAR)
+        else:
+            bare_plastic = bare_plastic_ov
+            lam_mask = lam_ov
+            filo_mask = filo_ov
+
+        # 1. Clean flat glass coverslip / polystyrene baseline in bare wound gap:
+        #    opd -> 0.0, absorb -> 0.01, scatter -> 0.01
+        keep_cell = np.float32(1.0) - bare_plastic
+        opd *= keep_cell
+        absorb[:] = absorb * keep_cell + np.float32(0.01) * bare_plastic
+        scatter[:] = scatter * keep_cell + np.float32(0.01) * bare_plastic
+
+        # 2. Translucent leading-edge lamellipodial sheets & fine filopodial tips
+        if float(lam_mask.max()) > 0.01:
+            opd += np.float32(0.18) * lam_mask
+            absorb += np.float32(0.022) * lam_mask
+            scatter += np.float32(0.075) * lam_mask
+        if float(filo_mask.max()) > 0.01:
+            opd += np.float32(0.11) * filo_mask
+            scatter += np.float32(0.12) * filo_mask
+
+        # 3. Sparse detached rounded/refractile dead cells & vesicles in the bare gap
+        debris = getattr(self, "_wound_sparse_debris", None)
+        if debris:
+            cur_time = float(getattr(self, "_time", 0.0))
+            created_time = float(getattr(self, "_wound_created_time", cur_time))
+            mig_time = max(0.0, cur_time - created_time)
+            for d in debris:
+                dx, dy = d["drift"]
+                px = d["x"] + dx * min(mig_time, 20.0)
+                py = d["y"] + dy * min(mig_time, 20.0)
+                ix_ov = int(round(px * ov_s))
+                iy_ov = int(round(py * ov_s))
+                if not (0 <= ix_ov < w_ov and 0 <= iy_ov < h_ov):
+                    continue
+                vis = float(np.clip((bare_plastic_ov[iy_ov, ix_ov] - 0.35) / 0.45, 0.0, 1.0))
+                if vis < 0.05:
+                    continue
+                cx = float(px) * s
+                cy = float(py) * s
+                r_px = max(1.5, float(d["r"]) * s)
+                pad = int(np.ceil(r_px * 1.4)) + 2
+                x0 = max(0, int(cx) - pad)
+                y0 = max(0, int(cy) - pad)
+                x1 = min(w, int(cx) + pad + 1)
+                y1 = min(h, int(cy) + pad + 1)
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                yy, xx = np.ogrid[y0:y1, x0:x1]
+                rn = np.hypot((xx - cx).astype(np.float32), (yy - cy).astype(np.float32)) / r_px
+                inside = rn < 1.0
+                if not np.any(inside):
+                    continue
+                sphere = np.zeros_like(rn, dtype=np.float32)
+                sphere[inside] = np.sqrt(np.clip(1.0 - rn[inside] ** 2, 0.0, 1.0))
+                if d["kind"] == "refractile":
+                    ring = np.exp(-((rn - 0.92) / 0.16) ** 2).astype(np.float32)
+                    opd[y0:y1, x0:x1] += np.float32(0.58 * vis) * sphere
+                    absorb[y0:y1, x0:x1] += np.float32(0.10 * vis) * sphere
+                    scatter[y0:y1, x0:x1] += np.float32(0.60 * vis) * ring + np.float32(0.25 * vis) * sphere
+                else:
+                    opd[y0:y1, x0:x1] += np.float32(0.22 * vis) * sphere
+                    absorb[y0:y1, x0:x1] += np.float32(0.08 * vis) * sphere
+                    scatter[y0:y1, x0:x1] += np.float32(0.35 * vis) * sphere
 
 
 # ── Public factory & setup ────────────────────────────────────────────────
@@ -982,9 +1133,9 @@ def create_sim(
     width=512,
     height=512,
     internal_scale=4,
-) -> DynamicVoronoiSim:
-    """Create a DynamicVoronoiSim configured for realistic scratch-wound healing."""
-    sim = DynamicVoronoiSim(
+) -> WoundHealingSim:
+    """Create a WoundHealingSim configured for realistic scratch-wound healing."""
+    sim = WoundHealingSim(
         n_cells=n_cells,
         width=width,
         height=height,
@@ -999,6 +1150,14 @@ def create_sim(
     # Use the persistent, smoothly yielding wound phantom cushion instead of
     # drifting ghost seeds (which crush and explode leading-edge Voronoi cells).
     sim.exclude_ghosts_from_voronoi = True
+    sim._wound_init_kwargs = {
+        "wound_width": wound_width,
+        "migration_speed": migration_speed,
+    }
+    sim._sample_fluorophores = [
+        SampleFluorophore("dapi", 1, "DAPI", relative_brightness=1.45),
+        SampleFluorophore("ecad", 2, "mScarlet3", relative_brightness=1.0),
+    ]
     _patch_create_wound(sim)
     _patch_render_for_wound(sim)
     return sim

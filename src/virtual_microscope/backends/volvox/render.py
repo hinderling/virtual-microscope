@@ -1007,3 +1007,325 @@ class VolvoxRenderer:
         acc[y0:y1, x0:x1] += 0.11 * fast_blur(acc[y0:y1, x0:x1], bloom_sig)
         acc = _soft_highlight_rolloff(acc, knee=226.0, headroom=28.0)
         return np.clip(acc, 0.0, 255.0).astype(np.uint8)
+
+    # ────────────────────────────────────────────────────────────────────
+    # Unified Transmitted Condenser Optics: Physical OpticalPathField
+    # ────────────────────────────────────────────────────────────────────
+
+    def render_transmitted_fields(
+        self,
+        sim,
+        somatic_world: np.ndarray,
+        gonidia_world: np.ndarray,
+        daughter_emb_world: list[np.ndarray],
+        center_xy: tuple[float, float],
+        scale: float,
+        shape: tuple[int, int],
+    ):
+        """Return viewport-space 3D physical OpticalPathField(opd, absorb, scatter, scale)
+        of the rotating Volvox carteri colony for unified BF / Phase / DIC / Darkfield."""
+        from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
+
+        h, w = shape
+        obj = sim.current_objectiv
+        z_focus = float(sim.focal_plane - sim.tissue_z)
+
+        opd = np.zeros((h, w), dtype=np.float32)
+        absorb = np.zeros((h, w), dtype=np.float32)
+        scatter = np.zeros((h, w), dtype=np.float32)
+
+        # ── 1. Sparse aqueous micro-debris floaters ──────────────────────
+        n_f = len(sim._floater_xy)
+        if n_f > 0:
+            fvp = self._world_to_vp(sim._floater_xy, center_xy, scale, shape)
+            for i in range(n_f):
+                fx, fy = float(fvp[i, 0]), float(fvp[i, 1])
+                fr = float(sim._floater_r[i]) * scale
+                if fx < -20 or fx >= w + 20 or fy < -20 or fy >= h + 20:
+                    continue
+                fz = float(sim._floater_z[i])
+                sig = float(self._defocus_sigma(abs(fz - z_focus), obj)) + 0.8
+                dark = float(sim._floater_dark[i])
+                rad = max(3, int(np.ceil(fr * 1.6 + sig * 2.5)))
+                fx0, fx1 = max(0, int(fx) - rad), min(w, int(fx) + rad + 1)
+                fy0, fy1 = max(0, int(fy) - rad), min(h, int(fy) + rad + 1)
+                if fx0 >= fx1 or fy0 >= fy1:
+                    continue
+                yy_f, xx_f = np.ogrid[fy0:fy1, fx0:fx1]
+                d_f = np.sqrt((xx_f - fx) ** 2 + (yy_f - fy) ** 2).astype(np.float32)
+                eff_r = max(1.0, fr + sig * 0.55)
+                atten = np.float32(dark / (1.0 + 0.35 * sig))
+                core = np.exp(-(d_f ** 2) / (2.0 * (eff_r * 0.55) ** 2))
+                opd[fy0:fy1, fx0:fx1] += core * (atten * np.float32(0.18))
+                absorb[fy0:fy1, fx0:fx1] += core * (atten * np.float32(0.14))
+                scatter[fy0:fy1, fx0:fx1] += core * (atten * np.float32(0.24))
+
+        # Colony viewport bounding box
+        col_vp = self._world_to_vp(
+            sim.colony_pos.reshape(1, 3), center_xy, scale, shape
+        )[0]
+        ccx, ccy = float(col_vp[0]), float(col_vp[1])
+        r_world = float(sim.colony_radius)
+        r_col = r_world * scale
+        r_ecm = r_col * 1.055
+
+        pad = int(np.ceil(max(26.0, r_ecm * 0.25 + 18.0)))
+        x0 = max(0, int(np.floor(ccx - r_ecm)) - pad)
+        x1 = min(w, int(np.ceil(ccx + r_ecm)) + pad)
+        y0 = max(0, int(np.floor(ccy - r_ecm)) - pad)
+        y1 = min(h, int(np.ceil(ccy + r_ecm)) + pad)
+        if x0 >= x1 or y0 >= y1:
+            return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=float(scale))
+
+        rh, rw = y1 - y0, x1 - x0
+        rcx, rcy = ccx - x0, ccy - y0
+        opd_roi = opd[y0:y1, x0:x1]
+        abs_roi = absorb[y0:y1, x0:x1]
+        sct_roi = scatter[y0:y1, x0:x1]
+
+        # ── 2. Hollow gelatinous ECM sphere (smooth spherical shell OPD + refractive meniscus) ──
+        dz_col = float(z_focus - sim.colony_pos[2])
+        sigma_col = float(self._defocus_sigma(abs(dz_col), obj))
+        yy, xx = np.ogrid[0:rh, 0:rw]
+        dx = (xx - rcx).astype(np.float32)
+        dy = (yy - rcy).astype(np.float32)
+        dist = np.sqrt(dx * dx + dy * dy)
+        r_norm = dist / max(r_ecm, 1.0)
+        inside = r_norm < 1.0
+        rn = np.minimum(r_norm, 1.0)
+
+        r_in_norm = 0.85
+        wall = np.zeros_like(dist)
+        m_shell = inside & (rn >= r_in_norm)
+        m_core = inside & (rn < r_in_norm)
+        wall[m_shell] = np.sqrt(np.maximum(0.0, 1.0 - rn[m_shell] ** 2))
+        wall[m_core] = (
+            np.sqrt(np.maximum(0.0, 1.0 - rn[m_core] ** 2))
+            - np.sqrt(np.maximum(0.0, r_in_norm ** 2 - rn[m_core] ** 2))
+        )
+        wmax = float(wall.max()) if wall.max() > 0 else 1.0
+        wall /= wmax
+
+        rim_w = max(0.95, 1.0 * scale)
+        meniscus_ring = np.exp(-((dist - r_ecm) ** 2) / (2.0 * rim_w ** 2))
+
+        ecm_opd = np.where(inside, np.float32(0.14) + np.float32(0.42) * wall, np.float32(0.0)) + np.float32(0.24) * meniscus_ring
+        ecm_abs = np.where(inside, np.float32(0.04) + np.float32(0.11) * wall, np.float32(0.0)) + np.float32(0.24) * meniscus_ring
+        ecm_sct = np.float32(0.32) * meniscus_ring + np.where(inside, np.float32(0.04) * wall, np.float32(0.0))
+
+        # Off-equator optical-section ring when Z slices off-equator
+        r_ecm_world = r_world * 1.055
+        if abs(dz_col) > 8.0 and abs(dz_col) < r_ecm_world * 0.93:
+            r_sec = np.sqrt(max(0.0, r_ecm_world ** 2 - dz_col ** 2)) * scale
+            sec_w = max(1.2, 1.45 * scale)
+            sec_strength = np.float32(0.45 * (r_sec / max(r_ecm, 1.0)))
+            sec_ring = np.exp(-((dist - r_sec) ** 2) / (2.0 * sec_w ** 2)) * sec_strength
+            ecm_opd += sec_ring * np.float32(0.22)
+            ecm_abs += sec_ring * np.float32(0.18)
+            ecm_sct += sec_ring * np.float32(0.22)
+
+        if sigma_col > 0.35:
+            ecm_opd = fast_blur(ecm_opd, min(sigma_col * 1.05, 10.0))
+            ecm_abs = fast_blur(ecm_abs, min(sigma_col * 1.05, 10.0))
+            ecm_sct = fast_blur(ecm_sct, min(sigma_col * 1.05, 10.0))
+
+        opd_roi += ecm_opd
+        abs_roi += ecm_abs
+        sct_roi += ecm_sct
+
+        # ── 3. Internal daughter colonies / gonidia (3D per-daughter Z-defocus + stippling) ──
+        if sim.n_gonidia > 0:
+            gon_vp = self._world_to_vp(gonidia_world, center_xy, scale, shape)
+            z_order = np.argsort(gonidia_world[:, 2])
+            for idx in z_order:
+                idx = int(idx)
+                gx = float(gon_vp[idx, 0])
+                gy = float(gon_vp[idx, 1])
+                gz = float(gonidia_world[idx, 2])
+                jr_world = float(sim._gonidia_radius[idx])
+                jr = max(4.0, jr_world * scale)
+                sig = float(self._defocus_sigma(abs(gz - z_focus), obj)) * 1.30
+
+                dpad = int(np.ceil(max(8.0, jr * 0.28 + sig * 3.0 + 4.0)))
+                dx0 = max(0, int(np.floor(gx - jr)) - dpad)
+                dx1 = min(w, int(np.ceil(gx + jr)) + dpad)
+                dy0 = max(0, int(np.floor(gy - jr)) - dpad)
+                dy1 = min(h, int(np.ceil(gy + jr)) + dpad)
+                if dx0 >= dx1 or dy0 >= dy1:
+                    continue
+
+                ph, pw = dy1 - dy0, dx1 - dx0
+                lcx, lcy = gx - dx0, gy - dy0
+                dyy, dxx = np.ogrid[0:ph, 0:pw]
+                dd = np.sqrt((dxx - lcx) ** 2 + (dyy - lcy) ** 2).astype(np.float32)
+                drn = dd / max(jr, 1.0)
+                d_inside = drn < 1.0
+                drn_c = np.minimum(drn, 1.0)
+
+                r_in = 0.78
+                thick = np.zeros_like(dd)
+                m_sh = d_inside & (drn_c >= r_in)
+                m_co = d_inside & (drn_c < r_in)
+                thick[m_sh] = np.sqrt(np.maximum(0.0, 1.0 - drn_c[m_sh] ** 2))
+                thick[m_co] = (
+                    np.sqrt(np.maximum(0.0, 1.0 - drn_c[m_co] ** 2))
+                    - np.sqrt(np.maximum(0.0, r_in ** 2 - drn_c[m_co] ** 2))
+                )
+                tmax = float(thick.max()) if thick.max() > 0 else 1.0
+                thick /= tmax
+
+                dens_mult = np.float32(sim.gonidia_brightness[idx])
+                d_rim_w = max(0.85, 0.85 * scale)
+                d_rim = np.exp(-((dd - jr) ** 2) / (2.0 * d_rim_w ** 2))
+
+                # Dense miniature embryonic somatic-cell stippling
+                emb_world = daughter_emb_world[idx]
+                emb_vp = self._world_to_vp(emb_world, center_xy, scale, (h, w))
+                ex = emb_vp[:, 0] - dx0
+                ey = emb_vp[:, 1] - dy0
+                ez_rel = (emb_world[:, 2] - gz).astype(np.float32)
+                sig_emb = max(0.54, 0.56 * scale)
+                emb_flux = float(2.0 * np.pi * sig_emb * sig_emb)
+                z_norm = ez_rel / max(jr_world, 1.0)
+                wt = (0.45 + 0.55 * np.clip((z_norm + 0.35) / 1.05, 0.0, 1.0)).astype(np.float32)
+                emb_amps = 1.0 * emb_flux * wt * sim._daughter_emb_bright[idx]
+
+                imp = np.zeros((ph, pw), dtype=np.float32)
+                _splat_bilinear(imp, ex, ey, emb_amps)
+                stip = fast_blur(imp, sig_emb)
+                stip_n = np.where(d_inside, np.float32(1.0) - np.exp(-stip * np.float32(0.85)), np.float32(0.0))
+
+                d_opd = (
+                    np.where(d_inside, (np.float32(0.32) + np.float32(0.46) * thick) * dens_mult, np.float32(0.0))
+                    + np.float32(0.26) * d_rim
+                    + np.float32(0.34) * stip_n
+                )
+                d_abs = (
+                    np.where(d_inside, (np.float32(0.24) + np.float32(0.34) * thick) * dens_mult, np.float32(0.0))
+                    + np.float32(0.36) * d_rim
+                    + np.float32(0.42) * stip_n
+                )
+                d_sct = (
+                    np.where(d_inside, np.float32(0.18) * thick * dens_mult, np.float32(0.0))
+                    + np.float32(0.42) * d_rim
+                    + np.float32(0.48) * stip_n
+                )
+
+                if sig > 0.30:
+                    d_opd = fast_blur(d_opd, sig)
+                    d_abs = fast_blur(d_abs, sig)
+                    d_sct = fast_blur(d_sct, sig)
+
+                opd[dy0:dy1, dx0:dx1] += d_opd
+                absorb[dy0:dy1, dx0:dx1] += d_abs
+                scatter[dy0:dy1, dx0:dx1] += d_sct
+
+        # ── 4. ~300 Surface somatic cells (depth-binned 3D splatting + bridges + flagella rim) ──
+        som_vp = self._world_to_vp(somatic_world, center_xy, scale, shape)
+        som_rx = som_vp[:, 0] - x0
+        som_ry = som_vp[:, 1] - y0
+        som_z = somatic_world[:, 2].astype(np.float32)
+        som_dz = som_z - z_focus
+        som_sig = self._defocus_sigma(np.abs(som_dz), obj)
+
+        # Delicate cytoplasmic bridges linking neighboring in-focus equatorial cells
+        if len(sim._bridge_edges) > 0:
+            a = sim._bridge_edges[:, 0]
+            b = sim._bridge_edges[:, 1]
+            near = (som_sig[a] < 1.9) & (som_sig[b] < 1.9)
+            if np.any(near):
+                bridge_buf = np.zeros((rh, rw), dtype=np.float32)
+                for ia, ib in zip(a[near], b[near]):
+                    avg_s = 0.5 * (float(som_sig[ia]) + float(som_sig[ib]))
+                    val = max(0.25, 1.0 - avg_s / 2.2)
+                    p0 = (int(round(som_rx[ia] * 16)), int(round(som_ry[ia] * 16)))
+                    p1 = (int(round(som_rx[ib] * 16)), int(round(som_ry[ib] * 16)))
+                    cv2.line(bridge_buf, p0, p1, val, 1, cv2.LINE_AA, shift=4)
+                opd_roi += bridge_buf * np.float32(0.11)
+                sct_roi += bridge_buf * np.float32(0.16)
+
+        # Delicate surface flagella scatter rim on equatorial peripheral cells (all mags!)
+        flag_buf = np.zeros((rh, rw), dtype=np.float32)
+        flag_len = max(4.2, 5.6 * scale)
+        for i in range(len(som_rx)):
+            if som_sig[i] > 1.35:
+                continue
+            dx_c = float(som_rx[i] - rcx)
+            dy_c = float(som_ry[i] - rcy)
+            d_c = float(np.hypot(dx_c, dy_c))
+            if d_c < r_col * 0.84:
+                continue
+            ux, uy = dx_c / (d_c + 1e-6), dy_c / (d_c + 1e-6)
+            tx, ty = -uy, ux
+            phase = float(sim.rotation_angle * 3.0 + i * 0.7)
+            sway = 0.22 * np.sin(phase)
+            val = max(0.30, 1.0 - float(som_sig[i]) / 1.5)
+            for side in (-1.0, 1.0):
+                sx = float(som_rx[i] + ux * (1.4 * scale))
+                sy = float(som_ry[i] + uy * (1.4 * scale))
+                mx = sx + (ux * 0.60 + tx * (side * 0.22 + sway)) * flag_len
+                my = sy + (uy * 0.60 + ty * (side * 0.22 + sway)) * flag_len
+                ex_f = sx + (ux * 1.00 + tx * (side * 0.48 - sway * 0.7)) * flag_len
+                ey_f = sy + (uy * 1.00 + ty * (side * 0.48 - sway * 0.7)) * flag_len
+                cv2.line(
+                    flag_buf,
+                    (int(round(sx * 16)), int(round(sy * 16))),
+                    (int(round(mx * 16)), int(round(my * 16))),
+                    val, 1, cv2.LINE_AA, shift=4,
+                )
+                cv2.line(
+                    flag_buf,
+                    (int(round(mx * 16)), int(round(my * 16))),
+                    (int(round(ex_f * 16)), int(round(ey_f * 16))),
+                    val * 0.55, 1, cv2.LINE_AA, shift=4,
+                )
+        opd_roi += flag_buf * np.float32(0.10)
+        sct_roi += flag_buf * np.float32(0.38)
+        abs_roi += flag_buf * np.float32(0.05)
+
+        # Depth-binned somatic cell bodies (smooth C1 interpolation across 7 blur bins)
+        b0, b1, w1 = _bin_weights(som_sig)
+        w0 = 1.0 - w1
+        sig_cell = max(0.72, 1.02 * scale)
+        flux_scale = float(2.0 * np.pi * sig_cell * sig_cell)
+        base_amp = (
+            flux_scale
+            * (0.80 + 0.24 * np.minimum(sim.somatic_brightness, 1.45))
+            * sim._somatic_size
+        )
+        cdx = sim._chloro_dir_world[:, 0].astype(np.float32) * (sig_cell * 0.55)
+        cdy = sim._chloro_dir_world[:, 1].astype(np.float32) * (sig_cell * 0.55)
+
+        for b in range(_N_BINS):
+            m0 = (b0 == b) & (w0 > 0.01)
+            m1 = (b1 == b) & (w1 > 0.01)
+            if not (np.any(m0) or np.any(m1)):
+                continue
+            sig_b = float(_BLUR_BINS[b])
+            sig_tot = float(np.hypot(sig_cell, sig_b))
+            defocus_keep = 1.0 + 0.24 * (sig_b ** 0.95)
+
+            imp = np.zeros((rh, rw), dtype=np.float32)
+            for m, wt_arr in ((m0, w0), (m1, w1)):
+                if not np.any(m):
+                    continue
+                wt = wt_arr[m]
+                _splat_bilinear(imp, som_rx[m], som_ry[m], base_amp[m] * wt * defocus_keep)
+                if b <= 1:
+                    _splat_bilinear(
+                        imp, som_rx[m] + cdx[m], som_ry[m] + cdy[m],
+                        base_amp[m] * 0.28 * wt,
+                    )
+
+            cell_f = fast_blur(imp, sig_tot)
+            cell_sat = np.float32(1.0) - np.exp(-cell_f * np.float32(0.95))
+            opd_roi += cell_sat * np.float32(0.68)
+            abs_roi += cell_sat * np.float32(0.85)
+            sct_roi += cell_sat * np.float32(0.72)
+
+        return OpticalPathField(
+            opd=opd,
+            absorb=np.maximum(absorb, np.float32(0.0)),
+            scatter=np.maximum(scatter, np.float32(0.0)),
+            scale=float(scale),
+        )

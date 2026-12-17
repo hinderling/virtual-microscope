@@ -169,6 +169,7 @@ class SpermRenderer:
         self._illum_cache: dict[tuple[int, int], np.ndarray] = {}
         self._hot_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
         self._bg_cache: tuple | None = None
+        self._opt_bg_cache: tuple | None = None
 
         # Subtle off-center Köhler illumination hotspot (deterministic per seed)
         self._illum_cx = float(rng.uniform(-0.14, 0.14))
@@ -564,6 +565,239 @@ class SpermRenderer:
         # Apply smooth off-center illumination & gentle corner vignetting
         img *= self._get_illum_map(shape)
         return np.clip(img, 0.0, 255.0).astype(np.uint8)
+
+    # ── Physical Optical Path Fields (Unified Transmitted Optics) ────────
+
+    def _get_optical_background(
+        self, sim, origin: tuple[float, float], scale: float,
+        shape: tuple[int, int],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Cached (opd, absorb, scatter) for fluid + sparse round cells & seminal debris."""
+        key = (round(origin[0], 3), round(origin[1], 3), round(scale, 4), shape)
+        if self._opt_bg_cache is not None and self._opt_bg_cache[0] == key:
+            return self._opt_bg_cache[1], self._opt_bg_cache[2], self._opt_bg_cache[3]
+
+        h, w = shape
+        ox, oy = origin
+        fluid = self._sample_world_tile("fluid", origin, scale, shape)
+        opd = (0.008 * fluid).astype(np.float32)
+        absorb = np.zeros((h, w), dtype=np.float32)
+        scatter = np.zeros((h, w), dtype=np.float32)
+
+        rc = getattr(sim, "_round_cells", None)
+        if rc is not None and len(rc):
+            rc_u8 = np.zeros((h, w), np.uint8)
+            any_rc = False
+            for x, y, r, alpha in rc:
+                px = (x - ox) * scale
+                py = (y - oy) * scale
+                rp = r * scale
+                if -rp * 3 < px < w + rp * 3 and -rp * 3 < py < h + rp * 3 and rp >= 0.8:
+                    any_rc = True
+                    ctr = (int(round(px * _SHIFT_MUL)), int(round(py * _SHIFT_MUL)))
+                    rad_o = max(1, int(round(rp * _SHIFT_MUL)))
+                    cv2.circle(rc_u8, ctr, rad_o, int(round(200 * alpha)),
+                               -1, lineType=cv2.LINE_AA, shift=_SHIFT)
+            if any_rc:
+                rc_f = blur(rc_u8.astype(np.float32) * (1.0 / 255.0), max(1.4, 1.6 * scale))
+                opd += 0.26 * rc_f
+                absorb += 0.04 * rc_f
+                scatter += 0.24 * rc_f
+
+        debris = getattr(sim, "_debris", None)
+        if debris is not None and len(debris):
+            sharp = np.zeros((h, w), np.uint8)
+            soft = np.zeros((h, w), np.uint8)
+            any_sharp = False
+            any_soft = False
+            for x, y, r, darkness, is_soft in debris:
+                px = (x - ox) * scale
+                py = (y - oy) * scale
+                rp = r * scale
+                if -rp * 3 < px < w + rp * 3 and -rp * 3 < py < h + rp * 3:
+                    ctr = (int(round(px * _SHIFT_MUL)), int(round(py * _SHIFT_MUL)))
+                    rad = max(2, int(round(max(rp, 0.35) * _SHIFT_MUL)))
+                    val = int(np.clip(round(darkness * 255.0), 30, 255))
+                    if is_soft > 0.5:
+                        cv2.circle(soft, ctr, rad, val, -1, lineType=cv2.LINE_AA, shift=_SHIFT)
+                        any_soft = True
+                    else:
+                        cv2.circle(sharp, ctr, rad, val, -1, lineType=cv2.LINE_AA, shift=_SHIFT)
+                        any_sharp = True
+            if any_sharp:
+                sf = blur(sharp.astype(np.float32) * (1.0 / 255.0), max(0.32, 0.24 * scale))
+                opd += 0.20 * sf
+                absorb += 0.05 * sf
+                scatter += 0.36 * sf
+            if any_soft:
+                df = blur(soft.astype(np.float32) * (1.0 / 255.0), max(1.0, 1.10 * scale))
+                opd += 0.12 * df
+                absorb += 0.02 * df
+                scatter += 0.16 * df
+
+        self._opt_bg_cache = (key, opd, absorb, scatter)
+        return opd, absorb, scatter
+
+    def _draw_sperm_layer_optical(
+        self, sim, indices: list[int],
+        origin: tuple[float, float], scale: float, shape: tuple[int, int],
+        blur_sigma: float = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Render a focus layer of spermatozoa into physical (opd, absorb, scatter)."""
+        h, w = shape
+        ox, oy = origin
+
+        opd_u8 = np.zeros((h, w), np.uint8)
+        abs_u8 = np.zeros((h, w), np.uint8)
+        scat_u8 = np.zeros((h, w), np.uint8)
+        rim_thick = max(1, int(round(0.30 * scale)))
+
+        # Tail band optical strengths: (opd_u8, abs_u8, scat_u8)
+        # Midpiece (band 5) is thicker & higher OPD (~0.38); principal/end piece tapers smoothly.
+        band_opt = (
+            (28, 6, 62),     # fine end piece (tip)
+            (40, 10, 88),    # distal principal piece
+            (52, 14, 112),   # mid-distal principal piece
+            (64, 18, 134),   # mid principal piece
+            (78, 22, 156),   # proximal principal piece
+            (118, 38, 188),  # thicker cylindrical mitochondrial midpiece
+        )
+
+        for i in indices:
+            heading = float(sim._heading[i])
+            cos_h = float(np.cos(heading))
+            sin_h = float(np.sin(heading))
+            hx = float(sim._head_x[i])
+            hy = float(sim._head_y[i])
+
+            hlen = sim._head_length * float(sim._head_len_scale[i])
+            hwid = sim._head_width * float(sim._head_wid_scale[i])
+            tlen = sim._tail_length * float(sim._tail_len_scale[i])
+
+            c_roll = abs(float(np.cos(sim._roll_phase[i])))
+            edge = 1.0 - c_roll
+            w_roll = 0.68 + 0.32 * c_roll
+
+            cx = (hx - ox) * scale
+            cy = (hy - oy) * scale
+            hlen_px = hlen * scale
+            hwid_px = hwid * w_roll * scale
+
+            # 1. Undulating flagellum (drawn tip-to-midpiece)
+            base_x = hx - cos_h * (0.43 * hlen)
+            base_y = hy - sin_h * (0.43 * hlen)
+            pts, normals = self._tail_centerline(
+                base_x, base_y, cos_h, sin_h,
+                tlen, sim._wave_lam, sim._wave_amp,
+                float(sim._beat_phase[i]), float(sim._curve_omega[i]),
+                origin, scale,
+            )
+            for b_idx, (i0, i1, hw0, hw1, _d, _h) in enumerate(_TAIL_BANDS):
+                seg = pts[i0:i1 + 1]
+                avg_w_px = (hw0 + hw1) * scale
+                o_val, a_val, s_val = band_opt[b_idx]
+                if avg_w_px >= 1.30:
+                    nseg = normals[i0:i1 + 1]
+                    poly = _ribbon_poly(seg, nseg, _BAND_RAMPS[b_idx] * scale)
+                    cv2.fillPoly(opd_u8, [poly], o_val, lineType=cv2.LINE_AA, shift=_SHIFT)
+                    cv2.fillPoly(abs_u8, [poly], a_val, lineType=cv2.LINE_AA, shift=_SHIFT)
+                    cv2.fillPoly(scat_u8, [poly], s_val, lineType=cv2.LINE_AA, shift=_SHIFT)
+                else:
+                    cov = min(1.0, avg_w_px / 1.05)
+                    seg_i = np.rint(seg * _SHIFT_MUL).astype(np.int32)
+                    cv2.polylines(opd_u8, [seg_i], False, max(12, int(round(o_val * cov))),
+                                  thickness=1, lineType=cv2.LINE_AA, shift=_SHIFT)
+                    cv2.polylines(abs_u8, [seg_i], False, max(4, int(round(a_val * cov))),
+                                  thickness=1, lineType=cv2.LINE_AA, shift=_SHIFT)
+                    cv2.polylines(scat_u8, [seg_i], False, max(24, int(round(s_val * max(0.45, cov)))),
+                                  thickness=1, lineType=cv2.LINE_AA, shift=_SHIFT)
+
+            # 2. Pyriform sperm head: lighter translucent anterior acrosomal cap
+            #    vs denser posterior chromatin cup + crisp refractive membrane rim
+            body_poly = self._transform_poly(
+                _HEAD_U, _HEAD_V, cx, cy, cos_h, sin_h, hlen_px, hwid_px
+            )
+            acro_poly = self._transform_poly(
+                _ACRO_U, _ACRO_V, cx, cy, cos_h, sin_h, hlen_px, hwid_px
+            )
+            post_poly = self._transform_poly(
+                _POST_U, _POST_V, cx, cy, cos_h, sin_h, hlen_px, hwid_px
+            )
+
+            # Scale u8=255 -> opd=0.82, absorb=0.14, scatter=0.90
+            body_opd = int(round(138.0 + 22.0 * edge))   # ~0.46 (translucent head body)
+            acro_opd = int(round(108.0 + 18.0 * edge))   # ~0.36 (lighter acrosomal cap)
+            post_opd = int(round(205.0 + 30.0 * edge))   # ~0.68 (dense posterior chromatin cup)
+            rim_opd = int(round(225.0 + 20.0 * edge))    # crisp refractive head contour
+
+            cv2.fillPoly(opd_u8, [body_poly], body_opd, lineType=cv2.LINE_AA, shift=_SHIFT)
+            cv2.fillPoly(opd_u8, [acro_poly], acro_opd, lineType=cv2.LINE_AA, shift=_SHIFT)
+            cv2.fillPoly(opd_u8, [post_poly], post_opd, lineType=cv2.LINE_AA, shift=_SHIFT)
+            cv2.polylines(opd_u8, [body_poly], True, rim_opd,
+                          thickness=rim_thick, lineType=cv2.LINE_AA, shift=_SHIFT)
+
+            cv2.fillPoly(abs_u8, [body_poly], 48, lineType=cv2.LINE_AA, shift=_SHIFT)
+            cv2.fillPoly(abs_u8, [acro_poly], 24, lineType=cv2.LINE_AA, shift=_SHIFT)
+            cv2.fillPoly(abs_u8, [post_poly], 155, lineType=cv2.LINE_AA, shift=_SHIFT)
+            cv2.polylines(abs_u8, [body_poly], True, 130,
+                          thickness=rim_thick, lineType=cv2.LINE_AA, shift=_SHIFT)
+
+            cv2.fillPoly(scat_u8, [body_poly], 86, lineType=cv2.LINE_AA, shift=_SHIFT)
+            cv2.fillPoly(scat_u8, [post_poly], 128, lineType=cv2.LINE_AA, shift=_SHIFT)
+            cv2.polylines(scat_u8, [body_poly], True, 235,
+                          thickness=rim_thick, lineType=cv2.LINE_AA, shift=_SHIFT)
+
+        opd_f = opd_u8.astype(np.float32) * np.float32(0.82 / 255.0)
+        abs_f = abs_u8.astype(np.float32) * np.float32(0.14 / 255.0)
+        scat_f = scat_u8.astype(np.float32) * np.float32(0.90 / 255.0)
+
+        if blur_sigma > 0.3:
+            opd_f = blur(opd_f, blur_sigma)
+            abs_f = blur(abs_f, blur_sigma)
+            scat_f = blur(scat_f, blur_sigma * 0.85)
+        return opd_f, abs_f, scat_f
+
+    def render_transmitted_fields(
+        self, sim, origin: tuple[float, float], scale: float,
+        shape: tuple[int, int],
+    ):
+        """Return viewport-space ``OpticalPathField`` for unified condenser optics."""
+        from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
+
+        bg_opd, bg_abs, bg_scat = self._get_optical_background(sim, origin, scale, shape)
+        opd = bg_opd.copy()
+        absorb = bg_abs.copy()
+        scatter = bg_scat.copy()
+
+        vis = self._visible_indices(sim, origin, scale, shape)
+        if vis:
+            sharp_idx = [i for i in vis if sim._z_layer[i] < 0.5]
+            defoc_idx = [i for i in vis if sim._z_layer[i] >= 0.5]
+
+            if defoc_idx:
+                sig_z = max(0.85, 0.70 * scale)
+                d_opd, d_abs, d_scat = self._draw_sperm_layer_optical(
+                    sim, defoc_idx, origin, scale, shape, blur_sigma=sig_z
+                )
+                opd += 0.85 * d_opd
+                absorb += 0.85 * d_abs
+                scatter += 0.85 * d_scat
+
+            if sharp_idx:
+                sig_s = 0.38 if scale >= 2.0 else 0.0
+                s_opd, s_abs, s_scat = self._draw_sperm_layer_optical(
+                    sim, sharp_idx, origin, scale, shape, blur_sigma=sig_s
+                )
+                opd += s_opd
+                absorb += s_abs
+                scatter += s_scat
+
+        return OpticalPathField(
+            opd=opd,
+            absorb=absorb,
+            scatter=scatter,
+            scale=float(scale),
+        )
 
     # ── DAPI fluorescence rendering (mode 1) ─────────────────────────────
 

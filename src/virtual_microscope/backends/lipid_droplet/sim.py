@@ -28,6 +28,7 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.sims.voronoi.tissue_dynamics import DynamicVoronoiSim
 from virtual_microscope.sims.voronoi.voronoi import (
     _fast_blur,
@@ -40,6 +41,42 @@ from virtual_microscope.sims.voronoi.voronoi import (
 
 _SPHERE_STAMP_CACHE: dict[tuple[int, int], np.ndarray] = {}
 _REFRACTILE_STAMP_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+_TX_DROPLET_STAMP_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _get_tx_droplet_stamp(r_px_half: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return cached (opd_sphere_dome, mie_scatter_rim) stamps for transmitted optics.
+
+    Neutral lipid droplets have refractive index n ~ 1.47 vs cytosol n ~ 1.37,
+    producing a crisp 3D spherical OPD lens dome and a high-angle rim-scatter ring.
+    """
+    r_px_half = max(2, int(r_px_half))
+    cached = _TX_DROPLET_STAMP_CACHE.get(r_px_half)
+    if cached is not None:
+        return cached
+
+    r = 0.5 * float(r_px_half)
+    pad = int(np.ceil(r * 1.35 + 2.0))
+    size = 2 * pad + 1
+    coords = np.arange(-pad, pad + 1, dtype=np.float32)
+    xx, yy = np.meshgrid(coords, coords)
+    u = np.hypot(xx, yy) / max(r, 0.75)
+
+    dome = np.zeros((size, size), dtype=np.float32)
+    inside = u < 1.0
+    dome[inside] = np.sqrt(np.clip(1.0 - u[inside] ** 2, 0.0, 1.0))
+    rim = np.exp(-0.5 * ((u - 0.90) / 0.18) ** 2).astype(np.float32)
+
+    dome = cv2.GaussianBlur(dome, (0, 0), 0.45)
+    rim = cv2.GaussianBlur(rim, (0, 0), 0.45)
+    if dome.max() > 1e-6:
+        dome *= np.float32(1.0 / float(dome.max()))
+    if rim.max() > 1e-6:
+        rim *= np.float32(1.0 / float(rim.max()))
+
+    if len(_TX_DROPLET_STAMP_CACHE) < 512:
+        _TX_DROPLET_STAMP_CACHE[r_px_half] = (dome, rim)
+    return dome, rim
 
 
 def _get_sphere_stamp(r_int_half: int, psf_q: int) -> np.ndarray:
@@ -379,12 +416,16 @@ class LipidDropletSim(DynamicVoronoiSim):
         super()._recompute_tissue()
         self._ld_dirty = True
         self._ld_cyto_cache = None
+        self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+        self._tx_fields_cache = None
 
     def _invalidate_render_cache(self) -> None:
         """Invalidate all cached renders (e.g., on modality/DM switch)."""
         super()._invalidate_render_cache()
         self._ld_dirty = True
         self._ld_cyto_cache = None
+        self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+        self._tx_fields_cache = None
 
     def _on_objective_changed(self, mag: int, dof: float):
         """Rebuild BODIPY cache at full internal resolution when zooming to 40x/100x."""
@@ -853,7 +894,127 @@ class LipidDropletSim(DynamicVoronoiSim):
 
         # Invalidate BF cache so subtle refractile phase-contrast imprint renders
         self._bf_full = None
+
+        # Declare FPbase fluorophores for modular MicroscopeRig spectral mixing
+        self._sample_fluorophores = [
+            SampleFluorophore("dapi", 1, "DAPI", relative_brightness=1.45),
+            SampleFluorophore("bodipy", self._ld_mode_id, "BODIPY", relative_brightness=1.45),
+        ]
+        self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+        self._tx_fields_cache = None
         return mode_id
+
+    def on_mount(self, rig) -> None:
+        """Auto-enable BODIPY lipid droplets when mounted directly onto a MicroscopeRig."""
+        if getattr(self, "_ld_mode_id", None) is None:
+            kw = getattr(self, "_ld_init_kwargs", None) or {}
+            self.enable_lipid_droplets(
+                core=None,
+                normal_n_range=kw.get("normal_n_range", (1, 5)),
+                steatotic_n_range=kw.get("steatotic_n_range", (15, 40)),
+                steatotic_fraction=kw.get("steatotic_fraction", 0.4),
+                radius_range=kw.get("radius_range", (3.0, 8.0)),
+                intensity_mean=155.0,
+                intensity_std=42.0,
+                macrovesicular_fraction=kw.get("macrovesicular_fraction", 0.15),
+            )
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean un-noised float32 viewport photon field for BODIPY/DAPI modes."""
+        ld_id = getattr(self, "_ld_mode_id", None)
+        if ld_id is not None and mode_id == ld_id:
+            full = self._render_for_mode(ld_id)
+            saved_mode = self.mode
+            try:
+                self.mode = ld_id
+                vp = self._crop_fov(full)
+            finally:
+                self.mode = saved_mode
+            if vp.ndim == 3:
+                vp = vp[:, :, 0]
+            return np.maximum(vp.astype(np.float32) - np.float32(1.5), np.float32(0.0))
+        return super()._render_raw_fluo_channel(mode_id)
+
+    def _augment_transmitted_fields_full(
+        self,
+        opd: np.ndarray,
+        absorb: np.ndarray,
+        scatter: np.ndarray,
+        tx_scale: int,
+    ) -> None:
+        """Add high-refractive-index (n ~ 1.47 vs cytosol 1.37) neutral lipid droplet
+        spherical domes and Mie rim scatter for BF, Phase, DIC, and Darkfield.
+        """
+        if not hasattr(self, "_ld_cells"):
+            return
+
+        h, w = opd.shape
+        s = float(tx_scale)
+        ld_opd = np.zeros((h, w), dtype=np.float32)
+        ld_rim = np.zeros((h, w), dtype=np.float32)
+        renderable = getattr(self, "_renderable", None)
+
+        # 1. Main spherical neutral-lipid droplets (micro, mid, and macro-vesicular)
+        for cell_idx, cell_droplets in enumerate(self._ld_cells):
+            if renderable is not None and cell_idx < len(renderable) and not renderable[cell_idx]:
+                continue
+            for ld in cell_droplets:
+                r_w = float(ld["r"])
+                mat = float(ld.get("maturity", 1.0))
+                if r_w < 0.8 or mat <= 0.08:
+                    continue
+                r_px_half = max(2, int(round(r_w * s * 2.0)))
+                dome_st, rim_st = _get_tx_droplet_stamp(r_px_half)
+                strength = (0.48 + 0.48 * min(1.0, r_w / 5.5)) * mat
+                cx_i = int(round(float(ld["x"]) * s))
+                cy_i = int(round(float(ld["y"]) * s))
+                _splat_stamp(ld_opd, dome_st, cx_i, cy_i, 0.68 * strength)
+                _splat_stamp(ld_rim, rim_st, cx_i, cy_i, 0.72 * strength)
+
+        # 2. Sub-resolution nascent micro-vesicular specks (delicate refractive sparkle)
+        for cell_idx, specks in enumerate(getattr(self, "_ld_micro_specks", [])):
+            if renderable is not None and cell_idx < len(renderable) and not renderable[cell_idx]:
+                continue
+            for sp in specks:
+                mat = float(sp.get("maturity", 1.0))
+                if mat <= 0.15:
+                    continue
+                r_px_half = max(2, int(round(float(sp["r"]) * s * 2.0)))
+                dome_st, rim_st = _get_tx_droplet_stamp(r_px_half)
+                cx_i = int(round(float(sp["x"]) * s))
+                cy_i = int(round(float(sp["y"]) * s))
+                _splat_stamp(ld_opd, dome_st, cx_i, cy_i, 0.18 * mat)
+                _splat_stamp(ld_rim, rim_st, cx_i, cy_i, 0.22 * mat)
+
+        # 3. Coalescing droplet mergers
+        for cell_idx, cell_mergers in enumerate(getattr(self, "_ld_mergers", [])):
+            if renderable is not None and cell_idx < len(renderable) and not renderable[cell_idx]:
+                continue
+            for m in cell_mergers:
+                rf_w = float(m["r_final"])
+                if rf_w < 0.9:
+                    continue
+                r_px_half = max(2, int(round(rf_w * s * 2.0)))
+                dome_st, rim_st = _get_tx_droplet_stamp(r_px_half)
+                strength = 0.48 + 0.48 * min(1.0, rf_w / 5.5)
+                cx_i = int(round(float(m["cx"]) * s))
+                cy_i = int(round(float(m["cy"]) * s))
+                _splat_stamp(ld_opd, dome_st, cx_i, cy_i, 0.68 * strength)
+                _splat_stamp(ld_rim, rim_st, cx_i, cy_i, 0.72 * strength)
+
+        # Keep lipid refractive imprints cleanly outside nuclear interiors
+        _, _, nuc_mask_w, _ = self._build_cyto_and_nuclear_fields()
+        if nuc_mask_w.shape != (h, w):
+            nuc_gate = np.float32(1.0) - cv2.resize(nuc_mask_w, (w, h), interpolation=cv2.INTER_LINEAR)
+        else:
+            nuc_gate = np.float32(1.0) - nuc_mask_w
+
+        ld_opd *= nuc_gate
+        ld_rim *= nuc_gate
+
+        opd += np.minimum(ld_opd, np.float32(0.92))
+        absorb += np.minimum(ld_rim * np.float32(0.11) + ld_opd * np.float32(0.02), np.float32(0.22))
+        scatter += np.minimum(ld_rim * np.float32(0.46) + ld_opd * np.float32(0.10), np.float32(0.75))
 
     def _on_cell_divide_ld(self, parent_idx: int) -> None:
         """Keep lipid droplet per-cell arrays synced if a hepatocyte divides."""
@@ -1434,6 +1595,8 @@ class LipidDropletSim(DynamicVoronoiSim):
                 self._ld_steatotic[i] = False
 
         self._ld_dirty = True
+        self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+        self._tx_fields_cache = None
 
     # ── Ground truth statistics ───────────────────────────────────────────
 

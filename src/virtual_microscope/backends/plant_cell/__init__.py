@@ -7,6 +7,7 @@ BACKEND_INFO = {
     "extra_devices": [],
     "specimen": "Plant tissue (e.g. onion epidermis, Elodea leaf)",
     "modality": "Brightfield (iodine) + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "View rectangular plant cells with rigid cell walls, chloroplasts, and "
         "central vacuoles. Iodine staining highlights starch granules; "

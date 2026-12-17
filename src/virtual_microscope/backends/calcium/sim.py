@@ -28,6 +28,8 @@ from scipy.spatial import Voronoi
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 
 # ── Fast pyramid blur & cached periodic Fourier noise tiles ───────────────
@@ -312,6 +314,14 @@ class CalciumSim(SimBase):
 
         # Default pacemakers: ensure tissue always has activity
         self.add_pacemakers(n=3, period=150)
+
+        # Modular rig optics declarations (TransmittedOpticsEngine + FPbase spectral mixing)
+        self._default_transmitted_modality = "phase"
+        self._transmitted_bg_level = 148.0
+        self._sample_fluorophores = [
+            SampleFluorophore("gcamp", 1, "GCaMP6f"),
+            SampleFluorophore("ecad", 2, "mScarlet3"),
+        ]
 
     # ── Exposure & fast optical pipeline ──
 
@@ -1017,6 +1027,55 @@ class CalciumSim(SimBase):
         bf = _fast_blur(bf, 0.32 * s)
         self._bf_base_full = np.clip(bf, 18.0, 245.0).astype(np.float32)
 
+        # ── 5b. Bake physical transmitted optical fields (OPD, absorb, scatter) ──
+        # Same geometry as legacy phase-contrast: cell domes, organic junctions,
+        # raised oval nuclei + envelope, irregular nucleoli, perinuclear granules.
+        cell_opl = np.clip(
+            0.30 + (self._bf_cell_shade[self._cell_labels] - 120.0) * 0.0045,
+            0.18, 0.46,
+        ).astype(np.float32)
+        nm_gate = np.clip(nm * 1.6, 0.0, 1.0)
+        pos_gran = np.clip(cyto_fine - 0.80, 0.0, None) * peri_ring
+        neg_gran = np.clip(-cyto_fine - 1.40, 0.0, None) * peri_ring
+        seam_mod = np.clip(0.80 + 0.25 * mem_mod, 0.55, 1.25)
+
+        tx_opd = (
+            cell_opl
+            + 0.44 * T
+            - 0.27 * halo_field
+            + 0.036 * cyto_med
+            + 0.016 * cyto_fine
+            + 0.12 * pos_gran
+            - 0.10 * neg_gran
+            + (0.14 + 0.020 * cyto_med) * nm
+            + 0.14 * nuc_env
+            + 0.34 * nucleoli * nm_gate
+        ).astype(np.float32)
+        np.clip(tx_opd, 0.0, None, out=tx_opd)
+
+        tx_abs = (
+            0.025
+            + 0.072 * T
+            + 0.072 * seam_field * seam_mod
+            + 0.10 * pos_gran
+            + 0.095 * nuc_env
+            + 0.23 * nucleoli * nm_gate
+        ).astype(np.float32)
+        np.clip(tx_abs, 0.0, None, out=tx_abs)
+
+        tx_scat = (
+            0.16 * seam_field * j_mod
+            + 0.22 * pos_gran
+            + 0.28 * neg_gran
+            + 0.16 * nuc_env
+            + 0.36 * nucleoli * nm_gate
+        ).astype(np.float32)
+        np.clip(tx_scat, 0.0, None, out=tx_scat)
+
+        self._tx_opd_full = tx_opd
+        self._tx_abs_full = tx_abs
+        self._tx_scat_full = tx_scat
+
         # ── 6. Bake static GCaMP6f cytoplasmic structure map (mode 1) ──
         # Full polygonal cytoplasm peaking in thicker perinuclear dome, tapering toward membrane
         cyto_profile = 0.62 + 0.44 * T
@@ -1042,11 +1101,17 @@ class CalciumSim(SimBase):
             self._halo_1x = cv2.resize(self._halo_field, sz1, interpolation=cv2.INTER_AREA)
             self._gcamp_struct_1x = cv2.resize(self._gcamp_struct_full, sz1, interpolation=cv2.INTER_AREA)
             self._gcamp_basal_1x = cv2.resize(self._gcamp_basal_full, sz1, interpolation=cv2.INTER_AREA)
+            self._tx_opd_1x = cv2.resize(self._tx_opd_full, sz1, interpolation=cv2.INTER_AREA)
+            self._tx_abs_1x = cv2.resize(self._tx_abs_full, sz1, interpolation=cv2.INTER_AREA)
+            self._tx_scat_1x = cv2.resize(self._tx_scat_full, sz1, interpolation=cv2.INTER_AREA)
         else:
             self._bf_base_1x = self._bf_base_full
             self._halo_1x = self._halo_field
             self._gcamp_struct_1x = self._gcamp_struct_full
             self._gcamp_basal_1x = self._gcamp_basal_full
+            self._tx_opd_1x = self._tx_opd_full
+            self._tx_abs_1x = self._tx_abs_full
+            self._tx_scat_1x = self._tx_scat_full
 
     def _ensure_ecad_cached(self):
         """Lazily build and cache static E-cadherin junctional fluorescence maps."""
@@ -1708,6 +1773,83 @@ class CalciumSim(SimBase):
         """Full internal-resolution E-cadherin BGR image."""
         self._ensure_ecad_cached()
         return cv2.cvtColor(self._ecad_full, cv2.COLOR_GRAY2BGR)
+
+    # ── Modular Rig Optics Hooks ──
+
+    def _crop_tx_field(self, arr_full: np.ndarray, x0: int, y0: int,
+                       fov_int: int, out_w: int, out_h: int) -> np.ndarray:
+        """Crop a full internal-resolution float32 physical field with _mirror_tile support."""
+        if getattr(self, "_mirror_tile", False) and (
+            x0 < 0 or y0 < 0 or x0 + fov_int > self._iw or y0 + fov_int > self._ih
+        ):
+            crop = self._mirror_slice(arr_full, x0, y0, fov_int).copy()
+        else:
+            x1 = min(self._iw, x0 + fov_int)
+            y1 = min(self._ih, y0 + fov_int)
+            crop = arr_full[y0:y1, x0:x1].copy()
+        if crop.shape[0] < fov_int or crop.shape[1] < fov_int:
+            padded = np.zeros((fov_int, fov_int), dtype=np.float32)
+            padded[:crop.shape[0], :crop.shape[1]] = crop
+            crop = padded
+        if crop.shape[0] > out_h or crop.shape[1] > out_w:
+            return cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_AREA)
+        if crop.shape[0] < out_h or crop.shape[1] < out_w:
+            return cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+        return crop
+
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Return viewport-space physical OpticalPathField for unified condenser optics."""
+        x0, y0, fov_int, fov_world = self._fov_crop_bounds()
+        out_w, out_h = self.viewport_width, self.viewport_height
+        vp_scale = float(out_w) / float(max(fov_world, 1))
+        self._update_intensities()
+
+        use_1x = (
+            fov_world == self.width
+            and x0 == 0 and y0 == 0
+            and out_w == self.width and out_h == self.height
+        )
+        if use_1x:
+            opd = self._tx_opd_1x.copy()
+            absorb = self._tx_abs_1x.copy()
+            scatter = self._tx_scat_1x.copy()
+            px_ca = self._cell_intensities[self._cell_labels_1x]
+            opd += np.float32(0.055) * px_ca
+        else:
+            opd = self._crop_tx_field(self._tx_opd_full, x0, y0, fov_int, out_w, out_h)
+            absorb = self._crop_tx_field(self._tx_abs_full, x0, y0, fov_int, out_w, out_h)
+            scatter = self._crop_tx_field(self._tx_scat_full, x0, y0, fov_int, out_w, out_h)
+            if getattr(self, "_mirror_tile", False) and (
+                x0 < 0 or y0 < 0 or x0 + fov_int > self._iw or y0 + fov_int > self._ih
+            ):
+                lbl_crop = self._mirror_slice(self._cell_labels, x0, y0, fov_int)
+            else:
+                x1 = min(self._iw, x0 + fov_int)
+                y1 = min(self._ih, y0 + fov_int)
+                lbl_crop = self._cell_labels[y0:y1, x0:x1]
+            if lbl_crop.shape[0] != out_h or lbl_crop.shape[1] != out_w:
+                lbl_crop = cv2.resize(
+                    lbl_crop.astype(np.float32), (out_w, out_h),
+                    interpolation=cv2.INTER_NEAREST,
+                ).astype(np.int32)
+            opd += np.float32(0.055) * self._cell_intensities[lbl_crop]
+
+        return OpticalPathField(
+            opd=opd,
+            absorb=absorb,
+            scatter=scatter,
+            scale=vp_scale,
+        )
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field without baked dark pedestal or noise."""
+        if mode_id == 1:
+            vp = self._render_gcamp_viewport().astype(np.float32)
+            return np.maximum(vp - np.float32(3.0), np.float32(0.0))
+        if mode_id == 2:
+            vp = self._render_ecad_viewport().astype(np.float32)
+            return np.maximum(vp - np.float32(3.5), np.float32(0.0))
+        return super()._render_raw_fluo_channel(mode_id)
 
     # ── SimBase Template Hooks ──
 

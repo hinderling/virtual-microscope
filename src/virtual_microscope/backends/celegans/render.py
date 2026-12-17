@@ -177,9 +177,14 @@ class CelegansRenderer:
         self._seed = int(seed)
         rng = np.random.default_rng(self._seed + 31415)
 
-        # ── Seamless 512x512 NGM agar DIC background tile ──
+        # ── Seamless 512x512 NGM agar DIC & physical optical field tiles ──
         self._tile_size = 512
-        self._agar_tile = self._build_agar_tile(rng)
+        (
+            self._agar_tile,
+            self._agar_opd_tile,
+            self._agar_abs_tile,
+            self._agar_scat_tile,
+        ) = self._build_agar_tiles(rng)
 
         # ── Deterministic embryos in midbody uterus ──
         # 4 crisp translucent oval developing embryos packed end-to-end (u in 0.42..0.64)
@@ -226,8 +231,10 @@ class CelegansRenderer:
             self._seed = int(seed)
         self._frame_rng = np.random.default_rng(self._seed + 9001)
 
-    def _build_agar_tile(self, rng: np.random.Generator) -> np.ndarray:
-        """Synthesize realistic NGM agar DIC background with subtle OP50 bacterial lawn patches."""
+    def _build_agar_tiles(
+        self, rng: np.random.Generator
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Synthesize seamless NGM agar DIC tile + cached physical (OPD, absorb, scatter) tiles."""
         sz = self._tile_size
         # Broad smooth translucent OP50 bacterial lawn patches (gentle organic mottling)
         lawn_macro = _make_periodic_noise(rng, sz, sigma_px=48.0)
@@ -260,7 +267,21 @@ class CelegansRenderer:
         gy = cv2.Sobel(opd_specks, cv2.CV_32F, 0, 1, ksize=3) * 0.125
         tile += (gx + gy) * 1.45
 
-        return np.clip(tile, 20.0, 240.0).astype(np.float32)
+        dic_tile = np.clip(tile, 20.0, 240.0).astype(np.float32)
+
+        # Physical NGM agar / OP50 lawn OPD, absorption, and scatter tiles (zero per-frame FFTs!)
+        opd_tile = (
+            (lawn_opd - float(lawn_opd.mean())) * 0.044
+            + micro * 0.0045
+            + opd_specks * 0.014
+        ).astype(np.float32)
+        abs_tile = np.clip(lawn_patch * 0.032 + opd_specks * 0.008, 0.0, 0.25).astype(np.float32)
+        scat_tile = np.clip(opd_specks * 0.035 + lawn_patch * 0.015, 0.0, 0.35).astype(np.float32)
+        return dic_tile, opd_tile, abs_tile, scat_tile
+
+    def _build_agar_tile(self, rng: np.random.Generator) -> np.ndarray:
+        """Synthesize realistic NGM agar DIC background with subtle OP50 bacterial lawn patches."""
+        return self._build_agar_tiles(rng)[0]
 
     def _build_body_atlases(
         self, rng: np.random.Generator
@@ -456,30 +477,35 @@ class CelegansRenderer:
 
         return np.clip(neu, 0.0, 255.0).astype(np.float32)
 
-    def _sample_agar_bg(self, x0: float, y0: float, scale: float,
-                        out_w: int, out_h: int) -> np.ndarray:
-        """Sample the seamless NGM agar background at exact viewport coordinates."""
+    def _sample_tile(self, tile: np.ndarray, x0: float, y0: float, scale: float,
+                     out_w: int, out_h: int) -> np.ndarray:
+        """Sample any seamless periodic 512x512 tile at exact viewport coordinates."""
         sz = self._tile_size
         if abs(scale - 1.0) < 1e-4:
             ix0 = int(round(x0)) % sz
             iy0 = int(round(y0)) % sz
             if out_w == sz and out_h == sz:
-                return np.roll(self._agar_tile, (-iy0, -ix0), axis=(0, 1))
+                return np.roll(tile, (-iy0, -ix0), axis=(0, 1))
             ys = (np.arange(out_h) + iy0) % sz
             xs = (np.arange(out_w) + ix0) % sz
-            return self._agar_tile[np.ix_(ys, xs)].copy()
+            return tile[np.ix_(ys, xs)].copy()
 
         vx = np.arange(out_w, dtype=np.float32)
         vy = np.arange(out_h, dtype=np.float32)
         map_x = np.broadcast_to(((x0 + vx / scale) % sz)[None, :], (out_h, out_w))
         map_y = np.broadcast_to(((y0 + vy / scale) % sz)[:, None], (out_h, out_w))
         return cv2.remap(
-            self._agar_tile,
+            tile,
             np.ascontiguousarray(map_x),
             np.ascontiguousarray(map_y),
             interpolation=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_WRAP,
         )
+
+    def _sample_agar_bg(self, x0: float, y0: float, scale: float,
+                        out_w: int, out_h: int) -> np.ndarray:
+        """Sample the seamless NGM agar background at exact viewport coordinates."""
+        return self._sample_tile(self._agar_tile, x0, y0, scale, out_w, out_h)
 
     def _compute_viewport_transform(
         self,
@@ -689,6 +715,180 @@ class CelegansRenderer:
         canvas[py0:py1, px0:px1] = np.clip(sub + w_near * glow_n + w_far * glow_f, 0.0, 255.0)
         return canvas
 
+    # ── Physical Optical Path Fields (Unified Transmitted Optics) ────────
+
+    def _compute_worm_optical_fields(
+        self, proj: dict
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute per-pixel anatomical (opd, absorb, scatter) inside the worm ROI."""
+        u, vn, R_vp = proj["u"], proj["vn"], proj["R_vp"]
+        half_w_vp = proj["half_w_vp"]
+
+        abs_vn = np.abs(vn)
+        aa = 0.85 / np.maximum(R_vp, 1.0)
+        inside = _smoothstep(1.0 + aa, 1.0 - aa, abs_vn)
+        tail_vis = np.clip(R_vp / 0.42, 0.0, 1.0)
+        inside *= tail_vis
+
+        # ── 1. Cylindrical translucent 3D body OPD dome ──
+        dome = np.sqrt(np.clip(1.0 - np.minimum(abs_vn, 1.0) ** 2, 0.0, 1.0))
+        cuticle = 0.14 * np.exp(-0.5 * ((abs_vn - 0.93) / 0.048) ** 2)
+        annul = 0.014 * np.sin(2.0 * np.pi * u * 165.0) * (abs_vn ** 2)
+
+        r_rel = R_vp / max(half_w_vp, 1.0)
+        opd_pix = (1.05 * dome + cuticle + annul) * (0.28 + 0.72 * r_rel) * inside
+        absorb_pix = np.zeros_like(opd_pix)
+        scatter_pix = (cuticle * 3.8 + 0.08 * dome) * inside
+
+        # ── 2. Bilobed Anterior Pharynx (true spherical terminal bulb + grinder) ──
+        r_ph = pharynx_radius_norm(u)
+        in_ph = (r_ph > 0.02) & (abs_vn < r_ph + 0.12)
+        if np.any(in_ph):
+            u_p = u[in_ph]
+            vn_p = vn[in_ph]
+            r_p = r_ph[in_ph]
+            rn_p = np.abs(vn_p) / np.maximum(r_p, 1e-4)
+            ph_mask = _smoothstep(1.10, 0.90, rn_p)
+            ph_dome = np.sqrt(np.clip(1.0 - np.minimum(rn_p, 1.0) ** 2, 0.0, 1.0))
+            ph_rim = 0.13 * np.exp(-0.5 * ((rn_p - 0.93) / 0.065) ** 2)
+
+            # Central pharyngeal lumen groove
+            lumen_u = _smoothstep(0.014, 0.028, u_p) * _smoothstep(0.192, 0.175, u_p)
+            lumen = -0.18 * np.exp(-0.5 * (vn_p / 0.062) ** 2) * lumen_u
+
+            # Metacorpus central transverse valve crease (u ~ 0.114)
+            meta_valve = -0.17 * np.exp(
+                -0.5 * (((u_p - 0.114) / 0.0042) ** 2 + (vn_p / 0.30) ** 2)
+            )
+
+            # Terminal bulb refractive grinder (u ~ 0.197): crisp circular/chevron cup
+            du_g = (u_p - 0.197) / 0.0075
+            dv_g = vn_p / 0.25
+            d2_g = du_g * du_g + dv_g * dv_g
+            grinder_cup = -0.44 * np.exp(-0.5 * d2_g)
+            grinder_cusp = 0.28 * np.exp(-0.5 * (d2_g / 0.22))
+            grinder_teeth = -0.14 * np.exp(
+                -0.5 * (((u_p - 0.197) / 0.0038) ** 2 + ((np.abs(vn_p) - 0.16) / 0.08) ** 2)
+            )
+
+            opd_pix[in_ph] += (
+                (0.45 * ph_dome + ph_rim) * ph_mask
+                + lumen
+                + meta_valve
+                + grinder_cup
+                + grinder_cusp
+                + grinder_teeth
+            ) * inside[in_ph]
+            absorb_pix[in_ph] += (
+                0.22 * np.exp(-0.5 * d2_g) + 0.04 * ph_mask
+            ) * inside[in_ph]
+            scatter_pix[in_ph] += (
+                0.95 * np.exp(-0.5 * d2_g) + 0.35 * ph_rim
+            ) * inside[in_ph]
+
+        # ── 3. Four Crisp Translucent Oval Developing Embryos in Midbody Uterus ──
+        for eu, ev, au, bv, tilt in self._embryos:
+            near_e = np.abs(u - eu) < (au * 1.45)
+            if not np.any(near_e):
+                continue
+            du = (u[near_e] - eu) / au
+            dv = (vn[near_e] - ev) / bv
+            ct, st = np.cos(tilt), np.sin(tilt)
+            xr = du * ct - dv * st
+            yr = du * st + dv * ct
+            d2 = xr * xr + yr * yr
+            in_e = d2 < 1.25
+            if not np.any(in_e):
+                continue
+            idx_e = np.nonzero(near_e)[0][in_e]
+            d_e = np.sqrt(d2[in_e])
+            e_mask = _smoothstep(1.05, 0.90, d_e)
+            e_dome = np.sqrt(np.clip(1.0 - np.minimum(d_e, 1.0) ** 2, 0.0, 1.0))
+            # Crisp glassy eggshell rim
+            e_shell = 0.17 * np.exp(-0.5 * ((d_e - 0.95) / 0.052) ** 2)
+            # Subtle embryonic cleavage furrow
+            cleave = -0.04 * np.exp(-0.5 * (xr[in_e] / 0.18) ** 2) * e_mask
+            opd_pix[idx_e] += (0.55 * e_dome + e_shell + cleave) * inside[idx_e]
+            scatter_pix[idx_e] += (2.4 * e_shell + 0.12 * e_dome) * inside[idx_e]
+
+        # ── 4. Translucent Granular Intestine & Cytoplasmic Atlas ──
+        gut_opd = self._sample_atlas(self._gut_opd_atlas, u, vn)
+        gut_abs = self._sample_atlas(self._gut_absorb_atlas, u, vn)
+        not_ph = 1.0 - _smoothstep(0.230, 0.208, u) * _smoothstep(0.85, 0.55, abs_vn)
+        opd_pix += gut_opd * not_ph * inside
+        absorb_pix += gut_abs * not_ph * inside
+        scatter_pix += (
+            np.clip(gut_opd, 0.0, None) * 2.1 + gut_abs * 1.65
+        ) * not_ph * inside
+
+        # Subtle ventral vulva invagination at u ~ 0.525
+        vulva_d2 = ((u - 0.525) / 0.0075) ** 2 + ((vn + 0.91) / 0.13) ** 2
+        opd_pix -= 0.16 * np.exp(-0.5 * vulva_d2) * inside
+
+        return opd_pix, absorb_pix, scatter_pix
+
+    def render_transmitted_fields(
+        self,
+        body_world: np.ndarray,
+        worm_width: float,
+        x0: float,
+        y0: float,
+        scale: float,
+        out_w: int,
+        out_h: int,
+        trail_points: np.ndarray | None = None,
+    ):
+        """Return viewport-space ``OpticalPathField(opd, absorb, scatter, scale)``
+        for unified rig-level BF / Phase / DIC / Darkfield synthesis."""
+        from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
+
+        opd = self._sample_tile(self._agar_opd_tile, x0, y0, scale, out_w, out_h)
+        absorb = self._sample_tile(self._agar_abs_tile, x0, y0, scale, out_w, out_h)
+        scatter = self._sample_tile(self._agar_scat_tile, x0, y0, scale, out_w, out_h)
+
+        # Sinusoidal crawl groove in OP50 bacterial lawn (negative OPD indentation)
+        if trail_points is not None and len(trail_points) >= 3:
+            pts_vp = np.empty_like(trail_points, dtype=np.float32)
+            pts_vp[:, 0] = (trail_points[:, 0] - x0) * scale
+            pts_vp[:, 1] = (trail_points[:, 1] - y0) * scale
+            in_vp = (
+                (pts_vp[:, 0] >= -24.0) & (pts_vp[:, 0] < out_w + 24.0)
+                & (pts_vp[:, 1] >= -24.0) & (pts_vp[:, 1] < out_h + 24.0)
+            )
+            if np.any(in_vp):
+                track_opd = np.zeros((out_h, out_w), dtype=np.float32)
+                n_t = len(pts_vp)
+                rad_px = max(2, int(round(worm_width * 0.44 * scale)))
+                for k in range(n_t - 1):
+                    if not (in_vp[k] or in_vp[k + 1]):
+                        continue
+                    age_w = 0.22 + 0.78 * (k / max(n_t - 1, 1))
+                    p0 = (int(round(pts_vp[k, 0])), int(round(pts_vp[k, 1])))
+                    p1 = (int(round(pts_vp[k + 1, 0])), int(round(pts_vp[k + 1, 1])))
+                    cv2.line(track_opd, p0, p1, float(age_w), rad_px, lineType=cv2.LINE_AA)
+                track_opd = fast_blur(track_opd, max(1.4, 1.8 * np.sqrt(scale)))
+                opd -= track_opd * np.float32(0.095)
+                absorb += track_opd * np.float32(0.025)
+
+        proj = self._project_worm_bbox(
+            body_world, worm_width, x0, y0, scale, out_w, out_h,
+            pad_px=max(4.0, 3.0 * scale),
+        )
+        if proj is not None:
+            bx0, by0, bx1, by1, _bw, _bh = proj["bbox"]
+            px, py = proj["px"], proj["py"]
+            opd_pix, absorb_pix, scatter_pix = self._compute_worm_optical_fields(proj)
+            opd[by0:by1, bx0:bx1][py, px] += opd_pix
+            absorb[by0:by1, bx0:bx1][py, px] += absorb_pix
+            scatter[by0:by1, bx0:bx1][py, px] += scatter_pix
+
+        return OpticalPathField(
+            opd=opd,
+            absorb=absorb,
+            scatter=scatter,
+            scale=float(scale),
+        )
+
     # ── Mode 0: Authentic Nomarski DIC ───────────────────────────────────
 
     def render_dic(
@@ -741,101 +941,7 @@ class CelegansRenderer:
 
         bx0, by0, bx1, by1, bw, bh = proj["bbox"]
         px, py = proj["px"], proj["py"]
-        u, vn, R_vp = proj["u"], proj["vn"], proj["R_vp"]
-        half_w_vp = proj["half_w_vp"]
-
-        abs_vn = np.abs(vn)
-        aa = 0.85 / np.maximum(R_vp, 1.0)
-        inside = _smoothstep(1.0 + aa, 1.0 - aa, abs_vn)
-        tail_vis = np.clip(R_vp / 0.42, 0.0, 1.0)
-        inside *= tail_vis
-
-        # ── 1. Cylindrical translucent 3D body OPD dome ──
-        dome = np.sqrt(np.clip(1.0 - np.minimum(abs_vn, 1.0) ** 2, 0.0, 1.0))
-        cuticle = 0.14 * np.exp(-0.5 * ((abs_vn - 0.93) / 0.048) ** 2)
-        annul = 0.014 * np.sin(2.0 * np.pi * u * 165.0) * (abs_vn ** 2)
-
-        r_rel = R_vp / max(half_w_vp, 1.0)
-        opd_pix = (1.05 * dome + cuticle + annul) * (0.28 + 0.72 * r_rel) * inside
-        absorb_pix = np.zeros_like(opd_pix)
-
-        # ── 2. Bilobed Anterior Pharynx (true spherical terminal bulb + grinder) ──
-        r_ph = pharynx_radius_norm(u)
-        in_ph = (r_ph > 0.02) & (abs_vn < r_ph + 0.12)
-        if np.any(in_ph):
-            u_p = u[in_ph]
-            vn_p = vn[in_ph]
-            r_p = r_ph[in_ph]
-            rn_p = np.abs(vn_p) / np.maximum(r_p, 1e-4)
-            ph_mask = _smoothstep(1.10, 0.90, rn_p)
-            ph_dome = np.sqrt(np.clip(1.0 - np.minimum(rn_p, 1.0) ** 2, 0.0, 1.0))
-            ph_rim = 0.13 * np.exp(-0.5 * ((rn_p - 0.93) / 0.065) ** 2)
-
-            # Central pharyngeal lumen groove
-            lumen_u = _smoothstep(0.014, 0.028, u_p) * _smoothstep(0.192, 0.175, u_p)
-            lumen = -0.18 * np.exp(-0.5 * (vn_p / 0.062) ** 2) * lumen_u
-
-            # Metacorpus central transverse valve crease (u ~ 0.114)
-            meta_valve = -0.17 * np.exp(
-                -0.5 * (((u_p - 0.114) / 0.0042) ** 2 + (vn_p / 0.30) ** 2)
-            )
-
-            # Terminal bulb refractive grinder (u ~ 0.197): crisp circular/chevron cup
-            du_g = (u_p - 0.197) / 0.0075
-            dv_g = vn_p / 0.25
-            d2_g = du_g * du_g + dv_g * dv_g
-            grinder_cup = -0.44 * np.exp(-0.5 * d2_g)
-            grinder_cusp = 0.28 * np.exp(-0.5 * (d2_g / 0.22))
-            grinder_teeth = -0.14 * np.exp(
-                -0.5 * (((u_p - 0.197) / 0.0038) ** 2 + ((np.abs(vn_p) - 0.16) / 0.08) ** 2)
-            )
-
-            opd_pix[in_ph] += (
-                (0.45 * ph_dome + ph_rim) * ph_mask
-                + lumen
-                + meta_valve
-                + grinder_cup
-                + grinder_cusp
-                + grinder_teeth
-            ) * inside[in_ph]
-            absorb_pix[in_ph] += (
-                0.22 * np.exp(-0.5 * d2_g) + 0.04 * ph_mask
-            ) * inside[in_ph]
-
-        # ── 3. Four Crisp Translucent Oval Developing Embryos in Midbody Uterus ──
-        for eu, ev, au, bv, tilt in self._embryos:
-            near_e = np.abs(u - eu) < (au * 1.45)
-            if not np.any(near_e):
-                continue
-            du = (u[near_e] - eu) / au
-            dv = (vn[near_e] - ev) / bv
-            ct, st = np.cos(tilt), np.sin(tilt)
-            xr = du * ct - dv * st
-            yr = du * st + dv * ct
-            d2 = xr * xr + yr * yr
-            in_e = d2 < 1.25
-            if not np.any(in_e):
-                continue
-            idx_e = np.nonzero(near_e)[0][in_e]
-            d_e = np.sqrt(d2[in_e])
-            e_mask = _smoothstep(1.05, 0.90, d_e)
-            e_dome = np.sqrt(np.clip(1.0 - np.minimum(d_e, 1.0) ** 2, 0.0, 1.0))
-            # Crisp glassy eggshell rim
-            e_shell = 0.17 * np.exp(-0.5 * ((d_e - 0.95) / 0.052) ** 2)
-            # Subtle embryonic cleavage furrow
-            cleave = -0.04 * np.exp(-0.5 * (xr[in_e] / 0.18) ** 2) * e_mask
-            opd_pix[idx_e] += (0.55 * e_dome + e_shell + cleave) * inside[idx_e]
-
-        # ── 4. Translucent Granular Intestine & Cytoplasmic Atlas ──
-        gut_opd = self._sample_atlas(self._gut_opd_atlas, u, vn)
-        gut_abs = self._sample_atlas(self._gut_absorb_atlas, u, vn)
-        not_ph = 1.0 - _smoothstep(0.230, 0.208, u) * _smoothstep(0.85, 0.55, abs_vn)
-        opd_pix += gut_opd * not_ph * inside
-        absorb_pix += gut_abs * not_ph * inside
-
-        # Subtle ventral vulva invagination at u ~ 0.525
-        vulva_d2 = ((u - 0.525) / 0.0075) ** 2 + ((vn + 0.91) / 0.13) ** 2
-        opd_pix -= 0.16 * np.exp(-0.5 * vulva_d2) * inside
+        opd_pix, absorb_pix, _ = self._compute_worm_optical_fields(proj)
 
         opd_roi = np.zeros((bh, bw), dtype=np.float32)
         abs_roi = np.zeros((bh, bw), dtype=np.float32)

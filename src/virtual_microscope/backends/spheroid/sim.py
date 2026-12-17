@@ -37,6 +37,8 @@ import cv2
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 
 def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
@@ -144,6 +146,14 @@ class SpheroidSim(SimBase):
                 rng_seed=self._seed + 502,
             ),
         }
+
+        # Modular rig optics declarations (3D transmitted optics + FPbase Calcein/PI)
+        self._default_transmitted_modality = "brightfield"
+        self._transmitted_bg_level = 156.0
+        self._sample_fluorophores = [
+            SampleFluorophore("calcein", 1, "Calcein"),
+            SampleFluorophore("pi", 2, "PI"),
+        ]
 
         # Growth dynamics (off by default)
         self._growth_enabled = False
@@ -1150,6 +1160,279 @@ class SpheroidSim(SimBase):
             if blur_px > 0.4:
                 delta = cv2.GaussianBlur(delta, (0, 0), min(blur_px, 8.0))
             img[iy0:iy1, ix0:ix1] += delta
+
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Return viewport-space smooth Gaussian Z-weighted 3D spheroid OpticalPathField
+        (opd, absorb, scatter) with zero Z-popping."""
+        x0, y0, fov_world, scale = self._viewport_world_bounds()
+        out_w, out_h = self.viewport_width, self.viewport_height
+        z0 = float(self.focal_plane - self.tissue_z)
+        R = max(self.radius, 1.0)
+        _, _, _, _, _, _, shed_x, shed_y, shed_z, R_mat = self._get_view_coords()
+
+        # 1) Fast low-res (128x128) physical 3D optical thickness & necrotic core profile
+        lh, lw = max(32, out_h // 4), max(32, out_w // 4)
+        l_scale = scale * (lw / float(out_w))
+        wx_l = np.float32(x0) + (np.arange(lw, dtype=np.float32) + np.float32(0.5)) * np.float32(1.0 / l_scale)
+        wy_l = np.float32(y0) + (np.arange(lh, dtype=np.float32) + np.float32(0.5)) * np.float32(1.0 / l_scale)
+        dx = wx_l[None, :] - np.float32(self._cx)
+        dy = wy_l[:, None] - np.float32(self._cy)
+        r_perp2 = dx * dx + dy * dy
+        r_perp = np.sqrt(r_perp2)
+
+        inv_rp = np.float32(1.0) / np.maximum(r_perp, np.float32(1e-4))
+        ux_eq = dx * inv_rp
+        uy_eq = dy * inv_rp
+        uz_zero = np.zeros_like(ux_eq)
+        surf_mod_eq = self._shape_mod_3d(ux_eq, uy_eq, uz_zero, is_core=False, rot_mat=R_mat)
+        core_mod_eq = self._shape_mod_3d(ux_eq, uy_eq, uz_zero, is_core=True, rot_mat=R_mat)
+
+        R_proj = np.float32(R) * (np.float32(1.0) + surf_mod_eq)
+        R_nec_proj = np.float32(self._necrotic_r) * (np.float32(1.0) + core_mod_eq)
+
+        chord_total = np.sqrt(np.maximum(0.0, R_proj * R_proj - r_perp2)) / np.maximum(R_proj, np.float32(1.0))
+        chord_nec = np.sqrt(np.maximum(0.0, R_nec_proj * R_nec_proj - r_perp2)) / np.maximum(
+            R_nec_proj, np.float32(1.0)
+        )
+
+        nec_ratio = np.float32(self._necrotic_r / R)
+        norm_r_core = r_perp / np.maximum(R_nec_proj, np.float32(1.0))
+        core_soft = np.exp(-np.float32(0.55) * (norm_r_core ** np.float32(2.0))) * (chord_total > 0.0)
+
+        z_frac = abs(z0) / R
+        core_z_sharp = float(np.clip(1.0 - (abs(z0) / max(self._necrotic_r * 1.45, 1.0)) ** 2, 0.0, 1.0))
+        z_fade = 1.0 if z_frac <= 0.85 else max(0.18, math.exp(-((z_frac - 0.85) ** 1.5) * 2.0))
+
+        # Smooth Beer-Lambert optical density (translucent proliferative rim -> dense necrotic core)
+        tau_viable_l = np.float32(0.52 * z_fade) * (chord_total ** np.float32(1.40))
+        tau_core_l = np.float32(
+            1.45 * z_fade * (0.45 + 0.55 * core_z_sharp) * np.clip(nec_ratio / 0.45, 0.35, 1.35)
+        ) * (np.float32(0.20) * chord_nec + np.float32(0.80) * core_soft)
+
+        body_blur_l = min(9.0, (1.15 + 3.0 * (z_frac ** 1.35)) * scale)
+        tau_viable_l = cv2.GaussianBlur(tau_viable_l, (0, 0), max(0.9, body_blur_l))
+        tau_core_l = cv2.GaussianBlur(tau_core_l, (0, 0), max(1.0, body_blur_l * 1.1))
+
+        tau_viable = cv2.resize(tau_viable_l, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+        tau_core = cv2.resize(tau_core_l, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+        chord_full = cv2.resize(chord_total, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+
+        sphere_env = np.clip(chord_full / np.float32(0.16), 0.0, 1.0)
+        sphere_env = sphere_env * sphere_env * (np.float32(3.0) - np.float32(2.0) * sphere_env)
+
+        # World-locked cytoplasmic & necrotic debris textures
+        fine_tex = self._sample_world_texture(self._fine_tex, x0, y0, scale, out_h, out_w, tex_scale=1.25)
+        coarse_tex = self._sample_world_texture(self._coarse_tex, x0, y0, scale, out_h, out_w, tex_scale=0.92)
+
+        # 2) Smoothly Gaussian-weighted 3D cobblestone proliferative cellular layer
+        geom = self._get_cobblestone_geometry(x0, y0, fov_world, scale, out_h, out_w, z0)
+        h1 = geom["h1"]
+        h2 = geom["h2"]
+        cid = geom["cid"]
+        nuc_d2 = geom["nuc_d2"]
+        sub_h = geom["sub_h"]
+        z_wt = geom.get("z_wt", np.where(cid >= 0, np.float32(1.0), np.float32(0.0)))
+
+        in_cell = cid >= 0
+        soft_cov = np.clip(h1 / np.float32(0.24), 0.0, 1.0)
+        soft_cov = soft_cov * soft_cov * (np.float32(3.0) - np.float32(2.0) * soft_cov)
+        dome = np.sqrt(np.clip(h1 / np.maximum(z_wt, np.float32(0.12)), 0.0, 1.0))
+        cleft_margin = np.maximum(0.0, h1 - h2) / np.maximum(z_wt, np.float32(0.15))
+
+        cleft_t = np.clip(cleft_margin / np.float32(0.32), 0.0, 1.0)
+        cleft_smooth = cleft_t * cleft_t * (np.float32(3.0) - np.float32(2.0) * cleft_t)
+
+        rim_t = np.clip(h1 / np.maximum(z_wt * np.float32(0.28), np.float32(0.04)), 0.0, 1.0)
+        rim_smooth = rim_t * rim_t * (np.float32(3.0) - np.float32(2.0) * rim_t)
+
+        tone_map = np.ones((out_h, out_w), dtype=np.float32)
+        if np.any(in_cell):
+            tone_map[in_cell] = np.float32(0.50) + np.float32(0.50) * self._cell_bf_tone[cid[in_cell]]
+
+        rim_taper = np.float32(0.30) + np.float32(0.70) * sphere_env
+        focus_blend = soft_cov * np.clip(z_wt * np.float32(1.15), 0.0, 1.0) * rim_taper
+
+        # Smooth transition from translucent outer proliferative rim to dense scattering necrotic core
+        bulk_tau = tau_viable + tau_core
+        core_obscure = np.clip((tau_core - np.float32(0.25)) / np.float32(0.70), 0.0, 1.0) * np.float32(
+            0.45 + 0.55 * core_z_sharp
+        )
+        obscure_s = core_obscure * core_obscure * (np.float32(3.0) - np.float32(2.0) * core_obscure)
+
+        # Cohesive curved 3D spherical meniscus rim
+        limb_rim = np.exp(-((chord_full - np.float32(0.14)) / np.float32(0.09)) ** 2) * (chord_full > 0.005)
+        nuc_bump = np.exp(-nuc_d2 * np.float32(3.6))
+
+        # Assemble physical OPD, absorption, and high-angle scatter fields
+        bulk_opd = np.float32(0.46 * z_fade) * np.power(np.maximum(chord_full, np.float32(0.0)), np.float32(0.72))
+        cell_opd = (
+            (np.float32(0.56) * dome * (np.float32(0.22) + np.float32(0.78) * cleft_smooth) * rim_smooth
+             + np.float32(0.10) * nuc_bump)
+            * tone_map
+            * (np.float32(1.0) + np.float32(0.08) * fine_tex)
+            * focus_blend
+            * (np.float32(1.0) - np.float32(0.60) * obscure_s)
+        )
+        sub_opd = np.float32(0.18) * np.clip(sub_h, 0.0, 1.1) * (np.float32(0.25) + np.float32(0.75) * sphere_env)
+        core_gran_opd = np.float32(0.18) * obscure_s * (np.float32(0.5) + np.float32(0.45) * coarse_tex)
+        opd = bulk_opd + cell_opd + sub_opd + core_gran_opd + np.float32(0.16 * z_fade) * limb_rim
+
+        cleft_abs = (np.float32(1.0) - cleft_smooth * rim_smooth) * focus_blend * (np.float32(1.0) - np.float32(0.70) * obscure_s)
+        debris_abs_mod = np.clip(
+            np.float32(1.0) + (np.float32(0.26) * obscure_s + np.float32(0.08) * sphere_env) * (-coarse_tex),
+            0.55,
+            1.55,
+        )
+        absorb = (
+            bulk_tau * debris_abs_mod
+            + np.float32(0.24) * cleft_abs
+            + np.float32(0.08) * nuc_bump * focus_blend
+            + np.float32(0.22 * z_fade) * limb_rim
+        )
+
+        # High-angle optical scattering: dense necrotic center + intercellular borders + outer rim
+        scatter = (
+            np.float32(0.78) * obscure_s * np.clip(np.float32(0.75) + np.float32(0.35) * coarse_tex, 0.25, 1.45)
+            + np.float32(0.12) * tau_viable
+            + np.float32(0.28) * cleft_abs
+            + np.float32(0.32 * z_fade) * limb_rim
+            + np.float32(0.06) * np.abs(fine_tex) * focus_blend
+        )
+
+        # 3) Floating single-cell shed debris in medium
+        half_dof = float(self._dof) * 0.5
+        max_dz = 28.0 if not self._volumetric_3d else R * 1.8
+        for k in range(len(shed_x)):
+            dz_s = abs(float(shed_z[k]) - z0)
+            if dz_s > max_dz:
+                continue
+            uc = (float(shed_x[k]) - x0) * scale
+            vc = (float(shed_y[k]) - y0) * scale
+            r_px = float(self._shed_r[k]) * scale
+            defocus = max(0.0, dz_s - half_dof)
+            blur_px = defocus * (0.35 if max_dz <= 30.0 else 0.08) * scale
+            pad = int(math.ceil(r_px * 1.9 + blur_px * 2.5)) + 2
+            ix0 = max(0, int(math.floor(uc)) - pad)
+            ix1 = min(out_w, int(math.ceil(uc)) + pad + 1)
+            iy0 = max(0, int(math.floor(vc)) - pad)
+            iy1 = min(out_h, int(math.ceil(vc)) + pad + 1)
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+
+            dx_v = np.arange(ix0, ix1, dtype=np.float32) - np.float32(uc)
+            dy_v = np.arange(iy0, iy1, dtype=np.float32) - np.float32(vc)
+            dist_s = np.hypot(dx_v[None, :], dy_v[:, None])
+            rn = dist_s / max(r_px, 1.0)
+            atten_scale = 6.5 if max_dz <= 30.0 else max(28.0, R * 0.65)
+            atten = np.float32(1.0 / (1.0 + (defocus / atten_scale) ** 2))
+            body = np.clip((np.float32(1.0) - rn) / np.float32(0.25), 0.0, 1.0)
+            ring = np.exp(-((rn - np.float32(0.94)) / np.float32(0.16)) ** 2)
+
+            s_opd = (np.float32(0.46) * body + np.float32(0.20) * ring) * atten
+            s_abs = (np.float32(0.24) * body + np.float32(0.55) * ring) * atten
+            s_sct = (np.float32(0.26) * body + np.float32(0.62) * ring) * atten
+            if blur_px > 0.4:
+                bs = min(blur_px, 8.0)
+                s_opd = cv2.GaussianBlur(s_opd, (0, 0), bs)
+                s_abs = cv2.GaussianBlur(s_abs, (0, 0), bs)
+                s_sct = cv2.GaussianBlur(s_sct, (0, 0), bs)
+            opd[iy0:iy1, ix0:ix1] += s_opd
+            absorb[iy0:iy1, ix0:ix1] += s_abs
+            scatter[iy0:iy1, ix0:ix1] += s_sct
+
+        return OpticalPathField(
+            opd=opd,
+            absorb=np.maximum(absorb, np.float32(0.0)),
+            scatter=np.maximum(scatter, np.float32(0.0)),
+            scale=float(scale),
+        )
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field without sCMOS noise or pedestal."""
+        return self._render_viewport(mode_id).astype(np.float32, copy=False)
+
+    def _spectral_state_key(self) -> tuple:
+        return (
+            round(float(getattr(self, "_time", 0.0)), 6),
+            int(self._geom_version),
+            round(float(self.focal_plane - self.tissue_z), 4),
+            tuple(np.round(self.camera_offset, 3)),
+            int(self.current_objectiv),
+            bool(self._volumetric_3d),
+            round(self._rot_yaw, 5),
+            round(self._rot_pitch, 5),
+            round(self._rot_roll, 5),
+        )
+
+    def _apply_spectral_optics(
+        self,
+        raw_mixed: np.ndarray,
+        exposure: float,
+        intensity: float,
+        *,
+        is_dark: bool = False,
+    ) -> np.ndarray:
+        """3D-aware spectral optics: only blur mechanical tissue_z drift, preserving 3D Z-slicing."""
+        saved_fp = self.focal_plane
+        try:
+            self.focal_plane = 0.0
+            return super()._apply_spectral_optics(
+                raw_mixed, exposure, intensity, is_dark=is_dark
+            )
+        finally:
+            self.focal_plane = saved_fp
+
+    def _try_modular_snap(
+        self,
+        exposure: float,
+        intensity: float,
+    ) -> np.ndarray | None:
+        """3D-aware modular snap: preserves crisp 3D Z-sectioning without double-blurring focal_plane."""
+        sd = self.state_devices
+        has_tx_dev = "TransmittedLED" in sd
+        has_epi_dev = "EpiLED" in sd
+        has_cond_dev = "Condenser" in sd
+        use_tx = bool(self._use_unified_transmitted or has_cond_dev or has_tx_dev)
+        if use_tx:
+            epi = sd.get("EpiLED") or {}
+            epi_label = epi.get("label") or epi.get("Label") or "Off"
+            epi_power = float(epi.get("power", 100.0)) / 100.0
+            epi_on = (epi_label not in ("Off", "", None)) and (epi_power > 0.0)
+            if has_tx_dev:
+                tx = sd.get("TransmittedLED") or {}
+                tx_label = tx.get("label") or tx.get("Label") or "Off"
+                tx_power = float(tx.get("power", 100.0)) / 100.0
+                tx_on = (tx_label not in ("Off", "", None)) and (tx_power > 0.0)
+            elif not has_epi_dev:
+                tx_power = 1.0
+                tx_on = (self.mode == 0)
+            else:
+                tx_power = 0.0
+                tx_on = False
+            if tx_on and not epi_on:
+                fields = self._render_transmitted_fields()
+                cond = sd.get("Condenser") or {}
+                modality = (
+                    cond.get("label")
+                    or cond.get("Label")
+                    or getattr(self, "_default_transmitted_modality", "brightfield")
+                )
+                dic_angle = float(cond.get("dic_angle", 45.0))
+                defocus_um = -float(self.tissue_z)
+                engine = self._get_transmitted_engine()
+                frame = engine.render(
+                    fields,
+                    modality=modality,
+                    defocus_um=defocus_um,
+                    dic_angle_deg=dic_angle,
+                    bg_level=float(getattr(self, "_transmitted_bg_level", 156.0)),
+                    illumination_power=tx_power * float(intensity),
+                    exposure_scale=float(exposure) / 50.0,
+                )
+                frame = self._apply_off_axis_lateral_shift(frame)
+                frame = self._apply_sample_rotation(frame)
+                return np.clip(frame, 0.0, 255.0).astype(np.uint8)
+        return super()._try_modular_snap(exposure, intensity)
 
     # ── Channel 1: Calcein-AM (Live Green Fluorescence) Renderer ─────────
 
@@ -2183,6 +2466,10 @@ class SpheroidSim(SimBase):
         self._auto_step_tick()
         self._snap_count += 1
         self._current_exposure = exposure
+
+        modular_out = self._try_modular_snap(exposure, intensity)
+        if modular_out is not None:
+            return modular_out
 
         viewport = self._render_viewport(self.mode)
         viewport = self._apply_defocus(viewport)

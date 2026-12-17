@@ -7,6 +7,7 @@ BACKEND_INFO = {
     "extra_devices": [],
     "specimen": "H&E-stained tissue section",
     "modality": "Brightfield histopathology (RGB output)",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "A static stained tissue section. Switch between composite H&E view, "
         "isolated hematoxylin (nuclei), and eosin (cytoplasm/stroma) channels. "

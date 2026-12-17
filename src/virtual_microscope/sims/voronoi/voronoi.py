@@ -16,6 +16,8 @@ from scipy.spatial import Voronoi
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.nuclear_texture import render_textured_nuclei
+from virtual_microscope.pipeline.spectral import SampleFluorophore
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 
 # ── Fast optical blur & cached periodic texture tiles ─────────────────────
@@ -412,6 +414,14 @@ class VoronoiSim(SimBase):
         self._bf_full = None
         self._nuc_full = None
         self._mem_full = None
+        self._tx_geometry_version: int = 0
+        self._tx_fields_cache = None
+        self._default_transmitted_modality = "phase"
+        self._transmitted_bg_level = 148.0
+        self._sample_fluorophores = [
+            SampleFluorophore("dapi", 1, "DAPI"),
+            SampleFluorophore("ecad", 2, "mScarlet3"),
+        ]
         self._render_full_tissue()
 
         # Per-cell Z-stack support (None = all at tissue_z, no Z-stack)
@@ -1142,6 +1152,8 @@ class VoronoiSim(SimBase):
         In live_pipeline mode, stores clean (pre-pipeline) versions and applies
         pipeline dynamically during snap_frame() for photobleaching support.
         """
+        self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+        self._tx_fields_cache = None
         if self.live_pipeline:
             # Render without pipeline, store clean versions
             self._skip_pipeline = True
@@ -1351,6 +1363,324 @@ class VoronoiSim(SimBase):
         if apo is not None and i < len(apo):
             return int(apo[i])
         return 0
+
+    def _augment_transmitted_fields_full(
+        self,
+        opd: np.ndarray,
+        absorb: np.ndarray,
+        scatter: np.ndarray,
+        tx_scale: int,
+    ) -> None:
+        """Subclass hook to add specialized transmitted-light structures (e.g. mitotic rounding)."""
+
+    def _build_transmitted_fields_full(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+        """Synthesize full-world physical (opd, absorb, scatter) fields of the cobblestone monolayer."""
+        tx_scale = 2 if (int(self.internal_scale) >= 2 and max(self.width, self.height) <= 768) else 1
+        s = float(tx_scale)
+        h = int(self.height * tx_scale)
+        w = int(self.width * tx_scale)
+        renderable = getattr(self, "_renderable", None)
+        self._ensure_cell_looks()
+        tiles = _get_texture_tiles(tx_scale)
+        tile_n = tiles["n"]
+
+        opd = np.zeros((h, w), dtype=np.float32)
+        absorb = np.zeros((h, w), dtype=np.float32)
+        scatter = np.zeros((h, w), dtype=np.float32)
+
+        normal_idxs = []
+        normal_polys = []
+        normal_anchors = []
+        normal_base_opd = []
+        apo_cells = []
+
+        for i, poly in enumerate(self.render_polygons[: self.n_cells]):
+            if len(poly) < 3 or (renderable is not None and not renderable[i]):
+                continue
+            stage = self._get_apoptosis_stage(i)
+            base_val = 0.30 + (float(self.cell_gray[i]) - 127.5) * 0.0020
+            if stage >= 3:
+                cx = float(self.cell_centroids[i][0]) * s
+                cy = float(self.cell_centroids[i][1]) * s
+                cell_r = max(8.0 * s, float(self.nucleus_radii[i] * 2.5) * s)
+                apo_cells.append((i, cx, cy, cell_r, stage, base_val))
+            else:
+                pts_i = np.rint(poly * s).astype(np.int32)
+                normal_idxs.append(i)
+                normal_polys.append(pts_i)
+                normal_anchors.append(self.cell_centroids[i] * s)
+                normal_base_opd.append(base_val)
+
+        cell_mask_u8 = np.zeros((h, w), dtype=np.uint8)
+        dome_u8 = np.zeros((h, w), dtype=np.uint8)
+
+        if normal_polys:
+            cv2.fillPoly(cell_mask_u8, normal_polys, 255, lineType=cv2.LINE_AA)
+            b_norm = np.clip((np.asarray(normal_base_opd, dtype=np.float32) - 0.18) / 0.28, 0.0, 1.0)
+            b_canvas = np.zeros((h, w), dtype=np.uint8)
+            _paint_quantized(b_canvas, normal_polys, b_norm, bins=24)
+            inside = cell_mask_u8 > 0
+            opd[inside] = 0.18 + b_canvas[inside].astype(np.float32) * (0.28 / 255.0)
+
+            for sc, lv in ((1.0, 96), (0.74, 184), (0.46, 255)):
+                if sc == 1.0:
+                    cv2.fillPoly(dome_u8, normal_polys, lv, lineType=cv2.LINE_AA)
+                else:
+                    scaled_polys = [
+                        np.rint(anc[None, :] + sc * (p.astype(np.float32) - anc[None, :])).astype(np.int32)
+                        for p, anc in zip(normal_polys, normal_anchors)
+                    ]
+                    cv2.fillPoly(dome_u8, scaled_polys, lv, lineType=cv2.LINE_AA)
+
+        for _i, cx, cy, cell_r, _stage, base_val in apo_cells:
+            icx, icy, ir = int(round(cx)), int(round(cy)), max(1, int(round(cell_r)))
+            cv2.circle(cell_mask_u8, (icx, icy), ir, 255, -1, cv2.LINE_AA)
+            cv2.circle(dome_u8, (icx, icy), ir, 255, -1, cv2.LINE_AA)
+            cv2.circle(scatter, (icx, icy), ir, 0.55, max(1, int(round(1.2 * s))), cv2.LINE_AA)
+            y0, y1 = max(0, icy - ir - 1), min(h, icy + ir + 2)
+            x0, x1 = max(0, icx - ir - 1), min(w, icx + ir + 2)
+            if y1 > y0 and x1 > x0:
+                yy, xx = np.ogrid[y0:y1, x0:x1]
+                rr2 = ((xx - icx) ** 2 + (yy - icy) ** 2) / max(float(ir * ir), 1.0)
+                cm = rr2 <= 1.0
+                opd[y0:y1, x0:x1][cm] = base_val + 0.52 * np.sqrt(np.clip(1.0 - rr2[cm], 0.0, 1.0))
+
+        cell_mask = cell_mask_u8.astype(np.float32) * (1.0 / 255.0)
+        T = _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 2.3 * s) * cell_mask
+        opd += 0.44 * T
+        absorb += 0.075 * T
+
+        # Organic cell-cell junction cleft (apical groove between cobblestone cells)
+        junc_cleft_u8 = np.zeros((h, w), dtype=np.uint8)
+        junc_seam_u8 = np.zeros((h, w), dtype=np.uint8)
+        if normal_polys:
+            cleft_t = max(1, int(round(1.35 * s)))
+            seam_t = max(1, int(round(0.65 * s)))
+            cv2.polylines(junc_cleft_u8, normal_polys, True, 255, thickness=cleft_t, lineType=cv2.LINE_AA)
+            cv2.polylines(junc_seam_u8, normal_polys, True, 255, thickness=seam_t, lineType=cv2.LINE_AA)
+        b_pad = max(2, int(round(1.5 * s)))
+        for jc in (junc_cleft_u8, junc_seam_u8):
+            jc[:b_pad, :] = 0
+            jc[-b_pad:, :] = 0
+            jc[:, :b_pad] = 0
+            jc[:, -b_pad:] = 0
+
+        mem_mod = _tile_full(tiles["membrane"], tile_n, h, w, ox=self.seed * 19, oy=self.seed * 23)
+        j_mod = np.clip(0.76 + 0.34 * mem_mod, 0.42, 1.32)
+        cleft_f = _fast_blur(junc_cleft_u8.astype(np.float32) * (1.0 / 255.0), 1.15 * s)
+        seam_f = _fast_blur(junc_seam_u8.astype(np.float32) * (1.0 / 255.0), 0.50 * s)
+        opd -= 0.27 * cleft_f * j_mod * cell_mask
+        absorb += 0.068 * seam_f * j_mod * cell_mask
+        scatter += 0.16 * seam_f * j_mod * cell_mask
+
+        # Locally morphing cytoplasmic organelle & substrate micro-texture
+        if normal_polys:
+            sim_t = float(getattr(self, "_time", 0.0))
+            idx_arr = np.array(normal_idxs, dtype=np.int32)
+            ph_u8 = np.zeros((h, w), dtype=np.uint8)
+            _paint_quantized(ph_u8, normal_polys, self._cell_tex_off[idx_arr, 0], bins=32)
+            cell_ph = ph_u8.astype(np.float32) * (2.0 * np.pi / 255.0)
+            cyto_fine = _sample_morphing_tile(
+                tiles["cyto_fine"], tiles["cyto_fine_b"], tiles["phase"],
+                tile_n, h, w, sim_t,
+                vel_a=(-0.38 * tx_scale, 0.24 * tx_scale),
+                vel_b=(0.30 * tx_scale, -0.34 * tx_scale),
+                omega=0.38, phase_amp=1.55,
+                ox=int(self.seed * 29), oy=int(self.seed * 7),
+                extra_phase=cell_ph * np.float32(1.5),
+            )
+            cyto_med = _sample_morphing_tile(
+                tiles["cyto_med"], tiles["cyto_med_b"], tiles["phase"],
+                tile_n, h, w, sim_t,
+                vel_a=(0.26 * tx_scale, 0.16 * tx_scale),
+                vel_b=(-0.22 * tx_scale, 0.24 * tx_scale),
+                omega=0.26, phase_amp=1.35,
+                ox=int(self.seed * 11), oy=int(self.seed * 17),
+                extra_phase=cell_ph,
+            )
+        else:
+            cyto_fine = np.zeros((h, w), dtype=np.float32)
+            cyto_med = np.zeros((h, w), dtype=np.float32)
+
+        sub_tex = _tile_full(tiles["cyto_fine"], tile_n, h, w, ox=self.seed * 13, oy=self.seed * 7)
+        opd += (1.0 - cell_mask) * (0.010 * sub_tex)
+        opd += cell_mask * (0.044 * cyto_med + 0.026 * cyto_fine)
+
+        # Nuclei: smooth oval/kidney dome + crisp nuclear envelope rim + dense nucleoli + perinuclear vesicles
+        nuc_idxs, nuc_centers_i, nuc_radii_i, nuc_polys_i = self._build_nucleus_geometry(renderable=renderable)
+        if len(nuc_idxs) > 0:
+            ratio = s / float(self.internal_scale)
+            nuc_centers = nuc_centers_i * ratio
+            nuc_radii = nuc_radii_i * ratio
+            nuc_polys_f = [p * ratio for p in nuc_polys_i]
+            nuc_polys_int = [np.rint(p).astype(np.int32) for p in nuc_polys_f]
+            inner_polys_int = [
+                np.rint(c[None, :] + 0.62 * (p - c[None, :])).astype(np.int32)
+                for p, c in zip(nuc_polys_f, nuc_centers)
+            ]
+
+            nm_u8 = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(nm_u8, nuc_polys_int, 195, lineType=cv2.LINE_AA)
+            cv2.fillPoly(nm_u8, inner_polys_int, 255, lineType=cv2.LINE_AA)
+            nm = np.minimum(_fast_blur(nm_u8.astype(np.float32) * (1.0 / 255.0), 0.85 * s), 1.0)
+
+            # Nuclear envelope ridge
+            nrim_u8 = np.zeros((h, w), dtype=np.uint8)
+            cv2.polylines(nrim_u8, nuc_polys_int, True, 255, thickness=max(1, int(round(0.75 * s))), lineType=cv2.LINE_AA)
+            nuc_rim = _fast_blur(nrim_u8.astype(np.float32) * (1.0 / 255.0), 0.50 * s) * cell_mask
+
+            # Perinuclear organelle cloud (outside nucleus)
+            peri_u8 = np.zeros((h, w), dtype=np.uint8)
+            peri_polys_int = [
+                np.rint(c[None, :] + 1.85 * (p - c[None, :])).astype(np.int32)
+                for p, c in zip(nuc_polys_f, nuc_centers)
+            ]
+            cv2.fillPoly(peri_u8, peri_polys_int, 255, lineType=cv2.LINE_AA)
+            peri_ring = _fast_blur(peri_u8.astype(np.float32) * (1.0 / 255.0), 1.7 * s)
+            peri_ring *= cell_mask * np.clip(1.0 - nm * 1.4, 0.0, 1.0)
+
+            pos_gran = np.clip(cyto_fine - 0.80, 0.0, None) * peri_ring
+            neg_gran = np.clip(-cyto_fine - 1.35, 0.0, None) * peri_ring
+            opd += 0.14 * pos_gran - 0.12 * neg_gran
+            absorb += 0.11 * pos_gran
+            scatter += 0.34 * pos_gran + 0.48 * neg_gran
+
+            # Smooth raised oval nuclear dome + envelope ridge
+            opd += (0.14 + 0.025 * cyto_med) * nm + 0.14 * nuc_rim
+            absorb += 0.095 * nuc_rim
+            scatter += 0.18 * nuc_rim
+
+            # Dense high-refractive-index nucleoli (shared exact positions with DAPI/H2B!)
+            ncl_u8 = np.zeros((h, w), dtype=np.uint8)
+            meta_all = getattr(self, "_cell_nucleoli_meta", [])
+            for idx, (ncx, ncy), r_i in zip(nuc_idxs, nuc_centers, nuc_radii):
+                asp = float(self._nuc_aspect[idx])
+                ori = float(self._nuc_orient[idx])
+                co, so = np.cos(ori), np.sin(ori)
+                meta_i = meta_all[idx] if idx < len(meta_all) else None
+                for ni, (ang, dist_f, rad_f) in enumerate(self._cell_nucleoli[idx]):
+                    nr = rad_f * r_i
+                    if nr < 0.5:
+                        continue
+                    lx = dist_f * r_i * asp * np.cos(ang)
+                    ly = dist_f * r_i * np.sin(ang)
+                    px = ncx + lx * co - ly * so
+                    py = ncy + lx * so + ly * co
+                    if meta_i is not None and ni < len(meta_i):
+                        e_asp, e_deg, dens = meta_i[ni]
+                    else:
+                        e_asp, e_deg, dens = 1.22, 25.0 * ni, 0.85
+                    ax_maj = max(1, int(round(nr * np.sqrt(e_asp) * 4.0)))
+                    ax_min = max(1, int(round((nr / np.sqrt(e_asp)) * 4.0)))
+                    val = int(np.clip(round(dens * 255.0), 0, 255))
+                    cv2.ellipse(
+                        ncl_u8,
+                        (int(round(px * 4.0)), int(round(py * 4.0))),
+                        (ax_maj, ax_min),
+                        float(e_deg), 0.0, 360.0,
+                        val, -1, lineType=cv2.LINE_AA, shift=2,
+                    )
+            nucleoli = _fast_blur(ncl_u8.astype(np.float32) * (1.0 / 255.0), 0.55 * s)
+            nm_gate = np.clip(nm * 1.6, 0.0, 1.0)
+            opd += 0.34 * nucleoli * nm_gate
+            absorb += 0.23 * nucleoli * nm_gate
+            scatter += 0.40 * nucleoli * nm_gate
+
+        # Wound debris particles (if present)
+        debris = getattr(self, "_wound_debris", None)
+        if debris:
+            for ox, oy, r_world, bright in debris:
+                ix, iy = int(round(ox * s)), int(round(oy * s))
+                ir = max(1, int(round(r_world * s)))
+                if 0 <= ix < w and 0 <= iy < h:
+                    cv2.circle(opd, (ix, iy), ir, float(0.28 + 0.20 * bright), -1, cv2.LINE_AA)
+                    cv2.circle(absorb, (ix, iy), ir, float(0.18 + 0.12 * (1.0 - bright)), -1, cv2.LINE_AA)
+                    cv2.circle(scatter, (ix, iy), ir, float(0.55 + 0.30 * bright), -1, cv2.LINE_AA)
+
+        # Allow subclasses (e.g. FucciSim mitotic rounding domes) to augment physical fields
+        self._augment_transmitted_fields_full(opd, absorb, scatter, tx_scale)
+
+        np.clip(absorb, 0.0, None, out=absorb)
+        np.clip(scatter, 0.0, None, out=scatter)
+        return opd, absorb, scatter, tx_scale
+
+    def _crop_tx_field(self, arr: np.ndarray, tx_scale: int) -> tuple[np.ndarray, float]:
+        """Crop a full-world physical field to exact viewport resolution and return (crop, scale)."""
+        ih, iw = arr.shape[:2]
+        out_w, out_h = self.viewport_width, self.viewport_height
+        obj = self.current_objectiv
+        fov_world = self._FOV_MAP.get(obj, min(512, self.width))
+        fov_int = int(round(fov_world * tx_scale))
+
+        cx_world = int(self.camera_offset[0] + self._drift_accumulator[0]) + out_w // 2
+        cy_world = int(self.camera_offset[1] + self._drift_accumulator[1]) + out_h // 2
+        cx_int = int(cx_world * tx_scale)
+        cy_int = int(cy_world * tx_scale)
+
+        half = fov_int // 2
+        x0 = max(0, min(cx_int - half, iw - fov_int))
+        y0 = max(0, min(cy_int - half, ih - fov_int))
+        crop = arr[y0:y0 + fov_int, x0:x0 + fov_int]
+
+        if crop.shape[0] < fov_int or crop.shape[1] < fov_int:
+            padded = np.zeros((fov_int, fov_int), dtype=np.float32)
+            padded[:crop.shape[0], :crop.shape[1]] = crop
+            crop = padded
+
+        if crop.shape[0] > out_h or crop.shape[1] > out_w:
+            crop = cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_AREA)
+        elif crop.shape[0] < out_h or crop.shape[1] < out_w:
+            crop = cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+        else:
+            crop = crop.copy()
+
+        vp_scale = float(out_w) / float(max(fov_world, 1))
+        return crop, vp_scale
+
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Return cached viewport-space OpticalPathField for unified condenser optics."""
+        cache_key = (
+            int(getattr(self, "_tx_geometry_version", 0)),
+            round(float(getattr(self, "_time", 0.0)), 6),
+        )
+        cached = getattr(self, "_tx_fields_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            opd_full, abs_full, scat_full, tx_scale = cached[1]
+        else:
+            opd_full, abs_full, scat_full, tx_scale = self._build_transmitted_fields_full()
+            self._tx_fields_cache = (cache_key, (opd_full, abs_full, scat_full, tx_scale))
+
+        opd_vp, vp_scale = self._crop_tx_field(opd_full, tx_scale)
+        abs_vp, _ = self._crop_tx_field(abs_full, tx_scale)
+        scat_vp, _ = self._crop_tx_field(scat_full, tx_scale)
+        return OpticalPathField(
+            opd=opd_vp,
+            absorb=abs_vp,
+            scatter=scat_vp,
+            scale=vp_scale,
+        )
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field without double-adding sCMOS noise."""
+        if mode_id in (1, 2) and not getattr(self, "_fucci_enabled", False):
+            # Prefer clean pre-pipeline image if cached, else render clean without noise
+            if mode_id == 1 and self._nuc_clean is not None:
+                full = self._nuc_clean
+            elif mode_id == 2 and self._mem_clean is not None:
+                full = self._mem_clean
+            else:
+                saved_skip = self._skip_pipeline
+                self._skip_pipeline = True
+                try:
+                    full = self._render_nuc_full() if mode_id == 1 else self._render_mem_full()
+                finally:
+                    self._skip_pipeline = saved_skip
+            vp = self._crop_fov(full)
+            if vp.ndim == 3:
+                vp = cv2.cvtColor(vp, cv2.COLOR_BGR2GRAY)
+            # Remove fixed 5.0 baseline so pure fluorescence photon signal starts at 0
+            return np.maximum(vp.astype(np.float32) - np.float32(5.0), np.float32(0.0))
+        return super()._render_raw_fluo_channel(mode_id)
 
     def _render_bf_full(self) -> np.ndarray:
         """Render full brightfield/phase-contrast epithelial monolayer at internal resolution."""

@@ -41,6 +41,7 @@ import cv2
 import numpy as np
 
 from virtual_microscope.backends.erk_ktr.optics import blur
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 # Upsample 32 vertices -> 96 points with cusp-preserving interpolation
 _SMOOTH_PTS = 96
@@ -1103,3 +1104,244 @@ class CellRenderer:
             halo = blur(halo_src, self.HALO_UM * scale) - halo_src
             img += self.PHASE_HALO * np.clip(halo, 0.0, None)
         return np.clip(img, 0, 255).astype(np.uint8)
+
+    def render_transmitted_fields(
+        self,
+        cells,
+        origin,
+        scale: float,
+        shape: tuple[int, int],
+        sim_time: float = 0.0,
+    ) -> OpticalPathField:
+        """Build physical viewport-space OpticalPathField(opd, absorb, scatter) for
+        unified TransmittedOpticsEngine (Brightfield + TIE defocus, Phase, DIC, Darkfield)."""
+        h, w = shape
+        f = np.float32
+        vis = list(self._visible(cells, origin, scale, shape))
+        self.last_visible = [c for c, _ in vis]
+
+        opd = np.zeros((h, w), dtype=f)
+        absorb = np.zeros((h, w), dtype=f)
+        scatter = np.zeros((h, w), dtype=f)
+
+        # 1. Plastic well walls outside rounded-square wells (0 inside well floor)
+        if getattr(self, "draw_walls", True):
+            well_mask = np.zeros((h, w), dtype=np.uint8)
+            half_px = self.well_half * scale
+            polys = []
+            for cx, cy in self.wells:
+                x, y = (cx - origin[0]) * scale, (cy - origin[1]) * scale
+                if x + half_px < 0 or x - half_px > w or y + half_px < 0 or y - half_px > h:
+                    continue
+                polys.append(_rounded_square((x, y), half_px, self.corner_radius * scale))
+            if polys:
+                cv2.fillPoly(well_mask, polys, 255, lineType=cv2.LINE_AA)
+            outside = np.float32(1.0) - well_mask.astype(f) * np.float32(1.0 / 255.0)
+            if float(outside.max()) > 1e-4:
+                wall_soft = blur(outside, max(1.0, self.WALL_BLUR_UM * 0.5 * scale))
+                opd += np.float32(0.95) * wall_soft
+                absorb += np.float32(0.38) * wall_soft
+                wall_rim = np.abs(outside - wall_soft)
+                scatter += np.float32(0.85) * wall_rim
+
+        # 2. Substrate debris particles
+        if len(self.debris):
+            dbr = np.zeros((h, w), np.uint8)
+            for x, y, r in self.debris:
+                px, py = (x - origin[0]) * scale, (y - origin[1]) * scale
+                rp = r * scale
+                if -rp < px < w + rp and -rp < py < h + rp and rp >= 0.6:
+                    cv2.circle(
+                        dbr,
+                        (int(round(px * 4)), int(round(py * 4))),
+                        int(round(rp * 4)),
+                        255,
+                        -1,
+                        lineType=cv2.LINE_AA,
+                        shift=2,
+                    )
+            if np.any(dbr):
+                d = blur(dbr.astype(f) * np.float32(1.0 / 255.0), 0.3 * scale)
+                opd += np.float32(0.85) * d
+                absorb += np.float32(0.32) * d
+                scatter += np.float32(1.15) * d
+
+        if not vis:
+            return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=float(scale))
+
+        looks = [self.look(c) for c, _ in vis]
+        npts = _SMOOTH_PTS if scale >= 0.8 else _SMOOTH_PTS // 2
+        bodies, nuclei, ncent, nrad, _ = _geometry(vis, looks, scale, npts, sim_time=sim_time)
+        body_i = _scaled(bodies, ncent, 1.0)
+        nuc_i = _scaled(nuclei, ncent, 1.0)
+        use_tex = scale >= 0.6
+
+        # 3D cell height dome T and binary cell mask
+        t_canvas = np.zeros((h, w), np.uint8)
+        for s_, lv in zip(_T_SCALES, _T_LEVELS):
+            cv2.fillPoly(t_canvas, _scaled(bodies, ncent, s_), int(round(lv * 255)), lineType=cv2.LINE_AA)
+        mask_u8 = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(mask_u8, body_i, 255, lineType=cv2.LINE_AA)
+        mask_f = mask_u8.astype(f) * np.float32(1.0 / 255.0)
+        T = blur(t_canvas.astype(f) * np.float32(1.0 / 255.0), 2.2 * scale) * mask_f
+
+        # Ovoid nuclei + nuclear envelope rim + irregular nucleoli
+        nuc_u8 = np.zeros((h, w), np.uint8)
+        ones = np.ones(len(vis), dtype=np.float64)
+        _paint(nuc_u8, nuc_i, 0.86 * ones, bins=48)
+        _paint(nuc_u8, _scaled(nuclei, ncent, 0.68), ones, bins=48)
+        nm = np.minimum(blur(nuc_u8.astype(f) * np.float32(1.0 / 255.0), 0.22 * scale), np.float32(1.0))
+        nuc_rim = np.clip(blur(nm, 0.50 * scale) - nm, np.float32(0.0), None) * np.float32(5.0)
+
+        nl_u8 = np.zeros((h, w), np.uint8)
+        for lk, a, nr in zip(looks, ncent, nrad):
+            for dx_f, dy_f, rmaj_f, rmin_f, tilt, opac in lk.nucleoli:
+                ax_maj = rmaj_f * nr
+                ax_min = rmin_f * nr
+                if ax_maj < 0.65:
+                    continue
+                cx = a[0] + dx_f * nr
+                cy = a[1] + dy_f * nr
+                cv2.ellipse(
+                    nl_u8,
+                    (int(round(cx * 4)), int(round(cy * 4))),
+                    (max(1, int(round(ax_maj * 4))), max(1, int(round(ax_min * 4)))),
+                    tilt,
+                    0.0,
+                    360.0,
+                    int(round(opac * 255)),
+                    -1,
+                    lineType=cv2.LINE_AA,
+                    shift=2,
+                )
+        nuc_void = blur(nl_u8.astype(f) * np.float32(1.0 / 255.0), 0.18 * scale)
+
+        # Plasma membrane edge ridge (additive at cell-cell contacts)
+        edge_acc = np.zeros((h, w), dtype=f)
+        ew = max(1, int(round(0.60 * scale)))
+        tmp_e = np.zeros((h, w), np.uint8)
+        for poly in body_i:
+            x0 = max(0, int(poly[:, 0].min()) - 3)
+            y0 = max(0, int(poly[:, 1].min()) - 3)
+            x1 = min(w, int(poly[:, 0].max()) + 4)
+            y1 = min(h, int(poly[:, 1].max()) + 4)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            sub = tmp_e[y0:y1, x0:x1]
+            sub.fill(0)
+            cv2.polylines(sub, [poly - np.array([x0, y0], dtype=np.int32)], True, 255, ew, lineType=cv2.LINE_AA)
+            edge_acc[y0:y1, x0:x1] += sub.astype(f) * np.float32(1.0 / 255.0)
+        edge_f = blur(edge_acc, 0.16 * scale)
+
+        # Rounded mitotic cells vs flat adherent cells
+        round_mask = np.zeros((h, w), np.uint8)
+        for idx_c, c in enumerate(self.last_visible):
+            if bool(getattr(c, "is_rounded", False)):
+                cv2.fillPoly(round_mask, [body_i[idx_c]], 255, lineType=cv2.LINE_AA)
+        round_f = blur(round_mask.astype(f) * np.float32(1.0 / 255.0), 0.35 * scale)
+        flat_f = np.float32(1.0) - np.clip(round_f * np.float32(1.2), np.float32(0.0), np.float32(1.0))
+
+        # Perinuclear organelle cluster + discrete refractile lipid droplets / vesicles
+        ves_dark = np.zeros((h, w), dtype=f)
+        ves_bright = np.zeros((h, w), dtype=f)
+        peri_cloud = np.zeros((h, w), np.uint8)
+        for c, lk, a in zip(self.last_visible, looks, ncent):
+            gd = getattr(c, "golgi_dir", None)
+            g_ang = float(np.arctan2(gd[1], gd[0])) if gd is not None else 0.0
+            base_px = c.base_r * scale
+            gc = a + (0.28 * base_px) * np.array([np.cos(g_ang), np.sin(g_ang)])
+            cv2.circle(
+                peri_cloud,
+                (int(round(gc[0] * 4)), int(round(gc[1] * 4))),
+                max(2, int(round(0.76 * base_px * 4))),
+                int(round(min(1.0, 0.72 * lk.granule_gain) * 255)),
+                -1,
+                lineType=cv2.LINE_AA,
+                shift=2,
+            )
+            for la, lrad, prad, is_b, amp in lk.lipid_droplets:
+                ang_l = g_ang + la
+                vi = int(round(((ang_l % (2.0 * np.pi)) / (2.0 * np.pi)) * len(c.r))) % len(c.r)
+                r_use = min(lrad * c.base_r, 0.86 * float(c.r[vi])) * scale
+                px = a[0] + r_use * np.cos(ang_l)
+                py = a[1] + r_use * np.sin(ang_l)
+                if not (-3 <= px < w + 3 and -3 <= py < h + 3):
+                    continue
+                target = ves_bright if is_b else ves_dark
+                cv2.circle(
+                    target,
+                    (int(round(px * 4)), int(round(py * 4))),
+                    max(1, int(round(prad * base_px * 4))),
+                    amp,
+                    -1,
+                    lineType=cv2.LINE_AA,
+                    shift=2,
+                )
+
+        peri_f = blur(peri_cloud.astype(f) * np.float32(1.0 / 255.0), 2.8 * scale) * mask_f * (np.float32(1.0) - nm)
+        ves_dark_f = blur(ves_dark, 0.16 * scale) * mask_f * (np.float32(1.0) - nm)
+        ves_bright_f = blur(ves_bright, 0.16 * scale) * mask_f * (np.float32(1.0) - nm)
+        fib_f = self._fibre_canvas(cells, origin, scale, shape)
+        spike_f = self._microspikes_canvas(vis, looks, bodies, scale, shape)
+
+        if use_tex:
+            b_centers = [p for _, p in vis]
+            t_fine = self._texture(shape, bodies, b_centers, scale, "fine")
+            t_micro = self._texture(shape, bodies, b_centers, scale, "micro")
+            t_fiber = self._texture(shape, bodies, b_centers, scale, "fiber")
+            gran_w = (np.float32(0.35) * T + np.float32(0.95) * peri_f) * (np.float32(1.0) - nm)
+            gran_dark = (
+                np.float32(0.40) * np.clip(t_fine - np.float32(0.65), np.float32(0.0), None)
+                + np.float32(0.80) * np.clip(t_micro - np.float32(0.55), np.float32(0.0), None)
+            ) * gran_w
+            cyto_grain = (
+                np.float32(0.45) * t_fiber + np.float32(0.35) * t_fine + np.float32(0.35) * t_micro
+            ) * mask_f * (np.float32(1.0) - np.float32(0.78) * nm)
+            nuc_grain = (np.float32(0.40) * t_fine + np.float32(0.35) * t_micro) * nm
+        else:
+            gran_dark = cyto_grain = nuc_grain = np.float32(0.0)
+
+        soma_dome = np.power(np.clip(T, np.float32(0.0), np.float32(1.0)), np.float32(1.15))
+
+        # Physical optical path difference: thin lamellipodia -> thick soma dome ->
+        # ovoid nucleus + nuclear rim + dense nucleoli + perinuclear granules + rounded mitotic domes
+        opd += (
+            np.float32(0.22) * mask_f * flat_f
+            + np.float32(0.68) * soma_dome * flat_f
+            + np.float32(0.14) * edge_f
+            + np.float32(0.12) * nm * flat_f
+            + np.float32(0.22) * nuc_rim * flat_f
+            + np.float32(0.50) * nuc_void * flat_f
+            + np.float32(0.06) * nuc_grain * flat_f
+            + np.float32(0.16) * gran_dark
+            + np.float32(0.26) * ves_dark_f
+            + np.float32(0.34) * ves_bright_f
+            + np.float32(0.07) * cyto_grain
+            + round_f * np.float32(1.28) * (np.float32(0.45) + np.float32(0.55) * T)
+            + np.float32(0.18) * fib_f
+            + np.float32(0.10) * spike_f
+        )
+        absorb += (
+            np.float32(0.07) * soma_dome * flat_f
+            + np.float32(0.16) * nuc_void * flat_f
+            + np.float32(0.14) * ves_dark_f
+            + np.float32(0.08) * gran_dark
+            + np.float32(0.16) * round_f
+        )
+        scatter += (
+            np.float32(0.95) * ves_bright_f
+            + np.float32(0.65) * ves_dark_f
+            + np.float32(0.38) * peri_f
+            + np.float32(0.36) * nuc_void * flat_f
+            + np.float32(0.24) * edge_f
+            + np.float32(0.32) * fib_f
+            + np.float32(0.22) * spike_f
+            + np.float32(0.68) * round_f
+        )
+
+        return OpticalPathField(
+            opd=np.maximum(opd, np.float32(0.0)),
+            absorb=np.maximum(absorb, np.float32(0.0)),
+            scatter=np.maximum(scatter, np.float32(0.0)),
+            scale=float(scale),
+        )

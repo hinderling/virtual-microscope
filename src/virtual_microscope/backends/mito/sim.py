@@ -34,6 +34,8 @@ from scipy.spatial import cKDTree
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 
 def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
@@ -198,8 +200,17 @@ class MitoSim(SimBase):
         self._dirty = True
         self._render_cache: dict[int, np.ndarray] = {}
         self._static_bf_base: np.ndarray | None = None
+        self._static_tx_base: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
         self._static_mito_fields: dict | None = None
         self._static_tex_w: dict | None = None
+
+        # Modular rig optics declarations (TransmittedOpticsEngine + FPbase spectral mixing)
+        self._default_transmitted_modality = "phase"
+        self._transmitted_bg_level = 148.0
+        self._sample_fluorophores = [
+            SampleFluorophore("dapi", 1, "DAPI"),
+            SampleFluorophore("mitotracker", 2, "MitoTracker"),
+        ]
 
     # ----------------------------------------------------------------
     # Organic cell & nucleus geometry
@@ -1683,6 +1694,225 @@ class MitoSim(SimBase):
                 _add_line(ex, ey, mx, my, min(165.0, min(eb, mb) * psi_scale * 0.68))
 
     # ----------------------------------------------------------------
+    # Modular rig optics hooks
+    # ----------------------------------------------------------------
+
+    def _ensure_static_tx_base(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Lazily build and cache static physical optical fields at 2x world resolution:
+        adherent spread cell dome (opd ~ 0.35), prominent oval nucleus (opd ~ 0.65)
+        with 1-3 irregular nucleoli, perinuclear vesicles/granules, and coverslip grain."""
+        if self._static_tx_base is not None:
+            return self._static_tx_base
+
+        ws = self.width
+        st = self._ensure_static_textures()
+        T = st["T"]
+        peri_dome = st["peri_dome"]
+        nuc_dome = st["nuc_dome"]
+        nuc_soft = st["nuc_soft"]
+        nucleoli_w = st["nucleoli_w"]
+        tex_fine = st["fine"]
+        tex_med = st["med"]
+        tex_coarse = st["coarse"]
+        cell_mask = self._cell_mask_w
+        cyto_mask = cell_mask * (1.0 - nuc_soft)
+        mask_soft = _fast_blur(cell_mask, 1.6)
+
+        # World-resolution static optical fields
+        opd_w = (1.0 - cell_mask) * (0.008 * tex_med + 0.006 * tex_fine)
+        abs_w = np.zeros((ws, ws), dtype=np.float32)
+        scat_w = np.zeros((ws, ws), dtype=np.float32)
+
+        # Coverslip debris
+        if self._debris:
+            debris_w = np.zeros((ws, ws), dtype=np.float32)
+            for dx, dy, dr in self._debris:
+                cv2.circle(
+                    debris_w, (int(round(dx)), int(round(dy))),
+                    max(1, int(round(dr))), 1.0, -1, cv2.LINE_AA,
+                )
+            debris_soft = _fast_blur(debris_w, 1.0)
+            opd_w += 0.32 * debris_soft
+            abs_w += 0.16 * debris_soft
+            scat_w += 0.45 * debris_soft
+
+        # Subtle radial actin stress-fiber striations across thin spread lamellipodia
+        fibers_w = np.zeros((ws, ws), dtype=np.float32)
+        frng = np.random.default_rng(self._seed + 3141)
+        for tip_x, tip_y in self._lobe_tips_w:
+            ang_tip = math.atan2(tip_y - self._nuc_cy, tip_x - self._nuc_cx)
+            for _ in range(6):
+                a_j = ang_tip + float(frng.uniform(-0.28, 0.28))
+                r0 = self._nuc_radius + float(frng.uniform(14.0, 38.0))
+                r1 = math.hypot(tip_x - self._nuc_cx, tip_y - self._nuc_cy) * float(frng.uniform(0.75, 0.96))
+                p0 = (int(round(self._nuc_cx + r0 * math.cos(a_j))),
+                      int(round(self._nuc_cy + r0 * math.sin(a_j))))
+                p1 = (int(round(self._nuc_cx + r1 * math.cos(a_j + float(frng.uniform(-0.07, 0.07))))),
+                      int(round(self._nuc_cy + r1 * math.sin(a_j + float(frng.uniform(-0.07, 0.07))))))
+                cv2.line(fibers_w, p0, p1, float(frng.uniform(0.35, 0.9)), 1, cv2.LINE_AA)
+        fibers_w = _fast_blur(fibers_w, 1.1) * cyto_mask * np.clip(1.0 - peri_dome * 0.65, 0.15, 1.0)
+
+        # Delicate lamellipodial cortical ruffle
+        rim_band = np.exp(-((self._cell_dist_in - 2.0) / 2.6) ** 2).astype(np.float32) * mask_soft
+
+        # Adherent spread cell dome (opd ~ 0.10 periphery -> ~0.38 perinuclear dome)
+        opd_w += 0.09 * mask_soft + 0.30 * T + 0.055 * fibers_w + 0.045 * rim_band
+        abs_w += 0.035 * T + 0.025 * fibers_w + 0.025 * rim_band
+        scat_w += 0.065 * fibers_w + 0.08 * rim_band
+
+        # Granular perinuclear cytoplasm
+        gran_weight = cyto_mask * (0.10 + 0.90 * (peri_dome ** 1.35))
+        pos_gran = np.clip(tex_fine - 0.35, 0.0, None) * gran_weight
+        opd_w += 0.12 * pos_gran + 0.026 * tex_med * cyto_mask * (0.25 + 0.75 * T) + 0.014 * tex_coarse * cyto_mask
+        abs_w += 0.08 * pos_gran
+        scat_w += 0.24 * pos_gran
+
+        # Prominent oval/bean nucleus (opd ~ 0.65 total dome) + irregular nucleoli
+        nuc_dark = _fast_blur(nucleoli_w, 1.8)
+        opd_w += 0.28 * nuc_dome + (0.022 * tex_fine + 0.016 * tex_med) * nuc_soft + 0.30 * nuc_dark
+        abs_w += 0.03 * nuc_dome + 0.22 * nuc_dark
+        scat_w += 0.36 * nuc_dark
+
+        # Upsample to 2x world resolution for crisp high-mag nuclear envelope & vesicles
+        sz2 = (ws * 2, ws * 2)
+        opd_2 = cv2.resize(opd_w.astype(np.float32), sz2, interpolation=cv2.INTER_LINEAR)
+        abs_2 = cv2.resize(abs_w.astype(np.float32), sz2, interpolation=cv2.INTER_LINEAR)
+        scat_2 = cv2.resize(scat_w.astype(np.float32), sz2, interpolation=cv2.INTER_LINEAR)
+
+        # Crisp nuclear envelope ridge at 2x
+        env_2 = np.zeros(sz2, dtype=np.float32)
+        nuc_poly_2 = np.rint(self._nuc_poly_w * 2.0).astype(np.int32)
+        cv2.polylines(env_2, [nuc_poly_2], True, 1.0, 2, lineType=cv2.LINE_AA)
+        env_2 = _fast_blur(env_2, 1.1)
+        opd_2 += 0.15 * env_2
+        abs_2 += 0.11 * env_2
+        scat_2 += 0.20 * env_2
+
+        # Perinuclear vesicles & refractile droplets at 2x
+        ves_dark = np.zeros(sz2, dtype=np.float32)
+        ves_bright = np.zeros(sz2, dtype=np.float32)
+        for vx, vy, vr, is_bright, strength in self._phase_vesicles:
+            cx_2 = int(round(vx * 2.0))
+            cy_2 = int(round(vy * 2.0))
+            r_2 = max(1, int(round(vr * 2.0)))
+            if is_bright:
+                cv2.circle(ves_bright, (cx_2, cy_2), max(1, int(round(r_2 * 0.80))),
+                           strength, -1, cv2.LINE_AA)
+            else:
+                cv2.circle(ves_dark, (cx_2, cy_2), r_2, strength, -1, cv2.LINE_AA)
+        ves_dark = _fast_blur(ves_dark, 1.0)
+        ves_bright = _fast_blur(ves_bright, 0.9)
+        opd_2 += 0.18 * ves_dark + 0.28 * ves_bright
+        abs_2 += 0.14 * ves_dark + 0.06 * ves_bright
+        scat_2 += 0.34 * ves_dark + 0.52 * ves_bright
+
+        np.clip(opd_2, 0.0, None, out=opd_2)
+        np.clip(abs_2, 0.0, None, out=abs_2)
+        np.clip(scat_2, 0.0, None, out=scat_2)
+
+        mito_w_2 = cv2.resize(
+            (0.35 + 0.65 * (peri_dome ** 0.85)) * cyto_mask,
+            sz2, interpolation=cv2.INTER_LINEAR,
+        ).astype(np.float32)
+
+        self._static_tx_base = (opd_2, abs_2, scat_2, mito_w_2)
+        return self._static_tx_base
+
+    def _crop_tx_field(self, arr: np.ndarray, tx_scale: int) -> tuple[np.ndarray, float, float, float]:
+        """Crop a 2x-world float32 physical field to viewport with _mirror_tile support."""
+        ih, iw = arr.shape[:2]
+        out_w, out_h = self.viewport_width, self.viewport_height
+        obj = self.current_objectiv
+        fov_world = float(self._FOV_MAP.get(obj, min(512, self.width)))
+        fov_int = int(round(fov_world * tx_scale))
+
+        cx_world = int(self.camera_offset[0] + self._drift_accumulator[0]) + out_w // 2
+        cy_world = int(self.camera_offset[1] + self._drift_accumulator[1]) + out_h // 2
+        cx_int = int(cx_world * tx_scale)
+        cy_int = int(cy_world * tx_scale)
+        half = fov_int // 2
+
+        if getattr(self, "_mirror_tile", False):
+            x0 = cx_int - half
+            y0 = cy_int - half
+            px = max(1, 2 * (iw - 1))
+            py = max(1, 2 * (ih - 1))
+            rx = (np.arange(x0, x0 + fov_int, dtype=np.int64)) % px
+            ry = (np.arange(y0, y0 + fov_int, dtype=np.int64)) % py
+            ix = np.where(rx < iw, rx, px - rx).astype(np.intp)
+            iy = np.where(ry < ih, ry, py - ry).astype(np.intp)
+            crop = arr[iy][:, ix].copy()
+        else:
+            x0 = max(0, min(cx_int - half, iw - fov_int))
+            y0 = max(0, min(cy_int - half, ih - fov_int))
+            crop = arr[y0:y0 + fov_int, x0:x0 + fov_int].copy()
+            if crop.shape[0] < fov_int or crop.shape[1] < fov_int:
+                padded = np.zeros((fov_int, fov_int), dtype=np.float32)
+                padded[:crop.shape[0], :crop.shape[1]] = crop
+                crop = padded
+
+        if crop.shape[0] > out_h or crop.shape[1] > out_w:
+            crop = cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_AREA)
+        elif crop.shape[0] < out_h or crop.shape[1] < out_w:
+            crop = cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+
+        vp_scale = float(out_w) / float(max(fov_world, 1.0))
+        x0_w = float(x0) / float(tx_scale)
+        y0_w = float(y0) / float(tx_scale)
+        return crop, vp_scale, x0_w, y0_w
+
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Return viewport-space physical OpticalPathField with live mitochondrial tubules."""
+        opd_2, abs_2, scat_2, mito_w_2 = self._ensure_static_tx_base()
+        opd, vp_scale, x0_w, y0_w = self._crop_tx_field(opd_2, 2)
+        absorb, _, _, _ = self._crop_tx_field(abs_2, 2)
+        scatter, _, _, _ = self._crop_tx_field(scat_2, 2)
+        mito_w, _, _, _ = self._crop_tx_field(mito_w_2, 2)
+
+        # Draw live mitochondrial tubule refractive ridges & scatter in viewport space
+        out_h, out_w = opd.shape[:2]
+        mito_vp = np.zeros((out_h, out_w), dtype=np.float32)
+        swell = 1.0 + 0.35 * (1.0 - float(self._membrane_potential))
+        for t in self._tubules:
+            if not t["alive"] or len(t["points"]) < 2:
+                continue
+            spts = _chaikin_smooth(t["points"])
+            spts[:, 0] = (spts[:, 0] - x0_w) * vp_scale
+            spts[:, 1] = (spts[:, 1] - y0_w) * vp_scale
+            if (spts[:, 0].max() < -4 or spts[:, 0].min() > out_w + 4
+                    or spts[:, 1].max() < -4 or spts[:, 1].min() > out_h + 4):
+                continue
+            pts_i = np.rint(spts * 4.0).astype(np.int32)
+            thick = max(1, int(round(t["width"] * 0.58 * swell * vp_scale)))
+            cv2.polylines(mito_vp, [pts_i], False, 1.0, thick, lineType=cv2.LINE_AA, shift=2)
+
+        mito_vp = _fast_blur(mito_vp, max(0.55, 0.70 * vp_scale)) * mito_w
+        opd += np.float32(0.16) * mito_vp
+        absorb += np.float32(0.085) * mito_vp
+        scatter += np.float32(0.28) * mito_vp
+
+        return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=vp_scale)
+
+    def _spectral_state_key(self) -> tuple:
+        return super()._spectral_state_key() + (round(float(self._membrane_potential), 4),)
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field without baked dark pedestal or noise."""
+        if mode_id in (1, 2):
+            saved_mode = self.mode
+            try:
+                self.mode = mode_id
+                full = self._render_for_mode(mode_id)
+                vp = self._crop_fov(full)
+            finally:
+                self.mode = saved_mode
+            if vp.ndim == 3:
+                vp = cv2.cvtColor(vp, cv2.COLOR_BGR2GRAY)
+            floor = np.float32(3.8 if mode_id == 1 else 3.2)
+            return np.maximum(vp.astype(np.float32) - floor, np.float32(0.0))
+        return super()._render_raw_fluo_channel(mode_id)
+
+    # ----------------------------------------------------------------
     # SimulationBridge interface & fast render caching
     # ----------------------------------------------------------------
 
@@ -1777,6 +2007,7 @@ class MitoSim(SimBase):
             self._noise_rng = np.random.default_rng(seed + 6666)
             self._build_cell_geometry(seed)
             self._static_bf_base = None
+            self._static_tx_base = None
             self._static_mito_fields = None
             self._static_tex_w = None
             self._generate_network(self._init_n_tubules, self._init_fragmentation)

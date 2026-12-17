@@ -286,6 +286,7 @@ class PollenTubeRenderer:
         # Cached static viewport layers (agar + debris + static pollen grains)
         self._static_bf_cache: tuple | None = None
         self._static_ca_cache: tuple | None = None
+        self._static_opt_cache: tuple | None = None
 
         # Cached hot pixels per viewport shape
         self._hot_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
@@ -913,6 +914,388 @@ class PollenTubeRenderer:
         illum = self._illum_field((h, w))
         rgb *= illum[:, :, None]
         return np.clip(rgb, 0.0, 255.0).astype(np.uint8)
+
+    # ──────────────────────────────────────────────────────────
+    # Physical Optical Path Fields (Unified Transmitted Optics)
+    # ──────────────────────────────────────────────────────────
+
+    def _get_static_optical_fields(
+        self, sim, origin: tuple[float, float], scale: float, shape: tuple[int, int]
+    ):
+        """Cached static agar + debris + sculpted reticulate golden-amber pollen grains."""
+        key = (round(origin[0], 3), round(origin[1], 3), round(scale, 4), shape)
+        cached = self._static_opt_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
+        h, w = shape
+        ox, oy = origin
+        f32 = np.float32
+        ox_px = int(round(ox * scale))
+        oy_px = int(round(oy * scale))
+
+        bg_entry = self._get_tiled(self._bg_base, self._bg_cache, scale, h, w)
+        med_entry = self._get_tiled(self._med_base, self._med_cache, scale, h, w)
+        fine_entry = self._get_tiled(self._fine_base, self._fine_cache, scale, h, w)
+        retic_entry = self._get_tiled(
+            self._retic_base, self._retic_cache, scale, h, w,
+            tile_world=58.0, normalize_std=False,
+        )
+
+        bg_mottle = self._slice_tile(bg_entry, h, w, ox_px, oy_px)
+        med_mottle = self._slice_tile(med_entry, h, w, ox_px + 13, oy_px + 29)
+
+        bg_opd = (0.012 * bg_mottle + 0.005 * med_mottle).astype(f32)
+        bg_abs = np.zeros((h, w), dtype=f32)
+        bg_scat = np.zeros((h, w), dtype=f32)
+
+        # Warm translucent agar tint in Beer-Lambert rgb_absorb (bf_bg = 206 -> [204, 199, 191])
+        bg_rgb_abs = np.empty((h, w, 3), dtype=f32)
+        bg_rgb_abs[:, :, 0] = 0.012
+        bg_rgb_abs[:, :, 1] = 0.040
+        bg_rgb_abs[:, :, 2] = 0.088
+
+        # Soft out-of-focus agar bokeh specks
+        bokeh = np.zeros((h, w), dtype=np.uint8)
+        for dx, dy, dr, ddark in self._debris_bokeh:
+            px = (float(dx) - ox) * scale
+            py = (float(dy) - oy) * scale
+            rp = float(dr) * scale
+            if -rp - 4 < px < w + rp + 4 and -rp - 4 < py < h + rp + 4 and rp >= 0.8:
+                cv2.circle(
+                    bokeh,
+                    (int(round(px * 4)), int(round(py * 4))),
+                    max(1, int(round(rp * 4))),
+                    int(round(255 * float(ddark))),
+                    -1, lineType=cv2.LINE_AA, shift=2,
+                )
+        if bokeh.any():
+            b_f = fast_blur(bokeh, max(1.8, 2.5 * scale)).astype(f32) * (1.0 / 255.0)
+            bg_opd += 0.14 * b_f
+            bg_abs += 0.14 * b_f
+            bg_scat += 0.12 * b_f
+
+        # Finer in-focus agar micro-debris specks
+        dbr = np.zeros((h, w), dtype=np.uint8)
+        for dx, dy, dr, ddark in self._debris_crisp:
+            px = (float(dx) - ox) * scale
+            py = (float(dy) - oy) * scale
+            rp = float(dr) * scale
+            if -rp - 2 < px < w + rp + 2 and -rp - 2 < py < h + rp + 2 and rp >= 0.4:
+                cv2.circle(
+                    dbr,
+                    (int(round(px * 4)), int(round(py * 4))),
+                    max(1, int(round(rp * 4))),
+                    int(round(255 * float(ddark))),
+                    -1, lineType=cv2.LINE_AA, shift=2,
+                )
+        if dbr.any():
+            d_f = fast_blur(dbr, max(0.45, 0.55 * scale)).astype(f32) * (1.0 / 255.0)
+            bg_opd += 0.18 * d_f
+            bg_abs += 0.14 * d_f
+            bg_scat += 0.28 * d_f
+
+        # Static sculpted reticulate/echinate golden-amber pollen grains (composited over tube bases)
+        grains = self._all_grains(sim, origin, scale, h, w)
+        if grains:
+            g_outer = [g[5] for g in grains]
+            g_inner = [g[6] for g in grains]
+            g_core = [g[7] for g in grains]
+
+            g_mask_u8 = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(g_mask_u8, g_outer, 255, lineType=cv2.LINE_AA)
+            g_mask = fast_blur(g_mask_u8, max(0.32, 0.35 * scale)).astype(f32) * (1.0 / 255.0)
+
+            spine_u8 = np.zeros((h, w), dtype=np.uint8)
+            spine_w = max(1, int(round(0.95 * scale)))
+            for gx, gy, rx_v, ry_v, ang, _, _, _, _, _, spiky, _, _ in grains:
+                if not spiky:
+                    continue
+                n_sp = 28
+                sp_len = max(1.8, 2.7 * scale)
+                ca, sa = np.cos(ang), np.sin(ang)
+                thetas = np.linspace(0.0, 2.0 * np.pi, n_sp, endpoint=False)
+                for th in thetas:
+                    ct, st = np.cos(th), np.sin(th)
+                    lx0, ly0 = rx_v * 0.94 * ct, ry_v * 0.94 * st
+                    nx_l = ct / max(rx_v, 1.0)
+                    ny_l = st / max(ry_v, 1.0)
+                    nl = float(np.hypot(nx_l, ny_l)) + 1e-6
+                    lx1 = lx0 + sp_len * (nx_l / nl)
+                    ly1 = ly0 + sp_len * (ny_l / nl)
+                    p0 = (int(round(gx + ca * lx0 - sa * ly0)),
+                          int(round(gy + sa * lx0 + ca * ly0)))
+                    p1 = (int(round(gx + ca * lx1 - sa * ly1)),
+                          int(round(gy + sa * lx1 + ca * ly1)))
+                    cv2.line(spine_u8, p0, p1, 240, spine_w, lineType=cv2.LINE_AA)
+            spine_f = (
+                fast_blur(spine_u8, max(0.40, 0.48 * scale)).astype(f32) * (1.0 / 255.0)
+                * np.clip(1.0 - g_mask * 0.80, 0.0, 1.0)
+            )
+
+            g_dome_u8 = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(g_dome_u8, g_outer, 95, lineType=cv2.LINE_AA)
+            cv2.fillPoly(g_dome_u8, g_inner, 198, lineType=cv2.LINE_AA)
+            cv2.fillPoly(g_dome_u8, g_core, 255, lineType=cv2.LINE_AA)
+            g_dome = fast_blur(g_dome_u8, max(1.6, 2.2 * scale)).astype(f32) * (1.0 / 255.0) * g_mask
+
+            tone_map = np.ones((h, w), dtype=f32)
+            colpus_dark = np.zeros((h, w), dtype=np.uint8)
+            colpus_light = np.zeros((h, w), dtype=np.uint8)
+            for gx, gy, rx_v, ry_v, ang, outer_p, _, _, tone, has_colp, _, _, _ in grains:
+                cv2.fillPoly(tone_map, [outer_p], float(tone), lineType=cv2.LINE_AA)
+                if has_colp and rx_v > 5.0:
+                    ca, sa = np.cos(ang), np.sin(ang)
+                    d0 = rx_v * 0.66
+                    off_n = max(1.1, ry_v * 0.14)
+                    p_a = (int(round(gx - ca * d0)), int(round(gy - sa * d0)))
+                    p_b = (int(round(gx + ca * d0)), int(round(gy + sa * d0)))
+                    cv2.line(colpus_light, p_a, p_b, 210, max(1, int(round(off_n * 1.4))),
+                             lineType=cv2.LINE_AA)
+                    for sgn in (-1.0, 1.0):
+                        ox_n = -sa * off_n * sgn
+                        oy_n = ca * off_n * sgn
+                        pa2 = (int(round(gx - ca * d0 + ox_n)), int(round(gy - sa * d0 + oy_n)))
+                        pb2 = (int(round(gx + ca * d0 + ox_n)), int(round(gy + sa * d0 + oy_n)))
+                        cv2.line(colpus_dark, pa2, pb2, 220, max(1, int(round(0.95 * scale))),
+                                 lineType=cv2.LINE_AA)
+
+            colp_l = fast_blur(colpus_light, max(0.7, 0.9 * scale)).astype(f32) * (1.0 / 255.0) * g_mask
+            colp_d = fast_blur(colpus_dark, max(0.55, 0.7 * scale)).astype(f32) * (1.0 / 255.0) * g_mask
+
+            g_rim_u8 = np.zeros((h, w), dtype=np.uint8)
+            cv2.polylines(g_rim_u8, g_outer, True, 255, max(2, int(round(2.3 * scale))), lineType=cv2.LINE_AA)
+            g_rim_f = fast_blur(g_rim_u8, max(0.45, 0.55 * scale)).astype(f32) * (1.0 / 255.0) * g_mask
+
+            retic = self._slice_tile(retic_entry, h, w, ox_px + 23, oy_px + 41)
+            ex_fine = self._slice_tile(fine_entry, h, w, ox_px + 19, oy_px + 53)
+
+            g_alpha = np.clip(g_mask + 0.82 * spine_f, 0.0, 1.0).astype(f32)
+            g_opd = (
+                (0.58 * g_mask + 0.58 * g_dome + 0.34 * retic * g_mask + 0.28 * g_rim_f
+                 - 0.22 * colp_l + 0.18 * colp_d + 0.06 * ex_fine * g_mask)
+                + 0.34 * spine_f
+            ).astype(f32)
+            g_abs = (
+                0.18 * g_mask + 0.16 * retic * g_mask + 0.14 * g_rim_f + 0.12 * spine_f
+            ).astype(f32)
+            g_scat = (
+                0.22 * g_mask + 0.74 * retic * g_mask + 0.68 * g_rim_f + 0.66 * spine_f + 0.24 * colp_d
+            ).astype(f32)
+
+            # Rich golden-amber colorimetric rgb_absorb matching native BF exine color
+            shade = np.clip(
+                (0.46 + 0.54 * g_dome + 0.14 * colp_l - 0.36 * retic - 0.22 * colp_d
+                 - 0.26 * g_rim_f + 0.05 * ex_fine) * tone_map,
+                0.22, 1.22,
+            ).astype(f32)
+            sp_w = np.clip(spine_f * 0.82 * (1.0 - g_mask), 0.0, 1.0)
+            tgt_r = np.clip(224.0 * np.power(shade, 0.86), 40.0, 238.0) * g_mask + 124.0 * sp_w
+            tgt_g = np.clip(166.0 * np.power(shade, 1.08), 24.0, 198.0) * g_mask + 76.0 * sp_w
+            tgt_b = np.clip(60.0 * np.power(shade, 1.42), 10.0, 110.0) * g_mask + 20.0 * sp_w
+
+            # Compensate for scalar trans = exp(-0.55*g_abs - 0.22*g_scat) so BF hits true amber RGB
+            scalar_t = np.exp(-0.55 * g_abs - 0.22 * g_scat).astype(f32)
+            denom = np.maximum(np.float32(206.0) * scalar_t, np.float32(18.0))
+            g_rgb_abs = np.empty((h, w, 3), dtype=f32)
+            g_rgb_abs[:, :, 0] = -np.log(np.clip(tgt_r / denom, 0.05, 1.0)) / np.float32(0.85)
+            g_rgb_abs[:, :, 1] = -np.log(np.clip(tgt_g / denom, 0.04, 1.0)) / np.float32(0.85)
+            g_rgb_abs[:, :, 2] = -np.log(np.clip(tgt_b / denom, 0.03, 1.0)) / np.float32(0.85)
+            g_overlay = (g_alpha, g_opd, g_abs, g_scat, g_rgb_abs)
+        else:
+            g_overlay = None
+
+        payload = (bg_opd, bg_abs, bg_scat, bg_rgb_abs, g_overlay)
+        self._static_opt_cache = (key, payload)
+        return payload
+
+    def render_transmitted_fields(
+        self, sim, origin: tuple[float, float], scale: float, shape: tuple[int, int]
+    ):
+        """Return viewport-space ``OpticalPathField`` with golden-amber ``rgb_absorb``."""
+        from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
+
+        h, w = shape
+        ox, oy = origin
+        f32 = np.float32
+
+        bg_opd, bg_abs, bg_scat, bg_rgb_abs, g_overlay = self._get_static_optical_fields(
+            sim, origin, scale, shape
+        )
+        opd = bg_opd.copy()
+        absorb = bg_abs.copy()
+        scatter = bg_scat.copy()
+        rgb_absorb = bg_rgb_abs.copy()
+
+        tubes = self._visible_tubes(sim, origin, scale, h, w)
+        if tubes:
+            cyto_fwd_entry, cyto_rev_entry, _ = self._get_cyto_tiles(scale, h, w)
+            ox_px = int(round(ox * scale))
+            oy_px = int(round(oy * scale))
+
+            outer_polys, mid_polys, core_polys, shank_polys = [], [], [], []
+            for _, _, _, _, _, (op, mp, cp, sp, _) in tubes:
+                outer_polys.append(op)
+                mid_polys.append(mp)
+                core_polys.append(cp)
+                if sp is not None:
+                    shank_polys.append(sp)
+
+            all_x_min = min(int(p[:, 0].min()) for p in outer_polys)
+            all_x_max = max(int(p[:, 0].max()) for p in outer_polys)
+            all_y_min = min(int(p[:, 1].min()) for p in outer_polys)
+            all_y_max = max(int(p[:, 1].max()) for p in outer_polys)
+            pad_px = max(8, int(np.ceil(5.0 * scale)))
+            rx0 = max(0, all_x_min - pad_px)
+            rx1 = min(w, all_x_max + pad_px + 1)
+            ry0 = max(0, all_y_min - pad_px)
+            ry1 = min(h, all_y_max + pad_px + 1)
+
+            if rx1 > rx0 and ry1 > ry0:
+                rh, rw = ry1 - ry0, rx1 - rx0
+                off = np.array([rx0, ry0], dtype=np.int32)
+                outer_r = [p - off for p in outer_polys]
+                mid_r = [p - off for p in mid_polys]
+                core_r = [p - off for p in core_polys]
+                shank_r = [p - off for p in shank_polys]
+
+                t_u8 = np.zeros((rh, rw), dtype=np.uint8)
+                cv2.fillPoly(t_u8, outer_r, 85, lineType=cv2.LINE_AA)
+                cv2.fillPoly(t_u8, mid_r, 185, lineType=cv2.LINE_AA)
+                cv2.fillPoly(t_u8, core_r, 255, lineType=cv2.LINE_AA)
+
+                mask_u8 = np.zeros((rh, rw), dtype=np.uint8)
+                cv2.fillPoly(mask_u8, outer_r, 255, lineType=cv2.LINE_AA)
+                mask_f = fast_blur(mask_u8, max(0.32, 0.32 * scale)).astype(f32) * (1.0 / 255.0)
+                t_tube = fast_blur(t_u8, max(0.65, 0.85 * scale)).astype(f32) * (1.0 / 255.0) * mask_f
+
+                if shank_r:
+                    gran_u8 = np.zeros((rh, rw), dtype=np.uint8)
+                    cv2.fillPoly(gran_u8, shank_r, 255, lineType=cv2.LINE_AA)
+                    gran_mask = fast_blur(gran_u8, max(0.55, 0.78 * scale)).astype(f32) * (1.0 / 255.0) * mask_f
+                else:
+                    gran_mask = np.zeros((rh, rw), dtype=f32)
+
+                stream_fwd = int(round(sim._time * 0.85 * scale))
+                stream_rev = int(round(sim._time * 0.55 * scale))
+                cyto_fwd = self._slice_tile(cyto_fwd_entry, rh, rw, ox_px + rx0 - stream_fwd, oy_px + ry0)
+                cyto_rev = self._slice_tile(cyto_rev_entry, rh, rw, ox_px + rx0 + stream_rev, oy_px + ry0 + stream_rev // 2)
+                cyto_raw = (0.72 * cyto_fwd + 0.48 * cyto_rev) * gran_mask
+
+                wall_u8 = np.zeros((rh, rw), dtype=np.uint8)
+                cv2.polylines(wall_u8, outer_r, True, 255, max(1, int(round(1.05 * scale))), lineType=cv2.LINE_AA)
+                wall_f = fast_blur(wall_u8, max(0.35, 0.36 * scale)).astype(f32) * (1.0 / 255.0)
+
+                # Translucent vacuoles along older shank
+                vac_opd = np.zeros((rh, rw), dtype=f32)
+                vac_scat = np.zeros((rh, rw), dtype=f32)
+                vac_fill = None
+                vac_rim = None
+                for i, pts_d, s_d, r_vp, cz_w, _ in tubes:
+                    total_s = float(s_d[-1])
+                    vac_limit = total_s - cz_w - 18.0
+                    if vac_limit < 24.0:
+                        continue
+                    s_cur = 22.0 + 14.0 * ((float(sim._wall_phase[i]) % 1.0))
+                    while s_cur < vac_limit:
+                        ev = _eval_along_path(pts_d, s_d, s_cur)
+                        if ev is not None:
+                            p, t_vec, _n_vec = ev
+                            if vac_fill is None:
+                                vac_fill = np.zeros((rh, rw), dtype=np.uint8)
+                                vac_rim = np.zeros((rh, rw), dtype=np.uint8)
+                            pr = p - off
+                            ang_deg = float(np.degrees(np.arctan2(t_vec[1], t_vec[0])))
+                            ax_len = max(2, int(round(r_vp * 1.05)))
+                            ax_wid = max(1, int(round(r_vp * 0.44)))
+                            ctr = (int(round(pr[0])), int(round(pr[1])))
+                            cv2.ellipse(vac_fill, ctr, (ax_len, ax_wid), ang_deg, 0, 360, 220, -1, lineType=cv2.LINE_AA)
+                            cv2.ellipse(vac_rim, ctr, (ax_len, ax_wid), ang_deg, 0, 360, 210, max(1, int(round(0.75 * scale))), lineType=cv2.LINE_AA)
+                        s_cur += 34.0
+                if vac_fill is not None:
+                    vf = fast_blur(vac_fill, max(0.5, 0.65 * scale)).astype(f32) * (1.0 / 255.0) * gran_mask
+                    vr = fast_blur(vac_rim, max(0.4, 0.45 * scale)).astype(f32) * (1.0 / 255.0) * gran_mask
+                    vac_opd = -0.24 * vf + 0.08 * vr
+                    vac_scat = 0.24 * vr
+                    cyto_raw *= np.clip(1.0 - 0.80 * vf, 0.15, 1.0)
+
+                # Refractile callose plugs across older tube shafts
+                plug_opd = np.zeros((rh, rw), dtype=f32)
+                plug_scat = np.zeros((rh, rw), dtype=f32)
+                plug_core = None
+                plug_edge = None
+                for i, pts_d, s_d, r_vp, _, _ in tubes:
+                    for s_p in sim._callose_plugs[i]:
+                        ev = _eval_along_path(pts_d, s_d, s_p)
+                        if ev is None:
+                            continue
+                        p, t_vec, n_vec = ev
+                        if plug_core is None:
+                            plug_core = np.zeros((rh, rw), dtype=np.uint8)
+                            plug_edge = np.zeros((rh, rw), dtype=np.uint8)
+                        pr = p - off
+                        half_th = max(1.0, 1.25 * scale)
+                        half_w = r_vp * 0.88
+                        c_quad = np.array([
+                            pr - n_vec * half_w - t_vec * half_th,
+                            pr + n_vec * half_w - t_vec * half_th,
+                            pr + n_vec * half_w + t_vec * half_th,
+                            pr - n_vec * half_w + t_vec * half_th,
+                        ], dtype=np.float32)
+                        cv2.fillPoly(plug_core, [np.rint(c_quad).astype(np.int32)], 255, lineType=cv2.LINE_AA)
+                        p1a = tuple(np.rint(pr - n_vec * half_w - t_vec * half_th).astype(int))
+                        p1b = tuple(np.rint(pr + n_vec * half_w - t_vec * half_th).astype(int))
+                        p2a = tuple(np.rint(pr - n_vec * half_w + t_vec * half_th).astype(int))
+                        p2b = tuple(np.rint(pr + n_vec * half_w + t_vec * half_th).astype(int))
+                        ew = max(1, int(round(0.80 * scale)))
+                        cv2.line(plug_edge, p1a, p1b, 255, ew, lineType=cv2.LINE_AA)
+                        cv2.line(plug_edge, p2a, p2b, 255, ew, lineType=cv2.LINE_AA)
+                if plug_core is not None:
+                    pc_f = fast_blur(plug_core, max(0.4, 0.48 * scale)).astype(f32) * (1.0 / 255.0) * mask_f
+                    pe_f = fast_blur(plug_edge, max(0.35, 0.35 * scale)).astype(f32) * (1.0 / 255.0) * mask_f
+                    plug_opd = 0.36 * pc_f + 0.16 * pe_f
+                    plug_scat = 0.62 * pc_f + 0.40 * pe_f
+
+                tube_opd = (
+                    0.58 * t_tube
+                    + 0.26 * wall_f
+                    + np.float32(0.0055) * cyto_raw
+                    + vac_opd
+                    + plug_opd
+                )
+                tube_abs = 0.04 * mask_f + 0.34 * wall_f + 0.08 * np.clip(-cyto_raw / np.float32(30.0), 0.0, 1.0)
+                tube_scat = (
+                    0.76 * wall_f
+                    + 0.16 * gran_mask
+                    + np.float32(0.014) * np.abs(cyto_raw)
+                    + vac_scat
+                    + plug_scat
+                )
+
+                opd[ry0:ry1, rx0:rx1] += tube_opd
+                absorb[ry0:ry1, rx0:rx1] += tube_abs
+                scatter[ry0:ry1, rx0:rx1] += tube_scat
+                # Cool glassy tube tint over warm agar in brightfield
+                rgb_absorb[ry0:ry1, rx0:rx1, 0] += 0.04 * mask_f + 0.14 * wall_f
+                rgb_absorb[ry0:ry1, rx0:rx1, 1] += 0.02 * mask_f + 0.14 * wall_f
+                rgb_absorb[ry0:ry1, rx0:rx1, 2] += 0.00 * mask_f + 0.12 * wall_f
+
+        # Composite sculpted reticulate golden-amber grains cleanly on top of tube bases
+        if g_overlay is not None:
+            g_alpha, g_opd, g_abs, g_scat, g_rgb_abs = g_overlay
+            inv_a = np.float32(1.0) - g_alpha
+            opd = opd * inv_a + g_opd
+            absorb = absorb * inv_a + g_abs
+            scatter = scatter * inv_a + g_scat
+            rgb_absorb = rgb_absorb * inv_a[:, :, None] + g_rgb_abs * g_alpha[:, :, None]
+
+        return OpticalPathField(
+            opd=opd,
+            absorb=absorb,
+            scatter=scatter,
+            rgb_absorb=rgb_absorb,
+            scale=float(scale),
+        )
 
     # ──────────────────────────────────────────────────────────
     # Mode 1: Tip-Focused Ca2+ Fluorescence (YC3.6 / GCaMP)

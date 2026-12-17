@@ -41,6 +41,8 @@ from scipy.spatial import cKDTree
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 
 def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
@@ -81,6 +83,8 @@ class BloodSmearSim(SimBase):
       - mode 1: "nuclei-aid" — WBC nuclei fluorescence-style training aid
       - mode 2: "membrane-aid" — RBC morphology/membrane training aid
     """
+
+    instrument_class: str = "compound_microscope"
 
     # Hematology-calibrated FOV map (world units across 512 px viewport).
     # RBC diameter ~11.6 world units =>
@@ -204,6 +208,15 @@ class BloodSmearSim(SimBase):
         self._rouleaux_fraction = float(rouleaux_fraction)
 
         self.rgb_mode = True
+
+        # Modular rig optics declarations (Wright-Giemsa BF RGB + unstained Phase/DIC/DF + aid channels)
+        self._default_transmitted_modality = "brightfield"
+        self._transmitted_bg_level = 182.0
+        self._sample_fluorophores = [
+            SampleFluorophore("nuclei_aid", 1, "mScarlet3"),
+            SampleFluorophore("membrane_aid", 2, "miRFP670"),
+        ]
+        self._tx_fields_cache: tuple | None = None
 
         # Calibrated Wright-Giemsa optical palette (empirically matched to 100x micrographs)
         # Warm Köhler halogen creamy-ivory plasma background
@@ -1831,6 +1844,109 @@ class BloodSmearSim(SimBase):
         np.clip(f, 0.0, 255.0, out=f)
         return f.astype(np.uint8)
 
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Return viewport-space OpticalPathField combining Beer-Lambert Wright-Giemsa
+        colorimetric absorption (for Brightfield) with physical unstained OPD & scatter
+        of biconcave RBCs, lobulated WBC nuclei/granules, and platelets (for Phase/DIC/DF)."""
+        x0, y0, fov_world, scale = self._viewport_world_bounds()
+        out_w, out_h = self.viewport_width, self.viewport_height
+        key = (round(x0, 4), round(y0, 4), round(fov_world, 4), out_w, out_h)
+        cached = self._tx_fields_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
+        rgb = self._render_viewport(0).astype(np.float32, copy=False)
+        bg_max = float(np.max(self._bg_color))
+        rgb_absorb = (-np.log(np.clip(rgb / bg_max, 0.03, 1.0)) / 0.85).astype(np.float32)
+
+        # Physical unstained optical path difference:
+        # Hemoglobin Beer-Lambert attenuation tracks exact biconcave RBC thickness
+        # (including central pallor, sickle, target, rouleaux, and spherocytes).
+        bg_mean = float(np.mean(self._bg_color))
+        od_luma = np.maximum(
+            -np.log(np.clip(rgb.mean(axis=2) / bg_mean, 0.03, 1.0)), 0.0
+        ).astype(np.float32)
+        opd = np.clip(od_luma * np.float32(3.2), 0.0, 1.05).astype(np.float32)
+        absorb = np.clip(od_luma * np.float32(0.24), 0.0, 0.40).astype(np.float32)
+        scatter = np.zeros((out_h, out_w), dtype=np.float32)
+
+        # Explicit physical WBC cytoplasm dome, dense lobulated chromatin & cytoplasmic granules
+        if self.n_wbc > 0:
+            pad_wbc = 24.0
+            in_wbc = (
+                (self._wbc_x >= x0 - pad_wbc)
+                & (self._wbc_x <= x0 + fov_world + pad_wbc)
+                & (self._wbc_y >= y0 - pad_wbc)
+                & (self._wbc_y <= y0 + fov_world + pad_wbc)
+            )
+            for idx_np in np.where(in_wbc)[0]:
+                i = int(idx_np)
+                wtype = self._wbc_types[i]
+                cx_px = (float(self._wbc_x[i]) - x0) * scale
+                cy_px = (float(self._wbc_y[i]) - y0) * scale
+                r_px = float(self._wbc_radius[i]) * scale
+                half = max(4, int(np.ceil(r_px * 1.18)) + 2)
+                size = 2 * half + 1
+                cell_alpha, _, nuc_mask, _ = self._build_wbc_geometry(
+                    wtype, r_px, int(self._wbc_seeds[i]), half
+                )
+                ix, iy = int(round(cx_px)), int(round(cy_px))
+                y0p, x0p = iy - half, ix - half
+                y1p, x1p = y0p + size, x0p + size
+                sy0, sx0 = max(0, -y0p), max(0, -x0p)
+                dy0, dx0 = max(0, y0p), max(0, x0p)
+                dy1, dx1 = min(out_h, y1p), min(out_w, x1p)
+                if dy1 <= dy0 or dx1 <= dx0:
+                    continue
+                sy1, sx1 = sy0 + (dy1 - dy0), sx0 + (dx1 - dx0)
+                ca = cell_alpha[sy0:sy1, sx0:sx1]
+                nm = nuc_mask[sy0:sy1, sx0:sx1]
+                wbc_opd = np.float32(0.58) * ca + np.float32(0.58) * nm
+                opd[dy0:dy1, dx0:dx1] = np.maximum(opd[dy0:dy1, dx0:dx1], wbc_opd)
+                gran_gain = 0.65 if wtype in ("neutrophil", "eosinophil", "basophil") else 0.25
+                scatter[dy0:dy1, dx0:dx1] += (
+                    np.float32(gran_gain) * ca * (np.float32(1.0) - np.float32(0.55) * nm)
+                    + np.float32(0.35) * nm
+                )
+
+        # Refractile platelets (small dense OPD domes + strong high-angle darkfield scatter)
+        if self.n_platelets > 0:
+            pad_plt = 8.0
+            in_plt = (
+                (self._plt_x >= x0 - pad_plt)
+                & (self._plt_x <= x0 + fov_world + pad_plt)
+                & (self._plt_y >= y0 - pad_plt)
+                & (self._plt_y <= y0 + fov_world + pad_plt)
+            )
+            plt_u8 = np.zeros((out_h, out_w), dtype=np.uint8)
+            for idx_np in np.where(in_plt)[0]:
+                i = int(idx_np)
+                px = int(round((float(self._plt_x[i]) - x0) * scale))
+                py = int(round((float(self._plt_y[i]) - y0) * scale))
+                rp = max(1, int(round(float(self._plt_radius[i]) * scale)))
+                cv2.circle(plt_u8, (px, py), rp, 255, -1, cv2.LINE_AA)
+            if np.any(plt_u8):
+                plt_f = cv2.GaussianBlur(plt_u8.astype(np.float32) * np.float32(1.0 / 255.0), (0, 0), 0.7)
+                opd = np.maximum(opd, plt_f * np.float32(0.55))
+                scatter += plt_f * np.float32(0.95)
+
+        fine_s = np.abs(opd - cv2.GaussianBlur(opd, (0, 0), 1.6))
+        scatter = np.clip(scatter + fine_s * np.float32(0.55), 0.0, 1.4).astype(np.float32)
+
+        field = OpticalPathField(
+            opd=opd,
+            absorb=absorb,
+            scatter=scatter,
+            rgb_absorb=rgb_absorb,
+            scale=float(self.current_objectiv) / 10.0,
+        )
+        self._tx_fields_cache = (key, field)
+        return field
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport field for nuclei_aid / membrane_aid."""
+        return self._render_viewport(mode_id).astype(np.float32, copy=False)
+
     def snap_frame(
         self, mask=None, exposure: float = 50.0, intensity: float = 1.0, **kwargs
     ) -> np.ndarray:
@@ -1842,6 +1958,10 @@ class BloodSmearSim(SimBase):
         self._auto_step_tick()
         self._snap_count += 1
         self._current_exposure = exposure
+
+        modular_out = self._try_modular_snap(exposure, intensity)
+        if modular_out is not None:
+            return modular_out
 
         viewport = self._render_viewport(self.mode)
         viewport = self._apply_defocus(viewport)
@@ -1868,6 +1988,9 @@ class BloodSmearSim(SimBase):
                 self._noise_pool.shape, dtype=np.float32
             )
             self._generate_cells()
+        self._tx_fields_cache = None
+        if self._spectral_mixer is not None:
+            self._spectral_mixer.invalidate()
 
     # ── Ground truth ─────────────────────────────────────────────────────
 

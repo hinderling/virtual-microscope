@@ -38,6 +38,8 @@ import numpy as np
 import cv2
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 
 def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
@@ -165,9 +167,21 @@ class NeuronSim(SimBase):
         self._generate_neurons(neuron_types)
 
         # Pre-render all static channels at internal resolution
+        self._tx_scale = max(1, min(self.internal_scale, 2))
+        self._tx_opd_full = None
+        self._tx_abs_full = None
+        self._tx_scat_full = None
         self._bf_full = self._render_brightfield()
         self._map2_full = self._render_map2()
         self._syn_full = self._render_synaptophysin()
+
+        # Modular rig optics declarations (TransmittedOpticsEngine + FPbase spectral mixing)
+        self._default_transmitted_modality = "phase"
+        self._transmitted_bg_level = 148.0
+        self._sample_fluorophores = [
+            SampleFluorophore("map2_gcamp", 1, "EGFP"),
+            SampleFluorophore("synaptophysin", 2, "mScarlet3"),
+        ]
 
         # Pre-render cached dimmed MAP2 base (updated lazily when calcium enabled)
         self._map2_dimmed_cache = None
@@ -1698,6 +1712,91 @@ class NeuronSim(SimBase):
         img += 105.0 * np.clip(_fast_blur(T_debris, 1.2 * s) - T_debris, 0.0, None)
         img += 32.0 * np.clip(_fast_blur(T_beads, 1.0 * s) - T_beads, 0.0, None) * ext_neurite
 
+        # ── 7. Bake physical transmitted optical fields (OPD, absorb, scatter) ──
+        # Cached at tx_scale (2x world res) for < 3 ms steady-state viewport crops:
+        #   - Pyramidal/multipolar somas: opd ~ 0.72 tall refractive domes + central nucleus & dark nucleolus
+        #   - Delicate branching neurites: opd ~ 0.18–0.28 + synaptic varicosities
+        #   - Thin fan-like flat growth cones: opd ~ 0.09
+        #   - Faint flat protoplasmic glial background sheets: opd ~ 0.08
+        tx_s = int(getattr(self, "_tx_scale", max(1, min(s, 2))))
+        th, tw = self.height * tx_s, self.width * tx_s
+
+        def _to_tx(arr: np.ndarray) -> np.ndarray:
+            if arr.shape[0] == th and arr.shape[1] == tw:
+                return arr
+            interp = cv2.INTER_AREA if arr.shape[0] > th else cv2.INTER_LINEAR
+            return cv2.resize(arr, (tw, th), interpolation=interp)
+
+        tx_soma = _to_tx(T_soma)
+        tx_dend = _to_tx(T_dend)
+        tx_fine = _to_tx(T_fine)
+        tx_beads = _to_tx(T_beads)
+        tx_cones = _to_tx(T_cones)
+        tx_debris = _to_tx(T_debris)
+        tx_nuc = _to_tx(nuc_dome)
+        tx_nucl = _to_tx(nucl_f)
+        tx_nrim = _to_tx(nuc_rim)
+        tx_cgran = _to_tx(cyto_gran)
+        tx_dgran = _to_tx(dark_gran)
+        tx_glia_b = _to_tx(glia_body)
+        tx_glia_n = _to_tx(glia_nuc_f)
+        tx_glia_s = _to_tx(glia_speck_f)
+
+        # Seamless union of tall somas (~0.72) and delicate branching neurites (~0.18-0.28)
+        opd_neurites = np.maximum(
+            np.float32(0.28) * tx_dend,
+            np.float32(0.20) * tx_fine,
+        ) + np.float32(0.24) * tx_beads
+        opd_neuron = np.maximum(np.float32(0.72) * tx_soma, opd_neurites)
+
+        tx_opd = (
+            np.float32(0.08) * tx_glia_b
+            + np.float32(0.04) * tx_glia_n
+            + np.float32(0.08) * tx_glia_s
+            + np.float32(0.09) * tx_cones
+            + opd_neuron
+            + np.float32(0.14) * tx_nuc
+            + np.float32(0.14) * tx_nrim
+            + np.float32(0.36) * tx_nucl
+            + np.float32(0.065) * tx_cgran
+            + np.float32(0.085) * tx_dgran
+            + np.float32(0.38) * tx_debris
+        ).astype(np.float32)
+        np.clip(tx_opd, 0.0, None, out=tx_opd)
+
+        tx_abs = (
+            np.float32(0.018) * tx_glia_b
+            + np.float32(0.040) * tx_glia_s
+            + np.float32(0.025) * tx_cones
+            + np.float32(0.055) * tx_soma
+            + np.float32(0.11) * tx_dend
+            + np.float32(0.09) * tx_fine
+            + np.float32(0.15) * tx_beads
+            + np.float32(0.095) * tx_nrim
+            + np.float32(0.25) * tx_nucl
+            + np.float32(0.10) * tx_dgran
+            + np.float32(0.16) * tx_debris
+        ).astype(np.float32)
+        np.clip(tx_abs, 0.0, None, out=tx_abs)
+
+        tx_scat = (
+            np.float32(0.05) * tx_glia_s
+            + np.float32(0.07) * tx_cones
+            + np.float32(0.10) * tx_dend
+            + np.float32(0.08) * tx_fine
+            + np.float32(0.26) * tx_beads
+            + np.float32(0.16) * tx_nrim
+            + np.float32(0.38) * tx_nucl
+            + np.float32(0.20) * tx_dgran
+            + np.float32(0.10) * np.abs(tx_cgran)
+            + np.float32(0.56) * tx_debris
+        ).astype(np.float32)
+        np.clip(tx_scat, 0.0, None, out=tx_scat)
+
+        self._tx_opd_full = tx_opd
+        self._tx_abs_full = tx_abs
+        self._tx_scat_full = tx_scat
+
         return np.clip(img, 0.0, 255.0).astype(np.uint8)
 
     def _render_map2(self):
@@ -1944,6 +2043,107 @@ class NeuronSim(SimBase):
             self._stamp_gaussian_spot(img, ox, oy, sig_oof, amp_oof, mode="add")
 
         return np.clip(img, 0.0, 255.0).astype(np.uint8)
+
+    # ── Modular Rig Optics Hooks ──
+
+    def _crop_tx_field(self, arr: np.ndarray, tx_scale: int) -> tuple[np.ndarray, float, float, float]:
+        """Crop a full-world float32 physical field to viewport with _mirror_tile support."""
+        ih, iw = arr.shape[:2]
+        out_w, out_h = self.viewport_width, self.viewport_height
+        obj = self.current_objectiv
+        fov_world = float(self._FOV_MAP.get(obj, min(512, self.width)))
+        fov_int = int(round(fov_world * tx_scale))
+
+        cx_world = int(self.camera_offset[0] + self._drift_accumulator[0]) + out_w // 2
+        cy_world = int(self.camera_offset[1] + self._drift_accumulator[1]) + out_h // 2
+        cx_int = int(cx_world * tx_scale)
+        cy_int = int(cy_world * tx_scale)
+        half = fov_int // 2
+
+        if getattr(self, "_mirror_tile", False):
+            x0 = cx_int - half
+            y0 = cy_int - half
+            px = max(1, 2 * (iw - 1))
+            py = max(1, 2 * (ih - 1))
+            rx = (np.arange(x0, x0 + fov_int, dtype=np.int64)) % px
+            ry = (np.arange(y0, y0 + fov_int, dtype=np.int64)) % py
+            ix = np.where(rx < iw, rx, px - rx).astype(np.intp)
+            iy = np.where(ry < ih, ry, py - ry).astype(np.intp)
+            crop = arr[iy][:, ix].copy()
+        else:
+            x0 = max(0, min(cx_int - half, iw - fov_int))
+            y0 = max(0, min(cy_int - half, ih - fov_int))
+            crop = arr[y0:y0 + fov_int, x0:x0 + fov_int].copy()
+            if crop.shape[0] < fov_int or crop.shape[1] < fov_int:
+                padded = np.zeros((fov_int, fov_int), dtype=np.float32)
+                padded[:crop.shape[0], :crop.shape[1]] = crop
+                crop = padded
+
+        if crop.shape[0] > out_h or crop.shape[1] > out_w:
+            crop = cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_AREA)
+        elif crop.shape[0] < out_h or crop.shape[1] < out_w:
+            crop = cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+
+        vp_scale = float(out_w) / float(max(fov_world, 1.0))
+        x0_w = float(x0) / float(tx_scale)
+        y0_w = float(y0) / float(tx_scale)
+        return crop, vp_scale, x0_w, y0_w
+
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Return viewport-space physical OpticalPathField with live axonal transport vesicles."""
+        tx_s = int(getattr(self, "_tx_scale", max(1, min(self.internal_scale, 2))))
+        opd, vp_scale, x0_w, y0_w = self._crop_tx_field(self._tx_opd_full, tx_s)
+        absorb, _, _, _ = self._crop_tx_field(self._tx_abs_full, tx_s)
+        scatter, _, _, _ = self._crop_tx_field(self._tx_scat_full, tx_s)
+
+        # Overlay live gliding axonal/dendritic transport vesicles onto physical fields
+        vesicles = getattr(self, "_transport_vesicles", None)
+        if vesicles:
+            tracks = self._transport_tracks
+            out_h, out_w = opd.shape[:2]
+            for v in vesicles:
+                pts, cum, total_l = tracks[v["track"]]
+                sv = float(np.clip(v["s"], 0.0, total_l))
+                idx = int(np.searchsorted(cum, sv, side="right")) - 1
+                idx = max(0, min(idx, len(pts) - 2))
+                seg_d = max(float(cum[idx + 1] - cum[idx]), 1e-5)
+                frac = (sv - float(cum[idx])) / seg_d
+                wx = float(pts[idx, 0] + frac * (pts[idx + 1, 0] - pts[idx, 0]))
+                wy = float(pts[idx, 1] + frac * (pts[idx + 1, 1] - pts[idx, 1]))
+                vx = (wx - x0_w) * vp_scale
+                vy = (wy - y0_w) * vp_scale
+                if not (2.0 <= vx < out_w - 2.0 and 2.0 <= vy < out_h - 2.0):
+                    continue
+                r_px = max(0.85, float(v["r"]) * vp_scale)
+                sig_v = max(0.75, r_px * 0.65)
+                amp_v = float(v["amp"])
+                self._stamp_gaussian_spot(opd, vx, vy, sig_v, 0.24 * amp_v, mode="add")
+                self._stamp_gaussian_spot(
+                    absorb, vx, vy, sig_v,
+                    (0.05 if v["bright"] else 0.14) * amp_v, mode="add",
+                )
+                self._stamp_gaussian_spot(
+                    scatter, vx, vy, sig_v,
+                    (0.45 if v["bright"] else 0.28) * amp_v, mode="add",
+                )
+
+        return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=vp_scale)
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field without baked dark pedestal or noise."""
+        if mode_id in (1, 2):
+            saved_mode = self.mode
+            try:
+                self.mode = mode_id
+                full = self._render_for_mode(mode_id)
+                vp = self._crop_fov(full)
+            finally:
+                self.mode = saved_mode
+            if vp.ndim == 3:
+                vp = cv2.cvtColor(vp, cv2.COLOR_BGR2GRAY)
+            floor = np.float32(2.8 if mode_id == 1 else 3.0)
+            return np.maximum(vp.astype(np.float32) - floor, np.float32(0.0))
+        return super()._render_raw_fluo_channel(mode_id)
 
     # ── Pipeline & Runtime Rendering ──
 
@@ -2330,6 +2530,7 @@ class NeuronSim(SimBase):
 
     def step(self, dt: float = 1.0):
         """Advance dynamics by one timestep (vesicle transport + optional calcium activity)."""
+        self._time += float(dt)
         self._accumulate_z_drift(dt)
         self._step_vesicles(dt)
 

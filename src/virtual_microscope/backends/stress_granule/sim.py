@@ -5,6 +5,7 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.sims.voronoi.tissue_dynamics import DynamicVoronoiSim
 from virtual_microscope.sims.voronoi.voronoi import (
     _fast_blur,
@@ -141,7 +142,116 @@ class StressGranuleSim(DynamicVoronoiSim):
             self._divide_hooks.append(self._sg_on_divide)
         self._render_hooks[self._sg_mode_id] = self._render_stress_granules_full
 
+        # Declare FPbase fluorophores for modular MicroscopeRig spectral mixing
+        self._sample_fluorophores = [
+            SampleFluorophore("dapi", 1, "DAPI", relative_brightness=1.45),
+            SampleFluorophore("g3bp1", self._sg_mode_id, "EGFP", relative_brightness=1.15),
+        ]
+        self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+        self._tx_fields_cache = None
+
         return mode_id
+
+    def on_mount(self, rig) -> None:
+        """Auto-enable G3BP1-GFP stress granule reporter when mounted on a MicroscopeRig."""
+        if getattr(self, "_sg_mode_id", None) is None:
+            kw = getattr(self, "_sg_init_kwargs", None) or {}
+            self.enable_stress_granules(
+                core=None,
+                foci_radius_range=kw.get("foci_radius_range", (2.0, 4.0)),
+                max_foci_per_cell=kw.get("max_foci_per_cell", 25),
+                formation_rate=kw.get("formation_rate", 0.35),
+                dissolution_rate=kw.get("dissolution_rate", 0.08),
+                heterogeneity=kw.get("heterogeneity", 0.35),
+                baseline_foci=0,
+            )
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean un-noised float32 viewport photon field for G3BP1-GFP/DAPI modes."""
+        sg_id = getattr(self, "_sg_mode_id", None)
+        if sg_id is not None and mode_id == sg_id:
+            full = self._render_for_mode(sg_id)
+            saved_mode = self.mode
+            try:
+                self.mode = sg_id
+                vp = self._crop_fov(full)
+            finally:
+                self.mode = saved_mode
+            if vp.ndim == 3:
+                vp = vp[:, :, 0]
+            return np.maximum(vp.astype(np.float32) - np.float32(2.8), np.float32(0.0))
+        return super()._render_raw_fluo_channel(mode_id)
+
+    def _augment_transmitted_fields_full(
+        self,
+        opd: np.ndarray,
+        absorb: np.ndarray,
+        scatter: np.ndarray,
+        tx_scale: int,
+    ) -> None:
+        """Add subtle phase-dense perinuclear RNP condensate bumps & scatter for stress granules."""
+        sg_cells = getattr(self, "_sg_cells", None)
+        if not sg_cells:
+            return
+
+        h, w = opd.shape
+        s = float(tx_scale)
+        sg_buf = np.zeros((h, w), dtype=np.float32)
+        has_foci = False
+        renderable = getattr(self, "_renderable", None)
+
+        for i, cell_foci in enumerate(sg_cells[: self.n_cells]):
+            if not cell_foci or not self.alive[i]:
+                continue
+            if renderable is not None and not renderable[i]:
+                continue
+            for f in cell_foci:
+                fx = float(f["x"]) * s
+                fy = float(f["y"]) * s
+                if not (0.0 <= fx < w and 0.0 <= fy < h):
+                    continue
+                has_foci = True
+                mat = float(f.get("maturity", 1.0))
+                w_foc = (0.35 + 0.65 * mat) * float(np.clip(float(f["intensity"]) / 205.0, 0.45, 1.25))
+                fr_eff = float(f["r"]) * s * (0.55 + 0.45 * mat)
+                aspect = float(f.get("aspect", 1.0))
+                angle = float(f.get("angle", 0.0))
+
+                ax_maj = max(2, int(round(fr_eff * aspect * 4.0)))
+                ax_min = max(2, int(round((fr_eff / max(aspect ** 0.5, 1.0)) * 4.0)))
+                ctr = (int(round(fx * 4.0)), int(round(fy * 4.0)))
+                cv2.ellipse(
+                    sg_buf, ctr, (ax_maj, ax_min), angle, 0.0, 360.0,
+                    w_foc * 0.65, -1, lineType=cv2.LINE_AA, shift=2,
+                )
+                cv2.ellipse(
+                    sg_buf, ctr,
+                    (max(1, int(round(ax_maj * 0.55))), max(1, int(round(ax_min * 0.55)))),
+                    angle, 0.0, 360.0,
+                    w_foc, -1, lineType=cv2.LINE_AA, shift=2,
+                )
+
+                lobes = f.get("lobes")
+                if lobes:
+                    for ldx, ldy, lrad, lrel in lobes:
+                        lx = fx + float(ldx) * s * (0.55 + 0.45 * mat)
+                        ly = fy + float(ldy) * s * (0.55 + 0.45 * mat)
+                        lr = max(1, int(round(float(lrad) * s * (0.55 + 0.45 * mat) * 4.0)))
+                        if 0.0 <= lx < w and 0.0 <= ly < h:
+                            cv2.circle(
+                                sg_buf,
+                                (int(round(lx * 4.0)), int(round(ly * 4.0))),
+                                lr,
+                                w_foc * float(lrel) * 0.85, -1,
+                                lineType=cv2.LINE_AA, shift=2,
+                            )
+
+        if has_foci:
+            sg_f = _fast_blur(sg_buf, max(0.45 * s, 0.65))
+            np.clip(sg_f, 0.0, 1.35, out=sg_f)
+            opd += np.float32(0.36) * sg_f
+            absorb += np.float32(0.075) * sg_f
+            scatter += np.float32(0.50) * sg_f
 
     def _sg_on_divide(self, parent_idx: int) -> None:
         """Extend stress granule per-cell arrays when a cell divides."""
@@ -262,6 +372,8 @@ class StressGranuleSim(DynamicVoronoiSim):
     def _recompute_tissue(self):
         """Recompute Voronoi geometry, advect existing foci with cells, mark SG dirty."""
         super()._recompute_tissue()
+        self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+        self._tx_fields_cache = None
         if hasattr(self, "_sg_cells"):
             self._ensure_sg_cell_arrays()
             self._advect_sg_foci()
@@ -648,6 +760,9 @@ class StressGranuleSim(DynamicVoronoiSim):
         self._sg_bg_cache = None
         if changed or raw_dt > 0.0:
             self._sg_dirty = True
+        if changed:
+            self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+            self._tx_fields_cache = None
 
     # ──────────────────────────────────────────────────────────────────
     # Fast organic G3BP1-GFP epifluorescence renderer

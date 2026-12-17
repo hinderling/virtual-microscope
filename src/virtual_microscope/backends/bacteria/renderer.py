@@ -545,6 +545,203 @@ class BacteriaRenderer:
         )
         return np.clip(img, 0.0, 255.0)
 
+    def render_transmitted_fields(
+        self,
+        sim,
+        ox: float,
+        oy: float,
+        scale: float,
+        shape: tuple[int, int],
+    ):
+        """Return viewport-space ``OpticalPathField`` for unified condenser optics."""
+        from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
+
+        h, w = shape
+        fov_w = w / scale
+        fov_h = h / scale
+
+        # 1. Subtle agarose pad background OPD + micro-debris
+        pad_tex = self._sample_tile(self._pad_tile, self._pad_cache, ox, oy, scale, h, w)
+        opd = (0.015 * pad_tex).astype(np.float32)
+        absorb = np.zeros((h, w), dtype=np.float32)
+        scatter = np.zeros((h, w), dtype=np.float32)
+
+        if scale >= 1.5:
+            dmask = (
+                (self._debris_x >= ox - 2.0)
+                & (self._debris_x <= ox + fov_w + 2.0)
+                & (self._debris_y >= oy - 2.0)
+                & (self._debris_y <= oy + fov_h + 2.0)
+            )
+            didx = np.flatnonzero(dmask)
+            if len(didx) > 0:
+                deb_u8 = np.zeros((h, w), dtype=np.uint8)
+                for di in didx:
+                    dx = (float(self._debris_x[di]) - ox) * scale
+                    dy = (float(self._debris_y[di]) - oy) * scale
+                    dr = max(0.5, float(self._debris_r[di]) * scale)
+                    pt = (int(round(dx * _SUBPIX_MULT)), int(round(dy * _SUBPIX_MULT)))
+                    rad = max(1, int(round(dr * _SUBPIX_MULT)))
+                    val = int(min(255, abs(float(self._debris_amp[di])) * 8.0))
+                    cv2.circle(deb_u8, pt, rad, val, -1, lineType=cv2.LINE_AA, shift=_SUBPIX_SHIFT)
+                deb_f = fast_blur(deb_u8.astype(np.float32) / 255.0, max(0.55, 0.24 * scale))
+                opd += 0.14 * deb_f
+                absorb += 0.04 * deb_f
+                scatter += 0.22 * deb_f
+
+        # 2. Antibiotic disks (if placed)
+        for dcx_w, dcy_w, dr_w, _strength in sim._antibiotic_disks:
+            dcx = (dcx_w - ox) * scale
+            dcy = (dcy_w - oy) * scale
+            dr = dr_w * scale
+            if -dr <= dcx <= w + dr and -dr <= dcy <= h + dr:
+                disk_mask = np.zeros((h, w), dtype=np.uint8)
+                cv2.circle(
+                    disk_mask,
+                    (int(round(dcx)), int(round(dcy))),
+                    max(1, int(round(dr))),
+                    255,
+                    -1,
+                    lineType=cv2.LINE_AA,
+                )
+                dm = fast_blur(disk_mask.astype(np.float32) / 255.0, max(1.0, 0.8 * scale))
+                opd += 0.85 * dm
+                absorb += 0.40 * dm
+                scatter += 0.65 * dm
+
+        vis = self._visible_indices(sim, ox, oy, fov_w, fov_h)
+        if len(vis) == 0:
+            return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=float(scale))
+
+        # 3. Crisp rod-shaped E. coli bacilli OPD domes + division septa + cell-wall scatter
+        outer_polys: list[np.ndarray] = []
+        mid_polys: list[np.ndarray] = []
+        core_polys: list[np.ndarray] = []
+        ghost_polys: list[np.ndarray] = []
+        septum = np.zeros((h, w), dtype=np.uint8)
+        has_septum = False
+
+        n_cap = 7 if scale >= 3.0 else 4
+        cap_r, cap_l = self._cap_cache[n_cap]
+
+        for idx in vis:
+            ii = int(idx)
+            cx, cy, hl, hw, angle, sweep, pinch, n_septa, n_body = self._cell_geom_viewport(
+                sim, ii, ox, oy, scale
+            )
+            sx, sy, ang, nx, ny, p_env, r0, _bh = _rod_spine(
+                cx, cy, hl, hw, angle, sweep, pinch, n_septa, n_body
+            )
+            pts_o = _poly_from_spine(sx, sy, ang, nx, ny, p_env, r0, 1.0, 0.0, cap_r, cap_l)
+            if not sim.alive[ii]:
+                ghost_polys.append(pts_o)
+                continue
+
+            outer_polys.append(pts_o)
+            if hw >= 1.1:
+                mid_polys.append(
+                    _poly_from_spine(sx, sy, ang, nx, ny, p_env, r0, 0.78, 0.16 * r0, cap_r, cap_l)
+                )
+            if hw >= 1.6:
+                core_polys.append(
+                    _poly_from_spine(sx, sy, ang, nx, ny, p_env, r0, 0.50, 0.36 * r0, cap_r, cap_l)
+                )
+
+            div_prog = sim._division_progress(ii)
+            if div_prog > 0.58 and hw >= 1.4:
+                has_septum = True
+                strength = min(1.0, (div_prog - 0.58) / 0.42)
+                perp = angle + 0.5 * np.pi
+                span = hw * (1.0 - 0.12 * pinch)
+                p0 = (
+                    int(round((cx - np.cos(perp) * span) * _SUBPIX_MULT)),
+                    int(round((cy - np.sin(perp) * span) * _SUBPIX_MULT)),
+                )
+                p1 = (
+                    int(round((cx + np.cos(perp) * span) * _SUBPIX_MULT)),
+                    int(round((cy + np.sin(perp) * span) * _SUBPIX_MULT)),
+                )
+                thick = max(1, int(round(0.20 * scale * (0.6 + 0.5 * strength))))
+                cv2.line(
+                    septum, p0, p1, int(round(255 * strength)),
+                    thick, lineType=cv2.LINE_AA, shift=_SUBPIX_SHIFT,
+                )
+
+            if n_septa > 0 and hw >= 1.3:
+                has_septum = True
+                for k in range(n_septa):
+                    frac = -1.0 + 2.0 * (k + 1) / (n_septa + 1)
+                    ax_, ay_, aa_ = _arc_point(cx, cy, hl, hw, angle, sweep, frac * 0.85)
+                    perp = aa_ + 0.5 * np.pi
+                    p0 = (
+                        int(round((ax_ - np.cos(perp) * hw) * _SUBPIX_MULT)),
+                        int(round((ay_ - np.sin(perp) * hw) * _SUBPIX_MULT)),
+                    )
+                    p1 = (
+                        int(round((ax_ + np.cos(perp) * hw) * _SUBPIX_MULT)),
+                        int(round((ay_ + np.sin(perp) * hw) * _SUBPIX_MULT)),
+                    )
+                    cv2.line(
+                        septum, p0, p1, 180, max(1, int(round(0.18 * scale))),
+                        lineType=cv2.LINE_AA, shift=_SUBPIX_SHIFT,
+                    )
+
+        T_outer = np.zeros((h, w), dtype=np.uint8)
+        T_mid = np.zeros((h, w), dtype=np.uint8)
+        T_core = np.zeros((h, w), dtype=np.uint8)
+        wall_u8 = np.zeros((h, w), dtype=np.uint8)
+        if outer_polys:
+            cv2.fillPoly(T_outer, outer_polys, 255, lineType=cv2.LINE_AA, shift=_SUBPIX_SHIFT)
+            wall_th = max(1, int(round(0.18 * scale)))
+            cv2.polylines(
+                wall_u8, outer_polys, True, 255, thickness=wall_th,
+                lineType=cv2.LINE_AA, shift=_SUBPIX_SHIFT,
+            )
+        if mid_polys:
+            cv2.fillPoly(T_mid, mid_polys, 255, lineType=cv2.LINE_AA, shift=_SUBPIX_SHIFT)
+        if core_polys:
+            cv2.fillPoly(T_core, core_polys, 255, lineType=cv2.LINE_AA, shift=_SUBPIX_SHIFT)
+
+        T = (
+            0.52 * (T_outer.astype(np.float32) / 255.0)
+            + 0.30 * (T_mid.astype(np.float32) / 255.0)
+            + 0.18 * (T_core.astype(np.float32) / 255.0)
+        )
+        T = fast_blur(T, max(0.32, 0.13 * scale))
+        wall_f = fast_blur(wall_u8.astype(np.float32) / 255.0, max(0.32, 0.14 * scale))
+
+        sep_f = None
+        if has_septum:
+            sep_f = fast_blur(septum.astype(np.float32) / 255.0, max(0.35, 0.14 * scale))
+            T = np.clip(T - 0.45 * sep_f * T, 0.0, 1.0)
+
+        if ghost_polys:
+            ghost = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(ghost, ghost_polys, 255, lineType=cv2.LINE_AA, shift=_SUBPIX_SHIFT)
+            ghost_f = fast_blur(ghost.astype(np.float32) / 255.0, max(0.4, 0.18 * scale))
+            T = np.maximum(T, 0.18 * ghost_f)
+
+        # Rod capsule OPD dome (~0.62–0.76) with subtle internal nucleoid/cytoplasmic modulation
+        cell_opd = 0.68 * T + 0.08 * wall_f
+        if scale >= 2.0:
+            cyto_tex = self._sample_tile(
+                self._cyto_tile, self._cyto_cache, ox, oy, scale, h, w
+            )
+            cell_opd = cell_opd + 0.055 * cyto_tex * T
+
+        opd += cell_opd
+        absorb += 0.042 * T + 0.025 * wall_f
+        scatter += 0.54 * wall_f + 0.14 * T
+        if sep_f is not None:
+            scatter += 0.12 * sep_f * T
+
+        return OpticalPathField(
+            opd=opd,
+            absorb=absorb,
+            scatter=scatter,
+            scale=float(scale),
+        )
+
     # ── Mode 1: Cytoplasmic GFP ───────────────────────────────────────────
 
     def render_gfp(

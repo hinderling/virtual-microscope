@@ -12,6 +12,7 @@ BACKEND_INFO = {
     "extra_devices": ["SLM", "NewExperiment"],
     "specimen": "Multi-well adherent cells with optoFGFR + ERK-KTR translocation reporter",
     "modality": "Phase-contrast + 3-channel epifluorescence + SLM projection",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Cells crawl inside rounded-square wells with contact inhibition and "
         "retraction fibres. Segment nuclei in miRFP (H2B-miRFP670), read out "

@@ -7,6 +7,7 @@ BACKEND_INFO = {
     "extra_devices": [],
     "specimen": "Electrophoresis gel (western, DNA agarose, or Coomassie)",
     "modality": "Gel documentation (transillumination / chemiluminescence)",
+    "instrument_class": "gel_doc",
     "experiment_guide": (
         "A gel electrophoresis documentation image. View multi-lane band patterns "
         "from western blots, DNA agarose gels, or Coomassie-stained protein gels. "

@@ -39,6 +39,8 @@ from scipy.spatial import cKDTree
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -161,6 +163,16 @@ class OrganoidSim(SimBase):
                 psf_sigma=0.62, noise={"photon_scale": 6.0, "read_std": 1.3},
                 vignette=0.08, chromatic=chromatic_fl, rng_seed=self._seed + 602),
         }
+
+        # Modular rig optics declarations (3D transmitted optics + FPbase DAPI/TagGFP2)
+        self._default_transmitted_modality = "brightfield"
+        self._transmitted_bg_level = 152.0
+        self._sample_fluorophores = [
+            SampleFluorophore("dapi", 1, "DAPI", relative_brightness=1.65),
+            SampleFluorophore("ecad", 2, "TagGFP2"),
+        ]
+        self._tx_field_cache_key = None
+        self._tx_field_cache_val = None
 
         # Deterministic camera sensor noise RNGs per channel
         self._cam_rng = {
@@ -1205,8 +1217,372 @@ class OrganoidSim(SimBase):
 
         return np.clip(img, 0.0, 255.0)
 
-    # ──────────────────────────────────────────────────────────────────
-    # Shared 3D Optical-Section Nuclear Coordinates Helper
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Return viewport-space 3D optical-section OpticalPathField(opd, absorb, scatter)
+        for unified rig-level BF / Phase / DIC / Darkfield condenser synthesis."""
+        x0, y0, fov_world, out_w, out_h = self._viewport_world_bounds()
+        geo = self._get_slice_geometry(x0, y0, fov_world, out_w, out_h)
+        gel = float(self._matrigel_integrity())
+        tx_key = (self._slice_cache_key, round(gel, 3), round(float(self.lumen_opacity), 3))
+        if self._tx_field_cache_key == tx_key and self._tx_field_cache_val is not None:
+            return self._tx_field_cache_val
+
+        wx = geo["wx"]
+        wy = geo["wy"]
+        dx = geo["dx"]
+        dy = geo["dy"]
+        d_outer = geo["d_outer"]
+        d_inner = geo["d_inner"]
+        z = geo["z"]
+        px_size = geo["px_size"]
+        scale = float(1.0 / max(px_size, 1e-4))
+
+        opd = np.zeros((out_h, out_w), dtype=np.float32)
+        absorb = np.zeros((out_h, out_w), dtype=np.float32)
+        scatter = np.zeros((out_h, out_w), dtype=np.float32)
+
+        # 1. Subtle Matrigel hydrogel background + 3D floating micro-debris specks
+        if gel > 0.01:
+            mat = _sample_tile_grid(self._matrigel_texture, wx, wy, scale=1.0)
+            opd += mat * np.float32(0.014 * gel)
+
+            inv_px = 1.0 / px_size
+            for k in range(len(self._speck_x)):
+                dz_s = abs(float(self._speck_z[k]) - z)
+                if dz_s > 52.0:
+                    continue
+                sx = (float(self._speck_x[k]) - x0) * inv_px
+                sy = (float(self._speck_y[k]) - y0) * inv_px
+                if sx < -12 or sx >= out_w + 12 or sy < -12 or sy >= out_h + 12:
+                    continue
+                rad_px = (float(self._speck_r[k]) + dz_s * 0.11) * inv_px
+                atten = gel / (1.0 + (dz_s / 13.0) ** 2)
+                amp_norm = float(self._speck_amp[k]) / 40.0
+                ir = min(int(np.ceil(rad_px * 2.6)) + 1, 16)
+                ix0, ix1 = max(0, int(sx) - ir), min(out_w, int(sx) + ir + 1)
+                iy0, iy1 = max(0, int(sy) - ir), min(out_h, int(sy) + ir + 1)
+                if ix1 <= ix0 or iy1 <= iy0:
+                    continue
+                yy_s, xx_s = np.ogrid[iy0:iy1, ix0:ix1]
+                r2_s = ((xx_s - sx) ** 2 + (yy_s - sy) ** 2).astype(np.float32)
+                s_core = np.exp(-r2_s / max(rad_px * rad_px, 0.45))
+                w_s = np.float32(atten * amp_norm)
+                opd[iy0:iy1, ix0:ix1] += s_core * (w_s * np.float32(0.28))
+                absorb[iy0:iy1, ix0:ix1] += s_core * (w_s * np.float32(0.24))
+                scatter[iy0:iy1, ix0:ix1] += s_core * (w_s * np.float32(0.36))
+
+        # 2. Out-of-focus 3D crypt buds & dome shading (smooth Gaussian-blurred off-plane OPD/absorb)
+        outside_soft = np.clip((d_outer + np.float32(1.5)) * np.float32(0.32), np.float32(0.0), np.float32(1.0))
+        oof_dome = geo["oof_bf_dome"]
+        oof_rim = geo["oof_bf_rim"]
+        opd += np.clip(oof_dome * np.float32(0.26) + oof_rim * np.float32(0.28) * outside_soft, 0.0, 0.65)
+        absorb += np.clip(oof_dome * np.float32(0.14) + oof_rim * np.float32(0.28) * outside_soft, 0.0, 0.55)
+        scatter += np.clip(oof_rim * np.float32(0.16) * outside_soft, 0.0, 0.35)
+
+        # 3. Central hollow lumen + cohesive granular shed dead-cell debris clumps + fragments
+        in_lumen_mask = d_inner < np.float32(3.5)
+        ly_i, lx_i = np.nonzero(in_lumen_mask)
+        if len(ly_i) > 0:
+            y0_b, y1_b = int(ly_i.min()), int(ly_i.max()) + 1
+            x0_b, x1_b = int(lx_i.min()), int(lx_i.max()) + 1
+            d_in_b = d_inner[y0_b:y1_b, x0_b:x1_b]
+            in_l_b = 1.0 / (1.0 + np.exp(np.clip(d_in_b * np.float32(1.15), -12.0, 12.0)))
+            wx_b = wx[y0_b:y1_b, x0_b:x1_b]
+            wy_b = wy[y0_b:y1_b, x0_b:x1_b]
+            dx_b = dx[y0_b:y1_b, x0_b:x1_b]
+            dy_b = dy[y0_b:y1_b, x0_b:x1_b]
+            muc_b = _sample_tile_grid(self._mucin_tex, wx_b, wy_b, scale=1.25)
+            gran_b = _sample_tile_grid(self._debris_gran_tex, wx_b, wy_b, scale=1.45)
+            lumen_depth = np.clip(-d_in_b / max(self.inner_radius * 0.55, 10.0), 0.0, 1.0)
+            op = float(self.lumen_opacity)
+
+            # Faint luminal fluid & mucin haze
+            opd[y0_b:y1_b, x0_b:x1_b] += in_l_b * (np.float32(0.10) + np.float32(0.08 * op) * muc_b)
+            absorb[y0_b:y1_b, x0_b:x1_b] += in_l_b * np.float32(0.04 + op * 0.10) * lumen_depth * (np.float32(0.35) + np.float32(0.65) * muc_b)
+
+            # Cohesive granular shed dead-cell debris clumps inside central lumen (higher absorb + scatter)
+            if op > 0.05 and hasattr(self, "_lumen_clumps") and len(self._lumen_clumps) > 0:
+                sw_scale = float(self.inner_radius / max(self._initial_inner_radius, 1.0))
+                clump_acc = np.zeros_like(dx_b, dtype=np.float32)
+                for bx, by, bz, br, bden in self._lumen_clumps:
+                    bx_s = bx * sw_scale
+                    by_s = by * sw_scale
+                    bz_s = bz * sw_scale
+                    br_s = max(br * sw_scale, 4.0)
+                    dz_c = abs(z - bz_s)
+                    if dz_c > br_s * 2.4:
+                        continue
+                    z_wt = float(np.exp(-0.5 * (dz_c / (br_s * 0.95)) ** 2))
+                    r_eff_c = br_s * (1.0 + 0.18 * (dz_c / br_s))
+                    r2_c = (dx_b - bx_s) ** 2 + (dy_b - by_s) ** 2
+                    clump_acc += np.float32(bden * z_wt) * np.exp(-r2_c / np.float32(r_eff_c * r_eff_c))
+                clump_mod = clump_acc * (np.float32(0.65) + np.float32(0.58) * muc_b)
+                clump_solid = 1.0 / (1.0 + np.exp(np.clip((np.float32(0.46) - clump_mod) * np.float32(5.6), -10.0, 10.0)))
+                clump_halo = np.clip(clump_mod * np.float32(0.72), 0.0, 1.0) * (np.float32(1.0) - clump_solid)
+                wall_gap = np.clip(-d_in_b / np.float32(4.0), 0.0, 1.0)
+                clump_w = in_l_b * wall_gap * np.float32(op)
+                absorb[y0_b:y1_b, x0_b:x1_b] += clump_w * (
+                    clump_solid * (np.float32(0.52) + np.float32(0.78) * gran_b)
+                    + clump_halo * np.float32(0.28) * (np.float32(0.5) + np.float32(0.7) * gran_b)
+                )
+                scatter[y0_b:y1_b, x0_b:x1_b] += clump_w * (
+                    clump_solid * (np.float32(0.48) + np.float32(0.70) * gran_b)
+                    + clump_halo * np.float32(0.26) * gran_b
+                )
+                opd[y0_b:y1_b, x0_b:x1_b] += clump_w * (
+                    clump_solid * (np.float32(0.24) + np.float32(0.26) * gran_b)
+                    + clump_halo * np.float32(0.12)
+                )
+
+            # Individual crisp refractile dead-cell fragments inside lumen
+            if op > 0.05 and self._n_debris > 0:
+                inv_px = 1.0 / px_size
+                sw_scale = float(self.inner_radius / max(self._initial_inner_radius, 1.0))
+                for j in range(self._n_debris):
+                    dz_d = abs(float(self._debris_z[j]) * sw_scale - z)
+                    if dz_d > 34.0:
+                        continue
+                    px_d = (self._cx + float(self._debris_dx[j]) * sw_scale - x0) * inv_px
+                    py_d = (self._cy + float(self._debris_dy[j]) * sw_scale - y0) * inv_px
+                    if px_d < x0_b - 6 or px_d >= x1_b + 6 or py_d < y0_b - 6 or py_d >= y1_b + 6:
+                        continue
+                    ix_c = int(np.clip(round(px_d), 0, out_w - 1))
+                    iy_c = int(np.clip(round(py_d), 0, out_h - 1))
+                    if d_inner[iy_c, ix_c] > -1.5:
+                        continue
+                    r_base = float(self._debris_size[j])
+                    r_eff = (r_base + dz_d * 0.12) * inv_px
+                    atten = op * float(np.exp(-0.5 * (dz_d / 11.0) ** 2))
+                    amp_n = float(self._debris_bf_intensity[j]) / 68.0
+                    ir = min(int(np.ceil(r_eff * 2.4)) + 1, 12)
+                    ix0, ix1 = max(x0_b, int(px_d) - ir), min(x1_b, int(px_d) + ir + 1)
+                    iy0, iy1 = max(y0_b, int(py_d) - ir), min(y1_b, int(py_d) + ir + 1)
+                    if ix1 <= ix0 or iy1 <= iy0:
+                        continue
+                    yy_d, xx_d = np.ogrid[iy0:iy1, ix0:ix1]
+                    r2_d = ((xx_d - px_d) ** 2 + (yy_d - py_d) ** 2).astype(np.float32)
+                    core = np.exp(-r2_d / max(r_eff * r_eff, 0.42))
+                    in_l_patch = in_l_b[iy0 - y0_b:iy1 - y0_b, ix0 - x0_b:ix1 - x0_b] * np.float32(atten * amp_n)
+                    opd[iy0:iy1, ix0:ix1] += in_l_patch * core * np.float32(0.36)
+                    absorb[iy0:iy1, ix0:ix1] += in_l_patch * core * np.float32(0.46)
+                    scatter[iy0:iy1, ix0:ix1] += in_l_patch * core * np.float32(0.62)
+
+        # 4. Thick translucent columnar epithelial crypt walls (radial striations + basal lamina)
+        wall = geo["wall"]
+        if wall is not None:
+            wy_i = wall["wy"]
+            wx_i = wall["wx"]
+            d_sc = wall["d_outer_sc"]
+            d_in = wall["d_inner"]
+            u_wall = wall["u_wall"]
+            nx = wall["nx"]
+            ny = wall["ny"]
+            idx1 = wall["idx1"]
+            edge_dist = wall["edge_dist"]
+
+            m_out = 1.0 / (1.0 + np.exp(np.clip(d_sc * np.float32(2.3), -12.0, 12.0)))
+            m_in = 1.0 / (1.0 + np.exp(np.clip(-d_in * np.float32(2.3), -12.0, 12.0)))
+            in_wall_soft = m_out * m_in
+
+            sin_xy = np.sqrt(np.maximum(nx * nx + ny * ny, np.float32(0.0)))
+            wall_arch = ((u_wall - np.float32(0.48)) * np.float32(2.0)) ** 2
+            wx_w = wx[wy_i, wx_i]
+            wy_w = wy[wy_i, wx_i]
+            cyto_tex = (_sample_tile_1d(self._chromatin_tex, wx_w, wy_w, scale=1.65) - np.float32(0.92))
+            cell_tint = self._cell_bf_tint[idx1] * np.float32(0.008)
+
+            # Radial columnar intercellular striations & cytoplasmic domes
+            lat_line = np.exp(-((edge_dist / np.float32(0.75)) ** 2))
+            lat_env = np.clip(np.sin(np.clip(u_wall, 0.0, 1.0) * np.float32(np.pi)), 0.22, 1.0)
+            cell_ridge = np.exp(-((wall["d1"] / np.float32(self._cell_spacing * 0.34)) ** 2))
+
+            # Subtle oval basal nuclear OPD domes
+            q2_nuc, _ = self._eval_nucleus_coords(wall, z)
+            nuc_rim = np.exp(-((np.sqrt(np.maximum(q2_nuc, np.float32(0.0))) - np.float32(0.92)) ** 2) / np.float32(0.05))
+            nuc_core = np.exp(-np.maximum(q2_nuc, np.float32(0.0)) ** np.float32(1.8))
+
+            # Columnar epithelial OPD field (translucent high-RI wall + intercellular clefts)
+            wall_opd = (
+                np.float32(0.74)
+                + np.float32(0.22) * sin_xy
+                + np.float32(0.16) * cell_ridge
+                - np.float32(0.26) * lat_line * lat_env
+                + np.float32(0.15) * nuc_core
+                - np.float32(0.06) * nuc_rim
+                + np.float32(0.10) * cyto_tex
+                + cell_tint
+            )
+            wall_abs = (
+                np.float32(0.14)
+                + np.float32(0.10) * sin_xy
+                + np.float32(0.14) * wall_arch
+                + np.float32(0.20) * lat_line * lat_env
+                + np.float32(0.08) * nuc_rim
+                + np.maximum(-cyto_tex, np.float32(0.0)) * np.float32(0.12)
+            )
+            wall_scat = (
+                np.float32(0.08)
+                + np.float32(0.22) * lat_line * lat_env
+                + np.float32(0.08) * np.abs(cyto_tex)
+            )
+
+            # Paneth secretory granules at crypt tips (shimmering high-RI / high-scatter)
+            if self._buds:
+                paneth_mask = self._cell_is_paneth[idx1]
+                if np.any(paneth_mask):
+                    ap_zone = np.exp(-((u_wall - np.float32(0.42)) / np.float32(0.24)) ** 2)
+                    p_tex = _sample_tile_1d(self._paneth_tex, wx_w, wy_w, scale=1.55)
+                    p_wt = np.where(
+                        paneth_mask,
+                        ap_zone * (np.float32(1.0) - lat_line * np.float32(0.75)),
+                        np.float32(0.0),
+                    )
+                    wall_opd += p_wt * p_tex * np.float32(0.28)
+                    wall_scat += p_wt * np.maximum(p_tex, np.float32(0.0)) * np.float32(0.55)
+
+            # Apical brush-border & basal lamina refractive rims
+            apical_rim = np.exp(-((d_in / np.float32(1.55)) ** 2))
+            basal_rim = np.exp(-(((d_sc + np.float32(0.45)) / np.float32(1.35)) ** 2)) * sin_xy
+
+            opd[wy_i, wx_i] = (
+                opd[wy_i, wx_i] * (np.float32(1.0) - in_wall_soft)
+                + wall_opd * in_wall_soft
+                + basal_rim * np.float32(0.24)
+                + apical_rim * np.float32(0.18)
+            )
+            absorb[wy_i, wx_i] = (
+                absorb[wy_i, wx_i] * (np.float32(1.0) - in_wall_soft)
+                + wall_abs * in_wall_soft
+                + basal_rim * np.float32(0.36)
+                + apical_rim * np.float32(0.32)
+            )
+            scatter[wy_i, wx_i] = (
+                scatter[wy_i, wx_i] * (np.float32(1.0) - in_wall_soft)
+                + wall_scat * in_wall_soft
+                + basal_rim * np.float32(0.34)
+                + apical_rim * np.float32(0.30)
+            )
+
+        field = OpticalPathField(
+            opd=opd,
+            absorb=np.maximum(absorb, np.float32(0.0)),
+            scatter=np.maximum(scatter, np.float32(0.0)),
+            scale=scale,
+        )
+        self._tx_field_cache_key = tx_key
+        self._tx_field_cache_val = field
+        return field
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field without sCMOS noise or pedestal."""
+        x0, y0, fov_world, out_w, out_h = self._viewport_world_bounds()
+        geo = self._get_slice_geometry(x0, y0, fov_world, out_w, out_h)
+        if mode_id == 1:
+            img = self._render_dapi_viewport(geo)
+        elif mode_id == 2:
+            img = self._render_ecadherin_viewport(geo)
+        elif mode_id in self._extra_channels:
+            extra = self._extra_channels[mode_id].get("image")
+            if extra is not None:
+                img = extra.astype(np.float32)
+                if img.ndim == 3:
+                    img = cv2.cvtColor(img.astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32)
+                if img.shape != (out_h, out_w):
+                    img = cv2.resize(img, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+            else:
+                img = np.zeros((out_h, out_w), dtype=np.float32)
+        else:
+            img = np.zeros((out_h, out_w), dtype=np.float32)
+
+        mag_scale = float(1.0 / max(geo["px_size"], 0.05))
+        sigma = (0.68 if mode_id == 1 else 0.60) * (mag_scale ** 0.45)
+        if sigma > 0.15:
+            img = cv2.GaussianBlur(img, (0, 0), sigma)
+        glow_frac = 0.15 if mode_id == 1 else 0.17
+        glow_sigma = 6.2 * (mag_scale ** 0.5)
+        img = img + np.float32(glow_frac) * _fast_blur(img, glow_sigma)
+        return np.clip(img, 0.0, 255.0).astype(np.float32, copy=False)
+
+    def _spectral_state_key(self) -> tuple:
+        return (
+            round(float(getattr(self, "_time", 0.0)), 6),
+            round(float(self.focal_plane - self.tissue_z), 4),
+            tuple(np.round(self.camera_offset, 3)),
+            int(self.current_objectiv),
+            round(float(self._lumen_delta), 3),
+        )
+
+    def _apply_spectral_optics(
+        self,
+        raw_mixed: np.ndarray,
+        exposure: float,
+        intensity: float,
+        *,
+        is_dark: bool = False,
+    ) -> np.ndarray:
+        """3D-aware spectral optics: only blur mechanical tissue_z drift, preserving 3D Z-slicing."""
+        saved_fp = self.focal_plane
+        try:
+            # Neutralize intentional focal_plane defocus (already 3D-sectioned), keeping tissue_z drift
+            self.focal_plane = 0.0
+            return super()._apply_spectral_optics(
+                raw_mixed, exposure, intensity, is_dark=is_dark
+            )
+        finally:
+            self.focal_plane = saved_fp
+
+    def _try_modular_snap(
+        self,
+        exposure: float,
+        intensity: float,
+    ) -> np.ndarray | None:
+        """3D-aware modular snap: preserves crisp 3D Z-sectioning without double-blurring focal_plane."""
+        sd = self.state_devices
+        has_tx_dev = "TransmittedLED" in sd
+        has_epi_dev = "EpiLED" in sd
+        has_cond_dev = "Condenser" in sd
+        use_tx = bool(self._use_unified_transmitted or has_cond_dev or has_tx_dev)
+        if use_tx:
+            epi = sd.get("EpiLED") or {}
+            epi_label = epi.get("label") or epi.get("Label") or "Off"
+            epi_power = float(epi.get("power", 100.0)) / 100.0
+            epi_on = (epi_label not in ("Off", "", None)) and (epi_power > 0.0)
+            if has_tx_dev:
+                tx = sd.get("TransmittedLED") or {}
+                tx_label = tx.get("label") or tx.get("Label") or "Off"
+                tx_power = float(tx.get("power", 100.0)) / 100.0
+                tx_on = (tx_label not in ("Off", "", None)) and (tx_power > 0.0)
+            elif not has_epi_dev:
+                tx_power = 1.0
+                tx_on = (self.mode == 0)
+            else:
+                tx_power = 0.0
+                tx_on = False
+            if tx_on and not epi_on:
+                fields = self._render_transmitted_fields()
+                cond = sd.get("Condenser") or {}
+                modality = (
+                    cond.get("label")
+                    or cond.get("Label")
+                    or getattr(self, "_default_transmitted_modality", "brightfield")
+                )
+                dic_angle = float(cond.get("dic_angle", 45.0))
+                # Intentional focal_plane already slices 3D organoid; only mechanical tissue_z defocuses
+                defocus_um = -float(self.tissue_z)
+                engine = self._get_transmitted_engine()
+                frame = engine.render(
+                    fields,
+                    modality=modality,
+                    defocus_um=defocus_um,
+                    dic_angle_deg=dic_angle,
+                    bg_level=float(getattr(self, "_transmitted_bg_level", 152.0)),
+                    illumination_power=tx_power * float(intensity),
+                    exposure_scale=float(exposure) / 50.0,
+                )
+                frame = self._apply_off_axis_lateral_shift(frame)
+                frame = self._apply_sample_rotation(frame)
+                return np.clip(frame, 0.0, 255.0).astype(np.uint8)
+        return super()._try_modular_snap(exposure, intensity)
     # ──────────────────────────────────────────────────────────────────
 
     def _eval_nucleus_coords(self, wall: dict, z: float) -> tuple[np.ndarray, np.ndarray]:
@@ -1620,6 +1996,10 @@ class OrganoidSim(SimBase):
         self._auto_step_tick()
         self._snap_count += 1
         self._current_exposure = exposure
+
+        modular_out = self._try_modular_snap(exposure, intensity)
+        if modular_out is not None:
+            return modular_out
 
         x0, y0, fov_world, out_w, out_h = self._viewport_world_bounds()
         geo = self._get_slice_geometry(x0, y0, fov_world, out_w, out_h)

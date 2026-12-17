@@ -865,6 +865,108 @@ class DictyosteliumRenderer:
         img = _soft_compress(img, knee=192.0, ceiling=248.0)
         return np.clip(img, 0.0, 255.0).astype(np.uint8)
 
+    # ── Physical Optical Path Fields (Unified Transmitted Optics) ─────────────
+
+    def render_transmitted_fields(
+        self, sim, origin: tuple[float, float], scale: float, shape: tuple[int, int]
+    ):
+        """Return viewport-space ``OpticalPathField`` for unified condenser optics.
+
+        Models the granular Dictyostelium amoeba carpet on charcoal agar,
+        concentric/spiral cAMP cell-rounding optical-density waves, branching
+        dendritic head-to-tail streams, and multi-layered luminous aggregation mounds.
+        """
+        from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
+
+        h, w = shape
+        ox, oy = origin
+        fine_t, med_t, coarse_t, lawn_t, period_n = _get_tiled_textures(scale, h, w)
+        fine = _slice_tile(fine_t, period_n, ox, oy, scale, h, w)
+        med = _slice_tile(med_t, period_n, ox, oy, scale, h, w)
+        coarse = _slice_tile(coarse_t, period_n, ox, oy, scale, h, w)
+        lawn = _slice_tile(lawn_t, period_n, ox, oy, scale, h, w)
+
+        # 1. Granular amoeba lawn carpet modulated by concentric/spiral cAMP cell-rounding waves
+        wave_band, _mound_prox = self._eval_darkfield_wave_bands(sim, ox, oy, scale, h, w)
+        carpet_grain = np.clip(0.48 + 0.62 * lawn + 0.18 * med + 0.14 * fine, 0.18, 1.85).astype(np.float32)
+
+        opd = (0.015 * coarse + 0.08 * lawn + 0.24 * wave_band * carpet_grain).astype(np.float32)
+        absorb = (0.02 * lawn + 0.05 * wave_band * carpet_grain).astype(np.float32)
+        scatter = (0.04 * lawn + 0.36 * (wave_band ** np.float32(1.25)) * carpet_grain).astype(np.float32)
+
+        # 2. Branching dendritic aggregation streams + solitary amoeba specks
+        stream_prog = np.float32(np.clip(0.38 + float(sim._time) / 26.0, 0.38, 1.0))
+        dendrites, dend_specks = self._get_mound_dendrites(sim, ox, oy, scale, h, w)
+        dend_gran = np.clip(0.38 + 1.05 * lawn + 0.28 * np.maximum(fine, 0.0), 0.18, 2.2).astype(np.float32)
+        stream_density = (
+            dendrites * dend_gran * stream_prog * (np.float32(0.68) + np.float32(0.28) * wave_band)
+            + dend_specks * (np.float32(0.46) + np.float32(0.22) * wave_band)
+        )
+        opd += np.float32(0.44) * stream_density
+        absorb += np.float32(0.08) * stream_density
+        scatter += np.float32(0.70) * stream_density
+
+        # 3. Simulated amoebae + companion micro-amoebae + head-to-tail links + aggregation mounds
+        cell_buf = np.zeros((h, w), dtype=np.float32)
+        rim_buf = np.zeros((h, w), dtype=np.float32)
+        vis_idx = self._visible_indices(sim, ox, oy, scale, h, w, margin_w=24.0)
+        if len(vis_idx) > 0:
+            self._draw_stream_chains(sim, vis_idx, ox, oy, scale, cell_buf, mode="darkfield")
+            self._scatter_companion_amoebae(
+                sim, vis_idx, ox, oy, scale, cell_buf, base_amp=96.0
+            )
+            self._draw_mound_cores(sim, ox, oy, scale, cell_buf, lawn, mode="darkfield")
+
+            pts, cx_vp, cy_vp, major_vp, minor_vp = self._compute_contours(
+                sim, vis_idx, ox, oy, scale
+            )
+            states = sim._cell_state[vis_idx]
+            camp_lv = sim._cell_camp_level[vis_idx]
+            scatt_var = sim._cell_scatter_var[vis_idx]
+            orient = sim._cell_orient[vis_idx]
+
+            if scale <= 1.25:
+                for k in range(len(vis_idx)):
+                    st = int(states[k])
+                    exc = 1.0 + 0.36 * float(np.clip(camp_lv[k], 0.0, 1.15))
+                    amp = (124.0 if st >= sim.STATE_STREAMING else 100.0) * float(scatt_var[k]) * exc
+                    ctr = (int(round(float(cx_vp[k]))), int(round(float(cy_vp[k]))))
+                    a1 = max(1, int(round(float(major_vp[k]))))
+                    a2 = max(1, int(round(float(minor_vp[k]))))
+                    cv2.ellipse(
+                        cell_buf, ctr, (a1, a2), float(np.degrees(orient[k])),
+                        0, 360, float(amp), -1, lineType=cv2.LINE_AA,
+                    )
+            else:
+                rim_th = max(1, int(round(0.65 * scale)))
+                for k in range(len(vis_idx)):
+                    st = int(states[k])
+                    exc = 1.0 + 0.42 * float(np.clip(camp_lv[k], 0.0, 1.15))
+                    sv = float(scatt_var[k])
+                    body_int = (82.0 if st >= sim.STATE_STREAMING else 62.0) * sv * exc
+                    rim_int = (145.0 if st >= sim.STATE_STREAMING else 108.0) * sv * exc
+                    poly = np.round(pts[k]).astype(np.int32).reshape(-1, 1, 2)
+                    cv2.fillPoly(cell_buf, [poly], float(body_int), lineType=cv2.LINE_AA)
+                    cv2.polylines(rim_buf, [poly], True, float(rim_int), rim_th, lineType=cv2.LINE_AA)
+
+        cell_norm = cell_buf * np.float32(1.0 / 150.0)
+        rim_norm = rim_buf * np.float32(1.0 / 150.0)
+        tex_mod = np.clip(np.float32(0.86) + np.float32(0.26) * fine, np.float32(0.55), np.float32(1.45))
+
+        opd += np.float32(0.68) * np.minimum(cell_norm, np.float32(1.9)) * tex_mod + np.float32(0.22) * rim_norm
+        absorb += np.float32(0.14) * np.minimum(cell_norm, np.float32(1.6)) + np.float32(0.06) * rim_norm
+        scatter += (
+            np.float32(1.05) * np.minimum(cell_norm, np.float32(2.2)) * tex_mod
+            + np.float32(0.85) * rim_norm
+        )
+
+        return OpticalPathField(
+            opd=opd,
+            absorb=absorb,
+            scatter=scatter,
+            scale=float(scale),
+        )
+
     # ── Mode 1: GFP Fluorescence (Lifeact / Cytosolic GFP) ────────────────────
 
     def render_gfp(

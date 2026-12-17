@@ -35,6 +35,8 @@ import numpy as np
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 
 # ---------------------------------------------------------------------------
@@ -402,6 +404,14 @@ class CardioSim(SimBase):
                 psf_sigma=0.58, noise={"photon_scale": 7.5, "read_std": 1.6},
                 vignette=0.09, chromatic=chromatic_fl, rng_seed=seed + 302),
         }
+
+        # Modular rig optics declarations (TransmittedOpticsEngine + FPbase spectral mixing)
+        self._default_transmitted_modality = "phase"
+        self._transmitted_bg_level = 148.0
+        self._sample_fluorophores = [
+            SampleFluorophore("gcamp", 1, "GCaMP6f"),
+            SampleFluorophore("cx43", 2, "mScarlet3"),
+        ]
 
     # ------------------------------------------------------------------
     # Swirling director field & cell generation
@@ -816,6 +826,52 @@ class CardioSim(SimBase):
             halo_fine * 16.0 + myofibrils * 3.2 + sarcomeres * 3.4
         ).astype(np.float32)
 
+        # ── 8b. Bake physical transmitted optical fields (OPD, absorb, scatter) ──
+        # Aligned elongated cardiomyocyte syncytium: spindle myocyte domes,
+        # longitudinal myofibril & transverse sarcomeric OPD striations,
+        # elongated / binucleate nuclei + nucleoli, intercellular clefts, granules.
+        opd_atlas = (
+            0.54 * T_body
+            - 0.22 * soft_seam
+            + 0.055 * myofibrils
+            + 0.038 * sarcomeres
+            + 0.14 * nuc_bf
+            + 0.11 * nuc_rim
+            + 0.30 * nucleolus
+            + 0.12 * granules
+            + 0.42 * blebs
+            + cyto_no_nuc * (0.022 * med_noise + 0.011 * fine_noise)
+            + (1.0 - reach) * (0.008 * fine_noise)
+        ).astype(np.float32)
+        np.clip(opd_atlas, 0.0, None, out=opd_atlas)
+
+        abs_atlas = (
+            0.050 * T_body
+            + 0.085 * soft_seam
+            + 0.028 * np.abs(sarcomeres)
+            + 0.090 * nuc_rim
+            + 0.22 * nucleolus
+            + 0.13 * granules
+            + 0.08 * blebs
+        ).astype(np.float32)
+        np.clip(abs_atlas, 0.0, None, out=abs_atlas)
+
+        scat_atlas = (
+            0.12 * soft_seam
+            + 0.14 * nuc_rim
+            + 0.32 * nucleolus
+            + 0.26 * granules
+            + 0.50 * blebs
+        ).astype(np.float32)
+        np.clip(scat_atlas, 0.0, None, out=scat_atlas)
+
+        self._opd_atlas = opd_atlas
+        self._absorb_atlas = abs_atlas
+        self._scatter_atlas = scat_atlas
+        self._opd_strain_mod_atlas = (
+            0.095 * T_body + 0.045 * myofibrils + 0.038 * sarcomeres
+        ).astype(np.float32)
+
         # ── 9. Bake Mode 1: GCaMP6f Static Cytoplasmic Map (float32) ──
         expr_map = self._cell_expr_gcamp[labels]
         # Rich elongated cell body with tapered spindle tips & thin organic borders
@@ -1153,6 +1209,10 @@ class CardioSim(SimBase):
         entry = {
             "bf": self._crop_world_array(self._bf_base_atlas, x0, y0, fov_world, out_w, out_h, cv2.INTER_LINEAR),
             "bf_mod": self._crop_world_array(self._bf_strain_mod_atlas, x0, y0, fov_world, out_w, out_h, cv2.INTER_LINEAR),
+            "opd": self._crop_world_array(self._opd_atlas, x0, y0, fov_world, out_w, out_h, cv2.INTER_LINEAR),
+            "absorb": self._crop_world_array(self._absorb_atlas, x0, y0, fov_world, out_w, out_h, cv2.INTER_LINEAR),
+            "scatter": self._crop_world_array(self._scatter_atlas, x0, y0, fov_world, out_w, out_h, cv2.INTER_LINEAR),
+            "opd_mod": self._crop_world_array(self._opd_strain_mod_atlas, x0, y0, fov_world, out_w, out_h, cv2.INTER_LINEAR),
             "gcamp_cyto": self._crop_world_array(self._gcamp_cyto_atlas, x0, y0, fov_world, out_w, out_h, cv2.INTER_LINEAR),
             "mem": self._crop_world_array(self._mem_base_atlas, x0, y0, fov_world, out_w, out_h, cv2.INTER_LINEAR),
             "labels": self._crop_world_array(self._labels_atlas, x0, y0, fov_world, out_w, out_h, cv2.INTER_NEAREST),
@@ -1259,6 +1319,55 @@ class CardioSim(SimBase):
             vp["mem"], strain_vp, vp["pull_x"], vp["pull_y"], scale
         )
         return np.clip(mem, 0.0, 255.0).astype(np.uint8)
+
+    # ------------------------------------------------------------------
+    # Modular rig optics hooks
+    # ------------------------------------------------------------------
+
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Return viewport-space physical OpticalPathField with live contractile strain."""
+        x0, y0, scale, out_h, out_w = self._viewport_params()
+        fov_world = out_w / scale
+        vp = self._get_vp_static(x0, y0, fov_world, out_w, out_h)
+
+        strain_vp = self._crop_world_array(
+            self._strain_pde, x0, y0, fov_world, out_w, out_h, cv2.INTER_CUBIC
+        )
+        np.clip(strain_vp, 0.0, 1.0, out=strain_vp)
+
+        if float(strain_vp.max()) >= 0.015:
+            gx, gy = self._get_base_grid(out_h, out_w)
+            amp_px = np.float32(2.4 * scale)
+            map_x = gx + (strain_vp * vp["pull_x"] * amp_px)
+            map_y = gy + (strain_vp * vp["pull_y"] * amp_px)
+            opd = cv2.remap(vp["opd"], map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            absorb = cv2.remap(vp["absorb"], map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            scatter = cv2.remap(vp["scatter"], map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            opd = np.clip(opd + strain_vp * vp["opd_mod"], 0.0, None)
+        else:
+            opd = vp["opd"].copy()
+            absorb = vp["absorb"].copy()
+            scatter = vp["scatter"].copy()
+
+        return OpticalPathField(
+            opd=opd,
+            absorb=absorb,
+            scatter=scatter,
+            scale=scale,
+        )
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field without baked dark pedestal or noise."""
+        if mode_id in (1, 2):
+            x0, y0, scale, out_h, out_w = self._viewport_params()
+            fov_world = out_w / scale
+            vp = self._get_vp_static(x0, y0, fov_world, out_w, out_h)
+            if mode_id == 1:
+                raw = self._render_gcamp_viewport(vp, x0, y0, fov_world, scale, out_w, out_h).astype(np.float32)
+            else:
+                raw = self._render_mem_viewport(vp, x0, y0, fov_world, scale, out_w, out_h).astype(np.float32)
+            return np.maximum(raw - np.float32(4.2), np.float32(0.0))
+        return super()._render_raw_fluo_channel(mode_id)
 
     # ------------------------------------------------------------------
     # Template-method hooks

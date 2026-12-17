@@ -7,6 +7,7 @@ BACKEND_INFO = {
     "extra_devices": ["Illumination"],
     "specimen": "Fluorescent nanoparticles / single molecules",
     "modality": "Widefield + TIRF epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Track single fluorescent particles undergoing free diffusion, confined "
         "diffusion, or directed transport. Particles exhibit stochastic blinking "

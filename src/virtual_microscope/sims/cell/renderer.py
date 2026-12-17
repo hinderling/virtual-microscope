@@ -1435,6 +1435,308 @@ class CellCycleRenderer:
         delta -= 24.0 * inner_rim
         return delta
 
+    def _fibroblast_optical_fields(
+        self,
+        insts: List[Tuple[CellBase, _CellLook, Dict[str, object]]],
+        scale: float,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Synthesize physical viewport-space (opd, absorb, scatter) of polarized fibroblasts."""
+        h, w = self.height, self.width
+        tile_chrom, tile_org, _tiles_fib = self._ensure_fibroblast_tiles()
+        body_polys: List[np.ndarray] = []
+        soma_polys: List[np.ndarray] = []
+        dome_polys: List[np.ndarray] = []
+        dome_inner_polys: List[np.ndarray] = []
+        org_cloud_polys: List[np.ndarray] = []
+        nuc_polys: List[np.ndarray] = []
+        nuc_inner_polys: List[np.ndarray] = []
+        lam_arcs: List[Tuple[np.ndarray, float]] = []
+        ruf_arcs: List[Tuple[np.ndarray, float]] = []
+        ruf_in_arcs: List[Tuple[np.ndarray, float]] = []
+        outlines_list: List[np.ndarray] = []
+        anchors_arr: List[np.ndarray] = []
+        looks: List[_CellLook] = []
+        morph_times: List[float] = []
+        gran_chunks: List[np.ndarray] = []
+
+        for _c, lk, g in insts:
+            b_pts = g["body"]
+            body_polys.append(np.rint(b_pts).astype(np.int32))
+            soma_polys.append(np.rint(g["soma"]).astype(np.int32))
+            d_pts = g["dome"]
+            nc = g["ncent"]
+            dome_polys.append(np.rint(d_pts).astype(np.int32))
+            dome_inner_polys.append(np.rint(nc + 0.56 * (d_pts - nc)).astype(np.int32))
+            org_cloud_polys.append(np.rint(g["org_cloud"]).astype(np.int32))
+            n_pts = g["nucleus"]
+            nuc_polys.append(np.rint(n_pts).astype(np.int32))
+            nuc_inner_polys.append(np.rint(nc + 0.56 * (n_pts - nc)).astype(np.int32))
+            for seg_pts, seg_w in g["lam_arcs"]:
+                lam_arcs.append((np.rint(seg_pts).astype(np.int32), float(seg_w)))
+            for seg_pts, seg_w in g["ruffle_arcs"]:
+                ruf_arcs.append((np.rint(seg_pts).astype(np.int32), float(seg_w)))
+            for seg_pts, seg_w in g["ruffle_arcs_inner"]:
+                ruf_in_arcs.append((np.rint(seg_pts).astype(np.int32), float(seg_w)))
+            outlines_list.append(b_pts)
+            anchors_arr.append(nc)
+            looks.append(lk)
+            morph_times.append(float(g.get("morph_time", 0.0)))
+            gran_chunks.append(g["granules"])
+
+        s_blur = max(1.0, scale * 0.78)
+
+        # 1) Union cell footprint + cell-cell overlap height accumulation
+        body_u8 = self._u8_a
+        body_u8.fill(0)
+        body_acc = self._f32_acc
+        body_acc.fill(0.0)
+        roi_scratch = self._u8_e
+        for poly in body_polys:
+            x0 = max(0, int(poly[:, 0].min()) - 1)
+            y0 = max(0, int(poly[:, 1].min()) - 1)
+            x1 = min(w, int(poly[:, 0].max()) + 2)
+            y1 = min(h, int(poly[:, 1].max()) + 2)
+            if x1 > x0 and y1 > y0:
+                sub_roi = roi_scratch[: y1 - y0, : x1 - x0]
+                sub_roi.fill(0)
+                cv2.fillPoly(sub_roi, [poly - np.array([x0, y0], dtype=np.int32)], 255, lineType=cv2.LINE_AA)
+                np.maximum(body_u8[y0:y1, x0:x1], sub_roi, out=body_u8[y0:y1, x0:x1])
+                body_acc[y0:y1, x0:x1] += sub_roi * np.float32(1.0 / 255.0)
+        body_f = body_u8.astype(np.float32) * np.float32(1.0 / 255.0)
+        outer_mask = np.clip(np.float32(1.0) - np.float32(0.96) * body_f, 0.0, 1.0)
+
+        # 2) Continuous 3D fibroblast thickness heightmap:
+        #    gossamer lamellipodium (~0.14) -> thick soma/spindle (~0.62) -> nuclear dome (~1.05)
+        sd_u8 = self._u8_b
+        sd_u8.fill(0)
+        _fill_polys_union(sd_u8, soma_polys, 152)
+        _fill_polys_union(sd_u8, dome_polys, 214)
+        _fill_polys_union(sd_u8, dome_inner_polys, 255)
+        sd_soft = _fast_blur(sd_u8.astype(np.float32) * np.float32(1.0 / 255.0), 2.45 * s_blur)
+
+        overlap_f = np.clip(body_acc - np.float32(1.0), 0.0, 2.0) * body_f
+        opd = np.minimum(
+            np.float32(1.30),
+            body_f * (np.float32(0.14) + np.float32(0.88) * sd_soft) + np.float32(0.24) * overlap_f,
+        )
+        absorb = body_f * (np.float32(0.02) + np.float32(0.085) * sd_soft)
+        scatter = np.zeros((h, w), dtype=np.float32)
+
+        # 3) Lamellipodium leading edge ruffles & radial micro-ribs
+        lam_u8 = self._u8_c
+        lam_u8.fill(0)
+        th_lam = max(1, int(round(0.85 * scale)))
+        for seg_pts, seg_w in lam_arcs:
+            val = min(215, max(55, int(round((0.46 + 0.54 * seg_w) * 190.0))))
+            cv2.polylines(lam_u8, [seg_pts], False, val, th_lam, lineType=cv2.LINE_AA)
+        for seg_pts, seg_w in ruf_arcs:
+            val = min(145, max(35, int(round(seg_w * 135.0))))
+            cv2.polylines(lam_u8, [seg_pts], False, val, th_lam, lineType=cv2.LINE_AA)
+        for seg_pts, seg_w in ruf_in_arcs:
+            val = min(115, max(25, int(round(seg_w * 105.0))))
+            cv2.polylines(lam_u8, [seg_pts], False, val, 1, lineType=cv2.LINE_AA)
+        for _c, _lk, g in insts:
+            for p0, p1 in g["radial_ribs"]:
+                cv2.line(
+                    lam_u8,
+                    (int(round(p0[0] * 4.0)), int(round(p0[1] * 4.0))),
+                    (int(round(p1[0] * 4.0)), int(round(p1[1] * 4.0))),
+                    78,
+                    1,
+                    lineType=cv2.LINE_AA,
+                    shift=2,
+                )
+        lam_detail = _fast_blur(lam_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.45 * s_blur)
+        opd += np.float32(0.11) * lam_detail * np.clip(np.float32(1.0) - np.float32(0.45) * sd_soft, 0.25, 1.0)
+        scatter += np.float32(0.32) * lam_detail
+
+        # 4) Ovoid nucleus dome + razor-thin nuclear envelope rim + dense irregular nucleoli
+        nuc_u8 = self._u8_d
+        nuc_u8.fill(0)
+        _fill_polys_union(nuc_u8, nuc_polys, 208)
+        _fill_polys_union(nuc_u8, nuc_inner_polys, 255)
+        nm = np.minimum(_fast_blur(nuc_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.42 * s_blur), 1.0) * body_f
+
+        nrim_u8 = self._u8_c
+        nrim_u8.fill(0)
+        cv2.polylines(nrim_u8, nuc_polys, True, 255, 1, lineType=cv2.LINE_AA)
+        nuc_rim = nrim_u8.astype(np.float32) * np.float32(1.0 / 255.0) * body_f
+
+        ncl_u8 = self._u8_d
+        ncl_u8.fill(0)
+        for _c, _lk, g in insts:
+            for nx, ny, nrad, nasp, nang, ndk in g["nucleoli"]:
+                if nrad < 0.65:
+                    continue
+                rx_sub = max(3, int(round(nrad * 4.0)))
+                ry_sub = max(3, int(round(nrad * nasp * 4.0)))
+                v_ncl = min(255, max(105, int(round(ndk * 238.0))))
+                cv2.ellipse(
+                    ncl_u8,
+                    (int(round(nx * 4.0)), int(round(ny * 4.0))),
+                    (rx_sub, ry_sub),
+                    nang,
+                    0.0,
+                    360.0,
+                    v_ncl,
+                    -1,
+                    lineType=cv2.LINE_AA,
+                    shift=2,
+                )
+        ncl = _fast_blur(ncl_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.42 * max(1.0, scale * 0.56)) * nm
+
+        opd += np.float32(0.14) * nm + np.float32(0.18) * nuc_rim + np.float32(0.38) * ncl
+        absorb += np.float32(0.11) * nuc_rim + np.float32(0.24) * ncl
+        scatter += np.float32(0.34) * nuc_rim + np.float32(0.62) * ncl
+
+        # 5) Perinuclear organelle cloud + refractile lipid droplets
+        oc_u8 = self._u8_c
+        oc_u8.fill(0)
+        _fill_polys_union(oc_u8, org_cloud_polys, 255)
+        org_cloud_f = _fast_blur(oc_u8.astype(np.float32) * np.float32(1.0 / 255.0), 3.8 * s_blur)
+        nuc_halo = _fast_blur(nm, 4.4 * s_blur) * np.clip(np.float32(1.0) - np.float32(0.96) * nm, 0.0, 1.0)
+        peri_mask = body_f * np.clip(np.float32(1.0) - np.float32(0.96) * nm, 0.0, 1.0) * np.clip((sd_soft - np.float32(0.10)) * np.float32(1.75), 0.0, 1.0)
+        org_density = peri_mask * np.clip(np.float32(0.32) + np.float32(0.68) * org_cloud_f + np.float32(0.72) * nuc_halo, 0.0, 1.32)
+
+        gran_buf = self._f32_gran
+        gran_buf.fill(0.0)
+        if gran_chunks:
+            all_g = np.vstack(gran_chunks)
+            gx = all_g[:, 0]
+            gy = all_g[:, 1]
+            pol = all_g[:, 2].astype(np.float32)
+            valid = (gx >= 1.0) & (gx < w - 1.0) & (gy >= 1.0) & (gy < h - 1.0)
+            ix = np.rint(gx[valid]).astype(np.int32)
+            iy = np.rint(gy[valid]).astype(np.int32)
+            gran_buf[iy, ix] = pol[valid]
+            gran_field = _fast_blur(gran_buf, 0.48)
+        else:
+            gran_field = gran_buf
+
+        anchors_np = np.asarray(anchors_arr, dtype=np.float64)
+        tex_org = self._sample_texture_morphing(tile_org, outlines_list, anchors_np, looks, morph_times, freq=0.34)
+        tex_chr = self._sample_texture_morphing(tile_chrom, outlines_list, anchors_np, looks, morph_times, freq=0.18)
+
+        micro_dark = np.clip(tex_org - np.float32(0.34), 0.0, 2.1) * org_density
+        micro_bright = np.clip(-tex_org - np.float32(0.92), 0.0, 1.8) * org_density
+        gran_pos = np.clip(gran_field, 0.0, 1.45) * org_density
+        gran_neg = np.clip(-gran_field, 0.0, 1.45) * org_density
+
+        opd += (
+            np.float32(0.17) * micro_dark
+            - np.float32(0.13) * micro_bright
+            + np.float32(0.22) * gran_neg
+            - np.float32(0.18) * gran_pos
+            + np.float32(0.025) * tex_chr * body_f
+        )
+        absorb += np.float32(0.10) * micro_dark + np.float32(0.13) * gran_neg
+        scatter += (
+            np.float32(0.55) * micro_dark
+            + np.float32(0.75) * micro_bright
+            + np.float32(0.65) * gran_neg
+            + np.float32(0.92) * gran_pos
+        )
+
+        # 6) Retraction fibers & filopodia
+        fib_u8 = self._u8_c
+        fib_u8.fill(0)
+        fib_s0: List[np.ndarray] = []
+        fib_s1: List[np.ndarray] = []
+        fib_s2: List[np.ndarray] = []
+        for _c, _lk, g in insts:
+            for pts, _alpha in g["retract_fibers"]:
+                ip = np.rint(pts * 4.0).astype(np.int32)
+                if len(ip) >= 5:
+                    fib_s0.append(ip[:3])
+                    fib_s1.append(ip[2:5])
+                    fib_s2.append(ip[4:])
+                else:
+                    fib_s1.append(ip)
+            for pts, _alpha in g["filopodia"]:
+                ip = np.rint(pts * 4.0).astype(np.int32)
+                if len(ip) >= 5:
+                    fib_s0.append(ip[:3])
+                    fib_s1.append(ip[2:5])
+                    fib_s2.append(ip[4:])
+                else:
+                    fib_s1.append(ip)
+        if fib_s2:
+            cv2.polylines(fib_u8, fib_s2, False, 52, 1, lineType=cv2.LINE_AA, shift=2)
+        if fib_s1:
+            cv2.polylines(fib_u8, fib_s1, False, 118, 1, lineType=cv2.LINE_AA, shift=2)
+        if fib_s0:
+            cv2.polylines(fib_u8, fib_s0, False, 188, 1, lineType=cv2.LINE_AA, shift=2)
+        fibers = fib_u8.astype(np.float32) * np.float32(1.0 / 255.0) * outer_mask
+        opd += np.float32(0.16) * fibers
+        absorb += np.float32(0.05) * fibers
+        scatter += np.float32(0.45) * fibers
+
+        return opd, np.clip(absorb, 0.0, None), np.clip(scatter, 0.0, None)
+
+    def render_transmitted_fields(
+        self,
+        cells: Sequence[CellBase],
+        camera_offset: Tuple[float, float] = (0.0, 0.0),
+        focal_plane: float = 0.0,
+        world_size: Tuple[float, float] | None = None,
+        scale: float | None = None,
+    ):
+        """Return viewport-space ``OpticalPathField(opd, absorb, scatter, scale)``
+        for unified rig-level BF / Phase / DIC / Darkfield synthesis."""
+        from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
+
+        h, w = self.height, self.width
+        eff_scale = float(self.objective) / 10.0 if scale is None else float(scale)
+
+        # Gentle glass culture-dish substrate micro-texture (world-anchored)
+        n = self._tile_substrate.shape[0]
+        ox = int(round(float(camera_offset[0])))
+        oy = int(round(float(camera_offset[1])))
+        ix = (np.arange(w) + ox) % n
+        iy = (np.arange(h) + oy) % n
+        opd = (self._tile_substrate[iy[:, None], ix[None, :]] * np.float32(0.008)).astype(np.float32)
+        absorb = np.zeros((h, w), dtype=np.float32)
+        scatter = np.zeros((h, w), dtype=np.float32)
+
+        if not cells:
+            return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=eff_scale)
+
+        if all(hasattr(c, "build_fibroblast_geometry") for c in cells):
+            insts = self._collect_fibroblast_instances(cells, camera_offset, world_size, eff_scale, mode=0)
+            if insts:
+                c_opd, c_abs, c_scat = self._fibroblast_optical_fields(insts, eff_scale)
+                opd = opd + c_opd
+                absorb = absorb + c_abs
+                scatter = scatter + c_scat
+            return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=eff_scale)
+
+        # Generic vertex-based cells (normal / drug / cycle)
+        visible = self._get_visible_cells(cells, camera_offset)
+        if visible:
+            bodies, nuclei, _centers, ncent, nrad, looks = self._build_geometry(visible, camera_offset)
+            body_polys = _scaled_polys(bodies, _centers, 1.0)
+            nuc_polys = _scaled_polys(nuclei, ncent, 1.0)
+            dome, mask_f = self._thickness_field(bodies, ncent, body_polys)
+            nm = self._nucleus_dome(nuclei, ncent, nuc_polys) * mask_f
+            ncl = self._nucleoli_field(looks, ncent, nrad) * nm
+            nrim_u8 = self._u8_c
+            nrim_u8.fill(0)
+            cv2.polylines(nrim_u8, nuc_polys, True, 255, 1, lineType=cv2.LINE_AA)
+            nuc_rim = nrim_u8.astype(np.float32) * np.float32(1.0 / 255.0) * mask_f
+
+            opd = opd + np.float32(0.85) * dome + np.float32(0.14) * nm + np.float32(0.16) * nuc_rim + np.float32(0.32) * ncl
+            absorb = absorb + np.float32(0.08) * dome + np.float32(0.10) * nuc_rim + np.float32(0.22) * ncl
+            scatter = scatter + np.float32(0.25) * nuc_rim + np.float32(0.55) * ncl
+            if abs(eff_scale - 1.0) > 1e-3:
+                crop_dim = max(4, int(round(w / eff_scale)))
+                my, mx = h // 2, w // 2
+                half = crop_dim // 2
+                opd = cv2.resize(opd[my - half:my + half, mx - half:mx + half], (w, h), interpolation=cv2.INTER_LINEAR)
+                absorb = cv2.resize(absorb[my - half:my + half, mx - half:mx + half], (w, h), interpolation=cv2.INTER_LINEAR)
+                scatter = cv2.resize(scatter[my - half:my + half, mx - half:mx + half], (w, h), interpolation=cv2.INTER_LINEAR)
+
+        return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=eff_scale)
+
     def _render_fibroblast_nuclei(
         self,
         cells: Sequence[CellBase],

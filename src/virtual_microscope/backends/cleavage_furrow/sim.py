@@ -52,6 +52,7 @@ import numpy as np
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
 
 
 # ── Fast pyramid Gaussian blur & module-level texture cache ───────────────────
@@ -356,6 +357,14 @@ class CleavageFurrowSim(SimBase):
         )
         self._vignette_cache: dict[tuple[int, int, float], np.ndarray] = {}
         self._debris_cache: tuple[tuple, np.ndarray, np.ndarray] | None = None
+        self._opt_bg_cache: tuple[tuple, np.ndarray, np.ndarray, np.ndarray] | None = None
+
+        # Modular rig optics declarations (DIC default + FPbase Myosin-II mScarlet3)
+        self._default_transmitted_modality = "dic"
+        self._transmitted_bg_level = float(self._PHASE_BG)
+        self._sample_fluorophores = [
+            SampleFluorophore("myosin", 1, "mScarlet3", relative_brightness=1.15),
+        ]
 
         # ── Optical pipelines ──
         # Use fast read_std post-PSF camera noise (with subtle shot noise on
@@ -803,6 +812,251 @@ class CleavageFurrowSim(SimBase):
             tex_f, tex_c, tex_d,
             R, rr, r_L, d, f, completed,
         )
+
+    # ──────────────────────────────────────────────────────────
+    # Physical Optical Path Fields & Modular Spectral Hooks
+    # ──────────────────────────────────────────────────────────
+
+    def _optical_bg_layers(
+        self, origin_x: float, origin_y: float, scale: float, H: int, W: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Cached static substrate + flat spread interphase monolayer + debris optical fields."""
+        key = (round(origin_x, 3), round(origin_y, 3), round(scale, 4), H, W)
+        if self._opt_bg_cache is not None and self._opt_bg_cache[0] == key:
+            return self._opt_bg_cache[1], self._opt_bg_cache[2], self._opt_bg_cache[3]
+
+        f32 = np.float32
+        opd_base = np.zeros((H, W), dtype=f32)
+        abs_base = np.zeros((H, W), dtype=f32)
+        scat_base = np.zeros((H, W), dtype=f32)
+
+        tile_fine, tile_coarse, tile_dic = _get_texture_tiles(scale)
+        n_t = tile_fine.shape[0]
+        ox_px = int(round(origin_x * scale))
+        oy_px = int(round(origin_y * scale))
+        ix = (np.arange(W) + ox_px) % n_t
+        iy = (np.arange(H) + oy_px) % n_t
+        tf_full = tile_fine[iy[:, None], ix[None, :]]
+        tc_full = tile_coarse[iy[:, None], ix[None, :]]
+        td_full = tile_dic[iy[:, None], ix[None, :]]
+
+        if getattr(self, "_bg_monolayer", None):
+            mono_u8 = np.zeros((H, W), dtype=np.uint8)
+            nuc_u8 = np.zeros((H, W), dtype=np.uint8)
+            nuc_rim_u8 = np.zeros((H, W), dtype=np.uint8)
+            nl_u8 = np.zeros((H, W), dtype=np.uint8)
+            peri_u8 = np.zeros((H, W), dtype=np.uint8)
+
+            pad_m = 64.0 * scale
+            for bx, by, rot, vx, vy, nrx, nry, nls in self._bg_monolayer:
+                px = (bx - origin_x) * scale
+                py = (by - origin_y) * scale
+                if px < -pad_m or px > W + pad_m or py < -pad_m or py > H + pad_m:
+                    continue
+                poly = np.rint(np.column_stack([
+                    (vx - origin_x) * scale,
+                    (vy - origin_y) * scale,
+                ])).astype(np.int32)
+                cv2.fillPoly(mono_u8, [poly], 220, lineType=cv2.LINE_AA)
+
+                ctr = (int(round(px)), int(round(py)))
+                ang_deg = float(np.degrees(rot))
+                ax_n = (max(2, int(round(nrx * scale))), max(2, int(round(nry * scale))))
+                ax_p = (max(3, int(round(nrx * 2.1 * scale))), max(3, int(round(nry * 2.1 * scale))))
+                cv2.ellipse(peri_u8, ctr, ax_p, ang_deg, 0, 360, 220, -1, lineType=cv2.LINE_AA)
+                cv2.ellipse(nuc_u8, ctr, ax_n, ang_deg, 0, 360, 220, -1, lineType=cv2.LINE_AA)
+                cv2.ellipse(nuc_rim_u8, ctr, ax_n, ang_deg, 0, 360, 220, max(1, int(round(0.85 * scale))), lineType=cv2.LINE_AA)
+
+                cr, sr = np.cos(rot), np.sin(rot)
+                for nlx, nly, nlr in nls:
+                    nx_p = px + (cr * nlx - sr * nly) * scale
+                    ny_p = py + (sr * nlx + cr * nly) * scale
+                    cv2.circle(
+                        nl_u8,
+                        (int(round(nx_p * 4)), int(round(ny_p * 4))),
+                        max(1, int(round(nlr * scale * 4))),
+                        220, -1, lineType=cv2.LINE_AA, shift=2,
+                    )
+
+            clear_u8 = np.zeros((H, W), dtype=np.uint8)
+            for i in range(self.n_cells):
+                mx = (float(self._mother_cx[i]) - origin_x) * scale
+                my = (float(self._mother_cy[i]) - origin_y) * scale
+                r_clr = float(self._R_equator[i]) * 1.48 * scale
+                if -r_clr - 4 < mx < W + r_clr + 4 and -r_clr - 4 < my < H + r_clr + 4:
+                    ang_d = float(np.degrees(float(self._division_axis[i])))
+                    cv2.ellipse(
+                        clear_u8,
+                        (int(round(mx)), int(round(my))),
+                        (max(2, int(round(r_clr * 1.24))), max(2, int(round(r_clr * 0.96)))),
+                        ang_d, 0, 360, 255, -1, lineType=cv2.LINE_AA,
+                    )
+            clear_f = _fast_blur(clear_u8.astype(f32) * (1.0 / 255.0), min(3.2, max(1.4, 2.0 * scale)))
+            keep = np.clip(1.0 - clear_f, 0.0, 1.0)
+
+            edge_sig = min(1.5, max(0.65, 0.72 * scale))
+            mono_raw = _fast_blur(mono_u8.astype(f32) * (1.0 / 255.0), edge_sig) * keep
+            peri_f = _fast_blur(peri_u8.astype(f32) * (1.0 / 255.0), min(5.0, max(2.0, 3.0 * scale))) * mono_raw
+            nuc_f = _fast_blur(nuc_u8.astype(f32) * (1.0 / 255.0), min(1.8, max(0.8, 1.0 * scale))) * keep
+            nuc_r = _fast_blur(nuc_rim_u8.astype(f32) * (1.0 / 255.0), min(1.2, max(0.50, 0.58 * scale))) * keep
+            nl_f = _fast_blur(nl_u8.astype(f32) * (1.0 / 255.0), min(1.2, max(0.50, 0.58 * scale))) * keep
+
+            gran_mask = np.clip(mono_raw * (0.42 + 0.90 * peri_f) * (1.0 - 0.80 * nuc_f), 0.0, 1.0)
+            # Flat spread interphase monolayer (~0.20–0.32 OPD) with oval nuclei & dense nucleoli
+            opd_base += (
+                0.20 * mono_raw
+                + 0.07 * peri_f
+                + 0.10 * nuc_f
+                + 0.07 * nuc_r
+                + 0.15 * nl_f
+                + (0.022 * tf_full + 0.018 * tc_full) * mono_raw * (1.0 - 0.65 * nuc_f)
+            )
+            abs_base += 0.025 * mono_raw + 0.03 * nuc_r + 0.06 * nl_f
+            scat_base += (
+                0.08 * mono_raw
+                + 0.16 * np.clip(np.abs(td_full), 0.0, 2.0) * gran_mask
+                + 0.14 * nuc_r
+                + 0.22 * nl_f
+            )
+
+        dbr = np.zeros((H, W), dtype=f32)
+        has_dbr = False
+        for dx, dy, dr, amp in self._debris:
+            px = (dx - origin_x) * scale
+            py = (dy - origin_y) * scale
+            rp = dr * scale
+            if -rp - 2.0 < px < W + rp + 2.0 and -rp - 2.0 < py < H + rp + 2.0 and rp >= 0.3:
+                cv2.circle(
+                    dbr,
+                    (int(round(px * 4.0)), int(round(py * 4.0))),
+                    max(1, int(round(rp * 4.0))),
+                    float(amp), -1, lineType=cv2.LINE_AA, shift=2,
+                )
+                has_dbr = True
+        if has_dbr:
+            dbr_s = _fast_blur(dbr, max(0.35, 0.35 * scale))
+            opd_base += 0.16 * dbr_s
+            abs_base += 0.05 * dbr_s
+            scat_base += 0.26 * dbr_s
+
+        self._opt_bg_cache = (key, opd_base, abs_base, scat_base)
+        return opd_base, abs_base, scat_base
+
+    def _render_transmitted_fields(self):
+        """Return viewport-space physical OpticalPathField for unified condenser optics."""
+        from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
+
+        origin_x, origin_y, scale, H, W = self._fov_transform()
+        opd_base, abs_base, scat_base = self._optical_bg_layers(origin_x, origin_y, scale, H, W)
+        opd = opd_base.copy()
+        absorb = abs_base.copy()
+        scatter = scat_base.copy()
+        tile_fine, tile_coarse, tile_dic = _get_texture_tiles(scale)
+
+        for i in range(self.n_cells):
+            fields = self._cell_local_fields(
+                i, origin_x, origin_y, scale, H, W,
+                tile_fine, tile_coarse, tile_dic, need_bf_internals=True,
+            )
+            if fields is None:
+                continue
+            (
+                x0, y0, x1, y1,
+                s_rel, t, t2, sdf_e, _sdf_body, mask, T,
+                nuc_mask, nuc_rim, nucleoli,
+                tex_f, tex_c, tex_d,
+                R, rr, r_L, d, f, completed,
+            ) = fields
+
+            inv_wc = np.float32(1.0 / max(0.72, 0.036 * R))
+            c_arg = (np.maximum(np.float32(0.0), -sdf_e) - np.float32(0.32)) * inv_wc
+            c_u = np.maximum(np.float32(0.0), np.float32(1.0) - np.float32(0.45) * (c_arg * c_arg))
+            cortex = mask * (c_u * c_u)
+
+            if (not completed) and f > 0.05:
+                d_sp = np.float32(max(0.45 * R, 1.05 * d))
+                w_local = np.float32(max(1.8, 0.72 * rr)) + np.abs(s_rel) * np.float32(0.42)
+                s_sp = np.maximum(np.float32(0.0), np.float32(1.0) - (s_rel / d_sp) ** 2)
+                t_norm = t / w_local
+                t_sp = np.maximum(np.float32(0.0), np.float32(1.0) - t_norm * t_norm)
+                spindle_mask = (s_sp * np.sqrt(np.maximum(np.float32(0.0), s_sp))) * (t_sp * t_sp) * mask
+                spindle_fib = spindle_mask * (
+                    np.float32(0.60) * np.sin(t_norm * np.float32(20.0) + self._bead_p1[i])
+                    + np.float32(0.40) * np.cos(t_norm * np.float32(34.0) - self._bead_p2[i])
+                )
+            else:
+                spindle_mask = np.float32(0.0)
+                spindle_fib = np.float32(0.0)
+
+            clear_zone = np.minimum(
+                np.float32(0.88),
+                np.float32(0.65) * nuc_mask + np.float32(0.62) * spindle_mask,
+            )
+            ves_amp = np.clip(np.abs(tex_d), np.float32(0.0), np.float32(2.2)) * T * (np.float32(1.0) - clear_zone)
+            fine_gran = (
+                np.float32(0.55) * tex_f + np.float32(0.45) * tex_c
+            ) * T * (np.float32(1.0) - np.float32(0.55) * spindle_mask)
+
+            # Tall rounded mitotic OPD dome (~1.05–1.25) with polar blebs, spindle, & glistening vesicles
+            cell_opd = (
+                np.float32(0.28) * mask
+                + np.float32(0.86) * T
+                + np.float32(0.16) * cortex
+                - np.float32(0.10) * nuc_mask
+                + np.float32(0.08) * nuc_rim
+                + np.float32(0.16) * nucleoli
+                + np.float32(0.04) * spindle_mask
+                + np.float32(0.048) * spindle_fib
+                + np.float32(0.055) * fine_gran
+                + np.float32(0.065) * ves_amp
+            )
+            cell_abs = (
+                np.float32(0.05) * mask
+                + np.float32(0.10) * cortex
+                + np.float32(0.05) * nucleoli
+            )
+            cell_scat = (
+                np.float32(0.14) * T
+                + np.float32(0.76) * cortex
+                + np.float32(0.24) * nuc_rim
+                + np.float32(0.26) * nucleoli
+                + np.float32(0.22) * np.abs(spindle_fib)
+                + np.float32(0.42) * ves_amp
+            )
+
+            # Dense midbody / Flemming body bridge at pinching furrow waist
+            if (not completed) and f < 0.55:
+                mb_prog = min(1.0, (0.55 - f) / 0.35)
+                inv_mbs2 = np.float32(1.0 / (max(1.1, 0.068 * R) ** 2))
+                inv_mbt2 = np.float32(1.0 / (max(1.4, 0.88 * rr) ** 2))
+                mb_env = np.exp(-(s_rel * s_rel * inv_mbs2 + t2 * inv_mbt2)) * mask
+                cell_opd += np.float32(0.38 * mb_prog) * mb_env
+                cell_abs += np.float32(0.28 * mb_prog) * mb_env
+                cell_scat += np.float32(0.82 * mb_prog) * mb_env
+            elif completed:
+                inv_mb2 = np.float32(1.0 / (max(1.0, 0.055 * R) ** 2))
+                mb_rem = np.exp(-(s_rel * s_rel + t2) * inv_mb2)
+                cell_opd += np.float32(0.18) * mb_rem
+                cell_abs += np.float32(0.10) * mb_rem
+                cell_scat += np.float32(0.35) * mb_rem
+
+            inv_m = np.float32(1.0) - mask
+            opd[y0:y1, x0:x1] = opd[y0:y1, x0:x1] * inv_m + cell_opd * mask
+            absorb[y0:y1, x0:x1] = absorb[y0:y1, x0:x1] * inv_m + cell_abs * mask
+            scatter[y0:y1, x0:x1] = scatter[y0:y1, x0:x1] * inv_m + cell_scat * mask
+
+        return OpticalPathField(
+            opd=opd,
+            absorb=absorb,
+            scatter=scatter,
+            scale=float(scale),
+        )
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport Myosin-II photon field without sCMOS read noise."""
+        origin_x, origin_y, scale, H, W = self._fov_transform()
+        raw = self._render_myosin(origin_x, origin_y, scale, H, W).astype(np.float32)
+        return np.maximum(raw - np.float32(4.5), np.float32(0.0))
 
     # ──────────────────────────────────────────────────────────
     # Rendering

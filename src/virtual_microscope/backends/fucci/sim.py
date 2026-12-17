@@ -24,6 +24,7 @@ import cv2
 import numpy as np
 
 from virtual_microscope.sims.voronoi.tissue_dynamics import DynamicVoronoiSim
+from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.sims.voronoi.voronoi import (
     _NUC_ANGLES,
     _NUC_COS,
@@ -448,6 +449,28 @@ class FucciSim(DynamicVoronoiSim):
         if self._fucci_on_divide not in self._divide_hooks:
             self._divide_hooks.append(self._fucci_on_divide)
 
+        # Declare FPbase sample fluorophores for modular MicroscopeRig spectral mixing
+        self._sample_fluorophores = [
+            SampleFluorophore("cdt1", self._cdt1_mode_id, "mCherry"),
+            SampleFluorophore("geminin", self._geminin_mode_id, "mVenus"),
+            SampleFluorophore("h2b", self._h2b_mode_id, "miRFP670"),
+        ]
+        self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+        self._tx_fields_cache = None
+
+    def on_mount(self, rig) -> None:
+        """Auto-enable FUCCI2 + Far-Red H2B reporters when mounted directly onto a MicroscopeRig."""
+        if not getattr(self, "_fucci_enabled", False):
+            kw = getattr(self, "_fucci_init_kwargs", None) or {}
+            self.enable_fucci_reporter(
+                g1_duration=kw.get("g1_duration", 30),
+                s_duration=kw.get("s_duration", 15),
+                g2_duration=kw.get("g2_duration", 10),
+                m_duration=kw.get("m_duration", 8),
+                division_on_m=kw.get("division_on_m", True),
+                core=None,
+            )
+
     # ── Lazy per-channel caching & invalidation ───────────────────────────
 
     def _invalidate_fucci_cache(self) -> None:
@@ -502,6 +525,8 @@ class FucciSim(DynamicVoronoiSim):
                             3.0, float(self.nucleus_radii[idx]) * scale
                         )
 
+        self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+        self._tx_fields_cache = None
         self._invalidate_fucci_cache()
 
     def _invalidate_render_cache(self) -> None:
@@ -551,7 +576,82 @@ class FucciSim(DynamicVoronoiSim):
                 return self._extra_channels[h2b_id]["image"]
         return super()._render_for_mode(mode)
 
-    # ── Phase-contrast enhancement for rounded mitotic cells ──────────────
+    # ── Phase-contrast & unified transmitted-optics mitotic rounding ──────
+
+    def _augment_transmitted_fields_full(
+        self,
+        opd: np.ndarray,
+        absorb: np.ndarray,
+        scatter: np.ndarray,
+        tx_scale: int,
+    ) -> None:
+        """Add elevated spherical refractive mitotic cell domes during M-phase."""
+        if not getattr(self, "_fucci_enabled", False):
+            return
+        phases = getattr(self, "_fucci_phase", None)
+        if phases is None or not np.any((phases[:self.n_cells] == 3) & self.alive[:self.n_cells]):
+            return
+
+        s = float(tx_scale)
+        h, w = opd.shape
+        m_dur = max(1e-3, float(self._fucci_durations.get(3, 8)))
+        arrest_phase = getattr(self, "_fucci_arrest_phase", None)
+
+        for idx in range(self.n_cells):
+            if not self.alive[idx] or int(phases[idx]) != 3:
+                continue
+            timer = float(self._fucci_timer[idx])
+            u = min(1.0, max(0.0, timer / m_dur))
+            if arrest_phase == 3 and timer >= m_dur:
+                u = 0.44
+            if u < 0.20:
+                round_w = 0.0
+            elif u < 0.36:
+                round_w = _smoothstep((u - 0.20) / 0.16)
+            elif u < 0.80:
+                round_w = 1.0
+            else:
+                round_w = 1.0 - _smoothstep((u - 0.80) / 0.20)
+            if round_w <= 0.02:
+                continue
+
+            _theta, origin, _cm, _cp, _rm, _rp, _, _ = (
+                self._compute_cell_mitosis_geometry(idx)
+            )
+            r_nuc = float(self.nucleus_radii[idx]) if idx < len(self.nucleus_radii) else 9.0
+            r_mit = max(10.0, r_nuc * 1.50) * s
+            cx = float(origin[0]) * s
+            cy = float(origin[1]) * s
+
+            pad = int(np.ceil(r_mit * 1.45)) + 3
+            x0 = max(0, int(cx) - pad)
+            y0 = max(0, int(cy) - pad)
+            x1 = min(w, int(cx) + pad + 1)
+            y1 = min(h, int(cy) + pad + 1)
+            if x1 <= x0 or y1 <= y0:
+                continue
+
+            yy, xx = np.ogrid[y0:y1, x0:x1]
+            dx = (xx - cx).astype(np.float32)
+            dy = (yy - cy).astype(np.float32)
+            rr = np.hypot(dx, dy)
+            rn = rr / max(float(r_mit), 1.0)
+            inside_m = rn < 1.0
+            sphere = np.zeros_like(rr, dtype=np.float32)
+            sphere[inside_m] = np.sqrt(np.clip(1.0 - rn[inside_m] ** 2, 0.0, 1.0))
+            cortex_ring = np.exp(-((rn - 0.96) / 0.11) ** 2).astype(np.float32)
+            body_blend = np.clip((1.05 - rn) / 0.25, 0.0, 1.0)
+            body_blend = body_blend * body_blend * (3.0 - 2.0 * body_blend)
+
+            # Smooth spherical mitotic dome replaces flattened interphase nucleus
+            roi_opd = opd[y0:y1, x0:x1]
+            target_opd = np.float32(0.42) + np.float32(0.72) * sphere + np.float32(0.14) * cortex_ring
+            opd[y0:y1, x0:x1] = (
+                roi_opd * (np.float32(1.0) - np.float32(0.72 * round_w) * body_blend)
+                + target_opd * np.float32(0.72 * round_w) * body_blend
+            )
+            scatter[y0:y1, x0:x1] += np.float32(0.55 * round_w) * cortex_ring
+            absorb[y0:y1, x0:x1] += np.float32(0.08 * round_w) * sphere
 
     def _render_bf_full(self) -> np.ndarray:
         """Render phase-contrast monolayer with realistic mitotic rounding halos."""

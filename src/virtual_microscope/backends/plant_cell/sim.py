@@ -32,6 +32,8 @@ import numpy as np
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 # Subpixel shift for crisp antialiased OpenCV vector rasterization (16x)
 _SHIFT = 4
@@ -147,6 +149,7 @@ class PlantCellSim(SimBase):
     """Onion epidermis simulation — realistic elongated plant cells with refractive walls."""
 
     continuous = True
+    instrument_class: str = "compound_microscope"
 
     _TILE_SIZE = 256
     _TILE_WORLD = 256.0
@@ -187,6 +190,15 @@ class PlantCellSim(SimBase):
         # Preserve 3-channel BGR output so iodine amber / toluidine violet
         # tints survive the SimBase camera pipeline intact.
         self.rgb_mode = True
+
+        # Modular rig optics declarations (Iodine/Toluidine BF RGB + unstained Phase/DIC/DF + DAPI/Calcofluor)
+        self._default_transmitted_modality = "brightfield"
+        self._transmitted_bg_level = 182.0
+        self._sample_fluorophores = [
+            SampleFluorophore("dapi", 1, "DAPI", relative_brightness=2.2),
+            SampleFluorophore("calcofluor", 2, "Calcofluor-White", relative_brightness=6.5),
+        ]
+        self._tx_fields_cache: tuple | None = None
 
         # Cell parameters
         self.cell_length_range = cell_length_range
@@ -1214,6 +1226,191 @@ class PlantCellSim(SimBase):
         return gray
 
     # ──────────────────────────────────────────────────────────────────
+    # Modular Rig Optics Hooks (Transmitted Condenser & FPbase Spectral)
+    # ──────────────────────────────────────────────────────────────────
+
+    def _spectral_state_key(self) -> tuple:
+        """Include plasmolysis state in spectral channel cache key."""
+        return super()._spectral_state_key() + (round(self._plasmolysis_level, 4),)
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field for DAPI (1) or Calcofluor-White (2)."""
+        img = self._render_for_mode(mode_id)
+        if img.ndim == 3:
+            return img[:, :, 0].astype(np.float32, copy=False)
+        return img.astype(np.float32, copy=False)
+
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Return viewport-space OpticalPathField with Beer-Lambert iodine/toluidine RGB
+        absorption (for Brightfield) and physical unstained OPD & scatter of cellulose
+        brick walls, shrinking plasmolyzed protoplasts, nuclei, and starch granules."""
+        x0_w, y0_w, fov_w, scale = self._current_fov_window()
+        h, w = self.viewport_height, self.viewport_width
+        plasm = self._plasmolysis_level
+        key = (
+            round(x0_w, 3),
+            round(y0_w, 3),
+            round(fov_w, 3),
+            w,
+            h,
+            round(plasm, 4),
+            self.staining,
+        )
+        cached = self._tx_fields_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
+        # Colorimetric RGB optical absorption from Beer-Lambert stained viewport (BGR -> RGB).
+        # Remove the legacy pre-baked vignette so TransmittedOpticsEngine applies Köhler
+        # vignetting exactly once without dark corners.
+        bgr = self._render_for_mode(0)
+        if self.staining != "unstained":
+            vig_legacy = self._vignette_map((h, w), strength=0.19, center=(-0.07, -0.05))
+            rgb = bgr[..., ::-1].astype(np.float32) / np.maximum(vig_legacy[:, :, None], np.float32(0.45))
+            bg_ref = 254.0 if self.staining == "iodine" else 244.0
+            rgb_absorb = (-np.log(np.clip(rgb / bg_ref, 0.03, 1.0)) / 0.85).astype(np.float32)
+        else:
+            rgb_absorb = None
+
+        s_eff = float(scale ** 0.55)
+        vis_cells = self._visible_cells(x0_w, y0_w, fov_w)
+        vis_edges = self._visible_edges(self._shared_edges, x0_w, y0_w, fov_w)
+
+        # 1. Thick cellulose brick walls + middle lamella
+        interior_u8 = np.zeros((h, w), dtype=np.uint8)
+        if vis_cells:
+            inner_polys = [self._to_subpx(c["inner_poly"], x0_w, y0_w, scale) for c in vis_cells]
+            cv2.fillPoly(interior_u8, inner_polys, 255, cv2.LINE_AA, shift=_SHIFT)
+        interior_f = interior_u8.astype(np.float32) * np.float32(1.0 / 255.0)
+        wall_band = np.float32(1.0) - interior_f
+
+        center_u8 = np.zeros((h, w), dtype=np.uint8)
+        if vis_edges:
+            edge_polys = [self._to_subpx(e, x0_w, y0_w, scale) for e in vis_edges]
+            c_thick = max(1, int(round(0.16 * self.wall_thickness * scale)))
+            cv2.polylines(center_u8, edge_polys, False, 255, c_thick, cv2.LINE_AA, shift=_SHIFT)
+        center_f = _fast_blur(center_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.50 * s_eff)
+        wall_smooth = _fast_blur(wall_band, 0.48 * s_eff)
+
+        tex_fine = self._sample_tile(self._tile_fine, x0_w, y0_w, scale, h, w, period_w=120.0)
+        tex_med = self._sample_tile(self._tile_med, x0_w, y0_w, scale, h, w, period_w=200.0)
+
+        opd = (
+            np.float32(1.08) * wall_smooth * (np.float32(1.0) + np.float32(0.12) * tex_med)
+            + np.float32(0.32) * center_f
+        )
+        absorb = np.float32(0.16) * wall_smooth
+        scatter = np.float32(0.55) * wall_smooth + np.float32(0.35) * center_f
+
+        # 2. Shrinking plasmolyzed protoplasts & Hechtian strands (or turgid cytoplasmic strands)
+        if plasm > 0.01 and vis_cells:
+            shrink = 1.0 - 0.42 * plasm
+            proto_u8 = np.zeros((h, w), dtype=np.uint8)
+            proto_rim_u8 = np.zeros((h, w), dtype=np.uint8)
+            hech_u8 = np.zeros((h, w), dtype=np.uint8)
+            rim_thick = max(1, int(round(1.1 * s_eff)))
+            for c in vis_cells:
+                cent = np.array([c["cx"], c["cy"]], dtype=np.float32)
+                p_shrunk = cent + shrink * (c["inner_poly"] - cent)
+                p_smooth = _chaikin_closed(p_shrunk, iterations=2, ratio=0.25)
+                p_sp = self._to_subpx(p_smooth, x0_w, y0_w, scale)
+                cv2.fillPoly(proto_u8, [p_sp], 255, cv2.LINE_AA, shift=_SHIFT)
+                cv2.polylines(proto_rim_u8, [p_sp], True, 255, rim_thick, cv2.LINE_AA, shift=_SHIFT)
+                n_h = max(3, int(round(plasm * len(c["hechtian_targets"]))))
+                for target_w, frac in c["hechtian_targets"][:n_h]:
+                    p0_w = cent + shrink * (target_w - cent)
+                    p1_w = p0_w + frac * (target_w - p0_w)
+                    q0 = (int(round((p0_w[0] - x0_w) * scale * _SHIFT_MULT)),
+                          int(round((p0_w[1] - y0_w) * scale * _SHIFT_MULT)))
+                    q1 = (int(round((p1_w[0] - x0_w) * scale * _SHIFT_MULT)),
+                          int(round((p1_w[1] - y0_w) * scale * _SHIFT_MULT)))
+                    cv2.line(hech_u8, q0, q1, 255, 1, cv2.LINE_AA, shift=_SHIFT)
+            proto_f = _fast_blur(proto_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.65 * s_eff) * interior_f
+            rim_f = _fast_blur(proto_rim_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.60 * s_eff) * interior_f
+            hech_f = (hech_u8.astype(np.float32) * np.float32(1.0 / 255.0)) * np.clip(interior_f - proto_f, 0.0, 1.0)
+            opd += np.float32(0.38) * proto_f + np.float32(0.32) * rim_f + np.float32(0.22) * hech_f
+            absorb += np.float32(0.08) * proto_f
+            scatter += np.float32(0.60) * rim_f + np.float32(0.45) * hech_f
+        elif vis_cells:
+            strand_u8 = np.zeros((h, w), dtype=np.uint8)
+            for c in vis_cells:
+                for curve in c["strands"]:
+                    sp = self._to_subpx(curve, x0_w, y0_w, scale)
+                    cv2.polylines(strand_u8, [sp], False, 255, 1, cv2.LINE_AA, shift=_SHIFT)
+            strand_f = _fast_blur(strand_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.45 * s_eff) * interior_f
+            opd += np.float32(0.18) * strand_f
+            scatter += np.float32(0.28) * strand_f
+
+        # 3. Peripheral starch granules / leucoplasts (high-RI beads)
+        if plasm < 0.5 and vis_cells:
+            gran_u8 = np.zeros((h, w), dtype=np.uint8)
+            for c in vis_cells:
+                for gx_w, gy_w, gr in c["granules"]:
+                    if x0_w - 8 <= gx_w <= x0_w + fov_w + 8 and y0_w - 8 <= gy_w <= y0_w + fov_w + 8:
+                        px = int(round((gx_w - x0_w) * scale * _SHIFT_MULT))
+                        py = int(round((gy_w - y0_w) * scale * _SHIFT_MULT))
+                        r_out = max(1, int(round(gr * scale * _SHIFT_MULT)))
+                        cv2.circle(gran_u8, (px, py), r_out, 255, -1, cv2.LINE_AA, shift=_SHIFT)
+            if np.any(gran_u8):
+                gran_f = _fast_blur(gran_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.36 * s_eff) * interior_f
+                opd += np.float32(0.62) * gran_f
+                absorb += np.float32(0.14) * gran_f
+                scatter += np.float32(0.95) * gran_f
+
+        # 4. Oval peripheral nuclei + dense nucleoli
+        nuc_body_u8 = np.zeros((h, w), dtype=np.uint8)
+        nuc_rim_u8 = np.zeros((h, w), dtype=np.uint8)
+        nucleolus_u8 = np.zeros((h, w), dtype=np.uint8)
+        rim_w = max(1, int(round(0.75 * s_eff)))
+        for c in vis_cells:
+            nx, ny = c["nuc_x"], c["nuc_y"]
+            if plasm > 0.01:
+                nuc_shrink = 1.0 - 0.50 * plasm
+                nx = c["cx"] + (nx - c["cx"]) * nuc_shrink
+                ny = c["cy"] + (ny - c["cy"]) * nuc_shrink
+            px = int(round((nx - x0_w) * scale * _SHIFT_MULT))
+            py = int(round((ny - y0_w) * scale * _SHIFT_MULT))
+            ax1 = max(2, int(round(c["nuc_r"] * scale * _SHIFT_MULT)))
+            ax2 = max(2, int(round(c["nuc_r2"] * scale * _SHIFT_MULT)))
+            ang = c["nuc_angle"]
+            cv2.ellipse(nuc_body_u8, (px, py), (ax1, ax2), ang, 0, 360, 195, -1, cv2.LINE_AA, shift=_SHIFT)
+            cv2.ellipse(nuc_body_u8, (px, py), (int(ax1 * 0.72), int(ax2 * 0.72)), ang, 0, 360, 255, -1, cv2.LINE_AA, shift=_SHIFT)
+            cv2.ellipse(nuc_rim_u8, (px, py), (ax1, ax2), ang, 0, 360, 255, rim_w, cv2.LINE_AA, shift=_SHIFT)
+            rad_a = np.radians(ang)
+            ca, sa = float(np.cos(rad_a)), float(np.sin(rad_a))
+            for n_ang, n_dist, n_rad in c["nucleoli"]:
+                dx_loc = np.cos(n_ang) * n_dist * c["nuc_r"]
+                dy_loc = np.sin(n_ang) * n_dist * c["nuc_r2"]
+                lx = nx + dx_loc * ca - dy_loc * sa
+                ly = ny + dx_loc * sa + dy_loc * ca
+                lpx = int(round((lx - x0_w) * scale * _SHIFT_MULT))
+                lpy = int(round((ly - y0_w) * scale * _SHIFT_MULT))
+                lr = max(1, int(round(n_rad * c["nuc_r2"] * scale * _SHIFT_MULT)))
+                cv2.circle(nucleolus_u8, (lpx, lpy), lr, 255, -1, cv2.LINE_AA, shift=_SHIFT)
+
+        nuc_dome = _fast_blur(nuc_body_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.75 * s_eff) * interior_f
+        nuc_rim = _fast_blur(nuc_rim_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.50 * s_eff) * interior_f
+        nucleolus_f = _fast_blur(nucleolus_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.45 * s_eff) * interior_f
+
+        opd += (
+            np.float32(0.52) * nuc_dome * (np.float32(1.0) + np.float32(0.12) * tex_fine)
+            + np.float32(0.24) * nuc_rim
+            + np.float32(0.42) * nucleolus_f
+        )
+        absorb += np.float32(0.12) * nuc_dome + np.float32(0.18) * nucleolus_f
+        scatter += np.float32(0.22) * nuc_rim + np.float32(0.40) * nucleolus_f
+
+        field = OpticalPathField(
+            opd=np.clip(opd, 0.0, 1.75).astype(np.float32),
+            absorb=np.clip(absorb, 0.0, 0.48).astype(np.float32),
+            scatter=np.clip(scatter, 0.0, 1.5).astype(np.float32),
+            rgb_absorb=rgb_absorb,
+            scale=float(scale),
+        )
+        self._tx_fields_cache = (key, field)
+        return field
+
+    # ──────────────────────────────────────────────────────────────────
     # SimBase Template Overrides
     # ──────────────────────────────────────────────────────────────────
 
@@ -1308,6 +1505,7 @@ class PlantCellSim(SimBase):
                     self._plasmolysis_level - self._plasmolysis_rate * 0.7 * dt,
                 )
             self._viewport_cache.clear()
+            self._tx_fields_cache = None
 
     def update(self, dt: float = 0.016):
         pass

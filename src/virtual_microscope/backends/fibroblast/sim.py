@@ -32,6 +32,8 @@ import numpy as np
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
+from virtual_microscope.pipeline.spectral import SampleFluorophore
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 
 # ---------------------------------------------------------------------------
@@ -362,7 +364,16 @@ class FibroblastSim(SimBase):
 
         # Viewport render cache (key -> uint8 2D array)
         self._vp_cache: dict[tuple, np.ndarray] = {}
+        self._tx_field_cache: dict[tuple, OpticalPathField] = {}
         self._last_was_direct_vp = False
+
+        # Modular rig optics declarations (TransmittedOpticsEngine + FPbase spectral mixing)
+        self._default_transmitted_modality = "phase"
+        self._transmitted_bg_level = 148.0
+        self._sample_fluorophores = [
+            SampleFluorophore("dapi", 1, "DAPI"),
+            SampleFluorophore("actin", 2, "TagGFP2"),
+        ]
 
         # Warm up shared periodic noise tiles once
         _get_base_tiles()
@@ -2696,6 +2707,227 @@ class FibroblastSim(SimBase):
                           lineType=cv2.LINE_AA, shift=2)
 
     # ------------------------------------------------------------------
+    # Modular rig optics hooks
+    # ------------------------------------------------------------------
+
+    def _sync_dirty_caches(self) -> None:
+        """Invalidate viewport & physical optical-path caches after remodeling/stretch/drug."""
+        if self._bf_dirty or self._actin_dirty:
+            self._state_version += 1
+            self._vp_cache.clear()
+            self._tx_field_cache.clear()
+            self._bf_dirty = False
+            self._actin_dirty = False
+
+    def _render_tx_fields_vp(
+        self,
+        cells: list[dict],
+        geoms: list[dict],
+        x0: float,
+        y0: float,
+        scale: float,
+        shape: tuple[int, int],
+        length_mult: float,
+        width_mult: float,
+        round_frac: float,
+        lam_lost: bool,
+    ) -> OpticalPathField:
+        """Build viewport-space physical OpticalPathField(opd, absorb, scatter) for fibroblasts."""
+        h, w = shape
+        opd = np.zeros((h, w), dtype=np.float32)
+        absorb = np.zeros((h, w), dtype=np.float32)
+        scatter = np.zeros((h, w), dtype=np.float32)
+
+        # Fine coverslip optical micro-grain
+        bg_tile = _get_tile("med", scale)
+        bg_fine = _get_tile("fine", scale)
+        bn = bg_tile.shape[0]
+        bix = (np.arange(w) + int(round(x0 * scale))) % bn
+        biy = (np.arange(h) + int(round(y0 * scale))) % bn
+        fn = bg_fine.shape[0]
+        fix = (np.arange(w) + int(round(x0 * scale))) % fn
+        fiy = (np.arange(h) + int(round(y0 * scale))) % fn
+        opd += np.float32(0.010) * bg_tile[biy[:, None], bix[None, :]]
+        opd += np.float32(0.008) * bg_fine[fiy[:, None], fix[None, :]]
+
+        # Static coverslip debris specks
+        dbr_u8 = np.zeros((h, w), dtype=np.uint8)
+        has_dbr = False
+        for d in self._debris:
+            px = (d["x"] - x0) * scale
+            py = (d["y"] - y0) * scale
+            rp = d["r"] * scale
+            if -rp < px < w + rp and -rp < py < h + rp and rp >= 0.45:
+                val = int(np.clip(d["dark"] * 6.5, 45, 255))
+                cv2.circle(
+                    dbr_u8,
+                    (int(round(px * 4.0)), int(round(py * 4.0))),
+                    max(1, int(round(rp * 4.0))),
+                    val, -1, lineType=cv2.LINE_AA, shift=2,
+                )
+                has_dbr = True
+        if has_dbr:
+            d_f = _blur(dbr_u8.astype(np.float32) / 255.0, 0.35 * scale)
+            opd += np.float32(0.32) * d_f
+            absorb += np.float32(0.18) * d_f
+            scatter += np.float32(0.45) * d_f
+
+        if cells:
+            T, mask_f, lam_f = self._build_thickness_and_masks(shape, geoms, scale)
+            mask_soft = _blur(mask_f, 0.45 * scale)
+            nm, nucl = self._build_nuclei_fields(shape, cells, geoms, scale)
+            nm = np.minimum(nm, 1.0)
+
+            if scale >= 0.5:
+                fine_tex = self._paste_texture(shape, cells, geoms, "fine", scale)
+                med_tex = self._paste_texture(shape, cells, geoms, "med", scale)
+                perinuc_env = np.clip(
+                    (T ** 1.15) * (1.0 - 0.96 * nm) * (1.0 - 0.85 * lam_f), 0.0, 1.0
+                )
+                dark_gran = np.clip(fine_tex - 0.62, 0.0, 2.7) * perinuc_env
+                bright_ves = np.clip(-fine_tex - 1.38, 0.0, 2.1) * perinuc_env
+                cyto_mottle = med_tex * T * (1.0 - 0.85 * nm)
+            else:
+                dark_gran = 0.0
+                bright_ves = 0.0
+                cyto_mottle = 0.0
+
+            # Stress-fiber refractive ridges (along live remodeled/stretched fiber axes)
+            # + taut concave cortical arcs + lamellipodial rims/filopodia
+            fiber_bf = np.zeros((h, w), dtype=np.uint8)
+            cortex_extra = np.zeros((h, w), dtype=np.uint8)
+            for c, g in zip(cells, geoms):
+                for f in c["fibers"]:
+                    mat = float(f.get("maturity", 1.0))
+                    if mat < 0.04 or f["type"] not in ("ventral", "perinuclear_cap") or f["brightness"] < 110:
+                        continue
+                    hyp = float(f.get("hypertrophy", 1.0))
+                    pts = self._fiber_points_px(c, g, f, length_mult, width_mult, round_frac)
+                    pts_s = np.rint(pts * 4.0).astype(np.int32)
+                    lw = max(1, int(round(f["width"] * 0.58 * (0.5 + 0.5 * hyp) * scale)))
+                    cov = min(1.0, (f["width"] * 0.58 * (0.5 + 0.5 * hyp) * scale) / lw)
+                    val = int(round(min(255.0, 150.0 * cov * mat * hyp)))
+                    if val >= 4:
+                        cv2.polylines(
+                            fiber_bf, [pts_s], False, val, lw,
+                            lineType=cv2.LINE_AA, shift=2,
+                        )
+                for arc_px, _am, arc_alpha in g["concave_arcs_px"]:
+                    pts_s = np.rint(arc_px * 4.0).astype(np.int32)
+                    lw = max(1, int(round(1.5 * scale)))
+                    val_c = int(round(225.0 * arc_alpha))
+                    if val_c >= 8:
+                        cv2.polylines(
+                            cortex_extra, [pts_s], False, val_c, lw,
+                            lineType=cv2.LINE_AA, shift=2,
+                        )
+                for rim_px in g["lam_rims_px"]:
+                    pts_s = np.rint(rim_px * 4.0).astype(np.int32)
+                    cv2.polylines(
+                        fiber_bf, [pts_s], False, 85,
+                        max(1, int(round(0.6 * scale))),
+                        lineType=cv2.LINE_AA, shift=2,
+                    )
+                if c["has_lamellipodium"] and not lam_lost and c.get("filopodia"):
+                    self._draw_filopodia_canvas(fiber_bf, c, g, scale, val=95, width_um=0.35)
+
+            fiber_f = _blur(fiber_bf.astype(np.float32) / 255.0, 0.35 * scale) * mask_soft
+            cortex_f = _blur(cortex_extra.astype(np.float32) / 255.0, 0.65 * scale)
+            nuc_rim = np.clip(_blur(nm, 0.90 * scale) - nm, 0.0, None)
+
+            non_lam = 1.0 - 0.62 * lam_f
+            opd += (
+                np.float32(0.11) * mask_soft
+                + np.float32(0.58) * T * non_lam
+                + np.float32(0.18) * cortex_f
+                + np.float32(0.14) * fiber_f
+                + np.float32(0.18) * nm
+                + np.float32(0.16) * nuc_rim
+                + np.float32(0.36) * nucl
+                + np.float32(0.18) * dark_gran
+                - np.float32(0.12) * bright_ves
+                + np.float32(0.04) * cyto_mottle
+            )
+            absorb += (
+                np.float32(0.055) * T * non_lam
+                + np.float32(0.075) * cortex_f
+                + np.float32(0.055) * fiber_f
+                + np.float32(0.11) * nuc_rim
+                + np.float32(0.24) * nucl
+                + np.float32(0.15) * dark_gran
+            )
+            scatter += (
+                np.float32(0.14) * cortex_f
+                + np.float32(0.15) * fiber_f
+                + np.float32(0.20) * nuc_rim
+                + np.float32(0.40) * nucl
+                + np.float32(0.36) * dark_gran
+                + np.float32(0.48) * bright_ves
+            )
+
+        # Sparse refractile rounded dead cells / debris spheres
+        for dc in self._dead_cells:
+            dcx = (dc["cx"] - x0) * scale
+            dcy = (dc["cy"] - y0) * scale
+            dcr = max(1.0, dc["radius"] * scale)
+            rad = int(math.ceil(dcr * 1.4)) + 2
+            bx0 = max(0, int(dcx) - rad)
+            by0 = max(0, int(dcy) - rad)
+            bx1 = min(w, int(dcx) + rad + 1)
+            by1 = min(h, int(dcy) + rad + 1)
+            if bx1 <= bx0 or by1 <= by0:
+                continue
+            yy, xx = np.mgrid[by0:by1, bx0:bx1].astype(np.float32)
+            rr2 = ((xx - dcx) ** 2 + (yy - dcy) ** 2) / (dcr * dcr)
+            dome = np.sqrt(np.clip(1.0 - rr2, 0.0, 1.0))
+            opd[by0:by1, bx0:bx1] += np.float32(0.95) * dome
+            absorb[by0:by1, bx0:bx1] += np.float32(0.18) * dome
+            scatter[by0:by1, bx0:bx1] += np.float32(0.65) * dome
+
+        np.clip(opd, 0.0, None, out=opd)
+        np.clip(absorb, 0.0, None, out=absorb)
+        np.clip(scatter, 0.0, None, out=scatter)
+        return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=scale)
+
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Return cached viewport-space physical OpticalPathField for unified condenser optics."""
+        self._sync_dirty_caches()
+        x0, y0, scale, out_h, out_w = self._viewport_params()
+        key = (round(x0, 2), round(y0, 2), round(scale, 4), out_h, out_w, self._state_version)
+        cached = self._tx_field_cache.get(key)
+        if cached is not None:
+            return cached
+
+        fov_world = out_w / scale
+        vis_cells = self._visible_cells(x0, y0, fov_world)
+        length_mult, width_mult, round_frac, lam_lost = self._drug_morph_params()
+        geoms = [
+            self._eval_cell_geometry(
+                c, x0, y0, scale, length_mult, width_mult, round_frac, lam_lost
+            )
+            for c in vis_cells
+        ]
+        field = self._render_tx_fields_vp(
+            vis_cells, geoms, x0, y0, scale, (out_h, out_w),
+            length_mult, width_mult, round_frac, lam_lost,
+        )
+        if len(self._tx_field_cache) >= 8:
+            self._tx_field_cache.clear()
+        self._tx_field_cache[key] = field
+        return field
+
+    def _spectral_state_key(self) -> tuple:
+        self._sync_dirty_caches()
+        return super()._spectral_state_key() + (int(self._state_version),)
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field without baked dark pedestal or noise."""
+        if mode_id in (1, 2):
+            vp = self._render_for_mode(mode_id).astype(np.float32)
+            return np.maximum(vp - np.float32(4.0), np.float32(0.0))
+        return super()._render_raw_fluo_channel(mode_id)
+
+    # ------------------------------------------------------------------
     # Template-method hooks
     # ------------------------------------------------------------------
 
@@ -2705,11 +2937,7 @@ class FibroblastSim(SimBase):
             self._last_was_direct_vp = False
             return self._extra_channels[mode]["image"]
 
-        if self._bf_dirty or self._actin_dirty:
-            self._state_version += 1
-            self._vp_cache.clear()
-            self._bf_dirty = False
-            self._actin_dirty = False
+        self._sync_dirty_caches()
 
         x0, y0, scale, out_h, out_w = self._viewport_params()
         key = (mode, round(x0, 2), round(y0, 2), round(scale, 4),
@@ -3304,4 +3532,5 @@ class FibroblastSim(SimBase):
         if seed is not None:
             self._noise_rng = np.random.default_rng(seed + 5555)
         self._vp_cache.clear()
+        self._tx_field_cache.clear()
         self._state_version += 1

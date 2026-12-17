@@ -7,6 +7,7 @@ BACKEND_INFO = {
     "extra_devices": [],
     "specimen": "96-well microplate (absorbance / fluorescence)",
     "modality": "Plate reader heatmap",
+    "instrument_class": "plate_reader",
     "experiment_guide": (
         "Simulates a microplate reader producing well-based absorbance or "
         "fluorescence readings displayed as a heatmap. Choose from assay presets "

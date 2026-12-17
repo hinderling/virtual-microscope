@@ -148,6 +148,14 @@ class PlateReaderSim:
         Random seed.
     """
 
+    instrument_class: str = "plate_reader"
+    supports_transmitted: bool = False
+    sample_capabilities: dict = {
+        "instrument_class": "plate_reader",
+        "supports_transmitted": False,
+        "supports_epi": False,
+    }
+
     def __init__(
         self,
         assay_type: str = "viability",

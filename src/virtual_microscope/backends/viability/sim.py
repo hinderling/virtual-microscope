@@ -27,6 +27,7 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.sims.voronoi.tissue_dynamics import DynamicVoronoiSim
 from virtual_microscope.sims.voronoi.voronoi import (
     _fast_blur,
@@ -121,11 +122,15 @@ class ViabilitySim(DynamicVoronoiSim):
         """Recompute Voronoi geometry and mark viability renders dirty."""
         super()._recompute_tissue()
         self._invalidate_viability_cache()
+        self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+        self._tx_fields_cache = None
 
     def _invalidate_render_cache(self) -> None:
         """Invalidate all cached renders (e.g. on modality switch)."""
         super()._invalidate_render_cache()
         self._invalidate_viability_cache()
+        self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+        self._tx_fields_cache = None
 
     def _render_for_mode(self, mode):
         """True lazy per-channel rendering: only render the snapped channel.
@@ -367,6 +372,14 @@ class ViabilitySim(DynamicVoronoiSim):
         if self._viability_on_divide not in self._divide_hooks:
             self._divide_hooks.append(self._viability_on_divide)
 
+        # Declare FPbase fluorophores for modular MicroscopeRig spectral mixing
+        self._sample_fluorophores = [
+            SampleFluorophore("calcein", self._calcein_mode_id, "Calcein", relative_brightness=1.35),
+            SampleFluorophore("pi", self._pi_mode_id, "PI", relative_brightness=1.50),
+        ]
+        self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+        self._tx_fields_cache = None
+
         return {
             "calcein_mode_id": calcein_mode_id,
             "pi_mode_id": pi_mode_id,
@@ -375,6 +388,158 @@ class ViabilitySim(DynamicVoronoiSim):
             "n_alive": n_renderable - n_dead,
             "actual_live_fraction": (n_renderable - n_dead) / max(1, n_renderable),
         }
+
+    def on_mount(self, rig) -> None:
+        """Auto-enable Calcein-AM / PI viability staining when mounted on a MicroscopeRig."""
+        if getattr(self, "_calcein_mode_id", None) is None:
+            kw = getattr(self, "_viab_init_kwargs", None) or {}
+            self.enable_viability_staining(
+                core=None,
+                live_fraction=kw.get("live_fraction", 0.85),
+                calcein_intensity=130.0,
+                pi_intensity=160.0,
+                calcein_dead_fraction=0.05,
+                rng_seed=kw.get("rng_seed", int(self.seed) + 1000),
+            )
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean un-noised float32 viewport photon field for Calcein-AM / PI modes."""
+        cal_id = getattr(self, "_calcein_mode_id", None)
+        pi_id = getattr(self, "_pi_mode_id", None)
+        if mode_id is not None and mode_id in (cal_id, pi_id):
+            full = self._render_for_mode(mode_id)
+            saved_mode = self.mode
+            try:
+                self.mode = mode_id
+                vp = self._crop_fov(full)
+            finally:
+                self.mode = saved_mode
+            if vp.ndim == 3:
+                vp = vp[:, :, 0]
+            if mode_id == cal_id:
+                gain = float(getattr(self, "_calcein_intensity", 130.0)) / 130.0
+                floor = 2.5 * min(gain, 1.5)
+            else:
+                gain = float(getattr(self, "_pi_intensity", 160.0)) / 160.0
+                floor = 2.0 * min(gain, 1.5)
+            return np.maximum(vp.astype(np.float32) - np.float32(floor), np.float32(0.0))
+        return super()._render_raw_fluo_channel(mode_id)
+
+    def _augment_transmitted_fields_full(
+        self,
+        opd: np.ndarray,
+        absorb: np.ndarray,
+        scatter: np.ndarray,
+        tx_scale: int,
+    ) -> None:
+        """Physically differentiate dead/lysed cells from plump live cells in transmitted optics:
+        - Flattened lysed cytoplasm with lower OPD & coarse granular debris
+        - Condensed pyknotic / karyorrhectic dark high-absorb, high-scatter nuclei
+        """
+        if not hasattr(self, "_viab_death_progress"):
+            return
+        self._ensure_viability_arrays()
+        n = self.n_cells
+        progress = self._viab_death_progress[:n]
+        dead_mask = progress > 0.05
+        if not np.any(dead_mask):
+            return
+
+        h, w = opd.shape
+        s = float(tx_scale)
+        renderable = getattr(self, "_renderable", None)
+        polys = getattr(self, "render_polygons", None)
+        if polys is None or len(polys) < n:
+            polys = self.cell_polygons
+
+        # 1. Flattened lysed cytoplasm + granular lysis debris inside dead cells
+        dead_polys = []
+        dead_vals = []
+        for i in np.flatnonzero(dead_mask):
+            if renderable is not None and not renderable[i]:
+                continue
+            poly = polys[i]
+            if len(poly) < 3:
+                continue
+            dead_polys.append(np.rint(poly * s).astype(np.int32))
+            dead_vals.append(float(np.clip(progress[i], 0.0, 1.0)))
+
+        if dead_polys:
+            dc_u8 = np.zeros((h, w), dtype=np.uint8)
+            _paint_quantized(dc_u8, dead_polys, np.asarray(dead_vals, dtype=np.float32), bins=24)
+            dead_cyto = _fast_blur(dc_u8.astype(np.float32) * (1.0 / 255.0), 0.90 * s)
+
+            # Collapse plump 3D cytoplasmic OPD dome on lysed dead cells
+            opd *= (np.float32(1.0) - np.float32(0.56) * dead_cyto)
+
+            # Granular intracellular lysis debris (visible in Phase, DIC, and Darkfield)
+            tiles = _get_texture_tiles(tx_scale)
+            tile_n = tiles["n"]
+            cyto_fine = _tile_full(tiles["cyto_fine"], tile_n, h, w, ox=int(self.seed * 37), oy=int(self.seed * 19))
+            debris = np.clip(cyto_fine - np.float32(0.48), np.float32(0.0), np.float32(2.0)) * dead_cyto
+            opd += np.float32(0.12) * debris
+            absorb += np.float32(0.11) * debris
+            scatter += np.float32(0.52) * debris
+
+        # 2. Condensed pyknotic & karyorrhectic dark nuclei
+        nuc_idxs, nuc_centers_int, nuc_radii_int, nuc_polys_int = (
+            self._build_nucleus_geometry(renderable=renderable, positive_mask=dead_mask)
+        )
+        if len(nuc_idxs) == 0:
+            return
+
+        ratio = s / float(self.internal_scale)
+        nc_w = nuc_centers_int * ratio
+        nr_w = nuc_radii_int * ratio
+        np_w = nuc_polys_int * ratio
+
+        pyk_polys = []
+        pyk_vals = []
+        for j, idx in enumerate(nuc_idxs):
+            p = float(np.clip(progress[idx], 0.0, 1.0))
+            if p <= 0.05:
+                continue
+            c = nc_w[j]
+            r = float(nr_w[j])
+            poly_f = np_w[j]
+            shrink_target = float(self._viab_pyknosis_shrink[idx])
+            shrink = 1.0 - p * (1.0 - shrink_target)
+
+            is_frag = bool(self._viab_is_fragmented[idx]) and p >= 0.65
+            blebs = self._viab_blebs[idx]
+            if is_frag and blebs:
+                frag_blend = min(1.0, (p - 0.65) / 0.25)
+                asp = float(self._nuc_aspect[idx])
+                ori = float(self._nuc_orient[idx])
+                co, so = np.cos(ori), np.sin(ori)
+                for ang, dist_f, rad_f, _ in blebs:
+                    lx = dist_f * r * asp * np.cos(ang) * (0.4 + 0.6 * frag_blend)
+                    ly = dist_f * r * np.sin(ang) * (0.4 + 0.6 * frag_blend)
+                    bc = np.array([c[0] + lx * co - ly * so, c[1] + lx * so + ly * co], dtype=np.float32)
+                    b_poly = bc[None, :] + rad_f * (poly_f - c[None, :])
+                    pyk_polys.append(np.rint(b_poly).astype(np.int32))
+                    pyk_vals.append(p)
+            else:
+                shrunk = c[None, :] + shrink * (poly_f - c[None, :])
+                pyk_polys.append(np.rint(shrunk).astype(np.int32))
+                pyk_vals.append(p)
+
+        if pyk_polys:
+            pv = np.asarray(pyk_vals, dtype=np.float32)
+            pyk_u8 = np.zeros((h, w), dtype=np.uint8)
+            _paint_quantized(pyk_u8, pyk_polys, pv, bins=24)
+            pyk_f = _fast_blur(pyk_u8.astype(np.float32) * (1.0 / 255.0), 0.55 * s)
+
+            rim_u8 = np.zeros((h, w), dtype=np.uint8)
+            cv2.polylines(
+                rim_u8, pyk_polys, True, 255,
+                thickness=max(1, int(round(0.85 * s))), lineType=cv2.LINE_AA,
+            )
+            pyk_rim = _fast_blur(rim_u8.astype(np.float32) * (1.0 / 255.0), 0.50 * s)
+
+            opd += np.float32(0.54) * pyk_f
+            absorb += np.float32(0.38) * pyk_f
+            scatter += np.float32(0.68) * pyk_f + np.float32(0.52) * pyk_rim
 
     # ── Smooth cytotoxicity dynamics (Temperature >= 45 C, Perfusion) ─────
 
@@ -470,6 +635,8 @@ class ViabilitySim(DynamicVoronoiSim):
                 dead_mask &= np.asarray(renderable[:n], dtype=bool)
             self._viab_dead_set = set(int(i) for i in np.flatnonzero(dead_mask))
             self._invalidate_viability_cache()
+            self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+            self._tx_fields_cache = None
 
     def step(self, dt: float = 1.0):
         """Advance tissue dynamics and smooth dt-scaled viability transitions."""

@@ -7,6 +7,7 @@ BACKEND_INFO = {
     "extra_devices": ["SLM", "SLM-Mode"],
     "specimen": "Gray–Scott reaction–diffusion system",
     "modality": "Pseudo-fluorescence (activator / inhibitor concentration maps)",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Watch Turing patterns emerge from a Gray–Scott reaction–diffusion "
         "system. The activator (U) and inhibitor (V) form spots, stripes, or "
