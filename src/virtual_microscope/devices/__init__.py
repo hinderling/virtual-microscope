@@ -12,13 +12,18 @@ from virtual_microscope.devices.slm import SimSLMDevice
 from virtual_microscope.devices.state import (
     GenericStateDevice,
     LEDDevice,
+    EpiLEDDevice,
+    TransmittedLEDDevice,
+    CondenserDevice,
     FilterWheelDevice,
+    IlluminationModeDevice,
     ObjectiveDevice,
     TemperatureControllerDevice,
     PerfusionPumpDevice,
     StretchDevice,
     AnesthesiaDevice,
     ElectrodeDevice,
+    SLMModeDevice,
     ResetDevice,
     ModalityDevice,
     FluidicsDevice,
@@ -28,6 +33,7 @@ from virtual_microscope.devices.state import (
     SIMPatternDevice,
 )
 from virtual_microscope.devices.sim_server import SimServer
+from virtual_microscope.devices.new_experiment import NewExperimentDevice
 
 __all__ = [
     "SimCameraDevice",
@@ -37,13 +43,18 @@ __all__ = [
     "SimSLMDevice",
     "GenericStateDevice",
     "LEDDevice",
+    "EpiLEDDevice",
+    "TransmittedLEDDevice",
+    "CondenserDevice",
     "FilterWheelDevice",
+    "IlluminationModeDevice",
     "ObjectiveDevice",
     "TemperatureControllerDevice",
     "PerfusionPumpDevice",
     "StretchDevice",
     "AnesthesiaDevice",
     "ElectrodeDevice",
+    "SLMModeDevice",
     "ResetDevice",
     "ModalityDevice",
     "FluidicsDevice",
@@ -52,4 +63,5 @@ __all__ = [
     "RotationStageDevice",
     "SIMPatternDevice",
     "SimServer",
+    "NewExperimentDevice",
 ]

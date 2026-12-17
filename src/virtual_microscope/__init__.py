@@ -17,6 +17,7 @@ import importlib
 
 # ── Core infrastructure ──────────────────────────────────────────────────────
 from virtual_microscope.engine.simulation_bridge import SimulationBridge, GLOBAL_BRIDGE
+from virtual_microscope.engine.rig import MicroscopeRig, list_rig_presets
 from virtual_microscope.engine.realtime import RealtimeEngine
 from virtual_microscope.engine.wellplate import (
     PlateSpec,
@@ -24,16 +25,32 @@ from virtual_microscope.engine.wellplate import (
     load_wellplate,
     list_wellplate_backends,
 )
+from virtual_microscope.pipeline.transmitted_optics import (
+    OpticalPathField,
+    TransmittedOpticsEngine,
+)
+from virtual_microscope.pipeline.spectral import (
+    SampleFluorophore,
+    SpectralTransferEngine,
+    SpectralChannelMixer,
+)
 from virtual_microscope.backends import load_backend, list_backends, describe_backend, describe_backends
 
 _STATIC_NAMES = [
     "SimulationBridge",
     "GLOBAL_BRIDGE",
+    "MicroscopeRig",
+    "list_rig_presets",
     "RealtimeEngine",
     "PlateSpec",
     "WellPlateBridge",
     "load_wellplate",
     "list_wellplate_backends",
+    "OpticalPathField",
+    "TransmittedOpticsEngine",
+    "SampleFluorophore",
+    "SpectralTransferEngine",
+    "SpectralChannelMixer",
     "load_backend",
     "list_backends",
     "describe_backend",

@@ -1,4 +1,8 @@
-from pymmcore_plus.experimental.unicore import StateDevice
+from collections.abc import Sequence
+import re
+
+from pymmcore_plus import PropertyType
+from pymmcore_plus.experimental.unicore import StateDevice, pymm_property
 import virtual_microscope.engine.simulation_bridge as bridge_module
 
 
@@ -18,17 +22,26 @@ class GenericStateDevice(StateDevice):
         self._current_state = 0
         self._current_label = self._state_to_label.get(self._current_state)
         self._name = name
-        if bridge_module.GLOBAL_BRIDGE is not None:
+        self._bridge = bridge_module.get_loading_bridge()
+        if self._get_bridge() is not None:
             self.update_microscope_simulation()
+
+    def _get_bridge(self):
+        """Return rig-scoped bridge if bound at load time, else legacy GLOBAL_BRIDGE."""
+        if self._bridge is not None:
+            return self._bridge
+        return bridge_module.GLOBAL_BRIDGE
 
     def initialize(self) -> None:
         """Push current state to bridge after SimServer has set GLOBAL_BRIDGE.
 
-        initializeAllDevices() runs all devices in parallel threads, so we
-        wait for the bridge_ready event (set by SimServer.initialize()) before
-        pushing state. Timeout of 5s prevents hangs if SimServer fails.
+        initializeAllDevices() runs all devices in parallel threads, so in legacy
+        GLOBAL_BRIDGE mode we wait for the bridge_ready event (set by
+        SimServer.initialize()) before pushing state. When bound to a rig-scoped
+        bridge, the bridge is already ready and no global wait is needed.
         """
-        bridge_module.bridge_ready.wait(timeout=5.0)
+        if self._bridge is None:
+            bridge_module.bridge_ready.wait(timeout=5.0)
         self.update_microscope_simulation()
 
     def get_state(self) -> int:
@@ -42,7 +55,7 @@ class GenericStateDevice(StateDevice):
         self.update_microscope_simulation()
 
     def update_microscope_simulation(self) -> None:
-        bridge = bridge_module.GLOBAL_BRIDGE
+        bridge = self._get_bridge()
         if bridge is not None:
             bridge.update_state({
                 self._name: {
@@ -83,6 +96,218 @@ class LEDDevice(GenericStateDevice):
             6: "RED",
             7: "WHITE",
         })
+
+
+class EpiLEDDevice(GenericStateDevice):
+    """Bottom epi-fluorescence multi-line LED light source.
+
+    Standard Micro-Manager state device for reflected/epi-fluorescence
+    excitation on an inverted microscope. Exposes:
+      - ``State`` / ``Label``: Off + 7 FPbase-matched LED excitation bands
+      - ``Power``: Illumination intensity percentage (0.0–100.0%, default 100.0)
+      - ``Wavelength_nm`` (read-only): Peak excitation wavelength in nm (0 when Off)
+    """
+
+    MODES: dict[int, str] = {
+        0: "Off",
+        1: "UV",
+        2: "BLUE",
+        3: "CYAN",
+        4: "GREEN",
+        5: "YELLOW",
+        6: "ORANGE",
+        7: "RED",
+    }
+
+    WAVELENGTHS_NM: dict[str, int] = {
+        "Off": 0,
+        "UV": 385,
+        "BLUE": 470,
+        "CYAN": 505,
+        "GREEN": 555,
+        "YELLOW": 575,
+        "ORANGE": 590,
+        "RED": 635,
+    }
+
+    def __init__(self) -> None:
+        self._power: float = 100.0
+        super().__init__("EpiLED", self.MODES)
+
+    @pymm_property(
+        limits=(0.0, 100.0),
+        name="Power",
+        property_type=PropertyType.Float,
+    )
+    def power(self) -> float:
+        """Excitation LED power percentage (0.0–100.0)."""
+        return self._power
+
+    @power.setter
+    def power(self, value: float) -> None:
+        self._power = max(0.0, min(100.0, float(value)))
+        self.update_microscope_simulation()
+
+    @pymm_property(
+        name="Wavelength_nm",
+        property_type=PropertyType.Integer,
+        is_read_only=True,
+    )
+    def wavelength_nm(self) -> int:
+        """Peak excitation wavelength in nm for the active line (0 when Off)."""
+        return int(self.WAVELENGTHS_NM.get(self._current_label or "Off", 0))
+
+    def update_microscope_simulation(self) -> None:
+        bridge = self._get_bridge()
+        if bridge is not None:
+            bridge.update_state({
+                self._name: {
+                    "state": str(self._current_state),
+                    "label": self._current_label,
+                    "power": float(self._power),
+                    "wavelength_nm": self.wavelength_nm,
+                }
+            })
+
+
+class TransmittedLEDDevice(GenericStateDevice):
+    """Top-pillar white transmitted-light LED illuminator for inverted microscopes.
+
+    Standard Micro-Manager state device controlling the transmitted-light
+    column independently from the bottom epi-fluorescence illuminator. Exposes:
+      - ``State`` / ``Label``: ``{0: "Off", 1: "WHITE"}``
+      - ``Power``: Illumination intensity percentage (0.0–100.0%, default 100.0)
+    """
+
+    MODES: dict[int, str] = {
+        0: "Off",
+        1: "WHITE",
+    }
+
+    def __init__(self) -> None:
+        self._power: float = 100.0
+        super().__init__("TransmittedLED", self.MODES)
+
+    @pymm_property(
+        limits=(0.0, 100.0),
+        name="Power",
+        property_type=PropertyType.Float,
+    )
+    def power(self) -> float:
+        """Transmitted LED power percentage (0.0–100.0)."""
+        return self._power
+
+    @power.setter
+    def power(self, value: float) -> None:
+        self._power = max(0.0, min(100.0, float(value)))
+        self.update_microscope_simulation()
+
+    def update_microscope_simulation(self) -> None:
+        bridge = self._get_bridge()
+        if bridge is not None:
+            bridge.update_state({
+                self._name: {
+                    "state": str(self._current_state),
+                    "label": self._current_label,
+                    "power": float(self._power),
+                }
+            })
+
+
+class CondenserDevice(GenericStateDevice):
+    """Transmitted-light condenser contrast turret.
+
+    Selects the optical contrast annulus/prism in the condenser turret:
+    ``Brightfield``, ``Phase``, ``DIC``, ``Darkfield``.
+
+    The set of installed condenser positions is configurable via:
+      - ``available_modes`` constructor argument (str or sequence of mode names), or
+      - Pre-init property ``AvailableModes`` (accepts ``;``, ``|``, or ``,`` delimiters;
+        use ``;`` inside Micro-Manager ``.cfg`` files since ``,`` is the CFG field delimiter).
+
+    Also exposes ``DICAngle`` (float, 0–360°, default 45.0°) for DIC shear orientation.
+    """
+
+    ALL_MODES: dict[int, str] = {
+        0: "Brightfield",
+        1: "Phase",
+        2: "DIC",
+        3: "Darkfield",
+    }
+    VALID_MODE_NAMES: tuple[str, ...] = ("Brightfield", "Phase", "DIC", "Darkfield")
+
+    @classmethod
+    def _parse_modes(cls, modes: str | Sequence[str] | None) -> dict[int, str]:
+        if modes is None:
+            return dict(cls.ALL_MODES)
+        if isinstance(modes, str):
+            raw = [m.strip() for m in re.split(r"[;,|]", modes) if m.strip()]
+        else:
+            raw = [str(m).strip() for m in modes if str(m).strip()]
+        if not raw:
+            return dict(cls.ALL_MODES)
+        # Preserve canonical casing if matched case-insensitively
+        canonical = {m.lower(): m for m in cls.VALID_MODE_NAMES}
+        parsed: list[str] = []
+        for item in raw:
+            norm = canonical.get(item.lower(), item)
+            if norm not in parsed:
+                parsed.append(norm)
+        return {idx: label for idx, label in enumerate(parsed)}
+
+    def __init__(self, available_modes: str | Sequence[str] | None = None) -> None:
+        self._dic_angle: float = 45.0
+        labels = self._parse_modes(available_modes)
+        super().__init__("Condenser", labels)
+        self.register_property(
+            "AvailableModes",
+            default_value=",".join(labels.values()),
+            is_pre_init=True,
+        )
+
+    def _apply_available_modes(self, modes_str: str) -> None:
+        new_map = self._parse_modes(modes_str)
+        self._state_to_label = new_map
+        self._label_to_state = {lbl: idx for idx, lbl in new_map.items()}
+        self.get_property_info("State").allowed_values = list(new_map.keys())
+        self.get_property_info("Label").allowed_values = list(new_map.values())
+        if self._current_label in self._label_to_state:
+            self._current_state = self._label_to_state[self._current_label]
+        else:
+            self._current_state = 0
+            self._current_label = new_map[0]
+
+    def initialize(self) -> None:
+        modes_str = self.get_property_value("AvailableModes")
+        if modes_str:
+            self._apply_available_modes(str(modes_str))
+        super().initialize()
+
+    @pymm_property(
+        limits=(0.0, 360.0),
+        name="DICAngle",
+        property_type=PropertyType.Float,
+    )
+    def dic_angle(self) -> float:
+        """DIC Wollaston prism shear angle in degrees (default 45.0)."""
+        return self._dic_angle
+
+    @dic_angle.setter
+    def dic_angle(self, value: float) -> None:
+        self._dic_angle = max(0.0, min(360.0, float(value)))
+        self.update_microscope_simulation()
+
+    def update_microscope_simulation(self) -> None:
+        bridge = self._get_bridge()
+        if bridge is not None:
+            bridge.update_state({
+                self._name: {
+                    "state": str(self._current_state),
+                    "label": self._current_label,
+                    "dic_angle": float(self._dic_angle),
+                    "available_modes": list(self._state_to_label.values()),
+                }
+            })
 
 
 class IlluminationModeDevice(GenericStateDevice):
@@ -305,7 +530,7 @@ class ResetDevice(GenericStateDevice):
         self._current_label = self._state_to_label.get(position)
         # Fire only on a 0 → 1 rising edge so toggling is meaningful.
         if prev != 1 and position == 1:
-            bridge = bridge_module.GLOBAL_BRIDGE
+            bridge = self._get_bridge()
             sim = getattr(bridge, "_sim", None) if bridge is not None else None
             if sim is not None and hasattr(sim, "reset_sample"):
                 try:
@@ -526,7 +751,7 @@ class DeformableMirrorDevice(GenericStateDevice):
         return tuple(coeffs)  # type: ignore[return-value]
 
     def update_microscope_simulation(self) -> None:
-        bridge = bridge_module.GLOBAL_BRIDGE
+        bridge = self._get_bridge()
         if bridge is not None:
             bridge.update_state({
                 self._name: {
@@ -594,7 +819,7 @@ class OffAxisLEDDevice(GenericStateDevice):
         return cls.DIRECTIONS.get(label, (0.0, 0.0))
 
     def update_microscope_simulation(self) -> None:
-        bridge = bridge_module.GLOBAL_BRIDGE
+        bridge = self._get_bridge()
         if bridge is not None:
             bridge.update_state({
                 self._name: {
@@ -664,7 +889,7 @@ class RotationStageDevice(GenericStateDevice):
             return 0.0
 
     def update_microscope_simulation(self) -> None:
-        bridge = bridge_module.GLOBAL_BRIDGE
+        bridge = self._get_bridge()
         if bridge is not None:
             bridge.update_state({
                 self._name: {
@@ -737,7 +962,7 @@ class SIMPatternDevice(GenericStateDevice):
             return (0.0, 0.0, 0.0)
 
     def update_microscope_simulation(self) -> None:
-        bridge = bridge_module.GLOBAL_BRIDGE
+        bridge = self._get_bridge()
         if bridge is not None:
             orient, phase, k = self.parse_label(self._current_label)
             bridge.update_state({
@@ -815,7 +1040,7 @@ class STEDDepletionDevice(GenericStateDevice):
         return cls.LABEL_TO_SATURATION.get(label, 0.0)
 
     def update_microscope_simulation(self) -> None:
-        bridge = bridge_module.GLOBAL_BRIDGE
+        bridge = self._get_bridge()
         if bridge is not None:
             bridge.update_state({
                 self._name: {
@@ -883,7 +1108,7 @@ class _LightSheetAxisDevice(GenericStateDevice):
         return cls.LABEL_TO_OFFSET.get(label, 0.0)
 
     def update_microscope_simulation(self) -> None:
-        bridge = bridge_module.GLOBAL_BRIDGE
+        bridge = self._get_bridge()
         if bridge is not None:
             bridge.update_state({
                 self._name: {

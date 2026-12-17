@@ -29,13 +29,14 @@ class SimSLMDevice(SLMDevice):
         self._current_image: np.ndarray | None = None
         self._image_displayed = False
         self._core = core
-        # Cache bridge reference at construction time (same pattern as camera)
-        # so that later GLOBAL_BRIDGE overwrites (e.g. shadow sims) don't
-        # redirect SLM masks to the wrong bridge.
-        self._bridge = bridge_module.GLOBAL_BRIDGE
+        # Bind to rig-scoped bridge if loading inside MicroscopeRig, else None
+        # (falls back to GLOBAL_BRIDGE for 100% legacy compatibility).
+        self._bridge = bridge_module.get_loading_bridge()
 
     def _get_bridge(self):
-        """Always use the current global bridge (may be swapped at runtime)."""
+        """Return rig-scoped bridge if bound at load time, else current GLOBAL_BRIDGE."""
+        if self._bridge is not None:
+            return self._bridge
         return bridge_module.GLOBAL_BRIDGE
 
     def get_name(self) -> str:

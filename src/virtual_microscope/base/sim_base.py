@@ -98,6 +98,17 @@ class SimBase(ABC):
         # ── Optical pipelines (subclasses populate) ──
         self._pipeline: dict = {}
 
+        # ── Modular rig optics (opt-in transmitted condenser & FPbase spectral mixing) ──
+        self._default_transmitted_modality: str = "phase"
+        self._transmitted_bg_level: float = 148.0
+        self._transmitted_engine = None
+        self._use_unified_transmitted: bool = False
+        self._spectral_mixer = None
+        self._use_spectral_mixing: bool = False
+        self._spectral_bleedthrough: bool = True
+        self._sample_fluorophores: list = []
+        self._spectral_rng = np.random.default_rng(seed + 41009)
+
         # ── RNG ──
         self.rng = np.random.default_rng(seed)
 
@@ -927,6 +938,231 @@ class SimBase(ABC):
         self.tissue_z = 0.0
 
     # ──────────────────────────────────────────────────────────
+    # Modular rig optics hooks (Transmitted Condenser & FPbase Spectral Mixing)
+    # ──────────────────────────────────────────────────────────
+
+    def _render_transmitted_fields(self):
+        """Return viewport-space ``OpticalPathField`` for unified condenser optics,
+        or ``None`` to fall back seamlessly to the legacy mode-0 renderer."""
+        return None
+
+    def get_sample_fluorophores(self) -> list:
+        """Return the sample's ``SampleFluorophore`` declarations (empty if unmigrated)."""
+        return list(getattr(self, "_sample_fluorophores", []))
+
+    def _get_transmitted_engine(self):
+        """Lazily create and return this sample's ``TransmittedOpticsEngine``."""
+        if self._transmitted_engine is None:
+            from virtual_microscope.pipeline.transmitted_optics import TransmittedOpticsEngine
+            seed_val = int(getattr(self, "_seed", getattr(self, "seed", 0)))
+            self._transmitted_engine = TransmittedOpticsEngine(seed=seed_val + 7001)
+        return self._transmitted_engine
+
+    def _get_spectral_mixer(self):
+        """Lazily create and return this sample's ``SpectralChannelMixer``."""
+        if self._spectral_mixer is None:
+            from virtual_microscope.pipeline.spectral import SpectralChannelMixer
+            seed_val = int(getattr(self, "_seed", getattr(self, "seed", 0)))
+            self._spectral_mixer = SpectralChannelMixer(seed=seed_val + 8001)
+        return self._spectral_mixer
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 viewport photon field ``(H, W)`` for fluorophore ``mode_id``
+        without double-adding sCMOS read noise (applied once after spectral mixing)."""
+        saved_mode = self.mode
+        try:
+            self.mode = mode_id
+            full = self._render_for_mode(mode_id)
+            vp = self._crop_fov(full)
+        finally:
+            self.mode = saved_mode
+        if vp.ndim == 3:
+            vp = cv2.cvtColor(vp, cv2.COLOR_BGR2GRAY)
+        return vp.astype(np.float32, copy=False)
+
+    def _spectral_state_key(self) -> tuple:
+        """Same-timestamp/stage cache key for raw per-fluorophore fields."""
+        return (
+            round(float(getattr(self, "_time", 0.0)), 6),
+            int(getattr(self, "_step_count", 0)),
+            round(float(self.focal_plane), 4),
+            tuple(np.round(self.camera_offset, 3)),
+            int(self.current_objectiv),
+        )
+
+    def _apply_spectral_optics(
+        self,
+        raw_mixed: np.ndarray,
+        exposure: float,
+        intensity: float,
+        *,
+        is_dark: bool = False,
+    ) -> np.ndarray:
+        """Apply defocus, spatial hooks, linear exposure, vignette, and live sCMOS noise
+        once to a spectrally mixed float32 photon field."""
+        if is_dark:
+            return np.clip(raw_mixed, 0.0, 255.0).astype(np.uint8)
+
+        scale = max(0.0, (float(exposure) / 50.0) * float(intensity))
+        if scale <= 0.0:
+            mixer = self._get_spectral_mixer()
+            return np.clip(
+                mixer.render_dark_frame((self.viewport_height, self.viewport_width)),
+                0.0,
+                255.0,
+            ).astype(np.uint8)
+
+        saved_mode = self.mode
+        if self.mode == 0:
+            self.mode = 1
+        try:
+            img = raw_mixed.astype(np.float32, copy=False)
+            dz = abs(float(self.focal_plane) - float(self.tissue_z))
+            half_dof = self._dof / 2.0
+            if dz > half_dof:
+                sigma = min(
+                    (dz - half_dof) * self._blur_scale_table.get(self.current_objectiv, 0.5),
+                    30.0,
+                )
+                if sigma >= 0.3:
+                    img = cv2.GaussianBlur(img, (0, 0), sigma)
+            img = self._apply_off_axis_lateral_shift(img)
+            img = self._apply_sample_rotation(img)
+            img = self._apply_lightsheet_envelope(img)
+            img = self._apply_sim_pattern(img)
+        finally:
+            self.mode = saved_mode
+
+        h, w = img.shape[:2]
+        engine = self._get_transmitted_engine()
+        vig = engine._vignette(h, w, 0.07)
+        sig = img * (vig * np.float32(scale))
+
+        mixer = self._get_spectral_mixer()
+        rng = getattr(self, "_spectral_rng", None)
+        if rng is None:
+            rng = np.random.default_rng(41009)
+            self._spectral_rng = rng
+        sigma_map = np.sqrt(
+            np.maximum(sig, np.float32(0.0)) * np.float32(0.15)
+            + np.float32(mixer.read_sigma ** 2)
+        )
+        noise = rng.standard_normal((h, w), dtype=np.float32) * sigma_map
+        out = sig + np.float32(mixer.pedestal) + noise
+        return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+    def _try_modular_snap(
+        self,
+        exposure: float,
+        intensity: float,
+    ) -> np.ndarray | None:
+        """Route snap through ``TransmittedOpticsEngine`` or ``SpectralChannelMixer``
+        when mounted on a modular ``MicroscopeRig`` (or explicitly opted in).
+
+        Returns a ``uint8`` viewport frame when handled, or ``None`` to fall
+        through cleanly to the legacy ``snap_frame()`` pipeline with zero overhead.
+        """
+        sd = self.state_devices
+        has_epi_dev = "EpiLED" in sd
+        has_tx_dev = "TransmittedLED" in sd
+        has_cond_dev = "Condenser" in sd
+        has_dual_led = has_epi_dev or has_tx_dev
+
+        use_tx = bool(self._use_unified_transmitted or has_cond_dev or has_tx_dev)
+        use_spec = bool(self._use_spectral_mixing or has_epi_dev)
+
+        if not (use_tx or use_spec):
+            return None
+
+        epi = sd.get("EpiLED") or {}
+        tx = sd.get("TransmittedLED") or {}
+        fw = sd.get("Filter Wheel") or {}
+        cond = sd.get("Condenser") or {}
+
+        epi_label = epi.get("label") or epi.get("Label") or "Off"
+        epi_power = float(epi.get("power", 100.0)) / 100.0
+        epi_on = (epi_label not in ("Off", "", None)) and (epi_power > 0.0)
+
+        if has_tx_dev:
+            tx_label = tx.get("label") or tx.get("Label") or "Off"
+            tx_power = float(tx.get("power", 100.0)) / 100.0
+            tx_on = (tx_label not in ("Off", "", None)) and (tx_power > 0.0)
+        elif not has_epi_dev:
+            tx_label = "WHITE"
+            tx_power = 1.0
+            tx_on = (self.mode == 0)
+        else:
+            tx_label = "Off"
+            tx_power = 0.0
+            tx_on = False
+
+        fw_label = fw.get("label") or fw.get("Label") or "Open"
+
+        # Case 0: Dual-illuminator rig with ALL illumination Off (or power 0)
+        if has_dual_led and not epi_on and not tx_on:
+            mixer = self._get_spectral_mixer()
+            mixer.last_weights = {}
+            dark = mixer.render_dark_frame((self.viewport_height, self.viewport_width))
+            return np.clip(dark, 0.0, 255.0).astype(np.uint8)
+
+        # Case 1: Epi-fluorescence active -> FPbase spectral transfer mixing
+        if use_spec and (epi_on or (not has_dual_led and self.mode > 0)):
+            sample_fluors = self.get_sample_fluorophores()
+            if sample_fluors:
+                eff_led = epi_label if has_epi_dev else (
+                    (sd.get("LED") or {}).get("label")
+                    or (sd.get("LED") or {}).get("Label")
+                    or "Off"
+                )
+                eff_power = epi_power if has_epi_dev else 1.0
+                mixer = self._get_spectral_mixer()
+                raw_mixed = mixer.mix(
+                    eff_led,
+                    fw_label,
+                    sample_fluors,
+                    state_key=self._spectral_state_key(),
+                    render_fn=self._render_raw_fluo_channel,
+                    shape=(self.viewport_height, self.viewport_width),
+                    power=eff_power,
+                    bleedthrough=bool(getattr(self, "_spectral_bleedthrough", True)),
+                )
+                is_dark = not bool(mixer.last_weights)
+                return self._apply_spectral_optics(
+                    raw_mixed, exposure, intensity, is_dark=is_dark
+                )
+            # Legacy unmigrated backend without SampleFluorophore declarations
+            return None
+
+        # Case 2: Transmitted-light active -> Unified TransmittedOpticsEngine
+        if use_tx and tx_on and not epi_on:
+            fields = self._render_transmitted_fields()
+            if fields is not None:
+                modality = (
+                    cond.get("label")
+                    or cond.get("Label")
+                    or getattr(self, "_default_transmitted_modality", "phase")
+                )
+                dic_angle = float(cond.get("dic_angle", 45.0))
+                defocus_um = float(self.focal_plane - self.tissue_z)
+                engine = self._get_transmitted_engine()
+                frame = engine.render(
+                    fields,
+                    modality=modality,
+                    defocus_um=defocus_um,
+                    dic_angle_deg=dic_angle,
+                    bg_level=float(getattr(self, "_transmitted_bg_level", 148.0)),
+                    illumination_power=tx_power * float(intensity),
+                    exposure_scale=float(exposure) / 50.0,
+                )
+                frame = self._apply_off_axis_lateral_shift(frame)
+                frame = self._apply_sample_rotation(frame)
+                return np.clip(frame, 0.0, 255.0).astype(np.uint8)
+            # Legacy unmigrated backend without _render_transmitted_fields()
+            return None
+
+        return None
+
+    # ──────────────────────────────────────────────────────────
     # Template method — snap_frame pipeline
     # ──────────────────────────────────────────────────────────
 
@@ -946,6 +1182,11 @@ class SimBase(ABC):
         self._snap_count += 1
 
         self._current_exposure = exposure
+
+        modular_out = self._try_modular_snap(exposure, intensity)
+        if modular_out is not None:
+            return modular_out
+
         full = self._render_for_mode(self.mode)
 
         viewport = self._crop_fov(full)

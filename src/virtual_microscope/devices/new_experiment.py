@@ -27,11 +27,19 @@ class NewExperimentDevice(GenericDevice):
 
     def __init__(self) -> None:
         super().__init__()
+        self._bridge = bridge_module.get_loading_bridge()
         self.register_property("Action", default_value="Ready")
         self.register_property("Seed", default_value="0")
 
+    def _get_bridge(self):
+        """Return rig-scoped bridge if bound at load time, else legacy GLOBAL_BRIDGE."""
+        if self._bridge is not None:
+            return self._bridge
+        return bridge_module.GLOBAL_BRIDGE
+
     def initialize(self) -> None:
-        bridge_module.bridge_ready.wait(timeout=5.0)
+        if self._bridge is None:
+            bridge_module.bridge_ready.wait(timeout=5.0)
 
     def set_property_value(self, prop_name: str, value: str) -> None:
         super().set_property_value(prop_name, value)
@@ -43,7 +51,7 @@ class NewExperimentDevice(GenericDevice):
                 import random
                 seed = random.randint(1, 2**31 - 1)
 
-            bridge = bridge_module.GLOBAL_BRIDGE
+            bridge = self._get_bridge()
             if bridge is None:
                 logger.warning("NewExperimentDevice: no bridge available")
                 return

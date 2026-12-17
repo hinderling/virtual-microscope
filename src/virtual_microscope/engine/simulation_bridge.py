@@ -11,13 +11,50 @@ All simulation backends must implement:
   - viewport_width, viewport_height: int
 """
 
+import contextlib
+import contextvars
+import copy
+import logging
 import threading
-from typing import Optional
+from typing import Iterator, Optional
 
 import numpy as np
 
-# Singleton — all device adapters import this module and read GLOBAL_BRIDGE
+logger = logging.getLogger(__name__)
+
+# Singleton — legacy device adapters read GLOBAL_BRIDGE when not bound to a rig.
 GLOBAL_BRIDGE = None
+
+# Rig-scoped bridge contextvar: set during MicroscopeRig.from_cfg() while
+# UniMMCore.loadSystemConfiguration() instantiates devices on the loading thread.
+# Every device captures get_loading_bridge() in __init__(); when None (legacy
+# load_cfg() or direct loadSystemConfiguration()), devices fall back to GLOBAL_BRIDGE.
+_LOADING_BRIDGE: contextvars.ContextVar[Optional["SimulationBridge"]] = (
+    contextvars.ContextVar("_LOADING_BRIDGE", default=None)
+)
+
+# Registry of active rig-scoped bridges (keyed by rig id / name).
+BRIDGE_REGISTRY: dict[str, "SimulationBridge"] = {}
+
+
+def get_loading_bridge() -> Optional["SimulationBridge"]:
+    """Return the SimulationBridge currently being bound during .cfg loading, or None."""
+    return _LOADING_BRIDGE.get()
+
+
+@contextlib.contextmanager
+def use_loading_bridge(bridge: "SimulationBridge") -> Iterator["SimulationBridge"]:
+    """Bind all devices instantiated within this block to ``bridge``."""
+    token = _LOADING_BRIDGE.set(bridge)
+    try:
+        yield bridge
+    finally:
+        _LOADING_BRIDGE.reset(token)
+
+
+def resolve_bridge(bound_bridge: Optional["SimulationBridge"]) -> Optional["SimulationBridge"]:
+    """Resolve a device's bridge: rig-scoped first, then legacy GLOBAL_BRIDGE."""
+    return bound_bridge if bound_bridge is not None else GLOBAL_BRIDGE
 
 # Event set by SimServer.initialize() when GLOBAL_BRIDGE is ready.
 # State devices wait on this during their own initialize() so they can push
@@ -47,15 +84,29 @@ class SimulationBridge:
     # Half-width of the base 10x render in µm (512 px at 1 µm/px).
     _BASE_HALF = 256
 
-    def __init__(self, microscope_sim, factory=None) -> None:
-        if microscope_sim is None:
-            raise ValueError("The microscope simulation must be initialized.")
+    def __init__(self, microscope_sim=None, factory=None) -> None:
         self._sim = microscope_sim
         self._current_slm_mask = None
-        self._engine = None  # RealtimeEngine, set by load_cfg / SimServer
+        self._engine = None  # RealtimeEngine, set by load_cfg / SimServer / attach_sample
         self._slm_processor = None  # lazy-init SLMProcessor
         self._factory = factory  # callable(**kw) -> new sim instance
         self._factory_kwargs: dict = {}  # params used to create current sim
+
+        # Rig-level hardware state cache — persisted across unmounted state and
+        # hot-swapped samples so stage XY, Z focus, objective, illumination, and
+        # contrast settings stay intact when mounting/unmounting samples.
+        self._state_devices: dict[str, dict] = {}
+        self._has_legacy_led: bool = False
+        self._stage_xy: tuple[float, float] = (0.0, 0.0)
+        self._focus_z: float = 0.0
+        self._default_viewport: tuple[int, int] = (512, 512)
+        self._empty_rng = np.random.default_rng(0)
+
+        if self._sim is not None:
+            try:
+                self._sim._rig_bridge = self
+            except Exception:
+                pass
 
         # Bleach / exposure budget watchdog (Mandal 2025 sleepwalking-mode
         # prevention). Defaults are infinity so existing scenarios keep
@@ -126,15 +177,82 @@ class SimulationBridge:
         """
         self._next_pixel_mask = mask
 
+    def _snap_empty_stage(
+        self,
+        exposure: float,
+        brightness: float,
+        gain: float = 1.0,
+    ) -> np.ndarray:
+        """Render a realistic blank frame when no sample is mounted on the stage.
+
+        - If top TransmittedLED (or legacy WHITE LED) is ON and condenser is not
+          Darkfield: bright Köhler-illuminated blank glass field with subtle
+          radial vignetting and camera noise.
+        - If Condenser is Darkfield, or only EpiLED is ON, or all illumination is
+          OFF (or shutter closed): dark sCMOS read-noise floor.
+        """
+        h, w = self._default_viewport
+        trans = self._state_devices.get("TransmittedLED", {})
+        epi = self._state_devices.get("EpiLED", {})
+        condenser = self._state_devices.get("Condenser", {}).get("label", "Brightfield")
+
+        trans_label = trans.get("label", "Off")
+        trans_on = trans_label not in ("Off", "", None)
+        trans_power = float(trans.get("power", 100.0)) / 100.0 if trans_on else 0.0
+
+        if not trans_on and self._has_legacy_led:
+            legacy_label = self._state_devices.get("LED", {}).get("label", "Off")
+            if legacy_label == "WHITE":
+                trans_on = True
+                trans_power = 1.0
+
+        epi_label = epi.get("label", "Off")
+        epi_on = epi_label not in ("Off", "", None)
+        epi_power = float(epi.get("power", 100.0)) / 100.0 if epi_on else 0.0
+
+        exp_scale = max(0.0, float(exposure)) / 50.0
+        eff_bright = max(0.0, float(brightness))
+
+        if trans_on and trans_power > 0.0 and eff_bright > 0.0 and condenser != "Darkfield":
+            # Realistic vignetted blank Köhler brightfield lamp field
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            cy, cx = (h - 1) / 2.0, (w - 1) / 2.0
+            r2 = ((xx - cx) / max(cx, 1.0)) ** 2 + ((yy - cy) / max(cy, 1.0)) ** 2
+            vignette = np.clip(1.0 - 0.14 * r2, 0.65, 1.0)
+            base_level = 205.0 * exp_scale * eff_bright * trans_power
+            frame = base_level * vignette
+            noise = self._empty_rng.normal(0.0, 1.5, size=(h, w)).astype(np.float32)
+            frame = frame + noise
+        else:
+            # Empty stage in epi-fluorescence, darkfield, or lights-off:
+            # dark sCMOS read-noise floor + tiny glass autofluorescence if epi ON.
+            dark_floor = 5.0
+            if epi_on and epi_power > 0.0 and eff_bright > 0.0:
+                dark_floor += 2.0 * epi_power * eff_bright * min(exp_scale, 4.0)
+            elif trans_on and condenser == "Darkfield" and eff_bright > 0.0:
+                dark_floor += 3.0 * trans_power * eff_bright * min(exp_scale, 4.0)
+            noise = self._empty_rng.normal(0.0, 1.8, size=(h, w)).astype(np.float32)
+            frame = np.full((h, w), dark_floor, dtype=np.float32) + noise
+
+        if gain != 1.0:
+            frame = frame * float(gain)
+        return np.clip(frame, 0.0, 255.0).astype(np.uint8)
+
     def snap(self, exposure: float, brightness: float, gain: float = 1.0,
              pixel_mask: Optional[np.ndarray] = None,
              **kwargs) -> np.ndarray:
         # Advance hidden sample drift before the snap renders, so the
         # snapped frame reflects the post-drift effective alignment.
         self._advance_drift(n_steps=1.0)
-        slm_mask = self.get_slm_mask()
-        img = self._sim.snap_frame(mask=slm_mask, exposure=exposure,
-                                   intensity=brightness, **kwargs)
+        if self._sim is None:
+            img = self._snap_empty_stage(
+                exposure=exposure, brightness=brightness, gain=gain
+            )
+            gain = 1.0  # already applied inside _snap_empty_stage
+        else:
+            slm_mask = self.get_slm_mask()
+            img = self._sim.snap_frame(mask=slm_mask, exposure=exposure,
+                                       intensity=brightness, **kwargs)
         # Pull the bridge-armed pixel_mask if no kwarg was passed.
         # One-shot semantics: clear after consumption.
         if pixel_mask is None and self._next_pixel_mask is not None:
@@ -286,7 +404,7 @@ class SimulationBridge:
         no devices).
         """
         sim = self._sim
-        if not hasattr(sim, "_active_lightsheet_offsets"):
+        if sim is None or not hasattr(sim, "_active_lightsheet_offsets"):
             return (self._cum_drift_dy, self._cum_drift_dtx,
                     self._cum_drift_dty)
         device_dy, device_dtx, device_dty = sim._active_lightsheet_offsets()
@@ -335,26 +453,72 @@ class SimulationBridge:
         (0, 0) centres the viewport on the world.  The stage coordinate
         is added to the world centre so positive values pan right/down.
         """
+        self._stage_xy = (float(x), float(y))
         sim = self._sim
+        if sim is None:
+            return
         world_cx = sim.width / 2.0
         world_cy = sim.height / 2.0
-        self._sim.camera_offset = np.array([
+        sim.camera_offset = np.array([
             world_cx + x - self._BASE_HALF,
             world_cy + y - self._BASE_HALF,
         ])
 
     def set_focus(self, z: float) -> None:
-        self._sim.set_focal_plane(z)
+        self._focus_z = float(z)
+        if self._sim is not None:
+            self._sim.set_focal_plane(z)
+
+    def _synthesize_legacy_led(self) -> Optional[dict]:
+        """Synthesize a legacy 'LED' entry from EpiLED + TransmittedLED.
+
+        Only active on rigs that do NOT have a real legacy LEDDevice.
+        Allows unmodified backends whose _update_mode() reads state_devices['LED']
+        to work seamlessly on dual-illuminator rigs, while upgraded backends can
+        read EpiLED / TransmittedLED directly.
+        """
+        if self._has_legacy_led:
+            return None
+        if "EpiLED" not in self._state_devices and "TransmittedLED" not in self._state_devices:
+            return None
+        epi_lbl = self._state_devices.get("EpiLED", {}).get("label", "Off")
+        trans_lbl = self._state_devices.get("TransmittedLED", {}).get("label", "Off")
+        if epi_lbl and epi_lbl != "Off":
+            synth_label = epi_lbl
+        elif trans_lbl and trans_lbl != "Off":
+            synth_label = "WHITE"
+        else:
+            synth_label = "Off"
+        entry = {"state": "0", "label": synth_label, "synthesized": True}
+        self._state_devices["LED"] = entry
+        return entry
 
     def update_state(self, dict_state: dict) -> None:
+        if "LED" in dict_state and not dict_state["LED"].get("synthesized"):
+            self._has_legacy_led = True
+        self._state_devices.update(dict_state)
+
+        synth_led = None
+        if not self._has_legacy_led and (
+            "EpiLED" in dict_state or "TransmittedLED" in dict_state
+        ):
+            synth_led = self._synthesize_legacy_led()
+
+        if self._sim is None:
+            return
+
         self._sim.state_devices.update(dict_state)
+        if synth_led is not None:
+            self._sim.state_devices["LED"] = dict(synth_led)
+
         # Modality change must invalidate any cached render — voronoi-
         # family backends pre-render at sim init and would otherwise
         # serve stale frames after a modality switch. Other state
         # devices (Filter Wheel, Channel, Objective) keep their existing
         # behavior because they only affect the render path through
         # `_apply_pipeline` which fires per-snap.
-        if ("Modality" in dict_state or "DeformableMirror" in dict_state
+        if ("Modality" in dict_state or "Condenser" in dict_state
+                or "DeformableMirror" in dict_state
                 or "RotationStage" in dict_state
                 or "STEDDepletion" in dict_state
                 or "LightSheetY" in dict_state
@@ -370,12 +534,15 @@ class SimulationBridge:
         if self._slm_processor is None:
             from virtual_microscope.engine.slm_processor import SLMProcessor
             sim = self._sim
-            w = getattr(sim, 'width', getattr(sim, 'world_size', 512))
-            h = getattr(sim, 'height', getattr(sim, 'world_size', 512))
+            if sim is not None:
+                w = getattr(sim, 'width', getattr(sim, 'world_size', 512))
+                h = getattr(sim, 'height', getattr(sim, 'world_size', 512))
+            else:
+                h, w = self._default_viewport
             self._slm_processor = SLMProcessor(w, h)
         return self._slm_processor
 
-    def set_slm_mask(self, mask: np.ndarray) -> None:
+    def set_slm_mask(self, mask: Optional[np.ndarray]) -> None:
         """Called by SLM device when pattern changes.
 
         Updates the SLM processor's stimulation field and also propagates
@@ -383,6 +550,9 @@ class SimulationBridge:
         (RealtimeEngine) pick up the mask immediately.
         """
         self._current_slm_mask = mask
+
+        if self._sim is None:
+            return
 
         # Update SLM processor
         if mask is not None:
@@ -415,9 +585,109 @@ class SimulationBridge:
         if self._current_slm_mask is not None:
             return self._current_slm_mask
         # Default: no stimulation
-        return np.zeros(
-            (self._sim.viewport_height, self._sim.viewport_width), dtype=bool
-        )
+        if self._sim is not None:
+            h, w = self._sim.viewport_height, self._sim.viewport_width
+        else:
+            h, w = self._default_viewport
+        return np.zeros((h, w), dtype=bool)
+
+    # ── Sample hot-swapping (MicroscopeRig lifecycle) ──
+
+    def attach_sample(
+        self,
+        sim,
+        *,
+        realtime: bool = False,
+        time_scale: float = 1.0,
+        tick_hz: int = 10,
+        idle_timeout: float = 30.0,
+    ) -> None:
+        """Mount a biological simulation onto this bridge without reloading devices.
+
+        Stops any running RealtimeEngine on the previous sample, attaches ``sim``,
+        syncs all rig hardware state (state_devices, stage XY, focus Z, SLM mask)
+        onto ``sim``, and sets ``sim._rig_bridge = self``.
+        """
+        if sim is None:
+            raise ValueError("Cannot attach None; use detach_sample() to unmount.")
+
+        # Stop any engine running on the previous sample
+        if self._engine is not None:
+            self._engine.stop()
+            self._engine = None
+
+        old_sim = self._sim
+        if old_sim is not None and getattr(old_sim, "_rig_bridge", None) is self:
+            old_sim._rig_bridge = None
+
+        self._sim = sim
+        self._slm_processor = None  # rebuild for new sim world dimensions
+        try:
+            sim._rig_bridge = self
+        except Exception:
+            pass
+
+        # Sync all existing rig state_devices onto the newly mounted sample
+        # (clear first so devices from a previously mounted rig do not leak across rigs)
+        if hasattr(sim, "state_devices") and isinstance(sim.state_devices, dict):
+            sim.state_devices.clear()
+            sim.state_devices.update(copy.deepcopy(self._state_devices))
+            if not self._has_legacy_led:
+                synth = self._synthesize_legacy_led()
+                if synth is not None:
+                    sim.state_devices["LED"] = dict(synth)
+
+        # Sync stage XY and Z focal plane from the rig's current mechanical state
+        self.set_stage(*self._stage_xy)
+        self.set_focus(self._focus_z)
+
+        # Refresh objective and mode on SimBase-style sims immediately
+        for hook_name in ("_update_objectif", "_update_mode"):
+            hook = getattr(sim, hook_name, None)
+            if callable(hook):
+                try:
+                    hook()
+                except Exception:
+                    logger.debug("attach_sample: %s() failed", hook_name, exc_info=True)
+
+        # Re-apply any active SLM mask to the new sample
+        if self._current_slm_mask is not None:
+            self.set_slm_mask(self._current_slm_mask)
+
+        # Optionally start RealtimeEngine for continuous sims
+        if realtime and hasattr(sim, "step"):
+            from virtual_microscope.engine.realtime import RealtimeEngine
+            try:
+                sim.step(0.0)
+            except Exception:
+                logger.debug("attach_sample: step(0.0) pre-warm failed", exc_info=True)
+            engine = RealtimeEngine(
+                sim,
+                time_scale=time_scale,
+                tick_hz=tick_hz,
+                idle_timeout=idle_timeout,
+                bridge=self,
+            )
+            engine.patch_snap_frame()
+            engine.start()
+            self._engine = engine
+
+    def detach_sample(self):
+        """Unmount the current sample, stopping any RealtimeEngine and leaving the rig intact.
+
+        Returns the previously mounted simulation object (or None if stage was empty).
+        """
+        if self._engine is not None:
+            self._engine.stop()
+            self._engine = None
+
+        old_sim = self._sim
+        if old_sim is not None and getattr(old_sim, "_rig_bridge", None) is self:
+            old_sim._rig_bridge = None
+
+        self._sim = None
+        self._slm_processor = None
+        return old_sim
 
     # ── Experiment lifecycle ──
 
@@ -426,7 +696,7 @@ class SimulationBridge:
 
         Keeps the same sim instance — just resets internal state.
         """
-        if hasattr(self._sim, 'reset'):
+        if self._sim is not None and hasattr(self._sim, 'reset'):
             self._sim.reset(seed)
         if self._slm_processor is not None:
             self._slm_processor.reset()
@@ -449,13 +719,19 @@ class SimulationBridge:
         new_sim = self._factory(**kwargs)
 
         # Transfer device state and camera
-        new_sim.state_devices = dict(self._sim.state_devices)
-        new_sim.camera_offset = self._sim.camera_offset.copy()
-        new_sim.focal_plane = self._sim.focal_plane
+        if self._sim is not None:
+            new_sim.state_devices = dict(self._sim.state_devices)
+            new_sim.camera_offset = self._sim.camera_offset.copy()
+            new_sim.focal_plane = self._sim.focal_plane
+        else:
+            new_sim.state_devices.update(copy.deepcopy(self._state_devices))
 
         # Swap sim reference
-        old_sim = self._sim
         self._sim = new_sim
+        try:
+            new_sim._rig_bridge = self
+        except Exception:
+            pass
 
         # Update engine's sim reference if running
         if self._engine is not None:

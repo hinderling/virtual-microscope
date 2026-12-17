@@ -14,15 +14,17 @@ class SimStageDevice(XYStageDevice):
         # verify the microscope simulation exists
         #if microscope_sim is None:
         #    raise ValueError("microscope_sim must be provided.")
-        self.bridge = bridge_module.GLOBAL_BRIDGE
+        self._bridge = bridge_module.get_loading_bridge()
+        self.bridge = self._bridge if self._bridge is not None else bridge_module.GLOBAL_BRIDGE
 
     def home(self) -> None:
         """
         Move to its home position
         """
-        #self._x = 0.0
-        #self._y = 0.0
-        self.position = (0.0 , 0.0)
+        self.position = (0.0, 0.0)
+        bridge = self._get_bridge()
+        if bridge is not None:
+            bridge.set_stage(0.0, 0.0)
 
     def stop(self) -> None:
         """
@@ -31,7 +33,9 @@ class SimStageDevice(XYStageDevice):
         return
 
     def _get_bridge(self):
-        """Always use the current global bridge (may be swapped at runtime)."""
+        """Return rig-scoped bridge if bound at load time, else current GLOBAL_BRIDGE."""
+        if self._bridge is not None:
+            return self._bridge
         return bridge_module.GLOBAL_BRIDGE
 
     def set_position_um(self, x: float, y: float) -> None:

@@ -11,7 +11,14 @@ class SimZStageDevice(StageDevice):
         self._z_origin = 0.0 # see later
         self._direction = 0
         #self._microscope_sim = microscope_sim
-        self.bridge = bridge_module.GLOBAL_BRIDGE
+        self._bridge = bridge_module.get_loading_bridge()
+        self.bridge = self._bridge if self._bridge is not None else bridge_module.GLOBAL_BRIDGE
+
+    def _get_bridge(self):
+        """Return rig-scoped bridge if bound at load time, else current GLOBAL_BRIDGE."""
+        if self._bridge is not None:
+            return self._bridge
+        return bridge_module.GLOBAL_BRIDGE
 
     def home(self) -> None:
         self._z_current=0.0
@@ -45,7 +52,7 @@ class SimZStageDevice(StageDevice):
         return self._z_current
 
     def update_z_camera(self):
-        bridge = bridge_module.GLOBAL_BRIDGE
+        bridge = self._get_bridge()
         if bridge is not None:
             bridge.set_focus(self._z_current)
 

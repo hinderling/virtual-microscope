@@ -29,13 +29,16 @@ class SimCameraDevice(CameraDevice):
     def __init__(self) -> None:
 
         super().__init__()
-        self.bridge = bridge_module.GLOBAL_BRIDGE
+        self._bridge = bridge_module.get_loading_bridge()
+        self.bridge = self._bridge if self._bridge is not None else bridge_module.GLOBAL_BRIDGE
         self._mask = None
         # change limits of binning
         self.set_property_limits("Binning", (0, 20))
 
     def _get_bridge(self):
-        """Always use the current global bridge (may be swapped at runtime)."""
+        """Return rig-scoped bridge if bound at load time, else current GLOBAL_BRIDGE."""
+        if self._bridge is not None:
+            return self._bridge
         return bridge_module.GLOBAL_BRIDGE
 
     def get_exposure(self) -> float:
@@ -48,14 +51,20 @@ class SimCameraDevice(CameraDevice):
     def _sensor_hw(self) -> tuple[int, int]:
         """Full (height, width) of the simulated sensor, ignoring any ROI."""
         bridge = self._get_bridge()
-        if bridge is None:
+        if bridge is None or bridge._sim is None:
+            if bridge is not None:
+                return getattr(bridge, "_default_viewport", (512, 512))
             return 512, 512  # Default fallback dimensions
         sim = bridge._sim
         return sim.viewport_height, sim.viewport_width
 
     def _is_rgb(self) -> bool:
         bridge = self._get_bridge()
-        return bool(bridge is not None and getattr(bridge._sim, 'rgb_mode', False))
+        return bool(
+            bridge is not None
+            and bridge._sim is not None
+            and getattr(bridge._sim, 'rgb_mode', False)
+        )
 
     def shape(self) -> tuple[int, ...]:
         """Frame shape — ROI-cropped (h, w[, 3]) when an ROI is active."""
@@ -67,7 +76,7 @@ class SimCameraDevice(CameraDevice):
 
     def dtype(self) -> DTypeLike:
         bridge = self._get_bridge()
-        if bridge is not None:
+        if bridge is not None and bridge._sim is not None:
             return getattr(bridge._sim, 'pixel_dtype', np.uint8)
         return np.uint8
 
@@ -134,7 +143,7 @@ class SimCameraDevice(CameraDevice):
                 x, y, w, h = self._roi
                 surf = surf[y:y + h, x:x + w]
 
-            buf = get_buffer(surf.shape, self.dtype())
+            buf = get_buffer(surf.shape, surf.dtype)
             buf[:] = surf
 
             yield {

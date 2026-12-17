@@ -33,19 +33,44 @@ class SimServer(GenericDevice):
 
     def __init__(self) -> None:
         super().__init__()
+        self._bridge = bridge_module.get_loading_bridge()
         self.register_property("Backend", default_value="", is_pre_init=True)
         self.register_property("SimConfig", default_value="", is_pre_init=True)
-        # Clear so state devices wait for this instance's initialize() to finish
-        bridge_module.bridge_ready.clear()
+        # In legacy GLOBAL_BRIDGE mode, clear so state devices wait for this
+        # instance's initialize() to finish. Rig-scoped loads already have a
+        # ready private bridge and must not disturb GLOBAL_BRIDGE state.
+        if self._bridge is None:
+            bridge_module.bridge_ready.clear()
+
+    def _get_bridge(self):
+        if self._bridge is not None:
+            return self._bridge
+        return bridge_module.GLOBAL_BRIDGE
 
     def initialize(self) -> None:
+        # Rig-scoped hardware-only load via MicroscopeRig: private bridge is
+        # already bound to every device; do not instantiate a backend or touch
+        # GLOBAL_BRIDGE.
+        if self._bridge is not None:
+            return
+
+        backend = (self.get_property_value("Backend") or "").strip()
+
+        # Hardware-only .cfg (Backend=none) loaded directly without MicroscopeRig:
+        # ensure an empty GLOBAL_BRIDGE exists so devices initialize cleanly.
+        if backend.lower() == "none":
+            if bridge_module.GLOBAL_BRIDGE is None:
+                set_global_bridge(SimulationBridge(None))
+            else:
+                bridge_module.bridge_ready.set()
+            return
+
         # If the bridge is already wired (programmatic setup via load_cfg),
         # skip sim creation — the .cfg is only being loaded for devices/channels.
         if bridge_module.GLOBAL_BRIDGE is not None:
             bridge_module.bridge_ready.set()
             return
 
-        backend = self.get_property_value("Backend")
         if not backend:
             raise RuntimeError("SimServer: Backend property must be set before initialize()")
 
@@ -86,7 +111,7 @@ class SimServer(GenericDevice):
 
     def shutdown(self) -> None:
         # Stop engine on device shutdown
-        bridge = bridge_module.GLOBAL_BRIDGE
+        bridge = self._get_bridge()
         if bridge is not None and hasattr(bridge, '_engine') and bridge._engine is not None:
             bridge._engine.stop()
             bridge._engine = None
