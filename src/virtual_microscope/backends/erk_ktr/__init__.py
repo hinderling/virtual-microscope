@@ -74,6 +74,7 @@ def create_sim(
     corner_radius: float = 256.0,
     base_radius: float = 20.0,
     seed: int = 0,
+    max_cells_per_well: int | None = None,
     **kwargs,
 ) -> OptoErkSim:
     """Create a multi-well optoFGFR + ERK-KTR simulation."""
@@ -85,6 +86,7 @@ def create_sim(
         corner_radius=corner_radius,
         base_radius=base_radius,
         seed=seed,
+        max_cells_per_well=max_cells_per_well,
     )
 
 

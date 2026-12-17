@@ -81,6 +81,7 @@ class OptoErkSim:
         base_radius: float = 20.0,
         seed: int = 0,
         sensor_size: int = SENSOR_SIZE,
+        max_cells_per_well: int | None = None,
     ):
         """
         Args:
@@ -130,7 +131,10 @@ class OptoErkSim:
 
         fields = (self.well_size / FIELD_UM) ** 2
         self.cells_per_field = int(n_cells)
-        self.cells_per_well = max(1, int(round(n_cells * fields)))
+        cells_per_well = max(1, int(round(n_cells * fields)))
+        if max_cells_per_well is not None:
+            cells_per_well = min(cells_per_well, max(1, int(max_cells_per_well)))
+        self.cells_per_well = cells_per_well
         self.n_cells = self.cells_per_well * self.n_wells
 
         # Device-facing state
@@ -142,9 +146,9 @@ class OptoErkSim:
         self.binning = 1
         self.slm_affine: np.ndarray | None = None   # 2x3 SLM -> sensor affine
 
-        # Static substrate debris (phase contrast only): ~2 particles per 10x FOV
+        # Static substrate debris (phase contrast only): ~2 particles per 10x FOV (capped for large plates)
         drng = np.random.default_rng(seed + 900)
-        n_debris = max(1, int(round(2 * self.width * self.height / FIELD_UM ** 2)))
+        n_debris = min(600, max(1, int(round(2 * self.width * self.height / FIELD_UM ** 2))))
         debris = np.column_stack(
             [
                 drng.uniform(0, self.width, n_debris),
@@ -159,11 +163,12 @@ class OptoErkSim:
         # Per-channel optics (diffraction-limited PSF matched to sensor noise)
         fluo = dict(
             psf_sigma=0.58,
-            read_std=2.0,
-            photon_k=0.40,
+            read_std=1.85,
+            photon_k=0.36,
             glow=0.07,
             vignette=0.12,
             vignette_center=(0.16, -0.10),
+            offset=6.0,
         )
         self._optics = {
             0: Optics(seed + 300, psf_sigma=0.42, read_std=1.6, photon_k=0.26),
@@ -606,7 +611,9 @@ class OptoErkSim:
 
         if self.mode == 3:
             # CyanStim: projected SLM light + faint cell reflection
-            faint = self.renderer.render(self._cells, 0, origin, scale, shape)
+            faint = self.renderer.render(
+                self._cells, 0, origin, scale, shape, sim_time=self.time
+            )
             view = faint.astype(np.float32) * 0.05
             if mask is not None:
                 proj = self.slm_on_sensor(mask)
@@ -622,7 +629,9 @@ class OptoErkSim:
                 binning=b,
             )
 
-        view = self.renderer.render(self._cells, self.mode, origin, scale, shape)
+        view = self.renderer.render(
+            self._cells, self.mode, origin, scale, shape, sim_time=self.time
+        )
         return self._optics[self.mode].apply(
             view,
             exposure=exposure,

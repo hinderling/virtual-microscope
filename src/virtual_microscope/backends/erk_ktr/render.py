@@ -156,7 +156,7 @@ def _nucleus_polygon(c, center_px: np.ndarray, scale: float) -> np.ndarray:
     return np.rint(_nucleus(c, center_px, scale)[1]).astype(np.int32)
 
 
-def _geometry(vis, looks, scale: float, npts: int):
+def _geometry(vis, looks, scale: float, npts: int, sim_time: float = 0.0):
     """Vectorized focal-adhesion cell bodies & smooth ovoid nuclei."""
     cells = [c for c, _ in vis]
     centers = np.array([p for _, p in vis], dtype=np.float64)
@@ -178,10 +178,13 @@ def _geometry(vis, looks, scale: float, npts: int):
     ruffle_phases = np.array([lk.ruffle_phase for lk in looks], dtype=np.float64)[:, None]
     is_round = np.array([bool(getattr(c, "is_rounded", False)) for c in cells])[:, None]
     wing_w = np.where(is_round, 0.0, np.clip((rel_r - 0.88) / 0.52, 0.0, 1.0))
+    # Smooth time-correlated lamellar breathing & peripheral micro-ruffling
+    breath_phase1 = ruffle_phases + 0.52 * sim_time
+    breath_phase2 = -1.9 * ruffle_phases + 0.34 * sim_time
     micro_wave = 1.0 + wing_w * (
-        0.026 * np.sin(11.0 * ang[None, :] + ruffle_phases)
-        + 0.018 * np.cos(17.0 * ang[None, :] - 1.9 * ruffle_phases)
-    )
+        0.028 * np.sin(11.0 * ang[None, :] + breath_phase1)
+        + 0.019 * np.cos(17.0 * ang[None, :] + breath_phase2)
+    ) + np.where(is_round, 0.0, 0.012 * np.sin(3.0 * ang[None, :] + ruffle_phases + 0.28 * sim_time))
     rb = rb_base * micro_wave * scale
 
     bodies = np.empty((len(cells), npts, 2), dtype=np.float64)
@@ -411,6 +414,7 @@ class CellRenderer:
         self.wells = np.asarray(wells, dtype=float)
         self.well_half = float(well_half)
         self.corner_radius = float(corner_radius)
+        self.draw_walls = True
         self.debris = (np.zeros((0, 3)) if debris is None
                        else np.asarray(debris, float))
         self._debris_shapes = None
@@ -511,6 +515,9 @@ class CellRenderer:
 
     def _draw_wells_uncached(self, img: np.ndarray, origin, scale: float) -> None:
         h, w = img.shape
+        if not getattr(self, "draw_walls", True):
+            img[:] = self.PHASE_BG
+            return
         img[:] = self.PHASE_WALL
         half_px = self.well_half * scale
         polys = []
@@ -617,7 +624,7 @@ class CellRenderer:
     # ── drawing ─────────────────────────────────────────────────────────
 
     def render(self, cells, mode: int, origin, scale: float,
-               shape: tuple[int, int]) -> np.ndarray:
+               shape: tuple[int, int], sim_time: float = 0.0) -> np.ndarray:
         """Render ``cells`` into a ``shape`` (h, w) uint8 frame."""
         h, w = shape
         vis = list(self._visible(cells, origin, scale, shape))
@@ -626,7 +633,9 @@ class CellRenderer:
         looks = [self.look(c) for c, _ in vis]
         if vis:
             npts = _SMOOTH_PTS if scale >= 0.8 else _SMOOTH_PTS // 2
-            bodies, nuclei, ncent, nrad, rel_r = _geometry(vis, looks, scale, npts)
+            bodies, nuclei, ncent, nrad, rel_r = _geometry(
+                vis, looks, scale, npts, sim_time=sim_time
+            )
             body_i = _scaled(bodies, ncent, 1.0)
             nuc_i = _scaled(nuclei, ncent, 1.0)
         else:

@@ -64,13 +64,13 @@ class SPTSim(SimBase):
 
     # Optical & camera constants (calibrated to 100x NA 1.49 EMCCD/sCMOS SPT)
     _EVAN_DEPTH_UM = 0.13      # TIRF evanescent penetration depth (~130 nm)
-    _DARK_OFFSET = 6.0         # Camera baseline offset (ADU), independent of exposure/intensity
-    _BG_WIDEFIELD = 62.0       # Diffuse cytosolic/unbound background at exp=50, int=1
-    _BG_TIRF = 14.0            # Thin basal-slice background at exp=50, int=1
-    _READ_STD_WF = 2.3         # EMCCD/sCMOS read noise std (ADU)
-    _READ_STD_TIRF = 2.1
-    _SHOT_GAIN_WF = 1.05       # Photon shot noise gain (EMCCD/sCMOS)
-    _SHOT_GAIN_TIRF = 1.15
+    _DARK_OFFSET = 10.0        # Camera baseline pedestal (ADU), >4.5 sigma above 0 (no zero-clip cliff)
+    _BG_WIDEFIELD = 58.0       # Diffuse cytosolic/unbound background at exp=50, int=1
+    _BG_TIRF = 7.5             # Thin basal-slice background at exp=50, int=1
+    _READ_STD_WF = 2.2         # EMCCD/sCMOS read noise std (ADU)
+    _READ_STD_TIRF = 1.85
+    _SHOT_GAIN_WF = 0.85       # Photon shot noise gain (EMCCD/sCMOS)
+    _SHOT_GAIN_TIRF = 0.72
 
     def __init__(
         self,
@@ -157,8 +157,8 @@ class SPTSim(SimBase):
 
         # Lognormal emitter photon budget (dipole orientation, dye lot, oligomerization)
         self._intensity = np.clip(
-            self._noise_rng.lognormal(mean=0.0, sigma=0.52, size=self.n_total),
-            0.22, 4.2,
+            self._noise_rng.lognormal(mean=0.10, sigma=0.46, size=self.n_total),
+            0.38, 4.2,
         ).astype(np.float64)
 
         # True physical axial height above coverslip (µm) for membrane particles:
@@ -221,8 +221,8 @@ class SPTSim(SimBase):
             float(self._bg_rng.uniform(-0.18, 0.18)),
         )
         self._tirf_hotspot = (
-            float(self._bg_rng.uniform(-0.16, 0.16)),
-            float(self._bg_rng.uniform(-0.16, 0.16)),
+            float(self._bg_rng.uniform(-0.24, 0.24)),
+            float(self._bg_rng.uniform(-0.24, 0.24)),
         )
         self._tirf_fringe_angle = float(self._bg_rng.uniform(0.0, np.pi))
         self._tirf_fringe_phase = float(self._bg_rng.uniform(0.0, 2.0 * np.pi))
@@ -279,7 +279,7 @@ class SPTSim(SimBase):
         tau_z = 4.0
         z_eq = 0.050
         self._pz += (z_eq - self._pz) * (1.0 - np.exp(-dt / tau_z))
-        self._pz += self._noise_rng.normal(0.0, 0.020 * np.sqrt(dt), self.n_total)
+        self._pz += self._noise_rng.normal(0.0, 0.026 * np.sqrt(dt), self.n_total)
         self._pz = np.clip(self._pz, 0.0, 0.15)
         self._z_axial = np.exp(-self._pz / self._EVAN_DEPTH_UM)
 
@@ -341,9 +341,11 @@ class SPTSim(SimBase):
 
         # 4. Stochastic blinking & irreversible single-step photobleaching
         # Exact continuous-time transition probabilities: 1 - exp(-rate * dt)
+        # Do NOT irreversibly photobleach unobserved wells in the dark during catch-up.
+        in_catchup = bool(getattr(self, "_in_catchup", False))
         p_blink = 1.0 - np.exp(-self.blink_rate * dt)
         p_recov = 1.0 - np.exp(-self.recovery_rate * dt)
-        p_bleach = 1.0 - np.exp(-self.bleach_rate * dt)
+        p_bleach = 0.0 if in_catchup else (1.0 - np.exp(-self.bleach_rate * dt))
 
         r_blink = self.rng.random(self.n_total)
         r_recov = self.rng.random(self.n_total)
@@ -379,8 +381,9 @@ class SPTSim(SimBase):
             self._sol_bright[sol_off] = False
             self._sol_bright[sol_on] = True
 
-        # 6. Slow coverslip debris bleaching (~10× slower)
-        self._debris_bleach *= np.float32(np.exp(-self.bleach_rate * 0.1 * dt))
+        # 6. Slow coverslip debris bleaching (~10× slower; skipped in dark catch-up)
+        if not in_catchup:
+            self._debris_bleach *= np.float32(np.exp(-self.bleach_rate * 0.1 * dt))
 
         # 7. Z-drift
         self._accumulate_z_drift(dt)
@@ -408,16 +411,20 @@ class SPTSim(SimBase):
             # Normalize center peak near ~1.08 so average across FOV is ~0.92
             illum *= 1.08
         else:
-            # TIRF: slightly tighter Gaussian laser spot + faint coherent interference fringes
+            # TIRF: off-center Gaussian laser beam + subtle evanescent propagation gradient + coherent fringes
             cx, cy = self._tirf_hotspot
             r2 = (xn - cx) ** 2 + (yn - cy) ** 2
-            gauss = np.exp(-0.30 * r2).astype(np.float32)
+            gauss = np.exp(-0.34 * r2).astype(np.float32)
             ca = float(np.cos(self._tirf_fringe_angle))
             sa = float(np.sin(self._tirf_fringe_angle))
-            # Slightly curved interference fringe phase (subtle ~4.2% modulation)
-            u = xn * ca + yn * sa + 0.12 * r2
-            fringes = (1.0 + 0.042 * np.sin(2.0 * np.pi * 4.5 * u + self._tirf_fringe_phase)).astype(np.float32)
-            illum = gauss * fringes * 1.10
+            u = xn * ca + yn * sa
+            # Gentle directional evanescent-wave attenuation across the FOV (~7%)
+            evan_grad = (1.0 - 0.07 * u).astype(np.float32)
+            # Slightly curved interference fringe phase (subtle ~3.4% modulation)
+            fringes = (
+                1.0 + 0.034 * np.sin(2.0 * np.pi * 4.5 * (u + 0.12 * r2) + self._tirf_fringe_phase)
+            ).astype(np.float32)
+            illum = gauss * evan_grad * fringes * 1.12
 
         self._illum_cache[key] = illum
         return illum
@@ -530,7 +537,7 @@ class SPTSim(SimBase):
             r = np.sqrt(r2)
             u = r * np.float32(1.0 / sigma)
             core = np.exp(-np.float32(0.5) * u * u)
-            ring = np.float32(0.042) * np.exp(
+            ring = np.float32(0.050) * np.exp(
                 -np.float32(0.5) * ((u - np.float32(3.25)) / np.float32(0.58)) ** 2
             )
             buf[y0:y1, x0:x1] += np.float32(peak) * (core + ring)
@@ -684,7 +691,7 @@ class SPTSim(SimBase):
         z_focal = float(self.focal_plane)
 
         # 1a. Tracked basal-membrane particles (n_free + n_confined + n_directed)
-        amp_base = 235.0 if is_tirf else 170.0
+        amp_base = 295.0 if is_tirf else 185.0
         evan_inv = 1.0 / self._EVAN_DEPTH_UM
 
         for i in range(self.n_total):

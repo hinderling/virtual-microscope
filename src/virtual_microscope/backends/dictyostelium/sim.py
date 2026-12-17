@@ -264,13 +264,13 @@ class DictyosteliumSim(SimBase):
         intensity = float(getattr(self, "_current_intensity", 1.0))
 
         if self.mode == 0:
-            read_std = 1.05
+            read_std = 1.45
             photon_k = 0.22 / np.sqrt(max(exp_ratio, 0.15))
-            offset = 0.4
+            offset = 0.8
         else:
-            read_std = 1.25
+            read_std = 1.65
             photon_k = 0.34 / np.sqrt(max(exp_ratio, 0.15))
-            offset = 1.0
+            offset = 2.6
             if intensity > 0.0:
                 idx, amp = self._renderer.get_hot_pixels(f.shape)
                 f.reshape(-1)[idx] += amp * max(exp_ratio, 0.1)
@@ -278,6 +278,8 @@ class DictyosteliumSim(SimBase):
         f += offset
         noise = self._noise_rng.standard_normal(f.shape, dtype=np.float32)
         f += noise * (read_std + photon_k * np.sqrt(np.maximum(f, 0.0)))
+        over = np.maximum(f - 242.0, 0.0)
+        f = np.minimum(f, 242.0) + 13.0 * (1.0 - np.exp(-over / 22.0))
         return np.clip(f, 0.0, 255.0).astype(np.uint8)
 
     # ── Pacemaker helpers ──
@@ -823,24 +825,33 @@ class DictyosteliumSim(SimBase):
         self._chemo_dx = stream_chemo_vx
         self._chemo_dy = stream_chemo_vy
 
-        # Boundary reflection
+        # Boundary reflection (physical PlateSpec well boundary if attached)
         margin = 10.0
-        lo_x = self._cell_x < margin
-        hi_x = self._cell_x > self.width - margin
-        lo_y = self._cell_y < margin
-        hi_y = self._cell_y > self.height - margin
-        if np.any(lo_x):
-            self._cell_x[lo_x] = margin + 1.0
-            self._cell_heading[lo_x] = self.rng.uniform(-np.pi / 2, np.pi / 2, int(np.count_nonzero(lo_x)))
-        if np.any(hi_x):
-            self._cell_x[hi_x] = self.width - margin - 1.0
-            self._cell_heading[hi_x] = self.rng.uniform(np.pi / 2, 3 * np.pi / 2, int(np.count_nonzero(hi_x)))
-        if np.any(lo_y):
-            self._cell_y[lo_y] = margin + 1.0
-            self._cell_heading[lo_y] = self.rng.uniform(0.0, np.pi, int(np.count_nonzero(lo_y)))
-        if np.any(hi_y):
-            self._cell_y[hi_y] = self.height - margin - 1.0
-            self._cell_heading[hi_y] = self.rng.uniform(-np.pi, 0.0, int(np.count_nonzero(hi_y)))
+        wb = getattr(self, "_well_boundary", None)
+        if wb is not None:
+            nx_d, ny_d, nh_d, _ = wb.reflect_headings(
+                self._cell_x, self._cell_y, self._cell_heading, margin=12.0
+            )
+            self._cell_x = np.clip(nx_d, margin, self.width - margin)
+            self._cell_y = np.clip(ny_d, margin, self.height - margin)
+            self._cell_heading = nh_d
+        else:
+            lo_x = self._cell_x < margin
+            hi_x = self._cell_x > self.width - margin
+            lo_y = self._cell_y < margin
+            hi_y = self._cell_y > self.height - margin
+            if np.any(lo_x):
+                self._cell_x[lo_x] = margin + 1.0
+                self._cell_heading[lo_x] = self.rng.uniform(-np.pi / 2, np.pi / 2, int(np.count_nonzero(lo_x)))
+            if np.any(hi_x):
+                self._cell_x[hi_x] = self.width - margin - 1.0
+                self._cell_heading[hi_x] = self.rng.uniform(np.pi / 2, 3 * np.pi / 2, int(np.count_nonzero(hi_x)))
+            if np.any(lo_y):
+                self._cell_y[lo_y] = margin + 1.0
+                self._cell_heading[lo_y] = self.rng.uniform(0.0, np.pi, int(np.count_nonzero(lo_y)))
+            if np.any(hi_y):
+                self._cell_y[hi_y] = self.height - margin - 1.0
+                self._cell_heading[hi_y] = self.rng.uniform(-np.pi, 0.0, int(np.count_nonzero(hi_y)))
 
         # ── Smooth continuous visual orientation, elongation, cAMP & pseudopod phase ──
         speed = np.hypot(vx, vy)
@@ -893,6 +904,27 @@ class DictyosteliumSim(SimBase):
         self._pseudo_phase = (
             self._pseudo_phase + self._pseudo_omega * dt * temp_factor
         ) % (2.0 * np.pi)
+
+    def set_well_boundary(self, boundary) -> None:
+        """Attach a physical PlateSpec well boundary and confine initial amoebae."""
+        self._well_boundary = boundary
+        if boundary is None:
+            return
+        sdf, _, _ = boundary.sdf_and_normal(self._cell_x, self._cell_y)
+        outside = sdf > -12.0
+        if np.any(outside):
+            rx, ry = boundary.sample_inside(
+                self.rng, int(np.count_nonzero(outside)),
+                margin=12.0, width=self.width, height=self.height,
+            )
+            self._cell_x[outside] = rx
+            self._cell_y[outside] = ry
+        if len(self._pacemaker_indices) > 0:
+            self._pacemaker_anchor_x = self._cell_x[self._pacemaker_indices].copy()
+            self._pacemaker_anchor_y = self._cell_y[self._pacemaker_indices].copy()
+            for i, cell_idx in enumerate(self._pacemaker_indices):
+                self._wave_source_x[cell_idx] = self._pacemaker_anchor_x[i]
+                self._wave_source_y[cell_idx] = self._pacemaker_anchor_y[i]
 
     def _update_states(self, dt: float = 1.0):
         """Update cell states: streaming cells arriving at dense mounds -> aggregated."""

@@ -13,10 +13,10 @@ _ECAD_GREEN = (35, 235, 60)
 
 
 def _tint_fluorescence(gray: np.ndarray, color: tuple[int, int, int]) -> np.ndarray:
-    """Map raw fluorescence sensor uint8 frame to RGB preserving dark noise floor."""
+    """Map raw fluorescence sensor uint8 frame to RGB preserving dark sCMOS noise floor."""
     f = gray.astype(np.float32)
-    hi = max(float(np.percentile(f, 99.8)), 160.0)
-    norm = np.clip((f - 1.0) / max(hi - 1.0, 1.0), 0.0, 1.0)
+    hi = max(float(np.percentile(f, 99.8)), 165.0)
+    norm = np.clip(f / max(hi, 1.0), 0.0, 1.0)
     out = np.zeros((*gray.shape[:2], 3), dtype=np.uint8)
     out[..., 0] = (norm * color[0]).clip(0, 255).astype(np.uint8)
     out[..., 1] = (norm * color[1]).clip(0, 255).astype(np.uint8)

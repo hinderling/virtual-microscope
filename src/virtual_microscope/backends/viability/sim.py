@@ -108,7 +108,7 @@ class ViabilitySim(DynamicVoronoiSim):
             pedestal = 1.6 * gain_lim
             out = sig + fpn * gain_lim + shot + pedestal
             return np.clip(out, 0.0, 255.0).astype(np.uint8)
-        return viewport
+        return super()._finalize_output(viewport)
 
     # ── Lazy per-channel caching & invalidation ───────────────────────────
 
@@ -772,13 +772,15 @@ class ViabilitySim(DynamicVoronoiSim):
                               thickness=collar_t, lineType=cv2.LINE_AA)
                 peri_ring = _fast_blur(collar_u8.astype(np.float32) * (1.0 / 255.0), 1.50 * ws)
 
-                # Subtle dark nucleolar hints inside live nuclei (matches BF/DAPI!)
+                # Subtle irregular dark nucleolar hints inside live nuclei (matches BF/DAPI!)
                 nuc_dot_u8 = np.zeros((wh, ww), dtype=np.uint8)
+                meta_all = getattr(self, "_cell_nucleoli_meta", [])
                 for idx, (ncx, ncy), r_i in zip(l_idxs, l_centers, l_radii):
                     asp = float(self._nuc_aspect[idx])
                     ori = float(self._nuc_orient[idx])
                     co, so = np.cos(ori), np.sin(ori)
-                    for ang, dist_f, rad_f in self._cell_nucleoli[idx]:
+                    meta_i = meta_all[idx] if idx < len(meta_all) else None
+                    for ni, (ang, dist_f, rad_f) in enumerate(self._cell_nucleoli[idx]):
                         nr_dot = rad_f * r_i
                         if nr_dot < 0.6:
                             continue
@@ -786,11 +788,19 @@ class ViabilitySim(DynamicVoronoiSim):
                         ly = dist_f * r_i * np.sin(ang)
                         px = ncx + lx * co - ly * so
                         py = ncy + lx * so + ly * co
-                        cv2.circle(
+                        if meta_i is not None and ni < len(meta_i):
+                            e_asp, e_deg, dens = meta_i[ni]
+                        else:
+                            e_asp, e_deg, dens = 1.22, 25.0 * ni, 0.85
+                        ax_maj = max(1, int(round(nr_dot * np.sqrt(e_asp) * 4.0)))
+                        ax_min = max(1, int(round((nr_dot / np.sqrt(e_asp)) * 4.0)))
+                        val = int(np.clip(round(dens * 255.0), 60, 255))
+                        cv2.ellipse(
                             nuc_dot_u8,
                             (int(round(px * 4.0)), int(round(py * 4.0))),
-                            max(1, int(round(nr_dot * 4.0))),
-                            255, -1, lineType=cv2.LINE_AA, shift=2,
+                            (ax_maj, ax_min),
+                            float(e_deg), 0.0, 360.0,
+                            val, -1, lineType=cv2.LINE_AA, shift=2,
                         )
                 nucleoli_w = _fast_blur(nuc_dot_u8.astype(np.float32) * (1.0 / 255.0), 0.55 * ws)
 
@@ -1103,13 +1113,15 @@ class ViabilitySim(DynamicVoronoiSim):
             chrom_mod = np.clip(0.88 + 0.44 * chrom_tex + 0.16 * np.clip(chrom_tex - 0.50, 0.0, 2.0), 0.30, 1.52)
             main_sig *= chrom_mod
 
-            # Shared nucleolar dimples (scaled with pyknotic shrinkage)
+            # Shared irregular nucleolar dimples (scaled with pyknotic shrinkage)
             nuc_dot_u8 = np.zeros((wh, ww), dtype=np.uint8)
+            meta_all = getattr(self, "_cell_nucleoli_meta", [])
             for idx, c, r_s in zip(main_idxs, main_centers, main_radii):
                 asp = float(self._nuc_aspect[idx])
                 ori = float(self._nuc_orient[idx])
                 co, so = np.cos(ori), np.sin(ori)
-                for ang, dist_f, rad_f in self._cell_nucleoli[idx]:
+                meta_i = meta_all[idx] if idx < len(meta_all) else None
+                for ni, (ang, dist_f, rad_f) in enumerate(self._cell_nucleoli[idx]):
                     nr_dot = rad_f * r_s
                     if nr_dot < 0.6:
                         continue
@@ -1117,13 +1129,21 @@ class ViabilitySim(DynamicVoronoiSim):
                     ly = dist_f * r_s * np.sin(ang)
                     px = c[0] + lx * co - ly * so
                     py = c[1] + lx * so + ly * co
-                    cv2.circle(
+                    if meta_i is not None and ni < len(meta_i):
+                        e_asp, e_deg, dens = meta_i[ni]
+                    else:
+                        e_asp, e_deg, dens = 1.22, 25.0 * ni, 0.85
+                    ax_maj = max(1, int(round(nr_dot * np.sqrt(e_asp) * 4.0)))
+                    ax_min = max(1, int(round((nr_dot / np.sqrt(e_asp)) * 4.0)))
+                    val = int(np.clip(round(dens * 255.0), 60, 255))
+                    cv2.ellipse(
                         nuc_dot_u8,
                         (int(round(px * 4.0)), int(round(py * 4.0))),
-                        max(1, int(round(nr_dot * 4.0))),
-                        255, -1, lineType=cv2.LINE_AA, shift=2,
+                        (ax_maj, ax_min),
+                        float(e_deg), 0.0, 360.0,
+                        val, -1, lineType=cv2.LINE_AA, shift=2,
                     )
-            nucleoli_f = _fast_blur(nuc_dot_u8.astype(np.float32) * (1.0 / 255.0), 0.40 * ws)
+            nucleoli_f = _fast_blur(nuc_dot_u8.astype(np.float32) * (1.0 / 255.0), 0.44 * ws)
             main_sig *= (1.0 - 0.52 * nucleoli_f)
 
             sig += main_sig

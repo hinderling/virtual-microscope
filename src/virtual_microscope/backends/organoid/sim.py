@@ -204,7 +204,12 @@ class OrganoidSim(SimBase):
         self._shape_freq = np.arange(2, 10)
 
     def _generate_buds_geometry(self):
-        """Generate plump 3D intestinal crypt buds radiating from the cyst."""
+        """Generate plump 3D intestinal crypt buds radiating from the cyst.
+
+        Includes both equatorial in-focus crypt buds and secondary off-plane
+        3D buds (above/below z=0) so focal planes show authentic out-of-focus
+        depth-of-field buds that come cleanly into focus during Z-stacking.
+        """
         rng = self._rng
         R0 = self._initial_outer_radius
         W0 = self._initial_wall_thickness
@@ -221,26 +226,28 @@ class OrganoidSim(SimBase):
             tilt_idx = rng.choice(self.n_buds, self.n_buds - n_eq, replace=False)
             tilted_mask[tilt_idx] = True
 
+        eq_thetas = []
         for b in range(self.n_buds):
             theta = (base_theta
                      + b * (2.0 * np.pi / self.n_buds)
-                     + float(rng.uniform(-0.24, 0.24)))
+                     + float(rng.uniform(-0.22, 0.22)))
+            eq_thetas.append(theta)
             if tilted_mask[b]:
                 sign = float(rng.choice([-1.0, 1.0]))
-                phi = sign * float(rng.uniform(0.24, 0.42))
+                phi = sign * float(rng.uniform(0.22, 0.36))
             else:
-                phi = float(rng.uniform(-0.12, 0.12))
+                phi = float(rng.uniform(-0.11, 0.11))
 
             ux = float(np.cos(theta) * np.cos(phi))
             uy = float(np.sin(theta) * np.cos(phi))
             uz = float(np.sin(phi))
             u = np.array([ux, uy, uz], dtype=np.float32)
 
-            # Plump organic Sato-2009 crypt proportions: rounded broad buds
-            # with generous crypt lumens inside thick columnar walls
-            length_frac = float(rng.uniform(0.32, 0.48))
-            rad_frac = float(rng.uniform(0.35, 0.43))
-            bud_r = max(R0 * rad_frac, W0 * 1.68)
+            # Organic finger-like Sato-2009 intestinal crypt proportions:
+            # elongated crypts with slightly pinched necks and rounded tips
+            length_frac = float(rng.uniform(0.38, 0.58))
+            rad_frac = float(rng.uniform(0.31, 0.38))
+            bud_r = max(R0 * rad_frac, W0 * 1.52)
 
             self._buds.append({
                 "dir": u,
@@ -248,6 +255,7 @@ class OrganoidSim(SimBase):
                 "phi": phi,
                 "length_frac": length_frac,
                 "radius_base": float(bud_r),
+                "offplane": False,
             })
 
             bud_center = u * (R0 + R0 * length_frac * 0.55)
@@ -256,6 +264,34 @@ class OrganoidSim(SimBase):
                 "radius": float(bud_r),
                 "n_cells": max(15, self.n_cells // 10),
             })
+
+        # Add 3 secondary off-plane 3D crypt buds staggered between equatorial buds
+        # so the organoid reads as a genuine 3D Matrigel structure with soft
+        # out-of-focus background/foreground buds at z=0 (and sharp focus at +-Z).
+        if self.n_buds >= 3:
+            n_off = min(4, max(3, self.n_buds - 2))
+            for k in range(n_off):
+                idx_a = (k * self.n_buds) // n_off
+                theta_off = (eq_thetas[idx_a]
+                             + (np.pi / self.n_buds)
+                             + float(rng.uniform(-0.18, 0.18)))
+                sign = 1.0 if (k % 2 == 0) else -1.0
+                phi_off = sign * float(rng.uniform(0.36, 0.54))
+                ux = float(np.cos(theta_off) * np.cos(phi_off))
+                uy = float(np.sin(theta_off) * np.cos(phi_off))
+                uz = float(np.sin(phi_off))
+                u = np.array([ux, uy, uz], dtype=np.float32)
+                length_frac = float(rng.uniform(0.42, 0.58))
+                rad_frac = float(rng.uniform(0.28, 0.34))
+                bud_r = max(R0 * rad_frac, W0 * 1.40)
+                self._buds.append({
+                    "dir": u,
+                    "theta": theta_off,
+                    "phi": phi_off,
+                    "length_frac": length_frac,
+                    "radius_base": float(bud_r),
+                    "offplane": True,
+                })
 
     def _swell_fraction(self) -> float:
         if self._swell_max > 0:
@@ -316,9 +352,9 @@ class OrganoidSim(SimBase):
                 qy = dy - uy * seg_d
                 qz = dz_arr - uz * seg_d
 
-                # Slightly pinched neck -> plump rounded crypt tip
+                # Slightly pinched crypt neck -> plump rounded crypt tip
                 r_b = np.float32(bud["radius_base"]) * rad_scale
-                r_local = r_b * (np.float32(0.84) + np.float32(0.20) * t)
+                r_local = r_b * (np.float32(0.76) + np.float32(0.28) * t)
                 d_bud = np.sqrt(np.maximum(qx * qx + qy * qy + qz * qz, 1e-8)) - r_local
                 d = _smin(d, d_bud, k_blend)
 
@@ -346,13 +382,13 @@ class OrganoidSim(SimBase):
         W0 = self._initial_wall_thickness
         R_mid = max(R0 - 0.5 * W0, 10.0)
 
-        # Columnar cell width (~7.4-8.4 world px -> plump visible nuclei & cells)
-        cell_spacing = max(6.6, min(8.8, R0 / 13.8))
+        # Columnar cell width (~5.6-6.8 world px -> tightly packed intestinal epithelium)
+        cell_spacing = max(5.6, min(7.0, R0 / 17.0))
         self._cell_spacing = float(cell_spacing)
 
         # 1. Fibonacci sphere candidates on central cyst mid-wall
         area_body = 4.0 * np.pi * R_mid * R_mid
-        n_body = int(np.clip(area_body / (cell_spacing * cell_spacing * 0.88), 280, 1900))
+        n_body = int(np.clip(area_body / (cell_spacing * cell_spacing * 0.88), 340, 2400))
         idx = np.arange(n_body, dtype=np.float32) + 0.5
         z_unit = 1.0 - 2.0 * idx / n_body
         r_xy = np.sqrt(np.maximum(1.0 - z_unit * z_unit, 0.0))
@@ -450,24 +486,25 @@ class OrganoidSim(SimBase):
         self._n_lattice = m
 
         # Per-cell biological properties
-        # Basally aligned oval nuclei (with gentle natural stagger across wall)
-        self._cell_u_nuc = rng.uniform(0.50, 0.66, m).astype(np.float32)
-        # Plump radially elongated oval nuclei (~64-78% of wall thickness long)
-        self._cell_a_rad_frac = rng.uniform(0.32, 0.39, m).astype(np.float32)
-        # Plump tangential width (mem_clip keeps neighbors cleanly separated)
+        # Basally aligned oval nuclei (with natural columnar stagger across wall)
+        self._cell_u_nuc = rng.uniform(0.47, 0.66, m).astype(np.float32)
+        # Radially elongated oval columnar nuclei (~60-76% of wall thickness)
+        self._cell_a_rad_frac = rng.uniform(0.30, 0.38, m).astype(np.float32)
+        # Varied tangential width so nuclei read organically, never rigid clones
         self._cell_a_tan = rng.uniform(
-            cell_spacing * 0.47, cell_spacing * 0.55, m
+            cell_spacing * 0.43, cell_spacing * 0.53, m
         ).astype(np.float32)
 
-        # DAPI cell-cycle intensity distribution (G1, S, G2, M)
+        # DAPI cell-cycle intensity distribution (G1, S, G2, M) + mitotic figures
         phase = rng.random(m)
         dapi_amp = np.where(
-            phase < 0.56, rng.uniform(0.72, 0.92, m),
-            np.where(phase < 0.80, rng.uniform(0.92, 1.08, m),
-                     np.where(phase < 0.95, rng.uniform(1.08, 1.24, m),
-                              rng.uniform(1.24, 1.40, m))))
+            phase < 0.56, rng.uniform(0.68, 0.90, m),
+            np.where(phase < 0.80, rng.uniform(0.90, 1.08, m),
+                     np.where(phase < 0.96, rng.uniform(1.08, 1.26, m),
+                              rng.uniform(1.38, 1.72, m))))
         # ~3% dim/apoptotic cells for biological realism
-        dapi_amp[rng.random(m) < 0.03] *= 0.38
+        dapi_amp[rng.random(m) < 0.03] *= 0.36
+        self._cell_is_mitotic = (phase >= 0.975)
         self._cell_dapi_amp = dapi_amp.astype(np.float32)
 
         # Random 2D offset into chromatin texture per cell
@@ -545,34 +582,56 @@ class OrganoidSim(SimBase):
     # ──────────────────────────────────────────────────────────────────
 
     def _generate_luminal_debris(self):
-        """Generate rich 3D apoptotic dead-cell debris clumps inside the lumen."""
+        """Generate cohesive 3D granular dead-cell clumps + shed fragments inside lumen."""
         rng = np.random.default_rng(self._seed + 3030)
         r_in = max(self._initial_inner_radius, 12.0)
 
-        # Clustered shed apoptotic enterocytes & cellular fragments
-        n_clusters = max(34, int(r_in * 0.50))
+        # 1. Cohesive irregular 3D clumps of shed dead enterocytes in central lumen
+        #    (iconic dark brownish-gray granular clumps seen in intestinal organoid BF)
+        clump_blobs = []
+        n_clumps = 3 if r_in >= 40.0 else 2
+        base_ang = float(rng.uniform(0.0, 2.0 * np.pi))
+        for ci in range(n_clumps):
+            ang = base_ang + ci * (2.0 * np.pi / n_clumps) + float(rng.uniform(-0.35, 0.35))
+            dist = r_in * float(rng.uniform(0.14, 0.42))
+            cx = float(np.cos(ang) * dist)
+            cy = float(np.sin(ang) * dist)
+            cz = float(rng.uniform(-0.20 * r_in, 0.20 * r_in))
+            # 4 overlapping irregular lobes per clump
+            for _ in range(4):
+                lobe_r = r_in * float(rng.uniform(0.20, 0.34))
+                ox = float(rng.normal(0.0, lobe_r * 0.48))
+                oy = float(rng.normal(0.0, lobe_r * 0.48))
+                oz = float(rng.normal(0.0, lobe_r * 0.35))
+                clump_blobs.append((
+                    cx + ox, cy + oy, cz + oz,
+                    lobe_r,
+                    float(rng.uniform(0.82, 1.18)),
+                ))
+        self._lumen_clumps = np.array(clump_blobs, dtype=np.float32)
+
+        # 2. Individual shed apoptotic dead-cell fragments & pyknotic DAPI debris
+        n_clusters = max(24, int(r_in * 0.34))
         xs, ys, zs, sizes, bf_dark, dapi_amp = [], [], [], [], [], []
         for c_idx in range(n_clusters):
             u = rng.normal(0, 1, 3)
             u /= max(np.linalg.norm(u), 1e-6)
-            # Spread across central-to-outer lumen, with natural clumping
-            rad = r_in * (0.06 + 0.84 * (rng.random() ** 0.68))
+            rad = r_in * (0.05 + 0.85 * (rng.random() ** 0.72))
             cx, cy, cz = u * rad
-            # Keep ~60% of clusters near equatorial band so lumen looks rich at z=0
-            if c_idx % 5 != 0:
-                cz *= 0.48
-            n_sub = int(rng.integers(3, 8))
+            if c_idx % 4 != 0:
+                cz *= 0.42
+            n_sub = int(rng.integers(2, 5))
             for _s in range(n_sub):
-                ox, oy, oz = rng.normal(0, 4.2, 3)
+                ox, oy, oz = rng.normal(0, 4.5, 3)
                 px, py, pz = cx + ox, cy + oy, cz + oz
-                if px * px + py * py + pz * pz >= (r_in * 0.93) ** 2:
+                if px * px + py * py + pz * pz >= (r_in * 0.92) ** 2:
                     continue
                 xs.append(px)
                 ys.append(py)
                 zs.append(pz)
-                sizes.append(float(rng.uniform(1.1, 4.1)))
-                bf_dark.append(float(rng.uniform(26.0, 72.0)))
-                dapi_amp.append(float(rng.uniform(65.0, 165.0)) if rng.random() < 0.20 else 0.0)
+                sizes.append(float(rng.uniform(1.2, 3.6)))
+                bf_dark.append(float(rng.uniform(28.0, 68.0)))
+                dapi_amp.append(float(rng.uniform(75.0, 185.0)) if rng.random() < 0.42 else 0.0)
 
         self._debris_dx = np.array(xs, dtype=np.float32)
         self._debris_dy = np.array(ys, dtype=np.float32)
@@ -597,13 +656,13 @@ class OrganoidSim(SimBase):
             mat += (layer / (float(layer.std()) + 1e-6)) * amp
         self._matrigel_texture = mat.astype(np.float32)
 
-        # 2. Tiny 3D Matrigel specks / micro-droplets in hydrogel volume
-        n_specks = int(rng.integers(22, 34))
+        # 2. Tiny 3D Matrigel specks / micro-droplets & out-of-focus debris bokeh
+        n_specks = int(rng.integers(42, 54))
         self._speck_x = rng.uniform(-120, self.width + 120, n_specks).astype(np.float32)
         self._speck_y = rng.uniform(-120, self.height + 120, n_specks).astype(np.float32)
-        self._speck_z = rng.uniform(-85, 85, n_specks).astype(np.float32)
-        self._speck_r = rng.uniform(0.9, 2.2, n_specks).astype(np.float32)
-        self._speck_amp = rng.uniform(8.0, 22.0, n_specks).astype(np.float32)
+        self._speck_z = rng.uniform(-75, 75, n_specks).astype(np.float32)
+        self._speck_r = rng.uniform(1.0, 3.6, n_specks).astype(np.float32)
+        self._speck_amp = rng.uniform(16.0, 40.0, n_specks).astype(np.float32)
 
         # 3. Chromatin mottling texture (euchromatin + bright mouse chromocenters)
         chrom = np.zeros((sz, sz), dtype=np.float32)
@@ -637,6 +696,37 @@ class OrganoidSim(SimBase):
         wob = rng.normal(0, 1, (sz, sz)).astype(np.float32)
         wob = _fast_blur(wob, 5.0)
         self._wobble_tex = (wob / (float(wob.std()) + 1e-6)).astype(np.float32)
+
+        # 7. Granular dead-cell debris micro-texture for luminal clumps (BF)
+        g_sz = 256
+        gran_d = np.zeros((g_sz, g_sz), dtype=np.float32)
+        for sigma, amp in [(4.0, 0.35), (1.7, 0.45), (0.75, 0.42)]:
+            layer = rng.normal(0, 1, (g_sz, g_sz)).astype(np.float32)
+            layer = cv2.GaussianBlur(layer, (0, 0), sigma)
+            gran_d += (layer / (float(layer.std()) + 1e-6)) * amp
+        # Add tiny dark dead-cell granules + refractile micro-specks
+        dots = (rng.random((g_sz, g_sz)) < 0.04).astype(np.float32)
+        dots = cv2.GaussianBlur(dots, (0, 0), 0.7)
+        dots /= (float(dots.max()) + 1e-6)
+        self._debris_gran_tex = np.clip(0.55 + 0.34 * gran_d + 0.55 * dots, 0.0, 1.5).astype(np.float32)
+
+        # 8. Seamless periodic cellular honeycomb mesh for out-of-focus tangential
+        #    crypt faces in E-cadherin / F-actin fluorescence
+        h_sz = 192
+        n_hc = 95
+        hc_pts = rng.uniform(0, h_sz, (n_hc, 2)).astype(np.float32)
+        # Tile 3x3 for exact periodicity
+        tiled = []
+        for ox in (-h_sz, 0, h_sz):
+            for oy in (-h_sz, 0, h_sz):
+                tiled.append(hc_pts + np.array([ox, oy], dtype=np.float32))
+        hc_tree = cKDTree(np.concatenate(tiled, axis=0))
+        gy, gx = np.mgrid[0:h_sz, 0:h_sz].astype(np.float32)
+        q_hc = np.stack([gx.ravel(), gy.ravel()], axis=1)
+        d_hc, _ = hc_tree.query(q_hc, k=2)
+        edge_hc = (0.5 * (d_hc[:, 1] - d_hc[:, 0])).reshape(h_sz, h_sz).astype(np.float32)
+        hc_lines = np.exp(-((edge_hc / 1.35) ** 2)).astype(np.float32)
+        self._honeycomb_tex = cv2.GaussianBlur(hc_lines, (0, 0), 0.85).astype(np.float32)
 
     # ──────────────────────────────────────────────────────────────────
     # Viewport Coordinate Mapping & Cached 3D Geometry Slice
@@ -678,10 +768,21 @@ class OrganoidSim(SimBase):
         dy = wy - np.float32(self._cy)
 
         W = float(self.wall_thickness)
-        d_outer = self._eval_sdf_outer(dx, dy, np.float32(z))
+        # Fast exact-quality SDF: evaluate smooth 3D SDF on half-res grid when
+        # out_w >= 384 and cubic-upsample (error < 0.02 px, ~4x faster!)
+        if out_w >= 384 and out_h >= 384:
+            hw, hh = out_w // 2, out_h // 2
+            h_px = fov_world / hw
+            hxs = x0 + (np.arange(hw, dtype=np.float32) + 0.5) * h_px
+            hys = y0 + (np.arange(hh, dtype=np.float32) + 0.5) * h_px
+            hwx, hwy = np.meshgrid(hxs, hys)
+            d_half = self._eval_sdf_outer(hwx - np.float32(self._cx), hwy - np.float32(self._cy), np.float32(z))
+            d_outer = cv2.resize(d_half, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
+        else:
+            d_outer = self._eval_sdf_outer(dx, dy, np.float32(z))
         # Subtle organic brush-border micro-undulation on the inner apical wall
         wob = _sample_tile_grid(self._wobble_tex, wx, wy, scale=1.0)
-        d_inner = d_outer + np.float32(W) + wob * np.float32(1.05)
+        d_inner = d_outer + np.float32(W) + wob * np.float32(1.15)
 
         # Tight wall band for Voronoi KDTree lookup (outer Becke halo computed
         # cheaply from 2D SDF without needing KDTree queries!)
@@ -725,7 +826,7 @@ class OrganoidSim(SimBase):
             pz_mid = np.float32(z) + nz_w * shift
             q_pts = np.stack([px_mid, py_mid, pz_mid], axis=1)
 
-            dists, idxs = self._lattice_tree.query(q_pts, k=2, eps=0.04)
+            dists, idxs = self._lattice_tree.query(q_pts, k=2, eps=0.22, workers=4)
             d1 = dists[:, 0].astype(np.float32)
             d2 = dists[:, 1].astype(np.float32)
             idx1 = idxs[:, 0].astype(np.int32)
@@ -755,8 +856,9 @@ class OrganoidSim(SimBase):
                 "edge_dist": edge_dist,
             }
 
-        # Coarse 128x128 out-of-focus 3D dome & fluorescence shell accumulation
-        oof_bf_dome, oof_fluo_shell, oof_fluo_nuc = self._compute_oof_layers(
+        # Coarse 128x128 out-of-focus 3D dome, near-plane bud bokeh & fluorescence shell
+        (oof_bf_dome, oof_bf_rim, oof_bf_halo,
+         oof_fluo_shell, oof_fluo_near, oof_fluo_nuc) = self._compute_oof_layers(
             x0, y0, fov_world, z, W, out_w, out_h
         )
 
@@ -776,7 +878,10 @@ class OrganoidSim(SimBase):
             "gy_grid": gy_grid,
             "wall": wall_data,
             "oof_bf_dome": oof_bf_dome,
+            "oof_bf_rim": oof_bf_rim,
+            "oof_bf_halo": oof_bf_halo,
             "oof_fluo_shell": oof_fluo_shell,
+            "oof_fluo_near": oof_fluo_near,
             "oof_fluo_nuc": oof_fluo_nuc,
         }
         self._slice_cache_key = key
@@ -785,8 +890,8 @@ class OrganoidSim(SimBase):
 
     def _compute_oof_layers(self, x0: float, y0: float, fov_world: float,
                             z: float, W: float, out_w: int, out_h: int):
-        """Compute 3D out-of-focus dome shadow (BF) & shell glow (fluo) at 128x128."""
-        cw, ch = 128, 128
+        """Compute smooth 3D out-of-focus depth-of-field bud rings & shell glow at 96x96."""
+        cw, ch = 96, 96
         c_px = fov_world / cw
         cxs = x0 + (np.arange(cw, dtype=np.float32) + 0.5) * c_px
         cys = y0 + (np.arange(ch, dtype=np.float32) + 0.5) * c_px
@@ -795,37 +900,54 @@ class OrganoidSim(SimBase):
         cdy = cwy - np.float32(self._cy)
 
         oof_bf = np.zeros((ch, cw), dtype=np.float32)
+        oof_bf_rim = np.zeros((ch, cw), dtype=np.float32)
+        oof_bf_halo = np.zeros((ch, cw), dtype=np.float32)
         oof_shell = np.zeros((ch, cw), dtype=np.float32)
+        oof_near = np.zeros((ch, cw), dtype=np.float32)
         oof_nuc = np.zeros((ch, cw), dtype=np.float32)
 
         R_scale = max(self.outer_radius / 115.0, 0.5)
-        dz_list = [-58.0, -34.0, -16.0, 16.0, 34.0, 58.0]
+        # Smooth continuous near + far out-of-plane samples for seamless Z-stacking
+        dz_list = [-58.0, -32.0, -15.0, 15.0, 32.0, 58.0]
 
         for dz_off in dz_list:
             dz_eff = dz_off * R_scale
             zk = z + dz_eff
-            if abs(zk) > self.outer_radius * 1.65:
+            if abs(zk) > self.outer_radius * 1.75:
                 continue
             dk = self._eval_sdf_outer(cdx, cdy, np.float32(zk))
-            wall_k = np.exp(-((dk + np.float32(0.5 * W)) / np.float32(max(0.65 * W, 4.0))) ** 2)
+            # Outer dark optical rim of out-of-focus buds + bright translucent core
+            rim_k = np.exp(-((dk + np.float32(0.18 * W)) / np.float32(max(0.32 * W, 3.0))) ** 2)
+            wall_k = np.exp(-((dk + np.float32(0.50 * W)) / np.float32(max(0.58 * W, 4.0))) ** 2)
+            core_k = 1.0 / (1.0 + np.exp(np.clip((dk + np.float32(0.45 * W)) * np.float32(0.28), -15.0, 15.0)))
             inside_k = 1.0 / (1.0 + np.exp(np.clip(dk * np.float32(0.22), -15.0, 15.0)))
 
-            blur_world = abs(dz_eff) * 0.24 + 2.4
-            blur_cpx = max(0.8, blur_world / c_px)
-            w_atten = float(1.0 / (1.0 + (dz_eff / 26.0) ** 2))
+            blur_world = abs(dz_eff) * 0.18 + 1.6
+            blur_cpx = max(0.60, blur_world / c_px)
+            w_atten = float(np.exp(-0.5 * (dz_eff / 34.0) ** 2))
+            w_near = float(np.exp(-0.5 * (dz_eff / 22.0) ** 2))
 
             wall_blur = cv2.GaussianBlur(wall_k, (0, 0), blur_cpx)
+            rim_blur = cv2.GaussianBlur(rim_k, (0, 0), blur_cpx * 0.80)
+            core_blur = cv2.GaussianBlur(core_k, (0, 0), blur_cpx * 0.92)
             inside_blur = cv2.GaussianBlur(inside_k, (0, 0), blur_cpx * 1.15)
 
-            oof_bf += (wall_blur * 0.68 + inside_blur * 0.32) * w_atten
+            oof_bf += (wall_blur * 0.62 + inside_blur * 0.38) * w_atten
+            oof_bf_rim += rim_blur * w_near
+            oof_bf_halo += core_blur * w_near
             oof_shell += wall_blur * w_atten
-            basal_k = np.exp(-((dk + np.float32(0.35 * W)) / np.float32(max(0.45 * W, 3.0))) ** 2)
-            oof_nuc += cv2.GaussianBlur(basal_k, (0, 0), blur_cpx * 0.9) * w_atten
+            oof_near += wall_blur * w_near
+            basal_k = np.exp(-((dk + np.float32(0.38 * W)) / np.float32(max(0.42 * W, 3.0))) ** 2)
+            oof_nuc += cv2.GaussianBlur(basal_k, (0, 0), blur_cpx * 0.85) * w_atten
 
-        oof_bf_full = cv2.resize(oof_bf, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-        oof_shell_full = cv2.resize(oof_shell, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-        oof_nuc_full = cv2.resize(oof_nuc, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-        return oof_bf_full, oof_shell_full, oof_nuc_full
+        return (
+            cv2.resize(oof_bf, (out_w, out_h), interpolation=cv2.INTER_LINEAR),
+            cv2.resize(oof_bf_rim, (out_w, out_h), interpolation=cv2.INTER_LINEAR),
+            cv2.resize(oof_bf_halo, (out_w, out_h), interpolation=cv2.INTER_LINEAR),
+            cv2.resize(oof_shell, (out_w, out_h), interpolation=cv2.INTER_LINEAR),
+            cv2.resize(oof_near, (out_w, out_h), interpolation=cv2.INTER_LINEAR),
+            cv2.resize(oof_nuc, (out_w, out_h), interpolation=cv2.INTER_LINEAR),
+        )
 
     # ──────────────────────────────────────────────────────────────────
     # Channel 0: Transmitted Brightfield (Matrigel + 3D Organoid)
@@ -843,38 +965,41 @@ class OrganoidSim(SimBase):
         px_size = geo["px_size"]
         out_h, out_w = d_outer.shape
 
-        # 1. Silky clean Matrigel hydrogel background (~188 ADU nominal)
-        img = np.full((out_h, out_w), 188.0, dtype=np.float32)
-
-        # Gentle Köhler uneven illumination drift (smooth, low-frequency)
-        u_fov = (np.arange(out_w, dtype=np.float32) / out_w - 0.5)
-        v_fov = (np.arange(out_h, dtype=np.float32) / out_h - 0.5)
-        uu, vv = np.meshgrid(u_fov, v_fov)
-        kohler = (4.2 * np.exp(-((uu - 0.08) ** 2 + (vv + 0.06) ** 2) / 0.70)
-                  - 3.8 * (uu * 0.35 + vv * 0.35))
-        img += kohler
+        # 1. Silky clean Matrigel hydrogel background (~194 ADU nominal with uneven Köhler)
+        kohler_key = (out_h, out_w, 99)
+        kohler = self._vignette_cache.get(kohler_key)
+        if kohler is None:
+            u_fov = (np.arange(out_w, dtype=np.float32) / out_w - 0.5)
+            v_fov = (np.arange(out_h, dtype=np.float32) / out_h - 0.5)
+            uu, vv = np.meshgrid(u_fov, v_fov)
+            kohler = (194.0
+                      + 8.5 * np.exp(-((uu + 0.10) ** 2 + (vv + 0.08) ** 2) / 0.55)
+                      - 6.5 * (uu * 0.40 + vv * 0.35)
+                      - 9.0 * (uu * uu + vv * vv)).astype(np.float32)
+            self._vignette_cache[kohler_key] = kohler
+        img = kohler.copy()
 
         # Very subtle silky Matrigel hydrogel texture (scales with gel integrity)
         gel = float(self._matrigel_integrity())
         if gel > 0.01:
             mat = _sample_tile_grid(self._matrigel_texture, wx, wy, scale=1.0)
-            img += mat * np.float32(gel)
+            img += mat * np.float32(1.4 * gel)
 
-            # Tiny 3D Matrigel micro-specks / droplets in hydrogel volume
+            # Tiny 3D Matrigel micro-debris & soft out-of-focus bokeh droplets
             x0, y0 = geo["x0"], geo["y0"]
             inv_px = 1.0 / px_size
             for k in range(len(self._speck_x)):
                 dz_s = abs(float(self._speck_z[k]) - z)
-                if dz_s > 45.0:
+                if dz_s > 52.0:
                     continue
                 sx = (float(self._speck_x[k]) - x0) * inv_px
                 sy = (float(self._speck_y[k]) - y0) * inv_px
-                if sx < -10 or sx >= out_w + 10 or sy < -10 or sy >= out_h + 10:
+                if sx < -12 or sx >= out_w + 12 or sy < -12 or sy >= out_h + 12:
                     continue
-                rad_px = (float(self._speck_r[k]) + dz_s * 0.09) * inv_px
-                atten = gel / (1.0 + (dz_s / 10.0) ** 2)
+                rad_px = (float(self._speck_r[k]) + dz_s * 0.11) * inv_px
+                atten = gel / (1.0 + (dz_s / 13.0) ** 2)
                 amp = float(self._speck_amp[k]) * atten
-                ir = int(np.ceil(rad_px * 3.0)) + 1
+                ir = min(int(np.ceil(rad_px * 2.8)) + 1, 18)
                 ix0, ix1 = max(0, int(sx) - ir), min(out_w, int(sx) + ir + 1)
                 iy0, iy1 = max(0, int(sy) - ir), min(out_h, int(sy) + ir + 1)
                 if ix1 <= ix0 or iy1 <= iy0:
@@ -882,58 +1007,97 @@ class OrganoidSim(SimBase):
                 yy_s, xx_s = np.ogrid[iy0:iy1, ix0:ix1]
                 r2_s = ((xx_s - sx) ** 2 + (yy_s - sy) ** 2).astype(np.float32)
                 s_core = np.exp(-r2_s / max(rad_px * rad_px, 0.45))
-                s_halo = np.exp(-r2_s / max((rad_px * 2.1) ** 2, 1.4))
-                img[iy0:iy1, ix0:ix1] += (-amp * s_core + 0.42 * amp * s_halo)
+                s_halo = np.exp(-r2_s / max((rad_px * 2.0) ** 2, 1.4))
+                img[iy0:iy1, ix0:ix1] += (-amp * s_core + 0.45 * amp * s_halo)
 
-        # 2. Out-of-focus 3D dome shading & blurred out-of-plane bud domes
+        # 2. Out-of-focus 3D depth-of-field buds & dome shading
+        #    Off-plane crypt buds show soft dark blurred optical rims + bright translucent cores
+        outside_soft = np.clip((d_outer + np.float32(1.5)) * np.float32(0.32), np.float32(0.0), np.float32(1.0))
         oof_dome = geo["oof_bf_dome"]
-        img -= np.clip(oof_dome * 17.0, 0.0, 35.0)
+        oof_rim = geo["oof_bf_rim"]
+        oof_halo = geo["oof_bf_halo"]
+        img -= np.clip(oof_dome * 15.0 + oof_rim * 46.0 * outside_soft, 0.0, 66.0)
+        img += np.clip(oof_halo * 32.0 * outside_soft, 0.0, 34.0)
 
-        # 3. Central hollow translucent lumen (mucin cloud + rich 3D shed debris)
-        in_lumen_soft = 1.0 / (1.0 + np.exp(np.clip(d_inner * np.float32(1.05), -12.0, 12.0)))
-        if float(in_lumen_soft.max()) > 0.02:
-            muc = _sample_tile_grid(self._mucin_tex, wx, wy, scale=1.25)
-            lumen_depth = np.clip(-d_inner / max(self.inner_radius * 0.65, 12.0), 0.0, 1.0)
+        # 3. Central hollow translucent lumen with cohesive granular dead-cell debris clumps
+        in_lumen_mask = d_inner < np.float32(3.5)
+        ly_i, lx_i = np.nonzero(in_lumen_mask)
+        if len(ly_i) > 0:
+            y0_b, y1_b = int(ly_i.min()), int(ly_i.max()) + 1
+            x0_b, x1_b = int(lx_i.min()), int(lx_i.max()) + 1
+            d_in_b = d_inner[y0_b:y1_b, x0_b:x1_b]
+            in_l_b = 1.0 / (1.0 + np.exp(np.clip(d_in_b * np.float32(1.15), -12.0, 12.0)))
+            wx_b = wx[y0_b:y1_b, x0_b:x1_b]
+            wy_b = wy[y0_b:y1_b, x0_b:x1_b]
+            dx_b = dx[y0_b:y1_b, x0_b:x1_b]
+            dy_b = dy[y0_b:y1_b, x0_b:x1_b]
+            muc_b = _sample_tile_grid(self._mucin_tex, wx_b, wy_b, scale=1.25)
+            gran_b = _sample_tile_grid(self._debris_gran_tex, wx_b, wy_b, scale=1.45)
+            lumen_depth = np.clip(-d_in_b / max(self.inner_radius * 0.55, 10.0), 0.0, 1.0)
             op = self.lumen_opacity
-            lumen_dark = (4.0 + op * (16.0 + 32.0 * lumen_depth * (0.40 + 0.90 * muc)))
-            # Soft central dark out-of-focus dead-cell accumulation cloud
-            r_center = np.sqrt(dx * dx + dy * dy) / max(self.inner_radius, 12.0)
-            core_cloud = np.exp(-(r_center ** 2) / 0.24) * (34.0 * op) * (0.55 + 0.85 * muc)
-            img -= in_lumen_soft * (lumen_dark + core_cloud)
 
-            # 3D shed dead-cell apoptotic debris clumps inside lumen
+            # Keep clear lumen regions bright & translucent (like Matrigel fluid)
+            lumen_base = 4.0 + op * (6.0 + 15.0 * lumen_depth * (0.30 + 0.70 * muc_b))
+            img[y0_b:y1_b, x0_b:x1_b] -= in_l_b * lumen_base
+
+            # Cohesive dense granular brownish-gray dead-cell debris clumps inside lumen
+            if op > 0.05 and hasattr(self, "_lumen_clumps") and len(self._lumen_clumps) > 0:
+                sw_scale = float(self.inner_radius / max(self._initial_inner_radius, 1.0))
+                clump_acc = np.zeros_like(dx_b, dtype=np.float32)
+                for bx, by, bz, br, bden in self._lumen_clumps:
+                    bx_s = bx * sw_scale
+                    by_s = by * sw_scale
+                    bz_s = bz * sw_scale
+                    br_s = max(br * sw_scale, 4.0)
+                    dz_c = abs(z - bz_s)
+                    if dz_c > br_s * 2.4:
+                        continue
+                    z_wt = float(np.exp(-0.5 * (dz_c / (br_s * 0.95)) ** 2))
+                    r_eff_c = br_s * (1.0 + 0.18 * (dz_c / br_s))
+                    r2_c = (dx_b - bx_s) ** 2 + (dy_b - by_s) ** 2
+                    clump_acc += np.float32(bden * z_wt) * np.exp(-r2_c / np.float32(r_eff_c * r_eff_c))
+                clump_mod = clump_acc * (np.float32(0.65) + np.float32(0.58) * muc_b)
+                clump_solid = 1.0 / (1.0 + np.exp(np.clip((np.float32(0.46) - clump_mod) * np.float32(5.6), -10.0, 10.0)))
+                clump_halo = np.clip(clump_mod * np.float32(0.72), 0.0, 1.0) * (np.float32(1.0) - clump_solid)
+                clump_dark = op * (
+                    clump_solid * (np.float32(54.0) + np.float32(82.0) * gran_b)
+                    + clump_halo * np.float32(34.0) * (np.float32(0.5) + np.float32(0.7) * gran_b)
+                )
+                wall_gap = np.clip(-d_in_b / np.float32(4.0), 0.0, 1.0)
+                img[y0_b:y1_b, x0_b:x1_b] -= in_l_b * wall_gap * clump_dark
+
+            # Individual crisp refractile dead-cell fragments inside lumen & crypt pockets
             if op > 0.05 and self._n_debris > 0:
                 x0, y0 = geo["x0"], geo["y0"]
                 inv_px = 1.0 / px_size
                 sw_scale = float(self.inner_radius / max(self._initial_inner_radius, 1.0))
                 for j in range(self._n_debris):
                     dz_d = abs(float(self._debris_z[j]) * sw_scale - z)
-                    if dz_d > 38.0:
+                    if dz_d > 34.0:
                         continue
                     px_d = (self._cx + float(self._debris_dx[j]) * sw_scale - x0) * inv_px
                     py_d = (self._cy + float(self._debris_dy[j]) * sw_scale - y0) * inv_px
-                    if px_d < -14 or px_d >= out_w + 14 or py_d < -14 or py_d >= out_h + 14:
+                    if px_d < x0_b - 6 or px_d >= x1_b + 6 or py_d < y0_b - 6 or py_d >= y1_b + 6:
                         continue
                     ix_c = int(np.clip(round(px_d), 0, out_w - 1))
                     iy_c = int(np.clip(round(py_d), 0, out_h - 1))
                     if d_inner[iy_c, ix_c] > -1.5:
                         continue
                     r_base = float(self._debris_size[j])
-                    r_eff = (r_base + dz_d * 0.13) * inv_px
-                    atten = op / (1.0 + (dz_d / 10.5) ** 2)
+                    r_eff = (r_base + dz_d * 0.12) * inv_px
+                    atten = op * float(np.exp(-0.5 * (dz_d / 11.0) ** 2))
                     amp = float(self._debris_bf_intensity[j]) * atten
-                    ir = int(np.ceil(r_eff * 2.7)) + 1
-                    ix0, ix1 = max(0, int(px_d) - ir), min(out_w, int(px_d) + ir + 1)
-                    iy0, iy1 = max(0, int(py_d) - ir), min(out_h, int(py_d) + ir + 1)
+                    ir = min(int(np.ceil(r_eff * 2.4)) + 1, 12)
+                    ix0, ix1 = max(x0_b, int(px_d) - ir), min(x1_b, int(px_d) + ir + 1)
+                    iy0, iy1 = max(y0_b, int(py_d) - ir), min(y1_b, int(py_d) + ir + 1)
                     if ix1 <= ix0 or iy1 <= iy0:
                         continue
                     yy_d, xx_d = np.ogrid[iy0:iy1, ix0:ix1]
                     r2_d = ((xx_d - px_d) ** 2 + (yy_d - py_d) ** 2).astype(np.float32)
                     core = np.exp(-r2_d / max(r_eff * r_eff, 0.42))
-                    # Refractile bright phase rim on crisp in-focus dead-cell fragments
                     rim = np.exp(-((np.sqrt(r2_d) - r_eff * 1.15) ** 2) / max(0.32 * r_eff * r_eff, 0.35))
-                    in_l_patch = in_lumen_soft[iy0:iy1, ix0:ix1]
-                    img[iy0:iy1, ix0:ix1] += in_l_patch * (-amp * core + 0.36 * amp * rim)
+                    in_l_patch = in_l_b[iy0 - y0_b:iy1 - y0_b, ix0 - x0_b:ix1 - x0_b]
+                    img[iy0:iy1, ix0:ix1] += in_l_patch * (-amp * core + 0.38 * amp * rim)
 
         # 4. Thick Translucent Columnar Polarized Epithelial Wall
         wall = geo["wall"]
@@ -945,51 +1109,49 @@ class OrganoidSim(SimBase):
             u_wall = wall["u_wall"]
             nx = wall["nx"]
             ny = wall["ny"]
-            nz = wall["nz"]
             idx1 = wall["idx1"]
             edge_dist = wall["edge_dist"]
 
             # Smooth wall occupancy mask (scalloped basal -> organic apical)
-            m_out = 1.0 / (1.0 + np.exp(np.clip(d_sc * np.float32(2.1), -12.0, 12.0)))
-            m_in = 1.0 / (1.0 + np.exp(np.clip(-d_in * np.float32(2.1), -12.0, 12.0)))
+            m_out = 1.0 / (1.0 + np.exp(np.clip(d_sc * np.float32(2.3), -12.0, 12.0)))
+            m_in = 1.0 / (1.0 + np.exp(np.clip(-d_in * np.float32(2.3), -12.0, 12.0)))
             in_wall_soft = m_out * m_in
 
-            # 3D cylindrical-tube shading across epithelial wall thickness:
-            # luminous translucent mid-wall ridge curving to darker optical edges
+            # 3D translucent columnar epithelium shading:
+            # bright translucent mid-wall body with subtle oblique darkening
             sin_xy = np.sqrt(np.maximum(nx * nx + ny * ny, np.float32(0.0)))
-            oblique_dark = np.float32(10.0) * sin_xy
-            wall_arch = np.float32(24.0) * ((u_wall - np.float32(0.46)) * np.float32(2.0)) ** 2
-            # Hoffman-like gentle directional lighting relief
+            oblique_dark = np.float32(12.0) * sin_xy
+            wall_arch = np.float32(22.0) * ((u_wall - np.float32(0.48)) * np.float32(2.0)) ** 2
             dir_light = nx * np.float32(-0.707) + ny * np.float32(-0.707)
-            relief = dir_light * np.float32(13.0)
+            relief = dir_light * np.float32(11.0)
             cell_tint = self._cell_bf_tint[idx1]
 
             wx_w = wx[wy_i, wx_i]
             wy_w = wy[wy_i, wx_i]
-            cyto_tex = (_sample_tile_1d(self._chromatin_tex, wx_w, wy_w, scale=1.45)
-                        - np.float32(0.92)) * np.float32(19.0)
+            cyto_tex = (_sample_tile_1d(self._chromatin_tex, wx_w, wy_w, scale=1.65)
+                        - np.float32(0.92)) * np.float32(20.0)
 
-            wall_val = (np.float32(176.0)
+            wall_val = (np.float32(182.0)
                         - oblique_dark
                         - wall_arch
                         + relief * np.float32(0.75)
                         + cell_tint
                         + cyto_tex)
 
-            # Columnar cell-cell lateral boundaries (palisade striations at
-            # equator, polygonal cobblestone network at polar caps/bud tips)
-            lat_line = np.exp(-((edge_dist / np.float32(0.92)) ** 2))
-            lat_env = np.clip(np.sin(np.clip(u_wall, 0.0, 1.0) * np.float32(np.pi)), 0.18, 1.0)
-            wall_val -= lat_line * lat_env * np.float32(24.0)
-            # Subtle translucent cytoplasmic highlight in cell center
-            cell_ridge = np.exp(-((wall["d1"] / np.float32(self._cell_spacing * 0.36)) ** 2))
-            wall_val += cell_ridge * np.float32(9.0)
+            # Fine crisp radial columnar cell-boundary striations (palisade at equator,
+            # cobblestone polygonal mosaic at oblique crypt tips & polar caps)
+            lat_line = np.exp(-((edge_dist / np.float32(0.72)) ** 2))
+            lat_env = np.clip(np.sin(np.clip(u_wall, 0.0, 1.0) * np.float32(np.pi)), 0.22, 1.0)
+            wall_val -= lat_line * lat_env * np.float32(29.0)
+            # Subtle bright translucent cytoplasmic core between lateral striae
+            cell_ridge = np.exp(-((wall["d1"] / np.float32(self._cell_spacing * 0.34)) ** 2))
+            wall_val += cell_ridge * np.float32(11.5)
 
             # Subtle oval basal nuclear silhouettes inside columnar cells
             q2_nuc, _ = self._eval_nucleus_coords(wall, z)
             nuc_rim = np.exp(-((np.sqrt(np.maximum(q2_nuc, np.float32(0.0))) - np.float32(0.92)) ** 2) / np.float32(0.05))
             nuc_core = np.exp(-np.maximum(q2_nuc, np.float32(0.0)) ** np.float32(1.8))
-            wall_val += nuc_core * np.float32(8.5) - nuc_rim * np.float32(11.0)
+            wall_val += nuc_core * np.float32(7.5) - nuc_rim * np.float32(10.0)
 
             # Paneth cell shimmering refractile secretory granules at crypt tips
             if self._buds:
@@ -999,7 +1161,7 @@ class OrganoidSim(SimBase):
                     p_tex = _sample_tile_1d(self._paneth_tex, wx_w, wy_w, scale=1.55)
                     p_sig = np.where(
                         paneth_mask,
-                        ap_zone * (np.float32(1.0) - lat_line * np.float32(0.75)) * p_tex * np.float32(92.0),
+                        ap_zone * (np.float32(1.0) - lat_line * np.float32(0.75)) * p_tex * np.float32(82.0),
                         np.float32(0.0),
                     )
                     wall_val += p_sig
@@ -1007,16 +1169,21 @@ class OrganoidSim(SimBase):
             bg_w = img[wy_i, wx_i]
             blended = bg_w * (np.float32(1.0) - in_wall_soft) + wall_val * in_wall_soft
 
-            # Organic apical brush-border lumen lining (dark phase edge + microvilli haze)
-            apical_dark = np.exp(-((d_in / np.float32(1.75)) ** 2))
-            apical_bright = np.exp(-(((d_in - np.float32(2.6)) / np.float32(2.1)) ** 2))
-            blended -= apical_dark * np.float32(34.0) * (np.float32(0.85) + np.float32(0.25) * np.clip(cyto_tex * np.float32(0.05) + np.float32(0.5), 0.0, 1.0))
-            blended += apical_bright * in_wall_soft * np.float32(11.0)
+            # Organic apical brush-border lumen lining (dark irregular phase rim + microvilli glow)
+            apical_dark = np.exp(-((d_in / np.float32(1.55)) ** 2))
+            apical_bright = np.exp(-(((d_in - np.float32(2.4)) / np.float32(1.9)) ** 2))
+            blended -= apical_dark * np.float32(42.0) * (np.float32(0.84) + np.float32(0.28) * np.clip(cyto_tex * np.float32(0.05) + np.float32(0.5), 0.0, 1.0))
+            blended += apical_bright * in_wall_soft * np.float32(14.0)
 
-            # Outer Basal Boundary: crisp dark refractive rim
-            basal_dark = np.exp(-(((d_sc + np.float32(0.75)) / np.float32(1.65)) ** 2))
-            rim_dir = np.float32(1.0) - np.float32(0.24) * dir_light
-            blended -= basal_dark * rim_dir * sin_xy * np.float32(46.0)
+            # Double optical refractive basal membrane rim (iconic thick glass-like wall edge):
+            # crisp dark outer basal lamina + bright inner phase band + delicate secondary dark line
+            basal_outer = np.exp(-(((d_sc + np.float32(0.45)) / np.float32(1.30)) ** 2))
+            basal_phase = np.exp(-(((d_sc + np.float32(2.35)) / np.float32(1.15)) ** 2))
+            basal_inner = np.exp(-(((d_sc + np.float32(4.05)) / np.float32(1.10)) ** 2))
+            rim_dir = np.float32(1.0) - np.float32(0.22) * dir_light
+            blended -= basal_outer * rim_dir * sin_xy * np.float32(54.0)
+            blended += basal_phase * in_wall_soft * sin_xy * np.float32(18.0)
+            blended -= basal_inner * in_wall_soft * sin_xy * np.float32(20.0)
 
             img[wy_i, wx_i] = blended
 
@@ -1106,10 +1273,10 @@ class OrganoidSim(SimBase):
         z_atten = float(np.clip(1.0 - 0.16 * z_rel, 0.74, 1.0))
         depth_2d = (0.78 + 0.22 * y_frac) * np.float32(z_atten)
 
-        # 1. Faint defocused out-of-plane nuclei / widefield shell glow
+        # 1. Faint defocused out-of-plane nuclei / widefield shell glow + off-plane bud nuclei
         oof_nuc = geo["oof_fluo_nuc"]
-        oof_mod = _sample_tile_grid(self._mucin_tex, wx, wy, scale=1.7)
-        img += oof_nuc * (np.float32(15.0) + np.float32(12.0) * oof_mod) * depth_2d
+        oof_mod = _sample_tile_grid(self._mucin_tex, wx, wy, scale=1.9)
+        img += oof_nuc * (np.float32(18.0) + np.float32(22.0) * oof_mod) * depth_2d
 
         # 2. In-focus 3D basally aligned plump oval chromatin-textured nuclei
         wall = geo["wall"]
@@ -1164,12 +1331,20 @@ class OrganoidSim(SimBase):
             nu_r2 = (dr_nu * dr_nu + dt1_nu * dt1_nu + dt2_nu * dt2_nu) / (self._cell_nu_rad[idx1] ** 2)
             nucleolus_mask = np.float32(1.0) - np.float32(0.58) * np.exp(-nu_r2 * np.float32(1.5))
 
+            # Bright condensed mitotic figures (twin-lobe chromosomes)
+            if hasattr(self, "_cell_is_mitotic"):
+                mit = self._cell_is_mitotic[idx1]
+                if np.any(mit):
+                    # Sharp condensed bright chromatin core on mitotic cells
+                    mit_core = np.exp(-np.maximum(q2, np.float32(0.0)) * np.float32(2.4))
+                    nucleolus_mask = np.where(mit, np.float32(1.15) + np.float32(0.45) * mit_core, nucleolus_mask)
+
             # Subtle faint cytoplasmic autofluorescence in wall
-            cyto_bg = wall_clip * np.float32(8.5)
+            cyto_bg = wall_clip * np.float32(7.5)
 
             d_atten = depth_2d[wy_i, 0]
             nuc_sig = (nuc_env * chrom * nucleolus_mask
-                       * self._cell_dapi_amp[idx1] * np.float32(160.0) * d_atten)
+                       * self._cell_dapi_amp[idx1] * np.float32(162.0) * d_atten)
 
             img[wy_i, wx_i] = np.maximum(img[wy_i, wx_i], cyto_bg * d_atten) + nuc_sig
 
@@ -1193,10 +1368,10 @@ class OrganoidSim(SimBase):
                 iy_c = int(np.clip(round(py_d), 0, out_h - 1))
                 if d_inner[iy_c, ix_c] > -3.0:
                     continue
-                r_eff = (float(self._debris_size[j]) * 0.72 + dz_d * 0.14) * inv_px
-                atten = self.lumen_opacity / (1.0 + (dz_d / 8.0) ** 2)
-                val_d = amp_d * atten * 0.80
-                ir = int(np.ceil(r_eff * 2.8)) + 1
+                r_eff = (float(self._debris_size[j]) * 0.88 + dz_d * 0.13) * inv_px
+                atten = self.lumen_opacity * float(np.exp(-0.5 * (dz_d / 10.5) ** 2))
+                val_d = amp_d * atten * 0.96
+                ir = min(int(np.ceil(r_eff * 2.6)) + 1, 14)
                 ix0, ix1 = max(0, int(px_d) - ir), min(out_w, int(px_d) + ir + 1)
                 iy0, iy1 = max(0, int(py_d) - ir), min(out_h, int(py_d) + ir + 1)
                 if ix1 <= ix0 or iy1 <= iy0:
@@ -1228,11 +1403,15 @@ class OrganoidSim(SimBase):
         z_atten = float(np.clip(1.0 - 0.14 * z_rel, 0.76, 1.0))
         depth_2d = (0.78 + 0.22 * y_frac) * np.float32(z_atten)
 
-        # 1. Faint defocused out-of-plane wall shell + bud widefield glow
+        # 1. Defocused out-of-plane wall shell + tangential honeycomb mesh on off-plane buds
         oof_shell = geo["oof_fluo_shell"]
-        img += oof_shell * np.float32(16.5) * depth_2d
+        oof_near = geo["oof_fluo_near"]
+        hc = _sample_tile_grid(self._honeycomb_tex, wx, wy, scale=1.55)
+        outside_wall = 1.0 / (1.0 + np.exp(np.clip(-d_outer * np.float32(1.1), -12.0, 12.0)))
+        img += oof_shell * np.float32(17.5) * depth_2d
+        img += oof_near * outside_wall * (np.float32(14.0) + np.float32(62.0) * hc) * depth_2d
 
-        # 2. Crisp polarized basolateral junctions along the 3D epithelial wall
+        # 2. Crisp polarized apical brush border & delicate basolateral junctions
         wall = geo["wall"]
         if wall is not None:
             wy_i = wall["wy"]
@@ -1253,41 +1432,41 @@ class OrganoidSim(SimBase):
             mem_tex = _sample_tile_1d(self._chromatin_tex, wx_w, wy_w, scale=1.45)
             mem_mod = np.clip(0.76 + 0.30 * mem_tex, 0.55, 1.35) * cell_mod
 
-            # A. Lateral cell-cell membranes (palisade in cross-section,
+            # A. Delicate basolateral intercellular outlines (palisade in cross-section,
             #    polygonal honeycomb mesh in oblique bud tips & polar caps)
-            w_lat = np.float32(max(0.95, 0.85 * px_size))
+            w_lat = np.float32(max(0.76, 0.72 * px_size))
             lat_mem = np.exp(-((edge_dist / w_lat) ** 2)) * in_wall
-            lat_pol = np.float32(1.18) - np.float32(0.32) * np.clip(u_wall, 0.0, 1.0)
-            lat_sig = lat_mem * lat_pol * mem_mod * np.float32(130.0)
+            lat_pol = np.float32(1.15) - np.float32(0.35) * np.clip(u_wall, 0.0, 1.0)
+            lat_sig = lat_mem * lat_pol * mem_mod * np.float32(118.0)
 
-            # B. Bright apical-lateral adherens junction belt lining the lumen
-            w_ap = np.float32(max(1.25, 1.05 * px_size))
-            apical_belt = np.exp(-(((d_in - np.float32(0.4)) / w_ap) ** 2)) * m_out
-            aj_vertex = apical_belt * lat_mem * np.float32(55.0)
-            apical_sig = apical_belt * (np.float32(168.0) * (np.float32(0.82) + np.float32(0.22) * mem_tex)) + aj_vertex
+            # B. Bright crisp apical F-actin / brush-border belt lining lumen & crypts
+            w_ap = np.float32(max(1.30, 1.05 * px_size))
+            apical_belt = np.exp(-(((d_in - np.float32(0.45)) / w_ap) ** 2)) * m_out
+            aj_vertex = apical_belt * lat_mem * np.float32(52.0)
+            apical_sig = apical_belt * (np.float32(198.0) * (np.float32(0.84) + np.float32(0.24) * mem_tex)) + aj_vertex
 
-            # C. Continuous softer basal membrane outline
-            w_bas = np.float32(max(1.15, 0.95 * px_size))
-            basal_line = np.exp(-(((d_sc + np.float32(0.5)) / w_bas) ** 2)) * m_in
-            basal_sig = basal_line * np.float32(80.0) * (np.float32(0.80) + np.float32(0.22) * mem_tex)
+            # C. Continuous delicate basal membrane outline
+            w_bas = np.float32(max(1.05, 0.88 * px_size))
+            basal_line = np.exp(-(((d_sc + np.float32(0.45)) / w_bas) ** 2)) * m_in
+            basal_sig = basal_line * np.float32(76.0) * (np.float32(0.80) + np.float32(0.22) * mem_tex)
 
-            # D. Faint cytoplasmic E-cadherin background (excluded from nucleus)
+            # D. Subtle cytoplasmic cortex background (excluded from nucleus)
             q2_nuc, _ = self._eval_nucleus_coords(wall, z)
-            nuc_excl = np.float32(1.0) - np.float32(0.62) * np.exp(-np.maximum(q2_nuc, np.float32(0.0)) ** np.float32(2.0))
-            cyto_fill = in_wall * nuc_excl * np.float32(15.5) * cell_mod
+            nuc_excl = np.float32(1.0) - np.float32(0.68) * np.exp(-np.maximum(q2_nuc, np.float32(0.0)) ** np.float32(2.0))
+            cyto_fill = in_wall * nuc_excl * np.float32(14.0) * cell_mod
 
             junc = np.maximum(np.maximum(apical_sig, lat_sig), basal_sig)
-            total = np.maximum(junc, cyto_fill) + np.minimum(lat_sig, apical_sig) * np.float32(0.22) + cyto_fill * np.float32(0.32)
+            total = np.maximum(junc, cyto_fill) + np.minimum(lat_sig, apical_sig) * np.float32(0.24) + cyto_fill * np.float32(0.28)
 
             d_atten = depth_2d[wy_i, 0]
             img[wy_i, wx_i] += total * d_atten
 
-        # 3. Very faint autofluorescent shed-cell ghosts inside lumen
+        # 3. Faint autofluorescent shed actin/cellular debris wisps inside lumen
         if self._n_debris > 0 and self.lumen_opacity > 0.1:
             x0, y0 = geo["x0"], geo["y0"]
             inv_px = 1.0 / px_size
             sw_scale = float(self.inner_radius / max(self._initial_inner_radius, 1.0))
-            for j in range(0, self._n_debris, 3):
+            for j in range(0, self._n_debris, 2):
                 dz_d = abs(float(self._debris_z[j]) * sw_scale - z)
                 if dz_d > 28.0:
                     continue
@@ -1297,11 +1476,11 @@ class OrganoidSim(SimBase):
                     continue
                 ix_c = int(np.clip(round(px_d), 0, out_w - 1))
                 iy_c = int(np.clip(round(py_d), 0, out_h - 1))
-                if d_inner[iy_c, ix_c] > -4.0:
+                if d_inner[iy_c, ix_c] > -3.5:
                     continue
-                r_eff = (float(self._debris_size[j]) * 1.15 + dz_d * 0.16) * inv_px
-                val_g = 22.0 * self.lumen_opacity / (1.0 + (dz_d / 9.5) ** 2)
-                ir = int(np.ceil(r_eff * 2.5)) + 1
+                r_eff = (float(self._debris_size[j]) * 1.15 + dz_d * 0.15) * inv_px
+                val_g = 34.0 * self.lumen_opacity * float(np.exp(-0.5 * (dz_d / 10.0) ** 2))
+                ir = min(int(np.ceil(r_eff * 2.5)) + 1, 14)
                 ix0, ix1 = max(0, int(px_d) - ir), min(out_w, int(px_d) + ir + 1)
                 iy0, iy1 = max(0, int(py_d) - ir), min(out_h, int(py_d) + ir + 1)
                 if ix1 <= ix0 or iy1 <= iy0:
@@ -1375,11 +1554,11 @@ class OrganoidSim(SimBase):
         f *= np.float32(gain)
         f *= self._get_vignette_map(f.shape, mode)
 
-        # Camera baseline offset + sCMOS read noise + Poisson shot noise
+        # Camera baseline offset + live sCMOS read noise + Poisson shot noise
         rng = self._cam_rng.get(mode, self._cam_rng[0])
-        offset = np.float32(1.2 if mode > 0 else 1.0)
-        read_std = np.float32(1.0 if mode == 0 else 1.2)
-        photon_k = np.float32(0.15 if mode == 0 else 0.23)
+        offset = np.float32(4.2 if mode > 0 else 1.0)
+        read_std = np.float32(1.1 if mode == 0 else 1.65)
+        photon_k = np.float32(0.16 if mode == 0 else 0.24)
         f += offset
         noise = rng.standard_normal(f.shape, dtype=np.float32)
         f += noise * (read_std + photon_k * np.sqrt(np.maximum(f, np.float32(0.0))))

@@ -6,18 +6,35 @@ import numpy as np
 from virtual_microscope._showcase_utils import gray_to_rgb, snap_channel
 
 
-def _tirf_green_lut(gray: np.ndarray) -> np.ndarray:
-    """Clean linear TagGFP2 false-color LUT preserving full 0-255 dynamic range.
+def _soft_pedestal(
+    gray: np.ndarray,
+    knee: float = 12.0,
+    floor_slope: float = 0.26,
+    width: float = 3.6,
+) -> np.ndarray:
+    """Smoothly compress sCMOS dark pedestal without any hard zero-clipping cliff."""
+    f = gray.astype(np.float32)
+    z = (f - knee) / width
+    sp = np.where(z > 12.0, z, np.log1p(np.exp(np.clip(z, -20.0, 12.0))))
+    out = floor_slope * f + (1.0 - floor_slope) * width * sp
+    top = floor_slope * 255.0 + (1.0 - floor_slope) * (255.0 - knee)
+    return np.clip(out * (255.0 / top), 0.0, 255.0)
 
-    Avoids destructive percentile clipping so sparse diffraction-limited spots
-    stay razor-sharp and bright cores acquire a subtle green-white highlight.
+
+def _tirf_green_lut(gray: np.ndarray, pedestal: float = 0.0) -> np.ndarray:
+    """Clean TagGFP2 false-color LUT preserving smooth sCMOS dark floor & crisp spots.
+
+    When *pedestal* > 0, applies C-infinity soft-knee dark-pedestal compression
+    instead of hard subtraction so live Gaussian/Poisson sensor noise transitions
+    smoothly with zero hard-zero clipping cliff.
     """
-    x = gray.astype(np.float32) / 255.0
+    src = _soft_pedestal(gray, knee=pedestal) if pedestal > 0.0 else gray.astype(np.float32)
+    x = np.clip(src / 255.0, 0.0, 1.0)
     rgb = np.zeros((*gray.shape, 3), dtype=np.uint8)
-    highlight = np.clip((x - 0.68) / 0.32, 0.0, 1.0) ** 1.35
-    rgb[..., 0] = np.clip((0.08 * x + 0.72 * highlight) * 255.0, 0, 255).astype(np.uint8)
+    highlight = np.clip((x - 0.64) / 0.36, 0.0, 1.0) ** 1.30
+    rgb[..., 0] = np.clip((0.08 * x + 0.74 * highlight) * 255.0, 0, 255).astype(np.uint8)
     rgb[..., 1] = np.clip(x * 255.0, 0, 255).astype(np.uint8)
-    rgb[..., 2] = np.clip((0.12 * x + 0.62 * highlight) * 255.0, 0, 255).astype(np.uint8)
+    rgb[..., 2] = np.clip((0.12 * x + 0.64 * highlight) * 255.0, 0, 255).astype(np.uint8)
     return rgb
 
 
@@ -65,7 +82,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
 
     # 2 — TIRF optical sectioning (mode 1, exact same FOV & instant)
     tirf = snap_channel(sim, mode=1, exposure=70.0, intensity=1.0)
-    img2 = _tirf_green_lut(tirf)
+    img2 = _tirf_green_lut(tirf, pedestal=11.0)
 
     # 3 — High-mag 100x TIRF single frame centered on densest particle region
     sim.current_objectiv = 100
@@ -78,7 +95,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
         dtype=float,
     )
     tirf_100x = snap_channel(sim, mode=1, exposure=70.0, intensity=1.0)
-    img3 = _tirf_green_lut(tirf_100x)
+    img3 = _tirf_green_lut(tirf_100x, pedestal=11.0)
 
     # 4 — Short temporal max-intensity projection (16 high-FPS frames, dt=0.14 s)
     sim.current_objectiv = 40
@@ -88,6 +105,6 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
         sim.step(dt=0.14)
         frame = snap_channel(sim, mode=1, exposure=65.0, intensity=1.0)
         mip = np.maximum(mip, frame)
-    img4 = _tirf_green_lut(mip)
+    img4 = _tirf_green_lut(mip, pedestal=13.0)
 
     return [img1, img2, img3, img4]

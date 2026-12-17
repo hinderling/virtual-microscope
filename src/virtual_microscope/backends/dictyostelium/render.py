@@ -1,23 +1,19 @@
 """Fast viewport-space photorealistic renderer for Dictyostelium discoideum.
 
 Renders three authentic microscopy modalities directly into viewport pixels:
-  - mode 0 (dark-field): velvety dark agar background with subtle oblique
-    illumination gradient and ultra-fine grain, translucent amoeboid cells
-    with flared ruffled leading pseudopodia and bright scattered-light cortical
-    rims, organic head-to-tail dendritic streaming chains, and soft dark-field
-    optical scatter halos around dense streams and aggregation mounds.
-  - mode 1 (GFP): widefield Lifeact/cytoplasmic GFP epifluorescence with
-    bright leading-edge lamellipodial actin enrichment, granular cytoplasm,
-    distinct dark nuclear exclusion shadow, per-cell lognormal expression
-    heterogeneity, and widefield PSF + out-of-focus glow.
-  - mode 2 (cAMP reporter): Flamindo2/Epac1-camps fluorescence showing
-    continuous asymmetric spiral & concentric target waves (steep rising front,
-    broad diffuse refractory tail, seamless spiral arms, smooth collision
-    annihilation) modulated by world-anchored cellular granularity and
-    discrete responsive amoebae.
-
-Uses only NumPy and OpenCV with pre-tiled cached periodic noise textures and
-O(N) pyramid Gaussian blur so 512x512 frames render in ~8-15 ms.
+  - mode 0 (dark-field): authentic low-magnification dark-field microscopy of
+    starving D. discoideum on charcoal agar — dense granular carpet of tiny
+    resolvable bright-speckled amoebae, concentric/spiral optical-density cAMP
+    wave bands modulated across the cellular lawn (synchronized cell rounding
+    vs. elongation), fine lacy branching dendritic aggregation streams made of
+    granular head-to-tail amoebae, and luminous multi-layered cell mounds.
+  - mode 1 (GFP): widefield Lifeact/cytosolic GFP epifluorescence aligned with
+    the granular amoeba population, dendritic streams, and luminous mounds,
+    resolving polarized leading-edge actin crescents and nuclear exclusion at
+    high magnification.
+  - mode 2 (cAMP reporter): Flamindo2/Epac-camps widefield fluorescence showing
+    causal outward-propagating spiral/target cAMP waves illuminating the dense
+    granular amoeba lawn, dendritic streams, and pulsing aggregation mounds.
 """
 
 from __future__ import annotations
@@ -45,20 +41,23 @@ def fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
     return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
-# ── Module-level cached world-space periodic noise tiles ──────────────────────
+# ── Module-level cached world-space periodic noise & granular lawn tiles ──────
 
 _TILE_WORLD_PX = 256.0
 _TILE_BASE_RES = 2.0  # 512x512 base periodic tiles
-_BASE_TILES: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
-_SCALED_TILES: dict[tuple[float, int, int], tuple[np.ndarray, np.ndarray, np.ndarray, int]] = {}
+_BASE_TILES: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+_SCALED_TILES: dict[
+    tuple[float, int, int],
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int],
+] = {}
 
 _HOT_SEED = 20261215
 _HOT_FRACTION = 1.4e-4
 _HOT_CACHE: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
 
 
-def _get_base_tiles() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return cached (fine, med, coarse, warp) periodic zero-mean unit-std tiles."""
+def _get_base_tiles() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return cached (fine, med, coarse, warp, lawn_speckle) periodic tiles."""
     global _BASE_TILES
     if _BASE_TILES is None:
         rng = np.random.default_rng(20260711)
@@ -77,40 +76,61 @@ def _get_base_tiles() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
             t = (t - t.mean()) / (t.std() + 1e-6)
             return t.astype(np.float32)
 
-        # fine (~0.52 world px): cytoplasmic granules & agar micro-grain
-        fine = _make_tile(0.52)
-        # med (~1.05 world px bandpass): crisp cellular-monolayer grain for cAMP waves
-        med = _make_tile(1.05, bandpass_lo=4.2)
-        # coarse (~38 world px): ultra-smooth oblique substrate variation
-        coarse = _make_tile(38.0)
-        # warp (~44 world px): gentle organic wavefront curvature
-        warp = _make_tile(44.0)
-        _BASE_TILES = (fine, med, coarse, warp)
+        fine = _make_tile(0.45)
+        med = _make_tile(1.10, bandpass_lo=5.0)
+        coarse = _make_tile(36.0)
+        warp = _make_tile(42.0)
+
+        # Dense sub-resolved & resolvable granular amoeba lawn speckle tile
+        # (thousands of tiny bright-speckled individual Dictyostelium cells on agar)
+        lawn = np.zeros((n, n), dtype=np.float32)
+        n_specks = 4200
+        sx = rng.integers(0, n, size=n_specks)
+        sy = rng.integers(0, n, size=n_specks)
+        sa = np.clip(rng.lognormal(-0.35, 0.55, size=n_specks), 0.18, 2.2).astype(np.float32)
+        np.add.at(lawn, (sy, sx), sa)
+        # Add sparse slightly larger individual amoebae specks (2-3 px)
+        for _ in range(520):
+            cx = int(rng.integers(0, n))
+            cy = int(rng.integers(0, n))
+            ang = float(rng.uniform(0, 180))
+            ax1 = int(rng.integers(1, 3))
+            ax2 = 1
+            amp = float(rng.uniform(0.55, 1.45))
+            cv2.ellipse(lawn, (cx, cy), (ax1, ax2), ang, 0, 360, amp, -1, lineType=cv2.LINE_AA)
+        lawn = cv2.GaussianBlur(lawn, (0, 0), 0.58, borderType=cv2.BORDER_REFLECT)
+        lawn = np.clip(lawn / (np.percentile(lawn, 99.0) + 1e-5), 0.0, 1.8).astype(np.float32)
+
+        _BASE_TILES = (fine, med, coarse, warp, lawn)
     return _BASE_TILES
 
 
 def _get_tiled_textures(
     scale: float, h: int, w: int
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
-    """Return pre-tiled (fine, med, coarse, period_n) for zero-copy viewport slicing."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Return pre-tiled (fine, med, coarse, lawn, period_n) for O(1) viewport slicing."""
     key = (round(float(scale), 3), h, w)
     cached = _SCALED_TILES.get(key)
     if cached is not None:
         return cached
-    fine_b, med_b, coarse_b, _ = _get_base_tiles()
+    fine_b, med_b, coarse_b, _, lawn_b = _get_base_tiles()
     n_out = max(32, int(round(_TILE_WORLD_PX * scale)))
     interp = cv2.INTER_AREA if scale < _TILE_BASE_RES else cv2.INTER_LINEAR
     fine = cv2.resize(fine_b, (n_out, n_out), interpolation=interp).astype(np.float32)
     med = cv2.resize(med_b, (n_out, n_out), interpolation=interp).astype(np.float32)
     coarse = cv2.resize(coarse_b, (n_out, n_out), interpolation=interp).astype(np.float32)
+    lawn = cv2.resize(lawn_b, (n_out, n_out), interpolation=interp).astype(np.float32)
+    # Preserve crisp speckle variance after INTER_AREA downsampling at 10x
+    if scale < _TILE_BASE_RES:
+        lawn = np.clip(lawn * np.float32(1.45), 0.0, 1.8)
 
-    # Tile enough times so any offset [0, n_out) + viewport (h, w) is a single O(1) slice
     rep_y = (h + n_out - 1) // n_out + 1
     rep_x = (w + n_out - 1) // n_out + 1
     entry = (
         np.tile(fine, (rep_y, rep_x)),
         np.tile(med, (rep_y, rep_x)),
         np.tile(coarse, (rep_y, rep_x)),
+        np.tile(lawn, (rep_y, rep_x)),
         n_out,
     )
     if len(_SCALED_TILES) > 8:
@@ -128,7 +148,7 @@ def _slice_tile(
     return tiled[oy:oy + h, ox:ox + w]
 
 
-def _soft_compress(img: np.ndarray, knee: float = 195.0, ceiling: float = 250.0) -> np.ndarray:
+def _soft_compress(img: np.ndarray, knee: float = 192.0, ceiling: float = 248.0) -> np.ndarray:
     """Gentle photographic highlight shoulder above `knee`."""
     over = np.maximum(img - knee, 0.0)
     span = max(ceiling - knee, 1.0)
@@ -138,23 +158,19 @@ def _soft_compress(img: np.ndarray, knee: float = 195.0, ceiling: float = 250.0)
 class DictyosteliumRenderer:
     """Photorealistic dark-field, GFP, and cAMP-reporter renderer."""
 
-    DF_BG = 15.0
-    GFP_BG = 3.0
+    DF_BG = 26.0
+    GFP_BG = 3.5
     CAMP_BG = 4.0
 
-    # Contour sampling angles (24 pts around cell perimeter)
-    _N_PTS = 24
+    # Contour sampling angles (18 pts — organic amoeboid silhouette, faster cv2 draw)
+    _N_PTS = 18
     _THETA = np.linspace(0.0, 2.0 * np.pi, _N_PTS, endpoint=False, dtype=np.float32)
     _COS_T = np.cos(_THETA)
     _SIN_T = np.sin(_THETA)
-    # Anterior fan zone (centered on leading edge theta = 0, spans ~ +/- 55 deg)
     _FRONT_MASK = np.clip((_COS_T - 0.30) / 0.70, 0.0, 1.0) ** 1.6
-    # Blunt tip flattening right at theta = 0 (creates broad paintbrush lamellipodium)
     _TIP_MASK = np.clip((_COS_T - 0.65) / 0.35, 0.0, 1.0) ** 2
-    # Shoulder flare just behind the leading tip (theta ~ +/- 25..55 deg)
     _FLARE_MASK = np.exp(-0.5 * ((_COS_T - 0.62) / 0.28) ** 2)
-    # Anterior lamellipodium arc indices for bright Lifeact-GFP / dark-field leading-edge rim
-    _FRONT_ARC_IDX = np.array([20, 21, 22, 23, 0, 1, 2, 3, 4], dtype=np.int32)
+    _FRONT_ARC_IDX = np.array([15, 16, 17, 0, 1, 2, 3], dtype=np.int32)
 
     def __init__(self, seed: int = 42):
         self._seed = seed
@@ -165,9 +181,11 @@ class DictyosteliumRenderer:
         )
         self._vig_cache: dict[tuple[int, int, float], np.ndarray] = {}
         self._oblique_cache: dict[tuple[int, int], np.ndarray] = {}
-        self._speck_cache_seed = seed + 31337
-        self._specks: np.ndarray | None = None
-        self._speck_world_size = 0
+        self._dendrite_cache: dict[tuple, np.ndarray] = {}
+        # Deterministic micro-amoeba companion offsets around each real agent (purely visual)
+        self._comp_rng_seed = seed + 44123
+        self._comp_offsets: np.ndarray | None = None
+        self._comp_n = 0
 
     def get_hot_pixels(self, shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
         """Fixed camera hot-pixel locations and amplitudes at nominal 50 ms."""
@@ -192,30 +210,290 @@ class DictyosteliumRenderer:
         return v
 
     def _oblique_gradient(self, h: int, w: int) -> np.ndarray:
-        """Very subtle smooth oblique dark-field condenser scatter gradient."""
+        """Subtle smooth oblique dark-field condenser scatter gradient."""
         key = (h, w)
         g = self._oblique_cache.get(key)
         if g is None:
             yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)
             xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)
             r2 = (xx[None, :] - self._vig_center[0]) ** 2 + (yy[:, None] - self._vig_center[1]) ** 2
-            g = (1.8 * np.exp(-0.55 * r2) - 0.7 * xx[None, :] * 0.35 + 0.5 * yy[:, None] * 0.25).astype(np.float32)
+            g = (4.5 * np.exp(-0.55 * r2) - 1.4 * xx[None, :] * 0.35 + 1.0 * yy[:, None] * 0.25).astype(np.float32)
             self._oblique_cache[key] = g
         return g
 
-    def _get_agar_specks(self, world_size: int) -> np.ndarray:
-        """World-anchored sparse tiny agar micro-debris specks."""
-        if self._specks is None or self._speck_world_size != world_size:
-            rng = np.random.default_rng(self._speck_cache_seed)
-            n = max(18, int(round(36 * (world_size / 512.0) ** 2)))
-            self._specks = np.column_stack([
-                rng.uniform(4.0, world_size - 4.0, n),
-                rng.uniform(4.0, world_size - 4.0, n),
-                rng.uniform(0.35, 0.85, n),
-                rng.uniform(10.0, 24.0, n),
-            ]).astype(np.float32)
-            self._speck_world_size = world_size
-        return self._specks
+    def _get_companion_offsets(self, n_cells: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Per-agent companion micro-amoeba offsets (3 companions/agent -> dense natural streams)."""
+        if self._comp_offsets is None or self._comp_n != n_cells:
+            rng = np.random.default_rng(self._comp_rng_seed)
+            # (n_cells, 4): along-axis offset, cross-axis offset, brightness
+            k_comp = 4
+            du = rng.normal(0.0, 4.2, size=(n_cells, k_comp)).astype(np.float32)
+            dv = rng.normal(0.0, 2.2, size=(n_cells, k_comp)).astype(np.float32)
+            amp = rng.uniform(0.42, 1.15, size=(n_cells, k_comp)).astype(np.float32)
+            self._comp_offsets = (du, dv, amp)
+            self._comp_n = n_cells
+        return self._comp_offsets
+
+    # ── Causal Multi-Band Optical-Density cAMP Wave Field ─────────────────────
+
+    def _eval_darkfield_wave_bands(
+        self,
+        sim,
+        origin_x: float,
+        origin_y: float,
+        scale: float,
+        h: int,
+        w: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute Voronoi-annihilating concentric/spiral optical-density wave bands.
+
+        Returns ``(wave_band, mound_prox)`` in [0, 1] at viewport resolution (~1.5 ms).
+        Wave rings originate strictly at real aggregation mound centers (and SLM
+        optogenetic spots), travel smoothly outward with ``sim._time``, and
+        annihilate seamlessly along territory boundaries between neighboring mounds.
+        """
+        hh, hw = max(48, h // 4), max(48, w // 4)
+        fov_w = w / float(scale)
+        fov_h = h / float(scale)
+
+        wx = origin_x + (np.arange(hw, dtype=np.float32) + 0.5) * (fov_w / hw)
+        wy = origin_y + (np.arange(hh, dtype=np.float32) + 0.5) * (fov_h / hh)
+        gx, gy = np.meshgrid(wx, wy)
+
+        # Organic terrain distortion so wave rings feel like living cellular agar
+        _, _, _, warp_tile, _ = _get_base_tiles()
+        wn = warp_tile.shape[0]
+        wx_i = (np.round(wx * _TILE_BASE_RES).astype(np.int32)) % wn
+        wy_i = (np.round(wy * _TILE_BASE_RES).astype(np.int32)) % wn
+        w_noise = warp_tile[np.ix_(wy_i, wx_i)] * np.float32(9.5)
+        gxr = gx + w_noise
+        gyr = gy - w_noise * np.float32(0.82)
+
+        # Gather active pacemaker mound centers
+        ax_arr = getattr(sim, "_pacemaker_anchor_x", None)
+        ay_arr = getattr(sim, "_pacemaker_anchor_y", None)
+        centers: list[tuple[float, float, float]] = []
+        if ax_arr is not None and len(ax_arr) > 0:
+            periods = getattr(sim, "_pulse_periods", np.full(len(ax_arr), 10.0))
+            for i in range(len(ax_arr)):
+                centers.append((float(ax_arr[i]), float(ay_arr[i]), float(periods[i])))
+
+        if not centers:
+            z = np.zeros((h, w), dtype=np.float32)
+            return z, z
+
+        n_c = len(centers)
+        dists = np.empty((n_c, hh, hw), dtype=np.float32)
+        angles = np.empty((n_c, hh, hw), dtype=np.float32)
+        for k_i, (sx, sy, _) in enumerate(centers):
+            dx = gxr - np.float32(sx)
+            dy = gyr - np.float32(sy)
+            dists[k_i] = np.hypot(dx, dy)
+            angles[k_i] = np.arctan2(dy, dx)
+
+        # Smooth Voronoi territory assignment (waves cleanly annihilate at borders!)
+        if n_c == 1:
+            terr = np.ones((1, hh, hw), dtype=np.float32)
+            min_d = dists[0]
+        else:
+            d2 = dists * dists
+            temp = np.float32((sim.width / 16.0) ** 2)
+            scaled = -d2 / temp
+            scaled -= scaled.max(axis=0, keepdims=True)
+            exps = np.exp(np.clip(scaled, -40.0, 0.0))
+            terr = exps / np.maximum(exps.sum(axis=0, keepdims=True), 1e-6)
+            min_d = dists.min(axis=0)
+
+        # Causal outward-expanding wave envelope: grows smoothly from mounds as sim._time advances
+        t_now = float(sim._time)
+        # Wavelength ~ 42 world px -> 4-5 crisp organic concentric darkfield bands per territory
+        lam_w = np.float32(42.0)
+        k_wave = np.float32(2.0 * np.pi / float(lam_w))
+        max_reach = np.float32(max(30.0, 22.0 + t_now * float(sim._wave_speed) * 0.60))
+        onset = np.float32(np.clip(0.38 + t_now / 14.0, 0.38, 1.0))
+
+        band_half = np.zeros((hh, hw), dtype=np.float32)
+        for k_i, (_, _, per) in enumerate(centers):
+            d_k = dists[k_i]
+            omega = np.float32(2.0 * np.pi / max(float(per) * 0.55, 3.0))
+            chir = np.float32(0.45 if (k_i % 2 == 1) else -0.18)
+            phase = k_wave * d_k - omega * np.float32(t_now) + chir * angles[k_i]
+            raw_w = np.float32(0.5) + np.float32(0.5) * np.cos(phase)
+            sharp_w = np.power(raw_w, np.float32(1.30))
+
+            reach = np.clip((max_reach - d_k) / np.float32(30.0), 0.0, 1.0)
+            outer_fade = np.exp(-np.square(d_k / np.float32(sim.width * 0.44)))
+            core_clear = np.clip((d_k - np.float32(15.0)) / np.float32(18.0), 0.0, 1.0)
+            band_half += terr[k_i] * sharp_w * reach * outer_fade * core_clear
+
+        band_half *= onset
+
+        # Include SLM optogenetic cAMP deposit if active
+        if (sim._slm_mask is not None) and float(np.max(sim._camp)) > 1e-4:
+            camp_src = cv2.GaussianBlur(
+                sim._camp.astype(np.float32), (0, 0), 1.25, borderType=cv2.BORDER_REFLECT
+            )
+            fs = float(sim._field_scale)
+            map_x = (wx / fs - 0.5).astype(np.float32)[None, :].repeat(hh, axis=0)
+            map_y = (wy / fs - 0.5).astype(np.float32)[:, None].repeat(hw, axis=1)
+            camp_vp = cv2.remap(
+                camp_src, map_x, map_y,
+                interpolation=cv2.INTER_CUBIC,
+                borderMode=cv2.BORDER_REFLECT,
+            )
+            camp_norm = 1.0 - np.exp(-np.maximum(camp_vp, 0.0) / 5.0)
+            band_half = np.maximum(band_half, camp_norm * np.float32(0.95))
+
+        mound_prox_half = np.exp(-np.square(min_d / np.float32(160.0))).astype(np.float32)
+        band_vp = cv2.resize(band_half, (w, h), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+        prox_vp = cv2.resize(mound_prox_half, (w, h), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+        return np.clip(band_vp, 0.0, 1.0), np.clip(prox_vp, 0.0, 1.0)
+
+    def compute_wave_field_viewport(
+        self,
+        sim,
+        origin_x: float,
+        origin_y: float,
+        scale: float,
+        h: int,
+        w: int,
+        include_precursor: bool = False,
+    ) -> np.ndarray:
+        """Backwards-compatible causal cAMP wave field accessor."""
+        band, _ = self._eval_darkfield_wave_bands(sim, origin_x, origin_y, scale, h, w)
+        return band
+
+    # ── Lacy Radial Dendritic Stream Skeleton (anchored to mounds) ────────────
+
+    def _get_mound_dendrites(
+        self,
+        sim,
+        origin_x: float,
+        origin_y: float,
+        scale: float,
+        h: int,
+        w: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Cached fine branching dendritic stream network + granular aligned amoebae."""
+        ax_arr = getattr(sim, "_pacemaker_anchor_x", None)
+        ay_arr = getattr(sim, "_pacemaker_anchor_y", None)
+        if ax_arr is None or len(ax_arr) == 0:
+            z = np.zeros((h, w), dtype=np.float32)
+            return z, z
+
+        centers_key = tuple((round(float(ax_arr[i]), 1), round(float(ay_arr[i]), 1)) for i in range(len(ax_arr)))
+        key = (centers_key, round(origin_x, 2), round(origin_y, 2), round(scale, 3), h, w)
+        cached = self._dendrite_cache.get(key)
+        if cached is not None:
+            return cached
+
+        canvas = np.zeros((h, w), dtype=np.float32)
+        specks = np.zeros((h, w), dtype=np.float32)
+        rng = np.random.default_rng(self._seed + 88211)
+        all_cx = np.asarray(ax_arr, dtype=np.float32)
+        all_cy = np.asarray(ay_arr, dtype=np.float32)
+
+        for mi in range(len(ax_arr)):
+            mx, my = float(ax_arr[mi]), float(ay_arr[mi])
+            n_trunks = 20
+            base_angs = np.linspace(0.0, 2.0 * np.pi, n_trunks, endpoint=False)
+            base_angs += rng.uniform(-0.14, 0.14, n_trunks)
+
+            queue: list[tuple[float, float, float, float, float, int]] = []
+            for ang in base_angs:
+                max_len = float(rng.uniform(125.0, 220.0))
+                queue.append((mx, my, float(ang), max_len, 1.0, 0))
+
+            while queue:
+                x0, y0, ang, seg_total, strength, depth = queue.pop()
+                steps = max(8, int(seg_total / 6.5))
+                ds = seg_total / steps
+                pts = [(x0, y0)]
+                cx_p, cy_p, cur_a = x0, y0, ang
+                for st in range(1, steps + 1):
+                    cur_a += float(rng.normal(0.0, 0.15))
+                    cx_p += float(np.cos(cur_a)) * ds
+                    cy_p += float(np.sin(cur_a)) * ds
+                    if len(ax_arr) > 1:
+                        d_self = float(np.hypot(cx_p - mx, cy_p - my))
+                        d_all = np.hypot(all_cx - cx_p, all_cy - cy_p)
+                        d_all[mi] = 1e9
+                        if d_self > float(d_all.min()) + 14.0:
+                            break
+                    pts.append((cx_p, cy_p))
+                    if depth < 2 and st > 2 and st < steps - 2 and rng.random() < (0.28 if depth == 0 else 0.18):
+                        fork_sgn = 1.0 if rng.random() < 0.5 else -1.0
+                        fork_ang = cur_a + fork_sgn * float(rng.uniform(0.32, 0.72))
+                        rem = max(24.0, (seg_total - st * ds) * float(rng.uniform(0.55, 0.88)))
+                        queue.append((cx_p, cy_p, fork_ang, rem, strength * 0.72, depth + 1))
+
+                if len(pts) < 2:
+                    continue
+                pts_a = np.asarray(pts, dtype=np.float32)
+                vp = np.empty_like(pts_a)
+                vp[:, 0] = (pts_a[:, 0] - origin_x) * scale
+                vp[:, 1] = (pts_a[:, 1] - origin_y) * scale
+                if (vp[:, 0].max() < -6 or vp[:, 0].min() > w + 6
+                        or vp[:, 1].max() < -6 or vp[:, 1].min() > h + 6):
+                    continue
+
+                n_s = len(vp) - 1
+                for k_s in range(n_s):
+                    frac = k_s / max(n_s, 1)
+                    val = float(strength * (1.0 - 0.62 * frac))
+                    th = max(1, int(round((1.45 - 0.65 * frac) * (0.78 if depth > 0 else 1.0) * min(scale, 2.0))))
+                    x1f, y1f = float(vp[k_s, 0]), float(vp[k_s, 1])
+                    x2f, y2f = float(vp[k_s + 1, 0]), float(vp[k_s + 1, 1])
+                    cv2.line(
+                        canvas,
+                        (int(round(x1f)), int(round(y1f))),
+                        (int(round(x2f)), int(round(y2f))),
+                        val, th, lineType=cv2.LINE_AA,
+                    )
+                    # Sprinkle crisp individual bright-speckled elongated amoebae along branch
+                    seg_ang = float(np.degrees(np.arctan2(y2f - y1f, x2f - x1f)))
+                    n_sp = 2 if depth == 0 else 1
+                    for _ in range(n_sp):
+                        u_t = float(rng.random())
+                        j_lat = float(rng.normal(0.0, (1.4 + 2.0 * frac) * scale))
+                        nx_v = -(y2f - y1f)
+                        ny_v = (x2f - x1f)
+                        nl = float(np.hypot(nx_v, ny_v)) + 1e-5
+                        sx_p = x1f + u_t * (x2f - x1f) + (nx_v / nl) * j_lat
+                        sy_p = y1f + u_t * (y2f - y1f) + (ny_v / nl) * j_lat
+                        if 1.0 <= sx_p < w - 1.0 and 1.0 <= sy_p < h - 1.0:
+                            sp_amp = float(val * rng.uniform(0.55, 1.35))
+                            a1 = max(1, int(round(rng.uniform(1.1, 2.1) * scale)))
+                            a2 = max(1, int(round(rng.uniform(0.55, 0.95) * scale)))
+                            cv2.ellipse(
+                                specks,
+                                (int(round(sx_p)), int(round(sy_p))),
+                                (a1, a2),
+                                seg_ang + float(rng.normal(0.0, 14.0)),
+                                0, 360, sp_amp, -1, lineType=cv2.LINE_AA,
+                            )
+
+        # Also scatter extra crisp resolvable solitary amoebae across the full agar field
+        n_field = int(round(950 * (w / 512.0) * (h / 512.0)))
+        fx = rng.uniform(2.0, w - 2.0, n_field)
+        fy = rng.uniform(2.0, h - 2.0, n_field)
+        fa = rng.uniform(0.0, 180.0, n_field)
+        fv = np.clip(rng.lognormal(-0.45, 0.55, n_field), 0.25, 1.45)
+        for x_f, y_f, ang_f, v_f in zip(fx, fy, fa, fv):
+            a1 = max(1, int(round(rng.uniform(0.9, 1.7) * scale)))
+            a2 = max(1, int(round(rng.uniform(0.5, 0.9) * scale)))
+            cv2.ellipse(
+                specks, (int(round(x_f)), int(round(y_f))), (a1, a2),
+                float(ang_f), 0, 360, float(v_f), -1, lineType=cv2.LINE_AA,
+            )
+
+        canvas = fast_blur(canvas, max(0.55, 0.65 * scale))
+        specks = fast_blur(specks, max(0.35, 0.38 * scale))
+        entry = (canvas, specks)
+        if len(self._dendrite_cache) > 6:
+            self._dendrite_cache.clear()
+        self._dendrite_cache[key] = entry
+        return entry
 
     # ── Vectorized organic polarized amoeboid contours ────────────────────────
 
@@ -227,26 +505,20 @@ class DictyosteliumRenderer:
         origin_y: float,
         scale: float,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Vectorized polarized amoeboid contours in viewport pixel coords.
-
-        Produces authentic Dictyostelium chemotactic morphology:
-          - Broad, slightly blunted & scalloped anterior lamellipodium (flares
-            outward with gentle dynamic ruffles driven by `_pseudo_phase`)
-          - Elongated cell body housing the oval nucleus
-          - Gently tapered, softly rounded posterior uropod tail
-          - Vegetative cells: smooth irregular 2-3 lobe amoeboid shapes
-        """
+        """Vectorized polarized amoeboid contours in viewport pixel coords."""
         cx_vp = ((sim._cell_x[idx] - origin_x) * scale).astype(np.float32)
         cy_vp = ((sim._cell_y[idx] - origin_y) * scale).astype(np.float32)
 
-        elong = sim._cell_elongation[idx].astype(np.float32)  # [0, 1]
+        elong = sim._cell_elongation[idx].astype(np.float32)
         angle = sim._cell_orient[idx].astype(np.float32)
         phase = sim._pseudo_phase[idx].astype(np.float32)
-        base_r = (sim._cell_size[idx] * sim._cell_body_scale[idx]).astype(np.float32)
+        # Authentic micro-scale amoeba size (~55% of old giant blobs -> crisp tiny specks at 10x,
+        # resolving full polarized amoeboid morphology at 20x/40x!)
+        size_scale = 0.56 if scale <= 1.25 else 0.72
+        base_r = (sim._cell_size[idx] * sim._cell_body_scale[idx] * size_scale).astype(np.float32)
 
-        # Polarized streaming amoebae stretch into graceful slender chemotactic bodies
-        major_w = base_r * (0.94 + 0.68 * elong)
-        minor_w = base_r * (0.76 - 0.28 * elong)
+        major_w = base_r * (0.94 + 0.65 * elong)
+        minor_w = base_r * (0.74 - 0.28 * elong)
         major_vp = major_w * float(scale)
         minor_vp = minor_w * float(scale)
 
@@ -264,97 +536,33 @@ class DictyosteliumRenderer:
         tmask = self._TIP_MASK[None, :]
         flare = self._FLARE_MASK[None, :]
 
-        # Classic Dictyostelium chemotactic profile (gently flared ruffled fan front,
-        # smooth elongated body, softly tapered posterior uropod)
         width_prof = (
             1.0
-            + e * (0.26 * flare + 0.16 * c - 0.24 * np.clip(-c, 0.0, 1.0) ** 1.4)
+            + e * (0.24 * flare + 0.14 * c - 0.24 * np.clip(-c, 0.0, 1.0) ** 1.4)
         )
-
-        # Smoothly undulating scalloped lamellipodial ruffles along the leading fan
         scallop = fmask * e * (
-            0.12 * np.sin(4.0 * th + ph)
-            + 0.07 * np.cos(6.0 * th - 0.8 * ph)
+            0.10 * np.sin(4.0 * th + ph)
+            + 0.06 * np.cos(6.0 * th - 0.8 * ph)
         )
-
-        # Blunt anterior tip (flattens the front point into a real broad lamellipodium)
-        tip_blunt = 1.0 - 0.11 * e * tmask
-
-        # Gentle bulbous pseudopod lobes (stronger in vegetative amoebae)
+        tip_blunt = 1.0 - 0.10 * e * tmask
         veg_w = 1.0 - 0.65 * e
         veg_lobes = veg_w * (
             amp2 * np.cos(2.0 * th + ph2 + 0.35 * ph)
             + amp3 * np.cos(3.0 * th + ph3 - 0.45 * ph)
         )
-
-        # Slight rear uropod elongation (smooth, never sharp-spiky)
         rear_ext = np.clip(-c, 0.0, 1.0) ** 2 * e * 0.10
 
         u = major_vp[:, None] * (c * (tip_blunt + scallop + veg_lobes + rear_ext))
-        v = minor_vp[:, None] * (s * width_prof * (1.0 + 0.55 * veg_lobes + 0.65 * scallop))
+        v = minor_vp[:, None] * (s * width_prof * (1.0 + 0.50 * veg_lobes + 0.55 * scallop))
 
         cos_a = np.cos(angle)[:, None]
         sin_a = np.sin(angle)[:, None]
         px = cx_vp[:, None] + (u * cos_a - v * sin_a)
+        py = cy_vp[:, None] + (u * sin_a + v * sin_a * 0.0 + u * 0.0)
         py = cy_vp[:, None] + (u * sin_a + v * cos_a)
 
         pts = np.stack([px, py], axis=-1)
         return pts, cx_vp, cy_vp, major_vp, minor_vp
-
-    # ── Mound-Anchored Causal cAMP Wave Field (zero floating empty-agar rings) ──
-
-    def compute_wave_field_viewport(
-        self,
-        sim,
-        origin_x: float,
-        origin_y: float,
-        scale: float,
-        h: int,
-        w: int,
-        include_precursor: bool = False,
-    ) -> np.ndarray:
-        """Compute smooth causal cAMP wave amplitude from real mound pacemakers / SLM.
-
-        Evaluated at quarter resolution and bicubic-upsampled (~1.5 ms).
-        Always originates strictly at real aggregation mound centers (or active
-        SLM illumination spots) and annihilates smoothly at territory borders.
-        """
-        hh, hw = max(32, h // 4), max(32, w // 4)
-        fov_w = w / float(scale)
-        fov_h = h / float(scale)
-
-        wx = origin_x + (np.arange(hw, dtype=np.float32) + 0.5) * (fov_w / hw)
-        wy = origin_y + (np.arange(hh, dtype=np.float32) + 0.5) * (fov_h / hh)
-        gx, gy = np.meshgrid(wx, wy)
-
-        # Gentle organic terrain warp (~ +/- 4.5 world px) so wavefronts feel biological
-        _, _, _, warp_tile = _get_base_tiles()
-        wn = warp_tile.shape[0]
-        wx_i = (np.round(wx * _TILE_BASE_RES).astype(np.int32)) % wn
-        wy_i = (np.round(wy * _TILE_BASE_RES).astype(np.int32)) % wn
-        w_noise = warp_tile[np.ix_(wy_i, wx_i)] * np.float32(4.5)
-
-        wave_half = sim.eval_pulse_wave_at(gx + w_noise, gy - w_noise * np.float32(0.7))
-
-        # Include localized SLM optogenetic cAMP deposit when SLM is illuminating
-        if (not include_precursor) and (sim._slm_mask is not None) and float(np.max(sim._camp)) > 1e-4:
-            camp_src = cv2.GaussianBlur(
-                sim._camp.astype(np.float32), (0, 0), 1.25, borderType=cv2.BORDER_REFLECT
-            )
-            fs = float(sim._field_scale)
-            map_x = (wx / fs - 0.5).astype(np.float32)[None, :].repeat(hh, axis=0)
-            map_y = (wy / fs - 0.5).astype(np.float32)[:, None].repeat(hw, axis=1)
-            camp_vp = cv2.remap(
-                camp_src, map_x, map_y,
-                interpolation=cv2.INTER_CUBIC,
-                borderMode=cv2.BORDER_REFLECT,
-            )
-            camp_norm = 1.0 - np.exp(-np.maximum(camp_vp, 0.0) / 5.0)
-            wave_half = np.maximum(wave_half, camp_norm * 0.92)
-
-        return cv2.resize(wave_half, (w, h), interpolation=cv2.INTER_CUBIC).astype(np.float32)
-
-    # ── Helper: find visible cells in viewport ────────────────────────────────
 
     @staticmethod
     def _visible_indices(
@@ -370,7 +578,51 @@ class DictyosteliumRenderer:
         )
         return np.flatnonzero(mask)
 
-    # ── Helper: organic head-to-tail dendritic stream bridges ─────────────────
+    # ── Fast Vectorized Companion Amoebae Scatter ─────────────────────────────
+
+    def _scatter_companion_amoebae(
+        self,
+        sim,
+        vis_idx: np.ndarray,
+        origin_x: float,
+        origin_y: float,
+        scale: float,
+        buf: np.ndarray,
+        base_amp: float = 110.0,
+        weights: np.ndarray | None = None,
+    ) -> None:
+        """Vectorized scatter of crisp tiny granular companion amoebae riding along streams."""
+        if len(vis_idx) == 0:
+            return
+        h, w = buf.shape
+        du, dv, camp = self._get_companion_offsets(sim.n_cells)
+        du_v = du[vis_idx]
+        dv_v = dv[vis_idx]
+        amp_v = camp[vis_idx] * np.float32(base_amp)
+        if weights is not None:
+            amp_v = amp_v * weights[:, None]
+
+        ori = sim._cell_orient[vis_idx].astype(np.float32)[:, None]
+        ca = np.cos(ori)
+        sa = np.sin(ori)
+        wx = sim._cell_x[vis_idx].astype(np.float32)[:, None] + ca * du_v - sa * dv_v
+        wy = sim._cell_y[vis_idx].astype(np.float32)[:, None] + sa * du_v + ca * dv_v
+
+        px = np.rint((wx - np.float32(origin_x)) * np.float32(scale)).astype(np.int32).ravel()
+        py = np.rint((wy - np.float32(origin_y)) * np.float32(scale)).astype(np.int32).ravel()
+        av = amp_v.ravel()
+        ok = (px >= 1) & (px < w - 1) & (py >= 1) & (py < h - 1)
+        if not np.any(ok):
+            return
+        px = px[ok]
+        py = py[ok]
+        av = av[ok]
+        # Crisp 2x2 micro-amoeba bright speckles (sub-millisecond NumPy scatter!)
+        np.maximum.at(buf, (py, px), av)
+        np.maximum.at(buf, (py, px + 1), av * np.float32(0.55))
+        np.maximum.at(buf, (py + 1, px), av * np.float32(0.55))
+
+    # ── Fine Head-to-Tail Dendritic Stream Threads ────────────────────────────
 
     def _draw_stream_chains(
         self,
@@ -380,12 +632,10 @@ class DictyosteliumRenderer:
         origin_y: float,
         scale: float,
         body_buf: np.ndarray,
-        rim_buf: np.ndarray | None,
         mode: str = "darkfield",
         camp_gain: float = 1.0,
-        active_buf: np.ndarray | None = None,
     ) -> None:
-        """Draw tight, organic head-to-tail contact necks between streaming cells."""
+        """Draw fine lacy head-to-tail cytoplasmic threads between streaming cells."""
         stream_mask = (sim._cell_state[vis_idx] >= sim.STATE_STREAMING) & sim._has_source[vis_idx]
         s_idx = vis_idx[stream_mask]
         if len(s_idx) < 2:
@@ -404,20 +654,19 @@ class DictyosteliumRenderer:
             np.hypot(src_x[None, :] - src_x[:, None], src_y[None, :] - src_y[:, None]) < 55.0
         )
 
-        # Require tight head-to-tail alignment along the stream (no sideways spanning)
         ori = sim._cell_orient[s_idx]
         cos_o = np.cos(ori)[:, None]
         sin_o = np.sin(ori)[:, None]
         inv_d = 1.0 / np.maximum(dist, 1e-4)
         align = (dx * cos_o + dy * sin_o) * inv_d
 
-        max_link = 21.0
+        max_link = 24.0
         valid = (
-            (dist > 3.2)
+            (dist > 2.4)
             & (dist < max_link)
             & same_src
-            & (d_src[None, :] < d_src[:, None] - 0.6)
-            & (align > 0.48)
+            & (d_src[None, :] < d_src[:, None] - 0.5)
+            & (align > 0.42)
         )
         masked_d = np.where(valid, dist, 1e9)
         best_j = np.argmin(masked_d, axis=1)
@@ -426,64 +675,29 @@ class DictyosteliumRenderer:
         if not np.any(has_link):
             return
 
-        links_i = np.flatnonzero(has_link)
-        for li in links_i:
+        th = max(1, int(round(0.90 * scale)))
+        for li in np.flatnonzero(has_link):
             lj = int(best_j[li])
             ci = int(s_idx[li])
             cj = int(s_idx[lj])
             if mode == "gfp" and not (sim._cell_gfp[ci] and sim._cell_gfp[cj]):
                 continue
-
-            x1 = float((sx[li] - origin_x) * scale)
-            y1 = float((sy[li] - origin_y) * scale)
-            x2 = float((sx[lj] - origin_x) * scale)
-            y2 = float((sy[lj] - origin_y) * scale)
-            dd = float(best_d[li])
-            fade = float(np.clip(1.0 - (dd - 10.0) / 11.5, 0.22, 1.0))
-
-            lx = x2 - x1
-            ly = y2 - y1
-            ln = max(1.0, float(np.hypot(lx, ly)))
-            nx = -ly / ln
-            ny = lx / ln
-            mx = 0.5 * (x1 + x2)
-            my = 0.5 * (y1 + y2)
-
-            # Tapered hourglass cytoplasmic contact neck (slender at 20x so individual amoebae stay crisp)
-            neck_scale = 1.0 if scale <= 1.2 else 0.78
-            w_end = max(1.0, 1.55 * scale * neck_scale)
-            w_mid = max(0.55, 0.78 * scale * neck_scale)
-            neck = np.array([
-                [x1 + nx * w_end, y1 + ny * w_end],
-                [mx + nx * w_mid, my + ny * w_mid],
-                [x2 + nx * w_end, y2 + ny * w_end],
-                [x2 - nx * w_end, y2 - ny * w_end],
-                [mx - nx * w_mid, my - ny * w_mid],
-                [x1 - nx * w_end, y1 - ny * w_end],
-            ], dtype=np.float32)
-            neck_i = np.round(neck).astype(np.int32).reshape(-1, 1, 2)
+            p1 = (int(round((sx[li] - origin_x) * scale)), int(round((sy[li] - origin_y) * scale)))
+            p2 = (int(round((sx[lj] - origin_x) * scale)), int(round((sy[lj] - origin_y) * scale)))
+            fade = float(np.clip(1.0 - (best_d[li] - 10.0) / 14.0, 0.25, 1.0))
 
             if mode == "darkfield":
                 c_lv = 0.5 * float(sim._cell_camp_level[ci] + sim._cell_camp_level[cj])
-                boost = 1.0 + 0.45 * c_lv
-                cv2.fillPoly(body_buf, [neck_i], float(36.0 * fade * boost), lineType=cv2.LINE_AA)
-                if rim_buf is not None:
-                    s1 = np.round(neck[:3]).astype(np.int32).reshape(-1, 1, 2)
-                    s2 = np.round(neck[3:]).astype(np.int32).reshape(-1, 1, 2)
-                    rim_th = max(1, int(round(0.70 * scale)))
-                    cv2.polylines(rim_buf, [s1], False, float(56.0 * fade * boost), rim_th, lineType=cv2.LINE_AA)
-                    cv2.polylines(rim_buf, [s2], False, float(56.0 * fade * boost), rim_th, lineType=cv2.LINE_AA)
+                val = float((42.0 + 20.0 * c_lv) * fade)
             elif mode == "gfp":
                 expr = 0.5 * float(sim._cell_gfp_expr[ci] + sim._cell_gfp_expr[cj])
-                cv2.fillPoly(body_buf, [neck_i], float(34.0 * expr * fade), lineType=cv2.LINE_AA)
-            elif mode == "camp":
+                val = float(38.0 * expr * fade)
+            else:
                 expr = 0.5 * float(sim._cell_camp_expr[ci] + sim._cell_camp_expr[cj])
                 c_lv = 0.5 * float(sim._cell_camp_level[ci] + sim._cell_camp_level[cj])
-                val = (14.0 + 148.0 * camp_gain * min(c_lv, 1.25)) * expr * fade
-                cv2.fillPoly(body_buf, [neck_i], float(val), lineType=cv2.LINE_AA)
-                if active_buf is not None and c_lv > 0.12:
-                    a_val = 148.0 * camp_gain * min(c_lv, 1.25) * expr * fade
-                    cv2.fillPoly(active_buf, [neck_i], float(a_val), lineType=cv2.LINE_AA)
+                val = float((18.0 + 92.0 * camp_gain * min(c_lv, 1.25)) * expr * fade)
+
+            cv2.line(body_buf, p1, p2, val, th, lineType=cv2.LINE_AA)
 
     def _draw_mound_cores(
         self,
@@ -492,39 +706,38 @@ class DictyosteliumRenderer:
         origin_y: float,
         scale: float,
         buf: np.ndarray,
+        lawn: np.ndarray,
         mode: str = "darkfield",
         camp_gain: float = 1.0,
-        active_buf: np.ndarray | None = None,
     ) -> None:
-        """Add realistic dense 3D cellular aggregate mound cores around active pacemakers."""
+        """Luminous multi-layered granular cellular aggregate mounds at active pacemakers."""
         if len(sim._pacemaker_indices) == 0:
             return
         h, w = buf.shape
         ax_arr = getattr(sim, "_pacemaker_anchor_x", sim._cell_x[sim._pacemaker_indices])
         ay_arr = getattr(sim, "_pacemaker_anchor_y", sim._cell_y[sim._pacemaker_indices])
+        rng = np.random.default_rng(self._seed + 5119)
 
         for i in range(len(sim._pacemaker_indices)):
             mx = float(ax_arr[i])
             my = float(ay_arr[i])
-            # Count cells actually gathered in/near this mound
             d_cells = np.hypot(sim._cell_x - mx, sim._cell_y - my)
-            near = d_cells < 24.0
+            near = d_cells < 36.0
             n_near = int(np.count_nonzero(near))
-            if n_near < 3:
-                continue
+            # Even early in aggregation, pacemakers seed a developing aggregate core
+            eff_n = max(n_near, int(round(3 + min(float(sim._time) * 0.45, 16.0))))
 
-            # Mound radius grows smoothly with aggregated cell count
-            r_world = float(np.clip(5.5 + 1.55 * np.sqrt(n_near), 7.0, 18.0))
+            r_world = float(np.clip(10.5 + 2.0 * np.sqrt(eff_n), 11.5, 24.0))
             cx_vp = (mx - origin_x) * scale
             cy_vp = (my - origin_y) * scale
             r_vp = r_world * scale
-            if cx_vp < -r_vp * 2 or cx_vp > w + r_vp * 2 or cy_vp < -r_vp * 2 or cy_vp > h + r_vp * 2:
+            if cx_vp < -r_vp * 3 or cx_vp > w + r_vp * 3 or cy_vp < -r_vp * 3 or cy_vp > h + r_vp * 3:
                 continue
 
-            mound_camp = float(np.mean(sim._cell_camp_level[near])) if n_near > 0 else 0.0
-            density_f = float(np.clip((n_near - 2) / 18.0, 0.25, 1.0))
+            mound_camp = float(np.mean(sim._cell_camp_level[near])) if n_near > 0 else 0.35
+            density_f = float(np.clip((eff_n - 1) / 13.0, 0.55, 1.0))
 
-            rad_i = max(3, int(np.ceil(r_vp * 2.6)))
+            rad_i = max(4, int(np.ceil(r_vp * 2.8)))
             x0 = max(0, int(np.floor(cx_vp)) - rad_i)
             x1 = min(w, int(np.ceil(cx_vp)) + rad_i + 1)
             y0 = max(0, int(np.floor(cy_vp)) - rad_i)
@@ -535,166 +748,121 @@ class DictyosteliumRenderer:
             xs = np.arange(x0, x1, dtype=np.float32) - np.float32(cx_vp)
             ys = np.arange(y0, y1, dtype=np.float32) - np.float32(cy_vp)
             r2 = (xs[None, :] ** 2 + ys[:, None] ** 2) / max(float(r_vp * r_vp), 1.0)
-            # Smooth compactly supported radial dome (reaches exact 0 before patch edge)
-            taper = np.clip(1.0 - r2 / np.float32(2.5 * 2.5), 0.0, 1.0) ** 2
-            dome = (np.exp(-1.15 * r2) * taper).astype(np.float32)
+            taper = np.clip(1.0 - r2 / np.float32(2.6 * 2.6), 0.0, 1.0) ** 2
+            core_dome = (np.exp(-1.45 * r2) * taper).astype(np.float32)
+            rim_halo = (np.exp(-0.48 * r2) * taper).astype(np.float32)
+            gran = np.float32(0.42) + np.float32(0.95) * lawn[y0:y1, x0:x1]
 
             if mode == "darkfield":
-                amp = (72.0 + 48.0 * mound_camp) * density_f
-                buf[y0:y1, x0:x1] += dome * np.float32(amp)
+                amp_core = (210.0 + 28.0 * mound_camp) * density_f
+                amp_rim = 108.0 * density_f
+                buf[y0:y1, x0:x1] += core_dome * np.float32(amp_core) + rim_halo * gran * np.float32(amp_rim)
             elif mode == "gfp":
-                amp = 48.0 * density_f
-                buf[y0:y1, x0:x1] += dome * np.float32(amp)
+                amp_core = 135.0 * density_f
+                buf[y0:y1, x0:x1] += core_dome * np.float32(amp_core) * (0.65 + 0.50 * lawn[y0:y1, x0:x1])
             elif mode == "camp":
-                # Mound center stays warmly visible and flashes brightly when launching a pulse
-                amp = (28.0 + 185.0 * camp_gain * min(mound_camp * 1.15, 1.25)) * density_f
-                buf[y0:y1, x0:x1] += dome * np.float32(amp)
-                if active_buf is not None and mound_camp > 0.08:
-                    a_amp = 195.0 * camp_gain * min(mound_camp * 1.15, 1.25) * density_f
-                    active_buf[y0:y1, x0:x1] += dome * np.float32(a_amp)
+                amp_core = (62.0 + 155.0 * camp_gain * min(mound_camp * 1.1 + 0.28, 1.25)) * density_f
+                buf[y0:y1, x0:x1] += core_dome * np.float32(amp_core)
 
-    # ── Mode 0: Dark-Field Microscopy ─────────────────────────────────────────
+            # Dense snowy powdery halo of individual bright amoebae packing the mound rim
+            n_m = int(round(95 * density_f))
+            rr = np.abs(rng.normal(0.0, r_vp * 1.05, n_m)) + r_vp * 0.25
+            aa = rng.uniform(0.0, 2.0 * np.pi, n_m)
+            px = np.rint(cx_vp + rr * np.cos(aa)).astype(np.int32)
+            py = np.rint(cy_vp + rr * np.sin(aa)).astype(np.int32)
+            ok = (px >= 0) & (px < w) & (py >= 0) & (py < h)
+            if np.any(ok):
+                sp_amp = np.float32(185.0 if mode == "darkfield" else (112.0 if mode == "gfp" else 130.0 * camp_gain))
+                np.maximum.at(buf, (py[ok], px[ok]), sp_amp)
+
+    # ── Mode 0: Authentic Low-Mag Dark-Field Microscopy ───────────────────────
 
     def render_darkfield(
         self, sim, origin: tuple[float, float], scale: float, shape: tuple[int, int]
     ) -> np.ndarray:
-        """Render dark-field Dictyostelium aggregation micrograph (uint8).
-
-        Optical-density wave scatter rides strictly ON the amoebae, streams,
-        and dense aggregation mounds — never painted across empty agar.
-        """
+        """Render authentic dark-field Dictyostelium chemotaxis micrograph (uint8)."""
         h, w = shape
         ox, oy = origin
-        fine_t, _, coarse_t, period_n = _get_tiled_textures(scale, h, w)
+        fine_t, med_t, coarse_t, lawn_t, period_n = _get_tiled_textures(scale, h, w)
         fine = _slice_tile(fine_t, period_n, ox, oy, scale, h, w)
+        med = _slice_tile(med_t, period_n, ox, oy, scale, h, w)
         coarse = _slice_tile(coarse_t, period_n, ox, oy, scale, h, w)
+        lawn = _slice_tile(lawn_t, period_n, ox, oy, scale, h, w)
 
-        # 1. Clean velvety dark agar substrate: subtle oblique condenser scatter + fine grain
+        # 1. Charcoal dark-field agar substrate + uneven scatter + sub-resolved cell carpet
         bg = (
             self.DF_BG
             + self._oblique_gradient(h, w)
-            + coarse * 1.05
-            + fine * 0.80
+            + coarse * 2.8
+            + fine * 2.0
         ).astype(np.float32)
 
-        specks = self._get_agar_specks(sim.width)
-        spx = (specks[:, 0] - ox) * scale
-        spy = (specks[:, 1] - oy) * scale
-        vis_sp = (spx >= -3) & (spx < w + 3) & (spy >= -3) & (spy < h + 3)
-        for x_p, y_p, r_w, amp in zip(
-            spx[vis_sp], spy[vis_sp], specks[vis_sp, 2], specks[vis_sp, 3]
-        ):
-            r_px = max(1, int(round(float(r_w) * scale)))
-            cv2.circle(
-                bg,
-                (int(round(float(x_p))), int(round(float(y_p)))),
-                r_px,
-                float(self.DF_BG + amp),
-                -1,
-                lineType=cv2.LINE_AA,
-            )
+        # 2. Concentric/spiral darkfield optical-density cAMP waves across granular cell carpet!
+        wave_band, mound_prox = self._eval_darkfield_wave_bands(sim, ox, oy, scale, h, w)
+        carpet_grain = np.clip(0.50 + 0.55 * lawn + 0.18 * med + 0.15 * fine, 0.18, 1.85)
+        wave_contrast = (wave_band - np.float32(0.35)) * np.float32(48.0)
+        bg += wave_contrast * carpet_grain + lawn * (np.float32(10.0) + np.float32(28.0) * wave_band)
 
-        # 2. Translucent amoeboid bodies, cohesive dendritic streams & mound cores
-        body_buf = np.zeros((h, w), dtype=np.float32)
-        rim_buf = np.zeros((h, w), dtype=np.float32)
-        nuc_mask = np.zeros((h, w), dtype=np.float32)
+        # 3. Lacy branching dendritic aggregation streams + rich field of granular speckled amoebae
+        stream_prog = np.float32(np.clip(0.38 + float(sim._time) / 26.0, 0.38, 1.0))
+        dendrites, dend_specks = self._get_mound_dendrites(sim, ox, oy, scale, h, w)
+        dend_gran = np.clip(0.38 + 1.05 * lawn + 0.28 * np.maximum(fine, 0.0), 0.18, 2.2)
+        stream_layer = (
+            dendrites * dend_gran * stream_prog * (np.float32(110.0) + np.float32(38.0) * wave_band)
+            + dend_specks * (np.float32(64.0) + np.float32(32.0) * wave_band)
+        )
 
+        # 4. Individual simulated amoebae + companion micro-amoebae + head-to-tail links + mounds
+        cell_buf = np.zeros((h, w), dtype=np.float32)
         vis_idx = self._visible_indices(sim, ox, oy, scale, h, w, margin_w=24.0)
         if len(vis_idx) > 0:
-            self._draw_stream_chains(sim, vis_idx, ox, oy, scale, body_buf, rim_buf, mode="darkfield")
-            self._draw_mound_cores(sim, ox, oy, scale, body_buf, mode="darkfield")
+            self._draw_stream_chains(sim, vis_idx, ox, oy, scale, cell_buf, mode="darkfield")
+            self._scatter_companion_amoebae(
+                sim, vis_idx, ox, oy, scale, cell_buf, base_amp=96.0
+            )
+            self._draw_mound_cores(sim, ox, oy, scale, cell_buf, lawn, mode="darkfield")
 
             pts, cx_vp, cy_vp, major_vp, minor_vp = self._compute_contours(
                 sim, vis_idx, ox, oy, scale
             )
-
             states = sim._cell_state[vis_idx]
             camp_lv = sim._cell_camp_level[vis_idx]
-            elong = sim._cell_elongation[vis_idx]
-            orient = sim._cell_orient[vis_idx]
-            nuc_asp = sim._cell_nuc_aspect[vis_idx]
-            nuc_aoff = sim._cell_nuc_angle_off[vis_idx]
             scatt_var = sim._cell_scatter_var[vis_idx]
+            orient = sim._cell_orient[vis_idx]
 
-            rim_th = max(1, int(round(0.68 * scale)))
-            front_th = max(1, int(round(0.95 * scale)))
-            arc_idx = self._FRONT_ARC_IDX
-
-            for k in range(len(vis_idx)):
-                st = int(states[k])
-                sv = float(scatt_var[k])
-                # Authentic dark-field optical-density modulation as cAMP wave sweeps cell
-                exc_boost = 1.0 + 0.48 * float(np.clip(camp_lv[k], 0.0, 1.15))
-
-                if st == sim.STATE_AGGREGATED:
-                    body_int = 62.0 * sv * exc_boost
-                    rim_int = 112.0 * sv * exc_boost
-                elif st == sim.STATE_STREAMING:
-                    body_int = 46.0 * sv * exc_boost
-                    rim_int = 94.0 * sv * exc_boost
-                else:
-                    body_int = 34.0 * sv * exc_boost
-                    rim_int = 72.0 * sv * exc_boost
-
-                poly = np.round(pts[k]).astype(np.int32).reshape(-1, 1, 2)
-                cv2.fillPoly(body_buf, [poly], float(body_int), lineType=cv2.LINE_AA)
-
-                # Soft darker nuclear interior
-                nr = max(1, int(round(float(minor_vp[k]) * 0.46)))
-                if nr >= 2:
-                    ang = float(orient[k])
-                    nox = int(round(float(cx_vp[k]) - np.cos(ang) * float(major_vp[k]) * 0.10))
-                    noy = int(round(float(cy_vp[k]) - np.sin(ang) * float(major_vp[k]) * 0.10))
-                    na2 = max(1, int(round(nr * float(nuc_asp[k]))))
-                    ang_deg = float(np.degrees(ang)) + float(nuc_aoff[k])
+            if scale <= 1.25:
+                for k in range(len(vis_idx)):
+                    st = int(states[k])
+                    exc = 1.0 + 0.36 * float(np.clip(camp_lv[k], 0.0, 1.15))
+                    amp = (122.0 if st >= sim.STATE_STREAMING else 98.0) * float(scatt_var[k]) * exc
+                    ctr = (int(round(float(cx_vp[k]))), int(round(float(cy_vp[k]))))
+                    a1 = max(1, int(round(float(major_vp[k]))))
+                    a2 = max(1, int(round(float(minor_vp[k]))))
                     cv2.ellipse(
-                        nuc_mask, (nox, noy), (nr, na2), ang_deg, 0, 360, 0.44, -1, lineType=cv2.LINE_AA
+                        cell_buf, ctr, (a1, a2), float(np.degrees(orient[k])),
+                        0, 360, float(amp), -1, lineType=cv2.LINE_AA,
                     )
+            else:
+                # At 20x/40x high-mag: full amoeboid silhouettes with bright cortical scatter rims
+                rim_th = max(1, int(round(0.65 * scale)))
+                for k in range(len(vis_idx)):
+                    st = int(states[k])
+                    exc = 1.0 + 0.42 * float(np.clip(camp_lv[k], 0.0, 1.15))
+                    sv = float(scatt_var[k])
+                    body_int = (72.0 if st >= sim.STATE_STREAMING else 52.0) * sv * exc
+                    rim_int = (142.0 if st >= sim.STATE_STREAMING else 104.0) * sv * exc
+                    poly = np.round(pts[k]).astype(np.int32).reshape(-1, 1, 2)
+                    cv2.fillPoly(cell_buf, [poly], float(body_int), lineType=cv2.LINE_AA)
+                    cv2.polylines(cell_buf, [poly], True, float(rim_int), rim_th, lineType=cv2.LINE_AA)
 
-                cv2.polylines(
-                    rim_buf, [poly], True, float(rim_int), rim_th, lineType=cv2.LINE_AA
-                )
+        # Combine cells, lacy dendritic streams, and soft darkfield optical scatter
+        fg = cell_buf * np.clip(0.84 + 0.30 * fine, 0.55, 1.45) + stream_layer
+        scatter_near = fast_blur(fg, max(1.4, 2.2 * scale))
+        scatter_wide = fast_blur(cell_buf, max(5.5, 9.5 * scale))
 
-                # Brighter leading-edge lamellipodium ruffle scatter
-                if float(elong[k]) > 0.25:
-                    front_pts = np.round(pts[k, arc_idx]).astype(np.int32).reshape(-1, 1, 2)
-                    cv2.polylines(
-                        rim_buf,
-                        [front_pts],
-                        False,
-                        float(min(210.0, rim_int * 1.24)),
-                        front_th,
-                        lineType=cv2.LINE_AA,
-                    )
-
-                # Delicate trailing retraction wisp on polarized streaming amoebae
-                if st == sim.STATE_STREAMING and float(elong[k]) > 0.58 and scale >= 1.2:
-                    ang = float(orient[k])
-                    tail_p = pts[k, self._N_PTS // 2]
-                    tx = tail_p[0] - np.cos(ang) * float(major_vp[k]) * 0.42
-                    ty = tail_p[1] - np.sin(ang) * float(major_vp[k]) * 0.42
-                    cv2.line(
-                        rim_buf,
-                        (int(round(float(tail_p[0]))), int(round(float(tail_p[1])))),
-                        (int(round(float(tx))), int(round(float(ty)))),
-                        float(rim_int * 0.30),
-                        1,
-                        lineType=cv2.LINE_AA,
-                    )
-
-        body_tex = body_buf * np.clip(1.0 + 0.28 * fine, 0.54, 1.56)
-        if np.any(nuc_mask > 0.01):
-            nuc_soft = fast_blur(nuc_mask, max(0.8, 0.72 * scale))
-            body_tex *= np.clip(1.0 - nuc_soft, 0.46, 1.0)
-
-        # Silky dark-field optical scatter halos strictly around cells, streams & dense mounds
-        rim_soft = fast_blur(rim_buf, max(0.55, 0.48 * scale))
-        scatter_near = fast_blur(rim_buf * 0.65 + body_buf * 0.65, max(1.8, 2.8 * scale))
-        scatter_wide = fast_blur(rim_buf * 0.40 + body_buf * 0.90, max(6.0, 11.5 * scale))
-
-        img = bg + body_tex + rim_soft * 0.86 + scatter_near * 0.34 + scatter_wide * 0.28
-        img *= self._vignette(h, w, 0.11)
-        img = _soft_compress(img, knee=186.0, ceiling=248.0)
+        img = bg + fg * 0.92 + scatter_near * 0.24 + scatter_wide * 0.16
+        img *= self._vignette(h, w, 0.14)
+        img = _soft_compress(img, knee=192.0, ceiling=248.0)
         return np.clip(img, 0.0, 255.0).astype(np.uint8)
 
     # ── Mode 1: GFP Fluorescence (Lifeact / Cytosolic GFP) ────────────────────
@@ -702,28 +870,41 @@ class DictyosteliumRenderer:
     def render_gfp(
         self, sim, origin: tuple[float, float], scale: float, shape: tuple[int, int]
     ) -> np.ndarray:
-        """Render widefield Lifeact/cytoplasmic GFP epifluorescence (uint8)."""
+        """Render widefield Lifeact/cytosolic GFP epifluorescence (uint8)."""
         h, w = shape
         ox, oy = origin
-        fine_t, _, coarse_t, period_n = _get_tiled_textures(scale, h, w)
+        fine_t, _, coarse_t, lawn_t, period_n = _get_tiled_textures(scale, h, w)
         fine = _slice_tile(fine_t, period_n, ox, oy, scale, h, w)
         coarse = _slice_tile(coarse_t, period_n, ox, oy, scale, h, w)
+        lawn = _slice_tile(lawn_t, period_n, ox, oy, scale, h, w)
 
         body_buf = np.zeros((h, w), dtype=np.float32)
         actin_buf = np.zeros((h, w), dtype=np.float32)
         nuc_mask = np.zeros((h, w), dtype=np.float32)
 
+        # Background GFP-positive amoeba lawn & lacy dendritic streams
+        stream_prog = np.float32(np.clip(0.38 + float(sim._time) / 26.0, 0.38, 1.0))
+        dendrites, dend_specks = self._get_mound_dendrites(sim, ox, oy, scale, h, w)
+        dend_gfp = (
+            dendrites * np.clip(0.30 + 1.0 * lawn, 0.12, 2.0) * stream_prog * np.float32(72.0)
+            + dend_specks * np.float32(58.0)
+        )
+        lawn_gfp = lawn * np.float32(15.0)
+
         vis_idx = self._visible_indices(sim, ox, oy, scale, h, w, margin_w=24.0)
         gfp_idx = vis_idx[sim._cell_gfp[vis_idx]]
 
         if len(gfp_idx) > 0:
-            self._draw_stream_chains(sim, vis_idx, ox, oy, scale, body_buf, None, mode="gfp")
-            self._draw_mound_cores(sim, ox, oy, scale, body_buf, mode="gfp")
+            self._draw_stream_chains(sim, vis_idx, ox, oy, scale, body_buf, mode="gfp")
+            self._scatter_companion_amoebae(
+                sim, gfp_idx, ox, oy, scale, body_buf, base_amp=82.0,
+                weights=sim._cell_gfp_expr[gfp_idx].astype(np.float32),
+            )
+            self._draw_mound_cores(sim, ox, oy, scale, body_buf, lawn, mode="gfp")
 
             pts, cx_vp, cy_vp, major_vp, minor_vp = self._compute_contours(
                 sim, gfp_idx, ox, oy, scale
             )
-
             states = sim._cell_state[gfp_idx]
             expr = sim._cell_gfp_expr[gfp_idx]
             elong = sim._cell_elongation[gfp_idx]
@@ -731,233 +912,121 @@ class DictyosteliumRenderer:
             nuc_asp = sim._cell_nuc_aspect[gfp_idx]
             nuc_aoff = sim._cell_nuc_angle_off[gfp_idx]
 
-            rim_th = max(1, int(round(0.75 * scale)))
-            front_th = max(1, int(round(1.55 * scale)))
-            arc_idx = self._FRONT_ARC_IDX
-
-            cell_tmp = np.zeros((h, w), dtype=np.float32)
-
-            for k in range(len(gfp_idx)):
-                st = int(states[k])
-                ex = float(expr[k])
-                el = float(elong[k])
-
-                if st == sim.STATE_AGGREGATED:
-                    base_int = 68.0 * ex
-                elif st == sim.STATE_STREAMING:
-                    base_int = 64.0 * ex
-                else:
-                    base_int = 56.0 * ex
-
-                poly = np.round(pts[k]).astype(np.int32).reshape(-1, 1, 2)
-                x0 = max(0, int(np.floor(pts[k, :, 0].min())) - 3)
-                y0 = max(0, int(np.floor(pts[k, :, 1].min())) - 3)
-                x1 = min(w, int(np.ceil(pts[k, :, 0].max())) + 4)
-                y1 = min(h, int(np.ceil(pts[k, :, 1].max())) + 4)
-                if x1 <= x0 or y1 <= y0:
-                    continue
-
-                roi_tmp = cell_tmp[y0:y1, x0:x1]
-                roi_tmp.fill(0.0)
-                local_poly = poly.copy()
-                local_poly[:, 0, 0] -= x0
-                local_poly[:, 0, 1] -= y0
-                cv2.fillPoly(roi_tmp, [local_poly], float(base_int), lineType=cv2.LINE_AA)
-
-                roi_dst = body_buf[y0:y1, x0:x1]
-                roi_dst[:] = np.maximum(roi_dst, roi_tmp) + 0.38 * np.minimum(roi_dst, roi_tmp)
-
-                # Distinct soft dark nuclear exclusion shadow (matching ref_gfp.jpg)
-                nr = max(1, int(round(float(minor_vp[k]) * 0.56)))
-                if nr >= 2:
-                    ang = float(orient[k])
-                    nox = int(round(float(cx_vp[k]) - np.cos(ang) * float(major_vp[k]) * 0.08))
-                    noy = int(round(float(cy_vp[k]) - np.sin(ang) * float(major_vp[k]) * 0.08))
-                    na2 = max(1, int(round(nr * float(nuc_asp[k]))))
-                    ang_deg = float(np.degrees(ang)) + float(nuc_aoff[k])
+            if scale <= 1.25:
+                for k in range(len(gfp_idx)):
+                    ex = float(expr[k])
+                    amp = (118.0 if int(states[k]) >= sim.STATE_STREAMING else 92.0) * ex
+                    ctr = (int(round(float(cx_vp[k]))), int(round(float(cy_vp[k]))))
+                    a1 = max(1, int(round(float(major_vp[k]))))
+                    a2 = max(1, int(round(float(minor_vp[k]))))
                     cv2.ellipse(
-                        nuc_mask, (nox, noy), (nr, na2), ang_deg, 0, 360, 0.64, -1, lineType=cv2.LINE_AA
+                        body_buf, ctr, (a1, a2), float(np.degrees(orient[k])),
+                        0, 360, float(amp), -1, lineType=cv2.LINE_AA,
                     )
+            else:
+                rim_th = max(1, int(round(0.70 * scale)))
+                front_th = max(1, int(round(1.35 * scale)))
+                arc_idx = self._FRONT_ARC_IDX
+                for k in range(len(gfp_idx)):
+                    ex = float(expr[k])
+                    el = float(elong[k])
+                    base_int = (88.0 if int(states[k]) >= sim.STATE_STREAMING else 72.0) * ex
+                    poly = np.round(pts[k]).astype(np.int32).reshape(-1, 1, 2)
+                    cv2.fillPoly(body_buf, [poly], float(base_int), lineType=cv2.LINE_AA)
 
-                # Faint cortical rim + intense Lifeact-GFP actin crescent on ruffled front fan
-                cv2.polylines(
-                    actin_buf, [poly], True, float(base_int * 0.36), rim_th, lineType=cv2.LINE_AA
-                )
-                front_pts = np.round(pts[k, arc_idx]).astype(np.int32).reshape(-1, 1, 2)
-                front_boost = 0.72 + 0.82 * el
-                cv2.polylines(
-                    actin_buf,
-                    [front_pts],
-                    False,
-                    float(base_int * front_boost),
-                    front_th,
-                    lineType=cv2.LINE_AA,
-                )
+                    nr = max(1, int(round(float(minor_vp[k]) * 0.54)))
+                    if nr >= 2:
+                        ang = float(orient[k])
+                        nox = int(round(float(cx_vp[k]) - np.cos(ang) * float(major_vp[k]) * 0.08))
+                        noy = int(round(float(cy_vp[k]) - np.sin(ang) * float(major_vp[k]) * 0.08))
+                        na2 = max(1, int(round(nr * float(nuc_asp[k]))))
+                        cv2.ellipse(
+                            nuc_mask, (nox, noy), (nr, na2),
+                            float(np.degrees(ang)) + float(nuc_aoff[k]),
+                            0, 360, 0.58, -1, lineType=cv2.LINE_AA,
+                        )
+                    cv2.polylines(actin_buf, [poly], True, float(base_int * 0.34), rim_th, lineType=cv2.LINE_AA)
+                    front_pts = np.round(pts[k, arc_idx]).astype(np.int32).reshape(-1, 1, 2)
+                    cv2.polylines(actin_buf, [front_pts], False, float(base_int * (0.68 + 0.78 * el)), front_th, lineType=cv2.LINE_AA)
 
-                # Delicate trailing retraction filament on polarized migrating amoebae
-                if st == sim.STATE_STREAMING and el > 0.55 and scale >= 1.2:
-                    ang = float(orient[k])
-                    tail_p = pts[k, self._N_PTS // 2]
-                    tx = tail_p[0] - np.cos(ang) * float(major_vp[k]) * 0.55
-                    ty = tail_p[1] - np.sin(ang) * float(major_vp[k]) * 0.55
-                    cv2.line(
-                        actin_buf,
-                        (int(round(float(tail_p[0]))), int(round(float(tail_p[1])))),
-                        (int(round(float(tx))), int(round(float(ty)))),
-                        float(base_int * 0.25),
-                        1,
-                        lineType=cv2.LINE_AA,
-                    )
-
-        cyto = body_buf * np.clip(1.0 + 0.25 * fine, 0.55, 1.52)
+        cyto = (body_buf + dend_gfp + lawn_gfp) * np.clip(1.0 + 0.22 * fine, 0.60, 1.48)
         if np.any(nuc_mask > 0.01):
-            nuc_soft = fast_blur(nuc_mask, max(0.85, 0.80 * scale))
-            cyto *= np.clip(1.0 - nuc_soft, 0.32, 1.0)
+            nuc_soft = fast_blur(nuc_mask, max(0.8, 0.75 * scale))
+            cyto *= np.clip(1.0 - nuc_soft, 0.36, 1.0)
 
-        actin_soft = fast_blur(actin_buf, max(0.68, 0.70 * scale)) * np.clip(1.0 + 0.20 * fine, 0.70, 1.35)
+        actin_soft = fast_blur(actin_buf, max(0.65, 0.68 * scale))
         signal = cyto + actin_soft
 
-        # Widefield diffraction PSF + authentic soft out-of-focus widefield glow
-        in_focus = fast_blur(signal, max(0.48, 0.42 * np.sqrt(scale)))
-        glow_near = fast_blur(signal, max(1.8, 2.8 * scale))
-        glow_wide = fast_blur(signal, max(6.5, 12.5 * scale))
+        in_focus = fast_blur(signal, max(0.45, 0.40 * np.sqrt(scale)))
+        glow_near = fast_blur(signal, max(1.8, 2.6 * scale))
 
-        bg = (self.GFP_BG + coarse * 0.50 + fine * 0.28).astype(np.float32)
-        img = bg + in_focus + glow_near * 0.28 + glow_wide * 0.16
+        bg = (self.GFP_BG + coarse * 0.45 + fine * 0.25).astype(np.float32)
+        img = bg + in_focus + glow_near * 0.22
         img *= self._vignette(h, w, 0.10)
         img = _soft_compress(img, knee=192.0, ceiling=248.0)
         return np.clip(img, 0.0, 255.0).astype(np.uint8)
 
-    # ── Mode 2: cAMP Biosensor Reporter (Cell-Localized Mound-to-Stream Relay) ─
+    # ── Mode 2: cAMP Biosensor Reporter (Spiral/Target Waves on Granular Lawn) ─
 
     def render_camp(
         self, sim, origin: tuple[float, float], scale: float, shape: tuple[int, int]
     ) -> np.ndarray:
-        """Render intracellular cAMP biosensor fluorescence (Flamindo2 / Epac-camps).
-
-        cAMP fluorescence lives strictly INSIDE the amoebae, dendritic streams,
-        and pulsing aggregation mounds (plus a tight soft optical/extracellular
-        glow radiating directly from relaying cells and mounds). Empty cell-free
-        agar stays clean dark microscopy background — making the outward
-        mound-to-stream relay wave and inward chemotaxis immediately intuitive.
-        """
+        """Render Flamindo2/Epac-camps fluorescence across cellular lawn & streams."""
         h, w = shape
         ox, oy = origin
-        fine_t, _, coarse_t, period_n = _get_tiled_textures(scale, h, w)
+        fine_t, med_t, coarse_t, lawn_t, period_n = _get_tiled_textures(scale, h, w)
         fine = _slice_tile(fine_t, period_n, ox, oy, scale, h, w)
+        med = _slice_tile(med_t, period_n, ox, oy, scale, h, w)
         coarse = _slice_tile(coarse_t, period_n, ox, oy, scale, h, w)
+        lawn = _slice_tile(lawn_t, period_n, ox, oy, scale, h, w)
 
         gain = float(sim._camp_reporter_gain)
+        wave_band, _ = self._eval_darkfield_wave_bands(sim, ox, oy, scale, h, w)
+
+        # Wave biosensor fluorescence lives on the granular amoeba lawn & dendritic streams
+        carpet_grain = np.clip(0.35 + 0.95 * lawn + 0.22 * med + 0.14 * fine, 0.12, 2.0)
+        wave_sig = (wave_band ** np.float32(1.15)) * carpet_grain * np.float32(128.0 * gain)
+
+        stream_prog = np.float32(np.clip(0.38 + float(sim._time) / 26.0, 0.38, 1.0))
+        dendrites, dend_specks = self._get_mound_dendrites(sim, ox, oy, scale, h, w)
+        dend_sig = (
+            dendrites * carpet_grain * stream_prog * (np.float32(16.0) + np.float32(95.0 * gain) * wave_band)
+            + dend_specks * (np.float32(14.0) + np.float32(62.0 * gain) * wave_band)
+        )
 
         cell_buf = np.zeros((h, w), dtype=np.float32)
-        active_buf = np.zeros((h, w), dtype=np.float32)
-        nuc_mask = np.zeros((h, w), dtype=np.float32)
-
         vis_idx = self._visible_indices(sim, ox, oy, scale, h, w, margin_w=24.0)
         if len(vis_idx) > 0:
-            # 1. Dendritic stream contact necks & pulsing dense mound centers
-            self._draw_stream_chains(
-                sim, vis_idx, ox, oy, scale, cell_buf, None,
-                mode="camp", camp_gain=gain, active_buf=active_buf,
+            self._draw_stream_chains(sim, vis_idx, ox, oy, scale, cell_buf, mode="camp", camp_gain=gain)
+            self._scatter_companion_amoebae(
+                sim, vis_idx, ox, oy, scale, cell_buf, base_amp=75.0 * gain,
+                weights=(0.25 + 0.95 * np.clip(sim._cell_camp_level[vis_idx], 0.0, 1.2)).astype(np.float32),
             )
-            self._draw_mound_cores(
-                sim, ox, oy, scale, cell_buf,
-                mode="camp", camp_gain=gain, active_buf=active_buf,
-            )
+            self._draw_mound_cores(sim, ox, oy, scale, cell_buf, lawn, mode="camp", camp_gain=gain)
 
-            # 2. Every amoeba expresses intracellular cAMP biosensor:
-            #    dim constitutive trough fluorescence -> bright surge as wave sweeps cell
-            pts, cx_vp, cy_vp, major_vp, minor_vp = self._compute_contours(
+            _, cx_vp, cy_vp, major_vp, minor_vp = self._compute_contours(
                 sim, vis_idx, ox, oy, scale
             )
             camp_expr = sim._cell_camp_expr[vis_idx]
             camp_lv = sim._cell_camp_level[vis_idx]
-            states = sim._cell_state[vis_idx]
             orient = sim._cell_orient[vis_idx]
-            nuc_asp = sim._cell_nuc_aspect[vis_idx]
-            nuc_aoff = sim._cell_nuc_angle_off[vis_idx]
-
-            cell_tmp = np.zeros((h, w), dtype=np.float32)
-
             for k in range(len(vis_idx)):
-                ex = float(camp_expr[k])
                 act = float(np.clip(camp_lv[k], 0.0, 1.25))
-                st = int(states[k])
+                amp = (18.0 + 135.0 * gain * (act ** 0.85)) * float(camp_expr[k])
+                ctr = (int(round(float(cx_vp[k]))), int(round(float(cy_vp[k]))))
+                a1 = max(1, int(round(float(major_vp[k]))))
+                a2 = max(1, int(round(float(minor_vp[k]))))
+                cv2.ellipse(
+                    cell_buf, ctr, (a1, a2), float(np.degrees(orient[k])),
+                    0, 360, float(amp), -1, lineType=cv2.LINE_AA,
+                )
 
-                # Basal biosensor level (softly delineates all streams even in trough)
-                base_c = (20.0 if st >= sim.STATE_STREAMING else 13.0) * ex
-                # Strong nonlinear biosensor surge when cAMP wave hits the cell
-                pulse_c = (178.0 * gain * (act ** 0.85)) * ex
-                c_int = base_c + pulse_c
-
-                poly = np.round(pts[k]).astype(np.int32).reshape(-1, 1, 2)
-                x0 = max(0, int(np.floor(pts[k, :, 0].min())) - 2)
-                y0 = max(0, int(np.floor(pts[k, :, 1].min())) - 2)
-                x1 = min(w, int(np.ceil(pts[k, :, 0].max())) + 3)
-                y1 = min(h, int(np.ceil(pts[k, :, 1].max())) + 3)
-                if x1 <= x0 or y1 <= y0:
-                    continue
-
-                roi_tmp = cell_tmp[y0:y1, x0:x1]
-                roi_tmp.fill(0.0)
-                local_poly = poly.copy()
-                local_poly[:, 0, 0] -= x0
-                local_poly[:, 0, 1] -= y0
-                cv2.fillPoly(roi_tmp, [local_poly], float(c_int), lineType=cv2.LINE_AA)
-
-                roi_dst = cell_buf[y0:y1, x0:x1]
-                roi_dst[:] = np.maximum(roi_dst, roi_tmp) + 0.34 * np.minimum(roi_dst, roi_tmp)
-
-                if pulse_c > 12.0:
-                    roi_act = active_buf[y0:y1, x0:x1]
-                    roi_act[:] = np.maximum(roi_act, roi_tmp * np.float32(pulse_c / max(c_int, 1.0)))
-
-                nr = max(1, int(round(float(minor_vp[k]) * 0.44)))
-                if nr >= 2:
-                    ang = float(orient[k])
-                    nox = int(round(float(cx_vp[k]) - np.cos(ang) * float(major_vp[k]) * 0.08))
-                    noy = int(round(float(cy_vp[k]) - np.sin(ang) * float(major_vp[k]) * 0.08))
-                    na2 = max(1, int(round(nr * float(nuc_asp[k]))))
-                    ang_deg = float(np.degrees(ang)) + float(nuc_aoff[k])
-                    cv2.ellipse(
-                        nuc_mask, (nox, noy), (nr, na2), ang_deg, 0, 360, 0.36, -1, lineType=cv2.LINE_AA
-                    )
-
-        # 3. Localized extracellular cAMP glow ONLY when SLM optogenetics is actively illuminating
-        slm_glow = np.zeros((h, w), dtype=np.float32)
-        if sim._slm_mask is not None and float(np.max(sim._camp)) > 1e-4:
-            fov_w = w / float(scale)
-            fov_h = h / float(scale)
-            hh, hw = max(32, h // 4), max(32, w // 4)
-            wx = ox + (np.arange(hw, dtype=np.float32) + 0.5) * (fov_w / hw)
-            wy = oy + (np.arange(hh, dtype=np.float32) + 0.5) * (fov_h / hh)
-            fs = float(sim._field_scale)
-            camp_src = cv2.GaussianBlur(
-                sim._camp.astype(np.float32), (0, 0), 1.2, borderType=cv2.BORDER_REFLECT
-            )
-            map_x = (wx / fs - 0.5).astype(np.float32)[None, :].repeat(hh, axis=0)
-            map_y = (wy / fs - 0.5).astype(np.float32)[:, None].repeat(hw, axis=1)
-            camp_vp = cv2.remap(
-                camp_src, map_x, map_y,
-                interpolation=cv2.INTER_CUBIC,
-                borderMode=cv2.BORDER_REFLECT,
-            )
-            slm_half = (1.0 - np.exp(-np.maximum(camp_vp, 0.0) / 5.0)) * np.float32(115.0 * gain)
-            slm_glow = cv2.resize(slm_half, (w, h), interpolation=cv2.INTER_CUBIC).astype(np.float32)
-
-        # Apply fine cytoplasmic biosensor granularity and subtle nuclear shadow
-        cell_tex = cell_buf * np.clip(1.0 + 0.24 * fine, 0.62, 1.44)
-        if np.any(nuc_mask > 0.01):
-            nuc_soft = fast_blur(nuc_mask, max(0.8, 0.78 * scale))
-            cell_tex *= np.clip(1.0 - nuc_soft, 0.54, 1.0)
-
-        # Optical PSF + soft localized extracellular diffusion glow radiating ONLY off active cells & mounds
-        in_focus = fast_blur(cell_tex, max(0.48, 0.44 * np.sqrt(scale)))
-        halo_near = fast_blur(active_buf * 0.90 + cell_tex * 0.25, max(2.2, 3.2 * scale))
-        halo_wide = fast_blur(active_buf * 0.85, max(7.0, 11.0 * scale))
+        signal = wave_sig + dend_sig + cell_buf * np.clip(0.85 + 0.24 * fine, 0.55, 1.45)
+        in_focus = fast_blur(signal, max(0.55, 0.50 * np.sqrt(scale)))
+        halo_near = fast_blur(signal, max(2.2, 3.2 * scale))
 
         bg = (self.CAMP_BG + coarse * 0.45 + fine * 0.28).astype(np.float32)
-        img = bg + in_focus + halo_near * 0.42 + halo_wide * 0.28 + slm_glow
+        img = bg + in_focus * 0.86 + halo_near * 0.24
         img *= self._vignette(h, w, 0.11)
         img = _soft_compress(img, knee=192.0, ceiling=248.0)
         return np.clip(img, 0.0, 255.0).astype(np.uint8)

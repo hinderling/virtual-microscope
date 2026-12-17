@@ -23,7 +23,7 @@ BACKEND_INFO = {
 from virtual_microscope.backends.plate_reader.sim import PlateReaderSim
 
 
-def create_sim(assay_type="viability", seed=42, experiment: dict = None) -> PlateReaderSim:
+def create_sim(assay_type="viability", seed=42, experiment: dict = None, **kwargs) -> PlateReaderSim:
     """Create a plate reader simulation.
 
     Optional ``experiment`` dict overrides the default Staurosporine +
@@ -31,7 +31,7 @@ def create_sim(assay_type="viability", seed=42, experiment: dict = None) -> Plat
     schema (compounds list with rows/ic50/hill/max_effect, plus
     concentrations / pos_ctrl_cols / neg_ctrl_cols / drug_cols).
     """
-    return PlateReaderSim(assay_type=assay_type, seed=seed, experiment=experiment)
+    return PlateReaderSim(assay_type=assay_type, seed=seed, experiment=experiment, **kwargs)
 
 
 def setup_plate_reader(assay_type="viability", seed=42, experiment: dict = None):

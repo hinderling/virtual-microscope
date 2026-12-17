@@ -258,18 +258,54 @@ class ColonySim:
             low_var * 1.4 + mid_var * 0.75 + fine_var * 0.95
         ).astype(np.float32)
 
-        # Tiny occasional micro-condensation / agar bubbles (very subtle, realistic lab gel)
-        self._condensation = np.zeros((self.height, self.width), dtype=np.float32)
-        n_specks = int(rng_tex.randint(28, 56))
+        # Delicate organic condensation micro-droplets clustered along an arc near the rim
+        # (authentic laboratory incubator condensation on Petri dish lid/agar perimeter)
+        self._condensation_hi = np.zeros((self.height, self.width), dtype=np.float32)
+        self._condensation_lo = np.zeros((self.height, self.width), dtype=np.float32)
+        arc_center = float(rng_tex.uniform(-2.6, -1.6))  # upper-left rim arc
+        n_arc_drops = int(rng_tex.randint(45, 78))
+        for _ in range(n_arc_drops):
+            ang = arc_center + float(rng_tex.normal(0.0, 0.36))
+            rr = float(rng_tex.uniform(0.84, 0.965)) * self.plate_radius
+            sx = self.cx + rr * np.cos(ang)
+            sy = self.cy + rr * np.sin(ang)
+            dr_b = float(rng_tex.uniform(0.7, 1.7))
+            ix, iy = int(round(sx)), int(round(sy))
+            if 3 <= ix < self.width - 3 and 3 <= iy < self.height - 3:
+                amp = float(rng_tex.uniform(7.0, 18.0))
+                cv2.circle(self._condensation_hi, (ix, iy), max(1, int(round(dr_b))), amp, -1, cv2.LINE_AA)
+                cv2.circle(self._condensation_lo, (ix + 1, iy + 1), max(1, int(round(dr_b))), amp * 0.55, -1, cv2.LINE_AA)
+        # Scattered ultra-faint micro-bubbles across the plate interior
+        n_specks = int(rng_tex.randint(18, 34))
         for _ in range(n_specks):
             ang = rng_tex.uniform(0.0, 2.0 * np.pi)
-            rr = rng_tex.uniform(0.10, 0.96) * self.plate_radius
+            rr = rng_tex.uniform(0.10, 0.92) * self.plate_radius
             sx = int(self.cx + rr * np.cos(ang))
             sy = int(self.cy + rr * np.sin(ang))
             if 2 <= sx < self.width - 2 and 2 <= sy < self.height - 2:
-                amp = float(rng_tex.uniform(3.5, 11.5))
-                cv2.circle(self._condensation, (sx, sy), 1, amp, -1)
-        self._condensation = cv2.GaussianBlur(self._condensation, (0, 0), 0.85)
+                amp = float(rng_tex.uniform(3.0, 9.0))
+                cv2.circle(self._condensation_hi, (sx, sy), 1, amp, -1)
+        self._condensation_hi = cv2.GaussianBlur(self._condensation_hi, (0, 0), 0.70)
+        self._condensation_lo = cv2.GaussianBlur(self._condensation_lo, (0, 0), 0.85)
+        self._condensation = self._condensation_hi
+
+        # Ultra-delicate L-spreader / inoculation loop micro-scratches on agar surface
+        self._spreader_marks = np.zeros((self.height, self.width), dtype=np.float32)
+        if self.plate_type == "spread":
+            n_arcs = int(rng_tex.randint(5, 9))
+            for _ in range(n_arcs):
+                acx = int(self.cx + rng_tex.uniform(-55, 55))
+                acy = int(self.cy + rng_tex.uniform(-55, 55))
+                ar = int(rng_tex.uniform(55, 165))
+                a0 = float(rng_tex.uniform(0, 360))
+                da = float(rng_tex.uniform(35, 95))
+                val = float(rng_tex.uniform(1.8, 3.8))
+                cv2.ellipse(
+                    self._spreader_marks, (acx, acy), (ar, int(ar * rng_tex.uniform(0.75, 1.0))),
+                    float(rng_tex.uniform(0, 180)), a0, a0 + da, val, 1, cv2.LINE_AA,
+                )
+            self._spreader_marks = cv2.GaussianBlur(self._spreader_marks, (0, 0), 0.85)
+            self._spreader_marks *= np.clip((self.plate_radius - 6.0 - self._r_px) * 0.25, 0.0, 1.0)
 
         # Reusable smooth colony biofilm micro-grain field (avoids per-colony RNG!)
         col_g = rng_tex.normal(0.0, 1.0, (128, 128)).astype(np.float32)
@@ -700,18 +736,23 @@ class ColonySim:
         # Apply subtle uneven illumination + overhead directional gradient + pour texture
         agar *= (self._illum_map * self._dir_grad)[:, :, None]
         agar += self._agar_texture[:, :, None]
-        # Ultra-delicate condensation sheen
-        agar += self._condensation[:, :, None] * np.array([0.85, 0.85, 0.80], dtype=np.float32)
+        # Delicate L-spreader micro-grooves & backlit condensation micro-droplets
+        agar += self._spreader_marks[:, :, None] * np.array([0.95, 0.92, 0.84], dtype=np.float32)
+        agar -= self._condensation_lo[:, :, None] * np.array([0.85, 0.82, 0.74], dtype=np.float32)
+        agar += self._condensation_hi[:, :, None] * np.array([1.05, 1.03, 0.96], dtype=np.float32)
 
-        # Curved agar meniscus near the inner wall (dr in [-10, +3])
+        # Warm backlit translucent agar meniscus glow near the inner Petri wall (dr in [-14, +3])
         light_ang = np.arctan2(-0.56, -0.50)  # upper-left key light angle
         ang_cos = np.cos(theta - light_ang)
-        ang_caustic = 0.45 + 0.35 * ang_cos + 0.25 * np.cos(2.0 * (theta - light_ang))
-        ang_caustic_pos = np.clip(ang_caustic, 0.0, 1.35)
-        meniscus_dark = np.exp(-((dr + 6.0) / 4.2) ** 2) * 10.0
-        meniscus_glow = np.exp(-((dr + 0.4) / 2.6) ** 2) * (16.0 + 30.0 * ang_caustic_pos)
+        ang_caustic = 0.48 + 0.34 * ang_cos + 0.24 * np.cos(2.0 * (theta - light_ang))
+        ang_caustic_pos = np.clip(ang_caustic, 0.0, 1.40)
+        # Soft backlit amber translucency band just inside the meniscus
+        amber_halo = np.exp(-((dr + 10.5) / 8.0) ** 2) * (9.0 + 12.0 * ang_caustic_pos)
+        meniscus_dark = np.exp(-((dr + 5.2) / 3.4) ** 2) * 11.5
+        meniscus_glow = np.exp(-((dr + 0.3) / 2.4) ** 2) * (20.0 + 36.0 * ang_caustic_pos)
+        agar += amber_halo[:, :, None] * np.array([1.12, 0.98, 0.72], dtype=np.float32)
         agar -= meniscus_dark[:, :, None]
-        agar += meniscus_glow[:, :, None] * np.array([1.06, 1.00, 0.88], dtype=np.float32)
+        agar += meniscus_glow[:, :, None] * np.array([1.10, 1.02, 0.86], dtype=np.float32)
 
         # Optional confluent bacterial lawn (Kirby-Bauer disk diffusion)
         if self.plate_type == "lawn":
@@ -1162,17 +1203,21 @@ class ColonySim:
             meniscus_skirt = np.exp(-np.maximum(0.0, d_norm - 0.85) ** 2 / 0.12) * (0.18 * peak_h)
             h_local = np.maximum(dome_h * peak_h, meniscus_skirt) * cov_halo
 
-            # Size-dependent opacity: translucent thin spreading halo + creamy raised dome
-            size_op = 0.50 + 0.44 * np.clip((r - 1.2) / 5.5, 0.0, 1.0)
-            halo_apron = np.clip(1.0 - d_halo, 0.0, 1.0) ** 0.78 * (0.46 if is_spread else 0.34)
-            dome_op = size_op * (0.34 + 0.66 * np.clip((1.0 - d_clamped) / 0.32, 0.0, 1.0) ** 0.55)
-            alpha_local = np.clip(np.maximum(cov_dome * dome_op, cov_halo * halo_apron), 0.0, 0.95)
+            # Size-dependent opacity: translucent backlit thinning outer margin + opaque creamy raised dome
+            size_op = 0.54 + 0.42 * np.clip((r - 1.2) / 5.2, 0.0, 1.0)
+            halo_apron = np.clip(1.0 - d_halo, 0.0, 1.0) ** 0.82 * (0.44 if is_spread else 0.32)
+            # Smooth translucent taper near rim (d_norm 0.72..1.0) letting warm backlit agar peek through
+            dome_op = size_op * (0.30 + 0.70 * np.clip((1.0 - d_clamped) / 0.36, 0.0, 1.0) ** 0.58)
+            alpha_local = np.clip(np.maximum(cov_dome * dome_op, cov_halo * halo_apron), 0.0, 0.96)
 
-            # Subtle internal organic biofilm texture
+            # Subtle internal organic biofilm texture + gentle concentric umbonate ring on larger colonies
             mtex = self._colony_microtex[y0:y1, x0:x1]
+            umbonate = (
+                np.exp(-((d_clamped - 0.52) / 0.16) ** 2) * np.clip((r - 5.5) / 8.0, 0.0, 1.0)
+            )
 
             if is_blue:
-                # Authentic X-gal LacZ+ colony (matched to ref_colony_counter.jpg):
+                # Authentic X-gal LacZ+ colony:
                 # Deep rich cerulean-turquoise precipitate in central ~54% core with delicate
                 # organic radial/mottled variation, fading smoothly through translucent sky-teal
                 # into a soft pale creamy-ivory/turquoise outer halo rim!
@@ -1191,16 +1236,20 @@ class ColonySim:
                 col_rgb = col_rgb * b_scale + tint[None, None, :] * 0.45 + mtex[:, :, None] * 2.5
                 blue_local = cov_dome * (0.35 + 0.65 * mid_w)
             else:
-                # Creamy translucent warm-ivory LacZ- dome with soft thinning translucent halo
-                core_w = np.clip(dome_h, 0.0, 1.0) ** 0.78
+                # Creamy translucent warm-ivory LacZ- dome with slightly denser opaque center
+                # and warm translucent thinning outer margin (matched to backlit LB agar!)
+                core_w = np.clip(dome_h + 0.09 * umbonate, 0.0, 1.0) ** 0.72
                 col_rgb = (
                     w_rim[None, None, :] * (1.0 - core_w[:, :, None])
                     + w_core[None, None, :] * core_w[:, :, None]
                 )
+                # Subtle warm amber backlit rim transmission near perimeter
+                rim_glow = np.exp(-((d_clamped - 0.86) / 0.14) ** 2) * cov_dome * 0.18
+                col_rgb = col_rgb * (1.0 - rim_glow[:, :, None]) + (w_rim * np.array([1.04, 0.98, 0.86], dtype=np.float32))[None, None, :] * rim_glow[:, :, None]
                 if has_gfp and mode == 0:
                     col_rgb = col_rgb * np.array([0.97, 1.02, 0.90], dtype=np.float32)
-                b_scale = 0.88 + 0.15 * np.clip(brightness, 0.65, 1.1)
-                col_rgb = col_rgb * b_scale + tint[None, None, :] + mtex[:, :, None] * 2.0
+                b_scale = 0.89 + 0.15 * np.clip(brightness, 0.65, 1.1)
+                col_rgb = col_rgb * b_scale + tint[None, None, :] + mtex[:, :, None] * 2.4 - umbonate[:, :, None] * 4.5
                 blue_local = np.zeros_like(cov_dome)
 
             # Smooth-max union into unified heightfield (creates continuous merging menisci!)
@@ -1240,24 +1289,28 @@ class ColonySim:
         nz = inv_len
 
         ndotl = np.clip(nx * lx + ny * ly + nz * lz, 0.0, 1.0)
-        # Soft subsurface-scattered creamy dome illumination (never hard plastic)
-        shade = 0.80 + 0.24 * ndotl
+        # Soft subsurface-scattered creamy dome illumination + subtle lower-right contact shadow rim
+        grad_mag = np.sqrt(gx * gx + gy * gy)
+        # Delicate refractive contact rim darkening along steep outer colony base (strongest away from light)
+        rim_ao = np.clip(grad_mag * 0.55, 0.0, 0.24) * (0.45 + 0.55 * np.clip(-ndotl + 0.65, 0.0, 1.0))
+        shade = (0.76 + 0.28 * ndotl) * (1.0 - rim_ao)
 
-        # Crisp wet-glossy directional specular catchlight on dome crowns
+        # Crisp wet-glossy mucoid pinpoint specular catchlight + broad wet sheen on dome crowns
         ndoth = np.clip(nx * hx + ny * hy + nz * hz, 0.0, 1.0)
-        spec_tight = (ndoth ** 42.0) * (0.56 * spec_mask)
-        spec_broad = (ndoth ** 8.0) * (0.08 * spec_mask)
+        spec_pin = (ndoth ** 72.0) * (0.78 * spec_mask)
+        spec_tight = (ndoth ** 28.0) * (0.28 * spec_mask)
+        spec_broad = (ndoth ** 8.0) * (0.09 * spec_mask)
 
         albedo = col_num / np.maximum(col_den[:, :, None], 1e-5)
-        # Subtle translucent backlit edge glow (thin margins scatter warm agar backlight)
         shaded = albedo * shade[:, :, None]
 
-        spec_white = np.array([255.0, 253.0, 246.0], dtype=np.float32)[None, None, :]
-        spec_blue = np.array([234.0, 249.0, 254.0], dtype=np.float32)[None, None, :]
+        spec_white = np.array([255.0, 254.0, 249.0], dtype=np.float32)[None, None, :]
+        spec_blue = np.array([236.0, 250.0, 255.0], dtype=np.float32)[None, None, :]
         spec_rgb = spec_white * (1.0 - blue_mask[:, :, None]) + spec_blue * blue_mask[:, :, None]
 
-        shaded = shaded * (1.0 - spec_tight[:, :, None]) + spec_rgb * spec_tight[:, :, None]
-        shaded += spec_broad[:, :, None] * 22.0
+        spec_blend = np.clip(spec_pin + spec_tight, 0.0, 0.88)
+        shaded = shaded * (1.0 - spec_blend[:, :, None]) + spec_rgb * spec_blend[:, :, None]
+        shaded += spec_broad[:, :, None] * 24.0
 
         a3d = alpha_map[:, :, None]
         img[:] = np.clip(img * (1.0 - a3d) + shaded * a3d, 0.0, 255.0)
@@ -1407,14 +1460,14 @@ class ColonySim:
             r_max = self.max_colony_radius
             rate = c.get("growth_rate", self.growth_rate)
 
-            if r < r_max * 0.98:
-                dr = rate * r * (1.0 - r / r_max) * dt
-                dr += self.rng.normal(0, abs(dr) * 0.05)
+            if r < r_max * 0.995:
+                dr = rate * r * max(0.0, 1.0 - r / r_max) * dt
+                dr += self.rng.normal(0, abs(dr) * 0.025)
                 c["radius"] = max(c.get("initial_radius", 1.0),
-                                  min(r_max, r + dr))
+                                  min(r_max, r + max(0.0, dr)))
             else:
-                jitter = self.rng.normal(0, 0.3) * dt
-                c["radius"] = np.clip(r + jitter, r_max * 0.95, r_max * 1.05)
+                # Smooth asymptotic carrying-capacity plateau (zero jitter in videos)
+                c["radius"] = float(min(r_max, r + 0.002 * (r_max - r) * dt))
 
             if "_base_brightness" not in c:
                 c["_base_brightness"] = c["brightness"]

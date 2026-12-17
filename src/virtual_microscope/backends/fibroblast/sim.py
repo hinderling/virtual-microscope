@@ -2178,12 +2178,17 @@ class FibroblastSim(SimBase):
         img = np.full((h, w), 149.0, dtype=np.float32)
         img += self._bg_grad_x * xx + self._bg_grad_y * yy
 
-        # Faint background optical shading
+        # Subtle multi-scale background optical grain & medium shading
         bg_tile = _get_tile("med", scale)
+        bg_fine = _get_tile("fine", scale)
         bn = bg_tile.shape[0]
         bix = (np.arange(w) + int(round(x0 * scale))) % bn
         biy = (np.arange(h) + int(round(y0 * scale))) % bn
-        img += 0.9 * bg_tile[biy[:, None], bix[None, :]]
+        img += 1.45 * bg_tile[biy[:, None], bix[None, :]]
+        fn = bg_fine.shape[0]
+        fix = (np.arange(w) + int(round(x0 * scale))) % fn
+        fiy = (np.arange(h) + int(round(y0 * scale))) % fn
+        img += 0.95 * bg_fine[fiy[:, None], fix[None, :]]
 
         extra = np.zeros((h, w), dtype=np.float32)
 
@@ -2267,16 +2272,16 @@ class FibroblastSim(SimBase):
             nucl_halo = np.clip(_blur(nucl, 0.85 * scale) - nucl, 0.0, None)
 
             img += (
-                -24.0 * T
-                - 6.0 * mask_soft
-                + 17.0 * nm
-                - 52.0 * nucl
-                + 18.0 * nucl_halo
-                - 54.0 * dark_gran
-                + 26.0 * bright_ves
-                - 4.0 * cyto_mottle
-                - 72.0 * nuc_rim
-                - 11.0 * fiber_f
+                -25.0 * T
+                - 6.5 * mask_soft
+                + 18.0 * nm
+                - 38.0 * nucl
+                + 15.0 * nucl_halo
+                - 58.0 * dark_gran
+                + 28.0 * bright_ves
+                - 6.5 * cyto_mottle
+                - 64.0 * nuc_rim
+                - 13.0 * fiber_f
             )
 
             # Optical path height driving refractive phase halo:
@@ -3120,6 +3125,26 @@ class FibroblastSim(SimBase):
 
         self._update_cold_actin(dt)
         self._update_stretch_reorientation(effective_dt)
+
+        # Subtle continuous live lamellipodial ruffling & actin stress-fiber micro-remodeling
+        # (gives authentic live-cell cortical & cytoskeletal breathing even before stretch/drug)
+        if effective_dt > 0.0 and self._cells:
+            t_now = float(self._time)
+            for ci, cell in enumerate(self._cells):
+                for lb in cell["lobes"]:
+                    lb["ruffle_phase"] = float(
+                        (lb["ruffle_phase"] + 0.14 * effective_dt * (1.2 if lb.get("is_lam") else 0.5))
+                        % (2.0 * math.pi)
+                    )
+                for fi, f in enumerate(cell["fibers"]):
+                    base_b = f.get("_base_brightness")
+                    if base_b is None:
+                        base_b = float(f["brightness"])
+                        f["_base_brightness"] = base_b
+                    # Gentle ~6% undulating actin-myosin tension fluctuation
+                    f["brightness"] = base_b * (1.0 + 0.06 * math.sin(0.32 * t_now + ci * 1.7 + fi * 0.9))
+            self._actin_dirty = True
+            self._bf_dirty = True
 
         if self._drug_active or self._drug_washing_out:
             old_effect = self._drug_effect

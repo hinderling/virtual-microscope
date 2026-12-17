@@ -1,18 +1,20 @@
 """fucci backend for virtual-microscope (FucciSim + FUCCI reporter)."""
 
 BACKEND_INFO = {
-    "description": "Simulates FUCCI cell-cycle reporter with mCherry-Cdt1 (G1) and mVenus-Geminin (S/G2/M). Features configurable phase durations with temperature and perfusion.",
-    "channels": ["phase-contrast", "mCherry-Cdt1", "mVenus-Geminin"],
+    "description": "Simulates 3-color FUCCI2 cell-cycle reporter with mCherry-Cdt1 (G1), mVenus-Geminin (S/G2/M), and far-red H2B-miRFP670 chromatin/mitosis dynamics. Features continuous prophase-to-telophase chromosome segregation, configurable phase durations, temperature, and perfusion.",
+    "channels": ["phase-contrast", "mCherry-Cdt1", "mVenus-Geminin", "H2B-miRFP670"],
     "continuous": True,
     "extra_devices": ["Temperature", "Perfusion"],
-    "specimen": "Epithelial cells with FUCCI cell-cycle reporter",
-    "modality": "Phase-contrast + epifluorescence",
+    "specimen": "Epithelial cells with FUCCI2 + H2B-miRFP670 chromatin reporter",
+    "modality": "Phase-contrast + 3-color epifluorescence",
     "experiment_guide": (
-        "Track cell-cycle progression using the FUCCI dual-colour reporter. "
-        "G1-phase cells express mCherry-Cdt1 (red) while S/G2/M cells express "
-        "mVenus-Geminin (green). Watch the monolayer as cells cycle and divide. "
+        "Track cell-cycle progression and continuous mitotic chromatin dynamics "
+        "using the 3-color FUCCI2 + H2B-miRFP670 reporter. G1-phase cells express "
+        "mCherry-Cdt1 (red), S/G2/M cells express mVenus-Geminin (green), and "
+        "far-red H2B-miRFP670 labels chromatin continuously across interphase "
+        "and prophase -> metaphase -> anaphase -> telophase division. "
         "Temperature accelerates or slows cell-cycle progression; perfusion can "
-        "deliver cell-cycle inhibitors."
+        "deliver cell-cycle inhibitors (e.g. thymidine S-block, nocodazole M-block)."
     ),
     "device_effects": {
         "Temperature": "Higher temperature accelerates cell-cycle progression",

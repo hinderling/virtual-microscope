@@ -56,14 +56,14 @@ class SpermSim(SimBase):
         seed: int = 42,
         fixed_dt: float = 0.0,
         internal_scale: int = 4,
-        head_length_px: float = 6.0,         # world px
-        head_width_px: float = 3.0,
-        tail_length_px: float = 30.0,
+        head_length_px: float = 8.4,         # world px (plump pyriform ~5 um head)
+        head_width_px: float = 4.9,
+        tail_length_px: float = 46.0,
         beat_frequency_hz: float = 6.0,      # flagellar beat
-        wave_wavelength_px: float = 18.0,    # spatial wavelength of tail wave
-        wave_amplitude_px: float = 4.0,
+        wave_wavelength_px: float = 28.0,    # spatial wavelength of tail wave
+        wave_amplitude_px: float = 5.4,
         forward_speed_range_px: tuple = (3.0, 6.0),  # px / step (~30-60 µm/s scaled)
-        head_wobble_rad: float = 0.15,        # heading jitter per step
+        head_wobble_rad: float = 0.14,        # heading jitter per step
     ):
         super().__init__(
             width=world_size, height=world_size,
@@ -125,21 +125,21 @@ class SpermSim(SimBase):
         self._z_layer = (app_rng.random(n_sperm) < 0.18).astype(np.float32)
 
         # Non-motile wet-mount semen artifacts anchored to chamber floor
-        # (phase-contrast only): ~6 round cells + ~30 micro-debris specks
-        n_rc = max(3, int(round(6 * (world_size / 512.0) ** 2)))
+        # (phase-contrast only): sparse subtle seminal debris + 1-2 faint out-of-focus specks
+        n_rc = max(1, int(round(2 * (world_size / 512.0) ** 2)))
         self._round_cells = np.column_stack([
             app_rng.uniform(24.0, world_size - 24.0, n_rc),
             app_rng.uniform(24.0, world_size - 24.0, n_rc),
-            app_rng.uniform(2.8, 4.5, n_rc),
-            app_rng.uniform(0.68, 1.00, n_rc),
+            app_rng.uniform(1.8, 3.2, n_rc),
+            app_rng.uniform(0.38, 0.62, n_rc),
         ])
-        n_deb = max(14, int(round(32 * (world_size / 512.0) ** 2)))
+        n_deb = max(24, int(round(58 * (world_size / 512.0) ** 2)))
         self._debris = np.column_stack([
             app_rng.uniform(10.0, world_size - 10.0, n_deb),
             app_rng.uniform(10.0, world_size - 10.0, n_deb),
-            app_rng.uniform(0.42, 1.25, n_deb),
-            app_rng.uniform(0.35, 0.85, n_deb),
-            (app_rng.random(n_deb) < 0.55).astype(np.float64),
+            app_rng.uniform(0.28, 0.95, n_deb),
+            app_rng.uniform(0.32, 0.88, n_deb),
+            (app_rng.random(n_deb) < 0.48).astype(np.float64),
         ])
 
         self._renderer = SpermRenderer(seed=seed)
@@ -164,13 +164,22 @@ class SpermSim(SimBase):
         # Forward propulsion
         self._head_x += np.cos(self._heading) * self._speed * dt
         self._head_y += np.sin(self._heading) * self._speed * dt
-        # Reflect at world edges to keep cells on-screen
-        self._head_x = np.clip(self._head_x, 5, self.width - 5)
-        self._head_y = np.clip(self._head_y, 5, self.height - 5)
-        edge_hit_x = (self._head_x <= 6) | (self._head_x >= self.width - 6)
-        edge_hit_y = (self._head_y <= 6) | (self._head_y >= self.height - 6)
-        self._heading[edge_hit_x] = np.pi - self._heading[edge_hit_x]
-        self._heading[edge_hit_y] = -self._heading[edge_hit_y]
+        # Reflect at world / physical well boundaries
+        wb = getattr(self, "_well_boundary", None)
+        if wb is not None:
+            nx_s, ny_s, nh_s, _ = wb.reflect_headings(
+                self._head_x, self._head_y, self._heading, margin=10.0
+            )
+            self._head_x = np.clip(nx_s, 5.0, self.width - 5.0)
+            self._head_y = np.clip(ny_s, 5.0, self.height - 5.0)
+            self._heading = nh_s
+        else:
+            self._head_x = np.clip(self._head_x, 5, self.width - 5)
+            self._head_y = np.clip(self._head_y, 5, self.height - 5)
+            edge_hit_x = (self._head_x <= 6) | (self._head_x >= self.width - 6)
+            edge_hit_y = (self._head_y <= 6) | (self._head_y >= self.height - 6)
+            self._heading[edge_hit_x] = np.pi - self._heading[edge_hit_x]
+            self._heading[edge_hit_y] = -self._heading[edge_hit_y]
 
         # Beat phase & 3D longitudinal roll advance
         self._beat_phase = (
@@ -183,6 +192,33 @@ class SpermSim(SimBase):
 
         self._step_count += 1
         self._time += dt
+
+    def set_well_boundary(self, boundary) -> None:
+        """Attach a physical PlateSpec well boundary and confine initial sperm."""
+        self._well_boundary = boundary
+        if boundary is None:
+            return
+        sdf, _, _ = boundary.sdf_and_normal(self._head_x, self._head_y)
+        outside = sdf > -12.0
+        if np.any(outside):
+            rx, ry = boundary.sample_inside(
+                self.rng, int(np.count_nonzero(outside)),
+                margin=12.0, width=self.width, height=self.height,
+            )
+            self._head_x[outside] = rx
+            self._head_y[outside] = ry
+        # Also keep wet-mount round cells & debris inside the well
+        for arr in (self._round_cells, self._debris):
+            if len(arr) > 0:
+                s_a, _, _ = boundary.sdf_and_normal(arr[:, 0], arr[:, 1])
+                o_a = s_a > -8.0
+                if np.any(o_a):
+                    rx, ry = boundary.sample_inside(
+                        self._debris_rng, int(np.count_nonzero(o_a)),
+                        margin=8.0, width=self.width, height=self.height,
+                    )
+                    arr[o_a, 0] = rx
+                    arr[o_a, 1] = ry
 
     # ── Viewport-space rendering ──
 
@@ -225,17 +261,20 @@ class SpermSim(SimBase):
         exp_ratio = float(getattr(self, "_current_exposure", 50.0)) / 50.0
 
         if self.mode == 0:
-            read_std = 1.15
-            photon_k = 0.14 / np.sqrt(max(exp_ratio, 0.15))
+            read_std = 1.65
+            photon_k = 0.16 / np.sqrt(max(exp_ratio, 0.15))
         else:
-            read_std = 1.45
+            read_std = 1.70
             photon_k = 0.34 / np.sqrt(max(exp_ratio, 0.15))
             idx, amp = self._renderer.get_hot_pixels(f.shape)
             f.reshape(-1)[idx] += amp * max(exp_ratio, 0.1)
-            f += 1.5  # subtle sCMOS black-level offset
+            f += 2.6  # subtle sCMOS dark pedestal (never flat 0)
 
         noise = self._noise_rng.standard_normal(f.shape, dtype=np.float32)
         f += noise * (read_std + photon_k * np.sqrt(np.maximum(f, 0.0)))
+        if self.mode != 0:
+            over = np.maximum(f - 240.0, 0.0)
+            f = np.minimum(f, 240.0) + 15.0 * (1.0 - np.exp(-over / 22.0))
         return np.clip(f, 0.0, 255.0).astype(np.uint8)
 
     def get_motility_state(self) -> dict:

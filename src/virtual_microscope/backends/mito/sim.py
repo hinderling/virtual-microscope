@@ -409,34 +409,58 @@ class MitoSim(SimBase):
         self._nuc_gx = ngx / nnorm
         self._nuc_gy = ngy / nnorm
 
-        # --- 3. 1-2 natural, softly irregular nucleoli (diagonally offset!) ---
-        n_nucleoli = 2 if grng.random() < 0.80 else 1
+        # --- 3. 1-3 irregular, varied-size nucleoli (NEVER symmetric twin bowling-ball circles!) ---
+        n_nucleoli = int(grng.choice([1, 2, 2, 3]))
         self._nucleoli = []
-        if n_nucleoli == 1:
-            slots = [(float(grng.uniform(-0.18, 0.18)), float(grng.uniform(-0.16, 0.16)))]
-        else:
-            # Diagonal placement inside the oval nucleus (never lined up horizontally!)
-            sgn = 1.0 if grng.random() < 0.5 else -1.0
-            slots = [
-                (float(grng.uniform(-0.44, -0.26)), sgn * float(grng.uniform(0.10, 0.28))),
-                (float(grng.uniform(0.24, 0.44)), -sgn * float(grng.uniform(0.08, 0.26))),
-            ]
-        for sx, sy in slots:
+        placed_n: list[tuple[float, float]] = []
+        for ni in range(n_nucleoli):
+            for _ in range(18):
+                sx = float(grng.uniform(-0.46, 0.46))
+                sy = float(grng.uniform(-0.38, 0.38))
+                if sx * sx + sy * sy > 0.34:
+                    continue
+                if all(math.hypot(sx - ex, sy - ey) > 0.34 for ex, ey in placed_n):
+                    placed_n.append((sx, sy))
+                    break
+            else:
+                sx = float(grng.uniform(-0.35, 0.35))
+                sy = float(grng.uniform(-0.28, 0.28))
             ox_l = sx * nuc_a
             oy_l = sy * nuc_b
             px = self._nuc_cx + ox_l * ca - oy_l * sa
             py = self._nuc_cy + ox_l * sa + oy_l * ca
-            rx = float(grng.uniform(0.20, 0.28) * nuc_b)
-            ry = float(rx * grng.uniform(0.78, 0.96))
+            # Distinct size hierarchy: dominant + smaller secondary/tertiary
+            if ni == 0:
+                rx = float(grng.uniform(0.18, 0.25) * nuc_b)
+            elif ni == 1:
+                rx = float(grng.uniform(0.11, 0.17) * nuc_b)
+            else:
+                rx = float(grng.uniform(0.08, 0.13) * nuc_b)
+            ry = float(rx * grng.uniform(0.68, 0.92))
             ix = int(np.clip(round(px), 0, ws - 1))
             iy = int(np.clip(round(py), 0, ws - 1))
             if self._nuc_dist_in[iy, ix] < rx + 4.5:
                 px = self._nuc_cx + (px - self._nuc_cx) * 0.68
                 py = self._nuc_cy + (py - self._nuc_cy) * 0.68
-                rx = min(rx, max(4.5, float(self._nuc_dist_in[int(py), int(px)]) - 4.5))
-                ry = rx * 0.86
+                rx = min(rx, max(3.5, float(self._nuc_dist_in[int(py), int(px)]) - 4.5))
+                ry = rx * 0.80
             ang_deg = float(grng.uniform(0.0, 180.0))
-            self._nucleoli.append((px, py, rx, ry, ang_deg))
+            dens = float(grng.uniform(0.76, 1.0) if ni == 0 else grng.uniform(0.56, 0.88))
+            self._nucleoli.append((px, py, rx, ry, ang_deg, dens))
+
+        # 6-10 bright heterochromatin chromocenters for authentic DAPI mottling
+        self._chromocenters = []
+        for _ in range(int(grng.integers(6, 11))):
+            sx = float(grng.uniform(-0.74, 0.74))
+            sy = float(grng.uniform(-0.68, 0.68))
+            if sx * sx + sy * sy < 0.78:
+                ox_l = sx * nuc_a
+                oy_l = sy * nuc_b
+                px = self._nuc_cx + ox_l * ca - oy_l * sa
+                py = self._nuc_cy + ox_l * sa + oy_l * ca
+                cr = float(grng.uniform(2.5, 6.2))
+                camp = float(grng.uniform(0.28, 0.62))
+                self._chromocenters.append((px, py, cr, camp))
 
         # --- 4. Static perinuclear vesicles / granules & substrate debris ---
         self._phase_vesicles = []  # (x, y, r, bright_refractile, strength)
@@ -955,8 +979,10 @@ class MitoSim(SimBase):
 
         alive = [t for t in self._tubules if t["alive"]]
 
-        # Motility: subtle node jitter constrained to the organic cytoplasm
-        jitter_scale = 0.25 * temp_factor * dt
+        # Motility: coherent travelling-wave tubule undulation + subtle node jitter
+        jitter_scale = 0.20 * temp_factor * dt
+        wave_amp = 0.28 * temp_factor * min(dt, 3.0)
+        sim_t = float(self._time)
         for t in alive:
             pts = t["points"]
             n_pts = len(pts)
@@ -964,9 +990,22 @@ class MitoSim(SimBase):
                 continue
             dx = self.rng.normal(0.0, jitter_scale, n_pts)
             dy = self.rng.normal(0.0, jitter_scale, n_pts)
+            ph = float(t.get("mod_phase", 0.0))
+            fq = float(t.get("mod_freq", 0.75))
             for j in range(n_pts):
-                px = pts[j][0] + float(dx[j])
-                py = pts[j][1] + float(dy[j])
+                ux, uy = 0.0, 0.0
+                if n_pts >= 3:
+                    p_prev = pts[max(0, j - 1)]
+                    p_next = pts[min(n_pts - 1, j + 1)]
+                    tx = p_next[0] - p_prev[0]
+                    ty = p_next[1] - p_prev[1]
+                    tn = math.hypot(tx, ty) + 1e-6
+                    # Normal-direction smooth sinusoidal undulation along tubule
+                    w_val = wave_amp * math.sin(0.55 * sim_t + j * fq * 0.9 + ph)
+                    ux = (-ty / tn) * w_val
+                    uy = (tx / tn) * w_val
+                px = pts[j][0] + float(dx[j]) + ux
+                py = pts[j][1] + float(dy[j]) + uy
                 if self._in_cytoplasm_loose(px, py):
                     pts[j] = (px, py)
 
@@ -988,20 +1027,42 @@ class MitoSim(SimBase):
             self._cleanup_accum = 0.0
             self._tubules = [t for t in self._tubules if t["alive"]]
 
-        # Photobleaching scaled by active modality profile
-        profile = self._active_modality_profile()
-        bleach_mult = float(profile.get("bleach_rate_mult", 1.0))
-        if bleach_mult > 0:
-            bleach_step = 0.005 * bleach_mult * dt
-            survive = max(0.0, 1.0 - bleach_step)
-            for t in self._tubules:
-                if not t["alive"]:
-                    continue
-                base = t.get("_brightness_floor", max(18.0, t["brightness"] * 0.10))
-                t["_brightness_floor"] = base
-                t["brightness"] = base + (t["brightness"] - base) * survive
+        # Photobleaching scaled by active modality profile (skipped in dark catch-up)
+        if not getattr(self, "_in_catchup", False):
+            profile = self._active_modality_profile()
+            bleach_mult = float(profile.get("bleach_rate_mult", 1.0))
+            if bleach_mult > 0:
+                bleach_step = 0.005 * bleach_mult * dt
+                survive = max(0.0, 1.0 - bleach_step)
+                for t in self._tubules:
+                    if not t["alive"]:
+                        continue
+                    base = t.get("_brightness_floor", max(18.0, t["brightness"] * 0.10))
+                    t["_brightness_floor"] = base
+                    t["brightness"] = base + (t["brightness"] - base) * survive
 
         self._dirty = True
+
+    def fast_forward(self, lag: float) -> None:
+        """Advance mitochondrial dynamics across ``lag`` in the dark without clock desync."""
+        lag = float(lag)
+        if lag <= 0.0:
+            return
+        prev_catchup = getattr(self, "_in_catchup", False)
+        prev_fixed = self.fixed_dt
+        self._in_catchup = True
+        self.fixed_dt = 0.0
+        try:
+            n_steps = min(20, max(1, int(np.ceil(lag / 5.0))))
+            phys_dt = min(lag / n_steps, 5.0)
+            t_start = self._time
+            for _ in range(n_steps):
+                self.step(phys_dt)
+            # Keep internal clock synchronized with global plate lag
+            self._time = t_start + lag
+        finally:
+            self.fixed_dt = prev_fixed
+            self._in_catchup = prev_catchup
 
     def _do_fission(self, tubule):
         """Split a tubule at a random interior point."""
@@ -1114,16 +1175,29 @@ class MitoSim(SimBase):
         nuc_dome = _fast_blur(nuc_dome_raw.astype(np.float32), 1.3)
         nuc_soft = _fast_blur(self._nuc_mask_w, 0.9)
 
-        # Soft nucleoli mask (shared between BF and DAPI for exact registration!)
+        # Soft irregular varied-density nucleoli mask (shared between BF and DAPI for exact registration!)
         nucleoli_hi = np.zeros((ws * 2, ws * 2), dtype=np.float32)
-        for px, py, rx, ry, ang_deg in self._nucleoli:
+        for entry in self._nucleoli:
+            px, py, rx, ry, ang_deg = entry[:5]
+            dens = float(entry[5]) if len(entry) > 5 else 0.85
             cv2.ellipse(
                 nucleoli_hi,
                 (int(round(px * 2)), int(round(py * 2))),
                 (max(2, int(round(rx * 2))), max(2, int(round(ry * 2)))),
-                ang_deg, 0, 360, 1.0, -1, cv2.LINE_AA,
+                ang_deg, 0, 360, dens, -1, cv2.LINE_AA,
             )
         nucleoli_w = cv2.resize(nucleoli_hi, (ws, ws), interpolation=cv2.INTER_AREA)
+
+        # Heterochromatin chromocenters map for rich mottled DAPI
+        chromo_w = np.zeros((ws, ws), dtype=np.float32)
+        for px, py, cr, camp in getattr(self, "_chromocenters", []):
+            cv2.circle(
+                chromo_w,
+                (int(round(px)), int(round(py))),
+                max(1, int(round(cr))),
+                float(camp), -1, cv2.LINE_AA,
+            )
+        chromo_w = _fast_blur(chromo_w, 2.2)
 
         self._static_tex_w = {
             "fine": tex_fine,
@@ -1134,6 +1208,7 @@ class MitoSim(SimBase):
             "nuc_dome": nuc_dome,
             "nuc_soft": nuc_soft,
             "nucleoli_w": nucleoli_w,
+            "chromo_w": chromo_w,
         }
         return self._static_tex_w
 
@@ -1158,8 +1233,10 @@ class MitoSim(SimBase):
         cell_mask = self._cell_mask_w
 
         # Build the smooth base optical field at world resolution (512x512)
+        # with subtle fine coverslip medium grain (avoiding cloudy macro-blotches)
         bg_val = 148.0
         bf_w = np.full((ws, ws), bg_val, dtype=np.float32)
+        bf_w += (1.0 - cell_mask) * (0.42 * tex_coarse + 0.52 * tex_med + 0.75 * tex_fine)
 
         # Subtle out-of-focus substrate debris specks (far from cell)
         debris_w = np.zeros((ws, ws), dtype=np.float32)
@@ -1193,17 +1270,17 @@ class MitoSim(SimBase):
         fibers_w = _fast_blur(fibers_w, 1.1) * cyto_mask * np.clip(1.0 - peri_dome * 0.65, 0.15, 1.0)
         bf_w -= 5.0 * fibers_w
 
-        # Natural phase-contrast halo: bright outside concave edges, delicate
-        # shade-off inside (not an exaggerated dark outline!)
-        mask_soft = _fast_blur(cell_mask, 0.9)
-        extra = 0.42 * mask_soft + 0.68 * T
-        halo = _fast_blur(extra, 5.5) - extra
-        bf_w += 84.0 * np.clip(halo, 0.0, None)
-        bf_w -= 13.0 * np.clip(-halo, 0.0, None) * cell_mask
+        # Softened natural phase-contrast halo: gentle organic glow around spread lamellipodia
+        # (avoids overly crisp white cutout rim!)
+        mask_soft = _fast_blur(cell_mask, 2.0)
+        extra = 0.24 * mask_soft + 0.76 * T
+        halo = _fast_blur(extra, 7.5) - extra
+        bf_w += 42.0 * np.clip(halo, 0.0, None)
+        bf_w -= 9.0 * np.clip(-halo, 0.0, None) * cell_mask
 
-        # Delicate fine lamellipodial cortical ruffle
-        rim_band = np.exp(-((self._cell_dist_in - 1.5) / 1.8) ** 2).astype(np.float32) * cell_mask
-        bf_w -= (3.5 + 3.0 * np.clip(tex_med, 0.0, 2.0)) * rim_band
+        # Delicate fine lamellipodial cortical ruffle (softly feathered into background)
+        rim_band = np.exp(-((self._cell_dist_in - 2.0) / 2.6) ** 2).astype(np.float32) * mask_soft
+        bf_w -= (2.4 + 2.2 * np.clip(tex_med, 0.0, 2.0)) * rim_band
 
         # Granular perinuclear cytoplasm (organelles, ER, vesicles) — smooth
         # translucent outer lamellipodia, rich granular perinuclear belt
@@ -1361,29 +1438,31 @@ class MitoSim(SimBase):
         tex_med = st["med"]
         tex_coarse = st["coarse"]
 
-        # Fine heterochromatin condensations + subtle lamina enrichment
-        chromo = np.clip(tex_med - 0.65, 0.0, 2.0)
+        # Fine heterochromatin condensations + discrete chromocenters + subtle lamina enrichment
+        chromo = np.clip(tex_med - 0.55, 0.0, 2.2)
+        chromo_foci = st.get("chromo_w", 0.0)
         lamina = np.exp(-((self._nuc_dist_in - 3.0) / 3.0) ** 2).astype(np.float32) * nuc_soft
 
-        # Soft dim nucleolar voids + delicate perinucleolar heterochromatin rim
+        # Soft irregular dark nucleolar voids + delicate perinucleolar heterochromatin rim
         nuc_void = _fast_blur(nucleoli_w, 2.6)
-        perinuc_ring = np.clip(_fast_blur(nuc_void, 4.2) - nuc_void, 0.0, None)
+        perinuc_ring = np.clip(_fast_blur(nuc_void, 4.4) - nuc_void, 0.0, None)
 
-        # Balanced mammalian chromatin granularity (fine & even, not splotchy!)
+        # Rich mottled mammalian chromatin granularity
         chromatin = (
-            0.88
-            + 0.10 * tex_med
-            + 0.10 * tex_fine
-            + 0.04 * tex_coarse
-            + 0.09 * chromo
-            + 0.07 * lamina
-            + 0.20 * perinuc_ring
+            0.84
+            + 0.18 * tex_med
+            + 0.12 * tex_fine
+            + 0.07 * tex_coarse
+            + 0.15 * chromo
+            + 0.34 * chromo_foci
+            + 0.10 * lamina
+            + 0.28 * perinuc_ring
         )
-        chromatin = np.clip(chromatin, 0.55, 1.28)
-        sig_w = 158.0 * nuc_dome * chromatin * (1.0 - 0.48 * nuc_void)
+        chromatin = np.clip(chromatin, 0.42, 1.44)
+        sig_w = 158.0 * nuc_dome * chromatin * (1.0 - 0.56 * nuc_void)
 
-        # Gentle widefield nuclear fluorescence halo + sCMOS baseline
-        sig_w = sig_w + 0.09 * _fast_blur(sig_w, 9.5) + 2.5
+        # Gentle widefield nuclear fluorescence halo + subtle non-zero sCMOS baseline
+        sig_w = sig_w + 0.09 * _fast_blur(sig_w, 9.5) + 3.8
 
         if s > 1:
             img = cv2.resize(sig_w, (iw, ih), interpolation=cv2.INTER_LINEAR)
@@ -1509,7 +1588,8 @@ class MitoSim(SimBase):
         mid_w = _fast_blur(c_w, 3.0)
         broad_w = _fast_blur(c_w, 13.5)
         lowfreq_w = (
-            fields["bg_basal_w"]
+            3.2
+            + fields["bg_basal_w"]
             + fields["bg_dye_w"] * psi_scale
             + (0.20 * mid_w + 0.34 * broad_w) * fields["oof_w"]
         )

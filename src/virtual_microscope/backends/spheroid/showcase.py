@@ -8,9 +8,9 @@ from virtual_microscope._showcase_utils import (
 )
 
 
-def _false_color_fluo(gray: np.ndarray, rgb: tuple[int, int, int], dark_floor: float = 2.0) -> np.ndarray:
-    """Map monochrome fluorescence sensor readout to false-color RGB without crushing puncta."""
-    f = np.clip((gray.astype(np.float32) - dark_floor) / (255.0 - dark_floor), 0.0, 1.0)
+def _false_color_fluo(gray: np.ndarray, rgb: tuple[int, int, int], dark_floor: float = 0.0) -> np.ndarray:
+    """Map monochrome fluorescence sensor readout to false-color RGB preserving sCMOS noise floor."""
+    f = np.clip((gray.astype(np.float32) - dark_floor) / max(255.0 - dark_floor, 1.0), 0.0, 1.0)
     out = np.zeros((*gray.shape, 3), dtype=np.uint8)
     out[..., 0] = (f * rgb[0]).clip(0, 255).astype(np.uint8)
     out[..., 1] = (f * rgb[1]).clip(0, 255).astype(np.uint8)

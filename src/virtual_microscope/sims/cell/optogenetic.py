@@ -1459,8 +1459,26 @@ class OptogeneticCell(CellBase):
 
         dx = float(self.vel[0]) * dt
         dy = float(self.vel[1]) * dt
-        self.center[0] = (float(self.center[0]) + dx) % self.width
-        self.center[1] = (float(self.center[1]) + dy) % self.height
+        wb = getattr(self, "_well_boundary", None)
+        if wb is not None:
+            nx_p = float(self.center[0]) + dx
+            ny_p = float(self.center[1]) + dy
+            cx_new, cy_new, hit, wnx, wny = wb.confine_points(
+                nx_p, ny_p, margin=float(self.base_r) + 6.0
+            )
+            self.center[0] = float(np.clip(cx_new, self.base_r, self.width - self.base_r))
+            self.center[1] = float(np.clip(cy_new, self.base_r, self.height - self.base_r))
+            if hit:
+                vn = float(self.vel[0]) * float(wnx) + float(self.vel[1]) * float(wny)
+                if vn > 0.0:
+                    self.vel[0] = float(self.vel[0]) - 2.0 * vn * float(wnx)
+                    self.vel[1] = float(self.vel[1]) - 2.0 * vn * float(wny)
+                inward_ang = math.atan2(-float(wny), -float(wnx))
+                d_in = _wrap_angle(inward_ang - self.polarity_angle)
+                self.polarity_angle = _wrap_angle(self.polarity_angle + 0.65 * d_in)
+        else:
+            self.center[0] = (float(self.center[0]) + dx) % self.width
+            self.center[1] = (float(self.center[1]) + dy) % self.height
 
         # Track smooth actual migration heading (aligns passive rear tail directly behind motion)
         spd = math.hypot(float(self.vel[0]), float(self.vel[1]))

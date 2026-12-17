@@ -29,6 +29,7 @@ def create_sim(
     seed: int = 42,
     experiment=None,
     ladder=None,
+    **kwargs,
 ) -> GelDocSim:
     """Create a gel doc simulation."""
     return GelDocSim(
@@ -37,6 +38,7 @@ def create_sim(
         experiment=experiment,
         ladder=ladder,
         seed=seed,
+        **kwargs,
     )
 
 

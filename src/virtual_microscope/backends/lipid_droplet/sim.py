@@ -370,7 +370,7 @@ class LipidDropletSim(DynamicVoronoiSim):
             pedestal = 2.0 * min(scale, 1.0)
             out = v + fpn * min(scale, 1.0) + shot + pedestal
             return np.clip(out, 0.0, 255.0).astype(np.uint8)
-        return viewport
+        return super()._finalize_output(viewport)
 
     # ── True lazy per-channel rendering ───────────────────────────────────
 
@@ -1729,8 +1729,8 @@ class LipidDropletSim(DynamicVoronoiSim):
             drop_low = cv2.resize(droplet_buf, (ww, wh), interpolation=cv2.INTER_AREA)
             nuc_core_hi = cv2.resize(nuc_core_w, (rw, rh), interpolation=cv2.INTER_LINEAR)
             droplet_buf *= (1.0 - 0.88 * nuc_core_hi)
-            halo_near_w = (0.14 * bloom_scale) * _fast_blur(drop_low, max(0.8, 1.45 * float(ws) * bloom_scale))
-            halo_far_w = (0.09 * bloom_scale) * _fast_blur(drop_low, max(1.8, 4.8 * float(ws) * bloom_scale))
+            halo_near_w = (0.17 * bloom_scale) * _fast_blur(drop_low, max(0.8, 1.55 * float(ws) * bloom_scale))
+            halo_far_w = (0.11 * bloom_scale) * _fast_blur(drop_low, max(1.8, 5.2 * float(ws) * bloom_scale))
             halo_w = halo_near_w * (1.0 - 0.45 * nuc_core_w) + halo_far_w * (1.0 - 0.60 * nuc_mask_w)
             bg_hi = cv2.resize(cyto_bg_w + halo_w, (rw, rh), interpolation=cv2.INTER_LINEAR)
             total = bg_hi + droplet_buf
@@ -1738,8 +1738,8 @@ class LipidDropletSim(DynamicVoronoiSim):
             return cv2.cvtColor(img_g, cv2.COLOR_GRAY2BGR)
 
         droplet_buf *= (1.0 - 0.88 * nuc_core_w)
-        halo_near = (0.14 * bloom_scale) * _fast_blur(droplet_buf, max(0.8, 1.45 * rs * bloom_scale))
-        halo_far = (0.09 * bloom_scale) * _fast_blur(droplet_buf, max(1.8, 4.8 * rs * bloom_scale))
+        halo_near = (0.17 * bloom_scale) * _fast_blur(droplet_buf, max(0.8, 1.55 * rs * bloom_scale))
+        halo_far = (0.11 * bloom_scale) * _fast_blur(droplet_buf, max(1.8, 5.2 * rs * bloom_scale))
         halo_far *= (1.0 - 0.60 * nuc_mask_w)
         halo_near *= (1.0 - 0.45 * nuc_core_w)
 

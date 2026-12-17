@@ -19,6 +19,7 @@ Usage via SimulationBridge:
 from __future__ import annotations
 
 import numpy as np
+from scipy.spatial import cKDTree
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.backends.yeast.render import (
@@ -338,7 +339,7 @@ class YeastSim(SimBase):
             (ori - np.pi * 0.5 + float(self.rng.normal(0.0, 0.22)), 0.92),
         ]
         n = self.n_cells
-        if n <= 1:
+        if n <= 1 or (n > 400 and getattr(self, "_in_catchup", False)):
             return float(candidates[0][0] % (2.0 * np.pi))
 
         xs = self.x[:n]
@@ -448,25 +449,50 @@ class YeastSim(SimBase):
         # Effective contact radius (slightly above geometric mean so ovoid walls kiss cleanly)
         rs = self.radius[alive_idx] * (0.45 + 0.55 * self._aspect_ratio[alive_idx])
 
-        dx = xs[:, None] - xs[None, :]
-        dy = ys[:, None] - ys[None, :]
-        dist2 = dx * dx + dy * dy
-        min_d = (rs[:, None] + rs[None, :]) * 1.02
-        min_d2 = min_d * min_d
-
-        # Overlap pairs (excluding self)
-        mask = (dist2 < min_d2) & (dist2 > 1e-8)
         fx = np.zeros(m, dtype=np.float64)
         fy = np.zeros(m, dtype=np.float64)
-
         step_gain = min(0.35, 0.18 * dt)
-        if np.any(mask):
-            dist = np.sqrt(np.where(mask, dist2, 1.0))
-            overlap = np.where(mask, min_d - dist, 0.0)
-            ux = np.where(mask, dx / dist, 0.0)
-            uy = np.where(mask, dy / dist, 0.0)
-            fx += np.sum(ux * overlap, axis=1) * step_gain
-            fy += np.sum(uy * overlap, axis=1) * step_gain
+
+        if m > 256:
+            # O(m log m) spatial KD-tree path for expanded multi-FOV wellplate colonies
+            max_r = float(rs.max()) * 2.05
+            pts = np.column_stack([xs, ys])
+            tree = cKDTree(pts)
+            pairs = tree.query_pairs(max_r, output_type="ndarray")
+            if len(pairs) > 0:
+                i_p = pairs[:, 0]
+                j_p = pairs[:, 1]
+                dx_p = xs[i_p] - xs[j_p]
+                dy_p = ys[i_p] - ys[j_p]
+                d2_p = dx_p * dx_p + dy_p * dy_p
+                md_p = (rs[i_p] + rs[j_p]) * 1.02
+                hit_p = (d2_p < md_p * md_p) & (d2_p > 1e-8)
+                if np.any(hit_p):
+                    i_p, j_p = i_p[hit_p], j_p[hit_p]
+                    dist_p = np.sqrt(d2_p[hit_p])
+                    ov_p = (md_p[hit_p] - dist_p) * step_gain
+                    ux_p = (dx_p[hit_p] / dist_p) * ov_p
+                    uy_p = (dy_p[hit_p] / dist_p) * ov_p
+                    np.add.at(fx, i_p, ux_p)
+                    np.add.at(fy, i_p, uy_p)
+                    np.add.at(fx, j_p, -ux_p)
+                    np.add.at(fy, j_p, -uy_p)
+        else:
+            dx = xs[:, None] - xs[None, :]
+            dy = ys[:, None] - ys[None, :]
+            dist2 = dx * dx + dy * dy
+            min_d = (rs[:, None] + rs[None, :]) * 1.02
+            min_d2 = min_d * min_d
+
+            # Overlap pairs (excluding self)
+            mask = (dist2 < min_d2) & (dist2 > 1e-8)
+            if np.any(mask):
+                dist = np.sqrt(np.where(mask, dist2, 1.0))
+                overlap = np.where(mask, min_d - dist, 0.0)
+                ux = np.where(mask, dx / dist, 0.0)
+                uy = np.where(mask, dy / dist, 0.0)
+                fx += np.sum(ux * overlap, axis=1) * step_gain
+                fy += np.sum(uy * overlap, axis=1) * step_gain
 
         # Bud steric pushing: growing attached buds smoothly push neighboring cells
         # apart in crowded microcolonies so buds never intersect neighbor cells!
@@ -474,6 +500,8 @@ class YeastSim(SimBase):
         bud_local = np.flatnonzero(b_sizes > 0.06)
         if len(bud_local) > 0:
             bud_gain = min(0.42, 0.24 * dt)
+            b_tree = cKDTree(np.column_stack([xs, ys])) if m > 256 else None
+            max_br = float(rs.max()) * 2.5
             for loc_i in bud_local:
                 ci = int(alive_idx[loc_i])
                 bx, by, bud_b, bud_asp, _, _, _, _ = bud_geometry(
@@ -483,23 +511,44 @@ class YeastSim(SimBase):
                     float(b_sizes[loc_i]),
                 )
                 br_eff = bud_b * (0.48 + 0.52 * bud_asp)
-                dbx = xs - bx
-                dby = ys - by
-                bd2 = dbx * dbx + dby * dby
-                bmin = (rs + br_eff) * 1.01
-                bmask = (bd2 < bmin * bmin) & (bd2 > 1e-8)
-                bmask[loc_i] = False
-                if np.any(bmask):
-                    hits = np.flatnonzero(bmask)
-                    bd = np.sqrt(bd2[hits])
-                    ov = bmin[hits] - bd
-                    ux_b = dbx[hits] / bd
-                    uy_b = dby[hits] / bd
-                    # Push neighbor outward and recoil mother gently
-                    fx[hits] += ux_b * ov * bud_gain
-                    fy[hits] += uy_b * ov * bud_gain
-                    fx[loc_i] -= float(np.sum(ux_b * ov)) * bud_gain * 0.55
-                    fy[loc_i] -= float(np.sum(uy_b * ov)) * bud_gain * 0.55
+                if b_tree is not None:
+                    cand = np.asarray(b_tree.query_ball_point((bx, by), max_br), dtype=np.intp)
+                    cand = cand[cand != loc_i]
+                    if len(cand) == 0:
+                        continue
+                    dbx = xs[cand] - bx
+                    dby = ys[cand] - by
+                    bd2 = dbx * dbx + dby * dby
+                    bmin = (rs[cand] + br_eff) * 1.01
+                    bmask = (bd2 < bmin * bmin) & (bd2 > 1e-8)
+                    if np.any(bmask):
+                        hits = cand[bmask]
+                        bd = np.sqrt(bd2[bmask])
+                        ov = bmin[bmask] - bd
+                        ux_b = dbx[bmask] / bd
+                        uy_b = dby[bmask] / bd
+                        fx[hits] += ux_b * ov * bud_gain
+                        fy[hits] += uy_b * ov * bud_gain
+                        fx[loc_i] -= float(np.sum(ux_b * ov)) * bud_gain * 0.55
+                        fy[loc_i] -= float(np.sum(uy_b * ov)) * bud_gain * 0.55
+                else:
+                    dbx = xs - bx
+                    dby = ys - by
+                    bd2 = dbx * dbx + dby * dby
+                    bmin = (rs + br_eff) * 1.01
+                    bmask = (bd2 < bmin * bmin) & (bd2 > 1e-8)
+                    bmask[loc_i] = False
+                    if np.any(bmask):
+                        hits = np.flatnonzero(bmask)
+                        bd = np.sqrt(bd2[hits])
+                        ov = bmin[hits] - bd
+                        ux_b = dbx[hits] / bd
+                        uy_b = dby[hits] / bd
+                        # Push neighbor outward and recoil mother gently
+                        fx[hits] += ux_b * ov * bud_gain
+                        fy[hits] += uy_b * ov * bud_gain
+                        fx[loc_i] -= float(np.sum(ux_b * ov)) * bud_gain * 0.55
+                        fy[loc_i] -= float(np.sum(uy_b * ov)) * bud_gain * 0.55
 
         if not np.any(fx) and not np.any(fy):
             return
@@ -508,8 +557,29 @@ class YeastSim(SimBase):
         cap_d = max_disp * min(dt, 2.0)
         mag = np.hypot(fx, fy)
         scale = np.where(mag > cap_d, cap_d / np.maximum(mag, 1e-9), 1.0)
-        self.x[alive_idx] = np.clip(xs + fx * scale, 6.0, self.width - 6.0)
-        self.y[alive_idx] = np.clip(ys + fy * scale, 6.0, self.height - 6.0)
+        nx_a = np.clip(xs + fx * scale, 6.0, self.width - 6.0)
+        ny_a = np.clip(ys + fy * scale, 6.0, self.height - 6.0)
+        wb = getattr(self, "_well_boundary", None)
+        if wb is not None:
+            nx_a, ny_a, _, _, _ = wb.confine_points(nx_a, ny_a, margin=8.0)
+        self.x[alive_idx] = nx_a
+        self.y[alive_idx] = ny_a
+
+    def set_well_boundary(self, boundary) -> None:
+        """Attach a physical PlateSpec well boundary and confine initial yeast."""
+        self._well_boundary = boundary
+        if boundary is None or self.n_cells <= 0:
+            return
+        n = self.n_cells
+        sdf, _, _ = boundary.sdf_and_normal(self.x[:n], self.y[:n])
+        outside = sdf > -8.0
+        if np.any(outside):
+            rx, ry = boundary.sample_inside(
+                self.rng, int(np.count_nonzero(outside)),
+                margin=8.0, width=self.width, height=self.height,
+            )
+            self.x[:n][outside] = rx
+            self.y[:n][outside] = ry
 
     # ── Drug response API ──
 
@@ -690,6 +760,23 @@ class YeastSim(SimBase):
         self._accumulate_z_drift(dt)
         self._dirty = True
 
+    def fast_forward(self, lag: float) -> None:
+        """Bounded-cost catch-up for budding yeast microcolonies."""
+        lag = float(lag)
+        if lag <= 0.0:
+            return
+        prev = getattr(self, "_in_catchup", False)
+        self._in_catchup = True
+        try:
+            n_steps = min(15, max(1, int(np.ceil(lag / 8.0))))
+            step_dt = min(lag / n_steps, 12.0)
+            t_start = self._time
+            for _ in range(n_steps):
+                self.step(step_dt)
+            self._time = t_start + lag
+        finally:
+            self._in_catchup = prev
+
     def step_autonomous(self, dt: float | None = None):
         """Background dynamics — same as step."""
         self.step(dt)
@@ -712,6 +799,10 @@ class YeastSim(SimBase):
         )
         daughter_x = float(np.clip(bx, 6.0, self.width - 6.0))
         daughter_y = float(np.clip(by, 6.0, self.height - 6.0))
+        wb = getattr(self, "_well_boundary", None)
+        if wb is not None:
+            dx_c, dy_c, _, _, _ = wb.confine_points(daughter_x, daughter_y, margin=8.0)
+            daughter_x, daughter_y = float(dx_c), float(dy_c)
 
         if self.n_cells >= len(self.x):
             self._grow_arrays()
@@ -844,14 +935,20 @@ class YeastSim(SimBase):
             photon_k = 0.14
             offset = 0.0
         else:
-            read_std = 1.05
+            read_std = 1.55
             photon_k = 0.25
-            # Subtle dark-level baseline on fluorescence detector
-            offset = 2.0 * min(1.0, gain)
+            # Authentic dark-level pedestal on fluorescence detector (never flat 0)
+            offset = 3.0 * min(1.0, gain)
 
         f += offset
         noise = self._noise_rng.standard_normal(f.shape, dtype=np.float32)
         f += noise * (read_std + photon_k * np.sqrt(np.maximum(f, 0.0)))
+        if self.mode > 0:
+            # Gentle highlight shoulder above 232 prevents flat 255 septum blowouts
+            over = np.maximum(f - np.float32(232.0), np.float32(0.0))
+            f = np.minimum(f, np.float32(232.0)) + np.float32(19.0) * (
+                np.float32(1.0) - np.exp(-over / np.float32(28.0))
+            )
         return np.clip(f, 0.0, 255.0).astype(np.uint8)
 
     def snap_frame(

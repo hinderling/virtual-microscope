@@ -14,9 +14,10 @@ MCHERRY = (255, 34, 72)
 def _colorize_fl(img: np.ndarray, color: tuple[int, int, int],
                  phigh: float = 99.85, gamma: float = 0.92) -> np.ndarray:
     """Map grayscale fluorescence to RGB while preserving highlight detail
-    (trabecular ridges, endothelial cell bodies) on sparse organs."""
-    gray = contrast_stretch(to_gray(img), plow=1.0, phigh=phigh)
-    norm = np.power(gray.astype(np.float32) / 255.0, gamma)
+    and subtle dark sCMOS noise floor."""
+    gray = to_gray(img).astype(np.float32)
+    hi = max(float(np.percentile(gray, phigh)), 165.0)
+    norm = np.power(np.clip(gray / max(hi, 1.0), 0.0, 1.0), gamma)
     out = np.zeros((*gray.shape, 3), dtype=np.uint8)
     out[..., 0] = (norm * color[0]).clip(0, 255).astype(np.uint8)
     out[..., 1] = (norm * color[1]).clip(0, 255).astype(np.uint8)
@@ -39,9 +40,9 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     sim.camera_offset = np.array([75.0, 0.0])
     sim.focal_plane = 0.0
 
-    # 1 — Brightfield
+    # 1 — Brightfield (preserve authentic transmitted Köhler tone without noise stretching)
     bf = snap_channel(sim, mode=0, exposure=50.0)
-    img1 = apply_cmap(bf, "gray")
+    img1 = apply_cmap(bf, "gray", stretch=False)
 
     # 2 — GFP vasculature
     gfp = snap_channel(sim, mode=1, exposure=60.0)

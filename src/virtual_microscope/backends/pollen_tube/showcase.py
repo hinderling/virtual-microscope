@@ -56,9 +56,9 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     for _ in range(75):
         sim.step(dt=1.0)
 
-    # 1 — Brightfield / phase-contrast
+    # 1 — True-color Brightfield
     bf_early = snap_channel(sim, mode=0, exposure=50.0)
-    img1 = apply_cmap(bf_early, "gray", stretch=False)
+    img1 = bf_early if bf_early.ndim == 3 else apply_cmap(bf_early, "gray", stretch=False)
 
     # 2 — Tip-focused Ca2+ fluorescence (green)
     ca_early = snap_channel(sim, mode=1, exposure=95.0)
@@ -68,7 +68,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     for _ in range(95):
         sim.step(dt=1.0)
     bf_late = snap_channel(sim, mode=0, exposure=50.0)
-    img3 = apply_cmap(bf_late, "gray", stretch=False)
+    img3 = bf_late if bf_late.ndim == 3 else apply_cmap(bf_late, "gray", stretch=False)
 
     # 4 — Composite (brightfield + green tip-focused Ca2+ fluorescence)
     ca_late = snap_channel(sim, mode=1, exposure=95.0)

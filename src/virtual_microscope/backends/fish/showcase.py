@@ -9,52 +9,84 @@ from virtual_microscope._showcase_utils import snap_channel, to_gray
 def _tint_dapi(img: np.ndarray) -> np.ndarray:
     """Render DAPI nuclear counterstain in deep clinical royal-blue LUT.
 
-    Keeps DAPI rich cobalt/royal blue (low R/G contamination) so overlaid
-    SpectrumOrange FISH puncta stay blazing fiery red-orange instead of
-    washing out to white.
+    Preserves the subtle dark navy-black sCMOS noise floor and faint
+    perinuclear cytoplasmic autofluorescence (never clipping to flat 0)
+    while keeping DAPI rich cobalt/royal blue so overlaid SpectrumOrange
+    and SpectrumGreen FISH puncta stay crisp and vivid.
     """
     g = to_gray(img).astype(np.float32)
-    g = np.clip((g - 5.0) / 245.0, 0.0, 1.0)
-    t = np.power(g, 0.96)
+    # Soft floor mapping preserves subtle dark-navy sCMOS noise (~2-12 ADU)
+    # Deep sapphire/cobalt blue LUT (low R/G contamination) matching ref_fish_fl
+    t = np.clip((g - 1.0) / 250.0, 0.0, 1.0)
+    t_mid = np.power(t, 1.02)
     out = np.zeros((*g.shape, 3), dtype=np.float32)
-    out[..., 0] = 16.0 * t + 36.0 * (t ** 2.6)
-    out[..., 1] = 44.0 * t + 56.0 * (t ** 2.2)
-    out[..., 2] = 188.0 * t + 48.0 * (t ** 1.5)
+    out[..., 0] = 8.0 * t_mid + 20.0 * (t ** 2.8)
+    out[..., 1] = 36.0 * t_mid + 44.0 * (t ** 2.4)
+    out[..., 2] = 178.0 * t_mid + 46.0 * (t ** 1.6)
+    # Subtle dark-navy sCMOS baseline tint (keeps background authentic, never pure 0)
+    out[..., 0] += 1.5
+    out[..., 1] += 4.5
+    out[..., 2] += 9.5
     return np.clip(out, 0.0, 255.0).astype(np.uint8)
 
 
 def _tint_spectrum_orange(img: np.ndarray) -> np.ndarray:
     """Render SpectrumOrange / Cy3 FISH probe channel without background blowup.
 
-    Avoids destructive 99.5th-percentile stretching (which blows up faint
-    autofluorescence because crisp FISH puncta occupy <0.5% of pixels).
     Maps delicate Airy wings to deep crimson-red, main puncta to vivid fiery
-    SpectrumOrange-red, and peak probe/cluster cores to bright glowing orange.
+    SpectrumOrange-red, and peak probe/cluster cores to bright glowing orange-white.
     """
     g = to_gray(img).astype(np.float32)
-    t = np.clip((g - 2.0) / 248.0, 0.0, 1.0)
+    t = np.clip((g - 1.5) / 245.0, 0.0, 1.0)
     out = np.zeros((*g.shape, 3), dtype=np.float32)
-    out[..., 0] = 255.0 * np.power(t, 0.68)
-    out[..., 1] = 130.0 * np.power(t, 1.75) + 45.0 * np.power(t, 3.4)
-    out[..., 2] = 48.0 * np.power(t, 3.2)
+    out[..., 0] = 255.0 * np.power(t, 0.64)
+    out[..., 1] = 135.0 * np.power(t, 1.65) + 72.0 * np.power(t, 3.2)
+    out[..., 2] = 75.0 * np.power(t, 3.0)
     return np.clip(out, 0.0, 255.0).astype(np.uint8)
 
 
-def _merge_dapi_fish(dapi_rgb: np.ndarray, fish_rgb: np.ndarray) -> np.ndarray:
-    """Clinical dual-bandpass DAPI + SpectrumOrange merge.
+def _tint_spectrum_green(img: np.ndarray) -> np.ndarray:
+    """Render SpectrumGreen / FITC centromeric reference probe (CEP17) channel.
+
+    Preserves ultra-faint greenish perinuclear cytoplasmic autofluorescence ghost
+    while rendering diffraction-limited FITC puncta as crisp vivid emerald-green
+    spots with hot lime-white centers.
+    """
+    g = to_gray(img).astype(np.float32)
+    t = np.clip((g - 1.5) / 245.0, 0.0, 1.0)
+    out = np.zeros((*g.shape, 3), dtype=np.float32)
+    out[..., 0] = 52.0 * np.power(t, 2.2) + 125.0 * np.power(t, 3.6)
+    out[..., 1] = 255.0 * np.power(t, 0.66)
+    out[..., 2] = 72.0 * np.power(t, 1.45) + 95.0 * np.power(t, 3.4)
+    return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+
+def _merge_dapi_fish(
+    dapi_rgb: np.ndarray,
+    fish_rgb: np.ndarray,
+    green_rgb: np.ndarray | None = None,
+) -> np.ndarray:
+    """Clinical multi-bandpass DAPI + SpectrumOrange (+ optional SpectrumGreen) merge.
 
     Uses physically additive fluorescence blending with gentle blue-channel
-    headroom attenuation under intense orange probe cores so red-orange
+    headroom attenuation under intense probe cores so red-orange and emerald-green
     puncta remain vivid and never clip to washed-out lavender-white.
     """
     d = dapi_rgb.astype(np.float32)
     f = fish_rgb.astype(np.float32)
-    # Intense SpectrumOrange spot cores dominate the local blue transmission
-    probe_strength = np.clip(f[..., 0] / 255.0, 0.0, 1.0) ** 1.6
+    probe_r = np.clip(f[..., 0] / 255.0, 0.0, 1.0) ** 1.5
+    if green_rgb is not None:
+        g = green_rgb.astype(np.float32)
+        probe_g = np.clip(g[..., 1] / 255.0, 0.0, 1.0) ** 1.6
+    else:
+        g = 0.0
+        probe_g = 0.0
+
+    probe_tot = np.clip(probe_r + probe_g, 0.0, 1.0)
     out = np.empty_like(d)
-    out[..., 0] = np.clip(d[..., 0] * (1.0 - 0.55 * probe_strength) + f[..., 0], 0.0, 255.0)
-    out[..., 1] = np.clip(d[..., 1] * (1.0 - 0.65 * probe_strength) + f[..., 1], 0.0, 255.0)
-    out[..., 2] = np.clip(d[..., 2] * (1.0 - 0.78 * probe_strength) + f[..., 2], 0.0, 255.0)
+    out[..., 0] = np.clip(d[..., 0] * (1.0 - 0.50 * probe_tot) + f[..., 0] + (g[..., 0] if green_rgb is not None else 0.0), 0.0, 255.0)
+    out[..., 1] = np.clip(d[..., 1] * (1.0 - 0.60 * probe_r) + f[..., 1] + (g[..., 1] if green_rgb is not None else 0.0), 0.0, 255.0)
+    out[..., 2] = np.clip(d[..., 2] * (1.0 - 0.78 * probe_r - 0.62 * probe_g) + f[..., 2] + (g[..., 2] if green_rgb is not None else 0.0), 0.0, 255.0)
     return out.astype(np.uint8)
 
 
@@ -139,38 +171,46 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
         del_frac=0.10,
         amp_range=(6, 11),
         objective=20,
-        nuc_frac=0.38,
-        fwhm=1.15,
+        nuc_frac=0.41,
+        fwhm=1.10,
     )
     _center_on_amplified_region(sim, fov_world=256.0)
 
-    # 1 — DAPI counterstain (royal-blue chromatin nuclei)
+    # 1 — DAPI counterstain (royal-blue mottled chromatin nuclei + subtle navy sCMOS floor)
     nuc = snap_channel(sim, mode=1, exposure=55.0)
     img1 = _tint_dapi(nuc)
 
-    # 2 — SpectrumOrange FISH probes (crisp puncta & amplified micro-clusters)
+    # 2 — Dual-probe FISH (SpectrumOrange HER2 + SpectrumGreen CEP17 puncta & HSR clusters)
     fish_ch = snap_channel(sim, mode=sim._fish_mode_id, exposure=55.0)
-    img2 = _tint_spectrum_orange(fish_ch)
+    fish_grn = snap_channel(sim, mode=sim._fish_green_mode_id, exposure=55.0)
+    orange_rgb = _tint_spectrum_orange(fish_ch)
+    green_rgb = _tint_spectrum_green(fish_grn)
+    img2 = np.clip(orange_rgb.astype(np.float32) + green_rgb.astype(np.float32), 0.0, 255.0).astype(np.uint8)
 
-    # 3 — Dual-channel DAPI + SpectrumOrange merge
-    img3 = _merge_dapi_fish(img1, img2)
+    # 3 — Clinical 3-color merge (DAPI + HER2 SpectrumOrange + CEP17 SpectrumGreen)
+    img3 = _merge_dapi_fish(img1, orange_rgb, green_rgb)
 
-    # 4 — High-magnification 40x HER2-amplified tumor nuclei (dense HSR clusters)
+    # 4 — High-magnification 40x HER2/CEP17 view (paired diploid + amplified tumor nuclei)
     sim2 = _build(
-        n_cells=72,
+        n_cells=64,
         sim_seed=seed + 11,
         locus_copies=2,
-        amp_frac=0.50,
+        amp_frac=0.35,
         del_frac=0.05,
-        amp_range=(7, 13),
+        amp_range=(6, 11),
         objective=40,
-        nuc_frac=0.40,
-        fwhm=0.82,
+        nuc_frac=0.44,
+        fwhm=0.80,
     )
     _center_on_amplified_region(sim2, fov_world=128.0)
     nuc2 = snap_channel(sim2, mode=1, exposure=55.0)
     fish2 = snap_channel(sim2, mode=sim2._fish_mode_id, exposure=55.0)
-    img4 = _merge_dapi_fish(_tint_dapi(nuc2), _tint_spectrum_orange(fish2))
+    fish2_g = snap_channel(sim2, mode=sim2._fish_green_mode_id, exposure=55.0)
+    img4 = _merge_dapi_fish(
+        _tint_dapi(nuc2),
+        _tint_spectrum_orange(fish2),
+        _tint_spectrum_green(fish2_g),
+    )
 
     del sim, sim2
     return [img1, img2, img3, img4]

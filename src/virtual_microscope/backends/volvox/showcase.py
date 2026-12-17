@@ -15,8 +15,8 @@ _ECM_HI = np.array([255.0, 232.0, 172.0], dtype=np.float32)
 def _colorize_scientific(
     gray: np.ndarray, mid: np.ndarray, hi: np.ndarray, gamma: float = 0.92
 ) -> np.ndarray:
-    """Map raw 8-bit fluorescence frame to RGB with natural highlight roll-off."""
-    norm = np.clip((gray.astype(np.float32) - 1.5) / 236.0, 0.0, 1.0) ** gamma
+    """Map raw 8-bit fluorescence frame to RGB preserving sCMOS dark floor & highlight roll-off."""
+    norm = np.clip(gray.astype(np.float32) / 238.0, 0.0, 1.0) ** gamma
     peak = np.clip((norm - 0.65) / 0.35, 0.0, 1.0) ** 1.4
     base_rgb = norm[..., None] * mid[None, None, :]
     out = base_rgb * (1.0 - 0.42 * peak[..., None]) + (peak[..., None] * hi[None, None, :]) * 0.42
@@ -25,8 +25,8 @@ def _colorize_scientific(
 
 def _composite_fluo(chl_gray: np.ndarray, ecm_gray: np.ndarray) -> np.ndarray:
     """Balanced additive scientific merge of Chlorophyll (emerald) + Pherophorin ECM (amber)."""
-    c = np.clip((chl_gray.astype(np.float32) - 1.5) / 235.0, 0.0, 1.0) ** 0.92
-    e = np.clip((ecm_gray.astype(np.float32) - 1.5) / 235.0, 0.0, 1.0) ** 0.94
+    c = np.clip(chl_gray.astype(np.float32) / 238.0, 0.0, 1.0) ** 0.92
+    e = np.clip(ecm_gray.astype(np.float32) / 238.0, 0.0, 1.0) ** 0.94
     rgb = (
         c[..., None] * (_CHL_MID * 1.05)[None, None, :]
         + e[..., None] * (_ECM_MID * 0.90)[None, None, :]

@@ -289,6 +289,22 @@ class ScatteredCellSim(SimBase):
         # Handle collisions
         self._handle_collisions_with_spatial_grid()
 
+        # Enforce physical PlateSpec well-wall confinement if attached
+        wb = getattr(self, "_well_boundary", None)
+        if wb is not None:
+            for cell in self._cells:
+                margin = float(getattr(cell, "base_r", self.base_radius)) + 6.0
+                cx_n, cy_n, hit, wnx, wny = wb.confine_points(
+                    cell.center[0], cell.center[1], margin=margin
+                )
+                if hit:
+                    cell.center[0] = float(np.clip(cx_n, margin, self.width - margin))
+                    cell.center[1] = float(np.clip(cy_n, margin, self.height - margin))
+                    vn = float(cell.vel[0]) * float(wnx) + float(cell.vel[1]) * float(wny)
+                    if vn > 0.0:
+                        cell.vel[0] -= 2.0 * vn * float(wnx)
+                        cell.vel[1] -= 2.0 * vn * float(wny)
+
         # Sync collision/behavior changes back to arrays so next step
         # starts from the corrected positions, velocities, and radii
         for i, cell in enumerate(self._cells):
@@ -303,6 +319,24 @@ class ScatteredCellSim(SimBase):
             # Resync numpy arrays after cell list changes
             # This protects against index misalignment by rebuilding arrays completely
             self._resync_arrays_after_division()
+
+    def set_well_boundary(self, boundary) -> None:
+        """Attach a physical PlateSpec well boundary and confine all cells."""
+        self._well_boundary = boundary
+        if boundary is None:
+            return
+        rng = np.random.default_rng(int(getattr(self, "seed", 0)) + 12345)
+        for i, cell in enumerate(self._cells):
+            cell._well_boundary = boundary
+            margin = float(getattr(cell, "base_r", self.base_radius)) + 6.0
+            sdf, _, _ = boundary.sdf_and_normal(cell.center[0], cell.center[1])
+            if float(sdf) > -margin:
+                rx, ry = boundary.sample_inside(
+                    rng, 1, margin=margin, width=self.width, height=self.height
+                )
+                cell.center[0] = float(rx[0])
+                cell.center[1] = float(ry[0])
+            self.centers[i] = cell.center
 
     def _handle_collisions_with_spatial_grid(self) -> None:
         """Use SpatialGrid for collision detection."""

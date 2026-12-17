@@ -52,35 +52,57 @@ def _build_top_mask(sim) -> np.ndarray:
 def _overlay_mask(
     bf_rgb: np.ndarray,
     mask: np.ndarray,
-    color: tuple[int, int, int] = (55, 145, 255),
-    alpha: float = 0.28,
+    color: tuple[int, int, int] = (36, 178, 255),
+    alpha: float = 0.15,
+    edge_sigma: float = 5.2,
 ) -> np.ndarray:
-    """Overlay *mask* onto *bf_rgb* as a soft projected DMD/SLM blue light wash."""
-    soft = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (0, 0), 2.4)
-    a = (soft * alpha)[..., None]
+    """Overlay *mask* onto *bf_rgb* as a translucent optical DMD/SLM light beam.
+
+    Uses wide optical PSF edge feathering (sigma ~ 4.5-6.0) and physical
+    additive/screen photonic blending so the underlying phase-contrast cell
+    morphology, ruffles, and halos shine cleanly through the projected light.
+    """
+    raw = mask.astype(np.float32) / 255.0
+    soft = cv2.GaussianBlur(raw, (0, 0), edge_sigma)
+    # Gentle wide diffraction halo skirt around the focused DMD beam spot
+    halo = cv2.GaussianBlur(raw, (0, 0), edge_sigma * 2.1)
+    beam = np.clip(0.84 * soft + 0.16 * halo, 0.0, 1.0)
+    peak = float(beam.max())
+    if peak > 1e-4:
+        beam = np.clip(beam / max(peak, 0.78), 0.0, 1.0)
+
+    # Cap effective optical luminance gain cleanly even when external callers
+    # pass legacy paint-alpha values (e.g. 0.26-0.28) so phase detail never washes out.
+    eff_alpha = min(float(alpha), 0.16)
+    base = bf_rgb.astype(np.float32)
     col = np.array(color, dtype=np.float32)[None, None, :]
-    out = bf_rgb.astype(np.float32) * (1.0 - a) + col * a
+    # Physical screen/additive optical light lift (preserves 100% local cell contrast)
+    lift = (beam * eff_alpha)[..., None] * col * (1.0 - 0.44 * (base / 255.0))
+    out = base + lift
+    out[..., 0] -= 3.5 * beam * eff_alpha * (base[..., 0] / 128.0)
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
 def _merge_fluo_rgb(dapi: np.ndarray, membrane: np.ndarray) -> np.ndarray:
     """Additive scientific fluorescence composite: DAPI (deep sapphire royal blue) + Phalloidin (copper/fiery orange-red).
 
-    Preserves subtle dark sCMOS sensor floor (~2-5 RGB) and avoids lavender/white
-    clipping on DAPI chromatin peaks.
+    Preserves subtle live dark sCMOS sensor read-noise floor (~2-5 RGB, zero
+    flat (0,0,0) clipping) and avoids lavender/white clipping on DAPI peaks.
     """
     d_raw = dapi.astype(np.float32)
     m_raw = membrane.astype(np.float32)
-    d_bg = np.clip(d_raw * 0.32, 0.0, 2.2)
-    m_bg = np.clip(m_raw * 0.50, 0.0, 4.0)
+    # Live dark sCMOS floor from unclipped sensor read noise (~6 +/- 1.7 ADU)
+    d_bg = np.clip(0.8 + d_raw * 0.38, 0.8, 4.8)
+    m_bg = np.clip(0.8 + m_raw * 0.42, 0.8, 5.2)
+    g_bg = 0.28 * d_bg + 0.30 * m_bg
 
-    d = np.clip((d_raw - 3.5) / 225.0, 0.0, 1.0) ** 0.96
-    m = np.clip((m_raw - 3.0) / 196.0, 0.0, 1.0) ** 0.92
+    d = np.clip((d_raw - 6.5) / 222.0, 0.0, 1.0) ** 0.96
+    m = np.clip((m_raw - 6.5) / 192.0, 0.0, 1.0) ** 0.92
 
     rgb = np.zeros((*dapi.shape[:2], 3), dtype=np.float32)
-    # Deep rich royal-cobalt blue DAPI (NEVER electric sky-blue/cyan!) + crimson-vermilion-to-copper F-actin!
+    # Deep rich royal-cobalt blue DAPI + crimson-vermilion-to-copper F-actin + live sCMOS floor
     rgb[..., 0] = 16.0 * d + 236.0 * m + m_bg
-    rgb[..., 1] = 56.0 * d + 72.0 * m + 0.25 * m_bg
+    rgb[..., 1] = 56.0 * d + 72.0 * m + g_bg
     rgb[..., 2] = 228.0 * d + 14.0 * m + d_bg
     # Gentle royal-blue chromatin peak lift (caps naturally ~235, zero cyan washout!) + warm copper actin highlights
     peak_d = np.clip((d - 0.72) / 0.28, 0.0, 1.0) ** 1.5
@@ -115,7 +137,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
 
     mask1 = _build_top_mask(sim)
     bf1 = snap_channel(sim, mode=0, exposure=100.0)
-    frames.append(_overlay_mask(apply_cmap(bf1, "gray", stretch=False), mask1, alpha=0.26))
+    frames.append(_overlay_mask(apply_cmap(bf1, "gray", stretch=False), mask1, alpha=0.15))
 
     # Continue directed crawling migration (polarized fronts, stretched/snapping tails)
     for sub in range(170):
@@ -126,7 +148,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
 
     mask2 = _build_top_mask(sim)
     bf2 = snap_channel(sim, mode=0, exposure=100.0)
-    frames.append(_overlay_mask(apply_cmap(bf2, "gray", stretch=False), mask2, alpha=0.26))
+    frames.append(_overlay_mask(apply_cmap(bf2, "gray", stretch=False), mask2, alpha=0.15))
 
     # Frame 3: Co-registered fluorescence composite (DAPI + mScarlet3 membrane/actin)
     dapi = snap_channel(sim, mode=1, exposure=95.0)

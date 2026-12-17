@@ -605,6 +605,39 @@ class ReactionDiffusionSim(SimBase):
 
         self._time += elapsed
 
+    def fast_forward(self, dt: float) -> None:
+        """Bounded-cost catch-up for Gray-Scott reaction-diffusion patterns.
+
+        Caps PDE integration to at most 400 substeps (<250 ms) while advancing
+        simulation time by the full requested ``dt``.
+        """
+        dt = float(dt)
+        if dt <= 0.0:
+            return
+        temp_factor = self._temp_rate_factor()
+        desired = float(dt) * self.steps_per_snap * temp_factor
+        max_substeps = 400
+        if desired < 1.0:
+            n_steps = 1
+            eff_dt = self.dt * desired
+        else:
+            n_steps = min(int(desired), max_substeps)
+            eff_dt = self.dt
+
+        if self._stim_mask is not None:
+            stim = self._stim_mask.astype(np.float32)
+            if self._slm_mode == 0:
+                F_map = self.F + stim * self._stim_strength
+                K_val = self.K
+            else:
+                F_map = self.F
+                K_val = self.K + stim * self._inhibit_strength
+            self._evolve_with_stim(n_steps, F_map, K_val, step_dt=eff_dt)
+        else:
+            self._evolve(n_steps, step_dt=eff_dt)
+
+        self._time += desired * self.dt
+
     def step(self, dt: float = 1.0):
         """Advance simulation, scaling PDE substeps cleanly proportional to dt."""
         self._advance_pde(dt)

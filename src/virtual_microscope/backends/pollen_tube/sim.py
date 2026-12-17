@@ -97,6 +97,7 @@ class PollenTubeSim(SimBase):
         )
 
         self.n_tubes = n_tubes
+        self.rgb_mode = True
         self._step_count = 0
         self._tube_width = tube_width_px
         self._period = oscillation_period_steps
@@ -107,23 +108,28 @@ class PollenTubeSim(SimBase):
         self._heading_jitter = heading_jitter_rad
         self._heading_curve_amp = heading_curvature
 
-        # ── Per-grain morphology ───────────────────────────────────
-        self._grain_rx = self.rng.uniform(13.5, 17.2, n_tubes)
-        self._grain_ry = self._grain_rx * self.rng.uniform(0.69, 0.83, n_tubes)
-        self._grain_angle = self.rng.uniform(-0.85, 0.85, n_tubes)
+        # ── Per-grain morphology (authentic hydrated prolate/ovoid pollen) ─
+        self._grain_rx = self.rng.uniform(16.0, 21.8, n_tubes)
+        self._grain_ry = self._grain_rx * self.rng.uniform(0.68, 0.84, n_tubes)
+        self._grain_angle = self.rng.uniform(-np.pi, np.pi, n_tubes)
+        # Subtle per-grain amber-gold hue/value variation & echinate spine style
+        self._grain_tone = self.rng.uniform(0.88, 1.14, n_tubes).astype(np.float32)
+        self._grain_has_colpus = self.rng.random(n_tubes) < 0.72
+        self._grain_spiky = self.rng.random(n_tubes) < 0.65
 
-        # Precompute 48-pt sculpted exine silhouette per grain (world px)
-        phi = np.linspace(0.0, 2.0 * np.pi, 48, endpoint=False)
-        self._grain_contour_x = np.empty((n_tubes, 48), dtype=np.float32)
-        self._grain_contour_y = np.empty((n_tubes, 48), dtype=np.float32)
+        # Precompute 64-pt sculpted exine silhouette per grain (world px)
+        phi = np.linspace(0.0, 2.0 * np.pi, 64, endpoint=False)
+        self._grain_contour_x = np.empty((n_tubes, 64), dtype=np.float32)
+        self._grain_contour_y = np.empty((n_tubes, 64), dtype=np.float32)
         for i in range(n_tubes):
             p1 = self.rng.uniform(0.0, 2.0 * np.pi)
             p2 = self.rng.uniform(0.0, 2.0 * np.pi)
-            n_lobes = int(self.rng.integers(14, 21))
+            n_lobes = int(self.rng.integers(18, 28))
+            amp_lobe = 0.032 if self._grain_spiky[i] else 0.018
             mod = (
                 1.0
-                + 0.042 * np.sin(n_lobes * phi + p1)
-                + 0.028 * np.cos(5.0 * phi + p2)
+                + amp_lobe * np.sin(n_lobes * phi + p1)
+                + 0.018 * np.cos(3.0 * phi + p2)
             )
             lx = self._grain_rx[i] * mod * np.cos(phi)
             ly = self._grain_ry[i] * mod * np.sin(phi)
@@ -131,51 +137,104 @@ class PollenTubeSim(SimBase):
             self._grain_contour_x[i] = (ca * lx - sa * ly).astype(np.float32)
             self._grain_contour_y[i] = (sa * lx + ca * ly).astype(np.float32)
 
-        # Per-tube outer diameter, wall undulation phase, reporter expression
-        self._tube_widths = tube_width_px * self.rng.uniform(0.90, 1.12, n_tubes)
+        # Per-tube outer diameter, wall undulation phase, meander, reporter expression
+        self._tube_widths = tube_width_px * self.rng.uniform(0.94, 1.16, n_tubes)
         self._wall_phase = self.rng.uniform(0.0, 2.0 * np.pi, n_tubes)
+        self._meander_freq = self.rng.uniform(0.08, 0.16, n_tubes)
+        self._meander_amp = self.rng.uniform(0.014, 0.032, n_tubes)
         self._expr = np.clip(
             np.exp(self.rng.normal(0.0, 0.14, n_tubes)), 0.78, 1.28
         )
 
-        # ── Per-tube spatial placement (organic left-zone scatter) ─
-        margin_y = 34.0
-        x_lo = 26.0
-        x_hi = min(118.0, world_size * 0.24)
-        ys_base = np.linspace(margin_y, world_size - margin_y, n_tubes)
-        y_span = (world_size - 2.0 * margin_y) / max(n_tubes, 1)
-        min_sep = min(38.0, 0.85 * y_span)
-
+        # ── Per-tube organic spatial placement across the agar field ──────
+        margin_xy = 38.0
         grain_x = np.empty(n_tubes, dtype=np.float64)
         grain_y = np.empty(n_tubes, dtype=np.float64)
+        min_sep = 54.0 if world_size <= 512 else 46.0
+        if n_tubes > 14 and world_size <= 512:
+            min_sep = max(32.0, 54.0 * np.sqrt(12.0 / n_tubes))
         for i in range(n_tubes):
-            best_x = float(self.rng.uniform(x_lo, x_hi))
-            best_y = float(np.clip(
-                ys_base[i] + self.rng.uniform(-0.42 * y_span, 0.42 * y_span),
-                margin_y, world_size - margin_y,
-            ))
-            for _ in range(25):
-                cand_x = float(self.rng.uniform(x_lo, x_hi))
-                cand_y = float(np.clip(
-                    ys_base[i] + self.rng.uniform(-0.45 * y_span, 0.45 * y_span),
-                    margin_y, world_size - margin_y,
-                ))
+            best_x = float(self.rng.uniform(margin_xy, world_size - margin_xy))
+            best_y = float(self.rng.uniform(margin_xy, world_size - margin_xy))
+            best_min_d = -1.0
+            for _ in range(36):
+                cand_x = float(self.rng.uniform(margin_xy, world_size - margin_xy))
+                cand_y = float(self.rng.uniform(margin_xy, world_size - margin_xy))
                 if i == 0:
                     best_x, best_y = cand_x, cand_y
                     break
-                dists = np.hypot(grain_x[:i] - cand_x, grain_y[:i] - cand_y)
-                if float(dists.min()) >= min_sep:
+                dmin = float(np.hypot(grain_x[:i] - cand_x, grain_y[:i] - cand_y).min())
+                if dmin >= min_sep:
                     best_x, best_y = cand_x, cand_y
                     break
+                if dmin > best_min_d:
+                    best_min_d = dmin
+                    best_x, best_y = cand_x, cand_y
             grain_x[i] = best_x
             grain_y[i] = best_y
-
         self._grain_x = grain_x
         self._grain_y = grain_y
 
-        # Initial heading mostly +x with organic fan-out
-        self._heading = self.rng.uniform(-0.34, 0.34, n_tubes)
+        # Natural varied germination headings pointing broadly toward open agar interior
+        cx_w, cy_w = world_size * 0.5, world_size * 0.5
+        to_center = np.arctan2(cy_w - grain_y, cx_w - grain_x)
+        # Grains near edges point loosely inward; central grains point isotropically
+        r_norm = np.hypot(grain_x - cx_w, grain_y - cy_w) / max(cx_w, 1.0)
+        spread = np.where(r_norm > 0.45, 0.95, np.pi)
+        self._heading = to_center + self.rng.uniform(-1.0, 1.0, n_tubes) * spread
+        # Align grain long axis naturally relative to germination angle (colpus/aperture)
+        self._grain_angle = self._heading + self.rng.uniform(-0.75, 0.75, n_tubes)
+        for i in range(n_tubes):
+            p1 = self.rng.uniform(0.0, 2.0 * np.pi)
+            p2 = self.rng.uniform(0.0, 2.0 * np.pi)
+            n_lobes = int(self.rng.integers(18, 28))
+            amp_lobe = 0.032 if self._grain_spiky[i] else 0.018
+            mod = 1.0 + amp_lobe * np.sin(n_lobes * phi + p1) + 0.018 * np.cos(3.0 * phi + p2)
+            lx = self._grain_rx[i] * mod * np.cos(phi)
+            ly = self._grain_ry[i] * mod * np.sin(phi)
+            ca, sa = np.cos(self._grain_angle[i]), np.sin(self._grain_angle[i])
+            self._grain_contour_x[i] = (ca * lx - sa * ly).astype(np.float32)
+            self._grain_contour_y[i] = (sa * lx + ca * ly).astype(np.float32)
+
         self._curve_omega = self.rng.uniform(-1.0, 1.0, n_tubes) * heading_curvature
+
+        # ── Ungerminated dormant pollen grains scattered naturally on agar ─
+        n_ungerm = max(4, int(round(6.0 * (world_size / 512.0) ** 2)))
+        n_ungerm = min(n_ungerm, 28)
+        ux = np.empty(n_ungerm, dtype=np.float64)
+        uy = np.empty(n_ungerm, dtype=np.float64)
+        for j in range(n_ungerm):
+            bx = float(self.rng.uniform(32.0, world_size - 32.0))
+            by = float(self.rng.uniform(32.0, world_size - 32.0))
+            for _ in range(25):
+                cx = float(self.rng.uniform(32.0, world_size - 32.0))
+                cy = float(self.rng.uniform(32.0, world_size - 32.0))
+                d_germ = float(np.hypot(grain_x - cx, grain_y - cy).min()) if n_tubes > 0 else 999.0
+                d_prev = float(np.hypot(ux[:j] - cx, uy[:j] - cy).min()) if j > 0 else 999.0
+                if min(d_germ, d_prev) >= 38.0:
+                    bx, by = cx, cy
+                    break
+            ux[j], uy[j] = bx, by
+        self._ungerm_x = ux
+        self._ungerm_y = uy
+        self._ungerm_rx = self.rng.uniform(13.0, 18.5, n_ungerm)
+        self._ungerm_ry = self._ungerm_rx * self.rng.uniform(0.68, 0.88, n_ungerm)
+        self._ungerm_angle = self.rng.uniform(-np.pi, np.pi, n_ungerm)
+        self._ungerm_tone = self.rng.uniform(0.84, 1.12, n_ungerm).astype(np.float32)
+        self._ungerm_has_colpus = self.rng.random(n_ungerm) < 0.78
+        self._ungerm_spiky = self.rng.random(n_ungerm) < 0.78
+        self._ungerm_cx = np.empty((n_ungerm, 64), dtype=np.float32)
+        self._ungerm_cy = np.empty((n_ungerm, 64), dtype=np.float32)
+        for j in range(n_ungerm):
+            p1 = self.rng.uniform(0.0, 2.0 * np.pi)
+            n_lobes = int(self.rng.integers(20, 30))
+            amp_lobe = 0.036 if self._ungerm_spiky[j] else 0.016
+            mod = 1.0 + amp_lobe * np.sin(n_lobes * phi + p1)
+            lx = self._ungerm_rx[j] * mod * np.cos(phi)
+            ly = self._ungerm_ry[j] * mod * np.sin(phi)
+            ca, sa = np.cos(self._ungerm_angle[j]), np.sin(self._ungerm_angle[j])
+            self._ungerm_cx[j] = (ca * lx - sa * ly).astype(np.float32)
+            self._ungerm_cy[j] = (sa * lx + ca * ly).astype(np.float32)
 
         # Per-tube growth-rate baseline & oscillation phase
         self._base_rate = self.rng.normal(
@@ -201,6 +260,12 @@ class PollenTubeSim(SimBase):
         )
         self._last_rate = np.zeros(n_tubes)
         self._stalled = np.zeros(n_tubes, dtype=bool)
+        # Smooth physiological elongation ceiling & bounded polyline memory
+        self._max_points = max(500, int(round(1.0 * world_size)))
+        base_max_len = max(520.0, 1.15 * float(world_size))
+        self._max_arc_len = base_max_len * self.rng.uniform(0.86, 1.16, n_tubes)
+        self._growth_activity = np.ones(n_tubes, dtype=np.float64)
+        self._turn_sign = np.where(self._curve_omega >= 0.0, 1.0, -1.0)
 
         # ── Drug state ─────────────────────────────────────────────
         self._drug_label = "Off"
@@ -278,60 +343,193 @@ class PollenTubeSim(SimBase):
     # Dynamics
     # ──────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _smoothstep01(x: np.ndarray | float):
+        u = np.clip(x, 0.0, 1.0)
+        return u * u * (3.0 - 2.0 * u)
+
+    @staticmethod
+    def _arrest_taper(x: np.ndarray | float):
+        """C1 deceleration taper that reaches exact 0 in finite time (no asymptotic creep)."""
+        u = np.clip(x, 0.0, 1.0)
+        return np.power(np.sin(0.5 * np.pi * u), 0.8)
+
+    def _steer_along_wall(
+        self,
+        i: int,
+        nx_out: float,
+        ny_out: float,
+        prox: float,
+        dt: float,
+    ) -> None:
+        """Thigmotropic deflection: gently steer tip heading along a barrier tangent."""
+        h = float(self._heading[i])
+        hx, hy = float(np.cos(h)), float(np.sin(h))
+        dot_out = hx * nx_out + hy * ny_out
+        if dot_out <= -0.25 and prox < 0.85:
+            return
+        tx, ty = -ny_out, nx_out
+        dot_tan = hx * tx + hy * ty
+        if abs(dot_tan) > 0.18:
+            sgn = 1.0 if dot_tan >= 0.0 else -1.0
+            self._turn_sign[i] = sgn
+        else:
+            sgn = float(self._turn_sign[i])
+        # Target slightly inward of wall tangent so the tip glides smoothly parallel to wall
+        inward = 0.12 + 0.36 * prox
+        tgt_x = sgn * tx - inward * nx_out
+        tgt_y = sgn * ty - inward * ny_out
+        tgt_ang = float(np.arctan2(tgt_y, tgt_x))
+        d_ang = (tgt_ang - h + np.pi) % (2.0 * np.pi) - np.pi
+        max_turn = (0.09 + 0.40 * prox) * min(max(dt, 0.1), 2.5)
+        self._heading[i] = h + float(np.clip(d_ang, -max_turn, max_turn))
+
     def step(self, dt: float = 1.0):
-        """Advance tubes by dt sim-steps."""
+        """Advance tubes by dt sim-steps with continuous boundary & arrest dynamics."""
         self._sync_perfusion_drug()
 
         # Phase advances one cycle / period steps
         self._osc_phase = (self._osc_phase + 2 * np.pi * dt / self._period) % (2 * np.pi)
 
-        # Heading: small random walk + per-tube mild curvature
-        self._heading += self.rng.normal(0, self._heading_jitter, self.n_tubes) * dt
-        self._heading += self._curve_omega * dt
+        wb = getattr(self, "_well_boundary", None)
+        wall_margin = 10.0
+        steer_zone = 48.0
+        offscreen_pad = 56.0
+
+        # Smooth physiological elongation taper (max arc length & bounded vertex budget)
+        len_act = self._arrest_taper((self._max_arc_len - self._arc_len) / 65.0)
+        pts_rem = np.array(
+            [max(0, self._max_points - len(p)) for p in self._paths],
+            dtype=np.float64,
+        )
+        pts_act = self._arrest_taper(pts_rem / 25.0)
+        activity = len_act * pts_act
+
+        if wb is None:
+            # Open agar field: tubes grow naturally out past the viewport border and
+            # smoothly arrest only once completely off-screen (32..56 px past frame edge).
+            over_x = np.maximum(
+                0.0,
+                np.maximum(-self._tip_x, self._tip_x - float(self.width)),
+            )
+            over_y = np.maximum(
+                0.0,
+                np.maximum(-self._tip_y, self._tip_y - float(self.height)),
+            )
+            over = np.hypot(over_x, over_y)
+            off_act = self._arrest_taper((offscreen_pad - over) / 24.0)
+            activity = activity * off_act
+
+        self._growth_activity = activity
+        self._stalled = activity < 1e-3
+
+        # Heading: organic gentle sinusoidal undulation + small random walk + mild curvature
+        meander = self._meander_amp * np.sin(
+            self._meander_freq * self._arc_len + self._wall_phase
+        )
+        self._heading += (
+            self.rng.normal(0, self._heading_jitter, self.n_tubes)
+            + self._curve_omega
+            + meander
+        ) * activity * dt
+
+        # Thigmotropic wall-guided steering when confined to a physical well boundary
+        if wb is not None:
+            sdf_cur, nx_wb, ny_wb = wb.sdf_and_normal(self._tip_x, self._tip_y)
+            near_wb = (sdf_cur > -steer_zone) & (activity > 1e-3)
+            if np.any(near_wb):
+                for i in np.where(near_wb)[0]:
+                    prox = float(
+                        self._smoothstep01(
+                            (sdf_cur[i] + steer_zone) / (steer_zone - wall_margin)
+                        )
+                    )
+                    self._steer_along_wall(
+                        int(i), float(nx_wb[i]), float(ny_wb[i]), prox, dt
+                    )
+
+            # Also gently deflect along the sim world box if tighter than the physical well
+            for i in range(self.n_tubes):
+                if activity[i] <= 1e-3:
+                    continue
+                bx_n = 0.0
+                by_n = 0.0
+                max_p = 0.0
+                dl = self._tip_x[i] - wall_margin
+                dr = (self.width - wall_margin) - self._tip_x[i]
+                dt_edge = self._tip_y[i] - wall_margin
+                db_edge = (self.height - wall_margin) - self._tip_y[i]
+                span = steer_zone - wall_margin
+                if dl < span:
+                    p = float(self._smoothstep01((span - dl) / span))
+                    bx_n -= p
+                    max_p = max(max_p, p)
+                if dr < span:
+                    p = float(self._smoothstep01((span - dr) / span))
+                    bx_n += p
+                    max_p = max(max_p, p)
+                if dt_edge < span:
+                    p = float(self._smoothstep01((span - dt_edge) / span))
+                    by_n -= p
+                    max_p = max(max_p, p)
+                if db_edge < span:
+                    p = float(self._smoothstep01((span - db_edge) / span))
+                    by_n += p
+                    max_p = max(max_p, p)
+                nlen = float(np.hypot(bx_n, by_n))
+                if nlen > 1e-5:
+                    self._steer_along_wall(i, bx_n / nlen, by_n / nlen, max_p, dt)
 
         # Instantaneous growth rate (px/step):
-        #   r(t) = base * growth_scale * (1 + osc_scale * amp * sin(phase))
+        #   r(t) = base * growth_scale * (1 + osc_scale * amp * sin(phase)) * activity
         osc = self._osc_scale * self._osc_amp * np.sin(self._osc_phase)
-        rate = self._base_rate * self._growth_scale * (1.0 + osc) * dt
+        rate = self._base_rate * self._growth_scale * (1.0 + osc) * activity * dt
         rate = np.where(self._stalled, 0.0, rate)
         rate = np.clip(rate, 0.0, None)  # tubes don't retract
 
-        # Advance tips
+        # Advance tips smoothly (NEVER delete/respawn tubes!)
         dx = np.cos(self._heading) * rate
         dy = np.sin(self._heading) * rate
         new_tip_x = self._tip_x + dx
         new_tip_y = self._tip_y + dy
 
-        # Respawn tube when its tip reaches the world edge
-        margin = 8.0
-        hit = (
-            (new_tip_x <= margin) | (new_tip_x >= self.width - margin)
-            | (new_tip_y <= margin) | (new_tip_y >= self.height - margin)
-        )
-        if hit.any():
-            for i in np.where(hit)[0]:
-                self._heading[i] = float(self.rng.uniform(-0.34, 0.34))
-                self._osc_phase[i] = float(self.rng.uniform(0.0, 2.0 * np.pi))
-                self._init_stub(int(i))
-                new_tip_x[i] = self._tip_x[i]
-                new_tip_y[i] = self._tip_y[i]
-
-        new_tip_x = np.clip(new_tip_x, margin, self.width - margin)
-        new_tip_y = np.clip(new_tip_y, margin, self.height - margin)
-        self._stalled = np.zeros(self.n_tubes, dtype=bool)
+        if wb is not None:
+            # Strict physical well-wall & world-box confinement without teleporting
+            new_tip_x = np.clip(new_tip_x, wall_margin, self.width - wall_margin)
+            new_tip_y = np.clip(new_tip_y, wall_margin, self.height - wall_margin)
+            tx_c, ty_c, hit_wb, nx_c, ny_c = wb.confine_points(
+                new_tip_x, new_tip_y, margin=wall_margin
+            )
+            new_tip_x, new_tip_y = tx_c, ty_c
+            if np.any(hit_wb):
+                # Align heading along wall tangent so tip glides cleanly on next step
+                for i in np.where(hit_wb)[0]:
+                    self._steer_along_wall(
+                        int(i), float(nx_c[i]), float(ny_c[i]), 1.0, max(dt, 1.0)
+                    )
+        else:
+            # Open agar dish: soft outer safety clamp far outside viewport
+            new_tip_x = np.clip(new_tip_x, -offscreen_pad, self.width + offscreen_pad)
+            new_tip_y = np.clip(new_tip_y, -offscreen_pad, self.height + offscreen_pad)
 
         # Append to per-tube paths & spawn mature callose plugs behind tip
         for i in range(self.n_tubes):
-            if hit[i]:
-                continue
-            if rate[i] > 1e-3:
+            if rate[i] > 1e-4:
                 px_prev, py_prev = self._paths[i][-1]
                 nx, ny = float(new_tip_x[i]), float(new_tip_y[i])
                 ds = float(np.hypot(nx - px_prev, ny - py_prev))
                 if ds > 1e-4:
                     self._arc_len[i] += ds
-                    self._paths[i].append((nx, ny))
-                    self._path_s[i].append(float(self._arc_len[i]))
+                    if (
+                        len(self._paths[i]) >= 2
+                        and (self._arc_len[i] - self._path_s[i][-2]) < 1.0
+                    ):
+                        # Update tip in-place for tiny sub-pixel micro-steps
+                        self._paths[i][-1] = (nx, ny)
+                        self._path_s[i][-1] = float(self._arc_len[i])
+                    elif len(self._paths[i]) < self._max_points:
+                        self._paths[i].append((nx, ny))
+                        self._path_s[i].append(float(self._arc_len[i]))
                     # Form periodic callose plugs well behind the growing apex
                     if self._arc_len[i] >= self._next_plug_s[i] + 55.0:
                         self._callose_plugs[i].append(float(self._next_plug_s[i]))
@@ -347,6 +545,57 @@ class PollenTubeSim(SimBase):
 
         self._step_count += 1
         self._time += dt
+
+    def set_well_boundary(self, boundary) -> None:
+        """Attach a physical PlateSpec well boundary and confine grains & tips."""
+        self._well_boundary = boundary
+        if boundary is None:
+            return
+        sdf_g, _, _ = boundary.sdf_and_normal(self._grain_x, self._grain_y)
+        outside = sdf_g > -28.0
+        if np.any(outside):
+            idx_out = np.where(outside)[0]
+            rx, ry = boundary.sample_inside(
+                self.rng, len(idx_out),
+                margin=28.0, width=self.width, height=self.height,
+            )
+            self._grain_x[idx_out] = rx
+            self._grain_y[idx_out] = ry
+            for i in idx_out:
+                to_c = float(np.arctan2(
+                    self.height * 0.5 - self._grain_y[i],
+                    self.width * 0.5 - self._grain_x[i],
+                ))
+                self._heading[i] = to_c + float(self.rng.uniform(-1.0, 1.0))
+                self._init_stub(int(i))
+        sdf_t, _, _ = boundary.sdf_and_normal(self._tip_x, self._tip_y)
+        bad_tip = sdf_t > -10.0
+        if np.any(bad_tip):
+            for i in np.where(bad_tip)[0]:
+                to_c = float(np.arctan2(
+                    self.height * 0.5 - self._grain_y[i],
+                    self.width * 0.5 - self._grain_x[i],
+                ))
+                self._heading[i] = to_c
+                self._init_stub(int(i))
+        # Also confine ungerminated grains inside the physical well boundary
+        if len(self._ungerm_x) > 0:
+            sdf_u, _, _ = boundary.sdf_and_normal(self._ungerm_x, self._ungerm_y)
+            u_out = sdf_u > -24.0
+            if np.any(u_out):
+                idx_u = np.where(u_out)[0]
+                ux, uy = boundary.sample_inside(
+                    self.rng, len(idx_u),
+                    margin=24.0, width=self.width, height=self.height,
+                )
+                self._ungerm_x[idx_u] = ux
+                self._ungerm_y[idx_u] = uy
+        self._renderer._static_bf_cache = None
+        self._renderer._static_ca_cache = None
+        self._length = np.linalg.norm(
+            np.stack([self._tip_x - self._grain_x, self._tip_y - self._grain_y]),
+            axis=0,
+        )
 
     # ──────────────────────────────────────────────────────────
     # Viewport-space rendering (fast, scale-independent)
@@ -378,25 +627,39 @@ class PollenTubeSim(SimBase):
         return super()._crop_fov(full)
 
     def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
-        """Apply realistic fast sCMOS read+shot noise & hot pixels."""
-        gray = viewport if viewport.ndim == 2 else cv2.cvtColor(viewport, cv2.COLOR_BGR2GRAY)
-        f = gray.astype(np.float32)
+        """Apply realistic fast sCMOS read+shot noise & hot pixels (true-RGB output)."""
         exp_ratio = float(getattr(self, "_current_exposure", 50.0)) / 50.0
 
         if self.mode == 0:
-            read_std = 1.25
-            photon_k = 0.14
-        else:
-            read_std = 1.65
-            photon_k = 0.36
-            # Subtle camera hot pixels (dark current grows with exposure)
-            idx, amp = self._renderer.get_hot_pixels(f.shape)
-            f.reshape(-1)[idx] += amp * max(exp_ratio, 0.1)
-            f += 2.0  # sCMOS black-level offset
+            if viewport.ndim == 2:
+                rgb = np.stack([viewport, viewport, viewport], axis=-1).astype(np.float32)
+            else:
+                rgb = viewport.astype(np.float32)
+            h, w = rgb.shape[:2]
+            luma = rgb[:, :, 1]
+            sigma = 1.45 + 0.14 * np.sqrt(np.maximum(luma, 0.0))
+            # Correlated luminance sensor grain + subtle color channel read noise
+            n_lum = self._noise_rng.standard_normal((h, w), dtype=np.float32) * sigma
+            n_chr = self._noise_rng.standard_normal((h, w, 3), dtype=np.float32) * 0.65
+            rgb += n_lum[:, :, None] + n_chr
+            return np.clip(rgb, 0.0, 255.0).astype(np.uint8)
+
+        # Fluorescence mode: single-channel sCMOS shot+read noise + dark floor -> (H, W, 3)
+        gray = viewport[:, :, 0] if viewport.ndim == 3 else viewport
+        f = gray.astype(np.float32)
+        read_std = 1.75
+        photon_k = 0.34
+        idx, amp = self._renderer.get_hot_pixels(f.shape)
+        f.reshape(-1)[idx] += amp * max(exp_ratio, 0.1)
+        f += 3.0  # authentic sCMOS dark pedestal (never flat 0)
 
         noise = self._noise_rng.standard_normal(f.shape, dtype=np.float32)
         f += noise * (read_std + photon_k * np.sqrt(np.maximum(f, 0.0)))
-        return np.clip(f, 0.0, 255.0).astype(np.uint8)
+        # Soft highlight roll-off above 240 prevents flat white clipping
+        over = np.maximum(f - 240.0, 0.0)
+        f = np.minimum(f, 240.0) + 15.0 * (1.0 - np.exp(-over / 22.0))
+        g8 = np.clip(f, 0.0, 255.0).astype(np.uint8)
+        return np.stack([g8, g8, g8], axis=-1)
 
     # ──────────────────────────────────────────────────────────
     # Ground-truth API

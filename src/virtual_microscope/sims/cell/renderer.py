@@ -1446,7 +1446,7 @@ class CellCycleRenderer:
         """Razor-crisp royal-blue DAPI nuclear chromatin with native-resolution stippling & chromocenters."""
         h, w = self.height, self.width
         tile_chrom, _, _ = self._ensure_fibroblast_tiles()
-        img = np.full((h, w), self.FLUO_BG * 0.50, dtype=np.float32)
+        img = np.full((h, w), self.FLUO_BG, dtype=np.float32)
 
         labeled = [c for c in cells if getattr(c, "nucleus_fluorescence", 0.0) > 0.0]
         if not labeled:
@@ -1589,7 +1589,7 @@ class CellCycleRenderer:
         """
         h, w = self.height, self.width
         _, tile_org, tiles_fib = self._ensure_fibroblast_tiles()
-        img = np.full((h, w), self.FLUO_BG * 0.50, dtype=np.float32)
+        img = np.full((h, w), self.FLUO_BG, dtype=np.float32)
 
         labeled = [c for c in cells if np.any(c.membrane_fluorescence > 0.0)]
         if not labeled:

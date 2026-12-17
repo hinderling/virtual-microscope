@@ -450,23 +450,51 @@ class VolvoxSim(SimBase):
         self.colony_pos[:2] += self.swim_dir[:2] * self.swim_speed * dt * temp_factor
         self.colony_pos[:2] += self.rng.normal(0.0, self.brownian_noise * sqrt_dt, 2)
 
-        # 4) Soft reflection at world boundaries
+        # 4) Soft reflection at physical well boundary (or world box)
         r = self.colony_radius
+        wb = getattr(self, "_well_boundary", None)
+        if wb is not None:
+            px, py, hit, nx, ny = wb.confine_points(
+                self.colony_pos[0], self.colony_pos[1], margin=r + 4.0
+            )
+            if hit:
+                self.colony_pos[0] = float(px)
+                self.colony_pos[1] = float(py)
+                vn = float(self.swim_dir[0]) * float(nx) + float(self.swim_dir[1]) * float(ny)
+                if vn > 0.0:
+                    self.swim_dir[0] -= 2.0 * vn * float(nx)
+                    self.swim_dir[1] -= 2.0 * vn * float(ny)
+                jitter = float(self.rng.uniform(-0.24, 0.24))
+                self.swim_dir = _rotation_matrix(np.array([0.0, 0.0, 1.0]), jitter) @ self.swim_dir
+                self.swim_dir[2] = 0.0
+                self.swim_dir /= float(np.linalg.norm(self.swim_dir)) + 1e-12
         for axis in (0, 1):
+            lim = self.width if axis == 0 else self.height
             if self.colony_pos[axis] < r:
                 self.colony_pos[axis] = r
                 self.swim_dir[axis] = abs(self.swim_dir[axis])
                 jitter = float(self.rng.uniform(-0.24, 0.24))
                 self.swim_dir = _rotation_matrix(np.array([0.0, 0.0, 1.0]), jitter) @ self.swim_dir
                 self.swim_dir /= float(np.linalg.norm(self.swim_dir)) + 1e-12
-            elif self.colony_pos[axis] > self.width - r:
-                self.colony_pos[axis] = self.width - r
+            elif self.colony_pos[axis] > lim - r:
+                self.colony_pos[axis] = lim - r
                 self.swim_dir[axis] = -abs(self.swim_dir[axis])
                 jitter = float(self.rng.uniform(-0.24, 0.24))
                 self.swim_dir = _rotation_matrix(np.array([0.0, 0.0, 1.0]), jitter) @ self.swim_dir
                 self.swim_dir /= float(np.linalg.norm(self.swim_dir)) + 1e-12
 
         self._time += dt
+
+    def set_well_boundary(self, boundary) -> None:
+        """Attach a physical PlateSpec well boundary and confine colony position."""
+        self._well_boundary = boundary
+        if boundary is None:
+            return
+        px, py, _, _, _ = boundary.confine_points(
+            self.colony_pos[0], self.colony_pos[1], margin=self.colony_radius + 4.0
+        )
+        self.colony_pos[0] = float(px)
+        self.colony_pos[1] = float(py)
 
     def step_autonomous(self, dt: float = 1.0):
         """Background dynamics — applies cached SLM phototaxis then steps."""
@@ -614,15 +642,15 @@ class VolvoxSim(SimBase):
             read_std = 0.85
             photon_k = 0.09
         else:
-            # Scientific fluorescence sCMOS readout
-            read_std = 1.20
+            # Scientific fluorescence sCMOS readout with clean dark read-noise floor
+            read_std = 1.45
             photon_k = 0.28
             if illum > 0.0:
                 idx, amp = self._renderer.get_hot_pixels(f.shape)
                 f.reshape(-1)[idx] += amp * max(exp_ratio, 0.05)
-                f += 1.5  # subtle sCMOS black-level pedestal
+                f += 4.2  # authentic sCMOS black-level pedestal (zero clipped voids)
             else:
-                f += 0.5  # dark-frame camera baseline when illumination is off
+                f += 1.5  # dark-frame camera baseline when illumination is off
 
         noise = self._noise_rng.standard_normal(f.shape, dtype=np.float32)
         f += noise * (read_std + photon_k * np.sqrt(np.maximum(f, 0.0)))

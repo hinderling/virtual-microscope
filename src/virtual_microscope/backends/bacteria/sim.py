@@ -191,13 +191,13 @@ class BacteriaSim(SimBase):
             ),
             1: OpticalPipeline(
                 psf_sigma=0.45,
-                noise={"photon_scale": 40.0, "read_std": 0.75},
+                noise={"photon_scale": 40.0, "read_std": 1.55},
                 vignette=0.09,
                 rng_seed=seed + 301,
             ),
             2: OpticalPipeline(
                 psf_sigma=0.45,
-                noise={"photon_scale": 40.0, "read_std": 0.75},
+                noise={"photon_scale": 40.0, "read_std": 1.55},
                 vignette=0.09,
                 rng_seed=seed + 302,
             ),
@@ -217,6 +217,21 @@ class BacteriaSim(SimBase):
         # Gently relax any overlaps among initial starter cells
         if n_center >= 2:
             self._relax_colony_sterics(dt=0.5, iterations=4, subset=np.arange(n_center))
+
+    def set_well_boundary(self, boundary) -> None:
+        """Attach a physical PlateSpec well boundary and confine initial rods."""
+        self._well_boundary = boundary
+        if boundary is None or len(self.x) == 0:
+            return
+        sdf, _, _ = boundary.sdf_and_normal(self.x, self.y)
+        outside = sdf > -6.0
+        if np.any(outside):
+            rx, ry = boundary.sample_inside(
+                self.rng, int(np.count_nonzero(outside)),
+                margin=6.0, width=self.width, height=self.height,
+            )
+            self.x[outside] = rx
+            self.y[outside] = ry
 
     # ── Agarose-pad microcolony seeding ──
 
@@ -723,7 +738,15 @@ class BacteriaSim(SimBase):
             )
 
         # ── Boundary handling ──
-        if self.boundary_mode == "periodic":
+        wb = getattr(self, "_well_boundary", None)
+        if wb is not None:
+            nx_a, ny_a, th_a, _ = wb.reflect_headings(
+                self.x[alive], self.y[alive], self.theta[alive], margin=6.0
+            )
+            self.x[alive] = np.clip(nx_a, 1.0, self.width - 1.0)
+            self.y[alive] = np.clip(ny_a, 1.0, self.height - 1.0)
+            self.theta[alive] = th_a
+        elif self.boundary_mode == "periodic":
             self.x[alive] = self.x[alive] % self.width
             self.y[alive] = self.y[alive] % self.height
         else:
@@ -735,6 +758,8 @@ class BacteriaSim(SimBase):
             self.x[mask_hi_x] = 2 * self.width - self.x[mask_hi_x] - 1
             self.y[mask_lo_y] = -self.y[mask_lo_y]
             self.y[mask_hi_y] = 2 * self.height - self.y[mask_hi_y] - 1
+            self.x[alive] = np.clip(self.x[alive], 0.0, self.width - 1.0)
+            self.y[alive] = np.clip(self.y[alive], 0.0, self.height - 1.0)
             self.theta[mask_lo_x | mask_hi_x] = np.pi - self.theta[mask_lo_x | mask_hi_x]
             self.theta[mask_lo_y | mask_hi_y] = -self.theta[mask_lo_y | mask_hi_y]
 
@@ -889,10 +914,17 @@ class BacteriaSim(SimBase):
         cy_old = float(self.y[i])
 
         # Parent becomes left daughter; new cell becomes right daughter
-        self.x[i] = np.clip(cx_old - half_sep * cos_a, 1.0, self.width - 1.0)
-        self.y[i] = np.clip(cy_old - half_sep * sin_a, 1.0, self.height - 1.0)
+        px_d = float(np.clip(cx_old - half_sep * cos_a, 1.0, self.width - 1.0))
+        py_d = float(np.clip(cy_old - half_sep * sin_a, 1.0, self.height - 1.0))
         nx = float(np.clip(cx_old + half_sep * cos_a, 1.0, self.width - 1.0))
         ny = float(np.clip(cy_old + half_sep * sin_a, 1.0, self.height - 1.0))
+        wb = getattr(self, "_well_boundary", None)
+        if wb is not None:
+            px_d, py_d, _, _, _ = wb.confine_points(px_d, py_d, margin=6.0)
+            nx, ny, _, _, _ = wb.confine_points(nx, ny, margin=6.0)
+            px_d, py_d, nx, ny = float(px_d), float(py_d), float(nx), float(ny)
+        self.x[i] = px_d
+        self.y[i] = py_d
 
         # Realistic post-division snapping angle (buckling seed for rounded multi-domain colonies)
         if self.colony_mode:
@@ -1155,6 +1187,10 @@ class BacteriaSim(SimBase):
 
         f = f * scale_exp
 
+        # Subtle sCMOS dark pedestal on fluorescence (never flat 0)
+        if self.mode > 0:
+            f = f + np.float32(2.8)
+
         # Clean sCMOS sensor noise (photon shot noise + subtle read noise)
         if pipe is not None and pipe.noise_cfg:
             photon_scale = float(pipe.noise_cfg.get("photon_scale", 0.0))
@@ -1167,6 +1203,13 @@ class BacteriaSim(SimBase):
                     var += np.maximum(f, 0.0) / (photon_scale * exp_factor)
                 noise = pipe.rng.standard_normal((h, w), dtype=np.float32)
                 f = f + noise * np.sqrt(var)
+
+        # Photographic highlight shoulder on fluorescence prevents clipped 255 blowouts
+        if self.mode > 0:
+            over = np.maximum(f - np.float32(232.0), np.float32(0.0))
+            f = np.minimum(f, np.float32(232.0)) + np.float32(19.0) * (
+                np.float32(1.0) - np.exp(-over / np.float32(26.0))
+            )
 
         return np.clip(f, 0.0, 255.0).astype(np.uint8)
 

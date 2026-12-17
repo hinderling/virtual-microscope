@@ -917,8 +917,9 @@ class VolvoxRenderer:
                 voronoi_mid_world[:, 1] - sim.colony_pos[1],
             )
             limb_wt = 0.72 + 0.58 * np.clip(mid_r_xy / max(r_world, 1.0), 0.0, 1.0)
-            # Front-hemisphere honeycomb slightly crisper than far back hemisphere
-            hemi_wt = np.where(mid_z >= sim.colony_pos[2], 1.12, 0.72)
+            # Smooth continuous front-to-back hemisphere weighting (zero flicker during 3D tumbling)
+            hemi_z = (mid_z - np.float32(sim.colony_pos[2])) / np.float32(max(r_world * 0.18, 2.0))
+            hemi_wt = np.float32(0.72) + np.float32(0.40) / (np.float32(1.0) + np.exp(-np.clip(hemi_z, -10.0, 10.0)))
 
             edge_bins = [None] * _N_BINS
             thickness = max(1, int(round(0.65 * scale)))

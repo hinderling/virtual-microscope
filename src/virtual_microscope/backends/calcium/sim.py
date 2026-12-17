@@ -356,9 +356,10 @@ class CalciumSim(SimBase):
         f = out.astype(np.float32)
         ps = float(saved_noise.get("photon_scale", 6.0))
         rs = float(saved_noise.get("read_std", 1.8))
+        pedestal = 2.0 if self.mode in (1, 2) else 0.0
         var = np.maximum(f, 0.0) / ps + rs * rs
         noise = pipe.rng.standard_normal(f.shape, dtype=np.float32)
-        return np.clip(f + noise * np.sqrt(var), 0.0, 255.0).astype(np.uint8)
+        return np.clip(f + pedestal + noise * np.sqrt(var), 0.0, 255.0).astype(np.uint8)
 
     # ── Fast FitzHugh-Nagumo PDE evolution ──
 
@@ -800,18 +801,32 @@ class CalciumSim(SimBase):
         self._cell_tex_off = morph_rng.uniform(0.0, 1.0, (n, 2)).astype(np.float32)
         self._cell_golgi_angle = morph_rng.uniform(0.0, 2.0 * np.pi, n).astype(np.float32)
 
-        # 1-2 (occasionally 3) crisp nucleoli per nucleus
+        # 1-3 irregular varied-size nucleoli per nucleus (avoid twin bowling-ball circles)
         self._cell_nucleoli: list[list[tuple[float, float, float]]] = []
+        self._cell_nucleoli_meta: list[list[tuple[float, float, float]]] = []
         for i in range(n):
             n_nu = int(morph_rng.choice([1, 1, 2, 2, 2, 3]))
             base_a = float(morph_rng.uniform(0.0, 2.0 * np.pi))
             nucs = []
+            metas = []
             for k in range(n_nu):
-                ang_k = base_a + k * (2.0 * np.pi / max(1, n_nu)) + float(morph_rng.uniform(-0.45, 0.45))
-                dist_f = float(morph_rng.uniform(0.14, 0.46)) if n_nu > 1 else float(morph_rng.uniform(0.05, 0.30))
-                rad_f = float(morph_rng.uniform(0.14, 0.21))
+                ang_k = base_a + k * (2.0 * np.pi / max(1, n_nu)) + float(morph_rng.uniform(-0.55, 0.55))
+                if k == 0:
+                    dist_f = float(morph_rng.uniform(0.08, 0.36))
+                    rad_f = float(morph_rng.uniform(0.15, 0.23))
+                    dens = float(morph_rng.uniform(0.75, 1.0))
+                elif k == 1:
+                    dist_f = float(morph_rng.uniform(0.22, 0.48))
+                    rad_f = float(morph_rng.uniform(0.09, 0.16))
+                    dens = float(morph_rng.uniform(0.58, 0.88))
+                else:
+                    dist_f = float(morph_rng.uniform(0.24, 0.52))
+                    rad_f = float(morph_rng.uniform(0.07, 0.12))
+                    dens = float(morph_rng.uniform(0.50, 0.80))
                 nucs.append((ang_k, dist_f, rad_f))
+                metas.append((float(morph_rng.uniform(1.08, 1.48)), float(morph_rng.uniform(0.0, 180.0)), dens))
             self._cell_nucleoli.append(nucs)
+            self._cell_nucleoli_meta.append(metas)
 
         # Per-cell optical shade & nuclear exclusion heterogeneity
         self._bf_cell_shade = morph_rng.uniform(106.0, 126.0, n).astype(np.float32)
@@ -905,14 +920,16 @@ class CalciumSim(SimBase):
         np.minimum(nm, 1.0, out=nm)
         self._nuc_mask = nm
 
-        # Nucleoli (1-2 crisp small dark spots inside each nucleus)
+        # Nucleoli (1-3 irregular varied-size dark spots inside each nucleus)
         nucleoli_u8 = np.zeros((h, w), dtype=np.uint8)
+        meta_all = getattr(self, "_cell_nucleoli_meta", [])
         for i in range(n):
             ri = float(r_i[i])
             sa = float(sqrt_asp[i])
             ci_x, ci_y = float(ncx[i]), float(ncy[i])
             co_i, so_i = float(np.cos(ori[i])), float(np.sin(ori[i]))
-            for ang_k, dist_f, rad_f in self._cell_nucleoli[i]:
+            meta_i = meta_all[i] if i < len(meta_all) else None
+            for k_n, (ang_k, dist_f, rad_f) in enumerate(self._cell_nucleoli[i]):
                 nr = rad_f * ri
                 if nr < 0.6:
                     continue
@@ -920,13 +937,18 @@ class CalciumSim(SimBase):
                 py_l = dist_f * (ri / sa) * np.sin(ang_k)
                 px = ci_x + px_l * co_i - py_l * so_i
                 py = ci_y + px_l * so_i + py_l * co_i
-                cv2.circle(
+                e_asp, e_deg, dens = meta_i[k_n] if (meta_i is not None and k_n < len(meta_i)) else (1.2, 20.0 * k_n, 0.85)
+                ax_maj = max(1, int(round(nr * np.sqrt(e_asp) * 4.0)))
+                ax_min = max(1, int(round((nr / np.sqrt(e_asp)) * 4.0)))
+                val = int(np.clip(round(dens * 255.0), 60, 255))
+                cv2.ellipse(
                     nucleoli_u8,
                     (int(round(px * 4.0)), int(round(py * 4.0))),
-                    max(1, int(round(nr * 4.0))),
-                    255, -1, lineType=cv2.LINE_AA, shift=2,
+                    (ax_maj, ax_min),
+                    float(e_deg), 0.0, 360.0,
+                    val, -1, lineType=cv2.LINE_AA, shift=2,
                 )
-        nucleoli = _fast_blur(nucleoli_u8.astype(np.float32) * (1.0 / 255.0), 0.38 * s)
+        nucleoli = _fast_blur(nucleoli_u8.astype(np.float32) * (1.0 / 255.0), 0.44 * s)
         self._nucleoli_mask = nucleoli
 
         # ── 3. Per-cell anchored Fourier textures ──
@@ -1280,6 +1302,50 @@ class CalciumSim(SimBase):
                 self._pacemaker_next = self._pacemaker_period * float(
                     self._noise_rng.lognormal(0, 0.20))
 
+    def fast_forward(self, dt: float) -> None:
+        """Bounded-cost catch-up for stationary excitable calcium wave regimes.
+
+        Caps PDE integration to at most 600 substeps (~60 ms) distributed across
+        6 chunks with pacemaker ticks so waves decorrelate cleanly without UI stalls.
+        """
+        dt = float(dt)
+        if dt <= 0.0:
+            return
+        self._accumulate_z_drift(dt)
+        temp_factor = self._temp_rate_factor()
+        desired = max(1, round(dt * self.steps_per_snap * temp_factor))
+        budget = min(desired, 600)
+
+        # Advance pacemaker phase cleanly without firing thousands of times
+        if self._pacemaker_positions:
+            if self._pacemaker_configs:
+                for i, cfg in enumerate(self._pacemaker_configs):
+                    period = max(float(cfg.get("period", 1.0)), 1e-3)
+                    cfg["accum"] = (cfg["accum"] + dt) % period
+                    cfg["next"] = period * float(self._noise_rng.lognormal(0, 0.20))
+            else:
+                period = max(float(self._pacemaker_period), 1e-3)
+                self._pacemaker_accum = (self._pacemaker_accum + dt) % period
+                self._pacemaker_next = period * float(self._noise_rng.lognormal(0, 0.20))
+
+        n_chunks = 6 if budget >= 60 else 1
+        base_chunk = budget // n_chunks
+        rem = budget % n_chunks
+        eff_dt_chunk = min(dt, 6.0) / n_chunks
+        for c in range(n_chunks):
+            steps_c = base_chunk + (1 if c < rem else 0)
+            if c == 0 and self._pacemaker_positions and dt >= 1.0:
+                self._fire_pacemakers()
+            if steps_c > 0:
+                if self._stim_mask is not None and np.any(self._stim_mask):
+                    self._evolve_with_stim(steps_c)
+                else:
+                    self._evolve(steps_c)
+            self._advance_gcamp(eff_dt_chunk * temp_factor)
+            self._advance_puffs(eff_dt_chunk)
+
+        self._time += dt * temp_factor * self.steps_per_snap * self.pde_dt
+
     def step_autonomous(self, dt: float = 1.0):
         """Advance PDE WITH continuous SLM optogenetic effects."""
         if "SLM-Mode" in self.state_devices:
@@ -1317,9 +1383,40 @@ class CalciumSim(SimBase):
         cy_int = int(round(cy_world * s))
 
         half = fov_int // 2
+        if getattr(self, "_mirror_tile", False):
+            return cx_int - half, cy_int - half, fov_int, fov_world
         x0 = max(0, min(cx_int - half, max(0, iw - fov_int)))
         y0 = max(0, min(cy_int - half, max(0, ih - fov_int)))
         return x0, y0, fov_int, fov_world
+
+    @staticmethod
+    def _mirror_slice(arr: np.ndarray, x0: int, y0: int, fov_int: int) -> np.ndarray:
+        """Extract a (fov_int, fov_int) mirror-reflected slice from ``arr``."""
+        ih, iw = arr.shape[:2]
+        px = max(1, 2 * (iw - 1))
+        py = max(1, 2 * (ih - 1))
+        rx = np.arange(x0, x0 + fov_int, dtype=np.int64) % px
+        ry = np.arange(y0, y0 + fov_int, dtype=np.int64) % py
+        ix = np.where(rx < iw, rx, px - rx).astype(np.intp)
+        iy = np.where(ry < ih, ry, py - ry).astype(np.intp)
+        return arr[iy][:, ix]
+
+    @staticmethod
+    def _mirror_remap(
+        arr: np.ndarray, x0_f: float, y0_f: float, scale_f: float,
+        out_w: int, out_h: int, interp: int = cv2.INTER_LINEAR,
+    ) -> np.ndarray:
+        """Sample ``arr`` across arbitrary float coordinates with mirror reflection."""
+        ah, aw = arr.shape[:2]
+        px = max(1.0, 2.0 * (aw - 1))
+        py = max(1.0, 2.0 * (ah - 1))
+        xs = (np.arange(out_w, dtype=np.float32) * np.float32(scale_f) + np.float32(x0_f)) % np.float32(px)
+        ys = (np.arange(out_h, dtype=np.float32) * np.float32(scale_f) + np.float32(y0_f)) % np.float32(py)
+        xs = np.where(xs < aw, xs, np.float32(px) - xs).astype(np.float32)
+        ys = np.where(ys < ah, ys, np.float32(py) - ys).astype(np.float32)
+        map_x = np.broadcast_to(xs[None, :], (out_h, out_w))
+        map_y = np.broadcast_to(ys[:, None], (out_h, out_w))
+        return cv2.remap(arr, map_x, map_y, interpolation=interp, borderMode=cv2.BORDER_REFLECT_101)
 
     def _compute_recovery_per_cell(self) -> np.ndarray:
         """Compute per-cell recovery wake dimming in [0, 1] behind passing waves."""
@@ -1392,11 +1489,18 @@ class CalciumSim(SimBase):
             bf += 7.0 * self._halo_1x * px_ca
             return np.clip(bf, 0.0, 255.0).astype(np.uint8)
 
-        x1 = min(self._iw, x0 + fov_int)
-        y1 = min(self._ih, y0 + fov_int)
-        bf_crop = self._bf_base_full[y0:y1, x0:x1].copy()
-        lbl_crop = self._cell_labels[y0:y1, x0:x1]
-        halo_crop = self._halo_field[y0:y1, x0:x1]
+        if getattr(self, "_mirror_tile", False) and (
+            x0 < 0 or y0 < 0 or x0 + fov_int > self._iw or y0 + fov_int > self._ih
+        ):
+            bf_crop = self._mirror_slice(self._bf_base_full, x0, y0, fov_int).copy()
+            lbl_crop = self._mirror_slice(self._cell_labels, x0, y0, fov_int)
+            halo_crop = self._mirror_slice(self._halo_field, x0, y0, fov_int)
+        else:
+            x1 = min(self._iw, x0 + fov_int)
+            y1 = min(self._ih, y0 + fov_int)
+            bf_crop = self._bf_base_full[y0:y1, x0:x1].copy()
+            lbl_crop = self._cell_labels[y0:y1, x0:x1]
+            halo_crop = self._halo_field[y0:y1, x0:x1]
         px_ca = self._cell_intensities[lbl_crop]
         bf_crop -= 5.5 * px_ca
         bf_crop += 7.0 * halo_crop * px_ca
@@ -1446,11 +1550,19 @@ class CalciumSim(SimBase):
             px_per_w = 1.0
         else:
             # Slice static maps at native internal resolution, resizing to viewport for speed
-            x1 = min(self._iw, x0 + fov_int)
-            y1 = min(self._ih, y0 + fov_int)
-            lbl_raw = self._cell_labels[y0:y1, x0:x1]
-            struct_raw = self._gcamp_struct_full[y0:y1, x0:x1]
-            basal_raw = self._gcamp_basal_full[y0:y1, x0:x1]
+            is_mirror_oob = getattr(self, "_mirror_tile", False) and (
+                x0 < 0 or y0 < 0 or x0 + fov_int > self._iw or y0 + fov_int > self._ih
+            )
+            if is_mirror_oob:
+                lbl_raw = self._mirror_slice(self._cell_labels, x0, y0, fov_int)
+                struct_raw = self._mirror_slice(self._gcamp_struct_full, x0, y0, fov_int)
+                basal_raw = self._mirror_slice(self._gcamp_basal_full, x0, y0, fov_int)
+            else:
+                x1 = min(self._iw, x0 + fov_int)
+                y1 = min(self._ih, y0 + fov_int)
+                lbl_raw = self._cell_labels[y0:y1, x0:x1]
+                struct_raw = self._gcamp_struct_full[y0:y1, x0:x1]
+                basal_raw = self._gcamp_basal_full[y0:y1, x0:x1]
 
             if lbl_raw.shape[0] < fov_int or lbl_raw.shape[1] < fov_int:
                 def _pad(arr, val):
@@ -1474,24 +1586,35 @@ class CalciumSim(SimBase):
                 struct = struct_raw
                 basal = basal_raw
 
-            # Sample exact sub-window of coarse PDE & bloom fields with affine warp
+            # Sample exact sub-window of coarse PDE & bloom fields
             px_per_w = out_w / float(fov_world)
             scale_c = (fov_world / self._scale) / float(out_w)
-            M = np.array([
-                [scale_c, 0.0, x0_w / self._scale],
-                [0.0, scale_c, y0_w / self._scale],
-            ], dtype=np.float32)
-            gcamp_spatial = cv2.warpAffine(
-                gcamp_coarse, M, (out_w, out_h),
-                flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
-                borderMode=cv2.BORDER_REPLICATE,
-            )
-            np.clip(gcamp_spatial, 0.0, 1.0, out=gcamp_spatial)
-            bloom_broad = cv2.warpAffine(
-                bloom_coarse, M, (out_w, out_h),
-                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-                borderMode=cv2.BORDER_REPLICATE,
-            )
+            if is_mirror_oob:
+                gcamp_spatial = self._mirror_remap(
+                    gcamp_coarse, x0_w / self._scale, y0_w / self._scale,
+                    scale_c, out_w, out_h, cv2.INTER_CUBIC,
+                )
+                np.clip(gcamp_spatial, 0.0, 1.0, out=gcamp_spatial)
+                bloom_broad = self._mirror_remap(
+                    bloom_coarse, x0_w / self._scale, y0_w / self._scale,
+                    scale_c, out_w, out_h, cv2.INTER_LINEAR,
+                )
+            else:
+                M = np.array([
+                    [scale_c, 0.0, x0_w / self._scale],
+                    [0.0, scale_c, y0_w / self._scale],
+                ], dtype=np.float32)
+                gcamp_spatial = cv2.warpAffine(
+                    gcamp_coarse, M, (out_w, out_h),
+                    flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                    borderMode=cv2.BORDER_REPLICATE,
+                )
+                np.clip(gcamp_spatial, 0.0, 1.0, out=gcamp_spatial)
+                bloom_broad = cv2.warpAffine(
+                    bloom_coarse, M, (out_w, out_h),
+                    flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                    borderMode=cv2.BORDER_REPLICATE,
+                )
 
         # Blend 55% per-cell GCaMP6f kinetics + 45% smooth intracellular spatial wavefront
         per_cell = self._cell_intensities[labels]
@@ -1525,9 +1648,14 @@ class CalciumSim(SimBase):
                 and out_w == self.width and out_h == self.height):
             return self._ecad_1x.copy()
 
-        x1 = min(self._iw, x0 + fov_int)
-        y1 = min(self._ih, y0 + fov_int)
-        crop = self._ecad_full[y0:y1, x0:x1].copy()
+        if getattr(self, "_mirror_tile", False) and (
+            x0 < 0 or y0 < 0 or x0 + fov_int > self._iw or y0 + fov_int > self._ih
+        ):
+            crop = self._mirror_slice(self._ecad_full, x0, y0, fov_int).copy()
+        else:
+            x1 = min(self._iw, x0 + fov_int)
+            y1 = min(self._ih, y0 + fov_int)
+            crop = self._ecad_full[y0:y1, x0:x1].copy()
         if crop.shape[0] < fov_int or crop.shape[1] < fov_int:
             padded = np.zeros((fov_int, fov_int), dtype=np.uint8)
             padded[:crop.shape[0], :crop.shape[1]] = crop

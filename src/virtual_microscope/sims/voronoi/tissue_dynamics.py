@@ -24,8 +24,191 @@ Usage:
 
 import numpy as np
 import cv2
-from scipy.spatial import cKDTree
-from virtual_microscope.sims.voronoi.voronoi import VoronoiSim
+from scipy.spatial import ConvexHull, QhullError, cKDTree
+from virtual_microscope.sims.voronoi.voronoi import VoronoiSim, _clip_polygon_to_box
+
+
+class _PowerVoronoi:
+    """Lightweight Voronoi-compatible view of a 2D Laguerre / Power diagram."""
+
+    __slots__ = ("vertices", "regions", "point_region", "ridge_points", "ridge_vertices")
+
+    def __init__(self, vertices, regions, point_region, ridge_points, ridge_vertices):
+        self.vertices = vertices
+        self.regions = regions
+        self.point_region = point_region
+        self.ridge_points = ridge_points
+        self.ridge_vertices = ridge_vertices
+
+
+def _poly_area(poly: np.ndarray) -> float:
+    """Unsigned area of a 2D polygon via shoelace formula."""
+    if len(poly) < 3:
+        return 0.0
+    x = poly[:, 0]
+    y = poly[:, 1]
+    return 0.5 * abs(float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)))
+
+
+def _compute_power_diagram_2d(
+    pts: np.ndarray,
+    weights: np.ndarray,
+    region_indices: np.ndarray,
+    n_cell_sites: int,
+    orig_cell_ids: np.ndarray | None = None,
+    n_orig_cells: int | None = None,
+) -> tuple[_PowerVoronoi, dict[int, list[int]]]:
+    """Compute exact 2D Laguerre (Power) diagram via 3D lower convex hull.
+
+    Minimizes ``||x - p_i||^2 - w_i`` over all sites ``i``. When all weights
+    are 0 this is mathematically identical to ``scipy.spatial.Voronoi``.
+    Lowering a phantom's weight ``w_m < 0`` shrinks its power cell continuously
+    to zero area so removing it causes zero discontinuity to any neighbor.
+
+    Args:
+        pts: (M, 2) array of site coordinates (cells first, then phantoms/mirrors).
+        weights: (M,) scalar site weights (<= 0 for shrinking phantoms, 0 for cells).
+        region_indices: 1D array of site indices whose CCW polygon vertex lists
+            should be built (typically alive cells + primary wound phantoms).
+        n_cell_sites: Number of leading cell sites (ridges emitted for pairs
+            with both endpoints < ``n_cell_sites``).
+        orig_cell_ids: Optional length-``n_cell_sites`` mapping from local site
+            index to original cell index in ``0..n_orig_cells-1``.
+        n_orig_cells: Total original cell count when ``orig_cell_ids`` is given.
+
+    Returns:
+        (power_vor, site_regions) where ``power_vor`` exposes the same
+        ``vertices/regions/point_region/ridge_points/ridge_vertices`` interface
+        as ``scipy.spatial.Voronoi`` (indexed in original cell space) and
+        ``site_regions`` maps each requested local site index in
+        ``region_indices`` to its vertex-index list (empty if 0-area).
+    """
+    pts = np.asarray(pts, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    m = len(pts)
+
+    mean_xy = pts.mean(axis=0)
+    centered = pts - mean_xy
+    scale = float(max(np.abs(centered).max(), 1.0))
+    inv_s = 1.0 / scale
+    u = centered[:, 0] * inv_s
+    v = centered[:, 1] * inv_s
+    z = u * u + v * v - w * (inv_s * inv_s)
+
+    lifted = np.column_stack([u, v, z])
+    try:
+        hull = ConvexHull(lifted)
+    except QhullError:
+        # Deterministic micro-perturbation on exact co-planar degeneracy
+        eps = 1e-11 * (np.arange(m, dtype=np.float64) + 1.0) / max(m, 1)
+        lifted[:, 2] += eps
+        hull = ConvexHull(lifted)
+
+    lower_facets = np.flatnonzero(hull.equations[:, 2] < -1e-9)
+    n_verts = len(lower_facets)
+    if n_verts == 0:
+        n_pr = n_orig_cells if n_orig_cells is not None else m
+        empty_vor = _PowerVoronoi(
+            np.empty((0, 2), dtype=np.float64),
+            [[]],
+            np.zeros(n_pr, dtype=np.int32),
+            np.empty((0, 2), dtype=np.int32),
+            [],
+        )
+        return empty_vor, {int(idx): [] for idx in region_indices}
+
+    facet_to_vert = np.full(len(hull.equations), -1, dtype=np.int32)
+    facet_to_vert[lower_facets] = np.arange(n_verts, dtype=np.int32)
+
+    eq = hull.equations[lower_facets]
+    inv_2c = -0.5 * scale / eq[:, 2]
+    vertices = np.column_stack([
+        mean_xy[0] + eq[:, 0] * inv_2c,
+        mean_xy[1] + eq[:, 1] * inv_2c,
+    ])
+
+    simplices = hull.simplices[lower_facets]
+    neighbors = hull.neighbors[lower_facets]
+
+    want_mask = np.zeros(m, dtype=bool)
+    want_mask[region_indices] = True
+    site_verts: dict[int, list[int]] = {int(idx): [] for idx in region_indices}
+    site_unbounded: dict[int, bool] = {int(idx): False for idx in region_indices}
+
+    ridge_pts_list = []
+    ridge_verts_list = []
+
+    # Map lower-hull facets -> site vertex lists & cell-cell ridges
+    simplices_list = simplices.tolist()
+    neighbors_list = neighbors.tolist()
+    ftv_list = facet_to_vert.tolist()
+    want_list = want_mask.tolist()
+    orig_list = orig_cell_ids.tolist() if orig_cell_ids is not None else None
+
+    for v_idx in range(n_verts):
+        s0, s1, s2 = simplices_list[v_idx]
+        if want_list[s0]:
+            site_verts[s0].append(v_idx)
+        if want_list[s1]:
+            site_verts[s1].append(v_idx)
+        if want_list[s2]:
+            site_verts[s2].append(v_idx)
+
+        n0, n1, n2 = neighbors_list[v_idx]
+        # Edge opposite k=0:(s1,s2), k=1:(s2,s0), k=2:(s0,s1)
+        for pa, pb, nf in ((s1, s2, n0), (s2, s0, n1), (s0, s1, n2)):
+            nv = ftv_list[nf] if nf >= 0 else -1
+            if nv < 0:
+                if want_list[pa]:
+                    site_unbounded[pa] = True
+                if want_list[pb]:
+                    site_unbounded[pb] = True
+                if pa < n_cell_sites and pb < n_cell_sites:
+                    oa = orig_list[pa] if orig_list is not None else pa
+                    ob = orig_list[pb] if orig_list is not None else pb
+                    ridge_pts_list.append((oa, ob))
+                    ridge_verts_list.append([-1, v_idx])
+            elif v_idx < nv and pa < n_cell_sites and pb < n_cell_sites:
+                oa = orig_list[pa] if orig_list is not None else pa
+                ob = orig_list[pb] if orig_list is not None else pb
+                ridge_pts_list.append((oa, ob))
+                ridge_verts_list.append([v_idx, nv])
+
+    # Sort each requested convex power cell CCW around its vertex mean
+    site_regions: dict[int, list[int]] = {}
+    for idx_np in region_indices:
+        idx = int(idx_np)
+        vs = site_verts[idx]
+        if not vs:
+            site_regions[idx] = []
+        elif site_unbounded[idx]:
+            site_regions[idx] = [-1] + vs
+        elif len(vs) >= 3:
+            pts_v = vertices[vs]
+            cx = float(pts_v[:, 0].mean())
+            cy = float(pts_v[:, 1].mean())
+            ang = np.arctan2(pts_v[:, 1] - cy, pts_v[:, 0] - cx)
+            order = np.argsort(ang)
+            site_regions[idx] = [vs[j] for j in order]
+        else:
+            site_regions[idx] = vs
+
+    n_pr = n_orig_cells if n_orig_cells is not None else n_cell_sites
+    regions: list[list[int]] = [[]]
+    point_region = np.zeros(n_pr, dtype=np.int32)
+    for local_i in range(n_cell_sites):
+        reg = site_regions.get(local_i, [])
+        if reg:
+            regions.append(reg)
+            oid = int(orig_cell_ids[local_i]) if orig_cell_ids is not None else local_i
+            point_region[oid] = len(regions) - 1
+
+    ridge_points = (
+        np.array(ridge_pts_list, dtype=np.int32)
+        if ridge_pts_list
+        else np.empty((0, 2), dtype=np.int32)
+    )
+    return _PowerVoronoi(vertices, regions, point_region, ridge_points, ridge_verts_list), site_regions
 
 
 # Electrode label → unit migration vector (toward cathode)
@@ -98,6 +281,7 @@ class DynamicVoronoiSim(VoronoiSim):
         self.wound_region = None  # (shape, center, size) or None
         self._wound_mask = None   # bool array [height, width]
         self._wound_phantoms = None  # persistent smoothly yielding phantom seeds
+        self._wound_phantom_weights = None  # Laguerre power-diagram weights (<= 0)
         self._wound_phantom_spacing = None
 
         # Auto-step mode: advance dynamics automatically on snap_frame()
@@ -1160,30 +1344,73 @@ class DynamicVoronoiSim(VoronoiSim):
 
         if len(phantoms) == 0:
             self._wound_phantoms = None
+            self._wound_phantom_weights = None
+            self._wound_phantom_bounds = None
         else:
             self._wound_phantoms = phantoms.astype(float, copy=True)
+            self._wound_phantom_weights = np.zeros(len(phantoms), dtype=np.float64)
+            # Compute confinement bounds that strictly contain all initial
+            # jagged-edge wounded_pts so step 1 never snaps any phantom inward.
+            shape, center, size = self.wound_region
+            w_cx, w_cy = float(center[0]), float(center[1])
+            if shape == "rectangle":
+                w_rw, w_rh = float(size[0]), float(size[1])
+                x_lo = max(4.0, min(w_cx - 0.5 * w_rw, float(self._wound_phantoms[:, 0].min())))
+                x_hi = min(self.width - 4.0, max(w_cx + 0.5 * w_rw, float(self._wound_phantoms[:, 0].max())))
+                y_lo = max(4.0, min(w_cy - 0.5 * w_rh, float(self._wound_phantoms[:, 1].min())))
+                y_hi = min(self.height - 4.0, max(w_cy + 0.5 * w_rh, float(self._wound_phantoms[:, 1].max())))
+                self._wound_phantom_bounds = ("rectangle", x_lo, x_hi, y_lo, y_hi)
+            else:
+                w_rad = float(size[0] if isinstance(size, tuple) else size)
+                max_pr = float(np.hypot(
+                    self._wound_phantoms[:, 0] - w_cx,
+                    self._wound_phantoms[:, 1] - w_cy,
+                ).max())
+                self._wound_phantom_bounds = ("circle", w_cx, w_cy, max(w_rad, max_pr))
 
-    def _update_wound_phantoms(self, dt: float):
-        """Smoothly yield persistent wound phantom seeds away from approaching cells.
+    @staticmethod
+    def _smoothstep_down(x: np.ndarray, hi: float, lo: float) -> np.ndarray:
+        """C1-continuous smoothstep from 0 (at x >= hi) to 1 (at x <= lo)."""
+        t = np.clip((hi - x) / max(hi - lo, 1e-6), 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
 
-        Instead of abruptly deleting coarse grid seeds when a cell crosses a
-        fixed exclusion radius (which causes single-frame Voronoi area jumps
-        and sharp edge kinks), phantoms smoothly glide away proportional to
-        ``dt`` under soft repulsion from approaching cells and gentle elastic
-        phantom-phantom spacing. A phantom is only culled once compressed to a
-        tiny sliver (``d < r_cull``).
+    @staticmethod
+    def _smoothstep_up(x: np.ndarray, lo: float, hi: float) -> np.ndarray:
+        """C1-continuous smoothstep from 0 (at x <= lo) to 1 (at x >= hi)."""
+        t = np.clip((x - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+
+    def _update_wound_phantoms(self, dt: float, max_sub: int | None = None):
+        """Smoothly yield wound phantoms and decay their Laguerre weights.
+
+        Instead of abruptly deleting squeezed phantoms from the Voronoi site
+        array (which causes instant 20-55% polygon area jumps), squeezed
+        phantoms smoothly ramp their Laguerre power-diagram weight ``w_m <= 0``
+        at a bisector-speed-controlled rate ``dw_m/dt = -2 * d_min * v_shrink``.
+        Each dissolving phantom's power cell shrinks continuously to zero area
+        and is pruned in ``_compute_voronoi`` / ``_prune_empty_wound_phantoms``
+        only AFTER its visible area inside the frame is identically 0.
         """
         if self._wound_mask is None or self.wound_region is None:
             self._wound_phantoms = None
+            self._wound_phantom_weights = None
             return
         if self._wound_phantoms is None:
             self._init_wound_phantoms()
         if self._wound_phantoms is None or len(self._wound_phantoms) == 0:
+            self._wound_phantoms = None
+            self._wound_phantom_weights = None
+            self.wound_region = None
+            self._wound_mask = None
             return
         if dt <= 0.0:
             return
 
         phantoms = self._wound_phantoms
+        weights = getattr(self, "_wound_phantom_weights", None)
+        if weights is None or len(weights) != len(phantoms):
+            weights = np.zeros(len(phantoms), dtype=np.float64)
+
         cell_area = (self.width * self.height) / max(self.n_cells, 1)
         expected_spacing = float(np.sqrt(cell_area))
         spacing = float(self._wound_phantom_spacing or max(14.0, 0.65 * expected_spacing))
@@ -1195,18 +1422,97 @@ class DynamicVoronoiSim(VoronoiSim):
         if len(active_seeds) == 0:
             return
 
+        alive_spacing = float(np.sqrt((self.width * self.height) / max(len(active_seeds), 1)))
+        shape, center, size = self.wound_region
+        w_cx, w_cy = float(center[0]), float(center[1])
+        is_rect = (shape == "rectangle")
+        bounds = getattr(self, "_wound_phantom_bounds", None)
+        if is_rect:
+            w_rw, w_rh = float(size[0]), float(size[1])
+            vertical_wound = w_rh >= w_rw
+            if bounds is not None and bounds[0] == "rectangle":
+                _, x_lo, x_hi, y_lo, y_hi = bounds
+            else:
+                x_lo = max(4.0, w_cx - 0.5 * w_rw)
+                x_hi = min(self.width - 4.0, w_cx + 0.5 * w_rw)
+                y_lo = max(4.0, w_cy - 0.5 * w_rh)
+                y_hi = min(self.height - 4.0, w_cy + 0.5 * w_rh)
+        else:
+            if bounds is not None and bounds[0] == "circle":
+                _, w_cx, w_cy, w_rad = bounds
+            else:
+                w_rad = float(size[0] if isinstance(size, tuple) else size)
+
         base_speed = max(1.0, float(self.migration_speed))
+        v_sheet = 0.35 * base_speed
         r_push = 0.95 * expected_spacing
         r_inner = 0.55 * expected_spacing
+        r_opp = 1.08 * alive_spacing
+        r_opp_full = 0.65 * alive_spacing
+        d_exp2 = expected_spacing * expected_spacing
+        w_min_clamp = -4.0 * float(max(self.width, self.height) ** 2)
 
         n_sub = max(1, int(np.ceil(dt / 0.25)))
+        if max_sub is not None:
+            n_sub = min(n_sub, max(1, int(max_sub)))
         sub_dt = dt / n_sub
+        k_nn = min(6, len(active_seeds))
+
         for _ in range(n_sub):
-            if len(phantoms) == 0:
+            m = len(phantoms)
+            if m == 0:
                 break
-            # Smooth repulsion from approaching active cells
+
+            # Pairwise vectors from active cells to phantoms: diff[m, j] = p_m - c_j
             diff = phantoms[:, None, :] - active_seeds[None, :, :]  # (M, N, 2)
             dist = np.sqrt(np.maximum((diff * diff).sum(axis=2), 1e-12))
+            min_d = dist.min(axis=1)
+
+            # Smooth C1 squeeze factors (0 = open interior phantom, 1 = actively dissolving)
+            s_prox = self._smoothstep_down(min_d, 0.72 * expected_spacing, 0.34 * expected_spacing)
+
+            edge_d = np.minimum.reduce([
+                phantoms[:, 0],
+                self.width - phantoms[:, 0],
+                phantoms[:, 1],
+                self.height - phantoms[:, 1],
+            ])
+            s_border = (
+                self._smoothstep_down(edge_d, 22.0, 6.0)
+                * self._smoothstep_down(min_d, 1.05 * alive_spacing, 0.50 * alive_spacing)
+            )
+
+            s_pinch = np.zeros(m, dtype=np.float64)
+            s_opp = np.zeros(m, dtype=np.float64)
+            if dist.shape[1] >= 2:
+                two_d = np.partition(dist, 1, axis=1)[:, :2]
+                d0 = np.minimum(two_d[:, 0], two_d[:, 1])
+                d1 = np.maximum(two_d[:, 0], two_d[:, 1])
+                s_pinch = (
+                    self._smoothstep_down(d0, 0.72 * alive_spacing, 0.38 * alive_spacing)
+                    * self._smoothstep_down(d1, 1.05 * alive_spacing, 0.65 * alive_spacing)
+                )
+
+                # Smooth opposing-fronts factor: weighted by each neighbor's distance ramp
+                for m_idx in range(m):
+                    d_row = dist[m_idx]
+                    near = np.flatnonzero(d_row < r_opp)
+                    if len(near) >= 2:
+                        if len(near) > k_nn:
+                            near = near[np.argpartition(d_row[near], k_nn - 1)[:k_nn]]
+                        d_near = d_row[near]
+                        cw = self._smoothstep_down(d_near, r_opp, r_opp_full)
+                        vecs = -diff[m_idx, near] / np.maximum(d_near[:, None], 1e-6)
+                        dots = vecs @ vecs.T
+                        opp_mat = (cw[:, None] * cw[None, :]) * self._smoothstep_up(-dots, 0.10, 0.60)
+                        np.fill_diagonal(opp_mat, 0.0)
+                        s_opp[m_idx] = float(opp_mat.max())
+
+            # Once a phantom has started dissolving, keep a gentle finish-dissolving floor
+            s_finish = 0.40 * self._smoothstep_up(-weights, 0.015 * d_exp2, 0.08 * d_exp2)
+            squeeze = np.maximum.reduce([s_prox, s_border, s_pinch, s_opp, s_finish])
+
+            # Smooth repulsion from approaching active cells (damped as phantom dissolves in place)
             u_outer = np.maximum(0.0, (r_push - dist) / r_push)
             u_inner = np.maximum(0.0, (r_inner - dist) / r_inner)
             mag = (u_outer ** 1.5) * (1.8 * base_speed) + (u_inner ** 2) * (3.6 * base_speed)
@@ -1214,8 +1520,6 @@ class DynamicVoronoiSim(VoronoiSim):
             vel = (diff * (mag * inv_dist)[:, :, None]).sum(axis=1)
 
             # Gentle phantom-phantom repulsion so the cushion compresses cleanly
-            # as the wound narrows without pushing outward into leading-edge cells.
-            m = len(phantoms)
             if m > 1:
                 r_pp = 0.45 * spacing
                 diff_pp = phantoms[:, None, :] - phantoms[None, :, :]
@@ -1226,31 +1530,191 @@ class DynamicVoronoiSim(VoronoiSim):
                 inv_dpp = 1.0 / np.maximum(dist_pp, 1e-6)
                 vel += (diff_pp * (mag_pp * inv_dpp)[:, :, None]).sum(axis=1)
 
-            # Cap velocity magnitude to match advancing sheet speed so phantoms
-            # glide smoothly without whipping leading-edge Voronoi boundaries.
+            # Damp parallel drift along scratch axis so phantoms compress in the gap
+            # instead of squirting out to image borders.
+            if is_rect:
+                if vertical_wound:
+                    vel[:, 1] *= 0.20
+                else:
+                    vel[:, 0] *= 0.20
+
+            # Dissolving phantoms damp lateral motion so they shrink symmetrically in place
+            vel *= (1.0 - 0.70 * squeeze)[:, None]
+
+            # Cap velocity magnitude to match advancing sheet speed
             spd = np.linalg.norm(vel, axis=1, keepdims=True)
             max_v = 1.05 * base_speed
             scale = np.minimum(1.0, max_v / np.maximum(spd, 1e-8))
             phantoms = phantoms + vel * scale * sub_dt
 
-            # Keep inside image bounds
-            phantoms[:, 0] = np.clip(phantoms[:, 0], 4.0, self.width - 4.0)
-            phantoms[:, 1] = np.clip(phantoms[:, 1], 4.0, self.height - 4.0)
+            # Confine phantoms strictly inside the initial wound band
+            if is_rect:
+                phantoms[:, 0] = np.clip(phantoms[:, 0], x_lo, x_hi)
+                phantoms[:, 1] = np.clip(phantoms[:, 1], y_lo, y_hi)
+            else:
+                pdx = phantoms[:, 0] - w_cx
+                pdy = phantoms[:, 1] - w_cy
+                pr = np.hypot(pdx, pdy)
+                out = pr > w_rad
+                if np.any(out):
+                    s_in = w_rad / np.maximum(pr[out], 1e-6)
+                    phantoms[out, 0] = w_cx + pdx[out] * s_in
+                    phantoms[out, 1] = w_cy + pdy[out] * s_in
+                phantoms[:, 0] = np.clip(phantoms[:, 0], 4.0, self.width - 4.0)
+                phantoms[:, 1] = np.clip(phantoms[:, 1], 4.0, self.height - 4.0)
 
-        # Cull a phantom only once compressed to a tiny sliver against an active cell
-        # (or pinched tightly between opposing fronts).
-        diff_after = phantoms[:, None, :] - active_seeds[None, :, :]
-        dists_after = np.sqrt(np.maximum((diff_after * diff_after).sum(axis=2), 1e-12))
-        min_d = dists_after.min(axis=1)
-        r_cull = max(4.0, 0.16 * expected_spacing)
-        keep = min_d >= r_cull
-        if dists_after.shape[1] >= 2:
-            two_d = np.partition(dists_after, 1, axis=1)[:, :2]
-            pinched = (two_d[:, 0] < 0.26 * expected_spacing) & (two_d[:, 1] < 0.55 * expected_spacing)
-            keep &= ~pinched
-        phantoms = phantoms[keep]
+            # Bisector-speed-controlled monotonic Laguerre weight decay:
+            # bisector speed against nearest cell = |dw/dt| / (2 * d_min) = v_shrink.
+            v_shrink = (1.65 * v_sheet) * squeeze
+            d_eff = np.maximum(min_d, 0.12 * expected_spacing)
+            weights = np.maximum(w_min_clamp, weights - 2.0 * d_eff * v_shrink * sub_dt)
 
-        self._wound_phantoms = phantoms if len(phantoms) > 0 else None
+        self._wound_phantoms = phantoms
+        self._wound_phantom_weights = weights
+
+    def _build_power_voronoi_inputs(self):
+        """Assemble active cells, mirrored boundaries, and weighted wound phantoms."""
+        n = self.n_cells
+        if self.exclude_ghosts_from_voronoi:
+            orig_ids = np.flatnonzero(self.alive[:n]).astype(np.int32)
+        else:
+            # Exclude fully absorbed ghosts (weight <= 0) placed directly on top
+            # of their nearest alive neighbor by _colonize_ghosts(), preventing
+            # coincident-site degeneracy in the 3D lower convex hull.
+            gw = getattr(self, "_ghost_weight", None)
+            if gw is not None and len(gw) >= n:
+                active_mask = self.alive[:n] | (gw[:n] > 0.0)
+                orig_ids = np.flatnonzero(active_mask).astype(np.int32)
+            else:
+                orig_ids = np.arange(n, dtype=np.int32)
+
+        pts = self.centers[orig_ids].astype(np.float64, copy=True)
+        n_active = len(pts)
+        w_f = float(self.width)
+        h_f = float(self.height)
+        hw = 0.5 * w_f
+        hh = 0.5 * h_f
+
+        blocks_pts = [pts]
+        blocks_w = [np.zeros(n_active, dtype=np.float64)]
+
+        # Primary wound phantoms right after active cells
+        phantoms = self._wound_phantoms
+        n_ph = len(phantoms) if phantoms is not None else 0
+        ph_w = getattr(self, "_wound_phantom_weights", None)
+        if ph_w is None or len(ph_w) != n_ph:
+            ph_w = np.zeros(n_ph, dtype=np.float64)
+        ph_start = n_active
+        if n_ph > 0:
+            blocks_pts.append(np.asarray(phantoms, dtype=np.float64))
+            blocks_w.append(np.asarray(ph_w, dtype=np.float64))
+
+        # Mirror active cells across all 4 frame borders + 4 quadrant corners
+        if n_active > 0:
+            cell_mirrors = [
+                np.column_stack([-pts[:, 0], pts[:, 1]]),
+                np.column_stack([2.0 * w_f - pts[:, 0], pts[:, 1]]),
+                np.column_stack([pts[:, 0], -pts[:, 1]]),
+                np.column_stack([pts[:, 0], 2.0 * h_f - pts[:, 1]]),
+            ]
+            m_tl = (pts[:, 0] < hw) & (pts[:, 1] < hh)
+            m_tr = (pts[:, 0] >= hw) & (pts[:, 1] < hh)
+            m_bl = (pts[:, 0] < hw) & (pts[:, 1] >= hh)
+            m_br = (pts[:, 0] >= hw) & (pts[:, 1] >= hh)
+            if np.any(m_tl):
+                cell_mirrors.append(np.column_stack([-pts[m_tl, 0], -pts[m_tl, 1]]))
+            if np.any(m_tr):
+                cell_mirrors.append(np.column_stack([2.0 * w_f - pts[m_tr, 0], -pts[m_tr, 1]]))
+            if np.any(m_bl):
+                cell_mirrors.append(np.column_stack([-pts[m_bl, 0], 2.0 * h_f - pts[m_bl, 1]]))
+            if np.any(m_br):
+                cell_mirrors.append(np.column_stack([2.0 * w_f - pts[m_br, 0], 2.0 * h_f - pts[m_br, 1]]))
+            for cm in cell_mirrors:
+                blocks_pts.append(cm)
+                blocks_w.append(np.zeros(len(cm), dtype=np.float64))
+
+        # Mirror edge-adjacent phantoms with identical weights so every phantom
+        # touching a frame edge has a strictly bounded symmetric power cell.
+        if n_ph > 0:
+            p_arr = blocks_pts[1]
+            pw_arr = blocks_w[1]
+            mx = 0.35 * w_f
+            my = 0.35 * h_f
+            for mask, mirror_fn in (
+                (p_arr[:, 0] < mx, lambda a: np.column_stack([-a[:, 0], a[:, 1]])),
+                (p_arr[:, 0] > w_f - mx, lambda a: np.column_stack([2.0 * w_f - a[:, 0], a[:, 1]])),
+                (p_arr[:, 1] < my, lambda a: np.column_stack([a[:, 0], -a[:, 1]])),
+                (p_arr[:, 1] > h_f - my, lambda a: np.column_stack([a[:, 0], 2.0 * h_f - a[:, 1]])),
+            ):
+                if np.any(mask):
+                    blocks_pts.append(mirror_fn(p_arr[mask]))
+                    blocks_w.append(pw_arr[mask])
+
+        all_pts = np.vstack(blocks_pts)
+        all_w = np.concatenate(blocks_w)
+        return all_pts, all_w, orig_ids, n_active, ph_start, n_ph
+
+    def _prune_phantoms_from_regions(
+        self,
+        vertices: np.ndarray,
+        site_regions: dict[int, list[int]],
+        ph_start: int,
+        n_ph: int,
+    ) -> None:
+        """Silently drop wound phantoms whose visible power-cell area is 0.
+
+        Because a site with empty clipped power cell contributes identically
+        0 pixels to every cell polygon inside ``[0, W-1] x [0, H-1]``, dropping
+        it produces zero discontinuity. When all phantoms vanish, wound
+        attraction shuts off cleanly.
+        """
+        if n_ph <= 0 or self._wound_phantoms is None:
+            return
+        x_hi = float(self.width - 1)
+        y_hi = float(self.height - 1)
+        keep = np.zeros(n_ph, dtype=bool)
+        for k in range(n_ph):
+            reg = site_regions.get(ph_start + k, [])
+            if not reg:
+                continue
+            if -1 in reg:
+                # Unbounded phantom: keep unless no vertices exist
+                keep[k] = len(reg) > 1
+                continue
+            if len(reg) >= 3:
+                clipped = _clip_polygon_to_box(vertices[reg].copy(), 0.0, 0.0, x_hi, y_hi)
+                if len(clipped) >= 3 and _poly_area(clipped) > 1e-3:
+                    keep[k] = True
+
+        if np.all(keep):
+            return
+        if not np.any(keep):
+            self._wound_phantoms = None
+            self._wound_phantom_weights = None
+            self._phantom_seeds = None
+            self.wound_region = None
+            self._wound_mask = None
+        else:
+            self._wound_phantoms = self._wound_phantoms[keep]
+            if self._wound_phantom_weights is not None:
+                self._wound_phantom_weights = self._wound_phantom_weights[keep]
+            self._phantom_seeds = self._wound_phantoms
+
+    def _prune_empty_wound_phantoms(self) -> None:
+        """Lightweight power-hull prune for fast_forward chunks without full render."""
+        if self._wound_phantoms is None or len(self._wound_phantoms) == 0:
+            return
+        weights = getattr(self, "_wound_phantom_weights", None)
+        if weights is None or not np.any(weights < -1.0):
+            return
+        all_pts, all_w, orig_ids, n_active, ph_start, n_ph = self._build_power_voronoi_inputs()
+        if n_active == 0 or n_ph == 0:
+            return
+        ph_indices = np.arange(ph_start, ph_start + n_ph, dtype=np.int32)
+        vor, site_regions = _compute_power_diagram_2d(
+            all_pts, all_w, ph_indices, n_cell_sites=0, n_orig_cells=self.n_cells,
+        )
+        self._prune_phantoms_from_regions(vor.vertices, site_regions, ph_start, n_ph)
 
     def _wound_phantom_seeds(self) -> np.ndarray | None:
         """Return persistent phantom seeds inside the wound to bound the Voronoi.
@@ -1352,6 +1816,76 @@ class DynamicVoronoiSim(VoronoiSim):
         # on next snap_frame(). This avoids expensive rendering during
         # background dynamics or rapid stepping.
         self.frame_count += 1
+        self._time += dt
+
+    def fast_forward(self, dt: float):
+        """Advance dynamics & reporter hooks across ``dt`` with a single final Voronoi rebuild.
+
+        Avoids rebuilding the full Voronoi tessellation dozens of times during
+        lazy wellplate catch-up, cutting 600s catch-up from 1-2.5s down to <150ms.
+        """
+        dt = float(dt)
+        if dt <= 0.0:
+            return
+        if getattr(self, "_fluidics_fixed", False):
+            self._time += dt
+            return
+
+        temp_factor = self._temp_rate_factor()
+        # Advance continuous hooks & dynamics in bounded coarse chunks
+        n_chunks = min(20, max(1, int(np.ceil(dt / 5.0))))
+        chunk_dt = dt / n_chunks
+
+        for _ in range(n_chunks):
+            eff_chunk = chunk_dt * temp_factor
+            # Bound per-chunk migration dt so large lags close wounds cleanly without overshoot
+            mig_dt = min(eff_chunk, 6.0)
+            has_motion = (
+                self.wound_region is not None
+                or self.random_motility > 0
+                or float(getattr(self, "_galvanotaxis_strength", 0.0)) > 0.0
+            )
+            if has_motion:
+                self._migrate(mig_dt, max_sub=6 if self._wound_mask is not None else 3)
+                if self._wound_mask is not None:
+                    self._update_wound_phantoms(mig_dt, max_sub=6)
+                    self._prune_empty_wound_phantoms()
+                    self._colonize_ghosts()
+            elif self.division_rate > 0 or len(self._step_hooks) > 0:
+                # Light steric relaxation for dividing/dynamic monolayers
+                self._migrate(min(mig_dt, 1.0), max_sub=1)
+
+            if self.homeostatic:
+                self._homeostatic_step(min(eff_chunk, 5.0))
+            else:
+                if self.division_rate > 0:
+                    self._divide(min(eff_chunk, 5.0))
+                if self.apoptosis_rate > 0:
+                    self._apoptose(min(eff_chunk, 5.0))
+
+            if self._nuc_dynamics is not None or self._mem_dynamics is not None:
+                self._apply_fluorescence_dynamics()
+
+            self._sync_perfusion_drug_state(eff_chunk)
+            self._sync_fluidics_state(eff_chunk)
+            self._apply_translocation(eff_chunk)
+
+            # Sub-chunk lightweight FUCCI cell-cycle hooks at <= 4.0 so short M-phase is
+            # never skipped; run other reporter hooks (lipid_droplet, stress_granule,
+            # viability) once per chunk to keep 600s catch-up under ~200 ms.
+            if self._step_hooks:
+                if getattr(self, "_fucci_enabled", False):
+                    n_h = min(10, max(1, int(np.ceil(eff_chunk / 4.0))))
+                else:
+                    n_h = 1
+                h_dt = eff_chunk / n_h
+                for _ in range(n_h):
+                    for hook in self._step_hooks:
+                        hook(h_dt)
+
+        self._accumulate_z_drift(dt)
+        self._recompute_tissue()
+        self.frame_count += n_chunks
         self._time += dt
 
     def step_autonomous(self, dt: float = 1.0):
@@ -1474,7 +2008,7 @@ class DynamicVoronoiSim(VoronoiSim):
             pad = np.zeros(n - len(self._galvano_lat_vel), dtype=float)
             self._galvano_lat_vel = np.concatenate([self._galvano_lat_vel, pad])
 
-    def _migrate(self, dt: float):
+    def _migrate(self, dt: float, max_sub: int | None = None):
         """Move cells smoothly based on overdamped forces and persistent OU motility.
 
         Uses temporally correlated Ornstein-Uhlenbeck motility (tau ~ 8 sim units)
@@ -1532,6 +2066,8 @@ class DynamicVoronoiSim(VoronoiSim):
 
         # Sub-step overdamped mechanics for unconditionally smooth, non-oscillating motion
         n_sub = max(1, int(np.ceil(dt / 0.25)))
+        if max_sub is not None:
+            n_sub = min(n_sub, max(1, int(max_sub)))
         sub_dt = dt / n_sub
         margin = 10.0
         wall_pad = 8.0
@@ -2001,28 +2537,91 @@ class DynamicVoronoiSim(VoronoiSim):
 
     # ---- Tissue recomputation ----
 
+    def _compute_voronoi(self):
+        """Compute Voronoi (or Laguerre Power diagram when wound phantoms are active).
+
+        When ``self._wound_phantoms`` is active, uses an exact 2D Laguerre Power
+        diagram where dissolving phantoms smoothly ramp their negative weights
+        until their power cells reach identically zero area, eliminating all
+        phantom-culling polygon jumps. When no wound phantoms are present,
+        delegates directly to ``VoronoiSim._compute_voronoi()`` with zero overhead.
+        """
+        phantoms = getattr(self, "_wound_phantoms", None)
+        if phantoms is None or len(phantoms) == 0 or getattr(self, "_phantom_seeds", None) is None:
+            return super()._compute_voronoi()
+
+        all_pts, all_w, orig_ids, n_active, ph_start, n_ph = self._build_power_voronoi_inputs()
+        if n_active == 0:
+            return super()._compute_voronoi()
+
+        region_indices = np.arange(0, n_active + n_ph, dtype=np.int32)
+        vor, site_regions = _compute_power_diagram_2d(
+            all_pts,
+            all_w,
+            region_indices=region_indices,
+            n_cell_sites=n_active,
+            orig_cell_ids=orig_ids,
+            n_orig_cells=self.n_cells,
+        )
+        self.vor = vor
+
+        # Build clipped polygons for every cell (alive cells get exact power cells;
+        # excluded ghosts receive a small fallback hexagon that is never rendered).
+        n = self.n_cells
+        x_hi = float(self.width - 1)
+        y_hi = float(self.height - 1)
+        angles = np.linspace(0.0, 2.0 * np.pi, 6, endpoint=False)
+        hex_dx = 10.0 * np.cos(angles)
+        hex_dy = 10.0 * np.sin(angles)
+
+        self.cell_regions = []
+        self.cell_polygons = [None] * n
+        for local_i in range(n_active):
+            oid = int(orig_ids[local_i])
+            reg = site_regions.get(local_i, [])
+            if reg and -1 not in reg:
+                verts = _clip_polygon_to_box(
+                    vor.vertices[reg].copy(), 0.0, 0.0, x_hi, y_hi
+                )
+                if len(verts) >= 3:
+                    self.cell_polygons[oid] = verts
+                    continue
+            cx, cy = self.centers[oid]
+            self.cell_polygons[oid] = np.column_stack([cx + hex_dx, cy + hex_dy])
+
+        for i in range(n):
+            if self.cell_polygons[i] is None:
+                cx, cy = self.centers[i]
+                self.cell_polygons[i] = np.column_stack([cx + hex_dx, cy + hex_dy])
+
+        # Silently remove phantoms whose visible power cell has already hit 0 area
+        self._prune_phantoms_from_regions(vor.vertices, site_regions, ph_start, n_ph)
+
     def _recompute_tissue(self):
         """Recompute Voronoi tessellation after cell movement.
 
-        If ``exclude_ghosts_from_voronoi`` is True, ghost cells are
-        temporarily moved far off-screen so alive cells' Voronoi polygons
-        expand into the wound gap — producing visible wound closure.
-        Otherwise ghost cells hold their space (preserving a static wound).
+        If ``exclude_ghosts_from_voronoi`` is True, ghost cells are excluded
+        from the tessellation (directly in the Power-diagram wound path, or
+        temporarily scattered off-screen on the standard Voronoi path) so alive
+        cells' polygons expand into the wound gap cleanly.
         """
+        # Phantom seeds inside the wound bound the Laguerre/Voronoi tessellation
+        # so leading-edge cells don't stretch across the open scratch.
+        self._phantom_seeds = self._wound_phantom_seeds()
+        use_power_voronoi = (
+            self._phantom_seeds is not None
+            and self._wound_phantoms is not None
+            and len(self._wound_phantoms) > 0
+        )
+
         ghost_saved = None
-        if self.exclude_ghosts_from_voronoi:
+        if self.exclude_ghosts_from_voronoi and not use_power_voronoi:
             ghost_idx = np.where(~self.alive)[0]
             if len(ghost_idx) > 0:
                 ghost_saved = (ghost_idx, self.centers[ghost_idx].copy())
                 # Scatter ghosts far outside the visible area
                 for k, gi in enumerate(ghost_idx):
                     self.centers[gi] = [-10000 - k * 100, -10000 - k * 100]
-
-        # Phantom seeds inside the wound bound the Voronoi so cells at the
-        # leading edge don't get balloon-sized territories spanning the gap.
-        # Phantoms are removed within the migration radius of any alive cell
-        # so cells migrating in occupy the freed space naturally.
-        self._phantom_seeds = self._wound_phantom_seeds()
 
         self._compute_voronoi()
         self._compute_cell_properties()

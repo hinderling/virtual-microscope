@@ -10,6 +10,7 @@ from virtual_microscope.sims.voronoi.voronoi import (
     _fast_blur,
     _get_texture_tiles,
     _paint_quantized,
+    _sample_morphing_tile,
     _tile_full,
 )
 
@@ -415,22 +416,38 @@ class StressGranuleSim(DynamicVoronoiSim):
                 75.0, 250.0,
             ))
 
-            # Organic shape: elongated oval + optional fused lobes for larger condensates
-            f_aspect = float(np.clip(1.0 + rng.exponential(0.26), 1.0, 1.75))
+            # Organic shape: elongated oval + fused lobes + optional tiny satellite micro-speckles
+            f_aspect = float(np.clip(1.0 + rng.exponential(0.30), 1.0, 1.85))
             f_angle = float(rng.uniform(0.0, 180.0))
             lobes = []
-            if fr >= r_lo + 0.32 * (r_hi - r_lo) and float(rng.random()) < 0.72:
-                n_lobes = 1 if float(rng.random()) < 0.65 else 2
+            if fr >= r_lo + 0.26 * (r_hi - r_lo) and float(rng.random()) < 0.78:
+                n_lobes = int(rng.choice([1, 1, 2, 2, 3]))
                 for _ in range(n_lobes):
                     l_ang = float(rng.uniform(0.0, 2.0 * np.pi))
-                    l_dist = fr * float(rng.uniform(0.42, 0.80))
-                    l_rad = fr * float(rng.uniform(0.45, 0.74))
-                    l_rel = float(rng.uniform(0.70, 0.94))
+                    l_dist = fr * float(rng.uniform(0.38, 0.84))
+                    l_rad = fr * float(rng.uniform(0.42, 0.78))
+                    l_rel = float(rng.uniform(0.68, 0.96))
                     lobes.append((
                         l_dist * float(np.cos(l_ang)),
                         l_dist * float(np.sin(l_ang)),
                         l_rad,
                         l_rel,
+                    ))
+
+            # 2-4 crisp tiny nearby satellite micro-condensates (sparkling perinuclear spray like ref_stress_granule_fl)
+            satellites = []
+            if float(rng.random()) < 0.85:
+                n_sat = int(rng.integers(2, 5))
+                for _ in range(n_sat):
+                    s_ang = float(rng.uniform(0.0, 2.0 * np.pi))
+                    s_dist = fr * float(rng.uniform(1.15, 2.9)) + float(rng.uniform(0.6, 2.4))
+                    s_rad = float(rng.uniform(0.28, 0.68)) * size_scale
+                    s_rel = float(rng.uniform(0.45, 0.92))
+                    satellites.append((
+                        s_dist * float(np.cos(s_ang)),
+                        s_dist * float(np.sin(s_ang)),
+                        s_rad,
+                        s_rel,
                     ))
 
             return {
@@ -441,15 +458,17 @@ class StressGranuleSim(DynamicVoronoiSim):
                 "aspect": f_aspect,
                 "angle": f_angle,
                 "lobes": lobes,
+                "satellites": satellites,
+                "vx": 0.0,
+                "vy": 0.0,
+                "maturity": 0.28,
             }
 
         return None
 
     def _apply_stress_granules(self, dt: float = 1.0):
-        """Update stress granule state based on global + SLM stress triggers.
-
-        Marks the SG channel dirty when foci change; actual rendering is
-        deferred lazily until ``_render_for_mode`` or ``_render_stress_granules_full``.
+        """Update stress granule state: nucleation, smooth Brownian jiggling,
+        maturation, occasional docking/coalescence, dissolution, and live cytoplasmic breathing.
         """
         if not hasattr(self, "_sg_cells") or self._sg_mode_id is None:
             return
@@ -474,6 +493,12 @@ class StressGranuleSim(DynamicVoronoiSim):
         rng = self.rng
         changed = False
         global_stress = bool(self._sg_stress_active)
+        r_hi_cap = max(2.2, float(self._sg_radius_range[1]) * 1.12)
+
+        # OU damping for smooth continuous local granule jiggling (no frame-to-frame popping)
+        step_dt_clamped = min(raw_dt, 2.5)
+        ou_decay = float(np.exp(-step_dt_clamped / 1.8))
+        ou_innov = float(np.sqrt(max(0.0, 1.0 - ou_decay * ou_decay)))
 
         for i in range(self.n_cells):
             if not self.alive[i]:
@@ -487,6 +512,118 @@ class StressGranuleSim(DynamicVoronoiSim):
                 slm_hit = bool(stim_mask[py, px])
 
             foci = self._sg_cells[i]
+
+            # 1. Continuous local Brownian jiggling, maturation & gentle docking/coalescence
+            if foci:
+                ncx, ncy = self._nuc_center(i)
+                nuc_r = max(3.0, float(self.nucleus_radii[i]))
+                asp = float(self._nuc_aspect[i])
+                ori = float(self._nuc_orient[i])
+                co, so = float(np.cos(ori)), float(np.sin(ori))
+                poly_f32 = (
+                    np.asarray(self.render_polygons[i], dtype=np.float32)
+                    if i < len(self.render_polygons) and len(self.render_polygons[i]) >= 3
+                    else None
+                )
+
+                for f in foci:
+                    # Smooth maturation fade-in on newly nucleated granules
+                    mat = float(f.get("maturity", 1.0))
+                    if mat < 1.0:
+                        f["maturity"] = min(1.0, mat + 0.34 * step_dt_clamped)
+                    # Smooth caged OU Brownian jiggling (smaller granules jiggle faster)
+                    fr = float(f["r"])
+                    mob = float(np.clip(0.85 / (fr + 0.55), 0.14, 0.72))
+                    vx = float(f.get("vx", 0.0)) * ou_decay + float(rng.normal(0.0, mob * ou_innov))
+                    vy = float(f.get("vy", 0.0)) * ou_decay + float(rng.normal(0.0, mob * ou_innov))
+                    nx = float(f["x"]) + vx * step_dt_clamped
+                    ny = float(f["y"]) + vy * step_dt_clamped
+
+                    # Keep strictly outside nucleus and inside cell polygon
+                    dx_n = nx - ncx
+                    dy_n = ny - ncy
+                    lx = dx_n * co + dy_n * so
+                    ly = -dx_n * so + dy_n * co
+                    r_norm = float(np.hypot(lx / (nuc_r * asp), ly / nuc_r))
+                    min_rn = 1.10 + (fr * 0.50) / nuc_r
+                    if r_norm < min_rn and r_norm > 1e-4:
+                        push = (min_rn / r_norm)
+                        lx *= push
+                        ly *= push
+                        nx = ncx + lx * co - ly * so
+                        ny = ncy + lx * so + ly * co
+                        vx *= -0.35
+                        vy *= -0.35
+
+                    if poly_f32 is not None:
+                        ed = cv2.pointPolygonTest(poly_f32, (float(nx), float(ny)), True)
+                        if ed < max(1.4, fr * 0.75):
+                            # Gently nudge back toward cell centroid
+                            ccx, ccy = float(self.cell_centroids[i][0]), float(self.cell_centroids[i][1])
+                            nx = float(f["x"]) + 0.18 * (ccx - float(f["x"])) * min(1.0, step_dt_clamped * 0.25)
+                            ny = float(f["y"]) + 0.18 * (ccy - float(f["y"])) * min(1.0, step_dt_clamped * 0.25)
+                            vx *= -0.4
+                            vy *= -0.4
+
+                    f["x"] = float(np.clip(nx, 1.5, self.width - 1.5))
+                    f["y"] = float(np.clip(ny, 1.5, self.height - 1.5))
+                    f["vx"] = vx
+                    f["vy"] = vy
+                    # Subtle slow orientation drift for organic condensate tumbling
+                    f["angle"] = float((float(f.get("angle", 0.0)) + rng.normal(0.0, 2.2) * step_dt_clamped) % 180.0)
+                changed = True
+
+                # Occasional gentle docking & coalescence of touching granules when dense
+                if (global_stress or slm_hit) and len(foci) >= 7:
+                    p_coal = 1.0 - float(np.exp(-0.055 * step_dt_clamped))
+                    merged_away: set[int] = set()
+                    n_f = len(foci)
+                    for a in range(n_f):
+                        if a in merged_away:
+                            continue
+                        fa = foci[a]
+                        if float(fa.get("maturity", 1.0)) < 0.75:
+                            continue
+                        for b in range(a + 1, n_f):
+                            if b in merged_away:
+                                continue
+                            fb = foci[b]
+                            if float(fb.get("maturity", 1.0)) < 0.75:
+                                continue
+                            d_ab = float(np.hypot(fb["x"] - fa["x"], fb["y"] - fa["y"]))
+                            r_sum = float(fa["r"]) + float(fb["r"])
+                            if d_ab < 1.35 * r_sum:
+                                # Gentle capillary attraction when close
+                                if d_ab > 0.75 * r_sum and d_ab > 1e-4:
+                                    ux = (fb["x"] - fa["x"]) / d_ab
+                                    uy = (fb["y"] - fa["y"]) / d_ab
+                                    pull = 0.22 * step_dt_clamped
+                                    fa["x"] += ux * pull
+                                    fa["y"] += uy * pull
+                                    fb["x"] -= ux * pull
+                                    fb["y"] -= uy * pull
+                                elif rng.random() < p_coal:
+                                    r_new = min(r_hi_cap, float(np.hypot(fa["r"], fb["r"]) * 0.92))
+                                    wa = fa["r"] ** 2
+                                    wb = fb["r"] ** 2
+                                    wtot = wa + wb + 1e-6
+                                    dx_l = (fb["x"] - fa["x"]) * 0.48
+                                    dy_l = (fb["y"] - fa["y"]) * 0.48
+                                    fa["x"] = float((fa["x"] * wa + fb["x"] * wb) / wtot)
+                                    fa["y"] = float((fa["y"] * wa + fb["y"] * wb) / wtot)
+                                    fa["r"] = r_new
+                                    fa["intensity"] = min(252.0, max(fa["intensity"], fb["intensity"]) * 1.04)
+                                    lobes_a = list(fa.get("lobes") or [])
+                                    if len(lobes_a) < 3:
+                                        lobes_a.append((dx_l, dy_l, min(r_new * 0.72, fb["r"] * 0.85), 0.88))
+                                        fa["lobes"] = lobes_a
+                                    merged_away.add(b)
+                                    break
+                    if merged_away:
+                        self._sg_cells[i] = [f for idx_f, f in enumerate(foci) if idx_f not in merged_away]
+                        foci = self._sg_cells[i]
+
+            # 2. Nucleation under stress or dissolution on recovery
             if global_stress or slm_hit:
                 if len(foci) < self._sg_max_foci:
                     eff_dt = max(sg_dt, raw_dt) if slm_hit else sg_dt
@@ -507,7 +644,9 @@ class StressGranuleSim(DynamicVoronoiSim):
                         self._sg_cells[i] = survive
                         changed = True
 
-        if changed:
+        # Always refresh cytoplasmic breathing & depletion cleanly on step
+        self._sg_bg_cache = None
+        if changed or raw_dt > 0.0:
             self._sg_dirty = True
 
     # ──────────────────────────────────────────────────────────────────
@@ -540,7 +679,9 @@ class StressGranuleSim(DynamicVoronoiSim):
         polys = []
         anchors = []
         expr_vals = []
+        cell_idxs = []
 
+        sg_cells = getattr(self, "_sg_cells", None)
         for i, poly in enumerate(self.render_polygons[: self.n_cells]):
             if len(poly) < 3 or not self.alive[i]:
                 continue
@@ -548,9 +689,13 @@ class StressGranuleSim(DynamicVoronoiSim):
                 continue
             polys.append(np.rint(poly * s).astype(np.int32))
             anchors.append(self.cell_centroids[i] * s)
-            expr_vals.append(float(self._sg_cell_brightness[i]))
+            cell_idxs.append(i)
+            # Diffuse cytosolic G3BP1-GFP depletes smoothly as stress granules condense!
+            n_foci_i = len(sg_cells[i]) if (sg_cells is not None and i < len(sg_cells)) else 0
+            depletion = 1.0 / (1.0 + 0.024 * n_foci_i)
+            expr_vals.append(float(self._sg_cell_brightness[i]) * (0.48 + 0.52 * depletion))
 
-        cyto = np.full((h, w), 2.5, dtype=np.float32)
+        cyto = np.full((h, w), 2.8, dtype=np.float32)
         if not polys:
             if (h, w) != (h_full, w_full):
                 return cv2.resize(cyto, (w_full, h_full), interpolation=cv2.INTER_LINEAR)
@@ -564,36 +709,68 @@ class StressGranuleSim(DynamicVoronoiSim):
         _paint_quantized(expr_u8, polys, expr_arr / expr_max, bins=32)
         cell_expr_field = (expr_u8.astype(np.float32) * (1.0 / 255.0)) * expr_max
 
-        # 2. 3D cell thickness dome (thicker perinuclear cytoplasm, thinner cortex)
-        dome_u8 = np.zeros((h, w), dtype=np.uint8)
-        cv2.fillPoly(dome_u8, polys, 150, lineType=cv2.LINE_AA)
-        inner_polys = [
-            np.rint(anc[None, :] + 0.66 * (p.astype(np.float32) - anc[None, :])).astype(np.int32)
-            for p, anc in zip(polys, anchors)
-        ]
-        cv2.fillPoly(dome_u8, inner_polys, 255, lineType=cv2.LINE_AA)
-        dome = _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 2.4 * s)
-
-        # 3. Soft dark intercellular cortical seams along cell boundaries
+        # 2. Spread organic cytoplasmic silhouette (gentle concave intercellular gaps
+        #    resembling adherent U2OS/HeLa cells in ref_stress_granule_fl)
         seam_u8 = np.zeros((h, w), dtype=np.uint8)
-        seam_t = max(1, int(round(0.85 * s)))
+        seam_t = max(2, int(round(1.45 * s)))
         cv2.polylines(seam_u8, polys, True, 255, thickness=seam_t, lineType=cv2.LINE_AA)
-        b = max(2, int(round(1.1 * s)))
+        b = max(2, int(round(1.2 * s)))
         seam_u8[:b, :] = 0
         seam_u8[-b:, :] = 0
         seam_u8[:, :b] = 0
         seam_u8[:, -b:] = 0
-        seam = _fast_blur(seam_u8.astype(np.float32) * (1.0 / 255.0), 0.72 * s)
 
-        # 4. Fine multi-scale cytoplasmic G3BP1 oligomer granularity (fast O(1) tiled noise)
-        cyto_fine = _tile_full(tiles["cyto_fine"], tile_n, h, w, ox=self.seed * 11, oy=self.seed * 17)
-        cyto_med = _tile_full(tiles["cyto_med"], tile_n, h, w, ox=self.seed * 29, oy=self.seed * 31)
-        tex_mod = np.clip(1.0 + 0.085 * cyto_med + 0.16 * cyto_fine, 0.65, 1.42)
+        inner_u8 = (expr_u8 > 0).astype(np.uint8) * 255
+        inner_u8[seam_u8 > 0] = 0
+        dt_pad = max(12, int(round(14.0 * s)))
+        inner_pad = cv2.copyMakeBorder(inner_u8, dt_pad, dt_pad, dt_pad, dt_pad, cv2.BORDER_REPLICATE)
+        dist_wall = cv2.distanceTransform(inner_pad, cv2.DIST_L2, 5)[dt_pad:dt_pad + h, dt_pad:dt_pad + w]
 
-        # Assemble diffuse cytoplasmic pool (~24-68 ADU across cell expression spread)
+        # 3D thickness dome peaking around perinuclear body and feathering into irregular
+        # spread cytoplasmic arms with dark extracellular pockets at cell corners
+        mean_r = max(10.0, float(np.sqrt(np.mean(self.cell_areas[:self.n_cells]) / np.pi))) * s
+        dome_u8 = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillPoly(dome_u8, polys, 115, lineType=cv2.LINE_AA)
+        inner_polys = [
+            np.rint(anc[None, :] + 0.68 * (p.astype(np.float32) - anc[None, :])).astype(np.int32)
+            for p, anc in zip(polys, anchors)
+        ]
+        cv2.fillPoly(dome_u8, inner_polys, 255, lineType=cv2.LINE_AA)
+        dome = _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 2.8 * s)
+
+        # 3. Live morphing reticular/filamentous cytoplasmic G3BP1 texture
+        sim_t = float(getattr(self, "_time", 0.0))
+        ph_u8 = np.zeros((h, w), dtype=np.uint8)
+        _paint_quantized(ph_u8, polys, self._cell_tex_off[np.asarray(cell_idxs, dtype=np.int32), 0], bins=32)
+        cell_ph = ph_u8.astype(np.float32) * (2.0 * np.pi / 255.0)
+
+        cyto_fine = _sample_morphing_tile(
+            tiles["cyto_fine"], tiles["cyto_fine_b"], tiles["phase"],
+            tile_n, h, w, sim_t,
+            vel_a=(-0.34 * s, 0.22 * s), vel_b=(0.28 * s, -0.30 * s),
+            omega=0.45, phase_amp=1.5,
+            ox=int(self.seed * 11), oy=int(self.seed * 17),
+            extra_phase=cell_ph * np.float32(1.4),
+        )
+        cyto_med = _sample_morphing_tile(
+            tiles["cyto_med"], tiles["cyto_med_b"], tiles["phase"],
+            tile_n, h, w, sim_t,
+            vel_a=(0.22 * s, 0.16 * s), vel_b=(-0.18 * s, 0.24 * s),
+            omega=0.30, phase_amp=1.3,
+            ox=int(self.seed * 29), oy=int(self.seed * 31),
+            extra_phase=cell_ph,
+        )
+        # Organic spread-edge retraction mask: irregular wispy margins & dark gaps between cells
+        edge_u = np.clip((dist_wall + 1.8 * s * cyto_med) / max(0.32 * mean_r, 3.0), 0.0, 1.0)
+        spread_skirt = np.power(edge_u, 0.65)
+        seam = _fast_blur(seam_u8.astype(np.float32) * (1.0 / 255.0), 0.90 * s)
+
+        # Textured reticular/granular cytosolic G3BP1 oligomer pool
+        retic = np.clip(1.0 + 0.18 * cyto_med + 0.26 * cyto_fine + 0.16 * np.maximum(cyto_fine - 0.65, 0.0), 0.42, 1.68)
+
         cell_mask = (expr_u8 > 0).astype(np.float32)
-        diffuse = cell_expr_field * (40.0 * (0.42 + 0.58 * dome)) * tex_mod
-        diffuse *= np.clip(1.0 - 0.64 * seam, 0.22, 1.0)
+        diffuse = cell_expr_field * (36.0 * (0.18 + 0.82 * dome) * (0.28 + 0.72 * spread_skirt)) * retic
+        diffuse *= np.clip(1.0 - 0.84 * seam, 0.06, 1.0)
         diffuse *= cell_mask
 
         # 5. Organic elliptical nuclear exclusion cutout (exact match to DAPI nuclei!)
@@ -650,13 +827,15 @@ class StressGranuleSim(DynamicVoronoiSim):
                     if not (0.0 <= fx < w and 0.0 <= fy < h):
                         continue
                     has_foci = True
-                    intensity = float(f["intensity"])
+                    mat = float(f.get("maturity", 1.0))
+                    intensity = float(f["intensity"]) * (0.25 + 0.75 * mat)
+                    fr_eff = fr * (0.55 + 0.45 * mat)
                     aspect = float(f.get("aspect", 1.0))
                     angle = float(f.get("angle", 0.0))
 
                     # Sub-pixel ellipse (shift=2 -> 1/4 px precision) with 3D soft dome
-                    ax_maj = max(2, int(round(fr * aspect * 4.0)))
-                    ax_min = max(2, int(round((fr / max(aspect ** 0.5, 1.0)) * 4.0)))
+                    ax_maj = max(2, int(round(fr_eff * aspect * 4.0)))
+                    ax_min = max(2, int(round((fr_eff / max(aspect ** 0.5, 1.0)) * 4.0)))
                     ctr = (int(round(fx * 4.0)), int(round(fy * 4.0)))
 
                     # Outer soft body
@@ -669,9 +848,9 @@ class StressGranuleSim(DynamicVoronoiSim):
                     lobes = f.get("lobes")
                     if lobes:
                         for ldx, ldy, lrad, lrel in lobes:
-                            lx = fx + float(ldx) * s
-                            ly = fy + float(ldy) * s
-                            lr = max(2, int(round(float(lrad) * s * 4.0)))
+                            lx = fx + float(ldx) * s * (0.55 + 0.45 * mat)
+                            ly = fy + float(ldy) * s * (0.55 + 0.45 * mat)
+                            lr = max(2, int(round(float(lrad) * s * (0.55 + 0.45 * mat) * 4.0)))
                             if 0.0 <= lx < w and 0.0 <= ly < h:
                                 lctr = (int(round(lx * 4.0)), int(round(ly * 4.0)))
                                 cv2.circle(
@@ -682,6 +861,22 @@ class StressGranuleSim(DynamicVoronoiSim):
                                 cv2.circle(
                                     foci_buf, lctr, max(1, int(round(lr * 0.62))),
                                     intensity * float(lrel) * 0.94, -1,
+                                    lineType=cv2.LINE_AA, shift=2,
+                                )
+
+                    # Tiny twinkling perinuclear satellite micro-condensates
+                    sats = f.get("satellites")
+                    if sats and mat > 0.45:
+                        for sdx, sdy, srad, srel in sats:
+                            sx = fx + float(sdx) * s
+                            sy = fy + float(sdy) * s
+                            sr = max(1, int(round(float(srad) * s * 4.0)))
+                            if 0.0 <= sx < w and 0.0 <= sy < h:
+                                cv2.circle(
+                                    foci_buf,
+                                    (int(round(sx * 4.0)), int(round(sy * 4.0))),
+                                    sr,
+                                    intensity * float(srel) * 0.82, -1,
                                     lineType=cv2.LINE_AA, shift=2,
                                 )
 
@@ -700,10 +895,10 @@ class StressGranuleSim(DynamicVoronoiSim):
                     )
 
         if has_foci:
-            # Diffraction-limited PSF + widefield out-of-focus glow halo
-            psf_sigma = max(0.56 * s, 1.0)
+            # Crisp diffraction-limited PSF (stays sharp at 40x!) + delicate widefield glow halo
+            psf_sigma = max(0.32 * s, 0.85)
             foci_psf = _fast_blur(foci_buf, psf_sigma)
-            foci_halo = 0.24 * _fast_blur(foci_psf, 2.3 * s)
+            foci_halo = 0.20 * _fast_blur(foci_psf, 1.9 * s)
             out += foci_psf + foci_halo
 
         img_g = np.clip(out, 0.0, 255.0).astype(np.uint8)
@@ -770,4 +965,4 @@ class StressGranuleSim(DynamicVoronoiSim):
             shot = shot_rng.standard_normal(shape, dtype=np.float32) * shot_sigma
             out = v + fpn + shot + 3.0
             return np.clip(out, 0.0, 255.0).astype(np.uint8)
-        return viewport
+        return super()._finalize_output(viewport)

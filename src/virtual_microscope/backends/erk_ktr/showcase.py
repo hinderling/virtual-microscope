@@ -18,18 +18,22 @@ ERK-KTR translocation biosensor workflow (zero text or synthetic overlays):
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
 
 from virtual_microscope._showcase_utils import apply_cmap
 
 
 def _tint_ktr(ktr: np.ndarray) -> np.ndarray:
-    """Warm amber-vermilion mScarlet3 LUT preserving nucleoplasmic & cytosolic detail."""
-    k = np.clip((ktr.astype(np.float32) - 4.0) / 215.0, 0.0, 1.0) ** 0.90
+    """Warm amber-vermilion mScarlet3 LUT preserving nucleoplasmic, cytosolic & sCMOS floor detail."""
+    raw = ktr.astype(np.float32)
+    # Preserve genuine subtle live sCMOS dark-floor read noise (never flat (0,0,0) void)
+    bg_floor = np.clip(0.9 + raw * 0.34, 0.9, 5.5)
+    k = np.clip((raw - 9.0) / 212.0, 0.0, 1.0) ** 0.90
     rgb = np.zeros((*k.shape, 3), dtype=np.float32)
-    rgb[..., 0] = 248.0 * k
-    rgb[..., 1] = 104.0 * (k ** 1.15)
-    rgb[..., 2] = 24.0 * (k ** 1.45)
+    rgb[..., 0] = 248.0 * k + 1.00 * bg_floor
+    rgb[..., 1] = 104.0 * (k ** 1.15) + 0.52 * bg_floor
+    rgb[..., 2] = 24.0 * (k ** 1.45) + 0.34 * bg_floor
     hi = np.clip((k - 0.70) / 0.30, 0.0, 1.0) ** 1.4
     rgb[..., 0] += 10.0 * hi
     rgb[..., 1] += 40.0 * hi
@@ -39,22 +43,44 @@ def _tint_ktr(ktr: np.ndarray) -> np.ndarray:
 
 def _merge_mvenus_h2b(mv: np.ndarray, h2b: np.ndarray) -> np.ndarray:
     """Two-color epifluorescence merge: optoFGFR-mVenus (yellow-green) + H2B-miRFP670 (magenta)."""
-    v = np.clip((mv.astype(np.float32) - 4.0) / 190.0, 0.0, 1.0) ** 0.90
-    h = np.clip((h2b.astype(np.float32) - 4.0) / 195.0, 0.0, 1.0) ** 0.94
+    mv_raw = mv.astype(np.float32)
+    h2b_raw = h2b.astype(np.float32)
+    v_bg = np.clip(mv_raw * 0.34, 0.0, 4.5)
+    h_bg = np.clip(h2b_raw * 0.34, 0.0, 4.5)
+    v = np.clip((mv_raw - 9.0) / 188.0, 0.0, 1.0) ** 0.90
+    h = np.clip((h2b_raw - 9.0) / 192.0, 0.0, 1.0) ** 0.94
     rgb = np.zeros((*v.shape, 3), dtype=np.float32)
-    rgb[..., 0] = 212.0 * v + 205.0 * h
-    rgb[..., 1] = 232.0 * v + 26.0 * h
-    rgb[..., 2] = 24.0 * v + 188.0 * h
+    rgb[..., 0] = 212.0 * v + 205.0 * h + 0.55 * v_bg + 0.55 * h_bg
+    rgb[..., 1] = 232.0 * v + 26.0 * h + 0.65 * v_bg + 0.25 * h_bg
+    rgb[..., 2] = 24.0 * v + 188.0 * h + 0.25 * v_bg + 0.60 * h_bg
     return np.clip(rgb, 0, 255).astype(np.uint8)
 
 
-def _tint(img: np.ndarray, rgb: tuple[float, float, float], floor: float = 4.0, gain: float = 1.2) -> np.ndarray:
-    f = np.clip((img.astype(np.float32) - floor) * (gain / 255.0), 0.0, 1.0)
-    out = np.empty((*f.shape, 3), dtype=np.float32)
-    out[..., 0] = f * rgb[0] * 255.0
-    out[..., 1] = f * rgb[1] * 255.0
-    out[..., 2] = f * rgb[2] * 255.0
-    return out
+def _overlay_cyan_dmd(
+    phase_gray: np.ndarray,
+    cyan_stim: np.ndarray,
+    alpha: float = 0.13,
+    edge_sigma: float = 10.0,
+) -> np.ndarray:
+    """Composite a physically optical DMD 470 nm CyanStim beam onto live phase contrast.
+
+    Applies a wide soft Gaussian edge PSF blur (sigma ~ 8-12 px) and a delicate
+    translucent additive/screen cyan-blue luminance lift so underlying phase-contrast
+    cells, nucleoli, vesicles, and Zernike halos shine cleanly through with zero
+    opaque paint washout.
+    """
+    base = apply_cmap(phase_gray, "gray", stretch=False).astype(np.float32)
+    raw_beam = np.clip((cyan_stim.astype(np.float32) - 9.0) / 210.0, 0.0, 1.0)
+    # Soft wide optical DMD beam edge PSF + subtle live sensor micro-texture
+    soft_beam = cv2.GaussianBlur(raw_beam, (0, 0), edge_sigma)
+    beam = np.clip(0.92 * soft_beam + 0.08 * cv2.GaussianBlur(raw_beam, (0, 0), 2.0), 0.0, 1.0)
+    # Physical 470 nm cyan-blue additive/screen optical photon lift (preserves full contrast)
+    cyan_col = np.array([26.0, 196.0, 255.0], dtype=np.float32)[None, None, :]
+    lift = (beam * alpha)[..., None] * cyan_col * (1.0 - 0.42 * (base / 255.0))
+    # Tiny optical beam-splitter red attenuation (~3%) inside illuminated zone for authentic cyan hue
+    out = base + lift
+    out[..., 0] -= 4.5 * beam * alpha * (base[..., 0] / 128.0)
+    return np.clip(out, 0, 255).astype(np.uint8)
 
 
 def _snap(sim, mode: int, mask: np.ndarray | None = None, exposure: float = 60.0) -> np.ndarray:
@@ -87,12 +113,8 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
 
     # Frame 3: CyanStim projected SLM beam on live phase-contrast field
     cyan_stim = _snap(sim, mode=3, mask=slm_mask, exposure=54.0)
-    phase_pre = _snap(sim, mode=0, exposure=50.0)
-    f3_acc = (
-        apply_cmap(phase_pre, "gray", stretch=False).astype(np.float32) * 0.58
-        + _tint(cyan_stim, (0.16, 0.76, 1.00), floor=4.0, gain=1.12)
-    )
-    f3 = np.clip(f3_acc, 0, 255).astype(np.uint8)
+    phase_pre = _snap(sim, mode=0, exposure=52.0)
+    f3 = _overlay_cyan_dmd(phase_pre, cyan_stim, alpha=0.13, edge_sigma=10.0)
 
     # Deliver pulsed optogenetic stimulation over ~14 simulated seconds
     for step_i in range(280):

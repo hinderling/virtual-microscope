@@ -8,8 +8,8 @@ from virtual_microscope._showcase_utils import (
     snap_channel,
 )
 
-# Classic DAPI blue-cyan tint (high visibility on dark fluorescence background)
-_DAPI_BLUE = (65, 180, 255)
+# Authentic Hoechst / DAPI deep royal-blue LUT (clean nuclear stain, no neon cyan smudge)
+_DAPI_BLUE = (52, 126, 250)
 
 
 def _best_cluster_offset(sim, fov_world: float, min_sep: float = 0.0) -> np.ndarray:

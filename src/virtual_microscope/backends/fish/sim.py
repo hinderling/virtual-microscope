@@ -52,6 +52,9 @@ class FishSim(DynamicVoronoiSim):
         self._last_exposure_scale: float = 1.0
         self._fish_bg_full: np.ndarray | None = None
         self._fish_fwhm_world_px: float = 1.25
+        self._fish_green_mode_id: int | None = None
+        self._fish_green_spots: list[list[dict]] = []
+        self._fixed_specimen: bool = self._is_static_tissue()
 
     def _is_static_tissue(self) -> bool:
         """True when specimen is a static fixed FISH tissue section."""
@@ -123,12 +126,13 @@ class FishSim(DynamicVoronoiSim):
         return fpn_map, hot_map
 
     def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
-        """Convert to grayscale and add realistic sCMOS sensor noise on FISH mode."""
+        """Convert to grayscale and add realistic sCMOS sensor noise on FISH & DAPI modes."""
         if viewport.ndim == 3:
             viewport = cv2.cvtColor(viewport, cv2.COLOR_BGR2GRAY)
 
         fish_id = getattr(self, "_fish_mode_id", None)
-        if fish_id is not None and self.mode == fish_id:
+        green_id = getattr(self, "_fish_green_mode_id", None)
+        if self.mode in (fish_id, green_id) and self.mode is not None:
             scale = float(getattr(self, "_last_exposure_scale", 1.0))
             if scale <= 0.0:
                 # Excitation off (intensity=0 or exposure=0): dark frame
@@ -136,8 +140,9 @@ class FishSim(DynamicVoronoiSim):
 
             shape = viewport.shape
             fpn_map, hot_map = self._make_fish_sensor_maps(shape)
+            ch_salt = 41131 if self.mode == fish_id else 59273
             shot_rng = np.random.default_rng(
-                int(self.seed) + int(getattr(self, "_snap_count", 0)) * 997 + 41131
+                int(self.seed) + int(getattr(self, "_snap_count", 0)) * 997 + ch_salt
             )
             v = viewport.astype(np.float32)
 
@@ -146,31 +151,37 @@ class FishSim(DynamicVoronoiSim):
             temp_mult = 1.0 + 0.012 * max(0.0, temp_c - 20.0)
 
             # Poisson photon shot noise + sCMOS read noise
-            read_sigma = 0.95 * temp_mult
-            shot_sigma = np.sqrt(read_sigma * read_sigma + 0.065 * np.maximum(v, 0.0))
+            read_sigma = 1.15 * temp_mult
+            shot_sigma = np.sqrt(read_sigma * read_sigma + 0.070 * np.maximum(v, 0.0))
             noise = shot_rng.standard_normal(shape, dtype=np.float32) * shot_sigma
 
             # Hot pixels scale gently with exposure time (dark current)
             exp_ratio = max(0.1, float(getattr(self, "_current_exposure", 50.0)) / 50.0)
             hot = hot_map * (min(exp_ratio, 3.0) * temp_mult)
 
-            # Subtle dark-frame pedestal (~1.2 ADU) keeps background natural, never muddy
-            pedestal = 1.2 * min(1.0, scale)
+            # Subtle dark-frame pedestal (~1.8 ADU) keeps sCMOS background natural (never flat 0)
+            pedestal = 1.8 * min(1.0, scale)
             out = v + fpn_map * temp_mult + noise + hot + pedestal
             return np.clip(out, 0.0, 255.0).astype(np.uint8)
 
-        return viewport
+        return super()._finalize_output(viewport)
 
     # ── Exact organic nuclear geometry helpers (matching VoronoiSim) ─────
 
     def _nuc_local_radius(self, i: int, theta: float) -> float:
-        """Organic contour modulation factor at local polar angle theta."""
+        """Organic contour modulation factor at local polar angle theta (including kidney indent)."""
         h = self._cell_nuc_harmonics[i]
-        return float(
+        wob = float(
             1.0
             + h[0] * np.cos(2.0 * theta + h[1])
             + h[2] * np.cos(3.0 * theta + h[3])
         )
+        if hasattr(self, "_cell_nuc_kidney") and i < len(self._cell_nuc_kidney):
+            kd = self._cell_nuc_kidney[i]
+            if kd[0] > 0.0:
+                d_th = float(np.arctan2(np.sin(theta - kd[1]), np.cos(theta - kd[1])))
+                wob -= float(kd[0] * np.exp(-((d_th / max(float(kd[2]), 0.25)) ** 2)))
+        return float(np.clip(wob, 0.62, 1.25))
 
     def _nuc_polar_to_world(self, i: int, rho: float, theta: float) -> tuple[float, float]:
         """Map normalized nuclear polar coords (rho in [0, 1], theta) to world (x, y)."""
@@ -341,12 +352,12 @@ class FishSim(DynamicVoronoiSim):
 
             def _sample_z(base_z: float = 0.0, tight: bool = False) -> float:
                 if tight:
-                    return float(np.clip(base_z + rng.normal(0.0, 0.24), -1.6, 1.6))
-                # ~76% razor sharp near focal midplane, ~24% slightly out of plane
-                if float(rng.random()) < 0.76:
-                    return float(np.clip(rng.normal(0.0, 0.22), -0.60, 0.60))
+                    return float(np.clip(base_z + rng.normal(0.0, 0.28), -1.6, 1.6))
+                # ~64% razor sharp near focal midplane, ~36% slightly out of plane for rich 3D Z depth
+                if float(rng.random()) < 0.64:
+                    return float(np.clip(rng.normal(0.0, 0.26), -0.65, 0.65))
                 sign = -1.0 if float(rng.random()) < 0.5 else 1.0
-                return float(sign * rng.uniform(0.80, 1.55))
+                return float(sign * rng.uniform(0.75, 1.65))
 
             is_amp = cluster_amplified and (n_copies > locus_copies)
 
@@ -453,11 +464,68 @@ class FishSim(DynamicVoronoiSim):
 
             self._fish_spots.append(spots)
 
-        # Build subtle, anatomically aligned Cy3 autofluorescence background once
+        # Generate paired diploid SpectrumGreen / FITC centromeric reference probes (CEP17)
+        # Uses an independent RNG stream so primary red HER2 spot coordinates stay identical.
+        grng = np.random.default_rng(int(self.seed) + 88421)
+        self._fish_green_spots = []
+        for i in range(self.n_cells):
+            if (renderable is not None and not renderable[i]) or (
+                alive is not None and not alive[i]
+            ):
+                self._fish_green_spots.append([])
+                continue
+            ncx, ncy = self._nuc_center(i)
+            if not (0.0 <= ncx < self.width and 0.0 <= ncy < self.height):
+                self._fish_green_spots.append([])
+                continue
+            r_w = max(3.0, float(self.nucleus_radii[i]))
+            red_spots = self._fish_spots[i]
+            g_spots: list[dict] = []
+            g_placed: list[tuple[float, float]] = []
+            n_ref = int(locus_copies)  # normal diploid 2 CEP17 control signals
+            for k_ref in range(n_ref):
+                # ~45% loosely paired near a red allele (classic dual-color FISH proximity),
+                # ~55% independent chromatin position inside the nucleus
+                chosen_xy = None
+                if red_spots and k_ref < len(red_spots) and float(grng.random()) < 0.45:
+                    rs = red_spots[k_ref]
+                    for _ in range(16):
+                        ang = float(grng.uniform(0.0, 2.0 * np.pi))
+                        dist = float(grng.uniform(max(1.5, 1.3 * fwhm_world_px), max(3.2, 0.34 * r_w)))
+                        cx_g = float(rs["x"]) + dist * np.cos(ang)
+                        cy_g = float(rs["y"]) + dist * np.sin(ang)
+                        if self._is_inside_nucleus(i, cx_g, cy_g, margin=0.76) and not self._hits_nucleolus(i, cx_g, cy_g):
+                            chosen_xy = (cx_g, cy_g)
+                            break
+                if chosen_xy is None:
+                    chosen_xy = self._sample_spot_in_nucleus(
+                        grng, i, g_placed,
+                        min_sep=max(2.0 * fwhm_world_px, 0.38 * r_w),
+                        rho_min=0.10, rho_max=0.72,
+                    )
+                g_placed.append(chosen_xy)
+                # Independent 3D nuclear Z depth for each FITC control spot
+                if float(grng.random()) < 0.65:
+                    gz = float(np.clip(grng.normal(0.0, 0.25), -0.65, 0.65))
+                else:
+                    gsign = -1.0 if float(grng.random()) < 0.5 else 1.0
+                    gz = float(gsign * grng.uniform(0.70, 1.55))
+                g_int = float(np.clip(grng.normal(probe_intensity * 0.96, probe_intensity_std), 140.0, 255.0))
+                g_spots.append({
+                    "x": chosen_xy[0],
+                    "y": chosen_xy[1],
+                    "z": gz,
+                    "intensity": g_int,
+                    "cluster": False,
+                })
+            self._fish_green_spots.append(g_spots)
+
+        # Build subtle, anatomically aligned Cy3/FITC autofluorescence background once
         self._fish_bg_full = self._build_fish_bg_full()
 
-        # Render full-res FISH image and register extra channel
+        # Render full-res FISH images and register extra channels
         fish_img = self._render_fish_full()
+        fish_green_img = self._render_fish_green_full()
 
         # Cy3 / SpectrumOrange emission (549/570 nm) -> green-excited orange/red filter slot
         mode_id = self.add_channel(
@@ -468,13 +536,27 @@ class FishSim(DynamicVoronoiSim):
         )
         self._fish_mode_id = mode_id
 
+        # FITC / SpectrumGreen emission (483/506 nm) -> blue-excited green reference slot (CEP17)
+        green_mode_id = self.add_channel(
+            "fish-green",
+            fish_green_img,
+            filter_label="TagGFP2(483/506)",
+            led_label="BLUE",
+        )
+        self._fish_green_mode_id = green_mode_id
+
         if core is not None:
             core.defineConfig("Channel", "fish-channel", "LED", "Label", "GREEN")
             core.defineConfig(
                 "Channel", "fish-channel", "Filter Wheel", "Label", "mRFP1-Q66T(549/570)"
             )
+            core.defineConfig("Channel", "fish-green-channel", "LED", "Label", "BLUE")
+            core.defineConfig(
+                "Channel", "fish-green-channel", "Filter Wheel", "Label", "TagGFP2(483/506)"
+            )
 
         self._render_hooks[self._fish_mode_id] = self._render_fish_full
+        self._render_hooks[self._fish_green_mode_id] = self._render_fish_green_full
         return mode_id
 
     def get_fish_copy_numbers(self) -> dict:
@@ -620,6 +702,7 @@ class FishSim(DynamicVoronoiSim):
         focal_plane: float,
         dof: float,
         blur_scale: float,
+        spots_list: list | None = None,
     ) -> None:
         """Splat all visible FISH spots onto float32 `buf` with exact 3D Z-defocus.
 
@@ -649,7 +732,8 @@ class FishSim(DynamicVoronoiSim):
         y_lo_w = y0_world - 20.0 / max(px_per_world, 0.25)
         y_hi_w = y0_world + (h + 20.0) / max(px_per_world, 0.25)
 
-        for cell_spots in getattr(self, "_fish_spots", []):
+        source_spots = spots_list if spots_list is not None else getattr(self, "_fish_spots", [])
+        for cell_spots in source_spots:
             for spot in cell_spots:
                 wx = float(spot["x"])
                 wy = float(spot["y"])
@@ -721,7 +805,7 @@ class FishSim(DynamicVoronoiSim):
             buf += blurred_full
 
     def _render_fish_full(self) -> np.ndarray:
-        """Render full-tissue FISH image at internal resolution (for _extra_channels)."""
+        """Render full-tissue SpectrumOrange FISH image at internal resolution (for _extra_channels)."""
         s = float(self.internal_scale)
         if self._fish_bg_full is None or self._fish_bg_full.shape != (self._ih, self._iw):
             self._fish_bg_full = self._build_fish_bg_full()
@@ -736,6 +820,28 @@ class FishSim(DynamicVoronoiSim):
             focal_plane=float(self.tissue_z),
             dof=float(self._dof),
             blur_scale=float(self._blur_scale_table.get(self.current_objectiv, 0.5)),
+            spots_list=getattr(self, "_fish_spots", []),
+        )
+        img_g = np.clip(buf, 0.0, 255.0).astype(np.uint8)
+        return cv2.merge([img_g, img_g, img_g])
+
+    def _render_fish_green_full(self) -> np.ndarray:
+        """Render full-tissue SpectrumGreen (CEP17/FITC) FISH image at internal resolution."""
+        s = float(self.internal_scale)
+        if self._fish_bg_full is None or self._fish_bg_full.shape != (self._ih, self._iw):
+            self._fish_bg_full = self._build_fish_bg_full()
+
+        buf = self._fish_bg_full * 0.65
+        self._splat_fish_spots(
+            buf=buf,
+            x0_world=0.0,
+            y0_world=0.0,
+            px_per_world=s,
+            half_px_bias=0.0,
+            focal_plane=float(self.tissue_z),
+            dof=float(self._dof),
+            blur_scale=float(self._blur_scale_table.get(self.current_objectiv, 0.5)),
+            spots_list=getattr(self, "_fish_green_spots", []),
         )
         img_g = np.clip(buf, 0.0, 255.0).astype(np.uint8)
         return cv2.merge([img_g, img_g, img_g])
@@ -745,8 +851,10 @@ class FishSim(DynamicVoronoiSim):
     def _crop_fov(self, full):
         """Crop FOV for standard modes; render pixel-locked 3D-Z FISH at viewport res."""
         fish_id = getattr(self, "_fish_mode_id", None)
-        if fish_id is None or self.mode != fish_id:
+        green_id = getattr(self, "_fish_green_mode_id", None)
+        if self.mode not in (fish_id, green_id) or self.mode is None:
             return super()._crop_fov(full)
+        is_green = (self.mode == green_id)
 
         # Apply the exact same stage drift + crop window math as SimBase._crop_fov
         if self.stage_drift_rate > 0 or self.stage_drift_noise > 0:
@@ -804,6 +912,10 @@ class FishSim(DynamicVoronoiSim):
         px_per_world = float(out_w) / float(fov_world)
         half_px_bias = 0.5 * (float(out_w) / float(fov_int)) - 0.5
 
+        if is_green:
+            # Subtle FITC perinuclear/cytoplasmic autofluorescence ghost (matches ref_fish_fl)
+            vp *= 0.80
+
         self._splat_fish_spots(
             buf=vp,
             x0_world=float(x0) / float(s),
@@ -813,6 +925,7 @@ class FishSim(DynamicVoronoiSim):
             focal_plane=float(self.focal_plane),
             dof=float(self._dof),
             blur_scale=blur_scale,
+            spots_list=getattr(self, "_fish_green_spots", []) if is_green else getattr(self, "_fish_spots", []),
         )
 
         # Gentle widefield bloom on bright overlapping amplified clusters + soft shoulder
@@ -829,8 +942,9 @@ class FishSim(DynamicVoronoiSim):
         return cv2.merge([vp_u8, vp_u8, vp_u8])
 
     def _apply_defocus(self, img: np.ndarray) -> np.ndarray:
-        """Skip uniform 2D defocus on FISH mode (3D per-spot Z defocus applied in _crop_fov)."""
+        """Skip uniform 2D defocus on FISH modes (3D per-spot Z defocus applied in _crop_fov)."""
         fish_id = getattr(self, "_fish_mode_id", None)
-        if fish_id is not None and self.mode == fish_id:
+        green_id = getattr(self, "_fish_green_mode_id", None)
+        if self.mode in (fish_id, green_id) and self.mode is not None:
             return img
         return super()._apply_defocus(img)

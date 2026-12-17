@@ -1,10 +1,11 @@
 """Fast viewport-space optical renderer for germinating pollen tubes.
 
-Draws sculpted pollen grains, translucent cylindrical pollen tubes with
-refractive cell walls, clear apical tip domes, streaming granular cytoplasm,
-callose plugs, phase-contrast halos, agar debris, and tip-focused Ca2+
-fluorescence directly into camera viewport pixels (independent of
-``internal_scale``).
+Draws authentic hydrated reticulate/echinate golden-amber pollen grains (both
+germinating and dormant ungerminated grains), translucent cylindrical undulating
+pollen tubes with crisp refractive cell walls, 3D oblique brightfield shading,
+apical clear zones, reverse-fountain streaming granular cytoplasm, translucent
+vacuoles, callose plugs, Köhler illumination vignette, out-of-focus agar debris,
+and tip-focused Ca2+ fluorescence directly into camera viewport pixels.
 """
 
 from __future__ import annotations
@@ -45,6 +46,35 @@ def _make_periodic_tile(rng: np.random.Generator, n: int,
     return tile.astype(np.float32)
 
 
+def _make_reticulate_tile(rng: np.random.Generator, n: int = 128,
+                          grid_n: int = 10) -> np.ndarray:
+    """Periodic Voronoi honeycomb ridge tile (0 = bright lumen, 1 = dark exine ridge)."""
+    cell = n / float(grid_n)
+    gx, gy = np.meshgrid(np.arange(grid_n), np.arange(grid_n))
+    px = (gx.ravel() + rng.uniform(0.16, 0.84, grid_n * grid_n)) * cell
+    py = (gy.ravel() + rng.uniform(0.16, 0.84, grid_n * grid_n)) * cell
+
+    yy, xx = np.mgrid[0:n, 0:n].astype(np.float32)
+    d1 = np.full((n, n), 1e9, dtype=np.float32)
+    d2 = np.full((n, n), 1e9, dtype=np.float32)
+    half_n = np.float32(n * 0.5)
+    fn = np.float32(n)
+
+    for sx, sy in zip(px.astype(np.float32), py.astype(np.float32)):
+        dx = np.abs(xx - sx)
+        dx = np.where(dx > half_n, fn - dx, dx)
+        dy = np.abs(yy - sy)
+        dy = np.where(dy > half_n, fn - dy, dy)
+        dist = np.sqrt(dx * dx + dy * dy)
+        closer = dist < d1
+        d2 = np.where(closer, d1, np.minimum(d2, dist))
+        d1 = np.where(closer, dist, d1)
+
+    edge = d2 - d1
+    ridge = np.exp(-np.square(edge / (cell * 0.16))).astype(np.float32)
+    return cv2.GaussianBlur(ridge, (0, 0), 0.75)
+
+
 def _decimate_path(pts: np.ndarray, s_arr: np.ndarray,
                    min_step: float = 2.0) -> tuple[np.ndarray, np.ndarray]:
     """Keep smoothly spaced centerline vertices plus exact start and tip."""
@@ -82,7 +112,7 @@ def _tube_polygons(
     phase: float,
     clear_zone_world: float,
 ):
-    """Build smooth cylindrical wall, inner thickness, and shank-granule polygons.
+    """Build smooth cylindrical wall, inner highlight, and shank-granule polygons.
 
     Returns ``(outer_poly, mid_poly, core_poly, shank_poly, tip_info)``.
     """
@@ -120,11 +150,14 @@ def _tube_polygons(
     s_from_tip = total_s - s_world
     apical_smooth = np.clip(s_from_tip / max(8.0, clear_zone_world), 0.0, 1.0)
     undul = 1.0 + apical_smooth * (
-        0.062 * np.sin(0.16 * s_world + phase)
-        + 0.030 * np.cos(0.37 * s_world - 0.5 * phase)
+        0.058 * np.sin(0.15 * s_world + phase)
+        + 0.028 * np.cos(0.34 * s_world - 0.5 * phase)
     )
-    prox_flare = 1.0 + 0.08 * np.exp(-s_world / 10.0)
-    r_vert = (radius_vp * undul * prox_flare)[:, None]
+    # Slight basal flare where tube emerges from pollen grain aperture
+    prox_flare = 1.0 + 0.14 * np.exp(-s_world / 12.0)
+    # Very gentle apical taper at the rounded dome tip
+    tip_taper = 1.0 - 0.08 * np.exp(-s_from_tip / 10.0)
+    r_vert = (radius_vp * undul * prox_flare * tip_taper)[:, None]
 
     tip = pts_vp[-1]
     t_tip = tang[-1]
@@ -140,10 +173,10 @@ def _tube_polygons(
         return np.rint(np.vstack([left, cap, right])).astype(np.int32)
 
     outer_poly = _build_poly(1.0)
-    mid_poly = _build_poly(0.75)
+    mid_poly = _build_poly(0.74)
     core_poly = _build_poly(0.42)
 
-    # Granular cytoplasmic shank polygon (stops cleanly behind the apical clear-zone)
+    # Granular cytoplasmic shank polygon (stops cleanly behind apical clear-zone)
     shank_poly = None
     if total_s > clear_zone_world + 2.0:
         cut_s = total_s - clear_zone_world
@@ -166,7 +199,7 @@ def _tube_polygons(
         men_pts = (
             p_cut
             + r_cut * _MEN_COS * n_cut
-            + (0.26 * r_cut) * _MEN_SIN * t_cut
+            + (0.28 * r_cut) * _MEN_SIN * t_cut
         )
         left_s = p_sub + n_sub * r_sub
         right_s = (p_sub - n_sub * r_sub)[::-1]
@@ -195,49 +228,62 @@ def _eval_along_path(pts_vp: np.ndarray, s_world: np.ndarray, s_query: float):
 
 
 class PollenTubeRenderer:
-    """Viewport-space brightfield/phase-contrast and Ca2+ fluorescence renderer."""
+    """Viewport-space true-RGB brightfield and Ca2+ fluorescence renderer."""
 
-    PHASE_BG = 158.0
-    PHASE_HALO = 122.0
-    HALO_WORLD = 2.1
+    # Warm translucent agar brightfield palette (RGB)
+    AGAR_RGB = np.array([204.0, 199.0, 191.0], dtype=np.float32)
 
-    FLUO_BG = 3.5
-    GLOW_GAIN = 0.17
-    GLOW_WORLD = 6.5
+    FLUO_BG = 3.2
+    GLOW_GAIN = 0.20
+    GLOW_WORLD = 6.2
 
     def __init__(self, world_w: int, world_h: int, seed: int = 42):
         rng = np.random.default_rng(seed + 1337)
         n = int(_TILE_WORLD * _TILE_PX_PER_WORLD)  # 512x512 tile
 
-        self._fine_base = _make_periodic_tile(rng, n, sigma_px=0.58 * _TILE_PX_PER_WORLD)
-        self._med_base = _make_periodic_tile(rng, n, sigma_px=1.35 * _TILE_PX_PER_WORLD)
-        self._bg_base = _make_periodic_tile(rng, n, sigma_px=14.0 * _TILE_PX_PER_WORLD)
+        self._fine_base = _make_periodic_tile(rng, n, sigma_px=0.44 * _TILE_PX_PER_WORLD)
+        self._med_base = _make_periodic_tile(rng, n, sigma_px=1.15 * _TILE_PX_PER_WORLD)
+        self._bg_base = _make_periodic_tile(rng, n, sigma_px=15.0 * _TILE_PX_PER_WORLD)
+        # Reticulate honeycomb exine mesh tile (128x128 periodic Voronoi ridges)
+        self._retic_base = _make_reticulate_tile(rng, n=128, grid_n=11)
 
         # Pre-tiled wrap-around caches: keyed by (scale, h, w)
         self._fine_cache: dict[tuple[float, int, int], tuple[int, np.ndarray]] = {}
         self._med_cache: dict[tuple[float, int, int], tuple[int, np.ndarray]] = {}
         self._bg_cache: dict[tuple[float, int, int], tuple[int, np.ndarray]] = {}
-        # Precomputed composite cytoplasmic tiles (eliminates per-frame arithmetic!)
+        self._retic_cache: dict[tuple[float, int, int], tuple[int, np.ndarray]] = {}
+        # Precomputed composite cytoplasmic tiles
         self._cyto_bf_cache: dict[tuple[float, int, int], tuple[int, np.ndarray]] = {}
+        self._cyto_rev_cache: dict[tuple[float, int, int], tuple[int, np.ndarray]] = {}
         self._ves_ca_cache: dict[tuple[float, int, int], tuple[int, np.ndarray]] = {}
 
-        # Static agar/medium micro-debris: (x, y, radius_world, darkness)
-        n_debris = 58
-        self._debris = np.column_stack([
-            rng.uniform(14.0, world_w - 14.0, n_debris),
-            rng.uniform(14.0, world_h - 14.0, n_debris),
-            rng.uniform(0.75, 2.3, n_debris),
-            rng.uniform(0.40, 1.0, n_debris),
+        # Static agar micro-debris: crisp specks + soft out-of-focus bokeh dots
+        n_crisp = max(45, int(52 * (world_w / 512.0) ** 2))
+        n_crisp = min(n_crisp, 180)
+        self._debris_crisp = np.column_stack([
+            rng.uniform(10.0, world_w - 10.0, n_crisp),
+            rng.uniform(10.0, world_h - 10.0, n_crisp),
+            rng.uniform(0.55, 1.45, n_crisp),
+            rng.uniform(0.28, 0.82, n_crisp),
         ]).astype(np.float32)
 
-        # Cached off-center illumination gradient per viewport shape
+        n_bokeh = max(14, int(18 * (world_w / 512.0) ** 2))
+        n_bokeh = min(n_bokeh, 64)
+        self._debris_bokeh = np.column_stack([
+            rng.uniform(14.0, world_w - 14.0, n_bokeh),
+            rng.uniform(14.0, world_h - 14.0, n_bokeh),
+            rng.uniform(1.8, 4.2, n_bokeh),
+            rng.uniform(0.18, 0.45, n_bokeh),
+        ]).astype(np.float32)
+
+        # Cached off-center Köhler illumination gradient per viewport shape
         self._illum_cache: dict[tuple[int, int], np.ndarray] = {}
         self._illum_center = (
-            float(rng.uniform(-0.14, 0.14)),
+            float(rng.uniform(-0.14, 0.18)),
             float(rng.uniform(-0.14, 0.14)),
         )
 
-        # Cached static viewport layers (background + debris + non-moving grains)
+        # Cached static viewport layers (agar + debris + static pollen grains)
         self._static_bf_cache: tuple | None = None
         self._static_ca_cache: tuple | None = None
 
@@ -246,16 +292,19 @@ class PollenTubeRenderer:
         self._hot_seed = seed + 9901
 
     def _get_tiled(self, base: np.ndarray, cache: dict,
-                   scale: float, h: int, w: int) -> tuple[int, np.ndarray]:
+                   scale: float, h: int, w: int,
+                   tile_world: float = _TILE_WORLD,
+                   normalize_std: bool = True) -> tuple[int, np.ndarray]:
         key = (round(scale, 4), h, w)
         entry = cache.get(key)
         if entry is None:
-            n = max(16, int(round(_TILE_WORLD * scale)))
-            interp = cv2.INTER_AREA if scale < _TILE_PX_PER_WORLD else cv2.INTER_LINEAR
+            n = max(16, int(round(tile_world * scale)))
+            interp = cv2.INTER_AREA if n < base.shape[0] else cv2.INTER_LINEAR
             tile = cv2.resize(base, (n, n), interpolation=interp).astype(np.float32)
-            std = float(tile.std())
-            if std > 1e-4:
-                tile *= min(1.85, 1.0 / max(std, 0.45))
+            if normalize_std:
+                std = float(tile.std())
+                if std > 1e-4:
+                    tile *= min(1.80, 1.0 / max(std, 0.48))
             ry = (h + n - 1) // n + 1
             rx = (w + n - 1) // n + 1
             tiled = np.ascontiguousarray(np.tile(tile, (ry, rx)))
@@ -264,29 +313,42 @@ class PollenTubeRenderer:
         return entry
 
     def _get_cyto_tiles(self, scale: float, h: int, w: int):
-        """Precomputed brightfield granule-delta and calcium vesicle-mod tiles."""
+        """Precomputed brightfield streaming granule tiles and calcium vesicle tile."""
         key = (round(scale, 4), h, w)
         bf_entry = self._cyto_bf_cache.get(key)
+        rev_entry = self._cyto_rev_cache.get(key)
         ca_entry = self._ves_ca_cache.get(key)
-        if bf_entry is None or ca_entry is None:
+        if bf_entry is None or rev_entry is None or ca_entry is None:
             n, fine_t = self._get_tiled(self._fine_base, self._fine_cache, scale, h, w)
             _, med_t = self._get_tiled(self._med_base, self._med_cache, scale, h, w)
-            med_shift = np.roll(med_t[:n, :n], shift=13, axis=0)
             fine_s = fine_t[:n, :n]
-            g_comb = 0.65 * fine_s + 0.35 * med_shift
-            bf_delta = (
-                -42.0 * np.clip(g_comb - 0.20, 0.0, None)
-                + 28.0 * np.clip(-g_comb - 0.42, 0.0, None)
-                - 8.0 * med_shift
+            med_shift = np.roll(med_t[:n, :n], shift=17, axis=0)
+            fine_rev = np.roll(np.roll(fine_s, shift=29, axis=0), shift=41, axis=1)
+
+            # Fine refractive cytoplasmic granules (delicate micro-stippling)
+            g_fwd = 0.74 * fine_s + 0.26 * med_shift
+            bf_fwd = (
+                -28.0 * np.clip(g_fwd - 0.30, 0.0, None)
+                + 22.0 * np.clip(-g_fwd - 0.40, 0.0, None)
+                - 4.5 * med_shift
             ).astype(np.float32)
-            ca_ves = np.clip(1.0 + 0.28 * fine_s + 0.18 * med_shift, 0.40, 1.70).astype(np.float32)
+
+            bf_rev = (
+                -18.0 * np.clip(fine_rev - 0.45, 0.0, None)
+                + 16.0 * np.clip(-fine_rev - 0.50, 0.0, None)
+            ).astype(np.float32)
+
+            ca_ves = np.clip(1.0 + 0.24 * fine_s + 0.16 * med_shift, 0.45, 1.65).astype(np.float32)
+
             ry = (h + n - 1) // n + 1
             rx = (w + n - 1) // n + 1
-            bf_entry = (n, np.ascontiguousarray(np.tile(bf_delta, (ry, rx))))
+            bf_entry = (n, np.ascontiguousarray(np.tile(bf_fwd, (ry, rx))))
+            rev_entry = (n, np.ascontiguousarray(np.tile(bf_rev, (ry, rx))))
             ca_entry = (n, np.ascontiguousarray(np.tile(ca_ves, (ry, rx))))
             self._cyto_bf_cache[key] = bf_entry
+            self._cyto_rev_cache[key] = rev_entry
             self._ves_ca_cache[key] = ca_entry
-        return bf_entry, ca_entry
+        return bf_entry, rev_entry, ca_entry
 
     @staticmethod
     def _slice_tile(entry: tuple[int, np.ndarray], h: int, w: int,
@@ -297,6 +359,7 @@ class PollenTubeRenderer:
         return tiled[oy : oy + h, ox : ox + w]
 
     def _illum_field(self, shape: tuple[int, int]) -> np.ndarray:
+        """Realistic uneven Köhler brightfield illumination vignette."""
         field = self._illum_cache.get(shape)
         if field is None:
             h, w = shape
@@ -305,7 +368,11 @@ class PollenTubeRenderer:
             nx = (xx - w * 0.5) / (w * 0.5) - cx
             ny = (yy - h * 0.5) / (h * 0.5) - cy
             r2 = nx * nx + ny * ny
-            field = (1.03 - 0.068 * r2 + 0.015 * nx - 0.012 * ny).astype(np.float32)
+            # Smooth Köhler condenser rolloff: brighter warm center, darkened corners
+            field = np.clip(
+                1.05 - 0.165 * r2 - 0.030 * (r2 * r2) + 0.026 * nx - 0.018 * ny,
+                0.66, 1.08,
+            ).astype(np.float32)
             self._illum_cache[shape] = field
         return field
 
@@ -315,32 +382,58 @@ class PollenTubeRenderer:
             rng = np.random.default_rng(self._hot_seed + shape[0])
             n = max(1, int(1.2e-4 * shape[0] * shape[1]))
             idx = rng.choice(shape[0] * shape[1], n, replace=False)
-            amp = rng.uniform(14.0, 42.0, n).astype(np.float32)
+            amp = rng.uniform(14.0, 38.0, n).astype(np.float32)
             hp = (idx, amp)
             self._hot_cache[shape] = hp
         return hp
 
-    def _grain_polygons(self, sim, origin: tuple[float, float],
-                        scale: float, h: int, w: int):
+    def _all_grains(self, sim, origin: tuple[float, float],
+                    scale: float, h: int, w: int):
+        """Collect all visible germinating + dormant ungerminated pollen grains."""
         ox, oy = origin
         grains = []
-        for i in range(sim.n_tubes):
-            gx = (float(sim._grain_x[i]) - ox) * scale
-            gy = (float(sim._grain_y[i]) - oy) * scale
-            rad_max = float(sim._grain_rx[i]) * scale * 1.25 + 6.0 * scale
+
+        def _append_grain(gx_w, gy_w, rx_w, ry_w, ang, cx_arr, cy_arr, tone,
+                          has_colpus, spiky, expr, is_germ):
+            gx = (float(gx_w) - ox) * scale
+            gy = (float(gy_w) - oy) * scale
+            rad_max = float(rx_w) * scale * 1.35 + 8.0 * scale
             if gx < -rad_max or gx > w + rad_max or gy < -rad_max or gy > h + rad_max:
-                continue
-            lx = sim._grain_contour_x[i] * scale
-            ly = sim._grain_contour_y[i] * scale
+                return
+            lx = cx_arr * scale
+            ly = cy_arr * scale
             outer = np.rint(np.column_stack([gx + lx, gy + ly])).astype(np.int32)
-            inner = np.rint(np.column_stack([gx + lx * 0.72, gy + ly * 0.72])).astype(np.int32)
-            core = np.rint(np.column_stack([gx + lx * 0.45, gy + ly * 0.45])).astype(np.int32)
-            grains.append((i, gx, gy, outer, inner, core))
+            inner = np.rint(np.column_stack([gx + lx * 0.78, gy + ly * 0.78])).astype(np.int32)
+            core = np.rint(np.column_stack([gx + lx * 0.48, gy + ly * 0.48])).astype(np.int32)
+            grains.append((
+                gx, gy, float(rx_w) * scale, float(ry_w) * scale, float(ang),
+                outer, inner, core, float(tone), bool(has_colpus), bool(spiky),
+                float(expr), is_germ,
+            ))
+
+        for i in range(sim.n_tubes):
+            _append_grain(
+                sim._grain_x[i], sim._grain_y[i],
+                sim._grain_rx[i], sim._grain_ry[i], sim._grain_angle[i],
+                sim._grain_contour_x[i], sim._grain_contour_y[i],
+                sim._grain_tone[i], sim._grain_has_colpus[i], sim._grain_spiky[i],
+                sim._expr[i], True,
+            )
+
+        n_u = len(getattr(sim, "_ungerm_x", ()))
+        for j in range(n_u):
+            _append_grain(
+                sim._ungerm_x[j], sim._ungerm_y[j],
+                sim._ungerm_rx[j], sim._ungerm_ry[j], sim._ungerm_angle[j],
+                sim._ungerm_cx[j], sim._ungerm_cy[j],
+                sim._ungerm_tone[j], sim._ungerm_has_colpus[j], sim._ungerm_spiky[j],
+                0.72, False,
+            )
         return grains
 
     def _get_static_bf(self, sim, origin: tuple[float, float],
                        scale: float, shape: tuple[int, int]):
-        """Cached static agar background, debris specks, and sculpted pollen grains."""
+        """Cached static agar background, debris bokeh, and RGB reticulate pollen grains."""
         key = (round(origin[0], 3), round(origin[1], 3), round(scale, 4), shape)
         cached = self._static_bf_cache
         if cached is not None and cached[0] == key:
@@ -355,85 +448,193 @@ class PollenTubeRenderer:
         bg_entry = self._get_tiled(self._bg_base, self._bg_cache, scale, h, w)
         med_entry = self._get_tiled(self._med_base, self._med_cache, scale, h, w)
         fine_entry = self._get_tiled(self._fine_base, self._fine_cache, scale, h, w)
+        retic_entry = self._get_tiled(
+            self._retic_base, self._retic_cache, scale, h, w,
+            tile_world=58.0, normalize_std=False,
+        )
 
         bg_mottle = self._slice_tile(bg_entry, h, w, ox_px, oy_px)
-        bg_img = np.full((h, w), self.PHASE_BG, dtype=f32) + 2.5 * bg_mottle
-        bg_extra = np.zeros((h, w), dtype=f32)
+        med_mottle = self._slice_tile(med_entry, h, w, ox_px + 13, oy_px + 29)
+        bg_delta = (2.8 * bg_mottle + 0.85 * med_mottle).astype(f32)
+        bg_rgb = np.empty((h, w, 3), dtype=f32)
+        bg_rgb[:, :, 0] = self.AGAR_RGB[0] + bg_delta
+        bg_rgb[:, :, 1] = self.AGAR_RGB[1] + bg_delta * 0.96
+        bg_rgb[:, :, 2] = self.AGAR_RGB[2] + bg_delta * 0.92
 
-        # Static agar micro-debris specks
-        dbr = np.zeros((h, w), dtype=np.uint8)
-        for dx, dy, dr, ddark in self._debris:
+        # Soft out-of-focus background agar bokeh specks
+        bokeh = np.zeros((h, w), dtype=np.uint8)
+        for dx, dy, dr, ddark in self._debris_bokeh:
             px = (float(dx) - ox) * scale
             py = (float(dy) - oy) * scale
             rp = float(dr) * scale
-            if -rp - 2 < px < w + rp + 2 and -rp - 2 < py < h + rp + 2 and rp >= 0.5:
+            if -rp - 4 < px < w + rp + 4 and -rp - 4 < py < h + rp + 4 and rp >= 0.8:
+                cv2.circle(
+                    bokeh,
+                    (int(round(px * 4)), int(round(py * 4))),
+                    max(1, int(round(rp * 4))),
+                    int(round(255 * float(ddark))),
+                    -1, lineType=cv2.LINE_AA, shift=2,
+                )
+        if bokeh.any():
+            b_f = fast_blur(bokeh, max(1.8, 2.5 * scale)).astype(f32) * (1.0 / 255.0)
+            bg_rgb -= (22.0 * b_f)[:, :, None]
+
+        # Finer in-focus agar micro-debris specks
+        dbr = np.zeros((h, w), dtype=np.uint8)
+        for dx, dy, dr, ddark in self._debris_crisp:
+            px = (float(dx) - ox) * scale
+            py = (float(dy) - oy) * scale
+            rp = float(dr) * scale
+            if -rp - 2 < px < w + rp + 2 and -rp - 2 < py < h + rp + 2 and rp >= 0.4:
                 cv2.circle(
                     dbr,
                     (int(round(px * 4)), int(round(py * 4))),
                     max(1, int(round(rp * 4))),
                     int(round(255 * float(ddark))),
-                    -1,
-                    lineType=cv2.LINE_AA,
-                    shift=2,
+                    -1, lineType=cv2.LINE_AA, shift=2,
                 )
         if dbr.any():
-            d_f = fast_blur(dbr, max(0.45, 0.58 * scale)).astype(f32) * (1.0 / 255.0)
-            bg_img -= 24.0 * d_f
-            bg_extra += 0.65 * d_f
+            d_f = fast_blur(dbr, max(0.45, 0.55 * scale)).astype(f32) * (1.0 / 255.0)
+            bg_rgb -= (20.0 * d_f)[:, :, None]
 
-        # Static sculpted pollen grains (exine shells)
-        grains = self._grain_polygons(sim, origin, scale, h, w)
+        # Static sculpted reticulate/echinate golden-brown pollen grains
+        grains = self._all_grains(sim, origin, scale, h, w)
         if grains:
-            g_outer = [g[3] for g in grains]
-            g_inner = [g[4] for g in grains]
-            g_core = [g[5] for g in grains]
+            g_outer = [g[5] for g in grains]
+            g_inner = [g[6] for g in grains]
+            g_core = [g[7] for g in grains]
 
             g_mask_u8 = np.zeros((h, w), dtype=np.uint8)
             cv2.fillPoly(g_mask_u8, g_outer, 255, lineType=cv2.LINE_AA)
-            g_mask = g_mask_u8.astype(f32) * (1.0 / 255.0)
-            g_inv_mask = (1.0 - g_mask).astype(f32)
+            g_mask = fast_blur(g_mask_u8, max(0.32, 0.35 * scale)).astype(f32) * (1.0 / 255.0)
 
+            # Soft agar contact shadow + subtle bright optical halo outside grain
+            g_soft = fast_blur(g_mask_u8, max(2.0, 2.8 * scale)).astype(f32) * (1.0 / 255.0)
+            outer_shadow = np.clip(g_soft - g_mask, 0.0, 1.0)
+            # Subtle warm refractive shadow right around grain perimeter
+            g_tight_halo = fast_blur(g_mask_u8, max(1.0, 1.4 * scale)).astype(f32) * (1.0 / 255.0)
+            rim_glow = np.clip(g_tight_halo - g_mask, 0.0, 1.0)
+
+            # Peripheral delicate echinate exine spines (bacula/micro-spines)
+            spine_u8 = np.zeros((h, w), dtype=np.uint8)
+            spine_w = max(1, int(round(0.95 * scale)))
+            for gx, gy, rx_v, ry_v, ang, _, _, _, _, _, spiky, _, _ in grains:
+                if not spiky:
+                    continue
+                n_sp = 28
+                sp_len = max(1.8, 2.7 * scale)
+                ca, sa = np.cos(ang), np.sin(ang)
+                thetas = np.linspace(0.0, 2.0 * np.pi, n_sp, endpoint=False)
+                for th in thetas:
+                    ct, st = np.cos(th), np.sin(th)
+                    lx0, ly0 = rx_v * 0.94 * ct, ry_v * 0.94 * st
+                    # Outward ellipse normal direction
+                    nx_l = ct / max(rx_v, 1.0)
+                    ny_l = st / max(ry_v, 1.0)
+                    nl = float(np.hypot(nx_l, ny_l)) + 1e-6
+                    lx1 = lx0 + sp_len * (nx_l / nl)
+                    ly1 = ly0 + sp_len * (ny_l / nl)
+                    p0 = (int(round(gx + ca * lx0 - sa * ly0)),
+                          int(round(gy + sa * lx0 + ca * ly0)))
+                    p1 = (int(round(gx + ca * lx1 - sa * ly1)),
+                          int(round(gy + sa * lx1 + ca * ly1)))
+                    cv2.line(spine_u8, p0, p1, 240, spine_w, lineType=cv2.LINE_AA)
+            spine_f = (
+                fast_blur(spine_u8, max(0.40, 0.48 * scale)).astype(f32) * (1.0 / 255.0)
+                * np.clip(1.0 - g_mask * 0.80, 0.0, 1.0)
+            )
+
+            # 3D dome height profile + oblique brightfield shading
             g_dome_u8 = np.zeros((h, w), dtype=np.uint8)
-            cv2.fillPoly(g_dome_u8, g_outer, 135, lineType=cv2.LINE_AA)
-            cv2.fillPoly(g_dome_u8, g_inner, 215, lineType=cv2.LINE_AA)
+            cv2.fillPoly(g_dome_u8, g_outer, 95, lineType=cv2.LINE_AA)
+            cv2.fillPoly(g_dome_u8, g_inner, 198, lineType=cv2.LINE_AA)
             cv2.fillPoly(g_dome_u8, g_core, 255, lineType=cv2.LINE_AA)
-            g_dome = fast_blur(g_dome_u8, max(0.9, 1.3 * scale)).astype(f32) * (1.0 / 255.0) * g_mask
+            g_dome = fast_blur(g_dome_u8, max(1.6, 2.2 * scale)).astype(f32) * (1.0 / 255.0) * g_mask
+            g_shift = max(1, int(round(1.8 * scale)))
+            g_oblique = (
+                g_dome - np.roll(np.roll(g_dome, shift=g_shift, axis=0), shift=g_shift, axis=1)
+            ) * g_mask
 
-            g_inner_u8 = np.zeros((h, w), dtype=np.uint8)
-            cv2.fillPoly(g_inner_u8, g_inner, 255, lineType=cv2.LINE_AA)
-            g_inner_f = fast_blur(g_inner_u8, max(0.8, 1.1 * scale)).astype(f32) * (1.0 / 255.0) * g_mask
+            # Per-grain tone & oblique highlight map
+            tone_map = np.ones((h, w), dtype=f32)
+            colpus_dark = np.zeros((h, w), dtype=np.uint8)
+            colpus_light = np.zeros((h, w), dtype=np.uint8)
+            for gx, gy, rx_v, ry_v, ang, outer_p, _, _, tone, has_colp, _, _, _ in grains:
+                cv2.fillPoly(tone_map, [outer_p], float(tone), lineType=cv2.LINE_AA)
+                if has_colp and rx_v > 5.0:
+                    ca, sa = np.cos(ang), np.sin(ang)
+                    # Longitudinal colpus furrow along major axis
+                    d0 = rx_v * 0.66
+                    off_n = max(1.1, ry_v * 0.14)
+                    p_a = (int(round(gx - ca * d0)), int(round(gy - sa * d0)))
+                    p_b = (int(round(gx + ca * d0)), int(round(gy + sa * d0)))
+                    cv2.line(colpus_light, p_a, p_b, 210, max(1, int(round(off_n * 1.4))),
+                             lineType=cv2.LINE_AA)
+                    # Flank lips of colpus
+                    for sgn in (-1.0, 1.0):
+                        ox_n = -sa * off_n * sgn
+                        oy_n = ca * off_n * sgn
+                        pa2 = (int(round(gx - ca * d0 + ox_n)), int(round(gy - sa * d0 + oy_n)))
+                        pb2 = (int(round(gx + ca * d0 + ox_n)), int(round(gy + sa * d0 + oy_n)))
+                        cv2.line(colpus_dark, pa2, pb2, 220, max(1, int(round(0.95 * scale))),
+                                 lineType=cv2.LINE_AA)
 
-            # Thick sculpted dark outer exine wall + subtle secondary inner intine ring
+            colp_l = fast_blur(colpus_light, max(0.7, 0.9 * scale)).astype(f32) * (1.0 / 255.0) * g_mask
+            colp_d = fast_blur(colpus_dark, max(0.55, 0.7 * scale)).astype(f32) * (1.0 / 255.0) * g_mask
+
+            # Thick sculpted dark amber-umber outer exine wall + inner bright refractive gleam
             g_rim_u8 = np.zeros((h, w), dtype=np.uint8)
-            rim_w = max(2, int(round(2.7 * scale)))
+            rim_w = max(2, int(round(2.3 * scale)))
             cv2.polylines(g_rim_u8, g_outer, True, 255, rim_w, lineType=cv2.LINE_AA)
-            g_rim_f = fast_blur(g_rim_u8, max(0.5, 0.52 * scale)).astype(f32) * (1.0 / 255.0)
+            g_rim_f = fast_blur(g_rim_u8, max(0.45, 0.55 * scale)).astype(f32) * (1.0 / 255.0) * g_mask
 
-            g_int_u8 = np.zeros((h, w), dtype=np.uint8)
-            cv2.polylines(g_int_u8, g_inner, True, 255, max(1, int(round(1.3 * scale))),
+            g_gleam_u8 = np.zeros((h, w), dtype=np.uint8)
+            cv2.polylines(g_gleam_u8, g_inner, True, 255, max(1, int(round(1.15 * scale))),
                           lineType=cv2.LINE_AA)
-            g_int_f = fast_blur(g_int_u8, max(0.45, 0.5 * scale)).astype(f32) * (1.0 / 255.0) * g_mask
+            g_gleam_f = fast_blur(g_gleam_u8, max(0.55, 0.70 * scale)).astype(f32) * (1.0 / 255.0) * g_mask
 
-            ex_med = self._slice_tile(med_entry, h, w, ox_px + 37, oy_px + 71)
+            # Reticulate honeycomb exine ridges + fine micro-sculpture
+            retic = self._slice_tile(retic_entry, h, w, ox_px + 23, oy_px + 41)
             ex_fine = self._slice_tile(fine_entry, h, w, ox_px + 19, oy_px + 53)
 
-            grain_val = (
-                58.0
-                + 28.0 * g_inner_f
-                - 32.0 * g_rim_f
-                - 17.0 * g_int_f
-                - 21.0 * ex_med
-                + 15.0 * ex_fine
-            )
-            grain_val = np.clip(grain_val, 18.0, 142.0).astype(f32)
-            # Pre-multiply grain_val * g_mask and outer rim darkening for 1-step blend!
-            g_premul = (grain_val * g_mask - 24.0 * g_rim_f * (1.0 - 0.5 * g_mask)).astype(f32)
-            g_extra = (1.25 * g_dome + 0.65 * g_rim_f).astype(f32)
-            g_data = (g_inv_mask, g_premul, g_extra)
+            # Rich translucent golden-amber-brown exine color model (RGB)
+            # Clear polygonal reticulate muri over glowing translucent amber lumina
+            shade = (
+                0.42
+                + 0.56 * g_dome
+                + 0.42 * g_oblique
+                + 0.16 * g_gleam_f
+                + 0.14 * colp_l
+                - 0.36 * retic
+                - 0.22 * colp_d
+                - 0.28 * g_rim_f
+                + 0.05 * ex_fine
+            ) * tone_map
+            shade = np.clip(shade, 0.20, 1.24).astype(f32)
+
+            # Non-linear amber absorption: thicker/darker regions shift deeper warm brown
+            g_rgb = np.empty((h, w, 3), dtype=f32)
+            g_rgb[:, :, 0] = np.clip(224.0 * np.power(shade, 0.86), 38.0, 238.0)
+            g_rgb[:, :, 1] = np.clip(166.0 * np.power(shade, 1.08), 22.0, 198.0)
+            g_rgb[:, :, 2] = np.clip(60.0 * np.power(shade, 1.42) + 12.0 * g_gleam_f, 8.0, 114.0)
+
+            # Combine grain body + echinate spines + soft agar halo/shadow into one overlay
+            alpha = np.clip(g_mask + 0.82 * spine_f, 0.0, 1.0).astype(f32)
+            # Spine color: warm golden-umber
+            sp_w = np.clip(spine_f * 0.82 * (1.0 - g_mask), 0.0, 1.0)
+            fg_rgb = np.empty((h, w, 3), dtype=f32)
+            fg_rgb[:, :, 0] = g_rgb[:, :, 0] * g_mask + 124.0 * sp_w
+            fg_rgb[:, :, 1] = g_rgb[:, :, 1] * g_mask + 76.0 * sp_w
+            fg_rgb[:, :, 2] = g_rgb[:, :, 2] * g_mask + 20.0 * sp_w
+
+            inv_alpha = (1.0 - alpha).astype(f32)
+            # Subtle agar shadow/diffraction tint around grains
+            bg_mod = (-18.0 * outer_shadow + 10.0 * rim_glow).astype(f32)
+            g_data = (inv_alpha, fg_rgb, bg_mod)
         else:
             g_data = None
 
-        payload = (bg_img, bg_extra, g_data)
+        payload = (bg_rgb, g_data)
         self._static_bf_cache = (key, payload)
         return payload
 
@@ -451,24 +652,26 @@ class PollenTubeRenderer:
         ox_px = int(round(ox * scale))
         oy_px = int(round(oy * scale))
 
-        grains = self._grain_polygons(sim, origin, scale, h, w)
+        grains = self._all_grains(sim, origin, scale, h, w)
         if not grains:
             payload = (None, None)
         else:
-            g_outer = [g[3] for g in grains]
+            g_outer = [g[5] for g in grains]
             g_mask_u8 = np.zeros((h, w), dtype=np.uint8)
             cv2.fillPoly(g_mask_u8, g_outer, 255, lineType=cv2.LINE_AA)
-            g_atten = (1.0 - 0.88 * (g_mask_u8.astype(f32) * (1.0 / 255.0))).astype(f32)
+            g_atten = (1.0 - 0.86 * (g_mask_u8.astype(f32) * (1.0 / 255.0))).astype(f32)
 
             ex_ring = np.zeros((h, w), dtype=np.uint8)
-            ring_w = max(1, int(round(1.5 * scale)))
-            for i, _, _, outer, _, _ in grains:
-                val = int(round(255 * np.clip(0.85 * float(sim._expr[i]), 0.4, 1.0)))
+            ring_w = max(1, int(round(1.6 * scale)))
+            for g in grains:
+                outer = g[5]
+                expr = g[11]
+                val = int(round(255 * np.clip(0.80 * expr, 0.35, 1.0)))
                 cv2.polylines(ex_ring, [outer], True, val, ring_w, lineType=cv2.LINE_AA)
-            ex_f = fast_blur(ex_ring, max(0.65, 0.75 * scale)).astype(f32) * (1.0 / 255.0)
+            ex_f = fast_blur(ex_ring, max(0.70, 0.80 * scale)).astype(f32) * (1.0 / 255.0)
             fine_entry = self._get_tiled(self._fine_base, self._fine_cache, scale, h, w)
             ex_tex = self._slice_tile(fine_entry, h, w, ox_px + 19, oy_px + 53)
-            ex_auto = (18.0 * ex_f * (1.0 + 0.18 * ex_tex)).astype(f32)
+            ex_auto = (16.0 * ex_f * (1.0 + 0.16 * ex_tex)).astype(f32)
             payload = (g_atten, ex_auto)
 
         self._static_ca_cache = (key, payload)
@@ -494,18 +697,18 @@ class PollenTubeRenderer:
 
             pts_d, s_d = _decimate_path(pts_vp, s_w, min_step=min_step)
             r_world = 0.5 * float(sim._tube_widths[i])
-            r_vp = max(1.2, r_world * scale)
-            clear_zone_world = max(7.0, 1.45 * float(sim._tube_widths[i]))
+            r_vp = max(1.4, r_world * scale)
+            clear_zone_world = max(7.5, 1.55 * float(sim._tube_widths[i]))
             geom = _tube_polygons(
                 pts_d, s_d, r_vp, float(sim._wall_phase[i]), clear_zone_world
             )
             if geom is None:
                 continue
-            tubes.append((i, pts_d, s_d, r_vp, geom))
+            tubes.append((i, pts_d, s_d, r_vp, clear_zone_world, geom))
         return tubes
 
     # ──────────────────────────────────────────────────────────
-    # Mode 0: Brightfield / Phase-Contrast
+    # Mode 0: True-RGB Brightfield (Hydrated Pollen on Agar)
     # ──────────────────────────────────────────────────────────
 
     def render_brightfield(self, sim, origin: tuple[float, float],
@@ -514,13 +717,12 @@ class PollenTubeRenderer:
         ox, oy = origin
         f32 = np.float32
 
-        bg_img, bg_extra, g_data = self._get_static_bf(sim, origin, scale, shape)
-        img = bg_img.copy()
-        extra = bg_extra.copy()
+        bg_rgb, g_data = self._get_static_bf(sim, origin, scale, shape)
+        rgb = bg_rgb.copy()
 
         tubes = self._visible_tubes(sim, origin, scale, h, w)
         if tubes:
-            cyto_bf_entry, _ = self._get_cyto_tiles(scale, h, w)
+            cyto_fwd_entry, cyto_rev_entry, _ = self._get_cyto_tiles(scale, h, w)
             ox_px = int(round(ox * scale))
             oy_px = int(round(oy * scale))
 
@@ -528,19 +730,18 @@ class PollenTubeRenderer:
             mid_polys = []
             core_polys = []
             shank_polys = []
-            for _, _, _, _, (op, mp, cp, sp, _) in tubes:
+            for _, _, _, _, _, (op, mp, cp, sp, _) in tubes:
                 outer_polys.append(op)
                 mid_polys.append(mp)
                 core_polys.append(cp)
                 if sp is not None:
                     shank_polys.append(sp)
 
-            # Tight bounding box of all visible tubes so per-pixel ops only touch tube ROI
             all_x_min = min(int(p[:, 0].min()) for p in outer_polys)
             all_x_max = max(int(p[:, 0].max()) for p in outer_polys)
             all_y_min = min(int(p[:, 1].min()) for p in outer_polys)
             all_y_max = max(int(p[:, 1].max()) for p in outer_polys)
-            pad_px = max(6, int(np.ceil(4.0 * scale)))
+            pad_px = max(8, int(np.ceil(5.0 * scale)))
             rx0 = max(0, all_x_min - pad_px)
             rx1 = min(w, all_x_max + pad_px + 1)
             ry0 = max(0, all_y_min - pad_px)
@@ -554,52 +755,100 @@ class PollenTubeRenderer:
                 core_r = [p - off for p in core_polys]
                 shank_r = [p - off for p in shank_polys]
 
+                # Smooth cylindrical thickness profile
                 t_u8 = np.zeros((rh, rw), dtype=np.uint8)
-                cv2.fillPoly(t_u8, outer_r, 80, lineType=cv2.LINE_AA)
-                cv2.fillPoly(t_u8, mid_r, 178, lineType=cv2.LINE_AA)
+                cv2.fillPoly(t_u8, outer_r, 85, lineType=cv2.LINE_AA)
+                cv2.fillPoly(t_u8, mid_r, 185, lineType=cv2.LINE_AA)
                 cv2.fillPoly(t_u8, core_r, 255, lineType=cv2.LINE_AA)
 
                 mask_u8 = np.zeros((rh, rw), dtype=np.uint8)
                 cv2.fillPoly(mask_u8, outer_r, 255, lineType=cv2.LINE_AA)
-                mask_f = mask_u8.astype(f32) * (1.0 / 255.0)
-                t_tube = fast_blur(t_u8, max(0.6, 0.75 * scale)).astype(f32) * (1.0 / 255.0) * mask_f
+                mask_f = fast_blur(mask_u8, max(0.32, 0.32 * scale)).astype(f32) * (1.0 / 255.0)
+                t_tube = fast_blur(t_u8, max(0.65, 0.85 * scale)).astype(f32) * (1.0 / 255.0) * mask_f
 
+                # Subtle oblique 3D cylindrical relief (light from upper-left; edge-replicated, no wrap)
+                shift_px = max(1, int(round(1.1 * scale)))
+                t_up = np.empty_like(t_tube)
+                if shift_px < rh and shift_px < rw:
+                    t_up[shift_px:, shift_px:] = t_tube[:-shift_px, :-shift_px]
+                    t_up[:shift_px, shift_px:] = t_tube[0:1, :-shift_px]
+                    t_up[shift_px:, :shift_px] = t_tube[:-shift_px, 0:1]
+                    t_up[:shift_px, :shift_px] = t_tube[0, 0]
+                else:
+                    t_up[:] = t_tube
+                oblique = (t_tube - t_up) * mask_f
+
+                # Granular shank mask (clear apical dome stays glassy & granule-free)
                 if shank_r:
                     gran_u8 = np.zeros((rh, rw), dtype=np.uint8)
                     cv2.fillPoly(gran_u8, shank_r, 255, lineType=cv2.LINE_AA)
-                    gran_mask = fast_blur(gran_u8, max(0.5, 0.72 * scale)).astype(f32) * (1.0 / 255.0) * mask_f
+                    gran_mask = fast_blur(gran_u8, max(0.55, 0.78 * scale)).astype(f32) * (1.0 / 255.0) * mask_f
                 else:
                     gran_mask = np.zeros((rh, rw), dtype=f32)
 
                 clear_mask = np.clip(mask_f - gran_mask, 0.0, 1.0)
 
-                stream_px = int(round(sim._time * 0.45 * scale))
-                cyto_delta = self._slice_tile(cyto_bf_entry, rh, rw, ox_px + rx0 - stream_px, oy_px + ry0)
+                # Reverse-fountain cytoplasmic streaming (cortex forward, core reverse)
+                stream_fwd = int(round(sim._time * 0.85 * scale))
+                stream_rev = int(round(sim._time * 0.55 * scale))
+                cyto_fwd = self._slice_tile(cyto_fwd_entry, rh, rw, ox_px + rx0 - stream_fwd, oy_px + ry0)
+                cyto_rev = self._slice_tile(cyto_rev_entry, rh, rw, ox_px + rx0 + stream_rev, oy_px + ry0 + stream_rev // 2)
+                cyto_delta = (0.72 * cyto_fwd + 0.48 * cyto_rev) * gran_mask
 
+                # Crisp thin dark-refractive outer cell wall + bright inner wall highlight
                 wall_u8 = np.zeros((rh, rw), dtype=np.uint8)
-                wall_w = max(1, int(round(1.15 * scale)))
+                wall_w = max(1, int(round(1.05 * scale)))
                 cv2.polylines(wall_u8, outer_r, True, 255, wall_w, lineType=cv2.LINE_AA)
-                wall_f = fast_blur(wall_u8, max(0.35, 0.32 * scale)).astype(f32) * (1.0 / 255.0)
+                wall_f = fast_blur(wall_u8, max(0.35, 0.36 * scale)).astype(f32) * (1.0 / 255.0)
 
                 inner_u8 = np.zeros((rh, rw), dtype=np.uint8)
-                cv2.polylines(inner_u8, mid_r, True, 255, max(1, int(round(0.9 * scale))),
+                cv2.polylines(inner_u8, mid_r, True, 255, max(1, int(round(1.0 * scale))),
                               lineType=cv2.LINE_AA)
+                inner_f = fast_blur(inner_u8, max(0.45, 0.50 * scale)).astype(f32) * (1.0 / 255.0) * mask_f
 
-                roi_img = img[ry0:ry1, rx0:rx1]
-                roi_extra = extra[ry0:ry1, rx0:rx1]
+                # Subtle soft refractive brightfield rim halo just outside tube wall
+                tube_halo = fast_blur(mask_u8, max(1.1, 1.55 * scale)).astype(f32) * (1.0 / 255.0)
+                outer_halo = np.clip(tube_halo - mask_f, 0.0, 1.0)
 
-                roi_img += (
-                    t_tube * (-11.0 + 12.5 * clear_mask)
-                    + cyto_delta * gran_mask
-                    + inner_u8.astype(f32) * (11.0 / 255.0) * mask_f
-                    - 68.0 * wall_f
-                )
-                roi_extra += 0.52 * t_tube + 0.42 * wall_f
+                # Translucent vacuoles along older shank behind apical clear zone
+                vac_fill = None
+                vac_rim = None
+                for i, pts_d, s_d, r_vp, cz_w, _ in tubes:
+                    total_s = float(s_d[-1])
+                    vac_limit = total_s - cz_w - 18.0
+                    if vac_limit < 24.0:
+                        continue
+                    # Deterministic arc-length spacing per tube so vacuoles stay temporally stable
+                    s_cur = 22.0 + 14.0 * ((float(sim._wall_phase[i]) % 1.0))
+                    while s_cur < vac_limit:
+                        ev = _eval_along_path(pts_d, s_d, s_cur)
+                        if ev is not None:
+                            p, t_vec, n_vec = ev
+                            if vac_fill is None:
+                                vac_fill = np.zeros((rh, rw), dtype=np.uint8)
+                                vac_rim = np.zeros((rh, rw), dtype=np.uint8)
+                            pr = p - off
+                            ang_deg = float(np.degrees(np.arctan2(t_vec[1], t_vec[0])))
+                            ax_len = max(2, int(round(r_vp * 1.05)))
+                            ax_wid = max(1, int(round(r_vp * 0.44)))
+                            ctr = (int(round(pr[0])), int(round(pr[1])))
+                            cv2.ellipse(vac_fill, ctr, (ax_len, ax_wid), ang_deg, 0, 360, 220, -1, lineType=cv2.LINE_AA)
+                            cv2.ellipse(vac_rim, ctr, (ax_len, ax_wid), ang_deg, 0, 360, 210, max(1, int(round(0.75 * scale))), lineType=cv2.LINE_AA)
+                        s_cur += 34.0
+
+                vac_delta = np.zeros((rh, rw), dtype=f32)
+                if vac_fill is not None:
+                    vf = fast_blur(vac_fill, max(0.5, 0.65 * scale)).astype(f32) * (1.0 / 255.0) * gran_mask
+                    vr = fast_blur(vac_rim, max(0.4, 0.45 * scale)).astype(f32) * (1.0 / 255.0) * gran_mask
+                    vac_delta = 13.0 * vf - 15.0 * vr
+                    # Vacuole interior is clear of cytoplasmic granules
+                    cyto_delta *= np.clip(1.0 - 0.80 * vf, 0.15, 1.0)
 
                 # Callose plugs across older tube shafts
-                plug_edge = None
+                plug_delta = np.zeros((rh, rw), dtype=f32)
                 plug_core = None
-                for i, pts_d, s_d, r_vp, _ in tubes:
+                plug_edge = None
+                for i, pts_d, s_d, r_vp, _, _ in tubes:
                     plugs = sim._callose_plugs[i]
                     if not plugs:
                         continue
@@ -612,44 +861,58 @@ class PollenTubeRenderer:
                             plug_core = np.zeros((rh, rw), dtype=np.uint8)
                             plug_edge = np.zeros((rh, rw), dtype=np.uint8)
                         pr = p - off
-                        half_th = max(1.1, 1.35 * scale)
-                        half_w = r_vp * 0.90
+                        half_th = max(1.0, 1.25 * scale)
+                        half_w = r_vp * 0.88
                         c_quad = np.array([
                             pr - n_vec * half_w - t_vec * half_th,
                             pr + n_vec * half_w - t_vec * half_th,
                             pr + n_vec * half_w + t_vec * half_th,
                             pr - n_vec * half_w + t_vec * half_th,
                         ], dtype=np.float32)
-                        cv2.fillPoly(plug_core, [np.rint(c_quad).astype(np.int32)], 255,
-                                     lineType=cv2.LINE_AA)
+                        cv2.fillPoly(plug_core, [np.rint(c_quad).astype(np.int32)], 255, lineType=cv2.LINE_AA)
                         p1a = tuple(np.rint(pr - n_vec * half_w - t_vec * half_th).astype(int))
                         p1b = tuple(np.rint(pr + n_vec * half_w - t_vec * half_th).astype(int))
                         p2a = tuple(np.rint(pr - n_vec * half_w + t_vec * half_th).astype(int))
                         p2b = tuple(np.rint(pr + n_vec * half_w + t_vec * half_th).astype(int))
-                        ew = max(1, int(round(0.85 * scale)))
+                        ew = max(1, int(round(0.80 * scale)))
                         cv2.line(plug_edge, p1a, p1b, 255, ew, lineType=cv2.LINE_AA)
                         cv2.line(plug_edge, p2a, p2b, 255, ew, lineType=cv2.LINE_AA)
 
                 if plug_core is not None:
-                    pc_f = fast_blur(plug_core, max(0.4, 0.45 * scale)).astype(f32) * (1.0 / 255.0) * mask_f
+                    pc_f = fast_blur(plug_core, max(0.4, 0.48 * scale)).astype(f32) * (1.0 / 255.0) * mask_f
                     pe_f = fast_blur(plug_edge, max(0.35, 0.35 * scale)).astype(f32) * (1.0 / 255.0) * mask_f
-                    roi_img += 34.0 * pc_f - 56.0 * pe_f
-                    roi_extra += 0.35 * pc_f
+                    plug_delta = 22.0 * pc_f - 32.0 * pe_f
 
-        # Composite cached sculpted pollen grains on top of tube origin
+                # Combine translucent pale silver-cream cylindrical tube onto warm agar
+                # Delicate 3D cylindrical relief + crisp dark outer wall + glassy inner rim
+                luma_delta = (
+                    t_tube * (7.5 + 9.0 * clear_mask)
+                    + 38.0 * oblique
+                    + 17.0 * inner_f
+                    + cyto_delta
+                    + vac_delta
+                    + plug_delta
+                    - 90.0 * wall_f
+                    + 11.0 * outer_halo
+                ).astype(f32)
+
+                roi = rgb[ry0:ry1, rx0:rx1]
+                # Slightly cooler glassy translucency inside cytoplasm & clear apex
+                roi[:, :, 0] += luma_delta - 3.0 * mask_f
+                roi[:, :, 1] += luma_delta + 0.2 * mask_f
+                roi[:, :, 2] += luma_delta + 5.0 * mask_f
+
+        # Composite static sculpted golden-brown pollen grains cleanly on top of tube bases
         if g_data is not None:
-            g_inv_mask, g_premul, g_extra = g_data
-            img *= g_inv_mask
-            img += g_premul
-            extra += g_extra
+            inv_alpha, fg_rgb, bg_mod = g_data
+            rgb += bg_mod[:, :, None]
+            rgb *= inv_alpha[:, :, None]
+            rgb += fg_rgb
 
-        # Phase-contrast bright refractive halo: blur(T) - T
-        halo = fast_blur(extra, max(1.1, self.HALO_WORLD * scale)) - extra
-        np.maximum(halo, 0.0, out=halo)
-        img += self.PHASE_HALO * halo
-
-        img *= self._illum_field((h, w))
-        return np.clip(img, 0.0, 255.0).astype(np.uint8)
+        # Apply uneven Köhler brightfield illumination vignette
+        illum = self._illum_field((h, w))
+        rgb *= illum[:, :, None]
+        return np.clip(rgb, 0.0, 255.0).astype(np.uint8)
 
     # ──────────────────────────────────────────────────────────
     # Mode 1: Tip-Focused Ca2+ Fluorescence (YC3.6 / GCaMP)
@@ -669,21 +932,27 @@ class PollenTubeRenderer:
 
         tubes = self._visible_tubes(sim, origin, scale, h, w)
         if tubes:
-            _, ves_ca_entry = self._get_cyto_tiles(scale, h, w)
+            _, _, ves_ca_entry = self._get_cyto_tiles(scale, h, w)
             ox_px = int(round(ox * scale))
             oy_px = int(round(oy * scale))
-            stream_px = int(round(sim._time * 0.45 * scale))
+            stream_px = int(round(sim._time * 0.70 * scale))
 
+            act = getattr(sim, "_growth_activity", None)
+            if act is None:
+                act_f = np.ones(sim.n_tubes, dtype=np.float32)
+            else:
+                act_f = np.asarray(act, dtype=np.float32)
+            ca_osc_eff = sim._osc_scale * (0.20 + 0.80 * act_f)
             ca_amp_pulse = (
                 0.5
-                + 0.5 * sim._osc_scale
+                + 0.5 * ca_osc_eff
                 * np.sin(sim._osc_phase + sim._ca_phase_lead)
-            ) * sim._ca_amp_scale
+            ) * sim._ca_amp_scale * (0.32 + 0.68 * act_f)
 
             outer_polys = []
             mid_polys = []
             core_polys = []
-            for _, _, _, _, (op, mp, cp, _, _) in tubes:
+            for _, _, _, _, _, (op, mp, cp, _, _) in tubes:
                 outer_polys.append(op)
                 mid_polys.append(mp)
                 core_polys.append(cp)
@@ -715,23 +984,23 @@ class PollenTubeRenderer:
 
                 mask_u8 = np.zeros((rh, rw), dtype=np.uint8)
                 cv2.fillPoly(mask_u8, outer_r, 255, lineType=cv2.LINE_AA)
-                mask_f = fast_blur(mask_u8, max(0.45, 0.45 * scale)).astype(f32) * (1.0 / 255.0)
-                cyl_prof = fast_blur(t_u8, max(0.65, 0.75 * scale)).astype(f32) * (1.0 / 255.0) * mask_f
+                mask_f = fast_blur(mask_u8, max(0.50, 0.55 * scale)).astype(f32) * (1.0 / 255.0)
+                cyl_prof = fast_blur(t_u8, max(0.75, 0.85 * scale)).astype(f32) * (1.0 / 255.0) * mask_f
 
                 expr_u8 = np.zeros((rh, rw), dtype=np.uint8)
-                for idx_t, (i, _, _, _, _) in enumerate(tubes):
+                for idx_t, (i, _, _, _, _, _) in enumerate(tubes):
                     e = float(sim._expr[i])
                     cv2.fillPoly(expr_u8, [outer_r[idx_t]],
                                  int(round(np.clip(e / 1.4, 0.2, 1.0) * 255)),
                                  lineType=cv2.LINE_AA)
                 expr_f = expr_u8.astype(f32) * (1.4 / 255.0)
 
-                base_shank = 15.0 + 72.0 * float(sim._ca_base) * float(sim._ca_amp_scale)
+                base_shank = 14.0 + 68.0 * float(sim._ca_base) * float(sim._ca_amp_scale)
                 signal = base_shank * cyl_prof * expr_f * ves_mod
 
                 # Subtle callose plug local fluorescence enhancement
                 plug_u8 = None
-                for i, pts_d, s_d, r_vp, _ in tubes:
+                for i, pts_d, s_d, r_vp, _, _ in tubes:
                     for s_p in sim._callose_plugs[i]:
                         ev = _eval_along_path(pts_d, s_d, s_p)
                         if ev is None:
@@ -751,17 +1020,17 @@ class PollenTubeRenderer:
                         cv2.fillPoly(plug_u8, [np.rint(quad).astype(np.int32)], 255,
                                      lineType=cv2.LINE_AA)
                 if plug_u8 is not None:
-                    pf = fast_blur(plug_u8, max(0.5, 0.6 * scale)).astype(f32) * (1.0 / 255.0) * mask_f
-                    signal += 20.0 * pf * float(sim._ca_amp_scale)
+                    pf = fast_blur(plug_u8, max(0.55, 0.65 * scale)).astype(f32) * (1.0 / 255.0) * mask_f
+                    signal += 18.0 * pf * float(sim._ca_amp_scale)
 
                 # Tip-focused Ca2+ apical dome gradient (confined inside tube cytoplasm)
                 tip_sig = np.zeros((rh, rw), dtype=f32)
-                sigma_dome = decay_vp * 0.56
+                sigma_dome = decay_vp * 0.58
                 inv_2s2 = np.float32(1.0 / (2.0 * sigma_dome * sigma_dome))
                 inv_dec = np.float32(1.0 / decay_vp)
                 box_r = int(np.ceil(3.4 * decay_vp))
 
-                for i, _, _, r_vp, (_, _, _, _, (tip_vp, _, _, _)) in tubes:
+                for i, _, _, r_vp, _, (_, _, _, _, (tip_vp, _, _, _)) in tubes:
                     cx = float(tip_vp[0]) - rx0
                     cy = float(tip_vp[1]) - ry0
                     x0 = max(0, int(np.floor(cx - box_r)))
@@ -779,11 +1048,11 @@ class PollenTubeRenderer:
 
                     grad = 0.70 * np.exp(-d2 * inv_2s2) + 0.30 * np.exp(-d * inv_dec)
                     dome_fill = 0.62 * mask_f[y0:y1, x0:x1] + 0.38 * cyl_prof[y0:y1, x0:x1]
-                    local_ves = 1.0 + 0.16 * (ves_mod[y0:y1, x0:x1] - 1.0) * np.clip(
+                    local_ves = 1.0 + 0.14 * (ves_mod[y0:y1, x0:x1] - 1.0) * np.clip(
                         d / (1.4 * r_vp + 1e-3), 0.0, 1.0
                     )
 
-                    peak = (210.0 * float(ca_amp_pulse[i]) + 36.0) * float(sim._expr[i])
+                    peak = (195.0 * float(ca_amp_pulse[i]) + 34.0) * float(sim._expr[i])
                     blob = peak * grad * dome_fill * local_ves
                     np.maximum(tip_sig[y0:y1, x0:x1], blob, out=tip_sig[y0:y1, x0:x1])
 
@@ -791,8 +1060,10 @@ class PollenTubeRenderer:
                 if g_atten is not None:
                     signal *= g_atten[ry0:ry1, rx0:rx1]
 
-                glow = fast_blur(signal, max(1.5, self.GLOW_WORLD * scale))
-                img[ry0:ry1, rx0:rx1] += signal + self.GLOW_GAIN * glow
+                # PSF softening + widefield out-of-focus haze
+                psf_sig = fast_blur(signal, max(0.65, 0.75 * scale))
+                glow = fast_blur(signal, max(1.6, self.GLOW_WORLD * scale))
+                img[ry0:ry1, rx0:rx1] += psf_sig + self.GLOW_GAIN * glow
 
         img *= self._illum_field((h, w))
         return np.clip(img, 0.0, 255.0).astype(np.uint8)

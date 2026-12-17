@@ -552,21 +552,59 @@ class MicrofluidicsSim(SimBase):
         # Precompute world-resolution PDMS cast-elastomer texture & dust specks
         self._init_pdms_textures()
 
+        # Precompute lightweight fluid-borne micro-debris particles (separate RNG,
+        # zero impact on cell positions / ground truth) for laminar flow streaking
+        self._init_flow_debris()
+
         # Per-cell cortical softness heterogeneity & steady-state initial deformation
         self._cell_softness = morph_rng.uniform(0.84, 1.20, n).astype(np.float64)
         self._init_viscoelastic_states()
 
+    def _init_flow_debris(self):
+        """Initialize sub-cellular fluid micro-debris particles advected by Poiseuille flow."""
+        drng = np.random.default_rng(self._seed + 8888)
+        n_deb = max(24, int(self.width * self.channel_width // 1300))
+        self._debris_x = np.zeros(n_deb, dtype=np.float64)
+        self._debris_y = np.zeros(n_deb, dtype=np.float64)
+        self._debris_r = drng.uniform(0.50, 1.15, n_deb).astype(np.float32)
+        self._debris_amp = drng.uniform(18.0, 38.0, n_deb).astype(np.float32)
+        y_lo = float(self._channel_y0) + 3.0
+        y_hi = float(self._channel_y1) - 3.0
+        for k in range(n_deb):
+            for _ in range(20):
+                dx = float(drng.uniform(2.0, self.width - 2.0))
+                dy = float(drng.uniform(y_lo, y_hi))
+                if self.min_solid_distance(dx, dy) > 1.8:
+                    self._debris_x[k] = dx
+                    self._debris_y[k] = dy
+                    break
+            else:
+                self._debris_x[k] = float(drng.uniform(2.0, self.width - 2.0))
+                self._debris_y[k] = 0.5 * (y_lo + y_hi)
+
     def _free_shear_aspect(self, i: int) -> float:
-        """Steady-state free-flow laminar shear aspect ratio for cell i."""
+        """Steady-state free-flow laminar shear & constriction bullet aspect ratio for cell i."""
         if not self._cell_alive[i]:
             return 1.0
+        cx_i = float(self._cell_x[i])
+        cy_i = float(self._cell_y[i])
         cy_mid = 0.5 * (self._channel_y0 + self._channel_y1)
         half_w = max(1.0, 0.5 * float(self.channel_width))
-        y_rel = min(1.0, abs(float(self._cell_y[i]) - cy_mid) / half_w)
+        y_rel = min(1.0, abs(cy_i - cy_mid) / half_w)
         speed_frac = max(0.0, 1.0 - y_rel * y_rel)
         flow_factor = min(2.5, max(0.0, float(self.flow_speed)) / 3.0)
         size_frac = 0.4 + 0.6 * min(1.0, float(self._cell_radius[i]) / 10.0)
-        return 1.0 + 0.85 * speed_frac * size_frac * flow_factor
+        # Additional bullet/parachute shear elongation when squeezing through a narrow constriction
+        constriction_boost = 0.0
+        if self._traps and self.flow_speed > 0.2:
+            for trap in self._traps:
+                dx_t = abs(cx_i - float(trap["x"]))
+                if dx_t < 24.0:
+                    prox = math.exp(-0.5 * (dx_t / 9.0) ** 2)
+                    tw = max(8.0, float(trap["width"]))
+                    conf_ratio = min(1.4, (2.0 * float(self._cell_radius[i])) / tw)
+                    constriction_boost = max(constriction_boost, 0.55 * prox * conf_ratio * min(1.5, flow_factor))
+        return 1.0 + 0.85 * speed_frac * size_frac * flow_factor + constriction_boost
 
     def _init_viscoelastic_states(self):
         """Initialize each cell's viscoelastic state at steady free-flow equilibrium."""
@@ -676,40 +714,46 @@ class MicrofluidicsSim(SimBase):
         w, h = self.width, self.height
         rng = np.random.default_rng(self._seed + 777)
 
-        # Smooth multi-scale PDMS cast waviness (matte molded silicone elastomer)
-        low = rng.standard_normal((max(4, h // 32), max(4, w // 32))).astype(np.float32)
+        # Smooth multi-scale PDMS cast waviness & micro-roughness (matte molded silicone)
+        low = rng.standard_normal((max(4, h // 28), max(4, w // 28))).astype(np.float32)
         low = cv2.resize(low, (w, h), interpolation=cv2.INTER_CUBIC)
-        mid = rng.standard_normal((max(8, h // 10), max(8, w // 10))).astype(np.float32)
+        mid = rng.standard_normal((max(8, h // 9), max(8, w // 9))).astype(np.float32)
         mid = cv2.resize(mid, (w, h), interpolation=cv2.INTER_CUBIC)
         fine = rng.standard_normal((h, w)).astype(np.float32)
-        fine = cv2.GaussianBlur(fine, (0, 0), 0.7)
+        fine = cv2.GaussianBlur(fine, (0, 0), 0.65)
         # Subtle horizontal soft-lithography mold striations in PDMS
         row_var = rng.standard_normal((h, 1)).astype(np.float32)
         row_var = cv2.GaussianBlur(row_var, (1, 15), 2.5)
-        self._pdms_tex_world = (1.35 * low + 0.75 * mid + 0.45 * fine + 0.55 * row_var).astype(np.float32)
+        self._pdms_tex_world = (1.75 * low + 1.05 * mid + 0.72 * fine + 0.68 * row_var).astype(np.float32)
 
         # Ultra-subtle SU-8 mold wall micro-roughness (straight at channel scale)
         wx_rough = rng.standard_normal((1, max(16, w // 16))).astype(np.float32)
         self._wall_rough_top = (
-            cv2.resize(wx_rough, (w, 1), interpolation=cv2.INTER_CUBIC).flatten() * 0.10
+            cv2.resize(wx_rough, (w, 1), interpolation=cv2.INTER_CUBIC).flatten() * 0.14
         )
         wx_rough2 = rng.standard_normal((1, max(16, w // 16))).astype(np.float32)
         self._wall_rough_bot = (
-            cv2.resize(wx_rough2, (w, 1), interpolation=cv2.INTER_CUBIC).flatten() * 0.10
+            cv2.resize(wx_rough2, (w, 1), interpolation=cv2.INTER_CUBIC).flatten() * 0.14
         )
 
         # Static PDMS & channel out-of-focus dust specks: (x, y, radius, darkness, blur_r)
         self._pdms_specks = []
-        n_pdms_specks = max(4, (w * h) // 35000)
+        n_pdms_specks = max(10, (w * h) // 18000)
         for _ in range(n_pdms_specks):
             sx = float(rng.uniform(10, w - 10))
             if rng.random() < 0.5:
-                sy = float(rng.uniform(8, max(10, self._channel_y0 - 12)))
+                sy = float(rng.uniform(8, max(10, self._channel_y0 - 10)))
             else:
-                sy = float(rng.uniform(min(h - 10, self._channel_y1 + 12), h - 8))
-            sr = float(rng.uniform(0.8, 2.2))
-            sd = float(rng.uniform(10.0, 24.0))
-            sb = float(rng.uniform(0.8, 2.2))
+                sy = float(rng.uniform(min(h - 10, self._channel_y1 + 10), h - 8))
+            # Mix of crisp tiny in-focus specks and soft out-of-focus dark dust blobs
+            if rng.random() < 0.35:
+                sr = float(rng.uniform(1.8, 3.4))
+                sd = float(rng.uniform(14.0, 28.0))
+                sb = float(rng.uniform(1.8, 3.2))
+            else:
+                sr = float(rng.uniform(0.65, 1.55))
+                sd = float(rng.uniform(14.0, 32.0))
+                sb = float(rng.uniform(0.6, 1.2))
             self._pdms_specks.append((sx, sy, sr, sd, sb))
 
         # Sparse tiny floating/stuck flecks inside the aqueous channel
@@ -1064,6 +1108,24 @@ class MicrofluidicsSim(SimBase):
             # Advance continuous Kelvin-Voigt viscoelastic deformation states
             self._update_viscoelastic_state(dt_sub)
 
+        # Advect fluid-borne micro-debris particles along laminar Poiseuille streamlines
+        if hasattr(self, "_debris_x") and self.flow_speed > 0.0 and dt > 0.0:
+            y_lo = float(self._channel_y0) + 2.5
+            y_hi = float(self._channel_y1) - 2.5
+            for k in range(len(self._debris_x)):
+                dx_k = float(self._debris_x[k])
+                dy_k = float(self._debris_y[k])
+                vx_d, vy_d = self._flow_velocity(dx_k, dy_k)
+                nx_d = dx_k + vx_d * dt
+                ny_d = dy_k + vy_d * dt
+                if self.min_solid_distance(nx_d, ny_d) < 1.2:
+                    nx_d, ny_d = self._project_outside_solids(nx_d, ny_d, 1.5, n_iters=3)
+                if nx_d > self.width + 6.0:
+                    nx_d = -4.0 + (nx_d - (self.width + 6.0))
+                    ny_d = float(y_lo + ((k * 0.61803398875 + self.time * 0.07) % 1.0) * (y_hi - y_lo))
+                self._debris_x[k] = nx_d
+                self._debris_y[k] = float(np.clip(ny_d, y_lo, y_hi))
+
         # Update reagent field
         self._update_reagent(dt)
 
@@ -1371,55 +1433,69 @@ class MicrofluidicsSim(SimBase):
         )
 
         # Realistic phase-contrast mid-gray luminance balance (PDMS n=1.41 vs water n=1.33):
-        # Channel interior is only ~16 gray levels brighter than PDMS elastomer.
-        bg_pdms = 130.0
-        bg_channel = 146.0
+        bg_pdms = 132.0
+        bg_channel = 148.0
 
-        # Multi-scale blurs of the PDMS geometry mask model the thick,
-        # out-of-focus vertical PDMS-water channel sidewall & traps automatically.
-        m_narrow = _fast_blur(pdms_mask, 1.55 * scale)
-        m_med = _fast_blur(pdms_mask, 3.8 * scale)
-        m_wide = _fast_blur(pdms_mask, 8.2 * scale)
+        # Exact signed distance (in viewport px) to PDMS-fluid boundary (walls + trap pillars!)
+        # Positive inside fluid lumen, negative inside solid PDMS.
+        fluid_u8 = (pdms_mask < 0.5).astype(np.uint8)
+        solid_u8 = (1 - fluid_u8).astype(np.uint8)
+        dist_fluid = cv2.distanceTransform(fluid_u8, cv2.DIST_L2, 5)
+        dist_solid = cv2.distanceTransform(solid_u8, cv2.DIST_L2, 5)
+        # Sub-pixel smooth signed distance in world units (dividing by scale)
+        sdf_w = (dist_fluid - dist_solid + (0.5 - pdms_mask)) / max(scale, 1e-3)
 
-        base = bg_channel * (1.0 - m_narrow) + bg_pdms * m_narrow
+        m_soft = _fast_blur(pdms_mask, 0.85 * scale)
+        base = bg_channel * (1.0 - m_soft) + bg_pdms * m_soft
 
-        # Deep, softly graded dark refraction band at every PDMS-fluid boundary
-        edge_med = 4.0 * m_med * (1.0 - m_med)
-        edge_core = 4.0 * m_narrow * (1.0 - m_narrow)
-        dark_band = 76.0 * edge_med + 46.0 * edge_core
+        # Authentic Zernike phase-contrast beveled PDMS sidewall optics (matching real 20x PDMS):
+        #  1. Crisp dark primary vertical sidewall interface (sdf_w ~ 0.0)
+        #  2. Bright localized inner phase-contrast halo inside fluid (sdf_w ~ +1.8 world px)
+        #  3. Subtle secondary inner dark bevel/meniscus fringe (sdf_w ~ +3.6 world px)
+        #  4. Crisp outer bright refractive bevel inside PDMS (sdf_w ~ -1.5 world px)
+        #  5. Secondary subtle dark drafted-sidewall shoulder inside PDMS (sdf_w ~ -3.2 world px)
+        wall_dark_core = np.exp(-0.5 * (sdf_w / 1.05) ** 2)
+        inner_bright_halo = np.exp(-0.5 * ((sdf_w - 2.15) / 1.15) ** 2) * (1.0 - m_soft)
+        inner_dark_bevel = np.exp(-0.5 * ((sdf_w - 4.10) / 1.35) ** 2) * (1.0 - m_soft)
+        outer_bright_bevel = np.exp(-0.5 * ((sdf_w + 1.70) / 0.92) ** 2) * m_soft
+        outer_dark_shoulder = np.exp(-0.5 * ((sdf_w + 3.45) / 1.18) ** 2) * m_soft
 
-        # Luminous inner Becke / phase fringe inside the aqueous channel
-        inner_fringe = np.clip(m_wide - m_narrow, 0.0, None) * (1.0 - m_narrow)
-        # Subtle outer bright shoulder in the PDMS right outside the dark band
-        outer_fringe = np.clip(m_narrow - m_wide, 0.0, None) * m_narrow
+        base = (
+            base
+            - 112.0 * wall_dark_core
+            + 56.0 * inner_bright_halo
+            - 12.0 * inner_dark_bevel
+            + 34.0 * outer_bright_bevel
+            - 18.0 * outer_dark_shoulder
+        )
 
-        base = base - dark_band + 116.0 * inner_fringe + 54.0 * outer_fringe
-
-        # Subtle secondary out-of-focus PDMS top-edge shelf line (~15 world px outside wall)
+        # Subtle secondary out-of-focus PDMS molding shelf line (~14 world px outside wall)
         py = np.arange(out_h, dtype=np.float32)[:, None]
         d_top_outer = (wall_top_px[None, :] - py) / max(scale, 1e-3)
         d_bot_outer = (py - wall_bot_px[None, :]) / max(scale, 1e-3)
-        shelf_top = np.exp(-0.5 * ((d_top_outer - 16.0) / 3.5) ** 2)
-        shelf_bot = np.exp(-0.5 * ((d_bot_outer - 16.0) / 3.5) ** 2)
-        base += (shelf_top + shelf_bot) * 3.4 - (
-            np.exp(-0.5 * ((d_top_outer - 12.0) / 2.4) ** 2)
-            + np.exp(-0.5 * ((d_bot_outer - 12.0) / 2.4) ** 2)
-        ) * 2.8
+        shelf_top = np.exp(-0.5 * ((d_top_outer - 14.5) / 3.2) ** 2)
+        shelf_bot = np.exp(-0.5 * ((d_bot_outer - 14.5) / 3.2) ** 2)
+        base += (shelf_top + shelf_bot) * 3.8 - (
+            np.exp(-0.5 * ((d_top_outer - 10.5) / 2.2) ** 2)
+            + np.exp(-0.5 * ((d_bot_outer - 10.5) / 2.2) ** 2)
+        ) * 3.2
 
         # Apply subtle smooth PDMS elastomer texture (outside channel) + cleaner aqueous interior
         pdms_tex = self._sample_world_map(
             self._pdms_tex_world, x0, y0, fov_world, out_h, out_w
         )
-        base += pdms_tex * (0.16 + 0.84 * pdms_mask)
+        base += pdms_tex * (0.18 + 1.15 * pdms_mask)
 
-        # Out-of-focus embedded dust specks in PDMS and sparse tiny flecks in channel
-        speck_layer = np.zeros((out_h, out_w), dtype=np.float32)
-        for sx, sy, sr, sd, _sb in self._pdms_specks:
+        # Out-of-focus embedded dust specks in PDMS (crisp small + soft blurred) and sparse channel flecks
+        speck_sharp = np.zeros((out_h, out_w), dtype=np.float32)
+        speck_blur = np.zeros((out_h, out_w), dtype=np.float32)
+        for sx, sy, sr, sd, sb in self._pdms_specks:
             px, py_s = (sx - x0) * scale, (sy - y0) * scale
             rp = sr * scale
-            if -rp - 4 < px < out_w + rp + 4 and -rp - 4 < py_s < out_h + rp + 4:
+            if -rp - 6 < px < out_w + rp + 6 and -rp - 6 < py_s < out_h + rp + 6:
+                dst = speck_blur if sb > 1.5 else speck_sharp
                 cv2.circle(
-                    speck_layer,
+                    dst,
                     (int(round(px * 4)), int(round(py_s * 4))),
                     max(1, int(round(rp * 4))),
                     float(sd), -1, cv2.LINE_AA, shift=2,
@@ -1429,15 +1505,19 @@ class MicrofluidicsSim(SimBase):
             rp = fr * scale
             if -rp - 4 < px < out_w + rp + 4 and -rp - 4 < py_s < out_h + rp + 4:
                 cv2.circle(
-                    speck_layer,
+                    speck_sharp,
                     (int(round(px * 4)), int(round(py_s * 4))),
                     max(1, int(round(rp * 4))),
                     float(fd), -1, cv2.LINE_AA, shift=2,
                 )
-        if np.any(speck_layer > 0.0):
-            sp_soft = _fast_blur(speck_layer, 1.15 * scale)
-            sp_halo = np.clip(_fast_blur(sp_soft, 2.2 * scale) - sp_soft, 0.0, None)
-            base = base - sp_soft + 0.65 * sp_halo
+        if np.any(speck_sharp > 0.0):
+            sp_s = _fast_blur(speck_sharp, 0.75 * scale)
+            sp_h = np.clip(_fast_blur(sp_s, 1.8 * scale) - sp_s, 0.0, None)
+            base = base - sp_s + 0.95 * sp_h
+        if np.any(speck_blur > 0.0):
+            sp_b = _fast_blur(speck_blur, 2.4 * scale)
+            sp_bh = np.clip(_fast_blur(sp_b, 3.8 * scale) - sp_b, 0.0, None)
+            base = base - 0.65 * sp_b + 0.45 * sp_bh
 
         # Suppress cell painting over solid PDMS walls
         ch_allow = (1.0 - 0.88 * pdms_mask).astype(np.float32)
@@ -1586,42 +1666,75 @@ class MicrofluidicsSim(SimBase):
                         gran_weight[by0:by1, bx0:bx1] = focus_vis
 
                 inv255 = np.float32(1.0 / 255.0)
-                mask_f = _fast_blur(mask_u8.astype(np.float32) * inv255, 0.42 * scale)
-                dome_f = _fast_blur(dome_u8.astype(np.float32) * inv255, 0.85 * scale) * mask_f
-                rim_f = _fast_blur(rim_u8.astype(np.float32) * inv255, 0.48 * scale)
-                nuc_f = _fast_blur(nuc_u8.astype(np.float32) * inv255, 0.60 * scale) * mask_f
+                mask_f = _fast_blur(mask_u8.astype(np.float32) * inv255, 0.34 * scale)
+                dome_f = _fast_blur(dome_u8.astype(np.float32) * inv255, 0.72 * scale) * mask_f
+                rim_f = _fast_blur(rim_u8.astype(np.float32) * inv255, 0.32 * scale)
+                nuc_f = _fast_blur(nuc_u8.astype(np.float32) * inv255, 0.50 * scale) * mask_f
 
-                nuc_rim = np.clip(_fast_blur(nuc_f, 0.85 * scale) - nuc_f, 0.0, None)
-                cyto_gran = tex_field * dome_f * gran_weight * 16.0
+                nuc_rim = np.clip(_fast_blur(nuc_f, 0.72 * scale) - nuc_f, 0.0, None)
+                # Multi-frequency cytoplasmic organelle granularity (crisp phase-dense speckles)
+                cyto_gran = tex_field * dome_f * gran_weight * 22.0
+                # High-pass organelle detail for realistic mammalian phase cytoplasm
+                gran_hp = (tex_field - _fast_blur(tex_field, 1.3 * scale)) * dome_f * gran_weight * 14.0
 
                 delta = (
-                    -22.0 * dome_f
-                    - 56.0 * rim_f
-                    + 8.0 * nuc_f
-                    - 30.0 * nuc_rim
+                    -25.0 * dome_f
+                    - 66.0 * rim_f
+                    + 9.0 * nuc_f
+                    - 36.0 * nuc_rim
                     + cyto_gran
+                    + gran_hp
                 )
                 if any_refract:
-                    refract_f = _fast_blur(refract_u8.astype(np.float32) * inv255, 0.90 * scale) * mask_f
-                    delta += 54.0 * refract_f
+                    refract_f = _fast_blur(refract_u8.astype(np.float32) * inv255, 0.80 * scale) * mask_f
+                    delta += 62.0 * refract_f
                 if any_nl:
-                    nl_f = _fast_blur(nl_u8.astype(np.float32) * inv255, 0.38 * scale) * mask_f
-                    delta -= 16.0 * nl_f
+                    nl_f = _fast_blur(nl_u8.astype(np.float32) * inv255, 0.32 * scale) * mask_f
+                    delta -= 22.0 * nl_f
 
-                # Luminous outer phase halo from thickness/mask gradient: blur(extra) - extra
-                extra = 0.56 * mask_f + 0.54 * dome_f
+                # Crisp, localized outer Zernike phase halo around plasma membrane
+                extra = 0.60 * mask_f + 0.50 * dome_f
                 if any_dead:
                     dead_f = _fast_blur(dead_u8.astype(np.float32) * inv255, 0.75 * scale)
-                    dead_rim_f = _fast_blur(dead_rim_u8.astype(np.float32) * inv255, 0.60 * scale)
+                    dead_rim_f = _fast_blur(dead_rim_u8.astype(np.float32) * inv255, 0.55 * scale)
                     delta += -9.0 * dead_f - 18.0 * dead_rim_f + tex_field * dead_f * 5.0
                     extra += 0.22 * dead_f
 
-                halo = np.clip(_fast_blur(extra, 1.90 * scale) - extra, 0.0, None)
-                delta += 285.0 * halo
+                halo = np.clip(_fast_blur(extra, 1.45 * scale) - extra, 0.0, None)
+                delta += 310.0 * halo
                 return delta
 
             streak_sigma = self._flow_streak_sigma(scale, getattr(self, "_current_exposure", 50.0))
             ch_band = ch_allow[sy0:sy1, :]
+
+            # Subtle fluid-borne micro-debris streaking in Poiseuille laminar flow
+            if hasattr(self, "_debris_x"):
+                deb_layer = np.zeros((band_h, out_w), dtype=np.float32)
+                exp_fac = max(0.0, float(getattr(self, "_current_exposure", 50.0)) / 50.0)
+                any_deb = False
+                for k in range(len(self._debris_x)):
+                    dx_w = float(self._debris_x[k])
+                    dy_w = float(self._debris_y[k])
+                    px_d = (dx_w - x0) * scale
+                    py_d = (dy_w - y0) * scale - sy0
+                    if -14.0 <= px_d <= out_w + 14.0 and -6.0 <= py_d <= band_h + 6.0:
+                        vx_d, vy_d = self._flow_velocity(dx_w, dy_w)
+                        # Velocity-proportional Poiseuille motion streak length
+                        sl_x = vx_d * exp_fac * 0.52 * scale
+                        sl_y = vy_d * exp_fac * 0.52 * scale
+                        amp_d = float(self._debris_amp[k]) / (1.0 + 0.16 * math.hypot(sl_x, sl_y))
+                        p0 = (int(round((px_d - 0.5 * sl_x) * 4)), int(round((py_d - 0.5 * sl_y) * 4)))
+                        p1 = (int(round((px_d + 0.5 * sl_x) * 4)), int(round((py_d + 0.5 * sl_y) * 4)))
+                        rad_d = max(1, int(round(float(self._debris_r[k]) * scale)))
+                        cv2.line(deb_layer, p0, p1, amp_d, rad_d, cv2.LINE_AA, shift=2)
+                        any_deb = True
+                if any_deb:
+                    deb_soft = _fast_blur(deb_layer, 0.55 * scale)
+                    deb_halo = np.clip(_fast_blur(deb_soft, 1.45 * scale) - deb_soft, 0.0, None)
+                    deb_delta = (-deb_soft + 0.85 * deb_halo) * ch_band
+                    if sigma_ch >= 0.3:
+                        deb_delta = _fast_blur(deb_delta, sigma_ch)
+                    img[sy0:sy1, :] += deb_delta
 
             for bkey, items in mov_bins.items():
                 delta_mov = render_cell_group(items)

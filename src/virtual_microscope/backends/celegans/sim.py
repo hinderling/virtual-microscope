@@ -141,8 +141,9 @@ class CelegansSim(SimBase):
         # Precompute segment width profile (diameter in world px)
         self._width_profile = self._compute_width_profile()
 
-        # Compute initial smooth body centerline
+        # Compute initial smooth body centerline + initial trailing sinusoidal crawl track
         self._body_points = self._compute_body()
+        self._trail_points: list[np.ndarray] = self._seed_initial_trail()
 
         # Drug response state
         self._drug_active = False
@@ -221,6 +222,26 @@ class CelegansSim(SimBase):
         points[1:, 0] = self._head_pos[0] + np.cumsum(ds * np.cos(theta))
         points[1:, 1] = self._head_pos[1] + np.cumsum(ds * np.sin(theta))
         return points
+
+    def _seed_initial_trail(self) -> list[np.ndarray]:
+        """Seed a short natural sinusoidal crawl track behind the initial worm pose."""
+        tail = self._body_points[-1]
+        prev = self._body_points[-2]
+        back_ang = float(np.arctan2(tail[1] - prev[1], tail[0] - prev[0]))
+        k_amp = min(1.05, (max(0.0, self.wave_amplitude) / max(self.wavelength, 1.0)) * 3.0)
+        ds = 6.0
+        n_pts = 32
+        pts = [tail.copy()]
+        cur = tail.copy()
+        for k in range(1, n_pts):
+            arc = self.worm_length + k * ds
+            ang = back_ang + k_amp * 0.75 * np.sin(
+                2.0 * np.pi * arc / max(self.wavelength, 1.0) - self._phase
+            )
+            cur = cur + np.array([ds * np.cos(ang), ds * np.sin(ang)], dtype=np.float64)
+            pts.append(cur.copy())
+        pts.reverse()
+        return pts
 
     def _temp_speed_factor(self) -> float:
         """Temperature-dependent locomotion speed factor.
@@ -356,16 +377,47 @@ class CelegansSim(SimBase):
         self._head_pos[0] = self._bias_pos[0] + perp_x * sway
         self._head_pos[1] = self._bias_pos[1] + perp_y * sway
 
-        # Smooth U-turn steering near world boundary (no abrupt bounce)
+        # Smooth U-turn steering near world / physical well boundary (no abrupt bounce)
+        wb = getattr(self, "_well_boundary", None)
         soft = max(60.0, min(140.0, self.width * 0.12))
-        cx, cy = self.width * 0.5, self.height * 0.5
-        dx_edge = min(self._head_pos[0], self.width - self._head_pos[0])
-        dy_edge = min(self._head_pos[1], self.height - self._head_pos[1])
-        if dx_edge < soft or dy_edge < soft:
-            to_centre = np.arctan2(cy - self._head_pos[1], cx - self._head_pos[0])
-            ang_diff = (to_centre - self._heading + np.pi) % (2.0 * np.pi) - np.pi
-            urgency = 1.0 - min(dx_edge, dy_edge) / soft
-            self._heading += ang_diff * min(1.0, 0.35 * urgency * dt)
+        if wb is not None:
+            margin = max(12.0, self.worm_width)
+            sdf_h, nx_h, ny_h = wb.sdf_and_normal(self._head_pos[0], self._head_pos[1])
+            d_wall = float(-sdf_h)
+            if d_wall < soft:
+                inward_ang = float(np.arctan2(-ny_h, -nx_h))
+                ang_diff = (inward_ang - self._heading + np.pi) % (2.0 * np.pi) - np.pi
+                urgency = float(np.clip(1.0 - d_wall / soft, 0.0, 1.0))
+                self._heading += ang_diff * min(1.0, 0.45 * urgency * dt)
+            # Hard SDF safety confinement strictly inside well wall
+            hx, hy, hit, nx_c, ny_c = wb.confine_points(
+                self._head_pos[0], self._head_pos[1], margin=margin
+            )
+            if hit:
+                self._head_pos[0] = float(hx)
+                self._head_pos[1] = float(hy)
+                bx, by, _, _, _ = wb.confine_points(
+                    self._bias_pos[0], self._bias_pos[1], margin=margin
+                )
+                self._bias_pos[0] = float(bx)
+                self._bias_pos[1] = float(by)
+                # Reflect outward heading component smoothly inward
+                vx_h = float(np.cos(self._heading)) * dir_sign
+                vy_h = float(np.sin(self._heading)) * dir_sign
+                vn = vx_h * float(nx_c) + vy_h * float(ny_c)
+                if vn > 0.0:
+                    vx_h -= 2.0 * vn * float(nx_c)
+                    vy_h -= 2.0 * vn * float(ny_c)
+                    self._heading = float(np.arctan2(vy_h * dir_sign, vx_h * dir_sign))
+        else:
+            cx, cy = self.width * 0.5, self.height * 0.5
+            dx_edge = min(self._head_pos[0], self.width - self._head_pos[0])
+            dy_edge = min(self._head_pos[1], self.height - self._head_pos[1])
+            if dx_edge < soft or dy_edge < soft:
+                to_centre = np.arctan2(cy - self._head_pos[1], cx - self._head_pos[0])
+                ang_diff = (to_centre - self._heading + np.pi) % (2.0 * np.pi) - np.pi
+                urgency = 1.0 - min(dx_edge, dy_edge) / soft
+                self._heading += ang_diff * min(1.0, 0.35 * urgency * dt)
 
         # Hard safety clamp inside world buffer
         self._head_pos[0] = float(np.clip(self._head_pos[0], 5.0, self.width - 5.0))
@@ -373,8 +425,30 @@ class CelegansSim(SimBase):
         self._bias_pos[0] = float(np.clip(self._bias_pos[0], 5.0, self.width - 5.0))
         self._bias_pos[1] = float(np.clip(self._bias_pos[1], 5.0, self.height - 5.0))
 
-        # Recompute smooth centerline
+        # Recompute smooth centerline & append sinusoidal crawl trail point
         self._body_points = self._compute_body()
+        tail_pt = self._body_points[-1].copy()
+        if not self._trail_points or float(np.linalg.norm(tail_pt - self._trail_points[-1])) >= 4.0:
+            self._trail_points.append(tail_pt)
+            if len(self._trail_points) > 120:
+                self._trail_points.pop(0)
+
+    def set_well_boundary(self, boundary) -> None:
+        """Attach a physical PlateSpec well boundary and confine initial worm pose."""
+        self._well_boundary = boundary
+        if boundary is None:
+            return
+        margin = max(12.0, self.worm_width)
+        hx, hy, _, _, _ = boundary.confine_points(
+            self._head_pos[0], self._head_pos[1], margin=margin
+        )
+        bx, by, _, _, _ = boundary.confine_points(
+            self._bias_pos[0], self._bias_pos[1], margin=margin
+        )
+        self._head_pos[0], self._head_pos[1] = float(hx), float(hy)
+        self._bias_pos[0], self._bias_pos[1] = float(bx), float(by)
+        self._body_points = self._compute_body()
+        self._trail_points = self._seed_initial_trail()
 
     def step_autonomous(self, dt: float | None = None):
         """Background dynamics — same as step."""
@@ -475,9 +549,11 @@ class CelegansSim(SimBase):
                 self._body_points, self.worm_width,
                 x0, y0, scale, self.viewport_width, self.viewport_height,
             )
+        trail_arr = np.asarray(self._trail_points, dtype=np.float32) if self._trail_points else None
         return self._renderer.render_dic(
             self._body_points, self.worm_width,
             x0, y0, scale, self.viewport_width, self.viewport_height,
+            trail_points=trail_arr,
         )
 
     def _apply_defocus(self, img: np.ndarray) -> np.ndarray:
@@ -626,6 +702,7 @@ class CelegansSim(SimBase):
         self.wave_frequency = self._base_wave_frequency
         self._snap_count = 0
         self._body_points = self._compute_body()
+        self._trail_points = self._seed_initial_trail()
 
     # ── Ground truth for grading ──
 

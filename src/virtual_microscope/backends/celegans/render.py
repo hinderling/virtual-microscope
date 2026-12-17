@@ -198,6 +198,8 @@ class CelegansRenderer:
         self._gut_opd_atlas, self._gfp_gut_atlas, self._gut_absorb_atlas = (
             self._build_body_atlases(rng)
         )
+        # Precomputed pan-neuronal GFP soma/commissure/nerve-ring atlas
+        self._neuron_atlas = self._build_neuron_atlas(rng)
 
         # ── Per-cell body-wall muscle expression heterogeneity ──
         self._n_muscle_cells = 16
@@ -225,29 +227,38 @@ class CelegansRenderer:
         self._frame_rng = np.random.default_rng(self._seed + 9001)
 
     def _build_agar_tile(self, rng: np.random.Generator) -> np.ndarray:
-        """Synthesize a clean, silky neutral-gray NGM agar DIC background tile."""
+        """Synthesize realistic NGM agar DIC background with subtle OP50 bacterial lawn patches."""
         sz = self._tile_size
-        # Ultra-faint OP50 bacterial lawn sheen (smooth, never blotchy)
-        lawn = _make_periodic_noise(rng, sz, sigma_px=34.0) * 1.15
-        mid_tex = _make_periodic_noise(rng, sz, sigma_px=8.0) * 0.45
-        # Delicate agar micro-grain
-        micro = _make_periodic_noise(rng, sz, sigma_px=0.95) * 0.65
+        # Broad smooth translucent OP50 bacterial lawn patches (gentle organic mottling)
+        lawn_macro = _make_periodic_noise(rng, sz, sigma_px=48.0)
+        lawn_patch = np.clip((lawn_macro + 0.35) * 0.65, 0.0, 1.0)
+        lawn_opd = (
+            lawn_patch * 1.45
+            + _make_periodic_noise(rng, sz, sigma_px=14.0) * (0.42 + 0.58 * lawn_patch) * 0.55
+            + _make_periodic_noise(rng, sz, sigma_px=4.2) * (0.35 + 0.65 * lawn_patch) * 0.32
+        )
+        # Convert OP50 lawn thickness relief to subtle Nomarski DIC shear contrast
+        gx_l = cv2.Sobel(lawn_opd.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3) * 0.125
+        gy_l = cv2.Sobel(lawn_opd.astype(np.float32), cv2.CV_32F, 0, 1, ksize=3) * 0.125
+        lawn_dic = (gx_l + gy_l) * 22.0
 
+        # Delicate agar micro-grain + faint OP50 optical absorption
+        micro = _make_periodic_noise(rng, sz, sigma_px=1.05) * 0.72
         tile = np.full((sz, sz), self.BG_MEAN, dtype=np.float32)
-        tile += lawn + mid_tex + micro
+        tile += lawn_dic - lawn_patch * 3.4 + micro
 
-        # A few subtle out-of-focus microscopic agar specks with tiny DIC dipole
+        # Subtle out-of-focus microscopic agar / OP50 specks with tiny DIC dipoles
         opd_specks = np.zeros((sz, sz), dtype=np.float32)
-        for _ in range(8):
+        for _ in range(14):
             sx = int(rng.integers(4, sz - 4))
             sy = int(rng.integers(4, sz - 4))
             sr = int(rng.integers(1, 3))
-            amp = float(rng.uniform(1.8, 4.0))
+            amp = float(rng.uniform(1.6, 4.2))
             cv2.circle(opd_specks, (sx, sy), sr, amp, -1, cv2.LINE_AA)
-        opd_specks = cv2.GaussianBlur(opd_specks, (0, 0), 1.2)
+        opd_specks = cv2.GaussianBlur(opd_specks, (0, 0), 1.3)
         gx = cv2.Sobel(opd_specks, cv2.CV_32F, 1, 0, ksize=3) * 0.125
         gy = cv2.Sobel(opd_specks, cv2.CV_32F, 0, 1, ksize=3) * 0.125
-        tile += (gx + gy) * 1.5
+        tile += (gx + gy) * 1.45
 
         return np.clip(tile, 20.0, 240.0).astype(np.float32)
 
@@ -359,10 +370,91 @@ class CelegansRenderer:
         soma_mask = _smoothstep(0.90, 0.70, np.abs(vv)) * (1.0 - gut_env) * (1.0 - embryo_mask)
         gut_opd += soma_noise * 0.022 * soma_mask
 
-        gfp_gut = np.clip(gfp_gut, 0.0, 66.0)
+        gfp_gut = np.clip(gfp_gut, 0.0, 72.0)
         gut_abs = np.clip(gut_abs, 0.0, 0.40)
 
         return gut_opd, gfp_gut, gut_abs
+
+    def _build_neuron_atlas(self, rng: np.random.Generator) -> np.ndarray:
+        """Build deterministic body-space pan-neuronal GFP atlas (ATLAS_V x ATLAS_U):
+        nerve-ring soma cluster + amphid sensory dendrites + ventral nerve cord +
+        circumferential commissures + faint dorsal cord + tail ganglion neurons."""
+        H, W = self.ATLAS_V, self.ATLAS_U
+        uu = np.linspace(0.0, 1.0, W, dtype=np.float32)[None, :]
+        vv = np.linspace(-1.0, 1.0, H, dtype=np.float32)[:, None]
+        neu = np.zeros((H, W), dtype=np.float32)
+
+        def _add_soma(u0: float, v0: float, ru: float, rv: float, amp: float):
+            d2 = ((uu - u0) / ru) ** 2 + ((vv - v0) / rv) ** 2
+            neu[:] = np.maximum(neu, np.float32(amp) * np.exp(-np.float32(0.5) * (d2 ** np.float32(1.35))))
+
+        # 1. Anterior amphid sensory dendrites reaching from nerve ring to nose tip
+        dend_u = _smoothstep(0.008, 0.025, uu) * _smoothstep(0.185, 0.155, uu)
+        for v_off, amp_d in [(-0.26, 78.0), (0.24, 72.0), (-0.08, 52.0), (0.10, 48.0)]:
+            wob = 0.05 * np.sin(uu * 48.0 + v_off * 12.0)
+            line_d = np.exp(-0.5 * ((vv - (v_off + wob)) / 0.048) ** 2) * dend_u
+            neu[:] = np.maximum(neu, np.float32(amp_d) * line_d)
+        # Pair of crisp anterior amphid/labial sensory neuron somata near u~0.09-0.11
+        _add_soma(0.088, -0.18, 0.009, 0.14, 175.0)
+        _add_soma(0.105, 0.22, 0.008, 0.13, 155.0)
+
+        # 2. Bright glowing nerve-ring soma cluster in the head (u ~ 0.148..0.212)
+        # Dense ganglionic cluster of ~20 bright oval somata + nerve-ring neuropil band
+        ring_band = np.exp(-0.5 * (((uu - 0.168) / 0.011) ** 2)) * _smoothstep(0.78, 0.45, np.abs(vv))
+        neu[:] = np.maximum(neu, np.float32(115.0) * ring_band)
+        for _ in range(22):
+            su = float(rng.uniform(0.146, 0.214))
+            sv = float(rng.uniform(-0.56, 0.56))
+            ru = float(rng.uniform(0.0065, 0.0115))
+            rv = float(rng.uniform(0.10, 0.18))
+            amp = float(rng.uniform(155.0, 245.0))
+            _add_soma(su, sv, ru, rv, amp)
+
+        # 3. Delicate bright Ventral Nerve Cord (VNC) from nerve ring -> tail ganglion
+        vnc_v = -0.68 + 0.04 * np.sin(uu * 24.0 + 0.8)
+        vnc_u = _smoothstep(0.175, 0.205, uu) * _smoothstep(0.955, 0.895, uu)
+        vnc_line = np.exp(-0.5 * ((vv - vnc_v) / 0.052) ** 2) * vnc_u
+        vnc_mod = 0.78 + 0.30 * np.sin(uu * 95.0 + 1.2)
+        neu[:] = np.maximum(neu, np.float32(168.0) * vnc_line * vnc_mod)
+
+        # Beaded ventral motor-neuron somata along VNC
+        for su in np.linspace(0.24, 0.85, 18):
+            su_j = float(su + rng.uniform(-0.010, 0.010))
+            sv_j = float(-0.68 + 0.04 * np.sin(su_j * 24.0 + 0.8) + rng.uniform(-0.04, 0.04))
+            _add_soma(su_j, sv_j, 0.0055, 0.085, float(rng.uniform(150.0, 215.0)))
+
+        # 4. Very faint Dorsal Nerve Cord (DNC)
+        dnc_v = 0.72 + 0.03 * np.sin(uu * 18.0)
+        dnc_u = _smoothstep(0.19, 0.24, uu) * _smoothstep(0.90, 0.82, uu)
+        dnc_line = np.exp(-0.5 * ((vv - dnc_v) / 0.045) ** 2) * dnc_u
+        neu[:] = np.maximum(neu, np.float32(48.0) * dnc_line)
+
+        # 5. Delicate circumferential commissures arcing from VNC -> DNC across body
+        n_comm = 10
+        comm_us = np.linspace(0.28, 0.80, n_comm) + rng.uniform(-0.022, 0.022, n_comm)
+        for cu in comm_us:
+            bow = float(rng.uniform(-0.022, 0.022))
+            u_arc = float(cu) + bow * np.sin(np.pi * (vv + 0.7) / 1.45) + 0.006 * vv
+            in_v = _smoothstep(-0.74, -0.64, vv) * _smoothstep(0.76, 0.66, vv)
+            c_line = np.exp(-0.5 * ((uu - u_arc) / 0.0018) ** 2) * in_v
+            neu[:] = np.maximum(neu, np.float32(rng.uniform(34.0, 56.0)) * c_line)
+
+        # 6. Tail ganglion neurons (pre-anal / lumbar ganglia at u ~ 0.84..0.93) + tail neurite
+        for tu, tv, amp in [
+            (0.848, -0.24, 215.0),
+            (0.868, 0.16, 235.0),
+            (0.888, -0.06, 195.0),
+            (0.914, 0.04, 155.0),
+        ]:
+            _add_soma(tu, tv, 0.0095, 0.18, amp)
+        tail_neur = (
+            np.exp(-0.5 * (vv / 0.06) ** 2)
+            * _smoothstep(0.87, 0.90, uu)
+            * _smoothstep(0.985, 0.935, uu)
+        )
+        neu[:] = np.maximum(neu, np.float32(95.0) * tail_neur)
+
+        return np.clip(neu, 0.0, 255.0).astype(np.float32)
 
     def _sample_agar_bg(self, x0: float, y0: float, scale: float,
                         out_w: int, out_h: int) -> np.ndarray:
@@ -608,9 +700,37 @@ class CelegansRenderer:
         scale: float,
         out_w: int,
         out_h: int,
+        trail_points: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Render Nomarski DIC brightfield frame (float32, 0..255)."""
+        """Render Nomarski DIC brightfield frame (float32, 0..255) with OP50 lawn & crawl tracks."""
         bg = self._sample_agar_bg(x0, y0, scale, out_w, out_h)
+
+        # Faint sinusoidal crawl tracks trailing behind the worm in OP50 bacterial lawn
+        if trail_points is not None and len(trail_points) >= 3:
+            pts_vp = np.empty_like(trail_points, dtype=np.float32)
+            pts_vp[:, 0] = (trail_points[:, 0] - x0) * scale
+            pts_vp[:, 1] = (trail_points[:, 1] - y0) * scale
+            in_vp = (
+                (pts_vp[:, 0] >= -24.0) & (pts_vp[:, 0] < out_w + 24.0)
+                & (pts_vp[:, 1] >= -24.0) & (pts_vp[:, 1] < out_h + 24.0)
+            )
+            if np.any(in_vp):
+                track_opd = np.zeros((out_h, out_w), dtype=np.float32)
+                n_t = len(pts_vp)
+                rad_px = max(2, int(round(worm_width * 0.44 * scale)))
+                # Draw tapered fading sinusoidal groove from oldest (0) -> newest (n_t-1)
+                for k in range(n_t - 1):
+                    if not (in_vp[k] or in_vp[k + 1]):
+                        continue
+                    age_w = 0.22 + 0.78 * (k / max(n_t - 1, 1))
+                    p0 = (int(round(pts_vp[k, 0])), int(round(pts_vp[k, 1])))
+                    p1 = (int(round(pts_vp[k + 1, 0])), int(round(pts_vp[k + 1, 1])))
+                    cv2.line(track_opd, p0, p1, float(age_w), rad_px, lineType=cv2.LINE_AA)
+                track_opd = fast_blur(track_opd, max(1.4, 1.8 * np.sqrt(scale)))
+                gx_t = cv2.Sobel(track_opd, cv2.CV_32F, 1, 0, ksize=3) * 0.125
+                gy_t = cv2.Sobel(track_opd, cv2.CV_32F, 0, 1, ksize=3) * 0.125
+                track_dic = (gx_t + gy_t) * (40.0 * np.sqrt(scale))
+                bg = np.clip(bg - track_dic - track_opd * 2.4, 0.0, 255.0)
 
         proj = self._project_worm_bbox(
             body_world, worm_width, x0, y0, scale, out_w, out_h,
@@ -741,7 +861,7 @@ class CelegansRenderer:
         bg[by0:by1, bx0:bx1] = np.clip(bg[by0:by1, bx0:bx1] + dic_delta, 0.0, 255.0)
         return bg
 
-    # ── Mode 1: myo-2::GFP Pharynx + Subtle Lipofuscin Gut Granules ──────
+    # ── Mode 1: Pan-Neuronal GFP (Nerve Ring + VNC + Commissures + Gut Autofl.) ──
 
     def render_gfp(
         self,
@@ -753,7 +873,7 @@ class CelegansRenderer:
         out_w: int,
         out_h: int,
     ) -> np.ndarray:
-        """Render myo-2::GFP pharyngeal epifluorescence frame (float32, 0..255)."""
+        """Render realistic pan-neuronal GFP + granular intestinal autofluorescence."""
         proj = self._project_worm_bbox(
             body_world, worm_width, x0, y0, scale, out_w, out_h,
             pad_px=max(2.5, 2.0 * scale),
@@ -769,53 +889,28 @@ class CelegansRenderer:
         aa = 0.85 / np.maximum(R_vp, 1.0)
         inside = _smoothstep(1.0 + aa, 1.0 - aa, abs_vn)
 
-        sig = np.zeros_like(u, dtype=np.float32)
+        # 1. Sharp yet optically PSF-softened pan-neuronal GFP (nerve-ring cluster,
+        #    amphid dendrites, ventral nerve cord, commissures, tail ganglia)
+        neu_sig = self._sample_atlas(self._neuron_atlas, u, vn) * inside
 
-        # ── 1. Crisp Glowing Bilobed myo-2::GFP Pharynx ──
-        r_ph = pharynx_radius_norm(u)
-        in_ph = (r_ph > 0.015) & (abs_vn < r_ph + 0.14)
-        if np.any(in_ph):
-            u_p = u[in_ph]
-            vn_p = vn[in_ph]
-            r_p = r_ph[in_ph]
-            rn_p = np.abs(vn_p) / np.maximum(r_p, 1e-4)
-            ph_aa = 0.85 / np.maximum(R_vp[in_ph] * r_p, 1.2)
-            ph_mask = _smoothstep(1.0 + ph_aa, 1.0 - ph_aa, rn_p)
+        # 2. Faint translucent worm body contour & subtle pharynx shadow
+        cuticle_glow = 12.0 * np.exp(-0.5 * ((abs_vn - 0.90) / 0.11) ** 2) * inside
+        soma_faint = 6.5 * np.sqrt(np.clip(1.0 - np.minimum(abs_vn, 1.0) ** 2, 0.0, 1.0)) * inside
 
-            # Cylindrical muscular thickness
-            wall = 0.38 + 0.62 * np.sqrt(np.clip(1.0 - np.minimum(rn_p, 1.0) ** 2, 0.0, 1.0))
-
-            # Axial expression: procorpus (~120), metacorpus (~205), isthmus (~110),
-            # intensely glowing spherical terminal bulb (~255)
-            expr = np.full_like(u_p, 118.0)
-            expr += 92.0 * np.exp(-0.5 * ((u_p - 0.114) / 0.019) ** 2)
-            expr += 150.0 * np.exp(-0.5 * ((u_p - 0.197) / 0.022) ** 2)
-            expr *= _smoothstep(0.010, 0.028, u_p)
-
-            # Dark unlabelled central pharyngeal lumen line
-            lumen_u = _smoothstep(0.016, 0.032, u_p) * _smoothstep(0.192, 0.175, u_p)
-            lumen_dip = 1.0 - 0.45 * np.exp(-0.5 * (vn_p / 0.080) ** 2) * lumen_u
-
-            # Crisp dark unlabelled central grinder notch inside spherical terminal bulb
-            du_g = (u_p - 0.197) / 0.0082
-            dv_g = vn_p / 0.26
-            grinder_notch = 1.0 - 0.90 * np.exp(-0.5 * (du_g * du_g + dv_g * dv_g))
-
-            sig[in_ph] = expr * wall * ph_mask * lumen_dip * grinder_notch
-
-        # ── 2. Delicate Autofluorescent Lipofuscin Gut Granules ──
+        # 3. Granular intestinal lipofuscin autofluorescence along translucent gut
         gfp_gut = self._sample_atlas(self._gfp_gut_atlas, u, vn)
-        gut_region = _smoothstep(0.210, 0.238, u)
-        soma_faint = 4.2 * np.sqrt(np.clip(1.0 - np.minimum(abs_vn, 1.0) ** 2, 0.0, 1.0))
-        sig = np.maximum(sig, (gfp_gut * gut_region + soma_faint) * inside)
+        gut_region = _smoothstep(0.215, 0.245, u) * _smoothstep(0.89, 0.82, u)
+        auto_sig = (gfp_gut * 0.95 * gut_region + cuticle_glow + soma_faint) * inside
+
+        sig = np.maximum(neu_sig, auto_sig) + np.minimum(neu_sig, auto_sig) * 0.25
 
         roi = np.zeros((bh, bw), dtype=np.float32)
         roi[py, px] = sig
 
         return self._paste_with_roi_bloom(
             roi, proj["bbox"], out_w, out_h,
-            sigma_near=max(2.2, 4.0 * np.sqrt(scale)), w_near=0.25,
-            sigma_far=max(6.0, 10.0 * np.sqrt(scale)), w_far=0.09,
+            sigma_near=max(2.0, 3.6 * np.sqrt(scale)), w_near=0.30,
+            sigma_far=max(6.5, 11.5 * np.sqrt(scale)), w_far=0.11,
         )
 
     # ── Mode 2: myo-3::mCherry Body-Wall Muscle Quadrants ────────────────
@@ -868,21 +963,21 @@ class CelegansRenderer:
         inner_mask = _smoothstep(-aa * 1.1, aa * 1.1 + 0.06, v_band)
         band_mask = outer_mask * inner_mask * axial_env
 
-        # Subtle oblique inter-cell boundaries between elongated spindle cells
-        # Primary oblique cell seams + softer counter-diagonal for diamond tapering
+        # Distinct oblique inter-cell clefts & elongated fibrous myofilament bundles
+        # (eliminates flat solid neon-pink fills!)
         vb_c = np.clip(v_band, 0.0, 1.0)
         d_main = phase_u + 0.45 * vb_c
         d_sub = phase_u - 0.45 * vb_c
         b_main = np.abs((d_main - np.floor(d_main)) - 0.5)
         b_sub = np.abs((d_sub - np.floor(d_sub)) - 0.5)
-        cleft_main = 0.54 + 0.46 * _smoothstep(0.02, 0.11, b_main)
-        cleft_sub = 0.76 + 0.24 * _smoothstep(0.02, 0.10, b_sub)
+        cleft_main = 0.28 + 0.72 * _smoothstep(0.03, 0.15, b_main)
+        cleft_sub = 0.58 + 0.42 * _smoothstep(0.03, 0.13, b_sub)
         cell_cleft = cleft_main * cleft_sub
 
-        # Subtle longitudinal quadrant cleft separating sub-dorsal / sub-ventral rows
-        row_split = 1.0 - 0.16 * np.exp(-0.5 * ((vb_c - 0.52) / 0.08) ** 2)
+        # Longitudinal quadrant cleft separating sub-dorsal / sub-ventral rows
+        row_split = 1.0 - 0.34 * np.exp(-0.5 * ((vb_c - 0.52) / 0.085) ** 2)
 
-        # Deterministic per-cell expression level
+        # Deterministic per-cell expression level + dark myocyte nuclear exclusion pocket
         cell_id = np.clip(np.floor(phase_u).astype(np.int32), 0, self._n_muscle_cells + 3)
         outer_row = vb_c > 0.52
         expr = np.where(
@@ -890,25 +985,27 @@ class CelegansRenderer:
             np.where(outer_row, self._muscle_expr_d[cell_id], self._muscle_expr_d2[cell_id]),
             np.where(outer_row, self._muscle_expr_v[cell_id], self._muscle_expr_v2[cell_id]),
         )
+        u_local = (phase_u - np.floor(phase_u)) - 0.5
+        v_local = np.where(outer_row, (vb_c - 0.74) / 0.16, (vb_c - 0.28) / 0.16)
+        nuc_hole = 1.0 - 0.48 * np.exp(-0.5 * ((u_local / 0.16) ** 2 + v_local ** 2))
 
-        # Oblique longitudinal myofibril / sarcomeric striations
+        # Fine fibrous sarcomeric myofibril striations (rich dynamic texture, not solid fill)
         side_sign = np.where(is_dorsal, 1.0, -1.0)
-        sarcomere = 1.0 + 0.14 * np.sin(
-            2.0 * np.pi * (u * 52.0 + side_sign * vb_c * 2.8)
+        sarcomere = 0.78 + 0.32 * np.sin(
+            2.0 * np.pi * (u * 68.0 + side_sign * vb_c * 3.2)
         )
-        # Fine longitudinal filament texture
-        filaments = 1.0 + 0.09 * np.sin(2.0 * np.pi * (vb_c * 3.5 + u * 6.0))
+        filaments = 0.75 + 0.35 * np.sin(2.0 * np.pi * (vb_c * 4.5 + u * 8.0))
 
-        # Brighter lateral flank edge from cylindrical viewing foreshortening
-        flank_profile = 0.68 + 0.44 * np.power(np.sin(np.pi * np.clip(vb_c, 0.0, 1.0) ** 0.72), 0.85)
+        # Translucent lateral flank taper
+        flank_profile = 0.48 + 0.62 * np.power(np.sin(np.pi * np.clip(vb_c, 0.0, 1.0) ** 0.75), 0.90)
 
         sig = (
-            195.0 * band_mask * cell_cleft * row_split
+            158.0 * band_mask * cell_cleft * row_split * nuc_hole
             * expr * sarcomere * filaments * flank_profile
         )
 
-        # Faint unlabelled interior haze (~3 ADU)
-        sig = np.maximum(sig, 3.0 * outer_mask * axial_env)
+        # Subtle unlabelled interior tissue glow (~4 ADU)
+        sig = np.maximum(sig, 4.0 * outer_mask * axial_env)
 
         roi = np.zeros((bh, bw), dtype=np.float32)
         roi[py, px] = sig
@@ -968,12 +1065,13 @@ class CelegansRenderer:
             noise = self._noise_pool[np.ix_(ys, xs)]
 
         if mode == 0:
-            read_std = 0.85
+            read_std = 0.90
             photon_k = 0.14
             f = f + noise * (read_std + photon_k * np.sqrt(np.maximum(f, 0.0)))
         else:
-            read_std = 0.95
+            # Subtle dark sCMOS read-noise floor (zero dead clipped black voids)
+            read_std = 1.65
             photon_k = 0.24
-            f = f + 0.8 + noise * (read_std + photon_k * np.sqrt(np.maximum(f, 0.0)))
+            f = f + 4.4 + noise * (read_std + photon_k * np.sqrt(np.maximum(f, 0.0)))
 
         return np.clip(f, 0.0, 255.0).astype(np.uint8)

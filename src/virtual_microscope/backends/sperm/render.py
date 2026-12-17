@@ -49,41 +49,45 @@ _THETA = np.linspace(0.0, 2.0 * np.pi, _N_HEAD_PTS, endpoint=False)
 _CT = np.cos(_THETA)
 _ST = np.sin(_THETA)
 
-# Pear / pyriform human sperm head contour: fuller anteriorly, gently
-# tapering toward the posterior basal plate / neck junction.
-_HEAD_TAPER = 1.0 + 0.11 * _CT - 0.05 * (_CT ** 2)
+# Pear / pyriform human sperm head contour: smoothly rounded anteriorly,
+# gently tapering toward the posterior basal plate / neck junction.
+_HEAD_TAPER = 1.0 + 0.13 * _CT - 0.06 * (_CT ** 2)
 _HEAD_U = 0.50 * _CT
 _HEAD_V = 0.50 * _ST * _HEAD_TAPER
 
-# Posterior post-acrosomal / nuclear base (~posterior 58% of head, darker)
+# Anterior acrosomal cap (~anterior 48% of head: bright phase-light crescent)
+_ACRO_U = 0.16 + 0.27 * _CT
+_ACRO_V = 0.37 * _ST * (1.0 - 0.12 * _CT)
+
+# Posterior post-acrosomal / chromatin base (~posterior 54% of head: phase-dark)
 _POST_U = -0.17 + 0.29 * _CT
-_POST_V = 0.39 * _ST * (1.0 + 0.10 * _CT)
+_POST_V = 0.40 * _ST * (1.0 + 0.12 * _CT)
 
-# Equatorial / anterior refractile core (brightens when head rolls edge-on)
-_GLINT_U = 0.06 + 0.22 * _CT
-_GLINT_V = 0.25 * _ST
+# Subtle equatorial / anterior refractile core (brightens when head rolls edge-on)
+_GLINT_U = 0.12 + 0.20 * _CT
+_GLINT_V = 0.24 * _ST
 
-# DAPI chromatin nucleus (posteriorly offset: acrosomal exclusion)
-_NUC_U = -0.13 + 0.32 * _CT
-_NUC_V = 0.39 * _ST * (1.0 + 0.08 * _CT)
-_NUC_CORE_U = -0.14 + 0.19 * _CT
-_NUC_CORE_V = 0.23 * _ST
+# DAPI chromatin nucleus (posteriorly offset: authentic acrosomal exclusion)
+_NUC_U = -0.14 + 0.31 * _CT
+_NUC_V = 0.38 * _ST * (1.0 + 0.08 * _CT)
+_NUC_CORE_U = -0.15 + 0.18 * _CT
+_NUC_CORE_V = 0.22 * _ST
 
-# Flagellum discretization: 28 points from neck (0) to tip (1)
-_N_TAIL_PTS = 28
+# Flagellum discretization: 36 points from neck (0) to tip (1) for silky traveling wave
+_N_TAIL_PTS = 36
 _TAIL_U = np.linspace(0.0, 1.0, _N_TAIL_PTS, dtype=np.float32)
-_TAIL_ENV = (_TAIL_U ** 1.25).astype(np.float32)
+_TAIL_ENV = (_TAIL_U ** 1.30).astype(np.float32)
 _TAIL_U2 = (_TAIL_U ** 2).astype(np.float32)
 
-# Tapered flagellum bands drawn back-to-front (faint tip -> sleek midpiece)
+# Tapered flagellum bands drawn back-to-front (ultra-fine tip -> thickened cylindrical midpiece)
 # (i0, i1, half_width_start_wpx, half_width_end_wpx, dark_val_u8, halo_val_u8)
 _TAIL_BANDS = (
-    (23, 27, 0.09, 0.04, 42, 0),     # end piece (tip)
-    (19, 24, 0.14, 0.09, 78, 0),     # end piece (proximal)
-    (14, 20, 0.18, 0.14, 118, 16),   # distal principal piece
-    (9, 15, 0.23, 0.18, 152, 32),    # mid principal piece
-    (5, 10, 0.28, 0.23, 182, 54),    # proximal principal piece
-    (0, 6, 0.38, 0.28, 224, 118),    # mitochondrial midpiece
+    (30, 35, 0.09, 0.04, 48, 0),     # fine end piece (tip)
+    (24, 31, 0.14, 0.09, 92, 8),     # distal principal piece
+    (18, 25, 0.19, 0.14, 128, 18),   # mid-distal principal piece
+    (12, 19, 0.24, 0.19, 160, 32),   # mid principal piece
+    (6, 13, 0.30, 0.24, 186, 54),    # proximal principal piece
+    (0, 7, 0.44, 0.32, 214, 140),    # sleek cylindrical mitochondrial midpiece
 )
 
 # Precomputed normalized half-width ramps for each band
@@ -127,15 +131,15 @@ def _ribbon_poly(pts: np.ndarray, normals: np.ndarray,
 class SpermRenderer:
     """Viewport-space phase-contrast and DAPI renderer for SpermSim."""
 
-    # Phase-contrast optical constants (8-bit gray scale, nominal exposure=50ms)
-    PHASE_BG = 166.0
-    PHASE_DARK_MAX = 82.0       # peak darkness (post-acrosomal base / rim)
-    PHASE_LIGHT_MAX = 48.0      # peak interior refractile brightness (edge-on)
-    PHASE_HALO_GAIN = 225.0     # bright white phase-contrast halo gain
+    # Authentic positive phase-contrast optical constants (mid-gray ~138 ADU)
+    PHASE_BG = 138.0
+    PHASE_DARK_MAX = 82.0       # peak darkness (post-acrosomal base / rim / midpiece)
+    PHASE_LIGHT_MAX = 64.0      # peak interior acrosomal cap & refractile head flash
+    PHASE_HALO_GAIN = 210.0     # crisp bright white Zernike phase-contrast halo gain
 
     # DAPI fluorescence constants (pre-_apply_exposure; nominal exp=50 -> 0.5x)
-    DAPI_BG = 4.0
-    DAPI_PEAK = 230.0
+    DAPI_BG = 3.5
+    DAPI_PEAK = 220.0
 
     def __init__(self, seed: int = 42):
         self._seed = int(seed)
@@ -182,7 +186,7 @@ class SpermRenderer:
         xn = (xx - w * 0.5) / (w * 0.5)
         yn = (yy - h * 0.5) / (h * 0.5)
         r2 = (xn - self._illum_cx) ** 2 + (yn - self._illum_cy) ** 2
-        illum = (1.03 - 0.085 * r2 + 0.016 * (xn * 0.7 - yn * 0.5)).astype(np.float32)
+        illum = (1.015 - 0.045 * r2 + 0.010 * (xn * 0.7 - yn * 0.5)).astype(np.float32)
         self._illum_cache[shape] = illum
         return illum
 
@@ -236,59 +240,56 @@ class SpermRenderer:
         h, w = shape
         ox, oy = origin
         fluid = self._sample_world_tile("fluid", origin, scale, shape)
-        img = (self.PHASE_BG + 1.5 * fluid).astype(np.float32)
+        img = (self.PHASE_BG + 1.0 * fluid).astype(np.float32)
         extra = np.zeros((h, w), dtype=np.float32)
 
-        # 1. Background round cells (immature germ cells / leukocytes):
-        #    slightly defocused circular bodies with granular pale center,
-        #    darker rim, and soft phase halo.
+        # 1. Sparse faint out-of-focus seminal specs (subtle low-contrast, never cartoon rings)
         rc = getattr(sim, "_round_cells", None)
         if rc is not None and len(rc):
             rc_dark = np.zeros((h, w), np.uint8)
-            rc_core = np.zeros((h, w), np.uint8)
             rc_extra = np.zeros((h, w), np.uint8)
             any_rc = False
             for x, y, r, alpha in rc:
                 px = (x - ox) * scale
                 py = (y - oy) * scale
                 rp = r * scale
-                if -rp * 3 < px < w + rp * 3 and -rp * 3 < py < h + rp * 3 and rp >= 1.0:
+                if -rp * 3 < px < w + rp * 3 and -rp * 3 < py < h + rp * 3 and rp >= 0.8:
                     any_rc = True
                     ctr = (int(round(px * _SHIFT_MUL)), int(round(py * _SHIFT_MUL)))
                     rad_o = max(1, int(round(rp * _SHIFT_MUL)))
-                    rad_i = max(1, int(round(rp * 0.66 * _SHIFT_MUL)))
-                    cv2.circle(rc_dark, ctr, rad_o, int(round(205 * alpha)),
+                    cv2.circle(rc_dark, ctr, rad_o, int(round(160 * alpha)),
                                -1, lineType=cv2.LINE_AA, shift=_SHIFT)
-                    cv2.circle(rc_core, ctr, rad_i, int(round(235 * alpha)),
-                               -1, lineType=cv2.LINE_AA, shift=_SHIFT)
-                    cv2.circle(rc_extra, ctr, rad_o, int(round(190 * alpha)),
+                    cv2.circle(rc_extra, ctr, rad_o, int(round(130 * alpha)),
                                -1, lineType=cv2.LINE_AA, shift=_SHIFT)
             if any_rc:
-                tex = self._sample_world_tile("chromatin", origin, scale, shape)
-                sig_rc = max(0.8, 0.80 * scale)
+                sig_rc = max(1.5, 1.8 * scale)
                 d_f = blur(rc_dark.astype(np.float32) * (1.0 / 255.0), sig_rc)
-                c_f = blur(rc_core.astype(np.float32) * (1.0 / 255.0), sig_rc * 0.72)
-                e_f = blur(rc_extra.astype(np.float32) * (1.0 / 255.0), sig_rc * 0.60)
-                img -= 36.0 * d_f
-                img += 50.0 * c_f * (1.0 + 0.16 * tex)
-                extra += 0.58 * e_f
+                e_f = blur(rc_extra.astype(np.float32) * (1.0 / 255.0), sig_rc * 0.85)
+                img -= 20.0 * d_f
+                extra += 0.32 * e_f
 
-        # 2. Tiny micro-debris specks (sharp dark dust + soft defocused specks)
+        # 2. Tiny seminal micro-debris specks (sharp dark dust, soft specs, & few refractile bright dots)
         debris = getattr(sim, "_debris", None)
         if debris is not None and len(debris):
             sharp = np.zeros((h, w), np.uint8)
             soft = np.zeros((h, w), np.uint8)
+            bright = np.zeros((h, w), np.uint8)
             any_sharp = False
             any_soft = False
-            for x, y, r, darkness, is_soft in debris:
+            any_bright = False
+            for idx_d, (x, y, r, darkness, is_soft) in enumerate(debris):
                 px = (x - ox) * scale
                 py = (y - oy) * scale
                 rp = r * scale
                 if -rp * 3 < px < w + rp * 3 and -rp * 3 < py < h + rp * 3:
                     ctr = (int(round(px * _SHIFT_MUL)), int(round(py * _SHIFT_MUL)))
-                    rad = max(2, int(round(max(rp, 0.45) * _SHIFT_MUL)))
+                    rad = max(2, int(round(max(rp, 0.35) * _SHIFT_MUL)))
                     val = int(np.clip(round(darkness * 255.0), 30, 255))
-                    if is_soft > 0.5:
+                    if idx_d % 7 == 0:
+                        cv2.circle(bright, ctr, rad, val, -1,
+                                   lineType=cv2.LINE_AA, shift=_SHIFT)
+                        any_bright = True
+                    elif is_soft > 0.5:
                         cv2.circle(soft, ctr, rad, val, -1,
                                    lineType=cv2.LINE_AA, shift=_SHIFT)
                         any_soft = True
@@ -297,13 +298,16 @@ class SpermRenderer:
                                    lineType=cv2.LINE_AA, shift=_SHIFT)
                         any_sharp = True
             if any_sharp:
-                sf = blur(sharp.astype(np.float32) * (1.0 / 255.0), max(0.35, 0.28 * scale))
-                img -= 44.0 * sf
-                extra += 0.35 * sf
+                sf = blur(sharp.astype(np.float32) * (1.0 / 255.0), max(0.32, 0.25 * scale))
+                img -= 48.0 * sf
+                extra += 0.30 * sf
             if any_soft:
-                df = blur(soft.astype(np.float32) * (1.0 / 255.0), max(0.9, 1.0 * scale))
-                img -= 24.0 * df
-                extra += 0.25 * df
+                df = blur(soft.astype(np.float32) * (1.0 / 255.0), max(1.0, 1.15 * scale))
+                img -= 22.0 * df
+                extra += 0.20 * df
+            if any_bright:
+                bf = blur(bright.astype(np.float32) * (1.0 / 255.0), max(0.40, 0.35 * scale))
+                img += 68.0 * bf
 
         self._bg_cache = (key, img, extra)
         return img, extra
@@ -464,11 +468,14 @@ class SpermRenderer:
                                           thickness=1, lineType=cv2.LINE_AA,
                                           shift=_SHIFT)
 
-            # 2. Pyriform head: translucent anterior acrosomal cap, crisp dark
-            #    membrane rim, dark chromatin-dense post-acrosomal base, and
-            #    edge-on refractile sheen (drawn over neck so zero overlap blob)
+            # 2. Pyriform head: phase-bright translucent anterior acrosomal cap,
+            #    crisp dark plasma membrane rim, phase-dark post-acrosomal cup,
+            #    and edge-on refractile sheen (drawn over neck cleanly)
             body_poly = self._transform_poly(
                 _HEAD_U, _HEAD_V, cx, cy, cos_h, sin_h, hlen_px, hwid_px
+            )
+            acro_poly = self._transform_poly(
+                _ACRO_U, _ACRO_V, cx, cy, cos_h, sin_h, hlen_px, hwid_px
             )
             post_poly = self._transform_poly(
                 _POST_U, _POST_V, cx, cy, cos_h, sin_h, hlen_px, hwid_px
@@ -477,24 +484,26 @@ class SpermRenderer:
                 _GLINT_U, _GLINT_V, cx, cy, cos_h, sin_h, hlen_px, hwid_px
             )
 
-            # Lighter translucent anterior fill (overwrites neck base cleanly)
-            acro_dark = int(round(88.0 - 24.0 * edge))
-            # Crisp darker membrane outline around entire head (like real phase!)
-            rim_dark = int(round(192.0 - 20.0 * edge))
-            # Dense dark post-acrosomal / nuclear cup
-            post_dark = int(round(238.0 - 38.0 * edge))
-            # Refractile phase-halo source (stronger when tumbling edge-on)
-            extra_val = int(np.clip(round(192.0 + 63.0 * edge), 0, 255))
-            # Interior refractile sheen: subtle anterior gloss flat-on, strong
-            # bright "head flashing" when tumbling edge-on
-            glint_val = int(np.clip(round(255.0 * (0.16 + 0.84 * (edge ** 1.25))), 0, 255))
+            # Clear anterior head interior so acrosomal cap reads brighter than background
+            acro_dark = int(round(28.0 - 14.0 * edge))
+            # Crisp thin dark membrane contour around entire head
+            rim_dark = int(round(168.0 - 18.0 * edge))
+            # Dense phase-dark post-acrosomal / chromatin cup (rear half of head)
+            post_dark = int(round(206.0 - 28.0 * edge))
+            # Refractile phase-halo source (head + midpiece get tight bright halo)
+            extra_val = int(np.clip(round(200.0 + 55.0 * edge), 0, 255))
+            # Bright anterior acrosomal cap + edge-on refractile head flash
+            acro_light = int(np.clip(round(132.0 + 75.0 * edge), 0, 255))
+            glint_val = int(np.clip(round(255.0 * (0.48 + 0.52 * (edge ** 1.15))), 0, 255))
 
             cv2.fillPoly(dark_u8, [body_poly], acro_dark,
+                         lineType=cv2.LINE_AA, shift=_SHIFT)
+            cv2.fillPoly(dark_u8, [post_poly], post_dark,
                          lineType=cv2.LINE_AA, shift=_SHIFT)
             cv2.polylines(dark_u8, [body_poly], True, rim_dark,
                           thickness=rim_thick, lineType=cv2.LINE_AA,
                           shift=_SHIFT)
-            cv2.fillPoly(dark_u8, [post_poly], post_dark,
+            cv2.fillPoly(light_u8, [acro_poly], acro_light,
                          lineType=cv2.LINE_AA, shift=_SHIFT)
             cv2.fillPoly(light_u8, [glint_poly], glint_val,
                          lineType=cv2.LINE_AA, shift=_SHIFT)
@@ -545,10 +554,10 @@ class SpermRenderer:
                 img += s_delta
                 extra = np.maximum(extra, s_extra)
 
-        # Physical gradient-derived bright white phase-contrast halo:
-        # strictly positive outside refractile edges, zero inside heads
+        # Physical gradient-derived tight bright white Zernike phase-contrast halo:
+        # hugs head & midpiece cleanly without foggy bloat
         if vis or len(getattr(sim, "_round_cells", ())):
-            halo_sig = max(1.20, 1.65 * scale)
+            halo_sig = max(1.05, 1.38 * scale)
             halo = np.clip(blur(extra, halo_sig) - extra, 0.0, None)
             img += self.PHASE_HALO_GAIN * halo
 
@@ -613,23 +622,23 @@ class SpermRenderer:
             cv2.fillPoly(target, [core_poly], core_v,
                          lineType=cv2.LINE_AA, shift=_SHIFT)
 
-        sig_base = max(0.42, 0.45 * min(scale, 3.0))
+        sig_base = max(0.38, 0.38 * min(scale, 3.0))
         field = np.zeros((h, w), dtype=np.float32)
         if has_sharp:
             field += blur(nuc_sharp.astype(np.float32) * (1.0 / 255.0), sig_base)
         if has_defoc:
-            field += 0.82 * blur(
-                nuc_defoc.astype(np.float32) * (1.0 / 255.0), max(0.95, 0.85 * scale)
+            field += 0.80 * blur(
+                nuc_defoc.astype(np.float32) * (1.0 / 255.0), max(0.90, 0.80 * scale)
             )
 
-        sig = field * (self.DAPI_PEAK * 1.15)
+        sig = field * (self.DAPI_PEAK * 1.12)
 
         if scale >= 1.5:
             chr_tex = self._sample_world_tile("chromatin", origin, scale, shape)
             sig *= (1.0 + 0.08 * chr_tex)
 
-        # Subtle widefield out-of-focus fluorescence haze
-        sig += 0.055 * blur(sig, max(2.0, 2.8 * scale))
+        # Subtle tight widefield fluorescence halo (no bloated smudge!)
+        sig += 0.032 * blur(sig, max(1.8, 2.2 * scale))
 
         # Apply epi-illumination falloff ONLY to fluorescence emission (not dark
         # camera baseline!) so background never shows uint8 quantization rings.

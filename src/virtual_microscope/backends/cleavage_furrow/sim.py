@@ -58,8 +58,8 @@ from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 
 _TEX_WORLD_PX = 128.0        # periodic tile side in world pixels
 _TEX_BASE_RES = 3.0          # base generation resolution (px per world px)
-_BASE_TILES: tuple[np.ndarray, np.ndarray] | None = None
-_SCALED_TILES: dict[float, tuple[np.ndarray, np.ndarray]] = {}
+_BASE_TILES: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+_SCALED_TILES: dict[float, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
 
 def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
@@ -79,8 +79,8 @@ def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
     return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
-def _get_texture_tiles(scale: float) -> tuple[np.ndarray, np.ndarray]:
-    """Return cached (fine, coarse) periodic zero-mean unit-std float32 tiles
+def _get_texture_tiles(scale: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return cached (fine, coarse, dic_vesicles) periodic float32 tiles
     resampled to ``scale`` output px per world px."""
     global _BASE_TILES
     if _BASE_TILES is None:
@@ -97,19 +97,48 @@ def _get_texture_tiles(scale: float) -> tuple[np.ndarray, np.ndarray]:
             t = (t - t.mean()) / (t.std() + 1e-6)
             return t.astype(np.float32)
 
-        # Fine cytoplasmic granules (~0.48 world px) & medium vesicles (~1.5 world px)
-        _BASE_TILES = (_make_tile(0.48), _make_tile(1.5))
+        fine_b = _make_tile(0.45)
+        coarse_b = _make_tile(1.45)
+
+        # Periodic glistening DIC micro-vesicles (bright upper-left, dark lower-right)
+        ves = np.zeros((n, n), dtype=np.float32)
+        n_dots = 980
+        xs = rng.uniform(0, n, n_dots)
+        ys = rng.uniform(0, n, n_dots)
+        rs = rng.uniform(0.24, 0.82, n_dots) * _TEX_BASE_RES
+        amps = rng.uniform(0.40, 1.0, n_dots)
+        for vx, vy, vr, va in zip(xs, ys, rs, amps):
+            for ox in (-n, 0, n):
+                for oy in (-n, 0, n):
+                    cx, cy = vx + ox, vy + oy
+                    if -vr - 2 < cx < n + vr + 2 and -vr - 2 < cy < n + vr + 2:
+                        cv2.circle(
+                            ves,
+                            (int(round(cx * 4)), int(round(cy * 4))),
+                            max(1, int(round(vr * 4))),
+                            float(va), -1, lineType=cv2.LINE_AA, shift=2,
+                        )
+        ves = cv2.GaussianBlur(ves, (0, 0), 0.65)
+        # Directional DIC shear gradient: bright upper-left, dark lower-right
+        dic_ves = (
+            np.roll(np.roll(ves, shift=-1, axis=0), shift=-1, axis=1)
+            - np.roll(np.roll(ves, shift=1, axis=0), shift=1, axis=1)
+        )
+        dic_ves = (dic_ves / (dic_ves.std() + 1e-6)).astype(np.float32)
+
+        _BASE_TILES = (fine_b, coarse_b, dic_ves)
 
     key = round(float(scale), 3)
-    pair = _SCALED_TILES.get(key)
-    if pair is None:
+    triple = _SCALED_TILES.get(key)
+    if triple is None:
         n_out = max(16, int(round(_TEX_WORLD_PX * scale)))
         interp = cv2.INTER_AREA if scale < _TEX_BASE_RES else cv2.INTER_LINEAR
-        fine = cv2.resize(_BASE_TILES[0], (n_out, n_out), interpolation=interp)
-        coarse = cv2.resize(_BASE_TILES[1], (n_out, n_out), interpolation=interp)
-        pair = (fine.astype(np.float32), coarse.astype(np.float32))
-        _SCALED_TILES[key] = pair
-    return pair
+        fine = cv2.resize(_BASE_TILES[0], (n_out, n_out), interpolation=interp).astype(np.float32)
+        coarse = cv2.resize(_BASE_TILES[1], (n_out, n_out), interpolation=interp).astype(np.float32)
+        dic_v = cv2.resize(_BASE_TILES[2], (n_out, n_out), interpolation=interp).astype(np.float32)
+        triple = (fine, coarse, dic_v)
+        _SCALED_TILES[key] = triple
+    return triple
 
 
 class CleavageFurrowSim(SimBase):
@@ -128,20 +157,19 @@ class CleavageFurrowSim(SimBase):
     continuous = False
     _default_temperature = 20.0
 
-    # Phase-contrast optical parameters (neutral mid-gray background so both
-    # dark cortical rims / granules and bright refractive halos have full range)
-    _PHASE_BG = 148.0
-    _PHASE_THICK = 18.0
-    _PHASE_CORTEX = 45.0
-    _PHASE_HALO = 152.0
-    _PHASE_GRANULE = 26.0
-    _PHASE_MOTTLE = 9.5
-    _PHASE_NUC_LIGHT = 19.0
-    _PHASE_NUC_RIM = 14.0
-    _PHASE_NUCLEOLUS = 22.0
-    _PHASE_SPINDLE = 10.0
-    _PHASE_MIDBODY = 58.0
-    _HALO_WORLD_PX = 1.9
+    # DIC / brightfield live-cell optical parameters (matching 40x mammalian cytokinesis)
+    _PHASE_BG = 166.0
+    _PHASE_THICK = 22.0
+    _PHASE_CORTEX = 64.0
+    _PHASE_HALO = 128.0
+    _PHASE_GRANULE = 16.0
+    _PHASE_MOTTLE = 7.5
+    _PHASE_NUC_LIGHT = 14.0
+    _PHASE_NUC_RIM = 11.0
+    _PHASE_NUCLEOLUS = 18.0
+    _PHASE_SPINDLE = 16.0
+    _PHASE_MIDBODY = 56.0
+    _HALO_WORLD_PX = 2.1
 
     def __init__(
         self,
@@ -253,8 +281,68 @@ class CleavageFurrowSim(SimBase):
         self._bead_p2 = vis_rng.uniform(0.0, 2.0 * np.pi, n_cells).astype(np.float32)
         # Off-center nucleolus offsets inside each daughter nucleus
         self._nucleolus_off = vis_rng.uniform(-0.28, 0.28, (n_cells, 2, 2)).astype(np.float32)
+
+        # Polar cortical blebs per dividing cell (4 dynamic blebs on polar arcs)
+        # Each bleb: (lobe_sgn in {-1, +1}, polar_angle_offset, max_radius_frac, phase, freq)
+        n_blebs = 5
+        self._bleb_lobe = vis_rng.choice([-1.0, 1.0], size=(n_cells, n_blebs)).astype(np.float32)
+        self._bleb_ang = vis_rng.uniform(-1.08, 1.08, size=(n_cells, n_blebs)).astype(np.float32)
+        self._bleb_rad = vis_rng.uniform(0.11, 0.19, size=(n_cells, n_blebs)).astype(np.float32)
+        self._bleb_phase = vis_rng.uniform(0.0, 2.0 * np.pi, size=(n_cells, n_blebs)).astype(np.float32)
+        self._bleb_freq = vis_rng.uniform(0.16, 0.30, size=(n_cells, n_blebs)).astype(np.float32)
+
+        # Spread flat interphase mammalian monolayer in background (visual context only!)
+        # Placed cleanly in the glass substrate outside dividing cells' mitotic retraction zones.
+        grid_step = 62.0
+        gx_vals = np.arange(14.0, world_size + 24.0, grid_step)
+        gy_vals = np.arange(14.0, world_size + 24.0, grid_step)
+        bg_cells = []
+        for gy0 in gy_vals:
+            for gx0 in gx_vals:
+                bx = float(gx0 + vis_rng.uniform(-18.0, 18.0))
+                by = float(gy0 + vis_rng.uniform(-18.0, 18.0))
+                # Skip monolayer seed right underneath a dividing cell center
+                if n_cells > 0:
+                    d_div = np.hypot(self._mother_cx - bx, self._mother_cy - by)
+                    if float(np.min(d_div - self._R_equator)) < 16.0:
+                        continue
+                # Create 22-vertex irregular scalloped spread polygon (HeLa/NRK-like)
+                n_v = 22
+                angs = np.linspace(0.0, 2.0 * np.pi, n_v, endpoint=False)
+                major = float(vis_rng.uniform(32.0, 48.0))
+                minor = major * float(vis_rng.uniform(0.55, 0.85))
+                rot = float(vis_rng.uniform(0.0, np.pi))
+                p1 = float(vis_rng.uniform(0.0, 2.0 * np.pi))
+                p2 = float(vis_rng.uniform(0.0, 2.0 * np.pi))
+                p3 = float(vis_rng.uniform(0.0, 2.0 * np.pi))
+                mod = (
+                    1.0
+                    + 0.16 * np.sin(3.0 * angs + p1)
+                    + 0.11 * np.cos(5.0 * angs + p2)
+                    + 0.06 * np.sin(7.0 * angs + p3)
+                )
+                lx = major * mod * np.cos(angs)
+                ly = minor * mod * np.sin(angs)
+                cr, sr = np.cos(rot), np.sin(rot)
+                vx = (bx + cr * lx - sr * ly).astype(np.float32)
+                vy = (by + sr * lx + cr * ly).astype(np.float32)
+                # Interphase nucleus + 2-3 small nucleoli
+                nuc_rx = float(vis_rng.uniform(10.5, 14.5))
+                nuc_ry = nuc_rx * float(vis_rng.uniform(0.65, 0.86))
+                n_nl = int(vis_rng.integers(2, 4))
+                nls = [
+                    (
+                        float(vis_rng.uniform(-0.42, 0.42) * nuc_rx),
+                        float(vis_rng.uniform(-0.42, 0.42) * nuc_ry),
+                        float(vis_rng.uniform(1.5, 2.6)),
+                    )
+                    for _ in range(n_nl)
+                ]
+                bg_cells.append((bx, by, rot, vx, vy, nuc_rx, nuc_ry, nls))
+        self._bg_monolayer = bg_cells
+
         # Subtle static substrate debris in phase-contrast (x, y, radius, amp)
-        n_debris = 30
+        n_debris = 36
         self._debris = np.column_stack([
             vis_rng.uniform(10.0, world_size - 10.0, n_debris),
             vis_rng.uniform(10.0, world_size - 10.0, n_debris),
@@ -374,14 +462,118 @@ class CleavageFurrowSim(SimBase):
     def _debris_layers(
         self, origin_x: float, origin_y: float, scale: float, H: int, W: int
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Cached (bf_base, extra_base) substrate debris layers for current FOV."""
+        """Cached static substrate + spread interphase monolayer + debris for current FOV."""
         key = (round(origin_x, 3), round(origin_y, 3), round(scale, 4), H, W)
         if self._debris_cache is not None and self._debris_cache[0] == key:
             return self._debris_cache[1], self._debris_cache[2]
 
-        bf_base = np.full((H, W), self._PHASE_BG, dtype=np.float32)
-        extra_base = np.zeros((H, W), dtype=np.float32)
-        dbr = np.zeros((H, W), dtype=np.float32)
+        f32 = np.float32
+        bf_base = np.full((H, W), self._PHASE_BG, dtype=f32)
+        extra_base = np.zeros((H, W), dtype=f32)
+
+        # ── Spread flat interphase mammalian monolayer (authentic DIC context) ─
+        tile_fine, tile_coarse, tile_dic = _get_texture_tiles(scale)
+        n_t = tile_fine.shape[0]
+        ox_px = int(round(origin_x * scale))
+        oy_px = int(round(origin_y * scale))
+        ix = (np.arange(W) + ox_px) % n_t
+        iy = (np.arange(H) + oy_px) % n_t
+        tf_full = tile_fine[iy[:, None], ix[None, :]]
+        tc_full = tile_coarse[iy[:, None], ix[None, :]]
+        td_full = tile_dic[iy[:, None], ix[None, :]]
+
+        if getattr(self, "_bg_monolayer", None):
+            mono_u8 = np.zeros((H, W), dtype=np.uint8)
+            nuc_u8 = np.zeros((H, W), dtype=np.uint8)
+            nuc_rim_u8 = np.zeros((H, W), dtype=np.uint8)
+            nl_u8 = np.zeros((H, W), dtype=np.uint8)
+            peri_u8 = np.zeros((H, W), dtype=np.uint8)
+
+            pad_m = 64.0 * scale
+            for bx, by, rot, vx, vy, nrx, nry, nls in self._bg_monolayer:
+                px = (bx - origin_x) * scale
+                py = (by - origin_y) * scale
+                if px < -pad_m or px > W + pad_m or py < -pad_m or py > H + pad_m:
+                    continue
+                poly = np.rint(np.column_stack([
+                    (vx - origin_x) * scale,
+                    (vy - origin_y) * scale,
+                ])).astype(np.int32)
+                cv2.fillPoly(mono_u8, [poly], 220, lineType=cv2.LINE_AA)
+
+                ctr = (int(round(px)), int(round(py)))
+                ang_deg = float(np.degrees(rot))
+                ax_n = (max(2, int(round(nrx * scale))), max(2, int(round(nry * scale))))
+                ax_p = (max(3, int(round(nrx * 2.1 * scale))), max(3, int(round(nry * 2.1 * scale))))
+                cv2.ellipse(peri_u8, ctr, ax_p, ang_deg, 0, 360, 220, -1, lineType=cv2.LINE_AA)
+                cv2.ellipse(nuc_u8, ctr, ax_n, ang_deg, 0, 360, 220, -1, lineType=cv2.LINE_AA)
+                cv2.ellipse(nuc_rim_u8, ctr, ax_n, ang_deg, 0, 360, 220, max(1, int(round(0.85 * scale))), lineType=cv2.LINE_AA)
+
+                cr, sr = np.cos(rot), np.sin(rot)
+                for nlx, nly, nlr in nls:
+                    nx_p = px + (cr * nlx - sr * nly) * scale
+                    ny_p = py + (sr * nlx + cr * nly) * scale
+                    cv2.circle(
+                        nl_u8,
+                        (int(round(nx_p * 4)), int(round(ny_p * 4))),
+                        max(1, int(round(nlr * scale * 4))),
+                        220, -1, lineType=cv2.LINE_AA, shift=2,
+                    )
+
+            # Carve natural mitotic rounding retraction spaces around dividing cells
+            clear_u8 = np.zeros((H, W), dtype=np.uint8)
+            for i in range(self.n_cells):
+                mx = (float(self._mother_cx[i]) - origin_x) * scale
+                my = (float(self._mother_cy[i]) - origin_y) * scale
+                r_clr = float(self._R_equator[i]) * 1.48 * scale
+                if -r_clr - 4 < mx < W + r_clr + 4 and -r_clr - 4 < my < H + r_clr + 4:
+                    ang_d = float(np.degrees(float(self._division_axis[i])))
+                    cv2.ellipse(
+                        clear_u8,
+                        (int(round(mx)), int(round(my))),
+                        (max(2, int(round(r_clr * 1.24))), max(2, int(round(r_clr * 0.96)))),
+                        ang_d, 0, 360, 255, -1, lineType=cv2.LINE_AA,
+                    )
+            clear_f = _fast_blur(clear_u8.astype(f32) * (1.0 / 255.0), min(3.2, max(1.4, 2.0 * scale)))
+            keep = np.clip(1.0 - clear_f, 0.0, 1.0)
+
+            edge_sig = min(1.5, max(0.65, 0.72 * scale))
+            mono_raw = _fast_blur(mono_u8.astype(f32) * (1.0 / 255.0), edge_sig) * keep
+            # Smooth DIC optical relief bevel (bright upper-left, dark lower-right)
+            sh = max(1, min(3, int(round(1.1 * scale))))
+            mono_dic = (
+                np.roll(np.roll(mono_raw, shift=-sh, axis=0), shift=-sh, axis=1)
+                - np.roll(np.roll(mono_raw, shift=sh, axis=0), shift=sh, axis=1)
+            )
+            peri_f = _fast_blur(peri_u8.astype(f32) * (1.0 / 255.0), min(5.0, max(2.0, 3.0 * scale))) * mono_raw
+            nuc_f = _fast_blur(nuc_u8.astype(f32) * (1.0 / 255.0), min(1.8, max(0.8, 1.0 * scale))) * keep
+            nuc_r = _fast_blur(nuc_rim_u8.astype(f32) * (1.0 / 255.0), min(1.2, max(0.50, 0.58 * scale))) * keep
+            nl_f = _fast_blur(nl_u8.astype(f32) * (1.0 / 255.0), min(1.2, max(0.50, 0.58 * scale))) * keep
+
+            nuc_dic = (
+                np.roll(np.roll(nuc_f, shift=-sh, axis=0), shift=-sh, axis=1)
+                - np.roll(np.roll(nuc_f, shift=sh, axis=0), shift=sh, axis=1)
+            )
+            nl_dic = (
+                np.roll(np.roll(nl_f, shift=-1, axis=0), shift=-1, axis=1)
+                - np.roll(np.roll(nl_f, shift=1, axis=0), shift=1, axis=1)
+            )
+
+            # Interphase cytoplasm: delicate textured gray sheet with fine perinuclear DIC granules
+            gran_mask = np.clip(mono_raw * (0.42 + 0.90 * peri_f) * (1.0 - 0.80 * nuc_f), 0.0, 1.0)
+            bf_base += (
+                -6.5 * mono_raw
+                + 30.0 * mono_dic
+                + 9.5 * td_full * gran_mask
+                + (4.5 * tf_full + 3.8 * tc_full) * mono_raw * (1.0 - 0.65 * nuc_f)
+                + 8.5 * nuc_f
+                + 18.0 * nuc_dic
+                - 11.5 * nuc_r
+                - 12.5 * nl_f
+                + 15.0 * nl_dic
+            )
+
+        dbr = np.zeros((H, W), dtype=f32)
         has_dbr = False
         for dx, dy, dr, amp in self._debris:
             px = (dx - origin_x) * scale
@@ -400,8 +592,8 @@ class CleavageFurrowSim(SimBase):
                 has_dbr = True
         if has_dbr:
             dbr_s = _fast_blur(dbr, max(0.35, 0.35 * scale))
-            bf_base -= 16.0 * dbr_s
-            extra_base += 0.22 * dbr_s
+            bf_base -= 14.0 * dbr_s
+            extra_base += 0.16 * dbr_s
         self._debris_cache = (key, bf_base, extra_base)
         return bf_base, extra_base
 
@@ -432,10 +624,11 @@ class CleavageFurrowSim(SimBase):
         W: int,
         tile_fine: np.ndarray,
         tile_coarse: np.ndarray,
+        tile_dic: np.ndarray,
         need_bf_internals: bool,
     ):
-        """Evaluate local tight-AABB SDF, 3D thickness dome, nuclei, and
-        textures for cell ``i`` directly in camera pixels (float32, trig-free)."""
+        """Evaluate local tight-AABB SDF (including dynamic polar cortical blebs),
+        3D thickness dome, nuclei, and DIC textures for cell ``i``."""
         R, rr, r_L, d, k, completed = self._cell_lobe_params(i)
         cx = float(self._mother_cx[i])
         cy = float(self._mother_cy[i])
@@ -445,11 +638,11 @@ class CleavageFurrowSim(SimBase):
         eq_y = ax_x
         asym = float(self._asymmetry[i])
 
-        # Tight oriented bounding box projected onto world X/Y
+        # Tight oriented bounding box projected onto world X/Y (pad for polar blebs)
         furrow_x = cx + asym * ax_x
         furrow_y = cy + asym * ax_y
-        half_len = d + r_L + 3.0
-        half_wid = r_L + 3.0
+        half_len = d + r_L + 6.5
+        half_wid = r_L + 6.5
         hx = half_len * abs(ax_x) + half_wid * abs(eq_x)
         hy = half_len * abs(ax_y) + half_wid * abs(eq_y)
 
@@ -527,6 +720,26 @@ class CleavageFurrowSim(SimBase):
             min_gnorm = np.float32(max(0.14, rr / max(d + r_L, 1.0)))
             sdf_e = sdf_raw / np.maximum(gnorm, min_gnorm)
 
+        # Dynamic polar cortical blebs in brightfield (hallmark of live mammalian anaphase/telophase)
+        sdf_body = sdf_e
+        if need_bf_internals:
+            t_now = float(self._time)
+            kb = np.float32(1.4)
+            for b in range(self._bleb_lobe.shape[1]):
+                breath = 0.55 + 0.45 * float(np.sin(t_now * float(self._bleb_freq[i, b]) + float(self._bleb_phase[i, b])))
+                rb = float(self._bleb_rad[i, b]) * r_L * (0.45 + 0.65 * breath)
+                if rb < 0.9:
+                    continue
+                sgn = float(self._bleb_lobe[i, b])
+                ang_b = float(self._bleb_ang[i, b])
+                # Center just slightly inside the polar rim so bleb protrudes smoothly
+                dist_b = r_L - 0.12 * rb
+                bs = np.float32(sgn * (d + dist_b * float(np.cos(ang_b))))
+                bt = np.float32(dist_b * float(np.sin(ang_b)))
+                db = np.sqrt((s_rel - bs) ** 2 + (t - bt) ** 2 + np.float32(1e-5)) - np.float32(rb)
+                hb = np.clip(np.float32(0.5) + np.float32(0.5 / 1.4) * (sdf_e - db), np.float32(0.0), np.float32(1.0))
+                sdf_e = sdf_e * (np.float32(1.0) - hb) + db * hb - kb * hb * (np.float32(1.0) - hb)
+
         # Sub-pixel AA mask and exact 3D spherical dome optical thickness T
         mask = np.clip(
             np.float32(0.5) - sdf_e * np.float32(scale),
@@ -542,7 +755,7 @@ class CleavageFurrowSim(SimBase):
         r_nuc = (0.31 + 0.09 * prog) * r_L
         inv_rn_s2 = np.float32(1.0 / ((r_nuc * (0.80 + 0.20 * prog)) ** 2))
         inv_rn_t2 = np.float32(1.0 / (r_nuc * r_nuc))
-        nuc_vis = np.float32(0.42 + 0.58 * prog)
+        nuc_vis = np.float32(0.35 + 0.65 * prog)
 
         t_rn2 = t2 * inv_rn_t2
         rn1_2 = (s_rel + d_nuc) ** 2 * inv_rn_s2 + t_rn2
@@ -551,11 +764,9 @@ class CleavageFurrowSim(SimBase):
         nuc_mask = np.sqrt(np.maximum(np.float32(0.0), np.float32(1.0) - rn2)) * (mask * nuc_vis)
 
         if need_bf_internals:
-            # Thin nuclear envelope rim around rn2 ≈ 0.92 (compact algebraic peak)
             d_rim = rn2 - np.float32(0.92)
             rim_u = np.maximum(np.float32(0.0), np.float32(1.0) - d_rim * d_rim * np.float32(6.5))
             nuc_rim = (rim_u * rim_u) * (mask * nuc_vis)
-            # Reforming nucleoli inside each daughter nucleus
             n1_s = np.float32(-float(d_nuc) + float(self._nucleolus_off[i, 0, 0]) * r_nuc)
             n1_t = np.float32(float(self._nucleolus_off[i, 0, 1]) * r_nuc)
             n2_s = np.float32(float(d_nuc) + float(self._nucleolus_off[i, 1, 0]) * r_nuc)
@@ -568,7 +779,7 @@ class CleavageFurrowSim(SimBase):
                     (s_rel - n2_s) ** 2 + (t - n2_t) ** 2,
                 ) * inv_rnl2,
             )
-            nucleoli = (nl_u * nl_u) * (mask * np.float32(0.35 + 0.65 * prog))
+            nucleoli = (nl_u * nl_u) * (mask * np.float32(0.30 + 0.70 * prog))
         else:
             nuc_rim = None
             nucleoli = None
@@ -583,12 +794,13 @@ class CleavageFurrowSim(SimBase):
         iy = (np.arange(y0, y1) - py_m + oy) % n_tile
         tex_f = tile_fine[iy[:, None], ix[None, :]]
         tex_c = tile_coarse[iy[:, None], ix[None, :]]
+        tex_d = tile_dic[iy[:, None], ix[None, :]]
 
         return (
             x0, y0, x1, y1,
-            s_rel, t, t2, sdf_e, mask, T,
+            s_rel, t, t2, sdf_e, sdf_body, mask, T,
             nuc_mask, nuc_rim, nucleoli,
-            tex_f, tex_c,
+            tex_f, tex_c, tex_d,
             R, rr, r_L, d, f, completed,
         )
 
@@ -605,94 +817,123 @@ class CleavageFurrowSim(SimBase):
     def _render_bf(
         self, origin_x: float, origin_y: float, scale: float, H: int, W: int
     ) -> np.ndarray:
-        """Phase-contrast brightfield rendering of dividing cells."""
+        """40x DIC / phase-contrast brightfield rendering of dividing mammalian cells."""
         bf_base, extra_base = self._debris_layers(origin_x, origin_y, scale, H, W)
         img = bf_base.copy()
         extra = extra_base.copy()
-        tile_fine, tile_coarse = _get_texture_tiles(scale)
+        tile_fine, tile_coarse, tile_dic = _get_texture_tiles(scale)
+        sh_dic = max(1, int(round(1.5 * scale)))
 
         for i in range(self.n_cells):
             fields = self._cell_local_fields(
                 i, origin_x, origin_y, scale, H, W,
-                tile_fine, tile_coarse, need_bf_internals=True,
+                tile_fine, tile_coarse, tile_dic, need_bf_internals=True,
             )
             if fields is None:
                 continue
             (
                 x0, y0, x1, y1,
-                s_rel, t, t2, sdf_e, mask, T,
+                s_rel, t, t2, sdf_e, sdf_body, mask, T,
                 nuc_mask, nuc_rim, nucleoli,
-                tex_f, tex_c,
+                tex_f, tex_c, tex_d,
                 R, rr, r_L, d, f, completed,
             ) = fields
 
-            # Crisp thin dark phase-dense cortical rim right inside plasma membrane
-            inv_wc = np.float32(1.0 / max(0.85, 0.048 * R))
-            c_arg = (np.maximum(np.float32(0.0), -sdf_e) - np.float32(0.35)) * inv_wc
-            c_u = np.maximum(np.float32(0.0), np.float32(1.0) - np.float32(0.38) * (c_arg * c_arg))
+            # 3D spherical DIC relief shading across rounded mitotic daughters
+            # Bright pearly highlight on upper-left hemisphere, shaded lower-right hemisphere
+            T_shift = np.roll(np.roll(T, shift=sh_dic, axis=0), shift=sh_dic, axis=1)
+            T_neg = np.roll(np.roll(T, shift=-sh_dic, axis=0), shift=-sh_dic, axis=1)
+            dic_dome = (T_neg - T_shift) * mask
+
+            # Crisp dark outer refractive plasma membrane + bright inner cortical gleam
+            inv_wc = np.float32(1.0 / max(0.72, 0.036 * R))
+            c_arg = (np.maximum(np.float32(0.0), -sdf_e) - np.float32(0.32)) * inv_wc
+            c_u = np.maximum(np.float32(0.0), np.float32(1.0) - np.float32(0.45) * (c_arg * c_arg))
             cortex = mask * (c_u * c_u)
 
-            # Central mitotic spindle clearing & delicate microtubule striations
-            if (not completed) and f > 0.08:
-                d_sp = np.float32(max(0.30 * R, 0.85 * d))
-                w_sp = np.float32(max(2.0, 0.50 * rr))
+            # Bright inner refractive sub-membrane pearly highlight ring
+            g_arg = (np.maximum(np.float32(0.0), -sdf_e) - np.float32(max(1.3, 0.085 * R))) * inv_wc
+            g_u = np.maximum(np.float32(0.0), np.float32(1.0) - np.float32(0.35) * (g_arg * g_arg))
+            inner_gleam = mask * (g_u * g_u)
+
+            # Delicate fibrillar mitotic spindle / central-spindle bundles converging into midzone
+            if (not completed) and f > 0.05:
+                d_sp = np.float32(max(0.45 * R, 1.05 * d))
+                # Fan narrows toward the furrow (s_rel = 0) and widens slightly toward daughter poles
+                w_local = np.float32(max(1.8, 0.72 * rr)) + np.abs(s_rel) * np.float32(0.42)
                 s_sp = np.maximum(np.float32(0.0), np.float32(1.0) - (s_rel / d_sp) ** 2)
-                t_sp = np.maximum(np.float32(0.0), np.float32(1.0) - t2 / (w_sp * w_sp))
-                spindle_mask = (s_sp * s_sp) * (t_sp * t_sp) * mask
-                spindle_str = spindle_mask * np.cos(t * np.float32(2.2) + self._bead_p1[i])
+                t_norm = t / w_local
+                t_sp = np.maximum(np.float32(0.0), np.float32(1.0) - t_norm * t_norm)
+                spindle_mask = (s_sp * np.sqrt(np.maximum(np.float32(0.0), s_sp))) * (t_sp * t_sp) * mask
+                # Converging fibrillar microtubule rays (phase constant along ray t/w_local!)
+                spindle_fib = spindle_mask * (
+                    np.float32(0.60) * np.sin(t_norm * np.float32(20.0) + self._bead_p1[i])
+                    + np.float32(0.40) * np.cos(t_norm * np.float32(34.0) - self._bead_p2[i])
+                )
             else:
                 spindle_mask = np.float32(0.0)
-                spindle_str = np.float32(0.0)
+                spindle_fib = np.float32(0.0)
 
+            # Fine glistening DIC cytoplasmic vesicles/granules (avoid central spindle clearing)
             clear_zone = np.minimum(
-                np.float32(0.86),
-                np.float32(0.76) * nuc_mask + np.float32(0.42) * spindle_mask,
+                np.float32(0.88),
+                np.float32(0.65) * nuc_mask + np.float32(0.62) * spindle_mask,
             )
-            granules = (
-                np.float32(0.68) * np.maximum(np.float32(0.0), tex_f - np.float32(0.50))
-                + np.float32(0.50) * np.maximum(np.float32(0.0), tex_c - np.float32(0.68))
-            ) * T * (np.float32(1.0) - clear_zone)
-            mottle = (
-                (np.float32(0.58) * tex_f + np.float32(0.42) * tex_c)
-                * T * (np.float32(1.0) - np.float32(0.50) * nuc_mask)
-            )
+            # Crisp refractive glistening vesicles (bright-dark DIC pairs) + subtle micro-granules
+            ves_dic = tex_d * T * (np.float32(1.0) - clear_zone)
+            fine_gran = (
+                np.float32(0.55) * tex_f + np.float32(0.45) * tex_c
+            ) * T * (np.float32(1.0) - np.float32(0.55) * spindle_mask)
 
-            # Compose local phase-contrast signal
-            delta = (
-                np.float32(-self._PHASE_THICK) * (np.float32(0.42) * mask + np.float32(0.58) * T)
+            # Luminous translucent mitotic sphere tone:
+            # Rounded mitotic cells scatter/refract brightly (translucent pearly dome ~190-220)
+            # with strong 3D DIC shading, crisp dark plasma membrane, fibrillar central spindle,
+            # and sparkling refractive cytoplasmic vesicles!
+            cell_base = (
+                np.float32(28.0) * T
+                - np.float32(10.0) * mask
+                + np.float32(115.0) * dic_dome
+                + np.float32(26.0) * inner_gleam
                 - np.float32(self._PHASE_CORTEX) * cortex
                 + np.float32(self._PHASE_NUC_LIGHT) * nuc_mask
                 - np.float32(self._PHASE_NUC_RIM) * nuc_rim
                 - np.float32(self._PHASE_NUCLEOLUS) * nucleoli
                 + np.float32(self._PHASE_SPINDLE) * spindle_mask
-                - np.float32(3.5) * spindle_str
-                - np.float32(self._PHASE_GRANULE) * granules
-                - np.float32(self._PHASE_MOTTLE) * mottle
+                + np.float32(11.5) * spindle_fib
+                + np.float32(18.0) * ves_dic
+                - np.float32(self._PHASE_MOTTLE) * fine_gran
             )
 
-            # Dark phase-dense midbody (Flemming body) in late cytokinesis / bridge
-            if (not completed) and f < 0.36:
-                mb_strength = np.float32(min(1.0, (0.36 - f) / 0.24) * self._PHASE_MIDBODY)
-                inv_mbs2 = np.float32(1.0 / (max(1.0, 0.065 * R) ** 2))
-                inv_mbt2 = np.float32(1.0 / (max(1.2, 0.82 * rr) ** 2))
-                delta -= mb_strength * np.exp(-(s_rel * s_rel * inv_mbs2 + t2 * inv_mbt2)) * mask
+            # Dense midbody / central-spindle bridge right at pinching furrow waist
+            if (not completed) and f < 0.55:
+                mb_prog = min(1.0, (0.55 - f) / 0.35)
+                mb_strength = np.float32(mb_prog * self._PHASE_MIDBODY)
+                inv_mbs2 = np.float32(1.0 / (max(1.1, 0.068 * R) ** 2))
+                inv_mbt2 = np.float32(1.0 / (max(1.4, 0.88 * rr) ** 2))
+                mb_env = np.exp(-(s_rel * s_rel * inv_mbs2 + t2 * inv_mbt2)) * mask
+                # Bright-flanked dense dark Flemming body with fine transverse striations
+                mb_flank = np.exp(-((np.abs(s_rel) - np.float32(max(1.4, 0.09 * R))) ** 2) * inv_mbs2 - t2 * inv_mbt2) * mask
+                cell_base += np.float32(24.0 * mb_prog) * mb_flank - mb_strength * mb_env
             elif completed:
                 inv_mb2 = np.float32(1.0 / (max(1.0, 0.055 * R) ** 2))
-                delta -= np.float32(0.32 * self._PHASE_MIDBODY) * np.exp(-(s_rel * s_rel + t2) * inv_mb2)
+                cell_base -= np.float32(0.35 * self._PHASE_MIDBODY) * np.exp(-(s_rel * s_rel + t2) * inv_mb2)
 
-            img[y0:y1, x0:x1] += delta
+            # Composite dividing cell cleanly over substrate/monolayer
+            roi = img[y0:y1, x0:x1]
+            target = np.float32(self._PHASE_BG) + cell_base
+            img[y0:y1, x0:x1] = roi * (np.float32(1.0) - mask) + target * mask
 
-            # Optical path length field for bright refractive phase halo
-            cell_extra = np.float32(0.50) * mask + np.float32(0.55) * T
+            # Optical path length field for crisp luminous outer phase halo
+            cell_extra = np.float32(0.45) * mask + np.float32(0.60) * T
             np.maximum(extra[y0:y1, x0:x1], cell_extra, out=extra[y0:y1, x0:x1])
 
-        # Bright refractive phase-contrast halo from blur(extra) - extra
+        # Bright refractive phase-contrast outer halo from blur(extra) - extra
         halo_diff = _fast_blur(extra, self._HALO_WORLD_PX * scale) - extra
         img += np.float32(self._PHASE_HALO) * np.maximum(np.float32(0.0), halo_diff)
-        img -= np.float32(24.0) * np.maximum(np.float32(0.0), -halo_diff)
+        img -= np.float32(18.0) * np.maximum(np.float32(0.0), -halo_diff)
 
         # Subtle off-center Köhler illumination vignetting
-        img *= self._vignette_map(H, W, strength=0.04)
+        img *= self._vignette_map(H, W, strength=0.05)
         return np.clip(img, 0.0, 255.0).astype(np.uint8)
 
     def _render_myosin(
@@ -700,20 +941,20 @@ class CleavageFurrowSim(SimBase):
     ) -> np.ndarray:
         """Myosin-II-mRFP fluorescence: faint cortical rim + bright beaded 3D ring."""
         sig = np.zeros((H, W), dtype=np.float32)
-        tile_fine, tile_coarse = _get_texture_tiles(scale)
+        tile_fine, tile_coarse, tile_dic = _get_texture_tiles(scale)
 
         for i in range(self.n_cells):
             fields = self._cell_local_fields(
                 i, origin_x, origin_y, scale, H, W,
-                tile_fine, tile_coarse, need_bf_internals=False,
+                tile_fine, tile_coarse, tile_dic, need_bf_internals=False,
             )
             if fields is None:
                 continue
             (
                 x0, y0, x1, y1,
-                s_rel, t, t2, sdf_e, mask, T,
+                s_rel, t, t2, sdf_e, _sdf_body, mask, T,
                 nuc_mask, _nuc_rim, _nucleoli,
-                tex_f, tex_c,
+                tex_f, tex_c, _tex_d,
                 R, rr, r_L, d, f, completed,
             ) = fields
 
@@ -797,9 +1038,13 @@ class CleavageFurrowSim(SimBase):
         # Subtle widefield out-of-focus glow around bright contractile rings
         sig += np.float32(0.16) * _fast_blur(sig, 4.8 * scale)
 
-        # Subtle off-center epi-illumination fall-off + camera dark baseline
+        # Subtle off-center epi-illumination fall-off + soft highlight roll-off + camera dark baseline
         sig *= self._vignette_map(H, W, strength=0.05)
         sig += np.float32(4.5)
+        over = np.maximum(sig - np.float32(238.0), np.float32(0.0))
+        sig = np.minimum(sig, np.float32(238.0)) + np.float32(16.0) * (
+            np.float32(1.0) - np.exp(-over / np.float32(24.0))
+        )
         return np.clip(sig, 0.0, 255.0).astype(np.uint8)
 
     # ──────────────────────────────────────────────────────────

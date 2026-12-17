@@ -3,10 +3,10 @@
 Renders pure optical overhead photographs of ANSI/SLAS (SBS) 96-well microplates
 directly from live ``PlateReaderSim`` readings — zero text, zero labels, zero
 synthetic annotations:
-  1. MTT formazan viability assay (royal violet-purple → orchid → clear on backlit clear plate)
-  2. TMB/HRP ELISA assay (golden-amber → sunshine yellow → clear on backlit clear plate)
-  3. Coomassie Bradford protein assay (royal cobalt-blue ↔ slate ↔ warm amber-brown on clear plate)
-  4. Black-walled optical-bottom fluorescence/luminescence plate (glowing emerald-cyan wells + bloom)
+  1. MTT formazan viability assay (translucent amethyst-violet → orchid → clear)
+  2. TMB/HRP ELISA assay (luminous golden-amber → sunshine yellow → clear)
+  3. Coomassie Bradford protein assay (translucent cobalt-blue ↔ slate ↔ warm amber)
+  4. Black-walled optical-bottom fluorescence/luminescence plate (glowing emerald-cyan)
 """
 
 from __future__ import annotations
@@ -21,15 +21,18 @@ from virtual_microscope._showcase_utils import snap_channel
 _SIZE = 512
 _CX = 256.0
 _CY = 256.0
-_PLATE_W = 472.0
-_PLATE_H = 316.0
-_PITCH = 33.25
-_R_INNER = 12.25
-_R_WALL = 13.85
-_R_COLLAR = 15.20
+_PLATE_W = 474.0
+_PLATE_H = 318.0
+_PITCH = 33.40
+_R_INNER = 11.20    # Inner liquid well aperture (leaves crisp visible 3D plastic wall thickness)
+_R_WALL = 13.70     # Polystyrene cylindrical rim crest
+_R_COLLAR = 15.65   # Outer molded cylindrical well base
 
-# Cached static geometry fields (shared across all renders at 512x512)
+# Cached static geometry & precomputed 96-well ROI optical fields (512x512)
 _GEOM_CACHE: dict[str, object] | None = None
+
+# Live sCMOS camera noise RNG (advances per frame when noise_seed is None)
+_LIVE_CAM_RNG = np.random.default_rng(20261216)
 
 
 def _smax(a: np.ndarray, b: np.ndarray, k: float = 2.0) -> np.ndarray:
@@ -59,11 +62,11 @@ def _chamfered_box_sdf(
     x0 = cx - hx
     y0 = cy - hy
     sd_ch = ((x0 + y0 + chamfer) - (X + Y)) * 0.70710678
-    return _smax(sd_box, sd_ch, k=2.0)
+    return _smax(sd_box, sd_ch, k=1.8)
 
 
 def _get_plate_geometry() -> dict[str, object]:
-    """Precompute static 512x512 SBS microplate SDFs, ribs, dimples, and well coords."""
+    """Precompute static 512x512 SBS microplate base images, ribs, dimples, and 96 well ROIs."""
     global _GEOM_CACHE
     if _GEOM_CACHE is not None:
         return _GEOM_CACHE
@@ -76,186 +79,202 @@ def _get_plate_geometry() -> dict[str, object]:
     x0, x1 = _CX - hx, _CX + hx
     y0, y1 = _CY - hy, _CY + hy
 
-    # Outer molded skirt & inner recessed deck flange (both with A1 top-left chamfer)
-    sd_outer = _chamfered_box_sdf(X, Y, _CX, _CY, hx, hy, rc=7.0, chamfer=14.0)
-    sd_inner = _chamfered_box_sdf(X, Y, _CX, _CY, hx - 8.5, hy - 8.5, rc=4.0, chamfer=22.0)
+    # Outer molded skirt, stepped flange, & inner recessed well deck (all with A1 chamfer)
+    sd_outer = _chamfered_box_sdf(X, Y, _CX, _CY, hx, hy, rc=7.5, chamfer=16.0)
+    sd_step = _chamfered_box_sdf(X, Y, _CX, _CY, hx - 3.6, hy - 3.6, rc=6.0, chamfer=18.5)
+    sd_inner = _chamfered_box_sdf(X, Y, _CX, _CY, hx - 9.2, hy - 9.2, rc=4.2, chamfer=23.5)
     sd_shadow = _chamfered_box_sdf(
-        X - 1.4, Y - 2.0, _CX, _CY, hx, hy, rc=7.0, chamfer=14.0
+        X - 1.6, Y - 2.2, _CX, _CY, hx, hy, rc=7.5, chamfer=16.0
     )
 
     def _grad_light(sd: np.ndarray) -> np.ndarray:
         gy, gx = np.gradient(sd)
         mag = np.hypot(gx, gy) + 1e-5
-        return (-gx * 0.65 - gy * 0.76) / mag
+        return (-gx * 0.64 - gy * 0.77) / mag
 
     outer_light = _grad_light(sd_outer)
     inner_light = _grad_light(sd_inner)
 
-    # Molded structural ribs spanning the 8.5 px perimeter skirt channel
-    in_channel = (sd_outer <= -0.5) & (sd_inner >= 0.5)
+    # Molded structural reinforcing ribs spanning the perimeter skirt channel
+    in_channel = (sd_outer <= -0.6) & (sd_inner >= 0.4)
     rib_field = np.zeros((_SIZE, _SIZE), dtype=np.float32)
     rib_edge = np.zeros((_SIZE, _SIZE), dtype=np.float32)
-    rib_w = 2.3
-    for rx in (x0 + 104.0, _CX, x1 - 104.0):
+    rib_w = 2.6
+    # Top/bottom longitudinal skirt ribs (matching real Corning/Greiner 96-well plates)
+    for rx in (x0 + 95.0, _CX, x1 - 95.0):
         d = np.abs(X - rx)
-        m = in_channel & ((Y < y0 + 10.5) | (Y > y1 - 10.5))
+        m = in_channel & ((Y < y0 + 13.0) | (Y > y1 - 13.0))
         rib_field = np.maximum(rib_field, np.where(m, np.clip(1.0 - d / rib_w, 0.0, 1.0), 0.0))
         rib_edge = np.maximum(
-            rib_edge, np.where(m, np.exp(-((d - rib_w * 0.9) / 0.65) ** 2), 0.0)
+            rib_edge, np.where(m, np.exp(-((d - rib_w * 0.88) / 0.65) ** 2), 0.0)
         )
-    for ry in (y0 + 70.0, y1 - 70.0):
+    # Left/right end skirt ribs spanning the perimeter skirt channel cleanly
+    for ry in (y0 + 64.0, y1 - 64.0):
         d = np.abs(Y - ry)
-        m = in_channel & ((X < x0 + 10.5) | (X > x1 - 10.5))
-        rib_field = np.maximum(rib_field, np.where(m, np.clip(1.0 - d / rib_w, 0.0, 1.0), 0.0))
+        m_rib = in_channel & ((X < x0 + 13.0) | (X > x1 - 13.0))
+        rib_field = np.maximum(rib_field, np.where(m_rib, np.clip(1.0 - d / rib_w, 0.0, 1.0), 0.0))
         rib_edge = np.maximum(
-            rib_edge, np.where(m, np.exp(-((d - rib_w * 0.9) / 0.65) ** 2), 0.0)
+            rib_edge, np.where(m_rib, np.exp(-((d - rib_w * 0.88) / 0.65) ** 2), 0.0)
         )
 
-    # Subtle interstitial mold ejector/spacer dimples between every 2x2 well group
-    dimple_ring = np.zeros((_SIZE, _SIZE), dtype=np.float32)
-    dimple_fill = np.zeros((_SIZE, _SIZE), dtype=np.float32)
-    for r in range(7):
-        dy_c = _CY + (r - 3.0) * _PITCH
-        iy0 = max(0, int(dy_c - 8))
-        iy1 = min(_SIZE, int(dy_c + 9))
-        for c in range(11):
-            dx_c = _CX + (c - 5.0) * _PITCH
-            ix0 = max(0, int(dx_c - 8))
-            ix1 = min(_SIZE, int(dx_c + 9))
-            rr = np.hypot(X[iy0:iy1, ix0:ix1] - dx_c, Y[iy0:iy1, ix0:ix1] - dy_c)
-            dimple_ring[iy0:iy1, ix0:ix1] = np.maximum(
-                dimple_ring[iy0:iy1, ix0:ix1],
-                np.exp(-((rr - 4.3) / 0.75) ** 2),
-            )
-            dimple_fill[iy0:iy1, ix0:ix1] = np.maximum(
-                dimple_fill[iy0:iy1, ix0:ix1],
-                np.clip((4.3 - rr) / 1.1, 0.0, 1.0),
-            )
-
-    rn2 = ((X - _CX) / 360.0) ** 2 + ((Y - _CY) / 360.0) ** 2
     well_cx = np.array([_CX + (c - 5.5) * _PITCH for c in range(12)], dtype=np.float32)
     well_cy = np.array([_CY + (r - 3.5) * _PITCH for r in range(8)], dtype=np.float32)
 
-    _GEOM_CACHE = {
-        "X": X,
-        "Y": Y,
-        "sd_outer": sd_outer,
-        "sd_inner": sd_inner,
-        "sd_shadow": sd_shadow,
-        "outer_light": outer_light,
-        "inner_light": inner_light,
-        "rib_field": rib_field,
-        "rib_edge": rib_edge,
-        "dimple_ring": dimple_ring,
-        "dimple_fill": dimple_fill,
-        "rn2": rn2,
-        "well_cx": well_cx,
-        "well_cy": well_cy,
-    }
-    return _GEOM_CACHE
+    # Mask strictly outside all 96 well collars so interstitial features never bleed into clear wells
+    outside_wells = np.ones((_SIZE, _SIZE), dtype=np.float32)
+    for r in range(8):
+        cy_w = float(well_cy[r])
+        iy0 = max(0, int(cy_w - _R_COLLAR - 2))
+        iy1 = min(_SIZE, int(cy_w + _R_COLLAR + 3))
+        for c in range(12):
+            cx_w = float(well_cx[c])
+            ix0 = max(0, int(cx_w - _R_COLLAR - 2))
+            ix1 = min(_SIZE, int(cx_w + _R_COLLAR + 3))
+            rr_w = np.hypot(X[iy0:iy1, ix0:ix1] - cx_w, Y[iy0:iy1, ix0:ix1] - cy_w)
+            outside_wells[iy0:iy1, ix0:ix1] = np.minimum(
+                outside_wells[iy0:iy1, ix0:ix1],
+                np.clip((rr_w - (_R_COLLAR - 0.3)) / 1.0, 0.0, 1.0),
+            )
 
+    # Molded interstitial circular ejector/spacer dimples between every 2x2 well group
+    dimple_ring = np.zeros((_SIZE, _SIZE), dtype=np.float32)
+    dimple_hi = np.zeros((_SIZE, _SIZE), dtype=np.float32)
+    dimple_fill = np.zeros((_SIZE, _SIZE), dtype=np.float32)
+    for r in range(7):
+        dy_c = _CY + (r - 3.0) * _PITCH
+        iy0 = max(0, int(dy_c - 9))
+        iy1 = min(_SIZE, int(dy_c + 10))
+        for c in range(11):
+            dx_c = _CX + (c - 5.0) * _PITCH
+            ix0 = max(0, int(dx_c - 9))
+            ix1 = min(_SIZE, int(dx_c + 10))
+            rx_d = X[iy0:iy1, ix0:ix1] - dx_c
+            ry_d = Y[iy0:iy1, ix0:ix1] - dy_c
+            rr = np.hypot(rx_d, ry_d)
+            cos_d = (-0.64 * rx_d - 0.77 * ry_d) / (rr + 1e-4)
+            ring = np.exp(-((rr - 4.1) / 0.75) ** 2)
+            dimple_ring[iy0:iy1, ix0:ix1] = np.maximum(dimple_ring[iy0:iy1, ix0:ix1], ring)
+            dimple_hi[iy0:iy1, ix0:ix1] = np.maximum(
+                dimple_hi[iy0:iy1, ix0:ix1],
+                np.exp(-((rr - 3.4) / 0.68) ** 2) * np.clip(0.35 + 0.65 * cos_d, 0.0, 1.0),
+            )
+            dimple_fill[iy0:iy1, ix0:ix1] = np.maximum(
+                dimple_fill[iy0:iy1, ix0:ix1],
+                np.clip((3.9 - rr) / 1.1, 0.0, 1.0),
+            )
+    dimple_ring *= outside_wells
+    dimple_hi *= outside_wells
+    dimple_fill *= outside_wells
 
-def _render_clear_plate(
-    well_data: np.ndarray,
-    assay_style: str = "viability",
-    seed: int = 0,
-) -> np.ndarray:
-    """Render a backlit translucent clear polystyrene 96-well microplate.
+    # Subtle molded inter-well connecting plastic bridges ONLY in gaps between adjacent collars
+    web_field = np.zeros((_SIZE, _SIZE), dtype=np.float32)
+    for r in range(8):
+        cy_w = float(well_cy[r])
+        d_row = np.abs(Y - cy_w)
+        in_x = (X >= well_cx[0] + _R_COLLAR) & (X <= well_cx[-1] - _R_COLLAR)
+        web_field = np.maximum(web_field, np.where(in_x, np.exp(-((d_row - 1.5) / 0.68) ** 2), 0.0))
+    for c in range(12):
+        cx_w = float(well_cx[c])
+        d_col = np.abs(X - cx_w)
+        in_y = (Y >= well_cy[0] + _R_COLLAR) & (Y <= well_cy[-1] - _R_COLLAR)
+        web_field = np.maximum(web_field, np.where(in_y, np.exp(-((d_col - 1.5) / 0.68) ** 2), 0.0))
+    web_field *= outside_wells
 
-    Uses physically based Beer-Lambert spectral attenuation, true concave
-    aqueous meniscus optics, fine refractive polystyrene well walls, subtle
-    camera radial parallax, and high-key studio lightbox illumination.
-    """
-    g = _get_plate_geometry()
-    X = g["X"]
-    Y = g["Y"]
-    sd_outer = g["sd_outer"]
-    sd_inner = g["sd_inner"]
-    sd_shadow = g["sd_shadow"]
-    outer_light = g["outer_light"]
-    inner_light = g["inner_light"]
-    rib_field = g["rib_field"]
-    rib_edge = g["rib_edge"]
-    dimple_ring = g["dimple_ring"]
-    dimple_fill = g["dimple_fill"]
-    rn2 = g["rn2"]
-    well_cx = g["well_cx"]
-    well_cy = g["well_cy"]
+    # Subtle frosted-polystyrene surface micro-texture (fixed molded deck grain)
+    tex_rng = np.random.default_rng(1987042)
+    low_t = cv2.resize(
+        tex_rng.normal(0.0, 1.0, (16, 16)).astype(np.float32),
+        (_SIZE, _SIZE), interpolation=cv2.INTER_CUBIC,
+    )
+    fine_t = cv2.GaussianBlur(
+        tex_rng.normal(0.0, 1.0, (_SIZE, _SIZE)).astype(np.float32), (0, 0), 0.85
+    )
+    deck_frost = (0.75 * low_t + 0.55 * fine_t).astype(np.float32)
 
-    # 1. High-key diffused white laboratory light-box background
-    bg_lum = 1.0 - 0.048 * rn2
-    dir_grad = 1.0 - 0.012 * ((X - _CX) / 256.0 + (Y - _CY) / 256.0)
-    base_rgb = np.array([245.0, 246.5, 249.0], dtype=np.float32)
-    img = (bg_lum * dir_grad)[..., None] * base_rgb[None, None, :]
+    rn2 = ((X - _CX) / 350.0) ** 2 + ((Y - _CY) / 350.0) ** 2
 
-    # 2. Delicate contact shadow around outer plate skirt on the light-box
+    # ── Pre-render static CLEAR polystyrene plate deck base ──
+    bg_lum = 1.0 - 0.052 * rn2
+    dir_grad = 1.0 - 0.016 * ((X - _CX) / 256.0 + (Y - _CY) / 256.0)
+    base_rgb = np.array([239.0, 241.5, 243.5], dtype=np.float32)
+    clear_base = (bg_lum * dir_grad)[..., None] * base_rgb[None, None, :]
+
+    # Soft contact shadow around outer plate skirt on the backlit diffuser
     outside = np.clip(sd_outer, 0.0, None)
-    shadow = np.exp(-np.clip(sd_shadow, 0.0, None) / 3.2) * np.clip(outside / 1.1, 0.0, 1.0)
-    img *= (1.0 - 0.085 * shadow)[..., None]
+    shadow = np.exp(-np.clip(sd_shadow, 0.0, None) / 3.8) * np.clip(outside / 1.0, 0.0, 1.0)
+    clear_base *= (1.0 - 0.095 * shadow)[..., None]
 
-    # 3. Crystal-clear polystyrene deck transmission (very subtle cool tint)
+    # Frosted clear polystyrene deck optical transmission (subtle cool-neutral plastic depth)
     plate_mask = np.clip(0.5 - sd_outer, 0.0, 1.0)
     deck_mask = np.clip(0.5 - sd_inner, 0.0, 1.0)
-    ps_atten = 1.0 - 0.028 * plate_mask - 0.015 * (plate_mask - deck_mask)
-    img[:, :, 0] *= ps_atten * (1.0 - 0.005 * plate_mask)
-    img[:, :, 1] *= ps_atten * (1.0 - 0.002 * plate_mask)
-    img[:, :, 2] *= ps_atten
+    skirt_trough = np.clip(plate_mask - deck_mask, 0.0, 1.0)
 
-    # 4. Crisp fine refractive double lines along outer skirt & A1 chamfer flange
-    outer_dark = np.exp(-((sd_outer + 0.65) / 0.72) ** 2)
-    outer_inner_edge = np.exp(-((sd_outer + 2.4) / 0.65) ** 2)
-    outer_bright = np.exp(-((sd_outer + 1.55) / 0.62) ** 2)
+    ps_atten = 1.0 - 0.036 * plate_mask - 0.022 * skirt_trough
+    clear_base[:, :, 0] *= ps_atten * (1.0 - 0.006 * plate_mask)
+    clear_base[:, :, 1] *= ps_atten * (1.0 - 0.002 * plate_mask)
+    clear_base[:, :, 2] *= ps_atten
+    clear_base += (deck_frost * 1.15 * plate_mask)[..., None]
 
-    inner_dark = np.exp(-((sd_inner + 0.45) / 0.72) ** 2)
-    inner_bright = np.exp(-((sd_inner + 1.7) / 0.65) ** 2)
-    inner_outer_edge = np.exp(-((sd_inner - 0.95) / 0.62) ** 2)
+    # Crisp multi-line refractive skirt, step flange, A1 chamfer, ribs, dimples & webs
+    outer_dark = np.exp(-((sd_outer + 0.55) / 0.65) ** 2)
+    outer_bright = np.exp(-((sd_outer + 1.65) / 0.62) ** 2)
+    step_dark = np.exp(-((sd_step + 0.40) / 0.68) ** 2)
+    step_bright = np.exp(-((sd_step + 1.45) / 0.60) ** 2)
+    inner_dark = np.exp(-((sd_inner + 0.40) / 0.68) ** 2)
+    inner_bright = np.exp(-((sd_inner + 1.65) / 0.62) ** 2)
+    inner_outer_edge = np.exp(-((sd_inner - 0.90) / 0.60) ** 2)
 
     refract_mul = (
         1.0
-        - 0.18 * outer_dark
-        - 0.095 * outer_inner_edge
-        - 0.16 * inner_dark
-        - 0.075 * inner_outer_edge
-        - 0.095 * rib_edge
-        - 0.018 * rib_field
-        - 0.024 * dimple_ring * deck_mask
-        - 0.009 * dimple_fill * deck_mask
+        - 0.22 * outer_dark
+        - 0.13 * step_dark
+        - 0.18 * inner_dark
+        - 0.085 * inner_outer_edge
+        - 0.135 * rib_edge
+        - 0.026 * rib_field
+        - 0.068 * dimple_ring * deck_mask
+        - 0.018 * dimple_fill * deck_mask
+        - 0.028 * web_field * deck_mask
     )
-    img *= refract_mul[..., None]
+    clear_base *= refract_mul[..., None]
 
     spec_add = (
-        11.0 * outer_bright * (0.65 + 0.35 * outer_light)
-        + 9.5 * inner_bright * (0.65 + 0.35 * inner_light)
-        + 5.0 * rib_field
+        13.5 * outer_bright * (0.60 + 0.40 * outer_light)
+        + 7.5 * step_bright * (0.60 + 0.40 * outer_light)
+        + 11.0 * inner_bright * (0.60 + 0.40 * inner_light)
+        + 7.5 * rib_field
+        + 8.0 * dimple_hi * deck_mask
     )
-    img += spec_add[..., None]
+    clear_base += spec_add[..., None]
 
-    # 5. Convert well_data (uint16 OD*10000 or float OD) to effective visual OD
-    arr = well_data.astype(np.float32)
-    od_grid = arr / 10000.0 if arr.max() > 50.0 else arr
+    # ── Pre-render static BLACK fluorescence plate deck base ──
+    black_base = (6.0 - 2.2 * rn2)[..., None] * np.array([0.92, 0.97, 1.0], dtype=np.float32)
+    dir_sheen = 1.0 - 0.15 * ((X - _CX) / 256.0 + (Y - _CY) / 256.0)
+    deck_rgb = (20.5 * dir_sheen)[..., None] * np.array([0.94, 0.98, 1.02], dtype=np.float32)
+    channel_rgb = (15.0 * dir_sheen)[..., None] * np.array([0.94, 0.98, 1.02], dtype=np.float32)
+    plate_surface = deck_rgb * deck_mask[..., None] + channel_rgb * (1.0 - deck_mask[..., None])
+    plate_surface += (deck_frost * 0.55)[..., None]
+    black_base = black_base * (1.0 - plate_mask[..., None]) + plate_surface * plate_mask[..., None]
+    black_base *= (1.0 - 0.52 * shadow)[..., None]
 
-    # Optical Beer-Lambert extinction vectors (natural-log basis) + baseline offset
-    # Baseline offset accounts for clear plastic/media blank OD so blank wells
-    # read as crystal-clear water (for MTT/ELISA) or pure reagent (for Bradford).
-    if assay_style == "elisa":
-        # Luminous acid-stopped TMB/HRP: crystal-clear -> pale straw -> sunshine yellow -> golden amber
-        k_rgb = np.array([0.030, 0.175, 1.72], dtype=np.float32)
-        od_base = 0.045
-        od_scale = 1.02
-    elif assay_style == "bradford":
-        # Coomassie Brilliant Blue G-250 metachromatic shift (warm amber-brown <-> royal cobalt blue)
-        k_unbound = np.array([0.21, 0.52, 0.96], dtype=np.float32)
-        k_bound = np.array([1.72, 0.78, 0.10], dtype=np.float32)
-        od_base = 0.0
-        od_scale = 1.0
-    else:
-        # MTT formazan: crystal-clear -> pale lavender -> vivid orchid -> deep royal violet-purple
-        k_rgb = np.array([0.60, 1.48, 0.25], dtype=np.float32)
-        od_base = 0.070
-        od_scale = 1.18
+    outer_groove = np.exp(-((sd_outer + 0.45) / 0.78) ** 2)
+    outer_ridge = np.exp(-((sd_outer + 1.85) / 0.78) ** 2)
+    inner_groove = np.exp(-((sd_inner - 0.60) / 0.78) ** 2)
+    inner_ridge = np.exp(-((sd_inner + 1.00) / 0.78) ** 2)
+    black_base -= (10.0 * outer_groove + 8.8 * inner_groove + 4.2 * rib_edge)[..., None]
+    ridge_hi = (
+        outer_ridge * (10.5 + 17.0 * np.clip(outer_light, -0.3, 1.0))
+        + inner_ridge * (8.5 + 14.0 * np.clip(inner_light, -0.3, 1.0))
+        + 5.2 * rib_field
+        - 2.4 * dimple_ring * deck_mask
+        + 2.2 * dimple_hi * deck_mask
+    )
+    black_base += ridge_hi[..., None] * np.array([0.93, 0.98, 1.03], dtype=np.float32)
 
-    # 6. Render each of the 96 wells with tight local ROI slicing
-    half_roi = 21
+    # ── Precompute tight 41x41 optical geometry patches for all 96 wells ──
+    # Eliminates per-frame hypot/exp/trig loops -> <10 ms/frame render time!
+    half_roi = 20
+    wells: list[dict[str, object]] = []
     for r in range(8):
         cy = float(well_cy[r])
         iy0 = max(0, int(cy) - half_roi)
@@ -269,84 +288,291 @@ def _render_clear_plate(
             ry = Y[iy0:iy1, ix0:ix1] - cy
             r_top = np.hypot(rx, ry)
 
-            # Subtle camera radial lens parallax (well bottom shifts slightly toward center)
-            px_s = -0.0085 * (cx - _CX)
-            py_s = -0.0085 * (cy - _CY)
+            # Realistic camera radial perspective parallax (bottom shifts toward optical center,
+            # exposing slanted translucent clear polystyrene cylinder walls on outer wells!)
+            px_s = -0.0175 * (cx - _CX)
+            py_s = -0.0175 * (cy - _CY)
             bx = rx - px_s
             by = ry - py_s
             r_bot = np.hypot(bx, by)
 
-            # Studio overhead light direction (-0.65, -0.76)
-            cos_top = (-0.65 * rx - 0.76 * ry) / (r_top + 1e-4)
-            cos_bot = (-0.65 * bx - 0.76 * by) / (r_bot + 1e-4)
+            # Directional overhead diffuser lighting vector (-0.64, -0.77)
+            cos_top = (-0.64 * rx - 0.77 * ry) / (r_top + 1e-4)
+            cos_bot = (-0.64 * bx - 0.77 * by) / (r_bot + 1e-4)
 
-            roi = img[iy0:iy1, ix0:ix1]
-            bg_roi = roi.copy()
-
-            # Concave aqueous meniscus path length inside well
+            # Concave aqueous meniscus optical path length inside well
             u = r_bot / _R_INNER
-            u_clamped = np.clip(u, 0.0, 1.0)
-            meniscus_climb = np.clip((u_clamped - 0.62) / 0.38, 0.0, 1.0)
-            # Flat bright pool at center (0.85), curving up smoothly at wall (1.36)
-            path = 0.85 + 0.11 * (u_clamped ** 2) + 0.40 * (meniscus_climb ** 2.0)
+            u_c = np.clip(u, 0.0, 1.0)
+            men_climb = np.clip((u_c - 0.58) / 0.42, 0.0, 1.0)
+            # Luminous flat center pool (0.78), deepening smoothly up concave meniscus wall (1.42)
+            path = (0.78 + 0.14 * (u_c ** 2) + 0.50 * (men_climb ** 2.1)).astype(np.float32)
 
-            od = max(0.0, float(od_grid[r, c]))
-            if assay_style == "bradford":
-                f_bound = float(np.clip((od - 0.12) / 1.45, 0.0, 1.0))
-                k_mix = (1.0 - f_bound) * k_unbound + f_bound * k_bound
-                c_dye = 0.86 + 0.56 * f_bound
-                trans = np.exp(-c_dye * path[..., None] * k_mix[None, None, :])
-            else:
-                od_eff = max(0.0, od - od_base) * od_scale
-                trans = np.exp(-od_eff * path[..., None] * k_rgb[None, None, :])
+            # Concave liquid optics: directional illumination + TIR dark contact ring + bright crescent
+            concave_grad = (1.03 - 0.048 * cos_bot * (u_c ** 1.25) - 0.025 * (u_c ** 2)).astype(np.float32)
+            men_dark = np.exp(-((u_c - 0.935) / 0.058) ** 2).astype(np.float32)
+            men_ring = np.exp(-((u_c - 0.81) / 0.056) ** 2).astype(np.float32)
+            men_spec_dir = (0.35 + 0.65 * (np.clip(-cos_bot, 0.0, 1.0) ** 1.45)).astype(np.float32)
+            # Secondary subtle specular glint on opposite top-left meniscus edge
+            men_spec_opp = (0.32 * (np.clip(cos_bot, 0.0, 1.0) ** 2.2) * np.exp(-((u_c - 0.84) / 0.048) ** 2)).astype(np.float32)
 
-            # TRUE CONCAVE liquid optics (brightest on opposite side of concave curvature!)
-            concave_grad = 1.02 - 0.040 * cos_bot * (u_clamped ** 1.3) - 0.03 * (u_clamped ** 2)
-            # Fine dark total-internal-reflection meniscus edge at wall contact (u ~ 0.91)
-            men_dark = np.exp(-((u_clamped - 0.91) / 0.062) ** 2)
-            # Delicate thin translucent inner meniscus inflection ring (u ~ 0.79)
-            men_ring = np.exp(-((u_clamped - 0.79) / 0.052) ** 2)
-            # Concave specular catchlight sits on lower-right (-cos_bot) and upper-left crescent
-            men_spec_dir = 0.40 + 0.60 * np.clip(-cos_bot, 0.0, 1.0) ** 1.5
-
-            liq = bg_roi * trans * (concave_grad * (1.0 - 0.19 * men_dark))[..., None]
-            # Subtle Fresnel reflection on concave meniscus ring (keeps dye color rich, not plastic!)
-            spec_f = np.clip(0.15 * men_ring * men_spec_dir, 0.0, 0.30)
-            liq = liq * (1.0 - spec_f[..., None]) + 252.0 * spec_f[..., None]
-
-            m_liq = np.clip((_R_INNER + 0.30 - r_bot) / 0.85, 0.0, 1.0) * np.clip(
-                (_R_INNER + 0.80 - r_top) / 0.95, 0.0, 1.0
-            )
-            roi[:] = roi * (1.0 - m_liq[..., None]) + liq * m_liq[..., None]
-
-            # Parallax inner cylindrical wall tinted crescent on outer wells
+            # Masks: liquid pool, top aperture, translucent clear plastic wall sleeve, parallax crescent
+            m_aperture = np.clip((_R_INNER + 0.65 - r_top) / 0.95, 0.0, 1.0).astype(np.float32)
+            m_liq = (
+                np.clip((_R_INNER + 0.28 - r_bot) / 0.82, 0.0, 1.0)
+                * np.clip((_R_INNER + 1.15 - r_top) / 0.95, 0.0, 1.0)
+            ).astype(np.float32)
+            # Clear cylindrical wall sleeve between inner liquid and outer collar
+            m_wall_sleeve = (
+                np.clip((_R_COLLAR + 0.2 - r_top) / 1.0, 0.0, 1.0)
+                * np.clip((r_bot - (_R_INNER - 0.45)) / 1.05, 0.0, 1.0)
+            ).astype(np.float32)
+            # Parallax-visible inner cylinder wall crescent
             m_crescent = (
-                np.clip((_R_INNER + 0.45 - r_top) / 0.85, 0.0, 1.0)
+                np.clip((_R_INNER + 0.60 - r_top) / 0.85, 0.0, 1.0)
                 * np.clip((r_bot - (_R_INNER - 0.35)) / 0.85, 0.0, 1.0)
-            )
-            if np.any(m_crescent > 0.01):
-                wall_tint = bg_roi * (0.62 + 0.38 * trans) * 0.84
-                roi[:] = roi * (1.0 - m_crescent[..., None]) + wall_tint * m_crescent[..., None]
+            ).astype(np.float32)
 
-            # Delicate jewel-like concentric refractive rings of clear cylindrical polystyrene wall
-            ring_outer = np.exp(-((r_top - _R_COLLAR) / 0.62) ** 2)
-            ring_mid = np.exp(-((r_top - _R_WALL) / 0.68) ** 2)
-            ring_inner = np.exp(-((r_top - (_R_INNER + 0.25)) / 0.58) ** 2)
+            # Multi-ring clear polystyrene cylindrical wall refraction optics
+            ring_collar_out = np.exp(-((r_top - _R_COLLAR) / 0.62) ** 2).astype(np.float32)
+            ring_collar_hi = np.exp(-((r_top - (_R_COLLAR - 1.15)) / 0.62) ** 2).astype(np.float32)
+            ring_wall_step = np.exp(-((r_top - (_R_WALL - 0.35)) / 0.58) ** 2).astype(np.float32)
+            ring_lip_hi = np.exp(-((r_top - (_R_INNER + 1.15)) / 0.62) ** 2).astype(np.float32)
+            ring_inner_dark = np.exp(-((r_top - (_R_INNER + 0.18)) / 0.55) ** 2).astype(np.float32)
 
-            # Modulate wall refraction by light angle so clear rims look optically alive
-            wall_mul = (
+            # Precombined static clear-wall multiplicative attenuation & additive rim highlights
+            clear_wall_mul = (
                 1.0
-                - 0.16 * ring_outer * (0.85 - 0.30 * cos_top)
-                - 0.26 * ring_inner * (0.90 - 0.25 * cos_top)
-            )
-            roi *= wall_mul[..., None]
+                - 0.165 * ring_collar_out * (0.85 - 0.30 * cos_top)
+                - 0.095 * ring_wall_step * (0.88 - 0.25 * cos_top)
+                - 0.225 * ring_inner_dark * (0.88 - 0.24 * cos_top)
+                - 0.024 * m_wall_sleeve
+            ).astype(np.float32)
+            clear_lip_spec = (
+                (10.0 + 15.0 * (np.clip(cos_top, 0.0, 1.0) ** 1.5)) * ring_collar_hi
+                + (13.0 + 19.0 * (np.clip(cos_top, 0.0, 1.0) ** 1.6)) * ring_lip_hi
+            ).astype(np.float32)
 
-            lip_spec = (10.0 + 13.0 * np.clip(cos_top, 0.0, 1.0) ** 1.6) * ring_mid
-            roi += lip_spec[..., None]
+            # Black-plate collar rings & fluorescence spatial profile
+            b_ring_outer = np.exp(-((r_top - _R_COLLAR) / 0.72) ** 2).astype(np.float32)
+            b_ring_lip = np.exp(-((r_top - _R_WALL) / 0.72) ** 2).astype(np.float32)
+            b_ring_inner = np.exp(-((r_top - (_R_INNER + 0.30)) / 0.65) ** 2).astype(np.float32)
+            b_lip_val = ((6.8 + 20.0 * (np.clip(cos_top, 0.0, 1.0) ** 1.7)) * b_ring_lip).astype(np.float32)
+            b_dark_men = (
+                m_liq * np.exp(-((u_c - 0.79) / 0.068) ** 2)
+                * (0.35 + 0.65 * np.clip(-cos_bot, 0.0, 1.0)) * 8.5
+            ).astype(np.float32)
 
-    # 7. Subtle optical camera sensor grain
-    rng = np.random.default_rng(seed + 7100)
-    img += rng.normal(0.0, 0.95, img.shape).astype(np.float32)
+            # Fluorescence spatial meniscus profile
+            f_men_tir = np.exp(-((u_c - 0.80) / 0.068) ** 2)
+            f_men_trough = np.exp(-((u_c - 0.93) / 0.055) ** 2)
+            f_core_pool = 0.82 + 0.10 * (1.0 - 0.30 * (u_c ** 2)) - 0.05 * cos_bot * u_c
+            f_spatial = (
+                f_core_pool * (1.0 - 0.38 * f_men_trough)
+                + 0.36 * f_men_tir * (0.65 + 0.35 * np.clip(-cos_bot, -0.2, 1.0))
+            ).astype(np.float32)
+
+            # Liquid reflection fade across plastic wall thickness (refracted color inside clear cup)
+            wall_ref_weight = (
+                m_wall_sleeve * (0.42 + 0.26 * np.clip(-cos_top, 0.0, 1.0))
+                * np.exp(-np.maximum(0.0, r_top - _R_INNER) / 3.8)
+            ).astype(np.float32)
+
+            # Clear-plate static bg slice for this well (clean optical bottom, zero deck artifacts)
+            bg_clear_roi = clear_base[iy0:iy1, ix0:ix1].copy()
+            has_crescent = bool(np.any(m_crescent > 0.01))
+            liq_shade_factor = (concave_grad * (1.0 - 0.21 * men_dark)).astype(np.float32)
+            spec_f = np.clip(0.20 * men_ring * men_spec_dir + 0.14 * men_spec_opp, 0.0, 0.36).astype(np.float32)
+
+            # Pre-bake matte-black well cup & collar directly into black_base!
+            b_roi = black_base[iy0:iy1, ix0:ix1]
+            dark_cup = np.array([5.2, 6.6, 7.6], dtype=np.float32)
+            b_roi[:] = b_roi * (1.0 - m_aperture[..., None]) + dark_cup * m_aperture[..., None]
+            b_roi -= (9.2 * b_ring_outer + 6.8 * b_ring_inner)[..., None]
+            b_roi += b_lip_val[..., None] * np.array([0.92, 0.97, 1.02], dtype=np.float32)
+            b_roi += b_dark_men[..., None] * np.array([0.70, 0.95, 0.92], dtype=np.float32)
+
+            wells.append({
+                "r": r,
+                "c": c,
+                "iy0": iy0,
+                "iy1": iy1,
+                "ix0": ix0,
+                "ix1": ix1,
+                "bx": bx.astype(np.float32),
+                "by": by.astype(np.float32),
+                "path": path,
+                "liq_shade_factor": liq_shade_factor,
+                "spec_f": spec_f,
+                "m_liq": m_liq,
+                "m_crescent": m_crescent,
+                "has_crescent": has_crescent,
+                "m_aperture": m_aperture,
+                "wall_ref_weight": wall_ref_weight,
+                "clear_wall_mul": clear_wall_mul,
+                "clear_lip_spec": clear_lip_spec,
+                "bg_clear_roi": bg_clear_roi,
+                "b_ring_lip": b_ring_lip,
+                "f_spatial": f_spatial,
+            })
+
+    _GEOM_CACHE = {
+        "clear_base": clear_base.astype(np.float32),
+        "black_base": black_base.astype(np.float32),
+        "wells": wells,
+    }
+    return _GEOM_CACHE
+
+
+def _sample_micro_bubbles(seed: int) -> dict[tuple[int, int], list[tuple[float, float, float]]]:
+    """Deterministically place delicate realistic air micro-bubbles in ~5-8 random wells."""
+    rng = np.random.default_rng(int(seed) * 9973 + 42421)
+    n_bub_wells = int(rng.integers(5, 9))
+    chosen = rng.choice(96, size=n_bub_wells, replace=False)
+    bubbles: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
+    for idx in chosen:
+        r, c = divmod(int(idx), 12)
+        ang = float(rng.uniform(0.0, 2.0 * np.pi))
+        if rng.random() < 0.65:
+            rad_pos = float(rng.uniform(0.45, 0.72) * _R_INNER)
+        else:
+            rad_pos = float(rng.uniform(0.06, 0.36) * _R_INNER)
+        rb = float(rng.uniform(0.85, 1.50))
+        bubbles[(r, c)] = [(rad_pos * float(np.cos(ang)), rad_pos * float(np.sin(ang)), rb)]
+    return bubbles
+
+
+def _draw_micro_bubbles(
+    roi: np.ndarray,
+    bx: np.ndarray,
+    by: np.ndarray,
+    blist: list[tuple[float, float, float]],
+    dark_plate: bool = False,
+) -> None:
+    """Render tiny refractive air micro-bubbles inside a well ROI."""
+    for ox, oy, rb in blist:
+        db = np.hypot(bx - ox, by - oy)
+        ring = np.exp(-((db - rb) / 0.44) ** 2)
+        inner = np.clip((rb - db) / max(0.55, rb * 0.7), 0.0, 1.0)
+        d_glint = np.hypot(bx - (ox - 0.34 * rb), by - (oy - 0.34 * rb))
+        glint = np.exp(-(d_glint / max(0.38, 0.34 * rb)) ** 2)
+        if dark_plate:
+            roi *= (1.0 - 0.25 * ring)[..., None]
+            roi += (14.0 * glint)[..., None]
+        else:
+            roi *= (1.0 - 0.31 * ring + 0.06 * inner)[..., None]
+            roi += (22.0 * glint)[..., None]
+
+
+def _render_clear_plate(
+    well_data: np.ndarray,
+    assay_style: str = "viability",
+    seed: int = 0,
+    noise_seed: int | None = None,
+) -> np.ndarray:
+    """Render a backlit translucent clear polystyrene 96-well microplate.
+
+    Uses physically based Beer-Lambert spectral attenuation, true concave
+    aqueous meniscus optics, 3D cylindrical polystyrene wall refraction with
+    internal liquid color reflection, radial camera parallax, micro-bubbles,
+    and live sCMOS shot + read noise.
+    """
+    g = _get_plate_geometry()
+    img = g["clear_base"].copy()
+    wells = g["wells"]
+
+    # Convert well_data (uint16 OD*10000 or float OD) to effective visual OD
+    arr = well_data.astype(np.float32)
+    od_grid = arr / 10000.0 if arr.max() > 50.0 else arr
+
+    # Optical Beer-Lambert extinction vectors (natural-log basis)
+    # Tuned so high-OD wells remain richly translucent like real backlit liquid,
+    # never flat opaque vector disks.
+    if assay_style == "elisa":
+        # Luminous acid-stopped TMB/HRP: crystal-clear -> pale straw -> sunshine yellow -> golden amber
+        k_rgb = np.array([0.042, 0.24, 1.62], dtype=np.float32)
+        od_base = 0.045
+        od_scale = 0.96
+    elif assay_style == "emerald":
+        # Emerald-green / cyan colorimetric assay (e.g., ABTS / malachite green)
+        k_rgb = np.array([1.22, 0.26, 0.72], dtype=np.float32)
+        od_base = 0.045
+        od_scale = 0.92
+    elif assay_style == "cyan":
+        # Pale cyan / TMB unstopped blue colorimetric assay
+        k_rgb = np.array([1.35, 0.38, 0.14], dtype=np.float32)
+        od_base = 0.045
+        od_scale = 0.85
+    elif assay_style == "bradford":
+        # Coomassie Brilliant Blue G-250 metachromatic shift (translucent honey-amber <-> cobalt blue)
+        k_unbound = np.array([0.16, 0.44, 0.88], dtype=np.float32)
+        k_bound = np.array([1.48, 0.64, 0.09], dtype=np.float32)
+        od_base = 0.0
+        od_scale = 1.0
+    else:
+        # MTT formazan: crystal-clear -> pale lavender -> luminous orchid -> rich royal violet
+        k_rgb = np.array([0.52, 1.32, 0.21], dtype=np.float32)
+        od_base = 0.068
+        od_scale = 0.96
+
+    bubbles = _sample_micro_bubbles(seed)
+
+    # Render all 96 wells from precomputed tight ROI geometry patches
+    for w in wells:
+        r = w["r"]
+        c = w["c"]
+        iy0, iy1, ix0, ix1 = w["iy0"], w["iy1"], w["ix0"], w["ix1"]
+        roi = img[iy0:iy1, ix0:ix1]
+        bg_roi = w["bg_clear_roi"]
+        path = w["path"]
+
+        od = max(0.0, float(od_grid[r, c]))
+        if assay_style == "bradford":
+            f_bound = float(np.clip((od - 0.12) / 1.45, 0.0, 1.0))
+            k_mix = (1.0 - f_bound) * k_unbound + f_bound * k_bound
+            c_dye = 0.78 + 0.50 * f_bound
+            trans = np.exp(-c_dye * path[..., None] * k_mix[None, None, :])
+            trans_mean = np.exp(-c_dye * 0.95 * k_mix)
+        else:
+            od_eff = max(0.0, od - od_base) * od_scale
+            # Subtle soft-knee Beer-Lambert stray light (0.045) preserves backlit translucency
+            # even at very high OD so wells always show meniscus depth & specular optics
+            raw_t = np.exp(-od_eff * path[..., None] * k_rgb[None, None, :])
+            trans = 0.045 + 0.955 * raw_t
+            trans_mean = 0.045 + 0.955 * np.exp(-od_eff * 0.95 * k_rgb)
+
+        # 1. Translucent internal reflection of the liquid's color inside the clear plastic cylinder wall!
+        w_ref = w["wall_ref_weight"]
+        wall_tint = bg_roi * (1.0 - w_ref[..., None] * (1.0 - trans_mean[None, None, :]))
+        roi[:] = wall_tint
+
+        # 2. Concave aqueous liquid core with TIR dark meniscus ring & crisp inner specular crescent
+        liq = bg_roi * trans * w["liq_shade_factor"][..., None]
+        spec_f = w["spec_f"]
+        liq = liq * (1.0 - spec_f[..., None]) + 251.0 * spec_f[..., None]
+
+        m_liq = w["m_liq"]
+        roi[:] = roi * (1.0 - m_liq[..., None]) + liq * m_liq[..., None]
+
+        # 3. Parallax-exposed inner cylindrical wall crescent (refracted colored plastic)
+        if w["has_crescent"]:
+            m_cr = w["m_crescent"]
+            cr_col = bg_roi * (0.48 + 0.52 * trans_mean[None, None, :]) * 0.86
+            roi[:] = roi * (1.0 - m_cr[..., None]) + cr_col * m_cr[..., None]
+
+        # 4. Tiny realistic micro-bubbles inside selected wells
+        blist = bubbles.get((r, c))
+        if blist:
+            _draw_micro_bubbles(roi, w["bx"], w["by"], blist, dark_plate=False)
+
+        # 5. Crisp jewel-like double-ring clear polystyrene cylindrical rim refraction
+        roi *= w["clear_wall_mul"][..., None]
+        roi += w["clear_lip_spec"][..., None]
+
+    # Live per-frame sCMOS sensor read + photon shot noise (fast in-place)
+    rng_n = _LIVE_CAM_RNG if noise_seed is None else np.random.default_rng(int(noise_seed) + 7100)
+    noise = rng_n.standard_normal(img.shape, dtype=np.float32)
+    noise *= (0.72 + 0.048 * np.sqrt(np.maximum(img, 0.0)))
+    img += noise
 
     return np.clip(img, 0.0, 255.0).astype(np.uint8)
 
@@ -354,182 +580,80 @@ def _render_clear_plate(
 def _render_black_fluorescence_plate(
     well_data: np.ndarray,
     seed: int = 0,
+    noise_seed: int | None = None,
 ) -> np.ndarray:
     """Render a matte black-walled 96-well optical-bottom fluorescence/luminescence plate.
 
     Features matte charcoal-black molded SBS deck with chamfered A1 corner,
-    subtle rim catchlights, richly saturated luminous emerald-cyan wells with
-    crisp concave meniscus TIR rings, inner cylindrical wall glow, and
-    saturated emerald optical bloom onto adjacent black plastic ridges.
+    interstitial dimples, crisp rim catchlights, richly saturated luminous
+    emerald-cyan wells with concave meniscus TIR rings, inner cylindrical wall
+    glow, subtle micro-bubbles, optical bloom, and live sCMOS read+shot noise.
     """
     g = _get_plate_geometry()
-    X = g["X"]
-    Y = g["Y"]
-    sd_outer = g["sd_outer"]
-    sd_inner = g["sd_inner"]
-    sd_shadow = g["sd_shadow"]
-    outer_light = g["outer_light"]
-    inner_light = g["inner_light"]
-    rib_field = g["rib_field"]
-    rib_edge = g["rib_edge"]
-    dimple_ring = g["dimple_ring"]
-    rn2 = g["rn2"]
-    well_cx = g["well_cx"]
-    well_cy = g["well_cy"]
+    img = g["black_base"].copy()
+    wells = g["wells"]
 
-    # 1. Deep matte-black optical imager stage
-    stage = (6.5 - 2.5 * rn2)[..., None] * np.array([0.92, 0.97, 1.0], dtype=np.float32)
-    img = stage.astype(np.float32)
-
-    # 2. Matte charcoal-black molded polystyrene SBS plate body
-    plate_mask = np.clip(0.5 - sd_outer, 0.0, 1.0)
-    deck_mask = np.clip(0.5 - sd_inner, 0.0, 1.0)
-
-    dir_sheen = 1.0 - 0.14 * ((X - _CX) / 256.0 + (Y - _CY) / 256.0)
-    deck_rgb = (20.0 * dir_sheen)[..., None] * np.array([0.94, 0.98, 1.02], dtype=np.float32)
-    channel_rgb = (15.5 * dir_sheen)[..., None] * np.array([0.94, 0.98, 1.02], dtype=np.float32)
-
-    plate_surface = deck_rgb * deck_mask[..., None] + channel_rgb * (1.0 - deck_mask[..., None])
-    img = img * (1.0 - plate_mask[..., None]) + plate_surface * plate_mask[..., None]
-
-    # Soft contact shadow around outer skirt
-    outside = np.clip(sd_outer, 0.0, None)
-    shadow = np.exp(-np.clip(sd_shadow, 0.0, None) / 3.8) * np.clip(outside / 1.0, 0.0, 1.0)
-    img *= (1.0 - 0.50 * shadow)[..., None]
-
-    # 3. Bevelled skirt ridges & A1 chamfer specular catchlights
-    outer_groove = np.exp(-((sd_outer + 0.45) / 0.78) ** 2)
-    outer_ridge = np.exp(-((sd_outer + 1.85) / 0.78) ** 2)
-    inner_groove = np.exp(-((sd_inner - 0.60) / 0.78) ** 2)
-    inner_ridge = np.exp(-((sd_inner + 1.00) / 0.78) ** 2)
-
-    img -= (9.5 * outer_groove + 8.5 * inner_groove + 3.5 * rib_edge)[..., None]
-    ridge_hi = (
-        outer_ridge * (10.0 + 16.0 * np.clip(outer_light, -0.3, 1.0))
-        + inner_ridge * (8.5 + 13.5 * np.clip(inner_light, -0.3, 1.0))
-        + 4.5 * rib_field
-        - 1.8 * dimple_ring * deck_mask
-    )
-    img += ridge_hi[..., None] * np.array([0.93, 0.98, 1.03], dtype=np.float32)
-
-    # 4. Normalize fluorescence/luminescence signal smoothly to [0, 1.0]
+    # Normalize fluorescence/luminescence signal smoothly to [0, 1.05]
     arr = well_data.astype(np.float32)
     lo = float(np.percentile(arr, 3))
     hi = float(np.percentile(arr, 99.5))
     span = max(hi - lo, 1.0)
     sig_norm = np.clip((arr - lo * 0.90) / span, 0.0, 1.05)
 
-    # Separate saturated emission buffer for crisp colored optical bloom
     emit_buf = np.zeros((_SIZE, _SIZE, 3), dtype=np.float32)
+    bubbles = _sample_micro_bubbles(seed + 19)
 
-    # 5. Render each of the 96 black-walled optical-bottom wells
-    half_roi = 21
-    for r in range(8):
-        cy = float(well_cy[r])
-        iy0 = max(0, int(cy) - half_roi)
-        iy1 = min(_SIZE, int(cy) + half_roi + 1)
-        for c in range(12):
-            cx = float(well_cx[c])
-            ix0 = max(0, int(cx) - half_roi)
-            ix1 = min(_SIZE, int(cx) + half_roi + 1)
+    for w in wells:
+        r = w["r"]
+        c = w["c"]
+        s = float(sig_norm[r, c])
+        if s <= 0.005:
+            continue
 
-            rx = X[iy0:iy1, ix0:ix1] - cx
-            ry = Y[iy0:iy1, ix0:ix1] - cy
-            r_top = np.hypot(rx, ry)
+        iy0, iy1, ix0, ix1 = w["iy0"], w["iy1"], w["ix0"], w["ix1"]
+        roi = img[iy0:iy1, ix0:ix1]
+        eroi = emit_buf[iy0:iy1, ix0:ix1]
+        m_liq = w["m_liq"]
 
-            px_s = -0.0085 * (cx - _CX)
-            py_s = -0.0085 * (cy - _CY)
-            bx = rx - px_s
-            by = ry - py_s
-            r_bot = np.hypot(bx, by)
+        s_loc = np.clip(s * w["f_spatial"], 0.0, 1.35)
+        em_r = 255.0 * (0.025 * s_loc + 0.24 * (np.clip(s_loc, 0.0, 1.3) ** 2.6))
+        em_g = 255.0 * (0.86 * (s_loc ** 0.78) + 0.08 * (s_loc ** 1.8))
+        em_b = 255.0 * (0.58 * (s_loc ** 0.86) + 0.14 * (s_loc ** 2.1))
 
-            cos_top = (-0.65 * rx - 0.76 * ry) / (r_top + 1e-4)
-            cos_bot = (-0.65 * bx - 0.76 * by) / (r_bot + 1e-4)
+        em_rgb = np.stack([em_r, em_g, em_b], axis=-1) * m_liq[..., None]
+        roi += em_rgb
 
-            roi = img[iy0:iy1, ix0:ix1]
-            eroi = emit_buf[iy0:iy1, ix0:ix1]
+        blist = bubbles.get((r, c))
+        if blist:
+            _draw_micro_bubbles(roi, w["bx"], w["by"], blist, dark_plate=True)
 
-            # Deep matte-black cylindrical well cup
-            m_aperture = np.clip((_R_INNER + 0.60 - r_top) / 0.95, 0.0, 1.0)
-            dark_cup = np.array([5.5, 7.0, 8.0], dtype=np.float32)
-            roi[:] = roi * (1.0 - m_aperture[..., None]) + dark_cup * m_aperture[..., None]
+        bloom_rgb = np.stack([em_r * 0.35, em_g * 0.95, em_b * 0.80], axis=-1) * m_liq[..., None]
+        eroi += bloom_rgb
 
-            # Crisp bevelled matte-black top collar with fine directional catchlight
-            ring_outer = np.exp(-((r_top - _R_COLLAR) / 0.72) ** 2)
-            ring_lip = np.exp(-((r_top - _R_WALL) / 0.72) ** 2)
-            ring_inner = np.exp(-((r_top - (_R_INNER + 0.30)) / 0.65) ** 2)
+        # Cylindrical matte-black inner wall emerald reflection (parallax crescent)
+        m_cr = w["m_crescent"]
+        wall_glow = np.array([
+            255.0 * (0.015 * s + 0.06 * (s ** 2.4)),
+            255.0 * (0.44 * (s ** 0.85)),
+            255.0 * (0.31 * (s ** 0.92)),
+        ], dtype=np.float32)
+        roi += m_cr[..., None] * wall_glow[None, None, :]
 
-            roi -= (9.0 * ring_outer + 6.5 * ring_inner)[..., None]
-            lip_val = (6.5 + 19.0 * np.clip(cos_top, 0.0, 1.0) ** 1.7) * ring_lip
-            roi += lip_val[..., None] * np.array([0.92, 0.97, 1.02], dtype=np.float32)
+        # Colored catchlight along the well's own bevelled black rim
+        roi += (w["b_ring_lip"] * 0.28)[..., None] * wall_glow[None, None, :]
 
-            # Well liquid geometry & subtle dark-well meniscus contour
-            u = r_bot / _R_INNER
-            u_clamped = np.clip(u, 0.0, 1.0)
-            m_liq = np.clip((_R_INNER + 0.20 - r_bot) / 0.85, 0.0, 1.0) * m_aperture
-
-            dark_men = np.exp(-((u_clamped - 0.79) / 0.068) ** 2) * (
-                0.35 + 0.65 * np.clip(-cos_bot, 0.0, 1.0)
-            )
-            roi += (m_liq * dark_men * 8.5)[..., None] * np.array([0.70, 0.95, 0.92], dtype=np.float32)
-
-            # Richly saturated luminous emerald-cyan fluorescence emission (never blown out!)
-            s = float(sig_norm[r, c])
-            if s > 0.005:
-                # Realistic optical-bottom well emission profile (matches real fluorescence imagers):
-                #  - Crisp bright curved meniscus TIR ring at u ~ 0.81
-                #  - Thin dark optical refraction trough right outside meniscus (u ~ 0.92)
-                #  - Luminous slightly concave-shaded liquid pool in center (u < 0.70)
-                men_tir = np.exp(-((u_clamped - 0.80) / 0.068) ** 2)
-                men_trough = np.exp(-((u_clamped - 0.93) / 0.055) ** 2)
-                core_pool = (
-                    0.82
-                    + 0.10 * (1.0 - 0.30 * (u_clamped ** 2))
-                    - 0.05 * cos_bot * u_clamped
-                )
-                spatial = (
-                    core_pool * (1.0 - 0.38 * men_trough)
-                    + 0.36 * men_tir * (0.65 + 0.35 * np.clip(-cos_bot, -0.2, 1.0))
-                )
-
-                # Rich emerald-green to aqua-cyan emission curve (keeps vivid jewel color even at max!)
-                s_loc = np.clip(s * spatial, 0.0, 1.35)
-                # Subtle mint highlight only at peak meniscus TIR ring; red stays low so wells never bleach white
-                em_r = 255.0 * (0.025 * s_loc + 0.24 * (np.clip(s_loc, 0.0, 1.3) ** 2.6))
-                em_g = 255.0 * (0.86 * (s_loc ** 0.78) + 0.08 * (s_loc ** 1.8))
-                em_b = 255.0 * (0.58 * (s_loc ** 0.86) + 0.14 * (s_loc ** 2.1))
-
-                em_rgb = np.stack([em_r, em_g, em_b], axis=-1) * m_liq[..., None]
-                roi += em_rgb
-
-                # Saturated green-cyan component into bloom buffer (no milky gray fog!)
-                bloom_rgb = np.stack([em_r * 0.35, em_g * 0.95, em_b * 0.80], axis=-1) * m_liq[..., None]
-                eroi += bloom_rgb
-
-                # Cylindrical matte-black inner wall emerald reflection (parallax crescent)
-                m_crescent = m_aperture * np.clip((r_bot - (_R_INNER - 0.45)) / 0.95, 0.0, 1.0)
-                wall_glow = np.array([
-                    255.0 * (0.015 * s + 0.06 * (s ** 2.4)),
-                    255.0 * (0.42 * (s ** 0.85)),
-                    255.0 * (0.30 * (s ** 0.92)),
-                ], dtype=np.float32)
-                roi += m_crescent[..., None] * wall_glow[None, None, :]
-
-                # Colored catchlight along the well's own bevelled black rim
-                roi += (ring_lip * 0.26)[..., None] * wall_glow[None, None, :]
-
-    # 6. Crisp saturated emerald optical bloom onto adjacent black ridges & walls
+    # Crisp saturated emerald optical bloom onto adjacent black ridges & walls
     bloom_tight = cv2.GaussianBlur(emit_buf, (0, 0), sigmaX=2.8)
     bloom_wide = cv2.GaussianBlur(emit_buf, (0, 0), sigmaX=9.0)
-    # Weight bloom slightly stronger on raised bevel ridges (realistic surface reflection)
     img += 0.20 * bloom_tight + 0.065 * bloom_wide
 
     # Gentle highlight rolloff preserving deep emerald-cyan saturation
     img = 255.0 * (1.0 - np.exp(-np.clip(img, 0.0, None) / 260.0)) / (1.0 - np.exp(-255.0 / 260.0))
 
-    # 7. Subtle sCMOS imager read noise
-    rng = np.random.default_rng(seed + 7200)
-    img += rng.normal(0.0, 1.15, img.shape).astype(np.float32)
+    # Live sCMOS imager read + shot noise
+    rng_n = _LIVE_CAM_RNG if noise_seed is None else np.random.default_rng(int(noise_seed) + 7200)
+    shot_std = 1.05 + 0.095 * np.sqrt(np.maximum(img, 0.0))
+    img += rng_n.standard_normal(img.shape, dtype=np.float32) * shot_std
 
     return np.clip(img, 0.0, 255.0).astype(np.uint8)
 
@@ -538,6 +662,7 @@ def _plate_to_512(
     well_data: np.ndarray,
     cmap_name: str = "viability",
     seed: int = 0,
+    noise_seed: int | None = None,
 ) -> np.ndarray:
     """Render an 8x12 well grid as a photorealistic 512x512 RGB microplate photograph.
 
@@ -547,18 +672,20 @@ def _plate_to_512(
         8x12 plate reader detector array (OD*10000 or RLU/RFU).
     cmap_name : str
         Assay visual preset: ``'viability'`` (MTT purple), ``'elisa'`` (TMB yellow),
-        ``'bradford'`` (Coomassie blue/brown), or ``'fluorescence'`` / ``'kinase'``
-        (black-walled plate with glowing emerald-cyan wells). Any legacy matplotlib
-        name defaults to ``'viability'``.
+        ``'bradford'`` (Coomassie blue/brown), ``'emerald'``, ``'cyan'``, or
+        ``'fluorescence'`` / ``'kinase'`` (black-walled plate with glowing emerald-cyan).
     seed : int
-        Random seed for subtle optical sensor grain.
+        Random seed for deterministic plate micro-bubbles.
+    noise_seed : int or None
+        Fixed sensor noise seed (for reproducible stills) or ``None`` for live
+        per-frame sCMOS shot + read noise.
     """
     style = str(cmap_name).lower()
     if style in ("fluorescence", "luminescence", "kinase", "black"):
-        return _render_black_fluorescence_plate(well_data, seed=seed)
-    if style not in ("viability", "elisa", "bradford"):
+        return _render_black_fluorescence_plate(well_data, seed=seed, noise_seed=noise_seed)
+    if style not in ("viability", "elisa", "bradford", "emerald", "cyan"):
         style = "viability"
-    return _render_clear_plate(well_data, assay_style=style, seed=seed)
+    return _render_clear_plate(well_data, assay_style=style, seed=seed, noise_seed=noise_seed)
 
 
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
@@ -575,23 +702,22 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     # 1 — MTT viability assay on backlit clear polystyrene 96-well plate
     sim_v = create_sim(assay_type="viability", seed=seed)
     v1 = snap_channel(sim_v, mode=0, exposure=50.0, intensity=1.0)
-    img1 = _plate_to_512(v1, cmap_name="viability", seed=seed)
+    img1 = _plate_to_512(v1, cmap_name="viability", seed=seed, noise_seed=seed)
 
     # 2 — TMB/HRP ELISA assay on backlit clear polystyrene 96-well plate
     sim_e = create_sim(assay_type="elisa", seed=seed + 1)
     e1 = snap_channel(sim_e, mode=0, exposure=50.0, intensity=1.0)
-    img2 = _plate_to_512(e1, cmap_name="elisa", seed=seed + 1)
+    img2 = _plate_to_512(e1, cmap_name="elisa", seed=seed + 1, noise_seed=seed + 1)
 
     # 3 — Coomassie Bradford protein assay on backlit clear polystyrene 96-well plate
     sim_b = create_sim(assay_type="bradford", seed=seed + 2)
     b1 = snap_channel(sim_b, mode=0, exposure=50.0, intensity=1.0)
-    img3 = _plate_to_512(b1, cmap_name="bradford", seed=seed + 2)
+    img3 = _plate_to_512(b1, cmap_name="bradford", seed=seed + 2, noise_seed=seed + 2)
 
     # 4 — Black-walled optical-bottom fluorescence/luminescence microplate
-    # Use fluorogenic kinase preset for rich, unsaturated dynamic range across all 8 dilutions
     sim_f = create_sim(assay_type="kinase", seed=seed + 3)
     f1 = snap_channel(sim_f, mode=0, exposure=50.0, intensity=1.0)
-    img4 = _plate_to_512(f1, cmap_name="fluorescence", seed=seed + 3)
+    img4 = _plate_to_512(f1, cmap_name="fluorescence", seed=seed + 3, noise_seed=seed + 3)
 
     del sim_v, sim_e, sim_b, sim_f
     return [img1, img2, img3, img4]

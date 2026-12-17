@@ -796,11 +796,11 @@ class CardioSim(SimBase):
         # Longitudinal myofibril fiber relief + delicate transverse sarcomeric striations
         bf += myofibrils * 10.5
         bf += sarcomeres * 8.2
-        # Translucent oval nuclei: subtle lighter shade-off + envelope + crisp dark nucleoli
+        # Translucent oval nuclei: subtle lighter shade-off + envelope + varied soft dark nucleoli
         bf += nuc_bf * 12.5
-        bf += nuc_bf * fine_noise * 2.8
+        bf += nuc_bf * fine_noise * 3.2
         bf -= nuc_rim * 16.5
-        bf -= nucleolus * 48.0
+        bf -= nucleolus * 36.0
         # Crisp perinuclear phase-dark vesicles / mitochondrial granules
         bf -= granules * 44.0
         # Fine cytoplasmic optical granularity
@@ -868,7 +868,7 @@ class CardioSim(SimBase):
                 cv2.circle(vesicles, (int(vx), int(vy)), vr, float(mem_rng.uniform(0.4, 1.0)), -1, cv2.LINE_AA)
         vesicles = cv2.GaussianBlur(vesicles, (0, 0), 0.85) * cyto_no_nuc
 
-        mem = np.full((A, A), 3.0, dtype=np.float32)
+        mem = np.full((A, A), 4.2, dtype=np.float32)
         mem += cell_mask_bf * cx_expr * (7.5 + 2.5 * med_noise) * (1.0 - 0.50 * nuc_gcamp)
         mem += vesicles * cx_expr * 34.0
         mem += lateral_junctions * cx_expr * 98.0
@@ -1091,10 +1091,14 @@ class CardioSim(SimBase):
         cx_world = float(self.camera_offset[0] + self._drift_accumulator[0]) + out_w * 0.5
         cy_world = float(self.camera_offset[1] + self._drift_accumulator[1]) + out_h * 0.5
         half = fov_world * 0.5
-        max_x0 = max(0.0, float(self.width) - fov_world)
-        max_y0 = max(0.0, float(self.height) - fov_world)
-        x0 = max(0.0, min(cx_world - half, max_x0))
-        y0 = max(0.0, min(cy_world - half, max_y0))
+        if getattr(self, "_mirror_tile", False):
+            x0 = cx_world - half
+            y0 = cy_world - half
+        else:
+            max_x0 = max(0.0, float(self.width) - fov_world)
+            max_y0 = max(0.0, float(self.height) - fov_world)
+            x0 = max(0.0, min(cx_world - half, max_x0))
+            y0 = max(0.0, min(cy_world - half, max_y0))
         scale = out_w / fov_world
         return x0, y0, scale, out_h, out_w
 
@@ -1118,6 +1122,18 @@ class CardioSim(SimBase):
                 return sub
             use_interp = cv2.INTER_AREA if (interp != cv2.INTER_NEAREST and iw > out_w) else interp
             return cv2.resize(sub, (out_w, out_h), interpolation=use_interp)
+        if getattr(self, "_mirror_tile", False) and (
+            fx0 < 0.0 or fy0 < 0.0 or fx0 + fw > aw or fy0 + fh > ah
+        ):
+            px = max(1.0, 2.0 * (aw - 1))
+            py = max(1.0, 2.0 * (ah - 1))
+            xs = (np.arange(out_w, dtype=np.float32) * np.float32(fw / out_w) + np.float32(fx0)) % np.float32(px)
+            ys = (np.arange(out_h, dtype=np.float32) * np.float32(fh / out_h) + np.float32(fy0)) % np.float32(py)
+            xs = np.where(xs < aw, xs, np.float32(px) - xs).astype(np.float32)
+            ys = np.where(ys < ah, ys, np.float32(py) - ys).astype(np.float32)
+            map_x = np.broadcast_to(xs[None, :], (out_h, out_w))
+            map_y = np.broadcast_to(ys[:, None], (out_h, out_w))
+            return cv2.remap(arr, map_x, map_y, interpolation=interp, borderMode=cv2.BORDER_REFLECT_101)
         M = np.array([
             [out_w / fw, 0.0, -fx0 * (out_w / fw)],
             [0.0, out_h / fh, -fy0 * (out_h / fh)],
@@ -1228,7 +1244,7 @@ class CardioSim(SimBase):
         # Filmic Reinhard highlight rolloff preserves nuclear shadows & myofibril
         # detail even inside the brightest systolic cells (never flat neon polygons!)
         sig_tone = sig / (1.0 + 0.34 * sig)
-        img_f = 3.0 + sig_tone * 228.0
+        img_f = 4.2 + sig_tone * 226.0
         return np.clip(img_f, 0.0, 255.0).astype(np.uint8)
 
     def _render_mem_viewport(self, vp: dict, x0: float, y0: float,

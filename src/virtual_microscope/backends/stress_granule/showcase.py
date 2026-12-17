@@ -6,8 +6,8 @@ import numpy as np
 
 from virtual_microscope._showcase_utils import composite_add, to_gray
 
-# Realistic epifluorescence LUTs matching widefield DAPI (royal blue) and G3BP1-GFP (emerald green)
-_DAPI_BLUE = (30, 108, 255)
+# Realistic epifluorescence LUTs matching widefield DAPI (deep royal blue) and G3BP1-GFP (emerald green)
+_DAPI_BLUE = (22, 82, 248)
 _GFP_GREEN = (24, 255, 52)
 
 
@@ -31,8 +31,9 @@ def _tint_fluorescence(
 ) -> np.ndarray:
     """Map bright-on-dark fluorescence sensor data directly to an RGB LUT."""
     f = to_gray(img).astype(np.float32)
-    lo = float(min(6.5, np.percentile(f, 1.5)))
-    hi = float(max(np.percentile(f, phigh), lo + 80.0))
+    # Preserve natural sCMOS dark floor instead of clipping background to flat 0
+    lo = float(min(2.5, np.percentile(f, 0.5)))
+    hi = float(max(np.percentile(f, phigh), lo + 85.0))
     norm = np.clip((f - lo) / (hi - lo), 0.0, 1.0)
     if gamma != 1.0:
         norm = np.power(norm, gamma)

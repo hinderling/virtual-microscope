@@ -20,7 +20,7 @@ from virtual_microscope.pipeline.nuclear_texture import render_textured_nuclei
 
 # ── Fast optical blur & cached periodic texture tiles ─────────────────────
 
-_NUC_VERTS = 24
+_NUC_VERTS = 32
 _NUC_ANGLES = np.linspace(0.0, 2.0 * np.pi, _NUC_VERTS, endpoint=False)
 _NUC_COS = np.cos(_NUC_ANGLES)
 _NUC_SIN = np.sin(_NUC_ANGLES)
@@ -321,7 +321,10 @@ class VoronoiSim(SimBase):
 
         # Lazy per-cell appearance cache (auto-extends on cell division)
         self._cell_nucleoli: list = []
+        self._cell_nucleoli_meta: list = []
+        self._cell_chromocenters: list = []
         self._cell_nuc_harmonics: np.ndarray = np.zeros((0, 4), dtype=np.float32)
+        self._cell_nuc_kidney: np.ndarray = np.zeros((0, 3), dtype=np.float32)
         self._cell_tex_off: np.ndarray = np.zeros((0, 2), dtype=np.float32)
         self._cell_golgi_angle: np.ndarray = np.zeros(0, dtype=np.float32)
         self._init_warp_field()
@@ -344,8 +347,8 @@ class VoronoiSim(SimBase):
         # Offset: fraction of nucleus_radii in random direction
         self._nuc_offset_frac = self.rng.uniform(0.0, 0.3, self.n_cells)
         self._nuc_offset_angle = self.rng.uniform(0, 2 * np.pi, self.n_cells)
-        # Ellipticity: axis ratio and orientation
-        self._nuc_aspect = self.rng.uniform(1.0, 1.3, self.n_cells)
+        # Ellipticity: axis ratio and orientation (natural kidney/oval variety)
+        self._nuc_aspect = self.rng.uniform(1.06, 1.44, self.n_cells)
         self._nuc_orient = self.rng.uniform(0, np.pi, self.n_cells)
 
         # Per-cell render visibility (False = ghost cell, skipped in all channels)
@@ -363,11 +366,11 @@ class VoronoiSim(SimBase):
             "magnification": 40,
         }
         self._bf_pipeline = OpticalPipeline(
-            psf_sigma=0, noise={"photon_scale": 5.0, "read_std": 3.0},
+            psf_sigma=0, noise={"photon_scale": 8.0, "read_std": 1.6},
             vignette=0.10, rng_seed=seed + 1000,
         )
         self._nuc_pipeline = OpticalPipeline(
-            psf_sigma=1.0, noise={"photon_scale": 3.0, "read_std": 2.5},
+            psf_sigma=0.95, noise={"photon_scale": 5.0, "read_std": 1.4},
             chromatic=chromatic_fl, rng_seed=seed + 2000,
         )
         # Membrane PSF needs to be visible after the internal_scale (~4×)
@@ -376,7 +379,7 @@ class VoronoiSim(SimBase):
         # combo is moderate sigma + thicker base ridges (handled in
         # _render_mem_full).
         self._mem_pipeline = OpticalPipeline(
-            psf_sigma=2.5, noise={"photon_scale": 3.0, "read_std": 2.5},
+            psf_sigma=2.5, noise={"photon_scale": 5.0, "read_std": 1.4},
             chromatic=chromatic_fl, rng_seed=seed + 3000,
         )
 
@@ -654,14 +657,14 @@ class VoronoiSim(SimBase):
 
         wrng = np.random.default_rng(self.seed + 31337)
         # 3 spatial scales x 2 orientations = 6 harmonic components for dx and dy
-        # Total RMS gradient stays < 0.38 so the warp is guaranteed fold-free.
+        # Richer smooth organic curvature while keeping RMS gradient < 0.44 (fold-free).
         scale_specs = [
-            (0.85 * spacing, min(3.0, 0.036 * spacing)),
-            (0.46 * spacing, min(1.5, 0.015 * spacing)),
-            (0.24 * spacing, min(0.7, 0.0055 * spacing) + 0.35 * max(0.0, self.membrane_ruffle)),
+            (0.88 * spacing, min(4.2, 0.056 * spacing)),
+            (0.45 * spacing, min(2.0, 0.023 * spacing)),
+            (0.24 * spacing, min(0.85, 0.0075 * spacing) + 0.35 * max(0.0, self.membrane_ruffle)),
         ]
-        kx_list, ky_list, px_list, py_list, ax_list, ay_list = [], [], [], [], [], []
-        for wl, amp in scale_specs:
+        kx_list, ky_list, px_list, py_list, ax_list, ay_list, om_list = [], [], [], [], [], [], []
+        for si, (wl, amp) in enumerate(scale_specs):
             k_mag = 2.0 * np.pi / max(6.0, wl)
             base_ang = wrng.uniform(0.0, np.pi)
             for d_ang in (0.0, 0.5 * np.pi + wrng.uniform(-0.25, 0.25)):
@@ -672,12 +675,15 @@ class VoronoiSim(SimBase):
                 py_list.append(wrng.uniform(0.0, 2.0 * np.pi))
                 ax_list.append(amp)
                 ay_list.append(amp)
+                # Gentle temporal breathing frequencies on medium/fine scales only
+                om_list.append(float(wrng.uniform(0.18, 0.42)) * (0.0 if si == 0 else (0.5 if si == 1 else 1.0)))
         self._warp_kx = np.array(kx_list, dtype=np.float64)
         self._warp_ky = np.array(ky_list, dtype=np.float64)
         self._warp_px = np.array(px_list, dtype=np.float64)
         self._warp_py = np.array(py_list, dtype=np.float64)
         self._warp_ax = np.array(ax_list, dtype=np.float64)
         self._warp_ay = np.array(ay_list, dtype=np.float64)
+        self._warp_omega = np.array(om_list, dtype=np.float64)
 
     def _warp_points(self, pts: np.ndarray) -> np.ndarray:
         """Apply the smooth organic boundary displacement to an (N, 2) array."""
@@ -693,6 +699,13 @@ class VoronoiSim(SimBase):
         taper = tx * ty
 
         phase = x[:, None] * self._warp_kx[None, :] + y[:, None] * self._warp_ky[None, :]
+        # Subtle continuous sub-pixel cortical micro-ruffling on live specimens
+        # (diffeomorphic: adjacent cells stay 100% flush with zero gaps or jumps)
+        if not getattr(self, "_fixed_specimen", False):
+            sim_t = float(getattr(self, "_time", 0.0))
+            if sim_t > 0.0 and hasattr(self, "_warp_omega"):
+                t_shift = 0.22 * np.sin(sim_t * self._warp_omega[None, :])
+                phase = phase + t_shift
         dx = np.sin(phase + self._warp_px[None, :]) @ self._warp_ax
         dy = np.sin(phase + self._warp_py[None, :]) @ self._warp_ay
 
@@ -747,36 +760,92 @@ class VoronoiSim(SimBase):
                 self.render_polygons.append(self.cell_polygons[-1])
 
     def _ensure_cell_looks(self):
-        """Lazily populate deterministic per-cell nucleoli, wobble, and texture offsets.
+        """Lazily populate deterministic per-cell nucleoli, chromocenters, kidney wobble, and texture offsets.
 
         Safe under DynamicVoronoiSim cell division (auto-extends whenever
-        ``self.n_cells`` grows).
+        ``self.n_cells`` grows). Preserves ``_cell_nucleoli`` as 3-tuples
+        ``(angle, dist_frac, radius_frac)`` and ``_cell_nuc_harmonics`` as
+        shape ``(N, 4)`` for full subclass compatibility.
         """
         cur = len(self._cell_nucleoli)
         if cur >= self.n_cells:
             return
+        if not hasattr(self, "_cell_nucleoli_meta"):
+            self._cell_nucleoli_meta = []
+        if not hasattr(self, "_cell_chromocenters"):
+            self._cell_chromocenters = []
+        if not hasattr(self, "_cell_nuc_kidney"):
+            self._cell_nuc_kidney = np.zeros((cur, 3), dtype=np.float32)
+
         new_n = self.n_cells - cur
         harmonics = np.empty((new_n, 4), dtype=np.float32)
+        kidney = np.empty((new_n, 3), dtype=np.float32)
         tex_off = np.empty((new_n, 2), dtype=np.float32)
         golgi_ang = np.empty(new_n, dtype=np.float32)
         for k in range(new_n):
             idx = cur + k
             lrng = np.random.default_rng(self.seed + idx * 7919 + 17)
-            # 1-3 nucleoli per cell: (angle, dist_frac, radius_frac)
-            n_nuc = int(lrng.choice([1, 1, 2, 2, 3]))
+            # 1-3 irregular varied-size nucleoli per cell (NEVER identical twin circles!)
+            n_nuc = int(lrng.choice([1, 1, 2, 2, 2, 3]))
             nucs = []
-            for _ in range(n_nuc):
-                nucs.append((
-                    float(lrng.uniform(0.0, 2.0 * np.pi)),
-                    float(lrng.uniform(0.14, 0.50)),
-                    float(lrng.uniform(0.15, 0.23)),
+            nucs_meta = []
+            placed_ang: list[float] = []
+            for ni in range(n_nuc):
+                # Distinct size hierarchy: 1 dominant + smaller secondary/tertiary nucleoli
+                if ni == 0:
+                    rad_f = float(lrng.uniform(0.16, 0.25))
+                    dist_f = float(lrng.uniform(0.08, 0.38))
+                elif ni == 1:
+                    rad_f = float(lrng.uniform(0.09, 0.17))
+                    dist_f = float(lrng.uniform(0.24, 0.52))
+                else:
+                    rad_f = float(lrng.uniform(0.07, 0.13))
+                    dist_f = float(lrng.uniform(0.26, 0.56))
+                # Pick well-separated non-symmetric angles
+                ang = float(lrng.uniform(0.0, 2.0 * np.pi))
+                for _ in range(10):
+                    cand = float(lrng.uniform(0.0, 2.0 * np.pi))
+                    if all(abs(((cand - pa + np.pi) % (2.0 * np.pi)) - np.pi) > 1.05 for pa in placed_ang):
+                        ang = cand
+                        break
+                placed_ang.append(ang)
+                nucs.append((ang, dist_f, rad_f))
+                # (ellipse_aspect, ellipse_angle_deg, density_weight)
+                nucs_meta.append((
+                    float(lrng.uniform(1.08, 1.52)),
+                    float(lrng.uniform(0.0, 180.0)),
+                    float(lrng.uniform(0.62, 1.00) if ni > 0 else lrng.uniform(0.78, 1.00)),
                 ))
             self._cell_nucleoli.append(nucs)
-            # Subtle organic nuclear contour irregularity (2nd & 3rd harmonics)
-            harmonics[k, 0] = lrng.uniform(0.015, 0.055)
+            self._cell_nucleoli_meta.append(nucs_meta)
+
+            # 4-8 bright heterochromatin chromocenters per cell: (ang, dist_f, rad_f, amp)
+            n_cc = int(lrng.integers(4, 9))
+            ccs = []
+            for _ in range(n_cc):
+                cc_ang = float(lrng.uniform(0.0, 2.0 * np.pi))
+                cc_dist = float(np.sqrt(lrng.uniform(0.06, 0.72)))
+                cc_rad = float(lrng.uniform(0.075, 0.155))
+                cc_amp = float(lrng.uniform(0.32, 0.82))
+                ccs.append((cc_ang, cc_dist, cc_rad, cc_amp))
+            self._cell_chromocenters.append(ccs)
+
+            # Organic nuclear contour irregularity (2nd & 3rd harmonics)
+            harmonics[k, 0] = lrng.uniform(0.022, 0.070)
             harmonics[k, 1] = lrng.uniform(0.0, 2.0 * np.pi)
-            harmonics[k, 2] = lrng.uniform(0.010, 0.035)
+            harmonics[k, 2] = lrng.uniform(0.014, 0.046)
             harmonics[k, 3] = lrng.uniform(0.0, 2.0 * np.pi)
+            # Optional gentle kidney-bean indentation (~48% of nuclei)
+            if lrng.random() < 0.48:
+                kidney[k, 0] = lrng.uniform(0.07, 0.20)
+                # Indent along minor-axis flank (±pi/2) with mild angular jitter
+                side_k = (0.5 * np.pi) if lrng.random() < 0.5 else (-0.5 * np.pi)
+                kidney[k, 1] = side_k + lrng.uniform(-0.42, 0.42)
+                kidney[k, 2] = lrng.uniform(0.48, 0.76)
+            else:
+                kidney[k, 0] = 0.0
+                kidney[k, 1] = 0.0
+                kidney[k, 2] = 0.60
             tex_off[k, 0] = lrng.uniform(0.0, 1.0)
             tex_off[k, 1] = lrng.uniform(0.0, 1.0)
             golgi_ang[k] = lrng.uniform(0.0, 2.0 * np.pi)
@@ -784,6 +853,10 @@ class VoronoiSim(SimBase):
         self._cell_nuc_harmonics = (
             np.vstack([self._cell_nuc_harmonics, harmonics])
             if len(self._cell_nuc_harmonics) else harmonics
+        )
+        self._cell_nuc_kidney = (
+            np.vstack([self._cell_nuc_kidney, kidney])
+            if len(self._cell_nuc_kidney) else kidney
         )
         self._cell_tex_off = (
             np.vstack([self._cell_tex_off, tex_off])
@@ -795,7 +868,7 @@ class VoronoiSim(SimBase):
         )
 
     def _build_nucleus_geometry(self, renderable=None, positive_mask=None):
-        """Vectorized organic oval polygons for all visible nuclei at internal scale.
+        """Vectorized organic oval/kidney polygons for all visible nuclei at internal scale.
 
         Returns (indices, centers_int, radii_int, polys_float) where
         polys_float has shape (M, _NUC_VERTS, 2).
@@ -836,11 +909,19 @@ class VoronoiSim(SimBase):
         asp = self._nuc_aspect[idxs]
         ori = self._nuc_orient[idxs]
 
-        # Organic wobble
+        # Organic wobble + gentle kidney-bean flank indentation
         h = self._cell_nuc_harmonics[idxs]
         wobble = (1.0
                   + h[:, 0:1] * np.cos(2.0 * _NUC_ANGLES[None, :] + h[:, 1:2])
                   + h[:, 2:3] * np.cos(3.0 * _NUC_ANGLES[None, :] + h[:, 3:4]))
+        if hasattr(self, "_cell_nuc_kidney") and len(self._cell_nuc_kidney) >= self.n_cells:
+            kd = self._cell_nuc_kidney[idxs]
+            d_th = np.arctan2(
+                np.sin(_NUC_ANGLES[None, :] - kd[:, 1:2]),
+                np.cos(_NUC_ANGLES[None, :] - kd[:, 1:2]),
+            )
+            wobble = wobble - kd[:, 0:1] * np.exp(-((d_th / np.maximum(kd[:, 2:3], 0.25)) ** 2))
+            wobble = np.clip(wobble, 0.62, 1.25)
 
         lx = (r_i * asp)[:, None] * wobble * _NUC_COS[None, :]
         ly = r_i[:, None] * wobble * _NUC_SIN[None, :]
@@ -856,14 +937,16 @@ class VoronoiSim(SimBase):
 
     def _render_nucleoli_field(self, idxs: np.ndarray, centers: np.ndarray,
                                radii: np.ndarray) -> np.ndarray:
-        """Render soft 2D float32 nucleoli field in [0, 1] for given nuclei."""
+        """Render soft 2D float32 irregular nucleoli field in [0, 1] for given nuclei."""
         canvas = np.zeros((self._ih, self._iw), dtype=np.uint8)
         s = float(self.internal_scale)
+        meta_all = getattr(self, "_cell_nucleoli_meta", [])
         for idx, (ncx, ncy), r_i in zip(idxs, centers, radii):
             asp = float(self._nuc_aspect[idx])
             ori = float(self._nuc_orient[idx])
             co, so = np.cos(ori), np.sin(ori)
-            for ang, dist_f, rad_f in self._cell_nucleoli[idx]:
+            meta_i = meta_all[idx] if idx < len(meta_all) else None
+            for ni, (ang, dist_f, rad_f) in enumerate(self._cell_nucleoli[idx]):
                 nr = rad_f * r_i
                 if nr < 0.7:
                     continue
@@ -871,13 +954,52 @@ class VoronoiSim(SimBase):
                 ly = dist_f * r_i * np.sin(ang)
                 px = ncx + lx * co - ly * so
                 py = ncy + lx * so + ly * co
+                if meta_i is not None and ni < len(meta_i):
+                    e_asp, e_deg, dens = meta_i[ni]
+                else:
+                    e_asp, e_deg, dens = 1.22, 25.0 * ni, 0.85
+                ax_maj = max(1, int(round(nr * np.sqrt(e_asp) * 4.0)))
+                ax_min = max(1, int(round((nr / np.sqrt(e_asp)) * 4.0)))
+                val = int(np.clip(round(dens * 255.0), 60, 255))
+                cv2.ellipse(
+                    canvas,
+                    (int(round(px * 4.0)), int(round(py * 4.0))),
+                    (ax_maj, ax_min),
+                    float(e_deg), 0.0, 360.0,
+                    val, -1, lineType=cv2.LINE_AA, shift=2,
+                )
+        return _fast_blur(canvas.astype(np.float32) * (1.0 / 255.0), 0.50 * s)
+
+    def _render_chromocenters_field(self, idxs: np.ndarray, centers: np.ndarray,
+                                    radii: np.ndarray) -> np.ndarray:
+        """Render soft 2D float32 heterochromatin chromocenter field in [0, 1]."""
+        canvas = np.zeros((self._ih, self._iw), dtype=np.uint8)
+        s = float(self.internal_scale)
+        cc_all = getattr(self, "_cell_chromocenters", [])
+        if not cc_all:
+            return np.zeros((self._ih, self._iw), dtype=np.float32)
+        for idx, (ncx, ncy), r_i in zip(idxs, centers, radii):
+            if idx >= len(cc_all):
+                continue
+            asp = float(self._nuc_aspect[idx])
+            ori = float(self._nuc_orient[idx])
+            co, so = np.cos(ori), np.sin(ori)
+            for ang, dist_f, rad_f, amp in cc_all[idx]:
+                cr = rad_f * r_i
+                if cr < 0.65:
+                    continue
+                lx = dist_f * r_i * asp * np.cos(ang)
+                ly = dist_f * r_i * np.sin(ang)
+                px = ncx + lx * co - ly * so
+                py = ncy + lx * so + ly * co
+                val = int(np.clip(round(amp * 255.0), 30, 255))
                 cv2.circle(
                     canvas,
                     (int(round(px * 4.0)), int(round(py * 4.0))),
-                    max(1, int(round(nr * 4.0))),
-                    255, -1, lineType=cv2.LINE_AA, shift=2,
+                    max(1, int(round(cr * 4.0))),
+                    val, -1, lineType=cv2.LINE_AA, shift=2,
                 )
-        return _fast_blur(canvas.astype(np.float32) * (1.0 / 255.0), 0.42 * s)
+        return _fast_blur(canvas.astype(np.float32) * (1.0 / 255.0), 0.52 * s)
 
     def _sample_cell_texture(self, tile2x: np.ndarray, tile_n: int,
                              idxs: np.ndarray, polys_list: list,
@@ -1394,18 +1516,20 @@ class VoronoiSim(SimBase):
             img -= 22.0 * np.clip(cyto_fine - 0.85, 0.0, None) * peri_ring
             img += 20.0 * np.clip(-cyto_fine - 1.45, 0.0, None) * peri_ring
 
-            # Translucent pale nucleus interior (lighter than cytoplasm like real MDCK phase-contrast)
-            img += (24.0 + 3.8 * cyto_med) * nm
+            # Translucent pale nucleus interior with delicate chromatin texture
+            img += (23.0 + 4.4 * cyto_med + 1.8 * cyto_fine) * nm
 
             # Subtle dark nuclear envelope rim from optical-path gradient
             nuc_env = _fast_blur(nm, 1.15 * s)
             nuc_env -= nm
             np.clip(nuc_env, 0.0, None, out=nuc_env)
-            img -= 42.0 * nuc_env
+            img -= 40.0 * nuc_env
 
-            # 1-3 dark nucleoli inside each translucent nucleus (shared with DAPI!)
+            # 1-3 soft irregular varied-size dark nucleoli inside each translucent nucleus (shared with DAPI!)
             nucleoli = self._render_nucleoli_field(nuc_idxs, nuc_centers, nuc_radii)
-            img -= 46.0 * nucleoli * np.clip(nm * 1.6, 0.0, 1.0)
+            nucl_halo = np.clip(_fast_blur(nucleoli, 0.95 * s) - nucleoli, 0.0, None)
+            img -= (33.0 + 3.5 * cyto_fine) * nucleoli * np.clip(nm * 1.6, 0.0, 1.0)
+            img += 10.0 * nucl_halo * nm
 
         # 5. Organic cell-cell junctions & soft luminous phase-contrast Becke halo
         junc_halo_u8 = np.zeros((h, w), dtype=np.uint8)
@@ -1498,18 +1622,21 @@ class VoronoiSim(SimBase):
         tiles = _get_texture_tiles(self.internal_scale)
         tile_n = tiles["n"]
 
-        # Near-black epifluorescence baseline (~4 ADU) + ultra-faint cell autofluorescence
-        img = np.full((h, w), 4.0, dtype=np.float32)
+        # Near-black epifluorescence baseline (~5 ADU) + faint perinuclear cytoplasmic autofluorescence
+        img = np.full((h, w), 5.0, dtype=np.float32)
 
         cell_polys = [
             np.rint(poly * s).astype(np.int32)
             for i, poly in enumerate(self.render_polygons[: self.n_cells])
             if len(poly) >= 3 and (renderable is None or renderable[i])
         ]
+        cell_mask_f = None
         if cell_polys:
             cm = np.zeros((h, w), dtype=np.uint8)
             cv2.fillPoly(cm, cell_polys, 255, lineType=cv2.LINE_AA)
-            img += 2.0 * (cm.astype(np.float32) * (1.0 / 255.0))
+            cell_mask_f = cm.astype(np.float32) * (1.0 / 255.0)
+            cyto_af = _tile_full(tiles["cyto_med"], tile_n, h, w, ox=self.seed * 17, oy=self.seed * 13)
+            img += cell_mask_f * np.clip(2.6 + 1.2 * cyto_af, 1.0, 4.8)
 
         # Vectorized domed nuclei (bright on dark background)
         nuc_idxs, nuc_centers, nuc_radii, nuc_polys_f = self._build_nucleus_geometry(
@@ -1521,15 +1648,32 @@ class VoronoiSim(SimBase):
             v_norm = vals / vmax
 
             nuc_polys_i = [np.rint(p).astype(np.int32) for p in nuc_polys_f]
+            mid_polys_i = [
+                np.rint(c[None, :] + 0.78 * (p - c[None, :])).astype(np.int32)
+                for p, c in zip(nuc_polys_f, nuc_centers)
+            ]
             inner_polys_i = [
-                np.rint(c[None, :] + 0.62 * (p - c[None, :])).astype(np.int32)
+                np.rint(c[None, :] + 0.50 * (p - c[None, :])).astype(np.int32)
                 for p, c in zip(nuc_polys_f, nuc_centers)
             ]
 
             dome_u8 = np.zeros((h, w), dtype=np.uint8)
-            _paint_quantized(dome_u8, nuc_polys_i, 0.74 * v_norm, bins=32)
+            _paint_quantized(dome_u8, nuc_polys_i, 0.54 * v_norm, bins=32)
+            _paint_quantized(dome_u8, mid_polys_i, 0.82 * v_norm, bins=32)
             _paint_quantized(dome_u8, inner_polys_i, v_norm, bins=32)
-            dome = _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 0.95 * s) * vmax
+            dome = _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 0.90 * s) * vmax
+
+            # Faint realistic perinuclear cytoplasmic autofluorescence halo
+            peri_u8 = np.zeros((h, w), dtype=np.uint8)
+            peri_polys_i = [
+                np.rint(c[None, :] + 1.85 * (p - c[None, :])).astype(np.int32)
+                for p, c in zip(nuc_polys_f, nuc_centers)
+            ]
+            cv2.fillPoly(peri_u8, peri_polys_i, 255, lineType=cv2.LINE_AA)
+            peri_af = _fast_blur(peri_u8.astype(np.float32) * (1.0 / 255.0), 3.2 * s)
+            if cell_mask_f is not None:
+                peri_af *= cell_mask_f
+            img += 3.8 * peri_af
 
             # Subtle nuclear lamina brightening near periphery
             rim_u8 = np.zeros((h, w), dtype=np.uint8)
@@ -1541,22 +1685,38 @@ class VoronoiSim(SimBase):
                 grp = [nuc_polys_i[j] for j in np.flatnonzero(q_rim == k)]
                 cv2.polylines(rim_u8, grp, True, int(round(k * 255.0 / 16.0)),
                               thickness=rim_t, lineType=cv2.LINE_AA)
-            rim = _fast_blur(rim_u8.astype(np.float32) * (1.0 / 255.0), 0.75 * s) * vmax
+            rim = _fast_blur(rim_u8.astype(np.float32) * (1.0 / 255.0), 0.72 * s) * vmax
 
-            sig = 205.0 * dome + 18.0 * rim
+            sig = 178.0 * dome + 24.0 * rim
 
             if self.textured_nuclei:
-                # Chromatin mottling (heterochromatin clumps + euchromatin)
+                # Multi-scale chromatin mottling (coarse domains + fine nucleoplasmic grain)
                 chrom_tex = self._sample_cell_texture(
                     tiles["chromatin"], tile_n, nuc_idxs, nuc_polys_i, nuc_centers,
                 )
-                # Shared dark nucleolar dimples (exact same positions as phase-contrast!)
+                fine_tex = self._sample_cell_texture(
+                    tiles["cyto_fine"], tile_n, nuc_idxs, nuc_polys_i, nuc_centers,
+                )
+                # Shared irregular varied-size dark nucleolar voids + perinucleolar heterochromatin ring
                 nucleoli = self._render_nucleoli_field(nuc_idxs, nuc_centers, nuc_radii)
-                sig *= np.clip(1.0 + 0.30 * chrom_tex, 0.58, 1.44)
-                sig *= (1.0 - 0.58 * nucleoli)
+                perinuc_het = np.clip(_fast_blur(nucleoli, 1.05 * s) - nucleoli, 0.0, None)
+                # Bright irregular heterochromatin chromocenters
+                chromo = self._render_chromocenters_field(nuc_idxs, nuc_centers, nuc_radii)
+
+                chrom_mod = np.clip(
+                    0.96 + 0.34 * chrom_tex + 0.12 * fine_tex + 0.16 * np.maximum(chrom_tex - 0.55, 0.0),
+                    0.46, 1.54,
+                )
+                sig *= chrom_mod
+                # Add chromocenters & perinucleolar chromatin (masked cleanly inside nuclear dome)
+                nuc_gate = np.clip(dome * 1.45, 0.0, 1.0)
+                sig += (78.0 * chromo + 46.0 * perinuc_het) * nuc_gate * (1.0 - 0.78 * nucleoli)
+                # Irregular dark nucleolar voids (mottled dark indigo, never flat 0 holes)
+                void_depth = np.clip(0.62 + 0.10 * chrom_tex, 0.48, 0.74)
+                sig *= (1.0 - void_depth * nucleoli)
 
             # Soft widefield epifluorescence glow
-            sig += 0.16 * _fast_blur(sig, 4.5 * s)
+            sig += 0.15 * _fast_blur(sig, 4.4 * s)
             img += sig
 
         img_u8 = np.clip(img, 0.0, 255.0).astype(np.uint8)
@@ -2151,6 +2311,35 @@ class VoronoiSim(SimBase):
     def _get_pad_bg(self) -> int:
         """VoronoiSim uses darker BF background for padding."""
         return 20 if self.mode == 0 else 0
+
+    def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
+        """Convert to grayscale and add subtle live viewport-scale sCMOS noise.
+
+        Deterministic per `(seed, mode, _snap_count)` so fresh sims remain
+        byte-identical while consecutive video frames exhibit live sCMOS sensor
+        grain and a natural non-zero fluorescence dark floor (never clipped 0).
+        Preserves strictly dark frames when illumination is off or locked out.
+        """
+        if viewport.ndim == 3:
+            viewport = cv2.cvtColor(viewport, cv2.COLOR_BGR2GRAY)
+        if self.mode not in (0, 1, 2):
+            return viewport
+        if not np.any(viewport):
+            return viewport
+
+        rng = np.random.default_rng(
+            int(self.seed) * 1009 + int(self.mode) * 131 + int(getattr(self, "_snap_count", 0)) * 997 + 55103
+        )
+        v = viewport.astype(np.float32)
+        if self.mode == 0:
+            # Subtle live BF camera read/shot grain
+            sigma = np.sqrt(0.015 * np.maximum(v, 0.0) + 1.15 * 1.15)
+            out = v + rng.standard_normal(v.shape, dtype=np.float32) * sigma
+        else:
+            # Live epifluorescence sCMOS shot + read noise + minimal dark pedestal
+            sigma = np.sqrt(0.065 * np.maximum(v, 0.0) + 1.35 * 1.35)
+            out = v + rng.standard_normal(v.shape, dtype=np.float32) * sigma + 1.4
+        return np.clip(out, 0.0, 255.0).astype(np.uint8)
 
     def _init_numpy_arrays(self):
         """Initialize numpy arrays (compatibility stub)."""

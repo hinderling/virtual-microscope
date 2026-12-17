@@ -153,10 +153,18 @@ class PlateReaderSim:
         assay_type: str = "viability",
         experiment: dict = None,
         seed: int = 42,
+        kinetic: bool = False,
+        kinetic_rate: float = 0.08,
+        kinetic_initial: float = 0.14,
     ):
         self._seed = seed
         self._rng = np.random.default_rng(seed)
         self.assay_type = assay_type
+        self._kinetic = bool(kinetic)
+        self._kinetic_rate = float(kinetic_rate)
+        self._kinetic_initial = float(np.clip(kinetic_initial, 0.0, 1.0))
+        self._time = 0.0
+        self._kinetic_progress = 0.0 if self._kinetic else 1.0
 
         # Camera geometry — 8 rows x 12 columns, grayscale uint16
         self.viewport_width = N_COLS   # 12
@@ -240,6 +248,17 @@ class PlateReaderSim:
 
         # Store pre-saturation linear plate for live exposure/intensity scaling
         self._plate_linear_primary = self._plate.copy()
+        self._plate_endpoint_primary = self._plate_linear_primary.copy()
+
+        # Per-well smooth kinetic stagger (column fill order + subtle well-to-well enzyme jitter)
+        kin_rng = np.random.default_rng(self._seed + 850)
+        col_lag = np.linspace(0.0, 0.22, N_COLS, dtype=np.float64)[None, :]
+        row_lag = np.linspace(0.0, 0.08, N_ROWS, dtype=np.float64)[:, None]
+        self._kinetic_lag = col_lag + row_lag + kin_rng.uniform(-0.03, 0.03, (N_ROWS, N_COLS))
+        self._kinetic_well_rate = kin_rng.uniform(0.90, 1.12, (N_ROWS, N_COLS))
+
+        if self._kinetic:
+            self._update_kinetic_plate()
 
         # v3: Detector saturation / PMT non-linearity at nominal gain.
         self._plate = self._apply_detector_saturation(self._plate_linear_primary)
@@ -705,6 +724,60 @@ class PlateReaderSim:
 
     def set_focal_plane(self, z):
         pass
+
+    def start_kinetic(self, initial_fraction: float = 0.14, rate: float = 0.08):
+        """Enable continuous enzymatic/growth kinetic progression from initial_fraction -> 1.0."""
+        self._kinetic = True
+        self._kinetic_initial = float(np.clip(initial_fraction, 0.0, 1.0))
+        self._kinetic_rate = float(max(1e-4, rate))
+        self._time = 0.0
+        self._kinetic_progress = 0.0
+        self._update_kinetic_plate()
+
+    def _update_kinetic_plate(self):
+        """Recompute current linear plate signal for the current kinetic time."""
+        # Smooth Michaelis-Menten / sigmoidal enzymatic color development per well
+        eff_t = np.maximum(0.0, self._time * self._kinetic_rate * self._kinetic_well_rate - self._kinetic_lag)
+        # Smooth S-curve saturating asymptotically toward 1.0 (never freezes abruptly)
+        frac = 1.0 - np.exp(-(eff_t ** 1.35))
+        p = self._kinetic_initial + (1.0 - self._kinetic_initial) * frac
+        baseline = float(self._blank)
+        self._plate_linear_primary = baseline + (self._plate_endpoint_primary - baseline) * p
+        self._kinetic_progress = float(np.mean(p))
+
+    def step(self, dt: float = 1.0):
+        """Advance kinetic assay / luminescent decay / instrument thermal state by dt."""
+        dt = float(dt)
+        if dt <= 0.0:
+            return
+        self._time += dt
+        if self._kinetic:
+            self._update_kinetic_plate()
+        elif self._is_luminescence:
+            # Gentle continuous glow-luminescence substrate consumption (~0.15%/step)
+            decay = float(np.exp(-0.0015 * self._time))
+            self._plate_linear_primary = self._plate_endpoint_primary * decay
+        else:
+            # Subtle thermal/evaporative optical equilibration drift (<0.15% over long runs)
+            drift = 1.0 + 0.0012 * (1.0 - float(np.exp(-0.04 * self._time)))
+            self._plate_linear_primary = self._plate_endpoint_primary * drift
+
+    def step_autonomous(self, dt: float = 1.0):
+        """Background dynamics — same as step."""
+        self.step(dt)
+
+    def render_plate_image(
+        self,
+        frame: np.ndarray | None = None,
+        assay_style: str | None = None,
+        noise_seed: int | None = None,
+    ) -> np.ndarray:
+        """Render a photorealistic 512x512 RGB overhead optical plate image."""
+        from virtual_microscope.backends.plate_reader.showcase import _plate_to_512
+
+        well_data = self.snap_frame() if frame is None else frame
+        style = assay_style or self.assay_type
+        return _plate_to_512(well_data, cmap_name=style, seed=self._seed, noise_seed=noise_seed)
 
     def snap_frame(self, mask=None, exposure=50.0, intensity=1.0, **kwargs):
         """Return an 8x12 uint16 plate reading.

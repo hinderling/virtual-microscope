@@ -47,11 +47,11 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     gfp = snap_channel(sim, mode=1, exposure=55.0)
     mch = snap_channel(sim, mode=2, exposure=55.0)
 
-    # Raw linear grayscale for DIC preserves neutral-gray agar without amplifying grain
+    # Raw linear grayscale for DIC preserves neutral-gray agar & subtle OP50 lawn
     img1 = apply_cmap(bf, "gray", stretch=False)
-    # Realistic GFP emerald-green and mCherry crimson-magenta fluorescence LUTs
-    img2 = _colorize_linear(gfp, (30, 255, 50))
-    img3 = _colorize_linear(mch, (255, 35, 95))
+    # Realistic pan-neuronal GFP emerald-green and fibrous mCherry crimson LUTs
+    img2 = _colorize_linear(gfp, (42, 248, 56))
+    img3 = _colorize_linear(mch, (235, 58, 92))
     img4 = composite_add(img2, img3)
 
     return [img1, img2, img3, img4]
