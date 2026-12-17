@@ -18,6 +18,7 @@ import contextvars
 import copy
 import logging
 import threading
+import weakref
 from typing import Iterator, Optional
 
 import numpy as np
@@ -86,6 +87,20 @@ class SimulationBridge:
     # Half-width of the base 10x render in µm (512 px at 1 µm/px).
     _BASE_HALF = 256
 
+    # Backends whose viewport renderers intentionally pan unclamped beyond
+    # [0, width] x [0, height] (showing clean medium/glass around the specimen).
+    # New backends can declare ``free_pan = True`` directly on their Sim class.
+    _FREE_PAN_SIM_CLASSES: frozenset[str] = frozenset({
+        "BacteriaSim",
+        "BloodSmearSim",
+        "HistologySim",
+        "OrganoidSim",
+        "ScatteredCellSim",
+        "SpheroidSim",
+        "SPTSim",
+        "VolvoxSim",
+    })
+
     def __init__(self, microscope_sim=None, factory=None) -> None:
         self._sim = microscope_sim
         self._current_slm_mask = None
@@ -100,6 +115,7 @@ class SimulationBridge:
         self._state_devices: dict[str, dict] = {}
         self._has_legacy_led: bool = False
         self._stage_xy: tuple[float, float] = (0.0, 0.0)
+        self._stage_device_ref = None  # weakref to bound SimStageDevice, if any
         self._focus_z: float = 0.0
         self._default_viewport: tuple[int, int] = (512, 512)
         self._empty_rng = np.random.default_rng(0)
@@ -449,26 +465,114 @@ class SimulationBridge:
                 import warnings
                 warnings.warn(msg, RuntimeWarning, stacklevel=3)
 
-    def set_stage(self, x: float, y: float) -> None:
+    def _resolve_active_objective(self) -> int:
+        """Resolve active objective magnification from rig state devices or sim."""
+        sim = self._sim
+        obj_state = self._state_devices.get("Objective")
+        if obj_state is None and sim is not None:
+            sim_sd = getattr(sim, "state_devices", None)
+            if isinstance(sim_sd, dict):
+                obj_state = sim_sd.get("Objective")
+        if isinstance(obj_state, dict):
+            lbl = obj_state.get("Label") or obj_state.get("label")
+            if lbl:
+                obj_dict = getattr(sim, "_objectif_dict", None) if sim is not None else None
+                if isinstance(obj_dict, dict) and lbl in obj_dict:
+                    return int(obj_dict[lbl])
+                try:
+                    return int(round(float(str(lbl).strip().rstrip("xX"))))
+                except (ValueError, TypeError):
+                    pass
+        if sim is not None:
+            return int(getattr(sim, "current_objectiv", getattr(sim, "current_objective", 10)))
+        return 10
+
+    def get_stage_limits(self) -> Optional[tuple[tuple[float, float], tuple[float, float]]]:
+        """Return achievable XY stage travel ``((x_min, x_max), (y_min, y_max))``
+        for the mounted sample and active objective, or ``None`` if unbounded.
+
+        Subclasses that manage their own multi-well/multi-field stage coordinates
+        (e.g. ``WellPlateBridge``) override ``set_stage`` and remain unclamped.
+        """
+        if type(self).set_stage is not SimulationBridge.set_stage:
+            return None
+        sim = self._sim
+        if sim is None or not hasattr(sim, "camera_offset"):
+            return None
+        if (
+            getattr(sim, "_mirror_tile", False)
+            or getattr(sim, "wellplate_tiling", "none") in ("mirror", "toroidal")
+            or getattr(sim, "free_pan", False)
+            or type(sim).__name__ in self._FREE_PAN_SIM_CLASSES
+        ):
+            return None
+        explicit = getattr(sim, "stage_limits", None)
+        if explicit is not None:
+            return explicit
+        obj = self._resolve_active_objective()
+        pan_fn = getattr(sim, "_fov_pan_limits", None)
+        if callable(pan_fn):
+            return pan_fn(objective=obj)
+        w = getattr(sim, "width", getattr(sim, "world_size", None))
+        h = getattr(sim, "height", getattr(sim, "world_size", None))
+        if w is None or h is None:
+            return None
+        fov_map = getattr(sim, "_FOV_MAP", {100: 64, 40: 128, 20: 256})
+        fov_world = float(fov_map.get(obj, min(512, w)))
+        max_x = max(0.0, (float(w) - fov_world) * 0.5)
+        max_y = max(0.0, (float(h) - fov_world) * 0.5)
+        return ((-max_x, max_x), (-max_y, max_y))
+
+    def clamp_stage(self, x: float, y: float) -> tuple[float, float]:
+        """Clamp requested stage position ``(x, y)`` to achievable FOV travel bounds."""
+        fx, fy = float(x), float(y)
+        limits = self.get_stage_limits()
+        if limits is None:
+            return (fx, fy)
+        (x_min, x_max), (y_min, y_max) = limits
+        cx = min(max(fx, float(x_min)), float(x_max))
+        cy = min(max(fy, float(y_min)), float(y_max))
+        return (cx, cy)
+
+    def _sync_stage_device_position(self, x: float, y: float) -> None:
+        """Sync clamped coordinates back to any bound SimStageDevice and emit UI event."""
+        ref = self._stage_device_ref
+        dev = ref() if ref is not None else None
+        if dev is None:
+            return
+        if dev.position != (x, y):
+            dev.position = (x, y)
+            core = getattr(dev, "core", None)
+            if core is not None:
+                try:
+                    core.events.XYStagePositionChanged.emit(dev.get_label(), x, y)
+                except Exception:
+                    pass
+
+    def set_stage(self, x: float, y: float) -> tuple[float, float]:
         """Stage position relative to world center; convert to rendering origin.
 
         (0, 0) centres the viewport on the world.  The stage coordinate
         is added to the world centre so positive values pan right/down.
+        Clamps to achievable FOV travel limits on finite clamped worlds and
+        returns the effective ``(x, y)`` position.
         """
-        self._stage_xy = (float(x), float(y))
+        cx, cy = self.clamp_stage(x, y)
+        self._stage_xy = (cx, cy)
         sim = self._sim
         if sim is None:
-            return
+            return (cx, cy)
         w = getattr(sim, "width", getattr(sim, "world_size", None))
         h = getattr(sim, "height", getattr(sim, "world_size", None))
         if w is None or h is None or not hasattr(sim, "camera_offset"):
-            return
+            return (cx, cy)
         world_cx = w / 2.0
         world_cy = h / 2.0
         sim.camera_offset = np.array([
-            world_cx + x - self._BASE_HALF,
-            world_cy + y - self._BASE_HALF,
+            world_cx + cx - self._BASE_HALF,
+            world_cy + cy - self._BASE_HALF,
         ])
+        return (cx, cy)
 
     def set_focus(self, z: float) -> None:
         self._focus_z = float(z)
@@ -521,6 +625,19 @@ class SimulationBridge:
             self._sim.state_devices.update(dict_state)
             if synth_led is not None:
                 self._sim.state_devices["LED"] = dict(synth_led)
+
+        if "Objective" in dict_state:
+            obj_hook = getattr(self._sim, "_update_objectif", None)
+            if callable(obj_hook):
+                try:
+                    obj_hook()
+                except Exception:
+                    logger.debug("update_state: _update_objectif() failed", exc_info=True)
+            # Re-clamp stage XY if switching to a wider-FOV objective tightened bounds
+            cx, cy = self.clamp_stage(*self._stage_xy)
+            if (cx, cy) != self._stage_xy:
+                self.set_stage(cx, cy)
+                self._sync_stage_device_position(cx, cy)
 
         # Modality change must invalidate any cached render — voronoi-
         # family backends pre-render at sim init and would otherwise
@@ -652,11 +769,7 @@ class SimulationBridge:
                 if synth is not None:
                     sim.state_devices["LED"] = dict(synth)
 
-        # Sync stage XY and Z focal plane from the rig's current mechanical state
-        self.set_stage(*self._stage_xy)
-        self.set_focus(self._focus_z)
-
-        # Refresh objective and mode on SimBase-style sims immediately
+        # Refresh objective and mode on SimBase-style sims before syncing stage bounds
         for hook_name in ("_update_objectif", "_update_mode"):
             hook = getattr(sim, hook_name, None)
             if callable(hook):
@@ -664,6 +777,11 @@ class SimulationBridge:
                     hook()
                 except Exception:
                     logger.debug("attach_sample: %s() failed", hook_name, exc_info=True)
+
+        # Sync stage XY and Z focal plane from the rig's current mechanical state
+        cx, cy = self.set_stage(*self._stage_xy)
+        self._sync_stage_device_position(cx, cy)
+        self.set_focus(self._focus_z)
 
         # Re-apply any active SLM mask to the new sample
         if self._current_slm_mask is not None:

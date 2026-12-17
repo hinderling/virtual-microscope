@@ -148,10 +148,30 @@ class TestBackend:
         if core.getXYStageDevice() == "":
             pytest.skip("no XY stage")
 
+        import virtual_microscope.engine.simulation_bridge as sb
+
+        bridge = sb.GLOBAL_BRIDGE
+        exp_x, exp_y = (
+            bridge.clamp_stage(100.0, 200.0) if bridge is not None else (100.0, 200.0)
+        )
         core.setXYPosition(100.0, 200.0)
         x, y = core.getXYPosition()
-        assert abs(x - 100.0) < 1.0
-        assert abs(y - 200.0) < 1.0
+        assert abs(x - exp_x) < 1.0
+        assert abs(y - exp_y) < 1.0
+
+        # For finite 512x512 worlds clamped at 10x, verify panning unlocks at 20x
+        if (exp_x, exp_y) == (0.0, 0.0) and "Objective" in core.getLoadedDevices():
+            labels = list(core.getStateLabels("Objective"))
+            if "20x" in labels:
+                orig_obj = core.getProperty("Objective", "Label")
+                try:
+                    core.setProperty("Objective", "Label", "20x")
+                    core.setXYPosition(50.0, 50.0)
+                    x20, y20 = core.getXYPosition()
+                    assert abs(x20 - 50.0) < 1.0
+                    assert abs(y20 - 50.0) < 1.0
+                finally:
+                    core.setProperty("Objective", "Label", orig_obj)
 
         img = core.snap()
         assert isinstance(img, np.ndarray)

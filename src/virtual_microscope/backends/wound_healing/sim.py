@@ -834,6 +834,11 @@ def _patch_render_for_wound(sim):
     base_render = sim._render_for_mode
 
     def patched(mode):
+        want_ws = sim._voronoi_work_scale()
+        last_ws = getattr(sim, "_voronoi_last_ws", None)
+        if last_ws is not None and last_ws != want_ws:
+            sim._invalidate_render_cache()
+
         simple_pipeline = (
             mode in (0, 1, 2)
             and not getattr(sim, "live_pipeline", False)

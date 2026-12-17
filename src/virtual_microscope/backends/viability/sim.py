@@ -24,6 +24,8 @@ epifluorescence + phase-contrast microscopy:
 
 from __future__ import annotations
 
+import math
+
 import cv2
 import numpy as np
 
@@ -138,6 +140,11 @@ class ViabilitySim(DynamicVoronoiSim):
         Avoids re-rendering all 5 channels (BF, DAPI, membrane, Calcein, PI)
         on every step when only 1 or 2 channels are acquired.
         """
+        want_ws = self._voronoi_work_scale()
+        last_ws = getattr(self, "_voronoi_last_ws", None)
+        if last_ws is not None and last_ws != want_ws:
+            self._invalidate_render_cache()
+
         use_lazy = (
             hasattr(self, "_viab_dead_set")
             and not self.live_pipeline
@@ -711,8 +718,8 @@ class ViabilitySim(DynamicVoronoiSim):
         return tex
 
     def _work_resolution(self) -> tuple[int, float, int, int]:
-        """Choose crisp band-limited working scale (up to 2 px/world) for speed."""
-        ws_int = max(1, min(int(self.internal_scale), 2))
+        """Choose crisp working scale matched to active objective (1x at 10x, 2x at 20x+)."""
+        ws_int = max(1, min(int(self._voronoi_work_scale()), 2))
         ws = float(ws_int)
         wh = self.height * ws_int
         ww = self.width * ws_int
@@ -834,23 +841,25 @@ class ViabilitySim(DynamicVoronoiSim):
         inner_pad = cv2.copyMakeBorder(
             inner_u8, dt_pad, dt_pad, dt_pad, dt_pad, cv2.BORDER_REPLICATE
         )
-        dist_px = cv2.distanceTransform(inner_pad, cv2.DIST_L2, 5)[
+        dist_px = cv2.distanceTransform(inner_pad, cv2.DIST_L2, 3)[
             dt_pad:dt_pad + wh, dt_pad:dt_pad + ww
         ]
 
         # Characteristic cell radius at working scale
         mean_area = float(np.mean(self.cell_areas[:n])) if len(self.cell_areas) >= n else 4000.0
-        avg_r_w = max(8.0, float(np.sqrt(mean_area / np.pi))) * ws
+        avg_r_w = max(8.0, math.sqrt(mean_area / math.pi)) * ws
 
         # Smooth pillowed 3D optical thickness profile from cell margin to interior:
         # 0 at junction cleft, rises smoothly to ~0.48 in peripheral skirt, ~1.0 at center
-        u_dist = dist_px / (0.34 * avg_r_w)
-        edge_dome = np.tanh(u_dist) ** 0.70
+        u_dist = dist_px * np.float32(1.0 / (0.34 * avg_r_w))
+        np.tanh(u_dist, out=u_dist)
+        edge_dome = np.power(u_dist, np.float32(0.70))
         # Soften edge_dome slightly so margins have realistic optical softness
-        edge_dome = _fast_blur(edge_dome.astype(np.float32), 0.70 * ws)
+        edge_dome = _fast_blur(edge_dome, 0.70 * ws)
 
         # Organically morphing narrow intercellular cleft attenuation
         sim_t = float(getattr(self, "_time", 0.0))
+        ox_s = ws / float(max(1, min(int(self.internal_scale), 2)))
         mem_tex = _sample_morphing_tile(
             tiles["membrane"],
             tiles["membrane_b"],
@@ -860,8 +869,8 @@ class ViabilitySim(DynamicVoronoiSim):
             vel_b=(-0.25 * ws, 0.28 * ws),
             omega=0.42,
             phase_amp=1.25,
-            ox=int(self.seed * 19),
-            oy=int(self.seed * 23),
+            ox=int(round(self.seed * 19 * ox_s)),
+            oy=int(round(self.seed * 23 * ox_s)),
         )
         cleft_mod = np.clip(0.76 + 0.34 * mem_tex, 0.42, 1.22)
         cleft_soft = _fast_blur(cleft_u8.astype(np.float32) * (1.0 / 255.0), 0.55 * ws)
@@ -892,12 +901,13 @@ class ViabilitySim(DynamicVoronoiSim):
         cell_phase = phase_u8.astype(np.float32) * (2.0 * np.pi / 255.0)
 
         prog_vals = np.clip(progress[idx_arr], 0.0, 1.0).astype(np.float32)
-        if float(prog_vals.max()) > 0.01:
+        has_dying = float(prog_vals.max()) > 0.01
+        if has_dying:
             prog_u8 = np.zeros((wh, ww), dtype=np.uint8)
             _paint_quantized(prog_u8, all_polys, prog_vals, bins=32)
-            prog_map = _fast_blur(prog_u8.astype(np.float32) * (1.0 / 255.0), 0.75 * ws)
+            prog_map = _fast_blur(prog_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.75 * ws)
         else:
-            prog_map = np.zeros((wh, ww), dtype=np.float32)
+            prog_map = None
 
         # 3. Exact eccentric nucleus geometry (shared with phase-contrast & DAPI!)
         nuc_idxs, nuc_centers_int, nuc_radii_int, nuc_polys_int = (
@@ -962,26 +972,36 @@ class ViabilitySim(DynamicVoronoiSim):
                 # Subtle irregular dark nucleolar hints inside live nuclei (matches BF/DAPI!)
                 nuc_dot_u8 = np.zeros((wh, ww), dtype=np.uint8)
                 meta_all = getattr(self, "_cell_nucleoli_meta", [])
+                n_meta = len(meta_all)
+                cos_f, sin_f, sqrt_f = math.cos, math.sin, math.sqrt
                 for idx, (ncx, ncy), r_i in zip(l_idxs, l_centers, l_radii):
-                    asp = float(self._nuc_aspect[idx])
-                    ori = float(self._nuc_orient[idx])
-                    co, so = np.cos(ori), np.sin(ori)
-                    meta_i = meta_all[idx] if idx < len(meta_all) else None
-                    for ni, (ang, dist_f, rad_f) in enumerate(self._cell_nucleoli[idx]):
-                        nr_dot = rad_f * r_i
+                    idx_i = int(idx)
+                    asp = float(self._nuc_aspect[idx_i])
+                    ori = float(self._nuc_orient[idx_i])
+                    co, so = cos_f(ori), sin_f(ori)
+                    r_f = float(r_i)
+                    cx_f, cy_f = float(ncx), float(ncy)
+                    meta_i = meta_all[idx_i] if idx_i < n_meta else None
+                    for ni, (ang, dist_f, rad_f) in enumerate(self._cell_nucleoli[idx_i]):
+                        nr_dot = rad_f * r_f
                         if nr_dot < 0.6:
                             continue
-                        lx = dist_f * r_i * asp * np.cos(ang)
-                        ly = dist_f * r_i * np.sin(ang)
-                        px = ncx + lx * co - ly * so
-                        py = ncy + lx * so + ly * co
+                        lx = dist_f * r_f * asp * cos_f(ang)
+                        ly = dist_f * r_f * sin_f(ang)
+                        px = cx_f + lx * co - ly * so
+                        py = cy_f + lx * so + ly * co
                         if meta_i is not None and ni < len(meta_i):
                             e_asp, e_deg, dens = meta_i[ni]
                         else:
                             e_asp, e_deg, dens = 1.22, 25.0 * ni, 0.85
-                        ax_maj = max(1, int(round(nr_dot * np.sqrt(e_asp) * 4.0)))
-                        ax_min = max(1, int(round((nr_dot / np.sqrt(e_asp)) * 4.0)))
-                        val = int(np.clip(round(dens * 255.0), 60, 255))
+                        sq_a = sqrt_f(e_asp)
+                        ax_maj = max(1, int(round(nr_dot * sq_a * 4.0)))
+                        ax_min = max(1, int(round((nr_dot / sq_a) * 4.0)))
+                        val = int(round(dens * 255.0))
+                        if val < 60:
+                            val = 60
+                        elif val > 255:
+                            val = 255
                         cv2.ellipse(
                             nuc_dot_u8,
                             (int(round(px * 4.0)), int(round(py * 4.0))),
@@ -989,7 +1009,7 @@ class ViabilitySim(DynamicVoronoiSim):
                             float(e_deg), 0.0, 360.0,
                             val, -1, lineType=cv2.LINE_AA, shift=2,
                         )
-                nucleoli_w = _fast_blur(nuc_dot_u8.astype(np.float32) * (1.0 / 255.0), 0.55 * ws)
+                nucleoli_w = _fast_blur(nuc_dot_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.55 * ws)
 
         # 4. Locally morphing intracellular cytoplasmic & vesicular granularity
         #    Sub-pixel smooth opposing-flow phase mixing gives organic local
@@ -1003,8 +1023,8 @@ class ViabilitySim(DynamicVoronoiSim):
             vel_b=(-0.42 * ws, 0.48 * ws),
             omega=0.55,
             phase_amp=1.55,
-            ox=int(self.seed * 11),
-            oy=int(self.seed * 17),
+            ox=int(round(self.seed * 11 * ox_s)),
+            oy=int(round(self.seed * 17 * ox_s)),
             extra_phase=cell_phase,
         )
         cyto_fine = _sample_morphing_tile(
@@ -1016,68 +1036,88 @@ class ViabilitySim(DynamicVoronoiSim):
             vel_b=(0.68 * ws, -0.74 * ws),
             omega=0.95,
             phase_amp=1.85,
-            ox=int(self.seed * 29),
-            oy=int(self.seed * 7),
+            ox=int(round(self.seed * 29 * ox_s)),
+            oy=int(round(self.seed * 7 * ox_s)),
             extra_phase=cell_phase * np.float32(1.7),
         )
 
         # 5. Compose physical 3D optical thickness + dynamic death retraction + morphing organelles
         # Actively dying cells retract smoothly from polygonal corners and form
         # patchy cytoplasmic vacuoles / membrane blebbing as Calcein leaks out.
-        trans_act = 4.0 * prog_map * (1.0 - prog_map)  # peaks during active death transition
-        eff_dome = np.power(np.clip(edge_dome, 1e-4, 1.0), 1.0 + 1.35 * prog_map)
+        eff_dome = np.clip(edge_dome, np.float32(1e-4), np.float32(1.0))
+        if prog_map is not None:
+            trans_act = np.float32(4.0) * prog_map * (np.float32(1.0) - prog_map)
+            eff_dome = np.power(eff_dome, np.float32(1.0) + np.float32(1.35) * prog_map)
+        else:
+            trans_act = None
+
         # Subtle local cortical undulation on the 3D dome & perinuclear ER cushion
-        thickness = (0.34 + 0.51 * eff_dome) * (0.76 + 0.44 * peri_dome * np.clip(1.0 + 0.14 * cyto_med, 0.78, 1.24))
+        undul_med = np.clip(np.float32(1.0) + np.float32(0.14) * cyto_med, np.float32(0.78), np.float32(1.24))
+        thickness = (np.float32(0.34) + np.float32(0.51) * eff_dome) * (np.float32(0.76) + np.float32(0.44) * peri_dome * undul_med)
         # Luminous perinuclear ER/vesicle collar surrounding the nuclear envelope
-        thickness = thickness + 0.25 * peri_ring * eff_dome * np.clip(1.0 + 0.16 * cyto_med, 0.76, 1.28)
+        thickness += np.float32(0.25) * peri_ring * eff_dome * np.clip(np.float32(1.0) + np.float32(0.16) * cyto_med, np.float32(0.76), np.float32(1.28))
         # Gentle translucent nuclear modulation: calcein penetrates nucleoplasm
         # so the nucleus reads as a subtly softer oval inside the perinuclear halo
-        nuc_mod = 1.0 - 0.22 * nuc_field * (1.0 - 0.42 * peri_ring)
-        nuc_mod = nuc_mod * (1.0 - 0.16 * nucleoli_w * nuc_field)
+        nuc_mod = np.float32(1.0) - np.float32(0.22) * nuc_field * (np.float32(1.0) - np.float32(0.42) * peri_ring)
+        nuc_mod *= (np.float32(1.0) - np.float32(0.16) * nucleoli_w * nuc_field)
 
         # Locally morphing cytoplasmic granularity + dynamic perinuclear vesicles
-        granularity = np.clip(
-            1.0 + (0.16 + 0.08 * trans_act) * cyto_med + (0.14 + 0.10 * trans_act) * cyto_fine,
-            0.55, 1.54,
-        )
-        vesicles = (
-            (0.32 + 0.16 * trans_act)
-            * np.clip(cyto_fine - 0.72, 0.0, 2.4)
-            * (0.32 + 0.68 * peri_dome)
-            * (1.0 - 0.72 * nuc_field)
-        )
-        # Patchy cytoplasmic vacuolation & uneven peripheral leakage during cell death
-        vac_atten = np.clip(1.0 - 0.52 * prog_map * np.clip(cyto_med + 0.35, 0.0, 1.5), 0.28, 1.0)
+        if trans_act is not None:
+            granularity = np.clip(
+                np.float32(1.0) + (np.float32(0.16) + np.float32(0.08) * trans_act) * cyto_med
+                + (np.float32(0.14) + np.float32(0.10) * trans_act) * cyto_fine,
+                np.float32(0.55), np.float32(1.54),
+            )
+            vesicles = (
+                (np.float32(0.32) + np.float32(0.16) * trans_act)
+                * np.clip(cyto_fine - np.float32(0.72), np.float32(0.0), np.float32(2.4))
+                * (np.float32(0.32) + np.float32(0.68) * peri_dome)
+                * (np.float32(1.0) - np.float32(0.72) * nuc_field)
+            )
+            vac_atten = np.clip(
+                np.float32(1.0) - np.float32(0.52) * prog_map * np.clip(cyto_med + np.float32(0.35), np.float32(0.0), np.float32(1.5)),
+                np.float32(0.28), np.float32(1.0),
+            )
+        else:
+            granularity = np.clip(
+                np.float32(1.0) + np.float32(0.16) * cyto_med + np.float32(0.14) * cyto_fine,
+                np.float32(0.55), np.float32(1.54),
+            )
+            vesicles = (
+                np.float32(0.32)
+                * np.clip(cyto_fine - np.float32(0.72), np.float32(0.0), np.float32(2.4))
+                * (np.float32(0.32) + np.float32(0.68) * peri_dome)
+                * (np.float32(1.0) - np.float32(0.72) * nuc_field)
+            )
+            vac_atten = None
 
         # Apply narrow organically modulated intercellular junction clefts
-        cleft_atten = np.clip(1.0 - 0.66 * cleft_soft * cleft_mod, 0.26, 1.0)
+        cleft_atten = np.clip(np.float32(1.0) - np.float32(0.66) * cleft_soft * cleft_mod, np.float32(0.26), np.float32(1.0))
 
         # Live + dying cytoplasmic signal (calibrated so peaks stay rich without flat clipping)
-        sig_live = (
-            cell_int
-            * (134.0 * gain)
-            * thickness
-            * nuc_mod
-            * (granularity + vesicles)
-            * vac_atten
-            * cleft_atten
-        )
+        granularity += vesicles
+        sig = cell_int * np.float32(134.0 * gain)
+        sig *= thickness
+        sig *= nuc_mod
+        sig *= granularity
+        if vac_atten is not None:
+            sig *= vac_atten
+        sig *= cleft_atten
 
         # Faint dead-cell residual haze (softly domed, heavily attenuated)
-        sig_dead = (
-            dead_haze
-            * (105.0 * gain)
-            * (0.45 + 0.55 * eff_dome)
-            * np.clip(1.0 + 0.15 * cyto_med, 0.7, 1.3)
-            * cleft_atten
-        )
-
-        sig = sig_live + sig_dead
+        if dead_polys:
+            sig += (
+                dead_haze
+                * np.float32(105.0 * gain)
+                * (np.float32(0.45) + np.float32(0.55) * eff_dome)
+                * np.clip(np.float32(1.0) + np.float32(0.15) * cyto_med, np.float32(0.7), np.float32(1.3))
+                * cleft_atten
+            )
 
         # 6. Two-scale widefield epifluorescence PSF + optical bloom
         core = _fast_blur(sig, 0.48 * ws)
         bloom = _fast_blur(sig, 3.6 * ws)
-        img += 0.86 * core + 0.18 * bloom
+        img += np.float32(0.86) * core + np.float32(0.18) * bloom
 
         return self._finish_channel_bgr(img)
 

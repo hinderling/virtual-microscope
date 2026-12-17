@@ -25,6 +25,8 @@ microscopy:
 
 from __future__ import annotations
 
+import math
+
 import cv2
 import numpy as np
 
@@ -415,7 +417,28 @@ class LipidDropletSim(DynamicVoronoiSim):
         """Recompute Voronoi geometry and mark BODIPY/cell caches dirty."""
         super()._recompute_tissue()
         self._ld_dirty = True
-        self._ld_cyto_cache = None
+        self._ld_poly_f32_cache = None
+        # Only invalidate the expensive cyto/nuclear cache if cells moved >= 0.25 px,
+        # cell count / visibility changed, or steatosis load shifted appreciably.
+        cyto_meta = getattr(self, "_ld_cyto_cache_meta", None)
+        if cyto_meta is not None:
+            c_n, c_rend, c_centers, c_load = cyto_meta
+            cur_rend = int(self._renderable.sum()) if hasattr(self, "_renderable") else self.n_cells
+            if (
+                c_n != self.n_cells
+                or c_rend != cur_rend
+                or len(c_centers) != self.n_cells
+                or float(np.max(np.abs(self.centers[: self.n_cells] - c_centers))) >= 0.25
+                or (
+                    hasattr(self, "_ld_steatosis_load")
+                    and len(self._ld_steatosis_load) == len(c_load)
+                    and float(np.max(np.abs(self._ld_steatosis_load - c_load))) >= 0.05
+                )
+            ):
+                self._ld_cyto_cache = None
+                self._ld_cyto_cache_meta = None
+        else:
+            self._ld_cyto_cache = None
         self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
         self._tx_fields_cache = None
 
@@ -424,6 +447,9 @@ class LipidDropletSim(DynamicVoronoiSim):
         super()._invalidate_render_cache()
         self._ld_dirty = True
         self._ld_cyto_cache = None
+        self._ld_cyto_cache_meta = None
+        self._ld_base_bf_cache = None
+        self._ld_poly_f32_cache = None
         self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
         self._tx_fields_cache = None
 
@@ -434,6 +460,7 @@ class LipidDropletSim(DynamicVoronoiSim):
         super()._on_objective_changed(mag, dof)
         if prev_hi != now_hi:
             self._ld_dirty = True
+            self._ld_base_bf_cache = None
 
     def _render_for_mode(self, mode):
         """Lazy per-channel rendering — only rebuilds the requested mode.
@@ -441,6 +468,11 @@ class LipidDropletSim(DynamicVoronoiSim):
         Avoids re-rendering all 4 internal-resolution channels (BF, DAPI,
         membrane, BODIPY) on every ``step()`` when only one channel is snapped.
         """
+        want_ws = self._voronoi_work_scale()
+        last_ws = getattr(self, "_voronoi_last_ws", None)
+        if last_ws is not None and last_ws != want_ws:
+            self._invalidate_render_cache()
+
         ld_id = getattr(self, "_ld_mode_id", None)
         if (ld_id is not None
                 and not self.live_pipeline
@@ -1092,6 +1124,7 @@ class LipidDropletSim(DynamicVoronoiSim):
 
         Returns ``(lx, ly, vx, vy, hit_boundary)``.
         """
+        hypot = math.hypot
         hit = False
         # 1. Exact rotated nuclear ellipse exclusion with soft elastic bounce
         rx_n = lx - ncx
@@ -1100,26 +1133,34 @@ class LipidDropletSim(DynamicVoronoiSim):
         uy = rx_n * so_n + ry_n * co_n
         ax_n = nr * asp + r + 0.95
         ay_n = nr + r + 0.95
-        ell_d = float(np.hypot(ux / max(ax_n, 1.0), uy / max(ay_n, 1.0)))
+        ell_d = hypot(ux / (ax_n if ax_n > 1.0 else 1.0), uy / (ay_n if ay_n > 1.0 else 1.0))
         if ell_d < 1.0:
             hit = True
             if ell_d < 1e-4:
                 ux, uy, ell_d = 1.0, 0.0, 1.0
-            # Local ellipse outward normal (proportional to (ux/ax^2, uy/ay^2))
-            gx_l = ux / max(ax_n * ax_n, 1.0)
-            gy_l = uy / max(ay_n * ay_n, 1.0)
-            gnorm = max(float(np.hypot(gx_l, gy_l)), 1e-6)
+            ax2 = ax_n * ax_n
+            ay2 = ay_n * ay_n
+            gx_l = ux / (ax2 if ax2 > 1.0 else 1.0)
+            gy_l = uy / (ay2 if ay2 > 1.0 else 1.0)
+            gnorm = hypot(gx_l, gy_l)
+            if gnorm < 1e-6:
+                gnorm = 1e-6
             nx_l = gx_l / gnorm
             ny_l = gy_l / gnorm
             wx = nx_l * co_n + ny_l * so_n
             wy = -nx_l * so_n + ny_l * co_n
-            # Radial clearance deficit along ray
-            r_ray = max(float(np.hypot(rx_n, ry_n)), 1e-4)
-            deficit = r_ray * (1.0 / max(ell_d, 0.15) - 1.0)
-            push = min(deficit + 0.25, max(1.4, 0.75 * r))
+            r_ray = hypot(rx_n, ry_n)
+            if r_ray < 1e-4:
+                r_ray = 1e-4
+            deficit = r_ray * (1.0 / (ell_d if ell_d > 0.15 else 0.15) - 1.0)
+            max_push = 0.75 * r
+            if max_push < 1.4:
+                max_push = 1.4
+            push = deficit + 0.25
+            if push > max_push:
+                push = max_push
             lx += wx * push
             ly += wy * push
-            # Reflect inward velocity component softly
             vn = vx * wx + vy * wy
             if vn < 0.0:
                 vx -= 1.45 * vn * wx
@@ -1130,18 +1171,25 @@ class LipidDropletSim(DynamicVoronoiSim):
 
         # 2. Exact warped cell polygon containment
         if shifted_poly is not None and len(shifted_poly) >= 3:
-            dist_to_c = float(np.hypot(lx - cx, ly - cy))
+            dist_to_c = hypot(lx - cx, ly - cy)
             if dist_to_c > cell_r_approx * 0.40:
-                sd = float(cv2.pointPolygonTest(shifted_poly, (float(lx), float(ly)), True))
+                sd = cv2.pointPolygonTest(shifted_poly, (lx, ly), True)
                 need = r + 0.85
                 if sd < need:
                     hit = True
                     to_cx = cx - lx
                     to_cy = cy - ly
-                    norm_c = max(float(np.hypot(to_cx, to_cy)), 1e-4)
+                    norm_c = hypot(to_cx, to_cy)
+                    if norm_c < 1e-4:
+                        norm_c = 1e-4
                     in_x = to_cx / norm_c
                     in_y = to_cy / norm_c
-                    step_in = min(need - sd + 0.15, max(2.4, r + 1.0))
+                    max_in = r + 1.0
+                    if max_in < 2.4:
+                        max_in = 2.4
+                    step_in = need - sd + 0.15
+                    if step_in > max_in:
+                        step_in = max_in
                     lx += in_x * step_in
                     ly += in_y * step_in
                     vn = vx * in_x + vy * in_y
@@ -1152,8 +1200,16 @@ class LipidDropletSim(DynamicVoronoiSim):
                         vx *= 0.65
                         vy *= 0.65
 
-        lx = float(np.clip(lx, 2.0, self.width - 2.0))
-        ly = float(np.clip(ly, 2.0, self.height - 2.0))
+        w_hi = self.width - 2.0
+        h_hi = self.height - 2.0
+        if lx < 2.0:
+            lx = 2.0
+        elif lx > w_hi:
+            lx = w_hi
+        if ly < 2.0:
+            ly = 2.0
+        elif ly > h_hi:
+            ly = h_hi
         return lx, ly, vx, vy, hit
 
     def _step_lipid_droplets(self, effective_dt: float) -> None:
@@ -1295,7 +1351,17 @@ class LipidDropletSim(DynamicVoronoiSim):
 
             # ── B. Advance independent per-droplet Brownian motion + runs ─────
             droplets = self._ld_cells[i]
-            for ld in droplets:
+            sqrt_f = math.sqrt
+            exp_f = math.exp
+            cos_f = math.cos
+            sin_f = math.sin
+            sqrt_dt = sqrt_f(dt)
+            r_hi_macro = float(r_hi) * 0.72
+            n_dr = len(droplets)
+            # Draw all Gaussian noise for this cell in one vectorized RNG call
+            if n_dr > 0:
+                z_all = rng.standard_normal((n_dr, 4))
+            for d_idx, ld in enumerate(droplets):
                 r = float(ld["r"])
                 mat = float(ld.get("maturity", 1.0))
                 if mat < 1.0 and lys < 0.2:
@@ -1303,14 +1369,19 @@ class LipidDropletSim(DynamicVoronoiSim):
 
                 # Independent Stokes-Einstein Brownian diffusion (caged viscoelastic cytoplasm)
                 D_r = D0_brown / ((r ** 1.35) + 0.35)
-                brown_sigma = float(np.sqrt(2.0 * D_r * dt))
-                bx = float(rng.normal(0.0, brown_sigma))
-                by = float(rng.normal(0.0, brown_sigma))
+                brown_sigma = sqrt_f(2.0 * D_r * dt)
+                bx = float(z_all[d_idx, 0]) * brown_sigma
+                by = float(z_all[d_idx, 1]) * brown_sigma
 
                 # Independent OU cytoplasmic velocity (smooth persistence)
-                mob = float(np.clip(2.4 / ((r ** 1.2) + 0.8), 0.14, 1.35))
-                vx = float(ld.get("vx", 0.0)) * ou_decay + float(rng.normal(0.0, ou_std_unit * mob))
-                vy = float(ld.get("vy", 0.0)) * ou_decay + float(rng.normal(0.0, ou_std_unit * mob))
+                mob = 2.4 / ((r ** 1.2) + 0.8)
+                if mob < 0.14:
+                    mob = 0.14
+                elif mob > 1.35:
+                    mob = 1.35
+                ou_sig = ou_std_unit * mob
+                vx = float(ld.get("vx", 0.0)) * ou_decay + float(z_all[d_idx, 2]) * ou_sig
+                vy = float(ld.get("vy", 0.0)) * ou_decay + float(z_all[d_idx, 3]) * ou_sig
 
                 # Occasional brief independent directed microtubule run
                 run_t = float(ld.get("run_t", 0.0))
@@ -1319,16 +1390,16 @@ class LipidDropletSim(DynamicVoronoiSim):
                 if run_t > 0.0:
                     run_t = max(0.0, run_t - dt)
                     # Gentle track curvature
-                    ang_jit = float(rng.normal(0.0, 0.14 * np.sqrt(dt)))
-                    ca, sa = float(np.cos(ang_jit)), float(np.sin(ang_jit))
+                    ang_jit = float(rng.normal(0.0, 0.14 * sqrt_dt))
+                    ca, sa = cos_f(ang_jit), sin_f(ang_jit)
                     run_vx, run_vy = run_vx * ca - run_vy * sa, run_vx * sa + run_vy * ca
                 elif r < 5.8:
-                    p_run = 1.0 - float(np.exp(-0.055 * (3.2 / (r + 1.0)) * dt))
+                    p_run = 1.0 - exp_f(-0.055 * (3.2 / (r + 1.0)) * dt)
                     if rng.random() < p_run:
-                        ang = float(rng.uniform(0.0, 2.0 * np.pi))
+                        ang = float(rng.uniform(0.0, 2.0 * math.pi))
                         spd = float(rng.uniform(0.85, 1.65)) * (2.6 / (r + 1.2))
-                        run_vx = float(np.cos(ang)) * spd
-                        run_vy = float(np.sin(ang)) * spd
+                        run_vx = cos_f(ang) * spd
+                        run_vy = sin_f(ang) * spd
                         run_t = float(rng.uniform(1.4, 3.2))
 
                 lx = float(ld["x"]) + dx_c + bx + (vx + (run_vx if run_t > 0.0 else 0.0)) * dt
@@ -1348,7 +1419,8 @@ class LipidDropletSim(DynamicVoronoiSim):
                 else:
                     r_base = float(ld.get("r_base", r))
                     r += ((r_base - r) * 0.08 + float(rng.normal(0.0, 0.015))) * dt
-                    r = max(0.9, r)
+                    if r < 0.9:
+                        r = 0.9
 
                 if r <= 0.45 or mat <= 0.03:
                     continue
@@ -1362,15 +1434,16 @@ class LipidDropletSim(DynamicVoronoiSim):
 
                 ld["x"] = lx
                 ld["y"] = ly
-                ld["r"] = float(r)
-                ld["maturity"] = float(mat)
-                ld["is_macro"] = bool(r >= float(r_hi) * 0.72)
-                ld["vx"] = float(vx)
-                ld["vy"] = float(vy)
-                ld["run_t"] = float(run_t)
-                ld["run_vx"] = float(run_vx)
-                ld["run_vy"] = float(run_vy)
-                ld["fusion_cooldown"] = max(0.0, float(ld.get("fusion_cooldown", 0.0)) - dt)
+                ld["r"] = r
+                ld["maturity"] = mat
+                ld["is_macro"] = r >= r_hi_macro
+                ld["vx"] = vx
+                ld["vy"] = vy
+                ld["run_t"] = run_t
+                ld["run_vx"] = run_vx
+                ld["run_vy"] = run_vy
+                fc = float(ld.get("fusion_cooldown", 0.0)) - dt
+                ld["fusion_cooldown"] = fc if fc > 0.0 else 0.0
                 surviving.append(ld)
 
             # ── C. Pairwise droplet-droplet coalescence & steric packing ─────
@@ -1528,25 +1601,29 @@ class LipidDropletSim(DynamicVoronoiSim):
 
             # Move & modulate nascent micro-specks with independent Brownian jitter
             if i < len(self._ld_micro_specks):
-                new_specks = []
-                sp_sig = 0.42 * float(np.sqrt(dt))
-                for sp in self._ld_micro_specks[i]:
-                    sx = float(sp["x"]) + dx_c + float(rng.normal(0.0, sp_sig))
-                    sy = float(sp["y"]) + dy_c + float(rng.normal(0.0, sp_sig))
-                    sx, sy, _, _, _ = self._contain_droplet(
-                        sx, sy, float(sp["r"]), 0.0, 0.0,
-                        cx, cy, ncx, ncy, nr, asp, co_n, so_n,
-                        shifted_poly, cell_r_approx, dt,
-                    )
-                    sp["x"] = sx
-                    sp["y"] = sy
-                    if lys > 0.05:
-                        sp["maturity"] = max(0.0, float(sp.get("maturity", 1.0)) - 0.14 * lys * dt)
-                    elif gen > 0.05:
-                        sp["maturity"] = min(1.0, float(sp.get("maturity", 1.0)) + 0.18 * gen * dt)
-                    if sp.get("maturity", 1.0) > 0.05:
-                        new_specks.append(sp)
-                self._ld_micro_specks[i] = new_specks
+                specks_i = self._ld_micro_specks[i]
+                n_sp = len(specks_i)
+                if n_sp > 0:
+                    new_specks = []
+                    sp_sig = 0.42 * math.sqrt(dt)
+                    sp_z = rng.standard_normal((n_sp, 2)) * sp_sig
+                    for sp_idx, sp in enumerate(specks_i):
+                        sx = float(sp["x"]) + dx_c + float(sp_z[sp_idx, 0])
+                        sy = float(sp["y"]) + dy_c + float(sp_z[sp_idx, 1])
+                        sx, sy, _, _, _ = self._contain_droplet(
+                            sx, sy, float(sp["r"]), 0.0, 0.0,
+                            cx, cy, ncx, ncy, nr, asp, co_n, so_n,
+                            shifted_poly, cell_r_approx, dt,
+                        )
+                        sp["x"] = sx
+                        sp["y"] = sy
+                        if lys > 0.05:
+                            sp["maturity"] = max(0.0, float(sp.get("maturity", 1.0)) - 0.14 * lys * dt)
+                        elif gen > 0.05:
+                            sp["maturity"] = min(1.0, float(sp.get("maturity", 1.0)) + 0.18 * gen * dt)
+                        if sp.get("maturity", 1.0) > 0.05:
+                            new_specks.append(sp)
+                    self._ld_micro_specks[i] = new_specks
 
             # Smooth oleic-acid nucleation of new micro-droplets
             if gen > 0.08 and len(surviving) < 55:
@@ -1763,6 +1840,13 @@ class LipidDropletSim(DynamicVoronoiSim):
         cyto_bg *= (1.0 - 0.90 * nuc_mask)
 
         self._ld_cyto_cache = (ws, cyto_bg, nuc_mask, nuc_core_mask)
+        cur_rend = int(self._renderable.sum()) if hasattr(self, "_renderable") else self.n_cells
+        self._ld_cyto_cache_meta = (
+            self.n_cells,
+            cur_rend,
+            self.centers[: self.n_cells].copy(),
+            self._ld_steatosis_load.copy() if hasattr(self, "_ld_steatosis_load") else np.zeros(0, dtype=np.float32),
+        )
         return self._ld_cyto_cache
 
     def _render_lipid_droplets_full(self) -> np.ndarray:
@@ -1915,19 +1999,48 @@ class LipidDropletSim(DynamicVoronoiSim):
     # ── Phase-contrast with subtle refractile lipid droplet imprint ───────
 
     def _render_bf_full(self) -> np.ndarray:
-        """Render VoronoiSim organic phase-contrast + subtle refractile LDs."""
+        """Render VoronoiSim organic phase-contrast + subtle refractile LDs.
+
+        Caches the calm hepatocyte monolayer brightfield sheet while cell
+        centroids stay within 0.08 world px (and refreshes cytoplasmic
+        breathing every ~0.3 sim-sec), splatting dynamic moving lipid droplets
+        at working scale on every frame.
+        """
         if not hasattr(self, "_ld_cells"):
             return super()._render_bf_full()
 
-        saved_skip = self._skip_pipeline
-        self._skip_pipeline = True
-        try:
-            base_bgr = super()._render_bf_full()
-        finally:
-            self._skip_pipeline = saved_skip
+        want_ws = self._voronoi_work_scale()
+        sim_t = float(getattr(self, "_time", 0.0))
+        cur_rend = int(self._renderable.sum()) if hasattr(self, "_renderable") else self.n_cells
+        base_cache = getattr(self, "_ld_base_bf_cache", None)
+        base_bf_w = None
+        if base_cache is not None:
+            c_ws, c_bf, c_centers, c_n, c_rend, c_t = base_cache
+            if (
+                c_ws == want_ws
+                and c_n == self.n_cells
+                and c_rend == cur_rend
+                and len(c_centers) == self.n_cells
+                and abs(sim_t - c_t) < 0.30
+                and float(np.max(np.abs(self.centers[: self.n_cells] - c_centers))) < 0.08
+            ):
+                base_bf_w = c_bf
+                self._voronoi_last_ws = c_ws
 
-        s = float(self.internal_scale)
-        ih, iw = self._ih, self._iw
+        if base_bf_w is None:
+            base_bf_w, ws_bf = self._render_bf_work()
+            self._ld_base_bf_cache = (
+                ws_bf,
+                base_bf_w,
+                self.centers[: self.n_cells].copy(),
+                self.n_cells,
+                cur_rend,
+                sim_t,
+            )
+        else:
+            ws_bf = want_ws
+
+        bh, bw = base_bf_w.shape
         ws, _, nuc_mask_w, _ = self._build_cyto_and_nuclear_fields()
         wh, ww = nuc_mask_w.shape
         rs = float(ws)
@@ -1936,9 +2049,10 @@ class LipidDropletSim(DynamicVoronoiSim):
         bright_acc = np.zeros((wh, ww), dtype=np.float32)
         dark_acc = np.zeros((wh, ww), dtype=np.float32)
         renderable = getattr(self, "_renderable", None)
+        n_rend = len(renderable) if renderable is not None else 0
 
         for cell_idx, cell_droplets in enumerate(self._ld_cells):
-            if renderable is not None and cell_idx < len(renderable) and not renderable[cell_idx]:
+            if renderable is not None and cell_idx < n_rend and not renderable[cell_idx]:
                 continue
             for ld in cell_droplets:
                 r_w = float(ld["r"])
@@ -1954,7 +2068,7 @@ class LipidDropletSim(DynamicVoronoiSim):
                 _splat_stamp(dark_acc, d_stamp, lx_i, ly_i, 7.5 * strength)
 
         for cell_idx, cell_mergers in enumerate(getattr(self, "_ld_mergers", [])):
-            if renderable is not None and cell_idx < len(renderable) and not renderable[cell_idx]:
+            if renderable is not None and cell_idx < n_rend and not renderable[cell_idx]:
                 continue
             for m in cell_mergers:
                 rf_w = float(m["r_final"])
@@ -1976,18 +2090,23 @@ class LipidDropletSim(DynamicVoronoiSim):
                     strength,
                 )
 
-        cyto_gate = 1.0 - nuc_mask_w
-        delta_w = (np.minimum(bright_acc, 24.0) - np.minimum(dark_acc, 11.5)) * cyto_gate
-        if delta_w.shape != (ih, iw):
-            delta = cv2.resize(delta_w, (iw, ih), interpolation=cv2.INTER_LINEAR)
+        cyto_gate = np.float32(1.0) - nuc_mask_w
+        delta_w = (np.minimum(bright_acc, np.float32(24.0)) - np.minimum(dark_acc, np.float32(11.5))) * cyto_gate
+        if delta_w.shape != (bh, bw):
+            delta = cv2.resize(delta_w, (bw, bh), interpolation=cv2.INTER_LINEAR)
         else:
             delta = delta_w
 
-        bf = base_bgr[:, :, 0].astype(np.float32) + delta
-        img_u8 = np.clip(bf, 0.0, 255.0).astype(np.uint8)
-        bgr = cv2.cvtColor(img_u8, cv2.COLOR_GRAY2BGR)
+        bf = base_bf_w + delta
+        np.clip(bf, 0.0, 255.0, out=bf)
+        img_u8 = bf.astype(np.uint8)
+        self._draw_wound_debris(img_u8, channel="bf", scale=ws_bf)
         if not self._skip_pipeline:
-            return self._apply_voronoi_pipeline(
-                self._bf_pipeline, bgr, wavelength_nm=0, mode=0,
+            img_u8 = self._apply_voronoi_pipeline(
+                self._bf_pipeline, img_u8,
+                wavelength_nm=0, mode=0,
+                scale_ratio=float(ws_bf) / float(self.internal_scale),
             )
-        return bgr
+        if img_u8.shape[:2] != (self._ih, self._iw):
+            img_u8 = cv2.resize(img_u8, (self._iw, self._ih), interpolation=cv2.INTER_LINEAR)
+        return cv2.cvtColor(img_u8, cv2.COLOR_GRAY2BGR)

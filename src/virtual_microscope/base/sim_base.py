@@ -417,6 +417,7 @@ class SimBase(ModularOpticsMixin, ABC):
     world_pixel_size_um: float = 1.0
     wellplate_supported: bool = True
     wellplate_tiling: str = "none"  # "none", "mirror", or "toroidal"
+    free_pan: bool = False  # True if renderer pans freely beyond [0, width] x [0, height]
     default_step_dt: float | None = None
 
     _FOV_MAP: dict = {100: 64, 40: 128, 20: 256}
@@ -454,6 +455,12 @@ class SimBase(ModularOpticsMixin, ABC):
         self.state_devices: dict = {}
         self.mode = 0
         self.current_objectiv = 10
+
+        # Enable seamless C0 mirror-periodic tiling by default for mirror-tiling
+        # monolayer backends so XY stage panning works smoothly even at 10x.
+        self._mirror_tile: bool = (
+            getattr(self, "wellplate_tiling", "none") == "mirror"
+        )
 
         # ── Objective / DOF tables ──
         self._objectif_dict = {"10x": 10, "20x": 20, "40x": 40, "100x": 100}
@@ -639,6 +646,24 @@ class SimBase(ModularOpticsMixin, ABC):
     # ──────────────────────────────────────────────────────────
     # FOV cropping & viewport geometry
     # ──────────────────────────────────────────────────────────
+
+    def _fov_pan_limits(
+        self, objective: int | None = None
+    ) -> tuple[tuple[float, float], tuple[float, float]] | None:
+        """Return achievable XY stage travel ``((x_min, x_max), (y_min, y_max))``
+        for the active objective, or ``None`` if panning is unbounded.
+        """
+        if (
+            getattr(self, "_mirror_tile", False)
+            or getattr(self, "wellplate_tiling", "none") in ("mirror", "toroidal")
+            or getattr(self, "free_pan", False)
+        ):
+            return None
+        obj = int(self.current_objectiv) if objective is None else int(objective)
+        fov_world = float(self._FOV_MAP.get(obj, min(512, self.width)))
+        max_x = max(0.0, (float(self.width) - fov_world) * 0.5)
+        max_y = max(0.0, (float(self.height) - fov_world) * 0.5)
+        return ((-max_x, max_x), (-max_y, max_y))
 
     def _viewport_bounds(
         self,

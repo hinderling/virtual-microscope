@@ -562,6 +562,11 @@ class FucciSim(DynamicVoronoiSim):
         and avoiding rendering sibling fluorescence channels when only one is
         snapped.
         """
+        want_ws = self._voronoi_work_scale()
+        last_ws = getattr(self, "_voronoi_last_ws", None)
+        if last_ws is not None and last_ws != want_ws:
+            self._invalidate_render_cache()
+
         if getattr(self, "_fucci_enabled", False) and not self.live_pipeline:
             gem_id = getattr(self, "_geminin_mode_id", None)
             cdt1_id = getattr(self, "_cdt1_mode_id", None)
@@ -685,8 +690,9 @@ class FucciSim(DynamicVoronoiSim):
 
         s = float(self.internal_scale)
         is_bgr = (bf.ndim == 3)
-        gray = (bf[:, :, 0] if is_bgr else bf).astype(np.float32)
-        h, w = gray.shape
+        out_u8 = (bf[:, :, 0] if is_bgr else bf).copy()
+        h, w = out_u8.shape
+        modified = False
 
         m_dur = max(1e-3, float(self._fucci_durations.get(3, 8)))
         arrest_phase = getattr(self, "_fucci_arrest_phase", None)
@@ -737,14 +743,16 @@ class FucciSim(DynamicVoronoiSim):
             # Subtle bright phase-contrast halo around rounded mitotic cell cortex
             halo_ring = np.exp(-((rr - r_mit * 1.02) / max(1.5, 0.22 * r_mit)) ** 2)
 
-            roi = gray[y0:y1, x0:x1]
+            roi = out_u8[y0:y1, x0:x1].astype(np.float32)
             # Blend interior softly toward bright-neutral cytoplasm (clears dark interphase nucleus)
             mean_bg = float(np.clip(np.median(roi), 105.0, 155.0))
             roi_new = roi * (1.0 - 0.65 * round_w * body_mask) + (mean_bg + 8.0) * (0.65 * round_w * body_mask)
             roi_new += (26.0 * round_w) * halo_ring
-            gray[y0:y1, x0:x1] = roi_new
+            out_u8[y0:y1, x0:x1] = np.clip(roi_new, 0.0, 255.0).astype(np.uint8)
+            modified = True
 
-        out_u8 = np.clip(gray, 0.0, 255.0).astype(np.uint8)
+        if not modified:
+            return bf
         if is_bgr:
             return cv2.cvtColor(out_u8, cv2.COLOR_GRAY2BGR)
         return out_u8

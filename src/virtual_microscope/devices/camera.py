@@ -26,8 +26,24 @@ class SimCameraDevice(CameraDevice):
         self._bridge = bridge_module.get_loading_bridge()
         self.bridge = self._bridge if self._bridge is not None else bridge_module.GLOBAL_BRIDGE
         self._mask = None
+        self._in_context: bool = False
+        self._external_exposure_emit: bool = False
+        self._pending_exposure_emit: Optional[tuple[str, float]] = None
         # change limits of binning
         self.set_property_limits("Binning", (0, 20))
+
+    def __enter__(self):
+        super().__enter__()
+        self._in_context = True
+        return self
+
+    def __exit__(self, *args) -> None:
+        pending = self._pending_exposure_emit
+        self._pending_exposure_emit = None
+        self._in_context = False
+        super().__exit__(*args)
+        if pending is not None and (not args or args[0] is None):
+            self.core.events.exposureChanged.emit(*pending)
 
     def _get_bridge(self):
         """Return rig-scoped bridge if bound at load time, else current GLOBAL_BRIDGE."""
@@ -39,8 +55,17 @@ class SimCameraDevice(CameraDevice):
         return self._exposure
 
     def set_exposure(self, exposure: float) -> None:
-        self._exposure = exposure
-        self.core.events.exposureChanged.emit(self.get_label(), exposure)
+        self._exposure = float(exposure)
+        if self._external_exposure_emit:
+            return
+        if self._in_context:
+            # Defer emission until __exit__ releases self._lock so listeners
+            # (e.g. napari-micromanager's _restart_live calling
+            # stopSequenceAcquisition + startContinuousSequenceAcquisition)
+            # never deadlock trying to re-acquire the camera lock.
+            self._pending_exposure_emit = (self.get_label(), self._exposure)
+        elif getattr(self, "_core_proxy_", None) is not None:
+            self.core.events.exposureChanged.emit(self.get_label(), self._exposure)
 
     def _sensor_hw(self) -> tuple[int, int]:
         """Full (height, width) of the simulated sensor, ignoring any ROI."""
@@ -96,7 +121,7 @@ class SimCameraDevice(CameraDevice):
 
     # Minimum interval between frames (seconds) to avoid starving the Qt main
     # thread.  The rendering holds the GIL, so without a gap the UI freezes.
-    _MIN_FRAME_INTERVAL: float = 0.08  # ~12 FPS max
+    _MIN_FRAME_INTERVAL: float = 0.025  # ~40 FPS max
 
     def start_sequence(
         self,
@@ -117,6 +142,7 @@ class SimCameraDevice(CameraDevice):
             # Honor Shutter when AutoShutter is disabled: a closed shutter
             # blocks illumination (effective intensity = 0.0 -> dark frame).
             eff_brightness = self._brightness
+            core_obj = None
             try:
                 core_ref = getattr(bridge, "_core_ref", None)
                 core_obj = core_ref() if core_ref is not None else None
@@ -146,11 +172,27 @@ class SimCameraDevice(CameraDevice):
                 }
             count += 1
 
-            # Throttle: ensure minimum interval so the main thread gets GIL time
-            elapsed = time.perf_counter() - t0
-            remaining = self._MIN_FRAME_INTERVAL - elapsed
-            if remaining > 0:
-                time.sleep(remaining)
+            # Throttle between frames: respect exposure time while ensuring a
+            # minimum gap so the Qt main thread always gets GIL time.
+            if n is None or count < n:
+                exposure_s = max(0.0, float(self._exposure) / 1000.0)
+                target_interval = max(exposure_s, self._MIN_FRAME_INTERVAL)
+                elapsed = time.perf_counter() - t0
+                remaining = target_interval - elapsed
+                if remaining > 0:
+                    stop_ev = (
+                        getattr(core_obj, "_stop_event", None)
+                        if core_obj is not None
+                        else None
+                    )
+                    if stop_ev is not None:
+                        if stop_ev.wait(remaining):
+                            break
+                    else:
+                        time.sleep(remaining)
+                else:
+                    # Render took longer than target_interval; still yield GIL briefly
+                    time.sleep(0.005)
 
     # define property brightness
     @pymm_property(

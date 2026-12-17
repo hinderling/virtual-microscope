@@ -13,13 +13,272 @@ Usage:
 
 import logging
 from pathlib import Path
+from typing import Any
 
-from pymmcore_plus.experimental.unicore import UniMMCore
+from pymmcore_plus.experimental.unicore import StateDevice, UniMMCore
 
 import virtual_microscope.engine.simulation_bridge as bridge_module
 from virtual_microscope.engine.simulation_bridge import SimulationBridge, set_global_bridge
 
 logger = logging.getLogger(__name__)
+
+
+_CORE_ROLE_SETTERS: dict[str, str] = {
+    "XYStage": "setXYStageDevice",
+    "Focus": "setFocusDevice",
+    "Camera": "setCameraDevice",
+    "Shutter": "setShutterDevice",
+    "SLM": "setSLMDevice",
+    "ChannelGroup": "setChannelGroup",
+}
+
+_CORE_ROLE_GETTERS: dict[str, str] = {
+    "XYStage": "getXYStageDevice",
+    "Focus": "getFocusDevice",
+    "Camera": "getCameraDevice",
+    "Shutter": "getShutterDevice",
+    "SLM": "getSLMDevice",
+    "ChannelGroup": "getChannelGroup",
+}
+
+_PREFERRED_INITIAL_CHANNELS: tuple[str, ...] = (
+    "phase-contrast",
+    "brightfield",
+    "Brightfield",
+    "DIC",
+    "BF",
+)
+
+
+def _install_unicore_gui_shims(core: UniMMCore) -> None:
+    """Install idempotent compatibility shims on ``UniMMCore`` for GUI clients.
+
+    Works around three ``pymmcore-plus`` ``UniMMCore`` issues encountered in
+    ``napari-micromanager`` / ``pymmcore-widgets`` (and remains safe/no-op on
+    newer ``pymmcore-plus`` versions that fix any of them upstream):
+
+    1. Route ``setProperty("Core", role, dev)`` (and corresponding getters) for
+       ``XYStage``, ``Focus``, ``Camera``, ``Shutter``, ``SLM``, and
+       ``ChannelGroup`` to their dedicated ``UniMMCore`` methods.
+    2. Pre-update ``core._state_cache`` for Python devices (syncing ``State``
+       and ``Label`` on ``StateDevice``s, with rollback on error) BEFORE
+       ``dev.set_property_value`` emits ``propertyChanged`` so widgets like
+       ``PresetsWidget`` / ``ChannelWidget`` read the fresh cached state instead
+       of displaying ``<no match>``.
+    3. Emit ``exposureChanged`` cleanly AFTER ``UniMMCore.setExposure`` exits
+       ``with cam:`` so re-entrant listeners (e.g. ``CoreViewerLink._restart_live``)
+       cannot deadlock trying to re-acquire the camera lock, while suppressing
+       double emission if upstream ``pymmcore-plus`` already emits it.
+    """
+    if getattr(core, "_vm_gui_shims_installed", False):
+        return
+
+    _orig_set_property = core.setProperty
+    _orig_get_property = core.getProperty
+    _orig_get_property_from_cache = core.getPropertyFromCache
+    _orig_set_state = core.setState
+    _orig_set_state_label = core.setStateLabel
+    _orig_set_exposure = core.setExposure
+
+    _MISSING = object()
+
+    def _preupdate_cache(
+        updates: dict[tuple[str, str], Any],
+    ) -> dict[tuple[str, str], Any]:
+        cache = getattr(core, "_state_cache", None)
+        if cache is None:
+            return {}
+        previous: dict[tuple[str, str], Any] = {}
+        for key, new_val in updates.items():
+            previous[key] = cache.get(key, _MISSING)
+            cache[key] = new_val
+        return previous
+
+    def _rollback_cache(previous: dict[tuple[str, str], Any]) -> None:
+        cache = getattr(core, "_state_cache", None)
+        if cache is None:
+            return
+        for key, old_val in previous.items():
+            if old_val is _MISSING:
+                cache.pop(key, None)
+            else:
+                cache[key] = old_val
+
+    def _get_property(label: str, propName: str) -> Any:
+        if label == "Core":
+            getter_name = _CORE_ROLE_GETTERS.get(propName)
+            if getter_name is not None:
+                return getattr(core, getter_name)()
+        return _orig_get_property(label, propName)
+
+    def _get_property_from_cache(deviceLabel: str, propName: str) -> Any:
+        if deviceLabel == "Core":
+            getter_name = _CORE_ROLE_GETTERS.get(propName)
+            if getter_name is not None:
+                return getattr(core, getter_name)()
+        return _orig_get_property_from_cache(deviceLabel, propName)
+
+    def _set_property(
+        label: str, propName: str, propValue: bool | float | int | str
+    ) -> None:
+        if label == "Core":
+            setter_name = _CORE_ROLE_SETTERS.get(propName)
+            if setter_name is not None:
+                getattr(core, setter_name)(str(propValue))
+                return
+
+        pydevices = getattr(core, "_pydevices", None)
+        if pydevices is None or label not in pydevices:
+            _orig_set_property(label, propName, propValue)
+            return
+
+        dev = pydevices[label]
+        updates: dict[tuple[str, str], Any] = {(label, propName): propValue}
+        if isinstance(dev, StateDevice):
+            if propName == "Label":
+                label_to_state = getattr(dev, "_label_to_state", None)
+                if label_to_state is not None and str(propValue) in label_to_state:
+                    updates[(label, "State")] = label_to_state[str(propValue)]
+            elif propName == "State":
+                state_to_label = getattr(dev, "_state_to_label", None)
+                if state_to_label is not None:
+                    try:
+                        state_int = int(propValue)
+                    except (TypeError, ValueError):
+                        state_int = None
+                    if state_int is not None and state_int in state_to_label:
+                        updates[(label, "Label")] = state_to_label[state_int]
+
+        previous = _preupdate_cache(updates)
+        try:
+            _orig_set_property(label, propName, propValue)
+        except Exception:
+            _rollback_cache(previous)
+            raise
+
+    def _set_state(stateDeviceLabel: str, state: int) -> None:
+        pydevices = getattr(core, "_pydevices", None)
+        if pydevices is None or stateDeviceLabel not in pydevices:
+            _orig_set_state(stateDeviceLabel, state)
+            return
+
+        dev = pydevices[stateDeviceLabel]
+        updates: dict[tuple[str, str], Any] = {(stateDeviceLabel, "State"): int(state)}
+        state_to_label = getattr(dev, "_state_to_label", None)
+        if state_to_label is not None and int(state) in state_to_label:
+            updates[(stateDeviceLabel, "Label")] = state_to_label[int(state)]
+
+        previous = _preupdate_cache(updates)
+        try:
+            _orig_set_state(stateDeviceLabel, state)
+        except Exception:
+            _rollback_cache(previous)
+            raise
+
+    def _set_state_label(stateDeviceLabel: str, stateLabel: str) -> None:
+        pydevices = getattr(core, "_pydevices", None)
+        if pydevices is None or stateDeviceLabel not in pydevices:
+            _orig_set_state_label(stateDeviceLabel, stateLabel)
+            return
+
+        dev = pydevices[stateDeviceLabel]
+        updates: dict[tuple[str, str], Any] = {(stateDeviceLabel, "Label"): stateLabel}
+        label_to_state = getattr(dev, "_label_to_state", None)
+        if label_to_state is not None and stateLabel in label_to_state:
+            updates[(stateDeviceLabel, "State")] = label_to_state[stateLabel]
+
+        previous = _preupdate_cache(updates)
+        try:
+            _orig_set_state_label(stateDeviceLabel, stateLabel)
+        except Exception:
+            _rollback_cache(previous)
+            raise
+
+    def _set_exposure(*args: Any) -> None:
+        if len(args) == 1:
+            label = core.getCameraDevice()
+            exp_val = float(args[0])
+        elif len(args) == 2:
+            label = str(args[0])
+            exp_val = float(args[1])
+        else:
+            _orig_set_exposure(*args)
+            return
+
+        pydevices = getattr(core, "_pydevices", None)
+        if pydevices is None or not label or label not in pydevices:
+            _orig_set_exposure(*args)
+            return
+
+        cam = pydevices[label]
+        emitted = False
+
+        def _mark_emitted(*_a: Any) -> None:
+            nonlocal emitted
+            emitted = True
+
+        core.events.exposureChanged.connect(_mark_emitted)
+        has_ext_flag = hasattr(cam, "_external_exposure_emit")
+        prev_ext = getattr(cam, "_external_exposure_emit", False)
+        if has_ext_flag:
+            cam._external_exposure_emit = True
+        try:
+            _orig_set_exposure(*args)
+        finally:
+            if has_ext_flag:
+                cam._external_exposure_emit = prev_ext
+            try:
+                core.events.exposureChanged.disconnect(_mark_emitted)
+            except Exception:
+                pass
+
+        if not emitted:
+            core.events.exposureChanged.emit(label, exp_val)
+
+    core.getProperty = _get_property  # type: ignore[method-assign]
+    core.getPropertyFromCache = _get_property_from_cache  # type: ignore[method-assign]
+    core.setProperty = _set_property  # type: ignore[method-assign]
+    core.setState = _set_state  # type: ignore[method-assign]
+    core.setStateLabel = _set_state_label  # type: ignore[method-assign]
+    core.setExposure = _set_exposure  # type: ignore[method-assign]
+    core._vm_gui_shims_installed = True  # type: ignore[attr-defined]
+
+
+def _ensure_initial_channel(core: UniMMCore) -> None:
+    """Apply a valid initial ``Channel`` preset when startup devices don't match one."""
+    try:
+        groups = core.getAvailableConfigGroups()
+    except Exception:
+        return
+    if "Channel" not in groups:
+        return
+    try:
+        if core.getCurrentConfig("Channel"):
+            return
+        available = list(core.getAvailableConfigs("Channel"))
+    except Exception:
+        return
+    if not available:
+        return
+
+    chosen: str | None = None
+    for candidate in _PREFERRED_INITIAL_CHANNELS:
+        if candidate in available:
+            chosen = candidate
+            break
+    if chosen is None:
+        lower_map = {name.lower(): name for name in available}
+        for candidate in _PREFERRED_INITIAL_CHANNELS:
+            if candidate.lower() in lower_map:
+                chosen = lower_map[candidate.lower()]
+                break
+    if chosen is None:
+        chosen = available[0]
+
+    try:
+        core.setConfig("Channel", chosen)
+    except Exception:
+        logger.debug("Failed to apply initial Channel preset %r", chosen, exc_info=True)
 
 
 _OBJ_LABEL_FACTORS: dict[str, int] = {
@@ -99,7 +358,9 @@ def load_cfg(sim, cfg_path: Path, *,
     core.loadSystemConfiguration(str(cfg_path))
     import weakref
     bridge._core_ref = weakref.ref(core)
+    _install_unicore_gui_shims(core)
     _install_pixel_size(core, sim)
+    _ensure_initial_channel(core)
 
     # Auto-start real-time engine for continuous sims
     should_start = realtime if realtime is not None else getattr(sim, 'continuous', False)

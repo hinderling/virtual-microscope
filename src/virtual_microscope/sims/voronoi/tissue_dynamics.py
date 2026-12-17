@@ -47,7 +47,8 @@ def _poly_area(poly: np.ndarray) -> float:
         return 0.0
     x = poly[:, 0]
     y = poly[:, 1]
-    return 0.5 * abs(float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)))
+    c = float((x[:-1] * y[1:] - x[1:] * y[:-1]).sum()) + float(x[-1] * y[0] - x[0] * y[-1])
+    return 0.5 * abs(c)
 
 
 def _compute_power_diagram_2d(
@@ -367,6 +368,8 @@ class DynamicVoronoiSim(VoronoiSim):
         self._step_hooks: list = []       # called after core dynamics in step()
         self._render_hooks: dict = {}     # mode_id → render callable
         self._divide_hooks: list = []     # called in _divide_append_one(parent_idx)
+        self._transloc_dirty: bool = True
+        self._render_hooks_dirty: set[int] = set()
 
     # ---- Fluorescence dynamics ----
 
@@ -2082,60 +2085,76 @@ class DynamicVoronoiSim(VoronoiSim):
             and self._wound_mask is None
         )
 
+        has_wound_mig = self.wound_region is not None and self.migration_speed > 0
+        w_f = float(self.width)
+        h_f = float(self.height)
+        low_b = margin + wall_pad
+        hi_x = w_f - margin - wall_pad
+        hi_y = h_f - margin - wall_pad
+        inv_wp = 0.35 / wall_pad
+
         for _ in range(n_sub):
             repulsion_forces = self._batch_neighbor_repulsion()
-            for i in alive_idx:
-                speed_mult = 1.0
-                if self._stim_mask is not None:
-                    px = int(np.clip(self.centers[i][0], 0, self.width - 1))
-                    py = int(np.clip(self.centers[i][1], 0, self.height - 1))
-                    if self._stim_mask[py, px]:
-                        speed_mult = self.stim_speed_multiplier
+            c_alive = self.centers[alive_idx]
+            forces = repulsion_forces[alive_idx].copy()
 
-                force = repulsion_forces[i].copy()
+            if self._stim_mask is not None:
+                pxs = np.clip(c_alive[:, 0].astype(np.intp), 0, self.width - 1)
+                pys = np.clip(c_alive[:, 1].astype(np.intp), 0, self.height - 1)
+                speed_mult = np.where(
+                    self._stim_mask[pys, pxs], float(self.stim_speed_multiplier), 1.0
+                )
+            else:
+                speed_mult = None
 
-                # Gentle centroidal relaxation (only in confluent non-wound tissues)
-                if has_centroids:
-                    dc_x = float(self.cell_centroids[i, 0] - self.centers[i, 0])
-                    dc_y = float(self.cell_centroids[i, 1] - self.centers[i, 1])
-                    dc_n = float(np.hypot(dc_x, dc_y))
-                    if dc_n > 1e-4:
-                        lloyd_cap = min(dc_n * 0.10, 1.2)
-                        force[0] += (dc_x / dc_n) * lloyd_cap
-                        force[1] += (dc_y / dc_n) * lloyd_cap
+            # Gentle centroidal relaxation (only in confluent non-wound tissues)
+            if has_centroids:
+                dc = self.cell_centroids[alive_idx] - c_alive
+                dc_n = np.hypot(dc[:, 0], dc[:, 1])
+                valid_dc = dc_n > 1e-4
+                if np.any(valid_dc):
+                    lloyd_cap = np.minimum(dc_n[valid_dc] * 0.10, 1.2)
+                    forces[valid_dc] += dc[valid_dc] * (lloyd_cap / dc_n[valid_dc])[:, None]
 
-                # Directed migration toward wound (scaled by perfusion drug)
-                if self.wound_region is not None and self.migration_speed > 0:
-                    wound_force = self._wound_attraction(i)
-                    force += wound_force * self.migration_speed * speed_mult * perf_factor
+            # Directed migration toward wound (scaled by perfusion drug)
+            if has_wound_mig:
+                mig_scale = float(self.migration_speed) * perf_factor
+                for k_i, i in enumerate(alive_idx):
+                    wf = self._wound_attraction(int(i))
+                    if wf[0] != 0.0 or wf[1] != 0.0:
+                        sm = float(speed_mult[k_i]) if speed_mult is not None else 1.0
+                        forces[k_i, 0] += wf[0] * mig_scale * sm
+                        forces[k_i, 1] += wf[1] * mig_scale * sm
 
-                # Smooth persistent OU motility
-                if self.random_motility > 0:
-                    force += self._motility_vel[i] * speed_mult
+            # Smooth persistent OU motility
+            if self.random_motility > 0:
+                if speed_mult is not None:
+                    forces += self._motility_vel[alive_idx] * speed_mult[:, None]
+                else:
+                    forces += self._motility_vel[alive_idx]
 
-                # Galvanotaxis: directed migration in electric field (toward cathode)
-                if field_vec is not None:
-                    force += field_vec * galvano_strength + perp_vec * self._galvano_lat_vel[i]
+            # Galvanotaxis: directed migration in electric field (toward cathode)
+            if field_vec is not None:
+                forces += field_vec[None, :] * galvano_strength + perp_vec[None, :] * self._galvano_lat_vel[alive_idx, None]
 
-                # Gentle soft boundary cushion prevents hard-wall pinning jumps
-                cx_i, cy_i = float(self.centers[i, 0]), float(self.centers[i, 1])
-                if cx_i < margin + wall_pad:
-                    force[0] += 0.35 * ((margin + wall_pad - cx_i) / wall_pad)
-                elif cx_i > self.width - margin - wall_pad:
-                    force[0] -= 0.35 * ((cx_i - (self.width - margin - wall_pad)) / wall_pad)
-                if cy_i < margin + wall_pad:
-                    force[1] += 0.35 * ((margin + wall_pad - cy_i) / wall_pad)
-                elif cy_i > self.height - margin - wall_pad:
-                    force[1] -= 0.35 * ((cy_i - (self.height - margin - wall_pad)) / wall_pad)
+            # Gentle soft boundary cushion prevents hard-wall pinning jumps
+            cx_a = c_alive[:, 0]
+            cy_a = c_alive[:, 1]
+            forces[:, 0] += np.maximum(0.0, low_b - cx_a) * inv_wp
+            forces[:, 0] -= np.maximum(0.0, cx_a - hi_x) * inv_wp
+            forces[:, 1] += np.maximum(0.0, low_b - cy_a) * inv_wp
+            forces[:, 1] -= np.maximum(0.0, cy_a - hi_y) * inv_wp
 
-                disp = force * sub_dt
-                disp_norm = float(np.hypot(disp[0], disp[1]))
-                if disp_norm > max_sub_disp:
-                    disp *= (max_sub_disp / disp_norm)
+            disp = forces * sub_dt
+            disp_norm = np.hypot(disp[:, 0], disp[:, 1])
+            over = disp_norm > max_sub_disp
+            if np.any(over):
+                disp[over] *= (max_sub_disp / disp_norm[over])[:, None]
 
-                self.centers[i] += disp
-                self.centers[i, 0] = np.clip(self.centers[i, 0], margin, self.width - margin)
-                self.centers[i, 1] = np.clip(self.centers[i, 1], margin, self.height - margin)
+            new_c = c_alive + disp
+            np.clip(new_c[:, 0], margin, w_f - margin, out=new_c[:, 0])
+            np.clip(new_c[:, 1], margin, h_f - margin, out=new_c[:, 1])
+            self.centers[alive_idx] = new_c
 
     def _wound_attraction(self, cell_idx: int) -> np.ndarray:
         """Compute smooth C1-continuous attraction force into the wound gap.
@@ -2634,10 +2653,20 @@ class DynamicVoronoiSim(VoronoiSim):
                 self.nucleus_radii[i] *= self._apoptosis_shrink[stage]
                 self.nucleus_radii[i] = max(3, self.nucleus_radii[i])
 
-        # Invalidate render cache (lazy re-rendering)
+        # Invalidate render cache (lazy per-channel re-rendering)
         self._bf_full = None
         self._nuc_full = None
         self._mem_full = None
+        self._transloc_dirty = True
+        if self._render_hooks:
+            self._render_hooks_dirty = set(self._render_hooks.keys())
+
+    def _invalidate_render_cache(self) -> None:
+        """Invalidate all cached renders including dynamic extra channels."""
+        super()._invalidate_render_cache()
+        self._transloc_dirty = True
+        if getattr(self, "_render_hooks", None):
+            self._render_hooks_dirty = set(self._render_hooks.keys())
 
     # ---- Template method overrides for SimBase pipeline ----
 
@@ -2656,16 +2685,59 @@ class DynamicVoronoiSim(VoronoiSim):
         """No-op: DynamicVoronoiSim steps AFTER rendering, not before."""
 
     def _render_for_mode(self, mode):
-        """Lazy re-render tissue on cache miss, then delegate to VoronoiSim."""
+        """True lazy per-channel re-render on cache miss, then delegate to VoronoiSim."""
+        want_ws = self._voronoi_work_scale()
+        last_ws = getattr(self, "_voronoi_last_ws", None)
+        if last_ws is not None and last_ws != want_ws:
+            self._invalidate_render_cache()
+
+        use_lazy = (
+            not self.live_pipeline
+            and not self.crosstalk
+            and not getattr(self, "_spectral_bleed_enabled", False)
+        )
+        if use_lazy:
+            if mode == 0:
+                if self._bf_full is None:
+                    self._bf_full = self._render_bf_full()
+                return self._bf_full
+            if mode == 1:
+                if self._nuc_z_layers is not None:
+                    return self._composite_z_nuc()
+                if self._nuc_full is None:
+                    self._nuc_full = self._render_nuc_full()
+                return self._nuc_full
+            if mode == 2:
+                if self._mem_full is None:
+                    self._mem_full = self._render_mem_full()
+                return self._mem_full
+            if self._transloc_enabled and mode == self._transloc_mode_id:
+                if getattr(self, "_transloc_dirty", True) or self._extra_channels[mode]["image"] is None:
+                    self._extra_channels[mode]["image"] = self._render_translocation_full()
+                    self._transloc_dirty = False
+                return self._extra_channels[mode]["image"]
+            if mode in self._render_hooks:
+                dirty = getattr(self, "_render_hooks_dirty", None)
+                if dirty is None or mode in dirty or self._extra_channels[mode]["image"] is None:
+                    self._extra_channels[mode]["image"] = self._render_hooks[mode]()
+                    if dirty is not None:
+                        dirty.discard(mode)
+                return self._extra_channels[mode]["image"]
+            if mode in self._extra_channels:
+                return self._extra_channels[mode]["image"]
+            if self._bf_full is None:
+                self._bf_full = self._render_bf_full()
+            return self._bf_full
+
         if self._bf_full is None:
             self._render_full_tissue()
-            # Re-render dynamic extra channels (translocation GFP)
             if self._transloc_enabled and self._transloc_mode_id is not None:
                 gfp_img = self._render_translocation_full()
                 self._extra_channels[self._transloc_mode_id]["image"] = gfp_img
-            # Re-render extension hook channels (FUCCI, lysosomes, etc.)
+                self._transloc_dirty = False
             for mode_id, render_fn in self._render_hooks.items():
                 self._extra_channels[mode_id]["image"] = render_fn()
+            self._render_hooks_dirty = set()
         return super()._render_for_mode(mode)
 
     def snap_frame(self, mask=None, exposure=50.0, intensity=1.0, **kwargs):

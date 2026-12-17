@@ -784,7 +784,7 @@ class StressGranuleSim(DynamicVoronoiSim):
         h_full, w_full = self._ih, self._iw
         # Diffuse cytoplasm is band-limited by the widefield PSF (~1 world px),
         # so building at <= 2 px/world gives identical optics at 1/4 pixel cost.
-        bg_scale = min(2, max(1, int(self.internal_scale)))
+        bg_scale = min(2, max(1, int(self._voronoi_work_scale())))
         s = float(bg_scale)
         h = self.height * bg_scale
         w = self.width * bg_scale
@@ -863,12 +863,14 @@ class StressGranuleSim(DynamicVoronoiSim):
         _paint_quantized(ph_u8, polys, self._cell_tex_off[np.asarray(cell_idxs, dtype=np.int32), 0], bins=32)
         cell_ph = ph_u8.astype(np.float32) * (2.0 * np.pi / 255.0)
 
+        ox_s = s / float(min(2, max(1, int(self.internal_scale))))
         cyto_fine = _sample_morphing_tile(
             tiles["cyto_fine"], tiles["cyto_fine_b"], tiles["phase"],
             tile_n, h, w, sim_t,
             vel_a=(-0.34 * s, 0.22 * s), vel_b=(0.28 * s, -0.30 * s),
             omega=0.45, phase_amp=1.5,
-            ox=int(self.seed * 11), oy=int(self.seed * 17),
+            ox=int(round(self.seed * 11 * ox_s)),
+            oy=int(round(self.seed * 17 * ox_s)),
             extra_phase=cell_ph * np.float32(1.4),
         )
         cyto_med = _sample_morphing_tile(
@@ -876,7 +878,8 @@ class StressGranuleSim(DynamicVoronoiSim):
             tile_n, h, w, sim_t,
             vel_a=(0.22 * s, 0.16 * s), vel_b=(-0.18 * s, 0.24 * s),
             omega=0.30, phase_amp=1.3,
-            ox=int(self.seed * 29), oy=int(self.seed * 31),
+            ox=int(round(self.seed * 29 * ox_s)),
+            oy=int(round(self.seed * 31 * ox_s)),
             extra_phase=cell_ph,
         )
         # Organic spread-edge retraction mask: irregular wispy margins & dark gaps between cells
@@ -915,29 +918,40 @@ class StressGranuleSim(DynamicVoronoiSim):
         np.clip(cyto, 0.0, 105.0, out=cyto)
 
         if (h, w) != (h_full, w_full):
-            return cv2.resize(cyto, (w_full, h_full), interpolation=cv2.INTER_LINEAR)
+            return cyto
         return cyto
 
     def _render_stress_granules_full(self) -> np.ndarray:
         """Render full-tissue G3BP1-GFP epifluorescence image at internal resolution."""
-        s = float(self.internal_scale)
-        h, w = self._ih, self._iw
+        h_full, w_full = self._ih, self._iw
+        ws = self._voronoi_work_scale()
+        bg_scale = min(2, max(1, int(self._voronoi_work_scale())))
 
-        if getattr(self, "_sg_bg_cache", None) is None:
+        if getattr(self, "_sg_bg_cache", None) is None or self._sg_bg_cache.shape != (
+            self.height * min(2, ws), self.width * min(2, ws)
+        ):
             self._sg_bg_cache = self._build_sg_cyto_background()
 
-        out = self._sg_bg_cache.copy()
+        bg = self._sg_bg_cache
+        # Render foci at working scale (1024x1024 at 10x/20x, 2048x2048 at 40x/100x)
+        s = float(ws)
+        h, w = self.height * ws, self.width * ws
+        if bg.shape != (h, w):
+            out = cv2.resize(bg, (w, h), interpolation=cv2.INTER_LINEAR)
+        else:
+            out = bg.copy()
 
         # Render heterogeneous 3D-domed stress granule condensates (foci)
         foci_buf = np.zeros((h, w), dtype=np.float32)
         has_foci = False
         renderable = getattr(self, "_renderable", None)
+        n_rend = len(renderable) if renderable is not None else 0
 
         if hasattr(self, "_sg_cells"):
             for i, cell_foci in enumerate(self._sg_cells[: self.n_cells]):
                 if not cell_foci or not self.alive[i]:
                     continue
-                if renderable is not None and not renderable[i]:
+                if renderable is not None and i < n_rend and not renderable[i]:
                     continue
                 for f in cell_foci:
                     fx = float(f["x"]) * s
@@ -1021,10 +1035,19 @@ class StressGranuleSim(DynamicVoronoiSim):
             out += foci_psf + foci_halo
 
         img_g = np.clip(out, 0.0, 255.0).astype(np.uint8)
+        if img_g.shape != (h_full, w_full):
+            img_g = cv2.resize(img_g, (w_full, h_full), interpolation=cv2.INTER_LINEAR)
         return cv2.cvtColor(img_g, cv2.COLOR_GRAY2BGR)
 
+    def _on_objective_changed(self, mag: int, dof: float):
+        """Rebuild SG foci at full resolution when switching across 20x <-> 40x+."""
+        prev_ws = getattr(self, "_voronoi_last_ws", None)
+        super()._on_objective_changed(mag, dof)
+        if prev_ws is not None and self._voronoi_work_scale() != prev_ws:
+            self._sg_dirty = True
+
     def _render_for_mode(self, mode):
-        """Lazy per-channel rendering: snapping SG never forces BF/DAPI/Membrane rebuild."""
+        """Lazy per-channel rendering: snapping any channel never rebuilds siblings."""
         sg_id = getattr(self, "_sg_mode_id", None)
         if sg_id is not None and mode == sg_id:
             if getattr(self, "_sg_dirty", True) or self._extra_channels[sg_id]["image"] is None:
@@ -1032,17 +1055,8 @@ class StressGranuleSim(DynamicVoronoiSim):
                 self._sg_dirty = False
             return self._extra_channels[sg_id]["image"]
 
-        # For non-SG channels, rebuild base tissue lazily if needed, without eagerly
-        # rendering SG until someone actually requests the SG channel.
-        if self._bf_full is None:
-            self._render_full_tissue()
-            if self._transloc_enabled and self._transloc_mode_id is not None:
-                self._extra_channels[self._transloc_mode_id]["image"] = self._render_translocation_full()
-            for mode_id, render_fn in self._render_hooks.items():
-                if mode_id == sg_id:
-                    self._sg_dirty = True
-                    continue
-                self._extra_channels[mode_id]["image"] = render_fn()
+        # Delegate to DynamicVoronoiSim's lazy per-channel renderer (avoids
+        # rebuilding BF + DAPI + Membrane simultaneously on every snap).
         return super()._render_for_mode(mode)
 
     # ──────────────────────────────────────────────────────────────────

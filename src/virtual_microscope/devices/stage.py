@@ -1,3 +1,5 @@
+import weakref
+
 from pymmcore_plus.experimental.unicore import XYStageDevice
 import virtual_microscope.engine.simulation_bridge as bridge_module
 
@@ -11,15 +13,26 @@ class SimStageDevice(XYStageDevice):
         self.position: tuple[float, float] = (0.0 , 0.0)
         self._bridge = bridge_module.get_loading_bridge()
         self.bridge = self._bridge if self._bridge is not None else bridge_module.GLOBAL_BRIDGE
+        if self.bridge is not None and hasattr(self.bridge, "_stage_device_ref"):
+            self.bridge._stage_device_ref = weakref.ref(self)
 
     def home(self) -> None:
         """
         Move to its home position
         """
-        self.position = (0.0, 0.0)
+        fx, fy = 0.0, 0.0
         bridge = self._get_bridge()
         if bridge is not None:
-            bridge.set_stage(0.0, 0.0)
+            actual = bridge.set_stage(0.0, 0.0)
+            if actual is not None:
+                fx, fy = float(actual[0]), float(actual[1])
+        self.position = (fx, fy)
+        core = getattr(self, "core", None)
+        if core is not None:
+            try:
+                core.events.XYStagePositionChanged.emit(self.get_label(), fx, fy)
+            except Exception:
+                pass
 
     def stop(self) -> None:
         """
@@ -33,21 +46,38 @@ class SimStageDevice(XYStageDevice):
             return self._bridge
         return bridge_module.GLOBAL_BRIDGE
 
+    @property
+    def stage_limits(self) -> tuple[tuple[float, float], tuple[float, float]] | None:
+        """Achievable ``((x_min, x_max), (y_min, y_max))`` travel bounds (µm), or ``None`` if unbounded."""
+        bridge = self._get_bridge()
+        if bridge is not None and hasattr(bridge, "get_stage_limits"):
+            return bridge.get_stage_limits()
+        return None
+
     def set_position_um(self, x: float, y: float) -> None:
         """
-        Set the stage position using microns
+        Set the stage position using microns, clamped to the sample's achievable FOV bounds.
         """
-        self.position = (x, y)
-
+        fx, fy = float(x), float(y)
         bridge = self._get_bridge()
         if bridge is not None:
-            bridge.set_stage(x, y)
-        self.core.events.XYStagePositionChanged.emit(self.get_label(), x, y) # emit
+            if hasattr(bridge, "_stage_device_ref"):
+                bridge._stage_device_ref = weakref.ref(self)
+            actual = bridge.set_stage(fx, fy)
+            if actual is not None:
+                fx, fy = float(actual[0]), float(actual[1])
+        self.position = (fx, fy)
+        self.core.events.XYStagePositionChanged.emit(self.get_label(), fx, fy)
 
     def get_position_um(self) -> tuple[float, float]:
         """
-        Return a float representing the current stage position
+        Return a float pair representing the current stage position
         """
+        bridge = self._get_bridge()
+        if bridge is not None and hasattr(bridge, "clamp_stage"):
+            cx, cy = bridge.clamp_stage(*self.position)
+            if (cx, cy) != self.position:
+                self.position = (cx, cy)
         return self.position
 
 
