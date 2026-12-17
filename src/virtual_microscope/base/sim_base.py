@@ -217,21 +217,34 @@ class SimBase(ABC):
         cy_int = int(cy_world * s)
 
         half = fov_int // 2
-        x0 = max(0, min(cx_int - half, iw - fov_int))
-        y0 = max(0, min(cy_int - half, ih - fov_int))
+        if getattr(self, "_mirror_tile", False):
+            # Seamless mirror-periodic (ping-pong) tiling across arbitrary stage offsets:
+            # C0 continuous across tile boundaries with zero seam jump at any magnification.
+            x0 = cx_int - half
+            y0 = cy_int - half
+            px = max(1, 2 * (iw - 1))
+            py = max(1, 2 * (ih - 1))
+            rx = (np.arange(x0, x0 + fov_int, dtype=np.int64)) % px
+            ry = (np.arange(y0, y0 + fov_int, dtype=np.int64)) % py
+            ix = np.where(rx < iw, rx, px - rx).astype(np.intp)
+            iy = np.where(ry < ih, ry, py - ry).astype(np.intp)
+            crop = full[iy][:, ix]
+        else:
+            x0 = max(0, min(cx_int - half, iw - fov_int))
+            y0 = max(0, min(cy_int - half, ih - fov_int))
 
-        crop = full[y0:y0 + fov_int, x0:x0 + fov_int].copy()
+            crop = full[y0:y0 + fov_int, x0:x0 + fov_int].copy()
 
-        # Pad if crop extends beyond full image
-        ch = crop.shape[2] if crop.ndim == 3 else 0
-        if crop.shape[0] < fov_int or crop.shape[1] < fov_int:
-            bg = self._get_pad_bg()
-            if ch > 0:
-                padded = np.full((fov_int, fov_int, ch), bg, dtype=crop.dtype)
-            else:
-                padded = np.full((fov_int, fov_int), bg, dtype=crop.dtype)
-            padded[:crop.shape[0], :crop.shape[1]] = crop
-            crop = padded
+            # Pad if crop extends beyond full image
+            ch = crop.shape[2] if crop.ndim == 3 else 0
+            if crop.shape[0] < fov_int or crop.shape[1] < fov_int:
+                bg = self._get_pad_bg()
+                if ch > 0:
+                    padded = np.full((fov_int, fov_int, ch), bg, dtype=crop.dtype)
+                else:
+                    padded = np.full((fov_int, fov_int), bg, dtype=crop.dtype)
+                padded[:crop.shape[0], :crop.shape[1]] = crop
+                crop = padded
 
         if crop.shape[0] > out_h:
             crop = cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_AREA)

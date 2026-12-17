@@ -18,12 +18,22 @@ import importlib
 # ── Core infrastructure ──────────────────────────────────────────────────────
 from virtual_microscope.engine.simulation_bridge import SimulationBridge, GLOBAL_BRIDGE
 from virtual_microscope.engine.realtime import RealtimeEngine
+from virtual_microscope.engine.wellplate import (
+    PlateSpec,
+    WellPlateBridge,
+    load_wellplate,
+    list_wellplate_backends,
+)
 from virtual_microscope.backends import load_backend, list_backends, describe_backend, describe_backends
 
 _STATIC_NAMES = [
     "SimulationBridge",
     "GLOBAL_BRIDGE",
     "RealtimeEngine",
+    "PlateSpec",
+    "WellPlateBridge",
+    "load_wellplate",
+    "list_wellplate_backends",
     "load_backend",
     "list_backends",
     "describe_backend",

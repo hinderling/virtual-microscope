@@ -66,6 +66,7 @@ sim.step(dt=1.0)
 | **`SLMProcessor`** | Centralized SLM mask handling. Maps viewport masks to world coordinates, maintains an exponential-decay stimulation field, supports spatial-filter illumination mode. |
 | **`OpticalPipeline`** | Per-channel post-processing: PSF convolution, Poisson-Gaussian noise, vignetting, photobleaching, debris overlay. |
 | **`NewExperimentDevice`** | pymmcore device that triggers soft reset (`sim.reset()`) or full recreation via factory. |
+| **`WellPlateBridge`** | Lazy multi-well plate engine (`PlateSpec` with SBS, Ibidi, `useq.WellPlate`, and PyLabRobot `Plate` adapters) with O(1) global clock, on-demand catch-up, LRU cache, continuous multi-FOV wells, and physical well walls. |
 | **`load_cfg()`** | Wires sim → bridge → core, loads `.cfg` device config, auto-starts `RealtimeEngine` for continuous sims. |
 
 
@@ -110,6 +111,28 @@ mask[200:300, 200:300] = 1             # illuminate a square region
 core.setSLMImage("SLM", mask)          # triggers calcium wave at target
 
 # The stimulation field decays exponentially over time
+```
+
+### Multi-well plates (SBS, Ibidi, `useq`, PyLabRobot)
+
+Any compatible microscopy backend (27 backends — see `list_wellplate_backends()`) can be mounted on a physical multi-well plate via `load_wellplate()`. Unobserved wells burn zero CPU (global clock + lazy on-demand catch-up + LRU cache), while each well spans a continuous multi-FOV arena for tiled scans and closed-loop tracking:
+
+```python
+import useq
+from virtual_microscope import load_wellplate
+
+# Accepts built-in names ("6-well", "24-well", "96-well", "384-well", "ibidi-8well", ...),
+# useq.WellPlate / WellPlatePlan, or any PyLabRobot Plate object
+core, plate = load_wellplate(
+    "celegans",
+    plate="24-well",
+    well_conditions={"A2": {"speed": 2.0}},  # per-well mutant/drug overrides
+    max_cached_wells=16,
+)
+
+# Jump to any well or run a useq WellPlatePlan MDA directly
+core.setXYPosition(*plate.well_center("A1"))
+img = core.snap()
 ```
 
 ### Simulation reset
