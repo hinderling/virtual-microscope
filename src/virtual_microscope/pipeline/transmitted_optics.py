@@ -18,6 +18,12 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from virtual_microscope.pipeline.image_utils import (
+    fast_blur,
+    rgb_to_beer_lambert_absorb,
+    vignette_map,
+)
+
 # ── Modality Normalization ───────────────────────────────────────────────────
 
 _MODALITY_ALIASES: dict[str, str] = {
@@ -59,22 +65,7 @@ def normalize_modality(modality: str) -> str:
 
 # ── Fast Optical Filter Helpers ──────────────────────────────────────────────
 
-
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast Gaussian blur using OpenCV separable kernels + pyramid for large sigma."""
-    if sigma <= 0.25:
-        return img
-    if sigma < 4.5:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape[:2]
-    k = 1 << int(np.log2(sigma / 2.0))
-    while k > 1 and (w // k < 8 or h // k < 8):
-        k >>= 1
-    if k <= 1:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+_fast_blur = fast_blur
 
 
 # ── Sample Physical Field Contract ───────────────────────────────────────────
@@ -128,19 +119,10 @@ class TransmittedOpticsEngine:
     ) -> None:
         self._rng = np.random.default_rng(seed)
         self._dark_pedestal = float(dark_pedestal)
-        self._vignette_cache: dict[tuple[int, int, float], np.ndarray] = {}
 
     def _vignette(self, h: int, w: int, strength: float) -> np.ndarray:
         """Return cached radial Köhler illumination vignette map ``(h, w)``."""
-        key = (h, w, round(float(strength), 4))
-        vig = self._vignette_cache.get(key)
-        if vig is None:
-            yy, xx = np.ogrid[:h, :w]
-            ny = (yy - h * 0.5) / max(h * 0.5, 1.0)
-            nx = (xx - w * 0.5) / max(w * 0.5, 1.0)
-            vig = (1.0 - float(strength) * (nx * nx + ny * ny)).astype(np.float32)
-            self._vignette_cache[key] = vig
-        return vig
+        return vignette_map((h, w), strength=round(float(strength), 4))
 
     def _render_dark_frame(
         self,
@@ -428,5 +410,7 @@ class TransmittedOpticsEngine:
 __all__ = [
     "OpticalPathField",
     "TransmittedOpticsEngine",
+    "fast_blur",
     "normalize_modality",
+    "rgb_to_beer_lambert_absorb",
 ]

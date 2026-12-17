@@ -33,26 +33,10 @@ import cv2
 from scipy.spatial import cKDTree
 
 from virtual_microscope.base import SimBase
+from virtual_microscope.pipeline.image_utils import fast_blur
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
-
-
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast Gaussian blur for float32 2D arrays at any sigma via pyramid."""
-    if sigma <= 0.3:
-        return img
-    if sigma < 3.5:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape[:2]
-    k = 1 << int(math.log2(sigma / 1.8))
-    while k > 1 and (w % k or h % k):
-        k >>= 1
-    if k <= 1:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
 def _chaikin_smooth(pts: list[tuple[float, float]]) -> np.ndarray:
@@ -937,13 +921,7 @@ class MitoSim(SimBase):
 
     def _temp_rate_factor(self) -> float:
         """Temperature-dependent rate factor (Q10 ~ 2.0, optimal 37°C)."""
-        temp = self._get_temperature()
-        if temp < 10:
-            return 0.05
-        factor = 2.0 ** ((temp - 37) / 10.0)
-        if temp > 42:
-            factor *= max(0.05, 1.0 - (temp - 42) * 0.3)
-        return factor
+        return self._temp_q10_factor()
 
     def _check_perfusion_drug(self):
         """Check Perfusion device state and toggle drug delivery accordingly."""
@@ -1178,13 +1156,13 @@ class MitoSim(SimBase):
         edge_ramp = np.clip(self._cell_dist_in / 34.0, 0.0, 1.0) ** 0.60
         peri_dome = np.exp(-((self._nuc_dist_out / 60.0) ** 1.7)).astype(np.float32)
         T_raw = self._cell_mask_w * (0.16 + 0.34 * edge_ramp + 0.50 * peri_dome)
-        T = _fast_blur(T_raw, 3.2) * self._cell_mask_w
+        T = fast_blur(T_raw, 3.2) * self._cell_mask_w
 
         # Soft nucleus dome (lens-shaped 3D nuclear thickness)
         max_nd = max(float(self._nuc_dist_in.max()), 1.0)
         nuc_dome_raw = np.clip(self._nuc_dist_in / max_nd, 0.0, 1.0) ** 0.36
-        nuc_dome = _fast_blur(nuc_dome_raw.astype(np.float32), 1.3)
-        nuc_soft = _fast_blur(self._nuc_mask_w, 0.9)
+        nuc_dome = fast_blur(nuc_dome_raw.astype(np.float32), 1.3)
+        nuc_soft = fast_blur(self._nuc_mask_w, 0.9)
 
         # Soft irregular varied-density nucleoli mask (shared between BF and DAPI for exact registration!)
         nucleoli_hi = np.zeros((ws * 2, ws * 2), dtype=np.float32)
@@ -1208,7 +1186,7 @@ class MitoSim(SimBase):
                 max(1, int(round(cr))),
                 float(camp), -1, cv2.LINE_AA,
             )
-        chromo_w = _fast_blur(chromo_w, 2.2)
+        chromo_w = fast_blur(chromo_w, 2.2)
 
         self._static_tex_w = {
             "fine": tex_fine,
@@ -1255,9 +1233,9 @@ class MitoSim(SimBase):
             cv2.circle(debris_w, (int(round(dx)), int(round(dy))),
                        max(1, int(round(dr))), 1.0, -1, cv2.LINE_AA)
         if self._debris:
-            debris_soft = _fast_blur(debris_w, 1.0)
+            debris_soft = fast_blur(debris_w, 1.0)
             bf_w -= 16.0 * debris_soft
-            debris_halo = np.clip(_fast_blur(debris_soft, 3.5) - debris_soft, 0.0, None)
+            debris_halo = np.clip(fast_blur(debris_soft, 3.5) - debris_soft, 0.0, None)
             bf_w += 32.0 * debris_halo
 
         # 3D thickness darkening (thin translucent lamellipodia -> darker perinuclear mound)
@@ -1278,14 +1256,14 @@ class MitoSim(SimBase):
                 p1 = (int(round(self._nuc_cx + r1 * math.cos(a_j + float(frng.uniform(-0.07, 0.07))))),
                       int(round(self._nuc_cy + r1 * math.sin(a_j + float(frng.uniform(-0.07, 0.07))))))
                 cv2.line(fibers_w, p0, p1, float(frng.uniform(0.35, 0.9)), 1, cv2.LINE_AA)
-        fibers_w = _fast_blur(fibers_w, 1.1) * cyto_mask * np.clip(1.0 - peri_dome * 0.65, 0.15, 1.0)
+        fibers_w = fast_blur(fibers_w, 1.1) * cyto_mask * np.clip(1.0 - peri_dome * 0.65, 0.15, 1.0)
         bf_w -= 5.0 * fibers_w
 
         # Softened natural phase-contrast halo: gentle organic glow around spread lamellipodia
         # (avoids overly crisp white cutout rim!)
-        mask_soft = _fast_blur(cell_mask, 2.0)
+        mask_soft = fast_blur(cell_mask, 2.0)
         extra = 0.24 * mask_soft + 0.76 * T
-        halo = _fast_blur(extra, 7.5) - extra
+        halo = fast_blur(extra, 7.5) - extra
         bf_w += 42.0 * np.clip(halo, 0.0, None)
         bf_w -= 9.0 * np.clip(-halo, 0.0, None) * cell_mask
 
@@ -1306,15 +1284,15 @@ class MitoSim(SimBase):
         bf_w += (3.6 * tex_fine + 2.2 * tex_med) * nuc_soft
 
         # Delicate nuclear envelope: soft thin dark boundary + faint outer phase fringe
-        nuc_rim_out = np.clip(_fast_blur(nuc_soft, 2.0) - nuc_soft, 0.0, None)
-        nuc_rim_in = np.clip(nuc_soft - _fast_blur(nuc_soft, 1.6), 0.0, None)
+        nuc_rim_out = np.clip(fast_blur(nuc_soft, 2.0) - nuc_soft, 0.0, None)
+        nuc_rim_in = np.clip(nuc_soft - fast_blur(nuc_soft, 1.6), 0.0, None)
         bf_w -= 34.0 * nuc_rim_in
         bf_w += 15.0 * nuc_rim_out * (1.0 - nuc_soft)
 
         # Soft mottled dark-gray phase-dense nucleoli (realistic gray ~100-115, NOT black!)
-        nuc_dark = _fast_blur(nucleoli_w, 2.0)
+        nuc_dark = fast_blur(nucleoli_w, 2.0)
         bf_w -= (21.0 + 4.0 * tex_fine + 2.5 * tex_med) * nuc_dark
-        nuc_halo = np.clip(_fast_blur(nuc_dark, 3.0) - nuc_dark, 0.0, None)
+        nuc_halo = np.clip(fast_blur(nuc_dark, 3.0) - nuc_dark, 0.0, None)
         bf_w += 12.0 * nuc_halo * nuc_soft
 
         # Subtle perinuclear vesicles & refractile droplets (optically softened
@@ -1332,9 +1310,9 @@ class MitoSim(SimBase):
                            strength, -1, cv2.LINE_AA)
             else:
                 cv2.circle(ves_dark, (cx_2, cy_2), r_2, strength, -1, cv2.LINE_AA)
-        ves_dark = _fast_blur(ves_dark, 1.1)
-        ves_bright = _fast_blur(ves_bright, 0.9)
-        ves_ring = np.clip(_fast_blur(ves_ring, 1.2) - ves_bright, 0.0, None)
+        ves_dark = fast_blur(ves_dark, 1.1)
+        ves_bright = fast_blur(ves_bright, 0.9)
+        ves_ring = np.clip(fast_blur(ves_ring, 1.2) - ves_bright, 0.0, None)
 
         # Upsample base and blend optically soft vesicles & delicate nuclear envelope
         if s > 1:
@@ -1352,7 +1330,7 @@ class MitoSim(SimBase):
         env_2 = np.zeros((ws * 2, ws * 2), dtype=np.float32)
         nuc_poly_2 = np.rint(self._nuc_poly_w * 2.0).astype(np.int32)
         cv2.polylines(env_2, [nuc_poly_2], True, 1.0, 2, lineType=cv2.LINE_AA)
-        env_2 = _fast_blur(env_2, 1.2)
+        env_2 = fast_blur(env_2, 1.2)
         if s == 2:
             base -= 16.0 * env_2
         else:
@@ -1375,7 +1353,7 @@ class MitoSim(SimBase):
 
         st = self._ensure_static_textures()
 
-        cell_soft = _fast_blur(self._cell_mask_w, 1.1)
+        cell_soft = fast_blur(self._cell_mask_w, 1.1)
         nuc_soft = st["nuc_soft"]
         T = st["T"]
         peri_dome = st["peri_dome"]
@@ -1384,7 +1362,7 @@ class MitoSim(SimBase):
 
         # Faint cytoplasmic autofluorescence + ultra-soft cortical whisper
         cyto_excl = cell_soft * (1.0 - 0.90 * nuc_soft)
-        rim_whisper = _fast_blur(
+        rim_whisper = fast_blur(
             np.exp(-((self._cell_dist_in - 2.5) / 3.5) ** 2).astype(np.float32) * cell_soft,
             2.4,
         )
@@ -1427,7 +1405,7 @@ class MitoSim(SimBase):
             thick = max(1, int(round(t["width"] * 0.55 * m2_scale)))
             cv2.polylines(mito_2, [pts_i], False, 1.0, thick, lineType=cv2.LINE_AA)
 
-        mito_2 = _fast_blur(mito_2, 1.1) * self._bf_mito_weight_2
+        mito_2 = fast_blur(mito_2, 1.1) * self._bf_mito_weight_2
         if s == 2:
             img -= 15.0 * mito_2
         else:
@@ -1455,8 +1433,8 @@ class MitoSim(SimBase):
         lamina = np.exp(-((self._nuc_dist_in - 3.0) / 3.0) ** 2).astype(np.float32) * nuc_soft
 
         # Soft irregular dark nucleolar voids + delicate perinucleolar heterochromatin rim
-        nuc_void = _fast_blur(nucleoli_w, 2.6)
-        perinuc_ring = np.clip(_fast_blur(nuc_void, 4.4) - nuc_void, 0.0, None)
+        nuc_void = fast_blur(nucleoli_w, 2.6)
+        perinuc_ring = np.clip(fast_blur(nuc_void, 4.4) - nuc_void, 0.0, None)
 
         # Rich mottled mammalian chromatin granularity
         chromatin = (
@@ -1473,7 +1451,7 @@ class MitoSim(SimBase):
         sig_w = 158.0 * nuc_dome * chromatin * (1.0 - 0.56 * nuc_void)
 
         # Gentle widefield nuclear fluorescence halo + subtle non-zero sCMOS baseline
-        sig_w = sig_w + 0.09 * _fast_blur(sig_w, 9.5) + 3.8
+        sig_w = sig_w + 0.09 * fast_blur(sig_w, 9.5) + 3.8
 
         if s > 1:
             img = cv2.resize(sig_w, (iw, ih), interpolation=cv2.INTER_LINEAR)
@@ -1596,8 +1574,8 @@ class MitoSim(SimBase):
             c_w = cv2.resize(canvas, (ws, ws), interpolation=cv2.INTER_AREA)
         else:
             c_w = canvas
-        mid_w = _fast_blur(c_w, 3.0)
-        broad_w = _fast_blur(c_w, 13.5)
+        mid_w = fast_blur(c_w, 3.0)
+        broad_w = fast_blur(c_w, 13.5)
         lowfreq_w = (
             3.2
             + fields["bg_basal_w"]
@@ -1716,7 +1694,7 @@ class MitoSim(SimBase):
         tex_coarse = st["coarse"]
         cell_mask = self._cell_mask_w
         cyto_mask = cell_mask * (1.0 - nuc_soft)
-        mask_soft = _fast_blur(cell_mask, 1.6)
+        mask_soft = fast_blur(cell_mask, 1.6)
 
         # World-resolution static optical fields
         opd_w = (1.0 - cell_mask) * (0.008 * tex_med + 0.006 * tex_fine)
@@ -1731,7 +1709,7 @@ class MitoSim(SimBase):
                     debris_w, (int(round(dx)), int(round(dy))),
                     max(1, int(round(dr))), 1.0, -1, cv2.LINE_AA,
                 )
-            debris_soft = _fast_blur(debris_w, 1.0)
+            debris_soft = fast_blur(debris_w, 1.0)
             opd_w += 0.32 * debris_soft
             abs_w += 0.16 * debris_soft
             scat_w += 0.45 * debris_soft
@@ -1750,7 +1728,7 @@ class MitoSim(SimBase):
                 p1 = (int(round(self._nuc_cx + r1 * math.cos(a_j + float(frng.uniform(-0.07, 0.07))))),
                       int(round(self._nuc_cy + r1 * math.sin(a_j + float(frng.uniform(-0.07, 0.07))))))
                 cv2.line(fibers_w, p0, p1, float(frng.uniform(0.35, 0.9)), 1, cv2.LINE_AA)
-        fibers_w = _fast_blur(fibers_w, 1.1) * cyto_mask * np.clip(1.0 - peri_dome * 0.65, 0.15, 1.0)
+        fibers_w = fast_blur(fibers_w, 1.1) * cyto_mask * np.clip(1.0 - peri_dome * 0.65, 0.15, 1.0)
 
         # Delicate lamellipodial cortical ruffle
         rim_band = np.exp(-((self._cell_dist_in - 2.0) / 2.6) ** 2).astype(np.float32) * mask_soft
@@ -1768,7 +1746,7 @@ class MitoSim(SimBase):
         scat_w += 0.24 * pos_gran
 
         # Prominent oval/bean nucleus (opd ~ 0.65 total dome) + irregular nucleoli
-        nuc_dark = _fast_blur(nucleoli_w, 1.8)
+        nuc_dark = fast_blur(nucleoli_w, 1.8)
         opd_w += 0.28 * nuc_dome + (0.022 * tex_fine + 0.016 * tex_med) * nuc_soft + 0.30 * nuc_dark
         abs_w += 0.03 * nuc_dome + 0.22 * nuc_dark
         scat_w += 0.36 * nuc_dark
@@ -1783,7 +1761,7 @@ class MitoSim(SimBase):
         env_2 = np.zeros(sz2, dtype=np.float32)
         nuc_poly_2 = np.rint(self._nuc_poly_w * 2.0).astype(np.int32)
         cv2.polylines(env_2, [nuc_poly_2], True, 1.0, 2, lineType=cv2.LINE_AA)
-        env_2 = _fast_blur(env_2, 1.1)
+        env_2 = fast_blur(env_2, 1.1)
         opd_2 += 0.15 * env_2
         abs_2 += 0.11 * env_2
         scat_2 += 0.20 * env_2
@@ -1800,8 +1778,8 @@ class MitoSim(SimBase):
                            strength, -1, cv2.LINE_AA)
             else:
                 cv2.circle(ves_dark, (cx_2, cy_2), r_2, strength, -1, cv2.LINE_AA)
-        ves_dark = _fast_blur(ves_dark, 1.0)
-        ves_bright = _fast_blur(ves_bright, 0.9)
+        ves_dark = fast_blur(ves_dark, 1.0)
+        ves_bright = fast_blur(ves_bright, 0.9)
         opd_2 += 0.18 * ves_dark + 0.28 * ves_bright
         abs_2 += 0.14 * ves_dark + 0.06 * ves_bright
         scat_2 += 0.34 * ves_dark + 0.52 * ves_bright
@@ -1820,46 +1798,8 @@ class MitoSim(SimBase):
 
     def _crop_tx_field(self, arr: np.ndarray, tx_scale: int) -> tuple[np.ndarray, float, float, float]:
         """Crop a 2x-world float32 physical field to viewport with _mirror_tile support."""
-        ih, iw = arr.shape[:2]
-        out_w, out_h = self.viewport_width, self.viewport_height
-        obj = self.current_objectiv
-        fov_world = float(self._FOV_MAP.get(obj, min(512, self.width)))
-        fov_int = int(round(fov_world * tx_scale))
-
-        cx_world = int(self.camera_offset[0] + self._drift_accumulator[0]) + out_w // 2
-        cy_world = int(self.camera_offset[1] + self._drift_accumulator[1]) + out_h // 2
-        cx_int = int(cx_world * tx_scale)
-        cy_int = int(cy_world * tx_scale)
-        half = fov_int // 2
-
-        if getattr(self, "_mirror_tile", False):
-            x0 = cx_int - half
-            y0 = cy_int - half
-            px = max(1, 2 * (iw - 1))
-            py = max(1, 2 * (ih - 1))
-            rx = (np.arange(x0, x0 + fov_int, dtype=np.int64)) % px
-            ry = (np.arange(y0, y0 + fov_int, dtype=np.int64)) % py
-            ix = np.where(rx < iw, rx, px - rx).astype(np.intp)
-            iy = np.where(ry < ih, ry, py - ry).astype(np.intp)
-            crop = arr[iy][:, ix].copy()
-        else:
-            x0 = max(0, min(cx_int - half, iw - fov_int))
-            y0 = max(0, min(cy_int - half, ih - fov_int))
-            crop = arr[y0:y0 + fov_int, x0:x0 + fov_int].copy()
-            if crop.shape[0] < fov_int or crop.shape[1] < fov_int:
-                padded = np.zeros((fov_int, fov_int), dtype=np.float32)
-                padded[:crop.shape[0], :crop.shape[1]] = crop
-                crop = padded
-
-        if crop.shape[0] > out_h or crop.shape[1] > out_w:
-            crop = cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_AREA)
-        elif crop.shape[0] < out_h or crop.shape[1] < out_w:
-            crop = cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-
-        vp_scale = float(out_w) / float(max(fov_world, 1.0))
-        x0_w = float(x0) / float(tx_scale)
-        y0_w = float(y0) / float(tx_scale)
-        return crop, vp_scale, x0_w, y0_w
+        vb = self._viewport_bounds(snap_int=True)
+        return self._crop_float_field(arr, scale=tx_scale), vb.scale, vb.x0, vb.y0
 
     def _render_transmitted_fields(self) -> OpticalPathField:
         """Return viewport-space physical OpticalPathField with live mitochondrial tubules."""
@@ -1886,7 +1826,7 @@ class MitoSim(SimBase):
             thick = max(1, int(round(t["width"] * 0.58 * swell * vp_scale)))
             cv2.polylines(mito_vp, [pts_i], False, 1.0, thick, lineType=cv2.LINE_AA, shift=2)
 
-        mito_vp = _fast_blur(mito_vp, max(0.55, 0.70 * vp_scale)) * mito_w
+        mito_vp = fast_blur(mito_vp, max(0.55, 0.70 * vp_scale)) * mito_w
         opd += np.float32(0.16) * mito_vp
         absorb += np.float32(0.085) * mito_vp
         scatter += np.float32(0.28) * mito_vp

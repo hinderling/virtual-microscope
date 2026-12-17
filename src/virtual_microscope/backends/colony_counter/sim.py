@@ -26,6 +26,8 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from virtual_microscope.pipeline.image_utils import fast_blur
+
 
 # ── Legacy grayscale constants (kept for API backwards compatibility) ───
 AGAR_LB = 200
@@ -81,21 +83,6 @@ _LIGHT_DIR = np.array([-0.50, -0.56, 0.66], dtype=np.float32)
 _LIGHT_DIR /= np.linalg.norm(_LIGHT_DIR)
 _HALF_DIR = _LIGHT_DIR + np.array([0.0, 0.0, 1.0], dtype=np.float32)
 _HALF_DIR /= np.linalg.norm(_HALF_DIR)
-
-
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast Gaussian blur for 2D or 3D float32 arrays via power-of-2 pyramid."""
-    if sigma <= 0.3:
-        return img
-    if sigma < 4.0:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape[:2]
-    k = 1 << int(np.log2(sigma / 2.0))
-    while k > 1 and (w % k or h % k):
-        k >>= 1
-    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
 class ColonySim:
@@ -1396,8 +1383,8 @@ class ColonySim:
                 roi[:] = roi * (1.0 - a3d * 0.45) + _GFP_DIM_COLONY_RGB[None, None, :] * a3d * 0.55
 
         # Multi-scale optical bloom from bright GFP colonies (fast pyramid blur)
-        bloom_tight = _fast_blur(emit_layer, 4.2) * 0.34
-        bloom_wide = _fast_blur(emit_layer, 12.5) * 0.16
+        bloom_tight = fast_blur(emit_layer, 4.2) * 0.34
+        bloom_wide = fast_blur(emit_layer, 12.5) * 0.16
         # Slightly tint wide scatter halo emerald-green
         bloom_wide *= np.array([0.68, 1.06, 0.70], dtype=np.float32)
 
@@ -1537,7 +1524,7 @@ class ColonySim:
         # Optional Z-focus defocus blur
         defocus_sigma = abs(float(self.focal_plane)) * 0.45
         if defocus_sigma > 0.08:
-            f = _fast_blur(clean, defocus_sigma)
+            f = fast_blur(clean, defocus_sigma)
         else:
             f = clean.copy()
 

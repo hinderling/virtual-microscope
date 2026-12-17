@@ -13,6 +13,11 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from virtual_microscope.pipeline.image_utils import (
+    make_periodic_tile,
+    rgb_to_beer_lambert_absorb,
+)
+
 
 _TILE_WORLD = 128.0       # periodic noise tile period (world px)
 _TILE_PX_PER_WORLD = 4.0  # native generation resolution of noise tiles
@@ -33,17 +38,6 @@ def fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
     small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
     small = cv2.GaussianBlur(small, (0, 0), sigma / k)
     return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
-
-
-def _make_periodic_tile(rng: np.random.Generator, n: int,
-                        sigma_px: float) -> np.ndarray:
-    """Zero-mean unit-std periodic Gaussian-filtered noise tile."""
-    k = np.fft.fftfreq(n)
-    g = np.exp(-2.0 * (np.pi * sigma_px) ** 2 * (k[:, None] ** 2 + k[None, :] ** 2))
-    raw = rng.standard_normal((n, n))
-    tile = np.real(np.fft.ifft2(np.fft.fft2(raw) * g))
-    tile = (tile - tile.mean()) / (tile.std() + 1e-8)
-    return tile.astype(np.float32)
 
 
 def _make_reticulate_tile(rng: np.random.Generator, n: int = 128,
@@ -241,9 +235,9 @@ class PollenTubeRenderer:
         rng = np.random.default_rng(seed + 1337)
         n = int(_TILE_WORLD * _TILE_PX_PER_WORLD)  # 512x512 tile
 
-        self._fine_base = _make_periodic_tile(rng, n, sigma_px=0.44 * _TILE_PX_PER_WORLD)
-        self._med_base = _make_periodic_tile(rng, n, sigma_px=1.15 * _TILE_PX_PER_WORLD)
-        self._bg_base = _make_periodic_tile(rng, n, sigma_px=15.0 * _TILE_PX_PER_WORLD)
+        self._fine_base = make_periodic_tile(n, 0.44 * _TILE_PX_PER_WORLD, rng=rng)
+        self._med_base = make_periodic_tile(n, 1.15 * _TILE_PX_PER_WORLD, rng=rng)
+        self._bg_base = make_periodic_tile(n, 15.0 * _TILE_PX_PER_WORLD, rng=rng)
         # Reticulate honeycomb exine mesh tile (128x128 periodic Voronoi ridges)
         self._retic_base = _make_reticulate_tile(rng, n=128, grid_n=11)
 
@@ -1097,10 +1091,12 @@ class PollenTubeRenderer:
             # Compensate for scalar trans = exp(-0.55*g_abs - 0.22*g_scat) so BF hits true amber RGB
             scalar_t = np.exp(-0.55 * g_abs - 0.22 * g_scat).astype(f32)
             denom = np.maximum(np.float32(206.0) * scalar_t, np.float32(18.0))
-            g_rgb_abs = np.empty((h, w, 3), dtype=f32)
-            g_rgb_abs[:, :, 0] = -np.log(np.clip(tgt_r / denom, 0.05, 1.0)) / np.float32(0.85)
-            g_rgb_abs[:, :, 1] = -np.log(np.clip(tgt_g / denom, 0.04, 1.0)) / np.float32(0.85)
-            g_rgb_abs[:, :, 2] = -np.log(np.clip(tgt_b / denom, 0.03, 1.0)) / np.float32(0.85)
+            g_rgb_abs = rgb_to_beer_lambert_absorb(
+                np.stack((tgt_r, tgt_g, tgt_b), axis=-1),
+                denom,
+                floor=(0.05, 0.04, 0.03),
+                divisor=0.85,
+            )
             g_overlay = (g_alpha, g_opd, g_abs, g_scat, g_rgb_abs)
         else:
             g_overlay = None

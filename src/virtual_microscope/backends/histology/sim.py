@@ -42,6 +42,7 @@ from __future__ import annotations
 import numpy as np
 import cv2
 from virtual_microscope.base import SimBase
+from virtual_microscope.pipeline.image_utils import rgb_to_beer_lambert_absorb
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
@@ -2081,7 +2082,7 @@ class HistologySim(SimBase):
         od_e = self._crop_od_fov(self._od_e)
 
         bg_max = float(np.max(HE_I0))
-        rgb_absorb = (-np.log(np.clip(rgb / bg_max, 0.03, 1.0)) / 0.85).astype(np.float32)
+        rgb_absorb = rgb_to_beer_lambert_absorb(rgb, bg_max)
 
         # Physical tissue optical relief: glandular epithelium + stromal collagen + dense nuclei
         opd = np.clip(np.float32(0.68) * od_e + np.float32(0.88) * od_h, 0.0, 1.65).astype(np.float32)

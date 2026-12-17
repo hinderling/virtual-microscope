@@ -35,26 +35,10 @@ import cv2
 import numpy as np
 
 from virtual_microscope.base import SimBase
+from virtual_microscope.pipeline.image_utils import fast_blur
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
-
-
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast Gaussian blur for float32 arrays (downsamples for large sigma)."""
-    if sigma <= 0.3:
-        return img
-    if sigma < 4.0:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape
-    k = 1 << int(np.log2(sigma / 2.0))
-    while k > 1 and (w % k or h % k):
-        k >>= 1
-    if k <= 1:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
 class SPTSim(SimBase):
@@ -808,7 +792,7 @@ class SPTSim(SimBase):
         world_tex = self._sample_world_bg_texture(x0_w, y0_w, fov_world, out_h, out_w)
         if not is_tirf:
             # Widefield: broad out-of-focus haze around emitters + elevated cytosolic fog
-            glow = _fast_blur(emit_buf, 12.0 * mag_factor)
+            glow = fast_blur(emit_buf, 12.0 * mag_factor)
             bg = np.float32(self._BG_WIDEFIELD) * (np.float32(1.0) + np.float32(0.04) * world_tex)
             optical = emit_buf + np.float32(0.10) * glow + bg
         else:

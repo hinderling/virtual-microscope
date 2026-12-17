@@ -4,24 +4,12 @@ from __future__ import annotations
 
 import numpy as np
 from virtual_microscope._showcase_utils import (
-    apply_cmap, composite_max, snap_channel,
+    apply_cmap, composite_max, snap_channel, tint_fluorescence,
 )
 
 # Realistic DAPI blue and E-cadherin Alexa488 green LUTs
 _DAPI_BLUE = (45, 145, 255)
 _ECAD_GREEN = (35, 235, 60)
-
-
-def _tint_fluorescence(gray: np.ndarray, color: tuple[int, int, int]) -> np.ndarray:
-    """Map raw fluorescence sensor uint8 frame to RGB preserving dark sCMOS noise floor."""
-    f = gray.astype(np.float32)
-    hi = max(float(np.percentile(f, 99.8)), 165.0)
-    norm = np.clip(f / max(hi, 1.0), 0.0, 1.0)
-    out = np.zeros((*gray.shape[:2], 3), dtype=np.uint8)
-    out[..., 0] = (norm * color[0]).clip(0, 255).astype(np.uint8)
-    out[..., 1] = (norm * color[1]).clip(0, 255).astype(np.uint8)
-    out[..., 2] = (norm * color[2]).clip(0, 255).astype(np.uint8)
-    return out
 
 
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
@@ -44,11 +32,11 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
 
     # 2. DAPI nuclear cross-section
     dapi = snap_channel(sim, mode=1, exposure=55.0)
-    img2 = _tint_fluorescence(dapi, _DAPI_BLUE)
+    img2 = tint_fluorescence(dapi, _DAPI_BLUE, plow=None, phigh=99.8, min_span=165.0)
 
     # 3. E-cadherin basolateral junctional staining
     ecad = snap_channel(sim, mode=2, exposure=55.0)
-    img3 = _tint_fluorescence(ecad, _ECAD_GREEN)
+    img3 = tint_fluorescence(ecad, _ECAD_GREEN, plow=None, phigh=99.8, min_span=165.0)
 
     # 4. Composite merge (DAPI + E-cadherin)
     img4 = composite_max(img2, img3)

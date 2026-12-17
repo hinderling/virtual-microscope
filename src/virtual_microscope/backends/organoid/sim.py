@@ -38,6 +38,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from virtual_microscope.base import SimBase
+from virtual_microscope.pipeline.image_utils import fast_blur as _fast_blur
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
@@ -46,22 +47,6 @@ from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 # ──────────────────────────────────────────────────────────────────────
 # Fast optical & texture helpers
 # ──────────────────────────────────────────────────────────────────────
-
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast Gaussian blur for float32 2D images using pyramid downsampling."""
-    if sigma <= 0.3:
-        return img
-    if sigma < 4.0:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape[:2]
-    k = 1 << int(np.log2(sigma / 2.0))
-    while k > 1 and (w % k or h % k):
-        k >>= 1
-    if k <= 1:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
 def _smin(a: np.ndarray, b: np.ndarray, k: float) -> np.ndarray:
@@ -759,14 +744,8 @@ class OrganoidSim(SimBase):
 
     def _viewport_world_bounds(self) -> tuple[float, float, float, int, int]:
         """Return (x_start, y_start, fov_world, out_w, out_h) for current view."""
-        out_w = int(self.viewport_width)
-        out_h = int(self.viewport_height)
-        fov_world = float(self._FOV_MAP.get(self.current_objectiv, min(512, self.width)))
-        cx_world = float(self.camera_offset[0] + self._drift_accumulator[0]) + out_w * 0.5
-        cy_world = float(self.camera_offset[1] + self._drift_accumulator[1]) + out_h * 0.5
-        x0 = cx_world - fov_world * 0.5
-        y0 = cy_world - fov_world * 0.5
-        return x0, y0, fov_world, out_w, out_h
+        vb = self._viewport_bounds(clamp=False)
+        return vb.x0, vb.y0, vb.fov_world, vb.out_w, vb.out_h
 
     def _get_slice_geometry(self, x0: float, y0: float, fov_world: float,
                             out_w: int, out_h: int) -> dict:
@@ -1525,77 +1504,9 @@ class OrganoidSim(SimBase):
             round(float(self._lumen_delta), 3),
         )
 
-    def _apply_spectral_optics(
-        self,
-        raw_mixed: np.ndarray,
-        exposure: float,
-        intensity: float,
-        *,
-        is_dark: bool = False,
-    ) -> np.ndarray:
-        """3D-aware spectral optics: only blur mechanical tissue_z drift, preserving 3D Z-slicing."""
-        saved_fp = self.focal_plane
-        try:
-            # Neutralize intentional focal_plane defocus (already 3D-sectioned), keeping tissue_z drift
-            self.focal_plane = 0.0
-            return super()._apply_spectral_optics(
-                raw_mixed, exposure, intensity, is_dark=is_dark
-            )
-        finally:
-            self.focal_plane = saved_fp
-
-    def _try_modular_snap(
-        self,
-        exposure: float,
-        intensity: float,
-    ) -> np.ndarray | None:
-        """3D-aware modular snap: preserves crisp 3D Z-sectioning without double-blurring focal_plane."""
-        sd = self.state_devices
-        has_tx_dev = "TransmittedLED" in sd
-        has_epi_dev = "EpiLED" in sd
-        has_cond_dev = "Condenser" in sd
-        use_tx = bool(self._use_unified_transmitted or has_cond_dev or has_tx_dev)
-        if use_tx:
-            epi = sd.get("EpiLED") or {}
-            epi_label = epi.get("label") or epi.get("Label") or "Off"
-            epi_power = float(epi.get("power", 100.0)) / 100.0
-            epi_on = (epi_label not in ("Off", "", None)) and (epi_power > 0.0)
-            if has_tx_dev:
-                tx = sd.get("TransmittedLED") or {}
-                tx_label = tx.get("label") or tx.get("Label") or "Off"
-                tx_power = float(tx.get("power", 100.0)) / 100.0
-                tx_on = (tx_label not in ("Off", "", None)) and (tx_power > 0.0)
-            elif not has_epi_dev:
-                tx_power = 1.0
-                tx_on = (self.mode == 0)
-            else:
-                tx_power = 0.0
-                tx_on = False
-            if tx_on and not epi_on:
-                fields = self._render_transmitted_fields()
-                cond = sd.get("Condenser") or {}
-                modality = (
-                    cond.get("label")
-                    or cond.get("Label")
-                    or getattr(self, "_default_transmitted_modality", "brightfield")
-                )
-                dic_angle = float(cond.get("dic_angle", 45.0))
-                # Intentional focal_plane already slices 3D organoid; only mechanical tissue_z defocuses
-                defocus_um = -float(self.tissue_z)
-                engine = self._get_transmitted_engine()
-                frame = engine.render(
-                    fields,
-                    modality=modality,
-                    defocus_um=defocus_um,
-                    dic_angle_deg=dic_angle,
-                    bg_level=float(getattr(self, "_transmitted_bg_level", 152.0)),
-                    illumination_power=tx_power * float(intensity),
-                    exposure_scale=float(exposure) / 50.0,
-                )
-                frame = self._apply_off_axis_lateral_shift(frame)
-                frame = self._apply_sample_rotation(frame)
-                return np.clip(frame, 0.0, 255.0).astype(np.uint8)
-        return super()._try_modular_snap(exposure, intensity)
+    def _effective_modular_defocus_um(self) -> float:
+        """3D-aware defocus: focal_plane slices 3D organoid natively; only tissue_z blurs."""
+        return -float(self.tissue_z)
     # ──────────────────────────────────────────────────────────────────
 
     def _eval_nucleus_coords(self, wall: dict, z: float) -> tuple[np.ndarray, np.ndarray]:

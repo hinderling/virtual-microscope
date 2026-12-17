@@ -10,43 +10,27 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from virtual_microscope.pipeline.image_utils import (
+    fast_blur,
+    hot_pixels,
+    vignette_map,
+)
 
-def blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Gaussian blur of a float32 image; cheap for any ``sigma``.
-
-    Large kernels are computed on a downsampled copy and interpolated back
-    (a large blur has no fine detail to lose), so the cost stays ~constant
-    instead of growing with the kernel size.
-    """
-    if sigma <= 0.3:
-        return img
-    if sigma < 4.0:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape
-    # power-of-two factor: integer-ratio INTER_AREA is the fast resize path
-    k = 1 << int(np.log2(sigma / 2.0))
-    while k > 1 and (w % k or h % k):
-        k >>= 1
-    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
-
+blur = fast_blur
 
 # hot pixels are a property of the camera, shared by every channel
 _HOT_SEED = 20260924
 _HOT_FRACTION = 1.5e-4
-_hot_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
 
 
 def _hot_pixels(shape: tuple[int, int]):
     """(flat indices, amplitude at 50 ms) of the camera's hot pixels."""
-    if shape not in _hot_cache:
-        rng = np.random.default_rng(_HOT_SEED + shape[0])
-        n = max(1, int(_HOT_FRACTION * shape[0] * shape[1]))
-        idx = rng.choice(shape[0] * shape[1], n, replace=False)
-        amp = rng.uniform(12.0, 40.0, n).astype(np.float32)
-        _hot_cache[shape] = (idx, amp)
-    return _hot_cache[shape]
+    return hot_pixels(
+        shape,
+        fraction=_HOT_FRACTION,
+        seed=_HOT_SEED + shape[0],
+        intensity=(12.0, 40.0),
+    )
 
 
 class Optics:
@@ -79,22 +63,13 @@ class Optics:
         self.offset = offset
         self._seed = seed
         self.rng = np.random.default_rng(seed)
-        self._vignette_cache: dict[tuple[int, int], np.ndarray] = {}
 
     def reset(self) -> None:
         """Restore the noise sequence (for deterministic experiment reruns)."""
         self.rng = np.random.default_rng(self._seed)
 
     def _vignette_map(self, shape: tuple[int, int]) -> np.ndarray:
-        if shape not in self._vignette_cache:
-            h, w = shape
-            cx, cy = self.vignette_center
-            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-            r = np.hypot((xx - w / 2) / (w / 2) - cx,
-                         (yy - h / 2) / (h / 2) - cy)
-            self._vignette_cache[shape] = (
-                1.0 - self.vignette * r ** 2).astype(np.float32)
-        return self._vignette_cache[shape]
+        return vignette_map(shape, strength=self.vignette, center=self.vignette_center)
 
     def apply(self, img: np.ndarray, exposure: float = 50.0,
               intensity: float = 1.0, defocus: float = 0.0,

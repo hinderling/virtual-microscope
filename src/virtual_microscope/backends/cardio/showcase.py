@@ -4,33 +4,12 @@ from __future__ import annotations
 
 import numpy as np
 from virtual_microscope._showcase_utils import (
-    composite_add, gray_to_rgb, snap_channel,
+    composite_add, gray_to_rgb, snap_channel, tint_fluorescence,
 )
 
 # Realistic epifluorescence LUT tints (R, G, B)
 _GCAMP_GREEN = (18, 242, 72)
 _CX43_ORANGE = (255, 118, 32)
-
-
-def _tint_fluorescence(
-    img: np.ndarray,
-    color: tuple[int, int, int],
-    plow: float = 0.4,
-    phigh: float = 99.85,
-) -> np.ndarray:
-    """Map grayscale fluorescence to RGB without clipping fine cellular detail."""
-    f = img.astype(np.float32)
-    lo = float(np.percentile(f, plow))
-    hi = float(np.percentile(f, phigh))
-    if hi <= lo + 1.0:
-        norm = np.zeros_like(f)
-    else:
-        norm = np.clip((f - lo) / (hi - lo), 0.0, 1.0)
-    out = np.empty((*img.shape[:2], 3), dtype=np.uint8)
-    out[..., 0] = np.clip(norm * color[0], 0, 255).astype(np.uint8)
-    out[..., 1] = np.clip(norm * color[1], 0, 255).astype(np.uint8)
-    out[..., 2] = np.clip(norm * color[2], 0, 255).astype(np.uint8)
-    return out
 
 
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
@@ -63,17 +42,23 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     sim.current_objectiv = 10
     sim._dof = sim._dof_table.get(10, 6.0)
     gcamp_dish = snap_channel(sim, mode=1, exposure=55.0)
-    img2 = _tint_fluorescence(gcamp_dish, _GCAMP_GREEN, plow=0.3, phigh=99.85)
+    img2 = tint_fluorescence(
+        gcamp_dish, _GCAMP_GREEN, plow=0.3, phigh=99.85, lo_cap=None, min_span=0.0,
+    )
 
     # 3 — 20x GCaMP6f systolic wavefront sweeping across elongated cardiomyocytes
     sim.current_objectiv = 20
     sim._dof = sim._dof_table.get(20, 4.0)
     gcamp20 = snap_channel(sim, mode=1, exposure=55.0)
-    img3 = _tint_fluorescence(gcamp20, _GCAMP_GREEN, plow=0.3, phigh=99.85)
+    img3 = tint_fluorescence(
+        gcamp20, _GCAMP_GREEN, plow=0.3, phigh=99.85, lo_cap=None, min_span=0.0,
+    )
 
     # 4 — Composite GCaMP6f (green) + Cx43/N-cadherin cell junctions (orange)
     cx43_20 = snap_channel(sim, mode=2, exposure=60.0)
-    cx43_rgb = _tint_fluorescence(cx43_20, _CX43_ORANGE, plow=1.0, phigh=99.80)
+    cx43_rgb = tint_fluorescence(
+        cx43_20, _CX43_ORANGE, plow=1.0, phigh=99.80, lo_cap=None, min_span=0.0,
+    )
     img4 = composite_add(img3, cx43_rgb)
 
     return [img1, img2, img3, img4]

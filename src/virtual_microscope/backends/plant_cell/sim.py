@@ -31,6 +31,13 @@ import cv2
 import numpy as np
 
 from virtual_microscope.base import SimBase
+from virtual_microscope.pipeline.image_utils import (
+    fast_blur,
+    hot_pixels,
+    make_periodic_tile,
+    rgb_to_beer_lambert_absorb,
+    vignette_map,
+)
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
@@ -42,34 +49,6 @@ _SHIFT_MULT = 1 << _SHIFT
 # Precomputed Beer-Lambert LUT domain
 _OD_MAX = 2.6
 _LUT_N = 1024
-
-
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast pyramid Gaussian blur for float32 images; ~constant time for large sigma."""
-    if sigma <= 0.25:
-        return img
-    if sigma < 3.5:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape[:2]
-    k = 1 << int(np.log2(sigma / 2.0))
-    while k > 1 and (w % k or h % k):
-        k >>= 1
-    if k <= 1:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
-
-
-def _make_periodic_tile(size: int, sigma_px: float, seed: int) -> np.ndarray:
-    """Create a zero-mean unit-std periodic Gaussian-filtered noise tile."""
-    rng = np.random.default_rng(seed)
-    k = np.fft.fftfreq(size)
-    g = np.exp(-2.0 * (np.pi * sigma_px) ** 2 * (k[:, None] ** 2 + k[None, :] ** 2))
-    raw = rng.standard_normal((size, size))
-    tile = np.real(np.fft.ifft2(np.fft.fft2(raw) * g))
-    tile = (tile - tile.mean()) / max(tile.std(), 1e-6)
-    return tile.astype(np.float32)
 
 
 def _polygon_area_centroid(pts: np.ndarray) -> tuple[float, np.ndarray]:
@@ -222,17 +201,15 @@ class PlantCellSim(SimBase):
         }
 
         # Precompute periodic multi-scale Fourier noise tiles once (<3 ms)
-        self._tile_fine = _make_periodic_tile(self._TILE_SIZE, sigma_px=1.35, seed=self._seed + 4101)
-        self._tile_med = _make_periodic_tile(self._TILE_SIZE, sigma_px=3.6, seed=self._seed + 4102)
-        self._tile_coarse = _make_periodic_tile(self._TILE_SIZE, sigma_px=11.0, seed=self._seed + 4103)
+        self._tile_fine = make_periodic_tile(self._TILE_SIZE, sigma_px=1.35, seed=self._seed + 4101)
+        self._tile_med = make_periodic_tile(self._TILE_SIZE, sigma_px=3.6, seed=self._seed + 4102)
+        self._tile_coarse = make_periodic_tile(self._TILE_SIZE, sigma_px=11.0, seed=self._seed + 4103)
 
         # Precompute Beer-Lambert spectral transmission LUTs for all staining modes
         self._beer_luts = self._build_beer_luts()
 
         # Caches
         self._viewport_cache: dict = {}
-        self._vignette_cache: dict = {}
-        self._hot_pixel_cache: dict = {}
         self._direct_viewport_flag: bool = False
 
         # Legacy attribute placeholders
@@ -760,37 +737,6 @@ class PlantCellSim(SimBase):
         ]
 
     # ──────────────────────────────────────────────────────────────────
-    # Illumination & Hot-Pixel Maps
-    # ──────────────────────────────────────────────────────────────────
-
-    def _vignette_map(self, shape: tuple[int, int], strength: float,
-                      center: tuple[float, float]) -> np.ndarray:
-        """Cached smooth off-center Köhler radial illumination falloff map."""
-        key = (shape, round(strength, 4), center)
-        arr = self._vignette_cache.get(key)
-        if arr is None:
-            h, w = shape
-            cx, cy = center
-            yy = (np.arange(h, dtype=np.float32) - h * 0.5) / (h * 0.5) - cy
-            xx = (np.arange(w, dtype=np.float32) - w * 0.5) / (w * 0.5) - cx
-            r2 = yy[:, None] ** 2 + xx[None, :] ** 2
-            arr = np.clip(1.0 - strength * r2, 0.50, 1.06).astype(np.float32)
-            self._vignette_cache[key] = arr
-        return arr
-
-    def _hot_pixels(self, shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
-        """Cached deterministic camera hot-pixel locations & dark-current amplitudes."""
-        entry = self._hot_pixel_cache.get(shape)
-        if entry is None:
-            rng = np.random.default_rng(self._seed + 202609 + shape[0])
-            n = max(1, int(1.0e-4 * shape[0] * shape[1]))
-            idx = rng.choice(shape[0] * shape[1], n, replace=False)
-            amp = rng.uniform(8.0, 26.0, n).astype(np.float32)
-            entry = (idx, amp)
-            self._hot_pixel_cache[shape] = entry
-        return entry
-
-    # ──────────────────────────────────────────────────────────────────
     # Viewport-Native Channel Renderers (Fast & High Optical Realism)
     # ──────────────────────────────────────────────────────────────────
 
@@ -824,7 +770,7 @@ class PlantCellSim(SimBase):
                 ax2 = max(2, int(round(nr2b * scale * _SHIFT_MULT)))
                 cv2.ellipse(l2_canvas, (px, py), (ax1, ax2), ang2, 0, 360,
                             165, -1, cv2.LINE_AA, shift=_SHIFT)
-        l2_blur = _fast_blur(l2_canvas.astype(np.float32) * (1.0 / 255.0), 5.6 * s_eff)
+        l2_blur = fast_blur(l2_canvas.astype(np.float32) * (1.0 / 255.0), 5.6 * s_eff)
 
         # ── 2. Space-filling Layer-1 cell interiors & shared refractive walls ──
         interior_u8 = np.zeros((h, w), dtype=np.uint8)
@@ -856,14 +802,14 @@ class PlantCellSim(SimBase):
             edge_polys = [self._to_subpx(e, x0_w, y0_w, scale) for e in vis_edges]
             c_thick = max(1, int(round(0.13 * self.wall_thickness * scale)))
             cv2.polylines(center_u8, edge_polys, False, 255, c_thick, cv2.LINE_AA, shift=_SHIFT)
-        center_f = _fast_blur(center_u8.astype(np.float32) * (1.0 / 255.0), 0.48 * s_eff)
+        center_f = fast_blur(center_u8.astype(np.float32) * (1.0 / 255.0), 0.48 * s_eff)
 
         # Double-contoured refractive wall profile:
         #   - crisp dark optical diffraction borders flanking both sides of the wall
         #   - bright golden-refractile middle lamella core running down the center
         #   - oblique directional phase-bevel highlight (translucent 3D wall relief)
-        wall_smooth = _fast_blur(wall_band, 0.50 * s_eff)
-        wall_wide = _fast_blur(wall_band, 1.8 * s_eff)
+        wall_smooth = fast_blur(wall_band, 0.50 * s_eff)
+        wall_wide = fast_blur(wall_band, 1.8 * s_eff)
         gx = cv2.Sobel(wall_smooth, cv2.CV_32F, 1, 0, ksize=3)
         gy = cv2.Sobel(wall_smooth, cv2.CV_32F, 0, 1, ksize=3)
         edge_mag = np.clip(np.hypot(gx, gy) * 0.52, 0.0, 1.0)
@@ -928,10 +874,10 @@ class PlantCellSim(SimBase):
                           int(round((p1_w[1] - y0_w) * scale * _SHIFT_MULT)))
                     cv2.line(hech_u8, q0, q1, 255, 1, cv2.LINE_AA, shift=_SHIFT)
 
-            proto_f = _fast_blur(proto_u8.astype(np.float32) * (1.0 / 255.0), 0.65 * s_eff)
-            proto_vac_f = _fast_blur(proto_vac_u8.astype(np.float32) * (1.0 / 255.0), 0.85 * s_eff)
+            proto_f = fast_blur(proto_u8.astype(np.float32) * (1.0 / 255.0), 0.65 * s_eff)
+            proto_vac_f = fast_blur(proto_vac_u8.astype(np.float32) * (1.0 / 255.0), 0.85 * s_eff)
             periplasm_f = np.clip(interior_f - proto_f, 0.0, 1.0)
-            rim_f = _fast_blur(proto_rim_u8.astype(np.float32) * (1.0 / 255.0), 0.70 * s_eff)
+            rim_f = fast_blur(proto_rim_u8.astype(np.float32) * (1.0 / 255.0), 0.70 * s_eff)
             hech_f = (hech_u8.astype(np.float32) * (1.0 / 255.0)) * periplasm_f
 
             od += 0.25 * periplasm_f + 0.11 * np.clip(proto_f - proto_vac_f, 0.0, 1.0) + 0.14 * hech_f
@@ -943,7 +889,7 @@ class PlantCellSim(SimBase):
                 for curve in c["strands"]:
                     sp = self._to_subpx(curve, x0_w, y0_w, scale)
                     cv2.polylines(strand_u8, [sp], False, 255, 1, cv2.LINE_AA, shift=_SHIFT)
-            strand_f = _fast_blur(strand_u8.astype(np.float32) * (1.0 / 255.0), 0.45 * s_eff) * interior_f
+            strand_f = fast_blur(strand_u8.astype(np.float32) * (1.0 / 255.0), 0.45 * s_eff) * interior_f
             od += 0.115 * strand_f * (0.85 + 0.25 * tex_fine)
             refract_gain += 0.035 * strand_f
 
@@ -960,8 +906,8 @@ class PlantCellSim(SimBase):
                         r_in = max(1, int(round(gr * 0.46 * scale * _SHIFT_MULT)))
                         cv2.circle(gran_rim_u8, (px, py), r_out, 255, -1, cv2.LINE_AA, shift=_SHIFT)
                         cv2.circle(gran_core_u8, (px, py), r_in, 255, -1, cv2.LINE_AA, shift=_SHIFT)
-            gran_rim_f = _fast_blur(gran_rim_u8.astype(np.float32) * (1.0 / 255.0), 0.38 * s_eff) * interior_f
-            gran_core_f = _fast_blur(gran_core_u8.astype(np.float32) * (1.0 / 255.0), 0.32 * s_eff) * interior_f
+            gran_rim_f = fast_blur(gran_rim_u8.astype(np.float32) * (1.0 / 255.0), 0.38 * s_eff) * interior_f
+            gran_core_f = fast_blur(gran_core_u8.astype(np.float32) * (1.0 / 255.0), 0.32 * s_eff) * interior_f
             od += 0.48 * np.clip(gran_rim_f - 0.42 * gran_core_f, 0.0, 1.0)
             refract_gain += 0.16 * gran_core_f
 
@@ -1002,9 +948,9 @@ class PlantCellSim(SimBase):
                 lr = max(1, int(round(n_rad * c["nuc_r2"] * scale * _SHIFT_MULT)))
                 cv2.circle(nucleolus_u8, (lpx, lpy), lr, 255, -1, cv2.LINE_AA, shift=_SHIFT)
 
-        nuc_dome = _fast_blur(nuc_body_u8.astype(np.float32) * (1.0 / 255.0), 0.75 * s_eff)
-        nuc_rim = _fast_blur(nuc_rim_u8.astype(np.float32) * (1.0 / 255.0), 0.50 * s_eff)
-        nucleolus_f = _fast_blur(nucleolus_u8.astype(np.float32) * (1.0 / 255.0), 0.45 * s_eff)
+        nuc_dome = fast_blur(nuc_body_u8.astype(np.float32) * (1.0 / 255.0), 0.75 * s_eff)
+        nuc_rim = fast_blur(nuc_rim_u8.astype(np.float32) * (1.0 / 255.0), 0.50 * s_eff)
+        nucleolus_f = fast_blur(nucleolus_u8.astype(np.float32) * (1.0 / 255.0), 0.45 * s_eff)
 
         # Gentle fine chromatin stippling inside translucent golden-amber nucleus
         chromatin = 1.0 + 0.22 * tex_fine + 0.14 * np.clip(tex_fine - 0.5, 0.0, 2.0)
@@ -1025,7 +971,7 @@ class PlantCellSim(SimBase):
             refract_gain = 1.0 + (refract_gain - 1.0) * 1.18
 
         idx = np.clip((od * ((_LUT_N - 1) / _OD_MAX)).astype(np.int32), 0, _LUT_N - 1)
-        vig = self._vignette_map((h, w), strength=0.19, center=(-0.07, -0.05))
+        vig = vignette_map((h, w), strength=0.19, center=(-0.07, -0.05), clip=(0.50, 1.06))
         gain = refract_gain * vig
         bgr = lut[idx] * gain[:, :, None]
         return np.clip(bgr, 0.0, 255.0).astype(np.uint8)
@@ -1051,7 +997,7 @@ class PlantCellSim(SimBase):
                 ax2 = max(2, int(round(nr2b * scale * _SHIFT_MULT)))
                 cv2.ellipse(l2_u8, (px, py), (ax1, ax2), ang2, 0, 360,
                             185, -1, cv2.LINE_AA, shift=_SHIFT)
-        l2_sig = _fast_blur(l2_u8.astype(np.float32) * (1.0 / 255.0), 6.2 * s_eff) * 32.0
+        l2_sig = fast_blur(l2_u8.astype(np.float32) * (1.0 / 255.0), 6.2 * s_eff) * 32.0
 
         # 2. Layer-1 domed oval peripheral nuclei with smooth chromatin mottling & dark nucleoli
         dome_u8 = np.zeros((h, w), dtype=np.uint8)
@@ -1100,9 +1046,9 @@ class PlantCellSim(SimBase):
                 lr = max(1, int(round(n_rad * 1.12 * c["nuc_r2"] * scale * _SHIFT_MULT)))
                 cv2.circle(void_u8, (lpx, lpy), lr, 255, -1, cv2.LINE_AA, shift=_SHIFT)
 
-        dome_f = _fast_blur(dome_u8.astype(np.float32), 0.90 * s_eff)
-        lamina_f = _fast_blur(lamina_u8.astype(np.float32), 0.65 * s_eff)
-        void_f = _fast_blur(void_u8.astype(np.float32) * (1.0 / 255.0), 0.55 * s_eff)
+        dome_f = fast_blur(dome_u8.astype(np.float32), 0.90 * s_eff)
+        lamina_f = fast_blur(lamina_u8.astype(np.float32), 0.65 * s_eff)
+        void_f = fast_blur(void_u8.astype(np.float32) * (1.0 / 255.0), 0.55 * s_eff)
 
         # Authentic smooth chromatin mottling (natural euchromatin + bright chromocenters)
         chromatin = np.clip(0.92 + 0.16 * tex_fine + 0.11 * tex_med + 0.10 * np.clip(tex_fine - 0.8, 0.0, 2.0), 0.65, 1.35)
@@ -1110,8 +1056,8 @@ class PlantCellSim(SimBase):
 
         # Widefield out-of-focus glow halo + off-center epi-illumination vignette
         s_glow = float(scale ** 0.35)
-        sig = sig + 0.18 * _fast_blur(sig, 8.5 * s_glow)
-        sig *= self._vignette_map((h, w), strength=0.11, center=(0.06, -0.05))
+        sig = sig + 0.18 * fast_blur(sig, 8.5 * s_glow)
+        sig *= vignette_map((h, w), strength=0.11, center=(0.06, -0.05), clip=(0.50, 1.06))
 
         gray = np.clip(sig, 0.0, 255.0).astype(np.uint8)
         return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
@@ -1136,7 +1082,7 @@ class PlantCellSim(SimBase):
             l2_polys = [self._to_subpx(e, x0_w, y0_w, scale) for e in l2_edges]
             cv2.polylines(l2_u8, l2_polys, False, 195,
                           max(1, int(round(1.5 * scale))), cv2.LINE_AA, shift=_SHIFT)
-        l2_sig = _fast_blur(l2_u8.astype(np.float32) * (1.0 / 255.0), 5.6 * s_eff) * 28.0
+        l2_sig = fast_blur(l2_u8.astype(np.float32) * (1.0 / 255.0), 5.6 * s_eff) * 28.0
 
         # 2. Continuous shared cellulosic wall network (ZERO gaps between cells)
         interior_u8 = np.zeros((h, w), dtype=np.uint8)
@@ -1166,9 +1112,9 @@ class PlantCellSim(SimBase):
                     py = int(round((vy - y0_w) * scale * _SHIFT_MULT))
                     cv2.circle(junc_u8, (px, py), j_rad, 255, -1, cv2.LINE_AA, shift=_SHIFT)
 
-        wall_band_f = _fast_blur(wall_band, 0.80 * s_eff)
-        core_f = _fast_blur(core_u8.astype(np.float32) * (1.0 / 255.0), 0.65 * s_eff)
-        junc_f = _fast_blur(junc_u8.astype(np.float32) * (1.0 / 255.0), 1.30 * s_eff)
+        wall_band_f = fast_blur(wall_band, 0.80 * s_eff)
+        core_f = fast_blur(core_u8.astype(np.float32) * (1.0 / 255.0), 0.65 * s_eff)
+        junc_f = fast_blur(junc_u8.astype(np.float32) * (1.0 / 255.0), 1.30 * s_eff)
 
         wall_tex = np.clip(0.86 + 0.16 * tex_coarse + 0.12 * tex_med + 0.08 * tex_fine, 0.55, 1.30)
         base_haze = 4.5 + 1.8 * tex_coarse
@@ -1180,8 +1126,8 @@ class PlantCellSim(SimBase):
 
         # Widefield out-of-focus haze + subtle off-center epi-illumination falloff
         s_glow = float(scale ** 0.35)
-        sig = sig + 0.25 * _fast_blur(sig, 9.5 * s_glow)
-        sig *= self._vignette_map((h, w), strength=0.11, center=(0.05, 0.06))
+        sig = sig + 0.25 * fast_blur(sig, 9.5 * s_glow)
+        sig *= vignette_map((h, w), strength=0.11, center=(0.05, 0.06), clip=(0.50, 1.06))
 
         gray = np.clip(sig, 0.0, 255.0).astype(np.uint8)
         return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
@@ -1214,7 +1160,7 @@ class PlantCellSim(SimBase):
         offset = 4.5 if self.mode == 1 else 5.0
 
         # Deterministic camera hot pixels (dark current scales with exposure)
-        idx, amp = self._hot_pixels((h, w))
+        idx, amp = hot_pixels((h, w), seed=self._seed + 202609 + h)
         f.reshape(-1)[idx] += amp * (exposure / 50.0) * 0.40
         f += offset
 
@@ -1266,10 +1212,10 @@ class PlantCellSim(SimBase):
         # vignetting exactly once without dark corners.
         bgr = self._render_for_mode(0)
         if self.staining != "unstained":
-            vig_legacy = self._vignette_map((h, w), strength=0.19, center=(-0.07, -0.05))
+            vig_legacy = vignette_map((h, w), strength=0.19, center=(-0.07, -0.05), clip=(0.50, 1.06))
             rgb = bgr[..., ::-1].astype(np.float32) / np.maximum(vig_legacy[:, :, None], np.float32(0.45))
             bg_ref = 254.0 if self.staining == "iodine" else 244.0
-            rgb_absorb = (-np.log(np.clip(rgb / bg_ref, 0.03, 1.0)) / 0.85).astype(np.float32)
+            rgb_absorb = rgb_to_beer_lambert_absorb(rgb, bg_ref)
         else:
             rgb_absorb = None
 
@@ -1290,8 +1236,8 @@ class PlantCellSim(SimBase):
             edge_polys = [self._to_subpx(e, x0_w, y0_w, scale) for e in vis_edges]
             c_thick = max(1, int(round(0.16 * self.wall_thickness * scale)))
             cv2.polylines(center_u8, edge_polys, False, 255, c_thick, cv2.LINE_AA, shift=_SHIFT)
-        center_f = _fast_blur(center_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.50 * s_eff)
-        wall_smooth = _fast_blur(wall_band, 0.48 * s_eff)
+        center_f = fast_blur(center_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.50 * s_eff)
+        wall_smooth = fast_blur(wall_band, 0.48 * s_eff)
 
         tex_fine = self._sample_tile(self._tile_fine, x0_w, y0_w, scale, h, w, period_w=120.0)
         tex_med = self._sample_tile(self._tile_med, x0_w, y0_w, scale, h, w, period_w=200.0)
@@ -1326,8 +1272,8 @@ class PlantCellSim(SimBase):
                     q1 = (int(round((p1_w[0] - x0_w) * scale * _SHIFT_MULT)),
                           int(round((p1_w[1] - y0_w) * scale * _SHIFT_MULT)))
                     cv2.line(hech_u8, q0, q1, 255, 1, cv2.LINE_AA, shift=_SHIFT)
-            proto_f = _fast_blur(proto_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.65 * s_eff) * interior_f
-            rim_f = _fast_blur(proto_rim_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.60 * s_eff) * interior_f
+            proto_f = fast_blur(proto_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.65 * s_eff) * interior_f
+            rim_f = fast_blur(proto_rim_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.60 * s_eff) * interior_f
             hech_f = (hech_u8.astype(np.float32) * np.float32(1.0 / 255.0)) * np.clip(interior_f - proto_f, 0.0, 1.0)
             opd += np.float32(0.38) * proto_f + np.float32(0.32) * rim_f + np.float32(0.22) * hech_f
             absorb += np.float32(0.08) * proto_f
@@ -1338,7 +1284,7 @@ class PlantCellSim(SimBase):
                 for curve in c["strands"]:
                     sp = self._to_subpx(curve, x0_w, y0_w, scale)
                     cv2.polylines(strand_u8, [sp], False, 255, 1, cv2.LINE_AA, shift=_SHIFT)
-            strand_f = _fast_blur(strand_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.45 * s_eff) * interior_f
+            strand_f = fast_blur(strand_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.45 * s_eff) * interior_f
             opd += np.float32(0.18) * strand_f
             scatter += np.float32(0.28) * strand_f
 
@@ -1353,7 +1299,7 @@ class PlantCellSim(SimBase):
                         r_out = max(1, int(round(gr * scale * _SHIFT_MULT)))
                         cv2.circle(gran_u8, (px, py), r_out, 255, -1, cv2.LINE_AA, shift=_SHIFT)
             if np.any(gran_u8):
-                gran_f = _fast_blur(gran_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.36 * s_eff) * interior_f
+                gran_f = fast_blur(gran_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.36 * s_eff) * interior_f
                 opd += np.float32(0.62) * gran_f
                 absorb += np.float32(0.14) * gran_f
                 scatter += np.float32(0.95) * gran_f
@@ -1389,9 +1335,9 @@ class PlantCellSim(SimBase):
                 lr = max(1, int(round(n_rad * c["nuc_r2"] * scale * _SHIFT_MULT)))
                 cv2.circle(nucleolus_u8, (lpx, lpy), lr, 255, -1, cv2.LINE_AA, shift=_SHIFT)
 
-        nuc_dome = _fast_blur(nuc_body_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.75 * s_eff) * interior_f
-        nuc_rim = _fast_blur(nuc_rim_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.50 * s_eff) * interior_f
-        nucleolus_f = _fast_blur(nucleolus_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.45 * s_eff) * interior_f
+        nuc_dome = fast_blur(nuc_body_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.75 * s_eff) * interior_f
+        nuc_rim = fast_blur(nuc_rim_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.50 * s_eff) * interior_f
+        nucleolus_f = fast_blur(nucleolus_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.45 * s_eff) * interior_f
 
         opd += (
             np.float32(0.52) * nuc_dome * (np.float32(1.0) + np.float32(0.12) * tex_fine)
@@ -1516,9 +1462,9 @@ class PlantCellSim(SimBase):
             self._seed = int(seed)
             self.rng = np.random.default_rng(self._seed)
             self._noise_rng = np.random.default_rng(self._seed + 5555)
-            self._tile_fine = _make_periodic_tile(self._TILE_SIZE, sigma_px=1.35, seed=self._seed + 4101)
-            self._tile_med = _make_periodic_tile(self._TILE_SIZE, sigma_px=3.6, seed=self._seed + 4102)
-            self._tile_coarse = _make_periodic_tile(self._TILE_SIZE, sigma_px=11.0, seed=self._seed + 4103)
+            self._tile_fine = make_periodic_tile(self._TILE_SIZE, sigma_px=1.35, seed=self._seed + 4101)
+            self._tile_med = make_periodic_tile(self._TILE_SIZE, sigma_px=3.6, seed=self._seed + 4102)
+            self._tile_coarse = make_periodic_tile(self._TILE_SIZE, sigma_px=11.0, seed=self._seed + 4103)
             self._plasmolysis_level = 0.0
             self._plasmolysis_target = 0.0
             self._generate_cells()

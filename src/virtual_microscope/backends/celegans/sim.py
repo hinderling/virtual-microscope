@@ -263,13 +263,14 @@ class CelegansSim(SimBase):
         Cold arrest below 8°C, heat stress above 25°C, near-lethal above 37°C.
         """
         temp = self._get_temperature()
-        if temp < 8:
-            return 0.05  # cold arrest
-        if temp <= 20:
-            return 1.5 ** ((temp - 20) / 10.0)  # Q10 = 1.5
-        if temp <= 25:
-            return 1.0 - 0.03 * (temp - 20)  # 25°C -> 0.85
-        return max(0.05, 0.85 * (0.5 ** ((temp - 25) / 5.0)))
+        if temp <= 20.0:
+            return self._temp_q10_factor(
+                q10=1.5, t_ref=20.0, cold_cutoff=8.0, cold_floor=0.05,
+                heat_cutoff=None, temp=temp,
+            )
+        if temp <= 25.0:
+            return 1.0 - 0.03 * (temp - 20.0)  # 25°C -> 0.85
+        return max(0.05, 0.85 * (0.5 ** ((temp - 25.0) / 5.0)))
 
     def _sync_perfusion_device(self) -> None:
         """Respond to Perfusion device state changes (paralytics / washout / fix)."""

@@ -26,27 +26,9 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from virtual_microscope.pipeline.image_utils import fast_blur
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.sims.voronoi.tissue_dynamics import DynamicVoronoiSim
-
-
-# ── Fast pyramid Gaussian blur ────────────────────────────────────────────
-
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast pyramid Gaussian blur for 2D float32 arrays (~O(1) for large sigma)."""
-    if sigma <= 0.3:
-        return img
-    if sigma < 2.2:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape[:2]
-    k = max(2, 1 << int(np.log2(sigma / 1.4)))
-    while k > 1 and (w % k or h % k):
-        k >>= 1
-    if k <= 1:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
 # ── Static bare-substrate & pipette-scratch texture cache ─────────────────
@@ -164,7 +146,7 @@ def _build_static_wound_cache(sim, ov_s: int) -> dict:
                 )
         # Gentle longitudinal modulation so grooves subtly vary along track
         mod_long = np.clip(0.72 + 0.35 * shading, 0.30, 1.20)
-        scratch_field = _fast_blur(bright_layer - dark_layer, 0.75 * ov_s) * mod_long
+        scratch_field = fast_blur(bright_layer - dark_layer, 0.75 * ov_s) * mod_long
 
     # Net bare-plastic delta over voronoi.py's neutral 130.0 background:
     # silky ~139–144 bare tissue-culture polystyrene + delicate scratches.
@@ -340,7 +322,7 @@ def _render_leading_edge_protrusions(
     stress_u8 = np.zeros((h_ov, w_ov), dtype=np.uint8)
 
     # Smooth continuous gap-proximity field (0 inside sheet, ~0.5 on free edge, ~1 in gap)
-    gap_prox = _fast_blur(bare_gap, 3.2 * ov_s)
+    gap_prox = fast_blur(bare_gap, 3.2 * ov_s)
 
     renderable = getattr(sim, "_renderable", None)
     seed = int(getattr(sim, "seed", 0))
@@ -620,11 +602,11 @@ def _render_leading_edge_protrusions(
 
     sim._wound_lam_last_time = cur_time
 
-    lam_mask = _fast_blur(lam_u8.astype(np.float32) * (1.0 / 255.0), 0.70 * ov_s)
+    lam_mask = fast_blur(lam_u8.astype(np.float32) * (1.0 / 255.0), 0.70 * ov_s)
     lam_mask *= bare_gap  # strictly outside neighboring cells
-    filo_mask = _fast_blur(filo_u8.astype(np.float32) * (1.0 / 255.0), 0.45 * ov_s)
+    filo_mask = fast_blur(filo_u8.astype(np.float32) * (1.0 / 255.0), 0.45 * ov_s)
     filo_mask *= bare_gap
-    stress_field = _fast_blur(stress_u8.astype(np.float32) * (1.0 / 255.0), 0.55 * ov_s)
+    stress_field = fast_blur(stress_u8.astype(np.float32) * (1.0 / 255.0), 0.55 * ov_s)
     stress_field *= (cell_u8.astype(np.float32) * (1.0 / 255.0))
     return lam_mask, filo_mask, stress_field
 
@@ -742,14 +724,14 @@ def _wound_realism_overlay(sim, base_img, mode):
     lam_alpha = np.zeros((h_ov, w_ov), dtype=np.float32)
     lam_target = np.zeros((h_ov, w_ov), dtype=np.float32)
     if has_lam:
-        lam_blur = _fast_blur(lam_mask, 1.25 * ov_s)
+        lam_blur = fast_blur(lam_mask, 1.25 * ov_s)
         lam_rim = np.maximum(lam_mask - lam_blur, 0.0) * 2.1
         lam_alpha = np.clip(lam_mask * 0.90, 0.0, 0.92)
         lam_target = np.clip(
             118.0 + 5.0 * lam_tex - 18.0 * lam_rim,
             78.0, 145.0,
         )
-        lam_outer_halo = np.maximum(_fast_blur(lam_mask, 2.2 * ov_s) - lam_mask, 0.0) * bare_plastic
+        lam_outer_halo = np.maximum(fast_blur(lam_mask, 2.2 * ov_s) - lam_mask, 0.0) * bare_plastic
         delta += 34.0 * lam_outer_halo * halo_mod
     if float(filo_mask.max()) > 0.01:
         delta -= 18.0 * filo_mask
@@ -760,13 +742,13 @@ def _wound_realism_overlay(sim, base_img, mode):
     # 3c. Silky, organically modulated phase-contrast Becke halo hugging
     # the retracted concave cell bays (suppressed under protruding lamellipodia
     # so the lamellipodium blends seamlessly out of the cell body).
-    halo_wide = _fast_blur(cell_mask, 2.7 * ov_s)
-    halo_tight = _fast_blur(cell_mask, 0.75 * ov_s)
+    halo_wide = fast_blur(cell_mask, 2.7 * ov_s)
+    halo_tight = fast_blur(cell_mask, 0.75 * ov_s)
     becke = np.maximum(halo_wide - halo_tight, 0.0) * bare_plastic
     delta += 76.0 * becke * halo_mod
 
     # Subtle dark internal phase rim just inside non-lamellipodial free borders
-    lam_near = _fast_blur(lam_mask, 1.8 * ov_s) if has_lam else 0.0
+    lam_near = fast_blur(lam_mask, 1.8 * ov_s) if has_lam else 0.0
     bay_weight = np.clip(1.0 - 2.2 * lam_near, 0.0, 1.0)
     inner_rim = np.maximum(halo_tight - halo_wide, 0.0) * cell_mask * wound_env * bay_weight
     delta -= 24.0 * inner_rim
@@ -815,9 +797,9 @@ def _wound_realism_overlay(sim, base_img, mode):
                 ir = max(1, int(round(d["r"] * ov_s)))
                 cv2.circle(deb_dark, (ix, iy), ir, float(d["shade"]) * vis, -1, cv2.LINE_AA)
 
-        deb_bright_s = _fast_blur(deb_bright, 0.90 * ov_s)
-        deb_outer = 0.25 * _fast_blur(deb_bright, 2.4 * ov_s)
-        deb_dark_s = _fast_blur(deb_dark, 0.85 * ov_s)
+        deb_bright_s = fast_blur(deb_bright, 0.90 * ov_s)
+        deb_outer = 0.25 * fast_blur(deb_bright, 2.4 * ov_s)
+        deb_dark_s = fast_blur(deb_dark, 0.85 * ov_s)
         delta += (deb_bright_s + deb_outer - deb_dark_s) * bare_plastic
 
     # 4. Fast uint8 SIMD compositing (avoids allocating full-res float32 arrays)

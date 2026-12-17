@@ -50,55 +50,6 @@ def apply_cmap(img: np.ndarray, cmap: str = "gray", stretch: bool = True) -> np.
     return (rgba[:, :, :3] * 255).astype(np.uint8)
 
 
-def apply_fluorescence(img: np.ndarray, color: tuple[int, int, int],
-                       invert: str = "auto") -> np.ndarray:
-    """Map a grayscale fluorescence image to a single RGB color.
-
-    Feature signal → color, background → black.  Uses local background
-    subtraction (Gaussian blur) to remove both the optical pipeline's baseline
-    brightness and vignetting gradients, isolating only real features.
-
-    Parameters
-    ----------
-    invert : "auto" | True | False
-        If "auto" (default), detect whether features are darker or brighter
-        than the local background and handle accordingly.  Most simulator
-        fluorescence channels produce features darker than a bright baseline.
-    """
-    gray = to_gray(img)
-    f = gray.astype(np.float32)
-
-    # Estimate LOCAL background with large-sigma Gaussian blur.
-    # This follows the vignetting curve while smoothing over small features.
-    sigma = max(f.shape) // 10  # ~50 px for 512x512
-    bg = cv2.GaussianBlur(f, (0, 0), sigmaX=sigma)
-
-    if invert == "auto":
-        # Features darker than local bg → absorption-like → need inversion
-        diff = f - bg
-        below = (diff < -2).sum()
-        above = (diff > 2).sum()
-        invert = bool(below >= above)
-
-    if invert:
-        signal = np.clip(bg - f, 0, None)
-    else:
-        signal = np.clip(f - bg, 0, None)
-
-    # Stretch signal to 0-255
-    hi = np.percentile(signal, 99.5)
-    if hi > 0:
-        signal = signal / hi * 255.0
-    signal = np.clip(signal, 0, 255)
-
-    norm = signal / 255.0
-    out = np.zeros((*gray.shape, 3), dtype=np.uint8)
-    out[:, :, 0] = (norm * color[0]).clip(0, 255).astype(np.uint8)
-    out[:, :, 1] = (norm * color[1]).clip(0, 255).astype(np.uint8)
-    out[:, :, 2] = (norm * color[2]).clip(0, 255).astype(np.uint8)
-    return out
-
-
 # Standard microscopy false-color presets (R, G, B)
 GREEN = (0, 255, 0)
 RED = (255, 0, 0)
@@ -108,12 +59,98 @@ YELLOW = (255, 255, 0)
 ORANGE = (255, 165, 0)
 
 
-def apply_color(img: np.ndarray, color: tuple[int, int, int]) -> np.ndarray:
-    """Map grayscale to a single RGB color without background subtraction.
+def tint_fluorescence(
+    img: np.ndarray,
+    color: tuple[float, float, float] | np.ndarray,
+    *,
+    plow: float | None = 5.0,
+    phigh: float | None = 99.7,
+    lo_cap: float | None = 8.0,
+    min_span: float = 40.0,
+    gamma: float = 1.0,
+    gain: float | None = None,
+    highlight_white: float = 0.0,
+) -> np.ndarray:
+    """Map bright-on-dark fluorescence sensor data directly to an RGB LUT.
 
-    Like apply_fluorescence() but skips local background subtraction.
-    0→black, max→full color.  Use when apply_fluorescence() kills signal
-    (e.g. Voronoi-based sims where all modes share similar structure).
+    Supports both percentile-stretched LUT mapping (clipping only the small
+    camera dark-current pedestal via ``lo_cap`` so background stays near-black
+    without clipping sparse bright features) and pure linear gain scaling (when
+    ``gain`` is provided, mapping ``clip(gray * gain / 255, 0, 1)``).
+
+    Parameters
+    ----------
+    img:
+        2D grayscale (or 3D RGB) fluorescence sensor frame.
+    color:
+        Target RGB color in ``[0, 255]`` (e.g. ``GREEN``) or normalized
+        ``[0, 1]`` floats (auto-detected when ``max(color) <= 1.0``).
+    plow:
+        Low percentile for black-point estimation. Set ``None`` for ``lo = 0.0``.
+    phigh:
+        High percentile for white-point estimation (ignored when ``gain`` is set).
+    lo_cap:
+        Upper cap on ``lo`` (default ``8.0`` ADU) so dense fields do not clip
+        real signal. Set ``None`` for uncapped percentile ``lo``.
+    min_span:
+        Minimum ``hi - lo`` dynamic range floor (default ``40.0`` ADU) to avoid
+        amplifying pure noise on blank frames. When ``min_span <= 0`` and
+        ``hi <= lo + 1.0``, outputs zeros.
+    gamma:
+        Optional power-law gamma applied to normalized intensity (default ``1.0``).
+    gain:
+        When provided, bypasses percentile stretching and uses linear scaling
+        ``clip(gray * gain / 255.0, 0, 1)``.
+    highlight_white:
+        Optional hot-core luminance bloom strength on the top 20% intensity
+        (default ``0.0``).
+    """
+    f = to_gray(img).astype(np.float32)
+
+    col = np.asarray(color, dtype=np.float32)
+    if float(np.max(col)) <= 1.0:
+        col = col * np.float32(255.0)
+
+    if gain is not None:
+        norm = np.clip((f * np.float32(gain)) / np.float32(255.0), 0.0, 1.0)
+    else:
+        if plow is None:
+            lo = 0.0
+        else:
+            lo = float(np.percentile(f, plow))
+            if lo_cap is not None:
+                lo = min(float(lo_cap), lo)
+        hi_raw = float(np.percentile(f, phigh if phigh is not None else 99.7))
+        if min_span > 0.0:
+            hi = max(hi_raw, lo + float(min_span))
+            norm = np.clip((f - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
+        else:
+            if hi_raw <= lo + 1.0:
+                norm = np.zeros_like(f)
+            else:
+                norm = np.clip((f - lo) / (hi_raw - lo), 0.0, 1.0)
+
+    if gamma != 1.0:
+        norm = np.power(norm, np.float32(gamma))
+
+    out = np.empty((*f.shape, 3), dtype=np.float32)
+    out[..., 0] = norm * col[0]
+    out[..., 1] = norm * col[1]
+    out[..., 2] = norm * col[2]
+
+    if highlight_white > 0.0:
+        hot = np.clip((norm - np.float32(0.80)) / np.float32(0.20), 0.0, 1.0) ** np.float32(1.5)
+        out[..., 0] += hot * (np.float32(255.0) - col[0]) * np.float32(highlight_white)
+        out[..., 1] += hot * (np.float32(255.0) - col[1]) * np.float32(highlight_white) * np.float32(0.55)
+        out[..., 2] += hot * (np.float32(255.0) - col[2]) * np.float32(highlight_white) * np.float32(0.55)
+
+    return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+
+def apply_color(img: np.ndarray, color: tuple[int, int, int]) -> np.ndarray:
+    """Map grayscale to a single RGB color with percentile contrast stretching.
+
+    0→black, max→full color.
     """
     gray = to_gray(img)
     gray = contrast_stretch(gray)
@@ -132,14 +169,6 @@ def composite_max(*channels: np.ndarray) -> np.ndarray:
     result = channels[0].copy()
     for ch in channels[1:]:
         result = np.maximum(result, ch)
-    return result
-
-
-def composite_min(*channels: np.ndarray) -> np.ndarray:
-    """Min-intensity projection (for inverted / brightfield-style merge)."""
-    result = channels[0].copy()
-    for ch in channels[1:]:
-        result = np.minimum(result, ch)
     return result
 
 
@@ -164,54 +193,9 @@ def gray_to_rgb(img: np.ndarray, stretch: bool = True) -> np.ndarray:
     return img
 
 
-def make_montage(images: list[np.ndarray], gap: int = 2) -> np.ndarray:
-    """Assemble images into a horizontal strip with dark gap between panels."""
-    n = len(images)
-    h, w = images[0].shape[:2]
-    out_w = n * w + (n - 1) * gap
-    canvas = np.zeros((h, out_w, 3), dtype=np.uint8)
-    for i, img in enumerate(images):
-        x = i * (w + gap)
-        rgb = gray_to_rgb(img, stretch=False)
-        canvas[:, x : x + w] = rgb
-    return canvas
-
-
 # ── Snapping helpers ─────────────────────────────────────────────────
 
 def snap_channel(sim, mode: int, exposure: float = 50.0, intensity: float = 1.0) -> np.ndarray:
     """Snap a single channel by setting sim.mode directly and calling snap_frame."""
     sim.mode = mode
     return sim.snap_frame(exposure=exposure, intensity=intensity)
-
-
-def voronoi_showcase(
-    sim,
-    nuc_color: tuple[int, int, int] = GREEN,
-    mem_color: tuple[int, int, int] = MAGENTA,
-    n_steps: int = 5,
-) -> list[np.ndarray]:
-    """Standard 4-image showcase for DynamicVoronoiSim-based backends.
-
-    1. Brightfield (gray)
-    2. Nucleus channel (nuc_color)
-    3. Membrane channel (mem_color)
-    4. Composite: nucleus + membrane max projection
-    """
-    bf = snap_channel(sim, mode=0, exposure=80.0)
-    img1 = apply_cmap(bf, "gray")
-
-    nuc = snap_channel(sim, mode=1, exposure=100.0)
-    img2 = apply_fluorescence(nuc, nuc_color)
-
-    if n_steps > 0 and hasattr(sim, "step"):
-        for _ in range(n_steps):
-            sim.step(dt=1.0)
-    mem = snap_channel(sim, mode=2, exposure=100.0)
-    img3 = apply_fluorescence(mem, mem_color)
-
-    nuc2 = snap_channel(sim, mode=1, exposure=100.0)
-    nuc_rgb = apply_fluorescence(nuc2, nuc_color)
-    img4 = composite_max(nuc_rgb, img3)
-
-    return [img1, img2, img3, img4]

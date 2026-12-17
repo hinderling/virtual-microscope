@@ -40,26 +40,10 @@ import math
 import numpy as np
 import cv2
 from virtual_microscope.base import SimBase
+from virtual_microscope.pipeline.image_utils import fast_blur, vignette_map
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
-
-
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast Gaussian blur for float32 arrays (downsamples for large sigma)."""
-    if sigma <= 0.3:
-        return img
-    if sigma < 4.0:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape[:2]
-    k = 1 << int(np.log2(sigma / 2.0))
-    while k > 1 and (w % k or h % k):
-        k >>= 1
-    if k <= 1:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
 _N_POLY = 48
@@ -136,7 +120,6 @@ class MicrofluidicsSim(SimBase):
             SampleFluorophore("dapi", 1, "DAPI"),
             SampleFluorophore("fluorescein", 2, "FITC"),
         ]
-        self._vignette_cache: dict = {}
         self._cell_tile_cache: dict = {}
         self._rendered_viewport_ready = False
         self._defocus_applied_in_render = False
@@ -902,10 +885,9 @@ class MicrofluidicsSim(SimBase):
         Diffusion and active cell movement scale with temperature.
         Q10 ~ 1.5. Reference at 20°C (room temp for microfluidics).
         """
-        temp = self._get_temperature()
-        if temp < 8:
-            return 0.1
-        return 1.5 ** ((temp - 20) / 10.0)
+        return self._temp_q10_factor(
+            q10=1.5, t_ref=20.0, cold_cutoff=8.0, cold_floor=0.1, heat_cutoff=None,
+        )
 
     def _read_perfusion_state(self):
         """Read the Perfusion device and apply flow/drug settings.
@@ -1183,16 +1165,7 @@ class MicrofluidicsSim(SimBase):
     def _get_vignette(self, h: int, w: int, strength: float,
                       center: tuple[float, float]) -> np.ndarray:
         """Return cached off-center widefield illumination vignette map."""
-        key = (h, w, round(strength, 3), round(center[0], 3), round(center[1], 3))
-        vig = self._vignette_cache.get(key)
-        if vig is None:
-            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-            nx = (xx - w * 0.5) / (w * 0.5) - center[0]
-            ny = (yy - h * 0.5) / (h * 0.5) - center[1]
-            r2 = nx * nx + ny * ny
-            vig = np.clip(1.0 - strength * r2, 0.55, 1.05).astype(np.float32)
-            self._vignette_cache[key] = vig
-        return vig
+        return vignette_map((h, w), strength, center=center, clip=(0.55, 1.05))
 
     def _sample_world_map(self, world_arr: np.ndarray, x0: float, y0: float,
                           fov_world: float, out_h: int, out_w: int) -> np.ndarray:
@@ -1457,7 +1430,7 @@ class MicrofluidicsSim(SimBase):
         # Sub-pixel smooth signed distance in world units (dividing by scale)
         sdf_w = (dist_fluid - dist_solid + (0.5 - pdms_mask)) / max(scale, 1e-3)
 
-        m_soft = _fast_blur(pdms_mask, 0.85 * scale)
+        m_soft = fast_blur(pdms_mask, 0.85 * scale)
         base = bg_channel * (1.0 - m_soft) + bg_pdms * m_soft
 
         # Authentic Zernike phase-contrast beveled PDMS sidewall optics (matching real 20x PDMS):
@@ -1523,12 +1496,12 @@ class MicrofluidicsSim(SimBase):
                     float(fd), -1, cv2.LINE_AA, shift=2,
                 )
         if np.any(speck_sharp > 0.0):
-            sp_s = _fast_blur(speck_sharp, 0.75 * scale)
-            sp_h = np.clip(_fast_blur(sp_s, 1.8 * scale) - sp_s, 0.0, None)
+            sp_s = fast_blur(speck_sharp, 0.75 * scale)
+            sp_h = np.clip(fast_blur(sp_s, 1.8 * scale) - sp_s, 0.0, None)
             base = base - sp_s + 0.95 * sp_h
         if np.any(speck_blur > 0.0):
-            sp_b = _fast_blur(speck_blur, 2.4 * scale)
-            sp_bh = np.clip(_fast_blur(sp_b, 3.8 * scale) - sp_b, 0.0, None)
+            sp_b = fast_blur(speck_blur, 2.4 * scale)
+            sp_bh = np.clip(fast_blur(sp_b, 3.8 * scale) - sp_b, 0.0, None)
             base = base - 0.65 * sp_b + 0.45 * sp_bh
 
         # Suppress cell painting over solid PDMS walls
@@ -1545,7 +1518,7 @@ class MicrofluidicsSim(SimBase):
         )
         dz_ch = float(self.focal_plane) - float(self.tissue_z)
         sigma_ch = self._defocus_sigma(dz_ch)
-        img = _fast_blur(static_base, sigma_ch) if sigma_ch >= 0.3 else static_base.copy()
+        img = fast_blur(static_base, sigma_ch) if sigma_ch >= 0.3 else static_base.copy()
 
         # Restrict per-frame cell rasterization & Gaussian blurs to the channel band
         # (expanded when defocused so wide out-of-focus halos don't clip at band edges)
@@ -1678,16 +1651,16 @@ class MicrofluidicsSim(SimBase):
                         gran_weight[by0:by1, bx0:bx1] = focus_vis
 
                 inv255 = np.float32(1.0 / 255.0)
-                mask_f = _fast_blur(mask_u8.astype(np.float32) * inv255, 0.34 * scale)
-                dome_f = _fast_blur(dome_u8.astype(np.float32) * inv255, 0.72 * scale) * mask_f
-                rim_f = _fast_blur(rim_u8.astype(np.float32) * inv255, 0.32 * scale)
-                nuc_f = _fast_blur(nuc_u8.astype(np.float32) * inv255, 0.50 * scale) * mask_f
+                mask_f = fast_blur(mask_u8.astype(np.float32) * inv255, 0.34 * scale)
+                dome_f = fast_blur(dome_u8.astype(np.float32) * inv255, 0.72 * scale) * mask_f
+                rim_f = fast_blur(rim_u8.astype(np.float32) * inv255, 0.32 * scale)
+                nuc_f = fast_blur(nuc_u8.astype(np.float32) * inv255, 0.50 * scale) * mask_f
 
-                nuc_rim = np.clip(_fast_blur(nuc_f, 0.72 * scale) - nuc_f, 0.0, None)
+                nuc_rim = np.clip(fast_blur(nuc_f, 0.72 * scale) - nuc_f, 0.0, None)
                 # Multi-frequency cytoplasmic organelle granularity (crisp phase-dense speckles)
                 cyto_gran = tex_field * dome_f * gran_weight * 22.0
                 # High-pass organelle detail for realistic mammalian phase cytoplasm
-                gran_hp = (tex_field - _fast_blur(tex_field, 1.3 * scale)) * dome_f * gran_weight * 14.0
+                gran_hp = (tex_field - fast_blur(tex_field, 1.3 * scale)) * dome_f * gran_weight * 14.0
 
                 delta = (
                     -25.0 * dome_f
@@ -1698,21 +1671,21 @@ class MicrofluidicsSim(SimBase):
                     + gran_hp
                 )
                 if any_refract:
-                    refract_f = _fast_blur(refract_u8.astype(np.float32) * inv255, 0.80 * scale) * mask_f
+                    refract_f = fast_blur(refract_u8.astype(np.float32) * inv255, 0.80 * scale) * mask_f
                     delta += 62.0 * refract_f
                 if any_nl:
-                    nl_f = _fast_blur(nl_u8.astype(np.float32) * inv255, 0.32 * scale) * mask_f
+                    nl_f = fast_blur(nl_u8.astype(np.float32) * inv255, 0.32 * scale) * mask_f
                     delta -= 22.0 * nl_f
 
                 # Crisp, localized outer Zernike phase halo around plasma membrane
                 extra = 0.60 * mask_f + 0.50 * dome_f
                 if any_dead:
-                    dead_f = _fast_blur(dead_u8.astype(np.float32) * inv255, 0.75 * scale)
-                    dead_rim_f = _fast_blur(dead_rim_u8.astype(np.float32) * inv255, 0.55 * scale)
+                    dead_f = fast_blur(dead_u8.astype(np.float32) * inv255, 0.75 * scale)
+                    dead_rim_f = fast_blur(dead_rim_u8.astype(np.float32) * inv255, 0.55 * scale)
                     delta += -9.0 * dead_f - 18.0 * dead_rim_f + tex_field * dead_f * 5.0
                     extra += 0.22 * dead_f
 
-                halo = np.clip(_fast_blur(extra, 1.45 * scale) - extra, 0.0, None)
+                halo = np.clip(fast_blur(extra, 1.45 * scale) - extra, 0.0, None)
                 delta += 310.0 * halo
                 return delta
 
@@ -1741,11 +1714,11 @@ class MicrofluidicsSim(SimBase):
                         cv2.line(deb_layer, p0, p1, amp_d, rad_d, cv2.LINE_AA, shift=2)
                         any_deb = True
                 if any_deb:
-                    deb_soft = _fast_blur(deb_layer, 0.55 * scale)
-                    deb_halo = np.clip(_fast_blur(deb_soft, 1.45 * scale) - deb_soft, 0.0, None)
+                    deb_soft = fast_blur(deb_layer, 0.55 * scale)
+                    deb_halo = np.clip(fast_blur(deb_soft, 1.45 * scale) - deb_soft, 0.0, None)
                     deb_delta = (-deb_soft + 0.85 * deb_halo) * ch_band
                     if sigma_ch >= 0.3:
-                        deb_delta = _fast_blur(deb_delta, sigma_ch)
+                        deb_delta = fast_blur(deb_delta, sigma_ch)
                     img[sy0:sy1, :] += deb_delta
 
             for bkey, items in mov_bins.items():
@@ -1757,7 +1730,7 @@ class MicrofluidicsSim(SimBase):
                 delta_mov *= ch_band
                 if bkey >= 0:
                     bin_sigma = float(np.mean([it[4] for it in items]))
-                    delta_mov = _fast_blur(delta_mov, bin_sigma)
+                    delta_mov = fast_blur(delta_mov, bin_sigma)
                 img[sy0:sy1, :] += delta_mov
 
             for bkey, items in stat_bins.items():
@@ -1767,7 +1740,7 @@ class MicrofluidicsSim(SimBase):
                 delta_stat *= ch_band
                 if bkey >= 0:
                     bin_sigma = float(np.mean([it[4] for it in items]))
-                    delta_stat = _fast_blur(delta_stat, bin_sigma)
+                    delta_stat = fast_blur(delta_stat, bin_sigma)
                 img[sy0:sy1, :] += delta_stat
 
         # Gentle off-center widefield Köhler illumination vignetting
@@ -1790,8 +1763,8 @@ class MicrofluidicsSim(SimBase):
             return self._nuc_static_cache[1]
 
         pdms_mask, _, _ = self._build_pdms_mask(x0, y0, fov_world, out_h, out_w, scale)
-        ch_soft = _fast_blur(1.0 - pdms_mask, 1.0 * scale)
-        m_narrow = _fast_blur(pdms_mask, 1.1 * scale)
+        ch_soft = fast_blur(1.0 - pdms_mask, 1.0 * scale)
+        m_narrow = fast_blur(pdms_mask, 1.1 * scale)
         wall_edge = 4.0 * m_narrow * (1.0 - m_narrow)
 
         pdms_tex = self._sample_world_map(
@@ -1816,7 +1789,7 @@ class MicrofluidicsSim(SimBase):
         )
         dz_ch = float(self.focal_plane) - float(self.tissue_z)
         sigma_ch = self._defocus_sigma(dz_ch)
-        img = _fast_blur(static_base, sigma_ch) if sigma_ch >= 0.3 else static_base.copy()
+        img = fast_blur(static_base, sigma_ch) if sigma_ch >= 0.3 else static_base.copy()
 
         max_cell_sigma = self._defocus_sigma(abs(dz_ch) + self._cell_z_span_um)
         pad_world = 22.0 + min(48.0, 2.5 * max_cell_sigma / max(scale, 1e-3))
@@ -1937,27 +1910,27 @@ class MicrofluidicsSim(SimBase):
 
                 sig = np.zeros((band_h, out_w), dtype=np.float32)
                 if any_sharp:
-                    sig += _fast_blur(sharp_f, 0.80 * scale)
+                    sig += fast_blur(sharp_f, 0.80 * scale)
                 if any_soft:
-                    sig += _fast_blur(soft_f, 1.50 * scale)
+                    sig += fast_blur(soft_f, 1.50 * scale)
 
                 if any_sharp or any_soft:
                     mod = 1.0 + 0.19 * tex_f
                     if any_nl:
-                        mod -= _fast_blur(nl_f, 0.50 * scale)
+                        mod -= fast_blur(nl_f, 0.50 * scale)
                     if any_foci:
-                        mod += _fast_blur(foci_f, 0.60 * scale)
+                        mod += fast_blur(foci_f, 0.60 * scale)
                     sig *= np.clip(mod, 0.45, 1.50)
 
                     if streak_sigma >= 0.4:
                         sig = self._horizontal_blur(sig, streak_sigma * 0.85)
 
                     # Widefield epifluorescence out-of-focus nuclear haze
-                    sig += 0.09 * _fast_blur(sig, 5.0 * scale)
+                    sig += 0.09 * fast_blur(sig, 5.0 * scale)
                     sig *= ch_band
                     if bkey >= 0:
                         bin_sigma = float(np.mean([it[4] for it in items]))
-                        sig = _fast_blur(sig, bin_sigma)
+                        sig = fast_blur(sig, bin_sigma)
                     img[sy0:sy1, :] += sig
 
         # Off-center widefield epifluorescence vignetting
@@ -1992,9 +1965,9 @@ class MicrofluidicsSim(SimBase):
         )
         ch_mask = 1.0 - pdms_mask
         # Soft vertical sidewall roll-off (out-of-focus channel depth)
-        ch_soft = _fast_blur(ch_mask, 1.15 * scale)
+        ch_soft = fast_blur(ch_mask, 1.15 * scale)
         # Thin dark refraction/meniscus line right at the PDMS-water wall interface
-        m_narrow = _fast_blur(pdms_mask, 1.0 * scale)
+        m_narrow = fast_blur(pdms_mask, 1.0 * scale)
         wall_line = 4.0 * m_narrow * (1.0 - m_narrow)
 
         # Smooth, low PDMS autofluorescence floor (~3.8 ADU)
@@ -2122,7 +2095,7 @@ class MicrofluidicsSim(SimBase):
                         )
                     bin_sigma = 0.0 if bkey < 0 else float(np.mean([it[3] for it in items]))
                     eff_sigma = float(np.hypot(1.65 * scale, bin_sigma)) if bin_sigma >= 0.3 else 1.65 * scale
-                    excl_f = _fast_blur(excl_u8.astype(np.float32) * (1.0 / 255.0), eff_sigma)
+                    excl_f = fast_blur(excl_u8.astype(np.float32) * (1.0 / 255.0), eff_sigma)
                     if streak_sigma >= 0.4:
                         excl_f = self._horizontal_blur(excl_f, streak_sigma * 0.85)
                     excl_total += excl_f
@@ -2137,14 +2110,14 @@ class MicrofluidicsSim(SimBase):
         img = pdms_floor.copy()
         if gy1 > gy0:
             dye_band = dye_ch[gy0:gy1, :]
-            wall_glow = _fast_blur(dye_band, 5.5 * scale) * 0.25 * scatter_decay[gy0:gy1, :]
-            haze = 0.06 * _fast_blur(dye_band, 7.0 * scale) * ch_soft[gy0:gy1, :]
+            wall_glow = fast_blur(dye_band, 5.5 * scale) * 0.25 * scatter_decay[gy0:gy1, :]
+            haze = 0.06 * fast_blur(dye_band, 7.0 * scale) * ch_soft[gy0:gy1, :]
             img[gy0:gy1, :] += dye_band + haze + wall_glow
         # Subtle dark refraction line right at the PDMS-water wall interface
         img *= (1.0 - 0.34 * wall_line)
 
         if sigma_ch >= 0.3:
-            img = _fast_blur(img, sigma_ch)
+            img = fast_blur(img, sigma_ch)
             if excl_total is not None:
                 img[sy0:sy1, :] *= (1.0 - 0.23 * excl_total)
 
@@ -2219,7 +2192,7 @@ class MicrofluidicsSim(SimBase):
             x0, y0, fov_world, out_h, out_w, scale
         )
         # Smooth beveled PDMS refractive-index step (n_PDMS=1.41 vs n_water=1.33 -> opd ~ 1.35)
-        m_bevel = _fast_blur(pdms_mask, 0.85 * scale)
+        m_bevel = fast_blur(pdms_mask, 0.85 * scale)
         wall_edge = np.float32(4.0) * m_bevel * (np.float32(1.0) - m_bevel)
 
         opd = np.float32(1.35) * m_bevel
@@ -2267,12 +2240,12 @@ class MicrofluidicsSim(SimBase):
                     float(fd) / 45.0, -1, cv2.LINE_AA, shift=2,
                 )
         if np.any(speck_sharp > 0.0):
-            sp_s = _fast_blur(speck_sharp, 0.70 * scale)
+            sp_s = fast_blur(speck_sharp, 0.70 * scale)
             opd += np.float32(0.32) * sp_s
             absorb += np.float32(0.22) * sp_s
             scatter += np.float32(0.42) * sp_s
         if np.any(speck_blur > 0.0):
-            sp_b = _fast_blur(speck_blur, 2.2 * scale)
+            sp_b = fast_blur(speck_blur, 2.2 * scale)
             opd += np.float32(0.22) * sp_b
             absorb += np.float32(0.14) * sp_b
             scatter += np.float32(0.24) * sp_b
@@ -2388,11 +2361,11 @@ class MicrofluidicsSim(SimBase):
                         tex_field[by0:by1, bx0:bx1] = tile[iy[:, None], ix[None, :]]
 
                 inv255 = np.float32(1.0 / 255.0)
-                mask_f = _fast_blur(mask_u8.astype(np.float32) * inv255, 0.34 * scale)
-                dome_f = _fast_blur(dome_u8.astype(np.float32) * inv255, 0.70 * scale) * mask_f
-                rim_f = _fast_blur(rim_u8.astype(np.float32) * inv255, 0.30 * scale)
-                nuc_f = _fast_blur(nuc_u8.astype(np.float32) * inv255, 0.48 * scale) * mask_f
-                nuc_rim = np.clip(_fast_blur(nuc_f, 0.70 * scale) - nuc_f, 0.0, None)
+                mask_f = fast_blur(mask_u8.astype(np.float32) * inv255, 0.34 * scale)
+                dome_f = fast_blur(dome_u8.astype(np.float32) * inv255, 0.70 * scale) * mask_f
+                rim_f = fast_blur(rim_u8.astype(np.float32) * inv255, 0.30 * scale)
+                nuc_f = fast_blur(nuc_u8.astype(np.float32) * inv255, 0.48 * scale) * mask_f
+                nuc_rim = np.clip(fast_blur(nuc_f, 0.70 * scale) - nuc_f, 0.0, None)
                 gran = tex_field * dome_f
 
                 c_opd = (
@@ -2415,12 +2388,12 @@ class MicrofluidicsSim(SimBase):
                     + np.float32(0.28) * np.abs(gran)
                 )
                 if any_nl:
-                    nl_f = _fast_blur(nl_u8.astype(np.float32) * inv255, 0.32 * scale) * mask_f
+                    nl_f = fast_blur(nl_u8.astype(np.float32) * inv255, 0.32 * scale) * mask_f
                     c_opd += np.float32(0.26) * nl_f
                     c_abs += np.float32(0.18) * nl_f
                     c_scat += np.float32(0.32) * nl_f
                 if any_dead:
-                    dead_f = _fast_blur(dead_u8.astype(np.float32) * inv255, 0.70 * scale)
+                    dead_f = fast_blur(dead_u8.astype(np.float32) * inv255, 0.70 * scale)
                     c_opd += np.float32(0.22) * dead_f
                     c_abs += np.float32(0.06) * dead_f
                     c_scat += np.float32(0.14) * dead_f
@@ -2447,7 +2420,7 @@ class MicrofluidicsSim(SimBase):
                         cv2.line(deb_layer, p0, p1, amp_d, rad_d, cv2.LINE_AA, shift=2)
                         any_deb = True
                 if any_deb:
-                    deb_soft = _fast_blur(deb_layer, 0.55 * scale) * ch_band
+                    deb_soft = fast_blur(deb_layer, 0.55 * scale) * ch_band
                     opd[sy0:sy1, :] += np.float32(0.32) * deb_soft
                     absorb[sy0:sy1, :] += np.float32(0.18) * deb_soft
                     scatter[sy0:sy1, :] += np.float32(0.45) * deb_soft
@@ -2554,7 +2527,7 @@ class MicrofluidicsSim(SimBase):
         sigma = self._defocus_sigma(float(self.focal_plane) - float(self.tissue_z))
         if sigma < 0.3:
             return img
-        return np.clip(_fast_blur(img.astype(np.float32), sigma), 0, 255).astype(img.dtype)
+        return np.clip(fast_blur(img.astype(np.float32), sigma), 0, 255).astype(img.dtype)
 
     def get_ground_truth(self) -> dict:
         """Return ground truth for grading."""

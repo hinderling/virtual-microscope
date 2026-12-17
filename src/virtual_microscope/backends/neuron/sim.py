@@ -37,30 +37,10 @@ Usage:
 import numpy as np
 import cv2
 from virtual_microscope.base import SimBase
+from virtual_microscope.pipeline.image_utils import fast_blur
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
-
-
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast Gaussian blur for float32 2D arrays; near-constant cost for any sigma.
-
-    Larger kernels are computed on a power-of-two downsampled copy and
-    bilinearly interpolated back (a smooth blur has no high-frequency loss).
-    """
-    if sigma <= 0.3:
-        return img
-    if sigma < 2.2:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape[:2]
-    k = 1 << max(1, int(np.log2(sigma / 1.5)))
-    while k > 1 and (w % k or h % k):
-        k >>= 1
-    if k <= 1:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
 def _wrap_angle(a: np.ndarray | float) -> np.ndarray | float:
@@ -1513,10 +1493,10 @@ class NeuronSim(SimBase):
                 if 0 <= sx_g < gw and 0 <= sy_g < gh:
                     cv2.circle(glia_speck, (sx_g, sy_g), max(1, int(round(rng.uniform(0.6, 1.3) * glia_scale))),
                                g_op, -1, cv2.LINE_AA)
-        glia_body = _fast_blur(glia_body, 1.8 * glia_scale)
-        glia_edge = np.clip(_fast_blur(glia_body, 2.8 * glia_scale) - glia_body, 0.0, None)
-        glia_nuc_f = _fast_blur(glia_nuc, 1.2 * glia_scale)
-        glia_speck_f = _fast_blur(glia_speck, 0.65 * glia_scale)
+        glia_body = fast_blur(glia_body, 1.8 * glia_scale)
+        glia_edge = np.clip(fast_blur(glia_body, 2.8 * glia_scale) - glia_body, 0.0, None)
+        glia_nuc_f = fast_blur(glia_nuc, 1.2 * glia_scale)
+        glia_speck_f = fast_blur(glia_speck, 0.65 * glia_scale)
         glia_delta = -14.0 * glia_body + 16.0 * glia_edge - 8.5 * glia_nuc_f - 14.0 * glia_speck_f
         if (gh, gw) != (ih, iw):
             bg += cv2.resize(glia_delta, (iw, ih), interpolation=cv2.INTER_LINEAR)
@@ -1611,10 +1591,10 @@ class NeuronSim(SimBase):
             if 0 <= ix < iw and 0 <= iy < ih:
                 cv2.circle(T_dend, (ix, iy), ir, 0.25, -1, cv2.LINE_AA)
 
-        T_dend = _fast_blur(T_dend, 0.20 * s)
-        T_fine = _fast_blur(T_fine, 0.20 * s)
-        T_beads = _fast_blur(T_beads, 0.22 * s)
-        T_cones = _fast_blur(T_cones, 0.45 * s)
+        T_dend = fast_blur(T_dend, 0.20 * s)
+        T_fine = fast_blur(T_fine, 0.20 * s)
+        T_beads = fast_blur(T_beads, 0.22 * s)
+        T_cones = fast_blur(T_cones, 0.45 * s)
 
         # ── 4. Unified 3D concave pyramidal/multipolar soma + hillock domes, nuclei & nucleoli ──
         T_soma = np.zeros((ih, iw), dtype=np.float32)
@@ -1640,9 +1620,9 @@ class NeuronSim(SimBase):
                 if 0 <= ox < iw and 0 <= oy < ih:
                     cv2.circle(nucl_canvas, (ox, oy), rr, 1.0, -1, cv2.LINE_AA)
 
-        T_soma = _fast_blur(T_soma, 0.35 * s)
-        nuc_dome = _fast_blur(nuc_dome, 0.38 * s) * soma_mask_f
-        nucl_f = _fast_blur(nucl_canvas, 0.28 * s)
+        T_soma = fast_blur(T_soma, 0.35 * s)
+        nuc_dome = fast_blur(nuc_dome, 0.38 * s) * soma_mask_f
+        nucl_f = fast_blur(nucl_canvas, 0.28 * s)
 
         # Fine vesicular / organellar texture inside somata & proximal trunks
         gran_h, gran_w = max(16, ih // 2), max(16, iw // 2)
@@ -1660,7 +1640,7 @@ class NeuronSim(SimBase):
             dr = max(1, int(round(rng.uniform(0.55, 1.85) * s)))
             amp = float(rng.uniform(0.55, 1.05))
             cv2.circle(T_debris, (dx, dy), dr, amp, -1, cv2.LINE_AA)
-        T_debris = _fast_blur(T_debris, 0.32 * s)
+        T_debris = fast_blur(T_debris, 0.32 * s)
 
         # ── 6. Unified physical cell thickness & authentic Zernike phase-contrast optics ──
         # Bright luminous phase halos strongly hug the 3D refractile somas + hillocks,
@@ -1669,16 +1649,16 @@ class NeuronSim(SimBase):
         T_cell = np.maximum(T_soma, T_dend)
 
         # Soma + proximal hillock luminous halo (strong bright white phase ring like ref_neuron_pc)
-        soma_halo_tight = np.clip(_fast_blur(T_soma, 1.45 * s) - T_soma, 0.0, None)
-        soma_halo_broad = np.clip(_fast_blur(T_soma, 3.20 * s) - T_soma, 0.0, None)
+        soma_halo_tight = np.clip(fast_blur(T_soma, 1.45 * s) - T_soma, 0.0, None)
+        soma_halo_broad = np.clip(fast_blur(T_soma, 3.20 * s) - T_soma, 0.0, None)
         # Subtle delicate fringe flanking neurites (masked strictly OUTSIDE dark neurite cores!)
-        neurite_halo = np.clip(_fast_blur(T_neurites, 1.25 * s) - T_neurites, 0.0, None)
+        neurite_halo = np.clip(fast_blur(T_neurites, 1.25 * s) - T_neurites, 0.0, None)
         neurite_core_mask = np.clip(T_neurites * 2.2, 0.0, 1.0)
         ext_soma = 1.0 - 0.88 * np.clip(soma_mask_f * 1.12, 0.0, 1.0)
         ext_neurite = (1.0 - 0.94 * neurite_core_mask) * ext_soma
 
         # Crisp delicate dark nuclear envelope outline
-        nuc_rim = np.clip(_fast_blur(nuc_dome, 0.65 * s) - nuc_dome, 0.0, None)
+        nuc_rim = np.clip(fast_blur(nuc_dome, 0.65 * s) - nuc_dome, 0.0, None)
 
         # Cytoplasmic vesicular granularity around nucleus inside soma & hillocks
         cyto_region = np.clip(T_cell * (1.0 - 0.55 * nuc_dome), 0.0, 1.0)
@@ -1710,8 +1690,8 @@ class NeuronSim(SimBase):
         )
 
         # Bright refractile phase halo on floating debris specks & occasional bright varicosity highlights
-        img += 105.0 * np.clip(_fast_blur(T_debris, 1.2 * s) - T_debris, 0.0, None)
-        img += 32.0 * np.clip(_fast_blur(T_beads, 1.0 * s) - T_beads, 0.0, None) * ext_neurite
+        img += 105.0 * np.clip(fast_blur(T_debris, 1.2 * s) - T_debris, 0.0, None)
+        img += 32.0 * np.clip(fast_blur(T_beads, 1.0 * s) - T_beads, 0.0, None) * ext_neurite
 
         # ── 7. Bake physical transmitted optical fields (OPD, absorb, scatter) ──
         # Cached at tx_scale (2x world res) for < 3 ms steady-state viewport crops:
@@ -1829,7 +1809,7 @@ class NeuronSim(SimBase):
             taper_b = np.linspace(1.0, 0.45, n, dtype=np.float32)
             vals = (36.0 * b_scale * taper_b).astype(np.float32)
             self._draw_tapered_polyline(bg_dend, pts_w, widths_w, vals, width_scale=0.88)
-        sig += _fast_blur(bg_dend, 0.75 * s)
+        sig += fast_blur(bg_dend, 0.75 * s)
 
         # ── 2. In-focus curving dendrites, varicosities & spines ──
         dend_layer = np.zeros((ih, iw), dtype=np.float32)
@@ -1876,8 +1856,8 @@ class NeuronSim(SimBase):
                 cv2.circle(dend_layer, (ix, iy), ir, b, -1, cv2.LINE_AA)
 
         # Gentle optical PSF on soma+hillocks and dendrites before seamless union
-        soma_soft = _fast_blur(soma_layer, 0.38 * s)
-        dend_soft = _fast_blur(dend_layer, 0.34 * s)
+        soma_soft = fast_blur(soma_layer, 0.38 * s)
+        dend_soft = fast_blur(dend_layer, 0.34 * s)
         arbor = np.maximum(soma_soft, dend_soft)
 
         # Multi-scale organic cytoplasmic mottling (ER/vesicular granularity + cytoskeletal texture)
@@ -1900,14 +1880,14 @@ class NeuronSim(SimBase):
         # Subtle, realistic 3D ovoid nuclear exclusion shadow (~54% attenuation over
         # the ovoid nucleus — clearly legible darker ovoid shadow framed by warm
         # perinuclear cytoplasm, NEVER a harsh black punched donut hole or flat neon disc!)
-        nuc_soft = np.clip(_fast_blur(nuc_excl_layer, 0.36 * s), 0.0, 1.0)
+        nuc_soft = np.clip(fast_blur(nuc_excl_layer, 0.36 * s), 0.0, 1.0)
         arbor *= (1.0 - 0.54 * nuc_soft)
 
         sig += arbor
 
         # Authentic widefield diffraction PSF halo around bright somata & proximal trunks
-        glow_near = _fast_blur(sig, 2.2 * s)
-        glow_wide = _fast_blur(sig, 7.0 * s)
+        glow_near = fast_blur(sig, 2.2 * s)
+        glow_wide = fast_blur(sig, 7.0 * s)
         sig = sig + 0.09 * glow_near + 0.06 * glow_wide
 
         # Photographic soft-knee highlight compression (keeps 3D soma & nuclear shading crisp!)
@@ -1947,7 +1927,7 @@ class NeuronSim(SimBase):
                     scaled, _, _ = self._curved_pts_internal(ni, si)
                     cv2.polylines(shaft, [scaled], False, 4.0,
                                   max(1, int(round(0.60 * w * s))), cv2.LINE_AA)
-        img += _fast_blur(shaft, 0.65 * s)
+        img += fast_blur(shaft, 0.65 * s)
 
         # ── 2. Subtle faint puncta along off-field crossing neurites ──
         bg_xs, bg_ys, bg_amps = [], [], []
@@ -2031,7 +2011,7 @@ class NeuronSim(SimBase):
         img += puncta_layer
 
         # ── 5. Subtle out-of-focus neuropil haze ──
-        haze = _fast_blur(puncta_layer, 5.5 * s)
+        haze = fast_blur(puncta_layer, 5.5 * s)
         img += 0.06 * haze
 
         # A handful of very faint, small out-of-focus puncta from adjacent Z-planes
@@ -2049,46 +2029,8 @@ class NeuronSim(SimBase):
 
     def _crop_tx_field(self, arr: np.ndarray, tx_scale: int) -> tuple[np.ndarray, float, float, float]:
         """Crop a full-world float32 physical field to viewport with _mirror_tile support."""
-        ih, iw = arr.shape[:2]
-        out_w, out_h = self.viewport_width, self.viewport_height
-        obj = self.current_objectiv
-        fov_world = float(self._FOV_MAP.get(obj, min(512, self.width)))
-        fov_int = int(round(fov_world * tx_scale))
-
-        cx_world = int(self.camera_offset[0] + self._drift_accumulator[0]) + out_w // 2
-        cy_world = int(self.camera_offset[1] + self._drift_accumulator[1]) + out_h // 2
-        cx_int = int(cx_world * tx_scale)
-        cy_int = int(cy_world * tx_scale)
-        half = fov_int // 2
-
-        if getattr(self, "_mirror_tile", False):
-            x0 = cx_int - half
-            y0 = cy_int - half
-            px = max(1, 2 * (iw - 1))
-            py = max(1, 2 * (ih - 1))
-            rx = (np.arange(x0, x0 + fov_int, dtype=np.int64)) % px
-            ry = (np.arange(y0, y0 + fov_int, dtype=np.int64)) % py
-            ix = np.where(rx < iw, rx, px - rx).astype(np.intp)
-            iy = np.where(ry < ih, ry, py - ry).astype(np.intp)
-            crop = arr[iy][:, ix].copy()
-        else:
-            x0 = max(0, min(cx_int - half, iw - fov_int))
-            y0 = max(0, min(cy_int - half, ih - fov_int))
-            crop = arr[y0:y0 + fov_int, x0:x0 + fov_int].copy()
-            if crop.shape[0] < fov_int or crop.shape[1] < fov_int:
-                padded = np.zeros((fov_int, fov_int), dtype=np.float32)
-                padded[:crop.shape[0], :crop.shape[1]] = crop
-                crop = padded
-
-        if crop.shape[0] > out_h or crop.shape[1] > out_w:
-            crop = cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_AREA)
-        elif crop.shape[0] < out_h or crop.shape[1] < out_w:
-            crop = cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-
-        vp_scale = float(out_w) / float(max(fov_world, 1.0))
-        x0_w = float(x0) / float(tx_scale)
-        y0_w = float(y0) / float(tx_scale)
-        return crop, vp_scale, x0_w, y0_w
+        vb = self._viewport_bounds(snap_int=True)
+        return self._crop_float_field(arr, scale=tx_scale), vb.scale, vb.x0, vb.y0
 
     def _render_transmitted_fields(self) -> OpticalPathField:
         """Return viewport-space physical OpticalPathField with live axonal transport vesicles."""
@@ -2308,11 +2250,11 @@ class NeuronSim(SimBase):
 
             # 1. Unified 3D soma + conical hillock calcium flash with subtle nuclear shadow
             cyto_3d = sf["dome"] * (np.float32(1.0) + np.float32(0.24) * sf["peri_ring"])
-            nuc_soft = _fast_blur(sf["nuc_3d"], 0.36 * s)
+            nuc_soft = fast_blur(sf["nuc_3d"], 0.36 * s)
             soma_sig = cyto_3d * (np.float32(1.0) - np.float32(0.52) * nuc_soft)
             if tex_mod is not None:
                 soma_sig = soma_sig * tex_mod[y0:y1, x0:x1]
-            halo_blur = _fast_blur(soma_sig, 2.4 * s)
+            halo_blur = fast_blur(soma_sig, 2.4 * s)
 
             # Soft-knee photographic compression keeps 3D soma & ovoid nuclear shading
             # crisp and legible even at peak GCaMP6f firing under 1.15x movie gain!
@@ -2357,7 +2299,7 @@ class NeuronSim(SimBase):
                     seg_patch = np.zeros((by1 - by0, bx1 - bx0), dtype=np.float32)
                     cv2.polylines(seg_patch, [local_pts], False,
                                   seg_bright, thickness, cv2.LINE_AA)
-                    seg_patch = _fast_blur(seg_patch, 0.35 * s)
+                    seg_patch = fast_blur(seg_patch, 0.35 * s)
                     roi_s = img[by0:by1, bx0:bx1] + seg_patch
                     over_s = np.maximum(roi_s - np.float32(195.0), np.float32(0.0))
                     img[by0:by1, bx0:bx1] = np.where(
@@ -2475,13 +2417,7 @@ class NeuronSim(SimBase):
 
     def _temp_rate_factor(self) -> float:
         """Temperature-dependent rate factor for neural dynamics (Q10 ~ 2.5)."""
-        temp = self._get_temperature()
-        if temp < 10:
-            return 0.05
-        factor = 2.5 ** ((temp - 37) / 10.0)
-        if temp > 42:
-            factor *= max(0.05, 1.0 - (temp - 42) * 0.3)
-        return factor
+        return self._temp_q10_factor(q10=2.5)
 
     def _apply_slm_stimulation(self):
         """ChR2 optogenetic stimulation: illuminated neurons fire."""

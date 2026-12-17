@@ -51,6 +51,7 @@ import cv2
 import numpy as np
 
 from virtual_microscope.base import SimBase
+from virtual_microscope.pipeline.image_utils import fast_blur, vignette_map
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 
@@ -61,23 +62,6 @@ _TEX_WORLD_PX = 128.0        # periodic tile side in world pixels
 _TEX_BASE_RES = 3.0          # base generation resolution (px per world px)
 _BASE_TILES: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
 _SCALED_TILES: dict[float, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-
-
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast Gaussian blur of a float32 image; O(N) for any sigma via pyramid."""
-    if sigma <= 0.3:
-        return img
-    if sigma < 3.5:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape
-    k = 1 << int(np.log2(sigma / 2.0))
-    while k > 1 and (w % k or h % k):
-        k >>= 1
-    if k <= 1:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
 def _get_texture_tiles(scale: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -356,7 +340,6 @@ class CleavageFurrowSim(SimBase):
             float(vis_rng.uniform(-0.18, 0.18)),
             float(vis_rng.uniform(-0.18, 0.18)),
         )
-        self._vignette_cache: dict[tuple[int, int, float], np.ndarray] = {}
         self._debris_cache: tuple[tuple, np.ndarray, np.ndarray] | None = None
         self._opt_bg_cache: tuple[tuple, np.ndarray, np.ndarray, np.ndarray] | None = None
 
@@ -456,19 +439,6 @@ class CleavageFurrowSim(SimBase):
             interpolation=cv2.INTER_AREA,
         )
 
-    def _vignette_map(self, h: int, w: int, strength: float) -> np.ndarray:
-        """Cached off-center radial illumination fall-off map."""
-        key = (h, w, strength)
-        v = self._vignette_cache.get(key)
-        if v is None:
-            cx, cy = self._vig_center
-            yy = (np.arange(h, dtype=np.float32) - h * 0.5) / (h * 0.5) - cy
-            xx = (np.arange(w, dtype=np.float32) - w * 0.5) / (w * 0.5) - cx
-            r2 = yy[:, None] ** 2 + xx[None, :] ** 2
-            v = np.clip(1.0 - strength * r2, 0.78, 1.04).astype(np.float32)
-            self._vignette_cache[key] = v
-        return v
-
     def _debris_layers(
         self, origin_x: float, origin_y: float, scale: float, H: int, W: int
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -544,21 +514,21 @@ class CleavageFurrowSim(SimBase):
                         (max(2, int(round(r_clr * 1.24))), max(2, int(round(r_clr * 0.96)))),
                         ang_d, 0, 360, 255, -1, lineType=cv2.LINE_AA,
                     )
-            clear_f = _fast_blur(clear_u8.astype(f32) * (1.0 / 255.0), min(3.2, max(1.4, 2.0 * scale)))
+            clear_f = fast_blur(clear_u8.astype(f32) * (1.0 / 255.0), min(3.2, max(1.4, 2.0 * scale)))
             keep = np.clip(1.0 - clear_f, 0.0, 1.0)
 
             edge_sig = min(1.5, max(0.65, 0.72 * scale))
-            mono_raw = _fast_blur(mono_u8.astype(f32) * (1.0 / 255.0), edge_sig) * keep
+            mono_raw = fast_blur(mono_u8.astype(f32) * (1.0 / 255.0), edge_sig) * keep
             # Smooth DIC optical relief bevel (bright upper-left, dark lower-right)
             sh = max(1, min(3, int(round(1.1 * scale))))
             mono_dic = (
                 np.roll(np.roll(mono_raw, shift=-sh, axis=0), shift=-sh, axis=1)
                 - np.roll(np.roll(mono_raw, shift=sh, axis=0), shift=sh, axis=1)
             )
-            peri_f = _fast_blur(peri_u8.astype(f32) * (1.0 / 255.0), min(5.0, max(2.0, 3.0 * scale))) * mono_raw
-            nuc_f = _fast_blur(nuc_u8.astype(f32) * (1.0 / 255.0), min(1.8, max(0.8, 1.0 * scale))) * keep
-            nuc_r = _fast_blur(nuc_rim_u8.astype(f32) * (1.0 / 255.0), min(1.2, max(0.50, 0.58 * scale))) * keep
-            nl_f = _fast_blur(nl_u8.astype(f32) * (1.0 / 255.0), min(1.2, max(0.50, 0.58 * scale))) * keep
+            peri_f = fast_blur(peri_u8.astype(f32) * (1.0 / 255.0), min(5.0, max(2.0, 3.0 * scale))) * mono_raw
+            nuc_f = fast_blur(nuc_u8.astype(f32) * (1.0 / 255.0), min(1.8, max(0.8, 1.0 * scale))) * keep
+            nuc_r = fast_blur(nuc_rim_u8.astype(f32) * (1.0 / 255.0), min(1.2, max(0.50, 0.58 * scale))) * keep
+            nl_f = fast_blur(nl_u8.astype(f32) * (1.0 / 255.0), min(1.2, max(0.50, 0.58 * scale))) * keep
 
             nuc_dic = (
                 np.roll(np.roll(nuc_f, shift=-sh, axis=0), shift=-sh, axis=1)
@@ -601,7 +571,7 @@ class CleavageFurrowSim(SimBase):
                 )
                 has_dbr = True
         if has_dbr:
-            dbr_s = _fast_blur(dbr, max(0.35, 0.35 * scale))
+            dbr_s = fast_blur(dbr, max(0.35, 0.35 * scale))
             bf_base -= 14.0 * dbr_s
             extra_base += 0.16 * dbr_s
         self._debris_cache = (key, bf_base, extra_base)
@@ -892,15 +862,15 @@ class CleavageFurrowSim(SimBase):
                         (max(2, int(round(r_clr * 1.24))), max(2, int(round(r_clr * 0.96)))),
                         ang_d, 0, 360, 255, -1, lineType=cv2.LINE_AA,
                     )
-            clear_f = _fast_blur(clear_u8.astype(f32) * (1.0 / 255.0), min(3.2, max(1.4, 2.0 * scale)))
+            clear_f = fast_blur(clear_u8.astype(f32) * (1.0 / 255.0), min(3.2, max(1.4, 2.0 * scale)))
             keep = np.clip(1.0 - clear_f, 0.0, 1.0)
 
             edge_sig = min(1.5, max(0.65, 0.72 * scale))
-            mono_raw = _fast_blur(mono_u8.astype(f32) * (1.0 / 255.0), edge_sig) * keep
-            peri_f = _fast_blur(peri_u8.astype(f32) * (1.0 / 255.0), min(5.0, max(2.0, 3.0 * scale))) * mono_raw
-            nuc_f = _fast_blur(nuc_u8.astype(f32) * (1.0 / 255.0), min(1.8, max(0.8, 1.0 * scale))) * keep
-            nuc_r = _fast_blur(nuc_rim_u8.astype(f32) * (1.0 / 255.0), min(1.2, max(0.50, 0.58 * scale))) * keep
-            nl_f = _fast_blur(nl_u8.astype(f32) * (1.0 / 255.0), min(1.2, max(0.50, 0.58 * scale))) * keep
+            mono_raw = fast_blur(mono_u8.astype(f32) * (1.0 / 255.0), edge_sig) * keep
+            peri_f = fast_blur(peri_u8.astype(f32) * (1.0 / 255.0), min(5.0, max(2.0, 3.0 * scale))) * mono_raw
+            nuc_f = fast_blur(nuc_u8.astype(f32) * (1.0 / 255.0), min(1.8, max(0.8, 1.0 * scale))) * keep
+            nuc_r = fast_blur(nuc_rim_u8.astype(f32) * (1.0 / 255.0), min(1.2, max(0.50, 0.58 * scale))) * keep
+            nl_f = fast_blur(nl_u8.astype(f32) * (1.0 / 255.0), min(1.2, max(0.50, 0.58 * scale))) * keep
 
             gran_mask = np.clip(mono_raw * (0.42 + 0.90 * peri_f) * (1.0 - 0.80 * nuc_f), 0.0, 1.0)
             # Flat spread interphase monolayer (~0.20–0.32 OPD) with oval nuclei & dense nucleoli
@@ -935,7 +905,7 @@ class CleavageFurrowSim(SimBase):
                 )
                 has_dbr = True
         if has_dbr:
-            dbr_s = _fast_blur(dbr, max(0.35, 0.35 * scale))
+            dbr_s = fast_blur(dbr, max(0.35, 0.35 * scale))
             opd_base += 0.16 * dbr_s
             abs_base += 0.05 * dbr_s
             scat_base += 0.26 * dbr_s
@@ -1183,12 +1153,12 @@ class CleavageFurrowSim(SimBase):
             np.maximum(extra[y0:y1, x0:x1], cell_extra, out=extra[y0:y1, x0:x1])
 
         # Bright refractive phase-contrast outer halo from blur(extra) - extra
-        halo_diff = _fast_blur(extra, self._HALO_WORLD_PX * scale) - extra
+        halo_diff = fast_blur(extra, self._HALO_WORLD_PX * scale) - extra
         img += np.float32(self._PHASE_HALO) * np.maximum(np.float32(0.0), halo_diff)
         img -= np.float32(18.0) * np.maximum(np.float32(0.0), -halo_diff)
 
         # Subtle off-center Köhler illumination vignetting
-        img *= self._vignette_map(H, W, strength=0.05)
+        img *= vignette_map((H, W), 0.05, center=self._vig_center, clip=(0.78, 1.04))
         return np.clip(img, 0.0, 255.0).astype(np.uint8)
 
     def _render_myosin(
@@ -1291,10 +1261,10 @@ class CleavageFurrowSim(SimBase):
             sig[y0:y1, x0:x1] += cell_sig
 
         # Subtle widefield out-of-focus glow around bright contractile rings
-        sig += np.float32(0.16) * _fast_blur(sig, 4.8 * scale)
+        sig += np.float32(0.16) * fast_blur(sig, 4.8 * scale)
 
         # Subtle off-center epi-illumination fall-off + soft highlight roll-off + camera dark baseline
-        sig *= self._vignette_map(H, W, strength=0.05)
+        sig *= vignette_map((H, W), 0.05, center=self._vig_center, clip=(0.78, 1.04))
         sig += np.float32(4.5)
         over = np.maximum(sig - np.float32(238.0), np.float32(0.0))
         sig = np.minimum(sig, np.float32(238.0)) + np.float32(16.0) * (

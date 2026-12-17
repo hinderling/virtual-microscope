@@ -1740,13 +1740,7 @@ class DynamicVoronoiSim(VoronoiSim):
         Optimal at 37°C. Q10 ~ 2.0 for cell biology processes.
         Cold arrest below 10°C, heat shock above 42°C.
         """
-        temp = self._get_temperature()
-        if temp < 10:
-            return 0.05  # cold arrest
-        factor = 2.0 ** ((temp - 37) / 10.0)
-        if temp > 42:
-            factor *= max(0.05, 1.0 - (temp - 42) * 0.3)
-        return factor
+        return self._temp_q10_factor()
 
     # ---- Dynamics steps ----
 

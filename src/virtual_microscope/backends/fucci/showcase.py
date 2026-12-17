@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 from virtual_microscope._showcase_utils import (
-    apply_cmap, composite_add, snap_channel, to_gray,
+    apply_cmap, composite_add, snap_channel, tint_fluorescence, to_gray,
 )
 
 # Photorealistic FUCCI2 + Far-Red H2B emission LUTs:
@@ -14,15 +14,6 @@ from virtual_microscope._showcase_utils import (
 _MCHERRY_LUT = np.array([250.0, 52.0, 18.0], dtype=np.float32) / 255.0
 _MVENUS_LUT = np.array([122.0, 238.0, 34.0], dtype=np.float32) / 255.0
 _H2B_MONO_LUT = np.array([244.0, 214.0, 238.0], dtype=np.float32) / 255.0
-
-
-def _tint_fluorescence(img: np.ndarray, lut_rgb: np.ndarray,
-                       gain: float = 1.08) -> np.ndarray:
-    """Apply a realistic linear fluorescence LUT without clipping dark floor."""
-    gray = to_gray(img).astype(np.float32)
-    norm = np.clip((gray * gain) / 255.0, 0.0, 1.0)
-    rgb = norm[:, :, None] * (lut_rgb[None, None, :] * 255.0)
-    return np.clip(rgb, 0.0, 255.0).astype(np.uint8)
 
 
 def compose_fucci_h2b_rgb(
@@ -101,13 +92,13 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     # 2 — FUCCI2 dual-color (mCherry-Cdt1 + mVenus-Geminin)
     rfp = snap_channel(sim, mode=sim._cdt1_mode_id, exposure=50.0)
     gfp = snap_channel(sim, mode=sim._geminin_mode_id, exposure=50.0)
-    rfp_rgb = _tint_fluorescence(rfp, _MCHERRY_LUT, gain=1.08)
-    gfp_rgb = _tint_fluorescence(gfp, _MVENUS_LUT, gain=1.08)
+    rfp_rgb = tint_fluorescence(rfp, _MCHERRY_LUT, gain=1.08)
+    gfp_rgb = tint_fluorescence(gfp, _MVENUS_LUT, gain=1.08)
     img2 = composite_add(rfp_rgb, gfp_rgb)
 
     # 3 — Far-Red H2B-miRFP670 chromatin channel (lavender-white)
     h2b = snap_channel(sim, mode=sim._h2b_mode_id, exposure=50.0)
-    img3 = _tint_fluorescence(h2b, _H2B_MONO_LUT, gain=1.05)
+    img3 = tint_fluorescence(h2b, _H2B_MONO_LUT, gain=1.05)
 
     # 4 — 3-color FUCCI2 + Far-Red H2B-miRFP670 merge
     img4 = compose_fucci_h2b_rgb(rfp, gfp, h2b)

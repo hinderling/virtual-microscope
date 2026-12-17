@@ -891,13 +891,8 @@ class YeastSim(SimBase):
 
     def _viewport_world_bounds(self) -> tuple[float, float, float]:
         """Return (x0_world, y0_world, fov_world) matching SimBase._crop_fov."""
-        fov_world = float(self._FOV_MAP.get(self.current_objectiv, min(512, self.width)))
-        cx_world = float(self.camera_offset[0] + self._drift_accumulator[0]) + self.viewport_width / 2.0
-        cy_world = float(self.camera_offset[1] + self._drift_accumulator[1]) + self.viewport_height / 2.0
-        half = fov_world * 0.5
-        x0 = max(0.0, min(cx_world - half, float(self.width) - fov_world))
-        y0 = max(0.0, min(cy_world - half, float(self.height) - fov_world))
-        return x0, y0, fov_world
+        vb = self._viewport_bounds(clamp=True)
+        return vb.x0, vb.y0, vb.fov_world
 
     def _render_transmitted_fields(self):
         """Return viewport-space physical OpticalPathField for unified condenser optics."""

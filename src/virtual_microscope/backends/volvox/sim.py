@@ -411,10 +411,10 @@ class VolvoxSim(SimBase):
         Cold slows, heat above 35 C causes stress.
         """
         temp = self._get_temperature()
-        if temp < 8.0:
-            return 0.05
         if temp <= 25.0:
-            return 1.5 ** ((temp - 25.0) / 10.0)
+            return self._temp_q10_factor(
+                q10=1.5, t_ref=25.0, cold_cutoff=8.0, heat_cutoff=None, temp=temp
+            )
         if temp <= 35.0:
             return 1.0 - 0.04 * (temp - 25.0)
         return max(0.05, 0.6 - 0.15 * (temp - 35.0))
@@ -634,77 +634,9 @@ class VolvoxSim(SimBase):
             int(self.current_objectiv),
         )
 
-    def _apply_spectral_optics(
-        self,
-        raw_mixed: np.ndarray,
-        exposure: float,
-        intensity: float,
-        *,
-        is_dark: bool = False,
-    ) -> np.ndarray:
-        """3D-aware spectral optics: Volvox handles per-cell 3D Z-defocus natively."""
-        saved_fp = self.focal_plane
-        saved_tz = self.tissue_z
-        try:
-            self.focal_plane = 0.0
-            self.tissue_z = 0.0
-            return super()._apply_spectral_optics(
-                raw_mixed, exposure, intensity, is_dark=is_dark
-            )
-        finally:
-            self.focal_plane = saved_fp
-            self.tissue_z = saved_tz
-
-    def _try_modular_snap(
-        self,
-        exposure: float,
-        intensity: float,
-    ) -> np.ndarray | None:
-        """3D-aware modular snap: Volvox renders full per-cell 3D Z-defocus internally."""
-        sd = self.state_devices
-        has_tx_dev = "TransmittedLED" in sd
-        has_epi_dev = "EpiLED" in sd
-        has_cond_dev = "Condenser" in sd
-        use_tx = bool(self._use_unified_transmitted or has_cond_dev or has_tx_dev)
-        if use_tx:
-            epi = sd.get("EpiLED") or {}
-            epi_label = epi.get("label") or epi.get("Label") or "Off"
-            epi_power = float(epi.get("power", 100.0)) / 100.0
-            epi_on = (epi_label not in ("Off", "", None)) and (epi_power > 0.0)
-            if has_tx_dev:
-                tx = sd.get("TransmittedLED") or {}
-                tx_label = tx.get("label") or tx.get("Label") or "Off"
-                tx_power = float(tx.get("power", 100.0)) / 100.0
-                tx_on = (tx_label not in ("Off", "", None)) and (tx_power > 0.0)
-            elif not has_epi_dev:
-                tx_power = 1.0
-                tx_on = (self.mode == 0)
-            else:
-                tx_power = 0.0
-                tx_on = False
-            if tx_on and not epi_on:
-                fields = self._render_transmitted_fields()
-                cond = sd.get("Condenser") or {}
-                modality = (
-                    cond.get("label")
-                    or cond.get("Label")
-                    or getattr(self, "_default_transmitted_modality", "brightfield")
-                )
-                dic_angle = float(cond.get("dic_angle", 45.0))
-                engine = self._get_transmitted_engine()
-                frame = engine.render(
-                    fields,
-                    modality=modality,
-                    defocus_um=0.0,
-                    dic_angle_deg=dic_angle,
-                    bg_level=float(getattr(self, "_transmitted_bg_level", 158.0)),
-                    illumination_power=tx_power * float(intensity),
-                    exposure_scale=float(exposure) / 50.0,
-                )
-                frame = self._apply_off_axis_lateral_shift(frame)
-                frame = self._apply_sample_rotation(frame)
-                return np.clip(frame, 0.0, 255.0).astype(np.uint8)
-        return super()._try_modular_snap(exposure, intensity)
+    def _effective_modular_defocus_um(self) -> float:
+        """Volvox renders per-cell 3D Z-defocus internally (no extra modular blur)."""
+        return 0.0
 
     def _render_frame(self) -> np.ndarray:
         """Render current channel directly at viewport resolution (H, W) uint8."""

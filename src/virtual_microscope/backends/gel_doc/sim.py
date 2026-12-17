@@ -28,6 +28,8 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from virtual_microscope.pipeline.image_utils import fast_blur, hot_pixels, vignette_map
+
 
 # Molecular weight ladder (kDa) — standard protein ladder
 MW_LADDER_BROAD = [250, 150, 100, 75, 50, 37, 25, 20, 15, 10]
@@ -207,46 +209,7 @@ EXPERIMENT_PRESETS = {
 }
 
 
-# ── Fast pyramid Gaussian blur & camera hot-pixel cache ─────────────────
-
-_HOT_SEED = 20260924
-_HOT_FRACTION = 1.2e-4
-_hot_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
-
-
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast pyramid Gaussian blur for 2D or 3D float32 arrays.
-
-    Large kernels downsample by a power of two (INTER_AREA), blur at low
-    resolution, and upsample back (INTER_LINEAR) so cost stays ~constant.
-    """
-    if sigma <= 0.3:
-        return img
-    if sigma < 0.7:
-        return cv2.GaussianBlur(img, (3, 3), sigma)
-    if sigma < 4.0:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape[:2]
-    k = 1 << int(np.log2(sigma / 2.0))
-    while k > 1 and (w % k or h % k):
-        k >>= 1
-    if k <= 1:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
-
-
-def _hot_pixels(shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
-    """(flat pixel indices, dark-current amplitude at 50 ms) cached by shape."""
-    if shape not in _hot_cache:
-        rng = np.random.default_rng(_HOT_SEED + shape[0] * 31 + shape[1])
-        n = max(1, int(_HOT_FRACTION * shape[0] * shape[1]))
-        idx = rng.choice(shape[0] * shape[1], n, replace=False)
-        amp = rng.uniform(10.0, 34.0, n).astype(np.float32)
-        _hot_cache[shape] = (idx, amp)
-    return _hot_cache[shape]
-
+# ── Smooth noise & wave helpers ─────────────────────────────────────────
 
 def _smooth_noise(
     rng: np.random.Generator,
@@ -262,7 +225,7 @@ def _smooth_noise(
     field = rng.normal(0.0, std, (gh, gw)).astype(np.float32)
     field = cv2.GaussianBlur(field, (0, 0), 1.4)
     field = cv2.resize(field, (iw, ih), interpolation=cv2.INTER_CUBIC)
-    return _fast_blur(field, post_sigma)
+    return fast_blur(field, post_sigma)
 
 
 def _smooth_1d_wave(
@@ -450,7 +413,6 @@ class GelDocSim:
         self._gel_linear: np.ndarray | None = None
         self._gel_full: np.ndarray | None = None
         self._static_cache: dict | None = None
-        self._vignette_cache: dict[tuple[int, int], np.ndarray] = {}
         self._vignette_center = (
             float(self._rng.uniform(-0.08, 0.08)),
             float(self._rng.uniform(-0.08, 0.08)),
@@ -650,7 +612,7 @@ class GelDocSim:
         ab_grad = np.linspace(-2.8, 5.2, ih, dtype=np.float32)[:, None]
         # Subtle organic wet-ECL blotch patches near edges
         wet_patch = np.clip(_smooth_noise(rng, ih, iw, 14 * s, 7.5, 7.0 * s) - 2.5, 0.0, 16.0)
-        mem_lum = mem_lo + mem_mid + ab_grad + wet_patch * (0.28 + 0.72 * (1.0 - _fast_blur(slab_mask, 16.0 * s)))
+        mem_lum = mem_lo + mem_mid + ab_grad + wet_patch * (0.28 + 0.72 * (1.0 - fast_blur(slab_mask, 16.0 * s)))
         mem_rgb = mem_base[None, None, :] + mem_lum[:, :, None] * np.array([0.98, 0.99, 1.01], dtype=np.float32)
 
         # Composite membrane onto dark imager stage
@@ -717,9 +679,9 @@ class GelDocSim:
                 )
 
         signal *= slab_mask
-        tight = _fast_blur(signal, 2.0 * s)
-        medium = _fast_blur(signal, 6.2 * s)
-        wide = _fast_blur(signal, 16.5 * s)
+        tight = fast_blur(signal, 2.0 * s)
+        medium = fast_blur(signal, 6.2 * s)
+        wide = fast_blur(signal, 16.5 * s)
         bloomed = signal + 0.28 * tight + 0.13 * medium + 0.036 * wide
 
         img = cache["base"] + bloomed[:, :, None] * self._band_color[None, None, :]
@@ -741,7 +703,7 @@ class GelDocSim:
         win_mask = np.zeros((ih, iw), dtype=np.float32)
         win_mask[max(0, sy0 - pad_g):min(ih, sy1 + pad_g),
                  max(0, sx0 - pad_g):min(iw, sx1 + pad_g)] = 1.0
-        win_mask = _fast_blur(win_mask, 2.5 * s)
+        win_mask = fast_blur(win_mask, 2.5 * s)
         img += win_mask[:, :, None] * np.array([4.0, 2.2, 1.5], dtype=np.float32)
 
         # 2. Translucent glowing agarose slab
@@ -780,7 +742,7 @@ class GelDocSim:
         slab_rgb = slab_base[None, None, :] * slab_gain[:, :, None]
 
         # Subtle inner shadow just inside the gel meniscus wall
-        inner_dist_blur = _fast_blur(slab_mask, 5.5 * s)
+        inner_dist_blur = fast_blur(slab_mask, 5.5 * s)
         inner_wall = np.clip((1.0 - inner_dist_blur) * slab_mask * 2.2, 0.0, 1.0)
         slab_rgb *= (1.0 - 0.16 * inner_wall[:, :, None])
 
@@ -788,7 +750,7 @@ class GelDocSim:
         img = img * (1.0 - slab_mask[:, :, None]) + slab_rgb * slab_mask[:, :, None]
 
         # Softer, organically varied translucent agarose bevel rim (stronger near corners/meniscus)
-        rim_soft = _fast_blur(rim_mask, 0.75 * s)
+        rim_soft = fast_blur(rim_mask, 0.75 * s)
         rim_mod = np.clip(0.75 + _smooth_noise(rng, ih, iw, 10 * s, 0.34, 4.0 * s), 0.32, 1.45)
         corner_boost = 1.0 + 0.38 * np.clip(xn * xn + yn * yn - 0.7, 0.0, 1.0)
         rim_glow = (rim_soft * rim_mod * corner_boost)[:, :, None] * np.array([56.0, 28.0, 11.0], dtype=np.float32)
@@ -871,9 +833,9 @@ class GelDocSim:
         signal *= slab_mask
 
         # EtBr optical bloom + natural orange-to-yellow-white bright core rolloff
-        tight = _fast_blur(signal, 1.5 * s)
-        medium = _fast_blur(signal, 4.8 * s)
-        wide = _fast_blur(signal, 14.0 * s)
+        tight = fast_blur(signal, 1.5 * s)
+        medium = fast_blur(signal, 4.8 * s)
+        wide = fast_blur(signal, 14.0 * s)
         bloomed = signal + 0.22 * tight + 0.11 * medium + 0.035 * wide
 
         etbr_primary = np.array([255.0, 128.0, 26.0], dtype=np.float32)
@@ -1067,12 +1029,12 @@ class GelDocSim:
         grad_x = cv2.Sobel(slab_mask, cv2.CV_32F, 1, 0, ksize=3)
         grad_y = cv2.Sobel(slab_mask, cv2.CV_32F, 0, 1, ksize=3)
         edge_mag = np.clip(np.hypot(grad_x, grad_y) * 0.45, 0.0, 1.0)
-        edge_mag = _fast_blur(edge_mag, 0.65 * s)
+        edge_mag = fast_blur(edge_mag, 0.65 * s)
 
         # 3. Uneven Coomassie destaining optical density cloudiness inside slab
         destain_lo = _smooth_noise(rng, ih, iw, 18 * s, 0.048, 12.0 * s)
         destain_mid = _smooth_noise(rng, ih, iw, 6 * s, 0.020, 4.0 * s)
-        edge_pool = np.clip(1.0 - _fast_blur(slab_mask, 16.0 * s), 0.0, 1.0) * slab_mask
+        edge_pool = np.clip(1.0 - fast_blur(slab_mask, 16.0 * s), 0.0, 1.0) * slab_mask
         bg_od = np.clip(0.052 + destain_lo + destain_mid + 0.048 * edge_pool, 0.015, 0.22) * slab_mask
 
         # Subtle minor host-protein background bands in sample lanes
@@ -1147,7 +1109,7 @@ class GelDocSim:
         band_od += (0.44 * dye_profile * cache["dye_var"][None, :]) * slab_mask
 
         total_od = (cache["bg_od"] + band_od * 1.15) * slab_mask
-        total_od = 0.88 * total_od + 0.12 * _fast_blur(total_od, 1.4 * s)
+        total_od = 0.88 * total_od + 0.12 * fast_blur(total_od, 1.4 * s)
 
         abs_coeff = np.array([2.25, 1.85, 0.62], dtype=np.float32)
         transmittance = np.exp(-total_od[:, :, None] * abs_coeff[None, None, :])
@@ -1533,22 +1495,6 @@ class GelDocSim:
         """Set camera lens focus Z position (0.0 = sharp in-focus)."""
         self.focal_plane = float(z)
 
-    def _vignette_map(self, shape: tuple[int, int]) -> np.ndarray:
-        """Cached radial lens vignette map for camera optics."""
-        if shape not in self._vignette_cache:
-            h, w = shape
-            cx, cy = self._vignette_center
-            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-            r2 = ((xx - w / 2.0) / (w / 2.0) - cx) ** 2 + (
-                (yy - h / 2.0) / (h / 2.0) - cy
-            ) ** 2
-            # Subtle realistic camera lens vignette (strongest on UV/lightbox)
-            v_strength = 0.09 if self._modality == "western" else 0.13
-            self._vignette_cache[shape] = np.clip(
-                1.0 - v_strength * r2, 0.65, 1.0
-            ).astype(np.float32)
-        return self._vignette_cache[shape]
-
     def snap_frame(
         self,
         mask=None,
@@ -1583,7 +1529,7 @@ class GelDocSim:
         defocus_px = abs(float(self.focal_plane)) * 0.45 * scale
         sigma = psf_base * (scale ** 0.5) + defocus_px
         if sigma > 0.35:
-            f = _fast_blur(f, sigma)
+            f = fast_blur(f, sigma)
 
         # 3. Linear exposure & illumination scaling: (exposure / 50) * intensity
         gain = max(0.0, (float(exposure) / 50.0) * float(intensity))
@@ -1592,13 +1538,24 @@ class GelDocSim:
         else:
             f = f * gain
             # Subtle camera lens vignetting
-            f *= self._vignette_map(f.shape[:2])[:, :, None]
+            v_strength = 0.09 if self._modality == "western" else 0.13
+            f *= vignette_map(
+                f.shape[:2],
+                strength=v_strength,
+                center=self._vignette_center,
+                clip=(0.65, 1.0),
+            )[:, :, None]
 
         # 4. Camera sensor model: dark current hot pixels, baseline bias, shot + read noise
         h, w = f.shape[:2]
         exp_scale = max(0.0, float(exposure) / 50.0)
         if exp_scale > 0.0:
-            idx, amp = _hot_pixels((h, w))
+            idx, amp = hot_pixels(
+                (h, w),
+                seed=20260924 + h * 31 + w,
+                intensity=(10.0, 34.0),
+                fraction=1.2e-4,
+            )
             hot_add = amp * exp_scale
             f_flat = f.reshape(-1, 3)
             f_flat[idx, :] += hot_add[:, None]

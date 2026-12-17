@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 
-from virtual_microscope._showcase_utils import composite_add, to_gray
+from virtual_microscope._showcase_utils import (
+    composite_add, tint_fluorescence, to_gray,
+)
 
 # Realistic epifluorescence LUTs matching widefield DAPI (deep royal blue) and G3BP1-GFP (emerald green)
 _DAPI_BLUE = (22, 82, 248)
@@ -20,33 +22,6 @@ def _format_phase_contrast(img: np.ndarray) -> np.ndarray:
         hi = lo + 1.0
     g = np.clip((f - lo) / (hi - lo) * 235.0 + 10.0, 0.0, 255.0).astype(np.uint8)
     return np.stack([g, g, g], axis=-1)
-
-
-def _tint_fluorescence(
-    img: np.ndarray,
-    color: tuple[int, int, int],
-    phigh: float = 99.9,
-    gamma: float = 1.0,
-    highlight_white: float = 0.0,
-) -> np.ndarray:
-    """Map bright-on-dark fluorescence sensor data directly to an RGB LUT."""
-    f = to_gray(img).astype(np.float32)
-    # Preserve natural sCMOS dark floor instead of clipping background to flat 0
-    lo = float(min(2.5, np.percentile(f, 0.5)))
-    hi = float(max(np.percentile(f, phigh), lo + 85.0))
-    norm = np.clip((f - lo) / (hi - lo), 0.0, 1.0)
-    if gamma != 1.0:
-        norm = np.power(norm, gamma)
-    out = np.empty((*f.shape, 3), dtype=np.float32)
-    out[..., 0] = norm * color[0]
-    out[..., 1] = norm * color[1]
-    out[..., 2] = norm * color[2]
-    # Subtle hot-core luminance bloom on peak granule centers (matches real GFP displays)
-    if highlight_white > 0.0:
-        hot = np.clip((norm - 0.80) / 0.20, 0.0, 1.0) ** 1.5
-        out[..., 0] += hot * (255.0 - color[0]) * highlight_white
-        out[..., 2] += hot * (255.0 - color[2]) * highlight_white * 0.55
-    return np.clip(out, 0, 255).astype(np.uint8)
 
 
 def _snap_config(core, channel: str, exposure: float) -> np.ndarray:
@@ -89,7 +64,10 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     img1 = _format_phase_contrast(bf20)
 
     sg20 = _snap_config(core, "granule-channel", exposure=52.0)
-    img2 = _tint_fluorescence(sg20, _GFP_GREEN, phigh=99.95, gamma=0.90, highlight_white=0.35)
+    img2 = tint_fluorescence(
+        sg20, _GFP_GREEN, plow=0.5, phigh=99.95, lo_cap=2.5, min_span=85.0,
+        gamma=0.90, highlight_white=0.35,
+    )
 
     # Panels 3 & 4 at 40× (~4-5 stressed cells centered near a dense SG cluster)
     interior = [
@@ -111,10 +89,16 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     core.setState("Objective", 2)  # 40×
 
     sg40 = _snap_config(core, "granule-channel", exposure=54.0)
-    img3 = _tint_fluorescence(sg40, _GFP_GREEN, phigh=99.95, gamma=0.90, highlight_white=0.38)
+    img3 = tint_fluorescence(
+        sg40, _GFP_GREEN, plow=0.5, phigh=99.95, lo_cap=2.5, min_span=85.0,
+        gamma=0.90, highlight_white=0.38,
+    )
 
     nuc40 = _snap_config(core, "DAPI", exposure=52.0)
-    nuc40_rgb = _tint_fluorescence(nuc40, _DAPI_BLUE, phigh=99.7, gamma=1.05)
+    nuc40_rgb = tint_fluorescence(
+        nuc40, _DAPI_BLUE, plow=0.5, phigh=99.7, lo_cap=2.5, min_span=85.0,
+        gamma=1.05,
+    )
     img4 = composite_add(nuc40_rgb, img3)
 
     return [img1, img2, img3, img4]

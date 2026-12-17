@@ -36,27 +36,14 @@ import numpy as np
 import cv2
 
 from virtual_microscope.base import SimBase
+from virtual_microscope.pipeline.image_utils import (
+    fast_blur as _fast_blur,
+    hot_pixels,
+    vignette_map,
+)
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
-
-
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast pyramid Gaussian blur of a float32 image; O(N) for any sigma."""
-    if sigma <= 0.25:
-        return img
-    if sigma < 3.5:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape[:2]
-    k = 1 << max(1, int(math.log2(sigma / 2.0)))
-    while k > 1 and (w // k < 16 or h // k < 16):
-        k >>= 1
-    if k <= 1:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    sw, sh = max(1, w // k), max(1, h // k)
-    small = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
 class SpheroidSim(SimBase):
@@ -289,9 +276,6 @@ class SpheroidSim(SimBase):
         # Fast stochastic noise pool (640x640 standard normal)
         self._noise_pool = self._noise_rng.standard_normal((640, 640)).astype(np.float32)
 
-        # Fixed camera hot pixels cache & vignette cache
-        self._hot_pixel_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
-        self._vignette_cache: dict[tuple[int, int, int], np.ndarray] = {}
         self._cobble_cache: dict[tuple, dict] = {}
         self._vol_geom_cache = {}
         self._rot_cache_key = None
@@ -725,14 +709,8 @@ class SpheroidSim(SimBase):
 
     def _viewport_world_bounds(self) -> tuple[float, float, float, float]:
         """Return (x0, y0, fov_world, scale_px_per_world) with exact XY pan."""
-        obj = self.current_objectiv
-        fov_world = float(self._FOV_MAP.get(obj, min(512, self.width)))
-        out_w = float(self.viewport_width)
-        scale = out_w / fov_world
-        cx_world = float(self.camera_offset[0] + self._drift_accumulator[0]) + self.viewport_width * 0.5
-        cy_world = float(self.camera_offset[1] + self._drift_accumulator[1]) + self.viewport_height * 0.5
-        half = fov_world * 0.5
-        return cx_world - half, cy_world - half, fov_world, scale
+        vb = self._viewport_bounds(clamp=False)
+        return vb.x0, vb.y0, vb.fov_world, vb.scale
 
     def _world_grid_xy(self, x0: float, y0: float, scale: float, out_h: int, out_w: int):
         """Return 1D world coordinate vectors (wx, wy) for viewport pixels."""
@@ -1376,75 +1354,9 @@ class SpheroidSim(SimBase):
             round(self._rot_roll, 5),
         )
 
-    def _apply_spectral_optics(
-        self,
-        raw_mixed: np.ndarray,
-        exposure: float,
-        intensity: float,
-        *,
-        is_dark: bool = False,
-    ) -> np.ndarray:
-        """3D-aware spectral optics: only blur mechanical tissue_z drift, preserving 3D Z-slicing."""
-        saved_fp = self.focal_plane
-        try:
-            self.focal_plane = 0.0
-            return super()._apply_spectral_optics(
-                raw_mixed, exposure, intensity, is_dark=is_dark
-            )
-        finally:
-            self.focal_plane = saved_fp
-
-    def _try_modular_snap(
-        self,
-        exposure: float,
-        intensity: float,
-    ) -> np.ndarray | None:
-        """3D-aware modular snap: preserves crisp 3D Z-sectioning without double-blurring focal_plane."""
-        sd = self.state_devices
-        has_tx_dev = "TransmittedLED" in sd
-        has_epi_dev = "EpiLED" in sd
-        has_cond_dev = "Condenser" in sd
-        use_tx = bool(self._use_unified_transmitted or has_cond_dev or has_tx_dev)
-        if use_tx:
-            epi = sd.get("EpiLED") or {}
-            epi_label = epi.get("label") or epi.get("Label") or "Off"
-            epi_power = float(epi.get("power", 100.0)) / 100.0
-            epi_on = (epi_label not in ("Off", "", None)) and (epi_power > 0.0)
-            if has_tx_dev:
-                tx = sd.get("TransmittedLED") or {}
-                tx_label = tx.get("label") or tx.get("Label") or "Off"
-                tx_power = float(tx.get("power", 100.0)) / 100.0
-                tx_on = (tx_label not in ("Off", "", None)) and (tx_power > 0.0)
-            elif not has_epi_dev:
-                tx_power = 1.0
-                tx_on = (self.mode == 0)
-            else:
-                tx_power = 0.0
-                tx_on = False
-            if tx_on and not epi_on:
-                fields = self._render_transmitted_fields()
-                cond = sd.get("Condenser") or {}
-                modality = (
-                    cond.get("label")
-                    or cond.get("Label")
-                    or getattr(self, "_default_transmitted_modality", "brightfield")
-                )
-                dic_angle = float(cond.get("dic_angle", 45.0))
-                defocus_um = -float(self.tissue_z)
-                engine = self._get_transmitted_engine()
-                frame = engine.render(
-                    fields,
-                    modality=modality,
-                    defocus_um=defocus_um,
-                    dic_angle_deg=dic_angle,
-                    bg_level=float(getattr(self, "_transmitted_bg_level", 156.0)),
-                    illumination_power=tx_power * float(intensity),
-                    exposure_scale=float(exposure) / 50.0,
-                )
-                frame = self._apply_off_axis_lateral_shift(frame)
-                frame = self._apply_sample_rotation(frame)
-                return np.clip(frame, 0.0, 255.0).astype(np.uint8)
-        return super()._try_modular_snap(exposure, intensity)
+    def _effective_modular_defocus_um(self) -> float:
+        """3D-aware defocus: focal_plane slices 3D spheroid natively; only tissue_z blurs."""
+        return -float(self.tissue_z)
 
     # ── Channel 1: Calcein-AM (Live Green Fluorescence) Renderer ─────────
 
@@ -2386,30 +2298,18 @@ class SpheroidSim(SimBase):
 
     def _vignette_map(self, h: int, w: int, mode: int) -> np.ndarray:
         """Cached off-center Köhler / epi-illumination vignetting map."""
-        key = (h, w, 0 if mode == 0 else 1)
-        vig = self._vignette_cache.get(key)
-        if vig is None:
-            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-            # Subtle off-center hotspot like a real aligned Köhler condenser / epi lamp
-            cx, cy = (0.08, -0.07) if mode == 0 else (-0.05, 0.06)
-            strength = 0.085 if mode == 0 else 0.075
-            r2 = ((xx - w * 0.5) / (w * 0.5) - cx) ** 2 + ((yy - h * 0.5) / (h * 0.5) - cy) ** 2
-            vig = np.clip(1.0 - strength * r2, 0.76, 1.0).astype(np.float32)
-            self._vignette_cache[key] = vig
-        return vig
+        cx, cy = (0.08, -0.07) if mode == 0 else (-0.05, 0.06)
+        strength = 0.085 if mode == 0 else 0.075
+        return vignette_map((h, w), strength=strength, center=(cx, cy), clip=(0.76, 1.0))
 
     def _hot_pixels(self, h: int, w: int) -> tuple[np.ndarray, np.ndarray]:
         """Fixed camera hot pixels (dark current grows with exposure)."""
-        key = (h, w)
-        entry = self._hot_pixel_cache.get(key)
-        if entry is None:
-            rng = np.random.default_rng(self._seed + 20260924 + h)
-            n = max(1, int(1.0e-4 * h * w))
-            idx = rng.choice(h * w, n, replace=False)
-            amp = rng.uniform(8.0, 26.0, n).astype(np.float32)
-            entry = (idx, amp)
-            self._hot_pixel_cache[key] = entry
-        return entry
+        return hot_pixels(
+            (h, w),
+            fraction=1.0e-4,
+            seed=self._seed + 20260924 + h,
+            intensity=(8.0, 26.0),
+        )
 
     def _sample_noise(self, h: int, w: int) -> np.ndarray:
         """Fast stochastic Gaussian noise slice from preallocated pool (~0.1 ms)."""

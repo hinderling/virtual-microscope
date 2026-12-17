@@ -38,6 +38,7 @@ from .cells import (
 )
 from .optics import Optics, blur
 from .render import CellRenderer
+from virtual_microscope.base import ModularOpticsMixin
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
@@ -67,7 +68,7 @@ _MODE_MAP: dict[tuple[str, str], int] = {
 }
 
 
-class OptoErkSim:
+class OptoErkSim(ModularOpticsMixin):
     """Multi-well optoFGFR + ERK-KTR translocation biosensor simulation."""
 
     continuous = True
@@ -77,6 +78,7 @@ class OptoErkSim:
     wellplate_supported: bool = True
     wellplate_viewport_direct: bool = True
     wellplate_step_dt: float = 0.05
+    _spectral_vignette_strength: float = 0.08
 
     @classmethod
     def wellplate_params(
@@ -649,23 +651,16 @@ class OptoErkSim:
 
     # ── Modular Rig Optics (Transmitted Condenser & FPbase Spectral) ────
 
-    def get_sample_fluorophores(self) -> list[SampleFluorophore]:
-        """Return this sample's FPbase fluorophore declarations."""
-        return list(self._sample_fluorophores)
+    def _get_modular_viewport_shape(self) -> tuple[int, int]:
+        """Return binned ``(H, W)`` sensor frame shape."""
+        b = max(1, int(self.binning))
+        out = self.sensor_size // b
+        return (out, out)
 
-    def _get_transmitted_engine(self):
-        """Lazily create and return this sample's TransmittedOpticsEngine."""
-        if self._transmitted_engine is None:
-            from virtual_microscope.pipeline.transmitted_optics import TransmittedOpticsEngine
-            self._transmitted_engine = TransmittedOpticsEngine(seed=self._seed + 7001)
-        return self._transmitted_engine
-
-    def _get_spectral_mixer(self):
-        """Lazily create and return this sample's SpectralChannelMixer."""
-        if self._spectral_mixer is None:
-            from virtual_microscope.pipeline.spectral import SpectralChannelMixer
-            self._spectral_mixer = SpectralChannelMixer(seed=self._seed + 8001)
-        return self._spectral_mixer
+    def _get_modular_exposure_scale(self, exposure: float) -> float:
+        """Linear exposure scale including camera ``binning**2`` signal gain."""
+        b = max(1, int(self.binning))
+        return (float(exposure) / 50.0) * float(b * b)
 
     def _render_transmitted_fields(
         self,
@@ -695,156 +690,97 @@ class OptoErkSim:
         self._tx_fields_cache = (cache_key, fields)
         return fields
 
-    def _try_modular_snap(
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Render clean float32 binned fluorescence field with background floor removed."""
+        b = max(1, int(self.binning))
+        shape = (self.sensor_size // b, self.sensor_size // b)
+        scale = self.scale / b
+        raw = self.renderer.render(
+            self._cells, mode_id, self.view_origin, scale, shape, sim_time=self.time
+        )
+        return np.maximum(
+            raw.astype(np.float32) - np.float32(self.renderer.FLUO_BG),
+            np.float32(0.0),
+        )
+
+    def _spectral_state_key(self) -> tuple:
+        b = max(1, int(self.binning))
+        shape = (self.sensor_size // b, self.sensor_size // b)
+        scale = self.scale / b
+        origin = self.view_origin
+        return (
+            int(self._step_count),
+            round(float(self.time), 6),
+            round(float(origin[0]), 4),
+            round(float(origin[1]), 4),
+            shape,
+            round(float(scale), 6),
+        )
+
+    def _modular_spectral_postprocess(
+        self,
+        img: np.ndarray,
+        exposure: float,
+        intensity: float,
+    ) -> np.ndarray:
+        """Apply camera PSF, Z-defocus, and widefield glow scaled for objective & binning."""
+        b = max(1, int(self.binning))
+        scale = self.scale / b
+        defocus = self.focal_plane * 0.4
+        sigma = (0.58 * (scale ** 0.5) + abs(defocus)) / float(b)
+        if sigma > 0.05:
+            img = cv2.GaussianBlur(img, (0, 0), sigma)
+        return img + np.float32(0.07) * blur(img, 7.0 * scale)
+
+    def _render_cyan_stim(
         self,
         mask: np.ndarray | None,
         exposure: float,
         intensity: float,
-        shape: tuple[int, int],
-        scale: float,
-        b: int,
+    ) -> np.ndarray:
+        """Render CyanStim DMD projection + faint cell reflection through optics[3]."""
+        b = max(1, int(self.binning))
+        out = self.sensor_size // b
+        shape = (out, out)
+        scale = self.scale / b
+        faint = self.renderer.render(
+            self._cells, 0, self.view_origin, scale, shape, sim_time=self.time
+        )
+        view = faint.astype(np.float32) * 0.05
+        if mask is not None:
+            proj = self.slm_on_sensor(mask)
+            if proj.shape != shape:
+                proj = cv2.resize(proj, shape, interpolation=cv2.INTER_AREA)
+            view += proj.astype(np.float32) * (200.0 / 255.0)
+        return self._optics[3].apply(
+            np.clip(view, 0, 255).astype(np.uint8),
+            exposure=exposure,
+            intensity=intensity,
+            defocus=self.focal_plane * 0.4,
+            scale=scale,
+            binning=b,
+        )
+
+    def _try_modular_snap(
+        self,
+        exposure: float,
+        intensity: float,
+        mask: np.ndarray | None = None,
     ) -> np.ndarray | None:
-        """Route snap through TransmittedOpticsEngine / SpectralChannelMixer when mounted
-        on a modular MicroscopeRig (Condenser, EpiLED, or TransmittedLED present)."""
+        """Route snap through modular optics, preserving CyanStim DMD projection path."""
         sd = self.state_devices
-        has_epi_dev = "EpiLED" in sd
-        has_tx_dev = "TransmittedLED" in sd
-        has_cond_dev = "Condenser" in sd
-        if not (has_cond_dev or has_epi_dev or has_tx_dev):
-            return None
-
-        has_dual_led = has_epi_dev or has_tx_dev
-        epi = sd.get("EpiLED") or {}
-        tx = sd.get("TransmittedLED") or {}
-        fw = sd.get("Filter Wheel") or {}
-        cond = sd.get("Condenser") or {}
-
-        epi_label = epi.get("label") or epi.get("Label") or "Off"
-        epi_power = float(epi.get("power", 100.0)) / 100.0
-        epi_on = (epi_label not in ("Off", "", None)) and (epi_power > 0.0)
-
-        if has_tx_dev:
-            tx_label = tx.get("label") or tx.get("Label") or "Off"
-            tx_power = float(tx.get("power", 100.0)) / 100.0
-            tx_on = (tx_label not in ("Off", "", None)) and (tx_power > 0.0)
-        elif not has_epi_dev:
-            tx_label = "WHITE"
-            tx_power = 1.0
-            tx_on = (self.mode == 0)
-        else:
-            tx_label = "Off"
-            tx_power = 0.0
-            tx_on = False
-
-        fw_label = fw.get("label") or fw.get("Label") or "Open"
-        origin = self.view_origin
-        defocus = self.focal_plane * 0.4
-
-        # Special DMD optogenetic stimulation path: CyanStim (EpiLED=BLUE, Filter Wheel=Open)
-        if epi_on and epi_label == "BLUE" and fw_label == "Open":
-            self.mode = 3
-            faint = self.renderer.render(
-                self._cells, 0, origin, scale, shape, sim_time=self.time
-            )
-            view = faint.astype(np.float32) * 0.05
-            if mask is not None:
-                proj = self.slm_on_sensor(mask)
-                if proj.shape != shape:
-                    proj = cv2.resize(proj, shape, interpolation=cv2.INTER_AREA)
-                view += proj.astype(np.float32) * (200.0 / 255.0)
-            return self._optics[3].apply(
-                np.clip(view, 0, 255).astype(np.uint8),
-                exposure=exposure,
-                intensity=float(intensity) * epi_power,
-                defocus=defocus,
-                scale=scale,
-                binning=b,
-            )
-
-        # Case 0: Dual-LED rig with all illumination Off
-        if has_dual_led and not epi_on and not tx_on:
-            mixer = self._get_spectral_mixer()
-            mixer.last_weights = {}
-            dark = mixer.render_dark_frame(shape)
-            return np.clip(dark, 0.0, 255.0).astype(np.uint8)
-
-        # Case 1: Epi-fluorescence -> FPbase SpectralChannelMixer
-        if has_epi_dev and epi_on:
-            mixer = self._get_spectral_mixer()
-            state_key = (
-                int(self._step_count),
-                round(float(self.time), 6),
-                round(float(origin[0]), 4),
-                round(float(origin[1]), 4),
-                shape,
-                round(float(scale), 6),
-            )
-
-            def _render_raw_fluo(mode_id: int) -> np.ndarray:
-                raw = self.renderer.render(
-                    self._cells, mode_id, origin, scale, shape, sim_time=self.time
+        if "EpiLED" in sd:
+            epi = sd.get("EpiLED") or {}
+            epi_label = epi.get("label") or epi.get("Label") or "Off"
+            epi_power = float(epi.get("power", 100.0)) / 100.0
+            fw = sd.get("Filter Wheel") or {}
+            fw_label = fw.get("label") or fw.get("Label") or "Open"
+            if epi_label == "BLUE" and fw_label == "Open" and epi_power > 0.0:
+                self.mode = 3
+                return self._render_cyan_stim(
+                    mask, exposure, float(intensity) * epi_power
                 )
-                return np.maximum(
-                    raw.astype(np.float32) - np.float32(self.renderer.FLUO_BG),
-                    np.float32(0.0),
-                )
-
-            raw_mixed = mixer.mix(
-                epi_label,
-                fw_label,
-                self.get_sample_fluorophores(),
-                state_key=state_key,
-                render_fn=_render_raw_fluo,
-                shape=shape,
-                power=epi_power,
-                bleedthrough=bool(self._spectral_bleedthrough),
-            )
-            if not mixer.last_weights:
-                return np.clip(raw_mixed, 0.0, 255.0).astype(np.uint8)
-
-            gain = max(0.0, (float(exposure) / 50.0) * float(intensity) * float(b * b))
-            if gain <= 0.0:
-                return np.clip(mixer.render_dark_frame(shape), 0.0, 255.0).astype(np.uint8)
-
-            f_img = raw_mixed.astype(np.float32, copy=False)
-            sigma = (0.58 * (scale ** 0.5) + abs(defocus)) / float(b)
-            if sigma > 0.05:
-                f_img = cv2.GaussianBlur(f_img, (0, 0), sigma)
-            f_img = f_img + np.float32(0.07) * blur(f_img, 7.0 * scale)
-
-            engine = self._get_transmitted_engine()
-            vig = engine._vignette(shape[0], shape[1], 0.08)
-            sig = f_img * (vig * np.float32(gain))
-            sigma_map = np.sqrt(
-                np.maximum(sig, np.float32(0.0)) * np.float32(0.15)
-                + np.float32(mixer.read_sigma ** 2)
-            )
-            noise = self._spectral_rng.standard_normal(shape, dtype=np.float32) * sigma_map
-            out_img = sig + np.float32(mixer.pedestal) + noise
-            return np.clip(out_img, 0.0, 255.0).astype(np.uint8)
-
-        # Case 2: Transmitted-light condenser -> Unified TransmittedOpticsEngine
-        if tx_on and not epi_on:
-            fields = self._render_transmitted_fields(shape=shape, scale=scale)
-            modality = (
-                cond.get("label")
-                or cond.get("Label")
-                or self._default_transmitted_modality
-            )
-            dic_angle = float(cond.get("dic_angle", 45.0))
-            engine = self._get_transmitted_engine()
-            frame = engine.render(
-                fields,
-                modality=modality,
-                defocus_um=float(self.focal_plane),
-                dic_angle_deg=dic_angle,
-                bg_level=float(self._transmitted_bg_level),
-                illumination_power=tx_power * float(intensity),
-                exposure_scale=(float(exposure) / 50.0) * float(b * b),
-            )
-            return np.clip(frame, 0.0, 255.0).astype(np.uint8)
-
-        return None
+        return super()._try_modular_snap(exposure, intensity)
 
     # ── Imaging ─────────────────────────────────────────────────────────
 
@@ -865,45 +801,24 @@ class OptoErkSim:
         if mask is not None:
             self._handle_mask(mask)
 
-        out = self.sensor_size // b
-        shape = (out, out)
-        scale = self.scale / b
-
-        modular_out = self._try_modular_snap(mask, exposure, intensity, shape, scale, b)
+        modular_out = self._try_modular_snap(exposure, intensity, mask=mask)
         if modular_out is not None:
             return modular_out
 
-        origin = self.view_origin
-        defocus = self.focal_plane * 0.4
-
         if self.mode == 3:
-            # CyanStim: projected SLM light + faint cell reflection
-            faint = self.renderer.render(
-                self._cells, 0, origin, scale, shape, sim_time=self.time
-            )
-            view = faint.astype(np.float32) * 0.05
-            if mask is not None:
-                proj = self.slm_on_sensor(mask)
-                if proj.shape != shape:
-                    proj = cv2.resize(proj, shape, interpolation=cv2.INTER_AREA)
-                view += proj.astype(np.float32) * (200.0 / 255.0)
-            return self._optics[3].apply(
-                np.clip(view, 0, 255).astype(np.uint8),
-                exposure=exposure,
-                intensity=intensity,
-                defocus=defocus,
-                scale=scale,
-                binning=b,
-            )
+            return self._render_cyan_stim(mask, exposure, intensity)
 
+        out = self.sensor_size // b
+        shape = (out, out)
+        scale = self.scale / b
         view = self.renderer.render(
-            self._cells, self.mode, origin, scale, shape, sim_time=self.time
+            self._cells, self.mode, self.view_origin, scale, shape, sim_time=self.time
         )
         return self._optics[self.mode].apply(
             view,
             exposure=exposure,
             intensity=intensity,
-            defocus=defocus,
+            defocus=self.focal_plane * 0.4,
             scale=scale,
             binning=b,
         )

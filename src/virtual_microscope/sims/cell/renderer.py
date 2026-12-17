@@ -19,6 +19,10 @@ from .chromatin import (
     draw_condensed_chromatin_polar,
 )
 from .apoptosis import draw_apoptosis_phase
+from virtual_microscope.pipeline.image_utils import (
+    fast_blur as _fast_blur,
+    make_periodic_tile as _make_periodic_tile,
+)
 
 # Contour upsampling resolution (number of polygon points per cell)
 _SMOOTH_PTS = 72
@@ -31,27 +35,6 @@ _EXPR_MAX = 1.65        # max expression factor encoded into [0, 255] uint8 pain
 _TEX_SIZE = 256         # periodic Fourier-filtered texture tile size (px at 1x)
 
 _W_CACHE: Dict[Tuple[int, int], np.ndarray] = {}
-
-
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast Gaussian blur of a float32 2D image; constant cost for large sigma.
-
-    For large kernels (sigma >= 4 px), downsamples by a power-of-two factor
-    using INTER_AREA, blurs at reduced resolution, and upsamples back.
-    """
-    if sigma <= 0.25:
-        return img
-    if sigma < 4.0:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape[:2]
-    k = 1 << int(np.log2(sigma / 2.0))
-    while k > 1 and (w % k or h % k):
-        k >>= 1
-    if k <= 1:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
 def _interp_matrix(nv: int, npts: int) -> np.ndarray:
@@ -109,16 +92,6 @@ def _paint_values(canvas: np.ndarray, polys: List[np.ndarray],
         if k == 0:
             continue
         cv2.fillPoly(canvas, [poly], int(round(k * 255 / bins)), lineType=cv2.LINE_AA)
-
-
-def _make_periodic_tile(size: int, sigma_px: float, seed: int) -> np.ndarray:
-    """Create a zero-mean, unit-variance periodic Gaussian-filtered noise tile."""
-    rng = np.random.default_rng(seed)
-    k = np.fft.fftfreq(size)
-    g = np.exp(-2.0 * (np.pi * sigma_px) ** 2 * (k[:, None] ** 2 + k[None, :] ** 2))
-    tile = np.real(np.fft.ifft2(np.fft.fft2(rng.standard_normal((size, size))) * g))
-    tile = (tile - tile.mean()) / max(float(tile.std()), 1e-6)
-    return tile.astype(np.float32)
 
 
 def _make_anisotropic_tile(

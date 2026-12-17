@@ -234,15 +234,8 @@ class SpermSim(SimBase):
 
     def _viewport_params(self) -> tuple[tuple[float, float], float, tuple[int, int]]:
         """World origin, px-per-world-px scale, and output (H, W) for active FOV."""
-        out_w, out_h = self.viewport_width, self.viewport_height
-        fov_world = float(self._FOV_MAP.get(self.current_objectiv, min(512, self.width)))
-        cx_world = float(int(self.camera_offset[0] + self._drift_accumulator[0]) + out_w // 2)
-        cy_world = float(int(self.camera_offset[1] + self._drift_accumulator[1]) + out_h // 2)
-        half = fov_world * 0.5
-        x0 = max(0.0, min(cx_world - half, float(self.width) - fov_world))
-        y0 = max(0.0, min(cy_world - half, float(self.height) - fov_world))
-        scale = out_w / fov_world
-        return (x0, y0), scale, (out_h, out_w)
+        vb = self._viewport_bounds(clamp=True, snap_int=True)
+        return (vb.x0, vb.y0), vb.scale, (vb.out_h, vb.out_w)
 
     def _render_transmitted_fields(self):
         """Return viewport-space physical OpticalPathField for unified condenser optics."""

@@ -1092,13 +1092,10 @@ class CardioSim(SimBase):
 
     def _temp_rate_factor(self) -> float:
         """Beating-rate multiplier (Q10 ≈ 2.5 around 37°C)."""
-        temp = self._get_temperature()
-        if temp < 15.0:
-            return 0.05
-        factor = 2.5 ** ((temp - 37.0) / 10.0)
-        if temp > 42.0:
-            factor *= max(0.1, 1.0 - (temp - 42.0) * 0.3)
-        return float(factor)
+        return self._temp_q10_factor(
+            q10=2.5, t_ref=37.0, cold_cutoff=15.0, cold_floor=0.05,
+            heat_cutoff=42.0, heat_slope=0.3, heat_floor=0.1,
+        )
 
     def _sync_perfusion_device(self):
         """Couple Perfusion state device (if changed) to cardiac pharmacology."""
@@ -1143,22 +1140,8 @@ class CardioSim(SimBase):
     # ------------------------------------------------------------------
 
     def _viewport_params(self) -> tuple[float, float, float, int, int]:
-        out_w, out_h = self.viewport_width, self.viewport_height
-        obj = self.current_objectiv
-        fov_world = float(self._FOV_MAP.get(obj, min(512, self.width)))
-        cx_world = float(self.camera_offset[0] + self._drift_accumulator[0]) + out_w * 0.5
-        cy_world = float(self.camera_offset[1] + self._drift_accumulator[1]) + out_h * 0.5
-        half = fov_world * 0.5
-        if getattr(self, "_mirror_tile", False):
-            x0 = cx_world - half
-            y0 = cy_world - half
-        else:
-            max_x0 = max(0.0, float(self.width) - fov_world)
-            max_y0 = max(0.0, float(self.height) - fov_world)
-            x0 = max(0.0, min(cx_world - half, max_x0))
-            y0 = max(0.0, min(cy_world - half, max_y0))
-        scale = out_w / fov_world
-        return x0, y0, scale, out_h, out_w
+        vb = self._viewport_bounds()
+        return vb.x0, vb.y0, vb.scale, vb.out_h, vb.out_w
 
     def _crop_world_array(self, arr: np.ndarray, x0: float, y0: float,
                           fov_world: float, out_w: int, out_h: int,

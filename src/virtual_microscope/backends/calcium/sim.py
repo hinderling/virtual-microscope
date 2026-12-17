@@ -27,6 +27,7 @@ import numpy as np
 from scipy.spatial import Voronoi
 
 from virtual_microscope.base import SimBase
+from virtual_microscope.pipeline.image_utils import fast_blur, make_periodic_tile
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
@@ -43,35 +44,6 @@ _TILE_WORLD_PX = 128
 _TILE_CACHE: dict[int, dict[str, np.ndarray]] = {}
 
 
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast pyramid Gaussian blur for 2D float32 arrays (~O(1) for large sigma)."""
-    if sigma <= 0.25:
-        return img
-    if sigma < 2.2:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape[:2]
-    k = max(2, 1 << int(np.log2(sigma / 1.4)))
-    while k > 1 and (w % k or h % k):
-        k >>= 1
-    if k <= 1:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
-
-
-def _make_periodic_tile(n: int, sigma_px: float,
-                        rng: np.random.Generator) -> np.ndarray:
-    """Zero-mean unit-std periodic 2D Gaussian-filtered Fourier noise tile."""
-    k = np.fft.fftfreq(n)
-    g = np.exp(-2.0 * (np.pi * sigma_px) ** 2 * (k[:, None] ** 2 + k[None, :] ** 2))
-    raw = np.real(np.fft.ifft2(np.fft.fft2(rng.standard_normal((n, n))) * g))
-    std = float(raw.std())
-    if std > 1e-6:
-        raw = (raw - float(raw.mean())) / std
-    return raw.astype(np.float32)
-
-
 def _get_texture_tiles(internal_scale: int) -> dict[str, np.ndarray]:
     """Return cached 2×2-tiled periodic Fourier noise fields for this scale."""
     s = max(1, int(internal_scale))
@@ -83,13 +55,13 @@ def _get_texture_tiles(internal_scale: int) -> dict[str, np.ndarray]:
     bn = _TILE_WORLD_PX * base_res  # 256
     rng = np.random.default_rng(717103)
 
-    t_fine = _make_periodic_tile(bn, 0.85 * base_res, rng)
-    t_med = _make_periodic_tile(bn, 2.8 * base_res, rng)
-    t_er_c = _make_periodic_tile(bn, 1.7 * base_res, rng)
-    t_er_f = _make_periodic_tile(bn, 0.65 * base_res, rng)
+    t_fine = make_periodic_tile(bn, 0.85 * base_res, rng)
+    t_med = make_periodic_tile(bn, 2.8 * base_res, rng)
+    t_er_c = make_periodic_tile(bn, 1.7 * base_res, rng)
+    t_er_f = make_periodic_tile(bn, 0.65 * base_res, rng)
     t_er = 0.58 * t_er_c + 0.42 * t_er_f
     t_er = ((t_er - t_er.mean()) / max(float(t_er.std()), 1e-6)).astype(np.float32)
-    t_mem = _make_periodic_tile(bn, 2.2 * base_res, rng)
+    t_mem = make_periodic_tile(bn, 2.2 * base_res, rng)
 
     n = _TILE_WORLD_PX * s
     interp = cv2.INTER_AREA if s < base_res else cv2.INTER_LINEAR
@@ -893,7 +865,7 @@ class CalciumSim(SimBase):
                     for p, anc in zip(polys_i, anchors)
                 ]
                 cv2.fillPoly(dome_u8, scaled, lv, lineType=cv2.LINE_AA)
-        T = _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 2.4 * s)
+        T = fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 2.4 * s)
         self._dome_full = T
 
         # ── 2. Organic oval nuclei + crisp dark nucleoli (shared across channels!) ──
@@ -928,7 +900,7 @@ class CalciumSim(SimBase):
         nm_u8 = np.zeros((h, w), dtype=np.uint8)
         cv2.fillPoly(nm_u8, nuc_polys_i, 200, lineType=cv2.LINE_AA)
         cv2.fillPoly(nm_u8, inner_nuc_i, 255, lineType=cv2.LINE_AA)
-        nm = _fast_blur(nm_u8.astype(np.float32) * (1.0 / 255.0), 0.70 * s)
+        nm = fast_blur(nm_u8.astype(np.float32) * (1.0 / 255.0), 0.70 * s)
         np.minimum(nm, 1.0, out=nm)
         self._nuc_mask = nm
 
@@ -960,7 +932,7 @@ class CalciumSim(SimBase):
                     float(e_deg), 0.0, 360.0,
                     val, -1, lineType=cv2.LINE_AA, shift=2,
                 )
-        nucleoli = _fast_blur(nucleoli_u8.astype(np.float32) * (1.0 / 255.0), 0.44 * s)
+        nucleoli = fast_blur(nucleoli_u8.astype(np.float32) * (1.0 / 255.0), 0.44 * s)
         self._nucleoli_mask = nucleoli
 
         # ── 3. Per-cell anchored Fourier textures ──
@@ -988,8 +960,8 @@ class CalciumSim(SimBase):
             jc[:, -b:] = 0
 
         j_mod = np.clip(0.72 + 0.40 * mem_mod, 0.38, 1.38)
-        halo_field = _fast_blur(junc_halo_u8.astype(np.float32) * (1.0 / 255.0), 1.25 * s) * j_mod
-        seam_field = _fast_blur(junc_seam_u8.astype(np.float32) * (1.0 / 255.0), 0.40 * s)
+        halo_field = fast_blur(junc_halo_u8.astype(np.float32) * (1.0 / 255.0), 1.25 * s) * j_mod
+        seam_field = fast_blur(junc_seam_u8.astype(np.float32) * (1.0 / 255.0), 0.40 * s)
         self._halo_field = halo_field
         self._seam_field = seam_field
 
@@ -1007,26 +979,26 @@ class CalciumSim(SimBase):
             for p, c in zip(nuc_polys_f, nuc_centers_i)
         ]
         cv2.fillPoly(peri_u8, peri_polys_i, 255, lineType=cv2.LINE_AA)
-        peri_ring = _fast_blur(peri_u8.astype(np.float32) * (1.0 / 255.0), 1.5 * s)
+        peri_ring = fast_blur(peri_u8.astype(np.float32) * (1.0 / 255.0), 1.5 * s)
         peri_ring *= np.clip(1.0 - nm * 1.35, 0.0, 1.0)
         bf -= 26.0 * np.clip(cyto_fine - 0.80, 0.0, None) * peri_ring
         bf += 28.0 * np.clip(-cyto_fine - 1.40, 0.0, None) * peri_ring
 
         # Translucent lighter oval nuclei + thin dark nuclear envelope rim + crisp dark nucleoli
         bf += (28.0 + 4.0 * cyto_med) * nm
-        nuc_env = _fast_blur(nm, 0.95 * s) - nm
+        nuc_env = fast_blur(nm, 0.95 * s) - nm
         np.clip(nuc_env, 0.0, None, out=nuc_env)
         bf -= 48.0 * nuc_env
         bf -= 58.0 * nucleoli * np.clip(nm * 1.6, 0.0, 1.0)
 
         # Physical optical-path phase halo blur(T) - T + delicate luminous junctional fringe & fine seam
-        opt_halo = _fast_blur(T, 1.9 * s) - T
+        opt_halo = fast_blur(T, 1.9 * s) - T
         bf += 58.0 * np.clip(opt_halo, 0.0, None)
         bf += 72.0 * halo_field
         bf -= 34.0 * seam_field * np.clip(0.80 + 0.25 * mem_mod, 0.55, 1.25)
 
         # Gentle overall optical softness
-        bf = _fast_blur(bf, 0.32 * s)
+        bf = fast_blur(bf, 0.32 * s)
         self._bf_base_full = np.clip(bf, 18.0, 245.0).astype(np.float32)
 
         # ── 5b. Bake physical transmitted optical fields (OPD, absorb, scatter) ──
@@ -1147,7 +1119,7 @@ class CalciumSim(SimBase):
             val = int(round(np.clip(self._dye_loading[i], 0.0, 1.15) * 145))
             if 0 <= gx < w and 0 <= gy < h:
                 cv2.circle(golgi_u8, (int(round(gx)), int(round(gy))), gr, val, -1, cv2.LINE_AA)
-        img += 0.085 * _fast_blur(golgi_u8.astype(np.float32), 2.0 * s)
+        img += 0.085 * fast_blur(golgi_u8.astype(np.float32), 2.0 * s)
 
         # Glowing organic shared cell-cell junctions (warped Voronoi ridges)
         junc_u8 = np.zeros((h, w), dtype=np.uint8)
@@ -1190,7 +1162,7 @@ class CalciumSim(SimBase):
             for vx, vy in tri_warped:
                 if 0 <= vx < self.width and 0 <= vy < self.height:
                     cv2.circle(tri_u8, (int(round(vx * s)), int(round(vy * s))), vr, 255, -1, cv2.LINE_AA)
-            tri_glow = _fast_blur(tri_u8.astype(np.float32) * (1.0 / 255.0), 1.05 * s)
+            tri_glow = fast_blur(tri_u8.astype(np.float32) * (1.0 / 255.0), 1.05 * s)
 
         # Suppress artificial outer canvas border lines
         b = max(2, int(round(1.20 * s)))
@@ -1202,8 +1174,8 @@ class CalciumSim(SimBase):
         # Organic beaded micro-cluster modulation + PSF softening + widefield bloom
         j_mod = np.clip(0.82 + 0.34 * self._mem_mod_cache, 0.50, 1.38)
         junc_f = junc_u8.astype(np.float32) * j_mod + 62.0 * tri_glow
-        junc_soft = 1.16 * _fast_blur(junc_f, 0.52 * s)
-        junc_bloom = 0.22 * _fast_blur(junc_f, 4.0 * s)
+        junc_soft = 1.16 * fast_blur(junc_f, 0.52 * s)
+        junc_bloom = 0.22 * fast_blur(junc_f, 4.0 * s)
 
         img += junc_soft + junc_bloom
         self._ecad_full = np.clip(img, 0.0, 255.0).astype(np.uint8)
@@ -1318,13 +1290,7 @@ class CalciumSim(SimBase):
 
     def _temp_rate_factor(self) -> float:
         """Temperature-dependent rate scaling for calcium dynamics (Q10 ≈ 2.0)."""
-        temp = self._get_temperature()
-        if temp < 10:
-            return 0.05
-        factor = 2.0 ** ((temp - 37.0) / 10.0)
-        if temp > 42:
-            factor *= max(0.05, 1.0 - (temp - 42.0) * 0.3)
-        return factor
+        return self._temp_q10_factor()
 
     def step(self, dt: float = 1.0):
         """Advance simulation smoothly, scaling PDE steps proportional to dt."""
@@ -1700,7 +1666,7 @@ class CalciumSim(SimBase):
 
         # Two-scale widefield optical bloom (near glow + broad out-of-focus haze)
         near_sigma = max(1.5, 3.6 * px_per_w)
-        near_bloom = _fast_blur(img_f, near_sigma)
+        near_bloom = fast_blur(img_f, near_sigma)
         img_f = img_f * 0.83 + near_bloom * 0.21 + bloom_broad * 32.0
 
         return np.clip(img_f, 0.0, 255.0).astype(np.uint8)
@@ -1766,7 +1732,7 @@ class CalciumSim(SimBase):
 
         img_f = self._gcamp_basal_full + (182.0 * blended - 14.0 * rec_field) * self._gcamp_struct_full
         np.maximum(img_f, 3.0, out=img_f)
-        near_bloom = _fast_blur(img_f, 3.6 * self.internal_scale)
+        near_bloom = fast_blur(img_f, 3.6 * self.internal_scale)
         img_f = img_f * 0.83 + near_bloom * 0.21 + bloom_up * 32.0
         u8 = np.clip(img_f, 0.0, 255.0).astype(np.uint8)
         return cv2.cvtColor(u8, cv2.COLOR_GRAY2BGR)
@@ -1778,26 +1744,10 @@ class CalciumSim(SimBase):
 
     # ── Modular Rig Optics Hooks ──
 
-    def _crop_tx_field(self, arr_full: np.ndarray, x0: int, y0: int,
-                       fov_int: int, out_w: int, out_h: int) -> np.ndarray:
+    def _crop_tx_field(self, arr_full: np.ndarray, x0: int = 0, y0: int = 0,
+                       fov_int: int = 0, out_w: int = 0, out_h: int = 0) -> np.ndarray:
         """Crop a full internal-resolution float32 physical field with _mirror_tile support."""
-        if getattr(self, "_mirror_tile", False) and (
-            x0 < 0 or y0 < 0 or x0 + fov_int > self._iw or y0 + fov_int > self._ih
-        ):
-            crop = self._mirror_slice(arr_full, x0, y0, fov_int).copy()
-        else:
-            x1 = min(self._iw, x0 + fov_int)
-            y1 = min(self._ih, y0 + fov_int)
-            crop = arr_full[y0:y1, x0:x1].copy()
-        if crop.shape[0] < fov_int or crop.shape[1] < fov_int:
-            padded = np.zeros((fov_int, fov_int), dtype=np.float32)
-            padded[:crop.shape[0], :crop.shape[1]] = crop
-            crop = padded
-        if crop.shape[0] > out_h or crop.shape[1] > out_w:
-            return cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_AREA)
-        if crop.shape[0] < out_h or crop.shape[1] < out_w:
-            return cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-        return crop
+        return self._crop_float_field(arr_full, scale=self.internal_scale)
 
     def _render_transmitted_fields(self) -> OpticalPathField:
         """Return viewport-space physical OpticalPathField for unified condenser optics."""

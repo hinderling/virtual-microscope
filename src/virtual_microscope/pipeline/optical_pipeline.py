@@ -27,6 +27,7 @@ import numpy as np
 import cv2
 from scipy.ndimage import map_coordinates
 from virtual_microscope.pipeline.debris_overlay import add_debris
+from virtual_microscope.pipeline.image_utils import hot_pixels, vignette_map
 
 
 def apply_spectral_bleed(observer_clean: np.ndarray,

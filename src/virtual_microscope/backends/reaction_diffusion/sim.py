@@ -19,46 +19,10 @@ Usage via SimulationBridge:
 import numpy as np
 import cv2
 from virtual_microscope.base import SimBase
+from virtual_microscope.pipeline.image_utils import fast_blur, hot_pixels, vignette_map
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
-
-
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast Gaussian blur for float32 2D images using power-of-two downsampling
-    for large sigma (keeps widefield bloom and heavy Z-defocus sub-millisecond).
-    """
-    if sigma <= 0.3:
-        return img
-    if sigma < 4.0:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape[:2]
-    k = 1 << int(np.log2(sigma / 2.0))
-    while k > 1 and (w % k or h % k):
-        k >>= 1
-    if k > 1:
-        small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
-        small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-        return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
-    return cv2.GaussianBlur(img, (0, 0), sigma)
-
-
-# Camera hot pixels are a fixed physical property of the sCMOS sensor,
-# shared across all channels and cached by viewport shape.
-_HOT_SEED = 20260924
-_HOT_FRACTION = 1.5e-4
-_hot_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
-
-
-def _hot_pixels(shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
-    """Return (flat_indices, amplitude_at_50ms) for camera dark-current hot pixels."""
-    if shape not in _hot_cache:
-        rng = np.random.default_rng(_HOT_SEED + shape[0] * 31 + shape[1])
-        n = max(1, int(_HOT_FRACTION * shape[0] * shape[1]))
-        idx = rng.choice(shape[0] * shape[1], n, replace=False)
-        amp = rng.uniform(10.0, 34.0, n).astype(np.float32)
-        _hot_cache[shape] = (idx, amp)
-    return _hot_cache[shape]
 
 
 class ReactionDiffusionSim(SimBase):
@@ -233,7 +197,6 @@ class ReactionDiffusionSim(SimBase):
         self._vl = np.empty((h + 2, w + 2), dtype=np.float32)
         self._v2 = np.empty((h, w), dtype=np.float32)
         self._uvv = np.empty((h, w), dtype=np.float32)
-        self._vignette_cache: dict[tuple[int, int, int], np.ndarray] = {}
 
         # Optical pipelines per channel (kept for SimBase hooks: photobleaching,
         # objective chromatic metadata, _all_pipelines(), etc.)
@@ -290,12 +253,12 @@ class ReactionDiffusionSim(SimBase):
         # Multi-scale smooth periodic-friendly mottle (low, medium, fine)
         c_lo = rng.standard_normal((max(4, h // 32), max(4, w // 32)), dtype=np.float32)
         m_lo = cv2.resize(c_lo, (w, h), interpolation=cv2.INTER_CUBIC)
-        m_lo = _fast_blur(m_lo, 22.0)
+        m_lo = fast_blur(m_lo, 22.0)
         m_lo /= max(float(m_lo.std()), 1e-6)
 
         c_mid = rng.standard_normal((max(8, h // 8), max(8, w // 8)), dtype=np.float32)
         m_mid = cv2.resize(c_mid, (w, h), interpolation=cv2.INTER_LINEAR)
-        m_mid = _fast_blur(m_mid, 5.5)
+        m_mid = fast_blur(m_mid, 5.5)
         m_mid /= max(float(m_mid.std()), 1e-6)
 
         m_fine = rng.standard_normal((h, w), dtype=np.float32)
@@ -577,10 +540,9 @@ class ReactionDiffusionSim(SimBase):
 
         Arrhenius-like scaling. Reference at 25°C, Q10 ~ 2.0.
         """
-        temp = self._get_temperature()
-        if temp < 5:
-            return 0.1
-        return 2.0 ** ((temp - 25) / 10.0)
+        return self._temp_q10_factor(
+            q10=2.0, t_ref=25.0, cold_cutoff=5.0, cold_floor=0.1, heat_cutoff=None
+        )
 
     def _advance_pde(self, dt: float) -> None:
         """Advance PDE cleanly proportional to ``dt`` without quantization jumps.
@@ -706,7 +668,7 @@ class ReactionDiffusionSim(SimBase):
         base = 182.0 - smooth_d * 112.0
 
         # Subtle isotropic Zernike phase-contrast halo around optical-path edges
-        halo = _fast_blur(smooth_d, 1.8) - _fast_blur(smooth_d, 6.5)
+        halo = fast_blur(smooth_d, 1.8) - fast_blur(smooth_d, 6.5)
         base += np.clip(halo * 20.0, -11.0, 11.0)
 
         # World-space supported lipid bilayer micro-grain & stationary vesicles
@@ -828,22 +790,6 @@ class ReactionDiffusionSim(SimBase):
 
     # ── Authentic Fast Microscope Optics & sCMOS Sensor Stage ──
 
-    def _vignette_map(self, mode: int, shape: tuple[int, int]) -> np.ndarray:
-        """Cached off-center widefield/TIRF illumination vignetting map."""
-        key = (mode, shape[0], shape[1])
-        if key not in self._vignette_cache:
-            cfg = self._CHANNEL_OPTICS.get(mode, self._CHANNEL_OPTICS[0])
-            vig = cfg["vignette"]
-            cx, cy = cfg["vignette_center"]
-            h, w = shape
-            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-            r2 = (((xx - w * 0.5) / (w * 0.5) - cx) ** 2
-                  + ((yy - h * 0.5) / (h * 0.5) - cy) ** 2)
-            self._vignette_cache[key] = np.clip(
-                1.0 - vig * r2, 0.35, 1.05
-            ).astype(np.float32)
-        return self._vignette_cache[key]
-
     def _apply_optics_and_sensor(
         self,
         viewport: np.ndarray,
@@ -910,7 +856,7 @@ class ReactionDiffusionSim(SimBase):
 
         sigma = cfg["psf_sigma"] * (mag_scale ** 0.5) * psf_mult + defocus_sigma
         if sigma > 0.05:
-            f = _fast_blur(f, sigma)
+            f = fast_blur(f, sigma)
 
         # Widefield out-of-focus optical bloom (fast pyramid blur)
         b_near = cfg["bloom_near"]
@@ -919,11 +865,11 @@ class ReactionDiffusionSim(SimBase):
             scale_root = mag_scale ** 0.5
             glow = np.zeros_like(f)
             if b_near > 0.0:
-                glow += np.float32(b_near) * _fast_blur(
+                glow += np.float32(b_near) * fast_blur(
                     f, cfg["bloom_near_sigma"] * scale_root
                 )
             if b_far > 0.0:
-                glow += np.float32(b_far) * _fast_blur(
+                glow += np.float32(b_far) * fast_blur(
                     f, cfg["bloom_far_sigma"] * scale_root
                 )
             # Keep peak energy luminous while giving glowing wave fronts soft bloom
@@ -935,10 +881,21 @@ class ReactionDiffusionSim(SimBase):
         f *= np.float32(gain)
 
         # Off-center widefield / TIRF illumination vignetting
-        f *= self._vignette_map(mode, f.shape[:2])
+        h, w = f.shape[:2]
+        f *= vignette_map(
+            (h, w),
+            strength=cfg["vignette"],
+            center=cfg["vignette_center"],
+            clip=(0.35, 1.05),
+        )
 
         # sCMOS camera dark-current hot pixels (scale with exposure) & baseline offset
-        idx, amp = _hot_pixels(f.shape[:2])
+        idx, amp = hot_pixels(
+            (h, w),
+            seed=20260924 + h * 31 + w,
+            intensity=(10.0, 34.0),
+            fraction=1.5e-4,
+        )
         f.reshape(-1)[idx] += amp * np.float32(max(0.0, exposure_eff) / 50.0)
         f += np.float32(cfg["offset"])
 

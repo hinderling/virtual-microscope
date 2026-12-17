@@ -248,15 +248,8 @@ class DictyosteliumSim(SimBase):
 
     def _viewport_params(self) -> tuple[tuple[float, float], float, tuple[int, int]]:
         """World origin, px-per-world-px scale, and output (H, W) with exact XY pan."""
-        out_w, out_h = int(self.viewport_width), int(self.viewport_height)
-        fov_world = float(self._FOV_MAP.get(self.current_objectiv, min(512, self.width)))
-        cx_world = float(self.camera_offset[0] + self._drift_accumulator[0]) + out_w * 0.5
-        cy_world = float(self.camera_offset[1] + self._drift_accumulator[1]) + out_h * 0.5
-        half = fov_world * 0.5
-        x0 = max(0.0, min(cx_world - half, float(self.width) - fov_world))
-        y0 = max(0.0, min(cy_world - half, float(self.height) - fov_world))
-        scale = out_w / fov_world
-        return (x0, y0), scale, (out_h, out_w)
+        vb = self._viewport_bounds(clamp=True)
+        return (vb.x0, vb.y0), vb.scale, (vb.out_h, vb.out_w)
 
     def _crop_fov(self, full: np.ndarray) -> np.ndarray:
         """Pass viewport-sized renders through without redundant crop/resize."""
@@ -365,13 +358,11 @@ class DictyosteliumSim(SimBase):
     # ── Temperature ──
 
     def _temp_rate_factor(self) -> float:
-        temp = self._temperature
-        if temp < 10:
-            return 0.1
-        factor = 2.0 ** ((temp - 22) / 10.0)
-        if temp > 30:
-            factor *= max(0.1, 1.0 - (temp - 30) * 0.15)
-        return factor
+        return self._temp_q10_factor(
+            q10=2.0, t_ref=22.0, cold_cutoff=10.0, cold_floor=0.1,
+            heat_cutoff=30.0, heat_slope=0.15, heat_floor=0.1,
+            temp=self._temperature,
+        )
 
     def _apply_slm_excitation(self, dt: float = 1.0):
         """Excite cells under SLM illumination (bPAC optogenetics).

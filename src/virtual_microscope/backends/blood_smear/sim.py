@@ -40,26 +40,14 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from virtual_microscope.base import SimBase
+from virtual_microscope.pipeline.image_utils import (
+    fast_blur,
+    rgb_to_beer_lambert_absorb,
+    vignette_map,
+)
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
-
-
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast Gaussian blur for 2D or 3D float32 arrays (pyramid for large sigma)."""
-    if sigma <= 0.25:
-        return img
-    if sigma < 4.0:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape[:2]
-    k = 1 << int(np.log2(sigma / 2.0))
-    while k > 1 and (w % k or h % k):
-        k >>= 1
-    if k <= 1:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
 def _smooth_noise_field(
@@ -255,7 +243,6 @@ class BloodSmearSim(SimBase):
         self._grid_x, self._grid_y = np.meshgrid(g_lin, g_lin)
 
         # Caches
-        self._vignette_cache: dict[tuple[int, int], np.ndarray] = {}
         self._viewport_cache: dict[tuple, np.ndarray] = {}
         self._rbc_stamp_cache: dict[tuple, np.ndarray] = {}
         self._bf_full_cache: np.ndarray | None = None
@@ -615,17 +602,8 @@ class BloodSmearSim(SimBase):
 
     def _viewport_world_bounds(self) -> tuple[float, float, float, float]:
         """Return (x0, y0, fov_world, scale_px_per_world) for active objective & stage."""
-        obj = self.current_objectiv
-        fov_world = float(self._FOV_MAP.get(obj, min(512, self.width)))
-        out_w = float(self.viewport_width)
-        scale = out_w / fov_world
-
-        cx_world = float(self.camera_offset[0] + self._drift_accumulator[0]) + self.viewport_width * 0.5
-        cy_world = float(self.camera_offset[1] + self._drift_accumulator[1]) + self.viewport_height * 0.5
-        half = fov_world * 0.5
-        x0 = cx_world - half
-        y0 = cy_world - half
-        return x0, y0, fov_world, scale
+        vb = self._viewport_bounds(clamp=False)
+        return vb.x0, vb.y0, vb.fov_world, vb.scale
 
     # ── RBC Beer-Lambert transmittance rendering ─────────────────────────
 
@@ -1775,17 +1753,6 @@ class BloodSmearSim(SimBase):
 
     # ── Optics, Z-defocus, exposure & fast CMOS sensor noise ─────────────
 
-    def _vignette_map(self, h: int, w: int) -> np.ndarray:
-        """Cached subtle off-center Köhler brightfield vignetting map."""
-        key = (h, w)
-        vig = self._vignette_cache.get(key)
-        if vig is None:
-            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-            r2 = ((xx - w * 0.5) / (w * 0.5) - 0.06) ** 2 + ((yy - h * 0.5) / (h * 0.5) + 0.05) ** 2
-            vig = np.clip(1.0 - 0.058 * r2, 0.78, 1.0).astype(np.float32)
-            self._vignette_cache[key] = vig
-        return vig
-
     def _sample_noise(self, shape: tuple[int, ...]) -> np.ndarray:
         """Fast stochastic Gaussian noise slice from preallocated pool (~0.1 ms)."""
         h, w = shape[0], shape[1]
@@ -1809,7 +1776,7 @@ class BloodSmearSim(SimBase):
         sigma = min((dz - half_dof) * blur_scale, 28.0)
         if sigma < 0.25:
             return img
-        return _fast_blur(img, sigma)
+        return fast_blur(img, sigma)
 
     def _apply_exposure(self, viewport: np.ndarray, exposure: float, intensity: float) -> np.ndarray:
         """Linear (exposure / 50.0) * intensity scaling."""
@@ -1832,7 +1799,7 @@ class BloodSmearSim(SimBase):
             return out.astype(np.uint8)
 
         h, w = viewport.shape[:2]
-        vig = self._vignette_map(h, w)
+        vig = vignette_map((h, w), strength=0.058, center=(0.06, -0.05), clip=(0.78, 1.0))
         if viewport.ndim == 3:
             f = viewport * (np.float32(scale) * vig[:, :, None])
         else:
@@ -1858,15 +1825,13 @@ class BloodSmearSim(SimBase):
 
         rgb = self._render_viewport(0).astype(np.float32, copy=False)
         bg_max = float(np.max(self._bg_color))
-        rgb_absorb = (-np.log(np.clip(rgb / bg_max, 0.03, 1.0)) / 0.85).astype(np.float32)
+        rgb_absorb = rgb_to_beer_lambert_absorb(rgb, bg_max)
 
         # Physical unstained optical path difference:
         # Hemoglobin Beer-Lambert attenuation tracks exact biconcave RBC thickness
         # (including central pallor, sickle, target, rouleaux, and spherocytes).
         bg_mean = float(np.mean(self._bg_color))
-        od_luma = np.maximum(
-            -np.log(np.clip(rgb.mean(axis=2) / bg_mean, 0.03, 1.0)), 0.0
-        ).astype(np.float32)
+        od_luma = rgb_to_beer_lambert_absorb(rgb.mean(axis=2), bg_mean, divisor=1.0)
         opd = np.clip(od_luma * np.float32(3.2), 0.0, 1.05).astype(np.float32)
         absorb = np.clip(od_luma * np.float32(0.24), 0.0, 0.40).astype(np.float32)
         scatter = np.zeros((out_h, out_w), dtype=np.float32)

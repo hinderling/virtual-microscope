@@ -6,34 +6,13 @@ import numpy as np
 from virtual_microscope._showcase_utils import (
     composite_add,
     snap_channel,
+    tint_fluorescence,
     to_gray,
 )
 
 # Realistic epifluorescence display LUTs (matching voronoi showcase)
 _DAPI_CYAN = (40, 185, 255)
 _ECAD_MAGENTA = (245, 45, 215)
-
-
-def _tint_fluorescence(
-    img: np.ndarray,
-    color: tuple[int, int, int],
-    phigh: float = 99.7,
-) -> np.ndarray:
-    """Map bright-on-dark epifluorescence sensor data directly to an RGB LUT.
-
-    Clips only the tiny camera dark-current pedestal so the bare cell-free
-    wound gap remains pure near-black while chromatin-textured nuclei and
-    E-cadherin junctions preserve full optical PSF glow.
-    """
-    f = to_gray(img).astype(np.float32)
-    lo = float(min(9.0, np.percentile(f, 5.0)))
-    hi = float(max(np.percentile(f, phigh), lo + 40.0))
-    norm = np.clip((f - lo) / (hi - lo), 0.0, 1.0)
-    out = np.empty((*f.shape, 3), dtype=np.uint8)
-    out[..., 0] = np.clip(norm * color[0], 0, 255).astype(np.uint8)
-    out[..., 1] = np.clip(norm * color[1], 0, 255).astype(np.uint8)
-    out[..., 2] = np.clip(norm * color[2], 0, 255).astype(np.uint8)
-    return out
 
 
 def _format_phase_contrast(img: np.ndarray) -> np.ndarray:
@@ -86,7 +65,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
 
     # 2 — DAPI nuclear fluorescence (t = 0)
     nuc0 = snap_channel(sim, mode=1, exposure=100.0)
-    img2 = _tint_fluorescence(nuc0, _DAPI_CYAN, phigh=99.7)
+    img2 = tint_fluorescence(nuc0, _DAPI_CYAN, phigh=99.7, lo_cap=9.0)
 
     # 3 — Step forward to show collective sheet migration & leader fronts
     for _ in range(26):
@@ -97,8 +76,8 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     # 4 — DAPI + E-cadherin fluorescence composite after migration
     nuc_mig = snap_channel(sim, mode=1, exposure=100.0)
     mem_mig = snap_channel(sim, mode=2, exposure=100.0)
-    nuc_rgb = _tint_fluorescence(nuc_mig, _DAPI_CYAN, phigh=99.7)
-    mem_rgb = _tint_fluorescence(mem_mig, _ECAD_MAGENTA, phigh=99.7)
+    nuc_rgb = tint_fluorescence(nuc_mig, _DAPI_CYAN, phigh=99.7, lo_cap=9.0)
+    mem_rgb = tint_fluorescence(mem_mig, _ECAD_MAGENTA, phigh=99.7, lo_cap=9.0)
     img4 = composite_add(nuc_rgb, mem_rgb)
 
     return [img1, img2, img3, img4]

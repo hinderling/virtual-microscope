@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 
 from virtual_microscope.base import SimBase
+from virtual_microscope.pipeline.image_utils import vignette_map
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.backends.bacteria.renderer import BacteriaRenderer, fast_blur
@@ -212,7 +213,6 @@ class BacteriaSim(SimBase):
             1: (-0.04, 0.05),
             2: (0.04, 0.04),
         }
-        self._vignette_cache: dict[tuple, np.ndarray] = {}
 
         # Fast viewport-space optical renderer
         self._renderer = BacteriaRenderer(seed=seed, world_size=world_size)
@@ -410,23 +410,17 @@ class BacteriaSim(SimBase):
 
     def _temp_speed_factor(self) -> float:
         """Motility multiplier. E. coli swims fastest at ~37°C."""
-        temp = self._get_temperature()
-        if temp < 8:
-            return 0.05
-        factor = 1.5 ** ((temp - 37) / 10.0)
-        if temp > 40:
-            factor *= max(0.1, 1.0 - (temp - 40) * 0.3)
-        return factor
+        return self._temp_q10_factor(
+            q10=1.5, t_ref=37.0, cold_cutoff=8.0, cold_floor=0.05,
+            heat_cutoff=40.0, heat_slope=0.3, heat_floor=0.1,
+        )
 
     def _temp_growth_factor(self) -> float:
         """Division-rate multiplier. E. coli divides fastest at ~37°C."""
-        temp = self._get_temperature()
-        if temp < 8:
-            return 0.0
-        factor = 2.0 ** ((temp - 37) / 10.0)
-        if temp > 40:
-            factor *= max(0.05, 1.0 - (temp - 40) * 0.4)
-        return factor
+        return self._temp_q10_factor(
+            q10=2.0, t_ref=37.0, cold_cutoff=8.0, cold_floor=0.0,
+            heat_cutoff=40.0, heat_slope=0.4, heat_floor=0.05,
+        )
 
     # ── Cell cycle & physical size helpers ──
 
@@ -1126,18 +1120,6 @@ class BacteriaSim(SimBase):
             scale *= self._brightness_scale_for_active_fluorophore()
         return np.clip(viewport.astype(np.float32) * scale, 0.0, 255.0).astype(np.uint8)
 
-    def _vignette_map(self, h: int, w: int, strength: float,
-                      center: tuple[float, float]) -> np.ndarray:
-        key = (h, w, round(strength, 4), center)
-        vig = self._vignette_cache.get(key)
-        if vig is None:
-            cx, cy = center
-            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-            r2 = ((xx - w * 0.5) / (w * 0.5) - cx) ** 2 + ((yy - h * 0.5) / (h * 0.5) - cy) ** 2
-            vig = np.clip(1.0 - strength * r2, 0.45, 1.0).astype(np.float32)
-            self._vignette_cache[key] = vig
-        return vig
-
     def _apply_channel_optics(
         self,
         viewport: np.ndarray,
@@ -1197,7 +1179,7 @@ class BacteriaSim(SimBase):
             vig_str = float(pipe.vignette_strength)
             if vig_str > 0.0:
                 center = self._vignette_centers.get(self.mode, (0.0, 0.0))
-                f = f * self._vignette_map(h, w, vig_str, center)
+                f = f * vignette_map((h, w), vig_str, center, clip=(0.45, 1.0))
 
         # Linear exposure & illumination intensity scaling
         scale_exp = (exposure_capped / 50.0) * max(0.0, float(intensity))

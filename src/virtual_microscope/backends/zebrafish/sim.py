@@ -33,30 +33,13 @@ import cv2
 import numpy as np
 
 from virtual_microscope.base import SimBase
+from virtual_microscope.pipeline.image_utils import fast_blur as _fast_blur
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 
 # ── Fast optical & spline helpers ────────────────────────────────────────
-
-
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast Gaussian blur using power-of-two downsampling for large sigmas."""
-    if sigma <= 0.3:
-        return img
-    if sigma < 4.0:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape[:2]
-    k = 1 << int(np.log2(sigma / 2.0))
-    while k > 1 and (w // k < 8 or h // k < 8):
-        k >>= 1
-    if k <= 1:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    sw, sh = max(4, w // k), max(4, h // k)
-    small = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
 def _catmull_rom(pts: np.ndarray, samples_per_seg: int = 10,
@@ -2270,75 +2253,9 @@ class ZebrafishSim(SimBase):
             int(self._edema_version),
         )
 
-    def _apply_spectral_optics(
-        self,
-        raw_mixed: np.ndarray,
-        exposure: float,
-        intensity: float,
-        *,
-        is_dark: bool = False,
-    ) -> np.ndarray:
-        """3D-aware spectral optics: only blur mechanical tissue_z drift, preserving 3D Z-slicing."""
-        saved_fp = self.focal_plane
-        try:
-            self.focal_plane = 0.0
-            return super()._apply_spectral_optics(
-                raw_mixed, exposure, intensity, is_dark=is_dark
-            )
-        finally:
-            self.focal_plane = saved_fp
-
-    def _try_modular_snap(
-        self,
-        exposure: float,
-        intensity: float,
-    ) -> np.ndarray | None:
-        """3D-aware modular snap: preserves crisp per-layer 3D Z-focus through zebrafish larva."""
-        sd = self.state_devices
-        has_tx_dev = "TransmittedLED" in sd
-        has_epi_dev = "EpiLED" in sd
-        has_cond_dev = "Condenser" in sd
-        use_tx = bool(self._use_unified_transmitted or has_cond_dev or has_tx_dev)
-        if use_tx:
-            epi = sd.get("EpiLED") or {}
-            epi_label = epi.get("label") or epi.get("Label") or "Off"
-            epi_power = float(epi.get("power", 100.0)) / 100.0
-            epi_on = (epi_label not in ("Off", "", None)) and (epi_power > 0.0)
-            if has_tx_dev:
-                tx = sd.get("TransmittedLED") or {}
-                tx_label = tx.get("label") or tx.get("Label") or "Off"
-                tx_power = float(tx.get("power", 100.0)) / 100.0
-                tx_on = (tx_label not in ("Off", "", None)) and (tx_power > 0.0)
-            elif not has_epi_dev:
-                tx_power = 1.0
-                tx_on = (self.mode == 0)
-            else:
-                tx_power = 0.0
-                tx_on = False
-            if tx_on and not epi_on:
-                fields = self._render_transmitted_fields()
-                cond = sd.get("Condenser") or {}
-                modality = (
-                    cond.get("label")
-                    or cond.get("Label")
-                    or getattr(self, "_default_transmitted_modality", "brightfield")
-                )
-                dic_angle = float(cond.get("dic_angle", 45.0))
-                defocus_um = -float(self.tissue_z)
-                engine = self._get_transmitted_engine()
-                frame = engine.render(
-                    fields,
-                    modality=modality,
-                    defocus_um=defocus_um,
-                    dic_angle_deg=dic_angle,
-                    bg_level=float(getattr(self, "_transmitted_bg_level", 154.0)),
-                    illumination_power=tx_power * float(intensity),
-                    exposure_scale=float(exposure) / 50.0,
-                )
-                frame = self._apply_off_axis_lateral_shift(frame)
-                frame = self._apply_sample_rotation(frame)
-                return np.clip(frame, 0.0, 255.0).astype(np.uint8)
-        return super()._try_modular_snap(exposure, intensity)
+    def _effective_modular_defocus_um(self) -> float:
+        """3D-aware defocus: focal_plane focuses zebrafish Z-layers natively; only tissue_z blurs."""
+        return -float(self.tissue_z)
 
     def _build_gfp_static(self, focal_key, mag):
         """Build cached uint8 static flk1-GFP vasculature + widefield glow

@@ -14,13 +14,17 @@ import numpy as np
 import cv2
 from scipy.spatial import Voronoi
 from virtual_microscope.base import SimBase
+from virtual_microscope.pipeline.image_utils import (
+    fast_blur as _fast_blur,
+    make_periodic_tile as _make_periodic_tile,
+)
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.nuclear_texture import render_textured_nuclei
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 
-# ── Fast optical blur & cached periodic texture tiles ─────────────────────
+# ── Cached periodic texture tiles ─────────────────────────────────────────
 
 _NUC_VERTS = 32
 _NUC_ANGLES = np.linspace(0.0, 2.0 * np.pi, _NUC_VERTS, endpoint=False)
@@ -30,34 +34,6 @@ _NUC_SIN = np.sin(_NUC_ANGLES)
 # Tile side in world pixels; cached per internal_scale (pre-tiled 2x2 for O(1) slices)
 _TILE_WORLD_PX = 128
 _TILE_CACHE: dict[int, dict[str, np.ndarray]] = {}
-
-
-def _fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast pyramid Gaussian blur for 2D float32 arrays (~O(1) for sigma >= 2.2)."""
-    if sigma <= 0.3:
-        return img
-    if sigma < 2.2:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape[:2]
-    k = max(2, 1 << int(np.log2(sigma / 1.4)))
-    while k > 1 and (w % k or h % k):
-        k >>= 1
-    if k <= 1:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    small = cv2.resize(img, (w // k, h // k), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
-
-
-def _make_periodic_tile(n: int, sigma_px: float, rng: np.random.Generator) -> np.ndarray:
-    """Zero-mean unit-std periodic 2D Gaussian-filtered noise tile."""
-    k = np.fft.fftfreq(n)
-    g = np.exp(-2.0 * (np.pi * sigma_px) ** 2 * (k[:, None] ** 2 + k[None, :] ** 2))
-    raw = np.real(np.fft.ifft2(np.fft.fft2(rng.standard_normal((n, n))) * g))
-    std = float(raw.std())
-    if std > 1e-6:
-        raw = (raw - float(raw.mean())) / std
-    return raw.astype(np.float32)
 
 
 def _clip_polygon_to_box(
@@ -1606,39 +1582,6 @@ class VoronoiSim(SimBase):
         np.clip(scatter, 0.0, None, out=scatter)
         return opd, absorb, scatter, tx_scale
 
-    def _crop_tx_field(self, arr: np.ndarray, tx_scale: int) -> tuple[np.ndarray, float]:
-        """Crop a full-world physical field to exact viewport resolution and return (crop, scale)."""
-        ih, iw = arr.shape[:2]
-        out_w, out_h = self.viewport_width, self.viewport_height
-        obj = self.current_objectiv
-        fov_world = self._FOV_MAP.get(obj, min(512, self.width))
-        fov_int = int(round(fov_world * tx_scale))
-
-        cx_world = int(self.camera_offset[0] + self._drift_accumulator[0]) + out_w // 2
-        cy_world = int(self.camera_offset[1] + self._drift_accumulator[1]) + out_h // 2
-        cx_int = int(cx_world * tx_scale)
-        cy_int = int(cy_world * tx_scale)
-
-        half = fov_int // 2
-        x0 = max(0, min(cx_int - half, iw - fov_int))
-        y0 = max(0, min(cy_int - half, ih - fov_int))
-        crop = arr[y0:y0 + fov_int, x0:x0 + fov_int]
-
-        if crop.shape[0] < fov_int or crop.shape[1] < fov_int:
-            padded = np.zeros((fov_int, fov_int), dtype=np.float32)
-            padded[:crop.shape[0], :crop.shape[1]] = crop
-            crop = padded
-
-        if crop.shape[0] > out_h or crop.shape[1] > out_w:
-            crop = cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_AREA)
-        elif crop.shape[0] < out_h or crop.shape[1] < out_w:
-            crop = cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-        else:
-            crop = crop.copy()
-
-        vp_scale = float(out_w) / float(max(fov_world, 1))
-        return crop, vp_scale
-
     def _render_transmitted_fields(self) -> OpticalPathField:
         """Return cached viewport-space OpticalPathField for unified condenser optics."""
         cache_key = (
@@ -1652,14 +1595,14 @@ class VoronoiSim(SimBase):
             opd_full, abs_full, scat_full, tx_scale = self._build_transmitted_fields_full()
             self._tx_fields_cache = (cache_key, (opd_full, abs_full, scat_full, tx_scale))
 
-        opd_vp, vp_scale = self._crop_tx_field(opd_full, tx_scale)
-        abs_vp, _ = self._crop_tx_field(abs_full, tx_scale)
-        scat_vp, _ = self._crop_tx_field(scat_full, tx_scale)
+        opd_vp = self._crop_float_field(opd_full, scale=tx_scale)
+        abs_vp = self._crop_float_field(abs_full, scale=tx_scale)
+        scat_vp = self._crop_float_field(scat_full, scale=tx_scale)
         return OpticalPathField(
             opd=opd_vp,
             absorb=abs_vp,
             scatter=scat_vp,
-            scale=vp_scale,
+            scale=self._viewport_bounds().scale,
         )
 
     def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:

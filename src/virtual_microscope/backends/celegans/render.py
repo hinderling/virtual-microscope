@@ -29,6 +29,8 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from virtual_microscope.pipeline.image_utils import vignette_map
+
 
 # ── Fast optical helpers ─────────────────────────────────────────────────
 
@@ -221,8 +223,7 @@ class CelegansRenderer:
             rng.normal(0.95, 0.15, self._n_muscle_cells + 4), 0.64, 1.26
         ).astype(np.float32)
 
-        # ── Cached vignette maps and fast sensor-noise pool ──
-        self._vignette_cache: dict[tuple[int, int, float], np.ndarray] = {}
+        # ── Fast sensor-noise pool ──
         self._noise_pool = rng.standard_normal((512, 512), dtype=np.float32)
         self._frame_rng = np.random.default_rng(self._seed + 9001)
 
@@ -1124,14 +1125,6 @@ class CelegansRenderer:
 
     # ── Fast Camera Optics (PSF, Vignette, Linear Exposure, sCMOS Noise) ──
 
-    def _vignette_map(self, h: int, w: int, strength: float) -> np.ndarray:
-        key = (h, w, round(strength, 4))
-        if key not in self._vignette_cache:
-            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-            r2 = ((xx - w * 0.5) / (w * 0.5)) ** 2 + ((yy - h * 0.5) / (h * 0.5)) ** 2
-            self._vignette_cache[key] = (1.0 - strength * r2).astype(np.float32)
-        return self._vignette_cache[key]
-
     def apply_fast_optics(
         self,
         frame: np.ndarray,
@@ -1156,7 +1149,7 @@ class CelegansRenderer:
             f = cv2.GaussianBlur(f, (0, 0), psf_sigma)
 
         if vignette > 1e-4:
-            f = f * (self._vignette_map(f.shape[0], f.shape[1], vignette) * scale)
+            f = f * (vignette_map(f.shape[:2], vignette) * scale)
         elif abs(scale - 1.0) > 1e-5:
             f = f * scale
 
