@@ -5,7 +5,7 @@
 A fully simulated microscope platform that generates realistic microscopy images — no hardware required. Each backend simulates a different biological specimen with brightfield, fluorescence, and specialty imaging modes, all compatible with the [pymmcore-plus](https://github.com/pymmcore-plus/pymmcore-plus) device interface. Samples can be perturbed via photo-activation (SLM), temperature shifts, and drug perfusion, making the platform suitable for testing and training closed-loop feedback workflows. See the minimal [feedback control notebook](examples/03_feedback_control.ipynb) for a quick example, or follow the full [NEUBIAS Smart Microscopy Feedback Photomanipulation](https://neubias.github.io/training-resources/smart_microscopy_photomanipulation/index.html) course (and [FARO](https://github.com/pertzlab/faro) for real hardware).
 
 ## Gallery
-**[See the full gallery and description of all 34 backends →](docs/gallery.md)** · **[Transmitted-light optics engine & modular microscopes →](docs/transmitted_optics.md)**
+**[See the full gallery and description of all 34 backends →](docs/gallery.md)** | **[Transmitted-light optics engine & modular microscopes →](docs/transmitted_optics.md)** | **[Multi-well plates & stitching →](docs/wellplates.md)**
 
 <table>
   <tr>
@@ -116,7 +116,7 @@ core.setSLMImage("SLM", mask)          # triggers calcium wave at target
 
 ### Multi-well plates (SBS, Ibidi, `useq`, PyLabRobot)
 
-Any compatible microscopy backend (27 backends — see `list_wellplate_backends()`) can be mounted on a physical multi-well plate via `load_wellplate()`. Unobserved wells burn zero CPU (global clock + lazy on-demand catch-up + LRU cache), while each well spans a continuous multi-FOV arena for tiled scans and closed-loop tracking:
+Any compatible microscopy backend (27 backends, see `list_wellplate_backends()`) can be mounted on a physical multi-well plate via `load_wellplate()`. Unobserved wells burn zero CPU (lazy clock + LRU cache), while each well spans a continuous multi-FOV arena for tiled scans and closed-loop tracking. See [Multi-Well Plates & Multi-FOV Acquisition](docs/wellplates.md) for plate adapters (`useq`, PyLabRobot, Ibidi) and a full-well stitching walkthrough:
 
 ```python
 import useq
