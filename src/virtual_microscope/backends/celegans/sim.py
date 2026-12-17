@@ -48,6 +48,9 @@ class CelegansSim(SimBase):
 
     continuous = True
     _default_temperature = 20.0
+    wellplate_viewport_direct: bool = True
+    wellplate_max_world_um: int = 4096
+    wellplate_step_dt: float = 0.1
 
     def _apply_exposure(self, viewport, exposure, intensity):
         """Linear exposure and intensity scaling: scale = (exposure/50)*intensity.

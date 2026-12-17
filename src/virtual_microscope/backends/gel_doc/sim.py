@@ -302,6 +302,8 @@ class GelDocSim:
 
     instrument_class: str = "gel_doc"
     supports_transmitted: bool = False
+    continuous: bool = False
+    wellplate_supported: bool = False
     sample_capabilities: dict = {
         "instrument_class": "gel_doc",
         "supports_transmitted": False,

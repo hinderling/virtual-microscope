@@ -97,6 +97,7 @@ class ReactionDiffusionSim(SimBase):
     _default_temperature = 25.0
     instrument_class: str = "compound_microscope"
     supports_transmitted: bool = False
+    wellplate_tiling: str | None = "toroidal"
 
     # Preset parameter sets (standard Du=0.21, Dv=0.105).
     # Anchored to Pearson 1993 (Science 261) parameter atlas + xmorphia map.

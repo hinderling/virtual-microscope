@@ -4,9 +4,10 @@ BACKEND_INFO = {
     "description": "Simulates beating cardiomyocytes with calcium transients and arrhythmia. Supports SLM pacing, temperature control, and perfusion.",
     "channels": ["phase-contrast", "GCaMP", "cell-junctions"],
     "continuous": True,
-    "extra_devices": ["SLM", "Temperature", "Perfusion"],
+    "extra_devices": ["SLM", "Temperature", "Perfusion", "RotationStage", "DeformableMirror", "SIMPattern"],
     "specimen": "iPSC-derived cardiomyocytes",
     "modality": "Phase-contrast + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Observe beating cardiomyocytes with calcium transients visualised via "
         "GCaMP. Normal cells beat synchronously; a fraction exhibit arrhythmic "

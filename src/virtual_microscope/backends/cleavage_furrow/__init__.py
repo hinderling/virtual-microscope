@@ -24,10 +24,11 @@ BACKEND_INFO = {
         "at scission (Schroeder 1968)."
     ),
     "channels": ["brightfield", "myosin"],
-    "continuous": True,
+    "continuous": False,
     "extra_devices": ["Perfusion", "Temperature"],
     "specimen": "Dividing cells in cytokinesis (post-anaphase)",
     "modality": "Brightfield + myosin-mRFP fluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Acquire a 60-frame timelapse at 10x or 20x.  Detect rings "
         "per frame (myosin channel — bright thin ring per cell — is "
@@ -41,15 +42,11 @@ BACKEND_INFO = {
         "  - Q10 ~ 2.3 on rate when Temperature is varied."
     ),
     "device_effects": {
-        "Perfusion=Drug": (
-            "Blebbistatin (myosin II inhibitor): ingression rate -> 0. "
-            "Rings stall in place; cells do not complete cytokinesis."
+        "Perfusion": (
+            "Drug (blebbistatin, myosin II inhibitor): ingression rate -> 0 (rings stall); "
+            "Drug_B (Y-27632, ROCK inhibitor): ingression rate scaled to 0.5x; "
+            "Wash: drug cleared and ingression resumes."
         ),
-        "Perfusion=Drug_B": (
-            "Y-27632 (ROCK inhibitor): ingression rate scaled to 0.5x. "
-            "Cells still divide but more slowly."
-        ),
-        "Perfusion=Wash": "Drug cleared; ingression resumes.",
         "Temperature": (
             "Q10 = 2.3, reference 20 deg C (room temp / device default). "
             "T=30 -> 2.3x base rate; T=10 -> 0.43x base rate.  Mesophilic "

@@ -16,11 +16,12 @@ monolayer expressing G3BP1-GFP, with:
 
 BACKEND_INFO = {
     "description": "Simulates stress granule formation and dissolution with G3BP1-GFP foci. Supports SLM stimulation, temperature, and perfusion for stress induction.",
-    "channels": ["phase-contrast", "DAPI", "membrane"],
+    "channels": ["phase-contrast", "DAPI", "membrane", "granule-channel"],
     "continuous": True,
-    "extra_devices": ["SLM", "Temperature", "Perfusion"],
+    "extra_devices": ["SLM", "Temperature", "Perfusion", "Fluidics", "Modality", "DeformableMirror", "SIMPattern"],
     "specimen": "Epithelial cells with G3BP1-GFP stress granule reporter",
     "modality": "Phase-contrast + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Watch stress granule formation and dissolution in response to cellular "
         "stress. G3BP1-GFP foci appear under heat shock, oxidative stress, or "
@@ -79,6 +80,15 @@ def create_sim(
         "dissolution_rate": dissolution_rate,
         "heterogeneity": heterogeneity,
     }
+    sim.enable_stress_granules(
+        core=None,
+        foci_radius_range=foci_radius_range,
+        max_foci_per_cell=max_foci_per_cell,
+        formation_rate=formation_rate,
+        dissolution_rate=dissolution_rate,
+        heterogeneity=heterogeneity,
+        baseline_foci=0,
+    )
     return sim
 
 
@@ -106,14 +116,5 @@ def setup_stress_granule(
         sim,
         Path(__file__).parent / "stress_granule.cfg",
         realtime=kwargs.get("realtime"),
-    )
-    sim.enable_stress_granules(
-        core=core,
-        foci_radius_range=foci_radius_range,
-        max_foci_per_cell=max_foci_per_cell,
-        formation_rate=formation_rate,
-        dissolution_rate=dissolution_rate,
-        heterogeneity=heterogeneity,
-        baseline_foci=0,
     )
     return core, sim

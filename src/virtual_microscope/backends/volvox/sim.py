@@ -77,6 +77,7 @@ class VolvoxSim(SimBase):
 
     continuous = True
     _default_temperature = 25.0
+    wellplate_step_dt: float = 0.1
 
     def __init__(
         self,

@@ -21,6 +21,7 @@ BACKEND_INFO = {
     "extra_devices": [],
     "specimen": "Motile mammalian sperm (CASA wet-mount preparation)",
     "modality": "Phase-contrast brightfield + epifluorescence (DAPI chromatin)",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Acquire a 30-100 frame timelapse at 10× or 20×, ~100ms per "
         "frame. Detect head centroids per frame, link nearest-neighbor "

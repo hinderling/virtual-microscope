@@ -43,6 +43,7 @@ class YeastSim(SimBase):
     # observable regardless of connection latency.
     continuous = False
     _default_temperature = 20.0
+    wellplate_expand_world: int = 1024
 
     # Cell cycle phases
     PHASE_G1 = 0      # No bud, growing toward mature size
@@ -79,8 +80,8 @@ class YeastSim(SimBase):
 
         self._noise_rng = np.random.default_rng(seed + 7777)
 
-        # Population parameters
-        self.max_cells = 800
+        # Population parameters (scale carrying capacity with initial seeding)
+        self.max_cells = max(800, int(round(int(n_cells) * 3.5)))
         self.division_time = float(division_time)
         self.gfp_expression = True
 

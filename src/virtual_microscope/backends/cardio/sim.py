@@ -162,6 +162,8 @@ class CardioSim(SimBase):
     """
 
     continuous = True
+    wellplate_tiling: str | None = "mirror"
+    wellplate_step_dt: float = 0.05
 
     # Exposed PDE grid size (for ground-truth / SLM / legacy compatibility)
     SIM_SIZE = 128

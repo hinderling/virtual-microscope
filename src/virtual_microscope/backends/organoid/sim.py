@@ -118,6 +118,19 @@ class OrganoidSim(SimBase):
             },
         )
 
+        self._init_params = dict(
+            outer_radius=outer_radius,
+            wall_thickness=wall_thickness,
+            n_cells=n_cells,
+            n_buds=n_buds,
+            world_size=world_size,
+            seed=seed,
+            viewport_width=viewport_width,
+            viewport_height=viewport_height,
+            internal_scale=internal_scale,
+            lumen_opacity=lumen_opacity,
+        )
+
         self.outer_radius = float(outer_radius)
         self.wall_thickness = float(wall_thickness)
         self.inner_radius = float(outer_radius - wall_thickness)
@@ -2151,6 +2164,30 @@ class OrganoidSim(SimBase):
             return max(8, int(circumference / spacing))
         area = np.pi * r_out * r_out
         return max(8, int(area / (spacing * spacing)))
+
+    def reset_sample(self, seed_override: int | None = None) -> None:
+        """Re-initialise organoid biological state in place (ResetDevice hook).
+
+        Works consistently under ``SimServer``, ``MicroscopeRig``, and
+        ``setup_organoid()`` while preserving mounted hardware device state,
+        stage offset, and focal plane.
+        """
+        saved_devices = dict(self.state_devices)
+        saved_offset = self.camera_offset.copy()
+        saved_focal = self.focal_plane
+        saved_obj = self.current_objectiv
+        saved_mode = self.mode
+        params = dict(self._init_params)
+        if seed_override is not None:
+            params["seed"] = seed_override
+        self.__init__(**params)
+        self.state_devices = saved_devices
+        self.camera_offset = saved_offset
+        self.focal_plane = saved_focal
+        self.current_objectiv = saved_obj
+        self.mode = saved_mode
+        self._update_objectif()
+        self._update_mode()
 
     def get_ground_truth(self):
         r_out, r_in = self._slice_radii()

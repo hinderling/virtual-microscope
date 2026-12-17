@@ -11,6 +11,8 @@ All simulation backends must implement:
   - viewport_width, viewport_height: int
 """
 
+from __future__ import annotations
+
 import contextlib
 import contextvars
 import copy
@@ -457,8 +459,12 @@ class SimulationBridge:
         sim = self._sim
         if sim is None:
             return
-        world_cx = sim.width / 2.0
-        world_cy = sim.height / 2.0
+        w = getattr(sim, "width", getattr(sim, "world_size", None))
+        h = getattr(sim, "height", getattr(sim, "world_size", None))
+        if w is None or h is None or not hasattr(sim, "camera_offset"):
+            return
+        world_cx = w / 2.0
+        world_cy = h / 2.0
         sim.camera_offset = np.array([
             world_cx + x - self._BASE_HALF,
             world_cy + y - self._BASE_HALF,
@@ -467,7 +473,11 @@ class SimulationBridge:
     def set_focus(self, z: float) -> None:
         self._focus_z = float(z)
         if self._sim is not None:
-            self._sim.set_focal_plane(z)
+            setter = getattr(self._sim, "set_focal_plane", None)
+            if callable(setter):
+                setter(z)
+            elif hasattr(self._sim, "focal_plane"):
+                self._sim.focal_plane = float(z)
 
     def _synthesize_legacy_led(self) -> Optional[dict]:
         """Synthesize a legacy 'LED' entry from EpiLED + TransmittedLED.
@@ -507,9 +517,10 @@ class SimulationBridge:
         if self._sim is None:
             return
 
-        self._sim.state_devices.update(dict_state)
-        if synth_led is not None:
-            self._sim.state_devices["LED"] = dict(synth_led)
+        if hasattr(self._sim, "state_devices") and isinstance(self._sim.state_devices, dict):
+            self._sim.state_devices.update(dict_state)
+            if synth_led is not None:
+                self._sim.state_devices["LED"] = dict(synth_led)
 
         # Modality change must invalidate any cached render — voronoi-
         # family backends pre-render at sim init and would otherwise
@@ -557,12 +568,15 @@ class SimulationBridge:
         # Update SLM processor
         if mask is not None:
             sim = self._sim
+            cam_offset = getattr(sim, "camera_offset", np.array([0.0, 0.0]))
+            vw = getattr(sim, "viewport_width", self._default_viewport[1])
+            vh = getattr(sim, "viewport_height", self._default_viewport[0])
             self.slm_processor.update_mask(
                 mask,
-                camera_offset=sim.camera_offset,
+                camera_offset=cam_offset,
                 objective_mag=getattr(sim, 'current_objectiv', 10),
-                viewport_width=sim.viewport_width,
-                viewport_height=sim.viewport_height,
+                viewport_width=vw,
+                viewport_height=vh,
             )
 
         # Backward compat: propagate to sim._stim_mask. Prefer the sim's
@@ -586,7 +600,8 @@ class SimulationBridge:
             return self._current_slm_mask
         # Default: no stimulation
         if self._sim is not None:
-            h, w = self._sim.viewport_height, self._sim.viewport_width
+            h = getattr(self._sim, "viewport_height", self._default_viewport[0])
+            w = getattr(self._sim, "viewport_width", self._default_viewport[1])
         else:
             h, w = self._default_viewport
         return np.zeros((h, w), dtype=bool)
@@ -696,8 +711,10 @@ class SimulationBridge:
 
         Keeps the same sim instance — just resets internal state.
         """
-        if self._sim is not None and hasattr(self._sim, 'reset'):
-            self._sim.reset(seed)
+        if self._sim is not None:
+            reset_fn = getattr(self._sim, "reset", None)
+            if callable(reset_fn):
+                reset_fn(seed)
         if self._slm_processor is not None:
             self._slm_processor.reset()
         self._current_slm_mask = None
@@ -718,13 +735,24 @@ class SimulationBridge:
             kwargs['seed'] = seed
         new_sim = self._factory(**kwargs)
 
-        # Transfer device state and camera
+        # Transfer device state and camera (guarded for standalone non-microscope sims)
         if self._sim is not None:
-            new_sim.state_devices = dict(self._sim.state_devices)
-            new_sim.camera_offset = self._sim.camera_offset.copy()
-            new_sim.focal_plane = self._sim.focal_plane
+            old_sd = getattr(self._sim, "state_devices", None)
+            if isinstance(old_sd, dict) and hasattr(new_sim, "state_devices"):
+                new_sim.state_devices = dict(old_sd)
+            old_offset = getattr(self._sim, "camera_offset", None)
+            if old_offset is not None and hasattr(new_sim, "camera_offset"):
+                new_sim.camera_offset = copy.copy(old_offset)
+            if hasattr(self._sim, "focal_plane"):
+                if hasattr(new_sim, "focal_plane"):
+                    new_sim.focal_plane = self._sim.focal_plane
+                else:
+                    setter = getattr(new_sim, "set_focal_plane", None)
+                    if callable(setter):
+                        setter(self._sim.focal_plane)
         else:
-            new_sim.state_devices.update(copy.deepcopy(self._state_devices))
+            if hasattr(new_sim, "state_devices") and isinstance(new_sim.state_devices, dict):
+                new_sim.state_devices.update(copy.deepcopy(self._state_devices))
 
         # Swap sim reference
         self._sim = new_sim

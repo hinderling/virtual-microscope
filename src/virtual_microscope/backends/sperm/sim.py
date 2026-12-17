@@ -47,6 +47,8 @@ class SpermSim(SimBase):
     """Free-swimming mammalian sperm cells with phase-contrast & DAPI optics."""
 
     continuous = True
+    wellplate_world_scaling = (4096, "n_sperm", 30, 360)
+    wellplate_step_dt: float = 0.05
 
     def __init__(
         self,

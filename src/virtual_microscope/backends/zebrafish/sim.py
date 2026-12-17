@@ -96,6 +96,7 @@ class ZebrafishSim(SimBase):
     """48hpf zebrafish embryo with beating heart and blood flow."""
 
     continuous = True
+    wellplate_step_dt: float = 0.05
 
     def _apply_exposure(self, viewport, exposure, intensity):
         """Clamped exposure scaling: fluo gets the same min(0.02*exp, 2.0)

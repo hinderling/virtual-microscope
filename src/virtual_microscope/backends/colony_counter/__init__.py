@@ -4,7 +4,7 @@ BACKEND_INFO = {
     "description": "Simulates bacterial colony plates for colony counting assays. Supports spread/streak plate types with optional blue-white screening and GFP.",
     "channels": ["plate-image", "blue-channel", "gfp-channel"],
     "continuous": False,
-    "extra_devices": [],
+    "extra_devices": ["Channel"],
     "specimen": "Bacterial colony plate (agar)",
     "modality": "Brightfield plate imaging",
     "instrument_class": "colony_counter",

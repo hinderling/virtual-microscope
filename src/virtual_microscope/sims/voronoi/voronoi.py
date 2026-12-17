@@ -271,6 +271,8 @@ class VoronoiSim(SimBase):
     - Exposure and intensity scaling
     """
 
+    wellplate_tiling: str | None = "mirror"
+
     def __init__(
         self,
         width: int = 1024,

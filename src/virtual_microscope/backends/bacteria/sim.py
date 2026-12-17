@@ -37,6 +37,8 @@ class BacteriaSim(SimBase):
 
     continuous = True
     _default_temperature = 20.0
+    wellplate_expand_world: int = 1024
+    wellplate_step_dt: float = 0.5
 
     # Base rod geometry in world pixels (~1 world px ≈ 1 µm)
     _BASE_BIRTH_LENGTH = 2.75

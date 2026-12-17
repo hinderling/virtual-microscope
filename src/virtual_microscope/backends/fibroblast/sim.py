@@ -256,6 +256,7 @@ class FibroblastSim(SimBase):
     """Virtual adherent fibroblast culture with realistic morphology and cytoskeleton."""
 
     continuous = True
+    wellplate_expand_world: int = 1024
 
     def _apply_exposure(self, viewport, exposure, intensity):
         """Clamped exposure scaling: 1.0x at nominal exposure=50, intensity=1."""

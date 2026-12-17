@@ -144,6 +144,7 @@ class HistologySim(SimBase):
     """
 
     instrument_class: str = "compound_microscope"
+    wellplate_supported: bool = False
 
     # Grade-dependent histological & cytological profiles
     GRADE_PROFILES = {

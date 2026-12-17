@@ -150,6 +150,8 @@ class CalciumSim(SimBase):
     """
 
     continuous = True
+    wellplate_tiling: str | None = "mirror"
+    wellplate_step_dt: float = 0.2
 
     # Internal simulation grid (coarse for speed)
     SIM_SIZE = 128

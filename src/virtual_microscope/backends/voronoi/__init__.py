@@ -4,9 +4,10 @@ BACKEND_INFO = {
     "description": "Simulates a static Voronoi tessellation of an epithelial tissue monolayer. Provides phase-contrast, DAPI nuclear, and membrane channels.",
     "channels": ["phase-contrast", "DAPI", "membrane"],
     "continuous": False,
-    "extra_devices": [],
+    "extra_devices": ["Temperature", "Perfusion", "Fluidics", "Electrode", "Modality", "DeformableMirror", "OffAxisLED", "RotationStage", "SIMPattern", "STEDDepletion"],
     "specimen": "Epithelial tissue monolayer (static)",
     "modality": "Phase-contrast + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "A static Voronoi tessellation representing an epithelial monolayer. "
         "Navigate the tissue with XY stage and zoom with objectives. "

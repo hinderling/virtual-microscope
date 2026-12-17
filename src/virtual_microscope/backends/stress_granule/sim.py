@@ -116,18 +116,22 @@ class StressGranuleSim(DynamicVoronoiSim):
                         cell_foci.append(foc)
             self._sg_cells.append(cell_foci)
 
-        self._sg_mode_id = None
+        prev_mode_id = getattr(self, "_sg_mode_id", None)
         self._sg_bg_cache = None
         self._sg_dirty = True
 
-        # Render initial GFP image and register channel
+        # Render initial GFP image and register (or reuse) channel
         sg_img = self._render_stress_granules_full()
         self._sg_dirty = False
-        mode_id = self.add_channel(
-            "granule", sg_img,
-            filter_label="TagGFP2(483/506)", led_label="BLUE",
-        )
-        self._sg_mode_id = mode_id
+        if prev_mode_id is not None and prev_mode_id in self._extra_channels:
+            mode_id = prev_mode_id
+            self._extra_channels[mode_id]["image"] = sg_img
+        else:
+            mode_id = self.add_channel(
+                "granule", sg_img,
+                filter_label="TagGFP2(483/506)", led_label="BLUE",
+            )
+            self._sg_mode_id = mode_id
 
         if core is not None:
             core.defineConfig("Channel", "granule-channel",

@@ -4,9 +4,10 @@ BACKEND_INFO = {
     "description": "Simulates cultured neurons with branching dendrites and axons. Features MAP2-GFP and synaptophysin markers for neuronal morphology.",
     "channels": ["phase-contrast", "MAP2-GFP", "synaptophysin"],
     "continuous": True,
-    "extra_devices": [],
+    "extra_devices": ["Temperature", "Modality", "DeformableMirror", "SIMPattern"],
     "specimen": "Primary cortical neurons in culture",
     "modality": "Phase-contrast + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Observe cultured neurons with branching dendrites and axons. MAP2-GFP "
         "labels dendrites; synaptophysin marks presynaptic terminals. Track "

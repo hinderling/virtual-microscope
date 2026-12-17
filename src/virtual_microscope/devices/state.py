@@ -528,20 +528,68 @@ class ResetDevice(GenericStateDevice):
         # overwrite it inside this method).
         self._current_state = position
         self._current_label = self._state_to_label.get(position)
-        # Fire only on a 0 → 1 rising edge so toggling is meaningful.
+        # Fire on 0 → 1 rising edge, then snap back to 0 ("Idle") so a
+        # subsequent setState("Reset", 1) triggers again instead of no-op'ing.
         if prev != 1 and position == 1:
             bridge = self._get_bridge()
             sim = getattr(bridge, "_sim", None) if bridge is not None else None
-            if sim is not None and hasattr(sim, "reset_sample"):
-                try:
-                    sim.reset_sample()
-                except Exception as exc:
-                    import logging
-                    logging.getLogger(__name__).warning(
-                        "ResetDevice: sim.reset_sample() raised %s; sample "
-                        "may be in inconsistent state", exc,
-                    )
+            if sim is not None:
+                reset_fn = getattr(sim, "reset_sample", None) or getattr(sim, "reset", None)
+                if callable(reset_fn):
+                    try:
+                        reset_fn()
+                    except Exception as exc:
+                        import logging
+                        logging.getLogger(__name__).warning(
+                            "ResetDevice: sim.%s() raised %s; sample "
+                            "may be in inconsistent state",
+                            getattr(reset_fn, "__name__", "reset_sample"),
+                            exc,
+                        )
+            self._current_state = 0
+            self._current_label = self._state_to_label.get(0)
         self.update_microscope_simulation()
+
+    def _set_state(self, state: int) -> None:
+        """Override StateDevice._set_state so snapping back to 0 does not recurse.
+
+        pymmcore-plus's base ``_set_state`` sets ``Label`` to the requested
+        state's label after ``set_state()`` returns, which calls
+        ``_set_current_label`` -> ``set_property_value(State, 1)`` whenever
+        ``get_state()`` has already snapped back to 0 (infinite recursion).
+        """
+        from pymmcore_plus.core._constants import Keyword
+
+        self.set_state(state)
+        actual = self.get_state()
+        label = self._state_to_label.get(actual, "")
+        self.core.events.propertyChanged.emit(
+            self.get_label(), Keyword.State.value, actual
+        )
+        self.core.events.propertyChanged.emit(
+            self.get_label(), Keyword.Label.value, label
+        )
+
+    def set_position_or_label(self, pos_or_label: int | str) -> None:
+        """Override StateDevice.set_position_or_label to avoid double-triggering.
+
+        The base implementation writes both ``State`` and ``Label``; when
+        ``set_state(1)`` snaps back to 0, the second write to ``Label`` would
+        re-trigger ``set_state(1)``. Writing only ``State`` keeps ``Label`` in
+        sync via ``_get_current_label`` and fires the reset exactly once.
+        """
+        from pymmcore_plus.core._constants import Keyword
+
+        if isinstance(pos_or_label, str):
+            pos = self.get_position_for_label(pos_or_label)
+        else:
+            pos = int(pos_or_label)
+        if pos not in self._state_to_label:
+            raise ValueError(
+                f"Position {pos} is not a valid state. "
+                f"Available states: {self._state_to_label.keys()}"
+            )
+        self.set_property_value(Keyword.State, pos)
 
 
 class ColonyCounterChannelDevice(GenericStateDevice):
@@ -551,15 +599,6 @@ class ColonyCounterChannelDevice(GenericStateDevice):
 
     def __init__(self) -> None:
         super().__init__("Channel", self.MODES)
-
-
-class FlowCytometerDetectorDevice(GenericStateDevice):
-    """Detector channel for flow cytometry backend (FSC-SSC / FL1-FITC / FL2-PE)."""
-
-    MODES = {0: "FSC-SSC", 1: "FL1-FITC", 2: "FL2-PE"}
-
-    def __init__(self) -> None:
-        super().__init__("Detector", self.MODES)
 
 
 class PlateReaderChannelDevice(GenericStateDevice):
@@ -859,7 +898,7 @@ class RotationStageDevice(GenericStateDevice):
         })
 
     Backwards-compatible: state 0 (default) pushes ``angle_rad=0.0``
-    so the renderer hook short-circuits and all 36 backends without
+    so the renderer hook short-circuits and all 34 backends without
     a RotationStage in their cfg see no behavior change.
     """
 

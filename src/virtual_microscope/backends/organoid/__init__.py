@@ -11,9 +11,10 @@ BACKEND_INFO = {
     "description": "Simulates a 3D organoid cross-section with lumen, wall cells, and optional budding. Features E-cadherin junctional staining and DAPI nuclear label.",
     "channels": ["brightfield", "DAPI", "E-cadherin"],
     "continuous": True,
-    "extra_devices": [],
+    "extra_devices": ["Temperature", "Perfusion", "Reset", "RotationStage", "LightSheetY", "LightSheetTiltX", "LightSheetTiltY"],
     "specimen": "Intestinal organoid cross-section",
     "modality": "Brightfield + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "View a cross-section through a 3D organoid with a central lumen, "
         "polarised wall cells, and optional budding crypts. E-cadherin highlights "
@@ -62,18 +63,4 @@ def setup_organoid(outer_radius=120, wall_thickness=20, n_cells=400, n_buds=0,
         lumen_opacity=lumen_opacity,
     )
     core = load_cfg(sim, Path(__file__).parent / "organoid.cfg")
-
-    sim._organoid_init_params = dict(
-        outer_radius=outer_radius, wall_thickness=wall_thickness,
-        n_cells=n_cells, n_buds=n_buds, seed=seed,
-        internal_scale=internal_scale, lumen_opacity=lumen_opacity,
-    )
-
-    def reset_sample(seed_override=None):
-        params = dict(sim._organoid_init_params)
-        if seed_override is not None:
-            params["seed"] = seed_override
-        sim.__init__(**params)
-
-    sim.reset_sample = reset_sample
     return core, sim

@@ -5,8 +5,8 @@ sims into a single ABC.  Every microscope-style backend (i.e. one that has
 objectives, FOV cropping, defocus, etc.) should inherit from SimBase and
 implement :meth:`_render_for_mode`.
 
-Non-microscope sims (PlateReaderSim, FlowCytometrySim, GelDocSim,
-ColonySim) stay duck-typed and do NOT need this base.
+Non-microscope sims (PlateReaderSim, GelDocSim, ColonySim) stay
+duck-typed and do NOT need this base.
 """
 
 from abc import ABC, abstractmethod
@@ -30,6 +30,13 @@ class SimBase(ABC):
     """
 
     continuous: bool = False
+    instrument_class: str = "compound_microscope"
+    supports_transmitted: bool = True
+    world_pixel_size_um: float = 1.0
+    wellplate_supported: bool = True
+    wellplate_tiling: str = "none"  # "none", "mirror", or "toroidal"
+    default_step_dt: float | None = None
+    _fluo_bg_floor: float = 0.0
 
     _FOV_MAP: dict = {100: 64, 40: 128, 20: 256}
     _default_temperature: float = 37.0
@@ -97,6 +104,7 @@ class SimBase(ABC):
 
         # ── Optical pipelines (subclasses populate) ──
         self._pipeline: dict = {}
+        self._photobleach_rate: float = 0.0
 
         # ── Modular rig optics (opt-in transmitted condenser & FPbase spectral mixing) ──
         self._default_transmitted_modality: str = "phase"
@@ -113,8 +121,17 @@ class SimBase(ABC):
         self.rng = np.random.default_rng(seed)
 
     # ──────────────────────────────────────────────────────────
-    # Coordinate scaling
+    # Coordinate scaling & objective alias
     # ──────────────────────────────────────────────────────────
+
+    @property
+    def current_objective(self) -> int:
+        """Active objective magnification (alias for ``current_objectiv``)."""
+        return self.current_objectiv
+
+    @current_objective.setter
+    def current_objective(self, value: int) -> None:
+        self.current_objectiv = value
 
     def _s(self, v):
         """Scale world coordinate to internal resolution (int)."""
@@ -296,7 +313,7 @@ class SimBase(ABC):
         Returns 0.0 when no RotationStage device is registered (the common
         case) or when the device is at state 0 ("0"). The renderer hook
         short-circuits on |angle| < 1e-6, so this is backwards-compatible
-        across all 36 backends.
+        across all 34 backends.
 
         The RotationStageDevice pushes the parsed angle at the
         ``angle_rad`` key alongside ``state``/``label`` on every state
@@ -358,6 +375,8 @@ class SimBase(ABC):
                 else None)
         if info is not None:
             return np.clip(out, 0, info.max).astype(img.dtype)
+        if img.size and float(np.max(img)) > 1.0:
+            return np.maximum(out, 0.0).astype(img.dtype)
         return np.clip(out, 0.0, 1.0).astype(img.dtype)
 
     def _active_lightsheet_offsets(self) -> tuple:
@@ -414,11 +433,19 @@ class SimBase(ABC):
         if getattr(self, "mode", 0) == 0:
             return img
         # Try bridge-effective offsets first (device + drift composed).
+        # Prefer rig-scoped bridge attached to this sim before GLOBAL_BRIDGE.
         try:
-            from virtual_microscope.engine.simulation_bridge import GLOBAL_BRIDGE
-            if GLOBAL_BRIDGE is not None and GLOBAL_BRIDGE._sim is self:
+            bridge = getattr(self, "_rig_bridge", None)
+            if bridge is None or getattr(bridge, "_sim", None) is not self:
+                from virtual_microscope.engine.simulation_bridge import GLOBAL_BRIDGE
+                bridge = (
+                    GLOBAL_BRIDGE
+                    if GLOBAL_BRIDGE is not None and GLOBAL_BRIDGE._sim is self
+                    else None
+                )
+            if bridge is not None:
                 offset_y, tilt_x, tilt_y = (
-                    GLOBAL_BRIDGE.get_effective_lightsheet_offsets()
+                    bridge.get_effective_lightsheet_offsets()
                 )
             else:
                 offset_y, tilt_x, tilt_y = self._active_lightsheet_offsets()
@@ -447,6 +474,8 @@ class SimBase(ABC):
                 else None)
         if info is not None:
             return np.clip(out, 0, info.max).astype(img.dtype)
+        if img.size and float(np.max(img)) > 1.0:
+            return np.maximum(out, 0.0).astype(img.dtype)
         return np.clip(out, 0.0, 1.0).astype(img.dtype)
 
     def _apply_sample_rotation(self, img: np.ndarray) -> np.ndarray:
@@ -459,7 +488,7 @@ class SimBase(ABC):
         follow-up wakeup; until those backends opt in, the
         RotationStage is only wired on voronoi.
 
-        No-op when angle ~ 0 so all 36 backends without a RotationStage
+        No-op when angle ~ 0 so all 34 backends without a RotationStage
         device see byte-equivalent behavior.
         """
         angle_rad = self._active_rotation_angle_rad()
@@ -553,6 +582,9 @@ class SimBase(ABC):
                     return np.zeros_like(viewport)
 
             pipe = self._pipeline[self.mode]
+            if (self.mode > 0 and pipe.photobleach_rate == 0.0
+                    and getattr(self, "_photobleach_rate", 0.0) > 0.0):
+                pipe.photobleach_rate = self._photobleach_rate
             # mode=0 is brightfield (broadband illumination, no
             # single-wavelength chromatic effect). Fluorescence modes
             # (mode>=1) get the per-channel emission wavelength.
@@ -730,7 +762,7 @@ class SimBase(ABC):
         device is registered (the common case — most backends don't
         have one) or when the device is at state 0 ("Off"). The
         renderer hook short-circuits on the zero vector, so this is
-        backwards-compatible across all 36 backends.
+        backwards-compatible across all 34 backends.
 
         The OffAxisLEDDevice pushes the parsed unit-vector at the
         ``direction`` key alongside ``state``/``label`` on every state
@@ -900,13 +932,15 @@ class SimBase(ABC):
                 yield pipe
 
     def enable_photobleaching(self, rate: float = 0.001):
-        """Enable photobleaching on fluorescence channels."""
+        """Enable photobleaching on all fluorescence channels (mode > 0)."""
         # Voronoi-family: nuc + mem are the fluorescence pipelines (BF
-        # is mode 0). Other backends register channel pipelines in
-        # `_pipeline[1]` / `_pipeline[2]`. Both layouts get updated.
-        for ch in [1, 2]:
-            if ch in self._pipeline:
-                self._pipeline[ch].photobleach_rate = rate
+        # is mode 0). Other backends register fluorescence channel pipelines
+        # in `_pipeline` under keys ch > 0 (including lazily added channels,
+        # which inherit `_photobleach_rate` on first `_apply_pipeline` call).
+        self._photobleach_rate = float(rate)
+        for ch, pipe in self._pipeline.items():
+            if ch > 0 and pipe is not None:
+                pipe.photobleach_rate = rate
         for attr in ("_nuc_pipeline", "_mem_pipeline"):
             pipe = getattr(self, attr, None)
             if pipe is not None:
@@ -990,6 +1024,16 @@ class SimBase(ABC):
             int(self.current_objectiv),
         )
 
+    def _effective_modular_defocus_um(self) -> float:
+        """Signed defocus (µm) used by modular transmitted & spectral optics.
+
+        Returns ``float(self.focal_plane - self.tissue_z)`` by default.
+        True 3D optical-sectioning sims that already bake Z-defocus into
+        their rendered fields can override this (e.g. return ``0.0``) to
+        avoid double-blurring under ``MicroscopeRig``.
+        """
+        return float(self.focal_plane - self.tissue_z)
+
     def _apply_spectral_optics(
         self,
         raw_mixed: np.ndarray,
@@ -1017,7 +1061,7 @@ class SimBase(ABC):
             self.mode = 1
         try:
             img = raw_mixed.astype(np.float32, copy=False)
-            dz = abs(float(self.focal_plane) - float(self.tissue_z))
+            dz = abs(self._effective_modular_defocus_um())
             half_dof = self._dof / 2.0
             if dz > half_dof:
                 sigma = min(
@@ -1143,7 +1187,7 @@ class SimBase(ABC):
                     or getattr(self, "_default_transmitted_modality", "phase")
                 )
                 dic_angle = float(cond.get("dic_angle", 45.0))
-                defocus_um = float(self.focal_plane - self.tissue_z)
+                defocus_um = self._effective_modular_defocus_um()
                 engine = self._get_transmitted_engine()
                 frame = engine.render(
                     fields,

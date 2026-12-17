@@ -2,11 +2,12 @@
 
 BACKEND_INFO = {
     "description": "Simulates fluorescence in situ hybridisation (FISH) with punctate probe signals in nuclei. Supports gene amplification and deletion with temperature, perfusion, and electrode.",
-    "channels": ["phase-contrast", "DAPI", "membrane"],
+    "channels": ["phase-contrast", "DAPI", "membrane", "fish-channel", "fish-green-channel"],
     "continuous": True,
-    "extra_devices": ["Temperature", "Perfusion", "Electrode"],
+    "extra_devices": ["Temperature", "Perfusion", "Electrode", "Fluidics", "Modality", "DeformableMirror", "SIMPattern"],
     "specimen": "Tissue section with FISH probes",
     "modality": "Phase-contrast + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Examine fluorescence in situ hybridisation (FISH) signals in an "
         "epithelial tissue section. Each nucleus contains punctate probe signals "
@@ -62,6 +63,17 @@ def create_sim(
         "deleted_fraction": deleted_fraction,
         "amplified_copies_range": amplified_copies_range,
     }
+    sim.enable_fish_probes(
+        core=None,
+        locus_copies=locus_copies,
+        amplified_fraction=amplified_fraction,
+        deleted_fraction=deleted_fraction,
+        amplified_copies_range=amplified_copies_range,
+        probe_intensity=235.0,
+        probe_intensity_std=16.0,
+        fwhm_world_px=1.25,
+        cluster_amplified=True,
+    )
     return sim
 
 
@@ -84,15 +96,4 @@ def setup_fish(
         amplified_copies_range=amplified_copies_range,
     )
     core = load_cfg(sim, Path(__file__).parent / "fish.cfg")
-    sim.enable_fish_probes(
-        core=core,
-        locus_copies=locus_copies,
-        amplified_fraction=amplified_fraction,
-        deleted_fraction=deleted_fraction,
-        amplified_copies_range=amplified_copies_range,
-        probe_intensity=235.0,
-        probe_intensity_std=16.0,
-        fwhm_world_px=1.25,
-        cluster_amplified=True,
-    )
     return core, sim

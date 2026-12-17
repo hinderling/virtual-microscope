@@ -150,6 +150,7 @@ class PlantCellSim(SimBase):
 
     continuous = True
     instrument_class: str = "compound_microscope"
+    wellplate_supported: bool = False
 
     _TILE_SIZE = 256
     _TILE_WORLD = 256.0

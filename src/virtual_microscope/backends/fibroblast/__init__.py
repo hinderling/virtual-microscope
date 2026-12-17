@@ -4,9 +4,10 @@ BACKEND_INFO = {
     "description": "Simulates adherent fibroblasts with actin stress fibres and focal adhesions. Supports temperature, perfusion, and mechanical stretch.",
     "channels": ["brightfield", "DAPI", "phalloidin"],
     "continuous": True,
-    "extra_devices": ["Temperature", "Perfusion", "Stretch"],
+    "extra_devices": ["Temperature", "Perfusion", "Stretch", "DeformableMirror", "RotationStage", "SIMPattern"],
     "specimen": "Adherent fibroblasts (primary or cell line)",
     "modality": "Brightfield + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Observe adherent fibroblasts with actin stress fibres (phalloidin) and "
         "nuclear staining (DAPI). Apply mechanical stretch to study cytoskeletal "

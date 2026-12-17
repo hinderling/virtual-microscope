@@ -4,9 +4,10 @@ BACKEND_INFO = {
     "description": "Simulates a swimming Volvox carteri colony with 3D spherical somatic cells and internal daughter colonies (gonidia). Features SLM phototaxis control with chlorophyll autofluorescence and pherophorin ECM honeycomb channels.",
     "channels": ["brightfield", "chlorophyll", "pherophorin"],
     "continuous": True,
-    "extra_devices": ["SLM", "Temperature"],
+    "extra_devices": ["SLM", "Temperature", "RotationStage", "LightSheetY", "LightSheetTiltX", "LightSheetTiltY"],
     "specimen": "Volvox carteri (colonial green alga)",
     "modality": "Brightfield / DIC + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Watch a Volvox carteri colony swim and roll in 3D. Somatic cells on the "
         "surface beat flagella for locomotion; large internal gonidia / daughter "

@@ -157,6 +157,7 @@ class CleavageFurrowSim(SimBase):
     # advances one sim-step per snap.
     continuous = False
     _default_temperature = 20.0
+    wellplate_world_scaling = (2048, "n_cells", 12, 120)
 
     # DIC / brightfield live-cell optical parameters (matching 40x mammalian cytokinesis)
     _PHASE_BG = 166.0

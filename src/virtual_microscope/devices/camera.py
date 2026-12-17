@@ -10,19 +10,13 @@ from pymmcore_plus.experimental.unicore import pymm_property
 import virtual_microscope.engine.simulation_bridge as bridge_module
 
 class SimCameraDevice(CameraDevice):
-    """
-    pymmcore_camera_sim.py
-
-    A virtual camera device for pymmcore that generates images using the microscope_sim.py simulation.
-    """
+    """Virtual camera device for pymmcore backed by SimulationBridge."""
     _exposure: float = 50.0
     _brightness: float = 1.0
     _gain: float = 1.0
     _binning: int = 2 # default 2x2
     _mask: Optional[np.ndarray] = None
     _pixel_mask: Optional[np.ndarray] = None
-    _led_channel: str = None
-    _filter_wheel_channel: str = None
     # Region of interest as (x, y, width, height); None == full sensor.
     _roi: Optional[tuple[int, int, int, int]] = None
 

@@ -65,6 +65,7 @@ class PollenTubeSim(SimBase):
     # realtime engine doesn't auto-start, and ``auto_step=True``
     # advances one sim-step per snap_frame.
     continuous = False
+    wellplate_world_scaling = (2048, "n_tubes", 10, 80)
 
     def __init__(
         self,

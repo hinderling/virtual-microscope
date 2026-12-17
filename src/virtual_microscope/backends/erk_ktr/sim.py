@@ -73,6 +73,32 @@ class OptoErkSim:
     continuous = True
     world_pixel_size_um = 1.0
     instrument_class: str = "compound_microscope"
+    supports_transmitted: bool = True
+    wellplate_supported: bool = True
+    wellplate_viewport_direct: bool = True
+    wellplate_step_dt: float = 0.05
+
+    @classmethod
+    def wellplate_params(
+        cls, plate, well_world_size, params: dict, sig_params, accepts_varkw: bool
+    ) -> None:
+        """Configure single-well OptoErkSim kwargs spanning the physical PlateSpec well."""
+        well_min_um = min(plate.well_size_um)
+        params["n_wells"] = 1
+        if "well_size" not in params:
+            params["well_size"] = float(
+                well_world_size if well_world_size is not None else well_min_um
+            )
+        if "corner_radius" not in params:
+            params["corner_radius"] = (
+                params["well_size"] * 0.4999
+                if plate.circular
+                else min(plate.corner_radius_um, params["well_size"] * 0.49)
+            )
+        if "max_cells_per_well" not in params and (
+            "max_cells_per_well" in sig_params or accepts_varkw
+        ):
+            params["max_cells_per_well"] = 480
 
     def __init__(
         self,
@@ -205,6 +231,16 @@ class OptoErkSim:
         self._step_count = 0
 
     # ── Geometry & Bridge Sync ──────────────────────────────────────────
+
+    def set_stage_um(self, ldx: float, ldy: float) -> None:
+        """Position the stage relative to well 0 center in micrometers."""
+        self.stage[:] = (float(ldx), float(ldy))
+
+    def set_well_boundary(self, boundary) -> None:
+        """Attach an external wellplate boundary and suppress duplicate internal walls."""
+        self._well_boundary = boundary
+        if getattr(boundary, "render_walls", True) and hasattr(self, "renderer"):
+            self.renderer.draw_walls = False
 
     @property
     def pixel_size_um(self) -> float:

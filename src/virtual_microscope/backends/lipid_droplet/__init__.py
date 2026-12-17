@@ -7,11 +7,12 @@ phase-contrast morphology with subtle refractile droplet imprints.
 
 BACKEND_INFO = {
     "description": "Simulates intracellular lipid droplets stained with BODIPY for hepatic steatosis studies. Features steatotic and normal cell populations with temperature and perfusion.",
-    "channels": ["phase-contrast", "DAPI", "membrane"],
+    "channels": ["phase-contrast", "DAPI", "membrane", "bodipy-channel"],
     "continuous": True,
-    "extra_devices": ["Temperature", "Perfusion"],
+    "extra_devices": ["Temperature", "Perfusion", "Fluidics", "Modality", "DeformableMirror", "SIMPattern"],
     "specimen": "Hepatocytes with intracellular lipid droplets",
     "modality": "Phase-contrast + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Observe intracellular lipid droplets stained with BODIPY in a hepatocyte "
         "monolayer. A configurable fraction of cells are steatotic (fatty) with "
@@ -41,6 +42,7 @@ def create_sim(
     normal_n_range=(1, 5),
     steatotic_n_range=(15, 40),
     radius_range=(3.0, 8.0),
+    macrovesicular_fraction=0.15,
     width=512,
     height=512,
     internal_scale=4,
@@ -64,8 +66,18 @@ def create_sim(
         "normal_n_range": normal_n_range,
         "steatotic_n_range": steatotic_n_range,
         "radius_range": radius_range,
-        "macrovesicular_fraction": 0.15,
+        "macrovesicular_fraction": macrovesicular_fraction,
     }
+    sim.enable_lipid_droplets(
+        core=None,
+        normal_n_range=normal_n_range,
+        steatotic_n_range=steatotic_n_range,
+        steatotic_fraction=steatotic_fraction,
+        radius_range=radius_range,
+        intensity_mean=155.0,
+        intensity_std=42.0,
+        macrovesicular_fraction=macrovesicular_fraction,
+    )
     return sim
 
 
@@ -108,16 +120,7 @@ def setup_lipid_droplet(
         normal_n_range=normal_n_range,
         steatotic_n_range=steatotic_n_range,
         radius_range=radius_range,
-    )
-    core = load_cfg(sim, Path(__file__).parent / "lipid_droplet.cfg")
-    sim.enable_lipid_droplets(
-        core=core,
-        normal_n_range=normal_n_range,
-        steatotic_n_range=steatotic_n_range,
-        steatotic_fraction=steatotic_fraction,
-        radius_range=radius_range,
-        intensity_mean=155.0,
-        intensity_std=42.0,
         macrovesicular_fraction=macrovesicular_fraction,
     )
+    core = load_cfg(sim, Path(__file__).parent / "lipid_droplet.cfg")
     return core, sim

@@ -20,6 +20,8 @@ Photorealistic 3-color FUCCI2 + Far-Red H2B live-cell epifluorescence microscopy
 
 from __future__ import annotations
 
+import copy
+
 import cv2
 import numpy as np
 
@@ -203,6 +205,8 @@ def _bisect_polygon_halves(
 class FucciSim(DynamicVoronoiSim):
     """DynamicVoronoiSim with photorealistic 3-color FUCCI2 + Far-Red H2B."""
 
+    wellplate_step_dt: float = 0.5
+
     # ── Exposure & sCMOS sensor model ─────────────────────────────────────
 
     def _apply_exposure(self, viewport: np.ndarray, exposure: float,
@@ -304,6 +308,13 @@ class FucciSim(DynamicVoronoiSim):
                 ``max(int(initial_n_cells * 2.5), 180)``). Once reached,
                 cells arrest in G1/quiescence instead of dividing unboundedly.
         """
+        # Snapshot RNG state on first enable so calling enable_fucci_reporter()
+        # again (e.g. to override phase durations) is deterministic & idempotent.
+        if getattr(self, "_fucci_rng_init_state", None) is None:
+            self._fucci_rng_init_state = copy.deepcopy(self.rng.bit_generator.state)
+        else:
+            self.rng.bit_generator.state = copy.deepcopy(self._fucci_rng_init_state)
+
         self._fucci_enabled = True
         self._fucci_division_on_m = division_on_m
         self._fucci_perfusion_arrest = False
@@ -412,20 +423,29 @@ class FucciSim(DynamicVoronoiSim):
         # Populate initial continuous intensities BEFORE registering channels
         self._apply_fucci_intensities()
 
-        # Register FUCCI + Far-Red H2B channels (FPbase exact:
+        # Register (or reuse) FUCCI + Far-Red H2B channels (FPbase exact:
         # mVenus 515/527, mCherry 587/610, miRFP670 642/670)
-        self._geminin_mode_id = self.add_channel(
-            "mVenus-Geminin", None,
-            filter_label="mVenus(515/527)", led_label="CYAN",
-        )
-        self._cdt1_mode_id = self.add_channel(
-            "mCherry-Cdt1", None,
-            filter_label="mCherry(587/610)", led_label="ORANGE",
-        )
-        self._h2b_mode_id = self.add_channel(
-            "H2B-miRFP670", None,
-            filter_label="miRFP670(642/670)", led_label="RED",
-        )
+        if getattr(self, "_geminin_mode_id", None) in self._extra_channels:
+            self._extra_channels[self._geminin_mode_id]["image"] = None
+        else:
+            self._geminin_mode_id = self.add_channel(
+                "mVenus-Geminin", None,
+                filter_label="mVenus(515/527)", led_label="CYAN",
+            )
+        if getattr(self, "_cdt1_mode_id", None) in self._extra_channels:
+            self._extra_channels[self._cdt1_mode_id]["image"] = None
+        else:
+            self._cdt1_mode_id = self.add_channel(
+                "mCherry-Cdt1", None,
+                filter_label="mCherry(587/610)", led_label="ORANGE",
+            )
+        if getattr(self, "_h2b_mode_id", None) in self._extra_channels:
+            self._extra_channels[self._h2b_mode_id]["image"] = None
+        else:
+            self._h2b_mode_id = self.add_channel(
+                "H2B-miRFP670", None,
+                filter_label="miRFP670(642/670)", led_label="RED",
+            )
         if core is not None:
             core.defineConfig("Channel", "mVenus-Geminin",
                               "LED", "Label", "CYAN")

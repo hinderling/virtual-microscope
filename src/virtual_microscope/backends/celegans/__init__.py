@@ -7,6 +7,7 @@ BACKEND_INFO = {
     "extra_devices": ["Temperature", "Perfusion"],
     "specimen": "C. elegans (nematode worm)",
     "modality": "DIC + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Track a crawling C. elegans nematode with sinusoidal body bending. Use "
         "DIC for body morphology, GFP-pharynx for the feeding organ, and "

@@ -4,9 +4,10 @@ BACKEND_INFO = {
     "description": "Simulates Dictyostelium discoideum chemotaxis with cAMP wave relay. Features pacemaker-driven aggregation with SLM stimulation and temperature control.",
     "channels": ["dark-field", "GFP", "cAMP-reporter"],
     "continuous": True,
-    "extra_devices": ["SLM", "Temperature"],
+    "extra_devices": ["SLM", "Temperature", "SIMPattern", "Reset"],
     "specimen": "Dictyostelium discoideum (social amoeba)",
     "modality": "Dark-field + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Watch Dictyostelium amoebae aggregate via cAMP chemotaxis. Pacemaker "
         "cells emit periodic cAMP pulses that are relayed outward as spiral "

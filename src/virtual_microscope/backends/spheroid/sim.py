@@ -104,6 +104,18 @@ class SpheroidSim(SimBase):
             },
         )
 
+        self._init_params = dict(
+            radius=radius,
+            n_cells=n_cells,
+            necrotic_fraction=necrotic_fraction,
+            quiescent_fraction=quiescent_fraction,
+            world_size=world_size,
+            seed=seed,
+            viewport_width=viewport_width,
+            viewport_height=viewport_height,
+            internal_scale=internal_scale,
+        )
+
         self.radius = float(radius)
         self.n_cells = int(n_cells)
         self.necrotic_fraction = float(necrotic_fraction)
@@ -2830,6 +2842,30 @@ class SpheroidSim(SimBase):
             "render_fn": render_fn,
             "image": None,
         }
+
+    def reset_sample(self, seed_override: int | None = None) -> None:
+        """Re-initialise spheroid biological state in place (ResetDevice hook).
+
+        Works consistently under ``SimServer``, ``MicroscopeRig``, and
+        ``setup_spheroid()`` while preserving mounted hardware device state,
+        stage offset, and focal plane.
+        """
+        saved_devices = dict(self.state_devices)
+        saved_offset = self.camera_offset.copy()
+        saved_focal = self.focal_plane
+        saved_obj = self.current_objectiv
+        saved_mode = self.mode
+        params = dict(self._init_params)
+        if seed_override is not None:
+            params["seed"] = seed_override
+        self.__init__(**params)
+        self.state_devices = saved_devices
+        self.camera_offset = saved_offset
+        self.focal_plane = saved_focal
+        self.current_objectiv = saved_obj
+        self.mode = saved_mode
+        self._update_objectif()
+        self._update_mode()
 
     def reset(self, seed: int | None = None):
         """Reset simulation state cleanly."""

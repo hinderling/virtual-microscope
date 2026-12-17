@@ -7,6 +7,7 @@ BACKEND_INFO = {
     "extra_devices": ["Temperature", "Perfusion"],
     "specimen": "Cells in a microfluidic channel",
     "modality": "Phase-contrast + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Watch cells flowing through a microfluidic channel with optional "
         "trapping posts and chemical gradients. Use perfusion to control flow "

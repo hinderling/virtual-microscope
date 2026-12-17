@@ -4,9 +4,10 @@ BACKEND_INFO = {
     "description": "Simulates rod-shaped bacteria with growth and division dynamics. Supports SLM-based optogenetic stimulation and temperature control.",
     "channels": ["phase-contrast", "GFP", "DAPI"],
     "continuous": True,
-    "extra_devices": ["SLM", "Temperature"],
+    "extra_devices": ["SLM", "Temperature", "DeformableMirror"],
     "specimen": "E. coli (rod-shaped bacteria)",
     "modality": "Phase-contrast + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Seed a population of bacteria and watch them grow and divide. Use "
         "phase-contrast for morphology and GFP/DAPI for fluorescence markers. "

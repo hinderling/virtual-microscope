@@ -11,6 +11,7 @@ BACKEND_INFO = {
     "extra_devices": ["SLM"],
     "specimen": "Polarized migrating fibroblasts with PA-Rac1 optogenetic actuator",
     "modality": "Phase-contrast + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Adherent fibroblasts exhibit front-rear polarity with broad ruffling "
         "lamellipodia, ovoid nuclei with nucleoli, perinuclear granules, and "

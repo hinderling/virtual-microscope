@@ -85,6 +85,7 @@ class BloodSmearSim(SimBase):
     """
 
     instrument_class: str = "compound_microscope"
+    wellplate_supported: bool = False
 
     # Hematology-calibrated FOV map (world units across 512 px viewport).
     # RBC diameter ~11.6 world units =>

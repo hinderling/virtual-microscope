@@ -642,10 +642,16 @@ class SPTSim(SimBase):
         scale_y = out_h / fov_world
         return x0_w, y0_w, fov_world, scale_x, scale_y
 
-    def _render_viewport_float(
+    def _render_optical_field(
         self, mode: int, exposure: float, intensity: float, *, raw_only: bool = False
-    ) -> np.ndarray:
-        """Render full physical viewport signal + optics + EMCCD/sCMOS readout."""
+    ) -> tuple[np.ndarray, dict | None]:
+        """Render pre-readout float32 optical field and readout metadata.
+
+        Returns ``(array, None)`` when ``raw_only=True`` (clean photon field)
+        or when channel lockout / zero signal produces a final ``uint8`` frame
+        directly. Otherwise returns ``(optical_float32, meta)`` ready for
+        SimBase spatial/illumination hooks and ``_apply_camera_readout()``.
+        """
         out_h, out_w = self.viewport_height, self.viewport_width
         is_tirf = mode != 0
         exposure = float(max(exposure, 0.0))
@@ -657,7 +663,7 @@ class SPTSim(SimBase):
             fw = self.state_devices.get("Filter Wheel") if hasattr(self, "state_devices") else None
             label = (fw.get("label") or fw.get("Label") or "") if fw else ""
             if label not in modality["channels_allowed"]:
-                return np.zeros((out_h, out_w), dtype=np.uint8)
+                return np.zeros((out_h, out_w), dtype=np.uint8), None
 
         exp_eff = min(exposure, modality.get("exposure_ceiling_ms", float("inf")))
         # Linear exposure & illumination scaling: nominal = (50 ms, intensity 1.0)
@@ -673,7 +679,7 @@ class SPTSim(SimBase):
             dark.reshape(-1)[idx] += amp * np.float32(exp_eff / 50.0)
             read_std = self._READ_STD_TIRF if is_tirf else self._READ_STD_WF
             dark += self._noise_rng.standard_normal((out_h, out_w), dtype=np.float32) * np.float32(read_std)
-            return np.clip(dark, 0.0, 255.0).astype(np.uint8)
+            return np.clip(dark, 0.0, 255.0).astype(np.uint8), None
 
         x0_w, y0_w, fov_world, scale_x, scale_y = self._compute_fov_geometry()
         scale = 0.5 * (scale_x + scale_y)  # 4.0 at 10x/40x, 8.0 at 100x, 2.0 at 20x
@@ -812,7 +818,7 @@ class SPTSim(SimBase):
 
         # ── 3. Illumination spatial profile (vignette + subtle TIRF fringes) ─
         if raw_only:
-            return np.maximum(optical, np.float32(0.0))
+            return np.maximum(optical, np.float32(0.0)), None
 
         illum = self._get_illumination_map(mode, out_h, out_w)
         optical *= illum
@@ -827,14 +833,25 @@ class SPTSim(SimBase):
                 np.clip(optical, 0, 255).astype(np.uint8), psf_params=psf_params
             ).astype(np.float32)
 
-        # Optional SimBase spatial device effects (all instant no-ops when absent)
-        if self._active_off_axis_led_direction() != (0.0, 0.0):
-            optical = self._apply_off_axis_lateral_shift(optical)
-        if abs(self._active_rotation_angle_rad()) >= 1e-6:
-            optical = self._apply_sample_rotation(optical)
-        if mode != 0:
-            optical = self._apply_lightsheet_envelope(optical)
-            optical = self._apply_sim_pattern(optical)
+        meta = {
+            "mode": mode,
+            "is_tirf": is_tirf,
+            "exp_eff": exp_eff,
+            "signal_scale": signal_scale,
+            "mag_factor": mag_factor,
+            "modality": modality,
+        }
+        return optical, meta
+
+    def _apply_camera_readout(self, optical: np.ndarray, meta: dict) -> np.ndarray:
+        """Apply photobleaching, linear exposure scaling, bloom, and EMCCD/sCMOS readout."""
+        mode = meta["mode"]
+        is_tirf = meta["is_tirf"]
+        exp_eff = meta["exp_eff"]
+        signal_scale = meta["signal_scale"]
+        mag_factor = meta["mag_factor"]
+        modality = meta["modality"]
+        out_h, out_w = optical.shape[:2]
 
         # Optional cumulative pipeline photobleaching (if explicitly enabled)
         pipe = self._pipeline.get(mode)
@@ -851,13 +868,13 @@ class SPTSim(SimBase):
                 pipe.photobleach_rate = saved
 
         # ── 4. Linear (exposure / 50) * intensity scaling ──────────────────
-        optical *= np.float32(signal_scale)
+        optical = optical * np.float32(signal_scale)
 
         # Subtle over-saturation bloom halo on very bright saturated emitters
         if float(optical.max()) > 235.0:
             excess = np.clip(optical - np.float32(235.0), 0.0, None)
             halo = cv2.GaussianBlur(excess, (0, 0), max(2.0, 2.4 * mag_factor))
-            optical += np.float32(0.28) * halo
+            optical = optical + np.float32(0.28) * halo
 
         # ── 5. EMCCD / sCMOS camera readout: offset + FPN + hot + noise ────
         frame = optical + np.float32(self._DARK_OFFSET)
@@ -876,6 +893,21 @@ class SPTSim(SimBase):
         frame += self._noise_rng.standard_normal((out_h, out_w), dtype=np.float32) * noise_std
 
         return np.clip(frame, 0.0, 255.0).astype(np.uint8)
+
+    def _render_viewport_float(
+        self, mode: int, exposure: float, intensity: float, *, raw_only: bool = False
+    ) -> np.ndarray:
+        """Render full physical viewport signal + optics + EMCCD/sCMOS readout."""
+        optical, meta = self._render_optical_field(
+            mode, exposure, intensity, raw_only=raw_only
+        )
+        if raw_only or meta is None:
+            return optical
+        optical = self._apply_off_axis_lateral_shift(optical)
+        optical = self._apply_sample_rotation(optical)
+        optical = self._apply_lightsheet_envelope(optical)
+        optical = self._apply_sim_pattern(optical)
+        return self._apply_camera_readout(optical, meta)
 
     def _update_mode(self):
         """Select Widefield (0) vs TIRF (1) from the Illumination optical-path device."""
@@ -943,7 +975,14 @@ class SPTSim(SimBase):
         if modular_out is not None:
             return modular_out
 
-        return self._render_viewport_float(self.mode, exposure, intensity)
+        optical, meta = self._render_optical_field(self.mode, exposure, intensity)
+        if meta is None:
+            return optical
+        optical = self._apply_off_axis_lateral_shift(optical)
+        optical = self._apply_sample_rotation(optical)
+        optical = self._apply_lightsheet_envelope(optical)
+        optical = self._apply_sim_pattern(optical)
+        return self._apply_camera_readout(optical, meta)
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
         """SimBase abstract hook: render full-FOV clean frame for *mode*."""

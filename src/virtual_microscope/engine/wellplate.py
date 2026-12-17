@@ -55,103 +55,56 @@ logger = logging.getLogger(__name__)
 
 # ── Backend compatibility & spatial policies ─────────────────────────────────
 
-# Non-wellplate / macro / slide-only / microfluidic-chip backends where a
-# multi-well plate layout is not physically appropriate.
-UNSUPPORTED_WELLPLATE_BACKENDS: frozenset[str] = frozenset({
-    "plate_reader",    # already a macro 96-well plate reader instrument
-    "gel_doc",         # macro electrophoresis gel imager
-    "colony_counter",  # macro agar petri-dish imager
-    "blood_smear",     # fixed peripheral smear on glass slide
-    "histology",       # fixed FFPE H&E tissue slide
-    "microfluidics",   # PDMS microfluidic channel chip
-    "plant_cell",      # epidermal peel / leaf mount on glass slide
-})
 
-# Confluent tissue monolayers whose interior can tile seamlessly across large
-# wells (e.g. 6.4 mm 96-well) up to the physical well wall.
-# Note: reaction_diffusion uses true toroidal periodic PDE tiling; the other 8
-# use C0-continuous mirror-reflection tiling across tile boundaries.
-_TILING_MONOLAYER_BACKENDS: frozenset[str] = frozenset({
-    "voronoi",
-    "fucci",
-    "calcium",
-    "cardio",
-    "viability",
-    "lipid_droplet",
-    "stress_granule",
-    "fish",
-    "reaction_diffusion",
-})
+def _resolve_sim_class(mod: Any) -> type | None:
+    """Resolve the primary Sim class exported by a backend module without instantiating it."""
+    create_fn = getattr(mod, "create_sim", None)
+    if create_fn is not None:
+        ret = inspect.signature(create_fn).return_annotation
+        if isinstance(ret, type):
+            return ret
+        if isinstance(ret, str):
+            cls = getattr(mod, ret, None)
+            if isinstance(cls, type):
+                return cls
+    for obj in vars(mod).values():
+        if isinstance(obj, type) and hasattr(obj, "snap_frame"):
+            return obj
+    return None
 
-# Viewport-direct backends whose native world can span large multi-FOV wells
-# without allocating giant internal pixel buffers.
-_VIEWPORT_DIRECT_BACKENDS: frozenset[str] = frozenset({
-    "celegans",
-    "erk_ktr",
-})
 
-# Viewport-direct / lightweight backends scaled to larger multi-FOV worlds per well
-# (still bounded by arena masking if smaller than the full physical well).
-_SCALABLE_VIEWPORT_BACKENDS: dict[str, tuple[int, str, int, int]] = {
-    # backend: (max_world_size_um, count_param, default_count, max_count)
-    "sperm": (4096, "n_sperm", 30, 360),
-    "pollen_tube": (2048, "n_tubes", 10, 80),
-    "cleavage_furrow": (2048, "n_cells", 12, 120),
-}
-
-# Dynamic channel presets registered on UniMMCore for Voronoi-extension reporters
-_CORE_REPORTER_CHANNELS: dict[str, list[tuple[str, str, str]]] = {
-    "fucci": [
-        ("mVenus-Geminin", "CYAN", "mVenus(515/527)"),
-        ("mCherry-Cdt1", "ORANGE", "mCherry(587/610)"),
-    ],
-    "fish": [
-        ("fish-channel", "GREEN", "mRFP1-Q66T(549/570)"),
-    ],
-    "lipid_droplet": [
-        ("bodipy-channel", "BLUE", "TagGFP2(483/506)"),
-    ],
-    "stress_granule": [
-        ("granule-channel", "BLUE", "TagGFP2(483/506)"),
-    ],
-    "viability": [
-        ("calcein-channel", "BLUE", "TagGFP2(483/506)"),
-        ("pi-channel", "GREEN", "mCherry(587/610)"),
-    ],
-}
-
-# Multi-FOV continuous backends that benefit from an expanded world_size per well
-# (with reduced internal_scale=2 so memory stays small & renders stay fast).
-_EXPANDABLE_WORLD_BACKENDS: frozenset[str] = frozenset({
-    "optogenetic",
-    "bacteria",
-    "dictyostelium",
-    "fibroblast",
-    "neuron",
-    "yeast",
-    "wound_healing",
-})
-
-# Default maximum catch-up step dt (in sim time units) per backend family
-_DEFAULT_STEP_DT: dict[str, float] = {
-    "erk_ktr": 0.05,
-    "optogenetic": 0.05,
-    "celegans": 0.1,
-    "sperm": 0.05,
-    "volvox": 0.1,
-    "zebrafish": 0.05,
-    "bacteria": 0.5,
-    "fucci": 0.5,
-    "wound_healing": 0.5,
-    "calcium": 0.2,
-    "cardio": 0.05,
-    "dictyostelium": 0.5,
-}
+def _is_wellplate_supported(backend: str, mod: Any | None = None) -> bool:
+    """Return True if ``backend`` declares compatibility with multi-well plates."""
+    if mod is None:
+        mod = importlib.import_module(f"virtual_microscope.backends.{backend}")
+    info = getattr(mod, "BACKEND_INFO", {})
+    if info.get("wellplate_supported") is False:
+        return False
+    if info.get("instrument_class", "compound_microscope") != "compound_microscope":
+        return False
+    sim_cls = _resolve_sim_class(mod)
+    if sim_cls is not None:
+        if getattr(sim_cls, "wellplate_supported", True) is False:
+            return False
+        if getattr(sim_cls, "instrument_class", "compound_microscope") != "compound_microscope":
+            return False
+    return True
 
 
 def list_wellplate_backends() -> list[str]:
     """Return sorted list of microscopy backends compatible with wellplates."""
-    return [b for b in list_backends() if b not in UNSUPPORTED_WELLPLATE_BACKENDS]
+    return [b for b in list_backends() if _is_wellplate_supported(b)]
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily compute ``UNSUPPORTED_WELLPLATE_BACKENDS`` from declarative backend metadata."""
+    if name == "UNSUPPORTED_WELLPLATE_BACKENDS":
+        unsupported = frozenset(
+            b for b in list_backends() if not _is_wellplate_supported(b)
+        )
+        globals()[name] = unsupported
+        return unsupported
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # ── Row / well name helpers ──────────────────────────────────────────────────
@@ -603,9 +556,12 @@ class WellBoundary:
     half_y: float
     circular: bool = True
     corner_radius: float = 0.0
+    render_walls: bool = True
 
     @classmethod
-    def from_plate_spec(cls, plate: PlateSpec, sim: Any) -> "WellBoundary":
+    def from_plate_spec(
+        cls, plate: PlateSpec, sim: Any, *, render_walls: bool = True
+    ) -> "WellBoundary":
         w_px_um = max(float(getattr(sim, "world_pixel_size_um", 1.0)), 1e-9)
         return cls(
             center_x=float(getattr(sim, "width", 512.0)) / 2.0,
@@ -614,6 +570,7 @@ class WellBoundary:
             half_y=float(plate.well_size_um[1]) / (2.0 * w_px_um),
             circular=bool(plate.circular),
             corner_radius=float(plate.corner_radius_um) / w_px_um,
+            render_walls=bool(render_walls),
         )
 
     def sdf_and_normal(self, x: np.ndarray | float, y: np.ndarray | float):
@@ -828,13 +785,16 @@ class WellPlateBridge(SimulationBridge):
         render_well_walls: bool = True,
         seed: int = 0,
     ) -> None:
-        if backend in UNSUPPORTED_WELLPLATE_BACKENDS:
-            raise ValueError(
-                f"Backend {backend!r} is not supported on a wellplate "
-                f"(excluded macro/slide/chip backends: {sorted(UNSUPPORTED_WELLPLATE_BACKENDS)})."
-            )
         if backend not in list_backends():
             raise ValueError(f"Unknown backend {backend!r}")
+
+        # Load backend module + verify declarative wellplate compatibility
+        self._backend_mod = importlib.import_module(f"virtual_microscope.backends.{backend}")
+        if not _is_wellplate_supported(backend, self._backend_mod):
+            raise ValueError(
+                f"Backend {backend!r} is not supported on a wellplate "
+                "(macro/slide/chip backend with wellplate_supported=False)."
+            )
 
         self.backend_name = backend
         self.plate = PlateSpec.coerce(plate)
@@ -847,13 +807,16 @@ class WellPlateBridge(SimulationBridge):
         self.render_well_walls = bool(render_well_walls)
         self._plate_seed = int(seed)
 
-        # Load backend module + create_sim callable
-        self._backend_mod = importlib.import_module(f"virtual_microscope.backends.{backend}")
         self._create_sim_fn = getattr(self._backend_mod, "create_sim")
         self._create_sim_sig = inspect.signature(self._create_sim_fn)
         self._backend_info = getattr(self._backend_mod, "BACKEND_INFO", {})
-        self.continuous = bool(self._backend_info.get("continuous", False))
-        self._tile_monolayer = backend in _TILING_MONOLAYER_BACKENDS
+        self._sim_cls = _resolve_sim_class(self._backend_mod)
+        self.continuous = bool(
+            self._backend_info.get(
+                "continuous", getattr(self._sim_cls, "continuous", False)
+            )
+        )
+        self._tile_monolayer = bool(getattr(self._sim_cls, "wellplate_tiling", None))
 
         # Global virtual clock (seconds) and LRU well cache
         self._sim_time: float = 0.0
@@ -942,41 +905,26 @@ class WellPlateBridge(SimulationBridge):
 
         well_min_um = min(self.plate.well_size_um)
 
-        # Configure continuous multi-FOV well sizing tailored to each backend family
-        if self.backend_name == "erk_ktr":
-            # Single-well OptoErkSim spanning the true physical PlateSpec well size
-            # (cells capped for O(1) fast Numba stepping while covering the full well)
-            params["n_wells"] = 1
-            if "well_size" not in params:
-                params["well_size"] = float(
-                    self._well_world_size
-                    if self._well_world_size is not None
-                    else well_min_um
-                )
-            if "corner_radius" not in params:
-                params["corner_radius"] = (
-                    params["well_size"] * 0.4999
-                    if self.plate.circular
-                    else min(self.plate.corner_radius_um, params["well_size"] * 0.49)
-                )
-            if "max_cells_per_well" not in params and (
-                "max_cells_per_well" in sig_params or accepts_varkw
-            ):
-                params["max_cells_per_well"] = 480
-        elif self.backend_name == "celegans":
-            # Viewport-direct: span up to 4096 um, strictly clamped <= well_min_um
-            # so worms never crawl through small (e.g. 1536-well) plastic walls!
+        # Configure continuous multi-FOV well sizing from declarative sim class metadata
+        sim_cls = self._sim_cls
+        if sim_cls is not None and hasattr(sim_cls, "wellplate_params"):
+            sim_cls.wellplate_params(
+                self.plate, self._well_world_size, params, sig_params, accepts_varkw
+            )
+        elif getattr(sim_cls, "wellplate_max_world_um", None) is not None:
+            # Viewport-direct world spanning up to wellplate_max_world_um, clamped <= well_min_um
+            max_cap = int(getattr(sim_cls, "wellplate_max_world_um"))
             if "world_size" not in params:
-                max_ws = max(512, min(4096, int(math.floor(well_min_um))))
+                max_ws = max(512, min(max_cap, int(math.floor(well_min_um))))
                 params["world_size"] = int(
                     self._well_world_size
                     if self._well_world_size is not None
                     else max_ws
                 )
-        elif self.backend_name in _SCALABLE_VIEWPORT_BACKENDS:
-            max_ws, count_param, default_cnt, max_cnt = _SCALABLE_VIEWPORT_BACKENDS[
-                self.backend_name
-            ]
+        elif getattr(sim_cls, "wellplate_world_scaling", None) is not None:
+            max_ws, count_param, default_cnt, max_cnt = getattr(
+                sim_cls, "wellplate_world_scaling"
+            )
             target_ws = int(
                 self._well_world_size
                 if self._well_world_size is not None
@@ -987,12 +935,13 @@ class WellPlateBridge(SimulationBridge):
             if count_param not in params and target_ws > 512:
                 scaled_cnt = int(round(default_cnt * (target_ws / 512.0) ** 1.5))
                 params[count_param] = max(default_cnt, min(max_cnt, scaled_cnt))
-        elif self.backend_name in _EXPANDABLE_WORLD_BACKENDS:
+        elif getattr(sim_cls, "wellplate_expand_world", None) is not None:
             # Give continuous crawling/colony backends a multi-FOV world (default 1024 um = 4x 10x FOVs)
+            expand_cap = int(getattr(sim_cls, "wellplate_expand_world"))
             target_ws = int(
                 self._well_world_size
                 if self._well_world_size is not None
-                else min(max(512, int(math.floor(well_min_um))), 1024)
+                else min(max(512, int(math.floor(well_min_um))), expand_cap)
             )
             if "world_size" in sig_params and "world_size" not in params:
                 default_ws = sig_params["world_size"].default
@@ -1027,7 +976,6 @@ class WellPlateBridge(SimulationBridge):
                     params["internal_scale"] = 2
 
         # Filter kwargs to those accepted by create_sim
-        raw_params = dict(params)
         if not accepts_varkw:
             params = {k: v for k, v in params.items() if k in sig_params}
 
@@ -1038,28 +986,19 @@ class WellPlateBridge(SimulationBridge):
             sim._was_auto_step = bool(sim.auto_step)
             sim.auto_step = False
 
-        # Scale yeast carrying capacity proportionally when n_cells was scaled for expanded wells
-        if self.backend_name == "yeast" and hasattr(sim, "max_cells"):
-            sim.max_cells = max(int(sim.max_cells), int(round(sim.n_cells * 3.5)))
-
-        # Suppress erk_ktr's internal well wall renderer so PlateSpec owns the single physical wall
-        if self.backend_name == "erk_ktr" and self.render_well_walls and hasattr(sim, "renderer"):
-            sim.renderer.draw_walls = False
-
-        # Enable C0-continuous mirror-periodic tiling on non-toroidal monolayer backends
-        if self._tile_monolayer and self.backend_name != "reaction_diffusion":
+        # Enable C0-continuous mirror-periodic tiling on mirror-tiling monolayer backends
+        tiling = getattr(sim, "wellplate_tiling", None)
+        if tiling == "mirror":
             sim._mirror_tile = True
 
-        # Attach physical PlateSpec well boundary for motile wall-collision confinement
-        if self.backend_name != "erk_ktr":
-            boundary = WellBoundary.from_plate_spec(self.plate, sim)
-            if hasattr(sim, "set_well_boundary"):
-                sim.set_well_boundary(boundary)
-            else:
-                sim._well_boundary = boundary
-
-        # Activate reporter/staining hooks & initial assay geometry (FUCCI, FISH, wound_healing, etc.)
-        self._enable_backend_reporters(sim, raw_params)
+        # Attach physical PlateSpec well boundary for wall confinement / internal wall suppression
+        boundary = WellBoundary.from_plate_spec(
+            self.plate, sim, render_walls=self.render_well_walls
+        )
+        if hasattr(sim, "set_well_boundary"):
+            sim.set_well_boundary(boundary)
+        else:
+            sim._well_boundary = boundary
 
         # Sync current microscope device state & focus
         if self._device_state:
@@ -1072,79 +1011,6 @@ class WellPlateBridge(SimulationBridge):
             sim.apply_drug(drug_override)
 
         return sim
-
-    def _register_core_reporter_channels(self, core_obj: Any) -> None:
-        """Register dynamic reporter Channel configs on ``core_obj`` once."""
-        if core_obj is None or getattr(self, "_core_channels_registered", False):
-            return
-        presets = _CORE_REPORTER_CHANNELS.get(self.backend_name)
-        if presets:
-            for ch_name, led_label, fw_label in presets:
-                core_obj.defineConfig("Channel", ch_name, "LED", "Label", led_label)
-                core_obj.defineConfig("Channel", ch_name, "Filter Wheel", "Label", fw_label)
-        self._core_channels_registered = True
-
-    def _enable_backend_reporters(self, sim: Any, raw_params: dict[str, Any]) -> None:
-        """Invoke post-create reporter hooks (FUCCI, FISH, lipid droplets, wound_healing, etc.)."""
-        core_ref = getattr(self, "_core_ref", None)
-        core_obj = core_ref() if core_ref is not None else None
-        if core_obj is not None and not getattr(self, "_core_channels_registered", False):
-            self._register_core_reporter_channels(core_obj)
-
-        # Idempotency guard: never attach reporter hooks or cut wounds twice on the same sim
-        if getattr(sim, "_reporters_initialized", False):
-            return
-
-        # Merge create_sim signature defaults with caller raw_params so reporters
-        # inherit backend-calibrated defaults (e.g. fucci 30/15/10/8 durations).
-        merged_params: dict[str, Any] = {
-            k: p.default
-            for k, p in self._create_sim_sig.parameters.items()
-            if p.default is not inspect.Parameter.empty
-        }
-        merged_params.update(raw_params)
-
-        if self.backend_name == "wound_healing" and hasattr(sim, "create_wound"):
-            # Pre-equilibrate slightly and cut a centered scratch wound visible at 10x center
-            for _ in range(3):
-                sim.step(dt=1.0)
-            base_ww = float(merged_params.get("wound_width", 120.0))
-            wound_w = min(base_ww, float(sim.width) * 0.35)
-            sim.create_wound(
-                shape="rectangle",
-                center=(sim.width // 2, sim.height // 2),
-                size=(wound_w, sim.height),
-                jagged=0.5,
-            )
-            sim._bf_full = None
-            sim._nuc_full = None
-            sim._mem_full = None
-            sim._reporters_initialized = True
-            return
-
-        hook_map = {
-            "fucci": "enable_fucci_reporter",
-            "fish": "enable_fish_probes",
-            "lipid_droplet": "enable_lipid_droplets",
-            "stress_granule": "enable_stress_granules",
-            "viability": "enable_viability_staining",
-        }
-        fn_name = hook_map.get(self.backend_name)
-        if fn_name is None or not hasattr(sim, fn_name):
-            return
-        fn = getattr(sim, fn_name)
-        sig = inspect.signature(fn).parameters
-        kw = {k: v for k, v in merged_params.items() if k in sig}
-        # Core channels are registered separately via _register_core_reporter_channels
-        if "core" in sig:
-            kw["core"] = None
-        if self.backend_name == "viability":
-            kw.setdefault("calcein_intensity", 130.0)
-            kw.setdefault("pi_intensity", 160.0)
-            kw.setdefault("calcein_dead_fraction", 0.05)
-            kw.setdefault("rng_seed", int(merged_params.get("seed", 0)) + 1000)
-        fn(**kw)
-        sim._reporters_initialized = True
 
     def _get_or_create_well(self, well_id: str) -> _WellEntry:
         entry = self._cache.get(well_id)
@@ -1192,7 +1058,7 @@ class WellPlateBridge(SimulationBridge):
                 base_dt = (
                     fixed
                     if fixed > 0.0
-                    else _DEFAULT_STEP_DT.get(self.backend_name, 0.25)
+                    else float(getattr(sim, "wellplate_step_dt", 0.25))
                 )
             base_dt = max(1e-3, float(base_dt))
 
@@ -1293,11 +1159,11 @@ class WellPlateBridge(SimulationBridge):
         ldx = self._stage_x - wx
         ldy = self._stage_y - wy
 
-        # Tiling monolayers pass full (ldx, ldy) directly: reaction_diffusion uses
-        # native toroidal PDE wrap, while the 8 other monolayers use C0 mirror-reflection
+        # Tiling monolayers pass full (ldx, ldy) directly: toroidal PDEs wrap
+        # natively, while mirror-tiling monolayers use C0 mirror-reflection
         # tiling in _crop_fov / viewport renderers (smooth panning at 10x, zero seam at 20x+).
-        if self.backend_name == "erk_ktr":
-            sim.stage[:] = (ldx, ldy)
+        if hasattr(sim, "set_stage_um"):
+            sim.set_stage_um(ldx, ldy)
         else:
             w_px_um = max(float(getattr(sim, "world_pixel_size_um", 1.0)), 1e-9)
             ldx_px = ldx / w_px_um
@@ -1314,14 +1180,28 @@ class WellPlateBridge(SimulationBridge):
         return ldx, ldy
 
     def _is_transmitted_mode(self, sim: Any) -> bool:
-        """True if the currently rendered frame is transmitted light (BF/phase/DIC)."""
-        if self.backend_name in {"dictyostelium", "spt", "reaction_diffusion"}:
+        """True if the currently rendered frame is bright-background transmitted light (BF/phase/DIC)."""
+        if not getattr(sim, "supports_transmitted", True):
             return False
+        # Modular rig illuminators & condenser
+        epi_led = self._device_state.get("EpiLED", {}).get("label")
+        tx_led = self._device_state.get("TransmittedLED", {}).get("label")
+        if epi_led is not None and str(epi_led) != "Off":
+            if tx_led is None or str(tx_led) == "Off":
+                return False
+        condenser = self._device_state.get("Condenser", {}).get("label")
+        if condenser is not None:
+            if str(condenser).lower() == "darkfield":
+                return False
+        elif str(getattr(sim, "_default_transmitted_modality", "")).lower() == "darkfield":
+            return False
+        # Sync legacy mode from current LED / Filter Wheel state before checking
+        if hasattr(sim, "_update_mode"):
+            sim._update_mode()
+        elif hasattr(sim, "_update_from_devices"):
+            sim._update_from_devices()
         if getattr(sim, "mode", 0) != 0:
             return False
-        led = self._device_state.get("LED", {}).get("label")
-        if led == "BLUE" and self.backend_name == "erk_ktr":
-            return False  # CyanStim
         return True
 
     def _render_plastic_frame(
@@ -1406,7 +1286,7 @@ class WellPlateBridge(SimulationBridge):
     ) -> np.ndarray:
         """For non-tiling bounded-world sims, fill areas beyond ``sim.width/height``
         with clean substrate/media instead of repeating clamped edge pixels."""
-        if self._tile_monolayer or self.backend_name in _VIEWPORT_DIRECT_BACKENDS:
+        if getattr(sim, "wellplate_tiling", None) or getattr(sim, "wellplate_viewport_direct", False):
             return frame
         w_px_um = max(float(getattr(sim, "world_pixel_size_um", 1.0)), 1e-9)
         half_w = float(sim.width) * w_px_um / 2.0
@@ -1588,8 +1468,6 @@ def load_wellplate(
     core = UniMMCore()
     core.loadSystemConfiguration(str(cfg_path))
     bridge._core_ref = weakref.ref(core)
-    # Register dynamic reporter channels on core without re-initializing well A1 hooks
-    bridge._register_core_reporter_channels(core)
     _install_pixel_size(core, bridge._sim)
 
     # Start stage cleanly at well A1 center

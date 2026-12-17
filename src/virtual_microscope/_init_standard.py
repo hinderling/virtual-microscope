@@ -22,24 +22,43 @@ from virtual_microscope.engine.simulation_bridge import SimulationBridge, set_gl
 logger = logging.getLogger(__name__)
 
 
-def _install_pixel_size(core: UniMMCore, sim) -> None:
+_OBJ_LABEL_FACTORS: dict[str, int] = {
+    "10x": 1,
+    "20x": 2,
+    "40x": 4,
+    "100x": 8,
+}
+_OBJ_STATE_FACTORS: dict[int, int] = {0: 1, 1: 2, 2: 4, 3: 8}
+
+
+def _install_pixel_size(core: UniMMCore, sim=None, *, bridge=None) -> None:
     """Install getPixelSizeUm() returning correct um/camera-px for current objective.
 
     Camera always outputs 512x512 px regardless of objective.
     FOV in world px: 10x=512, 20x=256, 40x=128, 100x=64.
-    """
-    world_px_um = getattr(sim, 'world_pixel_size_um', 1.0)
-    _obj_factors = {0: 1, 1: 2, 2: 4, 3: 8}
 
-    def _get_pixel_size_um(cached=False):
+    Uses the label-aware mapping ``_OBJ_LABEL_FACTORS`` (falling back to
+    ``_OBJ_STATE_FACTORS`` if the objective label is unknown).  When
+    ``bridge`` is supplied, ``world_pixel_size_um`` is read dynamically from
+    ``bridge.sim`` so hot-swapping samples updates pixel calibration cleanly.
+    """
+    def _get_pixel_size_um(cached: bool = False) -> float:
+        target = bridge.sim if bridge is not None else sim
+        world_px_um = (
+            float(getattr(target, "world_pixel_size_um", 1.0))
+            if target is not None
+            else 1.0
+        )
         try:
+            label = core.getStateLabel("Objective")
+            if label in _OBJ_LABEL_FACTORS:
+                return world_px_um / _OBJ_LABEL_FACTORS[label]
             obj_state = core.getState("Objective")
+            return world_px_um / _OBJ_STATE_FACTORS.get(obj_state, 1)
         except Exception:
             return world_px_um
-        factor = _obj_factors.get(obj_state, 1)
-        return world_px_um / factor
 
-    core.getPixelSizeUm = _get_pixel_size_um
+    core.getPixelSizeUm = _get_pixel_size_um  # type: ignore[method-assign]
 
 
 def load_cfg(sim, cfg_path: Path, *,

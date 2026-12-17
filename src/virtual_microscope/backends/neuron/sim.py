@@ -72,6 +72,7 @@ class NeuronSim(SimBase):
     """Cultured primary cortical neuron simulation with organic morphology."""
 
     continuous = True
+    wellplate_expand_world: int = 1024
 
     def __init__(self, n_neurons=8, world_size=512, seed=42,
                  viewport_width=512, viewport_height=512,

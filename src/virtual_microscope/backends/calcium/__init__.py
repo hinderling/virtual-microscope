@@ -4,9 +4,10 @@ BACKEND_INFO = {
     "description": "Simulates calcium wave propagation across an epithelial cell monolayer. Features GCaMP reporter with SLM-triggered stimulation and temperature control.",
     "channels": ["phase-contrast", "GCaMP", "E-cadherin"],
     "continuous": True,
-    "extra_devices": ["SLM", "SLM-Mode", "Temperature"],
+    "extra_devices": ["SLM", "SLM-Mode", "Temperature", "Reset", "Modality", "DeformableMirror", "SIMPattern"],
     "specimen": "Epithelial monolayer with GCaMP calcium reporter",
     "modality": "Phase-contrast + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Observe calcium wave propagation across a cell monolayer using the GCaMP "
         "fluorescent reporter. Use SLM masks to trigger calcium release at "

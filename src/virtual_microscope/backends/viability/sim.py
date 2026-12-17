@@ -402,6 +402,26 @@ class ViabilitySim(DynamicVoronoiSim):
                 rng_seed=kw.get("rng_seed", int(self.seed) + 1000),
             )
 
+    def reset_sample(self, seed_override=None):
+        """Re-roll dead-cell selection to restore a fresh baseline well."""
+        kw = getattr(self, "_viab_init_kwargs", None) or {}
+        rng_seed = (
+            int(seed_override) + 1000
+            if seed_override is not None
+            else kw.get("rng_seed", int(self.seed) + 1000)
+        )
+        self.enable_viability_staining(
+            core=None,
+            live_fraction=getattr(self, "_viab_live_fraction", kw.get("live_fraction", 0.85)),
+            calcein_intensity=getattr(self, "_calcein_intensity", 130.0),
+            pi_intensity=getattr(self, "_pi_intensity", 160.0),
+            calcein_dead_fraction=getattr(self, "_calcein_dead_fraction", 0.05),
+            rng_seed=rng_seed,
+        )
+        self._bf_full = None
+        self._nuc_full = None
+        self._mem_full = None
+
     def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
         """Render clean un-noised float32 viewport photon field for Calcein-AM / PI modes."""
         cal_id = getattr(self, "_calcein_mode_id", None)

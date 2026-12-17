@@ -36,6 +36,7 @@ import numpy as np
 from pymmcore_plus import DeviceType
 from pymmcore_plus.experimental.unicore import UniMMCore
 
+from virtual_microscope._init_standard import _install_pixel_size
 from virtual_microscope.engine.simulation_bridge import (
     BRIDGE_REGISTRY,
     SimulationBridge,
@@ -45,14 +46,6 @@ from virtual_microscope.engine.simulation_bridge import (
 logger = logging.getLogger(__name__)
 
 RIGS_DIR: Path = Path(__file__).resolve().parent.parent / "rigs"
-
-_OBJ_LABEL_FACTORS: dict[str, int] = {
-    "10x": 1,
-    "20x": 2,
-    "40x": 4,
-    "100x": 8,
-}
-_OBJ_STATE_FACTORS: dict[int, int] = {0: 1, 1: 2, 2: 4, 3: 8}
 
 
 def list_rig_presets() -> list[str]:
@@ -124,24 +117,6 @@ class RigCapabilities:
         return self.to_dict().items()
 
 
-def _install_dynamic_pixel_size(core: UniMMCore, bridge: SimulationBridge) -> None:
-    """Install ``core.getPixelSizeUm()`` reading calibration from the mounted sample."""
-
-    def _get_pixel_size_um(cached: bool = False) -> float:
-        sim = bridge.sim
-        world_px_um = float(getattr(sim, "world_pixel_size_um", 1.0)) if sim is not None else 1.0
-        try:
-            label = core.getStateLabel("Objective")
-            if label in _OBJ_LABEL_FACTORS:
-                return world_px_um / _OBJ_LABEL_FACTORS[label]
-            obj_state = core.getState("Objective")
-            return world_px_um / _OBJ_STATE_FACTORS.get(obj_state, 1)
-        except Exception:
-            return world_px_um
-
-    core.getPixelSizeUm = _get_pixel_size_um  # type: ignore[method-assign]
-
-
 class MicroscopeRig:
     """Self-contained virtual microscope hardware rig with hot-swappable samples.
 
@@ -185,7 +160,7 @@ class MicroscopeRig:
             core.loadSystemConfiguration(str(resolved))
 
         bridge._core_ref = weakref.ref(core)
-        _install_dynamic_pixel_size(core, bridge)
+        _install_pixel_size(core, bridge=bridge)
 
         return cls(core=core, bridge=bridge, cfg_path=resolved, name=name)
 

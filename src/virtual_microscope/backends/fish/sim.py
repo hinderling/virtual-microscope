@@ -529,22 +529,30 @@ class FishSim(DynamicVoronoiSim):
         fish_green_img = self._render_fish_green_full()
 
         # Cy3 / SpectrumOrange emission (549/570 nm) -> green-excited orange/red filter slot
-        mode_id = self.add_channel(
-            "fish",
-            fish_img,
-            filter_label="mRFP1-Q66T(549/570)",
-            led_label="GREEN",
-        )
-        self._fish_mode_id = mode_id
+        if getattr(self, "_fish_mode_id", None) in self._extra_channels:
+            mode_id = self._fish_mode_id
+            self._extra_channels[mode_id]["image"] = fish_img
+        else:
+            mode_id = self.add_channel(
+                "fish",
+                fish_img,
+                filter_label="mRFP1-Q66T(549/570)",
+                led_label="GREEN",
+            )
+            self._fish_mode_id = mode_id
 
         # FITC / SpectrumGreen emission (483/506 nm) -> blue-excited green reference slot (CEP17)
-        green_mode_id = self.add_channel(
-            "fish-green",
-            fish_green_img,
-            filter_label="TagGFP2(483/506)",
-            led_label="BLUE",
-        )
-        self._fish_green_mode_id = green_mode_id
+        if getattr(self, "_fish_green_mode_id", None) in self._extra_channels:
+            green_mode_id = self._fish_green_mode_id
+            self._extra_channels[green_mode_id]["image"] = fish_green_img
+        else:
+            green_mode_id = self.add_channel(
+                "fish-green",
+                fish_green_img,
+                filter_label="TagGFP2(483/506)",
+                led_label="BLUE",
+            )
+            self._fish_green_mode_id = green_mode_id
 
         if core is not None:
             core.defineConfig("Channel", "fish-channel", "LED", "Label", "GREEN")

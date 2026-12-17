@@ -4,9 +4,10 @@ BACKEND_INFO = {
     "description": "Simulates budding yeast (S. cerevisiae) with cell-wall Calcofluor-White staining and GFP reporter. Supports temperature control and configurable division time.",
     "channels": ["phase-contrast", "Calcofluor-White", "GFP-reporter"],
     "continuous": False,
-    "extra_devices": ["Temperature"],
+    "extra_devices": ["Temperature", "DeformableMirror", "OffAxisLED"],
     "specimen": "Saccharomyces cerevisiae (budding yeast)",
     "modality": "Phase-contrast + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Observe budding yeast cells with Calcofluor-White cell-wall staining and "
         "a GFP reporter. Cells divide by budding at a configurable rate. "

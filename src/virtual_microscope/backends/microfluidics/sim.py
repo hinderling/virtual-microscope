@@ -73,6 +73,7 @@ class MicrofluidicsSim(SimBase):
 
     continuous = True
     _default_temperature = 20.0
+    wellplate_supported: bool = False
 
     def __init__(self, n_cells=30, channel_width=100, flow_speed=3.0,
                  world_size=512, seed=42, viewport_width=512, viewport_height=512,

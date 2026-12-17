@@ -128,6 +128,8 @@ class ColonySim:
 
     instrument_class: str = "colony_counter"
     supports_transmitted: bool = False
+    continuous: bool = False
+    wellplate_supported: bool = False
     sample_capabilities: dict = {
         "instrument_class": "colony_counter",
         "supports_transmitted": False,

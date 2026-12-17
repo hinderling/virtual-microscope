@@ -47,6 +47,8 @@ class DictyosteliumSim(SimBase):
     """
 
     continuous = True
+    wellplate_expand_world: int = 1024
+    wellplate_step_dt: float = 0.5
 
     STATE_VEGETATIVE = 0
     STATE_STREAMING = 1

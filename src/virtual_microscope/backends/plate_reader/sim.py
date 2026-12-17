@@ -150,6 +150,8 @@ class PlateReaderSim:
 
     instrument_class: str = "plate_reader"
     supports_transmitted: bool = False
+    continuous: bool = False
+    wellplate_supported: bool = False
     sample_capabilities: dict = {
         "instrument_class": "plate_reader",
         "supports_transmitted": False,

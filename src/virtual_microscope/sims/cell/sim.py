@@ -19,6 +19,8 @@ class ScatteredCellSim(SimBase):
     """Optmized microscope simulation with modular cell types."""
 
     continuous = True
+    wellplate_expand_world: int = 1024
+    wellplate_step_dt: float = 0.05
 
     def __init__(self, width: int = 1500, height: int = 1500,
                  n_cells: int = 240, cell_type: str = "optogenetic",

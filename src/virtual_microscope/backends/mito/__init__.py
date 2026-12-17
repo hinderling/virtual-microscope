@@ -4,9 +4,10 @@ BACKEND_INFO = {
     "description": "Simulates mitochondrial networks with tubules undergoing fission and fusion. Features MitoTracker staining with configurable fragmentation dynamics.",
     "channels": ["brightfield", "DAPI", "MitoTracker"],
     "continuous": True,
-    "extra_devices": [],
+    "extra_devices": ["Temperature", "Perfusion", "Modality", "DeformableMirror", "SIMPattern"],
     "specimen": "Cultured cells with MitoTracker-stained mitochondria",
     "modality": "Brightfield + epifluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Observe mitochondrial networks stained with MitoTracker. Tubules undergo "
         "stochastic fission and fusion, dynamically remodelling the network. "

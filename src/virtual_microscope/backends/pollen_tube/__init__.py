@@ -24,10 +24,11 @@ BACKEND_INFO = {
         "tip gradient."
     ),
     "channels": ["brightfield", "calcium"],
-    "continuous": True,
+    "continuous": False,
     "extra_devices": ["Perfusion"],
     "specimen": "Germinating pollen tubes (in vitro tip-growth assay)",
     "modality": "Brightfield + GCaMP-like tip Ca2+ fluorescence",
+    "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Acquire a 30-100 frame timelapse at 10x or 20x.  Detect tip "
         "positions per frame (calcium channel — bright Gaussian at tip — "
@@ -40,15 +41,11 @@ BACKEND_INFO = {
         "    oscillation suppression under Perfusion=Drug_B."
     ),
     "device_effects": {
-        "Perfusion=Drug": (
-            "Latrunculin-B: tip extension scales to 0.05x base rate "
-            "(near-stall).  Oscillation persists in growth-rate signal."
+        "Perfusion": (
+            "Drug (latrunculin-B): tip extension scales to 0.05x base rate (near-stall); "
+            "Drug_B (BAPTA-AM): tip Ca2+ gradient flattens (oscillation amp -> 0, peak -> 0.35x); "
+            "Off/Slow/Medium/Fast/Wash: drug cleared / not active."
         ),
-        "Perfusion=Drug_B": (
-            "BAPTA-AM: tip Ca2+ gradient flattens (oscillation amp -> 0, "
-            "peak intensity -> 0.35x base).  Growth continues."
-        ),
-        "Perfusion=Off|Slow|Medium|Fast|Wash": "Drug cleared / not active.",
     },
     "key_parameters": {
         "n_tubes": "Number of pollen tubes (default 10)",

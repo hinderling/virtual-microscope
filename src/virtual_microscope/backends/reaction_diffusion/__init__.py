@@ -4,7 +4,7 @@ BACKEND_INFO = {
     "description": "Simulates Gray-Scott reaction-diffusion Turing patterns with activator and inhibitor species. Supports SLM-based perturbation with configurable F/K parameters.",
     "channels": ["both-species", "activator-U", "inhibitor-V"],
     "continuous": True,
-    "extra_devices": ["SLM", "SLM-Mode"],
+    "extra_devices": ["SLM", "SLM-Mode", "Temperature", "SIMPattern"],
     "specimen": "Gray–Scott reaction–diffusion system",
     "modality": "Pseudo-fluorescence (activator / inhibitor concentration maps)",
     "instrument_class": "compound_microscope",
