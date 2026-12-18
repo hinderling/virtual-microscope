@@ -46,7 +46,6 @@ from pymmcore_plus.experimental.unicore import UniMMCore
 from virtual_microscope._init_standard import (
     _ensure_initial_channel,
     _install_pixel_size,
-    _install_unicore_gui_shims,
 )
 from virtual_microscope.backends import list_backends
 from virtual_microscope.engine.simulation_bridge import (
@@ -1472,7 +1471,6 @@ def load_wellplate(
     core = UniMMCore()
     core.loadSystemConfiguration(str(cfg_path))
     bridge._core_ref = weakref.ref(core)
-    _install_unicore_gui_shims(core)
     _install_pixel_size(core, bridge._sim)
     _ensure_initial_channel(core)
 

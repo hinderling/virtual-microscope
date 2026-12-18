@@ -27,7 +27,6 @@ class SimCameraDevice(CameraDevice):
         self.bridge = self._bridge if self._bridge is not None else bridge_module.GLOBAL_BRIDGE
         self._mask = None
         self._in_context: bool = False
-        self._external_exposure_emit: bool = False
         self._pending_exposure_emit: Optional[tuple[str, float]] = None
         # change limits of binning
         self.set_property_limits("Binning", (0, 20))
@@ -56,8 +55,6 @@ class SimCameraDevice(CameraDevice):
 
     def set_exposure(self, exposure: float) -> None:
         self._exposure = float(exposure)
-        if self._external_exposure_emit:
-            return
         if self._in_context:
             # Defer emission until __exit__ releases self._lock so listeners
             # (e.g. napari-micromanager's _restart_live calling

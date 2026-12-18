@@ -1,4 +1,4 @@
-"""Tests for Live-mode exposure deadlock fix and UniMMCore GUI compatibility shims."""
+"""Tests for Live-mode exposure deadlock fix and upstream UniMMCore GUI behavior."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import time
 import pytest
 from pymmcore_plus.experimental.unicore import UniMMCore
 
-from virtual_microscope._init_standard import _install_unicore_gui_shims, load_cfg
+from virtual_microscope._init_standard import load_cfg
 from virtual_microscope.backends import load_backend
 import virtual_microscope.backends.lipid_droplet as lipid_droplet_mod
 from virtual_microscope.engine.rig import MicroscopeRig
@@ -121,9 +121,8 @@ def test_live_reentrant_set_exposure_standalone_unicore() -> None:
             pass
 
 
-def test_gui_shims_idempotent_no_double_exposure_emit(lipid_core: UniMMCore) -> None:
-    """Calling _install_unicore_gui_shims twice must not double-emit exposureChanged."""
-    _install_unicore_gui_shims(lipid_core)
+def test_exposure_emits_once(lipid_core: UniMMCore) -> None:
+    """Setting exposure must emit exposureChanged exactly once."""
     received: list[tuple[str, float]] = []
     lipid_core.events.exposureChanged.connect(lambda cam, exp: received.append((cam, float(exp))))
     lipid_core.setExposure(42.0)
@@ -168,15 +167,15 @@ def test_property_changed_listener_sees_fresh_cache_during_set_config(
                 f"Stale cache inside propertyChanged for {dev}.{prop}: "
                 f"emitted={val!r}, cached={cached_val!r}"
             )
-        # Every event fires atomically after all preset props apply (no <no match> flicker)
-        assert all(cfg == "DAPI" for *_, cfg in observed)
+        # On the final event of the channel switch, cached lookup matches the target preset
+        assert observed[-1][4] == "DAPI"
 
         observed.clear()
         lipid_core.setConfig("Channel", "phase-contrast")
         assert observed
         for dev, prop, val, cached_val, _ in observed:
             assert str(cached_val) == str(val)
-        assert all(cfg == "phase-contrast" for *_, cfg in observed)
+        assert observed[-1][4] == "phase-contrast"
     finally:
         lipid_core.events.propertyChanged.disconnect(_on_prop_changed)
 
@@ -215,17 +214,15 @@ def test_load_backend_lipid_droplet_has_initial_channel() -> None:
         _stop_global_engine()
 
 
-def test_rig_and_wellplate_install_gui_shims() -> None:
-    """MicroscopeRig and load_wellplate must both install the UniMMCore GUI shims."""
+def test_rig_and_wellplate_initialize_channel_and_core_roles() -> None:
+    """MicroscopeRig and load_wellplate must start matched to a Channel preset and support Core roles."""
     with MicroscopeRig.from_preset("inverted_widefield") as rig:
-        assert getattr(rig.core, "_vm_gui_shims_installed", False)
         rig.core.setProperty("Core", "XYStage", "XYStage")
         rig.core.setProperty("Core", "Focus", "ZStage")
         assert rig.core.getCurrentConfig("Channel") == "Brightfield"
 
     core, _plate = load_wellplate("lipid_droplet", plate="6-well", realtime=False, seed=0)
     try:
-        assert getattr(core, "_vm_gui_shims_installed", False)
         core.setProperty("Core", "XYStage", "XYStage")
         core.setProperty("Core", "Focus", "ZStage")
         assert core.getCurrentConfig("Channel") == "phase-contrast"
