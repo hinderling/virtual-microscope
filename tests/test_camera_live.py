@@ -168,17 +168,31 @@ def test_property_changed_listener_sees_fresh_cache_during_set_config(
                 f"Stale cache inside propertyChanged for {dev}.{prop}: "
                 f"emitted={val!r}, cached={cached_val!r}"
             )
-        # On the final event of the channel switch, PresetsWidget's cached lookup matches!
-        assert observed[-1][4] == "DAPI"
+        # Every event fires atomically after all preset props apply (no <no match> flicker)
+        assert all(cfg == "DAPI" for *_, cfg in observed)
 
         observed.clear()
         lipid_core.setConfig("Channel", "phase-contrast")
         assert observed
         for dev, prop, val, cached_val, _ in observed:
             assert str(cached_val) == str(val)
-        assert observed[-1][4] == "phase-contrast"
+        assert all(cfg == "phase-contrast" for *_, cfg in observed)
     finally:
         lipid_core.events.propertyChanged.disconnect(_on_prop_changed)
+
+
+def test_set_shutter_open_emits_real_shutter_label(lipid_core: UniMMCore) -> None:
+    """setShutterOpen(False) must never emit propertyChanged with an empty device label."""
+    emitted: list[tuple[str, str, object]] = []
+    cb = lambda dev, prop, val: emitted.append((dev, prop, val))
+    lipid_core.events.propertyChanged.connect(cb)
+    try:
+        lipid_core.setShutterOpen(True)
+        lipid_core.setShutterOpen(False)
+        assert emitted
+        assert all(dev != "" for dev, _, _ in emitted), f"Empty shutter label emitted: {emitted}"
+    finally:
+        lipid_core.events.propertyChanged.disconnect(cb)
 
 
 def test_set_property_cache_rollback_on_error(lipid_core: UniMMCore) -> None:

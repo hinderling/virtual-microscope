@@ -79,6 +79,8 @@ def _install_unicore_gui_shims(core: UniMMCore) -> None:
     _orig_set_state = core.setState
     _orig_set_state_label = core.setStateLabel
     _orig_set_exposure = core.setExposure
+    _orig_set_config = core.setConfig
+    _orig_set_shutter_open = core.setShutterOpen
 
     _MISSING = object()
 
@@ -235,12 +237,56 @@ def _install_unicore_gui_shims(core: UniMMCore) -> None:
         if not emitted:
             core.events.exposureChanged.emit(label, exp_val)
 
+    def _set_config(groupName: str, configName: str) -> None:
+        """Apply multi-property Python presets atomically before emitting signals.
+
+        Prevents intermediate half-applied ``propertyChanged`` events (e.g.
+        ``LED`` updated before ``Filter Wheel``) from making ``PresetsWidget``
+        flash ``<no match>`` and hijack the channel via unblocked ``removeItem``,
+        and ensures ``configSet`` fires only once all properties are applied.
+        """
+        py_preset = (
+            getattr(core, "_py_config_groups", {})
+            .get(groupName, {})
+            .get(configName)
+        )
+        if not py_preset or len(py_preset) <= 1:
+            _orig_set_config(groupName, configName)
+            return
+
+        with (
+            core.events.propertyChanged.blocked(),
+            core.events.configSet.blocked(),
+        ):
+            _orig_set_config(groupName, configName)
+
+        # Refresh cache and emit consistent post-apply propertyChanged + configSet
+        for (dev, prop), val in py_preset.items():
+            try:
+                actual = core.getProperty(dev, prop)
+            except Exception:
+                actual = val
+            core.events.propertyChanged.emit(dev, prop, actual)
+        core.events.configSet.emit(groupName, configName)
+
+    def _set_shutter_open(*args: Any) -> None:
+        """Resolve Python shutter label before delegating (compat for pymmcore-plus <=0.17)."""
+        if len(args) == 1:
+            label = core.getShutterDevice()
+            if not label:
+                return
+            _orig_set_shutter_open(label, args[0])
+            return
+        _orig_set_shutter_open(*args)
+
     core.getProperty = _get_property  # type: ignore[method-assign]
     core.getPropertyFromCache = _get_property_from_cache  # type: ignore[method-assign]
     core.setProperty = _set_property  # type: ignore[method-assign]
     core.setState = _set_state  # type: ignore[method-assign]
     core.setStateLabel = _set_state_label  # type: ignore[method-assign]
     core.setExposure = _set_exposure  # type: ignore[method-assign]
+    core.setConfig = _set_config  # type: ignore[method-assign]
+    core.setShutterOpen = _set_shutter_open  # type: ignore[method-assign]
     core._vm_gui_shims_installed = True  # type: ignore[attr-defined]
 
 
