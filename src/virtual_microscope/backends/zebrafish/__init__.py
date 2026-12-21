@@ -1,27 +1,51 @@
 """zebrafish backend for virtual-microscope."""
 
 BACKEND_INFO = {
-    "description": "Simulates a zebrafish embryo tail with beating heart and circulating RBCs. Features flk1-GFP vasculature and myl7-mCherry cardiac marker with temperature and anesthesia.",
+    "description": (
+        "Simulates a 48 hpf zebrafish embryo (Danio rerio) with photorealistic translucent "
+        "3D brightfield stereomicroscopy optics (refractile golden-amber yolk sac with lipid "
+        "droplets, chevron somites, stacked-vacuole notochord, sculpted head/eye/otic vesicle, "
+        "dendritic melanophores), sequential beating two-chamber myl7:mCherry heart, pulsatile "
+        "arterial RBC flow, and flk1:GFP vascular endothelium."
+    ),
     "channels": ["brightfield", "flk1-GFP", "myl7-mCherry"],
     "continuous": True,
     "extra_devices": ["Temperature", "Anesthesia", "RotationStage", "LightSheetY", "LightSheetTiltX", "LightSheetTiltY"],
     "specimen": "Zebrafish embryo (Danio rerio, 48 hpf)",
-    "modality": "Brightfield + epifluorescence",
+    "modality": "Translucent brightfield (RGB) + epifluorescence",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "Observe a zebrafish embryo tail region with a beating heart and "
-        "circulating red blood cells. flk1-GFP labels vasculature endothelium; "
-        "myl7-mCherry marks cardiac muscle. Temperature affects heart rate and "
-        "development speed. Anesthesia (tricaine) slows or stops the heartbeat "
-        "for stable imaging."
+        "Image a living 48 hpf transgenic Tg(flk1:GFP; myl7:mCherry) zebrafish larva in "
+        "lateral view. Brightfield reveals translucent 3D anatomy (refractile golden yolk sac, "
+        "chevron myotomes, vacuolated notochord, pigmented eye & otic vesicle, fin fold, and "
+        "flowing erythrocytes). flk1-GFP labels cranial/trunk vessels (DA, PCV, ISVs, DLAV) and "
+        "myl7-mCherry marks the beating two-chamber heart (~150 bpm at 28°C). Modulate cardiac "
+        "rate and pulsatile blood flow via Temperature (Q10=2.0 around 28°C optimal; e.g. 15°C "
+        "slows heart rate ~2.5x, 37°C accelerates ~1.9x) or Tricaine MS-222 Anesthesia perfusion "
+        "('None'=100%, '0.01%'=50%, '0.02%'=20%, '0.04%'=5% near arrest; fully reversible back to "
+        "'None'). Programmatic toxicology assays also support set_pericardial_edema() and "
+        "set_isv_defects()."
     ),
     "device_effects": {
-        "Temperature": "Heart rate and development speed scale with temperature; optimal at 28°C",
-        "Anesthesia": "Tricaine (MS-222) progressively slows heartbeat and suppresses movement",
+        "Temperature": (
+            "Q10=2.0 cardiac & hemodynamic kinetics centered at 28°C optimal (~150 bpm); "
+            "cooling (10–20°C) produces reversible bradycardia and slower RBC flow, while "
+            "warming (30–37°C) accelerates heart rate and systolic arterial surge"
+        ),
+        "Anesthesia": (
+            "Tricaine (MS-222) bath perfusion pharmacology: state 0 ('None') = 100% baseline HR, "
+            "state 1 ('0.01%') = 50% light bradycardia, state 2 ('0.02%') = 20% strong bradycardia, "
+            "state 3 ('0.04%') = 5% deep anesthesia / near cardiac arrest; returning to 'None' "
+            "reversibly restores full heartbeat and circulation"
+        ),
+        "RotationStage": "Rotates embryo orientation in-plane around the FOV center for lateral/oblique alignment",
+        "LightSheetY": "Translates optional light-sheet illumination plane along Y across the embryo",
+        "LightSheetTiltX": "Tilts light-sheet plane along X for multi-angle optical sectioning",
+        "LightSheetTiltY": "Tilts light-sheet plane along Y for multi-angle optical sectioning",
     },
     "key_parameters": {
         "n_rbc": "Number of circulating red blood cells (default 30)",
-        "cardiac_freq": "Cardiac beating frequency in Hz (default 2.5)",
+        "cardiac_freq": "Baseline cardiac beating frequency in Hz at 28°C (default 2.5 Hz = 150 bpm)",
     },
 }
 
@@ -41,7 +65,4 @@ def setup_zebrafish(n_rbc=30, cardiac_freq=2.5, seed=42, internal_scale=2):
     sim = create_sim(n_rbc=n_rbc, cardiac_freq=cardiac_freq, seed=seed, internal_scale=internal_scale)
     core = load_cfg(sim, Path(__file__).parent / "zebrafish.cfg")
     core.setState("Temperature", 9)  # 28°C optimal
-    # Zebrafish pixel size: 5.0/2.5/1.25/0.625 µm/px
-    _zf_px = {0: 5.0, 1: 2.5, 2: 1.25, 3: 0.625}
-    core.getPixelSizeUm = lambda cached=False: _zf_px.get(core.getState("Objective"), 1.0)
     return core, sim

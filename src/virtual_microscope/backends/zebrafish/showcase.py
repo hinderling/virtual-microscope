@@ -28,11 +28,13 @@ def _colorize_fl(img: np.ndarray, color: tuple[int, int, int],
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     """Return 4 visually compelling 512x512 RGB images of the zebrafish backend.
 
-    1. Brightfield — transparent 48 hpf embryo anatomy (head, eye, heart, yolk,
-       chevron somites, vacuolated notochord, fin fold, dendritic melanophores)
+    1. Brightfield — photorealistic 3D translucent warm-RGB 48 hpf embryo
+       (refractile golden yolk sac with lipid spheres, chevron somites,
+       stacked-vacuole notochord, sculpted head/eye/otic vesicle, fin fold,
+       dendritic melanophores)
     2. Tg(flk1:GFP) — cranial & trunk vascular endothelium (DA, PCV, CVP, ISVs, DLAV)
     3. Tg(myl7:mCherry) — glowing beating two-chamber trabeculated heart
-    4. Composite: Tg(flk1:GFP; myl7:mCherry) vasculature + cardiac myocardium
+    4. Stereomicroscopy composite: translucent brightfield + flk1:GFP + myl7:mCherry
     """
     from virtual_microscope.backends.zebrafish import create_sim
 
@@ -40,9 +42,9 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     sim.camera_offset = np.array([75.0, 0.0])
     sim.focal_plane = 0.0
 
-    # 1 — Brightfield (preserve authentic transmitted Köhler tone without noise stretching)
+    # 1 — True-RGB translucent 3D brightfield stereomicroscopy
     bf = snap_channel(sim, mode=0, exposure=50.0)
-    img1 = apply_cmap(bf, "gray", stretch=False)
+    img1 = bf if (bf.ndim == 3 and bf.shape[2] == 3) else apply_cmap(bf, "gray", stretch=False)
 
     # 2 — GFP vasculature
     gfp = snap_channel(sim, mode=1, exposure=60.0)
@@ -52,7 +54,22 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     mch = snap_channel(sim, mode=2, exposure=60.0)
     img3 = _colorize_fl(mch, MCHERRY, phigh=99.96, gamma=0.88)
 
-    # 4 — Composite: GFP + mCherry
-    img4 = composite_add(img2, img3)
+    # 4 — Translucent BF + flk1:GFP + myl7:mCherry optical overlay (matches stereo-fluorescence reference)
+    # Gently suppress low-level yolk autofluorescence in the overlay so the golden yolk stays warm amber!
+    gfp_g = to_gray(gfp).astype(np.float32)
+    gfp_hi = max(float(np.percentile(gfp_g, 99.80)), 165.0)
+    gfp_n = np.clip((gfp_g / gfp_hi - 0.16) / 0.84, 0.0, 1.0) ** 0.92
+    gfp_ov = np.stack([gfp_n * 0.24, gfp_n * 1.00, gfp_n * 0.22], axis=-1)
+
+    mch_g = to_gray(mch).astype(np.float32)
+    mch_hi = max(float(np.percentile(mch_g, 99.96)), 165.0)
+    mch_n = np.clip((mch_g / mch_hi - 0.06) / 0.94, 0.0, 1.0) ** 0.82
+    mch_ov = np.stack([mch_n * 1.00, mch_n * 0.22, mch_n * 0.18], axis=-1)
+
+    bf_f = img1.astype(np.float32) / 255.0
+    fl_a = np.clip(np.maximum(gfp_n * 0.88, mch_n * 0.95), 0.0, 0.95)[..., None]
+    fluo_sum = np.clip(gfp_ov * 0.95 + mch_ov * 1.08, 0.0, 1.0)
+    merged = bf_f * (1.0 - 0.72 * fl_a) + fluo_sum * 0.96
+    img4 = np.clip(merged * 255.0, 0, 255).astype(np.uint8)
 
     return [img1, img2, img3, img4]

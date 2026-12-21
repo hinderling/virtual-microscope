@@ -1,28 +1,48 @@
 """dictyostelium backend for virtual-microscope."""
 
 BACKEND_INFO = {
-    "description": "Simulates Dictyostelium discoideum chemotaxis with cAMP wave relay. Features pacemaker-driven aggregation with SLM stimulation and temperature control.",
+    "description": (
+        "Simulates Dictyostelium discoideum collective chemotaxis with individually "
+        "resolved streaming amoebae, fine branching dendritic rivulets, granular "
+        "cobblestone aggregation mounds, cAMP wave relay, bPAC SLM optogenetics, "
+        "and temperature control."
+    ),
     "channels": ["dark-field", "GFP", "cAMP-reporter"],
     "continuous": True,
     "extra_devices": ["SLM", "Temperature", "SIMPattern", "Reset"],
     "specimen": "Dictyostelium discoideum (social amoeba)",
-    "modality": "Dark-field + epifluorescence",
+    "modality": "Dark-field / phase-contrast + epifluorescence",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "Watch Dictyostelium amoebae aggregate via cAMP chemotaxis. Pacemaker "
-        "cells emit periodic cAMP pulses that are relayed outward as spiral "
-        "waves, guiding cells toward aggregation centres. Use SLM to create "
-        "artificial cAMP sources and redirect streaming. Temperature modulates "
-        "relay kinetics and aggregation speed."
+        "Watch hundreds of individually resolved Dictyostelium amoebae stream head-to-tail "
+        "along fine branching dendritic rivulets toward granular aggregation mounds. "
+        "Pacemaker centers emit periodic cAMP pulses relayed outward as concentric/spiral "
+        "waves (visible in cAMP-reporter). Trigger artificial bPAC cAMP pulses and redirect "
+        "chemotaxis by projecting a binary mask onto the SLM (core.setSLMImage + "
+        "core.displaySLMImage). Adjust Temperature (Q10=2.0 around 22°C) to accelerate or "
+        "slow relay and streaming kinetics, or trigger Reset (core.setState('Reset', 1)) to "
+        "re-seed a fresh vegetative amoeba lawn with new pacemaker positions."
     ),
     "device_effects": {
-        "SLM": "Creates artificial cAMP point sources in illuminated regions",
-        "Temperature": "Modulates cAMP relay kinetics and cell motility speed",
+        "SLM": (
+            "Optogenetic bPAC stimulation: projecting an illuminated mask via "
+            "setSLMImage + displaySLMImage deposits local cAMP, launches outward "
+            "cAMP waves from the illuminated region, and redirects nearby streaming amoebae"
+        ),
+        "Temperature": (
+            "Q10=2.0 kinetics around 22°C (10°C cold slowdown, 22°C optimal, >30°C heat "
+            "suppression); scales cAMP relay frequency and chemotactic streaming speed"
+        ),
+        "Reset": (
+            "One-shot reset (setState('Reset', 1) / 'Trigger'): clears cAMP field and "
+            "re-initializes a fresh vegetative amoeba lawn with new pacemakers"
+        ),
+        "SIMPattern": "Structured illumination pattern state for optical super-resolution acquisition",
     },
     "key_parameters": {
-        "n_cells": "Number of amoebae (default 100)",
-        "n_pacemakers": "Number of pacemaker cells (default 3)",
-        "relay_radius": "cAMP relay radius in pixels (default 40)",
+        "n_cells": "Number of simulated amoeba agents (default 100)",
+        "n_pacemakers": "Number of pacemaker aggregation centers (default 3)",
+        "relay_radius": "cAMP cell-to-cell relay radius in world pixels (default 40)",
     },
 }
 

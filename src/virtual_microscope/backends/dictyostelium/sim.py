@@ -379,25 +379,31 @@ class DictyosteliumSim(SimBase):
         src_x = float(np.mean(xs))
         src_y = float(np.mean(ys))
 
-        # Vectorized lookup of non-refractory cells inside SLM mask
+        # Vectorized lookup of non-refractory cells inside SLM mask (or immediately adjacent)
         ix = np.clip(self._cell_x.astype(np.int32), 0, self.width - 1)
         iy = np.clip(self._cell_y.astype(np.int32), 0, self.height - 1)
-        in_mask = self._slm_mask[iy, ix] & (self._cell_refractory <= 0.0)
-        if np.any(in_mask):
-            self._cell_excited[in_mask] = True
-            self._cell_refractory[in_mask] = self._relay_refractory
-            self._wave_source_x[in_mask] = src_x
-            self._wave_source_y[in_mask] = src_y
-            self._has_source[in_mask] = True
+        in_mask = self._slm_mask[iy, ix]
+        d_slm = np.hypot(self._cell_x - src_x, self._cell_y - src_y)
+        near_slm = in_mask | (d_slm < max(24.0, self._relay_radius * 0.75))
+        excite_mask = in_mask & (self._cell_refractory <= 0.0)
+        if np.any(excite_mask):
+            self._cell_excited[excite_mask] = True
+            self._cell_refractory[excite_mask] = self._relay_refractory
+            self._cell_camp_level[excite_mask] = np.maximum(self._cell_camp_level[excite_mask], 1.15)
+        # Redirect illuminated & nearby cells toward the artificial bPAC cAMP source
+        if np.any(near_slm):
+            self._wave_source_x[near_slm] = src_x
+            self._wave_source_y[near_slm] = src_y
+            self._has_source[near_slm] = True
+            veg_n = near_slm & (self._cell_state == self.STATE_VEGETATIVE)
+            self._cell_state[veg_n] = self.STATE_STREAMING
 
-        # Deposit cAMP on PDE field (dt-scaled for smooth high-FPS behavior)
+        # Deposit cAMP on PDE field (area-independent local bPAC synthesis rate, dt-scaled)
         camp_ys = np.clip(ys // self._field_scale, 0, self._fh - 1)
         camp_xs = np.clip(xs // self._field_scale, 0, self._fw - 1)
-        np.add.at(
-            self._camp,
-            (camp_ys, camp_xs),
-            (self._slm_excitation_strength * dt) / len(xs),
-        )
+        slm_pde = np.zeros((self._fh, self._fw), dtype=bool)
+        slm_pde[camp_ys, camp_xs] = True
+        self._camp[slm_pde] += self._slm_excitation_strength * 0.45 * dt
 
         # Periodically launch a propagating cAMP wave from the SLM centroid
         self._slm_pulse_cooldown -= dt
@@ -730,14 +736,14 @@ class DictyosteliumSim(SimBase):
                     coh_vx = np.where(has_coh, (tx / t_norm) * self._chemo_speed * temp_factor, 0.0)
                     coh_vy = np.where(has_coh, (ty / t_norm) * self._chemo_speed * temp_factor, 0.0)
 
-            # 2) Lateral river-tributary bundling (pulls nearby parallel cells into shared dendritic streams)
+            # 2) Gentle lateral river-tributary bundling (forms fine 1-3 cell rivulets without chunky blobs)
             nbr_lat = (
                 stream_mask[:, None]
                 & (state[None, :] == self.STATE_STREAMING)
                 & has_src[None, :]
                 & same_src
-                & (dist_all > 6.5)
-                & (dist_all < 30.0)
+                & (dist_all > 6.0)
+                & (dist_all < 22.0)
                 & (dist_src[:, None] > 24.0)
                 & (fwd_cos > -0.25)
                 & (fwd_cos < 0.78)
@@ -747,12 +753,12 @@ class DictyosteliumSim(SimBase):
                 px_src = -uy_src
                 py_src = ux_src
                 lat_proj = dx_all * px_src[:, None] + dy_all * py_src[:, None]
-                w_lat = np.where(nbr_lat, (1.0 - dist_all / 30.0), 0.0)
+                w_lat = np.where(nbr_lat, (1.0 - dist_all / 22.0), 0.0)
                 w_lsum = np.sum(w_lat, axis=1)
                 has_lat = w_lsum > 1e-6
                 if np.any(has_lat):
                     avg_lat = np.sum(w_lat * np.sign(lat_proj), axis=1) / np.maximum(w_lsum, 1e-6)
-                    lat_mag = np.clip(avg_lat, -1.0, 1.0) * self._chemo_speed * 0.52 * temp_factor
+                    lat_mag = np.clip(avg_lat, -1.0, 1.0) * self._chemo_speed * 0.28 * temp_factor
                     bundle_vx = np.where(has_lat, px_src * lat_mag, 0.0)
                     bundle_vy = np.where(has_lat, py_src * lat_mag, 0.0)
 
@@ -1063,8 +1069,10 @@ class DictyosteliumSim(SimBase):
         self._camp[:] = 0.0
         self._mound_centers = []
 
-        # Appearance state
+        # Appearance state & renderer caches
         self._init_appearance_state(new_seed)
+        self._slm_mask = None
+        self._renderer.reset(new_seed)
 
         # Counters
         self._step_count = 0
