@@ -107,14 +107,12 @@ def _get_sphere_stamp(r_int_half: int, psf_q: int) -> np.ndarray:
     dist2 = xx * xx + yy * yy
     r2 = r * r
 
-    # 3D spherical chord thickness sqrt(1 - (r/R)^2) with gentle depth-of-field
-    # weighting so macro-droplets feel full & luminous while retaining smooth
-    # spherical edge falloff (never a flat uniform disc).
+    # Pronounced 3D spherical chord-thickness dome (bright rounded center falling
+    # off smoothly toward a crisp spherical limb — never a flat uniform disc).
     u2 = dist2 / max(r2, 1e-4)
     inside = u2 < 1.0
     dome = np.zeros((size, size), dtype=np.float32)
-    # Larger spheres slightly flatter across central focal slice (exp ~0.55..0.64)
-    exp = 0.56 if r < 10.0 else 0.62
+    exp = 0.78 if r < 10.0 else 0.88
     dome[inside] = np.power(np.maximum(0.0, 1.0 - u2[inside]), exp)
 
     # Convolve with widefield optical PSF
@@ -1267,7 +1265,7 @@ class LipidDropletSim(DynamicVoronoiSim):
         ou_std_unit = float(np.sqrt(max(0.0, 1.0 - ou_decay * ou_decay))) * 0.38
 
         r_lo, r_hi = self._ld_params.get("radius_range", (3.0, 8.0))
-        r_max_cap = max(8.5, float(r_hi) * 1.48)
+        r_max_cap = max(7.2, float(r_hi) * 1.12)
         eff_mean = float(np.clip(self._ld_params.get("intensity_mean", 155.0), 85.0, 175.0))
 
         # Pre-compute cell & nucleus geometry only if needed for nucleation
@@ -1407,9 +1405,13 @@ class LipidDropletSim(DynamicVoronoiSim):
 
                 # Smooth radius & maturity evolution under oleic acid / forskolin / basal
                 if gen > 0.02:
-                    grow_rate = 0.25 * gen * max(0.0, 1.0 - r / r_max_cap)
+                    grow_rate = 0.17 * gen * max(0.0, 1.0 - r / r_max_cap)
                     r = min(r_max_cap, r + grow_rate * dt)
-                    ld["intensity"] = min(238.0, float(ld["intensity"]) + 5.2 * gen * dt)
+                    # Gentle intensity rise capped so mature droplets retain 3D spherical dome shading
+                    target_int = min(192.0, eff_mean * 1.18)
+                    cur_int = float(ld["intensity"])
+                    if cur_int < target_int:
+                        ld["intensity"] = min(target_int, cur_int + 2.2 * gen * dt)
                 elif lys > 0.02:
                     shrink_rate = (0.24 + 0.035 * r) * lys
                     r = max(0.0, r - shrink_rate * dt)
@@ -1964,10 +1966,10 @@ class LipidDropletSim(DynamicVoronoiSim):
                     psf_r,
                 )
 
-        # Soft highlight roll-off above 195 ADU so clustered bright domes stay 3D
-        over = droplet_buf > 195.0
+        # Soft highlight roll-off on droplet buffer so densely clustered domes stay 3D
+        over = droplet_buf > 158.0
         if np.any(over):
-            droplet_buf[over] = 195.0 + 52.0 * np.tanh((droplet_buf[over] - 195.0) / 68.0)
+            droplet_buf[over] = 158.0 + 42.0 * np.tanh((droplet_buf[over] - 158.0) / 62.0)
 
         # 3. Two-scale widefield epifluorescence bloom computed at work_scale
         bloom_scale = min(1.0, psf_mult)
@@ -1976,21 +1978,27 @@ class LipidDropletSim(DynamicVoronoiSim):
             drop_low = cv2.resize(droplet_buf, (ww, wh), interpolation=cv2.INTER_AREA)
             nuc_core_hi = cv2.resize(nuc_core_w, (rw, rh), interpolation=cv2.INTER_LINEAR)
             droplet_buf *= (1.0 - 0.88 * nuc_core_hi)
-            halo_near_w = (0.17 * bloom_scale) * _fast_blur(drop_low, max(0.8, 1.55 * float(ws) * bloom_scale))
-            halo_far_w = (0.11 * bloom_scale) * _fast_blur(drop_low, max(1.8, 5.2 * float(ws) * bloom_scale))
+            halo_near_w = (0.10 * bloom_scale) * _fast_blur(drop_low, max(0.8, 1.45 * float(ws) * bloom_scale))
+            halo_far_w = (0.055 * bloom_scale) * _fast_blur(drop_low, max(1.8, 4.6 * float(ws) * bloom_scale))
             halo_w = halo_near_w * (1.0 - 0.45 * nuc_core_w) + halo_far_w * (1.0 - 0.60 * nuc_mask_w)
             bg_hi = cv2.resize(cyto_bg_w + halo_w, (rw, rh), interpolation=cv2.INTER_LINEAR)
             total = bg_hi + droplet_buf
+            ov_tot = total > 152.0
+            if np.any(ov_tot):
+                total[ov_tot] = 152.0 + 52.0 * np.tanh((total[ov_tot] - 152.0) / 68.0)
             img_g = np.clip(total, 0.0, 255.0).astype(np.uint8)
             return cv2.cvtColor(img_g, cv2.COLOR_GRAY2BGR)
 
         droplet_buf *= (1.0 - 0.88 * nuc_core_w)
-        halo_near = (0.17 * bloom_scale) * _fast_blur(droplet_buf, max(0.8, 1.55 * rs * bloom_scale))
-        halo_far = (0.11 * bloom_scale) * _fast_blur(droplet_buf, max(1.8, 5.2 * rs * bloom_scale))
+        halo_near = (0.10 * bloom_scale) * _fast_blur(droplet_buf, max(0.8, 1.45 * rs * bloom_scale))
+        halo_far = (0.055 * bloom_scale) * _fast_blur(droplet_buf, max(1.8, 4.6 * rs * bloom_scale))
         halo_far *= (1.0 - 0.60 * nuc_mask_w)
         halo_near *= (1.0 - 0.45 * nuc_core_w)
 
         total = cyto_bg_w + droplet_buf + halo_near + halo_far
+        ov_tot = total > 152.0
+        if np.any(ov_tot):
+            total[ov_tot] = 152.0 + 52.0 * np.tanh((total[ov_tot] - 152.0) / 68.0)
         img_g = np.clip(total, 0.0, 255.0).astype(np.uint8)
         if img_g.shape != (ih, iw):
             img_g = cv2.resize(img_g, (iw, ih), interpolation=cv2.INTER_LINEAR)
@@ -2064,8 +2072,8 @@ class LipidDropletSim(DynamicVoronoiSim):
                 strength = (0.40 + 0.60 * min(1.0, r_w / 6.0)) * mat
                 lx_i = int(round(float(ld["x"]) * rs))
                 ly_i = int(round(float(ld["y"]) * rs))
-                _splat_stamp(bright_acc, b_stamp, lx_i, ly_i, 16.5 * strength)
-                _splat_stamp(dark_acc, d_stamp, lx_i, ly_i, 7.5 * strength)
+                _splat_stamp(bright_acc, b_stamp, lx_i, ly_i, 19.5 * strength)
+                _splat_stamp(dark_acc, d_stamp, lx_i, ly_i, 9.8 * strength)
 
         for cell_idx, cell_mergers in enumerate(getattr(self, "_ld_mergers", [])):
             if renderable is not None and cell_idx < n_rend and not renderable[cell_idx]:

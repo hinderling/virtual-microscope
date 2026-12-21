@@ -12,19 +12,30 @@ from virtual_microscope._showcase_utils import (
 )
 
 
-def _bodipy_false_color(img: np.ndarray) -> np.ndarray:
-    """Map single-channel BODIPY 493/503 sensor frame to realistic green/chartreuse LUT.
+def _format_phase_contrast(img: np.ndarray) -> np.ndarray:
+    """Format phase-contrast frame with rich charcoal-gray Zernike dynamic range."""
+    f = to_gray(img).astype(np.float32)
+    lo = float(max(0.0, np.percentile(f, 0.5) - 16.0))
+    hi = float(min(255.0, np.percentile(f, 99.6) + 12.0))
+    if hi <= lo:
+        hi = lo + 1.0
+    t = np.clip((f - lo) / (hi - lo), 0.0, 1.0)
+    g = np.clip(np.power(t, 1.26) * 232.0 + 8.0, 0.0, 255.0).astype(np.uint8)
+    return np.stack([g, g, g], axis=-1)
 
-    Preserves 3D spherical dome highlights without clipping cores into flat discs:
-    dim cytoplasm maps to deep emerald green while bright 3D droplet cores warm
-    gently toward luminous chartreuse-yellow, matching real 493/503 micrographs.
+
+def _bodipy_false_color(img: np.ndarray) -> np.ndarray:
+    """Map single-channel BODIPY 493/503 sensor frame to realistic emerald-lime LUT.
+
+    Preserves 3D spherical dome highlights without clipping cores into flat yellow discs:
+    dim cytoplasm maps to deep forest emerald while bright 3D droplet cores glow
+    luminous lime-emerald, matching real BODIPY 493/503 hepatocyte micrographs.
     """
     gray = contrast_stretch(to_gray(img), plow=0.2, phigh=99.95)
     t = gray.astype(np.float32) / 255.0
-    # Smooth photographic BODIPY 493/503 fluorescence curve (emerald -> bright lime-gold)
-    r = np.clip((t ** 1.45) * 0.78 * 255.0, 0.0, 255.0)
-    g = np.clip((t ** 0.92) * 1.00 * 255.0, 0.0, 255.0)
-    b = np.clip((t ** 2.10) * 0.22 * 255.0, 0.0, 255.0)
+    r = np.clip((t ** 1.75) * 0.48 * 255.0, 0.0, 255.0)
+    g = np.clip((t ** 0.90) * 1.00 * 255.0, 0.0, 255.0)
+    b = np.clip((t ** 1.95) * 0.24 * 255.0, 0.0, 255.0)
     return np.stack([r, g, b], axis=-1).astype(np.uint8)
 
 
@@ -61,7 +72,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
 
     # 1 — Phase-contrast showing hepatocyte monolayer & refractile droplets
     bf = snap_channel(sim, mode=0, exposure=50.0)
-    img1 = apply_cmap(bf, "gray")
+    img1 = _format_phase_contrast(bf)
 
     # 2 — BODIPY 493/503 neutral lipid droplets (mode 3)
     ld = snap_channel(sim, mode=3, exposure=50.0)

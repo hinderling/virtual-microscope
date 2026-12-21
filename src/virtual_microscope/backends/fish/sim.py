@@ -29,7 +29,7 @@ import numpy as np
 
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.sims.voronoi.tissue_dynamics import DynamicVoronoiSim
-from virtual_microscope.sims.voronoi.voronoi import _fast_blur, _get_texture_tiles
+from virtual_microscope.sims.voronoi.voronoi import _fast_blur, _get_texture_tiles, _tile_full
 
 
 class FishSim(DynamicVoronoiSim):
@@ -706,8 +706,9 @@ class FishSim(DynamicVoronoiSim):
         if cell_polys:
             cm = np.zeros((h, w), dtype=np.uint8)
             cv2.fillPoly(cm, cell_polys, 255, lineType=cv2.LINE_AA)
-            cyto_f = _fast_blur(cm.astype(np.float32) * (1.0 / 255.0), 1.2 * s)
-            bg += 1.2 * cyto_f
+            cyto_f = _fast_blur(cm.astype(np.float32) * (1.0 / 255.0), 1.0 * s)
+            cyto_fine = _tile_full(tiles["cyto_fine"], tile_n, h, w, ox=self.seed * 17, oy=self.seed * 11)
+            bg += cyto_f * np.clip(1.5 + 0.55 * cyto_fine, 0.4, 2.8)
 
         # 2. Ultra-faint mottled nuclear chromatin bleed/autofluorescence (~4-8 ADU)
         pos_mask = self.has_nucleus_marker.copy()
@@ -727,9 +728,9 @@ class FishSim(DynamicVoronoiSim):
             )
             nucleoli = self._render_nucleoli_field(nuc_idxs, nuc_centers, nuc_radii)
 
-            # Very faint mottled chromatin shadow (~4.5-8 ADU, dark nucleolar voids)
+            # Subtle mottled chromatin ghost (~2.6-4.2 ADU, clean dark nucleolar voids)
             chrom_mod = np.clip(0.85 + 0.45 * chrom_tex, 0.25, 1.65)
-            bg += 5.5 * nuc_soft * chrom_mod * (1.0 - 0.65 * nucleoli)
+            bg += 2.8 * nuc_soft * chrom_mod * (1.0 - 0.72 * nucleoli)
 
         # 3. Subtle widefield out-of-focus scatter glow right around amplified clusters
         cluster_scatter = np.zeros((h, w), dtype=np.float32)
@@ -836,8 +837,8 @@ class FishSim(DynamicVoronoiSim):
                     continue
 
                 # Direct exact sub-pixel 2-component Airy/Gaussian splat
-                sigma_wing = sigma_eff * 2.25
-                r_px = max(3, int(np.ceil(sigma_wing * 2.6)))
+                sigma_wing = sigma_eff * 2.10
+                r_px = max(3, int(np.ceil(sigma_wing * 2.5)))
                 xi_i = int(round(vx))
                 yi_i = int(round(vy))
                 x_lo = max(0, xi_i - r_px)
@@ -855,7 +856,7 @@ class FishSim(DynamicVoronoiSim):
                 # Separable outer product is ~4x faster than 2D meshgrid exp
                 core = np.outer(np.exp(dy2 * inv_c), np.exp(dx2 * inv_c))
                 wing = np.outer(np.exp(dy2 * inv_w), np.exp(dx2 * inv_w))
-                buf[y_lo:y_hi, x_lo:x_hi] += amp * (0.88 * core + 0.12 * wing)
+                buf[y_lo:y_hi, x_lo:x_hi] += amp * (0.85 * core + 0.15 * wing)
 
         if far_buf is not None and far_sigmas:
             mean_s = float(np.mean(far_sigmas))

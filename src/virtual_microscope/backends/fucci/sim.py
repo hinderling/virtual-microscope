@@ -737,17 +737,24 @@ class FucciSim(DynamicVoronoiSim):
             dx = (xx - cx).astype(np.float32)
             dy = (yy - cy).astype(np.float32)
             rr = np.hypot(dx, dy)
-            # Soft rounded mitotic body clears the dissolved interphase nucleus
-            body_mask = np.clip((r_mit * 1.05 - rr) / max(1.0, 0.28 * r_mit), 0.0, 1.0)
+            ang_m = np.arctan2(dy, dx)
+            # Subtle organic wobble so the rounded mitotic cell never reads as a geometric circle
+            r_eff = r_mit * (1.0 + 0.045 * np.cos(2.0 * ang_m + float(idx) * 1.3) + 0.03 * np.sin(3.0 * ang_m - float(idx) * 0.7))
+            rn = rr / np.maximum(r_eff, np.float32(1.0))
+
+            # Soft rounded mitotic dome clears the dissolved interphase nucleus while keeping subtle grain
+            body_mask = np.clip((1.04 - rn) / 0.28, 0.0, 1.0)
             body_mask = body_mask * body_mask * (3.0 - 2.0 * body_mask)
-            # Subtle bright phase-contrast halo around rounded mitotic cell cortex
-            halo_ring = np.exp(-((rr - r_mit * 1.02) / max(1.5, 0.22 * r_mit)) ** 2)
+            # Organic phase-contrast mitotic rounding halo: crisp narrow dark cortex + luminous outer Becke halo
+            cortex_dark = np.exp(-((rn - 0.94) / 0.10) ** 2).astype(np.float32)
+            halo_ring = np.exp(-((rn - 1.12) / 0.19) ** 2).astype(np.float32) * (0.85 + 0.15 * np.cos(ang_m + float(idx)))
+            # Delicate central optical-density dimple over condensed metaphase plate
+            center_shad = np.exp(-(rn / 0.42) ** 2).astype(np.float32)
 
             roi = out_u8[y0:y1, x0:x1].astype(np.float32)
-            # Blend interior softly toward bright-neutral cytoplasm (clears dark interphase nucleus)
-            mean_bg = float(np.clip(np.median(roi), 105.0, 155.0))
-            roi_new = roi * (1.0 - 0.65 * round_w * body_mask) + (mean_bg + 8.0) * (0.65 * round_w * body_mask)
-            roi_new += (26.0 * round_w) * halo_ring
+            mean_bg = float(np.clip(np.median(roi), 102.0, 148.0))
+            roi_new = roi * (1.0 - 0.52 * round_w * body_mask) + (mean_bg + 6.0) * (0.52 * round_w * body_mask)
+            roi_new += (30.0 * round_w) * halo_ring - (16.0 * round_w) * cortex_dark - (7.0 * round_w) * center_shad
             out_u8[y0:y1, x0:x1] = np.clip(roi_new, 0.0, 255.0).astype(np.uint8)
             modified = True
 
@@ -912,12 +919,19 @@ class FucciSim(DynamicVoronoiSim):
             cm = np.zeros((h, w), dtype=np.uint8)
             cv2.fillPoly(cm, cell_polys, 255, lineType=cv2.LINE_AA)
             cyto_med = tiles["cyto_med"][:tile_n, :tile_n]
+            cyto_fine = tiles["cyto_fine"][:tile_n, :tile_n]
             ry = (h + tile_n - 1) // tile_n
             rx = (w + tile_n - 1) // tile_n
             cyto_tiled = np.tile(cyto_med, (ry, rx))[:h, :w]
+            fine_tiled = np.tile(cyto_fine, (ry, rx))[:h, :w]
+            # Subtle intercellular dark seams so contiguous monolayer silhouettes read organically
+            seam_u8 = np.zeros((h, w), dtype=np.uint8)
+            cv2.polylines(seam_u8, cell_polys, True, 255, thickness=max(1, int(round(0.8 * r_scale))), lineType=cv2.LINE_AA)
+            seam_f = _fast_blur(seam_u8.astype(np.float32) * (1.0 / 255.0), 0.7 * r_scale)
             autofluo = (
                 (cm.astype(np.float32) * (1.0 / 255.0))
-                * np.clip(1.8 + 0.55 * cyto_tiled, 0.5, 3.0)
+                * np.clip(3.8 + 1.0 * cyto_tiled + 0.6 * fine_tiled, 1.0, 6.2)
+                * np.clip(1.0 - 0.65 * seam_f, 0.25, 1.0)
             )
 
         # Exact organic oval nuclear geometry matching voronoi.py phase contrast
@@ -981,18 +995,18 @@ class FucciSim(DynamicVoronoiSim):
             nucleoli_wide = _fast_blur(nucleoli, 0.95 * r_scale)
             perinuc_rim = np.maximum(0.0, nucleoli_wide - nucleoli)
 
-            # Precompute combined chromatin + perinucleolar + nucleolar void multipliers
+            # Precompute combined chromatin + perinucleolar + crisp dark nucleolar cavities
             # once per step so Cdt1, Geminin, and H2B skip redundant full-frame array ops
             fucci_chrom = np.clip(
-                1.0 + 0.23 * chrom_tex + 0.14 * np.maximum(chrom_tex - 0.50, 0.0),
-                0.55, 1.46,
+                1.0 + 0.24 * chrom_tex + 0.11 * fine_tex + 0.14 * np.maximum(chrom_tex - 0.50, 0.0),
+                0.52, 1.48,
             )
-            fucci_mod = fucci_chrom * (1.0 + 0.24 * perinuc_rim) * (1.0 - 0.62 * nucleoli)
+            fucci_mod = fucci_chrom * (1.0 + 0.28 * perinuc_rim) * (1.0 - 0.74 * nucleoli)
             h2b_chrom = np.clip(
-                1.0 + 0.25 * chrom_tex + 0.07 * fine_tex + 0.26 * np.maximum(chrom_tex - 0.44, 0.0),
-                0.56, 1.52,
+                1.0 + 0.26 * chrom_tex + 0.12 * fine_tex + 0.26 * np.maximum(chrom_tex - 0.44, 0.0),
+                0.52, 1.54,
             )
-            h2b_mod = h2b_chrom * (1.0 + 0.32 * perinuc_rim) * (1.0 - 0.78 * nucleoli)
+            h2b_mod = h2b_chrom * (1.0 + 0.36 * perinuc_rim) * (1.0 - 0.85 * nucleoli)
         else:
             polys_outer = []
             polys_mid1 = []
@@ -1164,15 +1178,15 @@ class FucciSim(DynamicVoronoiSim):
                 core_roi = np.zeros((rh, rw), dtype=np.float32)
 
                 crng = np.random.default_rng(int(self.seed) + int(idx) * 997 + 313)
-                n_chrom = 16
+                n_chrom = 18
                 asp_i = float(self._nuc_aspect[idx])
                 ori_i = float(self._nuc_orient[idx])
                 co_i, so_i = np.cos(ori_i), np.sin(ori_i)
-                plate_half = 1.00 * r_inter
+                plate_half = 1.14 * r_inter
 
-                # Crisp feathery arms + tight bright kinetochore core
-                thick_arm = max(1, int(round(0.078 * r_inter)))
-                core_rad_px = max(2, int(round(0.145 * r_inter * 4.0)))
+                # Crisp feathery individual chromosome arms (avoids solid white bar fusion!)
+                thick_arm = max(1, int(round(0.068 * r_inter)))
+                core_rad_px = max(1, int(round(0.095 * r_inter * 4.0)))
                 chrom_amp = base_g1 * cond_gain * w_chrom
 
                 # Generate prophase anchors & sort by equatorial projection so
@@ -1196,14 +1210,15 @@ class FucciSim(DynamicVoronoiSim):
 
                 for k, (_, pro_off, pro_ang, pro_bend, pro_len) in enumerate(pro_list):
                     y_norm = -1.0 + 2.0 * (k + 0.5) / n_chrom
-                    y_slot = (y_norm + float(crng.uniform(-0.06, 0.06))) * plate_half
-                    x_jit = float(crng.uniform(-0.09, 0.09)) * r_inter
-                    arm_len1 = float(crng.uniform(0.32, 0.56)) * r_inter
-                    arm_len2 = float(crng.uniform(0.30, 0.52)) * r_inter
-                    flare1 = float(crng.uniform(0.16, 0.46))
-                    flare2 = float(crng.uniform(-0.46, -0.16))
-                    meta_sign = 1.0 if (k % 2 == 0) else -1.0
-                    cb = float(crng.uniform(0.84, 1.16))
+                    y_slot = (y_norm + float(crng.uniform(-0.08, 0.08))) * plate_half
+                    x_jit = float(crng.uniform(-0.15, 0.15)) * r_inter
+                    arm_len1 = float(crng.uniform(0.36, 0.58)) * r_inter
+                    arm_len2 = float(crng.uniform(0.34, 0.54)) * r_inter
+                    flare1 = float(crng.uniform(0.18, 0.58))
+                    flare2 = float(crng.uniform(-0.58, -0.18))
+                    meta_sign = 1.0 if crng.random() < 0.5 else -1.0
+                    bend_k = float(crng.uniform(-0.16, 0.16))
+                    cb = float(crng.uniform(0.78, 1.18))
 
                     meta_off = x_jit * ax + y_slot * eq
                     base_off = pro_off * (1.0 - cong) + meta_off * cong
@@ -1223,11 +1238,11 @@ class FucciSim(DynamicVoronoiSim):
                         a_dir2 = -ax * meta_sign + flare2 * eq
                         a_dir2 /= max(np.linalg.norm(a_dir2), 1e-6)
                         meta_pts = [
-                            ctr + arm_len1 * a_dir1,
-                            ctr + 0.48 * arm_len1 * a_dir1,
+                            ctr + arm_len1 * a_dir1 + (bend_k * arm_len1) * eq,
+                            ctr + 0.52 * arm_len1 * a_dir1,
                             ctr,
-                            ctr + 0.48 * arm_len2 * a_dir2,
-                            ctr + arm_len2 * a_dir2,
+                            ctr + 0.52 * arm_len2 * a_dir2,
+                            ctr + arm_len2 * a_dir2 - (bend_k * arm_len2) * eq,
                         ]
                         pts_f = np.array([
                             pp * (1.0 - cong) + mp * cong
@@ -1248,8 +1263,8 @@ class FucciSim(DynamicVoronoiSim):
                                 val_core, -1, lineType=cv2.LINE_AA, shift=2,
                             )
                     else:
-                        y_lat = y_slot * (1.0 - 0.30 * sep) * (1.0 - 0.38 * (1.0 - arm_tuck))
-                        bow = 0.26 * (y_norm * y_norm) * r_inter * sep
+                        y_lat = y_slot * (1.0 - 0.34 * sep) * (1.0 - 0.38 * (1.0 - arm_tuck))
+                        bow = 0.16 * (y_norm * y_norm) * r_inter * sep
 
                         for pole_sign, target_pole in ((-1.0, c_minus), (1.0, c_plus)):
                             pole_vec = target_pole - mid_c
@@ -1258,17 +1273,19 @@ class FucciSim(DynamicVoronoiSim):
                                 pole_vec / pole_dist if pole_dist > 1e-4 else pole_sign * ax
                             )
                             eq_pole = np.array([-dir_pole[1], dir_pole[0]], dtype=np.float64)
+                            # Keep clean dark equatorial spindle gap between separating chromatid brushes
+                            sep_eff = min(1.0, sep * 1.12 + 0.14 * _smoothstep(sep / 0.18))
                             kin_pos = (
                                 mid_c - off_roi
-                                + (sep * pole_dist - bow) * dir_pole
-                                + (x_jit * (1.0 - 0.75 * sep)) * dir_pole
+                                + (sep_eff * pole_dist - bow) * dir_pole
+                                + (x_jit * (1.0 - 0.85 * sep)) * dir_pole
                                 + y_lat * eq_pole
                             )
 
-                            fan_base = 0.26 * y_norm * (1.0 - 0.30 * sep)
-                            trail_dir1 = -dir_pole + (flare1 * 0.85 + fan_base) * eq_pole
+                            fan_base = 0.24 * y_norm * (1.0 - 0.30 * sep)
+                            trail_dir1 = -dir_pole + (flare1 * 0.80 + fan_base) * eq_pole
                             trail_dir1 /= max(np.linalg.norm(trail_dir1), 1e-6)
-                            trail_dir2 = -dir_pole + (flare2 * 0.85 + fan_base) * eq_pole
+                            trail_dir2 = -dir_pole + (flare2 * 0.80 + fan_base) * eq_pole
                             trail_dir2 /= max(np.linalg.norm(trail_dir2), 1e-6)
 
                             m_dir1 = ax * meta_sign + flare1 * eq
@@ -1281,7 +1298,8 @@ class FucciSim(DynamicVoronoiSim):
                             d2 = m_dir2 * (1.0 - drag) + trail_dir2 * drag
                             d2 /= max(np.linalg.norm(d2), 1e-6)
 
-                            ana_stretch = 1.0 + 0.24 * np.sin(np.pi * min(1.0, sep))
+                            # Compact trailing arms so opposing sister chromatids never overlap mid-spindle
+                            ana_stretch = 0.68 + 0.14 * np.sin(np.pi * min(1.0, sep))
                             l1 = arm_len1 * ana_stretch * arm_tuck
                             l2 = arm_len2 * ana_stretch * arm_tuck
 
@@ -1305,11 +1323,11 @@ class FucciSim(DynamicVoronoiSim):
                                 val_core, -1, lineType=cv2.LINE_AA, shift=2,
                             )
 
-                arms_soft = _fast_blur(arms_roi, 0.45 * s)
-                core_soft = _fast_blur(core_roi, 0.72 * s)
-                chrom_sig = np.maximum(arms_soft, 0.88 * core_soft) + 0.30 * core_soft
+                arms_soft = _fast_blur(arms_roi, 0.36 * s)
+                core_soft = _fast_blur(core_roi, 0.46 * s)
+                chrom_sig = np.maximum(arms_soft, 0.68 * core_soft) + 0.18 * core_soft
                 mit_h2b[y0:y1, x0:x1] += chrom_sig
-                excl_roi = np.clip(_fast_blur(chrom_sig, 1.05 * s) / 170.0, 0.0, 1.0)
+                excl_roi = np.clip(_fast_blur(chrom_sig, 0.95 * s) / 170.0, 0.0, 1.0)
                 mit_excl[y0:y1, x0:x1] = np.maximum(mit_excl[y0:y1, x0:x1], excl_roi)
 
             # ── 2. Reforming Telophase Daughter Nuclei (u: 0.70 -> 1.00) ──
@@ -1604,12 +1622,12 @@ class FucciSim(DynamicVoronoiSim):
             v_norm = np.clip(inter_vals / vmax, 0.0, 1.0)
 
             dome_u8 = np.zeros((h, w), dtype=np.uint8)
-            _paint_quantized(dome_u8, shared["polys_outer"], 0.34 * v_norm, bins=64)
-            _paint_quantized(dome_u8, shared["polys_mid1"], 0.62 * v_norm, bins=64)
-            _paint_quantized(dome_u8, shared["polys_mid2"], 0.85 * v_norm, bins=64)
+            _paint_quantized(dome_u8, shared["polys_outer"], 0.48 * v_norm, bins=64)
+            _paint_quantized(dome_u8, shared["polys_mid1"], 0.74 * v_norm, bins=64)
+            _paint_quantized(dome_u8, shared["polys_mid2"], 0.90 * v_norm, bins=64)
             _paint_quantized(dome_u8, shared["polys_core"], 1.00 * v_norm, bins=64)
             dome = (
-                _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 1.10 * s)
+                _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 0.85 * s)
                 * (brightness_scale * vmax)
             )
             dome *= shared["fucci_mod"]
@@ -1708,12 +1726,12 @@ class FucciSim(DynamicVoronoiSim):
             v_norm = np.clip(inter_vals / vmax, 0.0, 1.0)
 
             dome_u8 = np.zeros((h, w), dtype=np.uint8)
-            _paint_quantized(dome_u8, shared["polys_outer"], 0.34 * v_norm, bins=64)
-            _paint_quantized(dome_u8, shared["polys_mid1"], 0.62 * v_norm, bins=64)
-            _paint_quantized(dome_u8, shared["polys_mid2"], 0.85 * v_norm, bins=64)
+            _paint_quantized(dome_u8, shared["polys_outer"], 0.48 * v_norm, bins=64)
+            _paint_quantized(dome_u8, shared["polys_mid1"], 0.74 * v_norm, bins=64)
+            _paint_quantized(dome_u8, shared["polys_mid2"], 0.90 * v_norm, bins=64)
             _paint_quantized(dome_u8, shared["polys_core"], 1.00 * v_norm, bins=64)
             dome = (
-                _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 1.10 * s)
+                _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 0.85 * s)
                 * vmax
             )
 

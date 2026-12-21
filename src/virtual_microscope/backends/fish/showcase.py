@@ -15,18 +15,17 @@ def _tint_dapi(img: np.ndarray) -> np.ndarray:
     and SpectrumGreen FISH puncta stay crisp and vivid.
     """
     g = to_gray(img).astype(np.float32)
-    # Soft floor mapping preserves subtle dark-navy sCMOS noise (~2-12 ADU)
-    # Deep sapphire/cobalt blue LUT (low R/G contamination) matching ref_fish_fl
-    t = np.clip((g - 1.0) / 250.0, 0.0, 1.0)
-    t_mid = np.power(t, 1.02)
+    # Deep sapphire/cobalt blue LUT (low R/G contamination) with crisp chromatin & nucleoli
+    t = np.clip((g - 1.5) / 244.0, 0.0, 1.0)
+    t_mid = np.power(t, 0.96)
     out = np.zeros((*g.shape, 3), dtype=np.float32)
-    out[..., 0] = 8.0 * t_mid + 20.0 * (t ** 2.8)
-    out[..., 1] = 36.0 * t_mid + 44.0 * (t ** 2.4)
-    out[..., 2] = 178.0 * t_mid + 46.0 * (t ** 1.6)
+    out[..., 0] = 9.0 * t_mid + 24.0 * (t ** 2.6)
+    out[..., 1] = 48.0 * t_mid + 52.0 * (t ** 2.2)
+    out[..., 2] = 196.0 * t_mid + 50.0 * (t ** 1.5)
     # Subtle dark-navy sCMOS baseline tint (keeps background authentic, never pure 0)
     out[..., 0] += 1.5
-    out[..., 1] += 4.5
-    out[..., 2] += 9.5
+    out[..., 1] += 3.5
+    out[..., 2] += 7.5
     return np.clip(out, 0.0, 255.0).astype(np.uint8)
 
 

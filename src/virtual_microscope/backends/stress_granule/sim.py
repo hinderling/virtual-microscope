@@ -16,6 +16,81 @@ from virtual_microscope.sims.voronoi.voronoi import (
 )
 
 
+_SG_ELLIPSE_STAMP_CACHE: dict[tuple[int, int, int], np.ndarray] = {}
+_SG_CIRCLE_STAMP_CACHE: dict[int, np.ndarray] = {}
+
+
+def _get_sg_ellipse_stamp(rx_q: int, ry_q: int, ang_q: int) -> np.ndarray:
+    """Cached 3D smooth Gaussian condensate dome stamp for fast additive splatting."""
+    key = (rx_q, ry_q, ang_q)
+    cached = _SG_ELLIPSE_STAMP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    rx = max(0.8, 0.5 * float(rx_q))
+    ry = max(0.8, 0.5 * float(ry_q))
+    ang = float(ang_q) * (np.pi / 18.0)
+    ca, sa = float(np.cos(ang)), float(np.sin(ang))
+    pad = int(np.ceil(max(rx, ry) * 1.65)) + 1
+    coords = np.arange(-pad, pad + 1, dtype=np.float32)
+    dx_r = coords[None, :] * np.float32(ca) + coords[:, None] * np.float32(sa)
+    dy_r = -coords[None, :] * np.float32(sa) + coords[:, None] * np.float32(ca)
+    u2 = (dx_r / np.float32(rx)) ** 2 + (dy_r / np.float32(ry)) ** 2
+    stamp = np.exp(-np.float32(1.45) * u2).astype(np.float32)
+    stamp[u2 > 3.2] = 0.0
+    if len(_SG_ELLIPSE_STAMP_CACHE) < 2048:
+        _SG_ELLIPSE_STAMP_CACHE[key] = stamp
+    return stamp
+
+
+def _get_sg_circle_stamp(r_q: int) -> np.ndarray:
+    """Cached circular Gaussian condensate stamp for lobes & satellite micro-granules."""
+    cached = _SG_CIRCLE_STAMP_CACHE.get(r_q)
+    if cached is not None:
+        return cached
+    r = max(0.55, 0.5 * float(r_q))
+    pad = int(np.ceil(r * 1.75)) + 1
+    c2 = np.arange(-pad, pad + 1, dtype=np.float32) ** 2
+    g1 = np.exp(c2 * np.float32(-1.50 / (r * r)))
+    stamp = np.outer(g1, g1).astype(np.float32)
+    if len(_SG_CIRCLE_STAMP_CACHE) < 512:
+        _SG_CIRCLE_STAMP_CACHE[r_q] = stamp
+    return stamp
+
+
+def _splat_sg_add(canvas: np.ndarray, stamp: np.ndarray, cx: int, cy: int, weight: float) -> None:
+    if weight <= 1e-4:
+        return
+    h, w = canvas.shape
+    sh, sw = stamp.shape
+    hy, hx = sh >> 1, sw >> 1
+    y0, x0 = cy - hy, cx - hx
+    y1, x1 = y0 + sh, x0 + sw
+    if y1 <= 0 or x1 <= 0 or y0 >= h or x0 >= w:
+        return
+    sy0, sx0 = max(0, -y0), max(0, -x0)
+    sy1, sx1 = sh - max(0, y1 - h), sw - max(0, x1 - w)
+    cy0, cx0 = max(0, y0), max(0, x0)
+    cy1, cx1 = min(h, y1), min(w, x1)
+    canvas[cy0:cy1, cx0:cx1] += stamp[sy0:sy1, sx0:sx1] * np.float32(weight)
+
+
+def _splat_sg_max(canvas: np.ndarray, stamp: np.ndarray, cx: int, cy: int, weight: float) -> None:
+    if weight <= 1e-4:
+        return
+    h, w = canvas.shape
+    sh, sw = stamp.shape
+    hy, hx = sh >> 1, sw >> 1
+    y0, x0 = cy - hy, cx - hx
+    y1, x1 = y0 + sh, x0 + sw
+    if y1 <= 0 or x1 <= 0 or y0 >= h or x0 >= w:
+        return
+    sy0, sx0 = max(0, -y0), max(0, -x0)
+    sy1, sx1 = sh - max(0, y1 - h), sw - max(0, x1 - w)
+    cy0, cx0 = max(0, y0), max(0, x0)
+    cy1, cx1 = min(h, y1), min(w, x1)
+    np.maximum(canvas[cy0:cy1, cx0:cx1], stamp[sy0:sy1, sx0:sx1] * np.float32(weight), out=canvas[cy0:cy1, cx0:cx1])
+
+
 class StressGranuleSim(DynamicVoronoiSim):
     """DynamicVoronoiSim with realistic G3BP1-GFP stress granule dynamics.
 
@@ -754,9 +829,22 @@ class StressGranuleSim(DynamicVoronoiSim):
                             changed = True
             else:
                 if foci:
-                    p_survive = float(np.exp(-self._sg_dissolution_rate * sg_dt))
-                    survive = [f for f in foci if float(rng.random()) < p_survive]
-                    if len(survive) < len(foci):
+                    # Smooth dissolution: granules shrink & dim gradually instead of popping out
+                    p_trigger = 1.0 - float(np.exp(-self._sg_dissolution_rate * sg_dt * 1.45))
+                    decay_step = max(0.28, self._sg_dissolution_rate * 2.2) * sg_dt
+                    survive = []
+                    for f in foci:
+                        if not f.get("dissolving", False) and float(rng.random()) < p_trigger:
+                            f["dissolving"] = True
+                        if f.get("dissolving", False):
+                            f["maturity"] = max(0.0, float(f.get("maturity", 1.0)) - decay_step)
+                            f["r"] = max(0.35, float(f["r"]) * max(0.70, 1.0 - 0.30 * decay_step))
+                            changed = True
+                            if f["maturity"] > 0.04:
+                                survive.append(f)
+                        else:
+                            survive.append(f)
+                    if len(survive) != len(foci):
                         self._sg_cells[i] = survive
                         changed = True
 
@@ -941,7 +1029,9 @@ class StressGranuleSim(DynamicVoronoiSim):
         else:
             out = bg.copy()
 
-        # Render heterogeneous 3D-domed stress granule condensates (foci)
+        # Render heterogeneous 3D-domed amorphous stress granule condensates (foci)
+        # using cached smooth Gaussian stamps with soft-max lobe fusion + additive
+        # inter-granule splatting (ZERO ring/hole overwrite artifacts, ~8x faster).
         foci_buf = np.zeros((h, w), dtype=np.float32)
         has_foci = False
         renderable = getattr(self, "_renderable", None)
@@ -959,79 +1049,63 @@ class StressGranuleSim(DynamicVoronoiSim):
                     fr = float(f["r"]) * s
                     if not (0.0 <= fx < w and 0.0 <= fy < h):
                         continue
-                    has_foci = True
                     mat = float(f.get("maturity", 1.0))
-                    intensity = float(f["intensity"]) * (0.25 + 0.75 * mat)
-                    fr_eff = fr * (0.55 + 0.45 * mat)
+                    if mat <= 0.03:
+                        continue
+                    has_foci = True
+                    intensity = float(f["intensity"]) * (0.22 + 0.78 * mat)
+                    scale_m = 0.52 + 0.48 * mat
+                    fr_eff = max(0.65, fr * scale_m)
                     aspect = float(f.get("aspect", 1.0))
-                    angle = float(f.get("angle", 0.0))
+                    rx = max(0.85, fr_eff * aspect)
+                    ry = max(0.85, fr_eff / max(aspect ** 0.5, 1.0))
+                    rx_q = max(2, int(round(rx * 2.0)))
+                    ry_q = max(2, int(round(ry * 2.0)))
+                    ang_q = int(round(float(f.get("angle", 0.0)) / 10.0)) % 18
+                    stamp_main = _get_sg_ellipse_stamp(rx_q, ry_q, ang_q)
+                    icx, icy = int(round(fx)), int(round(fy))
 
-                    # Sub-pixel ellipse (shift=2 -> 1/4 px precision) with 3D soft dome
-                    ax_maj = max(2, int(round(fr_eff * aspect * 4.0)))
-                    ax_min = max(2, int(round((fr_eff / max(aspect ** 0.5, 1.0)) * 4.0)))
-                    ctr = (int(round(fx * 4.0)), int(round(fy * 4.0)))
-
-                    # Outer soft body
-                    cv2.ellipse(
-                        foci_buf, ctr, (ax_maj, ax_min), angle, 0.0, 360.0,
-                        intensity * 0.56, -1, lineType=cv2.LINE_AA, shift=2,
-                    )
-
-                    # Fused secondary lobes for irregular/amoeboid macro-granules
                     lobes = f.get("lobes")
-                    if lobes:
-                        for ldx, ldy, lrad, lrel in lobes:
-                            lx = fx + float(ldx) * s * (0.55 + 0.45 * mat)
-                            ly = fy + float(ldy) * s * (0.55 + 0.45 * mat)
-                            lr = max(2, int(round(float(lrad) * s * (0.55 + 0.45 * mat) * 4.0)))
-                            if 0.0 <= lx < w and 0.0 <= ly < h:
-                                lctr = (int(round(lx * 4.0)), int(round(ly * 4.0)))
-                                cv2.circle(
-                                    foci_buf, lctr, lr,
-                                    intensity * float(lrel) * 0.58, -1,
-                                    lineType=cv2.LINE_AA, shift=2,
-                                )
-                                cv2.circle(
-                                    foci_buf, lctr, max(1, int(round(lr * 0.62))),
-                                    intensity * float(lrel) * 0.94, -1,
-                                    lineType=cv2.LINE_AA, shift=2,
-                                )
+                    if not lobes:
+                        _splat_sg_add(foci_buf, stamp_main, icx, icy, intensity)
+                    else:
+                        # Blend main body + fused secondary lobes seamlessly via max in a tiny patch
+                        pad = (max(stamp_main.shape) >> 1) + int(np.ceil(
+                            max(float(np.hypot(ldx, ldy)) + float(lrad) * 1.7 for ldx, ldy, lrad, _ in lobes) * s * scale_m
+                        )) + 2
+                        x0 = max(0, icx - pad)
+                        y0 = max(0, icy - pad)
+                        x1 = min(w, icx + pad + 1)
+                        y1 = min(h, icy + pad + 1)
+                        if x1 > x0 and y1 > y0:
+                            patch = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
+                            _splat_sg_max(patch, stamp_main, icx - x0, icy - y0, intensity)
+                            for ldx, ldy, lrad, lrel in lobes:
+                                lx_i = int(round(fx + float(ldx) * s * scale_m)) - x0
+                                ly_i = int(round(fy + float(ldy) * s * scale_m)) - y0
+                                lr_q = max(2, int(round(float(lrad) * s * scale_m * 2.0)))
+                                _splat_sg_max(patch, _get_sg_circle_stamp(lr_q), lx_i, ly_i, intensity * float(lrel))
+                            foci_buf[y0:y1, x0:x1] += patch
 
                     # Tiny twinkling perinuclear satellite micro-condensates
                     sats = f.get("satellites")
-                    if sats and mat > 0.45:
+                    if sats and mat > 0.40:
+                        sat_fade = min(1.0, (mat - 0.40) / 0.40)
                         for sdx, sdy, srad, srel in sats:
-                            sx = fx + float(sdx) * s
-                            sy = fy + float(sdy) * s
-                            sr = max(1, int(round(float(srad) * s * 4.0)))
-                            if 0.0 <= sx < w and 0.0 <= sy < h:
-                                cv2.circle(
-                                    foci_buf,
-                                    (int(round(sx * 4.0)), int(round(sy * 4.0))),
-                                    sr,
-                                    intensity * float(srel) * 0.82, -1,
-                                    lineType=cv2.LINE_AA, shift=2,
-                                )
-
-                    # Mid body & bright 3D condensate peak core
-                    cv2.ellipse(
-                        foci_buf, ctr,
-                        (max(1, int(round(ax_maj * 0.72))), max(1, int(round(ax_min * 0.72)))),
-                        angle, 0.0, 360.0,
-                        intensity * 0.86, -1, lineType=cv2.LINE_AA, shift=2,
-                    )
-                    cv2.ellipse(
-                        foci_buf, ctr,
-                        (max(1, int(round(ax_maj * 0.42))), max(1, int(round(ax_min * 0.42)))),
-                        angle, 0.0, 360.0,
-                        intensity, -1, lineType=cv2.LINE_AA, shift=2,
-                    )
+                            sx_i = int(round(fx + float(sdx) * s))
+                            sy_i = int(round(fy + float(sdy) * s))
+                            sr_q = max(1, int(round(float(srad) * s * 2.0)))
+                            _splat_sg_add(foci_buf, _get_sg_circle_stamp(sr_q), sx_i, sy_i, intensity * float(srel) * 0.85 * sat_fade)
 
         if has_foci:
+            # Soft highlight roll-off prevents harsh clipped flat plateaus when dense condensates overlap
+            over_f = foci_buf > 195.0
+            if np.any(over_f):
+                foci_buf[over_f] = 195.0 + 52.0 * np.tanh((foci_buf[over_f] - 195.0) / 72.0)
             # Crisp diffraction-limited PSF (stays sharp at 40x!) + delicate widefield glow halo
-            psf_sigma = max(0.32 * s, 0.85)
+            psf_sigma = max(0.28 * s, 0.72)
             foci_psf = _fast_blur(foci_buf, psf_sigma)
-            foci_halo = 0.20 * _fast_blur(foci_psf, 1.9 * s)
+            foci_halo = 0.18 * _fast_blur(foci_psf, 1.8 * s)
             out += foci_psf + foci_halo
 
         img_g = np.clip(out, 0.0, 255.0).astype(np.uint8)

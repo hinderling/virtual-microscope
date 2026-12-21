@@ -4,8 +4,20 @@ from __future__ import annotations
 
 import numpy as np
 from virtual_microscope._showcase_utils import (
-    apply_cmap, composite_max, snap_channel,
+    composite_max, snap_channel, to_gray,
 )
+
+
+def _format_phase_contrast(img: np.ndarray) -> np.ndarray:
+    """Format phase-contrast frame with rich charcoal-gray Zernike dynamic range."""
+    f = to_gray(img).astype(np.float32)
+    lo = float(max(0.0, np.percentile(f, 0.5) - 16.0))
+    hi = float(min(255.0, np.percentile(f, 99.6) + 12.0))
+    if hi <= lo:
+        hi = lo + 1.0
+    t = np.clip((f - lo) / (hi - lo), 0.0, 1.0)
+    g = np.clip(np.power(t, 1.26) * 232.0 + 8.0, 0.0, 255.0).astype(np.uint8)
+    return np.stack([g, g, g], axis=-1)
 
 
 def _colorize_fluo(gray: np.ndarray, rgb: tuple[int, int, int],
@@ -49,7 +61,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
         sim.step(dt=0.8)
 
     bf = snap_channel(sim, mode=0, exposure=50.0)
-    img1 = apply_cmap(bf, "gray")
+    img1 = _format_phase_contrast(bf)
 
     calcein = snap_channel(sim, mode=calcein_mode, exposure=50.0)
     # Realistic FITC/Calcein-AM emerald-green LUT (slight warmth prevents harsh neon look)

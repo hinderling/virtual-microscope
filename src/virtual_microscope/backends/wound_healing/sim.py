@@ -149,10 +149,10 @@ def _build_static_wound_cache(sim, ov_s: int) -> dict:
         scratch_field = fast_blur(bright_layer - dark_layer, 0.75 * ov_s) * mod_long
 
     # Net bare-plastic delta over voronoi.py's neutral 130.0 background:
-    # silky ~139–144 bare tissue-culture polystyrene + delicate scratches.
+    # calm mid-grey bare tissue-culture polystyrene + delicate scratches.
     plastic_delta = (
-        10.5
-        + 2.6 * shading
+        5.0
+        + 2.4 * shading
         + 1.0 * fine_grain
         + scratch_field
     ).astype(np.float32)
@@ -210,9 +210,9 @@ def _generate_sparse_debris(sim) -> list[dict]:
                 "kind": "refractile",
                 "x": x,
                 "y": y,
-                "r": float(rng.uniform(2.2, 4.0)),
-                "bright": float(rng.uniform(68.0, 96.0)),
-                "ring": float(rng.uniform(40.0, 56.0)),
+                "r": float(rng.uniform(1.8, 3.4)),
+                "bright": float(rng.uniform(22.0, 38.0)),
+                "ring": float(rng.uniform(28.0, 42.0)),
                 "bleb": bool(rng.random() < 0.35),
                 "bleb_ang": float(rng.uniform(0.0, 2.0 * np.pi)),
                 "has_dapi": bool(k < 2),  # at most 2 ultra-faint pyknotic specks
@@ -248,9 +248,9 @@ def _generate_sparse_debris(sim) -> list[dict]:
                 "kind": "refractile",
                 "x": float(cx + rr * np.cos(ang)),
                 "y": float(cy + rr * np.sin(ang)),
-                "r": float(rng.uniform(2.2, 3.8)),
-                "bright": float(rng.uniform(68.0, 96.0)),
-                "ring": float(rng.uniform(40.0, 56.0)),
+                "r": float(rng.uniform(1.8, 3.2)),
+                "bright": float(rng.uniform(22.0, 38.0)),
+                "ring": float(rng.uniform(28.0, 42.0)),
                 "bleb": bool(rng.random() < 0.35),
                 "bleb_ang": float(rng.uniform(0.0, 2.0 * np.pi)),
                 "has_dapi": bool(k < 2),
@@ -510,20 +510,20 @@ def _render_leading_edge_protrusions(
                 cv2.LINE_AA,
             )
 
-        # ~65% of free-edge cells extend an organic ruffled lamellipodium;
-        # the remaining ~35% stay as crisp concave scalloped bays (as in
+        # ~84% of free-edge cells extend an organic ruffled lamellipodium;
+        # the remaining ~16% stay as smooth concave scalloped bays (as in
         # real MDCK scratch-wound microscopy!).
-        if crng.random() > 0.65:
+        if crng.random() > 0.84:
             continue
 
-        half_span = float(st["half_span"]) * (0.45 + 0.55 * amp)
+        half_span = float(st["half_span"]) * (0.55 + 0.52 * amp)
 
-        is_leader = crng.random() < 0.30
+        is_leader = crng.random() < 0.34
         reach_base = (
-            float(crng.uniform(0.45, 0.80)) if is_leader
-            else float(crng.uniform(0.22, 0.46))
+            float(crng.uniform(0.58, 1.02)) if is_leader
+            else float(crng.uniform(0.28, 0.56))
         ) * cell_r_typ * mig_scale
-        reach_base = max(3.5, min(19.0, reach_base))
+        reach_base = max(4.2, min(24.0, reach_base))
 
         # Smooth multi-lobed organic ruffle harmonics + gentle continuous motion
         h1 = float(crng.uniform(-0.22, 0.22))
@@ -724,15 +724,15 @@ def _wound_realism_overlay(sim, base_img, mode):
     lam_alpha = np.zeros((h_ov, w_ov), dtype=np.float32)
     lam_target = np.zeros((h_ov, w_ov), dtype=np.float32)
     if has_lam:
-        lam_blur = fast_blur(lam_mask, 1.25 * ov_s)
-        lam_rim = np.maximum(lam_mask - lam_blur, 0.0) * 2.1
+        lam_blur = fast_blur(lam_mask, 1.35 * ov_s)
+        lam_rim = np.maximum(lam_mask - lam_blur, 0.0) * 1.8
         lam_alpha = np.clip(lam_mask * 0.90, 0.0, 0.92)
         lam_target = np.clip(
-            118.0 + 5.0 * lam_tex - 18.0 * lam_rim,
-            78.0, 145.0,
+            114.0 + 4.5 * lam_tex - 11.0 * lam_rim,
+            78.0, 138.0,
         )
-        lam_outer_halo = np.maximum(fast_blur(lam_mask, 2.2 * ov_s) - lam_mask, 0.0) * bare_plastic
-        delta += 34.0 * lam_outer_halo * halo_mod
+        lam_outer_halo = np.maximum(fast_blur(lam_mask, 2.3 * ov_s) - lam_mask, 0.0) * bare_plastic
+        delta += 22.0 * lam_outer_halo * halo_mod
     if float(filo_mask.max()) > 0.01:
         delta -= 18.0 * filo_mask
 
@@ -741,17 +741,18 @@ def _wound_realism_overlay(sim, base_img, mode):
 
     # 3c. Silky, organically modulated phase-contrast Becke halo hugging
     # the retracted concave cell bays (suppressed under protruding lamellipodia
-    # so the lamellipodium blends seamlessly out of the cell body).
-    halo_wide = fast_blur(cell_mask, 2.7 * ov_s)
+    # so the lamellipodium blends seamlessly out of the cell body, and kept well
+    # below clipping so edges never read as a harsh 255 white zigzag).
+    lam_near = fast_blur(lam_mask, 1.9 * ov_s) if has_lam else 0.0
+    bay_weight = np.clip(1.0 - 2.2 * lam_near, 0.0, 1.0)
+    halo_wide = fast_blur(cell_mask, 2.8 * ov_s)
     halo_tight = fast_blur(cell_mask, 0.75 * ov_s)
     becke = np.maximum(halo_wide - halo_tight, 0.0) * bare_plastic
-    delta += 76.0 * becke * halo_mod
+    delta += 38.0 * becke * halo_mod * (0.25 + 0.75 * bay_weight)
 
     # Subtle dark internal phase rim just inside non-lamellipodial free borders
-    lam_near = fast_blur(lam_mask, 1.8 * ov_s) if has_lam else 0.0
-    bay_weight = np.clip(1.0 - 2.2 * lam_near, 0.0, 1.0)
     inner_rim = np.maximum(halo_tight - halo_wide, 0.0) * cell_mask * wound_env * bay_weight
-    delta -= 24.0 * inner_rim
+    delta -= 20.0 * inner_rim
 
     # 3d. Sparse realistic detached dead cells & subtle out-of-focus vesicles
     debris = getattr(sim, "_wound_sparse_debris", None)

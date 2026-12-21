@@ -44,7 +44,7 @@ def create_sim(n_cells=60, seed=42, g1_duration=30, s_duration=15, g2_duration=1
         viewport_height=512,
         seed=seed,
         jitter=0.7,
-        nucleus_fraction=0.30,
+        nucleus_fraction=0.39,
         internal_scale=internal_scale,
         textured_nuclei=True,
     )

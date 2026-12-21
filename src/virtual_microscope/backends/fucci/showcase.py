@@ -65,6 +65,18 @@ def compose_fucci_h2b_rgb(
     return np.clip(merged, 0.0, 255.0).astype(np.uint8)
 
 
+def _format_phase_contrast(img: np.ndarray) -> np.ndarray:
+    """Format phase-contrast frame with rich charcoal-gray Zernike dynamic range."""
+    f = to_gray(img).astype(np.float32)
+    lo = float(max(0.0, np.percentile(f, 0.5) - 16.0))
+    hi = float(min(255.0, np.percentile(f, 99.6) + 12.0))
+    if hi <= lo:
+        hi = lo + 1.0
+    t = np.clip((f - lo) / (hi - lo), 0.0, 1.0)
+    g = np.clip(np.power(t, 1.28) * 232.0 + 8.0, 0.0, 255.0).astype(np.uint8)
+    return np.stack([g, g, g], axis=-1)
+
+
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     """Return 4 visually compelling 512x512 RGB images of the fucci backend.
 
@@ -87,7 +99,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
 
     # 1 — Phase-contrast tissue monolayer
     bf = snap_channel(sim, mode=0, exposure=50.0)
-    img1 = apply_cmap(bf, "gray")
+    img1 = _format_phase_contrast(bf)
 
     # 2 — FUCCI2 dual-color (mCherry-Cdt1 + mVenus-Geminin)
     rfp = snap_channel(sim, mode=sim._cdt1_mode_id, exposure=50.0)

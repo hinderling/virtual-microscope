@@ -1024,7 +1024,7 @@ class VoronoiSim(SimBase):
                     float(e_deg), 0.0, 360.0,
                     val, -1, lineType=cv2.LINE_AA, shift=2,
                 )
-        return _fast_blur(canvas.astype(np.float32) * np.float32(1.0 / 255.0), 0.50 * s)
+        return _fast_blur(canvas.astype(np.float32) * np.float32(1.0 / 255.0), 0.38 * s)
 
     def _render_chromocenters_field(
         self,
@@ -1560,12 +1560,12 @@ class VoronoiSim(SimBase):
         opd += 0.44 * T
         absorb += 0.075 * T
 
-        # Organic cell-cell junction cleft (apical groove between cobblestone cells)
+        # Organic cell-cell junction cleft (delicate apical groove between cobblestone cells)
         junc_cleft_u8 = np.zeros((h, w), dtype=np.uint8)
         junc_seam_u8 = np.zeros((h, w), dtype=np.uint8)
         if normal_polys:
-            cleft_t = max(1, int(round(1.35 * s)))
-            seam_t = max(1, int(round(0.65 * s)))
+            cleft_t = max(1, int(round(1.05 * s)))
+            seam_t = max(1, int(round(0.55 * s)))
             cv2.polylines(junc_cleft_u8, normal_polys, True, 255, thickness=cleft_t, lineType=cv2.LINE_AA)
             cv2.polylines(junc_seam_u8, normal_polys, True, 255, thickness=seam_t, lineType=cv2.LINE_AA)
         b_pad = max(2, int(round(1.5 * s)))
@@ -1576,12 +1576,12 @@ class VoronoiSim(SimBase):
             jc[:, -b_pad:] = 0
 
         mem_mod = _tile_full(tiles["membrane"], tile_n, h, w, ox=self.seed * 19, oy=self.seed * 23)
-        j_mod = np.clip(0.76 + 0.34 * mem_mod, 0.42, 1.32)
-        cleft_f = _fast_blur(junc_cleft_u8.astype(np.float32) * (1.0 / 255.0), 1.15 * s)
-        seam_f = _fast_blur(junc_seam_u8.astype(np.float32) * (1.0 / 255.0), 0.50 * s)
-        opd -= 0.27 * cleft_f * j_mod * cell_mask
-        absorb += 0.068 * seam_f * j_mod * cell_mask
-        scatter += 0.16 * seam_f * j_mod * cell_mask
+        j_mod = np.clip(0.56 + 0.50 * mem_mod, 0.22, 1.36)
+        cleft_f = _fast_blur(junc_cleft_u8.astype(np.float32) * (1.0 / 255.0), 0.88 * s)
+        seam_f = _fast_blur(junc_seam_u8.astype(np.float32) * (1.0 / 255.0), 0.42 * s)
+        opd -= 0.21 * cleft_f * j_mod * cell_mask
+        absorb += 0.074 * seam_f * np.clip(0.78 + 0.26 * mem_mod, 0.48, 1.24) * cell_mask
+        scatter += 0.14 * seam_f * j_mod * cell_mask
 
         # Locally morphing cytoplasmic organelle & substrate micro-texture
         if normal_polys:
@@ -1655,10 +1655,10 @@ class VoronoiSim(SimBase):
             absorb += 0.11 * pos_gran
             scatter += 0.34 * pos_gran + 0.48 * neg_gran
 
-            # Smooth raised oval nuclear dome + envelope ridge
-            opd += (0.14 + 0.025 * cyto_med) * nm + 0.14 * nuc_rim
-            absorb += 0.095 * nuc_rim
-            scatter += 0.18 * nuc_rim
+            # Smooth raised oval nuclear dome + delicate crisp envelope ridge
+            opd += (0.095 + 0.018 * cyto_med) * nm + 0.11 * nuc_rim
+            absorb += 0.090 * nuc_rim
+            scatter += 0.15 * nuc_rim
 
             # Dense high-refractive-index nucleoli (shared exact positions with DAPI/H2B!)
             ncl_u8 = np.zeros((h, w), dtype=np.uint8)
@@ -1786,10 +1786,10 @@ class VoronoiSim(SimBase):
             if len(poly) < 3 or (renderable is not None and i < n_rend and not renderable[i]):
                 continue
             stage = self._get_apoptosis_stage(i)
-            # Subtle realistic cell-to-cell optical density variation (~111-125)
-            shade = 118.0 + (float(self.cell_gray[i]) - 127.5) * 0.24
+            # Subtle realistic cell-to-cell optical density variation (~104-116)
+            shade = 110.0 + (float(self.cell_gray[i]) - 127.5) * 0.16
             if stage >= 2:
-                shade = min(132.0, shade + 8.0 * stage)
+                shade = min(126.0, shade + 7.0 * stage)
             if stage >= 3:
                 cx = float(self.cell_centroids[i][0]) * s
                 cy = float(self.cell_centroids[i][1]) * s
@@ -1842,7 +1842,7 @@ class VoronoiSim(SimBase):
         T = _fast_blur(dome_u8.astype(np.float32) * np.float32(1.0 / 255.0), 2.5 * s)
         T *= cell_mask
         # Subtle optical-path darkening at thicker cell core
-        img -= np.float32(9.5) * T
+        img -= np.float32(11.0) * T
 
         # 3. Locally morphing cytoplasmic texture + perinuclear granules
         #    Evaluated at band-limited working scale (<=2 px/world) with sub-pixel
@@ -1941,41 +1941,43 @@ class VoronoiSim(SimBase):
             peri_ring *= np.clip(np.float32(1.0) - nm * np.float32(1.4), np.float32(0.0), np.float32(1.0))
 
             # Dark perinuclear phase granules + occasional tiny bright refractile vesicles
-            img -= np.float32(22.0) * np.maximum(cyto_fine - np.float32(0.85), np.float32(0.0)) * peri_ring
-            img += np.float32(20.0) * np.maximum(-cyto_fine - np.float32(1.45), np.float32(0.0)) * peri_ring
+            img -= np.float32(22.0) * np.maximum(cyto_fine - np.float32(0.72), np.float32(0.0)) * peri_ring
+            img += np.float32(15.0) * np.maximum(-cyto_fine - np.float32(1.40), np.float32(0.0)) * peri_ring
 
-            # Translucent pale nucleus interior with delicate chromatin texture
-            img += (np.float32(23.0) + np.float32(4.4) * cyto_med + np.float32(1.8) * cyto_fine) * nm
+            # Smooth, subtly clearer mid-grey nucleoplasm (dampens noisy cytoplasmic grain inside nucleus
+            # so nuclei read as delicate translucent ovals with crisp dark nucleoli, never bright white bulbs)
+            img -= cell_mask * (np.float32(2.6) * cyto_fine + np.float32(1.4) * cyto_med) * nm
+            img += (np.float32(10.5) + np.float32(2.0) * cyto_med) * nm
 
-            # Subtle dark nuclear envelope rim from optical-path gradient
-            nuc_env = _fast_blur(nm, 1.15 * s)
+            # Crisp delicate dark nuclear envelope rim from optical-path gradient
+            nuc_env = _fast_blur(nm, 0.88 * s)
             nuc_env -= nm
             np.maximum(nuc_env, np.float32(0.0), out=nuc_env)
-            img -= np.float32(40.0) * nuc_env
+            img -= np.float32(38.0) * nuc_env
 
-            # 1-3 soft irregular varied-size dark nucleoli inside each translucent nucleus (shared with DAPI!)
+            # 1-3 crisp irregular varied-size phase-dark nucleoli inside each smooth nucleus (shared with DAPI!)
             nucleoli = self._render_nucleoli_field(
                 nuc_idxs, nuc_centers, nuc_radii, target_shape=(h, w), scale=s,
             )
-            nucl_halo = _fast_blur(nucleoli, 0.95 * s)
+            nucl_halo = _fast_blur(nucleoli, 0.80 * s)
             nucl_halo -= nucleoli
             np.maximum(nucl_halo, np.float32(0.0), out=nucl_halo)
             nm_gate = np.minimum(nm * np.float32(1.6), np.float32(1.0))
-            img -= (np.float32(33.0) + np.float32(3.5) * cyto_fine) * nucleoli * nm_gate
+            img -= (np.float32(44.0) + np.float32(3.0) * cyto_fine) * nucleoli * nm_gate
             img += np.float32(10.0) * nucl_halo * nm
 
-        # 5. Organic cell-cell junctions & soft luminous phase-contrast Becke halo
+        # 5. Delicate organic cell-cell junctions & patchy luminous phase-contrast Becke glints
         junc_halo_u8 = np.zeros((h, w), dtype=np.uint8)
         junc_seam_u8 = np.zeros((h, w), dtype=np.uint8)
-        halo_t = max(2, int(round(1.7 * s)))
-        seam_t = max(1, int(round(0.55 * s)))
+        halo_t = max(1, int(round(1.20 * s)))
+        seam_t = max(1, int(round(0.60 * s)))
         if normal_polys:
             cv2.polylines(junc_halo_u8, normal_polys, True, 255, thickness=halo_t, lineType=cv2.LINE_AA)
             cv2.polylines(junc_seam_u8, normal_polys, True, 255, thickness=seam_t, lineType=cv2.LINE_AA)
         for i, cx, cy, cell_r, stage, shade in apo_cells:
             icx, icy, ir = int(round(cx)), int(round(cy)), max(1, int(round(cell_r)))
-            cv2.circle(junc_halo_u8, (icx, icy), ir + max(1, int(round(1.2 * s))),
-                       255, max(2, int(round(2.0 * s))), cv2.LINE_AA)
+            cv2.circle(junc_halo_u8, (icx, icy), ir + max(1, int(round(1.1 * s))),
+                       255, max(2, int(round(1.8 * s))), cv2.LINE_AA)
             cv2.circle(junc_seam_u8, (icx, icy), ir,
                        255, max(1, int(round(0.8 * s))), cv2.LINE_AA)
 
@@ -1987,33 +1989,36 @@ class VoronoiSim(SimBase):
             jc[:, :b] = 0
             jc[:, -b:] = 0
 
-        # Modulate junctions with smooth periodic field so brightness varies organically
+        # Modulate junctions with smooth periodic field so phase-bright glints appear
+        # organically along curved segments & vertices rather than a uniform white fence
         mem_mod = _tile_full(
             tiles["membrane"], tile_n, h, w,
             ox=int(round(self.seed * 19 * full_ox_scale)),
             oy=int(round(self.seed * 23 * full_ox_scale)),
         )
-        j_mod = np.clip(np.float32(0.76) + np.float32(0.34) * mem_mod, np.float32(0.42), np.float32(1.32))
+        j_mod = np.clip(np.float32(0.42) + np.float32(0.76) * mem_mod, np.float32(0.14), np.float32(1.62))
 
-        halo_field = _fast_blur(junc_halo_u8.astype(np.float32) * np.float32(1.0 / 255.0), 1.85 * s)
-        seam_field = _fast_blur(junc_seam_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.45 * s)
+        halo_field = _fast_blur(junc_halo_u8.astype(np.float32) * np.float32(1.0 / 255.0), 1.05 * s)
+        seam_field = _fast_blur(junc_seam_u8.astype(np.float32) * np.float32(1.0 / 255.0), 0.38 * s)
         # Preserve integrated line energy when integer stroke thickness clamps at low working scale
-        halo_gain = np.float32(68.0 * min(1.0, (1.7 * s) / float(halo_t)))
-        seam_gain = np.float32(38.0 * min(1.0, (0.55 * s) / float(seam_t)))
+        halo_gain = np.float32(76.0 * min(1.0, (1.20 * s) / float(halo_t)))
+        seam_gain = np.float32(58.0 * min(1.0, (0.60 * s) / float(seam_t)))
         img += halo_gain * halo_field * j_mod
         img -= seam_gain * seam_field * np.clip(
-            np.float32(0.80) + np.float32(0.25) * mem_mod, np.float32(0.55), np.float32(1.25),
+            np.float32(0.84) + np.float32(0.24) * mem_mod, np.float32(0.56), np.float32(1.26),
         )
 
-        # Free-edge Becke halo (wound edges & rounded apoptotic cells)
+        # Free-edge Becke halo (soft non-clipping halo along wound edges & rounded apoptotic cells)
         extra = np.float32(0.55) * _fast_blur(cell_mask, 0.6 * s) + np.float32(0.45) * T
-        edge_halo = _fast_blur(extra, 2.0 * s)
+        edge_halo = _fast_blur(extra, 2.2 * s)
         edge_halo -= extra
         np.maximum(edge_halo, np.float32(0.0), out=edge_halo)
-        img += np.float32(185.0) * edge_halo
+        img += np.float32(94.0) * edge_halo * np.clip(
+            np.float32(0.76) + np.float32(0.32) * mem_mod, np.float32(0.42), np.float32(1.25),
+        )
 
         # Gentle overall optical-system softness
-        img = _fast_blur(img, 0.36 * s)
+        img = _fast_blur(img, 0.34 * s)
         return img, ws
 
     def _render_bf_full(self) -> np.ndarray:
@@ -2121,10 +2126,10 @@ class VoronoiSim(SimBase):
             ]
 
             dome_u8 = np.zeros((h, w), dtype=np.uint8)
-            _paint_quantized(dome_u8, nuc_polys_int, 0.54 * v_norm, bins=32)
-            _paint_quantized(dome_u8, mid_polys_int, 0.82 * v_norm, bins=32)
+            _paint_quantized(dome_u8, nuc_polys_int, 0.66 * v_norm, bins=32)
+            _paint_quantized(dome_u8, mid_polys_int, 0.88 * v_norm, bins=32)
             _paint_quantized(dome_u8, inner_polys_int, v_norm, bins=32)
-            dome = _fast_blur(dome_u8.astype(np.float32) * np.float32(vmax / 255.0), 0.90 * s)
+            dome = _fast_blur(dome_u8.astype(np.float32) * np.float32(vmax / 255.0), 0.64 * s)
 
             # Faint realistic perinuclear cytoplasmic autofluorescence halo
             peri_u8 = np.zeros((h, w), dtype=np.uint8)
@@ -2133,14 +2138,14 @@ class VoronoiSim(SimBase):
                 for p, c in zip(nuc_polys_f, nuc_centers)
             ]
             cv2.fillPoly(peri_u8, peri_polys_int, 255, lineType=cv2.LINE_AA)
-            peri_af = _fast_blur(peri_u8.astype(np.float32) * np.float32(1.0 / 255.0), 3.2 * s)
+            peri_af = _fast_blur(peri_u8.astype(np.float32) * np.float32(1.0 / 255.0), 3.0 * s)
             if cell_mask_f is not None:
                 peri_af *= cell_mask_f
             img += np.float32(3.8) * peri_af
 
-            # Subtle nuclear lamina brightening near periphery
+            # Subtle crisp nuclear lamina heterochromatin brightening near periphery
             rim_u8 = np.zeros((h, w), dtype=np.uint8)
-            rim_t = max(1, int(round(0.65 * s)))
+            rim_t = max(1, int(round(0.60 * s)))
             q_rim = np.clip(np.rint(v_norm * 16), 0, 16).astype(np.int32)
             for k in np.unique(q_rim):
                 if k <= 0:
@@ -2148,12 +2153,12 @@ class VoronoiSim(SimBase):
                 grp = [nuc_polys_int[j] for j in np.flatnonzero(q_rim == k)]
                 cv2.polylines(rim_u8, grp, True, int(round(k * 255.0 / 16.0)),
                               thickness=rim_t, lineType=cv2.LINE_AA)
-            rim = _fast_blur(rim_u8.astype(np.float32) * np.float32(vmax / 255.0), 0.72 * s)
+            rim = _fast_blur(rim_u8.astype(np.float32) * np.float32(vmax / 255.0), 0.56 * s)
 
-            sig = np.float32(178.0) * dome + np.float32(24.0) * rim
+            sig = np.float32(174.0) * dome + np.float32(28.0) * rim
 
             if self.textured_nuclei:
-                # Multi-scale chromatin mottling (coarse domains + fine nucleoplasmic grain)
+                # Multi-scale chromatin mottling (coarse domains + crisp fine nucleoplasmic grain)
                 chrom_tex = self._sample_cell_texture(
                     tiles["chromatin"], tile_n, nuc_idxs, nuc_polys_int, nuc_centers,
                     target_shape=(h, w),
@@ -2166,7 +2171,7 @@ class VoronoiSim(SimBase):
                 nucleoli = self._render_nucleoli_field(
                     nuc_idxs, nuc_centers, nuc_radii, target_shape=(h, w), scale=s,
                 )
-                perinuc_het = _fast_blur(nucleoli, 1.05 * s)
+                perinuc_het = _fast_blur(nucleoli, 0.90 * s)
                 perinuc_het -= nucleoli
                 np.maximum(perinuc_het, np.float32(0.0), out=perinuc_het)
                 # Bright irregular heterochromatin chromocenters
@@ -2175,20 +2180,20 @@ class VoronoiSim(SimBase):
                 )
 
                 chrom_mod = np.clip(
-                    np.float32(0.96) + np.float32(0.34) * chrom_tex + np.float32(0.12) * fine_tex
+                    np.float32(0.96) + np.float32(0.30) * chrom_tex + np.float32(0.16) * fine_tex
                     + np.float32(0.16) * np.maximum(chrom_tex - np.float32(0.55), np.float32(0.0)),
-                    np.float32(0.46), np.float32(1.54),
+                    np.float32(0.46), np.float32(1.52),
                 )
                 sig *= chrom_mod
                 # Add chromocenters & perinucleolar chromatin (masked cleanly inside nuclear dome)
                 nuc_gate = np.clip(dome * np.float32(1.45), np.float32(0.0), np.float32(1.0))
-                sig += (np.float32(78.0) * chromo + np.float32(46.0) * perinuc_het) * nuc_gate * (np.float32(1.0) - np.float32(0.78) * nucleoli)
-                # Irregular dark nucleolar voids (mottled dark indigo, never flat 0 holes)
-                void_depth = np.clip(np.float32(0.62) + np.float32(0.10) * chrom_tex, np.float32(0.48), np.float32(0.74))
+                sig += (np.float32(76.0) * chromo + np.float32(50.0) * perinuc_het) * nuc_gate * (np.float32(1.0) - np.float32(0.84) * nucleoli)
+                # Crisp irregular dark nucleolar cavities (deep mottled indigo, never flat 0 holes)
+                void_depth = np.clip(np.float32(0.70) + np.float32(0.09) * chrom_tex, np.float32(0.58), np.float32(0.80))
                 sig *= (np.float32(1.0) - void_depth * nucleoli)
 
             # Soft widefield epifluorescence glow
-            sig += np.float32(0.15) * _fast_blur(sig, 4.4 * s)
+            sig += np.float32(0.12) * _fast_blur(sig, 3.6 * s)
             img += sig
 
         img_u8 = np.clip(img, 0.0, 255.0).astype(np.uint8)
@@ -2479,10 +2484,10 @@ class VoronoiSim(SimBase):
             ox=int(round(self.seed * 19 * mem_ox_scale)),
             oy=int(round(self.seed * 23 * mem_ox_scale)),
         )
-        j_mod = np.clip(np.float32(0.84) + np.float32(0.32) * mem_tex, np.float32(0.50), np.float32(1.38))
-        junc_f = junc_u8.astype(np.float32) * j_mod + np.float32(68.0) * tri_glow
-        junc_soft = np.float32(1.18) * _fast_blur(junc_f, 0.52 * s)
-        junc_glow = np.float32(0.24) * _fast_blur(junc_f, 4.2 * s)
+        j_mod = np.clip(np.float32(0.76) + np.float32(0.40) * mem_tex, np.float32(0.38), np.float32(1.42))
+        junc_f = junc_u8.astype(np.float32) * j_mod + np.float32(62.0) * tri_glow
+        junc_soft = np.float32(1.16) * _fast_blur(junc_f, 0.46 * s)
+        junc_glow = np.float32(0.19) * _fast_blur(junc_f, 3.6 * s)
 
         img += junc_soft + junc_glow
         img_u8 = np.clip(img, 0.0, 255.0).astype(np.uint8)

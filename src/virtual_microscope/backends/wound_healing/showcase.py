@@ -16,13 +16,14 @@ _ECAD_MAGENTA = (245, 45, 215)
 
 
 def _format_phase_contrast(img: np.ndarray) -> np.ndarray:
-    """Format phase-contrast frame with balanced silky mid-gray dynamic range."""
+    """Format phase-contrast frame with rich balanced Zernike mid-gray dynamic range."""
     f = to_gray(img).astype(np.float32)
-    lo = float(max(0.0, np.percentile(f, 0.4) - 18.0))
-    hi = float(min(255.0, np.percentile(f, 99.6) + 12.0))
+    lo = float(max(0.0, np.percentile(f, 0.4) - 16.0))
+    hi = float(min(255.0, np.percentile(f, 99.6) + 14.0))
     if hi <= lo:
         hi = lo + 1.0
-    g = np.clip((f - lo) / (hi - lo) * 238.0 + 8.0, 0.0, 255.0).astype(np.uint8)
+    t = np.clip((f - lo) / (hi - lo), 0.0, 1.0)
+    g = np.clip(np.power(t, 1.26) * 232.0 + 8.0, 0.0, 255.0).astype(np.uint8)
     return np.stack([g, g, g], axis=-1)
 
 
