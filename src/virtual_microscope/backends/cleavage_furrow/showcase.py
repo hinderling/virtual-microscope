@@ -47,11 +47,11 @@ def _composite_bf_myosin(bf_gray: np.ndarray, myo_gray: np.ndarray) -> np.ndarra
     vis = norm ** 0.88
     core = np.clip((norm - 0.65) / 0.35, 0.0, 1.0) ** 1.3
 
-    # Warm orange-red fluorescence emission added onto phase-contrast background
+    # Vibrant crimson-magenta mRFP fluorescence emission matching real live cytokinesis
     glow = np.empty_like(base)
-    glow[..., 0] = vis * 240.0 + core * 35.0
-    glow[..., 1] = vis * 55.0 + core * 165.0
-    glow[..., 2] = vis * 22.0 + core * 55.0
+    glow[..., 0] = vis * 245.0 + core * 30.0
+    glow[..., 1] = vis * 32.0 + core * 120.0
+    glow[..., 2] = vis * 68.0 + core * 110.0
     return np.clip(base + glow, 0, 255).astype(np.uint8)
 
 

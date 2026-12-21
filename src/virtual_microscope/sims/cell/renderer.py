@@ -1124,8 +1124,8 @@ class CellCycleRenderer:
     ) -> np.ndarray:
         """Photorealistic Zernike phase-contrast rendering of polarized migrating fibroblasts."""
         img = self._phase_substrate_scaled(camera_offset, scale).copy()
-        # Darker neutral optical glass (~116-120 gray at 100% exposure -> matches ref_phase_20x 116 & 10x 122!)
-        img -= np.float32(25.0)
+        # Crisp medium-neutral optical coverslip gray (~128-132 at 100% exposure)
+        img -= np.float32(14.0)
         if not cells:
             return np.clip(img, 0, 255).astype(np.uint8)
 
@@ -1388,24 +1388,32 @@ class CellCycleRenderer:
         gran_ring = np.clip(_fast_blur(gran_pos, 1.30) - gran_pos, 0.0, 0.8)
         cyto_cloud = body_f * np.clip(1.0 - 0.92 * nm, 0.0, 1.0) * (np.float32(0.42) + np.float32(0.58) * sd_soft)
 
-        # Gossamer translucent lamellipodia with delicate faint translucent ruffled edge (NO dark pencil border!)
-        delta = -5.5 * body_f * (1.0 - 0.58 * sd_soft)
-        delta -= 25.5 * OPD
-        delta += 24.5 * nm
-        delta += 13.0 * nuc_in_bright
-        delta -= 58.0 * ncl
-        delta -= 22.0 * nuc_rim
-        delta -= 8.5 * lam_detail * np.clip(1.0 - 0.50 * sd_soft, 0.24, 1.0)
-        delta += 6.5 * ruf_light * np.clip(1.0 - 0.55 * sd_soft, 0.22, 1.0)
-        delta -= 36.0 * micro_dark
-        delta += 20.0 * micro_bright
-        delta -= 42.0 * gran_neg
-        delta += 54.0 * gran_pos
-        delta -= 20.0 * gran_ring
-        delta -= tex_chr * (3.0 * nm + 3.2 * cyto_cloud)
-        delta -= 22.0 * fibers
-        delta += 445.0 * outer_halo
-        delta -= 24.0 * inner_rim
+        # Subtle directional optical relief across the soma dome for live 3D phase-DIC depth
+        sh_d = max(1, int(round(1.0 * scale)))
+        dic_relief = (
+            np.roll(np.roll(OPD, shift=-sh_d, axis=0), shift=-sh_d, axis=1)
+            - np.roll(np.roll(OPD, shift=sh_d, axis=0), shift=sh_d, axis=1)
+        ) * body_f
+
+        # Gossamer translucent lamellipodia with delicate ruffled edge + luminous Zernike halo
+        delta = -6.5 * body_f * (1.0 - 0.56 * sd_soft)
+        delta -= 29.0 * OPD
+        delta += 24.0 * dic_relief
+        delta += 26.5 * nm
+        delta += 14.0 * nuc_in_bright
+        delta -= 62.0 * ncl
+        delta -= 24.0 * nuc_rim
+        delta -= 9.5 * lam_detail * np.clip(1.0 - 0.50 * sd_soft, 0.24, 1.0)
+        delta += 8.0 * ruf_light * np.clip(1.0 - 0.55 * sd_soft, 0.22, 1.0)
+        delta -= 38.0 * micro_dark
+        delta += 28.0 * micro_bright
+        delta -= 44.0 * gran_neg
+        delta += 62.0 * gran_pos
+        delta -= 22.0 * gran_ring
+        delta -= tex_chr * (3.2 * nm + 3.4 * cyto_cloud)
+        delta -= 28.0 * fibers
+        delta += 520.0 * outer_halo
+        delta -= 26.0 * inner_rim
         return delta
 
     def _fibroblast_optical_fields(
@@ -1820,17 +1828,18 @@ class CellCycleRenderer:
                 morph_times_n,
                 freq=0.15,
             )
-            # Fine granular chromatin + perinucleolar heterochromatin rim + luminous 3D dome shading
+            # Rich mottled heterochromatin + crisp dark nucleolar voids + bright chromocenters
+            # (unclipped headroom so chromatin & nucleoli never wash out to flat solid blue ovals!)
             chromatin = np.clip(
-                np.float32(0.92)
-                + np.float32(0.12) * tex
-                + np.float32(0.24) * cc_f
-                + np.float32(0.28) * ncl_ring
-                + np.float32(0.08) * nuc_rim,
-                0.70,
-                1.36,
+                np.float32(0.84)
+                + np.float32(0.22) * tex
+                + np.float32(0.36) * cc_f
+                + np.float32(0.34) * ncl_ring
+                + np.float32(0.10) * nuc_rim,
+                0.52,
+                1.48,
             )
-            sig = self.H2B_LEVEL * nd * dome_3d * (np.float32(1.0) - np.float32(0.50) * ncl) * chromatin
+            sig = (np.float32(0.86) * self.H2B_LEVEL) * nd * dome_3d * (np.float32(1.0) - np.float32(0.76) * ncl) * chromatin
             sig += np.float32(0.045) * _fast_blur(sig, 2.8 * max(1.0, scale * 0.55))
 
             if ks > 0:
@@ -2012,13 +2021,13 @@ class CellCycleRenderer:
                         fl_s1.append(ip)
 
             if conc_polys:
-                cv2.polylines(sf_mid_u8, conc_polys, False, 178, 1, lineType=cv2.LINE_AA, shift=2)
+                cv2.polylines(sf_mid_u8, conc_polys, False, 172, 1, lineType=cv2.LINE_AA, shift=2)
             if fl_s2:
-                cv2.polylines(sf_soft_u8, fl_s2, False, 44, 1, lineType=cv2.LINE_AA, shift=2)
+                cv2.polylines(sf_soft_u8, fl_s2, False, 64, 1, lineType=cv2.LINE_AA, shift=2)
             if fl_s1:
-                cv2.polylines(sf_soft_u8, fl_s1, False, 102, 1, lineType=cv2.LINE_AA, shift=2)
+                cv2.polylines(sf_soft_u8, fl_s1, False, 132, 1, lineType=cv2.LINE_AA, shift=2)
             if fl_s0:
-                cv2.polylines(sf_soft_u8, fl_s0, False, 162, 1, lineType=cv2.LINE_AA, shift=2)
+                cv2.polylines(sf_soft_u8, fl_s0, False, 198, 1, lineType=cv2.LINE_AA, shift=2)
 
             sf_soft_f = _fast_blur(sf_soft_u8.astype(np.float32) * np.float32(1.0 / 255.0), s_sharp) * _EXPR_MAX
             sf_mid_f = _fast_blur(sf_mid_u8.astype(np.float32) * np.float32(1.0 / 255.0), s_sharp) * _EXPR_MAX
@@ -2086,27 +2095,27 @@ class CellCycleRenderer:
                 tile_org, outlines_list, anchors_np, looks, morph_times_m, freq=0.30
             )
 
-            # Velvety crimson-to-copper cytoplasmic G-actin haze + semi-transparent ~16% dorsal nuclear overlap!
+            # Deep velvety cytoplasmic G-actin veil so crisp ventral stress fibers pop cleanly!
             speck_hi = np.clip(-tex_speck - 0.80, 0.0, 1.5) * np.float32(0.14)
-            veil_mod = np.clip(0.86 + 0.30 * tex_fib + 0.16 * tex_org + speck_hi, 0.40, 1.58)
-            sheet = fill_f * (np.float32(0.165) * veil_mod * lamella_dim) * (np.float32(1.0) - np.float32(0.83) * nm)
+            veil_mod = np.clip(0.84 + 0.34 * tex_fib + 0.18 * tex_org + speck_hi, 0.36, 1.62)
+            sheet = fill_f * (np.float32(0.112) * veil_mod * lamella_dim) * (np.float32(1.0) - np.float32(0.86) * nm)
 
             # Silky coherent parallel ventral stress fibers + translucent apical cap
-            sf_comb = (np.float32(0.46) * sf_soft_f + np.float32(0.68) * sf_mid_f) * np.clip(
-                np.float32(0.94) + np.float32(0.22) * tex_org, 0.58, 1.32
+            sf_comb = (np.float32(0.56) * sf_soft_f + np.float32(0.86) * sf_mid_f) * np.clip(
+                np.float32(0.94) + np.float32(0.24) * tex_org, 0.56, 1.36
             )
-            cytoskel = sf_comb * (np.float32(1.0) - np.float32(0.82) * nm) + np.float32(0.26) * cap_f * (
+            cytoskel = sf_comb * (np.float32(1.0) - np.float32(0.84) * nm) + np.float32(0.28) * cap_f * (
                 np.float32(0.32) + np.float32(0.68) * nm
             )
 
             # Crisp patchy Arp2/3 scalloped leading edge (glows organically on ruffle crests!)
             ruffle_patch = np.clip(
-                np.float32(0.44) + np.float32(0.84) * np.clip(tex_org + np.float32(0.45), 0.0, 1.32) + np.float32(0.26) * tex_speck,
+                np.float32(0.46) + np.float32(0.84) * np.clip(tex_org + np.float32(0.45), 0.0, 1.32) + np.float32(0.26) * tex_speck,
                 0.24,
-                1.42,
+                1.44,
             )
-            raw_actin = sheet + np.float32(0.76) * cytoskel + np.float32(0.48) * lam_f * ruffle_patch
-            comp_actin = (np.float32(1.56) * raw_actin) / (np.float32(1.0) + np.float32(0.58) * raw_actin)
+            raw_actin = sheet + np.float32(0.84) * cytoskel + np.float32(0.54) * lam_f * ruffle_patch
+            comp_actin = (np.float32(1.52) * raw_actin) / (np.float32(1.0) + np.float32(0.56) * raw_actin)
             sig = self.MEMBRANE_LEVEL * comp_actin
             sig += np.float32(0.055) * _fast_blur(sig, 3.2 * s_blur)
 

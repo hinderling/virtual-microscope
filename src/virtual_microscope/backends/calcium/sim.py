@@ -755,10 +755,10 @@ class CalciumSim(SimBase):
         # Per-cell morphology (organic oval nuclei aligned loosely to cell axes + 1-2 nucleoli)
         morph_rng = np.random.default_rng(self._seed + 8181)
         r_eq = np.sqrt(self.cell_areas / np.pi)
-        # Nucleus spans ~37-44% of cell equivalent radius, safely inscribed inside cell wall
+        # Nucleus spans ~42-50% of cell equivalent radius (authentic epithelial N:C ratio)
         r_nuc = np.minimum(
-            r_eq * morph_rng.uniform(0.37, 0.44, n),
-            np.maximum(4.2, self._cell_min_wall_dist * 0.68),
+            r_eq * morph_rng.uniform(0.42, 0.50, n),
+            np.maximum(4.6, self._cell_min_wall_dist * 0.72),
         ).astype(np.float32)
         self._nuc_radii = r_nuc
         self._nuc_aspect = morph_rng.uniform(1.14, 1.48, n).astype(np.float32)
@@ -812,9 +812,9 @@ class CalciumSim(SimBase):
             self._cell_nucleoli.append(nucs)
             self._cell_nucleoli_meta.append(metas)
 
-        # Per-cell optical shade & nuclear exclusion heterogeneity
-        self._bf_cell_shade = morph_rng.uniform(106.0, 126.0, n).astype(np.float32)
-        self._nuc_excl_strength = morph_rng.uniform(0.50, 0.62, n).astype(np.float32)
+        # Per-cell optical shade & prominent cytosolic GCaMP nuclear exclusion
+        self._bf_cell_shade = morph_rng.uniform(104.0, 128.0, n).astype(np.float32)
+        self._nuc_excl_strength = morph_rng.uniform(0.64, 0.76, n).astype(np.float32)
 
     def _sample_cell_texture(self, tile2x: np.ndarray, tile_n: int,
                              polys_list: list, anchors: np.ndarray) -> np.ndarray:
@@ -1051,21 +1051,23 @@ class CalciumSim(SimBase):
         self._tx_scat_full = tx_scat
 
         # ── 6. Bake static GCaMP6f cytoplasmic structure map (mode 1) ──
-        # Full polygonal cytoplasm peaking in thicker perinuclear dome, tapering toward membrane
-        cyto_profile = 0.62 + 0.44 * T
-        # Soft translucent oval nuclear exclusion (NOT stark uniform black pinholes!)
-        nuc_factor = 1.0 - self._nuc_excl_strength[self._cell_labels] * nm
+        # Cytosolic GCaMP6f is thickest in the perinuclear dome ringing the nucleus,
+        # tapering gently toward the cell periphery, with clear oval nuclear exclusion.
+        cyto_profile = 0.54 + 0.54 * T + 0.22 * peri_ring
+        # Feathered widefield oval nuclear exclusion (clear dark emerald oval, never flat black!)
+        nm_gcamp = fast_blur(nm, 0.85 * s)
+        nuc_factor = 1.0 - self._nuc_excl_strength[self._cell_labels] * nm_gcamp
         nuc_factor *= (1.0 - 0.08 * nucleoli * np.clip(nm * 1.5, 0.0, 1.0))
-        # Crisp narrow dark intercellular junction seam
-        junc_factor = 1.0 - 0.80 * np.clip(seam_field * 1.30, 0.0, 1.0)
+        # Subtle soft dark intercellular junction seam (not harsh stained-glass lead!)
+        junc_factor = 1.0 - 0.66 * np.clip(seam_field * 1.20, 0.0, 1.0)
         # Fine cytoplasmic / ER reticular mottling
-        er_factor = np.clip(1.0 + 0.16 * er_mottle + 0.08 * cyto_med, 0.66, 1.34)
+        er_factor = np.clip(1.0 + 0.18 * er_mottle + 0.10 * cyto_med, 0.62, 1.38)
 
         gcamp_struct = (cyto_profile * nuc_factor * junc_factor * er_factor).astype(np.float32)
         self._gcamp_struct_full = gcamp_struct
 
-        # Heterogeneous basal GCaMP6f fluorescence (~14-42 ADU)
-        basal_per_cell = (12.0 + 26.0 * self._dye_loading).astype(np.float32)
+        # Subtle visible resting monolayer basal GCaMP6f (F0 ~ 8-22 ADU before LUT)
+        basal_per_cell = (8.0 + 16.0 * self._dye_loading).astype(np.float32)
         self._gcamp_basal_full = (basal_per_cell[self._cell_labels] * gcamp_struct).astype(np.float32)
 
         # Pre-downsample static maps to 1x world resolution (INTER_AREA preserves 4x AA!)
@@ -1171,11 +1173,11 @@ class CalciumSim(SimBase):
         junc_u8[:, :b] = 0
         junc_u8[:, -b:] = 0
 
-        # Organic beaded micro-cluster modulation + PSF softening + widefield bloom
-        j_mod = np.clip(0.82 + 0.34 * self._mem_mod_cache, 0.50, 1.38)
-        junc_f = junc_u8.astype(np.float32) * j_mod + 62.0 * tri_glow
-        junc_soft = 1.16 * fast_blur(junc_f, 0.52 * s)
-        junc_bloom = 0.22 * fast_blur(junc_f, 4.0 * s)
+        # Organic beaded micro-cluster modulation + PSF softening + subtle endosomal scatter
+        j_mod = np.clip(0.76 + 0.42 * self._mem_mod_cache, 0.42, 1.46)
+        junc_f = junc_u8.astype(np.float32) * j_mod + 82.0 * tri_glow
+        junc_soft = 1.18 * fast_blur(junc_f, 0.62 * s)
+        junc_bloom = 0.24 * fast_blur(junc_f, 4.2 * s)
 
         img += junc_soft + junc_bloom
         self._ecad_full = np.clip(img, 0.0, 255.0).astype(np.uint8)
@@ -1465,12 +1467,14 @@ class CalciumSim(SimBase):
         at high magnification (20x/40x/100x).
         """
         ca_coarse = np.clip((self.u.astype(np.float32) + 1.0) / 2.5, 0.0, 1.0)
-        kd, n_hill = 0.32, 2.8
+        kd, n_hill = 0.37, 2.20
         ca_n = ca_coarse ** n_hill
         gcamp_coarse = ca_n / (kd ** n_hill + ca_n)
+        # Gentle spatial smoothing mirrors IP3/Ca2+ diffusion across gap junctions
+        gcamp_coarse = cv2.GaussianBlur(gcamp_coarse, (0, 0), max(0.85, 5.5 / self._scale))
 
-        # Broad widefield bloom (~13 world px = 3.25 coarse px) from active signal
-        bloom_sigma_coarse = max(1.2, 13.5 / self._scale)
+        # Broad widefield optical scatter (~15 world px) from luminous active wave crest
+        bloom_sigma_coarse = max(1.4, 15.0 / self._scale)
         bloom_coarse = cv2.GaussianBlur(gcamp_coarse, (0, 0), bloom_sigma_coarse)
         return gcamp_coarse, bloom_coarse
 
@@ -1649,25 +1653,29 @@ class CalciumSim(SimBase):
                     borderMode=cv2.BORDER_REPLICATE,
                 )
 
-        # Blend 55% per-cell GCaMP6f kinetics + 45% smooth intracellular spatial wavefront
+        # Blend 30% per-cell GCaMP6f kinetics + 70% smooth intracellular spatial wavefront
+        # so the wave sweeps organically across individual cells instead of binary tiles!
         per_cell = self._cell_intensities[labels]
         smooth_sig = gcamp_spatial * cell_weight[labels]
-        blended = 0.55 * per_cell + 0.45 * smooth_sig
+        blended = 0.30 * per_cell + 0.70 * smooth_sig
 
         # Recovery wake dimming behind passing wave
         rec_field = rec_per_cell[labels]
 
-        # Compose clean intracellular GCaMP6f fluorescence
-        img_f = basal + (182.0 * blended - 14.0 * rec_field) * struct
-        np.maximum(img_f, 3.0, out=img_f)
-
+        # Compose clean intracellular GCaMP6f fluorescence with filmic highlight rolloff
+        # so even the brightest wave crest preserves dark oval nuclear voids & ER texture!
+        raw_sig = basal + (188.0 * blended - 11.0 * rec_field) * struct
+        np.maximum(raw_sig, 0.0, out=raw_sig)
         # Subtle temporally persistent ER Ca²⁺ puffs
-        self._add_puffs_to_viewport(img_f, x0_w, y0_w, float(fov_world))
+        self._add_puffs_to_viewport(raw_sig, x0_w, y0_w, float(fov_world))
 
-        # Two-scale widefield optical bloom (near glow + broad out-of-focus haze)
-        near_sigma = max(1.5, 3.6 * px_per_w)
-        near_bloom = fast_blur(img_f, near_sigma)
-        img_f = img_f * 0.83 + near_bloom * 0.21 + bloom_broad * 32.0
+        # Two-scale widefield optical bloom (near glow + broad out-of-focus scatter)
+        near_sigma = max(1.5, 4.0 * px_per_w)
+        near_bloom = fast_blur(raw_sig, near_sigma)
+        lin = raw_sig * 0.78 + near_bloom * 0.24 + bloom_broad * 26.0
+        # Filmic Reinhard compression (never clips to flat pastel mint!)
+        norm = lin * (1.0 / 210.0)
+        img_f = 3.0 + (norm / (1.0 + 0.44 * norm)) * 255.0
 
         return np.clip(img_f, 0.0, 255.0).astype(np.uint8)
 
@@ -1725,15 +1733,17 @@ class CalciumSim(SimBase):
         np.clip(gcamp_up, 0.0, 1.0, out=gcamp_up)
         bloom_up = cv2.resize(bloom_coarse, (self._iw, self._ih), interpolation=cv2.INTER_LINEAR)
 
-        per_cell = self._cell_intensities[self._cell_labels]
+        per_cell = self._cell_intensities[labels] if hasattr(self, "labels") else self._cell_intensities[self._cell_labels]
         cell_weight = (self._dye_loading * self._cell_response_amp)[self._cell_labels]
-        blended = 0.55 * per_cell + 0.45 * gcamp_up * cell_weight
+        blended = 0.30 * per_cell + 0.70 * gcamp_up * cell_weight
         rec_field = self._compute_recovery_per_cell()[self._cell_labels]
 
-        img_f = self._gcamp_basal_full + (182.0 * blended - 14.0 * rec_field) * self._gcamp_struct_full
-        np.maximum(img_f, 3.0, out=img_f)
-        near_bloom = fast_blur(img_f, 3.6 * self.internal_scale)
-        img_f = img_f * 0.83 + near_bloom * 0.21 + bloom_up * 32.0
+        raw_sig = self._gcamp_basal_full + (188.0 * blended - 11.0 * rec_field) * self._gcamp_struct_full
+        np.maximum(raw_sig, 0.0, out=raw_sig)
+        near_bloom = fast_blur(raw_sig, 4.0 * self.internal_scale)
+        lin = raw_sig * 0.78 + near_bloom * 0.24 + bloom_up * 26.0
+        norm = lin * (1.0 / 210.0)
+        img_f = 3.0 + (norm / (1.0 + 0.44 * norm)) * 255.0
         u8 = np.clip(img_f, 0.0, 255.0).astype(np.uint8)
         return cv2.cvtColor(u8, cv2.COLOR_GRAY2BGR)
 

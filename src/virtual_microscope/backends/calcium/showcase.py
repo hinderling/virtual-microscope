@@ -7,13 +7,14 @@ from virtual_microscope._showcase_utils import apply_cmap, snap_channel
 
 
 def _apply_gcamp_lut(img: np.ndarray) -> np.ndarray:
-    """Photorealistic emerald-GFP LUT with gentle highlight warmth (no auto-stretch)."""
+    """Photorealistic deep emerald GCaMP6f LUT (no pastel mint wash or auto-stretch)."""
     v = img.astype(np.float32) * (1.0 / 255.0)
-    v3 = v * v * v
+    v2 = v * v
+    v3 = v2 * v
     out = np.empty((*img.shape[:2], 3), dtype=np.uint8)
-    out[..., 0] = np.clip((0.08 * v + 0.22 * v3) * 255.0, 0.0, 255.0).astype(np.uint8)
-    out[..., 1] = np.clip(v * 255.0, 0.0, 255.0).astype(np.uint8)
-    out[..., 2] = np.clip((0.20 * v + 0.16 * v3) * 255.0, 0.0, 255.0).astype(np.uint8)
+    out[..., 0] = np.clip((0.03 * v + 0.20 * v3) * 255.0, 0.0, 255.0).astype(np.uint8)
+    out[..., 1] = np.clip((0.98 * v + 0.04 * v2) * 255.0, 0.0, 255.0).astype(np.uint8)
+    out[..., 2] = np.clip((0.09 * v + 0.14 * v3) * 255.0, 0.0, 255.0).astype(np.uint8)
     return out
 
 

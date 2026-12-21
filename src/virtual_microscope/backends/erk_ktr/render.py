@@ -387,14 +387,14 @@ class CellRenderer:
 
     # Phase contrast (gray levels)
     PHASE_BG = 128
-    PHASE_THICK = 29          # darkening across soma height
-    PHASE_LAMELLA = 11        # translucent darkening of thin lamellipodial veil
-    PHASE_EDGE_DARK = 13      # crisp phase-dark rim along thin lamellipodia
-    PHASE_NUC_LIGHT = 16      # smooth translucent nucleoplasm
-    PHASE_NUCLEOLUS = 38      # sharp phase-dark nucleoli
-    PHASE_GRANULE = 24        # fine perinuclear & cytoplasmic organelle texture
-    PHASE_HALO = 330          # crisp Zernike halo strictly outside steep rims
-    HALO_UM = 1.45            # tight Zernike halo width
+    PHASE_THICK = 27          # darkening across soma height
+    PHASE_LAMELLA = 10        # translucent darkening of thin lamellipodial veil
+    PHASE_EDGE_DARK = 9       # natural phase-dark rim along thin lamellipodia
+    PHASE_NUC_LIGHT = 17      # smooth translucent nucleoplasm
+    PHASE_NUCLEOLUS = 40      # sharp phase-dark nucleoli
+    PHASE_GRANULE = 26        # fine perinuclear & cytoplasmic organelle texture
+    PHASE_HALO = 280          # natural soft Zernike halo strictly outside steep rims
+    HALO_UM = 1.65            # optical Zernike halo width
     PHASE_WALL, PHASE_WALL_EDGE = 88, 205
     WALL_EDGE_UM = 6.0
     WALL_BLUR_UM = 5.0
@@ -403,12 +403,12 @@ class CellRenderer:
     # with headroom so high-expressing cells retain rich chromatin/nucleoplasmic
     # detail without flat 255 clipping!
     FLUO_BG = 5
-    H2B = 108                 # unclipped H2B chromatin with sharp dark nucleolar voids
+    H2B = 112                 # unclipped H2B chromatin with sharp dark nucleolar voids
     MEMBRANE = 122
-    # ERK-KTR (mode 4): unclipped nuclei + bright 3D-dome cytoplasm + linear C/N readout
-    KTR_CYTO_LO, KTR_CYTO_HI = 28, 122
-    KTR_NUC_LO, KTR_NUC_HI = 23, 134
-    LINE_UM = 0.48            # razor-thin plasma membrane contour (um)
+    # ERK-KTR (mode 4): visible resting cytosol + rich granular ERK-ON cytosol + soft PSF nuclear void
+    KTR_CYTO_LO, KTR_CYTO_HI = 42, 128
+    KTR_NUC_LO, KTR_NUC_HI = 29, 142
+    LINE_UM = 0.65            # natural optical PSF plasma membrane width (um)
 
     def __init__(self, wells, well_half: float, corner_radius: float,
                  debris: np.ndarray | None = None):
@@ -790,7 +790,8 @@ class CellRenderer:
                 cv2.polylines(sub, [shifted], True, 255, thick, lineType=cv2.LINE_AA)
                 rim_acc[y0:y1, x0:x1] += (sub.astype(f) / 255.0) * float(ev * _EXPR_MAX)
             # Boost contacting seams slightly (where two membranes overlap: rim_acc > single)
-            rim_f = blur(rim_acc, 0.14 * scale)
+            # Soft optical PSF width avoids synthetic 1px neon vector outlines!
+            rim_f = blur(rim_acc, 0.44 * scale)
 
             # Polarized lacy/reticular juxtanuclear Golgi cloud + sub-micron endocytic vesicles
             golgi_cloud = np.zeros((h, w), np.float32)
@@ -877,13 +878,14 @@ class CellRenderer:
                 sheet_tex = rim_mod = lace_tex = 1.0
 
             sig = (
-                0.24 * fill_f * (0.36 + 0.72 * T) * (1.0 - 0.36 * nm) * sheet_tex
-                + 0.46 * rim_f * rim_mod
-                + (0.48 * golgi_cloud_f * lace_tex + 0.58 * golgi_lace_f) * (1.0 - 0.82 * nm)
-                + 0.48 * puncta_f * (1.0 - 0.80 * nm)
+                0.36 * fill_f * (0.46 + 0.62 * T) * (1.0 - 0.34 * nm) * sheet_tex
+                + 0.40 * rim_f * rim_mod
+                + (0.50 * golgi_cloud_f * lace_tex + 0.56 * golgi_lace_f) * (1.0 - 0.80 * nm)
+                + 0.48 * puncta_f * (1.0 - 0.78 * nm)
                 + 0.32 * fib_f
                 + 0.28 * spike_f
             )
+            sig = sig + 0.14 * blur(sig, 1.8 * scale)
             return np.clip(self.FLUO_BG + self.MEMBRANE * sig, 0, 255).astype(np.uint8)
 
         # ── Mode 4: mScarlet (unclipped ERK-KTR 3D-dome translocation) ──
@@ -904,43 +906,47 @@ class CellRenderer:
             cyto_f = blur(cyto.astype(f) * (vmax / 255.0), 0.32 * scale)
 
             # True 3D height dome: bright perinuclear mound tapering smoothly to
-            # softly feathered thin translucent peripheral lamellipodia
-            height_dome = 0.12 + 0.88 * np.power(np.clip(T, 0.0, 1.0), 1.15)
+            # visible translucent peripheral lamellipodia (so ERK-OFF cells still show
+            # a delicate warm cytoplasmic footprint instead of floating isolated nuclei!)
+            height_dome = 0.28 + 0.72 * np.power(np.clip(T, 0.0, 1.0), 0.92)
 
-            # Crisp ovoid nuclear exclusion mask
+            # Soft widefield optical ovoid nuclear exclusion mask (gentle PSF edge)
             nmask_sharp = np.zeros((h, w), np.uint8)
             cv2.fillPoly(nmask_sharp, nuc_i, 255, lineType=cv2.LINE_AA)
-            nmask = blur(nmask_sharp.astype(f) / 255.0, 0.25 * scale)
+            nmask = blur(nmask_sharp.astype(f) / 255.0, 0.46 * scale)
 
             nd = np.zeros((h, w), np.uint8)
             _paint(nd, nuc_i, 0.86 * nuc_lv / vmax, bins=64)
             _paint(nd, _scaled(nuclei, ncent, 0.68), nuc_lv / vmax, bins=64)
-            nd_f = blur(nd.astype(f) * (vmax / 255.0), 0.25 * scale)
+            nd_f = blur(nd.astype(f) * (vmax / 255.0), 0.38 * scale)
 
-            # Softer, organically varied nucleolar exclusion voids
-            nuc_void = nucleoli(blur_um=0.25)
+            # Organically varied nucleolar exclusion voids
+            nuc_void = nucleoli(blur_um=0.26)
             if use_tex:
                 b_centers = [p for _, p in vis]
                 t_fine = self._texture(shape, bodies, b_centers, scale, "fine")
                 t_micro = self._texture(shape, bodies, b_centers, scale, "micro")
                 t_fiber = self._texture(shape, bodies, b_centers, scale, "fiber")
-                # Negative-stain cytoskeletal/ER/organelle micro-texture (zero Perlin clouds!)
+                # Rich granular cytosolic / ER / organelle negative-stain micro-texture
                 cyto_tex = np.clip(
                     1.0
-                    + 0.085 * t_fiber
-                    + 0.085 * t_fine
-                    + 0.125 * t_micro
-                    - 0.14 * np.clip(-t_micro - 0.85, 0.0, None),
-                    0.58,
-                    1.38,
+                    + 0.11 * t_fiber
+                    + 0.11 * t_fine
+                    + 0.16 * t_micro
+                    - 0.18 * np.clip(-t_micro - 0.75, 0.0, None),
+                    0.50,
+                    1.44,
                 )
-                nuc_tex = np.clip(0.95 + 0.09 * t_fine + 0.08 * t_micro, 0.72, 1.24)
+                nuc_tex = np.clip(0.94 + 0.12 * t_fine + 0.12 * t_micro, 0.66, 1.28)
             else:
                 cyto_tex = nuc_tex = 1.0
 
-            cyto_sig = cyto_f * height_dome * (1.0 - 0.94 * np.minimum(nmask, 1.0)) * cyto_tex
-            nuc_sig = nd_f * (1.0 - 0.72 * nuc_void) * nuc_tex
+            # Soft out-of-focus cytoplasmic bleed (~14%) over/under the nucleus prevents
+            # unrealistic flat-black cookie-cutter nuclear holes while preserving high C/N contrast
+            cyto_sig = cyto_f * height_dome * (1.0 - 0.86 * np.minimum(nmask, 1.0)) * cyto_tex
+            nuc_sig = nd_f * (1.0 - 0.68 * nuc_void) * nuc_tex
             sig = cyto_sig + nuc_sig
+            sig = sig * 0.90 + 0.15 * blur(sig, 1.65 * scale)
             return np.clip(self.FLUO_BG + sig, 0, 255).astype(np.uint8)
 
         # ── Mode 0: True Slope-Driven Zernike Phase Contrast ────────────
@@ -1086,17 +1092,18 @@ class CellRenderer:
                 - 30.0 * ves_dark_f
                 + 38.0 * ves_bright_f
                 - 6.2 * cyto_grain
-                # Rounded-up refractile cell: bright phase-obscured granular interior (NO transparent flat nucleus!)
-                + round_f * (42.0 * (0.55 + 0.45 * T) + 12.0 * (cyto_grain if isinstance(cyto_grain, np.ndarray) else 0.0))
+                # Rounded-up refractile mitotic cell: softer phase-dense granular interior
+                # surrounded by a smooth broad Zernike halo (NOT a harsh white vector circle!)
+                + round_f * (20.0 * (0.45 + 0.55 * T) - 14.0 * edge_f + 10.0 * (cyto_grain if isinstance(cyto_grain, np.ndarray) else 0.0))
                 - 15.0 * fib_f
                 - 9.0 * spike_f
             )
 
-            # Exterior-only Zernike halo: controlled natural white glow outside steep edges
-            ext_mask = 1.0 - 0.96 * blur(mask_f, 0.22 * scale)
+            # Exterior-only Zernike halo: smooth realistic white glow outside steep edges
+            ext_mask = 1.0 - 0.88 * blur(mask_f, 0.55 * scale)
             opl_halo = np.clip(blur(opl_f, self.HALO_UM * scale) - opl_f, 0.0, None) * ext_mask
-            round_halo = np.clip(blur(round_f, 2.0 * scale) - round_f, 0.0, None) * ext_mask
-            img += self.PHASE_HALO * (0.90 * opl_halo + 0.65 * round_halo)
+            round_halo = np.clip(blur(round_f, 3.6 * scale) - 0.72 * round_f, 0.0, None) * ext_mask
+            img += self.PHASE_HALO * (0.78 * opl_halo + 0.24 * round_halo)
 
             halo_src += 0.22 * fib_f
 

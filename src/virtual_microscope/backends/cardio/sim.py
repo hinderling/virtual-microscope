@@ -638,28 +638,28 @@ class CardioSim(SimBase):
         med_noise /= float(np.std(med_noise)) + 1e-6
         coarse_noise /= float(np.std(coarse_noise)) + 1e-6
 
-        # ── 4. Tight organic intercellular seams & sparse interstitial spaces ──
-        # Smoothly tapered cell-cell borders (no 1-px white chalk outline or thick grout!)
-        seam_w_bf = np.clip(0.16 + 0.05 * med_noise, 0.09, 0.24)
+        # ── 4. Tight confluent intercellular seams & rare tiny vacuole-like gaps ──
+        # Real confluent iPSC-CM sheets are tightly packed, interdigitated fibrous
+        # syncytia without wide chalky borders or empty black trenches between cells.
+        seam_w_bf = np.clip(0.085 + 0.035 * med_noise, 0.045, 0.14)
         cleft_bf = _smoothstep(0.0, seam_w_bf, gap)
-        seam_w_gc = np.clip(0.14 + 0.05 * med_noise, 0.07, 0.22)
+        seam_w_gc = np.clip(0.075 + 0.030 * med_noise, 0.040, 0.13)
         cleft_gc = _smoothstep(0.0, seam_w_gc, gap)
 
-        # Occasional small dark extracellular spaces where diverging spindle tips pull apart
-        pocket_thresh = 1.62 + 0.16 * np.tanh(coarse_noise * 0.85)
-        reach = _smoothstep(pocket_thresh, pocket_thresh - 0.30, d1_map)
+        # Very rare tiny substrate slits only where diverging fiber tips pull apart
+        pocket_thresh = 2.45 + 0.24 * np.tanh(coarse_noise * 0.85)
+        reach = _smoothstep(pocket_thresh, pocket_thresh - 0.28, d1_map)
 
         cell_mask_bf = (cleft_bf * reach).astype(np.float32)
-        # In widefield GCaMP, touching cell margins soften gently (~10% floor) while
-        # extracellular pockets remain dark (reach -> 0).
-        cell_mask_gc = ((0.10 + 0.90 * cleft_gc) * reach).astype(np.float32)
+        # In widefield GCaMP, tightly apposed cell borders stay continuous (~28% floor)
+        cell_mask_gc = ((0.28 + 0.72 * cleft_gc) * reach).astype(np.float32)
 
-        # Asymmetric optical thickness T per cell: adjacent cells differ in optical
-        # height, creating authentic bright/dark directional phase-contrast relief!
-        soma_dome = np.exp(-0.62 * (d1_map ** 1.65)).astype(np.float32)
+        # Asymmetric optical thickness T per cell: adjacent overlapping myocytes
+        # differ strongly in refractive thickness -> realistic asymmetric phase ridges!
+        soma_dome = np.exp(-0.52 * (d1_map ** 1.55)).astype(np.float32)
         per_cell_den = self._cell_phase_den[labels]
-        cell_opl = np.clip(0.90 + 0.30 * per_cell_den, 0.40, 1.55)
-        T_body = (0.38 + 0.62 * cleft_bf) * reach * (0.36 + 0.64 * soma_dome) * cell_opl
+        cell_opl = np.clip(0.92 + 0.36 * per_cell_den, 0.36, 1.65)
+        T_body = (0.72 + 0.28 * cleft_bf) * reach * (0.44 + 0.56 * soma_dome) * cell_opl
 
         # ── 5. End-to-end vs lateral boundary orientation (Cx43 intercalated discs) ──
         gx = cv2.Sobel(gap, cv2.CV_32F, 1, 0, ksize=3)
@@ -724,35 +724,59 @@ class CardioSim(SimBase):
         nucl2 = np.exp(-d_nucl2 / 0.055) * has2
         nucleolus = (np.maximum(nucl1, nucl2) * nuc_bf).astype(np.float32)
 
-        # Perinuclear phase-dark granules/vesicles clustered near nuclear poles!
-        # Polar zone: 1.0 < nuc_r < 2.3 and |nuc_dv| < 1.25
+        # Dense perinuclear & inter-myofibrillar mitochondrial/organelle granules!
+        # Real iPSC-CM phase micrographs show abundant fine phase-dark mitochondria
+        # and glistening phase-bright micro-vesicles aligned along the spindle belly.
         perinuc_zone = (
-            _smoothstep(0.88, 1.12, nuc_r)
-            * _smoothstep(2.45, 1.45, nuc_r)
-            * _smoothstep(1.35, 0.65, np.abs(nuc_dv))
+            _smoothstep(0.84, 1.08, nuc_r)
+            * _smoothstep(3.10, 1.50, nuc_r)
+            * _smoothstep(1.55, 0.72, np.abs(nuc_dv))
             * cell_mask_bf
         )
-        # Sharp high-freq speckle dots gated by perinuclear zone
         gran_rng = np.random.default_rng(self._seed + 5151)
-        gran_hi = gran_rng.normal(0.0, 1.0, (A // 2, A // 2)).astype(np.float32)
-        gran_hi = cv2.resize(gran_hi, (A, A), interpolation=cv2.INTER_LINEAR)
-        gran_hi = cv2.GaussianBlur(gran_hi, (3, 3), 0.7)
+        gran_hi = gran_rng.normal(0.0, 1.0, (A, A)).astype(np.float32)
+        gran_hi = cv2.GaussianBlur(gran_hi, (3, 3), 0.72)
         gran_hi /= float(np.std(gran_hi)) + 1e-6
-        gran_dots = _smoothstep(1.25, 2.35, gran_hi) * perinuc_zone
-        # Also faint scattered cytoplasmic granules everywhere outside nuclei
-        cyto_specks = _smoothstep(1.75, 2.65, gran_hi) * cell_mask_bf * (1.0 - nuc_bf) * 0.45
-        granules = (gran_dots + cyto_specks).astype(np.float32)
+        gran_med = cv2.resize(
+            gran_rng.normal(0.0, 1.0, (A // 2, A // 2)).astype(np.float32),
+            (A, A), interpolation=cv2.INTER_LINEAR,
+        )
+        gran_med = cv2.GaussianBlur(gran_med, (3, 3), 0.75)
+        gran_med /= float(np.std(gran_med)) + 1e-6
+
+        gran_dark_peri = _smoothstep(0.65, 1.95, gran_hi) * perinuc_zone
+        gran_dark_cyto = _smoothstep(1.05, 2.25, gran_hi) * cell_mask_bf * (1.0 - nuc_bf) * 0.62
+        gran_dark_coarse = _smoothstep(1.15, 2.35, gran_med) * perinuc_zone * 0.55
+        granules = (gran_dark_peri + gran_dark_cyto + gran_dark_coarse).astype(np.float32)
+
+        # Tiny bright refractile phase-positive micro-vesicles / lipid puncta
+        bright_specks = (
+            _smoothstep(1.55, 2.65, -gran_hi) * perinuc_zone
+            + _smoothstep(1.95, 2.95, -gran_hi) * cell_mask_bf * (1.0 - nuc_bf) * 0.45
+        ).astype(np.float32)
+
+        # Occasional smooth phase-flat ovoid vacuoles / culture droplets (authentic iPSC-CM feature)
+        vacuoles = np.zeros((A, A), dtype=np.float32)
+        for _ in range(10):
+            vx = int(gran_rng.integers(28, A - 28))
+            vy = int(gran_rng.integers(28, A - 28))
+            vrx = int(gran_rng.integers(7, 15))
+            vry = int(gran_rng.integers(5, 11))
+            vang = float(gran_rng.uniform(0.0, 180.0))
+            cv2.ellipse(vacuoles, (vx, vy), (vrx, vry), vang, 0.0, 360.0, 1.0, -1, cv2.LINE_AA)
+        vacuoles = cv2.GaussianBlur(vacuoles, (0, 0), 1.4)
+        vac_rim = np.clip(_blur(vacuoles, 2.2) - vacuoles, 0.0, None)
 
         # Sparse tiny bright phase-refractile rounding blebs / culture debris
         blebs = np.zeros((A, A), dtype=np.float32)
-        for _ in range(16):
+        for _ in range(18):
             bx = int(gran_rng.integers(14, A - 14))
             by = int(gran_rng.integers(14, A - 14))
             br = int(gran_rng.integers(2, 4))
             cv2.circle(blebs, (bx, by), br, float(gran_rng.uniform(0.55, 1.0)), -1, cv2.LINE_AA)
-        blebs = cv2.GaussianBlur(blebs, (0, 0), 1.0)
+        blebs = cv2.GaussianBlur(blebs, (0, 0), 0.95)
 
-        # ── 7. Longitudinal myofibril bundles & transverse sarcomere striations ──
+        # ── 7. Longitudinal myofibril bundles & crisp transverse sarcomeric striations ──
         myo_per = self._cell_myo_period[labels]
         myo_ph = self._cell_myo_phase[labels]
         # Gently wavy longitudinal myofibrils flowing around the nucleus
@@ -762,108 +786,127 @@ class CardioSim(SimBase):
             + 0.40 * np.sin((2.0 * math.pi / (myo_per * 1.63)) * myo_coord + 1.8 * myo_ph)
         ).astype(np.float32)
 
-        bundle_env = np.clip(0.72 + 0.50 * np.tanh(med_noise * 0.85), 0.22, 1.25).astype(np.float32)
-        cyto_no_nuc = cell_mask_bf * (1.0 - 0.88 * nuc_bf)
+        bundle_env = np.clip(0.76 + 0.48 * np.tanh(med_noise * 0.85), 0.25, 1.28).astype(np.float32)
+        cyto_no_nuc = cell_mask_bf * (1.0 - 0.90 * nuc_bf)
 
-        # Transverse sarcomeric Z-disc cross-striations (~2.0-2.3 um spacing)
+        # Crisp ladder-like transverse sarcomeric Z-disc cross-striations (~1.9-2.2 um)
         sarc_per = self._cell_sarc_period[labels]
         sarc_ph = self._cell_sarc_phase[labels]
         sarc_vis = self._cell_sarc_vis[labels]
-        sarc_wave = np.sin((2.0 * math.pi / sarc_per) * (u_par_map + 0.30 * fine_noise) + sarc_ph)
-        myo_ridge = np.clip(0.52 + 0.48 * myo_strands, 0.0, 1.0)
+        sarc_arg = (2.0 * math.pi / sarc_per) * (u_par_map + 0.22 * fine_noise) + sarc_ph
+        # Sharpened Z-disc profile (fundamental + 2nd harmonic) for crisp dark Z-lines
+        sarc_wave = (0.74 * np.sin(sarc_arg) + 0.26 * np.sin(2.0 * sarc_arg)).astype(np.float32)
+        myo_ridge = np.clip(0.56 + 0.44 * myo_strands, 0.0, 1.0)
         sarcomeres = (sarc_wave * sarc_vis * bundle_env * myo_ridge * cyto_no_nuc).astype(np.float32)
         myofibrils = (myo_strands * bundle_env * cyto_no_nuc).astype(np.float32)
 
         # ── 8. Bake Mode 0: Phase-Contrast Base Atlas (float32, 0..255) ──
-        # Optical path length T: asymmetric cell thickness + myofibril ridges + nuclear dome
+        # Optical path length T: asymmetric overlapping fiber thickness + myofibril ridges
+        # + elongated bright/dark phase streaks along curved myofiber edges
         T_total = (
             T_body
-            + 0.17 * myofibrils
-            + 0.08 * nuc_bf
-            - 0.09 * granules
+            + 0.22 * myofibrils
+            + 0.09 * sarcomeres
+            + 0.10 * nuc_bf
+            - 0.11 * granules
+            + 0.18 * vacuoles
         ).astype(np.float32)
 
         # Multi-scale physical phase-contrast halo: blur(T) - T
-        # Smooth organic silvery phase halos flanking thick curved spindle ridges
-        halo_fine = _blur(T_total, 1.35 * px_per_um) - T_total
-        halo_broad = _blur(T_total, 3.40 * px_per_um) - T_total
+        halo_fine = _blur(T_total, 1.15 * px_per_um) - T_total
+        halo_broad = _blur(T_total, 3.10 * px_per_um) - T_total
 
-        # Subtle directional optical relief gradient (authentic phase-ring asymmetry)
+        # Asymmetric directional phase-ring optical relief along fiber margins
         dT_x = cv2.Sobel(T_total, cv2.CV_32F, 1, 0, ksize=3)
         dT_y = cv2.Sobel(T_total, cv2.CV_32F, 0, 1, ksize=3)
-        relief = _blur(0.70 * dT_x + 0.70 * dT_y, 0.8 * px_per_um)
+        relief = _blur(0.72 * dT_x + 0.69 * dT_y, 0.70 * px_per_um)
 
-        # Build authentic inverted phase-contrast gray field (~126 midtone)
-        bf = np.full((A, A), 126.0, dtype=np.float32)
-        # Smooth substrate pockets where diverging spindles expose dish
-        bf += (1.0 - reach) * 8.0
-        # Cell body phase darkness + organic per-cell refractive diversity
-        bf -= T_body * 18.0
-        bf += cell_mask_bf * per_cell_den * 9.5
-        # Soft luminous asymmetric phase-contrast halos (blur(T) - T) + relief
-        bf += halo_fine * 102.0 + halo_broad * 48.0 + relief * 18.0
-        # Subtle dark intercellular contact shadow (soft, varied, NOT etched lines)
-        soft_seam = np.exp(-((gap / 0.065) ** 2)) * reach * (0.65 + 0.35 * np.tanh(med_noise))
-        bf -= soft_seam * 18.0
-        # Longitudinal myofibril fiber relief + delicate transverse sarcomeric striations
-        bf += myofibrils * 10.5
-        bf += sarcomeres * 8.2
-        # Translucent oval nuclei: subtle lighter shade-off + envelope + varied soft dark nucleoli
-        bf += nuc_bf * 12.5
-        bf += nuc_bf * fine_noise * 3.2
-        bf -= nuc_rim * 16.5
-        bf -= nucleolus * 36.0
-        # Crisp perinuclear phase-dark vesicles / mitochondrial granules
-        bf -= granules * 44.0
-        # Fine cytoplasmic optical granularity
-        bf += cyto_no_nuc * fine_noise * 4.2
-        bf += cyto_no_nuc * med_noise * 3.8
+        # Intermittent slender silvery phase-bright ridges along elevated fiber margins
+        # (matching real confluent iPSC-CM phase contrast where only steeper overlapping
+        # fiber edges glint bright silver rather than every Voronoi edge!)
+        ridge_mask = np.exp(-((gap / 0.075) ** 2)) * reach
+        edge_glint = (
+            ridge_mask
+            * _smoothstep(0.15, 0.95, np.abs(relief) * 2.2 + 0.45 * med_noise + 0.35 * per_cell_den)
+            * _smoothstep(-0.20, 0.75, coarse_noise + 0.4 * med_noise)
+        ).astype(np.float32)
+
+        # Build authentic inverted phase-contrast gray field (~122 midtone)
+        bf = np.full((A, A), 122.0, dtype=np.float32)
+        bf += (1.0 - reach) * 10.0
+        # Cell body phase darkness + rich per-cell refractive heterogeneity
+        bf -= T_body * 17.5
+        bf += cell_mask_bf * per_cell_den * 12.5
+        # Physical phase halos + directional relief + intermittent silvery fiber edge glints
+        bf += halo_fine * 74.0 + halo_broad * 38.0 + relief * 24.0
+        bf += _blur(edge_glint, 0.75 * px_per_um) * 72.0
+        # Delicate dark intercellular contact shadow (organic, non-uniform)
+        soft_seam = np.exp(-((gap / 0.055) ** 2)) * reach * (0.55 + 0.45 * np.tanh(med_noise))
+        bf -= soft_seam * 22.0
+        # Crisp longitudinal myofibril relief + prominent transverse sarcomeric Z-discs
+        bf += myofibrils * 14.0
+        bf += sarcomeres * 16.5
+        # Smooth phase-flat oval nuclei with granular chromatin, subtle rim & crisp dark nucleoli
+        bf += nuc_bf * 14.0
+        bf += nuc_bf * fine_noise * 4.2
+        bf -= nuc_rim * 18.0
+        bf -= nucleolus * 42.0
+        # Abundant crisp perinuclear & cytoplasmic phase-dark mitochondria + bright micro-vesicles
+        bf -= granules * 38.0
+        bf += bright_specks * 42.0
+        # Fine photographic cytoplasmic micro-texture
+        bf += cyto_no_nuc * fine_noise * 5.2
+        bf += cyto_no_nuc * med_noise * 4.5
+        # Smooth phase-flat vacuoles with delicate dark rim
+        bf = bf * (1.0 - 0.65 * vacuoles) + (114.0 + 3.0 * fine_noise) * (0.65 * vacuoles)
+        bf -= vac_rim * 34.0
         # Sparse bright refractile rounding blebs (haloed)
-        bleb_halo = _blur(blebs, 2.2 * px_per_um)
-        bf += blebs * 55.0 + bleb_halo * 22.0
+        bleb_halo = _blur(blebs, 2.0 * px_per_um)
+        bf += blebs * 62.0 + bleb_halo * 22.0
 
-        self._bf_base_atlas = np.clip(bf, 14.0, 245.0).astype(np.float32)
-        # Subtle OPL thickening modulation during contraction (NO dark quadrant!)
+        self._bf_base_atlas = np.clip(bf, 12.0, 248.0).astype(np.float32)
+        # Physiological OPL & sarcomeric shortening modulation during systolic contraction
         self._bf_strain_mod_atlas = (
-            halo_fine * 16.0 + myofibrils * 3.2 + sarcomeres * 3.4
+            halo_fine * 20.0 + myofibrils * 4.5 + sarcomeres * 5.8 + edge_glint * 14.0
         ).astype(np.float32)
 
         # ── 8b. Bake physical transmitted optical fields (OPD, absorb, scatter) ──
-        # Aligned elongated cardiomyocyte syncytium: spindle myocyte domes,
-        # longitudinal myofibril & transverse sarcomeric OPD striations,
-        # elongated / binucleate nuclei + nucleoli, intercellular clefts, granules.
         opd_atlas = (
-            0.54 * T_body
-            - 0.22 * soft_seam
-            + 0.055 * myofibrils
-            + 0.038 * sarcomeres
-            + 0.14 * nuc_bf
-            + 0.11 * nuc_rim
-            + 0.30 * nucleolus
-            + 0.12 * granules
-            + 0.42 * blebs
-            + cyto_no_nuc * (0.022 * med_noise + 0.011 * fine_noise)
+            0.56 * T_body
+            - 0.14 * soft_seam
+            + 0.085 * myofibrils
+            + 0.072 * sarcomeres
+            + 0.15 * nuc_bf
+            + 0.12 * nuc_rim
+            + 0.34 * nucleolus
+            + 0.14 * granules
+            - 0.10 * bright_specks
+            + 0.16 * edge_glint
+            + 0.44 * blebs
+            + cyto_no_nuc * (0.026 * med_noise + 0.015 * fine_noise)
             + (1.0 - reach) * (0.008 * fine_noise)
         ).astype(np.float32)
         np.clip(opd_atlas, 0.0, None, out=opd_atlas)
 
         abs_atlas = (
-            0.050 * T_body
-            + 0.085 * soft_seam
-            + 0.028 * np.abs(sarcomeres)
-            + 0.090 * nuc_rim
-            + 0.22 * nucleolus
-            + 0.13 * granules
+            0.052 * T_body
+            + 0.088 * soft_seam
+            + 0.045 * np.abs(sarcomeres)
+            + 0.095 * nuc_rim
+            + 0.25 * nucleolus
+            + 0.15 * granules
             + 0.08 * blebs
         ).astype(np.float32)
         np.clip(abs_atlas, 0.0, None, out=abs_atlas)
 
         scat_atlas = (
-            0.12 * soft_seam
-            + 0.14 * nuc_rim
-            + 0.32 * nucleolus
-            + 0.26 * granules
-            + 0.50 * blebs
+            0.14 * soft_seam
+            + 0.16 * nuc_rim
+            + 0.34 * nucleolus
+            + 0.28 * granules
+            + 0.36 * bright_specks
+            + 0.24 * edge_glint
+            + 0.52 * blebs
         ).astype(np.float32)
         np.clip(scat_atlas, 0.0, None, out=scat_atlas)
 
@@ -871,25 +914,25 @@ class CardioSim(SimBase):
         self._absorb_atlas = abs_atlas
         self._scatter_atlas = scat_atlas
         self._opd_strain_mod_atlas = (
-            0.095 * T_body + 0.045 * myofibrils + 0.038 * sarcomeres
+            0.105 * T_body + 0.058 * myofibrils + 0.055 * sarcomeres
         ).astype(np.float32)
 
         # ── 9. Bake Mode 1: GCaMP6f Static Cytoplasmic Map (float32) ──
         expr_map = self._cell_expr_gcamp[labels]
-        # Rich elongated cell body with tapered spindle tips & thin organic borders
-        cyto_profile = (0.46 + 0.54 * soma_dome) * cell_mask_gc
-        # Prominent longitudinal myofibril streaks + delicate sarcomere cross-striations
+        # Confluent elongated myocyte bodies with subtle perinuclear thickness peak
+        cyto_profile = (0.54 + 0.46 * soma_dome) * cell_mask_gc
+        # Rich longitudinal myofibril tracks + visible transverse sarcomeric striations
         cyto_tex = (
             1.0
-            + 0.26 * myo_strands * (1.0 - 0.80 * nuc_gcamp)
-            + 0.17 * sarcomeres
-            + 0.13 * med_noise
-            + 0.05 * fine_noise
+            + 0.28 * myo_strands * (1.0 - 0.82 * nuc_gcamp)
+            + 0.24 * sarcomeres
+            + 0.14 * med_noise
+            + 0.06 * fine_noise
+            - 0.10 * granules
         )
-        cyto_tex = np.clip(cyto_tex, 0.38, 1.68)
-        # Soft, feathered, unmistakable oval nuclear exclusion (~56% dimmer green oval,
-        # smooth widefield transition — ZERO harsh black pinholes!)
-        nuc_excl = 1.0 - (0.56 + 0.05 * np.tanh(fine_noise * 0.7)) * nuc_gcamp
+        cyto_tex = np.clip(cyto_tex, 0.36, 1.72)
+        # Feathered widefield oval nuclear exclusion (~60% dimmer oval, never a hard pinhole)
+        nuc_excl = 1.0 - (0.60 + 0.06 * np.tanh(fine_noise * 0.7)) * nuc_gcamp
         self._gcamp_cyto_atlas = (
             cyto_profile * expr_map * cyto_tex * nuc_excl
         ).astype(np.float32)
@@ -898,40 +941,43 @@ class CardioSim(SimBase):
         mem_rng = np.random.default_rng(self._seed + 444)
         cx_expr = self._cell_cx43_expr[labels]
 
-        # Organic curved boundary ribbons along thin gap ~ 0
-        bnd_thin = np.exp(-((gap / 0.085) ** 2)) * reach
-        bnd_disc = np.exp(-((gap / 0.19) ** 2)) * reach
+        # Crisp organic stepped boundary ribbons along tight gap ~ 0
+        bnd_thin = np.exp(-((gap / 0.072) ** 2)) * reach
+        bnd_disc = np.exp(-((gap / 0.145) ** 2)) * reach
 
-        plaque_lo = mem_rng.normal(0.0, 1.0, (220, 220)).astype(np.float32)
-        plaque_lo = cv2.GaussianBlur(plaque_lo, (5, 5), 0.9)
-        plaque_hi = cv2.resize(plaque_lo, (A, A), interpolation=cv2.INTER_CUBIC)
+        # High-frequency discrete Cx43 gap-junctional plaque puncta (NOT blurry paint blobs!)
+        plaque_hi = cv2.resize(
+            mem_rng.normal(0.0, 1.0, (360, 360)).astype(np.float32),
+            (A, A), interpolation=cv2.INTER_CUBIC,
+        )
+        plaque_hi = cv2.GaussianBlur(plaque_hi, (3, 3), 0.75)
         plaque_hi /= float(np.std(plaque_hi)) + 1e-6
-        plaques_bright = _smoothstep(0.05, 1.30, plaque_hi)
-        plaques_fine = _smoothstep(-0.20, 1.05, fine_noise)
+        plaques_bright = _smoothstep(0.35, 1.65, plaque_hi)
+        plaques_fine = _smoothstep(0.15, 1.35, fine_noise)
 
-        # End-to-end intercalated discs: bright scalloped plaques at transverse junctions
-        endcap_weight = _smoothstep(0.42, 0.86, end_align)
-        intercalated_discs = bnd_disc * endcap_weight * (0.45 + 0.95 * plaques_bright)
-        # Lateral borders: delicate glowing N-cadherin + punctate Cx43 dots tracing the syncytium
-        lateral_junctions = bnd_thin * (1.0 - 0.45 * endcap_weight) * (0.30 + 0.65 * plaques_fine)
+        # End-to-end intercalated discs: bright punctate stepped gap-junction plaques
+        endcap_weight = _smoothstep(0.46, 0.86, end_align)
+        intercalated_discs = bnd_disc * endcap_weight * (0.24 + 1.25 * plaques_bright)
+        # Lateral borders: delicate N-cadherin ribbon + sparse punctate lateral Cx43 plaques
+        lateral_junctions = bnd_thin * (1.0 - 0.45 * endcap_weight) * (0.24 + 0.85 * plaques_fine)
 
         # Sparse trafficking Cx43 vesicles in perinuclear cytoplasm
         vesicles = np.zeros((A, A), dtype=np.float32)
-        n_ves = max(120, int(self.n_cells * 6))
+        n_ves = max(140, int(self.n_cells * 7))
         vys = mem_rng.integers(4, A - 4, n_ves)
         vxs = mem_rng.integers(4, A - 4, n_ves)
         for vy, vx in zip(vys, vxs):
             if cell_mask_bf[vy, vx] > 0.5 and nuc_bf[vy, vx] < 0.25:
                 vr = int(mem_rng.integers(1, 3))
-                cv2.circle(vesicles, (int(vx), int(vy)), vr, float(mem_rng.uniform(0.4, 1.0)), -1, cv2.LINE_AA)
-        vesicles = cv2.GaussianBlur(vesicles, (0, 0), 0.85) * cyto_no_nuc
+                cv2.circle(vesicles, (int(vx), int(vy)), vr, float(mem_rng.uniform(0.45, 1.0)), -1, cv2.LINE_AA)
+        vesicles = cv2.GaussianBlur(vesicles, (0, 0), 0.75) * cyto_no_nuc
 
-        mem = np.full((A, A), 4.2, dtype=np.float32)
-        mem += cell_mask_bf * cx_expr * (7.5 + 2.5 * med_noise) * (1.0 - 0.50 * nuc_gcamp)
-        mem += vesicles * cx_expr * 34.0
-        mem += lateral_junctions * cx_expr * 98.0
-        mem += intercalated_discs * cx_expr * 165.0
-        mem += 0.22 * _blur(mem, 2.8 * px_per_um) + 0.08 * _blur(mem, 8.0 * px_per_um)
+        mem = np.full((A, A), 3.8, dtype=np.float32)
+        mem += cell_mask_bf * cx_expr * (6.5 + 2.5 * med_noise) * (1.0 - 0.52 * nuc_gcamp)
+        mem += vesicles * cx_expr * 40.0
+        mem += lateral_junctions * cx_expr * 92.0
+        mem += intercalated_discs * cx_expr * 188.0
+        mem += 0.14 * _blur(mem, 2.0 * px_per_um) + 0.05 * _blur(mem, 6.0 * px_per_um)
         self._mem_base_atlas = np.clip(mem, 0.0, 248.0).astype(np.float32)
 
         # Smooth elastic contraction pull vectors along cell long axes
@@ -1057,7 +1103,10 @@ class CardioSim(SimBase):
             dca = 0.78 * drive * (1.0 - ca) - 0.095 * ca
             ca = np.clip(ca + dt_tau * dca, 0.0, 1.0)
 
-            strain += dt_tau * 0.28 * (ca - strain)
+            # Physiological asymmetric electromechanical coupling:
+            # brisk systolic shortening following Ca2+ upstroke, smoother lusitropic relaxation
+            diff_cs = ca - strain
+            strain += dt_tau * np.where(diff_cs > 0.0, 0.46 * diff_cs, 0.20 * diff_cs)
 
         self._u = u
         self._v = v
@@ -1224,7 +1273,7 @@ class CardioSim(SimBase):
             return img_f
         out_h, out_w = img_f.shape[:2]
         gx, gy = self._get_base_grid(out_h, out_w)
-        amp_px = 2.4 * scale
+        amp_px = 3.2 * scale
         map_x = gx + (strain_vp * pull_x * amp_px)
         map_y = gy + (strain_vp * pull_y * amp_px)
         return cv2.remap(
@@ -1322,7 +1371,7 @@ class CardioSim(SimBase):
 
         if float(strain_vp.max()) >= 0.015:
             gx, gy = self._get_base_grid(out_h, out_w)
-            amp_px = np.float32(2.4 * scale)
+            amp_px = np.float32(3.2 * scale)
             map_x = gx + (strain_vp * vp["pull_x"] * amp_px)
             map_y = gy + (strain_vp * vp["pull_y"] * amp_px)
             opd = cv2.remap(vp["opd"], map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)

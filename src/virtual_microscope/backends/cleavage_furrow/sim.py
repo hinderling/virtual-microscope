@@ -237,6 +237,7 @@ class CleavageFurrowSim(SimBase):
         # ── Ring state ──
         self._ring_radius = self._R_equator * ring_initial_fraction
         self._has_completed = np.zeros(n_cells, dtype=bool)
+        self._scission_age = np.zeros(n_cells, dtype=np.float64)
 
         # ── Drug state ──
         self._drug_label = "Off"
@@ -268,14 +269,22 @@ class CleavageFurrowSim(SimBase):
         # Off-center nucleolus offsets inside each daughter nucleus
         self._nucleolus_off = vis_rng.uniform(-0.28, 0.28, (n_cells, 2, 2)).astype(np.float32)
 
-        # Polar cortical blebs per dividing cell (4 dynamic blebs on polar arcs)
-        # Each bleb: (lobe_sgn in {-1, +1}, polar_angle_offset, max_radius_frac, phase, freq)
-        n_blebs = 5
+        # Subtle smooth polar cortical undulations (NO fixed spiky nipple-blebs!)
+        n_blebs = 4
         self._bleb_lobe = vis_rng.choice([-1.0, 1.0], size=(n_cells, n_blebs)).astype(np.float32)
-        self._bleb_ang = vis_rng.uniform(-1.08, 1.08, size=(n_cells, n_blebs)).astype(np.float32)
-        self._bleb_rad = vis_rng.uniform(0.11, 0.19, size=(n_cells, n_blebs)).astype(np.float32)
+        self._bleb_ang = vis_rng.uniform(-0.95, 0.95, size=(n_cells, n_blebs)).astype(np.float32)
+        self._bleb_rad = vis_rng.uniform(0.045, 0.080, size=(n_cells, n_blebs)).astype(np.float32)
         self._bleb_phase = vis_rng.uniform(0.0, 2.0 * np.pi, size=(n_cells, n_blebs)).astype(np.float32)
-        self._bleb_freq = vis_rng.uniform(0.16, 0.30, size=(n_cells, n_blebs)).astype(np.float32)
+        self._bleb_freq = vis_rng.uniform(0.14, 0.26, size=(n_cells, n_blebs)).astype(np.float32)
+        # Per-cell organic sister chromatid clumps (6 irregular chromosome arms per pole,
+        # precomputed offsets/tilts/widths -> zero synthetic sine-comb striping!)
+        n_arms = 6
+        self._chrom_t = vis_rng.uniform(-0.88, 0.88, size=(n_cells, 2, n_arms)).astype(np.float32)
+        self._chrom_s = vis_rng.uniform(-0.28, 0.38, size=(n_cells, 2, n_arms)).astype(np.float32)
+        self._chrom_ang = vis_rng.uniform(-0.55, 0.55, size=(n_cells, 2, n_arms)).astype(np.float32)
+        self._chrom_len = vis_rng.uniform(0.16, 0.30, size=(n_cells, 2, n_arms)).astype(np.float32)
+        self._chrom_wid = vis_rng.uniform(0.055, 0.095, size=(n_cells, 2, n_arms)).astype(np.float32)
+        self._chrom_amp = vis_rng.uniform(0.65, 1.15, size=(n_cells, 2, n_arms)).astype(np.float32)
 
         # Spread flat interphase mammalian monolayer in background (visual context only!)
         # Placed cleanly in the glass substrate outside dividing cells' mitotic retraction zones.
@@ -410,6 +419,10 @@ class CleavageFurrowSim(SimBase):
         self._has_completed |= (
             self._ring_radius < self._scission_frac * self._R_equator
         )
+        # Track smooth post-scission maturation for intercellular bridge & midbody thinning
+        self._scission_age = np.where(
+            self._has_completed, self._scission_age + dt, 0.0
+        )
 
         self._step_count += 1
         self._time += dt
@@ -505,7 +518,7 @@ class CleavageFurrowSim(SimBase):
             for i in range(self.n_cells):
                 mx = (float(self._mother_cx[i]) - origin_x) * scale
                 my = (float(self._mother_cy[i]) - origin_y) * scale
-                r_clr = float(self._R_equator[i]) * 1.48 * scale
+                r_clr = float(self._R_equator[i]) * 1.44 * scale
                 if -r_clr - 4 < mx < W + r_clr + 4 and -r_clr - 4 < my < H + r_clr + 4:
                     ang_d = float(np.degrees(float(self._division_axis[i])))
                     cv2.ellipse(
@@ -514,21 +527,24 @@ class CleavageFurrowSim(SimBase):
                         (max(2, int(round(r_clr * 1.24))), max(2, int(round(r_clr * 0.96)))),
                         ang_d, 0, 360, 255, -1, lineType=cv2.LINE_AA,
                     )
-            clear_f = fast_blur(clear_u8.astype(f32) * (1.0 / 255.0), min(3.2, max(1.4, 2.0 * scale)))
+            clear_f = fast_blur(clear_u8.astype(f32) * (1.0 / 255.0), min(3.8, max(1.6, 2.4 * scale)))
             keep = np.clip(1.0 - clear_f, 0.0, 1.0)
 
-            edge_sig = min(1.5, max(0.65, 0.72 * scale))
+            # Soft Z-defocus on flat adherent interphase monolayer (focal plane is up at
+            # the rounded mitotic cell equator ~8-10 um above the coverslip!)
+            edge_sig = min(2.2, max(0.95, 1.15 * scale))
             mono_raw = fast_blur(mono_u8.astype(f32) * (1.0 / 255.0), edge_sig) * keep
-            # Smooth DIC optical relief bevel (bright upper-left, dark lower-right)
+            # Subtle bright phase-contrast margin halo along flat interphase cell borders
+            mono_halo = np.clip(fast_blur(mono_raw, min(3.8, max(1.5, 2.0 * scale))) - mono_raw, 0.0, None)
             sh = max(1, min(3, int(round(1.1 * scale))))
             mono_dic = (
                 np.roll(np.roll(mono_raw, shift=-sh, axis=0), shift=-sh, axis=1)
                 - np.roll(np.roll(mono_raw, shift=sh, axis=0), shift=sh, axis=1)
             )
-            peri_f = fast_blur(peri_u8.astype(f32) * (1.0 / 255.0), min(5.0, max(2.0, 3.0 * scale))) * mono_raw
-            nuc_f = fast_blur(nuc_u8.astype(f32) * (1.0 / 255.0), min(1.8, max(0.8, 1.0 * scale))) * keep
-            nuc_r = fast_blur(nuc_rim_u8.astype(f32) * (1.0 / 255.0), min(1.2, max(0.50, 0.58 * scale))) * keep
-            nl_f = fast_blur(nl_u8.astype(f32) * (1.0 / 255.0), min(1.2, max(0.50, 0.58 * scale))) * keep
+            peri_f = fast_blur(peri_u8.astype(f32) * (1.0 / 255.0), min(5.5, max(2.2, 3.2 * scale))) * mono_raw
+            nuc_f = fast_blur(nuc_u8.astype(f32) * (1.0 / 255.0), min(2.2, max(0.95, 1.25 * scale))) * keep
+            nuc_r = fast_blur(nuc_rim_u8.astype(f32) * (1.0 / 255.0), min(1.5, max(0.65, 0.78 * scale))) * keep
+            nl_f = fast_blur(nl_u8.astype(f32) * (1.0 / 255.0), min(1.4, max(0.60, 0.72 * scale))) * keep
 
             nuc_dic = (
                 np.roll(np.roll(nuc_f, shift=-sh, axis=0), shift=-sh, axis=1)
@@ -539,18 +555,24 @@ class CleavageFurrowSim(SimBase):
                 - np.roll(np.roll(nl_f, shift=1, axis=0), shift=1, axis=1)
             )
 
-            # Interphase cytoplasm: delicate textured gray sheet with fine perinuclear DIC granules
-            gran_mask = np.clip(mono_raw * (0.42 + 0.90 * peri_f) * (1.0 - 0.80 * nuc_f), 0.0, 1.0)
+            # Rich phase-dense spread epithelial cells with dark perinuclear organelles,
+            # lighter oval nuclei, crisp dark nucleoli, and soft luminous cell-edge halos!
+            gran_mask = np.clip(mono_raw * (0.45 + 1.05 * peri_f) * (1.0 - 0.85 * nuc_f), 0.0, 1.0)
+            dark_gran = np.clip(tf_full - 0.55, 0.0, None) * gran_mask
+            bright_gran = np.clip(-tf_full - 1.25, 0.0, None) * gran_mask
             bf_base += (
-                -6.5 * mono_raw
-                + 30.0 * mono_dic
-                + 9.5 * td_full * gran_mask
-                + (4.5 * tf_full + 3.8 * tc_full) * mono_raw * (1.0 - 0.65 * nuc_f)
-                + 8.5 * nuc_f
-                + 18.0 * nuc_dic
-                - 11.5 * nuc_r
-                - 12.5 * nl_f
-                + 15.0 * nl_dic
+                -26.0 * mono_raw
+                + 18.0 * mono_dic
+                + 48.0 * mono_halo
+                - 28.0 * dark_gran
+                + 22.0 * bright_gran
+                + 8.5 * td_full * gran_mask
+                + (5.2 * tf_full + 4.4 * tc_full) * mono_raw * (1.0 - 0.65 * nuc_f)
+                + 17.0 * nuc_f
+                + 12.0 * nuc_dic
+                - 13.5 * nuc_r
+                - 24.0 * nl_f
+                + 12.0 * nl_dic
             )
 
         dbr = np.zeros((H, W), dtype=f32)
@@ -583,7 +605,13 @@ class CleavageFurrowSim(SimBase):
         rr = float(self._ring_radius[i])
         completed = bool(self._has_completed[i])
         if completed:
-            return R, 0.0, 0.74 * R, 0.85 * R, 0.0, True
+            # Smoothly transition daughter separation after scission (zero jump!)
+            age = float(self._scission_age[i])
+            sep_t = min(1.0, age / 14.0)
+            sep_e = sep_t * sep_t * (3.0 - 2.0 * sep_t)
+            r_L = R * (0.74 + 0.02 * sep_e)
+            d_base = R * (0.79 + 0.14 * sep_e)
+            return R, 0.0, r_L, d_base, 0.0, True
 
         f = float(np.clip(rr / max(R, 1e-6), 0.0, 1.0))
         prog = 1.0 - f
@@ -684,7 +712,19 @@ class CleavageFurrowSim(SimBase):
         d2 = r2 - (rLf + w2)
 
         if completed or k <= 1e-4:
-            sdf_e = np.minimum(d1, d2)
+            sdf_lobes = np.minimum(d1, d2)
+            # Persistent thinning intercellular bridge during early post-scission
+            age = float(self._scission_age[i]) if completed else 0.0
+            if completed and age < 16.0:
+                bridge_w = float(max(0.65, 1.9 * (1.0 - age / 16.0)))
+                bridge_len = float(max(1.0, d - 0.65 * r_L))
+                ds_b = np.maximum(np.float32(0.0), np.abs(s_rel) - np.float32(bridge_len))
+                d_bridge = np.sqrt(ds_b * ds_b + t2 + np.float32(1e-6)) - np.float32(bridge_w)
+                kb_br = np.float32(1.4)
+                h_br = np.clip(np.float32(0.5) + np.float32(0.5 / 1.4) * (sdf_lobes - d_bridge), np.float32(0.0), np.float32(1.0))
+                sdf_e = sdf_lobes * (np.float32(1.0) - h_br) + d_bridge * h_br - kb_br * h_br * (np.float32(1.0) - h_br)
+            else:
+                sdf_e = sdf_lobes
         else:
             kf = np.float32(k)
             h = np.clip(
@@ -700,24 +740,23 @@ class CleavageFurrowSim(SimBase):
             min_gnorm = np.float32(max(0.14, rr / max(d + r_L, 1.0)))
             sdf_e = sdf_raw / np.maximum(gnorm, min_gnorm)
 
-        # Dynamic polar cortical blebs in brightfield (hallmark of live mammalian anaphase/telophase)
+        # Gentle broad polar cortical undulations (smooth taut cortex, zero spiky pimples!)
         sdf_body = sdf_e
         if need_bf_internals:
             t_now = float(self._time)
-            kb = np.float32(1.4)
+            kb = np.float32(3.2)
             for b in range(self._bleb_lobe.shape[1]):
-                breath = 0.55 + 0.45 * float(np.sin(t_now * float(self._bleb_freq[i, b]) + float(self._bleb_phase[i, b])))
-                rb = float(self._bleb_rad[i, b]) * r_L * (0.45 + 0.65 * breath)
-                if rb < 0.9:
+                breath = 0.5 + 0.5 * float(np.sin(t_now * float(self._bleb_freq[i, b]) + float(self._bleb_phase[i, b])))
+                rb = float(self._bleb_rad[i, b]) * r_L * (0.4 + 0.6 * breath)
+                if rb < 0.7:
                     continue
                 sgn = float(self._bleb_lobe[i, b])
                 ang_b = float(self._bleb_ang[i, b])
-                # Center just slightly inside the polar rim so bleb protrudes smoothly
-                dist_b = r_L - 0.12 * rb
+                dist_b = r_L - 0.65 * rb
                 bs = np.float32(sgn * (d + dist_b * float(np.cos(ang_b))))
                 bt = np.float32(dist_b * float(np.sin(ang_b)))
                 db = np.sqrt((s_rel - bs) ** 2 + (t - bt) ** 2 + np.float32(1e-5)) - np.float32(rb)
-                hb = np.clip(np.float32(0.5) + np.float32(0.5 / 1.4) * (sdf_e - db), np.float32(0.0), np.float32(1.0))
+                hb = np.clip(np.float32(0.5) + np.float32(0.5 / 3.2) * (sdf_e - db), np.float32(0.0), np.float32(1.0))
                 sdf_e = sdf_e * (np.float32(1.0) - hb) + db * hb - kb * hb * (np.float32(1.0) - hb)
 
         # Sub-pixel AA mask and exact 3D spherical dome optical thickness T
@@ -728,14 +767,18 @@ class CleavageFurrowSim(SimBase):
         u_depth = np.clip(-sdf_e * np.float32(1.0 / max(r_L, 1.0)), np.float32(0.0), np.float32(1.0))
         T = np.sqrt(np.maximum(np.float32(0.0), u_depth * (np.float32(2.0) - u_depth))) * mask
 
-        # Reforming daughter nuclei (squared distances -> no extra hypot)
+        # Condensed anaphase/telophase sister chromatid masses -> decondensing daughter nuclei!
         f = 0.0 if completed else float(np.clip(rr / max(R, 1e-6), 0.0, 1.0))
         prog = 1.0 - f
-        d_nuc = np.float32(max(0.32 * R, 0.90 * d))
-        r_nuc = (0.31 + 0.09 * prog) * r_L
-        inv_rn_s2 = np.float32(1.0 / ((r_nuc * (0.80 + 0.20 * prog)) ** 2))
+        age_norm = min(1.0, float(self._scission_age[i]) / 12.0) if completed else 0.0
+        # Condensed chromatids are sharpest during anaphase/mid-ingression, gradually decondensing
+        # into translucent reforming daughter nuclei during late telophase / post-scission
+        chrom_vis = np.float32(max(0.0, (1.0 - 0.72 * (prog ** 1.6)) * (1.0 - 0.85 * age_norm)))
+        d_nuc = np.float32(max(0.34 * R, 0.88 * d))
+        r_nuc = (0.31 + 0.10 * prog) * r_L
+        inv_rn_s2 = np.float32(1.0 / ((r_nuc * (0.78 + 0.22 * prog)) ** 2))
         inv_rn_t2 = np.float32(1.0 / (r_nuc * r_nuc))
-        nuc_vis = np.float32(0.35 + 0.65 * prog)
+        nuc_vis = np.float32(0.22 + 0.78 * (prog ** 1.2))
 
         t_rn2 = t2 * inv_rn_t2
         rn1_2 = (s_rel + d_nuc) ** 2 * inv_rn_s2 + t_rn2
@@ -759,10 +802,37 @@ class CleavageFurrowSim(SimBase):
                     (s_rel - n2_s) ** 2 + (t - n2_t) ** 2,
                 ) * inv_rnl2,
             )
-            nucleoli = (nl_u * nl_u) * (mask * np.float32(0.30 + 0.70 * prog))
+            nucleoli = (nl_u * nl_u) * (mask * np.float32(0.15 + 0.85 * (prog ** 1.4)))
+
+            # Organic condensed sister chromatid rosettes (irregular clumped dark chromatin
+            # arms pulled toward each spindle pole, matching real mammalian anaphase/telophase!)
+            if float(chrom_vis) > 0.03:
+                d_ch = np.float32(max(0.35 * R, 0.78 * d))
+                ch_span = np.float32(max(3.5, 0.42 * r_L))
+                chrom_acc = np.zeros_like(s_rel)
+                for p_idx, p_sgn in ((0, -1.0), (1, 1.0)):
+                    s_pole = np.float32(p_sgn * float(d_ch))
+                    for a_k in range(self._chrom_t.shape[2]):
+                        ct0 = np.float32(float(self._chrom_t[i, p_idx, a_k]) * float(ch_span))
+                        cs0 = s_pole + np.float32(p_sgn * float(self._chrom_s[i, p_idx, a_k]) * float(ch_span))
+                        ang_k = float(self._chrom_ang[i, p_idx, a_k])
+                        ca_k, sa_k = np.float32(np.cos(ang_k)), np.float32(np.sin(ang_k))
+                        ds_a = s_rel - cs0
+                        dt_a = t - ct0
+                        u_a = ds_a * ca_k + dt_a * sa_k
+                        v_a = -ds_a * sa_k + dt_a * ca_k
+                        inv_l2 = np.float32(0.5 / (max(1.0, float(self._chrom_len[i, p_idx, a_k]) * float(r_L)) ** 2))
+                        inv_w2 = np.float32(0.5 / (max(0.7, float(self._chrom_wid[i, p_idx, a_k]) * float(r_L)) ** 2))
+                        arm_g = np.float32(self._chrom_amp[i, p_idx, a_k]) * np.exp(-(u_a * u_a * inv_l2 + v_a * v_a * inv_w2))
+                        np.maximum(chrom_acc, arm_g, out=chrom_acc)
+                # Subtle organic chromatin clumping modulation (zero regular comb!)
+                chromatids = np.clip(chrom_acc, np.float32(0.0), np.float32(1.15)) * mask * chrom_vis
+            else:
+                chromatids = np.float32(0.0)
         else:
             nuc_rim = None
             nucleoli = None
+            chromatids = None
 
         # Periodic cytoplasmic texture anchored to mother centre
         n_tile = tile_fine.shape[0]
@@ -779,7 +849,7 @@ class CleavageFurrowSim(SimBase):
         return (
             x0, y0, x1, y1,
             s_rel, t, t2, sdf_e, sdf_body, mask, T,
-            nuc_mask, nuc_rim, nucleoli,
+            nuc_mask, nuc_rim, nucleoli, chromatids,
             tex_f, tex_c, tex_d,
             R, rr, r_L, d, f, completed,
         )
@@ -934,7 +1004,7 @@ class CleavageFurrowSim(SimBase):
             (
                 x0, y0, x1, y1,
                 s_rel, t, t2, sdf_e, _sdf_body, mask, T,
-                nuc_mask, nuc_rim, nucleoli,
+                nuc_mask, nuc_rim, nucleoli, chromatids,
                 tex_f, tex_c, tex_d,
                 R, rr, r_L, d, f, completed,
             ) = fields
@@ -968,7 +1038,7 @@ class CleavageFurrowSim(SimBase):
                 np.float32(0.55) * tex_f + np.float32(0.45) * tex_c
             ) * T * (np.float32(1.0) - np.float32(0.55) * spindle_mask)
 
-            # Tall rounded mitotic OPD dome (~1.05–1.25) with polar blebs, spindle, & glistening vesicles
+            # Tall rounded mitotic OPD dome (~1.05–1.25) with condensed chromatids, spindle, & vesicles
             cell_opd = (
                 np.float32(0.28) * mask
                 + np.float32(0.86) * T
@@ -976,23 +1046,26 @@ class CleavageFurrowSim(SimBase):
                 - np.float32(0.10) * nuc_mask
                 + np.float32(0.08) * nuc_rim
                 + np.float32(0.16) * nucleoli
-                + np.float32(0.04) * spindle_mask
-                + np.float32(0.048) * spindle_fib
-                + np.float32(0.055) * fine_gran
-                + np.float32(0.065) * ves_amp
+                + np.float32(0.26) * chromatids
+                + np.float32(0.05) * spindle_mask
+                + np.float32(0.068) * spindle_fib
+                + np.float32(0.065) * fine_gran
+                + np.float32(0.070) * ves_amp
             )
             cell_abs = (
                 np.float32(0.05) * mask
                 + np.float32(0.10) * cortex
                 + np.float32(0.05) * nucleoli
+                + np.float32(0.22) * chromatids
             )
             cell_scat = (
                 np.float32(0.14) * T
                 + np.float32(0.76) * cortex
                 + np.float32(0.24) * nuc_rim
                 + np.float32(0.26) * nucleoli
-                + np.float32(0.22) * np.abs(spindle_fib)
-                + np.float32(0.42) * ves_amp
+                + np.float32(0.32) * chromatids
+                + np.float32(0.28) * np.abs(spindle_fib)
+                + np.float32(0.45) * ves_amp
             )
 
             # Dense midbody / Flemming body bridge at pinching furrow waist
@@ -1059,7 +1132,7 @@ class CleavageFurrowSim(SimBase):
             (
                 x0, y0, x1, y1,
                 s_rel, t, t2, sdf_e, sdf_body, mask, T,
-                nuc_mask, nuc_rim, nucleoli,
+                nuc_mask, nuc_rim, nucleoli, chromatids,
                 tex_f, tex_c, tex_d,
                 R, rr, r_L, d, f, completed,
             ) = fields
@@ -1111,22 +1184,23 @@ class CleavageFurrowSim(SimBase):
             ) * T * (np.float32(1.0) - np.float32(0.55) * spindle_mask)
 
             # Luminous translucent mitotic sphere tone:
-            # Rounded mitotic cells scatter/refract brightly (translucent pearly dome ~190-220)
-            # with strong 3D DIC shading, crisp dark plasma membrane, fibrillar central spindle,
-            # and sparkling refractive cytoplasmic vesicles!
+            # Phase-dense rounded mitotic daughter lobes with condensed sister chromatids,
+            # fibrillar central-spindle bundles spanning the cleavage furrow, fine cytoplasmic
+            # granules, subtle 3D DIC shading, and bright outer phase halo!
             cell_base = (
-                np.float32(28.0) * T
-                - np.float32(10.0) * mask
-                + np.float32(115.0) * dic_dome
-                + np.float32(26.0) * inner_gleam
+                np.float32(12.0) * T
+                - np.float32(28.0) * mask
+                + np.float32(44.0) * dic_dome
+                + np.float32(16.0) * inner_gleam
                 - np.float32(self._PHASE_CORTEX) * cortex
                 + np.float32(self._PHASE_NUC_LIGHT) * nuc_mask
                 - np.float32(self._PHASE_NUC_RIM) * nuc_rim
                 - np.float32(self._PHASE_NUCLEOLUS) * nucleoli
+                - np.float32(62.0) * chromatids
                 + np.float32(self._PHASE_SPINDLE) * spindle_mask
-                + np.float32(11.5) * spindle_fib
-                + np.float32(18.0) * ves_dic
-                - np.float32(self._PHASE_MOTTLE) * fine_gran
+                + np.float32(15.0) * spindle_fib
+                + np.float32(15.0) * ves_dic
+                - np.float32(self._PHASE_MOTTLE + 5.0) * fine_gran
             )
 
             # Dense midbody / central-spindle bridge right at pinching furrow waist
@@ -1136,12 +1210,12 @@ class CleavageFurrowSim(SimBase):
                 inv_mbs2 = np.float32(1.0 / (max(1.1, 0.068 * R) ** 2))
                 inv_mbt2 = np.float32(1.0 / (max(1.4, 0.88 * rr) ** 2))
                 mb_env = np.exp(-(s_rel * s_rel * inv_mbs2 + t2 * inv_mbt2)) * mask
-                # Bright-flanked dense dark Flemming body with fine transverse striations
                 mb_flank = np.exp(-((np.abs(s_rel) - np.float32(max(1.4, 0.09 * R))) ** 2) * inv_mbs2 - t2 * inv_mbt2) * mask
                 cell_base += np.float32(24.0 * mb_prog) * mb_flank - mb_strength * mb_env
             elif completed:
-                inv_mb2 = np.float32(1.0 / (max(1.0, 0.055 * R) ** 2))
-                cell_base -= np.float32(0.35 * self._PHASE_MIDBODY) * np.exp(-(s_rel * s_rel + t2) * inv_mb2)
+                mb_fade = float(max(0.18, 1.0 - self._scission_age[i] / 22.0))
+                inv_mb2 = np.float32(1.0 / (max(1.2, 0.062 * R) ** 2))
+                cell_base -= np.float32(0.75 * mb_fade * self._PHASE_MIDBODY) * np.exp(-(s_rel * s_rel + t2) * inv_mb2)
 
             # Composite dividing cell cleanly over substrate/monolayer
             roi = img[y0:y1, x0:x1]
@@ -1154,8 +1228,8 @@ class CleavageFurrowSim(SimBase):
 
         # Bright refractive phase-contrast outer halo from blur(extra) - extra
         halo_diff = fast_blur(extra, self._HALO_WORLD_PX * scale) - extra
-        img += np.float32(self._PHASE_HALO) * np.maximum(np.float32(0.0), halo_diff)
-        img -= np.float32(18.0) * np.maximum(np.float32(0.0), -halo_diff)
+        img += np.float32(self._PHASE_HALO + 26.0) * np.maximum(np.float32(0.0), halo_diff)
+        img -= np.float32(20.0) * np.maximum(np.float32(0.0), -halo_diff)
 
         # Subtle off-center Köhler illumination vignetting
         img *= vignette_map((H, W), 0.05, center=self._vig_center, clip=(0.78, 1.04))
@@ -1178,43 +1252,49 @@ class CleavageFurrowSim(SimBase):
             (
                 x0, y0, x1, y1,
                 s_rel, t, t2, sdf_e, _sdf_body, mask, T,
-                nuc_mask, _nuc_rim, _nucleoli,
+                nuc_mask, _nuc_rim, _nucleoli, _chromatids,
                 tex_f, tex_c, _tex_d,
                 R, rr, r_L, d, f, completed,
             ) = fields
 
             expr = np.float32(self._myosin_expr[i])
 
-            # 1. Faint, crisp cortical myosin-II rim wrapping the dividing cortex
-            inv_wc = np.float32(1.0 / max(0.85, 0.042 * R))
-            c_arg = (sdf_e + np.float32(0.35)) * inv_wc
-            c_u = np.maximum(np.float32(0.0), np.float32(1.0) - np.float32(0.38) * (c_arg * c_arg))
+            # 1. Punctate/granular cortical myosin-II rim + cytoplasmic actomyosin mini-filaments
+            inv_wc = np.float32(1.0 / max(0.95, 0.048 * R))
+            c_arg = (sdf_e + np.float32(0.42)) * inv_wc
+            c_u = np.maximum(np.float32(0.0), np.float32(1.0) - np.float32(0.36) * (c_arg * c_arg))
             cort = c_u * c_u
             cort_tex = np.clip(
-                np.float32(0.76) + np.float32(0.28) * tex_f + np.float32(0.18) * tex_c,
-                np.float32(0.35), np.float32(1.65),
+                np.float32(0.74) + np.float32(0.34) * tex_f + np.float32(0.20) * tex_c,
+                np.float32(0.32), np.float32(1.75),
             )
+            # Fine speckled cytosolic myosin-II mini-filament pool (authentic live mRFP texture!)
+            cyto_puncta = np.clip(tex_f - np.float32(0.35), np.float32(0.0), np.float32(2.4))
             cyto_tex = np.clip(
-                np.float32(0.85) + np.float32(0.26) * tex_c,
-                np.float32(0.45), np.float32(1.45),
+                np.float32(0.75) + np.float32(0.28) * tex_c + np.float32(0.55) * cyto_puncta,
+                np.float32(0.35), np.float32(2.15),
             )
 
             if completed:
-                # Post-scission: dim cortical myosin on daughters, NO contractile ring
+                # Post-scission: cortical myosin on daughters + fading midbody remnant
+                mb_rem_fade = np.float32(max(0.0, 1.0 - float(self._scission_age[i]) / 18.0))
+                inv_mb2 = np.float32(1.0 / (max(1.3, 0.068 * R) ** 2))
+                mb_glow = np.exp(-(s_rel * s_rel + t2) * inv_mb2) * mb_rem_fade
                 cell_sig = (
-                    (np.float32(16.0) * expr) * cort * cort_tex
-                    + (np.float32(4.2) * expr) * T * (np.float32(1.0) - np.float32(0.55) * nuc_mask) * cyto_tex
+                    (np.float32(24.0) * expr) * cort * cort_tex
+                    + (np.float32(8.5) * expr) * T * (np.float32(1.0) - np.float32(0.55) * nuc_mask) * cyto_tex
+                    + (np.float32(72.0) * expr) * mb_glow
                 )
             else:
                 inv_sh2 = np.float32(0.38 / ((0.38 * R) ** 2))
                 sh_u = np.maximum(np.float32(0.0), np.float32(1.0) - s_rel * s_rel * inv_sh2)
-                shoulder = np.float32(1.0) + np.float32(0.55 * (1.0 - 0.45 * f)) * (sh_u * sh_u)
+                shoulder = np.float32(1.0) + np.float32(0.62 * (1.0 - 0.45 * f)) * (sh_u * sh_u)
                 cell_sig = (
-                    (np.float32(28.0) * expr) * cort * shoulder * cort_tex
-                    + (np.float32(7.0) * expr) * T * (np.float32(1.0) - np.float32(0.60) * nuc_mask) * cyto_tex
+                    (np.float32(42.0) * expr) * cort * shoulder * cort_tex
+                    + (np.float32(14.5) * expr) * T * (np.float32(1.0) - np.float32(0.55) * nuc_mask) * cyto_tex
                 )
 
-                # 2. Bright, slightly beaded/filamentous 3D contractile ring at waist
+                # 2. Bright, beaded/filamentous 3D contractile ring at waist
                 if rr >= 0.8:
                     peak_frac = self._myosin_peak_frac
                     if f >= 1.0:
@@ -1224,7 +1304,7 @@ class CleavageFurrowSim(SimBase):
                     else:
                         envelope = f / max(peak_frac, 1e-6)
                     envelope = float(np.clip(envelope, 0.0, 1.0))
-                    ring_amp = np.float32((72.0 + 168.0 * envelope) * float(expr))
+                    ring_amp = np.float32((80.0 + 178.0 * envelope) * float(expr))
 
                     inv_rr = np.float32(1.0 / max(rr, 0.5))
                     u_c = np.clip(t * inv_rr, np.float32(-0.995), np.float32(0.995))
@@ -1232,12 +1312,12 @@ class CleavageFurrowSim(SimBase):
                     # Subtle 3D tilted-ring projection (front + dimmer back arc)
                     tilt_amp = np.float32(float(self._ring_tilt[i]) * rr)
                     arc_s = tilt_amp * np.sqrt(np.maximum(np.float32(0.0), np.float32(1.0) - u_c2))
-                    inv_sig2 = np.float32(1.0 / (max(1.0, 0.062 * R) ** 2))
+                    inv_sig2 = np.float32(1.0 / (max(1.25, 0.078 * R) ** 2))
                     ds_f = s_rel - arc_s
                     ds_b = s_rel + arc_s
                     ring_s = (
-                        np.float32(0.65) * np.exp(-(ds_f * ds_f) * inv_sig2)
-                        + np.float32(0.39) * np.exp(-(ds_b * ds_b) * inv_sig2)
+                        np.float32(0.66) * np.exp(-(ds_f * ds_f) * inv_sig2)
+                        + np.float32(0.40) * np.exp(-(ds_b * ds_b) * inv_sig2)
                     )
                     # Smooth algebraic tip cutoff at |t| = rr
                     inv_tw = np.float32(1.0 / max(1.3, 1.1 / scale))
@@ -1247,21 +1327,21 @@ class CleavageFurrowSim(SimBase):
                     )
                     tip_mask = tip_u * tip_u * (np.float32(3.0) - np.float32(2.0) * tip_u)
                     # 3D tangent limb-brightening at the two furrow tips
-                    limb = np.float32(0.84) + np.float32(0.38) * (u_c2 * u_c2)
+                    limb = np.float32(0.84) + np.float32(0.42) * (u_c2 * u_c2)
                     # Actomyosin filamentous beading along the contractile ring
                     bead = np.clip(
                         np.float32(0.86)
-                        + np.float32(0.15) * np.sin(t * self._bead_f1[i] + self._bead_p1[i])
-                        + np.float32(0.10) * np.cos(t * self._bead_f2[i] + self._bead_p2[i])
-                        + np.float32(0.16) * tex_f,
-                        np.float32(0.55), np.float32(1.45),
+                        + np.float32(0.16) * np.sin(t * self._bead_f1[i] + self._bead_p1[i])
+                        + np.float32(0.11) * np.cos(t * self._bead_f2[i] + self._bead_p2[i])
+                        + np.float32(0.18) * tex_f,
+                        np.float32(0.55), np.float32(1.48),
                     )
                     cell_sig = cell_sig + ring_amp * ring_s * tip_mask * limb * bead
 
             sig[y0:y1, x0:x1] += cell_sig
 
-        # Subtle widefield out-of-focus glow around bright contractile rings
-        sig += np.float32(0.16) * fast_blur(sig, 4.8 * scale)
+        # Authentic widefield PSF bloom around luminous Myosin-II contractile ring
+        sig += np.float32(0.22) * fast_blur(sig, 4.4 * scale) + np.float32(0.08) * fast_blur(sig, 10.5 * scale)
 
         # Subtle off-center epi-illumination fall-off + soft highlight roll-off + camera dark baseline
         sig *= vignette_map((H, W), 0.05, center=self._vig_center, clip=(0.78, 1.04))
