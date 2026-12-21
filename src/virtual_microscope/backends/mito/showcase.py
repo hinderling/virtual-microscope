@@ -20,9 +20,9 @@ def compose_mito_tmrm_rgb(
     g_c = np.power(g, 0.90)
     r_c = np.power(r, 0.92)
 
-    # Rich emerald MitoTracker Green + deep vermilion-amber TMRM -> organic green/gold/orange-red
-    red = 0.09 * g_c + 1.06 * r_c
-    grn = 0.90 * g_c + 0.20 * r_c
+    # Pure emerald MitoTracker Green + rich burnt orange-vermilion TMRM -> vivid green/gold/orange-red
+    red = 0.05 * g_c + 1.04 * r_c
+    grn = 0.94 * g_c + 0.24 * r_c
     blu = 0.05 * g_c + 0.02 * r_c
 
     if dapi_blue is not None:
@@ -50,7 +50,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
 
     sim = create_sim(
         world_size=512,
-        n_tubules=540,
+        n_tubules=580,
         n_cells=3,
         fission_rate=0.04,
         fusion_rate=0.04,
@@ -61,8 +61,8 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     sim.auto_step = False
 
     # 1 — Hero 60x dual-color confocal MitoTracker Green + TMRM (baseline multi-cell field)
-    mt0 = snap_channel(sim, mode=2, exposure=62.0)
-    tm0 = snap_channel(sim, mode=3, exposure=66.0)
+    mt0 = snap_channel(sim, mode=2, exposure=68.0)
+    tm0 = snap_channel(sim, mode=3, exposure=68.0)
     img1 = compose_mito_tmrm_rgb(mt0, tm0)
 
     # 2 — Phase-contrast brightfield of the multi-cell monolayer

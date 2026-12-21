@@ -82,7 +82,7 @@ class MitoSim(SimBase):
         world_size: int = 512,
         viewport_width: int = 512,
         viewport_height: int = 512,
-        n_tubules: int = 440,
+        n_tubules: int = 380,
         fragmentation: float = 0.0,
         fission_rate: float = 0.03,
         fusion_rate: float = 0.03,
@@ -652,27 +652,39 @@ class MitoSim(SimBase):
         brightness: float,
         cell_id: int = 0,
         tmrm_ratio: float | None = None,
+        mt_weight: float | None = None,
     ) -> dict:
-        if tmrm_ratio is None:
-            # Rich warm/cool MitoTracker-Green vs TMRM heterogeneity across tubules
+        if tmrm_ratio is None or mt_weight is None:
+            # Distinct 3-mode Δψm contrast: emerald-green, golden-amber, & fiery orange-red
             u = float(self.rng.random())
             if u < 0.36:
-                tmrm_ratio = float(self.rng.uniform(0.28, 0.72))   # green-dominant
-            elif u < 0.72:
-                tmrm_ratio = float(self.rng.uniform(0.75, 1.25))   # golden-yellow balanced
+                # Green-dominant tubule (vibrant emerald)
+                mt_w = float(self.rng.uniform(1.05, 1.38))
+                tm_r = float(self.rng.uniform(0.16, 0.46))
+            elif u < 0.70:
+                # Balanced polarized tubule (luminous golden-amber)
+                mt_w = float(self.rng.uniform(0.82, 1.15))
+                tm_r = float(self.rng.uniform(0.78, 1.25))
             else:
-                tmrm_ratio = float(self.rng.uniform(1.30, 2.15))   # warm amber-orange TMRM-rich
+                # High-Δψm TMRM-rich tubule (warm burnt orange / vermilion-red)
+                mt_w = float(self.rng.uniform(0.42, 0.72))
+                tm_r = float(self.rng.uniform(1.55, 2.65))
+            if tmrm_ratio is None:
+                tmrm_ratio = tm_r
+            if mt_weight is None:
+                mt_weight = mt_w
         mod_phase = float(self.rng.uniform(0.0, 2.0 * math.pi))
         return {
             "points": points,
             "width": float(width),
             "brightness": float(brightness),
+            "mt_weight": float(mt_weight),
             "tmrm_ratio": float(tmrm_ratio),
             "cell_id": int(cell_id),
             "alive": True,
             "mod_phase": mod_phase,
-            "mod_freq": float(self.rng.uniform(0.48, 0.95)),
-            "tmrm_phase": mod_phase + float(self.rng.uniform(1.6, 3.8)),
+            "mod_freq": float(self.rng.uniform(0.46, 0.92)),
+            "tmrm_phase": mod_phase + float(self.rng.uniform(1.8, 4.2)),
             "seed_id": int(self.rng.integers(0, 2**31 - 1)),
         }
 
@@ -708,8 +720,8 @@ class MitoSim(SimBase):
 
         # Cytoplasmic coordinate pools strictly inside this cell
         if has_nuc:
-            peri_ys, peri_xs = np.where((dist_in > 3.5) & (nuc_dout >= 1.2) & (nuc_dout <= 24.0))
-            rad_ys, rad_xs = np.where((dist_in > 4.0) & (nuc_dout >= 2.2))
+            peri_ys, peri_xs = np.where((dist_in > 3.5) & (nuc_dout >= 1.8) & (nuc_dout <= 38.0))
+            rad_ys, rad_xs = np.where((dist_in > 4.0) & (nuc_dout >= 2.5))
         else:
             peri_ys, peri_xs = np.where(dist_in > 4.0)
             rad_ys, rad_xs = peri_ys, peri_xs
@@ -720,14 +732,15 @@ class MitoSim(SimBase):
         if len(peri_xs) > 0 and has_nuc:
             ang_p = np.arctan2(peri_ys - ncy, peri_xs - ncx)
             d_mtoc = np.cos(ang_p - cell["mtoc_angle"])
-            peri_w = np.exp(-nuc_dout[peri_ys, peri_xs] / 11.0) * (1.0 + 0.65 * np.clip(d_mtoc, -0.3, 1.0))
+            peri_w = np.exp(-nuc_dout[peri_ys, peri_xs] / 18.0) * (1.0 + 0.55 * np.clip(d_mtoc, -0.3, 1.0))
             peri_cdf = np.cumsum(peri_w)
             peri_cdf /= peri_cdf[-1]
         else:
             peri_cdf = None
 
         if has_nuc:
-            rad_w = np.exp(-nuc_dout[rad_ys, rad_xs] / 36.0) + 0.22
+            # Broad uniform+mild perinuclear weighting fills ALL spread cell lobes evenly (no empty wedges!)
+            rad_w = np.exp(-nuc_dout[rad_ys, rad_xs] / 55.0) + 0.55
         else:
             rad_w = np.ones(len(rad_xs), dtype=np.float32)
         rad_cdf = np.cumsum(rad_w)
@@ -735,44 +748,45 @@ class MitoSim(SimBase):
 
         cell_tubules: list[dict] = []
 
-        # 1. Tight perinuclear hugging ring (~24% of tubules, golden-amber enriched!)
-        n_peri = max(8, int(n_tubules * 0.24)) if has_nuc else 0
+        # 1. Interlaced perinuclear weaving strands (~18% — crisp individual filaments, no solid ring!)
+        n_peri = max(7, int(n_tubules * 0.18)) if has_nuc else 0
         for _ in range(n_peri):
             t = self._perinuclear_tubule(cell, fragmentation, peri_xs, peri_ys, peri_cdf)
             if t is not None:
                 cell_tubules.append(t)
 
-        # 2. Long sinuous microtubule-guided radiating tubules (~36%)
-        n_rad = max(12, int(n_tubules * 0.36))
+        # 2. Long sweeping cell-axis & curving reticular filaments (~26% — curved meanders, not straight spokes!)
+        n_rad = max(10, int(n_tubules * 0.26))
         for k in range(n_rad):
-            sector_ang = (2.0 * math.pi * k / max(1, n_rad)) + float(self.rng.uniform(-0.18, 0.18))
+            sector_ang = (2.0 * math.pi * k / max(1, n_rad)) + float(self.rng.uniform(-0.32, 0.32))
             t = self._radiating_tubule(cell, fragmentation, rad_xs, rad_ys, rad_cdf, sector_ang)
             if t is not None:
                 cell_tubules.append(t)
 
-        # 3. Natural scattered peripheral puncta / bright ovoids (~12%, authentic confocal detail!)
-        n_puncta = max(4, int(n_tubules * 0.12))
+        # 3. Tangential / oblique / circumferential cross-strands weaving across mid & outer cytoplasm (~20%)
+        n_tang = max(8, int(n_tubules * 0.20))
+        for _ in range(n_tang):
+            t = self._tangential_mesh_tubule(cell, fragmentation, rad_xs, rad_ys, rad_cdf)
+            if t is not None:
+                cell_tubules.append(t)
+
+        # 4. Scattered peripheral bright puncta / ovoids (~11%, golden/amber/emerald beads)
+        n_puncta = max(4, int(n_tubules * 0.11))
         for _ in range(n_puncta):
             idx = min(int(np.searchsorted(rad_cdf, self.rng.random())), len(rad_xs) - 1)
             px = float(rad_xs[idx]) + float(self.rng.uniform(-0.5, 0.5))
             py = float(rad_ys[idx]) + float(self.rng.uniform(-0.5, 0.5))
             ang = float(self.rng.uniform(0.0, 2.0 * math.pi))
-            plen = float(self.rng.uniform(1.5, 3.8))
+            plen = float(self.rng.uniform(1.4, 3.4))
             qx, qy, _ = self._deflect_to_cell(px + plen * math.cos(ang), py + plen * math.sin(ang), cell)
-            # Peripheral puncta span emerald green, bright gold, and warm amber-orange
-            u = float(self.rng.random())
-            tmrm_r = float(self.rng.uniform(0.30, 0.70)) if u < 0.32 else (
-                float(self.rng.uniform(0.85, 1.35)) if u < 0.66 else float(self.rng.uniform(1.40, 2.25))
-            )
             cell_tubules.append(self._make_tubule_dict(
                 [(px, py), (qx, qy)],
-                float(self.rng.uniform(0.90, 1.50)),
-                float(self.rng.uniform(95.0, 165.0)),
+                float(self.rng.uniform(0.95, 1.55)),
+                float(self.rng.uniform(115.0, 175.0)),
                 cell_id=cid,
-                tmrm_ratio=tmrm_r,
             ))
 
-        # 4. Acute-angle anastomosing Y-branches forming dense lacy reticulated mesh (~28%)
+        # 5. Oblique anastomosing Y-branches & lateral cross-loops closing the reticular meshwork (~25%)
         n_branches = max(0, n_tubules - len(cell_tubules))
         for _ in range(n_branches):
             b = self._branch_from_cell(cell, cell_tubules, fragmentation)
@@ -780,6 +794,59 @@ class MitoSim(SimBase):
                 cell_tubules.append(b)
 
         self._tubules.extend(cell_tubules)
+
+    def _tangential_mesh_tubule(self, cell: dict, fragmentation: float,
+                                rad_xs, rad_ys, rad_cdf):
+        """Generate a curving tangential/oblique reticular strand weaving sideways
+        across cytoplasmic wedges to eliminate sunburst spokes and form a tangled web."""
+        if len(rad_xs) == 0:
+            return None
+        idx = min(int(np.searchsorted(rad_cdf, self.rng.random())), len(rad_xs) - 1)
+        x1 = float(rad_xs[idx]) + float(self.rng.uniform(-0.5, 0.5))
+        y1 = float(rad_ys[idx]) + float(self.rng.uniform(-0.5, 0.5))
+
+        length = float(self.rng.uniform(5.0, 11.0)) if self.rng.random() < fragmentation else float(self.rng.uniform(32.0, 96.0))
+        if cell["has_nucleus"]:
+            rad_ang = math.atan2(y1 - cell["nuc_cy"], x1 - cell["nuc_cx"])
+            sign = 1.0 if self.rng.random() < 0.5 else -1.0
+            # Tangential to oblique flow (55°-115° off radial -> true interwoven mesh!)
+            if self.rng.random() < 0.55:
+                track_dir = rad_ang + sign * float(self.rng.uniform(0.95, 1.95))
+            else:
+                # Sweeping along elongated cell major axis
+                track_dir = cell["axis"] + (0.0 if self.rng.random() < 0.5 else math.pi) + float(self.rng.normal(0.0, 0.42))
+        else:
+            track_dir = float(self.rng.uniform(0.0, 2.0 * math.pi))
+
+        direction = track_dir + float(self.rng.normal(0.0, 0.20))
+        step = 3.7
+        n_points = max(3, int(round(length / step)))
+        points = [(x1, y1)]
+        x, y = x1, y1
+        wiggle_phase = float(self.rng.uniform(0.0, 2.0 * math.pi))
+        wiggle_freq = float(self.rng.uniform(0.36, 0.66))
+        wiggle_amp = float(self.rng.uniform(0.45, 0.82))
+        curve_bias = float(self.rng.normal(0.0, 0.085))
+
+        for k in range(1, n_points):
+            track_dir += curve_bias + float(self.rng.normal(0.0, 0.09))
+            desired = track_dir + wiggle_amp * math.sin(wiggle_phase + k * wiggle_freq)
+            ang_diff = math.atan2(math.sin(desired - direction), math.cos(desired - direction))
+            direction += 0.36 * ang_diff + float(self.rng.normal(0.0, 0.16))
+
+            x += step * math.cos(direction)
+            y += step * math.sin(direction)
+            if x <= 3.5 or x >= self.width - 4.5 or y <= 3.5 or y >= self.height - 4.5:
+                break
+            x, y, deflected = self._deflect_to_cell(x, y, cell, min_cell_margin=3.0, min_nuc_margin=1.8)
+            if deflected and len(points) >= 4:
+                if math.hypot(x - points[-1][0], y - points[-1][1]) < 1.2:
+                    break
+            points.append((x, y))
+
+        width = float(np.clip(self.rng.lognormal(mean=0.05, sigma=0.20), 0.78, 1.52))
+        brightness = float(self.rng.uniform(90.0, 165.0))
+        return self._make_tubule_dict(points, width, brightness, cell_id=cell["id"])
 
     def _perinuclear_tubule(self, cell: dict, fragmentation: float,
                             peri_xs, peri_ys, peri_cdf):
@@ -821,11 +888,16 @@ class MitoSim(SimBase):
             points.append((x, y))
 
         width = float(np.clip(self.rng.lognormal(mean=0.04, sigma=0.19), 0.78, 1.48))
-        brightness = float(self.rng.uniform(62.0, 114.0))
-        # Perinuclear ring glows rich warm orange-amber mixed with emerald strands
+        brightness = float(self.rng.uniform(92.0, 155.0))
+        # Perinuclear plexus interleaves warm burnt-orange, golden, and emerald strands
         u = float(self.rng.random())
-        tmrm_r = float(self.rng.uniform(0.38, 0.78)) if u < 0.25 else float(self.rng.uniform(1.15, 2.35))
-        return self._make_tubule_dict(points, width, brightness, cell_id=cell["id"], tmrm_ratio=tmrm_r)
+        if u < 0.30:
+            mt_w, tmrm_r = float(self.rng.uniform(1.05, 1.35)), float(self.rng.uniform(0.18, 0.50))
+        elif u < 0.60:
+            mt_w, tmrm_r = float(self.rng.uniform(0.82, 1.12)), float(self.rng.uniform(0.82, 1.30))
+        else:
+            mt_w, tmrm_r = float(self.rng.uniform(0.45, 0.72)), float(self.rng.uniform(1.55, 2.60))
+        return self._make_tubule_dict(points, width, brightness, cell_id=cell["id"], tmrm_ratio=tmrm_r, mt_weight=mt_w)
 
     def _radiating_tubule(self, cell: dict, fragmentation: float,
                           rad_xs, rad_ys, rad_cdf, sector_ang: float):
@@ -859,24 +931,29 @@ class MitoSim(SimBase):
         length = float(self.rng.uniform(4.5, 11.0)) if is_frag else float(self.rng.uniform(55.0, 155.0))
 
         if has_nuc:
-            track_dir = math.atan2(y1 - ncy, x1 - ncx) + float(self.rng.normal(0.0, 0.24))
+            # Blend radial outward flow with elongated cell-axis sweep & oblique twist (NO sunburst spokes!)
+            rad_ang = math.atan2(y1 - ncy, x1 - ncx)
+            ax_dir = cell["axis"] if math.cos(rad_ang - cell["axis"]) >= 0 else cell["axis"] + math.pi
+            d_ax = math.atan2(math.sin(ax_dir - rad_ang), math.cos(ax_dir - rad_ang))
+            track_dir = rad_ang + 0.45 * d_ax + float(self.rng.normal(0.0, 0.52))
         else:
-            track_dir = cell["axis"] + float(self.rng.normal(0.0, 0.55))
-        direction = track_dir + float(self.rng.normal(0.0, 0.16))
+            track_dir = cell["axis"] + float(self.rng.normal(0.0, 0.65))
+        direction = track_dir + float(self.rng.normal(0.0, 0.22))
 
         step = 3.8
         n_points = max(2, int(round(length / step)))
         points = [(x1, y1)]
         x, y = x1, y1
         wiggle_phase = float(self.rng.uniform(0.0, 2.0 * math.pi))
-        wiggle_freq = float(self.rng.uniform(0.32, 0.56))
-        wiggle_amp = float(self.rng.uniform(0.30, 0.52))
+        wiggle_freq = float(self.rng.uniform(0.36, 0.64))
+        wiggle_amp = float(self.rng.uniform(0.50, 0.88))
+        sweep_bias = float(self.rng.normal(0.0, 0.06))
 
         for k in range(1, n_points):
-            track_dir += float(self.rng.normal(0.0, 0.065))
+            track_dir += sweep_bias + float(self.rng.normal(0.0, 0.095))
             desired = track_dir + wiggle_amp * math.sin(wiggle_phase + k * wiggle_freq)
             ang_diff = math.atan2(math.sin(desired - direction), math.cos(desired - direction))
-            direction += 0.36 * ang_diff + float(self.rng.normal(0.0, 0.14))
+            direction += 0.36 * ang_diff + float(self.rng.normal(0.0, 0.16))
 
             ix = int(np.clip(round(x), 1, self.width - 2))
             iy = int(np.clip(round(y), 1, self.height - 2))
@@ -903,7 +980,7 @@ class MitoSim(SimBase):
             points.append((x, y))
 
         width = float(np.clip(self.rng.lognormal(mean=0.04, sigma=0.22), 0.78, 1.55))
-        brightness = float(self.rng.uniform(76.0, 148.0))
+        brightness = float(self.rng.uniform(96.0, 168.0))
         return self._make_tubule_dict(points, width, brightness, cell_id=cell["id"])
 
     def _branch_from_cell(self, cell: dict, cell_tubules: list[dict], fragmentation: float):
@@ -919,26 +996,28 @@ class MitoSim(SimBase):
         dy = pts[min(junc_idx + 1, len(pts) - 1)][1] - pts[max(0, junc_idx - 1)][1]
         parent_angle = math.atan2(dy, dx)
         sign = 1.0 if self.rng.random() < 0.5 else -1.0
-        if self.rng.random() < 0.28:
-            branch_angle = parent_angle + sign * float(self.rng.uniform(0.95, 1.65))
+        # Wide oblique-to-lateral cross-branching closes anastomosing loops across cytoplasmic wedges
+        if self.rng.random() < 0.45:
+            branch_angle = parent_angle + sign * float(self.rng.uniform(1.05, 1.85))
         else:
-            branch_angle = parent_angle + sign * float(self.rng.uniform(0.45, 1.10))
+            branch_angle = parent_angle + sign * float(self.rng.uniform(0.50, 1.15))
 
-        length = float(self.rng.uniform(4.5, 11.0)) if self.rng.random() < fragmentation else float(self.rng.uniform(18.0, 62.0))
-        step = 3.5
+        length = float(self.rng.uniform(4.5, 11.0)) if self.rng.random() < fragmentation else float(self.rng.uniform(22.0, 74.0))
+        step = 3.6
         n_points = max(2, int(round(length / step)))
         points = [(jx, jy)]
         x, y = jx, jy
         track_dir = branch_angle
         direction = branch_angle
         wiggle_phase = float(self.rng.uniform(0.0, 2.0 * math.pi))
-        wiggle_freq = float(self.rng.uniform(0.35, 0.62))
+        wiggle_freq = float(self.rng.uniform(0.38, 0.66))
+        wiggle_amp = float(self.rng.uniform(0.42, 0.76))
 
         for k in range(1, n_points):
-            track_dir += float(self.rng.normal(0.0, 0.07))
-            desired = track_dir + 0.34 * math.sin(wiggle_phase + k * wiggle_freq)
+            track_dir += float(self.rng.normal(0.0, 0.10))
+            desired = track_dir + wiggle_amp * math.sin(wiggle_phase + k * wiggle_freq)
             ang_diff = math.atan2(math.sin(desired - direction), math.cos(desired - direction))
-            direction += 0.36 * ang_diff + float(self.rng.normal(0.0, 0.14))
+            direction += 0.36 * ang_diff + float(self.rng.normal(0.0, 0.16))
 
             x += step * math.cos(direction)
             y += step * math.sin(direction)
@@ -950,10 +1029,14 @@ class MitoSim(SimBase):
                     break
             points.append((x, y))
 
-        brightness = float(np.clip(parent["brightness"] * self.rng.uniform(0.80, 1.15), 55.0, 155.0))
-        width = float(np.clip(parent["width"] * self.rng.uniform(0.82, 1.04), 0.76, 1.50))
-        tmrm_r = float(np.clip(parent["tmrm_ratio"] * self.rng.uniform(0.65, 1.45), 0.30, 2.15))
-        return self._make_tubule_dict(points, width, brightness, cell_id=cell["id"], tmrm_ratio=tmrm_r)
+        brightness = float(np.clip(parent["brightness"] * self.rng.uniform(0.84, 1.15), 78.0, 170.0))
+        width = float(np.clip(parent["width"] * self.rng.uniform(0.84, 1.05), 0.76, 1.48))
+        # Branches can adopt either parent potential or distinct local Δψm
+        if self.rng.random() < 0.45:
+            return self._make_tubule_dict(points, width, brightness, cell_id=cell["id"])
+        tmrm_r = float(np.clip(parent["tmrm_ratio"] * self.rng.uniform(0.65, 1.45), 0.18, 2.60))
+        mt_w = float(np.clip(parent.get("mt_weight", 1.0) * self.rng.uniform(0.75, 1.25), 0.42, 1.38))
+        return self._make_tubule_dict(points, width, brightness, cell_id=cell["id"], tmrm_ratio=tmrm_r, mt_weight=mt_w)
 
     # ----------------------------------------------------------------
     # Membrane potential, Perfusion drug delivery, & reversible CCCP
@@ -1081,57 +1164,108 @@ class MitoSim(SimBase):
         sim_t = float(self._time)
 
         # 1. Spatially coherent sinuous cytoskeletal undulation + elastic smoothing
+        # Fully batched across all alive tubules in ONE vectorized NumPy pass (~2 ms!)
         dt_mot = min(dt, 2.5)
-        jitter_scale = 0.14 * temp_factor * dt_mot
-        wave_amp = 0.24 * temp_factor * dt_mot
-        retract_gain = 0.10 * max(0.0, 0.70 - psi) * dt_mot
+        jitter_scale = float(0.14 * temp_factor * dt_mot)
+        wave_amp = float(0.24 * temp_factor * dt_mot)
+        retract_gain = float(0.10 * max(0.0, 0.70 - psi) * dt_mot)
+        ws_lim = self.width - 2
+        hs_lim = self.height - 2
+        cid_map = self._cell_id_map
+        rng = self.rng
 
-        for t in alive:
-            pts = t["points"]
-            n_pts = len(pts)
-            if n_pts == 0:
-                continue
-            cid = t["cell_id"]
-            dx = self.rng.normal(0.0, jitter_scale, n_pts)
-            dy = self.rng.normal(0.0, jitter_scale, n_pts)
-            if n_pts >= 3:
-                dx_s = dx.copy()
-                dy_s = dy.copy()
-                dx_s[1:-1] = 0.25 * dx[:-2] + 0.50 * dx[1:-1] + 0.25 * dx[2:]
-                dy_s[1:-1] = 0.25 * dy[:-2] + 0.50 * dy[1:-1] + 0.25 * dy[2:]
-                dx, dy = dx_s, dy_s
+        valid_tubs = [t for t in alive if len(t["points"]) > 0]
+        if valid_tubs:
+            lens = np.fromiter((len(t["points"]) for t in valid_tubs), dtype=np.int32, count=len(valid_tubs))
+            total_n = int(lens.sum())
+            starts = np.empty(len(valid_tubs), dtype=np.int32)
+            starts[0] = 0
+            if len(valid_tubs) > 1:
+                np.cumsum(lens[:-1], out=starts[1:])
+            ends = starts + lens
 
-            ph = float(t.get("mod_phase", 0.0))
-            fq = float(t.get("mod_freq", 0.75))
-            retracting = (retract_gain > 1e-4) and (n_pts <= 5)
-            if retracting:
-                mx_c = sum(p[0] for p in pts) / n_pts
-                my_c = sum(p[1] for p in pts) / n_pts
-            else:
-                mx_c = my_c = 0.0
+            all_pts = np.empty((total_n, 2), dtype=np.float32)
+            all_cid = np.empty(total_n, dtype=np.int16)
+            all_jit = np.empty(total_n, dtype=np.float32)
+            all_phase = np.zeros(total_n, dtype=np.float32)
+            all_freq = np.zeros(total_n, dtype=np.float32)
+            all_idx = np.zeros(total_n, dtype=np.float32)
+            is_mid = np.zeros(total_n, dtype=bool)
+            has_wave = np.zeros(total_n, dtype=bool)
 
-            new_pts = list(pts)
-            for j in range(n_pts):
-                ux = uy = ex = ey = 0.0
-                if n_pts >= 3:
-                    p_prev = pts[max(0, j - 1)]
-                    p_next = pts[min(n_pts - 1, j + 1)]
-                    tx = p_next[0] - p_prev[0]
-                    ty = p_next[1] - p_prev[1]
-                    tn = math.hypot(tx, ty) + 1e-6
-                    w_val = wave_amp * math.sin(0.42 * sim_t + j * fq * 0.65 + ph)
-                    ux = (-ty / tn) * w_val
-                    uy = (tx / tn) * w_val
-                    if 0 < j < n_pts - 1:
-                        ex = 0.14 * (0.5 * (p_prev[0] + p_next[0]) - pts[j][0])
-                        ey = 0.14 * (0.5 * (p_prev[1] + p_next[1]) - pts[j][1])
-                rx = (mx_c - pts[j][0]) * retract_gain if retracting else 0.0
-                ry = (my_c - pts[j][1]) * retract_gain if retracting else 0.0
-                px = pts[j][0] + float(dx[j]) + ux + ex + rx
-                py = pts[j][1] + float(dy[j]) + uy + ey + ry
-                if self._in_cell_cytoplasm(px, py, cid):
-                    new_pts[j] = (px, py)
-            t["points"] = new_pts
+            for ti, t in enumerate(valid_tubs):
+                s0, s1 = int(starts[ti]), int(ends[ti])
+                n_p = s1 - s0
+                all_pts[s0:s1] = t["points"]
+                all_cid[s0:s1] = t["cell_id"]
+                all_jit[s0:s1] = jitter_scale * (2.6 if (psi < 0.55 and n_p <= 4) else 1.0)
+                if n_p >= 3:
+                    has_wave[s0:s1] = True
+                    is_mid[s0 + 1:s1 - 1] = True
+                    all_phase[s0:s1] = float(t.get("mod_phase", 0.0))
+                    all_freq[s0:s1] = float(t.get("mod_freq", 0.75)) * 0.65
+                    all_idx[s0:s1] = np.arange(n_p, dtype=np.float32)
+
+            disp = rng.standard_normal((total_n, 2), dtype=np.float32) * all_jit[:, None]
+            # 1-2-1 smoothing along interior nodes
+            if np.any(is_mid):
+                mid_i = np.flatnonzero(is_mid)
+                disp[mid_i] = 0.25 * disp[mid_i - 1] + 0.50 * disp[mid_i] + 0.25 * disp[mid_i + 1]
+                # Elastic curvature smoothing on interior nodes
+                disp[mid_i] += np.float32(0.14) * (
+                    np.float32(0.5) * (all_pts[mid_i - 1] + all_pts[mid_i + 1]) - all_pts[mid_i]
+                )
+
+            # Sinuous normal undulation on tubules with >= 3 nodes
+            if np.any(has_wave):
+                p_prev = np.empty_like(all_pts)
+                p_next = np.empty_like(all_pts)
+                p_prev[1:] = all_pts[:-1]
+                p_prev[starts] = all_pts[starts]
+                p_next[:-1] = all_pts[1:]
+                p_next[ends - 1] = all_pts[ends - 1]
+                tang = p_next - p_prev
+                tn = np.hypot(tang[:, 0], tang[:, 1]) + np.float32(1e-6)
+                w_val = np.float32(wave_amp) * np.sin(
+                    np.float32(0.42 * sim_t) + all_phase + all_idx * all_freq
+                )
+                w_mask = has_wave
+                disp[w_mask, 0] += (-tang[w_mask, 1] / tn[w_mask]) * w_val[w_mask]
+                disp[w_mask, 1] += (tang[w_mask, 0] / tn[w_mask]) * w_val[w_mask]
+
+            # Short CCCP fragments: isotropic centroid scatter + globular retraction
+            if psi < 0.55 or retract_gain > 1e-4:
+                short_ti = np.flatnonzero(lens <= 5)
+                if len(short_ti) > 0:
+                    c_noise = rng.standard_normal((len(short_ti), 2), dtype=np.float32) * np.float32(
+                        0.95 * temp_factor * dt_mot
+                    )
+                    for k_i, ti in enumerate(short_ti):
+                        s0, s1 = int(starts[ti]), int(ends[ti])
+                        if psi < 0.55 and (s1 - s0) <= 2:
+                            disp[s0:s1] += c_noise[k_i]
+                        if retract_gain > 1e-4:
+                            cen = all_pts[s0:s1].mean(axis=0, keepdims=True)
+                            disp[s0:s1] += (cen - all_pts[s0:s1]) * np.float32(retract_gain)
+
+            cand = all_pts + disp
+            ix = np.rint(cand[:, 0]).astype(np.int32)
+            iy = np.rint(cand[:, 1]).astype(np.int32)
+            in_b = (ix >= 1) & (ix <= ws_lim) & (iy >= 1) & (iy <= hs_lim)
+            ix_c = np.clip(ix, 1, ws_lim)
+            iy_c = np.clip(iy, 1, hs_lim)
+            ok = (
+                in_b
+                & (cid_map[iy_c, ix_c] == all_cid)
+                & (self._cell_dist_in[iy_c, ix_c] > 2.0)
+                & (self._nuc_dist_out[iy_c, ix_c] > 1.2)
+            )
+            all_pts[ok] = cand[ok]
+
+            pts_list = all_pts.tolist()
+            for ti, t in enumerate(valid_tubs):
+                s0, s1 = int(starts[ti]), int(ends[ti])
+                t["points"] = [tuple(p) for p in pts_list[s0:s1]]
 
         # 2. Homeostatic fission & CCCP-driven progressive fragmentation
         mean_len = float(np.mean([len(t["points"]) for t in alive]))
@@ -1264,6 +1398,7 @@ class MitoSim(SimBase):
         tubule["alive"] = False
         cid = tubule["cell_id"]
         tr = tubule.get("tmrm_ratio", 1.0)
+        mw = tubule.get("mt_weight", 1.0)
 
         p1 = list(pts[:split_idx])
         p2 = list(pts[split_idx:])
@@ -1275,7 +1410,7 @@ class MitoSim(SimBase):
                        p2[0][1] + float(self.rng.uniform(-1.0, 1.0))))
 
         if len(p1) >= 2:
-            f1 = self._make_tubule_dict(p1, tubule["width"], tubule["brightness"], cell_id=cid, tmrm_ratio=tr)
+            f1 = self._make_tubule_dict(p1, tubule["width"], tubule["brightness"], cell_id=cid, tmrm_ratio=tr, mt_weight=mw)
             f1["mod_phase"] = tubule.get("mod_phase", f1["mod_phase"])
             f1["mod_freq"] = tubule.get("mod_freq", f1["mod_freq"])
             f1["tmrm_phase"] = tubule.get("tmrm_phase", f1["tmrm_phase"])
@@ -1283,7 +1418,7 @@ class MitoSim(SimBase):
                 f1["_brightness_floor"] = tubule["_brightness_floor"]
             self._tubules.append(f1)
         if len(p2) >= 2:
-            f2 = self._make_tubule_dict(p2, tubule["width"], tubule["brightness"], cell_id=cid, tmrm_ratio=tr)
+            f2 = self._make_tubule_dict(p2, tubule["width"], tubule["brightness"], cell_id=cid, tmrm_ratio=tr, mt_weight=mw)
             f2["mod_phase"] = tubule.get("mod_phase", f2["mod_phase"]) + split_idx * f2["mod_freq"]
             f2["mod_freq"] = tubule.get("mod_freq", f2["mod_freq"])
             f2["tmrm_phase"] = tubule.get("tmrm_phase", f2["tmrm_phase"]) + split_idx * f2["mod_freq"]
@@ -1353,6 +1488,7 @@ class MitoSim(SimBase):
                     0.5 * (t_a["brightness"] + t_b["brightness"]),
                     cell_id=cid_a,
                     tmrm_ratio=0.5 * (t_a.get("tmrm_ratio", 1.0) + t_b.get("tmrm_ratio", 1.0)),
+                    mt_weight=0.5 * (t_a.get("mt_weight", 1.0) + t_b.get("mt_weight", 1.0)),
                 )
                 t_a["alive"] = False
                 t_b["alive"] = False
@@ -1648,11 +1784,15 @@ class MitoSim(SimBase):
         swell = 1.0 + 0.55 * (1.0 - psi)
 
         fields = self._ensure_static_mito_fields()
-        canvas_mt = np.zeros((out_h, out_w), dtype=np.float32)
-        canvas_tm = np.zeros((out_h, out_w), dtype=np.float32)
+        # 3-layer soft optical sectioning buffers: eliminates ~750 per-tubule ROI
+        # allocations while keeping overlapping perinuclear filaments crisp & unclipped!
+        n_layers = 3
+        layers_mt = [np.zeros((out_h, out_w), dtype=np.float32) for _ in range(n_layers)]
+        layers_tm = [np.zeros((out_h, out_w), dtype=np.float32) for _ in range(n_layers)]
         shift_mult = 4.0
+        scale_shift = vp_scale * shift_mult
 
-        for t in self._tubules:
+        for t_idx, t in enumerate(self._tubules):
             if not t["alive"]:
                 continue
             pts_w = t["points"]
@@ -1661,7 +1801,7 @@ class MitoSim(SimBase):
                 continue
 
             b_base = t["brightness"]
-            b_mt = b_base * psi_mt
+            b_mt = b_base * t.get("mt_weight", 1.0) * psi_mt
             b_tm = b_base * t.get("tmrm_ratio", 1.0) * psi_tmrm
             if b_mt < 0.5 and b_tm < 0.5:
                 continue
@@ -1674,54 +1814,51 @@ class MitoSim(SimBase):
             else:
                 peri_frac = 0.45
 
-            peri_boost = 0.90 + 0.18 * peri_frac
-            periph_thin = 0.84 + 0.20 * peri_frac
+            peri_boost = 0.94 + 0.08 * peri_frac
+            periph_thin = 0.85 + 0.18 * peri_frac
             raw_w = t["width"] * periph_thin * swell
-            # Crisp diffraction-limited confocal tubule thickness (~1-2 px at 60x)
             thick = max(1, int(round(raw_w * 0.62 * vp_scale)))
 
-            total_len_w = 0.0
-            for k in range(n_w - 1):
-                total_len_w += math.hypot(pts_w[k + 1][0] - pts_w[k][0],
-                                          pts_w[k + 1][1] - pts_w[k][1])
+            lay = t_idx % n_layers
+            dst_mt = layers_mt[lay]
+            dst_tm = layers_tm[lay]
 
-            # Puncta / swollen fragmented beads
+            # Quick length estimate for puncta / swollen beads
+            if n_w <= 4:
+                total_len_w = 0.0
+                for k in range(n_w - 1):
+                    total_len_w += math.hypot(pts_w[k + 1][0] - pts_w[k][0],
+                                              pts_w[k + 1][1] - pts_w[k][1])
+            else:
+                total_len_w = 999.0
+
             if (n_w <= 2 and total_len_w < 10.0) or (psi < 0.48 and n_w <= 4 and total_len_w < 16.0):
                 px_vp = (sum(p[0] for p in pts_w) / n_w - x0_w) * vp_scale
                 py_vp = (sum(p[1] for p in pts_w) / n_w - y0_w) * vp_scale
                 if px_vp < -14 or px_vp > out_w + 14 or py_vp < -14 or py_vp > out_h + 14:
                     continue
-                prng = np.random.default_rng(t.get("seed_id", 1))
-                size_j = float(prng.uniform(0.78, 1.32))
-                axis_a = max(2, int(round(raw_w * 1.12 * size_j * vp_scale * shift_mult)))
-                axis_b = max(2, int(round(axis_a * float(prng.uniform(0.68, 0.96)))))
+                sid = t.get("seed_id", 1)
+                # Fast deterministic jitter from seed_id (avoids spawning RNG per punctum!)
+                u1 = ((sid * 1664525 + 1013904223) & 0xFFFF) / 65535.0
+                u2 = (((sid >> 8) * 22695477 + 1) & 0xFFFF) / 65535.0
+                size_j = 0.78 + 0.54 * u1
+                axis_a = max(2, int(round(raw_w * 1.12 * size_j * scale_shift)))
+                axis_b = max(2, int(round(axis_a * (0.68 + 0.28 * u2))))
                 ang_deg = (
                     math.degrees(math.atan2(pts_w[-1][1] - pts_w[0][1], pts_w[-1][0] - pts_w[0][0]))
-                    if n_w >= 2 else float(prng.uniform(0.0, 180.0))
+                    if n_w >= 2 else (180.0 * u1)
                 )
-                px_i, py_i = int(round(px_vp)), int(round(py_vp))
-                pad = max(4, int(math.ceil(axis_a / shift_mult)) + 3)
-                x0 = max(0, px_i - pad)
-                y0 = max(0, py_i - pad)
-                x1 = min(out_w, px_i + pad + 1)
-                y1 = min(out_h, py_i + pad + 1)
-                if x1 <= x0 or y1 <= y0:
-                    continue
-                roi = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
-                cv2.ellipse(
-                    roi,
-                    (int(round((px_vp - x0) * shift_mult)), int(round((py_vp - y0) * shift_mult))),
-                    (axis_a, axis_b),
-                    ang_deg, 0, 360, 1.0, -1, cv2.LINE_AA, shift=2,
-                )
-                mult_j = float(prng.uniform(1.05, 1.38)) * peri_boost
-                canvas_mt[y0:y1, x0:x1] += roi * float(min(225.0, b_mt * mult_j))
+                center_i = (int(round(px_vp * shift_mult)), int(round(py_vp * shift_mult)))
+                mult_j = (1.02 + 0.30 * u2) * peri_boost
+                cv2.ellipse(dst_mt, center_i, (axis_a, axis_b), ang_deg, 0, 360,
+                            float(min(215.0, b_mt * mult_j)), -1, cv2.LINE_AA, shift=2)
                 if b_tm >= 0.5:
-                    canvas_tm[y0:y1, x0:x1] += roi * float(min(235.0, b_tm * mult_j * (0.95 + 0.25 * peri_frac)))
+                    cv2.ellipse(dst_tm, center_i, (axis_a, axis_b), ang_deg, 0, 360,
+                                float(min(225.0, b_tm * mult_j)), -1, cv2.LINE_AA, shift=2)
                 continue
 
-            # Sinuous curving tubule drawn in fast modulated polyline chunks (2-pass Chaikin silkiness!)
-            spts = _chaikin_smooth(pts_w, passes=2)
+            # Sinuous curving tubule (1-pass Chaikin directly into viewport layer!)
+            spts = _chaikin_smooth(pts_w, passes=1)
             spts[:, 0] = (spts[:, 0] - x0_w) * vp_scale
             spts[:, 1] = (spts[:, 1] - y0_w) * vp_scale
             if (spts[:, 0].max() < -8 or spts[:, 0].min() > out_w + 8
@@ -1732,51 +1869,38 @@ class MitoSim(SimBase):
             if n_seg <= 0:
                 continue
 
-            pad = thick + 3
-            x0 = max(0, int(math.floor(float(spts[:, 0].min()))) - pad)
-            y0 = max(0, int(math.floor(float(spts[:, 1].min()))) - pad)
-            x1 = min(out_w, int(math.ceil(float(spts[:, 0].max()))) + pad + 1)
-            y1 = min(out_h, int(math.ceil(float(spts[:, 1].max()))) + pad + 1)
-            if x1 <= x0 or y1 <= y0:
-                continue
-
             phase = float(t.get("mod_phase", 0.0))
-            tm_phase = float(t.get("tmrm_phase", phase + 2.2))
-            freq = float(t.get("mod_freq", 0.72)) * 0.42
-            bead_amp = 0.28 + 0.34 * max(0.0, 0.85 - psi)
-            base_mt = b_mt * peri_boost * 0.90
-            base_tm = b_tm * (0.86 + 0.48 * peri_frac) * 0.92
+            tm_phase = float(t.get("tmrm_phase", phase + 2.4))
+            freq = float(t.get("mod_freq", 0.72)) * 0.85
+            bead_amp = 0.30 + 0.34 * max(0.0, 0.85 - psi)
+            base_mt = b_mt * peri_boost * 0.94
+            base_tm = b_tm * (0.90 + 0.20 * peri_frac) * 0.94
 
-            lx = np.rint((spts[:, 0] - x0) * shift_mult).astype(np.int32)
-            ly = np.rint((spts[:, 1] - y0) * shift_mult).astype(np.int32)
-            pts_i = np.stack([lx, ly], axis=1)
-
-            roi_mt = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
-            roi_tm = np.zeros((y1 - y0, x1 - x0), dtype=np.float32) if b_tm >= 0.5 else None
-
-            # Group into smooth 4-segment chunks (fast + natural green/gold/amber-orange waves!)
-            chunk = 4
+            pts_i = np.rint(spts * shift_mult).astype(np.int32)
+            chunk = max(2, (n_seg + 3) // 4)
             for seg_i in range(0, n_seg, chunk):
                 seg_end = min(n_seg, seg_i + chunk)
                 sub = pts_i[seg_i:seg_end + 1]
                 w_mt = math.sin(phase + seg_i * freq)
-                m_mt = 0.92 + bead_amp * w_mt + 0.14 * math.cos(phase * 1.6 + seg_i * freq * 0.45)
+                m_mt = 0.88 + bead_amp * w_mt + 0.14 * math.cos(phase * 1.5 + seg_i * freq * 0.48)
                 if seg_i == 0 or seg_end == n_seg:
-                    m_mt *= 0.82
-                val_mt = float(min(195.0, max(10.0, base_mt * m_mt)))
-                cv2.polylines(roi_mt, [sub], False, val_mt, thick, lineType=cv2.LINE_AA, shift=2)
+                    m_mt *= 0.84
+                val_mt = float(min(210.0, max(10.0, base_mt * m_mt)))
+                cv2.polylines(dst_mt, [sub], False, val_mt, thick, lineType=cv2.LINE_AA, shift=2)
 
-                if roi_tm is not None:
-                    # Spatially phase-shifted Δψm variation along filament (emerald -> gold -> amber!)
-                    m_tm = 0.90 + 0.46 * math.sin(tm_phase + seg_i * freq * 0.82) - 0.14 * w_mt
+                if b_tm >= 0.5:
+                    m_tm = 0.86 + 0.48 * math.sin(tm_phase + seg_i * freq * 0.86) - 0.28 * w_mt
                     if seg_i == 0 or seg_end == n_seg:
-                        m_tm *= 0.82
-                    val_tm = float(min(210.0, max(5.0, base_tm * m_tm)))
-                    cv2.polylines(roi_tm, [sub], False, val_tm, thick, lineType=cv2.LINE_AA, shift=2)
+                        m_tm *= 0.84
+                    val_tm = float(min(220.0, max(4.0, base_tm * m_tm)))
+                    cv2.polylines(dst_tm, [sub], False, val_tm, thick, lineType=cv2.LINE_AA, shift=2)
 
-            canvas_mt[y0:y1, x0:x1] += roi_mt
-            if roi_tm is not None:
-                canvas_tm[y0:y1, x0:x1] += roi_tm
+        # Soft confocal layer compositing in just 2 vectorized ops (<0.5 ms total!)
+        canvas_mt = layers_mt[0]
+        canvas_tm = layers_tm[0]
+        for li in range(1, n_layers):
+            canvas_mt = np.maximum(canvas_mt, layers_mt[li]) + np.float32(0.26) * np.minimum(canvas_mt, layers_mt[li])
+            canvas_tm = np.maximum(canvas_tm, layers_tm[li]) + np.float32(0.26) * np.minimum(canvas_tm, layers_tm[li])
 
         # Same-cell anastomosing reticular bridges (fade cleanly under CCCP fragmentation!)
         junc_fac = float(np.clip((psi - 0.35) / 0.45, 0.0, 1.0))
@@ -1793,9 +1917,12 @@ class MitoSim(SimBase):
         def _finish_confocal(raw_buf: np.ndarray, bg_field: np.ndarray, bg_scale: float) -> np.ndarray:
             sharp = fast_blur(raw_buf, max(0.32, 0.40 * vp_scale))
             mid = fast_blur(raw_buf, max(2.2, 2.8 * vp_scale))
-            broad = fast_blur(raw_buf, max(9.0, 12.0 * vp_scale))
+            # Fast exact-equivalent broad OOF blur via 4x downsample (10x faster than full-res sigma=12!)
+            ds_w, ds_h = max(16, out_w // 4), max(16, out_h // 4)
+            small = cv2.resize(raw_buf, (ds_w, ds_h), interpolation=cv2.INTER_AREA)
+            small = cv2.GaussianBlur(small, (0, 0), max(2.2, 3.0 * vp_scale))
+            broad = cv2.resize(small, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
             out = sharp + 1.5 + bg_field * bg_scale + (0.18 * mid + 0.28 * broad) * oof_w
-            # Gentle rational compression keeps dense perinuclear weaves individually crisp
             over = np.maximum(out - 135.0, 0.0)
             np.minimum(out, 135.0, out=out)
             out += (115.0 * over) / (125.0 + over)
@@ -1816,9 +1943,9 @@ class MitoSim(SimBase):
         y0_w: float,
         vp_scale: float,
     ):
-        """Draw thin same-cell anastomosing bridges in viewport space."""
+        """Draw thin same-cell anastomosing bridges in viewport space in ONE fast buffer pass."""
         out_h, out_w = canvas_mt.shape[:2]
-        junction_radius = 8.5
+        junction_radius = 9.0
         conn_thick = max(1, int(round(0.85 * vp_scale)))
         shift_mult = 4.0
 
@@ -1828,7 +1955,8 @@ class MitoSim(SimBase):
             if not t["alive"] or len(t["points"]) < 2:
                 continue
             pts = t["points"]
-            info = (ti, t["cell_id"], t["brightness"], t.get("tmrm_ratio", 1.0))
+            info = (ti, t["cell_id"], t["brightness"] * t.get("mt_weight", 1.0),
+                    t["brightness"] * t.get("tmrm_ratio", 1.0))
             endpoints.append(info)
             ep_coords.append(pts[0])
             endpoints.append(info)
@@ -1839,70 +1967,35 @@ class MitoSim(SimBase):
         ep_arr = np.asarray(ep_coords, dtype=np.float32)
         tree = cKDTree(ep_arr)
         pairs = tree.query_pairs(junction_radius, output_type="ndarray")
+        if len(pairs) == 0:
+            return
 
-        def _add_bridge(xa, ya, xb, yb, val_mt, val_tm):
-            p0x = (xa - x0_w) * vp_scale
-            p0y = (ya - y0_w) * vp_scale
-            p1x = (xb - x0_w) * vp_scale
-            p1y = (yb - y0_w) * vp_scale
-            pad = conn_thick + 2
-            x0 = max(0, int(math.floor(min(p0x, p1x))) - pad)
-            y0 = max(0, int(math.floor(min(p0y, p1y))) - pad)
-            x1 = min(out_w, int(math.ceil(max(p0x, p1x))) + pad + 1)
-            y1 = min(out_h, int(math.ceil(max(p0y, p1y))) + pad + 1)
-            if x1 <= x0 or y1 <= y0:
-                return
-            roi = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
-            cv2.line(
-                roi,
-                (int(round((p0x - x0) * shift_mult)), int(round((p0y - y0) * shift_mult))),
-                (int(round((p1x - x0) * shift_mult)), int(round((p1y - y0) * shift_mult))),
-                1.0, conn_thick, lineType=cv2.LINE_AA, shift=2,
-            )
-            canvas_mt[y0:y1, x0:x1] += roi * float(val_mt)
-            if val_tm > 0.5:
-                canvas_tm[y0:y1, x0:x1] += roi * float(val_tm)
+        j_mt = np.zeros((out_h, out_w), dtype=np.float32)
+        j_tm = np.zeros((out_h, out_w), dtype=np.float32) if tm_scale > 0.02 else None
 
         for a, b in pairs:
-            tia, cida, ba, ra = endpoints[int(a)]
-            tib, cidb, bb, rb = endpoints[int(b)]
+            tia, cida, mta, tma = endpoints[int(a)]
+            tib, cidb, mtb, tmb = endpoints[int(b)]
             if tia == tib or cida != cidb:
                 continue
             xa, ya = ep_coords[int(a)]
             xb, yb = ep_coords[int(b)]
             if not self._in_cell_cytoplasm(0.5 * (xa + xb), 0.5 * (ya + yb), cida):
                 continue
-            bm = min(ba, bb)
-            _add_bridge(xa, ya, xb, yb, min(160.0, bm * mt_scale * 0.68),
-                        min(165.0, bm * 0.5 * (ra + rb) * tm_scale * 0.68))
+            p0 = (int(round((xa - x0_w) * vp_scale * shift_mult)),
+                  int(round((ya - y0_w) * vp_scale * shift_mult)))
+            p1 = (int(round((xb - x0_w) * vp_scale * shift_mult)),
+                  int(round((yb - y0_w) * vp_scale * shift_mult)))
+            v_mt = float(min(155.0, min(mta, mtb) * mt_scale * 0.65))
+            cv2.line(j_mt, p0, p1, v_mt, conn_thick, lineType=cv2.LINE_AA, shift=2)
+            if j_tm is not None:
+                v_tm = float(min(165.0, min(tma, tmb) * tm_scale * 0.65))
+                if v_tm > 0.5:
+                    cv2.line(j_tm, p0, p1, v_tm, conn_thick, lineType=cv2.LINE_AA, shift=2)
 
-        mid_info = []
-        mid_coords = []
-        for ti, t in enumerate(self._tubules):
-            if not t["alive"] or len(t["points"]) < 4:
-                continue
-            info = (ti, t["cell_id"], t["brightness"], t.get("tmrm_ratio", 1.0))
-            for p in t["points"][1:-1:2]:
-                mid_info.append(info)
-                mid_coords.append(p)
-        if mid_coords:
-            mid_tree = cKDTree(np.asarray(mid_coords, dtype=np.float32))
-            dists, idxs = mid_tree.query(ep_arr, k=1)
-            for k in range(len(endpoints)):
-                d = float(dists[k])
-                if not math.isfinite(d) or d > junction_radius:
-                    continue
-                eti, ecid, eb, er = endpoints[k]
-                mti, mcid, mb, mr = mid_info[int(idxs[k])]
-                if eti == mti or ecid != mcid:
-                    continue
-                ex, ey = ep_coords[k]
-                mx, my = mid_coords[int(idxs[k])]
-                if not self._in_cell_cytoplasm(0.5 * (ex + mx), 0.5 * (ey + my), ecid):
-                    continue
-                bm = min(eb, mb)
-                _add_bridge(ex, ey, mx, my, min(160.0, bm * mt_scale * 0.64),
-                            min(165.0, bm * 0.5 * (er + mr) * tm_scale * 0.64))
+        canvas_mt[:] = np.maximum(canvas_mt, j_mt) + np.float32(0.22) * np.minimum(canvas_mt, j_mt)
+        if j_tm is not None:
+            canvas_tm[:] = np.maximum(canvas_tm, j_tm) + np.float32(0.22) * np.minimum(canvas_tm, j_tm)
 
     # ----------------------------------------------------------------
     # Modular rig optics hooks

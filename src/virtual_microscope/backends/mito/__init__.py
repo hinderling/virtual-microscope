@@ -26,7 +26,7 @@ BACKEND_INFO = {
         "SIMPattern": "Applies structured illumination excitation stripes for super-resolution imaging",
     },
     "key_parameters": {
-        "n_tubules": "Initial total mitochondrial tubules across the multi-cell field (default 440)",
+        "n_tubules": "Initial total mitochondrial tubules across the multi-cell field (default 380)",
         "fragmentation": "Baseline fragmentation level 0–1 (default 0.0)",
         "fission_rate": "Baseline fission probability per step (default 0.03)",
         "fusion_rate": "Baseline fusion probability per step (default 0.03)",
@@ -42,7 +42,7 @@ from virtual_microscope._init_standard import load_cfg
 
 def create_sim(
     world_size=512,
-    n_tubules=440,
+    n_tubules=380,
     fragmentation=0.0,
     fission_rate=0.03,
     fusion_rate=0.03,
@@ -69,7 +69,7 @@ def create_sim(
 
 def setup_mito(
     world_size=512,
-    n_tubules=440,
+    n_tubules=380,
     fragmentation=0.0,
     fission_rate=0.03,
     fusion_rate=0.03,
