@@ -1,29 +1,43 @@
 """microfluidics backend for virtual-microscope."""
 
 BACKEND_INFO = {
-    "description": "Simulates cells flowing through a microfluidic channel with optional traps and chemical gradients. Supports temperature and perfusion control.",
+    "description": (
+        "Two-pump PDMS Y-junction microfluidic chemotaxis simulator with a live 2D "
+        "Stokes/Poiseuille advection-diffusion PDE and gradient-sensing amoeboid cells. "
+        "PumpTop delivers clear buffer (C=0) and PumpBottom delivers fluorescein-tagged "
+        "chemoattractant (C=1); adjusting their ratio steers the laminar interface and "
+        "directs cell migration, while stopping both pumps triggers pure Fickian diffusion."
+    ),
     "channels": ["phase-contrast", "DAPI", "fluorescein"],
     "continuous": True,
-    "extra_devices": ["Temperature", "Perfusion"],
-    "specimen": "Cells in a microfluidic channel",
-    "modality": "Phase-contrast + epifluorescence",
+    "extra_devices": ["Temperature", "PumpTop", "PumpBottom"],
+    "specimen": "Chemotactic amoeboid cells in a two-inlet PDMS Y-junction microfluidic chip",
+    "modality": "Phase-contrast + epifluorescence (DAPI + fluorescein)",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "Watch cells flowing through a microfluidic channel with optional "
-        "trapping posts and chemical gradients. Use perfusion to control flow "
-        "speed and deliver fluorescein for gradient visualisation. Temperature "
-        "affects cell viability and motility. Useful for studying shear stress "
-        "effects and chemotaxis in confined geometries."
+        "Control two independent inlet syringe pumps (PumpTop = clear buffer, "
+        "PumpBottom = green fluorescein chemoattractant; states: Off, Slow, Medium, Fast) "
+        "to sculpt the 2D laminar concentration gradient inside the PDMS Y-junction chip. "
+        "Equal flow (Medium/Medium) centers the laminar boundary at the midline, broadening "
+        "downstream by transverse diffusion. Raising PumpBottom relative to PumpTop shifts "
+        "the chemoattractant stream upward so adherent cells re-polarize their leading "
+        "lamellipodia and chemotactically crawl upward; reversing the ratio drives downward "
+        "migration. Higher total flow (Fast/Fast) sharpens the boundary (high Péclet number), "
+        "whereas stopping both pumps (Off/Off) halts advection so remaining dye diffuses flat "
+        "by Fick's 2nd law and cells transition to unbiased random exploration."
     ),
     "device_effects": {
-        "Temperature": "Affects cell viability and motility in the channel",
-        "Perfusion": "Controls flow speed and delivers chemical gradients",
+        "Temperature": "Scales chemotactic crawling motility (Q10 ~ 1.6) and molecular diffusion",
+        "PumpTop": "Upper inlet buffer pump (Off/Slow/Medium/Fast); higher rate pushes the chemoattractant interface downward",
+        "PumpBottom": "Lower inlet fluorescein-chemoattractant pump (Off/Slow/Medium/Fast); higher rate shifts the green stream upward",
     },
     "key_parameters": {
-        "n_cells": "Number of cells in the channel (default 30)",
-        "channel_width": "Channel width in pixels (default 100)",
-        "flow_speed": "Flow speed in px/step (default 3.0)",
-        "n_traps": "Number of trapping posts (default 0)",
+        "n_cells": "Number of chemotactic cells in the observation chamber (default 36)",
+        "channel_width": "Main observation chamber height in pixels (default 152)",
+        "pump_top": "Initial PumpTop state: Off, Slow, Medium, Fast (default Medium)",
+        "pump_bottom": "Initial PumpBottom state: Off, Slow, Medium, Fast (default Medium)",
+        "diffusion_coeff": "Fluorescein molecular diffusivity in px²/s (default 24.0)",
+        "chemotaxis_strength": "Receptor-occupancy chemotactic steering gain (default 1.0)",
     },
 }
 
@@ -33,14 +47,30 @@ from virtual_microscope.backends.microfluidics.sim import MicrofluidicsSim
 from virtual_microscope._init_standard import load_cfg
 
 
-def create_sim(n_cells=30, channel_width=100, flow_speed=3.0, n_traps=0, gradient=False, seed=42, internal_scale=4) -> MicrofluidicsSim:
-    """Create a microfluidics simulation."""
+def create_sim(
+    n_cells: int = 36,
+    channel_width: int = 152,
+    flow_speed: float = 3.0,
+    n_traps: int = 0,
+    gradient: bool = True,
+    pump_top: str | float = "Medium",
+    pump_bottom: str | float = "Medium",
+    diffusion_coeff: float = 24.0,
+    chemotaxis_strength: float = 1.0,
+    seed: int = 42,
+    internal_scale: int = 4,
+) -> MicrofluidicsSim:
+    """Create a two-pump Y-junction laminar chemotaxis microfluidics simulation."""
     return MicrofluidicsSim(
         n_cells=n_cells,
         channel_width=channel_width,
         flow_speed=flow_speed,
         n_traps=n_traps,
         gradient=gradient,
+        pump_top=pump_top,
+        pump_bottom=pump_bottom,
+        diffusion_coeff=diffusion_coeff,
+        chemotaxis_strength=chemotaxis_strength,
         world_size=512,
         viewport_width=512,
         viewport_height=512,
@@ -49,8 +79,37 @@ def create_sim(n_cells=30, channel_width=100, flow_speed=3.0, n_traps=0, gradien
     )
 
 
-def setup_microfluidics(n_cells=30, channel_width=100, flow_speed=3.0, n_traps=0, gradient=False, seed=42, internal_scale=4):
+def setup_microfluidics(
+    n_cells: int = 36,
+    channel_width: int = 152,
+    flow_speed: float = 3.0,
+    n_traps: int = 0,
+    gradient: bool = True,
+    pump_top: str | float = "Medium",
+    pump_bottom: str | float = "Medium",
+    diffusion_coeff: float = 24.0,
+    chemotaxis_strength: float = 1.0,
+    seed: int = 42,
+    internal_scale: int = 4,
+):
     """Programmatic setup — .cfg is single source of truth for devices/channels."""
-    sim = create_sim(n_cells=n_cells, channel_width=channel_width, flow_speed=flow_speed, n_traps=n_traps, gradient=gradient, seed=seed, internal_scale=internal_scale)
+    sim = create_sim(
+        n_cells=n_cells,
+        channel_width=channel_width,
+        flow_speed=flow_speed,
+        n_traps=n_traps,
+        gradient=gradient,
+        pump_top=pump_top,
+        pump_bottom=pump_bottom,
+        diffusion_coeff=diffusion_coeff,
+        chemotaxis_strength=chemotaxis_strength,
+        seed=seed,
+        internal_scale=internal_scale,
+    )
     core = load_cfg(sim, Path(__file__).parent / "microfluidics.cfg")
+    # Sync initial pump labels to UniMMCore if non-default labels were requested
+    if isinstance(pump_top, str) and pump_top != "Medium":
+        core.setStateLabel("PumpTop", pump_top)
+    if isinstance(pump_bottom, str) and pump_bottom != "Medium":
+        core.setStateLabel("PumpBottom", pump_bottom)
     return core, sim
