@@ -70,6 +70,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     del sim_scratch
 
     # 2 — SLM Laser Ablation on a confluent monolayer via standard UniMMCore SLM API
+    # Immediately after UV pulse: abundant lysed cell ghosts, refractive blebs, and granular debris
     core, sim = setup_wound_healing(
         n_cells=240,
         seed=seed + 1,
@@ -87,15 +88,18 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     bf_ablate0 = core.snap()
     img2 = _format_phase_contrast(bf_ablate0)
 
-    # 3 — Progressive radial inward closure after SLM laser ablation
-    for _ in range(34):
+    # 3 — Mid-closure (~20 steps): debris visibly drifted, defocused into soft
+    # out-of-focus bokeh halos, and fading while leader cells extend lamellipodia inward
+    for _ in range(20):
         sim.step(dt=1.0)
     core.setConfig("Channel", "phase-contrast")
     core.setExposure(55.0)
-    bf_ablate_mig = core.snap()
-    img3 = _format_phase_contrast(bf_ablate_mig)
+    bf_ablate_mid = core.snap()
+    img3 = _format_phase_contrast(bf_ablate_mid)
 
-    # 4 — DAPI + E-cadherin fluorescence composite during SLM-wound closure
+    # 4 — Advanced closure (~44 steps total): debris cleared/faded, DAPI + E-cadherin merge
+    for _ in range(24):
+        sim.step(dt=1.0)
     core.setConfig("Channel", "DAPI")
     core.setExposure(100.0)
     nuc_mig = core.snap()
