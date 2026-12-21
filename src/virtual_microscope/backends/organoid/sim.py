@@ -253,11 +253,10 @@ class OrganoidSim(SimBase):
             uz = float(np.sin(phi))
             u = np.array([ux, uy, uz], dtype=np.float32)
 
-            # Organic finger-like Sato-2009 intestinal crypt proportions:
-            # elongated crypts with slightly pinched necks and rounded tips
-            length_frac = float(rng.uniform(0.38, 0.58))
-            rad_frac = float(rng.uniform(0.31, 0.38))
-            bud_r = max(R0 * rad_frac, W0 * 1.52)
+            # Lush plump lobulated intestinal crypt buds (matching confocal organoid ref)
+            length_frac = float(rng.uniform(0.28, 0.42))
+            rad_frac = float(rng.uniform(0.39, 0.47))
+            bud_r = max(R0 * rad_frac, W0 * 1.70)
 
             self._buds.append({
                 "dir": u,
@@ -342,10 +341,10 @@ class OrganoidSim(SimBase):
 
         if self._buds:
             R0 = np.float32(self._initial_outer_radius)
-            k_blend = float(0.28 * self.outer_radius)
+            k_blend = float(0.22 * self.outer_radius)
             len_scale = np.float32(1.0 - 0.24 * sf)
             rad_scale = np.float32(1.0 + 0.10 * sf)
-            base_dist = np.float32(0.56 * self.outer_radius)
+            base_dist = np.float32(0.54 * self.outer_radius)
 
             for bud in self._buds:
                 u = bud["dir"]
@@ -1014,14 +1013,13 @@ class OrganoidSim(SimBase):
                 s_halo = np.exp(-r2_s / max((rad_px * 2.0) ** 2, 1.4))
                 img[iy0:iy1, ix0:ix1] += (-amp * s_core + 0.45 * amp * s_halo)
 
-        # 2. Out-of-focus 3D depth-of-field buds & dome shading
-        #    Off-plane crypt buds show soft dark blurred optical rims + bright translucent cores
+        # 2. Out-of-focus 3D depth-of-field buds & dome shading (overlapping translucent domes over lumen!)
         outside_soft = np.clip((d_outer + np.float32(1.5)) * np.float32(0.32), np.float32(0.0), np.float32(1.0))
         oof_dome = geo["oof_bf_dome"]
         oof_rim = geo["oof_bf_rim"]
         oof_halo = geo["oof_bf_halo"]
-        img -= np.clip(oof_dome * 15.0 + oof_rim * 46.0 * outside_soft, 0.0, 66.0)
-        img += np.clip(oof_halo * 32.0 * outside_soft, 0.0, 34.0)
+        img -= np.clip(oof_dome * 22.0 + oof_rim * 48.0 * outside_soft, 0.0, 74.0)
+        img += np.clip(oof_halo * 28.0 * outside_soft, 0.0, 30.0)
 
         # 3. Central hollow translucent lumen with cohesive granular dead-cell debris clumps
         in_lumen_mask = d_inner < np.float32(3.5)
@@ -1122,40 +1120,39 @@ class OrganoidSim(SimBase):
             in_wall_soft = m_out * m_in
 
             # 3D translucent columnar epithelium shading:
-            # bright translucent mid-wall body with subtle oblique darkening
+            # rich granular translucent epithelial wall with natural cell-to-cell contrast
             sin_xy = np.sqrt(np.maximum(nx * nx + ny * ny, np.float32(0.0)))
-            oblique_dark = np.float32(12.0) * sin_xy
-            wall_arch = np.float32(22.0) * ((u_wall - np.float32(0.48)) * np.float32(2.0)) ** 2
+            oblique_dark = np.float32(16.0) * sin_xy
+            wall_arch = np.float32(18.0) * ((u_wall - np.float32(0.50)) * np.float32(2.0)) ** 2
             dir_light = nx * np.float32(-0.707) + ny * np.float32(-0.707)
-            relief = dir_light * np.float32(11.0)
-            cell_tint = self._cell_bf_tint[idx1]
+            relief = dir_light * np.float32(13.0)
+            cell_tint = self._cell_bf_tint[idx1] * np.float32(1.35)
 
             wx_w = wx[wy_i, wx_i]
             wy_w = wy[wy_i, wx_i]
-            cyto_tex = (_sample_tile_1d(self._chromatin_tex, wx_w, wy_w, scale=1.65)
-                        - np.float32(0.92)) * np.float32(20.0)
+            cyto_tex = (_sample_tile_1d(self._chromatin_tex, wx_w, wy_w, scale=1.55)
+                        - np.float32(0.92)) * np.float32(31.0)
 
-            wall_val = (np.float32(182.0)
+            wall_val = (np.float32(174.0)
                         - oblique_dark
                         - wall_arch
-                        + relief * np.float32(0.75)
+                        + relief * np.float32(0.80)
                         + cell_tint
                         + cyto_tex)
 
-            # Fine crisp radial columnar cell-boundary striations (palisade at equator,
-            # cobblestone polygonal mosaic at oblique crypt tips & polar caps)
-            lat_line = np.exp(-((edge_dist / np.float32(0.72)) ** 2))
-            lat_env = np.clip(np.sin(np.clip(u_wall, 0.0, 1.0) * np.float32(np.pi)), 0.22, 1.0)
-            wall_val -= lat_line * lat_env * np.float32(29.0)
-            # Subtle bright translucent cytoplasmic core between lateral striae
-            cell_ridge = np.exp(-((wall["d1"] / np.float32(self._cell_spacing * 0.34)) ** 2))
-            wall_val += cell_ridge * np.float32(11.5)
+            # Subtle organic intercellular boundaries (no harsh uniform railroad-track stripes!)
+            lat_line = np.exp(-((edge_dist / np.float32(0.88)) ** 2))
+            lat_env = np.clip(np.sin(np.clip(u_wall, 0.0, 1.0) * np.float32(np.pi)), 0.18, 1.0)
+            wall_val -= lat_line * lat_env * np.float32(17.0)
+            # Gentle translucent cytoplasmic dome between neighboring cells
+            cell_ridge = np.exp(-((wall["d1"] / np.float32(self._cell_spacing * 0.36)) ** 2))
+            wall_val += cell_ridge * np.float32(8.5)
 
             # Subtle oval basal nuclear silhouettes inside columnar cells
             q2_nuc, _ = self._eval_nucleus_coords(wall, z)
-            nuc_rim = np.exp(-((np.sqrt(np.maximum(q2_nuc, np.float32(0.0))) - np.float32(0.92)) ** 2) / np.float32(0.05))
+            nuc_rim = np.exp(-((np.sqrt(np.maximum(q2_nuc, np.float32(0.0))) - np.float32(0.92)) ** 2) / np.float32(0.06))
             nuc_core = np.exp(-np.maximum(q2_nuc, np.float32(0.0)) ** np.float32(1.8))
-            wall_val += nuc_core * np.float32(7.5) - nuc_rim * np.float32(10.0)
+            wall_val += nuc_core * np.float32(6.5) - nuc_rim * np.float32(12.0)
 
             # Paneth cell shimmering refractile secretory granules at crypt tips
             if self._buds:
@@ -1165,7 +1162,7 @@ class OrganoidSim(SimBase):
                     p_tex = _sample_tile_1d(self._paneth_tex, wx_w, wy_w, scale=1.55)
                     p_sig = np.where(
                         paneth_mask,
-                        ap_zone * (np.float32(1.0) - lat_line * np.float32(0.75)) * p_tex * np.float32(82.0),
+                        ap_zone * (np.float32(1.0) - lat_line * np.float32(0.65)) * p_tex * np.float32(78.0),
                         np.float32(0.0),
                     )
                     wall_val += p_sig
@@ -1173,21 +1170,18 @@ class OrganoidSim(SimBase):
             bg_w = img[wy_i, wx_i]
             blended = bg_w * (np.float32(1.0) - in_wall_soft) + wall_val * in_wall_soft
 
-            # Organic apical brush-border lumen lining (dark irregular phase rim + microvilli glow)
-            apical_dark = np.exp(-((d_in / np.float32(1.55)) ** 2))
-            apical_bright = np.exp(-(((d_in - np.float32(2.4)) / np.float32(1.9)) ** 2))
-            blended -= apical_dark * np.float32(42.0) * (np.float32(0.84) + np.float32(0.28) * np.clip(cyto_tex * np.float32(0.05) + np.float32(0.5), 0.0, 1.0))
-            blended += apical_bright * in_wall_soft * np.float32(14.0)
+            # Organic apical brush-border lumen lining (softly textured phase rim + microvilli glow)
+            apical_dark = np.exp(-((d_in / np.float32(1.85)) ** 2))
+            apical_bright = np.exp(-(((d_in - np.float32(2.6)) / np.float32(2.2)) ** 2))
+            blended -= apical_dark * np.float32(36.0) * (np.float32(0.78) + np.float32(0.40) * np.clip(cyto_tex * np.float32(0.03) + np.float32(0.5), 0.0, 1.0))
+            blended += apical_bright * in_wall_soft * np.float32(11.0)
 
-            # Double optical refractive basal membrane rim (iconic thick glass-like wall edge):
-            # crisp dark outer basal lamina + bright inner phase band + delicate secondary dark line
-            basal_outer = np.exp(-(((d_sc + np.float32(0.45)) / np.float32(1.30)) ** 2))
-            basal_phase = np.exp(-(((d_sc + np.float32(2.35)) / np.float32(1.15)) ** 2))
-            basal_inner = np.exp(-(((d_sc + np.float32(4.05)) / np.float32(1.10)) ** 2))
-            rim_dir = np.float32(1.0) - np.float32(0.22) * dir_light
-            blended -= basal_outer * rim_dir * sin_xy * np.float32(54.0)
-            blended += basal_phase * in_wall_soft * sin_xy * np.float32(18.0)
-            blended -= basal_inner * in_wall_soft * sin_xy * np.float32(20.0)
+            # Natural refractive basal membrane optical rim (eliminates artificial 3-stripe graphic outline)
+            basal_outer = np.exp(-(((d_sc + np.float32(0.65)) / np.float32(1.85)) ** 2))
+            basal_phase = np.exp(-(((d_sc + np.float32(3.10)) / np.float32(1.65)) ** 2))
+            rim_dir = np.float32(1.0) - np.float32(0.28) * dir_light
+            blended -= basal_outer * rim_dir * sin_xy * np.float32(48.0)
+            blended += basal_phase * in_wall_soft * sin_xy * np.float32(12.0)
 
             img[wy_i, wx_i] = blended
 
@@ -1543,8 +1537,9 @@ class OrganoidSim(SimBase):
         # (integrates fluorescence over ~5 um axial optical slice)
         v_tan_eff_sq = tx * tx + ty * ty + (tz * np.float32(0.35)) ** 2
 
-        a_rad = np.maximum(self._cell_a_rad_frac[idx1] * W, np.float32(2.4))
-        a_tan = self._cell_a_tan[idx1]
+        # Plump ovoid basal nuclei matching confocal intestinal crypt palisade
+        a_rad = np.maximum(self._cell_a_rad_frac[idx1] * W * np.float32(1.12), np.float32(2.8))
+        a_tan = self._cell_a_tan[idx1] * np.float32(1.22)
         q2 = (v_rad / a_rad) ** 2 + v_tan_eff_sq / (a_tan * a_tan)
 
         # Gentle axial intensity falloff for nuclei centered slightly off-plane
@@ -1573,10 +1568,10 @@ class OrganoidSim(SimBase):
         z_atten = float(np.clip(1.0 - 0.16 * z_rel, 0.74, 1.0))
         depth_2d = (0.78 + 0.22 * y_frac) * np.float32(z_atten)
 
-        # 1. Faint defocused out-of-plane nuclei / widefield shell glow + off-plane bud nuclei
+        # 1. Subtle confocal out-of-plane bud nuclei bokeh (clean dark background like confocal ref)
         oof_nuc = geo["oof_fluo_nuc"]
         oof_mod = _sample_tile_grid(self._mucin_tex, wx, wy, scale=1.9)
-        img += oof_nuc * (np.float32(18.0) + np.float32(22.0) * oof_mod) * depth_2d
+        img += oof_nuc * (np.float32(8.5) + np.float32(13.0) * oof_mod) * depth_2d
 
         # 2. In-focus 3D basally aligned plump oval chromatin-textured nuclei
         wall = geo["wall"]
@@ -1640,11 +1635,11 @@ class OrganoidSim(SimBase):
                     nucleolus_mask = np.where(mit, np.float32(1.15) + np.float32(0.45) * mit_core, nucleolus_mask)
 
             # Subtle faint cytoplasmic autofluorescence in wall
-            cyto_bg = wall_clip * np.float32(7.5)
+            cyto_bg = wall_clip * np.float32(4.5)
 
             d_atten = depth_2d[wy_i, 0]
             nuc_sig = (nuc_env * chrom * nucleolus_mask
-                       * self._cell_dapi_amp[idx1] * np.float32(162.0) * d_atten)
+                       * self._cell_dapi_amp[idx1] * np.float32(186.0) * d_atten)
 
             img[wy_i, wx_i] = np.maximum(img[wy_i, wx_i], cyto_bg * d_atten) + nuc_sig
 
@@ -1703,13 +1698,13 @@ class OrganoidSim(SimBase):
         z_atten = float(np.clip(1.0 - 0.14 * z_rel, 0.76, 1.0))
         depth_2d = (0.78 + 0.22 * y_frac) * np.float32(z_atten)
 
-        # 1. Defocused out-of-plane wall shell + tangential honeycomb mesh on off-plane buds
+        # 1. Subtle defocused out-of-plane crypt cap haze (clean confocal sectioning, no CG wireframe!)
         oof_shell = geo["oof_fluo_shell"]
         oof_near = geo["oof_fluo_near"]
         hc = _sample_tile_grid(self._honeycomb_tex, wx, wy, scale=1.55)
         outside_wall = 1.0 / (1.0 + np.exp(np.clip(-d_outer * np.float32(1.1), -12.0, 12.0)))
-        img += oof_shell * np.float32(17.5) * depth_2d
-        img += oof_near * outside_wall * (np.float32(14.0) + np.float32(62.0) * hc) * depth_2d
+        img += oof_shell * np.float32(10.0) * depth_2d
+        img += oof_near * outside_wall * (np.float32(7.5) + np.float32(26.0) * hc) * depth_2d
 
         # 2. Crisp polarized apical brush border & delicate basolateral junctions
         wall = geo["wall"]
@@ -1729,34 +1724,34 @@ class OrganoidSim(SimBase):
             cell_mod = self._cell_ecad_mod[idx1]
             wx_w = wx[wy_i, wx_i]
             wy_w = wy[wy_i, wx_i]
-            mem_tex = _sample_tile_1d(self._chromatin_tex, wx_w, wy_w, scale=1.45)
-            mem_mod = np.clip(0.76 + 0.30 * mem_tex, 0.55, 1.35) * cell_mod
+            mem_tex = _sample_tile_1d(self._chromatin_tex, wx_w, wy_w, scale=1.55)
+            mem_mod = np.clip(0.72 + 0.36 * mem_tex, 0.50, 1.40) * cell_mod
 
-            # A. Delicate basolateral intercellular outlines (palisade in cross-section,
-            #    polygonal honeycomb mesh in oblique bud tips & polar caps)
-            w_lat = np.float32(max(0.76, 0.72 * px_size))
+            # A. Crisp delicate radial lateral cell membranes separating every columnar cell
+            w_lat = np.float32(max(0.68, 0.65 * px_size))
             lat_mem = np.exp(-((edge_dist / w_lat) ** 2)) * in_wall
-            lat_pol = np.float32(1.15) - np.float32(0.35) * np.clip(u_wall, 0.0, 1.0)
-            lat_sig = lat_mem * lat_pol * mem_mod * np.float32(118.0)
+            lat_pol = np.float32(1.25) - np.float32(0.32) * np.clip(u_wall, 0.0, 1.0)
+            lat_sig = lat_mem * lat_pol * mem_mod * np.float32(146.0)
 
-            # B. Bright crisp apical F-actin / brush-border belt lining lumen & crypts
-            w_ap = np.float32(max(1.30, 1.05 * px_size))
-            apical_belt = np.exp(-(((d_in - np.float32(0.45)) / w_ap) ** 2)) * m_out
-            aj_vertex = apical_belt * lat_mem * np.float32(52.0)
-            apical_sig = apical_belt * (np.float32(198.0) * (np.float32(0.84) + np.float32(0.24) * mem_tex)) + aj_vertex
+            # B. Lush microvilli-textured glowing apical F-actin / brush-border belt lining lumen & crypts
+            w_ap = np.float32(max(2.15, 1.65 * px_size))
+            ap_micro = np.clip(0.58 + 0.62 * mem_tex, 0.42, 1.38)
+            apical_belt = np.exp(-(((d_in - np.float32(0.95)) / w_ap) ** 2)) * m_out
+            aj_vertex = apical_belt * lat_mem * np.float32(68.0)
+            apical_sig = apical_belt * (np.float32(224.0) * ap_micro) + aj_vertex
 
-            # C. Continuous delicate basal membrane outline
+            # C. Subtle delicate basal membrane outline (softer than apical belt, matching confocal ref)
             w_bas = np.float32(max(1.05, 0.88 * px_size))
             basal_line = np.exp(-(((d_sc + np.float32(0.45)) / w_bas) ** 2)) * m_in
-            basal_sig = basal_line * np.float32(76.0) * (np.float32(0.80) + np.float32(0.22) * mem_tex)
+            basal_sig = basal_line * np.float32(62.0) * (np.float32(0.76) + np.float32(0.28) * mem_tex)
 
             # D. Subtle cytoplasmic cortex background (excluded from nucleus)
             q2_nuc, _ = self._eval_nucleus_coords(wall, z)
-            nuc_excl = np.float32(1.0) - np.float32(0.68) * np.exp(-np.maximum(q2_nuc, np.float32(0.0)) ** np.float32(2.0))
-            cyto_fill = in_wall * nuc_excl * np.float32(14.0) * cell_mod
+            nuc_excl = np.float32(1.0) - np.float32(0.76) * np.exp(-np.maximum(q2_nuc, np.float32(0.0)) ** np.float32(2.0))
+            cyto_fill = in_wall * nuc_excl * np.float32(15.0) * cell_mod
 
             junc = np.maximum(np.maximum(apical_sig, lat_sig), basal_sig)
-            total = np.maximum(junc, cyto_fill) + np.minimum(lat_sig, apical_sig) * np.float32(0.24) + cyto_fill * np.float32(0.28)
+            total = np.maximum(junc, cyto_fill) + np.minimum(lat_sig, apical_sig) * np.float32(0.28) + cyto_fill * np.float32(0.24)
 
             d_atten = depth_2d[wy_i, 0]
             img[wy_i, wx_i] += total * d_atten

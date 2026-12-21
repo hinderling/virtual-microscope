@@ -58,18 +58,44 @@ def _fibonacci_sphere(n: int, radius: float) -> np.ndarray:
     ])
 
 
-def _rotation_matrix(axis: np.ndarray, angle: float) -> np.ndarray:
-    """Rodrigues rotation matrix for axis-angle rotation."""
+def _quat_from_axis_angle(axis: np.ndarray, angle: float) -> np.ndarray:
+    """Return unit quaternion [w, x, y, z] for rotation by angle (rad) about axis."""
     norm = float(np.linalg.norm(axis))
     if norm < 1e-12 or abs(angle) < 1e-12:
-        return np.eye(3, dtype=np.float64)
+        return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
     u = np.asarray(axis, dtype=np.float64) / norm
-    K = np.array([
-        [0.0, -u[2], u[1]],
-        [u[2], 0.0, -u[0]],
-        [-u[1], u[0], 0.0],
+    half = 0.5 * float(angle)
+    s = np.sin(half)
+    return np.array([np.cos(half), u[0] * s, u[1] * s, u[2] * s], dtype=np.float64)
+
+
+def _quat_mul(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
+    """Hamilton product of two [w, x, y, z] quaternions."""
+    w1, x1, y1, z1 = q1
+    w2, x2, y2, z2 = q2
+    q = np.array([
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
     ], dtype=np.float64)
-    return np.eye(3, dtype=np.float64) + np.sin(angle) * K + (1.0 - np.cos(angle)) * (K @ K)
+    n = float(np.linalg.norm(q))
+    return q / n if n > 1e-12 else np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+
+def _quat_to_matrix(q: np.ndarray) -> np.ndarray:
+    """Convert unit quaternion [w, x, y, z] to 3x3 SO(3) rotation matrix."""
+    w, x, y, z = q
+    return np.array([
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w),       2.0 * (x * z + y * w)],
+        [2.0 * (x * y + z * w),       1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+        [2.0 * (x * z - y * w),       2.0 * (y * z + x * w),       1.0 - 2.0 * (x * x + y * y)],
+    ], dtype=np.float64)
+
+
+def _rotation_matrix(axis: np.ndarray, angle: float) -> np.ndarray:
+    """Rodrigues rotation matrix for axis-angle rotation."""
+    return _quat_to_matrix(_quat_from_axis_angle(axis, angle))
 
 
 class VolvoxSim(SimBase):
@@ -131,11 +157,12 @@ class VolvoxSim(SimBase):
         ], dtype=np.float64)
         self.colony_axis = self.swim_dir.copy()
         self.rotation_angle = 0.0
-        # Full 3D SO(3) orientation matrix (subtle natural tilt at t=0)
-        self._rot_mat = (
-            _rotation_matrix(np.array([0.0, 1.0, 0.0]), 0.18)
-            @ _rotation_matrix(np.array([1.0, 0.0, 0.0]), -0.14)
+        # Full 3D unit-quaternion SO(3) orientation (drift-free smooth 3D rolling)
+        self._quat = _quat_mul(
+            _quat_from_axis_angle(np.array([0.0, 1.0, 0.0]), 0.18),
+            _quat_from_axis_angle(np.array([1.0, 0.0, 0.0]), -0.14),
         )
+        self._rot_mat = _quat_to_matrix(self._quat)
         self._orthonorm_counter = 0
 
         # Dynamics parameters
@@ -436,8 +463,8 @@ class VolvoxSim(SimBase):
         if sn > 1e-12:
             self.swim_dir /= sn
 
-        # 2) True 3D spherical rolling around anterior-posterior axis (aligned
-        # with swim_dir plus subtle oblique helical tilt so cells tumble in 3D!)
+        # 2) True 3D unit-quaternion spherical rolling around swimming axis
+        # (authentic helical Volvox carteri roll with zero floating-point drift)
         d_angle = self.rotation_speed * dt * temp_factor
         self.rotation_angle = (self.rotation_angle + d_angle) % (2.0 * np.pi)
         roll_axis = np.array([
@@ -447,14 +474,8 @@ class VolvoxSim(SimBase):
         ], dtype=np.float64)
         roll_axis /= float(np.linalg.norm(roll_axis)) + 1e-12
         self.colony_axis = roll_axis
-        self._rot_mat = _rotation_matrix(roll_axis, d_angle) @ self._rot_mat
-
-        # Periodic re-orthonormalization to prevent floating-point drift
-        self._orthonorm_counter += 1
-        if self._orthonorm_counter >= 40:
-            u, _, vt = np.linalg.svd(self._rot_mat)
-            self._rot_mat = u @ vt
-            self._orthonorm_counter = 0
+        self._quat = _quat_mul(_quat_from_axis_angle(roll_axis, d_angle), self._quat)
+        self._rot_mat = _quat_to_matrix(self._quat)
 
         # 3) Smooth forward propulsion + gentle Brownian drift (scales with sqrt(dt))
         self.colony_pos[:2] += self.swim_dir[:2] * self.swim_speed * dt * temp_factor

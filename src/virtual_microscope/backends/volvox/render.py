@@ -354,22 +354,23 @@ class VolvoxRenderer:
         wmax = float(wall.max()) if wall.max() > 0 else 1.0
         wall /= wmax
 
-        # Luminous glassy hollow interior: very subtle limb shading (-2.5 center, -13 rim)
-        gel[inside] = -(2.5 + 10.5 * wall[inside])
+        # Luminous glassy hollow interior: clean translucent hyaline sphere with subtle limb refraction
+        gel[inside] = -(1.8 + 7.2 * wall[inside])
 
         # Subtle DIC directional 3D curvature relief
         dir_dot = (-dx * 0.707 - dy * 0.707) / max(r_ecm, 1.0)
-        gel[inside] += 4.5 * dir_dot[inside] * (0.35 + 0.65 * rn[inside])
+        gel[inside] += 3.8 * dir_dot[inside] * (0.35 + 0.65 * rn[inside])
 
-        # Crisp refractive hyaline boundary meniscus (dark wall + inner/outer Becke halo)
-        rim_w = max(0.85, 0.90 * scale)
-        halo_w = max(1.3, 1.55 * scale)
+        # Crisp double-contoured hyaline boundary meniscus (matching Volvox brightfield micrograph)
+        rim_w = max(0.70, 0.72 * scale)
+        halo_w = max(1.15, 1.35 * scale)
         meniscus = (
-            -34.0 * np.exp(-((dist - r_ecm) ** 2) / (2.0 * rim_w ** 2))
-            + 14.0 * np.exp(-((dist - (r_ecm - 1.9 * rim_w)) ** 2) / (2.0 * halo_w ** 2))
-            + 10.0 * np.exp(-((dist - (r_ecm + 2.1 * rim_w)) ** 2) / (2.0 * halo_w ** 2))
+            -46.0 * np.exp(-((dist - r_ecm) ** 2) / (2.0 * rim_w ** 2))
+            + 19.0 * np.exp(-((dist - (r_ecm - 1.8 * rim_w)) ** 2) / (2.0 * halo_w ** 2))
+            - 14.0 * np.exp(-((dist - (r_ecm - 3.6 * rim_w)) ** 2) / (2.0 * (rim_w * 1.1) ** 2))
+            + 13.0 * np.exp(-((dist - (r_ecm + 2.0 * rim_w)) ** 2) / (2.0 * halo_w ** 2))
         )
-        meniscus *= (1.0 - 0.25 * dir_dot)
+        meniscus *= (1.0 - 0.22 * dir_dot)
 
         if sigma_col > 0.35:
             meniscus = fast_blur(meniscus, sigma_col * 1.15)
@@ -469,19 +470,22 @@ class VolvoxRenderer:
         b0, b1, w1 = _bin_weights(sigs)
         w0 = 1.0 - w1
 
-        # Intrinsic somatic cell Gaussian width (viewport px)
-        sig_cell = max(0.72, 1.02 * scale)
-        # Integrated flux needed so peak after GaussianBlur(sig_cell) ≈ 115 ADU
+        # Intrinsic somatic cell Gaussian width (viewport px) — crisp small refractile somatic cells
+        sig_cell = max(0.62, 0.84 * scale)
+        # Integrated flux needed so peak after GaussianBlur(sig_cell) ≈ 126 ADU
         flux_scale = float(2.0 * np.pi * sig_cell * sig_cell)
+        # Depth attenuation: back-hemisphere cells (draw_bridges=False) gently veiled through ECM
+        depth_atten = 0.78 if not draw_bridges else 1.0
         base_amp = (
-            112.0
+            124.0
+            * depth_atten
             * flux_scale
             * (0.80 + 0.24 * np.minimum(sim.somatic_brightness[idxs], 1.45))
             * sim._somatic_size[idxs]
         )
         # Eccentric chloroplast dark basal pole offset (for sharp bins)
-        cdx = sim._chloro_dir_world[idxs, 0].astype(np.float32) * (sig_cell * 0.55)
-        cdy = sim._chloro_dir_world[idxs, 1].astype(np.float32) * (sig_cell * 0.55)
+        cdx = sim._chloro_dir_world[idxs, 0].astype(np.float32) * (sig_cell * 0.50)
+        cdy = sim._chloro_dir_world[idxs, 1].astype(np.float32) * (sig_cell * 0.50)
 
         total_delta = np.zeros((rh, rw), dtype=np.float32)
 
@@ -496,7 +500,7 @@ class VolvoxRenderer:
 
             # Gently preserve defocused contrast so front/back hemisphere cells
             # read as soft, delicate translucent spots (not heavy dark blotches)
-            defocus_keep = 1.0 + 0.24 * (sig_b ** 0.95)
+            defocus_keep = 1.0 + 0.19 * (sig_b ** 0.90)
 
             imp = np.zeros((rh, rw), dtype=np.float32)
             for m, wt_arr in ((m0, w0), (m1, w1)):
@@ -505,26 +509,26 @@ class VolvoxRenderer:
                 wt = wt_arr[m]
                 _splat_bilinear(imp, xs[m], ys[m], base_amp[m] * wt * defocus_keep)
                 if b <= 1:
-                    # Slight eccentric basal chloroplast darkening (pear-shaped body)
+                    # Slight eccentric basal chloroplast darkening (cup-shaped body)
                     _splat_bilinear(
                         imp, xs[m] + cdx[m], ys[m] + cdy[m],
-                        base_amp[m] * 0.28 * wt,
+                        base_amp[m] * 0.26 * wt,
                     )
 
             ab = fast_blur(imp, sig_tot)
-            # Soft Beer-Lambert absorption ceiling keeps cells crisp & olive-dark
-            ab_sat = 148.0 * (1.0 - np.exp(-ab / 148.0))
+            # Crisp dark-olive absorption with realistic translucent ceiling
+            ab_sat = 142.0 * (1.0 - np.exp(-ab / 142.0))
 
-            # Delicate bright refractive phase halo around sharp/mid-focus cells
+            # Crisp bright hyaline sheath / Becke phase halo around in-focus somatic cells
             if b <= 3:
-                sig_halo = float(np.hypot(sig_cell * 1.95, sig_b))
+                sig_halo = float(np.hypot(sig_cell * 2.15, sig_b))
                 hb = fast_blur(imp, sig_halo)
-                halo_gain = 0.26 * max(0.25, 1.0 - sig_b / 4.2)
-                # Subtle bright rim around cell (positive outside core, cancelled inside)
-                halo = np.maximum(0.0, hb * halo_gain - ab * 0.05)
+                halo_gain = 0.48 * max(0.22, 1.0 - sig_b / 4.2)
+                # Luminous bright hyaline ring around each somatic cell
+                halo = np.maximum(0.0, hb * halo_gain - ab * 0.06)
                 total_delta += halo - ab_sat
             else:
-                total_delta -= ab_sat
+                total_delta -= ab_sat * 0.68
 
         roi += total_delta
 
@@ -584,53 +588,56 @@ class VolvoxRenderer:
 
         dens_mult = float(sim.gonidia_brightness[idx])
         dir_dot = (-dx * 0.707 - dy * 0.707) / max(jr, 1.0)
+        # Lighter translucent hyaline interior inside daughter sphere (so crisp embryonic cells pop!)
         body[inside] = (
-            -(36.0 + 52.0 * thick[inside]) * dens_mult
-            + 12.0 * dir_dot[inside] * (0.35 + 0.65 * rn_c[inside])
+            -(14.0 + 38.0 * thick[inside]) * dens_mult
+            + 14.0 * dir_dot[inside] * (0.35 + 0.65 * rn_c[inside])
         )
 
-        # 2) Crisp outer refractive capsule rim (dark wall + bright Becke halo)
-        rim_w = max(0.80, 0.80 * scale)
-        halo_w = max(1.25, 1.35 * scale)
+        # 2) Razor-crisp glassy hyaline capsule rim (thin dark refractive wall + luminous inner/outer Becke halo)
+        rim_w = max(0.68, 0.68 * scale)
+        halo_w = max(1.15, 1.25 * scale)
         rim = (
-            -60.0 * np.exp(-((dist - jr) ** 2) / (2.0 * rim_w ** 2))
-            + 21.0 * np.exp(-((dist - (jr + 1.85 * rim_w)) ** 2) / (2.0 * halo_w ** 2))
-            + 13.0 * np.exp(-((dist - (jr - 1.65 * rim_w)) ** 2) / (2.0 * (halo_w * 0.85) ** 2))
+            -78.0 * np.exp(-((dist - jr) ** 2) / (2.0 * rim_w ** 2))
+            + 28.0 * np.exp(-((dist - (jr + 1.80 * rim_w)) ** 2) / (2.0 * halo_w ** 2))
+            + 20.0 * np.exp(-((dist - (jr - 1.75 * rim_w)) ** 2) / (2.0 * (halo_w * 0.85) ** 2))
         )
         rim *= (1.0 - 0.22 * dir_dot)
 
-        # 3) Vectorized dense miniature embryonic somatic-cell stippling!
+        # 3) Individually resolved crisp miniature embryonic somatic cells inside daughter sphere!
         emb_vp = self._world_to_vp(emb_world, center_xy, scale, (h, w))
         ex = emb_vp[:, 0] - x0
         ey = emb_vp[:, 1] - y0
         ez_rel = (emb_world[:, 2] - gz).astype(np.float32)
 
-        sig_emb = max(0.54, 0.56 * scale)
+        sig_emb = max(0.48, 0.50 * scale)
         emb_flux = float(2.0 * np.pi * sig_emb * sig_emb)
         z_norm = ez_rel / max(jr_world, 1.0)
-        # Front/equatorial embryonic cells sharper & higher contrast; back cells softer
-        wt = (0.42 + 0.58 * np.clip((z_norm + 0.35) / 1.05, 0.0, 1.0)).astype(np.float32)
-        emb_amps = 102.0 * emb_flux * wt * sim._daughter_emb_bright[idx]
+        # Split front/equatorial embryonic cells (sharp high-contrast) vs back cells (soft translucent)
+        wt_front = (0.35 + 0.65 * np.clip((z_norm + 0.25) / 0.95, 0.0, 1.0)).astype(np.float32)
+        emb_amps = 126.0 * emb_flux * wt_front * sim._daughter_emb_bright[idx]
 
         imp = np.zeros((ph, pw), dtype=np.float32)
         _splat_bilinear(imp, ex, ey, emb_amps)
         stipple = fast_blur(imp, sig_emb)
-        stipple_sat = 122.0 * (1.0 - np.exp(-stipple / 122.0))
-        # High-pass relief creates crisp dark embryonic dots + pale ECM micro-gaps!
-        stipple_bg = fast_blur(stipple_sat, max(1.6, sig_emb * 2.8))
-        stipple_relief = np.where(inside, -1.04 * stipple_sat + 0.52 * stipple_bg, 0.0)
+        stipple_sat = 144.0 * (1.0 - np.exp(-stipple / 144.0))
+        # High-clarity interstitial hyaline gaps + luminous micro-halo around each embryonic cell
+        stipple_bg = fast_blur(stipple_sat, max(1.4, sig_emb * 2.6))
+        stipple_relief = np.where(inside, -1.16 * stipple_sat + 0.66 * stipple_bg, 0.0)
 
         patch = body + rim + stipple_relief
 
-        # 4) True per-daughter 3D Z-defocus blur
+        # 4) True per-daughter 3D Z-defocus blur + subtle depth occlusion through parent sphere
+        depth_veil = 1.0 - 0.18 * float(np.clip(-(gz - sim.colony_pos[2]) / max(sim.colony_radius, 1.0), 0.0, 1.0))
+        patch *= depth_veil
         if sig > 0.30:
             patch = fast_blur(patch, sig)
 
         roi = canvas[y0:y1, x0:x1]
         neg = np.minimum(patch, 0.0)
         pos = np.maximum(patch, 0.0)
-        atten_factor = np.exp(neg / 172.0)
-        canvas[y0:y1, x0:x1] = np.clip(roi * atten_factor + pos, 16.0, 252.0)
+        atten_factor = np.exp(neg / 158.0)
+        canvas[y0:y1, x0:x1] = np.clip(roi * atten_factor + pos, 14.0, 252.0)
 
     # ────────────────────────────────────────────────────────────────────
     # Mode 1: Chlorophyll Autofluorescence
@@ -907,22 +914,23 @@ class VolvoxRenderer:
             vy = v_vp[:, 1] - y0
             mid_z = voronoi_mid_world[:, 2].astype(np.float32)
             mid_dz = np.abs(mid_z - z_focus)
-            # Gentler effective defocus on the translucent surface compartment lattice
-            # so polygonal honeycomb cells read clearly across the 3D globe!
-            mid_sig = self._defocus_sigma(mid_dz, obj) * 0.62
+            # Authentic 3D optical sectioning on the gelatinous ECM compartment lattice:
+            # crisp near the equatorial focal band, softly attenuating & blurring out of plane
+            mid_sig = self._defocus_sigma(mid_dz, obj) * 0.88
             b0_arr, b1_arr, w1_arr = _bin_weights(mid_sig)
 
             mid_r_xy = np.hypot(
                 voronoi_mid_world[:, 0] - sim.colony_pos[0],
                 voronoi_mid_world[:, 1] - sim.colony_pos[1],
             )
-            limb_wt = 0.72 + 0.58 * np.clip(mid_r_xy / max(r_world, 1.0), 0.0, 1.0)
-            # Smooth continuous front-to-back hemisphere weighting (zero flicker during 3D tumbling)
-            hemi_z = (mid_z - np.float32(sim.colony_pos[2])) / np.float32(max(r_world * 0.18, 2.0))
-            hemi_wt = np.float32(0.72) + np.float32(0.40) / (np.float32(1.0) + np.exp(-np.clip(hemi_z, -10.0, 10.0)))
+            limb_wt = 0.62 + 0.68 * np.clip(mid_r_xy / max(r_world, 1.0), 0.0, 1.0)
+            # Smooth continuous front-to-back optical depth attenuation (authentic 3D sectioning)
+            hemi_z = (mid_z - np.float32(sim.colony_pos[2])) / np.float32(max(r_world * 0.28, 2.0))
+            hemi_wt = np.float32(0.45) + np.float32(0.68) / (np.float32(1.0) + np.exp(-np.clip(hemi_z, -10.0, 10.0)))
+            z_sec_wt = np.exp(-np.float32(0.5) * (mid_dz / np.float32(max(r_world * 0.65, 10.0))) ** 2)
 
             edge_bins = [None] * _N_BINS
-            thickness = max(1, int(round(0.65 * scale)))
+            thickness = max(1, int(round(0.58 * scale)))
             edges = sim._voronoi_edges
 
             for e_idx in range(len(edges)):
@@ -935,9 +943,10 @@ class VolvoxRenderer:
                 p0 = (int(round(x_a * 16)), int(round(y_a * 16)))
                 p1 = (int(round(x_b * 16)), int(round(y_b * 16)))
                 base_val = (
-                    108.0
+                    92.0
                     * float(limb_wt[e_idx])
                     * float(hemi_wt[e_idx])
+                    * float(0.45 + 0.55 * z_sec_wt[e_idx])
                     * float(sim._voronoi_edge_var[e_idx])
                 )
 

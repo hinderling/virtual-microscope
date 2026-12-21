@@ -188,18 +188,19 @@ class CelegansRenderer:
             self._agar_scat_tile,
         ) = self._build_agar_tiles(rng)
 
-        # ── Deterministic embryos in midbody uterus ──
-        # 4 crisp translucent oval developing embryos packed end-to-end (u in 0.42..0.64)
-        base_u = np.array([0.438, 0.498, 0.557, 0.614], dtype=np.float32)
-        base_v = np.array([-0.06, 0.06, -0.05, 0.06], dtype=np.float32)
+        # ── Deterministic embryos in midbody uterus (progressive stages) ──
+        # 4 crisp translucent oval developing embryos packed end-to-end (u in 0.43..0.64)
+        base_u = np.array([0.442, 0.502, 0.562, 0.620], dtype=np.float32)
+        base_v = np.array([-0.05, 0.06, -0.05, 0.05], dtype=np.float32)
+        stages = [2, 4, 12, 20]  # 2-cell, 4-cell, morula, comma/multicellular
         self._embryos = []
         for k in range(len(base_u)):
             eu = float(base_u[k] + rng.uniform(-0.004, 0.004))
-            ev = float(base_v[k] + rng.uniform(-0.025, 0.025))
-            au = float(rng.uniform(0.027, 0.0295))
-            bv = float(rng.uniform(0.42, 0.47))
-            tilt = float(rng.uniform(-0.16, 0.16))
-            self._embryos.append((eu, ev, au, bv, tilt))
+            ev = float(base_v[k] + rng.uniform(-0.022, 0.022))
+            au = float(rng.uniform(0.0275, 0.0305))
+            bv = float(rng.uniform(0.41, 0.46))
+            tilt = float(rng.uniform(-0.14, 0.14))
+            self._embryos.append((eu, ev, au, bv, tilt, stages[k]))
 
         # ── Precomputed body-space anatomical atlases (ATLAS_V x ATLAS_U) ──
         self._gut_opd_atlas, self._gfp_gut_atlas, self._gut_absorb_atlas = (
@@ -296,76 +297,109 @@ class CelegansRenderer:
         gfp_gut = np.zeros((H, W), dtype=np.float32)
         gut_abs = np.zeros((H, W), dtype=np.float32)
 
-        # Embryo mask in atlas coords (so embryos remain crisp glassy ovals)
+        # Embryo mask in atlas coords + progressive blastomere detail inside eggshells
         embryo_mask = np.zeros((H, W), dtype=np.float32)
         embryo_rim = np.zeros((H, W), dtype=np.float32)
-        for eu, ev, au, bv, tilt in self._embryos:
+        for eu, ev, au, bv, tilt, stage in self._embryos:
             du = (uu - eu) / au
             dv = (vv - ev) / bv
             ct, st = np.cos(tilt), np.sin(tilt)
-            d2 = (du * ct - dv * st) ** 2 + (du * st + dv * ct) ** 2
-            embryo_mask = np.maximum(
-                embryo_mask, np.clip((1.06 - d2) / 0.22, 0.0, 1.0)
-            )
+            xr = du * ct - dv * st
+            yr = du * st + dv * ct
+            d2 = xr * xr + yr * yr
+            emask_i = np.clip((1.02 - d2) / 0.18, 0.0, 1.0)
+            embryo_mask = np.maximum(embryo_mask, emask_i)
             embryo_rim = np.maximum(
-                embryo_rim, np.exp(-0.5 * ((np.sqrt(np.maximum(d2, 0.0)) - 0.96) / 0.09) ** 2)
+                embryo_rim, np.exp(-0.5 * ((np.sqrt(np.maximum(d2, 0.0)) - 0.96) / 0.085) ** 2)
             )
+            # Progressive developmental stage internal blastomeres (in local egg coords)
+            if stage == 2:
+                # 2-cell stage: slightly asymmetric AB (anterior) & P1 (posterior) blastomeres
+                for bx, by, br in [(-0.36, 0.02, 0.50), (0.40, -0.02, 0.44)]:
+                    bd2 = ((xr - bx) / br) ** 2 + ((yr - by) / (br * 1.15)) ** 2
+                    gut_opd += 0.12 * np.sqrt(np.clip(1.0 - bd2, 0.0, 1.0)) * emask_i
+            elif stage == 4:
+                # 4-cell diamond stage (ABa, ABp, EMS, P2)
+                for bx, by, br in [(-0.44, 0.0, 0.38), (0.02, -0.34, 0.36), (0.04, 0.34, 0.36), (0.46, 0.0, 0.35)]:
+                    bd2 = ((xr - bx) / br) ** 2 + ((yr - by) / br) ** 2
+                    gut_opd += 0.10 * np.sqrt(np.clip(1.0 - bd2, 0.0, 1.0)) * emask_i
+            else:
+                # Multicellular morula / early comma stage: packed tiny refractive blastomeres
+                n_bl = stage
+                for _ in range(n_bl):
+                    bx = float(rng.uniform(-0.62, 0.62))
+                    by = float(rng.uniform(-0.55, 0.55))
+                    if bx * bx + by * by > 0.72:
+                        continue
+                    br = float(rng.uniform(0.18, 0.28))
+                    bd2 = ((xr - bx) / br) ** 2 + ((yr - by) / br) ** 2
+                    gut_opd += 0.075 * np.exp(-0.8 * bd2) * emask_i
 
-        # Intestinal envelope (u in [0.225, 0.86], |vn| < 0.72)
+        # Intestinal envelope (u in [0.222, 0.87], |vn| < 0.76)
         gut_u_win = (
-            _smoothstep(0.218, 0.248, uu) * _smoothstep(0.885, 0.815, uu)
+            _smoothstep(0.216, 0.244, uu) * _smoothstep(0.895, 0.825, uu)
         )
-        lumen_v = 0.07 * np.sin(2.0 * np.pi * uu * 4.2 + 0.5)
-        gut_v_win = _smoothstep(0.76, 0.48, np.abs(vv - lumen_v * 0.4))
-        gut_env = gut_u_win * gut_v_win * (1.0 - 0.90 * embryo_mask)
+        lumen_v = 0.08 * np.sin(2.0 * np.pi * uu * 4.0 + 0.5)
+        gut_v_win = _smoothstep(0.78, 0.48, np.abs(vv - lumen_v * 0.4))
+        gut_env = gut_u_win * gut_v_win * (1.0 - 0.92 * embryo_mask)
 
-        # Fine cytoplasmic granularity inside intestine (band-limited noise)
+        # Fine sandy cytoplasmic micro-granularity inside intestine (matches DIC reference)
         fine_noise = rng.standard_normal((H, W), dtype=np.float32)
-        fine_noise = cv2.GaussianBlur(fine_noise, (0, 0), 0.85)
+        fine_noise = cv2.GaussianBlur(fine_noise, (0, 0), 0.58)
         fine_noise /= max(1e-5, float(fine_noise.std()))
-        gut_opd += fine_noise * 0.055 * gut_env
+        gut_opd += fine_noise * 0.072 * gut_env
 
-        # Subtle delicate blastomere texture inside embryos (glassy, smooth)
+        # Subtle delicate blastomere micro-granularity inside embryos
         blast_noise = rng.standard_normal((H, W), dtype=np.float32)
-        blast_noise = cv2.GaussianBlur(blast_noise, (0, 0), 1.4)
+        blast_noise = cv2.GaussianBlur(blast_noise, (0, 0), 1.1)
         blast_noise /= max(1e-5, float(blast_noise.std()))
-        gut_opd += blast_noise * 0.018 * embryo_mask
+        gut_opd += blast_noise * 0.026 * embryo_mask
 
-        # Subtle intestinal lumen groove along gut midline
-        lumen_groove = np.exp(-0.5 * ((vv - lumen_v) / 0.085) ** 2)
-        gut_opd -= 0.055 * lumen_groove * gut_u_win * (1.0 - embryo_mask)
+        # Subtle intestinal lumen groove along gut midline + paired wall folds
+        lumen_groove = np.exp(-0.5 * ((vv - lumen_v) / 0.075) ** 2)
+        lumen_wall = np.exp(-0.5 * ((np.abs(vv - lumen_v) - 0.14) / 0.055) ** 2)
+        gut_opd += (-0.068 * lumen_groove + 0.036 * lumen_wall) * gut_u_win * (1.0 - embryo_mask)
+
+        # Reflexed translucent gonad arms flanking uterus (germ-line nuclei rows)
+        for g_u0, g_u1, g_v in [(0.26, 0.415, 0.34), (0.655, 0.795, -0.30)]:
+            n_germ = 16
+            for gk in range(n_germ):
+                gu_g = g_u0 + (g_u1 - g_u0) * (gk + 0.5) / n_germ + float(rng.uniform(-0.003, 0.003))
+                gv_g = g_v + float(rng.uniform(-0.14, 0.14))
+                gd2 = ((uu - gu_g) / 0.0068) ** 2 + ((vv - gv_g) / 0.12) ** 2
+                gut_opd += 0.068 * np.exp(-0.7 * gd2) * (1.0 - embryo_mask)
 
         # Subtle transverse intestinal cell-pair junctions (~10 rings)
-        cell_junc = np.exp(-0.5 * (np.sin(np.pi * (uu - 0.22) / 0.062) / 0.14) ** 2)
-        gut_opd -= 0.025 * cell_junc * gut_env
+        cell_junc = np.exp(-0.5 * (np.sin(np.pi * (uu - 0.22) / 0.062) / 0.13) ** 2)
+        gut_opd -= 0.028 * cell_junc * gut_env
 
-        # Very delicate diffuse intestinal autofluorescence in GFP (~6-9 ADU)
-        # Embryos cast a subtle faint silhouette in autofluorescence just like real C. elegans
-        gfp_gut += 7.5 * gut_env + 4.5 * embryo_rim * gut_u_win
+        # Very delicate diffuse intestinal autofluorescence in GFP (~5-8 ADU)
+        # Embryos cast a subtle faint dark silhouette in autofluorescence just like real C. elegans
+        gfp_gut += 6.5 * gut_env + 3.2 * embryo_rim * gut_u_win
 
-        # Co-localized fine refractive & autofluorescent gut granules (LROs)
-        n_granules = 460
-        g_u = rng.uniform(0.228, 0.845, n_granules)
-        g_v = np.clip(rng.normal(0.0, 0.34, n_granules), -0.70, 0.70)
-        n_clumps = 32
-        clump_u = rng.uniform(0.24, 0.82, n_clumps)
-        clump_v = rng.uniform(-0.34, 0.34, n_clumps)
+        # Co-localized dense fine refractive & autofluorescent gut granules (LROs)
+        n_granules = 920
+        g_u = rng.uniform(0.225, 0.855, n_granules)
+        g_v = np.clip(rng.normal(0.0, 0.36, n_granules), -0.72, 0.72)
+        n_clumps = 44
+        clump_u = rng.uniform(0.235, 0.835, n_clumps)
+        clump_v = rng.uniform(-0.36, 0.36, n_clumps)
         for k in range(n_granules):
             if k < n_granules // 2:
                 ci = k % n_clumps
-                gu = float(np.clip(clump_u[ci] + rng.normal(0.0, 0.014), 0.226, 0.85))
-                gv = float(np.clip(clump_v[ci] + rng.normal(0.0, 0.15), -0.68, 0.68))
+                gu = float(np.clip(clump_u[ci] + rng.normal(0.0, 0.012), 0.224, 0.86))
+                gv = float(np.clip(clump_v[ci] + rng.normal(0.0, 0.14), -0.70, 0.70))
             else:
                 gu, gv = float(g_u[k]), float(g_v[k])
 
             ix = int(round(gu * (W - 1)))
             iy = int(round((gv * 0.5 + 0.5) * (H - 1)))
-            if embryo_mask[iy, ix] > 0.25:
+            if embryo_mask[iy, ix] > 0.22:
                 continue
 
-            # Fine crisp granules (smaller & sharper than coarse blobs)
-            ry = float(rng.uniform(0.75, 1.55))
-            rx = ry * 1.60
+            # Ultra-fine crisp refractive birefringent gut granules (sandy DIC texture)
+            ry = float(rng.uniform(0.55, 1.18))
+            rx = ry * 1.48
             x0, x1 = max(0, int(ix - 3 * rx)), min(W, int(ix + 3 * rx) + 1)
             y0, y1 = max(0, int(iy - 3 * ry)), min(H, int(iy + 3 * ry) + 1)
             if x1 <= x0 or y1 <= y0:
@@ -374,26 +408,26 @@ class CelegansRenderer:
             dy = (np.arange(y0, y1, dtype=np.float32) - iy) / ry
             g_blob = np.exp(-0.5 * (dx[None, :] ** 2 + dy[:, None] ** 2))
 
-            sign = 1.0 if rng.random() < 0.74 else -0.65
-            opd_amp = float(rng.uniform(0.075, 0.19)) * sign
+            sign = 1.0 if rng.random() < 0.72 else -0.70
+            opd_amp = float(rng.uniform(0.085, 0.22)) * sign
             gut_opd[y0:y1, x0:x1] += g_blob * opd_amp
             if sign > 0:
-                gut_abs[y0:y1, x0:x1] += g_blob * float(rng.uniform(0.035, 0.095))
+                gut_abs[y0:y1, x0:x1] += g_blob * float(rng.uniform(0.032, 0.095))
 
-            # ~34% of granules emit fine delicate lipofuscin autofluorescence in GFP
-            if rng.random() < 0.34:
-                gfp_amp = float(rng.uniform(14.0, 44.0))
+            # ~32% of granules emit fine delicate lipofuscin autofluorescence in GFP
+            if rng.random() < 0.32:
+                gfp_amp = float(rng.uniform(16.0, 48.0))
                 gfp_gut[y0:y1, x0:x1] += g_blob * gfp_amp
 
         # Delicate somatic cytoplasmic micro-texture for DIC
         soma_noise = rng.standard_normal((H, W), dtype=np.float32)
-        soma_noise = cv2.GaussianBlur(soma_noise, (0, 0), 1.1)
+        soma_noise = cv2.GaussianBlur(soma_noise, (0, 0), 0.85)
         soma_noise /= max(1e-5, float(soma_noise.std()))
-        soma_mask = _smoothstep(0.90, 0.70, np.abs(vv)) * (1.0 - gut_env) * (1.0 - embryo_mask)
-        gut_opd += soma_noise * 0.022 * soma_mask
+        soma_mask = _smoothstep(0.92, 0.68, np.abs(vv)) * (1.0 - gut_env) * (1.0 - embryo_mask)
+        gut_opd += soma_noise * 0.028 * soma_mask
 
-        gfp_gut = np.clip(gfp_gut, 0.0, 72.0)
-        gut_abs = np.clip(gut_abs, 0.0, 0.40)
+        gfp_gut = np.clip(gfp_gut, 0.0, 82.0)
+        gut_abs = np.clip(gut_abs, 0.0, 0.44)
 
         return gut_opd, gfp_gut, gut_abs
 
@@ -719,11 +753,12 @@ class CelegansRenderer:
     # ── Physical Optical Path Fields (Unified Transmitted Optics) ────────
 
     def _compute_worm_optical_fields(
-        self, proj: dict
+        self, proj: dict, pump_open: float = 0.0
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Compute per-pixel anatomical (opd, absorb, scatter) inside the worm ROI."""
         u, vn, R_vp = proj["u"], proj["vn"], proj["R_vp"]
         half_w_vp = proj["half_w_vp"]
+        po = float(np.clip(pump_open, 0.0, 1.0))
 
         abs_vn = np.abs(vn)
         aa = 0.85 / np.maximum(R_vp, 1.0)
@@ -731,17 +766,20 @@ class CelegansRenderer:
         tail_vis = np.clip(R_vp / 0.42, 0.0, 1.0)
         inside *= tail_vis
 
-        # ── 1. Cylindrical translucent 3D body OPD dome ──
+        # ── 1. Cylindrical translucent 3D body OPD dome + glassy double-layer cuticle ──
         dome = np.sqrt(np.clip(1.0 - np.minimum(abs_vn, 1.0) ** 2, 0.0, 1.0))
-        cuticle = 0.14 * np.exp(-0.5 * ((abs_vn - 0.93) / 0.048) ** 2)
-        annul = 0.014 * np.sin(2.0 * np.pi * u * 165.0) * (abs_vn ** 2)
+        cuticle = (
+            0.19 * np.exp(-0.5 * ((abs_vn - 0.945) / 0.042) ** 2)
+            - 0.06 * np.exp(-0.5 * ((abs_vn - 0.86) / 0.045) ** 2)
+        )
+        annul = 0.016 * np.sin(2.0 * np.pi * u * 180.0) * (abs_vn ** 2)
 
         r_rel = R_vp / max(half_w_vp, 1.0)
-        opd_pix = (1.05 * dome + cuticle + annul) * (0.28 + 0.72 * r_rel) * inside
-        absorb_pix = np.zeros_like(opd_pix)
-        scatter_pix = (cuticle * 3.8 + 0.08 * dome) * inside
+        opd_pix = (1.16 * dome + cuticle + annul) * (0.28 + 0.72 * r_rel) * inside
+        absorb_pix = (0.04 * np.exp(-0.5 * ((abs_vn - 0.95) / 0.045) ** 2)) * inside
+        scatter_pix = (np.maximum(cuticle, 0.0) * 3.8 + 0.08 * dome) * inside
 
-        # ── 2. Bilobed Anterior Pharynx (true spherical terminal bulb + grinder) ──
+        # ── 2. Bilobed Anterior Pharynx (muscular striations + pumping metacorpus & grinder) ──
         r_ph = pharynx_radius_norm(u)
         in_ph = (r_ph > 0.02) & (abs_vn < r_ph + 0.12)
         if np.any(in_ph):
@@ -749,31 +787,42 @@ class CelegansRenderer:
             vn_p = vn[in_ph]
             r_p = r_ph[in_ph]
             rn_p = np.abs(vn_p) / np.maximum(r_p, 1e-4)
-            ph_mask = _smoothstep(1.10, 0.90, rn_p)
+            ph_mask = _smoothstep(1.08, 0.88, rn_p)
             ph_dome = np.sqrt(np.clip(1.0 - np.minimum(rn_p, 1.0) ** 2, 0.0, 1.0))
-            ph_rim = 0.13 * np.exp(-0.5 * ((rn_p - 0.93) / 0.065) ** 2)
+            ph_rim = 0.065 * np.exp(-0.5 * ((rn_p - 0.93) / 0.072) ** 2)
 
-            # Central pharyngeal lumen groove
-            lumen_u = _smoothstep(0.014, 0.028, u_p) * _smoothstep(0.192, 0.175, u_p)
-            lumen = -0.18 * np.exp(-0.5 * (vn_p / 0.062) ** 2) * lumen_u
+            # Fine radial pharyngeal muscle myofibril striations (authentic DIC texture)
+            ph_stria = (
+                0.042 * np.sin(2.0 * np.pi * u_p * 260.0)
+                * _smoothstep(0.14, 0.32, rn_p) * ph_mask
+            )
+
+            # Central pharyngeal lumen groove — opens wider during pharyngeal pump!
+            lumen_u = _smoothstep(0.012, 0.025, u_p) * _smoothstep(0.194, 0.175, u_p)
+            meta_env = np.exp(-0.5 * ((u_p - 0.114) / 0.022) ** 2)
+            lumen_w = 0.055 + 0.075 * po * (0.45 + 0.55 * meta_env)
+            lumen_depth = 0.17 + 0.14 * po * meta_env
+            lumen = -lumen_depth * np.exp(-0.5 * (vn_p / lumen_w) ** 2) * lumen_u
 
             # Metacorpus central transverse valve crease (u ~ 0.114)
-            meta_valve = -0.17 * np.exp(
-                -0.5 * (((u_p - 0.114) / 0.0042) ** 2 + (vn_p / 0.30) ** 2)
+            meta_valve = -(0.16 + 0.09 * po) * np.exp(
+                -0.5 * (((u_p - 0.114) / 0.0042) ** 2 + (vn_p / (0.28 + 0.10 * po)) ** 2)
             )
 
-            # Terminal bulb refractive grinder (u ~ 0.197): crisp circular/chevron cup
-            du_g = (u_p - 0.197) / 0.0075
-            dv_g = vn_p / 0.25
+            # Terminal bulb refractive 3-cusp Y/V grinder (u ~ 0.197) — flicks posteriorly on pump!
+            g_u0 = 0.197 + 0.0032 * po
+            du_g = (u_p - g_u0) / 0.0072
+            dv_g = vn_p / 0.24
             d2_g = du_g * du_g + dv_g * dv_g
-            grinder_cup = -0.44 * np.exp(-0.5 * d2_g)
-            grinder_cusp = 0.28 * np.exp(-0.5 * (d2_g / 0.22))
-            grinder_teeth = -0.14 * np.exp(
-                -0.5 * (((u_p - 0.197) / 0.0038) ** 2 + ((np.abs(vn_p) - 0.16) / 0.08) ** 2)
-            )
+            grinder_cup = -0.48 * np.exp(-0.5 * d2_g)
+            grinder_cusp = 0.30 * np.exp(-0.5 * (d2_g / 0.22))
+            # Distinct chevron V-arms of the cuticular grinder
+            v_arm = np.exp(-0.5 * (((du_g - 0.55 * np.abs(dv_g) + 0.2) / 0.32) ** 2 + (dv_g / 0.95) ** 2))
+            grinder_teeth = -0.22 * v_arm
 
             opd_pix[in_ph] += (
-                (0.45 * ph_dome + ph_rim) * ph_mask
+                (0.42 * ph_dome + ph_rim) * ph_mask
+                + ph_stria
                 + lumen
                 + meta_valve
                 + grinder_cup
@@ -781,14 +830,14 @@ class CelegansRenderer:
                 + grinder_teeth
             ) * inside[in_ph]
             absorb_pix[in_ph] += (
-                0.22 * np.exp(-0.5 * d2_g) + 0.04 * ph_mask
+                0.28 * np.exp(-0.5 * d2_g) + 0.12 * v_arm + 0.04 * ph_mask
             ) * inside[in_ph]
             scatter_pix[in_ph] += (
-                0.95 * np.exp(-0.5 * d2_g) + 0.35 * ph_rim
+                1.05 * np.exp(-0.5 * d2_g) + 0.35 * ph_rim
             ) * inside[in_ph]
 
         # ── 3. Four Crisp Translucent Oval Developing Embryos in Midbody Uterus ──
-        for eu, ev, au, bv, tilt in self._embryos:
+        for eu, ev, au, bv, tilt, _stage in self._embryos:
             near_e = np.abs(u - eu) < (au * 1.45)
             if not np.any(near_e):
                 continue
@@ -805,14 +854,13 @@ class CelegansRenderer:
             d_e = np.sqrt(d2[in_e])
             e_mask = _smoothstep(1.05, 0.90, d_e)
             e_dome = np.sqrt(np.clip(1.0 - np.minimum(d_e, 1.0) ** 2, 0.0, 1.0))
-            # Crisp glassy eggshell rim
-            e_shell = 0.17 * np.exp(-0.5 * ((d_e - 0.95) / 0.052) ** 2)
-            # Subtle embryonic cleavage furrow
-            cleave = -0.04 * np.exp(-0.5 * (xr[in_e] / 0.18) ** 2) * e_mask
-            opd_pix[idx_e] += (0.55 * e_dome + e_shell + cleave) * inside[idx_e]
+            # Crisp glassy chitinous eggshell rim
+            e_shell = 0.21 * np.exp(-0.5 * ((d_e - 0.95) / 0.048) ** 2)
+            opd_pix[idx_e] += (0.50 * e_dome + e_shell) * inside[idx_e]
+            absorb_pix[idx_e] += 0.07 * e_shell * inside[idx_e]
             scatter_pix[idx_e] += (2.4 * e_shell + 0.12 * e_dome) * inside[idx_e]
 
-        # ── 4. Translucent Granular Intestine & Cytoplasmic Atlas ──
+        # ── 4. Translucent Granular Intestine, Gonad & Blastomere Atlas ──
         gut_opd = self._sample_atlas(self._gut_opd_atlas, u, vn)
         gut_abs = self._sample_atlas(self._gut_absorb_atlas, u, vn)
         not_ph = 1.0 - _smoothstep(0.230, 0.208, u) * _smoothstep(0.85, 0.55, abs_vn)
@@ -824,7 +872,7 @@ class CelegansRenderer:
 
         # Subtle ventral vulva invagination at u ~ 0.525
         vulva_d2 = ((u - 0.525) / 0.0075) ** 2 + ((vn + 0.91) / 0.13) ** 2
-        opd_pix -= 0.16 * np.exp(-0.5 * vulva_d2) * inside
+        opd_pix -= 0.18 * np.exp(-0.5 * vulva_d2) * inside
 
         return opd_pix, absorb_pix, scatter_pix
 
@@ -838,6 +886,7 @@ class CelegansRenderer:
         out_w: int,
         out_h: int,
         trail_points: np.ndarray | None = None,
+        pump_open: float = 0.0,
     ):
         """Return viewport-space ``OpticalPathField(opd, absorb, scatter, scale)``
         for unified rig-level BF / Phase / DIC / Darkfield synthesis."""
@@ -878,7 +927,7 @@ class CelegansRenderer:
         if proj is not None:
             bx0, by0, bx1, by1, _bw, _bh = proj["bbox"]
             px, py = proj["px"], proj["py"]
-            opd_pix, absorb_pix, scatter_pix = self._compute_worm_optical_fields(proj)
+            opd_pix, absorb_pix, scatter_pix = self._compute_worm_optical_fields(proj, pump_open=pump_open)
             opd[by0:by1, bx0:bx1][py, px] += opd_pix
             absorb[by0:by1, bx0:bx1][py, px] += absorb_pix
             scatter[by0:by1, bx0:bx1][py, px] += scatter_pix
@@ -902,6 +951,7 @@ class CelegansRenderer:
         out_w: int,
         out_h: int,
         trail_points: np.ndarray | None = None,
+        pump_open: float = 0.0,
     ) -> np.ndarray:
         """Render Nomarski DIC brightfield frame (float32, 0..255) with OP50 lawn & crawl tracks."""
         bg = self._sample_agar_bg(x0, y0, scale, out_w, out_h)
@@ -942,15 +992,15 @@ class CelegansRenderer:
 
         bx0, by0, bx1, by1, bw, bh = proj["bbox"]
         px, py = proj["px"], proj["py"]
-        opd_pix, absorb_pix, _ = self._compute_worm_optical_fields(proj)
+        opd_pix, absorb_pix, _ = self._compute_worm_optical_fields(proj, pump_open=pump_open)
 
         opd_roi = np.zeros((bh, bw), dtype=np.float32)
         abs_roi = np.zeros((bh, bw), dtype=np.float32)
         opd_roi[py, px] = opd_pix
         abs_roi[py, px] = absorb_pix
 
-        opd_smooth = cv2.GaussianBlur(opd_roi, (0, 0), 0.52)
-        opd_broad = cv2.GaussianBlur(opd_roi, (0, 0), max(1.2, 1.45 * np.sqrt(scale)))
+        opd_smooth = cv2.GaussianBlur(opd_roi, (0, 0), 0.46)
+        opd_broad = cv2.GaussianBlur(opd_roi, (0, 0), max(1.15, 1.35 * np.sqrt(scale)))
 
         # ── 5. Physical Nomarski DIC Directional Shear Derivative ──
         gx_f = cv2.Sobel(opd_smooth, cv2.CV_32F, 1, 0, ksize=3) * 0.125
@@ -958,17 +1008,17 @@ class CelegansRenderer:
         gx_b = cv2.Sobel(opd_broad, cv2.CV_32F, 1, 0, ksize=3) * 0.125
         gy_b = cv2.Sobel(opd_broad, cv2.CV_32F, 0, 1, ksize=3) * 0.125
 
-        gain = 4.7 * np.sqrt(scale)
+        gain = 5.1 * np.sqrt(scale)
         shear_f = (gx_f * 0.7071 + gy_f * 0.7071) * gain
-        shear_b = (gx_b * 0.7071 + gy_b * 0.7071) * (gain * 0.65)
-        dic_relief = np.tanh(shear_f + shear_b) * 86.0
+        shear_b = (gx_b * 0.7071 + gy_b * 0.7071) * (gain * 0.62)
+        dic_relief = np.tanh(shear_f + shear_b) * 94.0
 
-        dic_delta = dic_relief - cv2.GaussianBlur(abs_roi, (0, 0), 0.6) * 22.0
+        dic_delta = dic_relief - cv2.GaussianBlur(abs_roi, (0, 0), 0.55) * 26.0
 
         bg[by0:by1, bx0:bx1] = np.clip(bg[by0:by1, bx0:bx1] + dic_delta, 0.0, 255.0)
         return bg
 
-    # ── Mode 1: Pan-Neuronal GFP (Nerve Ring + VNC + Commissures + Gut Autofl.) ──
+    # ── Mode 1: myo-2::GFP Pharyngeal Musculature + Gut-Granule Autofluorescence ──
 
     def render_gfp(
         self,
@@ -979,8 +1029,9 @@ class CelegansRenderer:
         scale: float,
         out_w: int,
         out_h: int,
+        pump_open: float = 0.0,
     ) -> np.ndarray:
-        """Render realistic pan-neuronal GFP + granular intestinal autofluorescence."""
+        """Render authentic myo-2::GFP bilobed pharyngeal musculature + punctate gut autofluorescence."""
         proj = self._project_worm_bbox(
             body_world, worm_width, x0, y0, scale, out_w, out_h,
             pad_px=max(2.5, 2.0 * scale),
@@ -992,32 +1043,63 @@ class CelegansRenderer:
         px, py = proj["px"], proj["py"]
         u, vn, R_vp = proj["u"], proj["vn"], proj["R_vp"]
         abs_vn = np.abs(vn)
+        po = float(np.clip(pump_open, 0.0, 1.0))
 
         aa = 0.85 / np.maximum(R_vp, 1.0)
         inside = _smoothstep(1.0 + aa, 1.0 - aa, abs_vn)
 
-        # 1. Sharp yet optically PSF-softened pan-neuronal GFP (nerve-ring cluster,
-        #    amphid dendrites, ventral nerve cord, commissures, tail ganglia)
-        neu_sig = self._sample_atlas(self._neuron_atlas, u, vn) * inside
+        # 1. Intensely glowing myo-2::GFP bilobed pharynx (procorpus, metacorpus, isthmus, terminal bulb)
+        r_ph = pharynx_radius_norm(u)
+        ph_sig = np.zeros_like(u, dtype=np.float32)
+        in_ph = (r_ph > 0.02) & (abs_vn < r_ph + 0.14)
+        if np.any(in_ph):
+            u_p = u[in_ph]
+            vn_p = vn[in_ph]
+            r_p = r_ph[in_ph]
+            rn_p = np.abs(vn_p) / np.maximum(r_p, 1e-4)
+            ph_mask = _smoothstep(1.08, 0.84, rn_p)
+            # Cylindrical 3D optical integration (thickest muscular wall mid-radius)
+            ph_vol = np.sqrt(np.clip(1.0 - np.minimum(rn_p, 1.0) ** 2, 0.0, 1.0))
+            wall_thick = 0.58 + 0.52 * ph_vol
 
-        # 2. Faint translucent worm body contour & subtle pharynx shadow
-        cuticle_glow = 12.0 * np.exp(-0.5 * ((abs_vn - 0.90) / 0.11) ** 2) * inside
-        soma_faint = 6.5 * np.sqrt(np.clip(1.0 - np.minimum(abs_vn, 1.0) ** 2, 0.0, 1.0)) * inside
+            # Dark unlabelled central pharyngeal lumen (widens briefly during active pump!)
+            meta_env = np.exp(-0.5 * ((u_p - 0.114) / 0.024) ** 2)
+            lumen_u = _smoothstep(0.015, 0.032, u_p) * _smoothstep(0.194, 0.175, u_p)
+            lumen_w = 0.055 + 0.085 * po * (0.4 + 0.6 * meta_env)
+            lumen_cut = 1.0 - 0.82 * np.exp(-0.5 * (vn_p / lumen_w) ** 2) * lumen_u
 
-        # 3. Granular intestinal lipofuscin autofluorescence along translucent gut
+            # Dark cuticular grinder cavity inside spherical terminal bulb (u ~ 0.197)
+            g_u0 = 0.197 + 0.003 * po
+            grinder_d2 = ((u_p - g_u0) / 0.0085) ** 2 + (vn_p / 0.27) ** 2
+            grinder_cut = 1.0 - 0.86 * np.exp(-0.75 * grinder_d2)
+
+            # Fine radial pharyngeal myofibril striations & slightly brighter metacorpus/terminal bulb
+            stria = 0.84 + 0.22 * np.sin(2.0 * np.pi * u_p * 240.0)
+            bulb_boost = (
+                0.82
+                + 0.26 * np.exp(-0.5 * ((u_p - 0.114) / 0.026) ** 2)
+                + 0.34 * np.exp(-0.5 * ((u_p - 0.197) / 0.028) ** 2)
+            )
+            ph_sig[in_ph] = (
+                218.0 * ph_mask * wall_thick * lumen_cut * grinder_cut * stria * bulb_boost
+            ) * inside[in_ph]
+
+        # 2. Punctate autofluorescent lipofuscin gut granules along translucent intestine
+        #    (with natural dark shadows where uterine embryos displace the intestine)
         gfp_gut = self._sample_atlas(self._gfp_gut_atlas, u, vn)
-        gut_region = _smoothstep(0.215, 0.245, u) * _smoothstep(0.89, 0.82, u)
-        auto_sig = (gfp_gut * 0.95 * gut_region + cuticle_glow + soma_faint) * inside
+        gut_region = _smoothstep(0.215, 0.248, u) * _smoothstep(0.89, 0.82, u)
+        soma_faint = 4.5 * np.sqrt(np.clip(1.0 - np.minimum(abs_vn, 1.0) ** 2, 0.0, 1.0)) * inside
+        auto_sig = (gfp_gut * 1.15 * gut_region + soma_faint) * inside
 
-        sig = np.maximum(neu_sig, auto_sig) + np.minimum(neu_sig, auto_sig) * 0.25
+        sig = np.maximum(ph_sig, auto_sig) + np.minimum(ph_sig, auto_sig) * 0.20
 
         roi = np.zeros((bh, bw), dtype=np.float32)
         roi[py, px] = sig
 
         return self._paste_with_roi_bloom(
             roi, proj["bbox"], out_w, out_h,
-            sigma_near=max(2.0, 3.6 * np.sqrt(scale)), w_near=0.30,
-            sigma_far=max(6.5, 11.5 * np.sqrt(scale)), w_far=0.11,
+            sigma_near=max(2.0, 3.4 * np.sqrt(scale)), w_near=0.28,
+            sigma_far=max(6.5, 11.0 * np.sqrt(scale)), w_far=0.12,
         )
 
     # ── Mode 2: myo-3::mCherry Body-Wall Muscle Quadrants ────────────────
@@ -1107,20 +1189,21 @@ class CelegansRenderer:
         flank_profile = 0.48 + 0.62 * np.power(np.sin(np.pi * np.clip(vb_c, 0.0, 1.0) ** 0.75), 0.90)
 
         sig = (
-            158.0 * band_mask * cell_cleft * row_split * nuc_hole
+            208.0 * band_mask * cell_cleft * row_split * nuc_hole
             * expr * sarcomere * filaments * flank_profile
         )
 
-        # Subtle unlabelled interior tissue glow (~4 ADU)
-        sig = np.maximum(sig, 4.0 * outer_mask * axial_env)
+        # Subtle out-of-focus contralateral muscle quadrant glow visible through translucent cylinder
+        contra = 14.0 * np.sqrt(np.clip(1.0 - np.minimum(abs_vn, 1.0) ** 2, 0.0, 1.0)) * outer_mask * axial_env
+        sig = np.maximum(sig, contra)
 
         roi = np.zeros((bh, bw), dtype=np.float32)
         roi[py, px] = sig
 
         return self._paste_with_roi_bloom(
             roi, proj["bbox"], out_w, out_h,
-            sigma_near=max(2.0, 3.6 * np.sqrt(scale)), w_near=0.23,
-            sigma_far=max(5.5, 9.0 * np.sqrt(scale)), w_far=0.07,
+            sigma_near=max(2.0, 3.4 * np.sqrt(scale)), w_near=0.25,
+            sigma_far=max(5.5, 9.0 * np.sqrt(scale)), w_far=0.08,
         )
 
     # ── Fast Camera Optics (PSF, Vignette, Linear Exposure, sCMOS Noise) ──

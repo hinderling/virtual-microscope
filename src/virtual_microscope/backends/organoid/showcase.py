@@ -17,13 +17,13 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     from virtual_microscope.backends.organoid import create_sim
 
     sim = create_sim(
-        outer_radius=106,
-        wall_thickness=24,
-        n_cells=400,
-        n_buds=5,
+        outer_radius=104,
+        wall_thickness=25,
+        n_cells=480,
+        n_buds=7,
         seed=seed,
         internal_scale=4,
-        lumen_opacity=0.6,
+        lumen_opacity=0.65,
     )
 
     # 1. Transmitted brightfield (preserve realistic Matrigel background tone)

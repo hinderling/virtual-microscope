@@ -200,9 +200,9 @@ class ZebrafishSim(SimBase):
         chevron_amp = float(self._isv_chevron_amp[j])
         top_dx = float(self._isv_top_dx[j])
         wob = float(self._isv_wobble[j])
-        # Smooth organic S-curve following chevron myosepta into dorsal T-arch
-        dx = (-chevron_amp * np.sin(np.pi * np.power(f_c, 0.88))
-              + top_dx * np.power(f_c, 1.45)
+        # Smooth organic boomerang/chevron S-curve following somite myosepta into dorsal T-arch
+        dx = (-chevron_amp * np.sin(np.pi * np.power(f_c, 0.92))
+              + top_dx * np.power(f_c, 1.35)
               + wob * np.sin(2.0 * np.pi * f_c + float(self._isv_phase[j])))
         x = ix_w + dx
         return x, y
@@ -659,9 +659,9 @@ class ZebrafishSim(SimBase):
         self._isv_r = 1.18
         self._n_isv = n_isv
 
-        self._isv_chevron_amp = (9.5 - 3.6 * u + rng.uniform(-2.4, 2.4, n_isv)).astype(np.float32)
-        self._isv_top_dx = (3.4 + rng.uniform(-3.6, 3.6, n_isv)).astype(np.float32)
-        self._isv_wobble = rng.uniform(-2.8, 2.8, n_isv).astype(np.float32)
+        self._isv_chevron_amp = (13.8 - 4.5 * u + rng.uniform(-2.0, 2.0, n_isv)).astype(np.float32)
+        self._isv_top_dx = (4.2 + rng.uniform(-3.0, 3.0, n_isv)).astype(np.float32)
+        self._isv_wobble = rng.uniform(-2.2, 2.2, n_isv).astype(np.float32)
         self._isv_phase = rng.uniform(0.0, 2.0 * np.pi, n_isv).astype(np.float32)
         self._isv_growth = np.ones(n_isv, dtype=np.float64)
 
@@ -869,15 +869,15 @@ class ZebrafishSim(SimBase):
         self._vent_x = 236.0
         self._vent_y = 315.0
         self._vent_r0 = 13.5
-        self._vent_rx0 = 16.5
-        self._vent_ry0 = 12.8
+        self._vent_rx0 = 16.8
+        self._vent_ry0 = 13.2
         self._vent_angle_deg = 32.0
 
-        self._atri_x = 212.0
-        self._atri_y = 300.0
+        self._atri_x = 216.0
+        self._atri_y = 303.0
         self._atri_r0 = 13.0
-        self._atri_rx0 = 14.8
-        self._atri_ry0 = 12.2
+        self._atri_rx0 = 15.2
+        self._atri_ry0 = 12.6
         self._atri_angle_deg = -22.0
 
         self._avc_x = 0.5 * (self._vent_x + self._atri_x)
@@ -890,7 +890,7 @@ class ZebrafishSim(SimBase):
         self._bulb_rx = 6.5
         self._bulb_ry = 4.5
 
-        self._atri_phase_lead = np.pi / 4
+        self._atri_phase_lead = 1.85  # ~106 deg AV nodal delay (atrium contracts before ventricle)
 
         self._n_wobble = 40
         th = np.linspace(0, 2 * np.pi, self._n_wobble, endpoint=False)
@@ -1051,6 +1051,29 @@ class ZebrafishSim(SimBase):
         self._body_tex_roi = cv2.resize(body_tex[wy0:wy1, wx0:wx1], (ew, eh),
                                         interpolation=cv2.INTER_LINEAR)
 
+        # Shimmering translucent spherical yolk lipid/protein globules inside yolk sac (matches BF ref)
+        glob_hi = np.zeros((eh, ew), dtype=np.float32)
+        glob_lo = np.zeros((eh, ew), dtype=np.float32)
+        rng_gl = np.random.default_rng(self._seed + 8181)
+        y_pts_roi = np.rint(self._yolk_poly * s).astype(np.int32) - np.array([ex0, ey0], dtype=np.int32)
+        ym_tmp = np.zeros((eh, ew), dtype=np.uint8)
+        cv2.fillPoly(ym_tmp, [y_pts_roi], 255)
+        y_ys, y_xs = np.nonzero(ym_tmp)
+        if len(y_xs) > 0:
+            n_glob = 260
+            sel = rng_gl.integers(0, len(y_xs), n_glob)
+            for si in sel:
+                gx = int(y_xs[si])
+                gy = int(y_ys[si])
+                gr = max(1, self._s(float(rng_gl.uniform(1.6, 4.4))))
+                amp = float(rng_gl.uniform(0.45, 1.0))
+                off_hl = max(1, gr // 2)
+                cv2.circle(glob_hi, (gx - off_hl, gy - off_hl), max(1, int(gr * 0.62)), amp, -1, lineType=cv2.LINE_AA)
+                cv2.circle(glob_lo, (gx + off_hl // 2, gy + off_hl // 2), gr, amp, max(1, self._s(0.55)), lineType=cv2.LINE_AA)
+        glob_hi = cv2.GaussianBlur(glob_hi, (0, 0), sigmaX=max(0.7, self._sf(0.85)))
+        glob_lo = cv2.GaussianBlur(glob_lo, (0, 0), sigmaX=max(0.7, self._sf(0.85)))
+        self._yolk_glob_roi = (glob_hi * 24.0 - glob_lo * 20.0).astype(np.float32)
+
         # Embryo polygons shifted into ROI coordinates
         d_pts = np.rint(self._dorsal_pts * s).astype(np.int32)
         v_pts = np.rint(self._ventral_pts * s).astype(np.int32)
@@ -1133,18 +1156,27 @@ class ZebrafishSim(SimBase):
     def _cardiac_phase(self):
         return 2 * np.pi * self._cardiac_freq * self._time
 
+    @staticmethod
+    def _systole_wave(phi: float) -> float:
+        """Asymmetric cardiac contraction waveform in [-0.85, +1.0]: brisk systole, smooth diastole."""
+        raw = np.sin(phi) + 0.34 * np.sin(2.0 * phi - 0.35) - 0.10 * np.sin(3.0 * phi)
+        return float(np.clip(raw / 1.24, -0.9, 1.0))
+
     def _ventricle_state(self):
         phi = self._cardiac_phase()
-        contraction = 0.20 * np.sin(phi)
+        w = self._systole_wave(phi)
+        contraction = 0.22 * w
         r = self._vent_r0 * (1.0 - contraction)
-        wall_factor = 1.0 + 0.35 * np.sin(phi)
+        wall_factor = 1.0 + 0.38 * max(0.0, w)
         return r, wall_factor
 
     def _atrium_state(self):
-        phi = self._cardiac_phase() - self._atri_phase_lead
-        contraction = 0.18 * np.sin(phi)
+        # Atrium contracts BEFORE ventricle (positive phase lead -> earlier systole)
+        phi = self._cardiac_phase() + self._atri_phase_lead
+        w = self._systole_wave(phi)
+        contraction = 0.20 * w
         r = self._atri_r0 * (1.0 - contraction)
-        wall_factor = 1.0 + 0.30 * np.sin(phi)
+        wall_factor = 1.0 + 0.32 * max(0.0, w)
         return r, wall_factor
 
     def _defocus_weight(self, struct_z, extent=5.0):
@@ -1286,18 +1318,18 @@ class ZebrafishSim(SimBase):
             edge_band = np.clip(body_f - body_soft, 0.0, 1.0)
             outer_halo = np.clip(body_soft - body_f, 0.0, 1.0)
 
-            body_base = 197.0 + self._body_tex_roi * 5.2
-            al = body_f * (0.76 * body_op)
+            body_base = 194.0 + self._body_tex_roi * 7.8
+            al = body_f * (0.80 * body_op)
             img = img * (1.0 - al) + body_base * al
 
-            img -= edge_band * (44.0 * body_op)
-            img += outer_halo * (10.0 * body_op)
+            img -= edge_band * (48.0 * body_op)
+            img += outer_halo * (12.0 * body_op)
 
             scratch_a.fill(0.0)
             cv2.polylines(scratch_a, [self._body_poly_roi], True, 1.0,
                           max(1, self._s(0.55)), lineType=cv2.LINE_AA)
             rim = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=max(0.85, self._sf(0.75)))
-            img -= rim * (18.0 * body_op)
+            img -= rim * (20.0 * body_op)
 
         # ── 3. Brain translucent compartments & midbrain-hindbrain fold ──
         brain_op, brain_bl = self._defocus_weight(self._brain_z, extent=35.0)
@@ -1358,8 +1390,8 @@ class ZebrafishSim(SimBase):
             blur_s = max(0.50, self._sf(0.50 + som_bl * 0.25))
             dark_l = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=blur_s)
             light_l = cv2.GaussianBlur(scratch_b, (0, 0), sigmaX=blur_s)
-            img -= dark_l * self._muscle_mask_roi * (52.0 * som_op)
-            img += light_l * self._muscle_mask_roi * (24.0 * som_op)
+            img -= dark_l * self._muscle_mask_roi * (94.0 * som_op)
+            img += light_l * self._muscle_mask_roi * (44.0 * som_op)
 
         # ── 5. Vacuolated Notochord (delicate glassy translucent rod, no harsh white ruler!) ──
         noto_op, noto_bl = self._defocus_weight(self._noto_z, extent=12.0)
@@ -1402,15 +1434,15 @@ class ZebrafishSim(SimBase):
                                max(1, self._s(hw * 0.42)), 1.0, -1, lineType=cv2.LINE_AA)
 
             septa = cv2.GaussianBlur(scratch_a * noto_mask, (0, 0),
-                                     sigmaX=max(0.55, self._sf(0.48 + noto_bl * 0.35)))
-            img += (scratch_b * noto_mask) * (5.5 * noto_op)
-            img -= septa * (14.5 * noto_op)
+                                     sigmaX=max(0.48, self._sf(0.42 + noto_bl * 0.35)))
+            img += (scratch_b * noto_mask) * (12.0 * noto_op)
+            img -= septa * (34.0 * noto_op)
 
             scratch_a.fill(0.0)
-            cv2.polylines(scratch_a, [top_edge], False, 1.0, max(1, self._s(0.65)), lineType=cv2.LINE_AA)
-            cv2.polylines(scratch_a, [bot_edge], False, 1.0, max(1, self._s(0.65)), lineType=cv2.LINE_AA)
-            sheath = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=max(0.75, self._sf(0.65 + noto_bl * 0.25)))
-            img -= sheath * (20.0 * noto_op)
+            cv2.polylines(scratch_a, [top_edge], False, 1.0, max(1, self._s(0.80)), lineType=cv2.LINE_AA)
+            cv2.polylines(scratch_a, [bot_edge], False, 1.0, max(1, self._s(0.80)), lineType=cv2.LINE_AA)
+            sheath = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=max(0.65, self._sf(0.58 + noto_bl * 0.25)))
+            img -= sheath * (38.0 * noto_op)
 
         # ── 6. Swim bladder primordia (translucent refractive ovoid + dorsal shadow) ──
         sb_op, sb_bl = self._defocus_weight(self._sb_z, extent=16.0)
@@ -1426,38 +1458,38 @@ class ZebrafishSim(SimBase):
             cv2.ellipse(sb_m, (sbx - sx0, sby - sy0), (sbrx, sbry), -4.0, 0, 360, 1.0, -1, lineType=cv2.LINE_AA)
             sb_soft = cv2.GaussianBlur(sb_m, (0, 0), sigmaX=max(1.0, self._sf(3.5 + sb_bl * 0.3)))
             sb_rim = np.clip(sb_m - sb_soft, 0.0, 1.0)
-            # Subtle darker dorsal cap + translucent glassy body
-            sroi[:] = sroi * (1.0 - sb_soft * 0.28 * sb_op) + 162.0 * (sb_soft * 0.28 * sb_op)
+            # Distinct darker dorsal cap + glassy refractive swim bladder body (matching BF ref)
+            sroi[:] = sroi * (1.0 - sb_soft * 0.44 * sb_op) + 132.0 * (sb_soft * 0.44 * sb_op)
             hl = np.zeros((sh_r, sw_r), dtype=np.float32)
             cv2.ellipse(hl, (sbx - sx0 - self._s(2), sby - sy0 + self._s(2)),
-                        (int(sbrx * 0.52), int(sbry * 0.38)), -4.0, 0, 360, 1.0, -1)
-            hl = cv2.GaussianBlur(hl, (0, 0), sigmaX=max(1.0, self._sf(3.0)))
-            sroi[:] += hl * (20.0 * sb_op)
-            sroi[:] -= sb_rim * (58.0 * sb_op)
+                        (int(sbrx * 0.56), int(sbry * 0.42)), -4.0, 0, 360, 1.0, -1)
+            hl = cv2.GaussianBlur(hl, (0, 0), sigmaX=max(1.0, self._sf(2.8)))
+            sroi[:] += hl * (28.0 * sb_op)
+            sroi[:] -= sb_rim * (76.0 * sb_op)
 
         # ── 7. Granular refractive 3D yolk sac & seamless yolk extension ──
         yolk_op, yolk_bl = self._defocus_weight(self._yolk_z, extent=90.0)
         if yolk_op > 0.06:
             yf = self._yolk_mask_roi
-            y_deep = _fast_blur(yf, self._sf(17.0))
-            y_rim = np.clip(yf - _fast_blur(yf, self._sf(7.5)), 0.0, 1.0)
-            y_halo = np.clip(_fast_blur(yf, self._sf(4.0)) - yf, 0.0, 1.0)
+            y_deep = _fast_blur(yf, self._sf(20.0))
+            y_rim = np.clip(yf - _fast_blur(yf, self._sf(9.5)), 0.0, 1.0)
+            y_halo = np.clip(_fast_blur(yf, self._sf(4.5)) - yf, 0.0, 1.0)
 
-            # Rich 3D spherical translucent yolk shading: shimmering refractive core -> denser ventral/dorsal walls
-            yolk_val = 128.0 + y_deep * 58.0 + self._yolk_tex_roi * 19.0
-            al_y = yf * (0.88 * yolk_op)
+            # Deep 3D spherical translucent yolk shading + glistening spherical yolk oil globules
+            yolk_val = 104.0 + y_deep * 78.0 + self._yolk_tex_roi * 15.0 + self._yolk_glob_roi * 1.25
+            al_y = yf * (0.93 * yolk_op)
             if yolk_bl > 0.6:
                 al_y = _fast_blur(al_y, self._sf(min(yolk_bl * 0.45, 5.0)))
             img = img * (1.0 - al_y) + yolk_val * al_y
 
-            img -= y_rim * (66.0 * yolk_op)
-            img += y_halo * (9.0 * yolk_op)
+            img -= y_rim * (78.0 * yolk_op)
+            img += y_halo * (14.0 * yolk_op)
 
             scratch_a.fill(0.0)
             cv2.polylines(scratch_a, [self._yolk_poly_roi], True, 1.0,
-                          max(1, self._s(0.7)), lineType=cv2.LINE_AA)
-            ym_line = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=max(0.95, self._sf(0.9 + yolk_bl * 0.15)))
-            img -= ym_line * (22.0 * yolk_op)
+                          max(1, self._s(0.65)), lineType=cv2.LINE_AA)
+            ym_line = cv2.GaussianBlur(scratch_a, (0, 0), sigmaX=max(1.3, self._sf(1.25 + yolk_bl * 0.15)))
+            img -= ym_line * (18.0 * yolk_op)
 
         # ── 8. Otic vesicle (transparent glassy oval + twin dark refractile otoliths) ──
         otic_op, otic_bl = self._defocus_weight(self._otic_z, extent=24.0)
@@ -1516,23 +1548,23 @@ class ZebrafishSim(SimBase):
             eroi -= socket * (24.0 * eye_op)
 
             eye_mask = np.clip((1.02 - r_norm) * 14.0, 0.0, 1.0)
-            # Shiny speckled metallic iridophore iris band surrounding jet-black pupil
-            iris_band = np.exp(-((r_norm - 0.70) / 0.17) ** 2)
+            # Natural dark RPE cup with subtle metallic iridophore sheen + soft crystalline lens
+            iris_band = np.exp(-((r_norm - 0.72) / 0.20) ** 2)
             iris_grain = self._mel_grain_roi[y0:y1, x0:x1]
-            iris_dir = 0.62 + 0.50 * np.clip(dx * 0.55 + dy * 0.55 + 0.35, 0.0, 1.0)
-            rpe_val = (18.0
-                       + iris_band * (96.0 * iris_dir * (0.60 + 0.65 * iris_grain))
-                       - np.clip((r_norm - 0.86) * 6.0, 0.0, 1.0) * 16.0)
+            iris_dir = 0.55 + 0.45 * np.clip(dx * 0.55 + dy * 0.55 + 0.35, 0.0, 1.0)
+            rpe_val = (26.0
+                       + iris_band * (72.0 * iris_dir * (0.65 + 0.55 * iris_grain))
+                       - np.clip((r_norm - 0.84) * 5.0, 0.0, 1.0) * 14.0)
 
-            # Deep dark pupil/lens with subtle crisp glistening rim (NOT a big gray circle!)
-            lens_mask = np.clip((1.02 - r_lens) * 12.0, 0.0, 1.0)
-            lens_rim = np.exp(-((r_lens - 0.94) / 0.08) ** 2)
-            spec = np.exp(-((xx - (ex - lr * 0.28)) ** 2 + (yy - (ey - lr * 0.28)) ** 2)
-                          / max(2.0 * (lr * 0.18) ** 2, 1.0))
-            lens_val = 12.0 + spec * 32.0 + lens_rim * 72.0
+            # Translucent spherical crystalline lens over dark retina (eliminates stark bullseye ring)
+            lens_mask = np.clip((1.02 - r_lens) * 8.0, 0.0, 1.0)
+            lens_rim = np.exp(-((r_lens - 0.92) / 0.14) ** 2)
+            spec = np.exp(-((xx - (ex - lr * 0.25)) ** 2 + (yy - (ey - lr * 0.25)) ** 2)
+                          / max(2.0 * (lr * 0.28) ** 2, 1.0))
+            lens_val = 28.0 + spec * 44.0 + lens_rim * 38.0
 
             eye_val = rpe_val * (1.0 - lens_mask) + lens_val * lens_mask
-            al_e = eye_mask * (0.96 * eye_op)
+            al_e = eye_mask * (0.94 * eye_op)
             if eye_bl > 0.5:
                 al_e = cv2.GaussianBlur(al_e, (0, 0), sigmaX=self._sf(eye_bl * 0.35))
             eroi[:] = eroi * (1.0 - al_e) + eye_val * al_e
@@ -1688,22 +1720,22 @@ class ZebrafishSim(SimBase):
                 roi -= heart_wall * (11.0 * h_op)
                 img_u8[hy0:hy1, hx0:hx1] = np.clip(roi, 0, 255).astype(np.uint8)
 
-        # ── Dynamic Circulating Elliptical RBCs (>=20x) ──
-        if mag >= 20:
+        # ── Dynamic Circulating Elliptical RBCs (visible at 10x stereomicroscopy & >=20x!) ──
+        if mag >= 10:
             rbc_xs, rbc_ys, rbc_zs = self._rbc_positions()
-            contrast = 0.35 if mag == 20 else 0.90
+            contrast = 0.42 if mag <= 10 else (0.62 if mag == 20 else 0.92)
             for i in range(self._n_rbc):
-                rop, _ = self._defocus_weight(rbc_zs[i], extent=2.5)
+                rop, _ = self._defocus_weight(rbc_zs[i], extent=12.0 if mag <= 10 else 2.5)
                 if rop < 0.15:
                     continue
                 rx = self._s(rbc_xs[i])
                 ry = self._s(rbc_ys[i])
                 if rx < 0 or rx >= iw or ry < 0 or ry >= ih:
                     continue
-                r_maj = max(1, self._s(self._rbc_size[i] * 1.15))
+                r_maj = max(1, self._s(self._rbc_size[i] * 1.18))
                 r_min = max(1, self._s(self._rbc_size[i] * 0.72))
                 ang = 85.0 if self._rbc_ptype[i] == 2 else 3.0
-                val = int(np.clip(188.0 - 48.0 * rop * contrast, 95, 200))
+                val = int(np.clip(182.0 - 56.0 * rop * contrast, 92, 198))
                 cv2.ellipse(img_u8, (rx, ry), (r_maj, r_min), ang, 0, 360,
                             val, -1, lineType=cv2.LINE_AA)
 
@@ -2517,19 +2549,19 @@ class ZebrafishSim(SimBase):
             roi = img_u8[hy0:hy1, hx0:hx1].astype(np.float32) + endo
             img_u8[hy0:hy1, hx0:hx1] = np.clip(roi, 0, 255).astype(np.uint8)
 
-        # Dynamic RBC dark voids inside bright GFP lumen (>=20x)
-        if mag >= 20:
+        # Dynamic RBC dark silhouettes flowing inside bright GFP vessel lumens (10x & >=20x)
+        if mag >= 10:
             rbc_xs, rbc_ys, rbc_zs = self._rbc_positions()
             for i in range(self._n_rbc):
-                rop, _ = self._defocus_weight(rbc_zs[i], extent=2.5)
+                rop, _ = self._defocus_weight(rbc_zs[i], extent=14.0 if mag <= 10 else 2.5)
                 if rop < 0.15:
                     continue
                 rx = self._s(rbc_xs[i])
                 ry = self._s(rbc_ys[i])
                 if rx < 0 or rx >= iw or ry < 0 or ry >= ih:
                     continue
-                rr = max(1, self._s(self._rbc_size[i] * 0.85))
-                dark_val = int(max(2.0, 22.0 * (1.0 - rop)))
+                rr = max(1, self._s(self._rbc_size[i] * (0.78 if mag <= 10 else 0.88)))
+                dark_val = int(max(4.0, (48.0 if mag <= 10 else 22.0) * (1.0 - 0.75 * rop)))
                 cv2.circle(img_u8, (rx, ry), rr, dark_val, -1, lineType=cv2.LINE_AA)
 
         return img_u8
@@ -2629,21 +2661,24 @@ class ZebrafishSim(SimBase):
 
             h_sig = np.maximum(vent_sig, atri_sig)
 
-            # AV canal muscular constriction ring
+            # Continuous muscular AV canal bridge connecting atrium & ventricle into a cohesive looped tube
             avcx = self._s(self._avc_x) - hx0
             avcy = self._s(self._avc_y) - hy0
             avc_ang = float(np.degrees(np.arctan2(
                 self._vent_y - self._atri_y, self._vent_x - self._atri_x)))
-            cv2.ellipse(h_sig, (avcx, avcy),
-                        (max(1, self._s(self._avc_h * 1.1)), max(1, self._s(self._avc_w * 0.85))),
-                        avc_ang, 0, 360, float((v_val + a_val) * 0.50), -1, lineType=cv2.LINE_AA)
+            avc_buf = np.zeros((rh, rw), dtype=np.float32)
+            cv2.ellipse(avc_buf, (avcx, avcy),
+                        (max(1, self._s(self._avc_h * 1.95)), max(1, self._s(self._avc_w * 1.25))),
+                        avc_ang, 0, 360, float((v_val + a_val) * 0.56), -1, lineType=cv2.LINE_AA)
+            avc_buf *= (0.62 + 0.55 * trab)
+            h_sig = np.maximum(h_sig, avc_buf)
 
-            # Outflow collar (bulbus arteriosus — softer ascending cone)
+            # Outflow collar (bulbus arteriosus — smooth ascending muscular cone)
             bx = self._s(self._bulb_x) - hx0
             by = self._s(self._bulb_y) - hy0
             cv2.ellipse(h_sig, (bx, by),
-                        (max(1, self._s(self._bulb_rx * 0.95)), max(1, self._s(self._bulb_ry * 0.85))),
-                        -70.0, 0, 360, float(v_val * 0.34), -1, lineType=cv2.LINE_AA)
+                        (max(1, self._s(self._bulb_rx * 1.10)), max(1, self._s(self._bulb_ry * 0.95))),
+                        -70.0, 0, 360, float(v_val * 0.44), -1, lineType=cv2.LINE_AA)
 
             # Fast PSF + widefield out-of-focus red fluorescence bloom
             psf_s = max(0.9, self._sf(0.95 + h_blur * 0.45))
@@ -2729,9 +2764,11 @@ class ZebrafishSim(SimBase):
         self._time += dt
 
         phi = self._cardiac_phase()
-        da_spd = self._da_speed * (1.0 + 0.4 * np.sin(phi)) * q10 * af
-        pcv_spd = self._pcv_speed * (1.0 + 0.15 * np.sin(phi)) * q10 * af
-        isv_spd = self._isv_speed * q10 * af
+        # Windkessel pulsatile arterial surge synchronized to ventricular systolic ejection!
+        v_eject = max(0.0, self._systole_wave(phi - 0.35))
+        da_spd = self._da_speed * (0.72 + 1.15 * (v_eject ** 1.4)) * q10 * af
+        pcv_spd = self._pcv_speed * (0.92 + 0.18 * v_eject) * q10 * af
+        isv_spd = self._isv_speed * (0.85 + 0.35 * v_eject) * q10 * af
 
         da_len = self._da_x1 - self._da_x0
         pcv_len = self._pcv_x1 - self._pcv_x0

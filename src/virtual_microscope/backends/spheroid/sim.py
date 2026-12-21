@@ -621,8 +621,8 @@ class SpheroidSim(SimBase):
         c_uz = self._cell_z * inv_d
         core_mod = self._shape_mod_3d(c_ux, c_uy, c_uz, is_core=True)
         surf_mod = self._shape_mod_3d(c_ux, c_uy, c_uz, is_core=False)
-        # Cell-level stochastic border jitter so the necrotic edge is biologically jagged
-        self._cell_core_jitter = rng.normal(0.0, 0.095, self.n_cells).astype(np.float32)
+        # Cell-level stochastic border jitter so the hypoxic/necrotic transition is biologically organic
+        self._cell_core_jitter = rng.normal(0.0, 0.145, self.n_cells).astype(np.float32)
         self._cell_core_scale = (1.0 + core_mod + self._cell_core_jitter).astype(np.float32)
         self._cell_surf_scale = (1.0 + surf_mod).astype(np.float32)
 
@@ -633,10 +633,10 @@ class SpheroidSim(SimBase):
         self._is_quiescent = (self._cell_dist >= local_nec_r) & (self._cell_dist < local_qui_r)
         self._is_proliferating = self._cell_dist >= local_qui_r
 
-        # Spontaneous apoptosis in viable layers (sparse crisp PI+ nuclei in outer shell)
+        # Spontaneous apoptosis in viable layers + early dying cells in hypoxic transition zone
         self._is_apoptotic = (
-            (self._is_quiescent & (rng.random(self.n_cells) < 0.055))
-            | (self._is_proliferating & (rng.random(self.n_cells) < 0.022))
+            (self._is_quiescent & (rng.random(self.n_cells) < 0.085))
+            | (self._is_proliferating & (rng.random(self.n_cells) < 0.024))
         )
 
         # Target & live fluorescence intensities (smoothly interpolated during dynamics)
@@ -644,7 +644,7 @@ class SpheroidSim(SimBase):
         self._pi = np.zeros(self.n_cells, dtype=np.float32)
         self._gfp = np.zeros(self.n_cells, dtype=np.float32)
 
-        # Calcein-AM: bright proliferating rim, dimmer hypoxic quiescent mantle, off in dead/apoptotic
+        # Calcein-AM: bright proliferating rim, dimmer hypoxic quiescent mantle, gradual core taper
         live_prolif = self._is_proliferating & ~self._is_apoptotic
         live_quiesc = self._is_quiescent & ~self._is_apoptotic
 
@@ -657,12 +657,16 @@ class SpheroidSim(SimBase):
             (172.0 + 62.0 * rel_viable[live_prolif]) * self._cell_gain[live_prolif]
         ).clip(90.0, 255.0)
         self._calcein[live_quiesc] = (
-            (72.0 + 102.0 * rel_viable[live_quiesc]) * self._cell_gain[live_quiesc]
-        ).clip(35.0, 205.0)
-        # Apoptotic cells retain faint residual calcein or go dark; necrotic cells are dark
+            (58.0 + 112.0 * rel_viable[live_quiesc]) * self._cell_gain[live_quiesc]
+        ).clip(28.0, 205.0)
+        # Smooth hypoxic viability gradient across necrotic/quiescent transition (no sharp cookie-cutter hole!)
         self._calcein[self._is_necrotic] = 0.0
+        border_nec = self._is_necrotic & (self._cell_dist > local_nec_r * 0.62) & (rng.random(self.n_cells) < 0.30)
+        if border_nec.any():
+            frac_b = np.clip((self._cell_dist[border_nec] / np.maximum(local_nec_r[border_nec], 1.0) - 0.62) / 0.38, 0.0, 1.0)
+            self._calcein[border_nec] = (rng.uniform(38.0, 95.0, int(border_nec.sum())) * (0.45 + 0.55 * frac_b)).astype(np.float32)
         if self._is_apoptotic.any():
-            self._calcein[self._is_apoptotic] = rng.uniform(0.0, 32.0, int(self._is_apoptotic.sum())).astype(np.float32)
+            self._calcein[self._is_apoptotic] = rng.uniform(18.0, 68.0, int(self._is_apoptotic.sum())).astype(np.float32)
 
         # PI: bright crisp condensed nuclei in necrotic core + sparse bright apoptotic nuclei in shell
         self._pi[self._is_necrotic] = rng.uniform(165.0, 255.0, int(self._is_necrotic.sum())).astype(np.float32)
@@ -680,24 +684,23 @@ class SpheroidSim(SimBase):
         self._gfp = (200.0 * norm_dist + rng.normal(0.0, 15.0, self.n_cells)).clip(0.0, 255.0).astype(np.float32)
         self._gfp[self._is_necrotic] = rng.uniform(0.0, 15.0, int(self._is_necrotic.sum())).astype(np.float32)
 
-        # Generate 4 tiny detached/shed single rounded cells drifting outside the spheroid rim
-        n_shed = int(rng.integers(3, 6))
+        # Generate detached/shed single rounded cells & micro-debris drifting outside the spheroid rim
+        n_shed = int(rng.integers(6, 10))
         shed_angles = rng.uniform(0.0, 2.0 * np.pi, n_shed)
-        # Spread shed cells around distinct angles
         shed_angles = np.sort(shed_angles)
         for k in range(1, n_shed):
-            if shed_angles[k] - shed_angles[k - 1] < 0.7:
-                shed_angles[k] = shed_angles[k - 1] + 0.7
-        shed_dists = self.radius * rng.uniform(1.09, 1.36, n_shed)
+            if shed_angles[k] - shed_angles[k - 1] < 0.45:
+                shed_angles[k] = shed_angles[k - 1] + 0.45
+        shed_dists = self.radius * rng.uniform(1.07, 1.48, n_shed)
         self._shed_x = (self._cx + shed_dists * np.cos(shed_angles)).astype(np.float32)
         self._shed_y = (self._cy + shed_dists * np.sin(shed_angles)).astype(np.float32)
-        # Put 2-3 close to equator (crisp in focus), 1-2 mildly out of focus
-        shed_z = rng.uniform(-0.18, 0.18, n_shed) * self.radius
-        if n_shed >= 2:
-            shed_z[0] = rng.uniform(-2.5, 2.5)
-            shed_z[1] = rng.uniform(-3.5, 3.5)
+        shed_z = rng.uniform(-0.22, 0.22, n_shed) * self.radius
+        if n_shed >= 3:
+            shed_z[0] = rng.uniform(-2.0, 2.0)
+            shed_z[1] = rng.uniform(-3.0, 3.0)
+            shed_z[2] = rng.uniform(-2.5, 2.5)
         self._shed_z = shed_z.astype(np.float32)
-        self._shed_r = rng.uniform(3.2, 4.7, n_shed).astype(np.float32)
+        self._shed_r = rng.uniform(2.0, 4.4, n_shed).astype(np.float32)
         self._shed_pi = np.where(rng.random(n_shed) < 0.55, rng.uniform(110.0, 185.0, n_shed), 0.0).astype(np.float32)
         self._shed_drift_vx = rng.uniform(-0.12, 0.12, n_shed).astype(np.float32)
         self._shed_drift_vy = rng.uniform(-0.12, 0.12, n_shed).astype(np.float32)
@@ -987,11 +990,10 @@ class SpheroidSim(SimBase):
         core_z_sharp = float(np.clip(1.0 - (abs(z0) / max(self._necrotic_r * 1.45, 1.0)) ** 2, 0.0, 1.0))
 
         # Smooth Beer-Lambert optical density matching real transmitted-light tumor spheroids:
-        # Lighter translucent proliferative outer rim (T ~ 0.76..0.90) transitioning organically
-        # into a dense optically opaque brownish-gray necrotic center (T ~ 0.28..0.38, never pitch black!)
-        tau_viable = np.float32(0.40) * (chord_total ** np.float32(1.45))
-        tau_core = np.float32(0.86 * (0.45 + 0.55 * core_z_sharp) * np.clip(nec_ratio / 0.45, 0.35, 1.35)) * (
-            np.float32(0.18) * chord_nec + np.float32(0.82) * core_soft
+        # Translucent cobblestone outer rim transitioning smoothly into a dense opaque necrotic core
+        tau_viable = np.float32(0.46) * (chord_total ** np.float32(1.35))
+        tau_core = np.float32(1.24 * (0.48 + 0.52 * core_z_sharp) * np.clip(nec_ratio / 0.45, 0.35, 1.35)) * (
+            np.float32(0.16) * chord_nec + np.float32(0.84) * core_soft
         )
         bulk_T_l = np.exp(-(tau_viable + tau_core)).astype(np.float32)
 
@@ -1035,45 +1037,44 @@ class SpheroidSim(SimBase):
         rim_t = np.clip(h1 / np.maximum(z_wt * np.float32(0.28), np.float32(0.04)), 0.0, 1.0)
         rim_smooth = rim_t * rim_t * (np.float32(3.0) - np.float32(2.0) * rim_t)
 
-        # Soft 3D cobblestone dome shading: translucent cell interior (~0.94) with gentle curved rim (~0.76)
-        wall_T = np.float32(0.76) + np.float32(0.22) * (cleft_smooth * rim_smooth)
-        # Subtle refractive translucent lens highlight in cell dome + gentle intracellular granularity
-        dome_lens = np.float32(0.90) + np.float32(0.17) * dome
-        nuc_shadow = np.float32(1.0) - np.float32(0.08) * np.exp(-nuc_d2 * np.float32(3.6))
-        cyto_grain = np.float32(1.0) + np.float32(0.065) * fine_tex
+        # Crisp rounded translucent tumor cell domes (matching protruding morula periphery of BF ref!)
+        wall_T = np.float32(0.66) + np.float32(0.32) * (cleft_smooth * rim_smooth)
+        # Refractive glass-like bright spherical dome center + intracellular granularity
+        dome_lens = np.float32(0.84) + np.float32(0.26) * dome
+        nuc_shadow = np.float32(1.0) - np.float32(0.10) * np.exp(-nuc_d2 * np.float32(3.6))
+        cyto_grain = np.float32(1.0) + np.float32(0.085) * fine_tex
 
         tone_map = np.ones((out_h, out_w), dtype=np.float32)
         if np.any(in_cell):
-            # Subtle natural cell-to-cell tone variation without checkerboard contrast
             tone_map[in_cell] = np.float32(0.50) + np.float32(0.50) * self._cell_bf_tone[cid[in_cell]]
 
         raw_cell_T = np.float32(0.96) * wall_T * dome_lens * nuc_shadow * cyto_grain * tone_map
-        # Smoothly blend cell transmittance & softly round outer protruding rim into cohesive sphere
-        rim_taper = np.float32(0.30) + np.float32(0.70) * sphere_env
-        focus_blend = soft_cov * np.clip(z_wt * np.float32(1.15), 0.0, 1.0) * rim_taper
+        # Preserve crisp protruding individual spherical cells along the bumpy spheroid perimeter!
+        rim_taper = np.float32(0.84) + np.float32(0.16) * sphere_env
+        focus_blend = soft_cov * np.clip(z_wt * np.float32(1.22), 0.0, 1.0) * rim_taper
         cell_T = np.float32(1.0) * (np.float32(1.0) - focus_blend) + raw_cell_T * focus_blend
 
         # Soft overlapping out-of-focus cobblestone scattering layers beneath/above focal plane
-        sub_relief = np.float32(1.0) - np.float32(0.11) * np.clip(sub_h, 0.0, 1.1) * (np.float32(0.25) + np.float32(0.75) * sphere_env)
+        sub_relief = np.float32(1.0) - np.float32(0.14) * np.clip(sub_h, 0.0, 1.1) * (np.float32(0.35) + np.float32(0.65) * sphere_env)
 
         # Smooth transition from translucent outer proliferative rim to optically opaque scattering necrotic core:
         opacity_depth = np.clip(np.float32(1.0) - bulk_T, 0.0, 1.0)
-        core_obscure = np.clip((opacity_depth - np.float32(0.32)) / np.float32(0.36), 0.0, 1.0) * np.float32(
-            0.45 + 0.55 * core_z_sharp
+        core_obscure = np.clip((opacity_depth - np.float32(0.36)) / np.float32(0.38), 0.0, 1.0) * np.float32(
+            0.48 + 0.52 * core_z_sharp
         )
         obscure_s = core_obscure * core_obscure * (np.float32(3.0) - np.float32(2.0) * core_obscure)
 
-        effective_cell_T = cell_T * (np.float32(1.0) - np.float32(0.76) * obscure_s) + np.float32(0.86) * (
-            np.float32(0.76) * obscure_s
+        effective_cell_T = cell_T * (np.float32(1.0) - np.float32(0.78) * obscure_s) + np.float32(0.84) * (
+            np.float32(0.78) * obscure_s
         )
-        debris_mod = np.float32(1.0) + (np.float32(0.14) * obscure_s + np.float32(0.05) * opacity_depth) * coarse_tex
+        debris_mod = np.float32(1.0) + (np.float32(0.16) * obscure_s + np.float32(0.06) * opacity_depth) * coarse_tex
 
-        # Cohesive curved 3D refractive meniscus rim along outer spheroid perimeter (dark outer edge + soft inner phase)
-        limb_dark = np.exp(-((chord_full - np.float32(0.14)) / np.float32(0.09)) ** 2) * (chord_full > 0.005)
-        limb_bright = np.exp(-((chord_full - np.float32(0.28)) / np.float32(0.10)) ** 2) * (chord_full > 0.005)
-        limb_atten = np.float32(1.0) - np.float32(0.15) * limb_dark + np.float32(0.05) * limb_bright
+        # Subtle refractive rim along perimeter without erasing protruding cell bumps
+        limb_dark = np.exp(-((chord_full - np.float32(0.10)) / np.float32(0.08)) ** 2) * (chord_full > 0.005)
+        limb_bright = np.exp(-((chord_full - np.float32(0.24)) / np.float32(0.10)) ** 2) * (chord_full > 0.005)
+        limb_atten = np.float32(1.0) - np.float32(0.09) * limb_dark + np.float32(0.04) * limb_bright
 
-        total_T = np.clip(bulk_T * effective_cell_T * sub_relief * debris_mod * limb_atten, 0.25, 1.05)
+        total_T = np.clip(bulk_T * effective_cell_T * sub_relief * debris_mod * limb_atten, 0.16, 1.06)
         img = bg_val * total_T
 
         # 3) Soft bright Becke / phase-contrast rim halo hugging the curved translucent spheroid boundary
@@ -1443,21 +1444,21 @@ class SpheroidSim(SimBase):
                 dome = np.sqrt(np.clip(h1 / np.maximum(z_wt, np.float32(0.12)), 0.0, 1.0))
                 cleft_margin = np.maximum(0.0, h1 - h2) / np.maximum(z_wt, np.float32(0.15))
 
-                # Smooth dark intercellular clefts between tightly packed live cells
-                cleft_w = np.float32(0.24)
+                # Smooth rounded intercellular clefts (organic tumor cells, not sharp geometric Voronoi tiles)
+                cleft_w = np.float32(0.32)
                 ct = np.clip(cleft_margin / cleft_w, 0.0, 1.0)
                 cleft_smooth = ct * ct * (np.float32(3.0) - np.float32(2.0) * ct)
 
                 # Smooth outer dome taper & axial Gaussian attenuation (zero Z-popping!)
-                rim_w = np.float32(0.28)
+                rim_w = np.float32(0.34)
                 rt = np.clip(h1 / np.maximum(z_wt * rim_w, np.float32(0.04)), 0.0, 1.0)
                 rim_smooth = rt * rt * (np.float32(3.0) - np.float32(2.0) * rt)
                 z_atten_px = np.clip(z_wt, 0.0, 1.0)
 
-                nuc_dip = np.float32(1.0) - np.float32(0.20) * np.exp(-nuc_d2 * np.float32(4.0))
-                cyto_dome = (np.float32(0.40) + np.float32(0.68) * (dome ** np.float32(0.55))) * nuc_dip
-                cyto_grain = np.clip(np.float32(1.0) + np.float32(0.17) * fine_tex, 0.66, 1.34)
-                cleft_mult = np.float32(0.26) + np.float32(0.74) * cleft_smooth
+                nuc_dip = np.float32(1.0) - np.float32(0.26) * np.exp(-nuc_d2 * np.float32(3.8))
+                cyto_dome = (np.float32(0.42) + np.float32(0.64) * (dome ** np.float32(0.58))) * nuc_dip
+                cyto_grain = np.clip(np.float32(1.0) + np.float32(0.18) * fine_tex, 0.65, 1.35)
+                cleft_mult = np.float32(0.30) + np.float32(0.70) * cleft_smooth
 
                 in_focus_cal = np.where(
                     live_px,
@@ -1834,9 +1835,9 @@ class SpheroidSim(SimBase):
         norm_r_core = r_perp_l / np.maximum(R_nec_proj, np.float32(1.0))
         core_soft = np.exp(-np.float32(0.75) * (norm_r_core ** np.float32(2.0))) * (chord_total > 0.0)
 
-        tau_viable = np.float32(0.42) * (chord_total ** np.float32(1.30))
-        tau_core = np.float32(0.80 * np.clip(nec_ratio / 0.45, 0.35, 1.35)) * (
-            np.float32(0.38) * chord_nec + np.float32(0.62) * core_soft
+        tau_viable = np.float32(0.48) * (chord_total ** np.float32(1.30))
+        tau_core = np.float32(1.18 * np.clip(nec_ratio / 0.45, 0.35, 1.35)) * (
+            np.float32(0.24) * chord_nec + np.float32(0.76) * core_soft
         )
         bulk_T_l = np.exp(-(tau_viable + tau_core)).astype(np.float32)
         bulk_T_l = cv2.GaussianBlur(bulk_T_l, (0, 0), max(1.0, 1.25 * scale))
@@ -1888,7 +1889,8 @@ class SpheroidSim(SimBase):
             0.0,
             1.0,
         )
-        oblique_3d = (np.float32(0.68) + np.float32(0.46) * ndotl) * (np.float32(0.84) + np.float32(0.24) * macro_shade)
+        # Gentle transmitted-light brightfield refraction (NOT glossy plastic Phong CG shading!)
+        oblique_3d = (np.float32(0.83) + np.float32(0.24) * ndotl) * (np.float32(0.92) + np.float32(0.12) * macro_shade)
 
         # 3D intercellular clefts from elevation difference e1 - e2
         cleft_scale = np.float32(max(1.5, self._cell_spacing * 0.30))
@@ -1899,9 +1901,9 @@ class SpheroidSim(SimBase):
         rim_t = np.clip(dome / np.float32(0.42), 0.0, 1.0)
         rim_smooth = rim_t * rim_t * (np.float32(3.0) - np.float32(2.0) * rim_t)
 
-        wall_T = np.float32(0.76) + np.float32(0.24) * (cleft_smooth * rim_smooth)
-        nuc_shadow = np.float32(1.0) - np.float32(0.08) * np.exp(-nuc_d2 * np.float32(3.6))
-        cyto_grain = np.float32(1.0) + np.float32(0.065) * fine_tex
+        wall_T = np.float32(0.68) + np.float32(0.30) * (cleft_smooth * rim_smooth)
+        nuc_shadow = np.float32(1.0) - np.float32(0.09) * np.exp(-nuc_d2 * np.float32(3.6))
+        cyto_grain = np.float32(1.0) + np.float32(0.085) * fine_tex
 
         tone_map = np.ones((out_h, out_w), dtype=np.float32)
         if np.any(in_cell):
@@ -1909,21 +1911,21 @@ class SpheroidSim(SimBase):
 
         cell_T = np.where(
             in_cell,
-            np.float32(0.96) * wall_T * oblique_3d * nuc_shadow * cyto_grain * tone_map,
+            np.float32(0.95) * wall_T * oblique_3d * nuc_shadow * cyto_grain * tone_map,
             np.float32(1.0),
         )
 
-        # Keep front 3D cobblestone cells softly visible over the dense warm-gray necrotic center
+        # Keep front 3D cobblestone cells softly visible over the dense scattering necrotic center
         opacity_depth = np.clip(np.float32(1.0) - bulk_T, 0.0, 1.0)
-        core_obscure = np.clip((opacity_depth - np.float32(0.38)) / np.float32(0.36), 0.0, 1.0)
+        core_obscure = np.clip((opacity_depth - np.float32(0.40)) / np.float32(0.38), 0.0, 1.0)
         obscure_s = core_obscure * core_obscure * (np.float32(3.0) - np.float32(2.0) * core_obscure)
 
-        effective_cell_T = cell_T * (np.float32(1.0) - np.float32(0.45) * obscure_s) + np.float32(0.84) * (
-            np.float32(0.45) * obscure_s
+        effective_cell_T = cell_T * (np.float32(1.0) - np.float32(0.62) * obscure_s) + np.float32(0.84) * (
+            np.float32(0.62) * obscure_s
         )
-        debris_mod = np.float32(1.0) + (np.float32(0.14) * obscure_s + np.float32(0.05) * opacity_depth) * coarse_tex
+        debris_mod = np.float32(1.0) + (np.float32(0.16) * obscure_s + np.float32(0.05) * opacity_depth) * coarse_tex
 
-        total_T = np.clip(bulk_T * effective_cell_T * debris_mod, 0.24, 1.05)
+        total_T = np.clip(bulk_T * effective_cell_T * debris_mod, 0.16, 1.05)
         img = bg_val * total_T
 
         # Soft Becke rim halo hugging the rotating 3D cobblestone silhouette
@@ -2006,7 +2008,7 @@ class SpheroidSim(SimBase):
                 r_norm = np.clip(np.hypot(dx_w, dy_w) / np.float32(R), 0.0, 1.15)
                 limb_t = np.clip((r_norm - np.float32(0.36)) / np.float32(0.56), 0.0, 1.0)
                 limb_smooth = limb_t * limb_t * (np.float32(3.0) - np.float32(2.0) * limb_t)
-                shell_trans = np.float32(0.28) + np.float32(0.84) * limb_smooth
+                shell_trans = np.float32(0.26) + np.float32(0.66) * limb_smooth
 
                 # 3D directional dome lighting
                 nx_s = np.clip(dx_w / np.float32(R), -1.0, 1.0)
@@ -2021,21 +2023,22 @@ class SpheroidSim(SimBase):
                     0.0,
                     1.0,
                 )
-                dome_3d = np.float32(0.66) + np.float32(0.44) * ndotl
+                # Soft volumetric confocal fluorescence shading (NO glossy Phong or harsh black cell cages!)
+                dome_3d = np.float32(0.84) + np.float32(0.20) * ndotl
 
-                # Crisp 3D intercellular clefts
-                cleft_scale = np.float32(max(1.4, self._cell_spacing * 0.25))
+                # Delicate translucent intercellular gaps (organic light-sheet/confocal feel)
+                cleft_scale = np.float32(max(1.4, self._cell_spacing * 0.26))
                 cleft_margin = np.where(e2 > np.float32(-1e5), np.maximum(np.float32(0.0), e1 - e2), cleft_scale)
                 ct = np.clip(cleft_margin / cleft_scale, 0.0, 1.0)
                 cleft_smooth = ct * ct * (np.float32(3.0) - np.float32(2.0) * ct)
 
-                rim_t = np.clip(dome / np.float32(0.36), 0.0, 1.0)
+                rim_t = np.clip(dome / np.float32(0.34), 0.0, 1.0)
                 rim_smooth = rim_t * rim_t * (np.float32(3.0) - np.float32(2.0) * rim_t)
 
-                nuc_dip = np.float32(1.0) - np.float32(0.20) * np.exp(-nuc_d2 * np.float32(4.0))
-                cyto_dome = (np.float32(0.38) + np.float32(0.68) * (dome ** np.float32(0.55))) * nuc_dip * dome_3d
+                nuc_dip = np.float32(1.0) - np.float32(0.24) * np.exp(-nuc_d2 * np.float32(4.0))
+                cyto_dome = (np.float32(0.44) + np.float32(0.62) * (dome ** np.float32(0.55))) * nuc_dip * dome_3d
                 cyto_grain = np.clip(np.float32(1.0) + np.float32(0.16) * fine_tex, 0.68, 1.32)
-                cleft_mult = np.float32(0.16) + np.float32(0.84) * cleft_smooth
+                cleft_mult = np.float32(0.40) + np.float32(0.60) * cleft_smooth
 
                 front_cal = np.where(
                     live_px,
@@ -2043,9 +2046,9 @@ class SpheroidSim(SimBase):
                     np.float32(0.0),
                 )
 
-                # Soft 3D fluorescence rim bloom
-                wf_halo = np.float32(0.15) * _fast_blur(front_cal, max(2.2, 3.4 * scale))
-                cleft_occ = np.where(live_px, np.float32(0.48) + np.float32(0.52) * cleft_smooth, np.float32(1.0))
+                # Soft volumetric 3D fluorescence optical bloom
+                wf_halo = np.float32(0.24) * _fast_blur(front_cal, max(2.4, 3.8 * scale))
+                cleft_occ = np.where(live_px, np.float32(0.76) + np.float32(0.24) * cleft_smooth, np.float32(1.0))
                 img = img * cleft_occ + front_cal + wf_halo
 
         psf = 0.56 * (scale ** 0.38)
@@ -2230,11 +2233,14 @@ class SpheroidSim(SimBase):
         )
         fc = np.clip(cal.astype(np.float32) / 255.0, 0.0, 1.0)
         fp = np.clip(pi.astype(np.float32) / 255.0, 0.0, 1.0)
-        rgb = np.zeros((*cal.shape, 3), dtype=np.uint8)
-        rgb[..., 0] = np.clip(fc * 18.0 + fp * 255.0, 0, 255).astype(np.uint8)
-        rgb[..., 1] = np.clip(fc * 245.0 + fp * 24.0, 0, 255).astype(np.uint8)
-        rgb[..., 2] = np.clip(fc * 58.0 + fp * 20.0, 0, 255).astype(np.uint8)
-        return rgb
+        # Soft photographic highlight roll-off (prevents flat clipped neon-green patches!)
+        acc = np.zeros((*cal.shape, 3), dtype=np.float32)
+        acc[..., 0] = fc * 26.0 + fp * 250.0
+        acc[..., 1] = fc * 232.0 + fp * 30.0
+        acc[..., 2] = fc * 58.0 + fp * 24.0
+        over = np.maximum(acc - 218.0, 0.0)
+        acc = np.minimum(acc, 218.0) + 37.0 * np.tanh(over / 37.0)
+        return np.clip(acc, 0, 255).astype(np.uint8)
 
     # ── Direct Viewport Dispatch + SimBase Compatibility ─────────────────
 

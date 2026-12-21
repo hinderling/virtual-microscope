@@ -153,9 +153,17 @@ class CelegansSim(SimBase):
         # Precompute segment width profile (diameter in world px)
         self._width_profile = self._compute_width_profile()
 
-        # Compute initial smooth body centerline + initial trailing sinusoidal crawl track
-        self._body_points = self._compute_body()
-        self._trail_points: list[np.ndarray] = self._seed_initial_trail()
+        # Compute initial smooth body centerline + non-slip world spine & crawl track
+        self._pump_phase = 0.0
+        self._pump_freq = 3.8  # Hz, authentic adult C. elegans on OP50 lawn
+        self._spine_ds = 2.0
+        self._spine_pts = np.zeros((0, 2), dtype=np.float64)
+        self._spine_arc = np.zeros(0, dtype=np.float64)
+        self._head_arc = 0.0
+        self._last_head_pos = self._head_pos.copy()
+        self._init_spine_from_pose()
+        self._body_points = self._sample_body_from_spine()
+        self._trail_points: list[np.ndarray] = self._extract_trail_points()
 
         # Drug response state
         self._drug_active = False
@@ -204,56 +212,78 @@ class CelegansSim(SimBase):
         u = np.linspace(0.0, 1.0, self.n_segments, dtype=np.float32)
         return (radius_profile_norm(u) * self.worm_width).astype(np.float64)
 
-    def _compute_body(self) -> np.ndarray:
-        """Compute smooth constant-arc-length serpenoid centerline (n_segments, 2).
+    def _k_amp(self) -> float:
+        """Peak sinusoidal tangent deflection (rad) from current wave_amplitude/wavelength."""
+        return min(1.08, (max(0.0, self.wave_amplitude) / max(self.wavelength, 1.0)) * 3.25)
 
-        Integrates tangent angle along arc length from head (index 0) to tail
-        (index n_segments - 1) so segment length is strictly preserved and bends
-        stay organic and kink-free at all wave amplitudes and phases.
-        """
+    def _init_spine_from_pose(self) -> None:
+        """Build a dense continuous world-space serpenoid spine (trail + body) ending at _head_pos."""
+        ds = self._spine_ds
+        trail_len = 180.0
+        total_len = self.worm_length + trail_len
+        n_steps = max(40, int(np.ceil(total_len / ds)))
+        s = np.arange(n_steps, dtype=np.float64) * ds
+        k_amp = self._k_amp()
+        wl = max(self.wavelength, 1.0)
+        # Body extends behind _head_pos along _heading + pi; phase=0 at nose
+        back_angle = self._heading + np.pi
+        # Smooth sinusoidal tangent along arc-length backward from nose
+        theta_back = back_angle + k_amp * np.sin(self._phase - 2.0 * np.pi * (s + 0.5 * ds) / wl)
+
+        pts_rev = np.empty((n_steps + 1, 2), dtype=np.float64)
+        pts_rev[0] = self._head_pos
+        pts_rev[1:, 0] = self._head_pos[0] + np.cumsum(ds * np.cos(theta_back))
+        pts_rev[1:, 1] = self._head_pos[1] + np.cumsum(ds * np.sin(theta_back))
+
+        # Store oldest-trail -> tail -> body -> nose (index -1)
+        self._spine_pts = pts_rev[::-1].copy()
+        seg_l = np.linalg.norm(np.diff(self._spine_pts, axis=0), axis=1)
+        self._spine_arc = np.concatenate([[0.0], np.cumsum(seg_l)])
+        self._head_arc = float(self._spine_arc[-1])
+        self._last_head_pos = self._head_pos.copy()
+
+    def _sample_body_from_spine(self) -> np.ndarray:
+        """Resample n_segments body centerline points (nose=0 .. tail=n-1) at exact arc length."""
         n = self.n_segments
-        ds = self.worm_length / max(1, n - 1)
-        s = np.arange(n - 1, dtype=np.float64) * ds
-        u_mid = (s + 0.5 * ds) / max(self.worm_length, 1e-6)
+        s_query = self._head_arc - np.linspace(0.0, self.worm_length, n, dtype=np.float64)
+        s_query = np.clip(s_query, self._spine_arc[0], self._spine_arc[-1])
+        xs = np.interp(s_query, self._spine_arc, self._spine_pts[:, 0])
+        ys = np.interp(s_query, self._spine_arc, self._spine_pts[:, 1])
+        return np.column_stack([xs, ys])
 
-        # Tangent deflection amplitude (rad) scales smoothly with wave_amplitude.
-        # Default wave_amplitude=35, wavelength=160 -> ~0.72 rad (~41 deg),
-        # matching a graceful adult C. elegans sinusoidal S-curve.
-        k_amp = min(1.15, (max(0.0, self.wave_amplitude) / max(self.wavelength, 1.0)) * 3.3)
+    def _extract_trail_points(self) -> list[np.ndarray]:
+        """Extract agar crawl track points directly trailing behind the worm's tail."""
+        tail_arc = self._head_arc - self.worm_length
+        # Include a tiny overlap into the tail tip so the furrow emerges seamlessly
+        mask = self._spine_arc <= (tail_arc + 4.0)
+        if np.count_nonzero(mask) < 3:
+            return []
+        pts = self._spine_pts[mask]
+        # Downsample every ~2 points (~4 px spacing) for fast trail rendering
+        step_i = max(1, int(round(4.0 / self._spine_ds)))
+        sub = pts[::step_i]
+        if len(sub) > 120:
+            sub = sub[-120:]
+        return [p.copy() for p in sub]
 
-        # Gentle axial amplitude envelope: subtle anterior foraging, graceful mid/tail wave
-        env = 0.82 + 0.24 * np.sin(np.pi * np.clip(u_mid, 0.0, 1.0))
-
-        base_angle = self._heading + np.pi  # body extends behind head
-        theta = base_angle + k_amp * env * np.sin(
-            2.0 * np.pi * (s + 0.5 * ds) / max(self.wavelength, 1.0) - self._phase
-        )
-
-        points = np.empty((n, 2), dtype=np.float64)
-        points[0] = self._head_pos
-        points[1:, 0] = self._head_pos[0] + np.cumsum(ds * np.cos(theta))
-        points[1:, 1] = self._head_pos[1] + np.cumsum(ds * np.sin(theta))
-        return points
+    def _compute_body(self) -> np.ndarray:
+        """Compute smooth constant-arc-length serpenoid centerline (n_segments, 2)."""
+        if len(self._spine_pts) >= 2:
+            return self._sample_body_from_spine()
+        self._init_spine_from_pose()
+        return self._sample_body_from_spine()
 
     def _seed_initial_trail(self) -> list[np.ndarray]:
-        """Seed a short natural sinusoidal crawl track behind the initial worm pose."""
-        tail = self._body_points[-1]
-        prev = self._body_points[-2]
-        back_ang = float(np.arctan2(tail[1] - prev[1], tail[0] - prev[0]))
-        k_amp = min(1.05, (max(0.0, self.wave_amplitude) / max(self.wavelength, 1.0)) * 3.0)
-        ds = 6.0
-        n_pts = 32
-        pts = [tail.copy()]
-        cur = tail.copy()
-        for k in range(1, n_pts):
-            arc = self.worm_length + k * ds
-            ang = back_ang + k_amp * 0.75 * np.sin(
-                2.0 * np.pi * arc / max(self.wavelength, 1.0) - self._phase
-            )
-            cur = cur + np.array([ds * np.cos(ang), ds * np.sin(ang)], dtype=np.float64)
-            pts.append(cur.copy())
-        pts.reverse()
-        return pts
+        """Return sinusoidal crawl track trailing behind the worm's tail."""
+        return self._extract_trail_points()
+
+    def _pump_open(self) -> float:
+        """Instantaneous pharyngeal pump contraction factor in [0, 1]."""
+        if self._fixed_sample:
+            return 0.0
+        mot = min(1.0, self.speed / max(self._base_speed, 1e-6))
+        s = max(0.0, float(np.sin(self._pump_phase)))
+        return (s ** 4) * (0.15 + 0.85 * mot)
 
     def _temp_speed_factor(self) -> float:
         """Temperature-dependent locomotion speed factor.
@@ -356,6 +386,15 @@ class CelegansSim(SimBase):
             self._reversing = True
             self._reversal_remaining = float(self.rng.uniform(1.2, 2.8))
 
+        # Detect external _head_pos teleport (e.g. from test harness) and re-anchor spine cleanly
+        if float(np.linalg.norm(self._head_pos - self._last_head_pos)) > 1e-3:
+            self._bias_pos = self._head_pos.copy()
+            self._init_spine_from_pose()
+
+        # Pharyngeal pumping cycle (~3.8 Hz on OP50 bacteria, modulated by temp & paralytics)
+        motility_scale = min(1.0, (self.speed / max(self._base_speed, 1e-6)) * temp_factor)
+        self._pump_phase += 2.0 * np.pi * self._pump_freq * dt * temp_factor * (0.12 + 0.88 * motility_scale)
+
         # Heading integration (foraging drift + smooth omega turn + electrotaxis)
         active_turn = self._turn_rate
         if self._omega_turn_remaining > 0.0:
@@ -367,84 +406,141 @@ class CelegansSim(SimBase):
             ang_err = (elec_angle - self._heading + np.pi) % (2.0 * np.pi) - np.pi
             active_turn += np.clip(ang_err, -0.8, 0.8) * 0.65
 
-        # Scale angular velocity gently by locomotion activity so paralyzed worms stay still
-        motility_scale = min(1.0, (self.speed / max(self._base_speed, 1e-6)) * temp_factor)
-        self._heading += active_turn * dt * motility_scale
         self._turn_rate *= 0.94 ** dt
 
-        # Wave phase propagation: forward wave vs backward wave during reversal
+        # Non-slip serpenoid path-following locomotion on NGM agar
         dir_sign = -1.0 if self._reversing else 1.0
-        self._phase += dir_sign * 2.0 * np.pi * self.wave_frequency * dt * temp_factor
-
-        # Smooth translational crawling + continuous head lateral foraging sway
-        effective_speed = self.speed * temp_factor * (0.75 if self._reversing else 1.0)
-        fwd_x = np.cos(self._heading)
-        fwd_y = np.sin(self._heading)
-        perp_x = -fwd_y
-        perp_y = fwd_x
-
-        self._bias_pos[0] += dir_sign * effective_speed * fwd_x * dt
-        self._bias_pos[1] += dir_sign * effective_speed * fwd_y * dt
-
-        sway = 0.14 * self.wave_amplitude * np.sin(-self._phase)
-        self._head_pos[0] = self._bias_pos[0] + perp_x * sway
-        self._head_pos[1] = self._bias_pos[1] + perp_y * sway
-
-        # Smooth U-turn steering near world / physical well boundary (no abrupt bounce)
+        effective_speed = self.speed * temp_factor * (0.72 if self._reversing else 1.0)
+        total_ds = effective_speed * dt
+        wl = max(self.wavelength, 1.0)
+        k_amp = self._k_amp()
         wb = getattr(self, "_well_boundary", None)
         soft = max(60.0, min(140.0, self.width * 0.12))
-        if wb is not None:
-            margin = max(12.0, self.worm_width)
-            sdf_h, nx_h, ny_h = wb.sdf_and_normal(self._head_pos[0], self._head_pos[1])
-            d_wall = float(-sdf_h)
-            if d_wall < soft:
-                inward_ang = float(np.arctan2(-ny_h, -nx_h))
-                ang_diff = (inward_ang - self._heading + np.pi) % (2.0 * np.pi) - np.pi
-                urgency = float(np.clip(1.0 - d_wall / soft, 0.0, 1.0))
-                self._heading += ang_diff * min(1.0, 0.45 * urgency * dt)
-            # Hard SDF safety confinement strictly inside well wall
-            hx, hy, hit, nx_c, ny_c = wb.confine_points(
-                self._head_pos[0], self._head_pos[1], margin=margin
-            )
-            if hit:
-                self._head_pos[0] = float(hx)
-                self._head_pos[1] = float(hy)
-                bx, by, _, _, _ = wb.confine_points(
-                    self._bias_pos[0], self._bias_pos[1], margin=margin
-                )
-                self._bias_pos[0] = float(bx)
-                self._bias_pos[1] = float(by)
-                # Reflect outward heading component smoothly inward
-                vx_h = float(np.cos(self._heading)) * dir_sign
-                vy_h = float(np.sin(self._heading)) * dir_sign
-                vn = vx_h * float(nx_c) + vy_h * float(ny_c)
-                if vn > 0.0:
-                    vx_h -= 2.0 * vn * float(nx_c)
-                    vy_h -= 2.0 * vn * float(ny_c)
-                    self._heading = float(np.arctan2(vy_h * dir_sign, vx_h * dir_sign))
-        else:
-            cx, cy = self.width * 0.5, self.height * 0.5
-            dx_edge = min(self._head_pos[0], self.width - self._head_pos[0])
-            dy_edge = min(self._head_pos[1], self.height - self._head_pos[1])
-            if dx_edge < soft or dy_edge < soft:
-                to_centre = np.arctan2(cy - self._head_pos[1], cx - self._head_pos[0])
-                ang_diff = (to_centre - self._heading + np.pi) % (2.0 * np.pi) - np.pi
-                urgency = 1.0 - min(dx_edge, dy_edge) / soft
-                self._heading += ang_diff * min(1.0, 0.35 * urgency * dt)
+        margin = max(12.0, self.worm_width) if wb is not None else 5.0
 
-        # Hard safety clamp inside world buffer
-        self._head_pos[0] = float(np.clip(self._head_pos[0], 5.0, self.width - 5.0))
-        self._head_pos[1] = float(np.clip(self._head_pos[1], 5.0, self.height - 5.0))
-        self._bias_pos[0] = float(np.clip(self._bias_pos[0], 5.0, self.width - 5.0))
-        self._bias_pos[1] = float(np.clip(self._bias_pos[1], 5.0, self.height - 5.0))
+        # Sub-step along arc length (<= 2.0 px per sub-step) so bends stay smooth & locked to agar
+        n_sub = max(1, int(np.ceil(total_ds / self._spine_ds)))
+        sub_dt = dt / n_sub
+        sub_ds = total_ds / n_sub
+        # Subtle ~8% agar traction slip (real wet-agar C. elegans has ~5-12% longitudinal slip)
+        slip_factor = 1.08
 
-        # Recompute smooth centerline & append sinusoidal crawl trail point
-        self._body_points = self._compute_body()
-        tail_pt = self._body_points[-1].copy()
-        if not self._trail_points or float(np.linalg.norm(tail_pt - self._trail_points[-1])) >= 4.0:
-            self._trail_points.append(tail_pt)
-            if len(self._trail_points) > 120:
-                self._trail_points.pop(0)
+        new_front: list[np.ndarray] = []
+        new_back: list[np.ndarray] = []
+
+        for _ in range(n_sub):
+            # Smooth heading steering + boundary avoidance
+            self._heading += active_turn * sub_dt * motility_scale
+            cur_head = new_front[-1] if new_front else self._head_pos
+            if wb is not None:
+                sdf_h, nx_h, ny_h = wb.sdf_and_normal(cur_head[0], cur_head[1])
+                d_wall = float(-sdf_h)
+                if d_wall < soft:
+                    inward_ang = float(np.arctan2(-ny_h, -nx_h))
+                    ang_diff = (inward_ang - self._heading + np.pi) % (2.0 * np.pi) - np.pi
+                    urgency = float(np.clip(1.0 - d_wall / soft, 0.0, 1.0))
+                    self._heading += ang_diff * min(1.0, 0.65 * urgency * sub_dt * 3.0)
+            else:
+                cx, cy = self.width * 0.5, self.height * 0.5
+                dx_edge = min(cur_head[0], self.width - cur_head[0])
+                dy_edge = min(cur_head[1], self.height - cur_head[1])
+                if dx_edge < soft or dy_edge < soft:
+                    to_centre = np.arctan2(cy - cur_head[1], cx - cur_head[0])
+                    ang_diff = (to_centre - self._heading + np.pi) % (2.0 * np.pi) - np.pi
+                    urgency = 1.0 - min(dx_edge, dy_edge) / soft
+                    self._heading += ang_diff * min(1.0, 0.55 * urgency * sub_dt * 2.5)
+
+            if sub_ds <= 1e-6:
+                continue
+
+            # Advance wave phase coupled tightly to arc-length travel (zero backward slip!)
+            self._phase += dir_sign * (2.0 * np.pi / wl) * sub_ds * slip_factor
+
+            if not self._reversing:
+                theta_nose = self._heading + k_amp * np.sin(self._phase)
+                nxt = np.array([
+                    cur_head[0] + sub_ds * np.cos(theta_nose),
+                    cur_head[1] + sub_ds * np.sin(theta_nose),
+                ], dtype=np.float64)
+                if wb is not None:
+                    hx, hy, hit, nx_c, ny_c = wb.confine_points(nxt[0], nxt[1], margin=margin)
+                    if hit:
+                        nxt[0], nxt[1] = float(hx), float(hy)
+                        vx_h, vy_h = float(np.cos(self._heading)), float(np.sin(self._heading))
+                        vn = vx_h * float(nx_c) + vy_h * float(ny_c)
+                        if vn > 0.0:
+                            vx_h -= 2.0 * vn * float(nx_c)
+                            vy_h -= 2.0 * vn * float(ny_c)
+                            self._heading = float(np.arctan2(vy_h, vx_h))
+                else:
+                    nxt[0] = float(np.clip(nxt[0], 5.0, self.width - 5.0))
+                    nxt[1] = float(np.clip(nxt[1], 5.0, self.height - 5.0))
+                new_front.append(nxt)
+            else:
+                # Reversing: back along existing spine, extending tail end smoothly if needed
+                self._head_arc -= sub_ds
+                if self._head_arc - self.worm_length < self._spine_arc[0] + 24.0:
+                    tail_end = new_back[-1] if new_back else self._spine_pts[0]
+                    back_ang = (self._heading + np.pi) + k_amp * np.sin(self._phase - 2.0 * np.pi * self.worm_length / wl)
+                    prv = np.array([
+                        tail_end[0] + sub_ds * np.cos(back_ang),
+                        tail_end[1] + sub_ds * np.sin(back_ang),
+                    ], dtype=np.float64)
+                    if wb is not None:
+                        px, py, _, _, _ = wb.confine_points(prv[0], prv[1], margin=margin)
+                        prv[0], prv[1] = float(px), float(py)
+                    else:
+                        prv[0] = float(np.clip(prv[0], 5.0, self.width - 5.0))
+                        prv[1] = float(np.clip(prv[1], 5.0, self.height - 5.0))
+                    new_back.append(prv)
+
+        # Splice newly added spine segments & trim stale ancient trail
+        if new_front:
+            # Drop any future stub ahead of _head_arc (e.g. right after a reversal)
+            if self._head_arc < self._spine_arc[-1] - 1e-3:
+                keep_f = self._spine_arc <= self._head_arc
+                if np.count_nonzero(keep_f) >= 2:
+                    self._spine_pts = self._spine_pts[keep_f]
+                    self._spine_arc = self._spine_arc[keep_f]
+            add_arr = np.asarray(new_front, dtype=np.float64)
+            # Filter tiny duplicate steps (e.g. pressed against wall)
+            prev_p = self._spine_pts[-1]
+            pts_list = [self._spine_pts]
+            valid_front = []
+            for p in add_arr:
+                if float(np.hypot(p[0] - prev_p[0], p[1] - prev_p[1])) >= 0.25:
+                    valid_front.append(p)
+                    prev_p = p
+            if valid_front:
+                vf = np.asarray(valid_front, dtype=np.float64)
+                self._spine_pts = np.vstack([self._spine_pts, vf])
+                seg_l = np.linalg.norm(np.diff(self._spine_pts, axis=0), axis=1)
+                self._spine_arc = np.concatenate([[0.0], np.cumsum(seg_l)])
+                self._head_arc = float(self._spine_arc[-1])
+        elif new_back:
+            vb = np.asarray(new_back[::-1], dtype=np.float64)
+            old_head_offset = self._spine_arc[-1] - self._head_arc
+            self._spine_pts = np.vstack([vb, self._spine_pts])
+            seg_l = np.linalg.norm(np.diff(self._spine_pts, axis=0), axis=1)
+            self._spine_arc = np.concatenate([[0.0], np.cumsum(seg_l)])
+            self._head_arc = float(self._spine_arc[-1] - old_head_offset)
+
+        # Trim oldest trail beyond 280 px behind tail so memory/compute stay O(1)
+        min_keep_arc = self._head_arc - self.worm_length - 280.0
+        if self._spine_arc[0] < min_keep_arc - 20.0:
+            trim_idx = int(np.searchsorted(self._spine_arc, min_keep_arc))
+            if 0 < trim_idx < len(self._spine_pts) - 10:
+                self._spine_pts = self._spine_pts[trim_idx:]
+                shift = self._spine_arc[trim_idx]
+                self._spine_arc = self._spine_arc[trim_idx:] - shift
+                self._head_arc -= shift
+
+        # Update body centerline, head_pos, bias_pos, and pixel-locked crawl trail
+        self._body_points = self._sample_body_from_spine()
+        self._head_pos = self._body_points[0].copy()
+        self._bias_pos = self._head_pos.copy()
+        self._last_head_pos = self._head_pos.copy()
+        self._trail_points = self._extract_trail_points()
 
     def set_well_boundary(self, boundary) -> None:
         """Attach a physical PlateSpec well boundary and confine initial worm pose."""
@@ -460,8 +556,9 @@ class CelegansSim(SimBase):
         )
         self._head_pos[0], self._head_pos[1] = float(hx), float(hy)
         self._bias_pos[0], self._bias_pos[1] = float(bx), float(by)
-        self._body_points = self._compute_body()
-        self._trail_points = self._seed_initial_trail()
+        self._init_spine_from_pose()
+        self._body_points = self._sample_body_from_spine()
+        self._trail_points = self._extract_trail_points()
 
     def step_autonomous(self, dt: float | None = None):
         """Background dynamics — same as step."""
@@ -562,6 +659,7 @@ class CelegansSim(SimBase):
             self.viewport_width,
             self.viewport_height,
             trail_points=trail_arr,
+            pump_open=self._pump_open(),
         )
 
     def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
@@ -588,6 +686,7 @@ class CelegansSim(SimBase):
             return self._renderer.render_gfp(
                 self._body_points, self.worm_width,
                 x0, y0, scale, self.viewport_width, self.viewport_height,
+                pump_open=self._pump_open(),
             )
         if mode == 2:
             return self._renderer.render_mcherry(
@@ -599,6 +698,7 @@ class CelegansSim(SimBase):
             self._body_points, self.worm_width,
             x0, y0, scale, self.viewport_width, self.viewport_height,
             trail_points=trail_arr,
+            pump_open=self._pump_open(),
         )
 
     def _apply_defocus(self, img: np.ndarray) -> np.ndarray:
@@ -731,6 +831,7 @@ class CelegansSim(SimBase):
         self._bias_pos = self._head_pos.copy()
         self._heading = float(self.rng.uniform(0.0, 2.0 * np.pi))
         self._phase = 0.0
+        self._pump_phase = 0.0
         self._time = 0.0
         self._turn_rate = 0.0
         self._turn_timer = 0.0
@@ -750,8 +851,9 @@ class CelegansSim(SimBase):
         self.wave_amplitude = self._base_wave_amplitude
         self.wave_frequency = self._base_wave_frequency
         self._snap_count = 0
-        self._body_points = self._compute_body()
-        self._trail_points = self._seed_initial_trail()
+        self._init_spine_from_pose()
+        self._body_points = self._sample_body_from_spine()
+        self._trail_points = self._extract_trail_points()
 
     # ── Ground truth for grading ──
 
