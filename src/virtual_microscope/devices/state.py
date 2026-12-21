@@ -898,7 +898,7 @@ class RotationStageDevice(GenericStateDevice):
         })
 
     Backwards-compatible: state 0 (default) pushes ``angle_rad=0.0``
-    so the renderer hook short-circuits and all 34 backends without
+    so the renderer hook short-circuits and all 32 backends without
     a RotationStage in their cfg see no behavior change.
     """
 

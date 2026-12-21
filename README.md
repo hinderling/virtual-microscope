@@ -5,7 +5,7 @@
 A fully simulated microscope platform that generates realistic microscopy images — no hardware required. Each backend simulates a different biological specimen with brightfield, fluorescence, and specialty imaging modes, all compatible with the [pymmcore-plus](https://github.com/pymmcore-plus/pymmcore-plus) device interface. Samples can be perturbed via photo-activation (SLM), temperature shifts, and drug perfusion, making the platform suitable for testing and training closed-loop feedback workflows. See the minimal [feedback control notebook](examples/03_feedback_control.ipynb) for a quick example, or follow the full [NEUBIAS Smart Microscopy Feedback Photomanipulation](https://neubias.github.io/training-resources/smart_microscopy_photomanipulation/index.html) course (and [FARO](https://github.com/pertzlab/faro) for real hardware).
 
 ## Gallery
-**[See the full gallery and description of all 34 backends →](docs/gallery.md)** | **[Transmitted-light optics engine & modular microscopes →](docs/transmitted_optics.md)** | **[Multi-well plates & stitching →](docs/wellplates.md)**
+**[See the full gallery and description of all 32 backends →](docs/gallery.md)** | **[Transmitted-light optics engine & modular microscopes →](docs/transmitted_optics.md)** | **[Multi-well plates & stitching →](docs/wellplates.md)**
 
 <table>
   <tr>
@@ -106,17 +106,17 @@ The engine supports:
 ```python
 import numpy as np
 
-core, sim = load_backend("calcium")
+core, sim = load_backend("cardio")
 mask = np.zeros((512, 512), dtype=np.uint8)
 mask[200:300, 200:300] = 1             # illuminate a square region
-core.setSLMImage("SLM", mask)          # triggers calcium wave at target
+core.setSLMImage("SLM", mask)          # triggers optical pacing / calcium wave at target
 
 # The stimulation field decays exponentially over time
 ```
 
 ### Multi-well plates (SBS, Ibidi, `useq`, PyLabRobot)
 
-Any compatible microscopy backend (27 backends, see `list_wellplate_backends()`) can be mounted on a physical multi-well plate via `load_wellplate()`. Unobserved wells burn zero CPU (lazy clock + LRU cache), while each well spans a continuous multi-FOV arena for tiled scans and closed-loop tracking. See [Multi-Well Plates & Multi-FOV Acquisition](docs/wellplates.md) for plate adapters (`useq`, PyLabRobot, Ibidi) and a full-well stitching walkthrough:
+Any compatible microscopy backend (25 backends, see `list_wellplate_backends()`) can be mounted on a physical multi-well plate via `load_wellplate()`. Unobserved wells burn zero CPU (lazy clock + LRU cache), while each well spans a continuous multi-FOV arena for tiled scans and closed-loop tracking. See [Multi-Well Plates & Multi-FOV Acquisition](docs/wellplates.md) for plate adapters (`useq`, PyLabRobot, Ibidi) and a full-well stitching walkthrough:
 
 ```python
 import useq
@@ -149,7 +149,7 @@ core.setProperty("NewExperiment", "Action", "New")
 
 ## Backends
 
-Each of the 34 backends embeds rich documentation in its `BACKEND_INFO` dict (specimen, modality, experiment guide, device effects, key parameters). Access it programmatically:
+Each of the 32 backends embeds rich documentation in its `BACKEND_INFO` dict (specimen, modality, experiment guide, device effects, key parameters). Access it programmatically:
 
 ```python
 from virtual_microscope.backends import describe_backends
@@ -264,12 +264,12 @@ src/virtual_microscope/
 │   └── nuclear_texture.py       # Textured nuclear rendering
 ├── backends/
 │   ├── __init__.py              # load_backend(), list_backends(), describe_backends()
-│   ├── bacteria/                # one directory per backend (34 total)
+│   ├── bacteria/                # one directory per backend (32 total)
 │   │   ├── __init__.py          #   BACKEND_INFO + create_sim() + setup_bacteria()
 │   │   ├── sim.py               #   BacteriaSim(SimBase)
 │   │   ├── bacteria.cfg         #   device & channel config
 │   │   └── showcase.py          #   gallery image generator
-│   └── .../                     # 33 more backends
+│   └── .../                     # 31 more backends
 ├── devices/
 │   ├── sim_server.py            # SimServer: main pymmcore device adapter
 │   ├── new_experiment.py        # NewExperimentDevice: reset/recreate

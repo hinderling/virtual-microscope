@@ -1,5 +1,5 @@
 """Cross-backend verification of modular MicroscopeRig, unified transmitted optics,
-and FPbase spectral fluorescence mixing across all 34 virtual-microscope backends.
+and FPbase spectral fluorescence mixing across all 32 virtual-microscope backends.
 """
 
 from __future__ import annotations
@@ -38,17 +38,17 @@ def test_macro_backends_declare_instrument_class(backend_name: str, expected_cls
     assert mod.BACKEND_INFO.get("instrument_class") == expected_cls
 
 
-def test_all_31_compound_backends_modular_optics_and_spectral_mixing():
+def test_all_29_compound_backends_modular_optics_and_spectral_mixing():
     """Mount every compound-microscope backend onto ONE reusable inverted_widefield rig.
 
     Verifies:
-    - Clean hot-swap mounting across all 31 compound backends without reloading hardware.
+    - Clean hot-swap mounting across all 29 compound backends without reloading hardware.
     - All declared SampleFluorophore names exist in FPbase FLUOROPHORE_SPECTRA.
     - Transmitted-capable backends render distinct, finite Brightfield/Phase/DIC/Darkfield.
     - Matched epi channels produce bright fluorescence above the sCMOS noise floor.
     - Turning both EpiLED and TransmittedLED off yields realistic dark sCMOS read noise.
     """
-    assert len(COMPOUND_BACKENDS) == 31
+    assert len(COMPOUND_BACKENDS) == 29
     rig = MicroscopeRig.from_preset("inverted_widefield")
     core = rig.core
 

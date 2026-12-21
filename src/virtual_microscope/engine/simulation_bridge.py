@@ -697,7 +697,7 @@ class SimulationBridge:
             )
 
         # Backward compat: propagate to sim._stim_mask. Prefer the sim's
-        # own _handle_mask() if it has one (calcium / RD downsample to a
+        # own _handle_mask() if it has one (e.g. reaction_diffusion downsamples to a
         # coarse PDE grid, otherwise step_autonomous() blows up with a
         # shape-mismatch broadcast error). Fall back to raw_mask for
         # backends that just want the world-resolution mask as-is.

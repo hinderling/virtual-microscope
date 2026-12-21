@@ -107,39 +107,7 @@ def test_wound_healing_direct_apply_slm_mask_and_scratch_mode():
     assert sim_c.get_wound_area() > 1500.0
 
 
-# ── 2. viability: dense 20x monolayer + toxicity perfusion ──────────────────
-
-
-def test_viability_dense_monolayer_and_cytotoxic_perfusion():
-    """Viability defaults to a dense 20x monolayer with crisp Calcein/PI separation
-    and responds smoothly to cytotoxic drug perfusion."""
-    from virtual_microscope.backends.viability import BACKEND_INFO, setup_viability
-
-    assert "Perfusion" in BACKEND_INFO["device_effects"]
-    core, sim = setup_viability(seed=11, realtime=False)
-    assert sim.n_cells >= 160, f"Expected dense 20x monolayer (>=160 cells), got {sim.n_cells}"
-
-    st0 = sim.get_viability_state()
-    assert 0.80 <= st0["live_fraction"] <= 0.95
-    assert st0["n_dead"] > 0 and st0["n_alive"] > 120
-
-    core.setConfig("Channel", "calcein-channel")
-    cal0 = core.snap()
-    core.setConfig("Channel", "pi-channel")
-    pi0 = core.snap()
-    assert cal0.shape == (512, 512) and pi0.shape == (512, 512)
-    assert float(np.percentile(cal0, 95)) > 110.0
-    assert float(pi0.max()) > 130.0
-
-    # Cytotoxic drug perfusion (Perfusion=4 -> Drug) kills cells progressively
-    core.setState("Perfusion", 4)
-    for _ in range(20):
-        sim.step(dt=1.0)
-    st1 = sim.get_viability_state()
-    assert st1["live_fraction"] < st0["live_fraction"] - 0.15
-
-
-# ── 3. fucci: dense confluent monolayer + true homeostatic steady state ─────
+# ── 2. fucci: dense confluent monolayer + true homeostatic steady state ─────
 
 
 def test_fucci_dense_homeostatic_steady_state_past_t200():
@@ -252,12 +220,12 @@ def test_stress_granule_guaranteed_reversible_repeatable_cycles(trigger_mode: st
         )
 
 
-# ── 6. Showcase smoke tests for all 5 reworked backends ─────────────────────
+# ── 5. Showcase smoke tests for all 4 reworked backends ─────────────────────
 
 
 @pytest.mark.parametrize(
     "backend",
-    ["wound_healing", "viability", "fucci", "fish", "stress_granule"],
+    ["wound_healing", "fucci", "fish", "stress_granule"],
 )
 def test_reworked_showcases_return_four_512_rgb_panels(backend: str):
     import importlib

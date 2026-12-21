@@ -895,7 +895,7 @@ class SimBase(ModularOpticsMixin, ABC):
         Returns 0.0 when no RotationStage device is registered (the common
         case) or when the device is at state 0 ("0"). The renderer hook
         short-circuits on |angle| < 1e-6, so this is backwards-compatible
-        across all 34 backends.
+        across all 32 backends.
 
         The RotationStageDevice pushes the parsed angle at the
         ``angle_rad`` key alongside ``state``/``label`` on every state
@@ -1070,7 +1070,7 @@ class SimBase(ModularOpticsMixin, ABC):
         follow-up wakeup; until those backends opt in, the
         RotationStage is only wired on voronoi.
 
-        No-op when angle ~ 0 so all 34 backends without a RotationStage
+        No-op when angle ~ 0 so all 32 backends without a RotationStage
         device see byte-equivalent behavior.
         """
         angle_rad = self._active_rotation_angle_rad()
@@ -1344,7 +1344,7 @@ class SimBase(ModularOpticsMixin, ABC):
         device is registered (the common case — most backends don't
         have one) or when the device is at state 0 ("Off"). The
         renderer hook short-circuits on the zero vector, so this is
-        backwards-compatible across all 34 backends.
+        backwards-compatible across all 32 backends.
 
         The OffAxisLEDDevice pushes the parsed unit-vector at the
         ``direction`` key alongside ``state``/``label`` on every state

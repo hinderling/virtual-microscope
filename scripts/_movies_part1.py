@@ -1,7 +1,7 @@
-"""Showcase movie recipes (part 1 of 3): 13 backends.
+"""Showcase movie recipes (part 1 of 3): 12 backends.
 
 Backends:
-    bacteria, blood_smear, calcium, cardio, celegans, cleavage_furrow,
+    bacteria, blood_smear, cardio, celegans, cleavage_furrow,
     colony_counter, dictyostelium, erk_ktr, fibroblast, fish,
     fucci, gel_doc.
 
@@ -228,80 +228,7 @@ def movie_blood_smear(seed: int = 0) -> list[np.ndarray]:
     return frames
 
 
-# ── 3. calcium ───────────────────────────────────────────────────────────────
-
-def _calcium_gcamp_lut(img: np.ndarray) -> np.ndarray:
-    """Photorealistic emerald-GFP LUT with highlight warmth (from calcium/showcase.py)."""
-    g = img[:, :, 0] if img.ndim == 3 else img
-    v = g.astype(np.float32) * (1.0 / 255.0)
-    v3 = v * v * v
-    out = np.empty((*v.shape, 3), dtype=np.uint8)
-    out[..., 0] = np.clip((0.08 * v + 0.22 * v3) * 255.0, 0.0, 255.0).astype(np.uint8)
-    out[..., 1] = np.clip(v * 255.0, 0.0, 255.0).astype(np.uint8)
-    out[..., 2] = np.clip((0.20 * v + 0.16 * v3) * 255.0, 0.0, 255.0).astype(np.uint8)
-    return out
-
-
-def movie_calcium(seed: int = 0) -> list[np.ndarray]:
-    """Epithelial monolayer with SLM-triggered propagating GCaMP6f calcium waves."""
-    from virtual_microscope.backends.calcium import create_sim
-
-    stop_realtime_engine()
-    sim = create_sim(grid_size=512, n_sources=0, n_cells=200, seed=seed, internal_scale=4)
-    sim.auto_step = False
-    sim.current_objectiv = 10
-    sim._dof = sim._dof_table.get(10, 6.0)
-
-    # Static cobblestone phase-contrast and E-cadherin junction references
-    bf_static = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0))
-    ecad_raw = snap_mode(sim, mode=2, exposure=55.0, intensity=1.0)
-    ecad_rgb = _linear_lut(ecad_raw, (255.0, 108.0, 42.0))
-    backdrop = np.clip(
-        bf_static.astype(np.float32) * 0.22 + ecad_rgb.astype(np.float32) * 0.20,
-        0.0,
-        255.0,
-    ).astype(np.uint8)
-
-    # SLM masks for two staggered optogenetic calcium-wave triggers that collide & annihilate
-    mask1 = np.zeros((512, 512), dtype=np.uint8)
-    cv2.circle(mask1, (150, 185), 26, 255, -1)
-    mask2 = np.zeros((512, 512), dtype=np.uint8)
-    cv2.circle(mask2, (375, 345), 26, 255, -1)
-    mask_off = np.zeros((512, 512), dtype=np.uint8)
-
-    n_frames = 96
-    frames: list[np.ndarray] = []
-    for i in range(n_frames):
-        # Fire SLM pulse #1 at frames 6-8, pulse #2 at opposite corner at frames 34-36
-        if 6 <= i <= 8:
-            sim._handle_mask(mask1)
-        elif 34 <= i <= 36:
-            sim._handle_mask(mask2)
-        else:
-            sim._handle_mask(mask_off)
-
-        if i > 0:
-            sim.step(dt=0.11)
-
-        alpha = smoothstep(8, 20, i)
-        if alpha <= 0.0:
-            bf_now = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0))
-            frames.append(bf_now)
-            continue
-
-        gcamp = snap_mode(sim, mode=1, exposure=55.0, intensity=1.0)
-        gcamp_rgb = _calcium_gcamp_lut(gcamp)
-        comp = screen_merge(backdrop, gcamp_rgb)
-        if alpha < 1.0:
-            bf_now = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0))
-            frames.append(crossfade(bf_now, comp, alpha))
-        else:
-            frames.append(comp)
-
-    return frames
-
-
-# ── 4. cardio ────────────────────────────────────────────────────────────────
+# ── 3. cardio ────────────────────────────────────────────────────────────────
 
 def movie_cardio(seed: int = 0) -> list[np.ndarray]:
     """20x swirling iPSC-cardiomyocyte syncytium beating rhythmically.
@@ -946,7 +873,6 @@ def movie_erk_ktr(seed: int = 0) -> list[np.ndarray]:
 RECIPES = {
     "bacteria": movie_bacteria,
     "blood_smear": movie_blood_smear,
-    "calcium": movie_calcium,
     "cardio": movie_cardio,
     "celegans": movie_celegans,
     "cleavage_furrow": movie_cleavage_furrow,

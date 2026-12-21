@@ -30,7 +30,7 @@ def _mad(a: np.ndarray, b: np.ndarray) -> float:
 
 @pytest.mark.parametrize(
     "backend_name",
-    ["lipid_droplet", "voronoi", "fucci", "calcium", "cardio", "reaction_diffusion"],
+    ["lipid_droplet", "voronoi", "fucci", "cardio", "reaction_diffusion"],
 )
 def test_tiling_monolayers_pan_at_10x(backend_name: str):
     """Mirror- and toroidal-tiling monolayers pan smoothly at 10x without clamping."""

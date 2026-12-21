@@ -302,7 +302,7 @@ class TestWellPlateEcologyAndStability:
     def test_fast_catchup_no_ui_stall_and_mito_clock_sync(self):
         import time
 
-        for backend in ("calcium", "reaction_diffusion", "viability", "stress_granule", "lipid_droplet", "wound_healing"):
+        for backend in ("reaction_diffusion", "stress_granule", "lipid_droplet", "wound_healing"):
             plate = WellPlateBridge(backend, plate="96-well", seed=7)
             plate.step(600.0)
             t0 = time.perf_counter()
@@ -386,7 +386,7 @@ class TestWellPlateEcologyAndStability:
         assert img_rim[:, :100].mean() > img_rim[:, -100:].mean() + 20.0
 
     def test_tiling_monolayers_pan_at_10x_and_zero_seam_jump_at_20x(self):
-        for backend in ("voronoi", "calcium", "cardio", "reaction_diffusion"):
+        for backend in ("voronoi", "cardio", "reaction_diffusion"):
             core, plate = load_wellplate(backend, plate="96-well", seed=9, realtime=False)
             wx, wy = plate.well_center("A1")
 

@@ -409,41 +409,7 @@ def movie_stress_granule(seed: int = 0) -> list[np.ndarray]:
     return frames
 
 
-# ── 8. viability ─────────────────────────────────────────────────────────────
-
-def movie_viability(seed: int = 0) -> list[np.ndarray]:
-    """Dense 220-cell cytotoxic drug perfusion (Perfusion=4): Calcein-AM (green) -> amber -> EthD-1 (red)."""
-    from virtual_microscope.backends.viability import create_sim
-
-    sim = create_sim(n_cells=220, seed=seed, live_fraction=0.92)
-    info = sim.enable_viability_staining(live_fraction=0.92, rng_seed=seed + 1000)
-    calcein_mode = info["calcein_mode_id"]
-    pi_mode = info["pi_mode_id"]
-
-    sim.current_objectiv = 10
-    sim._dof = sim._dof_table.get(10, 6.0)
-
-    n_frames = 96
-    frames: list[np.ndarray] = []
-    for i in range(n_frames):
-        # Brief healthy baseline (frames 0..7), then perfuse cytotoxic drug
-        if i == 8:
-            sim.state_devices["Perfusion"] = {"state": "4", "label": "Drug"}
-
-        cal = snap_mode(sim, mode=calcein_mode, exposure=50.0)
-        pi = snap_mode(sim, mode=pi_mode, exposure=55.0)
-
-        cal_rgb = _lut_fixed(cal, (14.0, 245.0, 26.0), lo=2.0, hi=218.0, gamma=0.95)
-        pi_rgb = _lut_fixed(pi, (255.0, 26.0, 14.0), lo=1.5, hi=205.0, gamma=0.92)
-        # Additive merge makes transitioning dual-stained cells glow vivid amber/orange
-        frames.append(screen_merge(cal_rgb, pi_rgb))
-
-        sim.step(dt=0.16)
-
-    return frames
-
-
-# ── 9. volvox ────────────────────────────────────────────────────────────────
+# ── 8. volvox ────────────────────────────────────────────────────────────────
 
 def movie_volvox(seed: int = 0) -> list[np.ndarray]:
     """20x tumbling 3D-rolling Volvox carteri: brightfield -> Chlorophyll + Pherophorin ECM."""
@@ -724,7 +690,6 @@ RECIPES = {
     "spheroid": movie_spheroid,
     "spt": movie_spt,
     "stress_granule": movie_stress_granule,
-    "viability": movie_viability,
     "volvox": movie_volvox,
     "voronoi": movie_voronoi,
     "wound_healing": movie_wound_healing,

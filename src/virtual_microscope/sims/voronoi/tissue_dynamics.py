@@ -314,8 +314,8 @@ class DynamicVoronoiSim(VoronoiSim):
         self.exclude_ghosts_from_voronoi = False
 
         # Default modality profiles for the entire DynamicVoronoiSim
-        # family (voronoi-itself, fucci, fish, lipid_droplet, lysosome,
-        # stress_granule, viability, wound_healing). Subclasses can
+        # family (voronoi-itself, fucci, fish, lipid_droplet,
+        # stress_granule, wound_healing). Subclasses can
         # override by re-calling _register_modality_profiles() with
         # biology-specific channel allow-lists. Default keeps the
         # asymmetric scout/confocal/sted set; STED locks to mScarlet3
@@ -2066,8 +2066,8 @@ class DynamicVoronoiSim(VoronoiSim):
             self._apply_translocation(eff_chunk)
 
             # Sub-chunk lightweight FUCCI cell-cycle hooks at <= 4.0 so short M-phase is
-            # never skipped; run other reporter hooks (lipid_droplet, stress_granule,
-            # viability) once per chunk to keep 600s catch-up under ~200 ms.
+            # never skipped; run other reporter hooks (lipid_droplet, stress_granule)
+            # once per chunk to keep 600s catch-up under ~200 ms.
             if self._step_hooks:
                 if getattr(self, "_fucci_enabled", False):
                     n_h = min(10, max(1, int(np.ceil(eff_chunk / 4.0))))

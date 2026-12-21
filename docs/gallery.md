@@ -1,6 +1,6 @@
 # Virtual Microscope — Backend Gallery
 
-Showcase images and short descriptions for **34** backends. Run `python scripts/generate_movies.py` locally to render showcase MP4 movies.
+Showcase images and short descriptions for **32** backends. Run `python scripts/generate_movies.py` locally to render showcase MP4 movies.
 
 Dynamics: ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![static](https://img.shields.io/badge/static-CBCBCC)
 Available imaging channels: ![channel](https://img.shields.io/badge/channel-ADD3FF)
@@ -37,22 +37,6 @@ Simulates a stained peripheral blood smear with RBCs, WBCs, and platelets. Suppo
 **Experiment guide:** A fixed, stained peripheral blood smear. Navigate the slide to find RBCs, WBCs (neutrophils, lymphocytes, monocytes), and platelets. Switch between composite Wright-Giemsa view and auxiliary channels highlighting nuclei or membranes. Useful for training automated differential white-cell counters and detecting abnormal morphologies.
 
 **Parameters:** `n_rbc` (Red blood cell count (default 800)) · `n_wbc` (White blood cell count (default 15)) · `abnormal_rbc` (Dict of abnormality fractions (e.g. sickle, target)) · `rouleaux_fraction` (Fraction of RBCs in rouleaux stacks (default 0.0))
-
-## calcium
-
-*Epithelial monolayer with GCaMP calcium reporter — Phase-contrast + epifluorescence*
-
-Simulates calcium wave propagation across an epithelial cell monolayer. Features GCaMP reporter with SLM-triggered stimulation and temperature control.
-
-<p style="display:flex;gap:4px"><img src="gallery/frames/calcium_01.png" width="24%"> <img src="gallery/frames/calcium_02.png" width="24%"> <img src="gallery/frames/calcium_03.png" width="24%"> <img src="gallery/frames/calcium_04.png" width="24%"></p>
-
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![GCaMP](https://img.shields.io/badge/GCaMP-ADD3FF) ![E-cadherin](https://img.shields.io/badge/E--cadherin-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![SLM-Mode](https://img.shields.io/badge/SLM--Mode-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Reset](https://img.shields.io/badge/Reset-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
-
-**Experiment guide:** Observe calcium wave propagation across a cell monolayer using the GCaMP fluorescent reporter. Use SLM masks to trigger calcium release at specific locations and watch the wave spread through gap junctions. Switch SLM-Mode between stimulation and spatial-filter illumination. Temperature modulates wave speed and excitability.
-
-**Devices:** SLM — Triggers calcium release in illuminated cells, initiating a propagating wave | SLM-Mode — Toggles between optogenetic stimulation and spatial-filter illumination | Temperature — Higher temperature increases wave speed and cell excitability
-
-**Parameters:** `n_cells` (Number of cells in the monolayer (default 200)) · `grid_size` (Simulation grid size in pixels (default 512)) · `Du` (Calcium diffusion coefficient (default 5.0))
 
 ## cardio
 
@@ -456,22 +440,6 @@ Simulates crisp 60x high-NA G3BP1-GFP stress granule assembly and guaranteed rev
 **Devices:** Temperature — Heat shock (>=42 C) induces rapid stress granule assembly; returning to <=37 C smoothly dissolves all granules back to diffuse baseline | Perfusion — States 'Drug' (4) / 'Drug_B' (5) deliver arsenite/oxidative stressors inducing assembly; 'Off' (0) / 'Medium' (1) / 'Wash' (2) washes out stressor for full baseline recovery | Fluidics — Reagents 'drug_A'/'drug_B' induce assembly; 'buffer'/'wash' triggers full reversible dissolution | SLM — Triggers localised stress granule assembly strictly in illuminated cells; clearing mask allows local recovery
 
 **Parameters:** `n_cells` (Number of cells (default 40)) · `formation_rate` (Stress granule formation rate (default 0.42)) · `dissolution_rate` (Stress granule dissolution rate on washout/37C recovery (default 0.09)) · `max_foci_per_cell` (Saturation cap per cell (default 28))
-
-## viability
-
-*Dense 20x epithelial monolayer with Calcein-AM / EthD-1 live/dead staining — Phase-contrast + epifluorescence*
-
-Simulates a dense 20x epithelial monolayer with Live/Dead viability staining: Calcein-AM (live green cytoplasm with perinuclear heterogeneity and crisp intercellular borders) and Ethidium homodimer-1 / PI (compact glowing red-orange dead nuclei). Supports cytotoxic drug perfusion and thermal cytotoxicity.
-
-<p style="display:flex;gap:4px"><img src="gallery/frames/viability_01.png" width="24%"> <img src="gallery/frames/viability_02.png" width="24%"> <img src="gallery/frames/viability_03.png" width="24%"> <img src="gallery/frames/viability_04.png" width="24%"></p>
-
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![calcein-channel](https://img.shields.io/badge/calcein--channel-ADD3FF) ![pi-channel](https://img.shields.io/badge/pi--channel-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Fluidics](https://img.shields.io/badge/Fluidics-DBC8FF) ![Reset](https://img.shields.io/badge/Reset-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
-
-**Experiment guide:** Assess cell viability in a dense 20x epithelial monolayer using Calcein-AM ('calcein-channel', live emerald-green cytoplasm) and Ethidium homodimer-1 / PI ('pi-channel', compact glowing red-orange dead nuclei). Start at baseline viability (default live_fraction=0.88), then induce dose/time-dependent cytotoxicity via Perfusion ('Drug' state 4 or 'Drug_B' state 5), Fluidics ('drug_A'/'drug_B'), thermal stress (Temperature >= 45 C), or sim.set_cytotoxic_drug(True, hazard_rate=0.08). Switch Perfusion back to 'Off'/'Medium'/'Wash' to halt ongoing killing, and query sim.get_viability_state() for ground-truth live/dead/dying counts.
-
-**Devices:** Temperature — Physiological 37 C preserves viability; extreme heat (>=45 C) induces progressive cell death | Perfusion — States 'Drug' (4) and 'Drug_B' (5) perfuse cytotoxic agents causing Calcein leakage and PI nuclear uptake; 'Off'/'Medium'/'Wash' halts toxicity | Fluidics — Reagents 'drug_A'/'drug_B' deliver cytotoxic stress; 'buffer'/'wash' clears drug
-
-**Parameters:** `n_cells` (Number of cells in the dense 20x monolayer (default 190)) · `live_fraction` (Initial fraction of live cells at baseline (default 0.88))
 
 ## volvox
 

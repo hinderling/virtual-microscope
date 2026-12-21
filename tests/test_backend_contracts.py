@@ -1,10 +1,10 @@
-"""Automated contract tests enforcing consistency across all 34 backends.
+"""Automated contract tests enforcing consistency across all 32 backends.
 
 Catches metadata, ``.cfg``, ``.sim.json``, fluorophore, reset-device,
 wellplate-support, and stale-reference drift on every test run.
 
 Sims are instantiated once per module via a lightweight cache so the full
-suite across all 34 backends runs in ~10–15 seconds without snapping heavy
+suite across all 32 backends runs in ~10–15 seconds without snapping heavy
 3D frames.
 """
 
@@ -89,7 +89,6 @@ VORONOI_EXTENSION_BACKENDS: tuple[str, ...] = (
     "fish",
     "lipid_droplet",
     "stress_granule",
-    "viability",
     "wound_healing",
 )
 
@@ -100,6 +99,10 @@ DELETED_BACKEND_IDENTIFIERS: tuple[str, ...] = (
     "lysosome",
     "hematocytometer",
     "spectrograph",
+    "CalciumSim",
+    "ViabilitySim",
+    "setup_calcium",
+    "setup_viability",
 )
 
 
@@ -401,8 +404,6 @@ def test_voronoi_extensions_active_from_create_sim(backend: str):
     elif backend == "stress_granule":
         assert "granule" in extra_names
         assert len(getattr(sim, "_step_hooks", [])) >= 1
-    elif backend == "viability":
-        assert {"calcein", "pi"}.issubset(extra_names)
     elif backend == "wound_healing":
         assert getattr(sim, "wound_region", None) is not None
         assert getattr(sim, "_wound_mask", None) is not None
@@ -475,7 +476,7 @@ def test_reset_device_snaps_back_to_zero_for_consecutive_resets():
 
 def test_unsupported_wellplate_backends_matches_declarative_metadata():
     """UNSUPPORTED_WELLPLATE_BACKENDS matches declarative wellplate_supported /
-    instrument_class across all 34 backends."""
+    instrument_class across all 32 backends."""
     expected_unsupported: set[str] = set()
     for name in ALL_BACKENDS:
         info = _import_backend(name).BACKEND_INFO

@@ -1,10 +1,10 @@
 # Multi-Well Plates & Multi-FOV Acquisition
 
-`WellPlateBridge` mounts any compatible microscopy backend (27 backends, listed by `list_wellplate_backends()`) onto a physical multi-well plate or chambered coverslip. Every well runs as an independent biological simulation with its own deterministic seed, optional condition overrides (drugs, densities, mutants), a continuous multi-FOV arena, and physical well walls.
+`WellPlateBridge` mounts any compatible microscopy backend (25 backends, listed by `list_wellplate_backends()`) onto a physical multi-well plate or chambered coverslip. Every well runs as an independent biological simulation with its own deterministic seed, optional condition overrides (drugs, densities, mutants), a continuous multi-FOV arena, and physical well walls.
 
 ![Multi-well plate geometry, lazy WellPlateBridge execution, and 2x2 live/dead viability dose-response screen](wellplates/plate_abstract.png)
 
-*Left: `PlateSpec` physical layouts (96-well SBS, 384-well via PyLabRobot or `useq`, and Ibidi chambered slides). Right: 2x2 viability dose-response screen (`viability` backend, Calcein-AM live green and PI dead red) imaged across wells A1 to B2 while the remaining 92 unobserved wells use 0% CPU.*
+*Left: `PlateSpec` physical layouts (96-well SBS, 384-well via PyLabRobot or `useq`, and Ibidi chambered slides). Right: 2x2 live/dead viability dose-response screen (Calcein-AM live green and PI dead red) imaged across wells A1 to B2 while the remaining 92 unobserved wells use 0% CPU.*
 
 ---
 
@@ -54,13 +54,13 @@ plan = useq.WellPlatePlan(
 )
 
 core, plate = load_wellplate(
-    "viability",
+    "spheroid",
     plate=plan,
     well_conditions={
-        "A1": {"live_fraction": 0.96},  # Control
-        "A2": {"live_fraction": 0.68},  # Low dose
-        "B1": {"live_fraction": 0.35},  # Mid dose
-        "B2": {"live_fraction": 0.08},  # High dose
+        "A1": {"necrotic_fraction": 0.15},  # Control
+        "A2": {"necrotic_fraction": 0.35},  # Low dose
+        "B1": {"necrotic_fraction": 0.55},  # Mid dose
+        "B2": {"necrotic_fraction": 0.80},  # High dose
     },
     seed=42,
 )
@@ -68,8 +68,8 @@ core, plate = load_wellplate(
 seq = useq.MDASequence(
     stage_positions=plan,
     channels=[
-        {"config": "calcein-channel", "exposure": 60.0},
-        {"config": "pi-channel", "exposure": 60.0},
+        {"config": "Calcein-AM", "exposure": 60.0},
+        {"config": "propidium-iodide", "exposure": 60.0},
     ],
 )
 core.mda.run(seq)
@@ -163,4 +163,4 @@ for ch, items in tiles.items():
 
 ## Compatible Backends
 
-Call `list_wellplate_backends()` to list all 27 supported backends (cell monolayers, motile cultures, microbes, organoids/spheroids, and whole organisms). The 7 non-wellplate backends (`plate_reader`, `gel_doc`, `colony_counter`, `blood_smear`, `histology`, `microfluidics`, `plant_cell`) represent macro instruments, glass slides, or microfluidic chips and raise a `ValueError` if passed to `load_wellplate()`.
+Call `list_wellplate_backends()` to list all 25 supported backends (cell monolayers, motile cultures, microbes, organoids/spheroids, and whole organisms). The 7 non-wellplate backends (`plate_reader`, `gel_doc`, `colony_counter`, `blood_smear`, `histology`, `microfluidics`, `plant_cell`) represent macro instruments, glass slides, or microfluidic chips and raise a `ValueError` if passed to `load_wellplate()`.
