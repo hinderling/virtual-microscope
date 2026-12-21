@@ -91,7 +91,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     """
     from virtual_microscope.backends.dictyostelium import create_sim
 
-    sim = create_sim(n_cells=420, n_pacemakers=3, seed=seed, pulse_period=10)
+    sim = create_sim(n_cells=560, n_pacemakers=3, seed=seed, pulse_period=10)
     sim.auto_step = False
 
     # Advance to lush multi-arm spiral & concentric target wave propagation (t=28)

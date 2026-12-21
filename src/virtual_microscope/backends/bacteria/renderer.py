@@ -226,19 +226,19 @@ def _arc_point(
 class BacteriaRenderer:
     """Photorealistic viewport-space renderer for E. coli microscopy."""
 
-    # Phase-contrast optical constants (authentic 100x agarose pad)
-    PHASE_BG = 146.0              # smooth medium neutral gray (~136-142 after vignette)
-    PHASE_BODY_DARK = 98.0        # optical-path darkening at full T=1
-    PHASE_SHADEOFF = 21.0         # Zernike interior shade-off (rim darker than center)
-    PHASE_HALO_TIGHT = 165.0      # crisp narrow luminous halo hugging cell flanks
-    PHASE_HALO_WIDE = 68.0        # gentle outer bright halo decay
-    PHASE_TEX_AMP = 2.0           # subtle agarose pad organic shading
-    PHASE_CYTO_TEX = 7.5          # mottled intracellular cytoplasmic texture
+    # Phase-contrast optical constants (authentic 100x agarose pad matching real E. coli)
+    PHASE_BG = 144.0              # smooth medium neutral gray (~134-140 after vignette)
+    PHASE_BODY_DARK = 96.0        # optical-path darkening at full T=1
+    PHASE_SHADEOFF = 26.0         # Zernike interior shade-off (rim darker than center)
+    PHASE_HALO_TIGHT = 195.0      # crisp narrow luminous halo hugging cell flanks & clefts
+    PHASE_HALO_WIDE = 62.0        # gentle outer bright halo decay
+    PHASE_TEX_AMP = 2.6           # subtle agarose pad organic shading
+    PHASE_CYTO_TEX = 11.5         # mottled intracellular cytoplasmic phase texture
 
     # Fluorescence constants (clean velvety dark sCMOS baseline)
-    GFP_BG = 3.0
-    GFP_PEAK = 185.0
-    GFP_GLOW = 0.16
+    GFP_BG = 4.0
+    GFP_PEAK = 182.0
+    GFP_GLOW = 0.18
 
     DAPI_BG = 2.4
     DAPI_CYTO_SILHOUETTE = 20.0   # faint cell outline revealing dark poles
@@ -347,9 +347,9 @@ class BacteriaRenderer:
             sweep = base_curv * (L_w / 4.0)
             n_septa = 0
             div_prog = sim._division_progress(idx)
-            if div_prog > 0.52:
-                t = (div_prog - 0.52) / 0.48
-                pinch = 0.36 * (t * t * (3.0 - 2.0 * t))
+            if div_prog > 0.44:
+                t = (div_prog - 0.44) / 0.56
+                pinch = 0.44 * (t * t * (3.0 - 2.0 * t))
             else:
                 pinch = 0.0
             n_body = 9 if (pinch > 0.01 or abs(sweep) > 0.03) else 2
@@ -423,16 +423,21 @@ class BacteriaRenderer:
         if len(vis) == 0:
             return img
 
-        # 4. Batched optical-path thickness shells + shade-off + septa
+        # 4. Batched optical-path thickness shells + per-cell density + shade-off + septa
         outer_polys: list[np.ndarray] = []
+        outer_vals: list[int] = []
         mid_polys: list[np.ndarray] = []
+        mid_vals: list[int] = []
         core_polys: list[np.ndarray] = []
+        core_vals: list[int] = []
         ghost_polys: list[np.ndarray] = []
         septum = np.zeros((h, w), dtype=np.uint8)
+        cell_rim = np.zeros((h, w), dtype=np.uint8)
         has_septum = False
 
         n_cap = 7 if scale >= 3.0 else 4
         cap_r, cap_l = self._cap_cache[n_cap]
+        p_dens = getattr(sim, "_phase_density", None)
 
         for idx in vis:
             ii = int(idx)
@@ -447,20 +452,26 @@ class BacteriaRenderer:
                 ghost_polys.append(pts_o)
                 continue
 
+            dens = float(p_dens[ii]) if (p_dens is not None and ii < len(p_dens)) else 1.0
+            d_u8 = int(np.clip(round(dens * 212.0), 130, 255))
+
             outer_polys.append(pts_o)
+            outer_vals.append(d_u8)
             if hw >= 1.1:
                 mid_polys.append(
                     _poly_from_spine(sx, sy, ang, nx, ny, p_env, r0, 0.78, 0.16 * r0, cap_r, cap_l)
                 )
+                mid_vals.append(d_u8)
             if hw >= 1.6:
                 core_polys.append(
                     _poly_from_spine(sx, sy, ang, nx, ny, p_env, r0, 0.50, 0.36 * r0, cap_r, cap_l)
                 )
+                core_vals.append(d_u8)
 
             div_prog = sim._division_progress(ii)
-            if div_prog > 0.58 and hw >= 1.4:
+            if div_prog > 0.48 and hw >= 1.4:
                 has_septum = True
-                strength = min(1.0, (div_prog - 0.58) / 0.42)
+                strength = min(1.0, (div_prog - 0.48) / 0.52)
                 perp = angle + 0.5 * np.pi
                 span = hw * (1.0 - 0.12 * pinch)
                 p0 = (
@@ -471,7 +482,7 @@ class BacteriaRenderer:
                     int(round((cx + np.cos(perp) * span) * _SUBPIX_MULT)),
                     int(round((cy + np.sin(perp) * span) * _SUBPIX_MULT)),
                 )
-                thick = max(1, int(round(0.20 * scale * (0.6 + 0.5 * strength))))
+                thick = max(1, int(round(0.22 * scale * (0.65 + 0.55 * strength))))
                 cv2.line(
                     septum, p0, p1, int(round(255 * strength)),
                     thick, lineType=cv2.LINE_AA, shift=_SUBPIX_SHIFT,
@@ -500,22 +511,29 @@ class BacteriaRenderer:
         T_mid = np.zeros((h, w), dtype=np.uint8)
         T_core = np.zeros((h, w), dtype=np.uint8)
         if outer_polys:
-            cv2.fillPoly(T_outer, outer_polys, 255, lineType=cv2.LINE_AA, shift=_SUBPIX_SHIFT)
+            _paint_batched(T_outer, outer_polys, outer_vals, n_bins=18)
+            # Crisp thin bright phase cleft along every rod boundary (separates touching palisades)
+            cleft_th = max(1, int(round(0.16 * scale)))
+            cv2.polylines(
+                cell_rim, outer_polys, True, 255, thickness=cleft_th,
+                lineType=cv2.LINE_AA, shift=_SUBPIX_SHIFT,
+            )
         if mid_polys:
-            cv2.fillPoly(T_mid, mid_polys, 255, lineType=cv2.LINE_AA, shift=_SUBPIX_SHIFT)
+            _paint_batched(T_mid, mid_polys, mid_vals, n_bins=18)
         if core_polys:
-            cv2.fillPoly(T_core, core_polys, 255, lineType=cv2.LINE_AA, shift=_SUBPIX_SHIFT)
+            _paint_batched(T_core, core_polys, core_vals, n_bins=18)
 
         T = (
-            0.52 * (T_outer.astype(np.float32) / 255.0)
-            + 0.30 * (T_mid.astype(np.float32) / 255.0)
-            + 0.18 * (T_core.astype(np.float32) / 255.0)
+            0.52 * (T_outer.astype(np.float32) / 212.0)
+            + 0.30 * (T_mid.astype(np.float32) / 212.0)
+            + 0.18 * (T_core.astype(np.float32) / 212.0)
         )
         T = fast_blur(T, max(0.32, 0.13 * scale))
 
+        sep_f = None
         if has_septum:
-            sep_f = fast_blur(septum.astype(np.float32) / 255.0, max(0.35, 0.14 * scale))
-            T = np.clip(T - 0.45 * sep_f * T, 0.0, 1.0)
+            sep_f = fast_blur(septum.astype(np.float32) / 255.0, max(0.32, 0.13 * scale))
+            T = np.clip(T - 0.56 * sep_f * T, 0.0, 1.35)
 
         if ghost_polys:
             ghost = np.zeros((h, w), dtype=np.uint8)
@@ -524,25 +542,32 @@ class BacteriaRenderer:
             T = np.maximum(T, 0.16 * ghost_f)
 
         # Shade-off (dark outer envelope, subtly lighter mottled interior)
-        S = fast_blur(T_core.astype(np.float32) / 255.0, max(0.45, 0.22 * scale))
+        S = fast_blur(T_core.astype(np.float32) / 212.0, max(0.45, 0.22 * scale))
         if scale >= 2.0:
             cyto_tex = self._sample_tile(
                 self._cyto_tile, self._cyto_cache, ox, oy, scale, h, w
             )
-            interior_mod = self.PHASE_SHADEOFF * S + self.PHASE_CYTO_TEX * cyto_tex * T
+            interior_mod = self.PHASE_SHADEOFF * S + self.PHASE_CYTO_TEX * cyto_tex * np.minimum(T, 1.0)
         else:
             interior_mod = self.PHASE_SHADEOFF * S
 
         # 5. Zernike phase-contrast optical-path gradient halo: blur(T) - T
-        halo_tight = np.clip(fast_blur(T, 0.50 * scale) - T, 0.0, None)
-        halo_wide = np.clip(fast_blur(T, 1.18 * scale) - T, 0.0, None)
+        # Plus crisp bright boundary cleft between closely packed palisade neighbors
+        halo_tight = np.clip(fast_blur(T, 0.44 * scale) - T, 0.0, None)
+        halo_wide = np.clip(fast_blur(T, 1.12 * scale) - T, 0.0, None)
+        rim_f = fast_blur(cell_rim.astype(np.float32) / 255.0, max(0.32, 0.13 * scale))
+        # Cleft brightens right along exterior/contact boundary without washing out cell core
+        cleft_bright = rim_f * np.clip(1.05 - 0.85 * S, 0.0, 1.0)
 
         img += (
             -self.PHASE_BODY_DARK * T
             + interior_mod
             + self.PHASE_HALO_TIGHT * halo_tight
             + self.PHASE_HALO_WIDE * halo_wide
+            + 26.0 * cleft_bright
         )
+        if sep_f is not None:
+            img += 24.0 * sep_f * np.clip(T * 1.4, 0.0, 1.0)
         return np.clip(img, 0.0, 255.0)
 
     def render_transmitted_fields(
@@ -850,7 +875,7 @@ class BacteriaRenderer:
             cyto_tex = self._sample_tile(
                 self._cyto_tile, self._cyto_cache, ox, oy, scale, h, w
             )
-            sig *= 1.0 + 0.11 * cyto_tex
+            sig *= 1.0 + 0.16 * cyto_tex
 
         sig = fast_blur(sig, max(0.40, 0.16 * scale))
         if self.GFP_GLOW > 0.0:

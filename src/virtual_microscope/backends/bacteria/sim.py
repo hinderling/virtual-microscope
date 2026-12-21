@@ -132,13 +132,17 @@ class BacteriaSim(SimBase):
         self.width_factor = np.clip(
             self.rng.normal(1.0, 0.08, n_cells), 0.80, 1.22
         ).astype(np.float64)
-        # Subtle natural curvature of normal bacilli (±0.11 rad)
+        # Subtle natural curvature of normal bacilli (±0.17 rad)
         self._cell_curvature = np.clip(
-            self.rng.normal(0.0, 0.055, n_cells), -0.14, 0.14
+            self.rng.normal(0.0, 0.072, n_cells), -0.18, 0.18
+        ).astype(np.float64)
+        # Per-cell phase optical density heterogeneity (authentic dark-to-medium rod variation)
+        self._phase_density = np.clip(
+            self.rng.normal(1.0, 0.095, n_cells), 0.74, 1.22
         ).astype(np.float64)
         # Clonal lognormal GFP expression factor (inherited with small drift)
         self._gfp_cell_factor = np.clip(
-            np.exp(self.rng.normal(0.0, 0.24, n_cells)), 0.52, 1.55
+            np.exp(self.rng.normal(0.0, 0.29, n_cells)), 0.46, 1.62
         ).astype(np.float64)
         # Per-cell DAPI intensity & organic nucleoid lobe jitter
         self._dapi_cell_factor = np.clip(
@@ -293,10 +297,11 @@ class BacteriaSim(SimBase):
         self.division_timer = self.rng.uniform(0.15, 0.95, n0) * self._cycle_duration
         self.alive = np.ones(n0, dtype=bool)
         self._prev_conc = np.zeros(n0, dtype=np.float64)
-        self.size_factor = np.clip(self.rng.normal(1.0, 0.10, n0), 0.78, 1.28)
-        self.width_factor = np.clip(self.rng.normal(1.0, 0.06, n0), 0.85, 1.18)
-        self._cell_curvature = np.clip(self.rng.normal(0.0, 0.05, n0), -0.13, 0.13)
-        self._gfp_cell_factor = np.clip(np.exp(self.rng.normal(0.0, 0.24, n0)), 0.55, 1.55)
+        self.size_factor = np.clip(self.rng.normal(1.0, 0.11, n0), 0.76, 1.30)
+        self.width_factor = np.clip(self.rng.normal(1.0, 0.065, n0), 0.84, 1.18)
+        self._cell_curvature = np.clip(self.rng.normal(0.0, 0.068, n0), -0.17, 0.17)
+        self._phase_density = np.clip(self.rng.normal(1.0, 0.095, n0), 0.74, 1.22)
+        self._gfp_cell_factor = np.clip(np.exp(self.rng.normal(0.0, 0.29, n0)), 0.46, 1.62)
         self._dapi_cell_factor = np.clip(np.exp(self.rng.normal(0.0, 0.14, n0)), 0.75, 1.30)
         self._dapi_lobe_jitter = self.rng.uniform(-1.0, 1.0, n0)
         self._cold_elongation = np.zeros(n0, dtype=np.float64)
@@ -772,9 +777,22 @@ class BacteriaSim(SimBase):
         if self.colony_mode:
             self._detect_colonies()
 
-        # ── Smooth cell division (rate scaled by temperature) ──
-        if alive.sum() < self.max_cells and growth_factor > 0:
-            self.division_timer[alive] -= dt * growth_factor
+        # ── Smooth cell division (rate scaled by temperature & local crowding) ──
+        n_alive = int(alive.sum())
+        if n_alive < self.max_cells and growth_factor > 0:
+            # Smooth carrying-capacity logistic factor prevents late-stage explosions
+            cap_factor = max(0.08, 1.0 - (n_alive / float(self.max_cells)) ** 2)
+            # In packed agarose-pad microcolonies, interior cells slow growth slightly
+            # due to local nutrient depletion / mechanical compression (contact inhibition)
+            if self.colony_mode and n_alive > 24:
+                a_idx = np.flatnonzero(alive)
+                dx_g = self.x[a_idx][:, None] - self.x[a_idx][None, :]
+                dy_g = self.y[a_idx][:, None] - self.y[a_idx][None, :]
+                nbrs = np.sum((dx_g * dx_g + dy_g * dy_g) < 36.0, axis=1) - 1
+                crowd_scale = np.clip(1.0 / (1.0 + 0.08 * np.maximum(nbrs - 3, 0)), 0.35, 1.0)
+                self.division_timer[a_idx] -= dt * growth_factor * cap_factor * crowd_scale
+            else:
+                self.division_timer[alive] -= dt * growth_factor * cap_factor
             dividing_idx = np.where(alive & (self.division_timer <= 0))[0]
             for i in dividing_idx:
                 if len(self._antibiotic_disks) > 0:
@@ -974,13 +992,18 @@ class BacteriaSim(SimBase):
         )
         self._cell_curvature = np.append(
             self._cell_curvature,
-            np.clip(self._cell_curvature[i] * 0.6 + self.rng.normal(0, 0.045), -0.14, 0.14),
+            np.clip(self._cell_curvature[i] * 0.55 + self.rng.normal(0, 0.055), -0.18, 0.18),
+        )
+        p_den = float(self._phase_density[i]) if i < len(self._phase_density) else 1.0
+        self._phase_density = np.append(
+            self._phase_density,
+            float(np.clip(0.65 * p_den + 0.35 * 1.0 + self.rng.normal(0.0, 0.065), 0.74, 1.22)),
         )
 
         # Clonal GFP heterogeneity inheritance
         d_gfp_f = float(np.clip(
-            self._gfp_cell_factor[i] * np.exp(self.rng.normal(0.0, 0.10)),
-            0.50, 1.60,
+            self._gfp_cell_factor[i] * np.exp(self.rng.normal(0.0, 0.12)),
+            0.46, 1.62,
         ))
         self._gfp_cell_factor = np.append(self._gfp_cell_factor, d_gfp_f)
 

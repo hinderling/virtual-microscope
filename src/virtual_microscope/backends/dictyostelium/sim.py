@@ -204,10 +204,10 @@ class DictyosteliumSim(SimBase):
         self._pseudo_phase = app_rng.uniform(0.0, 2.0 * np.pi, n)
         self._pseudo_omega = app_rng.uniform(0.55, 1.05, n) * app_rng.choice([-1.0, 1.0], n)
 
-        # Precomputed per-cell gentle organic shape harmonics (no pointy stars)
-        self._cell_body_scale = app_rng.uniform(0.90, 1.18, n)
-        self._cell_amp2 = app_rng.uniform(0.06, 0.16, n)
-        self._cell_amp3 = app_rng.uniform(0.04, 0.12, n)
+        # Precomputed per-cell gentle organic shape harmonics (authentic amoeboid pseudopodia)
+        self._cell_body_scale = app_rng.uniform(0.88, 1.22, n)
+        self._cell_amp2 = app_rng.uniform(0.09, 0.21, n)
+        self._cell_amp3 = app_rng.uniform(0.06, 0.16, n)
         self._cell_ph2 = app_rng.uniform(0.0, 2.0 * np.pi, n)
         self._cell_ph3 = app_rng.uniform(0.0, 2.0 * np.pi, n)
         self._cell_nuc_aspect = app_rng.uniform(0.62, 0.88, n)
@@ -752,7 +752,7 @@ class DictyosteliumSim(SimBase):
                 has_lat = w_lsum > 1e-6
                 if np.any(has_lat):
                     avg_lat = np.sum(w_lat * np.sign(lat_proj), axis=1) / np.maximum(w_lsum, 1e-6)
-                    lat_mag = np.clip(avg_lat, -1.0, 1.0) * self._chemo_speed * 0.42 * temp_factor
+                    lat_mag = np.clip(avg_lat, -1.0, 1.0) * self._chemo_speed * 0.52 * temp_factor
                     bundle_vx = np.where(has_lat, px_src * lat_mag, 0.0)
                     bundle_vy = np.where(has_lat, py_src * lat_mag, 0.0)
 
@@ -767,12 +767,12 @@ class DictyosteliumSim(SimBase):
         has_coh_vec = (coh_vx * coh_vx + coh_vy * coh_vy) > 1e-6
         stream_chemo_vx = np.where(
             has_coh_vec,
-            0.44 * chemo_vx + 0.56 * coh_vx * wave_surge,
+            0.38 * chemo_vx + 0.62 * coh_vx * wave_surge,
             chemo_vx,
         ) + bundle_vx
         stream_chemo_vy = np.where(
             has_coh_vec,
-            0.44 * chemo_vy + 0.56 * coh_vy * wave_surge,
+            0.38 * chemo_vy + 0.62 * coh_vy * wave_surge,
             chemo_vy,
         ) + bundle_vy
 

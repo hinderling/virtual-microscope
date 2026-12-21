@@ -7,14 +7,15 @@ from virtual_microscope._showcase_utils import apply_cmap, snap_channel
 
 
 def _tint(gray: np.ndarray, rgb: tuple[float, float, float],
-          gain: float = 1.0) -> np.ndarray:
-    """Convert raw uint8 fluorescence frame to clean false-color RGB without
-    noise-amplifying percentile stretches."""
-    f = np.clip(gray.astype(np.float32) * gain, 0.0, 255.0)
+          gain: float = 1.0, highlight_boost: float = 0.22) -> np.ndarray:
+    """Convert raw uint8 fluorescence frame to authentic microscope false-color RGB
+    with soft highlight roll-off toward luminous pale tint (matching real sCMOS)."""
+    f = np.clip(gray.astype(np.float32) * gain / 255.0, 0.0, 1.0)
+    hi = np.clip((f - 0.68) / 0.32, 0.0, 1.0) ** 1.5 * highlight_boost
     out = np.empty((*gray.shape, 3), dtype=np.uint8)
-    out[..., 0] = np.clip(f * rgb[0], 0, 255).astype(np.uint8)
-    out[..., 1] = np.clip(f * rgb[1], 0, 255).astype(np.uint8)
-    out[..., 2] = np.clip(f * rgb[2], 0, 255).astype(np.uint8)
+    for c in range(3):
+        val = (f * rgb[c] + hi * (1.0 - rgb[c])) * 255.0
+        out[..., c] = np.clip(val, 0, 255).astype(np.uint8)
     return out
 
 
@@ -46,7 +47,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
             (cx0 + 15.0, cy0 - 15.0),
             (cx0 + 1.0, cy0 + 19.0),
         ],
-        growth_steps=68,
+        growth_steps=82,
         dt=1.0,
         temperature=37.0,
     )

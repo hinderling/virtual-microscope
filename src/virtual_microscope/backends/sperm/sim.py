@@ -61,12 +61,12 @@ class SpermSim(SimBase):
         internal_scale: int = 4,
         head_length_px: float = 8.4,         # world px (plump pyriform ~5 um head)
         head_width_px: float = 4.9,
-        tail_length_px: float = 46.0,
-        beat_frequency_hz: float = 6.0,      # flagellar beat
-        wave_wavelength_px: float = 28.0,    # spatial wavelength of tail wave
-        wave_amplitude_px: float = 5.4,
+        tail_length_px: float = 48.0,
+        beat_frequency_hz: float = 6.2,      # flagellar beat
+        wave_wavelength_px: float = 26.5,    # spatial wavelength of tail wave
+        wave_amplitude_px: float = 6.4,
         forward_speed_range_px: tuple = (3.0, 6.0),  # px / step (~30-60 µm/s scaled)
-        head_wobble_rad: float = 0.14,        # heading jitter per step
+        head_wobble_rad: float = 0.055,       # gentle rotational diffusion (ALH yaw is wave-coupled)
     ):
         super().__init__(
             width=world_size, height=world_size,
@@ -105,27 +105,39 @@ class SpermSim(SimBase):
         self._debris_rng = np.random.default_rng(seed + 303)
 
         # Mild biological heterogeneity across sperm
-        self._head_len_scale = app_rng.uniform(0.92, 1.09, n_sperm)
-        self._head_wid_scale = app_rng.uniform(0.91, 1.10, n_sperm)
-        self._tail_len_scale = app_rng.uniform(0.88, 1.14, n_sperm)
+        self._head_len_scale = app_rng.uniform(0.90, 1.11, n_sperm)
+        self._head_wid_scale = app_rng.uniform(0.89, 1.12, n_sperm)
+        self._tail_len_scale = app_rng.uniform(0.88, 1.15, n_sperm)
+        self._wave_amp_scale = app_rng.uniform(0.84, 1.24, n_sperm)
+        self._wave_lam_scale = app_rng.uniform(0.88, 1.14, n_sperm)
+        # Head lateral yaw amplitude coupled to flagellar beat (authentic CASA ALH)
+        self._head_yaw_amp = app_rng.uniform(0.11, 0.21, n_sperm)
         # Faster cells tend to beat slightly faster
         sp_norm = (self._speed - np.mean(self._speed)) / (np.std(self._speed) + 1e-6)
         self._beat_freq_scale = np.clip(
-            1.0 + 0.10 * sp_norm + app_rng.normal(0.0, 0.06, n_sperm),
-            0.80, 1.25,
+            1.0 + 0.12 * sp_norm + app_rng.normal(0.0, 0.06, n_sperm),
+            0.80, 1.28,
         )
         # 3D longitudinal roll phase (causes realistic periodic head flashing)
         self._roll_phase = app_rng.uniform(0.0, 2.0 * np.pi, n_sperm)
-        self._roll_omega = app_rng.uniform(0.22, 0.42, n_sperm) * app_rng.choice(
+        self._roll_omega = app_rng.uniform(0.24, 0.46, n_sperm) * app_rng.choice(
             [-1.0, 1.0], size=n_sperm
         )
         # Per-cell DAPI chromatin staining heterogeneity
         self._dapi_expr = np.clip(
             np.exp(app_rng.normal(0.0, 0.16, n_sperm)), 0.72, 1.32
         )
-        # Subtle focal-plane depth variation inside the counting chamber:
-        # ~82% sharp in-focus, ~18% slightly out-of-focus
-        self._z_layer = (app_rng.random(n_sperm) < 0.18).astype(np.float32)
+        # Continuous focal-plane depth inside the wet-mount chamber:
+        # ~72% sharp in-focus, ~18% slightly out-of-focus, ~10% more defocused
+        z_raw = app_rng.uniform(0.0, 1.0, n_sperm)
+        self._z_depth = np.where(
+            z_raw < 0.72,
+            app_rng.uniform(0.0, 0.25, n_sperm),
+            np.where(z_raw < 0.90, app_rng.uniform(0.45, 0.72, n_sperm), app_rng.uniform(0.80, 1.0, n_sperm)),
+        ).astype(np.float32)
+        self._z_drift_omega = app_rng.uniform(0.04, 0.11, n_sperm).astype(np.float32)
+        self._z_drift_phase = app_rng.uniform(0.0, 2.0 * np.pi, n_sperm).astype(np.float32)
+        self._z_layer = (self._z_depth >= 0.45).astype(np.float32)
 
         # Non-motile wet-mount semen artifacts anchored to chamber floor
         # (phase-contrast only): sparse subtle seminal debris + 1-2 faint out-of-focus specks
@@ -166,15 +178,21 @@ class SpermSim(SimBase):
         )
 
     def step(self, dt: float = 1.0):
-        """Advance sperm positions, headings, roll, and tail-wave phases."""
-        # Head wobble: independent random heading jitter
-        self._heading += self.rng.normal(0, self._head_wobble, self.n_sperm) * dt
+        """Advance sperm positions, headings, wave-coupled yaw, roll, and tail phases."""
+        # Smooth rotational diffusion (scaled by sqrt(dt) so multi-step matches single-step)
+        self._heading += self.rng.normal(0, self._head_wobble, self.n_sperm) * np.sqrt(max(dt, 1e-6))
         # Slight curvilinear bias per cell
         self._heading += self._curve_omega * dt
-        # Forward propulsion
-        self._head_x += np.cos(self._heading) * self._speed * dt
-        self._head_y += np.sin(self._heading) * self._speed * dt
-        # Reflect at world / physical well boundaries
+
+        # Instantaneous head yaw coupled to proximal flagellar beat (authentic ALH)
+        yaw = self._head_yaw_amp * np.sin(self._beat_phase)
+        eff_heading = self._heading + 0.45 * yaw
+
+        # Forward propulsion with gentle beat-synchronized lateral sway
+        self._head_x += np.cos(eff_heading) * self._speed * dt
+        self._head_y += np.sin(eff_heading) * self._speed * dt
+
+        # Reflect / smoothly steer at world or physical well boundaries
         wb = getattr(self, "_well_boundary", None)
         if wb is not None:
             nx_s, ny_s, nh_s, _ = wb.reflect_headings(
@@ -184,6 +202,21 @@ class SpermSim(SimBase):
             self._head_y = np.clip(ny_s, 5.0, self.height - 5.0)
             self._heading = nh_s
         else:
+            # Gentle boundary steering margin so tails curve smoothly instead of snapping
+            steer_m = 18.0
+            ch = np.cos(self._heading)
+            sh = np.sin(self._heading)
+            # Push heading gently inward when approaching walls
+            near_l = (self._head_x < steer_m) & (ch < 0.0)
+            near_r = (self._head_x > self.width - steer_m) & (ch > 0.0)
+            near_t = (self._head_y < steer_m) & (sh < 0.0)
+            near_b = (self._head_y > self.height - steer_m) & (sh > 0.0)
+            turn = 0.42 * dt
+            self._heading[near_l] += np.where(sh[near_l] >= 0.0, -turn, turn)
+            self._heading[near_r] += np.where(sh[near_r] >= 0.0, turn, -turn)
+            self._heading[near_t] += np.where(ch[near_t] >= 0.0, turn, -turn)
+            self._heading[near_b] += np.where(ch[near_b] >= 0.0, -turn, turn)
+
             self._head_x = np.clip(self._head_x, 5, self.width - 5)
             self._head_y = np.clip(self._head_y, 5, self.height - 5)
             edge_hit_x = (self._head_x <= 6) | (self._head_x >= self.width - 6)
@@ -199,6 +232,11 @@ class SpermSim(SimBase):
         self._roll_phase = (
             self._roll_phase + 2.0 * np.pi * self._roll_omega * dt * 0.1
         ) % (2.0 * np.pi)
+        # Slow focal-plane drift inside chamber
+        self._z_drift_phase = (self._z_drift_phase + self._z_drift_omega * dt) % (2.0 * np.pi)
+        self._z_layer = (
+            np.clip(self._z_depth + 0.08 * np.sin(self._z_drift_phase), 0.0, 1.0) >= 0.45
+        ).astype(np.float32)
 
         self._step_count += 1
         self._time += dt

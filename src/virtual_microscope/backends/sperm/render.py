@@ -73,21 +73,30 @@ _NUC_V = 0.38 * _ST * (1.0 + 0.08 * _CT)
 _NUC_CORE_U = -0.15 + 0.18 * _CT
 _NUC_CORE_V = 0.22 * _ST
 
-# Flagellum discretization: 36 points from neck (0) to tip (1) for silky traveling wave
-_N_TAIL_PTS = 36
+# Flagellum discretization: 40 points from neck (0) to tip (1) for silky traveling wave
+_N_TAIL_PTS = 40
 _TAIL_U = np.linspace(0.0, 1.0, _N_TAIL_PTS, dtype=np.float32)
-_TAIL_ENV = (_TAIL_U ** 1.30).astype(np.float32)
+# Fluid proximal-to-distal wave amplitude envelope: begins gently behind the
+# stiff neck/midpiece and sweeps into graceful distal S-curves (matching real CASA)
+_TAIL_ENV = (0.12 * _TAIL_U + 0.88 * (_TAIL_U ** 1.18)).astype(np.float32)
 _TAIL_U2 = (_TAIL_U ** 2).astype(np.float32)
 
-# Tapered flagellum bands drawn back-to-front (ultra-fine tip -> thickened cylindrical midpiece)
+# Smoothly graded 12-band tapered flagellum drawn tip-to-midpiece
+# Eliminates any discrete width/contrast jump between midpiece and principal piece
 # (i0, i1, half_width_start_wpx, half_width_end_wpx, dark_val_u8, halo_val_u8)
 _TAIL_BANDS = (
-    (30, 35, 0.09, 0.04, 48, 0),     # fine end piece (tip)
-    (24, 31, 0.14, 0.09, 92, 8),     # distal principal piece
-    (18, 25, 0.19, 0.14, 128, 18),   # mid-distal principal piece
-    (12, 19, 0.24, 0.19, 160, 32),   # mid principal piece
-    (6, 13, 0.30, 0.24, 186, 54),    # proximal principal piece
-    (0, 7, 0.44, 0.32, 214, 140),    # sleek cylindrical mitochondrial midpiece
+    (36, 39, 0.065, 0.030, 34, 0),    # delicate translucent end piece tip
+    (32, 37, 0.095, 0.065, 58, 4),    # proximal end piece
+    (28, 33, 0.125, 0.095, 82, 9),    # far distal principal piece
+    (24, 29, 0.155, 0.125, 106, 15),  # distal principal piece
+    (20, 25, 0.185, 0.155, 128, 23),  # mid-distal principal piece
+    (16, 21, 0.215, 0.185, 148, 32),  # mid principal piece
+    (12, 17, 0.245, 0.215, 166, 44),  # mid-proximal principal piece
+    (8, 13, 0.280, 0.245, 182, 62),   # proximal principal piece
+    (5, 9, 0.325, 0.280, 196, 88),    # annulus transition (midpiece -> principal)
+    (3, 6, 0.375, 0.325, 208, 118),   # distal mitochondrial midpiece
+    (1, 4, 0.415, 0.375, 216, 145),   # mid mitochondrial midpiece
+    (0, 2, 0.435, 0.415, 220, 160),   # neck / proximal mitochondrial sheath
 )
 
 # Precomputed normalized half-width ramps for each band
@@ -133,9 +142,9 @@ class SpermRenderer:
 
     # Authentic positive phase-contrast optical constants (mid-gray ~138 ADU)
     PHASE_BG = 138.0
-    PHASE_DARK_MAX = 82.0       # peak darkness (post-acrosomal base / rim / midpiece)
-    PHASE_LIGHT_MAX = 64.0      # peak interior acrosomal cap & refractile head flash
-    PHASE_HALO_GAIN = 210.0     # crisp bright white Zernike phase-contrast halo gain
+    PHASE_DARK_MAX = 78.0       # peak darkness (post-acrosomal base / rim / midpiece)
+    PHASE_LIGHT_MAX = 72.0      # peak interior acrosomal cap & refractile head flash
+    PHASE_HALO_GAIN = 225.0     # crisp bright white Zernike phase-contrast halo gain
 
     # DAPI fluorescence constants (pre-_apply_exposure; nominal exp=50 -> 0.5x)
     DAPI_BG = 3.5
@@ -337,16 +346,23 @@ class SpermRenderer:
         tail_len: float, wave_lam: float, wave_amp: float,
         beat_phase: float, curve_omega: float,
         origin: tuple[float, float], scale: float,
+        neck_yaw: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Compute flagellum centerline (N, 2) and unit normals (N, 2) in
-        viewport pixel coordinates, with fast finite-difference tangents."""
+        viewport pixel coordinates, with arc-length preserving traveling S-wave."""
         s = _TAIL_U * tail_len
         theta_w = (2.0 * np.pi / wave_lam) * s - beat_phase
+        # Smooth neck tangent continuity: proximal tail starts aligned with head yaw
+        # and transitions seamlessly into the traveling bending wave
+        prox_blend = np.exp(-(_TAIL_U / 0.14) ** 2)
+        disp_wave = wave_amp * _TAIL_ENV * (
+            np.sin(theta_w) + 0.18 * np.sin(2.0 * theta_w + 0.40)
+        )
+        # Remove zero-offset at neck so tail attaches seamlessly to basal plate
         disp = (
-            wave_amp * _TAIL_ENV * (
-                np.sin(theta_w) + 0.15 * np.sin(2.0 * theta_w + 0.35)
-            )
-            - curve_omega * 52.0 * _TAIL_U2
+            disp_wave * (1.0 - 0.85 * prox_blend)
+            - neck_yaw * (tail_len * 0.16) * _TAIL_U * np.exp(-(_TAIL_U / 0.35))
+            - curve_omega * 62.0 * _TAIL_U2
         )
 
         # Fast central/forward finite difference for arc-length foreshortening
@@ -414,20 +430,34 @@ class SpermRenderer:
         rim_thick = max(1, int(round(0.32 * scale)))
 
         for i in indices:
+            # Wave-coupled instantaneous head yaw (authentic ALH rocking)
+            yaw_i = (
+                float(sim._head_yaw_amp[i]) * float(np.sin(sim._beat_phase[i]))
+                if hasattr(sim, "_head_yaw_amp") else 0.0
+            )
             heading = float(sim._heading[i])
-            cos_h = float(np.cos(heading))
-            sin_h = float(np.sin(heading))
+            head_ang = heading + yaw_i
+            cos_p = float(np.cos(heading))
+            sin_p = float(np.sin(heading))
+            cos_h = float(np.cos(head_ang))
+            sin_h = float(np.sin(head_ang))
             hx = float(sim._head_x[i])
             hy = float(sim._head_y[i])
 
             hlen = sim._head_length * float(sim._head_len_scale[i])
             hwid = sim._head_width * float(sim._head_wid_scale[i])
             tlen = sim._tail_length * float(sim._tail_len_scale[i])
+            w_amp = sim._wave_amp * (
+                float(sim._wave_amp_scale[i]) if hasattr(sim, "_wave_amp_scale") else 1.0
+            )
+            w_lam = sim._wave_lam * (
+                float(sim._wave_lam_scale[i]) if hasattr(sim, "_wave_lam_scale") else 1.0
+            )
 
             # Longitudinal 3D roll: narrows apparent width & boosts refractility
             c_roll = abs(float(np.cos(sim._roll_phase[i])))
             edge = 1.0 - c_roll
-            w_roll = 0.68 + 0.32 * c_roll
+            w_roll = 0.66 + 0.34 * c_roll
 
             cx = (hx - ox) * scale
             cy = (hy - oy) * scale
@@ -438,16 +468,16 @@ class SpermRenderer:
             base_x = hx - cos_h * (0.43 * hlen)
             base_y = hy - sin_h * (0.43 * hlen)
             pts, normals = self._tail_centerline(
-                base_x, base_y, cos_h, sin_h,
-                tlen, sim._wave_lam, sim._wave_amp,
+                base_x, base_y, cos_p, sin_p,
+                tlen, w_lam, w_amp,
                 float(sim._beat_phase[i]), float(sim._curve_omega[i]),
-                origin, scale,
+                origin, scale, neck_yaw=yaw_i,
             )
 
             for b_idx, (i0, i1, hw0, hw1, d_val, h_val) in enumerate(_TAIL_BANDS):
                 seg = pts[i0:i1 + 1]
                 avg_w_px = (hw0 + hw1) * scale
-                if avg_w_px >= 1.35:
+                if avg_w_px >= 1.25:
                     nseg = normals[i0:i1 + 1]
                     poly = _ribbon_poly(seg, nseg, _BAND_RAMPS[b_idx] * scale)
                     cv2.fillPoly(dark_u8, [poly], d_val,
@@ -456,8 +486,8 @@ class SpermRenderer:
                         cv2.fillPoly(extra_u8, [poly], h_val,
                                      lineType=cv2.LINE_AA, shift=_SHIFT)
                 else:
-                    cov = min(1.0, avg_w_px / 1.10)
-                    eff_d = max(14, int(round(d_val * cov)))
+                    cov = min(1.0, avg_w_px / 1.05)
+                    eff_d = max(12, int(round(d_val * cov)))
                     seg_i = np.rint(seg * _SHIFT_MUL).astype(np.int32)
                     cv2.polylines(dark_u8, [seg_i], False, eff_d,
                                   thickness=1, lineType=cv2.LINE_AA,
@@ -469,9 +499,9 @@ class SpermRenderer:
                                           thickness=1, lineType=cv2.LINE_AA,
                                           shift=_SHIFT)
 
-            # 2. Pyriform head: phase-bright translucent anterior acrosomal cap,
-            #    crisp dark plasma membrane rim, phase-dark post-acrosomal cup,
-            #    and edge-on refractile sheen (drawn over neck cleanly)
+            # 2. Pyriform head: softly graded translucent acrosomal cap,
+            #    natural optical membrane boundary (never harsh ink outline),
+            #    phase-dark chromatin base, and refractile 3D roll flash
             body_poly = self._transform_poly(
                 _HEAD_U, _HEAD_V, cx, cy, cos_h, sin_h, hlen_px, hwid_px
             )
@@ -485,17 +515,17 @@ class SpermRenderer:
                 _GLINT_U, _GLINT_V, cx, cy, cos_h, sin_h, hlen_px, hwid_px
             )
 
-            # Clear anterior head interior so acrosomal cap reads brighter than background
-            acro_dark = int(round(28.0 - 14.0 * edge))
-            # Crisp thin dark membrane contour around entire head
-            rim_dark = int(round(168.0 - 18.0 * edge))
+            # Translucent anterior head interior so acrosomal cap glows softly
+            acro_dark = int(round(36.0 - 16.0 * edge))
+            # Soft refractive membrane contour (avoids hard drawn black ink outline)
+            rim_dark = int(round(134.0 - 22.0 * edge))
             # Dense phase-dark post-acrosomal / chromatin cup (rear half of head)
-            post_dark = int(round(206.0 - 28.0 * edge))
-            # Refractile phase-halo source (head + midpiece get tight bright halo)
-            extra_val = int(np.clip(round(200.0 + 55.0 * edge), 0, 255))
+            post_dark = int(round(188.0 - 30.0 * edge))
+            # Refractile phase-halo source (head + midpiece get crisp bright halo)
+            extra_val = int(np.clip(round(205.0 + 50.0 * edge), 0, 255))
             # Bright anterior acrosomal cap + edge-on refractile head flash
-            acro_light = int(np.clip(round(132.0 + 75.0 * edge), 0, 255))
-            glint_val = int(np.clip(round(255.0 * (0.48 + 0.52 * (edge ** 1.15))), 0, 255))
+            acro_light = int(np.clip(round(142.0 + 78.0 * edge), 0, 255))
+            glint_val = int(np.clip(round(255.0 * (0.54 + 0.46 * (edge ** 1.15))), 0, 255))
 
             cv2.fillPoly(dark_u8, [body_poly], acro_dark,
                          lineType=cv2.LINE_AA, shift=_SHIFT)
@@ -534,21 +564,39 @@ class SpermRenderer:
 
         vis = self._visible_indices(sim, origin, scale, shape)
         if vis:
-            sharp_idx = [i for i in vis if sim._z_layer[i] < 0.5]
-            defoc_idx = [i for i in vis if sim._z_layer[i] >= 0.5]
-
-            if defoc_idx:
-                sig_z = max(0.85, 0.72 * scale)
-                d_delta, d_extra = self._draw_sperm_layer_phase(
-                    sim, defoc_idx, origin, scale, shape, blur_sigma=sig_z
+            z_d = getattr(sim, "_z_depth", None)
+            if z_d is not None:
+                z_ph = getattr(sim, "_z_drift_phase", None)
+                z_eff = np.clip(
+                    z_d + (0.08 * np.sin(z_ph) if z_ph is not None else 0.0), 0.0, 1.0
                 )
-                img += 0.85 * d_delta
+                sharp_idx = [i for i in vis if z_eff[i] < 0.35]
+                mid_idx = [i for i in vis if 0.35 <= z_eff[i] < 0.72]
+                deep_idx = [i for i in vis if z_eff[i] >= 0.72]
+            else:
+                sharp_idx = [i for i in vis if sim._z_layer[i] < 0.5]
+                mid_idx = [i for i in vis if sim._z_layer[i] >= 0.5]
+                deep_idx = []
+
+            if deep_idx:
+                sig_deep = max(1.35, 1.15 * scale)
+                dd_delta, dd_extra = self._draw_sperm_layer_phase(
+                    sim, deep_idx, origin, scale, shape, blur_sigma=sig_deep
+                )
+                img += 0.72 * dd_delta
+                extra = np.maximum(extra, 0.65 * dd_extra)
+
+            if mid_idx:
+                sig_z = max(0.82, 0.68 * scale)
+                d_delta, d_extra = self._draw_sperm_layer_phase(
+                    sim, mid_idx, origin, scale, shape, blur_sigma=sig_z
+                )
+                img += 0.86 * d_delta
                 extra = np.maximum(extra, 0.82 * d_extra)
 
             if sharp_idx:
-                # Subtle optical softness for in-focus cells; OpticalPipeline
-                # adds the final camera PSF on top.
-                sig_s = 0.42 if scale >= 2.0 else 0.0
+                # Subtle optical softness blends internal head zones seamlessly
+                sig_s = 0.52 if scale >= 2.0 else 0.34
                 s_delta, s_extra = self._draw_sperm_layer_phase(
                     sim, sharp_idx, origin, scale, shape, blur_sigma=sig_s
                 )
@@ -652,31 +700,49 @@ class SpermRenderer:
         scat_u8 = np.zeros((h, w), np.uint8)
         rim_thick = max(1, int(round(0.30 * scale)))
 
-        # Tail band optical strengths: (opd_u8, abs_u8, scat_u8)
-        # Midpiece (band 5) is thicker & higher OPD (~0.38); principal/end piece tapers smoothly.
+        # Tail band optical strengths: (opd_u8, abs_u8, scat_u8) matching 12-band smooth taper
         band_opt = (
-            (28, 6, 62),     # fine end piece (tip)
-            (40, 10, 88),    # distal principal piece
-            (52, 14, 112),   # mid-distal principal piece
-            (64, 18, 134),   # mid principal piece
-            (78, 22, 156),   # proximal principal piece
-            (118, 38, 188),  # thicker cylindrical mitochondrial midpiece
+            (22, 5, 48),     # end piece tip
+            (30, 7, 66),     # proximal end piece
+            (38, 9, 82),     # far distal principal
+            (46, 11, 98),    # distal principal
+            (54, 14, 114),   # mid-distal principal
+            (62, 16, 128),   # mid principal
+            (70, 19, 142),   # mid-proximal principal
+            (80, 22, 156),   # proximal principal
+            (92, 26, 168),   # annulus transition
+            (104, 31, 178),  # distal midpiece
+            (114, 36, 186),  # mid midpiece
+            (122, 40, 192),  # proximal midpiece
         )
 
         for i in indices:
+            yaw_i = (
+                float(sim._head_yaw_amp[i]) * float(np.sin(sim._beat_phase[i]))
+                if hasattr(sim, "_head_yaw_amp") else 0.0
+            )
             heading = float(sim._heading[i])
-            cos_h = float(np.cos(heading))
-            sin_h = float(np.sin(heading))
+            head_ang = heading + yaw_i
+            cos_p = float(np.cos(heading))
+            sin_p = float(np.sin(heading))
+            cos_h = float(np.cos(head_ang))
+            sin_h = float(np.sin(head_ang))
             hx = float(sim._head_x[i])
             hy = float(sim._head_y[i])
 
             hlen = sim._head_length * float(sim._head_len_scale[i])
             hwid = sim._head_width * float(sim._head_wid_scale[i])
             tlen = sim._tail_length * float(sim._tail_len_scale[i])
+            w_amp = sim._wave_amp * (
+                float(sim._wave_amp_scale[i]) if hasattr(sim, "_wave_amp_scale") else 1.0
+            )
+            w_lam = sim._wave_lam * (
+                float(sim._wave_lam_scale[i]) if hasattr(sim, "_wave_lam_scale") else 1.0
+            )
 
             c_roll = abs(float(np.cos(sim._roll_phase[i])))
             edge = 1.0 - c_roll
-            w_roll = 0.68 + 0.32 * c_roll
+            w_roll = 0.66 + 0.34 * c_roll
 
             cx = (hx - ox) * scale
             cy = (hy - oy) * scale
@@ -687,10 +753,10 @@ class SpermRenderer:
             base_x = hx - cos_h * (0.43 * hlen)
             base_y = hy - sin_h * (0.43 * hlen)
             pts, normals = self._tail_centerline(
-                base_x, base_y, cos_h, sin_h,
-                tlen, sim._wave_lam, sim._wave_amp,
+                base_x, base_y, cos_p, sin_p,
+                tlen, w_lam, w_amp,
                 float(sim._beat_phase[i]), float(sim._curve_omega[i]),
-                origin, scale,
+                origin, scale, neck_yaw=yaw_i,
             )
             for b_idx, (i0, i1, hw0, hw1, _d, _h) in enumerate(_TAIL_BANDS):
                 seg = pts[i0:i1 + 1]
@@ -818,7 +884,11 @@ class SpermRenderer:
         has_defoc = False
 
         for i in vis:
-            heading = float(sim._heading[i])
+            yaw_i = (
+                float(sim._head_yaw_amp[i]) * float(np.sin(sim._beat_phase[i]))
+                if hasattr(sim, "_head_yaw_amp") else 0.0
+            )
+            heading = float(sim._heading[i]) + yaw_i
             cos_h = float(np.cos(heading))
             sin_h = float(np.sin(heading))
             hx = float(sim._head_x[i])

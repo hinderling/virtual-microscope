@@ -7,24 +7,26 @@ from virtual_microscope._showcase_utils import gray_to_rgb, snap_channel, to_gra
 
 
 def _lut_egfp(gray: np.ndarray) -> np.ndarray:
-    """Authentic eGFP / TagGFP2 fluorescence LUT preserving camera baseline
-    floor and unclipped highlight roll-off (no destructive contrast stretch).
+    """Authentic eGFP / TagGFP2 TIRF fluorescence LUT preserving camera baseline
+    floor and natural luminous pale-mint crest roll-off.
     """
     x = to_gray(gray).astype(np.float32) / 255.0
-    r = (0.28 * np.power(x, 1.50) + 0.05 * x) * 255.0
-    g = (0.96 * np.power(x, 0.94) + 0.04 * x) * 255.0
-    b = (0.16 * np.power(x, 1.80) + 0.04 * x) * 255.0
+    hi = np.clip((x - 0.62) / 0.38, 0.0, 1.0) ** 1.45
+    r = (0.34 * np.power(x, 1.35) + 0.08 * x + 0.42 * hi) * 255.0
+    g = (0.94 * np.power(x, 0.92) + 0.06 * x + 0.08 * hi) * 255.0
+    b = (0.28 * np.power(x, 1.45) + 0.08 * x + 0.38 * hi) * 255.0
     return np.stack([r, g, b], axis=-1).clip(0, 255).astype(np.uint8)
 
 
 def _lut_mscarlet(gray: np.ndarray) -> np.ndarray:
-    """Authentic mScarlet3 / Alexa568 fluorescence LUT preserving camera
-    baseline floor and smooth luminous wave-crest roll-off.
+    """Authentic mScarlet3 / Alexa568 TIRF fluorescence LUT preserving camera
+    baseline floor and smooth luminous warm-cream wave-crest roll-off.
     """
     x = to_gray(gray).astype(np.float32) / 255.0
-    r = (0.98 * np.power(x, 0.93) + 0.02 * x) * 255.0
-    g = (0.52 * np.power(x, 1.30) + 0.04 * x) * 255.0
-    b = (0.16 * np.power(x, 1.95) + 0.02 * x) * 255.0
+    hi = np.clip((x - 0.60) / 0.40, 0.0, 1.0) ** 1.45
+    r = (0.97 * np.power(x, 0.92) + 0.03 * x + 0.06 * hi) * 255.0
+    g = (0.50 * np.power(x, 1.28) + 0.05 * x + 0.38 * hi) * 255.0
+    b = (0.18 * np.power(x, 1.85) + 0.03 * x + 0.30 * hi) * 255.0
     return np.stack([r, g, b], axis=-1).clip(0, 255).astype(np.uint8)
 
 

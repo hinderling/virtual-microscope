@@ -415,12 +415,12 @@ class YeastSim(SimBase):
         return []
 
     def _generate_lipid_droplets(self) -> list[tuple[float, float]]:
-        """Generate 1-4 restrained refractile & dark cytoplasmic granules."""
-        n_drops = int(min(4, self.rng.poisson(2.1)))
+        """Generate 3-8 crisp cytoplasmic granules & refractile lipid bodies."""
+        n_drops = int(np.clip(self.rng.poisson(4.8), 2, 8))
         drops = []
         for _ in range(n_drops):
             angle = float(self.rng.uniform(0.0, 2.0 * np.pi))
-            dist = float(self.rng.uniform(0.24, 0.62))
+            dist = float(self.rng.uniform(0.20, 0.68))
             drops.append((dist * np.cos(angle), dist * np.sin(angle)))
         return drops
 

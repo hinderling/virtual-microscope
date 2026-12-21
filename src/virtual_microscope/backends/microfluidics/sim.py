@@ -451,15 +451,15 @@ class MicrofluidicsSim(SimBase):
             y_hi = max(self._channel_y1 - margin_y, 0.5 * (self._channel_y0 + self._channel_y1))
             best_x, best_y = 20.0, 0.5 * (self._channel_y0 + self._channel_y1)
             placed = False
-            for _try in range(80):
+            for _try in range(120):
                 cx = float(rng.uniform(20.0, self.width - 20.0))
                 cy = float(rng.uniform(y_lo, y_hi))
                 if self.min_solid_distance(cx, cy) < r + 1.5:
                     continue
-                if _try < 50 and i > 0:
+                if _try < 95 and i > 0:
                     dx = self._cell_x[:i] - cx
                     dy = self._cell_y[:i] - cy
-                    min_sep = self._cell_radius[:i] + r + 1.0
+                    min_sep = self._cell_radius[:i] + r + 1.6
                     if np.any(dx * dx + dy * dy < min_sep * min_sep):
                         continue
                 best_x, best_y = cx, cy
@@ -469,6 +469,9 @@ class MicrofluidicsSim(SimBase):
                 best_x, best_y = self._project_outside_solids(best_x, best_y, r + 1.0)
             self._cell_x[i] = best_x
             self._cell_y[i] = best_y
+
+        # Enforce zero initial cell-cell or cell-wall overlaps via iterative elastic packing
+        self._relax_cell_overlaps(n_iters=14, respect_trapped=False)
 
         # Track cells that have exited (for counting throughput)
         self._cells_exited = 0
@@ -554,6 +557,66 @@ class MicrofluidicsSim(SimBase):
         # Per-cell cortical softness heterogeneity & steady-state initial deformation
         self._cell_softness = morph_rng.uniform(0.84, 1.20, n).astype(np.float64)
         self._init_viscoelastic_states()
+        # Re-relax with steady-state shear aspect ratios so elongated cells never overlap at t=0
+        self._relax_cell_overlaps(n_iters=10, respect_trapped=False)
+
+    def _relax_cell_overlaps(self, n_iters: int = 6, respect_trapped: bool = True) -> None:
+        """Iterative anisotropic soft-sphere steric relaxation + hard PDMS projection.
+
+        Accounts for horizontal shear elongation so packed flowing & queued cells
+        elastically kiss without ever overlapping like Venn diagrams.
+        """
+        n = self.n_cells
+        if n <= 1 or n > 250:
+            return
+        xs = self._cell_x
+        ys = self._cell_y
+        rs = self._cell_radius
+        trapped = self._cell_trapped if respect_trapped else np.zeros(n, dtype=bool)
+        aspects = np.maximum(1.0, self._cell_aspect)
+        # Effective contact semi-axes (horizontal shear elongation + vertical width)
+        rx = rs * (aspects ** 0.56)
+        ry = np.maximum(1.5, rs * (aspects ** -0.22))
+
+        for _ in range(n_iters):
+            dx_m = xs[:, None] - xs[None, :]
+            dy_m = ys[:, None] - ys[None, :]
+            sep_x = rx[:, None] + rx[None, :] + 0.9
+            sep_y = ry[:, None] + ry[None, :] + 0.9
+            # Normalized anisotropic distance (< 1 means overlapping ellipses)
+            nx_m = dx_m / sep_x
+            ny_m = dy_m / sep_y
+            ndist = np.hypot(nx_m, ny_m)
+            np.fill_diagonal(ndist, 1e6)
+            mask = ndist < 1.0
+            if not np.any(mask):
+                break
+
+            safe_nd = np.maximum(ndist, 0.08)
+            overlap_frac = np.where(mask, (1.0 - ndist) / safe_nd, 0.0)
+            # Push weight: free cells share half; free cell pushed strongly away from trapped cell
+            push_w = np.where(trapped[None, :], 0.85, 0.48)
+            push_w = np.where(trapped[:, None], 0.0, push_w)
+            pf = overlap_frac * push_w
+
+            # Displace along separation vector (with tiny lateral nudge if strictly head-on behind trap)
+            disp_x = np.sum(dx_m * pf, axis=1)
+            disp_y = np.sum(dy_m * pf, axis=1)
+            # Cap per-iteration displacement for C1 smoothness
+            mag = np.hypot(disp_x, disp_y)
+            cap = np.where(mag > 2.2, 2.2 / np.maximum(mag, 1e-6), 1.0)
+            xs += disp_x * cap
+            ys += disp_y * cap
+
+            # Keep inside fluid lumen & outside PDMS trap pillars
+            for i in range(n):
+                if trapped[i]:
+                    continue
+                r_i = float(rs[i])
+                r_req = (r_i * 1.12 + 0.30) if not self._cell_alive[i] else (r_i + 0.25)
+                px_i, py_i = self._project_outside_solids(float(xs[i]), float(ys[i]), r_req, n_iters=4)
+                xs[i] = px_i
+                ys[i] = py_i
 
     def _init_flow_debris(self):
         """Initialize sub-cellular fluid micro-debris particles advected by Poiseuille flow."""
@@ -1044,29 +1107,8 @@ class MicrofluidicsSim(SimBase):
                 self._cell_x[i] = nx_pos
                 self._cell_y[i] = ny_pos
 
-            # Gentle cell-cell steric repulsion (free cells avoid stacking; trapped cells anchor)
-            if 1 < self.n_cells <= 200:
-                xs = self._cell_x
-                ys = self._cell_y
-                rs = self._cell_radius
-                trapped = self._cell_trapped
-                for _rep in range(2):
-                    dx_m = xs[:, None] - xs[None, :]
-                    dy_m = ys[:, None] - ys[None, :]
-                    dist_m = np.hypot(dx_m, dy_m)
-                    np.fill_diagonal(dist_m, 1e6)
-                    min_sep = rs[:, None] + rs[None, :] + 0.5
-                    overlap = min_sep - dist_m
-                    mask = overlap > 0.0
-                    if not np.any(mask):
-                        break
-                    inv_d = np.where(mask, 1.0 / np.maximum(dist_m, 0.25), 0.0)
-                    # Push weight: free cells share half; free cell pushed fully away from trapped cell
-                    push_frac = np.where(trapped[None, :], 0.65, 0.38)
-                    push = np.where(mask, overlap * push_frac, 0.0)
-                    push = np.where(trapped[:, None], 0.0, push)
-                    xs += np.sum(dx_m * inv_d * push, axis=1)
-                    ys += np.sum(dy_m * inv_d * push, axis=1)
+            # Strong iterative anisotropic cell-cell steric repulsion (zero Venn-diagram stacking!)
+            self._relax_cell_overlaps(n_iters=5, respect_trapped=True)
 
             # Final hard SDF projection after steric repulsion so ZERO cells ever penetrate walls/pillars
             for i in range(self.n_cells):
@@ -1085,7 +1127,20 @@ class MicrofluidicsSim(SimBase):
                     self._cells_entered += 1
                     y_lo = min(self._channel_y0 + r + 2.0, 0.5 * (self._channel_y0 + self._channel_y1))
                     y_hi = max(self._channel_y1 - r - 2.0, 0.5 * (self._channel_y0 + self._channel_y1))
-                    self._cell_y[i] = float(rng.uniform(y_lo, y_hi))
+                    # Pick an incoming y clear of any recently wrapped cell near inlet
+                    best_y = float(rng.uniform(y_lo, y_hi))
+                    for _ in range(12):
+                        cand_y = float(rng.uniform(y_lo, y_hi))
+                        near_in = (self._cell_x < 20.0) & (np.arange(self.n_cells) != i)
+                        if not np.any(near_in):
+                            best_y = cand_y
+                            break
+                        d2_in = (self._cell_x[near_in] - self._cell_x[i]) ** 2 + (self._cell_y[near_in] - cand_y) ** 2
+                        min_s = self._cell_radius[near_in] + r + 1.5
+                        if not np.any(d2_in < min_s * min_s):
+                            best_y = cand_y
+                            break
+                    self._cell_y[i] = best_y
                     # Reset viscoelastic state for newly entering cell off-screen
                     asp_new = self._free_shear_aspect(i)
                     self._cell_aspect[i] = asp_new
@@ -1417,9 +1472,10 @@ class MicrofluidicsSim(SimBase):
             x0, y0, fov_world, out_h, out_w, scale
         )
 
-        # Realistic phase-contrast mid-gray luminance balance (PDMS n=1.41 vs water n=1.33):
-        bg_pdms = 132.0
-        bg_channel = 148.0
+        # Clean bright-neutral phase-contrast PDMS & aqueous lumen luminance
+        # (PDMS n=1.41 slightly dimmer than aqueous buffer n=1.33, ample bright halo headroom)
+        bg_pdms = 150.0
+        bg_channel = 166.0
 
         # Exact signed distance (in viewport px) to PDMS-fluid boundary (walls + trap pillars!)
         # Positive inside fluid lumen, negative inside solid PDMS.
@@ -1430,28 +1486,23 @@ class MicrofluidicsSim(SimBase):
         # Sub-pixel smooth signed distance in world units (dividing by scale)
         sdf_w = (dist_fluid - dist_solid + (0.5 - pdms_mask)) / max(scale, 1e-3)
 
-        m_soft = fast_blur(pdms_mask, 0.85 * scale)
+        m_soft = fast_blur(pdms_mask, 0.80 * scale)
         base = bg_channel * (1.0 - m_soft) + bg_pdms * m_soft
 
-        # Authentic Zernike phase-contrast beveled PDMS sidewall optics (matching real 20x PDMS):
-        #  1. Crisp dark primary vertical sidewall interface (sdf_w ~ 0.0)
-        #  2. Bright localized inner phase-contrast halo inside fluid (sdf_w ~ +1.8 world px)
-        #  3. Subtle secondary inner dark bevel/meniscus fringe (sdf_w ~ +3.6 world px)
-        #  4. Crisp outer bright refractive bevel inside PDMS (sdf_w ~ -1.5 world px)
-        #  5. Secondary subtle dark drafted-sidewall shoulder inside PDMS (sdf_w ~ -3.2 world px)
-        wall_dark_core = np.exp(-0.5 * (sdf_w / 1.05) ** 2)
-        inner_bright_halo = np.exp(-0.5 * ((sdf_w - 2.15) / 1.15) ** 2) * (1.0 - m_soft)
-        inner_dark_bevel = np.exp(-0.5 * ((sdf_w - 4.10) / 1.35) ** 2) * (1.0 - m_soft)
-        outer_bright_bevel = np.exp(-0.5 * ((sdf_w + 1.70) / 0.92) ** 2) * m_soft
-        outer_dark_shoulder = np.exp(-0.5 * ((sdf_w + 3.45) / 1.18) ** 2) * m_soft
+        # Authentic micromachined beveled PDMS sidewall optics (crisp double-refraction rim):
+        wall_dark_core = np.exp(-0.5 * (sdf_w / 0.84) ** 2)
+        inner_bright_halo = np.exp(-0.5 * ((sdf_w - 1.85) / 1.00) ** 2) * (1.0 - m_soft)
+        inner_dark_bevel = np.exp(-0.5 * ((sdf_w - 3.60) / 1.15) ** 2) * (1.0 - m_soft)
+        outer_bright_bevel = np.exp(-0.5 * ((sdf_w + 1.55) / 0.85) ** 2) * m_soft
+        outer_dark_shoulder = np.exp(-0.5 * ((sdf_w + 3.10) / 1.10) ** 2) * m_soft
 
         base = (
             base
-            - 112.0 * wall_dark_core
-            + 56.0 * inner_bright_halo
-            - 12.0 * inner_dark_bevel
-            + 34.0 * outer_bright_bevel
-            - 18.0 * outer_dark_shoulder
+            - 96.0 * wall_dark_core
+            + 48.0 * inner_bright_halo
+            - 10.0 * inner_dark_bevel
+            + 30.0 * outer_bright_bevel
+            - 15.0 * outer_dark_shoulder
         )
 
         # Subtle secondary out-of-focus PDMS molding shelf line (~14 world px outside wall)
@@ -1657,25 +1708,27 @@ class MicrofluidicsSim(SimBase):
                 nuc_f = fast_blur(nuc_u8.astype(np.float32) * inv255, 0.50 * scale) * mask_f
 
                 nuc_rim = np.clip(fast_blur(nuc_f, 0.72 * scale) - nuc_f, 0.0, None)
-                # Multi-frequency cytoplasmic organelle granularity (crisp phase-dense speckles)
-                cyto_gran = tex_field * dome_f * gran_weight * 22.0
-                # High-pass organelle detail for realistic mammalian phase cytoplasm
-                gran_hp = (tex_field - fast_blur(tex_field, 1.3 * scale)) * dome_f * gran_weight * 14.0
+                # Refined translucent cytoplasmic organelle granularity (crisp, never muddy)
+                cyto_gran = tex_field * dome_f * gran_weight * 13.5
+                gran_hp = (tex_field - fast_blur(tex_field, 1.3 * scale)) * dome_f * gran_weight * 8.5
+                # Subtle bright inner refractive Becke rim right inside plasma membrane
+                inner_becke = np.clip(fast_blur(rim_f, 0.75 * scale) - rim_f, 0.0, None) * mask_f
 
                 delta = (
-                    -25.0 * dome_f
-                    - 66.0 * rim_f
-                    + 9.0 * nuc_f
-                    - 36.0 * nuc_rim
+                    -16.5 * dome_f
+                    - 58.0 * rim_f
+                    + 26.0 * inner_becke
+                    + 11.0 * nuc_f
+                    - 26.0 * nuc_rim
                     + cyto_gran
                     + gran_hp
                 )
                 if any_refract:
                     refract_f = fast_blur(refract_u8.astype(np.float32) * inv255, 0.80 * scale) * mask_f
-                    delta += 62.0 * refract_f
+                    delta += 54.0 * refract_f
                 if any_nl:
                     nl_f = fast_blur(nl_u8.astype(np.float32) * inv255, 0.32 * scale) * mask_f
-                    delta -= 22.0 * nl_f
+                    delta -= 18.0 * nl_f
 
                 # Crisp, localized outer Zernike phase halo around plasma membrane
                 extra = 0.60 * mask_f + 0.50 * dome_f
@@ -1685,8 +1738,8 @@ class MicrofluidicsSim(SimBase):
                     delta += -9.0 * dead_f - 18.0 * dead_rim_f + tex_field * dead_f * 5.0
                     extra += 0.22 * dead_f
 
-                halo = np.clip(fast_blur(extra, 1.45 * scale) - extra, 0.0, None)
-                delta += 310.0 * halo
+                halo = np.clip(fast_blur(extra, 1.35 * scale) - extra, 0.0, None)
+                delta += 290.0 * halo
                 return delta
 
             streak_sigma = self._flow_streak_sigma(scale, getattr(self, "_current_exposure", 50.0))

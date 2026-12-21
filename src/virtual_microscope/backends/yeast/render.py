@@ -262,8 +262,9 @@ class YeastRenderer:
             fine = self._sample_tile_world(
                 self._pad_fine_tile, _PAD_TILE_UM, x0_world, y0_world, scale, h, w
             )
-            # Clean medium-light neutral-gray agarose pad (~164) matching real 100x phase-contrast
-            bg = (164.0 + 1.4 * coarse + 0.45 * fine).astype(np.float32)
+            # Clean medium-neutral gray agarose pad (~152) matching real 100x phase-contrast
+            # (gives ample headroom for crisp luminous bright outer phase halos ~210-228)
+            bg = (152.0 + 1.8 * coarse + 0.65 * fine).astype(np.float32)
             if len(self._pad_cache) >= 4:
                 self._pad_cache.clear()
             self._pad_cache[key] = bg
@@ -355,15 +356,17 @@ class YeastRenderer:
                             min(1.0, vr / 0.36),
                         ))
 
-            # Subtle lipid droplets / cytoplasmic granules (only resolved at >= 40x)
+            # Cytoplasmic granules & refractile lipid droplets (resolved at >= 40x)
             if not is_dead and scale >= 3.0 and i < len(sim._lipid_droplets):
                 co, so = float(np.cos(ori)), float(np.sin(ori))
                 for g_idx, (dx, dy) in enumerate(sim._lipid_droplets[i]):
-                    wx = dx * mr_w * co - dy * mr_w * so
-                    wy = dx * mr_w * so + dy * mr_w * co
-                    # Deterministic mix of tiny refractile bright & subtle dark granules
-                    is_bright = ((i * 7 + g_idx * 13) % 5) < 2
-                    droplets.append((mx + wx * scale, my + wy * scale, is_bright))
+                    wx = dx * mr_w * asp * co - dy * mr_w * so
+                    wy = dx * mr_w * asp * so + dy * mr_w * co
+                    # Deterministic mix of dark dense granules (~70%) and bright refractile lipid bodies (~30%)
+                    h_g = (i * 11 + g_idx * 17) % 10
+                    is_bright = h_g < 3
+                    rad_scale = 0.78 + 0.55 * ((h_g * 37) % 10) / 9.0
+                    droplets.append((mx + wx * scale, my + wy * scale, is_bright, rad_scale))
 
             # Bud scars on mother cell wall / poles (annular chitin craters)
             if i < len(sim._bud_scars):
@@ -598,7 +601,8 @@ class YeastRenderer:
         grad_wide = np.clip(fast_blur(T_eff, max(1.4, 1.20 * scale)) - T_eff, 0.0, None) * (1.0 - 0.88 * mask_f)
         inner_shade = np.clip(-grad, 0.0, None) * mask_f
 
-        # 3. Smooth, softly-edged slightly brighter internal vacuoles (NO harsh eyeball ring!)
+        # 3. Crisp, translucent pale-gray internal vacuoles with delicate tonoplast rim
+        #    (matching 100x oil-immersion phase-contrast S. cerevisiae micrographs!)
         vac_f = np.zeros((h, w), dtype=np.float32)
         vac_rim_f = np.zeros((h, w), dtype=np.float32)
         if geom["vacuoles"]:
@@ -611,7 +615,7 @@ class YeastRenderer:
             for (vx, vy, va_px, vb_px, vori, vstrength) in geom["vacuoles"]:
                 vpts_f = _ellipse_pts_float(vx, vy, va_px, vb_px, vori, hi_res)
                 v_outer_polys.append(_to_fixed(vpts_f))
-                v_core_polys.append(_scaled_fixed(vpts_f, vx, vy, 0.68))
+                v_core_polys.append(_scaled_fixed(vpts_f, vx, vy, 0.78))
                 v_vals.append(vstrength)
             _fill_polys_values(vac_u8, v_outer_polys, v_vals)
             _fill_polys_values(vac_core_u8, v_core_polys, v_vals)
@@ -620,54 +624,56 @@ class YeastRenderer:
                 v_outer_polys,
                 True,
                 255,
-                thickness=max(1, int(round(0.14 * scale))),
+                thickness=max(1, int(round(0.15 * scale))),
                 lineType=cv2.LINE_AA,
                 shift=_SHIFT,
             )
-            v_outer = fast_blur(vac_u8.astype(np.float32) / 255.0, max(0.55, 0.34 * scale))
-            v_inner = fast_blur(vac_core_u8.astype(np.float32) / 255.0, max(0.65, 0.42 * scale))
-            vac_f = (0.58 * v_outer + 0.42 * v_inner) * mask_f
-            vac_rim_f = fast_blur(vac_edge_u8.astype(np.float32) / 255.0, max(0.55, 0.32 * scale)) * mask_f
+            # Crisp diffraction-limited tonoplast transition (never over-blurred!)
+            v_outer = fast_blur(vac_u8.astype(np.float32) / 255.0, max(0.45, 0.14 * scale))
+            v_inner = fast_blur(vac_core_u8.astype(np.float32) / 255.0, max(0.55, 0.20 * scale))
+            vac_f = (0.62 * v_outer + 0.38 * v_inner) * mask_f
+            vac_rim_f = fast_blur(vac_edge_u8.astype(np.float32) / 255.0, max(0.42, 0.13 * scale)) * mask_f
 
         # 4. World-anchored fine pearly cytoplasmic granularity
         tex = self._cyto_texture(x0, y0, scale, h, w)
-        cyto_region = mask_f * (1.0 - 0.80 * np.clip(vac_f, 0.0, 1.0))
+        cyto_region = mask_f * (1.0 - 0.85 * np.clip(vac_f, 0.0, 1.0))
 
         # Combine optical phase-contrast fields:
-        #   - Agarose pad ~164 (clean medium-light neutral gray)
-        #   - Delicate narrow outer phase-bright halo ~192-206 (~212 in tight clefts)
-        #   - Refined smoky dark-gray cell wall ~88-108 with faint inner pearly rim
-        #   - Translucent pearly-gray cytoplasm ~118-136
-        #   - Softly-edged slightly brighter circular/ovoid vacuole ~146-158
+        #   - Agarose pad ~152 (medium neutral gray)
+        #   - Crisp luminous outer phase-bright halo ~205-226
+        #   - Dark refractile cell wall ~68-92 with delicate bright inner diffraction fringe
+        #   - Granular pearly-gray cytoplasm ~106-126
+        #   - Distinct translucent circular/ovoid vacuole ~144-160 with crisp tonoplast border
         img += (
-            -44.0 * mask_f * (0.68 + 0.32 * pc_f)
-            + 13.0 * (T ** 1.25) * mask_f
-            - 11.5 * inner_shade
-            - 52.0 * wall_f
-            + 10.0 * inner_rim_f
-            + 138.0 * bright_halo
-            + 30.0 * grad_wide
-            + 33.0 * vac_f
-            - 6.5 * vac_rim_f
-            + 8.6 * tex * cyto_region
+            -42.0 * mask_f * (0.68 + 0.32 * pc_f)
+            + 12.0 * (T ** 1.25) * mask_f
+            - 10.5 * inner_shade
+            - 58.0 * wall_f
+            + 17.0 * inner_rim_f
+            + 175.0 * bright_halo
+            + 36.0 * grad_wide
+            + 46.0 * vac_f
+            - 14.5 * vac_rim_f
+            + 10.2 * tex * cyto_region
         )
 
-        # 5. Restrained refractile bright & subtle dark cytoplasmic granules at >= 40x
+        # 5. Crisp dark cytoplasmic granules & bright refractile lipid droplets at >= 40x
         if geom["droplets"] and scale >= 3.0:
             bright_g_u8 = np.zeros((h, w), dtype=np.uint8)
             dark_g_u8 = np.zeros((h, w), dtype=np.uint8)
-            dr_b = max(1, int(round(0.15 * scale * _SHIFT_MULT)))
-            dr_d = max(1, int(round(0.14 * scale * _SHIFT_MULT)))
-            for (lx, ly, is_bright) in geom["droplets"]:
+            for (lx, ly, is_bright, r_sc) in geom["droplets"]:
                 pt = (int(round(lx * _SHIFT_MULT)), int(round(ly * _SHIFT_MULT)))
+                dr_px = max(1, int(round(0.18 * r_sc * scale * _SHIFT_MULT)))
                 if is_bright:
-                    cv2.circle(bright_g_u8, pt, dr_b, 255, -1, lineType=cv2.LINE_AA, shift=_SHIFT)
+                    cv2.circle(bright_g_u8, pt, dr_px, 255, -1, lineType=cv2.LINE_AA, shift=_SHIFT)
                 else:
-                    cv2.circle(dark_g_u8, pt, dr_d, 255, -1, lineType=cv2.LINE_AA, shift=_SHIFT)
-            sig_g = max(0.35, 0.14 * scale)
+                    cv2.circle(dark_g_u8, pt, dr_px, 255, -1, lineType=cv2.LINE_AA, shift=_SHIFT)
+            sig_g = max(0.32, 0.11 * scale)
             bright_g = fast_blur(bright_g_u8.astype(np.float32) / 255.0, sig_g) * cyto_region
             dark_g = fast_blur(dark_g_u8.astype(np.float32) / 255.0, sig_g) * cyto_region
-            img += 30.0 * bright_g - 18.0 * dark_g
+            # Subtle bright halo around dense dark granules + crisp lipid droplet gleam
+            dark_halo = np.clip(fast_blur(dark_g, max(0.7, 0.28 * scale)) - dark_g, 0.0, None) * cyto_region
+            img += 48.0 * bright_g - 42.0 * dark_g + 26.0 * dark_halo
 
         # 6. Subtle per-cell micro-Z focus variation (authentic 100x oil-immersion DoF)
         if soft_polys and scale >= 4.0:
@@ -859,16 +865,16 @@ class YeastRenderer:
         # Subtle refractive cytoplasmic granules / lipid droplets
         if geom["droplets"] and scale >= 3.0:
             gran_u8 = np.zeros((h, w), dtype=np.uint8)
-            dr_g = max(1, int(round(0.15 * scale * _SHIFT_MULT)))
-            for (lx, ly, is_bright) in geom["droplets"]:
+            for (lx, ly, is_bright, r_sc) in geom["droplets"]:
                 pt = (int(round(lx * _SHIFT_MULT)), int(round(ly * _SHIFT_MULT)))
+                dr_g = max(1, int(round(0.17 * r_sc * scale * _SHIFT_MULT)))
                 cv2.circle(
-                    gran_u8, pt, dr_g, 255 if is_bright else 170, -1,
+                    gran_u8, pt, dr_g, 255 if is_bright else 185, -1,
                     lineType=cv2.LINE_AA, shift=_SHIFT,
                 )
-            gran_f = fast_blur(gran_u8.astype(np.float32) / 255.0, max(0.35, 0.14 * scale)) * cyto_region
-            opd += 0.18 * gran_f
-            scatter += 0.58 * gran_f
+            gran_f = fast_blur(gran_u8.astype(np.float32) / 255.0, max(0.32, 0.11 * scale)) * cyto_region
+            opd += 0.22 * gran_f
+            scatter += 0.64 * gran_f
 
         return OpticalPathField(
             opd=opd,
@@ -1111,13 +1117,13 @@ class YeastRenderer:
                 v_vals.append(vstrength)
             _fill_polys_values(vac_u8, v_polys, v_vals)
             # Clean optical transition from out-of-focus cytosol above/below the vacuole
-            vac_excl = fast_blur(vac_u8.astype(np.float32) / 255.0, max(0.48, 0.25 * scale))
-            sig *= 1.0 - 0.78 * np.clip(vac_excl, 0.0, 1.0)
+            vac_excl = fast_blur(vac_u8.astype(np.float32) / 255.0, max(0.50, 0.24 * scale))
+            sig *= 1.0 - 0.72 * np.clip(vac_excl, 0.0, 1.0)
 
         # Subtle cytoplasmic organelle speckle (world-anchored)
         if scale >= 1.8:
             tex = self._cyto_texture(x0, y0, scale, h, w)
-            sig *= 1.0 + 0.105 * tex
+            sig *= 1.0 + 0.14 * tex
 
         # Soft highlight roll-off above 205 ADU so bright mothers stay rich emerald
         over = sig > 205.0
