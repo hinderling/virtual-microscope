@@ -87,47 +87,47 @@ class BloodSmearSim(SimBase):
     _RBC_WORLD_R: float = 5.8
 
     # WBC subtypes calibrated to real 100x oil-immersion Wright-Giemsa micrographs
-    # (muted dusty Romanowsky plum-violet chromatin, translucent cytoplasm, soft dusty granules)
+    # (rich Romanowsky royal-plum/magenta-violet chromatin, translucent cytoplasm, crisp granules)
     WBC_TYPES = {
         "neutrophil": {
             "fraction": 0.60,
             "size_um": 13.8,
             "nucleus_lobes": (3, 5),
-            "nucleus_rgb": (112, 62, 128),     # muted dusty Romanowsky plum-violet
-            "cyto_rgb": (228, 204, 206),       # translucent pale warm rose-lilac
-            "granule_rgb": (196, 154, 168),    # delicate sandy dusty pink-mauve granules
+            "nucleus_rgb": (94, 34, 130),      # rich Romanowsky magenta-violet chromatin
+            "cyto_rgb": (236, 214, 224),       # translucent pale blush-lilac cytoplasm
+            "granule_rgb": (162, 104, 168),    # crisp fine azurophilic / lilac-pink granules
         },
         "lymphocyte": {
             "fraction": 0.28,
             "size_um": 9.5,
             "nucleus_lobes": (1, 1),
-            "nucleus_rgb": (104, 54, 122),     # condensed clumped dusty plum-purple
-            "cyto_rgb": (182, 184, 208),       # soft translucent pale periwinkle-lavender
+            "nucleus_rgb": (86, 30, 126),      # deeply condensed clumped royal-violet chromatin
+            "cyto_rgb": (166, 174, 222),       # crisp translucent robin's-egg periwinkle-blue rim
             "granule_rgb": None,
         },
         "monocyte": {
             "fraction": 0.06,
             "size_um": 17.6,
             "nucleus_lobes": (1, 1),
-            "nucleus_rgb": (130, 82, 144),     # lighter lacy dusty mauve-violet chromatin
-            "cyto_rgb": (198, 192, 206),       # translucent smoky pale lilac-gray
-            "granule_rgb": (176, 164, 184),    # subtle dusty ground-glass azurophilic texture
+            "nucleus_rgb": (118, 60, 144),     # lacy reddish-violet reticular chromatin
+            "cyto_rgb": (190, 192, 212),       # translucent ground-glass blue-gray cytoplasm
+            "granule_rgb": (160, 148, 178),    # fine dusty azurophilic ground-glass stipple
         },
         "eosinophil": {
             "fraction": 0.04,
             "size_um": 13.8,
             "nucleus_lobes": (2, 2),
-            "nucleus_rgb": (114, 66, 134),     # muted plum-violet bilobed nucleus
-            "cyto_rgb": (222, 188, 184),       # pale dusty rose-cream matrix
-            "granule_rgb": (192, 128, 124),    # muted dusty rose-terracotta-coral granules
+            "nucleus_rgb": (98, 40, 134),      # rich plum-violet bilobed spectacle nucleus
+            "cyto_rgb": (232, 198, 190),       # pale warm rose-peach matrix between granules
+            "granule_rgb": (214, 112, 88),     # vivid refractile coral-orange eosinophilic beads
         },
         "basophil": {
             "fraction": 0.02,
             "size_um": 12.6,
             "nucleus_lobes": (2, 2),
-            "nucleus_rgb": (128, 86, 146),     # paler dusty purple (partially veiled)
-            "cyto_rgb": (206, 194, 208),       # soft pale misty lilac matrix
-            "granule_rgb": (74, 48, 98),       # soft deep dusky plum-indigo granules
+            "nucleus_rgb": (118, 68, 144),     # paler violet bilobed nucleus (partially veiled)
+            "cyto_rgb": (208, 196, 218),       # pale misty lavender matrix
+            "granule_rgb": (54, 28, 86),       # dense coarse dark indigo-purple metachromatic granules
         },
     }
 
@@ -180,7 +180,7 @@ class BloodSmearSim(SimBase):
         self._seed = int(seed)
         self._dof_table = {10: 6.0, 20: 4.0, 40: 1.5, 100: 0.5}
         self._blur_scale_table = {10: 0.35, 20: 0.65, 40: 1.2, 100: 2.2}
-        self._psf_table = {10: 0.35, 20: 0.45, 40: 0.58, 100: 0.80}
+        self._psf_table = {10: 0.30, 20: 0.38, 40: 0.46, 100: 0.52}
 
         self._noise_rng = np.random.default_rng(self._seed + 7777)
 
@@ -207,17 +207,17 @@ class BloodSmearSim(SimBase):
         ]
         self._tx_fields_cache: tuple | None = None
 
-        # Calibrated Wright-Giemsa optical palette (empirically matched to 100x micrographs)
-        # Warm Köhler halogen creamy-ivory plasma background
-        self._bg_color = np.array([245.0, 231.0, 215.0], dtype=np.float32)
-        # Beer-Lambert hemoglobin optical absorption (delicate translucent dusty rose-peach):
-        # Single RBC torus ~ (216, 178, 167), gentle central pallor ~ (237, 217, 203),
-        # overlapping pair naturally darkens to dusky warm rose-taupe ~ (190, 141, 131).
-        self._hb_alpha = np.array([0.126, 0.282, 0.278], dtype=np.float32)
-        self._rbc_body = np.array([216.0, 178.0, 167.0], dtype=np.float32)
-        self._rbc_pallor = np.array([237.0, 217.0, 203.0], dtype=np.float32)
-        self._rbc_edge = np.array([196.0, 156.0, 147.0], dtype=np.float32)
-        self._plt_color = np.array([162.0, 128.0, 178.0], dtype=np.float32)
+        # Calibrated Wright-Giemsa optical palette (matched to 100x oil-immersion micrographs)
+        # Clean luminous Köhler warm blush-ivory brightfield glass background
+        self._bg_color = np.array([249.0, 241.0, 236.0], dtype=np.float32)
+        # Beer-Lambert eosin-hemoglobin optical absorption (translucent salmon-rose RBCs):
+        # Single RBC torus ~ (225, 174, 181), luminous central pallor ~ (244, 226, 224),
+        # overlapping pair naturally darkens to rich dusky rose-plum ~ (203, 127, 139).
+        self._hb_alpha = np.array([0.098, 0.318, 0.256], dtype=np.float32)
+        self._rbc_body = np.array([225.0, 174.0, 181.0], dtype=np.float32)
+        self._rbc_pallor = np.array([244.0, 226.0, 224.0], dtype=np.float32)
+        self._rbc_edge = np.array([204.0, 148.0, 157.0], dtype=np.float32)
+        self._plt_color = np.array([154.0, 108.0, 182.0], dtype=np.float32)
 
         # Registered OpticalPipeline instances for SimBase hook compatibility
         p = OpticalPipeline(
@@ -394,7 +394,7 @@ class BloodSmearSim(SimBase):
         self._rbc_wobble_p4 = self.rng.uniform(0.0, 2.0 * np.pi, self.n_rbc).astype(np.float32)
         self._rbc_pallor_dx = self.rng.uniform(-0.10, 0.10, self.n_rbc).astype(np.float32)
         self._rbc_pallor_dy = self.rng.uniform(-0.10, 0.10, self.n_rbc).astype(np.float32)
-        self._rbc_pallor_c0 = self.rng.uniform(0.14, 0.28, self.n_rbc).astype(np.float32)
+        self._rbc_pallor_c0 = self.rng.uniform(0.08, 0.20, self.n_rbc).astype(np.float32)
         self._rbc_seeds = self.rng.integers(1, 2**31 - 1, size=self.n_rbc, dtype=np.int64)
 
         # Assign RBC morphologies
@@ -621,11 +621,13 @@ class BloodSmearSim(SimBase):
         p4: float = 0.0,
         pdx: float = 0.0,
         pdy: float = 0.0,
-        pallor_c0: float = 0.26,
+        pallor_c0: float = 0.14,
         hue_shift: float = 0.0,
         is_rouleaux: bool = False,
         morph: str = "normal",
         cell_seed: int = 0,
+        sub_dx: float = 0.0,
+        sub_dy: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray | None, int]:
         """Compute RGB Beer-Lambert transmittance patch T in (0, 1] for an RBC.
 
@@ -635,6 +637,9 @@ class BloodSmearSim(SimBase):
         half = max(2, int(np.ceil(r_px * pad_mult)) + 2)
         size = 2 * half + 1
         xs, ys = self._local_grid(half)
+        if sub_dx != 0.0 or sub_dy != 0.0:
+            xs = xs - np.float32(sub_dx)
+            ys = ys - np.float32(sub_dy)
 
         ca, sa = float(np.cos(-angle)), float(np.sin(-angle))
         xr = xs * ca - ys * sa
@@ -693,7 +698,7 @@ class BloodSmearSim(SimBase):
             )
 
         t = rad / np.maximum(0.65, contour)
-        aa_w = max(1.15 / a, 0.042)
+        aa_w = max(0.85 / a, 0.026)
         alpha_mask = np.clip((1.0 - t) / aa_w, 0.0, 1.0)
         # Smoothstep anti-aliasing for natural optical diffraction boundary
         alpha_mask = alpha_mask * alpha_mask * (3.0 - 2.0 * alpha_mask)
@@ -714,30 +719,30 @@ class BloodSmearSim(SimBase):
 
         if morph == "spherocyte":
             # Dense hyperchromic microspherocyte: smooth dome with zero central pallor
-            thick = 1.52 * tint * np.sqrt(np.maximum(0.0, 1.0 - ti * ti * 0.80))
-            thick = np.maximum(thick, 0.72 * tint) * ai
+            thick = 1.56 * tint * np.sqrt(np.maximum(0.0, 1.0 - ti * ti * 0.78))
+            thick = np.maximum(thick, 0.76 * tint) * ai
             hb = hb_cell
         elif morph == "target":
             # Authentic soft-transition codocyte (bell/target RBC, not harsh cartoon bullseye)
-            outer_rim = np.exp(-((ti - 0.77) / 0.21) ** 2) * 1.02
-            center_btn = np.exp(-((t_pal) / 0.28) ** 2) * 0.82
-            base = 0.20 + 0.08 * (1.0 - ti * ti)
+            outer_rim = np.exp(-((ti - 0.79) / 0.18) ** 2) * 1.05
+            center_btn = np.exp(-((t_pal) / 0.25) ** 2) * 0.85
+            base = 0.14 + 0.07 * (1.0 - ti * ti)
             thick = (base + outer_rim + center_btn) * tint * ai
             hb = hb_cell
         elif morph == "polychromatic":
-            # Translucent young reticulocyte: genuine Beer-Lambert dusty mauve-lavender biconcave disc
-            pallor_s = 1.0 / (1.0 + np.exp(-5.0 * (t_pal - 0.34)))
-            rim_roll = np.power(np.maximum(0.0, 1.0 - np.power(ti, 4.0)), 0.30)
-            thick = (0.58 + 0.44 * pallor_s) * rim_roll * tint * ai
-            hb = np.array([0.215, 0.268, 0.190], dtype=np.float32)
+            # Translucent young reticulocyte: genuine Beer-Lambert bluish-mauve biconcave disc
+            pallor_s = 1.0 / (1.0 + np.exp(-5.4 * (t_pal - 0.34)))
+            rim_roll = np.power(np.maximum(0.0, 1.0 - np.power(ti, 5.2)), 0.25)
+            thick = (0.56 + 0.46 * pallor_s) * rim_roll * tint * ai
+            hb = np.array([0.235, 0.265, 0.172], dtype=np.float32)
         else:
             # Photorealistic Wright-Giemsa biconcave profile matched to real 100x micrographs:
-            # Gentle gradual central pallor (no harsh white cutout), lush translucent rose-buff
-            # hemoglobin rim, and delicate soft optical roll-off at cell margin.
-            pallor_dip = 1.0 / (1.0 + np.exp(-7.6 * (t_pal - 0.38)))
-            rim_roll = np.power(np.maximum(0.0, 1.0 - np.power(ti, 4.2)), 0.32)
-            biconcave = (pallor_c0 + (1.08 - pallor_c0) * pallor_dip) * rim_roll
-            rim_edge = 0.065 * np.exp(-((ti - 0.90) / 0.07) ** 2)
+            # Crisp luminous central pallor (~1/3 diameter), lush salmon-rose hemoglobin torus,
+            # and crisp refractive outer edge with subtle Becke diffraction rim.
+            pallor_dip = 1.0 / (1.0 + np.exp(-8.8 * (t_pal - 0.39)))
+            rim_roll = np.power(np.maximum(0.0, 1.0 - np.power(ti, 5.8)), 0.24)
+            biconcave = (pallor_c0 + (1.06 - pallor_c0) * pallor_dip) * rim_roll
+            rim_edge = 0.115 * np.exp(-((ti - 0.935) / 0.055) ** 2)
             thick = (biconcave + rim_edge) * tint * ai
             hb = hb_cell
 
@@ -751,7 +756,7 @@ class BloodSmearSim(SimBase):
         T_in = np.exp(-thick[:, None] * np.maximum(0.02, hb)[None, :])
         # Delicate bright Becke diffraction highlight just inside outer meniscus
         if a >= 10.0 and morph != "spherocyte":
-            halo = 0.022 * np.exp(-((ti - 0.86) / 0.08) ** 2) * ai
+            halo = 0.028 * np.exp(-((ti - 0.855) / 0.065) ** 2) * ai
             T_in = np.clip(T_in + halo[:, None], 0.05, 1.0)
 
         T[inside] = T_in
@@ -778,7 +783,7 @@ class BloodSmearSim(SimBase):
         u = xr / elong
         spine_y = bend * (u * u - 0.35) + 0.04 * np.sin(3.0 * u + wob_p)
         u_clip = np.clip(np.abs(u), 0.0, 1.0)
-        local_w = width_f * np.power(np.maximum(0.0, 1.0 - u_clip * u_clip), 0.72)
+        local_w = width_f * np.power(np.maximum(0.0, 1.0 - u_clip * u_clip), 0.58)
         local_w = local_w * (1.0 + 0.10 * u + 0.06 * np.cos(4.0 * u + wob_p))
 
         dy = np.abs(yr - spine_y)
@@ -896,7 +901,7 @@ class BloodSmearSim(SimBase):
             a_roi = rouleaux_alpha[sy0:sy1, sx0:sx1, None]
             beer = dst * T_roi
             coin_top = self._bg_color[None, None, :] * T_roi
-            blended = beer * 0.72 + coin_top * 0.28
+            blended = beer * 0.78 + coin_top * 0.22
             canvas[dy0:dy1, dx0:dx1] = dst * (1.0 - a_roi) + blended * a_roi
 
     def _paint_inclusions_viewport(
@@ -949,11 +954,20 @@ class BloodSmearSim(SimBase):
     # ── WBC morphology & Romanowsky chromatin rendering ──────────────────
 
     def _build_wbc_geometry(
-        self, wtype: str, r_px: float, wbc_seed: int, half: int
+        self,
+        wtype: str,
+        r_px: float,
+        wbc_seed: int,
+        half: int,
+        sub_dx: float = 0.0,
+        sub_dy: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
         """Build deterministic organic cell mask, subtle rim mask, nuclear mask, metadata."""
         size = 2 * half + 1
         xs, ys = self._local_grid(half)
+        if sub_dx != 0.0 or sub_dy != 0.0:
+            xs = xs - np.float32(sub_dx)
+            ys = ys - np.float32(sub_dy)
         rng_l = np.random.default_rng(wbc_seed & 0xFFFFFFFF)
 
         rad = np.hypot(xs, ys)
@@ -973,12 +987,12 @@ class BloodSmearSim(SimBase):
         meta: dict = {"rng": rng_l, "xs": xs, "ys": ys, "r_norm": r_norm}
 
         if wtype == "neutrophil":
-            # 3-5 plump irregular organic lobes along a sinuous curved arc
-            # linked by very delicate hair-thin curved chromatin strands.
+            # 3-5 plump irregular organic lobulated chromatin segments along a curved arc
+            # linked by crisp delicate dark-violet chromatin filaments.
             n_lobes = int(rng_l.integers(3, 6))
-            arc_span = float(rng_l.uniform(1.25 * np.pi, 1.72 * np.pi))
+            arc_span = float(rng_l.uniform(1.30 * np.pi, 1.78 * np.pi))
             base_ang = float(rng_l.uniform(0.0, 2.0 * np.pi))
-            ring_r = r_px * float(rng_l.uniform(0.35, 0.44))
+            ring_r = r_px * float(rng_l.uniform(0.36, 0.45))
             lobe_pts = []
             for j in range(n_lobes):
                 frac = j / max(1, n_lobes - 1)
@@ -989,7 +1003,7 @@ class BloodSmearSim(SimBase):
                 lobe_pts.append((lx, ly))
 
                 la = r_px * float(rng_l.uniform(0.26, 0.33))
-                lb = r_px * float(rng_l.uniform(0.19, 0.25))
+                lb = r_px * float(rng_l.uniform(0.20, 0.26))
                 lang = ang + np.pi / 2.0 + float(rng_l.uniform(-0.70, 0.70))
                 ca, sa = float(np.cos(-lang)), float(np.sin(-lang))
                 dx = xs - lx
@@ -1001,13 +1015,14 @@ class BloodSmearSim(SimBase):
                 l_wob = (
                     1.0
                     + 0.13 * np.cos(2.0 * lth + float(rng_l.uniform(0, 6.28)))
-                    + 0.09 * np.cos(3.0 * lth + float(rng_l.uniform(0, 6.28)))
+                    + 0.075 * np.cos(3.0 * lth + float(rng_l.uniform(0, 6.28)))
+                    + 0.045 * np.cos(5.0 * lth + float(rng_l.uniform(0, 6.28)))
                 )
-                l_alpha = np.clip((1.0 - lr / l_wob) / max(0.06, 1.2 / max(2.0, lb)), 0.0, 1.0)
+                l_alpha = np.clip((1.0 - lr / l_wob) / max(0.05, 1.0 / max(2.0, lb)), 0.0, 1.0)
                 nuc_mask = np.maximum(nuc_mask, l_alpha)
 
-            # Very delicate sinuous chromatin strands linking adjacent lobes
-            fil_w = max(0.7, r_px * 0.022)
+            # Crisp delicate sinuous chromatin strands linking adjacent lobes
+            fil_w = max(0.8, r_px * 0.028)
             fil_layer = np.zeros((size, size), dtype=np.float32)
             for j in range(len(lobe_pts) - 1):
                 p0 = np.array(lobe_pts[j], dtype=np.float32)
@@ -1023,7 +1038,7 @@ class BloodSmearSim(SimBase):
                 )
                 pts_i = np.round(pts_curve + half).astype(np.int32).reshape(-1, 1, 2)
                 cv2.polylines(
-                    fil_layer, [pts_i], False, 0.74, max(1, int(round(fil_w))), cv2.LINE_AA
+                    fil_layer, [pts_i], False, 0.86, max(1, int(round(fil_w))), cv2.LINE_AA
                 )
             nuc_mask = np.maximum(nuc_mask, fil_layer)
             meta["lobe_pts"] = lobe_pts
@@ -1149,15 +1164,17 @@ class BloodSmearSim(SimBase):
 
         half = max(4, int(np.ceil(r_px * 1.18)) + 2)
         size = 2 * half + 1
+        ix = int(round(cx_px))
+        iy = int(round(cy_px))
+        sub_dx = cx_px - ix
+        sub_dy = cy_px - iy
         cell_alpha, rim_mask, nuc_mask, meta = self._build_wbc_geometry(
-            wtype, r_px, wbc_seed, half
+            wtype, r_px, wbc_seed, half, sub_dx=sub_dx, sub_dy=sub_dy
         )
         rng_l = meta["rng"]
         r_norm = meta["r_norm"]
 
         h, w = canvas.shape[:2]
-        ix = int(round(cx_px))
-        iy = int(round(cy_px))
         y0, x0 = iy - half, ix - half
         y1, x1 = y0 + size, x0 + size
         sy0, sx0 = max(0, -y0), max(0, -x0)
@@ -1177,36 +1194,38 @@ class BloodSmearSim(SimBase):
 
         cyto_img = np.broadcast_to(cyto_base, (size, size, 3)).copy()
         if wtype == "neutrophil":
-            # Soft dusty sandy rose-lilac cytoplasmic granulation (like real 100x PMNs)
-            sand_blur = cv2.GaussianBlur(tex_sand, (0, 0), 0.85)
-            cyto_mod = 1.0 + 0.028 * tex_coarse + 0.032 * tex_fine + 0.036 * sand_blur
+            # Fine crisp sandy lilac-magenta cytoplasmic granulation (matched to 100x PMNs)
+            sand_blur = cv2.GaussianBlur(tex_sand, (0, 0), 0.55)
+            cyto_mod = 1.0 + 0.030 * tex_coarse + 0.036 * tex_fine + 0.048 * sand_blur
             cyto_img *= cyto_mod[:, :, None]
-            # Subtle dusty mauve micro-granule blush (no high-contrast pepper)
-            cyto_img[..., 1] -= np.maximum(0.0, sand_blur) * 10.0
-            cyto_img[..., 2] -= np.maximum(0.0, sand_blur) * 4.0
+            # Delicate lilac-magenta specific granule peppering
+            g_pos = np.maximum(0.0, sand_blur)
+            cyto_img[..., 0] -= g_pos * 7.0
+            cyto_img[..., 1] -= g_pos * 18.0
+            cyto_img[..., 2] -= g_pos * 5.0
         elif wtype == "lymphocyte":
-            # Translucent pale dusty lavender-periwinkle rim with subtle perinuclear halo
-            sand_blur = cv2.GaussianBlur(tex_sand, (0, 0), 0.75)
-            cyto_mod = (
-                1.0
-                + 0.030 * tex_coarse
-                + 0.032 * tex_fine
-                + 0.025 * sand_blur
-                - 0.065 * np.clip((r_norm - 0.72) / 0.28, 0.0, 1.0)
-            )
-            cyto_img *= cyto_mod[:, :, None]
-            # Delicate pale clearing halo near the nuclear margin
-            halo_m = np.clip((0.72 - r_norm) / 0.25, 0.0, 1.0) * 0.14
-            cyto_img = cyto_img * (1.0 - halo_m[:, :, None]) + np.array([232.0, 224.0, 226.0], dtype=np.float32) * halo_m[:, :, None]
-        elif wtype == "monocyte":
-            # Translucent smoky ground-glass pale slate-lilac granulation
-            sand_blur = cv2.GaussianBlur(tex_sand, (0, 0), 0.85)
+            # Translucent robin's-egg periwinkle-blue rim with crisp basophilic outer shading
+            sand_blur = cv2.GaussianBlur(tex_sand, (0, 0), 0.65)
             cyto_mod = (
                 1.0
                 + 0.032 * tex_coarse
-                + 0.038 * tex_fine
+                + 0.036 * tex_fine
                 + 0.028 * sand_blur
-                - 0.045 * np.clip((r_norm - 0.75) / 0.25, 0.0, 1.0)
+                - 0.085 * np.clip((r_norm - 0.70) / 0.30, 0.0, 1.0)
+            )
+            cyto_img *= cyto_mod[:, :, None]
+            # Delicate pale perinuclear clearing halo near nuclear margin
+            halo_m = np.clip((0.74 - r_norm) / 0.24, 0.0, 1.0) * 0.18
+            cyto_img = cyto_img * (1.0 - halo_m[:, :, None]) + np.array([228.0, 224.0, 238.0], dtype=np.float32) * halo_m[:, :, None]
+        elif wtype == "monocyte":
+            # Translucent smoky ground-glass blue-gray granulation
+            sand_blur = cv2.GaussianBlur(tex_sand, (0, 0), 0.72)
+            cyto_mod = (
+                1.0
+                + 0.034 * tex_coarse
+                + 0.042 * tex_fine
+                + 0.035 * sand_blur
+                - 0.055 * np.clip((r_norm - 0.74) / 0.26, 0.0, 1.0)
             )
             cyto_img *= cyto_mod[:, :, None]
         else:
@@ -1214,25 +1233,25 @@ class BloodSmearSim(SimBase):
             cyto_img *= cyto_mod[:, :, None]
 
         # Very delicate soft optical cell membrane edge (NEVER a dark vector outline)
-        cyto_img *= (1.0 - 0.042 * rim_mask)[:, :, None]
+        cyto_img *= (1.0 - 0.052 * rim_mask)[:, :, None]
 
-        # -- Cytoplasmic granules & vacuoles (optically soft, authentic Wright-Giemsa) --
+        # -- Cytoplasmic granules & vacuoles (crisp authentic Wright-Giemsa) --
         if wtype == "neutrophil" and r_px >= 6.0:
-            # Soft dusty lilac-pink specific/azurophilic micro-granules
+            # Fine crisp azurophilic & lilac-pink specific micro-granules
             gran_layer = cyto_img.copy()
-            n_gran = int(min(180, max(30, r_px * 3.0)))
+            n_gran = int(min(260, max(45, r_px * 4.4)))
             g_rgb = np.array(params["granule_rgb"], dtype=np.float32)
             for _ in range(n_gran):
                 ang = float(rng_l.uniform(0.0, 2.0 * np.pi))
-                rr = r_px * 0.90 * float(np.sqrt(rng_l.uniform(0.0, 1.0)))
+                rr = r_px * 0.92 * float(np.sqrt(rng_l.uniform(0.0, 1.0)))
                 gx = int(round(half + np.cos(ang) * rr))
                 gy = int(round(half + np.sin(ang) * rr))
-                if 0 <= gx < size and 0 <= gy < size and cell_alpha[gy, gx] > 0.45:
-                    jit = float(rng_l.uniform(0.86, 1.10))
+                if 0 <= gx < size and 0 <= gy < size and cell_alpha[gy, gx] > 0.42:
+                    jit = float(rng_l.uniform(0.76, 1.14))
                     col = tuple(float(np.clip(c * jit, 0, 255)) for c in g_rgb)
                     cv2.circle(gran_layer, (gx, gy), 1, col, -1, cv2.LINE_AA)
-            gran_layer = cv2.GaussianBlur(gran_layer, (0, 0), 0.65)
-            cyto_img = cyto_img * 0.38 + gran_layer * 0.62
+            gran_layer = cv2.GaussianBlur(gran_layer, (0, 0), 0.42)
+            cyto_img = cyto_img * 0.28 + gran_layer * 0.72
 
         elif wtype == "monocyte" and r_px >= 8.0:
             # Translucent soft-edged pale vacuoles clustered in open cytoplasm
@@ -1285,49 +1304,52 @@ class BloodSmearSim(SimBase):
                             g_base[1] * jit - warm * 0.3,
                             g_base[2] * jit - warm * 0.4,
                         ], dtype=np.float32)
-                        rim_c = tuple(float(np.clip(c * 0.84, 0, 255)) for c in g_col)
+                        rim_c = tuple(float(np.clip(c * 0.76, 0, 255)) for c in g_col)
                         body_c = tuple(float(np.clip(c, 0, 255)) for c in g_col)
                         cv2.circle(gran_layer, (px, py), gr_i + (1 if gr_i >= 2 else 0), rim_c, -1, cv2.LINE_AA)
                         cv2.circle(gran_layer, (px, py), gr_i, body_c, -1, cv2.LINE_AA)
                         if gr_i >= 2:
                             hi_c = (
-                                float(min(255.0, g_col[0] * 1.08 + 8.0)),
-                                float(min(255.0, g_col[1] * 1.15 + 10.0)),
-                                float(min(255.0, g_col[2] * 1.12 + 10.0)),
+                                float(min(255.0, g_col[0] * 1.12 + 18.0)),
+                                float(min(255.0, g_col[1] * 1.24 + 22.0)),
+                                float(min(255.0, g_col[2] * 1.18 + 16.0)),
                             )
                             cv2.circle(gran_layer, (px - 1, py - 1), max(1, gr_i // 2), hi_c, -1)
-            # Soft optical cohesion so granules look like a real refractile microscopic mosaic
-            cyto_img = cv2.GaussianBlur(gran_layer, (0, 0), 0.55)
+            # Crisp refractile mosaic of coral-orange eosinophilic beads
+            cyto_img = cv2.GaussianBlur(gran_layer, (0, 0), 0.35)
 
         # -- Multi-scale Clumped Heterochromatin / Parachromatin Romanowsky Nuclear Texture --
-        chrom_coarse = _smooth_noise_field(rng_l, size, size, grid_size=max(6, size // 10))
-        chrom_med = _smooth_noise_field(rng_l, size, size, grid_size=max(10, size // 5))
-        chrom_fine = _smooth_noise_field(rng_l, size, size, grid_size=max(14, size // 3))
+        chrom_coarse = _smooth_noise_field(rng_l, size, size, grid_size=max(7, size // 8))
+        chrom_med = _smooth_noise_field(rng_l, size, size, grid_size=max(12, size // 4))
+        chrom_fine = _smooth_noise_field(rng_l, size, size, grid_size=max(18, size // 2))
         if wtype == "monocyte":
-            chrom = 0.38 * chrom_coarse + 0.36 * chrom_med + 0.26 * chrom_fine
-            nuc_dark = nuc_base * 0.74
-            nuc_light = np.clip(nuc_base * 1.32 + np.array([24.0, 28.0, 22.0], dtype=np.float32), 0, 255)
-            mix = np.clip(0.52 + 0.32 * chrom, 0.0, 1.0)
+            # Lacy reticular brain-like chromatin folds
+            chrom = 0.34 * chrom_coarse + 0.38 * chrom_med + 0.28 * chrom_fine
+            nuc_dark = nuc_base * 0.68
+            nuc_light = np.clip(nuc_base * 1.44 + np.array([30.0, 34.0, 26.0], dtype=np.float32), 0, 255)
+            mix = np.clip(0.52 + 0.36 * chrom, 0.0, 1.0)
         elif wtype == "lymphocyte":
-            chrom = 0.48 * chrom_coarse + 0.32 * chrom_med + 0.20 * chrom_fine
-            nuc_dark = nuc_base * 0.66
-            nuc_light = np.clip(nuc_base * 1.44 + np.array([30.0, 28.0, 26.0], dtype=np.float32), 0, 255)
-            mix = np.clip(0.38 + 0.36 * chrom, 0.0, 1.0)
+            # Coarse blocky clumped heterochromatin with crisp violet parachromatin clefts
+            chrom = 0.44 * chrom_coarse + 0.34 * chrom_med + 0.22 * chrom_fine
+            nuc_dark = nuc_base * 0.56
+            nuc_light = np.clip(nuc_base * 1.62 + np.array([38.0, 30.0, 38.0], dtype=np.float32), 0, 255)
+            mix = np.clip(0.36 + 0.42 * chrom, 0.0, 1.0)
         else:
-            chrom = 0.46 * chrom_coarse + 0.34 * chrom_med + 0.20 * chrom_fine
-            nuc_dark = nuc_base * 0.66
-            nuc_light = np.clip(nuc_base * 1.46 + np.array([30.0, 28.0, 26.0], dtype=np.float32), 0, 255)
-            mix = np.clip(0.40 + 0.36 * chrom, 0.0, 1.0)
+            # Segmented neutrophil/eosinophil: deeply condensed heterochromatin clumps + pale clefts
+            chrom = 0.42 * chrom_coarse + 0.36 * chrom_med + 0.22 * chrom_fine
+            nuc_dark = nuc_base * 0.54
+            nuc_light = np.clip(nuc_base * 1.65 + np.array([42.0, 32.0, 38.0], dtype=np.float32), 0, 255)
+            mix = np.clip(0.38 + 0.42 * chrom, 0.0, 1.0)
 
-        # Soft nuclear membrane chromatin condensation (no hard black ring)
-        nuc_edge_dark = 1.0 - 0.14 * (1.0 - np.clip(nuc_mask * 2.4 - 1.1, 0.0, 1.0))
+        # Nuclear membrane heterochromatin condensation
+        nuc_edge_dark = 1.0 - 0.18 * (1.0 - np.clip(nuc_mask * 2.5 - 1.1, 0.0, 1.0))
         nuc_img = (
             nuc_dark[None, None, :] * (1.0 - mix[:, :, None])
             + nuc_light[None, None, :] * mix[:, :, None]
         ) * nuc_edge_dark[:, :, None]
 
-        # Subtle optical blur on nuclear mask for authentic Romanowsky chromatin softness
-        nuc_soft = cv2.GaussianBlur(nuc_mask, (0, 0), max(0.35, min(0.85, r_px * 0.018))) if r_px >= 8.0 else nuc_mask
+        # Subtle optical softness on nuclear mask for crisp Romanowsky chromatin edge
+        nuc_soft = cv2.GaussianBlur(nuc_mask, (0, 0), max(0.28, min(0.60, r_px * 0.013))) if r_px >= 8.0 else nuc_mask
         comp = cyto_img * (1.0 - nuc_soft[:, :, None]) + nuc_img * nuc_soft[:, :, None]
 
         # Eosinophil: subtle muted granules softly veiling the nuclear bridge/margins
@@ -1361,11 +1383,11 @@ class BloodSmearSim(SimBase):
                 gy_f = float(np.sin(ang) * rr)
                 gxi, gyi = int(round(half + gx_f)), int(round(half + gy_f))
                 if 0 <= gxi < size and 0 <= gyi < size and cell_alpha[gyi, gxi] > 0.45:
-                    gr = base_gr * float(rng_l.uniform(0.62, 1.28))
+                    gr = base_gr * float(rng_l.uniform(0.58, 1.24))
                     d2 = (xs_l - gx_f) ** 2 + (ys_l - gy_f) ** 2
-                    gm = np.exp(-0.5 * d2 / max(0.45, (gr * 0.72) ** 2)) * float(rng_l.uniform(0.58, 0.86))
-                    g_alpha = np.clip(g_alpha + gm * (1.0 - g_alpha * 0.65), 0.0, 0.90)
-                    g_dark = np.maximum(g_dark, gm * float(rng_l.uniform(0.75, 1.20)))
+                    gm = np.exp(-0.5 * d2 / max(0.38, (gr * 0.62) ** 2)) * float(rng_l.uniform(0.68, 0.94))
+                    g_alpha = np.clip(g_alpha + gm * (1.0 - g_alpha * 0.55), 0.0, 0.94)
+                    g_dark = np.maximum(g_dark, gm * float(rng_l.uniform(0.82, 1.25)))
             # Vary granule hue slightly between deep dusky indigo-plum and softer slate-violet
             g_light = np.array([112.0, 82.0, 138.0], dtype=np.float32)
             w_d = np.clip(g_dark, 0.0, 1.0)[:, :, None]
@@ -1402,6 +1424,10 @@ class BloodSmearSim(SimBase):
         xs, ys = self._local_grid(half)
 
         ix, iy = int(round(cx_px)), int(round(cy_px))
+        sub_dx = cx_px - ix
+        sub_dy = cy_px - iy
+        xs = xs - np.float32(sub_dx)
+        ys = ys - np.float32(sub_dy)
         y0, x0 = iy - half, ix - half
         y1, x1 = y0 + size, x0 + size
         sy0, sx0 = max(0, -y0), max(0, -x0)
@@ -1419,30 +1445,31 @@ class BloodSmearSim(SimBase):
         theta = np.arctan2(yr, xr)
         contour = (
             1.0
-            + 0.14 * np.cos(2.0 * theta + float(rng_l.uniform(0, 6.28)))
-            + 0.13 * np.cos(3.0 * theta + float(rng_l.uniform(0, 6.28)))
-            + 0.10 * np.cos(5.0 * theta + float(rng_l.uniform(0, 6.28)))
+            + 0.16 * np.cos(2.0 * theta + float(rng_l.uniform(0, 6.28)))
+            + 0.15 * np.cos(3.0 * theta + float(rng_l.uniform(0, 6.28)))
+            + 0.14 * np.cos(5.0 * theta + float(rng_l.uniform(0, 6.28)))
+            + 0.10 * np.cos(7.0 * theta + float(rng_l.uniform(0, 6.28)))
         )
-        t = rad / np.maximum(0.5, contour)
-        # Misty translucent pale-lilac hyalomere with soft feathered fringe
-        hyal_alpha = np.clip((1.15 - t) / max(0.32, 1.5 / max(1.5, r_px)), 0.0, 1.0)
-        hyal_alpha = (hyal_alpha * hyal_alpha * (3.0 - 2.0 * hyal_alpha)) * 0.50
+        t = rad / np.maximum(0.45, contour)
+        # Translucent wispy lavender-blue hyalomere with irregular dendritic margin
+        hyal_alpha = np.clip((1.16 - t) / max(0.28, 1.3 / max(1.5, r_px)), 0.0, 1.0)
+        hyal_alpha = (hyal_alpha * hyal_alpha * (3.0 - 2.0 * hyal_alpha)) * 0.56
 
-        # Soft Gaussian granulomere stippling concentrated toward center
+        # Crisp clustered azurophilic purple-magenta granulomere concentrated toward center
         gran_a = np.zeros((size, size), dtype=np.float32)
-        n_dots = int(rng_l.integers(6, 13))
-        dot_r = max(0.85, r_px * 0.22)
+        n_dots = int(rng_l.integers(8, 16))
+        dot_r = max(0.72, r_px * 0.18)
         for _ in range(n_dots):
             ang = float(rng_l.uniform(0.0, 2.0 * np.pi))
-            rr = r_px * 0.58 * float(np.sqrt(rng_l.uniform(0.0, 1.0)))
+            rr = r_px * 0.56 * float(np.sqrt(rng_l.uniform(0.0, 1.0)))
             gx_f = float(np.cos(ang) * rr)
             gy_f = float(np.sin(ang) * rr)
             d2 = (xs - gx_f) ** 2 + (ys - gy_f) ** 2
-            gm = np.exp(-0.5 * d2 / max(0.35, (dot_r * 0.80) ** 2)) * float(rng_l.uniform(0.35, 0.62))
-            gran_a = np.maximum(gran_a, gm)
+            gm = np.exp(-0.5 * d2 / max(0.28, (dot_r * 0.72) ** 2)) * float(rng_l.uniform(0.48, 0.80))
+            gran_a = np.clip(gran_a + gm * (1.0 - gran_a * 0.45), 0.0, 0.90)
 
-        hyal_col = np.array([206.0, 182.0, 208.0], dtype=np.float32)
-        gran_col = np.array([144.0, 102.0, 162.0], dtype=np.float32)
+        hyal_col = np.array([204.0, 184.0, 224.0], dtype=np.float32)
+        gran_col = np.array([128.0, 64.0, 162.0], dtype=np.float32)
         total_a = gran_a + hyal_alpha * (1.0 - gran_a)
         safe_a = np.maximum(total_a, 1e-6)
         patch = (
@@ -1526,6 +1553,8 @@ class BloodSmearSim(SimBase):
                             self._rbc_stamp_cache[key] = cached
                     T_patch, roul_alpha, half = cached
                 else:
+                    sub_dx = cx_px - int(round(cx_px))
+                    sub_dy = cy_px - int(round(cy_px))
                     T_patch, roul_alpha, half = self._make_rbc_transmittance_patch(
                         r_px,
                         float(self._rbc_axis_ratio[i]),
@@ -1544,6 +1573,8 @@ class BloodSmearSim(SimBase):
                         is_rouleaux=is_roul,
                         morph=morph,
                         cell_seed=seed_i,
+                        sub_dx=sub_dx,
+                        sub_dy=sub_dy,
                     )
 
                 self._composite_rbc_patch(canvas, cx_px, cy_px, T_patch, half, roul_alpha)

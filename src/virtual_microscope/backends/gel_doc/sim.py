@@ -600,7 +600,7 @@ class GelDocSim:
 
         # 2. PVDF / nitrocellulose membrane with cut orientation corner
         slab_mask, rim_mask = self._build_slab_mask(
-            ih, iw, sx0, sx1, sy0, sy1, rng, cut_corner=True, wave_amp=0.35
+            ih, iw, sx0, sx1, sy0, sy1, rng, cut_corner=True, wave_amp=0.65
         )
 
         # Membrane auto-background: slightly brighter than platen due to ECL
@@ -619,8 +619,9 @@ class GelDocSim:
         img = img * (1.0 - slab_mask[:, :, None]) + mem_rgb * slab_mask[:, :, None]
 
         # Subtle faint brighter/darker membrane cut edge (reagent pools slightly at edge)
-        edge_var = np.clip(0.50 + _smooth_noise(rng, ih, iw, 12 * s, 0.48, 4.5 * s), 0.1, 1.35)
-        img += (rim_mask * edge_var * 9.0)[:, :, None] * np.array([0.97, 0.98, 1.0], dtype=np.float32)
+        rim_soft_w = fast_blur(rim_mask, 0.9 * s)
+        edge_var = np.clip(0.45 + _smooth_noise(rng, ih, iw, 12 * s, 0.52, 4.5 * s), 0.08, 1.35)
+        img += (rim_soft_w * edge_var * 7.0)[:, :, None] * np.array([0.97, 0.98, 1.0], dtype=np.float32)
 
         # Ultra-faint horizontal resolving-gel transfer top edge (no comb boxes!)
         tx_y = gel_top - int(0.010 * ih)
@@ -706,9 +707,9 @@ class GelDocSim:
         win_mask = fast_blur(win_mask, 2.5 * s)
         img += win_mask[:, :, None] * np.array([4.0, 2.2, 1.5], dtype=np.float32)
 
-        # 2. Translucent glowing agarose slab
+        # 2. Translucent glowing agarose slab (slightly organic hand-cast edges)
         slab_mask, rim_mask = self._build_slab_mask(
-            ih, iw, sx0, sx1, sy0, sy1, rng, cut_corner=False, wave_amp=0.42
+            ih, iw, sx0, sx1, sy0, sy1, rng, cut_corner=False, wave_amp=0.82
         )
 
         # UV transilluminator soft illumination field + faint fluorescent UV lamp tube glow
@@ -737,23 +738,23 @@ class GelDocSim:
         # Also subtle upper enrichment just below the wells
         etbr_counter += 0.06 * np.exp(-((y_slab_frac - 0.38) / 0.26) ** 2)
 
-        slab_base = np.array([84.0, 37.5, 13.5], dtype=np.float32)
-        slab_gain = np.clip(uv_field * etbr_counter + gel_lo + gel_mid, 0.40, 1.38)
+        slab_base = np.array([82.0, 34.0, 14.5], dtype=np.float32)
+        slab_gain = np.clip(uv_field * etbr_counter + gel_lo + gel_mid, 0.36, 1.38)
         slab_rgb = slab_base[None, None, :] * slab_gain[:, :, None]
 
         # Subtle inner shadow just inside the gel meniscus wall
-        inner_dist_blur = fast_blur(slab_mask, 5.5 * s)
-        inner_wall = np.clip((1.0 - inner_dist_blur) * slab_mask * 2.2, 0.0, 1.0)
-        slab_rgb *= (1.0 - 0.16 * inner_wall[:, :, None])
+        inner_dist_blur = fast_blur(slab_mask, 6.5 * s)
+        inner_wall = np.clip((1.0 - inner_dist_blur) * slab_mask * 2.0, 0.0, 1.0)
+        slab_rgb *= (1.0 - 0.18 * inner_wall[:, :, None])
 
         # Composite glowing agarose slab onto UV platen
         img = img * (1.0 - slab_mask[:, :, None]) + slab_rgb * slab_mask[:, :, None]
 
-        # Softer, organically varied translucent agarose bevel rim (stronger near corners/meniscus)
-        rim_soft = fast_blur(rim_mask, 0.75 * s)
-        rim_mod = np.clip(0.75 + _smooth_noise(rng, ih, iw, 10 * s, 0.34, 4.0 * s), 0.32, 1.45)
-        corner_boost = 1.0 + 0.38 * np.clip(xn * xn + yn * yn - 0.7, 0.0, 1.0)
-        rim_glow = (rim_soft * rim_mod * corner_boost)[:, :, None] * np.array([56.0, 28.0, 11.0], dtype=np.float32)
+        # Softer, organically varied translucent agarose bevel rim (avoids harsh rectangular box line)
+        rim_soft = fast_blur(rim_mask, 1.45 * s)
+        rim_mod = np.clip(0.70 + _smooth_noise(rng, ih, iw, 10 * s, 0.38, 4.0 * s), 0.25, 1.45)
+        corner_boost = 1.0 + 0.35 * np.clip(xn * xn + yn * yn - 0.65, 0.0, 1.0)
+        rim_glow = (rim_soft * rim_mod * corner_boost)[:, :, None] * np.array([42.0, 20.0, 9.0], dtype=np.float32)
         img += rim_glow
 
         # 3. Loading wells (3D beveled rounded-corner comb slots + trapped genomic DNA)
@@ -832,18 +833,18 @@ class GelDocSim:
 
         signal *= slab_mask
 
-        # EtBr optical bloom + natural orange-to-yellow-white bright core rolloff
-        tight = fast_blur(signal, 1.5 * s)
-        medium = fast_blur(signal, 4.8 * s)
-        wide = fast_blur(signal, 14.0 * s)
-        bloomed = signal + 0.22 * tight + 0.11 * medium + 0.035 * wide
+        # EtBr optical bloom + authentic salmon-orange to luminous golden-white bright core rolloff
+        tight = fast_blur(signal, 1.6 * s)
+        medium = fast_blur(signal, 5.2 * s)
+        wide = fast_blur(signal, 15.0 * s)
+        bloomed = signal + 0.24 * tight + 0.12 * medium + 0.040 * wide
 
-        etbr_primary = np.array([255.0, 128.0, 26.0], dtype=np.float32)
+        etbr_primary = np.array([255.0, 118.0, 34.0], dtype=np.float32)
         img = cache["base"] + bloomed[:, :, None] * etbr_primary[None, None, :]
 
-        core_excess = np.clip(bloomed - 0.62, 0.0, None)
-        img[:, :, 1] += core_excess * 118.0
-        img[:, :, 2] += core_excess * 96.0
+        core_excess = np.clip(bloomed - 0.56, 0.0, None)
+        img[:, :, 1] += core_excess * 132.0
+        img[:, :, 2] += core_excess * 112.0
         return np.clip(img, 0.0, 650.0)
 
     def _draw_agarose_well(
@@ -881,25 +882,25 @@ class GelDocSim:
         sd = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0) - rc
 
         # Softly beveled recessed pocket interior (comb slot depth)
-        pocket = np.clip((-sd + 0.6 * s) / (1.8 * s), 0.0, 1.0)
-        # Inner floor bevel shadow (darker near top comb wall, subtle inner meniscus bottom wall)
-        top_shadow = np.exp(-0.5 * ((yy - (wt + 1.4 * s)) / (1.8 * s)) ** 2) * pocket
-        inner_floor = np.clip((-sd - 1.2 * s) / (1.8 * s), 0.0, 1.0)
-        img[y0:y1, x0:x1] *= (1.0 - 0.30 * pocket - 0.14 * inner_floor - 0.16 * top_shadow)[:, :, None]
+        pocket = np.clip((-sd + 0.8 * s) / (2.2 * s), 0.0, 1.0)
+        # Inner floor bevel shadow (darker cavity interior + meniscus depth)
+        top_shadow = np.exp(-0.5 * ((yy - (wt + 1.5 * s)) / (2.0 * s)) ** 2) * pocket
+        inner_floor = np.clip((-sd - 1.0 * s) / (2.0 * s), 0.0, 1.0)
+        img[y0:y1, x0:x1] *= (1.0 - 0.40 * pocket - 0.18 * inner_floor - 0.20 * top_shadow)[:, :, None]
 
-        # Subtle asymmetric meniscus rim: gentle dark inner wall + soft bright outer/bottom lip
-        outer_rim = np.exp(-0.5 * ((sd - 0.6 * s) / (1.2 * s)) ** 2)
-        bot_bias = 0.55 + 0.65 * np.clip((yy - cy_w) / max(1.0, hy), -0.5, 1.0)
-        img[y0:y1, x0:x1] += (outer_rim * bot_bias)[:, :, None] * np.array([22.0, 10.5, 4.2], dtype=np.float32)
+        # Subtle asymmetric meniscus rim: soft bright bottom/side lip catching transilluminated UV
+        outer_rim = np.exp(-0.5 * ((sd - 0.8 * s) / (1.5 * s)) ** 2)
+        bot_bias = 0.50 + 0.65 * np.clip((yy - cy_w) / max(1.0, hy), -0.5, 1.0)
+        img[y0:y1, x0:x1] += (outer_rim * bot_bias)[:, :, None] * np.array([18.0, 8.8, 3.6], dtype=np.float32)
 
         # Residual trapped high-MW genomic/template DNA fluorescence along the bottom lip
         if has_sample:
-            trap_amp = float(rng.uniform(0.16, 0.46) * np.clip(loading, 0.6, 1.5))
-            hx_m = np.clip((xx - wl) / max(1.0, 2.2 * s), 0.0, 1.0) * np.clip(
-                (wr - xx) / max(1.0, 2.2 * s), 0.0, 1.0
+            trap_amp = float(rng.uniform(0.14, 0.42) * np.clip(loading, 0.6, 1.5))
+            hx_m = np.clip((xx - wl) / max(1.0, 2.5 * s), 0.0, 1.0) * np.clip(
+                (wr - xx) / max(1.0, 2.5 * s), 0.0, 1.0
             )
-            vy = np.exp(-0.5 * ((yy - (wb + 0.4 * s)) / (1.5 * s)) ** 2)
-            wob = 0.72 + 0.48 * np.sin((xx - wl) / max(3.0, (wr - wl) * 0.24) + rng.uniform(0, 6.28))
+            vy = np.exp(-0.5 * ((yy - (wb + 0.6 * s)) / (1.8 * s)) ** 2)
+            wob = 0.65 + 0.55 * np.sin((xx - wl) / max(3.0, (wr - wl) * 0.22) + rng.uniform(0, 6.28))
             signal[y0:y1, x0:x1] += trap_amp * hx_m * vy * wob
 
     def _add_gaussian_cloud(
@@ -969,12 +970,12 @@ class GelDocSim:
             + lightbox_mottle[:, :, None]
         )
 
-        # 2. Polyacrylamide gel slab with shallow comb-tooth cutout wells along top edge
+        # 2. Polyacrylamide gel slab with softly tapered organic comb-tooth wells
         base_slab, _ = self._build_slab_mask(
-            ih, iw, sx0, sx1, sy0, sy1, rng, cut_corner=False, wave_amp=0.45
+            ih, iw, sx0, sx1, sy0, sy1, rng, cut_corner=False, wave_amp=0.80
         )
 
-        # Carve shallow U-shaped comb-tooth wells into the top edge of the polyacrylamide gel
+        # Carve organic slightly tapered U-shaped comb-tooth wells into top edge
         well_floor_y = gel_top - int(0.014 * ih)
         notch_mask = np.zeros((ih, iw), dtype=np.float32)
         well_rim_od = np.zeros((ih, iw), dtype=np.float32)
@@ -984,17 +985,20 @@ class GelDocSim:
             lw = self._lane_widths[lane_idx]
             lane_left = int((cx_frac - lw / 2.0) * iw)
             lane_right = int((cx_frac + lw / 2.0) * iw)
-            pad = max(1, int(0.07 * (lane_right - lane_left)))
+            pad = max(1, int(0.08 * (lane_right - lane_left)))
             wl = lane_left + pad
             wr = lane_right - pad
 
             y0 = max(0, sy0 - 4 * s)
             y1 = min(ih, well_floor_y + 6 * s)
-            x0 = max(0, wl - 4 * s)
-            x1 = min(iw, wr + 4 * s)
+            x0 = max(0, wl - 5 * s)
+            x1 = min(iw, wr + 5 * s)
             wy, wx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
-            corner_r = max(2.5, 2.8 * s)
-            dx_in = np.minimum(wx - wl, wr - wx)
+            # Subtle comb-wall flare (polyacrylamide teeth bend/widen slightly at top)
+            top_frac = np.clip((well_floor_y - wy) / max(1.0, float(well_floor_y - sy0)), 0.0, 1.0)
+            flare = 1.4 * s * top_frac + float(rng.uniform(-0.8, 0.8)) * s * top_frac
+            corner_r = max(3.2, 3.6 * s)
+            dx_in = np.minimum(wx - (wl - flare), (wr + flare) - wx)
             dy_in = well_floor_y - wy
             d_notch = np.minimum(dx_in, dy_in)
             bl = (wx < wl + corner_r) & (wy > well_floor_y - corner_r)
@@ -1011,7 +1015,7 @@ class GelDocSim:
                     corner_r - np.hypot(wx - (wr - corner_r), wy - (well_floor_y - corner_r)),
                     d_notch,
                 )
-            cut = np.clip((d_notch + 0.5 * s) / (1.0 * s), 0.0, 1.0)
+            cut = np.clip((d_notch + 0.7 * s) / (1.5 * s), 0.0, 1.0)
             notch_mask[y0:y1, x0:x1] = np.maximum(notch_mask[y0:y1, x0:x1], cut)
 
             # Faint Coomassie residue line along the bottom floor of loaded wells
@@ -1179,22 +1183,26 @@ class GelDocSim:
         if intensity <= 1e-4 or band_width < 4:
             return
 
-        # Overloaded bands bulge slightly wider horizontally & vertically
-        overload = max(0.0, intensity - 0.65)
-        eff_w = int(band_width * (1.0 + 0.10 * min(overload, 0.9)))
+        # Overloaded bands bulge noticeably wider horizontally & vertically ("barbell/pillow" spread)
+        overload = max(0.0, intensity - 0.62)
+        wid_gain = 0.19 if self._modality == "coomassie" else 0.14
+        eff_w = int(band_width * (1.0 + wid_gain * min(overload, 1.0)))
 
-        # Center-of-band u-shape curvature: edges curl subtly UPWARD toward wells ("smile/horns")
+        # Center-of-band u-shape curvature: edges curl authentically UPWARD ("smile/horns")
+        # matching real UV agarose & Western/SDS-PAGE electrophoresis profiles
         if self._modality == "agarose":
-            cup_amp = -(1.45 + 1.55 * min(intensity, 1.35)) * s + rng.uniform(-0.35, 0.35) * s
+            cup_amp = -(2.40 + 2.65 * min(intensity, 1.40)) * s + rng.uniform(-0.55, 0.55) * s
         elif self._modality == "coomassie":
-            cup_amp = (0.75 + 1.10 * overload) * s + rng.uniform(-0.40, 0.40) * s
+            cup_amp = (1.15 + 1.85 * overload) * s + rng.uniform(-0.65, 0.65) * s
         else:
-            cup_amp = -(0.65 + 0.95 * min(intensity, 1.25)) * s + rng.uniform(-0.30, 0.30) * s
+            cup_amp = -(1.25 + 1.55 * min(intensity, 1.35)) * s + rng.uniform(-0.60, 0.60) * s
 
         # Subtle outer-lane tilt matching gel smile (outermost edges drag slightly up)
         center_lane = (self.n_lanes - 1) / 2.0
         lane_rel = (lane_idx - center_lane) / max(1.0, center_lane)  # -1..+1
-        edge_tilt = -self._smile_sign * self._smile_strength * 34.0 * s * lane_rel
+        edge_tilt = -self._smile_sign * self._smile_strength * 44.0 * s * lane_rel
+        # Slight per-band random tilt/wobble so bands are never ruler-cloned across lanes
+        band_tilt = float(rng.uniform(-0.65, 0.65)) * s
 
         x0 = max(0, cx - eff_w // 2)
         x1 = min(iw, cx + eff_w // 2)
@@ -1205,30 +1213,32 @@ class GelDocSim:
         half_w = max(1.0, eff_w / 2.0)
         x_norm = (xs - cx) / half_w  # -1..+1
 
-        # Smooth rounded horizontal edges + subtle bright edge-"horns" on agarose DNA bands
-        edge_soft = 0.14 if self._modality == "agarose" else 0.17
+        # Smooth rounded horizontal edges + pronounced bright edge-"horns" on agarose DNA bands
+        edge_soft = 0.15 if self._modality == "agarose" else 0.19
         h_profile = 0.5 * (1.0 + np.tanh((1.0 - np.abs(x_norm)) / edge_soft))
         if self._modality == "agarose":
-            # Characteristic agarose DNA edge-curl concentration ("horns" at |x_norm| ~ 0.82)
-            horns = 0.16 * np.exp(-((np.abs(x_norm) - 0.82) / 0.14) ** 2) * min(1.0, intensity)
-            h_profile = np.clip(h_profile * (1.0 + horns), 0.0, 1.22).astype(np.float32)
+            # Characteristic agarose DNA edge-curl concentration ("horns" at |x_norm| ~ 0.84)
+            horns = 0.24 * np.exp(-((np.abs(x_norm) - 0.84) / 0.14) ** 2) * min(1.15, intensity)
+            h_profile = np.clip(h_profile * (1.0 + horns), 0.0, 1.30).astype(np.float32)
         else:
             h_profile = np.clip(h_profile, 0.0, 1.0).astype(np.float32)
 
-        # Per-column vertical offset (quartic+quadratic cup for realistic curved tips + outer tilt)
+        # Per-column vertical offset (quartic+quadratic cup + organic micro-wave + outer tilt)
+        wob_phase = float(rng.uniform(0.0, 6.28))
         y_offsets = (
-            cup_amp * (0.45 * (x_norm ** 2) + 0.55 * (x_norm ** 4))
-            + edge_tilt * (x_norm * 0.5)
+            cup_amp * (0.42 * (x_norm ** 2) + 0.58 * (x_norm ** 4))
+            + (edge_tilt * 0.5 + band_tilt) * x_norm
+            + 0.35 * s * np.sin(2.5 * x_norm + wob_phase)
         ).astype(np.float32)
 
         # Local vertical sigma swells in the middle for bright/overloaded bands
-        swell = 0.26 * np.clip(intensity - 0.35, 0.0, 1.2) + 0.36 * min(overload, 0.9)
+        swell = 0.32 * np.clip(intensity - 0.32, 0.0, 1.2) + 0.44 * min(overload, 0.95)
         bulge = 1.0 + swell * np.exp(-2.0 * x_norm * x_norm)
 
         max_curve = int(np.ceil(np.max(np.abs(y_offsets)))) + 2
         sig_max = float(band_sigma_y * np.max(bulge))
-        up_tail_pad = int(smear * sig_max * 9.0) if self._modality == "agarose" else 0
-        y0 = max(0, int(cy - sig_max * 4.0 - up_tail_pad) - max_curve)
+        up_tail_pad = int(smear * sig_max * 11.0) if self._modality == "agarose" else 0
+        y0 = max(0, int(cy - sig_max * 4.2 - up_tail_pad) - max_curve)
         y1 = min(ih, int(cy + sig_max * 4.0 + smear * sig_max * 6.0) + max_curve + 1)
         if y0 >= y1:
             return
@@ -1236,9 +1246,11 @@ class GelDocSim:
         ys = np.arange(y0, y1, dtype=np.float32)
         dy = ys[:, None] - (cy + y_offsets[None, :])  # (H, W)
 
-        # Asymmetric vertical profile: sharper leading front (dy >= 0), softer trailing edge (dy < 0)
-        sigma_lead = np.maximum(0.8, band_sigma_y * 0.74 * bulge)[None, :]
-        sigma_trail = np.maximum(0.9, band_sigma_y * 1.30 * bulge)[None, :]
+        # Asymmetric vertical profile: razor-crisp leading front (dy >= 0), feathery trailing edge (dy < 0)
+        lead_f = 0.64 if self._modality == "agarose" else 0.74
+        trail_f = 1.55 if self._modality == "agarose" else 1.32
+        sigma_lead = np.maximum(0.8, band_sigma_y * lead_f * bulge)[None, :]
+        sigma_trail = np.maximum(0.9, band_sigma_y * trail_f * bulge)[None, :]
         sigma_map = np.where(dy >= 0.0, sigma_lead, sigma_trail)
         band_2d = np.exp(-0.5 * (dy / sigma_map) ** 2).astype(np.float32)
 
@@ -1248,19 +1260,19 @@ class GelDocSim:
             dy2 = dy - d_shift
             band_2d += (doublet * np.exp(-0.5 * (dy2 / (band_sigma_y * 1.05)) ** 2)).astype(np.float32)
 
-        # Optional smear tail: overloaded agarose DNA bands trail UPWARD (dy < 0) behind band
+        # Optional smear tail: overloaded agarose DNA bands feather UPWARD (dy < 0) behind band
         # due to entangled/slow high-MW DNA + gentle forward diffusion tail
         if smear > 0.015:
             if self._modality == "agarose":
-                up_len = max(3.0, smear * band_sigma_y * 8.5)
+                up_len = max(3.5, smear * band_sigma_y * 10.5)
                 up_tail = np.where(dy < 0.0, np.exp(dy / up_len), 0.0).astype(np.float32)
-                dn_len = max(2.0, smear * band_sigma_y * 3.5)
+                dn_len = max(2.0, smear * band_sigma_y * 3.2)
                 dn_tail = np.where(dy > 0.0, np.exp(-dy / dn_len), 0.0).astype(np.float32)
-                band_2d = np.maximum(band_2d, np.maximum(up_tail * (0.26 * smear), dn_tail * (0.14 * smear)))
+                band_2d = np.maximum(band_2d, np.maximum(up_tail * (0.34 * smear), dn_tail * (0.14 * smear)))
             else:
                 tail_len = max(2.0, smear * band_sigma_y * 5.0)
                 tail = np.where(dy > 0.0, np.exp(-dy / tail_len), 0.0).astype(np.float32)
-                band_2d = np.maximum(band_2d, tail * (0.28 * smear))
+                band_2d = np.maximum(band_2d, tail * (0.30 * smear))
 
         band_2d *= h_profile[None, :] * float(intensity)
 
@@ -1268,11 +1280,12 @@ class GelDocSim:
         bw = x1 - x0
         if bw >= 6:
             n_lobes = max(3, bw // (6 * s))
-            col_wobble = rng.normal(1.0, 0.085, n_lobes).astype(np.float32)
+            wob_std = 0.135 if self._modality == "western" else 0.11
+            col_wobble = rng.normal(1.0, wob_std, n_lobes).astype(np.float32)
             col_wobble = cv2.resize(
                 col_wobble.reshape(1, -1), (bw, 1), interpolation=cv2.INTER_LINEAR
             ).ravel()
-            band_2d *= np.clip(col_wobble, 0.72, 1.28)[None, :]
+            band_2d *= np.clip(col_wobble, 0.65, 1.35)[None, :]
 
         # Subtle micro-granularity (slightly richer dye-precipitate speckle on Coomassie)
         grain_std = 0.09 if self._modality == "coomassie" else 0.035

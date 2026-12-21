@@ -43,40 +43,41 @@ DISC_BORDER = 175
 
 
 # ── Photometric RGB color palettes (empirically matched to lab macro photos) ──
-# Warm translucent backlit LB agar on matte dark bench
-_LB_AGAR_RGB = np.array([186.0, 170.0, 132.0], dtype=np.float32)
-_LB_AGAR_EDGE_RGB = np.array([156.0, 142.0, 108.0], dtype=np.float32)
-_LB_COLONY_CORE_RGB = np.array([242.0, 230.0, 196.0], dtype=np.float32)
-_LB_COLONY_RIM_RGB = np.array([214.0, 201.0, 168.0], dtype=np.float32)
-_LB_LAWN_RGB = np.array([222.0, 210.0, 180.0], dtype=np.float32)
-_LB_CLEAR_RGB = np.array([148.0, 135.0, 104.0], dtype=np.float32)
+# Luminous warm honey-champagne translucent backlit LB agar on matte dark bench
+_LB_AGAR_RGB = np.array([228.0, 205.0, 158.0], dtype=np.float32)
+_LB_AGAR_EDGE_RGB = np.array([186.0, 163.0, 118.0], dtype=np.float32)
+_LB_COLONY_CORE_RGB = np.array([248.0, 236.0, 206.0], dtype=np.float32)
+_LB_COLONY_RIM_RGB = np.array([228.0, 211.0, 174.0], dtype=np.float32)
+_LB_LAWN_RGB = np.array([234.0, 222.0, 190.0], dtype=np.float32)
+_LB_CLEAR_RGB = np.array([178.0, 158.0, 118.0], dtype=np.float32)
 
-# X-gal blue-white screening agar (warm translucent pale ivory-amber LB+X-gal gel,
-# matching real backlit blue-white screening plates with rich cerulean-teal LacZ+ domes)
-_XGAL_AGAR_RGB = np.array([182.0, 173.0, 146.0], dtype=np.float32)
-_XGAL_AGAR_EDGE_RGB = np.array([154.0, 147.0, 124.0], dtype=np.float32)
-_XGAL_WHITE_CORE_RGB = np.array([242.0, 234.0, 210.0], dtype=np.float32)
-_XGAL_WHITE_RIM_RGB = np.array([208.0, 200.0, 178.0], dtype=np.float32)
-_XGAL_BLUE_CORE_RGB = np.array([10.0, 92.0, 118.0], dtype=np.float32)
-_XGAL_BLUE_MID_RGB = np.array([68.0, 144.0, 156.0], dtype=np.float32)
-_XGAL_BLUE_RIM_RGB = np.array([198.0, 206.0, 192.0], dtype=np.float32)
+# X-gal blue-white screening agar (luminous translucent pale champagne-ivory LB+X-gal gel,
+# matching real backlit blue-white screening plates with deep Prussian-teal LacZ+ domes)
+_XGAL_AGAR_RGB = np.array([214.0, 204.0, 174.0], dtype=np.float32)
+_XGAL_AGAR_EDGE_RGB = np.array([178.0, 169.0, 142.0], dtype=np.float32)
+_XGAL_WHITE_CORE_RGB = np.array([249.0, 243.0, 224.0], dtype=np.float32)
+_XGAL_WHITE_RIM_RGB = np.array([224.0, 216.0, 194.0], dtype=np.float32)
+_XGAL_BLUE_CORE_RGB = np.array([8.0, 68.0, 110.0], dtype=np.float32)
+_XGAL_BLUE_MID_RGB = np.array([42.0, 126.0, 152.0], dtype=np.float32)
+_XGAL_BLUE_RIM_RGB = np.array([204.0, 218.0, 210.0], dtype=np.float32)
 
 # Mode 1: Blue-white screening filter / cool backlit lightbox
-_BLUE_CH_AGAR_RGB = np.array([158.0, 168.0, 162.0], dtype=np.float32)
-_BLUE_CH_AGAR_EDGE_RGB = np.array([134.0, 144.0, 138.0], dtype=np.float32)
-_BLUE_CH_WHITE_CORE_RGB = np.array([240.0, 238.0, 224.0], dtype=np.float32)
-_BLUE_CH_WHITE_RIM_RGB = np.array([202.0, 208.0, 200.0], dtype=np.float32)
-_BLUE_CH_BLUE_CORE_RGB = np.array([12.0, 104.0, 148.0], dtype=np.float32)
-_BLUE_CH_BLUE_MID_RGB = np.array([62.0, 148.0, 172.0], dtype=np.float32)
-_BLUE_CH_BLUE_RIM_RGB = np.array([186.0, 210.0, 208.0], dtype=np.float32)
+_BLUE_CH_AGAR_RGB = np.array([174.0, 184.0, 178.0], dtype=np.float32)
+_BLUE_CH_AGAR_EDGE_RGB = np.array([144.0, 154.0, 148.0], dtype=np.float32)
+_BLUE_CH_WHITE_CORE_RGB = np.array([244.0, 242.0, 230.0], dtype=np.float32)
+_BLUE_CH_WHITE_RIM_RGB = np.array([210.0, 216.0, 208.0], dtype=np.float32)
+_BLUE_CH_BLUE_CORE_RGB = np.array([10.0, 82.0, 134.0], dtype=np.float32)
+_BLUE_CH_BLUE_MID_RGB = np.array([46.0, 132.0, 166.0], dtype=np.float32)
+_BLUE_CH_BLUE_RIM_RGB = np.array([194.0, 216.0, 214.0], dtype=np.float32)
 
-# Mode 2: GFP fluorescence (GelDoc blue-LED transilluminator + green emission)
-_GFP_BENCH_RGB = np.array([4.5, 5.5, 4.5], dtype=np.float32)
-_GFP_AGAR_RGB = np.array([23.0, 44.0, 24.0], dtype=np.float32)
-_GFP_AGAR_EDGE_RGB = np.array([14.0, 28.0, 15.0], dtype=np.float32)
-_GFP_DIM_COLONY_RGB = np.array([36.0, 62.0, 34.0], dtype=np.float32)
-_GFP_POS_CORE_RGB = np.array([112.0, 250.0, 122.0], dtype=np.float32)
-_GFP_POS_RIM_RGB = np.array([40.0, 180.0, 50.0], dtype=np.float32)
+# Mode 2: GFP fluorescence (GelDoc blue-LED transilluminator + emerald-green emission)
+_GFP_BENCH_RGB = np.array([4.0, 5.2, 4.4], dtype=np.float32)
+_GFP_AGAR_RGB = np.array([20.0, 42.0, 22.0], dtype=np.float32)
+_GFP_AGAR_EDGE_RGB = np.array([13.0, 28.0, 15.0], dtype=np.float32)
+_GFP_DIM_COLONY_RGB = np.array([34.0, 64.0, 34.0], dtype=np.float32)
+_GFP_POS_CORE_RGB = np.array([134.0, 255.0, 138.0], dtype=np.float32)
+_GFP_POS_APEX_RGB = np.array([210.0, 255.0, 176.0], dtype=np.float32)
+_GFP_POS_RIM_RGB = np.array([26.0, 172.0, 48.0], dtype=np.float32)
 
 # Directional key light (upper-left overhead studio/lightbox illumination)
 _LIGHT_DIR = np.array([-0.50, -0.56, 0.66], dtype=np.float32)
@@ -702,13 +703,13 @@ class ColonySim:
         elif self._is_xgal:
             agar_center = _XGAL_AGAR_RGB
             agar_edge = _XGAL_AGAR_EDGE_RGB
-            bench_tl = np.array([54.0, 57.0, 62.0], dtype=np.float32)
-            bench_br = np.array([15.0, 16.0, 18.0], dtype=np.float32)
+            bench_tl = np.array([44.0, 47.0, 52.0], dtype=np.float32)
+            bench_br = np.array([12.0, 13.0, 16.0], dtype=np.float32)
         else:
             agar_center = _LB_AGAR_RGB
             agar_edge = _LB_AGAR_EDGE_RGB
-            bench_tl = np.array([68.0, 71.0, 75.0], dtype=np.float32)
-            bench_br = np.array([16.0, 16.5, 17.0], dtype=np.float32)
+            bench_tl = np.array([48.0, 51.0, 55.0], dtype=np.float32)
+            bench_br = np.array([13.0, 14.0, 16.0], dtype=np.float32)
 
         # 1. Matte dark laboratory bench / lightbox surround
         diag = np.clip(0.5 - 0.55 * (self._dx + self._dy) / float(w), 0.0, 1.0)
@@ -772,13 +773,13 @@ class ColonySim:
             plastic_outer = np.array([88.0, 93.0, 94.0], dtype=np.float32)
             spec_tint = np.array([0.97, 1.01, 1.04], dtype=np.float32)
         elif self._is_xgal:
-            plastic_inner = np.array([152.0, 146.0, 126.0], dtype=np.float32)
-            plastic_outer = np.array([94.0, 93.0, 88.0], dtype=np.float32)
+            plastic_inner = np.array([180.0, 172.0, 146.0], dtype=np.float32)
+            plastic_outer = np.array([108.0, 106.0, 99.0], dtype=np.float32)
             spec_tint = np.array([1.02, 1.01, 0.97], dtype=np.float32)
         else:
-            plastic_inner = np.array([154.0, 143.0, 118.0], dtype=np.float32)
-            plastic_outer = np.array([94.0, 92.0, 85.0], dtype=np.float32)
-            spec_tint = np.array([1.03, 1.01, 0.96], dtype=np.float32)
+            plastic_inner = np.array([196.0, 178.0, 136.0], dtype=np.float32)
+            plastic_outer = np.array([116.0, 112.0, 100.0], dtype=np.float32)
+            spec_tint = np.array([1.04, 1.01, 0.95], dtype=np.float32)
 
         plastic_col = (
             plastic_outer[None, None, :] * (1.0 - inner_wall_w[:, :, None])
@@ -1181,31 +1182,35 @@ class ColonySim:
             d_norm = dist / r_eff
             d_halo = dist / r_halo
 
-            # Soft outer coverage including thin translucent spreading rim halo
-            edge_soft = max(1.15, 0.18 * r) if is_spread else max(0.95, 0.13 * r)
+            # Crisp wet outer coverage including translucent thin growing outer rim halo
+            edge_soft = max(0.88, 0.13 * r) if is_spread else max(0.72, 0.095 * r)
             cov_halo = np.clip((r_halo + 0.5 * edge_soft - dist) / edge_soft, 0.0, 1.0)
             cov_halo = cov_halo * cov_halo * (3.0 - 2.0 * cov_halo)
             if not np.any(cov_halo > 0.004):
                 continue
 
-            cov_dome = np.clip((r_eff + 0.5 * max(0.85, 0.11 * r) - dist) / max(0.85, 0.11 * r), 0.0, 1.0)
+            dome_soft = max(0.68, 0.085 * r)
+            cov_dome = np.clip((r_eff + 0.5 * dome_soft - dist) / dome_soft, 0.0, 1.0)
             cov_dome = cov_dome * cov_dome * (3.0 - 2.0 * cov_dome)
 
             d_clamped = np.clip(d_norm, 0.0, 1.0)
-            dome_h = np.power(np.maximum(0.0, 1.0 - d_clamped * d_clamped), 0.54)
+            # Authentic umbonate wet dome profile (slightly fuller raised center button + smooth apron)
+            dome_h = np.power(np.maximum(0.0, 1.0 - d_clamped * d_clamped), 0.52)
+            umbo_bump = 0.20 * np.exp(-(d_clamped / 0.44) ** 2) * np.clip((r - 3.5) / 6.0, 0.0, 1.0)
+            dome_h = np.clip(dome_h + umbo_bump, 0.0, 1.15)
 
             # Physical dome height in pixels (for continuous unified normal & merging meniscus!)
-            peak_h = (0.48 + 0.24 * np.clip((r - 2.0) / 8.0, 0.0, 1.0)) * r
+            peak_h = (0.52 + 0.26 * np.clip((r - 2.0) / 8.0, 0.0, 1.0)) * r
             # Gentle skirt tail so adjacent touching colonies form a realistic liquid meniscus bridge
-            meniscus_skirt = np.exp(-np.maximum(0.0, d_norm - 0.85) ** 2 / 0.12) * (0.18 * peak_h)
+            meniscus_skirt = np.exp(-np.maximum(0.0, d_norm - 0.85) ** 2 / 0.10) * (0.16 * peak_h)
             h_local = np.maximum(dome_h * peak_h, meniscus_skirt) * cov_halo
 
-            # Size-dependent opacity: translucent backlit thinning outer margin + opaque creamy raised dome
-            size_op = 0.54 + 0.42 * np.clip((r - 1.2) / 5.2, 0.0, 1.0)
-            halo_apron = np.clip(1.0 - d_halo, 0.0, 1.0) ** 0.82 * (0.44 if is_spread else 0.32)
-            # Smooth translucent taper near rim (d_norm 0.72..1.0) letting warm backlit agar peek through
-            dome_op = size_op * (0.30 + 0.70 * np.clip((1.0 - d_clamped) / 0.36, 0.0, 1.0) ** 0.58)
-            alpha_local = np.clip(np.maximum(cov_dome * dome_op, cov_halo * halo_apron), 0.0, 0.96)
+            # Size-dependent opacity: semi-translucent backlit thinning outer apron + denser umbonate core
+            size_op = 0.50 + 0.44 * np.clip((r - 1.2) / 5.5, 0.0, 1.0)
+            halo_apron = np.clip(1.0 - d_halo, 0.0, 1.0) ** 0.78 * (0.36 if is_spread else 0.26)
+            # Translucent taper near rim (d_norm 0.68..1.0) letting warm honey agar show through
+            dome_op = size_op * (0.28 + 0.72 * np.clip((1.0 - d_clamped) / 0.42, 0.0, 1.0) ** 0.62)
+            alpha_local = np.clip(np.maximum(cov_dome * dome_op, cov_halo * halo_apron), 0.0, 0.94)
 
             # Subtle internal organic biofilm texture + gentle concentric umbonate ring on larger colonies
             mtex = self._colony_microtex[y0:y1, x0:x1]
@@ -1215,12 +1220,11 @@ class ColonySim:
 
             if is_blue:
                 # Authentic X-gal LacZ+ colony:
-                # Deep rich cerulean-turquoise precipitate in central ~54% core with delicate
-                # organic radial/mottled variation, fading smoothly through translucent sky-teal
-                # into a soft pale creamy-ivory/turquoise outer halo rim!
-                d_mod = np.clip(d_clamped + 0.035 * mtex, 0.0, 1.0)
-                core_w = np.clip((0.56 - d_mod) / 0.38, 0.0, 1.0) ** 1.30
-                mid_w = np.clip((0.84 - d_mod) / 0.34, 0.0, 1.0) ** 0.92
+                # Deep intense Prussian-indigo-teal precipitate concentrated in the central ~52%
+                # core with crisp translucent pale cyan-white outer growing margin!
+                d_mod = np.clip(d_clamped + 0.032 * mtex, 0.0, 1.0)
+                core_w = np.clip((0.54 - d_mod) / 0.34, 0.0, 1.0) ** 1.25
+                mid_w = np.clip((0.80 - d_mod) / 0.30, 0.0, 1.0) ** 0.90
                 col_rgb = (
                     b_rim[None, None, :] * (1.0 - mid_w[:, :, None])
                     + b_mid[None, None, :] * mid_w[:, :, None]
@@ -1229,24 +1233,27 @@ class ColonySim:
                     col_rgb * (1.0 - core_w[:, :, None])
                     + b_core[None, None, :] * core_w[:, :, None]
                 )
-                b_scale = 0.88 + 0.16 * np.clip(brightness, 0.65, 1.1)
-                col_rgb = col_rgb * b_scale + tint[None, None, :] * 0.45 + mtex[:, :, None] * 2.5
+                b_scale = 0.86 + 0.18 * np.clip(brightness, 0.65, 1.1)
+                col_rgb = col_rgb * b_scale + tint[None, None, :] * 0.40 + mtex[:, :, None] * 2.8
                 blue_local = cov_dome * (0.35 + 0.65 * mid_w)
             else:
-                # Creamy translucent warm-ivory LacZ- dome with slightly denser opaque center
-                # and warm translucent thinning outer margin (matched to backlit LB agar!)
-                core_w = np.clip(dome_h + 0.09 * umbonate, 0.0, 1.0) ** 0.72
+                # Creamy translucent honey-ivory umbonate E. coli dome:
+                # Denser warm-cream raised central umbo fading to a glossy translucent outer rim
+                core_w = np.clip(dome_h + 0.12 * umbonate, 0.0, 1.0) ** 0.78
                 col_rgb = (
                     w_rim[None, None, :] * (1.0 - core_w[:, :, None])
                     + w_core[None, None, :] * core_w[:, :, None]
                 )
-                # Subtle warm amber backlit rim transmission near perimeter
-                rim_glow = np.exp(-((d_clamped - 0.86) / 0.14) ** 2) * cov_dome * 0.18
-                col_rgb = col_rgb * (1.0 - rim_glow[:, :, None]) + (w_rim * np.array([1.04, 0.98, 0.86], dtype=np.float32))[None, None, :] * rim_glow[:, :, None]
+                # Subtle warm central umbo density (slightly richer honey-cream center like real LB colonies)
+                umbo_tint = np.exp(-(d_clamped / 0.38) ** 2) * cov_dome * 0.14
+                col_rgb *= (1.0 - umbo_tint[:, :, None] * np.array([0.04, 0.11, 0.24], dtype=np.float32)[None, None, :])
+                # Subtle warm backlit rim transmission near perimeter
+                rim_glow = np.exp(-((d_clamped - 0.86) / 0.12) ** 2) * cov_dome * 0.20
+                col_rgb = col_rgb * (1.0 - rim_glow[:, :, None]) + (w_rim * np.array([1.05, 0.98, 0.85], dtype=np.float32))[None, None, :] * rim_glow[:, :, None]
                 if has_gfp and mode == 0:
                     col_rgb = col_rgb * np.array([0.97, 1.02, 0.90], dtype=np.float32)
                 b_scale = 0.89 + 0.15 * np.clip(brightness, 0.65, 1.1)
-                col_rgb = col_rgb * b_scale + tint[None, None, :] + mtex[:, :, None] * 2.4 - umbonate[:, :, None] * 4.5
+                col_rgb = col_rgb * b_scale + tint[None, None, :] + mtex[:, :, None] * 2.5 - umbonate[:, :, None] * 4.0
                 blue_local = np.zeros_like(cov_dome)
 
             # Smooth-max union into unified heightfield (creates continuous merging menisci!)
@@ -1273,11 +1280,11 @@ class ColonySim:
             return
 
         # Mild smoothing on height_map yields silky wet-glossy biofilm normals across menisci
-        h_smooth = cv2.GaussianBlur(height_map, (0, 0), 0.55)
+        h_smooth = cv2.GaussianBlur(height_map, (0, 0), 0.42)
         gx = cv2.Sobel(h_smooth, cv2.CV_32F, 1, 0, ksize=3) * 0.125
         gy = cv2.Sobel(h_smooth, cv2.CV_32F, 0, 1, ksize=3) * 0.125
-        # Surface normal n = normalize(-gx, -gy, 1) with gentle physically-calibrated dome slope
-        slope_gain = 1.24
+        # Surface normal n = normalize(-gx, -gy, 1) with physically-calibrated dome slope
+        slope_gain = 1.32
         nx = -gx * slope_gain
         ny = -gy * slope_gain
         inv_len = 1.0 / np.sqrt(nx * nx + ny * ny + 1.0)
@@ -1289,14 +1296,14 @@ class ColonySim:
         # Soft subsurface-scattered creamy dome illumination + subtle lower-right contact shadow rim
         grad_mag = np.sqrt(gx * gx + gy * gy)
         # Delicate refractive contact rim darkening along steep outer colony base (strongest away from light)
-        rim_ao = np.clip(grad_mag * 0.55, 0.0, 0.24) * (0.45 + 0.55 * np.clip(-ndotl + 0.65, 0.0, 1.0))
-        shade = (0.76 + 0.28 * ndotl) * (1.0 - rim_ao)
+        rim_ao = np.clip(grad_mag * 0.58, 0.0, 0.26) * (0.42 + 0.58 * np.clip(-ndotl + 0.65, 0.0, 1.0))
+        shade = (0.78 + 0.26 * ndotl) * (1.0 - rim_ao)
 
-        # Crisp wet-glossy mucoid pinpoint specular catchlight + broad wet sheen on dome crowns
+        # Razor-crisp wet-glossy mucoid pinpoint specular glint + subtle secondary sheen
         ndoth = np.clip(nx * hx + ny * hy + nz * hz, 0.0, 1.0)
-        spec_pin = (ndoth ** 72.0) * (0.78 * spec_mask)
-        spec_tight = (ndoth ** 28.0) * (0.28 * spec_mask)
-        spec_broad = (ndoth ** 8.0) * (0.09 * spec_mask)
+        spec_pin = (ndoth ** 110.0) * (0.94 * spec_mask)
+        spec_tight = (ndoth ** 36.0) * (0.26 * spec_mask)
+        spec_broad = (ndoth ** 9.0) * (0.08 * spec_mask)
 
         albedo = col_num / np.maximum(col_den[:, :, None], 1e-5)
         shaded = albedo * shade[:, :, None]
@@ -1365,15 +1372,17 @@ class ColonySim:
             mtex = self._colony_microtex[y0:y1, x0:x1]
 
             if has_gfp:
-                # Glowing emerald/lime-green GFP colony: denser brighter core, softer green rim
-                core_w = dome_h ** 0.75
+                # Glowing 3D emerald/lime-green GFP colony: bright dome core + warm yellow-green hot apex
+                core_w = dome_h ** 0.72
+                apex_w = np.clip((dome_h - 0.62) / 0.38, 0.0, 1.0) ** 1.6 * np.clip((r - 3.5) / 6.0, 0.0, 1.0)
                 col_rgb = (
                     _GFP_POS_RIM_RGB[None, None, :] * (1.0 - core_w[:, :, None])
                     + _GFP_POS_CORE_RGB[None, None, :] * core_w[:, :, None]
                 )
-                size_gain = 0.65 + 0.42 * np.clip((r - 1.5) / 7.0, 0.0, 1.0)
-                amp = np.clip(brightness * size_gain, 0.45, 1.15) * (1.0 + 0.04 * mtex)
-                sig = col_rgb * (amp * cov * (0.42 + 0.58 * dome_h))[:, :, None]
+                col_rgb = col_rgb * (1.0 - apex_w[:, :, None] * 0.65) + _GFP_POS_APEX_RGB[None, None, :] * (apex_w[:, :, None] * 0.65)
+                size_gain = 0.62 + 0.44 * np.clip((r - 1.5) / 7.0, 0.0, 1.0)
+                amp = np.clip(brightness * size_gain, 0.45, 1.18) * (1.0 + 0.05 * mtex)
+                sig = col_rgb * (amp * cov * (0.34 + 0.66 * dome_h))[:, :, None]
                 emit_layer[y0:y1, x0:x1] = np.maximum(emit_layer[y0:y1, x0:x1], sig)
             else:
                 # Faint dim endogenous flavin autofluorescence (realistic dark ghost colonies)
@@ -1411,8 +1420,8 @@ class ColonySim:
         else:
             self._render_colonies_bf(img, mode)
 
-        # Subtle camera lens PSF (0.45 px) for natural optical cohesion
-        img = cv2.GaussianBlur(img, (0, 0), 0.45)
+        # Subtle camera lens PSF (0.30 px) preserves crisp wet specular pinpoints even at 2x zoom
+        img = cv2.GaussianBlur(img, (0, 0), 0.30)
         return np.clip(img, 0.0, 255.0).astype(np.float32)
 
     def _get_clean_frame(self, mode: int) -> np.ndarray:

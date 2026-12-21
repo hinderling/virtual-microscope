@@ -194,64 +194,64 @@ def _get_plate_geometry() -> dict[str, object]:
     rn2 = ((X - _CX) / 350.0) ** 2 + ((Y - _CY) / 350.0) ** 2
 
     # ── Pre-render static CLEAR polystyrene plate deck base ──
-    bg_lum = 1.0 - 0.052 * rn2
-    dir_grad = 1.0 - 0.016 * ((X - _CX) / 256.0 + (Y - _CY) / 256.0)
-    base_rgb = np.array([239.0, 241.5, 243.5], dtype=np.float32)
+    bg_lum = 1.0 - 0.068 * rn2
+    dir_grad = 1.0 - 0.020 * ((X - _CX) / 256.0 + (Y - _CY) / 256.0)
+    base_rgb = np.array([241.0, 243.0, 244.5], dtype=np.float32)
     clear_base = (bg_lum * dir_grad)[..., None] * base_rgb[None, None, :]
 
     # Soft contact shadow around outer plate skirt on the backlit diffuser
     outside = np.clip(sd_outer, 0.0, None)
-    shadow = np.exp(-np.clip(sd_shadow, 0.0, None) / 3.8) * np.clip(outside / 1.0, 0.0, 1.0)
-    clear_base *= (1.0 - 0.095 * shadow)[..., None]
+    shadow = np.exp(-np.clip(sd_shadow, 0.0, None) / 4.2) * np.clip(outside / 1.0, 0.0, 1.0)
+    clear_base *= (1.0 - 0.125 * shadow)[..., None]
 
-    # Frosted clear polystyrene deck optical transmission (subtle cool-neutral plastic depth)
+    # Clear crystal polystyrene deck optical transmission (crisp glossy acrylic feel)
     plate_mask = np.clip(0.5 - sd_outer, 0.0, 1.0)
     deck_mask = np.clip(0.5 - sd_inner, 0.0, 1.0)
     skirt_trough = np.clip(plate_mask - deck_mask, 0.0, 1.0)
 
-    ps_atten = 1.0 - 0.036 * plate_mask - 0.022 * skirt_trough
-    clear_base[:, :, 0] *= ps_atten * (1.0 - 0.006 * plate_mask)
+    ps_atten = 1.0 - 0.044 * plate_mask - 0.028 * skirt_trough
+    clear_base[:, :, 0] *= ps_atten * (1.0 - 0.008 * plate_mask)
     clear_base[:, :, 1] *= ps_atten * (1.0 - 0.002 * plate_mask)
     clear_base[:, :, 2] *= ps_atten
-    clear_base += (deck_frost * 1.15 * plate_mask)[..., None]
+    clear_base += (deck_frost * 1.10 * plate_mask)[..., None]
 
     # Crisp multi-line refractive skirt, step flange, A1 chamfer, ribs, dimples & webs
-    outer_dark = np.exp(-((sd_outer + 0.55) / 0.65) ** 2)
-    outer_bright = np.exp(-((sd_outer + 1.65) / 0.62) ** 2)
-    step_dark = np.exp(-((sd_step + 0.40) / 0.68) ** 2)
-    step_bright = np.exp(-((sd_step + 1.45) / 0.60) ** 2)
-    inner_dark = np.exp(-((sd_inner + 0.40) / 0.68) ** 2)
-    inner_bright = np.exp(-((sd_inner + 1.65) / 0.62) ** 2)
-    inner_outer_edge = np.exp(-((sd_inner - 0.90) / 0.60) ** 2)
+    outer_dark = np.exp(-((sd_outer + 0.55) / 0.62) ** 2)
+    outer_bright = np.exp(-((sd_outer + 1.65) / 0.56) ** 2)
+    step_dark = np.exp(-((sd_step + 0.40) / 0.65) ** 2)
+    step_bright = np.exp(-((sd_step + 1.45) / 0.56) ** 2)
+    inner_dark = np.exp(-((sd_inner + 0.40) / 0.65) ** 2)
+    inner_bright = np.exp(-((sd_inner + 1.65) / 0.56) ** 2)
+    inner_outer_edge = np.exp(-((sd_inner - 0.90) / 0.58) ** 2)
 
     refract_mul = (
         1.0
-        - 0.22 * outer_dark
-        - 0.13 * step_dark
-        - 0.18 * inner_dark
-        - 0.085 * inner_outer_edge
-        - 0.135 * rib_edge
-        - 0.026 * rib_field
-        - 0.068 * dimple_ring * deck_mask
-        - 0.018 * dimple_fill * deck_mask
-        - 0.028 * web_field * deck_mask
+        - 0.27 * outer_dark
+        - 0.16 * step_dark
+        - 0.22 * inner_dark
+        - 0.10 * inner_outer_edge
+        - 0.15 * rib_edge
+        - 0.030 * rib_field
+        - 0.082 * dimple_ring * deck_mask
+        - 0.022 * dimple_fill * deck_mask
+        - 0.032 * web_field * deck_mask
     )
     clear_base *= refract_mul[..., None]
 
     spec_add = (
-        13.5 * outer_bright * (0.60 + 0.40 * outer_light)
-        + 7.5 * step_bright * (0.60 + 0.40 * outer_light)
-        + 11.0 * inner_bright * (0.60 + 0.40 * inner_light)
-        + 7.5 * rib_field
-        + 8.0 * dimple_hi * deck_mask
+        22.0 * outer_bright * (0.55 + 0.45 * outer_light)
+        + 12.0 * step_bright * (0.55 + 0.45 * outer_light)
+        + 18.0 * inner_bright * (0.55 + 0.45 * inner_light)
+        + 9.5 * rib_field
+        + 12.0 * dimple_hi * deck_mask
     )
     clear_base += spec_add[..., None]
 
     # ── Pre-render static BLACK fluorescence plate deck base ──
-    black_base = (6.0 - 2.2 * rn2)[..., None] * np.array([0.92, 0.97, 1.0], dtype=np.float32)
-    dir_sheen = 1.0 - 0.15 * ((X - _CX) / 256.0 + (Y - _CY) / 256.0)
-    deck_rgb = (20.5 * dir_sheen)[..., None] * np.array([0.94, 0.98, 1.02], dtype=np.float32)
-    channel_rgb = (15.0 * dir_sheen)[..., None] * np.array([0.94, 0.98, 1.02], dtype=np.float32)
+    black_base = (5.0 - 2.6 * rn2)[..., None] * np.array([0.92, 0.97, 1.0], dtype=np.float32)
+    dir_sheen = (1.0 - 0.14 * ((X - _CX) / 256.0 + (Y - _CY) / 256.0)) * (1.0 - 0.12 * rn2)
+    deck_rgb = (23.0 * dir_sheen)[..., None] * np.array([0.94, 0.98, 1.02], dtype=np.float32)
+    channel_rgb = (16.0 * dir_sheen)[..., None] * np.array([0.94, 0.98, 1.02], dtype=np.float32)
     plate_surface = deck_rgb * deck_mask[..., None] + channel_rgb * (1.0 - deck_mask[..., None])
     plate_surface += (deck_frost * 0.55)[..., None]
     black_base = black_base * (1.0 - plate_mask[..., None]) + plate_surface * plate_mask[..., None]
@@ -303,17 +303,19 @@ def _get_plate_geometry() -> dict[str, object]:
             # Concave aqueous meniscus optical path length inside well
             u = r_bot / _R_INNER
             u_c = np.clip(u, 0.0, 1.0)
-            men_climb = np.clip((u_c - 0.58) / 0.42, 0.0, 1.0)
-            # Luminous flat center pool (0.78), deepening smoothly up concave meniscus wall (1.42)
-            path = (0.78 + 0.14 * (u_c ** 2) + 0.50 * (men_climb ** 2.1)).astype(np.float32)
+            men_climb = np.clip((u_c - 0.54) / 0.46, 0.0, 1.0)
+            # Luminous backlit center pool (0.72), deepening steeply up concave climbing meniscus wall (1.56)
+            path = (0.72 + 0.16 * (u_c ** 2) + 0.68 * (men_climb ** 2.2)).astype(np.float32)
 
-            # Concave liquid optics: directional illumination + TIR dark contact ring + bright crescent
-            concave_grad = (1.03 - 0.048 * cos_bot * (u_c ** 1.25) - 0.025 * (u_c ** 2)).astype(np.float32)
-            men_dark = np.exp(-((u_c - 0.935) / 0.058) ** 2).astype(np.float32)
-            men_ring = np.exp(-((u_c - 0.81) / 0.056) ** 2).astype(np.float32)
-            men_spec_dir = (0.35 + 0.65 * (np.clip(-cos_bot, 0.0, 1.0) ** 1.45)).astype(np.float32)
-            # Secondary subtle specular glint on opposite top-left meniscus edge
-            men_spec_opp = (0.32 * (np.clip(cos_bot, 0.0, 1.0) ** 2.2) * np.exp(-((u_c - 0.84) / 0.048) ** 2)).astype(np.float32)
+            # Concave liquid optics: directional illumination + TIR dark contact ring + jewel-like crescent
+            concave_grad = (1.06 - 0.062 * cos_bot * (u_c ** 1.2) - 0.040 * (u_c ** 2)).astype(np.float32)
+            men_dark = np.exp(-((u_c - 0.935) / 0.055) ** 2).astype(np.float32)
+            men_inner_ring = np.exp(-((u_c - 0.62) / 0.062) ** 2).astype(np.float32)
+            men_ring = np.exp(-((u_c - 0.81) / 0.050) ** 2).astype(np.float32)
+            men_spec_dir = (0.38 + 0.62 * (np.clip(-cos_bot, 0.0, 1.0) ** 1.35)).astype(np.float32)
+            # Secondary crisp specular glint on opposite top-left meniscus edge + inner caustic
+            men_spec_opp = (0.48 * (np.clip(cos_bot, 0.0, 1.0) ** 2.6) * np.exp(-((u_c - 0.84) / 0.042) ** 2)).astype(np.float32)
+            men_center_glint = (0.16 * np.exp(-((u_c - 0.24) / 0.16) ** 2) * np.clip(0.4 + 0.6 * cos_bot, 0.0, 1.0)).astype(np.float32)
 
             # Masks: liquid pool, top aperture, translucent clear plastic wall sleeve, parallax crescent
             m_aperture = np.clip((_R_INNER + 0.65 - r_top) / 0.95, 0.0, 1.0).astype(np.float32)
@@ -339,49 +341,53 @@ def _get_plate_geometry() -> dict[str, object]:
             ring_lip_hi = np.exp(-((r_top - (_R_INNER + 1.15)) / 0.62) ** 2).astype(np.float32)
             ring_inner_dark = np.exp(-((r_top - (_R_INNER + 0.18)) / 0.55) ** 2).astype(np.float32)
 
-            # Precombined static clear-wall multiplicative attenuation & additive rim highlights
+            # Precombined static clear-wall multiplicative attenuation & glassy rim highlights
             clear_wall_mul = (
                 1.0
-                - 0.165 * ring_collar_out * (0.85 - 0.30 * cos_top)
-                - 0.095 * ring_wall_step * (0.88 - 0.25 * cos_top)
-                - 0.225 * ring_inner_dark * (0.88 - 0.24 * cos_top)
-                - 0.024 * m_wall_sleeve
+                - 0.215 * ring_collar_out * (0.85 - 0.30 * cos_top)
+                - 0.125 * ring_wall_step * (0.88 - 0.25 * cos_top)
+                - 0.280 * ring_inner_dark * (0.88 - 0.24 * cos_top)
+                - 0.030 * m_wall_sleeve
             ).astype(np.float32)
             clear_lip_spec = (
-                (10.0 + 15.0 * (np.clip(cos_top, 0.0, 1.0) ** 1.5)) * ring_collar_hi
-                + (13.0 + 19.0 * (np.clip(cos_top, 0.0, 1.0) ** 1.6)) * ring_lip_hi
+                (14.0 + 24.0 * (np.clip(cos_top, 0.0, 1.0) ** 1.7)) * ring_collar_hi
+                + (18.0 + 30.0 * (np.clip(cos_top, 0.0, 1.0) ** 1.8)) * ring_lip_hi
             ).astype(np.float32)
 
-            # Black-plate collar rings & fluorescence spatial profile
+            # Black-plate collar rings & concentric 3D aqueous meniscus fluorescence profile
             b_ring_outer = np.exp(-((r_top - _R_COLLAR) / 0.72) ** 2).astype(np.float32)
-            b_ring_lip = np.exp(-((r_top - _R_WALL) / 0.72) ** 2).astype(np.float32)
+            b_ring_lip = np.exp(-((r_top - _R_WALL) / 0.66) ** 2).astype(np.float32)
             b_ring_inner = np.exp(-((r_top - (_R_INNER + 0.30)) / 0.65) ** 2).astype(np.float32)
-            b_lip_val = ((6.8 + 20.0 * (np.clip(cos_top, 0.0, 1.0) ** 1.7)) * b_ring_lip).astype(np.float32)
+            b_lip_val = ((7.5 + 24.0 * (np.clip(cos_top, 0.0, 1.0) ** 1.8)) * b_ring_lip).astype(np.float32)
             b_dark_men = (
-                m_liq * np.exp(-((u_c - 0.79) / 0.068) ** 2)
-                * (0.35 + 0.65 * np.clip(-cos_bot, 0.0, 1.0)) * 8.5
+                m_liq * np.exp(-((u_c - 0.80) / 0.062) ** 2)
+                * (0.32 + 0.68 * np.clip(-cos_bot, 0.0, 1.0)) * 9.5
             ).astype(np.float32)
 
-            # Fluorescence spatial meniscus profile
-            f_men_tir = np.exp(-((u_c - 0.80) / 0.068) ** 2)
-            f_men_trough = np.exp(-((u_c - 0.93) / 0.055) ** 2)
-            f_core_pool = 0.82 + 0.10 * (1.0 - 0.30 * (u_c ** 2)) - 0.05 * cos_bot * u_c
+            # Authentic concentric 3D concave meniscus TIR fluorescence profile
+            # (bright climbing outer meniscus ring + subtle dark inner refraction groove + luminous center pool!)
+            f_men_tir = np.exp(-((u_c - 0.82) / 0.062) ** 2)
+            f_men_trough = np.exp(-((u_c - 0.94) / 0.052) ** 2)
+            f_mid_groove = np.exp(-((u_c - 0.58) / 0.075) ** 2)
+            f_center_ring = np.exp(-((u_c - 0.32) / 0.085) ** 2)
+            f_core_pool = 0.80 + 0.14 * (1.0 - 0.35 * (u_c ** 2)) - 0.06 * cos_bot * u_c
             f_spatial = (
-                f_core_pool * (1.0 - 0.38 * f_men_trough)
-                + 0.36 * f_men_tir * (0.65 + 0.35 * np.clip(-cos_bot, -0.2, 1.0))
+                f_core_pool * (1.0 - 0.44 * f_men_trough - 0.18 * f_mid_groove)
+                + 0.44 * f_men_tir * (0.62 + 0.38 * np.clip(-cos_bot, -0.2, 1.0))
+                + 0.12 * f_center_ring
             ).astype(np.float32)
 
             # Liquid reflection fade across plastic wall thickness (refracted color inside clear cup)
             wall_ref_weight = (
-                m_wall_sleeve * (0.42 + 0.26 * np.clip(-cos_top, 0.0, 1.0))
+                m_wall_sleeve * (0.48 + 0.28 * np.clip(-cos_top, 0.0, 1.0))
                 * np.exp(-np.maximum(0.0, r_top - _R_INNER) / 3.8)
             ).astype(np.float32)
 
             # Clear-plate static bg slice for this well (clean optical bottom, zero deck artifacts)
             bg_clear_roi = clear_base[iy0:iy1, ix0:ix1].copy()
             has_crescent = bool(np.any(m_crescent > 0.01))
-            liq_shade_factor = (concave_grad * (1.0 - 0.21 * men_dark)).astype(np.float32)
-            spec_f = np.clip(0.20 * men_ring * men_spec_dir + 0.14 * men_spec_opp, 0.0, 0.36).astype(np.float32)
+            liq_shade_factor = (concave_grad * (1.0 - 0.25 * men_dark - 0.065 * men_inner_ring)).astype(np.float32)
+            spec_f = np.clip(0.26 * men_ring * men_spec_dir + 0.22 * men_spec_opp + men_center_glint, 0.0, 0.48).astype(np.float32)
 
             # Pre-bake matte-black well cup & collar directly into black_base!
             b_roi = black_base[iy0:iy1, ix0:ix1]
@@ -503,18 +509,21 @@ def _render_clear_plate(
         od_base = 0.045
         od_scale = 0.85
     elif assay_style == "bradford":
-        # Coomassie Brilliant Blue G-250 metachromatic shift (translucent honey-amber <-> cobalt blue)
-        k_unbound = np.array([0.16, 0.44, 0.88], dtype=np.float32)
-        k_bound = np.array([1.48, 0.64, 0.09], dtype=np.float32)
+        # Coomassie Brilliant Blue G-250 metachromatic shift (warm translucent amber-brown <-> jewel sapphire-blue)
+        k_unbound = np.array([0.18, 0.50, 1.04], dtype=np.float32)
+        k_bound = np.array([1.62, 0.70, 0.10], dtype=np.float32)
         od_base = 0.0
         od_scale = 1.0
     else:
-        # MTT formazan: crystal-clear -> pale lavender -> luminous orchid -> rich royal violet
-        k_rgb = np.array([0.52, 1.32, 0.21], dtype=np.float32)
-        od_base = 0.068
-        od_scale = 0.96
+        # MTT formazan in DMSO: crystal-clear -> pale rose-orchid -> luminous plum -> deep royal ruby-violet
+        k_rgb = np.array([0.39, 1.56, 0.40], dtype=np.float32)
+        od_base = 0.065
+        od_scale = 0.98
 
     bubbles = _sample_micro_bubbles(seed)
+    # Subtle deterministic well-to-well pipetting meniscus depth variation (±3.5%)
+    vol_rng = np.random.default_rng(int(seed) * 7919 + 1337)
+    vol_jitter = vol_rng.uniform(0.955, 1.045, (8, 12)).astype(np.float32)
 
     # Render all 96 wells from precomputed tight ROI geometry patches
     for w in wells:
@@ -523,7 +532,7 @@ def _render_clear_plate(
         iy0, iy1, ix0, ix1 = w["iy0"], w["iy1"], w["ix0"], w["ix1"]
         roi = img[iy0:iy1, ix0:ix1]
         bg_roi = w["bg_clear_roi"]
-        path = w["path"]
+        path = w["path"] * vol_jitter[r, c]
 
         od = max(0.0, float(od_grid[r, c]))
         if assay_style == "bradford":
@@ -615,10 +624,12 @@ def _render_black_fluorescence_plate(
         eroi = emit_buf[iy0:iy1, ix0:ix1]
         m_liq = w["m_liq"]
 
-        s_loc = np.clip(s * w["f_spatial"], 0.0, 1.35)
-        em_r = 255.0 * (0.025 * s_loc + 0.24 * (np.clip(s_loc, 0.0, 1.3) ** 2.6))
-        em_g = 255.0 * (0.86 * (s_loc ** 0.78) + 0.08 * (s_loc ** 1.8))
-        em_b = 255.0 * (0.58 * (s_loc ** 0.86) + 0.14 * (s_loc ** 2.1))
+        s_loc = np.clip(s * w["f_spatial"], 0.0, 1.40)
+        # Wide-dynamic-range fluorogenic emission curve:
+        # deep cool teal-emerald (low) -> vibrant aqua-emerald (mid) -> luminous chartreuse-mint core (high)
+        em_r = 255.0 * (0.020 * s_loc + 0.42 * (np.clip(s_loc - 0.18, 0.0, 1.3) ** 2.25))
+        em_g = 255.0 * (0.88 * (s_loc ** 0.76) + 0.10 * (s_loc ** 1.75))
+        em_b = 255.0 * (0.64 * (s_loc ** 0.82) * (1.0 - 0.26 * np.clip(s_loc - 0.68, 0.0, 1.0)) + 0.12 * (s_loc ** 2.0))
 
         em_rgb = np.stack([em_r, em_g, em_b], axis=-1) * m_liq[..., None]
         roi += em_rgb
@@ -627,20 +638,20 @@ def _render_black_fluorescence_plate(
         if blist:
             _draw_micro_bubbles(roi, w["bx"], w["by"], blist, dark_plate=True)
 
-        bloom_rgb = np.stack([em_r * 0.35, em_g * 0.95, em_b * 0.80], axis=-1) * m_liq[..., None]
+        bloom_rgb = np.stack([em_r * 0.40, em_g * 0.95, em_b * 0.80], axis=-1) * m_liq[..., None]
         eroi += bloom_rgb
 
         # Cylindrical matte-black inner wall emerald reflection (parallax crescent)
         m_cr = w["m_crescent"]
         wall_glow = np.array([
-            255.0 * (0.015 * s + 0.06 * (s ** 2.4)),
-            255.0 * (0.44 * (s ** 0.85)),
-            255.0 * (0.31 * (s ** 0.92)),
+            255.0 * (0.015 * s + 0.12 * (s ** 2.3)),
+            255.0 * (0.48 * (s ** 0.84)),
+            255.0 * (0.34 * (s ** 0.90)),
         ], dtype=np.float32)
         roi += m_cr[..., None] * wall_glow[None, None, :]
 
         # Colored catchlight along the well's own bevelled black rim
-        roi += (w["b_ring_lip"] * 0.28)[..., None] * wall_glow[None, None, :]
+        roi += (w["b_ring_lip"] * 0.34)[..., None] * wall_glow[None, None, :]
 
     # Crisp saturated emerald optical bloom onto adjacent black ridges & walls
     bloom_tight = cv2.GaussianBlur(emit_buf, (0, 0), sigmaX=2.8)
