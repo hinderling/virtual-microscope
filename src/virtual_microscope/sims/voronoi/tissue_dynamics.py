@@ -2031,7 +2031,7 @@ class DynamicVoronoiSim(VoronoiSim):
         n_chunks = min(20, max(1, int(np.ceil(dt / 5.0))))
         chunk_dt = dt / n_chunks
 
-        for _ in range(n_chunks):
+        for chunk_idx in range(n_chunks):
             eff_chunk = chunk_dt * temp_factor
             # Bound per-chunk migration dt so large lags close wounds cleanly without overshoot
             mig_dt = min(eff_chunk, 6.0)
@@ -2044,7 +2044,8 @@ class DynamicVoronoiSim(VoronoiSim):
                 self._migrate(mig_dt, max_sub=6 if self._wound_mask is not None else 3)
                 if self._wound_mask is not None:
                     self._update_wound_phantoms(mig_dt, max_sub=6)
-                    self._prune_empty_wound_phantoms()
+                    if (chunk_idx + 1) % 5 == 0 or chunk_idx == n_chunks - 1:
+                        self._prune_empty_wound_phantoms()
                     self._colonize_ghosts()
             elif self.division_rate > 0 or len(self._step_hooks) > 0:
                 # Light steric relaxation for dividing/dynamic monolayers

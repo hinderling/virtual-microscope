@@ -171,10 +171,10 @@ class TestFPbaseSpectralFluorescenceMatching:
 
         with MicroscopeRig.from_preset("inverted_widefield") as rig:
             core = rig.mount(fu_sim, realtime=False)
-            # on_mount() must have auto-enabled FUCCI reporters and declared all 3 fluorophores
+            # on_mount() must have auto-enabled FUCCI reporters and declared all 4 fluorophores
             assert getattr(fu_sim, "_fucci_enabled", False) is True
             fluors = fu_sim.get_sample_fluorophores()
-            assert {f.fluorophore for f in fluors} == {"mCherry", "mVenus", "miRFP670"}
+            assert {f.fluorophore for f in fluors} == {"mCherry", "mVenus", "miRFP670", "SCFP2"}
 
             # Ensure cells in G1, S/G2, and M exist for strong deterministic signal
             for i in range(0, min(15, fu_sim.n_cells)):
@@ -196,11 +196,12 @@ class TestFPbaseSpectralFluorescenceMatching:
                 assert img.dtype == np.uint8
                 epi_imgs[ch] = img
 
-            # 1. DAPI is spectrally orthogonal -> pure dark sCMOS noise (NEVER brightfield!)
+            # 1. DAPI (UV/SCFP2) excites only the sparse SYTOX-Blue apoptotic nuclei
+            #    over dark sCMOS background (NEVER brightfield!)
             dapi = epi_imgs["DAPI"]
-            assert float(dapi.mean()) < 12.0, f"DAPI should be dark sCMOS, got mean={dapi.mean():.2f}"
-            assert float(dapi.std()) > 0.5, "DAPI dark frame must have sCMOS read noise"
-            assert float(dapi.max()) < 35.0, f"DAPI should have no nuclei, got max={dapi.max()}"
+            assert float(np.median(dapi)) < 12.0, f"DAPI background should be dark sCMOS, got median={np.median(dapi):.2f}"
+            assert float(dapi.std()) > 0.5, "DAPI frame must have sCMOS read noise / signal"
+            assert float(dapi.max()) > 50.0, f"DAPI/UV should excite SYTOX-Blue apoptotic nuclei, got max={dapi.max()}"
 
             # 2. mVenus (CYAN/mVenus) is much brighter than GFP (BLUE/TagGFP2 bleed-through)
             p99_mvenus = float(np.percentile(epi_imgs["mVenus"], 99.5))

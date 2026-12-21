@@ -256,72 +256,61 @@ def _movie_lipid_droplet(seed: int = 0) -> list[np.ndarray]:
 
 
 def _movie_microfluidics(seed: int = 0) -> list[np.ndarray]:
-    """20x PDMS microfluidic channel with traps + laminar fluorescein gradient & DAPI."""
+    """10x two-pump PDMS Y-junction laminar chemotaxis: co-flow -> pump flip -> Fickian diffusion."""
     from virtual_microscope.backends.microfluidics import create_sim
+    from virtual_microscope.backends.microfluidics.showcase import _merge_phase_fluo_dapi
 
     stop_realtime_engine()
     sim = create_sim(
-        n_cells=48,
-        channel_width=100,
-        flow_speed=2.6,
-        n_traps=4,
-        gradient=True,
+        n_cells=36,
+        channel_width=152,
+        pump_top="Medium",
+        pump_bottom="Medium",
         seed=seed,
         internal_scale=4,
     )
-    sim.current_objectiv = 20
-    sim._dof = sim._dof_table.get(20, 4.0)
+    sim.current_objectiv = 10
+    sim._dof = sim._dof_table.get(10, 8.0)
 
-    # Brief warmup so cells are distributed nicely along channel and traps
+    # Brief warmup so cells polarize toward the initial midline laminar gradient
     for _ in range(8):
-        sim.step(dt=0.5)
+        sim.step(dt=1.0)
 
-    # Calibrate fixed fluorescence dynamic range from initial frame (zero flicker)
+    # Calibrate fixed fluorescence dynamic range so diffusion decay is authentic (zero flicker)
     dapi0 = snap_mode(sim, mode=1, exposure=60.0).astype(np.float32)
-    grad0 = snap_mode(sim, mode=2, exposure=60.0).astype(np.float32)
-    dapi_lo = float(min(6.0, np.percentile(dapi0, 1.0)))
-    dapi_hi = float(max(np.percentile(dapi0, 99.92), dapi_lo + 45.0))
-    grad_lo = float(min(6.0, np.percentile(grad0, 1.0)))
-    grad_hi = float(max(np.percentile(grad0, 99.85), grad_lo + 45.0))
-
-    dapi_col = (35.0, 210.0, 255.0)
-    fluo_col = (25.0, 245.0, 55.0)
+    grad0 = snap_mode(sim, mode=2, exposure=55.0).astype(np.float32)
+    dapi_lo, dapi_hi = 5.0, float(max(np.percentile(dapi0, 99.92), 145.0))
+    grad_lo, grad_hi = 4.5, float(max(np.percentile(grad0, 99.80), 185.0))
 
     n_frames = 96
     frames: list[np.ndarray] = []
 
     for i in range(n_frames):
+        if i == 34:
+            # Flip pump ratio -> green chemoattractant stream shifts upward, cells follow
+            sim.set_pump_rates(pump_top="Slow", pump_bottom="Fast")
+        elif i == 62:
+            # Stop both pumps -> advection halts and remaining fluorescein diffuses flat
+            sim.set_pump_rates(pump_top="Off", pump_bottom="Off")
         if i > 0:
-            sim.step(dt=0.55)
+            sim.step(dt=1.4 if i >= 62 else 1.1)
 
-        bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
-        if i < 28:
-            # Pure phase-contrast laminar streaming past beveled Zernike PDMS trapping posts
-            frames.append(bf)
+        bf = snap_mode(sim, mode=0, exposure=50.0)
+        if i < 12:
+            # Pure phase-contrast Y-junction + polarized crawling amoeboid cells
+            frames.append(to_rgb_gray(bf))
         else:
-            dapi_raw = snap_mode(sim, mode=1, exposure=60.0)
-            grad_raw = snap_mode(sim, mode=2, exposure=60.0)
-            dapi_rgb = _tint_fixed_range(dapi_raw, dapi_col, dapi_lo, dapi_hi)
-            grad_rgb = _tint_fixed_range(grad_raw, fluo_col, grad_lo, grad_hi)
-            fluo_comp = _composite_max(dapi_rgb, grad_rgb)
-
-            if i < 44:
-                # Smoothly blend fluorescence over phase-contrast
-                a = smoothstep(28.0, 43.0, float(i))
+            dapi = snap_mode(sim, mode=1, exposure=60.0)
+            grad = snap_mode(sim, mode=2, exposure=55.0)
+            merged = _merge_phase_fluo_dapi(bf, grad, dapi, grad_lo, grad_hi, dapi_lo, dapi_hi)
+            if i < 20:
+                a = smoothstep(12.0, 19.0, float(i))
+                bf_rgb = to_rgb_gray(bf).astype(np.float32)
                 frames.append(
-                    overlay_fluo_on_bf(bf, fluo_comp, bf_weight=1.0 - 0.80 * a, fluo_weight=a)
+                    np.clip((1.0 - a) * bf_rgb + a * merged.astype(np.float32), 0.0, 255.0).astype(np.uint8)
                 )
-            elif i < 78:
-                # Crisp multicolor fluorescence (DAPI nuclei + fluorescein gradient with cell shadows)
-                # Keep a hint of BF fading out then holding pure fluorescence
-                bf_w = 0.20 * (1.0 - smoothstep(44.0, 52.0, float(i)))
-                frames.append(overlay_fluo_on_bf(bf, fluo_comp, bf_weight=bf_w, fluo_weight=1.0))
             else:
-                # Smooth blend back to BF for clean loop continuity
-                a = smoothstep(78.0, 95.0, float(i))
-                frames.append(
-                    overlay_fluo_on_bf(bf, fluo_comp, bf_weight=a, fluo_weight=1.0 - a)
-                )
+                frames.append(merged)
 
     del sim
     return frames

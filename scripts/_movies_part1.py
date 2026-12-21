@@ -682,35 +682,42 @@ def movie_fish(seed: int = 0) -> list[np.ndarray]:
 # ── 12. fucci ────────────────────────────────────────────────────────────────
 
 def movie_fucci(seed: int = 0) -> list[np.ndarray]:
-    """10x dense confluent 3-color FUCCI2 + Far-Red H2B-miRFP670 monolayer with continuous mitosis."""
+    """10x Homeostatic FUCCI2 + H2B + SYTOX-Blue monolayer: steady-state balance -> Drug surge -> Wash recovery."""
     from virtual_microscope.backends.fucci import create_sim
-    from virtual_microscope.backends.fucci.showcase import compose_fucci_h2b_rgb
+    from virtual_microscope.backends.fucci.showcase import (
+        _format_phase_contrast,
+        compose_fucci_h2b_rgb,
+    )
 
     stop_realtime_engine()
     sim = create_sim(n_cells=140, seed=seed)
     sim.auto_step = False
     sim.current_objectiv = 10
     sim._dof = sim._dof_table.get(10, 6.0)
-    sim.enable_fucci_reporter(
-        g1_duration=30,
-        s_duration=15,
-        g2_duration=10,
-        m_duration=8,
-        core=None,
-    )
+    sim.state_devices["Temperature"] = {"state": "4", "label": "37"}
+    sim.state_devices["Perfusion"] = {"state": "0", "label": "Off"}
 
-    # Pre-warm for asynchronous cell-cycle distribution across the monolayer
-    for _ in range(22):
+    # Pre-warm into dense confluent homeostatic steady state
+    for _ in range(36):
         sim.step(dt=1.0)
 
     n_frames = 96
     frames: list[np.ndarray] = []
     for i in range(n_frames):
-        if i > 0:
-            sim.step(dt=0.60)
+        # 0..37: Baseline homeostasis (mitoses <-> SYTOX-Blue+ apoptotic deaths)
+        # 38..61: Cytotoxic Perfusion=Drug pulse (SYTOX-Blue+ apoptosis surge)
+        # 62..95: Perfusion=Wash recovery (corpse clearance & renewed proliferation)
+        if i == 38:
+            sim.state_devices["Perfusion"] = {"state": "4", "label": "Drug"}
+        elif i == 62:
+            sim.state_devices["Perfusion"] = {"state": "6", "label": "Wash"}
 
-        bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0))
-        alpha = smoothstep(10, 22, i)
+        if i > 0:
+            dt = 0.65 if i < 38 else (0.95 if i < 62 else 1.20)
+            sim.step(dt=dt)
+
+        bf = _format_phase_contrast(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0))
+        alpha = smoothstep(8, 18, i)
         if alpha <= 0.0:
             frames.append(bf)
             continue
@@ -718,9 +725,10 @@ def movie_fucci(seed: int = 0) -> list[np.ndarray]:
         rfp = snap_mode(sim, mode=sim._cdt1_mode_id, exposure=50.0, intensity=1.0)
         gfp = snap_mode(sim, mode=sim._geminin_mode_id, exposure=50.0, intensity=1.0)
         h2b = snap_mode(sim, mode=sim._h2b_mode_id, exposure=50.0, intensity=1.0)
+        sytox = snap_mode(sim, mode=sim._sytox_mode_id, exposure=55.0, intensity=1.0)
 
-        fluo = compose_fucci_h2b_rgb(rfp, gfp, h2b)
-        comp = overlay_fluo_on_bf(bf, fluo, bf_weight=0.22, fluo_weight=1.0)
+        fluo = compose_fucci_h2b_rgb(rfp, gfp, h2b, sytox=sytox)
+        comp = overlay_fluo_on_bf(bf, fluo, bf_weight=0.18, fluo_weight=1.0)
         frames.append(crossfade(bf, comp, alpha))
 
     return frames
