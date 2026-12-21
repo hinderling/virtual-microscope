@@ -296,8 +296,8 @@ class FibroblastSim(SimBase):
 
         self._pipeline = {
             0: _FastOpticalPipeline(
-                psf_sigma=0.58, noise={"photon_scale": 15.0, "read_std": 1.25},
-                vignette=0.08, rng_seed=seed + 300),
+                psf_sigma=0.36, noise={"photon_scale": 30.0, "read_std": 1.10},
+                vignette=0.025, rng_seed=seed + 300),
             1: _FastOpticalPipeline(
                 psf_sigma=0.85, noise={"photon_scale": 5.0, "read_std": 2.0},
                 vignette=0.09, chromatic=chromatic_fl, rng_seed=seed + 301),
@@ -363,14 +363,18 @@ class FibroblastSim(SimBase):
         self._stretch_strain = 0.0
         self._stretch_direction = 0.0
 
+        # Perfusion & fixation state
+        self._fixed = False
+        self._perfusion_prev_label: str | None = None
+
         # Viewport render cache (key -> uint8 2D array)
         self._vp_cache: dict[tuple, np.ndarray] = {}
         self._tx_field_cache: dict[tuple, OpticalPathField] = {}
         self._last_was_direct_vp = False
 
-        # Modular rig optics declarations (TransmittedOpticsEngine + FPbase spectral mixing)
-        self._default_transmitted_modality = "phase"
-        self._transmitted_bg_level = 148.0
+        # Modular rig optics declarations (40x Nomarski DIC default + FPbase spectral mixing)
+        self._default_transmitted_modality = "dic"
+        self._transmitted_bg_level = 143.0
         self._sample_fluorophores = [
             SampleFluorophore("dapi", 1, "DAPI"),
             SampleFluorophore("actin", 2, "TagGFP2"),
@@ -384,30 +388,30 @@ class FibroblastSim(SimBase):
         self._generate_cells(n_cells)
         self._original_angles = [c["angle"] for c in self._cells]
 
-        # Static substrate debris (tiny crisp specks on coverslip in phase)
-        n_debris = max(20, int(self.width * self.height / 10000))
+        # Sparse tiny crisp glass coverslip debris specks
+        n_debris = max(12, int(self.width * self.height / 18000))
         self._debris = []
         for _ in range(n_debris):
             self._debris.append({
                 "x": float(self.rng.uniform(8, self.width - 8)),
                 "y": float(self.rng.uniform(8, self.height - 8)),
-                "r": float(self.rng.uniform(0.45, 1.35)),
-                "dark": float(self.rng.uniform(12.0, 28.0)),
+                "r": float(self.rng.uniform(0.45, 1.15)),
+                "dark": float(self.rng.uniform(14.0, 30.0)),
             })
 
-        # Sparse floating / rounded refractile debris/dead cells
-        n_dead = max(1, int(self.rng.poisson(max(1, n_cells // 8))))
+        # Sparse floating / rounded refractile debris specks
+        n_dead = max(1, int(self.rng.poisson(max(1, n_cells // 10))))
         self._dead_cells = []
         for _ in range(n_dead):
             self._dead_cells.append({
                 "cx": float(self.rng.uniform(22, self.width - 22)),
                 "cy": float(self.rng.uniform(22, self.height - 22)),
-                "radius": float(self.rng.uniform(2.3, 3.8)),
+                "radius": float(self.rng.uniform(1.6, 2.8)),
             })
 
-        # Gentle uneven illumination gradient across coverslip
-        self._bg_grad_x = float(self.rng.uniform(-4.5, 4.5))
-        self._bg_grad_y = float(self.rng.uniform(-4.5, 4.5))
+        # Very gentle background illumination gradient (clean uniform DIC glass)
+        self._bg_grad_x = float(self.rng.uniform(-1.8, 1.8))
+        self._bg_grad_y = float(self.rng.uniform(-1.8, 1.8))
 
         # Legacy attribute stubs
         self._bf_full = None
@@ -419,16 +423,17 @@ class FibroblastSim(SimBase):
     # ------------------------------------------------------------------
 
     def _generate_cells(self, n_cells: int):
-        """Generate realistic spread polygonal, tripolar, and spindle fibroblasts."""
-        margin = max(40, min(58, self.width // 9))
+        """Generate sculpted elongated migrating spindle & forked fibroblasts."""
+        margin = max(34, min(52, self.width // 10))
         morph_choices = ("spindle", "tripolar", "spread")
-        morph_probs = (0.24, 0.38, 0.38)
+        morph_probs = (0.72, 0.22, 0.06)
+        # Organic loose sub-confluent culture flow axis (matches natural migrating fibroblasts)
+        flow_axis = float(self.rng.uniform(0.32, 0.72))
 
         for idx in range(n_cells):
-            # Non-overlapping placement with graceful relaxation for dense cultures
             cx, cy = float(margin), float(margin)
             placed = False
-            for min_dist in (96.0, 82.0, 68.0, 52.0):
+            for min_dist in (82.0, 68.0, 56.0, 44.0):
                 for _ in range(90):
                     cand_x = float(self.rng.uniform(margin, self.width - margin))
                     cand_y = float(self.rng.uniform(margin, self.height - margin))
@@ -443,42 +448,45 @@ class FibroblastSim(SimBase):
                 cy = float(self.rng.uniform(margin, self.height - margin))
 
             morph = str(self.rng.choice(morph_choices, p=morph_probs))
-            angle = float(self.rng.uniform(0.0, math.pi))
+            if self.rng.random() < 0.78:
+                angle = float((flow_axis + self.rng.normal(0.0, 0.36)) % math.pi)
+            else:
+                angle = float(self.rng.uniform(0.0, math.pi))
 
             if morph == "spindle":
-                length = float(self.rng.uniform(102.0, 140.0))
-                width = float(self.rng.uniform(26.0, 38.0))
+                length = float(self.rng.uniform(118.0, 162.0))
+                width = float(self.rng.uniform(22.0, 32.0))
             elif morph == "tripolar":
-                length = float(self.rng.uniform(92.0, 130.0))
-                width = float(self.rng.uniform(44.0, 64.0))
+                length = float(self.rng.uniform(106.0, 146.0))
+                width = float(self.rng.uniform(34.0, 50.0))
             else:  # spread polygonal
-                length = float(self.rng.uniform(86.0, 122.0))
-                width = float(self.rng.uniform(52.0, 74.0))
+                length = float(self.rng.uniform(96.0, 130.0))
+                width = float(self.rng.uniform(44.0, 62.0))
 
-            # Nucleus: realistic fibroblast oval (~18-24 x 12-16 µm) near soma center
-            nuc_length = float(self.rng.uniform(18.0, 23.5))
-            nuc_width = float(self.rng.uniform(12.0, 16.0))
-            nuc_offset = float(self.rng.uniform(-4.5, 4.5))
-            nuc_lat_offset = float(self.rng.uniform(-2.5, 2.5))
-            nuc_angle_dev = float(self.rng.uniform(-0.22, 0.22))
+            # Nucleus: prominent smooth oval (~21-27 x 12.5-16.5 um) aligned with spindle shaft
+            nuc_length = float(self.rng.uniform(21.0, 26.8))
+            nuc_width = float(self.rng.uniform(12.5, 16.4))
+            nuc_offset = float(self.rng.uniform(-5.5, 5.5))
+            nuc_lat_offset = float(self.rng.uniform(-1.4, 1.4))
+            nuc_angle_dev = float(self.rng.uniform(-0.12, 0.12))
             nuc_wobble = (
-                float(self.rng.uniform(-0.04, 0.04)),
+                float(self.rng.uniform(-0.03, 0.03)),
                 float(self.rng.uniform(0.0, 2.0 * np.pi)),
-                float(self.rng.uniform(-0.025, 0.025)),
+                float(self.rng.uniform(-0.018, 0.018)),
                 float(self.rng.uniform(0.0, 2.0 * np.pi)),
             )
 
-            # 1-3 crisp dark nucleoli (shared exact coordinates in phase & DAPI)
+            # 1-3 prominent well-spaced crisp spherical 3D nucleoli (shared in DIC & DAPI)
             n_nucleoli = int(self.rng.choice([1, 2, 2, 2, 3]))
             nucleoli = []
             for _ in range(n_nucleoli):
-                for _try in range(16):
-                    nx = float(self.rng.uniform(-0.42, 0.42))
+                for _try in range(28):
+                    nx = float(self.rng.uniform(-0.54, 0.54))
                     ny = float(self.rng.uniform(-0.36, 0.36))
-                    if nx * nx + ny * ny > 0.40:
+                    if nx * nx + ny * ny > 0.44:
                         continue
-                    if all(math.hypot(nx - ex, ny - ey) > 0.30 for ex, ey, _ in nucleoli):
-                        nr = float(self.rng.uniform(1.8, 2.9))
+                    if all(math.hypot(nx - ex, ny - ey) > 0.50 for ex, ey, _ in nucleoli):
+                        nr = float(self.rng.uniform(1.55, 2.55))
                         nucleoli.append((nx, ny, nr))
                         break
 
@@ -495,11 +503,11 @@ class FibroblastSim(SimBase):
                         float(self.rng.uniform(0.24, 0.44)),
                     ))
 
-            has_lamellipodium = bool(self.rng.random() < 0.80)
-            lamellipodium_extent = float(self.rng.uniform(10.0, 18.0)) if has_lamellipodium else 0.0
+            has_lamellipodium = bool(self.rng.random() < 0.92)
+            lamellipodium_extent = float(self.rng.uniform(14.0, 24.0)) if has_lamellipodium else 0.0
             lamellipodium_side = int(self.rng.choice([-1, 1]))
 
-            # Build 2-5 asymmetric organic adhesion lobes sorted by polar angle
+            # Build sculpted asymmetric migrating fibroblast lobes
             lobes = self._build_lobes(
                 morph, length, width,
                 has_lamellipodium, lamellipodium_extent, lamellipodium_side,
@@ -511,25 +519,21 @@ class FibroblastSim(SimBase):
             for i in range(n_lobes):
                 j = (i + 1) % n_lobes
                 dtheta = (lobes[j]["theta"] - lobes[i]["theta"]) % (2.0 * math.pi)
-                # Deep graceful inward curve on wide bays between extended arms
-                base_k = 0.64 if dtheta > 1.35 else (0.52 if dtheta > 0.85 else 0.36)
-                k_val = float(np.clip(base_k + self.rng.uniform(-0.08, 0.10), 0.24, 0.78))
-                # Gentle organic wave along the concave margin + optional tiny cortical pin-point
+                base_k = 0.58 if dtheta > 1.8 else (0.52 if dtheta > 1.1 else 0.36)
+                k_val = float(np.clip(base_k + self.rng.uniform(-0.06, 0.07), 0.24, 0.68))
                 arc_meta.append({
                     "concavity": k_val,
-                    "wave_amp": float(self.rng.uniform(-1.6, 1.6)),
-                    "wave_freq": float(self.rng.uniform(1.5, 2.8)),
+                    "wave_amp": float(self.rng.uniform(-1.3, 1.3)),
+                    "wave_freq": float(self.rng.uniform(1.5, 2.6)),
                     "wave_phase": float(self.rng.uniform(0.0, 2.0 * math.pi)),
-                    # Natural variation in cortical cable brightness (sleek tension arcs, NOT neon outlines!)
                     "cortex_b": float(self.rng.uniform(86.0, 165.0)),
                     "cortex_w": float(self.rng.uniform(0.42, 0.82)),
-                    # Optional subtle secondary adhesion micro-point along wide arcs
-                    "has_pin": bool(dtheta > 1.15 and self.rng.random() < 0.45),
-                    "pin_u": float(self.rng.uniform(0.30, 0.70)),
-                    "pin_len": float(self.rng.uniform(2.2, 4.8)),
+                    "has_pin": bool(dtheta > 1.35 and self.rng.random() < 0.38),
+                    "pin_u": float(self.rng.uniform(0.32, 0.68)),
+                    "pin_len": float(self.rng.uniform(2.0, 4.5)),
                 })
 
-            # Coherent fanning stress-fiber sheaves + focal adhesions anchored in world coords
+            # Coherent fanning stress-fiber sheaves + focal adhesions pinned in world coords
             fibers, arcs, focal_adhesions = self._build_cytoskeleton(
                 lobes, length, width, nuc_length, nuc_width,
                 nuc_offset, has_lamellipodium, lamellipodium_side,
@@ -539,27 +543,47 @@ class FibroblastSim(SimBase):
                 generation=0, initial_maturity=1.0,
             )
 
-            # Delicate wispy microspikes / filopodia along lamellipodia & adhesion margins
+            # Abundant fine radiating filopodia along leading lamellipodium fan
             filopodia = []
             if has_lamellipodium:
-                n_filo = int(self.rng.integers(7, 14))
+                n_filo = int(self.rng.integers(11, 19))
                 for _ in range(n_filo):
                     filopodia.append({
-                        "angle_offset": float(self.rng.uniform(-0.38, 0.38)),
-                        "u": float(self.rng.uniform(-0.92, 0.92)),
-                        "length": float(self.rng.uniform(5.5, 16.5)),
-                        "curvature": float(self.rng.uniform(-0.20, 0.20)),
+                        "angle_offset": float(self.rng.uniform(-0.42, 0.42)),
+                        "u": float(self.rng.uniform(-0.96, 0.96)),
+                        "length": float(self.rng.uniform(5.5, 19.5)),
+                        "curvature": float(self.rng.uniform(-0.18, 0.18)),
                     })
-            # Fine trailing/lateral retraction fibers (hallmark of spread fibroblasts!)
+            # Fine trailing & lobe-tip retraction fibers
             retract_fibers = []
-            n_ret = int(self.rng.integers(4, 9))
+            n_ret = int(self.rng.integers(7, 13))
             for _ in range(n_ret):
                 retract_fibers.append({
                     "lobe_pick": int(self.rng.integers(0, max(1, len(lobes)))),
-                    "u": float(self.rng.uniform(-0.85, 0.85)),
-                    "length": float(self.rng.uniform(6.0, 18.0)),
-                    "curvature": float(self.rng.uniform(-0.22, 0.22)),
+                    "u": float(self.rng.uniform(-0.90, 0.90)),
+                    "length": float(self.rng.uniform(6.5, 22.0)),
+                    "curvature": float(self.rng.uniform(-0.20, 0.20)),
                 })
+            # Delicate swept lateral shaft filopodia sprouting obliquely along both flanks
+            shaft_filopodia = []
+            n_shaft = int(self.rng.integers(10, 18))
+            for _ in range(n_shaft):
+                sweep_sgn = -1.0 if self.rng.random() < 0.5 else 1.0
+                shaft_filopodia.append({
+                    "arc_idx": int(self.rng.integers(0, max(1, n_lobes))),
+                    "u": float(self.rng.uniform(0.14, 0.86)),
+                    "angle_jit": sweep_sgn * float(self.rng.uniform(0.45, 0.92)),
+                    "length": float(self.rng.uniform(5.5, 19.0)),
+                    "curvature": float(self.rng.uniform(-0.24, 0.24)),
+                    "phase": float(self.rng.uniform(0.0, 2.0 * math.pi)),
+                })
+
+            # Dense glistening perinuclear vesicles, lysosomes & lipid droplets (cell-local!)
+            # Strictly outside the smooth oval nucleus, concentrated around the soma & spindle shaft
+            organelles = self._generate_cell_organelles(
+                length, width, nuc_length, nuc_width, nuc_offset, nuc_lat_offset,
+                nuc_angle_dev, lamellipodium_side,
+            )
 
             # Per-cell expression variation & static texture offset
             expr_dapi = float(np.clip(np.exp(self.rng.normal(0.0, 0.16)), 0.76, 1.24))
@@ -579,6 +603,7 @@ class FibroblastSim(SimBase):
                     float(self.rng.uniform(0.7, 1.0)),
                 ))
 
+            target_ventral = sum(1 for f in fibers if f.get("type") == "ventral")
             cell = {
                 "cx": cx,
                 "cy": cy,
@@ -605,6 +630,8 @@ class FibroblastSim(SimBase):
                 "lamellipodium_side": lamellipodium_side,
                 "filopodia": filopodia,
                 "retract_fibers": retract_fibers,
+                "shaft_filopodia": shaft_filopodia,
+                "organelles": organelles,
                 "nuc_brightness": float(195.0 * expr_dapi),
                 "expr_dapi": expr_dapi,
                 "expr_actin": expr_actin,
@@ -614,8 +641,84 @@ class FibroblastSim(SimBase):
                 "remodel": None,
                 "reinforce": None,
                 "stretch_time": 0.0,
+                "crawl_speed": float(self.rng.uniform(0.65, 1.20)),
+                "crawl_turn_phase": float(self.rng.uniform(0.0, 2.0 * math.pi)),
+                "crawl_dist_accum": 0.0,
+                "target_ventral": max(8, target_ventral),
             }
             self._cells.append(cell)
+
+    def _generate_cell_organelles(
+        self,
+        length: float,
+        width: float,
+        nuc_length: float,
+        nuc_width: float,
+        nuc_offset: float,
+        nuc_lat_offset: float,
+        nuc_angle_dev: float,
+        lam_side: int,
+    ) -> np.ndarray:
+        """Generate 125-175 discrete cell-local perinuclear vesicles/organelles/lipid droplets.
+
+        Returns float32 array of shape ``(N, 5)`` with columns ``(lx, ly, r_um, opd_amp, phase)``.
+        Strictly excludes the smooth oval nucleus interior and thins out cleanly in the
+        leading lamellipodium fan.
+        """
+        n_target = int(self.rng.integers(240, 310))
+        na_c = math.cos(-nuc_angle_dev)
+        na_s = math.sin(-nuc_angle_dev)
+        n_rx = nuc_length * 0.54
+        n_ry = nuc_width * 0.56
+        half_l = length * 0.45
+        half_w = width * 0.46
+
+        rows = []
+        tries = 0
+        while len(rows) < n_target and tries < n_target * 6:
+            tries += 1
+            # 66% dense perinuclear collar, 34% streaming along elongated spindle shaft
+            if self.rng.random() < 0.66:
+                lx = nuc_offset + float(self.rng.normal(0.0, nuc_length * 0.68))
+                ly = nuc_lat_offset + float(self.rng.normal(0.0, half_w * 0.44))
+            else:
+                lx = float(self.rng.normal(0.0, half_l * 0.56))
+                taper = max(0.30, 1.0 - 0.62 * abs(lx) / max(half_l, 1.0))
+                ly = float(self.rng.normal(0.0, half_w * 0.45 * taper))
+
+            # Exclude distal lamellipodial veil (hyaloplasm stays smooth!)
+            if lx * lam_side > half_l * 0.68:
+                continue
+            if abs(lx) > half_l * 0.92 or abs(ly) > half_w * 1.02:
+                continue
+
+            # Strictly exclude the smooth oval nucleus interior
+            dx = lx - nuc_offset
+            dy = ly - nuc_lat_offset
+            u = dx * na_c - dy * na_s
+            v = dx * na_s + dy * na_c
+            if (u / n_rx) ** 2 + (v / n_ry) ** 2 < 1.08:
+                continue
+
+            # Fine 40x DIC organelle size distribution: mostly crisp tiny micro-vesicles
+            # & mitochondrial granules (0.32-0.90 um), rare small lipid droplets (0.95-1.30 um)
+            p_kind = self.rng.random()
+            if p_kind < 0.74:
+                r_um = float(self.rng.uniform(0.32, 0.64))
+                amp = float(self.rng.uniform(0.24, 0.46))
+            elif p_kind < 0.95:
+                r_um = float(self.rng.uniform(0.64, 0.96))
+                amp = float(self.rng.uniform(0.38, 0.64))
+            else:
+                r_um = float(self.rng.uniform(0.96, 1.32))
+                amp = float(self.rng.uniform(0.58, 0.82))
+
+            phase = float(self.rng.uniform(0.0, 2.0 * math.pi))
+            rows.append((lx, ly, r_um, amp, phase))
+
+        if not rows:
+            return np.zeros((0, 5), dtype=np.float32)
+        return np.asarray(rows, dtype=np.float32)
 
     def _build_lobes(
         self,
@@ -634,37 +737,39 @@ class FibroblastSim(SimBase):
         lobes = []
 
         if morph == "spindle":
-            # Classic graceful elongated bipolar spindle: 2 opposing slender/fanned poles
-            # with slight gentle curvature (S or C bend), NO awkward middle diamond spike!
-            bend = float(self.rng.uniform(-0.22, 0.22))
+            # Classic graceful elongated migrating spindle with broad fan-shaped ruffled
+            # leading lamellipodium and long sculpted trailing tail (matches 40x DIC ref!)
+            bend = float(self.rng.uniform(-0.18, 0.18))
             lobes.append({
                 "theta": lead_theta + bend,
-                "reach": half_l * float(self.rng.uniform(0.95, 1.12)) + (lam_extent * 0.35 if has_lam else 0.0),
-                "half_span": float(self.rng.uniform(0.16, 0.28) if has_lam else self.rng.uniform(0.05, 0.10)),
+                "reach": half_l * float(self.rng.uniform(0.96, 1.12)) + (lam_extent * 0.42 if has_lam else 0.0),
+                "half_span": float(self.rng.uniform(0.26, 0.40) if has_lam else self.rng.uniform(0.07, 0.13)),
                 "is_lam": has_lam,
                 "role": "lead",
-                "ruffle_freq": float(self.rng.uniform(1.6, 2.4)),
+                "ruffle_freq": float(self.rng.uniform(2.0, 3.2)),
                 "ruffle_phase": float(self.rng.uniform(0.0, 6.28)),
-                "ruffle_amp": float(self.rng.uniform(0.015, 0.032)),
+                "ruffle_amp": float(self.rng.uniform(0.016, 0.030)),
             })
+            # Trailing pole: slender tapering tail or subtle secondary narrow fan foot
+            is_trail_fan = bool(self.rng.random() < 0.25)
             lobes.append({
-                "theta": trail_theta + bend * float(self.rng.uniform(-0.8, 0.8)),
-                "reach": half_l * float(self.rng.uniform(0.98, 1.18)),
-                "half_span": float(self.rng.uniform(0.04, 0.085)),
-                "is_lam": False,
+                "theta": trail_theta + bend * float(self.rng.uniform(-0.7, 0.7)),
+                "reach": half_l * float(self.rng.uniform(0.96, 1.16)),
+                "half_span": float(self.rng.uniform(0.14, 0.22) if is_trail_fan else self.rng.uniform(0.05, 0.10)),
+                "is_lam": is_trail_fan,
                 "role": "trail",
-                "ruffle_freq": 1.5,
+                "ruffle_freq": float(self.rng.uniform(1.8, 2.6)),
                 "ruffle_phase": float(self.rng.uniform(0.0, 6.28)),
-                "ruffle_amp": 0.015,
+                "ruffle_amp": float(self.rng.uniform(0.018, 0.032)),
             })
-            # Optional slight off-axis anterior/posterior fork (makes a slender Y-spindle ~45% of time)
-            if self.rng.random() < 0.45:
+            # Occasional delicate secondary side-branch (~32% of spindles -> slender forked spindle)
+            if self.rng.random() < 0.32:
                 sgn = int(self.rng.choice([-1, 1]))
-                ang = lead_theta + sgn * float(self.rng.uniform(0.45, 0.85))
+                ang = (lead_theta if self.rng.random() < 0.55 else trail_theta) + sgn * float(self.rng.uniform(0.42, 0.78))
                 lobes.append({
                     "theta": ang,
-                    "reach": half_l * float(self.rng.uniform(0.68, 0.90)),
-                    "half_span": float(self.rng.uniform(0.06, 0.13)),
+                    "reach": half_l * float(self.rng.uniform(0.70, 0.94)),
+                    "half_span": float(self.rng.uniform(0.06, 0.14)),
                     "is_lam": False,
                     "role": "wing",
                     "ruffle_freq": 1.8,
@@ -1645,10 +1750,11 @@ class FibroblastSim(SimBase):
             ths = lb["theta"] + u_arr * lb["half_span"]
             r_phase = lb["ruffle_phase"] + (ruffle_time * 0.14 if ruffle_time > 0.0 else 0.0)
             if is_lam_active:
-                env = 0.85 + 0.15 * np.cos(u_arr * (math.pi * 0.5))
+                # Graceful convex flaring fan-cap lamellipodium with delicate scalloped ruffles
+                env = 0.80 + 0.22 * np.cos(u_arr * (math.pi * 0.46))
                 ruf = (
                     lb["ruffle_amp"] * np.sin(u_arr * lb["ruffle_freq"] * math.pi + r_phase)
-                    + 0.45 * lb["ruffle_amp"] * np.cos(u_arr * (lb["ruffle_freq"] + 1.4) * math.pi - 0.6 * ruffle_time * 0.14)
+                    + 0.42 * lb["ruffle_amp"] * np.cos(u_arr * (lb["ruffle_freq"] + 1.4) * math.pi - 0.6 * ruffle_time * 0.14)
                 )
                 rs = r_eff * (env + ruf)
             else:
@@ -2027,15 +2133,16 @@ class FibroblastSim(SimBase):
         lam_u8 = np.zeros((h, w), dtype=np.uint8)
 
         body_i = [np.rint(g["body_poly"]).astype(np.int32) for g in geoms]
-        cv2.fillPoly(mask_u8, body_i, 255, lineType=cv2.LINE_AA)
+        for bp in body_i:
+            cv2.fillPoly(mask_u8, [bp], 255, lineType=cv2.LINE_AA)
 
         lam_polys = [
             np.rint(lp).astype(np.int32)
             for g in geoms
             for lp in g["lam_polys_px"]
         ]
-        if lam_polys:
-            cv2.fillPoly(lam_u8, lam_polys, 255, lineType=cv2.LINE_AA)
+        for lp in lam_polys:
+            cv2.fillPoly(lam_u8, [lp], 255, lineType=cv2.LINE_AA)
 
         # Nested contour rings pulling lamellipodium vertices strongly inward so
         # lamellipodia stay razor-thin while the perinuclear soma rises to T ~ 1.0
@@ -2046,18 +2153,17 @@ class FibroblastSim(SimBase):
             (0.35, 0.94, 0.90),
         )
         for s_ring, lv, lam_pull in ring_specs:
-            polys = []
+            val_ring = int(round(lv * 255))
             for g in geoms:
                 anchor = g["nuc_center_px"]
                 pts = g["body_poly"]
                 lw = g["lam_weights"][:, None]
                 eff_s = s_ring * (1.0 - lam_pull * lw)
                 ring_pts = anchor + eff_s * (pts - anchor)
-                polys.append(np.rint(ring_pts).astype(np.int32))
-            cv2.fillPoly(dome_u8, polys, int(round(lv * 255)), lineType=cv2.LINE_AA)
+                cv2.fillPoly(dome_u8, [np.rint(ring_pts).astype(np.int32)], val_ring, lineType=cv2.LINE_AA)
 
-        nuc_i = [np.rint(g["nuc_poly"]).astype(np.int32) for g in geoms]
-        cv2.fillPoly(dome_u8, nuc_i, 255, lineType=cv2.LINE_AA)
+        for g in geoms:
+            cv2.fillPoly(dome_u8, [np.rint(g["nuc_poly"]).astype(np.int32)], 255, lineType=cv2.LINE_AA)
 
         mask_f = mask_u8.astype(np.float32) / 255.0
         lam_f = _blur(lam_u8.astype(np.float32) / 255.0, 2.2 * scale) * mask_f
@@ -2169,7 +2275,125 @@ class FibroblastSim(SimBase):
         cv2.polylines(canvas, [np.rint(pts[n - k:] * 4.0).astype(np.int32)],
                       False, v_e, lw_end, lineType=cv2.LINE_AA, shift=2)
 
-    # ── Mode 0: Phase-Contrast Brightfield ─────────────────────────────
+    def _build_nucleoli_domes(
+        self,
+        shape: tuple[int, int],
+        cells: list[dict],
+        geoms: list[dict],
+        scale: float,
+    ) -> np.ndarray:
+        """Render analytical 3D raised spherical nucleoli hemispheres for crisp DIC marbles."""
+        h, w = shape
+        domes = np.zeros((h, w), dtype=np.float32)
+        for c, g in zip(cells, geoms):
+            na_c = math.cos(c["nuc_angle_dev"])
+            na_s = math.sin(c["nuc_angle_dev"])
+            n_rx = c["nuc_length"] * 0.5
+            n_ry = c["nuc_width"] * 0.5
+            to_px = g["to_px"]
+            for nx_f, ny_f, nr_um in c["nucleoli"]:
+                rpx = nr_um * scale
+                if rpx < 0.75:
+                    continue
+                ux = nx_f * n_rx
+                uy = ny_f * n_ry
+                lx = g["ncx_l"] + ux * na_c - uy * na_s
+                ly = g["ncy_l"] + ux * na_s + uy * na_c
+                px, py = to_px(lx, ly)
+                rad = int(math.ceil(rpx)) + 1
+                bx0 = max(0, int(px) - rad)
+                by0 = max(0, int(py) - rad)
+                bx1 = min(w, int(px) + rad + 1)
+                by1 = min(h, int(py) + rad + 1)
+                if bx1 <= bx0 or by1 <= by0:
+                    continue
+                yy, xx = np.mgrid[by0:by1, bx0:bx1].astype(np.float32)
+                rr2 = ((xx - px) ** 2 + (yy - py) ** 2) / (rpx * rpx)
+                hemi = np.sqrt(np.clip(1.0 - rr2, 0.0, 1.0))
+                np.maximum(domes[by0:by1, bx0:bx1], hemi, out=domes[by0:by1, bx0:bx1])
+        return domes
+
+    def _build_organelles_field(
+        self,
+        shape: tuple[int, int],
+        cells: list[dict],
+        geoms: list[dict],
+        scale: float,
+        length_mult: float,
+        width_mult: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Render cell-local discrete glistening perinuclear vesicles, lysosomes & lipid droplets.
+
+        All organelles live in cell-local coordinates with subtle live Brownian jiggle
+        so they move coherently with migrating fibroblasts (zero gliding wallpaper!).
+        Returns ``(org_opd_f32, lipid_hi_f32)``.
+        """
+        h, w = shape
+        org_u8 = np.zeros((h, w), dtype=np.uint8)
+        lip_u8 = np.zeros((h, w), dtype=np.uint8)
+        t_now = float(self._time)
+        has_org = False
+        has_lip = False
+
+        for c, g in zip(cells, geoms):
+            orgs = c.get("organelles")
+            if orgs is None or len(orgs) == 0:
+                continue
+            ca = g["ca"]
+            sa = g["sa"]
+            cx = c["cx"]
+            cy = c["cy"]
+            ox = g["origin_x"]
+            oy = g["origin_y"]
+
+            lx = orgs[:, 0] * length_mult
+            ly = orgs[:, 1] * width_mult
+            r_um = orgs[:, 2]
+            amp = orgs[:, 3]
+            ph = orgs[:, 4]
+
+            # Subtle live cell-local intracellular vesicle jiggle (±0.28 um)
+            if t_now > 0.0:
+                lx = lx + 0.28 * np.sin(0.55 * t_now + ph)
+                ly = ly + 0.28 * np.cos(0.47 * t_now + ph * 1.3)
+
+            wx = cx + lx * ca - ly * sa
+            wy = cy + lx * sa + ly * ca
+            px_a = (wx - ox) * scale
+            py_a = (wy - oy) * scale
+            rp_a = r_um * scale
+
+            vis = (px_a >= -4.0) & (px_a <= w + 4.0) & (py_a >= -4.0) & (py_a <= h + 4.0) & (rp_a >= 0.40)
+            if not np.any(vis):
+                continue
+            has_org = True
+            px_s = np.rint(px_a[vis] * 4.0).astype(np.int32)
+            py_s = np.rint(py_a[vis] * 4.0).astype(np.int32)
+            rp_s = np.maximum(2, np.rint(rp_a[vis] * 4.0).astype(np.int32))
+            val_a = np.clip(np.rint(amp[vis] * 240.0), 65, 255).astype(np.int32)
+            is_lip = r_um[vis] >= 0.94
+
+            for xk, yk, rk, vk, lk in zip(
+                px_s.tolist(), py_s.tolist(), rp_s.tolist(), val_a.tolist(), is_lip.tolist()
+            ):
+                cv2.circle(org_u8, (xk, yk), rk, vk, -1, lineType=cv2.LINE_AA, shift=2)
+                if rk >= 4:
+                    cv2.circle(org_u8, (xk, yk), max(1, rk // 2), min(255, int(vk * 1.18)), -1, lineType=cv2.LINE_AA, shift=2)
+                if lk:
+                    has_lip = True
+                    cv2.circle(lip_u8, (xk, yk), rk, vk, -1, lineType=cv2.LINE_AA, shift=2)
+
+        org_f = (
+            cv2.GaussianBlur(org_u8.astype(np.float32) * (1.0 / 255.0), (0, 0), max(0.32, 0.26 * scale))
+            if has_org else np.zeros((h, w), dtype=np.float32)
+        )
+        lip_f = (
+            cv2.GaussianBlur(lip_u8.astype(np.float32) * (1.0 / 255.0), (0, 0), max(0.38, 0.34 * scale))
+            if has_lip else np.zeros((h, w), dtype=np.float32)
+        )
+        return org_f, lip_f
+
+    # ── Mode 0: 40x Nomarski DIC Transmitted Light ─────────────────────
 
     def _render_phase_vp(
         self,
@@ -2184,150 +2408,40 @@ class FibroblastSim(SimBase):
         round_frac: float,
         lam_lost: bool,
     ) -> np.ndarray:
-        """Render realistic phase-contrast micrograph straight into viewport pixels."""
+        """Render photorealistic 40x Nomarski DIC micrograph straight into viewport pixels."""
+        field = self._render_tx_fields_vp(
+            cells, geoms, x0, y0, scale, shape,
+            length_mult, width_mult, round_frac, lam_lost,
+        )
         h, w = shape
+        sqrt_s = math.sqrt(max(scale, 0.25))
+
+        # Dual-scale Nomarski Wollaston directional shear derivative along 45 deg
+        # (upper-left facing slopes -> crisp bright highlight; lower-right -> deep shadow!)
+        opd = field.opd
+        opd_fine = cv2.GaussianBlur(opd, (0, 0), max(0.30, 0.32 * sqrt_s))
+        opd_broad = _blur(opd, max(1.15, 1.55 * sqrt_s))
+        abs_s = cv2.GaussianBlur(field.absorb, (0, 0), max(0.45, 0.42 * sqrt_s))
+
+        # Upper-left illumination shear vector (cos 45, sin 45)
+        cs = np.float32(0.70710678)
+        sn = np.float32(0.70710678)
+
+        gx_f = cv2.Sobel(opd_fine, cv2.CV_32F, 1, 0, ksize=3)
+        gy_f = cv2.Sobel(opd_fine, cv2.CV_32F, 0, 1, ksize=3)
+        gx_b = cv2.Sobel(opd_broad, cv2.CV_32F, 1, 0, ksize=3)
+        gy_b = cv2.Sobel(opd_broad, cv2.CV_32F, 0, 1, ksize=3)
+
+        gain_f = np.float32(0.125 * 5.8 * sqrt_s)
+        gain_b = np.float32(0.125 * 4.2 * sqrt_s)
+        shear = (gx_f * cs + gy_f * sn) * gain_f + (gx_b * cs + gy_b * sn) * gain_b
+
+        # Smooth photographic DIC tone curve on clean neutral medium-gray glass (~143)
         yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
         xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
-        img = np.full((h, w), 149.0, dtype=np.float32)
-        img += self._bg_grad_x * xx + self._bg_grad_y * yy
-
-        # Subtle multi-scale background optical grain & medium shading
-        bg_tile = _get_tile("med", scale)
-        bg_fine = _get_tile("fine", scale)
-        bn = bg_tile.shape[0]
-        bix = (np.arange(w) + int(round(x0 * scale))) % bn
-        biy = (np.arange(h) + int(round(y0 * scale))) % bn
-        img += 1.45 * bg_tile[biy[:, None], bix[None, :]]
-        fn = bg_fine.shape[0]
-        fix = (np.arange(w) + int(round(x0 * scale))) % fn
-        fiy = (np.arange(h) + int(round(y0 * scale))) % fn
-        img += 0.95 * bg_fine[fiy[:, None], fix[None, :]]
-
-        extra = np.zeros((h, w), dtype=np.float32)
-
-        # Static substrate debris (tiny crisp specks with micro phase halo)
-        dbr_u8 = np.zeros((h, w), dtype=np.uint8)
-        has_dbr = False
-        for d in self._debris:
-            px = (d["x"] - x0) * scale
-            py = (d["y"] - y0) * scale
-            rp = d["r"] * scale
-            if -rp < px < w + rp and -rp < py < h + rp and rp >= 0.45:
-                val = int(np.clip(d["dark"] * 6.5, 45, 255))
-                cv2.circle(
-                    dbr_u8,
-                    (int(round(px * 4.0)), int(round(py * 4.0))),
-                    max(1, int(round(rp * 4.0))),
-                    val, -1, lineType=cv2.LINE_AA, shift=2,
-                )
-                has_dbr = True
-        if has_dbr:
-            d_f = _blur(dbr_u8.astype(np.float32) / 255.0, 0.35 * scale)
-            img -= 25.0 * d_f
-            extra += 0.45 * d_f
-
-        if cells:
-            T, mask_f, lam_f = self._build_thickness_and_masks(shape, geoms, scale)
-            mask_soft = _blur(mask_f, 0.45 * scale)
-            nm, nucl = self._build_nuclei_fields(shape, cells, geoms, scale)
-            nm = np.minimum(nm, 1.0)
-
-            # Rich glistening perinuclear organelle cluster (mitochondria + bright refractile
-            # vesicles concentrated around the soma dome; peripheral lamellipodia stay smooth!)
-            if scale >= 0.5:
-                fine_tex = self._paste_texture(shape, cells, geoms, "fine", scale)
-                med_tex = self._paste_texture(shape, cells, geoms, "med", scale)
-                perinuc_env = np.clip((T ** 1.40) * (1.0 - 0.96 * nm) * (1.0 - 0.92 * lam_f), 0.0, 1.0)
-                dark_gran = np.clip(fine_tex - 0.68, 0.0, 2.5) * perinuc_env
-                bright_ves = np.clip(-fine_tex - 1.15, 0.0, 2.4) * perinuc_env
-                cyto_mottle = med_tex * T * (1.0 - 0.85 * nm)
-            else:
-                dark_gran = 0.0
-                bright_ves = 0.0
-                cyto_mottle = 0.0
-
-            # Faint phase-contrast stress-fiber streaks, taut concave margins & UNMASKED filopodia!
-            fiber_bf = np.zeros((h, w), dtype=np.uint8)
-            filo_bf = np.zeros((h, w), dtype=np.uint8)
-            cortex_extra = np.zeros((h, w), dtype=np.uint8)
-            for c, g in zip(cells, geoms):
-                for f in c["fibers"]:
-                    mat = float(f.get("maturity", 1.0))
-                    if mat < 0.04 or f["type"] not in ("ventral", "perinuclear_cap") or f["brightness"] < 115:
-                        continue
-                    hyp = float(f.get("hypertrophy", 1.0))
-                    pts = self._fiber_points_px(c, g, f, length_mult, width_mult, round_frac)
-                    pts_s = np.rint(pts * 4.0).astype(np.int32)
-                    lw = max(1, int(round(f["width"] * 0.55 * (0.5 + 0.5 * hyp) * scale)))
-                    cov = min(1.0, (f["width"] * 0.55 * (0.5 + 0.5 * hyp) * scale) / lw)
-                    val = int(round(min(255.0, 135.0 * cov * mat * hyp)))
-                    if val >= 4:
-                        cv2.polylines(fiber_bf, [pts_s], False, val, lw,
-                                      lineType=cv2.LINE_AA, shift=2)
-                for arc_px, _am, arc_alpha in g["concave_arcs_px"]:
-                    pts_s = np.rint(arc_px * 4.0).astype(np.int32)
-                    lw = max(1, int(round(1.5 * scale)))
-                    val_c = int(round(225.0 * arc_alpha))
-                    if val_c >= 8:
-                        cv2.polylines(cortex_extra, [pts_s], False, val_c, lw,
-                                      lineType=cv2.LINE_AA, shift=2)
-                for rim_px in g["lam_rims_px"]:
-                    pts_s = np.rint(rim_px * 4.0).astype(np.int32)
-                    cv2.polylines(fiber_bf, [pts_s], False, 82,
-                                  max(1, int(round(0.6 * scale))),
-                                  lineType=cv2.LINE_AA, shift=2)
-                if not lam_lost:
-                    self._draw_filopodia_canvas(filo_bf, c, g, scale, val=145, width_um=0.34)
-
-            fiber_f = _blur(fiber_bf.astype(np.float32) / 255.0, 0.35 * scale) * mask_soft
-            filo_f = _blur(filo_bf.astype(np.float32) / 255.0, 0.25 * scale) * np.clip(1.0 - 0.85 * mask_f, 0.0, 1.0)
-            cortex_f = _blur(cortex_extra.astype(np.float32) / 255.0, 0.65 * scale)
-
-            # Subtle directional optical relief along soma dome & organelles (authentic live phase/DIC depth)
-            sh_r = max(1, int(round(1.0 * scale)))
-            relief_T = (
-                np.roll(np.roll(T, shift=-sh_r, axis=0), shift=-sh_r, axis=1)
-                - np.roll(np.roll(T, shift=sh_r, axis=0), shift=sh_r, axis=1)
-            ) * mask_soft
-
-            # Crisp translucent oval nuclear envelope rim + bright nucleolar halo
-            nuc_rim = np.clip(_blur(nm, 0.90 * scale) - nm, 0.0, None)
-            nucl_halo = np.clip(_blur(nucl, 0.85 * scale) - nucl, 0.0, None)
-
-            img += (
-                -24.0 * T
-                - 6.0 * mask_soft
-                + 22.0 * relief_T
-                + 20.0 * nm
-                - 44.0 * nucl
-                + 18.0 * nucl_halo
-                - 42.0 * dark_gran
-                + 44.0 * bright_ves
-                - 5.5 * cyto_mottle
-                - 58.0 * nuc_rim
-                - 13.0 * fiber_f
-                - 26.0 * filo_f
-            )
-
-            # Optical path height driving refractive phase halo:
-            # Strong along thick soma & taut concave flanks, suppressed at razor-thin lamellipodia!
-            non_lam = 1.0 - 0.78 * lam_f
-            extra += (0.10 * mask_soft + 0.88 * T + 0.38 * cortex_f + 0.16 * nm) * non_lam
-
-        # Refractive phase halo: luminous white glow outside steep optical gradients
-        if cells or has_dbr:
-            halo_sig = 2.0 * scale
-            halo = _blur(extra, halo_sig) - extra
-            img += 265.0 * np.clip(halo, 0.0, None)
-            img -= 22.0 * np.clip(-halo, 0.0, None) * (extra > 0.22)
-
-        # Sparse small refractile rounded debris/dead cells
-        for dc in self._dead_cells:
-            dcx = (dc["cx"] - x0) * scale
-            dcy = (dc["cy"] - y0) * scale
-            dcr = dc["radius"] * scale
-            if -dcr * 3 < dcx < w + dcr * 3 and -dcr * 3 < dcy < h + dcr * 3:
-                self._draw_refractile_sphere(img, dcx, dcy, dcr)
+        img = np.full((h, w), 143.0, dtype=np.float32)
+        img += np.float32(self._bg_grad_x) * xx + np.float32(self._bg_grad_y) * yy
+        img += np.tanh(shear) * np.float32(98.0) - abs_s * np.float32(22.0)
 
         return np.clip(img, 0.0, 255.0).astype(np.uint8)
 
@@ -2731,7 +2845,46 @@ class FibroblastSim(SimBase):
                 lb = cell["lobes"][li]
                 r_base = g["eff_reaches"][li] * 0.94
                 th = lb["theta"] + rf["u"] * max(0.14, lb["half_span"] * 1.1)
-                _draw_strand(r_base, th, rf["length"], rf["curvature"], max(1, int(eff_val * 0.80)))
+                _draw_strand(r_base, th, rf["length"], rf["curvature"], max(1, int(eff_val * 0.84)))
+
+        # Fine radiating lateral shaft filopodia sprouting directly from the cell's concave flanks!
+        shafts = cell.get("shaft_filopodia")
+        arcs_px = g.get("concave_arcs_px")
+        if shafts and arcs_px:
+            n_arcs = len(arcs_px)
+            cpx = g["cell_center_px"]
+            t_live = float(self._time)
+            for sf in shafts:
+                arc_pts, _am, arc_alpha = arcs_px[int(sf["arc_idx"]) % n_arcs]
+                if len(arc_pts) < 3 or arc_alpha < 0.25:
+                    continue
+                k_pt = int(np.clip(round(sf["u"] * (len(arc_pts) - 1)), 1, len(arc_pts) - 2))
+                p0_px = arc_pts[k_pt]
+                # Outward normal from arc tangent (oriented away from cell center)
+                tang = arc_pts[k_pt + 1] - arc_pts[k_pt - 1]
+                tlen = float(math.hypot(tang[0], tang[1]))
+                if tlen < 1e-4:
+                    continue
+                nx, ny = -tang[1] / tlen, tang[0] / tlen
+                if nx * (p0_px[0] - cpx[0]) + ny * (p0_px[1] - cpx[1]) < 0.0:
+                    nx, ny = -nx, -ny
+                ang_out = math.atan2(ny, nx) + sf["angle_jit"] + 0.04 * math.sin(t_live * 0.22 + sf["phase"])
+                flen_px = sf["length"] * scale * (1.0 + 0.14 * math.sin(t_live * 0.28 + sf["phase"]))
+                co, so = math.cos(ang_out), math.sin(ang_out)
+                curv = sf["curvature"]
+                p1_px = np.array([
+                    p0_px[0] + flen_px * co - curv * flen_px * so,
+                    p0_px[1] + flen_px * so + curv * flen_px * co,
+                ], dtype=np.float64)
+                ctrl_px = 0.5 * (p0_px + p1_px) + np.array([
+                    -curv * flen_px * 0.35 * so,
+                    curv * flen_px * 0.35 * co,
+                ], dtype=np.float64)
+                pts_px = _quad_bezier(p0_px, ctrl_px, p1_px, u_f)
+                pts_s = np.rint(pts_px * 4.0).astype(np.int32)
+                v_sf = max(1, int(eff_val * 0.88 * arc_alpha))
+                cv2.polylines(canvas, [pts_s[:4]], False, v_sf, lw, lineType=cv2.LINE_AA, shift=2)
+                cv2.polylines(canvas, [pts_s[3:]], False, max(1, int(v_sf * 0.50)), 1, lineType=cv2.LINE_AA, shift=2)
 
     # ------------------------------------------------------------------
     # Modular rig optics hooks
@@ -2759,25 +2912,14 @@ class FibroblastSim(SimBase):
         round_frac: float,
         lam_lost: bool,
     ) -> OpticalPathField:
-        """Build viewport-space physical OpticalPathField(opd, absorb, scatter) for fibroblasts."""
+        """Build high-detail 40x physical OpticalPathField(opd, absorb, scatter) for fibroblasts."""
         h, w = shape
+        sqrt_s = math.sqrt(max(scale, 0.25))
         opd = np.zeros((h, w), dtype=np.float32)
         absorb = np.zeros((h, w), dtype=np.float32)
         scatter = np.zeros((h, w), dtype=np.float32)
 
-        # Fine coverslip optical micro-grain
-        bg_tile = _get_tile("med", scale)
-        bg_fine = _get_tile("fine", scale)
-        bn = bg_tile.shape[0]
-        bix = (np.arange(w) + int(round(x0 * scale))) % bn
-        biy = (np.arange(h) + int(round(y0 * scale))) % bn
-        fn = bg_fine.shape[0]
-        fix = (np.arange(w) + int(round(x0 * scale))) % fn
-        fiy = (np.arange(h) + int(round(y0 * scale))) % fn
-        opd += np.float32(0.010) * bg_tile[biy[:, None], bix[None, :]]
-        opd += np.float32(0.008) * bg_fine[fiy[:, None], fix[None, :]]
-
-        # Static coverslip debris specks
+        # Sparse tiny crisp glass coverslip debris specks (sharp DIC micro-beads)
         dbr_u8 = np.zeros((h, w), dtype=np.uint8)
         has_dbr = False
         for d in self._debris:
@@ -2785,7 +2927,7 @@ class FibroblastSim(SimBase):
             py = (d["y"] - y0) * scale
             rp = d["r"] * scale
             if -rp < px < w + rp and -rp < py < h + rp and rp >= 0.45:
-                val = int(np.clip(d["dark"] * 6.5, 45, 255))
+                val = int(np.clip(d["dark"] * 6.5, 60, 255))
                 cv2.circle(
                     dbr_u8,
                     (int(round(px * 4.0)), int(round(py * 4.0))),
@@ -2794,46 +2936,58 @@ class FibroblastSim(SimBase):
                 )
                 has_dbr = True
         if has_dbr:
-            d_f = _blur(dbr_u8.astype(np.float32) / 255.0, 0.35 * scale)
-            opd += np.float32(0.32) * d_f
-            absorb += np.float32(0.18) * d_f
-            scatter += np.float32(0.45) * d_f
+            d_f = cv2.GaussianBlur(dbr_u8.astype(np.float32) * (1.0 / 255.0), (0, 0), max(0.32, 0.28 * sqrt_s))
+            opd += np.float32(0.55) * d_f
+            absorb += np.float32(0.16) * d_f
+            scatter += np.float32(0.50) * d_f
 
         if cells:
             T, mask_f, lam_f = self._build_thickness_and_masks(shape, geoms, scale)
-            mask_soft = _blur(mask_f, 0.45 * scale)
-            nm, nucl = self._build_nuclei_fields(shape, cells, geoms, scale)
+            mask_sharp = cv2.GaussianBlur(mask_f, (0, 0), max(0.35, 0.36 * sqrt_s))
+            nm, nucl_flat = self._build_nuclei_fields(shape, cells, geoms, scale)
             nm = np.minimum(nm, 1.0)
+            # Strict smooth oval nuclear mask (excludes all cytoplasmic granules from inside nucleus!)
+            nm_strict = np.clip((nm - 0.10) * 1.45, 0.0, 1.0)
 
+            # Analytical 3D hemispherical raised nucleoli domes (marble-like 3D relief in DIC!)
+            nucl_dome = self._build_nucleoli_domes(shape, cells, geoms, scale)
+
+            # Hundreds of discrete cell-local glistening perinuclear vesicles & lipid droplets
+            org_opd, lip_opd = self._build_organelles_field(
+                shape, cells, geoms, scale, length_mult, width_mult
+            )
+            non_nuc = np.clip(1.0 - 0.98 * nm_strict, 0.0, 1.0)
+            non_lam_org = np.clip(1.0 - 0.86 * lam_f, 0.0, 1.0)
+            org_masked = org_opd * mask_sharp * non_nuc * non_lam_org
+            lip_masked = lip_opd * mask_sharp * non_nuc * non_lam_org
+
+            # Subtle cell-local cytoplasmic micro-granularity (strictly outside smooth nucleus & lamellipodia)
             if scale >= 0.5:
                 fine_tex = self._paste_texture(shape, cells, geoms, "fine", scale)
                 med_tex = self._paste_texture(shape, cells, geoms, "med", scale)
-                perinuc_env = np.clip(
-                    (T ** 1.15) * (1.0 - 0.96 * nm) * (1.0 - 0.85 * lam_f), 0.0, 1.0
-                )
-                dark_gran = np.clip(fine_tex - 0.62, 0.0, 2.7) * perinuc_env
-                bright_ves = np.clip(-fine_tex - 1.38, 0.0, 2.1) * perinuc_env
-                cyto_mottle = med_tex * T * (1.0 - 0.85 * nm)
+                perinuc_env = np.clip((T ** 1.05) * non_nuc * non_lam_org, 0.0, 1.0) * mask_sharp
+                fine_er = np.clip(fine_tex, -2.0, 2.0) * perinuc_env
+                lam_ruffle_tex = med_tex * lam_f * mask_sharp
             else:
-                dark_gran = 0.0
-                bright_ves = 0.0
-                cyto_mottle = 0.0
+                fine_er = 0.0
+                lam_ruffle_tex = 0.0
 
-            # Stress-fiber refractive ridges + taut concave cortical arcs + unmasked filopodia
+            # Stress-fiber longitudinal ridges, scalloped lamellipodial ruffles, radial ribs & filopodia!
             fiber_bf = np.zeros((h, w), dtype=np.uint8)
             filo_bf = np.zeros((h, w), dtype=np.uint8)
             cortex_extra = np.zeros((h, w), dtype=np.uint8)
+            lam_rib_u8 = np.zeros((h, w), dtype=np.uint8)
             for c, g in zip(cells, geoms):
                 for f in c["fibers"]:
                     mat = float(f.get("maturity", 1.0))
-                    if mat < 0.04 or f["type"] not in ("ventral", "perinuclear_cap") or f["brightness"] < 110:
+                    if mat < 0.04 or f["type"] not in ("ventral", "perinuclear_cap") or f["brightness"] < 105:
                         continue
                     hyp = float(f.get("hypertrophy", 1.0))
                     pts = self._fiber_points_px(c, g, f, length_mult, width_mult, round_frac)
                     pts_s = np.rint(pts * 4.0).astype(np.int32)
-                    lw = max(1, int(round(f["width"] * 0.58 * (0.5 + 0.5 * hyp) * scale)))
-                    cov = min(1.0, (f["width"] * 0.58 * (0.5 + 0.5 * hyp) * scale) / lw)
-                    val = int(round(min(255.0, 150.0 * cov * mat * hyp)))
+                    lw = max(1, int(round(f["width"] * 0.55 * (0.5 + 0.5 * hyp) * scale)))
+                    cov = min(1.0, (f["width"] * 0.55 * (0.5 + 0.5 * hyp) * scale) / lw)
+                    val = int(round(min(255.0, 155.0 * cov * mat * hyp)))
                     if val >= 4:
                         cv2.polylines(
                             fiber_bf, [pts_s], False, val, lw,
@@ -2841,62 +2995,84 @@ class FibroblastSim(SimBase):
                         )
                 for arc_px, _am, arc_alpha in g["concave_arcs_px"]:
                     pts_s = np.rint(arc_px * 4.0).astype(np.int32)
-                    lw = max(1, int(round(1.5 * scale)))
-                    val_c = int(round(225.0 * arc_alpha))
+                    lw = max(1, int(round(1.35 * scale)))
+                    val_c = int(round(220.0 * arc_alpha))
                     if val_c >= 8:
                         cv2.polylines(
                             cortex_extra, [pts_s], False, val_c, lw,
                             lineType=cv2.LINE_AA, shift=2,
                         )
+                # Crisp leading-edge ruffled lamellipodial rim + delicate radial micro-ribs
+                nc_px = g["nuc_center_px"]
                 for rim_px in g["lam_rims_px"]:
                     pts_s = np.rint(rim_px * 4.0).astype(np.int32)
                     cv2.polylines(
-                        fiber_bf, [pts_s], False, 85,
-                        max(1, int(round(0.6 * scale))),
+                        lam_rib_u8, [pts_s], False, 195,
+                        max(1, int(round(0.75 * scale))),
                         lineType=cv2.LINE_AA, shift=2,
                     )
+                    # Subtle secondary concentric dorsal membrane ruffle wave behind rim
+                    if len(rim_px) >= 5:
+                        inner_ruffle = rim_px * 0.87 + nc_px[None, :] * 0.13
+                        cv2.polylines(
+                            lam_rib_u8, [np.rint(inner_ruffle * 4.0).astype(np.int32)], False, 110,
+                            max(1, int(round(0.65 * scale))),
+                            lineType=cv2.LINE_AA, shift=2,
+                        )
+                        # Delicate radial actin micro-ribs fanning into the lamellipodium
+                        for rk in range(1, len(rim_px) - 1, 2):
+                            p_tip = rim_px[rk]
+                            p_in = p_tip * 0.72 + nc_px * 0.28
+                            seg_s = np.rint(np.vstack([p_in, p_tip]) * 4.0).astype(np.int32)
+                            cv2.polylines(lam_rib_u8, [seg_s], False, 92, 1, lineType=cv2.LINE_AA, shift=2)
                 if not lam_lost:
-                    self._draw_filopodia_canvas(filo_bf, c, g, scale, val=145, width_um=0.34)
+                    self._draw_filopodia_canvas(filo_bf, c, g, scale, val=184, width_um=0.27)
 
-            fiber_f = _blur(fiber_bf.astype(np.float32) / 255.0, 0.35 * scale) * mask_soft
-            filo_f = _blur(filo_bf.astype(np.float32) / 255.0, 0.25 * scale) * np.clip(1.0 - 0.85 * mask_f, 0.0, 1.0)
-            cortex_f = _blur(cortex_extra.astype(np.float32) / 255.0, 0.65 * scale)
-            nuc_rim = np.clip(_blur(nm, 0.90 * scale) - nm, 0.0, None)
+            fiber_f = cv2.GaussianBlur(fiber_bf.astype(np.float32) * (1.0 / 255.0), (0, 0), max(0.32, 0.30 * sqrt_s)) * mask_sharp
+            filo_f = cv2.GaussianBlur(filo_bf.astype(np.float32) * (1.0 / 255.0), (0, 0), max(0.24, 0.24 * sqrt_s)) * np.clip(1.0 - 0.80 * mask_f, 0.0, 1.0)
+            cortex_f = cv2.GaussianBlur(cortex_extra.astype(np.float32) * (1.0 / 255.0), (0, 0), max(0.45, 0.50 * sqrt_s))
+            lam_rib_f = cv2.GaussianBlur(lam_rib_u8.astype(np.float32) * (1.0 / 255.0), (0, 0), max(0.40, 0.42 * sqrt_s)) * mask_sharp
 
-            non_lam = 1.0 - 0.62 * lam_f
+            # Crisp continuous oval nuclear envelope optical ridge (prominent bright/dark DIC ring!)
+            nuc_rim = np.clip(cv2.GaussianBlur(nm, (0, 0), max(0.65, 0.75 * sqrt_s)) - nm, 0.0, None)
+
+            non_lam = 1.0 - 0.72 * lam_f
             opd += (
-                np.float32(0.11) * mask_soft
-                + np.float32(0.58) * T * non_lam
+                np.float32(0.15) * mask_sharp
+                + np.float32(0.56) * T * non_lam
                 + np.float32(0.18) * cortex_f
-                + np.float32(0.14) * fiber_f
-                + np.float32(0.16) * filo_f
-                + np.float32(0.18) * nm
-                + np.float32(0.16) * nuc_rim
-                + np.float32(0.38) * nucl
-                + np.float32(0.18) * dark_gran
-                - np.float32(0.14) * bright_ves
-                + np.float32(0.04) * cyto_mottle
+                + np.float32(0.10) * lam_rib_f
+                + np.float32(0.032) * lam_ruffle_tex
+                + np.float32(0.10) * fiber_f * non_nuc
+                + np.float32(0.22) * filo_f
+                + np.float32(0.24) * nm
+                + np.float32(0.24) * nuc_rim
+                + np.float32(0.74) * nucl_dome
+                + np.float32(0.44) * org_masked
+                + np.float32(0.22) * lip_masked
+                + np.float32(0.135) * fine_er
             )
             absorb += (
-                np.float32(0.055) * T * non_lam
-                + np.float32(0.075) * cortex_f
-                + np.float32(0.055) * fiber_f
-                + np.float32(0.06) * filo_f
-                + np.float32(0.11) * nuc_rim
-                + np.float32(0.24) * nucl
-                + np.float32(0.14) * dark_gran
+                np.float32(0.045) * T * non_lam
+                + np.float32(0.060) * cortex_f
+                + np.float32(0.040) * fiber_f * non_nuc
+                + np.float32(0.060) * filo_f
+                + np.float32(0.12) * nuc_rim
+                + np.float32(0.22) * nucl_dome
+                + np.float32(0.14) * org_masked
+                + np.float32(0.12) * lip_masked
             )
             scatter += (
                 np.float32(0.14) * cortex_f
-                + np.float32(0.15) * fiber_f
+                + np.float32(0.16) * fiber_f
                 + np.float32(0.42) * filo_f
-                + np.float32(0.20) * nuc_rim
-                + np.float32(0.40) * nucl
-                + np.float32(0.36) * dark_gran
-                + np.float32(0.52) * bright_ves
+                + np.float32(0.24) * nuc_rim
+                + np.float32(0.46) * nucl_dome
+                + np.float32(0.48) * org_masked
+                + np.float32(0.58) * lip_masked
             )
 
-        # Sparse refractile rounded dead cells / debris spheres
+        # Sparse crisp refractile floating debris beads on glass
         for dc in self._dead_cells:
             dcx = (dc["cx"] - x0) * scale
             dcy = (dc["cy"] - y0) * scale
@@ -2911,9 +3087,9 @@ class FibroblastSim(SimBase):
             yy, xx = np.mgrid[by0:by1, bx0:bx1].astype(np.float32)
             rr2 = ((xx - dcx) ** 2 + (yy - dcy) ** 2) / (dcr * dcr)
             dome = np.sqrt(np.clip(1.0 - rr2, 0.0, 1.0))
-            opd[by0:by1, bx0:bx1] += np.float32(0.95) * dome
-            absorb[by0:by1, bx0:bx1] += np.float32(0.18) * dome
-            scatter[by0:by1, bx0:bx1] += np.float32(0.65) * dome
+            opd[by0:by1, bx0:bx1] += np.float32(0.85) * dome
+            absorb[by0:by1, bx0:bx1] += np.float32(0.14) * dome
+            scatter[by0:by1, bx0:bx1] += np.float32(0.60) * dome
 
         np.clip(opd, 0.0, None, out=opd)
         np.clip(absorb, 0.0, None, out=absorb)
@@ -3369,12 +3545,248 @@ class FibroblastSim(SimBase):
             self._actin_dirty = True
             self._bf_dirty = True
 
+    def _read_perfusion(self) -> None:
+        """Read PerfusionPumpDevice and trigger reversible actin drug delivery / washout / fix."""
+        perf = self.state_devices.get("Perfusion")
+        if not isinstance(perf, dict):
+            return
+        label = str(perf.get("label") or perf.get("Label") or "Off")
+        low = label.lower()
+
+        if low == "fix":
+            self._fixed = True
+            self._perfusion_prev_label = label
+            return
+
+        if self._perfusion_prev_label is not None and self._perfusion_prev_label.lower() == "fix":
+            self._fixed = False
+
+        if low == "drug":
+            if not (self._drug_active and self._drug_name == "cytochalasin_d"):
+                self.apply_drug("cytochalasin_d")
+        elif low == "drug_b":
+            if not (self._drug_active and self._drug_name == "latrunculin_a"):
+                self.apply_drug("latrunculin_a")
+        elif low == "wash":
+            if self._drug_active:
+                self.remove_drug(washout_rate=0.075)
+        elif self._perfusion_prev_label is not None and self._perfusion_prev_label.lower() in ("drug", "drug_b"):
+            if self._drug_active:
+                self.remove_drug()
+
+        self._perfusion_prev_label = label
+
+    def _update_migration(self, effective_dt: float) -> None:
+        """Advance continuous live fibroblast substrate crawling with pinned F-actin remodeling.
+
+        As each fibroblast crawls along its leading lamellipodium polarity vector:
+          - Existing ventral stress fibers and focal adhesions stay PINNED at their
+            immutable world coordinates on the glass (zero gliding textures!).
+          - Trailing fibers & focal adhesions left behind the advancing rear smoothly
+            disassemble in place (maturity -> 0) and are pruned.
+          - Newly protruded leading-edge sites nucleate fresh substrate-anchored focal
+            adhesions and nascent stress fibers in place (maturity 0 -> 1).
+        """
+        if effective_dt <= 0.0 or not self._cells:
+            return
+
+        # Migration slows under actin depolymerization, cold shock, or active stretch remodeling
+        drug_suppress = max(0.0, 1.0 - 0.90 * self._drug_effect - 0.85 * self._cold_actin_loss)
+        stretch_suppress = max(0.20, 1.0 - 3.5 * self._stretch_strain)
+        global_mult = drug_suppress * stretch_suppress
+        if global_mult < 0.02:
+            return
+
+        margin = 44.0
+        t_now = float(self._time)
+        any_moved = False
+
+        for ci, cell in enumerate(self._cells):
+            if cell.get("remodel") is not None:
+                # Let stretch-induced protrusion remodeling control geometry cleanly
+                continue
+
+            base_ang = float(cell.get("base_angle", cell["angle"]))
+            lead_side = float(cell.get("lamellipodium_side", 1))
+            # Leading polarity direction in world space
+            lead_dir = base_ang if lead_side > 0 else (base_ang + math.pi)
+            speed = float(cell.get("crawl_speed", 0.85)) * global_mult
+            step_dist = speed * effective_dt
+
+            vx = math.cos(lead_dir) * step_dist
+            vy = math.sin(lead_dir) * step_dist
+
+            # Gentle soft boundary repulsion so cells stay cleanly inside the dish
+            cx, cy = float(cell["cx"]), float(cell["cy"])
+            if cx < margin and vx < 0.0:
+                vx = -vx * 0.4
+                cell["lamellipodium_side"] = -cell["lamellipodium_side"]
+            elif cx > self.width - margin and vx > 0.0:
+                vx = -vx * 0.4
+                cell["lamellipodium_side"] = -cell["lamellipodium_side"]
+            if cy < margin and vy < 0.0:
+                vy = -vy * 0.4
+                cell["lamellipodium_side"] = -cell["lamellipodium_side"]
+            elif cy > self.height - margin and vy > 0.0:
+                vy = -vy * 0.4
+                cell["lamellipodium_side"] = -cell["lamellipodium_side"]
+
+            # Gentle cell-cell contact avoidance so nuclei never stack
+            for cj, other in enumerate(self._cells):
+                if cj == ci:
+                    continue
+                ddx = cx - other["cx"]
+                ddy = cy - other["cy"]
+                d2 = ddx * ddx + ddy * ddy
+                if 1.0 < d2 < 46.0 * 46.0:
+                    d = math.sqrt(d2)
+                    push = (46.0 - d) / 46.0 * 0.45 * effective_dt
+                    vx += (ddx / d) * push
+                    vy += (ddy / d) * push
+
+            new_cx = float(np.clip(cx + vx, 26.0, self.width - 26.0))
+            new_cy = float(np.clip(cy + vy, 26.0, self.height - 26.0))
+            moved = math.hypot(new_cx - cx, new_cy - cy)
+            if moved < 1e-4:
+                continue
+
+            cell["cx"] = new_cx
+            cell["cy"] = new_cy
+            cell["crawl_dist_accum"] = float(cell.get("crawl_dist_accum", 0.0)) + moved
+            any_moved = True
+
+            # Update substrate-pinned stress fibers in place (NEVER translate p0_world/p1_world!)
+            ca = math.cos(base_ang)
+            sa = math.sin(base_ang)
+            half_l = cell["length"] * 0.54
+            half_w = max(cell["width"] * 0.65, 22.0)
+
+            kept_fibers = []
+            active_ventral = 0
+            for f in cell["fibers"]:
+                if "p0_world" not in f:
+                    kept_fibers.append(f)
+                    continue
+                p0w = f["p0_world"]
+                p1w = f["p1_world"]
+                # Project immutable world endpoints into the advancing cell's new local frame
+                d0x, d0y = p0w[0] - new_cx, p0w[1] - new_cy
+                d1x, d1y = p1w[0] - new_cx, p1w[1] - new_cy
+                l0x = d0x * ca + d0y * sa
+                l0y = -d0x * sa + d0y * ca
+                l1x = d1x * ca + d1y * sa
+                l1y = -d1x * sa + d1y * ca
+                outside = (
+                    abs(l0x) > half_l or abs(l1x) > half_l
+                    or abs(l0y) > half_w or abs(l1y) > half_w
+                )
+                mat = float(f.get("maturity", 1.0))
+                if outside or f.get("_retiring", False):
+                    f["_retiring"] = True
+                    mat = max(0.0, mat - 0.16 * effective_dt)
+                    f["maturity"] = mat
+                    if mat > 0.02:
+                        kept_fibers.append(f)
+                else:
+                    if mat < 1.0:
+                        mat = min(1.0, mat + 0.18 * effective_dt)
+                        f["maturity"] = mat
+                    if f.get("type") == "ventral":
+                        active_ventral += 1
+                    kept_fibers.append(f)
+            cell["fibers"] = kept_fibers
+
+            # Update substrate-pinned focal adhesions in place
+            kept_fas = []
+            for fa in cell["focal_adhesions"]:
+                if "wx" not in fa:
+                    kept_fas.append(fa)
+                    continue
+                dx = fa["wx"] - new_cx
+                dy = fa["wy"] - new_cy
+                lx = dx * ca + dy * sa
+                ly = -dx * sa + dy * ca
+                outside = abs(lx) > half_l * 1.04 or abs(ly) > half_w * 1.04
+                mat = float(fa.get("maturity", 1.0))
+                if outside or fa.get("_retiring", False):
+                    fa["_retiring"] = True
+                    mat = max(0.0, mat - 0.18 * effective_dt)
+                    fa["maturity"] = mat
+                    if mat > 0.02:
+                        kept_fas.append(fa)
+                else:
+                    if mat < 1.0:
+                        mat = min(1.0, mat + 0.20 * effective_dt)
+                        fa["maturity"] = mat
+                    kept_fas.append(fa)
+            cell["focal_adhesions"] = kept_fas
+
+            # Nucleate fresh substrate-anchored stress fibers & focal adhesions at new leading sites!
+            target_v = int(cell.get("target_ventral", 10))
+            need_n = max(0, target_v - active_ventral)
+            if need_n > 0 and cell["crawl_dist_accum"] >= 3.0:
+                cell["crawl_dist_accum"] = 0.0
+                n_add = min(need_n, 3)
+                lsign = float(cell.get("lamellipodium_side", 1))
+                for k_new in range(n_add):
+                    # Anchor front end near leading lamella/neck, rear end in mid/trailing soma
+                    h_ang = (ci * 37 + k_new * 17 + int(t_now * 10)) % 97
+                    lat_f = ((h_ang / 97.0) - 0.5) * cell["width"] * 0.62
+                    front_x = lsign * cell["length"] * (0.28 + 0.18 * ((h_ang % 11) / 10.0))
+                    rear_x = -lsign * cell["length"] * (0.14 + 0.24 * (((h_ang * 3) % 13) / 12.0))
+                    rear_y = lat_f * 0.65 + ((h_ang % 7) - 3.0) * 1.1
+                    ctrl_x = 0.5 * (front_x + rear_x)
+                    ctrl_y = 0.5 * (lat_f + rear_y) + (1.2 if lat_f >= 0 else -1.2)
+
+                    p0_w = (new_cx + rear_x * ca - rear_y * sa, new_cy + rear_x * sa + rear_y * ca)
+                    p1_w = (new_cx + front_x * ca - lat_f * sa, new_cy + front_x * sa + lat_f * ca)
+                    c_w = (new_cx + ctrl_x * ca - ctrl_y * sa, new_cy + ctrl_x * sa + ctrl_y * ca)
+                    fdx, fdy = p1_w[0] - p0_w[0], p1_w[1] - p0_w[1]
+                    flen = float(math.hypot(fdx, fdy))
+                    b_val = float(140.0 + (h_ang % 65))
+                    cell["fibers"].append({
+                        "type": "ventral",
+                        "p0": (rear_x, rear_y),
+                        "p1": (front_x, lat_f),
+                        "ctrl": (ctrl_x, ctrl_y),
+                        "p0_world": p0_w,
+                        "p1_world": p1_w,
+                        "ctrl_world": c_w,
+                        "orientation_angle": math.atan2(fdy, fdx) % math.pi,
+                        "length_world": flen,
+                        "width": float(0.65 + 0.35 * ((h_ang % 5) / 4.0)),
+                        "brightness": b_val,
+                        "_base_brightness": b_val,
+                        "maturity": 0.08,
+                        "generation": 1,
+                    })
+                    cell["focal_adhesions"].append({
+                        "x": front_x,
+                        "y": lat_f,
+                        "wx": p1_w[0],
+                        "wy": p1_w[1],
+                        "world_angle": float(base_ang),
+                        "size": float(3.2 + 1.8 * ((h_ang % 5) / 4.0)),
+                        "elongated": True,
+                        "brightness": float(190.0 + (h_ang % 45)),
+                        "maturity": 0.08,
+                        "generation": 1,
+                    })
+
+        if any_moved:
+            self._actin_dirty = True
+            self._bf_dirty = True
+
     def step(self, dt=None):
         """Advance simulation by one time step."""
         dt = dt or (self.fixed_dt if self.fixed_dt else 1.0)
 
+        self._read_perfusion()
         self._read_stretch()
         self._accumulate_z_drift(dt)
+
+        if self._fixed:
+            return
 
         tfactor = self._temperature_factor()
         effective_dt = dt * tfactor
@@ -3384,15 +3796,15 @@ class FibroblastSim(SimBase):
 
         self._update_cold_actin(dt)
         self._update_stretch_reorientation(effective_dt)
+        self._update_migration(effective_dt)
 
-        # Subtle continuous live lamellipodial ruffling & actin stress-fiber micro-remodeling
-        # (gives authentic live-cell cortical & cytoskeletal breathing even before stretch/drug)
+        # Continuous live lamellipodial ruffling & actin stress-fiber micro-remodeling
         if effective_dt > 0.0 and self._cells:
             t_now = float(self._time)
             for ci, cell in enumerate(self._cells):
                 for lb in cell["lobes"]:
                     lb["ruffle_phase"] = float(
-                        (lb["ruffle_phase"] + 0.14 * effective_dt * (1.2 if lb.get("is_lam") else 0.5))
+                        (lb["ruffle_phase"] + 0.18 * effective_dt * (1.3 if lb.get("is_lam") else 0.5))
                         % (2.0 * math.pi)
                     )
                 for fi, f in enumerate(cell["fibers"]):
@@ -3400,7 +3812,6 @@ class FibroblastSim(SimBase):
                     if base_b is None:
                         base_b = float(f["brightness"])
                         f["_base_brightness"] = base_b
-                    # Gentle ~6% undulating actin-myosin tension fluctuation
                     f["brightness"] = base_b * (1.0 + 0.06 * math.sin(0.32 * t_now + ci * 1.7 + fi * 0.9))
             self._actin_dirty = True
             self._bf_dirty = True

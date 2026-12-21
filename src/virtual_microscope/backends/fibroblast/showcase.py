@@ -1,4 +1,4 @@
-"""Showcase images for the fibroblast backend."""
+"""Showcase images for the fibroblast backend (40x Nomarski DIC + epifluorescence)."""
 
 from __future__ import annotations
 
@@ -13,27 +13,25 @@ _PHALLOIDIN_GREEN = (30, 238, 55)
 
 
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
-    """Return 4 visually compelling 512x512 RGB images of the fibroblast backend.
+    """Return 4 visually compelling 512x512 RGB images of live migrating fibroblasts.
 
-    Uses 20x objective (256 µm FOV -> 2 px/µm) so subcellular detail — concave
-    catenary margins, translucent lamellipodia, perinuclear granules, mottled
-    DAPI chromatin with dark nucleoli, and curved stress fibers with focal
-    adhesions — is crisply resolved.
-
-    1. Phase contrast showing spread adherent fibroblast morphology
-    2. DAPI nuclei (blue-cyan) with chromatin mottling and nucleoli
-    3. Phalloidin F-actin (green) stress-fiber web and cortical arcs
-    4. Composite DAPI + phalloidin merge
+    Uses 20x wide-FOV framing (256 um FOV -> 2 px/um) matching a 40x sCMOS field
+    with ~7-9 elongated migrating fibroblasts filling the view:
+      1. Nomarski DIC showing sculpted spindles, ruffled lamellipodia, radiating
+         filopodia, smooth oval nuclei with 3D nucleoli, and perinuclear vesicles
+      2. DAPI nuclei (blue-cyan) with chromatin mottling and dark nucleolar voids
+      3. Phalloidin F-actin (green) substrate-anchored stress fibers & focal adhesions
+      4. Composite DAPI + phalloidin epifluorescence merge
     """
     from virtual_microscope.backends.fibroblast import create_sim
 
-    sim = create_sim(world_size=512, n_cells=15, seed=seed, internal_scale=4)
+    sim = create_sim(world_size=512, n_cells=20, seed=seed, internal_scale=4)
     sim.current_objectiv = 20
     sim._dof = sim._dof_table.get(20, 4.0)
 
-    # 1 — Phase contrast (preserve authentic neutral gray balance, no harsh clip)
-    bf = snap_channel(sim, mode=0, exposure=50.0)
-    img1 = gray_to_rgb(bf, stretch=False)
+    # 1 — Crisp Nomarski DIC (preserve authentic neutral gray bas-relief balance)
+    dic = snap_channel(sim, mode=0, exposure=50.0)
+    img1 = gray_to_rgb(dic, stretch=False)
 
     # 2 — DAPI nuclei (high-percentile stretch preserves chromatin & nucleolar voids)
     dapi = snap_channel(sim, mode=1, exposure=60.0)
