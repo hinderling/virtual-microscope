@@ -7,6 +7,7 @@ chrome — calibrated to match each backend's showcase LUTs and optics.
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
 
 from generate_movies import (
@@ -78,8 +79,8 @@ def movie_pollen_tube(seed: int = 0) -> list[np.ndarray]:
     sim = create_sim(n_tubes=10, seed=seed)
     sim.auto_step = False
 
-    # Warm up so sculpted golden grains already have graceful undulating tubes on frame 0
-    for _ in range(42):
+    # Brief warmup so opening frames showcase dormant grains germinating alongside mature oscillating tips
+    for _ in range(15):
         sim.step(dt=1.0)
 
     n_frames = 96
@@ -109,7 +110,7 @@ def movie_pollen_tube(seed: int = 0) -> list[np.ndarray]:
                     fluo_weight=1.02 * fl_alpha,
                 )
             )
-        sim.step(dt=1.55)
+        sim.step(dt=1.8)
 
     return frames
 
@@ -305,11 +306,11 @@ def movie_spheroid(seed: int = 0) -> list[np.ndarray]:
 # ── 6. spt ───────────────────────────────────────────────────────────────────
 
 def movie_spt(seed: int = 0) -> list[np.ndarray]:
-    """100x single-particle tracking: hazy Widefield -> razor-sharp TIRF live diffusion/blinking."""
+    """100x single-particle tracking: dense grayscale Widefield -> grayscale TIRF with replenishment."""
     from virtual_microscope.backends.spt import create_sim
-    from virtual_microscope.backends.spt.showcase import _find_densest_100x_center, _tirf_green_lut
+    from virtual_microscope.backends.spt.showcase import _find_densest_100x_center, _tirf_gray_lut
 
-    sim = create_sim(n_free=38, n_confined=20, n_directed=12, bleach_rate=0.0014, seed=seed)
+    sim = create_sim(n_free=110, n_confined=65, n_directed=32, bleach_rate=0.004, seed=seed)
     sim.auto_step = False
     sim.current_objectiv = 100
 
@@ -319,26 +320,12 @@ def movie_spt(seed: int = 0) -> list[np.ndarray]:
         dtype=float,
     )
 
-    def _clean_tirf(raw: np.ndarray) -> np.ndarray:
-        # Soft-knee sCMOS dark pedestal preserves velvety live background noise
-        return _tirf_green_lut(raw, pedestal=11.0)
-
-    n_frames = 96
     frames: list[np.ndarray] = []
-    for i in range(n_frames):
-        alpha = smoothstep(26.0, 44.0, float(i))
-        if alpha <= 0.0:
-            wf = snap_mode(sim, mode=0, exposure=62.0, intensity=1.0)
-            frame = to_rgb_gray(wf)
-        elif alpha >= 1.0:
-            tirf = snap_mode(sim, mode=1, exposure=72.0, intensity=1.0)
-            frame = _clean_tirf(tirf)
-        else:
-            wf = to_rgb_gray(snap_mode(sim, mode=0, exposure=62.0, intensity=1.0))
-            tirf = _clean_tirf(snap_mode(sim, mode=1, exposure=72.0, intensity=1.0))
-            frame = crossfade(wf, tirf, alpha)
-
-        frames.append(frame)
+    for i in range(96):
+        alpha = smoothstep(24.0, 40.0, float(i))
+        wf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0)) if alpha < 1.0 else None
+        tirf = _tirf_gray_lut(snap_mode(sim, mode=1, exposure=52.0, intensity=1.0)) if alpha > 0.0 else None
+        frames.append(wf if alpha <= 0.0 else (tirf if alpha >= 1.0 else crossfade(wf, tirf, alpha)))
         sim.step(dt=0.14)
 
     return frames
@@ -394,9 +381,11 @@ def movie_stress_granule(seed: int = 0) -> list[np.ndarray]:
     n_frames = 96
     frames: list[np.ndarray] = []
     for i in range(n_frames):
-        # Start baseline unstressed (frames 0..7), then switch Perfusion -> Drug (arsenite)
+        # Baseline unstressed (0..7) -> arsenite assembly (8..55) -> washout dissolution to baseline (56..95)
         if i == 8:
             core.setState("Perfusion", 4)
+        elif i == 56:
+            core.setState("Perfusion", 0)
 
         core.setConfig("Channel", "granule-channel")
         core.setExposure(54.0)
@@ -415,7 +404,7 @@ def movie_stress_granule(seed: int = 0) -> list[np.ndarray]:
         )
         frames.append(screen_merge(dapi_rgb, sg_rgb))
 
-        sim.step(dt=0.45 if i < 8 else 0.62)
+        sim.step(dt=0.45 if i < 8 else 0.75)
 
     return frames
 
@@ -423,16 +412,16 @@ def movie_stress_granule(seed: int = 0) -> list[np.ndarray]:
 # ── 8. viability ─────────────────────────────────────────────────────────────
 
 def movie_viability(seed: int = 0) -> list[np.ndarray]:
-    """20x cytotoxic drug perfusion (Perfusion=4): Calcein-AM (green) -> amber -> EthD-1 (red)."""
+    """Dense 220-cell cytotoxic drug perfusion (Perfusion=4): Calcein-AM (green) -> amber -> EthD-1 (red)."""
     from virtual_microscope.backends.viability import create_sim
 
-    sim = create_sim(n_cells=80, seed=seed, live_fraction=0.92)
+    sim = create_sim(n_cells=220, seed=seed, live_fraction=0.92)
     info = sim.enable_viability_staining(live_fraction=0.92, rng_seed=seed + 1000)
     calcein_mode = info["calcein_mode_id"]
     pi_mode = info["pi_mode_id"]
 
-    sim.current_objectiv = 20
-    sim._dof = sim._dof_table.get(20, 4.0)
+    sim.current_objectiv = 10
+    sim._dof = sim._dof_table.get(10, 6.0)
 
     n_frames = 96
     frames: list[np.ndarray] = []
@@ -574,42 +563,42 @@ def movie_voronoi(seed: int = 0) -> list[np.ndarray]:
 # ── 11. wound_healing ────────────────────────────────────────────────────────
 
 def movie_wound_healing(seed: int = 0) -> list[np.ndarray]:
-    """10x scratch-wound assay: collective sheet migration + DAPI/E-cadherin fluorescence reveal."""
-    from virtual_microscope.backends.wound_healing import create_sim
+    """10x SLM laser ablation + radial wound closure + DAPI/E-cadherin reveal."""
+    from virtual_microscope.backends.wound_healing import setup_wound_healing
 
-    sim = create_sim(
-        n_cells=160,
+    stop_realtime_engine()
+    core, sim = setup_wound_healing(
+        n_cells=240,
         seed=seed,
-        wound_width=145,
-        migration_speed=4.2,
-        internal_scale=4,
+        wound_width=0,
+        confluent=True,
+        migration_speed=4.4,
+        realtime=False,
     )
-    # Pre-equilibrate confluent monolayer, then cut organic jagged scratch wound
-    for _ in range(5):
-        sim.step(dt=1.0)
-    sim.create_wound(
-        shape="rectangle",
-        center=(256, 256),
-        size=(145, 512),
-        jagged=0.5,
-    )
+    ablate_mask = np.zeros((512, 512), dtype=np.uint8)
+    cv2.ellipse(ablate_mask, (256, 256), (78, 64), -12.0, 0.0, 360.0, 255, -1)
 
     n_frames = 96
     frames: list[np.ndarray] = []
     for i in range(n_frames):
-        alpha = smoothstep(66.0, 82.0, float(i))
+        if i == 10:
+            core.setSLMImage("SLM", ablate_mask)
+            core.displaySLMImage("SLM")
 
+        alpha = smoothstep(66.0, 82.0, float(i))
         if alpha < 1.0:
-            bf_raw = snap_mode(sim, mode=0, exposure=55.0)
-            bf_rgb = _format_phase_fixed(bf_raw, lo=16.0, hi=238.0)
+            core.setConfig("Channel", "phase-contrast")
+            core.setExposure(55.0)
+            bf_rgb = _format_phase_fixed(core.snap(), lo=16.0, hi=238.0)
         else:
             bf_rgb = None
-
         if alpha > 0.0:
-            nuc_raw = snap_mode(sim, mode=1, exposure=100.0)
-            mem_raw = snap_mode(sim, mode=2, exposure=100.0)
-            nuc_rgb = _lut_fixed(nuc_raw, (40.0, 185.0, 255.0), lo=6.0, hi=238.0)
-            mem_rgb = _lut_fixed(mem_raw, (245.0, 45.0, 215.0), lo=7.0, hi=200.0)
+            core.setConfig("Channel", "DAPI")
+            core.setExposure(100.0)
+            nuc_rgb = _lut_fixed(core.snap(), (40.0, 185.0, 255.0), lo=6.0, hi=238.0)
+            core.setConfig("Channel", "membrane")
+            core.setExposure(100.0)
+            mem_rgb = _lut_fixed(core.snap(), (245.0, 45.0, 215.0), lo=7.0, hi=200.0)
             fluo_rgb = screen_merge(nuc_rgb, mem_rgb)
         else:
             fluo_rgb = None
@@ -621,7 +610,7 @@ def movie_wound_healing(seed: int = 0) -> list[np.ndarray]:
         else:
             frames.append(crossfade(bf_rgb, fluo_rgb, alpha))
 
-        sim.step(dt=0.5)
+        sim.step(dt=0.55)
 
     return frames
 
@@ -705,7 +694,9 @@ def movie_zebrafish(seed: int = 0) -> list[np.ndarray]:
         if fluo_in > 0.0:
             gfp_raw = snap_mode(sim, mode=1, exposure=60.0)
             mch_raw = snap_mode(sim, mode=2, exposure=60.0)
-            gfp_rgb = _lut_fixed(gfp_raw, (24.0, 255.0, 42.0), lo=0.0, hi=250.0, gamma=0.90)
+            # Threshold low-level yolk autofluorescence during BF+GFP overlay so golden yolk stays pure amber
+            gfp_lo = 28.0 * bf_weight + 4.0 * (1.0 - bf_weight)
+            gfp_rgb = _lut_fixed(gfp_raw, (24.0, 255.0, 42.0), lo=gfp_lo, hi=250.0, gamma=0.90)
             mch_rgb = _lut_fixed(mch_raw, (255.0, 34.0, 72.0), lo=0.0, hi=250.0, gamma=0.88)
             fluo_rgb = screen_merge(gfp_rgb, mch_rgb)
 

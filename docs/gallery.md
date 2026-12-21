@@ -10,19 +10,19 @@ Extra hardware devices: ![device](https://img.shields.io/badge/device-DBC8FF)
 
 ## bacteria
 
-*E. coli (rod-shaped bacteria) — Phase-contrast + epifluorescence*
+*E. coli (rod-shaped bacteria in microfluidic chemostat) — Phase-contrast + epifluorescence*
 
-Simulates rod-shaped bacteria with growth and division dynamics. Supports SLM-based optogenetic stimulation and temperature control.
+Continuous open-boundary microfluidic chemostat simulation of rod-shaped E. coli bacteria with smooth exponential elongation, septal pinching, steric microcolony packing, and steady-state peripheral outflow. Cells pushed into the outer washout margin gently exit like a microfluidic growth chamber while interior cells keep dividing indefinitely. Supports SLM optogenetic stimulation / phototaxis and Temperature control.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/bacteria_01.png" width="24%"> <img src="gallery/frames/bacteria_02.png" width="24%"> <img src="gallery/frames/bacteria_03.png" width="24%"> <img src="gallery/frames/bacteria_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![GFP](https://img.shields.io/badge/GFP-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF)
 
-**Experiment guide:** Seed a population of bacteria and watch them grow and divide. Use phase-contrast for morphology and GFP/DAPI for fluorescence markers. Apply SLM masks to trigger optogenetic stimulation in specific regions. Raise temperature to accelerate growth or cool to 4°C to arrest division.
+**Experiment guide:** Run long-horizon timelapses in continuous chemostat steady state: bacteria grow, pinch septa, and divide indefinitely while peripheral cells wash out across the open microfluidic boundary to maintain a stable population density. Use phase-contrast (mode 0) for rod morphology and septa, GFP (mode 1) for cytoplasmic reporter expression, and DAPI (mode 2) for bi-lobed nucleoid segregation. Apply SLM masks for localized attractant injection or phototaxis, and vary Temperature (4°C cold arrest + filamentation, 37°C optimal rapid division, 42°C heat shock) to probe growth kinetics.
 
-**Devices:** SLM — Activates bPAC optogenetic tool in illuminated cells, increasing cAMP | Temperature — Growth rate scales with temperature; 4°C arrests division, 42°C is heat shock
+**Devices:** SLM — Injects localized chemoattractant in illuminated ROI (or reduces motility speed under phototaxis mode), enabling closed-loop optogenetic trapping and patterning. | Temperature — Q10 = 2.0 growth scaling centered at 37°C optimal division; <=8°C (incl. 4°C) arrests division and induces curved cold filamentation; >=42°C triggers heat-shock slowdown.
 
-**Parameters:** `n_cells` (Initial cell count (default 30)) · `world_size` (World size in pixels (default 512))
+**Parameters:** `n_cells` (Initial cell count (default 30)) · `world_size` (World size in pixels (default 512)) · `chemostat_mode` (Open-boundary microfluidic washout steady state (default True))
 
 ## blood_smear
 
@@ -88,23 +88,26 @@ Simulates a crawling C. elegans nematode with sinusoidal body bending. Features 
 
 ## cleavage_furrow
 
-*Dividing cells in cytokinesis (post-anaphase) — Brightfield + myosin-mRFP fluorescence*
+*Living epithelial monolayer with asynchronous mitotic cytokinesis — Brightfield (DIC / phase-contrast) + myosin-mRFP fluorescence*
 
-12 dividing cells starting at anaphase + 1 frame.  Each cell has an equatorial actomyosin contractile ring that constricts at ~0.3 px/step (modelling 2-4 um/min ingression per Mabuchi 1994 / Carvalho 2009).  BF channel shows phase-contrast dividing cells pinching smoothly into organic dumbbells with bright phase halos, granular cytoplasm, and reforming daughter nuclei; myosin-mRFP channel shows a faint cortical myosin rim and a bright contractile ring whose intensity peaks mid-ingression then fades at scission (Schroeder 1968).
+Continuous homeostatic mammalian epithelial monolayer (confluent flat polygonal interphase cells) with asynchronous stochastic mitotic entries (~2-4 actively dividing cells at staggered stages at all times). Each mitotic event smoothly progresses through prophase/metaphase rounding -> anaphase chromatid separation & equatorial actomyosin contractile ring ingression (~0.30 px/step at 20 deg C, modelling 2-4 um/min per Mabuchi 1994 / Carvalho 2009) -> abscission (intercellular bridge / Flemming body) -> post-mitotic daughter flattening back into polygonal interphase monolayer cells.  Myosin-mRFP channel shows crisp cortical myosin rim + bright contractile ring peaking mid-ingression then fading at scission (Schroeder 1968).
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/cleavage_furrow_01.png" width="24%"> <img src="gallery/frames/cleavage_furrow_02.png" width="24%"> <img src="gallery/frames/cleavage_furrow_03.png" width="24%"> <img src="gallery/frames/cleavage_furrow_04.png" width="24%"></p>
 
-![static](https://img.shields.io/badge/static-CBCBCC) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![myosin](https://img.shields.io/badge/myosin-ADD3FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![myosin](https://img.shields.io/badge/myosin-ADD3FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF)
 
-**Experiment guide:** Acquire a 60-frame timelapse at 10x or 20x.  Detect rings per frame (myosin channel — bright thin ring per cell — is the cleanest readout); link nearest-neighbour and fit a circle/ellipse to read the ring radius.  Per-cell quantities:
-  - ingression rate dR/dt (px/step) from the ring-radius     timeseries
-  - time-to-scission (ring radius < 10% R_equator)
-  - drug response: 100% rate suppression under Perfusion=Drug     (blebbistatin); ~50% reduction under Drug_B (Y-27632).
-  - Q10 ~ 2.3 on rate when Temperature is varied.
+**Experiment guide:** Event-triggered smart-microscopy cytokinesis workflow:
+  1. Monitor the confluent monolayer continuously at low magnification      (10x) in brightfield or low-exposure myosin-mRFP to detect newly      rounding prophase/metaphase cells (bright phase halo + rising      cortical myosin-mRFP).
+  2. Trigger high-magnification (20x/40x) fast timelapse acquisition on      detected mitotic events to track equatorial ring constriction      (dR/dt in px/step), time-to-scission (ring < 10% R_equator),      abscission midbody thinning, and post-mitotic daughter flattening      back into the interphase monolayer.
+  3. Pharmacology & temperature perturbations:
+     - Perfusion=Drug (blebbistatin): stalls contractile ring ingression        (100% rate suppression).
+     - Perfusion=Drug_B (Y-27632): reduces ingression rate to 0.5x.
+     - Perfusion=Wash: clears drug so stalled rings resume constriction.
+     - Temperature: Q10 = 2.3 (ref 20 deg C) scales ingression & mitotic speed.
 
-**Devices:** Perfusion — Drug (blebbistatin, myosin II inhibitor): ingression rate -> 0 (rings stall); Drug_B (Y-27632, ROCK inhibitor): ingression rate scaled to 0.5x; Wash: drug cleared and ingression resumes. | Temperature — Q10 = 2.3, reference 20 deg C (room temp / device default). T=30 -> 2.3x base rate; T=10 -> 0.43x base rate.  Mesophilic actomyosin.
+**Devices:** Perfusion — Drug (blebbistatin, myosin II inhibitor): ingression rate -> 0 (active rings stall); Drug_B (Y-27632, ROCK inhibitor): ingression rate scaled to 0.5x; Wash: drug cleared and stalled rings resume smooth ingression. | Temperature — Q10 = 2.3, reference 20 deg C (room temp / device default). T=30 -> 2.3x base rate; T=10 -> 0.43x base rate. Scales mitotic rounding, ring closure, abscission, and daughter flattening.
 
-**Parameters:** `n_cells` (Number of dividing cells (default 12)) · `base_ingression_rate_px` (Mean ring-closure rate per step in world px (default 0.30)) · `ingression_rate_jitter` (Per-cell rate spread (default 0.08)) · `ring_initial_fraction` (ring_radius/R_equator at t=0 (default 0.95)) · `scission_fraction` (ring_radius/R_equator threshold for completion (default 0.10)) · `myosin_peak_fraction` (Fraction at which myosin signal peaks (default 0.50)) · `q10` (Temperature Q10 on rate (default 2.3)) · `ref_temperature_c` (Reference temperature for Q10 (default 20)) · `seed` (RNG seed)
+**Parameters:** `n_cells` (Number of asynchronously cycling mitotic slots in monolayer (default 12)) · `base_ingression_rate_px` (Mean ring-closure rate per step in world px (default 0.30)) · `ingression_rate_jitter` (Per-cell rate spread (default 0.08)) · `ring_initial_fraction` (ring_radius/R_equator at anaphase onset (default 0.95)) · `scission_fraction` (ring_radius/R_equator threshold for abscission (default 0.10)) · `myosin_peak_fraction` (Fraction at which myosin ring signal peaks (default 0.50)) · `q10` (Temperature Q10 on rate (default 2.3)) · `ref_temperature_c` (Reference temperature for Q10 (default 20)) · `continuous` (Run continuous homeostatic monolayer mode (default True)) · `seed` (RNG seed)
 
 ## colony_counter
 
@@ -122,19 +125,19 @@ Simulates bacterial colony plates for colony counting assays. Supports spread/st
 
 ## dictyostelium
 
-*Dictyostelium discoideum (social amoeba) — Dark-field + epifluorescence*
+*Dictyostelium discoideum (social amoeba) — Dark-field / phase-contrast + epifluorescence*
 
-Simulates Dictyostelium discoideum chemotaxis with cAMP wave relay. Features pacemaker-driven aggregation with SLM stimulation and temperature control.
+Simulates Dictyostelium discoideum collective chemotaxis with individually resolved streaming amoebae, fine branching dendritic rivulets, granular cobblestone aggregation mounds, cAMP wave relay, bPAC SLM optogenetics, and temperature control.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/dictyostelium_01.png" width="24%"> <img src="gallery/frames/dictyostelium_02.png" width="24%"> <img src="gallery/frames/dictyostelium_03.png" width="24%"> <img src="gallery/frames/dictyostelium_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![dark-field](https://img.shields.io/badge/dark--field-ADD3FF) ![GFP](https://img.shields.io/badge/GFP-ADD3FF) ![cAMP-reporter](https://img.shields.io/badge/cAMP--reporter-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF) ![Reset](https://img.shields.io/badge/Reset-DBC8FF)
 
-**Experiment guide:** Watch Dictyostelium amoebae aggregate via cAMP chemotaxis. Pacemaker cells emit periodic cAMP pulses that are relayed outward as spiral waves, guiding cells toward aggregation centres. Use SLM to create artificial cAMP sources and redirect streaming. Temperature modulates relay kinetics and aggregation speed.
+**Experiment guide:** Watch hundreds of individually resolved Dictyostelium amoebae stream head-to-tail along fine branching dendritic rivulets toward granular aggregation mounds. Pacemaker centers emit periodic cAMP pulses relayed outward as concentric/spiral waves (visible in cAMP-reporter). Trigger artificial bPAC cAMP pulses and redirect chemotaxis by projecting a binary mask onto the SLM (core.setSLMImage + core.displaySLMImage). Adjust Temperature (Q10=2.0 around 22°C) to accelerate or slow relay and streaming kinetics, or trigger Reset (core.setState('Reset', 1)) to re-seed a fresh vegetative amoeba lawn with new pacemaker positions.
 
-**Devices:** SLM — Creates artificial cAMP point sources in illuminated regions | Temperature — Modulates cAMP relay kinetics and cell motility speed
+**Devices:** SLM — Optogenetic bPAC stimulation: projecting an illuminated mask via setSLMImage + displaySLMImage deposits local cAMP, launches outward cAMP waves from the illuminated region, and redirects nearby streaming amoebae | Temperature — Q10=2.0 kinetics around 22°C (10°C cold slowdown, 22°C optimal, >30°C heat suppression); scales cAMP relay frequency and chemotactic streaming speed | Reset — One-shot reset (setState('Reset', 1) / 'Trigger'): clears cAMP field and re-initializes a fresh vegetative amoeba lawn with new pacemakers | SIMPattern — Structured illumination pattern state for optical super-resolution acquisition
 
-**Parameters:** `n_cells` (Number of amoebae (default 100)) · `n_pacemakers` (Number of pacemaker cells (default 3)) · `relay_radius` (cAMP relay radius in pixels (default 40))
+**Parameters:** `n_cells` (Number of simulated amoeba agents (default 100)) · `n_pacemakers` (Number of pacemaker aggregation centers (default 3)) · `relay_radius` (cAMP cell-to-cell relay radius in world pixels (default 40))
 
 ## erk_ktr
 
@@ -154,65 +157,67 @@ Simulates a multi-well culture of crawling cells expressing the optoFGFR optogen
 
 ## fibroblast
 
-*Adherent fibroblasts (primary or cell line) — Brightfield + epifluorescence*
+*Live migrating adherent fibroblasts (primary / NIH-3T3) — Nomarski DIC transmitted light + epifluorescence (DAPI, phalloidin)*
 
-Simulates adherent fibroblasts with actin stress fibres and focal adhesions. Supports temperature, perfusion, and mechanical stretch.
+Simulates live migrating adherent fibroblasts rendered with 40x Nomarski DIC transmitted optics, prominent oval nuclei with raised 3D nucleoli, dense glistening perinuclear vesicles, ruffled fan-shaped lamellipodia, radiating filopodia, and substrate-anchored F-actin stress fibers with focal adhesions. Supports continuous crawling, temperature, perfusion drug delivery/washout, and uniaxial mechanical stretch.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/fibroblast_01.png" width="24%"> <img src="gallery/frames/fibroblast_02.png" width="24%"> <img src="gallery/frames/fibroblast_03.png" width="24%"> <img src="gallery/frames/fibroblast_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![phalloidin](https://img.shields.io/badge/phalloidin-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Stretch](https://img.shields.io/badge/Stretch-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![RotationStage](https://img.shields.io/badge/RotationStage-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
-**Experiment guide:** Observe adherent fibroblasts with actin stress fibres (phalloidin) and nuclear staining (DAPI). Apply mechanical stretch to study cytoskeletal remodelling. Perfusion delivers cytochalasin-D or latrunculin-A to disrupt the actin network. Temperature affects cell spreading and migration.
+**Experiment guide:** Observe live spindle-shaped fibroblasts crawling continuously across glass in 40x Nomarski DIC (brightfield channel): notice directional bas-relief shading across broad ruffled lamellipodia, radiating filopodia, smooth oval nuclei with sharp spherical nucleoli, and dense glistening perinuclear vesicles. Switch to DAPI (nuclei with chromatin mottling and dark nucleolar voids) and phalloidin (substrate-pinned F-actin stress fibers and focal adhesions assembling at the leading edge and disassembling in place at the retracting rear). Set Perfusion='Drug' (cytochalasin-D) or 'Drug_B' (latrunculin-A) to depolymerize F-actin, collapse lamellipodia, and halt migration, then switch Perfusion='Wash' or 'Off' for reversible recovery; use Perfusion='Fix' to freeze live dynamics. Apply uniaxial Stretch (5%-20%) to induce perpendicular stress-fiber reorientation, and modulate Temperature (4-42 C) to speed up, slow down, or cold-shock cytoskeletal remodeling and crawling.
 
-**Devices:** Temperature — Higher temperature increases cell spreading and migration speed | Perfusion — Delivers actin-disrupting drugs (CytoD, LatA) that dissolve stress fibres | Stretch — Applies uniaxial mechanical stretch, reorienting stress fibres perpendicular to strain
+**Devices:** Temperature — Modulates crawling velocity, lamellipodial ruffling, and actin remodeling rate; cold (<=10 C) stalls migration and partially depolymerizes F-actin | Perfusion — Perfusion='Drug' delivers cytochalasin-D and 'Drug_B' delivers latrunculin-A (dissolving stress fibers, collapsing lamellipodia, halting migration); 'Wash' or 'Off' washes out drug for full recovery; 'Fix' freezes live motion and remodeling | Stretch — Applies uniaxial mechanical strain (5%-20%), disassembling misaligned fibers in place and assembling new perpendicular stress fibers & focal adhesions | DeformableMirror — Applies Zernike wavefront aberrations/corrections to the optical PSF | RotationStage — Rotates the specimen field of view | SIMPattern — Applies structured illumination excitation patterns
 
-**Parameters:** `n_cells` (Number of fibroblasts (default 8)) · `world_size` (World size in pixels (default 512))
+**Parameters:** `n_cells` (Number of migrating fibroblasts (default 12)) · `world_size` (World size in pixels (default 512))
 
 ## fish
 
-*Tissue section with FISH probes — Phase-contrast + epifluorescence*
+*Fixed adherent epithelial cells with dual-color smFISH / interphase FISH probes — Phase-contrast + high-NA epifluorescence*
 
-Simulates fluorescence in situ hybridisation (FISH) with punctate probe signals in nuclei. Supports gene amplification and deletion with temperature, perfusion, and electrode.
+Simulates crisp 60x high-NA dual-color fluorescence in situ hybridisation (smFISH / interphase FISH): sharp DAPI nuclear chromatin & dark nucleoli, faint textured adherent cytoplasmic cell silhouettes, and ultra-crisp diffraction-limited red/orange & green mRNA and nuclear probe puncta with 3D Z-focus and cell-to-cell transcriptional bursting / gene amplification.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/fish_01.png" width="24%"> <img src="gallery/frames/fish_02.png" width="24%"> <img src="gallery/frames/fish_03.png" width="24%"> <img src="gallery/frames/fish_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![fish-channel](https://img.shields.io/badge/fish--channel-ADD3FF) ![fish-green-channel](https://img.shields.io/badge/fish--green--channel-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Electrode](https://img.shields.io/badge/Electrode-DBC8FF) ![Fluidics](https://img.shields.io/badge/Fluidics-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
-**Experiment guide:** Examine fluorescence in situ hybridisation (FISH) signals in an epithelial tissue section. Each nucleus contains punctate probe signals indicating gene copy number. A fraction of cells show amplification (extra copies forming tight HSR clusters) or deletion (fewer copies). Useful for training HER2-FISH scoring algorithms.
+**Experiment guide:** Examine high-NA dual-color FISH and single-molecule mRNA puncta in fixed adherent cells. DAPI ('DAPI') reveals crisp chromatin-textured nuclei with dark nucleoli; 'fish-channel' (red/orange) and 'fish-green-channel' (green) reveal ultra-crisp diffraction-limited nuclear transcription/gene-copy foci plus cytoplasmic mRNA puncta over faint textured cytoplasmic silhouettes. Use 40x objective and Z-stage focus sweeps to resolve 3D spot planes, and query sim.get_fish_copy_numbers() for ground-truth gene copy / amplification counts.
 
-**Devices:** Temperature — No biological effect (static specimen); adjusts thermal noise | Perfusion — No biological effect on fixed tissue | Electrode — No biological effect on fixed tissue
+**Devices:** Temperature — No biological effect (fixed specimen); mildly modulates sCMOS thermal/dark noise | Perfusion — No biological effect on fixed tissue | Electrode — No biological effect on fixed tissue
 
-**Parameters:** `n_cells` (Number of cells in the tissue section (default 40)) · `locus_copies` (Normal gene copy number (default 2)) · `amplified_fraction` (Fraction of cells with gene amplification (default 0.15))
+**Parameters:** `n_cells` (Number of adherent cells in the world (default 40)) · `locus_copies` (Normal diploid nuclear gene copy number (default 2)) · `amplified_fraction` (Fraction of cells with gene amplification / transcriptional bursting (default 0.20))
 
 ## fucci
 
-*Epithelial cells with FUCCI2 + H2B-miRFP670 chromatin reporter — Phase-contrast + 3-color epifluorescence*
+*Dense confluent epithelial monolayer with FUCCI2 + H2B-miRFP670 chromatin reporter — Phase-contrast + 3-color epifluorescence*
 
-Simulates 3-color FUCCI2 cell-cycle reporter with mCherry-Cdt1 (G1), mVenus-Geminin (S/G2/M), and far-red H2B-miRFP670 chromatin/mitosis dynamics. Features continuous prophase-to-telophase chromosome segregation, configurable phase durations, temperature, and perfusion.
+Simulates a dense confluent epithelial monolayer with 3-color FUCCI2 (mCherry-Cdt1 G1 red, mVenus-Geminin S/G2/M green, golden-amber G1/S) and constitutive H2B-miRFP670 chromatin/mitosis dynamics in true homeostatic dynamic steady state (ongoing mitoses balanced by physiological crowding-induced cell extrusion).
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/fucci_01.png" width="24%"> <img src="gallery/frames/fucci_02.png" width="24%"> <img src="gallery/frames/fucci_03.png" width="24%"> <img src="gallery/frames/fucci_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![mCherry-Cdt1](https://img.shields.io/badge/mCherry--Cdt1-ADD3FF) ![mVenus-Geminin](https://img.shields.io/badge/mVenus--Geminin-ADD3FF) ![H2B-miRFP670](https://img.shields.io/badge/H2B--miRFP670-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Fluidics](https://img.shields.io/badge/Fluidics-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
-**Experiment guide:** Track cell-cycle progression and continuous mitotic chromatin dynamics using the 3-color FUCCI2 + H2B-miRFP670 reporter. G1-phase cells express mCherry-Cdt1 (red), S/G2/M cells express mVenus-Geminin (green), and far-red H2B-miRFP670 labels chromatin continuously across interphase and prophase -> metaphase -> anaphase -> telophase division. Temperature accelerates or slows cell-cycle progression; perfusion can deliver cell-cycle inhibitors (e.g. thymidine S-block, nocodazole M-block).
+**Experiment guide:** Track continuous asynchronous cell-cycle progression and mitotic chromatin segregation in a dense confluent monolayer using 3-color FUCCI2 + H2B-miRFP670. G1-phase cells express mCherry-Cdt1 (red), early-S cells co-express both (golden-amber), S/G2 cells express mVenus-Geminin (green), and H2B-miRFP670 labels chromatin continuously across interphase and prophase -> metaphase -> anaphase -> telophase. At confluence, physiological crowding-induced cell extrusion balances ongoing mitoses so the tissue maintains a dynamic homeostatic steady state indefinitely without freezing. Use Temperature to scale cycle rate, Perfusion='Drug' (state 4) for thymidine S-phase block, Perfusion='Drug_B' (state 5) for nocodazole metaphase arrest, and Perfusion='Off'/'Medium'/'Wash' to release arrest. Query sim.get_fucci_state() for phase counts, total_divisions, and total_extrusions.
 
-**Devices:** Temperature — Higher temperature accelerates cell-cycle progression | Perfusion — Delivers cell-cycle inhibitors (e.g. thymidine block, nocodazole)
+**Devices:** Temperature — Scales cell-cycle progression rate (Q10 ~ 2.0, optimal 37°C) | Perfusion — State 'Drug' (4) induces thymidine S-phase block; 'Drug_B' (5) induces nocodazole M-phase metaphase arrest; 'Off'/'Medium'/'Wash' releases arrest
 
-**Parameters:** `n_cells` (Initial cell count (default 60)) · `g1_duration` (G1 phase duration in steps (default 30)) · `s_duration` (S phase duration in steps (default 15))
+**Parameters:** `n_cells` (Initial dense monolayer cell count (default 135)) · `g1_duration` (G1 phase duration in steps (default 30)) · `s_duration` (S phase duration in steps (default 15)) · `g2_duration` (G2 phase duration in steps (default 10)) · `m_duration` (M phase duration in steps (default 8))
 
 ## gel_doc
 
-*Electrophoresis gel (western, DNA agarose, or Coomassie) — Gel documentation (transillumination / chemiluminescence)*
+*Electrophoresis gel (monochrome UV/SYBR DNA agarose, Western blot, or Coomassie SDS-PAGE) — Gel documentation (UV transillumination / chemiluminescence / white-light)*
 
-Simulates a gel electrophoresis documentation system for western, DNA agarose, or Coomassie SDS-PAGE gels. Renders photorealistic multi-lane band patterns with configurable lane count and gel type.
+Simulates a monochrome UV/SYBR agarose DNA gel, chemiluminescent Western blot, and Coomassie SDS-PAGE gel documentation system. Renders crisp multi-lane band patterns with beveled wells, DNA ladders, dynamic-range sample bands, and authentic dark camera grain.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/gel_doc_01.png" width="24%"> <img src="gallery/frames/gel_doc_02.png" width="24%"> <img src="gallery/frames/gel_doc_03.png" width="24%"> <img src="gallery/frames/gel_doc_04.png" width="24%"></p>
 
 ![static](https://img.shields.io/badge/static-CBCBCC) ![gel-image](https://img.shields.io/badge/gel--image-ADD3FF)
 
-**Experiment guide:** A gel electrophoresis documentation image. View multi-lane band patterns from western blots, DNA agarose gels, or Coomassie-stained protein gels. Navigate the gel with XY stage, adjust exposure/focus, and zoom with objectives. Useful for training lane-detection and band-quantification pipelines.
+**Experiment guide:** Capture crisp gel electrophoresis documentation images across monochrome UV/SYBR agarose DNA gels (default), chemiluminescent Western blots, and Coomassie SDS-PAGE protein gels. Measure DNA fragment sizes against the 1 kb Plus ladder, compare band intensities across lanes, inspect live migration with start_electrophoresis()/step(), and adjust camera exposure, focus, or objective zoom.
 
-**Parameters:** `n_lanes` (Number of gel lanes (default 8)) · `gel_type` (Gel type: 'western', 'dna'/'agarose', or 'coomassie' (default 'western'))
+**Devices:** Objective — Switches imaging magnification (10x full gel overview, 20x/40x zoomed lane detail)
+
+**Parameters:** `n_lanes` (Number of gel lanes (default 10 for DNA agarose, 8 for Western/Coomassie)) · `gel_type` (Gel type: 'dna'/'agarose' (default monochrome UV/SYBR), 'western', or 'coomassie') · `experiment` (Preset name ('dna_default', 'pcr', 'restriction_digest', 'cloning', 'rt_pcr', 'apoptosis', 'signaling', 'expression', 'dose_response') or custom dict)
 
 ## histology
 
@@ -262,17 +267,19 @@ Simulates cells flowing through a microfluidic channel with optional traps and c
 
 ## mito
 
-*Cultured cells with MitoTracker-stained mitochondria — Brightfield + epifluorescence*
+*Multi-cell monolayer of spread mammalian cells with MitoTracker Green + TMRM mitochondria and DAPI nuclei — Phase-contrast brightfield + multi-channel 60x confocal/epifluorescence*
 
-Simulates mitochondrial networks with tubules undergoing fission and fusion. Features MitoTracker staining with configurable fragmentation dynamics.
+Simulates a multi-cell 60x confocal field (3-5 neighboring spread mammalian cells) with branching perinuclear mitochondrial networks dual-stained with MitoTracker Green and TMRM membrane-potential dye, DAPI nuclei, continuous homeostatic fission/fusion steady state, and reversible CCCP depolarization & fragmentation.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/mito_01.png" width="24%"> <img src="gallery/frames/mito_02.png" width="24%"> <img src="gallery/frames/mito_03.png" width="24%"> <img src="gallery/frames/mito_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![MitoTracker](https://img.shields.io/badge/MitoTracker-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![MitoTracker](https://img.shields.io/badge/MitoTracker-ADD3FF) ![TMRM](https://img.shields.io/badge/TMRM-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
-**Experiment guide:** Observe mitochondrial networks stained with MitoTracker. Tubules undergo stochastic fission and fusion, dynamically remodelling the network. Increase fragmentation to simulate stress or drug treatment (e.g. CCCP). Track network topology changes over time for morphometric analysis.
+**Experiment guide:** Image 3-5 neighboring spread mammalian cells harboring dense branching perinuclear mitochondrial networks wrapped around dark oval nuclear voids. Acquire MitoTracker Green (structural mitochondrial mass) and TMRM (Nernstian membrane potential Δψm) alongside DAPI nuclei and phase-contrast brightfield. At baseline, balanced fission, fusion, and sinuous cytoskeletal motility maintain a continuous steady-state reticulum indefinitely. Switch Perfusion to Drug (CCCP) to depolarize TMRM and progressively fragment tubules into swollen beads/puncta; switch Perfusion to Wash or Off to cleanly re-fuse the tubular network and restore TMRM membrane potential back to steady state.
 
-**Parameters:** `n_tubules` (Initial number of mitochondrial tubules (default 80)) · `fragmentation` (Baseline fragmentation level 0–1 (default 0.0)) · `fission_rate` (Fission event probability per step (default 0.03)) · `fusion_rate` (Fusion event probability per step (default 0.03))
+**Devices:** Perfusion — Drug applies CCCP uncoupler (depolarizes TMRM & fragments tubules); Drug_B applies oligomycin; Wash/Off washes out drug and triggers tubular re-fusion & Δψm recovery; Fix arrests live dynamics | Temperature — Modulates fission, fusion, and cytoskeletal motility rates with Q10≈2 kinetics (optimal 37°C) | Modality — Switches optical resolution between widefield_scout, confocal (0.7x PSF), and sted_burst (0.25x PSF on MitoTracker) | DeformableMirror — Applies Zernike optical aberrations or adaptive optics correction | SIMPattern — Applies structured illumination excitation stripes for super-resolution imaging
+
+**Parameters:** `n_tubules` (Initial total mitochondrial tubules across the multi-cell field (default 380)) · `fragmentation` (Baseline fragmentation level 0–1 (default 0.0)) · `fission_rate` (Baseline fission probability per step (default 0.03)) · `fusion_rate` (Baseline fusion probability per step (default 0.03)) · `n_cells` (Number of full interior spread cells in the field (default 3, range 3–5))
 
 ## neuron
 
@@ -320,17 +327,19 @@ Simulates a 3D organoid cross-section with lumen, wall cells, and optional buddi
 
 ## plant_cell
 
-*Plant tissue (e.g. onion epidermis, Elodea leaf) — Brightfield (iodine) + epifluorescence*
+*Living Elodea leaf mesophyll tissue (aquatic plant cells) — Brightfield RGB + epifluorescence (DAPI, Calcofluor-White, chlorophyll autofluorescence)*
 
-Simulates rectangular plant cells with cell walls, chloroplasts, and vacuoles. Features iodine staining with DAPI and Calcofluor-White channels.
+Simulates living green Elodea / leaf mesophyll plant tissue with translucent double-contoured cellulose cell walls, clear central vacuoles, dozens of textured discoid chloroplasts undergoing continuous cyclosis (cytoplasmic streaming), and reversible hypertonic osmotic plasmolysis via perfusion.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/plant_cell_01.png" width="24%"> <img src="gallery/frames/plant_cell_02.png" width="24%"> <img src="gallery/frames/plant_cell_03.png" width="24%"> <img src="gallery/frames/plant_cell_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![iodine-stain](https://img.shields.io/badge/iodine--stain-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![Calcofluor-White](https://img.shields.io/badge/Calcofluor--White-ADD3FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![Calcofluor-White](https://img.shields.io/badge/Calcofluor--White-ADD3FF) ![chlorophyll](https://img.shields.io/badge/chlorophyll-ADD3FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF)
 
-**Experiment guide:** View rectangular plant cells with rigid cell walls, chloroplasts, and central vacuoles. Iodine staining highlights starch granules; Calcofluor-White labels cell walls; DAPI labels nuclei. Useful for teaching plant cell anatomy and training cell-wall segmentation algorithms.
+**Experiment guide:** Observe living green Elodea leaf cells in brightfield as dozens of discoid chloroplasts stream continuously around each cell's cortical periphery (cyclosis) surrounding the clear central vacuole. Switch to the chlorophyll channel to track red chloroplast autofluorescence, Calcofluor-White to visualize the rigid polygonal cellulose cell walls, and DAPI for peripheral nuclei. Trigger reversible hypertonic osmotic plasmolysis by setting the Perfusion device to 'Drug': protoplasts smoothly retract inward away from the rigid walls, chloroplasts cluster tightly inside the shrunken protoplast, cyclosis slows, and fine Hechtian strands become visible. Switch Perfusion to 'Wash' or 'Off' to flush with freshwater and observe full deplasmolysis recovery back to peripheral streaming steady state.
 
-**Parameters:** `world_size` (World size in pixels (default 512)) · `cell_length_range` (Cell length range in px (default (150, 250))) · `wall_thickness` (Cell wall thickness in px (default 7.0))
+**Devices:** Perfusion — Perfusion='Drug' delivers hypertonic saline/sucrose inducing osmotic plasmolysis (protoplasts shrink inward, chloroplasts cluster, Hechtian strands stretch to the wall, cyclosis slows); Perfusion='Wash' or 'Off' flushes with freshwater to deplasmolyze cells back to turgid peripheral streaming; Perfusion='Fix' freezes streaming and osmotic dynamics.
+
+**Parameters:** `world_size` (World size in pixels (default 512)) · `cell_length_range` (Cell length range in px (default (135, 195))) · `cell_width_range` (Cell width range in px (default (68, 92))) · `wall_thickness` (Cell wall thickness in px (default 8.5)) · `staining` (Tissue contrast mode: 'elodea' (default living green leaf), 'iodine', 'toluidine', or 'unstained')
 
 ## plate_reader
 
@@ -348,23 +357,23 @@ Simulates a microplate reader producing well-based absorbance or fluorescence he
 
 ## pollen_tube
 
-*Germinating pollen tubes (in vitro tip-growth assay) — Brightfield + GCaMP-like tip Ca2+ fluorescence*
+*Germinating pollen tubes (continuous in vitro tip-growth assay) — Brightfield (DIC / oblique) + GCaMP-like tip Ca2+ fluorescence*
 
-8-15 germinating pollen tubes growing from grains at the left edge of the FOV.  Each tube extends along its heading at an oscillatory rate (period ~25 steps, amplitude +/-55%); tip [Ca2+] oscillates at the same period and leads growth by ~90 deg.  Latrunculin-B (Perfusion=Drug) stalls growth; BAPTA-AM (Perfusion=Drug_B) flattens the Ca2+ oscillation and dims the tip gradient.
+Continuous staggered-germination pollen tube assay (~10 cycling pollen grains plus dormant ungerminated grains on agar). Dormant grains germinate asynchronously over time while growing tubes extend along undulating headings at an oscillatory rate (period ~25 steps, amplitude +/-55%) with reverse-fountain cytoplasmic streaming, callose plugs, and tip-focused [Ca2+] leading growth by ~90 deg. Mature tubes that exit off-screen or undergo osmotic tip burst smoothly senesce and turn over as dormant grains germinate, sustaining active tip growth indefinitely.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/pollen_tube_01.png" width="24%"> <img src="gallery/frames/pollen_tube_02.png" width="24%"> <img src="gallery/frames/pollen_tube_03.png" width="24%"> <img src="gallery/frames/pollen_tube_04.png" width="24%"></p>
 
-![static](https://img.shields.io/badge/static-CBCBCC) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![calcium](https://img.shields.io/badge/calcium-ADD3FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![calcium](https://img.shields.io/badge/calcium-ADD3FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF)
 
-**Experiment guide:** Acquire a 30-100 frame timelapse at 10x or 20x.  Detect tip positions per frame (calcium channel — bright Gaussian at tip — is the clean readout); link nearest-neighbour to track each tube. Per-tube quantities of interest:
-  - extension rate dL/dt (px/step)
-  - oscillation period (autocorrelation of dL/dt or tip-Ca peak)
-  - tip Ca2+ peak vs shaft baseline (gradient strength)
-  - drug response: % growth-rate reduction under Perfusion=Drug,     oscillation suppression under Perfusion=Drug_B.
+**Experiment guide:** Run continuous timelapses at 10x or 20x across short or long horizons (30-300+ steps). Detect active tips per frame in the calcium channel (bright oscillating apical dome) and link nearest-neighbour trajectories to quantify:
+  - oscillatory extension rate dL/dt (px/step) and cycle period
+  - tip Ca2+ phase lead (~90 deg ahead of growth rate) and gradient decay
+  - staggered germination onset timing and mature tube burst/turnover
+  - pharmacology via Perfusion: Drug (latrunculin-B) stalls extension,     Drug_B (BAPTA-AM) flattens tip Ca2+ oscillations, Fast accelerates     hypo-osmotic tip burst & turnover, Wash restores baseline growth.
 
-**Devices:** Perfusion — Drug (latrunculin-B): tip extension scales to 0.05x base rate (near-stall); Drug_B (BAPTA-AM): tip Ca2+ gradient flattens (oscillation amp -> 0, peak -> 0.35x); Off/Slow/Medium/Fast/Wash: drug cleared / not active.
+**Devices:** Perfusion — Drug (latrunculin-B): tip extension scales to 0.05x base rate (near-stall); Drug_B (BAPTA-AM): tip Ca2+ gradient flattens (oscillation amp -> 0, peak -> 0.35x); Fast (hypo-osmotic flow): elevates osmotic tip-burst rate & turnover on mature tubes; Off/Slow/Medium/Wash: drug cleared / baseline physiological growth.
 
-**Parameters:** `n_tubes` (Number of pollen tubes (default 10)) · `base_growth_rate_px` (Mean tip extension per step in world px (default 1.4)) · `oscillation_period_steps` (Cycle period (default 25)) · `oscillation_amplitude` (+/- fraction of base rate (default 0.55)) · `tube_width_px` (Tube diameter in world px (default 7.5)) · `ca_decay_length_px` (Tip-gradient e-folding distance (default 12)) · `ca_phase_lead` (Tip-Ca leads growth by this radians (default pi/2)) · `seed` (RNG seed)
+**Parameters:** `n_tubes` (Number of cycling pollen tube slots (default 10)) · `base_growth_rate_px` (Mean tip extension per step in world px (default 1.4)) · `oscillation_period_steps` (Cycle period (default 25)) · `oscillation_amplitude` (+/- fraction of base rate (default 0.55)) · `tube_width_px` (Tube diameter in world px (default 7.5)) · `ca_decay_length_px` (Tip-gradient e-folding distance (default 12)) · `ca_phase_lead` (Tip-Ca leads growth by this radians (default pi/2)) · `continuous` (Run continuous staggered-germination & turnover mode (default True)) · `seed` (RNG seed)
 
 ## reaction_diffusion
 
@@ -418,51 +427,51 @@ Simulates a multicellular tumour spheroid cross-section with necrotic core and q
 
 ## spt
 
-*Fluorescent nanoparticles / single molecules — Widefield + TIRF epifluorescence*
+*Single fluorescent membrane proteins / nanoparticles under 100x TIRF — 100x TIRF + widefield EMCCD/sCMOS epifluorescence (grayscale)*
 
-Simulates single-particle tracking with free, confined, and directed diffusion modes. Features blinking, bleaching, and widefield/TIRF illumination.
+Simulates 100x high-NA TIRF and widefield EMCCD/sCMOS single-particle tracking with free, confined, and directed diffusion modes, blinking, photobleaching, and continuous steady-state emitter replenishment.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/spt_01.png" width="24%"> <img src="gallery/frames/spt_02.png" width="24%"> <img src="gallery/frames/spt_03.png" width="24%"> <img src="gallery/frames/spt_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![widefield](https://img.shields.io/badge/widefield-ADD3FF) ![TIRF](https://img.shields.io/badge/TIRF-ADD3FF) ![Illumination](https://img.shields.io/badge/Illumination-DBC8FF)
 
-**Experiment guide:** Track single fluorescent particles undergoing free diffusion, confined diffusion, or directed transport. Particles exhibit stochastic blinking and irreversible photobleaching. Compare widefield vs. TIRF illumination for signal-to-noise. Useful for benchmarking single-particle tracking algorithms.
+**Experiment guide:** Track single fluorescent molecules undergoing free Brownian diffusion, corral-confined diffusion, or directed cytoskeletal transport on an authentic 100x TIRF EMCCD/sCMOS camera. Molecules exhibit uneven Gaussian TIRF excitation, realistic shot+read noise floor, wide brightness dynamic range, stochastic blinking, photobleaching, and continuous steady-state binding/entry replenishment so emitter density stays realistic indefinitely. Toggle Illumination between Widefield and TIRF to compare optical sectioning.
 
-**Devices:** Illumination — Switches optical path between Widefield epifluorescence and evanescent-wave TIRF
+**Devices:** Illumination — Switches optical path between Widefield epifluorescence (hazy cytosolic bokeh) and evanescent-wave TIRF (crisp surface-proximal molecules) | Objective — Switches magnification between 40x full-membrane overview and 100x single-molecule TIRF
 
-**Parameters:** `n_free` (Free-diffusion particles (default 20)) · `n_confined` (Confined-diffusion particles (default 10)) · `n_directed` (Directed-transport particles (default 5)) · `D_free` (Free diffusion coefficient (default 0.1))
+**Parameters:** `n_free` (Free-diffusion molecules (default 105)) · `n_confined` (Confined-diffusion molecules (default 60)) · `n_directed` (Directed-transport molecules (default 30)) · `D_free` (Free diffusion coefficient in µm²/s (default 0.1)) · `bleach_rate` (Single-step photobleaching rate in s⁻¹ (default 0.002)) · `replenish_rate` (Steady-state binding/entry replenishment rate in s⁻¹ (default auto-balanced 3x bleach_rate))
 
 ## stress_granule
 
-*Epithelial cells with G3BP1-GFP stress granule reporter — Phase-contrast + epifluorescence*
+*Adherent epithelial cells with G3BP1-GFP stress granule reporter — Phase-contrast + high-NA epifluorescence*
 
-Simulates stress granule formation and dissolution with G3BP1-GFP foci. Supports SLM stimulation, temperature, and perfusion for stress induction.
+Simulates crisp 60x high-NA G3BP1-GFP stress granule assembly and guaranteed reversible dissolution in adherent epithelial cells: sharp DAPI nuclei with clear dark nucleoli, well-defined polygonal cytoplasmic G3BP1 silhouettes, and crisp bright irregular cytoplasmic condensates.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/stress_granule_01.png" width="24%"> <img src="gallery/frames/stress_granule_02.png" width="24%"> <img src="gallery/frames/stress_granule_03.png" width="24%"> <img src="gallery/frames/stress_granule_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![granule-channel](https://img.shields.io/badge/granule--channel-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Fluidics](https://img.shields.io/badge/Fluidics-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
-**Experiment guide:** Watch stress granule formation and dissolution in response to cellular stress. G3BP1-GFP foci appear under heat shock, oxidative stress, or SLM-triggered optogenetic stress. Track foci count and size over time. Temperature induces heat-shock stress; perfusion delivers arsenite or other stressors.
+**Experiment guide:** Observe fully reversible, repeatable G3BP1-GFP stress granule assembly and dissolution. At baseline (37 C, Perfusion='Off'/'Medium'), G3BP1-GFP is smoothly diffuse throughout the polygonal cytoplasm with sharp oval nuclear exclusion (0 foci). Trigger stress granule assembly via: (1) Heat shock: set Temperature >= 42 C (e.g., 42 C or 43 C); (2) Arsenite / oxidative perfusion: set Perfusion='Drug' (state 4) or 'Drug_B' (state 5), or Fluidics='drug_A'/'drug_B'; (3) Localised optogenetic stress: project a non-zero SLM mask; or (4) Programmatically via sim.set_stress_granule_active(True). To trigger full smooth recovery back to diffuse baseline (0 foci), return Temperature to 37 C and/or wash out Perfusion ('Off'/'Medium'/'Wash') or Fluidics ('buffer'/'wash') and step ~20-30 time units. The stress -> recovery cycle is 100% repeatable. Query sim.get_stress_granule_state() for live foci counts and stressed-cell fraction.
 
-**Devices:** SLM — Triggers localised stress response in illuminated cells, inducing granule formation | Temperature — Heat shock (≥43°C) induces rapid stress granule assembly | Perfusion — Delivers chemical stressors (arsenite, thapsigargin) that trigger granule formation
+**Devices:** Temperature — Heat shock (>=42 C) induces rapid stress granule assembly; returning to <=37 C smoothly dissolves all granules back to diffuse baseline | Perfusion — States 'Drug' (4) / 'Drug_B' (5) deliver arsenite/oxidative stressors inducing assembly; 'Off' (0) / 'Medium' (1) / 'Wash' (2) washes out stressor for full baseline recovery | Fluidics — Reagents 'drug_A'/'drug_B' induce assembly; 'buffer'/'wash' triggers full reversible dissolution | SLM — Triggers localised stress granule assembly strictly in illuminated cells; clearing mask allows local recovery
 
-**Parameters:** `n_cells` (Number of cells (default 30)) · `formation_rate` (Stress granule formation rate (default 0.35)) · `dissolution_rate` (Stress granule dissolution rate (default 0.08)) · `max_foci_per_cell` (Saturation cap (default 25; literature 5-30 SG/cell))
+**Parameters:** `n_cells` (Number of cells (default 40)) · `formation_rate` (Stress granule formation rate (default 0.42)) · `dissolution_rate` (Stress granule dissolution rate on washout/37C recovery (default 0.09)) · `max_foci_per_cell` (Saturation cap per cell (default 28))
 
 ## viability
 
-*Epithelial cells with live/dead viability staining — Phase-contrast + epifluorescence*
+*Dense 20x epithelial monolayer with Calcein-AM / EthD-1 live/dead staining — Phase-contrast + epifluorescence*
 
-Simulates live/dead viability staining with Calcein-AM and Ethidium homodimer-1. Features configurable live fraction with temperature and perfusion.
+Simulates a dense 20x epithelial monolayer with Live/Dead viability staining: Calcein-AM (live green cytoplasm with perinuclear heterogeneity and crisp intercellular borders) and Ethidium homodimer-1 / PI (compact glowing red-orange dead nuclei). Supports cytotoxic drug perfusion and thermal cytotoxicity.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/viability_01.png" width="24%"> <img src="gallery/frames/viability_02.png" width="24%"> <img src="gallery/frames/viability_03.png" width="24%"> <img src="gallery/frames/viability_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![calcein-channel](https://img.shields.io/badge/calcein--channel-ADD3FF) ![pi-channel](https://img.shields.io/badge/pi--channel-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Fluidics](https://img.shields.io/badge/Fluidics-DBC8FF) ![Reset](https://img.shields.io/badge/Reset-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
-**Experiment guide:** Assess cell viability using Calcein-AM (live, green) and Ethidium homodimer-1 (dead, red) dual staining. A configurable fraction of cells are dead at baseline. Temperature and perfusion can modulate viability over time. Useful for training live/dead classification and cytotoxicity quantification pipelines.
+**Experiment guide:** Assess cell viability in a dense 20x epithelial monolayer using Calcein-AM ('calcein-channel', live emerald-green cytoplasm) and Ethidium homodimer-1 / PI ('pi-channel', compact glowing red-orange dead nuclei). Start at baseline viability (default live_fraction=0.88), then induce dose/time-dependent cytotoxicity via Perfusion ('Drug' state 4 or 'Drug_B' state 5), Fluidics ('drug_A'/'drug_B'), thermal stress (Temperature >= 45 C), or sim.set_cytotoxic_drug(True, hazard_rate=0.08). Switch Perfusion back to 'Off'/'Medium'/'Wash' to halt ongoing killing, and query sim.get_viability_state() for ground-truth live/dead/dying counts.
 
-**Devices:** Temperature — Extreme temperatures (≥45°C) induce cell death over time | Perfusion — Delivers cytotoxic agents that reduce viability
+**Devices:** Temperature — Physiological 37 C preserves viability; extreme heat (>=45 C) induces progressive cell death | Perfusion — States 'Drug' (4) and 'Drug_B' (5) perfuse cytotoxic agents causing Calcein leakage and PI nuclear uptake; 'Off'/'Medium'/'Wash' halts toxicity | Fluidics — Reagents 'drug_A'/'drug_B' deliver cytotoxic stress; 'buffer'/'wash' clears drug
 
-**Parameters:** `n_cells` (Number of cells (default 60)) · `live_fraction` (Initial fraction of live cells (default 0.85))
+**Parameters:** `n_cells` (Number of cells in the dense 20x monolayer (default 190)) · `live_fraction` (Initial fraction of live cells at baseline (default 0.88))
 
 ## volvox
 
@@ -496,48 +505,48 @@ Simulates a static Voronoi tessellation of an epithelial tissue monolayer. Provi
 
 ## wound_healing
 
-*Epithelial monolayer (scratch-wound assay) — Phase-contrast + epifluorescence*
+*Epithelial monolayer (scratch-wound & SLM laser-ablation assay) — Phase-contrast + epifluorescence*
 
-Simulates a scratch-wound healing assay with migrating epithelial cells. Supports SLM, temperature, perfusion, and electrode for wound closure studies.
+Simulates an epithelial scratch-wound and repeatable SLM laser-ablation healing assay. Projecting any non-zero mask on the SLM cleanly ablates overlapping cells into subtle transient debris, opening a micro-wound of arbitrary shape that surrounding cells immediately polarize and close.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/wound_healing_01.png" width="24%"> <img src="gallery/frames/wound_healing_02.png" width="24%"> <img src="gallery/frames/wound_healing_03.png" width="24%"> <img src="gallery/frames/wound_healing_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Electrode](https://img.shields.io/badge/Electrode-DBC8FF) ![Fluidics](https://img.shields.io/badge/Fluidics-DBC8FF) ![Reset](https://img.shields.io/badge/Reset-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF) ![RotationStage](https://img.shields.io/badge/RotationStage-DBC8FF)
 
-**Experiment guide:** Simulates a classic scratch-wound healing assay. Cells are seeded as a confluent monolayer, then a vertical scratch wound is created. Track wound closure over time with phase-contrast time-lapse. Use the Electrode device to apply an electric field for galvanotaxis. Temperature and perfusion control cell migration speed.
+**Experiment guide:** Simulates a dense epithelial monolayer supporting both classic vertical scratch-wound assays and closed-loop SLM laser micro-ablation. Start either pre-scratched (default wound_width=120) or confluent (wound_width=0 or confluent=True). To perform SLM laser ablation anywhere in the FOV (including repeatedly after an earlier wound has healed): build a 512x512 uint8 mask (nonzero = ablated region), call core.setSLMImage('SLM', mask) and core.displaySLMImage('SLM') (or sim.apply_slm_mask(mask)), then step and snap phase-contrast / DAPI / membrane frames to watch surrounding leader cells polarize and smoothly close the ablated gap. Use Electrode for galvanotaxis, Temperature to scale migration rate, and Perfusion to modulate motility.
 
-**Devices:** SLM — Optogenetic stimulation increases migration speed of illuminated cells | Temperature — Higher temperature increases migration speed | Perfusion — Drug mode can inhibit migration | Electrode — Applies directional electric field for galvanotaxis — cells migrate toward cathode
+**Devices:** SLM — Laser micro-ablation: projecting a non-zero 512x512 uint8 mask via core.setSLMImage('SLM', mask) + core.displaySLMImage('SLM') cleanly ablates overlapping cells into transient lysed debris and opens a fresh micro-wound of any user-drawn shape (repeatable after closure). | Temperature — Higher temperature increases collective migration speed (Q10 ~ 2.0, optimal 37°C) | Perfusion — Drug mode inhibits migration; Medium/Wash restores normal motility | Electrode — Applies directional electric field for galvanotaxis — cells migrate toward cathode
 
-**Parameters:** `n_cells` (Cell count (default 100)) · `wound_width` (Scratch width in pixels (default 120)) · `migration_speed` (Base migration speed (default 2.0))
+**Parameters:** `n_cells` (Initial monolayer cell count (default 180)) · `wound_width` (Initial vertical scratch width in pixels (default 120; set 0 for confluent start)) · `confluent` (If True, start with an intact confluent monolayer ready for SLM laser ablation (default False)) · `migration_speed` (Base collective migration speed (default 2.4))
 
 ## yeast
 
-*Saccharomyces cerevisiae (budding yeast) — Phase-contrast + epifluorescence*
+*Saccharomyces cerevisiae (budding yeast in microfluidic chemostat) — Phase-contrast + epifluorescence*
 
-Simulates budding yeast (S. cerevisiae) with cell-wall Calcofluor-White staining and GFP reporter. Supports temperature control and configurable division time.
+Continuous open-boundary microfluidic chemostat simulation of budding yeast (S. cerevisiae) with Calcofluor-White chitin cell-wall / bud-scar staining and cytoplasmic GFP reporter (with vacuolar exclusion voids). Peripheral cells wash out smoothly across the outer boundary so interior mother-daughter budding, bud scar accumulation, and fluorescence dynamics continue at steady density indefinitely.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/yeast_01.png" width="24%"> <img src="gallery/frames/yeast_02.png" width="24%"> <img src="gallery/frames/yeast_03.png" width="24%"> <img src="gallery/frames/yeast_04.png" width="24%"></p>
 
-![static](https://img.shields.io/badge/static-CBCBCC) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![Calcofluor-White](https://img.shields.io/badge/Calcofluor--White-ADD3FF) ![GFP-reporter](https://img.shields.io/badge/GFP--reporter-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![OffAxisLED](https://img.shields.io/badge/OffAxisLED-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![Calcofluor-White](https://img.shields.io/badge/Calcofluor--White-ADD3FF) ![GFP-reporter](https://img.shields.io/badge/GFP--reporter-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![OffAxisLED](https://img.shields.io/badge/OffAxisLED-DBC8FF)
 
-**Experiment guide:** Observe budding yeast cells with Calcofluor-White cell-wall staining and a GFP reporter. Cells divide by budding at a configurable rate. Temperature affects growth rate — optimal at 30°C, arrested below 4°C or above 42°C. Useful for training budding-index and colony-counting algorithms.
+**Experiment guide:** Run continuous long-horizon budding timelapses in steady-state chemostat mode: interior microcolonies cycle smoothly through G1 -> S nascent bud -> G2 teardrop -> M hourglass scission while peripheral cells wash out across the open boundary to maintain stable density. Track replicative bud-scar accumulation in Calcofluor-White (mode 1), cytoplasmic GFP with vacuolar voids (mode 2), and morphology in phase-contrast (mode 0). Modulate Temperature (optimal 30°C, cold arrest <8°C, lethal >=42°C) or apply phase-specific arrest drugs (nocodazole, hydroxyurea, alpha_factor).
 
-**Devices:** Temperature — Growth rate is temperature-dependent; optimal at 30°C, lethal above 42°C
+**Devices:** Temperature — Cell-cycle rate peaks at 30°C (Q10=2.0 from 8-30°C); <8°C arrests budding cleanly; >=42°C triggers lethal heat shock.
 
-**Parameters:** `n_cells` (Initial cell count (default 200)) · `world_size` (World size in pixels (default 512)) · `division_time` (Mean division time in steps (default 15.0))
+**Parameters:** `n_cells` (Initial cell count (default 200)) · `world_size` (World size in pixels (default 512)) · `division_time` (Mean division time in steps (default 15.0)) · `chemostat_mode` (Open-boundary microfluidic washout steady state (default True)) · `continuous` (Run continuous realtime chemostat mode (default True))
 
 ## zebrafish
 
-*Zebrafish embryo (Danio rerio, 48 hpf) — Brightfield + epifluorescence*
+*Zebrafish embryo (Danio rerio, 48 hpf) — Translucent brightfield (RGB) + epifluorescence*
 
-Simulates a zebrafish embryo tail with beating heart and circulating RBCs. Features flk1-GFP vasculature and myl7-mCherry cardiac marker with temperature and anesthesia.
+Simulates a 48 hpf zebrafish embryo (Danio rerio) with photorealistic translucent 3D brightfield stereomicroscopy optics (refractile golden-amber yolk sac with lipid droplets, chevron somites, stacked-vacuole notochord, sculpted head/eye/otic vesicle, dendritic melanophores), sequential beating two-chamber myl7:mCherry heart, pulsatile arterial RBC flow, and flk1:GFP vascular endothelium.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/zebrafish_01.png" width="24%"> <img src="gallery/frames/zebrafish_02.png" width="24%"> <img src="gallery/frames/zebrafish_03.png" width="24%"> <img src="gallery/frames/zebrafish_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![flk1-GFP](https://img.shields.io/badge/flk1--GFP-ADD3FF) ![myl7-mCherry](https://img.shields.io/badge/myl7--mCherry-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Anesthesia](https://img.shields.io/badge/Anesthesia-DBC8FF) ![RotationStage](https://img.shields.io/badge/RotationStage-DBC8FF) ![LightSheetY](https://img.shields.io/badge/LightSheetY-DBC8FF) ![LightSheetTiltX](https://img.shields.io/badge/LightSheetTiltX-DBC8FF) ![LightSheetTiltY](https://img.shields.io/badge/LightSheetTiltY-DBC8FF)
 
-**Experiment guide:** Observe a zebrafish embryo tail region with a beating heart and circulating red blood cells. flk1-GFP labels vasculature endothelium; myl7-mCherry marks cardiac muscle. Temperature affects heart rate and development speed. Anesthesia (tricaine) slows or stops the heartbeat for stable imaging.
+**Experiment guide:** Image a living 48 hpf transgenic Tg(flk1:GFP; myl7:mCherry) zebrafish larva in lateral view. Brightfield reveals translucent 3D anatomy (refractile golden yolk sac, chevron myotomes, vacuolated notochord, pigmented eye & otic vesicle, fin fold, and flowing erythrocytes). flk1-GFP labels cranial/trunk vessels (DA, PCV, ISVs, DLAV) and myl7-mCherry marks the beating two-chamber heart (~150 bpm at 28°C). Modulate cardiac rate and pulsatile blood flow via Temperature (Q10=2.0 around 28°C optimal; e.g. 15°C slows heart rate ~2.5x, 37°C accelerates ~1.9x) or Tricaine MS-222 Anesthesia perfusion ('None'=100%, '0.01%'=50%, '0.02%'=20%, '0.04%'=5% near arrest; fully reversible back to 'None'). Programmatic toxicology assays also support set_pericardial_edema() and set_isv_defects().
 
-**Devices:** Temperature — Heart rate and development speed scale with temperature; optimal at 28°C | Anesthesia — Tricaine (MS-222) progressively slows heartbeat and suppresses movement
+**Devices:** Temperature — Q10=2.0 cardiac & hemodynamic kinetics centered at 28°C optimal (~150 bpm); cooling (10–20°C) produces reversible bradycardia and slower RBC flow, while warming (30–37°C) accelerates heart rate and systolic arterial surge | Anesthesia — Tricaine (MS-222) bath perfusion pharmacology: state 0 ('None') = 100% baseline HR, state 1 ('0.01%') = 50% light bradycardia, state 2 ('0.02%') = 20% strong bradycardia, state 3 ('0.04%') = 5% deep anesthesia / near cardiac arrest; returning to 'None' reversibly restores full heartbeat and circulation | RotationStage — Rotates embryo orientation in-plane around the FOV center for lateral/oblique alignment | LightSheetY — Translates optional light-sheet illumination plane along Y across the embryo | LightSheetTiltX — Tilts light-sheet plane along X for multi-angle optical sectioning | LightSheetTiltY — Tilts light-sheet plane along Y for multi-angle optical sectioning
 
-**Parameters:** `n_rbc` (Number of circulating red blood cells (default 30)) · `cardiac_freq` (Cardiac beating frequency in Hz (default 2.5))
+**Parameters:** `n_rbc` (Number of circulating red blood cells (default 30)) · `cardiac_freq` (Baseline cardiac beating frequency in Hz at 28°C (default 2.5 Hz = 150 bpm))

@@ -331,14 +331,16 @@ def _movie_microfluidics(seed: int = 0) -> list[np.ndarray]:
 
 
 def _movie_mito(seed: int = 0) -> list[np.ndarray]:
-    """Spread mammalian cell: MitoTracker emerald reticulum + DAPI motility -> CCCP fragmentation."""
+    """Multi-cell confocal MitoTracker+TMRM -> CCCP fragmentation -> Washout recovery."""
     from virtual_microscope.backends.mito import create_sim
+    from virtual_microscope.backends.mito.showcase import compose_mito_tmrm_rgb
 
     stop_realtime_engine()
     sim = create_sim(
         world_size=512,
-        n_tubules=160,
-        fission_rate=0.06,
+        n_tubules=560,
+        n_cells=3,
+        fission_rate=0.04,
         fusion_rate=0.04,
         fixed_dt=1.4,
         seed=seed,
@@ -346,32 +348,22 @@ def _movie_mito(seed: int = 0) -> list[np.ndarray]:
     )
     sim.auto_step = False
 
-    n_frames = 96
     frames: list[np.ndarray] = []
-
-    for i in range(n_frames):
-        if i == 34:
-            # Apply CCCP protonophore uncoupler -> depolarization + network fragmentation
-            sim.apply_drug("cccp", onset_rate=0.025)
+    for i in range(96):
+        if i == 24:
+            sim.state_devices["Perfusion"] = {"state": 4, "label": "Drug"}
+        elif i == 56:
+            sim.state_devices["Perfusion"] = {"state": 6, "label": "Wash"}
         if i > 0:
             sim.step()
-
-        bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
-        dapi_raw = snap_mode(sim, mode=1, exposure=55.0)
-        # Smooth camera exposure compensation during late CCCP depolarization so
-        # fragmented beaded puncta stay clearly visible while visibly dimming
-        mito_exp = 60.0 + 55.0 * smoothstep(38.0, 95.0, float(i))
-        mito_raw = snap_mode(sim, mode=2, exposure=mito_exp)
-
-        dapi_rgb = tint_linear(dapi_raw, LUT_CYAN, gain=1.08, floor=2.0)
-        mito_rgb = tint_linear(mito_raw, LUT_GFP, gain=1.32, floor=2.0, gamma=0.90)
-        fluo = _composite_max(mito_rgb, dapi_rgb)
-
-        # Phase-contrast reveal -> vivid MitoTracker + DAPI with faint phase-contrast context
-        fluo_mix = smoothstep(0.0, 15.0, float(i))
-        bf_w = 1.0 - 0.88 * fluo_mix
-        fl_w = 1.05 * fluo_mix
-        frames.append(overlay_fluo_on_bf(bf, fluo, bf_weight=bf_w, fluo_weight=fl_w))
+        mt = snap_mode(sim, mode=2, exposure=66.0 + 18.0 * smoothstep(24.0, 55.0, float(i)))
+        tm = snap_mode(sim, mode=3, exposure=68.0 + 14.0 * smoothstep(56.0, 90.0, float(i)))
+        fluo = compose_mito_tmrm_rgb(mt, tm)
+        if i < 14:
+            bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
+            frames.append(crossfade(bf, fluo, smoothstep(0.0, 13.0, float(i))))
+        else:
+            frames.append(fluo)
 
     del sim
     return frames
@@ -555,62 +547,42 @@ def _movie_organoid(seed: int = 0) -> list[np.ndarray]:
 
 
 def _movie_plant_cell(seed: int = 0) -> list[np.ndarray]:
-    """Iodine-stained onion epidermis: hypertonic plasmolysis & deplasmolysis -> DAPI + Calcofluor-White."""
+    """Living green Elodea: cyclosis -> Perfusion plasmolysis & washout -> Chlorophyll+Calcofluor+DAPI."""
     from virtual_microscope.backends.plant_cell import create_sim
 
     stop_realtime_engine()
-    sim = create_sim(world_size=512, staining="iodine", seed=seed, internal_scale=4)
+    sim = create_sim(world_size=512, staining="elodea", seed=seed, internal_scale=4)
 
-    # Calibrate fixed fluorescence LUT bounds from baseline frame (zero flicker)
     dapi0 = snap_mode(sim, mode=1, exposure=55.0).astype(np.float32)
     cfw0 = snap_mode(sim, mode=2, exposure=55.0).astype(np.float32)
-    dapi_lo = float(np.percentile(dapi0, 0.5)) * 0.5
-    dapi_hi = max(float(np.percentile(dapi0, 99.75)), dapi_lo + 40.0)
-    cfw_lo = float(np.percentile(cfw0, 0.5)) * 0.5
-    cfw_hi = max(float(np.percentile(cfw0, 99.75)), cfw_lo + 40.0)
-
-    dapi_col = (92.0, 108.0, 255.0)
-    cfw_col = (34.0, 214.0, 250.0)
+    chl0 = snap_mode(sim, mode=3, exposure=55.0).astype(np.float32)
+    dapi_lo, dapi_hi = float(np.percentile(dapi0, 0.5)) * 0.5, max(float(np.percentile(dapi0, 99.8)), 45.0)
+    cfw_lo, cfw_hi = float(np.percentile(cfw0, 0.5)) * 0.5, max(float(np.percentile(cfw0, 99.75)), 45.0)
+    chl_lo, chl_hi = float(np.percentile(chl0, 0.5)) * 0.5, max(float(np.percentile(chl0, 99.7)), 45.0)
 
     def _snap_bf_rgb() -> np.ndarray:
         bf = snap_mode(sim, mode=0, exposure=50.0)
-        if bf.ndim == 3:
-            bf = bf[..., ::-1].copy()  # PlantCellSim mode 0 is OpenCV BGR
-        return to_rgb_gray(bf)
+        return to_rgb_gray(bf[..., ::-1].copy() if bf.ndim == 3 else bf)
 
-    n_frames = 96
     frames: list[np.ndarray] = []
-
-    for i in range(n_frames):
-        if i == 6:
-            # Apply hypertonic salt solution -> plasmolysis (protoplasts retract + Hechtian strands)
-            sim.apply_salt(concentration=0.80)
-        elif i == 40:
-            # Wash with distilled water -> deplasmolysis (protoplasts re-expand)
-            sim.apply_water()
-
-        if 6 <= i < 40:
-            sim.step(dt=0.68)
-        elif 40 <= i < 68:
-            sim.step(dt=1.08)
+    for i in range(96):
+        if i == 16:
+            sim.state_devices["Perfusion"] = {"label": "Drug", "state": "4"}
+        elif i == 46:
+            sim.state_devices["Perfusion"] = {"label": "Wash", "state": "6"}
+        if i > 0:
+            sim.step(dt=0.85 if i < 46 else 1.05)
 
         bf_rgb = _snap_bf_rgb()
         if i < 68:
             frames.append(bf_rgb)
-        elif i < 80:
-            dapi_raw = snap_mode(sim, mode=1, exposure=55.0)
-            cfw_raw = snap_mode(sim, mode=2, exposure=55.0)
-            dapi_rgb = _tint_fixed_range(dapi_raw, dapi_col, dapi_lo, dapi_hi, core_desat=36.0)
-            cfw_rgb = _tint_fixed_range(cfw_raw, cfw_col, cfw_lo, cfw_hi, core_desat=36.0)
-            fluo = screen_merge(dapi_rgb, cfw_rgb)
-            a = smoothstep(68.0, 79.0, float(i))
-            frames.append(crossfade(bf_rgb, fluo, a))
         else:
-            dapi_raw = snap_mode(sim, mode=1, exposure=55.0)
-            cfw_raw = snap_mode(sim, mode=2, exposure=55.0)
-            dapi_rgb = _tint_fixed_range(dapi_raw, dapi_col, dapi_lo, dapi_hi, core_desat=36.0)
-            cfw_rgb = _tint_fixed_range(cfw_raw, cfw_col, cfw_lo, cfw_hi, core_desat=36.0)
-            frames.append(screen_merge(dapi_rgb, cfw_rgb))
+            dapi_rgb = _tint_fixed_range(snap_mode(sim, mode=1, exposure=55.0), (88.0, 118.0, 255.0), dapi_lo, dapi_hi, core_desat=34.0)
+            cfw_rgb = _tint_fixed_range(snap_mode(sim, mode=2, exposure=55.0), (34.0, 218.0, 252.0), cfw_lo, cfw_hi, core_desat=34.0)
+            chl_rgb = _tint_fixed_range(snap_mode(sim, mode=3, exposure=55.0), (255.0, 56.0, 68.0), chl_lo, chl_hi, core_desat=34.0)
+            fluo = screen_merge(screen_merge(chl_rgb, cfw_rgb), dapi_rgb)
+            a = smoothstep(68.0, 79.0, float(i))
+            frames.append(crossfade(bf_rgb, fluo, a) if a < 1.0 else fluo)
 
     del sim
     return frames
