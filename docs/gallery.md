@@ -16,7 +16,7 @@ Simulates rod-shaped bacteria with growth and division dynamics. Supports SLM-ba
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/bacteria_01.png" width="24%"> <img src="gallery/frames/bacteria_02.png" width="24%"> <img src="gallery/frames/bacteria_03.png" width="24%"> <img src="gallery/frames/bacteria_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![GFP](https://img.shields.io/badge/GFP-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![GFP](https://img.shields.io/badge/GFP-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF)
 
 **Experiment guide:** Seed a population of bacteria and watch them grow and divide. Use phase-contrast for morphology and GFP/DAPI for fluorescence markers. Apply SLM masks to trigger optogenetic stimulation in specific regions. Raise temperature to accelerate growth or cool to 4°C to arrest division.
 
@@ -46,7 +46,7 @@ Simulates calcium wave propagation across an epithelial cell monolayer. Features
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/calcium_01.png" width="24%"> <img src="gallery/frames/calcium_02.png" width="24%"> <img src="gallery/frames/calcium_03.png" width="24%"> <img src="gallery/frames/calcium_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![GCaMP](https://img.shields.io/badge/GCaMP-ADD3FF) ![E-cadherin](https://img.shields.io/badge/E--cadherin-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![SLM-Mode](https://img.shields.io/badge/SLM--Mode-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![GCaMP](https://img.shields.io/badge/GCaMP-ADD3FF) ![E-cadherin](https://img.shields.io/badge/E--cadherin-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![SLM-Mode](https://img.shields.io/badge/SLM--Mode-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Reset](https://img.shields.io/badge/Reset-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
 **Experiment guide:** Observe calcium wave propagation across a cell monolayer using the GCaMP fluorescent reporter. Use SLM masks to trigger calcium release at specific locations and watch the wave spread through gap junctions. Switch SLM-Mode between stimulation and spatial-filter illumination. Temperature modulates wave speed and excitability.
 
@@ -62,7 +62,7 @@ Simulates beating cardiomyocytes with calcium transients and arrhythmia. Support
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/cardio_01.png" width="24%"> <img src="gallery/frames/cardio_02.png" width="24%"> <img src="gallery/frames/cardio_03.png" width="24%"> <img src="gallery/frames/cardio_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![GCaMP](https://img.shields.io/badge/GCaMP-ADD3FF) ![cell-junctions](https://img.shields.io/badge/cell--junctions-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![GCaMP](https://img.shields.io/badge/GCaMP-ADD3FF) ![cell-junctions](https://img.shields.io/badge/cell--junctions-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![RotationStage](https://img.shields.io/badge/RotationStage-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
 **Experiment guide:** Observe beating cardiomyocytes with calcium transients visualised via GCaMP. Normal cells beat synchronously; a fraction exhibit arrhythmic pacing. Use SLM to optically pace specific regions and restore synchrony. Perfusion delivers drugs (e.g. isoproterenol) that alter beat rate. Temperature affects contraction frequency.
 
@@ -94,7 +94,7 @@ Simulates a crawling C. elegans nematode with sinusoidal body bending. Features 
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/cleavage_furrow_01.png" width="24%"> <img src="gallery/frames/cleavage_furrow_02.png" width="24%"> <img src="gallery/frames/cleavage_furrow_03.png" width="24%"> <img src="gallery/frames/cleavage_furrow_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![myosin](https://img.shields.io/badge/myosin-ADD3FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF)
+![static](https://img.shields.io/badge/static-CBCBCC) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![myosin](https://img.shields.io/badge/myosin-ADD3FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF)
 
 **Experiment guide:** Acquire a 60-frame timelapse at 10x or 20x.  Detect rings per frame (myosin channel — bright thin ring per cell — is the cleanest readout); link nearest-neighbour and fit a circle/ellipse to read the ring radius.  Per-cell quantities:
   - ingression rate dR/dt (px/step) from the ring-radius     timeseries
@@ -102,7 +102,7 @@ Simulates a crawling C. elegans nematode with sinusoidal body bending. Features 
   - drug response: 100% rate suppression under Perfusion=Drug     (blebbistatin); ~50% reduction under Drug_B (Y-27632).
   - Q10 ~ 2.3 on rate when Temperature is varied.
 
-**Devices:** Perfusion=Drug — Blebbistatin (myosin II inhibitor): ingression rate -> 0. Rings stall in place; cells do not complete cytokinesis. | Perfusion=Drug_B — Y-27632 (ROCK inhibitor): ingression rate scaled to 0.5x. Cells still divide but more slowly. | Perfusion=Wash — Drug cleared; ingression resumes. | Temperature — Q10 = 2.3, reference 20 deg C (room temp / device default). T=30 -> 2.3x base rate; T=10 -> 0.43x base rate.  Mesophilic actomyosin.
+**Devices:** Perfusion — Drug (blebbistatin, myosin II inhibitor): ingression rate -> 0 (rings stall); Drug_B (Y-27632, ROCK inhibitor): ingression rate scaled to 0.5x; Wash: drug cleared and ingression resumes. | Temperature — Q10 = 2.3, reference 20 deg C (room temp / device default). T=30 -> 2.3x base rate; T=10 -> 0.43x base rate.  Mesophilic actomyosin.
 
 **Parameters:** `n_cells` (Number of dividing cells (default 12)) · `base_ingression_rate_px` (Mean ring-closure rate per step in world px (default 0.30)) · `ingression_rate_jitter` (Per-cell rate spread (default 0.08)) · `ring_initial_fraction` (ring_radius/R_equator at t=0 (default 0.95)) · `scission_fraction` (ring_radius/R_equator threshold for completion (default 0.10)) · `myosin_peak_fraction` (Fraction at which myosin signal peaks (default 0.50)) · `q10` (Temperature Q10 on rate (default 2.3)) · `ref_temperature_c` (Reference temperature for Q10 (default 20)) · `seed` (RNG seed)
 
@@ -114,7 +114,7 @@ Simulates bacterial colony plates for colony counting assays. Supports spread/st
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/colony_counter_01.png" width="24%"> <img src="gallery/frames/colony_counter_02.png" width="24%"> <img src="gallery/frames/colony_counter_03.png" width="24%"> <img src="gallery/frames/colony_counter_04.png" width="24%"></p>
 
-![static](https://img.shields.io/badge/static-CBCBCC) ![plate-image](https://img.shields.io/badge/plate--image-ADD3FF) ![blue-channel](https://img.shields.io/badge/blue--channel-ADD3FF) ![gfp-channel](https://img.shields.io/badge/gfp--channel-ADD3FF)
+![static](https://img.shields.io/badge/static-CBCBCC) ![plate-image](https://img.shields.io/badge/plate--image-ADD3FF) ![blue-channel](https://img.shields.io/badge/blue--channel-ADD3FF) ![gfp-channel](https://img.shields.io/badge/gfp--channel-ADD3FF) ![Channel](https://img.shields.io/badge/Channel-DBC8FF)
 
 **Experiment guide:** A bacterial colony plate viewed from above. Count colonies on spread or streak plates, with optional blue-white screening (lacZ) or GFP fluorescence. Useful for training colony-counting algorithms and studying plating efficiency, satellite colonies, and zone-of-inhibition assays.
 
@@ -128,7 +128,7 @@ Simulates Dictyostelium discoideum chemotaxis with cAMP wave relay. Features pac
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/dictyostelium_01.png" width="24%"> <img src="gallery/frames/dictyostelium_02.png" width="24%"> <img src="gallery/frames/dictyostelium_03.png" width="24%"> <img src="gallery/frames/dictyostelium_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![dark-field](https://img.shields.io/badge/dark--field-ADD3FF) ![GFP](https://img.shields.io/badge/GFP-ADD3FF) ![cAMP-reporter](https://img.shields.io/badge/cAMP--reporter-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![dark-field](https://img.shields.io/badge/dark--field-ADD3FF) ![GFP](https://img.shields.io/badge/GFP-ADD3FF) ![cAMP-reporter](https://img.shields.io/badge/cAMP--reporter-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF) ![Reset](https://img.shields.io/badge/Reset-DBC8FF)
 
 **Experiment guide:** Watch Dictyostelium amoebae aggregate via cAMP chemotaxis. Pacemaker cells emit periodic cAMP pulses that are relayed outward as spiral waves, guiding cells toward aggregation centres. Use SLM to create artificial cAMP sources and redirect streaming. Temperature modulates relay kinetics and aggregation speed.
 
@@ -160,7 +160,7 @@ Simulates adherent fibroblasts with actin stress fibres and focal adhesions. Sup
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/fibroblast_01.png" width="24%"> <img src="gallery/frames/fibroblast_02.png" width="24%"> <img src="gallery/frames/fibroblast_03.png" width="24%"> <img src="gallery/frames/fibroblast_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![phalloidin](https://img.shields.io/badge/phalloidin-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Stretch](https://img.shields.io/badge/Stretch-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![phalloidin](https://img.shields.io/badge/phalloidin-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Stretch](https://img.shields.io/badge/Stretch-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![RotationStage](https://img.shields.io/badge/RotationStage-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
 **Experiment guide:** Observe adherent fibroblasts with actin stress fibres (phalloidin) and nuclear staining (DAPI). Apply mechanical stretch to study cytoskeletal remodelling. Perfusion delivers cytochalasin-D or latrunculin-A to disrupt the actin network. Temperature affects cell spreading and migration.
 
@@ -176,7 +176,7 @@ Simulates fluorescence in situ hybridisation (FISH) with punctate probe signals 
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/fish_01.png" width="24%"> <img src="gallery/frames/fish_02.png" width="24%"> <img src="gallery/frames/fish_03.png" width="24%"> <img src="gallery/frames/fish_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Electrode](https://img.shields.io/badge/Electrode-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![fish-channel](https://img.shields.io/badge/fish--channel-ADD3FF) ![fish-green-channel](https://img.shields.io/badge/fish--green--channel-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Electrode](https://img.shields.io/badge/Electrode-DBC8FF) ![Fluidics](https://img.shields.io/badge/Fluidics-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
 **Experiment guide:** Examine fluorescence in situ hybridisation (FISH) signals in an epithelial tissue section. Each nucleus contains punctate probe signals indicating gene copy number. A fraction of cells show amplification (extra copies forming tight HSR clusters) or deletion (fewer copies). Useful for training HER2-FISH scoring algorithms.
 
@@ -186,15 +186,15 @@ Simulates fluorescence in situ hybridisation (FISH) with punctate probe signals 
 
 ## fucci
 
-*Epithelial cells with FUCCI cell-cycle reporter — Phase-contrast + epifluorescence*
+*Epithelial cells with FUCCI2 + H2B-miRFP670 chromatin reporter — Phase-contrast + 3-color epifluorescence*
 
-Simulates FUCCI cell-cycle reporter with mCherry-Cdt1 (G1) and mVenus-Geminin (S/G2/M). Features configurable phase durations with temperature and perfusion.
+Simulates 3-color FUCCI2 cell-cycle reporter with mCherry-Cdt1 (G1), mVenus-Geminin (S/G2/M), and far-red H2B-miRFP670 chromatin/mitosis dynamics. Features continuous prophase-to-telophase chromosome segregation, configurable phase durations, temperature, and perfusion.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/fucci_01.png" width="24%"> <img src="gallery/frames/fucci_02.png" width="24%"> <img src="gallery/frames/fucci_03.png" width="24%"> <img src="gallery/frames/fucci_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![mCherry-Cdt1](https://img.shields.io/badge/mCherry--Cdt1-ADD3FF) ![mVenus-Geminin](https://img.shields.io/badge/mVenus--Geminin-ADD3FF) ![H2B-miRFP670](https://img.shields.io/badge/H2B--miRFP670-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![mCherry-Cdt1](https://img.shields.io/badge/mCherry--Cdt1-ADD3FF) ![mVenus-Geminin](https://img.shields.io/badge/mVenus--Geminin-ADD3FF) ![H2B-miRFP670](https://img.shields.io/badge/H2B--miRFP670-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Fluidics](https://img.shields.io/badge/Fluidics-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
-**Experiment guide:** Track cell-cycle progression and continuous mitotic chromatin dynamics using the FUCCI2 dual-colour reporter plus far-red H2B-miRFP670 histone chromatin. G1-phase cells express mCherry-Cdt1 (red) while S/G2/M cells express mVenus-Geminin (green), and H2B-miRFP670 reveals interphase chromatin, prophase condensation, metaphase plate alignment, anaphase sister-chromatid separation, and telophase nuclear reformation. Temperature accelerates or slows cell-cycle progression; perfusion can deliver cell-cycle inhibitors (e.g. thymidine block, nocodazole).
+**Experiment guide:** Track cell-cycle progression and continuous mitotic chromatin dynamics using the 3-color FUCCI2 + H2B-miRFP670 reporter. G1-phase cells express mCherry-Cdt1 (red), S/G2/M cells express mVenus-Geminin (green), and far-red H2B-miRFP670 labels chromatin continuously across interphase and prophase -> metaphase -> anaphase -> telophase division. Temperature accelerates or slows cell-cycle progression; perfusion can deliver cell-cycle inhibitors (e.g. thymidine S-block, nocodazole M-block).
 
 **Devices:** Temperature — Higher temperature accelerates cell-cycle progression | Perfusion — Delivers cell-cycle inhibitors (e.g. thymidine block, nocodazole)
 
@@ -236,7 +236,7 @@ Simulates intracellular lipid droplets stained with BODIPY for hepatic steatosis
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/lipid_droplet_01.png" width="24%"> <img src="gallery/frames/lipid_droplet_02.png" width="24%"> <img src="gallery/frames/lipid_droplet_03.png" width="24%"> <img src="gallery/frames/lipid_droplet_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![bodipy-channel](https://img.shields.io/badge/bodipy--channel-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Fluidics](https://img.shields.io/badge/Fluidics-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
 **Experiment guide:** Observe intracellular lipid droplets stained with BODIPY in a hepatocyte monolayer. A configurable fraction of cells are steatotic (fatty) with abundant large droplets. Track lipid accumulation over time. Temperature affects metabolic rate; perfusion delivers lipogenic or lipolytic drugs.
 
@@ -268,7 +268,7 @@ Simulates mitochondrial networks with tubules undergoing fission and fusion. Fea
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/mito_01.png" width="24%"> <img src="gallery/frames/mito_02.png" width="24%"> <img src="gallery/frames/mito_03.png" width="24%"> <img src="gallery/frames/mito_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![MitoTracker](https://img.shields.io/badge/MitoTracker-ADD3FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![MitoTracker](https://img.shields.io/badge/MitoTracker-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
 **Experiment guide:** Observe mitochondrial networks stained with MitoTracker. Tubules undergo stochastic fission and fusion, dynamically remodelling the network. Increase fragmentation to simulate stress or drug treatment (e.g. CCCP). Track network topology changes over time for morphometric analysis.
 
@@ -282,7 +282,7 @@ Simulates cultured neurons with branching dendrites and axons. Features MAP2-GFP
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/neuron_01.png" width="24%"> <img src="gallery/frames/neuron_02.png" width="24%"> <img src="gallery/frames/neuron_03.png" width="24%"> <img src="gallery/frames/neuron_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![MAP2-GFP](https://img.shields.io/badge/MAP2--GFP-ADD3FF) ![synaptophysin](https://img.shields.io/badge/synaptophysin-ADD3FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![MAP2-GFP](https://img.shields.io/badge/MAP2--GFP-ADD3FF) ![synaptophysin](https://img.shields.io/badge/synaptophysin-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
 **Experiment guide:** Observe cultured neurons with branching dendrites and axons. MAP2-GFP labels dendrites; synaptophysin marks presynaptic terminals. Track neurite outgrowth and synapse formation over time. Useful for training neurite-tracing and synapse-detection algorithms.
 
@@ -312,7 +312,7 @@ Simulates a 3D organoid cross-section with lumen, wall cells, and optional buddi
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/organoid_01.png" width="24%"> <img src="gallery/frames/organoid_02.png" width="24%"> <img src="gallery/frames/organoid_03.png" width="24%"> <img src="gallery/frames/organoid_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![E-cadherin](https://img.shields.io/badge/E--cadherin-ADD3FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![E-cadherin](https://img.shields.io/badge/E--cadherin-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Reset](https://img.shields.io/badge/Reset-DBC8FF) ![RotationStage](https://img.shields.io/badge/RotationStage-DBC8FF) ![LightSheetY](https://img.shields.io/badge/LightSheetY-DBC8FF) ![LightSheetTiltX](https://img.shields.io/badge/LightSheetTiltX-DBC8FF) ![LightSheetTiltY](https://img.shields.io/badge/LightSheetTiltY-DBC8FF)
 
 **Experiment guide:** View a cross-section through a 3D organoid with a central lumen, polarised wall cells, and optional budding crypts. E-cadherin highlights cell–cell junctions; DAPI labels nuclei. Track organoid growth and morphogenesis over time. Useful for training organoid segmentation and morphometric analysis pipelines.
 
@@ -340,7 +340,7 @@ Simulates a microplate reader producing well-based absorbance or fluorescence he
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/plate_reader_01.png" width="24%"> <img src="gallery/frames/plate_reader_02.png" width="24%"> <img src="gallery/frames/plate_reader_03.png" width="24%"> <img src="gallery/frames/plate_reader_04.png" width="24%"></p>
 
-![static](https://img.shields.io/badge/static-CBCBCC)
+![static](https://img.shields.io/badge/static-CBCBCC) ![primary](https://img.shields.io/badge/primary-ADD3FF) ![reference](https://img.shields.io/badge/reference-ADD3FF) ![Channel](https://img.shields.io/badge/Channel-DBC8FF)
 
 **Experiment guide:** Simulates a microplate reader producing well-based absorbance or fluorescence readings displayed as a heatmap. Choose from assay presets (viability, ELISA, Bradford, kinase, etc.) that set appropriate wavelengths and dose–response curves. Useful for training plate-layout analysis and hit-calling pipelines.
 
@@ -354,7 +354,7 @@ Simulates a microplate reader producing well-based absorbance or fluorescence he
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/pollen_tube_01.png" width="24%"> <img src="gallery/frames/pollen_tube_02.png" width="24%"> <img src="gallery/frames/pollen_tube_03.png" width="24%"> <img src="gallery/frames/pollen_tube_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![calcium](https://img.shields.io/badge/calcium-ADD3FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF)
+![static](https://img.shields.io/badge/static-CBCBCC) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![calcium](https://img.shields.io/badge/calcium-ADD3FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF)
 
 **Experiment guide:** Acquire a 30-100 frame timelapse at 10x or 20x.  Detect tip positions per frame (calcium channel — bright Gaussian at tip — is the clean readout); link nearest-neighbour to track each tube. Per-tube quantities of interest:
   - extension rate dL/dt (px/step)
@@ -362,7 +362,7 @@ Simulates a microplate reader producing well-based absorbance or fluorescence he
   - tip Ca2+ peak vs shaft baseline (gradient strength)
   - drug response: % growth-rate reduction under Perfusion=Drug,     oscillation suppression under Perfusion=Drug_B.
 
-**Devices:** Perfusion=Drug — Latrunculin-B: tip extension scales to 0.05x base rate (near-stall).  Oscillation persists in growth-rate signal. | Perfusion=Drug_B — BAPTA-AM: tip Ca2+ gradient flattens (oscillation amp -> 0, peak intensity -> 0.35x base).  Growth continues. | Perfusion=Off|Slow|Medium|Fast|Wash — Drug cleared / not active.
+**Devices:** Perfusion — Drug (latrunculin-B): tip extension scales to 0.05x base rate (near-stall); Drug_B (BAPTA-AM): tip Ca2+ gradient flattens (oscillation amp -> 0, peak -> 0.35x); Off/Slow/Medium/Fast/Wash: drug cleared / not active.
 
 **Parameters:** `n_tubes` (Number of pollen tubes (default 10)) · `base_growth_rate_px` (Mean tip extension per step in world px (default 1.4)) · `oscillation_period_steps` (Cycle period (default 25)) · `oscillation_amplitude` (+/- fraction of base rate (default 0.55)) · `tube_width_px` (Tube diameter in world px (default 7.5)) · `ca_decay_length_px` (Tip-gradient e-folding distance (default 12)) · `ca_phase_lead` (Tip-Ca leads growth by this radians (default pi/2)) · `seed` (RNG seed)
 
@@ -374,7 +374,7 @@ Simulates Gray-Scott reaction-diffusion Turing patterns with activator and inhib
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/reaction_diffusion_01.png" width="24%"> <img src="gallery/frames/reaction_diffusion_02.png" width="24%"> <img src="gallery/frames/reaction_diffusion_03.png" width="24%"> <img src="gallery/frames/reaction_diffusion_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![both-species](https://img.shields.io/badge/both--species-ADD3FF) ![activator-U](https://img.shields.io/badge/activator--U-ADD3FF) ![inhibitor-V](https://img.shields.io/badge/inhibitor--V-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![SLM-Mode](https://img.shields.io/badge/SLM--Mode-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![both-species](https://img.shields.io/badge/both--species-ADD3FF) ![activator-U](https://img.shields.io/badge/activator--U-ADD3FF) ![inhibitor-V](https://img.shields.io/badge/inhibitor--V-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![SLM-Mode](https://img.shields.io/badge/SLM--Mode-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
 **Experiment guide:** Watch Turing patterns emerge from a Gray–Scott reaction–diffusion system. The activator (U) and inhibitor (V) form spots, stripes, or waves depending on feed/kill parameters (F, K). Use SLM masks to locally perturb concentrations and seed new pattern domains. SLM-Mode toggles between adding activator and adding inhibitor.
 
@@ -410,7 +410,7 @@ Simulates a multicellular tumour spheroid cross-section with necrotic core and q
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/spheroid_01.png" width="24%"> <img src="gallery/frames/spheroid_02.png" width="24%"> <img src="gallery/frames/spheroid_03.png" width="24%"> <img src="gallery/frames/spheroid_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![Calcein-AM](https://img.shields.io/badge/Calcein--AM-ADD3FF) ![propidium-iodide](https://img.shields.io/badge/propidium--iodide-ADD3FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![Calcein-AM](https://img.shields.io/badge/Calcein--AM-ADD3FF) ![propidium-iodide](https://img.shields.io/badge/propidium--iodide-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Reset](https://img.shields.io/badge/Reset-DBC8FF) ![RotationStage](https://img.shields.io/badge/RotationStage-DBC8FF) ![LightSheetY](https://img.shields.io/badge/LightSheetY-DBC8FF) ![LightSheetTiltX](https://img.shields.io/badge/LightSheetTiltX-DBC8FF) ![LightSheetTiltY](https://img.shields.io/badge/LightSheetTiltY-DBC8FF)
 
 **Experiment guide:** View a cross-section of a multicellular tumour spheroid with a necrotic core, quiescent rim, and proliferating outer shell. Calcein-AM labels live cells green; propidium iodide labels dead cells red. Track spheroid growth and viability gradients over time. Useful for training spheroid segmentation and viability analysis.
 
@@ -440,7 +440,7 @@ Simulates stress granule formation and dissolution with G3BP1-GFP foci. Supports
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/stress_granule_01.png" width="24%"> <img src="gallery/frames/stress_granule_02.png" width="24%"> <img src="gallery/frames/stress_granule_03.png" width="24%"> <img src="gallery/frames/stress_granule_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![granule-channel](https://img.shields.io/badge/granule--channel-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Fluidics](https://img.shields.io/badge/Fluidics-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
 **Experiment guide:** Watch stress granule formation and dissolution in response to cellular stress. G3BP1-GFP foci appear under heat shock, oxidative stress, or SLM-triggered optogenetic stress. Track foci count and size over time. Temperature induces heat-shock stress; perfusion delivers arsenite or other stressors.
 
@@ -456,7 +456,7 @@ Simulates live/dead viability staining with Calcein-AM and Ethidium homodimer-1.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/viability_01.png" width="24%"> <img src="gallery/frames/viability_02.png" width="24%"> <img src="gallery/frames/viability_03.png" width="24%"> <img src="gallery/frames/viability_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![calcein-channel](https://img.shields.io/badge/calcein--channel-ADD3FF) ![pi-channel](https://img.shields.io/badge/pi--channel-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Fluidics](https://img.shields.io/badge/Fluidics-DBC8FF) ![Reset](https://img.shields.io/badge/Reset-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
 **Experiment guide:** Assess cell viability using Calcein-AM (live, green) and Ethidium homodimer-1 (dead, red) dual staining. A configurable fraction of cells are dead at baseline. Temperature and perfusion can modulate viability over time. Useful for training live/dead classification and cytotoxicity quantification pipelines.
 
@@ -472,7 +472,7 @@ Simulates a swimming Volvox carteri colony with 3D spherical somatic cells and i
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/volvox_01.png" width="24%"> <img src="gallery/frames/volvox_02.png" width="24%"> <img src="gallery/frames/volvox_03.png" width="24%"> <img src="gallery/frames/volvox_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![chlorophyll](https://img.shields.io/badge/chlorophyll-ADD3FF) ![pherophorin](https://img.shields.io/badge/pherophorin-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![chlorophyll](https://img.shields.io/badge/chlorophyll-ADD3FF) ![pherophorin](https://img.shields.io/badge/pherophorin-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![RotationStage](https://img.shields.io/badge/RotationStage-DBC8FF) ![LightSheetY](https://img.shields.io/badge/LightSheetY-DBC8FF) ![LightSheetTiltX](https://img.shields.io/badge/LightSheetTiltX-DBC8FF) ![LightSheetTiltY](https://img.shields.io/badge/LightSheetTiltY-DBC8FF)
 
 **Experiment guide:** Watch a Volvox carteri colony swim and roll in 3D. Somatic cells on the surface beat flagella for locomotion; large internal gonidia / daughter colonies sit suspended at distinct 3D Z depths inside the translucent gelatinous sphere. Chlorophyll autofluorescence labels cup-shaped chloroplasts and dense daughter colonies; pherophorin marks the extracellular matrix boundary shell and honeycomb compartment lattice. SLM phototaxis steers the colony toward light.
 
@@ -488,7 +488,7 @@ Simulates a static Voronoi tessellation of an epithelial tissue monolayer. Provi
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/voronoi_01.png" width="24%"> <img src="gallery/frames/voronoi_02.png" width="24%"> <img src="gallery/frames/voronoi_03.png" width="24%"> <img src="gallery/frames/voronoi_04.png" width="24%"></p>
 
-![static](https://img.shields.io/badge/static-CBCBCC) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF)
+![static](https://img.shields.io/badge/static-CBCBCC) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Fluidics](https://img.shields.io/badge/Fluidics-DBC8FF) ![Electrode](https://img.shields.io/badge/Electrode-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![OffAxisLED](https://img.shields.io/badge/OffAxisLED-DBC8FF) ![RotationStage](https://img.shields.io/badge/RotationStage-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF) ![STEDDepletion](https://img.shields.io/badge/STEDDepletion-DBC8FF)
 
 **Experiment guide:** A static Voronoi tessellation representing an epithelial monolayer. Navigate the tissue with XY stage and zoom with objectives. Phase-contrast shows cell boundaries, DAPI labels nuclei, and membrane channel highlights cell–cell junctions. Useful as a simple baseline for segmentation benchmarks.
 
@@ -502,7 +502,7 @@ Simulates a scratch-wound healing assay with migrating epithelial cells. Support
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/wound_healing_01.png" width="24%"> <img src="gallery/frames/wound_healing_02.png" width="24%"> <img src="gallery/frames/wound_healing_03.png" width="24%"> <img src="gallery/frames/wound_healing_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Electrode](https://img.shields.io/badge/Electrode-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Electrode](https://img.shields.io/badge/Electrode-DBC8FF) ![Fluidics](https://img.shields.io/badge/Fluidics-DBC8FF) ![Reset](https://img.shields.io/badge/Reset-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF) ![RotationStage](https://img.shields.io/badge/RotationStage-DBC8FF)
 
 **Experiment guide:** Simulates a classic scratch-wound healing assay. Cells are seeded as a confluent monolayer, then a vertical scratch wound is created. Track wound closure over time with phase-contrast time-lapse. Use the Electrode device to apply an electric field for galvanotaxis. Temperature and perfusion control cell migration speed.
 
@@ -518,7 +518,7 @@ Simulates budding yeast (S. cerevisiae) with cell-wall Calcofluor-White staining
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/yeast_01.png" width="24%"> <img src="gallery/frames/yeast_02.png" width="24%"> <img src="gallery/frames/yeast_03.png" width="24%"> <img src="gallery/frames/yeast_04.png" width="24%"></p>
 
-![static](https://img.shields.io/badge/static-CBCBCC) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![Calcofluor-White](https://img.shields.io/badge/Calcofluor--White-ADD3FF) ![GFP-reporter](https://img.shields.io/badge/GFP--reporter-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF)
+![static](https://img.shields.io/badge/static-CBCBCC) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![Calcofluor-White](https://img.shields.io/badge/Calcofluor--White-ADD3FF) ![GFP-reporter](https://img.shields.io/badge/GFP--reporter-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![OffAxisLED](https://img.shields.io/badge/OffAxisLED-DBC8FF)
 
 **Experiment guide:** Observe budding yeast cells with Calcofluor-White cell-wall staining and a GFP reporter. Cells divide by budding at a configurable rate. Temperature affects growth rate — optimal at 30°C, arrested below 4°C or above 42°C. Useful for training budding-index and colony-counting algorithms.
 
@@ -534,7 +534,7 @@ Simulates a zebrafish embryo tail with beating heart and circulating RBCs. Featu
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/zebrafish_01.png" width="24%"> <img src="gallery/frames/zebrafish_02.png" width="24%"> <img src="gallery/frames/zebrafish_03.png" width="24%"> <img src="gallery/frames/zebrafish_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![flk1-GFP](https://img.shields.io/badge/flk1--GFP-ADD3FF) ![myl7-mCherry](https://img.shields.io/badge/myl7--mCherry-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Anesthesia](https://img.shields.io/badge/Anesthesia-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![flk1-GFP](https://img.shields.io/badge/flk1--GFP-ADD3FF) ![myl7-mCherry](https://img.shields.io/badge/myl7--mCherry-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Anesthesia](https://img.shields.io/badge/Anesthesia-DBC8FF) ![RotationStage](https://img.shields.io/badge/RotationStage-DBC8FF) ![LightSheetY](https://img.shields.io/badge/LightSheetY-DBC8FF) ![LightSheetTiltX](https://img.shields.io/badge/LightSheetTiltX-DBC8FF) ![LightSheetTiltY](https://img.shields.io/badge/LightSheetTiltY-DBC8FF)
 
 **Experiment guide:** Observe a zebrafish embryo tail region with a beating heart and circulating red blood cells. flk1-GFP labels vasculature endothelium; myl7-mCherry marks cardiac muscle. Temperature affects heart rate and development speed. Anesthesia (tricaine) slows or stops the heartbeat for stable imaging.
 

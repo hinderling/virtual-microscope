@@ -2130,14 +2130,16 @@ class HistologySim(SimBase):
         rgb_absorb = rgb_to_beer_lambert_absorb(rgb, bg_max)
 
         # Physical tissue optical relief: glandular epithelium + stromal collagen + dense nuclei
-        opd = np.clip(np.float32(0.68) * od_e + np.float32(0.88) * od_h, 0.0, 1.65).astype(np.float32)
-        absorb = np.clip(np.float32(0.14) * od_e + np.float32(0.22) * od_h, 0.0, 0.42).astype(np.float32)
-        od_tot = od_e + np.float32(1.2) * od_h
+        opd = np.clip(np.float32(0.38) * od_e + np.float32(0.48) * od_h, 0.0, 1.25).astype(np.float32)
+        absorb = np.clip(np.float32(0.12) * od_e + np.float32(0.18) * od_h, 0.0, 0.36).astype(np.float32)
+        od_tot = od_e + np.float32(1.1) * od_h
         fine = np.abs(od_tot - cv2.GaussianBlur(od_tot, (0, 0), 1.8))
+        # High-angle darkfield scatter comes from sharp refractive discontinuities (chromatin
+        # clumps, basement membranes, RBC rims), not uniform bulk tissue absorption.
         scatter = np.clip(
-            fine * np.float32(2.2) + np.float32(0.32) * od_h + np.float32(0.12) * od_e,
+            np.maximum(fine - np.float32(0.22), np.float32(0.0)) * np.float32(0.75),
             0.0,
-            1.4,
+            0.85,
         ).astype(np.float32)
 
         field = OpticalPathField(

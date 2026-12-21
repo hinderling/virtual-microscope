@@ -468,9 +468,9 @@ def movie_cleavage_furrow(seed: int = 0) -> list[np.ndarray]:
         core = np.power(np.clip((norm - 0.65) / 0.35, 0.0, 1.0), 1.3)
 
         glow = np.empty_like(base)
-        glow[..., 0] = vis * 242.0 + core * 35.0
-        glow[..., 1] = vis * 52.0 + core * 165.0
-        glow[..., 2] = vis * 22.0 + core * 55.0
+        glow[..., 0] = vis * 245.0 + core * 30.0
+        glow[..., 1] = vis * 32.0 + core * 120.0
+        glow[..., 2] = vis * 68.0 + core * 110.0
 
         comp = np.clip(base * (1.0 - 0.14 * fl_alpha) + glow * fl_alpha, 0.0, 255.0).astype(np.uint8)
         frames.append(comp)
@@ -590,7 +590,7 @@ def movie_dictyostelium(seed: int = 0) -> list[np.ndarray]:
     from virtual_microscope.backends.dictyostelium import create_sim
 
     stop_realtime_engine()
-    sim = create_sim(n_cells=420, n_pacemakers=3, seed=seed, pulse_period=10)
+    sim = create_sim(n_cells=560, n_pacemakers=3, seed=seed, pulse_period=10)
     sim.auto_step = False
     sim.current_objectiv = 10
     sim._dof = sim._dof_table.get(10, 6.0)

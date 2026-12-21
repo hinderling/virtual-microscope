@@ -62,15 +62,15 @@ def _subpixel_zoom_crop(
 
 
 def _bodipy_lut_fixed(img: np.ndarray, lo: float = 2.0, hi: float = 220.0) -> np.ndarray:
-    """Calibrated BODIPY 493/503 emerald-to-chartreuse-gold LUT with fixed gain."""
+    """Calibrated BODIPY 493/503 emerald-lime LUT with fixed gain (matches showcase.py)."""
     g = img[:, :, 0] if img.ndim == 3 else img
     gf = g.astype(np.float32)
     above = np.maximum(gf - lo, 0.0)
     sub = np.clip(gf / max(lo, 1.0), 0.0, 1.0) * min(lo * 0.35, 2.0)
     t = np.clip((above + sub) / max(hi - lo, 1.0), 0.0, 1.0)
-    r = np.clip((t ** 1.40) * 0.86 * 255.0, 0.0, 255.0)
+    r = np.clip((t ** 1.75) * 0.48 * 255.0, 0.0, 255.0)
     g_c = np.clip((t ** 0.90) * 1.00 * 255.0, 0.0, 255.0)
-    b = np.clip((t ** 2.15) * 0.20 * 255.0, 0.0, 255.0)
+    b = np.clip((t ** 1.95) * 0.24 * 255.0, 0.0, 255.0)
     return np.stack([r, g_c, b], axis=-1).astype(np.uint8)
 
 
@@ -487,15 +487,15 @@ def _movie_optogenetic(seed: int = 0) -> list[np.ndarray]:
 
 
 def _movie_organoid(seed: int = 0) -> list[np.ndarray]:
-    """5-bud intestinal organoid: 3D confocal Z-stack (DAPI + E-cad) -> BF forskolin swelling."""
+    """7-bud intestinal organoid: 3D confocal Z-stack (DAPI + E-cad) -> BF forskolin swelling."""
     from virtual_microscope.backends.organoid import create_sim
 
     stop_realtime_engine()
     sim = create_sim(
         outer_radius=102,
         wall_thickness=24,
-        n_cells=400,
-        n_buds=5,
+        n_cells=480,
+        n_buds=7,
         seed=seed,
         internal_scale=4,
         lumen_opacity=0.6,
