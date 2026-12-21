@@ -773,7 +773,10 @@ class PollenTubeRenderer:
         tubes = []
         pad = 24.0 * scale
         min_step = max(1.8, 2.8 / max(scale, 1.0))
+        alpha_arr = getattr(sim, "_tube_alpha", None)
         for i in range(sim.n_tubes):
+            if alpha_arr is not None and float(alpha_arr[i]) <= 0.02:
+                continue
             path = sim._paths[i]
             if len(path) < 2:
                 continue
@@ -855,7 +858,10 @@ class PollenTubeRenderer:
                 m_blur_s = max(0.32, 0.36 * scale)
                 w_blur_s = max(0.36, 0.42 * scale)
 
-                for op_i, mp_i, cp_i in zip(outer_r, mid_r, core_r):
+                alpha_arr = getattr(sim, "_tube_alpha", None)
+                for idx_t, (op_i, mp_i, cp_i) in enumerate(zip(outer_r, mid_r, core_r)):
+                    t_idx = tubes[idx_t][0]
+                    t_alpha = float(alpha_arr[t_idx]) if alpha_arr is not None else 1.0
                     # Tight per-tube local bbox inside ROI for blazing speed
                     bx0 = max(0, int(op_i[:, 0].min()) - 4)
                     bx1 = min(rw, int(op_i[:, 0].max()) + 5)
@@ -871,7 +877,7 @@ class PollenTubeRenderer:
 
                     tm = np.zeros((bh, bw), dtype=np.uint8)
                     cv2.fillPoly(tm, [op_b], 255, lineType=cv2.LINE_AA)
-                    mf_b = fast_blur(tm, m_blur_s).astype(f32) * (1.0 / 255.0)
+                    mf_b = fast_blur(tm, m_blur_s).astype(f32) * (t_alpha / 255.0)
 
                     tt = np.zeros((bh, bw), dtype=np.uint8)
                     cv2.fillPoly(tt, [op_b], 92, lineType=cv2.LINE_AA)
@@ -881,7 +887,7 @@ class PollenTubeRenderer:
 
                     tw = np.zeros((bh, bw), dtype=np.uint8)
                     cv2.polylines(tw, [op_b], True, 255, wall_w, lineType=cv2.LINE_AA)
-                    wf_b = fast_blur(tw, w_blur_s).astype(f32) * (1.0 / 255.0)
+                    wf_b = fast_blur(tw, w_blur_s).astype(f32) * (t_alpha / 255.0)
 
                     ti = np.zeros((bh, bw), dtype=np.uint8)
                     cv2.polylines(ti, [mp_b], True, 255, wall_w, lineType=cv2.LINE_AA)
@@ -1500,11 +1506,13 @@ class PollenTubeRenderer:
                 mask_f = fast_blur(mask_u8, max(0.50, 0.55 * scale)).astype(f32) * (1.0 / 255.0)
                 cyl_prof = fast_blur(t_u8, max(0.75, 0.85 * scale)).astype(f32) * (1.0 / 255.0) * mask_f
 
+                alpha_arr = getattr(sim, "_tube_alpha", None)
                 expr_u8 = np.zeros((rh, rw), dtype=np.uint8)
                 for idx_t, (i, _, _, _, _, _) in enumerate(tubes):
-                    e = float(sim._expr[i])
+                    t_alpha = float(alpha_arr[i]) if alpha_arr is not None else 1.0
+                    e = float(sim._expr[i]) * t_alpha
                     cv2.fillPoly(expr_u8, [outer_r[idx_t]],
-                                 int(round(np.clip(e / 1.4, 0.2, 1.0) * 255)),
+                                 int(round(np.clip(e / 1.4, 0.0, 1.0) * 255)),
                                  lineType=cv2.LINE_AA)
                 expr_f = expr_u8.astype(f32) * (1.4 / 255.0)
 
@@ -1543,7 +1551,10 @@ class PollenTubeRenderer:
                 inv_dec = np.float32(1.0 / decay_vp)
                 box_r = int(np.ceil(3.4 * decay_vp))
 
+                burst_flags = getattr(sim, "_burst_flag", None)
+                burst_ages = getattr(sim, "_burst_age", None)
                 for i, _, _, r_vp, _, (_, _, _, _, (tip_vp, _, _, _)) in tubes:
+                    t_alpha = float(alpha_arr[i]) if alpha_arr is not None else 1.0
                     cx = float(tip_vp[0]) - rx0
                     cy = float(tip_vp[1]) - ry0
                     x0 = max(0, int(np.floor(cx - box_r)))
@@ -1565,8 +1576,18 @@ class PollenTubeRenderer:
                         d / (1.4 * r_vp + 1e-3), 0.0, 1.0
                     )
 
-                    peak = (195.0 * float(ca_amp_pulse[i]) + 34.0) * float(sim._expr[i])
+                    peak = (195.0 * float(ca_amp_pulse[i]) + 34.0) * float(sim._expr[i]) * t_alpha
                     blob = peak * grad * dome_fill * local_ves
+
+                    # Transient extracellular Ca2+ burst discharge plume upon osmotic tip rupture
+                    if burst_flags is not None and bool(burst_flags[i]) and burst_ages is not None:
+                        b_age = float(burst_ages[i])
+                        if 0.0 <= b_age < 14.0:
+                            b_fade = float(np.exp(-b_age / 5.5))
+                            b_sig = max(2.5, (4.5 + 1.4 * b_age) * scale)
+                            plume = (135.0 * b_fade * float(sim._ca_amp_scale)) * np.exp(-d2 / np.float32(2.0 * b_sig * b_sig))
+                            blob = blob + plume
+
                     np.maximum(tip_sig[y0:y1, x0:x1], blob, out=tip_sig[y0:y1, x0:x1])
 
                 signal += tip_sig

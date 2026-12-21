@@ -60,12 +60,18 @@ from virtual_microscope.backends.pollen_tube.render import PollenTubeRenderer
 class PollenTubeSim(SimBase):
     """Apical tip-growth pollen tubes with oscillatory rate + tip Ca2+."""
 
-    # Frame-driven (NOT wall-clock-driven) to keep tip growth bound to
-    # snap count, not real time elapsed. With ``continuous=False`` the
-    # realtime engine doesn't auto-start, and ``auto_step=True``
-    # advances one sim-step per snap_frame.
-    continuous = False
+    # True continuous staggered-germination & turnover digital twin:
+    # dormant grains germinate asynchronously, tubes elongate with oscillatory
+    # apical Ca2+ & reverse-fountain streaming, and mature / ruptured tubes
+    # smoothly senesce and turn over so active tip growth persists indefinitely.
+    continuous = True
     wellplate_world_scaling = (2048, "n_tubes", 10, 80)
+
+    STATE_DORMANT = 0
+    STATE_GROWING = 1
+    STATE_SENESCING = 2
+    _STATE_NAMES = ("dormant", "growing", "senescing")
+    _SENESCE_DUR = 28.0
 
     def __init__(
         self,
@@ -86,6 +92,7 @@ class PollenTubeSim(SimBase):
         ca_phase_lead: float = np.pi / 2,        # tip-Ca leads growth by ~90 deg
         heading_jitter_rad: float = 0.04,        # tip wander per step
         heading_curvature: float = 0.01,         # mild per-tube curvature bias
+        continuous: bool = True,
     ):
         super().__init__(
             width=world_size, height=world_size,
@@ -98,6 +105,7 @@ class PollenTubeSim(SimBase):
             },
         )
 
+        self.continuous = bool(continuous)
         self.n_tubes = n_tubes
         self.rgb_mode = True
         self._step_count = 0
@@ -244,36 +252,65 @@ class PollenTubeSim(SimBase):
         ).clip(0.4, base_growth_rate_px * 2.0)
         self._osc_phase = self.rng.uniform(0.0, 2.0 * np.pi, n_tubes)
 
-        # Build initial emerging stubs from each grain
-        self._tip_x = np.empty(n_tubes, dtype=np.float64)
-        self._tip_y = np.empty(n_tubes, dtype=np.float64)
-        self._paths: list[list[tuple[float, float]]] = []
-        self._path_s: list[list[float]] = []
+        # Build staggered germination lifecycle states across grains
+        self._tip_x = self._grain_x.copy()
+        self._tip_y = self._grain_y.copy()
+        self._paths: list[list[tuple[float, float]]] = [[] for _ in range(n_tubes)]
+        self._path_s: list[list[float]] = [[] for _ in range(n_tubes)]
         self._arc_len = np.zeros(n_tubes, dtype=np.float64)
         self._callose_plugs: list[list[float]] = [[] for _ in range(n_tubes)]
         self._next_plug_s = self.rng.uniform(68.0, 96.0, n_tubes)
 
+        self._tube_state = np.full(n_tubes, self.STATE_DORMANT, dtype=np.int32)
+        self._germ_delay = np.zeros(n_tubes, dtype=np.float64)
+        self._senesce_prog = np.zeros(n_tubes, dtype=np.float64)
+        self._tube_alpha = np.zeros(n_tubes, dtype=np.float64)
+        self._burst_flag = np.zeros(n_tubes, dtype=bool)
+        self._burst_age = np.zeros(n_tubes, dtype=np.float64)
+        self._total_germinations = 0
+        self._total_turnovers = 0
+        self._total_bursts = 0
+
+        # Smooth physiological elongation ceiling & bounded polyline memory
+        self._max_points = max(500, int(round(1.0 * world_size)))
+        base_max_len = max(340.0, 0.72 * float(world_size))
+        self._max_arc_len = base_max_len * self.rng.uniform(0.78, 1.18, n_tubes)
+        self._growth_activity = np.zeros(n_tubes, dtype=np.float64)
+        self._turn_sign = np.where(self._curve_omega >= 0.0, 1.0, -1.0)
+
+        # Stagger initial states: ~70% actively elongating at varied lengths,
+        # ~30% dormant ready to germinate over the next 15..85 steps.
+        n_init_grow = max(2, min(n_tubes, int(round(n_tubes * 0.70))))
+        init_lens = np.linspace(14.0, 135.0, n_init_grow)
         for i in range(n_tubes):
-            self._init_stub(i)
+            if i < n_init_grow:
+                self._tube_state[i] = self.STATE_GROWING
+                self._tube_alpha[i] = 1.0
+                self._growth_activity[i] = 1.0
+                self._init_stub(i, extra_len=float(init_lens[i]))
+            else:
+                self._tube_state[i] = self.STATE_DORMANT
+                self._tube_alpha[i] = 0.0
+                self._growth_activity[i] = 0.0
+                k_d = i - n_init_grow
+                n_d = max(1, n_tubes - n_init_grow)
+                self._germ_delay[i] = float(
+                    16.0 + (70.0 * k_d / max(1, n_d)) + self.rng.uniform(-4.0, 8.0)
+                )
 
         self._length = np.linalg.norm(
             np.stack([self._tip_x - self._grain_x, self._tip_y - self._grain_y]),
             axis=0,
         )
         self._last_rate = np.zeros(n_tubes)
-        self._stalled = np.zeros(n_tubes, dtype=bool)
-        # Smooth physiological elongation ceiling & bounded polyline memory
-        self._max_points = max(500, int(round(1.0 * world_size)))
-        base_max_len = max(520.0, 1.15 * float(world_size))
-        self._max_arc_len = base_max_len * self.rng.uniform(0.86, 1.16, n_tubes)
-        self._growth_activity = np.ones(n_tubes, dtype=np.float64)
-        self._turn_sign = np.where(self._curve_omega >= 0.0, 1.0, -1.0)
+        self._stalled = self._tube_state != self.STATE_GROWING
 
         # ── Drug state ─────────────────────────────────────────────
         self._drug_label = "Off"
         self._growth_scale = 1.0   # mult applied to base rate (latB shrinks)
         self._osc_scale = 1.0      # mult applied to oscillation amp (BAPTA -> 0)
         self._ca_amp_scale = 1.0   # mult applied to peak Ca intensity (BAPTA dim)
+        self._osmotic_burst_rate = 0.004
 
         # ── Viewport-space renderer & fast optics ──────────────────
         self._renderer = PollenTubeRenderer(world_size, world_size, seed=seed)
@@ -301,29 +338,131 @@ class PollenTubeSim(SimBase):
             rng_seed=seed + 1,
         )
 
-    def _init_stub(self, i: int) -> None:
-        """Initialize or respawn a short emerging pollen tube stub for grain ``i``."""
-        stub_len = float(self._grain_rx[i] + self.rng.uniform(12.0, 24.0))
-        ang = float(self._heading[i])
-        n_seg = max(6, int(round(stub_len / 2.2)))
-        gx, gy = float(self._grain_x[i]), float(self._grain_y[i])
-        dx = np.cos(ang) * (stub_len / n_seg)
-        dy = np.sin(ang) * (stub_len / n_seg)
-        ds = float(np.hypot(dx, dy))
-
-        pts = [(gx + k * dx, gy + k * dy) for k in range(n_seg + 1)]
-        s_list = [k * ds for k in range(n_seg + 1)]
-        if i < len(self._paths):
-            self._paths[i] = pts
-            self._path_s[i] = s_list
+    def _init_stub(self, i: int, extra_len: float | None = None) -> None:
+        """Initialize or respawn an emerging pollen tube stub for grain ``i``."""
+        if extra_len is None:
+            stub_len = float(self._grain_rx[i] + self.rng.uniform(8.0, 16.0))
         else:
-            self._paths.append(pts)
-            self._path_s.append(s_list)
+            stub_len = float(self._grain_rx[i] + max(6.0, extra_len))
+        ang = float(self._heading[i])
+        step_ds = 2.4
+        n_seg = max(6, int(round(stub_len / step_ds)))
+        seg_ds = stub_len / n_seg
+        gx, gy = float(self._grain_x[i]), float(self._grain_y[i])
+        pts = [(gx, gy)]
+        s_list = [0.0]
+        cur_x, cur_y = gx, gy
+        cur_s = 0.0
+        cur_ang = ang
+        wb = getattr(self, "_well_boundary", None)
+        self._callose_plugs[i] = []
+        self._next_plug_s[i] = float(self.rng.uniform(68.0, 96.0))
+        for k in range(1, n_seg + 1):
+            if k > 4:
+                cur_ang += (
+                    float(self._curve_omega[i])
+                    + float(self._meander_amp[i]) * float(np.sin(self._meander_freq[i] * cur_s + self._wall_phase[i]))
+                    + float(self.rng.normal(0.0, self._heading_jitter * 0.45))
+                )
+            nx = cur_x + float(np.cos(cur_ang)) * seg_ds
+            ny = cur_y + float(np.sin(cur_ang)) * seg_ds
+            if wb is not None:
+                sdf_pt, _, _ = wb.sdf_and_normal(np.array([nx]), np.array([ny]))
+                if float(sdf_pt[0]) > -14.0:
+                    break
+            elif nx < 14.0 or nx > self.width - 14.0 or ny < 14.0 or ny > self.height - 14.0:
+                if k > 6:
+                    break
+            cur_x, cur_y = nx, ny
+            cur_s += seg_ds
+            pts.append((cur_x, cur_y))
+            s_list.append(cur_s)
+            if cur_s >= self._next_plug_s[i] + 55.0:
+                self._callose_plugs[i].append(float(self._next_plug_s[i]))
+                self._next_plug_s[i] += float(self.rng.uniform(75.0, 108.0))
+
+        self._heading[i] = cur_ang
+        self._paths[i] = pts
+        self._path_s[i] = s_list
         self._tip_x[i] = pts[-1][0]
         self._tip_y[i] = pts[-1][1]
         self._arc_len[i] = s_list[-1]
-        self._callose_plugs[i] = []
-        self._next_plug_s[i] = float(self.rng.uniform(68.0, 96.0))
+
+    def _turnover_tube(self, i: int) -> None:
+        """Clear a finished/senesced tube and germinate a dormant grain in its place."""
+        wb = getattr(self, "_well_boundary", None)
+        cx_w, cy_w = self.width * 0.5, self.height * 0.5
+
+        # Prefer activating an already-visible dormant grain on the agar so the
+        # user sees a dormant grain smoothly sprout a brand-new pollen tube!
+        if len(self._ungerm_x) > 0:
+            # Pick a dormant grain well inside the agar (away from extreme edge)
+            d_ctr = np.hypot(self._ungerm_x - cx_w, self._ungerm_y - cy_w)
+            j = int(np.argmin(d_ctr + self.rng.uniform(0.0, 120.0, len(d_ctr))))
+            # Move chosen dormant grain into active slot i
+            new_gx, new_gy = float(self._ungerm_x[j]), float(self._ungerm_y[j])
+            new_rx, new_ry = float(self._ungerm_rx[j]), float(self._ungerm_ry[j])
+            new_ang = float(self._ungerm_angle[j])
+            new_tone = float(self._ungerm_tone[j])
+            new_colp = bool(self._ungerm_has_colpus[j])
+            new_spiky = bool(self._ungerm_spiky[j])
+            new_cx = self._ungerm_cx[j].copy()
+            new_cy = self._ungerm_cy[j].copy()
+
+            # Reseed dormant slot j at a fresh non-overlapping agar spot
+            if wb is not None:
+                rx_u, ry_u = wb.sample_inside(
+                    self.rng, 1, margin=28.0, width=self.width, height=self.height
+                )
+                ux_new, uy_new = float(rx_u[0]), float(ry_u[0])
+            else:
+                margin_u = 36.0
+                ux_new = float(self.rng.uniform(margin_u, self.width - margin_u))
+                uy_new = float(self.rng.uniform(margin_u, self.height - margin_u))
+                for _ in range(20):
+                    cx_c = float(self.rng.uniform(margin_u, self.width - margin_u))
+                    cy_c = float(self.rng.uniform(margin_u, self.height - margin_u))
+                    d_g = float(np.hypot(self._grain_x - cx_c, self._grain_y - cy_c).min())
+                    if d_g >= 42.0:
+                        ux_new, uy_new = cx_c, cy_c
+                        break
+            self._ungerm_x[j] = ux_new
+            self._ungerm_y[j] = uy_new
+
+            self._grain_x[i] = new_gx
+            self._grain_y[i] = new_gy
+            self._grain_rx[i] = new_rx
+            self._grain_ry[i] = new_ry
+            self._grain_angle[i] = new_ang
+            self._grain_tone[i] = new_tone
+            self._grain_has_colpus[i] = new_colp
+            self._grain_spiky[i] = new_spiky
+            self._grain_contour_x[i] = new_cx
+            self._grain_contour_y[i] = new_cy
+
+        # Point fresh heading loosely inward toward open agar
+        to_c = float(np.arctan2(cy_w - self._grain_y[i], cx_w - self._grain_x[i]))
+        self._heading[i] = to_c + float(self.rng.uniform(-1.05, 1.05))
+        self._curve_omega[i] = float(self.rng.uniform(-1.0, 1.0) * self._heading_curve_amp)
+        self._turn_sign[i] = 1.0 if self._curve_omega[i] >= 0.0 else -1.0
+        base_max_len = max(340.0, 0.72 * float(self.width))
+        self._max_arc_len[i] = base_max_len * float(self.rng.uniform(0.78, 1.18))
+        self._osc_phase[i] = float(self.rng.uniform(0.0, 2.0 * np.pi))
+
+        self._tube_state[i] = self.STATE_GROWING
+        self._senesce_prog[i] = 0.0
+        self._tube_alpha[i] = 1.0
+        self._burst_flag[i] = False
+        self._burst_age[i] = 0.0
+        self._growth_activity[i] = 1.0
+        self._init_stub(i, extra_len=float(self.rng.uniform(6.0, 11.0)))
+        self._total_turnovers += 1
+        self._total_germinations += 1
+
+        # Invalidate static grain caches (only happens once per ~40 steps)
+        self._renderer._static_bf_cache = None
+        self._renderer._static_ca_cache = None
+        self._renderer._static_opt_cache = None
 
     # ──────────────────────────────────────────────────────────
     # Drug coupling (Perfusion device)
@@ -339,14 +478,22 @@ class PollenTubeSim(SimBase):
             self._growth_scale = 0.05
             self._osc_scale = 1.0
             self._ca_amp_scale = 1.0
+            self._osmotic_burst_rate = 0.0
         elif label == "Drug_B":  # BAPTA-AM
             self._growth_scale = 1.0
             self._osc_scale = 0.0
             self._ca_amp_scale = 0.35
-        else:  # wash / off / flow-only
+            self._osmotic_burst_rate = 0.0
+        elif label == "Fast":  # hypo-osmotic rapid perfusion -> elevated tip burst
+            self._growth_scale = 1.15
+            self._osc_scale = 1.0
+            self._ca_amp_scale = 1.08
+            self._osmotic_burst_rate = 0.032
+        else:  # wash / off / slow / medium
             self._growth_scale = 1.0
             self._osc_scale = 1.0
             self._ca_amp_scale = 1.0
+            self._osmotic_burst_rate = 0.004
 
     # ──────────────────────────────────────────────────────────
     # Dynamics
@@ -394,7 +541,7 @@ class PollenTubeSim(SimBase):
         self._heading[i] = h + float(np.clip(d_ang, -max_turn, max_turn))
 
     def step(self, dt: float = 1.0):
-        """Advance tubes by dt sim-steps with continuous boundary & arrest dynamics."""
+        """Advance tubes by dt sim-steps with staggered germination & steady-state turnover."""
         self._sync_perfusion_drug()
 
         # Phase advances one cycle / period steps
@@ -403,20 +550,47 @@ class PollenTubeSim(SimBase):
         wb = getattr(self, "_well_boundary", None)
         wall_margin = 10.0
         steer_zone = 48.0
-        offscreen_pad = 56.0
+        offscreen_pad = 52.0
+
+        # 1. Advance dormant germination timers & senescing tube turnover
+        for i in range(self.n_tubes):
+            st = int(self._tube_state[i])
+            if st == self.STATE_DORMANT:
+                # Germination proceeds smoothly (strongly slowed under latrunculin-B)
+                self._germ_delay[i] -= dt * max(0.05, self._growth_scale)
+                self._tip_x[i] = self._grain_x[i]
+                self._tip_y[i] = self._grain_y[i]
+                self._tube_alpha[i] = 0.0
+                if self._germ_delay[i] <= 0.0:
+                    self._tube_state[i] = self.STATE_GROWING
+                    self._tube_alpha[i] = 1.0
+                    self._burst_flag[i] = False
+                    self._burst_age[i] = 0.0
+                    self._init_stub(i, extra_len=float(self.rng.uniform(6.0, 10.0)))
+                    self._total_germinations += 1
+
+            elif st == self.STATE_SENESCING:
+                self._senesce_prog[i] += dt / self._SENESCE_DUR
+                if self._burst_flag[i]:
+                    self._burst_age[i] += dt
+                u = float(np.clip(self._senesce_prog[i], 0.0, 1.0))
+                self._tube_alpha[i] = 1.0 - (u * u * (3.0 - 2.0 * u))
+                if self._senesce_prog[i] >= 1.0:
+                    self._turnover_tube(i)
+
+        growing_mask = self._tube_state == self.STATE_GROWING
 
         # Smooth physiological elongation taper (max arc length & bounded vertex budget)
-        len_act = self._arrest_taper((self._max_arc_len - self._arc_len) / 65.0)
+        len_act = self._arrest_taper((self._max_arc_len - self._arc_len) / 55.0)
         pts_rem = np.array(
             [max(0, self._max_points - len(p)) for p in self._paths],
             dtype=np.float64,
         )
         pts_act = self._arrest_taper(pts_rem / 25.0)
-        activity = len_act * pts_act
+        activity = np.where(growing_mask, len_act * pts_act, 0.0)
 
+        over = np.zeros(self.n_tubes, dtype=np.float64)
         if wb is None:
-            # Open agar field: tubes grow naturally out past the viewport border and
-            # smoothly arrest only once completely off-screen (32..56 px past frame edge).
             over_x = np.maximum(
                 0.0,
                 np.maximum(-self._tip_x, self._tip_x - float(self.width)),
@@ -426,8 +600,30 @@ class PollenTubeSim(SimBase):
                 np.maximum(-self._tip_y, self._tip_y - float(self.height)),
             )
             over = np.hypot(over_x, over_y)
-            off_act = self._arrest_taper((offscreen_pad - over) / 24.0)
+            off_act = self._arrest_taper((offscreen_pad - over) / 22.0)
             activity = activity * off_act
+
+        # Trigger natural senescence / osmotic tip burst on finished or over-extended tubes
+        for i in range(self.n_tubes):
+            if not growing_mask[i]:
+                continue
+            finished_offscreen = (wb is None) and (over[i] >= offscreen_pad * 0.88)
+            finished_max_len = (self._arc_len[i] >= self._max_arc_len[i] - 4.0) or (len(self._paths[i]) >= self._max_points - 2)
+            # Stochastic osmotic tip burst on mature tubes (accelerated under Perfusion=Fast)
+            min_burst_len = 135.0 if self._drug_label == "Fast" else 0.68 * self._max_arc_len[i]
+            burst_hit = (
+                self._osmotic_burst_rate > 0.0
+                and self._arc_len[i] >= min_burst_len
+                and self.rng.random() < (1.0 - np.exp(-self._osmotic_burst_rate * dt))
+            )
+            if finished_offscreen or finished_max_len or burst_hit:
+                self._tube_state[i] = self.STATE_SENESCING
+                self._senesce_prog[i] = 0.0
+                self._burst_flag[i] = bool(burst_hit or (finished_max_len and not finished_offscreen))
+                self._burst_age[i] = 0.0
+                if self._burst_flag[i]:
+                    self._total_bursts += 1
+                activity[i] = 0.0
 
         self._growth_activity = activity
         self._stalled = activity < 1e-3
@@ -523,7 +719,7 @@ class PollenTubeSim(SimBase):
 
         # Append to per-tube paths & spawn mature callose plugs behind tip
         for i in range(self.n_tubes):
-            if rate[i] > 1e-4:
+            if rate[i] > 1e-4 and len(self._paths[i]) >= 1:
                 px_prev, py_prev = self._paths[i][-1]
                 nx, ny = float(new_tip_x[i]), float(new_tip_y[i])
                 ds = float(np.hypot(nx - px_prev, ny - py_prev))
@@ -576,7 +772,11 @@ class PollenTubeSim(SimBase):
                     self.width * 0.5 - self._grain_x[i],
                 ))
                 self._heading[i] = to_c + float(self.rng.uniform(-1.0, 1.0))
-                self._init_stub(int(i))
+                if self._tube_state[i] == self.STATE_GROWING:
+                    self._init_stub(int(i), extra_len=float(self.rng.uniform(12.0, 48.0)))
+                else:
+                    self._tip_x[i] = self._grain_x[i]
+                    self._tip_y[i] = self._grain_y[i]
         sdf_t, _, _ = boundary.sdf_and_normal(self._tip_x, self._tip_y)
         bad_tip = sdf_t > -10.0
         if np.any(bad_tip):
@@ -586,7 +786,11 @@ class PollenTubeSim(SimBase):
                     self.width * 0.5 - self._grain_x[i],
                 ))
                 self._heading[i] = to_c
-                self._init_stub(int(i))
+                if self._tube_state[i] == self.STATE_GROWING:
+                    self._init_stub(int(i), extra_len=float(self.rng.uniform(10.0, 28.0)))
+                else:
+                    self._tip_x[i] = self._grain_x[i]
+                    self._tip_y[i] = self._grain_y[i]
         # Also confine ungerminated grains inside the physical well boundary
         if len(self._ungerm_x) > 0:
             sdf_u, _, _ = boundary.sdf_and_normal(self._ungerm_x, self._ungerm_y)
@@ -698,6 +902,13 @@ class PollenTubeSim(SimBase):
             "osc_scale": float(self._osc_scale),
             "drug_label": self._drug_label,
             "stalled_mask": self._stalled.tolist(),
+            "tube_states": [self._STATE_NAMES[int(s)] for s in self._tube_state],
+            "n_growing": int(np.sum(self._tube_state == self.STATE_GROWING)),
+            "n_dormant": int(np.sum(self._tube_state == self.STATE_DORMANT)),
+            "n_senescing": int(np.sum(self._tube_state == self.STATE_SENESCING)),
+            "total_germinations": int(self._total_germinations),
+            "total_turnovers": int(self._total_turnovers),
+            "total_bursts": int(self._total_bursts),
             "n_tubes": int(self.n_tubes),
             "t_sim": float(self._time),
         }

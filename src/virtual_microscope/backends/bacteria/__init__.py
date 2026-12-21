@@ -1,27 +1,47 @@
 """bacteria backend for virtual-microscope."""
 
 BACKEND_INFO = {
-    "description": "Simulates rod-shaped bacteria with growth and division dynamics. Supports SLM-based optogenetic stimulation and temperature control.",
+    "description": (
+        "Continuous open-boundary microfluidic chemostat simulation of rod-shaped "
+        "E. coli bacteria with smooth exponential elongation, septal pinching, "
+        "steric microcolony packing, and steady-state peripheral outflow. Cells "
+        "pushed into the outer washout margin gently exit like a microfluidic "
+        "growth chamber while interior cells keep dividing indefinitely. Supports "
+        "SLM optogenetic stimulation / phototaxis and Temperature control."
+    ),
     "channels": ["phase-contrast", "GFP", "DAPI"],
     "continuous": True,
     "extra_devices": ["SLM", "Temperature", "DeformableMirror"],
-    "specimen": "E. coli (rod-shaped bacteria)",
+    "specimen": "E. coli (rod-shaped bacteria in microfluidic chemostat)",
     "modality": "Phase-contrast + epifluorescence",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "Seed a population of bacteria and watch them grow and divide. Use "
-        "phase-contrast for morphology and GFP/DAPI for fluorescence markers. "
-        "Apply SLM masks to trigger optogenetic stimulation in specific regions. "
-        "Raise temperature to accelerate growth or cool to 4°C to arrest "
-        "division."
+        "Run long-horizon timelapses in continuous chemostat steady state: "
+        "bacteria grow, pinch septa, and divide indefinitely while peripheral "
+        "cells wash out across the open microfluidic boundary to maintain a "
+        "stable population density. Use phase-contrast (mode 0) for rod "
+        "morphology and septa, GFP (mode 1) for cytoplasmic reporter expression, "
+        "and DAPI (mode 2) for bi-lobed nucleoid segregation. Apply SLM masks "
+        "for localized attractant injection or phototaxis, and vary Temperature "
+        "(4°C cold arrest + filamentation, 37°C optimal rapid division, 42°C "
+        "heat shock) to probe growth kinetics."
     ),
     "device_effects": {
-        "SLM": "Activates bPAC optogenetic tool in illuminated cells, increasing cAMP",
-        "Temperature": "Growth rate scales with temperature; 4°C arrests division, 42°C is heat shock",
+        "SLM": (
+            "Injects localized chemoattractant in illuminated ROI (or reduces "
+            "motility speed under phototaxis mode), enabling closed-loop "
+            "optogenetic trapping and patterning."
+        ),
+        "Temperature": (
+            "Q10 = 2.0 growth scaling centered at 37°C optimal division; "
+            "<=8°C (incl. 4°C) arrests division and induces curved cold "
+            "filamentation; >=42°C triggers heat-shock slowdown."
+        ),
     },
     "key_parameters": {
         "n_cells": "Initial cell count (default 30)",
         "world_size": "World size in pixels (default 512)",
+        "chemostat_mode": "Open-boundary microfluidic washout steady state (default True)",
     },
 }
 
@@ -31,7 +51,7 @@ from virtual_microscope.backends.bacteria.sim import BacteriaSim
 from virtual_microscope._init_standard import load_cfg
 
 
-def create_sim(n_cells=30, seed=42, world_size=512, internal_scale=4) -> BacteriaSim:
+def create_sim(n_cells=30, seed=42, world_size=512, internal_scale=4, **kwargs) -> BacteriaSim:
     """Create a bacteria simulation."""
     return BacteriaSim(
         world_size=world_size,
@@ -40,11 +60,15 @@ def create_sim(n_cells=30, seed=42, world_size=512, internal_scale=4) -> Bacteri
         n_cells=n_cells,
         seed=seed,
         internal_scale=internal_scale,
+        **kwargs,
     )
 
 
-def setup_bacteria(n_cells=30, seed=42, world_size=512, internal_scale=4):
+def setup_bacteria(n_cells=30, seed=42, world_size=512, internal_scale=4, **kwargs):
     """Programmatic setup — .cfg is single source of truth for devices/channels."""
-    sim = create_sim(n_cells=n_cells, seed=seed, world_size=world_size, internal_scale=internal_scale)
+    sim = create_sim(
+        n_cells=n_cells, seed=seed, world_size=world_size,
+        internal_scale=internal_scale, **kwargs,
+    )
     core = load_cfg(sim, Path(__file__).parent / "bacteria.cfg")
     return core, sim

@@ -1,8 +1,8 @@
 """cleavage_furrow backend for virtual-microscope.
 
-Actomyosin contractile-ring cytokinesis — dividing cells with
-ingressing cleavage furrow.  v1: ring-closure dynamics + Perfusion
-drug coupling (blebbistatin / Y-27632) + Temperature Q10.
+Continuous asynchronous interphase <-> mitosis homeostatic epithelial monolayer
+with actomyosin contractile-ring cytokinesis, Perfusion drug coupling
+(blebbistatin / Y-27632), and Temperature Q10 scaling.
 """
 
 from pathlib import Path
@@ -13,62 +13,71 @@ from virtual_microscope._init_standard import load_cfg
 
 BACKEND_INFO = {
     "description": (
-        "12 dividing cells starting at anaphase + 1 frame.  Each cell "
-        "has an equatorial actomyosin contractile ring that constricts "
-        "at ~0.3 px/step (modelling 2-4 um/min ingression per Mabuchi "
-        "1994 / Carvalho 2009).  BF channel shows phase-contrast dividing "
-        "cells pinching smoothly into organic dumbbells with bright phase "
-        "halos, granular cytoplasm, and reforming daughter nuclei; "
-        "myosin-mRFP channel shows a faint cortical myosin rim and a bright "
-        "contractile ring whose intensity peaks mid-ingression then fades "
-        "at scission (Schroeder 1968)."
+        "Continuous homeostatic mammalian epithelial monolayer (confluent flat "
+        "polygonal interphase cells) with asynchronous stochastic mitotic "
+        "entries (~2-4 actively dividing cells at staggered stages at all times). "
+        "Each mitotic event smoothly progresses through prophase/metaphase "
+        "rounding -> anaphase chromatid separation & equatorial actomyosin "
+        "contractile ring ingression (~0.30 px/step at 20 deg C, modelling "
+        "2-4 um/min per Mabuchi 1994 / Carvalho 2009) -> abscission "
+        "(intercellular bridge / Flemming body) -> post-mitotic daughter "
+        "flattening back into polygonal interphase monolayer cells.  Myosin-mRFP "
+        "channel shows crisp cortical myosin rim + bright contractile ring peaking "
+        "mid-ingression then fading at scission (Schroeder 1968)."
     ),
     "channels": ["brightfield", "myosin"],
-    "continuous": False,
+    "continuous": True,
     "extra_devices": ["Perfusion", "Temperature"],
-    "specimen": "Dividing cells in cytokinesis (post-anaphase)",
-    "modality": "Brightfield + myosin-mRFP fluorescence",
+    "specimen": "Living epithelial monolayer with asynchronous mitotic cytokinesis",
+    "modality": "Brightfield (DIC / phase-contrast) + myosin-mRFP fluorescence",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "Acquire a 60-frame timelapse at 10x or 20x.  Detect rings "
-        "per frame (myosin channel — bright thin ring per cell — is "
-        "the cleanest readout); link nearest-neighbour and fit a "
-        "circle/ellipse to read the ring radius.  Per-cell quantities:\n"
-        "  - ingression rate dR/dt (px/step) from the ring-radius "
-        "    timeseries\n"
-        "  - time-to-scission (ring radius < 10% R_equator)\n"
-        "  - drug response: 100% rate suppression under Perfusion=Drug "
-        "    (blebbistatin); ~50% reduction under Drug_B (Y-27632).\n"
-        "  - Q10 ~ 2.3 on rate when Temperature is varied."
+        "Event-triggered smart-microscopy cytokinesis workflow:\n"
+        "  1. Monitor the confluent monolayer continuously at low magnification "
+        "     (10x) in brightfield or low-exposure myosin-mRFP to detect newly "
+        "     rounding prophase/metaphase cells (bright phase halo + rising "
+        "     cortical myosin-mRFP).\n"
+        "  2. Trigger high-magnification (20x/40x) fast timelapse acquisition on "
+        "     detected mitotic events to track equatorial ring constriction "
+        "     (dR/dt in px/step), time-to-scission (ring < 10% R_equator), "
+        "     abscission midbody thinning, and post-mitotic daughter flattening "
+        "     back into the interphase monolayer.\n"
+        "  3. Pharmacology & temperature perturbations:\n"
+        "     - Perfusion=Drug (blebbistatin): stalls contractile ring ingression "
+        "       (100% rate suppression).\n"
+        "     - Perfusion=Drug_B (Y-27632): reduces ingression rate to 0.5x.\n"
+        "     - Perfusion=Wash: clears drug so stalled rings resume constriction.\n"
+        "     - Temperature: Q10 = 2.3 (ref 20 deg C) scales ingression & mitotic speed."
     ),
     "device_effects": {
         "Perfusion": (
-            "Drug (blebbistatin, myosin II inhibitor): ingression rate -> 0 (rings stall); "
+            "Drug (blebbistatin, myosin II inhibitor): ingression rate -> 0 (active rings stall); "
             "Drug_B (Y-27632, ROCK inhibitor): ingression rate scaled to 0.5x; "
-            "Wash: drug cleared and ingression resumes."
+            "Wash: drug cleared and stalled rings resume smooth ingression."
         ),
         "Temperature": (
             "Q10 = 2.3, reference 20 deg C (room temp / device default). "
-            "T=30 -> 2.3x base rate; T=10 -> 0.43x base rate.  Mesophilic "
-            "actomyosin."
+            "T=30 -> 2.3x base rate; T=10 -> 0.43x base rate. Scales mitotic "
+            "rounding, ring closure, abscission, and daughter flattening."
         ),
     },
     "key_parameters": {
-        "n_cells": "Number of dividing cells (default 12)",
+        "n_cells": "Number of asynchronously cycling mitotic slots in monolayer (default 12)",
         "base_ingression_rate_px": "Mean ring-closure rate per step in world px (default 0.30)",
         "ingression_rate_jitter": "Per-cell rate spread (default 0.08)",
-        "ring_initial_fraction": "ring_radius/R_equator at t=0 (default 0.95)",
-        "scission_fraction": "ring_radius/R_equator threshold for completion (default 0.10)",
-        "myosin_peak_fraction": "Fraction at which myosin signal peaks (default 0.50)",
+        "ring_initial_fraction": "ring_radius/R_equator at anaphase onset (default 0.95)",
+        "scission_fraction": "ring_radius/R_equator threshold for abscission (default 0.10)",
+        "myosin_peak_fraction": "Fraction at which myosin ring signal peaks (default 0.50)",
         "q10": "Temperature Q10 on rate (default 2.3)",
         "ref_temperature_c": "Reference temperature for Q10 (default 20)",
+        "continuous": "Run continuous homeostatic monolayer mode (default True)",
         "seed": "RNG seed",
     },
 }
 
 
 def create_sim(n_cells: int = 12, seed: int = 42, **kwargs) -> CleavageFurrowSim:
-    """Create a cleavage-furrow simulation."""
+    """Create a continuous asynchronous cleavage-furrow monolayer simulation."""
     return CleavageFurrowSim(n_cells=n_cells, seed=seed, **kwargs)
 
 

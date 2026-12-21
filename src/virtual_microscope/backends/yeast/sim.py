@@ -39,9 +39,10 @@ class YeastSim(SimBase):
       - mode 2: GFP reporter (cytoplasmic fluorescence with vacuolar exclusion voids)
     """
 
-    # Frame-driven (NOT wall-clock-driven) so growth-rate scenarios stay
-    # observable regardless of connection latency.
-    continuous = False
+    # True continuous open-boundary microfluidic chemostat steady state:
+    # interior cells bud & accumulate bud scars indefinitely while peripheral
+    # cells wash out smoothly across the outer margin.
+    continuous = True
     _default_temperature = 20.0
     wellplate_expand_world: int = 1024
 
@@ -61,6 +62,8 @@ class YeastSim(SimBase):
         fixed_dt: float = 1.0,
         internal_scale: int = 4,
         division_time: float = 15.0,
+        chemostat_mode: bool = True,
+        continuous: bool = True,
     ):
         super().__init__(
             width=world_size,
@@ -78,10 +81,19 @@ class YeastSim(SimBase):
             },
         )
 
+        self.continuous = bool(continuous)
         self._noise_rng = np.random.default_rng(seed + 7777)
 
         # Population parameters (scale carrying capacity with initial seeding)
         self.max_cells = max(800, int(round(int(n_cells) * 3.5)))
+        self.chemostat_mode = bool(chemostat_mode)
+        self._chemostat_target = min(
+            int(round(self.max_cells * 0.65)),
+            max(int(round(int(n_cells) * 1.65)), int(round(330 * (world_size / 512.0) ** 2))),
+        )
+        self._washout_margin = 6.0
+        self._total_divisions = 0
+        self._total_washed_out = 0
         self.division_time = float(division_time)
         self.gfp_expression = True
 
@@ -567,11 +579,18 @@ class YeastSim(SimBase):
         cap_d = max_disp * min(dt, 2.0)
         mag = np.hypot(fx, fy)
         scale = np.where(mag > cap_d, cap_d / np.maximum(mag, 1e-9), 1.0)
-        nx_a = np.clip(xs + fx * scale, 6.0, self.width - 6.0)
-        ny_a = np.clip(ys + fy * scale, 6.0, self.height - 6.0)
         wb = getattr(self, "_well_boundary", None)
         if wb is not None:
+            nx_a = np.clip(xs + fx * scale, 6.0, self.width - 6.0)
+            ny_a = np.clip(ys + fy * scale, 6.0, self.height - 6.0)
             nx_a, ny_a, _, _, _ = wb.confine_points(nx_a, ny_a, margin=8.0)
+        elif self.chemostat_mode:
+            pad = self._washout_margin + 4.0
+            nx_a = np.clip(xs + fx * scale, -pad, self.width + pad)
+            ny_a = np.clip(ys + fy * scale, -pad, self.height + pad)
+        else:
+            nx_a = np.clip(xs + fx * scale, 6.0, self.width - 6.0)
+            ny_a = np.clip(ys + fy * scale, 6.0, self.height - 6.0)
         self.x[alive_idx] = nx_a
         self.y[alive_idx] = ny_a
 
@@ -766,6 +785,8 @@ class YeastSim(SimBase):
         self._update_bud_sizes()
         if growth_factor > 0.0:
             self._relax_overlaps(dt * growth_factor)
+            if self.chemostat_mode and not self._drug_active:
+                self._apply_chemostat_outflow(dt * growth_factor)
 
         self._accumulate_z_drift(dt)
         self._dirty = True
@@ -791,10 +812,137 @@ class YeastSim(SimBase):
         """Background dynamics — same as step."""
         self.step(dt)
 
+    def _compact_cells(self, keep_mask: np.ndarray) -> None:
+        """Compact active per-cell arrays & organelle lists after peripheral washout."""
+        n = self.n_cells
+        if len(keep_mask) != n:
+            return
+        n_keep = int(np.count_nonzero(keep_mask))
+        n_drop = n - n_keep
+        if n_drop <= 0:
+            return
+
+        keep_idx = np.flatnonzero(keep_mask)
+        arr_names = (
+            "x", "y", "radius", "_target_radius", "alive", "phase",
+            "phase_timer", "bud_angle", "bud_size", "gfp_intensity",
+            "_phase_contrast", "_arrest_time", "_heat_stress", "_dead_cells",
+            "_aspect_ratio", "_orientation", "_oval_taper", "_wobble_amp",
+            "_wobble_phase", "_z_offset", "_cfw_asym_angle",
+        )
+        for name in arr_names:
+            arr = getattr(self, name)
+            arr[:n_keep] = arr[keep_idx]
+            if name in ("alive", "_dead_cells"):
+                arr[n_keep:n] = False
+            elif name == "phase":
+                arr[n_keep:n] = self.PHASE_G1
+            elif name == "bud_size":
+                arr[n_keep:n] = 0.0
+
+        self._bud_scars = [self._bud_scars[int(i)] for i in keep_idx]
+        self._vacuoles = [self._vacuoles[int(i)] for i in keep_idx]
+        self._lipid_droplets = [self._lipid_droplets[int(i)] for i in keep_idx]
+        self.n_cells = n_keep
+        self._total_washed_out += n_drop
+
+    def _apply_chemostat_outflow(self, dt_eff: float) -> None:
+        """Open-boundary microfluidic washout maintaining steady budding density."""
+        n = self.n_cells
+        if n <= 0:
+            return
+        xs = self.x[:n]
+        ys = self.y[:n]
+        alive_m = self.alive[:n]
+        n_alive = int(alive_m.sum())
+        if n_alive == 0:
+            return
+
+        wb = getattr(self, "_well_boundary", None)
+        wash = np.zeros(n, dtype=bool)
+        target = float(self._chemostat_target)
+
+        if wb is None:
+            # 1. Cells pushed beyond outer world margin wash out into flow channel
+            m = self._washout_margin
+            out = alive_m & (
+                (xs < -m) | (xs > self.width + m)
+                | (ys < -m) | (ys > self.height + m)
+            )
+            wash |= out
+
+            # 2. Above chemostat target, microfluidic laminar media flow sweeps out:
+            #    (a) cells drifting across the open outer world boundary, and
+            #    (b) excess cells pushed out of over-packed microcolony margins into
+            #        the overhead laminar flow (as in a microfluidic monolayer trap),
+            # preserving crisp non-overlapping colonies across the entire 10x & 100x FOV!
+            if n_alive > target:
+                excess = (n_alive - target) / max(target, 1.0)
+                cx_w, cy_w = self.width * 0.5, self.height * 0.5
+                dx = xs - cx_w
+                dy = ys - cy_w
+                dist = np.hypot(dx, dy)
+                d_edge = np.minimum(
+                    np.minimum(xs, self.width - xs),
+                    np.minimum(ys, self.height - ys),
+                )
+                periph_band = 0.16 * min(self.width, self.height)
+                in_band = alive_m & (~wash) & (d_edge < periph_band)
+                if np.any(in_band):
+                    b_idx = np.flatnonzero(in_band)
+                    inv_d = 1.0 / np.maximum(dist[b_idx], 1e-4)
+                    band_w = 1.0 - np.clip(d_edge[b_idx] / periph_band, 0.0, 1.0)
+                    drift = np.minimum(4.0, (0.7 + 2.8 * excess) * band_w * max(dt_eff, 0.25))
+                    self.x[b_idx] += dx[b_idx] * inv_d * drift
+                    self.y[b_idx] += dy[b_idx] * inv_d * drift
+                    exited = (
+                        (self.x[b_idx] < 2.0) | (self.x[b_idx] > self.width - 2.0)
+                        | (self.y[b_idx] < 2.0) | (self.y[b_idx] > self.height - 2.0)
+                    )
+                    wash[b_idx[exited]] = True
+
+                # Microfluidic monolayer-trap washout: preferentially lift off excess
+                # cells from the most crowded colonies (highest local neighbor count)
+                # or near the outer border so neither the center nor edges pile up!
+                rem_idx = np.flatnonzero(alive_m & ~wash)
+                rem_alive = len(rem_idx)
+                if rem_alive > target * 1.03:
+                    pts = np.column_stack([self.x[rem_idx], self.y[rem_idx]])
+                    tree = cKDTree(pts)
+                    nbrs = tree.query_ball_point(pts, r=11.0, return_length=True) - 1
+                    # Preserve authentic 15-35 cell microcolonies in the central 100x FOV;
+                    # preferentially wash out outer-margin cells and only shed excess G1
+                    # daughters from truly over-jammed cores (nbrs > 11).
+                    is_g1 = (self.phase[rem_idx] == self.PHASE_G1).astype(np.float64)
+                    edge_bias = np.clip(1.0 - d_edge[rem_idx] / (0.28 * min(self.width, self.height)), 0.0, 1.0)
+                    score = (
+                        np.maximum(0.0, nbrs.astype(np.float64) - 11.0) * 1.6
+                        + 6.0 * edge_bias
+                        + 0.8 * is_g1
+                        + self.rng.uniform(0.0, 1.0, rem_alive)
+                    )
+                    order = rem_idx[np.argsort(-score)]
+                    n_need = min(len(order) // 3, max(1, int(np.ceil((rem_alive - target) * 0.45))))
+                    wash[order[:n_need]] = True
+        else:
+            # Physical wellplate confinement: keep all cells inside well SDF and
+            # gently dilute only peripheral cells near the well wall above 88% cap
+            well_cap = int(round(self.max_cells * 0.88))
+            if n_alive > well_cap:
+                alive_idx = np.flatnonzero(alive_m)
+                sdf, _, _ = wb.sdf_and_normal(xs[alive_idx], ys[alive_idx])
+                order = alive_idx[np.argsort(-sdf)]
+                n_drop = min(len(order) // 4, max(1, n_alive - well_cap))
+                wash[order[:n_drop]] = True
+
+        if np.any(wash):
+            self._compact_cells(~wash)
+
     def _divide(self, mother_idx: int) -> None:
         """Create a daughter cell seamlessly at the exact pre-scission bud geometry."""
         if self.n_cells >= self.max_cells:
             return
+        self._total_divisions += 1
 
         mx = float(self.x[mother_idx])
         my = float(self.y[mother_idx])
@@ -1079,6 +1227,9 @@ class YeastSim(SimBase):
             },
             "mean_bud_scars": round(mean_scars, 1),
             "max_bud_scars": int(max_scars),
+            "total_divisions": int(self._total_divisions),
+            "total_washed_out": int(self._total_washed_out),
+            "chemostat_mode": bool(self.chemostat_mode),
             "time": round(self._time, 2),
             "positions": [
                 (float(self.x[i]), float(self.y[i]))

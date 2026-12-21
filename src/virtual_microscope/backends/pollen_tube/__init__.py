@@ -1,10 +1,9 @@
 """pollen_tube backend for virtual-microscope.
 
-Apical tip-growth backend — germinating pollen tubes with oscillatory
-extension rate and tip-focused Ca2+ gradient.  Models lily / Arabidopsis
-pollen germination assays (Pierson 1996, Holdaway-Clarke 1997, Cardenas
-2008).  v1: free growth + oscillation + Perfusion drug coupling
-(latrunculin-B, BAPTA-AM).
+Continuous staggered-germination apical tip-growth backend — pollen grains
+germinate asynchronously with oscillatory extension rate, tip-focused Ca2+
+gradient, cytoplasmic reverse-fountain organelle streaming, and realistic
+long-horizon tube senescence / osmotic burst turnover.
 """
 
 from pathlib import Path
@@ -15,53 +14,57 @@ from virtual_microscope._init_standard import load_cfg
 
 BACKEND_INFO = {
     "description": (
-        "8-15 germinating pollen tubes growing from grains at the left "
-        "edge of the FOV.  Each tube extends along its heading at an "
-        "oscillatory rate (period ~25 steps, amplitude +/-55%); tip "
-        "[Ca2+] oscillates at the same period and leads growth by ~90 "
-        "deg.  Latrunculin-B (Perfusion=Drug) stalls growth; BAPTA-AM "
-        "(Perfusion=Drug_B) flattens the Ca2+ oscillation and dims the "
-        "tip gradient."
+        "Continuous staggered-germination pollen tube assay (~10 cycling pollen "
+        "grains plus dormant ungerminated grains on agar). Dormant grains "
+        "germinate asynchronously over time while growing tubes extend along "
+        "undulating headings at an oscillatory rate (period ~25 steps, amplitude "
+        "+/-55%) with reverse-fountain cytoplasmic streaming, callose plugs, and "
+        "tip-focused [Ca2+] leading growth by ~90 deg. Mature tubes that exit "
+        "off-screen or undergo osmotic tip burst smoothly senesce and turn over "
+        "as dormant grains germinate, sustaining active tip growth indefinitely."
     ),
     "channels": ["brightfield", "calcium"],
-    "continuous": False,
+    "continuous": True,
     "extra_devices": ["Perfusion"],
-    "specimen": "Germinating pollen tubes (in vitro tip-growth assay)",
-    "modality": "Brightfield + GCaMP-like tip Ca2+ fluorescence",
+    "specimen": "Germinating pollen tubes (continuous in vitro tip-growth assay)",
+    "modality": "Brightfield (DIC / oblique) + GCaMP-like tip Ca2+ fluorescence",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "Acquire a 30-100 frame timelapse at 10x or 20x.  Detect tip "
-        "positions per frame (calcium channel — bright Gaussian at tip — "
-        "is the clean readout); link nearest-neighbour to track each tube. "
-        "Per-tube quantities of interest:\n"
-        "  - extension rate dL/dt (px/step)\n"
-        "  - oscillation period (autocorrelation of dL/dt or tip-Ca peak)\n"
-        "  - tip Ca2+ peak vs shaft baseline (gradient strength)\n"
-        "  - drug response: % growth-rate reduction under Perfusion=Drug, "
-        "    oscillation suppression under Perfusion=Drug_B."
+        "Run continuous timelapses at 10x or 20x across short or long horizons "
+        "(30-300+ steps). Detect active tips per frame in the calcium channel "
+        "(bright oscillating apical dome) and link nearest-neighbour trajectories "
+        "to quantify:\n"
+        "  - oscillatory extension rate dL/dt (px/step) and cycle period\n"
+        "  - tip Ca2+ phase lead (~90 deg ahead of growth rate) and gradient decay\n"
+        "  - staggered germination onset timing and mature tube burst/turnover\n"
+        "  - pharmacology via Perfusion: Drug (latrunculin-B) stalls extension, "
+        "    Drug_B (BAPTA-AM) flattens tip Ca2+ oscillations, Fast accelerates "
+        "    hypo-osmotic tip burst & turnover, Wash restores baseline growth."
     ),
     "device_effects": {
         "Perfusion": (
             "Drug (latrunculin-B): tip extension scales to 0.05x base rate (near-stall); "
             "Drug_B (BAPTA-AM): tip Ca2+ gradient flattens (oscillation amp -> 0, peak -> 0.35x); "
-            "Off/Slow/Medium/Fast/Wash: drug cleared / not active."
+            "Fast (hypo-osmotic flow): elevates osmotic tip-burst rate & turnover on mature tubes; "
+            "Off/Slow/Medium/Wash: drug cleared / baseline physiological growth."
         ),
     },
     "key_parameters": {
-        "n_tubes": "Number of pollen tubes (default 10)",
+        "n_tubes": "Number of cycling pollen tube slots (default 10)",
         "base_growth_rate_px": "Mean tip extension per step in world px (default 1.4)",
         "oscillation_period_steps": "Cycle period (default 25)",
         "oscillation_amplitude": "+/- fraction of base rate (default 0.55)",
         "tube_width_px": "Tube diameter in world px (default 7.5)",
         "ca_decay_length_px": "Tip-gradient e-folding distance (default 12)",
         "ca_phase_lead": "Tip-Ca leads growth by this radians (default pi/2)",
+        "continuous": "Run continuous staggered-germination & turnover mode (default True)",
         "seed": "RNG seed",
     },
 }
 
 
 def create_sim(n_tubes: int = 10, seed: int = 42, **kwargs) -> PollenTubeSim:
-    """Create a pollen-tube simulation."""
+    """Create a continuous pollen-tube simulation."""
     return PollenTubeSim(n_tubes=n_tubes, seed=seed, **kwargs)
 
 

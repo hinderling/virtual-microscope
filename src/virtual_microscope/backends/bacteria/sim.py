@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
+from scipy.spatial import cKDTree
 
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.image_utils import vignette_map
@@ -55,6 +56,7 @@ class BacteriaSim(SimBase):
         fixed_dt: float = 0.0,
         internal_scale: int = 4,
         boundary_mode: str = "reflect",
+        chemostat_mode: bool = True,
     ):
         super().__init__(
             width=world_size, height=world_size,
@@ -76,7 +78,12 @@ class BacteriaSim(SimBase):
         self.mean_run_duration = 1.0  # seconds
         self.mean_tumble_duration = 0.1
         self.division_time = 20.0     # mean seconds between divisions
-        self.max_cells = 2000         # cap to prevent runaway growth
+        self.max_cells = 2000         # hard safety ceiling
+        self.chemostat_mode = bool(chemostat_mode)
+        self._chemostat_target = max(240, int(round(360 * (world_size / 512.0) ** 2)))
+        self._washout_margin = 10.0
+        self._total_divisions = 0
+        self._total_washed_out = 0
 
         # ── Bacteria state arrays ──
         # Place ~35% of initial cells in a natural starter microcluster near the
@@ -523,13 +530,21 @@ class BacteriaSim(SimBase):
         th = self.theta[idx].copy()
 
         for _ in range(iterations):
-            # Pairwise center distance cull (fast for n <= 600)
-            dx_c = px[None, :] - px[:, None]
-            dy_c = py[None, :] - py[:, None]
-            d2_c = dx_c * dx_c + dy_c * dy_c
-            iu, ju = np.where((d2_c < cutoff2) & (np.triu(np.ones((n, n), dtype=bool), k=1)))
-            if len(iu) == 0:
-                break
+            # Pairwise center distance cull (KD-tree for n > 120 -> O(n log n)!)
+            if n > 120:
+                tree = cKDTree(np.column_stack([px, py]))
+                pairs = tree.query_pairs(max_reach, output_type="ndarray")
+                if len(pairs) == 0:
+                    break
+                iu = pairs[:, 0]
+                ju = pairs[:, 1]
+            else:
+                dx_c = px[None, :] - px[:, None]
+                dy_c = py[None, :] - py[:, None]
+                d2_c = dx_c * dx_c + dy_c * dy_c
+                iu, ju = np.where((d2_c < cutoff2) & (np.triu(np.ones((n, n), dtype=bool), k=1)))
+                if len(iu) == 0:
+                    break
 
             # Segment endpoints for pairs (iu, ju):
             # P_i(s) = p_i + s * u_i, s in [-h_i, +h_i]
@@ -635,8 +650,13 @@ class BacteriaSim(SimBase):
             py += np.clip(acc_y, -0.8, 0.8)
             th += np.clip(acc_th, -0.15, 0.15)
 
-        self.x[idx] = np.clip(px, 2.0, self.width - 2.0)
-        self.y[idx] = np.clip(py, 2.0, self.height - 2.0)
+        if self.chemostat_mode and getattr(self, "_well_boundary", None) is None:
+            pad = self._washout_margin + 6.0
+            self.x[idx] = np.clip(px, -pad, self.width + pad)
+            self.y[idx] = np.clip(py, -pad, self.height + pad)
+        else:
+            self.x[idx] = np.clip(px, 2.0, self.width - 2.0)
+            self.y[idx] = np.clip(py, 2.0, self.height - 2.0)
         self.theta[idx] = th
 
     # ── Dynamics ──
@@ -747,8 +767,9 @@ class BacteriaSim(SimBase):
                 self.mean_run_duration, count
             )
 
-        # ── Boundary handling ──
+        # ── Boundary handling (open-boundary microfluidic outflow when chemostat active) ──
         wb = getattr(self, "_well_boundary", None)
+        washed_mask = np.zeros(len(self.x), dtype=bool)
         if wb is not None:
             nx_a, ny_a, th_a, _ = wb.reflect_headings(
                 self.x[alive], self.y[alive], self.theta[alive], margin=6.0
@@ -764,14 +785,39 @@ class BacteriaSim(SimBase):
             mask_hi_x = alive & (self.x >= self.width)
             mask_lo_y = alive & (self.y < 0)
             mask_hi_y = alive & (self.y >= self.height)
-            self.x[mask_lo_x] = -self.x[mask_lo_x]
-            self.x[mask_hi_x] = 2 * self.width - self.x[mask_hi_x] - 1
-            self.y[mask_lo_y] = -self.y[mask_lo_y]
-            self.y[mask_hi_y] = 2 * self.height - self.y[mask_hi_y] - 1
-            self.x[alive] = np.clip(self.x[alive], 0.0, self.width - 1.0)
-            self.y[alive] = np.clip(self.y[alive], 0.0, self.height - 1.0)
-            self.theta[mask_lo_x | mask_hi_x] = np.pi - self.theta[mask_lo_x | mask_hi_x]
-            self.theta[mask_lo_y | mask_hi_y] = -self.theta[mask_lo_y | mask_hi_y]
+            at_edge = mask_lo_x | mask_hi_x | mask_lo_y | mask_hi_y
+
+            n_alive_now = int(alive.sum())
+            if self.chemostat_mode and (not self.colony_mode) and at_edge.any():
+                target = float(self._chemostat_target)
+                outflow_p = float(np.clip((n_alive_now - 0.72 * target) / (0.35 * target), 0.0, 1.0))
+                if outflow_p > 0.0:
+                    edge_idx = np.flatnonzero(at_edge)
+                    wash_hits = self.rng.random(len(edge_idx)) < outflow_p
+                    if np.any(wash_hits):
+                        washed_mask[edge_idx[wash_hits]] = True
+
+            reflect_lo_x = mask_lo_x & ~washed_mask
+            reflect_hi_x = mask_hi_x & ~washed_mask
+            reflect_lo_y = mask_lo_y & ~washed_mask
+            reflect_hi_y = mask_hi_y & ~washed_mask
+            if self.colony_mode and self.chemostat_mode:
+                # In colony mode, let steric expansion carry outer cells past edge to washout
+                pass
+            else:
+                self.x[reflect_lo_x] = -self.x[reflect_lo_x]
+                self.x[reflect_hi_x] = 2 * self.width - self.x[reflect_hi_x] - 1
+                self.y[reflect_lo_y] = -self.y[reflect_lo_y]
+                self.y[reflect_hi_y] = 2 * self.height - self.y[reflect_hi_y] - 1
+                keep_alive = alive & ~washed_mask
+                self.x[keep_alive] = np.clip(self.x[keep_alive], 0.0, self.width - 1.0)
+                self.y[keep_alive] = np.clip(self.y[keep_alive], 0.0, self.height - 1.0)
+                self.theta[reflect_lo_x | reflect_hi_x] = np.pi - self.theta[reflect_lo_x | reflect_hi_x]
+                self.theta[reflect_lo_y | reflect_hi_y] = -self.theta[reflect_lo_y | reflect_hi_y]
+
+        if np.any(washed_mask):
+            self._remove_cells(~washed_mask)
+            alive = self.alive
 
         # ── Colony adhesion ──
         if self.colony_mode:
@@ -780,16 +826,25 @@ class BacteriaSim(SimBase):
         # ── Smooth cell division (rate scaled by temperature & local crowding) ──
         n_alive = int(alive.sum())
         if n_alive < self.max_cells and growth_factor > 0:
-            # Smooth carrying-capacity logistic factor prevents late-stage explosions
-            cap_factor = max(0.08, 1.0 - (n_alive / float(self.max_cells)) ** 2)
-            # In packed agarose-pad microcolonies, interior cells slow growth slightly
-            # due to local nutrient depletion / mechanical compression (contact inhibition)
+            # In open-boundary chemostat mode, interior cells keep dividing vigorously
+            # while peripheral outflow balances population size.
+            if self.chemostat_mode:
+                cap_factor = max(0.55, 1.0 - 0.45 * (n_alive / float(self.max_cells)) ** 2)
+            else:
+                cap_factor = max(0.08, 1.0 - (n_alive / float(self.max_cells)) ** 2)
             if self.colony_mode and n_alive > 24:
                 a_idx = np.flatnonzero(alive)
-                dx_g = self.x[a_idx][:, None] - self.x[a_idx][None, :]
-                dy_g = self.y[a_idx][:, None] - self.y[a_idx][None, :]
-                nbrs = np.sum((dx_g * dx_g + dy_g * dy_g) < 36.0, axis=1) - 1
-                crowd_scale = np.clip(1.0 / (1.0 + 0.08 * np.maximum(nbrs - 3, 0)), 0.35, 1.0)
+                if n_alive > 120:
+                    tree_g = cKDTree(np.column_stack([self.x[a_idx], self.y[a_idx]]))
+                    nbrs = tree_g.query_ball_point(
+                        np.column_stack([self.x[a_idx], self.y[a_idx]]),
+                        r=6.0, return_length=True,
+                    ) - 1
+                else:
+                    dx_g = self.x[a_idx][:, None] - self.x[a_idx][None, :]
+                    dy_g = self.y[a_idx][:, None] - self.y[a_idx][None, :]
+                    nbrs = np.sum((dx_g * dx_g + dy_g * dy_g) < 36.0, axis=1) - 1
+                crowd_scale = np.clip(1.0 / (1.0 + 0.08 * np.maximum(nbrs - 3, 0)), 0.40, 1.0)
                 self.division_timer[a_idx] -= dt * growth_factor * cap_factor * crowd_scale
             else:
                 self.division_timer[alive] -= dt * growth_factor * cap_factor
@@ -811,6 +866,10 @@ class BacteriaSim(SimBase):
         # ── Steric rod-rod packing in colony mode ──
         if self.colony_mode:
             self._relax_colony_sterics(dt=dt, iterations=3)
+
+        # ── Open-boundary microfluidic chemostat outflow & steady-state washout ──
+        if self.chemostat_mode and growth_factor > 0:
+            self._apply_chemostat_outflow(dt)
 
         # ── Antibiotic killing ──
         if len(self._antibiotic_disks) > 0:
@@ -909,6 +968,136 @@ class BacteriaSim(SimBase):
             "colony_sizes": sorted(counts.tolist(), reverse=True),
         }
 
+    def _remove_cells(self, keep_mask: np.ndarray) -> None:
+        """Compact all per-cell arrays to drop washed-out cells cleanly."""
+        n_drop = int(np.count_nonzero(~keep_mask))
+        if n_drop <= 0:
+            return
+        self.x = self.x[keep_mask]
+        self.y = self.y[keep_mask]
+        self.theta = self.theta[keep_mask]
+        self.is_running = self.is_running[keep_mask]
+        self.run_timer = self.run_timer[keep_mask]
+        self.tumble_timer = self.tumble_timer[keep_mask]
+        self._cycle_duration = self._cycle_duration[keep_mask]
+        self.division_timer = self.division_timer[keep_mask]
+        self.alive = self.alive[keep_mask]
+        self._prev_conc = self._prev_conc[keep_mask]
+        self.size_factor = self.size_factor[keep_mask]
+        self.width_factor = self.width_factor[keep_mask]
+        self._cell_curvature = self._cell_curvature[keep_mask]
+        self._phase_density = self._phase_density[keep_mask]
+        self._gfp_cell_factor = self._gfp_cell_factor[keep_mask]
+        self._dapi_cell_factor = self._dapi_cell_factor[keep_mask]
+        self._dapi_lobe_jitter = self._dapi_lobe_jitter[keep_mask]
+        self._cold_elongation = self._cold_elongation[keep_mask]
+        self._filament_curvature = self._filament_curvature[keep_mask]
+        self.gfp_expression = self.gfp_expression[keep_mask]
+        self.colony_id = self.colony_id[keep_mask]
+        self._total_washed_out += n_drop
+
+    def _apply_chemostat_outflow(self, dt: float) -> None:
+        """Smooth open-boundary microfluidic outflow keeping steady-state density."""
+        n_total = len(self.x)
+        if n_total == 0:
+            return
+        alive_idx = np.flatnonzero(self.alive)
+        n_alive = len(alive_idx)
+        if n_alive == 0:
+            return
+
+        wb = getattr(self, "_well_boundary", None)
+        target = float(self._chemostat_target)
+        wash = np.zeros(n_total, dtype=bool)
+
+        if wb is None:
+            # 1. Any cell pushed beyond the outer world washout margin exits immediately
+            m = self._washout_margin
+            outside_world = (
+                (self.x[alive_idx] < -m)
+                | (self.x[alive_idx] > self.width + m)
+                | (self.y[alive_idx] < -m)
+                | (self.y[alive_idx] > self.height + m)
+            )
+            if np.any(outside_world):
+                wash[alive_idx[outside_world]] = True
+
+            # 2. When population exceeds chemostat target, gentle peripheral laminar flow
+            # carries outermost rim cells away while interior colonies keep dividing!
+            if n_alive > target:
+                excess = (n_alive - target) / max(target, 1.0)
+                cx_w = self.width * 0.5
+                cy_w = self.height * 0.5
+                dx = self.x[alive_idx] - cx_w
+                dy = self.y[alive_idx] - cy_w
+                dist = np.hypot(dx, dy)
+
+                if self.colony_mode:
+                    # Microfluidic growth-trap perimeter: outermost ~15% rim cells
+                    # smoothly drift outward under laminar shear and wash out
+                    q_cut = max(70.0, 100.0 * (target / float(n_alive)))
+                    r_rim = float(np.percentile(dist, min(96.0, q_cut)))
+                    rim = (dist >= r_rim) & (~outside_world)
+                    if np.any(rim):
+                        rim_idx = alive_idx[rim]
+                        inv_d = 1.0 / np.maximum(dist[rim], 1e-4)
+                        drift = min(2.8, (0.45 + 2.2 * excess) * dt)
+                        self.x[rim_idx] += dx[rim] * inv_d * drift
+                        self.y[rim_idx] += dy[rim] * inv_d * drift
+                        # Cells swept past trap outflow boundary wash into flow channel
+                        r_exit = max(r_rim + 4.5, 36.0)
+                        new_dist = np.hypot(self.x[rim_idx] - cx_w, self.y[rim_idx] - cy_w)
+                        p_wash = np.clip((new_dist - r_rim) / max(r_exit - r_rim, 2.0), 0.0, 1.0) * min(0.85, (0.28 + 0.90 * excess) * min(dt, 1.5))
+                        wash[rim_idx[self.rng.random(len(rim_idx)) < p_wash]] = True
+                else:
+                    # Planktonic chemostat: smooth radial laminar outflow in outer periphery
+                    # keeps steady-state density near target even at 37C rapid doubling!
+                    d_edge = np.minimum(
+                        np.minimum(self.x[alive_idx], self.width - self.x[alive_idx]),
+                        np.minimum(self.y[alive_idx], self.height - self.y[alive_idx]),
+                    )
+                    periph_band = 0.34 * min(self.width, self.height)
+                    in_band = (d_edge < periph_band) & (~outside_world)
+                    if np.any(in_band):
+                        b_idx = alive_idx[in_band]
+                        inv_d = 1.0 / np.maximum(dist[in_band], 1e-4)
+                        band_w = 1.0 - d_edge[in_band] / periph_band
+                        drift = np.minimum(9.0, (1.5 + 5.5 * excess) * band_w * dt)
+                        self.x[b_idx] += dx[in_band] * inv_d * drift
+                        self.y[b_idx] += dy[in_band] * inv_d * drift
+                        exited = (
+                            (self.x[b_idx] < 4.0)
+                            | (self.x[b_idx] > self.width - 4.0)
+                            | (self.y[b_idx] < 4.0)
+                            | (self.y[b_idx] > self.height - 4.0)
+                        )
+                        if np.any(exited):
+                            wash[b_idx[exited]] = True
+                    # Smooth dilution washout of peripheral cells near outer border if still above target
+                    rem_alive = int(np.count_nonzero(self.alive & ~wash))
+                    if rem_alive > target * 1.05:
+                        rem_idx = np.flatnonzero(self.alive & ~wash)
+                        d_edge_rem = np.minimum(
+                            np.minimum(self.x[rem_idx], self.width - self.x[rem_idx]),
+                            np.minimum(self.y[rem_idx], self.height - self.y[rem_idx]),
+                        )
+                        order = rem_idx[np.argsort(d_edge_rem)]
+                        n_drop = min(len(order) // 3, max(1, int(np.ceil((rem_alive - target) * 0.45))))
+                        wash[order[:n_drop]] = True
+        else:
+            # Inside a confined physical well: keep all cells strictly inside well SDF,
+            # and gently dilute oldest peripheral cells near the wall only near cap
+            well_target = min(float(self.max_cells) * 0.85, target * 2.2)
+            if n_alive > well_target:
+                excess = (n_alive - well_target) / max(well_target, 1.0)
+                sdf, _, _ = wb.sdf_and_normal(self.x[alive_idx], self.y[alive_idx])
+                order = np.argsort(-sdf)  # closest to well wall first
+                n_drop = min(len(order) // 4, max(1, int(np.ceil(excess * n_alive * 0.35))))
+                wash[alive_idx[order[:n_drop]]] = True
+
+        if np.any(wash):
+            self._remove_cells(~wash)
+
     def _divide(self, i: int):
         """Seamlessly split parent rod i into two aligned daughter rods in place.
 
@@ -917,8 +1106,8 @@ class BacteriaSim(SimBase):
         (x - 0.5*L_birth*u, y - 0.5*L_birth*u) and (x + 0.5*L_birth*u, ...).
         Zero geometric jump or popping!
         """
-        if len(self.x) >= self.max_cells:
-            # Reset timer even if capped
+        if int(self.alive.sum()) >= self.max_cells:
+            # Reset timer even if at hard safety ceiling
             new_dur = float(np.clip(
                 self.rng.normal(self.division_time, 0.15 * self.division_time),
                 0.55 * self.division_time, 1.65 * self.division_time,
@@ -926,6 +1115,7 @@ class BacteriaSim(SimBase):
             self._cycle_duration[i] = new_dur
             self.division_timer[i] = new_dur
             return
+        self._total_divisions += 1
 
         angle = float(self.theta[i])
         cos_a = np.cos(angle)
@@ -1305,7 +1495,10 @@ class BacteriaSim(SimBase):
             "positions": positions.tolist() if len(positions) > 0 else [],
             "mean_speed": round(float(self.run_speed), 1),
             "time": round(self._time, 2),
-            "n_total_ever": len(self.x),
+            "n_total_ever": int(len(self.x) + self._total_washed_out),
+            "total_divisions": int(self._total_divisions),
+            "total_washed_out": int(self._total_washed_out),
+            "chemostat_mode": bool(self.chemostat_mode),
             "mean_size_factor": round(float(self.size_factor[alive_mask].mean()), 3) if alive_mask.any() else 1.0,
             "size_std": round(float(self.size_factor[alive_mask].std()), 3) if alive_mask.any() else 0.0,
         }
