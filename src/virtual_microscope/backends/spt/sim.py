@@ -51,14 +51,14 @@ class SPTSim(SimBase):
     PX_SCALE = 0.1  # µm per world pixel
 
     # Optical & camera constants (calibrated to 100x NA 1.49 EMCCD/sCMOS SPT)
-    _EVAN_DEPTH_UM = 0.13      # TIRF evanescent penetration depth (~130 nm)
-    _DARK_OFFSET = 10.0        # Camera baseline pedestal (ADU), >4.5 sigma above 0 (no zero-clip cliff)
-    _BG_WIDEFIELD = 58.0       # Diffuse cytosolic/unbound background at exp=50, int=1
-    _BG_TIRF = 7.5             # Thin basal-slice background at exp=50, int=1
-    _READ_STD_WF = 2.2         # EMCCD/sCMOS read noise std (ADU)
-    _READ_STD_TIRF = 1.85
-    _SHOT_GAIN_WF = 0.85       # Photon shot noise gain (EMCCD/sCMOS)
-    _SHOT_GAIN_TIRF = 0.72
+    _EVAN_DEPTH_UM = 0.14      # TIRF evanescent penetration depth (~140 nm)
+    _DARK_OFFSET = 11.0        # Camera baseline pedestal (ADU), >4.5 sigma above 0 (no zero-clip cliff)
+    _BG_WIDEFIELD = 56.0       # Diffuse cytosolic/unbound background at exp=50, int=1
+    _BG_TIRF = 11.5            # Thin basal-slice evanescent autofluorescence at exp=50, int=1
+    _READ_STD_WF = 2.6         # EMCCD/sCMOS read noise std (ADU)
+    _READ_STD_TIRF = 2.4
+    _SHOT_GAIN_WF = 0.90       # Photon shot noise gain (EMCCD/sCMOS)
+    _SHOT_GAIN_TIRF = 0.85
 
     def __init__(
         self,
@@ -156,8 +156,8 @@ class SPTSim(SimBase):
 
         # Lognormal emitter photon budget (dipole orientation, dye lot, oligomerization)
         self._intensity = np.clip(
-            self._noise_rng.lognormal(mean=0.10, sigma=0.46, size=self.n_total),
-            0.38, 4.2,
+            self._noise_rng.lognormal(mean=0.05, sigma=0.44, size=self.n_total),
+            0.35, 2.8,
         ).astype(np.float64)
 
         # True physical axial height above coverslip (µm) for membrane particles:
@@ -174,15 +174,13 @@ class SPTSim(SimBase):
         self._px_prev = self._px.copy()
         self._py_prev = self._py.copy()
 
-        # ── Out-of-focus cytosolic / solution diffusing fluorophores ────────
-        # Real widefield epifluorescence excites unbound cytosolic/solution
-        # fluorophores at z ∈ [0.30, 1.85] µm above the coverslip; they appear
-        # as soft, dimmer, wider out-of-focus halos in widefield (mode 0) and
-        # vanish exponentially under TIRF evanescent sectioning (mode 1).
-        self._n_solution = max(28, int(self.n_total * 0.9))
+        # Out-of-focus cytosolic / solution diffusing fluorophores (continuum from
+        # ~0.18 µm juxta-membrane into deep cytosol up to 1.80 µm):
+        # Gives subtle dim near-evanescent emitters in TIRF & rich defocused bokeh in WF!
+        self._n_solution = max(36, int(self.n_total * 1.15))
         self._sol_x = self._bg_rng.uniform(2.0, world_size - 2.0, self._n_solution).astype(np.float64)
         self._sol_y = self._bg_rng.uniform(2.0, world_size - 2.0, self._n_solution).astype(np.float64)
-        self._sol_z = self._bg_rng.uniform(0.32, 1.80, self._n_solution).astype(np.float64)
+        self._sol_z = self._bg_rng.uniform(0.18, 1.80, self._n_solution).astype(np.float64)
         self._sol_x_prev = self._sol_x.copy()
         self._sol_y_prev = self._sol_y.copy()
         self._sol_intensity = np.clip(
@@ -198,8 +196,8 @@ class SPTSim(SimBase):
         self._debris_x = self._noise_rng.uniform(4.0, self.width - 4.0, n_debris).astype(np.float64)
         self._debris_y = self._noise_rng.uniform(4.0, self.height - 4.0, n_debris).astype(np.float64)
         self._debris_intensity = np.clip(
-            self._noise_rng.lognormal(mean=0.25, sigma=0.62, size=n_debris),
-            0.45, 3.8,
+            self._noise_rng.lognormal(mean=0.12, sigma=0.52, size=n_debris),
+            0.40, 2.35,
         ).astype(np.float64)
         self._debris_width = self._noise_rng.uniform(1.08, 1.45, n_debris).astype(np.float64)
         self._debris_bleach = np.ones(n_debris, dtype=np.float32)
@@ -410,20 +408,18 @@ class SPTSim(SimBase):
             # Normalize center peak near ~1.08 so average across FOV is ~0.92
             illum *= 1.08
         else:
-            # TIRF: off-center Gaussian laser beam + subtle evanescent propagation gradient + coherent fringes
+            # TIRF: off-center Gaussian laser beam + subtle evanescent propagation gradient
             cx, cy = self._tirf_hotspot
             r2 = (xn - cx) ** 2 + (yn - cy) ** 2
-            gauss = np.exp(-0.34 * r2).astype(np.float32)
+            gauss = np.exp(-0.58 * r2).astype(np.float32)
             ca = float(np.cos(self._tirf_fringe_angle))
             sa = float(np.sin(self._tirf_fringe_angle))
             u = xn * ca + yn * sa
-            # Gentle directional evanescent-wave attenuation across the FOV (~7%)
-            evan_grad = (1.0 - 0.07 * u).astype(np.float32)
-            # Slightly curved interference fringe phase (subtle ~3.4% modulation)
+            evan_grad = (1.0 - 0.06 * u).astype(np.float32)
             fringes = (
-                1.0 + 0.034 * np.sin(2.0 * np.pi * 4.5 * (u + 0.12 * r2) + self._tirf_fringe_phase)
+                1.0 + 0.022 * np.sin(2.0 * np.pi * 4.2 * (u + 0.10 * r2) + self._tirf_fringe_phase)
             ).astype(np.float32)
-            illum = gauss * evan_grad * fringes * 1.12
+            illum = gauss * evan_grad * fringes * 1.18
 
         self._illum_cache[key] = illum
         return illum
@@ -531,13 +527,14 @@ class SPTSim(SimBase):
             psf = (np.float32(1.0) - rw) * core + rw * ring
             buf[y0:y1, x0:x1] += np.float32(peak) * psf
         else:
-            # Crisp in-focus Airy approximation: Gaussian core + delicate 1st Airy ring
-            # 1st Airy dark ring around r ≈ 2.6*sigma, 1st bright ring around r ≈ 3.3*sigma
+            # Physically calibrated 1st Airy diffraction ring (I_ring / I_0 ≈ 0.0175 for circular aperture!)
+            # Softly capped so bright coverslip fiducials never show cartoon bullseye rings.
             r = np.sqrt(r2)
             u = r * np.float32(1.0 / sigma)
             core = np.exp(-np.float32(0.5) * u * u)
-            ring = np.float32(0.050) * np.exp(
-                -np.float32(0.5) * ((u - np.float32(3.25)) / np.float32(0.58)) ** 2
+            ring_amp = np.float32(0.016 * min(peak, 260.0) / max(peak, 1e-3))
+            ring = ring_amp * np.exp(
+                -np.float32(0.5) * ((u - np.float32(2.95)) / np.float32(0.46)) ** 2
             )
             buf[y0:y1, x0:x1] += np.float32(peak) * (core + ring)
 
@@ -682,12 +679,13 @@ class SPTSim(SimBase):
         # Defocus slope in viewport pixels per µm of axial offset |z - focal_plane|
         kz = 2.65 * mag_factor
 
-        # Exposure-time fraction of last dynamics step for realistic motion-blur streaks
-        # Short exposure freezes motion; longer exposure integrates smoothly along trajectory.
+        # Exposure-time fraction of last dynamics step for realistic exposure integration:
+        # Brownian random walks broaden the circular PSF isotropically (no rigid dashes!),
+        # while directed motor transport produces a subtle short elongation along its track.
         exp_sec = exp_eff * 1e-3
         dt_ref = max(self._last_dt, 1e-3)
-        blur_frac_brownian = min(1.0, exp_sec / dt_ref)
-        blur_frac_directed = min(1.8, exp_sec / dt_ref)
+        blur_frac_brownian = min(0.35, 0.35 * exp_sec / dt_ref)
+        blur_frac_directed = min(0.42, 0.42 * exp_sec / dt_ref)
 
         # ── 1. Emitter photon buffer (nominal exp=50, int=1 units) ─────────
         emit_buf = np.zeros((out_h, out_w), dtype=np.float32)
@@ -696,7 +694,7 @@ class SPTSim(SimBase):
         z_focal = float(self.focal_plane)
 
         # 1a. Tracked basal-membrane particles (n_free + n_confined + n_directed)
-        amp_base = 295.0 if is_tirf else 185.0
+        amp_base = 285.0 if is_tirf else 185.0
         evan_inv = 1.0 / self._EVAN_DEPTH_UM
 
         for i in range(self.n_total):
@@ -708,13 +706,8 @@ class SPTSim(SimBase):
             if vx1 < -margin_vp or vx1 > out_w + margin_vp or vy1 < -margin_vp or vy1 > out_h + margin_vp:
                 continue
 
-            # Exposure-integrated motion segment ending at current position
             dx_w = self._px[i] - self._px_prev[i]
             dy_w = self._py[i] - self._py_prev[i]
-            bf = blur_frac_directed if self._ptype[i] == 2 else blur_frac_brownian
-            vx0 = vx1 - dx_w * bf * scale_x
-            vy0 = vy1 - dy_w * bf * scale_y
-
             z_i = float(self._pz[i])
             abs_dz = abs((z_tissue + z_i) - z_focal)
             sig0 = base_sigma * float(self._psf_width_mult[i])
@@ -726,15 +719,27 @@ class SPTSim(SimBase):
             else:
                 axial_exc = 1.0
 
-            # Photon-flux-conserving peak scaling under PSF broadening
-            flux_factor = (sig0 / sig_eff) ** 1.85
-            peak = float(self._intensity[i]) * amp_base * axial_exc * flux_factor
-
-            # Subtle 1st Airy diffraction ring on bright in-focus emitters
-            add_airy = (peak > 135.0) and (abs_dz < 0.35)
-            self._splat_motion_streak(
-                emit_buf, vx0, vy0, vx1, vy1, sig_eff, peak, abs_dz, add_airy,
-            )
+            if self._ptype[i] == 2:
+                # Directed transport: subtle exposure streak along track
+                vx0 = vx1 - dx_w * blur_frac_directed * scale_x
+                vy0 = vy1 - dy_w * blur_frac_directed * scale_y
+                flux_factor = (sig0 / sig_eff) ** 1.85
+                peak = float(self._intensity[i]) * amp_base * axial_exc * flux_factor
+                add_airy = (peak > 155.0) and (abs_dz < 0.35)
+                self._splat_motion_streak(
+                    emit_buf, vx0, vy0, vx1, vy1, sig_eff, peak, abs_dz, add_airy,
+                )
+            else:
+                # Brownian / confined diffusion: isotropic random-walk PSF broadening
+                # (keeps diffraction-limited single molecules authentically circular!)
+                dr_vp = float(np.hypot(dx_w * scale_x, dy_w * scale_y)) * blur_frac_brownian
+                sig_mot = min(float(np.hypot(sig_eff, 0.28 * dr_vp)), 26.0)
+                flux_factor = (sig0 / sig_mot) ** 1.80
+                peak = float(self._intensity[i]) * amp_base * axial_exc * flux_factor
+                add_airy = (peak > 155.0) and (abs_dz < 0.35)
+                self._splat_airy_gaussian(
+                    emit_buf, vx1, vy1, sig_mot, peak, abs_dz, add_airy,
+                )
 
         # 1b. Immobile coverslip aggregates / fiducial debris (z = 0 µm)
         debris_amp = 240.0 if is_tirf else 195.0
@@ -781,11 +786,10 @@ class SPTSim(SimBase):
 
             dx_w = self._sol_x[j] - self._sol_x_prev[j]
             dy_w = self._sol_y[j] - self._sol_y_prev[j]
-            vx0 = vx1 - dx_w * blur_frac_brownian * scale_x
-            vy0 = vy1 - dy_w * blur_frac_brownian * scale_y
-            add_airy = (peak > 95.0) and (abs_dz < 0.35)
-            self._splat_motion_streak(
-                emit_buf, vx0, vy0, vx1, vy1, sig_eff, peak, abs_dz, add_airy,
+            dr_vp = float(np.hypot(dx_w * scale_x, dy_w * scale_y)) * blur_frac_brownian
+            sig_mot = min(float(np.hypot(sig_eff, 0.25 * dr_vp)), 26.0)
+            self._splat_airy_gaussian(
+                emit_buf, vx1, vy1, sig_mot, peak, abs_dz, False,
             )
 
         # ── 2. Widefield out-of-focus glow & diffuse autofluorescence bg ───
@@ -876,6 +880,11 @@ class SPTSim(SimBase):
         )
         frame += self._noise_rng.standard_normal((out_h, out_w), dtype=np.float32) * noise_std
 
+        # Soft highlight roll-off above 236 prevents flat clipped top-hat discs on bright fiducials
+        over = np.maximum(frame - np.float32(236.0), np.float32(0.0))
+        frame = np.minimum(frame, np.float32(236.0)) + np.float32(19.0) * (
+            np.float32(1.0) - np.exp(-over / np.float32(36.0))
+        )
         return np.clip(frame, 0.0, 255.0).astype(np.uint8)
 
     def _render_viewport_float(

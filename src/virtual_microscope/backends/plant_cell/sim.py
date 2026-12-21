@@ -190,6 +190,8 @@ class PlantCellSim(SimBase):
         self._plasmolysis_level = 0.0
         self._plasmolysis_target = 0.0
         self._plasmolysis_rate = 0.05
+        # Continuous cytoplasmic streaming (cyclosis) clock
+        self._stream_time = 0.0
 
         # Per-channel OpticalPipelines (compatible with SimBase AO/STED/bleach;
         # fast widefield glow + Köhler vignette + sCMOS shot/read noise run in
@@ -210,6 +212,7 @@ class PlantCellSim(SimBase):
 
         # Caches
         self._viewport_cache: dict = {}
+        self._bf_static_cache: tuple | None = None
         self._direct_viewport_flag: bool = False
 
         # Legacy attribute placeholders
@@ -226,11 +229,11 @@ class PlantCellSim(SimBase):
         od = np.linspace(0.0, _OD_MAX, _LUT_N, dtype=np.float32)[:, None]
         specs = {
             # Warm tungsten-halogen illumination + Lugol's iodine absorption:
-            # luminous golden-honey vacuoles, crisp dark chestnut-amber walls,
-            # rich translucent golden-brown nuclei (matches real onion-iodine BF).
+            # luminous pale golden-cream translucent vacuoles, crisp glassy refractive
+            # double-walls, rich amber-chestnut nuclei & starch plastids.
             "iodine": (
-                np.array([196.0, 234.0, 254.0], dtype=np.float32),
-                np.array([2.20, 1.06, 0.43], dtype=np.float32),
+                np.array([218.0, 242.0, 254.0], dtype=np.float32),
+                np.array([1.72, 0.84, 0.36], dtype=np.float32),
             ),
             # Toluidine Blue O: translucent pale lavender vacuoles, rich blue-violet walls/nuclei
             "toluidine": (
@@ -612,20 +615,36 @@ class PlantCellSim(SimBase):
                     curve = ((1.0 - ts) ** 2) * p0 + 2.0 * (1.0 - ts) * ts * ctrl + (ts ** 2) * p2
                     strands.append(curve.astype(np.float32))
 
-            # Small peripheral clusters of refractive starch granules / plastids
+            # Precompute closed perimeter arc-length table along inner_poly for smooth
+            # cyclosis (cytoplasmic streaming of peripheral plastids/leucoplasts/microsomes)
+            ring = np.vstack([inner, inner[0:1]]).astype(np.float32)
+            seg_d = np.hypot(np.diff(ring[:, 0]), np.diff(ring[:, 1]))
+            ring_s = np.concatenate(([0.0], np.cumsum(seg_d))).astype(np.float32)
+            perim_len = float(ring_s[-1]) if len(ring_s) > 1 else 1.0
+
+            # Streaming cortical organelles (plastids/leucoplasts/vesicles) around cell periphery
+            n_stream = int(rng.integers(8, 15))
+            s_init = rng.uniform(0.0, perim_len, n_stream).astype(np.float32)
+            inward_off = rng.uniform(0.07, 0.22, n_stream).astype(np.float32)
+            org_rad = rng.uniform(0.75, 1.55, n_stream).astype(np.float32)
+            # Occasional slightly larger starch-rich amyloplasts
+            big_mask = rng.random(n_stream) < 0.20
+            org_rad[big_mask] = rng.uniform(1.60, 2.25, int(big_mask.sum())).astype(np.float32)
+            org_od = rng.uniform(0.55, 1.0, n_stream).astype(np.float32)
+            stream_dir = 1.0 if rng.random() < 0.5 else -1.0
+            stream_speed = float(rng.uniform(2.6, 5.0)) * stream_dir
+
+            # Keep legacy static granules populated from initial streaming positions
             granules = []
-            n_clusters = int(rng.choice([0, 1, 1, 2]))
             cent_arr = np.array([cx, cy], dtype=np.float32)
-            for _ in range(n_clusters):
-                v_pt = inner[int(rng.integers(0, len(inner)))]
-                anchor = v_pt + 0.18 * (cent_arr - v_pt)
-                n_g = int(rng.integers(2, 6))
-                for _ in range(n_g):
-                    gx = float(anchor[0] + rng.normal(0.0, 2.8))
-                    gy = float(anchor[1] + rng.normal(0.0, 2.8))
-                    if cv2.pointPolygonTest(inner_cv, (gx, gy), True) > 1.3:
-                        gr = float(rng.uniform(1.0, 2.0))
-                        granules.append((gx, gy, gr))
+            for k in range(min(6, n_stream)):
+                u_s = float(s_init[k])
+                idx_s = int(np.clip(np.searchsorted(ring_s, u_s), 1, len(ring_s) - 1))
+                denom_s = max(float(ring_s[idx_s] - ring_s[idx_s - 1]), 1e-5)
+                a_s = (u_s - float(ring_s[idx_s - 1])) / denom_s
+                pt_b = (1.0 - a_s) * ring[idx_s - 1] + a_s * ring[idx_s]
+                pt_in = pt_b + float(inward_off[k]) * (cent_arr - pt_b)
+                granules.append((float(pt_in[0]), float(pt_in[1]), float(org_rad[k])))
 
             cell["nuc_x"] = float(nuc_x)
             cell["nuc_y"] = float(nuc_y)
@@ -638,13 +657,22 @@ class PlantCellSim(SimBase):
             cell["granules"] = granules
             cell["n_strands"] = len(strands)
             cell["vacuole_clarity"] = float(rng.uniform(0.84, 0.96))
-            cell["vac_od_jitter"] = float(rng.normal(0.0, 0.036))
+            cell["vac_od_jitter"] = float(rng.normal(0.0, 0.032))
             cell["dapi_expr"] = float(np.clip(np.exp(rng.normal(0.0, 0.16)), 0.72, 1.30))
+            cell["plasm_lag"] = float(rng.uniform(0.84, 1.16))
+            cell["ring_pts"] = ring
+            cell["ring_s"] = ring_s
+            cell["perim_len"] = perim_len
+            cell["stream_s0"] = s_init
+            cell["stream_inward"] = inward_off
+            cell["stream_rad"] = org_rad
+            cell["stream_od"] = org_od
+            cell["stream_speed"] = stream_speed
 
-            n_hech = min(8, len(inner))
+            n_hech = min(9, len(inner))
             h_idx = rng.choice(len(inner), size=n_hech, replace=False)
             cell["hechtian_targets"] = [
-                (inner[int(hi)].astype(np.float32), float(rng.uniform(0.55, 1.0)))
+                (inner[int(hi)].astype(np.float32), float(rng.uniform(0.65, 1.0)), int(hi))
                 for hi in h_idx
             ]
 
@@ -672,6 +700,7 @@ class PlantCellSim(SimBase):
                 self._layer2_nuclei.append((nx2, ny2, nr2, nr2 / float(bg_rng.uniform(1.4, 1.75)), c2["angle"]))
 
         self._viewport_cache.clear()
+        self._bf_static_cache = None
 
     # ──────────────────────────────────────────────────────────────────
     # Coordinate & Texture Helpers
@@ -740,14 +769,15 @@ class PlantCellSim(SimBase):
     # Viewport-Native Channel Renderers (Fast & High Optical Realism)
     # ──────────────────────────────────────────────────────────────────
 
-    def _render_bf_viewport(self, x0_w: float, y0_w: float,
-                            fov_w: float, scale: float) -> np.ndarray:
-        """Render brightfield transmitted-light plant epidermis in BGR uint8."""
+    def _get_bf_static_base(self, x0_w: float, y0_w: float, fov_w: float, scale: float):
+        """Cached static BF layers (walls, Layer-2 depth, textures, vignette) for ~6ms live frames."""
         h, w = self.viewport_height, self.viewport_width
-        s_eff = float(scale ** 0.55)
-        plasm = self._plasmolysis_level
+        skey = (round(x0_w, 3), round(y0_w, 3), round(fov_w, 3), w, h, self.staining)
+        cached = self._bf_static_cache
+        if cached is not None and cached[0] == skey:
+            return cached[1]
 
-        # Multi-scale periodic world textures (seamless across stage pan/zoom)
+        s_eff = float(scale ** 0.55)
         tex_fine = self._sample_tile(self._tile_fine, x0_w, y0_w, scale, h, w, period_w=120.0)
         tex_med = self._sample_tile(self._tile_med, x0_w, y0_w, scale, h, w, period_w=200.0)
         tex_coarse = self._sample_tile(self._tile_coarse, x0_w, y0_w, scale, h, w, period_w=320.0)
@@ -793,10 +823,8 @@ class PlantCellSim(SimBase):
         interior_f = interior_u8.astype(np.float32) * (1.0 / 255.0)
         wall_band = 1.0 - interior_f
 
-        # Fast inward distance map from wall for cytoplasmic meniscus & Becke fringe
         dist_in = cv2.distanceTransform((interior_u8 > 127).astype(np.uint8), cv2.DIST_L2, 3)
 
-        # Exact shared cell-wall centerline (bright refractile middle lamella)
         center_u8 = np.zeros((h, w), dtype=np.uint8)
         if vis_edges:
             edge_polys = [self._to_subpx(e, x0_w, y0_w, scale) for e in vis_edges]
@@ -804,114 +832,77 @@ class PlantCellSim(SimBase):
             cv2.polylines(center_u8, edge_polys, False, 255, c_thick, cv2.LINE_AA, shift=_SHIFT)
         center_f = fast_blur(center_u8.astype(np.float32) * (1.0 / 255.0), 0.48 * s_eff)
 
-        # Double-contoured refractive wall profile:
-        #   - crisp dark optical diffraction borders flanking both sides of the wall
-        #   - bright golden-refractile middle lamella core running down the center
-        #   - oblique directional phase-bevel highlight (translucent 3D wall relief)
-        wall_smooth = fast_blur(wall_band, 0.50 * s_eff)
+        wall_smooth = fast_blur(wall_band, 0.45 * s_eff)
         wall_wide = fast_blur(wall_band, 1.8 * s_eff)
         gx = cv2.Sobel(wall_smooth, cv2.CV_32F, 1, 0, ksize=3)
         gy = cv2.Sobel(wall_smooth, cv2.CV_32F, 0, 1, ksize=3)
-        edge_mag = np.clip(np.hypot(gx, gy) * 0.52, 0.0, 1.0)
-        bevel = np.clip((gx * 0.58 + gy * 0.81) * 0.25, -0.15, 0.17)
+        edge_mag = np.clip(np.hypot(gx, gy) * 0.54, 0.0, 1.0)
+        bevel = np.clip((gx * 0.62 + gy * 0.78) * 0.34, -0.24, 0.28)
 
-        wall_mod = 1.0 + 0.18 * tex_med + 0.09 * tex_fine
+        wall_mod = 1.0 + 0.16 * tex_med + 0.08 * tex_fine
         od_wall = (
-            (0.60 * edge_mag + 0.30 * wall_smooth + 0.07 * wall_wide)
+            (0.62 * edge_mag + 0.24 * wall_smooth + 0.05 * wall_wide)
             * wall_mod
-            * (1.0 - 0.62 * center_f)
+            * (1.0 - 0.72 * center_f)
         )
 
-        # Luminous golden refractile middle lamella + inner Becke-line highlight
-        inner_becke = np.exp(-((dist_in - 1.3 * s_eff) / max(0.8, 0.85 * s_eff)) ** 2) * interior_f
-        refract_gain = (
+        inner_becke = np.exp(-((dist_in - 1.35 * s_eff) / max(0.75, 0.80 * s_eff)) ** 2) * interior_f
+        refract_base = (
             1.0
-            + 0.20 * center_f * (0.90 + 0.16 * tex_med)
-            + 0.06 * inner_becke
-            + bevel * (0.80 + 0.30 * wall_wide)
+            + 0.34 * center_f * (0.92 + 0.14 * tex_med)
+            + 0.11 * inner_becke
+            + bevel * (0.95 + 0.35 * wall_wide)
         )
+        l2_gx = cv2.Sobel(l2_blur, cv2.CV_32F, 1, 0, ksize=3)
+        l2_gy = cv2.Sobel(l2_blur, cv2.CV_32F, 0, 1, ksize=3)
+        refract_base += np.clip((l2_gx * 0.6 + l2_gy * 0.8) * 0.32, -0.05, 0.05)
 
-        # ── 3. Vacuole, Cytoplasmic Meniscus, Strands, Starch Granules & Plasmolysis ──
-        vac_jitter = (vac_tint_u8.astype(np.float32) - 128.0) / 1100.0
-        cyto_rim = np.exp(-dist_in / max(1.8, 3.4 * scale)) * interior_f
-
-        od = (
-            0.18
-            + 0.15 * l2_blur
-            + (vac_jitter + 0.028 * tex_coarse + 0.010 * tex_fine) * interior_f
-            + 0.085 * cyto_rim * (1.0 + 0.24 * tex_med)
+        vac_jitter = (vac_tint_u8.astype(np.float32) - 128.0) / 1350.0
+        cyto_rim = np.exp(-dist_in / max(1.8, 3.2 * scale)) * interior_f
+        od_base = (
+            0.095
+            + 0.19 * l2_blur
+            + (vac_jitter + 0.020 * tex_coarse + 0.008 * tex_fine) * interior_f
+            + 0.072 * cyto_rim * (1.0 + 0.22 * tex_med)
             + od_wall
         )
 
-        if plasm > 0.01 and vis_cells:
-            shrink = 1.0 - 0.42 * plasm
-            proto_u8 = np.zeros((h, w), dtype=np.uint8)
-            proto_vac_u8 = np.zeros((h, w), dtype=np.uint8)
-            proto_rim_u8 = np.zeros((h, w), dtype=np.uint8)
-            hech_u8 = np.zeros((h, w), dtype=np.uint8)
-            rim_thick = max(1, int(round(1.1 * s_eff)))
+        if self.staining != "unstained":
+            grad_rng = np.random.default_rng(self._seed + 77771)
+            ga = float(grad_rng.uniform(0.0, 2.0 * np.pi))
+            yy = (np.arange(h, dtype=np.float32) / h - 0.5)[:, None]
+            xx = (np.arange(w, dtype=np.float32) / w - 0.5)[None, :]
+            od_base += 0.050 * (xx * np.cos(ga) + yy * np.sin(ga))
 
-            for c in vis_cells:
-                cent = np.array([c["cx"], c["cy"]], dtype=np.float32)
-                p_shrunk = cent + shrink * (c["inner_poly"] - cent)
-                p_smooth = _chaikin_closed(p_shrunk, iterations=2, ratio=0.25)
-                p_sp = self._to_subpx(p_smooth, x0_w, y0_w, scale)
-                cv2.fillPoly(proto_u8, [p_sp], 255, cv2.LINE_AA, shift=_SHIFT)
-                cv2.polylines(proto_rim_u8, [p_sp], True, 255, rim_thick, cv2.LINE_AA, shift=_SHIFT)
+        # Precompute turgid cytoplasmic strands & chromatin modulation
+        strand_u8 = np.zeros((h, w), dtype=np.uint8)
+        for c in vis_cells:
+            for curve in c["strands"]:
+                sp = self._to_subpx(curve, x0_w, y0_w, scale)
+                cv2.polylines(strand_u8, [sp], False, 255, 1, cv2.LINE_AA, shift=_SHIFT)
+        strand_f = fast_blur(strand_u8.astype(np.float32) * (1.0 / 255.0), 0.45 * s_eff) * interior_f
+        strand_od = 0.105 * strand_f * (0.85 + 0.25 * tex_fine)
+        strand_ref = 0.045 * strand_f
 
-                # Inner vacuole inside retracted protoplast
-                pv_sp = self._to_subpx(cent + 0.80 * (p_smooth - cent), x0_w, y0_w, scale)
-                cv2.fillPoly(proto_vac_u8, [pv_sp], 255, cv2.LINE_AA, shift=_SHIFT)
+        chromatin = (1.0 + 0.22 * tex_fine + 0.14 * np.clip(tex_fine - 0.5, 0.0, 2.0)).astype(np.float32)
+        vig = vignette_map((h, w), strength=0.19, center=(-0.07, -0.05), clip=(0.50, 1.06))
 
-                # Sub-resolution Hechtian membrane tethers (strictly inside cell)
-                n_h = max(3, int(round(plasm * len(c["hechtian_targets"]))))
-                for target_w, frac in c["hechtian_targets"][:n_h]:
-                    p0_w = cent + shrink * (target_w - cent)
-                    p1_w = p0_w + frac * (target_w - p0_w)
-                    q0 = (int(round((p0_w[0] - x0_w) * scale * _SHIFT_MULT)),
-                          int(round((p0_w[1] - y0_w) * scale * _SHIFT_MULT)))
-                    q1 = (int(round((p1_w[0] - x0_w) * scale * _SHIFT_MULT)),
-                          int(round((p1_w[1] - y0_w) * scale * _SHIFT_MULT)))
-                    cv2.line(hech_u8, q0, q1, 255, 1, cv2.LINE_AA, shift=_SHIFT)
+        # Precompute turgid nuclei OD (used directly when plasm <= 0.01)
+        nuc_od_turgid = self._render_bf_nuclei_od(vis_cells, x0_w, y0_w, scale, h, w, s_eff, 0.0, chromatin, interior_f)
 
-            proto_f = fast_blur(proto_u8.astype(np.float32) * (1.0 / 255.0), 0.65 * s_eff)
-            proto_vac_f = fast_blur(proto_vac_u8.astype(np.float32) * (1.0 / 255.0), 0.85 * s_eff)
-            periplasm_f = np.clip(interior_f - proto_f, 0.0, 1.0)
-            rim_f = fast_blur(proto_rim_u8.astype(np.float32) * (1.0 / 255.0), 0.70 * s_eff)
-            hech_f = (hech_u8.astype(np.float32) * (1.0 / 255.0)) * periplasm_f
+        payload = (
+            vis_cells, interior_f, od_base, refract_base,
+            strand_od, strand_ref, chromatin, vig, nuc_od_turgid,
+        )
+        self._bf_static_cache = (skey, payload)
+        return payload
 
-            od += 0.25 * periplasm_f + 0.11 * np.clip(proto_f - proto_vac_f, 0.0, 1.0) + 0.14 * hech_f
-            refract_gain += 0.23 * rim_f * interior_f
-        else:
-            # Turgid state: delicate curved cytoplasmic strands (strictly inside cell!)
-            strand_u8 = np.zeros((h, w), dtype=np.uint8)
-            for c in vis_cells:
-                for curve in c["strands"]:
-                    sp = self._to_subpx(curve, x0_w, y0_w, scale)
-                    cv2.polylines(strand_u8, [sp], False, 255, 1, cv2.LINE_AA, shift=_SHIFT)
-            strand_f = fast_blur(strand_u8.astype(np.float32) * (1.0 / 255.0), 0.45 * s_eff) * interior_f
-            od += 0.115 * strand_f * (0.85 + 0.25 * tex_fine)
-            refract_gain += 0.035 * strand_f
-
-        # Peripheral starch granules / leucoplasts (tiny refractive golden-rimmed beads)
-        if plasm < 0.5 and vis_cells:
-            gran_rim_u8 = np.zeros((h, w), dtype=np.uint8)
-            gran_core_u8 = np.zeros((h, w), dtype=np.uint8)
-            for c in vis_cells:
-                for gx_w, gy_w, gr in c["granules"]:
-                    if x0_w - 8 <= gx_w <= x0_w + fov_w + 8 and y0_w - 8 <= gy_w <= y0_w + fov_w + 8:
-                        px = int(round((gx_w - x0_w) * scale * _SHIFT_MULT))
-                        py = int(round((gy_w - y0_w) * scale * _SHIFT_MULT))
-                        r_out = max(1, int(round(gr * scale * _SHIFT_MULT)))
-                        r_in = max(1, int(round(gr * 0.46 * scale * _SHIFT_MULT)))
-                        cv2.circle(gran_rim_u8, (px, py), r_out, 255, -1, cv2.LINE_AA, shift=_SHIFT)
-                        cv2.circle(gran_core_u8, (px, py), r_in, 255, -1, cv2.LINE_AA, shift=_SHIFT)
-            gran_rim_f = fast_blur(gran_rim_u8.astype(np.float32) * (1.0 / 255.0), 0.38 * s_eff) * interior_f
-            gran_core_f = fast_blur(gran_core_u8.astype(np.float32) * (1.0 / 255.0), 0.32 * s_eff) * interior_f
-            od += 0.48 * np.clip(gran_rim_f - 0.42 * gran_core_f, 0.0, 1.0)
-            refract_gain += 0.16 * gran_core_f
-
-        # ── 4. Translucent Organically Textured Oval Peripheral Nuclei ──
+    def _render_bf_nuclei_od(
+        self, vis_cells, x0_w: float, y0_w: float, scale: float,
+        h: int, w: int, s_eff: float, plasm: float,
+        chromatin: np.ndarray, interior_f: np.ndarray,
+    ) -> np.ndarray:
+        """Render translucent chromatin-textured oval peripheral nuclei OD."""
         nuc_body_u8 = np.zeros((h, w), dtype=np.uint8)
         nuc_rim_u8 = np.zeros((h, w), dtype=np.uint8)
         nucleolus_u8 = np.zeros((h, w), dtype=np.uint8)
@@ -920,7 +911,8 @@ class PlantCellSim(SimBase):
         for c in vis_cells:
             nx, ny = c["nuc_x"], c["nuc_y"]
             if plasm > 0.01:
-                nuc_shrink = 1.0 - 0.50 * plasm
+                p_loc = float(np.clip(plasm * c["plasm_lag"], 0.0, 1.0))
+                nuc_shrink = 1.0 - 0.46 * p_loc
                 nx = c["cx"] + (nx - c["cx"]) * nuc_shrink
                 ny = c["cy"] + (ny - c["cy"]) * nuc_shrink
             px = int(round((nx - x0_w) * scale * _SHIFT_MULT))
@@ -951,27 +943,149 @@ class PlantCellSim(SimBase):
         nuc_dome = fast_blur(nuc_body_u8.astype(np.float32) * (1.0 / 255.0), 0.75 * s_eff)
         nuc_rim = fast_blur(nuc_rim_u8.astype(np.float32) * (1.0 / 255.0), 0.50 * s_eff)
         nucleolus_f = fast_blur(nucleolus_u8.astype(np.float32) * (1.0 / 255.0), 0.45 * s_eff)
+        return (0.42 * nuc_dome * chromatin + 0.24 * nuc_rim + 0.44 * nucleolus_f) * interior_f
 
-        # Gentle fine chromatin stippling inside translucent golden-amber nucleus
-        chromatin = 1.0 + 0.22 * tex_fine + 0.14 * np.clip(tex_fine - 0.5, 0.0, 2.0)
-        od_nuc = (0.38 * nuc_dome * chromatin + 0.24 * nuc_rim + 0.42 * nucleolus_f) * interior_f
-        od += od_nuc
+    def _render_bf_viewport(self, x0_w: float, y0_w: float,
+                            fov_w: float, scale: float) -> np.ndarray:
+        """Render brightfield transmitted-light plant epidermis in BGR uint8."""
+        h, w = self.viewport_height, self.viewport_width
+        s_eff = float(scale ** 0.55)
+        plasm = self._plasmolysis_level
 
-        # Subtle iodine diffusion gradient across the epidermal peel
-        if self.staining != "unstained":
-            grad_rng = np.random.default_rng(self._seed + 77771)
-            ga = float(grad_rng.uniform(0.0, 2.0 * np.pi))
-            yy = (np.arange(h, dtype=np.float32) / h - 0.5)[:, None]
-            xx = (np.arange(w, dtype=np.float32) / w - 0.5)[None, :]
-            od += 0.055 * (xx * np.cos(ga) + yy * np.sin(ga))
+        (
+            vis_cells, interior_f, od_base, refract_base,
+            strand_od, strand_ref, chromatin, vig, nuc_od_turgid,
+        ) = self._get_bf_static_base(x0_w, y0_w, fov_w, scale)
 
-        # ── 5. Fast Beer-Lambert LUT Spectral Transmission + Köhler Vignetting ──
+        od = od_base.copy()
+        refract_gain = refract_base.copy()
+
+        if plasm > 0.01 and vis_cells:
+            proto_u8 = np.zeros((h, w), dtype=np.uint8)
+            proto_vac_u8 = np.zeros((h, w), dtype=np.uint8)
+            proto_rim_u8 = np.zeros((h, w), dtype=np.uint8)
+            hech_u8 = np.zeros((h, w), dtype=np.uint8)
+            rim_thick = max(1, int(round(1.05 * s_eff)))
+
+            for c in vis_cells:
+                p_loc = float(np.clip(plasm * c["plasm_lag"], 0.0, 1.0))
+                shrink = 1.0 - 0.42 * p_loc
+                cent = np.array([c["cx"], c["cy"]], dtype=np.float32)
+                inner_p = c["inner_poly"]
+                # Smooth concave-to-convex plasmolysis: gentle broad pinning near
+                # plasmodesmata / Hechtian anchors (no jagged isolated spikes!)
+                n_v = len(inner_p)
+                pin = np.zeros(n_v, dtype=np.float32)
+                n_h = max(3, int(round(p_loc * len(c["hechtian_targets"]))))
+                pin_amp = 0.14 * p_loc * (1.0 - 0.65 * p_loc)
+                for _tw, _fr, hi in c["hechtian_targets"][:n_h]:
+                    if 0 <= hi < n_v:
+                        pin[hi] = max(pin[hi], pin_amp)
+                        pin[(hi - 1) % n_v] = max(pin[(hi - 1) % n_v], pin_amp * 0.55)
+                        pin[(hi + 1) % n_v] = max(pin[(hi + 1) % n_v], pin_amp * 0.55)
+                v_scale = shrink + pin
+                p_shrunk = cent[None, :] + v_scale[:, None] * (inner_p - cent[None, :])
+                p_smooth = _chaikin_closed(p_shrunk, iterations=2, ratio=0.25)
+                p_sp = self._to_subpx(p_smooth, x0_w, y0_w, scale)
+                cv2.fillPoly(proto_u8, [p_sp], 255, cv2.LINE_AA, shift=_SHIFT)
+                cv2.polylines(proto_rim_u8, [p_sp], True, 255, rim_thick, cv2.LINE_AA, shift=_SHIFT)
+
+                pv_sp = self._to_subpx(cent[None, :] + 0.80 * (p_smooth - cent[None, :]), x0_w, y0_w, scale)
+                cv2.fillPoly(proto_vac_u8, [pv_sp], 255, cv2.LINE_AA, shift=_SHIFT)
+
+                # Fine delicate Hechtian membrane tethers connecting retracted membrane to wall
+                for target_w, frac, hi in c["hechtian_targets"][:n_h]:
+                    loc_s = shrink + (pin[hi] if 0 <= hi < n_v else 0.0)
+                    p0_w = cent + loc_s * (target_w - cent)
+                    p1_w = p0_w + frac * (target_w - p0_w)
+                    q0 = (int(round((p0_w[0] - x0_w) * scale * _SHIFT_MULT)),
+                          int(round((p0_w[1] - y0_w) * scale * _SHIFT_MULT)))
+                    q1 = (int(round((p1_w[0] - x0_w) * scale * _SHIFT_MULT)),
+                          int(round((p1_w[1] - y0_w) * scale * _SHIFT_MULT)))
+                    cv2.line(hech_u8, q0, q1, 255, 1, cv2.LINE_AA, shift=_SHIFT)
+
+            proto_f = fast_blur(proto_u8.astype(np.float32) * (1.0 / 255.0), 0.65 * s_eff)
+            proto_vac_f = fast_blur(proto_vac_u8.astype(np.float32) * (1.0 / 255.0), 0.90 * s_eff)
+            periplasm_f = np.clip(interior_f - proto_f, 0.0, 1.0)
+            rim_f = fast_blur(proto_rim_u8.astype(np.float32) * (1.0 / 255.0), 0.65 * s_eff)
+            hech_f = (hech_u8.astype(np.float32) * (1.0 / 255.0)) * periplasm_f
+
+            pgx = cv2.Sobel(proto_f, cv2.CV_32F, 1, 0, ksize=3)
+            pgy = cv2.Sobel(proto_f, cv2.CV_32F, 0, 1, ksize=3)
+            proto_bevel = np.clip((pgx * 0.62 + pgy * 0.78) * 0.28, -0.18, 0.20) * interior_f
+
+            # Authentic optical contrast: clear hypertonic medium in periplasm,
+            # slightly denser concentrated retracted protoplast with crisp Becke rim
+            od += (
+                0.04 * periplasm_f
+                + 0.095 * proto_f * interior_f
+                + 0.14 * np.clip(proto_f - proto_vac_f, 0.0, 1.0)
+                + 0.24 * rim_f * interior_f
+                + 0.18 * hech_f
+            )
+            refract_gain += 0.16 * rim_f * interior_f + proto_bevel + 0.05 * hech_f
+            od += self._render_bf_nuclei_od(vis_cells, x0_w, y0_w, scale, h, w, s_eff, plasm, chromatin, interior_f)
+        else:
+            od += strand_od + nuc_od_turgid
+            refract_gain += strand_ref
+
+        # Continuous cytoplasmic streaming (cyclosis): translucent iodine-tinted refractive
+        # cortical plastids / amyloplasts gliding smoothly inside the living cell
+        if vis_cells:
+            gran_opl_u8 = np.zeros((h, w), dtype=np.uint8)
+            gran_core_u8 = np.zeros((h, w), dtype=np.uint8)
+            t_st = float(self._stream_time)
+            for c in vis_cells:
+                ring = c["ring_pts"]
+                ring_s = c["ring_s"]
+                perim = c["perim_len"]
+                if perim < 1e-3:
+                    continue
+                s_cur = np.mod(c["stream_s0"] + c["stream_speed"] * t_st, perim)
+                idx_s = np.clip(np.searchsorted(ring_s, s_cur), 1, len(ring_s) - 1)
+                sa = ring_s[idx_s - 1]
+                sb = ring_s[idx_s]
+                alpha = np.clip((s_cur - sa) / np.maximum(sb - sa, 1e-5), 0.0, 1.0)
+                pt_b = (1.0 - alpha[:, None]) * ring[idx_s - 1] + alpha[:, None] * ring[idx_s]
+                cent = np.array([c["cx"], c["cy"]], dtype=np.float32)
+                p_loc = float(np.clip(plasm * c["plasm_lag"], 0.0, 1.0)) if plasm > 0.01 else 0.0
+                proto_shrink = 1.0 - 0.42 * p_loc
+                inw = c["stream_inward"] * (1.0 - 0.30 * p_loc)
+                pt_eff = cent[None, :] + (proto_shrink * (1.0 - inw))[:, None] * (pt_b - cent[None, :])
+
+                px_a = (pt_eff[:, 0] - x0_w) * (scale * _SHIFT_MULT)
+                py_a = (pt_eff[:, 1] - y0_w) * (scale * _SHIFT_MULT)
+                rad_a = c["stream_rad"] * (scale * _SHIFT_MULT)
+                od_a = c["stream_od"]
+
+                vis_m = (
+                    (pt_eff[:, 0] >= x0_w - 8) & (pt_eff[:, 0] <= x0_w + fov_w + 8)
+                    & (pt_eff[:, 1] >= y0_w - 8) & (pt_eff[:, 1] <= y0_w + fov_w + 8)
+                )
+                for pxk, pyk, rk, odk in zip(px_a[vis_m], py_a[vis_m], rad_a[vis_m], od_a[vis_m]):
+                    r_out = max(1, int(round(rk)))
+                    r_in = max(1, int(round(rk * 0.48)))
+                    val = int(np.clip(round(odk * 255.0), 100, 255))
+                    cv2.circle(gran_opl_u8, (int(round(pxk)), int(round(pyk))), r_out, val, -1, cv2.LINE_AA, shift=_SHIFT)
+                    cv2.circle(gran_core_u8, (int(round(pxk)), int(round(pyk))), r_in, val, -1, cv2.LINE_AA, shift=_SHIFT)
+
+            if np.any(gran_opl_u8):
+                g_opl = fast_blur(gran_opl_u8.astype(np.float32) * (1.0 / 255.0), 0.40 * s_eff) * interior_f
+                g_core = fast_blur(gran_core_u8.astype(np.float32) * (1.0 / 255.0), 0.34 * s_eff) * interior_f
+                ggx = cv2.Sobel(g_opl, cv2.CV_32F, 1, 0, ksize=3)
+                ggy = cv2.Sobel(g_opl, cv2.CV_32F, 0, 1, ksize=3)
+                g_bevel = np.clip((ggx * 0.62 + ggy * 0.78) * 0.22, -0.14, 0.14)
+                # Iodine-stained amyloplasts/plastids: translucent warm amber-gold beads
+                # (NOT bright chalk-white bubbles!)
+                od += 0.52 * g_opl - 0.12 * g_core
+                refract_gain += 0.05 * g_core + g_bevel
+
+        # ── Fast Beer-Lambert LUT Spectral Transmission + Köhler Vignetting ──
         lut = self._beer_luts.get(self.staining, self._beer_luts["unstained"])
         if self.staining == "unstained":
             refract_gain = 1.0 + (refract_gain - 1.0) * 1.18
 
         idx = np.clip((od * ((_LUT_N - 1) / _OD_MAX)).astype(np.int32), 0, _LUT_N - 1)
-        vig = vignette_map((h, w), strength=0.19, center=(-0.07, -0.05), clip=(0.50, 1.06))
         gain = refract_gain * vig
         bgr = lut[idx] * gain[:, :, None]
         return np.clip(bgr, 0.0, 255.0).astype(np.uint8)
@@ -1112,16 +1226,16 @@ class PlantCellSim(SimBase):
                     py = int(round((vy - y0_w) * scale * _SHIFT_MULT))
                     cv2.circle(junc_u8, (px, py), j_rad, 255, -1, cv2.LINE_AA, shift=_SHIFT)
 
-        wall_band_f = fast_blur(wall_band, 0.80 * s_eff)
-        core_f = fast_blur(core_u8.astype(np.float32) * (1.0 / 255.0), 0.65 * s_eff)
-        junc_f = fast_blur(junc_u8.astype(np.float32) * (1.0 / 255.0), 1.30 * s_eff)
+        wall_band_f = fast_blur(wall_band, 0.95 * s_eff)
+        core_f = fast_blur(core_u8.astype(np.float32) * (1.0 / 255.0), 0.78 * s_eff)
+        junc_f = fast_blur(junc_u8.astype(np.float32) * (1.0 / 255.0), 1.45 * s_eff)
 
-        wall_tex = np.clip(0.86 + 0.16 * tex_coarse + 0.12 * tex_med + 0.08 * tex_fine, 0.55, 1.30)
+        wall_tex = np.clip(0.84 + 0.18 * tex_coarse + 0.14 * tex_med + 0.08 * tex_fine, 0.52, 1.32)
         base_haze = 4.5 + 1.8 * tex_coarse
         sig = (
             base_haze
-            + (138.0 * core_f + 60.0 * wall_band_f + 30.0 * junc_f) * wall_tex
-            + l2_sig
+            + (125.0 * core_f + 78.0 * wall_band_f + 38.0 * junc_f) * wall_tex
+            + l2_sig * 1.25
         )
 
         # Widefield out-of-focus haze + subtle off-center epi-illumination falloff
@@ -1201,6 +1315,7 @@ class PlantCellSim(SimBase):
             w,
             h,
             round(plasm, 4),
+            round(self._stream_time, 3),
             self.staining,
         )
         cached = self._tx_fields_cache
@@ -1264,7 +1379,7 @@ class PlantCellSim(SimBase):
                 cv2.fillPoly(proto_u8, [p_sp], 255, cv2.LINE_AA, shift=_SHIFT)
                 cv2.polylines(proto_rim_u8, [p_sp], True, 255, rim_thick, cv2.LINE_AA, shift=_SHIFT)
                 n_h = max(3, int(round(plasm * len(c["hechtian_targets"]))))
-                for target_w, frac in c["hechtian_targets"][:n_h]:
+                for target_w, frac, _hi in c["hechtian_targets"][:n_h]:
                     p0_w = cent + shrink * (target_w - cent)
                     p1_w = p0_w + frac * (target_w - p0_w)
                     q0 = (int(round((p0_w[0] - x0_w) * scale * _SHIFT_MULT)),
@@ -1380,6 +1495,7 @@ class PlantCellSim(SimBase):
             self.viewport_width,
             self.viewport_height,
             round(self._plasmolysis_level, 4),
+            round(self._stream_time, 3) if mode == 0 else 0.0,
             self.staining,
         )
         cached = self._viewport_cache.get(cache_key)
@@ -1437,8 +1553,12 @@ class PlantCellSim(SimBase):
         self._plasmolysis_target = 0.0
 
     def step(self, dt: float = 1.0):
-        """Advance plasmolysis/deplasmolysis toward target level (lazy re-render)."""
+        """Advance cytoplasmic streaming (cyclosis) and plasmolysis/deplasmolysis."""
         self._accumulate_z_drift(dt)
+
+        # Continuous cortical cyclosis slows smoothly under hypertonic stress
+        self._stream_time += float(dt) * (1.0 - 0.55 * self._plasmolysis_level)
+        plasm_changed = False
 
         if abs(self._plasmolysis_level - self._plasmolysis_target) > 0.001:
             if self._plasmolysis_level < self._plasmolysis_target:
@@ -1451,7 +1571,14 @@ class PlantCellSim(SimBase):
                     self._plasmolysis_target,
                     self._plasmolysis_level - self._plasmolysis_rate * 0.7 * dt,
                 )
+            plasm_changed = True
+
+        if plasm_changed:
             self._viewport_cache.clear()
+            self._tx_fields_cache = None
+        elif abs(float(dt)) > 1e-6:
+            # Only BF (mode 0) changes with streaming; keep DAPI/CFW cached!
+            self._viewport_cache = {k: v for k, v in self._viewport_cache.items() if k[0] != 0}
             self._tx_fields_cache = None
 
     def update(self, dt: float = 0.016):
@@ -1467,6 +1594,7 @@ class PlantCellSim(SimBase):
             self._tile_coarse = make_periodic_tile(self._TILE_SIZE, sigma_px=11.0, seed=self._seed + 4103)
             self._plasmolysis_level = 0.0
             self._plasmolysis_target = 0.0
+            self._stream_time = 0.0
             self._generate_cells()
 
     def get_ground_truth(self) -> dict:

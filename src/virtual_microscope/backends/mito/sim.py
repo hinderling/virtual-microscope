@@ -39,18 +39,20 @@ from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 
-def _chaikin_smooth(pts: list[tuple[float, float]]) -> np.ndarray:
-    """One-pass Chaikin corner-cutting smoothing keeping endpoints fixed."""
+def _chaikin_smooth(pts: list[tuple[float, float]], passes: int = 2) -> np.ndarray:
+    """Multi-pass Chaikin corner-cutting smoothing keeping endpoints fixed."""
     arr = np.asarray(pts, dtype=np.float32)
-    n = len(arr)
-    if n < 3:
-        return arr
-    out = np.empty((2 * n, 2), dtype=np.float32)
-    out[0] = arr[0]
-    out[-1] = arr[-1]
-    out[1:-1:2] = 0.75 * arr[:-1] + 0.25 * arr[1:]
-    out[2:-1:2] = 0.25 * arr[:-1] + 0.75 * arr[1:]
-    return out
+    for _ in range(passes):
+        n = len(arr)
+        if n < 3:
+            return arr
+        out = np.empty((2 * n, 2), dtype=np.float32)
+        out[0] = arr[0]
+        out[-1] = arr[-1]
+        out[1:-1:2] = 0.75 * arr[:-1] + 0.25 * arr[1:]
+        out[2:-1:2] = 0.25 * arr[:-1] + 0.75 * arr[1:]
+        arr = out
+    return arr
 
 
 def _periodic_noise(shape: tuple[int, int], sigma: float,
@@ -259,20 +261,19 @@ class MitoSim(SimBase):
             dip = arc_dips[idx] * (math.sin(0.5 * math.pi * s_u) ** 0.78)
             radii[j] = r_lin * (1.0 - dip)
 
-        # Light smoothing (small kernel) keeps tips gracefully tapered while
-        # removing mathematical cusps
-        k_rad = np.exp(-0.5 * (np.arange(-3, 4) / 1.15) ** 2)
+        # Smooth organic Gaussian circular smoothing eliminates polygonal corners
+        # while preserving sweeping concave stress-fiber arcs and broad lamellipodia
+        k_rad = np.exp(-0.5 * (np.arange(-14, 15) / 6.2) ** 2)
         k_rad /= k_rad.sum()
-        radii = np.convolve(np.pad(radii, 3, mode="wrap"), k_rad, mode="valid")
+        radii = np.convolve(np.pad(radii, 14, mode="wrap"), k_rad, mode="valid")
 
-        # Fine organic lamellipodial micro-ruffles along perimeter
-        p1, p2, p3, p4 = grng.uniform(0.0, 2.0 * math.pi, 4)
+        # Gentle organic lamellipodial micro-undulations along perimeter
+        p1, p2, p3 = grng.uniform(0.0, 2.0 * math.pi, 3)
         radii *= (
             1.0
-            + 0.018 * np.cos(4.0 * thetas + p1)
-            + 0.011 * np.cos(11.0 * thetas + p2)
-            + 0.007 * np.cos(19.0 * thetas + p3)
-            + 0.005 * np.cos(31.0 * thetas + p4)
+            + 0.022 * np.cos(3.0 * thetas + p1)
+            + 0.014 * np.cos(7.0 * thetas + p2)
+            + 0.008 * np.cos(13.0 * thetas + p3)
         )
 
         # Center slightly jittered around world center
@@ -968,10 +969,13 @@ class MitoSim(SimBase):
 
         alive = [t for t in self._tubules if t["alive"]]
 
-        # Motility: coherent travelling-wave tubule undulation + subtle node jitter
-        jitter_scale = 0.20 * temp_factor * dt
-        wave_amp = 0.28 * temp_factor * min(dt, 3.0)
+        # Motility: spatially coherent sinuous undulation + elastic bending tension
+        # (keeps tubules smooth worm-like filaments instead of crinkling into zig-zags!)
+        jitter_scale = 0.16 * temp_factor * dt
+        wave_amp = 0.24 * temp_factor * min(dt, 3.0)
         sim_t = float(self._time)
+        psi = float(self._membrane_potential)
+        retract_gain = 0.08 * max(0.0, 0.72 - psi) * min(dt, 2.5)
         for t in alive:
             pts = t["points"]
             n_pts = len(pts)
@@ -979,24 +983,46 @@ class MitoSim(SimBase):
                 continue
             dx = self.rng.normal(0.0, jitter_scale, n_pts)
             dy = self.rng.normal(0.0, jitter_scale, n_pts)
+            # Spatially correlate motility along the filament (1-2-1 smoothing)
+            if n_pts >= 3:
+                dx_s = dx.copy()
+                dy_s = dy.copy()
+                dx_s[1:-1] = 0.25 * dx[:-2] + 0.50 * dx[1:-1] + 0.25 * dx[2:]
+                dy_s[1:-1] = 0.25 * dy[:-2] + 0.50 * dy[1:-1] + 0.25 * dy[2:]
+                dx, dy = dx_s, dy_s
             ph = float(t.get("mod_phase", 0.0))
             fq = float(t.get("mod_freq", 0.75))
+            # During CCCP depolarization, short fragmented tubules gently round up /
+            # retract toward their centroid into swollen globular/beaded puncta
+            if retract_gain > 1e-4 and n_pts <= 5:
+                mx_c = sum(p[0] for p in pts) / n_pts
+                my_c = sum(p[1] for p in pts) / n_pts
+            else:
+                mx_c = my_c = 0.0
+            new_pts = list(pts)
             for j in range(n_pts):
                 ux, uy = 0.0, 0.0
+                ex, ey = 0.0, 0.0
                 if n_pts >= 3:
                     p_prev = pts[max(0, j - 1)]
                     p_next = pts[min(n_pts - 1, j + 1)]
                     tx = p_next[0] - p_prev[0]
                     ty = p_next[1] - p_prev[1]
                     tn = math.hypot(tx, ty) + 1e-6
-                    # Normal-direction smooth sinusoidal undulation along tubule
-                    w_val = wave_amp * math.sin(0.55 * sim_t + j * fq * 0.9 + ph)
+                    w_val = wave_amp * math.sin(0.45 * sim_t + j * fq * 0.65 + ph)
                     ux = (-ty / tn) * w_val
                     uy = (tx / tn) * w_val
-                px = pts[j][0] + float(dx[j]) + ux
-                py = pts[j][1] + float(dy[j]) + uy
+                    # Gentle elastic curvature smoothing on interior nodes
+                    if 0 < j < n_pts - 1:
+                        ex = 0.14 * (0.5 * (p_prev[0] + p_next[0]) - pts[j][0])
+                        ey = 0.14 * (0.5 * (p_prev[1] + p_next[1]) - pts[j][1])
+                rx = (mx_c - pts[j][0]) * retract_gain if (retract_gain > 1e-4 and n_pts <= 5) else 0.0
+                ry = (my_c - pts[j][1]) * retract_gain if (retract_gain > 1e-4 and n_pts <= 5) else 0.0
+                px = pts[j][0] + float(dx[j]) + ux + ex + rx
+                py = pts[j][1] + float(dy[j]) + uy + ey + ry
                 if self._in_cytoplasm_loose(px, py):
-                    pts[j] = (px, py)
+                    new_pts[j] = (px, py)
+            t["points"] = new_pts
 
         # Fission: random tubule splits
         fiss_p = self.fission_rate * temp_factor * dt
@@ -1238,9 +1264,9 @@ class MitoSim(SimBase):
             debris_halo = np.clip(fast_blur(debris_soft, 3.5) - debris_soft, 0.0, None)
             bf_w += 32.0 * debris_halo
 
-        # 3D thickness darkening (thin translucent lamellipodia -> darker perinuclear mound)
+        # 3D thickness darkening (thin translucent lamellipodia -> rich dark perinuclear mound)
         cyto_mask = cell_mask * (1.0 - nuc_soft)
-        bf_w -= 22.0 * T
+        bf_w -= 30.0 * T
 
         # Subtle radial actin stress-fiber striations across thin spread lamellipodia
         fibers_w = np.zeros((ws, ws), dtype=np.float32)
@@ -1257,46 +1283,42 @@ class MitoSim(SimBase):
                       int(round(self._nuc_cy + r1 * math.sin(a_j + float(frng.uniform(-0.07, 0.07))))))
                 cv2.line(fibers_w, p0, p1, float(frng.uniform(0.35, 0.9)), 1, cv2.LINE_AA)
         fibers_w = fast_blur(fibers_w, 1.1) * cyto_mask * np.clip(1.0 - peri_dome * 0.65, 0.15, 1.0)
-        bf_w -= 5.0 * fibers_w
+        bf_w -= 7.5 * fibers_w
 
-        # Softened natural phase-contrast halo: gentle organic glow around spread lamellipodia
-        # (avoids overly crisp white cutout rim!)
-        mask_soft = fast_blur(cell_mask, 2.0)
-        extra = 0.24 * mask_soft + 0.76 * T
-        halo = fast_blur(extra, 7.5) - extra
-        bf_w += 42.0 * np.clip(halo, 0.0, None)
-        bf_w -= 9.0 * np.clip(-halo, 0.0, None) * cell_mask
+        # Authentic Zernike positive phase-contrast halo around spread cell contour
+        mask_soft = fast_blur(cell_mask, 1.8)
+        extra = 0.28 * mask_soft + 0.72 * T
+        halo = fast_blur(extra, 6.8) - extra
+        bf_w += 62.0 * np.clip(halo, 0.0, None)
+        bf_w -= 14.0 * np.clip(-halo, 0.0, None) * cell_mask
 
-        # Delicate fine lamellipodial cortical ruffle (softly feathered into background)
-        rim_band = np.exp(-((self._cell_dist_in - 2.0) / 2.6) ** 2).astype(np.float32) * mask_soft
-        bf_w -= (2.4 + 2.2 * np.clip(tex_med, 0.0, 2.0)) * rim_band
+        # Delicate fine lamellipodial cortical ruffle
+        rim_band = np.exp(-((self._cell_dist_in - 2.0) / 2.4) ** 2).astype(np.float32) * mask_soft
+        bf_w -= (4.5 + 3.2 * np.clip(tex_med, 0.0, 2.0)) * rim_band
 
-        # Granular perinuclear cytoplasm (organelles, ER, vesicles) — smooth
-        # translucent outer lamellipodia, rich granular perinuclear belt
-        gran_weight = cyto_mask * (0.10 + 0.90 * (peri_dome ** 1.35))
-        bf_w -= 12.0 * np.clip(tex_fine - 0.25, 0.0, None) * gran_weight
-        bf_w += 2.4 * tex_med * cyto_mask * (0.25 + 0.75 * T)
-        bf_w += 1.4 * tex_coarse * cyto_mask
+        # Granular perinuclear cytoplasm (organelles, ER, vesicles)
+        gran_weight = cyto_mask * (0.12 + 0.88 * (peri_dome ** 1.30))
+        bf_w -= 18.0 * np.clip(tex_fine - 0.22, 0.0, None) * gran_weight
+        bf_w += 3.5 * tex_med * cyto_mask * (0.25 + 0.75 * T)
+        bf_w += 1.8 * tex_coarse * cyto_mask
 
-        # Translucent oval/bean nucleus: slightly clearer/lighter than the
-        # dense granular perinuclear belt, with delicate chromatin grain
-        bf_w += 13.5 * nuc_soft
-        bf_w += (3.6 * tex_fine + 2.2 * tex_med) * nuc_soft
+        # Translucent oval/bean nucleus: phase-lighter than dense perinuclear belt
+        bf_w += 22.0 * nuc_soft
+        bf_w += (4.8 * tex_fine + 3.0 * tex_med) * nuc_soft
 
-        # Delicate nuclear envelope: soft thin dark boundary + faint outer phase fringe
+        # Crisp nuclear envelope: dark phase rim + bright outer phase fringe
         nuc_rim_out = np.clip(fast_blur(nuc_soft, 2.0) - nuc_soft, 0.0, None)
         nuc_rim_in = np.clip(nuc_soft - fast_blur(nuc_soft, 1.6), 0.0, None)
-        bf_w -= 34.0 * nuc_rim_in
-        bf_w += 15.0 * nuc_rim_out * (1.0 - nuc_soft)
+        bf_w -= 46.0 * nuc_rim_in
+        bf_w += 24.0 * nuc_rim_out * (1.0 - nuc_soft)
 
-        # Soft mottled dark-gray phase-dense nucleoli (realistic gray ~100-115, NOT black!)
-        nuc_dark = fast_blur(nucleoli_w, 2.0)
-        bf_w -= (21.0 + 4.0 * tex_fine + 2.5 * tex_med) * nuc_dark
+        # Phase-dense irregular nucleoli
+        nuc_dark = fast_blur(nucleoli_w, 1.8)
+        bf_w -= (34.0 + 5.0 * tex_fine + 3.0 * tex_med) * nuc_dark
         nuc_halo = np.clip(fast_blur(nuc_dark, 3.0) - nuc_dark, 0.0, None)
-        bf_w += 12.0 * nuc_halo * nuc_soft
+        bf_w += 18.0 * nuc_halo * nuc_soft
 
-        # Subtle perinuclear vesicles & refractile droplets (optically softened
-        # so they blend organically even at 40x/100x zoom!)
+        # Subtle perinuclear vesicles & refractile droplets at 2x world resolution
         ves_dark = np.zeros((ws * 2, ws * 2), dtype=np.float32)
         ves_bright = np.zeros((ws * 2, ws * 2), dtype=np.float32)
         ves_ring = np.zeros((ws * 2, ws * 2), dtype=np.float32)
@@ -1314,36 +1336,26 @@ class MitoSim(SimBase):
         ves_bright = fast_blur(ves_bright, 0.9)
         ves_ring = np.clip(fast_blur(ves_ring, 1.2) - ves_bright, 0.0, None)
 
-        # Upsample base and blend optically soft vesicles & delicate nuclear envelope
-        if s > 1:
-            base = cv2.resize(bf_w, (iw, ih), interpolation=cv2.INTER_LINEAR)
-            v_delta_2 = -21.0 * ves_dark - 18.0 * ves_ring + 44.0 * ves_bright
-            base += cv2.resize(v_delta_2, (iw, ih), interpolation=cv2.INTER_LINEAR)
-        else:
-            v_delta = cv2.resize(
-                -21.0 * ves_dark - 18.0 * ves_ring + 44.0 * ves_bright,
-                (ws, ws), interpolation=cv2.INTER_AREA,
-            )
-            base = bf_w + v_delta
+        # Store static BF base at crisp 2x world resolution (4x faster than 4x, razor-sharp up to 100x!)
+        sz2 = (ws * 2, ws * 2)
+        base_2 = cv2.resize(bf_w, sz2, interpolation=cv2.INTER_LINEAR)
+        base_2 += -26.0 * ves_dark - 22.0 * ves_ring + 52.0 * ves_bright
 
         # Delicate optically softened nuclear envelope at 2x world resolution
-        env_2 = np.zeros((ws * 2, ws * 2), dtype=np.float32)
+        env_2 = np.zeros(sz2, dtype=np.float32)
         nuc_poly_2 = np.rint(self._nuc_poly_w * 2.0).astype(np.int32)
         cv2.polylines(env_2, [nuc_poly_2], True, 1.0, 2, lineType=cv2.LINE_AA)
         env_2 = fast_blur(env_2, 1.2)
-        if s == 2:
-            base -= 16.0 * env_2
-        else:
-            base -= 16.0 * cv2.resize(env_2, (iw, ih), interpolation=cv2.INTER_LINEAR)
+        base_2 -= 20.0 * env_2
 
         # Cache perinuclear phase visibility map for BF mitochondrial overlay
         self._bf_mito_weight_2 = cv2.resize(
-            (0.32 + 0.68 * (peri_dome ** 0.9)) * cyto_mask,
-            (ws * 2, ws * 2), interpolation=cv2.INTER_LINEAR,
+            (0.38 + 0.62 * (peri_dome ** 0.85)) * cyto_mask,
+            sz2, interpolation=cv2.INTER_LINEAR,
         ).astype(np.float32)
 
-        self._static_bf_base = base
-        return base
+        self._static_bf_base = base_2
+        return base_2
 
     def _ensure_static_mito_fields(self) -> dict:
         """Lazily build and cache static MitoTracker background & OOF weight maps
@@ -1353,26 +1365,22 @@ class MitoSim(SimBase):
 
         st = self._ensure_static_textures()
 
-        cell_soft = fast_blur(self._cell_mask_w, 1.1)
+        cell_soft = fast_blur(self._cell_mask_w, 1.4)
         nuc_soft = st["nuc_soft"]
         T = st["T"]
         peri_dome = st["peri_dome"]
         tex_fine = st["fine"]
         tex_med = st["med"]
 
-        # Faint cytoplasmic autofluorescence + ultra-soft cortical whisper
-        cyto_excl = cell_soft * (1.0 - 0.90 * nuc_soft)
-        rim_whisper = fast_blur(
-            np.exp(-((self._cell_dist_in - 2.5) / 3.5) ** 2).astype(np.float32) * cell_soft,
-            2.4,
-        )
-        bg_basal_w = cyto_excl * (2.8 + 2.4 * T + 0.7 * np.clip(tex_fine, 0.0, 2.5)) + 0.7 * rim_whisper
-        bg_dye_w = cyto_excl * (2.6 + 9.0 * (peri_dome ** 1.4) + 1.4 * np.clip(tex_med, -0.5, 2.0))
+        # Very faint realistic cytoplasmic autofluorescence (no glowing green polygon cutout!)
+        cyto_excl = cell_soft * (1.0 - 0.92 * nuc_soft)
+        bg_basal_w = cyto_excl * (0.95 + 0.90 * T + 0.35 * np.clip(tex_fine, 0.0, 2.5))
+        bg_dye_w = cyto_excl * (1.2 + 5.2 * (peri_dome ** 1.5) + 0.8 * np.clip(tex_med, -0.5, 2.0))
 
         # 3D thickness weight for widefield out-of-focus haze:
         # thick perinuclear zone produces soft widefield bloom; flat thin
         # lamellipodia stay crisp with minimal OOF haze
-        oof_w = np.clip(0.20 + 0.80 * (peri_dome ** 1.15) * cell_soft, 0.14, 1.0).astype(np.float32)
+        oof_w = np.clip(0.18 + 0.82 * (peri_dome ** 1.15) * cell_soft, 0.14, 1.0).astype(np.float32)
 
         self._static_mito_fields = {
             "bg_basal_w": bg_basal_w.astype(np.float32),
@@ -1382,99 +1390,95 @@ class MitoSim(SimBase):
         return self._static_mito_fields
 
     # ----------------------------------------------------------------
-    # Rendering
+    # Viewport-Native Fast Rendering (~8-16 ms/frame at any objective!)
     # ----------------------------------------------------------------
 
-    def _render_bf_full(self) -> np.ndarray:
-        """Render phase-contrast brightfield: cached static spread cell base
-        plus dynamic phase-dense mitochondrial filaments."""
-        s = self.internal_scale
-        iw, ih = self._iw, self._ih
-        ws = self.width
-        img = self._ensure_static_bf_base().copy()
+    def _render_bf_viewport(self) -> np.ndarray:
+        """Render phase-contrast brightfield directly at viewport resolution."""
+        vb = self._viewport_bounds(snap_int=True)
+        out_h, out_w = vb.out_h, vb.out_w
+        vp_scale = vb.scale
+        x0_w, y0_w = vb.x0, vb.y0
 
-        # Draw mitochondrial filaments at 2x world resolution (1024x1024),
-        # softly blurred and weighted strongest in the thicker perinuclear belt
-        m2_scale = 2.0
-        mito_2 = np.zeros((ws * 2, ws * 2), dtype=np.float32)
+        base_2 = self._ensure_static_bf_base()
+        img = self._crop_float_field(base_2, scale=2).copy()
+        mito_w = self._crop_float_field(self._bf_mito_weight_2, scale=2)
+
+        # Draw smooth sinuous mitochondrial filaments directly in viewport space
+        mito_vp = np.zeros((out_h, out_w), dtype=np.float32)
+        swell = 1.0 + 0.35 * (1.0 - float(self._membrane_potential))
         for t in self._tubules:
             if not t["alive"] or len(t["points"]) < 2:
                 continue
-            spts = _chaikin_smooth(t["points"]) * m2_scale
-            pts_i = np.rint(spts).astype(np.int32)
-            thick = max(1, int(round(t["width"] * 0.55 * m2_scale)))
-            cv2.polylines(mito_2, [pts_i], False, 1.0, thick, lineType=cv2.LINE_AA)
+            spts = _chaikin_smooth(t["points"], passes=2)
+            spts[:, 0] = (spts[:, 0] - x0_w) * vp_scale
+            spts[:, 1] = (spts[:, 1] - y0_w) * vp_scale
+            if (spts[:, 0].max() < -6 or spts[:, 0].min() > out_w + 6
+                    or spts[:, 1].max() < -6 or spts[:, 1].min() > out_h + 6):
+                continue
+            pts_i = np.rint(spts * 4.0).astype(np.int32)
+            thick = max(1, int(round(t["width"] * 0.62 * swell * vp_scale)))
+            cv2.polylines(mito_vp, [pts_i], False, 1.0, thick, lineType=cv2.LINE_AA, shift=2)
 
-        mito_2 = fast_blur(mito_2, 1.1) * self._bf_mito_weight_2
-        if s == 2:
-            img -= 15.0 * mito_2
-        else:
-            img -= 15.0 * cv2.resize(mito_2, (iw, ih), interpolation=cv2.INTER_LINEAR)
-
+        mito_vp = fast_blur(mito_vp, max(0.55, 0.70 * vp_scale)) * mito_w
+        img -= 24.0 * mito_vp
         return np.clip(img, 0, 255).astype(np.uint8)
 
-    def _render_nuc_full(self) -> np.ndarray:
-        """Render DAPI channel: finely chromatin-textured 3D oval/bean nucleus
-        with soft dim nucleolar voids, perinucleolar chromatin ring, and glow."""
-        s = self.internal_scale
-        iw, ih = self._iw, self._ih
-        st = self._ensure_static_textures()
+    def _render_nuc_viewport(self) -> np.ndarray:
+        """Render DAPI channel cropped directly to viewport resolution."""
+        if not hasattr(self, "_nuc_world_cache") or self._nuc_world_cache is None:
+            st = self._ensure_static_textures()
+            nuc_dome = st["nuc_dome"]
+            nuc_soft = st["nuc_soft"]
+            nucleoli_w = st["nucleoli_w"]
+            tex_fine = st["fine"]
+            tex_med = st["med"]
+            tex_coarse = st["coarse"]
 
-        nuc_dome = st["nuc_dome"]
-        nuc_soft = st["nuc_soft"]
-        nucleoli_w = st["nucleoli_w"]
-        tex_fine = st["fine"]
-        tex_med = st["med"]
-        tex_coarse = st["coarse"]
+            chromo = np.clip(tex_med - 0.55, 0.0, 2.2)
+            chromo_foci = st.get("chromo_w", 0.0)
+            lamina = np.exp(-((self._nuc_dist_in - 3.0) / 3.0) ** 2).astype(np.float32) * nuc_soft
+            nuc_void = fast_blur(nucleoli_w, 2.6)
+            perinuc_ring = np.clip(fast_blur(nuc_void, 4.4) - nuc_void, 0.0, None)
 
-        # Fine heterochromatin condensations + discrete chromocenters + subtle lamina enrichment
-        chromo = np.clip(tex_med - 0.55, 0.0, 2.2)
-        chromo_foci = st.get("chromo_w", 0.0)
-        lamina = np.exp(-((self._nuc_dist_in - 3.0) / 3.0) ** 2).astype(np.float32) * nuc_soft
+            chromatin = (
+                0.84
+                + 0.18 * tex_med
+                + 0.12 * tex_fine
+                + 0.07 * tex_coarse
+                + 0.15 * chromo
+                + 0.34 * chromo_foci
+                + 0.10 * lamina
+                + 0.28 * perinuc_ring
+            )
+            chromatin = np.clip(chromatin, 0.42, 1.44)
+            sig_w = 158.0 * nuc_dome * chromatin * (1.0 - 0.56 * nuc_void)
+            sig_w = sig_w + 0.09 * fast_blur(sig_w, 9.5) + 3.8
+            self._nuc_world_cache = sig_w.astype(np.float32)
 
-        # Soft irregular dark nucleolar voids + delicate perinucleolar heterochromatin rim
-        nuc_void = fast_blur(nucleoli_w, 2.6)
-        perinuc_ring = np.clip(fast_blur(nuc_void, 4.4) - nuc_void, 0.0, None)
+        vp = self._crop_float_field(self._nuc_world_cache, scale=1)
+        return np.clip(vp, 0, 255).astype(np.uint8)
 
-        # Rich mottled mammalian chromatin granularity
-        chromatin = (
-            0.84
-            + 0.18 * tex_med
-            + 0.12 * tex_fine
-            + 0.07 * tex_coarse
-            + 0.15 * chromo
-            + 0.34 * chromo_foci
-            + 0.10 * lamina
-            + 0.28 * perinuc_ring
-        )
-        chromatin = np.clip(chromatin, 0.42, 1.44)
-        sig_w = 158.0 * nuc_dome * chromatin * (1.0 - 0.56 * nuc_void)
+    def _render_mito_viewport(self) -> np.ndarray:
+        """Render MitoTracker directly in viewport pixels (~8-15 ms/frame):
+        sinuous branching tubular reticulum, smooth matrix modulation, perinuclear
+        3D OOF haze, and authentic swollen beaded/globular CCCP fragmentation."""
+        vb = self._viewport_bounds(snap_int=True)
+        out_h, out_w = vb.out_h, vb.out_w
+        vp_scale = vb.scale
+        x0_w, y0_w = vb.x0, vb.y0
 
-        # Gentle widefield nuclear fluorescence halo + subtle non-zero sCMOS baseline
-        sig_w = sig_w + 0.09 * fast_blur(sig_w, 9.5) + 3.8
-
-        if s > 1:
-            img = cv2.resize(sig_w, (iw, ih), interpolation=cv2.INTER_LINEAR)
-        else:
-            img = sig_w
-
-        return np.clip(img, 0, 255).astype(np.uint8)
-
-    def _render_mito_full(self) -> np.ndarray:
-        """Render MitoTracker channel: additive finely branching reticular
-        network with smooth along-tubule modulation, thickness-weighted
-        widefield OOF haze, and faint cytoplasmic autofluorescence."""
-        s = self.internal_scale
-        iw, ih = self._iw, self._ih
-        ws = self.width
         psi = float(self._membrane_potential)
-        psi_scale = psi * psi
-        swell = 1.0 + 0.45 * (1.0 - psi)
+        # Authentic MitoTracker Δψ retention: dims ~4x under CCCP while keeping
+        # matrix-bound fragmented puncta clearly visible (no foggy green washout!)
+        psi_eff = 0.22 + 0.78 * (psi ** 1.35)
+        swell = 1.0 + 0.62 * (1.0 - psi)
 
         fields = self._ensure_static_mito_fields()
-        canvas = np.zeros((ih, iw), dtype=np.float32)
+        canvas = np.zeros((out_h, out_w), dtype=np.float32)
+        shift_mult = 4.0
 
-        # --- 1. Draw all alive tubules additively via tight per-tubule ROIs ---
+        # --- 1. Draw all alive tubules additively in viewport space ---
         for t in self._tubules:
             if not t["alive"]:
                 continue
@@ -1483,129 +1487,138 @@ class MitoSim(SimBase):
             if n_w == 0:
                 continue
 
-            brightness = t["brightness"] * psi_scale
+            brightness = t["brightness"] * psi_eff
             if brightness < 0.5:
                 continue
 
             mx_w, my_w = pts_w[n_w // 2]
             d_nuc_w = math.hypot(mx_w - self._nuc_cx, my_w - self._nuc_cy)
             peri_frac = max(0.0, 1.0 - max(0.0, d_nuc_w - self._nuc_radius) / max(self._cell_radius, 1.0))
-            peri_boost = 0.86 + 0.38 * peri_frac
-            periph_thin = 0.82 + 0.24 * peri_frac
+            peri_boost = 0.88 + 0.36 * peri_frac
+            periph_thin = 0.84 + 0.24 * peri_frac
             raw_w = t["width"] * periph_thin * swell
-            thick = max(1, int(round(self._sf(raw_w * 0.56))))
+            thick = max(1, int(round(raw_w * 0.68 * vp_scale)))
 
             total_len_w = 0.0
             for k in range(n_w - 1):
                 total_len_w += math.hypot(pts_w[k + 1][0] - pts_w[k][0],
                                           pts_w[k + 1][1] - pts_w[k][1])
 
-            if n_w <= 3 and total_len_w < 14.5:
-                # Fragmented / peripheral punctum: heterogeneous soft ovoid
-                px_i = int(round(sum(p[0] for p in pts_w) / n_w * s))
-                py_i = int(round(sum(p[1] for p in pts_w) / n_w * s))
+            # Fragmented / peripheral punctum or swollen CCCP globule
+            if (n_w <= 3 and total_len_w < 15.0) or (psi < 0.45 and n_w <= 4 and total_len_w < 18.0):
+                px_vp = (sum(p[0] for p in pts_w) / n_w - x0_w) * vp_scale
+                py_vp = (sum(p[1] for p in pts_w) / n_w - y0_w) * vp_scale
+                if px_vp < -14 or px_vp > out_w + 14 or py_vp < -14 or py_vp > out_h + 14:
+                    continue
                 prng = np.random.default_rng(t.get("seed_id", 1))
-                size_j = float(prng.uniform(0.75, 1.35))
-                axis_a = max(2, int(round(self._sf(raw_w * 1.12 * size_j))))
-                axis_b = max(2, int(round(axis_a * float(prng.uniform(0.55, 0.95)))))
+                size_j = float(prng.uniform(0.80, 1.38))
+                axis_a = max(2, int(round(raw_w * 1.18 * size_j * vp_scale * shift_mult)))
+                axis_b = max(2, int(round(axis_a * float(prng.uniform(0.62, 0.96)))))
                 if n_w >= 2:
                     ang_deg = math.degrees(math.atan2(pts_w[-1][1] - pts_w[0][1],
                                                       pts_w[-1][0] - pts_w[0][0]))
                 else:
                     ang_deg = float(prng.uniform(0.0, 180.0))
 
-                pad = axis_a + 3
+                px_i = int(round(px_vp))
+                py_i = int(round(py_vp))
+                pad = max(4, int(math.ceil(axis_a / shift_mult)) + 3)
                 x0 = max(0, px_i - pad)
                 y0 = max(0, py_i - pad)
-                x1 = min(iw, px_i + pad + 1)
-                y1 = min(ih, py_i + pad + 1)
+                x1 = min(out_w, px_i + pad + 1)
+                y1 = min(out_h, py_i + pad + 1)
                 if x1 <= x0 or y1 <= y0:
                     continue
                 roi = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
-                p_val = float(min(220.0, brightness * peri_boost * float(prng.uniform(1.05, 1.35))))
-                cv2.ellipse(roi, (px_i - x0, py_i - y0), (axis_a, axis_b),
-                            ang_deg, 0, 360, p_val, -1, cv2.LINE_AA)
+                p_val = float(min(225.0, brightness * peri_boost * float(prng.uniform(1.08, 1.42))))
+                cv2.ellipse(
+                    roi,
+                    (int(round((px_vp - x0) * shift_mult)), int(round((py_vp - y0) * shift_mult))),
+                    (axis_a, axis_b),
+                    ang_deg, 0, 360, p_val, -1, cv2.LINE_AA, shift=2,
+                )
                 canvas[y0:y1, x0:x1] += roi
                 continue
 
-            # Smooth sinuous curve via 1-pass Chaikin subdivision
-            spts = _chaikin_smooth(pts_w) * s
-            pts_i = np.rint(spts).astype(np.int32)
-            n_seg = len(pts_i) - 1
+            # Silky 2-pass Chaikin sinuous curve in viewport space
+            spts = _chaikin_smooth(pts_w, passes=2)
+            spts[:, 0] = (spts[:, 0] - x0_w) * vp_scale
+            spts[:, 1] = (spts[:, 1] - y0_w) * vp_scale
+            if (spts[:, 0].max() < -8 or spts[:, 0].min() > out_w + 8
+                    or spts[:, 1].max() < -8 or spts[:, 1].min() > out_h + 8):
+                continue
+
+            n_seg = len(spts) - 1
             if n_seg <= 0:
                 continue
 
-            pad = thick + 3
-            x0 = max(0, int(pts_i[:, 0].min()) - pad)
-            y0 = max(0, int(pts_i[:, 1].min()) - pad)
-            x1 = min(iw, int(pts_i[:, 0].max()) + pad + 1)
-            y1 = min(ih, int(pts_i[:, 1].max()) + pad + 1)
+            pad = thick + 4
+            x0 = max(0, int(math.floor(float(spts[:, 0].min()))) - pad)
+            y0 = max(0, int(math.floor(float(spts[:, 1].min()))) - pad)
+            x1 = min(out_w, int(math.ceil(float(spts[:, 0].max()))) + pad + 1)
+            y1 = min(out_h, int(math.ceil(float(spts[:, 1].max()))) + pad + 1)
             if x1 <= x0 or y1 <= y0:
                 continue
 
             roi = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
             phase = t.get("mod_phase", 0.0)
-            freq = t.get("mod_freq", 0.75)
-            base_val = brightness * peri_boost * 0.90
+            freq = t.get("mod_freq", 0.75) * 0.55
+            # During partial CCCP stress, tubules show realistic "beads-on-a-string" modulation!
+            bead_amp = 0.24 + 0.30 * max(0.0, 0.85 - psi)
+            base_val = brightness * peri_boost * 0.94
 
-            # Smooth temporally coherent cristae/Z-focus modulation along tubule
-            lx = pts_i[:, 0] - x0
-            ly = pts_i[:, 1] - y0
+            lx = np.rint((spts[:, 0] - x0) * shift_mult).astype(np.int32)
+            ly = np.rint((spts[:, 1] - y0) * shift_mult).astype(np.int32)
             for seg_i in range(n_seg):
                 m1 = math.sin(phase + seg_i * freq)
-                m2 = 0.50 * math.cos(phase * 1.7 + seg_i * freq * 0.41)
-                mod = 0.94 + 0.24 * m1 + 0.14 * m2
+                m2 = 0.45 * math.cos(phase * 1.7 + seg_i * freq * 0.42)
+                mod = 0.94 + bead_amp * m1 + 0.14 * m2
                 if seg_i == 0 or seg_i == n_seg - 1:
-                    mod *= 0.78
-                val = float(min(225.0, max(12.0, base_val * mod)))
+                    mod *= 0.82
+                val = float(min(228.0, max(12.0, base_val * mod)))
                 cv2.line(roi, (int(lx[seg_i]), int(ly[seg_i])),
                          (int(lx[seg_i + 1]), int(ly[seg_i + 1])),
-                         val, thick, lineType=cv2.LINE_AA)
+                         val, thick, lineType=cv2.LINE_AA, shift=2)
 
             canvas[y0:y1, x0:x1] += roi
 
-        # --- 2. Reticular anastomosing bridges (additive thin connectors) ---
-        self._render_network_junctions(canvas, psi_scale)
+        # --- 2. Reticular anastomosing bridges (fade cleanly during CCCP fragmentation!) ---
+        junc_strength = psi_eff * float(np.clip((psi - 0.35) / 0.45, 0.0, 1.0))
+        if junc_strength > 0.04:
+            self._render_network_junctions_vp(canvas, junc_strength, x0_w, y0_w, vp_scale)
 
-        # --- 3. Fast multi-scale optical PSF + thickness-weighted OOF haze ---
-        # Compute mid + broad widefield haze + cyto background at world res (512x512)
-        # for 16x fewer pixels, then add once to the sharp internal-res tubules!
-        if s > 1:
-            c_w = cv2.resize(canvas, (ws, ws), interpolation=cv2.INTER_AREA)
-        else:
-            c_w = canvas
-        mid_w = fast_blur(c_w, 3.0)
-        broad_w = fast_blur(c_w, 13.5)
-        lowfreq_w = (
-            3.2
-            + fields["bg_basal_w"]
-            + fields["bg_dye_w"] * psi_scale
-            + (0.20 * mid_w + 0.34 * broad_w) * fields["oof_w"]
+        # --- 3. Multi-scale optical PSF + perinuclear 3D OOF haze ---
+        bg_basal = self._crop_float_field(fields["bg_basal_w"], scale=1)
+        bg_dye = self._crop_float_field(fields["bg_dye_w"], scale=1)
+        oof_w = self._crop_float_field(fields["oof_w"], scale=1)
+
+        mid = fast_blur(canvas, max(2.2, 2.8 * vp_scale))
+        broad = fast_blur(canvas, max(9.0, 13.0 * vp_scale))
+        sharp = fast_blur(canvas, max(0.32, 0.40 * vp_scale))
+
+        sharp += (
+            2.4
+            + bg_basal
+            + bg_dye * (psi * psi)
+            + (0.20 * mid + 0.34 * broad) * oof_w
         )
 
-        # Slight internal smoothing for crisp sub-pixel anti-aliasing at 40x/100x
-        sharp = cv2.GaussianBlur(canvas, (7, 7), 0.36 * s)
-        if s > 1:
-            sharp += cv2.resize(lowfreq_w, (iw, ih), interpolation=cv2.INTER_LINEAR)
-        else:
-            sharp += lowfreq_w
-
-        # Fast rational photographic highlight roll-off above 150 so peripheral
-        # filaments stay luminous while bright perinuclear crossings glow warmly
-        over = np.maximum(sharp - 150.0, 0.0)
-        np.minimum(sharp, 150.0, out=sharp)
-        sharp += (105.0 * over) / (115.0 + over)
+        # Smooth rational highlight roll-off above 155
+        over = np.maximum(sharp - 155.0, 0.0)
+        np.minimum(sharp, 155.0, out=sharp)
+        sharp += (100.0 * over) / (115.0 + over)
         np.clip(sharp, 0, 255, out=sharp)
         return sharp.astype(np.uint8)
 
-    def _render_network_junctions(self, canvas: np.ndarray, psi_scale: float):
-        """Draw thin additive anastomosing connectors between nearby tubule
-        endpoints and T-junctions to complete continuous reticular loops."""
-        if psi_scale < 0.01:
-            return
-        iw, ih = self._iw, self._ih
+    def _render_network_junctions_vp(
+        self, canvas: np.ndarray, psi_scale: float,
+        x0_w: float, y0_w: float, vp_scale: float,
+    ):
+        """Draw thin additive anastomosing connectors directly in viewport space."""
+        out_h, out_w = canvas.shape[:2]
         junction_radius = 9.0
-        conn_thick = max(1, int(round(self._sf(0.85))))
+        conn_thick = max(1, int(round(0.95 * vp_scale)))
+        shift_mult = 4.0
 
         endpoints = []
         ep_coords = []
@@ -1625,18 +1638,24 @@ class MitoSim(SimBase):
         pairs = tree.query_pairs(junction_radius, output_type="ndarray")
 
         def _add_line(xa, ya, xb, yb, val):
-            p0x, p0y = self._s(xa), self._s(ya)
-            p1x, p1y = self._s(xb), self._s(yb)
-            pad = conn_thick + 2
-            x0 = max(0, min(p0x, p1x) - pad)
-            y0 = max(0, min(p0y, p1y) - pad)
-            x1 = min(iw, max(p0x, p1x) + pad + 1)
-            y1 = min(ih, max(p0y, p1y) + pad + 1)
+            p0x = (xa - x0_w) * vp_scale
+            p0y = (ya - y0_w) * vp_scale
+            p1x = (xb - x0_w) * vp_scale
+            p1y = (yb - y0_w) * vp_scale
+            pad = conn_thick + 3
+            x0 = max(0, int(math.floor(min(p0x, p1x))) - pad)
+            y0 = max(0, int(math.floor(min(p0y, p1y))) - pad)
+            x1 = min(out_w, int(math.ceil(max(p0x, p1x))) + pad + 1)
+            y1 = min(out_h, int(math.ceil(max(p0y, p1y))) + pad + 1)
             if x1 <= x0 or y1 <= y0:
                 return
             roi = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
-            cv2.line(roi, (p0x - x0, p0y - y0), (p1x - x0, p1y - y0),
-                     float(val), conn_thick, lineType=cv2.LINE_AA)
+            cv2.line(
+                roi,
+                (int(round((p0x - x0) * shift_mult)), int(round((p0y - y0) * shift_mult))),
+                (int(round((p1x - x0) * shift_mult)), int(round((p1y - y0) * shift_mult))),
+                float(val), conn_thick, lineType=cv2.LINE_AA, shift=2,
+            )
             canvas[y0:y1, x0:x1] += roi
 
         for a, b in pairs:
@@ -1861,31 +1880,49 @@ class MitoSim(SimBase):
         return 148 if self.mode == 0 else 0
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
-        """Return full-resolution image for the active channel (with caching)."""
+        """Return viewport-resolution image for the active channel (with caching)."""
         if mode in self._extra_channels:
+            self._direct_vp = False
             return self._extra_channels[mode]["image"].copy()
+
+        vb = self._viewport_bounds(snap_int=True)
+        vp_key = (
+            mode, round(vb.x0, 2), round(vb.y0, 2), round(vb.scale, 4),
+            vb.out_w, vb.out_h,
+        )
 
         if self._dirty:
             # DAPI (mode 1) is static across dynamics steps; only invalidate BF & Mito
-            self._render_cache.pop(0, None)
-            self._render_cache.pop(2, None)
+            self._render_cache = {k: v for k, v in self._render_cache.items() if k[0] == 1}
             self._dirty = False
 
-        cached = self._render_cache.get(mode)
+        cached = self._render_cache.get(vp_key)
         if cached is not None:
+            self._direct_vp = True
             return cached
 
         if mode == 0:
-            out = self._render_bf_full()
+            out = self._render_bf_viewport()
         elif mode == 1:
-            out = self._render_nuc_full()
+            out = self._render_nuc_viewport()
         elif mode == 2:
-            out = self._render_mito_full()
+            out = self._render_mito_viewport()
         else:
-            out = self._render_bf_full()
+            out = self._render_bf_viewport()
 
-        self._render_cache[mode] = out
+        if len(self._render_cache) >= 12:
+            self._render_cache.clear()
+        self._render_cache[vp_key] = out
+        self._direct_vp = True
         return out
+
+    def _crop_fov(self, full: np.ndarray) -> np.ndarray:
+        """Pass viewport-native renders directly through without redundant crop/resize."""
+        if (getattr(self, "_direct_vp", False)
+                and full.shape[0] == self.viewport_height
+                and full.shape[1] == self.viewport_width):
+            return full
+        return super()._crop_fov(full)
 
     def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
         """Convert viewport to grayscale; handle both 2D and 3D inputs."""
@@ -1950,6 +1987,7 @@ class MitoSim(SimBase):
             self._static_tx_base = None
             self._static_mito_fields = None
             self._static_tex_w = None
+            self._nuc_world_cache = None
             self._generate_network(self._init_n_tubules, self._init_fragmentation)
         self._step_count = 0
         self._cleanup_accum = 0.0

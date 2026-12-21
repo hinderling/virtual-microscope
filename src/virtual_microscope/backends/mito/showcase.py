@@ -26,7 +26,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     mito = snap_channel(sim, mode=2, exposure=55.0)
     dapi = snap_channel(sim, mode=1, exposure=55.0)
 
-    img1 = apply_cmap(bf, "gray")
+    img1 = apply_cmap(bf, "gray", stretch=False)
     img2 = apply_color(mito, GREEN)
     img3 = apply_color(dapi, CYAN)
 
