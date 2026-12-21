@@ -316,13 +316,17 @@ class FucciSim(DynamicVoronoiSim):
             self.rng.bit_generator.state = copy.deepcopy(self._fucci_rng_init_state)
 
         self._fucci_enabled = True
+        self.exclude_ghosts_from_voronoi = True
         self._fucci_division_on_m = division_on_m
         self._fucci_perfusion_arrest = False
         self._fucci_max_cells = (
             int(max_cells)
             if max_cells is not None
-            else max(int(self.n_cells * 2.5), 180)
+            else max(int(self.n_cells * 1.45), 185)
         )
+        self._fucci_total_divisions = 0
+        self._fucci_total_extrusions = 0
+        self._fucci_extrusion_accum = 0.0
 
         # All FUCCI/H2B channels register as custom extra channels so none
         # routes to generic mode 1 (DAPI) or mode 2 (membrane).
@@ -412,6 +416,12 @@ class FucciSim(DynamicVoronoiSim):
         self._fucci_h2b_expr = self.rng.lognormal(
             mean=0.0, sigma=0.13, size=self.n_cells
         ).clip(0.76, 1.28)
+        # Biological per-cell G1 progression-rate heterogeneity (keeps confluent
+        # monolayers permanently asynchronous instead of phase-locking over time;
+        # S/G2/M stay tightly conserved as in real mammalian cell cycles).
+        self._fucci_g1_rate = self.rng.lognormal(
+            mean=0.0, sigma=0.22, size=self.n_cells
+        ).clip(0.58, 1.65)
 
         # Lazy render caches
         self._fucci_shared_cache = None
@@ -926,12 +936,12 @@ class FucciSim(DynamicVoronoiSim):
             fine_tiled = np.tile(cyto_fine, (ry, rx))[:h, :w]
             # Subtle intercellular dark seams so contiguous monolayer silhouettes read organically
             seam_u8 = np.zeros((h, w), dtype=np.uint8)
-            cv2.polylines(seam_u8, cell_polys, True, 255, thickness=max(1, int(round(0.8 * r_scale))), lineType=cv2.LINE_AA)
-            seam_f = _fast_blur(seam_u8.astype(np.float32) * (1.0 / 255.0), 0.7 * r_scale)
+            cv2.polylines(seam_u8, cell_polys, True, 255, thickness=max(1, int(round(0.75 * r_scale))), lineType=cv2.LINE_AA)
+            seam_f = _fast_blur(seam_u8.astype(np.float32) * (1.0 / 255.0), 0.65 * r_scale)
             autofluo = (
                 (cm.astype(np.float32) * (1.0 / 255.0))
-                * np.clip(3.8 + 1.0 * cyto_tiled + 0.6 * fine_tiled, 1.0, 6.2)
-                * np.clip(1.0 - 0.65 * seam_f, 0.25, 1.0)
+                * np.clip(7.5 + 1.8 * cyto_tiled + 1.0 * fine_tiled, 2.0, 12.0)
+                * np.clip(1.0 - 0.72 * seam_f, 0.18, 1.0)
             )
 
         # Exact organic oval nuclear geometry matching voronoi.py phase contrast
@@ -998,15 +1008,15 @@ class FucciSim(DynamicVoronoiSim):
             # Precompute combined chromatin + perinucleolar + crisp dark nucleolar cavities
             # once per step so Cdt1, Geminin, and H2B skip redundant full-frame array ops
             fucci_chrom = np.clip(
-                1.0 + 0.24 * chrom_tex + 0.11 * fine_tex + 0.14 * np.maximum(chrom_tex - 0.50, 0.0),
-                0.52, 1.48,
+                1.0 + 0.30 * chrom_tex + 0.15 * fine_tex + 0.18 * np.maximum(chrom_tex - 0.45, 0.0),
+                0.44, 1.56,
             )
-            fucci_mod = fucci_chrom * (1.0 + 0.28 * perinuc_rim) * (1.0 - 0.74 * nucleoli)
+            fucci_mod = fucci_chrom * (1.0 + 0.34 * perinuc_rim) * (1.0 - 0.80 * nucleoli)
             h2b_chrom = np.clip(
-                1.0 + 0.26 * chrom_tex + 0.12 * fine_tex + 0.26 * np.maximum(chrom_tex - 0.44, 0.0),
-                0.52, 1.54,
+                1.0 + 0.32 * chrom_tex + 0.16 * fine_tex + 0.30 * np.maximum(chrom_tex - 0.40, 0.0),
+                0.44, 1.62,
             )
-            h2b_mod = h2b_chrom * (1.0 + 0.36 * perinuc_rim) * (1.0 - 0.85 * nucleoli)
+            h2b_mod = h2b_chrom * (1.0 + 0.42 * perinuc_rim) * (1.0 - 0.88 * nucleoli)
         else:
             polys_outer = []
             polys_mid1 = []
@@ -1085,9 +1095,9 @@ class FucciSim(DynamicVoronoiSim):
         arrest_phase = getattr(self, "_fucci_arrest_phase", None)
         h2b_expr = getattr(self, "_fucci_h2b_expr", None)
         division_on_m = bool(getattr(self, "_fucci_division_on_m", True))
-        max_cells = int(getattr(self, "_fucci_max_cells", max(int(self.n_cells * 2.5), 180)))
-        n_alive_now = int(self.alive[:self.n_cells].sum())
-        can_split = division_on_m and (n_alive_now < max_cells)
+        # Homeostatic extrusion balances ongoing mitoses at carrying capacity so
+        # dividing cells ALWAYS separate sister chromatids cleanly in anaphase/telophase.
+        can_split = division_on_m
 
         base_scale = 122.0  # Interphase G1 H2B brightness baseline (~122/255)
         chrom_tile2x = tiles["chromatin"]
@@ -1323,9 +1333,9 @@ class FucciSim(DynamicVoronoiSim):
                                 val_core, -1, lineType=cv2.LINE_AA, shift=2,
                             )
 
-                arms_soft = _fast_blur(arms_roi, 0.36 * s)
-                core_soft = _fast_blur(core_roi, 0.46 * s)
-                chrom_sig = np.maximum(arms_soft, 0.68 * core_soft) + 0.18 * core_soft
+                arms_soft = _fast_blur(arms_roi, 0.26 * s)
+                core_soft = _fast_blur(core_roi, 0.36 * s)
+                chrom_sig = np.maximum(arms_soft, 0.72 * core_soft) + 0.22 * core_soft
                 mit_h2b[y0:y1, x0:x1] += chrom_sig
                 excl_roi = np.clip(_fast_blur(chrom_sig, 0.95 * s) / 170.0, 0.0, 1.0)
                 mit_excl[y0:y1, x0:x1] = np.maximum(mit_excl[y0:y1, x0:x1], excl_roi)
@@ -1627,7 +1637,7 @@ class FucciSim(DynamicVoronoiSim):
             _paint_quantized(dome_u8, shared["polys_mid2"], 0.90 * v_norm, bins=64)
             _paint_quantized(dome_u8, shared["polys_core"], 1.00 * v_norm, bins=64)
             dome = (
-                _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 0.85 * s)
+                _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 0.60 * s)
                 * (brightness_scale * vmax)
             )
             dome *= shared["fucci_mod"]
@@ -1731,7 +1741,7 @@ class FucciSim(DynamicVoronoiSim):
             _paint_quantized(dome_u8, shared["polys_mid2"], 0.90 * v_norm, bins=64)
             _paint_quantized(dome_u8, shared["polys_core"], 1.00 * v_norm, bins=64)
             dome = (
-                _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 0.85 * s)
+                _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 0.60 * s)
                 * vmax
             )
 
@@ -1752,7 +1762,7 @@ class FucciSim(DynamicVoronoiSim):
                 * (0.22 * vmax)
             )
             dome += lamina_rim
-            dome *= 122.0
+            dome *= 108.0
             dome *= shared["h2b_mod"]
             sig += dome
 
@@ -1984,11 +1994,8 @@ class FucciSim(DynamicVoronoiSim):
             drug_active = False
 
         divisions: list[tuple[int, float]] = []
-        max_cells = int(getattr(self, "_fucci_max_cells", max(int(self.n_cells * 2.5), 180)))
+        max_cells = int(getattr(self, "_fucci_max_cells", max(int(self.n_cells * 1.45), 185)))
         n_alive_now = int(self.alive[:self.n_cells].sum())
-        contact_inhibited = (
-            self._fucci_division_on_m and n_alive_now >= max_cells
-        )
 
         if hasattr(self, "_fucci_post_mitotic_timer"):
             self._fucci_post_mitotic_timer = np.maximum(
@@ -2006,22 +2013,20 @@ class FucciSim(DynamicVoronoiSim):
                         float(self._nuc_offset_frac[i]) * (1.0 - min(0.25, 0.12 * dt)),
                     )
 
+        g1_rate = getattr(self, "_fucci_g1_rate", None)
         for i in range(self.n_cells):
             if not self.alive[i]:
                 continue
             if self.apoptosis_stage[i] > 0:
                 continue
 
-            self._fucci_timer[i] += dt
             phase = int(self._fucci_phase[i])
+            step_rate = float(g1_rate[i]) if (phase == 0 and g1_rate is not None and i < len(g1_rate)) else 1.0
+            self._fucci_timer[i] += dt * step_rate
             duration = float(self._fucci_durations[phase])
 
             if self._fucci_timer[i] >= duration:
                 if drug_active and phase == arrest_phase:
-                    self._fucci_timer[i] = duration
-                    continue
-                # Contact-inhibition G1/quiescence arrest at carrying capacity
-                if contact_inhibited and phase == 0:
                     self._fucci_timer[i] = duration
                     continue
 
@@ -2031,10 +2036,7 @@ class FucciSim(DynamicVoronoiSim):
                     next_dur = float(self._fucci_durations[0])
                     excess_clamped = min(excess, max(0.0, next_dur - 1e-3))
                     self._fucci_timer[i] = excess_clamped
-                    if (
-                        self._fucci_division_on_m
-                        and (n_alive_now + len(divisions)) < max_cells
-                    ):
+                    if self._fucci_division_on_m:
                         divisions.append((i, excess_clamped))
                 else:
                     next_phase = phase + 1
@@ -2047,6 +2049,63 @@ class FucciSim(DynamicVoronoiSim):
                         poly = self.cell_polygons[i] if i < len(self.cell_polygons) else None
                         self._fucci_mitosis_axis[i] = _polygon_long_axis(poly, fallback)
 
+        # True homeostatic turnover at confluence: balance ongoing mitoses with
+        # crowding-induced physiological cell extrusion so the monolayer cycles
+        # G1 -> S -> G2 -> M indefinitely at steady density instead of freezing
+        # at carrying capacity. Extruded slots are recycled by divisions below so
+        # n_cells remains tightly bounded (<= max_cells + 5) over long runs.
+        n_div = len(divisions)
+        crowd_thresh = int(0.88 * max_cells)
+        if self._fucci_division_on_m and (n_alive_now + n_div) > crowd_thresh:
+            n_need_hard = max(0, (n_alive_now + n_div) - max_cells)
+            n_phys = 0
+            if not drug_active and n_alive_now > int(0.92 * max_cells):
+                crowd_frac = (n_alive_now - 0.92 * max_cells) / max(1.0, 0.08 * max_cells)
+                accum = float(getattr(self, "_fucci_extrusion_accum", 0.0)) + 0.14 * crowd_frac * dt
+                n_phys = int(accum)
+                self._fucci_extrusion_accum = accum - n_phys
+            n_extrude = max(n_need_hard, n_phys)
+            # Never drop below 86% of carrying capacity due to background extrusion
+            max_allowed = max(n_need_hard, (n_alive_now + n_div) - int(0.86 * max_cells))
+            n_extrude = min(n_extrude, max(0, max_allowed))
+
+            if n_extrude > 0:
+                div_parents = {p for p, _ in divisions}
+                birth_age = getattr(self, "_fucci_birth_age", None)
+                areas = getattr(self, "cell_areas", None)
+                cands = []
+                for idx in range(self.n_cells):
+                    if not self.alive[idx] or idx in div_parents:
+                        continue
+                    ph_i = int(self._fucci_phase[idx])
+                    if ph_i == 3:
+                        continue  # Never extrude an actively dividing mitotic cell
+                    age_i = float(birth_age[idx]) if (birth_age is not None and idx < len(birth_age)) else 999.0
+                    if age_i < 8.0:
+                        continue
+                    area_i = float(areas[idx]) if (areas is not None and idx < len(areas)) else 1000.0
+                    # Prefer physically squeezed (smaller-area) G1/S cells with mild jitter
+                    phase_pen = 1.0 if ph_i in (0, 1) else 1.35
+                    score = area_i * phase_pen * float(self.rng.uniform(0.82, 1.18))
+                    cands.append((score, idx))
+                if len(cands) < n_extrude:
+                    # Fallback if almost all cells are newborn or G2
+                    cand_set = {idx for _, idx in cands}
+                    for idx in range(self.n_cells):
+                        if self.alive[idx] and idx not in div_parents and idx not in cand_set:
+                            cands.append((1e9 + float(idx), idx))
+                cands.sort(key=lambda item: item[0])
+                for _, victim in cands[:n_extrude]:
+                    self.alive[victim] = False
+                    if hasattr(self, "_renderable") and victim < len(self._renderable):
+                        self._renderable[victim] = False
+                    self.nucleus_intensity[victim] = 0.0
+                    if hasattr(self, "_geminin_intensity") and victim < len(self._geminin_intensity):
+                        self._geminin_intensity[victim] = 0.0
+                    if hasattr(self, "_fucci_mitotic_blend") and victim < len(self._fucci_mitotic_blend):
+                        self._fucci_mitotic_blend[victim] = 0.0
+                    self._fucci_total_extrusions = int(getattr(self, "_fucci_total_extrusions", 0)) + 1
+
         # Handle divisions from M-phase completion with ZERO visual discontinuity:
         # place daughter Voronoi seeds symmetrically at the exact telophase
         # half-polygon targets so exterior boundaries stay smooth and both
@@ -2057,6 +2116,12 @@ class FucciSim(DynamicVoronoiSim):
             self._fucci_pending_handoffs = []
 
         for parent, excess_clamped in divisions:
+            self._fucci_total_divisions = int(getattr(self, "_fucci_total_divisions", 0)) + 1
+            # Re-sample independent G1 rate for parent & daughter (natural sister desynchronization)
+            if hasattr(self, "_fucci_g1_rate") and parent < len(self._fucci_g1_rate):
+                self._fucci_g1_rate[parent] = float(
+                    np.clip(self.rng.lognormal(0.0, 0.22), 0.58, 1.65)
+                )
             theta, _, c_minus, c_plus, r_tm, r_tp, seed_minus, seed_plus = (
                 self._compute_cell_mitosis_geometry(parent)
             )
@@ -2096,6 +2161,10 @@ class FucciSim(DynamicVoronoiSim):
                     self._fucci_mitotic_blend[child_idx] = 0.0
                 if hasattr(self, "_fucci_mitosis_axis") and child_idx < len(self._fucci_mitosis_axis):
                     self._fucci_mitosis_axis[child_idx] = theta
+                if hasattr(self, "_fucci_g1_rate") and child_idx < len(self._fucci_g1_rate):
+                    self._fucci_g1_rate[child_idx] = float(
+                        np.clip(self.rng.lognormal(0.0, 0.22), 0.58, 1.65)
+                    )
             else:
                 self._divide_append_one(parent, seed_plus)
                 child_idx = self.n_cells - 1
@@ -2145,6 +2214,9 @@ class FucciSim(DynamicVoronoiSim):
             "mean_mem_intensity": float(self.membrane_intensity[alive_mask].mean())
                 if alive_mask.any() else 0.0,
             "n_alive": int(alive_mask.sum()),
+            "n_mitotic": int(phase_counts.get("M", 0)),
+            "total_divisions": int(getattr(self, "_fucci_total_divisions", 0)),
+            "total_extrusions": int(getattr(self, "_fucci_total_extrusions", 0)),
         }
 
     def set_drug_arrest(self, arrest_phase: int, arrest_delay: int = 0):
@@ -2208,6 +2280,11 @@ class FucciSim(DynamicVoronoiSim):
             # Inherit exact parent H2B expression for zero brightness jump at handoff
             self._fucci_h2b_expr = np.concatenate([
                 self._fucci_h2b_expr, [parent_h2b]
+            ])
+        if hasattr(self, "_fucci_g1_rate"):
+            child_g1_rate = float(np.clip(self.rng.lognormal(0.0, 0.22), 0.58, 1.65))
+            self._fucci_g1_rate = np.concatenate([
+                self._fucci_g1_rate, [child_g1_rate]
             ])
         if hasattr(self, "_fucci_mitosis_axis"):
             parent_ax = (

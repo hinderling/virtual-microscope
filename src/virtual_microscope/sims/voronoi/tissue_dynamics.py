@@ -1280,6 +1280,197 @@ class DynamicVoronoiSim(VoronoiSim):
         n_alive = int(self.alive.sum())
         return {"n_killed": n_wounded, "n_alive": n_alive}
 
+    def create_wound_from_mask(
+        self,
+        world_mask: np.ndarray,
+        append: bool = True,
+    ) -> dict:
+        """Create or expand an arbitrary-shape wound from a boolean world mask.
+
+        Cells overlapping ``world_mask`` are ablated (marked dead & non-renderable)
+        and replaced by smoothly yielding Laguerre power-diagram phantom seeds so
+        the monolayer opens cleanly in the exact mask shape and surrounding cells
+        polarize and migrate inward to close the micro-wound.
+        """
+        mask = np.asarray(world_mask, dtype=bool)
+        if mask.shape != (self.height, self.width):
+            mask = cv2.resize(
+                mask.astype(np.uint8),
+                (self.width, self.height),
+                interpolation=cv2.INTER_NEAREST,
+            ).astype(bool)
+
+        if not np.any(mask):
+            return {
+                "n_killed": 0,
+                "n_alive": int(self.alive[: self.n_cells].sum()),
+                "ablation_mask_area": 0,
+                "ablated_centers": [],
+            }
+
+        expected_spacing = float(np.sqrt(self.width * self.height / max(1, self.n_cells)))
+        wounded: list[int] = []
+        render_polys = getattr(self, "render_polygons", None) or getattr(self, "cell_polygons", None)
+
+        for i in range(self.n_cells):
+            if not self.alive[i]:
+                continue
+            px, py = float(self.centers[i, 0]), float(self.centers[i, 1])
+            ix = int(np.clip(round(px), 0, self.width - 1))
+            iy = int(np.clip(round(py), 0, self.height - 1))
+            hit = bool(mask[iy, ix])
+            if not hit and render_polys is not None and i < len(render_polys):
+                poly = render_polys[i]
+                if len(poly) >= 3:
+                    vxs = np.clip(np.rint(poly[:, 0]).astype(int), 0, self.width - 1)
+                    vys = np.clip(np.rint(poly[:, 1]).astype(int), 0, self.height - 1)
+                    # Sample both polygon vertices and midpoints toward centroid
+                    mxs = np.clip(np.rint(0.5 * (poly[:, 0] + px)).astype(int), 0, self.width - 1)
+                    mys = np.clip(np.rint(0.5 * (poly[:, 1] + py)).astype(int), 0, self.height - 1)
+                    frac = 0.5 * (float(mask[vys, vxs].mean()) + float(mask[mys, mxs].mean()))
+                    if frac >= 0.35:
+                        hit = True
+            if hit:
+                wounded.append(i)
+
+        # Tiny sub-cell laser spot fallback: ablate the single closest cell whose
+        # territory contains the mask centroid (within one cell spacing).
+        if not wounded:
+            ys_m, xs_m = np.nonzero(mask)
+            mcx = float(xs_m.mean())
+            mcy = float(ys_m.mean())
+            alive_idx = np.flatnonzero(self.alive[: self.n_cells])
+            if len(alive_idx) > 0:
+                dists = np.hypot(
+                    self.centers[alive_idx, 0] - mcx,
+                    self.centers[alive_idx, 1] - mcy,
+                )
+                k_min = int(np.argmin(dists))
+                if float(dists[k_min]) <= 0.95 * expected_spacing:
+                    wounded.append(int(alive_idx[k_min]))
+
+        ablated_centers: list[tuple[float, float]] = []
+        for i in wounded:
+            self.alive[i] = False
+            self._renderable[i] = False
+            if i < len(self._ghost_weight):
+                self._ghost_weight[i] = 1.0
+            ablated_centers.append((float(self.centers[i, 0]), float(self.centers[i, 1])))
+
+        # Update wound mask (union if appending to an existing open wound)
+        had_existing = (
+            append
+            and self._wound_mask is not None
+            and self.wound_region is not None
+            and self._wound_phantoms is not None
+            and len(self._wound_phantoms) > 0
+        )
+        if had_existing:
+            self._wound_mask = self._wound_mask | mask
+        else:
+            self._wound_mask = mask.copy()
+
+        ys_all, xs_all = np.nonzero(self._wound_mask)
+        if len(xs_all) > 0:
+            x_min, x_max = float(xs_all.min()), float(xs_all.max())
+            y_min, y_max = float(ys_all.min()), float(ys_all.max())
+            w_cx = 0.5 * (x_min + x_max)
+            w_cy = 0.5 * (y_min + y_max)
+            w_bw = max(8.0, x_max - x_min + 1.0)
+            w_bh = max(8.0, y_max - y_min + 1.0)
+            self.wound_region = ("mask", (w_cx, w_cy), (w_bw, w_bh))
+        else:
+            self.wound_region = None
+            self._wound_mask = None
+
+        # Seed cushion phantoms strictly inside the newly ablated mask region
+        if self._wound_mask is not None and self.wound_region is not None:
+            spacing = max(12.0, 0.62 * expected_spacing)
+            self._wound_phantom_spacing = spacing
+            h, w = mask.shape
+            dy = spacing * 0.8660254
+            ys = np.arange(dy * 0.5, h, dy)
+            pts_list = []
+            for row_idx, y in enumerate(ys):
+                x_off = (0.5 * spacing) if (row_idx % 2 == 1) else 0.0
+                xs = np.arange(spacing * 0.5 + x_off, w, spacing)
+                if len(xs) > 0:
+                    pts_list.append(np.column_stack([xs, np.full_like(xs, y)]))
+            if pts_list:
+                grid = np.vstack(pts_list)
+                ix = np.clip(grid[:, 0].astype(int), 0, w - 1)
+                iy = np.clip(grid[:, 1].astype(int), 0, h - 1)
+                grid = grid[mask[iy, ix]]
+            else:
+                grid = np.empty((0, 2), dtype=float)
+
+            active_seeds = (
+                self.centers[: self.n_cells][self.alive[: self.n_cells]]
+                if self.exclude_ghosts_from_voronoi
+                else self.centers[: self.n_cells]
+            )
+            init_buffer = 0.62 * expected_spacing
+            if len(grid) > 0 and len(active_seeds) > 0:
+                tree = cKDTree(active_seeds)
+                d, _ = tree.query(grid, k=1)
+                grid = grid[d > init_buffer]
+
+            if self.exclude_ghosts_from_voronoi and wounded:
+                wounded_pts = self.centers[np.asarray(wounded, dtype=int)].copy()
+                if len(grid) > 0 and len(wounded_pts) > 0:
+                    w_tree = cKDTree(wounded_pts)
+                    dw, _ = w_tree.query(grid, k=1)
+                    grid = grid[dw > 0.52 * spacing]
+                new_phantoms = (
+                    np.vstack([wounded_pts, grid])
+                    if len(grid) > 0
+                    else wounded_pts
+                )
+            else:
+                new_phantoms = grid
+
+            if had_existing and self._wound_phantoms is not None and len(self._wound_phantoms) > 0:
+                if len(new_phantoms) > 0:
+                    ex_tree = cKDTree(self._wound_phantoms)
+                    de, _ = ex_tree.query(new_phantoms, k=1)
+                    new_phantoms = new_phantoms[de > 0.45 * spacing]
+                if len(new_phantoms) > 0:
+                    self._wound_phantoms = np.vstack([
+                        self._wound_phantoms,
+                        new_phantoms.astype(float, copy=True),
+                    ])
+                    old_w = getattr(self, "_wound_phantom_weights", None)
+                    if old_w is None or len(old_w) != len(self._wound_phantoms) - len(new_phantoms):
+                        old_w = np.zeros(len(self._wound_phantoms) - len(new_phantoms), dtype=np.float64)
+                    self._wound_phantom_weights = np.concatenate([
+                        old_w,
+                        np.zeros(len(new_phantoms), dtype=np.float64),
+                    ])
+            else:
+                if len(new_phantoms) > 0:
+                    self._wound_phantoms = new_phantoms.astype(float, copy=True)
+                    self._wound_phantom_weights = np.zeros(len(new_phantoms), dtype=np.float64)
+                else:
+                    self._wound_phantoms = None
+                    self._wound_phantom_weights = None
+                    self.wound_region = None
+                    self._wound_mask = None
+
+            if self._wound_phantoms is not None and len(self._wound_phantoms) > 0:
+                self._wound_phantom_bounds = ("mask",)
+
+        self._bf_full = None
+        self._nuc_full = None
+        self._mem_full = None
+        self._recompute_tissue()
+
+        return {
+            "n_killed": len(wounded),
+            "n_alive": int(self.alive[: self.n_cells].sum()),
+            "ablation_mask_area": int(mask.sum()),
+            "ablated_centers": ablated_centers,
+        }
+
     def _init_wound_phantoms(self, wounded: list[int] | None = None):
         """Initialize persistent phantom seeds inside ``_wound_mask``.
 
@@ -1363,6 +1554,8 @@ class DynamicVoronoiSim(VoronoiSim):
                 y_lo = max(4.0, min(w_cy - 0.5 * w_rh, float(self._wound_phantoms[:, 1].min())))
                 y_hi = min(self.height - 4.0, max(w_cy + 0.5 * w_rh, float(self._wound_phantoms[:, 1].max())))
                 self._wound_phantom_bounds = ("rectangle", x_lo, x_hi, y_lo, y_hi)
+            elif shape == "mask":
+                self._wound_phantom_bounds = ("mask",)
             else:
                 w_rad = float(size[0] if isinstance(size, tuple) else size)
                 max_pr = float(np.hypot(
@@ -1429,6 +1622,7 @@ class DynamicVoronoiSim(VoronoiSim):
         shape, center, size = self.wound_region
         w_cx, w_cy = float(center[0]), float(center[1])
         is_rect = (shape == "rectangle")
+        is_mask = (shape == "mask")
         bounds = getattr(self, "_wound_phantom_bounds", None)
         if is_rect:
             w_rw, w_rh = float(size[0]), float(size[1])
@@ -1440,7 +1634,7 @@ class DynamicVoronoiSim(VoronoiSim):
                 x_hi = min(self.width - 4.0, w_cx + 0.5 * w_rw)
                 y_lo = max(4.0, w_cy - 0.5 * w_rh)
                 y_hi = min(self.height - 4.0, w_cy + 0.5 * w_rh)
-        else:
+        elif not is_mask:
             if bounds is not None and bounds[0] == "circle":
                 _, w_cx, w_cy, w_rad = bounds
             else:
@@ -1554,6 +1748,9 @@ class DynamicVoronoiSim(VoronoiSim):
             if is_rect:
                 phantoms[:, 0] = np.clip(phantoms[:, 0], x_lo, x_hi)
                 phantoms[:, 1] = np.clip(phantoms[:, 1], y_lo, y_hi)
+            elif is_mask:
+                phantoms[:, 0] = np.clip(phantoms[:, 0], 4.0, self.width - 4.0)
+                phantoms[:, 1] = np.clip(phantoms[:, 1], 4.0, self.height - 4.0)
             else:
                 pdx = phantoms[:, 0] - w_cx
                 pdy = phantoms[:, 1] - w_cy
@@ -1568,7 +1765,8 @@ class DynamicVoronoiSim(VoronoiSim):
 
             # Bisector-speed-controlled monotonic Laguerre weight decay:
             # bisector speed against nearest cell = |dw/dt| / (2 * d_min) = v_shrink.
-            v_shrink = (1.65 * v_sheet) * squeeze
+            shrink_mult = 2.05 if is_mask else 1.65
+            v_shrink = (shrink_mult * v_sheet) * squeeze
             d_eff = np.maximum(min_d, 0.12 * expected_spacing)
             weights = np.maximum(w_min_clamp, weights - 2.0 * d_eff * v_shrink * sub_dt)
 
@@ -1671,7 +1869,7 @@ class DynamicVoronoiSim(VoronoiSim):
         it produces zero discontinuity. When all phantoms vanish, wound
         attraction shuts off cleanly.
         """
-        if n_ph <= 0 or self._wound_phantoms is None:
+        if n_ph <= 0 or self._wound_phantoms is None or len(self._wound_phantoms) != n_ph:
             return
         x_hi = float(self.width - 1)
         y_hi = float(self.height - 1)
@@ -2249,6 +2447,41 @@ class DynamicVoronoiSim(VoronoiSim):
             u_out = max(0.0, 1.0 - d_out / max(r * 1.2, 1.0))
             s_out = u_out * u_out * (3.0 - 2.0 * u_out)
             return np.array([vx / dist, vy / dist]) * (0.32 * s_in * s_out)
+
+        elif shape == "mask":
+            phantoms = self._wound_phantoms
+            if phantoms is None or len(phantoms) == 0:
+                return np.zeros(2)
+            dx = phantoms[:, 0] - px
+            dy = phantoms[:, 1] - py
+            dists = np.hypot(dx, dy)
+            d_min = float(dists.min())
+            reach = max(3.0 * expected_spacing, 95.0)
+            if d_min >= reach:
+                return np.zeros(2)
+            # Local Gaussian attraction toward remaining undissolved phantoms so
+            # surrounding cells polarize perpendicular to ANY arbitrary wound shape
+            # (circle, star, curved strip, or multiple disjoint micro-wounds).
+            sigma_r = max(1.35 * expected_spacing, 30.0)
+            kw = np.exp(-0.5 * (dists / sigma_r) ** 2)
+            ph_w = getattr(self, "_wound_phantom_weights", None)
+            if ph_w is not None and len(ph_w) == len(phantoms):
+                d_exp2 = max(expected_spacing * expected_spacing, 1.0)
+                kw = kw * np.clip(np.exp(ph_w / (0.65 * d_exp2)), 0.15, 1.0)
+            w_sum = float(kw.sum())
+            if w_sum <= 1e-8:
+                return np.zeros(2)
+            vx = float((dx * kw).sum() / w_sum)
+            vy = float((dy * kw).sum() / w_sum)
+            vn = float(np.hypot(vx, vy))
+            if vn < 1e-4:
+                return np.zeros(2)
+            # Smooth outer reach falloff and gentle inner center taper (zero pile-up)
+            u_out = max(0.0, 1.0 - d_min / reach)
+            s_out = u_out * u_out * (3.0 - 2.0 * u_out)
+            u_in = min(1.0, vn / max(0.45 * expected_spacing, 10.0))
+            s_in = u_in * u_in * (3.0 - 2.0 * u_in)
+            return np.array([vx / vn, vy / vn]) * (0.36 * s_in * s_out)
 
         return np.zeros(2)
 

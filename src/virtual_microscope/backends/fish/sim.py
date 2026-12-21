@@ -29,7 +29,12 @@ import numpy as np
 
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.sims.voronoi.tissue_dynamics import DynamicVoronoiSim
-from virtual_microscope.sims.voronoi.voronoi import _fast_blur, _get_texture_tiles, _tile_full
+from virtual_microscope.sims.voronoi.voronoi import (
+    _fast_blur,
+    _get_texture_tiles,
+    _paint_quantized,
+    _tile_full,
+)
 
 
 class FishSim(DynamicVoronoiSim):
@@ -52,9 +57,12 @@ class FishSim(DynamicVoronoiSim):
         )
         self._last_exposure_scale: float = 1.0
         self._fish_bg_full: np.ndarray | None = None
-        self._fish_fwhm_world_px: float = 1.25
+        self._fish_cyto_cache: dict | None = None
+        self._fish_fwhm_world_px: float = 0.50
         self._fish_green_mode_id: int | None = None
         self._fish_green_spots: list[list[dict]] = []
+        self._fish_mrna_red: list[list[dict]] = []
+        self._fish_mrna_green: list[list[dict]] = []
         self._fixed_specimen: bool = self._is_static_tissue()
 
     def _is_static_tissue(self) -> bool:
@@ -275,10 +283,11 @@ class FishSim(DynamicVoronoiSim):
         amplified_fraction: float = 0.15,
         deleted_fraction: float = 0.10,
         amplified_copies_range: tuple = (5, 10),
-        probe_intensity: float = 235.0,
+        probe_intensity: float = 242.0,
         probe_intensity_std: float = 16.0,
-        fwhm_world_px: float = 1.25,
+        fwhm_world_px: float = 0.50,
         cluster_amplified: bool = True,
+        cytoplasmic_mrna: bool = True,
     ):
         """Add clinical HER2/SpectrumOrange FISH probes ('fish-channel').
 
@@ -521,6 +530,110 @@ class FishSim(DynamicVoronoiSim):
                 })
             self._fish_green_spots.append(g_spots)
 
+        # Build adherent cytoplasmic silhouette & sample crisp cytoplasmic smFISH mRNA puncta
+        self._fish_cyto_cache = None
+        self._fish_mrna_red = []
+        self._fish_mrna_green = []
+        if cytoplasmic_mrna:
+            cyto_world = self._get_adherent_cyto_world_mask()
+            mrng = np.random.default_rng(int(self.seed) + 149231)
+            for i in range(self.n_cells):
+                if (renderable is not None and not renderable[i]) or (
+                    alive is not None and not alive[i]
+                ):
+                    self._fish_mrna_red.append([])
+                    self._fish_mrna_green.append([])
+                    continue
+                poly = self.render_polygons[i] if i < len(self.render_polygons) else None
+                if poly is None or len(poly) < 3:
+                    self._fish_mrna_red.append([])
+                    self._fish_mrna_green.append([])
+                    continue
+                n_cn = self._fish_copy_numbers[i]
+                if n_cn > locus_copies:
+                    # Transcriptionally bursting / amplified cell: dense crisp mRNA spray
+                    n_red_m = int(mrng.integers(145, 235))
+                    n_grn_m = int(mrng.integers(145, 235))
+                elif n_cn < locus_copies:
+                    # Low-expressing / deleted cell
+                    n_red_m = int(mrng.integers(8, 22))
+                    n_grn_m = int(mrng.integers(10, 26))
+                else:
+                    # Basal expressing cell with natural cell-to-cell heterogeneity
+                    tier = float(mrng.random())
+                    if tier < 0.35:
+                        n_red_m = int(mrng.integers(14, 34))
+                        n_grn_m = int(mrng.integers(16, 38))
+                    else:
+                        n_red_m = int(mrng.integers(32, 72))
+                        n_grn_m = int(mrng.integers(34, 76))
+
+                # Build tight bounding box of cell i's retracted cytoplasmic mask
+                x0_b = max(0, int(np.floor(poly[:, 0].min())))
+                x1_b = min(self.width, int(np.ceil(poly[:, 0].max())) + 1)
+                y0_b = max(0, int(np.floor(poly[:, 1].min())))
+                y1_b = min(self.height, int(np.ceil(poly[:, 1].max())) + 1)
+                bw, bh = x1_b - x0_b, y1_b - y0_b
+                if bw < 4 or bh < 4:
+                    self._fish_mrna_red.append([])
+                    self._fish_mrna_green.append([])
+                    continue
+                cell_u8 = np.zeros((bh, bw), dtype=np.uint8)
+                p_rel = np.rint(poly - np.array([x0_b, y0_b], dtype=np.float32)).astype(np.int32)
+                cv2.fillPoly(cell_u8, [p_rel], 255)
+                valid_px = (cell_u8 > 0) & (cyto_world[y0_b:y1_b, x0_b:x1_b] > 0.24)
+                vy, vx = np.nonzero(valid_px)
+                if len(vx) == 0:
+                    self._fish_mrna_red.append([])
+                    self._fish_mrna_green.append([])
+                    continue
+                ncx, ncy = self._nuc_center(i)
+                r_w = max(3.0, float(self.nucleus_radii[i]))
+                wx_all = vx.astype(np.float32) + float(x0_b)
+                wy_all = vy.astype(np.float32) + float(y0_b)
+                # Exclude nuclear interior so mRNA puncta stay predominantly cytoplasmic
+                # (with ~8% allowed over/under nuclear focal plane as in widefield 3D cells)
+                d_nuc = np.hypot(wx_all - ncx, wy_all - ncy)
+                cyto_only = d_nuc > (0.98 * r_w)
+                if int(cyto_only.sum()) >= 12:
+                    wx_c = wx_all[cyto_only]
+                    wy_c = wy_all[cyto_only]
+                else:
+                    wx_c, wy_c = wx_all, wy_all
+                # Slight perinuclear-to-mid-cytoplasmic enrichment (matches real smFISH)
+                d_c = np.hypot(wx_c - ncx, wy_c - ncy)
+                w_prob = np.exp(-0.5 * (d_c / max(2.6 * r_w, 12.0)) ** 2) + 0.35
+                w_prob /= float(w_prob.sum())
+
+                def _draw_mrna(count: int, base_int: float) -> list[dict]:
+                    if count <= 0:
+                        return []
+                    picks = mrng.choice(len(wx_c), size=count, replace=True, p=w_prob)
+                    out_sp: list[dict] = []
+                    for pk in picks:
+                        sx = float(wx_c[pk] + mrng.uniform(-0.45, 0.45))
+                        sy = float(wy_c[pk] + mrng.uniform(-0.45, 0.45))
+                        if float(mrng.random()) < 0.74:
+                            sz = float(np.clip(mrng.normal(0.0, 0.22), -0.55, 0.55))
+                        else:
+                            sz = float(mrng.choice([-1.0, 1.0]) * mrng.uniform(0.60, 1.25))
+                        sint = float(np.clip(mrng.normal(base_int, 34.0), 110.0, 255.0))
+                        out_sp.append({
+                            "x": sx,
+                            "y": sy,
+                            "z": sz,
+                            "intensity": sint,
+                            "cluster": False,
+                            "mrna": True,
+                        })
+                    return out_sp
+
+                self._fish_mrna_red.append(_draw_mrna(n_red_m, probe_intensity * 0.94))
+                self._fish_mrna_green.append(_draw_mrna(n_grn_m, probe_intensity * 0.96))
+        else:
+            self._fish_mrna_red = [[] for _ in range(self.n_cells)]
+            self._fish_mrna_green = [[] for _ in range(self.n_cells)]
+
         # Build subtle, anatomically aligned Cy3/FITC autofluorescence background once
         self._fish_bg_full = self._build_fish_bg_full()
 
@@ -587,9 +700,9 @@ class FishSim(DynamicVoronoiSim):
                 amplified_fraction=kw.get("amplified_fraction", 0.15),
                 deleted_fraction=kw.get("deleted_fraction", 0.10),
                 amplified_copies_range=kw.get("amplified_copies_range", (5, 10)),
-                probe_intensity=235.0,
+                probe_intensity=242.0,
                 probe_intensity_std=16.0,
-                fwhm_world_px=1.25,
+                fwhm_world_px=0.50,
                 cluster_amplified=True,
             )
 
@@ -673,29 +786,27 @@ class FishSim(DynamicVoronoiSim):
             "per_cell": per_cell,
         }
 
-    # ── Subtle Cy3 autofluorescence background (NO donut rings!) ─────────
+    # ── High-NA adherent spread-cell cytoplasm & crisp 60x DAPI ──────────
 
-    def _build_fish_bg_full(self) -> np.ndarray:
-        """Pre-bake ultra-faint Cy3 tissue/chromatin autofluorescence at internal res.
+    def _build_adherent_cyto_field(self, h: int, w: int, s: float) -> tuple[np.ndarray, np.ndarray]:
+        """Build retracted adherent spread-cell cytoplasm silhouette & fine texture.
 
-        Matches real clinical SpectrumOrange micrographs: pitch-dark background
-        with barely-visible (~4-9 ADU, 20-30x dimmer than bright FISH spots)
-        mottled chromatin autofluorescence strictly aligned to VoronoiSim's
-        organic nuclei, plus gentle local widefield scatter around dense
-        amplified probe clusters. Zero bright nuclear envelope rings!
+        Produces organic concave intercellular clefts (pitch-black extracellular
+        space between spread cells), delicate wispy ruffled plasma membranes, and
+        fine granular cytoplasmic autofluorescence matching 60x epifluorescence.
+        Returns ``(cyto_mask_01, cyto_textured_01)`` at shape ``(h, w)``.
         """
-        s = float(self.internal_scale)
-        h, w = self._ih, self._iw
+        cache = getattr(self, "_fish_cyto_cache", None)
+        if cache is not None and cache.get("shape") == (h, w):
+            return cache["mask"], cache["tex"]
+
         renderable = getattr(self, "_renderable", None)
         alive = getattr(self, "alive", None)
-
         self._ensure_cell_looks()
-        tiles = _get_texture_tiles(self.internal_scale)
+        ws_int = max(1, int(round(s)))
+        tiles = _get_texture_tiles(ws_int)
         tile_n = tiles["n"]
 
-        bg = np.zeros((h, w), dtype=np.float32)
-
-        # 1. Whisper-faint non-specific tissue cytoplasm autofluorescence (~1.2 ADU)
         cell_polys = [
             np.rint(poly * s).astype(np.int32)
             for i, poly in enumerate(self.render_polygons[: self.n_cells])
@@ -703,14 +814,198 @@ class FishSim(DynamicVoronoiSim):
             and (renderable is None or renderable[i])
             and (alive is None or alive[i])
         ]
-        if cell_polys:
-            cm = np.zeros((h, w), dtype=np.uint8)
-            cv2.fillPoly(cm, cell_polys, 255, lineType=cv2.LINE_AA)
-            cyto_f = _fast_blur(cm.astype(np.float32) * (1.0 / 255.0), 1.0 * s)
-            cyto_fine = _tile_full(tiles["cyto_fine"], tile_n, h, w, ox=self.seed * 17, oy=self.seed * 11)
-            bg += cyto_f * np.clip(1.5 + 0.55 * cyto_fine, 0.4, 2.8)
+        if not cell_polys:
+            z = np.zeros((h, w), dtype=np.float32)
+            return z, z
 
-        # 2. Ultra-faint mottled nuclear chromatin bleed/autofluorescence (~4-8 ADU)
+        cm = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillPoly(cm, cell_polys, 255, lineType=cv2.LINE_AA)
+
+        # Carve delicate organic intercellular clefts (narrow touching borders +
+        # dark extracellular pockets at cell corners, matching 60x adherent cells)
+        seam_u8 = np.zeros((h, w), dtype=np.uint8)
+        seam_t = max(1, int(round(1.35 * s)))
+        cv2.polylines(seam_u8, cell_polys, True, 255, thickness=seam_t, lineType=cv2.LINE_AA)
+        b = max(2, int(round(1.5 * s)))
+        seam_u8[:b, :] = 0
+        seam_u8[-b:, :] = 0
+        seam_u8[:, :b] = 0
+        seam_u8[:, -b:] = 0
+
+        inner_u8 = cm.copy()
+        inner_u8[seam_u8 > 0] = 0
+        dt_pad = max(12, int(round(16.0 * s)))
+        inner_pad = cv2.copyMakeBorder(inner_u8, dt_pad, dt_pad, dt_pad, dt_pad, cv2.BORDER_REPLICATE)
+        dist_wall = cv2.distanceTransform(inner_pad, cv2.DIST_L2, 5)[dt_pad:dt_pad + h, dt_pad:dt_pad + w]
+
+        cyto_med = _tile_full(tiles["cyto_med"], tile_n, h, w, ox=self.seed * 19, oy=self.seed * 23)
+        cyto_fine = _tile_full(tiles["cyto_fine"], tile_n, h, w, ox=self.seed * 11, oy=self.seed * 37)
+
+        # Gentle feathered retraction along cell margins with dark corner pockets
+        edge_shift = (0.85 * s) * np.clip(cyto_med, -1.2, 1.2)
+        retract_dist = dist_wall + edge_shift - (0.65 * s)
+        cyto_mask = np.clip(retract_dist / max(2.2 * s, 1.4), 0.0, 1.0)
+        cyto_mask = cyto_mask * cyto_mask * (3.0 - 2.0 * cyto_mask)
+        cyto_mask *= (cm.astype(np.float32) * np.float32(1.0 / 255.0))
+
+        # Delicate bright wispy actin cortex rim + fine silky frosted-glass cytoplasmic grain
+        cyto_mask_s = _fast_blur(cyto_mask, 0.40 * s)
+        edge_rim = np.maximum(
+            cyto_mask_s - _fast_blur(cyto_mask_s, 1.45 * s),
+            0.0,
+        ) * 2.4
+        tex = cyto_mask_s * np.clip(
+            0.84 + 0.11 * cyto_med + 0.22 * cyto_fine + 0.42 * edge_rim,
+            0.48, 1.48,
+        )
+        tex = np.clip(tex, 0.0, 1.5).astype(np.float32)
+        self._fish_cyto_cache = {"shape": (h, w), "mask": cyto_mask_s, "tex": tex}
+        return cyto_mask_s, tex
+
+    def _get_adherent_cyto_world_mask(self) -> np.ndarray:
+        """World-scale adherent cytoplasmic silhouette for placing cytoplasmic mRNA."""
+        mask, _ = self._build_adherent_cyto_field(self.height, self.width, 1.0)
+        return mask
+
+    def _render_nuc_full(self) -> np.ndarray:
+        """Crisp 60x high-NA DAPI nuclear renderer with sharp chromatin, dark nucleoli,
+        and faint textured cytoplasmic cell silhouettes.
+        """
+        ws = self._voronoi_work_scale()
+        self._voronoi_last_ws = ws
+        s = float(ws)
+        h, w = self.height * ws, self.width * ws
+        renderable = getattr(self, "_renderable", None)
+        alive = getattr(self, "alive", None)
+        self._ensure_cell_looks()
+        tiles = _get_texture_tiles(ws)
+        tile_n = tiles["n"]
+
+        # Pitch-dark extracellular floor + realistic textured cytoplasmic silhouette
+        img = np.full((h, w), 1.5, dtype=np.float32)
+        _, cyto_tex = self._build_adherent_cyto_field(h, w, s)
+        img += cyto_tex * np.float32(22.0)
+
+        pos_mask = self.has_nucleus_marker.copy()
+        if alive is not None:
+            pos_mask &= alive[: self.n_cells]
+        nuc_idxs, nuc_centers_i, nuc_radii_i, nuc_polys_i = self._build_nucleus_geometry(
+            renderable=renderable, positive_mask=pos_mask,
+        )
+        if len(nuc_idxs) > 0:
+            ratio = s / float(self.internal_scale)
+            if ratio != 1.0:
+                nuc_centers = nuc_centers_i * np.float32(ratio)
+                nuc_radii = nuc_radii_i * np.float32(ratio)
+                nuc_polys_f = nuc_polys_i * np.float32(ratio)
+            else:
+                nuc_centers = nuc_centers_i
+                nuc_radii = nuc_radii_i
+                nuc_polys_f = nuc_polys_i
+
+            vals = np.clip(self.nucleus_intensity[nuc_idxs], 0.0, 1.25).astype(np.float32)
+            vmax = max(1.0, float(vals.max()))
+            v_norm = vals / np.float32(vmax)
+
+            nuc_polys_int = [np.rint(p).astype(np.int32) for p in nuc_polys_f]
+            mid_polys_int = [
+                np.rint(c[None, :] + np.float32(0.84) * (p - c[None, :])).astype(np.int32)
+                for p, c in zip(nuc_polys_f, nuc_centers)
+            ]
+            inner_polys_int = [
+                np.rint(c[None, :] + np.float32(0.56) * (p - c[None, :])).astype(np.int32)
+                for p, c in zip(nuc_polys_f, nuc_centers)
+            ]
+
+            dome_u8 = np.zeros((h, w), dtype=np.uint8)
+            _paint_quantized(dome_u8, nuc_polys_int, 0.72 * v_norm, bins=32)
+            _paint_quantized(dome_u8, mid_polys_int, 0.90 * v_norm, bins=32)
+            _paint_quantized(dome_u8, inner_polys_int, v_norm, bins=32)
+            # High-NA sharp nuclear edge (much crisper than generic 20x widefield)
+            dome = _fast_blur(dome_u8.astype(np.float32) * np.float32(vmax / 255.0), 0.28 * s)
+
+            # Crisp nuclear-lamina heterochromatin rim
+            rim_u8 = np.zeros((h, w), dtype=np.uint8)
+            rim_t = max(1, int(round(0.45 * s)))
+            q_rim = np.clip(np.rint(v_norm * 16), 0, 16).astype(np.int32)
+            for k in np.unique(q_rim):
+                if k <= 0:
+                    continue
+                grp = [nuc_polys_int[j] for j in np.flatnonzero(q_rim == k)]
+                cv2.polylines(rim_u8, grp, True, int(round(k * 255.0 / 16.0)),
+                              thickness=rim_t, lineType=cv2.LINE_AA)
+            rim = _fast_blur(rim_u8.astype(np.float32) * np.float32(vmax / 255.0), 0.30 * s)
+
+            sig = np.float32(178.0) * dome + np.float32(28.0) * rim
+
+            if self.textured_nuclei:
+                chrom_tex = self._sample_cell_texture(
+                    tiles["chromatin"], tile_n, nuc_idxs, nuc_polys_int, nuc_centers,
+                    target_shape=(h, w),
+                )
+                fine_tex = self._sample_cell_texture(
+                    tiles["cyto_fine"], tile_n, nuc_idxs, nuc_polys_int, nuc_centers,
+                    target_shape=(h, w),
+                )
+                # Ultra-crisp dark circular nucleoli cutouts + bright perinucleolar rim
+                nucleoli = self._render_nucleoli_field(
+                    nuc_idxs, nuc_centers, nuc_radii, target_shape=(h, w), scale=s,
+                )
+                # Sharpen nucleoli contrast for high-NA 60x look
+                nucleoli = np.clip((nucleoli - 0.12) / 0.72, 0.0, 1.0)
+                perinuc_het = np.maximum(_fast_blur(nucleoli, 0.55 * s) - nucleoli, np.float32(0.0))
+                chromo = self._render_chromocenters_field(
+                    nuc_idxs, nuc_centers, nuc_radii, target_shape=(h, w), scale=s,
+                )
+
+                # Fine high-NA mottled chromatin (rich sapphire variation without chunky black holes)
+                chrom_mod = np.clip(
+                    np.float32(0.98) + np.float32(0.22) * chrom_tex + np.float32(0.24) * fine_tex
+                    + np.float32(0.16) * np.maximum(chrom_tex - np.float32(0.45), np.float32(0.0)),
+                    np.float32(0.58), np.float32(1.48),
+                )
+                sig *= chrom_mod
+                nuc_gate = np.clip(dome * np.float32(1.5), np.float32(0.0), np.float32(1.0))
+                sig += (np.float32(62.0) * chromo + np.float32(48.0) * perinuc_het) * nuc_gate * (np.float32(1.0) - np.float32(0.84) * nucleoli)
+                # Crisp dark sapphire-indigo circular nucleoli cutouts (never dropping below nuclear floor)
+                void_depth = np.clip(np.float32(0.66) + np.float32(0.06) * chrom_tex, np.float32(0.58), np.float32(0.74))
+                sig *= (np.float32(1.0) - void_depth * nucleoli)
+
+            # Minimal tight high-NA optical glow (preserves crisp chromatin)
+            sig += np.float32(0.06) * _fast_blur(sig, 1.8 * s)
+            # Additive-max blend avoids any dark boundary seam between cytoplasm & nucleus
+            img = np.maximum(img, sig) + np.float32(0.12) * np.minimum(img, sig)
+
+        img_u8 = np.clip(img, 0.0, 255.0).astype(np.uint8)
+        if img_u8.shape[:2] != (self._ih, self._iw):
+            img_u8 = cv2.resize(img_u8, (self._iw, self._ih), interpolation=cv2.INTER_LINEAR)
+        return cv2.cvtColor(img_u8, cv2.COLOR_GRAY2BGR)
+
+    # ── Subtle Cy3/FITC cytoplasmic autofluorescence silhouette ──────────
+
+    def _build_fish_bg_full(self) -> np.ndarray:
+        """Pre-bake subtle textured adherent cytoplasmic autofluorescence at internal res.
+
+        Combines with DAPI in 3-channel RGB merges to render the authentic faint
+        textured dark-grey cytoplasmic cell silhouettes and pitch-black
+        extracellular gaps characteristic of 60x epifluorescence FISH.
+        """
+        s = float(self.internal_scale)
+        h, w = self._ih, self._iw
+        renderable = getattr(self, "_renderable", None)
+        alive = getattr(self, "alive", None)
+
+        self._ensure_cell_looks()
+
+        bg = np.zeros((h, w), dtype=np.float32)
+
+        # 1. Faint textured adherent cytoplasmic cell silhouette (~10-16 ADU inside
+        #    retracted cell bodies, 0 in extracellular black gaps)
+        _, cyto_tex = self._build_adherent_cyto_field(h, w, s)
+        bg += cyto_tex * np.float32(13.0)
+
+        # 2. Attenuate cytoplasmic autofluorescence gently inside DAPI nuclear footprint
+        #    so royal-blue DAPI nuclei stay pure and clean (no muddy grey wash)
         pos_mask = self.has_nucleus_marker.copy()
         if alive is not None:
             pos_mask &= alive[: self.n_cells]
@@ -721,36 +1016,10 @@ class FishSim(DynamicVoronoiSim):
             nuc_polys_i = [np.rint(p).astype(np.int32) for p in nuc_polys_f]
             nuc_u8 = np.zeros((h, w), dtype=np.uint8)
             cv2.fillPoly(nuc_u8, nuc_polys_i, 255, lineType=cv2.LINE_AA)
-            nuc_soft = _fast_blur(nuc_u8.astype(np.float32) * (1.0 / 255.0), 0.9 * s)
+            nuc_soft = _fast_blur(nuc_u8.astype(np.float32) * (1.0 / 255.0), 0.55 * s)
+            bg *= (np.float32(1.0) - np.float32(0.86) * nuc_soft)
 
-            chrom_tex = self._sample_cell_texture(
-                tiles["chromatin"], tile_n, nuc_idxs, nuc_polys_i, nuc_centers,
-            )
-            nucleoli = self._render_nucleoli_field(nuc_idxs, nuc_centers, nuc_radii)
-
-            # Subtle mottled chromatin ghost (~2.6-4.2 ADU, clean dark nucleolar voids)
-            chrom_mod = np.clip(0.85 + 0.45 * chrom_tex, 0.25, 1.65)
-            bg += 2.8 * nuc_soft * chrom_mod * (1.0 - 0.72 * nucleoli)
-
-        # 3. Subtle widefield out-of-focus scatter glow right around amplified clusters
-        cluster_scatter = np.zeros((h, w), dtype=np.float32)
-        has_cluster = False
-        for cell_spots in getattr(self, "_fish_spots", []):
-            for sp in cell_spots:
-                if sp.get("cluster", False):
-                    has_cluster = True
-                    ix = int(round(sp["x"] * s))
-                    iy = int(round(sp["y"] * s))
-                    if 0 <= ix < w and 0 <= iy < h:
-                        cluster_scatter[iy, ix] += 1.0
-        if has_cluster:
-            # Convolve cluster density into a soft ~3.0-world-px local red bloom
-            bloom = _fast_blur(cluster_scatter, 3.0 * s)
-            peak_b = float(bloom.max())
-            if peak_b > 1e-6:
-                bg += np.clip(bloom / peak_b * 14.0, 0.0, 14.0)
-
-        return np.clip(bg, 0.0, 22.0)
+        return np.clip(bg, 0.0, 32.0)
 
     # ── Fast Airy/Gaussian 3D-PSF spot rendering ─────────────────────────
 
@@ -775,10 +1044,10 @@ class FishSim(DynamicVoronoiSim):
         broadens the PSF and reduces peak amplitude (energy conservation).
         """
         h, w = buf.shape
-        fwhm_w = float(getattr(self, "_fish_fwhm_world_px", 1.45))
+        fwhm_w = float(getattr(self, "_fish_fwhm_world_px", 0.42))
         sigma_world = fwhm_w / 2.355
-        # Diffraction-limited spot width in target buffer pixels (floor avoids aliasing)
-        sigma0 = float(np.hypot(sigma_world * px_per_world, 0.58))
+        # Ultra-crisp high-NA diffraction-limited pinpoint width (~0.55..0.95 px)
+        sigma0 = float(np.clip(np.hypot(sigma_world * px_per_world, 0.36), 0.48, 0.98))
 
         # Smooth Rayleigh axial range (~half DOF, capped so 3D intra-nuclear Z shows cleanly)
         z_rayleigh = max(0.45, min(1.35, dof * 0.42))
@@ -836,9 +1105,9 @@ class FishSim(DynamicVoronoiSim):
                         far_sigmas.append(sigma_eff)
                     continue
 
-                # Direct exact sub-pixel 2-component Airy/Gaussian splat
-                sigma_wing = sigma_eff * 2.10
-                r_px = max(3, int(np.ceil(sigma_wing * 2.5)))
+                # Direct exact sub-pixel high-NA 2-component Airy/Gaussian splat
+                sigma_wing = sigma_eff * 1.72
+                r_px = max(2, int(np.ceil(sigma_wing * 2.2)))
                 xi_i = int(round(vx))
                 yi_i = int(round(vy))
                 x_lo = max(0, xi_i - r_px)
@@ -856,7 +1125,7 @@ class FishSim(DynamicVoronoiSim):
                 # Separable outer product is ~4x faster than 2D meshgrid exp
                 core = np.outer(np.exp(dy2 * inv_c), np.exp(dx2 * inv_c))
                 wing = np.outer(np.exp(dy2 * inv_w), np.exp(dx2 * inv_w))
-                buf[y_lo:y_hi, x_lo:x_hi] += amp * (0.85 * core + 0.15 * wing)
+                buf[y_lo:y_hi, x_lo:x_hi] += amp * (0.91 * core + 0.09 * wing)
 
         if far_buf is not None and far_sigmas:
             mean_s = float(np.mean(far_sigmas))
@@ -882,18 +1151,18 @@ class FishSim(DynamicVoronoiSim):
             focal_plane=float(self.tissue_z),
             dof=float(self._dof),
             blur_scale=float(self._blur_scale_table.get(self.current_objectiv, 0.5)),
-            spots_list=getattr(self, "_fish_spots", []),
+            spots_list=getattr(self, "_fish_spots", []) + getattr(self, "_fish_mrna_red", []),
         )
         img_g = np.clip(buf, 0.0, 255.0).astype(np.uint8)
         return cv2.merge([img_g, img_g, img_g])
 
     def _render_fish_green_full(self) -> np.ndarray:
-        """Render full-tissue SpectrumGreen (CEP17/FITC) FISH image at internal resolution."""
+        """Render full-tissue SpectrumGreen (CEP17/FITC + mRNA) FISH image at internal resolution."""
         s = float(self.internal_scale)
         if self._fish_bg_full is None or self._fish_bg_full.shape != (self._ih, self._iw):
             self._fish_bg_full = self._build_fish_bg_full()
 
-        buf = self._fish_bg_full * 0.65
+        buf = self._fish_bg_full * 0.92
         self._splat_fish_spots(
             buf=buf,
             x0_world=0.0,
@@ -903,7 +1172,7 @@ class FishSim(DynamicVoronoiSim):
             focal_plane=float(self.tissue_z),
             dof=float(self._dof),
             blur_scale=float(self._blur_scale_table.get(self.current_objectiv, 0.5)),
-            spots_list=getattr(self, "_fish_green_spots", []),
+            spots_list=getattr(self, "_fish_green_spots", []) + getattr(self, "_fish_mrna_green", []),
         )
         img_g = np.clip(buf, 0.0, 255.0).astype(np.uint8)
         return cv2.merge([img_g, img_g, img_g])
@@ -975,9 +1244,13 @@ class FishSim(DynamicVoronoiSim):
         half_px_bias = 0.5 * (float(out_w) / float(fov_int)) - 0.5
 
         if is_green:
-            # Subtle FITC perinuclear/cytoplasmic autofluorescence ghost (matches ref_fish_fl)
-            vp *= 0.80
+            vp *= 0.94
 
+        spots_combined = (
+            getattr(self, "_fish_green_spots", []) + getattr(self, "_fish_mrna_green", [])
+            if is_green
+            else getattr(self, "_fish_spots", []) + getattr(self, "_fish_mrna_red", [])
+        )
         self._splat_fish_spots(
             buf=vp,
             x0_world=float(x0) / float(s),
@@ -987,18 +1260,12 @@ class FishSim(DynamicVoronoiSim):
             focal_plane=float(self.focal_plane),
             dof=float(self._dof),
             blur_scale=blur_scale,
-            spots_list=getattr(self, "_fish_green_spots", []) if is_green else getattr(self, "_fish_spots", []),
+            spots_list=spots_combined,
         )
 
-        # Gentle widefield bloom on bright overlapping amplified clusters + soft shoulder
-        # so tightly packed cluster spots retain crisp individual peaks instead of clipping flat
-        hot_excess = np.maximum(vp - 195.0, 0.0)
-        if float(hot_excess.max()) > 1.0:
-            vp += 0.14 * _fast_blur(hot_excess, max(1.4, 1.15 * px_per_world))
-
-        # Soft photographic highlight compression above 215 ADU preserves sub-spot separation
-        over = np.maximum(vp - 215.0, 0.0)
-        vp = np.minimum(vp, 215.0) + 40.0 * np.tanh(over / 65.0)
+        # Crisp high-NA highlight compression preserves pinpoint diffraction peaks
+        over = np.maximum(vp - 218.0, 0.0)
+        vp = np.minimum(vp, 218.0) + 37.0 * np.tanh(over / 65.0)
 
         vp_u8 = np.clip(vp, 0.0, 255.0).astype(np.uint8)
         return cv2.merge([vp_u8, vp_u8, vp_u8])

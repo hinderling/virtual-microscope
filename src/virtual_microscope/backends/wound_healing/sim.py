@@ -82,7 +82,8 @@ def _build_static_wound_cache(sim, ov_s: int) -> dict:
     fine_grain = fine_grain / max(float(fine_grain.std()), 1e-5)
 
     # Delicate parallel pipette micro-scratches etched into tissue-culture
-    # plastic along the scratch axis (rectangular scratch wounds only).
+    # plastic along the scratch axis (rectangular scratch wounds only; laser
+    # ablation leaves clean bare polystyrene with zero mechanical scratch tracks).
     scratch_field = np.zeros((h_ov, w_ov), dtype=np.float32)
     shape, center, size = region
     if shape == "rectangle":
@@ -269,6 +270,59 @@ def _generate_sparse_debris(sim) -> list[dict]:
                 "shade": float(rng.uniform(18.0, 32.0)),
                 "has_dapi": False,
                 "drift": (float(rng.normal(0.0, 0.08)), float(rng.normal(0.0, 0.08))),
+            })
+    return items
+
+
+def _generate_laser_debris(
+    sim,
+    ablated_centers: list[tuple[float, float]],
+    created_time: float,
+) -> list[dict]:
+    """Generate subtle transient laser-lysed cellular debris at ablated cell sites.
+
+    Laser micro-ablation vaporizes targeted cells cleanly, leaving a small
+    number of faint transient membrane vesicles and 1–3 tiny refractile lysed
+    remnants that drift slightly and dissolve over ~18–26 time units or as
+    migrating wound-edge cells advance over them.
+    """
+    if not ablated_centers:
+        return []
+    n_evt = len(getattr(sim, "_slm_ablation_events", []))
+    rng = np.random.default_rng(int(getattr(sim, "seed", 0)) + 31337 + n_evt * 7919)
+    items: list[dict] = []
+    # Cap total debris so large SLM masks remain crisp and readable
+    n_cells_ab = len(ablated_centers)
+    stride = max(1, n_cells_ab // 9)
+    chosen = ablated_centers[::stride][:9]
+    for k, (ax, ay) in enumerate(chosen):
+        if k < min(4, max(1, len(chosen) // 2)):
+            items.append({
+                "kind": "refractile",
+                "x": float(ax + rng.normal(0.0, 3.0)),
+                "y": float(ay + rng.normal(0.0, 3.0)),
+                "r": float(rng.uniform(1.4, 2.5)),
+                "bright": float(rng.uniform(20.0, 34.0)),
+                "ring": float(rng.uniform(22.0, 34.0)),
+                "bleb": bool(rng.random() < 0.40),
+                "bleb_ang": float(rng.uniform(0.0, 2.0 * np.pi)),
+                "has_dapi": bool(k < 2),
+                "dapi_val": int(rng.integers(18, 34)),
+                "drift": (float(rng.normal(0.0, 0.14)), float(rng.normal(0.0, 0.14))),
+                "created_time": float(created_time),
+                "lifetime": float(rng.uniform(16.0, 26.0)),
+            })
+        else:
+            items.append({
+                "kind": "vesicle",
+                "x": float(ax + rng.normal(0.0, 4.0)),
+                "y": float(ay + rng.normal(0.0, 4.0)),
+                "r": float(rng.uniform(0.9, 1.8)),
+                "shade": float(rng.uniform(15.0, 28.0)),
+                "has_dapi": False,
+                "drift": (float(rng.normal(0.0, 0.12)), float(rng.normal(0.0, 0.12))),
+                "created_time": float(created_time),
+                "lifetime": float(rng.uniform(14.0, 24.0)),
             })
     return items
 
@@ -518,12 +572,12 @@ def _render_leading_edge_protrusions(
 
         half_span = float(st["half_span"]) * (0.55 + 0.52 * amp)
 
-        is_leader = crng.random() < 0.34
+        is_leader = crng.random() < 0.40
         reach_base = (
-            float(crng.uniform(0.58, 1.02)) if is_leader
-            else float(crng.uniform(0.28, 0.56))
+            float(crng.uniform(0.64, 1.12)) if is_leader
+            else float(crng.uniform(0.30, 0.58))
         ) * cell_r_typ * mig_scale
-        reach_base = max(4.2, min(24.0, reach_base))
+        reach_base = max(4.2, min(26.0, reach_base))
 
         # Smooth multi-lobed organic ruffle harmonics + gentle continuous motion
         h1 = float(crng.uniform(-0.22, 0.22))
@@ -654,14 +708,19 @@ def _wound_realism_overlay(sim, base_img, mode):
             if not d.get("has_dapi", False):
                 continue
             dx, dy = d["drift"]
-            px = d["x"] + dx * min(mig_time, 20.0)
-            py = d["y"] + dy * min(mig_time, 20.0)
+            d_age = max(0.0, cur_time - float(d.get("created_time", created_time)))
+            d_life = d.get("lifetime")
+            life_vis = 1.0 if not d_life else float(np.clip(1.0 - d_age / float(d_life), 0.0, 1.0))
+            if life_vis < 0.04:
+                continue
+            px = d["x"] + dx * min(d_age, 20.0)
+            py = d["y"] + dy * min(d_age, 20.0)
             # Smoothly fade out once migrating cells approach
-            vis = 1.0
+            vis = life_vis
             if len(alive_centers) > 0:
                 d2 = (alive_centers[:, 0] - px) ** 2 + (alive_centers[:, 1] - py) ** 2
                 d_min = float(np.sqrt(d2.min()))
-                vis = float(np.clip((d_min - 14.0) / 8.0, 0.0, 1.0))
+                vis *= float(np.clip((d_min - 14.0) / 8.0, 0.0, 1.0))
                 if vis < 0.05:
                     continue
             ix, iy = int(round(px * s)), int(round(py * s))
@@ -732,12 +791,12 @@ def _wound_realism_overlay(sim, base_img, mode):
             78.0, 138.0,
         )
         lam_outer_halo = np.maximum(fast_blur(lam_mask, 2.3 * ov_s) - lam_mask, 0.0) * bare_plastic
-        delta += 22.0 * lam_outer_halo * halo_mod
+        delta += 28.0 * lam_outer_halo * halo_mod
     if float(filo_mask.max()) > 0.01:
         delta -= 18.0 * filo_mask
 
     # Subtle F-actin polarization streaks inside leading-edge cell bodies
-    delta -= 6.5 * stress_field
+    delta -= 7.5 * stress_field
 
     # 3c. Silky, organically modulated phase-contrast Becke halo hugging
     # the retracted concave cell bays (suppressed under protruding lamellipodia
@@ -748,11 +807,11 @@ def _wound_realism_overlay(sim, base_img, mode):
     halo_wide = fast_blur(cell_mask, 2.8 * ov_s)
     halo_tight = fast_blur(cell_mask, 0.75 * ov_s)
     becke = np.maximum(halo_wide - halo_tight, 0.0) * bare_plastic
-    delta += 38.0 * becke * halo_mod * (0.25 + 0.75 * bay_weight)
+    delta += 48.0 * becke * halo_mod * (0.28 + 0.72 * bay_weight)
 
     # Subtle dark internal phase rim just inside non-lamellipodial free borders
     inner_rim = np.maximum(halo_tight - halo_wide, 0.0) * cell_mask * wound_env * bay_weight
-    delta -= 20.0 * inner_rim
+    delta -= 24.0 * inner_rim
 
     # 3d. Sparse realistic detached dead cells & subtle out-of-focus vesicles
     debris = getattr(sim, "_wound_sparse_debris", None)
@@ -765,12 +824,17 @@ def _wound_realism_overlay(sim, base_img, mode):
 
         for d in debris:
             dx, dy = d["drift"]
-            px = d["x"] + dx * min(mig_time, 20.0)
-            py = d["y"] + dy * min(mig_time, 20.0)
+            d_age = max(0.0, cur_time - float(d.get("created_time", created_time)))
+            d_life = d.get("lifetime")
+            life_vis = 1.0 if not d_life else float(np.clip(1.0 - d_age / float(d_life), 0.0, 1.0))
+            if life_vis < 0.02:
+                continue
+            px = d["x"] + dx * min(d_age, 20.0)
+            py = d["y"] + dy * min(d_age, 20.0)
             ix, iy = int(round(px * ov_s)), int(round(py * ov_s))
             if not (0 <= ix < w_ov and 0 <= iy < h_ov):
                 continue
-            vis = float(np.clip((bare_plastic[iy, ix] - 0.35) / 0.45, 0.0, 1.0))
+            vis = life_vis * float(np.clip((bare_plastic[iy, ix] - 0.35) / 0.45, 0.0, 1.0))
             if vis < 0.02:
                 continue
             if d["kind"] == "refractile":
@@ -934,6 +998,14 @@ class WoundHealingSim(DynamicVoronoiSim):
             SampleFluorophore("dapi", 1, "DAPI", relative_brightness=1.45),
             SampleFluorophore("ecad", 2, "mScarlet3", relative_brightness=1.0),
         ]
+        # SLM laser ablation state & repeatable closed-loop healing tracking
+        self._target_confluent_cells: int = int(self.n_cells)
+        self._slm_ablation_events: list[dict] = []
+        self._last_slm_ablation_time: float | None = None
+        self._last_slm_ablation_mask: np.ndarray | None = None
+        self._last_slm_ablation_result: dict | None = None
+        self._last_snap_raw_mask: np.ndarray | None = None
+        self._laser_repop_accum: float = 0.0
         _patch_create_wound(self)
         _patch_render_for_wound(self)
 
@@ -942,10 +1014,295 @@ class WoundHealingSim(DynamicVoronoiSim):
         self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
         self._tx_fields_cache = None
 
+    # ── SLM Laser Ablation (arbitrary shape, repeatable closed-loop) ──────
+
+    def _map_slm_to_world_mask(self, mask: np.ndarray) -> np.ndarray:
+        """Map a viewport-space or world-space SLM mask to `(height, width)` bool."""
+        arr = np.asarray(mask)
+        if arr.ndim == 3:
+            arr = arr.any(axis=-1)
+        m_bool = arr.astype(bool)
+
+        fov_world = self._FOV_MAP.get(
+            int(getattr(self, "current_objectiv", 10)),
+            min(512, self.width),
+        )
+        # If mask matches viewport and objective zooms in (or world > viewport),
+        # map viewport coordinates to world coordinates respecting camera_offset.
+        is_viewport_shaped = m_bool.shape == (self.viewport_height, self.viewport_width)
+        if is_viewport_shaped and (fov_world != self.width or self.width != self.viewport_width or self.height != self.viewport_height):
+            cx = int(self.camera_offset[0]) + self.viewport_width // 2
+            cy = int(self.camera_offset[1]) + self.viewport_height // 2
+            mask_fov = cv2.resize(
+                m_bool.astype(np.uint8),
+                (fov_world, fov_world),
+                interpolation=cv2.INTER_NEAREST,
+            ).astype(bool)
+            world_mask = np.zeros((self.height, self.width), dtype=bool)
+            half = fov_world // 2
+            x0 = max(0, min(cx - half, self.width - fov_world))
+            y0 = max(0, min(cy - half, self.height - fov_world))
+            wx1 = min(self.width, x0 + fov_world)
+            wy1 = min(self.height, y0 + fov_world)
+            world_mask[y0:wy1, x0:wx1] = mask_fov[: wy1 - y0, : wx1 - x0]
+            return world_mask
+
+        if m_bool.shape != (self.height, self.width):
+            return cv2.resize(
+                m_bool.astype(np.uint8),
+                (self.width, self.height),
+                interpolation=cv2.INTER_NEAREST,
+            ).astype(bool)
+        return m_bool
+
+    def ablate_mask(self, world_mask: np.ndarray, append: bool = True) -> dict:
+        """Laser-ablate cells under a world-space boolean mask.
+
+        Removes/lyses overlapping cells into subtle transient debris and opens
+        a clean micro-wound of the exact illuminated shape. Surrounding cells
+        immediately polarize and migrate inward to heal the wound. Can be
+        invoked repeatedly in one continuous run (even after earlier wounds
+        have completely healed).
+        """
+        wm = np.asarray(world_mask, dtype=bool)
+        if wm.shape != (self.height, self.width):
+            wm = cv2.resize(
+                wm.astype(np.uint8),
+                (self.width, self.height),
+                interpolation=cv2.INTER_NEAREST,
+            ).astype(bool)
+
+        if not np.any(wm):
+            return {
+                "n_killed": 0,
+                "n_alive": int(self.alive[: self.n_cells].sum()),
+                "ablation_mask_area": 0,
+                "ablated_centers": [],
+            }
+
+        had_open_wound = (
+            append
+            and self._wound_mask is not None
+            and self.wound_region is not None
+            and self._wound_phantoms is not None
+            and len(self._wound_phantoms) > 0
+        )
+        res = self.create_wound_from_mask(wm, append=append)
+        cur_time = float(getattr(self, "_time", 0.0))
+        self._wound_debris = []
+
+        # Spawn subtle transient laser-lysed cellular debris at ablated sites
+        new_debris = _generate_laser_debris(
+            self, res.get("ablated_centers", []), created_time=cur_time
+        )
+        if had_open_wound and getattr(self, "_wound_sparse_debris", None):
+            self._wound_sparse_debris = list(self._wound_sparse_debris) + new_debris
+        else:
+            self._wound_sparse_debris = new_debris
+            self._wound_created_frame = int(getattr(self, "frame_count", 0))
+            self._wound_created_time = cur_time
+            self._wound_lam_state = {}
+            self._wound_lam_last_time = None
+
+        self._wound_static_cache = None
+        self._wound_overlay_keys = {}
+        self._bf_full = None
+        self._nuc_full = None
+        self._mem_full = None
+        self._tx_geometry_version = getattr(self, "_tx_geometry_version", 0) + 1
+        self._tx_fields_cache = None
+
+        ys_m, xs_m = np.nonzero(wm)
+        event = {
+            "time": cur_time,
+            "n_killed": int(res["n_killed"]),
+            "n_alive": int(res["n_alive"]),
+            "mask_area": int(res["ablation_mask_area"]),
+            "center": (float(xs_m.mean()), float(ys_m.mean())),
+        }
+        self._slm_ablation_events.append(event)
+        self._last_slm_ablation_time = cur_time
+        self._last_slm_ablation_mask = wm.copy()
+        self._last_slm_ablation_result = res
+        return res
+
+    def _handle_mask(self, world_mask: np.ndarray) -> dict:
+        """Bridge hook called by ``SimulationBridge.set_slm_mask`` on SLM updates.
+
+        Triggered automatically when a user or agent calls
+        ``core.setSLMImage("SLM", mask)`` or ``core.displaySLMImage("SLM")``.
+        Fires a clean laser-ablation pulse (idempotent when ``setSLMImage`` is
+        immediately followed by ``displaySLMImage`` at the same timestamp, yet
+        re-triggerable later after stepping/healing!).
+        """
+        # Never treat the laser-ablation SLM mask as continuous optogenetic speedup
+        self._stim_mask = None
+        if world_mask is None:
+            self._last_slm_ablation_mask = None
+            return {"n_killed": 0, "n_alive": int(self.alive[: self.n_cells].sum())}
+
+        wm = np.asarray(world_mask, dtype=bool)
+        if wm.shape != (self.height, self.width):
+            wm = cv2.resize(
+                wm.astype(np.uint8),
+                (self.width, self.height),
+                interpolation=cv2.INTER_NEAREST,
+            ).astype(bool)
+
+        if not np.any(wm):
+            self._last_slm_ablation_mask = None
+            self._last_snap_raw_mask = None
+            return {"n_killed": 0, "n_alive": int(self.alive[: self.n_cells].sum())}
+
+        cur_time = float(getattr(self, "_time", 0.0))
+        if (
+            self._last_slm_ablation_time is not None
+            and abs(cur_time - self._last_slm_ablation_time) < 1e-9
+            and self._last_slm_ablation_mask is not None
+            and self._last_slm_ablation_mask.shape == wm.shape
+            and np.array_equal(self._last_slm_ablation_mask, wm)
+        ):
+            return self._last_slm_ablation_result or {
+                "n_killed": 0,
+                "n_alive": int(self.alive[: self.n_cells].sum()),
+            }
+
+        return self.ablate_mask(wm, append=True)
+
+    def apply_slm_mask(self, mask: np.ndarray, append: bool = True) -> dict:
+        """Apply a viewport-space or world-space SLM laser-ablation mask directly."""
+        self._stim_mask = None
+        if mask is None:
+            self._last_slm_ablation_mask = None
+            return {"n_killed": 0, "n_alive": int(self.alive[: self.n_cells].sum())}
+        wm = self._map_slm_to_world_mask(mask)
+        if not np.any(wm):
+            self._last_slm_ablation_mask = None
+            self._last_snap_raw_mask = None
+            return {"n_killed": 0, "n_alive": int(self.alive[: self.n_cells].sum())}
+        self._last_snap_raw_mask = np.asarray(mask, dtype=bool).copy()
+        return self.ablate_mask(wm, append=append)
+
+    def get_ablation_history(self) -> list[dict]:
+        """Return list of recorded SLM laser-ablation events."""
+        return list(self._slm_ablation_events)
+
+    def snap_frame(self, mask=None, **kwargs):
+        """Snap a camera frame without re-killing migrating cells under stale SLM masks."""
+        if mask is not None:
+            m_bool = np.asarray(mask, dtype=bool)
+            if np.any(m_bool):
+                same_raw = (
+                    self._last_snap_raw_mask is not None
+                    and self._last_snap_raw_mask.shape == m_bool.shape
+                    and np.array_equal(self._last_snap_raw_mask, m_bool)
+                )
+                if not same_raw:
+                    wm = self._map_slm_to_world_mask(m_bool)
+                    same_world = (
+                        self._last_slm_ablation_mask is not None
+                        and self._last_slm_ablation_mask.shape == wm.shape
+                        and np.array_equal(self._last_slm_ablation_mask, wm)
+                    )
+                    self._last_snap_raw_mask = m_bool.copy()
+                    if not same_world:
+                        self.ablate_mask(wm, append=True)
+            else:
+                self._last_snap_raw_mask = None
+        else:
+            self._last_snap_raw_mask = None
+        self._stim_mask = None
+        return super().snap_frame(mask=None, **kwargs)
+
+    def _compensatory_repopulate(self, dt: float) -> None:
+        """Gently replenish monolayer density after SLM laser ablations by recycling
+        dead ghost slots in the intact flanking sheet so repeated ablations never
+        deplete the monolayer.
+        """
+        if not self._slm_ablation_events or dt <= 0.0:
+            return
+        n = self.n_cells
+        n_alive = int(self.alive[:n].sum())
+        target = int(getattr(self, "_target_confluent_cells", n))
+        deficit = target - n_alive
+        if deficit <= 0:
+            return
+        ghosts = np.flatnonzero(~self.alive[:n] & ~self._renderable[:n])
+        if len(ghosts) == 0:
+            return
+
+        # Replenish gently proportional to deficit (~1 cell per ~3-4 time units per 15 deficit)
+        rate = min(0.85, 0.035 * deficit)
+        self._laser_repop_accum += rate * dt
+        n_spawn = min(int(self._laser_repop_accum), len(ghosts), deficit, 3)
+        if n_spawn <= 0:
+            return
+        self._laser_repop_accum -= n_spawn
+
+        alive_idx = np.flatnonzero(self.alive[:n])
+        if len(alive_idx) == 0:
+            return
+
+        # Pick healthy parent cells outside the open wound mask
+        wmask = self._wound_mask
+        cand_parents = []
+        for idx in alive_idx:
+            px, py = float(self.centers[idx, 0]), float(self.centers[idx, 1])
+            if not (18.0 <= px <= self.width - 18.0 and 18.0 <= py <= self.height - 18.0):
+                continue
+            if wmask is not None:
+                ix = int(np.clip(round(px), 0, self.width - 1))
+                iy = int(np.clip(round(py), 0, self.height - 1))
+                if wmask[iy, ix]:
+                    continue
+            cand_parents.append(int(idx))
+        if not cand_parents:
+            cand_parents = [int(i) for i in alive_idx]
+
+        expected_spacing = float(np.sqrt((self.width * self.height) / max(1, target)))
+        offset_r = 0.28 * expected_spacing
+        repopulated = False
+        for k in range(n_spawn):
+            parent = int(cand_parents[int(self.rng.integers(0, len(cand_parents)))])
+            slot = int(ghosts[k])
+            ang = float(self.rng.uniform(0.0, 2.0 * np.pi))
+            nx = float(np.clip(self.centers[parent, 0] + offset_r * np.cos(ang), 12.0, self.width - 12.0))
+            ny = float(np.clip(self.centers[parent, 1] + offset_r * np.sin(ang), 12.0, self.height - 12.0))
+            if wmask is not None and wmask[int(round(ny)), int(round(nx))]:
+                nx = float(np.clip(self.centers[parent, 0] - offset_r * np.cos(ang), 12.0, self.width - 12.0))
+                ny = float(np.clip(self.centers[parent, 1] - offset_r * np.sin(ang), 12.0, self.height - 12.0))
+            self.centers[slot, 0] = nx
+            self.centers[slot, 1] = ny
+            self.alive[slot] = True
+            self._renderable[slot] = True
+            if slot < len(self._ghost_weight):
+                self._ghost_weight[slot] = 0.0
+            if hasattr(self, "apoptosis_stage") and slot < len(self.apoptosis_stage):
+                self.apoptosis_stage[slot] = 0
+            if hasattr(self, "has_nucleus_marker") and slot < len(self.has_nucleus_marker):
+                self.has_nucleus_marker[slot] = self.has_nucleus_marker[parent]
+            if hasattr(self, "has_membrane_marker") and slot < len(self.has_membrane_marker):
+                self.has_membrane_marker[slot] = self.has_membrane_marker[parent]
+            repopulated = True
+
+        if repopulated:
+            self._recompute_tissue()
+
+    def step(self, dt: float = 1.0):
+        self._stim_mask = None
+        super().step(dt=dt)
+        self._compensatory_repopulate(dt)
+
+    def step_autonomous(self, dt: float = 1.0):
+        self._stim_mask = None
+        super().step_autonomous(dt=dt)
+        self._compensatory_repopulate(dt)
+
     def initialize_wound(self, wound_width: float = 120.0, equilibrate_steps: int = 5) -> None:
-        """Pre-equilibrate the confluent monolayer, snapshot pre-wound state, and cut a scratch."""
+        """Pre-equilibrate the confluent monolayer, snapshot pre-wound state, and optionally cut a scratch."""
         for _ in range(max(0, int(equilibrate_steps))):
             self.step(dt=1.0)
+        self._target_confluent_cells = int(self.alive[: self.n_cells].sum())
         self._wound_init_state = {
             "centers": self.centers.copy(),
             "alive": self.alive.copy(),
@@ -965,7 +1322,7 @@ class WoundHealingSim(DynamicVoronoiSim):
             self._tx_fields_cache = None
 
     def reset_sample(self, seed_override=None) -> None:
-        """Restore post-equilibration monolayer and re-cut the initial scratch wound."""
+        """Restore post-equilibration monolayer and re-cut the initial scratch wound (if configured)."""
         snap = getattr(self, "_wound_init_state", None)
         if snap is not None:
             n_snap = len(snap["centers"])
@@ -981,8 +1338,19 @@ class WoundHealingSim(DynamicVoronoiSim):
         if hasattr(self, "apoptosis_stage"):
             self.apoptosis_stage[:] = 0
         self._wound_mask = None
+        self.wound_region = None
+        self._wound_phantoms = None
+        self._wound_phantom_weights = None
+        self._wound_sparse_debris = []
+        self._slm_ablation_events = []
+        self._last_slm_ablation_time = None
+        self._last_slm_ablation_mask = None
+        self._last_slm_ablation_result = None
+        self._last_snap_raw_mask = None
+        self._laser_repop_accum = 0.0
         kw = getattr(self, "_wound_init_kwargs", None) or {}
-        wound_width = float(kw.get("wound_width", 120.0))
+        confluent = bool(kw.get("confluent", False))
+        wound_width = 0.0 if confluent else float(kw.get("wound_width", 120.0))
         if wound_width > 0:
             ww = min(wound_width, float(self.width) * 0.85)
             self.create_wound(
@@ -991,6 +1359,8 @@ class WoundHealingSim(DynamicVoronoiSim):
                 size=(ww, self.height),
                 jagged=0.5,
             )
+        else:
+            self._recompute_tissue()
         self._bf_full = None
         self._nuc_full = None
         self._mem_full = None
@@ -998,10 +1368,12 @@ class WoundHealingSim(DynamicVoronoiSim):
         self._tx_fields_cache = None
 
     def on_mount(self, rig) -> None:
-        """Auto-cut a centered scratch wound if mounted unwounded onto a MicroscopeRig."""
-        if getattr(self, "wound_region", None) is None:
-            kw = getattr(self, "_wound_init_kwargs", None) or {}
-            wound_width = float(kw.get("wound_width", 120.0))
+        """Auto-cut a centered scratch wound if mounted unwounded (unless configured confluent)."""
+        kw = getattr(self, "_wound_init_kwargs", None) or {}
+        if bool(kw.get("confluent", False)):
+            return
+        wound_width = float(kw.get("wound_width", 120.0))
+        if wound_width > 0 and getattr(self, "wound_region", None) is None:
             self.initialize_wound(wound_width=wound_width, equilibrate_steps=5)
 
     def _augment_transmitted_fields_full(
@@ -1084,13 +1456,18 @@ class WoundHealingSim(DynamicVoronoiSim):
             mig_time = max(0.0, cur_time - created_time)
             for d in debris:
                 dx, dy = d["drift"]
-                px = d["x"] + dx * min(mig_time, 20.0)
-                py = d["y"] + dy * min(mig_time, 20.0)
+                d_age = max(0.0, cur_time - float(d.get("created_time", created_time)))
+                d_life = d.get("lifetime")
+                life_vis = 1.0 if not d_life else float(np.clip(1.0 - d_age / float(d_life), 0.0, 1.0))
+                if life_vis < 0.05:
+                    continue
+                px = d["x"] + dx * min(d_age, 20.0)
+                py = d["y"] + dy * min(d_age, 20.0)
                 ix_ov = int(round(px * ov_s))
                 iy_ov = int(round(py * ov_s))
                 if not (0 <= ix_ov < w_ov and 0 <= iy_ov < h_ov):
                     continue
-                vis = float(np.clip((bare_plastic_ov[iy_ov, ix_ov] - 0.35) / 0.45, 0.0, 1.0))
+                vis = life_vis * float(np.clip((bare_plastic_ov[iy_ov, ix_ov] - 0.35) / 0.45, 0.0, 1.0))
                 if vis < 0.05:
                     continue
                 cx = float(px) * s

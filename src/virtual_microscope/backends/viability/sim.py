@@ -211,10 +211,11 @@ class ViabilitySim(DynamicVoronoiSim):
         for k in range(add):
             idx = cur + k
             crng = np.random.default_rng(int(self.seed) * 1009 + idx * 7919 + 37)
-            new_cal_act[k] = float(np.clip(crng.lognormal(0.0, 0.21), 0.56, 1.38))
-            new_pi_act[k] = float(np.clip(crng.lognormal(0.0, 0.17), 0.66, 1.38))
-            new_shrink[k] = float(crng.uniform(0.78, 0.93))
-            is_frag = bool(crng.random() < 0.26)
+            new_cal_act[k] = float(np.clip(crng.lognormal(0.0, 0.24), 0.48, 1.48))
+            new_pi_act[k] = float(np.clip(crng.lognormal(0.0, 0.15), 0.72, 1.38))
+            # Compact pyknotic condensation matching 20x EthD-1/PI micrographs
+            new_shrink[k] = float(crng.uniform(0.58, 0.74))
+            is_frag = bool(crng.random() < 0.08)
             new_frag[k] = is_frag
             # Precompute deterministic apoptotic body / micronuclear bleb layout
             blebs = []
@@ -303,8 +304,32 @@ class ViabilitySim(DynamicVoronoiSim):
         n_renderable = len(renderable_cells)
         n_dead = max(0, min(n_renderable, round(n_renderable * (1.0 - live_fraction))))
 
-        dead_indices_rel = rng.choice(n_renderable, size=n_dead, replace=False) if n_dead > 0 else []
-        dead_set = set(int(renderable_cells[i]) for i in dead_indices_rel)
+        # Naturally disperse initial baseline dead cells (blue-noise preference when
+        # mostly live) so dead cells scatter organically instead of clumping into puddles.
+        if n_dead > 0 and live_fraction >= 0.65 and n_renderable > n_dead * 2:
+            chosen: list[int] = []
+            order = rng.permutation(n_renderable)
+            min_sep = 1.65 * math.sqrt((self.width * self.height) / max(1, n_renderable))
+            for rel_i in order:
+                if len(chosen) >= n_dead:
+                    break
+                ci = int(renderable_cells[int(rel_i)])
+                cx, cy = float(self.centers[ci, 0]), float(self.centers[ci, 1])
+                if all(math.hypot(cx - float(self.centers[cj, 0]), cy - float(self.centers[cj, 1])) >= min_sep for cj in chosen):
+                    chosen.append(ci)
+            if len(chosen) < n_dead:
+                chosen_set = set(chosen)
+                for rel_i in order:
+                    if len(chosen) >= n_dead:
+                        break
+                    ci = int(renderable_cells[int(rel_i)])
+                    if ci not in chosen_set:
+                        chosen.append(ci)
+                        chosen_set.add(ci)
+            dead_set = set(chosen)
+        else:
+            dead_indices_rel = rng.choice(n_renderable, size=n_dead, replace=False) if n_dead > 0 else []
+            dead_set = set(int(renderable_cells[i]) for i in dead_indices_rel)
 
         self._viab_dead_set = dead_set
         self._viab_live_fraction = float(live_fraction)
@@ -914,10 +939,10 @@ class ViabilitySim(DynamicVoronoiSim):
         mask_u8 = np.zeros((wh, ww), dtype=np.uint8)
         cv2.fillPoly(mask_u8, all_polys, 255, lineType=cv2.LINE_AA)
 
-        # Carve crisp thin intercellular junction seams before distance transform so
+        # Carve delicate thin intercellular junction seams before distance transform so
         # every individual cobblestone cell gets its own organic pillowed margin
         cleft_u8 = np.zeros((wh, ww), dtype=np.uint8)
-        seam_t = max(1, int(round(0.65 * ws)))
+        seam_t = max(1, int(round(0.45 * ws)))
         cv2.polylines(cleft_u8, all_polys, True, 255, thickness=seam_t, lineType=cv2.LINE_AA)
 
         # Keep outer frame borders flush (avoid artificial dark border vignette)
@@ -944,12 +969,11 @@ class ViabilitySim(DynamicVoronoiSim):
         avg_r_w = max(8.0, math.sqrt(mean_area / math.pi)) * ws
 
         # Smooth pillowed 3D optical thickness profile from cell margin to interior:
-        # 0 at junction cleft, rises smoothly to ~0.48 in peripheral skirt, ~1.0 at center
-        u_dist = dist_px * np.float32(1.0 / (0.34 * avg_r_w))
+        # 0 at junction cleft, rises cleanly into tight polygonal cytoplasm
+        u_dist = dist_px * np.float32(1.0 / (0.28 * avg_r_w))
         np.tanh(u_dist, out=u_dist)
-        edge_dome = np.power(u_dist, np.float32(0.70))
-        # Soften edge_dome slightly so margins have realistic optical softness
-        edge_dome = _fast_blur(edge_dome, 0.70 * ws)
+        edge_dome = np.power(u_dist, np.float32(0.58))
+        edge_dome = _fast_blur(edge_dome, 0.45 * ws)
 
         # Organically morphing narrow intercellular cleft attenuation
         sim_t = float(getattr(self, "_time", 0.0))
@@ -977,6 +1001,46 @@ class ViabilitySim(DynamicVoronoiSim):
             q_u8 = np.zeros((wh, ww), dtype=np.uint8)
             _paint_quantized(q_u8, live_polys, lv / vmax, bins=48)
             cell_int = q_u8.astype(np.float32) * (vmax / 255.0)
+            # In a dense epithelial monolayer, dying/dead cells shrink and extrude
+            # apically while neighboring live cells spread underneath/around them,
+            # leaving only a compact dark pocket right around the pyknotic PI nucleus
+            # instead of giant polygonal black cutouts.
+            if dead_polys:
+                dead_mask_u8 = np.zeros((wh, ww), dtype=np.uint8)
+                cv2.fillPoly(dead_mask_u8, dead_polys, 255, lineType=cv2.LINE_AA)
+                # Propagate nearest live-cell cytoplasm softly into outer dead-cell skirt
+                live_mask_u8 = (cell_int > 0.02).astype(np.uint8) * 255
+                if np.any(live_mask_u8):
+                    # Iterative morphological dilation fills dead skirt with neighbor intensity
+                    encroach = cell_int.copy()
+                    ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, int(round(4.5 * ws)) | 1),) * 2)
+                    for _ in range(3):
+                        dil = cv2.dilate(encroach, ker)
+                        empty = encroach <= 0.02
+                        encroach[empty] = dil[empty]
+                    encroach = _fast_blur(encroach, 1.1 * ws)
+                    # Carve a compact dark pocket (~1.55x nuclear radius) strictly around
+                    # each dead cell's pyknotic nucleus so dead nuclei stay dark in Calcein
+                    # while eliminating oversized black polygon holes.
+                    pocket_u8 = np.zeros((wh, ww), dtype=np.uint8)
+                    for i_d in range(n):
+                        if progress[i_d] >= 0.99 and (renderable is None or renderable[i_d]):
+                            ncx, ncy = self._nuc_center(i_d)
+                            pr = max(2.0, float(self.nucleus_radii[i_d]) * 1.48) * ws
+                            cv2.circle(
+                                pocket_u8,
+                                (int(round(ncx * ws)), int(round(ncy * ws))),
+                                max(2, int(round(pr))),
+                                255, -1, lineType=cv2.LINE_AA,
+                            )
+                    pocket_f = _fast_blur(pocket_u8.astype(np.float32) * np.float32(1.0 / 255.0), 1.3 * ws)
+                    keep_encroach = np.clip(np.float32(1.0) - np.float32(1.08) * pocket_f, np.float32(0.0), np.float32(1.0))
+                    in_dead = dead_mask_u8 > 0
+                    # Neighbor skirt has slightly dimmer edge shading (~0.82) for organic depth
+                    cell_int[in_dead] = np.maximum(
+                        cell_int[in_dead],
+                        encroach[in_dead] * keep_encroach[in_dead] * np.float32(0.84),
+                    )
 
         # Faint dead-cell residual haze (so dead territories aren't flat digital zero)
         dead_haze = np.zeros((wh, ww), dtype=np.float32)
@@ -1052,16 +1116,16 @@ class ViabilitySim(DynamicVoronoiSim):
                 nuc_field = _fast_blur(nm_u8.astype(np.float32) * (1.0 / 255.0), 0.95 * ws)
                 np.minimum(nuc_field, 1.0, out=nuc_field)
 
-                # Luminous perinuclear organelle collar (right around nuclear envelope)
+                # Luminous perinuclear organelle collar (delicate ring around nuclear envelope)
                 collar_u8 = np.zeros((wh, ww), dtype=np.uint8)
-                collar_t = max(2, int(round(2.1 * ws)))
+                collar_t = max(1, int(round(1.55 * ws)))
                 collar_polys = [
-                    np.rint(c[None, :] + 1.09 * (p - c[None, :])).astype(np.int32)
+                    np.rint(c[None, :] + 1.12 * (p - c[None, :])).astype(np.int32)
                     for p, c in zip(l_polys, l_centers)
                 ]
                 cv2.polylines(collar_u8, collar_polys, True, 255,
                               thickness=collar_t, lineType=cv2.LINE_AA)
-                peri_ring = _fast_blur(collar_u8.astype(np.float32) * (1.0 / 255.0), 1.50 * ws)
+                peri_ring = _fast_blur(collar_u8.astype(np.float32) * (1.0 / 255.0), 1.05 * ws)
 
                 # Subtle irregular dark nucleolar hints inside live nuclei (matches BF/DAPI!)
                 nuc_dot_u8 = np.zeros((wh, ww), dtype=np.uint8)
@@ -1147,14 +1211,16 @@ class ViabilitySim(DynamicVoronoiSim):
 
         # Subtle local cortical undulation on the 3D dome & smooth perinuclear cushion
         undul_med = np.clip(np.float32(1.0) + np.float32(0.08) * cyto_med, np.float32(0.86), np.float32(1.16))
-        thickness = (np.float32(0.42) + np.float32(0.48) * eff_dome) * (np.float32(0.82) + np.float32(0.32) * peri_dome * undul_med)
-        # Luminous widefield Calcein-AM optical thickness peak over smooth oval nuclear/perinuclear region
-        # with a delicate faint nuclear-envelope rim (hallmark of real live Calcein-AM monolayers)
-        nuc_rim_s = np.maximum(_fast_blur(nuc_field, 1.05 * ws) - nuc_field, np.float32(0.0))
+        thickness = (np.float32(0.46) + np.float32(0.44) * eff_dome) * (np.float32(0.82) + np.float32(0.28) * peri_dome * undul_med)
+        # Signature 20x Calcein-AM perinuclear ring heterogeneity: delicate luminous
+        # perinuclear ER/cytoplasmic collar encircling a slightly softer translucent nucleus
+        nuc_rim_s = np.maximum(_fast_blur(nuc_field, 0.90 * ws) - nuc_field, np.float32(0.0))
         nuc_mod = (
             np.float32(1.0)
-            + np.float32(0.15) * nuc_field * (np.float32(1.0) - np.float32(0.28) * nucleoli_w)
-            - np.float32(0.16) * nuc_rim_s
+            + np.float32(0.24) * peri_ring
+            - np.float32(0.14) * nuc_field
+            - np.float32(0.14) * nuc_field * nucleoli_w
+            + np.float32(0.10) * nuc_rim_s
         )
 
         # Silky fine cytoplasmic granularity (avoids coarse blotchy clouds)
@@ -1189,11 +1255,11 @@ class ViabilitySim(DynamicVoronoiSim):
             vac_atten = None
 
         # Apply crisp thin organically modulated intercellular junction clefts
-        cleft_atten = np.clip(np.float32(1.0) - np.float32(0.76) * cleft_soft * cleft_mod, np.float32(0.18), np.float32(1.0))
+        cleft_atten = np.clip(np.float32(1.0) - np.float32(0.80) * cleft_soft * cleft_mod, np.float32(0.14), np.float32(1.0))
 
         # Live + dying cytoplasmic signal (calibrated so peaks stay rich without flat clipping)
         granularity += vesicles
-        sig = cell_int * np.float32(134.0 * gain)
+        sig = cell_int * np.float32(138.0 * gain)
         sig *= thickness
         sig *= nuc_mod
         sig *= granularity
@@ -1205,16 +1271,16 @@ class ViabilitySim(DynamicVoronoiSim):
         if dead_polys:
             sig += (
                 dead_haze
-                * np.float32(105.0 * gain)
+                * np.float32(95.0 * gain)
                 * (np.float32(0.45) + np.float32(0.55) * eff_dome)
                 * np.clip(np.float32(1.0) + np.float32(0.15) * cyto_med, np.float32(0.7), np.float32(1.3))
                 * cleft_atten
             )
 
-        # 6. Two-scale widefield epifluorescence PSF + optical bloom
-        core = _fast_blur(sig, 0.48 * ws)
-        bloom = _fast_blur(sig, 3.6 * ws)
-        img += np.float32(0.86) * core + np.float32(0.18) * bloom
+        # 6. Crisp 20x epifluorescence PSF + subtle optical bloom (preserves fine cell borders)
+        core = _fast_blur(sig, 0.34 * ws)
+        bloom = _fast_blur(sig, 2.2 * ws)
+        img += np.float32(0.90) * core + np.float32(0.12) * bloom
 
         return self._finish_channel_bgr(img)
 
@@ -1417,7 +1483,7 @@ class ViabilitySim(DynamicVoronoiSim):
                 )
             rim = _fast_blur(rim_u8.astype(np.float32) * (1.0 / 255.0), 0.58 * ws) * mv_max
 
-            main_sig = (156.0 * dome + 38.0 * rim) * gain
+            main_sig = (182.0 * dome + 34.0 * rim) * gain
 
             # Sub-pixel smooth gently morphing heterochromatin mottling (no integer-px snapping)
             sim_t = float(getattr(self, "_time", 0.0))
@@ -1499,13 +1565,13 @@ class ViabilitySim(DynamicVoronoiSim):
             frag_sig = (176.0 * fd) * gain * np.clip(0.90 + 0.36 * f_chrom, 0.42, 1.44)
             sig = np.maximum(sig, frag_sig)
 
-        # 5. Two-scale widefield red PSF + smooth highlight compression (preserves chromatin detail)
-        core = _fast_blur(sig, 0.48 * ws)
-        glow = _fast_blur(sig, 3.0 * ws)
-        img += 0.90 * core + 0.18 * glow
-        over_pi = img > 185.0
+        # 5. Crisp compact PI nuclear glow + smooth highlight compression
+        core = _fast_blur(sig, 0.34 * ws)
+        glow = _fast_blur(sig, 1.85 * ws)
+        img += 0.94 * core + 0.20 * glow
+        over_pi = img > 195.0
         if np.any(over_pi):
-            img[over_pi] = 185.0 + 55.0 * np.tanh((img[over_pi] - 185.0) / 70.0)
+            img[over_pi] = 195.0 + 52.0 * np.tanh((img[over_pi] - 195.0) / 68.0)
 
         return self._finish_channel_bgr(img)
 

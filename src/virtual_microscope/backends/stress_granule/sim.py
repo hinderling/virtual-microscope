@@ -21,37 +21,39 @@ _SG_CIRCLE_STAMP_CACHE: dict[int, np.ndarray] = {}
 
 
 def _get_sg_ellipse_stamp(rx_q: int, ry_q: int, ang_q: int) -> np.ndarray:
-    """Cached 3D smooth Gaussian condensate dome stamp for fast additive splatting."""
+    """Cached crisp phase-separated super-Gaussian condensate droplet stamp."""
     key = (rx_q, ry_q, ang_q)
     cached = _SG_ELLIPSE_STAMP_CACHE.get(key)
     if cached is not None:
         return cached
-    rx = max(0.8, 0.5 * float(rx_q))
-    ry = max(0.8, 0.5 * float(ry_q))
+    rx = max(0.7, 0.5 * float(rx_q))
+    ry = max(0.7, 0.5 * float(ry_q))
     ang = float(ang_q) * (np.pi / 18.0)
     ca, sa = float(np.cos(ang)), float(np.sin(ang))
-    pad = int(np.ceil(max(rx, ry) * 1.65)) + 1
+    pad = int(np.ceil(max(rx, ry) * 1.45)) + 1
     coords = np.arange(-pad, pad + 1, dtype=np.float32)
     dx_r = coords[None, :] * np.float32(ca) + coords[:, None] * np.float32(sa)
     dy_r = -coords[None, :] * np.float32(sa) + coords[:, None] * np.float32(ca)
     u2 = (dx_r / np.float32(rx)) ** 2 + (dy_r / np.float32(ry)) ** 2
-    stamp = np.exp(-np.float32(1.45) * u2).astype(np.float32)
-    stamp[u2 > 3.2] = 0.0
+    # Sharp liquid-liquid phase-separated droplet profile (crisp boundary, flat bright core)
+    stamp = np.exp(-np.float32(2.45) * np.power(u2, np.float32(1.42))).astype(np.float32)
+    stamp[u2 > 2.4] = 0.0
     if len(_SG_ELLIPSE_STAMP_CACHE) < 2048:
         _SG_ELLIPSE_STAMP_CACHE[key] = stamp
     return stamp
 
 
 def _get_sg_circle_stamp(r_q: int) -> np.ndarray:
-    """Cached circular Gaussian condensate stamp for lobes & satellite micro-granules."""
+    """Cached crisp circular condensate stamp for lobes & satellite micro-granules."""
     cached = _SG_CIRCLE_STAMP_CACHE.get(r_q)
     if cached is not None:
         return cached
-    r = max(0.55, 0.5 * float(r_q))
-    pad = int(np.ceil(r * 1.75)) + 1
-    c2 = np.arange(-pad, pad + 1, dtype=np.float32) ** 2
-    g1 = np.exp(c2 * np.float32(-1.50 / (r * r)))
-    stamp = np.outer(g1, g1).astype(np.float32)
+    r = max(0.50, 0.5 * float(r_q))
+    pad = int(np.ceil(r * 1.50)) + 1
+    coords = np.arange(-pad, pad + 1, dtype=np.float32)
+    u2 = (coords[None, :] ** 2 + coords[:, None] ** 2) * np.float32(1.0 / (r * r))
+    stamp = np.exp(-np.float32(2.50) * np.power(u2, np.float32(1.38))).astype(np.float32)
+    stamp[u2 > 2.4] = 0.0
     if len(_SG_CIRCLE_STAMP_CACHE) < 512:
         _SG_CIRCLE_STAMP_CACHE[r_q] = stamp
     return stamp
@@ -653,6 +655,7 @@ class StressGranuleSim(DynamicVoronoiSim):
                 "vx": 0.0,
                 "vy": 0.0,
                 "maturity": 0.28,
+                "dissolve_speed": float(rng.uniform(0.75, 1.38)),
             }
 
         return None
@@ -718,9 +721,10 @@ class StressGranuleSim(DynamicVoronoiSim):
                 )
 
                 for f in foci:
-                    # Smooth maturation fade-in on newly nucleated granules
+                    # Smooth maturation fade-in ONLY while cell is actively stressed
+                    # (never fight dissolution during washout/recovery!).
                     mat = float(f.get("maturity", 1.0))
-                    if mat < 1.0:
+                    if (global_stress or slm_hit) and mat < 1.0:
                         f["maturity"] = min(1.0, mat + 0.34 * step_dt_clamped)
                     # Smooth caged OU Brownian jiggling (smaller granules jiggle faster)
                     fr = float(f["r"])
@@ -814,8 +818,12 @@ class StressGranuleSim(DynamicVoronoiSim):
                         self._sg_cells[i] = [f for idx_f, f in enumerate(foci) if idx_f not in merged_away]
                         foci = self._sg_cells[i]
 
-            # 2. Nucleation under stress or dissolution on recovery
+            # 2. Nucleation under stress or guaranteed smooth reversible dissolution on recovery
             if global_stress or slm_hit:
+                # If stress re-activates during washout, resume maturation smoothly
+                for f in foci:
+                    if f.get("dissolving", False):
+                        f["dissolving"] = False
                 if len(foci) < self._sg_max_foci:
                     eff_dt = max(sg_dt, raw_dt) if slm_hit else sg_dt
                     sens = float(self._sg_sensitivity[i])
@@ -829,20 +837,20 @@ class StressGranuleSim(DynamicVoronoiSim):
                             changed = True
             else:
                 if foci:
-                    # Smooth dissolution: granules shrink & dim gradually instead of popping out
-                    p_trigger = 1.0 - float(np.exp(-self._sg_dissolution_rate * sg_dt * 1.45))
-                    decay_step = max(0.28, self._sg_dissolution_rate * 2.2) * sg_dt
+                    # Smooth, organically staggered, guaranteed complete dissolution
+                    # back to 0 foci (pure diffuse G3BP1 baseline) on stress removal.
+                    base_decay = max(0.068, self._sg_dissolution_rate * 1.15) * max(sg_dt, raw_dt * 0.85)
                     survive = []
                     for f in foci:
-                        if not f.get("dissolving", False) and float(rng.random()) < p_trigger:
-                            f["dissolving"] = True
-                        if f.get("dissolving", False):
-                            f["maturity"] = max(0.0, float(f.get("maturity", 1.0)) - decay_step)
-                            f["r"] = max(0.35, float(f["r"]) * max(0.70, 1.0 - 0.30 * decay_step))
-                            changed = True
-                            if f["maturity"] > 0.04:
-                                survive.append(f)
-                        else:
+                        f["dissolving"] = True
+                        d_spd = float(f.get("dissolve_speed", 1.0))
+                        # Smaller granules dissolve slightly faster than large coalesced clusters
+                        size_fac = float(np.clip(2.0 / max(float(f["r"]), 0.7), 0.72, 1.45))
+                        step_dec = base_decay * d_spd * size_fac
+                        f["maturity"] = max(0.0, float(f.get("maturity", 1.0)) - step_dec)
+                        f["r"] = max(0.30, float(f["r"]) * max(0.68, 1.0 - 0.34 * step_dec))
+                        changed = True
+                        if f["maturity"] > 0.03:
                             survive.append(f)
                     if len(survive) != len(foci):
                         self._sg_cells[i] = survive
@@ -857,22 +865,126 @@ class StressGranuleSim(DynamicVoronoiSim):
             self._tx_fields_cache = None
 
     # ──────────────────────────────────────────────────────────────────
-    # Fast organic G3BP1-GFP epifluorescence renderer
+    # Crisp 60x high-NA DAPI nuclear renderer (clear dark circular nucleoli)
+    # ──────────────────────────────────────────────────────────────────
+
+    def _render_nuc_full(self) -> np.ndarray:
+        """Render crisp 60x high-NA DAPI nuclei with sharp chromatin and clear dark nucleoli."""
+        ws = self._voronoi_work_scale()
+        self._voronoi_last_ws = ws
+        s = float(ws)
+        h, w = self.height * ws, self.width * ws
+        renderable = getattr(self, "_renderable", None)
+        alive = getattr(self, "alive", None)
+        self._ensure_cell_looks()
+        tiles = _get_texture_tiles(ws)
+        tile_n = tiles["n"]
+
+        img = np.full((h, w), 1.5, dtype=np.float32)
+
+        pos_mask = self.has_nucleus_marker.copy()
+        if alive is not None:
+            pos_mask &= alive[: self.n_cells]
+        nuc_idxs, nuc_centers_i, nuc_radii_i, nuc_polys_i = self._build_nucleus_geometry(
+            renderable=renderable, positive_mask=pos_mask,
+        )
+        if len(nuc_idxs) > 0:
+            ratio = s / float(self.internal_scale)
+            if ratio != 1.0:
+                nuc_centers = nuc_centers_i * np.float32(ratio)
+                nuc_radii = nuc_radii_i * np.float32(ratio)
+                nuc_polys_f = nuc_polys_i * np.float32(ratio)
+            else:
+                nuc_centers = nuc_centers_i
+                nuc_radii = nuc_radii_i
+                nuc_polys_f = nuc_polys_i
+
+            vals = np.clip(self.nucleus_intensity[nuc_idxs], 0.0, 1.25).astype(np.float32)
+            vmax = max(1.0, float(vals.max()))
+            v_norm = vals / np.float32(vmax)
+
+            nuc_polys_int = [np.rint(p).astype(np.int32) for p in nuc_polys_f]
+            mid_polys_int = [
+                np.rint(c[None, :] + np.float32(0.84) * (p - c[None, :])).astype(np.int32)
+                for p, c in zip(nuc_polys_f, nuc_centers)
+            ]
+            inner_polys_int = [
+                np.rint(c[None, :] + np.float32(0.56) * (p - c[None, :])).astype(np.int32)
+                for p, c in zip(nuc_polys_f, nuc_centers)
+            ]
+
+            dome_u8 = np.zeros((h, w), dtype=np.uint8)
+            _paint_quantized(dome_u8, nuc_polys_int, 0.74 * v_norm, bins=32)
+            _paint_quantized(dome_u8, mid_polys_int, 0.90 * v_norm, bins=32)
+            _paint_quantized(dome_u8, inner_polys_int, v_norm, bins=32)
+            dome = _fast_blur(dome_u8.astype(np.float32) * np.float32(vmax / 255.0), 0.28 * s)
+
+            rim_u8 = np.zeros((h, w), dtype=np.uint8)
+            rim_t = max(1, int(round(0.45 * s)))
+            q_rim = np.clip(np.rint(v_norm * 16), 0, 16).astype(np.int32)
+            for k in np.unique(q_rim):
+                if k <= 0:
+                    continue
+                grp = [nuc_polys_int[j] for j in np.flatnonzero(q_rim == k)]
+                cv2.polylines(rim_u8, grp, True, int(round(k * 255.0 / 16.0)),
+                              thickness=rim_t, lineType=cv2.LINE_AA)
+            rim = _fast_blur(rim_u8.astype(np.float32) * np.float32(vmax / 255.0), 0.30 * s)
+
+            sig = np.float32(176.0) * dome + np.float32(28.0) * rim
+
+            if self.textured_nuclei:
+                chrom_tex = self._sample_cell_texture(
+                    tiles["chromatin"], tile_n, nuc_idxs, nuc_polys_int, nuc_centers,
+                    target_shape=(h, w),
+                )
+                fine_tex = self._sample_cell_texture(
+                    tiles["cyto_fine"], tile_n, nuc_idxs, nuc_polys_int, nuc_centers,
+                    target_shape=(h, w),
+                )
+                # Razor-clear dark circular nucleoli cutouts + bright perinucleolar rim
+                nucleoli = self._render_nucleoli_field(
+                    nuc_idxs, nuc_centers, nuc_radii, target_shape=(h, w), scale=s,
+                )
+                nucleoli = np.clip((nucleoli - 0.14) / 0.68, 0.0, 1.0)
+                perinuc_het = np.maximum(_fast_blur(nucleoli, 0.55 * s) - nucleoli, np.float32(0.0))
+                chromo = self._render_chromocenters_field(
+                    nuc_idxs, nuc_centers, nuc_radii, target_shape=(h, w), scale=s,
+                )
+
+                chrom_mod = np.clip(
+                    np.float32(0.98) + np.float32(0.24) * chrom_tex + np.float32(0.22) * fine_tex
+                    + np.float32(0.16) * np.maximum(chrom_tex - np.float32(0.46), np.float32(0.0)),
+                    np.float32(0.56), np.float32(1.48),
+                )
+                sig *= chrom_mod
+                nuc_gate = np.clip(dome * np.float32(1.5), np.float32(0.0), np.float32(1.0))
+                sig += (np.float32(58.0) * chromo + np.float32(54.0) * perinuc_het) * nuc_gate * (np.float32(1.0) - np.float32(0.88) * nucleoli)
+                # Clear crisp dark circular nucleolar cutouts matching 60x DAPI
+                void_depth = np.clip(np.float32(0.76) + np.float32(0.06) * chrom_tex, np.float32(0.68), np.float32(0.84))
+                sig *= (np.float32(1.0) - void_depth * nucleoli)
+
+            sig += np.float32(0.05) * _fast_blur(sig, 1.8 * s)
+            img += sig
+
+        img_u8 = np.clip(img, 0.0, 255.0).astype(np.uint8)
+        if img_u8.shape[:2] != (self._ih, self._iw):
+            img_u8 = cv2.resize(img_u8, (self._iw, self._ih), interpolation=cv2.INTER_LINEAR)
+        return cv2.cvtColor(img_u8, cv2.COLOR_GRAY2BGR)
+
+    # ──────────────────────────────────────────────────────────────────
+    # Fast organic 60x G3BP1-GFP epifluorescence renderer
     # ──────────────────────────────────────────────────────────────────
 
     def _build_sg_cyto_background(self) -> np.ndarray:
-        """Render diffuse cytoplasmic G3BP1-GFP confined to organic cell polygons
-        with soft oval nuclear exclusion, subtle intercellular cortical seams,
-        per-cell expression heterogeneity, and fine cytoplasmic granularity.
-
-        Computed at half internal resolution (≤ 2 px/world) for ~6× faster
-        background generation, then smoothly upsampled to internal resolution.
+        """Render crisp diffuse cytoplasmic G3BP1-GFP confined to well-defined
+        polygonal adherent cell silhouettes with clear dark extracellular gaps,
+        fine reticular cytoplasmic grain, and sharp oval nuclear exclusion.
         """
         s_full = float(self.internal_scale)
-        h_full, w_full = self._ih, self._iw
-        # Diffuse cytoplasm is band-limited by the widefield PSF (~1 world px),
-        # so building at <= 2 px/world gives identical optics at 1/4 pixel cost.
-        bg_scale = min(2, max(1, int(self._voronoi_work_scale())))
+        ws = max(1, int(self._voronoi_work_scale()))
+        # Diffuse cytoplasm is band-limited by the widefield PSF; computing at <= 2 px/world
+        # cuts per-step background cost 4x while foci & DAPI stay full native 4x sharpness!
+        bg_scale = min(2, ws)
         s = float(bg_scale)
         h = self.height * bg_scale
         w = self.width * bg_scale
@@ -880,7 +992,7 @@ class StressGranuleSim(DynamicVoronoiSim):
         renderable = getattr(self, "_renderable", None)
         self._ensure_cell_looks()
         self._ensure_sg_cell_arrays()
-        tiles = _get_texture_tiles(bg_scale)
+        tiles = _get_texture_tiles(ws)
         tile_n = tiles["n"]
 
         polys = []
@@ -897,15 +1009,14 @@ class StressGranuleSim(DynamicVoronoiSim):
             polys.append(np.rint(poly * s).astype(np.int32))
             anchors.append(self.cell_centroids[i] * s)
             cell_idxs.append(i)
-            # Diffuse cytosolic G3BP1-GFP depletes smoothly as stress granules condense!
+            # Diffuse cytosolic G3BP1-GFP depletes smoothly as stress granules condense
+            # and recovers cleanly back to 1.0 when granules dissolve to 0.
             n_foci_i = len(sg_cells[i]) if (sg_cells is not None and i < len(sg_cells)) else 0
-            depletion = 1.0 / (1.0 + 0.024 * n_foci_i)
-            expr_vals.append(float(self._sg_cell_brightness[i]) * (0.48 + 0.52 * depletion))
+            depletion = 1.0 / (1.0 + 0.022 * n_foci_i)
+            expr_vals.append(float(self._sg_cell_brightness[i]) * (0.50 + 0.50 * depletion))
 
-        cyto = np.full((h, w), 2.8, dtype=np.float32)
+        cyto = np.full((h, w), 2.2, dtype=np.float32)
         if not polys:
-            if (h, w) != (h_full, w_full):
-                return cv2.resize(cyto, (w_full, h_full), interpolation=cv2.INTER_LINEAR)
             return cyto
 
         expr_arr = np.array(expr_vals, dtype=np.float32)
@@ -916,36 +1027,47 @@ class StressGranuleSim(DynamicVoronoiSim):
         _paint_quantized(expr_u8, polys, expr_arr / expr_max, bins=32)
         cell_expr_field = (expr_u8.astype(np.float32) * (1.0 / 255.0)) * expr_max
 
-        # 2. Spread organic cytoplasmic silhouette (gentle concave intercellular gaps
-        #    resembling adherent U2OS/HeLa cells in ref_stress_granule_fl)
-        seam_u8 = np.zeros((h, w), dtype=np.uint8)
-        seam_t = max(2, int(round(1.45 * s)))
-        cv2.polylines(seam_u8, polys, True, 255, thickness=seam_t, lineType=cv2.LINE_AA)
-        b = max(2, int(round(1.2 * s)))
-        seam_u8[:b, :] = 0
-        seam_u8[-b:, :] = 0
-        seam_u8[:, :b] = 0
-        seam_u8[:, -b:] = 0
+        # 2. Well-defined spread polygonal cytoplasmic silhouette with crisp dark
+        #    extracellular gaps (distance transform computed at world scale 1x for speed)
+        dt_scale = 1
+        dh, dw = self.height * dt_scale, self.width * dt_scale
+        dt_ratio = float(dt_scale) / s
+        dt_polys = [np.rint(p * dt_ratio).astype(np.int32) for p in polys] if dt_scale != ws else polys
+        dt_cm = np.zeros((dh, dw), dtype=np.uint8)
+        cv2.fillPoly(dt_cm, dt_polys, 255, lineType=cv2.LINE_AA)
+        dt_seam = np.zeros((dh, dw), dtype=np.uint8)
+        seam_t_dt = max(2, int(round(1.75 * dt_scale)))
+        cv2.polylines(dt_seam, dt_polys, True, 255, thickness=seam_t_dt, lineType=cv2.LINE_AA)
+        b_dt = max(2, int(round(1.2 * dt_scale)))
+        dt_seam[:b_dt, :] = 0
+        dt_seam[-b_dt:, :] = 0
+        dt_seam[:, :b_dt] = 0
+        dt_seam[:, -b_dt:] = 0
 
-        inner_u8 = (expr_u8 > 0).astype(np.uint8) * 255
-        inner_u8[seam_u8 > 0] = 0
-        dt_pad = max(12, int(round(14.0 * s)))
-        inner_pad = cv2.copyMakeBorder(inner_u8, dt_pad, dt_pad, dt_pad, dt_pad, cv2.BORDER_REPLICATE)
-        dist_wall = cv2.distanceTransform(inner_pad, cv2.DIST_L2, 5)[dt_pad:dt_pad + h, dt_pad:dt_pad + w]
+        inner_dt = dt_cm.copy()
+        inner_dt[dt_seam > 0] = 0
+        dt_pad = 12
+        inner_pad = cv2.copyMakeBorder(inner_dt, dt_pad, dt_pad, dt_pad, dt_pad, cv2.BORDER_REPLICATE)
+        dist_wall_dt = cv2.distanceTransform(inner_pad, cv2.DIST_L2, 3)[dt_pad:dt_pad + dh, dt_pad:dt_pad + dw]
+        if (dh, dw) != (h, w):
+            dist_wall = cv2.resize(dist_wall_dt, (w, h), interpolation=cv2.INTER_LINEAR) * np.float32(s / dt_scale)
+            seam = cv2.resize(_fast_blur(dt_seam.astype(np.float32) * (1.0 / 255.0), 0.55 * dt_scale), (w, h), interpolation=cv2.INTER_LINEAR)
+        else:
+            dist_wall = dist_wall_dt
+            seam = _fast_blur(dt_seam.astype(np.float32) * (1.0 / 255.0), 0.55 * s)
 
-        # 3D thickness dome peaking around perinuclear body and feathering into irregular
-        # spread cytoplasmic arms with dark extracellular pockets at cell corners
+        # Smooth 3D thickness dome peaking around perinuclear body
         mean_r = max(10.0, float(np.sqrt(np.mean(self.cell_areas[:self.n_cells]) / np.pi))) * s
         dome_u8 = np.zeros((h, w), dtype=np.uint8)
-        cv2.fillPoly(dome_u8, polys, 115, lineType=cv2.LINE_AA)
+        cv2.fillPoly(dome_u8, polys, 130, lineType=cv2.LINE_AA)
         inner_polys = [
-            np.rint(anc[None, :] + 0.68 * (p.astype(np.float32) - anc[None, :])).astype(np.int32)
+            np.rint(anc[None, :] + 0.70 * (p.astype(np.float32) - anc[None, :])).astype(np.int32)
             for p, anc in zip(polys, anchors)
         ]
         cv2.fillPoly(dome_u8, inner_polys, 255, lineType=cv2.LINE_AA)
-        dome = _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 2.8 * s)
+        dome = _fast_blur(dome_u8.astype(np.float32) * (1.0 / 255.0), 2.0 * s)
 
-        # 3. Live morphing reticular/filamentous cytoplasmic G3BP1 texture
+        # 3. Crisp fine reticular/granular cytoplasmic G3BP1 texture
         sim_t = float(getattr(self, "_time", 0.0))
         ph_u8 = np.zeros((h, w), dtype=np.uint8)
         _paint_quantized(ph_u8, polys, self._cell_tex_off[np.asarray(cell_idxs, dtype=np.int32), 0], bins=32)
@@ -970,20 +1092,19 @@ class StressGranuleSim(DynamicVoronoiSim):
             oy=int(round(self.seed * 31 * ox_s)),
             extra_phase=cell_ph,
         )
-        # Organic spread-edge retraction mask: irregular wispy margins & dark gaps between cells
-        edge_u = np.clip((dist_wall + 1.8 * s * cyto_med) / max(0.32 * mean_r, 3.0), 0.0, 1.0)
-        spread_skirt = np.power(edge_u, 0.65)
-        seam = _fast_blur(seam_u8.astype(np.float32) * (1.0 / 255.0), 0.90 * s)
+        # Clean continuous polygonal silhouette with gentle concave edge retraction
+        edge_u = np.clip((dist_wall + 0.85 * s * np.clip(cyto_med, -1.2, 1.2) - 0.55 * s) / max(0.18 * mean_r, 2.2 * s), 0.0, 1.0)
+        spread_skirt = edge_u * edge_u * (3.0 - 2.0 * edge_u)
 
-        # Textured reticular/granular cytosolic G3BP1 oligomer pool
-        retic = np.clip(1.0 + 0.18 * cyto_med + 0.26 * cyto_fine + 0.16 * np.maximum(cyto_fine - 0.65, 0.0), 0.42, 1.68)
+        # Fine silky high-NA cytoplasmic G3BP1 grain (NOT coarse muddy blotches!)
+        retic = np.clip(1.0 + 0.10 * cyto_med + 0.20 * cyto_fine + 0.10 * np.maximum(cyto_fine - 0.65, 0.0), 0.58, 1.48)
 
         cell_mask = (expr_u8 > 0).astype(np.float32)
-        diffuse = cell_expr_field * (36.0 * (0.18 + 0.82 * dome) * (0.28 + 0.72 * spread_skirt)) * retic
-        diffuse *= np.clip(1.0 - 0.84 * seam, 0.06, 1.0)
+        diffuse = cell_expr_field * (40.0 * (0.26 + 0.74 * dome) * spread_skirt) * retic
+        diffuse *= np.clip(1.0 - 0.90 * seam, 0.02, 1.0)
         diffuse *= cell_mask
 
-        # 5. Organic elliptical nuclear exclusion cutout (exact match to DAPI nuclei!)
+        # 5. Sharp elliptical nuclear exclusion cutout (exact match to crisp DAPI nuclei!)
         alive_render = self.alive[: self.n_cells].copy()
         if renderable is not None:
             alive_render &= np.asarray(renderable[: self.n_cells], dtype=bool)
@@ -993,37 +1114,31 @@ class StressGranuleSim(DynamicVoronoiSim):
             nuc_polys_i = [np.rint(p * scale_ratio).astype(np.int32) for p in nuc_polys_f]
             nuc_u8 = np.zeros((h, w), dtype=np.uint8)
             cv2.fillPoly(nuc_u8, nuc_polys_i, 255, lineType=cv2.LINE_AA)
-            nuc_mask = _fast_blur(nuc_u8.astype(np.float32) * (1.0 / 255.0), 0.90 * s)
+            nuc_mask = _fast_blur(nuc_u8.astype(np.float32) * (1.0 / 255.0), 0.36 * s)
             np.minimum(nuc_mask, 1.0, out=nuc_mask)
-            # Exclude ~82% from nuclear interior, leaving ~18% realistic widefield
-            # out-of-focus cytoplasmic glow above/below the nucleus.
-            diffuse *= (1.0 - 0.82 * nuc_mask)
+            # Crisp 90% nuclear exclusion so royal-blue DAPI nuclei pop cleanly
+            diffuse *= (1.0 - 0.90 * nuc_mask)
 
-        # 6. Soft optical PSF + faint widefield cytoplasmic glow
-        diffuse = _fast_blur(diffuse, 0.55 * s)
-        diffuse += 0.11 * _fast_blur(diffuse, 3.6 * s)
+        # 6. Crisp high-NA optical PSF (minimal haze)
+        diffuse = _fast_blur(diffuse, 0.28 * s)
         cyto += diffuse
         np.clip(cyto, 0.0, 105.0, out=cyto)
-
-        if (h, w) != (h_full, w_full):
-            return cyto
         return cyto
 
     def _render_stress_granules_full(self) -> np.ndarray:
-        """Render full-tissue G3BP1-GFP epifluorescence image at internal resolution."""
+        """Render full-tissue crisp 60x G3BP1-GFP epifluorescence image."""
         h_full, w_full = self._ih, self._iw
-        ws = self._voronoi_work_scale()
-        bg_scale = min(2, max(1, int(self._voronoi_work_scale())))
+        ws = max(1, int(self._voronoi_work_scale()))
+        bg_scale = min(2, ws)
+        h, w = self.height * ws, self.width * ws
+        s = float(ws)
 
         if getattr(self, "_sg_bg_cache", None) is None or self._sg_bg_cache.shape != (
-            self.height * min(2, ws), self.width * min(2, ws)
+            self.height * bg_scale, self.width * bg_scale
         ):
             self._sg_bg_cache = self._build_sg_cyto_background()
 
         bg = self._sg_bg_cache
-        # Render foci at working scale (1024x1024 at 10x/20x, 2048x2048 at 40x/100x)
-        s = float(ws)
-        h, w = self.height * ws, self.width * ws
         if bg.shape != (h, w):
             out = cv2.resize(bg, (w, h), interpolation=cv2.INTER_LINEAR)
         else:
@@ -1098,15 +1213,23 @@ class StressGranuleSim(DynamicVoronoiSim):
                             _splat_sg_add(foci_buf, _get_sg_circle_stamp(sr_q), sx_i, sy_i, intensity * float(srel) * 0.85 * sat_fade)
 
         if has_foci:
-            # Soft highlight roll-off prevents harsh clipped flat plateaus when dense condensates overlap
-            over_f = foci_buf > 195.0
+            # Soft highlight roll-off preserves bright irregular droplet contours
+            over_f = foci_buf > 205.0
             if np.any(over_f):
-                foci_buf[over_f] = 195.0 + 52.0 * np.tanh((foci_buf[over_f] - 195.0) / 72.0)
-            # Crisp diffraction-limited PSF (stays sharp at 40x!) + delicate widefield glow halo
-            psf_sigma = max(0.28 * s, 0.72)
-            foci_psf = _fast_blur(foci_buf, psf_sigma)
-            foci_halo = 0.18 * _fast_blur(foci_psf, 1.8 * s)
-            out += foci_psf + foci_halo
+                foci_buf[over_f] = 205.0 + 48.0 * np.tanh((foci_buf[over_f] - 205.0) / 68.0)
+            # Ultra-crisp 60x high-NA PSF + fast half-res delicate tight glow halo
+            psf_sigma = max(0.15 * s, 0.38)
+            foci_psf = cv2.GaussianBlur(foci_buf, (0, 0), psf_sigma)
+            if ws >= 4:
+                f_half = cv2.resize(foci_psf, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+                f_halo = cv2.resize(
+                    cv2.GaussianBlur(f_half, (0, 0), 0.575 * s),
+                    (w, h),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+            else:
+                f_halo = _fast_blur(foci_psf, 1.15 * s)
+            out += foci_psf + np.float32(0.09) * f_halo
 
         img_g = np.clip(out, 0.0, 255.0).astype(np.uint8)
         if img_g.shape != (h_full, w_full):
