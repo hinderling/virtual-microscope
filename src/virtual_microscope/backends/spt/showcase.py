@@ -21,21 +21,14 @@ def _soft_pedestal(
     return np.clip(out * (255.0 / top), 0.0, 255.0)
 
 
-def _tirf_green_lut(gray: np.ndarray, pedestal: float = 0.0) -> np.ndarray:
-    """Clean TagGFP2 false-color LUT preserving smooth sCMOS dark floor & crisp spots.
+def _tirf_gray_lut(gray: np.ndarray) -> np.ndarray:
+    """Authentic raw 100x TIRF EMCCD/sCMOS grayscale display (zero false-color clipping)."""
+    return gray_to_rgb(gray, stretch=False)
 
-    When *pedestal* > 0, applies C-infinity soft-knee dark-pedestal compression
-    instead of hard subtraction so live Gaussian/Poisson sensor noise transitions
-    smoothly with zero hard-zero clipping cliff.
-    """
-    src = _soft_pedestal(gray, knee=pedestal) if pedestal > 0.0 else gray.astype(np.float32)
-    x = np.clip(src / 255.0, 0.0, 1.0)
-    rgb = np.zeros((*gray.shape, 3), dtype=np.uint8)
-    highlight = np.clip((x - 0.64) / 0.36, 0.0, 1.0) ** 1.30
-    rgb[..., 0] = np.clip((0.08 * x + 0.74 * highlight) * 255.0, 0, 255).astype(np.uint8)
-    rgb[..., 1] = np.clip(x * 255.0, 0, 255).astype(np.uint8)
-    rgb[..., 2] = np.clip((0.12 * x + 0.64 * highlight) * 255.0, 0, 255).astype(np.uint8)
-    return rgb
+
+def _tirf_green_lut(gray: np.ndarray, pedestal: float = 0.0) -> np.ndarray:
+    """Legacy helper retained for external callers; renders authentic EMCCD TIRF grayscale."""
+    return _tirf_gray_lut(gray)
 
 
 def _find_densest_100x_center(sim) -> tuple[float, float]:
@@ -57,54 +50,58 @@ def _find_densest_100x_center(sim) -> tuple[float, float]:
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     """Return 4 photorealistic 512x512 RGB images of the spt backend.
 
-    1. Widefield epifluorescence overview (mode 0, raw EMCCD grayscale) —
-       diffuse out-of-focus background haze + blurred solution particles
-    2. TIRF optical sectioning (mode 1, same FOV) — dark clean background,
-       razor-sharp surface-proximal emitters, out-of-focus particles vanished
-    3. High-magnification 100x TIRF frame on dense membrane region — crisp
-       diffraction-limited Airy/Gaussian PSFs and smooth short motion blur
-    4. Short temporal maximum-intensity projection (16 consecutive TIRF frames,
-       dt=0.14 s) — pure camera MIP revealing free, confined, and directed tracks
+    1. 100x TIRF single frame (authentic raw EMCCD grayscale) — uneven Gaussian
+       TIRF dome, textured shot+read noise floor, bright + dim diffraction-limited spots
+    2. 100x Widefield epifluorescence (same FOV & instant, raw grayscale) —
+       diffuse cytosolic haze and defocused out-of-focus solution halos
+    3. 40x TIRF full-membrane overview (raw EMCCD grayscale) — wide field across
+       the Gaussian TIRF excitation profile
+    4. 100x TIRF temporal maximum-intensity projection (16 frames, dt=0.16 s,
+       grayscale) — pure camera MIP revealing free, confined, and directed tracks
     """
     from virtual_microscope.backends.spt import create_sim
 
-    sim = create_sim(n_free=20, n_confined=10, n_directed=5, seed=seed)
+    sim = create_sim(n_free=110, n_confined=65, n_directed=32, seed=seed)
     center_offset = np.array(
         [sim.width / 2.0 - sim.viewport_width / 2.0,
          sim.height / 2.0 - sim.viewport_height / 2.0],
         dtype=float,
     )
-    sim.camera_offset = center_offset.copy()
 
-    # 1 — Widefield epifluorescence overview (mode 0)
-    wf = snap_channel(sim, mode=0, exposure=60.0, intensity=1.0)
-    img1 = gray_to_rgb(wf, stretch=False)
-
-    # 2 — TIRF optical sectioning (mode 1, exact same FOV & instant)
-    tirf = snap_channel(sim, mode=1, exposure=70.0, intensity=1.0)
-    img2 = _tirf_green_lut(tirf, pedestal=11.0)
-
-    # 3 — High-mag 100x TIRF single frame centered on densest particle region
+    # Advance a few steps for natural steady-state motility & axial wobble
     sim.current_objectiv = 100
     for _ in range(4):
         sim.step(dt=0.2)
     best_cx, best_cy = _find_densest_100x_center(sim)
-    sim.camera_offset = np.array(
+    dense_offset = np.array(
         [best_cx - sim.viewport_width / 2.0,
          best_cy - sim.viewport_height / 2.0],
         dtype=float,
     )
-    tirf_100x = snap_channel(sim, mode=1, exposure=70.0, intensity=1.0)
-    img3 = _tirf_green_lut(tirf_100x, pedestal=11.0)
+    sim.camera_offset = dense_offset.copy()
 
-    # 4 — Short temporal max-intensity projection (16 high-FPS frames, dt=0.14 s)
+    # 1 — Hero 100x TIRF single frame (authentic grayscale EMCCD)
+    tirf_100x = snap_channel(sim, mode=1, exposure=52.0, intensity=1.0)
+    img1 = _tirf_gray_lut(tirf_100x)
+
+    # 2 — 100x Widefield epifluorescence (exact same FOV & instant)
+    wf_100x = snap_channel(sim, mode=0, exposure=50.0, intensity=1.0)
+    img2 = gray_to_rgb(wf_100x, stretch=False)
+
+    # 3 — 40x TIRF full-membrane overview (grayscale)
     sim.current_objectiv = 40
     sim.camera_offset = center_offset.copy()
-    mip = snap_channel(sim, mode=1, exposure=65.0, intensity=1.0)
+    tirf_40x = snap_channel(sim, mode=1, exposure=52.0, intensity=1.0)
+    img3 = _tirf_gray_lut(tirf_40x)
+
+    # 4 — 100x TIRF temporal MIP (16 frames, dt=0.16 s) showing free/confined/directed tracks
+    sim.current_objectiv = 100
+    sim.camera_offset = dense_offset.copy()
+    mip = snap_channel(sim, mode=1, exposure=50.0, intensity=1.0)
     for _ in range(15):
-        sim.step(dt=0.14)
-        frame = snap_channel(sim, mode=1, exposure=65.0, intensity=1.0)
+        sim.step(dt=0.16)
+        frame = snap_channel(sim, mode=1, exposure=50.0, intensity=1.0)
         mip = np.maximum(mip, frame)
-    img4 = _tirf_green_lut(mip, pedestal=13.0)
+    img4 = _tirf_gray_lut(mip)
 
     return [img1, img2, img3, img4]

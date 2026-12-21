@@ -1,23 +1,27 @@
 """gel_doc backend for virtual-microscope."""
 
 BACKEND_INFO = {
-    "description": "Simulates a gel electrophoresis documentation system for western, DNA agarose, or Coomassie SDS-PAGE gels. Renders photorealistic multi-lane band patterns with configurable lane count and gel type.",
+    "description": "Simulates a monochrome UV/SYBR agarose DNA gel, chemiluminescent Western blot, and Coomassie SDS-PAGE gel documentation system. Renders crisp multi-lane band patterns with beveled wells, DNA ladders, dynamic-range sample bands, and authentic dark camera grain.",
     "channels": ["gel-image"],
     "continuous": False,
     "extra_devices": [],
-    "specimen": "Electrophoresis gel (western, DNA agarose, or Coomassie)",
-    "modality": "Gel documentation (transillumination / chemiluminescence)",
+    "specimen": "Electrophoresis gel (monochrome UV/SYBR DNA agarose, Western blot, or Coomassie SDS-PAGE)",
+    "modality": "Gel documentation (UV transillumination / chemiluminescence / white-light)",
     "instrument_class": "gel_doc",
     "experiment_guide": (
-        "A gel electrophoresis documentation image. View multi-lane band patterns "
-        "from western blots, DNA agarose gels, or Coomassie-stained protein gels. "
-        "Navigate the gel with XY stage, adjust exposure/focus, and zoom with objectives. "
-        "Useful for training lane-detection and band-quantification pipelines."
+        "Capture crisp gel electrophoresis documentation images across monochrome UV/SYBR "
+        "agarose DNA gels (default), chemiluminescent Western blots, and Coomassie SDS-PAGE "
+        "protein gels. Measure DNA fragment sizes against the 1 kb Plus ladder, compare band "
+        "intensities across lanes, inspect live migration with start_electrophoresis()/step(), "
+        "and adjust camera exposure, focus, or objective zoom."
     ),
-    "device_effects": {},
+    "device_effects": {
+        "Objective": "Switches imaging magnification (10x full gel overview, 20x/40x zoomed lane detail)",
+    },
     "key_parameters": {
-        "n_lanes": "Number of gel lanes (default 8)",
-        "gel_type": "Gel type: 'western', 'dna'/'agarose', or 'coomassie' (default 'western')",
+        "n_lanes": "Number of gel lanes (default 10 for DNA agarose, 8 for Western/Coomassie)",
+        "gel_type": "Gel type: 'dna'/'agarose' (default monochrome UV/SYBR), 'western', or 'coomassie'",
+        "experiment": "Preset name ('dna_default', 'pcr', 'restriction_digest', 'cloning', 'rt_pcr', 'apoptosis', 'signaling', 'expression', 'dose_response') or custom dict",
     },
 }
 
@@ -25,8 +29,8 @@ from virtual_microscope.backends.gel_doc.sim import GelDocSim
 
 
 def create_sim(
-    n_lanes: int = 8,
-    gel_type: str = "western",
+    n_lanes: int = 10,
+    gel_type: str = "dna",
     seed: int = 42,
     experiment=None,
     ladder=None,
@@ -44,8 +48,8 @@ def create_sim(
 
 
 def setup_gel_doc(
-    n_lanes: int = 8,
-    gel_type: str = "western",
+    n_lanes: int = 10,
+    gel_type: str = "dna",
     seed: int = 42,
     experiment=None,
     ladder=None,

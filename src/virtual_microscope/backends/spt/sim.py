@@ -50,24 +50,24 @@ class SPTSim(SimBase):
 
     PX_SCALE = 0.1  # µm per world pixel
 
-    # Optical & camera constants (calibrated to 100x NA 1.49 EMCCD/sCMOS SPT)
-    _EVAN_DEPTH_UM = 0.14      # TIRF evanescent penetration depth (~140 nm)
-    _DARK_OFFSET = 11.0        # Camera baseline pedestal (ADU), >4.5 sigma above 0 (no zero-clip cliff)
-    _BG_WIDEFIELD = 56.0       # Diffuse cytosolic/unbound background at exp=50, int=1
-    _BG_TIRF = 11.5            # Thin basal-slice evanescent autofluorescence at exp=50, int=1
-    _READ_STD_WF = 2.6         # EMCCD/sCMOS read noise std (ADU)
-    _READ_STD_TIRF = 2.4
-    _SHOT_GAIN_WF = 0.90       # Photon shot noise gain (EMCCD/sCMOS)
-    _SHOT_GAIN_TIRF = 0.85
+    # Optical & camera constants (calibrated to 100x NA 1.49 EMCCD/sCMOS TIRF SPT)
+    _EVAN_DEPTH_UM = 0.145     # TIRF evanescent penetration depth (~145 nm)
+    _DARK_OFFSET = 10.5        # Camera baseline bias pedestal (ADU), never flat black
+    _BG_WIDEFIELD = 80.0       # Diffuse cytosolic/unbound background at exp=50, int=1
+    _BG_TIRF = 37.0            # Evanescent autofluorescence dome (center ~56 ADU, corners ~17 ADU)
+    _READ_STD_WF = 4.2         # EMCCD/sCMOS read noise std (ADU)
+    _READ_STD_TIRF = 5.4       # Authentic textured EMCCD/sCMOS shot+read noise floor
+    _SHOT_GAIN_WF = 1.35       # Photon shot noise gain (EMCCD/sCMOS)
+    _SHOT_GAIN_TIRF = 1.65
 
     def __init__(
         self,
         world_size: int = 128,
         viewport_width: int = 512,
         viewport_height: int = 512,
-        n_free: int = 20,
-        n_confined: int = 15,
-        n_directed: int = 5,
+        n_free: int = 105,
+        n_confined: int = 60,
+        n_directed: int = 30,
         D_free: float = 1.0,              # µm²/s
         D_confined: float = 0.3,          # µm²/s (inside corral)
         D_directed: float = 0.1,          # µm²/s noise on directed
@@ -76,6 +76,7 @@ class SPTSim(SimBase):
         blink_rate: float = 0.15,         # per second: dark-state entry
         recovery_rate: float = 0.45,      # per second: dark-state exit
         bleach_rate: float = 0.003,       # per second: irreversible photobleach
+        replenish_rate: float | None = None,  # per second: steady-state binding/entry replenishment
         seed: int = 42,
         fixed_dt: float = 0.0,
     ):
@@ -120,6 +121,13 @@ class SPTSim(SimBase):
         self.blink_rate = blink_rate
         self.recovery_rate = recovery_rate
         self.bleach_rate = bleach_rate
+        if replenish_rate is None:
+            # Default steady-state exchange: ~75% emitters stay actively bound forever
+            # while bleached slots turnover continuously without decaying to empty black.
+            self.replenish_rate = max(3.0 * float(bleach_rate), 0.006) if bleach_rate > 0 else 0.0
+        else:
+            self.replenish_rate = max(0.0, float(replenish_rate))
+        self._n_replenished = 0
 
         # Ground-truth params
         self.gt_D_free = D_free
@@ -154,20 +162,20 @@ class SPTSim(SimBase):
         self._bright = np.ones(self.n_total, dtype=bool)
         self._bleached = np.zeros(self.n_total, dtype=bool)
 
-        # Lognormal emitter photon budget (dipole orientation, dye lot, oligomerization)
+        # Broad heavy-tailed lognormal emitter photon budget (bright stars + medium + faint molecules)
         self._intensity = np.clip(
-            self._noise_rng.lognormal(mean=0.05, sigma=0.44, size=self.n_total),
-            0.35, 2.8,
+            self._noise_rng.lognormal(mean=-0.18, sigma=0.78, size=self.n_total),
+            0.16, 4.2,
         ).astype(np.float64)
 
         # True physical axial height above coverslip (µm) for membrane particles:
-        # Basal plasma membrane sits ~5–125 nm above glass, inside TIRF evanescent zone.
-        self._pz = self._noise_rng.uniform(0.005, 0.125, self.n_total).astype(np.float64)
+        # Basal plasma membrane sits ~5–145 nm above glass, spanning TIRF evanescent decay.
+        self._pz = self._noise_rng.uniform(0.005, 0.145, self.n_total).astype(np.float64)
         self._z_axial = np.exp(-self._pz / self._EVAN_DEPTH_UM)
 
         # Slight per-emitter PSF width variation (dipole / subtle aberration)
         self._psf_width_mult = np.clip(
-            self._noise_rng.normal(1.0, 0.08, self.n_total), 0.85, 1.25
+            self._noise_rng.normal(1.0, 0.09, self.n_total), 0.84, 1.28
         ).astype(np.float64)
 
         # Previous positions for physically scaled exposure motion blur
@@ -175,31 +183,33 @@ class SPTSim(SimBase):
         self._py_prev = self._py.copy()
 
         # Out-of-focus cytosolic / solution diffusing fluorophores (continuum from
-        # ~0.18 µm juxta-membrane into deep cytosol up to 1.80 µm):
-        # Gives subtle dim near-evanescent emitters in TIRF & rich defocused bokeh in WF!
-        self._n_solution = max(36, int(self.n_total * 1.15))
+        # ~0.11 µm juxta-membrane into deep cytosol up to 1.80 µm):
+        # Gives subtle faint near-evanescent molecules in TIRF & rich defocused bokeh in WF!
+        self._n_solution = max(64, int(self.n_total * 1.45))
         self._sol_x = self._bg_rng.uniform(2.0, world_size - 2.0, self._n_solution).astype(np.float64)
         self._sol_y = self._bg_rng.uniform(2.0, world_size - 2.0, self._n_solution).astype(np.float64)
-        self._sol_z = self._bg_rng.uniform(0.18, 1.80, self._n_solution).astype(np.float64)
+        # Power-law bias puts a realistic sub-population in the 0.11–0.35 µm TIRF tail
+        u_z = self._bg_rng.random(self._n_solution)
+        self._sol_z = (0.11 + (1.80 - 0.11) * (u_z ** 1.45)).astype(np.float64)
         self._sol_x_prev = self._sol_x.copy()
         self._sol_y_prev = self._sol_y.copy()
         self._sol_intensity = np.clip(
-            self._bg_rng.lognormal(mean=0.15, sigma=0.55, size=self._n_solution),
-            0.35, 3.8,
+            self._bg_rng.lognormal(mean=-0.05, sigma=0.62, size=self._n_solution),
+            0.22, 3.2,
         ).astype(np.float64)
         self._sol_bright = self._bg_rng.random(self._n_solution) < 0.82
 
         # ── Immobile coverslip aggregates / fiducial debris (z = 0 µm) ─────
         # Persistent bright puncta stuck directly to the coverslip glass:
         # do not diffuse, do not blink, bleach ~10× slower than mobile dyes.
-        n_debris = int(self._noise_rng.integers(4, 8))
+        n_debris = int(self._noise_rng.integers(6, 11))
         self._debris_x = self._noise_rng.uniform(4.0, self.width - 4.0, n_debris).astype(np.float64)
         self._debris_y = self._noise_rng.uniform(4.0, self.height - 4.0, n_debris).astype(np.float64)
         self._debris_intensity = np.clip(
-            self._noise_rng.lognormal(mean=0.12, sigma=0.52, size=n_debris),
-            0.40, 2.35,
+            self._noise_rng.lognormal(mean=0.22, sigma=0.58, size=n_debris),
+            0.35, 3.2,
         ).astype(np.float64)
-        self._debris_width = self._noise_rng.uniform(1.08, 1.45, n_debris).astype(np.float64)
+        self._debris_width = self._noise_rng.uniform(1.02, 1.32, n_debris).astype(np.float64)
         self._debris_bleach = np.ones(n_debris, dtype=np.float32)
 
         # ── World-anchored smooth autofluorescence background texture ──────
@@ -212,14 +222,14 @@ class SPTSim(SimBase):
             tex_big /= std
         self._world_bg_tex = tex_big
 
-        # Illumination geometry offsets (off-center Gaussian hotspot, deterministic per seed)
+        # Illumination geometry offsets (gently off-center Gaussian TIRF dome)
         self._wf_hotspot = (
-            float(self._bg_rng.uniform(-0.18, 0.18)),
-            float(self._bg_rng.uniform(-0.18, 0.18)),
+            float(self._bg_rng.uniform(-0.14, 0.14)),
+            float(self._bg_rng.uniform(-0.14, 0.14)),
         )
         self._tirf_hotspot = (
-            float(self._bg_rng.uniform(-0.24, 0.24)),
-            float(self._bg_rng.uniform(-0.24, 0.24)),
+            float(self._bg_rng.uniform(-0.12, 0.12)),
+            float(self._bg_rng.uniform(-0.12, 0.12)),
         )
         self._tirf_fringe_angle = float(self._bg_rng.uniform(0.0, np.pi))
         self._tirf_fringe_phase = float(self._bg_rng.uniform(0.0, 2.0 * np.pi))
@@ -360,6 +370,53 @@ class SPTSim(SimBase):
         self._bright[go_bleach] = False
         self._bright[go_recov] = True
 
+        # 4b. Steady-state binding / diffusive entry replenishment of bleached slots
+        # Fresh unbleached molecules bind from the cytosolic pool or diffuse in from
+        # the boundary at replenish_rate so emitter density stays realistic forever.
+        if (not in_catchup) and self.replenish_rate > 0.0:
+            eligible = self._bleached & (~go_bleach)
+            if np.any(eligible):
+                p_rep = 1.0 - np.exp(-self.replenish_rate * dt)
+                do_rep = eligible & (self.rng.random(self.n_total) < p_rep)
+                rep_idx = np.flatnonzero(do_rep)
+                if len(rep_idx) > 0:
+                    margin = 4.0
+                    for idx in rep_idx:
+                        pt = int(self._ptype[idx])
+                        if pt == 0 and self.rng.random() < 0.5:
+                            # Diffuse in from a world edge
+                            edge = int(self.rng.integers(0, 4))
+                            if edge == 0:
+                                nx, ny = margin, float(self.rng.uniform(margin, self.height - margin))
+                            elif edge == 1:
+                                nx, ny = self.width - margin, float(self.rng.uniform(margin, self.height - margin))
+                            elif edge == 2:
+                                nx, ny = float(self.rng.uniform(margin, self.width - margin)), margin
+                            else:
+                                nx, ny = float(self.rng.uniform(margin, self.width - margin)), self.height - margin
+                        else:
+                            # Bind from cytosolic reservoir onto basal membrane
+                            nx = float(self.rng.uniform(margin, self.width - margin))
+                            ny = float(self.rng.uniform(margin, self.height - margin))
+                        self._px[idx] = nx
+                        self._py[idx] = ny
+                        self._px_prev[idx] = nx
+                        self._py_prev[idx] = ny
+                        if pt == 1:
+                            self._corral_cx[idx] = nx
+                            self._corral_cy[idx] = ny
+                        elif pt == 2:
+                            self._directed_angle[idx] = float(self.rng.uniform(0.0, 2.0 * np.pi))
+                            self._directed_phase[idx] = float(self.rng.uniform(0.0, 2.0 * np.pi))
+                        self._pz[idx] = float(self._noise_rng.uniform(0.005, 0.145))
+                        self._z_axial[idx] = float(np.exp(-self._pz[idx] / self._EVAN_DEPTH_UM))
+                        self._intensity[idx] = float(
+                            np.clip(self._noise_rng.lognormal(mean=-0.18, sigma=0.78), 0.16, 4.2)
+                        )
+                        self._bleached[idx] = False
+                        self._bright[idx] = True
+                    self._n_replenished += len(rep_idx)
+
         # 5. Out-of-focus cytosolic / solution particles (3D Brownian motion)
         if self._n_solution > 0:
             d_sol_xy = max(self.D_free * 1.4, 0.15)
@@ -370,7 +427,7 @@ class SPTSim(SimBase):
             self._sol_z += sig_sol_z * self._bg_rng.standard_normal(self._n_solution)
             self._sol_x = self._reflect_bounds(self._sol_x, 2.0, self.width - 2.0)
             self._sol_y = self._reflect_bounds(self._sol_y, 2.0, self.height - 2.0)
-            self._sol_z = self._reflect_bounds(self._sol_z, 0.28, 1.82)
+            self._sol_z = self._reflect_bounds(self._sol_z, 0.11, 1.82)
             # Gentle blinking for solution fluorophores
             r_sb = self._bg_rng.random(self._n_solution)
             sol_off = self._sol_bright & (r_sb < p_blink)
@@ -408,18 +465,19 @@ class SPTSim(SimBase):
             # Normalize center peak near ~1.08 so average across FOV is ~0.92
             illum *= 1.08
         else:
-            # TIRF: off-center Gaussian laser beam + subtle evanescent propagation gradient
+            # TIRF: realistic uneven Gaussian laser excitation dome (brighter center,
+            # smooth radial falloff toward dark corners) + subtle evanescent gradient
             cx, cy = self._tirf_hotspot
             r2 = (xn - cx) ** 2 + (yn - cy) ** 2
-            gauss = np.exp(-0.58 * r2).astype(np.float32)
+            gauss = np.exp(-1.16 * r2).astype(np.float32)
             ca = float(np.cos(self._tirf_fringe_angle))
             sa = float(np.sin(self._tirf_fringe_angle))
             u = xn * ca + yn * sa
-            evan_grad = (1.0 - 0.06 * u).astype(np.float32)
+            evan_grad = (1.0 - 0.05 * u).astype(np.float32)
             fringes = (
-                1.0 + 0.022 * np.sin(2.0 * np.pi * 4.2 * (u + 0.10 * r2) + self._tirf_fringe_phase)
+                1.0 + 0.012 * np.sin(2.0 * np.pi * 4.2 * (u + 0.10 * r2) + self._tirf_fringe_phase)
             ).astype(np.float32)
-            illum = gauss * evan_grad * fringes * 1.18
+            illum = (0.04 + 1.28 * gauss) * evan_grad * fringes
 
         self._illum_cache[key] = illum
         return illum
@@ -672,12 +730,12 @@ class SPTSim(SimBase):
             from virtual_microscope.pipeline.optical_pipeline import sted_psf_sigma_mult
             psf_mult *= sted_psf_sigma_mult(sted_sat)
 
-        # Base diffraction-limited PSF sigma in viewport pixels (scales with magnification)
-        mag_factor = (scale / 4.0) ** 0.65
-        base_sigma = (1.32 if is_tirf else 1.62) * mag_factor * psf_mult
-        base_sigma = max(base_sigma, 0.85)
+        # Base diffraction-limited PSF sigma in viewport pixels (crisp 100x NA 1.49 spot)
+        mag_factor = (scale / 4.0) ** 0.35
+        base_sigma = (1.06 if is_tirf else 1.48) * mag_factor * psf_mult
+        base_sigma = max(base_sigma, 0.80)
         # Defocus slope in viewport pixels per µm of axial offset |z - focal_plane|
-        kz = 2.65 * mag_factor
+        kz = 2.55 * mag_factor
 
         # Exposure-time fraction of last dynamics step for realistic exposure integration:
         # Brownian random walks broaden the circular PSF isotropically (no rigid dashes!),
@@ -694,7 +752,7 @@ class SPTSim(SimBase):
         z_focal = float(self.focal_plane)
 
         # 1a. Tracked basal-membrane particles (n_free + n_confined + n_directed)
-        amp_base = 285.0 if is_tirf else 185.0
+        amp_base = 245.0 if is_tirf else 165.0
         evan_inv = 1.0 / self._EVAN_DEPTH_UM
 
         for i in range(self.n_total):
@@ -756,16 +814,17 @@ class SPTSim(SimBase):
             add_airy = (peak > 125.0) and (abs_dz_glass < 0.35)
             self._splat_airy_gaussian(emit_buf, vx, vy, sig_eff, peak, abs_dz_glass, add_airy)
 
-        # 1c. Out-of-focus cytosolic / solution diffusing fluorophores (z ∈ [0.28, 1.82] µm)
-        # Prominent as soft defocused halos in widefield; vanish exponentially in TIRF!
-        sol_amp = 155.0 if not is_tirf else 195.0
+        # 1c. Out-of-focus cytosolic / solution diffusing fluorophores (z ∈ [0.11, 1.82] µm)
+        # Prominent as soft defocused halos in widefield; near-evanescent molecules show as
+        # faint dim emitters in TIRF while deep solution molecules vanish exponentially!
+        sol_amp = 155.0 if not is_tirf else 175.0
         for j in range(self._n_solution):
             if not self._sol_bright[j]:
                 continue
             z_j = float(self._sol_z[j])
             if is_tirf:
                 axial_exc = float(np.exp(-z_j * evan_inv))
-                if axial_exc < 0.015:
+                if axial_exc < 0.04:
                     continue
             else:
                 axial_exc = float(np.exp(-z_j * 0.08))
@@ -1027,6 +1086,9 @@ class SPTSim(SimBase):
             "n_directed": self.n_directed,
             "n_total": self.n_total,
             "n_currently_active": n_active,
+            "n_bleached": int(np.sum(self._bleached)),
+            "n_replenished": int(self._n_replenished),
+            "replenish_rate": float(self.replenish_rate),
             "D_free_um2s": self.gt_D_free,
             "D_confined_um2s": self.gt_D_confined,
             "confinement_radius_um": self.gt_confinement_radius,

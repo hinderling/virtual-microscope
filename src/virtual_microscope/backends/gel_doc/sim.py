@@ -35,8 +35,8 @@ from virtual_microscope.pipeline.image_utils import fast_blur, hot_pixels, vigne
 MW_LADDER_BROAD = [250, 150, 100, 75, 50, 37, 25, 20, 15, 10]
 MW_LADDER_PRECISION = [260, 160, 110, 80, 60, 50, 40, 30, 20, 15, 10]
 
-# DNA size ladder (bp)
-DNA_LADDER_1KB = [10000, 8000, 6000, 5000, 4000, 3000, 2000, 1500, 1000, 750, 500, 250]
+# DNA size ladder (bp) — standard 1 kb Plus DNA ladder (14 crisp bands)
+DNA_LADDER_1KB = [10000, 8000, 6000, 5000, 4000, 3000, 2500, 2000, 1500, 1200, 1000, 750, 500, 250]
 DNA_LADDER_100BP = [1000, 900, 800, 700, 600, 500, 400, 300, 200, 100]
 
 # Migration distance follows log-linear relationship:
@@ -51,9 +51,9 @@ WESTERN_BG = np.array([8, 9, 10], dtype=np.float32)              # dark CCD stag
 WESTERN_BAND = np.array([246, 248, 252], dtype=np.float32)       # cool-white ECL
 WESTERN_LANE_BG = np.array([21, 22, 24], dtype=np.float32)       # membrane auto-bg
 
-AGAROSE_BG = np.array([8, 5, 4], dtype=np.float32)               # UV dark platen
-AGAROSE_BAND = np.array([255, 140, 34], dtype=np.float32)        # EtBr amber-orange
-AGAROSE_LANE_BG = np.array([78, 35, 13], dtype=np.float32)       # glowing agarose slab
+AGAROSE_BG = np.array([5, 5, 5], dtype=np.float32)               # UV darkroom platen (monochrome CCD)
+AGAROSE_BAND = np.array([248, 249, 250], dtype=np.float32)       # Crisp UV/SYBR monochrome fluorescence
+AGAROSE_LANE_BG = np.array([42, 43, 44], dtype=np.float32)       # Translucent dark-gray agarose slab
 
 
 # ── Protein experiment presets ──────────────────────────────────────────
@@ -132,20 +132,22 @@ RESTRICTION_DIGEST_EXPERIMENT = {
     ],
 }
 
-# Default 8-lane DNA digest/PCR gel used when gel_type in ("dna", "agarose")
-# and no explicit experiment is supplied.
+# Default 10-lane DNA digest/PCR gel used when gel_type in ("dna", "agarose")
+# and no explicit experiment is supplied (single left 1 kb Plus ladder + 9 samples).
 DEFAULT_DNA_EXPERIMENT = {
     "name": "Restriction digest & PCR panel",
     "is_dna": True,
     "conditions": [
         {"label": "Ladder", "is_ladder": True},
-        {"label": "Uncut", "bands": {5700: 0.92, 3100: 0.28}},
-        {"label": "EcoRI", "bands": {4500: 0.88, 1200: 0.72}},
-        {"label": "BamHI", "bands": {3200: 0.85, 2500: 0.80}},
-        {"label": "Double", "bands": {3200: 0.82, 1300: 0.74, 1200: 0.68}},
-        {"label": "PCR-A", "bands": {1500: 0.95}},
-        {"label": "PCR-B", "bands": {850: 0.90, 420: 0.65}},
-        {"label": "Ladder", "is_ladder": True},
+        {"label": "PCR-1", "bands": {4100: 0.34, 920: 1.02}},
+        {"label": "Digest-A", "bands": {8200: 0.22, 6600: 0.26, 4700: 1.18, 3300: 0.48}},
+        {"label": "Digest-B", "bands": {2650: 1.24, 1900: 0.56}},
+        {"label": "Digest-C", "bands": {6400: 0.40, 2150: 1.06, 650: 0.42}},
+        {"label": "PCR-2", "bands": {4400: 0.36, 1520: 1.02, 1080: 0.20}},
+        {"label": "Triple", "bands": {5300: 0.46, 3550: 0.86, 2550: 0.40, 840: 0.30}},
+        {"label": "EcoRI", "bands": {3950: 0.96, 840: 0.34}},
+        {"label": "Plasmid", "bands": {2500: 1.24, 1820: 0.26}},
+        {"label": "PCR-3", "bands": {4600: 0.46, 1220: 0.98}},
     ],
 }
 
@@ -275,8 +277,8 @@ class GelDocSim:
 
     def __init__(
         self,
-        n_lanes: int = 8,
-        gel_type: str = "western",
+        n_lanes: int = 10,
+        gel_type: str = "dna",
         experiment=None,
         ladder: list | None = None,
         seed: int = 42,
@@ -380,10 +382,16 @@ class GelDocSim:
             self._mig_b = 0.58
 
         # Slab & lane geometry (slab framed naturally inside the imager platen)
-        self._slab_margin_x = float(self._rng.uniform(0.055, 0.072))
-        self._slab_margin_y = float(self._rng.uniform(0.055, 0.072))
-        self._lane_margin = self._slab_margin_x + 0.032
-        self._lane_gap = 0.015
+        if self._modality == "agarose":
+            self._slab_margin_x = float(self._rng.uniform(0.082, 0.094))
+            self._slab_margin_y = float(self._rng.uniform(0.112, 0.124))
+            self._lane_margin = self._slab_margin_x + 0.030
+            self._lane_gap = 0.014 if n_lanes >= 9 else 0.018
+        else:
+            self._slab_margin_x = float(self._rng.uniform(0.055, 0.072))
+            self._slab_margin_y = float(self._rng.uniform(0.055, 0.072))
+            self._lane_margin = self._slab_margin_x + 0.032
+            self._lane_gap = 0.015
         self._compute_lane_geometry()
 
         # Gel "smile" (or occasional slight frown) — thermal gradient across gel
@@ -579,9 +587,9 @@ class GelDocSim:
             gel_top = sy0 + int(0.058 * (sy1 - sy0))
             gel_bot = sy1 - int(0.052 * (sy1 - sy0))
         else:
-            # Leave room at top of agarose slab for indented loading wells
-            gel_top = sy0 + int(0.090 * (sy1 - sy0))
-            gel_bot = sy1 - int(0.048 * (sy1 - sy0))
+            # Leave clean top border for beveled rectangular agarose loading wells
+            gel_top = sy0 + int(0.145 * (sy1 - sy0))
+            gel_bot = sy1 - int(0.065 * (sy1 - sy0))
         return sx0, sx1, sy0, sy1, gel_top, gel_bot, gel_bot - gel_top
 
     # ── Modality 1: Chemiluminescent Western Blot ───────────────────────
@@ -688,7 +696,7 @@ class GelDocSim:
         img = cache["base"] + bloomed[:, :, None] * self._band_color[None, None, :]
         return np.clip(img, 0.0, 650.0)
 
-    # ── Modality 2: UV-Transilluminated Agarose DNA Gel (EtBr / SYBR) ───
+    # ── Modality 2: UV-Transilluminated Monochrome Agarose DNA Gel (EtBr / SYBR) ─
 
     def _render_agarose(self) -> np.ndarray:
         s = self.internal_scale
@@ -696,70 +704,55 @@ class GelDocSim:
         rng = self._rng
         sx0, sx1, sy0, sy1, gel_top, gel_bot, gel_h = self._lane_geometry_px()
 
-        # 1. Dark UV transilluminator stage / platen border
+        # 1. Pitch-black UV darkroom camera enclosure border (neutral monochrome CCD)
         img = np.empty((ih, iw, 3), dtype=np.float32)
-        img[:, :] = np.array([7.0, 4.2, 3.0], dtype=np.float32)
-        # Subtle recessed UV glass window slightly outside the agarose slab
-        pad_g = int(0.025 * iw)
-        win_mask = np.zeros((ih, iw), dtype=np.float32)
-        win_mask[max(0, sy0 - pad_g):min(ih, sy1 + pad_g),
-                 max(0, sx0 - pad_g):min(iw, sx1 + pad_g)] = 1.0
-        win_mask = fast_blur(win_mask, 2.5 * s)
-        img += win_mask[:, :, None] * np.array([4.0, 2.2, 1.5], dtype=np.float32)
+        img[:, :] = np.array([3.6, 3.7, 3.8], dtype=np.float32)
+        stage_mottle = _smooth_noise(rng, ih, iw, 26 * s, 0.65, 9.0 * s)
+        img += stage_mottle[:, :, None]
 
-        # 2. Translucent glowing agarose slab (slightly organic hand-cast edges)
+        # 2. Translucent charcoal-gray agarose gel slab (crisp straight hand-cast edges)
         slab_mask, rim_mask = self._build_slab_mask(
-            ih, iw, sx0, sx1, sy0, sy1, rng, cut_corner=False, wave_amp=0.82
+            ih, iw, sx0, sx1, sy0, sy1, rng, cut_corner=False, wave_amp=0.45
         )
 
-        # UV transilluminator soft illumination field + faint fluorescent UV lamp tube glow
+        # Smooth UV transilluminator illumination profile (slightly brighter center-upper)
         yy, xx = np.mgrid[0:ih, 0:iw].astype(np.float32)
         xn = (xx - iw / 2.0) / (iw / 2.0)
         yn = (yy - ih / 2.0) / (ih / 2.0)
-        uv_field = np.clip(1.06 - 0.20 * (xn * xn + 0.85 * yn * yn), 0.70, 1.10)
-        # Subtle parallel UV transilluminator tube modulation under the frosted filter glass
-        n_tubes = float(rng.choice([4.0, 5.0, 6.0]))
-        tube_phase = float(rng.uniform(0.0, np.pi))
-        tube_glow = 1.0 + 0.048 * np.cos(n_tubes * np.pi * (yy / ih) + tube_phase)
-        uv_field = uv_field * tube_glow
+        uv_field = np.clip(1.06 - 0.16 * (xn * xn + 0.80 * (yn + 0.06) ** 2), 0.72, 1.08)
 
-        # Agarose matrix uneven EtBr thickness / background fluorescence
-        gel_lo = _smooth_noise(rng, ih, iw, 20 * s, 0.085, 10.0 * s)
-        gel_mid = _smooth_noise(rng, ih, iw, 6 * s, 0.035, 3.0 * s)
+        # Subtle agarose matrix texture & gentle thickness variation
+        gel_lo = _smooth_noise(rng, ih, iw, 22 * s, 0.055, 11.0 * s)
+        gel_mid = _smooth_noise(rng, ih, iw, 7 * s, 0.022, 3.2 * s)
 
-        # Authentic EtBr/SYBR counter-migration dye-depletion boundary!
-        # Positively charged EtBr migrates UPWARD toward cathode, leaving a clearly
-        # visible smooth darker depleted zone across the lower ~24% of the slab.
+        # Gentle EtBr/SYBR counter-migration gradient (subtle darker band near lower third)
         y_slab_frac = np.clip((yy - sy0) / max(1.0, float(sy1 - sy0)), 0.0, 1.0)
-        smile_curve = self._smile_sign * self._smile_strength * 0.45 * (xn * xn)
-        dye_wave = _smooth_1d_wave(rng, iw, 12, 0.012)[None, :]
-        dye_front_y = 0.74 + smile_curve + dye_wave
-        etbr_counter = 1.04 - 0.36 * 0.5 * (1.0 + np.tanh((y_slab_frac - dye_front_y) / 0.055))
-        # Also subtle upper enrichment just below the wells
-        etbr_counter += 0.06 * np.exp(-((y_slab_frac - 0.38) / 0.26) ** 2)
+        dye_counter = 1.02 - 0.14 * 0.5 * (1.0 + np.tanh((y_slab_frac - 0.78) / 0.09))
 
-        slab_base = np.array([82.0, 34.0, 14.5], dtype=np.float32)
-        slab_gain = np.clip(uv_field * etbr_counter + gel_lo + gel_mid, 0.36, 1.38)
+        slab_base = np.array([42.0, 42.5, 43.0], dtype=np.float32)
+        slab_gain = np.clip(uv_field * dye_counter + gel_lo + gel_mid, 0.58, 1.24)
         slab_rgb = slab_base[None, None, :] * slab_gain[:, :, None]
 
-        # Subtle inner shadow just inside the gel meniscus wall
-        inner_dist_blur = fast_blur(slab_mask, 6.5 * s)
-        inner_wall = np.clip((1.0 - inner_dist_blur) * slab_mask * 2.0, 0.0, 1.0)
-        slab_rgb *= (1.0 - 0.18 * inner_wall[:, :, None])
+        # Delicate inner meniscus bevel shading near the 4 cast edges
+        inner_dist_blur = fast_blur(slab_mask, 5.5 * s)
+        inner_wall = np.clip((1.0 - inner_dist_blur) * slab_mask * 2.2, 0.0, 1.0)
+        slab_rgb *= (1.0 - 0.14 * inner_wall[:, :, None])
 
-        # Composite glowing agarose slab onto UV platen
+        # Composite translucent agarose slab onto pitch-black platen
         img = img * (1.0 - slab_mask[:, :, None]) + slab_rgb * slab_mask[:, :, None]
 
-        # Softer, organically varied translucent agarose bevel rim (avoids harsh rectangular box line)
-        rim_soft = fast_blur(rim_mask, 1.45 * s)
-        rim_mod = np.clip(0.70 + _smooth_noise(rng, ih, iw, 10 * s, 0.38, 4.0 * s), 0.25, 1.45)
-        corner_boost = 1.0 + 0.35 * np.clip(xn * xn + yn * yn - 0.65, 0.0, 1.0)
-        rim_glow = (rim_soft * rim_mod * corner_boost)[:, :, None] * np.array([42.0, 20.0, 9.0], dtype=np.float32)
+        # Crisp translucent beveled slab rim catching transilluminated UV light
+        # (clean light-guide highlight along top/sides/bottom, slightly stronger on top edge)
+        rim_sharp = fast_blur(rim_mask, 0.65 * s)
+        top_edge_boost = 1.0 + 0.55 * np.exp(-((yy - sy0) / (10.0 * s)) ** 2)
+        rim_mod = np.clip(0.82 + _smooth_noise(rng, ih, iw, 14 * s, 0.22, 5.0 * s), 0.45, 1.25)
+        rim_glow = (rim_sharp * rim_mod * top_edge_boost)[:, :, None] * np.array([34.0, 34.5, 35.0], dtype=np.float32)
         img += rim_glow
 
-        # 3. Loading wells (3D beveled rounded-corner comb slots + trapped genomic DNA)
-        well_h = max(5, int(0.026 * ih))
-        well_top = gel_top - int(0.036 * ih)
+        # 3. Crisp beveled rectangular top loading wells
+        slab_h = sy1 - sy0
+        well_h = max(6, int(0.024 * slab_h))
+        well_top = sy0 + int(0.056 * slab_h)
         well_bot = well_top + well_h
 
         wells_signal = np.zeros((ih, iw), dtype=np.float32)
@@ -769,7 +762,7 @@ class GelDocSim:
             lw = self._lane_widths[lane_idx]
             lane_left = int((cx_frac - lw / 2.0) * iw)
             lane_right = int((cx_frac + lw / 2.0) * iw)
-            pad = max(2, int(0.08 * (lane_right - lane_left)))
+            pad = max(2, int(0.09 * (lane_right - lane_left)))
             wl = lane_left + pad
             wr = lane_right - pad
             has_sample = bool(condition.get("is_ladder") or condition.get("bands"))
@@ -778,13 +771,14 @@ class GelDocSim:
                 img, wells_signal, wl, wr, well_top, well_bot, has_sample, loading, rng
             )
 
-        # Tiny occasional air-bubble specks inside the agarose slab
-        self._add_agarose_bubbles(img, rng, slab_mask, n_bubbles=7)
+        # Tiny subtle micro-dust specks on UV platen
+        self._add_agarose_bubbles(img, rng, slab_mask, n_bubbles=4)
 
         self._static_cache = {
             "base": img.copy(),
             "slab_mask": slab_mask,
             "wells_signal": wells_signal,
+            "well_bot": well_bot,
             "gel_top": gel_top,
             "gel_h": gel_h,
             "band_seed": int(rng.integers(0, 2**31 - 1)),
@@ -797,6 +791,7 @@ class GelDocSim:
         slab_mask = cache["slab_mask"]
         gel_top = cache["gel_top"]
         gel_h = cache["gel_h"]
+        well_bot = cache.get("well_bot", gel_top)
         rng = np.random.default_rng(cache["band_seed"])
         prog = float(self._migration_progress)
 
@@ -816,36 +811,44 @@ class GelDocSim:
                     lane_idx, rng, mig_offset=mig_offset, prog=prog,
                 )
             elif condition.get("bands"):
+                # Subtle translucent vertical DNA smear extending cleanly below the loading well
+                tot_sig = float(sum(condition["bands"].values())) * loading
+                self._draw_lane_smear(
+                    signal, lane_left, lane_right, well_bot,
+                    int(max(16, (gel_top + gel_h - well_bot) * prog)),
+                    float(np.clip(tot_sig * 0.018, 0.012, 0.040)) * prog,
+                    rng,
+                )
                 self._draw_sample_lane(
                     signal, lane_left, lane_right, gel_top, gel_h,
                     condition, lane_idx, rng, mig_offset=mig_offset, prog=prog,
                 )
 
-            # Faint lower-MW primer-dimer / dye-front cloud migrating near bottom of loaded lanes
+            # Authentic fuzzy low-MW primer-dimer / RNA cloud near bottom of loaded lanes
             if condition.get("bands"):
                 cx = (lane_left + lane_right) // 2
-                cloud_dist = np.clip((0.865 + mig_offset * 0.7) * prog, 0.04, 0.94)
+                cloud_dist = np.clip((0.915 + mig_offset * 0.55) * prog, 0.06, 0.955)
                 cloud_y = gel_top + int(cloud_dist * gel_h)
-                cloud_rx = max(4.0, (lane_right - lane_left) * (0.40 + 0.06 * prog))
-                cloud_ry = max(5.0, (0.016 + 0.022 * prog) * gel_h)
-                cloud_amp = float(rng.uniform(0.12, 0.24) * np.clip(loading, 0.65, 1.4))
+                cloud_rx = max(4.0, (lane_right - lane_left) * (0.36 + 0.05 * prog))
+                cloud_ry = max(5.0, (0.015 + 0.018 * prog) * gel_h)
+                cloud_amp = float(rng.uniform(0.11, 0.21) * np.clip(loading, 0.70, 1.35))
                 self._add_gaussian_cloud(signal, cx, cloud_y, cloud_rx, cloud_ry, cloud_amp)
 
         signal *= slab_mask
 
-        # EtBr optical bloom + authentic salmon-orange to luminous golden-white bright core rolloff
-        tight = fast_blur(signal, 1.6 * s)
-        medium = fast_blur(signal, 5.2 * s)
-        wide = fast_blur(signal, 15.0 * s)
-        bloomed = signal + 0.24 * tight + 0.12 * medium + 0.040 * wide
+        # Crisp monochrome UV/SYBR optical PSF + tight controlled bloom (never blurry/muddy)
+        tight = fast_blur(signal, 1.15 * s)
+        medium = fast_blur(signal, 3.8 * s)
+        wide = fast_blur(signal, 12.0 * s)
+        bloomed = signal + 0.20 * tight + 0.085 * medium + 0.024 * wide
 
-        etbr_primary = np.array([255.0, 118.0, 34.0], dtype=np.float32)
-        img = cache["base"] + bloomed[:, :, None] * etbr_primary[None, None, :]
+        mono_uv = np.array([232.0, 234.0, 236.0], dtype=np.float32)
+        img = cache["base"] + bloomed[:, :, None] * mono_uv[None, None, :]
 
-        core_excess = np.clip(bloomed - 0.56, 0.0, None)
-        img[:, :, 1] += core_excess * 132.0
-        img[:, :, 2] += core_excess * 112.0
-        return np.clip(img, 0.0, 650.0)
+        # Bright saturated DNA bands softly roll off into luminous pure white core
+        over = np.clip(img - 215.0, 0.0, None)
+        img = np.minimum(img, 215.0) + 40.0 * (1.0 - np.exp(-over / 72.0))
+        return np.clip(img, 0.0, 260.0)
 
     def _draw_agarose_well(
         self,
@@ -859,7 +862,7 @@ class GelDocSim:
         loading: float,
         rng: np.random.Generator,
     ) -> None:
-        """Render a translucent 3D beveled rounded-corner agarose loading well."""
+        """Render a crisp 3D beveled rectangular agarose loading well (monochrome UV)."""
         s = self.internal_scale
         ih, iw = self._ih, self._iw
         y0 = max(0, wt - 4 * s)
@@ -874,33 +877,32 @@ class GelDocSim:
         cy_w = 0.5 * (wt + wb)
         hx = max(2.0, 0.5 * (wr - wl))
         hy = max(2.0, 0.5 * (wb - wt))
-        rc = min(2.4 * s, hy * 0.45)
+        rc = min(1.5 * s, hy * 0.35)
 
         # Rounded-rectangle signed distance (negative inside pocket, positive outside)
         qx = np.abs(xx - cx_w) - (hx - rc)
         qy = np.abs(yy - cy_w) - (hy - rc)
         sd = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0) - rc
 
-        # Softly beveled recessed pocket interior (comb slot depth)
-        pocket = np.clip((-sd + 0.8 * s) / (2.2 * s), 0.0, 1.0)
-        # Inner floor bevel shadow (darker cavity interior + meniscus depth)
-        top_shadow = np.exp(-0.5 * ((yy - (wt + 1.5 * s)) / (2.0 * s)) ** 2) * pocket
-        inner_floor = np.clip((-sd - 1.0 * s) / (2.0 * s), 0.0, 1.0)
-        img[y0:y1, x0:x1] *= (1.0 - 0.40 * pocket - 0.18 * inner_floor - 0.20 * top_shadow)[:, :, None]
+        # Crisp dark recessed rectangular comb pocket
+        pocket = np.clip((-sd + 0.5 * s) / (1.3 * s), 0.0, 1.0)
+        top_shadow = np.exp(-0.5 * ((yy - (wt + 1.0 * s)) / (1.5 * s)) ** 2) * pocket
+        inner_floor = np.clip((-sd - 0.6 * s) / (1.4 * s), 0.0, 1.0)
+        img[y0:y1, x0:x1] *= (1.0 - 0.38 * pocket - 0.16 * inner_floor - 0.16 * top_shadow)[:, :, None]
 
-        # Subtle asymmetric meniscus rim: soft bright bottom/side lip catching transilluminated UV
-        outer_rim = np.exp(-0.5 * ((sd - 0.8 * s) / (1.5 * s)) ** 2)
-        bot_bias = 0.50 + 0.65 * np.clip((yy - cy_w) / max(1.0, hy), -0.5, 1.0)
-        img[y0:y1, x0:x1] += (outer_rim * bot_bias)[:, :, None] * np.array([18.0, 8.8, 3.6], dtype=np.float32)
+        # Crisp beveled UV meniscus highlight lip framing the recessed well slot
+        outer_rim = np.exp(-0.5 * ((sd - 0.85 * s) / (0.85 * s)) ** 2)
+        bot_bias = 0.72 + 0.52 * np.clip((yy - cy_w) / max(1.0, hy), -0.5, 1.0)
+        img[y0:y1, x0:x1] += (outer_rim * bot_bias)[:, :, None] * np.array([19.0, 19.3, 19.6], dtype=np.float32)
 
-        # Residual trapped high-MW genomic/template DNA fluorescence along the bottom lip
+        # Subtle residual trapped high-MW genomic DNA sheen along the lower lip
         if has_sample:
-            trap_amp = float(rng.uniform(0.14, 0.42) * np.clip(loading, 0.6, 1.5))
-            hx_m = np.clip((xx - wl) / max(1.0, 2.5 * s), 0.0, 1.0) * np.clip(
-                (wr - xx) / max(1.0, 2.5 * s), 0.0, 1.0
+            trap_amp = float(rng.uniform(0.04, 0.12) * np.clip(loading, 0.65, 1.4))
+            hx_m = np.clip((xx - wl) / max(1.0, 2.0 * s), 0.0, 1.0) * np.clip(
+                (wr - xx) / max(1.0, 2.0 * s), 0.0, 1.0
             )
-            vy = np.exp(-0.5 * ((yy - (wb + 0.6 * s)) / (1.8 * s)) ** 2)
-            wob = 0.65 + 0.55 * np.sin((xx - wl) / max(3.0, (wr - wl) * 0.22) + rng.uniform(0, 6.28))
+            vy = np.exp(-0.5 * ((yy - (wb + 0.5 * s)) / (1.2 * s)) ** 2)
+            wob = 0.70 + 0.45 * np.sin((xx - wl) / max(3.0, (wr - wl) * 0.25) + rng.uniform(0, 6.28))
             signal[y0:y1, x0:x1] += trap_amp * hx_m * vy * wob
 
     def _add_gaussian_cloud(
@@ -945,8 +947,8 @@ class GelDocSim:
             dist = np.hypot(xx - bx, yy - by)
             ring = np.exp(-0.5 * ((dist - r) / (0.45 * s)) ** 2)
             core = np.exp(-0.5 * (dist / (0.6 * r)) ** 2)
-            img[y0:y1, x0:x1] *= (1.0 - 0.18 * core[:, :, None])
-            img[y0:y1, x0:x1] += ring[:, :, None] * np.array([42.0, 20.0, 8.0], dtype=np.float32)
+            img[y0:y1, x0:x1] *= (1.0 - 0.14 * core[:, :, None])
+            img[y0:y1, x0:x1] += ring[:, :, None] * np.array([22.0, 22.5, 23.0], dtype=np.float32)
 
     # ── Modality 3: White-Light Coomassie SDS-PAGE Gel ──────────────────
 
@@ -1305,7 +1307,7 @@ class GelDocSim:
         s = self.internal_scale
         # Base diffusion broadening increases monotonically with migration distance
         if self._modality == "agarose":
-            base = (0.85 + 2.15 * (dist ** 1.45)) * s
+            base = (0.72 + 1.85 * (dist ** 1.55)) * s
         elif self._modality == "western":
             base = (1.20 + 1.55 * (dist ** 1.28)) * s
         else:  # coomassie
@@ -1402,8 +1404,9 @@ class GelDocSim:
             log_norm = (lf - log_min) / max(1e-3, log_max - log_min)
 
             if self._modality == "agarose":
-                ref_boost = 0.25 if mw in (3000, 1000, 500) else 0.0
-                base_int = 0.56 + 0.14 * (1.0 - log_norm) + ref_boost
+                ref_boost = 0.54 if mw == 3000 else (0.28 if mw == 1000 else 0.0)
+                low_mw_fade = 0.72 if mw <= 250 else (0.84 if mw <= 500 else 1.0)
+                base_int = (0.44 + 0.10 * (1.0 - log_norm) + ref_boost) * low_mw_fade
             elif self._modality == "western":
                 ref_boost = 0.24 if mw in (75, 50, 25) else 0.0
                 base_int = 0.42 - 0.12 * abs(log_norm - 0.5) * 2.0 + ref_boost
@@ -1446,12 +1449,10 @@ class GelDocSim:
         bands = condition.get("bands", {})
         total_signal = float(sum(bands.values())) * loading
 
-        # Authentic subtle vertical lane background smear
-        if total_signal > 0.05:
+        # Authentic subtle vertical lane background smear (agarose well-to-bottom smear drawn in _compose_agarose_bands)
+        if total_signal > 0.05 and self._modality != "agarose":
             if self._modality == "western":
                 streak_amp = float(np.clip(total_signal * 0.015, 0.009, 0.036)) * prog
-            elif self._modality == "agarose":
-                streak_amp = float(np.clip(total_signal * 0.044, 0.022, 0.095)) * prog
             else:  # coomassie lysate background trail
                 streak_amp = float(np.clip(total_signal * 0.024, 0.014, 0.056)) * prog
             self._draw_lane_smear(buf, left, right, gel_top, int(max(12, gel_h * prog)), streak_amp, rng)
@@ -1577,10 +1578,10 @@ class GelDocSim:
         offset = 3.0
         f += offset
 
-        # Read noise + photon shot noise (fast in-place computation)
-        if self._modality == "western":
-            read_std = 2.0
-            photon_k = 0.28
+        # Read noise + photon shot noise (monochrome CCD for Western & UV agarose)
+        if self._modality in ("western", "agarose"):
+            read_std = 2.0 if self._modality == "western" else 2.4
+            photon_k = 0.28 if self._modality == "western" else 0.26
             noise = self._cam_rng.standard_normal((h, w, 1), dtype=np.float32)
             sigma_n = np.sqrt(np.maximum(f[:, :, 1:2], 0.0))
             sigma_n *= photon_k
@@ -1588,8 +1589,8 @@ class GelDocSim:
             noise *= sigma_n
             f += noise
         else:
-            read_std = 1.6 if self._modality == "coomassie" else 1.8
-            photon_k = 0.22 if self._modality == "coomassie" else 0.28
+            read_std = 1.6
+            photon_k = 0.22
             noise = self._cam_rng.standard_normal((h, w, 3), dtype=np.float32)
             sigma_n = np.sqrt(np.maximum(f[:, :, 1:2], 0.0))
             sigma_n *= photon_k
@@ -1628,7 +1629,7 @@ class GelDocSim:
         if self._modality == "coomassie":
             border_val = (145.0, 146.0, 143.0)  # outer lightbox dark bezel
         elif self._modality == "agarose":
-            border_val = (6.0, 3.8, 2.8)
+            border_val = (3.6, 3.7, 3.8)
         else:
             border_val = (6.5, 7.0, 7.8)
 
