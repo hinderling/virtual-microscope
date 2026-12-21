@@ -1,37 +1,66 @@
-"""fucci backend for virtual-microscope (FucciSim + 3-color FUCCI2 + H2B-miRFP670)."""
+"""fucci backend for virtual-microscope (Homeostatic FUCCI2 + H2B + SYTOX-Blue Monolayer)."""
 
 BACKEND_INFO = {
     "description": (
-        "Simulates a dense confluent epithelial monolayer with 3-color FUCCI2 "
-        "(mCherry-Cdt1 G1 red, mVenus-Geminin S/G2/M green, golden-amber G1/S) "
-        "and constitutive H2B-miRFP670 chromatin/mitosis dynamics in true "
-        "homeostatic dynamic steady state (ongoing mitoses balanced by physiological "
-        "crowding-induced cell extrusion)."
+        "Simulates a homeostatic proliferating & apoptosing epithelial monolayer "
+        "with 4-color live-cell fluorescence: FUCCI2 cell-cycle reporters "
+        "(mCherry-Cdt1 G1 red, mVenus-Geminin S/G2/M green, golden-amber G1/S), "
+        "constitutive H2B-miRFP670 chromatin (mitotic chromosome segregation & "
+        "apoptotic pyknosis/karyorrhexis), and orthogonal SYTOX-Blue dead-cell "
+        "viability staining. At physiological baseline (37°C, Perfusion=Off), "
+        "ongoing mitoses continuously balance multi-step apoptotic turnover "
+        "(surface blebbing -> chromatin condensation -> SYTOX-Blue permeabilization "
+        "-> extrusion) to sustain a tight homeostatic steady state indefinitely."
     ),
-    "channels": ["phase-contrast", "mCherry-Cdt1", "mVenus-Geminin", "H2B-miRFP670"],
+    "channels": [
+        "phase-contrast",
+        "mCherry-Cdt1",
+        "mVenus-Geminin",
+        "H2B-miRFP670",
+        "SYTOX-Blue",
+    ],
     "continuous": True,
-    "extra_devices": ["Temperature", "Perfusion", "Fluidics", "Modality", "DeformableMirror", "SIMPattern"],
-    "specimen": "Dense confluent epithelial monolayer with FUCCI2 + H2B-miRFP670 chromatin reporter",
-    "modality": "Phase-contrast + 3-color epifluorescence",
+    "extra_devices": [
+        "Temperature",
+        "Perfusion",
+        "Fluidics",
+        "Reset",
+        "Modality",
+        "DeformableMirror",
+        "SIMPattern",
+    ],
+    "specimen": (
+        "Homeostatic confluent epithelial monolayer with FUCCI2 + H2B-miRFP670 "
+        "chromatin + SYTOX-Blue apoptotic viability stain"
+    ),
+    "modality": "Phase-contrast + 4-color epifluorescence",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "Track continuous asynchronous cell-cycle progression and mitotic "
-        "chromatin segregation in a dense confluent monolayer using 3-color "
-        "FUCCI2 + H2B-miRFP670. G1-phase cells express mCherry-Cdt1 (red), "
-        "early-S cells co-express both (golden-amber), S/G2 cells express "
-        "mVenus-Geminin (green), and H2B-miRFP670 labels chromatin continuously "
-        "across interphase and prophase -> metaphase -> anaphase -> telophase. "
-        "At confluence, physiological crowding-induced cell extrusion balances "
-        "ongoing mitoses so the tissue maintains a dynamic homeostatic steady "
-        "state indefinitely without freezing. Use Temperature to scale cycle "
-        "rate, Perfusion='Drug' (state 4) for thymidine S-phase block, "
-        "Perfusion='Drug_B' (state 5) for nocodazole metaphase arrest, and "
-        "Perfusion='Off'/'Medium'/'Wash' to release arrest. Query "
-        "sim.get_fucci_state() for phase counts, total_divisions, and total_extrusions."
+        "Image continuous proliferation <-> apoptosis homeostasis and cytotoxic "
+        "pharmacology in a dense epithelial monolayer across 5 channels: "
+        "phase-contrast (cobblestone sheet with smooth mitotic rounding halos "
+        "and refractile apoptotic surface blebs), mCherry-Cdt1 (red G1), "
+        "mVenus-Geminin (green S/G2/M, golden-amber early-S overlap), "
+        "H2B-miRFP670 (far-red chromatin across interphase, mitosis, and "
+        "apoptotic pyknosis), and SYTOX-Blue (UV/SCFP2 dead-cell nuclear stain "
+        "excluded from live cells and bright in permeabilized late-apoptotic "
+        "pyknotic/fragmented nuclei). At 37°C baseline, ongoing mitotic divisions "
+        "continuously balance multi-step apoptotic deaths and extrusions. "
+        "Apply Perfusion='Drug' (state 4, staurosporine) to arrest G1/S entry "
+        "and trigger a dramatic SYTOX-Blue+ apoptosis surge; Perfusion='Drug_B' "
+        "(state 5, CDK4/6 inhibitor palbociclib) for cytostatic G1 arrest "
+        "(mCherry-Cdt1+) without killing cells; Perfusion='Wash'/'Off' to clear "
+        "drug and dead corpses so surviving cells proliferate back to confluence; "
+        "Temperature >= 42°C for thermal apoptosis (low temp slows cell cycle); "
+        "and Reset='Trigger' to restore a fresh monolayer. Query "
+        "sim.get_fucci_state() for phase counts, n_alive, n_apoptotic, "
+        "n_sytox_positive, total_divisions, total_apoptoses, and total_extrusions."
     ),
     "device_effects": {
-        "Temperature": "Scales cell-cycle progression rate (Q10 ~ 2.0, optimal 37°C)",
-        "Perfusion": "State 'Drug' (4) induces thymidine S-phase block; 'Drug_B' (5) induces nocodazole M-phase metaphase arrest; 'Off'/'Medium'/'Wash' releases arrest",
+        "Temperature": "37°C optimal homeostasis; low temp slows cycle (Q10 ~ 2.0); >= 42°C induces thermal apoptosis",
+        "Perfusion": "'Drug' (4) induces staurosporine cytotoxicity & SYTOX-Blue+ apoptosis surge; 'Drug_B' (5) induces cytostatic G1 arrest (CDK4/6i) without killing; 'Wash'/'Off' clears drug for proliferation recovery",
+        "Fluidics": "'drug_A' delivers cytotoxic apoptosis inducer after dead-volume delay; 'drug_B' delivers cytostatic G1 inhibitor; 'buffer' washes out",
+        "Reset": "Triggering Reset restores a fresh confluent homeostatic baseline monolayer",
     },
     "key_parameters": {
         "n_cells": "Initial dense monolayer cell count (default 135)",
