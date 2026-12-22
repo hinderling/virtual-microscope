@@ -170,7 +170,7 @@ def _ball(px, py, r_px, d, table, k):
 
 
 @njit(cache=True, fastmath=True, nogil=True)
-def shade_phase(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coarse, tile_px, nuc, opd, scat, gleam):
+def shade_phase(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coarse, dish, tile_px, nuc, opd, scat, gleam):
     """Optical path (rad) of cell bodies and their borders.
 
     ``gleam`` is the extra light that a rounded cell, a small ball lens, throws into the image.
@@ -183,9 +183,14 @@ def shade_phase(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coa
         for x in range(w):
             k = id1[y, x]
             d = edge[y, x]
-            opd[y, x] = f32(0.0)
             scat[y, x] = f32(0.0)
             gleam[y, x] = f32(0.0)
+            if k < 0 or cover[y, x] < one:                            # matrix and serum protein on the bare dish
+                u, v = f32(ox + (x + 0.5) / s) * f32(256.0 / ww), f32(oy + (y + 0.5) / s) * f32(256.0 / wh)
+                bare = f32(0.020) * _bilinear(dish, f32(5.0) * u, f32(5.0) * v) + f32(0.014) * _bilinear(dish, u, v)
+            else:
+                bare = f32(0.0)
+            opd[y, x] = bare
             if k < 0 or cover[y, x] <= f32(0.0):
                 continue
             d = max(d, f32(0.0))
@@ -232,7 +237,7 @@ def shade_phase(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coa
                 z = _ball(bx, by, math.sqrt(bx * bx + by * by), d, table, k)
                 body += m * (f32(0.35) * table[k, HEIGHT] + table[k, BALL_H] * z * (one + f32(0.035) * tc + f32(0.02) * tf))
                 gleam[y, x] = cover[y, x] * math.sqrt(m) * table[k, BALL_H] * z * z * z * (one + f32(0.10) * tc + f32(0.06) * tf)
-            opd[y, x] = body * cover[y, x]
+            opd[y, x] = body * cover[y, x] + bare * (one - cover[y, x])
             scat[y, x] = cover[y, x] * (f32(0.05) * seam * abs(vary) + f32(0.15) * m)
 
 
@@ -291,12 +296,11 @@ def shade_junctions(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine,
                 belt *= one + f32(0.30) * math.exp(-corner * corner)
                 # Below the belt the membrane continues as a slanted sheet
                 run = abs(lean) * f32(1.15) + f32(0.5)
-                if lean > f32(0.0):
-                    q = min(max((run - d) / f32(0.8) + half, f32(0.0)), one)
-                    wall = q * f32(0.62) / (run + f32(0.8)) * (f32(0.85) + f32(0.35) * tf)
-                else:
-                    q = d / f32(0.7)
-                    wall = f32(0.25) * math.exp(-q * q)
+                q = min(max((run - d) / f32(0.8) + half, f32(0.0)), one)
+                wall = q * f32(0.62) / (run + f32(0.8)) * (f32(0.85) + f32(0.35) * tf)
+                q = d / f32(0.7)
+                mine = min(max(lean / f32(0.8) + half, f32(0.0)), one)      # on whose side it lies
+                wall = mine * wall + (one - mine) * f32(0.25) * math.exp(-q * q)
                 sig = amount * (belt * (one - f32(0.35) * min(abs(lift) * f32(0.2), one)) + wall)
             pool = f32(0.050) * (one + f32(0.30) * tc + f32(0.22) * tf) * (one - f32(0.55) * nuc[y, x]) * (one + f32(1.6) * m)
             r2 = (dx * dx + dy * dy) / (table[k, BALL_R] * table[k, BALL_R])
@@ -382,8 +386,11 @@ def stamp_nuclei(px, py, radii, cs, sn, amp, soft, level, contrast, spin, toff, 
 
 
 @njit(cache=True, fastmath=True, nogil=True)
-def stamp_ellipses(out, gx, gy, ga, gb, gc, gs, amp, power, owner, who):
-    """Add soft ellipses at pixel positions; ``who[q] >= 0`` confines a spot to one cell."""
+def stamp_ellipses(out, gx, gy, ga, gb, gc, gs, amp, soft, owner, who):
+    """Add ellipses at pixel positions; ``who[q] >= 0`` confines a spot to one cell.
+
+    ``soft`` = 0 draws a solid bead (the path through a sphere), 1 a blurred spot.
+    """
     h, w = out.shape
     f32 = np.float32
     one = f32(1.0)
@@ -406,7 +413,7 @@ def stamp_ellipses(out, gx, gy, ga, gb, gc, gs, amp, power, owner, who):
                 z = one - u * u - v * v
                 if z <= f32(0.0):
                     continue
-                out[y, x] += gain * (z * z if power[q] > f32(1.5) else math.sqrt(z))
+                out[y, x] += gain * (soft[q] * z * z + (one - soft[q]) * math.sqrt(z))
 
 
 @njit(cache=True, fastmath=True, nogil=True)

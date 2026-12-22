@@ -83,11 +83,36 @@ def diffuse(x: np.ndarray, tau, dt: float, rng: np.random.Generator) -> None:
     x += np.sqrt(1.0 - a * a) * gauss(rng, x.shape)
 
 
+class Walks:
+    """Unit-variance random walks without jitter.
+
+    Raw diffusion has no velocity: filmed fast enough it trembles.  Here a slow lag follows the
+    diffusion, so that the walks move smoothly at any frame rate and wander equally far.
+    """
+
+    LAG = 0.3                 # time constant of the lag / correlation time
+
+    def __init__(self, **shapes):
+        self.raw = {n: np.zeros(s, np.float32) for n, s in shapes.items()}
+
+    def renew(self, owner, k: int, rng) -> None:
+        for n, r in self.raw.items():
+            r[k] = rng.standard_normal(r.shape[1:])
+            getattr(owner, n)[k] = r[k]
+
+    def step(self, owner, dt: float, rng, **tau) -> None:
+        for n, t in tau.items():
+            diffuse(self.raw[n], t, dt, rng)
+            b = 1.0 - math.exp(-dt / (self.LAG * t))
+            x = getattr(owner, n)
+            x += (math.sqrt(1.0 + self.LAG) * self.raw[n] - x) * np.float32(b)
+
+
 class LivingNoise:
     """Periodic noise maps that renew themselves in place instead of sliding along.
 
-    Each step the map fades a little and receives a randomly shifted copy of its template:
-    statistics stay the same while every spot performs its own random walk.
+    Each step a hidden map fades a little and receives a randomly shifted copy of its template,
+    and the visible map follows with a lag: every spot performs its own smooth random walk.
     """
 
     def __init__(self, size: int, bands, tau: float, seed: int):
@@ -104,7 +129,8 @@ class LivingNoise:
         self.base = (out / out.std()).astype(np.float32)
         self.rng = np.random.default_rng(seed)
         self.tau = float(tau)
-        self.now = np.roll(self.base, tuple(self.rng.integers(0, size, 2)), (0, 1))
+        self.raw = np.roll(self.base, tuple(self.rng.integers(0, size, 2)), (0, 1))
+        self.now = self.raw.copy()
         self.version = 0
 
     def step(self, dt: float) -> None:
@@ -112,7 +138,9 @@ class LivingNoise:
         dy, dx = (int(v) for v in self.rng.integers(0, len(self.base), 2))
         sign = 1.0 if self.rng.random() < 0.5 else -1.0
         kick = np.roll(self.base, (dy, dx), (0, 1))
-        self.now = cv2.addWeighted(self.now, a, kick, sign * math.sqrt(1.0 - a * a), 0.0)
+        self.raw = cv2.addWeighted(self.raw, a, kick, sign * math.sqrt(1.0 - a * a), 0.0)
+        b = 1.0 - math.exp(-dt / (Walks.LAG * self.tau))
+        self.now = cv2.addWeighted(self.now, 1.0 - b, self.raw, b * math.sqrt(1.0 + Walks.LAG), 0.0)
         self.version += 1
 
 
@@ -217,7 +245,7 @@ class Epithelium:
         self.contact = np.zeros((cap, cap), np.float32)
         for name in ("mx", "my", "nodes", "sxx", "syy", "sxy", "vx", "vy", "base", "goal", "age", "phase",
                      "pace_own", "mit", "ext", "hoechst", "ecad", "size_nuc", "aspect", "turn", "spin",
-                     "nuc_age", "bulk", "axis", "wobble", "depth"):
+                     "nuc_age", "bulk", "axis", "depth"):
             setattr(self, name, np.zeros(cap))
         self.mit[:] = self.ext[:] = -1.0
         self.sister = np.full(cap, -1)
@@ -241,6 +269,9 @@ class Epithelium:
         self.org_walk = np.zeros((cap, N_ORG, 2), np.float32)
         self.chrom = np.zeros((cap, N_CHR, 6))
         self.chrom_walk = np.zeros((cap, N_CHR, 3), np.float32)
+        self.wobble = np.zeros((cap, 1), np.float32)
+        self.walks = Walks(wave=(cap, 8), nuc_walk=(cap, 2), nucl_walk=(cap, N_NUCL, 3), org_walk=(cap, N_ORG, 2),
+                           chrom_walk=(cap, N_CHR, 3), wobble=(cap, 1))
         self.poke = np.zeros((cap, 2), np.int64)
         self.rough_map = LivingNoise(NOISE, ((3.0, 1.0), (6.0, 0.7)), 11.0, int(seed) * 7 + 1)
 
@@ -344,8 +375,7 @@ class Epithelium:
         self.splay[k] = rng.normal(0.0, 1.0), abs(rng.normal(0.0, 1.2)), rng.uniform(0, 2 * math.pi), rng.uniform(0, 2 * math.pi)
         self.poke[k] = rng.integers(0, NOISE, 2)
         self.polar[k] = rng.standard_normal(2)
-        for a in (self.wave, self.nucl_walk, self.nuc_walk, self.org_walk, self.chrom_walk):
-            a[k] = self.noise.standard_normal(a.shape[1:])
+        self.walks.renew(self, k, self.noise)
         for a in range(N_ORG):
             self._new_organelle(k, a)
         r = 0.62 * math.sqrt(self.a_ref / math.pi) * np.sqrt(rng.uniform(0.25, 1.4, N_ORG))
@@ -515,7 +545,6 @@ class Epithelium:
         c[:, 3] = rng.uniform(1.0, 2.3, n)                         # arm length (um)
         c[:, 4] = rng.uniform(0, math.pi, n)                       # orientation in prophase
         c[:, 5] = rng.normal(0.0, 0.45, n)                         # tilt against the spindle axis
-        self.chrom_walk[k] = self.noise.standard_normal((n, 3))
 
     def _slot(self) -> int:
         free = np.flatnonzero(~self.alive)
@@ -629,16 +658,10 @@ class Epithelium:
     def _contents(self, dt: float) -> None:
         """Nuclei, chromosomes, organelles."""
         k, rng = self.live, self.noise
-        diffuse(self.wave, 40.0, dt, rng)
-        diffuse(self.nuc_walk, 55.0, dt, rng)
-        diffuse(self.nucl_walk, 45.0, dt, rng)
-        diffuse(self.org_walk, 25.0, dt, rng)
-        diffuse(self.chrom_walk, 5.0, dt, rng)
+        self.walks.step(self, dt, rng, wave=40.0, nuc_walk=55.0, nucl_walk=45.0, org_walk=25.0, chrom_walk=6.0, wobble=12.0)
         a = math.exp(-dt / 25.0)
         self.spin = a * self.spin + math.sqrt(1.0 - a * a) * gauss(rng, (self.cap,))
         self.turn += 0.010 * self.spin * dt
-        a = math.exp(-dt / 9.0)
-        self.wobble = a * self.wobble + math.sqrt(1.0 - a * a) * gauss(rng, (self.cap,))
 
         # Resting place of the nucleus: near the middle, or wherever the spindle takes the chromatids
         r_cell = np.sqrt(self.area(k) / math.pi)
@@ -656,7 +679,9 @@ class Epithelium:
             pole = self.mid[q] + ax * self.separation(q)[:, None]
             leave = smooth((self.mit[q] - 38.0) / 18.0)[:, None]
             aim[two] = pole * (1.0 - leave) + aim[two] * leave
-        stiff = np.where(m >= 0.0, 1.0 / (0.6 + 6.0 * (m > 40.0)), 1.0 / 7.0)
+        # The spindle holds the chromosomes tightly, the nucleus is only loosely centred
+        held = np.where(m < 0.0, 0.0, smooth((m - 3.0) / 9.0) * (1.0 - smooth((m - 40.0) / 14.0)))
+        stiff = np.exp(math.log(1.0 / 7.0) + held * math.log(7.0 / 0.6))
         self.nuc[k] += (aim - self.nuc[k]) * (1.0 - np.exp(-dt * stiff))[:, None]
 
         self.rest[k] = self._nuclear_rest(k)

@@ -22,7 +22,7 @@ import math
 import numpy as np
 from numba import njit
 
-PATCH = 60            # nodes along the side of a cell's patch
+PATCH = 84            # nodes along the side of a cell's patch: must hold the largest, most stretched cell
 ELL = 1.25            # half width of an outline (nodes)
 RATE = 0.27           # relaxation rate of the field (1/s); curvature flow has mobility RATE * ELL**2
 FILL = 0.9            # speed at which overlaps are resolved (nodes/s) ...
@@ -167,12 +167,15 @@ def measure(phi, live, box, area, mx, my, sxx, syy, sxy):
 
 @njit(cache=True, nogil=True)
 def recentre(phi, buf, live, px0, py0, box, mx, my, nx, ny):
-    """Move a patch by whole nodes once its cell has wandered off its middle."""
+    """Move a patch by whole nodes once the outline of its cell is off the middle.
+
+    The outline counts, not the centroid: a cell with a long tail must not be cut off at the patch edge.
+    """
     p = phi.shape[1]
     for q in range(live.shape[0]):
         k = live[q]
-        di = int(round(mx[k] - 0.5 * (p - 1)))
-        dj = int(round(my[k] - 0.5 * (p - 1)))
+        di = (box[k, 2] + box[k, 3] - p) // 2
+        dj = (box[k, 0] + box[k, 1] - p) // 2
         if abs(di) < 2 and abs(dj) < 2:
             continue
         buf[k] = 0.0

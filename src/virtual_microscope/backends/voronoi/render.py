@@ -39,6 +39,7 @@ class Textures:
         self.fine = LivingNoise(TILE, ((1.7, 1.0), (3.2, 0.8)), 16.0, seed * 7 + 2)
         self.coarse = LivingNoise(TILE, ((6.0, 1.0), (13.0, 0.9)), 45.0, seed * 7 + 3)
         self.chroma = LivingNoise(TILE, ((1.9, 0.8), (4.2, 1.0)), 70.0, seed * 7 + 4)
+        self.dish = self.fine.base                               # does not change
 
     def step(self, dt: float) -> None:
         for t in (self.fine, self.coarse, self.chroma):
@@ -108,16 +109,17 @@ class View:
         r_cell = np.sqrt(area / math.pi)
         rnd = t.roundness(k)
         tab[k, kn.CX], tab[k, kn.CY] = pos.T
-        tab[k, kn.ROUND] = rnd
+        # Without cadherins the cells contract into domes
+        tab[k, kn.ROUND] = rnd = np.maximum(rnd, 0.26 * smooth(t.egta))
         # Squeezed cells are tall, stretched ones thin
         volume = t.bulk[k] * t.base[k] * t._growth(k)
-        tab[k, kn.HEIGHT] = 1.15 * np.clip((volume * t.a_ref / area) ** 0.45, 0.65, 1.5)
+        tab[k, kn.HEIGHT] = 1.15 * np.clip((volume * t.a_ref / area) ** 0.45, 0.65, 1.5) * (1.0 - 0.25 * t.egta)
         tab[k, kn.BALL_R] = r_cell
         tab[k, kn.BALL_H] = 1.30 * (1.0 - 0.95 * smooth((t.ext[k] - 8.0) / 18.0))
         tab[k, kn.BX], tab[k, kn.BY] = pos.T
         tab[k, kn.TX], tab[k, kn.TY] = t.tex[k].T
         tab[k, kn.ECAD] = t.ecad[k] * self.ecad_on[k] * (1.0 - 0.78 * t.egta)
-        a1 = t.splay[k, 2] + 0.35 * t.wobble[k]
+        a1 = t.splay[k, 2] + 0.35 * t.wave[k, 0]
         tab[k, kn.SPLAY0], tab[k, kn.SPLAY1] = t.splay[k, 0], t.splay[k, 1]
         tab[k, kn.SPLAY2], tab[k, kn.SPLAY3] = np.cos(a1), np.sin(a1)
         tab[k, kn.CYTO] = 1.0 + 3.2 * t.egta
@@ -218,7 +220,7 @@ class View:
         c, w = t.chrom[k], t.chrom_walk[k]
         size = t.r_nuc / 9.1
         pro = smooth((m - 6.5) / 8.0)                              # prophase nucleus -> plate
-        ax, ay = np.cos(t.axis[k] + 0.10 * t.wobble[k])[:, None], np.sin(t.axis[k] + 0.10 * t.wobble[k])[:, None]
+        ax, ay = np.cos(t.axis[k, None] + 0.10 * t.wobble[k]), np.sin(t.axis[k, None] + 0.10 * t.wobble[k])
         rn = self.mean_r[q][:, None]
         ct, st = np.cos(t.turn[k])[:, None], np.sin(t.turn[k])[:, None]
         # Prophase: threads scattered through the nucleus
@@ -227,8 +229,8 @@ class View:
         # Metaphase: plate across the spindle; chromosomes keep jittering along it
         half = 6.6 * size * np.where(t.sister[k] >= 0, t.base[k] * 1.24, t.base[k]).clip(0.6, 1.8)[:, None] ** 0.35
         noc = t.nocodazole
-        along = c[:, :, 2] * half + 0.35 * w[:, :, 1]
-        ragged = 0.55 + 1.9 * smooth((16.0 - m) / 6.0) + 5.0 * noc
+        along = c[:, :, 2] * half * (1.0 - 0.25 * noc) + 0.35 * w[:, :, 1]
+        ragged = 0.55 + 1.9 * smooth((16.0 - m) / 6.0) + 3.4 * noc
         across = (c[:, :, 5] * 1.1 + 0.40 * w[:, :, 0]) * ragged * size
         sep = t.separation(k)[:, None]
         go = smooth((m - ANAPHASE) / 5.0)
@@ -289,14 +291,14 @@ class View:
         opd, loss, self.gleam = (np.empty(shape, F32) for _ in range(3))
         fine, coarse = _resolved(self.tex.fine.now, s, 0.05 * abs(self.focus)), _resolved(self.tex.coarse.now, s)
         kn.shade_phase(self.id1, self.id2, self.edge, self.near, self.cover, self.table, self.ox, self.oy, s, t.w, t.hgt,
-                       fine, coarse, TILE_PX, self.body, opd, loss, self.gleam)
+                       fine, coarse, self.tex.dish, TILE_PX, self.body, opd, loss, self.gleam)
         # Nuclei: less protein than the cytoplasm around them, so they are slightly paler
         opd += F32(-0.115) * self.body + F32(0.035) * self.grain
         x, y, a, b, c, sn, amp, who = self.nucleoli()
-        kn.stamp_ellipses(opd, x, y, a, b, c, sn, F32(0.30) * amp, np.full(len(x), 1.0, F32), self.id1, who)
-        for kinds, gain, power in (((GRANULE, ENDOSOME), 0.27, 2.0), ((MITO,), 0.13, 2.0), ((DROPLET,), 0.62, 1.0)):
+        kn.stamp_ellipses(opd, x, y, a, b, c, sn, F32(0.30) * amp, np.zeros(len(x), F32), self.id1, who)
+        for kinds, gain, soft in (((GRANULE, ENDOSOME), 0.27, 1.0), ((MITO,), 0.13, 1.0), ((DROPLET,), 0.62, 0.0)):
             x, y, a, b, c, sn, amp, who = self.organelles(kinds)
-            kn.stamp_ellipses(opd, x, y, a, b, c, sn, F32(gain) * amp, np.full(len(x), power, F32), self.id1, who)
+            kn.stamp_ellipses(opd, x, y, a, b, c, sn, F32(gain) * amp, np.full(len(x), soft, F32), self.id1, who)
         self.plate = F32(1.0) - np.exp(F32(-0.8) * self.rods())
         opd += F32(0.25) * self.plate
         bits = self.debris.pieces(self.ox, self.oy, s, self.w, self.h, self.focus) if self.debris is not None else None
@@ -304,9 +306,12 @@ class View:
             x, y, r, soft, path, _ = bits.T.copy()
             one, none = np.ones_like(x), np.zeros_like(x)
             who = np.full(len(x), -1)
-            power = np.where(soft > 0.5, F32(2.0), F32(1.0))
-            kn.stamp_ellipses(opd, x, y, r, r, one, none, path, power, self.id1, who)
-            kn.stamp_ellipses(loss, x, y, r, r, one, none, F32(0.10) * path, power, self.id1, who)
+            soft = np.clip((soft - 0.2) / 0.8, 0.0, 1.0)
+            kn.stamp_ellipses(opd, x, y, r, r, one, none, path, soft, self.id1, who)
+            # Large dying cells are lenses too: bright in the middle, dark at the rim
+            lens = F32(0.30) * path * np.clip((r / s - 3.0) / 4.0, 0.0, 1.0)
+            kn.stamp_ellipses(self.gleam, x, y, r * F32(0.86), r * F32(0.86), one, none, lens, one, self.id1, who)
+            kn.stamp_ellipses(loss, x, y, r, r, one, none, F32(0.10) * path, soft, self.id1, who)
         self._path = opd, np.clip(loss, 0.0, 0.85, out=loss)
         return self._path
 
@@ -333,7 +338,7 @@ class View:
         glow = self.glow.copy()
         x, y, a, b, c, sn, amp, who = self.nucleoli()
         holes = np.zeros_like(glow)
-        kn.stamp_ellipses(holes, x, y, a * F32(1.1), b * F32(1.1), c, sn, F32(0.50) * amp, np.full(len(x), 1.0, F32), self.id1, who)
+        kn.stamp_ellipses(holes, x, y, a * F32(1.1), b * F32(1.1), c, sn, F32(0.50) * amp, np.zeros(len(x), F32), self.id1, who)
         glow *= F32(1.0) - np.minimum(holes, F32(0.6))
         rods = self.rods()
         glow += F32(3.1) * (F32(1.0) - np.exp(F32(-0.55) * rods))
@@ -343,7 +348,7 @@ class View:
             if len(sel):
                 x, y, r, soft, _, amp = sel.T.copy()
                 kn.stamp_ellipses(glow, x, y, r, r, np.ones_like(x), np.zeros_like(x), F32(2.4) * amp,
-                                  np.where(soft > 0.5, F32(2.0), F32(1.0)), self.id1, np.full(len(x), -1))
+                                  np.clip((soft - 0.2) / 0.8, 0.0, 1.0), self.id1, np.full(len(x), -1))
         glow += F32(0.022) * np.minimum(np.maximum(self.edge + F32(1.0), F32(0.0)), F32(4.0)) * F32(0.25)
         return glow
 
@@ -357,7 +362,7 @@ class View:
                            width, self.focus, out)
         x, y, a, b, c, sn, amp, who = self.organelles((ENDOSOME,))
         gain = F32(0.40) * (1.0 + 1.5 * t.egta) * (t.ecad * self.ecad_on)[who].astype(F32)
-        kn.stamp_ellipses(out, x, y, a, b, c, sn, gain * amp, np.full(len(x), 2.0, F32), self.id1, who)
+        kn.stamp_ellipses(out, x, y, a, b, c, sn, gain * amp, np.ones(len(x), F32), self.id1, who)
         return out
 
     def cytoplasm(self, level: np.ndarray) -> np.ndarray:
