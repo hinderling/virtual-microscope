@@ -1,19 +1,19 @@
 """Base cell module with core physics and properties."""
 import numpy as np
-from numba import njit, prange
-from numba.types import float64 as no_float64
-import numba.types as nbt
+from numba import njit
+
+from virtual_microscope.pipeline.threading_utils import parallel_ranges
 
 
 # ------------------------------------------------------------ #
 # Helpers
 # ------------------------------------------------------------ #
-@njit
+@njit(nogil=True, cache=True)
 def wrap_position(pos: np.ndarray, width: float, height: float) -> np.ndarray:
     """Wrap position for periodic boundaries conditions."""
     return np.array([pos[0] % width, pos[1] % height])
 
-@njit
+@njit(nogil=True, cache=True)
 def polygon_area(pts: np.ndarray) -> float:
     """Calculate polygon area"""
     x, y = pts[:, 0], pts[:, 1]
@@ -26,7 +26,7 @@ def polygon_area(pts: np.ndarray) -> float:
         area -= y[i] * x[j]
     return abs(area) * 0.5
 
-@njit
+@njit(nogil=True, cache=True)
 def calculate_vertices(center: np.ndarray, angles: np.ndarray, r: np.ndarray) -> np.ndarray:
     """Calculate vertex position."""
     n = len(angles)
@@ -35,7 +35,7 @@ def calculate_vertices(center: np.ndarray, angles: np.ndarray, r: np.ndarray) ->
     vertices[:, 1] = center[1] + np.sin(angles) * r
     return vertices
 
-@njit
+@njit(nogil=True, cache=True)
 def update_cell_physics(center: np.ndarray, vel: np.ndarray, r: np.ndarray,
                          angles: np.ndarray, base_r: float, area0: float,
                          width: float, height: float, dt: float,
@@ -76,7 +76,7 @@ def update_cell_physics(center: np.ndarray, vel: np.ndarray, r: np.ndarray,
     return center, vel, r
 
 
-@njit
+@njit(nogil=True, cache=True)
 def check_collision(center1: np.ndarray, center2: np.ndarray,
                     r1: np.ndarray, r2: np.ndarray,
                     width: float, height: float) -> tuple:
@@ -107,21 +107,38 @@ def check_collision(center1: np.ndarray, center2: np.ndarray,
     return True, new_center1, new_center2
 
 
-@njit(parallel=True)
+@njit(nogil=True, cache=True)
+def _update_cells_range(start: int, end: int,
+                        centers: np.ndarray, velocities: np.ndarray,
+                        radii: np.ndarray, angles: np.ndarray,
+                        base_radii: np.ndarray, areas: np.ndarray,
+                        width: float, height: float, dt: float,
+                        friction: float, brownian_d: float,
+                        step_count: int) -> None:
+    """Update cells in ``[start, end)`` (GIL released)."""
+    n_cells = len(centers)
+    for i in range(start, end):
+        centers[i], velocities[i], radii[i] = update_cell_physics(
+            centers[i], velocities[i], radii[i], angles, base_radii[i], areas[i],
+            width, height, dt, friction, brownian_d,
+            seed=i + step_count * n_cells
+        )
+
+
 def update_all_cells_parallel(centers: np.ndarray, velocities: np.ndarray,
                               radii: np.ndarray, angles: np.ndarray,
                               base_radii: np.ndarray, areas: np.ndarray,
                               width: float, height: float, dt: float,
                               friction: float = 3.0, brownian_d: float = 15.0,
                               step_count: int = 0) -> None:
-    """Update all cells in parallel using Numba prange"""
-    n_cells = len(centers)
-    for i in prange(n_cells): # parallel loop
-        centers[i], velocities[i], radii[i] = update_cell_physics(
-            centers[i], velocities[i], radii[i], angles, base_radii[i], areas[i],
-            width, height, dt, friction, brownian_d,
-            seed=i + step_count * n_cells
-        )
+    """Update all cells in parallel using GIL-releasing Numba range kernels."""
+    parallel_ranges(
+        len(centers),
+        _update_cells_range,
+        centers, velocities, radii, angles, base_radii, areas,
+        width, height, dt, friction, brownian_d, step_count,
+        min_per_worker=32,
+    )
 
 
 
