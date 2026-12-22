@@ -7,7 +7,6 @@ all channels show the same cells.  Optical path is given in radians of phase del
 from __future__ import annotations
 
 import math
-from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
@@ -35,6 +34,7 @@ from virtual_microscope.backends.wound_healing.sheet import (
     smooth,
 )
 from virtual_microscope.pipeline.image_utils import fast_blur
+from virtual_microscope.pipeline.threading_utils import parallel_ranges
 
 # Optical path (rad)
 OPD_LAMELLA = 0.11       # lamellipodium, ~0.2 um thin
@@ -63,8 +63,6 @@ EDGE_MAX = 9.0            # width over which cytoplasm rises from a border
 RING_AMPLITUDE = 0.55     # sqrt(transmission) of the phase ring
 GLARE, GLARE_FROM = 1.7, 0.12     # stray light from strongly scattering objects
 RING_LEAK = 0.10          # share of the background not affected by the local halo
-
-_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="wound-raster")
 
 
 @njit(cache=True, fastmath=True, nogil=True)
@@ -409,9 +407,7 @@ def raster(sheet: Sheet, cytosol, marks: dict, ox: float, oy: float, scale: floa
             tf, tc, cytosol.chromatin(scale),
             out["opd"], out["absorb"], out["scatter"], out["edge"], out["dna"], out["junction"], out["cyto"], own,
         )
-        rows = [8 * round(H * k / 32) for k in range(4)] + [H]
-        for job in [_POOL.submit(_raster_rows, a, b, *args) for a, b in zip(rows[:-1], rows[1:]) if b > a]:
-            job.result()
+        parallel_ranges(H, _raster_rows, *args, min_per_worker=32, align=8)
         _nucleoli(sheet, v, out, own, ox, oy, scale, focus)
     s = sheet.filopodia_rods()
     if len(s):

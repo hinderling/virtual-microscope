@@ -22,8 +22,6 @@ import traceback
 from pathlib import Path
 from typing import Callable
 
-os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
-
 import cv2
 import numpy as np
 
