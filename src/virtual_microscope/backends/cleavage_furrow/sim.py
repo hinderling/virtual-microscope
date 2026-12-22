@@ -2,45 +2,53 @@
 
 A confluent epithelial monolayer (NRK / HeLa-like) imaged in Nomarski DIC and
 Myosin-II-mRFP fluorescence.  All cells — dividing or not — belong to one
-:class:`~.tissue.Tissue`: they share borders, push and pull on each other, and
+:class:`~.layer.Tissue`: they share borders, push and pull on each other, and
 are drawn by the same renderer, so a cell cannot be recognised as a future
 divider before it actually rounds up.
 
 ``n_cells`` (default 12) *cycling slots* run asynchronously through:
 
-  0. INTERPHASE:   flat polygonal cell; perinuclear dome, thin lamella, oval
-                   nucleus with nucleoli, vesicles and mitochondria.
-  1. ROUNDING:     footprint shrinks and height rises (~20 steps); neighbours
-                   creep into the freed area while retraction fibres stay
-                   anchored where the old edge was.  The envelope breaks down
-                   (NEBD) and chromosomes congress to the metaphase plate.
-  2. INGRESSION:   anaphase A/B, elongation, and actomyosin ring constriction
+  0. INTERPHASE:   flat, elongated cell; perinuclear body, thin lamella that may slip
+                   under or over its neighbours, vesicles riding microtubules, wriggling
+                   mitochondria, stress fibres that come and go.
+  1. ROUNDING:     chromatin condenses, the footprint shrinks and the height rises
+                   (~20 steps); neighbours creep into the freed area while retraction
+                   fibres stay anchored where the old edge was.  The envelope breaks down
+                   (NEBD), chromosomes congress one by one and the metaphase plate
+                   oscillates and rocks (~28 steps) until anaphase.
+  2. INGRESSION:   sisters part (anaphase A/B) on their own clock, while a broad
+                   equatorial myosin band narrows into a ring that constricts
                    (~0.30 px/step at 20 deg C, modelling ~2-4 um/min per Mabuchi
                    1994 / Carvalho 2009); ring myosin peaks mid-ingression
-                   (Schroeder 1968).
-  3. ABSCISSION:   furrow thins to a bridge with a Flemming midbody and severs;
-                   daughter nuclei reform.
+                   (Schroeder 1968).  The poles bleb (Sedzinski 2011).
+  3. ABSCISSION:   the furrow is closed; a thin bridge with a Flemming midbody remains
+                   and daughter nuclei reform.
   4. FLATTENING:   both daughters respread (~24 steps) as independent cells and
-                   shove the neighbours that had moved in back out again.
+                   shove the neighbours that had moved in back out again.  The bridge is
+                   stretched between them until it is cut on one side of the midbody; the
+                   remnant stays on one daughter for minutes to hours.
 
 Daughters start at half the area and grow over the following interphase.  The
 slot then moves on to another mature cell, so any cell of the layer may divide
 next.  Every division adds a cell; crowding-induced extrusion of the most
 compressed quiescent cell (Eisenhoffer et al. 2012) keeps the number constant.
+Extruded cells round up on top of the layer, bleb, let go and float out of focus.
 
 The spindle axis follows the long axis of the interphase cell (Hertwig's rule)
 with some scatter.
 
 Channels:
   - mode 0 (brightfield):    Nomarski DIC
-  - mode 1 (myosin-mRFP):    cortical / junctional myosin-II + contractile ring
+  - mode 1 (myosin-mRFP):    junctional belts, stress fibres, mitotic cortex, contractile ring
 
 Active control:
   - Perfusion=Drug   (state 4) = blebbistatin (myosin II inhibitor)
-                                  -> ingression_rate -> 0 (Straight 2003)
+                                  -> ingression_rate -> 0 (Straight 2003); chromosomes still
+                                  segregate, blebs and stress fibres fade
   - Perfusion=Drug_B (state 5) = Y-27632 (ROCK inhibitor)
                                   -> ingression_rate scaled to 0.5x (Kosako 2000)
   - Perfusion=Wash             -> recovery (rate restored)
+  - any flow                   -> carries floating particles along
   - Temperature                -> Q10 = 2.3 on rate, ref 20 deg C
 """
 
@@ -51,9 +59,16 @@ import math
 import cv2
 import numpy as np
 
+from virtual_microscope.backends.cleavage_furrow import bodies as bd
+from virtual_microscope.backends.cleavage_furrow import litter as lt
+from virtual_microscope.backends.cleavage_furrow import optics as op
+from virtual_microscope.backends.cleavage_furrow import organelles as og
+from virtual_microscope.backends.cleavage_furrow import sheet as sh
 from virtual_microscope.backends.cleavage_furrow import tissue as ts
+from virtual_microscope.backends.cleavage_furrow.layer import Tissue
+from virtual_microscope.backends.cleavage_furrow.texture import TILE_WORLD, Churn, warp_tiles
 from virtual_microscope.base import SimBase
-from virtual_microscope.pipeline.image_utils import fast_blur, vignette_map
+from virtual_microscope.pipeline.image_utils import fast_blur
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
@@ -61,13 +76,6 @@ from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 # Mature flat radius / mitotic sphere radius
 _FLAT_OVER_ROUND = 1.45
 
-# Optical path of inclusions (cell body constants live in ``tissue``)
-_OPD_GRANULE = 0.24
-_OPD_NUCLEOLUS = 0.36
-_OPD_CHROMOSOME = 0.62
-
-# Nomarski contrast: shear distance x phase slope, per unit OPD gradient
-_DIC_SHEAR = 8.5
 # ── Module-level periodic Fourier texture cache ──────────────────────────────
 
 _TEX_WORLD_PX = 128.0        # periodic tile side in world pixels
@@ -94,26 +102,6 @@ def _get_base_tiles() -> tuple[np.ndarray, np.ndarray]:
 
         _BASE_TILES = (_make_tile(0.45), _make_tile(1.55))
     return _BASE_TILES
-
-
-_WARP_TILE: np.ndarray | None = None
-
-
-def _get_warp_tiles() -> np.ndarray:
-    """Four periodic 256-px displacement maps (world px) for organic cell borders."""
-    global _WARP_TILE
-    if _WARP_TILE is None:
-        rng = np.random.default_rng(20260603)
-        k = np.fft.fftfreq(256)
-        k2 = k[:, None] ** 2 + k[None, :] ** 2
-
-        def _noise(sig: float) -> np.ndarray:
-            f = np.fft.fft2(rng.standard_normal((256, 256))) * np.exp(-2.0 * (np.pi * sig) ** 2 * k2)
-            t = np.real(np.fft.ifft2(f))
-            return (t - t.mean()) / t.std()
-
-        _WARP_TILE = np.stack([2.6 * _noise(9.0) + 0.65 * _noise(3.2) for _ in range(4)]).astype(np.float32)
-    return _WARP_TILE
 
 
 def _clip01(x: float) -> float:
@@ -160,6 +148,7 @@ class _FastOpticalPipeline(OpticalPipeline):
 
         return np.clip(f, 0.0, 255.0).astype(np.uint8)
 
+
 # ── CleavageFurrowSim ────────────────────────────────────────────────────────
 
 class CleavageFurrowSim(SimBase):
@@ -179,11 +168,18 @@ class CleavageFurrowSim(SimBase):
 
     # Stage durations (in sim steps at reference temperature 20 deg C)
     _ROUNDING_DUR = 20.0
+    _METAPHASE_DUR = 21.0, 34.0
     _ABSCISSION_DUR = 18.0
     _FLATTENING_DUR = 24.0
+    _NEBD = 0.52                # fraction of rounding at which the envelope breaks down
+    _BRIDGE_LIFE = 34.0, 62.0   # steps from furrow closure to the cut
+    _REMNANT_LIFE = 320.0
 
     # Nomarski DIC optical baseline (matches fibroblast 40x DIC neutral glass)
-    _DIC_BG = 143.0
+    _DIC_BG = op.DIC_BG
+    # Diffraction-limited spot (sigma, output px) and relative blur per um of defocus
+    _PSF = {10: 0.52, 20: 0.72, 40: 0.95, 100: 1.6}
+    _BLUR_PER_UM = {10: 0.07, 20: 0.16, 40: 0.34, 100: 0.55}
 
     def __init__(
         self,
@@ -218,6 +214,7 @@ class CleavageFurrowSim(SimBase):
 
         self.continuous = bool(continuous)
         self.n_cells = int(n_cells)
+        self._seed = int(seed)
         self._step_count = 0
         self._ring_initial_frac = float(ring_initial_fraction)
         self._scission_frac = float(scission_fraction)
@@ -261,8 +258,8 @@ class CleavageFurrowSim(SimBase):
 
         # ── Per-cell division axis (random orientation) ──
         self._division_axis = self.rng.uniform(0.0, np.pi, n_cells)
-        self._ax_x = np.cos(self._division_axis).astype(np.float32)
-        self._ax_y = np.sin(self._division_axis).astype(np.float32)
+        self._ax_x = np.cos(self._division_axis)
+        self._ax_y = np.sin(self._division_axis)
         self._asymmetry = self.rng.uniform(
             -asymmetry_jitter_px, asymmetry_jitter_px, n_cells
         )
@@ -294,41 +291,37 @@ class CleavageFurrowSim(SimBase):
         # ── Drug state ──
         self._drug_label = "Off"
         self._drug_scale = 1.0
+        self._contractility = 1.0        # what the cells feel: follows the drug with a delay
 
         # ── Dedicated visual-appearance RNG ──
-        vis_rng = np.random.default_rng(int(seed) * 10007 + 99991)
+        self._vis_rng = vis_rng = np.random.default_rng(int(seed) * 10007 + 99991)
+        self._chromosomes = bd.Chromosomes(n_cells, vis_rng)
+        self._blebs = bd.Blebs(n_cells, 7, vis_rng)
+        self._ring_tilt = vis_rng.uniform(0.06, 0.16, n_cells)
+        self._ring_phase = vis_rng.uniform(0.0, 2.0 * np.pi, n_cells)
+        self._lobe_ratio = vis_rng.normal(0.0, 0.035, n_cells).clip(-0.07, 0.07)
+        self._rock_phase = vis_rng.uniform(0.0, 2.0 * np.pi, (n_cells, 2))
+
+        # Mitotic clocks: metaphase, chromosomes since NEBD, chromosomes since anaphase
+        self._meta_age = np.zeros(n_cells)
+        self._meta_dur = vis_rng.uniform(*self._METAPHASE_DUR, n_cells)
+        self._nebd_age = np.zeros(n_cells)
+        self._ana_age = np.zeros(n_cells)
+        self._rock = np.zeros(n_cells)       # how freely the spindle rocks (0..1)
+        self._start_clocks()
 
         # Thin strands between separating sisters: (angle on either cell, snapping time, sag)
         self._tethers = np.random.default_rng(int(seed) * 3001 + 5).uniform(
             (-0.6, -0.6, 0.20, -0.25), (0.6, 0.6, 0.85, 0.25), (n_cells, 4, 4))
-        self._cytosol = ts.CytosolNoise(_get_base_tiles(), _TEX_WORLD_PX, seed)
-        self._ring_tilt = vis_rng.uniform(0.06, 0.14, n_cells).astype(np.float32)
-        self._bead_f1 = vis_rng.uniform(0.60, 1.00, n_cells).astype(np.float32)
-        self._bead_p1 = vis_rng.uniform(0.0, 2.0 * np.pi, n_cells).astype(np.float32)
-        self._bead_f2 = vis_rng.uniform(1.25, 1.85, n_cells).astype(np.float32)
-        self._bead_p2 = vis_rng.uniform(0.0, 2.0 * np.pi, n_cells).astype(np.float32)
-
-        # Polar membrane blebs during late anaphase / early abscission
-        n_blebs = 6
-        self._bleb_lobe = vis_rng.choice([-1.0, 1.0], size=(n_cells, n_blebs)).astype(np.float32)
-        self._bleb_ang = vis_rng.uniform(-1.25, 1.25, size=(n_cells, n_blebs)).astype(np.float32)
-        self._bleb_rad = vis_rng.uniform(0.09, 0.17, size=(n_cells, n_blebs)).astype(np.float32)
-        self._bleb_phase = vis_rng.uniform(0.0, 2.0 * np.pi, size=(n_cells, n_blebs)).astype(np.float32)
-        self._bleb_freq = vis_rng.uniform(0.11, 0.24, size=(n_cells, n_blebs)).astype(np.float32)
-
-        # Chromosome arms: 2 sister sets x 11 arms spread along the metaphase plate
-        n_arms = 11
-        shape = (n_cells, 2, n_arms)
-        self._chrom_t = (np.linspace(-0.92, 0.92, n_arms) + vis_rng.uniform(-0.08, 0.08, shape)).astype(np.float32)
-        self._chrom_s = vis_rng.uniform(-1.0, 1.0, shape).astype(np.float32)
-        self._chrom_scatter = vis_rng.normal(0.0, 0.34, (*shape, 2)).astype(np.float32)
-        self._chrom_ang = vis_rng.uniform(-0.55, 0.55, shape).astype(np.float32)
-        self._chrom_len = vis_rng.uniform(0.070, 0.115, shape).astype(np.float32)
-        self._chrom_wid = vis_rng.uniform(0.046, 0.068, shape).astype(np.float32)
-        self._chrom_amp = vis_rng.uniform(0.80, 1.05, shape).astype(np.float32)
+        self._bridges: list[dict] = []
+        self._remnants: list[dict] = []
+        self._dead: list[lt.DeadCell] = []
+        self._dead_blebs = bd.Blebs(16, 6, vis_rng, life=(16.0, 40.0))
+        self._cytosol = Churn(seed)
+        self._litter = lt.Litter(world_size, seed)
 
         # ── The monolayer all cells live in ──
-        self._tissue = ts.Tissue(
+        self._tissue = Tissue(
             world_size,
             np.column_stack([self._mother_cx, self._mother_cy]),
             self._R_equator * _FLAT_OVER_ROUND,
@@ -338,33 +331,26 @@ class CleavageFurrowSim(SimBase):
         self._slot_daughters = np.full((n_cells, 2), -1, dtype=np.int64)
         for i in np.flatnonzero(np.isin(self._phase, (self.PHASE_INGRESSION, self.PHASE_ABSCISSION))):
             self._begin_division(int(i))
+            self._tissue.tele[self._slot_daughters[i]] = self._ana_age[i]
         self._sync_tissue()
         self._tissue.relax(260, 0.14)
         self._pull_positions()
+        t = self._tissue
+        t.fibres.step(0.0, t.state == ts.CELL, t.x, t.y, t.r_flat * t.size(), t.long_axis)
 
         # Retraction-fibre anchors: fixed points on the glass, (x, y, curvature, brightness)
-        n_fib = 15
-        self._fibres = np.zeros((n_cells, n_fib, 4))
+        self._fibres = np.zeros((n_cells, 22, 4))
         for i in range(n_cells):
             self._anchor_fibres(i, vis_rng)
-        self._fibre_rng = vis_rng
+        self._scatter_history(vis_rng)
 
-        # Sparse tiny coverslip debris specks
-        n_debris = max(16, int(world_size * world_size / 14000))
-        self._debris = np.column_stack([
-            vis_rng.uniform(10.0, world_size - 10.0, n_debris),
-            vis_rng.uniform(10.0, world_size - 10.0, n_debris),
-            vis_rng.uniform(0.40, 1.05, n_debris),
-            vis_rng.uniform(0.50, 0.95, n_debris),
-        ]).astype(np.float32)
-        self._bg_grad_x = float(vis_rng.uniform(-1.6, 1.6))
-        self._bg_grad_y = float(vis_rng.uniform(-1.6, 1.6))
-        self._vig_center = (
-            float(vis_rng.uniform(-0.14, 0.14)),
-            float(vis_rng.uniform(-0.14, 0.14)),
-        )
-        self._view_cache: tuple | None = None
-        self._geom_cache: tuple | None = None
+        self._light = {
+            0: lambda shape, obj: lt.light_field(shape, seed, 0.060) * lt.dust_map(shape, seed, obj),
+            1: lambda shape, obj: lt.light_field(shape, seed + 1, 0.15) * lt.dust_map(shape, seed, 0),
+        }
+        self._light_cache: dict = {}
+        self._warp_cache: tuple | None = None
+        self._scene_cache: tuple | None = None
 
         # Modular rig optics declarations (Nomarski DIC default + Myosin-II mScarlet3)
         self._default_transmitted_modality = "dic"
@@ -373,23 +359,47 @@ class CleavageFurrowSim(SimBase):
             SampleFluorophore("myosin", 1, "mScarlet3", relative_brightness=1.15),
         ]
 
-        # ── Optical pipelines (crisp DIC PSF + low-noise sCMOS) ──
+        # ── Optical pipelines (low-noise sCMOS; diffraction is part of the renderer) ──
         self._pipeline[0] = _FastOpticalPipeline(
-            psf_sigma=0.36,
             noise={"photon_scale": 30.0, "read_std": 1.15},
-            vignette=0.025,
             rng_seed=seed,
         )
         self._pipeline[1] = _FastOpticalPipeline(
-            psf_sigma=0.82,
-            noise={"read_std": 1.9},
+            noise={"photon_scale": 14.0, "read_std": 1.7},
             rng_seed=seed + 1,
         )
 
         # Load / compile the raster kernels now rather than on the first snap
         self._render_bf(0.0, 0.0, 0.25, 16, 16)
         self._render_myosin(0.0, 0.0, 0.25, 16, 16)
-        self._view_cache = self._geom_cache = None
+        self._warp_cache = self._scene_cache = None
+
+    def _start_clocks(self) -> None:
+        """Set the mitotic clocks of the slots that start out in mitosis."""
+        for i in range(self.n_cells):
+            ph = self._phase[i]
+            if ph == self.PHASE_ROUNDING:
+                # One cell is already in metaphase when the shutter opens
+                if self._round_prog[i] > 0.45:
+                    self._round_prog[i] = 1.0
+                    self._meta_age[i] = 0.35 * self._meta_dur[i]
+                self._nebd_age[i] = max(0.0, self._round_prog[i] - self._NEBD) * self._ROUNDING_DUR + self._meta_age[i]
+            elif ph in (self.PHASE_INGRESSION, self.PHASE_ABSCISSION):
+                closed = self._ring_initial_frac * self._R_equator[i] - self._ring_radius[i]
+                self._ana_age[i] = closed / self._baseline_rate[i] + self._scission_age[i]
+                self._nebd_age[i] = 40.0 + self._ana_age[i]
+            self._rock[i] = float(ph == self.PHASE_ROUNDING)
+
+    def _scatter_history(self, rng: np.random.Generator) -> None:
+        """Traces of earlier events, so that the dish does not look brand new."""
+        t = self._tissue
+        flat = np.flatnonzero((t.state == ts.CELL) & (t.mh == 0.0))
+        for c in rng.choice(flat, min(len(flat), max(2, len(flat) // 30)), replace=False):
+            self._add_remnant(int(c), None, rng.uniform(0.0, 0.6) * self._REMNANT_LIFE, rng)
+        for _ in range(max(1, len(flat) // 70)):
+            c = int(rng.choice(flat))
+            self._shed_cell(float(t.x[c] + rng.normal(0.0, 12.0)), float(t.y[c] + rng.normal(0.0, 12.0)),
+                            float(rng.uniform(9.0, 14.0)), rng.normal(0.0, 1.0, 8), rng.uniform(0.0, 1.0, 2), rng)
 
     # ──────────────────────────────────────────────────────────
     # Coupling between cell-cycle slots and the tissue
@@ -400,10 +410,13 @@ class CleavageFurrowSim(SimBase):
         t = self._tissue
         m = int(self._slot_cell[i])
         t.state[m] = ts.DIVIDING
-        for k in range(2):
+        axis = float(self._ax_x[i]), float(self._ax_y[i])
+        for k, side in enumerate((-1.0, 1.0)):
             d = t.allocate()
-            t.r_flat[d] = np.clip(t.r_flat[m] * t.rng.uniform(0.92, 1.08), 29.0, 41.0)
-            t.myosin[d] = t.myosin[m]
+            t.r_flat[d] = np.clip(0.75 * t.r_flat[m] + 0.25 * t._mature_radius() * t.rng.uniform(0.9, 1.1), 26.0, 46.0)
+            t.myosin[d] = t.myosin[m] * float(np.exp(t.rng.normal(0.0, 0.05)))
+            t.tex_off[d] = t.tex_off[m] + side * np.array([0.11, 0.07])
+            t.organelles.inherit(d, m, side, axis)
             self._slot_daughters[i, k] = d
 
     def _split_daughters(self, i: int) -> None:
@@ -429,6 +442,7 @@ class CleavageFurrowSim(SimBase):
             (t.state == ts.CELL) & (t.extrude == 0.0) & (t.mh == 0.0) & (t.age >= ts.GROWTH_DUR)
             & (t.x > margin) & (t.x < self.width - margin)
             & (t.y > margin) & (t.y < self.height - margin)
+            & (t.twin[:, 2] == 0.0)
         )
         ok[self._slot_daughters[self._slot_daughters >= 0]] = False
         ok[others] = False
@@ -443,31 +457,34 @@ class CleavageFurrowSim(SimBase):
         c = int(t.rng.choice(cand))
         self._slot_cell[i] = c
         self._slot_daughters[i] = -1
-        self._R_equator[i] = float(t.r_flat[c]) / _FLAT_OVER_ROUND
+        # Mitotic size varies less than spread area
+        self._R_equator[i] = ts.R_MATURE / _FLAT_OVER_ROUND * (float(t.r_flat[c]) / ts.R_MATURE) ** 0.75
 
     def _long_axis(self, i: int) -> tuple[float, np.ndarray]:
         """Orientation of the slot cell's long axis and its outline radii."""
         t = self._tissue
         c = int(self._slot_cell[i])
-        v = t.view(float(t.x[c]), float(t.y[c]), 0.0, 0.0, 0.0)
-        ext = v["ext"][int(np.flatnonzero(v["ids"] == c)[0])]
-        th = 2.0 * np.pi * np.arange(ts.N_DIR) / ts.N_DIR
+        x, y = float(t.x[c]), float(t.y[c])
+        v = t.table(x, y, x, y)
+        ext = v["ext"][int(np.flatnonzero(v["ids"] == c)[0])].astype(np.float64)
+        th = 2.0 * np.pi * np.arange(ts.N_EXT) / ts.N_EXT
         ang = 0.5 * math.atan2(float(np.sum(ext ** 4 * np.sin(2 * th))), float(np.sum(ext ** 4 * np.cos(2 * th))))
         return ang, ext
 
     def _anchor_fibres(self, i: int, rng: np.random.Generator, ext: np.ndarray | None = None) -> None:
         """Pin retraction-fibre tips where the spread cell's edge currently is."""
         n = self._fibres.shape[1]
-        th = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False) + rng.uniform(-0.22, 0.22, n)
+        th = np.sort(rng.uniform(0.0, 2.0 * np.pi, n))
         if ext is None:
             r = np.full(n, float(self._R_equator[i]) * _FLAT_OVER_ROUND)
         else:
-            r = np.interp(th % (2.0 * np.pi), 2.0 * np.pi * np.arange(ts.N_DIR + 1) / ts.N_DIR, np.append(ext, ext[0]))
-        r = r * rng.uniform(0.80, 1.02, n)
+            m = len(ext)
+            r = np.interp(th, 2.0 * np.pi * np.arange(m + 1) / m, np.append(ext, ext[0]))
+        r = r * rng.uniform(0.72, 1.03, n)
         self._fibres[i, :, 0] = self._mother_cx[i] + r * np.cos(th)
         self._fibres[i, :, 1] = self._mother_cy[i] + r * np.sin(th)
-        self._fibres[i, :, 2] = rng.uniform(-0.16, 0.16, n)
-        self._fibres[i, :, 3] = rng.uniform(0.45, 1.0, n)
+        self._fibres[i, :, 2] = rng.uniform(-0.14, 0.14, n)
+        self._fibres[i, :, 3] = np.clip(rng.lognormal(-0.7, 0.55, n), 0.12, 1.3)
 
     def _lobe_geometry(self, i: int) -> tuple[float, float, float]:
         """Return (half distance d, lobe radius r_L, axial shift) of a dividing cell."""
@@ -484,6 +501,13 @@ class CleavageFurrowSim(SimBase):
         s_a = _smootherstep(float(self._scission_age[i]) / self._ABSCISSION_DUR)
         return d_end + 0.15 * R * s_a, R * (0.74 + 0.03 * s_a), float(self._asymmetry[i])
 
+    def _lobe_radii(self, i: int) -> tuple[float, float]:
+        """Radii of both lobes; divisions are never perfectly symmetric."""
+        _, r_L, _ = self._lobe_geometry(i)
+        p = self._ingression_progress(i)[1] if self._phase[i] == self.PHASE_INGRESSION else 1.0
+        e = float(self._lobe_ratio[i]) * _smootherstep(p / 0.6)
+        return r_L * (1.0 - e), r_L * (1.0 + e)
+
     def _sync_tissue(self) -> None:
         """Push cell-cycle state (height, footprint, nuclear state) into the tissue."""
         t = self._tissue
@@ -492,29 +516,28 @@ class CleavageFurrowSim(SimBase):
             c = int(self._slot_cell[i])
             R = float(self._R_equator[i])
             if ph == self.PHASE_INTERPHASE:
-                t.mh[c] = 0.0
+                t.mh[c] = t.lift[c] = 0.0
             elif ph == self.PHASE_ROUNDING:
+                # The body draws together first, the thin margin follows
                 rp = _clip01(self._round_prog[i])
-                re = _smootherstep(rp)
-                t.mh[c] = re
+                t.mh[c] = _smootherstep((rp - 0.06) / 0.94)
+                t.lift[c] = _smootherstep(rp / 0.92)
                 t.r_mit[c] = R
-                t.nuc_vis[c] = 1.0 - _smootherstep(rp / 0.60)
-                t.nucl_vis[c] = 1.0 - _smootherstep(rp / 0.45)
-                t.nuc_scale[c] = 1.0 - 0.12 * re
+                t.nuc_vis[c] = 1.0 - _smootherstep((rp - self._NEBD + 0.12) / 0.26)
             elif ph in (self.PHASE_INGRESSION, self.PHASE_ABSCISSION):
-                d, r_L, shift = self._lobe_geometry(i)
-                t.lobes[c] = float(self._ax_x[i]), float(self._ax_y[i]), d, r_L, shift
+                d, _, shift = self._lobe_geometry(i)
+                t.lobes[c] = float(self._ax_x[i]), float(self._ax_y[i]), d, *self._lobe_radii(i), shift
                 t.lobe_kids[c] = self._slot_daughters[i]
                 t.lobe_mix[c] = (
                     _smootherstep(self._ingression_progress(i)[1] / 0.5) if ph == self.PHASE_INGRESSION else 1.0)
             elif ph == self.PHASE_FLATTENING:
-                fe = _smootherstep(float(self._flatten_prog[i]))
-                for d in self._slot_daughters[i]:
-                    t.mh[d] = 1.0 - fe
-                    t.r_mit[d] = 0.77 * R
-                    t.nuc_vis[d] = 0.80 + 0.20 * fe
-                    t.nucl_vis[d] = 0.45 + 0.55 * fe
-                    t.nuc_scale[d] = 0.76 + 0.24 * fe
+                # Lamellipodia spread first, the body sinks down behind them
+                fp = float(self._flatten_prog[i])
+                e = float(self._lobe_ratio[i])
+                for d, sgn in zip(self._slot_daughters[i], (-1.0, 1.0)):
+                    t.mh[d] = 1.0 - _smootherstep(fp / 0.88)
+                    t.lift[d] = 1.0 - _smootherstep(fp)
+                    t.r_mit[d] = 0.77 * R * (1.0 + sgn * e)
 
     def _pull_positions(self) -> None:
         """Slot positions follow the cells (midpoint of the daughters while they respread)."""
@@ -631,7 +654,9 @@ class CleavageFurrowSim(SimBase):
         self._effective_rate = (
             self._baseline_rate * self._drug_scale * T_factor
         )
-        dt_t = float(dt) * T_factor
+        dt = float(dt)
+        dt_t = dt * T_factor
+        self._contractility += (self._drug_scale - self._contractility) * (1.0 - math.exp(-dt / 6.0))
 
         n_mitotic = int(np.sum((self._phase >= self.PHASE_ROUNDING) & (self._phase <= self.PHASE_ABSCISSION)))
         target = self._target_active
@@ -647,34 +672,30 @@ class CleavageFurrowSim(SimBase):
         tissue = self._tissue
         for i in range(self.n_cells):
             ph = int(self._phase[i])
+            wants_rock = 0.0
             if ph == self.PHASE_INTERPHASE:
                 self._interphase_timer[i] -= dt_t * entry_mult
                 # G1 size control: a daughter must have grown back before dividing again
                 if self._interphase_timer[i] <= 0.0 and tissue.age[self._slot_cell[i]] >= ts.GROWTH_DUR:
-                    self._phase[i] = self.PHASE_ROUNDING
-                    self._round_prog[i] = 0.0
-                    self._has_completed[i] = False
-                    self._scission_age[i] = 0.0
-                    self._flatten_prog[i] = 0.0
-                    # Hertwig's rule: divide along the interphase long axis, with scatter
-                    long_axis, ext = self._long_axis(i)
-                    self._division_axis[i] = float((long_axis + self.rng.normal(0.0, 0.35)) % np.pi)
-                    self._ax_x[i] = np.float32(np.cos(self._division_axis[i]))
-                    self._ax_y[i] = np.float32(np.sin(self._division_axis[i]))
-                    self._anchor_fibres(i, self._fibre_rng, ext)
-                    self._ring_radius[i] = self._R_equator[i] * self._ring_initial_frac
-                    self._total_mitoses_started += 1
+                    self._enter_mitosis(i)
 
             elif ph == self.PHASE_ROUNDING:
-                self._round_prog[i] += dt_t / self._ROUNDING_DUR
+                before = float(self._round_prog[i])
+                self._round_prog[i] = min(1.0, before + dt_t / self._ROUNDING_DUR)
                 self._ring_radius[i] = self._R_equator[i] * self._ring_initial_frac
-                if self._round_prog[i] >= 1.0:
-                    self._round_prog[i] = 1.0
+                if self._round_prog[i] > self._NEBD:
+                    self._nebd_age[i] += dt_t
+                if before >= 1.0:
+                    self._meta_age[i] += dt_t
+                left = self._meta_dur[i] - self._meta_age[i]
+                wants_rock = 1.0 if left > 7.0 else 0.0
+                if left <= 0.0:
                     self._phase[i] = self.PHASE_INGRESSION
+                    self._ana_age[i] = 0.0
                     self._begin_division(i)
 
             elif ph == self.PHASE_INGRESSION:
-                delta = float(self._effective_rate[i]) * float(dt)
+                delta = float(self._effective_rate[i]) * dt
                 self._ring_radius[i] = max(0.0, float(self._ring_radius[i]) - delta)
                 if self._ring_radius[i] < self._scission_frac * float(self._R_equator[i]):
                     self._has_completed[i] = True
@@ -700,17 +721,129 @@ class CleavageFurrowSim(SimBase):
                     self._has_completed[i] = False
                     self._ring_radius[i] = 0.0
                     self._scission_age[i] = 0.0
-                    self._interphase_timer[i] = float(self.rng.uniform(110.0, 200.0))
+                    self._interphase_timer[i] = float(self.rng.uniform(85.0, 175.0))
                     self._total_flattenings += 1
                     self._choose_next_cell(i)
 
+            if self._phase[i] in (self.PHASE_INGRESSION, self.PHASE_ABSCISSION, self.PHASE_FLATTENING):
+                # Chromosomes keep their own time: they segregate even when the furrow is stalled
+                self._ana_age[i] += dt_t
+                self._nebd_age[i] += dt_t
+            self._rock[i] += (wants_rock - self._rock[i]) * (1.0 - math.exp(-dt_t / 2.5))
+            if self._phase[i] in (self.PHASE_INGRESSION, self.PHASE_ABSCISSION):
+                kids = self._slot_daughters[i]
+                if not any(b["kids"][0] == kids[0] for b in self._bridges):
+                    f, _ = self._ingression_progress(i)
+                    if self._phase[i] == self.PHASE_ABSCISSION or f < 0.34:
+                        self._bridges.append(self._new_bridge(i))
+
         self._sync_tissue()
-        tissue.step(float(dt), dt_t, self._slot_cell)
+        x0, y0 = tissue.x.copy(), tissue.y.copy()
+        tissue.step(dt, dt_t, self._slot_cell)
         self._pull_positions()
-        self._cytosol.step(float(dt))
+        self._cytosol.step(dt)
+        self._blebs.step(dt_t)
+        self._dead_blebs.step(dt)
+        self._advance_surroundings(dt, dt_t, tissue.x - x0, tissue.y - y0)
 
         self._step_count += 1
-        self._time += float(dt)
+        self._time += dt
+
+    def _enter_mitosis(self, i: int) -> None:
+        self._phase[i] = self.PHASE_ROUNDING
+        self._round_prog[i] = 0.0
+        self._has_completed[i] = False
+        self._scission_age[i] = self._flatten_prog[i] = 0.0
+        self._meta_age[i] = self._nebd_age[i] = self._ana_age[i] = 0.0
+        rng = self._vis_rng
+        self._meta_dur[i] = rng.uniform(*self._METAPHASE_DUR)
+        self._lobe_ratio[i] = np.clip(rng.normal(0.0, 0.035), -0.07, 0.07)
+        self._chromosomes.renew(i)
+        # Hertwig's rule: divide along the interphase long axis, with scatter
+        long_axis, ext = self._long_axis(i)
+        self._division_axis[i] = float((long_axis + self.rng.normal(0.0, 0.35)) % np.pi)
+        self._ax_x[i] = np.cos(self._division_axis[i])
+        self._ax_y[i] = np.sin(self._division_axis[i])
+        self._anchor_fibres(i, rng, ext)
+        self._ring_radius[i] = self._R_equator[i] * self._ring_initial_frac
+        self._total_mitoses_started += 1
+
+    # ── Bridges, midbody remnants, shed cells, dirt ──
+
+    def _new_bridge(self, i: int) -> dict:
+        rng = self._vis_rng
+        return {
+            "kids": tuple(int(k) for k in self._slot_daughters[i]), "slot": i, "age": 0.0,
+            "cut": float(rng.uniform(*self._BRIDGE_LIFE)) + 12.0, "keeper": int(rng.integers(0, 2)),
+            "bend": float(rng.uniform(0.35, 1.0) * rng.choice([-1.0, 1.0])), "sway": rng.uniform(0.0, 6.28, 2),
+            "R": float(self._R_equator[i]), "shed": False,
+        }
+
+    def _add_remnant(self, cell: int, at: tuple[float, float] | None, age: float, rng: np.random.Generator) -> None:
+        a, q = rng.uniform(0.0, 2.0 * math.pi), rng.uniform(0.35, 0.8)
+        t = self._tissue
+        seat = q * float(t.r_flat[cell]) * np.array([math.cos(a), math.sin(a)])
+        x, y = at if at is not None else (t.x[cell] + seat[0], t.y[cell] + seat[1])
+        self._remnants.append({
+            "cell": cell, "x": float(x), "y": float(y), "seat": seat, "age": float(age),
+            "size": float(rng.uniform(0.85, 1.25)), "phase": rng.uniform(0.0, 6.28, 2), "loose": 0.0})
+
+    def _shed_cell(self, x, y, r, shape, tex_off, rng) -> None:
+        """A cell squeezed out of the layer stays on top for a while and then floats off."""
+        used = {d.slot for d in self._dead}
+        free = [k for k in range(len(self._dead_blebs.par)) if k not in used]
+        if not free:
+            return
+        a = rng.uniform(0.0, 2.0 * math.pi)
+        self._dead.append(lt.DeadCell(
+            x, y, r, np.asarray(shape, np.float32), np.asarray(tex_off), float(rng.uniform(8.0, 40.0)),
+            slot=free[0], z=bd.BODY_Z, drift=(0.30 * math.cos(a), 0.30 * math.sin(a))))
+
+    def _advance_surroundings(self, dt: float, dt_t: float, dx: np.ndarray, dy: np.ndarray) -> None:
+        t, rng = self._tissue, self._vis_rng
+        for c in t.shed:
+            self._shed_cell(float(t.x[c]), float(t.y[c]), float(t.r_mit[c]), t.shape[c].copy(), t.tex_off[c].copy(), rng)
+        flow = lt.FLOW.get(self._drug_label, 0.0)
+        live = np.flatnonzero((t.state == ts.CELL) | (t.state == ts.DIVIDING))
+        # Freshly split daughters start from a new array slot: their jump is not a movement
+        jump = np.hypot(dx[live], dy[live]) > 4.0 * max(dt, 0.25) + 3.0
+        dx, dy = np.where(jump, 0.0, dx[live]), np.where(jump, 0.0, dy[live])
+
+        def move(x, y):
+            if len(live) == 0:
+                return np.zeros_like(x), np.zeros_like(x)
+            k = np.argmin((x[:, None] - t.x[live]) ** 2 + (y[:, None] - t.y[live]) ** 2, axis=1)
+            return dx[k], dy[k]
+
+        self._litter.step(dt, flow, move)
+        if self._dead:
+            mx, my = move(np.array([d.x for d in self._dead]), np.array([d.y for d in self._dead]))
+            for d, ux, uy in zip(self._dead, mx, my):
+                d.step(dt, flow, rng, float(ux), float(uy))
+            far = lt.MARGIN + 40.0
+            self._dead = [d for d in self._dead if d.weight > 0.0 and -far < d.x < self.width + far and -far < d.y < self.height + far]
+
+        for b in self._bridges:
+            b["age"] += dt_t
+            if b["age"] >= b["cut"] and not b["shed"]:
+                b["shed"] = True
+                course = self._bridge_path(b, np.array([0.5]))
+                if course is not None:
+                    self._add_remnant(b["kids"][b["keeper"]], tuple(course[0][0]), 0.0, rng)
+        self._bridges = [b for b in self._bridges if b["age"] < b["cut"] + 10.0]
+
+        for r in self._remnants:
+            c = r["cell"]
+            r["age"] += dt
+            wob = 2.5 * np.sin(2.0 * math.pi * self._time / np.array([71.0, 97.0]) + r["phase"])
+            if t.state[c] == ts.CELL and t.extrude[c] == 0.0 and t.mh[c] < 0.999:
+                goal = np.array([t.x[c], t.y[c]]) + r["seat"] * float(t.size()[c]) * (1.0 - 0.5 * t.mh[c]) + wob
+                a = 1.0 - math.exp(-dt / 22.0)
+                r["x"] += a * (goal[0] - r["x"])
+                r["y"] += a * (goal[1] - r["y"])
+            else:
+                r["age"] += 12.0 * dt      # its cell is gone: it is washed off
+        self._remnants = [r for r in self._remnants if r["age"] < self._REMNANT_LIFE]
 
     def fast_forward(self, lag: float) -> None:
         """Bounded-cost catch-up for multi-well continuous mode."""
@@ -747,6 +880,10 @@ class CleavageFurrowSim(SimBase):
             interpolation=cv2.INTER_AREA,
         )
 
+    def _apply_defocus(self, img: np.ndarray) -> np.ndarray:
+        """Layers at different heights are defocused one by one while rendering."""
+        return img
+
     def _ingression_endpoints(self, R: float) -> tuple[float, float, float, float]:
         """Return exact (r_L_end, d_end, k_end, d_abs) matched across INGRESSION/ABSCISSION/FLATTENING."""
         f_s = self._scission_frac
@@ -765,654 +902,488 @@ class CleavageFurrowSim(SimBase):
         return f, p
 
     # ──────────────────────────────────────────────────────────
-    # Rasterised monolayer
+    # Scene: flat layer and raised bodies, shared by both channels
     # ──────────────────────────────────────────────────────────
 
-    def _view_layers(self, origin_x: float, origin_y: float, scale: float, H: int, W: int):
-        """Per-viewport static layers: coverslip debris and membrane-undulation maps."""
-        key = (round(origin_x, 3), round(origin_y, 3), round(scale, 4), H, W)
-        if self._view_cache is not None and self._view_cache[0] == key:
-            return self._view_cache[1:]
-        dbr = np.zeros((H, W), dtype=np.uint8)
-        for dx, dy, dr, amp in self._debris.tolist():
-            px, py, rp = (dx - origin_x) * scale, (dy - origin_y) * scale, dr * scale
-            if -rp - 2.0 < px < W + rp + 2.0 and -rp - 2.0 < py < H + rp + 2.0 and rp >= 0.40:
-                cv2.circle(
-                    dbr, (int(round(px * 4.0)), int(round(py * 4.0))), max(1, int(round(rp * 4.0))),
-                    int(np.clip(amp * 230.0, 60, 255)), -1, lineType=cv2.LINE_AA, shift=2,
-                )
-        sig = max(0.32, 0.28 * math.sqrt(max(scale, 0.25)))
-        debris = cv2.GaussianBlur(dbr.astype(np.float32) * np.float32(1.0 / 255.0), (0, 0), sig)
-
-        # Four smooth noise maps; pairs are rotated into each other over time so that
-        # cell borders undulate slowly instead of being straight Voronoi edges.
-        tiles = _get_warp_tiles()
-        n = tiles.shape[1]
-        ix, iy = int(math.floor(origin_x)) - 1, int(math.floor(origin_y)) - 1
-        cols = np.arange(ix, ix + int(math.ceil(W / scale)) + 4) % n
-        rows = np.arange(iy, iy + int(math.ceil(H / scale)) + 4) % n
-        inv = 1.0 / scale
-        M = np.array([[inv, 0.0, origin_x - ix + 0.5 * inv], [0.0, inv, origin_y - iy + 0.5 * inv]])
-        warps = [
-            cv2.warpAffine(
-                t[rows[:, None], cols[None, :]], M, (W, H),
-                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE,
-            )
-            for t in tiles
-        ]
-        self._view_cache = (key, debris, warps)
-        return debris, warps
-
     def _focus_offset(self) -> float:
-        """Signed distance (um) of the focal plane from the mid-plane of the layer."""
+        """Signed distance (um) of the focal plane from the mid-plane of the flat layer."""
         return float(self.focal_plane - self.tissue_z)
 
-    def _monolayer_geometry(self, origin_x: float, origin_y: float, scale: float, H: int, W: int) -> dict:
-        """Rasterise all non-dividing cells; cached so that both channels share one pass."""
-        focus = self._focus_offset()
-        key = (self._step_count, self._time, focus, round(origin_x, 3), round(origin_y, 3), round(scale, 4), H, W)
-        if self._geom_cache is not None and self._geom_cache[0] == key:
-            return self._geom_cache[1]
-        f32 = np.float32
-        tis = self._tissue
-        debris, warps = self._view_layers(origin_x, origin_y, scale, H, W)
-        c, s = f32(math.cos(0.012 * self._time)), f32(math.sin(0.012 * self._time))
-        wx = warps[0] * c + warps[1] * s
-        wy = warps[2] * c + warps[3] * s
-        tf, tc = self._cytosol.at(scale)
-        n_t = tf.shape[0]
+    def _blur_px(self, dz: float) -> float:
+        """Blur (sigma, output px) of a plane ``dz`` um out of focus, beyond the depth of field."""
+        obj = self.current_objectiv
+        beyond = abs(dz) - 0.5 * self._dof_table.get(obj, 6.0)
+        return min(max(beyond, 0.0) * self._blur_scale_table.get(obj, 0.5), 30.0)
 
-        v = tis.view(origin_x, origin_y, W / scale, H / scale, float(self._time))
-        out = {k: np.zeros((H, W), dtype=f32) for k in ("opd", "absorb", "scatter", "edge", "body", "tf", "tc")}
-        own = np.full((H, W), -1, dtype=np.int32)
+    def _warps(self, origin_x: float, origin_y: float, scale: float, H: int, W: int) -> tuple[np.ndarray, np.ndarray]:
+        """Displacement maps of this view.
 
-        def _f(a):
-            return np.ascontiguousarray(a, dtype=f32)
+        Pairs of noise maps are rotated into each other over time, so that cell borders
+        undulate slowly instead of being straight Voronoi edges.
+        """
+        key = (round(origin_x, 3), round(origin_y, 3), round(scale, 4), H, W)
+        if self._warp_cache is None or self._warp_cache[0] != key:
+            tiles = warp_tiles()
+            n = tiles.shape[1]
+            ix, iy = int(math.floor(origin_x)) - 1, int(math.floor(origin_y)) - 1
+            cols = np.arange(ix, ix + int(math.ceil(W / scale)) + 4) % n
+            rows = np.arange(iy, iy + int(math.ceil(H / scale)) + 4) % n
+            inv = 1.0 / scale
+            M = np.array([[inv, 0.0, origin_x - ix + 0.5 * inv - 0.5], [0.0, inv, origin_y - iy + 0.5 * inv - 0.5]])
+            self._warp_cache = (key, [
+                cv2.warpAffine(
+                    t[rows[:, None], cols[None, :]], M, (W, H),
+                    flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE,
+                )
+                for t in tiles
+            ])
+        w = self._warp_cache[1]
+        c, s = math.cos(0.016 * self._time), math.sin(0.016 * self._time)
+        return cv2.addWeighted(w[0], c, w[1], s, 0.0), cv2.addWeighted(w[2], c, w[3], s, 0.0)
 
-        off = tis.tex_off[v["ids"]] * n_t
-        ts.raster_cells(
-            float(origin_x), float(origin_y), float(scale),
-            v["px"], v["py"], _f(v["w"]), _f(v["r"]), _f(v["cut"]), _f(v["mh"]), _f(v["bulge"]),
-            v["shape"], _f(v["wob"]), v["lobe"], _f(v["hv"]), _f(v["dh"]),
-            _f(v["peel"]), _f(v["sdx"]), _f(v["sdy"]), _f(v["face"]), v["nform"], self._cytosol.chromatin(scale),
-            v["nx"], v["ny"], _f(np.cos(v["rot"])), _f(np.sin(v["rot"])),
-            _f(v["nrx"]), _f(v["nry"]), _f(v["nvis"]), off[:, 0].copy(), off[:, 1].copy(),
-            tf, tc, wx, wy,
-            out["opd"], out["absorb"], out["scatter"], own, out["edge"], out["body"], out["tf"], out["tc"],
-            height=H,
-        )
-        gran = np.zeros((H, W), dtype=f32)
-        nucl = np.zeros((H, W), dtype=f32)
-        if len(v["ids"]):
-            ts.stamp_granules(gran, own, out["edge"], float(scale), *tis.granules_in_view(v, origin_x, origin_y, scale, focus))
-            ts.stamp_granules(nucl, own, out["edge"], float(scale), *tis.nucleoli_in_view(v, origin_x, origin_y, scale, focus))
-        glass = (own < 0).astype(f32)
-        out["opd"] += f32(0.52) * debris * glass
-        out["absorb"] += f32(0.15) * debris * glass
-        out["scatter"] += f32(0.48) * debris * glass
-        out.update(own=own, gran=gran, nucl=nucl, view=v)
-        self._geom_cache = (key, out)
+    def _spindle(self, i: int) -> dict:
+        """State of chromosomes and spindle of slot ``i``."""
+        R = float(self._R_equator[i])
+        ph = int(self._phase[i])
+        ana = float(self._ana_age[i])
+        rock = 0.17 * math.sin(2.0 * math.pi * self._time / 21.0 + self._rock_phase[i, 0])
+        rock += 0.09 * math.sin(2.0 * math.pi * self._time / 8.6 + self._rock_phase[i, 1])
+        out = {"axis": float(self._division_axis[i]) + rock * float(self._rock[i]), "R": R}
+        if ph == self.PHASE_ROUNDING:
+            rp = float(self._round_prog[i])
+            out.update(anaphase=0.0, compact=0.0, d=0.0, dch=(0.0, 0.0), shift=0.0,
+                       vis=_smootherstep((rp - 0.22) / 0.30), spindle=_smootherstep((rp - self._NEBD) / 0.40))
+        else:
+            d, _, shift = self._lobe_geometry(i)
+            # Pole-ward movement first (anaphase A), then the sets ride with the lobes
+            a = _smootherstep(ana / 15.0)
+            near, far = 0.50 * R * a, 0.93 * d
+            dch = 0.5 * (near + far + math.sqrt((near - far) ** 2 + (0.10 * R) ** 2 * a))
+            out.update(anaphase=a, d=d, shift=shift, dch=(dch, dch),
+                       compact=_smootherstep((ana - 15.0) / 22.0),
+                       vis=1.0 - _smootherstep((ana - 30.0) / 24.0),
+                       spindle=1.0 - _smootherstep((ana - 14.0) / 20.0))
+        out["half_len"] = 0.64 * R + 0.7 * out["dch"][0]
+        out["half_wid"] = 0.47 * R * (1.0 - 0.15 * out["anaphase"])
         return out
 
-    def _draw_retraction_fibres(
-        self, fields: tuple, own: np.ndarray, i: int, centres: list, radius: float, vis: float,
-        origin_x: float, origin_y: float, scale: float,
-    ) -> None:
-        """Taut fibres from the rounded body to the old adhesion sites on the glass.
+    def _collect_bodies(self, v: dict) -> list[dict]:
+        """Geometry of everything that stands up from the flat layer."""
+        t = self._tissue
+        slot_of = {}
+        for i in range(self.n_cells):
+            if self._phase[i] == self.PHASE_ROUNDING:
+                slot_of[int(self._slot_cell[i])] = (i, 0)
+            elif self._phase[i] == self.PHASE_FLATTENING:
+                for k in range(2):
+                    slot_of[int(self._slot_daughters[i, k])] = (i, k)
+        out = []
+        ids, lobe = v["ids"], v["lobe"]
+        lift = np.where(lobe, 1.0, t.lift[ids])
+        done = set()
+        for j in np.flatnonzero(lift > 0.004):
+            c = int(ids[j])
+            g = np.zeros(bd.G_NCOL)
+            body = {"g": g, "lift": float(lift[j]), "z": bd.BODY_Z * float(lift[j]), "weight": 1.0,
+                    "blebs": bd.NO_BLEBS, "spindle": None, "slot": -1, "cell": c, "grain": 1.0, "sigma": 0.0}
+            if lobe[j]:
+                if c in done:
+                    continue
+                done.add(c)
+                i = int(np.flatnonzero(self._slot_cell == c)[0])
+                self._dividing_body(i, body)
+                body["gids"] = (j, j + 1)
+                off = t.tex_off[c]
+                mix = _smootherstep(self._ingression_progress(i)[1] / 0.9)
+                body["tex"] = np.array([off - mix * np.array([0.11, 0.07]), off + mix * np.array([0.11, 0.07])])
+            else:
+                g[bd.G_CX], g[bd.G_CY], g[bd.G_AX] = t.x[c], t.y[c], 1.0
+                g[bd.G_R1] = g[bd.G_R2] = max(float(t.r_mit[c]), 1.0)
+                g[bd.G_ROUND] = _smootherstep(float(lift[j]))
+                g[bd.G_MING], g[bd.G_PART] = 1.0, 1.0
+                body["shape"] = np.repeat(t.outline(np.array([c])), 2, axis=0).astype(np.float32)
+                body["foot"] = (0.95 * v["ext"][j] - 1.0).clip(1.0)
+                body["gids"], body["tex"] = (j, j), np.repeat(t.tex_off[c][None], 2, axis=0)
+                if c in slot_of:
+                    i, k = slot_of[c]
+                    body["slot"] = i
+                    if self._phase[i] == self.PHASE_ROUNDING:
+                        body["spindle"] = self._spindle(i)
+                        g[bd.G_AX], g[bd.G_AY] = self._ax_x[i], self._ax_y[i]
+                elif t.extrude[c] > 0.0:
+                    body["grain"] = 1.0 + 1.2 * float(lift[j])
+            out.append(body)
+        return out
 
-        Neighbours that have moved into the gap lie on top of the fibres.
-        """
-        if vis <= 0.015:
-            return
-        H, W = own.shape
-        fib = self._fibres[i]
-        pts = np.concatenate([fib[:, :2], np.asarray(centres)])
-        x0 = max(0, int((pts[:, 0].min() - origin_x) * scale) - 6)
-        y0 = max(0, int((pts[:, 1].min() - origin_y) * scale) - 6)
-        x1 = min(W, int((pts[:, 0].max() - origin_x) * scale) + 7)
-        y1 = min(H, int((pts[:, 1].max() - origin_y) * scale) + 7)
-        if x1 <= x0 + 2 or y1 <= y0 + 2:
-            return
-        img = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
-        u = np.linspace(0.0, 1.0, 7)
-        for ax, ay, curv, amp in fib.tolist():
-            cx, cy = min(centres, key=lambda c: (c[0] - ax) ** 2 + (c[1] - ay) ** 2)
-            dx, dy = ax - cx, ay - cy
-            dist = math.hypot(dx, dy)
-            if dist <= radius + 1.5:
+    def _dividing_body(self, i: int, body: dict) -> None:
+        """Two lobes and the furrow between them (INGRESSION and ABSCISSION)."""
+        R = float(self._R_equator[i])
+        r_L_end, d_end, k_end, _ = self._ingression_endpoints(R)
+        d, r_L, shift = self._lobe_geometry(i)
+        g = body["g"]
+        rr = float(self._ring_radius[i])
+        ana = float(self._ana_age[i])
+        if self._phase[i] == self.PHASE_INGRESSION:
+            _, p = self._ingression_progress(i)
+            u = _smootherstep(p / 0.16)
+            waist = (1.0 - u) * R + u * rr     # from the round cell to the ring
+            k = 4.0 * max(0.0, math.hypot(d, waist) - r_L)
+            part, pinch = 0.0, u
+            bleb = _smootherstep(p / 0.15)
+        else:
+            age = _clip01(float(self._scission_age[i]) / self._ABSCISSION_DUR)
+            k, rr = k_end, 0.0
+            part, pinch = _smootherstep(age / 0.5), 1.0 - _smootherstep(age)
+            bleb = 1.0 - _smootherstep(age / 0.8)
+        cx = float(self._mother_cx[i]) + shift * float(self._ax_x[i])
+        cy = float(self._mother_cy[i]) + shift * float(self._ax_y[i])
+        g[:] = (cx, cy, self._ax_x[i], self._ax_y[i], d, *self._lobe_radii(i), k,
+                max(0.14, max(rr, self._scission_frac * R) / max(d + r_L, 1.0)), pinch, 1.0, part)
+        body.update(
+            slot=i, shape=self._tissue.lobe_outlines(int(self._slot_cell[i])), foot=np.ones(ts.N_EXT, np.float32),
+            blebs=self._blebs.table(i, d, r_L, bleb * float(np.clip(self._contractility, 0.0, 1.0))),
+            spindle=self._spindle(i), anaphase_age=ana)
+
+    def _dead_bodies(self) -> list[dict]:
+        out = []
+        for d in self._dead:
+            g = np.zeros(bd.G_NCOL)
+            g[bd.G_CX], g[bd.G_CY], g[bd.G_AX] = d.x, d.y, 1.0
+            g[bd.G_R1] = g[bd.G_R2] = d.r
+            g[bd.G_ROUND] = g[bd.G_MING] = g[bd.G_PART] = 1.0
+            out.append({
+                "g": g, "lift": 1.0, "z": d.z, "weight": d.weight, "slot": -1, "cell": -1, "spindle": None,
+                "shape": np.repeat((d.shape * ts.SHAPE_SD * ts.MOTHER_ROUGHNESS)[None], 2, axis=0).astype(np.float32),
+                "foot": np.ones(ts.N_EXT, np.float32), "gids": (-1, -1), "tex": np.repeat(d.tex_off[None], 2, axis=0),
+                "blebs": self._dead_blebs.table(d.slot, 0.0, d.r, ts._smooth(min(d.age / 10.0, 1.0))), "grain": 2.2})
+        return out
+
+    def _body_patch(self, b: dict, ox, oy, scale, H, W) -> tuple[int, int, int, int] | None:
+        """Pixel rectangle (x0, y0, x1, y1) of the view that a body can touch."""
+        g = b["g"]
+        r = max(g[bd.G_R1], g[bd.G_R2])
+        reach = r * 1.35 + 5.0
+        if g[bd.G_ROUND] < 0.999:
+            reach = max(reach, float(b["foot"].max()) + 3.0)
+        reach += 3.0 * b["sigma"] / scale
+        hx = reach + g[bd.G_D] * abs(g[bd.G_AX])
+        hy = reach + g[bd.G_D] * abs(g[bd.G_AY])
+        x0, x1 = max(0, int((g[bd.G_CX] - hx - ox) * scale)), min(W, int((g[bd.G_CX] + hx - ox) * scale) + 1)
+        y0, y1 = max(0, int((g[bd.G_CY] - hy - oy) * scale)), min(H, int((g[bd.G_CY] + hy - oy) * scale) + 1)
+        return (x0, y0, x1, y1) if x1 > x0 + 1 and y1 > y0 + 1 else None
+
+    def _scene(self, ox: float, oy: float, scale: float, H: int, W: int) -> dict:
+        """Rasterise the flat layer and the bodies on it; cached for both channels."""
+        focus = self._focus_offset()
+        key = (self._step_count, self._time, focus, round(ox, 3), round(oy, 3), round(scale, 4), H, W)
+        if self._scene_cache is not None and self._scene_cache[0] == key:
+            return self._scene_cache[1]
+        t = self._tissue
+        f32 = np.float32
+        wx, wy = self._warps(ox, oy, scale, H, W)
+        tf, tc, res = self._cytosol.at(scale)
+        v = t.table(ox, oy, ox + W / scale, oy + H / scale)
+        c = v["c"]
+        c[:, sh.TOX], c[:, sh.TOY] = (t.tex_off[v["ids"]] * TILE_WORLD * res).T
+        m = {k: np.zeros((H, W), f32) for k in ("opd", "env", "edge", "tf", "tc", "wall")}
+        own = np.full((H, W), -1, np.int32)
+        sh.raster_sheet(ox, oy, scale, c, v["shape"], wx, wy, tf, tc, f32(res),
+                        m["opd"], m["env"], own, m["edge"], m["tf"], m["tc"], height=H)
+        sigma = self._blur_px(focus)
+        if sigma >= 0.3:
+            m["opd"] = fast_blur(m["opd"], sigma)
+        flat = own.copy()
+        bodies = []
+        for b in self._collect_bodies(v) + self._dead_bodies():
+            b["sigma"] = self._blur_px(b["z"] - focus)
+            box = self._body_patch(b, ox, oy, scale, H, W)
+            if box is None:
                 continue
-            f0 = (radius - 1.0) / dist
-            q = f0 + (1.0 - f0) * u
-            bow = curv * (1.0 - f0) * u * (1.0 - u)
-            qx = (cx + dx * q - dy * bow - origin_x) * scale - x0
-            qy = (cy + dy * q + dx * bow - origin_y) * scale - y0
-            line = np.rint(np.column_stack([qx, qy]) * 4.0).astype(np.int32)
-            cv2.polylines(img, [line], False, int(200 * vis * amp), max(1, int(round(0.28 * scale))),
-                          lineType=cv2.LINE_AA, shift=2)
-        sl = (slice(y0, y1), slice(x0, x1))
-        f = cv2.GaussianBlur(img.astype(np.float32) * np.float32(1.0 / 255.0), (0, 0), max(0.3, 0.24 * math.sqrt(scale)))
-        f *= np.where(own[sl] < 0, np.float32(1.0), np.float32(0.10))
-        opd, absorb, scatter = fields
-        opd[sl] += np.float32(0.17) * f
-        absorb[sl] += np.float32(0.03) * f
-        scatter[sl] += np.float32(0.25) * f
+            x0, y0, x1, y1 = box
+            h, w = y1 - y0, x1 - x0
+            at = ox + x0 / scale, oy + y0 / scale, 1.0 / scale
+            sdf = bd.body_sdf(h, w, *at, b["g"], b["shape"], b["foot"].astype(f32), b["blebs"])
+            s = b["spindle"]
+            spindle = (1.0, 1.0, 1.0, 0.0, 0.0) if s is None else (
+                s["half_len"], s["half_wid"], math.cos(s["axis"]), math.sin(s["axis"]), s["spindle"])
+            opd, wall = np.empty((h, w), f32), np.empty((h, w), f32)
+            tex = (b["tex"] * TILE_WORLD * res).astype(f32)
+            if b["cell"] >= 0:
+                px0, py0, maps = x0, y0, (own, m["edge"], m["env"], m["tf"], m["tc"])
+            else:       # something that floats above must not hide the cells' identity
+                px0 = py0 = 0
+                maps = (np.empty((h, w), np.int32), *(np.zeros((h, w), f32) for _ in range(4)))
+            bd.paint_body(sdf, b["lift"], px0, py0, *at, b["g"], np.array(b["gids"], np.int64), tex[:, 0], tex[:, 1],
+                          *spindle, min(1.0, b["g"][bd.G_R1] / 19.0), b["grain"], tf, tc, f32(res), opd, wall, *maps)
+            if b["sigma"] >= 0.3:
+                opd, wall = fast_blur(opd, b["sigma"]), fast_blur(wall, b["sigma"])
+            m["opd"][y0:y1, x0:x1] += f32(b["weight"]) * opd
+            m["wall"][y0:y1, x0:x1] += f32(b["weight"]) * wall
+            b.update(sdf=sdf, box=box, at=at)
+            bodies.append(b)
+        m.update(own=own, flat=flat, view=v, bodies=bodies)
+        self._scene_cache = (key, m)
+        return m
 
-    def _draw_tethers(self, fields, own, i: int, centres: list, fp: float, origin_x, origin_y, scale) -> None:
+    # ──────────────────────────────────────────────────────────
+    # Contents of the cells
+    # ──────────────────────────────────────────────────────────
+
+    def _hosts(self, scene: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Organelle hosts, their outlines, and all nuclei with nucleoli."""
+        t, v = self._tissue, scene["view"]
+        ids, lobe = v["ids"], v["lobe"]
+        n = len(ids)
+        host = np.zeros((n, og.H_NCOL), np.float32)
+        lift = np.where(lobe, 1.0, t.lift[ids])
+        host[:, og.H_X], host[:, og.H_Y] = v["nx"], v["ny"]
+        host[:, og.H_C], host[:, og.H_S] = np.cos(t.rot[ids]), np.sin(t.rot[ids])
+        twin = np.where(t.twin[ids, 2] > 0.0, 1.35, 1.0)
+        host[:, og.H_RX], host[:, og.H_RY] = v["nrx"] * twin, v["nry"] * twin
+        host[:, og.H_NVIS], host[:, og.H_GID], host[:, og.H_CELL] = v["nvis"], np.arange(n), ids
+        host[:, og.H_LIFT], host[:, og.H_Z] = lift, bd.BODY_Z * lift
+        host[:, og.H_MIX] = 1.0
+        host[:, og.H_NEW] = ts._smooth((t.size()[ids] - ts.DAUGHTER_SIZE) / (1.0 - ts.DAUGHTER_SIZE))
+        ext = (v["about"] * (1.0 - lift)[:, None]).astype(np.float32)
+        ext += (lift * 0.95 * np.where(lobe, v["c"][:, sh.R], np.maximum(t.r_mit[ids], 1.0)))[:, None].astype(np.float32)
+        nuc, form, nucl = t.nuclei(v, np.arange(n))
+        extra: list[tuple] = []
+        for b in scene["bodies"]:
+            i, s = b["slot"], b["spindle"]
+            if i < 0 or s is None:
+                continue
+            cx, cy = b["g"][bd.G_CX], b["g"][bd.G_CY]
+            rows = sorted(set(b["gids"]))
+            for j in rows:
+                host[j, [og.H_MX, og.H_MY, og.H_AX, og.H_AY]] = cx, cy, math.cos(s["axis"]), math.sin(s["axis"])
+                w = s["spindle"]
+                if w > 0.01:
+                    # A weak spindle is a small one: organelles are pushed out gradually
+                    host[j, og.H_SPL], host[j, og.H_SPW] = s["half_len"] * (0.3 + 0.7 * w), s["half_wid"] * (0.3 + 0.7 * w)
+            if not lobe[rows[0]]:
+                # Condensing chromatin of prophase
+                nuc[nuc[:, sh.N_GID] == rows[0], sh.N_COARSE] = _smootherstep(float(self._round_prog[i]) / 0.42)
+                continue
+            mix = _smootherstep(self._ingression_progress(i)[1] / 0.55) if self._phase[i] == self.PHASE_INGRESSION else 1.0
+            for k, (j, side) in enumerate(zip(b["gids"], (-1.0, 1.0))):
+                kid = int(self._slot_daughters[i, k])
+                vis, grown = (float(a[0]) for a in t.reformed(np.array([kid])))
+                rx = t.nuc_axes[kid, 0] * t.r_flat[kid] * ts.DAUGHTER_SIZE * grown
+                ry = rx * t.nuc_axes[kid, 1] / t.nuc_axes[kid, 0]
+                at = side * s["dch"][k]
+                x, y = cx + at * self._ax_x[i], cy + at * self._ax_y[i]
+                extra.append((x, y, math.cos(t.rot[kid]), math.sin(t.rot[kid]), rx, ry, vis, j, 0.35 * (1.0 - vis),
+                              211.0 * t.tex_off[kid, 0], kid))
+                host[j, [og.H_X, og.H_Y]] = v["c"][j, [sh.PX, sh.PY]]
+                host[j, [og.H_C, og.H_S, og.H_RX, og.H_RY]] = math.cos(t.rot[kid]), math.sin(t.rot[kid]), rx, ry
+                host[j, og.H_NVIS], host[j, og.H_CELL] = vis, kid
+                host[j, og.H_MIX], host[j, og.H_MR] = mix, 0.95 * self._R_equator[i]
+                host[j, og.H_NEW] = 0.0
+        if extra:
+            e = np.array(extra)
+            kid = e[:, -1].astype(np.int64)
+            nuc = np.concatenate([nuc, e[:, :sh.N_NCOL].astype(np.float32)])
+            form = np.concatenate([form, t.nuclear_outline(kid)])
+            nucl = np.concatenate([nucl, t.organelles.nucleolus_pose(kid)])
+        return host, ext, nuc, form, nucl
+
+    def _threads(self, scene: dict, ox: float, oy: float, scale: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Retraction fibres, strands between sisters, intercellular bridges and midbodies."""
+        t = self._tissue
+        lines: list[tuple] = []        # points (5 x 2, world), half width, amplitude
+        dots: list[tuple] = []
+        u = np.linspace(0.0, 1.0, og.N_PTS)
+        for b in scene["bodies"]:
+            i = b["slot"]
+            if i < 0 or (self._phase[i] == self.PHASE_FLATTENING and b["cell"] != self._slot_daughters[i, 0]):
+                continue
+            ph = int(self._phase[i])
+            pair = self._slot_daughters[i]
+            if ph == self.PHASE_FLATTENING:
+                fp = float(self._flatten_prog[i])
+                vis = 1.0 - _smootherstep(fp / 0.6)
+                centres, radius = [(t.x[k], t.y[k]) for k in pair], t.r[pair]
+                lines += self._tether_lines(i, centres, fp, u)
+            else:
+                vis = _smootherstep((float(self._round_prog[i]) - 0.25) / 0.55)
+                g = b["g"]
+                centres = [(g[bd.G_CX] + s * g[bd.G_D] * g[bd.G_AX], g[bd.G_CY] + s * g[bd.G_D] * g[bd.G_AY]) for s in (-1, 1)]
+                radius = (g[bd.G_R1], g[bd.G_R2])
+            if vis < 0.02:
+                continue
+            for ax, ay, curv, amp in self._fibres[i].tolist():
+                k = 0 if math.hypot(centres[0][0] - ax, centres[0][1] - ay) <= math.hypot(centres[1][0] - ax, centres[1][1] - ay) else 1
+                (cx, cy), r = centres[k], float(radius[k])
+                dx, dy = ax - cx, ay - cy
+                dist = math.hypot(dx, dy)
+                show = vis * amp * _smootherstep((dist - r - 1.0) / 4.0)
+                if show < 0.03:
+                    continue
+                f0 = (r - 1.5) / dist
+                q = f0 + (1.0 - f0) * u
+                bow = curv * (1.0 - f0) * u * (1.0 - u)
+                lines.append((np.column_stack([cx + dx * q - dy * bow, cy + dy * q + dx * bow]), 0.20, 0.10 * show))
+                dots.append((ax, ay, 0.45, 0.10 * show, 0.3))     # its adhesion site
+
+        for br in self._bridges:
+            course = self._bridge_path(br, u)
+            if course is None:
+                continue
+            path, vis, cut = course
+            mid = path[og.N_PTS // 2]
+            R = br["R"]
+            thin = 1.0 - 0.45 * _smootherstep(br["age"] / 40.0)
+            half = 0.055 * R * thin
+            if cut < 0.001:
+                lines.append((path, half, 0.36 * vis))
+                dots.append((*mid, 0.075 * R, 0.55 * vis, 0.35))
+            else:
+                # Cut beside the midbody: both stumps are reeled in
+                far, near = (path[::-1], path) if br["keeper"] == 0 else (path, path[::-1])
+                n = og.N_PTS
+                stump = np.column_stack([np.interp(u * 0.45 * (1.0 - cut), np.linspace(0, 1, n), far[:, a]) for a in (0, 1)])
+                other = np.column_stack([np.interp(u * 0.50 * (1.0 - 0.8 * cut), np.linspace(0, 1, n), near[:, a]) for a in (0, 1)])
+                lines.append((stump, half, 0.36 * (1.0 - cut)))
+                lines.append((other, half, 0.36 * (1.0 - cut)))
+        for r in self._remnants:
+            show = _smootherstep((self._REMNANT_LIFE - r["age"]) / 90.0)
+            dots.append((r["x"], r["y"], 1.65 * r["size"], 0.42 * show, 0.35))
+            dots.append((r["x"] + 1.1 * math.cos(r["phase"][0]), r["y"] + 1.1 * math.sin(r["phase"][0]), 0.8 * r["size"], 0.25 * show, 0.3))
+
+        n = len(lines)
+        pts = np.empty((n, og.N_PTS, 2), np.float32)
+        par = np.empty((n, 3), np.float32)
+        for k, (p, hw, amp) in enumerate(lines):
+            pts[k] = (p - (ox, oy)) * scale
+            par[k] = hw * scale, amp, -1.0
+        d = np.array(dots, np.float32).reshape(-1, 5)
+        table = np.column_stack([(d[:, 0] - ox) * scale, (d[:, 1] - oy) * scale, d[:, 2] * scale, d[:, 3], d[:, 4],
+                                 np.full(len(d), -1.0)]).astype(np.float32)
+        return pts, par, np.ascontiguousarray(table)
+
+    def _tether_lines(self, i: int, centres: list, fp: float, u: np.ndarray) -> list[tuple]:
         """Membrane strands stretched across the gap between separating sisters until they snap."""
-        H, W = fields[0].shape
         (ax, ay), (bx, by) = centres
         dist = math.hypot(bx - ax, by - ay)
         if dist < 1.0:
-            return
+            return []
         ex, ey = (bx - ax) / dist, (by - ay) / dist
         rad = min(0.5 * dist, float(self._tissue.r[self._slot_daughters[i]].mean())) - 1.0
         half = 0.5 * dist
         cx, cy = 0.5 * (ax + bx), 0.5 * (ay + by)
-        x0, x1 = max(0, int((cx - half - origin_x) * scale)), min(W, int((cx + half - origin_x) * scale) + 1)
-        y0, y1 = max(0, int((cy - half - origin_y) * scale)), min(H, int((cy + half - origin_y) * scale) + 1)
-        if x1 <= x0 + 2 or y1 <= y0 + 2:
-            return
-        img = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
-        u = np.linspace(-1.0, 1.0, 9)
+        w = 2.0 * u - 1.0
+        out = []
         for ang_a, ang_b, snap, sag in self._tethers[i].tolist():
             vis = _smootherstep(fp / 0.12) * (1.0 - _smootherstep((fp - snap) / 0.10))
             if vis <= 0.02:
                 continue
             s0, s1 = rad * math.cos(ang_a) - half, half - rad * math.cos(ang_b)
             q0, q1 = rad * math.sin(ang_a), rad * math.sin(ang_b)
-            s = s0 + (s1 - s0) * 0.5 * (1.0 + u)
-            q = q0 + (q1 - q0) * 0.5 * (1.0 + u) + sag * half * 0.4 * (1.0 - u * u)
-            line = np.column_stack([
-                (cx + s * ex - q * ey - origin_x) * scale - x0, (cy + s * ey + q * ex - origin_y) * scale - y0])
-            cv2.polylines(img, [np.rint(line * 4.0).astype(np.int32)], False, int(190 * vis),
-                          max(1, int(round(0.26 * scale))), lineType=cv2.LINE_AA, shift=2)
-        f = cv2.GaussianBlur(img.astype(np.float32) * np.float32(1.0 / 255.0), (0, 0), max(0.3, 0.24 * math.sqrt(scale)))
-        f *= np.where(own[y0:y1, x0:x1] < 0, np.float32(1.0), np.float32(0.2))
-        for a, amp in zip(fields, (0.17, 0.03, 0.25)):
-            a[y0:y1, x0:x1] += np.float32(amp) * f
-
-    def _spindle_and_chromosomes(
-        self, i: int, s_rel: np.ndarray, t: np.ndarray, mask: np.ndarray, R: float,
-        d_ch: float, anaphase: float, congress: float, chrom_vis: float,
-        spindle_len: float, spindle_wid, spindle_w: float,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Condensed chromosomes and the granule-free spindle zone, in spindle coordinates.
-
-        ``congress`` runs 0 (scattered prometaphase) -> 1 (aligned plate); ``anaphase``
-        0 -> 1 compacts each sister set and trails its outer arms towards the equator.
-        """
-        f32 = np.float32
-        chrom = np.zeros(s_rel.shape, dtype=f32)
-        if chrom_vis > 0.01:
-            span = R * (0.60 - 0.20 * anaphase)
-            sgn = np.array([-1.0, 1.0])[:, None]
-            tn = self._chrom_t[i]
-            loose = 1.0 - congress
-            cs = sgn * (d_ch - 0.34 * anaphase * span * tn ** 2) + 0.035 * R * self._chrom_s[i]
-            ct = span * tn
-            cs = congress * cs + loose * R * self._chrom_scatter[i, ..., 0]
-            ct = congress * ct + loose * R * self._chrom_scatter[i, ..., 1]
-            ang = self._chrom_ang[i] * (1.0 + 2.0 * loose) - sgn * tn * 0.55 * anaphase
-            ln = R * self._chrom_len[i] * (1.0 + 0.45 * anaphase)
-            wd = np.maximum(R * self._chrom_wid[i], 0.55)
-
-            def _a(x):
-                return np.ascontiguousarray(x, dtype=f32).ravel()
-
-            ts.stamp_chromosomes(
-                chrom, np.ascontiguousarray(s_rel), np.ascontiguousarray(t), _a(cs), _a(ct),
-                _a(np.cos(ang)), _a(np.sin(ang)), _a(0.5 / ln ** 2), _a(0.5 / wd ** 2), _a(self._chrom_amp[i]),
-            )
-            chrom *= mask * f32(chrom_vis)
-        spindle = np.zeros(s_rel.shape, dtype=f32)
-        if spindle_w > 0.01:
-            s_sp = np.maximum(f32(0.0), f32(1.0) - (s_rel * f32(1.0 / spindle_len)) ** 2)
-            tn = t / spindle_wid
-            t_sp = np.maximum(f32(0.0), f32(1.0) - tn * tn)
-            spindle = s_sp * t_sp * mask * f32(spindle_w)
-            # Kinetochore bundles are only just visible in DIC
-            spindle *= f32(1.0) + f32(0.45) * np.sin(tn * f32(17.0) + self._bead_p1[i])
-        return chrom, spindle
-
-    def _bridge_bend(self, i: int) -> float:
-        """Lateral sag (world px) of the intercellular bridge; it develops after the furrow closes."""
-        if self._phase[i] == self.PHASE_INGRESSION:
-            return 0.0
-        slack = _smootherstep(float(self._scission_age[i]) / (0.6 * self._ABSCISSION_DUR))
-        return 0.11 * float(self._R_equator[i]) * math.sin(float(self._bead_p1[i])) * slack
-
-    def _dividing_cell_sdf(
-        self,
-        i: int,
-        origin_x: float,
-        origin_y: float,
-        scale: float,
-        H: int,
-        W: int,
-        need_blebs: bool,
-    ):
-        """Evaluate exact C2-continuous dumbbell / abscission-bridge SDF for INGRESSION & ABSCISSION."""
-        f32 = np.float32
-        ph = int(self._phase[i])
-        R = float(self._R_equator[i])
-        cx = float(self._mother_cx[i])
-        cy = float(self._mother_cy[i])
-        ax_x = float(self._ax_x[i])
-        ax_y = float(self._ax_y[i])
-        eq_x = -ax_y
-        eq_y = ax_x
-
-        r_L_end, d_end, k_end, _ = self._ingression_endpoints(R)
-        d, r_L, asym_eff = self._lobe_geometry(i)
-
-        if ph == self.PHASE_INGRESSION:
-            f, p = self._ingression_progress(i)
-            rr = float(self._ring_radius[i])
-            u_anaph = _smootherstep(p / 0.16)
-            # Smoothly transition waist radius from R (at p=0) to rr (for p>=0.16)
-            r_w = (1.0 - u_anaph) * R + u_anaph * rr
-            k = 4.0 * max(0.0, math.hypot(d, r_w) - r_L)
-            bleb_w = _smootherstep(p / 0.20)
-            pinch = u_anaph
-            age_norm = 0.0
-        else:  # PHASE_ABSCISSION
-            f = 0.0
-            p = 1.0
-            rr = 0.0
-            age_norm = _clip01(float(self._scission_age[i]) / self._ABSCISSION_DUR)
-            k = k_end
-            bleb_w = 1.0 - _smootherstep(age_norm / 0.72)
-            pinch = 1.0 - _smootherstep(age_norm)
-
-        furrow_x = cx + asym_eff * ax_x
-        furrow_y = cy + asym_eff * ax_y
-        half_len = d + r_L + 6.5
-        half_wid = r_L + 6.5
-        hx = half_len * abs(ax_x) + half_wid * abs(eq_x)
-        hy = half_len * abs(ax_y) + half_wid * abs(eq_y)
-
-        px_f = (furrow_x - origin_x) * scale
-        py_f = (furrow_y - origin_y) * scale
-        x0 = max(0, int(math.floor(px_f - hx * scale - 2.0)))
-        y0 = max(0, int(math.floor(py_f - hy * scale - 2.0)))
-        x1 = min(W, int(math.ceil(px_f + hx * scale + 2.0)))
-        y1 = min(H, int(math.ceil(py_f + hy * scale + 2.0)))
-        if x1 <= x0 + 1 or y1 <= y0 + 1:
-            return None
-
-        inv_s = f32(1.0 / scale)
-        wx = (np.arange(x0, x1, dtype=f32) + f32(0.5)) * inv_s + f32(origin_x - furrow_x)
-        wy = (np.arange(y0, y1, dtype=f32) + f32(0.5)) * inv_s + f32(origin_y - furrow_y)
-
-        ax_xf, ax_yf = f32(ax_x), f32(ax_y)
-        eq_xf, eq_yf = f32(eq_x), f32(eq_y)
-        s_rel = wx[None, :] * ax_xf + wy[:, None] * ax_yf
-        t = wx[None, :] * eq_xf + wy[:, None] * eq_yf
-        t2 = t * t
-
-        df = f32(d)
-        rLf = f32(r_L)
-        s1 = s_rel + df
-        s2 = s_rel - df
-        r1 = np.sqrt(s1 * s1 + t2 + f32(1e-6))
-        r2 = np.sqrt(s2 * s2 + t2 + f32(1e-6))
-        inv_r1 = f32(1.0) / r1
-        inv_r2 = f32(1.0) / r2
-        u1, v1 = s1 * inv_r1, t * inv_r1
-        u2, v2 = s2 * inv_r2, t * inv_r2
-
-        # Irregular outlines, evaluated exactly as in the tissue renderer.  ``pinch``
-        # suppresses them next to the furrow while the lobes are still joined.
-        shape = self._tissue.lobe_outlines(int(self._slot_cell[i]))
-        s_sq = s_rel * s_rel
-        damp = f32(1.0) - f32(pinch) * (f32(1.0) - s_sq / (s_sq + f32((0.28 * R) ** 2)))
-        d1 = r1 - rLf - damp * ts.outline_offset(s1, t, ax_xf, ax_yf, rLf, shape, 0)
-        d2 = r2 - rLf - damp * ts.outline_offset(s2, t, ax_xf, ax_yf, rLf, shape, 1)
-
-        def _smin_lobes(k_val: float) -> np.ndarray:
-            if k_val <= 1e-4:
-                return np.minimum(d1, d2)
-            kf = f32(k_val)
-            h = np.clip(f32(0.5) + f32(0.5 / k_val) * (d2 - d1), f32(0.0), f32(1.0))
-            omh = f32(1.0) - h
-            sdf_raw = d2 * omh + d1 * h - kf * h * omh
-            gs = h * u1 + omh * u2
-            gt = h * v1 + omh * v2
-            gnorm = np.sqrt(gs * gs + gt * gt)
-            min_gnorm = f32(max(0.14, max(rr, self._scission_frac * R) / max(d + r_L, 1.0)))
-            return sdf_raw / np.maximum(gnorm, min_gnorm)
-
-        if ph == self.PHASE_INGRESSION:
-            sdf_e = _smin_lobes(k)
-        else:
-            sdf_lobes = np.minimum(d1, d2)
-            # Smoothly morph from pinched furrow (a=0) -> slender bridge (a=0.35..0.85) -> severed (a=1)
-            w_br = _smootherstep(min(1.0, age_norm / 0.32))
-            bridge_sever = _smootherstep(max(0.0, (age_norm - 0.80) / 0.20))
-            bridge_w = max(0.50, (self._scission_frac * R) * (1.0 - 0.72 * age_norm))
-            bridge_len = max(1.0, d - 0.62 * r_L)
-            ds_b = np.maximum(f32(0.0), np.abs(s_rel) - f32(bridge_len))
-            # A slack, slightly bent thread that widens towards the cell bodies
-            arc = np.minimum(f32(1.0), (s_rel * f32(1.0 / bridge_len)) ** 2)
-            tb = t - f32(self._bridge_bend(i)) * (f32(1.0) - arc)
-            d_bridge = np.sqrt(ds_b * ds_b + tb * tb + f32(1e-6)) - f32(bridge_w) * (f32(0.80) + f32(0.7) * arc)
-            kb_br = f32(1.35 * (1.0 - 0.65 * age_norm))
-            if kb_br > 1e-3:
-                h_br = np.clip(f32(0.5) + f32(0.5 / float(kb_br)) * (sdf_lobes - d_bridge), f32(0.0), f32(1.0))
-                sdf_with_br = sdf_lobes * (f32(1.0) - h_br) + d_bridge * h_br - kb_br * h_br * (f32(1.0) - h_br)
-            else:
-                sdf_with_br = np.minimum(sdf_lobes, d_bridge)
-            sdf_abs = f32(1.0 - bridge_sever) * sdf_with_br + f32(bridge_sever) * sdf_lobes
-            if w_br < 0.999:
-                sdf_ing0 = _smin_lobes(k_end)
-                sdf_e = f32(1.0 - w_br) * sdf_ing0 + f32(w_br) * sdf_abs
-            else:
-                sdf_e = sdf_abs
-
-        if need_blebs and bleb_w > 0.02:
-            t_now = float(self._time)
-            kb = f32(2.0)
-            for b in range(self._bleb_lobe.shape[1]):
-                breath = 0.5 + 0.5 * math.sin(t_now * float(self._bleb_freq[i, b]) + float(self._bleb_phase[i, b]))
-                rb = float(self._bleb_rad[i, b]) * r_L * (0.25 + 0.75 * breath * breath) * bleb_w
-                if rb < 0.65:
-                    continue
-                sgn = float(self._bleb_lobe[i, b])
-                ang_b = float(self._bleb_ang[i, b])
-                dist_b = r_L - 0.30 * rb
-                bs = f32(sgn * (d + dist_b * math.cos(ang_b)))
-                bt = f32(dist_b * math.sin(ang_b))
-                db = np.sqrt((s_rel - bs) ** 2 + (t - bt) ** 2 + f32(1e-5)) - f32(rb)
-                hb = np.clip(f32(0.5) + f32(0.5 / 2.0) * (sdf_e - db), f32(0.0), f32(1.0))
-                sdf_e = sdf_e * (f32(1.0) - hb) + db * hb - kb * hb * (f32(1.0) - hb)
-
-        t2 = (t - f32(self._bridge_bend(i))) ** 2  # the midbody rides on the bridge
-        mask = np.clip(f32(0.5) - sdf_e * f32(scale), f32(0.0), f32(1.0))
-        u_depth = np.clip(-sdf_e * f32(1.0 / max(r_L, 1.0)), f32(0.0), f32(1.0))
-        T = np.sqrt(np.maximum(f32(0.0), u_depth * (f32(2.0) - u_depth))) * mask
-
-        return (
-            x0, y0, x1, y1,
-            furrow_x, furrow_y, s_rel, t, t2, sdf_e, mask, T,
-            R, rr, r_L, d, f, p, age_norm,
-        )
-
-    def _daughter_nuclei(self, i: int, cx: float, cy: float, d_nuc: float, nuc_scale: float):
-        """Pose of both reforming nuclei: (nx, ny, rot, nrx, nry), each of length 2."""
-        t = self._tissue
-        k = self._slot_daughters[i]
-        size = t.r_flat[k] * ts.DAUGHTER_SIZE * nuc_scale
-        sgn = np.array([-1.0, 1.0])
-        return (
-            cx + sgn * d_nuc * float(self._ax_x[i]), cy + sgn * d_nuc * float(self._ax_y[i]), t.rot[k],
-            np.maximum(t.nuc_axes[k, 0] * size, 1.0), np.maximum(t.nuc_axes[k, 1] * size, 1.0),
-        )
-
-    def _dividing_granules(
-        self, i: int, fx: float, fy: float, d: float, r_L: float, split: float,
-        sdf: np.ndarray, x0: int, y0: int, origin_x: float, origin_y: float, scale: float,
-    ) -> np.ndarray:
-        """Granules partitioned into both lobes; ``split`` cross-fades mother -> daughter pools."""
-        t = self._tissue
-        ax_x, ax_y = float(self._ax_x[i]), float(self._ax_y[i])
-        out = np.zeros(sdf.shape, dtype=np.float32)
-        own = np.zeros(sdf.shape, dtype=np.int32)
-        depth = np.maximum(-sdf, np.float32(0.0)).astype(np.float32)
-        ox, oy = origin_x + x0 / scale, origin_y + y0 / scale
-        pools = [(int(self._slot_cell[i]), 0.0, 1.0 - split)]
-        pools += [(int(k), s, split) for k, s in zip(self._slot_daughters[i], (-1.0, 1.0))]
-        for cell, sgn, weight in pools:
-            if weight <= 0.02:
-                continue
-            g = t.granules[cell]
-            rad = g[:, 1] * r_L * 0.92
-            jx, jy, ang = t.granule_pose(cell)
-            lx, ly = rad * np.cos(g[:, 0]), rad * np.sin(g[:, 0])
-            side = sgn if sgn else np.where(lx * ax_x + ly * ax_y >= 0.0, 1.0, -1.0)
-            args = ts.granule_args(
-                fx + lx + jx + side * d * ax_x, fy + ly + jy + side * d * ax_y,
-                g, ang, g[:, 4] * weight, np.zeros(len(g)), ox, oy, scale, self._focus_offset(),
-            )
-            ts.stamp_granules(out, own, depth, float(scale), *args)
+            s = s0 + (s1 - s0) * u
+            q = q0 + (q1 - q0) * u + sag * half * 0.4 * (1.0 - w * w)
+            out.append((np.column_stack([cx + s * ex - q * ey, cy + s * ey + q * ex]), 0.22, 0.11 * vis))
         return out
 
-    def _lobe_textures(self, i: int, x0, y0, s_rel, origin_x, origin_y, scale, split: float):
-        """Cytoplasmic texture riding with the mother, handed over to the daughters."""
+    def _bridge_path(self, br: dict, u: np.ndarray):
+        """Course of an intercellular bridge between the daughters' rims, visibility and cut."""
         t = self._tissue
-        tf, tc = self._cytosol.at(scale)
-        n_t = tf.shape[0]
-        shape = s_rel.shape
-
-        def _sample(cell, cx, cy):
-            return ts.sample_texture(
-                tf, tc, shape[0], shape[1],
-                x0 + 0.5 - (cx - origin_x) * scale + t.tex_off[cell, 0] * n_t,
-                y0 + 0.5 - (cy - origin_y) * scale + t.tex_off[cell, 1] * n_t,
-            )
-
-        m = int(self._slot_cell[i])
-        fine, coarse = _sample(m, t.x[m], t.y[m])
-        if split > 0.01:
+        a, b = br["kids"]
+        i = br["slot"]
+        R = br["R"]
+        if t.state[a] == ts.RESERVED:                       # still inside the mother
             d, _, shift = self._lobe_geometry(i)
-            w = np.float32(split)
-            for k, sgn in zip(self._slot_daughters[i], (-1.0, 1.0)):
-                off = shift + sgn * d
-                f, c = _sample(int(k), t.x[m] + off * float(self._ax_x[i]), t.y[m] + off * float(self._ax_y[i]))
-                side = (s_rel * np.float32(sgn)) > 0.0
-                fine = np.where(side, fine + w * (f - fine), fine)
-                coarse = np.where(side, coarse + w * (c - coarse), coarse)
-        return fine, coarse
-
-    def _stamp_dividing_cell(
-        self, opd: np.ndarray, absorb: np.ndarray, scatter: np.ndarray, own: np.ndarray, i: int,
-        origin_x: float, origin_y: float, scale: float, H: int, W: int,
-    ) -> None:
-        """Render a cell in INGRESSION or ABSCISSION into the optical fields."""
-        res = self._dividing_cell_sdf(i, origin_x, origin_y, scale, H, W, need_blebs=True)
-        if res is None:
-            return
-        (
-            x0, y0, x1, y1,
-            furrow_x, furrow_y, s_rel, t, t2, sdf_e, mask, T,
-            R, rr, r_L, d, f, p, age_norm,
-        ) = res
-        f32 = np.float32
-        ingressing = int(self._phase[i]) == self.PHASE_INGRESSION
-        ax_x, ax_y = float(self._ax_x[i]), float(self._ax_y[i])
-
-        lobes = [(furrow_x + s * d * ax_x, furrow_y + s * d * ax_y) for s in (-1.0, 1.0)]
-        self._draw_retraction_fibres(
-            (opd, absorb, scatter), own, i, lobes, r_L, 1.0, origin_x, origin_y, scale)
-
-        if ingressing:
-            s_a = 0.0
-            nuc_vis = 0.45 * _smootherstep((p - 0.62) / 0.38)
-            nucl_vis = 0.12 * _smootherstep((p - 0.78) / 0.22)
-            nuc_scale = 0.62 + 0.08 * p
-            d_nuc = 0.90 * d
-            chrom_vis = 1.0 - 0.60 * _smootherstep((p - 0.55) / 0.45)
-            anaphase = _smootherstep(p / 0.42)
-            spindle_w = 1.0 - 0.75 * _smootherstep((p - 0.72) / 0.28)
+            r1, r2 = self._lobe_radii(i)
+            ex, ey = float(self._ax_x[i]), float(self._ax_y[i])
+            cx, cy = self._mother_cx[i] + shift * ex, self._mother_cy[i] + shift * ey
+            p, q = np.array([cx - d * ex, cy - d * ey]), np.array([cx + d * ex, cy + d * ey])
+            ra, rb = 0.86 * r1, 0.86 * r2
+        elif t.state[a] == ts.CELL and t.state[b] == ts.CELL:
+            p, q = np.array([t.x[a], t.y[a]]), np.array([t.x[b], t.y[b]])
+            ra, rb = (float(t.lift[c] * 0.86 * t.r_mit[c] + (1.0 - t.lift[c]) * 0.72 * t.r[c]) for c in (a, b))
         else:
-            s_a = _smootherstep(age_norm)
-            nuc_vis = 0.45 + 0.35 * s_a
-            nucl_vis = 0.12 + 0.33 * s_a
-            nuc_scale = 0.70 + 0.06 * s_a
-            d_nuc = (0.90 + 0.10 * s_a) * d
-            chrom_vis = 0.40 * (1.0 - _smootherstep(age_norm / 0.75))
-            anaphase = 1.0
-            spindle_w = 0.25 * (1.0 - _smootherstep(age_norm / 0.40))
-        d_ch = 0.045 * R + (max(0.36 * R, 0.86 * d) - 0.045 * R) * anaphase
-
-        # Reforming nuclei, posed exactly like the daughters' nuclei at FLATTENING onset
-        nuc = np.zeros_like(mask)
-        rim = np.zeros_like(mask)
-        chro = np.zeros_like(mask)
-        nucl = np.zeros_like(mask)
-        if nuc_vis > 0.01:
-            nx, ny, rot, nrx, nry = self._daughter_nuclei(i, furrow_x, furrow_y, d_nuc, nuc_scale)
-            nuc, rim, chro = ts.nucleus_fields(
-                *mask.shape, origin_x + x0 / scale, origin_y + y0 / scale, float(scale), nx, ny,
-                np.cos(rot).astype(f32), np.sin(rot).astype(f32), nrx.astype(f32), nry.astype(f32),
-                self._tissue.nuclear_outline(self._slot_daughters[i]), f32(nuc_vis), self._cytosol.chromatin(scale),
-            )
-            args = ts.nucleoli_args(
-                self._tissue.nucleolus_pose(self._slot_daughters[i]), nx, ny, rot, nrx, nry,
-                np.full(2, nucl_vis), np.zeros(2), origin_x + x0 / scale, origin_y + y0 / scale, scale,
-                self._focus_offset(),
-            )
-            ts.stamp_granules(nucl, np.zeros(mask.shape, np.int32), np.full(mask.shape, 9.0, f32), float(scale), *args)
-
-        u_sp = _smootherstep(p / 0.25)
-        spindle_len = (1.0 - u_sp) * (0.68 * R) + u_sp * max(0.52 * R, 1.02 * d)
-        w_eq = (1.0 - u_sp) * (0.42 * R) + u_sp * max(1.8, 0.72 * max(rr, self._scission_frac * R))
-        chrom, spindle = self._spindle_and_chromosomes(
-            i, s_rel, t, mask, R, d_ch, anaphase, 1.0, chrom_vis,
-            spindle_len, f32(w_eq) + np.abs(s_rel) * f32(0.42 * u_sp), spindle_w,
-        )
-        clear = np.minimum(f32(0.95), f32(0.80) * spindle + f32(0.80) * chrom)
-        gran = self._dividing_granules(
-            i, furrow_x, furrow_y, d, r_L, s_a, sdf_e, x0, y0, origin_x, origin_y, scale)
-        gran *= mask * (f32(1.0) - np.maximum(clear, np.minimum(f32(1.0), f32(2.5) * nuc)))
-        fine, coarse = self._lobe_textures(i, x0, y0, s_rel, origin_x, origin_y, scale, s_a)
-        er = (f32(0.62) * fine + f32(0.38) * coarse) * T * (f32(1.0) - np.minimum(f32(0.92), f32(1.7) * nuc))
-
-        depth = np.maximum(-sdf_e, f32(0.0))
-        cortex = np.exp(-depth * depth)
-        cell_opd = (
-            f32(ts.DOME_EDGE) + f32(ts.DOME_H) * T + f32(0.155) * cortex
-            + f32(0.10) * nuc + f32(0.075) * rim + f32(0.062) * er + f32(ts.CHROMATIN) * chro
-            + f32(_OPD_NUCLEOLUS) * nucl + f32(_OPD_GRANULE) * gran
-            + f32(_OPD_CHROMOSOME) * chrom + f32(0.05) * spindle
-        )
-        cell_abs = (
-            f32(0.035) * T + f32(0.13) * cortex + f32(0.05) * rim
-            + f32(0.10) * nucl + f32(0.08) * gran + f32(0.22) * chrom
-        )
-        cell_scat = (
-            f32(0.12) * T + f32(0.63) * cortex + f32(0.10) * rim
-            + f32(0.30) * nucl + f32(0.35) * gran + f32(0.40) * chrom
-        )
-
-        # Flemming midbody (builds up in late ingression, persists through abscission)
-        mb_w = 0.0
-        if ingressing and f < 0.55:
-            mb_w = _smootherstep((0.55 - f) / 0.35)
-        elif not ingressing:
-            mb_w = 1.0 - 0.72 * _smootherstep((age_norm - 0.30) / 0.70)
-        if mb_w > 0.01:
-            rr_mb = max(rr, self._scission_frac * R)
-            mb = np.exp(-(s_rel * s_rel * f32(1.0 / max(1.1, 0.064 * R) ** 2)
-                          + t2 * f32(1.0 / max(1.3, 0.85 * rr_mb) ** 2)))
-            cell_opd += f32(0.42 * mb_w) * mb
-            cell_abs += f32(0.25 * mb_w) * mb
-            cell_scat += f32(0.80 * mb_w) * mb
-
-        inv_m = f32(1.0) - mask
-        sl = (slice(y0, y1), slice(x0, x1))
-        opd[sl] = opd[sl] * inv_m + cell_opd * mask
-        absorb[sl] = absorb[sl] * inv_m + cell_abs * mask
-        scatter[sl] = scatter[sl] * inv_m + cell_scat * mask
-
-    def _local_patch(self, i: int, radius: float, origin_x, origin_y, scale, H, W):
-        """Pixel slice around slot ``i`` with spindle coordinates (along, across)."""
-        cx, cy = float(self._mother_cx[i]), float(self._mother_cy[i])
-        x0 = max(0, int(math.floor((cx - radius - origin_x) * scale)))
-        y0 = max(0, int(math.floor((cy - radius - origin_y) * scale)))
-        x1 = min(W, int(math.ceil((cx + radius - origin_x) * scale)))
-        y1 = min(H, int(math.ceil((cy + radius - origin_y) * scale)))
-        if x1 <= x0 + 1 or y1 <= y0 + 1:
             return None
-        f32 = np.float32
-        wx = (np.arange(x0, x1, dtype=f32) + f32(0.5)) * f32(1.0 / scale) + f32(origin_x - cx)
-        wy = (np.arange(y0, y1, dtype=f32) + f32(0.5)) * f32(1.0 / scale) + f32(origin_y - cy)
-        ax, ay = f32(self._ax_x[i]), f32(self._ax_y[i])
-        s_rel = wx[None, :] * ax + wy[:, None] * ay
-        t = wx[None, :] * -ay + wy[:, None] * ax
-        return (slice(y0, y1), slice(x0, x1)), s_rel, t
+        span = q - p
+        dist = float(np.hypot(*span)) + 1e-6
+        e = span / dist
+        if ra + rb > dist - 1.0:
+            ra = rb = 0.5 * (dist - 1.0)
+        vis = _smootherstep(br["age"] / 10.0)
+        cut = _smootherstep((br["age"] - br["cut"]) / 9.0)
+        # The slack thread sways a little, and straightens as the daughters pull away
+        sag = br["bend"] * R * (0.16 + 0.05 * math.sin(self._time / 7.0 + br["sway"][0])) * _smootherstep((br["age"] - 8.0) / 16.0)
+        twist = 0.05 * R * math.sin(self._time / 11.0 + br["sway"][1]) * _smootherstep((br["age"] - 8.0) / 16.0)
+        along = ra + (dist - ra - rb) * u
+        side = sag * np.sin(math.pi * u) + twist * np.sin(2.0 * math.pi * u)
+        path = p + along[:, None] * e + side[:, None] * np.array([-e[1], e[0]])
+        return path, vis, cut
+
+    # ──────────────────────────────────────────────────────────
+    # Transmitted light
+    # ──────────────────────────────────────────────────────────
 
     def _build_full_optical_fields(
         self, origin_x: float, origin_y: float, scale: float, H: int, W: int
     ) -> OpticalPathField:
         """Physical optical fields (OPD, absorption, scatter) of the whole viewport."""
         f32 = np.float32
-        geo = self._monolayer_geometry(origin_x, origin_y, scale, H, W)
-        opd, absorb, scatter = geo["opd"].copy(), geo["absorb"].copy(), geo["scatter"].copy()
-        gran, nucl, own = geo["gran"].copy(), geo["nucl"], geo["own"]
-        fields = (opd, absorb, scatter)
+        scene = self._scene(origin_x, origin_y, scale, H, W)
+        focus = self._focus_offset()
+        relative_blur = self._BLUR_PER_UM.get(self.current_objectiv, 0.1)
+        org = self._tissue.organelles
+        opd, own, edge = scene["opd"].copy(), scene["own"], scene["edge"]
+        nuc, gran, nucl, chrom, specks, dark = (np.zeros((H, W), f32) for _ in range(6))
 
-        for i in range(self.n_cells):
-            ph = int(self._phase[i])
-            R = float(self._R_equator[i])
-            if ph == self.PHASE_ROUNDING:
-                rp = _clip01(self._round_prog[i])
-                c = int(self._slot_cell[i])
-                self._draw_retraction_fibres(
-                    fields, own, i, [(float(self._mother_cx[i]), float(self._mother_cy[i]))],
-                    float(self._tissue.r[c]), _smootherstep((rp - 0.25) / 0.55), origin_x, origin_y, scale)
-                chrom_vis = _smootherstep((rp - 0.28) / 0.45)
-                spindle_w = _smootherstep((rp - 0.55) / 0.45)
-                patch = self._local_patch(i, 1.15 * R, origin_x, origin_y, scale, H, W)
-                if patch is None or chrom_vis <= 0.01:
-                    continue
-                sl, s_rel, t = patch
-                k = np.flatnonzero((geo["view"]["ids"] == c) & ~geo["view"]["lobe"])
-                mask = (own[sl] == (k[0] if len(k) else -2)).astype(f32)
-                chrom, spindle = self._spindle_and_chromosomes(
-                    i, s_rel, t, mask, R, 0.045 * R, 0.0, _smootherstep((rp - 0.45) / 0.55), chrom_vis,
-                    0.68 * R, f32(0.42 * R), spindle_w,
-                )
-                gran[sl] *= f32(1.0) - np.minimum(f32(0.95), f32(0.80) * spindle + f32(0.80) * chrom)
-                opd[sl] += f32(_OPD_CHROMOSOME) * chrom + f32(0.05) * spindle
-                absorb[sl] += f32(0.22) * chrom
-                scatter[sl] += f32(0.40) * chrom
-            elif ph == self.PHASE_FLATTENING:
-                fp = _clip01(self._flatten_prog[i])
-                pair = self._slot_daughters[i]
-                centres = [(float(self._tissue.x[k]), float(self._tissue.y[k])) for k in pair]
-                self._draw_retraction_fibres(
-                    fields, own, i, centres, float(self._tissue.r[pair].mean()),
-                    1.0 - _smootherstep(fp / 0.55), origin_x, origin_y, scale)
-                self._draw_tethers(fields, own, i, centres, fp, origin_x, origin_y, scale)
-                self._stamp_midbody_remnant(fields, centres, self._bridge_bend(i), R, 0.28 * (1.0 - _smootherstep(fp / 0.6)),
-                                            origin_x, origin_y, scale)
+        host, ext, table, form, spots = self._hosts(scene)
+        tf, tc, res = self._cytosol.still(scale)      # chromatin is far less mobile than the cytosol
+        sh.stamp_nuclei(opd, nuc, own, origin_x, origin_y, scale, table, form, tf, tc, f32(res))
+        og.stamp_nucleoli(nucl, own, table, spots, origin_x, origin_y, scale, focus, 2.2 * relative_blur)
+        view = origin_x, origin_y, scale, focus, relative_blur
+        dots = og.place_vesicles(org.ves, org.jig, org.ves_new, org.ves_from, host, ext, *view)
+        dots[:, 3] *= op.VESICLE_OPD
+        og.stamp_dots(gran, own, edge, dots)
+        pts, par = og.place_mitochondria(org.mito, org.worm, org.mito_new, org.mito_from, host, ext, *view)
+        par[:, 1] *= op.MITO_OPD
+        no_beads = np.zeros((0, 3), f32)
+        og.stamp_lines(gran, own, edge, pts, par, no_beads, 0.0)
 
-        opd += f32(_OPD_GRANULE) * gran + f32(_OPD_NUCLEOLUS) * nucl
-        absorb += f32(0.08) * gran + f32(0.10) * nucl
-        scatter += f32(0.35) * gran + f32(0.30) * nucl
+        for b in scene["bodies"]:
+            s = b["spindle"]
+            if s is None or s["vis"] < 0.01:
+                continue
+            i, g = b["slot"], b["g"]
+            seg, wid = self._chromosomes.segments(
+                i, s["R"], s["axis"], 0.92 * float(self._tissue.nuc_axes[self._slot_cell[i], 0]) * s["R"] * _FLAT_OVER_ROUND,
+                float(self._nebd_age[i]), self._time, s["anaphase"], s["dch"], s["compact"])
+            soft = 0.5 * self._blur_px(b["z"] - focus)
+            bd.stamp_chromosomes(chrom, own, np.array(b["gids"], np.int64), seg, wid, g[bd.G_CX], g[bd.G_CY],
+                                 origin_x, origin_y, scale, soft, 0.40 * s["vis"])
 
-        for i in range(self.n_cells):
-            if self._phase[i] in (self.PHASE_INGRESSION, self.PHASE_ABSCISSION):
-                self._stamp_dividing_cell(opd, absorb, scatter, own, i, origin_x, origin_y, scale, H, W)
+        pts, par, knots = self._threads(scene, origin_x, origin_y, scale)
+        og.stamp_lines(specks, scene["flat"], edge, pts, par, no_beads, 0.35)
+        og.stamp_dots(specks, own, edge, knots)
+        bright, absorbing = self._litter.dots(
+            origin_x, origin_y, W / scale, H / scale, scale, focus, 0.5 * relative_blur + 0.06)
+        bright[:, 3] *= 0.42
+        og.stamp_dots(specks, own, edge, bright)
+        absorbing[:, 3] *= 0.5
+        og.stamp_dots(dark, own, edge, absorbing)
 
-        for a in fields:
-            np.maximum(a, f32(0.0), out=a)
+        absorb, scatter = np.empty((H, W), f32), np.empty((H, W), f32)
+        op.compose(opd, scene["env"], nuc, own, edge, scene["tf"], scene["tc"], gran, nucl, chrom, scene["wall"],
+                   specks, dark, absorb, scatter)
+        scene.update(nucl=nucl, chrom=chrom, nuc=nuc)
         return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=float(scale))
-
-    @staticmethod
-    def _stamp_midbody_remnant(fields, centres, bend, R, weight, origin_x, origin_y, scale) -> None:
-        """Dense midbody remnant left between the respreading daughters."""
-        if weight <= 0.01:
-            return
-        H, W = fields[0].shape
-        dx, dy = centres[1][0] - centres[0][0], centres[1][1] - centres[0][1]
-        b = bend / max(math.hypot(dx, dy), 1e-6)
-        px = (0.5 * (centres[0][0] + centres[1][0]) - b * dy - origin_x) * scale
-        py = (0.5 * (centres[0][1] + centres[1][1]) + b * dx - origin_y) * scale
-        r = max(1.2, 0.064 * R) * scale
-        pad = int(math.ceil(3.0 * r)) + 2
-        x0, y0 = max(0, int(px) - pad), max(0, int(py) - pad)
-        x1, y1 = min(W, int(px) + pad + 1), min(H, int(py) + pad + 1)
-        if x1 <= x0 or y1 <= y0:
-            return
-        yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
-        env = np.exp(-((xx + 0.5 - px) ** 2 + (yy + 0.5 - py) ** 2) / (r * r)).astype(np.float32)
-        for a, amp in zip(fields, (0.42, 0.25, 0.80)):
-            a[y0:y1, x0:x1] += np.float32(amp * weight) * env
 
     def _render_transmitted_fields(self) -> OpticalPathField:
         """Return viewport-space physical OpticalPathField for unified condenser optics."""
         return self._build_full_optical_fields(*self._fov_transform())
+
+    def _illumination(self, mode: int, H: int, W: int) -> np.ndarray:
+        """Fixed pattern of lamp, condenser and dust for the current objective."""
+        key = (mode, int(self.current_objectiv), H, W)
+        if key not in self._light_cache:
+            self._light_cache[key] = self._light[mode]((H, W), key[1]).astype(np.float32)
+        return self._light_cache[key]
 
     def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
         """Render clean float32 viewport Myosin-II photon field without sCMOS read noise."""
@@ -1433,136 +1404,97 @@ class CleavageFurrowSim(SimBase):
     def _render_bf(
         self, origin_x: float, origin_y: float, scale: float, H: int, W: int
     ) -> np.ndarray:
-        """Nomarski DIC: interference of two images sheared along 45 deg.
-
-        Intensity follows the optical-path gradient along the shear axis (slopes
-        facing the upper left bright, lower right dark) and saturates where the
-        phase step approaches the fringe maximum.  DIC has no phase halo.
-        """
-        f32 = np.float32
+        """Nomarski DIC image of the whole viewport (see :func:`.optics.nomarski`)."""
         field = self._build_full_optical_fields(origin_x, origin_y, scale, H, W)
-        sqrt_s = math.sqrt(max(scale, 0.25))
-        opd = cv2.GaussianBlur(field.opd, (0, 0), max(0.32, 0.34 * sqrt_s))
+        root = math.sqrt(max(scale, 0.25))
+        opd = cv2.GaussianBlur(field.opd, (0, 0), self._PSF.get(self.current_objectiv, 0.6))
         # The weak broad term is the out-of-focus light from above / below the focal plane
-        opd += f32(0.35) * cv2.GaussianBlur(opd, (0, 0), max(1.2, 1.6 * sqrt_s))
-        absorb = cv2.GaussianBlur(field.absorb, (0, 0), max(0.45, 0.42 * sqrt_s))
-        gain = 0.7071 * 0.125 * _DIC_SHEAR * sqrt_s
-        shear = cv2.Sobel(opd, cv2.CV_32F, 1, 0, ksize=3, scale=gain)
-        shear += cv2.Sobel(opd, cv2.CV_32F, 0, 1, ksize=3, scale=gain)
-
-        yy = np.linspace(-1.0, 1.0, H, dtype=f32)[:, None]
-        xx = np.linspace(-1.0, 1.0, W, dtype=f32)[None, :]
-        img = np.tanh(shear) * f32(96.0) - absorb * f32(26.0)
-        img += f32(self._DIC_BG) + f32(self._bg_grad_x) * xx + f32(self._bg_grad_y) * yy
-        img *= vignette_map((H, W), 0.035, center=self._vig_center, clip=(0.86, 1.03))
-        return np.clip(img, 0.0, 255.0).astype(np.uint8)
-
-    def _ring_signal(self, i: int, s_rel: np.ndarray, t: np.ndarray, tex: np.ndarray, frac: float, R: float):
-        """Contractile ring seen edge-on: two tilted arcs, limb-brightened and beaded."""
-        f32 = np.float32
-        rr = max(frac * R, 0.8)
-        peak = self._myosin_peak_frac
-        env = (1.0 - frac) / max(1.0 - peak, 1e-6) if frac > peak else frac / max(peak, 1e-6)
-        amp = 88.0 + 185.0 * float(np.clip(env, 0.0, 1.0))
-        u2 = np.clip(t * f32(1.0 / rr), f32(-0.995), f32(0.995)) ** 2
-        arc = f32(float(self._ring_tilt[i]) * rr) * np.sqrt(f32(1.0) - u2)
-        inv_sig2 = f32(1.0 / (max(1.25, 0.078 * R) ** 2))
-        ring = f32(0.66) * np.exp(-((s_rel - arc) ** 2) * inv_sig2) + f32(0.40) * np.exp(-((s_rel + arc) ** 2) * inv_sig2)
-        tip = np.clip(f32(0.5) - (np.abs(t) - f32(rr)) * f32(1.0 / 1.3), f32(0.0), f32(1.0))
-        bead = np.clip(
-            f32(0.86)
-            + f32(0.16) * np.sin(t * self._bead_f1[i] + self._bead_p1[i])
-            + f32(0.11) * np.cos(t * self._bead_f2[i] + self._bead_p2[i])
-            + f32(0.18) * tex,
-            f32(0.55), f32(1.48),
-        )
-        return f32(amp) * ring * tip * tip * (f32(3.0) - f32(2.0) * tip) * (f32(0.84) + f32(0.42) * u2 * u2) * bead
+        broad = cv2.GaussianBlur(opd, (0, 0), max(1.2, 1.6 * root))
+        absorb = cv2.GaussianBlur(field.absorb, (0, 0), max(0.45, 0.42 * root))
+        tie = 26.0 * float(np.tanh(self._focus_offset() / 3.0))
+        img = op.nomarski(opd, broad, absorb, op.DIC_SHEAR * root, tie, self._illumination(0, H, W))
+        return img.astype(np.uint8)
 
     def _render_myosin(
         self, origin_x: float, origin_y: float, scale: float, H: int, W: int
     ) -> np.ndarray:
-        """Myosin-II-mRFP: junctional belts of the layer, mitotic cortex, contractile ring."""
+        """Myosin-II-mRFP: belts and stress fibres of the layer, mitotic cortex, contractile ring."""
         f32 = np.float32
-        geo = self._monolayer_geometry(origin_x, origin_y, scale, H, W)
-        tis = self._tissue
-        sig = np.zeros((H, W), dtype=f32)
+        scene = self._scene(origin_x, origin_y, scale, H, W)
+        t, v = self._tissue, scene["view"]
+        ids = v["ids"]
+        expr = t.myosin[ids]
+        flat = np.where(v["lobe"], 0.0, 1.0 - t.lift[ids])
+        focus = self._focus_offset()
+        # Blebbistatin takes myosin off the filaments: belts and fibres dim, the pool brightens
+        tone = float(np.clip(self._contractility, 0.0, 1.0))
+        sig = np.zeros((H, W), f32)
+        belt = (13.0 + 24.0 * np.sin(np.pi * t.extrude[ids])) * expr * flat * (0.45 + 0.55 * tone)
+        op.myosin_sheet(sig, scene["flat"], scene["edge"], scene["env"], scene["tf"], scene["tc"],
+                        belt.astype(f32), ((8.0 + 3.0 * (1.0 - tone)) * expr * flat).astype(f32), f32(max(1.05, 0.8 / scale)))
+        single = np.flatnonzero(~v["lobe"])
+        weight = 13.0 * expr[single] * flat[single] ** 2 * (0.12 + 0.88 * tone)
+        pts, par, beads = t.fibres.lines(ids[single], single.astype(np.float32), weight, origin_x, origin_y, scale)
+        og.stamp_lines(sig, scene["flat"], scene["edge"], pts, par, beads, 0.0)
+        sigma = self._blur_px(focus)
+        if sigma >= 0.3:
+            sig = fast_blur(sig, sigma)
 
-        # Interphase cells carry a faint junctional belt; the mitotic cortex is ~5x brighter
-        cort = np.full(tis.cap, 9.0)
-        cyto = np.full(tis.cap, 4.0)
-        out = tis.extrude > 0.0
-        cort[out] += 24.0 * np.sin(np.pi * tis.extrude[out])
-        for i in range(self.n_cells):
-            ph = int(self._phase[i])
-            if ph == self.PHASE_ROUNDING:
-                re = _smootherstep(float(self._round_prog[i]))
-                c = int(self._slot_cell[i])
-                cort[c], cyto[c] = 9.0 + 39.0 * re, 4.0 + 10.0 * re
-            elif ph == self.PHASE_FLATTENING:
-                fe = _smootherstep(float(self._flatten_prog[i]))
-                cort[self._slot_daughters[i]] = 30.0 - 21.0 * fe
-                cyto[self._slot_daughters[i]] = 8.5 - 4.5 * fe
-        ids = geo["view"]["ids"]
-        expr = tis.myosin[ids]
-        width = np.maximum(1.15 + 0.35 * geo["view"]["mh"], 0.9 / scale)
-        ts.raster_myosin(
-            sig, geo["own"], geo["edge"], geo["body"], geo["tf"], geo["tc"],
-            (cort[ids] * expr).astype(f32), (cyto[ids] * expr).astype(f32), width.astype(f32),
-        )
+        for b in scene["bodies"]:
+            self._add_body_myosin(sig, b, scene, scale, tone)
 
-        for i in range(self.n_cells):
-            ph = int(self._phase[i])
-            expr_i = float(tis.myosin[self._slot_cell[i]])
-            if ph == self.PHASE_ROUNDING:
-                eq_w = _smootherstep((float(self._round_prog[i]) - 0.65) / 0.35)
-                patch = self._local_patch(i, 1.15 * float(self._R_equator[i]), origin_x, origin_y, scale, H, W)
-                if patch is not None and eq_w > 0.01:
-                    sl, s_rel, t = patch
-                    sig[sl] += f32(eq_w * expr_i) * self._ring_signal(
-                        i, s_rel, t, geo["tf"][sl], self._ring_initial_frac, float(self._R_equator[i]))
-                continue
-            if ph not in (self.PHASE_INGRESSION, self.PHASE_ABSCISSION):
-                continue
-            res = self._dividing_cell_sdf(i, origin_x, origin_y, scale, H, W, need_blebs=False)
-            if res is None:
-                continue
-            (
-                x0, y0, x1, y1,
-                _fx, _fy, s_rel, t, t2, sdf_e, mask, T,
-                R, _rr, _r_L, _d, f, p, age_norm,
-            ) = res
-            ingressing = ph == self.PHASE_INGRESSION
-            s_a = 0.0 if ingressing else _smootherstep(age_norm)
-            fine, coarse = self._lobe_textures(i, x0, y0, s_rel, origin_x, origin_y, scale, s_a)
-            a = np.maximum(-sdf_e, f32(0.0)) * f32(1.0 / max(1.5, 0.9 / scale))
-            belt = np.exp(-a * a) * mask
-            belt *= np.clip(f32(0.74) + f32(0.34) * fine + f32(0.20) * coarse, f32(0.32), f32(1.75))
-            pool = np.clip(
-                f32(0.75) + f32(0.28) * coarse + f32(0.55) * np.maximum(fine - f32(0.35), f32(0.0)),
-                f32(0.35), f32(2.15),
-            )
-            if ingressing:
-                # Cortical flow piles myosin up on the shoulders of the furrow
-                sh_on = _smootherstep(p / 0.20) * (1.0 - _smootherstep((p - 0.80) / 0.20))
-                sh = np.maximum(f32(0.0), f32(1.0) - s_rel * s_rel * f32(0.38 / (0.38 * R) ** 2))
-                belt *= f32(1.0) + f32(0.62 * sh_on) * sh * sh
-                ring = self._ring_signal(i, s_rel, t, fine, f, R)
-            else:
-                ring = f32(1.0 - _smootherstep(age_norm / 0.45)) * self._ring_signal(
-                    i, s_rel, t, fine, self._scission_frac, R)
-                mb = _smootherstep(age_norm / 0.25) * (1.0 - _smootherstep((age_norm - 0.30) / 0.70))
-                ring += f32(72.0 * mb) * np.exp(-(s_rel * s_rel + t2) * f32(1.0 / max(1.3, 0.068 * R) ** 2))
-            sig[y0:y1, x0:x1] += f32(expr_i) * (
-                f32(48.0 - 18.0 * s_a) * belt + f32(14.0 - 5.5 * s_a) * T * pool + ring
-            )
-
+        sig = cv2.GaussianBlur(sig, (0, 0), 1.15 * self._PSF.get(self.current_objectiv, 0.6))
         # Widefield out-of-focus haze, camera offset, soft full-well roll-off
-        sig += f32(0.22) * fast_blur(sig, 4.4 * scale) + f32(0.08) * fast_blur(sig, 10.5 * scale)
-        sig *= vignette_map((H, W), 0.04, center=self._vig_center, clip=(0.82, 1.03))
+        sig += f32(0.20) * fast_blur(sig, 4.4 * scale) + f32(0.10) * fast_blur(sig, 12.0 * scale)
+        sig *= self._illumination(1, H, W)
         sig += f32(4.5)
         over = np.maximum(sig - f32(238.0), f32(0.0))
         sig = np.minimum(sig, f32(238.0)) + f32(16.0) * (f32(1.0) - np.exp(-over / f32(24.0)))
         return np.clip(sig, 0.0, 255.0).astype(np.uint8)
+
+    def _add_body_myosin(self, sig: np.ndarray, b: dict, scene: dict, scale: float, tone: float) -> None:
+        """Myosin of one raised body: cortex, equatorial band and ring."""
+        t = self._tissue
+        i, c, g = b["slot"], b["cell"], b["g"]
+        lift = b["lift"]
+        R = max(g[bd.G_R1], 1.0)
+        cortex, pool, band, polar, width = 58.0, 15.0, 0.0, 0.0, 0.5 * R
+        ring = ring_r = 0.0
+        ring_w = 0.08 * R
+        if c < 0:                          # dead cells: dim, diffuse autofluorescence
+            cortex, pool, expr = 10.0, 26.0, b["weight"]
+        else:
+            expr = float(t.myosin[c])
+        if i >= 0 and self._phase[i] in (self.PHASE_INGRESSION, self.PHASE_ABSCISSION):
+            R = float(self._R_equator[i])
+            if self._phase[i] == self.PHASE_INGRESSION:
+                f, p = self._ingression_progress(i)
+                late = 0.0
+            else:
+                f, p = self._scission_frac, 1.0
+                late = _smootherstep(float(self._scission_age[i]) / (0.5 * self._ABSCISSION_DUR))
+            # Anaphase: the equator is enriched in a broad zone and the poles are cleared,
+            # then the zone narrows into the ring
+            focusing = _smootherstep(p / 0.32)
+            band = 1.5 * _smootherstep(p / 0.10) * (1.0 - 0.8 * _smootherstep((p - 0.7) / 0.3))
+            polar = 0.42 * _smootherstep(p / 0.15) * (1.0 - late)
+            width = R * (0.62 - 0.30 * focusing)
+            peak = self._myosin_peak_frac
+            env = (1.0 - f) / max(1.0 - peak, 1e-6) if f > peak else f / max(peak, 1e-6)
+            ring = (80.0 + 185.0 * _clip01(env)) * _smootherstep(p / 0.26) * (1.0 - late) * (0.35 + 0.65 * tone)
+            ring_r = max(f * R, 0.8)
+            ring_w = max(1.15, R * (0.066 + 0.24 * (1.0 - focusing)))
+        elif i >= 0 and self._phase[i] == self.PHASE_FLATTENING:
+            cortex = 48.0
+        x0, y0, x1, y1 = b["box"]
+        patch = np.empty((y1 - y0, x1 - x0), np.float32)
+        tilt = float(self._ring_tilt[i]) if i >= 0 else 0.1
+        phase = float(self._ring_phase[i]) if i >= 0 else 0.0
+        bd.body_myosin(patch, b["sdf"], x0, y0, *b["at"], g, cortex * (0.5 + 0.5 * tone), pool, lift, band, polar, width,
+                       ring, ring_r, ring_w, tilt, phase, scene["tf"], scene["tc"])
+        if b["sigma"] >= 0.3:
+            patch = fast_blur(patch, b["sigma"])
+        sig[y0:y1, x0:x1] += np.float32(expr) * patch
 
     # ──────────────────────────────────────────────────────────
     # Ground-truth API
