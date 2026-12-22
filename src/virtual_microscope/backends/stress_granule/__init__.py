@@ -39,7 +39,7 @@ BACKEND_INFO = {
         "n_cells": "Number of cells (default 40)",
         "formation_rate": "Stress granule formation rate (default 0.42)",
         "dissolution_rate": "Stress granule dissolution rate on washout/37C recovery (default 0.09)",
-        "max_foci_per_cell": "Saturation cap per cell (default 28)",
+        "max_foci_per_cell": "Saturation cap per cell (default 36)",
     },
 }
 
@@ -53,7 +53,7 @@ def create_sim(
     n_cells=40,
     seed=42,
     foci_radius_range=(2.0, 4.0),
-    max_foci_per_cell=28,
+    max_foci_per_cell=36,
     formation_rate=0.42,
     dissolution_rate=0.09,
     heterogeneity=0.32,
@@ -62,42 +62,25 @@ def create_sim(
     internal_scale=4,
 ) -> StressGranuleSim:
     """Create a StressGranuleSim for crisp 60x G3BP1-GFP stress granule imaging."""
-    sim = StressGranuleSim(
+    return StressGranuleSim(
         n_cells=n_cells,
         width=width,
         height=height,
-        viewport_width=512,
-        viewport_height=512,
         seed=seed,
-        jitter=0.65,
-        nucleus_fraction=0.33,
         internal_scale=internal_scale,
-        textured_nuclei=True,
-    )
-    sim._sg_init_kwargs = {
-        "foci_radius_range": foci_radius_range,
-        "max_foci_per_cell": max_foci_per_cell,
-        "formation_rate": formation_rate,
-        "dissolution_rate": dissolution_rate,
-        "heterogeneity": heterogeneity,
-    }
-    sim.enable_stress_granules(
-        core=None,
         foci_radius_range=foci_radius_range,
         max_foci_per_cell=max_foci_per_cell,
         formation_rate=formation_rate,
         dissolution_rate=dissolution_rate,
         heterogeneity=heterogeneity,
-        baseline_foci=0,
     )
-    return sim
 
 
 def setup_stress_granule(
     n_cells=40,
     seed=42,
     foci_radius_range=(2.0, 4.0),
-    max_foci_per_cell=28,
+    max_foci_per_cell=36,
     formation_rate=0.42,
     dissolution_rate=0.09,
     heterogeneity=0.32,
