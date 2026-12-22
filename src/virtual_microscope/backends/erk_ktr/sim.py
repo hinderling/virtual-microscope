@@ -1,6 +1,6 @@
 """OptoErkSim: multi-well optoFGFR + ERK-KTR translocation biosensor backend.
 
-Vertex-model crawling cells (Numba-accelerated physics, see ``cells.py``)
+Crawling cells with substrate-fixed adhesions (Numba, see ``cells.py``)
 carrying an optogenetic receptor (optoFGFR-mVenus), an ERK kinase
 translocation reporter (ERK-KTR-mScarlet3), and a nuclear marker
 (H2B-miRFP670), grown inside rounded-square multi-well slides.
@@ -26,18 +26,9 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from .cells import (
-    SIG_MOTILITY,
-    OptogeneticCell,
-    build_grid,
-    conform_membranes,
-    resolve_all_collisions,
-    update_all_cells_parallel,
-    update_signalling,
-    well_sdf,
-)
+from .cells import OptogeneticCell, Population, well_sdf
 from .optics import Optics, blur
-from .render import CellRenderer
+from .render import CellRenderer, ZernikeEngine
 from virtual_microscope.base import ModularOpticsMixin
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
@@ -170,6 +161,7 @@ class OptoErkSim(ModularOpticsMixin):
 
         # Device-facing state
         self.state_devices: dict = {}
+        self._draw_walls = True
         self.stage = np.zeros(2, dtype=np.float64)  # um; (0, 0) = centre of well 0
         self.focal_plane = 0.0
         self.mode = 0
@@ -187,9 +179,7 @@ class OptoErkSim(ModularOpticsMixin):
                 drng.uniform(1.0, 3.0, n_debris),
             ]
         )
-        self.renderer = CellRenderer(
-            self.wells, self.well_half, self.corner_radius, debris=debris
-        )
+        self._debris = debris
 
         # Per-channel optics (diffraction-limited PSF matched to sensor noise)
         fluo = dict(
@@ -227,10 +217,7 @@ class OptoErkSim(ModularOpticsMixin):
             SampleFluorophore("ktr", 4, "mScarlet3"),
         ]
 
-        self._cells = self._create_cells()
-        self._resolve_initial_overlaps()
-        self._init_arrays()
-        self._step_count = 0
+        self._populate()
 
     # ── Geometry & Bridge Sync ──────────────────────────────────────────
 
@@ -241,8 +228,8 @@ class OptoErkSim(ModularOpticsMixin):
     def set_well_boundary(self, boundary) -> None:
         """Attach an external wellplate boundary and suppress duplicate internal walls."""
         self._well_boundary = boundary
-        if getattr(boundary, "render_walls", True) and hasattr(self, "renderer"):
-            self.renderer.draw_walls = False
+        if getattr(boundary, "render_walls", True):
+            self._draw_walls = self.renderer.draw_walls = False
 
     @property
     def pixel_size_um(self) -> float:
@@ -334,218 +321,48 @@ class OptoErkSim(ModularOpticsMixin):
         self.stage[0] = cx
         self.stage[1] = cy
 
-    # ── Population Setup ────────────────────────────────────────────────
+    # ── Population ──────────────────────────────────────────────────────
 
-    def _create_cells(self) -> list[OptogeneticCell]:
-        return [
-            OptogeneticCell(
-                self.base_radius,
-                vertices=32,
-                seed=self._rng.randint(0, 10000),
-            )
-            for _ in range(self.n_cells)
-        ]
-
-    def _resolve_initial_overlaps(
-        self, min_gap: float = 2.0, max_attempts: int = 500
-    ) -> None:
-        """Rejection-sample positions inside each well without overlaps."""
-        self.cell_well = np.repeat(np.arange(self.n_wells), self.cells_per_well)
-        placed = np.empty((self.n_cells, 2), dtype=np.float64)
-        placed_r = np.empty(self.n_cells, dtype=np.float64)
-        n_placed = 0
-        for cell, w in zip(self._cells, self.cell_well):
-            cx, cy = self.wells[w]
-            lim = self.well_half - cell.base_r - min_gap
-            cand = np.array([cx, cy], dtype=np.float64)
-            for _ in range(max_attempts):
-                cand = np.array(
-                    [
-                        cx + self._rng.uniform(-lim, lim),
-                        cy + self._rng.uniform(-lim, lim),
-                    ]
-                )
-                if self.well_distance(cand[0], cand[1], w) > -(cell.base_r + min_gap):
-                    continue
-                if n_placed == 0:
-                    break
-                d = cand - placed[:n_placed]
-                if np.all(
-                    np.hypot(d[:, 0], d[:, 1])
-                    >= cell.base_r + placed_r[:n_placed] + min_gap
-                ):
-                    break
-            cell.center = cand
-            placed[n_placed] = cand
-            placed_r[n_placed] = cell.base_r
-            n_placed += 1
-
-    def _init_arrays(self) -> None:
-        """Population arrays; each cell holds views into its own row."""
+    def _populate(self) -> None:
+        """Seed the wells with cells that have already been crawling for a while."""
         n = self.n_cells
-        nv = len(self._cells[0].r)
-        self.centers = np.zeros((n, 2))
-        self.velocities = np.zeros((n, 2))
-        self.radii = np.zeros((n, nv))
-        self.rest_radii = np.zeros((n, nv))
-        self.adhesions = np.zeros((n, nv))
-        self.polarities = np.zeros(n)
-        self.motions = np.zeros((n, 2))
-        self.drives = np.zeros(n)
-        self._pushes = np.zeros((n, 2))
+        seeds = np.array([self._rng.randint(0, 10000) for _ in range(n)])
+        base_r = self.base_radius * self._rng.uniform(0.76, 1.24, n)
+        self.cell_well = np.repeat(np.arange(self.n_wells), self.cells_per_well)
+        self.population = pop = Population(
+            self._seed_positions(base_r), seeds, base_r, self.base_radius, self.cell_well,
+            self.wells, self.well_half, self.corner_radius, self._seed,
+        )
+        # The population owns these arrays and updates them in place
+        self.centers, self.velocities, self.radii = pop.centers, pop.velocities, pop.radii
+        self.signals, self.angles = pop.signals, pop.angles
+        self._cells = [OptogeneticCell(pop, i) for i in range(n)]
+        self.renderer = CellRenderer(pop, debris=self._debris)
+        self.renderer.draw_walls = self._draw_walls
         self.time = 0.0
-        self.signals = np.zeros((n, 5))
-        self._sig_rng = np.random.default_rng(self._seed + 500)
-        self.golgi_dirs = np.zeros((n, 2))
-        self.fibre_xy = np.zeros((0, 2))
-        self.fibre_cell = np.zeros(0, dtype=int)
-        self.fibre_age = np.zeros(0)
-        self.fibre_cooldown = np.zeros(n)
-        self.renderer.fibres = (self.fibre_xy, self.fibre_cell, self.fibre_age)
-        n_fronts = len(self._cells[0].front_ttl)
-        self.front_angs = np.zeros((n, n_fronts))
-        self.front_ttls = np.zeros((n, n_fronts))
-        self.base_radii = np.zeros(n)
-        self.areas = np.zeros(n)
-        self.angles = np.linspace(0, 2 * np.pi, nv, endpoint=False)
-        for i, c in enumerate(self._cells):
-            self.centers[i] = c.center
-            self.velocities[i] = c.vel
-            self.radii[i] = c.r
-            self.rest_radii[i] = c.rest_r
-            self.adhesions[i] = c.adhesion
-            self.polarities[i] = c.polarity[0]
-            self.motions[i] = c.motion
-            self.front_angs[i] = c.front_ang
-            self.front_ttls[i] = c.front_ttl
-            self.base_radii[i] = c.base_r
-            self.areas[i] = c.area0
-            c.center = self.centers[i]
-            c.vel = self.velocities[i]
-            c.r = self.radii[i]
-            c.rest_r = self.rest_radii[i]
-            c.adhesion = self.adhesions[i]
-            c.polarity = self.polarities[i : i + 1]
-            c.motion = self.motions[i]
-            c.front_ang = self.front_angs[i]
-            c.front_ttl = self.front_ttls[i]
-            self.golgi_dirs[i] = (np.cos(c.polarity[0]), np.sin(c.polarity[0]))
-            c.golgi_dir = self.golgi_dirs[i]
-            self.signals[i] = c._sig
-            c._sig = self.signals[i]
-            c.angles = self.angles
+        self._step_count = 0
 
-    # ── Physics ─────────────────────────────────────────────────────────
-
-    FIBRE_LIFE = 8.0
-    FIBRE_MAX_UM = 22.0
-    FIBRE_COOLDOWN = 1.5
-
-    def _update_fibres(self, adh_before: np.ndarray, dt: float) -> None:
-        self.fibre_age += dt
-        self.fibre_cooldown -= dt
-        speed = np.hypot(self.motions[:, 0], self.motions[:, 1])
-        back = np.arctan2(-self.motions[:, 1], -self.motions[:, 0])
-        rear = np.cos(self.angles[None, :] - back[:, None])
-        new = (
-            (adh_before > 0)
-            & (self.adhesions <= 0)
-            & (rear > 0.8)
-            & (speed[:, None] > 0.3)
-            & (self.fibre_cooldown[:, None] <= 0)
-        )
-        ci = np.flatnonzero(new.any(axis=1))
-        if len(ci):
-            vi = np.argmax(np.where(new[ci], rear[ci], -2.0), axis=1)
-            a = self.angles[vi]
-            pts = self.centers[ci] + self.radii[ci, vi, None] * np.column_stack(
-                [np.cos(a), np.sin(a)]
-            )
-            self.fibre_xy = np.vstack([self.fibre_xy, pts])
-            self.fibre_cell = np.concatenate([self.fibre_cell, ci])
-            self.fibre_age = np.concatenate([self.fibre_age, np.zeros(len(ci))])
-            self.fibre_cooldown[ci] = self.FIBRE_COOLDOWN
-        if len(self.fibre_age):
-            c = self.fibre_cell
-            vx = self.centers[c, 0, None] + self.radii[c] * np.cos(self.angles)
-            vy = self.centers[c, 1, None] + self.radii[c] * np.sin(self.angles)
-            d = np.hypot(vx - self.fibre_xy[:, :1], vy - self.fibre_xy[:, 1:]).min(1)
-            keep = (self.fibre_age < self.FIBRE_LIFE) & (d < self.FIBRE_MAX_UM)
-            if not keep.all():
-                self.fibre_xy = self.fibre_xy[keep]
-                self.fibre_cell = self.fibre_cell[keep]
-                self.fibre_age = self.fibre_age[keep]
-        self.renderer.fibres = (
-            self.fibre_xy,
-            self.fibre_cell,
-            self.fibre_age / self.FIBRE_LIFE,
-        )
+    def _seed_positions(self, base_r: np.ndarray, min_gap: float = 2.0, max_attempts: int = 500) -> np.ndarray:
+        """Rejection-sample positions inside each well without overlaps."""
+        placed = np.empty((self.n_cells, 2), dtype=np.float64)
+        for i, (radius, w) in enumerate(zip(base_r, self.cell_well)):
+            lim = self.well_half - radius - min_gap
+            cand = self.wells[w]
+            for _ in range(max_attempts):
+                cand = self.wells[w] + self._rng.uniform(-lim, lim, 2)
+                if self.well_distance(cand[0], cand[1], w) > -(radius + min_gap):
+                    continue
+                d = cand - placed[:i]
+                if np.all(np.hypot(d[:, 0], d[:, 1]) >= radius + base_r[:i] + min_gap):
+                    break
+            placed[i] = cand
+        return placed
 
     def step(self, dt: float = 0.05) -> None:
-        """Advance cell mechanics, collisions, retraction fibres, and ERK signalling."""
+        """Advance crawling, contacts, retraction fibres and ERK signalling."""
         self.time += dt
-        adh_before = self.adhesions.copy()
-        update_all_cells_parallel(
-            self.centers,
-            self.velocities,
-            self.radii,
-            self.rest_radii,
-            self.adhesions,
-            self.polarities,
-            self.motions,
-            self.front_angs,
-            self.front_ttls,
-            self.angles,
-            self.base_radii,
-            self.areas,
-            self.drives,
-            self.cell_well,
-            self.wells,
-            self.well_half,
-            self.corner_radius,
-            dt,
-            step_count=self._step_count,
-        )
         self._step_count += 1
-
-        snapshot = self.radii.copy()
-        size = 2.0 * float(snapshot.max()) + 2.0
-        grid = build_grid(self.centers, size)
-        conform_membranes(
-            self.centers,
-            snapshot,
-            self.radii,
-            self.rest_radii,
-            self.base_radii,
-            self.angles,
-            self.cell_well,
-            self._pushes,
-            dt,
-            *grid,
-        )
-        self.centers += self._pushes
-        resolve_all_collisions(
-            self.centers,
-            self.velocities,
-            self.radii,
-            self.base_radii,
-            self.cell_well,
-            self.wells,
-            self.well_half,
-            self.corner_radius,
-            *grid,
-        )
-
-        u = np.column_stack([np.cos(self.polarities), np.sin(self.polarities)])
-        self.golgi_dirs += (u - self.golgi_dirs) * min(1.0, dt / 40.0)
-        self.golgi_dirs /= np.maximum(
-            np.hypot(self.golgi_dirs[:, 0], self.golgi_dirs[:, 1]), 1e-9
-        )[:, None]
-        self._update_fibres(adh_before, dt)
-        update_signalling(
-            self.signals, dt, self._sig_rng.standard_normal(self.n_cells)
-        )
-        self.drives[:] = self.signals[:, SIG_MOTILITY]
+        self.population.step(dt)
 
     # ── Optogenetic Stimulation ─────────────────────────────────────────
 
@@ -651,6 +468,11 @@ class OptoErkSim(ModularOpticsMixin):
 
     # ── Modular Rig Optics (Transmitted Condenser & FPbase Spectral) ────
 
+    def _get_transmitted_engine(self):
+        if self._transmitted_engine is None:
+            self._transmitted_engine = ZernikeEngine(int(self._seed) + 7001, self)
+        return self._transmitted_engine
+
     def _get_modular_viewport_shape(self) -> tuple[int, int]:
         """Return binned ``(H, W)`` sensor frame shape."""
         b = max(1, int(self.binning))
@@ -684,9 +506,7 @@ class OptoErkSim(ModularOpticsMixin):
         cached = self._tx_fields_cache
         if cached is not None and cached[0] == cache_key:
             return cached[1]
-        fields = self.renderer.render_transmitted_fields(
-            self._cells, origin, eff_scale, out_shape, sim_time=self.time
-        )
+        fields = self.renderer.transmitted_fields(origin, eff_scale, out_shape, self.time)
         self._tx_fields_cache = (cache_key, fields)
         return fields
 
@@ -696,10 +516,10 @@ class OptoErkSim(ModularOpticsMixin):
         shape = (self.sensor_size // b, self.sensor_size // b)
         scale = self.scale / b
         raw = self.renderer.render(
-            self._cells, mode_id, self.view_origin, scale, shape, sim_time=self.time
+            mode_id, self.view_origin, scale, shape, self.time
         )
         return np.maximum(
-            raw.astype(np.float32) - np.float32(self.renderer.FLUO_BG),
+            raw - np.float32(self.renderer.FLUO_BG),
             np.float32(0.0),
         )
 
@@ -744,9 +564,9 @@ class OptoErkSim(ModularOpticsMixin):
         shape = (out, out)
         scale = self.scale / b
         faint = self.renderer.render(
-            self._cells, 0, self.view_origin, scale, shape, sim_time=self.time
+            0, self.view_origin, scale, shape, self.time
         )
-        view = faint.astype(np.float32) * 0.05
+        view = faint * 0.05
         if mask is not None:
             proj = self.slm_on_sensor(mask)
             if proj.shape != shape:
@@ -812,7 +632,7 @@ class OptoErkSim(ModularOpticsMixin):
         shape = (out, out)
         scale = self.scale / b
         view = self.renderer.render(
-            self._cells, self.mode, self.view_origin, scale, shape, sim_time=self.time
+            self.mode, self.view_origin, scale, shape, self.time
         )
         return self._optics[self.mode].apply(
             view,
@@ -859,10 +679,7 @@ class OptoErkSim(ModularOpticsMixin):
                 _bm.GLOBAL_BRIDGE._current_slm_mask = None
         except Exception:
             pass
-        self._cells = self._create_cells()
-        self._resolve_initial_overlaps()
-        self._init_arrays()
-        self._step_count = 0
+        self._populate()
 
     reset_sample = reset
 
