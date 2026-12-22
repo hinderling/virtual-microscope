@@ -362,7 +362,8 @@ class SpheroidSim(SimBase):
         nucv = np.where(young, smooth((t.ts - T_SEP) / (0.6 * T_RESPREAD)), nucv)
         starving = smooth((t.depth - 0.75 * t.prolif_depth) / max(t.viable_depth - 0.6 * t.prolif_depth, 1.0))
         leak = np.where(dead, 1.0 - smooth(td / np.where(t.apop, 11.0, 7.0)), 1.0)
-        cal = 98.0 * t.cal0 * (1.0 - 0.50 * starving) * (1.0 + 0.22 * mitotic) * leak
+        cal = 104.0 * t.cal0 * (1.0 - 0.50 * starving) * (1.0 + 0.50 * mitotic)    # a round cell is a thick cell
+        cal = cal / np.sqrt(1.0 + (cal / 250.0) ** 2) * leak
         pi = np.where(dead, smooth((td - 3.0) / 9.0) * (1.0 - gone), 0.0) * t.pi0
         spread = np.where(dead, smooth((td - 12.0) / np.where(t.apop, 40.0, 110.0)) * np.where(t.apop, 0.25 + 0.75 * t.crumble, 0.55 * t.crumble), 0.0)
 
@@ -372,6 +373,8 @@ class SpheroidSim(SimBase):
         self._spec = dict(
             R=R.astype(f32), t=f32(t.clock), n=t.n,
             pos=(t.pos @ R.T).astype(f32), M=M.astype(f32), rad=rad.astype(f32), reach=reach.astype(f32),
+            # How far the outline can reach, bent contacts and blebs included; packed cells need less
+            zone=(rad + reach + 1.6 + 2.0 * smooth(3.0 * np.maximum(t.expo, rnd)) + 1.6 * bleb).astype(f32),
             bleb=bleb.astype(f32), sis=t.sis.astype(np.int32),
             link=np.where(t.sis >= 0, smooth((t.ts - 0.35 * T_SEP) / (0.75 * T_SEP)), 1.0).astype(f32),
             alpha=((1.0 - loose) * (1.0 - 0.85 * gone)).astype(f32),
@@ -383,13 +386,13 @@ class SpheroidSim(SimBase):
             noff=((t.noff * rad[:, None]) @ R.T).astype(f32),
             nrad=(t.nrad * rad).astype(f32), nucv=(nucv * leak).astype(f32), plate=plate.astype(f32),
             axis=(t.axis @ R.T).astype(f32),
-            sep=np.where(young, 0.0, 0.0).astype(f32),
+            sep=np.where(young, 2.1 * smooth(t.ts / (0.45 * T_SEP)), 0.0).astype(f32),
             pi=pi.astype(f32), spread=spread.astype(f32),
             pin=(np.where(t.apop, 0.44, 0.54) * (t.nrad / 0.6) * (0.55 + 0.45 * t.pi0) * 0.5 * t.spacing * (1.0 + 0.25 * gone)).astype(f32),
             frag=np.einsum("ij,nkj->nki", R, t.frag).astype(f32), fsize=t.fsize.astype(f32),
             seed=((t.seed % 6007) * 0.0107).astype(f32),
             mu0=MU_LIVE,
-            mu=np.where(dead, MU_LIVE + 0.0230 * smooth(td / 25.0) * (1.0 - 0.7 * gone), MU_LIVE).astype(f32),
+            mu=np.where(dead, MU_LIVE + 0.0150 * smooth(td / 25.0) * (1.0 - 0.7 * gone), MU_LIVE).astype(f32),
             dead=dead,
         )
         b = t.bits
@@ -550,9 +553,8 @@ class SpheroidSim(SimBase):
         g2 = gx * gx + gy * gy
         # Steep flanks bend light out of the objective's aperture
         lost = blur(0.34 * g2 / (g2 + 7.0), (2.0 + 0.30 * v.tan * abs(z0)) / px)
-        fade = np.exp(-maps["path"] * (1.0 / 75.0))
-        coarse = coarse * fade - tau - lost
-        fine *= v.to_fine(fade)
+        coarse = coarse * np.exp(-maps["path"] * (1.0 / 80.0)) - tau - lost
+        fine *= v.to_fine(np.exp(-maps["path"] * (1.0 / 42.0)))
         # Loose bodies that lie behind the ball are hidden by it
         hide = np.exp(-2.2 * maps["tau"])
         loose = np.flatnonzero(c["loose"] > 0.01)

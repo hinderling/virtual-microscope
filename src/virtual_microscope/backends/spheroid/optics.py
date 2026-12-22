@@ -98,7 +98,7 @@ def warp_field(out, x0, y0, step, z, R, t, vol, amp_c, amp_f):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def raster_section(f1, f2, i1, i2, x0, y0, px, z, pos, M, rad, reach, bleb, sis, link, warp, slack):
+def raster_section(f1, f2, i1, i2, x0, y0, px, z, pos, M, rad, zone, bleb, alpha, sis, link, warp, slack):
     """Nearest and second nearest cell of every pixel of one plane.
 
     ``px`` is the pixel size in um; ``warp`` has the same shape as the plane.
@@ -111,12 +111,18 @@ def raster_section(f1, f2, i1, i2, x0, y0, px, z, pos, M, rad, reach, bleb, sis,
     for c in range(pos.shape[0]):
         cx, cy, dz0 = pos[c, 0], pos[c, 1], z - pos[c, 2]
         rr = rad[c]
-        # Influence zone: wider along the axis, where the depth of focus smears the caps
-        B = (rr + reach[c] + 1.8 + bleb[c]) * 1.03
-        Z = B + slack
+        if alpha[c] < 0.004:
+            continue
+        # Half extents of the ellipsoid q' M q < zone^2, from the diagonal of the inverse of M;
+        # a little more along the axis, where the depth of focus smears the caps
+        a, b, e = M[c, 0], M[c, 1], M[c, 2]
+        o, p, q = M[c, 3], M[c, 4], M[c, 5]
+        i00, i11, i22 = b * e - q * q, a * e - p * p, a * b - o * o
+        det = a * i00 - o * (o * e - q * p) + p * (o * q - b * p)
+        Z = zone[c] * math.sqrt(i22 / det) + slack
         if dz0 > Z or dz0 < -Z:
             continue
-        L = B * math.sqrt(1.0 - (dz0 / Z) ** 2) + 0.3
+        L = zone[c] * math.sqrt(max(i00, i11) / det) * math.sqrt(1.0 - (dz0 / Z) ** 2) + 0.3
         L2 = L * L
         u0 = max(0, int((cx - L - x0) / px))
         u1 = min(w, int((cx + L - x0) / px) + 2)
@@ -244,13 +250,13 @@ def shade(cal, phase, dark, f1, f2, i1, i2, x0, y0, px, z, pos, M, rad, reach, R
                 l = qx * axis[a, 0] + qy * axis[a, 1] + qz * axis[a, 2]
                 rho2 = qx * qx + qy * qy + qz * qz - l * l
                 l -= sep[a]
-                chrom = plate[a] * _cdf((1.25 + 0.35 * t1 - abs(l)) / (0.45 + 0.4 * sz)) \
-                    * _cdf((3.3 + 0.5 * t2 - math.sqrt(max(rho2, 0.0))) / (0.6 + 0.4 * sz))
+                chrom = plate[a] * _cdf((1.15 + 0.35 * t1 - abs(l)) / (0.35 + 0.3 * sz)) \
+                    * _cdf((3.9 + 0.5 * t2 - math.sqrt(max(rho2, 0.0))) / (0.6 + 0.4 * sz))
             if want == 1:
                 ves = (0.42 * _cdf((t1 - 1.15) * 2.2) + 0.40 * _cdf((t0 - 1.25) * 2.0)) * (1.0 - nuc)
                 lens = min(e, reach[a] - d1, 3.0) * (1.0 / 3.0)
                 s = bright[a] * (0.80 + 0.20 * lens * (2.0 - lens) + 0.13 * t2 + 0.07 * t1 + 0.05 * t0 * (1.0 - nuc)
-                                 - ves + 0.21 * nuc - 0.18 * nucleolus - 0.45 * chrom)
+                                 - ves + 0.21 * nuc - 0.18 * nucleolus - 0.62 * chrom)
                 if mix > 0.0:
                     s += mix * (bright[b] - s)
                 cal[v, u] = max(s, 0.0) * (1.0 - 0.62 * mem) * cov
@@ -508,8 +514,8 @@ class SectionRenderer:
                                 borderMode=cv2.BORDER_REPLICATE)
         p.f1, p.f2 = np.empty((h, w), np.float32), np.empty((h, w), np.float32)
         p.i1, p.i2 = np.empty((h, w), np.int32), np.empty((h, w), np.int32)
-        raster_section(p.f1, p.f2, p.i1, p.i2, p.x0, p.y0, px, z, c["pos"], c["M"], c["rad"], c["reach"], c["bleb"],
-                       c["sis"], c["link"], p.warp, 1.6 * sz)
+        raster_section(p.f1, p.f2, p.i1, p.i2, p.x0, p.y0, px, z, c["pos"], c["M"], c["rad"], c["zone"], c["bleb"],
+                       c["alpha"], c["sis"], c["link"], p.warp, 1.6 * sz)
         return p
 
     def shade(self, c: dict, p: Plane, fluorescence: bool):

@@ -40,6 +40,7 @@ T_SEP = 9.0                       # sisters move apart
 T_RESPREAD = 14.0                 # sisters lose their roundness again
 CYCLE = 560.0                     # mean time between divisions of a rim cell
 T_REGROW = 90.0                   # daughter grows back to full volume
+MITOTIC_SWELL = 0.09              # cells take up water when they round up
 SISTER_SHRINK = 1.0 - 0.5 ** (1.0 / 3.0)
 
 # Death
@@ -383,6 +384,7 @@ class Tissue:
 
     def radii(self) -> np.ndarray:
         r = self.r_full * np.cbrt(self.g)
+        r = np.where(self.mit >= 0.0, r * (1.0 + MITOTIC_SWELL * smooth(self.mit / T_ROUND)), r)
         early = self.ts < T_SEP
         if early.any():
             r[early] = self.rm[early] * (1.0 - SISTER_SHRINK * smooth(self.ts[early] / T_SEP))
@@ -435,6 +437,11 @@ class Tissue:
         w = np.where(self.ts < T_SEP, 0.5 + 0.5 * smooth(self.ts / T_SEP), 1.0)
         # Nascent sisters are pushed apart by the spindle; afterwards they are ordinary neighbours
         paired = (self.sis >= 0) & (self.ts < T_SEP)
+        if paired.any():                                     # the spindle turns with its two cells
+            i = np.flatnonzero(paired)
+            away = self.pos[i] - self.pos[self.sis[i]]
+            far = np.linalg.norm(away, axis=1) > 1.0
+            self.axis[i[far]] = away[far] / np.linalg.norm(away[far], axis=1, keepdims=True)
         length = np.where(paired, 2.0 * (1.0 - SISTER_SHRINK) * self.rm * smooth(self.ts / T_SEP), -1.0)
         _pair_forces(self.pos, r, w, coh, self.sis, length, free, self._F, self._S, self._N, self._W, self._K)
         self.touch += (1.0 - math.exp(-h / 2.5)) * (np.minimum(1.0, 4.0 * self._K) - self.touch)
@@ -586,6 +593,7 @@ class Tissue:
             self.life[idx] = CORE_LIFE * rng.uniform(0.6, 1.5, m)
             self.frag[idx] = rng.normal(size=(m, 4, 3)).clip(-1.7, 1.7)
         self.tvel[twins] = rng.normal(0.0, 0.05, (len(twins), 3))
+        self.axis[twins] *= -1.0                             # always points away from the sister
         self.sis[mothers], self.sis[twins] = twins, mothers
 
     def _die(self, h, treatment, heat) -> None:
