@@ -58,13 +58,14 @@ def field_sum(phi, live, px0, py0, box, total):
 
 
 @njit(cache=True, fastmath=True, nogil=True)
-def evolve(phi, buf, live, px0, py0, box, total, noise, nox, noy, tension, push, rough, vx, vy, grip, ball, mx, my, area, dt):
+def evolve(phi, buf, live, px0, py0, box, total, noise, nox, noy, tension, push, rough, vx, vy, grip, ball, soft, mx, my, area, dt):
     """One explicit step of all fields.
 
     ``push`` is the outward speed caused by a cell's pressure, ``rough`` the speed of its
     protrusions, ``(vx, vy)`` its crawling velocity.  ``grip`` = 1: cells spread into gaps
     (cadherin contacts hold), 0: they only avoid overlap.  ``ball`` is the outward speed with
-    which the stiff cortex of a mitotic cell presses its outline into a circle.
+    which the stiff cortex of a mitotic cell presses its outline into a circle.  ``soft`` is
+    how much a cell yields to an overlapping neighbour (stiff round cells hardly do).
     """
     p = phi.shape[1]
     f32 = np.float32
@@ -75,7 +76,7 @@ def evolve(phi, buf, live, px0, py0, box, total, noise, nox, noy, tension, push,
         well = f32(dt * RATE * tension[k])
         press = f32(dt * push[k] / ELL)
         poke = f32(dt * rough[k] / ELL)
-        fill = f32(dt * FILL / ELL)
+        fill = f32(dt * FILL / ELL * soft[k])
         hold = f32(dt * HEAL / ELL * grip[k])
         ax = f32(0.5 * dt * vx[k])
         ay = f32(0.5 * dt * vy[k])

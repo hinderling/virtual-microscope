@@ -46,8 +46,8 @@ MITOSES = 0.085           # divisions per second in the whole sheet
 ROUND, ANAPHASE, CUT, CLOSED, FLATTEN, DONE = 12.0, 24.0, 25.5, 35.0, 36.0, 62.0
 SHRINK = 0.40             # loss of footprint when a cell rounds up
 TAUT = 1.9                # gain in surface tension of a round cell
-BALL = 2.6                # speed at which the cortex of a mitotic cell restores a circular outline (nodes/s)
-SPINDLE = 0.40            # half distance of the separated chromatids / radius of the round mother
+BALL = 4.2                # speed at which the cortex of a mitotic cell restores a circular outline (nodes/s)
+SPINDLE = 0.38            # half distance of the separated chromatids / radius of the round mother
 
 # Extrusion time line (s)
 EXPEL = 40.0
@@ -325,7 +325,7 @@ class Epithelium:
         giant = rng.random() < 0.03
         self.goal[k] = np.exp(rng.normal(0.0, 0.22 * j)) * (1.55 if giant else 1.0)
         self.base[k] = self.goal[k]
-        self.phase[k] = self.age[k] = 0.0
+        self.phase[k] = self.age[k] = self.nuc_age[k] = 0.0
         self.pace_own[k] = rng.uniform(0.75, 1.3)
         self.mit[k] = self.ext[k] = -1.0
         self.sister[k] = -1
@@ -611,13 +611,14 @@ class Epithelium:
             vy[s] += v * np.sin(self.axis[s])
         grip = np.full(cap, 1.0 - self.egta)
         ball = BALL * np.maximum(r, 0.35 * self.egta)
+        soft = 1.25 - 0.95 * r * (self.mit >= 0.0)
         n_sub = max(1, int(math.ceil(dt / SUBSTEP - 1e-9)))
         sdt = dt / n_sub
         for _ in range(n_sub):
             push = PRESSURE * np.clip(want / np.maximum(self.nodes, 1.0) - 1.0, -0.7, 0.8)
             mx.field_sum(self.phi, k, self.px0, self.py0, self.box, self._total)
             mx.evolve(self.phi, self._buf, k, self.px0, self.py0, self.box, self._total, noise,
-                      self.poke[:, 0], self.poke[:, 1], tension, push, rough, vx, vy, grip, ball, self.mx, self.my, self.nodes, sdt)
+                      self.poke[:, 0], self.poke[:, 1], tension, push, rough, vx, vy, grip, ball, soft, self.mx, self.my, self.nodes, sdt)
             old = self.position(k)
             self._measure()
             # Contents are stored relative to the centroid, but stay behind when only the outline moves

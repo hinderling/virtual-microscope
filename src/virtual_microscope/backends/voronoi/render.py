@@ -27,7 +27,8 @@ RING_OPEN = 1.35           # half width of the open contractile ring / cell radi
 
 # Phase contrast
 HALO_UM = (6.0, 21.0)      # the halo has a narrow core and a wide skirt (size of the phase ring)
-RING_T = 0.46              # amplitude transmission of the phase ring
+RING_T = 0.50              # amplitude transmission of the phase ring
+GLEAM = 2.6                # refracted light in the middle of a round cell
 F32 = np.float32
 
 
@@ -61,6 +62,7 @@ class View:
         self.t, self.tex, self.debris = tis, tex, debris
         self.ox, self.oy, self.s, self.h, self.w, self.focus = float(ox), float(oy), float(s), int(h), int(w), float(focus)
         self.ecad_on, self.dna_on = ecad_on, dna_on
+        self._path = None
         self._copies()
         self._table()
         self._geometry()
@@ -109,9 +111,9 @@ class View:
         tab[k, kn.ROUND] = rnd
         # Squeezed cells are tall, stretched ones thin
         volume = t.bulk[k] * t.base[k] * t._growth(k)
-        tab[k, kn.HEIGHT] = 1.25 * np.clip((volume * t.a_ref / area) ** 0.75, 0.55, 1.9) * (1.0 - 0.6 * smooth(t.ext[k] / 30.0))
+        tab[k, kn.HEIGHT] = 1.15 * np.clip((volume * t.a_ref / area) ** 0.45, 0.65, 1.5)
         tab[k, kn.BALL_R] = r_cell
-        tab[k, kn.BALL_H] = 2.15 * (1.0 - 0.8 * smooth((t.ext[k] - 6.0) / 18.0))
+        tab[k, kn.BALL_H] = 1.30 * (1.0 - 0.95 * smooth((t.ext[k] - 8.0) / 18.0))
         tab[k, kn.BX], tab[k, kn.BY] = pos.T
         tab[k, kn.TX], tab[k, kn.TY] = t.tex[k].T
         tab[k, kn.ECAD] = t.ecad[k] * self.ecad_on[k] * (1.0 - 0.78 * t.egta)
@@ -143,8 +145,9 @@ class View:
         self.id1, self.id2 = np.empty(shape, np.int32), np.empty(shape, np.int32)
         d1, d2, d3 = (np.empty(shape, F32) for _ in range(3))
         kn.territories(psi, self.which, self.seen, self.u0, self.v0, self.step, t.box, self.id1, self.id2, d1, d2, d3)
-        self.edge, self.near = np.empty(shape, F32), np.empty(shape, F32)
-        kn.borders(self.id1, self.id2, d1, d2, d3, self.table, self.ox, self.oy, self.s, t.w, t.hgt, ell, self.edge, self.near)
+        self.edge, self.near, self.cover = (np.empty(shape, F32) for _ in range(3))
+        kn.borders(self.id1, self.id2, d1, d2, d3, self.table, self.ox, self.oy, self.s, t.w, t.hgt, ell,
+                   self.edge, self.near, self.cover)
 
     def _nuclei(self) -> None:
         """Interphase nuclei: coverage, stained chromatin and its texture."""
@@ -222,13 +225,14 @@ class View:
         fx = (ct * c[:, :, 0] - st * c[:, :, 1]) * rn
         fy = (st * c[:, :, 0] + ct * c[:, :, 1]) * rn
         # Metaphase: plate across the spindle; chromosomes keep jittering along it
-        half = 8.6 * size * np.sqrt(np.clip(t.base[k], 0.6, 1.6))[:, None] * np.where(t.sister[k] >= 0, 1.27, 1.0)[:, None]
+        half = 6.6 * size * np.where(t.sister[k] >= 0, t.base[k] * 1.24, t.base[k]).clip(0.6, 1.8)[:, None] ** 0.35
         noc = t.nocodazole
         along = c[:, :, 2] * half + 0.35 * w[:, :, 1]
         ragged = 0.55 + 1.9 * smooth((16.0 - m) / 6.0) + 5.0 * noc
         across = (c[:, :, 5] * 1.1 + 0.40 * w[:, :, 0]) * ragged * size
         sep = t.separation(k)[:, None]
         go = smooth((m - ANAPHASE) / 5.0)
+        pack = smooth((m - 33.0) / 9.0)                            # telophase: the set contracts into a compact mass
         x, y, a, length, width, amp = [], [], [], [], [], []
         base_rot = np.arctan2(ay, ax)
         for side in (-1.0, 1.0):
@@ -236,7 +240,7 @@ class View:
             # Poles pull at the kinetochores: the set bends towards its pole and the arms trail
             bend = 1.0 - 0.16 * go * c[:, :, 2] ** 2 * half / np.maximum(sep + 1.0, 1.0)
             u = across * (1.0 - 0.45 * go) + side * sep * bend
-            v = along * (1.0 - 0.16 * go)
+            v = along * (1.0 - 0.14 * go) * (1.0 - 0.45 * pack)
             # After the division ``nx, ny`` is already the centre of the daughter's own set
             u = u - np.where(t.sister[k] >= 0, 1.0, 0.0)[:, None] * side * sep
             px, py = ax * u - ay * v, ay * u + ax * v
@@ -244,8 +248,8 @@ class View:
             y.append(self.ny[q][:, None] + s * (fy * (1.0 - pro) + py * pro))
             lay = base_rot + (1.0 - go) * (0.5 * math.pi + 0.8 * c[:, :, 5]) + go * (0.55 * c[:, :, 5] - 0.35 * c[:, :, 2] * side)
             a.append(c[:, :, 4] + t.turn[k][:, None] * (1.0 - pro) + (lay - c[:, :, 4]) * pro + 0.12 * w[:, :, 2])
-            length.append(c[:, :, 3] * size * (1.45 - 0.55 * pro))
-            width.append(np.full_like(px, 0.62 * size) + 0.25 * (1.0 - pro))
+            length.append(c[:, :, 3] * size * (1.15 - 0.25 * pro))
+            width.append(np.full_like(px, 0.62 * size) + 0.25 * (1.0 - pro) + 0.35 * pack)
             # Before anaphase the two halves lie on top of each other
             amp.append(np.zeros_like(px) + 0.5 * mine * (1.0 + (t.sister[k] >= 0)[:, None]) * self.condensed[q][:, None])
         x, y, a, length, width, amp = (np.stack(v, 1).reshape(len(q), -1) for v in (x, y, a, length, width, amp))
@@ -279,13 +283,13 @@ class View:
 
     def path(self) -> tuple[np.ndarray, np.ndarray]:
         """Optical path (rad) and amplitude loss of the sample."""
-        if hasattr(self, "_opd"):
-            return self._opd, self._loss
+        if self._path is not None:
+            return self._path
         t, s, shape = self.t, self.s, (self.h, self.w)
-        opd, loss = np.empty(shape, F32), np.empty(shape, F32)
+        opd, loss, self.gleam = (np.empty(shape, F32) for _ in range(3))
         fine, coarse = _resolved(self.tex.fine.now, s, 0.05 * abs(self.focus)), _resolved(self.tex.coarse.now, s)
-        kn.shade_phase(self.id1, self.id2, self.edge, self.near, self.table, self.ox, self.oy, s, t.w, t.hgt,
-                       fine, coarse, TILE_PX, self.body, opd, loss)
+        kn.shade_phase(self.id1, self.id2, self.edge, self.near, self.cover, self.table, self.ox, self.oy, s, t.w, t.hgt,
+                       fine, coarse, TILE_PX, self.body, opd, loss, self.gleam)
         # Nuclei: less protein than the cytoplasm around them, so they are slightly paler
         opd += F32(-0.115) * self.body + F32(0.035) * self.grain
         x, y, a, b, c, sn, amp, who = self.nucleoli()
@@ -293,9 +297,8 @@ class View:
         for kinds, gain, power in (((GRANULE, ENDOSOME), 0.27, 2.0), ((MITO,), 0.13, 2.0), ((DROPLET,), 0.62, 1.0)):
             x, y, a, b, c, sn, amp, who = self.organelles(kinds)
             kn.stamp_ellipses(opd, x, y, a, b, c, sn, F32(gain) * amp, np.full(len(x), power, F32), self.id1, who)
-        plate = F32(1.0) - np.exp(F32(-0.8) * self.rods())         # chromatin scatters strongly
-        opd += F32(0.25) * plate
-        loss += F32(0.42) * plate
+        self.plate = F32(1.0) - np.exp(F32(-0.8) * self.rods())
+        opd += F32(0.25) * self.plate
         bits = self.debris.pieces(self.ox, self.oy, s, self.w, self.h, self.focus) if self.debris is not None else None
         if bits is not None:
             x, y, r, soft, path, _ = bits.T.copy()
@@ -304,8 +307,8 @@ class View:
             power = np.where(soft > 0.5, F32(2.0), F32(1.0))
             kn.stamp_ellipses(opd, x, y, r, r, one, none, path, power, self.id1, who)
             kn.stamp_ellipses(loss, x, y, r, r, one, none, F32(0.10) * path, power, self.id1, who)
-        self._opd, self._loss = opd, np.clip(loss, 0.0, 0.85, out=loss)
-        return self._opd, self._loss
+        self._path = opd, np.clip(loss, 0.0, 0.85, out=loss)
+        return self._path
 
     def phase(self) -> np.ndarray:
         """Intensity behind a phase-contrast objective; 1 = empty field."""
@@ -314,6 +317,8 @@ class View:
         kn.wave(opd, loss, re, im)
         out = np.empty_like(opd)
         kn.interfere(re, im, self._halo(re), self._halo(im), RING_T, out)
+        out += F32(GLEAM) * self.gleam * (F32(1.0) - loss)
+        out *= F32(1.0) - F32(0.42) * self.plate                   # condensed chromatin is dark in phase contrast
         return out
 
     def _halo(self, field: np.ndarray) -> np.ndarray:
@@ -347,7 +352,7 @@ class View:
         t, s = self.t, self.s
         out = np.empty((self.h, self.w), F32)
         width = math.sqrt(0.36 ** 2 + (0.42 / s) ** 2 + (0.07 * self.focus) ** 2)
-        kn.shade_junctions(self.id1, self.id2, self.edge, self.near, self.table, self.ox, self.oy, s, t.w, t.hgt,
+        kn.shade_junctions(self.id1, self.id2, self.edge, self.near, self.cover, self.table, self.ox, self.oy, s, t.w, t.hgt,
                            _resolved(self.tex.fine.now, s), _resolved(self.tex.coarse.now, s), TILE_PX, self.body,
                            width, self.focus, out)
         x, y, a, b, c, sn, amp, who = self.organelles((ENDOSOME,))

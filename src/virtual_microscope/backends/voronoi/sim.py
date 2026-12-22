@@ -35,7 +35,7 @@ MAX_STEP = 1.0             # longest step of the biology (s)
 F32 = np.float32
 
 # Grey levels at 50 ms exposure and full intensity
-PHASE_LEVEL, PHASE_CONTRAST = 116.0, 0.88
+PHASE_LEVEL, PHASE_CONTRAST = 118.0, 1.0
 DAPI_LEVEL, ECAD_LEVEL, CYTO_LEVEL = 104.0, 120.0, 150.0
 FLUO_FLOOR = {1: 2.2, 2: 3.0}          # stray light and autofluorescence of the medium
 HAZE = {1: 0.13, 2: 0.15}              # out-of-focus light in a widefield microscope

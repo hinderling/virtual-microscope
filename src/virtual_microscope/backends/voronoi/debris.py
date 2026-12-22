@@ -51,7 +51,7 @@ class Debris:
     # ── Items ──
 
     def _free(self) -> int:
-        free = np.flatnonzero((self.amp <= 0.0) & (self.aim <= 0.0))
+        free = np.flatnonzero((self.amp <= 0.0) & (self.aim <= 0.0) & (self.rider < 0))
         if len(free):
             return int(free[0])
         return int(np.argmin(np.where(self.rider >= 0, 9.0, self.amp)))
@@ -79,12 +79,12 @@ class Debris:
         p[:] = 0.0
         if kind == CORPSE:
             body = rng.uniform(0.27, 0.36) * self.r_cell
-            p[0] = 0.0, 0.0, body, rng.uniform(1.0, 1.6), 0.0
+            p[0] = 0.0, 0.0, body, rng.uniform(1.6, 2.3), 0.0
             m = int(rng.integers(3, 7))                      # apoptotic bodies around it
             t = rng.uniform(0, 6.28) + rng.normal(0.0, 1.5, m)
             r = body * rng.uniform(0.22, 0.52, m)
             d = body + r * rng.uniform(-0.6, 0.5, m)
-            p[1:m + 1] = np.column_stack([d * np.cos(t), d * np.sin(t), r, rng.uniform(0.5, 1.1, m), np.zeros(m)])
+            p[1:m + 1] = np.column_stack([d * np.cos(t), d * np.sin(t), r, rng.uniform(0.9, 1.8, m), np.zeros(m)])
             f = int(rng.integers(2, 5))                      # the nucleus falls to pieces
             t = rng.uniform(0, 6.28, f)
             d = body * rng.uniform(0.15, 0.55, f)
@@ -94,11 +94,11 @@ class Debris:
             m = int(rng.integers(3, 9))
             r = rng.uniform(0.7, 2.6, m)
             q = np.cumsum(rng.normal(0.0, 1.9, (m, 2)), 0)
-            p[:m] = np.column_stack([q - q.mean(0), r, rng.uniform(0.15, 0.75, m), (rng.random(m) < 0.15) * rng.uniform(0.2, 0.6, m)])
+            p[:m] = np.column_stack([q - q.mean(0), r, rng.uniform(0.35, 1.3, m), (rng.random(m) < 0.15) * rng.uniform(0.2, 0.6, m)])
         else:
             m = int(rng.integers(1, 4))
             r = rng.uniform(0.5, 1.4, m)
-            p[:m] = np.column_stack([rng.normal(0.0, 1.2, (m, 2)), r, rng.uniform(0.3, 0.9, m), np.zeros(m)])
+            p[:m] = np.column_stack([rng.normal(0.0, 1.2, (m, 2)), r, rng.uniform(0.6, 1.5, m), np.zeros(m)])
 
     def shed(self, slot: int, x: float, y: float) -> None:
         """The sheet begins to squeeze out the cell in ``slot``."""
@@ -113,6 +113,8 @@ class Debris:
         rng = self.rng
         a = math.exp(-dt / 60.0)
         self.flow = a * self.flow + math.sqrt(1.0 - a * a) * rng.normal(0.0, 0.30, 2)
+        loose = self.rider < 0
+        self.size[loose] += (1.0 - self.size[loose]) * (1.0 - math.exp(-dt / 6.0))
         on = (self.amp > 0.0) | (self.aim > 0.0) | (self.rider >= 0)
         self.age[on] += dt
         ride = self.rider >= 0
@@ -129,6 +131,10 @@ class Debris:
             x, y = tissue.position(np.array([k]))[0]
             self.x[i], self.y[i] = x, y
             self.z[i] = 1.0 + 5.0 * u
+            # The dying cell condenses: at first it fills the hole it is squeezed out of
+            fit = 0.80 * math.sqrt(max(float(tissue.area(np.array([k]))[0]), 0.0) / math.pi) / self.lump[i, 0, 2]
+            fit = min(max(fit, 1.0), 2.4)
+            self.size[i] = fit if self.amp[i] < 0.02 else self.size[i] + (fit - self.size[i]) * (1.0 - math.exp(-dt / 3.0))
         free = on & (self.rider < 0)
         if free.any():
             n = int(free.sum())
@@ -165,11 +171,13 @@ class Debris:
         c, sn = np.cos(self.rot[i])[:, None], np.sin(self.rot[i])[:, None]
         p = self.lump[i]
         dx, dy = p[:, :, 0] + 0.25 * self.wobble[i, :, 0], p[:, :, 1] + 0.25 * self.wobble[i, :, 1]
+        grow = self.size[i][:, None]
+        dx, dy = dx * grow, dy * grow
         x = self.x[i][:, None] + c * dx - sn * dy
         y = self.y[i][:, None] + sn * dx + c * dy
         up = np.abs(self.z[i] - 2.0 - focus)[:, None] * np.ones_like(x)
         wide = BLUR * up
-        r = p[:, :, 2]
+        r = p[:, :, 2] * grow
         big = np.sqrt(r * r + 2.2 * wide * wide)
         fade = np.clip(1.25 - self.z[i] / CEILING, 0.0, 1.0)[:, None] * self.amp[i][:, None]
         thin = (r / np.maximum(big, 1e-6)) ** 1.5 * fade

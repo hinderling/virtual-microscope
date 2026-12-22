@@ -99,11 +99,12 @@ def territories(psi, which, slots, u0, v0, step, box, id1, id2, d1, d2, d3):
 
 
 @njit(cache=True, fastmath=True, nogil=True)
-def borders(id1, id2, d1, d2, d3, table, ox, oy, s, ww, wh, ell, edge, near):
+def borders(id1, id2, d1, d2, d3, table, ox, oy, s, ww, wh, ell, edge, near, cover):
     """Distance ``edge`` of every pixel to the border of its cell (um, < 0 on bare substrate).
 
     Two sisters share one body until the contractile ring has passed: their border appears
-    from both ends inwards (``RING`` runs from beyond the cell's edge to -1.3).  ``near`` is the distance to the closest corner of three cells.
+    from both ends inwards (``RING`` runs from beyond the cell's edge to -1.3).  ``near`` is the distance to the closest corner of three cells,
+    ``cover`` falls to 0 on bare substrate only: two cells in contact leave no gap.
     """
     h, w = id1.shape
     f32 = np.float32
@@ -117,6 +118,7 @@ def borders(id1, id2, d1, d2, d3, table, ox, oy, s, ww, wh, ell, edge, near):
             if k < 0:
                 edge[y, x] = f32(-9.0)
                 near[y, x] = f32(9.0)
+                cover[y, x] = f32(0.0)
                 continue
             a, b, c = d1[y, x], d2[y, x], d3[y, x]
             d = half * (a - b)
@@ -135,6 +137,8 @@ def borders(id1, id2, d1, d2, d3, table, ox, oy, s, ww, wh, ell, edge, near):
                 d = u + v * (d - u)
                 t = max(t, u) + v * (t - max(t, u))
             free = a + slack
+            v = min(max(free * f32(0.7) + f32(0.1), f32(0.0)), f32(1.0))
+            cover[y, x] = v * v * (f32(3.0) - f32(2.0) * v)
             # Smooth minimum of the distances to the neighbour and to bare substrate
             q = max(f32(1.5) - abs(d - free), f32(0.0))
             edge[y, x] = min(d, free) - q * q * f32(1.0 / 6.0)
@@ -166,8 +170,11 @@ def _ball(px, py, r_px, d, table, k):
 
 
 @njit(cache=True, fastmath=True, nogil=True)
-def shade_phase(id1, id2, edge, near, table, ox, oy, s, ww, wh, fine, coarse, tile_px, nuc, opd, scat):
-    """Optical path (rad) of cell bodies and their borders."""
+def shade_phase(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coarse, tile_px, nuc, opd, scat, gleam):
+    """Optical path (rad) of cell bodies and their borders.
+
+    ``gleam`` is the extra light that a rounded cell, a small ball lens, throws into the image.
+    """
     h, w = id1.shape
     f32 = np.float32
     half, one = f32(0.5), f32(1.0)
@@ -178,19 +185,20 @@ def shade_phase(id1, id2, edge, near, table, ox, oy, s, ww, wh, fine, coarse, ti
             d = edge[y, x]
             opd[y, x] = f32(0.0)
             scat[y, x] = f32(0.0)
-            if k < 0 or d <= f32(-0.3):
+            gleam[y, x] = f32(0.0)
+            if k < 0 or cover[y, x] <= f32(0.0):
                 continue
+            d = max(d, f32(0.0))
             wx, wy = f32(ox + (x + 0.5) / s), f32(oy + (y + 0.5) / s)
             dx = wx - table[k, CX]
             dy = wy - table[k, CY]
             dx -= fw * f32(math.floor(dx / fw + half))
             dy -= fh * f32(math.floor(dy / fh + half))
             m = table[k, ROUND]
-            cover = min(max((d + f32(0.3)) * f32(1.6), f32(0.0)), one)
             tf = _bilinear(fine, (dx + table[k, TX]) * tile_px, (dy + table[k, TY]) * tile_px)
             tc = _bilinear(coarse, (dx + table[k, TX]) * tile_px, (dy + table[k, TY]) * tile_px)
             # Apical surface: falls off towards the border, bulges over the nucleus
-            t = one - min(max(d, f32(0.0)) / f32(6.5), one)
+            t = one - min(max(d, f32(0.0)) / f32(5.0), one)
             t = one - t * t * t
             r2 = (dx * dx + dy * dy) / (table[k, BALL_R] * table[k, BALL_R])
             bump = math.exp(f32(-1.5) * r2)
@@ -208,14 +216,14 @@ def shade_phase(id1, id2, edge, near, table, ox, oy, s, ww, wh, fine, coarse, ti
                 ey -= fh * f32(math.floor(ey / fh + half))
                 vary = _bilinear(coarse, (half * (dx + ex) + table[k, TX] + table[j, TX]) * tile_px * f32(0.35),
                                  (half * (dy + ey) + table[k, TY] + table[j, TY]) * tile_px * f32(0.35))
-                vary = min(max(f32(0.50) + f32(0.55) * vary, f32(-0.35)), f32(1.5))
+                vary = min(max(f32(0.55) + f32(0.60) * vary, f32(-0.45)), f32(1.7))
                 m2 = max(m, table[j, ROUND])
                 vary *= one - f32(0.7) * m2
-            flat -= table[k, HEIGHT] * f32(0.17) * seam * vary
+            flat -= table[k, HEIGHT] * f32(0.36) * seam * vary
             wide = d / f32(1.9) - one
             flat += f32(0.05) * vary * math.exp(-wide * wide)        # cortical ridge next to the cleft
             grain = (f32(0.060) * tf + f32(0.055) * tc) * t * (f32(0.55) + f32(0.6) * bump) * (one - f32(0.80) * nuc[y, x])
-            body = (one - m) * (flat + grain)
+            body = (one - m) * flat + (one - f32(0.55) * m) * grain
             if m > f32(0.002):
                 bx = wx - table[k, BX]
                 by = wy - table[k, BY]
@@ -223,12 +231,13 @@ def shade_phase(id1, id2, edge, near, table, ox, oy, s, ww, wh, fine, coarse, ti
                 by -= fh * f32(math.floor(by / fh + half))
                 z = _ball(bx, by, math.sqrt(bx * bx + by * by), d, table, k)
                 body += m * (f32(0.35) * table[k, HEIGHT] + table[k, BALL_H] * z * (one + f32(0.035) * tc + f32(0.02) * tf))
-            opd[y, x] = body * cover
-            scat[y, x] = cover * (f32(0.10) * seam * vary + f32(0.15) * m)
+                gleam[y, x] = cover[y, x] * math.sqrt(m) * table[k, BALL_H] * z * z * z * (one + f32(0.10) * tc + f32(0.06) * tf)
+            opd[y, x] = body * cover[y, x]
+            scat[y, x] = cover[y, x] * (f32(0.05) * seam * abs(vary) + f32(0.15) * m)
 
 
 @njit(cache=True, fastmath=True, nogil=True)
-def shade_junctions(id1, id2, edge, near, table, ox, oy, s, ww, wh, fine, coarse, tile_px, nuc, width, focus, out):
+def shade_junctions(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coarse, tile_px, nuc, width, focus, out):
     """E-cadherin: the apical belt, the leaning lateral walls below it and a cytoplasmic pool."""
     h, w = id1.shape
     f32 = np.float32
@@ -241,7 +250,7 @@ def shade_junctions(id1, id2, edge, near, table, ox, oy, s, ww, wh, fine, coarse
         for x in range(w):
             k = id1[y, x]
             d = edge[y, x]
-            if k < 0 or d <= f32(-1.5):
+            if k < 0 or cover[y, x] <= f32(0.0):
                 out[y, x] = f32(0.0)
                 continue
             wx, wy = f32(ox + (x + 0.5) / s), f32(oy + (y + 0.5) / s)
@@ -289,11 +298,10 @@ def shade_junctions(id1, id2, edge, near, table, ox, oy, s, ww, wh, fine, coarse
                     q = d / f32(0.7)
                     wall = f32(0.25) * math.exp(-q * q)
                 sig = amount * (belt * (one - f32(0.35) * min(abs(lift) * f32(0.2), one)) + wall)
-            cover = min(max(d + f32(1.0), f32(0.0)), one)
             pool = f32(0.050) * (one + f32(0.30) * tc + f32(0.22) * tf) * (one - f32(0.55) * nuc[y, x]) * (one + f32(1.6) * m)
             r2 = (dx * dx + dy * dy) / (table[k, BALL_R] * table[k, BALL_R])
             pool *= f32(0.55) + f32(0.9) * math.exp(f32(-2.0) * r2)
-            out[y, x] = sig + pool * own * table[k, CYTO] * cover
+            out[y, x] = (sig + pool * own * table[k, CYTO]) * cover[y, x]
 
 
 @njit(cache=True, fastmath=True, nogil=True)
