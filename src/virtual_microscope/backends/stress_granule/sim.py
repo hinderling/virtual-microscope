@@ -407,7 +407,8 @@ class StressGranuleSim(SimBase):
         sub = 2 if sc < 1.5 else (4 if sc < 5 else 8)
         for i, sx, sy in seen:
             k = slot[i]
-            q, b = rd.smooth_outline(c.P[i], c.act[i] * (1.0 - 0.75 * c.touch[i]), sub)
+            edge = np.where(c.fold[i] < 0.0, -1.0, c.act[i] * (1.0 - 0.75 * c.touch[i]))
+            q, b = rd.smooth_outline(c.P[i], edge, sub)
             q += (sx, sy)
             rd.raster_outline(q, b, x0, y0, sc, sd, act, box)
             nuc = c.nuc[i].copy()

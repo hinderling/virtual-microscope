@@ -227,6 +227,44 @@ def find_contacts(P, nrm, W, H, dist, away, cleft, heal):
 
 
 @njit(cache=True)
+def find_folds(P, fold, knot):
+    """Mark the nodes of every loop in which a contour crosses itself, and where it does.
+
+    ``fold`` is +1 around a pocket of medium that two lobes have closed off, -1 on a membrane
+    that lies folded over the cell, 0 on the regular outline.
+    """
+    n, K = P.shape[0], P.shape[1]
+    fold[:] = 0.0
+    for c in range(n):
+        for i in range(K):
+            ax, ay = P[c, i, 0], P[c, i, 1]
+            i1 = (i + 1) % K
+            ex, ey = P[c, i1, 0] - ax, P[c, i1, 1] - ay
+            for s in range(2, K // 4):
+                j = (i + s) % K
+                cx, cy = P[c, j, 0] - ax, P[c, j, 1] - ay
+                if abs(cx) > 14.0 or abs(cy) > 14.0:
+                    continue
+                j1 = (j + 1) % K
+                gx, gy = P[c, j1, 0] - P[c, j, 0], P[c, j1, 1] - P[c, j, 1]
+                den = ex * gy - ey * gx
+                if den == 0.0:
+                    continue
+                t, u = (cx * gy - cy * gx) / den, (cx * ey - cy * ex) / den
+                if t < 0.0 or t > 1.0 or u < 0.0 or u > 1.0:
+                    continue
+                kx, ky = ax + t * ex, ay + t * ey
+                loop = 0.0
+                for m in range(i + 1, i + s):
+                    q, r = m % K, (m + 1) % K
+                    loop += (P[c, q, 0] - kx) * (P[c, r, 1] - ky) - (P[c, r, 0] - kx) * (P[c, q, 1] - ky)
+                for m in range(i + 1, i + s + 1):
+                    q = m % K
+                    fold[c, q] = 1.0 if loop < 0.0 else -1.0
+                    knot[c, q, 0], knot[c, q, 1] = kx, ky
+
+
+@njit(cache=True)
 def nucleus_gap(nuc, x, y, pad):
     """(normalised radius - 1) at (x, y) for the nuclear ellipse grown by ``pad``, and its gradient."""
     c, s = math.cos(nuc[NANG]), math.sin(nuc[NANG])
@@ -242,11 +280,12 @@ def nucleus_gap(nuc, x, y, pad):
 
 @njit(cache=True)
 def advance_cells(P, nrm, geo, act, pat, peg, pegq, touch, polar, slender, nuc, area0, overlap, speed, fib,
-                  dist, away, cleft, heal, W, H, h, rs):
+                  dist, away, cleft, heal, fold, knot, W, H, h, rs):
     """One mechanical substep of all contours, pegs, lamellipodia and nuclei."""
     n, K = P.shape[0], P.shape[1]
     measure(P, nrm, geo)
     find_contacts(P, nrm, W, H, dist, away, cleft, heal)
+    find_folds(P, fold, knot)
     new = np.empty((K, 2))
     a_touch = 1.0 - math.exp(-h / 1.5)
     for c in range(n):
@@ -327,10 +366,9 @@ def advance_cells(P, nrm, geo, act, pat, peg, pegq, touch, polar, slender, nuc, 
                 f = 0.5 * min(max(CLEFT - q, 0.0), 5.0)
                 vx -= f * nx
                 vy -= f * ny
-            if heal[c, k] > 0.0:
-                # Narrow clefts zip up from the bottom
-                vx += 2.2 * heal[c, k] * nx
-                vy += 2.2 * heal[c, k] * ny
+            # Narrow clefts zip up from the bottom, thin tails and folds are drawn in
+            vx += 2.2 * heal[c, k] * nx
+            vy += 2.2 * heal[c, k] * ny
             touch[c, k] += (near - touch[c, k]) * a_touch
             # ── the nucleus is stiff: the edge gives way ──
             gap, gx, gy = nucleus_gap(nuc[c], x, y, NUC_CLEAR)
@@ -343,6 +381,14 @@ def advance_cells(P, nrm, geo, act, pat, peg, pegq, touch, polar, slender, nuc, 
             tx, ty = -ny, nx
             vt = 0.55 * (le - lf) + 0.25 * iron * ((ex + fx) * tx + (ey + fy) * ty)
             q = vx * nx + vy * ny
+            if fold[c, k] != 0.0:
+                # Whatever is tied off by a crossing shrinks towards it within seconds, and the
+                # membrane left over evens out until the crossing dissolves
+                gx, gy = knot[c, k, 0] - x, knot[c, k, 1] - y
+                f = 0.8 * step01(0.5 * math.hypot(gx, gy) - 0.5)
+                gx, gy = f * gx + 0.9 * (ex + fx), f * gy + 0.9 * (ey + fy)
+                q, vt, drag = gx * nx + gy * ny, gx * tx + gy * ty, 1.0
+                peg[c, k, 2] = 0.0
             new[k, 0] = x + h * (q * nx / drag + vt * tx)
             new[k, 1] = y + h * (q * ny / drag + vt * ty)
         for k in range(K):
@@ -472,11 +518,26 @@ def advance_organelles(org, nuc, dnuc, dcent, inside, ox, oy, h, rs):
 
 # ── Coarse shape windows ─────────────────────────────────────────────────────
 
+@njit(cache=True, inline="always")
+def insert_crossing(xs, turn, m, x, up):
+    """Add a crossing of contour and scan line to the sorted list of ``m`` crossings.
+
+    ``turn`` holds the change of the winding number: a fold of the membrane counts as cell,
+    not as a hole.
+    """
+    i = m
+    while i > 0 and xs[i - 1] > x:
+        xs[i], turn[i] = xs[i - 1], turn[i - 1]
+        i -= 1
+    xs[i], turn[i] = x, 1.0 if up else -1.0
+
+
 @njit(cache=True)
 def window_cover(P, ox, oy, out):
     """Area coverage of each contour on its coarse window (exact horizontally, 3 lines per row)."""
     n, K = P.shape[0], P.shape[1]
     xs = np.empty(64)
+    turn = np.empty(64)
     sub = 3
     out[:] = 0.0
     for c in range(n):
@@ -488,17 +549,14 @@ def window_cover(P, ox, oy, out):
                 y0, y1 = (P[c, k, 1] - oy[c]) / GRID, (P[c, j, 1] - oy[c]) / GRID
                 if (y0 <= y) != (y1 <= y) and m < 64:
                     x0, x1 = (P[c, k, 0] - ox[c]) / GRID, (P[c, j, 0] - ox[c]) / GRID
-                    x = x0 + (y - y0) / (y1 - y0) * (x1 - x0) + 0.5
-                    i = m
-                    while i > 0 and xs[i - 1] > x:
-                        xs[i] = xs[i - 1]
-                        i -= 1
-                    xs[i] = x
+                    insert_crossing(xs, turn, m, x0 + (y - y0) / (y1 - y0) * (x1 - x0) + 0.5, y0 > y1)
                     m += 1
             row = r // sub
-            for q in range(0, m - 1, 2):
+            wind = 0.0
+            for q in range(m - 1):
+                wind += turn[q]
                 a, b = max(xs[q], 0.0), min(xs[q + 1], WIN - 1e-6)
-                if b <= a:
+                if wind < 0.5 or b <= a:
                     continue
                 ia, ib = int(a), int(b)
                 if ia == ib:
@@ -555,6 +613,8 @@ class Culture:
         self.away = np.zeros((n, N_NODE, 2))
         self.cleft = np.full((n, N_NODE), 1e9)
         self.heal = np.zeros((n, N_NODE))
+        self.fold = np.zeros((n, N_NODE))
+        self.knot = np.zeros((n, N_NODE, 2))
         self.peg = np.zeros((n, N_NODE, 3))
         self.pegq = self.P.copy()
         self.pat = np.zeros((n, N_PATCH, NA))
@@ -656,7 +716,7 @@ class Culture:
             o[c, left, O_Y] = ny + (rx + 3.0) * np.sin(np.arange(len(left)))
         dx = o[..., O_X] - (self.nuc[:, NX] + self.nuc[:, MTX])[:, None]
         dy = o[..., O_Y] - (self.nuc[:, NY] + self.nuc[:, MTY])[:, None]
-        o[..., O_ANG] = np.arctan2(dy, dx) + rng.normal(0.0, 0.55, (n, N_ORG))
+        o[..., O_ANG] = np.arctan2(dy, dx) + rng.normal(0.0, 0.8, (n, N_ORG))
         o[..., O_CURV] = rng.normal(0.0, 0.10, (n, N_ORG))
         o[..., O_Z] = rng.normal(0.0, 1.1, (n, N_ORG))
         o[..., O_LEFT] = rng.exponential(25.0, (n, N_ORG))
@@ -672,7 +732,8 @@ class Culture:
         for _ in range(steps):
             advance_cells(self.P, self.nrm, self.geo, self.act, self.pat, self.peg, self.pegq, self.touch,
                           self.polar, self.slender, self.nuc, self.area0, self.overlap, speed, self.fib,
-                          self.dist, self.away, self.cleft, self.heal, self.W, self.H, h, self.rs)
+                          self.dist, self.away, self.cleft, self.heal, self.fold, self.knot,
+                          self.W, self.H, h, self.rs)
 
     def _organelles(self, h: float, dnuc: np.ndarray, dcent: np.ndarray) -> None:
         advance_organelles(self.org, self.nuc, dnuc, dcent, self.inside, self.ox, self.oy, h, self.rs)

@@ -35,7 +35,7 @@ CURVE = 0.045                    # extra solubility of small granules (px): driv
 POOL = 0.0098                    # protein in a granule per px^3, relative to a typical cell's total
 AREA_REF = 5400.0
 R_SEED = 0.10                    # radius at nucleation: far too faint to be seen
-RUFFLE = np.array([0.110, 0.110, 0.055, 0.055, 0.026, 0.026])   # shape fluctuations (modes 2..4)
+RUFFLE = np.array([0.100, 0.100, 0.036, 0.036, 0.018, 0.018])   # shape fluctuations (modes 2..4)
 
 
 @njit(cache=True)
@@ -70,7 +70,7 @@ def advance_granules(g, nuc, geo, inside, ox, oy, dnuc, dcent, stress, sens, poo
             while hit(rs, rate, h) and tries < 6 and num < min(n_max, N):
                 tries += 1
                 for t in range(12):
-                    r = nuc[c, NRX] * (0.9 + 2.6 * math.sqrt(uni(rs)))
+                    r = nuc[c, NRX] * (0.95 + 2.3 * uni(rs) ** 0.85)      # densest around the nucleus
                     a = 2.0 * math.pi * uni(rs)
                     x = nuc[c, NX] + 0.35 * nuc[c, MTX] + r * math.cos(a)
                     y = nuc[c, NY] + 0.35 * nuc[c, MTY] + r * math.sin(a)
@@ -136,7 +136,7 @@ def advance_granules(g, nuc, geo, inside, ox, oy, dnuc, dcent, stress, sens, poo
                     o[G_TX] = v * (dx * ct - dy * st) / d
                     o[G_TY] = v * (dx * st + dy * ct) / d
                     o[G_LEFT] = 1.5 + 3.5 * uni(rs)
-            pull = 0.10 * step01((d - 8.0) / 25.0)
+            pull = 0.14 * step01((d - 8.0) / 25.0)
             o[G_VX] += (o[G_TX] - pull * dx / d - o[G_VX]) * a_v
             o[G_VY] += (o[G_TY] - pull * dy / d - o[G_VY]) * a_v
             vx, vy = o[G_VX] + o[G_JX], o[G_VY] + o[G_JY]

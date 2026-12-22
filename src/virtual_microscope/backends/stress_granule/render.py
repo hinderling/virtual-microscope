@@ -20,7 +20,7 @@ from numba import njit
 
 from virtual_microscope.backends.stress_granule.cells import (
     F_BOW, F_G, F_NODE, F_ON, F_X, F_Y, GRID, MTX, MTY, N_MITO, N_NODE, NANG, NRX, NRY, NX, NY,
-    O_AMP, O_ANG, O_CURV, O_SIZE, O_X, O_Y, O_Z, U_A, U_E, U_R, U_X, U_Y, U_Z, WIN, step01,
+    O_AMP, O_ANG, O_CURV, O_SIZE, O_X, O_Y, O_Z, U_A, U_E, U_R, U_X, U_Y, U_Z, WIN, insert_crossing,
 )
 from virtual_microscope.backends.stress_granule.granules import (
     G_C2, G_ON, G_R, G_X, G_Y, G_Z,
@@ -165,7 +165,10 @@ def compose_heights(ids, inside, wide, nuc, ox, oy, scale, swell, height, slope)
 
 @njit(cache=True)
 def smooth_outline(p, a, sub):
-    """Catmull-Rom refinement of a contour, with the edge activity ``a`` carried along."""
+    """Catmull-Rom refinement of a contour, with the edge activity ``a`` carried along.
+
+    Negative activity marks membrane that lies folded over the cell: there is no edge to be seen.
+    """
     K = p.shape[0]
     q = np.empty((K * sub, 2))
     b = np.empty(K * sub)
@@ -177,7 +180,7 @@ def smooth_outline(p, a, sub):
                 p0, p1, p2, p3 = p[i, d], p[k, d], p[j, d], p[m, d]
                 q[k * sub + s, d] = 0.5 * (2 * p1 + (p2 - p0) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t
                                            + (3 * p1 - p0 - 3 * p2 + p3) * t * t * t)
-            b[k * sub + s] = a[k] * (1.0 - t) + a[j] * t
+            b[k * sub + s] = -1.0 if a[k] < 0.0 or a[j] < 0.0 else a[k] * (1.0 - t) + a[j] * t
     return q, b
 
 
@@ -196,6 +199,7 @@ def raster_outline(q, b, x0, y0, sc, sd, act, box):
     if i0 >= i1 or j0 >= j1:
         return
     xs = np.empty(128)
+    turn = np.empty(128)
     for j in range(j0, j1):
         for i in range(i0, i1):
             sd[j, i] = f(-BAND)
@@ -204,18 +208,19 @@ def raster_outline(q, b, x0, y0, sc, sd, act, box):
         for k in range(M):
             n = k + 1 if k + 1 < M else 0
             if (py[k] <= j) != (py[n] <= j) and m < 128:
-                x = px[k] + (j - py[k]) / (py[n] - py[k]) * (px[n] - px[k])
-                r = m
-                while r > 0 and xs[r - 1] > x:
-                    xs[r] = xs[r - 1]
-                    r -= 1
-                xs[r] = x
+                insert_crossing(xs, turn, m, px[k] + (j - py[k]) / (py[n] - py[k]) * (px[n] - px[k]), py[k] > py[n])
                 m += 1
-        for r in range(0, m - 1, 2):
+        wind = 0.0
+        for r in range(m - 1):
+            wind += turn[r]
+            if wind < 0.5:
+                continue
             for i in range(max(int(math.ceil(xs[r])), i0), min(int(math.floor(xs[r + 1])) + 1, i1)):
                 sd[j, i] = f(BAND)
     for k in range(M):
         n = k + 1 if k + 1 < M else 0
+        if b[k] < 0.0 or b[n] < 0.0:
+            continue
         ax, ay, bx, by = px[k], py[k], px[n], py[n]
         ii0, ii1 = max(int(min(ax, bx) - pad), i0), min(int(max(ax, bx) + pad) + 2, i1)
         jj0, jj1 = max(int(min(ay, by) - pad), j0), min(int(max(ay, by) + pad) + 2, j1)
@@ -422,7 +427,7 @@ def draw_organelles(kind, out, org, dx, dy, x0, y0, sc, focus, gain):
             r = 0.42
             wd = math.hypot(r, blur)
             amp = org[k, O_AMP] * r / wd
-            amp *= -0.40 * gain if kind == GFP else 0.105
+            amp *= -0.40 * gain if kind == GFP else 0.088
             _thread(out, px, py, org[k, O_ANG], org[k, O_CURV] * org[k, O_SIZE], org[k, O_SIZE] * sc, wd * sc, amp, 0.45)
         else:
             r = org[k, O_SIZE]
