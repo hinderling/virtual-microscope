@@ -363,12 +363,12 @@ def distance_maps(
 
 
 def smooth_dense(p: np.ndarray, k: int) -> np.ndarray:
-    """Insert ``k-1`` periodic Catmull-Rom points per edge so close-ups stay round."""
-    a, b, c, d = np.roll(p, 1, axis=0), p, np.roll(p, -1, axis=0), np.roll(p, -2, axis=0)
-    out = np.empty((len(p) * k, 2), dtype=np.float64)
+    """Insert ``k-1`` Catmull-Rom points per edge of closed outlines ``(..., n, 2)``."""
+    a, b, c, d = np.roll(p, 1, axis=-2), p, np.roll(p, -1, axis=-2), np.roll(p, -2, axis=-2)
+    out = np.empty((*p.shape[:-2], p.shape[-2] * k, 2), dtype=np.float64)
     for i in range(k):
         t = i / k
-        out[i::k] = 0.5 * (
+        out[..., i::k, :] = 0.5 * (
             2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t * t
             + (3.0 * b - a - 3.0 * c + d) * t ** 3
         )

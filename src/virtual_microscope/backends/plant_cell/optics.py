@@ -297,15 +297,27 @@ def splat_lines(out, scale, x0, y0, a, b, amp_a, amp_b, sigma):
         ex, ey = bx - ax, by - ay
         ll = ex * ex + ey * ey + 1e-9
         inv = 0.5 / (s * s)
+        # Only walk the band around a slanting line, not its whole bounding box
+        slant = abs(ey) > 2.0
+        slope = ex / ey if slant else 0.0
+        half = r * math.sqrt(ll) / abs(ey) if slant else 0.0
         for y in range(py0, py1 + 1):
-            for x in range(px0, px1 + 1):
+            xa, xb = px0, px1
+            if slant:
+                xm = ax + (y - ay) * slope
+                xa, xb = max(px0, int(xm - half)), min(px1, int(xm + half) + 1)
+            for x in range(xa, xb + 1):
                 qx, qy = x - ax, y - ay
                 t = (qx * ex + qy * ey) / ll
                 t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
                 dx, dy = qx - t * ex, qy - t * ey
                 q = (dx * dx + dy * dy) * inv
                 if q < 3.65:
-                    v = (amp_a[i] + (amp_b[i] - amp_a[i]) * t) * (math.exp(-q) - 0.026)
+                    # (1 - q/8)^8: a bell without the cost of exp()
+                    e = 1.0 - 0.125 * q
+                    e *= e
+                    e *= e
+                    v = (amp_a[i] + (amp_b[i] - amp_a[i]) * t) * (e * e - 0.0077)
                     if v > out[y, x]:
                         out[y, x] = v
 

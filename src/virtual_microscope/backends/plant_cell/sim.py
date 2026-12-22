@@ -299,26 +299,29 @@ class PlantCellSim(SimBase):
     def _view_key(self, v: _View) -> tuple:
         return (round(v.x0, 3), round(v.y0, 3), v.fov, v.h, v.w, round(v.focus, 3), v.psf)
 
-    def _leaf_grid(self, v: _View, k: float, pad: int, h: int, w: int) -> tuple[np.ndarray, np.ndarray]:
-        """Leaf coordinates seen by every pixel of a buffer with ``k`` px binning."""
+    @staticmethod
+    def _leaf_grid(v: _View, k: float, pad: int, h: int, w: int) -> tuple[np.ndarray, np.ndarray]:
+        """Leaf coordinates of the pixels of a buffer with ``k`` px binning."""
         step = k / v.scale
         xs = v.x0 + (np.arange(w) + 0.5 - pad) * step
         ys = v.y0 + (np.arange(h) + 0.5 - pad) * step
-        if self._flaccid > 0.0:
-            # Invert x = m + f*D(m) on a coarse grid; the field is very smooth
-            cx, cy = np.linspace(xs[0], xs[-1], 33), np.linspace(ys[0], ys[-1], 33)
-            tgt = np.stack(np.meshgrid(cx, cy), axis=-1).reshape(-1, 2)
-            m = tgt
-            for _ in range(3):
-                m = tgt - self._flaccid * self._displacement(m)
-            m = m.reshape(33, 33, 2).astype(np.float32)
-            u = np.linspace(0.0, 32.0, w, dtype=np.float32)
-            t = np.linspace(0.0, 32.0, h, dtype=np.float32)
-            mu, mt = np.meshgrid(u, t)
-            m = cv2.remap(m, mu, mt, cv2.INTER_LINEAR)
-            return m[..., 0], m[..., 1]
-        gx, gy = np.meshgrid(xs.astype(np.float32), ys.astype(np.float32))
-        return gx, gy
+        return np.meshgrid(xs.astype(np.float32), ys.astype(np.float32))
+
+    def _slack_pixels(self, v: _View, pad: int) -> tuple[np.ndarray, np.ndarray]:
+        """Where each pixel of the slack leaf lies in an image of the turgid one."""
+        # Invert x = m + f*D(m) on a coarse grid; the field is very smooth
+        n = 33
+        tgt = np.stack(np.meshgrid(
+            v.x0 + np.linspace(0.5, v.w - 0.5, n) / v.scale, v.y0 + np.linspace(0.5, v.h - 0.5, n) / v.scale,
+        ), axis=-1).reshape(-1, 2)
+        m = tgt
+        for _ in range(3):
+            m = tgt - self._flaccid * self._displacement(m)
+        shift = ((m - tgt) * v.scale).reshape(n, n, 2).astype(np.float32)
+        u, t = np.meshgrid(np.linspace(0, n - 1, v.w, dtype=np.float32), np.linspace(0, n - 1, v.h, dtype=np.float32))
+        shift = cv2.remap(shift, u, t, cv2.INTER_LINEAR)
+        xs, ys = np.arange(v.w, dtype=np.float32) + pad, np.arange(v.h, dtype=np.float32) + pad
+        return shift[..., 0] + xs[None, :], shift[..., 1] + ys[:, None]
 
     # ──────────────────────────────────────────────────────────────────
     # Static layers: walls, surface texture, dirt
@@ -378,38 +381,54 @@ class PlantCellSim(SimBase):
         return out
 
     def _base(self, v: _View, what: str) -> np.ndarray:
-        """Cached static part of a channel for the current view and turgor."""
-        key = (what, self._view_key(v), round(self._flaccid, 4))
+        """Static part of a channel: walls and dirt, drawn once per view.
+
+        When the leaf goes slack the finished picture is only shifted along with
+        the walls, which costs a fraction of drawing it again.
+        """
+        key = (what, self._view_key(v))
         hit = self._base_cache.get(key)
-        if hit is not None:
-            return hit
+        if hit is None:
+            probe = np.stack(np.meshgrid(
+                v.x0 + np.linspace(0.0, v.fov, 9), v.y0 + np.linspace(0.0, v.fov, 9)), axis=-1).reshape(-1, 2)
+            reach = float(np.abs(self._displacement(probe)).max()) * v.scale
+            pad = 16 * (int(1.15 * reach + 4.0) // 16 + 1)
+            wide = v._replace(
+                x0=v.x0 - pad / v.scale, y0=v.y0 - pad / v.scale, fov=v.fov + 2 * pad / v.scale,
+                h=v.h + 2 * pad, w=v.w + 2 * pad,
+            )
+            hit = (pad, self._draw_base(wide, what))
+            while len(self._base_cache) >= 6:
+                self._base_cache.pop(next(iter(self._base_cache)))
+            self._base_cache[key] = hit
+        pad, img = hit
+        if self._flaccid <= 0.0:
+            return img[pad:-pad, pad:-pad]
+        mx, my = self._slack_pixels(v, pad)
+        return cv2.remap(img, mx, my, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+
+    def _draw_base(self, v: _View, what: str) -> np.ndarray:
+        """Walls of both layers and the dirt on them, in the turgid leaf."""
         if what == "log":
             out = self._wall_field(v, 0, "log") + self._wall_field(v, 1, "log")
             for patch, x, y, z, rad, ang, gain in self._debris:
-                q = self._to_world(np.array([[x, y]]))[0]
                 optics.stamp_patch(
-                    out, patch, v.scale, v.x0, v.y0, q[0], q[1], rad, ang, math.hypot(v.blur(z), v.psf), gain,
+                    out, patch, v.scale, v.x0, v.y0, x, y, rad, ang, math.hypot(v.blur(z), v.psf), gain,
                 )
-        else:
-            near, far = self._wall_field(v, 0, what), self._wall_field(v, 1, what)
-            sharp = near + 0.30 * far
-            # Plant fibres and detritus in the mount take up the dye as well
-            dirt = np.zeros((v.h, v.w, 3), np.float32)
-            for patch, x, y, z, rad, ang, gain in self._debris:
-                if rad < 24.0 or patch[64, :, 0].max() > 0.05:
-                    q = self._to_world(np.array([[x, y]]))[0]
-                    optics.stamp_patch(
-                        dirt, patch, v.scale, v.x0, v.y0, q[0], q[1], rad, ang, math.hypot(v.blur(z), v.psf), gain,
-                    )
-            sharp += 1.1 * np.clip(-dirt[..., 0], 0.0, 0.45)
-            haze = cv2.resize(cv2.GaussianBlur(
-                cv2.resize(sharp, (v.w // 8, v.h // 8), interpolation=cv2.INTER_AREA), (0, 0), 1.0 + 1.1 * v.scale,
-            ), (v.w, v.h), interpolation=cv2.INTER_LINEAR)
-            out = sharp + 0.14 * haze
-        while len(self._base_cache) >= 6:
-            self._base_cache.pop(next(iter(self._base_cache)))
-        self._base_cache[key] = out
-        return out
+            return out
+        sharp = self._wall_field(v, 0, what) + 0.30 * self._wall_field(v, 1, what)
+        # Plant fibres and detritus in the mount take up the dye as well
+        dirt = np.zeros((v.h, v.w, 3), np.float32)
+        for patch, x, y, z, rad, ang, gain in self._debris:
+            if rad < 24.0 or patch[64, :, 0].max() > 0.05:
+                optics.stamp_patch(
+                    dirt, patch, v.scale, v.x0, v.y0, x, y, rad, ang, math.hypot(v.blur(z), v.psf), gain,
+                )
+        sharp += 1.1 * np.clip(-dirt[..., 0], 0.0, 0.45)
+        haze = cv2.resize(cv2.GaussianBlur(
+            cv2.resize(sharp, (v.w // 8, v.h // 8), interpolation=cv2.INTER_AREA), (0, 0), 1.0 + 1.1 * v.scale,
+        ), (v.w, v.h), interpolation=cv2.INTER_LINEAR)
+        return sharp + 0.14 * haze
 
     def _illumination(self, v: _View) -> np.ndarray:
         """Lamp colour, uneven Koehler field and the dust that stays on the optics."""
@@ -453,7 +472,7 @@ class PlantCellSim(SimBase):
         buffers = [
             (np.zeros((v.h // k, v.w // k), np.float32), np.zeros((v.h // k, v.w // k), np.float32)) for k in (1, 2, 4, 8)
         ]
-        limits = ((0.0, 3.0), (1.5, 3.0), (1.5, 3.0), (1.5, 1e9))
+        limits = ((0.0, 2.0), (1.0, 2.0), (1.0, 2.0), (1.0, 1e9))
         for layer, sh in enumerate((self.upper, self.lower)):
             amp_od, amp_g = amps(sh, layer)
             xy = self._to_world(sh.pos[:, :2])
@@ -508,9 +527,14 @@ class PlantCellSim(SimBase):
 
     def _draw_membranes(self, v: _View, sh: LivingSheet, g: np.ndarray, stain: np.ndarray | None) -> None:
         """Strands through the vacuole, detached membranes and Hechtian strands."""
-        dark = np.zeros((v.h, v.w), np.float32)
         blur = v.blur(float(sh.z0.mean()) + 3.0)
         psf = math.hypot(v.psf, blur)
+        # Out-of-focus lines are wide and smooth: draw them on a coarser grid
+        k_px = 1 << int(np.clip(math.log2(max(psf * v.scale, 1.0)), 0, 3))
+        full = v
+        v = v._replace(scale=v.scale / k_px, h=v.h // k_px, w=v.w // k_px)
+        dark = np.zeros((v.h, v.w), np.float32)
+        light = np.zeros_like(dark)
 
         def width(base: float) -> float:
             return math.hypot(base, psf)
@@ -533,20 +557,32 @@ class PlantCellSim(SimBase):
             )
 
         gap = sh.membrane_gap()
-        loose = np.where(gap.max(axis=1) > 0.25)[0]
+        mid = sh.p.mean(axis=1)
+        near = np.all((mid > [v.x0 - 110.0, v.y0 - 110.0]) & (mid < [v.x0 + v.fov + 110.0, v.y0 + v.fov + 110.0]), axis=1)
+        loose = np.where((gap.max(axis=1) > 0.25) & near)[0]
         if len(loose):
-            k = 3
-            line = np.stack([smooth_dense(sh.p[c], k) for c in loose])
-            inner = np.stack([smooth_dense(sh.p[c] + 1.5 * sh.pn[c], k) for c in loose])
-            line, inner = self._to_world(line).astype(np.float64), self._to_world(inner).astype(np.float64)
+            k = 1 if v.scale < 0.8 else (2 if v.scale < 1.5 else 3)
+            line = self._to_world(smooth_dense(sh.p[loose], k)).astype(np.float64)
+            inner = self._to_world(smooth_dense(sh.p[loose] + 1.5 * sh.pn[loose], k)).astype(np.float64)
             free = _smoothstep((gap[loose] - 0.3) / 2.6)
             amp = np.repeat(free, k, axis=1).reshape(-1)
+            if psf * full.scale > 2.0 and k < 3:
+                # Seen out of focus every second vertex is plenty
+                line, inner, amp = line[:, ::2], inner[:, ::2], amp[::2]
             bright = np.zeros_like(dark)
-            body = np.zeros_like(dark)
             a, b = line.reshape(-1, 2), np.roll(line, -1, axis=1).reshape(-1, 2)
             s = width(0.50)
             optics.splat_lines(dark, v.scale, v.x0, v.y0, a, b, 0.36 * amp * 0.5 / s, 0.36 * amp * 0.5 / s, np.full(len(a), s))
-            optics.splat_lines(body, v.scale, v.x0, v.y0, a, b, 0.075 * amp, 0.075 * amp, np.full(len(a), width(2.6)))
+            # The film of cytoplasm under the membrane is broad: coarse grid again
+            kb = 1 << int(np.clip(math.log2(max(width(2.6) * v.scale / 1.3, 1.0)), 0, 3))
+            body = np.zeros((v.h // kb, v.w // kb), np.float32)
+            every = max(1, line.shape[1] // 60)
+            film = line[:, ::every]
+            optics.splat_lines(
+                body, v.scale / kb, v.x0, v.y0, film.reshape(-1, 2), np.roll(film, -1, axis=1).reshape(-1, 2),
+                0.075 * amp[::every], 0.075 * amp[::every], np.full(len(amp[::every]), width(2.6)),
+            )
+            body = cv2.resize(body, (v.w, v.h), interpolation=cv2.INTER_LINEAR)
             a, b = inner.reshape(-1, 2), np.roll(inner, -1, axis=1).reshape(-1, 2)
             s = width(0.6)
             optics.splat_lines(bright, v.scale, v.x0, v.y0, a, b, 0.16 * amp * 0.6 / s, 0.16 * amp * 0.6 / s, np.full(len(a), s))
@@ -575,11 +611,11 @@ class PlantCellSim(SimBase):
             fill = mask.astype(np.float32) * np.float32(1.0 / 255.0)
             if psf * v.scale > 1.0:
                 fill = cv2.GaussianBlur(fill, (0, 0), min(psf * v.scale, 8.0))
-            g += bright
-            g -= body * fill * 1.6 + 0.045 * fill
+            light += bright - body * fill * 1.6 - 0.045 * fill
             if stain is not None:
-                stain += 0.22 * fill
-        g -= dark
+                stain += 0.22 * (fill if k_px == 1 else cv2.resize(fill, (full.w, full.h), interpolation=cv2.INTER_LINEAR))
+        light -= dark
+        g += light if k_px == 1 else cv2.resize(light, (full.w, full.h), interpolation=cv2.INTER_LINEAR)
 
     # ──────────────────────────────────────────────────────────────────
     # Channels
