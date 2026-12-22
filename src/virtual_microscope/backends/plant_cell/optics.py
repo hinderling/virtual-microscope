@@ -99,7 +99,7 @@ def sprite_bank() -> tuple[np.ndarray, np.ndarray]:
         dot_size = rng.uniform(0.045, 0.078, len(pts)) * (1.5 if nucleus else 1.0)
         starch = rng.uniform(-0.45, 0.45, (int(rng.choice([0, 0, 0, 0, 1, 2])), 2)) if not nucleus else np.empty((0, 2))
         starch_r = rng.uniform(0.10, 0.20, len(starch))
-        contrast = rng.uniform(0.40, 0.80)
+        contrast = rng.uniform(0.50, 0.95)
         cloud_p = rng.uniform(0.0, 2.0 * np.pi, (5, 3))
         cloud_k = rng.normal(0.0, 3.0, (5, 2))
         for lv, (blur, size, ext) in enumerate(zip(_LEVEL_BLUR, _LEVEL_SIZE, _LEVEL_EXT)):
@@ -124,9 +124,9 @@ def sprite_bank() -> tuple[np.ndarray, np.ndarray]:
                 # Grana: stacks of thylakoids, the dark grains in the green disc
                 # The rounded margin bends light outwards: a soft dark edge that takes
                 # its colour from the disc, and a thin bright line around it.
-                dens = body ** 0.42 * soft * (0.68 + 0.13 * cloud + contrast * np.clip(spots, 0.0, 1.15))
-                dens += 0.30 * soft * np.exp(-((rho - 0.93) / 0.085) ** 2)
-                rim = -0.50 * np.exp(-((rho - 0.965) / 0.075) ** 2) + 0.20 * body - 0.10 * spots * soft
+                dens = body ** 0.42 * soft * (0.62 + 0.13 * cloud + contrast * np.clip(spots, 0.0, 1.15))
+                dens += 0.10 * soft * np.exp(-((rho - 0.92) / 0.10) ** 2)
+                rim = -0.58 * np.exp(-((rho - 0.955) / 0.080) ** 2) + 0.20 * body - 0.10 * spots * soft
                 rim += 0.26 * np.exp(-((rho - 1.13) / 0.075) ** 2)
                 for q, r in zip(starch, starch_r):
                     d = np.hypot((uu - q[0]) * 1.25, vv - q[1]) / r
@@ -314,12 +314,14 @@ def splat_lines(out, scale, x0, y0, a, b, amp_a, amp_b, sigma):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def shade_walls(out, sdf, lean, lam, lo, hi, gain, scale, sig, wall_tint, cell_tint, strength):
+def shade_walls(out, sdf, lean, lam, lo, hi, gain, scale, sig, wall_tint, cell_tint, strength, gas_depth):
     """Log-transmission of one sheet of cell walls and the empty cells between.
 
     ``sdf`` is the distance to the inner wall face (>0 inside a cell), ``lean`` the
     same seen a little higher up in the leaf (walls are never exactly vertical),
     ``lam`` the distance to the middle lamella, ``lo``/``hi`` slow and fine noise.
+    Where three cells meet, the wall can split and hold a little gas: such
+    intercellular spaces (deeper than ``gas_depth`` in the wall) look black.
     """
     h, w = sdf.shape
     w1, w2, w3 = 0.62, 0.85, 1.0
@@ -361,6 +363,10 @@ def shade_walls(out, sdf, lean, lam, lo, hi, gain, scale, sig, wall_tint, cell_t
                     v -= a5 * (0.7 + 0.6 * lo[y, x]) * math.exp(-0.5 * q * q)
                 if d > 0.0:
                     v -= 0.085 * math.exp(-d / 4.5)
+            gas = (-d - gas_depth) / (0.7 + sig)
+            if gas > 0.0 and lo[y, x] > 0.15:
+                gas = min(gas, 1.0) * min((lo[y, x] - 0.15) * 3.0, 1.0)
+                v -= 1.05 * gas * gas * (3.0 - 2.0 * gas) * 0.7 / (0.7 + sig)
             v *= strength
             cg = gain[y, x]
             for c in range(3):
@@ -368,23 +374,31 @@ def shade_walls(out, sdf, lean, lam, lo, hi, gain, scale, sig, wall_tint, cell_t
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def shade_calcofluor(out, sdf, lean, lam, lo, hi, scale, sig):
-    """Cellulose brightness: walls seen on edge glow, the flat cell faces barely do."""
+def shade_calcofluor(out, sdf, lean, lam, lo, hi, fib, sig):
+    """Cellulose brightness: walls seen on edge glow, the flat cell faces barely do.
+
+    ``fib`` is noise drawn out along the cell files, like the microfibrils; dye
+    uptake is patchy, and primary pit fields leave thin dark gaps.
+    """
     h, w = sdf.shape
     edge = 0.75 + sig
     for y in range(h):
         for x in range(w):
-            u = (sdf[y, x] + 0.1) / edge
+            d = sdf[y, x]
+            u = (d + 0.1) / edge
             wall = 1.0 if u < -1.0 else (0.0 if u > 1.0 else 0.5 - 0.75 * u + 0.25 * u * u * u)
             ul = lean[y, x] / (edge + 1.3)
             soft = 1.0 if ul < -1.0 else (0.0 if ul > 1.0 else 0.5 - 0.75 * ul + 0.25 * ul * ul * ul)
             q = lam[y, x] / (0.5 + sig)
-            mid = 0.16 * math.exp(-0.5 * q * q) if q < 4.0 else 0.0
-            m = 1.0 + 0.17 * lo[y, x] + 0.09 * hi[y, x]
-            face = 0.050 + 0.012 * lo[y, x] + 0.012 * hi[y, x]
-            d = sdf[y, x]
-            glow = 0.10 * math.exp(-d / 3.5) if d > 0.0 else 0.10
-            out[y, x] = wall * (0.86 - mid) * m + 0.20 * soft * m + face + glow
+            mid = 0.24 * math.exp(-0.5 * q * q) if q < 4.0 else 0.0
+            m = 1.0 + 0.24 * lo[y, x] + 0.10 * hi[y, x] + 0.13 * fib[y, x]
+            pit = (hi[y, x] - 1.25) * 1.4
+            pit = 0.0 if pit < 0.0 else (1.0 if pit > 1.0 else pit)
+            m *= 1.0 - 0.45 * pit / (1.0 + sig)
+            m = 0.15 if m < 0.15 else m
+            face = 0.052 + 0.016 * lo[y, x] + 0.010 * hi[y, x] + 0.020 * fib[y, x]
+            glow = 0.11 * math.exp(-d / 4.0) if d > 0.0 else 0.11
+            out[y, x] = wall * (0.80 - mid) * m + 0.22 * soft * m + face + glow
 
 
 # ── Final composition ────────────────────────────────────────────────────────

@@ -55,7 +55,8 @@ class _Dye(NamedTuple):
     cell: tuple[float, float, float]
 
 
-_LIVING = _Dye((0.66, 0.31, 1.36), (0.0, 0.0, 0.0), (0.070, 0.045, 0.135), (0.036, 0.012, 0.090))
+# Unstained, the only other pigment is the brown of the odd dead cell
+_LIVING = _Dye((0.66, 0.31, 1.36), (0.22, 0.40, 0.85), (0.070, 0.045, 0.135), (0.036, 0.012, 0.090))
 _STAINS = {
     "elodea": _LIVING,
     "unstained": _LIVING,
@@ -166,11 +167,11 @@ class PlantCellSim(SimBase):
             small(self.cell_width_range, 0.66), self.wall_thickness * 0.85,
         )
         self.upper = LivingSheet(
-            self._upper_leaf, rng, z0=_Z_UPPER, half_depth=(11.0, 13.5), chloroplasts=(40, 72),
+            self._upper_leaf, rng, z0=_Z_UPPER, half_depth=(11.0, 13.5), chloroplasts=(34, 64),
             radius=(5.5, 6.7), dead_cells=1, world=world,
         )
         self.lower = LivingSheet(
-            self._lower_leaf, rng, z0=_Z_LOWER, half_depth=(9.0, 10.5), chloroplasts=(22, 40),
+            self._lower_leaf, rng, z0=_Z_LOWER, half_depth=(9.0, 10.5), chloroplasts=(15, 30),
             radius=(4.6, 5.8), world=world,
         )
         self.n_cells = self._upper_leaf.n_cells
@@ -358,10 +359,16 @@ class PlantCellSim(SimBase):
             optics.shade_walls(
                 out, sdf, lean, lam, lo, hi, tone, v.scale / k, base_sig,
                 np.array(self._dye.wall), np.array(self._dye.cell), (1.0, 0.85)[layer],
+                0.36 * self.wall_thickness + 1.0,
             )
         else:
             out = np.empty((h, w), dtype=np.float32)
-            optics.shade_calcofluor(out, sdf, lean, lam, lo, hi, v.scale / k, base_sig)
+            c, si = math.cos(self._upper_leaf.angle), math.sin(self._upper_leaf.angle)
+            fib = cv2.remap(
+                self._tile_fine, 0.45 * (c * gx + si * gy), 2.4 * (c * gy - si * gx),
+                cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP,
+            )
+            optics.shade_calcofluor(out, sdf, lean, lam, lo, hi, fib, base_sig)
         if k > 1:
             rest = math.sqrt(max(sig * sig - base_sig * base_sig, 0.0)) * v.scale / k
             if rest > 0.3:
@@ -386,6 +393,15 @@ class PlantCellSim(SimBase):
         else:
             near, far = self._wall_field(v, 0, what), self._wall_field(v, 1, what)
             sharp = near + 0.30 * far
+            # Plant fibres and detritus in the mount take up the dye as well
+            dirt = np.zeros((v.h, v.w, 3), np.float32)
+            for patch, x, y, z, rad, ang, gain in self._debris:
+                if rad < 24.0 or patch[64, :, 0].max() > 0.05:
+                    q = self._to_world(np.array([[x, y]]))[0]
+                    optics.stamp_patch(
+                        dirt, patch, v.scale, v.x0, v.y0, q[0], q[1], rad, ang, math.hypot(v.blur(z), v.psf), gain,
+                    )
+            sharp += 1.1 * np.clip(-dirt[..., 0], 0.0, 0.45)
             haze = cv2.resize(cv2.GaussianBlur(
                 cv2.resize(sharp, (v.w // 8, v.h // 8), interpolation=cv2.INTER_AREA), (0, 0), 1.0 + 1.1 * v.scale,
             ), (v.w, v.h), interpolation=cv2.INTER_LINEAR)
@@ -415,6 +431,14 @@ class PlantCellSim(SimBase):
         tint = np.stack([1.0 + 0.012 * u, np.ones_like(u), 1.0 - 0.020 * u + 0.012 * t], axis=-1)
         self._illum = (field[..., None] * tint * lamp).astype(np.float32)
         return self._illum
+
+    def _epi_field(self, v: _View) -> np.ndarray:
+        """Excitation falls off towards the corners, never quite centred."""
+        rng = np.random.default_rng(self._seed + 78)
+        cx, cy = rng.uniform(-0.08, 0.08, 2)
+        u = (np.arange(v.w, dtype=np.float32) + 0.5) / v.w - 0.5 - np.float32(cx)
+        t = (np.arange(v.h, dtype=np.float32) + 0.5) / v.h - 0.5 - np.float32(cy)
+        return 1.04 - 0.52 * (u[None, :] ** 2 + t[:, None] ** 2)
 
     # ──────────────────────────────────────────────────────────────────
     # Living contents
@@ -565,17 +589,21 @@ class PlantCellSim(SimBase):
         """``(static log field, od, g, stain or None)`` for transmitted light."""
         def amps(sh, layer):
             alive = sh.alive[sh.cell]
-            chl = np.where(sh.is_nucleus, 0.0, sh.pigment * np.where(alive, 1.0, 0.42))
-            ref = np.where(sh.is_nucleus, 0.42, np.where(alive, 0.36, 0.48))
+            chl = np.where(sh.is_nucleus, 0.0, sh.pigment * np.where(alive, 1.0, 0.45))
+            ref = np.where(sh.is_nucleus, 0.42, np.where(alive, 0.36, 0.42))
             return chl, ref
 
+        def pigment(sh, layer):
+            dead = ~sh.alive[sh.cell]
+            return np.where(dead, 0.75, 0.0) + np.where(sh.is_nucleus & dyed, 0.75, 0.0), np.zeros(len(dead))
+
         od, g = self._draw_bodies(v, v.psf, amps, lens_gain=0.55)
-        tinted = any(self._dye.protoplasm)
+        dyed = self._dye is not _LIVING
+        dead = self._upper_leaf.centre[~self.upper.alive]
+        near = np.all((dead > [v.x0 - 130.0, v.y0 - 130.0]) & (dead < [v.x0 + v.fov + 130.0, v.y0 + v.fov + 130.0]), axis=1)
         stain = None
-        if tinted:
-            stain, _ = self._draw_bodies(
-                v, v.psf, lambda sh, _l: (np.where(sh.is_nucleus, 0.75, 0.0), np.zeros(len(sh.rad))), 0.0,
-            )
+        if dyed or near.any():
+            stain, _ = self._draw_bodies(v, v.psf, pigment, 0.0)
         for sh in (self.upper, self.lower):
             gr = sh.granules
             xyz = gr[:, :3].copy()
@@ -586,10 +614,10 @@ class PlantCellSim(SimBase):
             optics.splat_dots(g, v.scale, v.x0, v.y0, xyz, 1.25 * sh.g_size, amp, v.focus, v.psf, v.spread, v.dof)
             nx, nr = self._nucleoli(sh)
             optics.splat_dots(g, v.scale, v.x0, v.y0, nx, nr, np.full(len(nr), -0.13), v.focus, v.psf, v.spread, v.dof)
-            if stain is not None:
+            if dyed:
                 optics.splat_dots(stain, v.scale, v.x0, v.y0, nx, nr, np.full(len(nr), 0.5), v.focus, v.psf, v.spread, v.dof)
-        self._draw_membranes(v, self.upper, g, stain)
-        self._draw_membranes(v, self.lower, g, stain)
+        self._draw_membranes(v, self.upper, g, stain if dyed else None)
+        self._draw_membranes(v, self.lower, g, stain if dyed else None)
         rods = self._rod_dots()
         optics.splat_dots(
             g, v.scale, v.x0, v.y0, rods, np.full(len(rods), 0.85), np.full(len(rods), -0.26),
@@ -635,7 +663,7 @@ class PlantCellSim(SimBase):
         haze = cv2.resize(cv2.GaussianBlur(
             cv2.resize(od, (v.w // 8, v.h // 8), interpolation=cv2.INTER_AREA), (0, 0), 1.0 + 1.2 * v.scale,
         ), (v.w, v.h), interpolation=cv2.INTER_LINEAR)
-        sig = 158.0 * od + 15.0 * haze
+        sig = (158.0 * od + 15.0 * haze) * self._epi_field(v)
         return 250.0 * (1.0 - np.exp(-sig / 250.0)) + 1.0
 
     def _render_dapi(self, v: _View) -> np.ndarray:
@@ -650,7 +678,7 @@ class PlantCellSim(SimBase):
         # A nucleus gets brighter edge-on in proportion to its depth; damp that
         for sh, k in ((self.upper, 1.0), (self.lower, 0.62)):
             nx, nr = self._nucleoli(sh)
-            optics.splat_dots(od, v.scale, v.x0, v.y0, nx, nr, np.full(len(nr), -0.95 * k), v.focus, v.psf, v.spread, v.dof)
+            optics.splat_dots(od, v.scale, v.x0, v.y0, nx, nr, np.full(len(nr), -1.55 * k), v.focus, v.psf, v.spread, v.dof)
         rods = self._rod_dots()
         optics.splat_dots(
             od, v.scale, v.x0, v.y0, rods, np.full(len(rods), 0.8), np.full(len(rods), 0.34),
@@ -660,11 +688,11 @@ class PlantCellSim(SimBase):
         haze = cv2.resize(cv2.GaussianBlur(
             cv2.resize(od, (v.w // 8, v.h // 8), interpolation=cv2.INTER_AREA), (0, 0), 1.0 + 1.0 * v.scale,
         ), (v.w, v.h), interpolation=cv2.INTER_LINEAR)
-        sig = 74.0 * np.maximum(od, 0.0) + 14.0 * haze + 8.0 * walls
+        sig = (56.0 * np.maximum(od, 0.0) + 12.0 * haze + 8.0 * walls) * self._epi_field(v)
         return 250.0 * (1.0 - np.exp(-sig / 250.0)) + 0.6
 
     def _render_calcofluor(self, v: _View) -> np.ndarray:
-        sig = 205.0 * self._base(v, "cellulose")
+        sig = 215.0 * self._base(v, "cellulose") * self._epi_field(v)
         return 250.0 * (1.0 - np.exp(-sig / 250.0))
 
     # ──────────────────────────────────────────────────────────────────

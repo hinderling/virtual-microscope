@@ -519,7 +519,7 @@ class LivingSheet:
             for d in rng.choice(inside, min(dead_cells, len(inside)), replace=False):
                 self.alive[d] = False
         self.fdir = rng.choice([-1.0, 1.0], c)
-        self.speed = np.clip(rng.lognormal(np.log(6.2), 0.42, c), 1.6, 12.0)
+        self.speed = np.clip(rng.lognormal(np.log(8.0), 0.40, c), 2.0, 15.0)
         self.speed[rng.random(c) < 0.08] *= 0.2
 
         # Organelles
@@ -566,6 +566,14 @@ class LivingSheet:
             self.home == 0, rng.uniform(-0.72, 0.72, m) * hh, self.home * (hh - self.thk - 1.0)
         )
         self.pos[self.held > 0, :2] = mid[self.held > 0]
+        # In a dead cell the contents have collapsed into a few loose clumps
+        for d in np.where(~self.alive)[0]:
+            i = np.arange(self.off[d], self.off[d + 1])
+            clump = layer.centre[d] + rng.normal(0.0, 0.17, (3, 2)) * layer.length[d]
+            self.pos[i, :2] = clump[rng.integers(0, 3, len(i))] + rng.normal(0.0, 11.0, (len(i), 2))
+            self.home[i] = np.where(rng.random(len(i)) < 0.6, -1, 1)
+            self.pos[i, 2] = rng.uniform(-0.8, 0.5, len(i)) * self.half_depth[d]
+            self.rad[i] *= 1.08
         self.nrm3 = np.zeros((m, 3))
         self.nrm3[:, :2] = np.where((self.home == 0)[:, None], wn, 0.0)
         self.nrm3[:, 2] = np.where(self.home == 0, 0.0, 1.0)
@@ -599,7 +607,7 @@ class LivingSheet:
         self._update_strand_geometry()
 
         # Small granules (mitochondria, spherosomes) that make the stream visible
-        g_belt, g_strand, g_vac = 46, 7, 5
+        g_belt, g_strand, g_vac = 64, 8, 5
         cells = np.arange(c)
         kinds = np.concatenate([
             np.full(g_belt, -1), np.repeat(np.arange(N_STRANDS), g_strand), np.full(g_vac, -2),
