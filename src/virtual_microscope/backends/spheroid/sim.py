@@ -33,16 +33,18 @@ from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 # Per objective: finest useful sampling (px/um), lateral blur (um), axial half depth of focus
-# (um), growth of the blur circle with defocus (um/um)
+# (um), growth of the blur circle with defocus (um/um), contrast of fine detail and lamp level
+# in brightfield (the condenser is set up anew for every objective)
 _LENS = {
-    10: (1.5, 0.55, 3.6, 0.17),
-    20: (2.0, 0.42, 2.3, 0.26),
-    40: (2.7, 0.27, 1.3, 0.42),
-    100: (4.5, 0.20, 0.8, 0.62),
+    10: (1.5, 0.55, 3.6, 0.17, 1.0, 208.0),
+    20: (2.0, 0.42, 2.3, 0.26, 1.0, 208.0),
+    40: (2.7, 0.27, 1.3, 0.42, 1.3, 222.0),
+    100: (4.5, 0.20, 0.8, 0.62, 2.1, 246.0),
 }
 
 # Out-of-focus layers: distance from the focus (um), thickness they stand for (um)
 _LAYERS = ((6.5, 6.0), (15.0, 11.0), (31.0, 21.0), (58.0, 34.0))
+
 
 class _Grid:
     """Pixel grid in the specimen plane: sample (i, j) sits at ``x0 + i * px, y0 + j * px``."""
@@ -81,7 +83,7 @@ class _View:
     """The camera field with two canvases: ``A`` for sharp things, ``B`` (4x coarser) for blurred ones."""
 
     def __init__(self, x, y, s, w, h, objective):
-        res, sxy, self.sz, self.tan = _LENS[objective]
+        res, sxy, self.sz, self.tan, self.contrast, self.lamp = _LENS[objective]
         self.x, self.y, self.s, self.w, self.h = x, y, s, w, h
         f = min(1.0, res / s)
         self.A = _Grid(0, 0, 1.0 / (s * f), round(w * f), round(h * f))
@@ -97,11 +99,15 @@ class _View:
         return full if plane is None else full[plane.slice]
 
     def split(self, fine, coarse, sig):
-        """Route bodies to the canvas that resolves them; yields (image, grid, indices)."""
-        sharp = sig < 1.1 * self.B.px
-        for img, g, k in ((fine, self.A, np.flatnonzero(sharp)), (coarse, self.B, np.flatnonzero(~sharp))):
+        """Route bodies to the canvas that resolves them; yields (image, grid, indices, weights).
+
+        The two canvases overlap, so a body that drifts out of focus never switches abruptly.
+        """
+        u = smooth((sig / self.B.px - 0.8) / 0.6)
+        for img, g, share in ((fine, self.A, 1.0 - u), (coarse, self.B, u)):
+            k = np.flatnonzero(share > 0.0)
             if len(k):
-                yield img, g, k
+                yield img, g, k, share[k].astype(np.float32)
 
     def compose(self, fine, coarse, gain):
         """Sum of both canvases at camera resolution, times a coarse ``gain`` map."""
@@ -393,7 +399,7 @@ class SpheroidSim(SimBase):
             seed=((t.seed % 6007) * 0.0107).astype(f32),
             mu0=MU_LIVE,
             mu=np.where(dead, MU_LIVE + 0.0150 * smooth(td / 25.0) * (1.0 - 0.7 * gone), MU_LIVE).astype(f32),
-            dead=dead,
+            dead=dead, decay=np.where(dead, smooth(td / 20.0), 0.0).astype(f32),
         )
         b = t.bits
         age = t.time - b[:, 4]
@@ -479,8 +485,8 @@ class SpheroidSim(SimBase):
         dz = np.abs(pos[:, 2] - z0)
         sig = np.sqrt(v.sxy ** 2 + (0.55 * v.tan * np.maximum(dz - 0.5 * r, 0.0)) ** 2).astype(np.float32)
         amp = (amp * np.exp(-dz / 60.0)).astype(np.float32)
-        for img, g, k in v.split(fine, coarse, sig):
-            optics.splat_bodies(img, g.x0, g.y0, g.px, pos[k, 0], pos[k, 1], r[k], amp[k], sig[k], seed[k],
+        for img, g, k, share in v.split(fine, coarse, sig):
+            optics.splat_bodies(img, g.x0, g.y0, g.px, pos[k, 0], pos[k, 1], r[k], amp[k] * share, sig[k], seed[k],
                                 np.full(len(k), rough, np.float32), self._sections.tex_vol, t)
 
     def _propidium(self, c: dict, v: "_View", z0: float) -> np.ndarray:
@@ -495,9 +501,9 @@ class SpheroidSim(SimBase):
                           + (deep * (c["loose"][k0] < 0.5)) ** 2).astype(np.float32)
             amp = (185.0 * c["pi"][k0] * np.exp(-dz / 30.0)).astype(np.float32)
             rad, frag, fs, sp, seed = c["pin"][k0], c["frag"][k0], c["fsize"][k0], c["spread"][k0], c["seed"][k0]
-            for img, g, k in v.split(fine, coarse, sig):
-                optics.splat_nuclei(img, g.x0, g.y0, g.px, pos[k, 0], pos[k, 1], amp[k], sig[k], rad[k], frag[k],
-                                    fs[k], sp[k], seed[k], self._sections.tex_vol, c["t"], g is v.A)
+            for img, g, k, share in v.split(fine, coarse, sig):
+                optics.splat_nuclei(img, g.x0, g.y0, g.px, pos[k, 0], pos[k, 1], amp[k] * share, sig[k], rad[k], frag[k],
+                                    fs[k], sp[k], seed[k], self._sections.tex_vol, c["t"], 0.8 * v.B.px if g is v.A else 0.0)
         b = c["bits"]
         self._splat_loose(fine, coarse, v, z0, b["pos"], b["r"] * 0.8, 130.0 * b["pi"] * b["vis"], b["seed"], c["t"], 0.25)
         # DNA set free by lysis and light scattered in the core form a soft glow
@@ -516,7 +522,7 @@ class SpheroidSim(SimBase):
             # Refraction: a slight defocus turns edges of the refractive index into bright / dark lines
             wide = cv2.resize(ph, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
             wide = cv2.resize(blur(wide, 0.8 / p.px), (p.w, p.h), interpolation=cv2.INTER_LINEAR)
-            fine[p.slice] = 0.36 * (blur(ph, 0.25 / p.px) - wide) - 0.8 * dk
+            fine[p.slice] = v.contrast * (0.36 * (blur(ph, 0.25 / p.px) - wide) - 0.8 * dk)
         # The condenser aperture is small, so brightfield looks through a thick slab: neighbouring
         # layers overlap and no single clean outline of the cells emerges
         for dz in (3.2, 7.5, 16.0, 32.0):
@@ -561,21 +567,22 @@ class SpheroidSim(SimBase):
         b = c["bits"]
         for pos, r, amp, ab, seed, rough in (
             (c["pos"][loose], c["rad"][loose] * 1.12, 0.55 * c["loose"][loose] * c["dens"][loose],
-             c["loose"][loose] * np.where(c["dead"][loose], 0.30, 0.06), c["seed"][loose],
-             np.where(c["dead"][loose], 0.20, 0.05)),
+             c["loose"][loose] * (0.06 + 0.24 * c["decay"][loose]), c["seed"][loose],
+             0.05 + 0.15 * c["decay"][loose]),
             (b["pos"], b["r"], 0.26 * b["dens"] * b["vis"], 0.30 * b["vis"], b["seed"], np.full(len(b["r"]), 0.28)),
         ):
             if not len(pos):
                 continue
-            iu = np.clip((pos[:, 0] - v.B.x0) / px, 0, v.B.w - 1).astype(int)
-            iv = np.clip((pos[:, 1] - v.B.y0) / px, 0, v.B.h - 1).astype(int)
-            amp, ab = amp * hide[iv, iu], ab * hide[iv, iu]
+            seen = cv2.remap(hide, ((pos[:, 0] - v.B.x0) / px).astype(np.float32),
+                             ((pos[:, 1] - v.B.y0) / px).astype(np.float32), cv2.INTER_LINEAR,
+                             borderMode=cv2.BORDER_REPLICATE)[:, 0]
+            amp, ab = amp * seen, ab * seen
             dz = (pos[:, 2] - z0).astype(np.float32)
             wide = 0.45 * v.tan * np.abs(dz)
-            for img, g, k in v.split(fine, coarse, wide):
+            for img, g, k, share in v.split(fine, coarse, wide):
                 optics.splat_refractile(
-                    img, g.x0, g.y0, g.px, pos[k, 0], pos[k, 1], dz[k], r[k].astype(np.float32), amp[k].astype(np.float32),
-                    ab[k].astype(np.float32), seed[k], rough[k].astype(np.float32), self._sections.tex_vol, c["t"], v.tan,
+                    img, g.x0, g.y0, g.px, pos[k, 0], pos[k, 1], dz[k], r[k].astype(np.float32),
+                    (amp[k] * share).astype(np.float32), (ab[k] * share).astype(np.float32), seed[k], rough[k].astype(np.float32), self._sections.tex_vol, c["t"], v.tan,
                     max(v.sxy, 0.5 * g.px))
         out = v.compose(fine, coarse, None)
         return np.exp(np.minimum(out, 0.30, out=out), out=out)
@@ -591,10 +598,10 @@ class SpheroidSim(SimBase):
                 return self._crop_fov(img).astype(np.float32)
         c, view, z0 = self._specimen(), self._view(), float(self.focal_plane - self.tissue_z)
         if mode == 1:
-            return self._calcein(c, view, z0) + 1.5
+            return self._calcein(c, view, z0) + 4.5            # dye in the medium
         if mode == 2:
-            return self._propidium(c, view, z0) + 0.8
-        return 208.0 * self._brightfield(c, view, z0)
+            return self._propidium(c, view, z0) + 2.5
+        return view.lamp * self._brightfield(c, view, z0)
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
         """Full-world image for generic tools (BGR)."""

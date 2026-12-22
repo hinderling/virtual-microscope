@@ -199,10 +199,12 @@ def shade(cal, phase, dark, f1, f2, i1, i2, x0, y0, px, z, pos, M, rad, reach, R
             g2 = gx * gx + gy * gy
             se = math.sqrt(g2 * sxy * sxy + gz * gz * sz * sz) + 1e-3
             b = i2[v, u]
-            mix, mem, e = 0.0, 0.0, 2.3 if b < 0 else 0.5 * min(d2 - d1, 7.0)
+            mix, mem, other, e = 0.0, 0.0, 0.0, 2.3 if b < 0 else 0.5 * min(d2 - d1, 7.0)
             if b >= 0 and d2 - d1 < 4.6:
                 e = 0.5 * (d2 - d1)
                 hx, hy, hz = _grad(x - pos[b, 0] + wx, y - pos[b, 1] + wy, z - pos[b, 2] + wz, M, b)
+                # How much of the neighbour is in focus here: it shows where this cell ends
+                other = _cdf((reach[b] - d2) / (math.sqrt((hx * hx + hy * hy) * sxy * sxy + hz * hz * sz * sz) + 1e-3)) * alpha[b]
                 hx, hy, hz = 0.5 * (hx - gx), 0.5 * (hy - gy), 0.5 * (hz - gz)
                 s2 = (hx * hx + hy * hy) * sxy * sxy + hz * hz * sz * sz
                 sg = math.sqrt(s2) + 1e-3
@@ -210,20 +212,23 @@ def shade(cal, phase, dark, f1, f2, i1, i2, x0, y0, px, z, pos, M, rad, reach, R
                 q = e * e / (tm * tm + s2)
                 if q < 9.0:
                     q = 1.0 + 0.25 * q
-                    mem = tm / math.sqrt(tm * tm + s2) / (q * q)
+                    mem = other * tm / math.sqrt(tm * tm + s2) / (q * q)
                 # rounded saddle where two cells meet the medium
                 k = 1.8 - (d2 - d1)
                 if k > 0.0:
                     d1 -= k * k / 7.2
             cov = _cdf((reach[a] - d1) / se) * alpha[a]
-            if cov <= 0.002:
+            if cov + other <= 0.002:
                 continue
+            # Weights of the two cells; symmetric, so nothing changes across the bisector
+            wa = cov * (1.0 - mix * other)
+            wb = other * (1.0 - (1.0 - mix) * cov)
             # Cell-fixed frame; two copies of the texture creep through each other, so it churns
             bx = R[0, 0] * qx + R[1, 0] * qy + R[2, 0] * qz
             by = R[0, 1] * qx + R[1, 1] * qy + R[2, 1] * qz
             bz = R[0, 2] * qx + R[1, 2] * qy + R[2, 2] * qz
             ox, oy, oz = toff[a, 0], toff[a, 1], toff[a, 2]
-            t1 = 0.0 if level == 0 else _tri(tex, 0, bx * 1.10 + ox + 0.060 * t, by * 1.10 + oy, bz * 1.10 + oz)
+            t1 = 0.0 if level == 0 else _tri(tex, 0, bx * 1.65 + ox + 0.090 * t, by * 1.65 + oy, bz * 1.65 + oz)
             t2 = _tri(tex, 1, bx * 0.62 + oy, by * 0.62 + oz - 0.040 * t, bz * 0.62 + ox + 0.02 * t)
             # Nucleus: an ellipsoid, softened like everything else
             nuc = 0.0
@@ -235,7 +240,7 @@ def shade(cal, phase, dark, f1, f2, i1, i2, x0, y0, px, z, pos, M, rad, reach, R
             t0, nucleolus = 0.0, 0.0
             if level == 2:
                 # Organelles near the resolution limit, only worth it at high magnification
-                t0 = _tri(tex, 2, bx * 2.3 + oz - 0.10 * t, by * 2.3 + ox + 0.07 * t, bz * 2.3 + oy)
+                t0 = _tri(tex, 2, bx * 3.6 + oz - 0.16 * t, by * 3.6 + ox + 0.11 * t, bz * 3.6 + oy)
                 if nuc > 0.02:
                     w1 = 0.45 * nrad[a]
                     ax_, ay_, az_ = nx - w1 * math.sin(ox + 0.011 * t), ny - w1 * math.sin(oy - 0.009 * t), nz - w1 * math.sin(oz)
@@ -257,26 +262,22 @@ def shade(cal, phase, dark, f1, f2, i1, i2, x0, y0, px, z, pos, M, rad, reach, R
                 lens = min(e, reach[a] - d1, 3.0) * (1.0 / 3.0)
                 s = bright[a] * (0.80 + 0.20 * lens * (2.0 - lens) + 0.13 * t2 + 0.07 * t1 + 0.05 * t0 * (1.0 - nuc)
                                  - ves + 0.21 * nuc - 0.18 * nucleolus - 0.62 * chrom)
-                if mix > 0.0:
-                    s += mix * (bright[b] - s)
-                cal[v, u] = max(s, 0.0) * (1.0 - 0.62 * mem) * cov
+                cal[v, u] = (max(s, 0.0) * wa + 0.95 * bright[b] * wb) * (1.0 - 0.62 * mem)
             else:
                 g = grain[a]
                 body = 1.0 - 0.75 * nuc
                 n = dens[a] * (1.0 + 0.14 * g * t2 + (0.15 * t1 + 0.13 * t0) * g * body - 0.10 * nuc + 0.25 * nucleolus + 0.5 * chrom)
-                if mix > 0.0:
-                    n += mix * (dens[b] - n)
                 # Every cell is a small lens: thickest in its middle
                 lens = min(e, reach[a] - d1, 3.6) * (1.0 / 3.6)
-                phase[v, u] = (n + 0.60 * lens * (2.0 - lens) - 0.22 * mem) * cov
+                phase[v, u] = n * wa + dens[b] * wb + (0.60 * lens * (2.0 - lens) - (0.12 + 0.16 * warp[v, u, 3]) * mem) * cov
                 spots = 0.6 * _cdf((t1 - 1.0) * 1.8) + 0.9 * _cdf((t0 - 1.1) * 1.6)
                 # The sign of the line along a contact depends on how the membranes lie: it comes and goes
                 line = mem * (0.06 + 0.07 * warp[v, u, 3])
-                dark[v, u] = (0.13 * g * spots * body + line + 0.08 * chrom + 0.05 * nucleolus + 0.02 * g) * cov
+                dark[v, u] = (0.20 * g * spots * body + line + 0.08 * chrom + 0.05 * nucleolus + 0.02 * g) * cov
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def splat_nuclei(img, x0, y0, px, cx, cy, amp, sig, rad, frag, fsize, spread, seedoff, tex, t, fine):
+def splat_nuclei(img, x0, y0, px, cx, cy, amp, sig, rad, frag, fsize, spread, seedoff, tex, t, smax):
     """Dead nuclei: condensed lumps that break into fragments; ``sig`` is the blur (um)."""
     h, w = img.shape
     for c in range(cx.shape[0]):
@@ -285,7 +286,10 @@ def splat_nuclei(img, x0, y0, px, cx, cy, amp, sig, rad, frag, fsize, spread, se
         s, r, sp = sig[c], rad[c], spread[c]
         if amp[c] * r * r < 0.5 * (r * r + 1.3 * s * s):      # lost in the background
             continue
-        nk = 4 if s < 1.4 * r else 1                          # too blurred to tell fragments apart
+        # With growing blur the fragments merge into one soft spot, and the texture disappears
+        apart = min(max(3.4 - 2.0 * s / r, 0.0), 1.0)
+        nk = 4 if apart > 0.0 else 1
+        rough = min(max(2.0 - 2.0 * s / smax, 0.0), 1.0) if smax > 0.0 else 0.0
         L = r * (1.6 + 0.8 * sp) + 2.3 * s + px
         u0 = max(0, int((cx[c] - L - x0) / px))
         u1 = min(w, int((cx[c] + L - x0) / px) + 2)
@@ -299,8 +303,8 @@ def splat_nuclei(img, x0, y0, px, cx, cy, amp, sig, rad, frag, fsize, spread, se
             for u in range(u0, u1):
                 x = x0 + u * px - cx[c]
                 n1 = 0.0
-                if fine:
-                    n1 = _tri(tex, 1, x * 0.55 + o, y * 0.55 + 2.0 * o, 0.7 * o + 0.012 * t)
+                if rough > 0.0:
+                    n1 = rough * _tri(tex, 1, x * 0.55 + o, y * 0.55 + 2.0 * o, 0.7 * o + 0.012 * t)
                 best = 0.0
                 for k in range(nk):
                     # fragments start inside one body and move apart while they shrink
@@ -319,11 +323,13 @@ def splat_nuclei(img, x0, y0, px, cx, cy, amp, sig, rad, frag, fsize, spread, se
                     p = _cdf((re - d) / (s + 0.12))
                     p *= 0.62 + 0.38 * math.sqrt(max(0.0, 1.0 - d2 / (m * m)))
                     p *= rk * rk / (rk * rk + 1.3 * s * s)
+                    if k > 0:
+                        p *= apart
                     if p > best:
                         best = p
                 if best > 0.0:
-                    if fine:
-                        best *= 1.0 + 0.17 * _tri(tex, 0, x * 1.7 + 3.0 * o, y * 1.7 + o, o + 0.02 * t) + 0.08 * n1
+                    if rough > 0.0:
+                        best *= 1.0 + 0.17 * rough * _tri(tex, 0, x * 1.7 + 3.0 * o, y * 1.7 + o, o + 0.02 * t) + 0.08 * n1
                     img[v, u] += amp[c] * best
 
 
@@ -488,7 +494,7 @@ class SectionRenderer:
 
     def __init__(self, seed: int):
         self.warp_vol = make_noise(seed * 7 + 1, (2.6, 2.6, 2.6, 2.0))
-        self.tex_vol = make_noise(seed * 7 + 2, (0.95, 1.9, 0.80))
+        self.tex_vol = make_noise(seed * 7 + 2, (1.45, 1.9, 1.35))
 
     def cut(self, c: dict, grid, z: float, sxy: float, sz: float, margin: float = 0.0) -> Plane | None:
         """Section the cells ``c`` (see ``SpheroidSim._specimen``) on ``grid`` at height ``z``."""

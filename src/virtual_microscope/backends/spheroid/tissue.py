@@ -440,8 +440,9 @@ class Tissue:
         if paired.any():                                     # the spindle turns with its two cells
             i = np.flatnonzero(paired)
             away = self.pos[i] - self.pos[self.sis[i]]
-            far = np.linalg.norm(away, axis=1) > 1.0
-            self.axis[i[far]] = away[far] / np.linalg.norm(away[far], axis=1, keepdims=True)
+            gap = np.linalg.norm(away, axis=1, keepdims=True)
+            ax = self.axis[i] + (1.0 - math.exp(-h / 2.5)) * smooth(gap / 4.0) * (away / (gap + 1e-9) - self.axis[i])
+            self.axis[i] = ax / np.linalg.norm(ax, axis=1, keepdims=True)
         length = np.where(paired, 2.0 * (1.0 - SISTER_SHRINK) * self.rm * smooth(self.ts / T_SEP), -1.0)
         _pair_forces(self.pos, r, w, coh, self.sis, length, free, self._F, self._S, self._N, self._W, self._K)
         self.touch += (1.0 - math.exp(-h / 2.5)) * (np.minimum(1.0, 4.0 * self._K) - self.touch)
@@ -592,7 +593,9 @@ class Tissue:
             self.sens[idx] = rng.normal(size=m)
             self.life[idx] = CORE_LIFE * rng.uniform(0.6, 1.5, m)
             self.frag[idx] = rng.normal(size=(m, 4, 3)).clip(-1.7, 1.7)
+        old = self.tvel[twins]
         self.tvel[twins] = rng.normal(0.0, 0.05, (len(twins), 3))
+        self.toff[twins] += (old - self.tvel[twins]) * self.clock    # same texture now, different later
         self.axis[twins] *= -1.0                             # always points away from the sister
         self.sis[mothers], self.sis[twins] = twins, mothers
 
