@@ -1,9 +1,8 @@
 """pollen_tube backend for virtual-microscope.
 
-Continuous staggered-germination apical tip-growth backend — pollen grains
-germinate asynchronously with oscillatory extension rate, tip-focused Ca2+
-gradient, cytoplasmic reverse-fountain organelle streaming, and realistic
-long-horizon tube senescence / osmotic burst turnover.
+A live germination culture: grains hydrate and germinate one after the other, tubes grow
+at the tip in pulses, stream, meet, deflect, form callose plugs, burst or stop, and are
+replaced by fresh grains.  See :mod:`growth` for the biology and :mod:`render` for the optics.
 """
 
 from pathlib import Path
@@ -14,14 +13,15 @@ from virtual_microscope._init_standard import load_cfg
 
 BACKEND_INFO = {
     "description": (
-        "Continuous staggered-germination pollen tube assay (~10 cycling pollen "
-        "grains plus dormant ungerminated grains on agar). Dormant grains "
-        "germinate asynchronously over time while growing tubes extend along "
-        "undulating headings at an oscillatory rate (period ~25 steps, amplitude "
-        "+/-55%) with reverse-fountain cytoplasmic streaming, callose plugs, and "
-        "tip-focused [Ca2+] leading growth by ~90 deg. Mature tubes that exit "
-        "off-screen or undergo osmotic tip burst smoothly senesce and turn over "
-        "as dormant grains germinate, sustaining active tip growth indefinitely."
+        "Live in vitro germination culture of pollen in a drop of medium: about 10 grains "
+        "that cycle through hydration, germination, growth and death, among folded, hollow "
+        "and burst grains that never germinate. Tubes meander and extend only at the tip, "
+        "in pulses (period ~25 steps, +/-55%), while the older wall stays put. Organelles "
+        "stream in a reverse fountain behind the clear zone, the vegetative nucleus and "
+        "generative cell follow the tip, and callose plugs seal off the emptied old part. Tips that meet "
+        "a tube or a grain are deflected and slide along it, or climb over it. The "
+        "tip-focused Ca2+ gradient pulses with growth and lags it slightly. Spent tubes "
+        "stop or burst, spill their cytoplasm, float off and are replaced by new grains."
     ),
     "channels": ["brightfield", "calcium"],
     "continuous": True,
@@ -30,23 +30,25 @@ BACKEND_INFO = {
     "modality": "Brightfield (DIC / oblique) + GCaMP-like tip Ca2+ fluorescence",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "Run continuous timelapses at 10x or 20x across short or long horizons "
-        "(30-300+ steps). Detect active tips per frame in the calcium channel "
-        "(bright oscillating apical dome) and link nearest-neighbour trajectories "
-        "to quantify:\n"
-        "  - oscillatory extension rate dL/dt (px/step) and cycle period\n"
-        "  - tip Ca2+ phase lead (~90 deg ahead of growth rate) and gradient decay\n"
-        "  - staggered germination onset timing and mature tube burst/turnover\n"
-        "  - pharmacology via Perfusion: Drug (latrunculin-B) stalls extension, "
-        "    Drug_B (BAPTA-AM) flattens tip Ca2+ oscillations, Fast accelerates "
-        "    hypo-osmotic tip burst & turnover, Wash restores baseline growth."
+        "Run continuous timelapses at 10x or 20x (30-300+ steps), zoom in to 40x or 100x "
+        "for streaming and the clear zone. In the calcium channel a threshold finds the "
+        "active tips; link them over time to quantify:\n"
+        "  - the pulsing extension rate dL/dt (px/step) and its period\n"
+        "  - the phase of tip Ca2+ relative to growth (it lags by ~0.1 period) and the "
+        "decay length of the gradient\n"
+        "  - germination: Ca2+ marks the pore ~14 steps before the tube emerges\n"
+        "  - streaming, from kymographs along a tube in brightfield at 40x\n"
+        "  - encounters: which tips slide along an obstacle, which climb over it\n"
+        "  - pharmacology via Perfusion: apply Drug, Drug_B or Fast, then Wash."
     ),
     "device_effects": {
         "Perfusion": (
-            "Drug (latrunculin-B): tip extension scales to 0.05x base rate (near-stall); "
-            "Drug_B (BAPTA-AM): tip Ca2+ gradient flattens (oscillation amp -> 0, peak -> 0.35x); "
-            "Fast (hypo-osmotic flow): elevates osmotic tip-burst rate & turnover on mature tubes; "
-            "Off/Slow/Medium/Wash: drug cleared / baseline physiological growth."
+            "Effects set in and wash out over ~10-20 steps. "
+            "Drug (latrunculin B): growth stalls at 0.05x, pulses and Ca2+ gradient fade, organelles "
+            "invade the clear zone and the tip swells; after a wash the tube grows on and leaves a bulge; "
+            "Drug_B (BAPTA-AM): Ca2+ gradient drops to 0.35x, pulses stop, growth creeps at 0.22x; "
+            "Fast (hypo-osmotic flow): tips swell slightly and burst often, spilling cytoplasm; "
+            "Off/Slow/Medium/Wash: normal growth."
         ),
     },
     "key_parameters": {
@@ -56,7 +58,7 @@ BACKEND_INFO = {
         "oscillation_amplitude": "+/- fraction of base rate (default 0.55)",
         "tube_width_px": "Tube diameter in world px (default 7.5)",
         "ca_decay_length_px": "Tip-gradient e-folding distance (default 12)",
-        "ca_phase_lead": "Tip-Ca leads growth by this radians (default pi/2)",
+        "ca_phase_lead": "Phase of tip Ca relative to growth in radians, negative = lag (default -0.65)",
         "continuous": "Run continuous staggered-germination & turnover mode (default True)",
         "seed": "RNG seed",
     },

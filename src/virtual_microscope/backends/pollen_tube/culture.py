@@ -31,7 +31,7 @@ class PollenCulture:
         self.p = dict(base_rate=base_rate, rate_jitter=rate_jitter, period=period,
                       tube_width=tube_width, wander=wander, bias=bias)
         self.prm = np.array([osc_amp, ca_lead, 52.0])
-        self.n_by = min(max(5, int(round(8 * (world / 512.0) ** 2))), 60)
+        self.n_by = min(max(5, int(round(8 * (world / 512.0) ** 2))), 110)
         N = n + self.n_by
         self.S = np.zeros((N, g.NCOL))
         self.state = np.full(N, g.DORMANT, np.int64)

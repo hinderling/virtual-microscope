@@ -270,7 +270,7 @@ def draw_tubes(mode, phi, amb, S, state, P, cnt, plugs, nplug, tile, coarse, res
                 u = s[g.VAVG] * apical + (1.0 - apical) * lane * s[g.STREAM] + (1.0 - apical) * s[g.VAVG] * smooth(rr * 2.0 - 0.8)
                 grain = flow_texture(tile, res, q, D, u, clk, 7.0 * i + salt)
                 clear = smooth((xt - 3.0 * s[g.FRONT]) / (13.0 * s[g.FRONT] + 0.5))
-                rough = (0.035 + 0.055 * clear) * (1.0 - 0.8 * nuc)
+                rough = (0.014 + 0.072 * clear) * (1.0 - 0.8 * nuc)
                 # inverted cone of secretory vesicles
                 cone = smooth((1.0 - rr - xt / 11.0) * 2.5) * s[g.FRONT] * (0.0 if dead else 1.0)
                 o = N_CYTO * cy * (ri - 0.75 * rv) * (1.0 + rough * grain + 0.10 * cone * (1.0 + 0.8 * grain))

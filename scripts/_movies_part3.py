@@ -73,14 +73,13 @@ def _format_phase_fixed(img: np.ndarray, lo: float = 18.0, hi: float = 238.0) ->
 # ── 1. pollen_tube ───────────────────────────────────────────────────────────
 
 def movie_pollen_tube(seed: int = 0) -> list[np.ndarray]:
-    """10x germinating pollen tubes: true-color RGB BF -> oscillating apical Ca2+ timelapse."""
+    """10x germination culture: growing, meeting and bursting tubes in BF, then pulsing tip Ca2+ on top."""
     from virtual_microscope.backends.pollen_tube import create_sim
 
     sim = create_sim(n_tubes=10, seed=seed)
     sim.auto_step = False
 
-    # Brief warmup so opening frames showcase dormant grains germinating alongside mature oscillating tips
-    for _ in range(15):
+    for _ in range(6):
         sim.step(dt=1.0)
 
     n_frames = 96
@@ -93,9 +92,9 @@ def movie_pollen_tube(seed: int = 0) -> list[np.ndarray]:
         if fl_alpha <= 0.0:
             frames.append(bf_rgb)
         else:
-            ca = snap_mode(sim, mode=1, exposure=95.0)
+            ca = snap_mode(sim, mode=1, exposure=50.0)
             f = _gray2d(ca)
-            norm = np.clip((f - 2.0) / 188.0, 0.0, 1.0)
+            norm = np.clip((f - 8.0) / 205.0, 0.0, 1.0)
             g = np.power(norm, 0.85)
             core = np.clip((norm - 0.72) / 0.28, 0.0, 1.0) ** 1.4
             ca_rgb = np.empty((*f.shape, 3), dtype=np.uint8)
@@ -110,7 +109,7 @@ def movie_pollen_tube(seed: int = 0) -> list[np.ndarray]:
                     fluo_weight=1.02 * fl_alpha,
                 )
             )
-        sim.step(dt=1.8)
+        sim.step(dt=0.6)         # slow enough for the eye to follow the streaming
 
     return frames
 
