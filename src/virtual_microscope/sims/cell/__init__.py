@@ -1,4 +1,2 @@
-"""Agent-based cell simulation: physics, rendering, cell cycle."""
+"""Crawling fibroblasts: phase-field motility, light-activated Rac, wave-optical rendering."""
 from virtual_microscope.sims.cell.sim import ScatteredCellSim
-from virtual_microscope.sims.cell.cycle_manager import CellCycleManager
-from virtual_microscope.sims.cell.renderer import CellCycleRenderer
