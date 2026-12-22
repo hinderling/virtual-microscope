@@ -180,13 +180,13 @@ class PlantCellSim(SimBase):
         self._map_res = min(2.0, 3072.0 / world)
         self._maps = []
         for leaf in (self._upper_leaf, self._lower_leaf):
-            sdf, lam, label = distance_maps(leaf, world, self._map_res, _PAD)
+            sdf, lam2, label = distance_maps(leaf, world, self._map_res, _PAD)
             grown = label.astype(np.float32)
             kernel = np.ones((3, 3), np.uint8)
             for _ in range(int(6 * self._map_res)):
                 grown = np.where(grown > 0, grown, cv2.dilate(grown, kernel))
             tone = np.concatenate(([1.0], rng.normal(1.0, 0.35, leaf.n_cells).clip(0.2, 2.2)))
-            self._maps.append((sdf, lam, label, tone[grown.astype(int)].astype(np.float32)))
+            self._maps.append((sdf, lam2, label, tone[grown.astype(int)].astype(np.float32)))
         self._make_deformation(rng, world)
         self._tile_slow = make_periodic_tile(256, sigma_px=9.0, seed=seed + 4101)     # 1 px/unit
         self._tile_fine = make_periodic_tile(512, sigma_px=1.5, seed=seed + 4102)     # 2 px/unit
@@ -350,17 +350,17 @@ class PlantCellSim(SimBase):
         sdf_map, lam_map, _, tone_map = self._maps[layer]
         rep = cv2.BORDER_REPLICATE
         sdf = cv2.remap(sdf_map, mx, my, interp, borderMode=rep)
-        lam = cv2.remap(lam_map, mx, my, cv2.INTER_LINEAR, borderMode=rep)
+        lam2 = cv2.remap(lam_map, mx, my, interp, borderMode=rep)
         lo = cv2.remap(self._tile_slow, gx - 0.5, gy - 0.5, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
         hi = cv2.remap(self._tile_fine, gx * 2.0, gy * 2.0, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
         # Walls lean: their upper edge is displaced against the focal plane
         lean_x = 1.5 * r * (1.0 if layer == 0 else -0.6)
-        lean = cv2.remap(sdf_map, mx + lean_x * (1.0 + 0.5 * lo), my - 0.7 * lean_x, cv2.INTER_LINEAR, borderMode=rep)
+        lean = cv2.remap(sdf_map, mx + lean_x * (1.0 + 0.5 * lo), my - 0.7 * lean_x, interp, borderMode=rep)
         if what == "log":
             tone = cv2.remap(tone_map, mx, my, cv2.INTER_NEAREST, borderMode=rep)
             out = np.empty((h, w, 3), dtype=np.float32)
             optics.shade_walls(
-                out, sdf, lean, lam, lo, hi, tone, v.scale / k, base_sig,
+                out, sdf, lean, lam2, lo, hi, tone, v.scale / k, base_sig,
                 np.array(self._dye.wall), np.array(self._dye.cell), (1.0, 0.85)[layer],
                 0.36 * self.wall_thickness + 1.0,
             )
@@ -371,7 +371,7 @@ class PlantCellSim(SimBase):
                 self._tile_fine, 0.45 * (c * gx + si * gy), 2.4 * (c * gy - si * gx),
                 cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP,
             )
-            optics.shade_calcofluor(out, sdf, lean, lam, lo, hi, fib, base_sig)
+            optics.shade_calcofluor(out, sdf, lean, lam2, lo, hi, fib, base_sig)
         if k > 1:
             rest = math.sqrt(max(sig * sig - base_sig * base_sig, 0.0)) * v.scale / k
             if rest > 0.3:

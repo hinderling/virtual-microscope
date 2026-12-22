@@ -33,28 +33,23 @@ def _fluorescence_lut(
 
 def _snap_bf_rgb(sim) -> np.ndarray:
     bf = snap_channel(sim, mode=0, exposure=50.0)
-    if bf.ndim == 3:
-        bf = bf[..., ::-1].copy()  # PlantCellSim mode 0 is OpenCV BGR
-        return bf
-    return gray_to_rgb(bf, stretch=False)
+    return bf if bf.ndim == 3 else gray_to_rgb(bf, stretch=False)
 
 
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
-    """Return 4 visually compelling 512x512 RGB images of living green Elodea leaf cells.
+    """Four 512x512 RGB views of a living Elodea leaf.
 
-    1. Living green Elodea brightfield (translucent walls, clear vacuoles, peripheral chloroplasts)
-    2. Epifluorescence merge: Chlorophyll red autofluorescence + Calcofluor-White cellulose walls + DAPI nuclei
-    3. Hypertonic osmotic plasmolysis via Perfusion='Drug' (retracted protoplasts, clustered chloroplasts, Hechtian strands)
-    4. Deplasmolysis recovery via Perfusion='Wash' (re-expanded turgid protoplasts resuming peripheral cyclosis)
+    1. Overview at 10x: cell files, streaming chloroplasts, second layer below
+    2. Fluorescence merge: chlorophyll (red), cellulose walls (cyan), nuclei (blue)
+    3. Close-up while the protoplasts pull away from the wall in salt water
+    4. Later: rounded protoplasts on Hechtian strands
     """
     from virtual_microscope.backends.plant_cell import create_sim
 
     sim = create_sim(world_size=512, staining="elodea", seed=seed, internal_scale=4)
 
-    # Panel 1: Living green Elodea brightfield (turgid steady state)
     img1 = _snap_bf_rgb(sim)
 
-    # Panel 2: Multi-channel epifluorescence merge (Chlorophyll red + Calcofluor-White cyan + DAPI blue)
     dapi = snap_channel(sim, mode=1, exposure=55.0)
     cfw = snap_channel(sim, mode=2, exposure=55.0)
     chl = snap_channel(sim, mode=3, exposure=55.0)
@@ -63,15 +58,15 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     chl_rgb = _fluorescence_lut(chl, _CHLORO_RGB, hi_pct=99.70)
     img2 = composite_add(composite_add(chl_rgb, cfw_rgb), dapi_rgb)
 
-    # Panel 3: Hypertonic plasmolysis via Perfusion='Drug'
+    # Panel 3: salt water, protoplasts still held at a few sites
     sim.state_devices["Perfusion"] = {"label": "Drug", "state": "4"}
-    for _ in range(22):
+    for _ in range(9):
         sim.step(dt=1.0)
+    sim.current_objectiv = 20
     img3 = _snap_bf_rgb(sim)
 
-    # Panel 4: Reversible deplasmolysis recovery via Perfusion='Wash'
-    sim.state_devices["Perfusion"] = {"label": "Wash", "state": "6"}
-    for _ in range(30):
+    # Panel 4: the last sites have let go
+    for _ in range(22):
         sim.step(dt=1.0)
     img4 = _snap_bf_rgb(sim)
 

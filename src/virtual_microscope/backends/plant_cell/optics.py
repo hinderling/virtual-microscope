@@ -326,12 +326,12 @@ def splat_lines(out, scale, x0, y0, a, b, amp_a, amp_b, sigma):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def shade_walls(out, sdf, lean, lam, lo, hi, gain, scale, sig, wall_tint, cell_tint, strength, gas_depth):
+def shade_walls(out, sdf, lean, lam2, lo, hi, gain, scale, sig, wall_tint, cell_tint, strength, gas_depth):
     """Log-transmission of one sheet of cell walls and the empty cells between.
 
     ``sdf`` is the distance to the inner wall face (>0 inside a cell), ``lean`` the
     same seen a little higher up in the leaf (walls are never exactly vertical),
-    ``lam`` the distance to the middle lamella, ``lo``/``hi`` slow and fine noise.
+    ``lam2`` the squared distance to the middle lamella, ``lo``/``hi`` slow and fine noise.
     Where three cells meet, the wall can split and hold a little gas: such
     intercellular spaces (deeper than ``gas_depth`` in the wall) look black.
     """
@@ -370,9 +370,9 @@ def shade_walls(out, sdf, lean, lam, lo, hi, gain, scale, sig, wall_tint, cell_t
                 q = lean[y, x] / s4
                 if q * q < 12.0:
                     v -= a4 * m * math.exp(-0.5 * q * q)
-                q = lam[y, x] / s5
-                if q * q < 12.0:
-                    v -= a5 * (0.7 + 0.6 * lo[y, x]) * math.exp(-0.5 * q * q)
+                q = max(lam2[y, x], 0.0) / (s5 * s5)
+                if q < 12.0:
+                    v -= a5 * (0.7 + 0.6 * lo[y, x]) * math.exp(-0.5 * q)
                 if d > 0.0:
                     v -= 0.085 * math.exp(-d / 4.5)
             gas = (-d - gas_depth) / (0.7 + sig)
@@ -386,7 +386,7 @@ def shade_walls(out, sdf, lean, lam, lo, hi, gain, scale, sig, wall_tint, cell_t
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def shade_calcofluor(out, sdf, lean, lam, lo, hi, fib, sig):
+def shade_calcofluor(out, sdf, lean, lam2, lo, hi, fib, sig):
     """Cellulose brightness: walls seen on edge glow, the flat cell faces barely do.
 
     ``fib`` is noise drawn out along the cell files, like the microfibrils; dye
@@ -401,12 +401,12 @@ def shade_calcofluor(out, sdf, lean, lam, lo, hi, fib, sig):
             wall = 1.0 if u < -1.0 else (0.0 if u > 1.0 else 0.5 - 0.75 * u + 0.25 * u * u * u)
             ul = lean[y, x] / (edge + 1.3)
             soft = 1.0 if ul < -1.0 else (0.0 if ul > 1.0 else 0.5 - 0.75 * ul + 0.25 * ul * ul * ul)
-            q = lam[y, x] / (0.5 + sig)
-            mid = 0.24 * math.exp(-0.5 * q * q) if q < 4.0 else 0.0
+            q = max(lam2[y, x], 0.0) / (0.5 + sig) ** 2
+            mid = 0.24 * math.exp(-0.5 * q) if q < 16.0 else 0.0
             m = 1.0 + 0.24 * lo[y, x] + 0.10 * hi[y, x] + 0.13 * fib[y, x]
-            pit = (hi[y, x] - 1.25) * 1.4
+            pit = (hi[y, x] - 0.9) / 1.9
             pit = 0.0 if pit < 0.0 else (1.0 if pit > 1.0 else pit)
-            m *= 1.0 - 0.45 * pit / (1.0 + sig)
+            m *= 1.0 - 0.60 * pit * pit * (3.0 - 2.0 * pit) / (1.0 + sig)
             m = 0.15 if m < 0.15 else m
             face = 0.052 + 0.016 * lo[y, x] + 0.010 * hi[y, x] + 0.020 * fib[y, x]
             glow = 0.11 * math.exp(-d / 4.0) if d > 0.0 else 0.11

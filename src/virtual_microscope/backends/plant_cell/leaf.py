@@ -359,7 +359,10 @@ def distance_maps(
     for c in range(layer.n_cells):
         poly = np.round(((layer.lumen[c] + pad) * res - 0.5) * 16.0).astype(np.int32)
         cv2.fillPoly(label, [poly], c + 1, cv2.LINE_8, 4)
-    return sdf, np.abs(lam), label
+    # Rounds the crease in the middle of thin walls, which would show as beads at 100x
+    sdf = cv2.GaussianBlur(sdf, (0, 0), 0.7)
+    # Squared, the lamella distance has no crease and can be enlarged smoothly
+    return sdf, lam * lam, label
 
 
 def smooth_dense(p: np.ndarray, k: int) -> np.ndarray:
