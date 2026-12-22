@@ -14,8 +14,9 @@ BACKEND_INFO = {
     "modality": "Phase-contrast + 3-channel epifluorescence + SLM projection",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "Cells crawl inside rounded-square wells with contact inhibition and "
-        "retraction fibres. Segment nuclei in miRFP (H2B-miRFP670), read out "
+        "Cells crawl inside rounded-square wells: thin lamellipodia protrude and "
+        "ruffle, adhesions stay fixed on the substrate, tails stretch, detach and "
+        "leave retraction fibres, and contact makes cells turn away. Segment nuclei in miRFP (H2B-miRFP670), read out "
         "pathway activity via the cytoplasm-to-nucleus (C/N) ratio of ERK-KTR "
         "in mScarlet (bright nuclei when resting, exporting to the cytoplasm "
         "after stimulation), inspect optoFGFR expression in mVenus, and deliver "

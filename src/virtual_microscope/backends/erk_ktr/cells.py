@@ -1,85 +1,150 @@
-"""Cell physics (numba) and the optogenetic cell.
+"""Crawling mechanics and signalling of the optogenetic cells.
 
-The population lives in flat arrays owned by :class:`virtual_microscope.backends.erk_ktr.sim.OptoErkSim`
-(``centers``, ``velocities``, ``radii``, ``adhesions``, ...); each
-:class:`OptogeneticCell` holds *views* into its own row, so physics,
-collisions, stimulation and rendering all see one copy of the state and
-nothing has to be synced.
+The population lives in flat arrays owned by :class:`Population`; each
+:class:`OptogeneticCell` is a thin view into one row, so physics, contacts,
+stimulation and rendering all see one copy of the state.
 
-Migration model (stick-slip crawling)
--------------------------------------
-Cells are star polygons (24 vertices at fixed angles, per-vertex radius)
-that move the way fibroblasts do, not by gliding:
+Outline
+-------
+A cell outline is a closed curve ``r(theta)`` around a moving reference point
+(``centers``, the lagging centroid), sampled at ``N_VERT`` fixed directions.  The
+*curve* is what moves: every point has a normal velocity in the frame of the glass,
+and moving the reference point only re-expresses the same curve.  A part of the
+edge with zero velocity therefore really stands still on the substrate, however
+far the body travels.
 
-* every vertex can **adhere** to the substrate. Adhered vertices act as
-  springs anchored at their tip: when the cell body moves, they stay
-  (approximately) world-anchored, so the radius behind a moving cell
-  stretches into a dragging tail while overrun front adhesions slacken.
-* a cell maintains at most ``N_FRONTS`` **protrusion fronts**: coherent
-  lamellipodial arcs spanning several adjacent vertices that grow for a
-  few seconds and adhere, so they pull the centre forward. New fronts
-  spawn stochastically, aimed near an internal polarity direction (a
-  persistent random walk, re-pointed by light).
-* the centre moves by **force balance**: sum of the tension in all adhered
-  vertices, divided by a drag that grows with the number of adhesions. A
-  fully adhered resting cell is sticky and barely moves; motion happens
-  when front protrusions build enough tension to matter.
-* rear adhesions **detach under tension** (stretch beyond a threshold rips
-  them off; the freed vertex retracts toward its rest radius), so
-  displacement comes in lurches: protrude, stick, pull the tail off.
+Crawling (adhere - protrude - pull - release)
+---------------------------------------------
+* **Protrusion.**  Lamellipodial activity ``lamel`` (0..1 around the edge) pushes the
+  edge outwards.  It is highest around the polarity direction and flickers through
+  damped oscillating modes, so fronts advance, stall and retreat in cycles and waves
+  run along the edge.
+* **Adhesion.**  Focal adhesions are points on the glass.  They form just behind
+  the edge, mature within seconds and never move.  The advancing edge simply passes over
+  them; an edge that is being pulled in gets caught and held.
+* **Tension.**  Membrane/cortex tension and a limited spread area pull every
+  unattached stretch of edge inwards: the edge sags between neighbouring adhesions
+  (concave flanks), and what the front gains, the rear has to give.
+* **Release.**  Adhesions left behind by the body are stretched into a narrow tail.
+  They let go stochastically, faster with stretch, age and signalling activity; the
+  grip fades over a fraction of a second and the tail recoils exponentially, leaving a
+  retraction fibre behind.
+* **Contact inhibition of locomotion.**  Where the edge meets a neighbour the
+  lamellipodium collapses over about a second and polarity turns away.
 
-The rest shape itself is irregular (per-cell random low-frequency radial
-modes), so even idle cells are lumpy rather than circular.
-
-Cells live inside wells: rounded squares with a hard boundary that the
-cells collide with (1 world px = 1 um; nothing wraps).
+Cells live inside wells: rounded squares with a hard wall (1 world px = 1 um).
 """
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
-from numba import njit, prange
+from numba import njit
 
-# ── crawling / adhesion model parameters ──────────────────────────────
-FRICTION = 3.0          # /s: decay of the stimulation impulse velocity
-POL_DIFF = 0.7          # rad/sqrt(s): polarity direction diffusion
-REPOL_TAU = 35.0        # s: mean time between spontaneous repolarizations
-N_FRONTS = 3            # protrusion fronts a cell can maintain at once
-FRONT_SPAWN = 1.15      # /s per free slot: new spontaneous front
-FRONT_DRIVE_SPAWN = 2.4  # extra spawn rate at full signalling activity
-FRONT_TTL_MIN = 2.0     # s: front lifetime, uniform in [MIN, MAX]
-FRONT_TTL_MAX = 5.0
-FRONT_W = 0.9           # rad: angular half-width of a front (~±50 deg)
-FRONT_GROW = 3.8        # um/s: radial growth at the front apex
-FRONT_DRIVE_AMP = 0.55  # growth boost at full signalling activity
-FRONT_SPREAD_REST = 2.6  # rad: spawn direction noise around polarity, resting
-FRONT_SPREAD_DRIVE = 0.25  # rad: spawn direction noise at full activity
-MAX_PROTR = 0.52        # cap on protrusion beyond rest, fraction of base_r
-TRACTION = 0.78         # /s: spring constant of adhered vertices
-DRAG_BODY = 2.0         # baseline drag on the cell body
-DRAG_ADH = 0.52         # extra drag per adhered vertex
-K_ON = 1.5              # /s: re-adhesion rate of relaxed free vertices
-K_OFF = 0.065           # /s: spontaneous adhesion release
-K_OFF_TENSION = 8.0     # /s: extra release rate ~ excess stretch^2
-DETACH_STRETCH = 0.35   # relative stretch where tension release kicks in
-REAR_RELEASE = 0.80     # /s: rear adhesion destabilization at full activity
-K_OFF_SLACK = 1.0       # /s: release rate of overrun (compressed) adhesions
-RETRACT = 1.2           # /s: relaxation of free vertices toward rest
-CREEP = 0.05            # /s: slow slippage of adhered vertices toward rest
-CURVE_RELAX = 0.14      # Laplacian smoothing of free vertices, per step
-CURVE_RELAX_ADH = 0.03  # gentler smoothing of adhered (anchored) vertices
-RUFFLE_STD = 0.005      # membrane noise on free vertices, fraction of base_r
-AREA_GAIN = 0.5         # soft area conservation gain, per step
-AREA_W_ADH = 0.3        # share of the area correction on adhered vertices
-AREA_STEP_MAX = 0.015   # max radius change per step from area correction
-SHAPE_MODES = 0.42      # amplitude of the random rest-shape modes
-CONTACT_SURFACE = 0.92  # membranes conform at this fraction of the
-                        # neighbour's local radius (contact inhibition)
-BODY_GUARD = 0.65       # cell bodies (nucleus scale) may not merge
-PRESSURE = 1.2          # /s: elastic push-back of a compressed cell
+# ── outline ───────────────────────────────────────────────────────────
+N_VERT = 96             # directions at which the outline is sampled
+N_ADH = 16              # focal adhesion slots per cell
+N_MODE = 6              # angular modes of the protrusion rhythm
+MAX_DT = 0.1            # s: longer steps are split
+R_MIN, R_MAX = 0.40, 3.0            # outline limits, in units of base_r
+
+# ── protrusion ────────────────────────────────────────────────────────
+PROTRUDE = 1.15          # um/s: lamellipodial speed of a resting cell ...
+PROTRUDE_DRIVE = 3.6    # ... and what full signalling activity adds
+LAMEL_TAU = 0.9         # s: assembly / collapse time of a lamellipodium
+SHEET_TAU = 3.0         # s: time in which a stretch of edge flattens or thickens
+MODE_AMP = np.array([1.0, 0.45, 0.5, 0.45, 0.4, 0.35])
+MODE_PERIOD = np.array([19.0, 14.0, 11.0, 9.0, 7.5, 6.5])   # s: protrusion-retraction cycle
+MODE_TAU = 9.0          # s: coherence time of the cycles
+RHYTHM = 0.34           # weight of the rhythm against polarity
+FRONT_GAIN = 1.0        # weight of polarity
+LIGHT_GAIN = 0.55       # local activation of illuminated stretches of edge
+THRESHOLD = 0.52        # activation needed for a lamellipodium
+
+# ── tension ───────────────────────────────────────────────────────────
+RECOIL = 18.0           # um/s per relative stretch ...
+STRETCH1 = 1.0          # ... of the edge beyond this many mean cell radii
+TENSION = 6.0           # a stretched tail is too tense to protrude
+SLACK = 0.30            # how much a slack cell relaxes its quiet, unattached edges
+AREA_K = 8.0            # um/s per relative excess area
+LINE_TENSION = 1.1      # um^2/s: smooths the edge, rounds off corners
+CORTEX = 1.0            # um/s: contraction of an unattached edge
+TAPER = 0.36            # um/s: extra pull on the flanks behind the nucleus (one end narrower)
+LAP = 3.0               # um by which thin lamellae slide over or under a neighbour
+AXIAL = 0.12            # um/s: extra pull across the long axis
+AREA_SD, AREA_TAU = 0.10, 45.0      # slow breathing of the spread area
+
+# ── adhesion ──────────────────────────────────────────────────────────
+ADH_ON = 1.3            # /s: nucleation attempts per cell
+ADH_INSET = 0.8         # um behind the edge
+ADH_SPACING = 8.0       # um between neighbouring adhesions
+ADH_MATURE = 1.5        # s
+ADH_FADE = 0.30         # s: loss of grip once an adhesion lets go
+ADH_REACH = 4.2         # um of edge held by one adhesion (gaussian width)
+ADH_OFF = 0.030         # /s: basal turnover
+ADH_OFF_REAR = 0.040    # /s: extra disassembly behind the nucleus ...
+ADH_OFF_DRIVE = 0.20    # ... and with signalling activity
+ADH_OFF_STRETCH = 20.0  # /s per squared stretch
+STRETCH0 = 1.40         # adhesion distance (relative to the mean cell radius) from which stretch counts
+
+# ── polarity ──────────────────────────────────────────────────────────
+POL_DIFF = 0.22         # rad/sqrt(s)
+POL_TAU = 4.0           # s: build-up and loss of polarity
+TURN_LIGHT = 1.1        # rad/s towards light
+TURN_CONTACT = 0.9      # rad/s away from contacts
+MOT_TAU = 60.0          # s: cells alternate between resting and migrating
+AXIS_TAU = 10.0         # s: the long axis follows polarity
+
+# ── contacts ──────────────────────────────────────────────────────────
+CONTACT_K = 5.0         # /s: edges that overlap by 1 um separate at 5 um/s
+CONTACT_VMAX = 7.0      # um/s
+CONTACT_NEAR = 1.0      # um: distance at which edges feel each other
+CIL_ON, CIL_OFF = 0.8, 6.0          # s
+
+# ── nucleus ───────────────────────────────────────────────────────────
+NUC_TAU = 1.6           # s: nucleus trails the body
+NUC_REAR = 0.16         # position behind the centroid, in units of base_r
+NUC_MARGIN = 1.6        # um of cytoplasm around it that nothing can squeeze out ...
+CUSHION = 6.0           # ... and the width over which the thick cell body resists
+
+# ── rounding up ───────────────────────────────────────────────────────
+ROUND_RATE = 1.0 / 4000.0           # /s: a spread cell detaches and rounds up
+RESPREAD_RATE = 1.0 / 90.0          # /s
+ROUND_TAU = 6.0         # s
+ROUND_AREA = 0.30       # footprint of a round cell relative to the spread one
+
+# ── signalling ────────────────────────────────────────────────────────
+# signalling state columns (one row per cell)
+SIG_SINCE, SIG_ACTIVITY, SIG_NOISE, SIG_KTR, SIG_MOTILITY = range(5)
+ACTIVITY_RISE = 5.0     # s from a pulse to full activity
+ACTIVITY_DECAY = 15.0   # s from full activity back to 0 (after RISE)
+MOTILITY_TAU = 4.0      # s: decay of the migration drive after a pulse
+DRIVE_TAU = 0.6         # s: the crawling machinery follows that drive smoothly
+KTR_NOISE_TAU = 10.0    # s: timescale of the baseline activity noise
+KTR_NOISE_STD = 0.03    # stationary std of the baseline noise
+KTR_BASE = 0.05         # mean baseline activity (0..0.1 band)
+
+GRIP, LETTING_GO = 1.0, 2.0         # adhesion states (0 = free slot)
+_TWO_PI = 2.0 * np.pi
+_DTH = _TWO_PI / N_VERT
+_ANG = np.arange(N_VERT) * _DTH
+_COS, _SIN = np.cos(_ANG), np.sin(_ANG)
+_MODE_COS = np.array([np.cos(m * _ANG) for m in range(1, N_MODE + 1)])
+_MODE_SIN = np.array([np.sin(m * _ANG) for m in range(1, N_MODE + 1)])
+
+# per-cell scalar state (columns of Population.state)
+(POL, POL_STR, MOT, AREA_OU, SPREAD, ROUND_TARGET, AXIS, NUC_ANG, DRIVE,
+ CUE_X, CUE_Y, CUE_TX, CUE_TY) = range(13)
+N_STATE = 13
+# per-cell constants (columns of Population.traits)
+BASE_R, AREA0, ELONG, VIGOUR, GRIP_LIFE, NUC_A, NUC_B = range(7)
+N_TRAIT = 7
 
 
 # ------------------------------------------------------------ #
-# Helpers
+# Geometry helpers
 # ------------------------------------------------------------ #
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def well_sdf(px: float, py: float, half: float, corner: float) -> tuple:
     """Signed distance (negative inside) from a point, relative to the well
     centre, to the boundary of a rounded square of half-size ``half`` and
@@ -102,231 +167,34 @@ def well_sdf(px: float, py: float, half: float, corner: float) -> tuple:
     return d, gx, gy
 
 
-@njit(cache=True)
-def confine(center: np.ndarray, vel: np.ndarray, rmax: float,
-            wx: float, wy: float, half: float, corner: float) -> None:
-    """Keep a cell (in place) inside its well: push the centre back so the
-    membrane touches the wall at most, and drop the outward velocity."""
-    d, gx, gy = well_sdf(center[0] - wx, center[1] - wy, half, corner)
-    push = d + rmax
-    if push > 0.0:
-        center[0] -= push * gx
-        center[1] -= push * gy
-        vn = vel[0] * gx + vel[1] * gy
-        if vn > 0.0:
-            vel[0] -= vn * gx
-            vel[1] -= vn * gy
+@njit(cache=True, nogil=True)
+def edge_radius(r: np.ndarray, phi: float) -> float:
+    """Outline radius in direction ``phi`` (linear between samples)."""
+    t = phi / _DTH
+    k = int(np.floor(t))
+    f = t - k
+    n = r.shape[0]
+    return r[k % n] * (1.0 - f) + r[(k + 1) % n] * f
 
 
-@njit(cache=True)
-def polygon_area(pts: np.ndarray) -> float:
-    """Calculate polygon area (shoelace)."""
-    x, y = pts[:, 0], pts[:, 1]
-    n = len(x)
-    area = 0.0
-    for i in range(n):
-        j = (i + 1) % n
-        area += x[i] * y[j]
-        area -= y[i] * x[j]
-    return abs(area) * 0.5
+@njit(cache=True, nogil=True)
+def _ease(x: float) -> float:
+    x = min(max(x, 0.0), 1.0)
+    return x * x * (3.0 - 2.0 * x)
 
 
-@njit(cache=True)
-def calculate_vertices(center: np.ndarray, angles: np.ndarray, r: np.ndarray) -> np.ndarray:
-    """Calculate vertex position."""
-    n = len(angles)
-    vertices = np.empty((n, 2), dtype=np.float64)
-    vertices[:, 0] = center[0] + np.cos(angles) * r
-    vertices[:, 1] = center[1] + np.sin(angles) * r
-    return vertices
+@njit(cache=True, nogil=True)
+def _wrap(a: float) -> float:
+    return (a + np.pi) % _TWO_PI - np.pi
 
 
-@njit(cache=True)
-def update_cell_physics(center: np.ndarray, vel: np.ndarray, r: np.ndarray,
-                        rest: np.ndarray, adh: np.ndarray,
-                        pol_arr: np.ndarray, motion: np.ndarray,
-                        front_ang: np.ndarray, front_ttl: np.ndarray,
-                        angles: np.ndarray, base_r: float, area0: float,
-                        drive: float, dt: float, seed: int = 0) -> None:
-    """One stick-slip crawling step for one cell (in place).
-
-    ``adh[i] > 0`` marks vertex *i* as adhered to the substrate,
-    ``pol_arr[0]`` is the polarity angle, ``motion`` receives the body
-    velocity of this step (used by the renderer for the nucleus lag).
-    ``front_ang``/``front_ttl`` (N_FRONTS slots) are the cell's active
-    protrusion fronts: coherent lamellipodial arcs that grow and adhere
-    for a few seconds. ``drive`` (0..1, the cell's signalling activity)
-    spawns fronts more often and aims them at the polarity direction, so
-    an optogenetically activated cell crawls where the light pointed it.
-    """
-    np.random.seed(seed)
-    n = len(r)
-    sq = np.sqrt(dt)
-
-    # 1. polarity: persistent random walk, occasional repolarization
-    pol = pol_arr[0] + np.random.normal(0.0, POL_DIFF) * sq
-    if np.random.random() < dt / REPOL_TAU:
-        pol = np.random.uniform(0.0, 2.0 * np.pi)
-    pol_arr[0] = pol
-
-    # 2. protrusion fronts: at most N_FRONTS coherent lamellipodial arcs.
-    #    An active front pushes a contiguous group of vertices outward
-    #    (cos^2 apex profile) and adheres them; expired slots respawn
-    #    stochastically, aimed near the polarity direction when driven
-    grow0 = FRONT_GROW * (1.0 - FRONT_DRIVE_AMP + FRONT_DRIVE_AMP * drive) * dt
-    cap = MAX_PROTR * base_r
-    for f in range(len(front_ttl)):
-        if front_ttl[f] > 0.0:
-            front_ttl[f] -= dt
-            for i in range(n):
-                delta = angles[i] - front_ang[f]
-                while delta > np.pi:
-                    delta -= 2.0 * np.pi
-                while delta < -np.pi:
-                    delta += 2.0 * np.pi
-                if abs(delta) < FRONT_W:
-                    w = np.cos(0.5 * np.pi * delta / FRONT_W)
-                    if r[i] < rest[i] + cap:
-                        r[i] += grow0 * w * w
-                    if w * w > 0.3:
-                        adh[i] = 1.0
-        else:
-            rate = FRONT_SPAWN * (1.0 + FRONT_DRIVE_SPAWN * drive)
-            if np.random.random() < rate * dt:
-                spread = (FRONT_SPREAD_REST * (1.0 - drive)
-                          + FRONT_SPREAD_DRIVE * drive)
-                front_ang[f] = pol + np.random.normal(0.0, spread)
-                front_ttl[f] = FRONT_TTL_MIN + (
-                    (FRONT_TTL_MAX - FRONT_TTL_MIN) * np.random.random())
-
-    # 3. force balance: adhered vertices under tension pull the centre,
-    #    every adhesion adds drag (a fully stuck resting cell barely moves).
-    #    Signalling activity boosts contractility, so an activated cell
-    #    translates its protrusions into motion much more effectively.
-    tr = TRACTION * (0.9 + 0.6 * drive)
-    fx = 0.0
-    fy = 0.0
-    n_adh = 0.0
-    for i in range(n):
-        if adh[i] > 0.0:
-            n_adh += 1.0
-            s = r[i] - rest[i]
-            if s > 0.0:            # slack adhesions do not push
-                fx += tr * s * np.cos(angles[i])
-                fy += tr * s * np.sin(angles[i])
-    mob = 1.0 / (DRAG_BODY + DRAG_ADH * n_adh)
-    vx = fx * mob + vel[0]         # crawl + stimulation impulse channel
-    vy = fy * mob + vel[1]
-    dx = vx * dt
-    dy = vy * dt
-    center[0] += dx
-    center[1] += dy
-    motion[0] = vx
-    motion[1] = vy
-    vel[0] *= max(0.0, 1.0 - FRICTION * dt)
-    vel[1] *= max(0.0, 1.0 - FRICTION * dt)
-
-    # 4. adhered vertices stay world-anchored: compensate the body motion
-    #    radially. The radius behind a moving cell grows (dragging tail),
-    #    overrun front adhesions slacken.
-    for i in range(n):
-        if adh[i] > 0.0:
-            r[i] -= dx * np.cos(angles[i]) + dy * np.sin(angles[i])
-
-    # 5. adhesion turnover: tension rips vertices off (stick-slip), overrun
-    #    ones release quietly, relaxed free vertices re-stick. In a driven
-    #    (signalling) cell, front-rear polarization destabilizes the rear
-    #    adhesions, so the tail lets go instead of anchoring the cell:
-    #    that release sets the migration speed
-    for i in range(n):
-        s_rel = (r[i] - rest[i]) / rest[i]
-        if adh[i] > 0.0:
-            k = K_OFF
-            over = s_rel - DETACH_STRETCH
-            if over > 0.0:
-                k += K_OFF_TENSION * over * over
-            if s_rel < -0.10:
-                k += K_OFF_SLACK
-            if drive > 0.0 and np.cos(angles[i] - pol) < -0.2:
-                k += REAR_RELEASE * drive
-            if np.random.random() < k * dt:
-                adh[i] = 0.0
-        elif abs(s_rel) < 0.12:
-            if np.random.random() < K_ON * dt:
-                adh[i] = 1.0
-
-    # 6. membrane mechanics: free vertices retract toward the rest shape
-    #    and ruffle; curvature smoothing damps the *deviation* from the
-    #    rest shape (so the lumpy rest silhouette itself is preserved),
-    #    gently on anchored vertices so the tail is not smoothed away
-    for i in range(n):
-        dev_p = r[(i + 1) % n] - rest[(i + 1) % n]
-        dev_m = r[(i - 1) % n] - rest[(i - 1) % n]
-        lap = dev_p + dev_m - 2.0 * (r[i] - rest[i])
-        if adh[i] <= 0.0:
-            r[i] += RETRACT * dt * (rest[i] - r[i]) + CURVE_RELAX * lap
-            r[i] += np.random.normal(0.0, RUFFLE_STD * base_r)
-        else:
-            # adhesion creep: standing tension slips slowly back toward
-            # rest, so only fresh protrusions keep a cell moving
-            r[i] += CURVE_RELAX_ADH * lap + CREEP * dt * (rest[i] - r[i])
-
-    # 7. soft area conservation, spread over the whole outline (mostly the
-    #    free vertices, a little on the anchored ones) and capped per step:
-    #    dumping it on the few free vertices made a vertex that had just
-    #    let go snap inward. Then keep radii in a sane band
-    verts = calculate_vertices(center, angles, r)
-    area = polygon_area(verts)
-    if area > 0.0:
-        target = AREA_GAIN * (area0 - area) / area0   # relative area change
-        wsum = 0.0
-        for i in range(n):
-            wsum += 1.0 if adh[i] <= 0.0 else AREA_W_ADH
-        # scaling radius i by (1 + f_i) changes the area by ~2 f_i / n
-        k = target * n / (2.0 * wsum)
-        for i in range(n):
-            wi = 1.0 if adh[i] <= 0.0 else AREA_W_ADH
-            fi = min(max(k * wi, -AREA_STEP_MAX), AREA_STEP_MAX)
-            r[i] *= 1.0 + fi
-    for i in range(n):
-        r[i] = min(max(r[i], 0.42 * base_r), 2.35 * base_r)
-
-
-@njit(parallel=True, cache=True)
-def update_all_cells_parallel(centers: np.ndarray, velocities: np.ndarray,
-                              radii: np.ndarray, rest_radii: np.ndarray,
-                              adhesions: np.ndarray, polarities: np.ndarray,
-                              motions: np.ndarray, front_angs: np.ndarray,
-                              front_ttls: np.ndarray, angles: np.ndarray,
-                              base_radii: np.ndarray, areas: np.ndarray,
-                              drives: np.ndarray,
-                              cell_well: np.ndarray, wells: np.ndarray,
-                              half: float, corner: float, dt: float,
-                              step_count: int = 0) -> None:
-    """Update all cells in parallel (in place) using Numba prange, then
-    confine each to its well (``wells``: (n_wells, 2) centres)."""
-    n_cells = len(centers)
-    for i in prange(n_cells):  # parallel loop
-        update_cell_physics(
-            centers[i], velocities[i], radii[i], rest_radii[i],
-            adhesions[i], polarities[i:i + 1], motions[i],
-            front_angs[i], front_ttls[i],
-            angles, base_radii[i], areas[i], drives[i], dt,
-            seed=i + step_count * n_cells)
-        w = cell_well[i]
-        confine(centers[i], velocities[i], radii[i].max(),
-                wells[w, 0], wells[w, 1], half, corner)
-
-
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def build_grid(centers: np.ndarray, cell_size: float):
     """Uniform spatial grid over the cell centres (CSR layout).
 
     Returns ``(order, start, bx, by, nx, ny)``: the cells sorted by bin
     (stable, so deterministic), per-bin start offsets into ``order``, and
-    each cell's bin coordinates. Neighbour searches then scan the 3 x 3
-    surrounding bins instead of every cell, which makes the contact
-    passes ~linear in the population size.
+    each cell's bin coordinates.
     """
     n = centers.shape[0]
     x0 = centers[:, 0].min()
@@ -335,307 +203,447 @@ def build_grid(centers: np.ndarray, cell_size: float):
     ny = int((centers[:, 1].max() - y0) / cell_size) + 1
     bx = np.empty(n, np.int64)
     by = np.empty(n, np.int64)
-    key = np.empty(n, np.int64)
+    start = np.zeros(nx * ny + 1, np.int64)
     for i in range(n):
         bx[i] = int((centers[i, 0] - x0) / cell_size)
         by[i] = int((centers[i, 1] - y0) / cell_size)
-        key[i] = by[i] * nx + bx[i]
-    order = np.argsort(key, kind="mergesort")
-    start = np.zeros(nx * ny + 1, np.int64)
-    for i in range(n):
-        start[key[i] + 1] += 1
+        start[by[i] * nx + bx[i] + 1] += 1
     for b in range(nx * ny):
         start[b + 1] += start[b]
+    fill = start.copy()
+    order = np.empty(n, np.int64)
+    for i in range(n):
+        b = by[i] * nx + bx[i]
+        order[fill[b]] = i
+        fill[b] += 1
     return order, start, bx, by, nx, ny
 
 
-@njit(parallel=True, cache=True)
-def conform_membranes(centers: np.ndarray, radii_in: np.ndarray,
-                      radii_out: np.ndarray, rest_radii: np.ndarray,
-                      base_radii: np.ndarray, angles: np.ndarray,
-                      cell_well: np.ndarray, pushes: np.ndarray,
-                      dt: float, order: np.ndarray, start: np.ndarray,
-                      bx: np.ndarray, by: np.ndarray, gnx: int,
-                      gny: int) -> None:
-    """Contact inhibition of protrusion plus contact pressure (in place).
+# ------------------------------------------------------------ #
+# Contacts
+# ------------------------------------------------------------ #
+@njit(cache=True, nogil=True)
+def sense_contacts(lo, hi, centers, r, rmax, base_r, cell_well, press, shove,
+                   order, start, bx, by, gnx, gny):
+    """Overlap depth of every stretch of edge with neighbouring cells (um).
 
-    Any vertex that would sit inside a neighbouring cell's outline is
-    clamped back to the contact surface (``radii_out``): membranes press
-    against each other and conform instead of overlapping, and a
-    protrusion that runs into a neighbour stops advancing, which stalls
-    the traction it provides and thereby the cell's migration.
-
-    A cell compressed by its neighbours pushes back: every contacting
-    vertex squeezed below its rest radius contributes an elastic force
-    on the cell's centre, away from the contact (``pushes``, a
-    displacement for this step). Weak enough that crowded cells still
-    snuggle up and fill voids, strong enough that a crowd cannot squash
-    cells far below their own area.
-
-    Reads only the ``radii_in`` snapshot and writes only row *i* of
-    ``radii_out`` and ``pushes``, so the parallel loop is race-free and
-    deterministic.
+    ``press[i, v]`` is positive where the edge of cell *i* lies inside a neighbour and
+    slightly negative just before contact.  ``shove`` separates cell bodies that would
+    merge.  Reads the outlines only, writes rows ``lo:hi`` only.
     """
-    n, nv = radii_in.shape
-    two_pi = 2.0 * np.pi
-    for i in prange(n):
+    nv = r.shape[1]
+    for i in range(lo, hi):
+        press[i, :] = -99.0
+        shove[i, 0] = shove[i, 1] = 0.0
         cx, cy = centers[i, 0], centers[i, 1]
-        rmax_i = radii_in[i].max()
-        pushes[i, 0] = 0.0
-        pushes[i, 1] = 0.0
         for gy in range(max(0, by[i] - 1), min(gny, by[i] + 2)):
-          for gx in range(max(0, bx[i] - 1), min(gnx, bx[i] + 2)):
-            b = gy * gnx + gx
-            for kk in range(start[b], start[b + 1]):
-              j = order[kk]
-              if j == i or cell_well[j] != cell_well[i]:
-                continue
-              dx = centers[j, 0] - cx
-              dy = centers[j, 1] - cy
-              dc = np.sqrt(dx * dx + dy * dy)
-              if dc >= rmax_i + radii_in[j].max():
-                  continue
-              for v in range(nv):
-                  rv = radii_out[i, v]
-                  px = cx + np.cos(angles[v]) * rv
-                  py = cy + np.sin(angles[v]) * rv
-                  ddx = px - centers[j, 0]
-                  ddy = py - centers[j, 1]
-                  d = np.sqrt(ddx * ddx + ddy * ddy)
-                  kj = int(round(np.arctan2(ddy, ddx) / two_pi * nv)) % nv
-                  lim = CONTACT_SURFACE * radii_in[j, kj]
-                  if d < lim:
-                      rv = max(rv - (lim - d), 0.5 * base_radii[i])
-                      radii_out[i, v] = rv
-                      comp = rest_radii[i, v] - rv
-                      if comp > 0.0:
-                          pushes[i, 0] -= np.cos(angles[v]) * comp
-                          pushes[i, 1] -= np.sin(angles[v]) * comp
-        pushes[i, 0] *= PRESSURE * dt
-        pushes[i, 1] *= PRESSURE * dt
+            for gx in range(max(0, bx[i] - 1), min(gnx, bx[i] + 2)):
+                b = gy * gnx + gx
+                for kk in range(start[b], start[b + 1]):
+                    j = order[kk]
+                    if j == i or cell_well[j] != cell_well[i]:
+                        continue
+                    dx = cx - centers[j, 0]
+                    dy = cy - centers[j, 1]
+                    dc = np.sqrt(dx * dx + dy * dy)
+                    if dc >= rmax[i] + rmax[j] + CONTACT_NEAR:
+                        continue
+                    body = 0.62 * (base_r[i] + base_r[j]) - dc
+                    if body > 0.0 and dc > 1e-6:
+                        shove[i, 0] += 1.5 * body * dx / dc
+                        shove[i, 1] += 1.5 * body * dy / dc
+                    lim = rmax[j] + CONTACT_NEAR
+                    for v in range(nv):
+                        px = dx + r[i, v] * _COS[v]
+                        py = dy + r[i, v] * _SIN[v]
+                        d2 = px * px + py * py
+                        if d2 > lim * lim:
+                            continue
+                        d = np.sqrt(d2)
+                        t = (np.arctan2(py, px) / _DTH) % nv
+                        k = int(t)
+                        f = t - k
+                        k %= nv
+                        a, c = r[j, k], r[j, (k + 1) % nv]
+                        rj = a * (1.0 - f) + c * f
+                        q = (c - a) / (_DTH * rj)
+                        depth = (rj - d) / np.sqrt(1.0 + q * q)
+                        if depth > press[i, v]:
+                            press[i, v] = depth
 
 
-@njit(cache=True)
-def resolve_all_collisions(centers: np.ndarray, velocities: np.ndarray,
-                           radii: np.ndarray, base_radii: np.ndarray,
-                           cell_well: np.ndarray,
-                           wells: np.ndarray, half: float, corner: float,
-                           order: np.ndarray, start: np.ndarray,
-                           bx: np.ndarray, by: np.ndarray, gnx: int,
-                           gny: int) -> None:
-    """Pairwise body-guard resolution (in place).
+# ------------------------------------------------------------ #
+# Crawling
+# ------------------------------------------------------------ #
+@njit(cache=True, nogil=True)
+def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, light, light_target, press,
+          shove, modes, adh, nuc, state, traits, normals, uniforms, wells, cell_well, half,
+          corner, released):
+    """Advance cells ``lo:hi`` by ``dt`` (see the module docstring).
 
-    Membrane contact is handled by ``conform_membranes`` (membranes press
-    and conform, they do not repel); this pass only keeps the cell BODIES
-    (nucleus scale, ``BODY_GUARD`` x base radius) from merging.
-    Overlapping bodies are pushed apart symmetrically along the line of
-    centres and both velocities are zeroed; the pair is then confined to
-    its wells again. Deterministic pair order (i ascending, neighbours
-    j > i in grid order), so a rerun gives bit-identical positions.
+    ``adh[i, k] = (x, y, grip, state, age)`` in world coordinates.  ``released[i]``
+    returns (x, y, 1) when a stretched rear adhesion let go, which leaves a fibre.
     """
-    n = centers.shape[0]
-    maxr = np.empty(n)
-    guard = np.empty(n)
-    for i in range(n):
-        maxr[i] = radii[i].max()
-        guard[i] = BODY_GUARD * base_radii[i]
-    for i in range(n):
-      for gy in range(max(0, by[i] - 1), min(gny, by[i] + 2)):
-        for gx in range(max(0, bx[i] - 1), min(gnx, bx[i] + 2)):
-          b = gy * gnx + gx
-          for kk in range(start[b], start[b + 1]):
-            j = order[kk]
-            if j <= i:
-                continue
-            dx = centers[j, 0] - centers[i, 0]
-            dy = centers[j, 1] - centers[i, 1]
-            dist = np.sqrt(dx * dx + dy * dy)
-            if dist == 0.0:
-                continue
-            overlap = guard[i] + guard[j] - dist
-            if overlap <= 0.0:
-                continue
-            s = 0.5 * (overlap + 0.01)
-            nx, ny = dx / dist, dy / dist
-            centers[i, 0] -= s * nx
-            centers[i, 1] -= s * ny
-            centers[j, 0] += s * nx
-            centers[j, 1] += s * ny
-            velocities[i, 0] = 0.0
-            velocities[i, 1] = 0.0
-            velocities[j, 0] = 0.0
-            velocities[j, 1] = 0.0
-            wi, wj = cell_well[i], cell_well[j]
-            confine(centers[i], velocities[i], maxr[i],
-                    wells[wi, 0], wells[wi, 1], half, corner)
-            confine(centers[j], velocities[j], maxr[j],
-                    wells[wj, 0], wells[wj, 1], half, corner)
+    nv = r.shape[1]
+    drdt = np.empty(nv)
+    hold = np.empty(nv)
+    k_lam = 1.0 - np.exp(-dt / LAMEL_TAU)
+    k_sheet = 1.0 - np.exp(-dt / SHEET_TAU)
+    k_cil_on = 1.0 - np.exp(-dt / CIL_ON)
+    k_cil_off = 1.0 - np.exp(-dt / CIL_OFF)
+    k_pol = 1.0 - np.exp(-dt / POL_TAU)
+    k_light = 1.0 - np.exp(-dt / MOTILITY_TAU)
+    k_cue = 1.0 - np.exp(-dt / 0.5)
+    sq = np.sqrt(dt)
+    m_decay = np.exp(-dt / MODE_TAU)
+    m_kick = np.sqrt(1.0 - m_decay * m_decay)
+    ou_a = np.exp(-dt / AREA_TAU)
+    ou_m = np.exp(-dt / MOT_TAU)
 
+    for i in range(lo, hi):
+        st = state[i]
+        tr = traits[i]
+        base = tr[BASE_R]
+        size = np.sqrt(tr[AREA0] / np.pi)
+        drive = st[DRIVE] * st[DRIVE]     # crawling responds steeply and stops soon after light-off
+        cx, cy = centers[i, 0], centers[i, 1]
+        released[i, 2] = 0.0
 
-# signalling state columns (one row per cell)
-SIG_SINCE, SIG_ACTIVITY, SIG_NOISE, SIG_KTR, SIG_MOTILITY = range(5)
-ACTIVITY_RISE = 5.0     # s from a pulse to full activity
-ACTIVITY_DECAY = 15.0   # s from full activity back to 0 (after RISE)
-MOTILITY_TAU = 4.0      # s: decay of the migration drive after a pulse
-KTR_NOISE_TAU = 10.0    # s: timescale of the baseline activity noise
-KTR_NOISE_STD = 0.03    # stationary std of the baseline noise
-KTR_BASE = 0.05         # mean baseline activity (0..0.1 band)
+        # 1. slow state: spread area, motility, rounding up and respreading
+        st[AREA_OU] = ou_a * st[AREA_OU] + np.sqrt(1.0 - ou_a * ou_a) * normals[i, 0]
+        st[MOT] = ou_m * st[MOT] + np.sqrt(1.0 - ou_m * ou_m) * normals[i, 1]
+        rate = ROUND_RATE if st[ROUND_TARGET] > 0.5 else RESPREAD_RATE
+        if uniforms[i, 0] < 1.0 - np.exp(-rate * dt):
+            st[ROUND_TARGET] = 1.0 - st[ROUND_TARGET]
+        # two-stage relaxation would need another state; a rate limited by the
+        # distance to both ends gives the same smooth start and end
+        s0 = st[SPREAD]
+        st[SPREAD] = s0 + (st[ROUND_TARGET] - s0) * (0.06 + abs(1.0 - st[ROUND_TARGET] - s0)) * dt / ROUND_TAU * 2.0
+        spread = _ease(st[SPREAD])
+
+        # 2. polarity: turns gradually towards light and away from contacts, and
+        #    weakens while it points the wrong way (collapse first, then a new front)
+        for v in range(nv):
+            touching = _ease((press[i, v] - 0.5 * LAP * sheet[i, v]) / CONTACT_NEAR + 1.0)
+            k = k_cil_on if touching > cil[i, v] else k_cil_off
+            cil[i, v] += (touching - cil[i, v]) * k
+            light_target[i, v] -= light_target[i, v] * k_light
+            light[i, v] += (light_target[i, v] - light[i, v]) * k_cue
+        st[CUE_TX] -= st[CUE_TX] * k_light
+        st[CUE_TY] -= st[CUE_TY] * k_light
+        st[CUE_X] += (st[CUE_TX] - st[CUE_X]) * k_cue
+        st[CUE_Y] += (st[CUE_TY] - st[CUE_Y]) * k_cue
+        cue = np.sqrt(st[CUE_X] ** 2 + st[CUE_Y] ** 2)
+        ax = ay = 0.0
+        for v in range(nv):
+            ax -= cil[i, v] * _COS[v]
+            ay -= cil[i, v] * _SIN[v]
+        ax *= 4.0 / nv
+        ay *= 4.0 / nv
+        away = min(1.0, np.sqrt(ax * ax + ay * ay))
+        pol = st[POL]
+        turn = 0.0
+        want = _ease(0.42 + 0.62 * st[MOT] + tr[VIGOUR])
+        if cue > 0.02:
+            d = _wrap(np.arctan2(st[CUE_Y], st[CUE_X]) - pol)
+            turn += TURN_LIGHT * cue * max(-1.0, min(1.0, d))
+            want = want * (1.0 - cue) + cue * (0.25 + 0.75 * _ease(0.5 + 0.5 * np.cos(d)))
+        if away > 0.02:
+            d = _wrap(np.arctan2(ay, ax) - pol)
+            turn += TURN_CONTACT * away * max(-1.0, min(1.0, d)) * (1.0 - 0.7 * cue)
+            want *= 1.0 - 0.7 * away * _ease(-0.8 * np.cos(d))
+        pol += turn * dt + POL_DIFF * (1.0 - 0.7 * cue) * sq * normals[i, 2]
+        st[POL] = pol
+        st[POL_STR] += (want * spread - st[POL_STR]) * (k_pol * (1.0 + 2.0 * cue))
+        pstr = st[POL_STR]
+        cp, sp = np.cos(pol), np.sin(pol)
+        # long axis: nematic relaxation towards polarity
+        ka = (1.0 - np.exp(-dt / AXIS_TAU)) * pstr
+        st[AXIS] += 0.5 * np.sin(2.0 * (pol - st[AXIS])) * ka
+        caxis, saxis = np.cos(st[AXIS]), np.sin(st[AXIS])
+
+        # 3. protrusion rhythm: damped oscillators, one per angular mode
+        for m in range(N_MODE):
+            w = _TWO_PI / MODE_PERIOD[m] * (1.0 + 0.6 * drive) * dt * (1.0 if m % 2 else -1.0)
+            cw, sw = np.cos(w), np.sin(w)
+            a, b = modes[i, m, 0], modes[i, m, 1]
+            modes[i, m, 0] = (a * cw - b * sw) * m_decay + m_kick * normals[i, 3 + 2 * m]
+            modes[i, m, 1] = (a * sw + b * cw) * m_decay + m_kick * normals[i, 4 + 2 * m]
+
+        area = 0.0
+        gx = gy = 0.0
+        for v in range(nv):
+            r2 = r[i, v] * r[i, v]
+            area += r2
+            gx += r2 * r[i, v] * _COS[v]
+            gy += r2 * r[i, v] * _SIN[v]
+        area *= 0.5 * _DTH
+        gx *= _DTH / 3.0 / area          # centroid relative to the reference point
+        gy *= _DTH / 3.0 / area
+        target = tr[AREA0] * (1.0 + 0.25 * drive) * (1.0 + AREA_SD * st[AREA_OU]) * (ROUND_AREA + (1.0 - ROUND_AREA) * spread)
+        excess = area / target - 1.0
+        pull = AREA_K * (1.0 + 0.5 * drive) * excess
+
+        # 4. grip of the adhesions along the edge
+        hold[:] = 0.0
+        n_free = 0
+        for k in range(N_ADH):
+            a = adh[i, k]
+            if a[3] == 0.0:
+                n_free += 1
+                continue
+            a[4] += dt
+            if a[3] == GRIP:
+                a[2] += (1.0 - a[2]) * (1.0 - np.exp(-dt / ADH_MATURE))
+            else:
+                a[2] -= a[2] * (1.0 - np.exp(-dt / ADH_FADE))
+                if a[2] < 0.01:
+                    a[3] = 0.0
+                    continue
+            dx, dy = a[0] - cx, a[1] - cy
+            rho = np.sqrt(dx * dx + dy * dy)
+            phi = np.arctan2(dy, dx)
+            if a[3] == GRIP:
+                back = -(dx * cp + dy * sp) / max(rho, 1e-6)
+                stretch = max(0.0, rho / size - STRETCH0)
+                off = ADH_OFF / tr[GRIP_LIFE]
+                off += ADH_OFF_STRETCH * stretch * stretch / tr[GRIP_LIFE]
+                if back > 0.0:
+                    off += back * (ADH_OFF_REAR + ADH_OFF_DRIVE * drive)
+                if rho < 0.45 * base:          # overrun by the body
+                    off += 1.0
+                off += 0.8 * (1.0 - spread)
+                if uniforms[i, 3 + k] < 1.0 - np.exp(-off * dt):
+                    a[3] = LETTING_GO
+                    if back > 0.3 and rho > 1.05 * base and a[2] > 0.5:
+                        released[i, 0], released[i, 1], released[i, 2] = a[0], a[1], 1.0
+            # only an edge that lies at the adhesion is held by it
+            edge = edge_radius(r[i], phi)
+            near = 1.0 - _ease((edge - rho - ADH_INSET) / 2.0)
+            if near <= 0.0:
+                continue
+            width = ADH_REACH / max(rho, 2.0)
+            n_side = int(3.0 * width / _DTH) + 1
+            k0 = int(np.floor(phi / _DTH + 0.5))
+            for q in range(-n_side, n_side + 1):
+                off_a = _wrap((k0 + q) * _DTH - phi) / width
+                h = a[2] * near * np.exp(-0.5 * off_a * off_a)
+                v = (k0 + q) % nv
+                if h > hold[v]:
+                    hold[v] = h
+
+        # 5. normal velocity of the edge
+        push = PROTRUDE * (0.7 + 0.6 * tr[VIGOUR]) + PROTRUDE_DRIVE * drive
+        vx = gx / 0.6                   # reference point relaxes to the centroid
+        vy = gy / 0.6
+        fan = 0.0
+        for v in range(nv):
+            c = _COS[v] * cp + _SIN[v] * sp
+            osc = 0.0
+            for m in range(N_MODE):
+                osc += MODE_AMP[m] * (modes[i, m, 0] * _MODE_COS[m, v] + modes[i, m, 1] * _MODE_SIN[m, v])
+            front = 0.5 + 0.5 * c
+            act = (FRONT_GAIN * pstr * front * front + RHYTHM * (1.0 - 0.75 * drive) * osc
+                   + LIGHT_GAIN * light[i, v] * (0.35 + 0.65 * front)
+                   - TENSION * (1.0 - front) * max(0.0, r[i, v] / size - STRETCH1) - 1.1 * cil[i, v])
+            lam = _ease((act - THRESHOLD) / 0.5 + 0.5) * spread
+            lamel[i, v] += (lam - lamel[i, v]) * k_lam
+            fan += lamel[i, v]
+        # the pool of actin and membrane is limited: many fronts are all weaker
+        push *= min(1.0, 0.42 * nv / max(fan, 1e-6))
+        nx, ny = nuc[i, 0] - cx, nuc[i, 1] - cy
+        for v in range(nv):
+            rv = r[i, v]
+            rp, rm = r[i, (v + 1) % nv], r[i, v - 1]
+            sheet[i, v] += (lamel[i, v] - sheet[i, v]) * k_sheet
+            c2 = (_COS[v] * caxis + _SIN[v] * saxis) ** 2
+            along = _COS[v] * caxis + _SIN[v] * saxis
+            inward = max(pull, SLACK * pull) + CORTEX * (1.0 + 0.6 * drive) + AXIAL * (1.0 - 2.0 * c2) * tr[ELONG]
+            if along < 0.0:
+                inward -= 2.0 * TAPER * tr[ELONG] * along * np.sqrt(1.0 - c2) * spread
+            # elastic recoil of a stretched, quiet tail
+            inward += RECOIL * max(0.0, rv / size - STRETCH1) * (1.0 - lamel[i, v]) * spread
+            if inward > 0.0:              # tension is balanced at the rear, not in a protruding sheet
+                inward *= 1.0 - (0.45 + 0.4 * drive) * lamel[i, v]
+            free = 1.0 - hold[v]
+            vel = push * lamel[i, v]
+            vel -= inward * free * free if inward > 0.0 else inward
+            if pull < 0.0:                # a slack cell spreads where it protrudes; a quiet edge stays taut
+                vel -= (1.0 - SLACK) * pull * (1.0 - spread * (1.0 - lamel[i, v]))
+            over = press[i, v] - LAP * sheet[i, v] * spread
+            if over > 0.0:
+                vel -= min(CONTACT_VMAX, CONTACT_K * over)
+            elif vel > 0.0:
+                vel *= min(1.0, -over / CONTACT_NEAR)
+            # the cortex cannot cut into the nucleus
+            room = (nx * _COS[v] + ny * _SIN[v]) + 0.5 * (tr[NUC_A] + tr[NUC_B]) + NUC_MARGIN - rv
+            if room > 0.0:
+                vel += 3.0 * room
+            room += CUSHION
+            if room > 0.0:
+                vel += CORTEX * room / (0.5 * CUSHION)
+            # upwind slope (Godunov): the edge may be steep, it must not ring
+            if vel > 0.0:
+                g = max(rp - rv, rm - rv, 0.0)
+            else:
+                g = max(rv - rp, rv - rm, 0.0)
+            g /= rv * _DTH
+            normal = vel * np.sqrt(1.0 + g * g)
+            normal = max(-14.0, min(14.0, normal))
+            d1 = (rp - rm) / (2.0 * _DTH)
+            m2 = rv * rv + d1 * d1
+            smooth = free * min(LINE_TENSION * (1.0 + 45.0 * (1.0 - spread) ** 2 + 5.0 * drive * lamel[i, v]) / m2, 0.4 * _DTH * _DTH / dt)
+            curv = smooth * (rp + rm - 2.0 * rv) / (_DTH * _DTH) - smooth * (rv + 2.0 * d1 * d1 / rv)
+            drift = -(vx * _COS[v] + vy * _SIN[v]) + (-vx * _SIN[v] + vy * _COS[v]) * d1 / rv
+            drdt[v] = normal + curv + drift
+        for v in range(nv):
+            r[i, v] += drdt[v] * dt
+        cx += vx * dt
+        cy += vy * dt
+        # 6. a gripped point does not slip: undo what the sampling smeared
+        for k in range(N_ADH):
+            a = adh[i, k]
+            grip = _ease((a[2] - 0.35) / 0.4)
+            if a[3] == 0.0 or grip <= 0.0:
+                continue
+            dx, dy = a[0] - cx, a[1] - cy
+            rho = np.sqrt(dx * dx + dy * dy)
+            t = (np.arctan2(dy, dx) / _DTH) % nv
+            v = int(t)
+            f = t - v
+            v %= nv
+            w = (v + 1) % nv
+            miss = rho - (r[i, v] * (1.0 - f) + r[i, w] * f)
+            if miss > 0.8:                 # the edge had slipped off before it gripped
+                a[3] = LETTING_GO
+            elif miss > 0.0:
+                miss *= grip / ((1.0 - f) ** 2 + f * f)
+                r[i, v] += miss * (1.0 - f)
+                r[i, w] += miss * f
+
+        # 7. new adhesions behind the edge, preferentially where it advances
+        if n_free > 0 and spread > 0.5 and uniforms[i, 1] < 1.0 - np.exp(-ADH_ON * (1.0 + drive) * dt):
+            phi = uniforms[i, 2] * _TWO_PI
+            v = int(phi / _DTH) % nv
+            if uniforms[i, 3 + N_ADH] < 0.04 + 0.96 * lamel[i, v] and press[i, v] < -0.5:
+                rho = r[i, v] - ADH_INSET
+                px, py = cx + rho * _COS[v], cy + rho * _SIN[v]
+                clear = True
+                slot = -1
+                for k in range(N_ADH):
+                    if adh[i, k, 3] == 0.0:
+                        slot = k
+                    elif (adh[i, k, 0] - px) ** 2 + (adh[i, k, 1] - py) ** 2 < ADH_SPACING ** 2:
+                        clear = False
+                if clear and slot >= 0:
+                    a = adh[i, slot]
+                    a[0], a[1], a[2], a[3], a[4] = px, py, 0.0, GRIP, 0.0
+
+        # 8. bodies that would merge slide apart
+        cx += shove[i, 0] * dt
+        cy += shove[i, 1] * dt
+
+        # 9. walls and sane limits
+        w = cell_well[i]
+        wx, wy = wells[w, 0], wells[w, 1]
+        d, ex, ey = well_sdf(cx - wx, cy - wy, half, corner)
+        near_wall = d + R_MAX * base > 0.0
+        if near_wall and d + (0.5 * (tr[NUC_A] + tr[NUC_B]) + NUC_MARGIN) > 0.0:
+            push_in = d + 0.5 * (tr[NUC_A] + tr[NUC_B]) + NUC_MARGIN
+            cx -= push_in * ex
+            cy -= push_in * ey
+        for v in range(nv):
+            rv = min(max(r[i, v], R_MIN * base), R_MAX * base)
+            if near_wall:
+                for _ in range(3):
+                    d, ex, ey = well_sdf(cx + rv * _COS[v] - wx, cy + rv * _SIN[v] - wy, half, corner)
+                    if d <= 0.0:
+                        break
+                    rv -= d / max(0.35, ex * _COS[v] + ey * _SIN[v])
+            r[i, v] = max(rv, 0.2 * base)
+
+        velocities[i, 0] = (cx - centers[i, 0]) / dt
+        velocities[i, 1] = (cy - centers[i, 1]) / dt
+        centers[i, 0], centers[i, 1] = cx, cy
+
+        # 10. the nucleus is dragged along behind the centroid and turns slowly
+        kn = 1.0 - np.exp(-dt / NUC_TAU)
+        tx = cx + gx - NUC_REAR * base * pstr * cp
+        ty = cy + gy - NUC_REAR * base * pstr * sp
+        nuc[i, 0] += (tx - nuc[i, 0]) * kn + shove[i, 0] * dt
+        nuc[i, 1] += (ty - nuc[i, 1]) * kn + shove[i, 1] * dt
+        nx, ny = nuc[i, 0] - cx, nuc[i, 1] - cy
+        fx = fy = 0.0
+        for v in range(0, nv, 6):
+            room = nx * _COS[v] + ny * _SIN[v] + 0.5 * (tr[NUC_A] + tr[NUC_B]) + 0.6 * NUC_MARGIN - r[i, v]
+            if room > 0.0:
+                fx -= room * _COS[v]
+                fy -= room * _SIN[v]
+        nuc[i, 0] += fx * min(1.0, 2.0 * dt)
+        nuc[i, 1] += fy * min(1.0, 2.0 * dt)
+        st[NUC_ANG] += (0.5 * np.sin(2.0 * (st[AXIS] - st[NUC_ANG])) * (1.0 - np.exp(-dt / 14.0))
+                        + 0.02 * sq * normals[i, 3 + 2 * N_MODE])
 
 
 def update_signalling(sig: np.ndarray, dt: float, normals: np.ndarray) -> None:
     """Advance the signalling state of all cells by ``dt`` (in place).
 
-    Activity rises to 1 within ``ACTIVITY_RISE`` s of a pulse and decays
-    back to 0 over ``ACTIVITY_DECAY`` s once pulses stop. Migration
-    responds faster than the reporter (the crawl drive decays with
-    ``MOTILITY_TAU``), so a cell that stops being targeted comes to rest
-    instead of overshooting. The rendered reporter adds a per-cell
-    baseline fluctuation (an OU process, ~10 s timescale), as real
-    reporters show. ``normals``: one standard normal draw per cell.
+    Pathway activity ramps to 1 within ``ACTIVITY_RISE`` s of a pulse and back to 0
+    over ``ACTIVITY_DECAY`` s once pulses stop.  Migration responds faster than the
+    reporter (the crawl drive decays with ``MOTILITY_TAU``), so a cell that stops being
+    targeted comes to rest instead of overshooting.  The reporter follows the ramp
+    sigmoidally: phosphorylation and shuttling start with a short delay and approach
+    their end points gently, while start, half-way and end times are those of the
+    ramp.  On top comes a per-cell baseline fluctuation (OU process, ~10 s).
+    ``normals``: one standard normal draw per cell.
     """
     since = sig[:, SIG_SINCE]
     since += dt
-    rising = since <= ACTIVITY_RISE
     act = sig[:, SIG_ACTIVITY]
-    act[:] = np.where(rising, np.minimum(1.0, act + dt / ACTIVITY_RISE),
+    act[:] = np.where(since <= ACTIVITY_RISE + 1e-9, np.minimum(1.0, act + dt / ACTIVITY_RISE),
                       np.maximum(0.0, act - dt / ACTIVITY_DECAY))
     sig[:, SIG_MOTILITY] = np.exp(-since / MOTILITY_TAU)
     noise = sig[:, SIG_NOISE]
-    noise += (-noise / KTR_NOISE_TAU * dt
-              + KTR_NOISE_STD * np.sqrt(2.0 * dt / KTR_NOISE_TAU) * normals)
-    sig[:, SIG_KTR] = np.clip(act + KTR_BASE + noise, 0.0, 1.0)
+    keep = np.exp(-dt / KTR_NOISE_TAU)
+    noise *= keep
+    noise += KTR_NOISE_STD * np.sqrt(1.0 - keep * keep) * normals
+    shuttled = act * act * (3.0 - 2.0 * act)
+    sig[:, SIG_KTR] = np.clip(shuttled + KTR_BASE + noise, 0.0, 1.0)
 
 
 # ------------------------------------------------------------- #
-# Cell
+# Cell view and population
 # ------------------------------------------------------------- #
-class CellBase:
-    """Base cell: geometry (centre, vertex radii, rest shape) and the
-    crawling state (adhesion, polarity).
+class OptogeneticCell:
+    """One cell: views into row ``index`` of a :class:`Population`.
 
-    ``center``, ``vel``, ``r``, ``rest_r``, ``adhesion``, ``polarity`` and
-    ``motion`` are plain arrays at construction; the sim replaces them with
-    views into its population arrays (see ``OptoCellSim._init_arrays``).
-    All updates must therefore be in place.
-    """
-
-    def __init__(self, base_radius: float, vertices: int = 32, seed: int = 0):
-        self.vertices = vertices
-        self.seed = seed
-
-        rng = np.random.RandomState(seed)
-        self.base_r = base_radius * (0.76 + 0.48 * rng.random())
-        self.angles = np.linspace(0, 2 * np.pi, vertices, endpoint=False)
-
-        # Adherent spread epithelial/fibroblast silhouette governed by cortical
-        # tension and focal adhesions:
-        #   1) Anisotropic elongation along a random cell axis (aspect 1.15..1.75)
-        #   2) 4 to 6 focal-adhesion anchor corners connected by TRUE concave
-        #      catenary tension arcs (sharp corner cusps + inward-curving spans)
-        #   3) Occasional (~6%) rounded-up / retracting cell for biological diversity
-        self.major_axis = float(rng.uniform(0.0, 2.0 * np.pi))
-        self.is_rounded = bool(rng.random() < 0.06)
-        if self.is_rounded:
-            # Rounding / mitotic-like retracting cell: compact ovoid body
-            self.base_r *= float(rng.uniform(0.62, 0.78))
-            aspect = float(rng.uniform(1.10, 1.38))
-            ca = np.cos(self.angles - self.major_axis)
-            sa = np.sin(self.angles - self.major_axis)
-            a_ax = np.sqrt(aspect)
-            b_ax = 1.0 / a_ax
-            profile = 1.0 / np.sqrt((ca / a_ax) ** 2 + (sa / b_ax) ** 2)
-            profile *= (1.0 + 0.04 * np.cos(3.0 * self.angles + rng.uniform(0, 2.0 * np.pi)))
-        else:
-            aspect = float(rng.uniform(1.15, 1.75))
-            ca = np.cos(self.angles - self.major_axis)
-            sa = np.sin(self.angles - self.major_axis)
-            a_ax = np.sqrt(aspect)
-            b_ax = 1.0 / a_ax
-            ell = 1.0 / np.sqrt((ca / a_ax) ** 2 + (sa / b_ax) ** 2)
-
-            # Place 4-6 focal-adhesion vertices around the perimeter
-            n_fa = int(rng.choice([4, 4, 5, 5, 6]))
-            fa_base = rng.uniform(0.0, 2.0 * np.pi)
-            step = 2.0 * np.pi / n_fa
-            fa_angs = np.sort(
-                (fa_base + np.arange(n_fa) * step
-                 + rng.uniform(-0.32 * step, 0.32 * step, size=n_fa)) % (2.0 * np.pi)
-            )
-            fa_r = rng.uniform(1.12, 1.62, size=n_fa)
-            # Inward catenary sag per span (deep concave tension arcs vs flatter lamella)
-            span_sag = rng.uniform(0.24, 0.48, size=n_fa)
-
-            # Evaluate piecewise concave catenary arcs between consecutive corners
-            profile = np.empty(vertices, dtype=np.float64)
-            for vi, ang in enumerate(self.angles):
-                idx = int(np.searchsorted(fa_angs, ang, side="right")) - 1
-                k0 = idx % n_fa
-                k1 = (k0 + 1) % n_fa
-                a0 = fa_angs[k0]
-                a1 = fa_angs[k1]
-                span = (a1 - a0) % (2.0 * np.pi)
-                if span < 1e-6:
-                    span = 2.0 * np.pi
-                u = ((ang - a0) % (2.0 * np.pi)) / span
-                r_lin = (1.0 - u) * fa_r[k0] + u * fa_r[k1]
-                sag = span_sag[k0] * (4.0 * u * (1.0 - u)) ** 0.85
-                profile[vi] = r_lin * (1.0 - sag)
-
-            profile *= ell
-            profile /= np.sqrt(np.mean(profile ** 2))
-            profile = np.clip(profile, 0.42, 1.88)
-
-        self.rest_r = self.base_r * profile
-        self.r = self.rest_r.copy()
-        self.area0 = polygon_area(
-            calculate_vertices(np.zeros(2), self.angles, self.rest_r))
-
-        self.center = np.zeros(2, dtype=np.float64)   # placed by the sim
-        self.vel = np.zeros(2, dtype=np.float64)
-        self.adhesion = np.ones(vertices, dtype=np.float64)  # starts stuck
-        self.polarity = np.array([self.major_axis])
-        self.motion = np.zeros(2, dtype=np.float64)
-        self.front_ang = np.zeros(N_FRONTS, dtype=np.float64)
-        self.front_ttl = np.zeros(N_FRONTS, dtype=np.float64)  # all inactive
-        self._rng = rng
-
-    @property
-    def vertices_positions(self) -> np.ndarray:
-        """Absolute vertex positions (world px)."""
-        return calculate_vertices(self.center, self.angles, self.r)
-
-    def _conserve_area(self) -> None:
-        """Rescale the radii in place so the polygon keeps its rest area."""
-        area = polygon_area(self.vertices_positions)
-        if area > 0:
-            self.r *= np.sqrt(self.area0 / area)
-
-
-class OptogeneticCell(CellBase):
-    """A cell that protrudes toward, and migrates toward, projected light.
-
-    Besides moving, a stimulated cell activates its signalling pathway:
-    ``activity`` rises from 0 to 1 within ``ACTIVITY_RISE`` seconds of a
-    stimulation pulse and, once the pulses stop, falls back to 0 over
-    ``ACTIVITY_DECAY`` further seconds (one pulse: fully active at 5 s,
-    fully inactive again at 20 s). The ERK-KTR channel renders this state
-    as nuclear-to-cytosolic translocation of the reporter, so a
-    stimulation response is visible in a single snapshot, without
-    timelapse imaging or tracking.
+    A stimulated cell activates its signalling pathway (``activity`` rises to 1 within
+    ``ACTIVITY_RISE`` s of a pulse and falls back over ``ACTIVITY_DECAY`` s once pulses
+    stop; ``ktr`` is the rendered reporter state), ruffles where it is lit, and turns
+    and migrates towards the light.
     """
 
     ACTIVITY_RISE = ACTIVITY_RISE
     ACTIVITY_DECAY = ACTIVITY_DECAY
 
-    def __init__(self, *args, protrusion_gain: float = 0.22,
-                 impulse: float = 30.0, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.protrusion_gain = protrusion_gain
-        self.impulse = impulse
+    def __init__(self, population: "Population", index: int):
+        p, i = population, index
+        self.index = i
+        self.seed = int(p.seeds[i])
+        self.base_r = float(p.traits[i, BASE_R])
+        self.angles = _ANG
+        self.center = p.centers[i]
+        self.vel = p.velocities[i]
+        self.r = p.radii[i]
         self.is_stimulated = False
-        # signalling state, one row of the sim's ``signals`` array once the
-        # cell belongs to a sim (see SIG_* for the columns)
-        self._sig = np.array([np.inf, 0.0, 0.0, 0.0, 0.0])
+        self._sig = p.signals[i]
+        self._state = p.state[i]
+        self._light = p.light_target[i]
+
+    @property
+    def area(self) -> float:
+        """Current spread area (um^2)."""
+        return float(0.5 * _DTH * np.sum(self.r * self.r))
 
     # s since the last stimulation pulse
     _since_stim = property(lambda self: float(self._sig[SIG_SINCE]),
@@ -643,76 +651,181 @@ class OptogeneticCell(CellBase):
     # pathway activity in [0, 1] (the pure light response)
     activity = property(lambda self: float(self._sig[SIG_ACTIVITY]),
                         lambda self, v: self._sig.__setitem__(SIG_ACTIVITY, v))
-    # rendered reporter state: activity + baseline noise
+    # rendered reporter state: delayed activity + baseline noise
     ktr = property(lambda self: float(self._sig[SIG_KTR]))
     # migration drive (decays faster than the reporter)
     motility = property(lambda self: float(self._sig[SIG_MOTILITY]))
+    # direction of migration (rad)
+    polarity = property(lambda self: float(self._state[POL]))
 
-    def update_activity(self, dt: float) -> None:
-        """Advance this cell's signalling state by ``dt`` seconds."""
-        update_signalling(self._sig[None, :], dt,
-                          self._rng.standard_normal(1))
+    @property
+    def is_rounded(self) -> bool:
+        """True while the cell is detached and rounded up."""
+        return bool(self._state[SPREAD] < 0.5)
 
-    def stimulate(self, mask: np.ndarray, origin=(0.0, 0.0),
-                  scale: float = 1.0) -> None:
+    @property
+    def vertices_positions(self) -> np.ndarray:
+        """Absolute outline points (um)."""
+        return self.center + self.r[:, None] * np.column_stack([_COS, _SIN])
+
+    def stimulate(self, mask: np.ndarray, origin=(0.0, 0.0), scale: float = 1.0) -> None:
         """Apply optogenetic stimulation from a light pattern.
 
-        ``mask`` is the pattern *as projected on the sample*, in camera
-        sensor pixels. ``origin`` is the world position (px) of sensor
-        pixel (0, 0) and ``scale`` the number of sensor pixels per world
-        px (the objective magnification), so vertex world positions map
-        to sensor pixels as ``p = (x - origin) * scale``.
+        ``mask`` is the pattern *as projected on the sample*, in camera sensor pixels.
+        ``origin`` is the world position of sensor pixel (0, 0) and ``scale`` the number
+        of sensor pixels per um.  Light anywhere on the cell activates the pathway;
+        light on one side of it also gives a direction.
         """
+        self.is_stimulated = False
         if mask is None or not mask.any():
-            self.is_stimulated = False
             return
-
-        vertices = self.vertices_positions
-        vx = (vertices[:, 0] - origin[0]) * scale
-        vy = (vertices[:, 1] - origin[1]) * scale
-
-        # vertices that fall on the sensor at all
-        inside = ((vx >= -0.5) & (vx < mask.shape[1] - 0.5)
-                  & (vy >= -0.5) & (vy < mask.shape[0] - 0.5))
-        if not inside.any():
-            self.is_stimulated = False
+        rel = self.r[:, None] * np.column_stack([_COS, _SIN])
+        hits = []
+        for depth in (1.0, 0.7, 0.35, 0.0):        # from the edge to the centre
+            p = (self.center + depth * rel - origin) * scale
+            ok = np.all((p >= -0.5) & (p < np.array(mask.shape[::-1]) - 0.5), axis=1)
+            q = np.rint(p[ok]).astype(int)
+            hit = np.zeros(N_VERT, dtype=bool)
+            hit[ok] = mask[np.clip(q[:, 1], 0, mask.shape[0] - 1),
+                           np.clip(q[:, 0], 0, mask.shape[1] - 1)] > 0
+            hits.append(hit)
+        if not np.any(hits):
             return
-
-        # round (not truncate) to avoid a systematic sub-pixel bias in the
-        # force direction; clamp after rounding (511.6 -> 512 is out of bounds)
-        ix = np.clip(np.round(vx[inside]).astype(int), 0, mask.shape[1] - 1)
-        iy = np.clip(np.round(vy[inside]).astype(int), 0, mask.shape[0] - 1)
-        hit = mask[iy, ix] > 0
-        if not hit.any():
-            self.is_stimulated = False
-            return
-
         self.is_stimulated = True
-        self._since_stim = 0.0      # pulse received: activity starts rising
-        idx = np.where(inside)[0][hit]
+        self._since_stim = 0.0                     # pulse received: activity starts rising
 
-        # True spatial illumination gradient across the cell perimeter:
-        #   grad = sum_{i in hit} (cos theta_i, sin theta_i) / N
-        # - Uniform full-cell flood illumination (all vertices hit):
-        #   grad == (0, 0) identically, regardless of asymmetric cell cusps or
-        #   a stretched tail -> activates ERK-KTR & chemokinesis with ZERO
-        #   centroid-bias ping-pong jitter!
-        # - Asymmetric / localized spot or light-edge illumination:
-        #   grad points cleanly toward the illuminated margin (max ~1/pi = 0.32
-        #   for half-cell light) -> smooth directed polarization & migration!
-        gx = float(np.sum(np.cos(self.angles[idx]))) / len(self.r)
-        gy = float(np.sum(np.sin(self.angles[idx]))) / len(self.r)
-        grad_mag = float(np.hypot(gx, gy))
+        # Mean direction of the lit part of the edge: zero under uniform light (which
+        # activates without steering), at most 1/pi with half of the edge lit
+        edge = hits[0] if hits[0].any() else hits[1]
+        gx, gy = float(_COS[edge].sum()) / N_VERT, float(_SIN[edge].sum()) / N_VERT
+        mag = float(np.hypot(gx, gy))
+        gain = min(1.0, 3.2 * mag) / mag if mag > 0.04 else 0.0
+        self._state[CUE_TX], self._state[CUE_TY] = gain * gx, gain * gy
+        self._light[:] = hits[0] | hits[1]
 
-        if grad_mag > 0.04:
-            ang = float(np.arctan2(gy, gx))
-            d_ang = (ang - float(self.polarity[0]) + np.pi) % (2.0 * np.pi) - np.pi
-            self.polarity[0] = float(self.polarity[0]) + 0.45 * d_ang
-            self.front_ang[0] = ang
-            self.front_ttl[0] = max(float(self.front_ttl[0]), 3.0)
 
-            dir_u = np.array([gx / grad_mag, gy / grad_mag])
-            desired_speed = self.impulse * min(1.0, grad_mag * 2.4) * 0.45
-            current_proj = float(np.dot(self.vel, dir_u))
-            if desired_speed > current_proj:
-                self.vel += dir_u * (desired_speed - current_proj) * 0.55
+class Population:
+    """State arrays of all cells and their time stepping."""
+
+    FIBRE_LIFE = 9.0        # s: retraction fibres thin out and are cleared
+    FIBRE_MAX_UM = 45.0     # length at which one has snapped
+    WARMUP = 14.0           # s of crawling before t = 0, so that shapes have a history
+    _POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="erk-crawl")
+    _CHUNK = 160            # fewer cells per thread are not worth the dispatch
+
+    def __init__(self, centers, seeds, base_r, base_radius, cell_well, wells, half, corner, seed):
+        n = len(centers)
+        self.n = n
+        self.seeds = np.asarray(seeds)
+        self.wells, self.half, self.corner = wells, float(half), float(corner)
+        self.cell_well = np.asarray(cell_well)
+        self.angles = _ANG
+        self.rng = np.random.default_rng(seed + 7100)
+        self.sig_rng = np.random.default_rng(seed + 500)
+        rng = np.random.default_rng(seed + 7000)
+
+        self.centers = np.array(centers, dtype=np.float64)
+        self.velocities = np.zeros((n, 2))
+        self.traits = np.zeros((n, N_TRAIT))
+        self.state = np.zeros((n, N_STATE))
+        self.signals = np.zeros((n, 5))
+        self.signals[:, SIG_SINCE] = np.inf
+        self.signals[:, SIG_KTR] = KTR_BASE
+        for name in ("radii", "lamel", "sheet", "cil", "light", "light_target", "press"):
+            setattr(self, name, np.zeros((n, N_VERT)))
+        self.shove = np.zeros((n, 2))
+        self.released = np.zeros((n, 3))
+        self.modes = rng.standard_normal((n, N_MODE, 2))
+        self.adh = np.zeros((n, N_ADH, 5))
+
+        t = self.traits
+        t[:, BASE_R] = base_r
+        t[:, AREA0] = np.pi * np.square(base_r) * np.clip(np.exp(rng.normal(0.18, 0.38, n)), 0.85, 3.2)
+        t[:, ELONG] = rng.gamma(2.2, 0.55, n).clip(0.1, 2.6)       # few spindles, many polygons
+        t[:, VIGOUR] = rng.uniform(-0.25, 0.45, n)
+        t[:, GRIP_LIFE] = np.exp(rng.normal(0.15, 0.55, n))
+        nuc_r = 0.38 * (0.45 * np.asarray(base_r) + 0.55 * base_radius)
+        aspect = np.sqrt(rng.uniform(1.12, 1.55, n))
+        t[:, NUC_A], t[:, NUC_B] = nuc_r * aspect, nuc_r / aspect
+
+        s = self.state
+        s[:, POL] = rng.uniform(0.0, _TWO_PI, n)
+        s[:, MOT], s[:, AREA_OU] = rng.standard_normal((2, n))
+        s[:, AXIS] = s[:, POL] + rng.normal(0.0, 0.3, n)
+        s[:, NUC_ANG] = s[:, AXIS] + rng.normal(0.0, 0.4, n)
+        s[:, ROUND_TARGET] = s[:, SPREAD] = (rng.random(n) >= 0.025).astype(float)
+
+        ca = np.cos(_ANG[None, :] - s[:, AXIS, None])
+        asp = 1.0 + 0.35 * t[:, ELONG, None] * s[:, SPREAD, None]
+        size = np.sqrt(t[:, AREA0] / np.pi * np.where(s[:, SPREAD] > 0.5, 1.0, ROUND_AREA))
+        self.radii[:] = size[:, None] * np.sqrt(asp) / np.sqrt(ca * ca + asp * asp * (1.0 - ca * ca))
+        self.nuc = self.centers.copy()
+        self.golgi_dirs = np.column_stack([np.cos(s[:, POL]), np.sin(s[:, POL])])
+        self.fibre_xy = np.zeros((0, 2))
+        self.fibre_cell = np.zeros(0, dtype=np.int64)
+        self.fibre_age = np.zeros(0)
+
+        for _ in range(int(round(self.WARMUP / MAX_DT))):
+            self._crawl(MAX_DT)
+
+    def step(self, dt: float) -> None:
+        n_sub = max(1, int(np.ceil(dt / MAX_DT - 1e-9)))
+        for _ in range(n_sub):
+            self._crawl(dt / n_sub)
+            update_signalling(self.signals, dt / n_sub, self.sig_rng.standard_normal(self.n))
+
+    def _run(self, kernel, *args) -> None:
+        """Run a row-wise kernel, split over threads for large populations."""
+        parts = min(4, max(1, self.n // self._CHUNK))
+        if parts == 1:
+            kernel(0, self.n, *args)
+            return
+        cuts = np.linspace(0, self.n, parts + 1).astype(int)
+        jobs = [self._POOL.submit(kernel, a, b, *args) for a, b in zip(cuts[:-1], cuts[1:])]
+        for job in jobs:
+            job.result()
+
+    def _crawl(self, dt: float) -> None:
+        s = self.state
+        s[:, DRIVE] += (self.signals[:, SIG_MOTILITY] - s[:, DRIVE]) * (1.0 - np.exp(-dt / DRIVE_TAU))
+        rmax = self.radii.max(axis=1)
+        grid = build_grid(self.centers, 2.0 * float(rmax.max()) + CONTACT_NEAR + 1.0)
+        base = self.traits[:, BASE_R].copy()
+        self._run(sense_contacts, self.centers, self.radii, rmax, base, self.cell_well,
+                  self.press, self.shove, *grid)
+        normals = self.rng.standard_normal((self.n, 4 + 2 * N_MODE))
+        uniforms = self.rng.random((self.n, 4 + N_ADH))
+        self._run(crawl, dt, self.centers, self.velocities, self.radii, self.lamel, self.sheet,
+                  self.cil, self.light, self.light_target, self.press, self.shove, self.modes,
+                  self.adh, self.nuc, s, self.traits, normals, uniforms, self.wells,
+                  self.cell_well, self.half, self.corner, self.released)
+        u = np.column_stack([np.cos(s[:, POL]), np.sin(s[:, POL])])
+        g = self.golgi_dirs
+        g += (u - g) * (1.0 - np.exp(-dt / 40.0))
+        g /= np.maximum(np.hypot(g[:, 0], g[:, 1]), 1e-9)[:, None]
+        self._update_fibres(dt)
+
+    def _update_fibres(self, dt: float) -> None:
+        """Retraction fibres: membrane tethers from old rear adhesions to the receding edge."""
+        self.fibre_age += dt
+        keep = (self.fibre_age < self.FIBRE_LIFE) & (self.fibre_length() < self.FIBRE_MAX_UM)
+        new = np.flatnonzero(self.released[:, 2] > 0.0)
+        if len(new) or not keep.all():
+            self.fibre_xy = np.vstack([self.fibre_xy[keep], self.released[new, :2]])
+            self.fibre_cell = np.concatenate([self.fibre_cell[keep], new])
+            self.fibre_age = np.concatenate([self.fibre_age[keep], np.zeros(len(new))])
+
+    def fibre_length(self) -> np.ndarray:
+        """Distance (um) from each fibre's anchor to the cell edge in its direction."""
+        d = self.fibre_xy - self.centers[self.fibre_cell]
+        t = (np.arctan2(d[:, 1], d[:, 0]) / _DTH) % N_VERT
+        k = t.astype(int) % N_VERT
+        f = t - np.floor(t)
+        r = self.radii[self.fibre_cell, k] * (1 - f) + self.radii[self.fibre_cell, (k + 1) % N_VERT] * f
+        return np.maximum(np.hypot(d[:, 0], d[:, 1]) - r, 0.0)
+
+    def fibre_strength(self) -> np.ndarray:
+        """Visibility 0..1; fades with age and with stretch, reaching 0 before removal."""
+        a = np.clip(1.0 - self.fibre_age / self.FIBRE_LIFE, 0.0, 1.0)
+        s = np.clip(1.0 - self.fibre_length() / self.FIBRE_MAX_UM, 0.0, 1.0)
+        return a * a * (3 - 2 * a) * s * s * (3 - 2 * s)

@@ -2,9 +2,9 @@
 
 4 pure-microscopy 512x512 RGB frames highlighting the multi-well optoFGFR +
 ERK-KTR translocation biosensor workflow (zero text or synthetic overlays):
-  1. Phase contrast — adherent spread cells with focal-adhesion cusps, concave
-     tension arcs, selective exterior Zernike halos, ovoid nuclei, nucleoli,
-     and perinuclear refractile vesicles.
+  1. Phase contrast — crawling cells with thin grey lamellipodia, dark thick
+     bodies, drawn-out tails, nuclei with nucleoli, perinuclear granules, and
+     the odd detached cell shining bright.
   2. Two-color epifluorescence — plasma-membrane optoFGFR-mVenus (yellow-green,
      polarized lacy Golgi + sub-micron endocytic vesicles) + H2B-miRFP670
      chromatin nuclei (magenta with nucleolar exclusion voids).
