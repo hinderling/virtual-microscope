@@ -39,14 +39,13 @@ def _make_ablation_mask(shape: tuple[int, int] = (512, 512)) -> np.ndarray:
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     """Return 4 visually compelling 512x512 RGB images of wound_healing.
 
-    1. Phase-contrast fresh vertical scratch wound in a dense epithelial
-       monolayer (t=0, organic scalloped margins, bare polystyrene micro-scratches,
-       bright phase halos, and protruding leader lamellipodia).
+    1. Phase contrast of a scratch in a dense epithelial sheet while the first
+       thin lamellipodia emerge from the dark, rounded edge; dead cells in the gap.
     2. Phase-contrast immediately after SLM laser micro-ablation on a confluent
        monolayer (custom oval micro-wound cut via core.setSLMImage +
        core.displaySLMImage, showing crisp laser-cut margin & transient debris).
     3. Phase-contrast during progressive closure of the SLM-ablated micro-wound
-       (surrounding leader cells polarized radially inward with lamellipodia).
+       (flattened edge cells with ruffling lamellipodia around the gap).
     4. DAPI + E-cadherin fluorescence merge of the migrating epithelial sheet
        closing the SLM-ablated wound.
     """
@@ -55,7 +54,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
         setup_wound_healing,
     )
 
-    # 1 — Dense phase-contrast classic scratch wound with emerging leader fronts
+    # 1 — Dense phase-contrast classic scratch wound with emerging lamellipodia
     sim_scratch = create_sim(
         n_cells=280,
         seed=seed,
@@ -63,7 +62,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
         migration_speed=3.0,
         internal_scale=4,
     )
-    for _ in range(7):
+    for _ in range(12):
         sim_scratch.step(dt=1.0)
     bf0 = snap_channel(sim_scratch, mode=0, exposure=55.0)
     img1 = _format_phase_contrast(bf0)
@@ -79,6 +78,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
         migration_speed=3.2,
         realtime=False,
     )
+    core.setStateLabel("Temperature", "37")
     mask = _make_ablation_mask((512, 512))
     core.setSLMImage("SLM", mask)
     core.displaySLMImage("SLM")

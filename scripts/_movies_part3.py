@@ -541,6 +541,7 @@ def movie_wound_healing(seed: int = 0) -> list[np.ndarray]:
         migration_speed=4.4,
         realtime=False,
     )
+    core.setStateLabel("Temperature", "37")
     ablate_mask = np.zeros((512, 512), dtype=np.uint8)
     cv2.ellipse(ablate_mask, (256, 256), (78, 64), -12.0, 0.0, 360.0, 255, -1)
 

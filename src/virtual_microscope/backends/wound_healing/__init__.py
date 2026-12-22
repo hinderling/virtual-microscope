@@ -3,9 +3,11 @@
 BACKEND_INFO = {
     "description": (
         "Simulates an epithelial scratch-wound and repeatable SLM laser-ablation "
-        "healing assay. Projecting any non-zero mask on the SLM cleanly ablates "
-        "overlapping cells into subtle transient debris, opening a micro-wound of "
-        "arbitrary shape that surrounding cells immediately polarize and close."
+        "healing assay in a mechanically coupled cell sheet. Wounded edges first "
+        "recoil, then extend ruffling lamellipodia; leader cells pull their "
+        "followers forward and new junctions form where fronts meet. Projecting "
+        "any non-zero mask on the SLM lyses the cells below it into drifting "
+        "debris and opens a wound of arbitrary shape."
     ),
     "channels": ["phase-contrast", "DAPI", "membrane"],
     "continuous": True,
@@ -21,10 +23,12 @@ BACKEND_INFO = {
         "(including repeatedly after an earlier wound has healed): build a 512x512 "
         "uint8 mask (nonzero = ablated region), call core.setSLMImage('SLM', mask) "
         "and core.displaySLMImage('SLM') (or sim.apply_slm_mask(mask)), then step "
-        "and snap phase-contrast / DAPI / membrane frames to watch surrounding "
-        "leader cells polarize and smoothly close the ablated gap. Use Electrode "
-        "for galvanotaxis, Temperature to scale migration rate, and Perfusion to "
-        "modulate motility."
+        "and snap phase-contrast / DAPI / membrane frames to watch the edge "
+        "recoil, spread and close the gap. sim.get_wound_area() returns the bare "
+        "area in px^2. Closure is about three times faster at 37 C than at the "
+        "20 C at which the rig starts. Use Electrode for galvanotaxis, "
+        "Temperature to scale all rates, and Perfusion or Fluidics to modulate "
+        "motility."
     ),
     "device_effects": {
         "SLM": (
@@ -34,7 +38,8 @@ BACKEND_INFO = {
             "micro-wound of any user-drawn shape (repeatable after closure)."
         ),
         "Temperature": "Higher temperature increases collective migration speed (Q10 ~ 2.0, optimal 37°C)",
-        "Perfusion": "Drug mode inhibits migration; Medium/Wash restores normal motility",
+        "Perfusion": "Drug mode stimulates migration (about 1.4x); Medium/Wash restores normal motility",
+        "Fluidics": "drug_A stimulates (about 1.6x) and drug_B inhibits (about 0.6x) migration",
         "Electrode": "Applies directional electric field for galvanotaxis — cells migrate toward cathode",
     },
     "key_parameters": {
@@ -48,12 +53,7 @@ BACKEND_INFO = {
 from pathlib import Path
 
 from virtual_microscope._init_standard import load_cfg
-from virtual_microscope.backends.wound_healing.sim import (
-    WoundHealingSim,
-    _patch_create_wound,
-    _patch_render_for_wound,
-    _wound_realism_overlay,
-)
+from virtual_microscope.backends.wound_healing.sim import WoundHealingSim
 
 
 def create_sim(
@@ -79,6 +79,7 @@ def create_sim(
         internal_scale=internal_scale,
     )
     sim.migration_speed = migration_speed
+    sim.enable_galvanotaxis()       # acts only while the Electrode is switched on
     eff_wound_width = 0 if confluent else wound_width
     sim._wound_init_kwargs = {
         "wound_width": eff_wound_width,
