@@ -112,11 +112,21 @@ def _gauss(rng: np.random.Generator, shape: tuple) -> np.ndarray:
     return _NOISE_POOL[k:k + n].reshape(shape)
 
 
+@njit(cache=True)
+def _decay_and_kick(x, a, b, noise):
+    """In place ``x = a * x + b * noise``; ``a`` and ``b`` vary along the last axis."""
+    m = a.shape[0]
+    for i in range(x.shape[0]):
+        for k in range(m):
+            x[i, k] = x[i, k] * a[k] + b[k] * noise[i, k]
+
+
 def _diffuse(x: np.ndarray, tau, dt: float, rng: np.random.Generator) -> None:
     """Advance unit-variance Ornstein-Uhlenbeck processes (Brownian motion in a trap)."""
     a = np.exp(-dt / np.asarray(tau, dtype=np.float32), dtype=np.float32)
-    x *= a
-    x += np.sqrt(1.0 - a * a) * _gauss(rng, x.shape)
+    b = np.sqrt(np.float32(1.0) - a * a)
+    m = a.size
+    _decay_and_kick(x.reshape(-1, m), np.atleast_1d(a), np.atleast_1d(b), _gauss(rng, x.shape).reshape(-1, m))
 
 
 class CytosolNoise:
@@ -172,6 +182,55 @@ class CytosolNoise:
 # ── Mechanics ────────────────────────────────────────────────────────────────
 
 @njit(cache=True)
+def _neighbour_pairs(px, py, pr, parent, ia, ib):
+    """List interacting pairs ``a < b`` via a uniform grid; returns their number.
+
+    Pairs come out in lexicographic order, exactly as from a double loop over all
+    particles, so force sums do not depend on the grid.
+    """
+    n = px.shape[0]
+    if n < 2:
+        return 0
+    # Bins as wide as the longest interaction, so the 3 x 3 neighbourhood suffices
+    size = 3.0 * CONTACT * pr.max() + 6.0
+    x0, y0 = px.min(), py.min()
+    nx = int((px.max() - x0) / size) + 1
+    ny = int((py.max() - y0) / size) + 1
+    head = np.full(nx * ny, -1, np.int64)
+    link = np.empty(n, np.int64)
+    col = np.empty(n, np.int64)
+    row = np.empty(n, np.int64)
+    for a in range(n - 1, -1, -1):      # reversed, so that every bin lists ascending indices
+        col[a] = int((px[a] - x0) / size)
+        row[a] = int((py[a] - y0) / size)
+        k = row[a] * nx + col[a]
+        link[a] = head[k]
+        head[k] = a
+    npair = 0
+    for a in range(n):
+        first = npair
+        for j in range(max(row[a] - 1, 0), min(row[a] + 2, ny)):
+            for i in range(max(col[a] - 1, 0), min(col[a] + 2, nx)):
+                b = head[j * nx + i]
+                while b >= 0:
+                    if b > a and parent[a] != parent[b]:
+                        cut = 1.5 * CONTACT * (pr[a] + pr[b]) + 6.0
+                        dx = px[b] - px[a]
+                        dy = py[b] - py[a]
+                        if dx * dx + dy * dy < cut * cut and npair < ia.shape[0]:
+                            # Insertion sort among the partners of ``a``
+                            k = npair
+                            while k > first and ib[k - 1] > b:
+                                ib[k] = ib[k - 1]
+                                k -= 1
+                            ib[k] = b
+                            ia[npair] = a
+                            npair += 1
+                    b = link[b]
+    return npair
+
+
+@njit(cache=True)
 def relax_particles(px, py, pr, weight, mobility, parent, sister, peel, n_iter, mu, x0, y0, x1, y1, crowd):
     """Overdamped relaxation of soft particles, in place.
 
@@ -189,20 +248,7 @@ def relax_particles(px, py, pr, weight, mobility, parent, sister, peel, n_iter, 
     npair = 0
     for it in range(n_iter):
         if it % 10 == 0:
-            npair = 0
-            for a in range(n):
-                for b in range(a + 1, n):
-                    if parent[a] == parent[b]:
-                        continue
-                    cut = 1.5 * CONTACT * (pr[a] + pr[b]) + 6.0
-                    dx = px[b] - px[a]
-                    if dx > cut or dx < -cut:
-                        continue
-                    dy = py[b] - py[a]
-                    if dx * dx + dy * dy < cut * cut and npair < max_pairs:
-                        ia[npair] = a
-                        ib[npair] = b
-                        npair += 1
+            npair = _neighbour_pairs(px, py, pr, parent, ia, ib)
         fx[:] = 0.0
         fy[:] = 0.0
         crowd[:] = 0.0

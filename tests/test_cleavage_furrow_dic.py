@@ -389,3 +389,41 @@ def test_nuclei_are_not_ellipses():
     rms = np.sqrt(0.5 * np.sum(form ** 2, axis=1))
     assert 0.03 < np.median(rms) < 0.08
     assert np.hypot(form[:, ::2], form[:, 1::2]).sum(axis=1).max() < 0.35, "envelope must stay convex-ish"
+
+
+def test_grid_pair_search_matches_double_loop():
+    """The grid finds the same pairs, in the same order, as testing every pair."""
+    rng = np.random.default_rng(0)
+    for n in (0, 1, 2, 40, 400):
+        side = 60.0 * np.sqrt(max(n, 1))
+        px, py = rng.uniform(-70.0, side, (2, n))
+        pr = rng.uniform(1.0, 41.0, n)
+        parent = np.arange(n)
+        parent[1::10] = parent[0::10][:len(parent[1::10])]   # linked lobes never interact
+        ia, ib = np.empty((2, 24 * n + 16), np.int64)
+        m = tissue._neighbour_pairs(px, py, pr, parent, ia, ib)
+        expected = [
+            (a, b) for a in range(n) for b in range(a + 1, n)
+            if parent[a] != parent[b]
+            and np.hypot(px[b] - px[a], py[b] - py[a]) < 1.5 * tissue.CONTACT * (pr[a] + pr[b]) + 6.0
+        ]
+        assert list(zip(ia[:m].tolist(), ib[:m].tolist())) == expected
+
+
+def test_default_config_can_focus_through_nuclei():
+    """The Z stage of the shipped .cfg reaches the per-nucleolus depth rendering."""
+    from virtual_microscope.backends import load_backend
+
+    core, sim = load_backend("cleavage_furrow")
+    sim.auto_step = False
+    assert core.getFocusDevice() == "ZStage"
+    view = sim._fov_transform()
+    planes = {}
+    for z in (-1.5, 0.0, 1.5):
+        core.setPosition(z)
+        assert sim.focal_plane == pytest.approx(z)
+        planes[z] = sim._monolayer_geometry(*view)["nucl"].copy()
+    for a, b in ((-1.5, 0.0), (0.0, 1.5), (-1.5, 1.5)):
+        assert np.abs(planes[a] - planes[b]).max() > 0.1
+    core.setPosition(0.0)
+    assert np.array_equal(sim._monolayer_geometry(*view)["nucl"], planes[0.0])

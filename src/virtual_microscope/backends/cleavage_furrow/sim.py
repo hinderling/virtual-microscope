@@ -116,9 +116,14 @@ def _get_warp_tiles() -> np.ndarray:
     return _WARP_TILE
 
 
+def _clip01(x: float) -> float:
+    """Scalar clip to [0, 1]; np.clip is ~20x slower on single numbers."""
+    return min(1.0, max(0.0, float(x)))
+
+
 def _smootherstep(x: float) -> float:
     """C2-continuous quintic easing in [0, 1] (zero 1st & 2nd derivatives at endpoints)."""
-    u = float(np.clip(x, 0.0, 1.0))
+    u = _clip01(x)
     return u * u * u * (u * (6.0 * u - 15.0) + 10.0)
 
 # ── Fast OpticalPipeline (zero-overhead sCMOS read noise) ────────────────────
@@ -489,7 +494,7 @@ class CleavageFurrowSim(SimBase):
             if ph == self.PHASE_INTERPHASE:
                 t.mh[c] = 0.0
             elif ph == self.PHASE_ROUNDING:
-                rp = float(np.clip(self._round_prog[i], 0.0, 1.0))
+                rp = _clip01(self._round_prog[i])
                 re = _smootherstep(rp)
                 t.mh[c] = re
                 t.r_mit[c] = R
@@ -514,10 +519,11 @@ class CleavageFurrowSim(SimBase):
     def _pull_positions(self) -> None:
         """Slot positions follow the cells (midpoint of the daughters while they respread)."""
         t = self._tissue
-        for i in range(self.n_cells):
-            idx = self._slot_daughters[i] if self._phase[i] == self.PHASE_FLATTENING else self._slot_cell[i]
-            self._mother_cx[i] = float(np.mean(t.x[idx]))
-            self._mother_cy[i] = float(np.mean(t.y[idx]))
+        respreading = self._phase == self.PHASE_FLATTENING
+        a = np.where(respreading, self._slot_daughters[:, 0], self._slot_cell)
+        b = np.where(respreading, self._slot_daughters[:, 1], self._slot_cell)
+        self._mother_cx[:] = 0.5 * (t.x[a] + t.x[b])
+        self._mother_cy[:] = 0.5 * (t.y[a] + t.y[b])
 
     def _init_staggered_phases(self) -> None:
         """Initialize asynchronous homeostatic phase distribution at t=0.
@@ -753,9 +759,9 @@ class CleavageFurrowSim(SimBase):
     def _ingression_progress(self, i: int) -> tuple[float, float]:
         """Return (f = rr/R, p in [0, 1]) where p=0 at ring_initial_frac and p=1 at scission_frac."""
         R = float(self._R_equator[i])
-        f = float(np.clip(float(self._ring_radius[i]) / max(R, 1e-6), 0.0, 1.0))
+        f = _clip01(float(self._ring_radius[i]) / max(R, 1e-6))
         denom = max(self._ring_initial_frac - self._scission_frac, 1e-6)
-        p = float(np.clip((self._ring_initial_frac - f) / denom, 0.0, 1.0))
+        p = _clip01((self._ring_initial_frac - f) / denom)
         return f, p
 
     # ──────────────────────────────────────────────────────────
@@ -1013,7 +1019,7 @@ class CleavageFurrowSim(SimBase):
             f = 0.0
             p = 1.0
             rr = 0.0
-            age_norm = float(np.clip(float(self._scission_age[i]) / self._ABSCISSION_DUR, 0.0, 1.0))
+            age_norm = _clip01(float(self._scission_age[i]) / self._ABSCISSION_DUR)
             k = k_end
             bleb_w = 1.0 - _smootherstep(age_norm / 0.72)
             pinch = 1.0 - _smootherstep(age_norm)
@@ -1339,7 +1345,7 @@ class CleavageFurrowSim(SimBase):
             ph = int(self._phase[i])
             R = float(self._R_equator[i])
             if ph == self.PHASE_ROUNDING:
-                rp = float(np.clip(self._round_prog[i], 0.0, 1.0))
+                rp = _clip01(self._round_prog[i])
                 c = int(self._slot_cell[i])
                 self._draw_retraction_fibres(
                     fields, own, i, [(float(self._mother_cx[i]), float(self._mother_cy[i]))],
@@ -1361,7 +1367,7 @@ class CleavageFurrowSim(SimBase):
                 absorb[sl] += f32(0.22) * chrom
                 scatter[sl] += f32(0.40) * chrom
             elif ph == self.PHASE_FLATTENING:
-                fp = float(np.clip(self._flatten_prog[i], 0.0, 1.0))
+                fp = _clip01(self._flatten_prog[i])
                 pair = self._slot_daughters[i]
                 centres = [(float(self._tissue.x[k]), float(self._tissue.y[k])) for k in pair]
                 self._draw_retraction_fibres(
