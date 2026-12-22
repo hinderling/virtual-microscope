@@ -412,9 +412,11 @@ def test_grid_pair_search_matches_double_loop():
 
 def test_default_config_can_focus_through_nuclei():
     """The Z stage of the shipped .cfg reaches the per-nucleolus depth rendering."""
+    import virtual_microscope.engine.simulation_bridge as bridge_mod
     from virtual_microscope.backends import load_backend
 
     core, sim = load_backend("cleavage_furrow")
+    bridge_mod.GLOBAL_BRIDGE._engine.stop()     # a still sample: only the focus may change
     sim.auto_step = False
     assert core.getFocusDevice() == "ZStage"
     view = sim._fov_transform()
