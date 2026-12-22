@@ -42,17 +42,17 @@ Simulates a stained peripheral blood smear with RBCs, WBCs, and platelets. Suppo
 
 *iPSC-derived cardiomyocytes — Phase-contrast + epifluorescence*
 
-Simulates beating cardiomyocytes with calcium transients and arrhythmia. Supports SLM pacing, temperature control, and perfusion.
+Mechanically coupled beating human iPSC-derived cardiomyocyte syncytium with anisotropic Aliev-Panfilov cardiac wave propagation, live 2D viscoelastic tissue contraction & Z-disc sarcomere shortening, GCaMP6f Ca2+ transients, discrete Cx43 intercalated discs, SLM optical pacing, Temperature Q10, and Perfusion pharmacology.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/cardio_01.png" width="24%"> <img src="gallery/frames/cardio_02.png" width="24%"> <img src="gallery/frames/cardio_03.png" width="24%"> <img src="gallery/frames/cardio_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![GCaMP](https://img.shields.io/badge/GCaMP-ADD3FF) ![cell-junctions](https://img.shields.io/badge/cell--junctions-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![RotationStage](https://img.shields.io/badge/RotationStage-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
-**Experiment guide:** Observe beating cardiomyocytes with calcium transients visualised via GCaMP. Normal cells beat synchronously; a fraction exhibit arrhythmic pacing. Use SLM to optically pace specific regions and restore synchrony. Perfusion delivers drugs (e.g. isoproterenol) that alter beat rate. Temperature affects contraction frequency.
+**Experiment guide:** Observe a mechanically coupled beating monolayer of elongated, branching iPSC-derived cardiomyocytes. Phase-contrast (and DIC/Brightfield/Darkfield via OpticalPathField) reveals swirling myofibrillar streams, crisp transverse Z-disc striations that visibly shorten during systole, oval/binucleate nuclei with dark nucleoli, and propagating elastic contraction waves pulling adjacent cells. GCaMP6f tracks smooth anisotropic Ca2+ waves with oval nuclear exclusions, while cell-junctions resolves discrete punctate Cx43 intercalated disc plaques. Use SLM to optically pace and capture arrhythmic ectopic foci, Perfusion to deliver isoproterenol (Drug: +rate/+inotropy) or blebbistatin (Drug_B: uncouples mechanical contraction while Ca2+ keeps firing) with reversible Wash/Off recovery, Temperature for Q10 ≈ 2.0 chronotropy, and ZStage for fine axial focus sectioning.
 
-**Devices:** SLM — Optically paces illuminated cells, overriding their intrinsic rhythm | Temperature — Beat frequency scales with temperature (Q10 ≈ 2) | Perfusion — Delivers chronotropic drugs that increase or decrease beat rate
+**Devices:** SLM — Optogenetically depolarizes illuminated excitable cells, launching waves that capture and override arrhythmia | Temperature — Beat frequency and conduction kinetics scale with temperature (Q10 ≈ 2.0 around 37°C) | Perfusion — Drug: isoproterenol (+50% rate, +inotropy); Drug_B: blebbistatin (uncouples mechanical twitch while Ca2+ waves continue); Wash/Off: reversible washout; Fix: freezes live tissue | ZStage — Fine axial sectioning across basal myofibrils, mid-plane nuclei/sarcomeres, and apical granules
 
-**Parameters:** `n_cells` (Number of cardiomyocytes (default 300)) · `normal_freq` (Normal beating frequency in Hz (default 1.0)) · `arrhythmia_fraction` (Fraction of cells with arrhythmic pacing (default 0.12))
+**Parameters:** `n_cells` (Number of cardiomyocytes (default 300)) · `normal_freq` (Primary pacemaker frequency in Hz (default 1.0)) · `arrhythmia_fraction` (Fraction of cells near ectopic focus; 0 disables ectopic firing (default 0.12))
 
 ## celegans
 
@@ -267,17 +267,19 @@ Simulates a multi-cell 60x confocal field (3-5 neighboring spread mammalian cell
 
 ## neuron
 
-*Primary cortical neurons in culture — Phase-contrast + epifluorescence*
+*DIV 14 primary hippocampal neurons over an astrocyte feeder monolayer — Phase-contrast / DIC + 2-channel epifluorescence + SLM ChR2 optogenetics*
 
-Simulates cultured neurons with branching dendrites and axons. Features MAP2-GFP and synaptophysin markers for neuronal morphology.
+Simulates living DIV 14 primary hippocampal neurons cultured over a flat protoplasmic astrocyte feeder carpet. Combines native physical transmitted optics (Phase-Contrast, DIC, Brightfield, Darkfield) with MAP2-GFP/GCaMP6f calcium imaging, synaptophysin presynaptic boutons, bidirectional kinesin/dynein axonal & dendritic vesicular transport, ChR2 SLM optogenetics, and reversible TTX / Bicuculline pharmacology.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/neuron_01.png" width="24%"> <img src="gallery/frames/neuron_02.png" width="24%"> <img src="gallery/frames/neuron_03.png" width="24%"> <img src="gallery/frames/neuron_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![MAP2-GFP](https://img.shields.io/badge/MAP2--GFP-ADD3FF) ![synaptophysin](https://img.shields.io/badge/synaptophysin-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![MAP2-GFP](https://img.shields.io/badge/MAP2--GFP-ADD3FF) ![synaptophysin](https://img.shields.io/badge/synaptophysin-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
-**Experiment guide:** Observe cultured neurons with branching dendrites and axons. MAP2-GFP labels dendrites; synaptophysin marks presynaptic terminals. Track neurite outgrowth and synapse formation over time. Useful for training neurite-tracing and synapse-detection algorithms.
+**Experiment guide:** Observe plump pyramidal, multipolar, and bipolar hippocampal neurons with translucent oval nuclei, prominent 3D nucleoli, tapering spiny dendrites, and crisscrossing axonal fascicles resting over a flat cobblestone astrocyte carpet. Switch between phase-contrast (or Brightfield/DIC/Darkfield on MicroscopeRig) and 2-channel fluorescence: MAP2-GFP/GCaMP6f shows dendritic arbors, motile spines, and propagating back-propagating action potential (bAP) Ca2+ waves (strictly preserving dark ovoid nuclear exclusion), while synaptophysin reveals presynaptic boutons apposed to spines alongside live bidirectional axonal vesicular transport. Project a uint8 mask onto the SLM (core.setSLMImage + core.displaySLMImage) to optically depolarize targeted ChR2 neurons and evoke downstream synaptic cascades. Use Perfusion='Drug' (TTX) to silence spiking while vesicular transport continues, Perfusion='Drug_B' (Bicuculline) to block GABA_A inhibition and evoke synchronized high-amplitude network bursts, and Perfusion='Wash' or 'Off' to recover spontaneous firing.
 
-**Parameters:** `n_neurons` (Number of neurons (default 8)) · `world_size` (World size in pixels (default 512))
+**Devices:** SLM — ChR2 optogenetic stimulation: illuminating a neuron's soma or proximal hillock optically depolarizes it, evoking an immediate GCaMP6f Ca2+ flash, a propagating dendritic bAP wave, and a downstream synaptic cascade across connected postsynaptic neurons | Perfusion — 'Drug' delivers TTX (Na+ channel blocker — silences action potentials while axonal vesicular transport continues); 'Drug_B' delivers Bicuculline (GABA_A antagonist — evokes synchronized high-amplitude network bursts); 'Wash' or 'Off' restores spontaneous activity; 'Fix' freezes all dynamics | Temperature — Q10 (~2.4) kinetic scaling of spiking rate, GCaMP6f decay, dendritic spine motility, and bidirectional kinesin/dynein vesicular transport speed | Modality — Switches optical PSF and bleaching profile (widefield_scout, confocal, sted_burst) | DeformableMirror — Applies adaptive optics wavefront correction to sharpen diffraction-limited boutons and spines | SIMPattern — Enables structured illumination super-resolution reconstruction of spines and presynaptic puncta
+
+**Parameters:** `n_neurons` (Number of hippocampal neurons in the dish (default 8)) · `world_size` (World size in pixels (default 512)) · `seed` (Deterministic random seed (default 42))
 
 ## optogenetic
 
@@ -377,23 +379,26 @@ Simulates Gray-Scott reaction-diffusion Turing patterns with activator and inhib
 
 ## sperm
 
-*Motile mammalian sperm (CASA wet-mount preparation) — Phase-contrast brightfield + epifluorescence (DAPI chromatin)*
+*Motile mammalian spermatozoa (20 um CASA wet-mount chamber) — Negative phase-contrast CASA + epifluorescence (Hoechst/DAPI chromatin)*
 
-Motile mammalian spermatozoa (~30 per FOV) in a wet-mount CASA phase-contrast + DAPI chamber. Pyriform heads with phase halos, acrosomal/post-acrosomal contrast, and 3D tumbling; tapered midpiece-to-end-piece flagella beating at ~6 Hz; progressive curvilinear motility (30-60 µm/s) for WHO VSL/VAP/VCL/LIN/WOB.
+Motile mammalian spermatozoa (~36 per 512x512 chamber) in a 20 um wet-mount CASA negative phase-contrast + Hoechst/DAPI counting chamber. Coupled 24-node elastohydrodynamic Resistive Force Theory (RFT) flagellar swimming generates physical forward thrust (VSL/VCL), lateral head displacement (ALH), 3D helical head-roll optical flashes, and WHO 6th-edition CASA subpopulations (rapid progressive, hyperactivated, non-progressive circular, and immotile/sluggish).
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/sperm_01.png" width="24%"> <img src="gallery/frames/sperm_02.png" width="24%"> <img src="gallery/frames/sperm_03.png" width="24%"> <img src="gallery/frames/sperm_04.png" width="24%"></p>
 
-![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF)
 
-**Experiment guide:** Acquire a 30-100 frame timelapse at 10× or 20×, ~100ms per frame. Detect head centroids per frame, link nearest-neighbor across frames, compute per-track:
-  - VSL = displacement(start→end) / total time
-  - VCL = sum of step distances / total time
-  - VAP = sum of smoothed-path step distances / total time
-  - LIN = VSL / VCL  (1.0 = perfectly straight)
-  - WOB = VAP / VCL  (close to 1.0 = smooth path)
-Per WHO 6th ed thresholds: progressively-motile sperm have VSL > 25 µm/s and LIN > 0.5.
+**Experiment guide:** Acquire a 30-100 frame timelapse at 10x or 20x (dt=0.25-1.0, ~25-100 ms/frame) at 37 C. Detect luminous pyriform heads (or DAPI posterior nuclei), link nearest-neighbor tracks, and compute canonical WHO 6th-edition CASA metrics:
+  - VCL (curvilinear velocity): total point-to-point path length / time (um/s)
+  - VSL (straight-line velocity): start-to-end net displacement / time (um/s)
+  - VAP (average path velocity): smoothed-path length / time (um/s)
+  - ALH (amplitude of lateral head displacement): lateral sway about VAP (um)
+  - BCF (beat-cross frequency): flagellar beat crossing rate (Hz)
+  - LIN (linearity): VSL / VCL (rapid progressive > 0.55; hyperactivated < 0.45)
+Use ZStage (-10 to +10 um) to rack focus across swimming depths, Temperature (4/20/37 C) to measure Q10~2.1 motility kinetics, and Perfusion (Drug = high-viscosity methylcellulose, Drug_B = capacitation hyperactivator, Wash/Off = reversible recovery).
 
-**Parameters:** `n_sperm` (Number of sperm cells (default 30)) · `head_length_px` (Head major axis in world px (default 6)) · `head_width_px` (Head minor axis in world px (default 3)) · `tail_length_px` (Flagellar tail length in world px (default 30)) · `beat_frequency_hz` (Flagellar beat rate (default 6 Hz)) · `forward_speed_range_px` (Per-cell forward velocity range in world px / step (default 3–6)) · `head_wobble_rad` (Per-step heading jitter (default 0.15 rad)) · `seed` (RNG seed)
+**Devices:** ZStage — Moves the focal plane across the 20 um counting chamber (z in [-10, +10] um), bringing swimmers at different depths into sharp focus with Z-dependent PSF defocus and phase-halo contrast inversion. | Temperature — Q10 ~ 2.1 scaling on flagellar beat-cross frequency (BCF) and progressive velocity: 37 C optimal mammalian motility, 20 C sluggish, 4 C cold-immobilized (fully reversible upon warming). | Perfusion — Drug = high-viscosity methylcellulose immobilizer (damps beat amplitude and stalls progression); Drug_B = capacitation bicarbonate-caffeine hyperactivator (triggers vigorous high-amplitude asymmetric whip-like hyperactivated motility, high VCL/ALH and low LIN); Wash/Off = reversible return to baseline CASA motility; Fix = chemical immobilization.
+
+**Parameters:** `n_sperm` (Number of spermatozoa in the world (default 36)) · `head_length_px` (Pyriform head major axis in world px / um (default 8.4)) · `head_width_px` (Pyriform head face-on minor axis in world px / um (default 4.9)) · `tail_length_px` (24-node elastohydrodynamic flagellum length in world px / um (default 48.0)) · `beat_frequency_hz` (Baseline flagellar beat frequency at 37 C in Hz (default 13.5)) · `wave_wavelength_px` (Baseline flagellar spatial wavelength in world px (default 28.0)) · `subpop_fractions` (WHO CASA class weights (progressive, hyperactivated, circular, immotile)) · `seed` (RNG seed)
 
 ## spheroid
 

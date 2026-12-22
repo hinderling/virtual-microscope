@@ -185,39 +185,35 @@ def movie_reaction_diffusion(seed: int = 0) -> list[np.ndarray]:
 # ── 4. sperm ─────────────────────────────────────────────────────────────────
 
 def movie_sperm(seed: int = 0) -> list[np.ndarray]:
-    """20x CASA mammalian spermatozoa: crisp positive phase-contrast -> royal-blue DAPI fluorescence."""
+    """20x CASA mammalian spermatozoa: luminous negative phase-contrast -> Hoechst/DAPI overlay."""
     from virtual_microscope.backends.sperm import create_sim
     from virtual_microscope.backends.sperm.showcase import _best_cluster_offset
 
-    sim = create_sim(n_sperm=45, seed=seed)
+    sim = create_sim(n_sperm=104, seed=seed)
     sim.auto_step = False
+    for _ in range(4):
+        sim.step(dt=0.30)
     sim.current_objectiv = 20
     sim._dof = sim._dof_table.get(20, 4.0)
-    sim.camera_offset = _best_cluster_offset(sim, fov_world=256.0, min_sep=10.0)
+    sim.focal_plane = 0.0
+    sim.camera_offset = _best_cluster_offset(sim, fov_world=256.0, min_sep=11.0)
 
     n_frames = 96
     frames: list[np.ndarray] = []
     for i in range(n_frames):
-        alpha = smoothstep(52.0, 68.0, float(i))
-        if alpha <= 0.0:
-            bf = snap_mode(sim, mode=0, exposure=50.0)
-            frame = to_rgb_gray(bf)
+        dapi_in = smoothstep(46.0, 62.0, float(i))
+        neg = snap_mode(sim, mode=0, exposure=50.0)
+        neg_rgb = to_rgb_gray(neg)
+        if dapi_in <= 0.0:
+            frame = neg_rgb
         else:
             dapi = snap_mode(sim, mode=1, exposure=100.0)
-            dapi_rgb = add_scmos_floor(
-                _lut_fixed(dapi, (52.0, 126.0, 250.0), lo=2.0, hi=195.0, gamma=0.92),
-                pedestal=2.2,
-                read_sigma=1.2,
-            )
-            if alpha < 1.0:
-                bf_rgb = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
-                frame = crossfade(bf_rgb, dapi_rgb, alpha)
-            else:
-                frame = dapi_rgb
-
+            dapi_rgb = _lut_fixed(dapi, (38.0, 112.0, 255.0), lo=2.5, hi=185.0, gamma=0.88, highlight_white=0.22)
+            # Crisp luminous negative-phase flagella + glowing royal-blue posterior nuclei
+            merged = screen_merge((neg_rgb.astype(np.float32) * (1.0 - 0.28 * dapi_in)).astype(np.uint8), dapi_rgb)
+            frame = crossfade(neg_rgb, merged, dapi_in)
         frames.append(frame)
-        sim.step(dt=0.25)
-
+        sim.step(dt=0.22)
     return frames
 
 

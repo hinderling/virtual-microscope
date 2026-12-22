@@ -362,43 +362,45 @@ def _movie_mito(seed: int = 0) -> list[np.ndarray]:
 
 
 def _movie_neuron(seed: int = 0) -> list[np.ndarray]:
-    """Primary cortical neuron network: phase-contrast -> GCaMP6f Ca2+ bursts + Synaptophysin."""
+    """DIV 14 hippocampal neurons: phase over astrocyte carpet -> ChR2 SLM cascade -> Bicuculline burst."""
     from virtual_microscope.backends.neuron import create_sim
 
     stop_realtime_engine()
     sim = create_sim(n_neurons=8, world_size=512, seed=seed, internal_scale=4)
     sim.auto_step = False
-    sim.enable_synaptic_connections()
-    sim.enable_calcium_activity(
-        frequency=0.22,
-        decay_rate=0.28,
-        peak_intensity=245,
-        spread_radius=38,
-        base_dim=0.38,
-    )
+    sim._ca_base_dim = 0.58
 
-    n_frames = 96
+    adj = sim.get_connectivity_ground_truth().get("adjacency", {})
+    cands = [i for i, n in enumerate(sim.neurons) if not n.get("inhibitory") and len(adj.get(i, [])) >= 1]
+    tgt_i = max(cands, key=lambda i: len(adj.get(i, []))) if cands else 0
+    tgt = sim.neurons[tgt_i]
+    tx, ty, sr = int(round(tgt["soma_x"])), int(round(tgt["soma_y"])), int(round(tgt["soma_r"] * 1.45))
+    slm_mask = np.zeros((512, 512), dtype=np.uint8)
+    cv2.circle(slm_mask, (tx, ty), sr, 255, -1)
+    yy, xx = np.ogrid[:512, :512]
+    ring = np.exp(-0.5 * ((np.hypot(xx - tx, yy - ty) - sr) / 1.4) ** 2)[..., None]
+
     frames: list[np.ndarray] = []
-
-    for i in range(n_frames):
+    for i in range(96):
+        if i == 38:
+            sim.apply_slm_mask(slm_mask)
+        elif i == 43:
+            sim.apply_slm_mask(np.zeros((512, 512), dtype=np.uint8))
+        elif i == 66:
+            sim.state_devices["Perfusion"] = {"state": 5, "label": "Drug_B"}
         if i > 0:
-            sim.step(dt=0.65 if i < 20 else 1.0)
+            sim.step(dt=0.65 if i < 24 else 0.90)
 
-        a = smoothstep(14.0, 32.0, float(i))
+        a = smoothstep(18.0, 32.0, float(i))
         if a <= 0.0:
-            # Live 20x phase-contrast showing axonal vesicle transport, somas & growth cones
             frames.append(to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0)))
-        else:
-            map2_raw = snap_mode(sim, mode=1, exposure=55.0)
-            syn_raw = snap_mode(sim, mode=2, exposure=55.0)
-            map2_rgb = tint_linear(map2_raw, LUT_GFP, gain=1.15, floor=1.0)
-            syn_rgb = tint_linear(syn_raw, LUT_MAGENTA, gain=1.12, floor=1.0)
-            fluo = screen_merge(map2_rgb, syn_rgb)
-            if a < 1.0:
-                bf_rgb = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
-                frames.append(crossfade(bf_rgb, fluo, a))
-            else:
-                frames.append(fluo)
+            continue
+        map2_rgb = tint_linear(snap_mode(sim, mode=1, exposure=54.0), LUT_GFP, gain=1.16, floor=1.5)
+        syn_rgb = tint_linear(snap_mode(sim, mode=2, exposure=54.0), LUT_MAGENTA, gain=1.15, floor=1.5)
+        fluo = screen_merge(map2_rgb, syn_rgb)
+        if 38 <= i < 45:
+            fluo = np.clip(fluo.astype(np.float32) + ring * np.array([40.0, 195.0, 255.0]) * 0.60, 0, 255).astype(np.uint8)
+        frames.append(crossfade(to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0)), fluo, a) if a < 1.0 else fluo)
 
     del sim
     return frames

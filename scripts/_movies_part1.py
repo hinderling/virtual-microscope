@@ -233,8 +233,9 @@ def movie_blood_smear(seed: int = 0) -> list[np.ndarray]:
 def movie_cardio(seed: int = 0) -> list[np.ndarray]:
     """20x swirling iPSC-cardiomyocyte syncytium beating rhythmically.
 
-    Brief phase-contrast contraction reveal -> smooth cross-fade into vivid
-    GCaMP6f (green) systolic waves + Cx43/N-cadherin (amber-orange) junctions.
+    Phase-contrast contraction wave reveal -> smooth cross-fade into vivid
+    GCaMP6f (green) systolic waves + Cx43/N-cadherin (amber-orange) junctions +
+    SLM optical pacing pulse at frame 56.
     """
     from virtual_microscope.backends.cardio import create_sim
 
@@ -254,17 +255,24 @@ def movie_cardio(seed: int = 0) -> list[np.ndarray]:
 
     # Calibrate Cx43 junctional bounds once at baseline
     cx43_probe = snap_mode(sim, mode=2, exposure=60.0, intensity=1.0)
-    cx43_lo = float(np.percentile(cx43_probe, 1.0))
-    cx43_hi = max(cx43_lo + 20.0, float(np.percentile(cx43_probe, 99.80)))
+    cx43_lo = float(np.percentile(cx43_probe, 1.5))
+    cx43_hi = max(cx43_lo + 25.0, float(np.percentile(cx43_probe, 99.85)))
+
+    yy, xx = np.ogrid[:512, :512]
+    slm_spot = ((xx - 340) ** 2 + (yy - 180) ** 2) <= (42 ** 2)
 
     n_frames = 96
     frames: list[np.ndarray] = []
     for i in range(n_frames):
+        if i == 56:
+            sim._handle_mask(slm_spot)
+        elif i == 72:
+            sim._handle_mask(None)
         if i > 0:
             sim.step(dt=0.22)
 
         bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0))
-        alpha = smoothstep(12, 24, i)
+        alpha = smoothstep(20, 32, i)
         if alpha <= 0.0:
             frames.append(bf)
             continue
@@ -273,10 +281,10 @@ def movie_cardio(seed: int = 0) -> list[np.ndarray]:
         cx43 = snap_mode(sim, mode=2, exposure=60.0, intensity=1.0)
 
         # Fixed diastolic floor subtraction makes every beat pulse dark -> blazing emerald
-        gcamp_rgb = _linear_lut(gcamp, (18.0, 245.0, 72.0), lo=28.0, hi=250.0, gamma=1.22)
+        gcamp_rgb = _linear_lut(gcamp, (18.0, 245.0, 72.0), lo=22.0, hi=248.0, gamma=1.18)
         cx43_rgb = _linear_lut(cx43, (255.0, 118.0, 32.0), lo=cx43_lo, hi=cx43_hi)
-        fluo = screen_merge(gcamp_rgb, (cx43_rgb.astype(np.float32) * 0.80).astype(np.uint8))
-        comp = overlay_fluo_on_bf(bf, fluo, bf_weight=0.18, fluo_weight=1.0)
+        fluo = screen_merge(gcamp_rgb, (cx43_rgb.astype(np.float32) * 0.85).astype(np.uint8))
+        comp = overlay_fluo_on_bf(bf, fluo, bf_weight=0.16, fluo_weight=1.0)
         frames.append(crossfade(bf, comp, alpha))
 
     return frames
