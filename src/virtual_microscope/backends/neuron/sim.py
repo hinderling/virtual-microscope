@@ -1,114 +1,115 @@
 """
-NeuronSim — Cultured neuron simulation backend.
+NeuronSim — Primary cultured hippocampal neuron simulation backend (DIV 14).
 
-Simulates dissociated primary cortical neurons growing on a coverslip (DIV 10–14).
-Neurons have organic pyramidal/multipolar/bipolar somata with conical dendritic
-roots, smoothly curving branching dendritic arbors, long winding axons with en
-passant varicosities, dendritic spines, and presynaptic puncta.
-
-Cell types:
-  - Pyramidal: large tear-drop/triangular soma, long apical dendrite + basal
-    arbor, long winding axon with collaterals
-  - Stellate: medium multipolar soma, organic branching dendrite arbor, axon
-  - Bipolar: smaller spindle soma, two opposing branching processes, axon
-
-Channels:
-  - mode 0 (brightfield): Phase contrast — 3D refractile somata with luminous
-    phase halos derived from unified thickness gradients, pale shade-off nuclei
-    & dark nucleoli, tapering sinuous dendrites, and a delicate background
-    axon/neurite mesh
-  - mode 1 (nucleus): MAP2-GFP immunostaining (cytoplasmic/dendritic marker,
-    bright somata with dark nuclear exclusion holes, smoothly tapering curved
-    dendrites, widefield glow)
-  - mode 2 (membrane): Synaptophysin puncta (crisp diffraction-limited
-    presynaptic boutons clustering along curved dendrites and perisomatic borders)
-
-Ground truth:
-  - Neuron count, positions, types
-  - Total neurite length per neuron
-  - Branch points per neuron
-  - Synapse (puncta) count and positions
-
-Usage:
-    sim = NeuronSim(n_neurons=8, seed=42)
-    bridge = SimulationBridge(sim)
+Simulates living dissociated primary hippocampal neurons growing over a flat
+protoplasmic astrocyte feeder carpet, with:
+  - Native physical ``OpticalPathField(opd, absorb, scatter)`` driving Zernike
+    Phase-Contrast, Nomarski DIC, Köhler Brightfield, and Oblique Darkfield
+    consistently across both ``neuron.cfg`` and ``MicroscopeRig``, with 3D
+    axial focus sectioning across astrocyte, neurite, and soma/nucleolus planes.
+  - Plump pyramidal, multipolar (stellate), and bipolar somata with translucent
+    oval nuclei, prominent 3D nucleoli, perinuclear Golgi/organelle granules,
+    smoothly tapering curved dendrites studded with dynamic mushroom/thin/stubby
+    dendritic spines, and long crisscrossing axonal fascicles.
+  - Real-time bidirectional kinesin/dynein axonal & dendritic vesicular transport
+    (run–pause–reversal kinetics) visible in transmitted optics and synaptophysin
+    fluorescence, alongside stationary presynaptic boutons apposed to spines.
+  - Synaptically coupled excitatory/inhibitory integrate-and-fire bursting
+    network with spontaneous network bursts, propagating back-propagating action
+    potential (bAP) dendritic GCaMP6f Ca2+ waves (strictly preserving dark ovoid
+    nuclear exclusion inside firing somata), ChR2 SLM optogenetic cascades,
+    reversible Perfusion pharmacology (TTX / Bicuculline / Wash / Fix), and
+    Temperature Q10 kinetics.
 """
 
-import numpy as np
+from __future__ import annotations
+
+import math
 import cv2
+import numpy as np
+
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.image_utils import fast_blur
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
-from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
+from virtual_microscope.pipeline.transmitted_optics import (
+    OpticalPathField,
+    TransmittedOpticsEngine,
+)
 
-
-def _wrap_angle(a: np.ndarray | float) -> np.ndarray | float:
-    """Wrap angle difference to [-pi, pi]."""
-    return (a + np.pi) % (2.0 * np.pi) - np.pi
+from ._culture import (
+    build_astrocyte_carpet,
+    draw_tapered_polyline,
+    smin_poly,
+    splat_points,
+    stamp_gaussian_spot,
+    wrap_angle,
+)
 
 
 class NeuronSim(SimBase):
-    """Cultured primary cortical neuron simulation with organic morphology."""
+    """Living DIV 14 hippocampal neuron culture over an astrocyte feeder carpet."""
 
     continuous = True
     wellplate_expand_world: int = 1024
 
-    def __init__(self, n_neurons=8, world_size=512, seed=42,
-                 viewport_width=512, viewport_height=512,
-                 neuron_types=None, density="medium",
-                 internal_scale: int = 4):
-        """
-        Parameters:
-            n_neurons: number of neurons in the field
-            world_size: full image size
-            seed: random seed
-            neuron_types: list of types per neuron, or None for random mix
-            density: "sparse" (3-5), "medium" (6-10), "dense" (12-20)
-            internal_scale: render at world_size * scale internally (default 4)
-        """
+    def __init__(
+        self,
+        n_neurons: int = 8,
+        world_size: int = 512,
+        seed: int = 42,
+        viewport_width: int = 512,
+        viewport_height: int = 512,
+        neuron_types=None,
+        density: str = "medium",
+        internal_scale: int = 4,
+    ):
         super().__init__(
-            width=world_size, height=world_size,
-            viewport_width=viewport_width, viewport_height=viewport_height,
-            seed=seed, internal_scale=internal_scale, fixed_dt=1.0,
-            auto_step=False, snaps_per_step=1,
+            width=world_size,
+            height=world_size,
+            viewport_width=viewport_width,
+            viewport_height=viewport_height,
+            seed=seed,
+            internal_scale=internal_scale,
+            fixed_dt=1.0,
+            auto_step=False,
+            snaps_per_step=1,
             mode_map={
                 ("TagGFP2(483/506)", "BLUE"): 1,
                 ("mScarlet3(569/592)", "GREEN"): 2,
             },
         )
 
-        self.n_neurons = n_neurons
-        self._seed = seed
-
-        # Override DOF table entry for 20x
+        self.n_neurons = int(n_neurons)
+        self._seed = int(seed)
         self._dof_table[20] = 3.0
 
-        # Optical pipelines per channel.
-        # Fluorescence channels (1, 2) get a fluorite-grade chromatic config.
-        # Shot + read sCMOS noise is applied via fast Gaussian-approximated
-        # sensor noise in _apply_pipeline() (bypassing slow per-pixel rng.poisson
-        # while preserving all PSF, chromatic, vignette, modality, STED, AO,
-        # and photobleaching behavior).
+        # Static baked-field supersampling scale:
+        #   2x for 512x512 worlds (1024x1024 -> crisp 4x MSAA, fast init)
+        #   1x for expanded 1024x1024 wellplate worlds (<0.3s init/catch-up)
+        self._render_scale = (
+            min(2, max(1, int(internal_scale))) if max(world_size, world_size) <= 640 else 1
+        )
+        self._tx_scale = self._render_scale
+
         chromatic_fl = {
             "objective_type": "fluorite",
             "reference_wavelength": 550,
             "magnification": 40,
         }
-
+        # Mode 0 renders through TransmittedOpticsEngine (which applies Köhler vignette),
+        # so vignette=0.0 on pipeline[0] prevents double-vignetting while preserving
+        # PSF, AO, SIM, modality, and sCMOS sensor noise.
         self._pipeline = {
-            0: OpticalPipeline(
-                psf_sigma=0.35, noise={},
-                vignette=0.06, rng_seed=seed + 600),
+            0: OpticalPipeline(psf_sigma=0.25, noise={}, vignette=0.0, rng_seed=seed + 600),
             1: OpticalPipeline(
-                psf_sigma=0.50, noise={},
-                vignette=0.08, chromatic=chromatic_fl, rng_seed=seed + 601),
+                psf_sigma=0.42, noise={}, vignette=0.07, chromatic=chromatic_fl, rng_seed=seed + 601
+            ),
             2: OpticalPipeline(
-                psf_sigma=0.40, noise={},
-                vignette=0.08, chromatic=chromatic_fl, rng_seed=seed + 602),
+                psf_sigma=0.35, noise={}, vignette=0.07, chromatic=chromatic_fl, rng_seed=seed + 602
+            ),
         }
 
-        # Fast per-channel sCMOS sensor noise RNGs (deterministic)
         self._cam_rng = {
             0: np.random.default_rng(seed + 1600),
             1: np.random.default_rng(seed + 1601),
@@ -116,12 +117,11 @@ class NeuronSim(SimBase):
         }
         self._cam_noise_params = {
             # (read_std, photon_k, offset)
-            0: (1.1, 0.12, 0.0),
-            1: (1.4, 0.24, 1.5),
-            2: (1.3, 0.26, 1.2),
+            0: (1.05, 0.11, 0.0),
+            1: (1.25, 0.21, 1.4),
+            2: (1.15, 0.22, 1.1),
         }
 
-        # Modality profiles
         self._register_modality_profiles({
             "widefield_scout": {
                 "psf_sigma_mult": 1.0,
@@ -142,109 +142,122 @@ class NeuronSim(SimBase):
         })
 
         self._rng = np.random.default_rng(seed)
+        self._vesicle_rng = np.random.default_rng(seed + 11007)
+        self._spine_rng = np.random.default_rng(seed + 13009)
+        self._local_tx_engine = TransmittedOpticsEngine(seed=seed + 2201)
 
-        # Build organic neuron arbors, smooth Catmull-Rom splines, background
-        # neuropil mesh, spines, and synaptic puncta.
-        self._generate_neurons(neuron_types)
-
-        # Pre-render all static channels at internal resolution
-        self._tx_scale = max(1, min(self.internal_scale, 2))
-        self._tx_opd_full = None
-        self._tx_abs_full = None
-        self._tx_scat_full = None
-        self._bf_full = self._render_brightfield()
-        self._map2_full = self._render_map2()
-        self._syn_full = self._render_synaptophysin()
-
-        # Modular rig optics declarations (TransmittedOpticsEngine + FPbase spectral mixing)
+        # Modular rig optics declarations
         self._default_transmitted_modality = "phase"
         self._transmitted_bg_level = 148.0
         self._sample_fluorophores = [
             SampleFluorophore("map2_gcamp", 1, "EGFP"),
             SampleFluorophore("synaptophysin", 2, "mScarlet3"),
         ]
+        self._last_was_direct_vp = False
+        self._state_version = 0
 
-        # Pre-render cached dimmed MAP2 base (updated lazily when calcium enabled)
-        self._map2_dimmed_cache = None
-        self._map2_dimmed_factor = None
+        # Build living hippocampal neuronal network & astrocyte feeder carpet
+        self._generate_neurons(neuron_types)
+        self._bake_static_fields()
 
-        # Calcium activity (opt-in)
-        self._calcium_enabled = False
-        self._ca_base_dim = 1.0
-        self._ca_levels = np.zeros(self.n_neurons, dtype=np.float64)
-        self._ca_time = 0
-        self._ca_fire_log = []
-        self._ca_last_fire = np.full(self.n_neurons, -100.0)
-
-        # Synaptic connectivity (opt-in via enable_synaptic_connections)
-        self._synaptic_enabled = False
-        self._synaptic_adj = {}
-        self._synaptic_delay = 0
-        self._synaptic_queue = []
-        self._synaptic_fire_threshold = 0.5
-        self._synaptic_refractory = 5.0
-        self._ca_last_fire = np.full(self.n_neurons, -100.0)
-
-        # SLM optogenetics (ChR2: light -> neuron depolarization -> calcium)
+        # Biophysical LIF/bursting electrophysiology & synaptic network (active by default!)
+        self._fixed = False
+        self._perfusion_prev_label = "Off"
         self._slm_mask = None
+        self._slm_last_stim_time = -1e9
         self._snap_counter_auto = 0
 
-        # Drug response
+        # Drug profiles (Perfusion=Drug -> ttx, Perfusion=Drug_B -> bicuculline)
         self._drug_active = False
         self._drug_name = None
         self._drug_effect = 0.0
         self._drug_washing_out = False
         self._drug_profiles = {
             "ttx": {
-                "target_effect": 1.0, "onset_rate": 0.12,
-                "washout_rate": 0.06, "firing_mult": 0.0,
-                "description": "sodium channel blocker — silences activity",
+                "target_effect": 1.0,
+                "onset_rate": 0.35,
+                "washout_rate": 0.28,
+                "firing_mult": 0.0,
+                "ttx_block": 1.0,
+                "gaba_block": 0.0,
+                "exc_boost": 0.0,
+                "description": "Na+ channel blocker (TTX) — silences firing while vesicular transport continues",
+            },
+            "bicuculline": {
+                "target_effect": 1.0,
+                "onset_rate": 0.35,
+                "washout_rate": 0.25,
+                "firing_mult": 3.4,
+                "ttx_block": 0.0,
+                "gaba_block": 1.0,
+                "exc_boost": 1.65,
+                "description": "GABA_A antagonist — disinhibition triggering synchronized high-amplitude network bursts",
             },
             "glutamate": {
-                "target_effect": 1.0, "onset_rate": 0.15,
-                "washout_rate": 0.08, "firing_mult": 4.0,
-                "description": "excitatory neurotransmitter — increases firing",
+                "target_effect": 1.0,
+                "onset_rate": 0.22,
+                "washout_rate": 0.14,
+                "firing_mult": 4.0,
+                "ttx_block": 0.0,
+                "gaba_block": 0.2,
+                "exc_boost": 1.4,
+                "description": "Excitatory neurotransmitter — increases firing rate",
             },
             "gabazine": {
-                "target_effect": 1.0, "onset_rate": 0.10,
-                "washout_rate": 0.05, "firing_mult": 3.0,
-                "description": "GABA antagonist — disinhibition, increases firing",
+                "target_effect": 1.0,
+                "onset_rate": 0.25,
+                "washout_rate": 0.16,
+                "firing_mult": 3.2,
+                "ttx_block": 0.0,
+                "gaba_block": 1.0,
+                "exc_boost": 1.45,
+                "description": "GABA_A antagonist — disinhibition, synchronized bursting",
             },
             "kcl": {
-                "target_effect": 1.0, "onset_rate": 0.20,
-                "washout_rate": 0.10, "firing_mult": 8.0,
-                "description": "depolarization — strong synchronized firing",
+                "target_effect": 1.0,
+                "onset_rate": 0.28,
+                "washout_rate": 0.16,
+                "firing_mult": 6.5,
+                "ttx_block": 0.0,
+                "gaba_block": 0.3,
+                "exc_boost": 2.2,
+                "description": "High-K+ depolarization — strong synchronized firing",
             },
         }
 
-    # ── Soma geometry helpers ──
+        # Enable biophysical LIF spiking & synaptic connectivity out of the box
+        # (bright resting baseline base_dim=0.76 so t=0 MAP2-GFP is vivid like ref_fluo!)
+        self.enable_calcium_activity(
+            frequency=0.075,
+            decay_rate=0.34,
+            peak_intensity=235,
+            spread_radius=36,
+            base_dim=0.76,
+        )
+        self.enable_synaptic_connections(
+            connection_prob=0.58,
+            max_distance=295,
+            weight=0.75,
+            delay=1,
+            inhibitory_fraction=0.22,
+            refractory=3.0,
+        )
+
+    # ── Legacy contour helper (backwards compatibility) ──────────────────────
 
     def _pear_contour(self, cx, cy, r, apical_angle, n_pts=48):
-        """Generate a pear-shaped contour for pyramidal neuron soma.
-
-        Preserved for backwards compatibility; internal rendering uses the
-        richer organic ``_soma_contour`` method.
-        """
+        """Generate a pear-shaped contour for pyramidal neuron soma."""
         s = self.internal_scale
         angles = np.linspace(0, 2 * np.pi, n_pts, endpoint=False)
         modulation = 1.0 - 0.2 * np.cos(angles - apical_angle)
         rx = r * s * modulation
         ry = r * s * 0.92 * modulation
-        pts = np.stack([
-            cx * s + rx * np.cos(angles),
-            cy * s + ry * np.sin(angles),
-        ], axis=-1).astype(np.int32)
-        return pts
+        pts = np.stack([cx * s + rx * np.cos(angles), cy * s + ry * np.sin(angles)], axis=-1)
+        return pts.astype(np.int32)
 
     def _soma_contour_world(self, neuron, scale_r: float = 1.0, n_pts: int = 72) -> np.ndarray:
-        """Organic pyramidal / multipolar / bipolar soma outline in world px.
-
-        Produces softly rounded tear-drop / pear / triangular / oval somata
-        with gentle concave pull-outs along each primary dendrite exit angle
-        (avoiding both rigid circles and spiky stars).
-        """
-        sx = neuron["soma_x"]
-        sy = neuron["soma_y"]
+        """Organic pyramidal / multipolar / bipolar soma outline in world px."""
+        sx, sy = neuron["soma_x"], neuron["soma_y"]
         sr = neuron["soma_r"] * scale_r
         ntype = neuron["type"]
         angles = np.linspace(0.0, 2.0 * np.pi, n_pts, endpoint=False)
@@ -252,77 +265,42 @@ class NeuronSim(SimBase):
         if ntype == "pyramidal":
             ap = neuron.get("apical_angle", -np.pi / 2.0)
             da = angles - ap
-            # Soft tear-drop / rounded triangle: plump basal body tapering
-            # smoothly toward the apical root
-            mod = (1.0
-                   + 0.16 * np.cos(da)
-                   - 0.06 * np.cos(2.0 * da)
-                   + 0.08 * np.cos(3.0 * da))
+            mod = 1.0 + 0.14 * np.cos(da) - 0.05 * np.cos(2.0 * da) + 0.06 * np.cos(3.0 * da)
         elif ntype == "bipolar":
             ax = neuron.get("bipolar_angle", 0.0)
             da = angles - ax
-            # Plump fusiform spindle
-            mod = 0.88 + 0.26 * np.cos(2.0 * da)
+            mod = 0.88 + 0.24 * np.cos(2.0 * da)
         else:
-            # Stellate / multipolar: gently irregular rounded body
             p2 = neuron.get("shape_phase2", 0.0)
             p3 = neuron.get("shape_phase3", 1.0)
-            mod = (1.0
-                   + 0.09 * np.cos(2.0 * angles + p2)
-                   + 0.07 * np.cos(3.0 * angles + p3))
+            mod = 1.0 + 0.08 * np.cos(2.0 * angles + p2) + 0.06 * np.cos(3.0 * angles + p3)
 
-        # Subtle broad conical pull-outs toward primary dendrites (organic
-        # webbed fillets without spiky star points)
-        for (p_ang, p_width) in neuron.get("primary_angles", []):
-            dtheta = _wrap_angle(angles - p_ang)
-            pull = min(0.30, 0.08 + 0.065 * p_width)
-            sigma_ang = 0.46 if p_width >= 2.8 else 0.40
+        for p_ang, p_width in neuron.get("primary_angles", []):
+            dtheta = wrap_angle(angles - p_ang)
+            pull = min(0.24, 0.06 + 0.052 * p_width)
+            sigma_ang = 0.48 if p_width >= 2.8 else 0.42
             mod = mod + pull * np.exp(-0.5 * (dtheta / sigma_ang) ** 2)
 
         r = sr * mod
-        pts = np.stack([sx + r * np.cos(angles),
-                        sy + r * np.sin(angles)], axis=-1).astype(np.float32)
-        return pts
+        return np.stack([sx + r * np.cos(angles), sy + r * np.sin(angles)], axis=-1).astype(
+            np.float32
+        )
 
-    def _soma_contour(self, neuron, scale_r: float = 1.0, n_pts: int = 72) -> np.ndarray:
-        """Organic soma outline in internal pixel coordinates (int32)."""
-        pts = self._soma_contour_world(neuron, scale_r=scale_r, n_pts=n_pts)
-        return np.rint(pts * self.internal_scale).astype(np.int32)
-
-    def _nucleus_contour(self, neuron, scale_r: float = 1.0, n_pts: int = 40) -> np.ndarray:
-        """Slightly irregular oval nucleus contour in internal pixels."""
-        s = self.internal_scale
-        ncx, ncy = neuron["nuc_x"], neuron["nuc_y"]
-        nr = neuron["nuc_r"] * scale_r
-        ecc = neuron["nuc_ecc"]
-        rot = neuron["nuc_rot"]
-        p2 = neuron.get("shape_phase2", 0.0)
-        angles = np.linspace(0.0, 2.0 * np.pi, n_pts, endpoint=False)
-        wobble = 1.0 + 0.035 * np.cos(3.0 * angles + p2)
-        lx = nr * wobble * np.cos(angles)
-        ly = nr * ecc * wobble * np.sin(angles)
-        cr, sr_rot = np.cos(rot), np.sin(rot)
-        wx = ncx + lx * cr - ly * sr_rot
-        wy = ncy + lx * sr_rot + ly * cr
-        return np.rint(np.stack([wx * s, wy * s], axis=-1)).astype(np.int32)
-
-    # ── Morphology generation ──
+    # ── Morphology generation ────────────────────────────────────────────────
 
     def _generate_neurons(self, neuron_types=None):
-        """Generate cultured cortical neurons with organic branching arbors."""
+        """Generate primary hippocampal neurons with plump somata & curved arbors."""
         rng = self._rng
-        margin = min(56, max(24, int(self.width * 0.11)))
+        margin = min(64, max(32, int(self.width * 0.125)))
 
         self.neurons = []
         positions = []
         target_min_dist = max(
-            52.0,
-            min(105.0, self.width / (np.sqrt(max(self.n_neurons, 1)) * 1.55)),
+            72.0,
+            min(126.0, self.width / (math.sqrt(max(self.n_neurons, 1)) * 1.38)),
         )
 
-        # Jittered stratified candidate cells so somata span the culture dish
-        # naturally without leaving half the FOV bare or reading as a grid.
-        n_grid = max(1, int(np.ceil(np.sqrt(max(self.n_neurons, 1)))))
+        n_grid = max(1, int(math.ceil(math.sqrt(max(self.n_neurons, 1)))))
         cells = [(gx, gy) for gy in range(n_grid) for gx in range(n_grid)]
         rng.shuffle(cells)
         cell_w = (self.width - 2 * margin) / n_grid
@@ -332,31 +310,30 @@ class NeuronSim(SimBase):
             placed = False
             if i < len(cells):
                 gx, gy = cells[i]
-                for _ in range(40):
-                    x = margin + (gx + rng.uniform(0.10, 0.90)) * cell_w
-                    y = margin + (gy + rng.uniform(0.10, 0.90)) * cell_h
-                    if all(np.hypot(x - px, y - py) >= target_min_dist
-                           for px, py in positions):
+                for _ in range(45):
+                    x = margin + (gx + rng.uniform(0.12, 0.88)) * cell_w
+                    y = margin + (gy + rng.uniform(0.12, 0.88)) * cell_h
+                    if all(math.hypot(x - px, y - py) >= target_min_dist for px, py in positions):
                         positions.append((float(x), float(y)))
                         placed = True
                         break
             if not placed:
-                for attempt in range(200):
-                    md = target_min_dist * (0.72 if attempt > 120 else 1.0)
+                for attempt in range(220):
+                    md = target_min_dist * (0.70 if attempt > 130 else 1.0)
                     x = rng.uniform(margin, self.width - margin)
                     y = rng.uniform(margin, self.height - margin)
-                    if all(np.hypot(x - px, y - py) >= md
-                           for px, py in positions):
+                    if all(math.hypot(x - px, y - py) >= md for px, py in positions):
                         positions.append((float(x), float(y)))
                         placed = True
                         break
             if not placed:
-                x = rng.uniform(margin, self.width - margin)
-                y = rng.uniform(margin, self.height - margin)
-                positions.append((float(x), float(y)))
+                positions.append(
+                    (float(rng.uniform(margin, self.width - margin)),
+                     float(rng.uniform(margin, self.height - margin)))
+                )
 
         type_options = ["pyramidal", "stellate", "bipolar"]
-        type_weights = [0.55, 0.30, 0.15]
+        type_weights = [0.58, 0.28, 0.14]
 
         for i, (sx, sy) in enumerate(positions):
             if neuron_types and i < len(neuron_types):
@@ -369,295 +346,249 @@ class NeuronSim(SimBase):
                     ntype = type_options[1]
                 else:
                     ntype = type_options[2]
-
             neuron = self._build_neuron(sx, sy, ntype, rng)
             self.neurons.append(neuron)
 
-        # Build smooth C1-continuous Catmull-Rom splines BEFORE soma fields & spines/puncta
         self._build_curved_paths()
-
-        # Build unified smooth-union 3D soma + conical dendritic hillock SDF fields
-        # (ensures pixel-exact concave pyramidal/teardrop/multipolar silhouettes across
-        # phase-contrast, GFP/MAP2, GCaMP6f calcium flashes, and perisomatic puncta)
         self._build_soma_fields()
-
-        # Generate delicate background neurite mesh from off-field neighbors
         self._generate_bg_neurites(rng)
-
-        # Generate dendritic spines along curved dendrites
         self._generate_spines(rng)
-
-        # Generate synaptic puncta along curved dendrites + organic soma contours
         self._generate_puncta(rng)
-
-        # Initialize live bidirectional axonal/dendritic transport vesicles
         self._init_transport_vesicles(rng)
 
-    def _init_transport_vesicles(self, rng):
-        """Populate ~55 bidirectional axonal/dendritic transport puncta along neurite splines."""
-        self._transport_tracks: list[tuple[np.ndarray, np.ndarray, float]] = []
-        self._transport_vesicles: list[dict] = []
-        self._vesicle_time = 0.0
-
-        # Assemble contiguous world-coordinate spline tracks from neuron chains
-        for ni, neuron in enumerate(self.neurons):
-            for chain in neuron.get("chains", []):
-                if len(chain) < 2:
-                    continue
-                pts_parts = []
-                for si in chain:
-                    flat_idx = self._segment_idx[(ni, si)]
-                    pts_c, _, _ = self._curved_paths[flat_idx]
-                    pts_parts.append(pts_c if not pts_parts else pts_c[1:])
-                pts_all = np.vstack(pts_parts).astype(np.float32)
-                if len(pts_all) < 3:
-                    continue
-                diffs = np.diff(pts_all, axis=0)
-                seg_l = np.hypot(diffs[:, 0], diffs[:, 1])
-                cum = np.concatenate([[0.0], np.cumsum(seg_l)]).astype(np.float32)
-                total_l = float(cum[-1])
-                if total_l >= 28.0:
-                    self._transport_tracks.append((pts_all, cum, total_l))
-
-        if not self._transport_tracks:
-            return
-
-        n_ves = min(68, max(32, len(self._transport_tracks) * 2))
-        for _ in range(n_ves):
-            ti = int(rng.integers(0, len(self._transport_tracks)))
-            _, _, total_l = self._transport_tracks[ti]
-            direction = 1.0 if rng.random() < 0.5 else -1.0
-            speed = float(rng.uniform(2.8, 7.5)) * direction
-            self._transport_vesicles.append({
-                "track": ti,
-                "s": float(rng.uniform(0.0, total_l)),
-                "v": speed,
-                "r": float(rng.uniform(0.75, 1.35)),
-                "bright": bool(rng.random() < 0.42),
-                "amp": float(rng.uniform(0.65, 1.0)),
-                "pause_t": 0.0,
-            })
-
-    def _build_neuron(self, sx, sy, ntype, rng):
-        """Build a single cortical neuron with soma, sinuous dendrites, and axon."""
+    def _build_neuron(self, sx: float, sy: float, ntype: str, rng) -> dict:
+        """Build one DIV 14 hippocampal neuron with plump soma & graceful arbor."""
         neuron = {
             "type": ntype,
             "soma_x": float(sx),
             "soma_y": float(sy),
-            "segments": [],       # list of (x0,y0,x1,y1,width,is_dendrite)
+            "segments": [],       # (x0, y0, x1, y1, width, is_dendrite)
             "branch_points": [],
             "varicosities": [],
-            "primary_angles": [], # list of (angle, root_width)
-            "chains": [],         # contiguous segment-index chains for splines
-            "seg_w0": [],         # start width per segment
+            "primary_angles": [], # (angle, root_width)
+            "chains": [],         # contiguous segment-index chains
+            "seg_w0": [],
             "seg_dist": [],       # path distance from soma at segment start
             "shape_phase2": float(rng.uniform(0, 2 * np.pi)),
             "shape_phase3": float(rng.uniform(0, 2 * np.pi)),
-            # Realistic cell-to-cell expression and subtle Z-focus spread
-            "expr_map2": float(np.clip(np.exp(rng.normal(0.0, 0.24)), 0.56, 1.28)),
-            "expr_phase": float(rng.uniform(0.90, 1.12)),
+            "expr_map2": float(np.clip(np.exp(rng.normal(0.0, 0.18)), 0.72, 1.24)),
+            "expr_phase": float(rng.uniform(0.92, 1.10)),
+            "inhibitory": False,
         }
 
         if ntype == "pyramidal":
-            soma_r = float(rng.uniform(12.2, 15.6))
+            # Plump pyramidal / triangular soma (matching reference scale!)
+            soma_r = float(rng.uniform(14.8, 18.2))
             neuron["soma_r"] = soma_r
             apical_angle = float(rng.uniform(0, 2 * np.pi))
             neuron["apical_angle"] = apical_angle
 
-            # Apical dendrite: prominent conical trunk, oblique branches + tuft
-            ap_w = float(rng.uniform(2.8, 3.6))
+            # Prominent curving apical dendrite with oblique branches & distal tuft
+            ap_w = float(rng.uniform(3.2, 4.1))
             neuron["primary_angles"].append((apical_angle, ap_w))
             self._grow_dendrite(
                 neuron, sx, sy, apical_angle,
-                length=float(rng.uniform(165, 255)), width=ap_w,
-                branch_prob=0.35, depth=0, max_depth=4, rng=rng,
+                length=float(rng.uniform(185, 285)), width=ap_w,
+                branch_prob=0.38, depth=0, max_depth=4, rng=rng,
                 soma_r=soma_r, is_apical=True,
             )
 
-            # Basal dendrites: 3-5 organically distributed across basal ~215° arc
-            n_basal = int(rng.integers(3, 6))
-            basal_center = apical_angle + np.pi
-            arc = np.deg2rad(215.0)
-            base_offsets = np.linspace(-arc * 0.5, arc * 0.5, n_basal)
+            # 2-4 sweeping basal dendrites (clean pyramidal geometry, never spiky star!)
+            n_basal = int(rng.integers(2, 5))
+            basal_center = apical_angle + math.pi
+            arc = math.radians(175.0)
+            base_offsets = (
+                np.linspace(-arc * 0.5, arc * 0.5, n_basal)
+                if n_basal > 1
+                else np.array([0.0])
+            )
             for j in range(n_basal):
-                angle = float(basal_center + base_offsets[j] + rng.uniform(-0.26, 0.26))
-                bw = float(rng.uniform(1.85, 2.55))
+                angle = float(basal_center + base_offsets[j] + rng.uniform(-0.22, 0.22))
+                bw = float(rng.uniform(2.1, 2.9))
                 neuron["primary_angles"].append((angle, bw))
                 self._grow_dendrite(
                     neuron, sx, sy, angle,
-                    length=float(rng.uniform(105, 190)), width=bw,
-                    branch_prob=0.31, depth=0, max_depth=3, rng=rng,
+                    length=float(rng.uniform(125, 225)), width=bw,
+                    branch_prob=0.35, depth=0, max_depth=3, rng=rng,
                     soma_r=soma_r,
                 )
 
-            # Long thin winding axon from basal hemisphere with fine collaterals
-            axon_angle = float(basal_center + rng.normal(0, 0.50))
+            # Long thin winding axon + fine collaterals
+            axon_angle = float(basal_center + rng.normal(0, 0.55))
             self._grow_axon(
                 neuron, sx, sy, axon_angle,
-                length=float(rng.uniform(240, 400)), rng=rng,
+                length=float(rng.uniform(280, 460)), rng=rng,
                 soma_r=soma_r, allow_collaterals=True,
             )
 
-            # Nucleus sits slightly toward the wider basal half of pyramidal soma
-            nuc_shift = soma_r * 0.08
-            neuron["nuc_x"] = float(sx - nuc_shift * np.cos(apical_angle))
-            neuron["nuc_y"] = float(sy - nuc_shift * np.sin(apical_angle))
-            neuron["nuc_r"] = float(soma_r * rng.uniform(0.50, 0.58))
-            neuron["nuc_ecc"] = float(rng.uniform(0.78, 0.90))
-            neuron["nuc_rot"] = float(apical_angle + rng.normal(0, 0.22))
+            nuc_shift = soma_r * 0.10
+            neuron["nuc_x"] = float(sx - nuc_shift * math.cos(apical_angle))
+            neuron["nuc_y"] = float(sy - nuc_shift * math.sin(apical_angle))
+            neuron["nuc_r"] = float(soma_r * rng.uniform(0.54, 0.61))
+            neuron["nuc_ecc"] = float(rng.uniform(0.80, 0.92))
+            neuron["nuc_rot"] = float(apical_angle + rng.normal(0, 0.20))
 
         elif ntype == "stellate":
-            soma_r = float(rng.uniform(10.6, 13.8))
+            soma_r = float(rng.uniform(13.2, 16.4))
             neuron["soma_r"] = soma_r
-            n_dend = int(rng.integers(4, 7))
+            n_dend = int(rng.integers(4, 6))
             base_ang = float(rng.uniform(0, 2 * np.pi))
-            raw_gaps = rng.uniform(0.55, 1.45, size=n_dend)
-            raw_gaps = raw_gaps / raw_gaps.sum() * (2.0 * np.pi)
-            angles = base_ang + np.cumsum(raw_gaps)
-            for angle in angles:
-                dw = float(rng.uniform(1.85, 2.50))
+            raw_gaps = rng.uniform(0.65, 1.38, size=n_dend)
+            raw_gaps = raw_gaps / raw_gaps.sum() * (2.0 * math.pi)
+            for angle in base_ang + np.cumsum(raw_gaps):
+                dw = float(rng.uniform(2.0, 2.75))
                 neuron["primary_angles"].append((float(angle), dw))
                 self._grow_dendrite(
                     neuron, sx, sy, float(angle),
-                    length=float(rng.uniform(110, 195)), width=dw,
-                    branch_prob=0.30, depth=0, max_depth=3, rng=rng,
+                    length=float(rng.uniform(125, 220)), width=dw,
+                    branch_prob=0.34, depth=0, max_depth=3, rng=rng,
                     soma_r=soma_r,
                 )
 
             axon_angle = float(rng.uniform(0, 2 * np.pi))
             self._grow_axon(
                 neuron, sx, sy, axon_angle,
-                length=float(rng.uniform(200, 340)), rng=rng,
+                length=float(rng.uniform(230, 390)), rng=rng,
+                soma_r=soma_r, allow_collaterals=True,
+            )
+
+            neuron["nuc_x"] = float(sx + rng.normal(0, soma_r * 0.06))
+            neuron["nuc_y"] = float(sy + rng.normal(0, soma_r * 0.06))
+            neuron["nuc_r"] = float(soma_r * rng.uniform(0.54, 0.61))
+            neuron["nuc_ecc"] = float(rng.uniform(0.82, 0.93))
+            neuron["nuc_rot"] = float(rng.uniform(0, math.pi))
+
+        else:  # bipolar
+            soma_r = float(rng.uniform(11.8, 14.5))
+            neuron["soma_r"] = soma_r
+            angle1 = float(rng.uniform(0, math.pi))
+            neuron["bipolar_angle"] = angle1
+            angle2 = float(angle1 + math.pi + rng.normal(0, 0.18))
+            for ang in (angle1, angle2):
+                dw = float(rng.uniform(2.1, 2.8))
+                neuron["primary_angles"].append((ang, dw))
+                self._grow_dendrite(
+                    neuron, sx, sy, ang,
+                    length=float(rng.uniform(140, 240)), width=dw,
+                    branch_prob=0.32, depth=0, max_depth=3, rng=rng,
+                    soma_r=soma_r,
+                )
+            if rng.random() < 0.48:
+                ang3 = float(
+                    angle1 + (1.0 if rng.random() < 0.5 else -1.0) * rng.uniform(1.1, 1.85)
+                )
+                dw3 = float(rng.uniform(1.5, 2.1))
+                neuron["primary_angles"].append((ang3, dw3))
+                self._grow_dendrite(
+                    neuron, sx, sy, ang3,
+                    length=float(rng.uniform(75, 145)), width=dw3,
+                    branch_prob=0.26, depth=0, max_depth=2, rng=rng,
+                    soma_r=soma_r,
+                )
+
+            axon_angle = float(angle1 + math.pi / 2.0 + rng.normal(0, 0.42))
+            self._grow_axon(
+                neuron, sx, sy, axon_angle,
+                length=float(rng.uniform(190, 320)), rng=rng,
                 soma_r=soma_r, allow_collaterals=True,
             )
 
             neuron["nuc_x"] = float(sx + rng.normal(0, soma_r * 0.05))
             neuron["nuc_y"] = float(sy + rng.normal(0, soma_r * 0.05))
-            neuron["nuc_r"] = float(soma_r * rng.uniform(0.50, 0.58))
-            neuron["nuc_ecc"] = float(rng.uniform(0.80, 0.92))
-            neuron["nuc_rot"] = float(rng.uniform(0, np.pi))
-
-        else:  # bipolar
-            soma_r = float(rng.uniform(9.6, 12.2))
-            neuron["soma_r"] = soma_r
-            angle1 = float(rng.uniform(0, np.pi))
-            neuron["bipolar_angle"] = angle1
-            angle2 = float(angle1 + np.pi + rng.normal(0, 0.20))
-
-            for ang in (angle1, angle2):
-                dw = float(rng.uniform(1.9, 2.55))
-                neuron["primary_angles"].append((ang, dw))
-                self._grow_dendrite(
-                    neuron, sx, sy, ang,
-                    length=float(rng.uniform(125, 220)), width=dw,
-                    branch_prob=0.28, depth=0, max_depth=3, rng=rng,
-                    soma_r=soma_r,
-                )
-            if rng.random() < 0.45:
-                ang3 = float(angle1 + (1.0 if rng.random() < 0.5 else -1.0) * rng.uniform(1.1, 1.9))
-                dw3 = float(rng.uniform(1.4, 1.9))
-                neuron["primary_angles"].append((ang3, dw3))
-                self._grow_dendrite(
-                    neuron, sx, sy, ang3,
-                    length=float(rng.uniform(65, 125)), width=dw3,
-                    branch_prob=0.22, depth=0, max_depth=2, rng=rng,
-                    soma_r=soma_r,
-                )
-
-            axon_angle = float(angle1 + np.pi / 2.0 + rng.normal(0, 0.4))
-            self._grow_axon(
-                neuron, sx, sy, axon_angle,
-                length=float(rng.uniform(160, 280)), rng=rng,
-                soma_r=soma_r, allow_collaterals=True,
-            )
-
-            neuron["nuc_x"] = float(sx + rng.normal(0, soma_r * 0.04))
-            neuron["nuc_y"] = float(sy + rng.normal(0, soma_r * 0.04))
-            neuron["nuc_r"] = float(soma_r * rng.uniform(0.49, 0.57))
-            neuron["nuc_ecc"] = float(rng.uniform(0.66, 0.80))
+            neuron["nuc_r"] = float(soma_r * rng.uniform(0.53, 0.60))
+            neuron["nuc_ecc"] = float(rng.uniform(0.68, 0.82))
             neuron["nuc_rot"] = float(angle1)
 
-        # 1-2 small dark nucleoli inside the nucleus
-        n_nucl = int(rng.integers(1, 3))
-        neuron["nucleoli"] = [
-            (float(rng.uniform(0, 2 * np.pi)),
-             float(rng.uniform(0.14, 0.38)),
-             float(rng.uniform(0.16, 0.24)))
-            for _ in range(n_nucl)
-        ]
+        # 1-2 prominent dark 3D nucleoli inside the pale translucent nucleus
+        n_nucl = 1 if rng.random() < 0.68 else 2
+        nucleoli = []
+        base_a = float(rng.uniform(0, 2 * math.pi))
+        for m in range(n_nucl):
+            ang = base_a + m * math.pi + float(rng.uniform(-0.55, 0.55))
+            dist_f = float(rng.uniform(0.06, 0.26)) if n_nucl == 1 else float(rng.uniform(0.24, 0.44))
+            rad_f = float(rng.uniform(0.22, 0.30)) if m == 0 else float(rng.uniform(0.16, 0.23))
+            nucleoli.append((ang, dist_f, rad_f))
+        neuron["nucleoli"] = nucleoli
 
         return neuron
 
-    def _grow_dendrite(self, neuron, x0, y0, angle, length, width,
-                       branch_prob, depth, max_depth, rng,
-                       soma_r=None, proximal_width=None,
-                       start_dist: float = 0.0, is_apical: bool = False):
-        """Recursively grow a gracefully meandering dendrite with conical root
-        and Rall-like acute Y-bifurcations.
-        """
+    def _grow_dendrite(
+        self,
+        neuron,
+        x0,
+        y0,
+        angle,
+        length,
+        width,
+        branch_prob,
+        depth,
+        max_depth,
+        rng,
+        soma_r=None,
+        proximal_width=None,
+        start_dist: float = 0.0,
+        is_apical: bool = False,
+    ):
+        """Recursively grow a gracefully tapering sinuous dendrite with Rall Y-forks."""
         if depth > max_depth or length < 10.0:
             return
-
-        # Primary dendrites originate inside the soma so their conical root
-        # merges continuously into the unified soma thickness dome.
         if depth == 0 and soma_r is not None:
-            x0 = x0 + 0.55 * soma_r * np.cos(angle)
-            y0 = y0 + 0.55 * soma_r * np.sin(angle)
-
+            x0 = x0 + 0.52 * soma_r * math.cos(angle)
+            y0 = y0 + 0.52 * soma_r * math.sin(angle)
         if proximal_width is None:
             proximal_width = width
 
-        tau_taper = 110.0 if is_apical else 90.0
-        distal_floor = 0.52
-        hillock_zone = 22.0
+        tau_taper = 135.0 if is_apical else 108.0
+        distal_floor = 0.56
+        hillock_zone = 24.0
 
         remaining = float(length)
         cx, cy = float(x0), float(y0)
         dist_local = 0.0
         dist_total = float(start_dist)
 
-        # Damped persistent curvature: graceful sweeping S-curves without
-        # curling into unrealistic 180° fishhooks
-        kappa = float(rng.normal(0.0, 0.008))
-        curv_sigma = 0.011 if depth == 0 else 0.015
-        max_kappa = 0.028 if depth == 0 else 0.038
+        kappa = float(rng.normal(0.0, 0.007))
+        curv_sigma = 0.010 if depth == 0 else 0.014
+        max_kappa = 0.024 if depth == 0 else 0.034
 
         chain_indices = []
         local_w_mult = 1.0
 
         def _width_at(d_loc: float) -> float:
-            taper = float(np.exp(-d_loc / tau_taper))
+            taper = math.exp(-d_loc / tau_taper)
             bw = max(distal_floor, proximal_width * local_w_mult * taper)
             if depth == 0 and d_loc < hillock_zone:
-                flare = 0.95 * float(np.exp(-((d_loc / 10.5) ** 1.4)))
-                bw = bw * (1.0 + flare)
+                flare = 0.85 * math.exp(-((d_loc / 11.0) ** 1.4))
+                bw *= 1.0 + flare
             return bw
 
-        min_branch_dist = (soma_r * 1.40) if (depth == 0 and soma_r is not None) else 14.0
+        min_branch_dist = (soma_r * 1.45) if (depth == 0 and soma_r is not None) else 15.0
         dist_since_branch = 0.0
 
         while remaining > 5.0:
             seg = min(float(rng.uniform(10.0, 15.0)), remaining)
+            kappa = 0.58 * kappa + float(rng.normal(0.0, curv_sigma))
+            if kappa < -max_kappa:
+                kappa = -max_kappa
+            elif kappa > max_kappa:
+                kappa = max_kappa
+            angle = float(angle + kappa * seg + rng.normal(0.0, 0.048))
 
-            # Damped OU curvature walk
-            kappa = 0.56 * kappa + float(rng.normal(0.0, curv_sigma))
-            kappa = float(np.clip(kappa, -max_kappa, max_kappa))
-            angle = float(angle + kappa * seg + rng.normal(0.0, 0.055))
+            nx = cx + seg * math.cos(angle)
+            ny = cy + seg * math.sin(angle)
 
-            nx = cx + seg * np.cos(angle)
-            ny = cy + seg * np.sin(angle)
-
-            hit_border = (nx < 1.5 or nx > self.width - 1.5
-                          or ny < 1.5 or ny > self.height - 1.5)
-            nx = float(np.clip(nx, 1.5, self.width - 1.5))
-            ny = float(np.clip(ny, 1.5, self.height - 1.5))
-            actual_seg = float(np.hypot(nx - cx, ny - cy))
+            hit_border = (
+                nx < 1.5 or nx > self.width - 1.5 or ny < 1.5 or ny > self.height - 1.5
+            )
+            nx = 1.5 if nx < 1.5 else (self.width - 1.5 if nx > self.width - 1.5 else nx)
+            ny = 1.5 if ny < 1.5 else (self.height - 1.5 if ny > self.height - 1.5 else ny)
+            actual_seg = math.hypot(nx - cx, ny - cy)
             if actual_seg < 2.0:
                 break
 
             w0 = _width_at(dist_local)
             w1 = _width_at(dist_local + actual_seg)
-            var_mod = float(rng.uniform(0.91, 1.09))
+            var_mod = float(rng.uniform(0.92, 1.08))
             seg_w = max(distal_floor, 0.5 * (w0 + w1) * var_mod)
 
             seg_idx = len(neuron["segments"])
@@ -674,33 +605,31 @@ class NeuronSim(SimBase):
             if hit_border:
                 break
 
-            # Natural acute Y-bifurcation (20°–50°)
             can_branch = (
-                remaining > 16.0
+                remaining > 18.0
                 and dist_local >= min_branch_dist
-                and dist_since_branch >= 15.0
+                and dist_since_branch >= 16.0
                 and depth < max_depth
             )
             if can_branch and rng.random() < branch_prob:
                 neuron["branch_points"].append((nx, ny))
                 dist_since_branch = 0.0
                 side = 1.0 if rng.random() < 0.5 else -1.0
-                fork_angle = float(rng.uniform(0.34, 0.85))
+                fork_angle = float(rng.uniform(0.32, 0.78))
                 branch_angle = angle + side * fork_angle
-                # Gentle opposite deflection on parent trunk -> true Y-fork
-                angle -= side * float(rng.uniform(0.10, 0.24))
-                kappa = -side * float(rng.uniform(0.003, 0.010))
+                angle -= side * float(rng.uniform(0.08, 0.22))
+                kappa = -side * float(rng.uniform(0.002, 0.008))
 
                 parent_local_w = _width_at(dist_local)
-                daughter_w = max(distal_floor, parent_local_w * float(rng.uniform(0.65, 0.80)))
-                local_w_mult *= 0.86
+                daughter_w = max(distal_floor, parent_local_w * float(rng.uniform(0.68, 0.84)))
+                local_w_mult *= 0.87
 
-                daughter_len = remaining * float(rng.uniform(0.62, 0.96))
+                daughter_len = remaining * float(rng.uniform(0.65, 0.96))
                 self._grow_dendrite(
                     neuron, nx, ny, branch_angle,
                     length=daughter_len,
                     width=daughter_w,
-                    branch_prob=branch_prob * 0.80,
+                    branch_prob=branch_prob * 0.82,
                     depth=depth + 1, max_depth=max_depth, rng=rng,
                     proximal_width=daughter_w,
                     start_dist=dist_total,
@@ -711,48 +640,60 @@ class NeuronSim(SimBase):
         if chain_indices:
             neuron["chains"].append(chain_indices)
 
-    def _grow_axon(self, neuron, x0, y0, angle, length, rng,
-                   soma_r=None, allow_collaterals: bool = True,
-                   depth: int = 0):
-        """Grow a long, delicate, winding axon with en passant varicosities
-        and fine axonal collaterals."""
+    def _grow_axon(
+        self,
+        neuron,
+        x0,
+        y0,
+        angle,
+        length,
+        rng,
+        soma_r=None,
+        allow_collaterals: bool = True,
+        depth: int = 0,
+    ):
+        """Grow a long, smooth, delicate winding axon with en passant varicosities."""
         if soma_r is not None:
-            x0 = x0 + 0.72 * soma_r * np.cos(angle)
-            y0 = y0 + 0.72 * soma_r * np.sin(angle)
+            x0 = x0 + 0.70 * soma_r * math.cos(angle)
+            y0 = y0 + 0.70 * soma_r * math.sin(angle)
 
         cx, cy = float(x0), float(y0)
         remaining = float(length)
-        base_w = 0.68 if depth == 0 else 0.55
+        base_w = 0.66 if depth == 0 else 0.54
         hillock_zone = 15.0
         dist_from_start = 0.0
-        varicosity_interval = float(rng.uniform(16.0, 28.0))
+        varicosity_interval = float(rng.uniform(14.0, 24.0))
         dist_since_var = 0.0
         dist_since_coll = 0.0
 
-        kappa = float(rng.normal(0.0, 0.012))
+        kappa = float(rng.normal(0.0, 0.010))
         chain_indices = []
 
         while remaining > 6.0:
             seg = min(float(rng.uniform(12.0, 18.0)), remaining)
-            kappa = 0.62 * kappa + float(rng.normal(0.0, 0.016))
-            kappa = float(np.clip(kappa, -0.042, 0.042))
-            angle = float(angle + kappa * seg + rng.normal(0.0, 0.06))
+            kappa = 0.64 * kappa + float(rng.normal(0.0, 0.014))
+            if kappa < -0.036:
+                kappa = -0.036
+            elif kappa > 0.036:
+                kappa = 0.036
+            angle = float(angle + kappa * seg + rng.normal(0.0, 0.05))
 
-            nx = cx + seg * np.cos(angle)
-            ny = cy + seg * np.sin(angle)
+            nx = cx + seg * math.cos(angle)
+            ny = cy + seg * math.sin(angle)
 
-            hit_border = (nx < 1.5 or nx > self.width - 1.5
-                          or ny < 1.5 or ny > self.height - 1.5)
-            nx = float(np.clip(nx, 1.5, self.width - 1.5))
-            ny = float(np.clip(ny, 1.5, self.height - 1.5))
-            actual_seg = float(np.hypot(nx - cx, ny - cy))
+            hit_border = (
+                nx < 1.5 or nx > self.width - 1.5 or ny < 1.5 or ny > self.height - 1.5
+            )
+            nx = 1.5 if nx < 1.5 else (self.width - 1.5 if nx > self.width - 1.5 else nx)
+            ny = 1.5 if ny < 1.5 else (self.height - 1.5 if ny > self.height - 1.5 else ny)
+            actual_seg = math.hypot(nx - cx, ny - cy)
             if actual_seg < 2.0:
                 break
 
             if depth == 0 and soma_r is not None and dist_from_start < hillock_zone:
                 t_h = dist_from_start / hillock_zone
-                w0 = base_w + (1.5 - base_w) * (1.0 - t_h)
-                w1 = base_w + (1.5 - base_w) * max(0.0, 1.0 - (dist_from_start + actual_seg) / hillock_zone)
+                w0 = base_w + (1.4 - base_w) * (1.0 - t_h)
+                w1 = base_w + (1.4 - base_w) * max(0.0, 1.0 - (dist_from_start + actual_seg) / hillock_zone)
             else:
                 w0 = base_w
                 w1 = base_w
@@ -765,10 +706,10 @@ class NeuronSim(SimBase):
 
             dist_since_var += actual_seg
             dist_since_coll += actual_seg
-            if dist_since_var >= varicosity_interval and dist_from_start > 18.0:
+            if dist_since_var >= varicosity_interval and dist_from_start > 16.0:
                 neuron["varicosities"].append((nx, ny))
                 dist_since_var = 0.0
-                varicosity_interval = float(rng.uniform(16.0, 28.0))
+                varicosity_interval = float(rng.uniform(14.0, 24.0))
 
             remaining -= actual_seg
             dist_from_start += actual_seg
@@ -776,15 +717,20 @@ class NeuronSim(SimBase):
             if hit_border:
                 break
 
-            if (allow_collaterals and depth == 0
-                    and dist_from_start > 40.0 and dist_since_coll > 45.0
-                    and remaining > 30.0 and rng.random() < 0.28):
+            if (
+                allow_collaterals
+                and depth == 0
+                and dist_from_start > 36.0
+                and dist_since_coll > 42.0
+                and remaining > 32.0
+                and rng.random() < 0.32
+            ):
                 dist_since_coll = 0.0
                 side = 1.0 if rng.random() < 0.5 else -1.0
-                coll_angle = angle + side * float(rng.uniform(0.50, 1.20))
+                coll_angle = angle + side * float(rng.uniform(0.45, 1.15))
                 self._grow_axon(
                     neuron, nx, ny, coll_angle,
-                    length=float(rng.uniform(65.0, 160.0)),
+                    length=float(rng.uniform(80.0, 190.0)),
                     rng=rng, soma_r=None,
                     allow_collaterals=False, depth=1,
                 )
@@ -795,79 +741,92 @@ class NeuronSim(SimBase):
             neuron["chains"].append(chain_indices)
 
     def _generate_bg_neurites(self, rng):
-        """Generate delicate crossing axons and distal dendrites entering from
-        off-field neighboring neurons, forming the authentic DIV 14 monolayer
-        neurite mesh without altering neuron or puncta ground-truth counts.
-        """
-        self._bg_neurites = []  # list of (pts_world, widths, is_dend, brightness_scale)
-        n_filaments = int(rng.integers(32, 44))
+        """Generate delicate crossing axonal fascicles & distal dendrites from off-field neighbors."""
+        self._bg_neurites = []  # (pts_world, widths, is_dend, brightness_scale)
+        area_scale = math.sqrt((self.width * self.height) / float(512 * 512))
+        n_filaments = int(round(rng.integers(38, 52) * area_scale))
 
-        def _trace_filament(x, y, ang, total_len, base_w, is_dend, b_scale, can_branch):
+        def _trace(x, y, ang, total_len, base_w, is_dend, b_scale, can_branch):
             pts = [(x, y)]
             widths = [base_w]
-            kappa = float(rng.normal(0.0, 0.009))
+            kappa = float(rng.normal(0.0, 0.008))
             traveled = 0.0
             ds = 7.5
             branched = False
             while traveled < total_len:
-                kappa = 0.62 * kappa + float(rng.normal(0.0, 0.013))
-                kappa = float(np.clip(kappa, -0.034, 0.034))
-                ang += kappa * ds + float(rng.normal(0.0, 0.04))
-                x += ds * np.cos(ang)
-                y += ds * np.sin(ang)
+                kappa = 0.64 * kappa + float(rng.normal(0.0, 0.011))
+                if kappa < -0.028:
+                    kappa = -0.028
+                elif kappa > 0.028:
+                    kappa = 0.028
+                ang += kappa * ds + float(rng.normal(0.0, 0.036))
+                x += ds * math.cos(ang)
+                y += ds * math.sin(ang)
                 pts.append((x, y))
-                taper = float(np.exp(-traveled / 190.0)) if is_dend else 1.0
+                taper = math.exp(-traveled / 210.0) if is_dend else 1.0
                 cur_w = max(0.42, base_w * taper)
                 widths.append(cur_w)
                 traveled += ds
-                if (can_branch and not branched and traveled > 55.0
-                        and (total_len - traveled) > 45.0 and rng.random() < 0.25):
+                if (
+                    can_branch
+                    and not branched
+                    and traveled > 55.0
+                    and (total_len - traveled) > 45.0
+                    and rng.random() < 0.28
+                ):
                     branched = True
                     side = 1.0 if rng.random() < 0.5 else -1.0
-                    _trace_filament(
-                        x, y, ang + side * float(rng.uniform(0.38, 0.85)),
+                    _trace(
+                        x, y, ang + side * float(rng.uniform(0.35, 0.80)),
                         (total_len - traveled) * float(rng.uniform(0.55, 0.85)),
-                        max(0.45, cur_w * 0.72), is_dend, b_scale * 0.85,
+                        max(0.42, cur_w * 0.74), is_dend, b_scale * 0.85,
                         can_branch=False,
                     )
                 if x < -14 or x > self.width + 14 or y < -14 or y > self.height + 14:
                     break
             if len(pts) >= 4:
-                self._bg_neurites.append((
-                    np.array(pts, dtype=np.float32),
-                    np.array(widths, dtype=np.float32),
-                    is_dend,
-                    b_scale,
-                ))
+                pts_arr = np.array(pts, dtype=np.float32)
+                w_arr = np.array(widths, dtype=np.float32)
+                self._bg_neurites.append((pts_arr, w_arr, is_dend, b_scale))
+                # Occasional loose companion axon forming a delicate 2-fiber fascicle
+                if not is_dend and rng.random() < 0.28 and len(pts) >= 8:
+                    diffs = np.gradient(pts_arr, axis=0)
+                    norms = np.hypot(diffs[:, 0], diffs[:, 1])[:, None] + 1e-5
+                    nx_v = -diffs[:, 1:2] / norms
+                    ny_v = diffs[:, 0:1] / norms
+                    t_param = np.linspace(0.0, 1.0, len(pts_arr), dtype=np.float32)
+                    sep = (1.6 + 1.8 * np.sin(np.pi * t_param + float(rng.uniform(0, 2.0))))[:, None]
+                    side_f = 1.0 if rng.random() < 0.5 else -1.0
+                    pts_pair = pts_arr + side_f * sep * np.hstack([nx_v, ny_v])
+                    self._bg_neurites.append(
+                        (pts_pair.astype(np.float32), w_arr * 0.86, False, b_scale * 0.82)
+                    )
 
         for i in range(n_filaments):
             edge = i % 4
             if edge == 0:
                 x, y = 0.0, float(rng.uniform(8, self.height - 8))
-                ang = float(rng.uniform(-0.75, 0.75))
+                ang = float(rng.uniform(-0.70, 0.70))
             elif edge == 1:
                 x, y = float(self.width), float(rng.uniform(8, self.height - 8))
-                ang = float(np.pi + rng.uniform(-0.75, 0.75))
+                ang = float(math.pi + rng.uniform(-0.70, 0.70))
             elif edge == 2:
                 x, y = float(rng.uniform(8, self.width - 8)), 0.0
-                ang = float(np.pi / 2.0 + rng.uniform(-0.75, 0.75))
+                ang = float(math.pi / 2.0 + rng.uniform(-0.70, 0.70))
             else:
                 x, y = float(rng.uniform(8, self.width - 8)), float(self.height)
-                ang = float(-np.pi / 2.0 + rng.uniform(-0.75, 0.75))
+                ang = float(-math.pi / 2.0 + rng.uniform(-0.70, 0.70))
 
-            is_dend = (i < 14)  # ~14 faint distal crossing dendrites; ~20-30 fine axons
-            total_len = float(rng.uniform(160, 420))
-            base_w = float(rng.uniform(0.80, 1.35)) if is_dend else float(rng.uniform(0.46, 0.72))
-            b_scale = float(rng.uniform(0.45, 0.85)) if is_dend else float(rng.uniform(0.65, 1.05))
-            _trace_filament(x, y, ang, total_len, base_w, is_dend, b_scale, can_branch=True)
+            is_dend = i < int(n_filaments * 0.28)
+            total_len = float(rng.uniform(180, self.width * 0.92))
+            base_w = float(rng.uniform(0.85, 1.40)) if is_dend else float(rng.uniform(0.46, 0.72))
+            b_scale = float(rng.uniform(0.48, 0.88)) if is_dend else float(rng.uniform(0.68, 1.06))
+            _trace(x, y, ang, total_len, base_w, is_dend, b_scale, can_branch=True)
 
-    # ── Smooth Catmull-Rom curved path generation ──
+    # ── Smooth Catmull-Rom curved splines ────────────────────────────────────
 
     def _build_curved_paths(self):
-        """Build silky-smooth C1-continuous Catmull-Rom spline polylines for
-        every neurite segment, with continuous width taper and subtle organic
-        micro-varicosities.
-        """
+        """Build C1-continuous Catmull-Rom splines for every neurite segment."""
         rng = np.random.default_rng(self._seed + 4242)
         n_total = sum(len(n["segments"]) for n in self.neurons)
         self._curved_paths = [None] * n_total
@@ -889,7 +848,9 @@ class NeuronSim(SimBase):
                 if not chain:
                     continue
                 ctrl = [np.array([segs[chain[0]][0], segs[chain[0]][1]], dtype=np.float32)]
-                ctrl_w = [float(seg_w0[chain[0]]) if chain[0] < len(seg_w0) else float(segs[chain[0]][4])]
+                ctrl_w = [
+                    float(seg_w0[chain[0]]) if chain[0] < len(seg_w0) else float(segs[chain[0]][4])
+                ]
                 for si in chain:
                     _, _, x1, y1, w, _ = segs[si]
                     ctrl.append(np.array([x1, y1], dtype=np.float32))
@@ -898,7 +859,7 @@ class NeuronSim(SimBase):
                 K = len(chain)
                 for k, si in enumerate(chain):
                     visited.add(si)
-                    x0, y0, x1, y1, w, is_dend = segs[si]
+                    _, _, _, _, _, is_dend = segs[si]
                     p1 = ctrl[k]
                     p2 = ctrl[k + 1]
                     p0 = ctrl[k - 1] if k > 0 else (2.0 * p1 - p2)
@@ -920,54 +881,38 @@ class NeuronSim(SimBase):
                     if seg_len > 3.0:
                         px = -(p2[1] - p1[1]) / seg_len
                         py = (p2[0] - p1[0]) / seg_len
-                        amp = float(rng.normal(0.0, 0.30 if is_dend else 0.22))
+                        amp = float(rng.normal(0.0, 0.26 if is_dend else 0.18))
                         wave = amp * np.sin(np.pi * ts)
                         pts[:, 0] += px * wave
                         pts[:, 1] += py * wave
 
-                    wa = ctrl_w[k]
-                    wb = ctrl_w[k + 1]
+                    wa, wb = ctrl_w[k], ctrl_w[k + 1]
                     base_widths = wa + (wb - wa) * ts
                     raw = rng.normal(0.0, 1.0, size=n_sub + 1).astype(np.float32)
                     pad = np.concatenate([[raw[0]], raw, [raw[-1]]])
                     smooth = np.convolve(
                         pad, np.array([0.25, 0.5, 0.25], dtype=np.float32), mode="valid"
                     )
-                    widths = np.maximum(0.48, base_widths * (1.0 + 0.10 * smooth)).astype(np.float32)
-
+                    widths = np.maximum(0.46, base_widths * (1.0 + 0.09 * smooth)).astype(
+                        np.float32
+                    )
                     self._curved_paths[base_flat + si] = (pts.astype(np.float32), widths, is_dend)
 
             for si in range(n_segs):
                 if si not in visited:
                     x0, y0, x1, y1, w, is_dend = segs[si]
-                    pts = np.array([[x0, y0], [x1, y1]], dtype=np.float32)
-                    widths = np.array([w, w], dtype=np.float32)
-                    self._curved_paths[base_flat + si] = (pts, widths, is_dend)
-
-    @staticmethod
-    def _smin_poly(a: np.ndarray, b: np.ndarray, k: float) -> np.ndarray:
-        """C1-continuous polynomial smooth-minimum of two SDF arrays."""
-        h = np.clip(0.5 + 0.5 * (b - a) / np.float32(k), 0.0, 1.0)
-        return b * (1.0 - h) + a * h - np.float32(k) * h * (1.0 - h)
+                    self._curved_paths[base_flat + si] = (
+                        np.array([[x0, y0], [x1, y1]], dtype=np.float32),
+                        np.array([w, w], dtype=np.float32),
+                        is_dend,
+                    )
 
     def _build_soma_fields(self):
-        """Build unified smooth-union 3D soma + conical dendritic hillock SDF fields.
-
-        For every neuron, computes a compact local patch containing:
-          - ``d_union``: smooth-minimum SDF combining an authentic pyramidal,
-            multipolar, or fusiform soma core with smoothly tapering curved
-            conical dendritic hillocks along each primary dendrite spline
-          - ``dome``: continuous 3D lenticular cytoplasmic thickness profile [0, 1]
-          - ``mask``: smooth antialiased cell silhouette mask [0, 1]
-          - ``nuc_3d``: 3D ellipsoidal nuclear profile [0, 1] for subtle GFP
-            nuclear exclusion and crisp phase-contrast nucleus rendering
-          - ``contour_world``: exact zero-level soma+hillock perimeter in world px
-            for perisomatic synaptophysin puncta placement
-        """
-        s = self.internal_scale
-        ih, iw = self._ih, self._iw
-        # Evaluate SDF at half internal scale (2 px/world-px when s=4) -> fast & silky smooth
-        s_eval = max(1, s // 2) if s >= 4 else s
+        """Build unified smooth-union 3D soma + conical dendritic hillock SDF fields."""
+        rs = self._render_scale
+        # Evaluate smooth SDFs at 1 px/world-px (~4x faster init, zero visual loss!)
+        s_eval = 1
+        rh, rw = self.height * rs, self.width * rs
         self._soma_fields = []
 
         for ni, neuron in enumerate(self.neurons):
@@ -976,19 +921,18 @@ class NeuronSim(SimBase):
             sr = float(neuron["soma_r"])
             ntype = neuron["type"]
 
-            # Patch bounds in world coordinates (covers soma + full ~36px hillock flare)
-            pad_w = max(38.0, sr * 3.4)
-            wx0 = max(0.0, np.floor(sx - pad_w))
-            wy0 = max(0.0, np.floor(sy - pad_w))
-            wx1 = min(float(self.width), np.ceil(sx + pad_w))
-            wy1 = min(float(self.height), np.ceil(sy + pad_w))
+            pad_w = max(42.0, sr * 3.2)
+            wx0 = max(0.0, math.floor(sx - pad_w))
+            wy0 = max(0.0, math.floor(sy - pad_w))
+            wx1 = min(float(self.width), math.ceil(sx + pad_w))
+            wy1 = min(float(self.height), math.ceil(sy + pad_w))
 
-            ix0 = int(round(wx0 * s))
-            iy0 = int(round(wy0 * s))
-            ix1 = min(iw, int(round(wx1 * s)))
-            iy1 = min(ih, int(round(wy1 * s)))
-            ph = max(2, iy1 - iy0)
-            pw = max(2, ix1 - ix0)
+            rx0 = int(round(wx0 * rs))
+            ry0 = int(round(wy0 * rs))
+            rx1 = min(rw, int(round(wx1 * rs)))
+            ry1 = min(rh, int(round(wy1 * rs)))
+            ph = max(4, ry1 - ry0)
+            pw = max(4, rx1 - rx0)
 
             eh = max(8, int(round((wy1 - wy0) * s_eval)))
             ew = max(8, int(round((wx1 - wx0) * s_eval)))
@@ -1000,60 +944,59 @@ class NeuronSim(SimBase):
             r_grid = np.hypot(dx, dy)
             ang = np.arctan2(dy, dx)
 
-            # 1. Plump organic core soma SDF by cell type (authentic rounded/teardrop somas like ref_neuron_pc)
+            # 1. Plump, sculpted concave-triangular pyramidal / multipolar / fusiform soma core
             if ntype == "pyramidal":
-                ap = float(neuron.get("apical_angle", -np.pi / 2.0))
+                ap = float(neuron.get("apical_angle", -math.pi / 2.0))
                 da = ang - np.float32(ap)
-                # Authentic plump teardrop / rounded-triangular pyramidal core
                 r_core = np.float32(sr) * (
-                    np.float32(0.89)
-                    + np.float32(0.13) * np.cos(da)
-                    - np.float32(0.04) * np.cos(np.float32(2.0) * da)
-                    + np.float32(0.04) * np.cos(np.float32(3.0) * da)
+                    np.float32(0.91)
+                    + np.float32(0.15) * np.cos(da)
+                    - np.float32(0.05) * np.cos(np.float32(2.0) * da)
+                    + np.float32(0.07) * np.cos(np.float32(3.0) * da)
                 )
                 d_soma = r_grid - r_core
-                k_blend = 3.2
+                k_blend = 5.2
             elif ntype == "bipolar":
                 ax_a = float(neuron.get("bipolar_angle", 0.0))
-                ca, sa = np.float32(np.cos(ax_a)), np.float32(np.sin(ax_a))
+                ca, sa = np.float32(math.cos(ax_a)), np.float32(math.sin(ax_a))
                 u = dx * ca + dy * sa
                 v = -dx * sa + dy * ca
-                rx = np.float32(sr * 1.04)
-                ry = np.float32(sr * 0.72)
+                rx = np.float32(sr * 1.08)
+                ry = np.float32(sr * 0.74)
                 q = np.hypot(u / rx, v / ry)
                 d_soma = (q - np.float32(1.0)) * np.float32(0.5 * (rx + ry))
-                k_blend = 2.8
-            else:  # stellate / multipolar
+                k_blend = 3.8
+            else:
                 p2 = np.float32(neuron.get("shape_phase2", 0.0))
                 p3 = np.float32(neuron.get("shape_phase3", 1.0))
                 r_core = np.float32(sr) * (
-                    np.float32(0.88)
-                    + np.float32(0.05) * np.cos(np.float32(2.0) * ang + p2)
-                    + np.float32(0.04) * np.cos(np.float32(3.0) * ang + p3)
+                    np.float32(0.90)
+                    + np.float32(0.06) * np.cos(np.float32(2.0) * ang + p2)
+                    + np.float32(0.05) * np.cos(np.float32(3.0) * ang + p3)
                 )
                 d_soma = r_grid - r_core
-                k_blend = 3.0
+                k_blend = 4.4
 
-            # 2. Collect curved proximal primary dendrite hillock capsules from Catmull-Rom splines
+            # 2. Smooth-union curved primary dendritic hillock capsules
             d_union = d_soma.copy()
-            max_hillock_dist = pad_w - 3.5
+            max_hillock_dist = pad_w - 4.0
 
             for chain in neuron.get("chains", []):
                 if not chain:
                     continue
                 first_si = chain[0]
                 fx0, fy0, _, _, _, is_dend = neuron["segments"][first_si]
-                if np.hypot(fx0 - sx, fy0 - sy) > sr * 1.15:
+                if math.hypot(fx0 - sx, fy0 - sy) > sr * 1.15:
                     continue
 
-                # Assemble continuous polyline starting inside the soma core
                 poly_pts = [np.array([sx, sy], dtype=np.float32)]
                 poly_w = [float(neuron["segments"][first_si][4])]
                 s_cum = [0.0]
                 is_apical_chain = (
                     ntype == "pyramidal"
                     and is_dend
-                    and abs(_wrap_angle(np.arctan2(fy0 - sy, fx0 - sx) - neuron.get("apical_angle", 0.0))) < 0.45
+                    and abs(wrap_angle(math.atan2(fy0 - sy, fx0 - sx) - neuron.get("apical_angle", 0.0)))
+                    < 0.48
                 )
 
                 for si in chain:
@@ -1061,8 +1004,8 @@ class NeuronSim(SimBase):
                     pts_c, widths_c, _ = self._curved_paths[flat_idx]
                     for m in range(len(pts_c)):
                         p = pts_c[m]
-                        step_d = float(np.hypot(p[0] - poly_pts[-1][0], p[1] - poly_pts[-1][1]))
-                        if step_d < 0.35:
+                        step_d = math.hypot(float(p[0] - poly_pts[-1][0]), float(p[1] - poly_pts[-1][1]))
+                        if step_d < 0.8:
                             continue
                         new_s = s_cum[-1] + step_d
                         poly_pts.append(p)
@@ -1076,15 +1019,13 @@ class NeuronSim(SimBase):
                 if len(poly_pts) < 2:
                     continue
 
-                # Compute exact capsule SDF along this curved primary root with gentle hillock flare
                 d_branch = np.full((eh, ew), 1e4, dtype=np.float32)
                 if is_dend:
-                    flare_amp = sr * (0.18 if is_apical_chain else 0.10)
-                    flare_len = 9.5 if is_apical_chain else 7.2
-                    # Smooth fade-out near patch boundary so distal shaft blends invisibly
+                    flare_amp = sr * (0.24 if is_apical_chain else 0.14)
+                    flare_len = 13.0 if is_apical_chain else 9.0
                     fade_start = max_hillock_dist - 10.0
                 else:
-                    flare_amp = sr * 0.06
+                    flare_amp = sr * 0.05
                     flare_len = 6.0
                     fade_start = max_hillock_dist - 14.0
 
@@ -1098,8 +1039,10 @@ class NeuronSim(SimBase):
                         continue
                     t_proj = np.clip(
                         ((X - np.float32(ax_p)) * np.float32(abx)
-                         + (Y - np.float32(ay_p)) * np.float32(aby)) / np.float32(ab2),
-                        0.0, 1.0,
+                         + (Y - np.float32(ay_p)) * np.float32(aby))
+                        / np.float32(ab2),
+                        np.float32(0.0),
+                        np.float32(1.0),
                     )
                     px_c = np.float32(ax_p) + t_proj * np.float32(abx)
                     py_c = np.float32(ay_p) + t_proj * np.float32(aby)
@@ -1111,36 +1054,34 @@ class NeuronSim(SimBase):
                         -np.power(s_loc / np.float32(flare_len), np.float32(1.35))
                     )
                     r_tube = np.float32(0.50) * w_loc + flare
-                    # Taper tube cleanly inside patch boundary so zero patch-edge clip occurs
                     if s_cum[m + 1] > fade_start:
                         fade = np.clip(
                             (np.float32(max_hillock_dist) - s_loc)
                             / np.float32(max(max_hillock_dist - fade_start, 1.0)),
-                            0.0, 1.0,
+                            np.float32(0.0),
+                            np.float32(1.0),
                         )
                         r_tube = r_tube * fade
                     d_branch = np.minimum(d_branch, dist_seg - r_tube)
 
-                branch_k = k_blend if is_dend else 2.8
-                d_union = self._smin_poly(d_union, d_branch, branch_k)
+                branch_k = k_blend if is_dend else 2.6
+                d_union = smin_poly(d_union, d_branch, branch_k)
 
-            # 3. Continuous 3D cytoplasmic dome thickness & smooth membrane mask
-            alpha = np.clip((np.float32(0.35) - d_union) / np.float32(0.95), 0.0, 1.0)
+            # 3. Continuous 3D lenticular cytoplasmic dome thickness & smooth mask
+            alpha = np.clip((np.float32(0.45) - d_union) / np.float32(1.15), np.float32(0.0), np.float32(1.0))
             mask_e = alpha * alpha * (np.float32(3.0) - np.float32(2.0) * alpha)
             depth = np.maximum(-d_union, np.float32(0.0))
-            # Smooth 3D lenticular cross-section: rises gently at edge, plumps over soma
-            dome_e = mask_e * np.power(depth / (depth + np.float32(2.1)), np.float32(0.56))
-            # Normalize soma interior peak cleanly to ~1.0 (while hillocks taper smoothly)
+            dome_e = mask_e * np.power(depth / (depth + np.float32(2.8)), np.float32(0.54))
             soma_peak = float(np.percentile(dome_e[d_soma < -1.0], 95)) if np.any(d_soma < -1.0) else 0.85
             dome_e = np.clip(dome_e / max(soma_peak, 0.25), 0.0, 1.05).astype(np.float32)
 
-            # 4. 3D ellipsoidal nuclear profile (full soft ovoid shadow for GFP + crisp nucleus for phase)
+            # 4. Translucent 3D oval nucleus + crisp nuclear envelope rim + prominent 3D nucleoli
             ncx = np.float32(neuron["nuc_x"])
             ncy = np.float32(neuron["nuc_y"])
-            nr = np.float32(neuron["nuc_r"] * 1.12)
+            nr = np.float32(neuron["nuc_r"])
             ecc = np.float32(neuron["nuc_ecc"])
             rot = float(neuron["nuc_rot"])
-            cr_n, sr_n = np.float32(np.cos(rot)), np.float32(np.sin(rot))
+            cr_n, sr_n = np.float32(math.cos(rot)), np.float32(math.sin(rot))
             ndx = X - ncx
             ndy = Y - ncy
             lu = ndx * cr_n + ndy * sr_n
@@ -1151,20 +1092,29 @@ class NeuronSim(SimBase):
             )
             nr_eff = nr * wob
             r_nuc2 = (lu / nr_eff) ** 2 + (lv / (nr_eff * ecc)) ** 2
-            # Plump 3D ovoid profile (power 0.38 keeps nuclear interior evenly shaded with soft rim)
-            nuc_3d_e = np.power(np.clip(np.float32(1.0) - r_nuc2, 0.0, 1.0), np.float32(0.38)).astype(np.float32)
-            # Keep nucleus strictly inside the soma membrane
-            nuc_3d_e *= mask_e
+            r_nuc = np.sqrt(np.maximum(r_nuc2, np.float32(0.0)))
 
-            # Subtle perinuclear cytoplasmic enrichment ring around nucleus (authentic GFP/ER profile)
-            peri_r = np.sqrt(np.maximum(r_nuc2, np.float32(0.0)))
+            nuc_3d_e = (
+                np.power(np.clip(np.float32(1.0) - r_nuc2, np.float32(0.0), np.float32(1.0)), np.float32(0.35))
+                * mask_e
+            ).astype(np.float32)
+            nuc_rim_e = (
+                np.exp(-0.5 * ((r_nuc - np.float32(0.96)) / np.float32(0.095)) ** 2) * mask_e
+            ).astype(np.float32)
             peri_ring_e = (
-                np.exp(-0.5 * ((peri_r - np.float32(1.18)) / np.float32(0.38)) ** 2) * mask_e
+                np.exp(-0.5 * ((r_nuc - np.float32(1.22)) / np.float32(0.38)) ** 2) * mask_e
             ).astype(np.float32)
 
-            # Extract exact zero-level contour of the soma core + hillock shoulders (within 1.55*sr)
-            # for perisomatic synaptophysin puncta placement
-            peri_mask = ((d_union <= 0.0) & (r_grid <= sr * 1.55)).astype(np.uint8) * 255
+            nucl_3d_e = np.zeros((eh, ew), dtype=np.float32)
+            for na, nd, nrr in neuron.get("nucleoli", []):
+                ox = float(ncx) + math.cos(na) * nd * float(nr)
+                oy = float(ncy) + math.sin(na) * nd * float(nr) * float(ecc)
+                rad_n = max(1.65, nrr * float(nr))
+                d2_n = (X - np.float32(ox)) ** 2 + (Y - np.float32(oy)) ** 2
+                spot = np.exp(-np.float32(0.5) * d2_n / np.float32(rad_n * rad_n * 0.42))
+                np.maximum(nucl_3d_e, spot * mask_e, out=nucl_3d_e)
+
+            peri_mask = ((d_union <= 0.0) & (r_grid <= sr * 1.50)).astype(np.uint8) * 255
             cnts, _ = cv2.findContours(peri_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
             if cnts:
                 largest = max(cnts, key=cv2.contourArea).reshape(-1, 2).astype(np.float32)
@@ -1174,797 +1124,676 @@ class NeuronSim(SimBase):
             else:
                 contour_world = self._soma_contour_world(neuron, scale_r=1.0, n_pts=72)
 
-            # Upsample smooth fields cleanly to internal resolution patch (ph, pw)
             if (eh, ew) != (ph, pw):
                 dome = cv2.resize(dome_e, (pw, ph), interpolation=cv2.INTER_LINEAR)
                 mask = cv2.resize(mask_e, (pw, ph), interpolation=cv2.INTER_LINEAR)
                 nuc_3d = cv2.resize(nuc_3d_e, (pw, ph), interpolation=cv2.INTER_LINEAR)
+                nuc_rim = cv2.resize(nuc_rim_e, (pw, ph), interpolation=cv2.INTER_LINEAR)
+                nucl_3d = cv2.resize(nucl_3d_e, (pw, ph), interpolation=cv2.INTER_LINEAR)
                 peri_ring = cv2.resize(peri_ring_e, (pw, ph), interpolation=cv2.INTER_LINEAR)
             else:
-                dome, mask, nuc_3d, peri_ring = dome_e, mask_e, nuc_3d_e, peri_ring_e
+                dome, mask, nuc_3d, nuc_rim, nucl_3d, peri_ring = (
+                    dome_e, mask_e, nuc_3d_e, nuc_rim_e, nucl_3d_e, peri_ring_e
+                )
 
             self._soma_fields.append({
-                "x0": ix0, "y0": iy0, "x1": ix1, "y1": iy1,
+                "wx0": float(wx0),
+                "wy0": float(wy0),
+                "wx1": float(wx1),
+                "wy1": float(wy1),
+                "x0": rx0,
+                "y0": ry0,
+                "x1": rx1,
+                "y1": ry1,
                 "dome": dome.astype(np.float32),
                 "mask": mask.astype(np.float32),
                 "nuc_3d": nuc_3d.astype(np.float32),
+                "nuc_rim": nuc_rim.astype(np.float32),
+                "nucl_3d": nucl_3d.astype(np.float32),
                 "peri_ring": peri_ring.astype(np.float32),
                 "contour_world": contour_world,
             })
 
-    def _curved_pts_internal(self, neuron_idx, seg_idx_in_neuron):
-        """Return curved polyline points scaled to internal pixel grid."""
-        flat_idx = self._segment_idx[(neuron_idx, seg_idx_in_neuron)]
-        pts, widths, is_dend = self._curved_paths[flat_idx]
-        s = self.internal_scale
-        scaled = np.rint(pts * s).astype(np.int32).reshape(-1, 1, 2)
-        return scaled, widths, is_dend
-
-    def _sample_curved_segment(self, neuron_idx, seg_idx_in_neuron, t):
-        """Sample (x, y, tangent_x, tangent_y) at fractional position t in [0, 1]
-        along the curved polyline, in world-px coordinates.
-        """
-        flat_idx = self._segment_idx[(neuron_idx, seg_idx_in_neuron)]
+    def _sample_curved_segment(self, neuron_idx: int, seg_idx: int, t: float):
+        """Sample (x, y, tx, ty) at fractional position t in [0, 1] in world coords."""
+        flat_idx = self._segment_idx[(neuron_idx, seg_idx)]
         pts, _, _ = self._curved_paths[flat_idx]
         if len(pts) < 2:
             return float(pts[0, 0]), float(pts[0, 1]), 1.0, 0.0
         n_sub = len(pts) - 1
-        u = float(np.clip(t, 0.0, 1.0)) * n_sub
-        i = min(int(np.floor(u)), n_sub - 1)
+        tc = 0.0 if t < 0.0 else (1.0 if t > 1.0 else float(t))
+        u = tc * n_sub
+        i = min(int(math.floor(u)), n_sub - 1)
         frac = u - i
-        p0 = pts[i]
-        p1 = pts[i + 1]
+        p0, p1 = pts[i], pts[i + 1]
         x = float(p0[0] + frac * (p1[0] - p0[0]))
         y = float(p0[1] + frac * (p1[1] - p0[1]))
         dx = float(p1[0] - p0[0])
         dy = float(p1[1] - p0[1])
-        norm = float(np.hypot(dx, dy)) + 1e-9
+        norm = math.hypot(dx, dy) + 1e-9
         return x, y, dx / norm, dy / norm
 
-    def _draw_curved_neurite(self, img, neuron_idx, seg_idx_in_neuron,
-                             base_thickness, color, taper_thickness=False):
-        """Draw a curved neurite segment as a smoothly varying polyline."""
-        flat_idx = self._segment_idx[(neuron_idx, seg_idx_in_neuron)]
-        pts, widths, _ = self._curved_paths[flat_idx]
-        s = self.internal_scale
-        scaled = np.rint(pts * s).astype(np.int32)
-        if not taper_thickness or len(scaled) < 3:
-            cv2.polylines(img, [scaled.reshape(-1, 1, 2)], False,
-                          float(color), int(max(1, base_thickness)),
-                          cv2.LINE_AA)
-            return
-        scale_ratio = base_thickness / max(float(widths[0]) * s, 1.0)
-        for i in range(len(scaled) - 1):
-            avg_w = 0.5 * (float(widths[i]) + float(widths[i + 1]))
-            t = max(1, int(round(avg_w * s * scale_ratio)))
-            cv2.line(img, tuple(scaled[i]), tuple(scaled[i + 1]),
-                     float(color), t, cv2.LINE_AA)
-
-    # ── Spines & Synaptic Puncta (fast generation) ──
+    # ── Spines, Synaptic Puncta & Bidirectional Vesicular Transport ──────────
 
     def _generate_spines(self, rng):
-        """Generate delicate visible dendritic spines (neck + head) along curved dendrite shafts."""
-        self.spines = []       # list of (x, y, head_r, type) in world coords (GT preserved)
-        self._spine_necks = [] # parallel list of (base_x, base_y, tip_x, tip_y, head_r, stype)
+        """Generate mushroom, thin, and stubby dendritic spines (with live motile subset)."""
+        self.spines = []          # (x, y, head_r, stype) GT preserved
+        self._spine_static = []   # static spine descriptors
+        self._spine_dynamic = []  # live actin-motile spines (updated in step())
 
         for ni, neuron in enumerate(self.neurons):
             sx0, sy0, sr = neuron["soma_x"], neuron["soma_y"], neuron["soma_r"]
-            sr_min = sr * 1.18
+            sr_min = sr * 1.16
+            expr = float(neuron.get("expr_map2", 1.0))
             for si, (x0, y0, x1, y1, w, is_dend) in enumerate(neuron["segments"]):
                 if not is_dend:
                     continue
-                seg_len = float(np.hypot(x1 - x0, y1 - y0))
+                seg_len = math.hypot(x1 - x0, y1 - y0)
                 if seg_len < 3.0:
                     continue
-                if np.hypot(0.5 * (x0 + x1) - sx0, 0.5 * (y0 + y1) - sy0) < sr_min:
+                if math.hypot(0.5 * (x0 + x1) - sx0, 0.5 * (y0 + y1) - sy0) < sr_min:
                     continue
-                n_spines = int(rng.poisson(max(0.6, seg_len * 0.46)))
+                n_spines = int(rng.poisson(max(0.60, seg_len * 0.44)))
                 if n_spines <= 0:
                     continue
                 ts = rng.uniform(0.05, 0.95, size=n_spines)
                 sides = np.where(rng.random(n_spines) < 0.5, -1.0, 1.0)
-                offs = sides * rng.uniform(0.85 + 0.42 * w, 2.25 + 0.52 * w, size=n_spines)
-                head_rs = rng.uniform(0.48, 0.92, size=n_spines)
+                base_lens = rng.uniform(0.80 + 0.34 * w, 1.95 + 0.42 * w, size=n_spines)
+                head_rs = rng.uniform(0.45, 0.82, size=n_spines)
                 type_u = rng.random(n_spines)
+                seg_d0 = neuron["seg_dist"][si] if si < len(neuron["seg_dist"]) else 0.0
+
                 for k in range(n_spines):
                     sx, sy, tx, ty = self._sample_curved_segment(ni, si, float(ts[k]))
-                    px = sx - ty * float(offs[k])
-                    py = sy + tx * float(offs[k])
+                    side = float(sides[k])
+                    length = float(base_lens[k])
+                    # Normal vector pointing outward from shaft
+                    nx_v = -ty * side
+                    ny_v = tx * side
+                    px = sx + nx_v * length
+                    py = sy + ny_v * length
                     tu = float(type_u[k])
-                    stype = "mushroom" if tu < 0.34 else ("thin" if tu < 0.80 else "stubby")
-                    self.spines.append((px, py, float(head_rs[k]), stype))
-                    self._spine_necks.append((sx, sy, px, py, float(head_rs[k]), stype))
+                    stype = "mushroom" if tu < 0.38 else ("thin" if tu < 0.80 else "stubby")
+                    hr = float(head_rs[k]) * (1.15 if stype == "mushroom" else 0.88)
+                    spine_idx = len(self.spines)
+                    self.spines.append((px, py, hr, stype))
+
+                    # ~28% of thin/mushroom spines show live actin-driven micro-motility
+                    if stype != "stubby" and rng.random() < 0.28 and len(self._spine_dynamic) < 260:
+                        self._spine_dynamic.append({
+                            "idx": spine_idx,
+                            "ni": ni,
+                            "path_dist": float(seg_d0 + ts[k] * seg_len),
+                            "bx": sx,
+                            "by": sy,
+                            "nx": nx_v,
+                            "ny": ny_v,
+                            "tx": tx,
+                            "ty": ty,
+                            "base_len": length,
+                            "len_cur": length,
+                            "sway_cur": 0.0,
+                            "phase": float(rng.uniform(0.0, 2.0 * math.pi)),
+                            "omega": float(rng.uniform(0.32, 0.78)),
+                            "amp_len": float(rng.uniform(0.38, 0.88)),
+                            "amp_sway": float(rng.uniform(0.28, 0.65)),
+                            "head_r": hr,
+                            "stype": stype,
+                            "expr": expr,
+                            "px": px,
+                            "py": py,
+                        })
+                    else:
+                        self._spine_static.append((sx, sy, px, py, hr, stype, expr))
 
     def _generate_puncta(self, rng):
-        """Generate realistic synaptophysin presynaptic boutons tightly apposed along
-        curved dendrites/spines and hugging organic perisomatic borders.
-        """
-        self.puncta = []  # list of (x, y, brightness, size_factor)
+        """Generate crisp synaptophysin presynaptic boutons apposed to spines, dendrites & somata."""
+        self.puncta = []       # (x, y, brightness, size_factor) GT preserved
+        self._puncta_owner = []  # neuron index for activity-coupled vesicle sparkle
         w_lim = self.width - 1.0
         h_lim = self.height - 1.0
 
+        # 1. Spine-apposed excitatory synapses (~26% of mushroom/thin spines get a crisp pinpoint bouton!)
+        for ni_dummy, (px, py, hr, stype) in enumerate(self.spines):
+            p_syn = 0.32 if stype == "mushroom" else (0.16 if stype == "thin" else 0.12)
+            if rng.random() < p_syn:
+                bx = px + float(rng.normal(0.0, 0.40))
+                by = py + float(rng.normal(0.0, 0.40))
+                if 1.0 <= bx < w_lim and 1.0 <= by < h_lim:
+                    br = float(np.clip(rng.lognormal(math.log(158.0), 0.52), 75.0, 255.0))
+                    sz = float(rng.uniform(0.62, 1.06))
+                    self.puncta.append((bx, by, br, sz))
+                    self._puncta_owner.append(-1)
+
+        # 2. Shaft-apposed & perisomatic GABAergic/glutamatergic boutons
         for ni, neuron in enumerate(self.neurons):
             sx0, sy0, sr = neuron["soma_x"], neuron["soma_y"], neuron["soma_r"]
             sr_min = sr * 0.82
-            for si, (x0, y0, x1, y1, w, is_dendrite) in enumerate(neuron["segments"]):
-                if not is_dendrite:
+            for si, (x0, y0, x1, y1, w, is_dend) in enumerate(neuron["segments"]):
+                if not is_dend:
                     continue
-                seg_len = float(np.hypot(x1 - x0, y1 - y0))
+                seg_len = math.hypot(x1 - x0, y1 - y0)
                 if seg_len < 1e-6:
                     continue
-                if np.hypot(0.5 * (x0 + x1) - sx0, 0.5 * (y0 + y1) - sy0) < sr_min:
+                if math.hypot(0.5 * (x0 + x1) - sx0, 0.5 * (y0 + y1) - sy0) < sr_min:
                     continue
-
-                n_puncta = int(rng.poisson(seg_len / 6.0))
+                n_puncta = int(rng.poisson(seg_len / 20.0))
                 if n_puncta <= 0:
                     continue
                 ts = rng.uniform(0.0, 1.0, size=n_puncta)
-                near_mask = rng.random(n_puncta) < 0.94
                 sides = np.where(rng.random(n_puncta) < 0.5, -1.0, 1.0)
-                perp_near = sides * (0.38 * w + np.abs(rng.normal(0.0, 0.62, size=n_puncta)))
-                perp_far = rng.normal(0.0, 1.45, size=n_puncta)
-                perp_offs = np.where(near_mask, perp_near, perp_far)
-                along_offs = rng.normal(0.0, 0.55, size=n_puncta)
-                # Jewel-like presynaptic vesicle-pool brightness diversity
-                brights = np.clip(rng.lognormal(np.log(148.0), 0.56, size=n_puncta), 75.0, 255.0)
-                base_sizes = rng.uniform(0.80, 1.38, size=n_puncta)
-                dim_boosts = np.maximum(0.0, (125.0 - brights) / 125.0) * 0.20
-                sizes = base_sizes + dim_boosts
-
+                perp_offs = sides * (0.40 * w + np.abs(rng.normal(0.0, 0.65, size=n_puncta)))
+                along_offs = rng.normal(0.0, 0.50, size=n_puncta)
+                brights = np.clip(rng.lognormal(math.log(148.0), 0.55, size=n_puncta), 72.0, 255.0)
+                sizes = rng.uniform(0.62, 1.08, size=n_puncta)
                 for k in range(n_puncta):
                     cx, cy, tx, ty = self._sample_curved_segment(ni, si, float(ts[k]))
-                    po = float(perp_offs[k])
-                    ao = float(along_offs[k])
-                    px = cx - ty * po + tx * ao
-                    py = cy + tx * po + ty * ao
+                    px = cx - ty * float(perp_offs[k]) + tx * float(along_offs[k])
+                    py = cy + tx * float(perp_offs[k]) + ty * float(along_offs[k])
                     if 1.0 <= px < w_lim and 1.0 <= py < h_lim:
                         self.puncta.append((px, py, float(brights[k]), float(sizes[k])))
+                        self._puncta_owner.append(ni)
 
-            # Perisomatic axosomatic puncta hugging the exact concave soma+hillock contour
-            if hasattr(self, "_soma_fields") and ni < len(self._soma_fields):
-                contour = self._soma_fields[ni]["contour_world"]
-            else:
-                contour = self._soma_contour_world(neuron, scale_r=1.0, n_pts=72)
+            # Perisomatic axosomatic boutons hugging exact concave soma+hillock contour
+            contour = self._soma_fields[ni]["contour_world"]
             diffs = np.roll(contour, -1, axis=0) - contour
             seg_lens = np.hypot(diffs[:, 0], diffs[:, 1])
             perim = float(seg_lens.sum())
+            if perim <= 1.0:
+                continue
             cum_len = np.cumsum(seg_lens)
-            n_peri = int(rng.poisson(perim / 5.5))
+            n_peri = int(rng.poisson(perim / 10.5))
             if n_peri > 0:
                 us = rng.uniform(0.0, perim, size=n_peri)
                 idxs = np.searchsorted(cum_len, us) % len(contour)
-                out_offs = rng.uniform(-0.15, 1.35, size=n_peri)
-                brights = np.clip(rng.lognormal(np.log(160.0), 0.46, size=n_peri), 85.0, 255.0)
-                base_sizes = rng.uniform(0.82, 1.35, size=n_peri)
-                sizes = base_sizes + np.maximum(0.0, (135.0 - brights) / 135.0) * 0.18
+                out_offs = rng.uniform(-0.2, 1.2, size=n_peri)
+                brights = np.clip(rng.lognormal(math.log(158.0), 0.48, size=n_peri), 82.0, 255.0)
+                sizes = rng.uniform(0.64, 1.06, size=n_peri)
                 for k in range(n_peri):
                     p = contour[int(idxs[k])]
-                    dx = float(p[0]) - sx0
-                    dy = float(p[1]) - sy0
-                    dn = float(np.hypot(dx, dy)) + 1e-6
+                    dx, dy = float(p[0]) - sx0, float(p[1]) - sy0
+                    dn = math.hypot(dx, dy) + 1e-6
                     oo = float(out_offs[k])
                     px = float(p[0]) + oo * dx / dn
                     py = float(p[1]) + oo * dy / dn
                     if 1.0 <= px < w_lim and 1.0 <= py < h_lim:
                         self.puncta.append((px, py, float(brights[k]), float(sizes[k])))
+                        self._puncta_owner.append(ni)
 
-    # ── Rendering helpers ──
+    def _init_transport_vesicles(self, rng):
+        """Initialize bidirectional axonal & dendritic trafficking vesicles (kinesin/dynein)."""
+        self._transport_tracks: list[tuple[np.ndarray, np.ndarray, float, bool]] = []
+        self._transport_vesicles: list[dict] = []
+        self._vesicle_time = 0.0
 
-    @staticmethod
-    def _stamp_gaussian_spot(canvas: np.ndarray, cx: float, cy: float,
-                             sigma: float, amp: float, mode: str = "add"):
-        """Stamp a crisp sub-pixel 2D Gaussian spot onto a float32 canvas."""
-        h, w = canvas.shape
-        rad = max(2, int(np.ceil(sigma * 2.8)))
-        ix = int(round(cx))
-        iy = int(round(cy))
-        x0 = max(0, ix - rad)
-        x1 = min(w, ix + rad + 1)
-        y0 = max(0, iy - rad)
-        y1 = min(h, iy + rad + 1)
-        if x1 <= x0 or y1 <= y0:
+        # 1. Neuron axonal & dendritic spline tracks
+        for ni, neuron in enumerate(self.neurons):
+            for chain in neuron.get("chains", []):
+                if len(chain) < 2:
+                    continue
+                is_dend_chain = bool(neuron["segments"][chain[0]][5])
+                pts_parts = []
+                for si in chain:
+                    flat_idx = self._segment_idx[(ni, si)]
+                    pts_c, _, _ = self._curved_paths[flat_idx]
+                    pts_parts.append(pts_c if not pts_parts else pts_c[1:])
+                pts_all = np.vstack(pts_parts).astype(np.float32)
+                if len(pts_all) < 3:
+                    continue
+                diffs = np.diff(pts_all, axis=0)
+                seg_l = np.hypot(diffs[:, 0], diffs[:, 1])
+                cum = np.concatenate([[0.0], np.cumsum(seg_l)]).astype(np.float32)
+                total_l = float(cum[-1])
+                if total_l >= 28.0:
+                    self._transport_tracks.append((pts_all, cum, total_l, not is_dend_chain))
+
+        # 2. Long crossing background axonal tracks (for visible neuropil trafficking!)
+        for pts_w, _, is_dend, _ in self._bg_neurites:
+            if is_dend or len(pts_w) < 6:
+                continue
+            diffs = np.diff(pts_w, axis=0)
+            seg_l = np.hypot(diffs[:, 0], diffs[:, 1])
+            cum = np.concatenate([[0.0], np.cumsum(seg_l)]).astype(np.float32)
+            total_l = float(cum[-1])
+            if total_l >= 60.0:
+                self._transport_tracks.append((pts_w.astype(np.float32), cum, total_l, True))
+
+        if not self._transport_tracks:
             return
-        xs = np.arange(x0, x1, dtype=np.float32) - cx
-        ys = np.arange(y0, y1, dtype=np.float32) - cy
-        inv2s2 = -0.5 / max(sigma * sigma, 1e-4)
-        gx = np.exp(xs * xs * inv2s2)
-        gy = np.exp(ys * ys * inv2s2)
-        patch = (amp * gy[:, None] * gx[None, :]).astype(np.float32)
-        if mode == "max":
-            np.maximum(canvas[y0:y1, x0:x1], patch, out=canvas[y0:y1, x0:x1])
-        else:
-            canvas[y0:y1, x0:x1] += patch
 
-    def _draw_tapered_polyline(self, canvas: np.ndarray, pts_world: np.ndarray,
-                               widths_world: np.ndarray, intensities: np.ndarray,
-                               width_scale: float = 1.0):
-        """Draw a smoothly tapering polyline with per-sub-segment width and
-        intensity onto a float32 canvas.
+        # Prioritize axonal tracks (~65% axonal, ~35% dendritic), balanced anterograde/retrograde
+        track_weights = np.array(
+            [(2.4 if is_ax else 1.0) * min(total_l, 220.0) for _, _, total_l, is_ax in self._transport_tracks],
+            dtype=np.float64,
+        )
+        track_weights /= track_weights.sum()
 
-        Uses fast ``cv2.polylines`` when width and intensity are uniform across
-        the segment (e.g., axons and background threads), and per-sub-segment
-        tapered ``cv2.line`` when tapering is active.
-        """
-        s = self.internal_scale
-        scaled = np.rint(pts_world * s).astype(np.int32)
-        n = len(scaled)
-        if n < 2:
-            return
-        w_min = float(widths_world.min()) * width_scale * s
-        w_max = float(widths_world.max()) * width_scale * s
-        i_span = float(intensities.max() - intensities.min())
-        if (w_max - w_min) < 0.75 and i_span < 3.0:
-            t = max(1, int(round(0.5 * (w_min + w_max))))
-            val = float(0.5 * (intensities[0] + intensities[-1]))
-            cv2.polylines(canvas, [scaled.reshape(-1, 1, 2)], False,
-                          val, t, cv2.LINE_AA)
-            return
-        for i in range(n - 1):
-            w_avg = 0.5 * (float(widths_world[i]) + float(widths_world[i + 1])) * width_scale
-            t = max(1, int(round(w_avg * s)))
-            val = float(0.5 * (intensities[i] + intensities[i + 1]))
-            cv2.line(canvas, (int(scaled[i, 0]), int(scaled[i, 1])),
-                     (int(scaled[i + 1, 0]), int(scaled[i + 1, 1])),
-                     val, t, cv2.LINE_AA)
+        area_scale = (self.width * self.height) / float(512 * 512)
+        n_ves = int(np.clip(round(88 * area_scale), 48, 220))
+        chosen_tracks = rng.choice(len(self._transport_tracks), size=n_ves, p=track_weights)
 
-    @staticmethod
-    def _splat_points(canvas: np.ndarray, xs: np.ndarray, ys: np.ndarray,
-                      amps: np.ndarray):
-        """Fast vectorized bilinear sub-pixel splat of points onto float32 canvas."""
-        if len(xs) == 0:
-            return
-        h, w = canvas.shape
-        x0 = np.floor(xs).astype(np.int32)
-        y0 = np.floor(ys).astype(np.int32)
-        valid = (x0 >= 0) & (x0 < w - 1) & (y0 >= 0) & (y0 < h - 1)
-        if not np.any(valid):
-            return
-        x0 = x0[valid]
-        y0 = y0[valid]
-        fx = (xs[valid] - x0).astype(np.float32)
-        fy = (ys[valid] - y0).astype(np.float32)
-        a = amps[valid].astype(np.float32)
-        np.add.at(canvas, (y0, x0), a * (1.0 - fx) * (1.0 - fy))
-        np.add.at(canvas, (y0, x0 + 1), a * fx * (1.0 - fy))
-        np.add.at(canvas, (y0 + 1, x0), a * (1.0 - fx) * fy)
-        np.add.at(canvas, (y0 + 1, x0 + 1), a * fx * fy)
+        for k in range(n_ves):
+            ti = int(chosen_tracks[k])
+            _, _, total_l, is_ax = self._transport_tracks[ti]
+            # Strict ~50/50 split between anterograde (kinesin +1) and retrograde (dynein -1)
+            direction = 1.0 if (k % 2 == 0) else -1.0
+            base_speed = float(rng.uniform(3.4, 8.8)) if is_ax else float(rng.uniform(2.6, 6.2))
+            is_paused = bool(rng.random() < 0.14)
+            s_init = float(rng.uniform(0.08 * total_l, 0.92 * total_l))
+            self._transport_vesicles.append({
+                "id": k,
+                "track": ti,
+                "is_axon": is_ax,
+                "s": s_init,
+                "s0": s_init,
+                "dir": direction,
+                "speed": base_speed,
+                "v": 0.0 if is_paused else direction * base_speed,
+                "state": "paused" if is_paused else ("anterograde" if direction > 0 else "retrograde"),
+                "pause_t": float(rng.uniform(0.5, 1.8)) if is_paused else 0.0,
+                "r": float(rng.uniform(0.75, 1.32)),
+                "bright": bool(rng.random() < 0.45),
+                "amp": float(rng.uniform(0.72, 1.15)),
+                "n_pauses": 0,
+                "n_reversals": 0,
+            })
 
-    def _render_brightfield(self):
-        """Render realistic phase-contrast micrograph of DIV 10-14 primary
-        cortical neurons at internal resolution.
+    def _vesicle_world_xy(self, v: dict) -> tuple[float, float]:
+        """Interpolate world (x, y) position of vesicle along its Catmull-Rom spline track."""
+        pts, cum, total_l, _ = self._transport_tracks[v["track"]]
+        sv = float(np.clip(v["s"], 0.0, total_l))
+        idx = int(np.searchsorted(cum, sv, side="right")) - 1
+        idx = max(0, min(idx, len(pts) - 2))
+        seg_d = max(float(cum[idx + 1] - cum[idx]), 1e-5)
+        frac = (sv - float(cum[idx])) / seg_d
+        wx = float(pts[idx, 0] + frac * (pts[idx + 1, 0] - pts[idx, 0]))
+        wy = float(pts[idx, 1] + frac * (pts[idx + 1, 1] - pts[idx, 1]))
+        return wx, wy
 
-        Uses a single unified physical optical-thickness field ``T_cell``
-        (smooth union of organic 3D soma domes and tapering conical dendrites)
-        so dendritic roots flow seamlessly into somata with zero double-dark
-        overlap seams, surrounded by a luminous exterior phase-contrast halo
-        ``clip(blur(T) - T, 0)``.
-        """
-        s = self.internal_scale
-        ih, iw = self._ih, self._iw
+    def get_vesicle_positions(self) -> list[dict]:
+        """Return live world positions & kinesin/dynein states of all trafficking vesicles."""
+        out = []
+        for v in self._transport_vesicles:
+            wx, wy = self._vesicle_world_xy(v)
+            out.append({
+                "id": v["id"],
+                "x": round(wx, 2),
+                "y": round(wy, 2),
+                "s": round(float(v["s"]), 2),
+                "ds": round(float(v["s"] - v["s0"]), 2),
+                "dir": float(v["dir"]),
+                "state": v["state"],
+                "is_axon": bool(v["is_axon"]),
+                "n_pauses": int(v["n_pauses"]),
+                "n_reversals": int(v["n_reversals"]),
+            })
+        return out
+
+    # ── Static physical & fluorescence field baking ──────────────────────────
+
+    def _bake_static_fields(self):
+        """Bake Z-separated transmitted OpticalPathFields + resting MAP2/Synaptophysin maps."""
+        rs = self._render_scale
+        rh, rw = self.height * rs, self.width * rs
         rng = np.random.default_rng(self._seed + 777)
 
-        # ── 1. Phase-contrast substrate + faint flat protoplasmic glial/astrocyte shadows ──
-        bg = np.full((ih, iw), 122.0, dtype=np.float32)
-        coarse_h, coarse_w = max(8, ih // (24 * s)), max(8, iw // (24 * s))
-        sub_tex = rng.normal(0.0, 1.05, (coarse_h, coarse_w)).astype(np.float32)
-        bg += cv2.resize(sub_tex, (iw, ih), interpolation=cv2.INTER_CUBIC)
-        med_h, med_w = max(16, ih // (6 * s)), max(16, iw // (6 * s))
-        sub_med = rng.normal(0.0, 0.85, (med_h, med_w)).astype(np.float32)
-        bg += cv2.resize(sub_med, (iw, ih), interpolation=cv2.INTER_LINEAR)
+        # ── 1. Layer A (z = -1.5 um): Flat protoplasmic astrocyte cobblestone carpet ──
+        astro_opd, astro_abs, astro_scat = build_astrocyte_carpet(
+            self.width, self.height, rs, self._seed
+        )
+        self._astro_opd = astro_opd
+        self._astro_abs = astro_abs
+        self._astro_scat = astro_scat
 
-        # Flat phase-dark background astrocyte/glial ghost sheets (authentic DIV 10-14 primary culture!)
-        glia_scale = max(1, min(s, 2))
-        gh, gw = self.height * glia_scale, self.width * glia_scale
-        glia_body = np.zeros((gh, gw), dtype=np.float32)
-        glia_nuc = np.zeros((gh, gw), dtype=np.float32)
-        glia_speck = np.zeros((gh, gw), dtype=np.float32)
-        n_glia = int(rng.integers(7, 12))
-        g_ang_grid = np.linspace(0.0, 2.0 * np.pi, 48, endpoint=False)
-        for _ in range(n_glia):
-            gx = float(rng.uniform(25.0, self.width - 25.0)) * glia_scale
-            gy = float(rng.uniform(25.0, self.height - 25.0)) * glia_scale
-            gr = float(rng.uniform(28.0, 62.0)) * glia_scale
-            g_asp = float(rng.uniform(1.15, 1.85))
-            g_ori = float(rng.uniform(0.0, np.pi))
-            p2, p3, p4, p5 = rng.uniform(0.0, 2.0 * np.pi, 4)
-            wob = (
-                1.0
-                + float(rng.uniform(0.12, 0.28)) * np.cos(2.0 * g_ang_grid + p2)
-                + float(rng.uniform(0.10, 0.24)) * np.cos(3.0 * g_ang_grid + p3)
-                + float(rng.uniform(0.06, 0.16)) * np.cos(4.0 * g_ang_grid + p4)
-                + float(rng.uniform(0.04, 0.10)) * np.cos(5.0 * g_ang_grid + p5)
-            )
-            lx = gr * g_asp * wob * np.cos(g_ang_grid)
-            ly = gr * wob * np.sin(g_ang_grid)
-            cg, sg = np.cos(g_ori), np.sin(g_ori)
-            pts_g = np.rint(np.stack([gx + lx * cg - ly * sg, gy + lx * sg + ly * cg], axis=-1)).astype(np.int32)
-            g_op = float(rng.uniform(0.45, 0.95))
-            cv2.fillPoly(glia_body, [pts_g], g_op, lineType=cv2.LINE_AA)
-            # Faint flat glial oval nucleus + dark perinuclear speckles
-            gnx = int(round(gx + rng.uniform(-0.18, 0.18) * gr))
-            gny = int(round(gy + rng.uniform(-0.18, 0.18) * gr))
-            gnr = max(3, int(round(gr * float(rng.uniform(0.18, 0.25)))))
-            cv2.ellipse(
-                glia_nuc, (gnx, gny), (int(round(gnr * 1.25)), gnr),
-                float(np.degrees(g_ori)), 0, 360, g_op, -1, cv2.LINE_AA,
-            )
-            for _ in range(int(rng.integers(5, 12))):
-                sa = float(rng.uniform(0.0, 2.0 * np.pi))
-                sd = float(rng.uniform(gnr * 0.9, gr * 0.65))
-                sx_g = int(round(gnx + np.cos(sa) * sd))
-                sy_g = int(round(gny + np.sin(sa) * sd))
-                if 0 <= sx_g < gw and 0 <= sy_g < gh:
-                    cv2.circle(glia_speck, (sx_g, sy_g), max(1, int(round(rng.uniform(0.6, 1.3) * glia_scale))),
-                               g_op, -1, cv2.LINE_AA)
-        glia_body = fast_blur(glia_body, 1.8 * glia_scale)
-        glia_edge = np.clip(fast_blur(glia_body, 2.8 * glia_scale) - glia_body, 0.0, None)
-        glia_nuc_f = fast_blur(glia_nuc, 1.2 * glia_scale)
-        glia_speck_f = fast_blur(glia_speck, 0.65 * glia_scale)
-        glia_delta = -14.0 * glia_body + 16.0 * glia_edge - 8.5 * glia_nuc_f - 14.0 * glia_speck_f
-        if (gh, gw) != (ih, iw):
-            bg += cv2.resize(glia_delta, (iw, ih), interpolation=cv2.INTER_LINEAR)
-        else:
-            bg += glia_delta
+        # ── 2. Layer B (z = 0.0 um): Tapering dendrites, static spines & axonal fascicles ──
+        T_dend = np.zeros((rh, rw), dtype=np.float32)
+        T_axon = np.zeros((rh, rw), dtype=np.float32)
+        T_beads = np.zeros((rh, rw), dtype=np.float32)
 
-        # ── 2. Fine crossing background neurite & axon mesh ──
-        T_fine = np.zeros((ih, iw), dtype=np.float32)
         for pts_w, widths_w, is_dend, b_scale in self._bg_neurites:
             n = len(pts_w)
-            base_t = 0.44 if is_dend else 0.34
-            t_vals = np.full(n, base_t * b_scale, dtype=np.float32)
-            self._draw_tapered_polyline(T_fine, pts_w, widths_w, t_vals, width_scale=0.68)
-            # Subtle varicosity beads along crossing background axons
+            t_vals = np.full(n, (0.46 if is_dend else 0.36) * b_scale, dtype=np.float32)
+            draw_tapered_polyline(
+                T_dend if is_dend else T_axon,
+                pts_w, widths_w, t_vals, scale=float(rs), width_scale=0.68,
+            )
             if n >= 6:
                 for k_v in range(2, n - 1, int(rng.integers(3, 6))):
-                    ix, iy = self._s(float(pts_w[k_v, 0])), self._s(float(pts_w[k_v, 1]))
-                    vr = max(1, int(round(rng.uniform(0.55, 1.05) * s)))
-                    if 0 <= ix < iw and 0 <= iy < ih:
-                        cv2.circle(T_fine, (ix, iy), vr, 0.50 * b_scale, -1, cv2.LINE_AA)
-
-        # ── 3. In-focus crisp ultra-thin dark-core dendrites, axons, varicosities & growth cones ──
-        T_dend = np.zeros((ih, iw), dtype=np.float32)
-        T_beads = np.zeros((ih, iw), dtype=np.float32)
-        T_cones = np.zeros((ih, iw), dtype=np.float32)
-        terminal_tips: list[tuple[float, float, float]] = []
+                    ix, iy = int(round(pts_w[k_v, 0] * rs)), int(round(pts_w[k_v, 1] * rs))
+                    vr = max(1, int(round(rng.uniform(0.55, 0.95) * rs)))
+                    if 0 <= ix < rw and 0 <= iy < rh:
+                        cv2.circle(T_beads, (ix, iy), vr, 0.48 * b_scale, -1, cv2.LINE_AA)
 
         for ni, neuron in enumerate(self.neurons):
-            ep = neuron.get("expr_phase", 1.0)
-            for si, (x0, y0, x1, y1, w, is_dend) in enumerate(neuron["segments"]):
+            ep = float(neuron.get("expr_phase", 1.0))
+            for si, (_, _, _, _, _, is_dend) in enumerate(neuron["segments"]):
                 flat_idx = self._segment_idx[(ni, si)]
                 pts_w, widths_w, _ = self._curved_paths[flat_idx]
                 if is_dend:
-                    # Sleek, delicate neurites (thinner distal shafts matching ref_neuron_pc)
-                    t_vals = np.clip((0.40 + 0.16 * widths_w) * ep, 0.34, 0.88).astype(np.float32)
-                    self._draw_tapered_polyline(T_dend, pts_w, widths_w, t_vals, width_scale=0.72)
-                    # Small synaptic varicosities/beads along dendrites
-                    if len(pts_w) >= 3 and rng.random() < 0.42:
+                    t_vals = np.clip((0.44 + 0.16 * widths_w) * ep, 0.38, 0.92).astype(np.float32)
+                    draw_tapered_polyline(
+                        T_dend, pts_w, widths_w, t_vals, scale=float(rs), width_scale=0.72
+                    )
+                    if len(pts_w) >= 3 and rng.random() < 0.38:
                         k_b = int(rng.integers(1, len(pts_w) - 1))
-                        bx, by = self._s(float(pts_w[k_b, 0])), self._s(float(pts_w[k_b, 1]))
-                        br = max(1, int(round(rng.uniform(0.70, 1.25) * s)))
-                        if 0 <= bx < iw and 0 <= by < ih:
-                            cv2.circle(T_beads, (bx, by), br, 0.72 * ep, -1, cv2.LINE_AA)
+                        bx, by = int(round(pts_w[k_b, 0] * rs)), int(round(pts_w[k_b, 1] * rs))
+                        br = max(1, int(round(rng.uniform(0.65, 1.10) * rs)))
+                        if 0 <= bx < rw and 0 <= by < rh:
+                            cv2.circle(T_beads, (bx, by), br, 0.65 * ep, -1, cv2.LINE_AA)
                 else:
-                    t_vals = np.clip((0.36 + 0.12 * widths_w) * ep, 0.30, 0.54).astype(np.float32)
-                    self._draw_tapered_polyline(T_fine, pts_w, widths_w, t_vals, width_scale=0.65)
+                    t_vals = np.clip((0.36 + 0.12 * widths_w) * ep, 0.30, 0.56).astype(np.float32)
+                    draw_tapered_polyline(
+                        T_axon, pts_w, widths_w, t_vals, scale=float(rs), width_scale=0.64
+                    )
 
-            # Collect distal chain tips for delicate fan-like growth cones
-            for chain in neuron.get("chains", []):
-                if len(chain) >= 3:
-                    last_si = chain[-1]
-                    lx0, ly0, lx1, ly1, _, _ = neuron["segments"][last_si]
-                    if 22.0 < lx1 < self.width - 22.0 and 22.0 < ly1 < self.height - 22.0:
-                        tip_ang = float(np.arctan2(ly1 - ly0, lx1 - lx0))
-                        terminal_tips.append((float(lx1), float(ly1), tip_ang))
+            for vx, vy in neuron.get("varicosities", []):
+                ix, iy = int(round(vx * rs)), int(round(vy * rs))
+                vr = max(1, int(round(rng.uniform(0.70, 1.15) * rs)))
+                if 0 <= ix < rw and 0 <= iy < rh:
+                    cv2.circle(T_beads, (ix, iy), vr, 0.72, -1, cv2.LINE_AA)
 
-            # Crisp en passant axonal varicosities/beads
-            for (vx, vy) in neuron.get("varicosities", []):
-                ix, iy = self._s(vx), self._s(vy)
-                vr = max(1, int(round(rng.uniform(0.75, 1.35) * s)))
-                if 0 <= ix < iw and 0 <= iy < ih:
-                    cv2.circle(T_beads, (ix, iy), vr, 0.78, -1, cv2.LINE_AA)
+        # Ultra-delicate miniature dendritic spine nubs in phase & DIC (keeps dendrites sleek!)
+        neck_w_tx = max(1, int(round(0.24 * rs)))
+        for bx, by, px, py, hr, stype, _ in self._spine_static:
+            ibx, iby = int(round(bx * rs)), int(round(by * rs))
+            ipx, ipy = int(round(px * rs)), int(round(py * rs))
+            if 0 <= ipx < rw and 0 <= ipy < rh:
+                cv2.line(T_dend, (ibx, iby), (ipx, ipy), 0.14, neck_w_tx, cv2.LINE_AA)
+                ir = max(1, int(round(hr * 0.42 * rs)))
+                cv2.circle(
+                    T_dend, (ipx, ipy), ir, 0.20 if stype == "mushroom" else 0.15, -1, cv2.LINE_AA
+                )
 
-        # Render delicate fan-like flat phase-dark growth cones with filopodia at ~45% of distal tips
-        for (tx, ty, tang) in terminal_tips:
-            if rng.random() > 0.48:
-                continue
-            fan_len = float(rng.uniform(7.5, 14.5))
-            fan_spread = float(rng.uniform(0.45, 0.85))
-            n_fan = 9
-            ang_f = np.linspace(tang - fan_spread, tang + fan_spread, n_fan)
-            fan_pts = [(tx * s, ty * s)]
-            for af in ang_f:
-                rl = fan_len * float(rng.uniform(0.68, 1.15))
-                fx_p = (tx + rl * np.cos(af)) * s
-                fy_p = (ty + rl * np.sin(af)) * s
-                fan_pts.append((fx_p, fy_p))
-                # Delicate radiating filopodia spikes beyond the lamellipodial veil
-                if rng.random() < 0.65:
-                    fl = rl + float(rng.uniform(3.0, 8.5))
-                    p_tip = (int(round((tx + fl * np.cos(af + rng.uniform(-0.1, 0.1))) * s)),
-                             int(round((ty + fl * np.sin(af + rng.uniform(-0.1, 0.1))) * s)))
-                    cv2.line(T_cones, (int(round(fx_p)), int(round(fy_p))), p_tip,
-                             0.42, max(1, int(round(0.32 * s))), cv2.LINE_AA)
-            poly_gc = np.rint(np.array(fan_pts, dtype=np.float32)).astype(np.int32)
-            cv2.fillPoly(T_cones, [poly_gc], 0.34, lineType=cv2.LINE_AA)
+        # Sparse tiny phase-refractile culture debris specks
+        T_debris = np.zeros((rh, rw), dtype=np.float32)
+        n_debris = max(12, int(round(16 * (self.width * self.height) / float(512 * 512))))
+        for _ in range(n_debris):
+            dx = int(rng.integers(4 * rs, rw - 4 * rs))
+            dy = int(rng.integers(4 * rs, rh - 4 * rs))
+            dr = max(1, int(round(rng.uniform(0.55, 1.45) * rs)))
+            cv2.circle(T_debris, (dx, dy), dr, float(rng.uniform(0.50, 0.88)), -1, cv2.LINE_AA)
 
-        # Subtle delicate dendritic spine haze
-        for (sx, sy, head_r, stype) in self.spines:
-            ix, iy = self._s(sx), self._s(sy)
-            ir = max(1, int(round(head_r * 0.65 * s)))
-            if 0 <= ix < iw and 0 <= iy < ih:
-                cv2.circle(T_dend, (ix, iy), ir, 0.25, -1, cv2.LINE_AA)
+        T_dend = fast_blur(T_dend, 0.22 * rs)
+        T_axon = fast_blur(T_axon, 0.20 * rs)
+        T_beads = fast_blur(T_beads, 0.22 * rs)
+        T_debris = fast_blur(T_debris, 0.30 * rs)
 
-        T_dend = fast_blur(T_dend, 0.20 * s)
-        T_fine = fast_blur(T_fine, 0.20 * s)
-        T_beads = fast_blur(T_beads, 0.22 * s)
-        T_cones = fast_blur(T_cones, 0.45 * s)
+        self._neurite_opd = (
+            np.maximum(np.float32(0.42) * T_dend, np.float32(0.38) * T_axon)
+            + np.float32(0.20) * T_beads
+            + np.float32(0.30) * T_debris
+        ).astype(np.float32)
+        self._neurite_abs = (
+            np.float32(0.20) * T_dend
+            + np.float32(0.20) * T_axon
+            + np.float32(0.15) * T_beads
+            + np.float32(0.14) * T_debris
+        ).astype(np.float32)
+        self._neurite_scat = (
+            np.float32(0.10) * T_dend
+            + np.float32(0.10) * T_axon
+            + np.float32(0.24) * T_beads
+            + np.float32(0.42) * T_debris
+        ).astype(np.float32)
 
-        # ── 4. Unified 3D concave pyramidal/multipolar soma + hillock domes, nuclei & nucleoli ──
-        T_soma = np.zeros((ih, iw), dtype=np.float32)
-        soma_mask_f = np.zeros((ih, iw), dtype=np.float32)
-        nuc_dome = np.zeros((ih, iw), dtype=np.float32)
-        nucl_canvas = np.zeros((ih, iw), dtype=np.float32)
+        # ── 3. Layer C (z = +0.25 um): Plump 3D somata, translucent oval nuclei & 3D nucleoli ──
+        T_soma = np.zeros((rh, rw), dtype=np.float32)
+        soma_mask_f = np.zeros((rh, rw), dtype=np.float32)
+        nuc_dome = np.zeros((rh, rw), dtype=np.float32)
+        nuc_rim_f = np.zeros((rh, rw), dtype=np.float32)
+        nucl_f = np.zeros((rh, rw), dtype=np.float32)
+        peri_f = np.zeros((rh, rw), dtype=np.float32)
 
         for ni, neuron in enumerate(self.neurons):
             ep = float(neuron.get("expr_phase", 1.0))
             sf = self._soma_fields[ni]
             x0, y0, x1, y1 = sf["x0"], sf["y0"], sf["x1"], sf["y1"]
-
             np.maximum(T_soma[y0:y1, x0:x1], sf["dome"] * np.float32(ep), out=T_soma[y0:y1, x0:x1])
             np.maximum(soma_mask_f[y0:y1, x0:x1], sf["mask"], out=soma_mask_f[y0:y1, x0:x1])
             np.maximum(nuc_dome[y0:y1, x0:x1], sf["nuc_3d"], out=nuc_dome[y0:y1, x0:x1])
+            np.maximum(nuc_rim_f[y0:y1, x0:x1], sf["nuc_rim"], out=nuc_rim_f[y0:y1, x0:x1])
+            np.maximum(nucl_f[y0:y1, x0:x1], sf["nucl_3d"], out=nucl_f[y0:y1, x0:x1])
+            np.maximum(peri_f[y0:y1, x0:x1], sf["peri_ring"], out=peri_f[y0:y1, x0:x1])
 
-            ncx, ncy = neuron["nuc_x"] * s, neuron["nuc_y"] * s
-            nr_px = neuron["nuc_r"] * s
-            for (na, nd, nrr) in neuron.get("nucleoli", []):
-                ox = int(round(ncx + np.cos(na) * nd * nr_px))
-                oy = int(round(ncy + np.sin(na) * nd * nr_px))
-                rr = max(1, int(round(nrr * nr_px * 1.15)))
-                if 0 <= ox < iw and 0 <= oy < ih:
-                    cv2.circle(nucl_canvas, (ox, oy), rr, 1.0, -1, cv2.LINE_AA)
+        T_soma = fast_blur(T_soma, 0.38 * rs)
+        nuc_dome = fast_blur(nuc_dome, 0.30 * rs) * soma_mask_f
+        nuc_rim_f = fast_blur(nuc_rim_f, 0.24 * rs) * soma_mask_f
+        nucl_f = fast_blur(nucl_f, 0.22 * rs) * soma_mask_f
 
-        T_soma = fast_blur(T_soma, 0.35 * s)
-        nuc_dome = fast_blur(nuc_dome, 0.38 * s) * soma_mask_f
-        nucl_f = fast_blur(nucl_canvas, 0.28 * s)
-
-        # Fine vesicular / organellar texture inside somata & proximal trunks
-        gran_h, gran_w = max(16, ih // 2), max(16, iw // 2)
-        gran = rng.normal(0.0, 1.0, (gran_h, gran_w)).astype(np.float32)
-        gran = cv2.GaussianBlur(gran, (0, 0), 0.65 * max(1, s // 2))
-        gran = cv2.resize(gran, (iw, ih), interpolation=cv2.INTER_LINEAR)
-        gran /= (float(gran.std()) + 1e-6)
-
-        # ── 5. Realistic tiny phase-refractile debris specks & bright phase dots ──
-        T_debris = np.zeros((ih, iw), dtype=np.float32)
-        n_debris = int(rng.integers(22, 38))
-        for _ in range(n_debris):
-            dx = int(rng.integers(4 * s, iw - 4 * s))
-            dy = int(rng.integers(4 * s, ih - 4 * s))
-            dr = max(1, int(round(rng.uniform(0.55, 1.85) * s)))
-            amp = float(rng.uniform(0.55, 1.05))
-            cv2.circle(T_debris, (dx, dy), dr, amp, -1, cv2.LINE_AA)
-        T_debris = fast_blur(T_debris, 0.32 * s)
-
-        # ── 6. Unified physical cell thickness & authentic Zernike phase-contrast optics ──
-        # Bright luminous phase halos strongly hug the 3D refractile somas + hillocks,
-        # while thin neurites stay crisp high-contrast dark threads (matching ref_neuron_pc!).
-        T_neurites = np.maximum(T_dend, np.maximum(T_fine, T_beads))
-        T_cell = np.maximum(T_soma, T_dend)
-
-        # Soma + proximal hillock luminous halo (strong bright white phase ring like ref_neuron_pc)
-        soma_halo_tight = np.clip(fast_blur(T_soma, 1.45 * s) - T_soma, 0.0, None)
-        soma_halo_broad = np.clip(fast_blur(T_soma, 3.20 * s) - T_soma, 0.0, None)
-        # Subtle delicate fringe flanking neurites (masked strictly OUTSIDE dark neurite cores!)
-        neurite_halo = np.clip(fast_blur(T_neurites, 1.25 * s) - T_neurites, 0.0, None)
-        neurite_core_mask = np.clip(T_neurites * 2.2, 0.0, 1.0)
-        ext_soma = 1.0 - 0.88 * np.clip(soma_mask_f * 1.12, 0.0, 1.0)
-        ext_neurite = (1.0 - 0.94 * neurite_core_mask) * ext_soma
-
-        # Crisp delicate dark nuclear envelope outline
-        nuc_rim = np.clip(fast_blur(nuc_dome, 0.65 * s) - nuc_dome, 0.0, None)
-
-        # Cytoplasmic vesicular granularity around nucleus inside soma & hillocks
-        cyto_region = np.clip(T_cell * (1.0 - 0.55 * nuc_dome), 0.0, 1.0)
-        cyto_gran = gran * cyto_region
-        dark_gran = np.clip(gran - 0.55, 0.0, None) * T_soma * (1.0 - 0.65 * nuc_dome)
-
-        # Assemble phase-contrast intensity matching ref_neuron_pc:
-        # - Medium gray substrate (~122) with flat phase-dark glial shadows (~109-116)
-        # - Luminous white phase-haloed pyramidal/multipolar somas (~215-248 halo, ~100-130 interior)
-        # - Clear dark nuclear/nucleolar detail inside somata (~42-62 nucleoli)
-        # - Crisp dark ultra-thin branching neurites (~45-75) with abundant dark/bright varicosities
-        # - Delicate flat phase-dark fan-shaped growth cones at distal tips
-        img = (
-            bg
-            - 22.0 * T_soma
-            - 84.0 * np.maximum(T_dend - 0.65 * T_soma, 0.0)
-            - 76.0 * np.maximum(T_fine - 0.65 * T_soma, 0.0)
-            - 54.0 * T_beads
-            - 40.0 * T_cones
-            - 44.0 * T_debris
-            + 26.0 * nuc_dome
-            - 68.0 * nucl_f
-            - 32.0 * nuc_rim
-            - 14.0 * dark_gran
-            + 12.0 * cyto_gran
-            + 265.0 * soma_halo_tight * (0.28 + 0.72 * ext_soma)
-            + 175.0 * soma_halo_broad * ext_soma
-            + 68.0 * neurite_halo * ext_neurite
+        # Fine perinuclear Golgi / Nissl organelle granularity inside somata
+        gh, gw = max(32, rh // max(1, rs)), max(32, rw // max(1, rs))
+        gran_raw = rng.normal(0.0, 1.0, (gh, gw)).astype(np.float32)
+        gran_fine = cv2.GaussianBlur(gran_raw, (0, 0), 0.72)
+        gran_fine /= float(gran_fine.std()) + 1e-6
+        gran_hi = (
+            cv2.resize(gran_fine, (rw, rh), interpolation=cv2.INTER_LINEAR)
+            if (gh, gw) != (rh, rw)
+            else gran_fine
+        )
+        cyto_collar = np.clip(soma_mask_f * (np.float32(1.0) - np.float32(0.85) * nuc_dome), 0.0, 1.0)
+        golgi_gran = np.clip(gran_hi - np.float32(0.35), np.float32(0.0), None) * cyto_collar * (
+            np.float32(0.55) + np.float32(0.65) * peri_f
         )
 
-        # Bright refractile phase halo on floating debris specks & occasional bright varicosity highlights
-        img += 92.0 * np.clip(fast_blur(T_debris, 1.2 * s) - T_debris, 0.0, None)
-        img += 28.0 * np.clip(fast_blur(T_beads, 1.0 * s) - T_beads, 0.0, None) * ext_neurite
-        # Soft photographic highlight compression prevents clipped white starburst halos around somas
-        over_pc = np.maximum(img - 208.0, 0.0)
-        img = np.where(img > 208.0, 208.0 + 38.0 * np.tanh(over_pc / 42.0), img)
-
-        # ── 7. Bake physical transmitted optical fields (OPD, absorb, scatter) ──
-        # Cached at tx_scale (2x world res) for < 3 ms steady-state viewport crops:
-        #   - Pyramidal/multipolar somas: opd ~ 0.72 tall refractive domes + central nucleus & dark nucleolus
-        #   - Delicate branching neurites: opd ~ 0.18–0.28 + synaptic varicosities
-        #   - Thin fan-like flat growth cones: opd ~ 0.09
-        #   - Faint flat protoplasmic glial background sheets: opd ~ 0.08
-        tx_s = int(getattr(self, "_tx_scale", max(1, min(s, 2))))
-        th, tw = self.height * tx_s, self.width * tx_s
-
-        def _to_tx(arr: np.ndarray) -> np.ndarray:
-            if arr.shape[0] == th and arr.shape[1] == tw:
-                return arr
-            interp = cv2.INTER_AREA if arr.shape[0] > th else cv2.INTER_LINEAR
-            return cv2.resize(arr, (tw, th), interpolation=interp)
-
-        tx_soma = _to_tx(T_soma)
-        tx_dend = _to_tx(T_dend)
-        tx_fine = _to_tx(T_fine)
-        tx_beads = _to_tx(T_beads)
-        tx_cones = _to_tx(T_cones)
-        tx_debris = _to_tx(T_debris)
-        tx_nuc = _to_tx(nuc_dome)
-        tx_nucl = _to_tx(nucl_f)
-        tx_nrim = _to_tx(nuc_rim)
-        tx_cgran = _to_tx(cyto_gran)
-        tx_dgran = _to_tx(dark_gran)
-        tx_glia_b = _to_tx(glia_body)
-        tx_glia_n = _to_tx(glia_nuc_f)
-        tx_glia_s = _to_tx(glia_speck_f)
-
-        # Seamless union of tall somas (~0.72) and delicate branching neurites (~0.18-0.28)
-        opd_neurites = np.maximum(
-            np.float32(0.28) * tx_dend,
-            np.float32(0.20) * tx_fine,
-        ) + np.float32(0.24) * tx_beads
-        opd_neuron = np.maximum(np.float32(0.72) * tx_soma, opd_neurites)
-
-        tx_opd = (
-            np.float32(0.08) * tx_glia_b
-            + np.float32(0.04) * tx_glia_n
-            + np.float32(0.08) * tx_glia_s
-            + np.float32(0.09) * tx_cones
-            + opd_neuron
-            + np.float32(0.14) * tx_nuc
-            + np.float32(0.14) * tx_nrim
-            + np.float32(0.36) * tx_nucl
-            + np.float32(0.065) * tx_cgran
-            + np.float32(0.085) * tx_dgran
-            + np.float32(0.38) * tx_debris
+        # Tall smooth refractive soma dome (produces creamy pearlescent Zernike phase halo!)
+        self._soma_dome_opd = (np.float32(0.80) * T_soma).astype(np.float32)
+        # Signed internal nuclear/organellar detail:
+        #   - Shallow lower-RI nucleoplasm bowl (-0.22 * nuc_dome) -> translucent pale oval nucleus!
+        #   - Crisp dark nuclear envelope rim (+0.17 * nuc_rim_f)
+        #   - Prominent high-index dark 3D nucleoli (+0.74 * nucl_f)
+        #   - Perinuclear organelle speckles (+0.13 * golgi_gran)
+        self._soma_detail_opd = (
+            np.float32(-0.22) * nuc_dome
+            + np.float32(0.17) * nuc_rim_f
+            + np.float32(0.74) * nucl_f
+            + np.float32(0.13) * golgi_gran
+            + np.float32(0.030) * gran_hi * cyto_collar
         ).astype(np.float32)
-        np.clip(tx_opd, 0.0, None, out=tx_opd)
-
-        tx_abs = (
-            np.float32(0.018) * tx_glia_b
-            + np.float32(0.040) * tx_glia_s
-            + np.float32(0.025) * tx_cones
-            + np.float32(0.055) * tx_soma
-            + np.float32(0.11) * tx_dend
-            + np.float32(0.09) * tx_fine
-            + np.float32(0.15) * tx_beads
-            + np.float32(0.095) * tx_nrim
-            + np.float32(0.25) * tx_nucl
-            + np.float32(0.10) * tx_dgran
-            + np.float32(0.16) * tx_debris
+        self._soma_abs = np.clip(
+            np.float32(0.045) * T_soma * (np.float32(1.0) - np.float32(0.55) * nuc_dome)
+            + np.float32(0.16) * nuc_rim_f
+            + np.float32(0.52) * nucl_f
+            + np.float32(0.14) * golgi_gran,
+            0.0,
+            None,
         ).astype(np.float32)
-        np.clip(tx_abs, 0.0, None, out=tx_abs)
-
-        tx_scat = (
-            np.float32(0.05) * tx_glia_s
-            + np.float32(0.07) * tx_cones
-            + np.float32(0.10) * tx_dend
-            + np.float32(0.08) * tx_fine
-            + np.float32(0.26) * tx_beads
-            + np.float32(0.16) * tx_nrim
-            + np.float32(0.38) * tx_nucl
-            + np.float32(0.20) * tx_dgran
-            + np.float32(0.10) * np.abs(tx_cgran)
-            + np.float32(0.56) * tx_debris
+        self._soma_scat = np.clip(
+            np.float32(0.05) * T_soma
+            + np.float32(0.22) * nuc_rim_f
+            + np.float32(0.58) * nucl_f
+            + np.float32(0.34) * golgi_gran,
+            0.0,
+            None,
         ).astype(np.float32)
-        np.clip(tx_scat, 0.0, None, out=tx_scat)
 
-        self._tx_opd_full = tx_opd
-        self._tx_abs_full = tx_abs
-        self._tx_scat_full = tx_scat
+        # ── 4. Resting MAP2-GFP / GCaMP6f fluorescence base field (float32, no floor) ──
+        self._bake_map2_base(rs, rh, rw)
 
-        return np.clip(img, 0.0, 255.0).astype(np.uint8)
+        # ── 5. Resting Synaptophysin fluorescence base field (float32, no floor) ──
+        self._bake_syn_base(rs, rh, rw)
 
-    def _render_map2(self):
-        """Render cytosolic GFP / MAP2-GFP fluorescence at internal resolution.
-
-        Uses the unified smooth-union 3D soma + conical dendritic hillock fields
-        so every soma displays:
-          - Authentic pyramidal, teardrop, multipolar, or fusiform silhouette
-            flowing seamlessly via curved dendritic hillocks into primary dendrites
-          - Continuous 3D cytoplasmic thickness profile with warm perinuclear
-            enrichment and subtle darker ovoid nuclear exclusion shadow (~42% dip,
-            matching live cytosolic GFP/GCaMP6f widefield microscopy — never a
-            flat neon disc with a punched-out black hole!)
-          - Multi-scale organic cytoplasmic mottling, subtle dendritic varicosities
-            and spines, and soft widefield PSF + out-of-focus diffraction glow
-        """
-        s = self.internal_scale
-        ih, iw = self._ih, self._iw
+    def _bake_map2_base(self, rs: int, rh: int, rw: int):
+        """Bake clean float32 resting MAP2/GCaMP6f fluorescence field (matching ref neuron_fluo)."""
         rng = np.random.default_rng(self._seed + 888)
+        sig = np.zeros((rh, rw), dtype=np.float32)
 
-        sig = np.zeros((ih, iw), dtype=np.float32)
-
-        # ── 1. Soft out-of-focus background crossing dendrites & deeper out-of-focus somas (3D depth) ──
-        bg_dend = np.zeros((ih, iw), dtype=np.float32)
+        # 1. Dreamy out-of-focus deep-plane background neurons & crossing dendrites (3D culture depth!)
+        bg_dend = np.zeros((rh, rw), dtype=np.float32)
         for pts_w, widths_w, is_dend, b_scale in self._bg_neurites:
             if not is_dend:
                 continue
             n = len(pts_w)
-            taper_b = np.linspace(1.0, 0.45, n, dtype=np.float32)
-            vals = (34.0 * b_scale * taper_b).astype(np.float32)
-            self._draw_tapered_polyline(bg_dend, pts_w, widths_w, vals, width_scale=0.92)
-        # 2-3 dreamy out-of-focus background somas from an adjacent Z-plane (matching ref_neuron)
-        for _ in range(3):
-            ox = float(rng.uniform(40.0, self.width - 40.0)) * s
-            oy = float(rng.uniform(40.0, self.height - 40.0)) * s
-            self._stamp_gaussian_spot(bg_dend, ox, oy, float(rng.uniform(9.5, 14.5) * s), float(rng.uniform(20.0, 34.0)))
-        sig += fast_blur(bg_dend, 2.2 * s)
+            taper_b = np.linspace(1.0, 0.50, n, dtype=np.float32)
+            vals = (36.0 * b_scale * taper_b).astype(np.float32)
+            draw_tapered_polyline(bg_dend, pts_w, widths_w, vals, scale=float(rs), width_scale=0.92)
+        n_oof_somas = max(3, int(round(3.5 * (self.width * self.height) / float(512 * 512))))
+        for _ in range(n_oof_somas):
+            ox = float(rng.uniform(36.0, self.width - 36.0)) * rs
+            oy = float(rng.uniform(36.0, self.height - 36.0)) * rs
+            stamp_gaussian_spot(
+                bg_dend, ox, oy, float(rng.uniform(11.0, 16.5) * rs), float(rng.uniform(28.0, 44.0))
+            )
+            # Faint blurred nucleus exclusion on deep soma + 2 radiating arms
+            for _a in range(3):
+                ang = float(rng.uniform(0.0, 2.0 * math.pi))
+                arm_l = float(rng.uniform(32.0, 65.0)) * rs
+                p1 = (int(round(ox)), int(round(oy)))
+                p2 = (int(round(ox + math.cos(ang) * arm_l)), int(round(oy + math.sin(ang) * arm_l)))
+                cv2.line(bg_dend, p1, p2, float(rng.uniform(16.0, 24.0)), max(2, int(round(2.6 * rs))), cv2.LINE_AA)
+        sig += fast_blur(bg_dend, 2.6 * rs)
 
-        # ── 2. In-focus curving dendrites, varicosities & spines ──
-        dend_layer = np.zeros((ih, iw), dtype=np.float32)
-        soma_layer = np.zeros((ih, iw), dtype=np.float32)
-        nuc_excl_layer = np.zeros((ih, iw), dtype=np.float32)
+        # 2. Lush in-focus tapering dendrites + plump 3D somata
+        dend_layer = np.zeros((rh, rw), dtype=np.float32)
+        soma_layer = np.zeros((rh, rw), dtype=np.float32)
+        nuc_excl_layer = np.zeros((rh, rw), dtype=np.float32)
 
         for ni, neuron in enumerate(self.neurons):
             expr = float(neuron.get("expr_map2", 1.0))
             seg_dists = neuron.get("seg_dist", [])
             sx0, sy0 = neuron["soma_x"], neuron["soma_y"]
 
-            for si, (x0, y0, x1, y1, w, is_dend) in enumerate(neuron["segments"]):
+            for si, (x0, y0, x1, y1, _, is_dend) in enumerate(neuron["segments"]):
                 flat_idx = self._segment_idx[(ni, si)]
                 pts_w, widths_w, _ = self._curved_paths[flat_idx]
                 n = len(pts_w)
                 if is_dend:
-                    d0 = seg_dists[si] if si < len(seg_dists) else float(np.hypot(x0 - sx0, y0 - sy0))
-                    seg_l = float(np.hypot(x1 - x0, y1 - y0))
+                    d0 = seg_dists[si] if si < len(seg_dists) else math.hypot(x0 - sx0, y0 - sy0)
+                    seg_l = math.hypot(x1 - x0, y1 - y0)
                     ds_arr = d0 + np.linspace(0.0, seg_l, n, dtype=np.float32)
-                    prox = np.exp(-ds_arr / 145.0)
-                    caliber = np.clip(widths_w / 2.4, 0.28, 1.12)
-                    # Smooth intensity gradient: bright proximal shaft tapering gracefully to delicate tips
-                    vals = (expr * (26.0 + 104.0 * prox * (0.40 + 0.60 * caliber))).astype(np.float32)
-                    self._draw_tapered_polyline(dend_layer, pts_w, widths_w, vals, width_scale=0.94)
+                    # Gentle attenuation keeps secondary/tertiary dendrites vividly legible!
+                    prox = np.exp(-ds_arr / 215.0)
+                    caliber = np.clip(widths_w / 2.4, 0.38, 1.15)
+                    vals = (expr * (68.0 + 132.0 * prox * (0.46 + 0.54 * caliber))).astype(np.float32)
+                    draw_tapered_polyline(
+                        dend_layer, pts_w, widths_w, vals, scale=float(rs), width_scale=1.0
+                    )
                 else:
-                    vals = np.full(n, 7.0 * expr, dtype=np.float32)
-                    self._draw_tapered_polyline(dend_layer, pts_w, widths_w, vals, width_scale=0.65)
+                    vals = np.full(n, 10.0 * expr, dtype=np.float32)
+                    draw_tapered_polyline(
+                        dend_layer, pts_w, widths_w, vals, scale=float(rs), width_scale=0.62
+                    )
 
-            # Unified 3D concave soma + seamless conical dendritic hillocks
             sf = self._soma_fields[ni]
             x0, y0, x1, y1 = sf["x0"], sf["y0"], sf["x1"], sf["y1"]
-            # Continuous 3D cytoplasmic fluorescence profile (thick perinuclear dome + gentle hillock taper)
-            cyto_3d = sf["dome"] * (np.float32(1.0) + np.float32(0.24) * sf["peri_ring"])
-            soma_val = cyto_3d * np.float32(152.0 * expr)
+            cyto_3d = sf["dome"] * (np.float32(1.0) + np.float32(0.30) * sf["peri_ring"])
+            soma_val = cyto_3d * np.float32(174.0 * expr)
             np.maximum(soma_layer[y0:y1, x0:x1], soma_val, out=soma_layer[y0:y1, x0:x1])
             np.maximum(nuc_excl_layer[y0:y1, x0:x1], sf["nuc_3d"], out=nuc_excl_layer[y0:y1, x0:x1])
 
-        # Visible delicate dendritic spine protrusions (neck + mushroom/thin head) along shafts
-        neck_w = max(1, int(round(0.32 * s)))
-        for (bx, by, tx, ty, head_r, stype) in getattr(self, "_spine_necks", ()):
-            ibx, iby = self._s(bx), self._s(by)
-            itx, ity = self._s(tx), self._s(ty)
-            if 0 <= itx < iw and 0 <= ity < ih:
-                b_neck = 46.0 if stype == "mushroom" else 34.0
-                b_head = 86.0 if stype == "mushroom" else (62.0 if stype == "thin" else 56.0)
-                cv2.line(dend_layer, (ibx, iby), (itx, ity), b_neck, neck_w, cv2.LINE_AA)
-                ir = max(1, int(round(head_r * 0.85 * s)))
-                cv2.circle(dend_layer, (itx, ity), ir, b_head, -1, cv2.LINE_AA)
+        # Static dendritic spines (crisp glowing necks + mushroom/thin heads)
+        neck_w = max(1, int(round(0.36 * rs)))
+        for bx, by, px, py, hr, stype, expr in self._spine_static:
+            ibx, iby = int(round(bx * rs)), int(round(by * rs))
+            ipx, ipy = int(round(px * rs)), int(round(py * rs))
+            if 0 <= ipx < rw and 0 <= ipy < rh:
+                b_neck = (68.0 if stype == "mushroom" else 52.0) * expr
+                b_head = (128.0 if stype == "mushroom" else (96.0 if stype == "thin" else 84.0)) * expr
+                cv2.line(dend_layer, (ibx, iby), (ipx, ipy), b_neck, neck_w, cv2.LINE_AA)
+                ir = max(1, int(round(hr * 0.88 * rs)))
+                cv2.circle(dend_layer, (ipx, ipy), ir, b_head, -1, cv2.LINE_AA)
 
-        # Gentle optical PSF on soma+hillocks and dendrites before seamless union
-        soma_soft = fast_blur(soma_layer, 0.36 * s)
-        dend_soft = fast_blur(dend_layer, 0.32 * s)
+        soma_soft = fast_blur(soma_layer, 0.34 * rs)
+        dend_soft = fast_blur(dend_layer, 0.28 * rs)
         arbor = np.maximum(soma_soft, dend_soft)
 
-        # Multi-scale organic cytoplasmic mottling (ER/vesicular granularity + cytoskeletal texture)
-        t_fine_h, t_fine_w = max(16, ih // 2), max(16, iw // 2)
-        t_fine = rng.normal(0.0, 1.0, (t_fine_h, t_fine_w)).astype(np.float32)
-        t_fine = cv2.GaussianBlur(t_fine, (0, 0), 0.75 * max(1, s // 2))
-        t_fine = cv2.resize(t_fine, (iw, ih), interpolation=cv2.INTER_LINEAR)
-        t_fine /= (float(t_fine.std()) + 1e-6)
+        # Multi-scale organic cytoplasmic ER/vesicle mottling + bright perinuclear puncta
+        t_fine = rng.normal(0.0, 1.0, (max(16, rh // 2), max(16, rw // 2))).astype(np.float32)
+        t_fine = cv2.GaussianBlur(t_fine, (0, 0), 0.72 * max(1, rs // 2))
+        t_fine = cv2.resize(t_fine, (rw, rh), interpolation=cv2.INTER_LINEAR)
+        t_fine /= float(t_fine.std()) + 1e-6
 
-        t_med_h, t_med_w = max(16, ih // 4), max(16, iw // 4)
-        t_med = rng.normal(0.0, 1.0, (t_med_h, t_med_w)).astype(np.float32)
-        t_med = cv2.GaussianBlur(t_med, (0, 0), 1.4 * max(1, s // 4))
-        t_med = cv2.resize(t_med, (iw, ih), interpolation=cv2.INTER_LINEAR)
-        t_med /= (float(t_med.std()) + 1e-6)
+        t_med = rng.normal(0.0, 1.0, (max(16, rh // 4), max(16, rw // 4))).astype(np.float32)
+        t_med = cv2.GaussianBlur(t_med, (0, 0), 1.3 * max(1, rs // 4))
+        t_med = cv2.resize(t_med, (rw, rh), interpolation=cv2.INTER_LINEAR)
+        t_med /= float(t_med.std()) + 1e-6
 
-        tex_mod = np.clip(1.0 + 0.13 * t_fine + 0.10 * t_med, 0.68, 1.32)
+        tex_mod = np.clip(1.0 + 0.14 * t_fine + 0.10 * t_med, 0.66, 1.36).astype(np.float32)
         self._map2_tex_mod = tex_mod
         arbor *= tex_mod
 
-        # Authentic MAP2/GCaMP6f-NES nuclear exclusion shadow (~70% attenuation over
-        # the ovoid nucleus, clearly framed by luminous granular perinuclear cytoplasm
-        # matching ref_neuron — never filled in by widefield glow!)
-        nuc_soft = np.clip(fast_blur(nuc_excl_layer, 0.32 * s), 0.0, 1.0)
-        arbor *= (1.0 - 0.70 * nuc_soft)
+        # Unmistakable MAP2/GCaMP6f-NES dark ovoid nuclear exclusion shadow (~78% dip!)
+        nuc_soft = np.clip(fast_blur(nuc_excl_layer, 0.28 * rs), 0.0, 1.0)
+        arbor *= np.float32(1.0) - np.float32(0.78) * nuc_soft
 
-        # Widefield diffraction PSF halo (attenuated over nuclear interior so dark oval nucleus stays legible!)
-        glow_near = fast_blur(arbor, 2.0 * s) * (1.0 - 0.58 * nuc_soft)
-        glow_wide = fast_blur(arbor, 6.8 * s) * (1.0 - 0.35 * nuc_soft)
-        sig += arbor + 0.09 * glow_near + 0.06 * glow_wide
+        # Gentle widefield diffraction halo (attenuated over nucleus so dark oval stays sharp!)
+        glow_near = fast_blur(arbor, 1.9 * rs) * (np.float32(1.0) - np.float32(0.72) * nuc_soft)
+        glow_wide = fast_blur(arbor, 6.2 * rs) * (np.float32(1.0) - np.float32(0.55) * nuc_soft)
+        sig += arbor + np.float32(0.085) * glow_near + np.float32(0.048) * glow_wide
 
-        # Photographic soft-knee highlight compression (keeps 3D soma & nuclear shading crisp!)
-        over = np.maximum(sig - 185.0, 0.0)
-        sig = np.where(sig > 185.0, 185.0 + 48.0 * np.tanh(over / 48.0), sig)
+        self._map2_base_f32 = np.clip(sig, 0.0, 340.0).astype(np.float32)
 
-        # Faint clean dark floor
-        bg_h, bg_w = max(16, ih // (8 * s)), max(16, iw // (8 * s))
-        bg_var = rng.normal(0.0, 0.65, (bg_h, bg_w)).astype(np.float32)
-        sig = sig + 2.8 + cv2.resize(bg_var, (iw, ih), interpolation=cv2.INTER_LINEAR)
+        # Precompute compact per-neuron calcium soma flash patches (fast O(1) runtime stamping!)
+        self._ca_soma_patches = []
+        for ni, sf in enumerate(self._soma_fields):
+            x0, y0, x1, y1 = sf["x0"], sf["y0"], sf["x1"], sf["y1"]
+            cyto_3d = sf["dome"] * (np.float32(1.0) + np.float32(0.28) * sf["peri_ring"])
+            ns_loc = np.clip(fast_blur(sf["nuc_3d"], 0.28 * rs), 0.0, 1.0)
+            # Strictly preserve dark ovoid nuclear exclusion even during intense firing!
+            soma_sig = cyto_3d * (np.float32(1.0) - np.float32(0.84) * ns_loc) * tex_mod[y0:y1, x0:x1]
+            halo_loc = fast_blur(soma_sig, 2.0 * rs) * (np.float32(1.0) - np.float32(0.78) * ns_loc)
+            flash_pat = (soma_sig + np.float32(0.14) * halo_loc).astype(np.float32)
+            self._ca_soma_patches.append({
+                "wx0": sf["wx0"],
+                "wy0": sf["wy0"],
+                "wx1": sf["wx1"],
+                "wy1": sf["wy1"],
+                "patch": flash_pat,
+            })
 
-        return np.clip(sig, 0.0, 255.0).astype(np.uint8)
-
-    def _render_synaptophysin(self):
-        """Render synaptophysin presynaptic immunofluorescence at internal res.
-
-        Features:
-          - Clean dark background with ultra-faint dendritic transport trace
-          - Crisp diffraction-limited Gaussian presynaptic puncta clustering
-            along curved dendritic shafts and perisomatic borders
-          - Wide lognormal intensity spread (bright sparkling hotspots + delicate
-            dim puncta) + bright axonal varicosities
-          - Subtle faint background puncta along crossing axons and gentle
-            out-of-focus neuropil haze
-        """
-        s = self.internal_scale
-        ih, iw = self._ih, self._iw
+    def _bake_syn_base(self, rs: int, rh: int, rw: int):
+        """Bake clean float32 resting synaptophysin presynaptic bouton & fine axonal mesh field."""
         rng = np.random.default_rng(self._seed + 779)
+        img = np.zeros((rh, rw), dtype=np.float32)
 
-        img = np.full((ih, iw), 3.0, dtype=np.float32)
-
-        # ── 1. Ultra-faint dendrite shaft trace ──
-        shaft = np.zeros((ih, iw), dtype=np.float32)
+        # 1. Delicate gossamer axonal network trace (matches fine pink axons in ref neuron_fluo!)
+        axon_trace = np.zeros((rh, rw), dtype=np.float32)
         for ni, neuron in enumerate(self.neurons):
-            for si, (x0, y0, x1, y1, w, is_dend) in enumerate(neuron["segments"]):
-                if is_dend:
-                    scaled, _, _ = self._curved_pts_internal(ni, si)
-                    cv2.polylines(shaft, [scaled], False, 4.0,
-                                  max(1, int(round(0.60 * w * s))), cv2.LINE_AA)
-        img += fast_blur(shaft, 0.65 * s)
+            for si, (_, _, _, _, w, is_dend) in enumerate(neuron["segments"]):
+                flat_idx = self._segment_idx[(ni, si)]
+                pts_w, _, _ = self._curved_paths[flat_idx]
+                scaled = np.rint(pts_w * rs).astype(np.int32).reshape(-1, 1, 2)
+                if not is_dend:
+                    cv2.polylines(
+                        axon_trace, [scaled], False, 19.0, max(1, int(round(0.48 * rs))), cv2.LINE_AA
+                    )
+                else:
+                    cv2.polylines(
+                        axon_trace, [scaled], False, 2.5, max(1, int(round(0.42 * w * rs))), cv2.LINE_AA
+                    )
+        for pts_w, _, is_dend, b_scale in self._bg_neurites:
+            if is_dend:
+                continue
+            scaled = np.rint(pts_w * rs).astype(np.int32).reshape(-1, 1, 2)
+            cv2.polylines(
+                axon_trace, [scaled], False, float(17.5 * b_scale), max(1, int(round(0.42 * rs))), cv2.LINE_AA
+            )
+        img += fast_blur(axon_trace, 0.42 * rs)
 
-        # ── 2. Soft out-of-focus puncta along off-field crossing neurites ──
+        # 2. En passant boutons along crossing background axons
         bg_xs, bg_ys, bg_amps = [], [], []
         for pts_w, _, is_dend, b_scale in self._bg_neurites:
             n_pts = len(pts_w)
             if n_pts < 3:
                 continue
-            n_bg_p = max(1, int(rng.poisson(n_pts * 0.18)))
+            rate = 0.22 if not is_dend else 0.08
+            n_bg_p = max(1, int(rng.poisson(n_pts * rate)))
             idxs = rng.integers(0, n_pts - 1, size=n_bg_p)
             fracs = rng.random(n_bg_p).astype(np.float32)
             px = pts_w[idxs, 0] + fracs * (pts_w[idxs + 1, 0] - pts_w[idxs, 0])
             py = pts_w[idxs, 1] + fracs * (pts_w[idxs + 1, 1] - pts_w[idxs, 1])
-            px += rng.normal(0.0, 0.65, size=n_bg_p).astype(np.float32)
-            py += rng.normal(0.0, 0.65, size=n_bg_p).astype(np.float32)
-            amps = (rng.uniform(18.0, 48.0, size=n_bg_p) * b_scale).astype(np.float32)
-            bg_xs.append(px * s)
-            bg_ys.append(py * s)
+            px += rng.normal(0.0, 0.38, size=n_bg_p).astype(np.float32)
+            py += rng.normal(0.0, 0.38, size=n_bg_p).astype(np.float32)
+            amps = (rng.lognormal(math.log(68.0), 0.58, size=n_bg_p) * b_scale).astype(np.float32)
+            amps = np.clip(amps, 24.0, 230.0)
+            bg_xs.append(px * rs)
+            bg_ys.append(py * rs)
             bg_amps.append(amps)
 
         if bg_xs:
-            bg_layer = np.zeros((ih, iw), dtype=np.float32)
-            sig_bg = max(1.2, 0.95 * s)
-            gain_bg = 2.0 * np.pi * sig_bg * sig_bg
-            self._splat_points(
+            bg_layer = np.zeros((rh, rw), dtype=np.float32)
+            sig_bg = max(0.55, 0.52 * rs)
+            gain_bg = float(2.0 * math.pi * sig_bg * sig_bg)
+            splat_points(
                 bg_layer,
                 np.concatenate(bg_xs),
                 np.concatenate(bg_ys),
@@ -1972,23 +1801,21 @@ class NeuronSim(SimBase):
             )
             img += cv2.GaussianBlur(bg_layer, (0, 0), sig_bg)
 
-        # ── 3. Crisp diffraction-limited in-focus presynaptic boutons (GT) ──
-        small_layer = np.zeros((ih, iw), dtype=np.float32)
-        med_layer = np.zeros((ih, iw), dtype=np.float32)
-
+        # 3. Crisp jewel-like diffraction-limited presynaptic boutons & axonal varicosities
+        small_layer = np.zeros((rh, rw), dtype=np.float32)
+        med_layer = np.zeros((rh, rw), dtype=np.float32)
         if self.puncta:
             p_arr = np.array(
                 [(e[0], e[1], e[2], e[3] if len(e) > 3 else 1.0) for e in self.puncta],
                 dtype=np.float32,
             )
-            pxs = p_arr[:, 0] * s
-            pys = p_arr[:, 1] * s
+            pxs = p_arr[:, 0] * rs
+            pys = p_arr[:, 1] * rs
             brs = p_arr[:, 2]
             szs = p_arr[:, 3]
 
-            # Add axonal en passant varicosities as crisp bright boutons
             v_pts = [
-                (vx * s, vy * s, 215.0, 1.15)
+                (vx * rs, vy * rs, 220.0, 0.96)
                 for n in self.neurons
                 for (vx, vy) in n.get("varicosities", [])
             ]
@@ -1999,427 +1826,574 @@ class NeuronSim(SimBase):
                 brs = np.concatenate([brs, v_arr[:, 2]])
                 szs = np.concatenate([szs, v_arr[:, 3]])
 
-            sig_sm = max(1.0, 0.52 * s)
-            sig_md = max(1.4, 0.78 * s)
-            gain_sm = float(2.0 * np.pi * sig_sm * sig_sm)
-            gain_md = float(2.0 * np.pi * sig_md * sig_md)
+            sig_sm = max(0.52, 0.38 * rs)
+            sig_md = max(0.76, 0.56 * rs)
+            gain_sm = float(2.0 * math.pi * sig_sm * sig_sm)
+            gain_md = float(2.0 * math.pi * sig_md * sig_md)
 
-            is_small = szs < 1.08
+            is_small = szs < 0.88
             if np.any(is_small):
-                self._splat_points(small_layer, pxs[is_small], pys[is_small],
-                                   brs[is_small] * gain_sm)
+                splat_points(small_layer, pxs[is_small], pys[is_small], brs[is_small] * gain_sm)
             if np.any(~is_small):
-                self._splat_points(med_layer, pxs[~is_small], pys[~is_small],
-                                   brs[~is_small] * gain_md)
+                splat_points(med_layer, pxs[~is_small], pys[~is_small], brs[~is_small] * gain_md)
 
         puncta_layer = (
-            cv2.GaussianBlur(small_layer, (0, 0), max(1.0, 0.52 * s))
-            + cv2.GaussianBlur(med_layer, (0, 0), max(1.4, 0.78 * s))
+            cv2.GaussianBlur(small_layer, (0, 0), max(0.52, 0.38 * rs))
+            + cv2.GaussianBlur(med_layer, (0, 0), max(0.76, 0.56 * rs))
         )
-
-        # Soft highlight compression preserving jewel-like bouton sparkle
-        puncta_layer = 255.0 * (1.0 - np.exp(-puncta_layer / 145.0)) * 1.22
+        puncta_layer = np.float32(250.0) * (
+            np.float32(1.0) - np.exp(-puncta_layer / np.float32(142.0))
+        ) * np.float32(1.20)
         img += puncta_layer
 
-        # ── 5. Subtle out-of-focus neuropil haze ──
-        haze = fast_blur(puncta_layer, 5.5 * s)
-        img += 0.06 * haze
+        # Subtle widefield neuropil haze + a few out-of-focus deep boutons
+        img += np.float32(0.05) * fast_blur(puncta_layer, 4.8 * rs)
+        for _ in range(12):
+            ox = float(rng.uniform(0, rw))
+            oy = float(rng.uniform(0, rh))
+            stamp_gaussian_spot(
+                img, ox, oy, float(rng.uniform(1.4, 2.3) * rs), float(rng.uniform(10.0, 22.0))
+            )
 
-        # A handful of very faint, small out-of-focus puncta from adjacent Z-planes
-        n_oof = int(rng.integers(10, 16))
-        for _ in range(n_oof):
-            ox = float(rng.uniform(0, iw))
-            oy = float(rng.uniform(0, ih))
-            sig_oof = float(rng.uniform(1.4, 2.4) * s)
-            amp_oof = float(rng.uniform(8.0, 18.0))
-            self._stamp_gaussian_spot(img, ox, oy, sig_oof, amp_oof, mode="add")
+        self._syn_base_f32 = np.clip(img, 0.0, 320.0).astype(np.float32)
 
-        return np.clip(img, 0.0, 255.0).astype(np.uint8)
-
-    # ── Modular Rig Optics Hooks ──
+    # ── Viewport-Direct Transmitted & Fluorescence Rendering ─────────────────
 
     def _crop_tx_field(self, arr: np.ndarray, tx_scale: int) -> tuple[np.ndarray, float, float, float]:
-        """Crop a full-world float32 physical field to viewport with _mirror_tile support."""
+        """Crop a full-world float32 physical field to viewport."""
         vb = self._viewport_bounds(snap_int=True)
         return self._crop_float_field(arr, scale=tx_scale), vb.scale, vb.x0, vb.y0
 
     def _render_transmitted_fields(self) -> OpticalPathField:
-        """Return viewport-space physical OpticalPathField with live axonal transport vesicles."""
-        tx_s = int(getattr(self, "_tx_scale", max(1, min(self.internal_scale, 2))))
-        opd, vp_scale, x0_w, y0_w = self._crop_tx_field(self._tx_opd_full, tx_s)
-        absorb, _, _, _ = self._crop_tx_field(self._tx_abs_full, tx_s)
-        scatter, _, _, _ = self._crop_tx_field(self._tx_scat_full, tx_s)
+        """Return viewport-space physical OpticalPathField with 3D Z-sectioning, live spines & vesicles."""
+        rs = self._render_scale
+        vb = self._viewport_bounds(snap_int=True)
+        vp_scale = float(vb.scale)
+        x0_w, y0_w = float(vb.x0), float(vb.y0)
+        sqrt_s = math.sqrt(max(vp_scale, 0.25))
 
-        # Overlay live gliding axonal/dendritic transport vesicles onto physical fields
-        vesicles = getattr(self, "_transport_vesicles", None)
-        if vesicles:
-            tracks = self._transport_tracks
-            out_h, out_w = opd.shape[:2]
-            for v in vesicles:
-                pts, cum, total_l = tracks[v["track"]]
-                sv = float(np.clip(v["s"], 0.0, total_l))
-                idx = int(np.searchsorted(cum, sv, side="right")) - 1
-                idx = max(0, min(idx, len(pts) - 2))
-                seg_d = max(float(cum[idx + 1] - cum[idx]), 1e-5)
-                frac = (sv - float(cum[idx])) / seg_d
-                wx = float(pts[idx, 0] + frac * (pts[idx + 1, 0] - pts[idx, 0]))
-                wy = float(pts[idx, 1] + frac * (pts[idx + 1, 1] - pts[idx, 1]))
-                vx = (wx - x0_w) * vp_scale
-                vy = (wy - y0_w) * vp_scale
-                if not (2.0 <= vx < out_w - 2.0 and 2.0 <= vy < out_h - 2.0):
-                    continue
-                r_px = max(0.85, float(v["r"]) * vp_scale)
-                sig_v = max(0.75, r_px * 0.65)
-                amp_v = float(v["amp"])
-                self._stamp_gaussian_spot(opd, vx, vy, sig_v, 0.24 * amp_v, mode="add")
-                self._stamp_gaussian_spot(
-                    absorb, vx, vy, sig_v,
-                    (0.05 if v["bright"] else 0.14) * amp_v, mode="add",
-                )
-                self._stamp_gaussian_spot(
-                    scatter, vx, vy, sig_v,
-                    (0.45 if v["bright"] else 0.28) * amp_v, mode="add",
-                )
+        # Crop Z-separated layers to viewport
+        astro_opd = self._crop_float_field(self._astro_opd, scale=rs)
+        astro_abs = self._crop_float_field(self._astro_abs, scale=rs)
+        astro_scat = self._crop_float_field(self._astro_scat, scale=rs)
 
+        neur_opd = self._crop_float_field(self._neurite_opd, scale=rs)
+        neur_abs = self._crop_float_field(self._neurite_abs, scale=rs)
+        neur_scat = self._crop_float_field(self._neurite_scat, scale=rs)
+
+        soma_dome = self._crop_float_field(self._soma_dome_opd, scale=rs)
+        soma_det = self._crop_float_field(self._soma_detail_opd, scale=rs)
+        soma_abs = self._crop_float_field(self._soma_abs, scale=rs)
+        soma_scat = self._crop_float_field(self._soma_scat, scale=rs)
+
+        # Fine 3D axial optical sectioning across coverslip astrocyte (-1.5 um),
+        # neurite (0.0 um), and upper soma/nucleolus (+0.25 um) planes
+        z_rel = float(self.focal_plane - self.tissue_z)
+        dz_astro = abs(z_rel - (-1.5))
+        dz_neur = abs(z_rel - 0.0)
+        dz_soma = abs(z_rel - 0.25)
+
+        if dz_astro > 0.35:
+            sig_a = min(3.2, 0.16 * (dz_astro - 0.35) * sqrt_s)
+            if sig_a >= 0.25:
+                astro_opd = fast_blur(astro_opd, sig_a)
+                astro_abs = fast_blur(astro_abs, sig_a)
+                astro_scat = fast_blur(astro_scat, sig_a)
+        if dz_neur > 0.35:
+            sig_n = min(3.2, 0.20 * (dz_neur - 0.35) * sqrt_s)
+            if sig_n >= 0.25:
+                neur_opd = fast_blur(neur_opd, sig_n)
+                neur_abs = fast_blur(neur_abs, sig_n)
+                neur_scat = fast_blur(neur_scat, sig_n)
+        if dz_soma > 0.45:
+            sig_s = min(3.2, 0.18 * (dz_soma - 0.45) * sqrt_s)
+            if sig_s >= 0.25:
+                soma_dome = fast_blur(soma_dome, sig_s)
+                soma_det = fast_blur(soma_det, sig_s)
+                soma_abs = fast_blur(soma_abs, sig_s)
+                soma_scat = fast_blur(soma_scat, sig_s)
+
+        # Seamless physical combination: astrocyte carpet underneath + union of soma domes & neurites + nuclear/nucleolar detail
+        opd = astro_opd + np.maximum(soma_dome, neur_opd) + soma_det
+        absorb = astro_abs + neur_abs + soma_abs
+        scatter = astro_scat + neur_scat + soma_scat
+
+        out_h, out_w = opd.shape[:2]
+
+        # Overlay live motile dendritic spines directly at viewport resolution (delicate in phase!)
+        neck_px = max(1, int(round(0.28 * vp_scale)))
+        for sp in self._spine_dynamic:
+            bx = (sp["bx"] - x0_w) * vp_scale
+            by = (sp["by"] - y0_w) * vp_scale
+            px = (sp["px"] - x0_w) * vp_scale
+            py = (sp["py"] - y0_w) * vp_scale
+            if not (2.0 <= px < out_w - 2.0 and 2.0 <= py < out_h - 2.0):
+                continue
+            ibx, iby = int(round(bx)), int(round(by))
+            ipx, ipy = int(round(px)), int(round(py))
+            cv2.line(opd, (ibx, iby), (ipx, ipy), 0.11, neck_px, cv2.LINE_AA)
+            cv2.line(absorb, (ibx, iby), (ipx, ipy), 0.05, neck_px, cv2.LINE_AA)
+            r_px = max(0.60, sp["head_r"] * 0.45 * vp_scale)
+            stamp_gaussian_spot(opd, px, py, r_px, 0.12, mode="add")
+            stamp_gaussian_spot(absorb, px, py, r_px, 0.06, mode="add")
+
+        # Overlay live bidirectional axonal/dendritic transport vesicles onto physical fields
+        for v in self._transport_vesicles:
+            wx, wy = self._vesicle_world_xy(v)
+            vx = (wx - x0_w) * vp_scale
+            vy = (wy - y0_w) * vp_scale
+            if not (2.0 <= vx < out_w - 2.0 and 2.0 <= vy < out_h - 2.0):
+                continue
+            r_px = max(0.85, float(v["r"]) * vp_scale)
+            sig_v = max(0.70, r_px * 0.62)
+            amp_v = float(v["amp"])
+            stamp_gaussian_spot(opd, vx, vy, sig_v, 0.26 * amp_v, mode="add")
+            stamp_gaussian_spot(
+                absorb, vx, vy, sig_v, (0.06 if v["bright"] else 0.16) * amp_v, mode="add"
+            )
+            stamp_gaussian_spot(
+                scatter, vx, vy, sig_v, (0.48 if v["bright"] else 0.30) * amp_v, mode="add"
+            )
+
+        np.maximum(opd, np.float32(0.0), out=opd)
+        np.maximum(absorb, np.float32(0.0), out=absorb)
+        np.maximum(scatter, np.float32(0.0), out=scatter)
         return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=vp_scale)
 
+    def _render_phase_viewport(self) -> np.ndarray:
+        """Render mode 0 (Zernike Phase-Contrast) natively from OpticalPathField."""
+        field = self._render_transmitted_fields()
+        # Use TransmittedOpticsEngine with noise_std=0.0 (pipeline adds sCMOS noise once)
+        # and defocus_um=0.0 (_apply_defocus handles coarse ZStage defocus consistently).
+        img = self._local_tx_engine.render(
+            field,
+            modality="phase",
+            defocus_um=0.0,
+            bg_level=self._transmitted_bg_level,
+            illumination_power=1.0,
+            exposure_scale=1.0,
+            noise_std=0.0,
+        )
+        return np.clip(img, 0.0, 255.0).astype(np.uint8)
+
+    def _render_map2_raw_viewport(self) -> np.ndarray:
+        """Render clean float32 MAP2-GFP / GCaMP6f photon field in viewport space (no dark floor)."""
+        rs = self._render_scale
+        vb = self._viewport_bounds(snap_int=True)
+        vp_scale = float(vb.scale)
+        x0_w, y0_w = float(vb.x0), float(vb.y0)
+
+        vp = self._crop_float_field(self._map2_base_f32, scale=rs)
+        out_h, out_w = vp.shape[:2]
+
+        base_dim = float(self._ca_base_dim) if self._calcium_enabled else 1.0
+        if abs(base_dim - 1.0) > 1e-4:
+            vp = vp * np.float32(base_dim)
+
+        # 1. Overlay live actin-motile dendritic spines (with Ca2+ brightening during parent bAP!)
+        neck_px = max(1, int(round(0.38 * vp_scale)))
+        for sp in self._spine_dynamic:
+            bx = (sp["bx"] - x0_w) * vp_scale
+            by = (sp["by"] - y0_w) * vp_scale
+            px = (sp["px"] - x0_w) * vp_scale
+            py = (sp["py"] - y0_w) * vp_scale
+            if not (2.0 <= px < out_w - 2.0 and 2.0 <= py < out_h - 2.0):
+                continue
+            ni = sp["ni"]
+            ca_boost = 0.0
+            if self._calcium_enabled and self._ca_levels[ni] > 0.05:
+                ca_boost = float(self._ca_levels[ni]) * math.exp(-sp["path_dist"] / 115.0) * 1.4
+            scale_b = sp["expr"] * (base_dim + ca_boost)
+            b_neck = (64.0 if sp["stype"] == "mushroom" else 48.0) * scale_b
+            b_head = (122.0 if sp["stype"] == "mushroom" else 92.0) * scale_b
+            cv2.line(
+                vp,
+                (int(round(bx)), int(round(by))),
+                (int(round(px)), int(round(py))),
+                float(b_neck),
+                neck_px,
+                cv2.LINE_AA,
+            )
+            stamp_gaussian_spot(vp, px, py, max(0.75, sp["head_r"] * 0.72 * vp_scale), b_head, mode="add")
+
+        # 2. Overlay GCaMP6f somatic flashes (preserving dark ovoid nucleus!) & propagating bAP dendritic waves
+        if self._calcium_enabled and np.any(self._ca_levels > 0.04):
+            ca_peak = float(self._ca_peak)
+            wave_layer = np.zeros((out_h, out_w), dtype=np.float32)
+            has_waves = False
+
+            for ni, neuron in enumerate(self.neurons):
+                level = float(self._ca_levels[ni])
+                if level < 0.04:
+                    continue
+                added = ca_peak * level
+
+                # Soma + hillock flash with strict dark ovoid nuclear exclusion!
+                cp = self._ca_soma_patches[ni]
+                vx0 = int(math.floor((cp["wx0"] - x0_w) * vp_scale))
+                vy0 = int(math.floor((cp["wy0"] - y0_w) * vp_scale))
+                vx1 = int(math.ceil((cp["wx1"] - x0_w) * vp_scale))
+                vy1 = int(math.ceil((cp["wy1"] - y0_w) * vp_scale))
+                if vx1 > 0 and vy1 > 0 and vx0 < out_w and vy0 < out_h:
+                    pw = max(1, vx1 - vx0)
+                    ph = max(1, vy1 - vy0)
+                    pat = cp["patch"]
+                    if pat.shape != (ph, pw):
+                        interp = cv2.INTER_AREA if pat.shape[0] > ph else cv2.INTER_LINEAR
+                        pat_vp = cv2.resize(pat, (pw, ph), interpolation=interp)
+                    else:
+                        pat_vp = pat
+                    # Clip intersection against viewport bounds
+                    sx0 = max(0, -vx0)
+                    sy0 = max(0, -vy0)
+                    dx0 = max(0, vx0)
+                    dy0 = max(0, vy0)
+                    dx1 = min(out_w, vx1)
+                    dy1 = min(out_h, vy1)
+                    sx1 = sx0 + (dx1 - dx0)
+                    sy1 = sy0 + (dy1 - dy0)
+                    if dx1 > dx0 and dy1 > dy0:
+                        vp[dy0:dy1, dx0:dx1] += np.float32(added * 0.62) * pat_vp[sy0:sy1, sx0:sx1]
+
+                # True path-distance propagating bAP dendritic Ca2+ wave!
+                waves = self._ca_waves[ni]
+                if not waves:
+                    ca_age = max(0.0, float(self._ca_time - self._ca_last_fire[ni]))
+                    waves = [(self._ca_last_fire[ni], level)] if ca_age < 8.0 else []
+                if not waves:
+                    continue
+
+                sr_min = neuron["soma_r"] * 0.95
+                seg_dists = neuron.get("seg_dist", [])
+                for si, (x0s, y0s, x1s, y1s, w, is_dend) in enumerate(neuron["segments"]):
+                    if not is_dend:
+                        continue
+                    d_path = seg_dists[si] if si < len(seg_dists) else math.hypot(
+                        0.5 * (x0s + x1s) - neuron["soma_x"], 0.5 * (y0s + y1s) - neuron["soma_y"]
+                    )
+                    if d_path < sr_min * 0.7:
+                        continue
+                    # Sum contributions of recent action-potential bAP wavefronts
+                    w_env = 0.0
+                    for t_fire, w_amp in waves:
+                        age = max(0.0, float(self._ca_time - t_fire))
+                        front = 22.0 + 68.0 * age
+                        # Smooth advancing front + exponential dendritic attenuation
+                        f_sig = 1.0 / (1.0 + math.exp((d_path - front) / 14.0))
+                        # Localized propagating crest boosts visibility of the traveling wave!
+                        crest = 1.0 + 0.55 * math.exp(-0.5 * ((d_path - (front - 18.0)) / 24.0) ** 2)
+                        t_dec = math.exp(-age * max(0.22, self._ca_decay * 0.85))
+                        w_env = max(w_env, w_amp * f_sig * crest * t_dec)
+                    atten = math.exp(-d_path / 120.0) * w_env
+                    if atten < 0.04:
+                        continue
+                    flat_idx = self._segment_idx[(ni, si)]
+                    pts_w, _, _ = self._curved_paths[flat_idx]
+                    pts_vp = np.empty_like(pts_w)
+                    pts_vp[:, 0] = (pts_w[:, 0] - x0_w) * vp_scale
+                    pts_vp[:, 1] = (pts_w[:, 1] - y0_w) * vp_scale
+                    if (
+                        pts_vp[:, 0].max() < -6
+                        or pts_vp[:, 0].min() > out_w + 6
+                        or pts_vp[:, 1].max() < -6
+                        or pts_vp[:, 1].min() > out_h + 6
+                    ):
+                        continue
+                    seg_bright = min(215.0, ca_peak * atten * 0.68)
+                    thick = max(1, int(round(w * 0.98 * vp_scale)))
+                    cv2.polylines(
+                        wave_layer,
+                        [np.rint(pts_vp).astype(np.int32).reshape(-1, 1, 2)],
+                        False,
+                        float(seg_bright),
+                        thick,
+                        cv2.LINE_AA,
+                    )
+                    has_waves = True
+
+            if has_waves:
+                vp += fast_blur(wave_layer, max(0.5, 0.55 * math.sqrt(vp_scale)))
+
+        # Soft-knee photographic compression preserves 3D soma & ovoid nuclear shading even at peak burst!
+        knee = np.float32(182.0)
+        headroom = np.float32(62.0)
+        over = np.maximum(vp - knee, np.float32(0.0))
+        vp = np.where(vp > knee, knee + headroom * np.tanh(over / headroom), vp)
+        return np.clip(vp, 0.0, 255.0).astype(np.float32)
+
+    def _render_syn_raw_viewport(self) -> np.ndarray:
+        """Render clean float32 synaptophysin photon field with live trafficking vesicles."""
+        rs = self._render_scale
+        vb = self._viewport_bounds(snap_int=True)
+        vp_scale = float(vb.scale)
+        x0_w, y0_w = float(vb.x0), float(vb.y0)
+
+        vp = self._crop_float_field(self._syn_base_f32, scale=rs)
+        out_h, out_w = vp.shape[:2]
+
+        # Subtle activity-dependent presynaptic vesicle-pool sparkle during Ca2+ firing
+        if self._calcium_enabled and np.any(self._ca_levels > 0.25):
+            for idx_p, ni in enumerate(self._puncta_owner):
+                if ni < 0 or self._ca_levels[ni] <= 0.25:
+                    continue
+                px, py, br, sz = self.puncta[idx_p]
+                vx = (px - x0_w) * vp_scale
+                vy = (py - y0_w) * vp_scale
+                if 2.0 <= vx < out_w - 2.0 and 2.0 <= vy < out_h - 2.0:
+                    amp = float(self._ca_levels[ni]) * 0.28 * br
+                    stamp_gaussian_spot(vp, vx, vy, max(0.75, 0.65 * sz * vp_scale), amp, mode="add")
+
+        # Live bidirectional trafficking synaptophysin vesicle transport packets (STVs)!
+        for v in self._transport_vesicles:
+            wx, wy = self._vesicle_world_xy(v)
+            vx = (wx - x0_w) * vp_scale
+            vy = (wy - y0_w) * vp_scale
+            if not (2.0 <= vx < out_w - 2.0 and 2.0 <= vy < out_h - 2.0):
+                continue
+            r_px = max(0.80, float(v["r"]) * vp_scale)
+            # Moving vesicles shine crisply as bright trafficking magenta puncta
+            amp = float(v["amp"]) * (135.0 if v["bright"] else 92.0)
+            stamp_gaussian_spot(vp, vx, vy, max(0.72, r_px * 0.68), amp, mode="add")
+
+        return np.clip(vp, 0.0, 255.0).astype(np.float32)
+
+    def _spectral_state_key(self) -> tuple:
+        return super()._spectral_state_key() + (int(self._state_version),)
+
     def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
-        """Render clean float32 viewport photon field without baked dark pedestal or noise."""
-        if mode_id in (1, 2):
-            saved_mode = self.mode
-            try:
-                self.mode = mode_id
-                full = self._render_for_mode(mode_id)
-                vp = self._crop_fov(full)
-            finally:
-                self.mode = saved_mode
-            if vp.ndim == 3:
-                vp = cv2.cvtColor(vp, cv2.COLOR_BGR2GRAY)
-            floor = np.float32(2.8 if mode_id == 1 else 3.0)
-            return np.maximum(vp.astype(np.float32) - floor, np.float32(0.0))
+        """Render clean float32 viewport photon field without baked pedestal or noise."""
+        if mode_id == 1:
+            return self._render_map2_raw_viewport()
+        if mode_id == 2:
+            return self._render_syn_raw_viewport()
         return super()._render_raw_fluo_channel(mode_id)
 
-    # ── Pipeline & Runtime Rendering ──
-
-    def _render_for_mode(self, mode):
-        if mode == 0:
-            return self._bf_full
-        elif mode == 1:
-            if self._calcium_enabled:
-                if (self._map2_dimmed_cache is None
-                        or self._map2_dimmed_factor != self._ca_base_dim):
-                    if self._ca_base_dim < 1.0:
-                        self._map2_dimmed_cache = np.clip(
-                            self._map2_full.astype(np.float32) * self._ca_base_dim,
-                            0, 255,
-                        ).astype(np.uint8)
-                    else:
-                        self._map2_dimmed_cache = self._map2_full
-                    self._map2_dimmed_factor = self._ca_base_dim
-                full = self._map2_dimmed_cache
-                if np.any(self._ca_levels > 0.05):
-                    full = self._overlay_calcium(full)
-                return full
-            return self._map2_full
-        elif mode == 2:
-            return self._syn_full
-        elif mode in self._extra_channels:
+    def _render_for_mode(self, mode: int):
+        """Render active channel directly into viewport space."""
+        if mode in self._extra_channels:
+            self._last_was_direct_vp = False
             ch = self._extra_channels[mode]
             if ch.get("image") is not None:
                 return ch["image"]
-            elif ch.get("render_fn"):
+            if ch.get("render_fn"):
                 return ch["render_fn"]()
-            return self._bf_full
-        return self._bf_full
+            self._last_was_direct_vp = True
+            return self._render_phase_viewport()
 
-    def _crop_fov(self, full):
-        """Crop FOV and overlay live axonal/dendritic vesicle transport at viewport res."""
-        vp = super()._crop_fov(full)
-        vesicles = getattr(self, "_transport_vesicles", None)
-        if not vesicles or self.mode not in (0, 2):
-            return vp
-        tracks = self._transport_tracks
-        out_h, out_w = vp.shape[:2]
-        obj = self.current_objectiv
-        fov_world = float(self._FOV_MAP.get(obj, min(512, self.width)))
-        s = self.internal_scale
-        fov_int = int(fov_world * s)
-        cx_world = int(self.camera_offset[0] + self._drift_accumulator[0]) + out_w // 2
-        cy_world = int(self.camera_offset[1] + self._drift_accumulator[1]) + out_h // 2
-        half = fov_int // 2
-        x0_int = max(0, min(int(cx_world * s) - half, self._iw - fov_int))
-        y0_int = max(0, min(int(cy_world * s) - half, self._ih - fov_int))
-        x0_w = x0_int / float(s)
-        y0_w = y0_int / float(s)
-        px_per_w = float(out_w) / fov_world
+        self._last_was_direct_vp = True
+        if mode == 0:
+            return self._render_phase_viewport()
+        if mode == 1:
+            raw = self._render_map2_raw_viewport()
+            return np.clip(raw + np.float32(2.6), 0.0, 255.0).astype(np.uint8)
+        if mode == 2:
+            raw = self._render_syn_raw_viewport()
+            return np.clip(raw + np.float32(2.4), 0.0, 255.0).astype(np.uint8)
+        return self._render_phase_viewport()
 
-        canvas = vp.astype(np.float32) if vp.ndim == 2 else vp[:, :, 0].astype(np.float32)
-        for v in vesicles:
-            pts, cum, total_l = tracks[v["track"]]
-            sv = float(np.clip(v["s"], 0.0, total_l))
-            idx = int(np.searchsorted(cum, sv, side="right")) - 1
-            idx = max(0, min(idx, len(pts) - 2))
-            seg_d = max(float(cum[idx + 1] - cum[idx]), 1e-5)
-            frac = (sv - float(cum[idx])) / seg_d
-            wx = float(pts[idx, 0] + frac * (pts[idx + 1, 0] - pts[idx, 0]))
-            wy = float(pts[idx, 1] + frac * (pts[idx + 1, 1] - pts[idx, 1]))
-            vx = (wx - x0_w) * px_per_w
-            vy = (wy - y0_w) * px_per_w
-            if not (2.0 <= vx < out_w - 2.0 and 2.0 <= vy < out_h - 2.0):
-                continue
-            r_px = max(0.85, float(v["r"]) * px_per_w)
-            if self.mode == 0:
-                # Tiny gliding bright-refractile or phase-dark axonal/dendritic vesicle puncta
-                amp = float(v["amp"]) * (36.0 if v["bright"] else -38.0)
-                self._stamp_gaussian_spot(canvas, vx, vy, max(0.75, r_px * 0.65), amp, mode="add")
-            elif self.mode == 2:
-                # Subtle trafficking synaptic vesicle packet along neurites
-                amp = float(v["amp"]) * 52.0
-                self._stamp_gaussian_spot(canvas, vx, vy, max(0.85, r_px * 0.72), amp, mode="add")
+    def _crop_fov(self, full: np.ndarray) -> np.ndarray:
+        """Return directly when _render_for_mode already rendered viewport pixels."""
+        return full if self._last_was_direct_vp else super()._crop_fov(full)
 
-        out_u8 = np.clip(canvas, 0.0, 255.0).astype(np.uint8)
-        return cv2.merge([out_u8, out_u8, out_u8]) if vp.ndim == 3 else out_u8
-
-    def _apply_pipeline(self, viewport: np.ndarray,
-                        exposure: float) -> np.ndarray:
-        """Apply OpticalPipeline (PSF, modality, STED, AO, chromatic, vignette,
-        bleaching) followed by fast realistic sCMOS shot + read noise.
-        """
+    def _apply_pipeline(self, viewport: np.ndarray, exposure: float) -> np.ndarray:
+        """Apply OpticalPipeline + fast sCMOS shot & read noise."""
         out = super()._apply_pipeline(viewport, exposure)
-
         if not np.any(out):
             return out
-
         mode = self.mode
         if mode in self._cam_noise_params:
             read_std, photon_k, offset = self._cam_noise_params[mode]
             rng = self._cam_rng[mode]
             exp_factor = max(float(exposure) / 50.0, 0.1)
-            eff_photon_k = photon_k / float(np.sqrt(exp_factor))
+            eff_photon_k = photon_k / math.sqrt(exp_factor)
 
             f = out.astype(np.float32)
             if offset > 0.0:
-                f += offset
+                f += np.float32(offset)
             noise = rng.standard_normal(f.shape, dtype=np.float32)
-            f += noise * (read_std + eff_photon_k * np.sqrt(np.maximum(f, 0.0)))
+            f += noise * (np.float32(read_std) + np.float32(eff_photon_k) * np.sqrt(np.maximum(f, 0.0)))
             out = np.clip(f, 0.0, 255.0).astype(np.uint8)
         return out
 
-    def _handle_mask(self, mask):
-        """Map SLM mask to world coordinates and apply ChR2 stimulation."""
-        if np.any(mask):
-            self._slm_mask = self._map_slm_to_world(mask)
-        else:
-            self._slm_mask = None
-        if self._slm_mask is not None and self._calcium_enabled:
-            self._apply_slm_stimulation()
-
-    def _auto_step_tick(self):
-        """Auto-step only when calcium is enabled."""
-        if self.auto_step and self._calcium_enabled:
-            self._snap_counter_auto += 1
-            if self._snap_counter_auto >= self.snaps_per_step:
-                self._snap_counter_auto = 0
-                self.step()
-
     def _apply_exposure(self, viewport, exposure, intensity):
-        """Scale signal linearly by exposure time and illumination intensity.
-
-        At default exposure=50.0 and intensity=1.0, scale=1.0 (identity).
-        """
         scale = max(0.0, (float(exposure) / 50.0) * float(intensity))
         if abs(scale - 1.0) < 1e-6:
             return viewport
         if scale <= 0.0:
             return np.zeros_like(viewport)
-        return np.clip(
-            viewport.astype(np.float32) * np.float32(scale), 0.0, 255.0
-        ).astype(np.uint8)
+        return np.clip(viewport.astype(np.float32) * np.float32(scale), 0.0, 255.0).astype(
+            np.uint8
+        )
 
-    def _overlay_calcium(self, base_map2):
-        """Add realistic GCaMP6f calcium transient glow to MAP2 image (non-destructive).
+    def _auto_step_tick(self):
+        if self.auto_step:
+            self._snap_counter_auto += 1
+            if self._snap_counter_auto >= self.snaps_per_step:
+                self._snap_counter_auto = 0
+                self.step()
 
-        Active neurons brighten smoothly across their exact cached 3D concave
-        soma + conical dendritic hillock profile (preserving the subtle darker
-        ovoid nuclear exclusion shadow and organic cytoplasmic mottling) plus
-        back-propagating calcium along curved proximal dendrites, with soft-knee
-        highlight compression so firing somata glow luminously without clipping
-        into flat neon blobs.
-        """
-        s = self.internal_scale
-        img = base_map2.astype(np.float32)
-        tex_mod = getattr(self, "_map2_tex_mod", None)
+    # ── Electrophysiology, Synaptic Network, SLM ChR2, Perfusion & Transport ─
 
-        for i, neuron in enumerate(self.neurons):
-            level = float(self._ca_levels[i])
-            if level < 0.05:
-                continue
-
-            added = float(self._ca_peak * level)
-            sf = self._soma_fields[i]
-            x0, y0, x1, y1 = sf["x0"], sf["y0"], sf["x1"], sf["y1"]
-
-            # 1. Unified 3D soma + conical hillock calcium flash with clear GCaMP6f-NES nuclear shadow
-            cyto_3d = sf["dome"] * (np.float32(1.0) + np.float32(0.24) * sf["peri_ring"])
-            nuc_soft = fast_blur(sf["nuc_3d"], 0.32 * s)
-            soma_sig = cyto_3d * (np.float32(1.0) - np.float32(0.70) * nuc_soft)
-            if tex_mod is not None:
-                soma_sig = soma_sig * tex_mod[y0:y1, x0:x1]
-            halo_blur = fast_blur(soma_sig, 2.2 * s) * (np.float32(1.0) - np.float32(0.60) * nuc_soft)
-
-            # Soft-knee photographic compression keeps 3D soma & ovoid nuclear shading
-            # crisp and legible even at peak GCaMP6f firing under 1.15x movie gain!
-            roi = img[y0:y1, x0:x1] + np.float32(added * 0.56) * (soma_sig + np.float32(0.14) * halo_blur)
-            over = np.maximum(roi - np.float32(148.0), np.float32(0.0))
-            img[y0:y1, x0:x1] = np.where(
-                roi > np.float32(148.0),
-                np.float32(148.0) + np.float32(48.0) * np.tanh(over / np.float32(48.0)),
-                roi,
-            )
-
-            # 2. Propagating back-propagating action potential (bAP) dendritic calcium wave
-            soma_wx = neuron["soma_x"]
-            soma_wy = neuron["soma_y"]
-            decay_length = 82.0
-            ca_age = max(0.0, float(self._ca_time - self._ca_last_fire[i]))
-            wave_front = 26.0 + 52.0 * ca_age
-
-            for si, (x0s, y0s, x1s, y1s, w, is_dend) in enumerate(neuron["segments"]):
-                if not is_dend:
-                    continue
-                mid_x = 0.5 * (x0s + x1s)
-                mid_y = 0.5 * (y0s + y1s)
-                dist = float(np.hypot(mid_x - soma_wx, mid_y - soma_wy))
-                if dist < neuron["soma_r"] * 1.12:
-                    continue
-                # Smooth propagating wavefront envelope along dendritic arbor
-                wave_env = 1.0 / (1.0 + np.exp((dist - wave_front) / 16.0))
-                atten = float(np.exp(-dist / decay_length) * wave_env)
-                if atten < 0.05:
-                    continue
-                shaft_ramp = float(np.clip((dist - neuron["soma_r"] * 1.12) / 16.0, 0.25, 1.0))
-                seg_bright = min(220.0, added * atten * 0.60 * shaft_ramp)
-                thickness = max(2, int(round(w * 1.05 * s)))
-                scaled, _, _ = self._curved_pts_internal(i, si)
-                bx0 = max(0, int(scaled[:, 0, 0].min()) - thickness - 3)
-                bx1 = min(self._iw, int(scaled[:, 0, 0].max()) + thickness + 4)
-                by0 = max(0, int(scaled[:, 0, 1].min()) - thickness - 3)
-                by1 = min(self._ih, int(scaled[:, 0, 1].max()) + thickness + 4)
-                if bx1 > bx0 and by1 > by0:
-                    local_pts = scaled.copy()
-                    local_pts[:, 0, 0] -= bx0
-                    local_pts[:, 0, 1] -= by0
-                    seg_patch = np.zeros((by1 - by0, bx1 - bx0), dtype=np.float32)
-                    cv2.polylines(seg_patch, [local_pts], False,
-                                  seg_bright, thickness, cv2.LINE_AA)
-                    seg_patch = fast_blur(seg_patch, 0.35 * s)
-                    roi_s = img[by0:by1, bx0:bx1] + seg_patch
-                    over_s = np.maximum(roi_s - np.float32(195.0), np.float32(0.0))
-                    img[by0:by1, bx0:bx1] = np.where(
-                        roi_s > np.float32(195.0),
-                        np.float32(195.0) + np.float32(52.0) * np.tanh(over_s / np.float32(52.0)),
-                        roi_s,
-                    )
-
-        return np.clip(img, 0.0, 255.0).astype(np.uint8)
-
-    # ── Calcium, Synaptic Connectivity, Drugs, Optogenetics ──
-
-    def enable_calcium_activity(self, frequency=0.08, decay_rate=0.45,
-                                peak_intensity=220, spread_radius=25,
-                                base_dim=0.30):
-        """Enable GCaMP-like calcium transients (visible in MAP2 channel)."""
+    def enable_calcium_activity(
+        self,
+        frequency: float = 0.075,
+        decay_rate: float = 0.34,
+        peak_intensity: float = 235,
+        spread_radius: float = 36,
+        base_dim: float = 0.76,
+    ):
+        """Enable / reconfigure biophysical LIF spiking & GCaMP6f Ca2+ dynamics."""
         self._calcium_enabled = True
-        self._ca_frequency = frequency
-        self._ca_decay = decay_rate
-        self._ca_peak = peak_intensity
-        self._ca_spread = spread_radius
-        self._ca_base_dim = max(0.05, min(1.0, base_dim))
+        self._ca_frequency = float(frequency)
+        self._ca_decay = float(decay_rate)
+        self._ca_peak = float(peak_intensity)
+        self._ca_spread = float(spread_radius)
+        self._ca_base_dim = max(0.05, min(1.0, float(base_dim)))
         self._ca_levels = np.zeros(self.n_neurons, dtype=np.float64)
-        self._ca_time = 0
+        self._ca_time = 0.0
         self._ca_fire_log = []
+        self._ca_last_fire = np.full(self.n_neurons, -100.0, dtype=np.float64)
+        self._ca_waves: list[list[tuple[float, float]]] = [[] for _ in range(self.n_neurons)]
         self._ca_rng = np.random.default_rng(self._seed + 5000)
-        self._map2_dimmed_cache = None
 
-    def enable_synaptic_connections(self, connection_prob=0.3, max_distance=200,
-                                    weight=0.6, delay=1,
-                                    inhibitory_fraction=0.0,
-                                    refractory=3.0):
-        """Enable distance-dependent synaptic connectivity between neurons."""
-        self._synaptic_refractory = refractory
+        # LIF + AHP + synaptic conductance state
+        self._v_mem = self._ca_rng.uniform(-66.5, -58.5, size=self.n_neurons).astype(np.float64)
+        self._w_ahp = np.zeros(self.n_neurons, dtype=np.float64)
+        self._g_exc = np.zeros(self.n_neurons, dtype=np.float64)
+        self._g_inh = np.zeros(self.n_neurons, dtype=np.float64)
+        self._state_version += 1
+
+    def enable_synaptic_connections(
+        self,
+        connection_prob: float = 0.58,
+        max_distance: float = 295,
+        weight: float = 0.75,
+        delay: int = 1,
+        inhibitory_fraction: float = 0.22,
+        refractory: float = 3.0,
+    ):
+        """Build distance-dependent excitatory/inhibitory synaptic network."""
+        self._synaptic_refractory = float(refractory)
         self._synaptic_enabled = True
-        self._synaptic_delay = max(0, delay)
+        self._synaptic_delay = max(0, int(delay))
         self._synaptic_adj = {i: [] for i in range(self.n_neurons)}
         self._synaptic_queue = []
 
         conn_rng = np.random.default_rng(self._seed + 9000)
 
+        # Assign ~inhibitory_fraction of neurons as GABAergic interneurons (stellate cells only
+        # when available so pyramidal neurons remain glutamatergic excitatory!)
+        n_inh = int(round(self.n_neurons * float(inhibitory_fraction)))
+        stellate_ids = [i for i, n in enumerate(self.neurons) if n["type"] == "stellate"]
+        bipolar_ids = [i for i, n in enumerate(self.neurons) if n["type"] == "bipolar"]
+        conn_rng.shuffle(stellate_ids)
+        conn_rng.shuffle(bipolar_ids)
+        inh_pool = stellate_ids + bipolar_ids
+        inh_set = set(inh_pool[: min(n_inh, len(inh_pool))])
+        for i, n in enumerate(self.neurons):
+            n["inhibitory"] = i in inh_set
+
         for i in range(self.n_neurons):
             si = self.neurons[i]
+            is_inh = si["inhibitory"]
             for j in range(self.n_neurons):
                 if i == j:
                     continue
                 sj = self.neurons[j]
-                dist = np.hypot(si["soma_x"] - sj["soma_x"],
-                                si["soma_y"] - sj["soma_y"])
+                dist = math.hypot(si["soma_x"] - sj["soma_x"], si["soma_y"] - sj["soma_y"])
                 if dist > max_distance:
                     continue
                 dist_factor = 1.0 - (dist / max_distance) ** 2
-                if conn_rng.random() < connection_prob * dist_factor:
-                    w = weight
-                    if inhibitory_fraction > 0 and conn_rng.random() < inhibitory_fraction:
-                        w = -weight * 0.5
-                    self._synaptic_adj[i].append((j, w))
+                if conn_rng.random() < connection_prob * max(0.25, dist_factor):
+                    w = -abs(weight) * 0.65 if is_inh else abs(weight)
+                    self._synaptic_adj[i].append((j, float(w)))
 
-        total = sum(len(v) for v in self._synaptic_adj.values())
-        self._n_synapses = total
+            # Guarantee every excitatory neuron with neighbors has >=1 outgoing excitatory synapse
+            if not is_inh and not self._synaptic_adj[i] and self.n_neurons > 1:
+                dists = [
+                    (math.hypot(si["soma_x"] - self.neurons[j]["soma_x"], si["soma_y"] - self.neurons[j]["soma_y"]), j)
+                    for j in range(self.n_neurons)
+                    if j != i
+                ]
+                dists.sort()
+                if dists and dists[0][0] <= max_distance * 1.45:
+                    self._synaptic_adj[i].append((dists[0][1], float(abs(weight))))
+
+        self._n_synapses = sum(len(v) for v in self._synaptic_adj.values())
 
     def get_connectivity_ground_truth(self):
-        """Return connectivity graph for ground truth."""
+        """Return synaptic connectivity graph & E/I identities for ground truth."""
         if not self._synaptic_enabled:
             return {"enabled": False}
-
-        adj = {}
-        for pre, posts in self._synaptic_adj.items():
-            if posts:
-                adj[pre] = [(post, round(w, 2)) for post, w in posts]
-
+        adj = {
+            pre: [(post, round(w, 2)) for post, w in posts]
+            for pre, posts in self._synaptic_adj.items()
+            if posts
+        }
         return {
             "enabled": True,
             "n_neurons": self.n_neurons,
             "n_synapses": self._n_synapses,
             "delay_steps": self._synaptic_delay,
+            "inhibitory_neurons": [i for i, n in enumerate(self.neurons) if n.get("inhibitory")],
             "adjacency": adj,
         }
 
-    def apply_drug(self, drug_name, onset_rate=None):
-        """Apply a neuroactive drug that modifies calcium activity."""
+    def apply_drug(self, drug_name: str, onset_rate: float | None = None):
+        """Apply a neuroactive drug ('ttx', 'bicuculline', 'glutamate', 'gabazine', 'kcl')."""
         drug_name = drug_name.lower()
         if drug_name not in self._drug_profiles:
-            raise ValueError(f"Unknown drug: {drug_name}. "
-                             f"Available: {list(self._drug_profiles.keys())}")
+            raise ValueError(
+                f"Unknown drug: {drug_name}. Available: {list(self._drug_profiles.keys())}"
+            )
         self._drug_active = True
         self._drug_name = drug_name
         self._drug_washing_out = False
         if onset_rate is not None:
-            self._drug_profiles[drug_name]["onset_rate"] = onset_rate
+            self._drug_profiles[drug_name]["onset_rate"] = float(onset_rate)
 
-    def remove_drug(self, washout_rate=None):
-        """Remove drug (washout)."""
+    def remove_drug(self, washout_rate: float | None = None):
+        """Initiate drug washout back to baseline."""
         if not self._drug_active:
             return
         self._drug_washing_out = True
         if washout_rate is not None and self._drug_name:
-            self._drug_profiles[self._drug_name]["washout_rate"] = washout_rate
+            self._drug_profiles[self._drug_name]["washout_rate"] = float(washout_rate)
+
+    def _read_perfusion(self) -> None:
+        """Sync Perfusion state device -> reversible TTX / Bicuculline / Wash / Fix pharmacology."""
+        perf = self.state_devices.get("Perfusion")
+        if not isinstance(perf, dict):
+            return
+        label = str(perf.get("label") or perf.get("Label") or "Off")
+        low = label.lower()
+        before = (self._perfusion_prev_label or "").lower()
+        self._perfusion_prev_label = label
+
+        self._fixed = low == "fix"
+        if self._fixed:
+            return
+
+        drug_map = {"drug": "ttx", "drug_b": "bicuculline"}
+        if low in drug_map:
+            target_drug = drug_map[low]
+            if not (self._drug_active and self._drug_name == target_drug and not self._drug_washing_out):
+                self.apply_drug(target_drug)
+        elif low == "wash":
+            self.remove_drug(washout_rate=0.35)
+        elif low == "off" and before in ("drug", "drug_b"):
+            self.remove_drug(washout_rate=0.30)
+        elif before in ("drug", "drug_b") and low not in drug_map:
+            self.remove_drug(washout_rate=0.28)
 
     def _update_drug_effect(self, dt: float = 1.0):
-        """Update drug effect level (gradual onset/washout, dt-scaled)."""
-        if not self._drug_active:
+        """Update drug concentration/effect level with dt-scaled exponential onset/washout."""
+        if not self._drug_active or not self._drug_name:
             return
         profile = self._drug_profiles[self._drug_name]
         if self._drug_washing_out:
-            self._drug_effect -= profile["washout_rate"] * dt
-            if self._drug_effect <= 0:
+            self._drug_effect = max(0.0, self._drug_effect - profile["washout_rate"] * dt)
+            if self._drug_effect <= 1e-4:
                 self._drug_effect = 0.0
                 self._drug_active = False
                 self._drug_name = None
@@ -2427,155 +2401,346 @@ class NeuronSim(SimBase):
         else:
             target = profile["target_effect"]
             self._drug_effect += profile["onset_rate"] * (target - self._drug_effect) * dt
+            self._drug_effect = min(1.0, self._drug_effect)
 
     def _temp_rate_factor(self) -> float:
-        """Temperature-dependent rate factor for neural dynamics (Q10 ~ 2.5)."""
-        return self._temp_q10_factor(q10=2.5)
+        """Temperature-dependent Q10 rate multiplier (~2.4 at 37 °C)."""
+        return self._temp_q10_factor(q10=2.4)
+
+    def _drug_blocks(self) -> tuple[float, float, float, float]:
+        """Return (ttx_block, gaba_block, exc_boost, firing_mult_eff)."""
+        if not (self._drug_active and self._drug_name and self._drug_effect > 1e-4):
+            return 0.0, 0.0, 0.0, 1.0
+        p = self._drug_profiles[self._drug_name]
+        e = float(self._drug_effect)
+        ttx_b = p.get("ttx_block", 0.0) * e
+        gaba_b = p.get("gaba_block", 0.0) * e
+        exc_b = p.get("exc_boost", 0.0) * e
+        f_mult = 1.0 + (p.get("firing_mult", 1.0) - 1.0) * e
+        return ttx_b, gaba_b, exc_b, max(0.0, f_mult)
+
+    def _trigger_spike(self, idx: int, *, amp: float = 1.0, is_optogenetic: bool = False):
+        """Record an action potential on neuron idx, launch bAP Ca2+ wave, enqueue synapses."""
+        self._v_mem[idx] = -70.0
+        self._w_ahp[idx] = min(18.0, self._w_ahp[idx] + (3.2 if is_optogenetic else 4.2))
+        self._ca_levels[idx] = float(np.clip(self._ca_levels[idx] + 0.92 * amp, 0.0, 1.32))
+        self._ca_last_fire[idx] = self._ca_time
+        self._ca_fire_log.append((round(float(self._ca_time), 3), int(idx)))
+        self._ca_waves[idx].append((float(self._ca_time), float(amp)))
+        if len(self._ca_waves[idx]) > 6:
+            self._ca_waves[idx] = self._ca_waves[idx][-6:]
+
+        if self._synaptic_enabled:
+            ttx_b, gaba_b, _, _ = self._drug_blocks()
+            if ttx_b < 0.72:
+                rel_scale = max(0.0, 1.0 - ttx_b) * (1.42 if is_optogenetic else 1.0)
+                for post, w in self._synaptic_adj.get(idx, []):
+                    w_eff = w * rel_scale
+                    if w_eff < 0.0:
+                        w_eff *= max(0.0, 1.0 - gaba_b)
+                    if abs(w_eff) > 0.02:
+                        delivery_t = self._ca_time + max(0.5, float(self._synaptic_delay))
+                        self._synaptic_queue.append((delivery_t, post, w_eff))
+
+    def _map_mask_to_world_bool(self, mask: np.ndarray) -> np.ndarray:
+        """Convert viewport-space or world-space SLM mask to (height, width) bool."""
+        arr = np.asarray(mask)
+        if arr.ndim == 3:
+            arr = arr.mean(axis=-1)
+        if arr.shape == (self.height, self.width):
+            return arr > 0
+        mapped = self._map_slm_to_world(arr)
+        return np.asarray(mapped) > 0
+
+    def _is_neuron_illuminated(self, idx: int) -> bool:
+        """Check whether SLM light falls on neuron soma or proximal hillock."""
+        if self._slm_mask is None:
+            return False
+        n = self.neurons[idx]
+        sx, sy = int(round(n["soma_x"])), int(round(n["soma_y"]))
+        r = max(3, int(round(n["soma_r"] * 0.75)))
+        x0 = max(0, sx - r)
+        x1 = min(self.width, sx + r + 1)
+        y0 = max(0, sy - r)
+        y1 = min(self.height, sy + r + 1)
+        if x1 <= x0 or y1 <= y0:
+            return False
+        return bool(np.any(self._slm_mask[y0:y1, x0:x1]))
+
+    def _handle_mask(self, mask):
+        """Map SLM mask to world coordinates and deliver ChR2 optogenetic depolarization."""
+        if mask is not None and np.any(mask):
+            self._slm_mask = self._map_mask_to_world_bool(mask)
+        else:
+            self._slm_mask = None
+        if self._slm_mask is not None and self._calcium_enabled and not self._fixed:
+            self._apply_slm_stimulation()
+            self._state_version += 1
+
+    def apply_slm_mask(self, mask: np.ndarray) -> None:
+        """Apply an SLM ChR2 stimulation mask directly (convenience helper)."""
+        self._handle_mask(mask)
 
     def _apply_slm_stimulation(self):
-        """ChR2 optogenetic stimulation: illuminated neurons fire."""
-        if self._slm_mask is None or not self._calcium_enabled:
+        """ChR2 optogenetic stimulation: illuminated neurons immediately depolarize & fire."""
+        if self._slm_mask is None or not self._calcium_enabled or self._fixed:
+            return
+        self._read_perfusion()
+        ttx_b, _, _, _ = self._drug_blocks()
+        if ttx_b >= 0.72:
             return
 
+        # Guard against duplicate immediate firing when setSLMImage + displaySLMImage
+        # are called back-to-back at the exact same simulation timestamp
+        same_tick = abs(self._ca_time - self._slm_last_stim_time) < 1e-6
+        fired_any = False
         for i in range(self.n_neurons):
-            n = self.neurons[i]
-            sx = int(n["soma_x"])
-            sy = int(n["soma_y"])
-            if (0 <= sx < self.width and 0 <= sy < self.height
-                    and self._slm_mask[sy, sx]):
-                was_low = self._ca_levels[i] < 0.5
-                if was_low:
-                    self._ca_fire_log.append((self._ca_time, i))
-                self._ca_levels[i] = 1.0
-                self._ca_last_fire[i] = self._ca_time
-                if was_low and self._synaptic_enabled:
-                    for (post, w) in self._synaptic_adj.get(i, []):
-                        delivery_t = self._ca_time + self._synaptic_delay
-                        self._synaptic_queue.append((delivery_t, post, w))
+            if not self._is_neuron_illuminated(i):
+                continue
+            if same_tick and (self._ca_time - self._ca_last_fire[i]) < 0.25:
+                continue
+            if self._ca_levels[i] < 0.55 or (self._ca_time - self._ca_last_fire[i]) >= 1.5:
+                self._trigger_spike(i, amp=1.08, is_optogenetic=True)
+                fired_any = True
+            else:
+                self._v_mem[i] = min(-50.5, self._v_mem[i] + 8.0)
+        if fired_any:
+            self._slm_last_stim_time = self._ca_time
 
     def _step_vesicles(self, dt: float) -> None:
-        """Smoothly advance axonal/dendritic vesicle transport along neurite splines."""
-        vesicles = getattr(self, "_transport_vesicles", None)
-        if not vesicles or dt <= 0.0:
+        """Advance bidirectional kinesin/dynein axonal & dendritic vesicular transport.
+
+        Continues uninterrupted during TTX (Na+ channel block does not halt ATP-driven
+        molecular motors!), scales with Temperature Q10, and stops only under Fix.
+        """
+        if not self._transport_vesicles or dt <= 0.0:
             return
         tracks = self._transport_tracks
         temp_factor = self._temp_rate_factor()
         eff_dt = float(dt) * temp_factor
-        self._vesicle_time = getattr(self, "_vesicle_time", 0.0) + eff_dt
-        for v in vesicles:
-            _, _, total_l = tracks[v["track"]]
-            if v["pause_t"] > 0.0:
-                v["pause_t"] = max(0.0, v["pause_t"] - eff_dt)
+        self._vesicle_time += eff_dt
+        rng = self._vesicle_rng
+
+        # Stochastic run-pause-reversal transition probabilities (dt-invariant)
+        p_pause = 1.0 - math.exp(-0.14 * eff_dt)
+        p_reverse_on_resume = 0.26
+
+        for v in self._transport_vesicles:
+            _, _, total_l, _ = tracks[v["track"]]
+            if v["state"] == "paused":
+                v["pause_t"] -= eff_dt
+                if v["pause_t"] <= 0.0:
+                    v["pause_t"] = 0.0
+                    if rng.random() < p_reverse_on_resume:
+                        v["dir"] = -v["dir"]
+                        v["n_reversals"] += 1
+                    v["state"] = "anterograde" if v["dir"] > 0.0 else "retrograde"
+                    v["v"] = v["dir"] * v["speed"]
+                else:
+                    v["v"] = 0.0
                 continue
-            s_new = v["s"] + v["v"] * eff_dt
-            if s_new < 0.0:
+
+            # Processive kinesin/dynein run along spline
+            s_new = v["s"] + v["dir"] * v["speed"] * eff_dt
+            if s_new <= 0.0:
                 s_new = -s_new
-                v["v"] = abs(v["v"])
-                v["pause_t"] = 0.6
-            elif s_new > total_l:
+                v["dir"] = 1.0
+                v["n_reversals"] += 1
+                v["state"] = "paused"
+                v["pause_t"] = float(rng.uniform(0.45, 1.35))
+                v["v"] = 0.0
+            elif s_new >= total_l:
                 s_new = max(0.0, 2.0 * total_l - s_new)
-                v["v"] = -abs(v["v"])
-                v["pause_t"] = 0.6
+                v["dir"] = -1.0
+                v["n_reversals"] += 1
+                v["state"] = "paused"
+                v["pause_t"] = float(rng.uniform(0.45, 1.35))
+                v["v"] = 0.0
+            else:
+                if rng.random() < p_pause:
+                    v["state"] = "paused"
+                    v["pause_t"] = float(rng.uniform(0.55, 2.10))
+                    v["n_pauses"] += 1
+                    v["v"] = 0.0
+                else:
+                    v["v"] = v["dir"] * v["speed"]
+
             v["s"] = float(np.clip(s_new, 0.0, total_l))
 
+    def _step_spines(self, dt: float) -> None:
+        """Subtle actin-driven micro-motility of dynamic thin/mushroom dendritic spines."""
+        if not self._spine_dynamic or dt <= 0.0:
+            return
+        eff_dt = float(dt) * self._temp_rate_factor()
+        for sp in self._spine_dynamic:
+            sp["phase"] += sp["omega"] * eff_dt
+            ph = sp["phase"]
+            cur_len = max(0.85, sp["base_len"] + sp["amp_len"] * math.sin(ph))
+            sway = sp["amp_sway"] * math.cos(0.73 * ph + 0.5)
+            sp["len_cur"] = cur_len
+            sp["sway_cur"] = sway
+            px = sp["bx"] + sp["nx"] * cur_len + sp["tx"] * sway
+            py = sp["by"] + sp["ny"] * cur_len + sp["ty"] * sway
+            sp["px"] = px
+            sp["py"] = py
+            self.spines[sp["idx"]] = (px, py, sp["head_r"], sp["stype"])
+
     def step(self, dt: float = 1.0):
-        """Advance dynamics by one timestep (vesicle transport + optional calcium activity)."""
-        self._time += float(dt)
+        """Advance vesicular transport, spine motility, pharmacology, and LIF spiking network."""
+        dt = float(dt)
+        self._read_perfusion()
         self._accumulate_z_drift(dt)
+        if self._fixed:
+            return
+
+        self._time += dt
+        self._state_version += 1
+
+        # 1. Live bidirectional kinesin/dynein vesicular transport & spine motility
         self._step_vesicles(dt)
+        self._step_spines(dt)
 
         if not self._calcium_enabled:
             return
 
         temp_factor = self._temp_rate_factor()
-
         self._ca_time += dt
         self._update_drug_effect(dt)
 
-        effective_decay = min(1.0, self._ca_decay * temp_factor)
-        self._ca_levels *= (1.0 - effective_decay) ** dt
+        # Prune expired dendritic bAP wave entries
+        for ni in range(self.n_neurons):
+            if self._ca_waves[ni]:
+                self._ca_waves[ni] = [
+                    (tf, amp) for (tf, amp) in self._ca_waves[ni] if (self._ca_time - tf) < 9.0
+                ]
 
-        base_freq = self._ca_frequency * temp_factor
-        if self._drug_active and self._drug_name:
-            profile = self._drug_profiles[self._drug_name]
-            mult = profile["firing_mult"]
-            eff_freq = base_freq * (1.0 + (mult - 1.0) * self._drug_effect)
-            eff_freq = max(0.0, min(1.0, eff_freq))
-        else:
-            eff_freq = min(1.0, base_freq)
+        # Exponential GCaMP6f Ca2+ decay (Q10-scaled)
+        effective_decay = min(2.5, self._ca_decay * temp_factor)
+        self._ca_levels *= math.exp(-effective_decay * dt)
 
-        if self._synaptic_enabled:
+        ttx_b, gaba_b, exc_b, f_mult = self._drug_blocks()
+
+        # Deliver due synaptic events into excitatory / inhibitory conductances
+        if self._synaptic_enabled and self._synaptic_queue:
             pending = []
-            for (fire_t, post_idx, w) in self._synaptic_queue:
+            for fire_t, post_idx, w in self._synaptic_queue:
                 if self._ca_time >= fire_t:
-                    time_since_fire = self._ca_time - self._ca_last_fire[post_idx]
-                    if time_since_fire <= self._synaptic_refractory:
-                        continue
-                    self._ca_levels[post_idx] = np.clip(
-                        self._ca_levels[post_idx] + w, 0.0, 1.0)
-                    if self._ca_levels[post_idx] >= self._synaptic_fire_threshold:
-                        self._ca_levels[post_idx] = 1.0
-                        self._ca_last_fire[post_idx] = self._ca_time
-                        self._ca_fire_log.append((self._ca_time, post_idx))
-                        for (post2, w2) in self._synaptic_adj.get(post_idx, []):
-                            delivery_t = self._ca_time + self._synaptic_delay
-                            pending.append((delivery_t, post2, w2))
+                    if ttx_b < 0.72:
+                        if w >= 0.0:
+                            # Bicuculline disinhibition enhances recurrent excitation
+                            boost = 1.0 + 0.65 * exc_b
+                            self._g_exc[post_idx] = min(
+                                3.5, self._g_exc[post_idx] + w * boost
+                            )
+                        else:
+                            inh_w = abs(w) * max(0.0, 1.0 - gaba_b)
+                            self._g_inh[post_idx] = min(3.0, self._g_inh[post_idx] + inh_w)
                 else:
                     pending.append((fire_t, post_idx, w))
             self._synaptic_queue = pending
 
-        fire_prob = min(1.0, eff_freq * dt)
-        for i in range(self.n_neurons):
-            if self._ca_levels[i] < 0.15:
+        # Substepped Leaky Integrate-and-Fire (LIF) + AHP bursting dynamics
+        n_sub = max(1, int(math.ceil(dt / 0.25)))
+        sub_dt = dt / n_sub
+        eff_h = sub_dt * temp_factor
+
+        # Spontaneous synaptic noise scales smoothly with frequency & temperature
+        # (completely silenced under TTX!)
+        spont_drive = (
+            max(0.0, self._ca_frequency * f_mult) * max(0.0, 1.0 - ttx_b)
+        )
+        # Under Bicuculline (GABA_A block), coordinated network burst pacemaker drive
+        burst_sync_kick = 0.0
+        if gaba_b > 0.35 and ttx_b < 0.3:
+            # Periodic disinhibited network burst initiation when AHP has recovered
+            mean_ahp = float(np.mean(self._w_ahp))
+            if mean_ahp < 3.4 and self._ca_rng.random() < (0.18 * gaba_b * eff_h * n_sub):
+                burst_sync_kick = 14.5 * gaba_b
+
+        for _ in range(n_sub):
+            # Decay synaptic conductances & AHP adaptation
+            self._g_exc *= math.exp(-eff_h / 1.55)
+            self._g_inh *= math.exp(-eff_h / 2.30)
+            self._w_ahp *= math.exp(-eff_h / 6.20)
+
+            for i in range(self.n_neurons):
                 time_since_fire = self._ca_time - self._ca_last_fire[i]
-                if time_since_fire < self._synaptic_refractory:
-                    continue
-                if self._ca_rng.random() < fire_prob:
-                    self._ca_levels[i] = 1.0
-                    self._ca_last_fire[i] = self._ca_time
-                    self._ca_fire_log.append((self._ca_time, i))
-                    if self._synaptic_enabled:
-                        for (post, w) in self._synaptic_adj.get(i, []):
-                            delivery_t = self._ca_time + self._synaptic_delay
-                            self._synaptic_queue.append((delivery_t, post, w))
+                # Sustained SLM ChR2 photocurrent
+                chr2_i = (
+                    38.0
+                    if (self._slm_mask is not None and self._is_neuron_illuminated(i) and ttx_b < 0.72)
+                    else 0.0
+                )
+
+                # Synaptic currents (Excitatory pushes toward 0 mV, Inhibitory clamps near -74 mV)
+                i_syn = (
+                    self._g_exc[i] * (0.0 - self._v_mem[i]) * 0.96
+                    + self._g_inh[i] * (-74.0 - self._v_mem[i]) * 0.68
+                )
+                # Background noisy synaptic drive
+                i_bg = (
+                    (7.5 * spont_drive + 4.8 * exc_b + burst_sync_kick) * max(0.0, 1.0 - ttx_b)
+                    + self._ca_rng.normal(0.0, 5.2 * math.sqrt(max(spont_drive, 0.01))) * math.sqrt(max(eff_h, 1e-4)) / max(eff_h, 1e-4) * 0.25
+                )
+
+                dv = ((-65.0 - self._v_mem[i]) - self._w_ahp[i] * 2.1 + i_syn + i_bg + chr2_i) / 2.35
+                self._v_mem[i] = float(np.clip(self._v_mem[i] + dv * eff_h, -78.0, -44.0))
+
+                # Action potential threshold crossing (blocked under TTX!)
+                refr = self._synaptic_refractory * (0.55 if gaba_b > 0.4 else 1.0)
+                if ttx_b < 0.72 and time_since_fire >= refr:
+                    fired = self._v_mem[i] >= -50.0
+                    # Small stochastic spontaneous spike chance matching configured _ca_frequency
+                    if (
+                        not fired
+                        and self._ca_levels[i] < 0.16
+                        and self._ca_rng.random() < min(0.85, spont_drive * eff_h)
+                    ):
+                        fired = True
+                    if fired:
+                        spike_amp = 1.24 if gaba_b > 0.4 else 1.0
+                        self._trigger_spike(i, amp=spike_amp, is_optogenetic=(chr2_i > 0.0))
+
+            burst_sync_kick = 0.0
 
     def step_autonomous(self, dt: float = 1.0):
-        """Background dynamics — same as step() (SLM is snap-coupled)."""
+        """Background dynamics — identical to step()."""
         self.step(dt)
 
-    # ── Extra channels ──
+    # ── Extra channels & Ground Truth ────────────────────────────────────────
 
     def add_channel(self, mode_id, name, led, filt, render_fn):
         """Register an extra fluorescence channel."""
         self._extra_channels[mode_id] = {
-            "name": name, "led": led, "filter": filt,
-            "render_fn": render_fn, "image": None,
+            "name": name,
+            "led": led,
+            "filter": filt,
+            "render_fn": render_fn,
+            "image": None,
         }
 
-    # ── Ground truth ──
-
     def get_ground_truth(self):
-        """Return ground truth for grading."""
+        """Return comprehensive morphological, electrophysiological & transport ground truth."""
         neuron_data = []
         total_length = 0.0
         total_branches = 0
         total_puncta = len(self.puncta)
 
-        for neuron in self.neurons:
+        for ni, neuron in enumerate(self.neurons):
             n_length = sum(
-                np.hypot(x1 - x0, y1 - y0)
-                for (x0, y0, x1, y1, w, is_d) in neuron["segments"]
+                math.hypot(x1 - x0, y1 - y0) for (x0, y0, x1, y1, _, _) in neuron["segments"]
             )
             n_dend_length = sum(
-                np.hypot(x1 - x0, y1 - y0)
-                for (x0, y0, x1, y1, w, is_d) in neuron["segments"] if is_d
+                math.hypot(x1 - x0, y1 - y0)
+                for (x0, y0, x1, y1, _, is_d) in neuron["segments"]
+                if is_d
             )
             n_branches = len(neuron["branch_points"])
             total_length += n_length
             total_branches += n_branches
-
             neuron_data.append({
                 "type": neuron["type"],
+                "inhibitory": bool(neuron.get("inhibitory", False)),
                 "soma_x": round(neuron["soma_x"], 1),
                 "soma_y": round(neuron["soma_y"], 1),
                 "soma_r": round(neuron["soma_r"], 1),
@@ -2586,8 +2751,11 @@ class NeuronSim(SimBase):
             })
 
         total_spines = len(self.spines)
-        total_varicosities = sum(len(n.get("varicosities", []))
-                                 for n in self.neurons)
+        total_varicosities = sum(len(n.get("varicosities", [])) for n in self.neurons)
+
+        n_antero = sum(1 for v in self._transport_vesicles if v["state"] == "anterograde")
+        n_retro = sum(1 for v in self._transport_vesicles if v["state"] == "retrograde")
+        n_paused = sum(1 for v in self._transport_vesicles if v["state"] == "paused")
 
         gt = {
             "n_neurons": self.n_neurons,
@@ -2602,12 +2770,22 @@ class NeuronSim(SimBase):
                 "stellate": sum(1 for n in self.neurons if n["type"] == "stellate"),
                 "bipolar": sum(1 for n in self.neurons if n["type"] == "bipolar"),
             },
+            "vesicle_transport": {
+                "n_vesicles": len(self._transport_vesicles),
+                "n_anterograde": n_antero,
+                "n_retrograde": n_retro,
+                "n_paused": n_paused,
+                "total_pauses": sum(int(v["n_pauses"]) for v in self._transport_vesicles),
+                "total_reversals": sum(int(v["n_reversals"]) for v in self._transport_vesicles),
+                "vesicle_time": round(float(self._vesicle_time), 2),
+            },
         }
 
         if self._calcium_enabled:
             gt["calcium"] = {
-                "time": self._ca_time,
+                "time": round(float(self._ca_time), 3),
                 "levels": [round(float(v), 3) for v in self._ca_levels],
+                "v_mem": [round(float(v), 2) for v in self._v_mem],
                 "n_active": int(np.sum(self._ca_levels > 0.15)),
                 "total_fires": len(self._ca_fire_log),
                 "fire_log": self._ca_fire_log[-50:],
@@ -2617,7 +2795,7 @@ class NeuronSim(SimBase):
             profile = self._drug_profiles[self._drug_name]
             gt["drug"] = {
                 "name": self._drug_name,
-                "effect": round(self._drug_effect, 3),
+                "effect": round(float(self._drug_effect), 3),
                 "firing_mult": profile["firing_mult"],
                 "washing_out": self._drug_washing_out,
             }
