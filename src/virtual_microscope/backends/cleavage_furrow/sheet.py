@@ -224,8 +224,11 @@ def _sheet_rows(row0, row1, ox, oy, scale, c, shape, warp_x, warp_y, tile_f, til
                     opd[y, x] = zero
                     # Free edges are ragged on a finer scale than junctions
                     free = reach[b, r] - dist[b, r]
-                    if free < f32(5.0):
-                        free += f32(0.5) * tile_noise(tile_c, xw, yw, f32(0.5) * tile_scale)
+                    if free < f32(9.0):
+                        ragged = f32(0.5) * tile_noise(tile_c, xw, yw, f32(0.5) * tile_scale)
+                        free += ragged
+                    else:
+                        ragged = zero
                     if c[i, LOBE] > half or free * f32(scale) < f32(-0.5):
                         continue
 
@@ -234,6 +237,7 @@ def _sheet_rows(row0, row1, ox, oy, scale, c, shape, warp_x, warp_y, tile_f, til
                     e = emax
                     ne = emax
                     rival = zero
+                    gap = meet = zero
                     lap = f32(-9.0)          # how deep the pixel lies under a neighbour's lamella
                     under = zero
                     for k in range(m_t):
@@ -247,6 +251,14 @@ def _sheet_rows(row0, row1, ox, oy, scale, c, shape, warp_x, warp_y, tile_f, til
                             continue
                         ej = dp / math.sqrt(g2)
                         j = cand[k]
+                        # A border with a cell that does not reach this far is a free edge
+                        free = min(free, ej + ragged + f32(3.0) * max(reach[k, r] - dist[k, r], zero))
+                        # Near a raised neighbour the margin ends just before touching it ...
+                        rr = max(c[j, MH], c[i, MH])
+                        rr *= rr
+                        gap = max(gap, rr * rr * (one - min(ej * f32(0.45 * scale), one)))
+                        # ... and unequally flat cells meet at the same thickness
+                        meet += half * (c[j, MH] - c[i, MH]) * (one - _step3(ej * near_px))
                         if ej < ne:
                             ne = ej
                             rival = c[j, MH]
@@ -261,15 +273,10 @@ def _sheet_rows(row0, row1, ox, oy, scale, c, shape, warp_x, warp_y, tile_f, til
                     e = max(min(e, free) - h * h * f32(0.625), zero)
 
                     m = c[i, MH]
-                    cov = min(max(free * f32(0.8 * scale) + f32(0.4), zero), one)
-                    # Flat cells end just before a raised neighbour instead of touching it
-                    cc = min(max(ne * f32(0.45 * scale), zero), one)
-                    rr = max(rival, m)
-                    rr *= rr
-                    cov *= one - rr * rr * (one - cc)
-                    # Unequally flat cells meet at the same thickness
-                    m += half * (rival - m) * (one - _step3(ne * near_px))
-                    if cov <= f32(0.002):
+                    cov = min(max(free * f32(0.55 * scale) + f32(0.4), zero), one)
+                    cov *= one - gap
+                    m = min(max(m + meet, zero), one)
+                    if cov <= f32(0.002) or free * f32(scale) < f32(-0.5):
                         continue
 
                     te = one - e / emax

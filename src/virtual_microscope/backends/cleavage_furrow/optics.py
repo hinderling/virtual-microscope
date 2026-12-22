@@ -27,7 +27,6 @@ def compose(opd, env, nuc, own, edge, tex_f, tex_c, gran, nucl, chrom, wall, spe
             g = gran[y, x]
             n = nucl[y, x]
             c = chrom[y, x]
-            c /= one + f32(1.9) * c            # stacked chromosomes saturate
             v = opd[y, x] + specks[y, x] + c + f32(NUCLEOLUS_OPD) * n
             a = f32(0.10) * n + f32(0.32) * c + wall[y, x]
             s = f32(0.6) * wall[y, x] + f32(0.30) * n + f32(0.6) * c

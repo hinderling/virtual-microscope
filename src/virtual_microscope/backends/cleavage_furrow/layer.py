@@ -321,7 +321,7 @@ class Tissue:
 
     def half_length(self, ids) -> np.ndarray:
         """Half length of the segment a flat cell is stretched along; round cells have none."""
-        spread = _smooth(self.since[ids] / 70.0) * (1.0 - self.mh[ids]) ** 2 * (1.0 - _smooth(self.extrude[ids]))
+        spread = (1.0 - self.peel()[ids]) * (1.0 - self.mh[ids]) ** 2 * (1.0 - _smooth(self.extrude[ids]))
         return self.stretch[ids] * self.r[ids] * spread
 
     def table(self, x0: float, y0: float, x1: float, y1: float) -> dict:
@@ -347,7 +347,9 @@ class Tissue:
         c = np.zeros((len(ids), sh.N_COL), np.float32)
         c[:, sh.PX], c[:, sh.PY], c[:, sh.HALF] = px, py, half
         c[:, sh.UX], c[:, sh.UY] = np.cos(self.long_axis[ids]), np.sin(self.long_axis[ids])
-        c[:, sh.W] = r + CLEFT * mh * small - 0.64 * half
+        # The last bit of footprint of a leaving cell closes before the cell is gone
+        closing = 11.0 * np.where(lobe, 0.0, _smooth((self.extrude[ids] - 0.5) / 0.45))
+        c[:, sh.W] = r + CLEFT * mh * small - 0.64 * half - closing
         c[:, sh.R] = r
         c[:, sh.CUT] = r + REACH * (1.0 - mh) * small - 0.5 * half
         c[:, sh.MH] = mh

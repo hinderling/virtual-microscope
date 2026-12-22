@@ -24,6 +24,7 @@ BALL_OPD = 1.12       # centre of a fully rounded cell
 WALL_OPD = 0.10       # its steep flank, right at the outline
 LUMP_OPD = 0.050      # uneven thickness of the cell body
 CORTEX_OPD = 0.050
+AFLOAT_TEXTURE = 0.050
 BODY_Z = 2.6          # height of the equator of a rounded cell above the flat layer (um)
 
 # Columns of the geometry vector
@@ -139,13 +140,14 @@ def press(a, b, lift_a, lift_b):
 
 
 @njit(cache=True, fastmath=True)
-def paint_body(sdf, lift, px0, py0, x0, y0, inv, g, gids, tox, toy, spl, spw, spx, spy, spv, height, grain,
+def paint_body(sdf, lift, px0, py0, x0, y0, inv, g, gids, tox, toy, spl, spw, spx, spy, spv, height, grain, afloat,
                tile_f, tile_c, tile_scale, opd, wall, own, edge, env, tex_f, tex_c):
     """Optical path of a body on its patch; also claims its pixels in the scene maps.
 
     ``lift`` (0..1) raises a flat mound (no slope at its rim) into a steep-walled ball.
     ``spl, spw, spx, spy, spv`` describe the granule-free spindle: half length, half width,
-    axis and visibility.
+    axis and visibility.  A body that is ``afloat`` is no longer part of the layer: it brings
+    its own cytoplasmic texture and hides nobody.
     """
     f32 = np.float32
     one, zero, half = f32(1.0), f32(0.0), f32(0.5)
@@ -196,8 +198,10 @@ def paint_body(sdf, lift, px0, py0, x0, y0, inv, g, gids, tox, toy, spl, spw, sp
             r1 = depth * f32(0.9)
             val = mask * f32(WALL_OPD) * lf + top * prof
             val += lf * (f32(CORTEX_OPD) * math.exp(-r1 * r1) * mask + f32(LUMP_OPD * grain) * tc * prof * (one - f32(0.8) * clear))
+            if afloat:
+                val += f32(AFLOAT_TEXTURE * 1.25 * grain) * lf * prof * mask * (f32(0.72) * tf + f32(0.42) * tc)
             opd[y, x] = val
-            if mask > f32(0.5):
+            if mask > f32(0.5) and not afloat:
                 own[yy, xx] = gids[k]
                 edge[yy, xx] = max(edge[yy, xx] * (one - lf), depth)
                 env[yy, xx] = env[yy, xx] * (one - lf) + lf * f32(1.25 * grain) * prof * (one - f32(0.85) * clear)
@@ -301,7 +305,7 @@ class Chromosomes:
         self.splay[i] = rng.uniform(0.45, 1.35, (n, 2))
         self.lean[i] = rng.normal(0.0, 0.6, n)
         self.delay[i] = rng.uniform(0.0, 11.0, n)
-        self.osc[i] = np.column_stack([rng.uniform(0.02, 0.055, n), rng.uniform(9.0, 17.0, n), rng.uniform(0.0, 6.28, n)])
+        self.osc[i] = np.column_stack([rng.uniform(0.02, 0.055, n), rng.uniform(12.0, 24.0, n), rng.uniform(0.0, 6.28, n)])
         self.width[i] = rng.uniform(0.031, 0.044, n)
         self.lag[i] = rng.normal(0.0, 0.034, (n, 2))
 
@@ -355,35 +359,45 @@ class Chromosomes:
 
 @njit(cache=True, fastmath=True)
 def stamp_chromosomes(out, own, gids, seg, wid, cx, cy, ox, oy, scale, soft, amp):
-    """Max-composite chromosome arms (they merge where they overlap)."""
+    """Add the chromosomes of one cell; arms that touch melt into one dense body."""
     f32 = np.float32
     H, W = out.shape
     one, zero = f32(1.0), f32(0.0)
+    big = (wid.max() * scale + soft + 1.0)
+    px0 = max(0, int((cx + min(seg[:, 0].min(), seg[:, 2].min()) - ox) * scale - big))
+    py0 = max(0, int((cy + min(seg[:, 1].min(), seg[:, 3].min()) - oy) * scale - big))
+    px1 = min(W, int((cx + max(seg[:, 0].max(), seg[:, 2].max()) - ox) * scale + big) + 2)
+    py1 = min(H, int((cy + max(seg[:, 1].max(), seg[:, 3].max()) - oy) * scale + big) + 2)
+    if px1 <= px0 or py1 <= py0:
+        return
+    mass = np.zeros((py1 - py0, px1 - px0), f32)
     for k in range(seg.shape[0]):
-        ax, ay = f32((cx + seg[k, 0] - ox) * scale), f32((cy + seg[k, 1] - oy) * scale)
-        bx, by = f32((cx + seg[k, 2] - ox) * scale), f32((cy + seg[k, 3] - oy) * scale)
+        ax, ay = f32((cx + seg[k, 0] - ox) * scale - px0), f32((cy + seg[k, 1] - oy) * scale - py0)
+        bx, by = f32((cx + seg[k, 2] - ox) * scale - px0), f32((cy + seg[k, 3] - oy) * scale - py0)
         r0 = wid[k] * f32(scale)
-        r = r0 + f32(soft) + f32(0.45)
-        peak = f32(amp) * min(one, f32(1.6) * r0 / r)
+        r = f32(1.12) * r0 + f32(soft) + f32(0.45)
+        peak = min(one, f32(1.6) * r0 / r)
         ex, ey = bx - ax, by - ay
         l2 = one / (ex * ex + ey * ey + f32(1e-3))
         ir2 = one / (r * r)
-        x0, x1 = max(0, int(min(ax, bx) - r)), min(W, int(max(ax, bx) + r) + 2)
-        y0, y1 = max(0, int(min(ay, by) - r)), min(H, int(max(ay, by) + r) + 2)
+        x0, x1 = max(0, int(min(ax, bx) - r)), min(mass.shape[1], int(max(ax, bx) + r) + 2)
+        y0, y1 = max(0, int(min(ay, by) - r)), min(mass.shape[0], int(max(ay, by) + r) + 2)
         for y in range(y0, y1):
             dy = f32(y) + f32(0.5) - ay
             for x in range(x0, x1):
-                if own[y, x] != gids[0] and own[y, x] != gids[1]:
-                    continue
                 dx = f32(x) + f32(0.5) - ax
                 u = min(max((dx * ex + dy * ey) * l2, zero), one)
                 px, py = dx - u * ex, dy - u * ey
                 q = one - (px * px + py * py) * ir2
                 if q > zero:
-                    z = peak * q * (f32(1.6) - f32(0.6) * q)
-                    # Overlapping arms merge into one dense mass
-                    old = out[y, x]
-                    out[y, x] = max(old, z) + f32(0.36) * min(old, z)
+                    mass[y, x] += peak * q * q
+    for y in range(mass.shape[0]):
+        for x in range(mass.shape[1]):
+            v = mass[y, x]
+            if v > zero:
+                i = own[py0 + y, px0 + x]
+                if i == gids[0] or i == gids[1]:
+                    out[py0 + y, px0 + x] += f32(amp) * (one - math.exp(f32(-1.2) * v))
 
 
 # ── Blebs ────────────────────────────────────────────────────────────────────

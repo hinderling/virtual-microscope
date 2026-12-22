@@ -102,7 +102,7 @@ class DeadCell:
     shape: np.ndarray
     tex_off: np.ndarray
     hold: float                 # steps before it lets go
-    grain: float = 1.0
+    myosin: float = 0.0         # expression level it had when alive
     z: float = 3.0
     vx: float = 0.0
     vy: float = 0.0

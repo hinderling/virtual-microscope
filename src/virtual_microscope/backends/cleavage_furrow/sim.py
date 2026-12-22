@@ -787,7 +787,7 @@ class CleavageFurrowSim(SimBase):
             "cell": cell, "x": float(x), "y": float(y), "seat": seat, "age": float(age),
             "size": float(rng.uniform(0.85, 1.25)), "phase": rng.uniform(0.0, 6.28, 2), "loose": 0.0})
 
-    def _shed_cell(self, x, y, r, shape, tex_off, rng) -> None:
+    def _shed_cell(self, x, y, r, shape, tex_off, rng, myosin: float = 0.0) -> None:
         """A cell squeezed out of the layer stays on top for a while and then floats off."""
         used = {d.slot for d in self._dead}
         free = [k for k in range(len(self._dead_blebs.par)) if k not in used]
@@ -796,12 +796,13 @@ class CleavageFurrowSim(SimBase):
         a = rng.uniform(0.0, 2.0 * math.pi)
         self._dead.append(lt.DeadCell(
             x, y, r, np.asarray(shape, np.float32), np.asarray(tex_off), float(rng.uniform(8.0, 40.0)),
-            slot=free[0], z=bd.BODY_Z, drift=(0.30 * math.cos(a), 0.30 * math.sin(a))))
+            slot=free[0], myosin=myosin, z=bd.BODY_Z, drift=(0.30 * math.cos(a), 0.30 * math.sin(a))))
 
     def _advance_surroundings(self, dt: float, dt_t: float, dx: np.ndarray, dy: np.ndarray) -> None:
         t, rng = self._tissue, self._vis_rng
         for c in t.shed:
-            self._shed_cell(float(t.x[c]), float(t.y[c]), float(t.r_mit[c]), t.shape[c].copy(), t.tex_off[c].copy(), rng)
+            self._shed_cell(float(t.x[c]), float(t.y[c]), float(t.r_mit[c]), t.shape[c].copy(), t.tex_off[c].copy(), rng,
+                            float(t.myosin[c]))
         flow = lt.FLOW.get(self._drug_label, 0.0)
         live = np.flatnonzero((t.state == ts.CELL) | (t.state == ts.DIVIDING))
         # Freshly split daughters start from a new array slot: their jump is not a movement
@@ -984,7 +985,7 @@ class CleavageFurrowSim(SimBase):
             c = int(ids[j])
             g = np.zeros(bd.G_NCOL)
             body = {"g": g, "lift": float(lift[j]), "z": bd.BODY_Z * float(lift[j]), "weight": 1.0,
-                    "blebs": bd.NO_BLEBS, "spindle": None, "slot": -1, "cell": c, "grain": 1.0, "sigma": 0.0}
+                    "blebs": bd.NO_BLEBS, "spindle": None, "slot": -1, "cell": c, "grain": 1.0, "sigma": 0.0, "afloat": False}
             if lobe[j]:
                 if c in done:
                     continue
@@ -1010,7 +1011,8 @@ class CleavageFurrowSim(SimBase):
                         body["spindle"] = self._spindle(i)
                         g[bd.G_AX], g[bd.G_AY] = self._ax_x[i], self._ax_y[i]
                 elif t.extrude[c] > 0.0:
-                    body["grain"] = 1.0 + 1.2 * float(lift[j])
+                    # Leaving the layer: neighbours close the gap underneath
+                    body.update(grain=1.0 + 1.2 * float(lift[j]), afloat=True)
             out.append(body)
         return out
 
@@ -1054,7 +1056,8 @@ class CleavageFurrowSim(SimBase):
                 "g": g, "lift": 1.0, "z": d.z, "weight": d.weight, "slot": -1, "cell": -1, "spindle": None,
                 "shape": np.repeat((d.shape * ts.SHAPE_SD * ts.MOTHER_ROUGHNESS)[None], 2, axis=0).astype(np.float32),
                 "foot": np.ones(ts.N_EXT, np.float32), "gids": (-1, -1), "tex": np.repeat(d.tex_off[None], 2, axis=0),
-                "blebs": self._dead_blebs.table(d.slot, 0.0, d.r, ts._smooth(min(d.age / 10.0, 1.0))), "grain": 2.2})
+                "blebs": self._dead_blebs.table(d.slot, 0.0, d.r, ts._smooth(min(d.age / 10.0, 1.0))), "grain": 2.2,
+                "afloat": True, "myosin": d.myosin, "alive": 1.0 - ts._smooth(d.age / 40.0)})
         return out
 
     def _body_patch(self, b: dict, ox, oy, scale, H, W) -> tuple[int, int, int, int] | None:
@@ -1071,7 +1074,7 @@ class CleavageFurrowSim(SimBase):
         y0, y1 = max(0, int((g[bd.G_CY] - hy - oy) * scale)), min(H, int((g[bd.G_CY] + hy - oy) * scale) + 1)
         return (x0, y0, x1, y1) if x1 > x0 + 1 and y1 > y0 + 1 else None
 
-    def _scene(self, ox: float, oy: float, scale: float, H: int, W: int) -> dict:
+    def _monolayer_geometry(self, ox: float, oy: float, scale: float, H: int, W: int) -> dict:
         """Rasterise the flat layer and the bodies on it; cached for both channels."""
         focus = self._focus_offset()
         key = (self._step_count, self._time, focus, round(ox, 3), round(oy, 3), round(scale, 4), H, W)
@@ -1121,13 +1124,9 @@ class CleavageFurrowSim(SimBase):
                 s["half_len"], s["half_wid"], math.cos(s["axis"]), math.sin(s["axis"]), s["spindle"])
             opd, wall = np.empty((h, w), f32), np.empty((h, w), f32)
             tex = (b["tex"] * TILE_WORLD * res).astype(f32)
-            if b["cell"] >= 0:
-                px0, py0, maps = x0, y0, (own, m["edge"], m["env"], m["tf"], m["tc"])
-            else:       # something that floats above must not hide the cells' identity
-                px0 = py0 = 0
-                maps = (np.empty((h, w), np.int32), *(np.zeros((h, w), f32) for _ in range(4)))
-            bd.paint_body(sdf, b["lift"], px0, py0, *at, b["g"], np.array(b["gids"], np.int64), tex[:, 0], tex[:, 1],
-                          *spindle, min(1.0, b["g"][bd.G_R1] / 19.0), b["grain"], tf, tc, f32(res), opd, wall, *maps)
+            bd.paint_body(sdf, b["lift"], x0, y0, *at, b["g"], np.array(b["gids"], np.int64), tex[:, 0], tex[:, 1],
+                          *spindle, min(1.0, b["g"][bd.G_R1] / 19.0), b["grain"], b["afloat"], tf, tc, f32(res),
+                          opd, wall, own, m["edge"], m["env"], m["tf"], m["tc"])
             if b["sigma"] >= 0.3:
                 opd, wall = fast_blur(opd, b["sigma"]), fast_blur(wall, b["sigma"])
             m["opd"][y0:y1, x0:x1] += f32(b["weight"]) * opd
@@ -1139,7 +1138,7 @@ class CleavageFurrowSim(SimBase):
     @staticmethod
     def _press_together(bodies: list[dict]) -> None:
         """Raised cells that meet flatten against each other instead of interpenetrating."""
-        cells = [b for b in bodies if b["cell"] >= 0]
+        cells = [b for b in bodies if not b["afloat"]]
         for k, a in enumerate(cells):
             for b in cells[k + 1:]:
                 x0, y0 = max(a["box"][0], b["box"][0]), max(a["box"][1], b["box"][1])
@@ -1353,7 +1352,7 @@ class CleavageFurrowSim(SimBase):
     ) -> OpticalPathField:
         """Physical optical fields (OPD, absorption, scatter) of the whole viewport."""
         f32 = np.float32
-        scene = self._scene(origin_x, origin_y, scale, H, W)
+        scene = self._monolayer_geometry(origin_x, origin_y, scale, H, W)
         focus = self._focus_offset()
         relative_blur = self._BLUR_PER_UM.get(self.current_objectiv, 0.1)
         org = self._tissue.organelles
@@ -1450,7 +1449,7 @@ class CleavageFurrowSim(SimBase):
     ) -> np.ndarray:
         """Myosin-II-mRFP: belts and stress fibres of the layer, mitotic cortex, contractile ring."""
         f32 = np.float32
-        scene = self._scene(origin_x, origin_y, scale, H, W)
+        scene = self._monolayer_geometry(origin_x, origin_y, scale, H, W)
         t, v = self._tissue, scene["view"]
         ids = v["ids"]
         expr = t.myosin[ids]
@@ -1492,7 +1491,8 @@ class CleavageFurrowSim(SimBase):
         ring = ring_r = 0.0
         ring_w = 0.08 * R
         if c < 0:                          # dead cells: dim, diffuse autofluorescence
-            cortex, pool, expr = 10.0, 26.0, b["weight"]
+            u, expr = b["alive"], b["weight"]
+            cortex, pool = (q * b["myosin"] * u + dead * (1.0 - u) for q, dead in ((cortex, 10.0), (pool, 26.0)))
         else:
             expr = float(t.myosin[c])
         if i >= 0 and self._phase[i] in (self.PHASE_INGRESSION, self.PHASE_ABSCISSION):
