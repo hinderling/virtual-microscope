@@ -42,13 +42,13 @@ from virtual_microscope._init_standard import load_cfg
 
 def create_sim(
     world_size=512,
-    n_tubules=380,
+    n_tubules=520,
     fragmentation=0.0,
     fission_rate=0.03,
     fusion_rate=0.03,
     n_cells=3,
     seed=42,
-    fixed_dt=5.0,
+    fixed_dt=1.0,
     internal_scale=4,
 ) -> MitoSim:
     """Create a multi-cell mitochondria simulation."""
@@ -69,13 +69,13 @@ def create_sim(
 
 def setup_mito(
     world_size=512,
-    n_tubules=380,
+    n_tubules=520,
     fragmentation=0.0,
     fission_rate=0.03,
     fusion_rate=0.03,
     n_cells=3,
     seed=42,
-    fixed_dt=5.0,
+    fixed_dt=1.0,
     internal_scale=4,
 ):
     """Programmatic setup — .cfg is single source of truth for devices/channels."""
