@@ -2,12 +2,13 @@
 
 BACKEND_INFO = {
     "description": (
-        "Simulates live migrating adherent fibroblasts rendered with 40x Nomarski DIC "
-        "transmitted optics, prominent oval nuclei with raised 3D nucleoli, dense "
-        "glistening perinuclear vesicles, ruffled fan-shaped lamellipodia, radiating "
-        "filopodia, and substrate-anchored F-actin stress fibers with focal adhesions. "
-        "Supports continuous crawling, temperature, perfusion drug delivery/washout, "
-        "and uniaxial mechanical stretch."
+        "Simulates live migrating fibroblasts from one mechanical model per cell: a contractile "
+        "membrane pinned to focal adhesions that stay fixed on the glass. Lamellipodia fan out "
+        "and ruffle, new adhesions form behind the edge, some mature, stress fibers assemble "
+        "between them and dissolve when an anchor is lost, and thin tails stretch, detach and "
+        "retract. Rendered in Nomarski DIC with DAPI and phalloidin fluorescence. Actin drugs, "
+        "temperature and uniaxial stretch act by changing the assembly, turnover and contraction "
+        "rates."
     ),
     "channels": ["brightfield", "DAPI", "phalloidin"],
     "continuous": True,
@@ -16,24 +17,22 @@ BACKEND_INFO = {
     "modality": "Nomarski DIC transmitted light + epifluorescence (DAPI, phalloidin)",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "Observe live spindle-shaped fibroblasts crawling continuously across glass "
-        "in 40x Nomarski DIC (brightfield channel): notice directional bas-relief "
-        "shading across broad ruffled lamellipodia, radiating filopodia, smooth oval "
-        "nuclei with sharp spherical nucleoli, and dense glistening perinuclear "
-        "vesicles. Switch to DAPI (nuclei with chromatin mottling and dark nucleolar "
-        "voids) and phalloidin (substrate-pinned F-actin stress fibers and focal "
-        "adhesions assembling at the leading edge and disassembling in place at the "
-        "retracting rear). Set Perfusion='Drug' (cytochalasin-D) or 'Drug_B' "
-        "(latrunculin-A) to depolymerize F-actin, collapse lamellipodia, and halt "
-        "migration, then switch Perfusion='Wash' or 'Off' for reversible recovery; "
-        "use Perfusion='Fix' to freeze live dynamics. Apply uniaxial Stretch (5%-20%) "
-        "to induce perpendicular stress-fiber reorientation, and modulate Temperature "
-        "(4-42 C) to speed up, slow down, or cold-shock cytoskeletal remodeling and crawling."
+        "Watch fibroblasts crawl in Nomarski DIC (brightfield): flat ruffling lamellipodia, "
+        "granular bodies around the nucleus, concave flanks hung between adhesions, and tails "
+        "that thin out and let go. Switch to phalloidin and follow single stress fibers: their "
+        "ends stay on focal adhesions fixed to the glass while the cell moves over them, and "
+        "fibers fade and are replaced rather than being carried along. DAPI shows nuclei with "
+        "chromatin texture and dark nucleoli at different depths. Set Perfusion='Drug' "
+        "(cytochalasin-D) or 'Drug_B' (latrunculin-A) to dissolve F-actin and pull cells back "
+        "onto their last adhesions, then 'Wash' or 'Off' to watch them respread; 'Fix' freezes "
+        "the specimen. From Python, sim.apply_drug('blebbistatin') or 'y27632' dissolves stress "
+        "fibers and gives branched cells with long tails. Apply Stretch (5%-20%) and measure how "
+        "fibers reorient perpendicular to the strain by turnover, and compare 37 C with the cold."
     ),
     "device_effects": {
-        "Temperature": "Modulates crawling velocity, lamellipodial ruffling, and actin remodeling rate; cold (<=10 C) stalls migration and partially depolymerizes F-actin",
-        "Perfusion": "Perfusion='Drug' delivers cytochalasin-D and 'Drug_B' delivers latrunculin-A (dissolving stress fibers, collapsing lamellipodia, halting migration); 'Wash' or 'Off' washes out drug for full recovery; 'Fix' freezes live motion and remodeling",
-        "Stretch": "Applies uniaxial mechanical strain (5%-20%), disassembling misaligned fibers in place and assembling new perpendicular stress fibers & focal adhesions",
+        "Temperature": "Scales crawling, ruffling and cytoskeletal turnover; cold (<=10 C) stalls migration and partially depolymerizes F-actin",
+        "Perfusion": "'Drug' delivers cytochalasin-D and 'Drug_B' latrunculin-A (stress fibers dissolve, lamellipodia stop, cells shrink back between their last adhesions); 'Wash' or 'Off' lets cells recover; 'Fix' freezes all motion",
+        "Stretch": "Uniaxial strain (5%-20%) destabilizes adhesions and fibers along the strain axis; new ones assemble perpendicular to it",
         "DeformableMirror": "Applies Zernike wavefront aberrations/corrections to the optical PSF",
         "RotationStage": "Rotates the specimen field of view",
         "SIMPattern": "Applies structured illumination excitation patterns",
