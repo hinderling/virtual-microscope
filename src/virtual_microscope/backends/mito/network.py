@@ -63,7 +63,7 @@ K_BOND, K_BEND, K_PUSH = 6.0, 4.5, 5.0       # rates of the restoring forces (1/
 K_TRACK = 0.26           # rate at which tubules settle along the microtubules (1/s)
 V_RUN, V_TUBE, V_DOCK = 4.6, 6.0, 2.6        # px/s
 RATE_FISSION = 3.6e-4    # per node and second
-RATE_DOCK = 0.030        # per tip and second, if a partner is in reach
+RATE_DOCK = 0.042        # per tip and second, if a partner is in reach
 RATE_RUN = 0.017         # per tip and second
 RATE_TUBE = 0.0050       # per mitochondrion and second
 RATE_FLICKER = 0.0030
@@ -621,7 +621,7 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
             goal, rate = (0.10, 1.6) if f[i, FT] > 0.0 else (f[i, PI] * psi, 0.55)
             f[i, P] += (goal - f[i, P]) * (1 - math.exp(-rate * h)) + 1.2 * h * m_p
             if g[i, MODE] == M_REST:
-                f[i, R0] += h * (0.12 * m_r + 0.035 * (CALIBER - f[i, R0]))
+                f[i, R0] += h * (0.12 * m_r + 0.055 * (CALIBER * (1.0 + 0.55 * drug) - f[i, R0]))
             if not g[i, OVER]:
                 f[i, ZF] += 0.30 * h * m_z
             # Length: tips are a little compact; uncoupled mitochondria shorten, small ones to a ball
@@ -674,7 +674,7 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
             # Fission: necks form anywhere, preferably next to branch points
             if deg == 2 and g[i, NKS] == N_OPEN and mode == M_REST and f[i, REF] <= 0.0 and size >= (3 if drug > 0.4 else 5):
                 if g[a, NKS] != N_CLOSING and g[b, NKS] != N_CLOSING and (drug > 0.3 or (_deg(nb, a) > 1 and _deg(nb, b) > 1)):
-                    rate = RATE_FISSION * env[E_FIS] * pieces ** (-2.2 * (1.0 - drug))
+                    rate = RATE_FISSION * env[E_FIS] * pieces ** (-3.3 * (1.0 - drug))
                     if _deg(nb, a) == 3 or _deg(nb, b) == 3:
                         rate *= 2.6
                     if drug > 0.2 and (g[i, KS] == 1 or g[i, KS] == -1):
@@ -703,8 +703,12 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
                 if j < i or ew[i, q] < 0.95 or g[i, NKS] != N_OPEN or g[j, NKS] != N_OPEN:
                     continue
                 dx, dy = f[j, X] - f[i, X], f[j, Y] - f[i, Y]
-                if dx * dx + dy * dy < (1.62 * SPACING) ** 2:
-                    continue
+                d2 = dx * dx + dy * dy
+                if d2 < (1.62 * SPACING) ** 2:
+                    # Matrix lost while the network was shrunken grows back along the shaft
+                    if not (surplus < 0.95 and d2 > (0.85 * SPACING) ** 2
+                            and _u(s) < 0.05 * h * (1.0 - surplus) * psi):
+                        continue
                 m = _clone(f, g, nb, ew, meta, free, i)
                 if m < 0:
                     continue
@@ -728,10 +732,11 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
                 elif g[j, TOW] == i:
                     g[j, TOW], g[m, TOW] = m, i
                 break
-            if deg == 2 and mode == M_REST and surplus > 1.0 and psi > 0.6 and g[i, NKS] == N_OPEN and size > 4:
+            if deg == 2 and mode == M_REST and g[i, NKS] == N_OPEN and size > (2 if env[E_SHORT] < 0.9 else 4):
                 if g[a, NKS] == N_OPEN and g[b, NKS] == N_OPEN and not _bonded(nb, a, b) and g[a, MODE] == M_REST and g[b, MODE] == M_REST:
                     dx, dy = f[a, X] - f[b, X], f[a, Y] - f[b, Y]
-                    if dx * dx + dy * dy < (1.38 * SPACING) ** 2 and min(ew[i, 0], ew[i, 1]) > 0.99 and _u(s) < 0.4 * h:
+                    near = 1.38 * SPACING * min(max(0.5 * (f[a, L] + f[b, L]), 0.30), 1.0)
+                    if dx * dx + dy * dy < near * near and min(ew[i, 0], ew[i, 1]) > 0.99 and (surplus > 1.0 or env[E_SHORT] < 0.9) and _u(s) < 0.4 * h:
                         for q in range(3):
                             if nb[a, q] == i:
                                 nb[a, q] = b
@@ -741,6 +746,9 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
                             if g[q, TOW] == i:
                                 g[q, TOW] = -1
                         nb[i] = -1
+                        # the matrix it held goes into its neighbours, which grow fatter
+                        for q in (a, b):
+                            f[q, R0] = min(math.sqrt(f[q, R0] ** 2 + 0.5 * f[i, R0] ** 2), 2.8 * CALIBER)
                         _kill(g, nb, ew, meta, free, i)
                         continue
 
@@ -769,7 +777,7 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
                         _start_run(f, g, nb, stack, i, 2.5 + 6.0 * _u(s) ** 2, sx / q, sy / q)
                 # Docking with a neighbour in reach
                 ring = env[E_CURL] > 0.3 and (g[i, KS] == 1 or g[i, KS] == -1) and size > 5
-                rate = RATE_DOCK * env[E_FUS] * min(pieces, 3.0) ** 2.2 * (8.0 if mode == M_GROW else 1.0)
+                rate = RATE_DOCK * env[E_FUS] * min(pieces, 4.0) ** 2.2 * (8.0 if mode == M_GROW else 1.0)
                 if ring:
                     rate = 0.8
                 if g[i, DOCK] < 0 and f[i, REF] <= 0.0 and g[i, NKS] == N_OPEN and f[i, RUN] < 2.0 and _u(s) < rate * h:

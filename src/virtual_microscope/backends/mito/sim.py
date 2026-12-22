@@ -39,14 +39,14 @@ from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 from .cells import Cells
 from .optics import FastPipeline
-from .network import (CELLID, E_BREAK, E_CURL, E_FIS, E_FUS, E_MASS, E_MOVE, E_PSI, E_SHORT, ENV_REST,
+from .network import (C, CELLID, E_BREAK, E_CURL, E_FIS, E_FUS, E_MASS, E_MOVE, E_PSI, E_SHORT, ENV_REST,
                       KIND, MITO, P, R, SUBSTEP, X, Y, Network)
 from .render import FOCUS, UM, Painter, View
 
 # Drugs.  "psi" is the membrane potential they leave, "curl" how far pieces coil up, "short" how far
 # tubules shorten, "break" how easily necks go through to the end.
 DRUGS = {
-    "cccp": {"psi": 0.04, "onset": 0.085, "washout": 0.055, "curl": 1.0, "short": 0.40, "break": 1.0},
+    "cccp": {"psi": 0.04, "onset": 0.105, "washout": 0.055, "curl": 1.0, "short": 0.40, "break": 1.0},
     "fccp": {"psi": 0.02, "onset": 0.100, "washout": 0.045, "curl": 1.0, "short": 0.38, "break": 1.0},
     "oligomycin": {"psi": 0.58, "onset": 0.050, "washout": 0.050, "curl": 0.35, "short": 0.80, "break": 0.45},
     "rotenone": {"psi": 0.30, "onset": 0.060, "washout": 0.045, "curl": 0.6, "short": 0.62, "break": 0.7},
@@ -126,6 +126,7 @@ class MitoSim(SimBase):
         self._drug_rate = 0.0
         self._drug_target = 1.0
         self._drug_strength = 0.0          # how much drug has acted, 0 to 1
+        self._hyperfuse = 0.0              # stress-induced hyperfusion while the cell recovers
         self._fixed_sample = False
 
         self._build(seed)
@@ -164,6 +165,8 @@ class MitoSim(SimBase):
             return
         self._drug_washing_out = True
         self._drug_target = 1.0
+        # Relief from the stress leaves the cell in a fusion-dominant state for a while
+        self._hyperfuse = max(self._hyperfuse, self._drug_strength)
         profile = DRUGS.get(self._drug_name, {})
         self._drug_rate = profile.get("washout", 0.06) if washout_rate is None else float(washout_rate)
 
@@ -192,18 +195,22 @@ class MitoSim(SimBase):
         self._drug_strength = float(np.clip((1.0 - self._psi) / max(1.0 - profile["psi"], 0.05), 0.0, 1.0))
         if not self._drug_active:
             self._drug_strength *= 0.0 if self._psi > 0.995 else self._drug_strength
+        self._hyperfuse *= math.exp(-dt / 40.0)
         q = self._drug_strength
         psi = float(self._psi)
+        knit = self._hyperfuse * psi
         env = self.net.env
         env[:] = ENV_REST
         env[E_PSI] = psi
         env[E_MOVE] = (0.25 + 0.75 * psi) * self._temp_q10_factor()
-        env[E_FIS] = self.fission_rate / max(self._base_fission_rate, 1e-6) * (1.0 + 7.0 * q * profile["break"])
-        env[E_FUS] = self.fusion_rate / max(self._base_fusion_rate, 1e-6) * max(1.0 - 1.25 * q, 0.0)
+        env[E_FIS] = (self.fission_rate / max(self._base_fission_rate, 1e-6)
+                      * (1.0 + 16.0 * q * profile["break"]) * max(1.0 - 0.75 * knit, 0.1))
+        env[E_FUS] = (self.fusion_rate / max(self._base_fusion_rate, 1e-6)
+                      * max(1.0 - 1.25 * q, 0.0) * (1.0 + 2.5 * knit))
         env[E_SHORT] = 1.0 - (1.0 - profile["short"]) * q
         env[E_CURL] = profile["curl"] * max(q - 0.25, 0.0) / 0.75
         env[E_BREAK] = q * profile["break"]
-        env[E_MASS] = 1.0
+        env[E_MASS] = 0.40 + 0.60 * env[E_SHORT]   # shorter mitochondria need fewer nodes to draw
         env[E_FIS] *= self._temp_q10_factor()
         env[E_FUS] *= self._temp_q10_factor()
 
@@ -211,11 +218,9 @@ class MitoSim(SimBase):
     # Time
     # ------------------------------------------------------------------------------------------
 
-    def step(self, dt: float = 1.0) -> None:
+    def step(self, dt: float | None = None) -> None:
         """Advance by ``dt`` seconds; the outcome per unit time does not depend on the step size."""
-        if self.fixed_dt > 0:
-            dt = self.fixed_dt
-        dt = float(dt)
+        dt = float((self.fixed_dt or self.default_step_dt) if dt is None else dt)
         self._accumulate_z_drift(dt)
         self._read_perfusion()
         if self._fixed_sample or dt <= 0.0:
@@ -231,14 +236,14 @@ class MitoSim(SimBase):
             del self._event_log[:2000]
         self.cells.advance(dt)
         if not getattr(self, "_in_catchup", False):
-            rate = 0.0016 * float(self._active_modality_profile().get("bleach_rate_mult", 1.0))
-            self._bleach = max(0.45, self._bleach * math.exp(-rate * dt))
+            rate = 0.0045 * float(self._active_modality_profile().get("bleach_rate_mult", 1.0))
+            self._bleach = max(0.62, self._bleach * math.exp(-rate * dt))
         self._version += 1
         self._cache.clear()
         self._tx_cache.clear()
 
     def step_autonomous(self, dt: float = 1.0) -> None:
-        self.step(dt)
+        self.step(self.fixed_dt if self.fixed_dt > 0 else dt)
 
     def fast_forward(self, lag: float) -> None:
         """Catch up a well that nobody watched, at bounded cost and without losing the clock."""
@@ -511,6 +516,18 @@ class MitoSim(SimBase):
 
     # ------------------------------------------------------------------------------------------
 
+    @property
+    def _tubules(self) -> list[dict]:
+        """Every mitochondrion as a polyline with its dye load, for readers that want the geometry."""
+        net, out = self.net, []
+        for part in net.mitochondria():
+            pts = [(float(net.f[i, X]), float(net.f[i, Y])) for i in part]
+            out.append({"alive": True,
+                        "brightness": float(np.mean(net.f[part, C])) * self._bleach,
+                        "points": pts,
+                        "cell_id": int(net.g[part[0], CELLID])})
+        return out
+
     def add_channel(self, name, image, mode_id):
         self._extra_channels[mode_id] = {"name": name, "image": image}
 
@@ -525,7 +542,7 @@ class MitoSim(SimBase):
         self._counts = dict.fromkeys(self._counts, 0)
         self._psi, self._bleach = 1.0, 1.0
         self._drug_active = self._drug_washing_out = self._fixed_sample = False
-        self._drug_name, self._drug_strength = None, 0.0
+        self._drug_name, self._drug_strength, self._hyperfuse = None, 0.0, 0.0
         self.fission_rate, self.fusion_rate = self._base_fission_rate, self._base_fusion_rate
         self._version += 1
         self._cache.clear()
