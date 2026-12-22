@@ -37,7 +37,8 @@ EDGE_R = 9.0            # rounding radius of the cell box (world units)
 N_STRANDS = 4           # transvacuolar strand slots per cell
 N_HECHT = 26            # wall attachment sites per cell that can form a strand
 
-TENSION = 7.0           # membrane line tension (1/s per vertex spacing)
+TENSION = 5.0           # membrane line tension (1/s per vertex spacing)
+MEMORY = 0.055          # the cortex remembers the shape of its cell (1/s)
 PRESSURE = 46.0         # volume control (units/s per relative area error)
 BENDING = 1.2           # keeps the membrane from forming cusps at the last bonds (1/s)
 ADHESION = 6.5          # spring rate of an intact wall bond (1/s)
@@ -84,6 +85,20 @@ def _step_membrane(p, nrm, w, wn, bond, grip, bump, near, area0, lev, shrink, h)
     bend = BENDING * min(1.0, 4.0 * soft)
     old_x, old_y = p[n - 1, 0], p[n - 1, 1]
     oldest_x, oldest_y = p[n - 2, 0], p[n - 2, 1]
+    # Centres of cell and protoplast, for the weak pull towards a scaled-down cell
+    wx = wy = qx = qy = 0.0
+    for i in range(n):
+        wx += w[i, 0]
+        wy += w[i, 1]
+        qx += p[i, 0]
+        qy += p[i, 1]
+    wx /= n
+    wy /= n
+    qx /= n
+    qy /= n
+    settle = max(0.0, 1.0 - lev / 0.08)
+    mem = MEMORY * min(1.0, 4.0 * soft)
+    size = math.sqrt(max(area, 1.0) / area0)
     first_x, first_y = p[0, 0], p[0, 1]
     second_x, second_y = p[1, 0], p[1, 1]
     for i in range(n):
@@ -102,6 +117,8 @@ def _step_membrane(p, nrm, w, wn, bond, grip, bump, near, area0, lev, shrink, h)
         vy = tens * (old_y + nx_y - 2.0 * py)
         vx -= bend * (oldest_x + nn_x - 4.0 * (old_x + nx_x) + 6.0 * px)
         vy -= bend * (oldest_y + nn_y - 4.0 * (old_y + nx_y) + 6.0 * py)
+        vx += mem * (qx + size * (w[i, 0] - wx) - px)
+        vy += mem * (qy + size * (w[i, 1] - wy) - py)
         out = push + bump[i]
         vx -= out * nrm[i, 0]
         vy -= out * nrm[i, 1]
@@ -117,6 +134,10 @@ def _step_membrane(p, nrm, w, wn, bond, grip, bump, near, area0, lev, shrink, h)
         if rate > 0.0:
             eq = heal / rate
             bond[i] = eq + (bond[i] - eq) * math.exp(-rate * h)
+        # Back in pond water the last folds are ironed flat against the wall
+        pull = settle * min(2.0, 9.0 / (gap + 1e-9))
+        vx = (1.0 - settle) * vx + pull * gx
+        vy = (1.0 - settle) * vy + pull * gy
         p[i, 0] = px + h * vx
         p[i, 1] = py + h * vy
         oldest_x, oldest_y = old_x, old_y
@@ -187,7 +208,7 @@ def _bezier(g, q):
 @njit(cache=True, nogil=True, fastmath=True)
 def _step_organelles(
     h, noise, a0, a1, pos, vel, nrm3, psi, rad, thk, strain, ou, vig, home, held,
-    seg, ride, rideq, p, pn, hh, fdir, speed, sgeo, sstr, bump, disp, qt, full_search,
+    seg, ride, rideq, p, pn, drift, hh, fdir, speed, sgeo, sstr, bump, disp, qt, full_search,
 ):
     """One sub-step for the organelles ``a0:a1`` of a single cell."""
     n = p.shape[0]
@@ -334,23 +355,27 @@ def _step_organelles(
         vel[i, 2] = vz + (vel[i, 2] - vz) * keep
 
         mx, my, mz = disp[i, 0], disp[i, 1], disp[i, 2]
+        # A swelling or shrinking protoplast takes its contents along
+        carry = math.exp(-max(d - lie, 0.0) / 26.0)
+        cax = carry * drift[sj, 0]
+        cay = carry * drift[sj, 1]
         if s < lie:                              # pressed against the membrane
             over = (lie - s) * (1.0 - math.exp(-9.0 * h))
             mx += over * ix
             my += over * iy
             mz += over * iz
             if side > 0.5:
-                b = 1.6 * (lie - s)
+                b = min(3.0 * (lie - s), 8.0)
                 for k in range(-1, 3):
-                    bump[(sj + k) % n] = max(bump[(sj + k) % n], min(b, 6.0))
+                    bump[(sj + k) % n] = max(bump[(sj + k) % n], b)
         ml = math.sqrt(mx * mx + my * my + mz * mz)
         lim = 9.0 * h
         if ml > lim:
             mx *= lim / ml
             my *= lim / ml
             mz *= lim / ml
-        pos[i, 0] = x + h * vel[i, 0] + mx
-        pos[i, 1] = y + h * vel[i, 1] + my
+        pos[i, 0] = x + h * vel[i, 0] + mx + cax
+        pos[i, 1] = y + h * vel[i, 1] + my + cay
         pos[i, 2] = z + h * vel[i, 2] + mz
 
         # The disc settles flat into the film, wobbling a little
@@ -382,9 +407,12 @@ def _advance(
 ):
     """Advance membranes and organelles of every cell together."""
     nc = p.shape[0]
+    drift = np.zeros((p.shape[1], 2))
     for m in range(n_macro):
         for c in range(nc):
+            drift[:] = 0.0
             if moving[c]:
+                drift[:] = -p[c]
                 for k in range(CONTOUR_SUB):
                     t = (m + (k + 1.0) / CONTOUR_SUB) / n_macro
                     lev = lev0[c] + (lev1[c] - lev0[c]) * t
@@ -393,10 +421,11 @@ def _advance(
                         area0[c], lev, shrink[c], h / CONTOUR_SUB,
                     )
                 _contour_frame(p[c], pn[c])
+                drift += p[c]
             lev = lev0[c] + (lev1[c] - lev0[c]) * (m + 1.0) / n_macro
             _step_organelles(
                 h, noise[m], off[c], off[c + 1], pos, vel, nrm3, psi, rad, thk, strain,
-                ou, vig, home, held, seg, ride, rideq, p[c], pn[c],
+                ou, vig, home, held, seg, ride, rideq, p[c], pn[c], drift,
                 hh[c] * (1.0 - 0.16 * lev), fdir[c], speed[c], sgeo[c], sstr[c], bump[c],
                 disp, qt, m == 0,
             )
