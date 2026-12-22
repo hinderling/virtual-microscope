@@ -235,52 +235,64 @@ def setup_my_backend(**kwargs):
 
 ```
 src/virtual_microscope/
+├── __init__.py                    # Top-level exports: load_backend, load_wellplate, MicroscopeRig
 ├── base/
-│   └── sim_base.py              # SimBase ABC: shared microscope state & pipeline
+│   └── sim_base.py                # SimBase ABC: shared microscope state & pipeline
 ├── sims/
 │   ├── voronoi/
-│   │   ├── voronoi.py           # VoronoiSim: Voronoi tessellation tissue
-│   │   └── tissue_dynamics.py   # DynamicVoronoiSim: migration, division, wound healing, hooks
+│   │   ├── voronoi.py             # VoronoiSim: Voronoi tessellation tissue
+│   │   └── tissue_dynamics.py     # DynamicVoronoiSim: migration, division, wound healing, hooks
 │   └── cell/
-│       ├── sim.py               # ScatteredCellSim (optogenetic fibroblast backend)
-│       ├── renderer.py          # Cell cycle rendering (brightfield, nucleus, membrane)
-│       ├── chromatin.py         # Chromatin/chromosome drawing functions
-│       ├── apoptosis.py         # Apoptosis phase rendering
-│       ├── cycle_manager.py     # Division/death population dynamics
-│       ├── cycle.py             # CellCycleNormal: cell cycle state machine
-│       ├── cell.py              # CellBase: core physics (Numba-accelerated)
-│       ├── normal.py            # NormalCell: default cell type
-│       ├── drug.py              # DrugResponseCell
-│       ├── optogenetic.py       # OptogeneticCell
-│       └── spatial_grid.py      # Spatial indexing for collision detection
+│       ├── sim.py                 # ScatteredCellSim (optogenetic fibroblast backend)
+│       ├── renderer.py            # Cell cycle rendering (brightfield, nucleus, membrane)
+│       ├── chromatin.py           # Chromatin/chromosome drawing functions
+│       ├── apoptosis.py           # Apoptosis phase rendering
+│       ├── cycle_manager.py       # Division/death population dynamics
+│       ├── cycle.py               # CellCycleNormal: cell cycle state machine
+│       ├── cell.py                # CellBase: core physics (Numba-accelerated)
+│       ├── normal.py              # NormalCell: default cell type
+│       ├── drug.py                # DrugResponseCell
+│       ├── optogenetic.py         # OptogeneticCell
+│       └── spatial_grid.py        # Spatial indexing for collision detection
 ├── engine/
-│   ├── simulation_bridge.py     # SimulationBridge: sim ↔ device adapter
-│   ├── realtime.py              # RealtimeEngine: background sim thread
-│   ├── slm_processor.py         # SLMProcessor: mask mapping & decay field
-│   └── multi_field_sim.py       # MultiFieldBridge: multi-position experiments
+│   ├── simulation_bridge.py       # SimulationBridge: sim <-> device adapter
+│   ├── realtime.py                # RealtimeEngine: background sim thread
+│   ├── slm_processor.py           # SLMProcessor: mask mapping & decay field
+│   ├── multi_field_sim.py         # MultiFieldBridge: multi-position experiments
+│   ├── wellplate.py               # WellPlateBridge & PlateSpec: lazy multi-well plate engine
+│   └── rig.py                     # MicroscopeRig: reusable hardware rig with sample hot-swapping
+├── rigs/
+│   ├── inverted_brightfield.cfg   # Transmitted-light brightfield/phase rig preset
+│   ├── inverted_widefield.cfg     # Inverted widefield fluorescence + transmitted-light rig preset
+│   └── inverted_widefield_dmd.cfg # Widefield + DMD/SLM photomanipulation rig preset
 ├── pipeline/
-│   ├── optical_pipeline.py      # OpticalPipeline: noise, PSF, vignetting
-│   ├── debris_overlay.py        # Debris/dirt overlay effects
-│   └── nuclear_texture.py       # Textured nuclear rendering
+│   ├── optical_pipeline.py        # OpticalPipeline: noise, PSF, vignetting
+│   ├── transmitted_optics.py      # TransmittedOpticsEngine: BF, Phase, DIC, Darkfield synthesis
+│   ├── spectral.py                # SpectralTransferEngine: FPbase excitation/emission mixing
+│   ├── fluorophores.py            # Fluorophore photophysics registry (peak ex/em, eps, QY, bleach)
+│   ├── image_utils.py             # Shared fast blur, vignette maps, noise & Beer-Lambert helpers
+│   ├── debris_overlay.py          # Debris/dirt overlay effects
+│   └── nuclear_texture.py         # Textured nuclear rendering
 ├── backends/
-│   ├── __init__.py              # load_backend(), list_backends(), describe_backends()
-│   ├── bacteria/                # one directory per backend (32 total)
-│   │   ├── __init__.py          #   BACKEND_INFO + create_sim() + setup_bacteria()
-│   │   ├── sim.py               #   BacteriaSim(SimBase)
-│   │   ├── bacteria.cfg         #   device & channel config
-│   │   └── showcase.py          #   gallery image generator
-│   └── .../                     # 31 more backends
+│   ├── __init__.py                # load_backend(), list_backends(), describe_backends()
+│   ├── bacteria/                  # one directory per backend (32 total)
+│   │   ├── __init__.py            #   BACKEND_INFO + create_sim() + setup_bacteria()
+│   │   ├── sim.py                 #   BacteriaSim(SimBase)
+│   │   ├── bacteria.cfg           #   device & channel config
+│   │   ├── bacteria.sim.json      #   sim metadata sidecar
+│   │   └── showcase.py            #   gallery image generator
+│   └── .../                       # 31 more backends
 ├── devices/
-│   ├── sim_server.py            # SimServer: main pymmcore device adapter
-│   ├── new_experiment.py        # NewExperimentDevice: reset/recreate
-│   ├── camera.py                # Camera device adapter
-│   ├── shutter.py               # Shutter device adapter
-│   ├── slm.py                   # SLM device adapter
-│   ├── stage.py                 # XY stage device adapter
-│   ├── z_stage.py               # Z (focus) stage device adapter
-│   └── state.py                 # State device (objective, temperature, etc.)
-├── _init_standard.py            # load_cfg() — wires everything together
-└── _showcase_utils.py           # Shared helpers for showcase image generation
+│   ├── sim_server.py              # SimServer: main pymmcore device adapter
+│   ├── new_experiment.py          # NewExperimentDevice: reset/recreate
+│   ├── camera.py                  # Camera device adapter
+│   ├── shutter.py                 # Shutter device adapter
+│   ├── slm.py                     # SLM device adapter
+│   ├── stage.py                   # XY stage device adapter
+│   ├── z_stage.py                 # Z (focus) stage device adapter
+│   └── state.py                   # State device (objective, temperature, etc.)
+├── _init_standard.py              # load_cfg(): wires sim, bridge, core & RealtimeEngine
+└── _showcase_utils.py             # Shared helpers for showcase image generation
 ```
 
 ## Acknowledgements
