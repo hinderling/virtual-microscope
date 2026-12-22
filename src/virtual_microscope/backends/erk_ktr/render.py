@@ -20,14 +20,13 @@ fixed random function of simulated time, so rendering needs no state and changes
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-
 import cv2
 import numpy as np
 from numba import njit
 
 from virtual_microscope.backends.erk_ktr import cells as cl
 from virtual_microscope.backends.erk_ktr.optics import blur
+from virtual_microscope.pipeline.threading_utils import parallel_ranges
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField, TransmittedOpticsEngine
 
 _TWO_PI = 2.0 * np.pi
@@ -61,8 +60,6 @@ OPD_PER_RAD, SCATTER_GAIN = 0.62, 0.8      # units of the shared condenser optic
 LAMELLA_H = 0.40                # height of a lamella
 FLANK_H = 1.2                   # height close to an edge under tension
 MOUND_H = 4.4                   # perinuclear height at mean spreading
-
-_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="erk-raster")
 
 # ── random functions of time ─────────────────────────────────────────────────
 
@@ -714,9 +711,7 @@ class CellRenderer:
                 g["dist"], g["dist_org"], float(g["dist_scale"]), g["dist_shape"], g["nuc"], g["nr"], g["nucleoli"], g["shape"],
                 level, g["tex"], fine, coarse, self.tiles.fixed("chromatin", scale), self.tiles.fixed("ridges", scale),
                 fine.shape[0] / self.tiles.WORLD, float(t))
-        cuts = np.linspace(0, shape[0], 5).astype(int)
-        for job in [_POOL.submit(_raster, a, b, *args) for a, b in zip(cuts[:-1], cuts[1:])]:
-            job.result()
+        parallel_ranges(shape[0], _raster, *args, min_per_worker=32)
         return out, aux
 
     # ── wells ────────────────────────────────────────────────────────────

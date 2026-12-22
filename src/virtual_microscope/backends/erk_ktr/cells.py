@@ -36,10 +36,10 @@ Cells live inside wells: rounded squares with a hard wall (1 world px = 1 um).
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-
 import numpy as np
 from numba import njit
+
+from virtual_microscope.pipeline.threading_utils import parallel_ranges
 
 # ── outline ───────────────────────────────────────────────────────────
 N_VERT = 96             # directions at which the outline is sampled
@@ -710,7 +710,6 @@ class Population:
     FIBRE_LIFE = 9.0        # s: retraction fibres thin out and are cleared
     FIBRE_MAX_UM = 45.0     # length at which one has snapped
     WARMUP = 14.0           # s of crawling before t = 0, so that shapes have a history
-    _POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="erk-crawl")
     _CHUNK = 160            # fewer cells per thread are not worth the dispatch
 
     def __init__(self, centers, seeds, base_r, base_radius, cell_well, wells, half, corner, seed):
@@ -776,14 +775,7 @@ class Population:
 
     def _run(self, kernel, *args) -> None:
         """Run a row-wise kernel, split over threads for large populations."""
-        parts = min(4, max(1, self.n // self._CHUNK))
-        if parts == 1:
-            kernel(0, self.n, *args)
-            return
-        cuts = np.linspace(0, self.n, parts + 1).astype(int)
-        jobs = [self._POOL.submit(kernel, a, b, *args) for a, b in zip(cuts[:-1], cuts[1:])]
-        for job in jobs:
-            job.result()
+        parallel_ranges(self.n, kernel, *args, min_per_worker=self._CHUNK)
 
     def _crawl(self, dt: float) -> None:
         s = self.state
