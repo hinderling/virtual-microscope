@@ -44,10 +44,12 @@ SISTER_SHRINK = 1.0 - 0.5 ** (1.0 / 3.0)
 
 # Death
 NECROSIS_RATE = 0.05              # per s, once oxygen has run out
-CORE_LIFE = 125.0                 # s a dead cell stays recognisable ...
-LYSIS = 60.0                      # ... and then needs to dissolve
+CORE_LIFE = 230.0                 # s a dead core cell stays recognisable ...
+LOOSE_LIFE = 80.0                 # ... and a shed one, which is soon washed apart
+LYSIS = 60.0                      # then it needs this long to dissolve
+COLLAPSE = 45.0                   # s in which the tissue sinks into holes left by dissolved cells
 SHED_RATE = 4.5e-4                # apoptosis of an exposed rim cell, per s
-BUD_RATE = 0.9e-4                 # live cells leaving the surface, per s
+BUD_RATE = 0.8e-4                 # live cells leaving the surface, per s
 HEAT_KILL = 0.012                 # per s and degree above 42 C
 
 # Mechanics
@@ -333,7 +335,7 @@ class Tissue:
         self.r_full[new] = 0.5 * self.spacing * rng.uniform(0.75, 1.1, len(new))
         alive = rng.random(len(new)) < 0.30
         self.dead[new] = np.where(alive, -1.0, rng.uniform(8.0, 150.0, len(new)))
-        self.life[new] = CORE_LIFE * rng.uniform(1.0, 3.0, len(new))
+        self.life[new] = LOOSE_LIFE * rng.uniform(0.7, 3.0, len(new))
         self.apop[new] = True
         self._alloc()
         # Sub-cellular fragments: x, y, z, radius, birth, life span, brightness (calcein, PI), density
@@ -479,6 +481,11 @@ class Tissue:
         grid = self._flow_r
         gain = np.histogram(rho, bins=grid, weights=(vol - self.vol) / h)[0]
         self.vol = vol
+        # Holes in the core (too little tissue in a shell) pull their surroundings in
+        shell = np.diff(grid ** 3)
+        filled = np.histogram(rho, bins=grid, weights=vol)[0] / shell
+        interior = grid[1:] < self.radius_now() - 1.6 * self.spacing
+        gain -= np.maximum(0.0, 0.62 - filled) * shell * interior / COLLAPSE
         # incompressible: 4 pi r^2 v = d/dt of the volume inside r (cells fill ~68 % as spheres)
         total = np.concatenate([[0.0], np.cumsum(gain)])
         v = total / (3.0 * 0.68 * np.maximum(grid, 9.0) ** 2) * np.minimum(1.0, grid / 9.0)
@@ -612,7 +619,7 @@ class Tissue:
         leave |= budding & (u < 1.0 - math.exp(-h * BUD_RATE))
         if leave.any():
             self.det[leave] = 0.0
-            self.life[leave] = CORE_LIFE * rng.uniform(1.2, 3.0, int(leave.sum()))
+            self.life[leave] = LOOSE_LIFE * rng.uniform(0.7, 2.2, int(leave.sum()))
             self._spawn_bits(self.pos[leave & (self.dead >= 0.0)])
         crowded = max(0, self.n_free() - 320)
         gone = (self.dead > self.life + LYSIS)
