@@ -12,7 +12,7 @@ DIC_BG = 143.0
 DIC_AMPLITUDE = 96.0
 DIC_SHEAR = 8.5            # shear distance x phase slope, per unit gradient of the optical path
 
-TEXTURE_OPD, VESICLE_OPD, MITO_OPD, NUCLEOLUS_OPD = 0.050, 0.20, 0.125, 0.24
+TEXTURE_OPD, VESICLE_OPD, MITO_OPD, NUCLEOLUS_OPD = 0.050, 0.17, 0.085, 0.22
 
 
 @njit(cache=True, fastmath=True)
@@ -27,6 +27,7 @@ def compose(opd, env, nuc, own, edge, tex_f, tex_c, gran, nucl, chrom, wall, spe
             g = gran[y, x]
             n = nucl[y, x]
             c = chrom[y, x]
+            c /= one + f32(1.9) * c            # stacked chromosomes saturate
             v = opd[y, x] + specks[y, x] + c + f32(NUCLEOLUS_OPD) * n
             a = f32(0.10) * n + f32(0.32) * c + wall[y, x]
             s = f32(0.6) * wall[y, x] + f32(0.30) * n + f32(0.6) * c

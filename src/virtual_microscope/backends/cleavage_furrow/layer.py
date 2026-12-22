@@ -252,7 +252,8 @@ class Tissue:
         where[parent[:k]] = np.arange(k)
         peel = self.peel()[parent]
         sister = np.where(peel > 0.0, where[self.sister[parent]], -1)
-        relax_particles(px, py, pr, weight, mobility, parent, sister, peel, int(n_iter), float(mu), lo, lo, hi, hi, crowd)
+        tall = np.where(np.arange(len(px)) < k, self.lift[parent], 1.0)
+        relax_particles(px, py, pr, weight, mobility, tall, parent, sister, peel, int(n_iter), float(mu), lo, lo, hi, hi, crowd)
         # Linked lobes share one displacement, so plain assignment is correct
         self.x[parent] += px - x_old
         self.y[parent] += py - y_old

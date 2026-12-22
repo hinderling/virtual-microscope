@@ -66,6 +66,92 @@ def _step3(x):
     return x * x * (np.float32(3.0) - np.float32(2.0) * x)
 
 
+@njit(cache=True, fastmath=True)
+def _cull(x, y, wx, wy, hd, c, slack, pool, n_pool, out, lower):
+    """Copy to ``out`` the cells of ``pool`` that can matter within ``hd`` of ``(x, y)``.
+
+    ``(wx, wy)`` is the border displacement there; it varies by up to ~0.8 per px.
+    """
+    hd += min(0.8 * hd, 5.0)
+    best = 1e9
+    steep = 0.0
+    for k in range(n_pool):
+        i = pool[k]
+        soft = np.float32(1.0) - c[i, MH]
+        dx, dy = _toward(x + soft * wx, y + soft * wy, c, i)
+        dc = math.sqrt(dx * dx + dy * dy)
+        bul, pee, wob = c[i, BULGE], c[i, PEEL], c[i, WOB]
+        far = dc + hd + wob
+        v = far - c[i, W] + CLING * (bul * (far - c[i, R]) + pee * max(0.0, far - c[i, FACE]))
+        if v < best:
+            best = v
+        inn = max(dc - hd - wob, 0.0)      # lower bound over the region
+        lower[k] = inn - c[i, W] + CLING * (bul * (inn - c[i, R] - LOOSE * wob) + pee * min(0.0, inn - c[i, FACE]))
+        if max(bul, pee) > steep and dc - hd - c[i, R] < 2.0 * EDGE_MAX:
+            steep = max(bul, pee)
+    m = 0
+    for k in range(n_pool):
+        if lower[k] < best + slack * (1.0 + 0.5 * CLING * steep) and m < out.shape[0]:
+            out[m] = pool[k]
+            m += 1
+    return m
+
+
+@njit(cache=True, fastmath=True)
+def _distances(c, i, shape, n, ptx, pty, wpx, wpy, ph, ux, uy, dist, reach):
+    """Priority of cell ``i`` (lowest wins), its gradient, distance and reach at ``n`` points."""
+    f32 = np.float32
+    one, zero = f32(1.0), f32(0.0)
+    cling = f32(CLING)
+    soft = one - c[i, MH]
+    px, py, axx, axy, half = c[i, PX], c[i, PY], c[i, UX], c[i, UY], c[i, HALF]
+    pull, base, cut = c[i, BULGE], c[i, W], c[i, CUT]
+    rad = c[i, R]
+    if c[i, WOB] <= f32(0.02) and c[i, PEEL] <= f32(0.01):
+        # The ordinary case, written without branches so that it is vectorised
+        slope = one + cling * pull
+        for q in range(n):
+            dx, dy = ptx[q] + soft * wpx[q] - px, pty[q] + soft * wpy[q] - py
+            t = min(max(dx * axx + dy * axy, -half), half)
+            dx -= t * axx
+            dy -= t * axy
+            d = np.sqrt(dx * dx + dy * dy) + f32(1e-4)
+            g = slope / d
+            ux[q] = dx * g
+            uy[q] = dy * g
+            dist[q] = d
+            reach[q] = cut
+            ph[q] = d - base + cling * pull * (d - rad)
+        return
+    for q in range(n):
+        dx, dy = _toward(ptx[q] + soft * wpx[q], pty[q] + soft * wpy[q], c, i)
+        d = math.sqrt(dx * dx + dy * dy) + f32(1e-4)
+        ex = dx / d
+        ey = dy / d
+        loose = zero
+        if c[i, WOB] > f32(0.02):
+            # Raised cells are not perfect spheres, and the collar of neighbours follows
+            # them only loosely
+            u = min(d / rad, one)
+            u *= u * rad
+            loose = max(f32(LOOSE) * u * _outline(-ey, ex, shape, i), f32(-0.7))
+            d = max(d - u * _outline(ex, ey, shape, i), f32(1e-3))
+        slope = one + cling * pull
+        p = d - base + cling * pull * (d - rad - loose)
+        rch = cut
+        if c[i, PEEL] > f32(0.01):
+            # Contracting trailing edge towards the sister cell
+            u = _step3((ex * c[i, SDX] + ey * c[i, SDY]) * f32(1.25)) * c[i, PEEL]
+            p += cling * u * (d - c[i, FACE])
+            slope += cling * u
+            rch -= u * max(cut - c[i, FACE] - f32(PEEL_SKIRT), zero)
+        ux[q] = ex * slope
+        uy[q] = ey * slope
+        dist[q] = d
+        reach[q] = rch
+        ph[q] = p
+
+
 @njit(cache=True, fastmath=True, nogil=True)
 def _sheet_rows(row0, row1, ox, oy, scale, c, shape, warp_x, warp_y, tile_f, tile_c, tile_scale,
                 opd, env, own, edge, tex_f, tex_c):
@@ -79,94 +165,66 @@ def _sheet_rows(row0, row1, ox, oy, scale, c, shape, warp_x, warp_y, tile_f, til
     H, W_ = opd.shape
     n = c.shape[0]
     inv = 1.0 / scale
+    everyone = np.arange(n)
+    near = np.empty(48, np.int64)
     cand = np.empty(48, np.int64)
-    ph = np.empty(48, f32)
-    ux = np.empty(48, f32)
-    uy = np.empty(48, f32)
-    dist = np.empty(48, f32)
-    reach = np.empty(48, f32)
+    # Per block and candidate: priority, its gradient, distance and reach at every pixel
+    ph, ux, uy, dist, reach = (
+        np.empty((48, 64), f32), np.empty((48, 64), f32), np.empty((48, 64), f32), np.empty((48, 64), f32),
+        np.empty((48, 64), f32))
+    ptx, pty, wpx, wpy = np.empty(64, f32), np.empty(64, f32), np.empty(64, f32), np.empty(64, f32)
     lower = np.empty(n)
-    hd = 0.7072 * TILE * inv
-    slack = 2.0 * EDGE_MAX + 9.0
+    # Two levels: most blocks lie inside a single cell and need no neighbour at all
+    block = 4 if scale < 1.5 else 8
+    slack = 2.0 * EDGE_MAX + 6.0
     one, zero, half = f32(1.0), f32(0.0), f32(0.5)
-    cling = f32(CLING)
+    lim2 = f32((EDGE_MAX + 2.5) ** 2)
     emax = f32(EDGE_MAX)
 
     for ty in range(row0, row1, TILE):
         for tx in range(0, W_, TILE):
-            cxw = f32(ox + (tx + 0.5 * TILE) * inv)
-            cyw = f32(oy + (ty + 0.5 * TILE) * inv)
-            best = 1e9
-            steep = 0.0
-            for i in range(n):
-                dx, dy = _toward(cxw, cyw, c, i)
-                dc = math.sqrt(dx * dx + dy * dy)
-                bul, pee, wob = c[i, BULGE], c[i, PEEL], c[i, WOB]
-                out = dc + hd + wob
-                v = out - c[i, W] + CLING * (bul * (out - c[i, R]) + pee * max(0.0, out - c[i, FACE]))
-                if v < best:
-                    best = v
-                inn = max(dc - hd - wob, 0.0)      # lower bound over the tile
-                lower[i] = inn - c[i, W] + CLING * (
-                    bul * (inn - c[i, R] - LOOSE * wob) + pee * min(0.0, inn - c[i, FACE]))
-                if max(bul, pee) > steep and dc - hd - c[i, R] < 2.0 * EDGE_MAX:
-                    steep = max(bul, pee)
-            m_t = 0
-            for i in range(n):
-                if lower[i] < best + slack * (1.0 + 0.5 * CLING * steep) and m_t < 48:
-                    cand[m_t] = i
-                    m_t += 1
+            wy, wx = min(ty + TILE // 2, H - 1), min(tx + TILE // 2, W_ - 1)
+            n_near = _cull(f32(ox + (tx + 0.5 * TILE) * inv), f32(oy + (ty + 0.5 * TILE) * inv),
+                           warp_x[wy, wx], warp_y[wy, wx], 0.7072 * TILE * inv, c, slack, everyone, n, near, lower)
+            for cell in range((TILE // block) ** 2):
+                by, bx = ty + cell // (TILE // block) * block, tx + cell % (TILE // block) * block
+                if by >= row1 or bx >= W_:
+                    continue
+                wy, wx = min(by + block // 2, H - 1), min(bx + block // 2, W_ - 1)
+                m_t = _cull(f32(ox + (bx + 0.5 * block) * inv), f32(oy + (by + 0.5 * block) * inv),
+                            warp_x[wy, wx], warp_y[wy, wx], 0.7072 * block * inv, c, slack, near, n_near, cand, lower)
+                x1, y1 = min(W_, bx + block), min(row1, by + block)
+                nx = x1 - bx
+                n_px = nx * (y1 - by)
+                for y in range(by, y1):
+                    for x in range(bx, x1):
+                        q = (y - by) * nx + x - bx
+                        ptx[q], pty[q] = f32(ox + (x + 0.5) * inv), f32(oy + (y + 0.5) * inv)
+                        wpx[q], wpy[q] = warp_x[y, x], warp_y[y, x]
+                for k in range(m_t):
+                    i = cand[k]
+                    _distances(c, i, shape, n_px, ptx, pty, wpx, wpy, ph[k], ux[k], uy[k], dist[k], reach[k])
 
-            for y in range(ty, min(row1, ty + TILE)):
-                yw = f32(oy + (y + 0.5) * inv)
-                for x in range(tx, min(W_, tx + TILE)):
-                    xw = f32(ox + (x + 0.5) * inv)
-                    wxp = warp_x[y, x]
-                    wyp = warp_y[y, x]
+                y, x = by, bx - 1
+                for r in range(n_px):
+                    x += 1
+                    if x == x1:
+                        y, x = y + 1, bx
+                    xw, yw, wxp, wyp = ptx[r], pty[r], wpx[r], wpy[r]
                     b = 0
-                    pb = f32(1e9)
-                    for k in range(m_t):
-                        i = cand[k]
-                        soft = one - c[i, MH]
-                        dx, dy = _toward(xw + soft * wxp, yw + soft * wyp, c, i)
-                        d = math.sqrt(dx * dx + dy * dy) + f32(1e-4)
-                        ex = dx / d
-                        ey = dy / d
-                        loose = zero
-                        if c[i, WOB] > f32(0.02):
-                            # Raised cells are not perfect spheres, and the collar of
-                            # neighbours follows them only loosely
-                            q = min(d / c[i, R], one)
-                            q *= q * c[i, R]
-                            loose = max(f32(LOOSE) * q * _outline(-ey, ex, shape, i), f32(-0.7))
-                            d = max(d - q * _outline(ex, ey, shape, i), f32(1e-3))
-                        pull = c[i, BULGE]
-                        p = d - c[i, W] + cling * pull * (d - c[i, R] - loose)
-                        rch = c[i, CUT]
-                        if c[i, PEEL] > f32(0.01):
-                            # Contracting trailing edge towards the sister cell
-                            q = _step3((ex * c[i, SDX] + ey * c[i, SDY]) * f32(1.25)) * c[i, PEEL]
-                            p += cling * q * (d - c[i, FACE])
-                            pull += q
-                            rch -= q * max(c[i, CUT] - c[i, FACE] - f32(PEEL_SKIRT), zero)
-                        slope = one + cling * pull
-                        ux[k] = ex * slope
-                        uy[k] = ey * slope
-                        dist[k] = d
-                        reach[k] = rch
-                        ph[k] = p
-                        if p < pb:
-                            pb = p
+                    for k in range(1, m_t):
+                        if ph[k, r] < ph[b, r]:
                             b = k
+                    pb = ph[b, r]
                     i = cand[b]
                     own[y, x] = -1
                     edge[y, x] = zero
                     env[y, x] = zero
                     opd[y, x] = zero
                     # Free edges are ragged on a finer scale than junctions
-                    free = reach[b] - dist[b]
+                    free = reach[b, r] - dist[b, r]
                     if free < f32(5.0):
-                        free += f32(0.45) * (tile_noise(tile_c, xw, yw, tile_scale))
+                        free += f32(0.5) * tile_noise(tile_c, xw, yw, f32(0.5) * tile_scale)
                     if c[i, LOBE] > half or free * f32(scale) < f32(-0.5):
                         continue
 
@@ -180,12 +238,13 @@ def _sheet_rows(row0, row1, ox, oy, scale, c, shape, warp_x, warp_y, tile_f, til
                     for k in range(m_t):
                         if k == b:
                             continue
-                        dp = ph[k] - pb
-                        gx = ux[k] - ux[b]
-                        gy = uy[k] - uy[b]
-                        ej = dp / max(math.sqrt(gx * gx + gy * gy), f32(0.35))
-                        if ej > f32(EDGE_MAX + 2.5):
+                        dp = ph[k, r] - pb
+                        gx = ux[k, r] - ux[b, r]
+                        gy = uy[k, r] - uy[b, r]
+                        g2 = max(gx * gx + gy * gy, f32(0.1225))
+                        if dp * dp > lim2 * g2:
                             continue
+                        ej = dp / math.sqrt(g2)
                         j = cand[k]
                         if ej < ne:
                             ne = ej
@@ -201,7 +260,7 @@ def _sheet_rows(row0, row1, ox, oy, scale, c, shape, warp_x, warp_y, tile_f, til
                     e = max(min(e, free) - h * h * f32(0.625), zero)
 
                     m = c[i, MH]
-                    cov = min(max(free * f32(scale) + half, zero), one)
+                    cov = min(max(free * f32(0.8 * scale) + f32(0.4), zero), one)
                     # Flat cells end just before a raised neighbour instead of touching it
                     cc = min(max(ne * f32(scale), zero), one)
                     rr = rival * rival
@@ -244,9 +303,15 @@ def _sheet_rows(row0, row1, ox, oy, scale, c, shape, warp_x, warp_y, tile_f, til
 
 @njit(cache=True, fastmath=True, inline="always")
 def tile_noise(tile, x, y, tile_scale):
-    """Nearest-pixel lookup of periodic noise at a world position."""
+    """Bilinear lookup of periodic noise at a world position."""
     n = tile.shape[0]
-    return tile[int(math.floor(y * tile_scale)) % n, int(math.floor(x * tile_scale)) % n]
+    u, v = x * tile_scale, y * tile_scale
+    a, b = int(math.floor(u)), int(math.floor(v))
+    fu, fv = np.float32(u - a), np.float32(v - b)
+    a, b = a % n, b % n
+    c, d = (a + 1) % n, (b + 1) % n
+    one = np.float32(1.0)
+    return ((one - fv) * ((one - fu) * tile[b, a] + fu * tile[b, c]) + fv * ((one - fu) * tile[d, a] + fu * tile[d, c]))
 
 
 def raster_sheet(*args, height: int) -> None:

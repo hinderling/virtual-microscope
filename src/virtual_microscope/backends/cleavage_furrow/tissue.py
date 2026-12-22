@@ -51,6 +51,7 @@ BULGE_DECAY = 30.0    # ... and the steps over which it relaxes into a polygon
 LOOSE = 1.4           # unevenness of the cleft around a raised cell, relative to its own
 EDGE_MAX = 7.0        # border distances are only resolved up to this value
 CONTACT = 0.952       # hexagonal packing distance / (r_i + r_j) at equal area
+TALL_GAP = 0.06       # two raised cells touch without overlapping
 N_EXT = 24            # angular samples of a cell outline
 R_MATURE = 35.0       # typical radius of a grown flat cell
 
@@ -224,13 +225,14 @@ def _neighbour_pairs(px, py, pr, parent, ia, ib):
 
 
 @njit(cache=True)
-def relax_particles(px, py, pr, weight, mobility, parent, sister, peel, n_iter, mu, x0, y0, x1, y1, crowd):
+def relax_particles(px, py, pr, weight, mobility, tall, parent, sister, peel, n_iter, mu, x0, y0, x1, y1, crowd):
     """Overdamped relaxation of soft particles, in place.
 
     Particles sharing a ``parent`` move as one rigid body.  ``weight`` < 1 keeps two
     still-overlapping lobes from pushing twice as hard as one cell.  ``crowd`` receives the
     summed overlap of each particle, i.e. how hard it is being squeezed.  ``sister`` is the
     index of the sister particle (-1: none), which is repelled with strength ``peel``.
+    ``tall`` (0..1) marks cells that stand up: two of them are stiff and do not overlap.
     """
     n = px.shape[0]
     max_pairs = 24 * n + 16
@@ -251,7 +253,8 @@ def relax_particles(px, py, pr, weight, mobility, parent, sister, peel, n_iter, 
             dx = px[b] - px[a]
             dy = py[b] - py[a]
             d = math.sqrt(dx * dx + dy * dy) + 1e-6
-            rest = CONTACT * (pr[a] + pr[b])
+            stiff = tall[a] * tall[b]
+            rest = (CONTACT + TALL_GAP * stiff) * (pr[a] + pr[b])
             if sister[a] == b and peel[a] > 0.0:
                 far = rest * (1.0 + PEEL_PUSH * peel[a])
                 f = far - d if d < far else (1.0 - peel[a]) * min(0.0, far - d)
@@ -264,7 +267,7 @@ def relax_particles(px, py, pr, weight, mobility, parent, sister, peel, n_iter, 
                 if s >= 1.0:
                     continue
                 f = -0.5 * (d - rest) * (1.0 - s)
-            f *= weight[a] * weight[b]
+            f *= weight[a] * weight[b] * (1.0 + 1.5 * stiff)
             ux = dx / d * f
             uy = dy / d * f
             fx[a] -= ux

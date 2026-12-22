@@ -30,12 +30,12 @@ RUN_RATE, STOP_RATE = 0.045, 0.24     # switching of motile vesicles (1 / step)
 RUN_SPEED = 1.3, 3.2          # world px / step
 RUN_TAU = 0.55                # a cargo speeds up and slows down over this time (steps)
 # Mitochondria: wandering of the position (world px), of the orientation and of the bends (rad)
-MITO_SD = np.array([1.9, 1.9, 0.38, 0.55, 0.45], np.float32)
+MITO_SD = np.array([1.9, 1.9, 0.38, 0.48, 0.40], np.float32)
 MITO_TAU = np.array([70.0, 70.0, 45.0, 26.0, 19.0], np.float32)
 # Nucleoli
 NUCL_SD, NUCL_TAU, DEPTH_SD, DEPTH_TAU = 0.045, 45.0, 0.22, 80.0
 # Stress fibres
-N_FIBRES = 9
+N_FIBRES = 16
 
 
 class Organelles:
@@ -90,10 +90,10 @@ class Organelles:
 
         n = N_MITO
         m[:, 0] = rng.uniform(0.0, 2.0 * math.pi, n)
-        m[:, 1] = np.clip(rng.beta(1.2, 2.3, n), 0.03, 0.85)
-        m[:, 2] = np.clip(rng.lognormal(math.log(5.2), 0.45, n), 2.0, 13.0)
+        m[:, 1] = np.clip(rng.beta(1.2, 2.9, n), 0.03, 0.70)
+        m[:, 2] = np.clip(rng.lognormal(math.log(5.8), 0.48, n), 1.8, 15.0)
         m[:, 3] = rng.uniform(0.30, 0.46, n)
-        m[:, 4] = rng.uniform(0.35, 0.80, n)
+        m[:, 4] = rng.uniform(0.35, 0.85, n) * (1.0 - 0.75 * m[:, 1])   # few and thin in the lamella
         m[:, 5] = rng.normal(0.0, 0.7, n)
         m[:, 6] = m[:, 0] + rng.normal(0.0, 0.75, n)      # mostly along the radial microtubules
         self.run[i] = 0.0
@@ -371,6 +371,11 @@ def stamp_lines(out, own, edge, pts, par, beads, cover):
         gid = int(par[k, 2])
         wave = beads.shape[0] > 0 and beads[k, 2] > zero
         run = zero
+        if wave:
+            total = zero
+            for a in range(m - 1):
+                total += math.hypot(pts[k, a + 1, 0] - pts[k, a, 0], pts[k, a + 1, 1] - pts[k, a, 1])
+            end = f32(4.0) / max(total, one)
         for a in range(m - 1):
             ax, ay = pts[k, a, 0], pts[k, a, 1]
             ex, ey = pts[k, a + 1, 0] - ax, pts[k, a + 1, 1] - ay
@@ -405,7 +410,11 @@ def stamp_lines(out, own, edge, pts, par, beads, cover):
                         continue
                     z = amp * q
                     if wave:
-                        z *= one + beads[k, 2] * math.cos((run + u) * beads[k, 0] + beads[k, 1])
+                        # Uneven beads (sarcomere-like units), fading towards both ends
+                        p = (run + u) * beads[k, 0] + beads[k, 1]
+                        z *= one + beads[k, 2] * f32(0.5) * (math.cos(p) + math.cos(f32(0.618) * p + f32(1.3)))
+                        p = (run + u) * end
+                        z *= min(max(min(p, f32(4.0) - p), zero), one)
                     if gid >= 0:
                         z *= min(one, edge[y, x] * f32(0.5))
                     elif own[y, x] >= 0:
@@ -481,17 +490,17 @@ class StressFibres:
         n = len(i)
         if n == 0:
             return
-        off = r[i] * np.sqrt(rng.random(n)) * 0.72
+        off = r[i] * np.sqrt(rng.random(n)) * 0.66
         a = rng.uniform(0.0, 2.0 * math.pi, n)
         # Central bundles follow the long axis, peripheral ones run along the border
         arc = rng.random(n) < 0.45
-        direction = np.where(arc, a + 0.5 * math.pi, ang[i]) + rng.normal(0.0, 0.22, n)
+        direction = np.where(arc, a + 0.5 * math.pi, ang[i]) + rng.normal(0.0, 0.13, n)
         off = np.where(arc, r[i] * rng.uniform(0.55, 0.85, n), off)
         self.geo[i, k] = np.column_stack([
             x[i] + off * np.cos(a), y[i] + off * np.sin(a), direction,
-            r[i] * rng.uniform(0.6, 1.35, n), np.where(arc, 0.18, 0.0) + rng.normal(0.0, 0.05, n)])
+            r[i] * rng.uniform(0.5, 1.3, n), np.where(arc, 0.16, 0.0) + rng.normal(0.0, 0.045, n)])
         self.life[i, k] = rng.uniform(70.0, 190.0, n)
-        self.amp[i, k] = np.clip(rng.lognormal(0.0, 0.5, n), 0.25, 2.2) * (rng.random(n) < 0.8)
+        self.amp[i, k] = np.clip(rng.lognormal(-0.25, 0.6, n), 0.15, 2.2)
 
     def step(self, dt: float, alive: np.ndarray, x, y, r, ang) -> None:
         fresh = alive & ~self._born
@@ -514,7 +523,7 @@ class StressFibres:
         py = (g[..., 1:2] + along * s - bow * c - oy) * scale
         pts = np.stack([px, py], axis=-1).reshape(-1, 5, 2).astype(np.float32)
         n = env.size
-        par = np.column_stack([np.full(n, 0.42 * scale), env.ravel(), np.repeat(gids, N_FIBRES)]).astype(np.float32)
-        beads = np.column_stack([np.full(n, 2.0 * math.pi / (2.7 * scale)), self.phase[ids].ravel(), np.full(n, 0.55)])
+        par = np.column_stack([np.full(n, 0.34 * scale), env.ravel(), np.repeat(gids, N_FIBRES)]).astype(np.float32)
+        beads = np.column_stack([np.full(n, 2.0 * math.pi / (2.7 * scale)), self.phase[ids].ravel(), np.full(n, 0.42)])
         keep = par[:, 1] > 0.05
         return np.ascontiguousarray(pts[keep]), np.ascontiguousarray(par[keep]), np.ascontiguousarray(beads[keep].astype(np.float32))

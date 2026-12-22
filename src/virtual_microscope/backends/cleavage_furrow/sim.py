@@ -298,7 +298,6 @@ class CleavageFurrowSim(SimBase):
         self._chromosomes = bd.Chromosomes(n_cells, vis_rng)
         self._blebs = bd.Blebs(n_cells, 7, vis_rng)
         self._ring_tilt = vis_rng.uniform(0.06, 0.16, n_cells)
-        self._ring_phase = vis_rng.uniform(0.0, 2.0 * np.pi, n_cells)
         self._lobe_ratio = vis_rng.normal(0.0, 0.035, n_cells).clip(-0.07, 0.07)
         self._rock_phase = vis_rng.uniform(0.0, 2.0 * np.pi, (n_cells, 2))
 
@@ -1080,15 +1079,24 @@ class CleavageFurrowSim(SimBase):
             return self._scene_cache[1]
         t = self._tissue
         f32 = np.float32
-        wx, wy = self._warps(ox, oy, scale, H, W)
         tf, tc, res = self._cytosol.at(scale)
         v = t.table(ox, oy, ox + W / scale, oy + H / scale)
         c = v["c"]
         c[:, sh.TOX], c[:, sh.TOY] = (t.tex_off[v["ids"]] * TILE_WORLD * res).T
-        m = {k: np.zeros((H, W), f32) for k in ("opd", "env", "edge", "tf", "tc", "wall")}
-        own = np.full((H, W), -1, np.int32)
-        sh.raster_sheet(ox, oy, scale, c, v["shape"], wx, wy, tf, tc, f32(res),
-                        m["opd"], m["env"], own, m["edge"], m["tf"], m["tc"], height=H)
+        # Under high magnification the flat layer has no detail that needs every pixel
+        z = 2 if scale >= 3.5 else 1
+        h, w = -(-H // z), -(-W // z)
+        wx, wy = self._warps(ox, oy, scale / z, h, w)
+        m = {k: np.zeros((h, w), f32) for k in ("opd", "env", "edge", "tf", "tc")}
+        own = np.full((h, w), -1, np.int32)
+        sh.raster_sheet(ox, oy, scale / z, c, v["shape"], wx, wy, tf, tc, f32(res),
+                        m["opd"], m["env"], own, m["edge"], m["tf"], m["tc"], height=h)
+        if z > 1:
+            for k in m:
+                how = cv2.INTER_CUBIC if k == "opd" else cv2.INTER_LINEAR
+                m[k] = np.ascontiguousarray(cv2.resize(m[k], (z * w, z * h), interpolation=how)[:H, :W])
+            own = np.ascontiguousarray(own.repeat(z, 0).repeat(z, 1)[:H, :W])
+        m["wall"] = np.zeros((H, W), f32)
         sigma = self._blur_px(focus)
         if sigma >= 0.3:
             m["opd"] = fast_blur(m["opd"], sigma)
@@ -1102,7 +1110,12 @@ class CleavageFurrowSim(SimBase):
             x0, y0, x1, y1 = box
             h, w = y1 - y0, x1 - x0
             at = ox + x0 / scale, oy + y0 / scale, 1.0 / scale
-            sdf = bd.body_sdf(h, w, *at, b["g"], b["shape"], b["foot"].astype(f32), b["blebs"])
+            b.update(box=box, at=at, sdf=bd.body_sdf(h, w, *at, b["g"], b["shape"], b["foot"].astype(f32), b["blebs"]))
+            bodies.append(b)
+        self._press_together(bodies)
+        for b in bodies:
+            (x0, y0, x1, y1), at, sdf = b["box"], b["at"], b["sdf"]
+            h, w = sdf.shape
             s = b["spindle"]
             spindle = (1.0, 1.0, 1.0, 0.0, 0.0) if s is None else (
                 s["half_len"], s["half_wid"], math.cos(s["axis"]), math.sin(s["axis"]), s["spindle"])
@@ -1119,11 +1132,21 @@ class CleavageFurrowSim(SimBase):
                 opd, wall = fast_blur(opd, b["sigma"]), fast_blur(wall, b["sigma"])
             m["opd"][y0:y1, x0:x1] += f32(b["weight"]) * opd
             m["wall"][y0:y1, x0:x1] += f32(b["weight"]) * wall
-            b.update(sdf=sdf, box=box, at=at)
-            bodies.append(b)
         m.update(own=own, flat=flat, view=v, bodies=bodies)
         self._scene_cache = (key, m)
         return m
+
+    @staticmethod
+    def _press_together(bodies: list[dict]) -> None:
+        """Raised cells that meet flatten against each other instead of interpenetrating."""
+        cells = [b for b in bodies if b["cell"] >= 0]
+        for k, a in enumerate(cells):
+            for b in cells[k + 1:]:
+                x0, y0 = max(a["box"][0], b["box"][0]), max(a["box"][1], b["box"][1])
+                x1, y1 = min(a["box"][2], b["box"][2]), min(a["box"][3], b["box"][3])
+                if x1 > x0 and y1 > y0:
+                    pa, pb = (q["sdf"][y0 - q["box"][1]:y1 - q["box"][1], x0 - q["box"][0]:x1 - q["box"][0]] for q in (a, b))
+                    bd.press(pa, pb, a["lift"], b["lift"])
 
     # ──────────────────────────────────────────────────────────
     # Contents of the cells
@@ -1187,8 +1210,11 @@ class CleavageFurrowSim(SimBase):
             nucl = np.concatenate([nucl, t.organelles.nucleolus_pose(kid)])
         return host, ext, nuc, form, nucl
 
-    def _threads(self, scene: dict, ox: float, oy: float, scale: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Retraction fibres, strands between sisters, intercellular bridges and midbodies."""
+    def _threads(self, scene: dict, ox: float, oy: float, scale: float) -> tuple[np.ndarray, np.ndarray, int, np.ndarray]:
+        """Retraction fibres, strands between sisters, intercellular bridges and midbodies.
+
+        Returns polylines, their parameters, how many of them run underneath the cells, and dots.
+        """
         t = self._tissue
         lines: list[tuple] = []        # points (5 x 2, world), half width, amplitude
         dots: list[tuple] = []
@@ -1225,6 +1251,7 @@ class CleavageFurrowSim(SimBase):
                 lines.append((np.column_stack([cx + dx * q - dy * bow, cy + dy * q + dx * bow]), 0.20, 0.10 * show))
                 dots.append((ax, ay, 0.45, 0.10 * show, 0.3))     # its adhesion site
 
+        below = len(lines)
         for br in self._bridges:
             course = self._bridge_path(br, u)
             if course is None:
@@ -1235,20 +1262,20 @@ class CleavageFurrowSim(SimBase):
             thin = 1.0 - 0.45 * _smootherstep(br["age"] / 40.0)
             half = 0.055 * R * thin
             if cut < 0.001:
-                lines.append((path, half, 0.36 * vis))
-                dots.append((*mid, 0.075 * R, 0.55 * vis, 0.35))
+                lines.append((path, half, 0.085 * vis))
+                dots.append((*mid, 0.075 * R, 0.15 * vis, 0.5))
             else:
                 # Cut beside the midbody: both stumps are reeled in
                 far, near = (path[::-1], path) if br["keeper"] == 0 else (path, path[::-1])
                 n = og.N_PTS
                 stump = np.column_stack([np.interp(u * 0.45 * (1.0 - cut), np.linspace(0, 1, n), far[:, a]) for a in (0, 1)])
                 other = np.column_stack([np.interp(u * 0.50 * (1.0 - 0.8 * cut), np.linspace(0, 1, n), near[:, a]) for a in (0, 1)])
-                lines.append((stump, half, 0.36 * (1.0 - cut)))
-                lines.append((other, half, 0.36 * (1.0 - cut)))
+                lines.append((stump, half, 0.085 * (1.0 - cut)))
+                lines.append((other, half, 0.085 * (1.0 - cut)))
         for r in self._remnants:
             show = _smootherstep((self._REMNANT_LIFE - r["age"]) / 90.0)
-            dots.append((r["x"], r["y"], 1.65 * r["size"], 0.42 * show, 0.35))
-            dots.append((r["x"] + 1.1 * math.cos(r["phase"][0]), r["y"] + 1.1 * math.sin(r["phase"][0]), 0.8 * r["size"], 0.25 * show, 0.3))
+            dots.append((r["x"], r["y"], 1.65 * r["size"], 0.19 * show, 0.4))
+            dots.append((r["x"] + 1.1 * math.cos(r["phase"][0]), r["y"] + 1.1 * math.sin(r["phase"][0]), 0.8 * r["size"], 0.12 * show, 0.3))
 
         n = len(lines)
         pts = np.empty((n, og.N_PTS, 2), np.float32)
@@ -1259,7 +1286,7 @@ class CleavageFurrowSim(SimBase):
         d = np.array(dots, np.float32).reshape(-1, 5)
         table = np.column_stack([(d[:, 0] - ox) * scale, (d[:, 1] - oy) * scale, d[:, 2] * scale, d[:, 3], d[:, 4],
                                  np.full(len(d), -1.0)]).astype(np.float32)
-        return pts, par, np.ascontiguousarray(table)
+        return pts, par, below, np.ascontiguousarray(table)
 
     def _tether_lines(self, i: int, centres: list, fp: float, u: np.ndarray) -> list[tuple]:
         """Membrane strands stretched across the gap between separating sisters until they snap."""
@@ -1354,12 +1381,13 @@ class CleavageFurrowSim(SimBase):
             seg, wid = self._chromosomes.segments(
                 i, s["R"], s["axis"], 0.92 * float(self._tissue.nuc_axes[self._slot_cell[i], 0]) * s["R"] * _FLAT_OVER_ROUND,
                 float(self._nebd_age[i]), self._time, s["anaphase"], s["dch"], s["compact"])
-            soft = 0.5 * self._blur_px(b["z"] - focus)
+            soft = 0.5 * self._blur_px(b["z"] - focus) + 0.16 * scale
             bd.stamp_chromosomes(chrom, own, np.array(b["gids"], np.int64), seg, wid, g[bd.G_CX], g[bd.G_CY],
-                                 origin_x, origin_y, scale, soft, 0.40 * s["vis"])
+                                 origin_x, origin_y, scale, soft, 0.26 * s["vis"])
 
-        pts, par, knots = self._threads(scene, origin_x, origin_y, scale)
-        og.stamp_lines(specks, scene["flat"], edge, pts, par, no_beads, 0.35)
+        pts, par, below, knots = self._threads(scene, origin_x, origin_y, scale)
+        og.stamp_lines(specks, scene["flat"], edge, pts[:below], par[:below], no_beads, 0.35)
+        og.stamp_lines(specks, own, edge, pts[below:], par[below:], no_beads, 1.0)
         og.stamp_dots(specks, own, edge, knots)
         bright, absorbing = self._litter.dots(
             origin_x, origin_y, W / scale, H / scale, scale, focus, 0.5 * relative_blur + 0.06)
@@ -1429,11 +1457,11 @@ class CleavageFurrowSim(SimBase):
         # Blebbistatin takes myosin off the filaments: belts and fibres dim, the pool brightens
         tone = float(np.clip(self._contractility, 0.0, 1.0))
         sig = np.zeros((H, W), f32)
-        belt = (13.0 + 24.0 * np.sin(np.pi * t.extrude[ids])) * expr * flat * (0.45 + 0.55 * tone)
+        belt = (20.0 + 24.0 * np.sin(np.pi * t.extrude[ids])) * expr * flat * (0.45 + 0.55 * tone)
         op.myosin_sheet(sig, scene["flat"], scene["edge"], scene["env"], scene["tf"], scene["tc"],
-                        belt.astype(f32), ((8.0 + 3.0 * (1.0 - tone)) * expr * flat).astype(f32), f32(max(1.05, 0.8 / scale)))
+                        belt.astype(f32), ((12.0 + 4.0 * (1.0 - tone)) * expr * flat).astype(f32), f32(max(1.05, 0.8 / scale)))
         single = np.flatnonzero(~v["lobe"])
-        weight = 13.0 * expr[single] * flat[single] ** 2 * (0.12 + 0.88 * tone)
+        weight = 19.0 * expr[single] * flat[single] ** 2 * (0.12 + 0.88 * tone)
         pts, par, beads = t.fibres.lines(ids[single], single.astype(np.float32), weight, origin_x, origin_y, scale)
         og.stamp_lines(sig, scene["flat"], scene["edge"], pts, par, beads, 0.0)
         sigma = self._blur_px(focus)
@@ -1489,9 +1517,8 @@ class CleavageFurrowSim(SimBase):
         x0, y0, x1, y1 = b["box"]
         patch = np.empty((y1 - y0, x1 - x0), np.float32)
         tilt = float(self._ring_tilt[i]) if i >= 0 else 0.1
-        phase = float(self._ring_phase[i]) if i >= 0 else 0.0
         bd.body_myosin(patch, b["sdf"], x0, y0, *b["at"], g, cortex * (0.5 + 0.5 * tone), pool, lift, band, polar, width,
-                       ring, ring_r, ring_w, tilt, phase, scene["tf"], scene["tc"])
+                       ring, ring_r, ring_w, tilt, scene["tf"], scene["tc"])
         if b["sigma"] >= 0.3:
             patch = fast_blur(patch, b["sigma"])
         sig[y0:y1, x0:x1] += np.float32(expr) * patch

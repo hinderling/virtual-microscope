@@ -86,10 +86,19 @@ def body_sdf(h, w, x0, y0, inv, g, shape, foot, blebs):
                 apart = min(d1, d2)
                 e = apart
                 if kk > f32(1e-4) and part < one:
-                    hh = min(max(half + half / kk * (d2 - d1), zero), one)
-                    om = one - hh
-                    gs, gt = hh * u1 + om * u2, hh * v1 + om * v2
-                    e = (d2 * om + d1 * hh - kk * hh * om) / max(math.sqrt(gs * gs + gt * gt), min_g)
+                    # Cubic blend of both lobes: its curvature is continuous, so that the
+                    # saddle between them has no creases
+                    k3 = f32(1.5) * kk
+                    hh = max(k3 - abs(d2 - d1), zero) / k3
+                    e = apart - k3 * hh * hh * hh * f32(1.0 / 6.0)
+                    om = half * hh * hh
+                    if d1 > d2:
+                        om = one - om
+                    gs, gt = (one - om) * u1 + om * u2, (one - om) * v1 + om * v2
+                    slope = max(math.sqrt(gs * gs + gt * gt), min_g)
+                    # A true distance is needed at the outline only
+                    deep = _step3(-e / (f32(0.45) * r1))
+                    e /= slope + (one - slope) * deep
                     e = (one - part) * e + part * apart
             for k in range(blebs.shape[0]):
                 rb = f32(blebs[k, 2])
@@ -106,6 +115,30 @@ def body_sdf(h, w, x0, y0, inv, g, shape, foot, blebs):
 
 
 @njit(cache=True, fastmath=True)
+def press(a, b, lift_a, lift_b):
+    """Flatten two touching bodies against each other, in place.
+
+    ``a`` and ``b`` are the distance maps of the same pixels.  Equally tall bodies share a
+    straight interface like two soap bubbles; a low one yields to a tall one.
+    """
+    f32 = np.float32
+    wa = f32(lift_a / (lift_a + lift_b))
+    wb = f32(1.0) - wa
+    soft = f32(1.6)
+    for y in range(a.shape[0]):
+        for x in range(a.shape[1]):
+            ea, eb = a[y, x], b[y, x]
+            if ea > soft or eb > soft:
+                continue
+            cut = wa * ea - wb * eb
+            h = max(soft - abs(ea - cut), f32(0.0))
+            a[y, x] = max(ea, cut) + h * h / (f32(4.0) * soft)
+            cut = -cut
+            h = max(soft - abs(eb - cut), f32(0.0))
+            b[y, x] = max(eb, cut) + h * h / (f32(4.0) * soft)
+
+
+@njit(cache=True, fastmath=True)
 def paint_body(sdf, lift, px0, py0, x0, y0, inv, g, gids, tox, toy, spl, spw, spx, spy, spv, height, grain,
                tile_f, tile_c, tile_scale, opd, wall, own, edge, env, tex_f, tex_c):
     """Optical path of a body on its patch; also claims its pixels in the scene maps.
@@ -115,7 +148,7 @@ def paint_body(sdf, lift, px0, py0, x0, y0, inv, g, gids, tox, toy, spl, spw, sp
     axis and visibility.
     """
     f32 = np.float32
-    one, zero = f32(1.0), f32(0.0)
+    one, zero, half = f32(1.0), f32(0.0), f32(0.5)
     h, w = sdf.shape
     scale = f32(1.0 / inv)
     power = 1.75 - 1.17 * lift
@@ -147,6 +180,13 @@ def paint_body(sdf, lift, px0, py0, x0, y0, inv, g, gids, tox, toy, spl, spw, sp
             side = d if k else -d
             cx, cy = side * ax, side * ay
             tf, tc = _tile_pair(tile_f, tile_c, (wx - cx) * tile_scale + tox[k], (wy - cy) * tile_scale + toy[k])
+            if d > zero and abs(s) < f32(4.0):
+                # The cytosol of both halves mingles at the equator
+                j = 1 - k
+                q = half - f32(0.5) * _step3(abs(s) * f32(0.25))
+                tf2, tc2 = _tile_pair(tile_f, tile_c, (wx + cx) * tile_scale + tox[j], (wy + cy) * tile_scale + toy[j])
+                tf += q * (tf2 - tf)
+                tc += q * (tc2 - tc)
             clear = zero
             if spv > 0.01:
                 a = (wx * f32(spx) + wy * f32(spy)) / f32(spl)
@@ -167,7 +207,7 @@ def paint_body(sdf, lift, px0, py0, x0, y0, inv, g, gids, tox, toy, spl, spw, sp
 
 @njit(cache=True, fastmath=True)
 def body_myosin(sig, sdf, px0, py0, x0, y0, inv, g, cortex, pool, lift, band, polar, width,
-                ring, ring_r, ring_w, tilt, phase, tex_f, tex_c):
+                ring, ring_r, ring_w, tilt, tex_f, tex_c):
     """Cortical myosin, cytoplasmic pool, equatorial band and contractile ring of a body.
 
     ``band`` enriches the cortex around the equator within ``width`` and ``polar`` clears it
@@ -215,7 +255,7 @@ def body_myosin(sig, sdf, px0, py0, x0, y0, inv, g, cortex, pool, lift, band, po
                     a, b = (s - arc) * rw, (s + arc) * rw
                     tip = _step3(one - over)
                     # Clusters of filaments give the ring its beads
-                    bead = one + f32(0.20) * math.sin(t * f32(0.9) + f32(phase)) + f32(0.14) * math.sin(t * f32(1.7) - f32(1.9 * phase))
+                    bead = min(max(one + f32(0.26) * tex_c[py0 + y, px0 + x] + f32(0.16) * tex_f[py0 + y, px0 + x], f32(0.45)), f32(1.7))
                     add += f32(ring) * tip * bead * (f32(0.62) * math.exp(-a * a) + f32(0.42) * math.exp(-b * b)) * (
                         f32(0.72) + f32(0.60) * q * q)
             sig[y, x] = add
@@ -223,7 +263,7 @@ def body_myosin(sig, sdf, px0, py0, x0, y0, inv, g, cortex, pool, lift, band, po
 
 # ── Chromosomes ──────────────────────────────────────────────────────────────
 
-N_CHROM = 17
+N_CHROM = 23
 
 
 class Chromosomes:
@@ -256,14 +296,14 @@ class Chromosomes:
         r, a = 0.92 * np.sqrt(rng.random(n)), rng.uniform(0.0, 2.0 * math.pi, n)
         self.home[i] = np.column_stack([r * np.cos(a), r * np.sin(a)])
         self.turn[i] = rng.uniform(0.0, 2.0 * math.pi, n)
-        size = rng.uniform(0.10, 0.27, n)
+        size = np.clip(rng.lognormal(math.log(0.145), 0.38, n), 0.07, 0.29)
         self.arms[i] = np.column_stack([size, size * rng.uniform(0.35, 1.0, n)])
         self.splay[i] = rng.uniform(0.45, 1.35, (n, 2))
         self.lean[i] = rng.normal(0.0, 0.6, n)
         self.delay[i] = rng.uniform(0.0, 11.0, n)
         self.osc[i] = np.column_stack([rng.uniform(0.02, 0.055, n), rng.uniform(9.0, 17.0, n), rng.uniform(0.0, 6.28, n)])
-        self.width[i] = rng.uniform(0.040, 0.058, n)
-        self.lag[i] = rng.normal(0.0, 0.028, (n, 2))
+        self.width[i] = rng.uniform(0.031, 0.044, n)
+        self.lag[i] = rng.normal(0.0, 0.034, (n, 2))
 
     def segments(self, i: int, R: float, axis: float, nuc_r: float, since_nebd: float, time: float,
                  anaphase: float, d_ch, compact: float) -> tuple[np.ndarray, np.ndarray]:
@@ -280,8 +320,8 @@ class Chromosomes:
         span = 0.62 - 0.16 * anaphase - 0.14 * compact
         c, s = math.cos(axis), math.sin(axis)
         # Kinetochores in spindle coordinates; the plate is slightly bowed in anaphase
-        ks = osc[:, None] * (1.0 - anaphase) + side * (0.018 + np.asarray(d_ch) / R + anaphase * self.lag[i]
-                                                       - 0.20 * anaphase * span * seat ** 2)
+        ks = (osc + 0.030 * self.lean[i])[:, None] * (1.0 - anaphase) + side * (0.018 + np.asarray(d_ch) / R + anaphase * self.lag[i]
+                                                       - (0.20 * anaphase + 0.12 * compact) * span * seat ** 2)
         kt = span * seat * np.ones(2)
         # ... and before congression, at random places of the former nucleus
         hx, hy = (self.home[i] * nuc_r / R).T
@@ -309,7 +349,7 @@ class Chromosomes:
         q = R * np.concatenate(segs).reshape(-1, 4)
         xy = np.column_stack([q[:, 0] * c - q[:, 1] * s, q[:, 0] * s + q[:, 1] * c,
                               q[:, 2] * c - q[:, 3] * s, q[:, 2] * s + q[:, 3] * c])
-        wid = np.repeat(np.tile(self.width[i], 4), 2) * R * (1.0 + 0.45 * compact)
+        wid = np.repeat(np.tile(self.width[i], 4), 2) * R * (1.0 + 0.95 * compact)
         return xy.astype(np.float32), wid.astype(np.float32)
 
 
@@ -340,10 +380,10 @@ def stamp_chromosomes(out, own, gids, seg, wid, cx, cy, ox, oy, scale, soft, amp
                 px, py = dx - u * ex, dy - u * ey
                 q = one - (px * px + py * py) * ir2
                 if q > zero:
-                    z = peak * math.sqrt(q) * min(one, f32(2.5) * q)
-                    # Overlapping arms stack up only a little
+                    z = peak * q * (f32(1.6) - f32(0.6) * q)
+                    # Overlapping arms merge into one dense mass
                     old = out[y, x]
-                    out[y, x] = max(old, z) + f32(0.18) * min(old, z)
+                    out[y, x] = max(old, z) + f32(0.36) * min(old, z)
 
 
 # ── Blebs ────────────────────────────────────────────────────────────────────
