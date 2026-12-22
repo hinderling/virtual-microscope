@@ -36,17 +36,21 @@ _LEVEL_EXT = 1.30 + 2.7 * _LEVEL_BLUR
 
 def _outline(rng: np.random.Generator, uu: np.ndarray, vv: np.ndarray, kind: str) -> np.ndarray:
     """Relative radius field (1 on the rim) of an irregular, not quite round disc."""
-    phi = np.arctan2(vv, uu)
-    r = np.ones_like(uu)
     if kind == "dividing":
         # Dumb-bell: a chloroplast in binary fission, common in growing leaves
-        r += 0.17 * np.cos(2.0 * phi) - rng.uniform(0.09, 0.13) * np.cos(4.0 * phi)
-        r += 0.03 * np.cos(phi + rng.uniform(0, 6.28))
-    else:
-        amp = 0.075 if kind == "chloroplast" else 0.05
-        for k in range(2, 7):
-            r += rng.normal(0.0, amp / k ** 1.05 * 1.5) * np.cos(k * phi + rng.uniform(0.0, 2.0 * np.pi))
-    return np.hypot(uu, vv) / np.maximum(r, 0.4)
+        bend = rng.uniform(-0.12, 0.12)
+        size = rng.uniform(0.60, 0.70, 2)
+        lobes = [np.hypot(uu - sgn * 0.46, vv - bend * sgn) / q for sgn, q in zip((-1.0, 1.0), size)]
+        return -np.log(np.exp(-9.0 * lobes[0]) + np.exp(-9.0 * lobes[1])) / 9.0 + 0.02
+    stretch = 1.0 + (abs(rng.normal(0.0, 0.17)) if kind == "chloroplast" else 0.05)
+    a = rng.uniform(0.0, np.pi)
+    x, y = uu * np.cos(a) + vv * np.sin(a), -uu * np.sin(a) + vv * np.cos(a)
+    x, y = x / stretch ** 0.5, y * stretch ** 0.5
+    phi = np.arctan2(y, x)
+    r = np.ones_like(uu)
+    for k in range(2, 7):
+        r += rng.normal(0.0, 0.15 / k ** 1.6) * np.cos(k * phi + rng.uniform(0.0, 2.0 * np.pi))
+    return np.hypot(x, y) / np.maximum(r, 0.4)
 
 
 def _dots(shape: tuple[int, int], xy: np.ndarray, amp: np.ndarray, sigma: float) -> np.ndarray:
@@ -87,14 +91,15 @@ def sprite_bank() -> tuple[np.ndarray, np.ndarray]:
     total = 0
     for v in range(N_CHLORO_SHAPES + N_NUCLEUS_SHAPES):
         nucleus = v >= N_CHLORO_SHAPES
-        kind = "nucleus" if nucleus else ("dividing" if v in (3, 17) else "chloroplast")
+        kind = "nucleus" if nucleus else ("dividing" if v == 3 else "chloroplast")
         seed = int(rng.integers(1 << 31))
         n_dots = int(rng.integers(26, 40)) if nucleus else int(rng.integers(38, 62))
         pts = _scatter_points(rng, n_dots, 0.80, 0.10 if nucleus else 0.135)
         dot_amp = rng.uniform(0.45, 1.0, len(pts))
         dot_size = rng.uniform(0.045, 0.078, len(pts)) * (1.5 if nucleus else 1.0)
-        starch = rng.uniform(-0.45, 0.45, (int(rng.choice([0, 0, 1, 1, 2, 3])), 2)) if not nucleus else np.empty((0, 2))
+        starch = rng.uniform(-0.45, 0.45, (int(rng.choice([0, 0, 0, 0, 1, 2])), 2)) if not nucleus else np.empty((0, 2))
         starch_r = rng.uniform(0.10, 0.20, len(starch))
+        contrast = rng.uniform(0.40, 0.80)
         cloud_p = rng.uniform(0.0, 2.0 * np.pi, (5, 3))
         cloud_k = rng.normal(0.0, 3.0, (5, 2))
         for lv, (blur, size, ext) in enumerate(zip(_LEVEL_BLUR, _LEVEL_SIZE, _LEVEL_EXT)):
@@ -113,17 +118,21 @@ def sprite_bank() -> tuple[np.ndarray, np.ndarray]:
             if nucleus:
                 # Reticulate plant chromatin: fine chromocentres on a cloudy ground
                 dens = body ** 0.45 * soft * (0.55 + 0.20 * cloud + 0.75 * np.clip(spots, 0.0, 1.0))
-                rim = -0.55 * np.exp(-((rho - 0.96) / 0.055) ** 2) - 0.16 * body ** 0.5 * (1.0 + 0.5 * cloud) - 0.14 * spots * soft
+                rim = -0.34 * np.exp(-((rho - 0.95) / 0.080) ** 2) + 0.12 * np.exp(-((rho - 1.12) / 0.08) ** 2) - 0.16 * body ** 0.5 * (1.0 + 0.5 * cloud) - 0.14 * spots * soft
                 lens = 0.55 * body ** 0.7
             else:
                 # Grana: stacks of thylakoids, the dark grains in the green disc
-                dens = body ** 0.42 * soft * (0.66 + 0.10 * cloud + 0.62 * np.clip(spots, 0.0, 1.15))
-                rim = -0.85 * np.exp(-((rho - 0.975) / 0.060) ** 2) + 0.22 * body - 0.10 * spots * soft
+                # The rounded margin bends light outwards: a soft dark edge that takes
+                # its colour from the disc, and a thin bright line around it.
+                dens = body ** 0.42 * soft * (0.68 + 0.13 * cloud + contrast * np.clip(spots, 0.0, 1.15))
+                dens += 0.30 * soft * np.exp(-((rho - 0.93) / 0.085) ** 2)
+                rim = -0.50 * np.exp(-((rho - 0.965) / 0.075) ** 2) + 0.20 * body - 0.10 * spots * soft
+                rim += 0.26 * np.exp(-((rho - 1.13) / 0.075) ** 2)
                 for q, r in zip(starch, starch_r):
                     d = np.hypot((uu - q[0]) * 1.25, vv - q[1]) / r
                     hole = 1.0 / (1.0 + d ** 6)
-                    dens *= 1.0 - 0.78 * hole
-                    rim += 0.30 * np.exp(-(d / 0.7) ** 2) - 0.35 * np.exp(-((d - 1.0) / 0.25) ** 2)
+                    dens *= 1.0 - 0.45 * hole
+                    rim += 0.12 * np.exp(-(d / 0.7) ** 2) - 0.16 * np.exp(-((d - 1.0) / 0.25) ** 2)
                 lens = body ** 0.7
             wide = max(0.16, 0.6 * blur)
             tex = np.stack([dens, rim, lens], axis=-1).astype(np.float32)
@@ -206,6 +215,7 @@ def splat_discs(
         path = (a * c / b) / 2.4
         k_od = amp_od[i] * path
         k_g = amp_g[i] * (0.65 + 0.35 * a / b)
+        tilt = 0.50 / (a * scale)
         k_l = amp_g[i] * lens_gain * (dz / (abs(dz) + 5.0)) * (0.6 + 0.4 * a / b)
         for py in range(py0, py1 + 1):
             dy = py - cy
@@ -238,7 +248,8 @@ def splat_discs(
                     r += w0 * bank[o, 1] + w1 * bank[o + 1, 1] + w2 * bank[o + sz, 1] + w3 * bank[o + sz + 1, 1]
                     q += w0 * bank[o, 2] + w1 * bank[o + 1, 2] + w2 * bank[o + sz, 2] + w3 * bank[o + sz + 1, 2]
                 od[py, px] += k_od * d
-                g[py, px] += k_g * r + k_l * q
+                # Slightly oblique illumination: the rim facing the lamp is brighter
+                g[py, px] += k_g * (r + abs(r) * tilt * -(0.55 * dx + 0.83 * dy)) + k_l * q
 
 
 @njit(cache=True, nogil=True, fastmath=True)

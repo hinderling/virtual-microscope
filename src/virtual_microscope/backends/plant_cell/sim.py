@@ -36,14 +36,14 @@ from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 # Depth of the two cell layers (mid-planes); the focus starts just under the top face
-_Z_UPPER, _Z_LOWER = -6.0, -30.0
-_Z_SURFACE = 8.5
+_Z_UPPER, _Z_LOWER = -8.5, -33.0
+_Z_SURFACE = 5.0
 _PAD = 18.0                    # wall maps reach this far beyond the world
 
 # Per objective: resolution limit and defocus spread (world units per unit depth)
 _PSF = {10: 0.52, 20: 0.33, 40: 0.20, 100: 0.13}
-_SPREAD = {10: 0.075, 20: 0.115, 40: 0.155, 100: 0.24}
-_FOCAL_DEPTH = {10: 6.0, 20: 4.0, 40: 2.6, 100: 1.2}
+_SPREAD = {10: 0.085, 20: 0.115, 40: 0.145, 100: 0.19}
+_FOCAL_DEPTH = {10: 6.0, 20: 4.5, 40: 3.2, 100: 1.8}
 
 
 class _Dye(NamedTuple):
@@ -55,7 +55,7 @@ class _Dye(NamedTuple):
     cell: tuple[float, float, float]
 
 
-_LIVING = _Dye((0.74, 0.33, 1.60), (0.0, 0.0, 0.0), (0.070, 0.045, 0.135), (0.036, 0.012, 0.090))
+_LIVING = _Dye((0.66, 0.31, 1.36), (0.0, 0.0, 0.0), (0.070, 0.045, 0.135), (0.036, 0.012, 0.090))
 _STAINS = {
     "elodea": _LIVING,
     "unstained": _LIVING,

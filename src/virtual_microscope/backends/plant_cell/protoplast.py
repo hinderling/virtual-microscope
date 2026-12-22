@@ -32,14 +32,16 @@ from numba import njit
 from virtual_microscope.backends.plant_cell.leaf import N_CONTOUR, LeafLayer
 
 MACRO_DT = 0.1          # largest sub-step for organelles (s)
-CONTOUR_SUB = 3         # membrane sub-steps per organelle sub-step
+CONTOUR_SUB = 4         # membrane sub-steps per organelle sub-step
 EDGE_R = 9.0            # rounding radius of the cell box (world units)
 N_STRANDS = 4           # transvacuolar strand slots per cell
 N_HECHT = 26            # wall attachment sites per cell that can form a strand
 
 TENSION = 7.0           # membrane line tension (1/s per vertex spacing)
 PRESSURE = 46.0         # volume control (units/s per relative area error)
+BENDING = 1.2           # keeps the membrane from forming cusps at the last bonds (1/s)
 ADHESION = 6.5          # spring rate of an intact wall bond (1/s)
+BOND_PULL = 9.0         # a bond cannot pull the membrane faster than this (units/s)
 
 
 # ── Numba kernels ────────────────────────────────────────────────────────────
@@ -79,26 +81,37 @@ def _step_membrane(p, nrm, w, wn, bond, grip, bump, near, area0, lev, shrink, h)
     soft = x if x < 1.0 else 1.0
     push += 9.0 * max(0.0, 1.0 - 6.0 * soft)      # regained turgor fills the corners
     tens = TENSION * (0.10 + 0.90 * min(1.0, 4.0 * soft))
+    bend = BENDING * min(1.0, 4.0 * soft)
     old_x, old_y = p[n - 1, 0], p[n - 1, 1]
+    oldest_x, oldest_y = p[n - 2, 0], p[n - 2, 1]
     first_x, first_y = p[0, 0], p[0, 1]
+    second_x, second_y = p[1, 0], p[1, 1]
     for i in range(n):
         px, py = p[i, 0], p[i, 1]
         if i < n - 1:
             nx_x, nx_y = p[i + 1, 0], p[i + 1, 1]
         else:
             nx_x, nx_y = first_x, first_y
+        if i < n - 2:
+            nn_x, nn_y = p[i + 2, 0], p[i + 2, 1]
+        elif i == n - 2:
+            nn_x, nn_y = first_x, first_y
+        else:
+            nn_x, nn_y = second_x, second_y
         vx = tens * (old_x + nx_x - 2.0 * px)
         vy = tens * (old_y + nx_y - 2.0 * py)
+        vx -= bend * (oldest_x + nn_x - 4.0 * (old_x + nx_x) + 6.0 * px)
+        vy -= bend * (oldest_y + nn_y - 4.0 * (old_y + nx_y) + 6.0 * py)
         out = push + bump[i]
         vx -= out * nrm[i, 0]
         vy -= out * nrm[i, 1]
         gx, gy = w[i, 0] - px, w[i, 1] - py
         gap = math.sqrt(gx * gx + gy * gy)
-        kb = ADHESION * bond[i]
+        kb = bond[i] * min(ADHESION, BOND_PULL / (gap + 1e-9))
         vx += kb * gx
         vy += kb * gy
         # Bonds tear faster the further they are stretched, and re-form on contact
-        tear = 0.02 * soft + 0.55 * soft * (gap / grip[i]) ** 2
+        tear = 0.035 * soft + 0.75 * soft * (gap / grip[i]) ** 2
         heal = 1.4 * (1.0 - soft) * math.exp(-gap * gap / 2.0)
         rate = tear + heal
         if rate > 0.0:
@@ -106,6 +119,7 @@ def _step_membrane(p, nrm, w, wn, bond, grip, bump, near, area0, lev, shrink, h)
             bond[i] = eq + (bond[i] - eq) * math.exp(-rate * h)
         p[i, 0] = px + h * vx
         p[i, 1] = py + h * vy
+        oldest_x, oldest_y = old_x, old_y
         old_x, old_y = px, py
         # The wall is rigid: the membrane can never leave the lumen
         j = near[i]
@@ -459,7 +473,7 @@ class LivingSheet:
         spec = np.fft.rfft(patch, axis=1) * np.exp(-0.5 * (np.arange(n // 2 + 1) / 9.0) ** 2)
         patch = np.fft.irfft(spec, n, axis=1)
         patch /= patch.std(axis=1, keepdims=True)
-        self.grip = np.clip(3.2 * np.exp(0.85 * patch) * (1.0 - 0.75 * layer.corner), 0.6, 22.0)
+        self.grip = np.clip(3.2 * np.exp(0.85 * patch) * (1.0 - 0.75 * layer.corner), 0.6, 12.0)
         self.level = np.zeros(c)
         self._stage = np.zeros(c)          # osmolarity outside this cell, lags the bath
         self.shrink = rng.uniform(0.46, 0.64, c)
