@@ -39,6 +39,7 @@ class Litter:
         # Every particle is a cluster of unequal grains, seldom a sphere
         m = self.MAX_GRAINS
         size = np.clip(rng.lognormal(math.log(0.62), 0.50, n), 0.30, 2.3)
+        size[self.adrift] = np.clip(1.9 * size[self.adrift], 0.9, 3.4)    # small ones are lost in the blur
         count = np.where(size > 0.8, rng.integers(2, m + 1, n), rng.integers(1, 3, n))
         self.grain = np.zeros((n, m, 4))          # dx, dy, radius, optical path
         self.grain[..., 0:2] = rng.normal(0.0, 0.95, (n, m, 2)) * size[:, None, None]
@@ -82,7 +83,7 @@ class Litter:
         off = np.abs(self.z[i, None] + wob - focus)
         blur = np.minimum(blur_per_um * np.maximum(off - 1.0, 0.0), 9.0)
         rad = np.hypot(g[..., 2], blur)
-        path = g[..., 3] * (g[..., 2] / rad) ** 1.6
+        path = g[..., 3] * (g[..., 2] / rad) ** 1.25
         soft = np.clip(blur / g[..., 2], 0.0, 1.0)
         cols = [(x - ox) * scale, (y - oy) * scale, rad * scale, path, soft, np.full(x.shape, -1.0)]
         table = np.stack(cols, -1)[g[..., 3] > 0.0].astype(np.float32)
@@ -139,7 +140,7 @@ def dust_map(shape: tuple[int, int], seed: int, objective: int) -> np.ndarray:
     out = np.ones((h, w), np.float32)
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     unit = w / 512.0
-    for sub, n, radius, depth in ((0, 7, (2.6, 6.5), (0.018, 0.055)), (1 + int(objective), 3, (13.0, 30.0), (0.008, 0.018))):
+    for sub, n, radius, depth in ((0, 8, (2.4, 6.5), (0.025, 0.075)), (1 + int(objective), 3, (13.0, 30.0), (0.012, 0.026))):
         rng = np.random.default_rng((int(seed) & 0x7FFFFFFF, 4001, sub))
         for _ in range(n):
             cx, cy = rng.uniform(0.03, 0.97, 2) * (w, h)

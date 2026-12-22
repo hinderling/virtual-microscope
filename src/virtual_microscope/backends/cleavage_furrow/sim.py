@@ -344,7 +344,7 @@ class CleavageFurrowSim(SimBase):
         self._scatter_history(vis_rng)
 
         self._light = {
-            0: lambda shape, obj: lt.light_field(shape, seed, 0.060) * lt.dust_map(shape, seed, obj),
+            0: lambda shape, obj: lt.light_field(shape, seed, 0.105) * lt.dust_map(shape, seed, obj),
             1: lambda shape, obj: lt.light_field(shape, seed + 1, 0.15) * lt.dust_map(shape, seed, 0),
         }
         self._light_cache: dict = {}
@@ -482,8 +482,8 @@ class CleavageFurrowSim(SimBase):
         r = r * rng.uniform(0.72, 1.03, n)
         self._fibres[i, :, 0] = self._mother_cx[i] + r * np.cos(th)
         self._fibres[i, :, 1] = self._mother_cy[i] + r * np.sin(th)
-        self._fibres[i, :, 2] = rng.uniform(-0.14, 0.14, n)
-        self._fibres[i, :, 3] = np.clip(rng.lognormal(-0.7, 0.55, n), 0.12, 1.3)
+        self._fibres[i, :, 2] = rng.uniform(-0.30, 0.30, n)
+        self._fibres[i, :, 3] = np.clip(rng.lognormal(-0.85, 0.55, n), 0.10, 0.9)
 
     def _lobe_geometry(self, i: int) -> tuple[float, float, float]:
         """Return (half distance d, lobe radius r_L, axial shift) of a dividing cell."""
@@ -1245,11 +1245,11 @@ class CleavageFurrowSim(SimBase):
                 show = vis * amp * _smootherstep((dist - r - 1.0) / 4.0)
                 if show < 0.03:
                     continue
-                f0 = (r - 1.5) / dist
+                f0 = r / dist
                 q = f0 + (1.0 - f0) * u
                 bow = curv * (1.0 - f0) * u * (1.0 - u)
                 lines.append((np.column_stack([cx + dx * q - dy * bow, cy + dy * q + dx * bow]), 0.20, 0.10 * show))
-                dots.append((ax, ay, 0.45, 0.10 * show, 0.3))     # its adhesion site
+                dots.append((ax, ay, 0.38, 0.05 * show, 0.5))     # its adhesion site
 
         below = len(lines)
         for br in self._bridges:
@@ -1386,7 +1386,9 @@ class CleavageFurrowSim(SimBase):
                                  origin_x, origin_y, scale, soft, 0.26 * s["vis"])
 
         pts, par, below, knots = self._threads(scene, origin_x, origin_y, scale)
-        og.stamp_lines(specks, scene["flat"], edge, pts[:below], par[:below], no_beads, 0.35)
+        taper = np.zeros((below, 3), f32)
+        taper[:, 2] = 1e-6                    # not beaded, but thinning out towards both ends
+        og.stamp_lines(specks, scene["flat"], edge, pts[:below], par[:below], taper, 0.35)
         og.stamp_lines(specks, own, edge, pts[below:], par[below:], no_beads, 1.0)
         og.stamp_dots(specks, own, edge, knots)
         bright, absorbing = self._litter.dots(

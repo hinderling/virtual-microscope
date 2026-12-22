@@ -172,7 +172,9 @@ class Tissue:
         return ok * _smooth(self.since / PEEL_IN) * (1.0 - _smooth((self.since - PEEL_HOLD) / PEEL_OUT))
 
     def nuclear_outline(self, ids) -> np.ndarray:
-        return (NUC_SD * (self.nuc_form[ids] + 0.35 * self.nuc_wave[ids])).astype(np.float32)
+        # Mostly oval and bean-like deviations; strong higher harmonics would look angular
+        order = np.array([1.0, 1.0, 0.85, 0.85, 0.4, 0.4, 0.3, 0.3])
+        return (NUC_SD * order * (self.nuc_form[ids] + 0.35 * self.nuc_wave[ids])).astype(np.float32)
 
     def reformed(self, ids) -> tuple[np.ndarray, np.ndarray]:
         """(visibility, size) of nuclei that rebuild their envelope and swell after anaphase."""

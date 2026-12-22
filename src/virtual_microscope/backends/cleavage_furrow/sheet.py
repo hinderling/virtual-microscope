@@ -179,6 +179,7 @@ def _sheet_rows(row0, row1, ox, oy, scale, c, shape, warp_x, warp_y, tile_f, til
     slack = 2.0 * EDGE_MAX + 6.0
     one, zero, half = f32(1.0), f32(0.0), f32(0.5)
     lim2 = f32((EDGE_MAX + 2.5) ** 2)
+    near_px = f32(1.0 / max(1.6, 2.0 * inv))
     emax = f32(EDGE_MAX)
 
     for ty in range(row0, row1, TILE):
@@ -262,9 +263,12 @@ def _sheet_rows(row0, row1, ox, oy, scale, c, shape, warp_x, warp_y, tile_f, til
                     m = c[i, MH]
                     cov = min(max(free * f32(0.8 * scale) + f32(0.4), zero), one)
                     # Flat cells end just before a raised neighbour instead of touching it
-                    cc = min(max(ne * f32(scale), zero), one)
-                    rr = rival * rival
-                    cov *= one - rr * rr * (one - m) * (one - cc)
+                    cc = min(max(ne * f32(0.45 * scale), zero), one)
+                    rr = max(rival, m)
+                    rr *= rr
+                    cov *= one - rr * rr * (one - cc)
+                    # Unequally flat cells meet at the same thickness
+                    m += half * (rival - m) * (one - _step3(ne * near_px))
                     if cov <= f32(0.002):
                         continue
 
