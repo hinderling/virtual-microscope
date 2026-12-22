@@ -271,6 +271,7 @@ src/virtual_microscope/
 │   ├── spectral.py                # SpectralTransferEngine: FPbase excitation/emission mixing
 │   ├── fluorophores.py            # Fluorophore photophysics registry (peak ex/em, eps, QY, bleach)
 │   ├── image_utils.py             # Shared fast blur, vignette maps, noise & Beer-Lambert helpers
+│   ├── threading_utils.py         # Lazy thread pool for nogil Numba strip/chunk dispatch
 │   ├── debris_overlay.py          # Debris/dirt overlay effects
 │   └── nuclear_texture.py         # Textured nuclear rendering
 ├── backends/

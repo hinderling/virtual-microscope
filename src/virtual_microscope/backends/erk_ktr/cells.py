@@ -35,7 +35,9 @@ Cells live inside wells: rounded squares with a hard boundary that the
 cells collide with (1 world px = 1 um; nothing wraps).
 """
 import numpy as np
-from numba import njit, prange
+from numba import njit
+
+from virtual_microscope.pipeline.threading_utils import parallel_ranges
 
 # ── crawling / adhesion model parameters ──────────────────────────────
 FRICTION = 3.0          # /s: decay of the stimulation impulse velocity
@@ -79,7 +81,7 @@ PRESSURE = 1.2          # /s: elastic push-back of a compressed cell
 # ------------------------------------------------------------ #
 # Helpers
 # ------------------------------------------------------------ #
-@njit(cache=True)
+@njit(nogil=True, cache=True)
 def well_sdf(px: float, py: float, half: float, corner: float) -> tuple:
     """Signed distance (negative inside) from a point, relative to the well
     centre, to the boundary of a rounded square of half-size ``half`` and
@@ -102,7 +104,7 @@ def well_sdf(px: float, py: float, half: float, corner: float) -> tuple:
     return d, gx, gy
 
 
-@njit(cache=True)
+@njit(nogil=True, cache=True)
 def confine(center: np.ndarray, vel: np.ndarray, rmax: float,
             wx: float, wy: float, half: float, corner: float) -> None:
     """Keep a cell (in place) inside its well: push the centre back so the
@@ -118,7 +120,7 @@ def confine(center: np.ndarray, vel: np.ndarray, rmax: float,
             vel[1] -= vn * gy
 
 
-@njit(cache=True)
+@njit(nogil=True, cache=True)
 def polygon_area(pts: np.ndarray) -> float:
     """Calculate polygon area (shoelace)."""
     x, y = pts[:, 0], pts[:, 1]
@@ -131,7 +133,7 @@ def polygon_area(pts: np.ndarray) -> float:
     return abs(area) * 0.5
 
 
-@njit(cache=True)
+@njit(nogil=True, cache=True)
 def calculate_vertices(center: np.ndarray, angles: np.ndarray, r: np.ndarray) -> np.ndarray:
     """Calculate vertex position."""
     n = len(angles)
@@ -141,7 +143,7 @@ def calculate_vertices(center: np.ndarray, angles: np.ndarray, r: np.ndarray) ->
     return vertices
 
 
-@njit(cache=True)
+@njit(nogil=True, cache=True)
 def update_cell_physics(center: np.ndarray, vel: np.ndarray, r: np.ndarray,
                         rest: np.ndarray, adh: np.ndarray,
                         pol_arr: np.ndarray, motion: np.ndarray,
@@ -292,7 +294,32 @@ def update_cell_physics(center: np.ndarray, vel: np.ndarray, r: np.ndarray,
         r[i] = min(max(r[i], 0.42 * base_r), 2.35 * base_r)
 
 
-@njit(parallel=True, cache=True)
+@njit(nogil=True, cache=True)
+def _update_cells_range(i_start: int, i_end: int,
+                        centers: np.ndarray, velocities: np.ndarray,
+                        radii: np.ndarray, rest_radii: np.ndarray,
+                        adhesions: np.ndarray, polarities: np.ndarray,
+                        motions: np.ndarray, front_angs: np.ndarray,
+                        front_ttls: np.ndarray, angles: np.ndarray,
+                        base_radii: np.ndarray, areas: np.ndarray,
+                        drives: np.ndarray,
+                        cell_well: np.ndarray, wells: np.ndarray,
+                        half: float, corner: float, dt: float,
+                        step_count: int) -> None:
+    """Update cells in ``[i_start, i_end)`` (in place, GIL released)."""
+    n_cells = len(centers)
+    for i in range(i_start, i_end):
+        update_cell_physics(
+            centers[i], velocities[i], radii[i], rest_radii[i],
+            adhesions[i], polarities[i:i + 1], motions[i],
+            front_angs[i], front_ttls[i],
+            angles, base_radii[i], areas[i], drives[i], dt,
+            seed=i + step_count * n_cells)
+        w = cell_well[i]
+        confine(centers[i], velocities[i], radii[i].max(),
+                wells[w, 0], wells[w, 1], half, corner)
+
+
 def update_all_cells_parallel(centers: np.ndarray, velocities: np.ndarray,
                               radii: np.ndarray, rest_radii: np.ndarray,
                               adhesions: np.ndarray, polarities: np.ndarray,
@@ -303,19 +330,16 @@ def update_all_cells_parallel(centers: np.ndarray, velocities: np.ndarray,
                               cell_well: np.ndarray, wells: np.ndarray,
                               half: float, corner: float, dt: float,
                               step_count: int = 0) -> None:
-    """Update all cells in parallel (in place) using Numba prange, then
-    confine each to its well (``wells``: (n_wells, 2) centres)."""
-    n_cells = len(centers)
-    for i in prange(n_cells):  # parallel loop
-        update_cell_physics(
-            centers[i], velocities[i], radii[i], rest_radii[i],
-            adhesions[i], polarities[i:i + 1], motions[i],
-            front_angs[i], front_ttls[i],
-            angles, base_radii[i], areas[i], drives[i], dt,
-            seed=i + step_count * n_cells)
-        w = cell_well[i]
-        confine(centers[i], velocities[i], radii[i].max(),
-                wells[w, 0], wells[w, 1], half, corner)
+    """Update all cells in parallel (in place) via GIL-releasing range kernels,
+    then confine each to its well (``wells``: (n_wells, 2) centres)."""
+    parallel_ranges(
+        len(centers),
+        _update_cells_range,
+        centers, velocities, radii, rest_radii, adhesions, polarities,
+        motions, front_angs, front_ttls, angles, base_radii, areas,
+        drives, cell_well, wells, half, corner, dt, step_count,
+        min_per_worker=32,
+    )
 
 
 @njit(cache=True)
@@ -349,36 +373,19 @@ def build_grid(centers: np.ndarray, cell_size: float):
     return order, start, bx, by, nx, ny
 
 
-@njit(parallel=True, cache=True)
-def conform_membranes(centers: np.ndarray, radii_in: np.ndarray,
-                      radii_out: np.ndarray, rest_radii: np.ndarray,
-                      base_radii: np.ndarray, angles: np.ndarray,
-                      cell_well: np.ndarray, pushes: np.ndarray,
-                      dt: float, order: np.ndarray, start: np.ndarray,
-                      bx: np.ndarray, by: np.ndarray, gnx: int,
-                      gny: int) -> None:
-    """Contact inhibition of protrusion plus contact pressure (in place).
-
-    Any vertex that would sit inside a neighbouring cell's outline is
-    clamped back to the contact surface (``radii_out``): membranes press
-    against each other and conform instead of overlapping, and a
-    protrusion that runs into a neighbour stops advancing, which stalls
-    the traction it provides and thereby the cell's migration.
-
-    A cell compressed by its neighbours pushes back: every contacting
-    vertex squeezed below its rest radius contributes an elastic force
-    on the cell's centre, away from the contact (``pushes``, a
-    displacement for this step). Weak enough that crowded cells still
-    snuggle up and fill voids, strong enough that a crowd cannot squash
-    cells far below their own area.
-
-    Reads only the ``radii_in`` snapshot and writes only row *i* of
-    ``radii_out`` and ``pushes``, so the parallel loop is race-free and
-    deterministic.
-    """
-    n, nv = radii_in.shape
+@njit(nogil=True, cache=True)
+def _conform_membranes_range(i_start: int, i_end: int,
+                             centers: np.ndarray, radii_in: np.ndarray,
+                             radii_out: np.ndarray, rest_radii: np.ndarray,
+                             base_radii: np.ndarray, angles: np.ndarray,
+                             cell_well: np.ndarray, pushes: np.ndarray,
+                             dt: float, order: np.ndarray, start: np.ndarray,
+                             bx: np.ndarray, by: np.ndarray, gnx: int,
+                             gny: int) -> None:
+    """Range kernel for :func:`conform_membranes` (GIL released)."""
+    nv = radii_in.shape[1]
     two_pi = 2.0 * np.pi
-    for i in prange(n):
+    for i in range(i_start, i_end):
         cx, cy = centers[i, 0], centers[i, 1]
         rmax_i = radii_in[i].max()
         pushes[i, 0] = 0.0
@@ -413,6 +420,41 @@ def conform_membranes(centers: np.ndarray, radii_in: np.ndarray,
                           pushes[i, 1] -= np.sin(angles[v]) * comp
         pushes[i, 0] *= PRESSURE * dt
         pushes[i, 1] *= PRESSURE * dt
+
+
+def conform_membranes(centers: np.ndarray, radii_in: np.ndarray,
+                      radii_out: np.ndarray, rest_radii: np.ndarray,
+                      base_radii: np.ndarray, angles: np.ndarray,
+                      cell_well: np.ndarray, pushes: np.ndarray,
+                      dt: float, order: np.ndarray, start: np.ndarray,
+                      bx: np.ndarray, by: np.ndarray, gnx: int,
+                      gny: int) -> None:
+    """Contact inhibition of protrusion plus contact pressure (in place).
+
+    Any vertex that would sit inside a neighbouring cell's outline is
+    clamped back to the contact surface (``radii_out``): membranes press
+    against each other and conform instead of overlapping, and a
+    protrusion that runs into a neighbour stops advancing, which stalls
+    the traction it provides and thereby the cell's migration.
+
+    A cell compressed by its neighbours pushes back: every contacting
+    vertex squeezed below its rest radius contributes an elastic force
+    on the cell's centre, away from the contact (``pushes``, a
+    displacement for this step). Weak enough that crowded cells still
+    snuggle up and fill voids, strong enough that a crowd cannot squash
+    cells far below their own area.
+
+    Reads only the ``radii_in`` snapshot and writes only row *i* of
+    ``radii_out`` and ``pushes``, so the parallel loop is race-free and
+    deterministic.
+    """
+    parallel_ranges(
+        radii_in.shape[0],
+        _conform_membranes_range,
+        centers, radii_in, radii_out, rest_radii, base_radii, angles,
+        cell_well, pushes, dt, order, start, bx, by, gnx, gny,
+        min_per_worker=32,
+    )
 
 
 @njit(cache=True)

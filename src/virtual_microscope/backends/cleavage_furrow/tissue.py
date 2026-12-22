@@ -29,11 +29,12 @@ Distances are world pixels throughout.
 from __future__ import annotations
 
 import math
-from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
 from numba import njit
+
+from virtual_microscope.pipeline.threading_utils import parallel_ranges
 
 # Particle states
 FREE = 0        # unused array slot
@@ -88,8 +89,6 @@ FLAT_LAMELLA = 0.10
 FLAT_BUMP = 0.30
 DOME_EDGE = 0.16
 DOME_H = 1.70
-
-_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="furrow-raster")
 
 
 def _smooth(x):
@@ -452,11 +451,8 @@ def outline_offset(s, t, ax, ay, radius, shape, k):
 
 
 def raster_cells(*args, height: int) -> None:
-    """Run :func:`_raster_rows` on four horizontal strips in parallel (GIL released)."""
-    rows = [16 * round(height * k / 64) for k in range(4)] + [height]
-    jobs = [_POOL.submit(_raster_rows, a, b, *args) for a, b in zip(rows[:-1], rows[1:]) if b > a]
-    for j in jobs:
-        j.result()
+    """Run :func:`_raster_rows` on aligned horizontal strips in parallel (GIL released)."""
+    parallel_ranges(height, _raster_rows, *args, min_per_worker=16, align=16)
 
 
 @njit(cache=True, fastmath=True, nogil=True)
