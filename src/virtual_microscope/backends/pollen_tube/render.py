@@ -28,7 +28,7 @@ from virtual_microscope.backends.pollen_tube import growth as g
 from virtual_microscope.backends.pollen_tube.grains import SIZE, SPAN, grain_bank
 from virtual_microscope.backends.pollen_tube.growth import node_at, smooth
 
-SIGMA = np.array([0.0, 1.7, 5.0, 13.0])     # blur of the defocus levels (output pixels)
+SIGMA = np.array([0.0, 1.7, 5.0, 13.0, 34.0])     # blur of the defocus levels (output pixels)
 N_LEVEL = len(SIGMA)
 TILE_UM = 64.0                              # period of the texture tiles
 FLOW_T = 5.5                                # life time of a patch of cytoplasmic texture

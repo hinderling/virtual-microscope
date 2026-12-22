@@ -93,7 +93,7 @@ class PollenCulture:
         s[g.HTHR] = 0.15 + r.exponential(1.0)
         s[g.LMAX] = min(max(340.0, 0.72 * min(self.world, 1100.0)) * r.uniform(0.78, 1.2),
                         (self.P.shape[1] - 6) * g.DS)
-        s[g.HOLD] = r.uniform(35.0, 70.0)
+        s[g.HOLD], s[g.FRAIL] = r.uniform(18.0, 45.0), float(r.random() < 0.5)
         s[g.PLUGAT] = r.uniform(48.0, 100.0)
         s[g.KBIAS] = r.normal(0.0, 0.16) * p["bias"]
         s[g.HOME] = r.uniform(0.008, 0.022) if r.random() < 0.7 else 0.0
@@ -302,7 +302,7 @@ class PollenCulture:
         s[g.GX], s[g.GY] = self._free_spot(i, 40.0, 60.0)
         s[g.LIFT] = 78.0
         s[g.HYD] = 0.10
-        s[g.DELAY] = self.rng.uniform(16.0, 34.0)
+        s[g.DELAY] = self.rng.uniform(16.5, 24.0)
         self.state[i] = g.DORMANT
         self.turnovers += 1
 

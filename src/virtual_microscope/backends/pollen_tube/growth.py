@@ -39,6 +39,8 @@ MID_PLANE = 4.0         # height of the focal plane above the substrate = axis o
 DORMANT, GROWING, SENESCING, BYSTANDER = 0, 1, 2, 3
 
 # ── per grain / tube state: columns of ``S`` ────────────────────────────────
+# The kernels in render.py have these numbers compiled in, and numba's cache only watches the
+# file a kernel lives in: after changing the layout, save render.py as well.
 (
     GX, GY,             # grain centre
     GA, GB, GROT,       # hydrated half axes, orientation
@@ -60,13 +62,13 @@ DORMANT, GROWING, SENESCING, BYSTANDER = 0, 1, 2, 3
     HAZ, HTHR,          # accumulated and tolerated burst hazard
     PRE,                # time since the tip wall started to fail (0 = sound)
     LMAX, TSEN, BURST,  # reserves, time since death, burst (1) or arrest (0)
-    HOLD,               # rest before the dead tube comes loose
+    HOLD, FRAIL,        # rest before the dead tube comes loose; 1 = bursts when spent, 0 = just stops
     PLUGAT,             # arc length of the next callose plug
     EXPR, KBIAS, HOME,  # reporter expression, curvature bias, tendency to stay in view
     WASH,               # 1 while a drug holds the tip arrested
     SPIN,               # cytoplasmic rotation inside the grain
     NCOL,
-) = range(48)
+) = range(49)
 
 # wall nodes: channels of ``P``
 PX, PY, PZ, PR, PUX, PUY = range(6)
@@ -253,11 +255,12 @@ def feel(S, state, P, cnt, box, enc, emode, n_tubes, i, rng):
             climb = 0.12 + 0.75 * smooth((0.75 - along) / 0.6)
             emode[i] = 1 if rand(rng) < climb else 0
         both = R + P[nj, nk, PR]
+        gap = max(near - both, 0.0)
         if emode[i] == 1:
-            rest = P[nj, nk, PZ] + 0.96 * both
+            # the tip only rises when it really runs up against the other tube
+            rest += (P[nj, nk, PZ] + 0.96 * both - rest) * (1.0 - smooth((gap - 5.0) / 5.0))
         else:
-            gap = max(near - both, 0.0)
-            grip = 1.0 - smooth(gap / 13.0)
+            grip = 1.0 - smooth(gap / 8.0)
             cross = hx * ty - hy * tx
             turn += grip * min(max(1.5 * cross, -1.0), 1.0) * 0.16
             if nf > 0.0:
@@ -274,12 +277,12 @@ def feel(S, state, P, cnt, box, enc, emode, n_tubes, i, rng):
         d = math.sqrt(dx * dx + dy * dy)
         Rg = 0.80 * math.sqrt(S[j, GA] * S[j, GB])   # a tube can slip under the bulge of a sphere
         gap = d - Rg - R
-        if gap > 16.0:
+        if gap > 11.0:
             continue
         f, lat = dx * hx + dy * hy, dy * hx - dx * hy
         if f < 0.0 or abs(lat) > Rg + R + 5.0:
             continue
-        grip = 1.0 - smooth(max(gap, 0.0) / 16.0)
+        grip = 1.0 - smooth(max(gap, 0.0) / 11.0)
         side = -1.0 if lat > 0.0 else 1.0
         turn += side * grip * 0.12 * smooth((Rg + R + 5.0 - abs(lat)) / 12.0) * (f / (d + 1e-6))
         slow = max(slow, 0.7 * smooth(1.0 - gap / 5.0) * f / (d + 1e-6))
@@ -447,7 +450,7 @@ def advance(S, state, P, cnt, box, enc, emode, waves, kinks, plugs, nplug, pores
                 s[CYTO] += (0.55 - s[CYTO]) * ease(dt, 30.0)
                 s[CAREST] += (0.12 - s[CAREST]) * ease(dt, 18.0)
             s[CA] += (0.0 - s[CA]) * ease(dt, 4.0)
-            u = (s[TSEN] - s[HOLD]) / 60.0
+            u = (s[TSEN] - s[HOLD]) / 50.0
             if u > 0.0:
                 s[LIFT] = 80.0 * u * u
                 s[ALPHA] = 1.0 - smooth((u - 0.15) / 0.85)
@@ -527,7 +530,7 @@ def advance(S, state, P, cnt, box, enc, emode, waves, kinks, plugs, nplug, pores
             hx, hy = math.cos(s[HEAD]), math.sin(s[HEAD])
             x += hx * ds
             y += hy * ds
-            s[TZ] += (rest - s[TZ]) * ease(ds, 6.5)
+            s[TZ] += (rest - s[TZ]) * ease(ds, 4.5)
             P[i, last, PX], P[i, last, PY], P[i, last, PZ], P[i, last, PR] = x, y, s[TZ], s[RT]
             if s[LEN] - (last - 1) * DS >= DS and last < M - 1:
                 # the wall behind the dome is now finished; start a new node at the tip
@@ -569,7 +572,7 @@ def advance(S, state, P, cnt, box, enc, emode, waves, kinks, plugs, nplug, pores
         if s[LEN] > 60.0:
             s[HAZ] += drug[3] * dt * smooth((s[LEN] - 60.0) / 60.0)
         spent = s[LIFE] < 0.03 and s[LEN] > 40.0
-        if s[PRE] <= 0.0 and (s[HAZ] > s[HTHR] or (spent and s[LEN] > s[LMAX] - 12.0 and s[HOLD] < 52.0)):
+        if s[PRE] <= 0.0 and (s[HAZ] > s[HTHR] or (spent and s[LEN] > s[LMAX] - 12.0 and s[FRAIL] > 0.5)):
             s[PRE] = 1e-6
         if s[PRE] > 7.0:
             state[i], s[TSEN], s[BURST] = SENESCING, 0.0, 1.0
