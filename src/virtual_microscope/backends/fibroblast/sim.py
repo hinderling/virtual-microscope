@@ -286,8 +286,7 @@ class FibroblastSim(SimBase):
         key = self._view_key()
         if self._view_cache is None or self._view_cache[0] != key:
             x0, y0, scale, h, w = self._viewport_params()
-            views = [render.CellView(self.culture, m, x0, y0, scale, (h, w)) for m in range(self.culture.n_cells)]
-            self._view_cache = key, [v for v in views if v.ok]
+            self._view_cache = key, render.views(self.culture, x0, y0, scale, (h, w))
         return self._view_cache[1]
 
     def _render_transmitted_fields(self) -> OpticalPathField:
@@ -470,7 +469,7 @@ class FibroblastSim(SimBase):
         env[K.E_SHRINK] = 1.0 - q.get("shrink", 0.0) * e
         env[K.E_BRANCH] = q.get("branch", 0.0) * e
         env[K.E_CLING] = q.get("cling", 0.0) * min(4.0 * e, 1.0)
-        env[K.E_POLAR] = 1.0 - 0.75 * env[K.E_BRANCH]
+        env[K.E_POLAR] = 1.0 - 0.40 * env[K.E_BRANCH]
         env[K.E_COLD] = cold
         env[K.E_CLOCK] = 1.0 - (1.0 - min(self._temperature_factor(), 1.0)) * min(5.0 * cold, 1.0)
         env[K.E_STRAIN] = self._strain_felt

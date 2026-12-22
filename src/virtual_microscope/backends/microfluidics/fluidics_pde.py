@@ -13,17 +13,28 @@ Physics:
     dividing-streamline fraction f_bot = Q_bot / (Q_top + Q_bot).
   - Unconditionally stable 2nd-order clamped BFECC semi-Lagrangian advection +
     strictly mass-conserving Neumann-wall Fickian diffusion (dC/dt = D lap(C)).
-  - When both pumps are Off (Q_top = Q_bot = 0), advection vanishes identically
-    and remaining fluorescein diffuses smoothly via Fick's 2nd law.
+  - Pump settings do not reach the channel at once: tubing and PDMS are elastic and
+    store pressure, so the flow approaches a new rate with ``FLOW_LAG_S``. A running
+    syringe pump also pulses very slightly with the turns of its lead screw.
+  - When both pumps are Off, the flow runs down to exactly zero, advection vanishes
+    identically and remaining fluorescein diffuses smoothly via Fick's 2nd law.
 """
 
 from __future__ import annotations
 
 import math
+
+import cv2
 import numpy as np
 from numba import njit
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
+
+
+FLOW_LAG_S = 1.5             # compliance of tubing and elastomer (time constant)
+PULSE_DEPTH = 0.022          # relative flow ripple of a stepper-driven syringe
+PULSE_PERIOD_S = (4.7, 5.6)  # top, bottom pump
+BIND_S, RELEASE_S = 22.0, 85.0  # dye uptake and release by protein film and PDMS
 
 
 # ── Exact analytic Y-junction signed distance field ──────────────────────────
@@ -486,9 +497,13 @@ class YJunctionFluidicsPDE:
         # Solve exact Stokes/Poiseuille basis velocity fields once
         self.u_top, self.v_top, self.u_bot, self.v_bot = self._solve_velocity_basis()
 
-        # Live velocity field (in world px / s) and scratch buffers
+        # Pump settings, the flow that has actually built up, and its velocity field
+        # (in world px / s)
         self.q_top = 1.8
         self.q_bot = 1.8
+        self.flow_top = 1.8
+        self.flow_bot = 1.8
+        self.time = 0.0
         self.u = np.zeros((self.grid_n, self.grid_n), dtype=np.float32)
         self.v = np.zeros((self.grid_n, self.grid_n), dtype=np.float32)
         self._u_grid = np.zeros_like(self.u)
@@ -496,11 +511,12 @@ class YJunctionFluidicsPDE:
 
         # Concentration field C in [0, 1] and reusable scratch arrays
         self.conc = np.zeros((self.grid_n, self.grid_n), dtype=np.float32)
+        self.bound = np.zeros_like(self.conc)  # dye held by protein film and PDMS
         self._tmp1 = np.zeros_like(self.conc)
         self._tmp2 = np.zeros_like(self.conc)
         self._tmp3 = np.zeros_like(self.conc)
 
-        self.set_pump_rates(self.q_top, self.q_bot)
+        self.set_pump_rates(self.q_top, self.q_bot, settle=True)
 
     def _label_solid_islands(self) -> np.ndarray:
         """Classify solid PDMS into 3 regions: 1=top, 2=left wedge, 3=bottom."""
@@ -664,19 +680,42 @@ class YJunctionFluidicsPDE:
 
         return u_t, v_t, u_b, v_b
 
-    def set_pump_rates(self, q_top: float, q_bot: float) -> None:
-        """Update live velocity field via exact Stokes linear superposition."""
-        qt = max(0.0, float(q_top))
-        qb = max(0.0, float(q_bot))
-        self.q_top = qt
-        self.q_bot = qb
-        np.multiply(self.u_top, np.float32(qt), out=self.u)
-        self.u += np.float32(qb) * self.u_bot
-        np.multiply(self.v_top, np.float32(qt), out=self.v)
-        self.v += np.float32(qb) * self.v_bot
+    def set_pump_rates(self, q_top: float, q_bot: float, settle: bool = False) -> None:
+        """Set the pumps. The flow follows during the next steps, or at once if ``settle``."""
+        self.q_top = max(0.0, float(q_top))
+        self.q_bot = max(0.0, float(q_bot))
+        if settle:
+            self.flow_top, self.flow_bot = self.q_top, self.q_bot
+            self._update_velocity()
+
+    def _update_velocity(self) -> None:
+        """Live velocity field by exact Stokes linear superposition."""
+        ripple = [
+            1.0 + PULSE_DEPTH * math.sin(2.0 * math.pi * self.time / period + phase)
+            for period, phase in zip(PULSE_PERIOD_S, (0.4, 2.1))
+        ]
+        qt = np.float32(self.flow_top * ripple[0])
+        qb = np.float32(self.flow_bot * ripple[1])
+        np.multiply(self.u_top, qt, out=self.u)
+        self.u += qb * self.u_bot
+        np.multiply(self.v_top, qt, out=self.v)
+        self.v += qb * self.v_bot
         inv_dx = np.float32(1.0 / self.dx)
         np.multiply(self.u, inv_dx, out=self._u_grid)
         np.multiply(self.v, inv_dx, out=self._v_grid)
+
+    def _advance_flow(self, dt: float) -> None:
+        """Let the flow approach the pump settings (mid-step value of an exponential)."""
+        keep = math.exp(-dt / FLOW_LAG_S)
+        self.time += dt
+        self.flow_top = self.q_top + (self.flow_top - self.q_top) * keep
+        self.flow_bot = self.q_bot + (self.flow_bot - self.q_bot) * keep
+        # Below a few thousandths of a pump step the residual pressure is gone
+        if abs(self.flow_top - self.q_top) < 4e-3:
+            self.flow_top = self.q_top
+        if abs(self.flow_bot - self.q_bot) < 4e-3:
+            self.flow_bot = self.q_bot
+        self._update_velocity()
 
     def initialize_steady_state(self, n_steps: int = 38, dt: float = 0.65) -> None:
         """Seed bottom inlet + lower stream and converge PDE to clean steady state."""
@@ -693,14 +732,24 @@ class YJunctionFluidicsPDE:
         self.conc[bottom_half] = 1.0
         for _ in range(n_steps):
             self.step(dt=dt, diffusion_scale=1.0)
+        self.bound[:] = 0.8 * self.conc
 
     def step(self, dt: float = 1.0, diffusion_scale: float = 1.0) -> None:
-        """Advance 2D advection-diffusion PDE by dt seconds."""
+        """Advance flow and concentration by dt seconds."""
         dt = float(dt)
         if dt <= 0.0:
             return
+        settled = self.flow_top == self.q_top and self.flow_bot == self.q_bot
+        n = 1 if settled else max(1, int(math.ceil(dt / 0.34)))
+        for _ in range(n):
+            self._advance_flow(dt / n)
+            self._transport(dt / n, diffusion_scale)
+        # Binding is slow; released dye leaves more slowly than it came
+        rate = np.where(self.conc > self.bound, 1.0 / BIND_S, 1.0 / RELEASE_S)
+        self.bound += ((self.conc - self.bound) * (1.0 - np.exp(-dt * rate))).astype(np.float32)
 
-        q_tot = self.q_top + self.q_bot
+    def _transport(self, dt: float, diffusion_scale: float) -> None:
+        q_tot = self.flow_top + self.flow_bot
 
         # 1. Advection (only when at least one pump is running)
         if q_tot > 1e-6:
@@ -720,8 +769,8 @@ class YJunctionFluidicsPDE:
                     self.top_inlet_mask,
                     self.bot_inlet_mask,
                     dt_adv,
-                    self.q_top,
-                    self.q_bot,
+                    self.flow_top,
+                    self.flow_bot,
                 )
 
         # 2. Strictly conservative Neumann-wall Fickian diffusion
@@ -739,9 +788,36 @@ class YJunctionFluidicsPDE:
                 self.bot_inlet_mask,
                 alpha,
                 n_diff,
-                self.q_top,
-                self.q_bot,
+                self.flow_top,
+                self.flow_bot,
             )
+
+    def camera_maps(self) -> tuple[np.ndarray, np.ndarray]:
+        """Depth-averaged free dye as a camera sees it, and bound dye, both on the grid.
+
+        The grid resolves the mid-plane. Near floor and roof the medium creeps, dye has
+        more time to cross the interface there, and the mixing zone gets wider downstream
+        ("butterfly effect"). The camera adds up all depths, so a share of the image is a
+        blurred copy. Values are continued into the PDMS so that the wall itself, not the
+        coarse grid, limits the dye in the image.
+        """
+        fluid = self.fluid.astype(np.float32)
+        free = self._spread(self.conc, fluid, 1.4)
+        inside = np.where(self.fluid, self.conc, free)
+        creeping = self._spread(self.conc, fluid, 2.6)
+        run = np.clip((self.gx_world - self.geom.x_nose) / 260.0, 0.0, 1.0) ** (1.0 / 3.0)
+        q = self.flow_top + self.flow_bot
+        share = (0.42 * q / (q + 1.0)) * run
+        return (
+            (inside + share * (creeping - inside)).astype(np.float32),
+            self._spread(self.bound, fluid, 1.6),
+        )
+
+    @staticmethod
+    def _spread(field: np.ndarray, fluid: np.ndarray, sigma: float) -> np.ndarray:
+        """Gaussian blur over the liquid only (no dilution by the empty PDMS)."""
+        num = cv2.GaussianBlur(field * fluid, (0, 0), sigma)
+        return num / np.maximum(cv2.GaussianBlur(fluid, (0, 0), sigma), 1e-4)
 
     def sample_velocity(self, x: float, y: float) -> tuple[float, float]:
         """Bilinear sample of live velocity (u, v) in world px/s at (x, y)."""

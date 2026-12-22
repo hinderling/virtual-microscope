@@ -272,39 +272,40 @@ def _movie_microfluidics(seed: int = 0) -> list[np.ndarray]:
     sim.current_objectiv = 10
     sim._dof = sim._dof_table.get(10, 8.0)
 
-    # Brief warmup so cells polarize toward the initial midline laminar gradient
-    for _ in range(8):
+    # The cells are scattered and start to sense the gradient: accumulation is slow and
+    # goes on during the whole movie
+    for _ in range(4):
         sim.step(dt=1.0)
 
     # Calibrate fixed fluorescence dynamic range so diffusion decay is authentic (zero flicker)
     dapi0 = snap_mode(sim, mode=1, exposure=60.0).astype(np.float32)
     grad0 = snap_mode(sim, mode=2, exposure=55.0).astype(np.float32)
     dapi_lo, dapi_hi = 5.0, float(max(np.percentile(dapi0, 99.92), 145.0))
-    grad_lo, grad_hi = 4.5, float(max(np.percentile(grad0, 99.80), 185.0))
+    grad_lo, grad_hi = 6.0, float(max(1.25 * np.percentile(grad0, 99.80), 200.0))
 
     n_frames = 96
     frames: list[np.ndarray] = []
 
     for i in range(n_frames):
-        if i == 34:
+        if i == 40:
             # Flip pump ratio -> green chemoattractant stream shifts upward, cells follow
             sim.set_pump_rates(pump_top="Slow", pump_bottom="Fast")
-        elif i == 62:
+        elif i == 68:
             # Stop both pumps -> advection halts and remaining fluorescein diffuses flat
             sim.set_pump_rates(pump_top="Off", pump_bottom="Off")
         if i > 0:
-            sim.step(dt=1.4 if i >= 62 else 1.1)
+            sim.step(dt=1.0)
 
         bf = snap_mode(sim, mode=0, exposure=50.0)
-        if i < 12:
+        if i < 18:
             # Pure phase-contrast Y-junction + polarized crawling amoeboid cells
             frames.append(to_rgb_gray(bf))
         else:
             dapi = snap_mode(sim, mode=1, exposure=60.0)
             grad = snap_mode(sim, mode=2, exposure=55.0)
             merged = _merge_phase_fluo_dapi(bf, grad, dapi, grad_lo, grad_hi, dapi_lo, dapi_hi)
-            if i < 20:
-                a = smoothstep(12.0, 19.0, float(i))
+            if i < 26:
+                a = smoothstep(18.0, 25.0, float(i))
                 bf_rgb = to_rgb_gray(bf).astype(np.float32)
                 frames.append(
                     np.clip((1.0 - a) * bf_rgb + a * merged.astype(np.float32), 0.0, 255.0).astype(np.uint8)

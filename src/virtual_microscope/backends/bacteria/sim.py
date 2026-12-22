@@ -2,7 +2,8 @@
 BacteriaSim — E. coli motility, growth, and agarose-pad microcolony simulator.
 
 Simulates rod-shaped bacteria with:
-  - Run-and-tumble motility (straight runs + random reorientations)
+  - Run-and-tumble motility: gently curving runs, and tumbles during which the
+    body turns through its new angle (see ``dynamics.py``)
   - Smooth continuous exponential growth and seamless in-place division
   - Agarose-pad colony / biofilm mode with 2D hard-rod steric packing
   - Chemotaxis (biased random walk toward attractant) and SLM phototaxis
@@ -25,6 +26,7 @@ from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.image_utils import vignette_map
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
+from virtual_microscope.backends.bacteria import dynamics
 from virtual_microscope.backends.bacteria.renderer import BacteriaRenderer, fast_blur
 
 
@@ -45,6 +47,37 @@ class BacteriaSim(SimBase):
     # Base rod geometry in world pixels (~1 world px ≈ 1 µm)
     _BASE_BIRTH_LENGTH = 2.75
     _BASE_WIDTH = 1.16
+
+    # Cells leave the sample by moving out of the world, never by vanishing in view.
+    # The margin is longer than a cell, so removal and entry happen out of sight.
+    _EXIT_MARGIN = 9.0
+    _FLOW_SPEED = 45.0          # µm/s, medium flow that carries detached cells away
+    _LIFT_TIME = 1.6            # s for a detached cell to rise into the flow
+    _HINGE_TIME = 1.4           # s over which daughters fold at their new poles
+    _GHOST_TIME = 4.0           # s for a killed cell to lose its contrast
+
+    # Every array with one entry per cell. Removal and division go through this
+    # list, so a trait cannot be forgotten.
+    _CELL_ARRAYS = (
+        "x", "y", "theta", "alive", "colony_id",
+        "is_running", "run_timer", "tumble_timer",
+        "_swim", "_turn", "_tumble_rate", "_speed_factor", "_curl",
+        "_drift_x", "_drift_y", "_drift_t", "_hinge", "_lift", "_leaving", "_ghost",
+        "_cycle_duration", "division_timer", "_elongation", "_cold_elongation",
+        "size_factor", "width_factor", "_cell_curvature", "_filament_curvature",
+        "_phase_density", "_gfp_cell_factor", "_dapi_cell_factor", "_dapi_lobe_jitter",
+        "_width_goal", "_curvature_goal", "_density_goal", "_gfp_goal", "_dapi_goal",
+        "_texture_shift", "_texture_phase", "gfp_expression", "_prev_conc",
+    )
+    # Traits that differ between sisters. Both start with the mother's value and
+    # drift to their own during the next cycle: (trait, goal).
+    _DRIFTING_TRAITS = (
+        ("width_factor", "_width_goal"),
+        ("_cell_curvature", "_curvature_goal"),
+        ("_phase_density", "_density_goal"),
+        ("_gfp_cell_factor", "_gfp_goal"),
+        ("_dapi_cell_factor", "_dapi_goal"),
+    )
 
     def __init__(
         self,
@@ -81,9 +114,11 @@ class BacteriaSim(SimBase):
         self.max_cells = 2000         # hard safety ceiling
         self.chemostat_mode = bool(chemostat_mode)
         self._chemostat_target = max(240, int(round(360 * (world_size / 512.0) ** 2)))
-        self._washout_margin = 10.0
         self._total_divisions = 0
         self._total_washed_out = 0
+        # Medium flows along one direction across the chamber
+        self._perfusion = 0.0       # µm/s, current speed felt by swimmers
+        self._flow_angle = float(np.random.default_rng(seed + 505).uniform(-0.35, 0.35))
 
         # ── Bacteria state arrays ──
         # Place ~35% of initial cells in a natural starter microcluster near the
@@ -156,6 +191,8 @@ class BacteriaSim(SimBase):
             np.exp(self.rng.normal(0.0, 0.14, n_cells)), 0.74, 1.32
         ).astype(np.float64)
         self._dapi_lobe_jitter = self.rng.uniform(-1.0, 1.0, n_cells).astype(np.float64)
+
+        self._init_motion_state(n_cells)
 
         # ── Colony / biofilm / agarose-pad mode ──
         self.colony_mode = False
@@ -238,7 +275,46 @@ class BacteriaSim(SimBase):
 
         # Gently relax any overlaps among initial starter cells
         if n_center >= 2:
-            self._relax_colony_sterics(dt=0.5, iterations=4, subset=np.arange(n_center))
+            self._pack_rods(dt=2.0, idx=np.arange(n_center))
+
+    def _init_motion_state(self, n: int) -> None:
+        """Per-cell state that makes motion and traits continuous in time."""
+        # A separate stream, so that these additions leave the other draws alone
+        rng = np.random.default_rng(self._seed + 4242)
+        self._motion_rng = rng
+        self._swim = np.ones(n)                     # fraction of run speed reached
+        self._turn = np.zeros(n)                    # fluctuating turning rate, rad/s
+        self._tumble_rate = np.zeros(n)
+        self._speed_factor = np.clip(rng.normal(1.0, 0.2, n), 0.5, 1.5)
+        # Counter-rotation of body and flagella near glass bends runs to one side
+        self._curl = rng.normal(0.22, 0.16, n)
+        self._drift_x = np.zeros(n)
+        self._drift_y = np.zeros(n)
+        self._drift_t = np.zeros(n)
+        self._hinge = np.zeros(n)                   # fold still to come after division
+        self._lift = np.zeros(n)                    # 0 attached ... 1 carried by the flow
+        self._leaving = np.zeros(n, dtype=bool)
+        self._ghost = np.zeros(n)                   # 0 intact ... 1 lysed remnant
+        self._elongation = self._draw_elongation(self.size_factor, rng)
+        self._width_goal = self.width_factor.copy()
+        self._curvature_goal = self._cell_curvature.copy()
+        self._density_goal = self._phase_density.copy()
+        self._gfp_goal = self._gfp_cell_factor.copy()
+        self._dapi_goal = self._dapi_cell_factor.copy()
+        self._texture_shift = rng.uniform(0.0, 128.0, n)  # µm along the body axis
+        self._texture_phase = rng.uniform(0.0, 2.0 * np.pi, n)
+
+    @staticmethod
+    def _draw_elongation(size_factor, rng):
+        """Length at division over length at birth.
+
+        E. coli adds a roughly constant length per cycle ("adder"), so small
+        newborns more than double and long ones less, which keeps sizes stable
+        although every daughter inherits exactly half of its mother.
+        """
+        sf = np.asarray(size_factor, dtype=np.float64)
+        noise = rng.normal(0.0, 0.07, sf.shape)
+        return np.clip(1.0 + 1.0 / np.maximum(sf, 0.3) + noise, 1.5, 2.6)
 
     def set_well_boundary(self, boundary) -> None:
         """Attach a physical PlateSpec well boundary and confine initial rods."""
@@ -314,6 +390,8 @@ class BacteriaSim(SimBase):
         self._cold_elongation = np.zeros(n0, dtype=np.float64)
         self._filament_curvature = self.rng.uniform(-0.35, 0.35, n0)
         self.gfp_expression = np.zeros(n0, dtype=np.float64)
+        self._init_motion_state(n0)
+        self._swim[:] = 0.0
         self.colony_id = np.arange(n0, dtype=int)
         self._next_colony_id = n0
 
@@ -457,207 +535,117 @@ class BacteriaSim(SimBase):
 
     def _birth_length(self, cell_idx: int) -> float:
         """Newborn rod length in world pixels."""
-        sf = float(self.size_factor[cell_idx]) if cell_idx < len(self.size_factor) else 1.0
-        return self._BASE_BIRTH_LENGTH * sf
+        return float(self._BASE_BIRTH_LENGTH * self.size_factor[cell_idx])
+
+    def _cell_phases(self, idx) -> np.ndarray:
+        """Cell-cycle progress of many cells, 0 (newborn) to 1 (dividing)."""
+        rem = self.division_timer[idx] / np.maximum(self._cycle_duration[idx], 1e-6)
+        return np.clip(1.0 - rem, 0.0, 1.0)
+
+    def _cell_lengths(self, idx) -> np.ndarray:
+        """Smooth exponential elongation within the cycle, in world pixels (~µm)."""
+        return (
+            self._BASE_BIRTH_LENGTH * self.size_factor[idx]
+            * self._elongation[idx] ** self._cell_phases(idx)
+            * (1.0 + self._cold_elongation[idx])
+        )
+
+    def _cell_widths(self, idx) -> np.ndarray:
+        return self._BASE_WIDTH * self.width_factor[idx]
+
+    def _cell_bends(self, idx, lengths) -> np.ndarray:
+        """Angle between the two ends of each rod.
+
+        Proportional to length, so the halves of a bent mother keep its curve.
+        Filaments grown in the cold pick up their stronger curvature gradually.
+        """
+        cold = np.clip(self._cold_elongation[idx] / 2.0, 0.0, 1.0)
+        cold = cold * cold * (3.0 - 2.0 * cold)
+        per_um = 0.25 * self._cell_curvature[idx] + 0.085 * cold * self._filament_curvature[idx]
+        return 1.2 * np.tanh(per_um * lengths / 1.2)
 
     def _cell_size_world(self, cell_idx: int | None = None) -> tuple[float, float]:
         """Smooth continuous rod (length, width) in world pixels (~µm)."""
         if cell_idx is None or cell_idx >= len(self.size_factor):
             return self._BASE_BIRTH_LENGTH * 1.4, self._BASE_WIDTH
-        phi = self._cell_phase(cell_idx)
-        # Smooth exponential elongation from L_birth -> 2.0 * L_birth over cycle
-        length = self._birth_length(cell_idx) * (2.0 ** phi)
-        if cell_idx < len(self._cold_elongation):
-            length *= 1.0 + float(self._cold_elongation[cell_idx])
-        width = self._BASE_WIDTH * float(self.width_factor[cell_idx])
-        return float(length), float(width)
+        i = np.array([cell_idx])
+        return float(self._cell_lengths(i)[0]), float(self._cell_widths(i)[0])
 
-    def _cell_size_px(self, cell_idx=None):
-        """Legacy helper: rod dimensions in internal pixels."""
-        L_w, W_w = self._cell_size_world(cell_idx)
-        s = self.internal_scale
-        return max(2, int(round(L_w * s))), max(1, int(round(W_w * s)))
+    # ── Rod-rod packing (agarose-pad microcolonies) ──
 
-    def _is_filament(self, cell_idx: int) -> bool:
-        """True if cell has cold-elongated into a curved filament."""
-        if cell_idx >= len(self._cold_elongation):
-            return False
-        return bool(self._cold_elongation[cell_idx] > 1.5)
-
-    # ── Vectorized 2D Hard-Rod Steric Packing (Agarose-Pad Microcolonies) ──
-
-    def _relax_colony_sterics(
-        self,
-        dt: float = 1.0,
-        iterations: int = 2,
-        subset: np.ndarray | None = None,
-    ) -> None:
-        """Overdamped 2D spherocylinder (capsule) steric repulsion + alignment.
-
-        Resolves overlaps between neighboring rods smoothly without jitter,
-        producing authentic side-by-side palisade & snapping microcolonies.
-        """
-        if subset is None:
-            idx = np.flatnonzero(self.alive & (self.colony_id >= 0))
-        else:
-            idx = np.asarray(subset, dtype=np.int32)
+    def _pack_rods(self, dt: float, idx: np.ndarray, growth_ratio: float = 1.0) -> None:
+        """Let touching rods push each other apart; see ``dynamics.pack``."""
         n = len(idx)
-        if n < 2:
+        if n < 1 or dt <= 0.0:
             return
+        # Slow wander of attached cells: a drift *velocity* with 2.5 s memory
+        keep = np.exp(-dt / 2.5)
+        kick = np.sqrt(1.0 - keep * keep)
+        g = self._motion_rng.normal(0.0, 1.0, (3, n)) * kick
+        self._drift_x[idx] = self._drift_x[idx] * keep + 0.022 * g[0]
+        self._drift_y[idx] = self._drift_y[idx] * keep + 0.022 * g[1]
+        self._drift_t[idx] = self._drift_t[idx] * keep + 0.010 * g[2]
 
-        # Precompute rod lengths, radii, and spine half-lengths
-        phi = np.clip(
-            1.0 - self.division_timer[idx] / np.maximum(self._cycle_duration[idx], 1e-6),
-            0.0, 1.0,
+        length = self._cell_lengths(idx)
+        radius = 0.5 * self._cell_widths(idx)
+        # Sisters are born touching; the gap between their new poles opens gradually
+        skin = 0.5 * dynamics.CONTACT_GAP * np.clip(self._cell_phases(idx) / 0.1, 0.0, 1.0)
+        px, py, th = self.x[idx], self.y[idx], self.theta[idx]
+        # Neighbour list with room for the motion within one step
+        reach = float(length.max()) + 2.0
+        pairs = np.empty((0, 2), dtype=np.int64)
+        if n > 1:
+            tree = cKDTree(np.column_stack([px, py]))
+            pairs = tree.query_pairs(reach, output_type="ndarray").astype(np.int64)
+        n_sub = max(1, int(np.ceil(dt / dynamics.PACK_SUBSTEP - 1e-9)))
+        dynamics.pack(
+            px, py, th, length, radius, skin,
+            self._drift_x[idx], self._drift_y[idx], self._drift_t[idx],
+            pairs[:, 0].copy(), pairs[:, 1].copy(), float(dt), n_sub, float(growth_ratio),
         )
-        cold = self._cold_elongation[idx]
-        lengths = self._BASE_BIRTH_LENGTH * self.size_factor[idx] * (2.0 ** phi) * (1.0 + cold)
-        radii = 0.5 * self._BASE_WIDTH * self.width_factor[idx]
-        half_spine = np.maximum(0.0, 0.5 * lengths - radii)
+        self.x[idx], self.y[idx], self.theta[idx] = px, py, th
 
-        # Tiny aqueous gap (~0.14 um) preserves the bright phase-contrast cleft
-        gap = 0.14
-        max_reach = float(lengths.max()) + 2.0 * float(radii.max()) + 1.4
-        cutoff2 = max_reach * max_reach
+    def _wall_fields(self):
+        """(signed distance, normal, margin) of a well wall; an open field has none."""
+        n = len(self.x)
+        wb = getattr(self, "_well_boundary", None)
+        if wb is None:
+            zero = np.zeros(n)
+            return np.full(n, -1e9), zero, zero, 0.0
+        sdf, nx, ny = wb.sdf_and_normal(self.x, self.y)
+        return np.asarray(sdf, float), np.asarray(nx, float), np.asarray(ny, float), 6.0
 
-        # Smooth step gain scaled with dt (capped for stability at any dt)
-        stiffness = min(0.48, 0.36 * min(1.0, max(0.2, dt)))
-        rot_gain = min(0.28, 0.22 * min(1.0, max(0.2, dt)))
-        cohesion = 0.018 * min(1.0, max(0.2, dt))
+    def _swim_cells(self, dt: float, speed_factor: float) -> None:
+        """Run-and-tumble motion of all cells that are not stuck, dead or adrift."""
+        n = len(self.x)
+        active = self.alive & (self._lift <= 0.0)
+        if self.colony_mode:
+            active &= self.colony_id < 0
+        if not (np.any(active) or np.any(self._swim > 0.0)):
+            return
+        v_run = self.run_speed * speed_factor * self._speed_factor
+        if self._phototaxis_enabled and self._slm_mask is not None and np.any(self._slm_mask):
+            xi = np.clip(self.x, 0, self.width - 1).astype(int)
+            yi = np.clip(self.y, 0, self.height - 1).astype(int)
+            v_run = np.where(self._slm_mask[yi, xi], v_run * self._phototaxis_speed_factor, v_run)
 
-        px = self.x[idx].copy()
-        py = self.y[idx].copy()
-        th = self.theta[idx].copy()
-
-        for _ in range(iterations):
-            # Pairwise center distance cull (KD-tree for n > 120 -> O(n log n)!)
-            if n > 120:
-                tree = cKDTree(np.column_stack([px, py]))
-                pairs = tree.query_pairs(max_reach, output_type="ndarray")
-                if len(pairs) == 0:
-                    break
-                iu = pairs[:, 0]
-                ju = pairs[:, 1]
-            else:
-                dx_c = px[None, :] - px[:, None]
-                dy_c = py[None, :] - py[:, None]
-                d2_c = dx_c * dx_c + dy_c * dy_c
-                iu, ju = np.where((d2_c < cutoff2) & (np.triu(np.ones((n, n), dtype=bool), k=1)))
-                if len(iu) == 0:
-                    break
-
-            # Segment endpoints for pairs (iu, ju):
-            # P_i(s) = p_i + s * u_i, s in [-h_i, +h_i]
-            # P_j(t) = p_j + t * u_j, t in [-h_j, +h_j]
-            uxi, uyi = np.cos(th[iu]), np.sin(th[iu])
-            uxj, uyj = np.cos(th[ju]), np.sin(th[ju])
-            hi = half_spine[iu]
-            hj = half_spine[ju]
-
-            rx = px[iu] - px[ju]
-            ry = py[iu] - py[ju]
-
-            # Exact closest-point parameters (s, t) on two 2D line segments
-            b = uxi * uxj + uyi * uyj           # u_i . u_j
-            d = uxi * rx + uyi * ry             # u_i . r
-            e = uxj * rx + uyj * ry             # u_j . r
-            denom = 1.0 - b * b
-
-            # Unclamped solution where segments aren't nearly parallel
-            non_par = denom > 1e-4
-            s = np.where(non_par, (b * e - d) / np.where(non_par, denom, 1.0), 0.0)
-            t = np.where(non_par, (e - b * d) / np.where(non_par, denom, 1.0), 0.0)
-
-            # Clamp s to [-hi, hi], recompute optimal t, clamp t, recompute optimal s
-            s = np.clip(s, -hi, hi)
-            t = np.clip(e + b * s, -hj, hj)
-            s = np.clip(b * t - d, -hi, hi)
-
-            # Closest-point vector from j to i
-            cix = px[iu] + s * uxi
-            ciy = py[iu] + s * uyi
-            cjx = px[ju] + t * uxj
-            cjy = py[ju] + t * uyj
-
-            ddx = cix - cjx
-            ddy = ciy - cjy
-            dist = np.hypot(ddx, ddy)
-            min_d = radii[iu] + radii[ju] + gap
-            ov = min_d - dist
-            hit = ov > 0.0
-            if not np.any(hit):
-                break
-
-            iu_h = iu[hit]
-            ju_h = ju[hit]
-            ov_h = ov[hit]
-            dist_h = dist[hit]
-            # Unit push vector from j -> i (handle exact coincidence smoothly)
-            safe = dist_h > 1e-5
-            nx = np.where(safe, ddx[hit] / np.where(safe, dist_h, 1.0), np.cos(th[iu_h] + 1.5708))
-            ny = np.where(safe, ddy[hit] / np.where(safe, dist_h, 1.0), np.sin(th[iu_h] + 1.5708))
-
-            # Translational displacement (capped to prevent big jumps)
-            push = np.minimum(stiffness * ov_h, 0.45)
-            fx = push * nx
-            fy = push * ny
-
-            acc_x = np.zeros(n, dtype=np.float64)
-            acc_y = np.zeros(n, dtype=np.float64)
-            np.add.at(acc_x, iu_h, fx)
-            np.add.at(acc_y, iu_h, fy)
-            np.add.at(acc_x, ju_h, -fx)
-            np.add.at(acc_y, ju_h, -fy)
-
-            # Gentle short-range capillary cohesion keeps microcolonies compact & rounded
-            near = (ov <= 0.0) & (dist < min_d + 1.1) & (dist > 1e-4)
-            if np.any(near):
-                iu_n = iu[near]
-                ju_n = ju[near]
-                d_n = dist[near]
-                pull = cohesion * (1.0 - (d_n - min_d[near]) / 1.1)
-                px_n = pull * (ddx[near] / d_n)
-                py_n = pull * (ddy[near] / d_n)
-                np.add.at(acc_x, iu_n, -px_n)
-                np.add.at(acc_y, iu_n, -py_n)
-                np.add.at(acc_x, ju_n, px_n)
-                np.add.at(acc_y, ju_n, py_n)
-
-            # Rotational torque from off-center contact (creates nematic alignment & buckling!)
-            s_h = s[hit]
-            t_h = t[hit]
-            uxi_h, uyi_h = uxi[hit], uyi[hit]
-            uxj_h, uyj_h = uxj[hit], uyj[hit]
-            tau_i = s_h * (uxi_h * ny - uyi_h * nx) * ov_h
-            tau_j = t_h * (uxj_h * (-ny) - uyj_h * (-nx)) * ov_h
-            # End-to-end compression buckling: when two nearly collinear rods push tip-to-tip,
-            # give a subtle consistent buckling torque so chains fold into rounded multi-domain rafts
-            collinear = np.abs(uxi_h * uxj_h + uyi_h * uyj_h) > 0.88
-            tip_push = (np.abs(s_h) > 0.6 * hi[hit]) & (np.abs(t_h) > 0.6 * hj[hit])
-            buckle_mask = collinear & tip_push
-            if np.any(buckle_mask):
-                sign_b = np.where((iu_h + ju_h) % 2 == 0, 1.0, -1.0)
-                tau_i = np.where(buckle_mask, tau_i + 0.35 * sign_b * ov_h, tau_i)
-                tau_j = np.where(buckle_mask, tau_j - 0.35 * sign_b * ov_h, tau_j)
-
-            inv_I_i = 1.0 / np.maximum(0.8, 0.11 * lengths[iu_h] ** 2)
-            inv_I_j = 1.0 / np.maximum(0.8, 0.11 * lengths[ju_h] ** 2)
-            acc_th = np.zeros(n, dtype=np.float64)
-            np.add.at(acc_th, iu_h, np.clip(rot_gain * tau_i * inv_I_i, -0.10, 0.10))
-            np.add.at(acc_th, ju_h, np.clip(rot_gain * tau_j * inv_I_j, -0.10, 0.10))
-
-            px += np.clip(acc_x, -0.8, 0.8)
-            py += np.clip(acc_y, -0.8, 0.8)
-            th += np.clip(acc_th, -0.15, 0.15)
-
-        if self.chemostat_mode and getattr(self, "_well_boundary", None) is None:
-            pad = self._washout_margin + 6.0
-            self.x[idx] = np.clip(px, -pad, self.width + pad)
-            self.y[idx] = np.clip(py, -pad, self.height + pad)
-        else:
-            self.x[idx] = np.clip(px, 2.0, self.width - 2.0)
-            self.y[idx] = np.clip(py, 2.0, self.height - 2.0)
-        self.theta[idx] = th
+        # Wall normals are refreshed often enough for a swimmer to follow a round well
+        walled = getattr(self, "_well_boundary", None) is not None
+        n_chunk = max(1, int(np.ceil(dt / 0.25 - 1e-9))) if walled else 1
+        n_sub = max(1, int(np.ceil(dt / n_chunk / dynamics.SWIM_SUBSTEP - 1e-9)))
+        h = dt / n_chunk / n_sub
+        # Turning noise follows the medium's temperature through the swimming speed
+        turn_sd = 0.55 * min(1.0, 0.3 + speed_factor)
+        for _ in range(n_chunk):
+            sdf, wnx, wny, margin = self._wall_fields()
+            dynamics.swim(
+                self.x, self.y, self.theta, self._swim, self._turn,
+                self.is_running, self.run_timer, self.tumble_timer, self._tumble_rate,
+                active, v_run, self._curl * min(1.0, speed_factor), sdf, wnx, wny, margin,
+                self._motion_rng.standard_normal((n_sub, n)),
+                self._motion_rng.random((n_sub, n, 6)),
+                h, float(self.mean_run_duration), float(self.mean_tumble_duration), turn_sd,
+            )
 
     # ── Dynamics ──
 
@@ -687,137 +675,31 @@ class BacteriaSim(SimBase):
             self._time += dt
             return
 
-        # ── Run-and-tumble motility ──
-        running = alive & self.is_running
-        tumbling = alive & ~self.is_running
-
-        if self.colony_mode:
-            stuck = alive & (self.colony_id >= 0)
-            if stuck.any():
-                # Gentle sub-pixel thermal micro-jiggle scaled by sqrt(dt)
-                n_stuck = int(stuck.sum())
-                jitter = 0.04 * np.sqrt(max(dt, 0.01))
-                self.x[stuck] += self.rng.normal(0.0, jitter, n_stuck)
-                self.y[stuck] += self.rng.normal(0.0, jitter, n_stuck)
-                self.theta[stuck] += self.rng.normal(0.0, 0.008 * np.sqrt(max(dt, 0.01)), n_stuck)
-            running = running & (self.colony_id < 0)
-            tumbling = tumbling & (self.colony_id < 0)
-
-        if running.any():
-            effective_speed = self.run_speed * speed_factor
-            if (self._phototaxis_enabled and self._slm_mask is not None
-                    and np.any(self._slm_mask)):
-                run_idx = np.where(running)[0]
-                per_cell_speed = np.full(len(self.x), effective_speed)
-                for i in run_idx:
-                    xi = int(np.clip(self.x[i], 0, self.width - 1))
-                    yi = int(np.clip(self.y[i], 0, self.height - 1))
-                    if self._slm_mask[yi, xi]:
-                        per_cell_speed[i] *= self._phototaxis_speed_factor
-                self.x[running] += per_cell_speed[running] * np.cos(self.theta[running]) * dt
-                self.y[running] += per_cell_speed[running] * np.sin(self.theta[running]) * dt
-            else:
-                self.x[running] += effective_speed * np.cos(self.theta[running]) * dt
-                self.y[running] += effective_speed * np.sin(self.theta[running]) * dt
-            self.run_timer[running] -= dt
+        self._swim_cells(dt, speed_factor)
 
         # Chemotaxis
         if self.chemotaxis_strength > 0 and self._attractant.max() > 0.01:
+            ix = np.clip(self.x, 0, self.width - 1).astype(int)
+            iy = np.clip(self.y, 0, self.height - 1).astype(int)
+            free = alive & (self._lift <= 0.0)
             if self.chemotaxis_mode == "brw":
-                alive_idx = np.where(alive)[0]
-                for i in alive_idx:
-                    ix = int(np.clip(self.x[i], 0, self.width - 1))
-                    iy = int(np.clip(self.y[i], 0, self.height - 1))
-                    curr_conc = self._attractant[iy, ix]
-                    dconc = curr_conc - self._prev_conc[i]
-                    self._prev_conc[i] = curr_conc
-                    if self.is_running[i] and dconc > 0:
-                        bonus = min(self.chemotaxis_strength * dconc, 2.0)
-                        self.run_timer[i] += bonus * dt
-                    elif self.is_running[i] and dconc < 0:
-                        penalty = min(self.chemotaxis_strength * abs(dconc), 1.0)
-                        self.run_timer[i] -= penalty * dt
+                conc = self._attractant[iy, ix].astype(np.float64)
+                # Rate of change, so the bias does not depend on the step length
+                rate = self.chemotaxis_strength * (conc - self._prev_conc) / max(dt, 1e-6)
+                run = free & self.is_running
+                self.run_timer[run] += np.clip(rate[run], -1.0, 2.0) * dt
+                self._prev_conc[alive] = conc[alive]
             else:
                 grad_y, grad_x = np.gradient(self._attractant)
-                alive_idx = np.where(alive)[0]
-                for i in alive_idx:
-                    ix = int(np.clip(self.x[i], 0, self.width - 1))
-                    iy = int(np.clip(self.y[i], 0, self.height - 1))
-                    self.x[i] += self.chemotaxis_strength * grad_x[iy, ix] * dt
-                    self.y[i] += self.chemotaxis_strength * grad_y[iy, ix] * dt
+                k = self.chemotaxis_strength * dt
+                self.x[free] += k * grad_x[iy[free], ix[free]]
+                self.y[free] += k * grad_y[iy[free], ix[free]]
 
-        # Tumble onset
-        tumble_start = running & (self.run_timer <= 0)
-        if tumble_start.any():
-            count = int(tumble_start.sum())
-            self.is_running[tumble_start] = False
-            self.tumble_timer[tumble_start] = self.rng.exponential(
-                self.mean_tumble_duration, count
-            )
-
-        # Run onset after tumble
-        if tumbling.any():
-            self.tumble_timer[tumbling] -= dt
-        run_start = tumbling & (self.tumble_timer <= 0)
-        if run_start.any():
-            count = int(run_start.sum())
-            self.is_running[run_start] = True
-            self.theta[run_start] = self.rng.uniform(0, 2 * np.pi, count)
-            self.run_timer[run_start] = self.rng.exponential(
-                self.mean_run_duration, count
-            )
-
-        # ── Boundary handling (open-boundary microfluidic outflow when chemostat active) ──
-        wb = getattr(self, "_well_boundary", None)
-        washed_mask = np.zeros(len(self.x), dtype=bool)
-        if wb is not None:
-            nx_a, ny_a, th_a, _ = wb.reflect_headings(
-                self.x[alive], self.y[alive], self.theta[alive], margin=6.0
-            )
-            self.x[alive] = np.clip(nx_a, 1.0, self.width - 1.0)
-            self.y[alive] = np.clip(ny_a, 1.0, self.height - 1.0)
-            self.theta[alive] = th_a
-        elif self.boundary_mode == "periodic":
-            self.x[alive] = self.x[alive] % self.width
-            self.y[alive] = self.y[alive] % self.height
-        else:
-            mask_lo_x = alive & (self.x < 0)
-            mask_hi_x = alive & (self.x >= self.width)
-            mask_lo_y = alive & (self.y < 0)
-            mask_hi_y = alive & (self.y >= self.height)
-            at_edge = mask_lo_x | mask_hi_x | mask_lo_y | mask_hi_y
-
-            n_alive_now = int(alive.sum())
-            if self.chemostat_mode and (not self.colony_mode) and at_edge.any():
-                target = float(self._chemostat_target)
-                outflow_p = float(np.clip((n_alive_now - 0.72 * target) / (0.35 * target), 0.0, 1.0))
-                if outflow_p > 0.0:
-                    edge_idx = np.flatnonzero(at_edge)
-                    wash_hits = self.rng.random(len(edge_idx)) < outflow_p
-                    if np.any(wash_hits):
-                        washed_mask[edge_idx[wash_hits]] = True
-
-            reflect_lo_x = mask_lo_x & ~washed_mask
-            reflect_hi_x = mask_hi_x & ~washed_mask
-            reflect_lo_y = mask_lo_y & ~washed_mask
-            reflect_hi_y = mask_hi_y & ~washed_mask
-            if self.colony_mode and self.chemostat_mode:
-                # In colony mode, let steric expansion carry outer cells past edge to washout
-                pass
-            else:
-                self.x[reflect_lo_x] = -self.x[reflect_lo_x]
-                self.x[reflect_hi_x] = 2 * self.width - self.x[reflect_hi_x] - 1
-                self.y[reflect_lo_y] = -self.y[reflect_lo_y]
-                self.y[reflect_hi_y] = 2 * self.height - self.y[reflect_hi_y] - 1
-                keep_alive = alive & ~washed_mask
-                self.x[keep_alive] = np.clip(self.x[keep_alive], 0.0, self.width - 1.0)
-                self.y[keep_alive] = np.clip(self.y[keep_alive], 0.0, self.height - 1.0)
-                self.theta[reflect_lo_x | reflect_hi_x] = np.pi - self.theta[reflect_lo_x | reflect_hi_x]
-                self.theta[reflect_lo_y | reflect_hi_y] = -self.theta[reflect_lo_y | reflect_hi_y]
-
-        if np.any(washed_mask):
-            self._remove_cells(~washed_mask)
-            alive = self.alive
+        self._apply_boundary()
+        alive = self.alive
+        if len(alive) == 0:
+            self._time += dt
+            return
 
         # ── Colony adhesion ──
         if self.colony_mode:
@@ -832,6 +714,10 @@ class BacteriaSim(SimBase):
                 cap_factor = max(0.55, 1.0 - 0.45 * (n_alive / float(self.max_cells)) ** 2)
             else:
                 cap_factor = max(0.08, 1.0 - (n_alive / float(self.max_cells)) ** 2)
+            if self.chemostat_mode and getattr(self, "_well_boundary", None) is not None:
+                # A closed well has no outflow: the culture runs into stationary phase
+                room = min(float(self.max_cells) * 0.85, self._chemostat_target * 2.2)
+                cap_factor *= max(0.0, 1.0 - (n_alive / room) ** 4)
             if self.colony_mode and n_alive > 24:
                 a_idx = np.flatnonzero(alive)
                 if n_alive > 120:
@@ -854,18 +740,21 @@ class BacteriaSim(SimBase):
                     ix = int(np.clip(self.x[i], 0, self.width - 1))
                     iy = int(np.clip(self.y[i], 0, self.height - 1))
                     if self._kill_zone[iy, ix] > 0.3:
-                        new_dur = float(np.clip(
-                            self.rng.normal(self.division_time, 0.15 * self.division_time),
-                            0.55 * self.division_time, 1.65 * self.division_time,
-                        ))
-                        self._cycle_duration[i] = new_dur
-                        self.division_timer[i] = new_dur
+                        # Division blocked: the cell stays at its present length
+                        self.division_timer[i] = 0.0
                         continue
                 self._divide(i)
 
         # ── Steric rod-rod packing in colony mode ──
+        rel = 1.0 - np.exp(-dt / self._HINGE_TIME)
+        fold = self._hinge * rel
+        self.theta += fold
+        self._hinge -= fold
         if self.colony_mode:
-            self._relax_colony_sterics(dt=dt, iterations=3)
+            idx = np.flatnonzero((self.colony_id >= 0) & (self._lift < 0.15))
+            ratio = 2.0 ** (growth_factor * dt / max(self.division_time, 1e-6))
+            self._pack_rods(dt, idx, growth_ratio=min(ratio, 1.5))
+        self._drift_traits(dt, growth_factor)
 
         # ── Open-boundary microfluidic chemostat outflow & steady-state washout ──
         if self.chemostat_mode and growth_factor > 0:
@@ -873,13 +762,14 @@ class BacteriaSim(SimBase):
 
         # ── Antibiotic killing ──
         if len(self._antibiotic_disks) > 0:
-            alive_idx = np.where(self.alive)[0]
-            for i in alive_idx:
-                ix = int(np.clip(self.x[i], 0, self.width - 1))
-                iy = int(np.clip(self.y[i], 0, self.height - 1))
-                kill_prob = self._kill_zone[iy, ix] * dt * 0.5
-                if kill_prob > 0 and self.rng.random() < kill_prob:
-                    self.alive[i] = False
+            alive_idx = np.flatnonzero(self.alive)
+            ix = np.clip(self.x[alive_idx], 0, self.width - 1).astype(int)
+            iy = np.clip(self.y[alive_idx], 0, self.height - 1).astype(int)
+            p_kill = 1.0 - np.exp(-0.5 * dt * self._kill_zone[iy, ix])
+            self.alive[alive_idx[self.rng.random(len(alive_idx)) < p_kill]] = False
+        dead = ~self.alive
+        if np.any(dead):
+            self._ghost[dead] += (1.0 - self._ghost[dead]) * (1.0 - np.exp(-dt / self._GHOST_TIME))
 
         # ── SLM attractant injection ──
         if self._stim_mask is not None and np.any(self._stim_mask):
@@ -973,272 +863,159 @@ class BacteriaSim(SimBase):
         n_drop = int(np.count_nonzero(~keep_mask))
         if n_drop <= 0:
             return
-        self.x = self.x[keep_mask]
-        self.y = self.y[keep_mask]
-        self.theta = self.theta[keep_mask]
-        self.is_running = self.is_running[keep_mask]
-        self.run_timer = self.run_timer[keep_mask]
-        self.tumble_timer = self.tumble_timer[keep_mask]
-        self._cycle_duration = self._cycle_duration[keep_mask]
-        self.division_timer = self.division_timer[keep_mask]
-        self.alive = self.alive[keep_mask]
-        self._prev_conc = self._prev_conc[keep_mask]
-        self.size_factor = self.size_factor[keep_mask]
-        self.width_factor = self.width_factor[keep_mask]
-        self._cell_curvature = self._cell_curvature[keep_mask]
-        self._phase_density = self._phase_density[keep_mask]
-        self._gfp_cell_factor = self._gfp_cell_factor[keep_mask]
-        self._dapi_cell_factor = self._dapi_cell_factor[keep_mask]
-        self._dapi_lobe_jitter = self._dapi_lobe_jitter[keep_mask]
-        self._cold_elongation = self._cold_elongation[keep_mask]
-        self._filament_curvature = self._filament_curvature[keep_mask]
-        self.gfp_expression = self.gfp_expression[keep_mask]
-        self.colony_id = self.colony_id[keep_mask]
+        for name in self._CELL_ARRAYS:
+            setattr(self, name, getattr(self, name)[keep_mask])
         self._total_washed_out += n_drop
 
-    def _apply_chemostat_outflow(self, dt: float) -> None:
-        """Smooth open-boundary microfluidic outflow keeping steady-state density."""
-        n_total = len(self.x)
-        if n_total == 0:
-            return
-        alive_idx = np.flatnonzero(self.alive)
-        n_alive = len(alive_idx)
-        if n_alive == 0:
-            return
+    def _drift_traits(self, dt: float, growth_factor: float) -> None:
+        """Sisters acquire their own traits gradually during the cycle."""
+        rate = 1.0 - np.exp(-dt * growth_factor / (0.4 * max(self.division_time, 1e-6)))
+        for trait, goal in self._DRIFTING_TRAITS:
+            value = getattr(self, trait)
+            value += (getattr(self, goal) - value) * rate
 
+    def _apply_boundary(self) -> None:
+        """Edges of the world: swimmers leave the field of view and others come in.
+
+        The sample continues beyond the simulated square. A swimmer that has left
+        it completely is either washed out (chemostat above ~70 % of its target
+        density) or stands in for one that enters from the opposite side.
+        """
         wb = getattr(self, "_well_boundary", None)
+        if wb is not None:
+            self.x, self.y, _, _, _ = wb.confine_points(self.x, self.y, margin=6.0)
+            return
+        m = self._EXIT_MARGIN + 0.5 * self._cell_lengths(slice(None))
+        out = (self.x < -m) | (self.x > self.width + m) | (self.y < -m) | (self.y > self.height + m)
+        if not np.any(out):
+            return
+        gone = out & ((self._lift > 0.0) | (self.colony_id >= 0))
+        if self.chemostat_mode and self.boundary_mode != "periodic":
+            target = float(self._chemostat_target)
+            n_alive = int(self.alive.sum())
+            p_out = float(np.clip((n_alive - 0.72 * target) / (0.35 * target), 0.0, 1.0))
+            gone |= out & (self.rng.random(len(out)) < p_out)
+        back = out & ~gone
+        for pos, size in ((self.x, float(self.width)), (self.y, float(self.height))):
+            lo = back & (pos < -m)
+            hi = back & (pos > size + m)
+            pos[lo] = size + m[lo]
+            pos[hi] = -m[hi]
+        if np.any(gone):
+            self._remove_cells(~gone)
+
+    def _apply_chemostat_outflow(self, dt: float) -> None:
+        """Hold the density: surplus cells are carried out of the field by the medium."""
+        if getattr(self, "_well_boundary", None) is not None:
+            return
+        lifted = self._lift > 0.0
+        if np.any(lifted):
+            # Detached cells rise into the flow, gather speed and turn along it
+            self._lift[lifted] = np.minimum(self._lift[lifted] + dt / self._LIFT_TIME, 1.0)
+            pull = self._lift[lifted] ** 2
+            v = self._FLOW_SPEED * self._speed_factor[lifted] * pull
+            self.x[lifted] += v * np.cos(self._flow_angle) * dt
+            self.y[lifted] += v * np.sin(self._flow_angle) * dt
+            turn = np.sin(2.0 * (self._flow_angle - self.theta[lifted]))
+            self.theta[lifted] += (0.8 * turn + 2.0 * self._turn[lifted]) * pull * dt
+
+        held = np.flatnonzero(self.alive & ~lifted)
         target = float(self._chemostat_target)
-        wash = np.zeros(n_total, dtype=bool)
-
-        if wb is None:
-            # 1. Any cell pushed beyond the outer world washout margin exits immediately
-            m = self._washout_margin
-            outside_world = (
-                (self.x[alive_idx] < -m)
-                | (self.x[alive_idx] > self.width + m)
-                | (self.y[alive_idx] < -m)
-                | (self.y[alive_idx] > self.height + m)
-            )
-            if np.any(outside_world):
-                wash[alive_idx[outside_world]] = True
-
-            # 2. When population exceeds chemostat target, gentle peripheral laminar flow
-            # carries outermost rim cells away while interior colonies keep dividing!
-            if n_alive > target:
-                excess = (n_alive - target) / max(target, 1.0)
-                cx_w = self.width * 0.5
-                cy_w = self.height * 0.5
-                dx = self.x[alive_idx] - cx_w
-                dy = self.y[alive_idx] - cy_w
-                dist = np.hypot(dx, dy)
-
-                if self.colony_mode:
-                    # Microfluidic growth-trap perimeter: outermost ~15% rim cells
-                    # smoothly drift outward under laminar shear and wash out
-                    q_cut = max(70.0, 100.0 * (target / float(n_alive)))
-                    r_rim = float(np.percentile(dist, min(96.0, q_cut)))
-                    rim = (dist >= r_rim) & (~outside_world)
-                    if np.any(rim):
-                        rim_idx = alive_idx[rim]
-                        inv_d = 1.0 / np.maximum(dist[rim], 1e-4)
-                        drift = min(2.8, (0.45 + 2.2 * excess) * dt)
-                        self.x[rim_idx] += dx[rim] * inv_d * drift
-                        self.y[rim_idx] += dy[rim] * inv_d * drift
-                        # Cells swept past trap outflow boundary wash into flow channel
-                        r_exit = max(r_rim + 4.5, 36.0)
-                        new_dist = np.hypot(self.x[rim_idx] - cx_w, self.y[rim_idx] - cy_w)
-                        p_wash = np.clip((new_dist - r_rim) / max(r_exit - r_rim, 2.0), 0.0, 1.0) * min(0.85, (0.28 + 0.90 * excess) * min(dt, 1.5))
-                        wash[rim_idx[self.rng.random(len(rim_idx)) < p_wash]] = True
-                else:
-                    # Planktonic chemostat: smooth radial laminar outflow in outer periphery
-                    # keeps steady-state density near target even at 37C rapid doubling!
-                    d_edge = np.minimum(
-                        np.minimum(self.x[alive_idx], self.width - self.x[alive_idx]),
-                        np.minimum(self.y[alive_idx], self.height - self.y[alive_idx]),
-                    )
-                    periph_band = 0.34 * min(self.width, self.height)
-                    in_band = (d_edge < periph_band) & (~outside_world)
-                    if np.any(in_band):
-                        b_idx = alive_idx[in_band]
-                        inv_d = 1.0 / np.maximum(dist[in_band], 1e-4)
-                        band_w = 1.0 - d_edge[in_band] / periph_band
-                        drift = np.minimum(9.0, (1.5 + 5.5 * excess) * band_w * dt)
-                        self.x[b_idx] += dx[in_band] * inv_d * drift
-                        self.y[b_idx] += dy[in_band] * inv_d * drift
-                        exited = (
-                            (self.x[b_idx] < 4.0)
-                            | (self.x[b_idx] > self.width - 4.0)
-                            | (self.y[b_idx] < 4.0)
-                            | (self.y[b_idx] > self.height - 4.0)
-                        )
-                        if np.any(exited):
-                            wash[b_idx[exited]] = True
-                    # Smooth dilution washout of peripheral cells near outer border if still above target
-                    rem_alive = int(np.count_nonzero(self.alive & ~wash))
-                    if rem_alive > target * 1.05:
-                        rem_idx = np.flatnonzero(self.alive & ~wash)
-                        d_edge_rem = np.minimum(
-                            np.minimum(self.x[rem_idx], self.width - self.x[rem_idx]),
-                            np.minimum(self.y[rem_idx], self.height - self.y[rem_idx]),
-                        )
-                        order = rem_idx[np.argsort(d_edge_rem)]
-                        n_drop = min(len(order) // 3, max(1, int(np.ceil((rem_alive - target) * 0.45))))
-                        wash[order[:n_drop]] = True
-        else:
-            # Inside a confined physical well: keep all cells strictly inside well SDF,
-            # and gently dilute oldest peripheral cells near the wall only near cap
-            well_target = min(float(self.max_cells) * 0.85, target * 2.2)
-            if n_alive > well_target:
-                excess = (n_alive - well_target) / max(well_target, 1.0)
-                sdf, _, _ = wb.sdf_and_normal(self.x[alive_idx], self.y[alive_idx])
-                order = np.argsort(-sdf)  # closest to well wall first
-                n_drop = min(len(order) // 4, max(1, int(np.ceil(excess * n_alive * 0.35))))
-                wash[alive_idx[order[:n_drop]]] = True
-
-        if np.any(wash):
-            self._remove_cells(~wash)
+        excess = (len(held) - target) / max(target, 1.0)
+        if not self.colony_mode:
+            # Perfusion rises with the density and carries swimmers across the field.
+            # It changes slowly, so nobody is ever jerked along.
+            goal = float(np.clip(70.0 * excess, 0.0, 40.0))
+            self._perfusion += (goal - self._perfusion) * (1.0 - np.exp(-dt / 4.0))
+            self.x[held] += self._perfusion * np.cos(self._flow_angle) * dt
+            self.y[held] += self._perfusion * np.sin(self._flow_angle) * dt
+        elif excess > 0.0:
+            # Shear peels cells off the rim, where they have neighbours on one side only
+            dist = np.hypot(self.x[held] - 0.5 * self.width, self.y[held] - 0.5 * self.height)
+            rim = dist >= np.percentile(dist, max(70.0, 88.0 - 40.0 * excess))
+            p = 1.0 - np.exp(-(0.18 + 2.0 * excess) * dt)
+            pick = held[rim & (self.rng.random(len(held)) < p)]
+            self._lift[pick] = 1e-6
 
     def _divide(self, i: int):
-        """Seamlessly split parent rod i into two aligned daughter rods in place.
+        """Split rod ``i`` into two daughters that together cover it exactly.
 
-        Before division: single rod of length 2*L_birth centered at (x, y).
-        After division: two newborn rods of length L_birth centered at
-        (x - 0.5*L_birth*u, y - 0.5*L_birth*u) and (x + 0.5*L_birth*u, ...).
-        Zero geometric jump or popping!
+        Everything the camera can see is the same just before and just after:
+        the daughters share the mother's outline, bend, texture and brightness.
+        Differences between them (fold at the new poles, width, expression)
+        develop afterwards, see ``_hinge`` and ``_drift_traits``.
         """
         if int(self.alive.sum()) >= self.max_cells:
-            # Reset timer even if at hard safety ceiling
-            new_dur = float(np.clip(
-                self.rng.normal(self.division_time, 0.15 * self.division_time),
-                0.55 * self.division_time, 1.65 * self.division_time,
-            ))
-            self._cycle_duration[i] = new_dur
-            self.division_timer[i] = new_dur
+            self.division_timer[i] = 0.0
             return
         self._total_divisions += 1
 
+        one = np.array([i])
+        length = float(self._cell_lengths(one)[0])
+        bend = float(self._cell_bends(one, np.array([length]))[0])
         angle = float(self.theta[i])
-        cos_a = np.cos(angle)
-        sin_a = np.sin(angle)
-        l_birth = self._birth_length(i)
-        half_sep = 0.5 * l_birth
+        # Centres of the two halves lie a quarter length away, along the arc
+        a = 0.25 * bend
+        s = 0.25 * length
+        along = s * (np.sin(a) / a if abs(a) > 1e-6 else 1.0)
+        across = s * ((1.0 - np.cos(a)) / a if abs(a) > 1e-6 else 0.0)
+        c, sn = np.cos(angle), np.sin(angle)
+        x_m, y_m = float(self.x[i]), float(self.y[i])
 
-        cx_old = float(self.x[i])
-        cy_old = float(self.y[i])
+        for name in self._CELL_ARRAYS:
+            arr = getattr(self, name)
+            setattr(self, name, np.append(arr, arr[i]))
+        j = len(self.x) - 1
+        overshoot = float(self.division_timer[i])      # <= 0: division fell inside the step
+        for k, side in ((i, -1.0), (j, 1.0)):
+            self.x[k] = x_m + side * along * c - across * sn
+            self.y[k] = y_m + side * along * sn + across * c
+            self.theta[k] = angle + side * a
+            self._texture_shift[k] = (self._texture_shift[k] + side * s) % 128.0
 
-        # Parent becomes left daughter; new cell becomes right daughter
-        px_d = float(np.clip(cx_old - half_sep * cos_a, 1.0, self.width - 1.0))
-        py_d = float(np.clip(cy_old - half_sep * sin_a, 1.0, self.height - 1.0))
-        nx = float(np.clip(cx_old + half_sep * cos_a, 1.0, self.width - 1.0))
-        ny = float(np.clip(cy_old + half_sep * sin_a, 1.0, self.height - 1.0))
-        wb = getattr(self, "_well_boundary", None)
-        if wb is not None:
-            px_d, py_d, _, _, _ = wb.confine_points(px_d, py_d, margin=6.0)
-            nx, ny, _, _, _ = wb.confine_points(nx, ny, margin=6.0)
-            px_d, py_d, nx, ny = float(px_d), float(py_d), float(nx), float(ny)
-        self.x[i] = px_d
-        self.y[i] = py_d
-
-        # Realistic post-division snapping angle (buckling seed for rounded multi-domain colonies)
-        if self.colony_mode:
-            snap = float(self.rng.normal(0.0, 0.12))
-            self.theta[i] = angle + snap
-            d_theta = angle - snap + float(self.rng.normal(0.0, 0.08))
-        else:
-            d_theta = angle + float(self.rng.normal(0.0, 0.25))
-
-        # New cycle durations (reset parent + assign daughter cleanly to phi=0)
-        p_dur = float(np.clip(
-            self.rng.normal(self.division_time, 0.15 * self.division_time),
-            0.55 * self.division_time, 1.65 * self.division_time,
-        ))
-        d_dur = float(np.clip(
-            self.rng.normal(self.division_time, 0.15 * self.division_time),
-            0.55 * self.division_time, 1.65 * self.division_time,
-        ))
-        self._cycle_duration[i] = p_dur
-        self.division_timer[i] = p_dur
-
-        # Append daughter state
-        self.x = np.append(self.x, nx)
-        self.y = np.append(self.y, ny)
-        self.theta = np.append(self.theta, d_theta)
-        self.is_running = np.append(self.is_running, not self.colony_mode)
-        self.run_timer = np.append(self.run_timer, self.rng.exponential(self.mean_run_duration))
-        self.tumble_timer = np.append(self.tumble_timer, 0.0)
-        self._cycle_duration = np.append(self._cycle_duration, d_dur)
-        self.division_timer = np.append(self.division_timer, d_dur)
-        self.alive = np.append(self.alive, True)
-        self._prev_conc = np.append(self._prev_conc, 0.0)
-
-        # Inherit morphology with gentle biological drift
-        self.size_factor = np.append(
-            self.size_factor,
-            np.clip(self.size_factor[i] + self.rng.normal(0, 0.04), 0.72, 1.35),
-        )
-        self.width_factor = np.append(
-            self.width_factor,
-            np.clip(self.width_factor[i] + self.rng.normal(0, 0.025), 0.80, 1.22),
-        )
-        self._cell_curvature = np.append(
-            self._cell_curvature,
-            np.clip(self._cell_curvature[i] * 0.55 + self.rng.normal(0, 0.055), -0.18, 0.18),
-        )
-        p_den = float(self._phase_density[i]) if i < len(self._phase_density) else 1.0
-        self._phase_density = np.append(
-            self._phase_density,
-            float(np.clip(0.65 * p_den + 0.35 * 1.0 + self.rng.normal(0.0, 0.065), 0.74, 1.22)),
-        )
-
-        # Clonal GFP heterogeneity inheritance
-        d_gfp_f = float(np.clip(
-            self._gfp_cell_factor[i] * np.exp(self.rng.normal(0.0, 0.12)),
-            0.46, 1.62,
-        ))
-        self._gfp_cell_factor = np.append(self._gfp_cell_factor, d_gfp_f)
-
-        # DAPI variation & lobe jitter
-        d_dapi_f = float(np.clip(
-            self._dapi_cell_factor[i] * np.exp(self.rng.normal(0.0, 0.08)),
-            0.74, 1.32,
-        ))
-        self._dapi_cell_factor = np.append(self._dapi_cell_factor, d_dapi_f)
-        self._dapi_lobe_jitter = np.append(self._dapi_lobe_jitter, self.rng.uniform(-1.0, 1.0))
-
-        # Inherit induced GFP expression
-        parent_expr = self.gfp_expression[i]
-        daughter_expr = parent_expr * self.rng.uniform(0.45, 0.55)
-        self.gfp_expression[i] = min(parent_expr - daughter_expr + parent_expr * 0.5,
-                                     self._gfp_max_expression)
-        self.gfp_expression = np.append(self.gfp_expression, daughter_expr)
-
-        # Reset cold elongation on division
-        self._cold_elongation[i] = 0.0
-        self._cold_elongation = np.append(self._cold_elongation, 0.0)
-
-        # Inherit filament curvature
-        parent_curv = self._filament_curvature[i]
-        if self.rng.random() < 0.3:
-            new_curv = -parent_curv + self.rng.normal(0, 0.05)
-        else:
-            new_curv = parent_curv + self.rng.normal(0, 0.05)
-        self._filament_curvature = np.append(
-            self._filament_curvature, float(np.clip(new_curv, -0.35, 0.35))
-        )
-
-        # Colony membership
-        if self.colony_mode:
-            if self.colony_id[i] >= 0:
-                self.colony_id = np.append(self.colony_id, self.colony_id[i])
+            # Length is inherited exactly. A filament is divided further, with little
+            # growth in between, until its fragments are back to normal size.
+            half = 0.5 * length / self._BASE_BIRTH_LENGTH
+            sf = float(np.clip(self.size_factor[k], 0.72, 1.35))
+            surplus = max(0.0, half / sf - 1.0)
+            filament = surplus > 0.35
+            self._cold_elongation[k] = surplus if filament else 0.0
+            self.size_factor[k] = half / (1.0 + self._cold_elongation[k])
+            dur = float(np.clip(
+                self.rng.normal(self.division_time, 0.15 * self.division_time),
+                0.55 * self.division_time, 1.65 * self.division_time,
+            ))
+            if filament:
+                dur *= 0.35
+                self._elongation[k] = 1.1
             else:
-                cid = self._next_colony_id
-                self._next_colony_id += 1
-                self.colony_id[i] = cid
-                self.colony_id = np.append(self.colony_id, cid)
-        else:
-            self.colony_id = np.append(self.colony_id, -1)
+                self._elongation[k] = float(
+                    self._draw_elongation(self.size_factor[k:k + 1], self.rng)[0]
+                )
+            self._cycle_duration[k] = dur
+            self.division_timer[k] = max(dur + overshoot, 0.5 * dur)
 
-    # ── Viewport Geometry & Fast Rendering ──
+            self._width_goal[k] = np.clip(self.width_factor[k] + self.rng.normal(0, 0.025), 0.80, 1.22)
+            self._curvature_goal[k] = np.clip(
+                0.55 * self._cell_curvature[k] + self.rng.normal(0, 0.055), -0.18, 0.18)
+            self._density_goal[k] = np.clip(
+                0.65 * self._phase_density[k] + 0.35 + self.rng.normal(0.0, 0.065), 0.74, 1.22)
+            self._gfp_goal[k] = np.clip(
+                self._gfp_cell_factor[k] * np.exp(self.rng.normal(0.0, 0.12)), 0.46, 1.62)
+            self._dapi_goal[k] = np.clip(
+                self._dapi_cell_factor[k] * np.exp(self.rng.normal(0.0, 0.08)), 0.74, 1.32)
+            if self.colony_mode:
+                self._hinge[k] += float(self.rng.normal(0.0, 0.16))
+
+        # Sisters share a heading at first and part at their next tumble
+        self.run_timer[j] = self.rng.exponential(0.6 * self.mean_run_duration)
+        self._speed_factor[j] = np.clip(
+            self._speed_factor[i] + self._motion_rng.normal(0.0, 0.08), 0.5, 1.5)
+        if self.colony_mode and self.colony_id[i] < 0:
+            self.colony_id[i] = self.colony_id[j] = self._next_colony_id
+            self._next_colony_id += 1
+
+    # ── Viewport Geometry    # ── Viewport Geometry & Fast Rendering ──
 
     def _viewport_transform(self) -> tuple[float, float, float, int, int]:
         """Return (ox, oy, scale, out_h, out_w) mapping world coords to viewport px."""

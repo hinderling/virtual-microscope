@@ -14,6 +14,8 @@ import cv2
 import numpy as np
 from numba import njit
 
+from virtual_microscope.pipeline.threading_utils import parallel_ranges
+
 from . import culture as K
 
 MIN_SIGMA_PX = 0.55      # sampling limit: finer structures get fainter, not thinner
@@ -23,15 +25,20 @@ TILE_UM, TILE_PX = 128.0, 512
 # Optical path of the parts of a cell (arbitrary units of the DIC renderer)
 OPD_SHEET = 0.045        # thin rim of the lamella ...
 OPD_FLANK = 0.175        # ... and what the cell body adds to its own edges
-OPD_BODY = 0.62          # perinuclear cytoplasm
+OPD_BODY = 0.66          # perinuclear cytoplasm
 OPD_NUCLEUS = 0.20
 OPD_ENVELOPE = 0.050
-OPD_NUCLEOLUS = 0.50
-OPD_ORGANELLE = 0.40
+OPD_NUCLEOLUS = 0.56
+OPD_ORGANELLE = 0.50
 OPD_GRAIN = 0.075
+OPD_NET = 0.050          # branched network of the lamellipodium
 
 # Phalloidin brightness (grey levels before the camera curve)
-F_VEIL, F_FIBRE, F_FA, F_EDGE, F_MESH, F_CORTEX, F_STRAND = 42.0, 300.0, 150.0, 240.0, 80.0, 120.0, 60.0
+F_VEIL, F_FIBRE, F_FA, F_NET, F_EDGE, F_CORTEX, F_STRAND = 42.0, 300.0, 150.0, 215.0, 75.0, 120.0, 60.0
+
+NET_ANGLE = 0.61         # branches lie at about +-35 degrees to the direction of growth
+N_DIR = 8                # filament directions for which the pattern is laid out
+SPIKE = 3.2              # length of a filopodial bundle inside the lamellipodium (um)
 
 
 # ── Kernels ──────────────────────────────────────────────────────────────────
@@ -90,6 +97,105 @@ def ribbon(img, x, y, amp, left, right, arc, bead, phase):
                     l = arc[i] + (arc[i + 1] - arc[i]) * t
                     v *= 1.0 + bead * math.cos(5.2 * l + phase + 2.1 * math.sin(0.83 * l + 1.7 * phase)) * (0.55 + 0.45 * math.sin(0.41 * l + 3.0 * phase))
                 img[j, k] += v
+
+
+@njit(cache=True, fastmath=True, inline="always")
+def _weave(tile, d, x, y, phase):
+    """Straight filaments of direction bin ``d`` at a place on the glass (um)."""
+    a = d * math.pi / N_DIR
+    c, s = math.cos(a), math.sin(a)
+    k = tile.shape[0] / TILE_UM
+    n = _tile(tile, ((x * c + y * s) / 3.2 + 17.3 * d + 29.0 * phase) * k, ((y * c - x * s) / 0.50 + 41.7 * d + 13.0 * phase) * k)
+    return max(n, 0.0)
+
+
+@njit(cache=True, fastmath=True, nogil=True)
+def lamellipodium(img, x, y, net, flow, tile, rough, x0, y0, scale, weave):
+    """Paint the branched network that hangs behind the edge ``(x, y)`` (px, closed, n + 1 points).
+
+    ``net`` holds its density by depth.  The filament pattern is anchored to the glass and
+    carried rearwards by ``flow`` (cycles); two patterns take turns so that it renews itself
+    as it goes, like the turnover of the real network.
+    """
+    h, w = img.shape
+    m = x.shape[0] - 1
+    if m < 4:
+        return
+    nx, ny = np.empty(m + 1), np.empty(m + 1)
+    for i in range(m):
+        a, b = (i - 2) % m, (i + 2) % m
+        dx, dy = x[b] - x[a], y[b] - y[a]
+        q = math.sqrt(dx * dx + dy * dy) + 1e-9
+        nx[i], ny[i] = dy / q, -dx / q
+    nx[m], ny[m] = nx[0], ny[0]
+    layers = K.N_NET
+    tile_px = rough.shape[0] / TILE_UM
+    dz = K.NET_DX * scale
+    deep = (layers - 1) * dz
+    cyc, phase, share, slide = np.empty(2), np.empty(2), np.empty(2), np.empty(2)
+    for q in range(2):
+        cyc[q] = flow + 0.5 * q
+        phase[q] = math.floor(cyc[q])
+        u = cyc[q] - phase[q]
+        share[q] = 1.0 - abs(2.0 * u - 1.0)
+        slide[q] = (u - 0.5) * K.FLOW_CYCLE
+        phase[q] = phase[q] * 2.0 + q
+    for i in range(m):
+        top = 0.0
+        for a in range(layers):
+            top = max(top, net[i, a], net[i + 1, a])
+        if top < 0.015:
+            continue
+        ex, ey = x[i + 1] - x[i], y[i + 1] - y[i]
+        lo_x = min(x[i], x[i + 1], x[i] - deep * nx[i], x[i + 1] - deep * nx[i + 1])
+        hi_x = max(x[i], x[i + 1], x[i] - deep * nx[i], x[i + 1] - deep * nx[i + 1])
+        lo_y = min(y[i], y[i + 1], y[i] - deep * ny[i], y[i + 1] - deep * ny[i + 1])
+        hi_y = max(y[i], y[i + 1], y[i] - deep * ny[i], y[i + 1] - deep * ny[i + 1])
+        i0, i1 = max(int(math.floor(lo_x)) - 1, 0), min(int(math.ceil(hi_x)) + 2, w)
+        j0, j1 = max(int(math.floor(lo_y)) - 1, 0), min(int(math.ceil(hi_y)) + 2, h)
+        if i0 >= i1 or j0 >= j1:
+            continue
+        q = math.sqrt(ex * ex + ey * ey) + 1e-9
+        ux, uy = ex / q, ey / q
+        grow = math.atan2(ny[i] + ny[i + 1], nx[i] + nx[i + 1])
+        for j in range(j0, j1):
+            for k in range(i0, i1):
+                px, py = k - x[i], j - y[i]
+                # Between the two normals that bound this stretch of the edge
+                s0 = px * ny[i] * -1.0 + py * nx[i]
+                s1 = -(k - x[i + 1]) * -ny[i + 1] - (j - y[i + 1]) * nx[i + 1]
+                if s0 < 0.0 or s1 <= 0.0:
+                    continue
+                z = (py * ux - px * uy) / dz
+                if z < -1.5 / dz or z >= layers - 1.0:
+                    continue
+                z = max(z, 0.0)
+                # The network is taken apart unevenly: its rear border is ragged
+                gx, gy = x0 + k / scale, y0 + j / scale
+                z = min(z * (1.0 + 0.30 * _tile(rough, gx * tile_px, gy * tile_px)), layers - 1.001) if z > 0.0 else z
+                z = max(z, 0.0)
+                t = s0 / (s0 + s1 + 1e-9)
+                a = int(z)
+                f = z - a
+                v = ((net[i, a] * (1 - f) + net[i, a + 1] * f) * (1 - t)
+                     + (net[i + 1, a] * (1 - f) + net[i + 1, a + 1] * f) * t)
+                v *= min((layers - 1.0 - z) / 3.0, 1.0)
+                if v < 0.01:
+                    continue
+                if weave > 0.0:
+                    mx, my = nx[i] * (1 - t) + nx[i + 1] * t, ny[i] * (1 - t) + ny[i + 1] * t
+                    tone = 0.0
+                    for side in (-1.0, 1.0):
+                        d = (grow + side * NET_ANGLE) / math.pi * N_DIR
+                        d0 = math.floor(d)
+                        fd = d - d0
+                        for r in range(2):
+                            X, Y = gx + mx * slide[r], gy + my * slide[r]
+                            tone += share[r] * ((1 - fd) * _weave(tile, int(d0) % N_DIR, X, Y, phase[r])
+                                                + fd * _weave(tile, int(d0 + 1) % N_DIR, X, Y, phase[r]))
+                    v *= 1.0 + weave * (tone - 0.8)
+                if v > img[j, k]:
+                    img[j, k] = v
 
 
 @njit(cache=True, fastmath=True, nogil=True)
@@ -270,7 +376,7 @@ def draw_fibres(img, fib, fnode, ox, oy, scale, nx, ny, nang, rx, ry, gain, reli
 
 
 @njit(cache=True, fastmath=True, nogil=True)
-def draw_strands(img, strand, ox, oy, scale, gain, taper):
+def draw_strands(img, strand, ox, oy, scale, gain, taper, spike):
     """Draw filopodia and the tethers left on old adhesions, fading towards their tips."""
     m = 9
     x, y, amp, sig, arc = np.empty(m), np.empty(m), np.empty(m), np.full(m, 0.13), np.zeros(m)
@@ -287,6 +393,14 @@ def draw_strands(img, strand, ox, oy, scale, gain, taper):
             y[i] = (s[K.S_RY] + dy * t + dx * bow - oy) * scale
             amp[i] = gain * s[K.S_W] * (1.0 - taper * t)
         _stroke(img, x, y, amp, sig, arc, scale, 0.0, 0.0, buf)
+        if spike > 0.0 and s[K.S_KIND] == K.FILO:
+            # The bundle is rooted in the branched network
+            for i in range(m):
+                t = i / (m - 1.0)
+                x[i] = (s[K.S_RX] - s[K.S_DX] * SPIKE * t - ox) * scale
+                y[i] = (s[K.S_RY] - s[K.S_DY] * SPIKE * t - oy) * scale
+                amp[i] = spike * s[K.S_W] * (1.0 - t) ** 0.7
+            _stroke(img, x, y, amp, sig, arc, scale, 0.0, 0.0, buf)
 
 
 # ── Smooth curves ────────────────────────────────────────────────────────────
@@ -368,6 +482,20 @@ class CellView:
         cv2.fillPoly(m8, [poly], 255, cv2.LINE_AA, 4)
         self.mask = m8.astype(np.float32) * np.float32(1.0 / 255.0)
 
+    def network(self, cu: K.Culture, weave: float) -> np.ndarray:
+        """Branched actin of the lamellipodium by density, with ``weave`` as filament contrast."""
+        s, m, n = cu.s, self.m, cu.s.n[self.m]
+        img = self.blank()
+        net = s.net[m, :n, :K.N_NET]
+        if net.max() < 0.015:
+            return img
+        ring = np.append(np.arange(n), 0)
+        x, y = self.px(s.p[m, ring])
+        # Below ~0.5 um per pixel the filaments are not resolved
+        lamellipodium(img, x, y, net[ring], float(self.c[K.FLOW]), *cu.grain_at(1.0), *self.org, self.scale,
+                      weave if self.scale >= 1.8 else 0.0)
+        return img
+
     def px(self, p: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         return (p[..., 0] - self.org[0]) * self.scale, (p[..., 1] - self.org[1]) * self.scale
 
@@ -398,6 +526,12 @@ class CellView:
             x, y, a, out = x[idx], y[idx], a[idx], [q[idx] for q in out]
         ribbon(img, x, y, a, np.ascontiguousarray(out[0]), np.ascontiguousarray(out[1]),
                _arc(x, y, self.scale), float(bead), float(phase))
+
+
+def views(cu: K.Culture, x0: float, y0: float, scale: float, shape: tuple[int, int]) -> list[CellView]:
+    """The cells that reach into the viewport."""
+    cu.grain_at(scale)                      # refine the texture once, before threads ask for it
+    return [v for v in _each(list(range(cu.n_cells)), lambda m: CellView(cu, m, x0, y0, scale, shape)) if v.ok]
 
 
 def _smooth_ring(a: np.ndarray, um: float, v: CellView) -> np.ndarray:
@@ -455,59 +589,78 @@ def _nucleoli(v: CellView, cu: K.Culture, img, amp: float, focus: float, power: 
 
 # ── Channels ─────────────────────────────────────────────────────────────────
 
+def _each(items: list, work) -> list:
+    """``[work(q) for q in items]`` on the shared worker threads; the kernels release the GIL."""
+    out = [None] * len(items)
+
+    def part(start: int, end: int) -> None:
+        for i in range(start, end):
+            out[i] = work(items[i])
+
+    parallel_ranges(len(items), part, min_per_worker=2)
+    return out
+
+
+def _optical_patch(cu: K.Culture, v: CellView, focus: float):
+    c, scale = v.c, v.scale
+    body, rim, chrom = _nucleus(v, cu)
+    clear = np.maximum(1.0 - 1.25 * body, 0.0)
+
+    # Vesicles, droplets and mitochondria, each at its own depth
+    o = cu.s.org[v.m]
+    dots = v.blank()
+    x, y = v.px(np.stack([o[:, K.O_X] + 0.22 * o[:, K.O_JX], o[:, K.O_Y] + 0.22 * o[:, K.O_JY]], 1))
+    blur = np.minimum(np.abs(0.8 * o[:, K.O_Z] - focus), 3.0)
+    wide = 1.0 + 0.32 * blur
+    r = np.sqrt((1.45 * o[:, K.O_R] * wide * scale) ** 2 + 0.7)
+    ra = np.maximum(r, 1.2 * o[:, K.O_R] * o[:, K.O_ASPECT] * scale)
+    amp = o[:, K.O_AMP] * (o[:, K.O_R] * 1.45 * scale / r) / wide
+    bumps(dots, x, y, ra, r, np.cos(o[:, K.O_ANG]), np.sin(o[:, K.O_ANG]), amp, np.full(len(x), 1.4))
+    dots *= v.mask * clear * np.minimum(0.30 + 2.2 * v.height, 1.0)
+
+    thick = v.height * v.mask
+    path = (OPD_SHEET + OPD_FLANK * v.body) * v.mask + OPD_BODY * thick + OPD_ORGANELLE * dots
+    if scale >= 0.8:
+        # Organelles below the resolution limit drift with the nucleus while they churn
+        grains = cu.grain_at(scale)
+        grain = texture(grains[0], *v.shape, *(v.org - c[[K.NX, K.NY]] + 33.0 * (v.m + 1)), scale)
+        # and need depth: the thin lamella is almost smooth
+        rough = thick * clear * np.clip((v.height - 0.10) / 0.35, 0.08, 1.0)
+        path += OPD_GRAIN * grain * rough
+        # Broad, very shallow undulations
+        path += 0.030 * texture(grains[1], *v.shape, *(v.org + 14.0 * (v.m + 1)), scale) * rough
+
+    path += OPD_NET * v.network(cu, 0.35) * v.mask
+
+    near_body = np.exp(-(((v.edge[:, 0] - c[K.NX]) ** 2 + (v.edge[:, 1] - c[K.NY]) ** 2) / (38.0 * c[K.SIZE]) ** 2))
+    lines = v.blank()
+    # Edge: contractile cables are ridges, the leading edge is a step of its network
+    v.line(lines, v.ex, v.ey, 0.012 + 0.26 * v.cable * (0.25 + 0.75 * near_body) + 0.012 * v.lead, 0.55, 0.16)
+    for x, y, a in _ruffle_lines(v, cu):
+        v.line(lines, x, y, 0.09 * a, 0.9, 0.45)
+    v.fibres(lines, cu, 0.055, True)
+    path += lines
+    path += OPD_NUCLEUS * body + OPD_ENVELOPE * rim + 0.022 * chrom * body
+    marbles = v.blank()
+    _nucleoli(v, cu, marbles, 1.0, focus, 0.75)
+    path += OPD_NUCLEOLUS * marbles
+
+    hairs = v.blank()
+    draw_strands(hairs, cu.s.strand[v.m], *v.org, scale, 0.15, 0.6, 0.0)
+    path += hairs * (1.0 - 0.8 * v.mask)
+
+    absorb = 0.05 * thick + 0.07 * dots + 0.10 * marbles + 0.05 * rim
+    scatter = 0.45 * dots + 0.45 * marbles + 0.18 * rim + 0.8 * lines + 0.9 * hairs
+    return path, absorb, scatter
+
+
 def optical_path(cu: K.Culture, cells: list[CellView], shape, focus: float):
     """Optical path, absorption and scatter of the cells for the transmitted channels."""
-    opd, absorb, scatter = (np.zeros(shape, np.float32) for _ in range(3))
-    for v in cells:
-        c, scale = v.c, v.scale
-        body, rim, chrom = _nucleus(v, cu)
-        clear = np.maximum(1.0 - 1.25 * body, 0.0)
-
-        # Vesicles, droplets and mitochondria, each at its own depth
-        o = cu.s.org[v.m]
-        dots = v.blank()
-        x, y = v.px(np.stack([o[:, K.O_X] + 0.22 * o[:, K.O_JX], o[:, K.O_Y] + 0.22 * o[:, K.O_JY]], 1))
-        blur = np.minimum(np.abs(0.8 * o[:, K.O_Z] - focus), 3.0)
-        wide = 1.0 + 0.32 * blur
-        r = np.sqrt((1.45 * o[:, K.O_R] * wide * scale) ** 2 + 0.7)
-        ra = np.maximum(r, 1.2 * o[:, K.O_R] * o[:, K.O_ASPECT] * scale)
-        amp = o[:, K.O_AMP] * (o[:, K.O_R] * 1.45 * scale / r) / wide
-        bumps(dots, x, y, ra, r, np.cos(o[:, K.O_ANG]), np.sin(o[:, K.O_ANG]), amp, np.full(len(x), 1.4))
-        dots *= v.mask * clear * np.minimum(0.30 + 2.2 * v.height, 1.0)
-
-        thick = v.height * v.mask
-        path = (OPD_SHEET + OPD_FLANK * v.body) * v.mask + OPD_BODY * thick + OPD_ORGANELLE * dots
-        if scale >= 0.8:
-            # Organelles below the resolution limit drift with the nucleus while they churn
-            grains = cu.grain_at(scale)
-            grain = texture(grains[0], *v.shape, *(v.org - c[[K.NX, K.NY]] + 33.0 * (v.m + 1)), scale)
-            # and need depth: the thin lamella is almost smooth
-            rough = thick * clear * np.clip((v.height - 0.10) / 0.35, 0.08, 1.0)
-            path += OPD_GRAIN * grain * rough
-            # Broad, very shallow undulations
-            path += 0.030 * texture(grains[1], *v.shape, *(v.org + 14.0 * (v.m + 1)), scale) * rough
-
-        near_body = np.exp(-(((v.edge[:, 0] - c[K.NX]) ** 2 + (v.edge[:, 1] - c[K.NY]) ** 2) / (38.0 * c[K.SIZE]) ** 2))
-        lines = v.blank()
-        # Edge: contractile cables are ridges, the leading edge is a thin upturned rim
-        v.line(lines, v.ex, v.ey, 0.012 + 0.21 * v.cable * (0.25 + 0.75 * near_body) + 0.035 * v.lead, 0.55, 0.16)
-        for x, y, a in _ruffle_lines(v, cu):
-            v.line(lines, x, y, 0.09 * a, 0.9, 0.45)
-        v.fibres(lines, cu, 0.055, True)
-        path += lines
-        path += OPD_NUCLEUS * body + OPD_ENVELOPE * rim + 0.022 * chrom * body
-        marbles = v.blank()
-        _nucleoli(v, cu, marbles, 1.0, focus, 0.75)
-        path += OPD_NUCLEOLUS * marbles
-
-        hairs = v.blank()
-        draw_strands(hairs, cu.s.strand[v.m], *v.org, scale, 0.15, 0.6)
-        path += hairs * (1.0 - 0.8 * v.mask)
-
-        opd[v.box] += path
-        absorb[v.box] += 0.05 * thick + 0.07 * dots + 0.10 * marbles + 0.05 * rim
-        scatter[v.box] += 0.45 * dots + 0.45 * marbles + 0.18 * rim + 0.8 * lines + 0.9 * hairs
-    return opd, absorb, scatter
+    maps = tuple(np.zeros(shape, np.float32) for _ in range(3))
+    for v, patch in zip(cells, _each(cells, lambda v: _optical_patch(cu, v, focus))):
+        for whole, part in zip(maps, patch):
+            whole[v.box] += part
+    return maps
 
 
 def dapi(cu: K.Culture, cells: list[CellView], shape, focus: float, blur) -> np.ndarray:
@@ -530,58 +683,61 @@ def dapi(cu: K.Culture, cells: list[CellView], shape, focus: float, blur) -> np.
     return out + 0.10 * blur(out, 4.5 * cells[0].scale) if cells else out
 
 
+def _actin_patch(cu: K.Culture, v: CellView, blur, aggregates: float) -> np.ndarray:
+    scale = v.scale
+    body, _, _ = _nucleus(v, cu)
+    # Cortical meshwork above and below: denser at the rim and around the nucleus, renewed in place
+    inner = blur(v.mask, 3.2 * scale)
+    veil = (0.26 + 0.95 * v.height + 0.45 * np.clip(1.0 - inner, 0.0, 0.5)) * v.mask * (1.0 - 0.30 * body)
+    if scale >= 0.8:
+        grains = cu.grain_at(scale)
+        mottle = texture(grains[1], *v.shape, *(v.org + 14.0 * (v.m + 1)), scale)
+        fine = texture(grains[0], *v.shape, *(v.org + 14.0 * (v.m + 1) + 47.0), scale)
+        # Fine net: filaments run where the noise changes sign
+        net = np.exp(-(fine + 0.35 * mottle) ** 2 * np.float32(5.0))
+        veil *= 0.90 + 0.05 * mottle + 0.32 * net
+    img = F_VEIL * veil
+
+    lines = v.blank()
+    # The branched network behind the leading edge, and the growing ends right at the membrane
+    lines += F_NET * v.network(cu, 0.55)
+    v.line(lines, v.ex, v.ey, F_EDGE * v.lead, 0.30, 0.12)
+    v.line(lines, v.ex, v.ey, 10.0 + F_CORTEX * v.cable, 0.24, 0.16)
+    for x, y, a in _ruffle_lines(v, cu):
+        v.line(lines, x, y, 85.0 * a, 0.55, 0.40)
+    v.fibres(lines, cu, F_FIBRE, False)
+    lines *= np.minimum(blur(v.mask, 0.25 * scale) * 1.6, 1.0)      # nothing sticks out of the cell
+    img += lines
+
+    fa = cu.s.fa[v.m]
+    fa = fa[(fa[:, K.A_ON] > 0) & (fa[:, K.A_S] > 0.004)]
+    if len(fa):
+        sz = fa[:, K.A_S]
+        x, y = v.px(fa[:, [K.A_X, K.A_Y]])
+        la, lb = 0.45 + 2.5 * np.minimum(sz, 1.3), 0.36 + 0.42 * np.minimum(sz, 1.3)
+        ra = np.sqrt((la * scale) ** 2 + 0.7)
+        rb = np.sqrt((lb * scale) ** 2 + 0.7)
+        gain = la * lb * scale * scale / (ra * rb)
+        plaques = v.blank()
+        bumps(plaques, x, y, ra, rb, np.cos(fa[:, K.A_ANG]), np.sin(fa[:, K.A_ANG]),
+              F_FA * np.minimum(1.4 * sz ** 0.8, 1.2) * gain, np.full(len(x), 1.3))
+        # What is left on the glass after the cell has gone is only a faint footprint
+        img += plaques * np.minimum(0.25 + 1.2 * blur(v.mask, 0.5 * scale), 1.0)
+    draw_strands(img, cu.s.strand[v.m], *v.org, scale, F_STRAND, 0.5, 2.6 * F_STRAND)
+    if aggregates > 0.0:
+        # Cytochalasin and latrunculin leave short actin foci
+        q = cu.s.org[v.m, :46]
+        x, y = v.px(q[:, [K.O_X, K.O_Y]])
+        r = np.sqrt(((0.55 + 1.1 * q[:, K.O_R]) * scale) ** 2 + 0.7)
+        bumps(img, x, y, r, r, np.ones(len(x)), np.zeros(len(x)),
+              150.0 * aggregates * q[:, K.O_AMP] * ((0.55 + 1.1 * q[:, K.O_R]) * scale / r) ** 2, np.full(len(x), 1.5))
+    return cu.stain[v.m, 1] * img
+
+
 def phalloidin(cu: K.Culture, cells: list[CellView], shape, blur, aggregates: float) -> np.ndarray:
     out = np.zeros(shape, np.float32)
-    for v in cells:
-        scale = v.scale
-        body, _, _ = _nucleus(v, cu)
-        # Cortical meshwork above and below: denser at the rim and around the nucleus, renewed in place
-        inner = blur(v.mask, 3.2 * scale)
-        veil = (0.26 + 0.95 * v.height + 0.45 * np.clip(1.0 - inner, 0.0, 0.5)) * v.mask * (1.0 - 0.30 * body)
-        if scale >= 0.8:
-            grains = cu.grain_at(scale)
-            mottle = texture(grains[1], *v.shape, *(v.org + 14.0 * (v.m + 1)), scale)
-            fine = texture(grains[0], *v.shape, *(v.org + 14.0 * (v.m + 1) + 47.0), scale)
-            # Fine net: filaments run where the noise changes sign
-            net = np.exp(-(fine + 0.35 * mottle) ** 2 * np.float32(5.0))
-            veil *= 0.90 + 0.05 * mottle + 0.32 * net
-        img = F_VEIL * veil
-
-        lines = v.blank()
-        # Dense actin of the lamellipodium, sharp outside and fading inwards
-        ruffled = v.lead * (1.0 + 0.30 * np.sin(0.9 * v.edge[:, 0] + 0.5 * v.edge[:, 1]) + 0.2 * np.sin(0.37 * v.edge[:, 1] - 0.6 * v.edge[:, 0]))
-        v.line(lines, v.ex, v.ey, F_EDGE * ruffled, 0.75, 0.14)
-        v.line(lines, v.ex, v.ey, F_MESH * v.lead, 2.6, 0.12)
-        v.line(lines, v.ex, v.ey, 10.0 + F_CORTEX * v.cable, 0.24, 0.16)
-        for x, y, a in _ruffle_lines(v, cu):
-            v.line(lines, x, y, 85.0 * a, 0.55, 0.40)
-        v.fibres(lines, cu, F_FIBRE, False)
-        lines *= np.minimum(blur(v.mask, 0.25 * scale) * 1.6, 1.0)      # nothing sticks out of the cell
-        img += lines
-
-        fa = cu.s.fa[v.m]
-        fa = fa[(fa[:, K.A_ON] > 0) & (fa[:, K.A_S] > 0.004)]
-        if len(fa):
-            sz = fa[:, K.A_S]
-            x, y = v.px(fa[:, [K.A_X, K.A_Y]])
-            la, lb = 0.45 + 2.5 * np.minimum(sz, 1.3), 0.36 + 0.42 * np.minimum(sz, 1.3)
-            ra = np.sqrt((la * scale) ** 2 + 0.7)
-            rb = np.sqrt((lb * scale) ** 2 + 0.7)
-            gain = la * lb * scale * scale / (ra * rb)
-            plaques = v.blank()
-            bumps(plaques, x, y, ra, rb, np.cos(fa[:, K.A_ANG]), np.sin(fa[:, K.A_ANG]),
-                  F_FA * np.minimum(1.4 * sz ** 0.8, 1.2) * gain, np.full(len(x), 1.3))
-            # What is left on the glass after the cell has gone is only a faint footprint
-            img += plaques * np.minimum(0.25 + 1.2 * blur(v.mask, 0.5 * scale), 1.0)
-        draw_strands(img, cu.s.strand[v.m], *v.org, scale, F_STRAND, 0.5)
-        if aggregates > 0.0:
-            # Cytochalasin and latrunculin leave short actin foci
-            q = cu.s.org[v.m, :46]
-            x, y = v.px(q[:, [K.O_X, K.O_Y]])
-            r = np.sqrt(((0.55 + 1.1 * q[:, K.O_R]) * scale) ** 2 + 0.7)
-            bumps(img, x, y, r, r, np.ones(len(x)), np.zeros(len(x)),
-                  150.0 * aggregates * q[:, K.O_AMP] * ((0.55 + 1.1 * q[:, K.O_R]) * scale / r) ** 2, np.full(len(x), 1.5))
-        out[v.box] += cu.stain[v.m, 1] * img
+    for v, patch in zip(cells, _each(cells, lambda v: _actin_patch(cu, v, blur, aggregates))):
+        out[v.box] += patch
     if not cells:
         return out
     scale = cells[0].scale

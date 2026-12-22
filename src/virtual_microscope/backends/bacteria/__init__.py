@@ -3,11 +3,13 @@
 BACKEND_INFO = {
     "description": (
         "Continuous open-boundary microfluidic chemostat simulation of rod-shaped "
-        "E. coli bacteria with smooth exponential elongation, septal pinching, "
-        "steric microcolony packing, and steady-state peripheral outflow. Cells "
-        "pushed into the outer washout margin gently exit like a microfluidic "
-        "growth chamber while interior cells keep dividing indefinitely. Supports "
-        "SLM optogenetic stimulation / phototaxis and Temperature control."
+        "E. coli bacteria with smooth exponential elongation, septal pinching and "
+        "seamless division. Swimmers run in gentle curves and turn through each "
+        "tumble; in microcolonies growing rods push each other into aligned patches. "
+        "Surplus cells leave with the medium: swimmers drift out of the field, colony "
+        "cells peel off the rim and are carried away, while the rest keep dividing "
+        "indefinitely. Supports SLM optogenetic stimulation / phototaxis and "
+        "Temperature control."
     ),
     "channels": ["phase-contrast", "GFP", "DAPI"],
     "continuous": True,

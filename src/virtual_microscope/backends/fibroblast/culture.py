@@ -8,11 +8,17 @@ Everything that the microscope shows is derived from the state advanced here.
 * **Outline**: a closed membrane contour under line tension and contractile pressure
   (Bischofs & Schwarz) that is held only by the pegs.  Free edges therefore hang as concave
   arcs between adhesions, tails are drawn out while a rear peg holds, and retract when it
-  gives way.  The leading edge is pushed forward by lamellipodial activity.
+  gives way.
+* **Lamellipodium**: signalling activity nucleates a branched actin network at the membrane.
+  Its density there pushes the edge.  The network keeps its place on the glass while the edge
+  advances, slides rearwards where the edge is stalled, and falls apart within a minute or two,
+  which sets the depth of the band.
 * **Stress fibres** are strung between pegs: ventral and cap fibres between two, dorsal
   fibres between one and a transverse arc.  Arcs form behind the lamellipodium and flow
   rearwards.  A fibre never moves with the cell; when an anchor is lost it slackens, thins,
-  shortens and fades, while others assemble elsewhere.
+  shortens and fades, while others assemble elsewhere.  Traction runs along the direction of
+  travel: fibres in line with it are loaded and last, others thin out and dissolve sooner.  In
+  return a well aligned set of fibres steadies the direction of travel.
 * **Nucleus, vesicles and mitochondria** are free bodies dragged along by the cytoplasm.
 * **Perturbations** only change rates: polymerisation, contractility, turnover, and which
   directions are favourable (cyclic strain destabilises adhesions pulled along its axis).
@@ -30,6 +36,8 @@ import cv2
 import numpy as np
 from numba import njit
 
+from virtual_microscope.pipeline.threading_utils import parallel_ranges
+
 # ── Capacities ───────────────────────────────────────────────────────────────
 MAX_P = 420       # contour nodes per cell
 MAX_FA = 150      # adhesions per cell
@@ -42,7 +50,11 @@ N_FORM = 9        # nuclear outline harmonics 2..5 (cos, sin) and envelope relie
 N_NUCL = 6        # nucleoli per nucleus, at most
 N_SPOT = 16       # chromocentres per nucleus
 N_BIN = 40        # angular bins of the lamellipodial activity noise ...
-N_FINE = 72      # ... and of the small-scale raggedness of the leading edge
+N_FINE = 72       # ... and of the small-scale raggedness of the leading edge
+
+N_NET = 9         # layers of branched actin behind the membrane ...
+NET_DX = 0.55     # ... and their spacing (um)
+NET_SLIP = N_NET  # column of the network array that holds its rearward speed over the glass
 
 SUBSTEP = 0.5     # longest internal time step
 GRID = 1.5        # spacing of the coarse shape fields
@@ -51,7 +63,8 @@ WIN = 176         # width of the coarse window around each cell
 
 # ── Per-cell scalars ─────────────────────────────────────────────────────────
 (NX, NY, NVX, NVY, NANG, NSPIN, POL, POLV, AREA0, SPEED, MOOD, AREA, CX, CY, AXIS, ELONG,
- FAN, LEAD, FIB_TARGET, NRX, NRY, KX, KY, TRAIL, ISO, SIZE, NC) = range(27)
+ FAN, LEAD, FIB_TARGET, NRX, NRY, KX, KY, TRAIL, ISO, SIZE, PULL, PULLW,
+ FIBX, FIBY, FRX, FRY, FLOW, NC) = range(34)
 
 # ── Focal adhesion fields ────────────────────────────────────────────────────
 (A_ON, A_X, A_Y, A_AX, A_AY, A_S, A_G, A_M, A_AGE, A_LIFE, A_ANG, A_OFF, A_UID, A_LOAD,
@@ -103,6 +116,17 @@ AREA_MEAN = 3100.0  # spread area of an average cell (um^2)
 DS = 1.7            # contour node spacing
 CONTACT_GAIN = 1.1  # loss of protrusion on touching another cell
 
+# ── Branched actin and direction of travel ───────────────────────────────────
+NET_RISE = 1.7      # time in which nucleation fills the front of the network
+NET_LIFE = 1.5      # lifetime of the network behind the front
+NET_BASE = 2.8      # depth beyond which it is taken apart faster: border to the lamella (um)
+SHARE = 4.2         # distance over which the membrane spreads the push along the edge (um)
+NET_BRACE = 0.50    # density just behind the membrane at which the network finds full hold on the glass
+FLOW_CYCLE = 2.6    # rearward slip after which the filament pattern has been renewed (um)
+TRAVEL_PULL = 0.95  # weight of the direction of travel against the cell shape in setting the traction axis
+STEADY = 0.045      # rate at which a well aligned set of fibres turns polarity back to its axis
+FOLLOW = 0.030      # rate at which polarity turns towards the part of the edge that protrudes
+
 # ── Adhesion life cycle ──────────────────────────────────────────────────────
 FA_FRONT_RATE = 2.6      # nascent adhesions per step along an active front
 FA_SIDE_RATE = 0.55      # adhesions per step along flanks and tail
@@ -115,15 +139,17 @@ STRAIN_BIAS = 2.4        # bias against new fibres along the strain axis, per 10
 FIB_GROW, FIB_DECAY = 6.0, 4.0
 FIB_RECOIL = 0.05        # fraction of a freed fibre that shortens per step
 ALIGN_RANGE = 18.0       # stress fibres align with others within this distance (um)
+OFF_AXIS_AGEING = 3.0    # extra ageing of a fibre that lies across the traction
 ALIGN_CHECK = 0.12       # rate at which a fibre at odds with its surroundings is put to the test
 FINE_FIBRE = 0.16        # mass up to which fibres may share an anchorage site
 ARC_FLOW = 0.42          # rearward flow of transverse arcs (um per step)
 
+UID_SPAN = 10 ** 9        # adhesions and fibres are numbered per cell from multiples of this
 GRAIN_TAU = 9.0, 30.0    # renewal times of the fine and coarse cytoplasmic texture
 
 State = namedtuple(
     "State",
-    "c p act cort con n fa fib fnode strand ruf org form nucl spots noise near wide ox oy world rs rc uid clock",
+    "c p act net cort con n fa fib fnode strand ruf org form nucl spots noise near wide ox oy world rs rc uid clock",
 )
 
 
@@ -280,10 +306,11 @@ def _solve_ring(mu, d, x, n):
 
 
 @njit(cache=True)
-def _remesh(p, act, cort, con, n):
+def _remesh(p, act, net, cort, con, n):
     """Keep node spacing near ``DS`` by inserting spline midpoints and dropping crowded nodes."""
     q = np.empty((MAX_P, 2))
     qa = np.empty((MAX_P, 3))
+    qn = np.empty((MAX_P, N_NET + 1))
     m = 0
     lx, ly = p[n - 1, 0], p[n - 1, 1]
     for i in range(n):
@@ -296,6 +323,8 @@ def _remesh(p, act, cort, con, n):
             break
         q[m, 0], q[m, 1] = p[i, 0], p[i, 1]
         qa[m, 0], qa[m, 1], qa[m, 2] = act[i], cort[i], con[i]
+        for a in range(N_NET + 1):
+            qn[m, a] = net[i, a]
         lx, ly = p[i, 0], p[i, 1]
         m += 1
         if gap > 1.45 * DS:
@@ -306,11 +335,15 @@ def _remesh(p, act, cort, con, n):
             qa[m, 0] = 0.5 * (act[i] + act[j])
             qa[m, 1] = 0.5 * (cort[i] + cort[j])
             qa[m, 2] = 0.5 * (con[i] + con[j])
+            for a in range(N_NET + 1):
+                qn[m, a] = 0.5 * (net[i, a] + net[j, a])
             lx, ly = q[m, 0], q[m, 1]
             m += 1
     for i in range(m):
         p[i, 0], p[i, 1] = q[i, 0], q[i, 1]
         act[i], cort[i], con[i] = qa[i, 0], qa[i, 1], qa[i, 2]
+        for a in range(N_NET + 1):
+            net[i, a] = qn[i, a]
     return m
 
 
@@ -356,7 +389,7 @@ def _swap_flanks(p, n, i, i2, j2, j):
 
 
 @njit(cache=True)
-def _untangle(p, act, cort, con, room, n):
+def _untangle(p, act, net, cort, con, room, n):
     """Repair an outline that crosses itself without moving it visibly."""
     i = 0
     repairs = 0
@@ -399,12 +432,14 @@ def _untangle(p, act, cort, con, room, n):
                 q = k - inner
                 p[q, 0], p[q, 1] = p[k, 0], p[k, 1]
                 act[q], cort[q], con[q] = act[k], cort[k], con[k]
+                net[q] = net[k]
             n -= inner
         else:
             for k in range(inner):
                 q = i + 1 + k
                 p[k, 0], p[k, 1] = p[q, 0], p[q, 1]
                 act[k], cort[k], con[k] = act[q], cort[q], con[q]
+                net[k] = net[q]
             n = inner
     return n
 
@@ -454,10 +489,35 @@ def _pins(p, nx, ny, n, fa, cling, pin):
 
 
 @njit(cache=True)
-def _outline_step(c, p, act, cort, con, n, fa, noise, env, near, ox, oy, world, wh, h, rs):
+def _network_step(net, grow, n, env, h):
+    """Age the branched network: new filaments enter at the membrane, older ones lie deeper.
+
+    Depth is counted from the moving membrane, so everything recedes at the speed of
+    polymerisation; that leaves the network at rest on the glass while the edge advances.
+    """
+    # Filaments also fall apart where the clock of a cold cell runs slowly
+    wear = h / env[E_CLOCK] / NET_LIFE * (1.0 + 6.0 * env[E_TURN])
+    keep = np.empty(N_NET)
+    for a in range(N_NET):
+        keep[a] = math.exp(-wear * (1.25 + 0.8 * _step01((a * NET_DX - NET_BASE + 1.4) / 2.8)))
+    for i in range(n):
+        d = grow[i] * h / NET_DX
+        if net[i, 0] < 1e-3 and net[i, 1] < 1e-3:
+            for a in range(1, N_NET):
+                net[i, a] *= keep[a]
+            continue
+        for a in range(N_NET - 1, 0, -1):
+            u = max(a - d, 0.0)
+            q = int(u)
+            net[i, a] = (net[i, q] + (net[i, min(q + 1, N_NET - 1)] - net[i, q]) * (u - q)) * keep[a]
+
+
+@njit(cache=True)
+def _outline_step(c, p, act, net, cort, con, n, fa, noise, env, near, ox, oy, world, wh, h, rs):
     nx = np.empty(n)
     ny = np.empty(n)
     pin = np.empty(n)
+    grow = np.empty(n)                      # speed at which the network lengthens at the membrane
     mu = np.empty(n)
     seg = np.empty(n)
     _normals(p, n, nx, ny)
@@ -488,15 +548,30 @@ def _outline_step(c, p, act, cort, con, n, fa, noise, env, near, ox, oy, world, 
     mood = min(max(0.95 + 0.30 * c[MOOD], 0.25), 1.35)
     # A cell that is all arms and tails has no membrane reserve left to protrude with
     drive = V_EDGE * c[SPEED] * mood * env[E_POLY] * (1.0 - _step01((n * DS / (RESERVE * min(c[SIZE], 1.08)) - 1.0) / 0.25))
-    drive *= 1.0 + 1.5 * min(max(-excess, 0.0), 0.4)      # a cell that is not fully spread pushes harder
+    # A cell that has lost its hold spreads again on all sides and pushes harder
+    respread = _step01((-excess - 0.05) / 0.45)
+    drive *= 1.0 + 0.9 * respread
     whole = 1.0 - 0.95 * env[E_BRANCH]      # myosin holds the lamellipodium together
-    kx = ky = lead = 0.0
+    kx = ky = lead = fx = fy = 0.0
     ca, sa = math.cos(c[NANG]), math.sin(c[NANG])
     old = p[:n].copy()
     line0 = LINE * (0.35 + 0.65 * env[E_CONTRACT])
     ease_con = 1.0 - math.exp(-h / 2.5)
-    ease_act = 1.0 - math.exp(-h / 2.2)
+    ease_act = 1.0 - math.exp(-h / 1.8)
+    ease_net = 1.0 - math.exp(-h / NET_RISE)
+    poly = min(env[E_POLY], 1.0)
     ease_cort = 1.0 - math.exp(-h / 6.0)
+    # Branched actin lengthens at the membrane, but moves the edge only once enough of it lies
+    # behind to brace against; until then it slides rearwards.  The membrane shares the load
+    force = np.zeros((n, 2))
+    for i in range(n):
+        j = i + 1 if i + 1 < n else 0
+        seg[i] = max(math.hypot(p[j, 0] - p[i, 0], p[j, 1] - p[i, 1]), 0.35)
+        grow[i] = drive * net[i, 0]
+        hold = (net[i, 1] + net[i, 2] + net[i, 3]) / 3.0
+        force[i, 0] = grow[i] * _step01(0.10 + hold / NET_BRACE)
+        mu[i] = SHARE * SHARE * whole
+    _solve_ring(mu, seg, force, n)
     for i in range(n):
         rx, ry = p[i, 0] - c[NX], p[i, 1] - c[NY]
         ahead, side = rx * px + ry * py, -rx * py + ry * px
@@ -515,10 +590,11 @@ def _outline_step(c, p, act, cort, con, n, fa, noise, env, near, ox, oy, world, 
         w = math.exp(-w * w) if w < 3.0 else 0.0
         front = w * _step01((ahead - 6.0) / 14.0) * _step01((facing + 0.45) / 0.7)
         back = w * _step01((-ahead - 6.0) / 14.0) * _step01((0.45 - facing) / 0.7)
-        vary = 0.65 + 0.4 * env[E_BIP]      # two-ended cells feed one side, then the other
+        vary = 0.52 + 0.5 * env[E_BIP]      # two-ended cells feed one side, then the other
         want = (front + env[E_BIP] * back) * min(max(0.85 + vary * zs, 0.0), 1.5)
         # Large, hardly polarised cells push out a broad lamella now here, now there
         want = env[E_POLAR] * (want + c[ISO] * (0.95 * _step01((zs - 0.2) / 1.0) - want))
+        want = max(want, env[E_POLAR] * respread * min(max(0.75 + 0.35 * zs, 0.0), 1.2))
         # Without myosin the edge sprouts branches in many directions instead of one fan
         want += env[E_BRANCH] * 0.9 * _step01((z - 0.9) / 0.8)
         # Protrusion is fed from the cell body and starves far away from it
@@ -539,7 +615,10 @@ def _outline_step(c, p, act, cort, con, n, fa, noise, env, near, ox, oy, world, 
         kx += con[i] * nx[i]
         ky += con[i] * ny[i]
         lead += act[i]
-        push = drive * act[i] * (1.0 + 0.28 * rag) - squeeze - 0.45 * max(con[i] - 0.45, 0.0)
+        fx += act[i] * rx
+        fy += act[i] * ry
+        net[i, 0] += (poly * act[i] * max(1.0 + 0.42 * rag, 0.2) - net[i, 0]) * ease_net
+        push = force[i, 0] - squeeze - 0.45 * max(con[i] - 0.45, 0.0)
         # The nucleus needs room
         u1, v1 = rx * ca + ry * sa, -rx * sa + ry * ca
         ea, eb = c[NRX] + NUC_CLEAR, c[NRY] + NUC_CLEAR
@@ -548,8 +627,7 @@ def _outline_step(c, p, act, cort, con, n, fa, noise, env, near, ox, oy, world, 
             push += 1.2 * (1.0 - q) * eb
         j = i + 1 if i + 1 < n else 0
         l = i - 1 if i > 0 else n - 1
-        seg[i] = max(math.hypot(p[j, 0] - p[i, 0], p[j, 1] - p[i, 1]), 0.35)
-        d0 = max(math.hypot(p[i, 0] - p[l, 0], p[i, 1] - p[l, 1]), 0.35)
+        d0 = seg[l]
         bend = 2.0 / (seg[i] + d0) * (
             ((p[j, 0] - p[i, 0]) / seg[i] - (p[i, 0] - p[l, 0]) / d0) * nx[i]
             + ((p[j, 1] - p[i, 1]) / seg[i] - (p[i, 1] - p[l, 1]) / d0) * ny[i])
@@ -566,6 +644,7 @@ def _outline_step(c, p, act, cort, con, n, fa, noise, env, near, ox, oy, world, 
         cort[i] += (goal - cort[i]) * ease_cort
     c[KX], c[KY] = kx / n, ky / n
     c[LEAD] = lead * DS
+    c[FRX], c[FRY] = fx / (lead + 1.0), fy / (lead + 1.0)
     _solve_ring(mu, seg, old, n)
     # Neighbouring stretches of the edge are coupled: they advance and pause together
     both = np.empty((n, 2))
@@ -592,6 +671,7 @@ def _outline_step(c, p, act, cort, con, n, fa, noise, env, near, ox, oy, world, 
         old[i, 1] += 0.5 * keep * push * ny[i]
     # Nodes only slide along the membrane to stay evenly spaced
     move = np.empty((n, 2))
+    flow = weight = 0.0
     for i in range(n):
         l = i - 1 if i > 0 else n - 1
         j = i + 1 if i + 1 < n else 0
@@ -605,9 +685,16 @@ def _outline_step(c, p, act, cort, con, n, fa, noise, env, near, ox, oy, world, 
         ux -= over * nx[i]
         uy -= over * ny[i]
         move[i, 0], move[i, 1] = ux, uy
+        # What polymerisation adds beyond the advance of the edge slides back over the glass
+        slip = max(grow[i] - max(along - over, 0.0) / h, 0.0)
+        net[i, NET_SLIP] += (slip - net[i, NET_SLIP]) * (1.0 - math.exp(-h / 0.8))
+        flow += slip * net[i, 0]
+        weight += net[i, 0]
+    c[FLOW] += h * (0.15 * poly + flow / (weight + 1.0)) / FLOW_CYCLE
+    _network_step(net, grow, n, env, h)
     p[:n] += move
-    n = _untangle(p, act, cort, con, room, n)
-    return _remesh(p, act, cort, con, n)
+    n = _untangle(p, act, net, cort, con, room, n)
+    return _remesh(p, act, net, cort, con, n)
 
 
 # ── Adhesions ────────────────────────────────────────────────────────────────
@@ -632,11 +719,11 @@ def _new_fa(c, fa, x, y, mature, life, room, uid, t, rs):
     f[A_M] = mature
     f[A_LIFE] = life
     f[A_BORN] = t
-    # Adhesions elongate along the pull, towards the cell body and with the cell axis
+    # Adhesions elongate along the pull, towards the cell body and with the traction axis
     th = math.atan2(c[NY] - y, c[NX] - x)
-    d = th - c[AXIS]
+    d = th - c[PULL]
     d = 0.5 * math.atan2(math.sin(2 * d), math.cos(2 * d))
-    f[A_ANG] = c[AXIS] + 0.55 * d + 0.16 * _gau(rs)
+    f[A_ANG] = c[PULL] + 0.45 * d + 0.16 * _gau(rs)
     f[A_TETHER] = _uni(rs)
     uid[0] += 1
     f[A_UID] = uid[0]
@@ -667,7 +754,9 @@ def _adhesions_step(c, p, act, n, fa, env, near, ox, oy, uid, t, h, rs):
         tx, ty = p[j, 0] - p[l, 0], p[j, 1] - p[l, 1]
         q = math.hypot(tx, ty) + 1e-9
         x, y = p[i, 0] - depth * ty / q, p[i, 1] + depth * tx / q
-        if _uni(rs) < 0.30:
+        # Traction runs along the direction of travel: that is where adhesions mature
+        along = ((p[j, 1] - p[l, 1]) * math.cos(c[PULL]) - (p[j, 0] - p[l, 0]) * math.sin(c[PULL])) / q
+        if _uni(rs) < 0.14 + 0.22 * along * along:
             _new_fa(c, fa, x, y, 0.42 + 0.60 * _uni(rs) ** 2.2, 30.0 + 60.0 * _uni(rs) ** 1.3, 3.2, uid, t, rs)
         else:
             _new_fa(c, fa, x, y, 0.16 + 0.16 * _uni(rs), 2.5 + 6.0 * _uni(rs), 1.8, uid, t, rs)
@@ -753,11 +842,19 @@ def _start_fibre(f, kind, uid, t, rs):
 
 @njit(cache=True)
 def _director(c, wide, ox, oy, x, y):
-    """Preferred fibre direction: along the nearest flank close to the edge, else the cell axis."""
+    """Preferred fibre direction: along the nearest flank close to the edge, else the traction axis."""
     v, gx, gy = _sample(wide, x / GRID - ox, y / GRID - oy)
-    d = math.atan2(gx, -gy) - c[AXIS]                       # edge tangent relative to the axis
+    d = math.atan2(gx, -gy) - c[PULL]                       # edge tangent relative to the axis
     d = 0.5 * math.atan2(math.sin(2 * d), math.cos(2 * d))
-    return c[AXIS] + d * 0.9 * _step01((0.97 - v) / 0.35) * math.cos(d) ** 2
+    return c[PULL] + d * 0.9 * _step01((0.97 - v) / 0.35) * math.cos(d) ** 2
+
+
+@njit(cache=True, inline="always")
+def _tension(c, dx, dy):
+    """Share of the traction that a fibre along ``(dx, dy)`` bears: all if parallel to it, none across."""
+    w = min(c[PULLW], 1.0)
+    s = (dy * math.cos(c[PULL]) - dx * math.sin(c[PULL])) ** 2 / (dx * dx + dy * dy + 1e-9)
+    return 1.0 - w * s
 
 
 @njit(cache=True)
@@ -775,12 +872,12 @@ def _guidance(c, wide, ox, oy, fib, env, x, y, skip):
         r2 = (x - f[F_X0] - u * dx) ** 2 + (y - f[F_Y0] - u * dy) ** 2
         if r2 > 6.0 * ALIGN_RANGE * ALIGN_RANGE:
             continue
-        # Neighbours that suffer from strain themselves are no example to follow
-        g = f[F_W] * math.exp(-0.5 * r2 / (ALIGN_RANGE * ALIGN_RANGE) - STRAIN_BIAS * _strain_along(env, math.atan2(dy, dx)))
+        # Neighbours that bear no tension or suffer from strain themselves are no example to follow
+        g = f[F_W] * _tension(c, dx, dy) * math.exp(-0.5 * r2 / (ALIGN_RANGE * ALIGN_RANGE) - STRAIN_BIAS * _strain_along(env, math.atan2(dy, dx)))
         a += g * (dx * dx - dy * dy) / q2
         b += g * 2.0 * dx * dy / q2
     w = 1.0 / (0.35 + math.hypot(a, b))     # a single strong neighbour already counts
-    firm = 0.35 + 0.65 * _step01(c[ELONG] / 0.6)
+    firm = 0.35 + 0.65 * _step01(c[PULLW] / 0.8)
     return 0.5 * math.atan2(firm * math.sin(d) + b * w, firm * math.cos(d) + a * w)
 
 
@@ -870,6 +967,9 @@ def _seed_fibres(c, p, act, n, fa, fib, fnode, env, near, wide, ox, oy, uid, t, 
             f[F_A], f[F_B], f[F_AU], f[F_BU] = a, b, fa[a, A_UID], fa[b, A_UID]
             # Log-normal spread: a few heavy cables among many fine ones
             f[F_M] = min(max(0.26 * math.exp(0.70 * _gau(rs)), 0.06), 1.0)
+            # Heavy cables only run with the others; what crosses them stays thin
+            odd = math.sin(math.atan2(dy, dx) - _guidance(c, wide, ox, oy, fib, env, fa[a, A_X] + 0.5 * dx, fa[a, A_Y] + 0.5 * dy, slot))
+            f[F_M] = max(f[F_M] * math.exp(-(odd / 0.24) ** 2), 0.06)
             if crowded:      # one anchorage site carries one heavy cable, not a fan of them
                 f[F_M] = min(f[F_M], FINE_FIBRE)
             f[F_SIG] = 0.14 + 0.25 * f[F_M] * (0.6 + 0.6 * _uni(rs))
@@ -893,7 +993,7 @@ def _seed_fibres(c, p, act, n, fa, fib, fnode, env, near, wide, ox, oy, uid, t, 
 
     # Transverse arcs condense at the base of an active lamellipodium
     lead = c[LEAD]
-    if count[ARC] < 4.0 and lead > 14.0 and _hit(rs, 0.10 * min(lead / 40.0, 1.3) * env[E_ASM] * env[E_POLY], h):
+    if count[ARC] < 4.0 and lead > 14.0 and _hit(rs, 0.13 * min(lead / 40.0, 1.3) * env[E_ASM] * env[E_POLY], h):
         slot = _fibre_slot(fib)
         top = 0
         for i in range(n):
@@ -904,7 +1004,8 @@ def _seed_fibres(c, p, act, n, fa, fib, fnode, env, near, wide, ox, oy, uid, t, 
             i, j = (top - reach) % n, (top + reach) % n
             a0 = math.atan2(p[(i + 3) % n, 1] - p[(i - 3) % n, 1], p[(i + 3) % n, 0] - p[(i - 3) % n, 0])
             a1 = math.atan2(p[(j + 3) % n, 1] - p[(j - 3) % n, 1], p[(j + 3) % n, 0] - p[(j - 3) % n, 0])
-            if math.cos(a1 - a0) > 0.0:
+            am = math.atan2(p[(top + 3) % n, 1] - p[(top - 3) % n, 1], p[(top + 3) % n, 0] - p[(top - 3) % n, 0])
+            if min(math.cos(a1 - a0), math.cos(am - a0), math.cos(a1 - am)) > 0.55:
                 break
             reach -= 1
         if slot >= 0 and reach > 5 and 2 * reach < n // 2:
@@ -912,9 +1013,9 @@ def _seed_fibres(c, p, act, n, fa, fib, fnode, env, near, wide, ox, oy, uid, t, 
             _start_fibre(f, ARC, uid, t, rs)
             f[F_M] = 0.22 + 0.34 * _uni(rs)
             f[F_SIG] = 0.22 + 0.16 * _uni(rs)
-            f[F_LIFE] = 22.0 + 22.0 * _uni(rs)
+            f[F_LIFE] = 14.0 + 16.0 * _uni(rs)
             depth = 5.0 + 2.5 * _uni(rs)
-            shift = int((_uni(rs) - 0.5) * reach)
+            shift = int(0.5 * (_uni(rs) - 0.5) * reach)
             for q in range(N_NODE):
                 i = (top + shift + int(round((2.0 * q / (N_NODE - 1.0) - 1.0) * reach))) % n
                 l, j = (i - 3) % n, (i + 3) % n
@@ -922,7 +1023,7 @@ def _seed_fibres(c, p, act, n, fa, fib, fnode, env, near, wide, ox, oy, uid, t, 
                 g = math.hypot(tx, ty) + 1e-9
                 fnode[slot, q, 0] = p[i, 0] - depth * ty / g
                 fnode[slot, q, 1] = p[i, 1] + depth * tx / g
-            for _ in range(3):
+            for _ in range(6):              # contractile bundles do not follow the ripples of the edge
                 for q in range(1, N_NODE - 1):
                     for a in range(2):
                         fnode[slot, q, a] = 0.5 * fnode[slot, q, a] + 0.25 * (fnode[slot, q - 1, a] + fnode[slot, q + 1, a])
@@ -973,6 +1074,7 @@ def _fibres_step(c, fa, fib, fnode, env, near, ox, oy, h, rs):
     ca, sa = math.cos(c[NANG]), math.sin(c[NANG])
     ea, eb = c[NRX] * 1.10 + 0.8, c[NRY] * 1.10 + 0.8
     d = np.empty((N_NODE, 2))
+    sx = sy = total = 0.0
     for k in range(MAX_FIB):
         f = fib[k]
         kind = f[F_KIND]
@@ -1000,6 +1102,16 @@ def _fibres_step(c, fa, fib, fnode, env, near, ox, oy, h, rs):
                         lost0 = True
                     else:
                         lost1 = True
+        if kind == VENTRAL or kind == CAP:
+            # A fibre that lies across the traction carries little load: it thins and ages early
+            dx, dy = f[F_X1] - f[F_X0], f[F_Y1] - f[F_Y0]
+            tense = _tension(c, dx, dy)
+            goal *= 0.30 + 0.70 * tense
+            f[F_AGE] += OFF_AXIS_AGEING * h * (1.0 - tense)
+            q2 = dx * dx + dy * dy + 1e-9
+            sx += f[F_W] * (dx * dx - dy * dy) / q2
+            sy += f[F_W] * 2.0 * dx * dy / q2
+            total += f[F_W]
         if kind == DORSAL:
             j = int(f[F_JOIN])
             if fib[j, F_KIND] == ARC and fib[j, F_UID] == f[F_JOINU]:
@@ -1085,6 +1197,7 @@ def _fibres_step(c, fa, fib, fnode, env, near, ox, oy, h, rs):
             node[q, 0], node[q, 1] = x, y
         if far > 0.55 and f[F_OFF] == 0.0 and kind != DORSAL:
             f[F_OFF] = 1.0
+    c[FIBX], c[FIBY] = sx / (total + 1.0), sy / (total + 1.0)
 
 
 # ── Filopodia, retraction fibres, ruffles ────────────────────────────────────
@@ -1114,8 +1227,8 @@ def _strands_step(c, p, act, n, fa, strand, env, near, ox, oy, h, rs):
     active = 0
     for k in range(MAX_STRAND):
         active += strand[k, S_KIND] == FILO
-    # Filopodia: bundles pushed out of the active edge, exploring and drawn back
-    if active < 14 and c[LEAD] > 6.0 and _hit(rs, 0.95 * min(c[LEAD] / 35.0, 1.3) * env[E_POLY], h):
+    # Filopodia and microspikes: bundles pushed out of the active edge, exploring and drawn back
+    if active < 22 and c[LEAD] > 6.0 and _hit(rs, 1.7 * min(c[LEAD] / 35.0, 1.3) * env[E_POLY], h):
         i = int(_uni(rs) * n)
         for _ in range(12):
             if act[i] > 0.25:
@@ -1131,7 +1244,8 @@ def _strands_step(c, p, act, n, fa, strand, env, near, ox, oy, h, rs):
                 s[S_X], s[S_Y] = p[i, 0], p[i, 1]
                 s[S_RX], s[S_RY] = p[i, 0], p[i, 1]
                 s[S_DX], s[S_DY] = math.cos(ang), math.sin(ang)
-                s[S_LEN] = 2.5 + 7.5 * _uni(rs) ** 1.5
+                # Most are microspikes, bundles within the lamellipodium that hardly stick out of it
+                s[S_LEN] = 2.5 + 7.5 * _uni(rs) ** 1.5 if _uni(rs) < 0.42 else 0.5 + 0.9 * _uni(rs)
                 s[S_LIFE] = 4.0 + 9.0 * _uni(rs)
                 s[S_BOW] = 0.07 * _gau(rs)
                 break
@@ -1188,16 +1302,17 @@ def _strands_step(c, p, act, n, fa, strand, env, near, ox, oy, h, rs):
 
 
 @njit(cache=True)
-def _ruffles_step(c, p, act, n, ruf, env, h, rs):
+def _ruffles_step(c, p, net, n, ruf, env, h, rs):
     """Folds of the dorsal membrane that rise at the leading edge and travel rearwards."""
     if c[LEAD] > 10.0 and _hit(rs, 0.30 * min(c[LEAD] / 35.0, 1.3) * env[E_POLY], h):
-        i = int(_uni(rs) * n)
-        for _ in range(12):
-            if act[i] > 0.4:
-                break
-            i = int(_uni(rs) * n)
+        # Where the network slides back because the edge has stalled, it folds up
+        i, best = 0, 0.0
+        for _ in range(10):
+            j = int(_uni(rs) * n)
+            if net[j, 0] * net[j, NET_SLIP] > best:
+                i, best = j, net[j, 0] * net[j, NET_SLIP]
         for k in range(MAX_RUF):
-            if ruf[k, R_ON] == 0.0 and act[i] > 0.4:
+            if ruf[k, R_ON] == 0.0 and best > 0.12:
                 r = ruf[k]
                 r[:] = 0.0
                 r[R_ON] = 1.0
@@ -1232,9 +1347,18 @@ def _body_step(c, env, h, rs):
     if k > 1e-4:
         away = math.atan2(-c[KY], -c[KX])
         turn = 0.09 * min(k * 14.0, 1.0) * math.sin(away - c[POL] + 0.05)
+    # Polarity follows the protruding edge, and is steadied by fibres that already share an axis
+    if c[LEAD] > 1.0:
+        turn += FOLLOW * min(c[LEAD] / 30.0, 1.0) * math.sin(math.atan2(c[FRY], c[FRX]) - c[POL])
+    turn += STEADY * (c[FIBY] * math.cos(2.0 * c[POL]) - c[FIBX] * math.sin(2.0 * c[POL]))
     turn += 0.055 * 10.0 * env[E_STRAIN] * math.sin(2.0 * (env[E_SDIR] + 0.5 * math.pi - c[POL])) * 0.7
     c[POLV] = c[POLV] * a + kick * _gau(rs)
     c[POL] += (c[POLV] + turn * min(env[E_POLY] + 0.1, 1.0)) * h
+    # Traction runs along the direction of travel and the long axis; weak in idle, round cells
+    w = TRAVEL_PULL * _step01(c[LEAD] / (22.0 * c[SIZE])) * (1.0 - 0.5 * c[ISO])
+    a = w * math.cos(2.0 * c[POL]) + c[ELONG] * math.cos(2.0 * c[AXIS])
+    b = w * math.sin(2.0 * c[POL]) + c[ELONG] * math.sin(2.0 * c[AXIS])
+    c[PULL], c[PULLW] = 0.5 * math.atan2(b, a), math.hypot(a, b)
     a = math.exp(-h / 35.0)
     c[MOOD] = c[MOOD] * a + math.sqrt(1.0 - a * a) * _gau(rs)
 
@@ -1333,26 +1457,31 @@ def _nucleus_step(form, nucl, h, rc):
 
 
 @njit(cache=True, nogil=True)
-def advance(s, env, h, wh, detail):
-    """One internal step of length ``h``; ``detail`` also moves what does not act back on the cells."""
+def advance(start, end, s, env, h, wh, detail):
+    """One internal step of length ``h`` for the cells ``start .. end``.
+
+    Cells only see each other through the dish map, which is refreshed between steps, and
+    each has its own random stream: they can be advanced in any order and on any thread.
+    ``detail`` also moves what does not act back on the cells.
+    """
     t = s.clock[0]
-    for m in range(s.c.shape[0]):
+    for m in range(start, end):
         c, p, n = s.c[m], s.p[m], s.n[m]
         ox, oy = s.ox[m], s.oy[m]
-        near = s.near[m]
+        near, net = s.near[m], s.net[m]
+        rs, rc, uid = s.rs[m:m + 1], s.rc[m:m + 1], s.uid[m:m + 1]
         _measure(c, p, n)
-        n = _outline_step(c, p, s.act[m], s.cort[m], s.con[m], n, s.fa[m], s.noise[m], env, near, ox, oy, s.world, wh, h, s.rs)
+        n = _outline_step(c, p, s.act[m], net, s.cort[m], s.con[m], n, s.fa[m], s.noise[m], env, near, ox, oy, s.world, wh, h, rs)
         s.n[m] = n
-        _adhesions_step(c, p, s.act[m], n, s.fa[m], env, near, ox, oy, s.uid, t, h, s.rs)
-        _seed_fibres(c, p, s.act[m], n, s.fa[m], s.fib[m], s.fnode[m], env, near, s.wide[m], ox, oy, s.uid, t, h, s.rs)
-        _fibres_step(c, s.fa[m], s.fib[m], s.fnode[m], env, near, ox, oy, h, s.rs)
-        _body_step(c, env, h, s.rs)
-        _strands_step(c, p, s.act[m], n, s.fa[m], s.strand[m], env, near, ox, oy, h, s.rc)
+        _adhesions_step(c, p, s.act[m], n, s.fa[m], env, near, ox, oy, uid, t, h, rs)
+        _seed_fibres(c, p, s.act[m], n, s.fa[m], s.fib[m], s.fnode[m], env, near, s.wide[m], ox, oy, uid, t, h, rs)
+        _fibres_step(c, s.fa[m], s.fib[m], s.fnode[m], env, near, ox, oy, h, rs)
+        _body_step(c, env, h, rs)
+        _strands_step(c, p, s.act[m], n, s.fa[m], s.strand[m], env, near, ox, oy, h, rc)
         if detail:
-            _ruffles_step(c, p, s.act[m], n, s.ruf[m], env, h, s.rc)
-            _nucleus_step(s.form[m], s.nucl[m], h, s.rc)
-            _organelles_step(c, s.org[m], s.wide[m], ox, oy, h, s.rc)
-    s.clock[0] = t + h
+            _ruffles_step(c, p, net, n, s.ruf[m], env, h, rc)
+            _nucleus_step(s.form[m], s.nucl[m], h, rc)
+            _organelles_step(c, s.org[m], s.wide[m], ox, oy, h, rc)
 
 
 _TILES: tuple[np.ndarray, np.ndarray] | None = None
@@ -1387,6 +1516,11 @@ KINDS = tuple(CELL_KINDS)
 KIND_SHARE = np.cumsum([0.24, 0.50, 0.20, 0.06])
 
 
+def _streams(seed: int, n: int) -> np.ndarray:
+    """Well separated starting points of the random streams of ``n`` cells."""
+    return np.random.SeedSequence(seed).generate_state(n, np.uint64)
+
+
 class Culture:
     """All fibroblasts of a dish and the clock that drives them."""
 
@@ -1398,6 +1532,7 @@ class Culture:
         gh, gw = (int(q / GRID) + 3 + 2 * WORLD_PAD for q in (self.height, self.width))
         self.s = State(
             c=np.zeros((n, NC)), p=np.zeros((n, MAX_P, 2)), act=np.zeros((n, MAX_P)),
+            net=np.zeros((n, MAX_P, N_NET + 1)),
             cort=np.zeros((n, MAX_P)), con=np.zeros((n, MAX_P)), n=np.zeros(n, np.int64),
             fa=np.zeros((n, MAX_FA, NA)), fib=np.zeros((n, MAX_FIB, NF)),
             fnode=np.zeros((n, MAX_FIB, N_NODE, 2)), strand=np.zeros((n, MAX_STRAND, NS)),
@@ -1405,8 +1540,8 @@ class Culture:
             form=np.zeros((n, 2 * N_FORM)), nucl=np.zeros((n, N_NUCL, 12)), spots=np.zeros((n, N_SPOT, 6)), noise=np.zeros((n, N_BIN + N_FINE)),
             near=np.zeros((n, WIN, WIN), np.float32), wide=np.zeros((n, WIN, WIN), np.float32),
             ox=np.zeros(n), oy=np.zeros(n), world=np.zeros((gh, gw), np.float32),
-            rs=np.array([seed * 7919 + 17], np.uint64), rc=np.array([seed * 104729 + 71], np.uint64),
-            uid=np.zeros(1, np.int64), clock=np.zeros(1),
+            rs=_streams(seed * 7919 + 17, n), rc=_streams(seed * 104729 + 71, n),
+            uid=np.arange(n, dtype=np.int64) * UID_SPAN, clock=np.zeros(1),
         )
         self._field_age = 0.0
         self._tiles = noise_tiles()
@@ -1523,12 +1658,10 @@ class Culture:
 
     # -- time -----------------------------------------------------------------
 
-    def refresh_fields(self) -> None:
-        """Coarse occupancy maps of every cell (tight and wide blur) and of the whole dish."""
+    def _cell_fields(self, start: int, end: int, patch: list) -> None:
+        """Coarse occupancy maps (tight and wide blur) of the cells ``start .. end``."""
         s = self.s
-        s.world[:] = 0.0
-        gh, gw = s.world.shape
-        for m in range(self.n_cells):
+        for m in range(start, end):
             pts = s.p[m, :s.n[m]] / GRID
             s.near[m] = 0.0
             s.wide[m] = 0.0
@@ -1540,15 +1673,23 @@ class Culture:
             mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
             q = np.round((pts - o - (x0, y0)) * 16.0).astype(np.int32)
             cv2.fillPoly(mask, [q], 255, lineType=cv2.LINE_AA, shift=4)
-            f = mask.astype(np.float32) / 255.0
-            near = cv2.GaussianBlur(f, (9, 9), 1.6)
+            near = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (9, 9), 1.6)
             s.near[m, y0:y1, x0:x1] = near
             s.wide[m, y0:y1, x0:x1] = cv2.GaussianBlur(near, (17, 17), 2.8)
-            wx, wy = int(o[0]) + x0 + WORLD_PAD, int(o[1]) + y0 + WORLD_PAD
+            patch[m] = int(o[0]) + x0 + WORLD_PAD, int(o[1]) + y0 + WORLD_PAD, near
+
+    def refresh_fields(self) -> None:
+        """Coarse occupancy maps of every cell and of the whole dish."""
+        world = self.s.world
+        patch: list = [None] * self.n_cells
+        parallel_ranges(self.n_cells, self._cell_fields, patch, min_per_worker=4)
+        world[:] = 0.0
+        gh, gw = world.shape
+        for wx, wy, near in patch:
             a0, b0 = max(0, -wx), max(0, -wy)
             a1, b1 = min(near.shape[1], gw - wx), min(near.shape[0], gh - wy)
             if a1 > a0 and b1 > b0:
-                s.world[wy + b0:wy + b1, wx + a0:wx + a1] += near[b0:b1, a0:a1]
+                world[wy + b0:wy + b1, wx + a0:wx + a1] += near[b0:b1, a0:a1]
 
     def run(self, duration: float, substep: float = SUBSTEP, detail: bool = True) -> None:
         """Advance by ``duration``; every process scales with time, whatever the step length."""
@@ -1557,7 +1698,8 @@ class Culture:
         k = max(1, math.ceil(duration / substep - 1e-9))
         h = duration / k
         for _ in range(k):
-            advance(self.s, self.env, h, self._size, detail)
+            parallel_ranges(self.n_cells, advance, self.s, self.env, h, self._size, detail, min_per_worker=3)
+            self.s.clock[0] += h
             self._field_age += h
             if self._field_age >= FIELD_DT - 1e-9:
                 self.refresh_fields()

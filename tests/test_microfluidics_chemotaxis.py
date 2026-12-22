@@ -61,12 +61,15 @@ def test_two_pump_devices_control_pde_rates():
         assert sim.pde.q_top == pytest.approx(0.6)
         assert sim.pde.q_bot == pytest.approx(4.2)
 
-        # Stopping both pumps zeroes fluid velocity identically
+        # Stopping both pumps: the setting is taken at once, the flow runs down with the
+        # compliance of tubing and PDMS and then the velocity is identically zero
         core.setStateLabel("PumpTop", "Off")
         core.setStateLabel("PumpBottom", "Off")
         sim.step(0.1)
         assert sim.pde.q_top == pytest.approx(0.0)
         assert sim.pde.q_bot == pytest.approx(0.0)
+        for _ in range(15):
+            sim.step(1.0)
         assert float(np.abs(sim.pde.u).max()) == 0.0
         assert float(np.abs(sim.pde.v).max()) == 0.0
     finally:

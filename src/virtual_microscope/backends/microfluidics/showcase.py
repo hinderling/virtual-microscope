@@ -23,29 +23,17 @@ def _merge_phase_fluo_dapi(
     dapi_lo: float,
     dapi_hi: float,
 ) -> np.ndarray:
-    """Rich, color-saturated phase-contrast + fluorescein + DAPI merge.
+    """Phase contrast with the dye as a transparent green light and nuclei in cyan.
 
-    Preserves crisp dark/bright phase-contrast cell & PDMS detail while keeping
-    the laminar fluorescein stream richly saturated emerald green (matching
-    real dual-channel phase/epifluorescence microscopy rather than washed-out pastel).
+    The dye keeps its own gradation (thin at the walls, displaced by cells) and the cells
+    stay readable below it, as in an overlay of two camera channels.
     """
-    bf = bf_gray.astype(np.float32) / 255.0
-    g_n = _norm_fixed(fluo_raw, grad_lo, grad_hi)
-    d_n = _norm_fixed(dapi_raw, dapi_lo, dapi_hi)
-
-    # Start from crisp slightly toned-down phase-contrast grayscale
-    rgb = np.stack([bf, bf, bf], axis=-1) * 0.88
-
-    # Where fluorescein is present, gently attenuate R & B while adding luminous green
-    # so the dye stream glows vivid emerald without washing out cell contrast!
-    rgb[:, :, 0] = rgb[:, :, 0] * (1.0 - 0.72 * g_n) + g_n * _FLUORESCEIN_EMERALD[0] * 0.42
-    rgb[:, :, 1] = np.clip(rgb[:, :, 1] * (1.0 - 0.18 * g_n) + g_n * _FLUORESCEIN_EMERALD[1] * 0.72, 0.0, 1.0)
-    rgb[:, :, 2] = rgb[:, :, 2] * (1.0 - 0.66 * g_n) + g_n * _FLUORESCEIN_EMERALD[2] * 0.42
-
-    # Crisp cobalt-cyan DAPI nuclear highlight inside each crawling cell
-    for c in range(3):
-        rgb[:, :, c] = 1.0 - (1.0 - np.clip(rgb[:, :, c], 0.0, 1.0)) * (1.0 - np.clip(d_n * _DAPI_COBALT[c] * 0.88, 0.0, 1.0))
-
+    bf = bf_gray.astype(np.float32)[..., None] / 255.0
+    g_n = _norm_fixed(fluo_raw, grad_lo, grad_hi)[..., None]
+    d_n = _norm_fixed(dapi_raw, dapi_lo, dapi_hi)[..., None]
+    rgb = bf * (1.0 - g_n * np.array([0.62, 0.05, 0.55], dtype=np.float32))
+    for level, tint, gain in ((g_n, _FLUORESCEIN_EMERALD, 0.52), (d_n, _DAPI_COBALT, 0.85)):
+        rgb = 1.0 - (1.0 - rgb) * (1.0 - gain * level * tint)
     return np.clip(rgb * 255.0, 0.0, 255.0).astype(np.uint8)
 
 
@@ -58,7 +46,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     3. Shifted pump ratio (PumpTop=Slow, PumpBottom=Fast): green chemoattractant stream
        shifts high upward and adherent cells re-polarize and migrate upward
     4. Stopped flow (PumpTop=Off, PumpBottom=Off): pure Fickian diffusion flattens the
-       remaining fluorescein across the channel while cells disperse in random exploration
+       remaining fluorescein across the channel while cells wander without direction
     """
     from virtual_microscope.backends.microfluidics import create_sim
 
@@ -74,7 +62,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     sim._dof = sim._dof_table.get(10, 8.0)
 
     # Panel 1 & 2: Balanced co-flow (Medium / Medium) after brief chemotactic polarization
-    for _ in range(16):
+    for _ in range(24):
         sim.step(dt=1.0)
 
     bf1 = snap_channel(sim, mode=0, exposure=50.0)
@@ -82,7 +70,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     grad1 = snap_channel(sim, mode=2, exposure=55.0)
 
     dapi_lo, dapi_hi = 5.0, float(max(np.percentile(dapi1, 99.92), 145.0))
-    grad_lo, grad_hi = 4.5, float(max(np.percentile(grad1, 99.80), 185.0))
+    grad_lo, grad_hi = 6.0, float(max(1.25 * np.percentile(grad1, 99.80), 200.0))
 
     # Panel 1: Pure phase-contrast Y-junction + sculpted polarized crawling cells
     img1 = apply_cmap(bf1, "gray", stretch=False)

@@ -6,7 +6,10 @@ BACKEND_INFO = {
         "Stokes/Poiseuille advection-diffusion PDE and gradient-sensing amoeboid cells. "
         "PumpTop delivers clear buffer (C=0) and PumpBottom delivers fluorescein-tagged "
         "chemoattractant (C=1); adjusting their ratio steers the laminar interface and "
-        "directs cell migration, while stopping both pumps triggers pure Fickian diffusion."
+        "directs cell migration, while stopping both pumps triggers pure Fickian diffusion. "
+        "The chip has rough, leaning PDMS walls and a few flaws of its own (dust, lint, "
+        "microbubbles, an unbonded edge), and the neutrophil-like cells crawl with splitting "
+        "pseudopods and a contracting rear."
     ),
     "channels": ["phase-contrast", "DAPI", "fluorescein"],
     "continuous": True,
@@ -15,16 +18,18 @@ BACKEND_INFO = {
     "modality": "Phase-contrast + epifluorescence (DAPI + fluorescein)",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "Control two independent inlet syringe pumps (PumpTop = clear buffer, "
-        "PumpBottom = green fluorescein chemoattractant; states: Off, Slow, Medium, Fast) "
-        "to sculpt the 2D laminar concentration gradient inside the PDMS Y-junction chip. "
-        "Equal flow (Medium/Medium) centers the laminar boundary at the midline, broadening "
-        "downstream by transverse diffusion. Raising PumpBottom relative to PumpTop shifts "
-        "the chemoattractant stream upward so adherent cells re-polarize their leading "
-        "lamellipodia and chemotactically crawl upward; reversing the ratio drives downward "
-        "migration. Higher total flow (Fast/Fast) sharpens the boundary (high Péclet number), "
-        "whereas stopping both pumps (Off/Off) halts advection so remaining dye diffuses flat "
-        "by Fick's 2nd law and cells transition to unbiased random exploration."
+        "Control two independent inlet syringe pumps (PumpTop = clear buffer, PumpBottom = "
+        "green fluorescein chemoattractant; states: Off, Slow, Medium, Fast) to sculpt the 2D"
+        " laminar concentration gradient inside the PDMS Y-junction chip. Equal flow "
+        "(Medium/Medium) centers the laminar boundary at the midline, broadening downstream "
+        "by transverse diffusion. Raising PumpBottom relative to PumpTop shifts the "
+        "chemoattractant stream upward, and cells at its edge gradually turn and crawl into "
+        "it; reversing the ratio drives downward migration. The flow follows a pump change "
+        "within a few seconds (compliance of tubing and PDMS). Cells far from the interface "
+        "sense no gradient and wander at random. Higher total flow (Fast/Fast) sharpens the "
+        "boundary (high Péclet number), whereas stopping both pumps (Off/Off) lets the flow "
+        "run down, so remaining dye diffuses flat by Fick's 2nd law, cells transition to "
+        "unbiased random exploration, and floating debris only shows Brownian motion."
     ),
     "device_effects": {
         "Temperature": "Scales chemotactic crawling motility (Q10 ~ 1.6) and molecular diffusion",

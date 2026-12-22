@@ -1,10 +1,13 @@
 """Biology of the fibroblast backend: anchored adhesions and fibres, continuous turnover."""
 
+import math
+
 import numpy as np
 import pytest
 
 cv2 = pytest.importorskip("cv2")
 
+from virtual_microscope.backends.fibroblast import culture as K
 from virtual_microscope.backends.fibroblast.sim import FibroblastSim
 
 
@@ -13,6 +16,11 @@ def make(seed=3, n_cells=12):
     sim.auto_step = False
     sim.current_objectiv = 20
     return sim
+
+
+def _run(sim, minutes):
+    for _ in range(minutes):
+        sim.step(1.0)
 
 
 def snap(sim, mode):
@@ -86,8 +94,6 @@ def test_fibres_never_jump_or_glide(track):
 
 
 def test_ventral_fibre_ends_sit_on_adhesions():
-    from virtual_microscope.backends.fibroblast import culture as K
-
     sim = make(seed=5)
     for _ in range(10):
         sim.step(1.0)
@@ -177,8 +183,6 @@ def test_orientation_in_the_image_matches_ground_truth():
 
 @pytest.mark.parametrize("drug", ["blebbistatin", "cytochalasin_d"])
 def test_actin_drugs_dissolve_fibres_and_washout_restores_them(drug):
-    from virtual_microscope.backends.fibroblast import culture as K
-
     def amount(sim):
         return sim.culture.s.fib[..., K.F_W].sum()
 
@@ -207,8 +211,6 @@ def test_actin_drugs_dissolve_fibres_and_washout_restores_them(drug):
 
 
 def test_cold_stalls_cells_and_depolymerises_fibres_reversibly():
-    from virtual_microscope.backends.fibroblast import culture as K
-
     sim = make(seed=5)
     amount, start = [], np.array(sim.get_cell_positions())
     sim.state_devices["Temperature"] = {"label": "4"}
@@ -226,8 +228,6 @@ def test_cold_stalls_cells_and_depolymerises_fibres_reversibly():
 
 def test_branched_cells_never_lose_an_arm_at_once():
     """Thin necks and touching arms must not make the outline cross itself or snap."""
-    from virtual_microscope.backends.fibroblast import culture as K
-
     sim = make(seed=7, n_cells=20)
     sim.apply_drug("blebbistatin")
     s = sim.culture.s
@@ -239,3 +239,111 @@ def test_branched_cells_never_lose_an_arm_at_once():
         assert (np.abs(now - before)[:, 2] / s.c[:, K.AREA0]).max() < 0.10
         before = now
     assert s.n.max() < K.MAX_P - 20
+
+
+# ── Direction of travel and branched actin ───────────────────────────────────
+
+def _outward(p):
+    """Outward normals of a counter-clockwise ring of points."""
+    t = np.roll(p, -1, 0) - np.roll(p, 1, 0)
+    t /= np.hypot(*t.T)[:, None] + 1e-9
+    return np.stack([t[:, 1], -t[:, 0]], 1)
+
+
+def test_fibre_axis_follows_travel():
+    """In cells that keep travelling the ventral fibres lie roughly along the way."""
+    off = []
+    for seed in (5, 42):
+        sim = make(seed=seed, n_cells=20)
+        s = sim.culture.s
+        for _ in range(3):
+            start = s.c[:, [K.NX, K.NY]].copy()
+            _run(sim, 30)
+            way = s.c[:, [K.NX, K.NY]] - start
+            for m in np.flatnonzero(np.hypot(*way.T) > 14.0):
+                f = s.fib[m]
+                f = f[np.isin(f[:, K.F_KIND], (K.VENTRAL, K.CAP)) & (f[:, K.F_W] > 0.03)]
+                if len(f) < 5:
+                    continue
+                ang = np.arctan2(f[:, K.F_Y1] - f[:, K.F_Y0], f[:, K.F_X1] - f[:, K.F_X0])
+                axis = 0.5 * np.angle((f[:, K.F_W] * np.exp(2j * ang)).sum())
+                d = axis - math.atan2(way[m, 1], way[m, 0])
+                off.append(abs(math.degrees(math.atan(math.tan(d)))))
+    assert len(off) > 25
+    assert np.median(off) < 18.0            # 45 without any relation
+    assert np.mean(np.array(off) < 35.0) > 0.8
+
+
+def test_branched_actin_precedes_and_drives_protrusion():
+    """The edge advances where the network is dense; where it sets off, the network was there first."""
+    def nearest(p, q):
+        return np.argmin(((p[:, None] - q[None]) ** 2).sum(-1), axis=1)
+
+    span = 16                               # half-minute frames that an onset is followed for
+    density, speed, onsets = [], [], []
+    for seed in (5, 6):
+        sim = make(seed=seed, n_cells=20)
+        s = sim.culture.s
+        frames = []
+        for _ in range(80):
+            frames.append([(s.p[m, :s.n[m]].copy(), s.net[m, :s.n[m], 0].copy()) for m in range(20)])
+            sim.step(0.5)
+        for m in range(20):
+            rate = {}
+            for k in range(1, 79):
+                p = frames[k][m][0]
+                a, b = frames[k - 1][m][0], frames[k + 1][m][0]
+                rate[k] = ((b[nearest(p, b)] - a[nearest(p, a)]) * _outward(p)).sum(1)
+                density.append(frames[k][m][1])
+                speed.append(rate[k])
+            for k in range(1, 78 - span, 8):
+                i, d, v = np.arange(len(rate[k])), [frames[k][m][1]], [rate[k]]
+                for q in range(k + 1, k + span + 1):
+                    i = nearest(frames[q - 1][m][0], frames[q][m][0])[i]
+                    d.append(frames[q][m][1][i])
+                    v.append(rate[q][i])
+                d, v = np.array(d), np.array(v)
+                on = (np.abs(v[0]) < 0.3) & (d[0] < 0.15) & (v[-1] > 0.8)
+                onsets.append(np.stack([d[:, on], v[:, on]]))
+    density, speed = np.concatenate(density), np.concatenate(speed)
+    assert np.corrcoef(density, speed)[0, 1] > 0.6
+    assert speed[density > 0.7].mean() > 0.6        # dense: pushed forward
+    assert speed[density < 0.1].mean() < 0.0        # bare: drawn in
+    onsets = np.concatenate(onsets, axis=2)
+    assert onsets.shape[2] > 50
+    rise = onsets.mean(axis=2)
+    rise = (rise - rise[:, :1]) / (rise[:, -1:] - rise[:, :1])
+    half = [0.5 * np.interp(0.5, np.maximum.accumulate(r), np.arange(span + 1)) for r in rise]
+    assert half[0] < half[1] - 0.3                  # minutes
+
+
+@pytest.mark.parametrize("drug, low, high", [("cytochalasin_d", 0.0, 0.10), ("blebbistatin", 0.6, 9.0)])
+def test_branched_actin_under_drugs(drug, low, high):
+    """Cytochalasin D collapses the branched network; without myosin only the fibres go."""
+    sim = make(seed=5, n_cells=20)
+    s = sim.culture.s
+
+    def network():
+        return sum(s.net[m, :s.n[m], :K.N_NET].sum() for m in range(len(s.n)))
+
+    def fibres():
+        return s.fib[..., K.F_W].sum()
+
+    rest, bundles = network(), fibres()
+    sim.apply_drug(drug)
+    _run(sim, 45)
+    assert low <= network() / rest <= high
+    assert fibres() < 0.25 * bundles
+    sim.remove_drug()
+    _run(sim, 60)
+    assert network() > 0.5 * rest
+
+
+def test_cells_are_independent_of_thread_count(monkeypatch):
+    out = []
+    for workers in ("1", "4"):
+        monkeypatch.setenv("VM_NUM_WORKERS", workers)
+        sim = make(seed=3)
+        _run(sim, 10)
+        out.append((sim.culture.s.p.copy(), sim.culture.s.fnode.copy()))
+    assert np.array_equal(out[0][0], out[1][0]) and np.array_equal(out[0][1], out[1][1])

@@ -118,7 +118,7 @@ def movie_bacteria(seed: int = 0) -> list[np.ndarray]:
             (cx0 + 15.0, cy0 - 15.0),
             (cx0 + 1.0, cy0 + 19.0),
         ],
-        growth_steps=95,
+        growth_steps=88,
         dt=1.0,
         temperature=37.0,
     )
@@ -128,7 +128,7 @@ def movie_bacteria(seed: int = 0) -> list[np.ndarray]:
     frames: list[np.ndarray] = []
     for i in range(n_frames):
         if i > 0:
-            sim.step(dt=1.1)
+            sim.step(dt=0.5)  # about two generations in the clip
 
         bf = snap_mode(sim, mode=0, exposure=50.0, intensity=1.0)
         bf_rgb = to_rgb_gray(bf)
