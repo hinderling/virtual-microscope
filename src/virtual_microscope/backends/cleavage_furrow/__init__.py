@@ -13,29 +13,29 @@ from virtual_microscope._init_standard import load_cfg
 
 BACKEND_INFO = {
     "description": (
-        "Continuous homeostatic mammalian epithelial monolayer (confluent flat "
-        "polygonal interphase cells) with asynchronous stochastic mitotic "
-        "entries (~2-4 actively dividing cells at staggered stages at all times). "
-        "Each mitotic event smoothly progresses through prophase/metaphase "
-        "rounding -> anaphase chromatid separation & equatorial actomyosin "
-        "contractile ring ingression (~0.30 px/step at 20 deg C, modelling "
-        "2-4 um/min per Mabuchi 1994 / Carvalho 2009) -> abscission "
-        "(intercellular bridge / Flemming body) -> post-mitotic daughter "
-        "flattening back into polygonal interphase monolayer cells.  Myosin-mRFP "
-        "channel shows crisp cortical myosin rim + bright contractile ring peaking "
-        "mid-ingression then fading at scission (Schroeder 1968)."
+        "Confluent, mechanically coupled epithelial monolayer with ~2-4 "
+        "asynchronous mitoses at all times.  Neighbours creep in when a cell "
+        "rounds up and are pushed back out when its daughters respread.  Each "
+        "division runs through rounding (NEBD, chromosome congression, "
+        "retraction fibres) -> anaphase & contractile ring ingression (~0.30 "
+        "px/step at 20 deg C, modelling 2-4 um/min per Mabuchi 1994 / Carvalho "
+        "2009) -> abscission (intercellular bridge / Flemming body) -> "
+        "respreading and regrowth of both daughters.  Crowding-induced extrusion "
+        "(Eisenhoffer 2012) keeps the cell number constant.  Myosin-mRFP shows "
+        "faint junctional belts in the layer, a bright mitotic cortex, and a "
+        "contractile ring peaking mid-ingression (Schroeder 1968)."
     ),
     "channels": ["brightfield", "myosin"],
     "continuous": True,
     "extra_devices": ["Perfusion", "Temperature"],
     "specimen": "Living epithelial monolayer with asynchronous mitotic cytokinesis",
-    "modality": "Brightfield (DIC / phase-contrast) + myosin-mRFP fluorescence",
+    "modality": "Nomarski DIC + myosin-mRFP fluorescence",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Event-triggered smart-microscopy cytokinesis workflow:\n"
         "  1. Monitor the confluent monolayer continuously at low magnification "
         "     (10x) in brightfield or low-exposure myosin-mRFP to detect newly "
-        "     rounding prophase/metaphase cells (bright phase halo + rising "
+        "     rounding prophase/metaphase cells (strong DIC relief + rising "
         "     cortical myosin-mRFP).\n"
         "  2. Trigger high-magnification (20x/40x) fast timelapse acquisition on "
         "     detected mitotic events to track equatorial ring constriction "
