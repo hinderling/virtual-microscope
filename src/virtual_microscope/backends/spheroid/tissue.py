@@ -348,11 +348,19 @@ class Tissue:
         # Sub-cellular fragments: x, y, z, radius, birth, life span, brightness (calcein, PI), density
         q = 330
         ang = rng.uniform(0, 2 * np.pi, q)
-        rad = np.minimum(R * (1.03 + rng.exponential(0.38, q)), 1.4 * self.arena * rng.uniform(0.7, 1.0, q))
+        rad = R * (0.9 + rng.gamma(1.6, 0.36, q))
+        # Dirt is patchy: more than half of it lies in a few drifts, the rest anywhere
+        patch = rng.integers(0, 11, q)
+        pa, pr = rng.uniform(0, 2 * np.pi, 11), R * (0.95 + rng.exponential(0.55, 11))
+        spread = rng.lognormal(2.5, 0.5, 11)[patch]
+        lump = rng.random(q) < 0.6
+        x = np.where(lump, pr[patch] * np.cos(pa[patch]) + rng.normal(0, 1, q) * spread, rad * np.cos(ang))
+        y = np.where(lump, pr[patch] * np.sin(pa[patch]) + rng.normal(0, 1, q) * spread, rad * np.sin(ang))
+        x, y = (np.clip(v, -1.35 * self.arena, 1.35 * self.arena) for v in (x, y))
+        rad = np.hypot(x, y)
         z = np.where(rng.random(q) < 0.55, self.floor(rad), rng.uniform(-0.95, 0.6, q) * R)
         self.bits = np.stack([
-            rad * np.cos(ang), rad * np.sin(ang), z,
-            np.clip(rng.lognormal(-0.25, 0.55, q), 0.35, 3.0),
+            x, y, z, np.clip(rng.lognormal(-0.35, 0.65, q), 0.3, 3.2),
             -rng.uniform(20.0, 300.0, q), rng.uniform(250.0, 900.0, q),
             np.where(rng.random(q) < 0.25, rng.uniform(0.2, 0.9, q), 0.03),
             np.where(rng.random(q) < 0.30, rng.uniform(0.2, 0.9, q), 0.02),

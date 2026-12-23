@@ -266,13 +266,13 @@ def shade(cal, phase, dark, f1, f2, i1, i2, x0, y0, px, z, pos, M, rad, reach, R
             else:
                 g = grain[a]
                 body = 1.0 - 0.75 * nuc
-                n = dens[a] * (1.0 + 0.14 * g * t2 + (0.15 * t1 + 0.13 * t0) * g * body - 0.10 * nuc + 0.25 * nucleolus + 0.5 * chrom)
+                n = dens[a] * (1.0 + 0.14 * g * t2 + (0.17 * t1 + 0.20 * t0) * g * body - 0.17 * nuc + 0.42 * nucleolus + 0.5 * chrom)
                 # Every cell is a small lens: thickest in its middle
                 lens = min(e, reach[a] - d1, 3.6) * (1.0 / 3.6)
-                phase[v, u] = n * wa + dens[b] * wb + (0.60 * lens * (2.0 - lens) - (0.12 + 0.16 * warp[v, u, 3]) * mem) * cov
+                phase[v, u] = n * wa + dens[b] * wb + (0.60 * lens * (2.0 - lens) - (0.07 + 0.16 * warp[v, u, 3]) * mem) * cov
                 spots = 0.6 * _cdf((t1 - 1.0) * 1.8) + 0.9 * _cdf((t0 - 1.1) * 1.6)
                 # The sign of the line along a contact depends on how the membranes lie: it comes and goes
-                line = mem * (0.06 + 0.07 * warp[v, u, 3])
+                line = mem * (0.035 + 0.07 * warp[v, u, 3])
                 dark[v, u] = (0.20 * g * spots * body + line + 0.08 * chrom + 0.05 * nucleolus + 0.02 * g) * cov
 
 
@@ -329,7 +329,7 @@ def splat_nuclei(img, x0, y0, px, cx, cy, amp, sig, rad, frag, fsize, spread, se
                         best = p
                 if best > 0.0:
                     if rough > 0.0:
-                        best *= 1.0 + 0.17 * rough * _tri(tex, 0, x * 1.7 + 3.0 * o, y * 1.7 + o, o + 0.02 * t) + 0.08 * n1
+                        best *= 1.0 + 0.23 * rough * _tri(tex, 0, x * 1.7 + 3.0 * o, y * 1.7 + o, o + 0.02 * t) + 0.08 * n1
                     img[v, u] += amp[c] * best
 
 

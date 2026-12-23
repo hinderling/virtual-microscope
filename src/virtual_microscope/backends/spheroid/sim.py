@@ -370,7 +370,7 @@ class SpheroidSim(SimBase):
         leak = np.where(dead, 1.0 - smooth(td / np.where(t.apop, 15.0, 9.0)), 1.0)
         cal = 104.0 * t.cal0 * (1.0 - 0.50 * starving) * (1.0 + 0.50 * mitotic)    # a round cell is a thick cell
         cal = cal / np.sqrt(1.0 + (cal / 250.0) ** 2) * leak
-        pi = np.where(dead, smooth((td - 3.0) / 9.0) * (1.0 - gone), 0.0) * t.pi0
+        pi = np.where(dead, smooth((td - 3.0) / 9.0) * (1.0 - gone), 0.0) * t.pi0 / np.sqrt(1.0 + (t.pi0 / 1.7) ** 2)
         spread = np.where(dead, smooth((td - 12.0) / np.where(t.apop, 40.0, 110.0)) * np.where(t.apop, 0.25 + 0.75 * t.crumble, 0.55 * t.crumble), 0.0)
 
         # A cell that let go is drawn with the tissue while it still touches it, then on its own
@@ -498,7 +498,7 @@ class SpheroidSim(SimBase):
             deep = np.interp(z0, [c["lo"][2], c["hi"][2]], [0.0, 1.0]) * 0.9
             sig = np.sqrt((1.1 * v.sxy) ** 2 + (0.55 * v.tan * np.maximum(dz - 1.5, 0.0)) ** 2
                           + (deep * (1.0 - c["loose"][k0])) ** 2).astype(np.float32)
-            amp = (185.0 * c["pi"][k0] * np.exp(-dz / 30.0)).astype(np.float32)
+            amp = (178.0 * c["pi"][k0] * np.exp(-dz / 30.0)).astype(np.float32)
             rad, frag, fs, sp, seed = c["pin"][k0], c["frag"][k0], c["fsize"][k0], c["spread"][k0], c["seed"][k0]
             for img, g, k, share in v.split(fine, coarse, sig):
                 optics.splat_nuclei(img, g.x0, g.y0, g.px, pos[k, 0], pos[k, 1], amp[k] * share, sig[k], rad[k], frag[k],
