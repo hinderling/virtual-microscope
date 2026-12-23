@@ -48,12 +48,24 @@ class Dirt:
         self.speck[:, 5] = r.uniform(0.0, 0.35, n)
         self.speck[:, 6] = r.uniform(0.0, 2 * np.pi, n)
         # ... on a fine dusting of residue that only high magnification resolves
-        m = int(170 * area)
+        m = int(260 * area)
         fine = np.zeros((m, 8))
         fine[:, :2] = r.uniform(0.0, 1.0, (m, 2)) * box
         fine[:, 2], fine[:, 3] = r.uniform(0.10, 0.30, m), r.uniform(0.25, 0.8, m) * r.choice([-1.0, 1.0], m)
         fine[:, 4] = 0.35 * r.random(m) ** 3
         self.speck = np.vstack([self.speck, fine])
+
+        # A patchy film of serum protein on the glass, 2 px per um and periodic like the dish
+        shape = (int(round(2 * self.H)), int(round(2 * self.W)))
+        fy, fx = np.fft.fftfreq(shape[0])[:, None], np.fft.rfftfreq(shape[1])[None]
+        f2 = -2.0 * np.pi ** 2 * (fx * fx + fy * fy)
+
+        def cloud(sigma):
+            c = np.fft.irfft2(np.fft.rfft2(r.standard_normal(shape)) * np.exp(f2 * sigma ** 2), s=shape)
+            return c / c.std()
+
+        film = (0.55 * cloud(1.0) + 0.45 * cloud(3.0)) * np.exp(0.7 * cloud(24.0) - 0.25) + 0.7 * cloud(36.0)
+        self.film = np.clip(film, -4.0, 4.0).astype(np.float32)
 
         # Dead, shrunken cells: loosely attached, rocking in the medium
         n = max(int(round(2.4 * area)), 1)
@@ -95,8 +107,17 @@ class Dirt:
                 if -margin < px < w + margin and -margin < py < h + margin:
                     yield px, py
 
+    def _film(self, x0, y0, sc, w, h) -> np.ndarray:
+        """The protein film in view."""
+        k = 2.0 / sc
+        m = np.array([[k, 0.0, 2.0 * (x0 + 0.5 / sc) - 0.5], [0.0, k, 2.0 * (y0 + 0.5 / sc) - 0.5]])
+        m[:, 2] %= (self.film.shape[1], self.film.shape[0])
+        return cv2.warpAffine(self.film, m, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                              borderMode=cv2.BORDER_WRAP)
+
     def optical_path(self, out: np.ndarray, x0, y0, sc) -> None:
         h, w = out.shape
+        out += 0.011 * self._film(x0, y0, sc, w, h)
         for x, y, r, amp, _, ell, ang, _ in self.speck[self.speck[:, 2] * sc > 0.32]:
             R = math.hypot(r, 0.4 / sc) * sc
             for px, py in self._place(x, y, x0, y0, sc, w, h, 4 * R):
@@ -117,6 +138,7 @@ class Dirt:
         """Autofluorescence: dead cells and some particles light up in every channel."""
         h, w = out.shape
         amp = {"gfp": 1.0, "dapi": 0.7, "membrane": 0.6}[channel]
+        out += 0.28 * amp * (self._film(x0, y0, sc, w, h) + 1.0)
         for x, y, r, _, fl, ell, ang, _ in self.speck:
             if fl < 0.12:
                 continue

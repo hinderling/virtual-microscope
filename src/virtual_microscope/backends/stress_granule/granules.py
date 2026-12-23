@@ -70,7 +70,7 @@ def advance_granules(g, nuc, geo, inside, ox, oy, dnuc, dcent, stress, sens, poo
             while hit(rs, rate, h) and tries < 6 and num < min(n_max, N):
                 tries += 1
                 for t in range(12):
-                    r = nuc[c, NRX] * (0.95 + 2.3 * uni(rs) ** 0.85)      # densest around the nucleus
+                    r = nuc[c, NRX] * (0.95 + 2.5 * uni(rs) ** 1.35)      # densest around the nucleus
                     a = 2.0 * math.pi * uni(rs)
                     x = nuc[c, NX] + 0.35 * nuc[c, MTX] + r * math.cos(a)
                     y = nuc[c, NY] + 0.35 * nuc[c, MTY] + r * math.sin(a)
@@ -108,7 +108,10 @@ def advance_granules(g, nuc, geo, inside, ox, oy, dnuc, dcent, stress, sens, poo
             crit = csat * (1.0 + CURVE / max(r, 0.12))
             d = free - crit
             if d > 0.0:
-                o[G_R] = r + h * k_grow * d / (r + 0.35) * step01((r_max - r) / (0.25 * r_max))
+                # Droplets with more mRNA to hold on to grow faster, which keeps their sizes mixed
+                rich = (o[G_ID] * 0.6180339887) % 1.0
+                rich = 0.35 + 1.75 * rich * rich
+                o[G_R] = r + h * k_grow * rich * d / (r + 0.35) * step01((r_max - r) / (0.25 * r_max))
             else:
                 o[G_R] = r + h * k_diss * d / (min(r, 1.3) + 0.35)
             o[G_AGE] += h
