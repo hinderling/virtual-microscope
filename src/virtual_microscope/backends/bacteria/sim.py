@@ -11,7 +11,7 @@ medium carries the surplus out of the field, so the culture never stops growing.
 picture. This file holds the biology (cell cycle, inheritance, death), the devices
 (temperature, light, drugs) and the ground truth.
 
-    sim = BacteriaSim(world_size=512, n_cells=150, seed=42)
+    sim = BacteriaSim(world_size=512, n_cells=200, seed=42)
     bridge = SimulationBridge(sim)
 """
 
@@ -60,7 +60,7 @@ class BacteriaSim(SimBase):
     # The margin is longer than a cell, so removal and entry happen out of sight.
     _EXIT_MARGIN = 9.0
     _LYSIS_TIME = 2.6           # s in which a bursting cell loses its contents
-    _SETTLE_TIME = 3.0          # s from first contact with the glass to lying flat
+    _SETTLE_TIME = 2.6          # s from first contact with the glass to lying flat
     _RELEASE_TIME = 1.8         # s to let go of the glass
 
     # Every array with one entry per cell. Removal and division go through this
@@ -93,13 +93,13 @@ class BacteriaSim(SimBase):
         world_size: int = 512,
         viewport_width: int = 512,
         viewport_height: int = 512,
-        n_cells: int = 150,
+        n_cells: int = 200,
         seed: int = 42,
         fixed_dt: float = 0.0,
         internal_scale: int = 4,
         boundary_mode: str = "reflect",
         chemostat_mode: bool = True,
-        attached_fraction: float = 0.65,
+        attached_fraction: float = 0.5,
     ):
         super().__init__(
             width=world_size, height=world_size,

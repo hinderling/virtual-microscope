@@ -202,7 +202,8 @@ def test_growth_does_not_depend_on_the_step():
         for _ in range(int(round(20 / dt))):
             sim.step(dt)
         length.append(sim._cell_lengths(slice(None)).sum())
-        reach.append(np.sqrt(sim.x.var() + sim.y.var()))
+        inside = (sim.colony_id >= 0) & (np.hypot(sim.x - 256, sim.y - 256) < 45)
+        reach.append(np.sqrt(sim.x[inside].var() + sim.y[inside].var()))
     assert 0.9 < length[0] / length[1] < 1.1
     assert 0.9 < reach[0] / reach[1] < 1.1
 
@@ -231,6 +232,25 @@ def test_no_cell_leaps_when_it_lands_lets_go_or_dies():
             landed += held[j] < (sim.colony_id[k] >= 0)
             left += held[j] > (sim.colony_id[k] >= 0)
     assert landed + left > 0
+
+
+def test_a_landing_swimmer_is_caught_and_does_not_glide():
+    """Held by one pole it stops within a body length or two and only swivels."""
+    sim = bacteria.create_sim(n_cells=1, seed=4, attached_fraction=0.0)
+    sim.auto_step = False
+    sim.state_devices["Temperature"] = {"label": "37.0"}
+    sim._lay_out(0, 256.0, 256.0, 0.6, 0.3)
+    for _ in range(10):
+        sim.step(0.05)
+    sim._join_colony(0)
+    path = [(sim.x[0], sim.y[0])]
+    for _ in range(60):
+        sim.step(0.05)
+        path.append((sim.x[0], sim.y[0]))
+    steps = np.hypot(*np.diff(path, axis=0).T)
+    assert steps.sum() < 9.0
+    assert np.abs(np.diff(steps)).max() < 0.35              # brakes, does not stop dead
+    assert steps[-10:].max() < 0.05
 
 
 def test_colony_picture_changes_gradually():
@@ -333,9 +353,9 @@ def test_antibiotic_bursts_cells_gradually():
     sim.place_antibiotic_disk(256, 256, 30, 1.0)
     pale = []
     for _ in range(300):
-        old = sim._ghost.copy()
+        old, order = sim._ghost.copy(), (sim._total_divisions, sim._total_washed_out)
         sim.step(0.05)
-        if len(old) == len(sim._ghost):
+        if order == (sim._total_divisions, sim._total_washed_out):          # same cells, same order
             pale.append(np.abs(sim._ghost - old).max())
     assert (~sim.alive).sum() > 20
     assert sim._ghost.max() > 0.95

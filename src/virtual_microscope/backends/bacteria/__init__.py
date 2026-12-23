@@ -41,8 +41,8 @@ BACKEND_INFO = {
         ),
     },
     "key_parameters": {
-        "n_cells": "Initial cell count (default 150)",
-        "attached_fraction": "Share of cells that start in colonies on the glass, the rest swims (default 0.65)",
+        "n_cells": "Initial cell count (default 200)",
+        "attached_fraction": "Share of cells that start in colonies on the glass, the rest swims (default 0.5)",
         "world_size": "World size in µm (default 512)",
         "chemostat_mode": "Open-boundary microfluidic washout steady state (default True)",
     },
@@ -54,7 +54,7 @@ from virtual_microscope.backends.bacteria.sim import BacteriaSim
 from virtual_microscope._init_standard import load_cfg
 
 
-def create_sim(n_cells=150, seed=42, world_size=512, internal_scale=4, **kwargs) -> BacteriaSim:
+def create_sim(n_cells=200, seed=42, world_size=512, internal_scale=4, **kwargs) -> BacteriaSim:
     """Create a bacteria simulation."""
     return BacteriaSim(
         world_size=world_size,
@@ -67,7 +67,7 @@ def create_sim(n_cells=150, seed=42, world_size=512, internal_scale=4, **kwargs)
     )
 
 
-def setup_bacteria(n_cells=150, seed=42, world_size=512, internal_scale=4, **kwargs):
+def setup_bacteria(n_cells=200, seed=42, world_size=512, internal_scale=4, **kwargs):
     """Programmatic setup — .cfg is single source of truth for devices/channels."""
     sim = create_sim(
         n_cells=n_cells, seed=seed, world_size=world_size,

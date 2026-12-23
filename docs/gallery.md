@@ -22,7 +22,7 @@ E. coli in a shallow flow chamber: microcolonies grow on the glass while swimmer
 
 **Devices:** SLM — Injects localized chemoattractant in illuminated ROI (or reduces motility speed under phototaxis mode), enabling closed-loop optogenetic trapping and patterning. | Temperature — Q10 = 2.0 growth scaling centered at 37°C optimal division; <=8°C (incl. 4°C) arrests division and induces curved cold filamentation; >=42°C triggers heat-shock slowdown.
 
-**Parameters:** `n_cells` (Initial cell count (default 150)) · `attached_fraction` (Share of cells that start in colonies on the glass, the rest swims (default 0.65)) · `world_size` (World size in µm (default 512)) · `chemostat_mode` (Open-boundary microfluidic washout steady state (default True))
+**Parameters:** `n_cells` (Initial cell count (default 200)) · `attached_fraction` (Share of cells that start in colonies on the glass, the rest swims (default 0.5)) · `world_size` (World size in µm (default 512)) · `chemostat_mode` (Open-boundary microfluidic washout steady state (default True))
 
 ## blood_smear
 

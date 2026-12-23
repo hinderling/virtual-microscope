@@ -396,9 +396,11 @@ def advance(
                     mean_run, mean_tumble, turn_sd, bias, gap, wall[i, 1], wall[i, 2], rs)
                 rel = min(max(cz / CHAMBER_HEIGHT, 0.0), 1.0)
                 u = flow * 4.0 * rel * (1.0 - rel) * free
-                vx = v * free * np.cos(pitch) * ex / flat + u * flow_x
-                vy = v * free * np.cos(pitch) * ey / flat + u * flow_y
-                vz = v * free * np.sin(pitch)
+                # The first contact already stops a swimmer: it is tethered, not gliding
+                v *= free * free * free
+                vx = v * np.cos(pitch) * ex / flat + u * flow_x
+                vy = v * np.cos(pitch) * ey / flat + u * flow_y
+                vz = v * np.sin(pitch)
                 yaw *= free
                 tilt *= free
                 if gap > 0.0:
