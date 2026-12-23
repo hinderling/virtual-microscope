@@ -20,7 +20,7 @@ from __future__ import annotations
 import numpy as np
 from numba import njit
 
-from .noise import BLOB, CLOUD, rnd, smax, smp, sstep
+from .noise import BLOB, rnd, smax, smp, sstep
 
 # ── parameters shared with the kernels (float64 vector P) ────────────────────
 (P_SEED, P_GRADE, P_R0, P_SPACE, P_T0, P_EPI, P_GOBLET, P_CELLS, P_FATX, P_FATY, P_FATR, P_FOLX, P_FOLY, P_FOLR,

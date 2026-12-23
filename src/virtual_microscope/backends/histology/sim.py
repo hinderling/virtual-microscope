@@ -182,9 +182,14 @@ class HistologySim(SimBase):
             # place the picture to a fraction of a pixel, so that a slowly driven stage glides instead of stepping
             px, py = int(np.floor(x0 * level)) - 2, int(np.floor(y0 * level)) - 2
             raw = self.slide.density(px / level, py / level, w + 6, h + 6, level, nl)
-            m = np.array([[s, 0.0, 0.5 * s - 0.5 + x0 * level - px], [0.0, s, 0.5 * s - 0.5 + y0 * level - py]])
-            pics = [cv2.warpAffine(a, m, (W, H), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
-                                   borderMode=cv2.BORDER_REPLICATE) for a in raw]
+            fx, fy = x0 * level - px, y0 * level - py
+            i, j = int(round(fx)), int(round(fy))
+            if abs(s - 1.0) < 1e-6 and max(abs(fx - i), abs(fy - j)) < 0.02:
+                pics = [a[j:j + H, i:i + W] for a in raw]
+            else:
+                m = np.array([[s, 0.0, 0.5 * s - 0.5 + fx], [0.0, s, 0.5 * s - 0.5 + fy]])
+                pics = [cv2.warpAffine(a, m, (W, H), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                                       borderMode=cv2.BORDER_REPLICATE) for a in raw]
         for k, a in enumerate(pics):
             np.multiply(a, np.float32(1.0 / R.OD_SCALE), out=out[k], casting="unsafe")
         return out, x0, y0, q
@@ -311,8 +316,7 @@ class HistologySim(SimBase):
 
     def _sharp_density(self) -> np.ndarray:
         """In-focus density of the view; the rig's own optics add the defocus."""
-        layers, x0, y0, q = self._layers()
-        return layers.sum(0)
+        return self._layers()[0].sum(0)
 
     def _render_transmitted_fields(self) -> OpticalPathField:
         """Absorption of the dyes plus refraction and scatter of the tissue itself."""

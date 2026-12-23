@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 from numba import njit
 
-from .noise import BLOB, CLOUD, GRAIN, rnd, smp, sstep
+from .noise import BLOB, rnd, smp, sstep
 
 # Optical density per unit of dye in the camera's R, G, B channels.
 HE_I0 = np.array([246.0, 243.0, 245.0], dtype=np.float32)       # empty glass, camera white balanced on it

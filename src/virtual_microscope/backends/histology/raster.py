@@ -13,11 +13,11 @@ from numba import njit
 from .cells import (
     FL_APOPTOTIC, FL_LOBE, FL_MALIGNANT, FL_MITOTIC, FL_SQUEEZED, K_ADIPO, K_ENDO, K_EOS, K_EPI, K_FIBRO, K_GANGLION,
     K_LYMPHO, K_MACRO, K_PLASMA, K_SCHWANN, K_SMC, N_A, N_B, N_BEND, N_C, N_CA, N_CB, N_CC, N_CONC, N_CS, N_CX, N_CY,
-    N_FLAG, N_H, N_HZ, N_KIND, N_S, N_X, N_Y, N_Z, V_A, V_B, V_C, V_H, V_HZ, V_S, V_X, V_Y, V_Z)
+    N_FLAG, N_H, N_HZ, N_KIND, N_S, N_X, N_Y, N_Z, V_A, V_B, V_C, V_H, V_S, V_X, V_Y, V_Z)
 from .noise import BLOB, CLOUD, CLUMP, FIL, GRAIN, rnd, smp, sstep, streak
 from .tissue import (
-    F_B, F_BASE, F_BZ, F_C2, F_D, F_EDGE, F_FAT, F_FOLL, F_GX, F_GY, F_H, F_LUM, F_N, F_S2, F_TANG, F_TUM, F_VD, F_VH,
-    F_VT, F_VW, F_WM, F_FOLD, GRID, MARGIN, NG, P_GRADE, P_HX, P_HY, P_SEED, SUBMUCOSA, VES_ARTERIOLE, VES_CAP, VES_LYMPH,
+    F_B, F_BZ, F_C2, F_D, F_EDGE, F_FAT, F_FOLL, F_GX, F_GY, F_H, F_LUM, F_N, F_S2, F_TANG, F_TUM, F_VD, F_VH,
+    F_VT, F_VW, F_WM, F_FOLD, GRID, MARGIN, NG, P_GRADE, P_HX, P_HY, P_SEED, SUBMUCOSA, VES_ARTERIOLE,
     VES_NERVE, VES_VENULE, fat_at)
 
 THICK = 4.0         # um, thickness of the section
@@ -192,8 +192,8 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tab, tex, bank, NU, nn, VA, nv
             fine = 0.5 * lod1 * gr + 0.3 * lod05 * gr2
 
             H = E = R = 0.0       # stroma side
-            He = Ee = Re = 0.0    # epithelium
-            Hl = El = Rl = 0.0    # lumen
+            He = Ee = 0.0    # epithelium
+            Hl = El = 0.0    # lumen
             # ── stroma ─────────────────────────────────────────────────
             if b < 3.0:
                 h = f[F_H]
@@ -206,7 +206,7 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tab, tex, bank, NU, nn, VA, nv
                 th = 0.5 * np.arctan2(s2, c2)
                 adip = False
                 if f[F_FAT] > -75.0:
-                    adip, fd, f3, fnx, fny = fat_at(X, Y, P, tab, tex)
+                    adip, fd, f3, _, _ = fat_at(X, Y, P, tab, tex)
                 foll = f[F_FOLL]
                 hm = h + 5.0 * smp(tex, BLOB, X * 0.22, Y * 0.22)
                 body = 1.0
@@ -623,7 +623,7 @@ def _red_cells(X0, Y0, q, N, nl, RB, nr, tex, od):
     dz = THICK / nl
     for k in range(nr):
         a, b, c, s = RB[k, V_A], RB[k, V_B], RB[k, V_C], RB[k, V_S]
-        x, y, z, hz, h = RB[k, V_X], RB[k, V_Y], RB[k, V_Z], RB[k, V_HZ], RB[k, V_H]
+        x, y, z, h = RB[k, V_X], RB[k, V_Y], RB[k, V_Z], RB[k, V_H]
         r = 1.3 * a + 0.5
         i0 = max(0, int((x - r - X0) / q))
         i1 = min(N, int((x + r - X0) / q) + 2)

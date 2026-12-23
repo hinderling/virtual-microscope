@@ -11,11 +11,11 @@ from __future__ import annotations
 import numpy as np
 from numba import njit
 
-from .noise import BLOB, CLOUD, rnd, smp, sstep
+from .noise import BLOB, rnd, smp, sstep
 from .tissue import (
     CHUNK, F_B, F_BASE, F_C2, F_EDGE, F_FAT, F_FOLL, F_GX, F_GY, F_H, F_LUM, F_S2, F_TANG, F_TUM, F_VD, F_VGX, F_VGY,
-    F_VH, F_VT, F_VW, F_WM, GRID, MARGIN, NG, P_CELLS, P_GOBLET, P_GRADE, P_MITO, P_NUCSC, P_SEED, SUBMUCOSA,
-    VES_ARTERIOLE, VES_CAP, VES_LYMPH, VES_NERVE, VES_VENULE, fat_at)
+    F_VT, F_VW, F_WM, GRID, MARGIN, NG, P_CELLS, P_GOBLET, P_GRADE, P_MITO, P_NUCSC, P_SEED, SUBMUCOSA,
+    VES_ARTERIOLE, VES_CAP, VES_NERVE, VES_VENULE, fat_at)
 
 # columns of a nucleus (a cell with nucleus)
 (N_X, N_Y, N_Z, N_A, N_B, N_C, N_S, N_HZ, N_KIND, N_H, N_CONC, N_BEND, N_FLAG, N_CX, N_CY, N_CA, N_CB, N_CC, N_CS,
@@ -235,7 +235,6 @@ def place_cells(cx, cy, P, F, tab, tex, NU, VA, RB):
                 h = fld(F, F_H, gx, gy)
                 wm = fld(F, F_WM, gx, gy)
                 fat = fld(F, F_FAT, gx, gy)
-                vh = fld(F, F_VH, gx, gy)
                 c2 = fld(F, F_C2, gx, gy)
                 s2 = fld(F, F_S2, gx, gy)
                 nn = np.sqrt(c2 * c2 + s2 * s2) + 1e-6
