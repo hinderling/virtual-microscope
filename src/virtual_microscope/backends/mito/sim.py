@@ -339,7 +339,9 @@ class MitoSim(SimBase):
         modality = cond.get("label") or cond.get("Label") or self._default_transmitted_modality
         frame = self._get_transmitted_engine().render(
             self._render_transmitted_fields(), modality=modality,
-            defocus_um=0.0, dic_angle_deg=float(cond.get("dic_angle", 45.0)),
+            # the engine turns defocus into the contrast reversal of phase contrast; the painter
+            # has already decided which objects are sharp
+            defocus_um=self._focus_um(), dic_angle_deg=float(cond.get("dic_angle", 45.0)),
             bg_level=self._transmitted_bg_level, noise_std=0.0)
         return np.clip(frame, 0, 255).astype(np.uint8)
 
