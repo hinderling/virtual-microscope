@@ -243,17 +243,11 @@ src/virtual_microscope/
 │   │   ├── voronoi.py             # VoronoiSim: Voronoi tessellation tissue
 │   │   └── tissue_dynamics.py     # DynamicVoronoiSim: migration, division, wound healing, hooks
 │   └── cell/
-│       ├── sim.py                 # ScatteredCellSim (optogenetic fibroblast backend)
-│       ├── renderer.py            # Cell cycle rendering (brightfield, nucleus, membrane)
-│       ├── chromatin.py           # Chromatin/chromosome drawing functions
-│       ├── apoptosis.py           # Apoptosis phase rendering
-│       ├── cycle_manager.py       # Division/death population dynamics
-│       ├── cycle.py               # CellCycleNormal: cell cycle state machine
-│       ├── cell.py                # CellBase: core physics (Numba-accelerated)
-│       ├── normal.py              # NormalCell: default cell type
-│       ├── drug.py                # DrugResponseCell
-│       ├── optogenetic.py         # OptogeneticCell
-│       └── spatial_grid.py        # Spatial indexing for collision detection
+│       ├── sim.py                 # ScatteredCellSim (optogenetic backend): light-steered fibroblasts
+│       ├── motility.py            # Crawling mechanics and Rac signalling (Numba-accelerated)
+│       ├── population.py          # Cell contents, division, death and contacts
+│       ├── renderer.py            # Wave-optical phase contrast, DAPI and actin
+│       └── dirt.py                # Specks, floating debris and dust in the optics
 ├── engine/
 │   ├── simulation_bridge.py       # SimulationBridge: sim <-> device adapter
 │   ├── realtime.py                # RealtimeEngine: background sim thread

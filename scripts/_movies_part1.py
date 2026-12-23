@@ -5,8 +5,8 @@ Backends:
     colony_counter, dictyostelium, erk_ktr, fibroblast, fish,
     fucci, gel_doc.
 
-Every recipe takes ``seed: int = 0`` and returns a list of 96 RGB uint8
-(512, 512, 3) frames (4.8 s @ 20 fps) containing pure microscopy imagery
+Every recipe takes ``seed: int = 0`` and returns a list of about 100 RGB uint8
+(512, 512, 3) frames (5 s @ 20 fps) containing pure microscopy imagery
 with zero text overlays, timestamps, scale bars, or UI borders.
 """
 

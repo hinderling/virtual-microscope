@@ -5,7 +5,7 @@ Backends (9):
     microfluidics, mito, neuron, optogenetic, organoid,
     plant_cell, plate_reader.
 
-All recipes produce 96 frames @ 20 fps (4.8 s), 512x512 uint8 RGB,
+All recipes produce about 100 frames @ 20 fps (5 s), 512x512 uint8 RGB,
 containing pure microscopy imagery only (no text, timestamps, scale bars,
 or UI chrome).
 """

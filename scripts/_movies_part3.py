@@ -1,6 +1,6 @@
 """Showcase movie recipes (part 3): pollen_tube through zebrafish.
 
-Generates 512x512 RGB frame sequences (96 frames @ 20 fps = 4.8 s) of pure
+Generates 512x512 RGB frame sequences (about 100 frames @ 20 fps = 5 s) of pure
 microscopy imagery — no text overlays, no timestamps, no scale bars, no UI
 chrome — calibrated to match each backend's showcase LUTs and optics.
 """
