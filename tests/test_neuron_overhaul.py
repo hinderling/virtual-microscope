@@ -82,7 +82,8 @@ def test_images_change_gradually_and_camera_noise_is_all_that_flickers():
         last = None
         for _ in range(30):
             sim.step(0.1)
-            phi, _, dense, _ = sim._phase_layers()
+            q = sim._phase_layers()
+            phi, dense = q["phi"], q["dense"]
             if last is not None:
                 assert np.abs(phi - last).mean() < 0.02
             last = phi
@@ -184,6 +185,53 @@ def test_neurons_differ_and_cover_the_field():
 # ── Activity ─────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("seed", [0, 42])
+def test_cell_bodies_are_grey_and_dendrites_leave_irregularly(seed):
+    """Phase contrast: grey body, paler nucleus, bright rim.  Shape: 2-7 unlike dendrites per cell."""
+    sim = create_sim(seed=seed)
+    sim.step(2.0)
+    spread = []
+    for q in sim._somata[:sim.n_neurons]:
+        angle = np.sort([p[0] % (2 * np.pi) for p in q["primaries"]])
+        assert 2 <= len(angle) <= 7
+        if len(angle) > 2:
+            gaps = np.diff(np.append(angle, angle[0] + 2 * np.pi))
+            spread.append(gaps.std() / gaps.mean())
+        if q["type"] == "pyramidal":                         # one thick apical dendrite, thin basal ones
+            r = np.sort([p[1] for p in q["primaries"]])
+            assert r[-1] > 1.5 * r[-2]
+    assert np.mean(spread) > 0.2                             # 0 = a regular star
+
+    sim.mode = 0
+    for objective in (10, 20, 40, 100):
+        sim.current_objectiv, sim._dof = objective, sim._dof_table[objective]
+        img = sim.snap_frame().astype(np.float32)
+        body, nucleus = sim.get_label_image("soma") > 0, sim.get_label_image("nucleus") > 0
+        around = cv2.dilate(body.astype(np.uint8), np.ones((3, 3)), iterations=objective // 10) > 0
+        field = np.median(img[~around])
+        assert img.min() > 20                                # nothing is black, not even a nucleolus
+        assert 0.40 * field < np.median(img[body & ~nucleus]) < 0.90 * field
+        if objective < 100:
+            assert np.median(img[nucleus]) > np.median(img[body & ~nucleus])
+
+
+def test_dendrites_taper_and_carry_irregular_spines():
+    sim = create_sim(seed=0)
+    net = sim._net
+    dend = np.flatnonzero(net.kind == DENDRITE)
+    root = [net.r[net.c0[c] + 12] for c in dend if net.c1[c] - net.c0[c] > 40 and net.s[net.c0[c]] < 20]
+    tip = [net.r[net.c1[c] - 4] for c in dend if net.c1[c] - net.c0[c] > 40 and net.s[net.c0[c]] < 20]
+    assert np.median(root) > 1.4 * np.median(tip)
+    share = np.bincount(net.sp_kind, minlength=4) / len(net.sp_kind)
+    assert share.min() > 0.05                                # mushroom, thin, stubby and filopodia
+    assert net.sp_len.std() > 0.3 * net.sp_len.mean()
+    a = sim._spines_now()
+    sim.step(0.1)
+    b = sim._spines_now()
+    moved = np.hypot((b["hx"] - b["bx"]) - (a["hx"] - a["bx"]), (b["hy"] - b["by"]) - (a["hy"] - a["by"]))
+    assert 0.0 < moved.max() < 0.6                           # they change shape, but slowly
+
+
 def test_light_on_one_neuron_spreads_through_its_synapses():
     core, sim = setup_neuron(n_neurons=8, world_size=512, seed=3)
     _stop_live_engine()
@@ -216,10 +264,12 @@ def test_light_on_one_neuron_spreads_through_its_synapses():
     assert log[0][1] == target
     assert any(p in {i for _, i in log} for p in posts)
 
+    # Cytoplasm from the label images: cell bodies are too irregular for a ring of fixed radius
     yy, xx = np.ogrid[:512, :512]
     nuc = np.hypot(xx - tgt["nuc_x"], yy - tgt["nuc_y"]) <= 0.55 * tgt["nuc_r"]
-    d = np.hypot(xx - tgt["soma_x"], yy - tgt["soma_y"])
-    ring = (np.hypot(xx - tgt["nuc_x"], yy - tgt["nuc_y"]) >= 1.05 * tgt["nuc_r"]) & (d <= 0.9 * tgt["soma_r"])
+    body = cv2.erode((sim.get_label_image("soma") == target + 1).astype(np.uint8), np.ones((3, 3)))
+    ring = (body > 0) & (cv2.dilate((sim.get_label_image("nucleus") > 0).astype(np.uint8), np.ones((3, 3))) == 0)
+    assert ring.sum() > 40
     assert firing[ring].mean() > resting[ring].mean() + 12.0
     assert firing[nuc].mean() < 0.85 * firing[ring].mean()
 

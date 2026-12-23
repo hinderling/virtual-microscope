@@ -54,7 +54,7 @@ def _tile(tiles, wa, wb, u, v):
 
 
 @njit(cache=True, fastmath=True, nogil=True)
-def draw_ribbons(buf, X, Y, R, V, B, c0, c1, e0, e1, S, arc, tiles, wa, wb, tex, combine_max):
+def draw_ribbons(buf, X, Y, R, V, B, c0, c1, e0, e1, S, arc, tiles, wa, wb, tex, combine_max, first=0):
     """Draw tapered cylinders along polylines.
 
     ``X, Y`` px; ``R`` radius in world px; ``V`` value per unit thickness; ``B`` blur in px
@@ -62,7 +62,8 @@ def draw_ribbons(buf, X, Y, R, V, B, c0, c1, e0, e1, S, arc, tiles, wa, wb, tex,
     common node, so a bent neurite has neither gaps nor doubly drawn wedges.  With
     ``combine_max`` the ribbons merge (branches of one cell) instead of adding up (crossing
     neurites of different cells).  Nodes ``c0..c1`` are drawn; ``e0..e1`` is the whole chain,
-    needed for the direction at the cut when a chain is drawn in two pieces.
+    needed for the direction at the cut when a chain is drawn in two pieces.  ``first`` is the
+    number of the first node when only a slice of the network is passed.
     """
     H, W = buf.shape
     iS = 1.0 / S
@@ -75,7 +76,7 @@ def draw_ribbons(buf, X, Y, R, V, B, c0, c1, e0, e1, S, arc, tiles, wa, wb, tex,
         n = math.sqrt(tx0 * tx0 + ty0 * ty0) + 1e-9
         tx0 /= n
         ty0 /= n
-        shift = float((e0[c] * 97) % 251)                    # texture belongs to the chain
+        shift = float(((e0[c] + first) * 97) % 251)                    # texture belongs to the chain
         for i in range(a, b - 1):
             x0, y0, x1, y1 = X[i], Y[i], X[i + 1], Y[i + 1]
             if i + 2 < e1[c]:
@@ -135,8 +136,8 @@ def draw_ribbons(buf, X, Y, R, V, B, c0, c1, e0, e1, S, arc, tiles, wa, wb, tex,
                     if val <= 0.0:
                         continue
                     if tex > 0.0:
-                        u = (arc[i] + t * (arc[i + 1] - arc[i])) * 0.55 + shift * 7.0
-                        val *= max(0.25, 1.0 + tex * _tile(tiles, wa, wb, u, lat * iS * 3.2 + shift))
+                        u = (arc[i] + t * (arc[i + 1] - arc[i])) * 0.75 + shift * 7.0
+                        val *= max(0.25, 1.0 + tex * _tile(tiles, wa, wb, u, lat * iS * 6.0 + shift))
                     val *= (v0 + t * (v1 - v0)) * iS
                     if combine_max:
                         if val > buf[py, px]:
@@ -262,26 +263,59 @@ def boil(out, u0, v0, du, tiles, wa, wb):
 
 @njit(cache=True, fastmath=True, nogil=True)
 def _wave(phi, absorb, out):
+    """Transmitted wave; power series (good to 1e-3 up to 4 rad) because they vectorise."""
     H, W = phi.shape
     for y in range(H):
         for x in range(W):
-            a = math.exp(-0.5 * absorb[y, x])
-            p = phi[y, x]
-            out[y, x, 0] = a * math.cos(p)
-            out[y, x, 1] = a * math.sin(p)
+            q = absorb[y, x]
+            a = 1.0 - 0.5 * q + 0.125 * q * q
+            p = 0.5 * phi[y, x]
+            p2 = p * p
+            s = p * (1.0 - p2 * (0.16666667 - p2 * (0.008333333 - p2 * 0.0001984127)))
+            c = 1.0 - p2 * (0.5 - p2 * (0.041666667 - p2 * (0.0013888889 - p2 * 0.0000248016)))
+            out[y, x, 0] = a * (1.0 - 2.0 * s * s)
+            out[y, x, 1] = a * 2.0 * s * c
+
+
+@njit(cache=True, inline="always")
+def _fade(v):
+    """exp(-v) for v above -4, within a few per cent."""
+    q = max(0.0, 1.0 - 0.0625 * v)
+    q *= q
+    q *= q
+    q *= q
+    return q * q
 
 
 @njit(cache=True, fastmath=True, nogil=True)
-def _interfere(wave, direct, t, out):
-    H, W = out.shape
+def cell_phase(thick, grain, pale, most, half):
+    """Phase of the cells (rad): saturating with thickness, clumpy, paler where the nucleus is."""
+    H, W = thick.shape
+    out = np.empty((H, W), np.float32)
+    for y in range(H):
+        for x in range(W):
+            t = thick[y, x]
+            out[y, x] = most * t / (t + half) * (1.0 + grain[y, x]) - pale[y, x]
+    return out
+
+
+@njit(cache=True, fastmath=True, nogil=True)
+def _develop(wave, direct, detail, around, bulk, halo, t, share, d0r, d0i, flare):
+    """Interference at the phase ring, halo and dense inclusions; see ``phase_contrast``."""
+    H, W = detail.shape
+    out = np.empty((H, W), np.float32)
     n = 1.0 / (t * t)
     for y in range(H):
         for x in range(W):
-            dr, di = direct[y, x, 0], direct[y, x, 1]
+            dr, di = share * direct[y, x, 0] + d0r, share * direct[y, x, 1] + d0i
             # Ring: direct light is attenuated to t and advanced by a quarter wave (x -i)
             re = wave[y, x, 0] - dr + t * di
             im = wave[y, x, 1] - di - t * dr
-            out[y, x] = (re * re + im * im) * n
+            v = (re * re + im * im) * n + 4.0 * halo[y, x] * _fade(14.0 * bulk[y, x])
+            f = detail[y, x] - 0.72 * around[y, x]
+            f /= math.sqrt(1.0 + 4.0 * f * f)                # the darkest specks are still not black
+            out[y, x] = (flare + (1.0 - flare) * v) * _fade(1.9 * f)
+    return out
 
 
 def _wide_blur(img, sigma):
@@ -293,14 +327,17 @@ def _wide_blur(img, sigma):
     return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
-def phase_contrast(phi: np.ndarray, absorb: np.ndarray, detail: np.ndarray, halo_px: float, phi0: float,
-                   ring_t: float = 0.55, flare: float = 0.25) -> np.ndarray:
+def phase_contrast(phi: np.ndarray, absorb: np.ndarray, detail: np.ndarray, bulk: np.ndarray, glow: np.ndarray,
+                   halo_px: float, phi0: float, ring_t: float = 0.55, flare: float = 0.27) -> np.ndarray:
     """Zernike phase contrast, relative to an empty field (= 1).
 
     The light that passes the phase ring consists of the undisturbed background (phase
     ``phi0``) and, because the ring has a finite width, of a low-pass version of the object
-    itself.  Its interference with the diffracted light gives thin processes dark on grey,
-    thick bodies bright inside a dark margin, and a bright halo around both.
+    itself.  Its interference with the diffracted light gives cells grey on a lighter
+    background, paler towards the middle of thick bodies.
+
+    ``bulk`` is the phase of whole cells.  What they diffract into the ring returns as the
+    bright halo that hugs them; ``glow`` adds sources that make it lopsided.
 
     ``detail`` holds small dense inclusions (organelles, nucleoli, varicosities; rad).  They
     diffract out of the ring whatever they are embedded in, so they stay dark with a faint
@@ -310,15 +347,11 @@ def phase_contrast(phi: np.ndarray, absorb: np.ndarray, detail: np.ndarray, halo
     h, w = phi.shape
     wave = np.empty((h, w, 2), np.float32)
     _wave(phi, absorb, wave)
-    share = np.float32(0.70)
-    direct = share * _wide_blur(wave, halo_px)
-    direct[..., 0] += (1.0 - share) * np.float32(math.cos(phi0))
-    direct[..., 1] += (1.0 - share) * np.float32(math.sin(phi0))
-    out = np.empty((h, w), np.float32)
-    _interfere(wave, direct, float(ring_t), out)
-    fine = detail - 0.72 * cv2.GaussianBlur(detail, (0, 0), 0.30 * halo_px)
-    out = flare + (1.0 - flare) * out
-    return out * np.exp(np.float32(-1.9) * fine)
+    share = 0.70
+    spread = 0.30 * halo_px
+    around = _wide_blur(detail, spread) if spread > 4.0 else cv2.GaussianBlur(detail, (0, 0), spread)
+    return _develop(wave, _wide_blur(wave, halo_px), detail, around, bulk, _wide_blur(bulk + glow, 0.40 * halo_px),
+                    ring_t, share, (1.0 - share) * math.cos(phi0), (1.0 - share) * math.sin(phi0), flare)
 
 
 def widefield_haze(img: np.ndarray, near: float, wide: float, scale: float) -> np.ndarray:

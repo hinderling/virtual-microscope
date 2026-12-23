@@ -46,14 +46,15 @@ class Microglia:
         self.wander = SmoothNoise(self.rng, n, 3.5, 0.55)
         self.pace = SmoothNoise(self.rng, n, 5.0, 0.35)
         self.shape = SmoothNoise(self.rng, (n, 2, 5), 3.2)
-        self.ruffle = SmoothNoise(self.rng, (n, 2, 6), 1.1)
+        self.ruffle = SmoothNoise(self.rng, (n, 2, 9), 1.6)
         # A few short processes that swell, swing and are drawn in again
         self.arm_ang = self.rng.uniform(0.7, 2.6, (n, 4)) * np.array([1.0, -1.0, 1.0, -1.0])
         self.arm = SmoothNoise(self.rng, (n, 2, 4), 5.0)
-        k = 34
+        k = 74
         self.gran = SmoothNoise(self.rng, (n, 2, k), 1.2)
         self.gran_home = self.rng.uniform(-1.0, 1.0, (n, 2, k))
-        self.gran_r = 0.40 * np.exp(self.rng.normal(0.0, 0.35, (n, k)))
+        self.gran_r = 0.30 * np.exp(self.rng.normal(0.0, 0.42, (n, k)))
+        self.gran_w = np.where(self.rng.random((n, k)) < 0.8, 1.7, -1.1)      # phagosomes: some dark, some clear
 
     def step(self, h: float, soma_xy: np.ndarray, soma_r: np.ndarray, debris: "Debris") -> None:
         for s in (self.wander, self.pace, self.shape, self.ruffle, self.arm, self.gran):
@@ -110,13 +111,15 @@ class Microglia:
         for m in range(5):
             r = r + (0.13 / (m + 1.4)) * (s[0, m] * np.cos((m + 2) * a) + s[1, m] * np.sin((m + 2) * a))
         body = 0.34 + 0.40 * r + 0.10 * np.cos(2.0 * a) * (0.4 + fast)
-        for m in range(6):
-            r = r + (0.006 + 0.020 * front) * (u[0, m] * np.cos((m + 6) * a) + u[1, m] * np.sin((m + 6) * a))
+        for m in range(9):
+            fold = u[0, m] * np.cos((m + 5) * a) + u[1, m] * np.sin((m + 5) * a)
+            r = r + (0.016 + 0.026 * front) * fold
+            body = body + 0.011 * fold
         for m in range(4):
             q = self.arm.value[i]
             d = _wrap(a - self.arm_ang[i, m] - 0.4 * q[0, m])
             size = 0.5 + 0.5 * math.tanh(1.5 * q[1, m])
-            r = r + size * (0.55 * np.exp(-0.5 * (d / 0.17) ** 2) + 0.14 * np.exp(-0.5 * (d / 0.45) ** 2))
+            r = r + size * (0.62 * np.exp(-np.abs(d / 0.13) ** 1.3) + 0.12 * np.exp(-0.5 * (d / 0.40) ** 2))
         r = np.maximum(0.45, r)
         return self.r[i] * r, self.r[i] * np.minimum(body, 0.94 * r)
 

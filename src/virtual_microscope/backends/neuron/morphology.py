@@ -98,8 +98,8 @@ def _grow_dendrites(rng, sx, sy, sr, p_cell, p_ang, p_rad, p_budget, p_branch, l
         theta[nc] = p_ang[i]
         X[nc, 0] = sx[c] + 0.30 * sr[c] * math.cos(p_ang[i])
         Y[nc, 0] = sy[c] + 0.30 * sr[c] * math.sin(p_ang[i])
-        # The dendrite widens towards the soma (the hillock is part of the cell body)
-        R[nc, 0] = p_rad[i] + 0.26 * sr[c]
+        # The cell body runs out into a thick dendrite, a thin one just leaves it
+        R[nc, 0] = p_rad[i] + min(0.25, max(0.02, 0.105 * (p_rad[i] - 0.55))) * sr[c]
         S[nc, 0] = 0.30 * sr[c]
         target[nc] = p_rad[i]
         budget[nc] = p_budget[i]
@@ -159,8 +159,8 @@ def _grow_dendrites(rng, sx, sy, sr, p_cell, p_ang, p_rad, p_budget, p_branch, l
             x += ds * math.cos(th)
             y += ds * math.sin(th)
             theta[c] = th
-            target[c] = max(0.52, target[c] * math.exp(-ds / 260.0))
-            ease = 0.17 if order[c] == 0 and k < 24 else 0.34
+            target[c] = max(0.40, target[c] * math.exp(-ds / 190.0))
+            ease = 0.13 if order[c] == 0 else 0.30
             X[c, k + 1], Y[c, k + 1] = x, y
             R[c, k + 1] = R[c, k] + ease * (target[c] - R[c, k])
             S[c, k + 1] = S[c, k] + ds
@@ -171,8 +171,8 @@ def _grow_dendrites(rng, sx, sy, sr, p_cell, p_ang, p_rad, p_budget, p_branch, l
                 active[c] = False
                 continue
 
-            p = pb[c] * math.exp(-S[c, k] / 170.0) * ds
-            if since[c] > 15.0 and S[c, k] > sr[ci] + 9.0 and target[c] > 0.66 and nc < max_chains and budget[c] > 26.0 and rng.random() < p:
+            p = pb[c] * math.exp(-S[c, k] / 260.0) * ds
+            if since[c] > 12.0 and S[c, k] > sr[ci] + 9.0 and target[c] > 0.52 and nc < max_chains and budget[c] > 22.0 and rng.random() < p:
                 share = 0.30 + 0.22 * rng.random()
                 side = 1.0 if rng.random() < 0.5 else -1.0
                 spread = 0.62 + 0.42 * rng.random()
@@ -182,15 +182,15 @@ def _grow_dendrites(rng, sx, sy, sr, p_cell, p_ang, p_rad, p_budget, p_branch, l
                 par_c[m], par_k[m] = c, k + 1
                 theta[m] = th + side * spread * (1.0 - 0.6 * share)
                 theta[c] = th - side * spread * share * 0.85
-                target[m] = max(0.54, target[c] * share ** (2.0 / 3.0) * 1.08)
-                target[c] = max(0.54, target[c] * (1.0 - share) ** (2.0 / 3.0) * 1.04)
+                target[m] = max(0.42, target[c] * share ** (2.0 / 3.0) * 1.08)
+                target[c] = max(0.42, target[c] * (1.0 - share) ** (2.0 / 3.0) * 1.04)
                 X[m, 0], Y[m, 0] = x, y
                 R[m, 0] = target[m] * 1.15
                 S[m, 0] = S[c, k + 1]
                 n[m] = 1
                 order[m] = order[c] + 1
-                budget[m] = budget[c] * (0.45 + 0.6 * rng.random())
-                pb[m] = pb[c] * 0.86
+                budget[m] = budget[c] * (0.55 + 0.5 * rng.random())
+                pb[m] = pb[c] * 0.92
                 since[c] = since[m] = 0.0
                 # Both daughters bend back towards the old direction, never quite straight
                 kappa[c] = side * (0.004 + 0.008 * rng.random())
@@ -413,9 +413,13 @@ def grow_culture(rng, somata: list[dict], size: float, *, n_through: int) -> Net
         r = R[c, :m].copy()
         interneuron = somata[int(cell[c])]["inhibitory"]
         # Calibre is never constant: gentle swellings (mitochondria), beaded in interneurons
-        swell = (0.20 if interneuron else 0.10) * _coloured(rng, m, 3.4 if interneuron else 4.6)
+        swell = (0.27 if interneuron else 0.17) * _coloured(rng, m, 3.4 if interneuron else 5.0)
         swell[1:-1] = 0.25 * (swell[:-2] + swell[2:]) + 0.5 * swell[1:-1]
-        r *= 1.0 + swell * (1.0 - 0.6 * np.exp(-S[c, :m] / 30.0))
+        swell += 0.07 * _coloured(rng, m, 1.7)           # the outline is never quite smooth
+        r *= np.maximum(0.6, 1.0 + swell * (1.0 - 0.5 * np.exp(-S[c, :m] / 30.0)))
+        if pc[c] < 0:                                     # the membrane sweeps from the cell body into the dendrite
+            q, sb = float(r[min(m - 1, 14)]), sr[int(cell[c])]
+            r += (0.04 + 0.035 * q) * sb * np.exp(-np.maximum(0.0, S[c, :m] - 0.80 * sb) / (0.30 * sb + 1.6 * q))
         tail = min(6, m)
         r[-tail:] *= np.linspace(1.0, 0.3, tail)
         chains.append((xy[:, 0], xy[:, 1], r, S[c, :m].copy(), DENDRITE, int(cell[c]), int(pc[c]), int(pk[c]), None))
@@ -523,22 +527,22 @@ def _decorate_spines(rng, somata, dend, c0) -> dict:
     for i, (x, _, _, s, _, ci, *_rest) in enumerate(dend):
         m = len(x)
         # Pyramidal dendrites are spiny; GABAergic interneurons are nearly smooth
-        density = 0.035 if somata[ci]["inhibitory"] else 0.30
+        density = 0.03 if somata[ci]["inhibitory"] else 0.26
         ds = DS_DENDRITE
         # Spines come in patches rather than evenly spaced
         local = density * ds * np.exp(0.8 * _coloured(rng, m, 6.0) - 0.3)
-        local *= np.clip((s - somata[ci]["r"] - 7.0) / 22.0, 0.0, 1.0)
+        local *= np.clip((s - somata[ci]["r"] - 6.0) / 18.0, 0.0, 1.0)
         for k in np.flatnonzero(rng.random(m) < local):
             if k >= m - 2:
                 continue
             u = rng.random()
-            t = 0 if u < 0.40 else 1 if u < 0.74 else 2 if u < 0.92 else 3
+            t = 0 if u < 0.38 else 1 if u < 0.70 else 2 if u < 0.88 else 3
             node.append(c0[i] + k)
             frac.append(rng.random())
             side.append(1.0 if rng.random() < 0.5 else -1.0)
-            lo, hi = ((0.7, 1.6), (0.9, 2.3), (0.2, 0.6), (2.6, 5.6))[t]
+            lo, hi = ((1.0, 2.4), (1.2, 3.2), (0.3, 0.8), (3.0, 7.0))[t]
             length.append(rng.uniform(lo, hi) * math.exp(rng.normal(0.0, 0.25)))
-            head.append(float((0.56, 0.36, 0.50, 0.20)[t] * math.exp(rng.normal(0.0, 0.32))))
+            head.append(float(min(0.80, (0.60, 0.38, 0.54, 0.22)[t] * math.exp(rng.normal(0.0, 0.26)))))
             lean.append(rng.normal(0.0, 0.42))
             kind.append(t)
     f = lambda a, d=np.float64: np.array(a, dtype=d)

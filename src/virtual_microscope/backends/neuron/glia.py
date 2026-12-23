@@ -54,8 +54,8 @@ def _sheet(thick, lipo, cell, cx, cy, ca, sa, asp, size, wx, wy, hole, tiles, re
             t = 0.42 + 1.25 * body + 0.10 * patch + (0.10 + 0.10 * body) * mott
             t += 0.12 * fib * min(1.0, max(0.0, 0.55 + 0.6 * patch)) * (1.0 - 0.6 * body)
             # Ragged margin: a step over the neighbour's lamella, only partly in evidence
-            vis = min(1.0, max(0.0, 0.45 + 0.75 * patch))
-            t += vis * (0.30 * math.exp(-0.5 * (e / 1.1) ** 2) - 0.24 * math.exp(-0.5 * ((e - 3.4) / 1.7) ** 2))
+            vis = min(1.0, max(0.15, 0.62 + 0.70 * patch))
+            t += vis * (0.52 * math.exp(-0.5 * (e / 1.0) ** 2) - 0.36 * math.exp(-0.5 * ((e - 3.4) / 1.7) ** 2))
             if hole[y, x] < 0.0:                             # bare glass
                 h = -hole[y, x]
                 f = max(0.0, 1.0 - h / 9.0)
