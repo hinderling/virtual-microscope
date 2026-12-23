@@ -619,7 +619,7 @@ class Epithelium:
             self.nuc[q] -= rel
             self.tex[q] += rel                                      # the cytoplasm stays where it is
             # Every organelle stays where it is and belongs to the half that contains it ...
-            mine = (spot @ np.array([c, s])) * side > 0.0
+            mine = (spot[:, 0] * c + spot[:, 1] * s) * side > 0.0
             n = int(mine.sum())
             self.org[q, :n] = spot[mine] - rel
             for name, v in org.items():
@@ -645,7 +645,7 @@ class Epithelium:
         own = 1.0 - np.maximum(self.roundness(k), 0.6 * self.egta)
         for name, i in (("vx", 0), ("vy", 1)):
             v = getattr(self, name)
-            aim = MOTILE * self.polar[k, i] * 0.75 + 0.72 * (c @ v[k]) + self.field[i]
+            aim = MOTILE * self.polar[k, i] * 0.75 + 0.72 * np.einsum("ij,j->i", c, v[k]) + self.field[i]
             v[k] += (aim * own - v[k]) * (1.0 - math.exp(-dt / 6.0))
 
     def _outlines(self, dt: float) -> None:

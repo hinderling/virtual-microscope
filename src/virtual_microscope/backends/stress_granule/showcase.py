@@ -17,7 +17,7 @@ def brightest_neighbourhood(sim, field: float) -> tuple[float, float]:
     d = p[:, None] - p[None]
     d -= np.round(d / (sim.width, sim.height)) * (sim.width, sim.height)
     near = np.exp(-(d ** 2).sum(-1) / (2.0 * (0.4 * field) ** 2))
-    best = int(np.argmax(near @ np.minimum(w, 1.5)))
+    best = int(np.argmax(np.einsum("ij,j->i", near, np.minimum(w, 1.5))))
     x, y = p[best] - (sim.width / 2.0, sim.height / 2.0)
     return float(x), float(y)
 

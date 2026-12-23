@@ -19,8 +19,9 @@ from numba import njit
 from virtual_microscope.pipeline.image_utils import fast_blur
 
 from .cells import CELL, F_H, F_NUC, PAD, Cells, fill, smooth_noise
-from .network import (C, CALIBER, CELLID, DROPLET, FADE, KIND, MITO, NK, P, PB, R, SIZE, TEX, X, Y, Z,
-                      Network, tangent)
+from .network import (
+    C, CALIBER, DROPLET, FADE, KIND, MITO, NK, P, PB, R, SIZE, TEX, X, Y, Z, Network, tangent,
+)
 
 FOCUS = 4.0             # height of the focal plane when the stage says 0: the flat periphery is sharp
 UM = 6.0                # px per um

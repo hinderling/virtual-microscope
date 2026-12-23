@@ -28,7 +28,6 @@ import cv2
 import numpy as np
 
 from virtual_microscope.base import SimBase
-from virtual_microscope.pipeline.image_utils import fast_blur
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField

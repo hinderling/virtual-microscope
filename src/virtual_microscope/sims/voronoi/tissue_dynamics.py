@@ -1700,7 +1700,7 @@ class DynamicVoronoiSim(VoronoiSim):
                         d_near = d_row[near]
                         cw = self._smoothstep_down(d_near, r_opp, r_opp_full)
                         vecs = -diff[m_idx, near] / np.maximum(d_near[:, None], 1e-6)
-                        dots = vecs @ vecs.T
+                        dots = np.einsum("ik,jk->ij", vecs, vecs)     # small BLAS products can crash on Macs
                         opp_mat = (cw[:, None] * cw[None, :]) * self._smoothstep_up(-dots, 0.10, 0.60)
                         np.fill_diagonal(opp_mat, 0.0)
                         s_opp[m_idx] = float(opp_mat.max())

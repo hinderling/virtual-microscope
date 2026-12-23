@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import math
 
-import cv2
 import numpy as np
 from numba import njit
 
@@ -151,56 +150,6 @@ def _sway(x: np.ndarray, v: np.ndarray, tau, dt: float, rng: np.random.Generator
     s = 2.0 * float(dt) / np.atleast_1d(np.asarray(tau, dtype=np.float64))
     m = s.size
     _swing(x.reshape(-1, m), v.reshape(-1, m), s, _gauss(rng, x.shape).reshape(-1, m), _gauss(rng, x.shape).reshape(-1, m))
-
-
-class CytosolNoise:
-    """Cytoplasmic texture that churns in place instead of being carried around.
-
-    Every step the periodic (fine, coarse) tiles decay a little and receive a randomly
-    shifted, randomly signed copy of themselves.  Statistics stay constant while each
-    spot performs its own random walk; fine structure is renewed faster, as in diffusion.
-    """
-
-    TAU = 10.0, 36.0
-
-    def __init__(self, tiles: tuple[np.ndarray, np.ndarray], world_px: float, seed: int):
-        self.base = tiles
-        self.now = tiles
-        self.world_px = float(world_px)
-        self.rng = np.random.default_rng(int(seed) * 6007 + 31)
-        self._scaled: tuple | None = None
-        self._chromatin: tuple | None = None
-
-    def step(self, dt: float) -> None:
-        if dt <= 0.0:
-            return
-        new = []
-        for tile, base, tau in zip(self.now, self.base, self.TAU):
-            a = math.exp(-dt / tau)
-            dy, dx = self.rng.integers(0, base.shape[0], 2)
-            sign = 1.0 if self.rng.random() < 0.5 else -1.0
-            kick = np.roll(base, (int(dy), int(dx)), (0, 1))
-            new.append(cv2.addWeighted(tile, a, kick, sign * math.sqrt(1.0 - a * a), 0.0))
-        self.now = tuple(new)
-
-    def chromatin(self, scale: float) -> np.ndarray:
-        """Static texture for nuclei: chromatin is far less mobile than the cytosol."""
-        if self._chromatin is None or self._chromatin[0] != scale:
-            n = max(16, int(round(self.world_px * scale)))
-            mix = 0.45 * self.base[0] + 0.89 * self.base[1]
-            self._chromatin = (scale, cv2.resize(mix, (n, n), interpolation=cv2.INTER_AREA if n < len(mix) else cv2.INTER_LINEAR))
-        return self._chromatin[1]
-
-    def at(self, scale: float) -> tuple[np.ndarray, np.ndarray]:
-        """Current tiles resampled to ``scale`` output px per world px."""
-        now, cached = self.now, self._scaled
-        if cached is not None and cached[0] is now and cached[1] == scale:
-            return cached[2]
-        n = max(16, int(round(self.world_px * scale)))
-        interp = cv2.INTER_AREA if n < now[0].shape[0] else cv2.INTER_LINEAR
-        out = tuple(cv2.resize(a, (n, n), interpolation=interp) for a in now)
-        self._scaled = (now, scale, out)
-        return out
 
 
 # ── Mechanics ────────────────────────────────────────────────────────────────
@@ -329,44 +278,6 @@ def relax_particles(px, py, pr, weight, mobility, tall, parent, sister, peel, n_
             py[a] += mu * mobility[a] * fy[a]
 
 
-@njit(cache=True)
-def cell_extents(idx, px, py, w, r, cut, mh, bulge, out):
-    """Distance from each listed cell's centre to its outline in ``N_DIR`` directions."""
-    n = px.shape[0]
-    for m in range(idx.shape[0]):
-        i = idx[m]
-        for k in range(N_DIR):
-            out[m, k] = cut[i]
-        for j in range(n):
-            if j == i:
-                continue
-            dx = px[j] - px[i]
-            dy = py[j] - py[i]
-            d2 = dx * dx + dy * dy
-            if d2 > 150.0 * 150.0:
-                continue
-            q = w[j] - w[i]
-            num = d2 - q * q
-            if num <= 0.0:
-                continue
-            rim = r[j] + 1.5
-            for k in range(N_DIR):
-                th = 2.0 * math.pi * k / N_DIR
-                along = dx * math.cos(th) + dy * math.sin(th)
-                den = 2.0 * (q + along)
-                inv = den / num if den > 1e-6 else 0.0
-                # Towards a round neighbour the outline runs up to its circular rim
-                h2 = d2 - along * along
-                arc = 0.0
-                if along > 0.0 and h2 < rim * rim:
-                    arc = 1.0 / max(along - math.sqrt(rim * rim - h2), 1.0)
-                inv = (1.0 - bulge[j]) * inv + bulge[j] * arc
-                if inv > 1e-6:
-                    t = max(1.0 / inv, mh[i] * r[i])
-                    if t < out[m, k]:
-                        out[m, k] = t
-
-
 # ── Raster helpers ───────────────────────────────────────────────────────────
 
 @njit(cache=True, fastmath=True, inline="always")
@@ -432,88 +343,8 @@ def _nucleus(dx, dy, c, s, rx, ry, form, i, tile, scale):
     return math.sqrt(q), rim, tex * min(f32(1.0), f32(2.5) * q)
 
 
-@njit(cache=True, fastmath=True)
-def stamp_granules(out, own, edge, scale, gx, gy, gid, ga, gb, gc, gs, amp, power):
-    """Add small ellipsoidal inclusions at output-pixel positions ``(gx, gy)``.
-
-    Only pixels owned by cell ``gid`` are touched, so granules never leak across a
-    border.  ``ga``/``gb`` are the semi-axes in output pixels.  ``power`` shapes the
-    profile: 0.5 is a crisp hemisphere, 2 a soft vesicle or an out-of-focus body.
-    """
-    H, W = out.shape
-    f32 = np.float32
-    for k in range(gx.shape[0]):
-        if amp[k] <= 0.004:
-            continue
-        a = ga[k] + f32(0.55)
-        b = gb[k] + f32(0.55)
-        # Keep integrated path length when a granule is smaller than a pixel
-        gain = amp[k] * min(f32(1.0), (ga[k] * gb[k]) / (a * b) * f32(1.9))
-        rad = a if a > b else b
-        x0 = max(0, int(math.floor(gx[k] - rad)))
-        x1 = min(W, int(math.ceil(gx[k] + rad)) + 1)
-        y0 = max(0, int(math.floor(gy[k] - rad)))
-        y1 = min(H, int(math.ceil(gy[k] + rad)) + 1)
-        for y in range(y0, y1):
-            dy = f32(y + 0.5) - gy[k]
-            for x in range(x0, x1):
-                if own[y, x] != gid[k]:
-                    continue
-                dx = f32(x + 0.5) - gx[k]
-                u = (dx * gc[k] + dy * gs[k]) / a
-                v = (-dx * gs[k] + dy * gc[k]) / b
-                q = f32(1.0) - u * u - v * v
-                if power[k] != f32(2.0):
-                    q -= f32(0.14) * gs[k] * (u * u - f32(3.0) * v * v) * u
-                if q <= f32(0.0):
-                    continue
-                z = q * q if power[k] == f32(2.0) else q ** power[k]
-                fade = min(f32(1.0), edge[y, x] * f32(0.4))
-                out[y, x] += gain * z * fade
-
-
-
 def _defocus(depth: np.ndarray, focus: float) -> np.ndarray:
     """Blur (0 sharp .. 1 fully soft) of a body at ``depth`` when focused ``focus`` um off-centre."""
     return np.clip(np.abs(depth - focus / DEPTH_UM), 0.0, 1.2) ** 1.5
 
 
-def granule_args(cx, cy, g, ang, amp, gid, ox, oy, scale, focus=0.0):
-    """Flatten world-space granules into ``stamp_granules`` arguments."""
-    f32 = np.float32
-    wide = 1.0 + 0.5 * _defocus(g[..., 5], focus)
-    return tuple(
-        np.ascontiguousarray(a, dtype=d).ravel() for a, d in (
-            ((cx - ox) * scale, f32), ((cy - oy) * scale, f32), (gid, np.int32),
-            (g[..., 2] * wide * scale, f32), (g[..., 3] * wide * scale, f32),
-            (np.cos(ang), f32), (np.sin(ang), f32), (amp / wide ** 2, f32),
-            (np.full(amp.shape, 2.0), f32),
-        )
-    )
-
-
-def nucleoli_args(nucl, nx, ny, rot, nrx, nry, vis, gid, ox, oy, scale, focus=0.0):
-    """Flatten nucleoli of nuclei ``(nx, ny, rot, nrx, nry)`` into stamp arguments.
-
-    Out of the focal plane a nucleolus gets wider, softer and fainter while its
-    integrated optical path is conserved.
-    """
-    f32 = np.float32
-    c, s = np.cos(rot)[:, None], np.sin(rot)[:, None]
-    u, v = nucl[..., 0] * nrx[:, None], nucl[..., 1] * nry[:, None]
-    blur = _defocus(nucl[..., 3], focus)
-    wide = 1.0 + 0.55 * blur
-    power = 0.5 + 1.6 * blur
-    # Radii are stored relative to the cell; nuclei are ~0.37 of it
-    rad = nucl[..., 2] * (nrx / 0.37)[:, None] * scale * wide
-    amp = np.where(nucl[..., 2] > 0.0, vis[:, None], 0.0) * (power + 1.0) / (1.5 * wide ** 2)
-    ids = np.broadcast_to(np.asarray(gid)[:, None], amp.shape)
-    ang = rot[:, None] + nucl[..., 5]
-    return tuple(
-        np.ascontiguousarray(a, dtype=d).ravel() for a, d in (
-            ((nx[:, None] + u * c - v * s - ox) * scale, f32),
-            ((ny[:, None] + u * s + v * c - oy) * scale, f32),
-            (ids, np.int32), (rad, f32), (nucl[..., 4] * rad, f32),
-            (np.cos(ang), f32), (np.sin(ang), f32), (amp, f32), (power, f32),
-        )
-    )

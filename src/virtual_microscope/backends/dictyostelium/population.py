@@ -558,7 +558,7 @@ class Population:
         others = np.array([(b.x, b.y) for b in self.aggregates.values() if b is not a]).reshape(-1, 2) - (a.mx, a.my)
         cost, a.heading = np.inf, base
         for guess in base + self.rng.normal(0, 0.8, 12):
-            along = np.clip(others @ (np.cos(guess), np.sin(guess)), 0.0, 220.0)
+            along = np.clip(others[:, 0] * np.cos(guess) + others[:, 1] * np.sin(guess), 0.0, 220.0)
             gap = np.hypot(others[:, 0] - along * np.cos(guess), others[:, 1] - along * np.sin(guess))
             c = float(np.sum(np.clip(1.0 - gap / 80.0, 0.0, 1.0))) + 0.15 * abs(guess - base)
             if c < cost:

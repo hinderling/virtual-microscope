@@ -1150,7 +1150,7 @@ class WellPlateBridge(SimulationBridge):
         except Exception:
             mag = float(getattr(sim, "current_objectiv", 10))
         # Standard virtual-microscope turret: 10x=512, 20x=256, 40x=128, 100x=64
-        fov_map = {10: 512.0, 20: 256.0, 40: 128.0, 100: 64.0}
+        fov_map = {10: 512.0, 20: 256.0, 40: 128.0, 100: 64.0, **getattr(sim, "_FOV_MAP", {})}
         world_px_um = float(getattr(sim, "world_pixel_size_um", 1.0))
         if int(round(mag)) in fov_map:
             return fov_map[int(round(mag))] * world_px_um

@@ -278,7 +278,12 @@ class SimulationBridge:
             self._next_pixel_mask = None
         # Analog gain: amplifies signal AND noise (electronic amplification).
         if gain != 1.0:
-            img = np.clip(img.astype(np.float32) * gain, 0, 255).astype(np.uint8)
+            # Saturate at the full well of the frame's own type: plate reader wells are uint16.
+            if np.issubdtype(img.dtype, np.integer):
+                top = np.iinfo(img.dtype).max
+                img = np.clip(img.astype(np.float32) * gain, 0, top).astype(img.dtype)
+            else:
+                img = img * float(gain)
 
         # Pixel-uncertainty / sparse-scanning support (Ye 2025, Jackson
         # 2009, Kandel 2023). When pixel_mask is provided, unselected
@@ -667,7 +672,7 @@ class SimulationBridge:
                 h = getattr(sim, 'height', getattr(sim, 'world_size', 512))
             else:
                 h, w = self._default_viewport
-            self._slm_processor = SLMProcessor(w, h)
+            self._slm_processor = SLMProcessor(w, h, fov_map=getattr(sim, "_FOV_MAP", None))
         return self._slm_processor
 
     def set_slm_mask(self, mask: Optional[np.ndarray]) -> None:
@@ -696,18 +701,16 @@ class SimulationBridge:
                 viewport_height=vh,
             )
 
-        # Backward compat: propagate to sim._stim_mask. Prefer the sim's
-        # own _handle_mask() if it has one (e.g. reaction_diffusion downsamples to a
-        # coarse PDE grid, otherwise step_autonomous() blows up with a
-        # shape-mismatch broadcast error). Fall back to raw_mask for
-        # backends that just want the world-resolution mask as-is.
+        # Hand the pattern to the sim's own _handle_mask() in camera space, exactly as
+        # snap_frame(mask=...) does, so that both ways light the same place.  Sims without
+        # that hook get the pattern projected onto the world.
         if mask is None:
             if hasattr(self._sim, '_stim_mask'):
                 self._sim._stim_mask = None
         else:
             handler = getattr(self._sim, '_handle_mask', None)
             if callable(handler):
-                handler(self.slm_processor.raw_mask)
+                handler(mask)
             elif hasattr(self._sim, '_stim_mask'):
                 self._sim._stim_mask = self.slm_processor.raw_mask
 

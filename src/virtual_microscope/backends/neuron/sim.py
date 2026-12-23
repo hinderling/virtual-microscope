@@ -461,7 +461,6 @@ class NeuronSim(SimBase):
         self._spikes = np.zeros((n, dyn.HISTORY))
         self._ca, self._g = z(), z()
         self._lit, self._pulse = z(), z()                    # ChR2: light on the soma, rest of a flash (s)
-        self._mask_is_view = False
         self._last_spike = np.full(n, -100.0)
         self._inh = np.array([float(s["inhibitory"]) for s in self._somata])
         self._head = 0
@@ -639,14 +638,6 @@ class NeuronSim(SimBase):
             if self._drug_name is not None and not self._drug_washing:
                 self.remove_drug()
 
-    def snap_frame(self, mask=None, exposure=50.0, intensity=1.0, **kwargs) -> np.ndarray:
-        # A mask handed over with a snap is in camera pixels, one from the SLM device in world pixels
-        self._mask_is_view = True
-        try:
-            return super().snap_frame(mask=mask, exposure=exposure, intensity=intensity, **kwargs)
-        finally:
-            self._mask_is_view = False
-
     def _handle_mask(self, mask) -> None:
         """Blue light on ChR2: lit neurons are depolarised for as long as the light stays on.
 
@@ -661,7 +652,7 @@ class NeuronSim(SimBase):
         lit = np.zeros(self._n_all)
         self._slm_mask = None
         if m.any():
-            whole = m.shape == (self.height, self.width) and not self._mask_is_view
+            whole = m.shape == (self.height, self.width) != (self.viewport_height, self.viewport_width)
             self._slm_mask = world = m > 0 if whole else self._map_slm_to_world(m > 0)
             for i, d in enumerate(self.neurons):
                 x, y, r = int(round(d["soma_x"])), int(round(d["soma_y"])), max(3, int(0.75 * d["soma_r"]))

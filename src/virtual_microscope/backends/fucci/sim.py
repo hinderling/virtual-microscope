@@ -25,7 +25,7 @@ import cv2
 import numpy as np
 
 from virtual_microscope.backends.fucci import raster as rs
-from virtual_microscope.backends.fucci.culture import G1, G2, M, S, Culture, ramp
+from virtual_microscope.backends.fucci.culture import G1, G2, M, S, Culture
 from virtual_microscope.backends.fucci.litter import Litter, light_path, noise_pool
 from virtual_microscope.backends.fucci.render import View
 from virtual_microscope.backends.fucci.texture import Textures

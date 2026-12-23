@@ -30,7 +30,8 @@ class SLMProcessor:
 
     def __init__(self, world_width: int, world_height: int,
                  decay_rate: float = 0.1,
-                 illumination_multiply: bool = False):
+                 illumination_multiply: bool = False,
+                 fov_map: dict | None = None):
         """
         Args:
             world_width: Simulation world width in pixels.
@@ -38,7 +39,11 @@ class SLMProcessor:
             decay_rate: Exponential decay rate (per second). 0 = no decay.
             illumination_multiply: If True, ``apply_illumination()`` multiplies
                 the SLM pattern onto the rendered image (spatial filter mode).
+            fov_map: Field of view in world pixels per objective, where the
+                simulation differs from the standard turret.
         """
+        if fov_map:
+            self._FOV_MAP = {**type(self)._FOV_MAP, **fov_map}
         self.world_width = world_width
         self.world_height = world_height
         self.decay_rate = decay_rate

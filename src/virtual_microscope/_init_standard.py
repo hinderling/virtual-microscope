@@ -80,7 +80,8 @@ def _install_pixel_size(core: UniMMCore, sim=None, *, bridge=None) -> None:
     """Install getPixelSizeUm() returning correct um/camera-px for current objective.
 
     Camera always outputs 512x512 px regardless of objective.
-    FOV in world px: 10x=512, 20x=256, 40x=128, 100x=64.
+    Standard FOV in world px: 10x=512, 20x=256, 40x=128, 100x=64.  A simulation
+    whose ``_FOV_MAP`` differs (mito, blood_smear) is measured with its own.
 
     Uses the label-aware mapping ``_OBJ_LABEL_FACTORS`` (falling back to
     ``_OBJ_STATE_FACTORS`` if the objective label is unknown).  When
@@ -97,6 +98,9 @@ def _install_pixel_size(core: UniMMCore, sim=None, *, bridge=None) -> None:
         try:
             label = core.getStateLabel("Objective")
             if label in _OBJ_LABEL_FACTORS:
+                fov = getattr(target, "_FOV_MAP", {}).get(int(label[:-1]))
+                if fov is not None:
+                    return world_px_um * float(fov) / float(getattr(target, "viewport_width", 512))
                 return world_px_um / _OBJ_LABEL_FACTORS[label]
             obj_state = core.getState("Objective")
             return world_px_um / _OBJ_STATE_FACTORS.get(obj_state, 1)

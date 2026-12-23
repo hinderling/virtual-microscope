@@ -21,7 +21,7 @@ import numpy as np
 
 from virtual_microscope.backends.stress_granule import render as rd
 from virtual_microscope.backends.stress_granule.cells import (
-    AREA, CX, CY, GRID, NG, NRX, NRY, NX, NY, PERIM, SUBSTEP, WIN, Culture, depth_map,
+    AREA, CX, CY, GRID, NRX, NRY, NX, NY, PERIM, SUBSTEP, WIN, Culture, depth_map,
 )
 from virtual_microscope.backends.stress_granule.dirt import Dirt
 from virtual_microscope.backends.stress_granule.granules import (

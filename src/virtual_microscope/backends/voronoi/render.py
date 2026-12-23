@@ -19,7 +19,9 @@ import numpy as np
 from virtual_microscope.backends.voronoi import kernels as kn
 from virtual_microscope.backends.voronoi.mechanics import ELL, PATCH
 from virtual_microscope.backends.voronoi.tissue import (
-    ANAPHASE, DROPLET, ENDOSOME, GRANULE, MITO, N_ANG, N_CHR, N_NUCL, N_ORG, SHRINK, Epithelium, LivingNoise, smooth)
+    ANAPHASE, DROPLET, ENDOSOME, GRANULE, MITO, N_ANG, N_ORG, SHRINK, Epithelium, LivingNoise,
+    smooth,
+)
 from virtual_microscope.pipeline.image_utils import fast_blur
 
 TILE = 256

@@ -33,7 +33,6 @@ import cv2
 import numpy as np
 
 from virtual_microscope.base import SimBase
-from virtual_microscope.pipeline.image_utils import fast_blur
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
@@ -41,7 +40,7 @@ from .cells import Cells
 from .optics import FastPipeline
 from .network import (C, CELLID, E_BREAK, E_CURL, E_FIS, E_FUS, E_MASS, E_MOVE, E_PSI, E_SHORT, ENV_REST,
                       KIND, MITO, P, R, SUBSTEP, X, Y, Network)
-from .render import FOCUS, UM, Painter, View
+from .render import UM, Painter, View
 
 # Drugs.  "psi" is the membrane potential they leave, "curl" how far pieces coil up, "short" how far
 # tubules shorten, "break" how easily necks go through to the end.

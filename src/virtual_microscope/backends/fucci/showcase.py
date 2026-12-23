@@ -12,8 +12,6 @@ from virtual_microscope._showcase_utils import snap_channel, to_gray
 #   SYTOX-Blue     (474 nm): vivid electric royal-blue (permeabilized apoptotic pyknotic nuclei)
 _MCHERRY_LUT = np.array([248.0, 44.0, 14.0], dtype=np.float32) / 255.0
 _MVENUS_LUT = np.array([48.0, 226.0, 42.0], dtype=np.float32) / 255.0
-_H2B_MONO_LUT = np.array([76.0, 224.0, 250.0], dtype=np.float32) / 255.0
-_SYTOX_BLUE_LUT = np.array([42.0, 126.0, 255.0], dtype=np.float32) / 255.0
 
 
 def compose_fucci_h2b_rgb(

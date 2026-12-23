@@ -19,9 +19,7 @@ from virtual_microscope.backends import list_backends, load_backend
 
 ALL_BACKENDS = list_backends()
 
-XFAIL_BACKENDS = {
-    "plate_reader": "pre-existing cfg bug — channel device not loadable standalone",
-}
+XFAIL_BACKENDS: dict[str, str] = {}
 
 _OBJECTIVE_LABELS = {0: "10x", 1: "20x", 2: "40x", 3: "100x"}
 

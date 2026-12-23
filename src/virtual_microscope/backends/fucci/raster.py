@@ -11,7 +11,7 @@ import math
 import numpy as np
 from numba import njit
 
-from virtual_microscope.backends.fucci.mechanics import N_RAY, TAU, ray
+from virtual_microscope.backends.fucci.mechanics import N_RAY, ray
 
 
 def _fast(**options):

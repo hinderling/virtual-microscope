@@ -46,7 +46,6 @@ OBJECTIVES: dict[str, float] = {
 }
 
 SENSOR_SIZE = 512
-SLM_SHAPE = (512, 512)
 FIELD_UM = SENSOR_SIZE * OBJECTIVES["10x"]
 
 # (Filter Wheel label, LED label) -> render mode
@@ -448,32 +447,10 @@ class OptoErkSim(ModularOpticsMixin):
         self._deliver_sensor_mask(mask)
 
     def _handle_mask(self, mask: np.ndarray | None) -> None:
-        """Bridge/SLM hook: gated on the CyanStim (LED=BLUE) light path.
-
-        When called from ``SimulationBridge.set_slm_mask``, ``mask`` may be
-        the world-sized ``SLMProcessor.raw_mask``; in that case we retrieve
-        the original sensor-space SLM mask from the bridge so ``slm_affine``
-        remains exact.
-        """
+        """Bridge/SLM hook (camera pixels): gated on the CyanStim (LED=BLUE) light path."""
         if not self.stim_light_on:
             self.population.lit[:] = False
             return
-
-        if mask is not None and mask.shape != (self.sensor_size, self.sensor_size):
-            try:
-                bridge = getattr(self, "_rig_bridge", None)
-                if bridge is None:
-                    import virtual_microscope.engine.simulation_bridge as _bm
-                    bridge = _bm.GLOBAL_BRIDGE
-                if (
-                    bridge is not None
-                    and bridge._sim is self
-                    and bridge._current_slm_mask is not None
-                ):
-                    mask = bridge._current_slm_mask
-            except Exception:
-                pass
-
         self._deliver_sensor_mask(mask)
 
     # ── Device Hooks ────────────────────────────────────────────────────

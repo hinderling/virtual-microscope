@@ -15,7 +15,6 @@ from numba import njit
 TEX_N = 512
 TEX_MASK = TEX_N - 1
 #: wavelength of the band-pass textures in texels (sample with ``16 / wavelength_um``)
-TEX_WAVE = 16.0
 
 # texture indices
 BLOB, GRAIN, FIL, CLOUD, CLUMP = range(5)

@@ -1275,12 +1275,10 @@ class BacteriaSim(SimBase):
     def _handle_mask(self, mask) -> None:
         """Handle SLM mask for chemotaxis + phototaxis."""
         if np.any(mask):
-            m = mask.astype(np.uint8)
-            if m.shape[0] != self.height or m.shape[1] != self.width:
-                m = cv2.resize(m, (self.width, self.height), interpolation=cv2.INTER_NEAREST)
-            self._stim_mask = m
+            world = self._map_slm_to_world(mask)
+            self._stim_mask = world.astype(np.uint8)
             if self._phototaxis_enabled:
-                self._slm_mask = self._map_slm_to_world(mask)
+                self._slm_mask = world
         else:
             self._stim_mask = None
             self._slm_mask = None

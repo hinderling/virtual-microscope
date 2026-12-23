@@ -501,16 +501,16 @@ class WoundHealingSim(DynamicVoronoiSim):
         self._last_slm_ablation_result = res
         return res
 
-    def _handle_mask(self, world_mask: np.ndarray) -> dict:
+    def _handle_mask(self, mask: np.ndarray) -> dict:
         """Bridge hook for SLM updates: fires one laser pulse.
 
         ``setSLMImage`` followed by ``displaySLMImage`` at the same time point counts as one
         pulse; the same mask ablates again after the sample has moved on.
         """
         self._stim_mask = None              # the laser is not an optogenetic stimulus
-        if world_mask is None:
+        if mask is None:
             return self._nothing_ablated()
-        wm = self._as_world_mask(world_mask)
+        wm = self._map_slm_to_world_mask(mask)
         if not wm.any():
             return self._nothing_ablated()
         last = self._last_slm_ablation_mask

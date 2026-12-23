@@ -58,7 +58,7 @@ def psf_table(objective: int, wavelength_um: float, mode: str = "widefield") -> 
     r = np.arange(0, R_MAX, R_STEP)
     bessel = j0(k0 * na * np.outer(r / ppu, rho)) * rho
     z = np.arange(-Z_MAX, Z_MAX + 1e-6, Z_STEP)
-    field = np.exp(1j * (np.outer(z, axial) + sph)) @ bessel.T
+    field = np.einsum("ij,kj->ik", np.exp(1j * (np.outer(z, axial) + sph)), bessel)
     inten = np.abs(field) ** 2
     ring = r * R_STEP * 2 * np.pi
     ring[0] = np.pi * (R_STEP / 2) ** 2
@@ -91,7 +91,7 @@ def _radial_blur(inten: np.ndarray, r: np.ndarray, sigma: float) -> np.ndarray:
     kern = np.exp(-(r[:, None] - r[None, :]) ** 2 / (2 * s2)) * ive(0, np.outer(r, r) / s2) / s2
     kern *= ring[None, :]
     kern /= np.maximum(kern.sum(1, keepdims=True), 1e-12)
-    return inten @ kern.T
+    return np.einsum("ij,kj->ik", inten, kern)
 
 
 @njit(cache=True, nogil=True, fastmath=True)

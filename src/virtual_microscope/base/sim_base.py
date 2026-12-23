@@ -1606,11 +1606,8 @@ class SimBase(ModularOpticsMixin, ABC):
 
     def _map_slm_to_world(self, mask: np.ndarray) -> np.ndarray:
         """Map viewport-space SLM mask to world-coordinate bool array."""
-        obj = self.current_objectiv
-        fov_world = self._FOV_MAP.get(obj, min(512, self.width))
-
-        cx = int(self.camera_offset[0]) + self.viewport_width // 2
-        cy = int(self.camera_offset[1]) + self.viewport_height // 2
+        view = self._viewport_bounds(clamp=True, snap_int=True)     # where the picture is taken
+        fov_world, x0, y0 = int(view.fov_world), int(view.x0), int(view.y0)
 
         mask_fov = cv2.resize(
             mask.astype(np.uint8), (fov_world, fov_world),
@@ -1618,9 +1615,6 @@ class SimBase(ModularOpticsMixin, ABC):
         ).astype(bool)
 
         world_mask = np.zeros((self.height, self.width), dtype=bool)
-        half = fov_world // 2
-        x0 = max(0, min(cx - half, self.width - fov_world))
-        y0 = max(0, min(cy - half, self.height - fov_world))
 
         wx1 = min(self.width, x0 + fov_world)
         wy1 = min(self.height, y0 + fov_world)
@@ -1630,7 +1624,11 @@ class SimBase(ModularOpticsMixin, ABC):
         return world_mask
 
     def _handle_mask(self, mask: np.ndarray) -> None:
-        """Process an SLM / stimulation mask.  Override in subclasses."""
+        """Process an SLM / stimulation mask.  Override in subclasses.
+
+        ``mask`` is always in camera pixels, both on ``snap_frame(mask=...)`` and when the SLM
+        device sets a pattern.  Use :meth:`_map_slm_to_world` to project it onto the sample.
+        """
 
     def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
         """Convert viewport to final output format (BGR → grayscale)."""

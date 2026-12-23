@@ -720,8 +720,8 @@ class VoronoiSim(SimBase):
             if sim_t > 0.0 and hasattr(self, "_warp_omega"):
                 t_shift = 0.22 * np.sin(sim_t * self._warp_omega[None, :])
                 phase = phase + t_shift
-        dx = np.sin(phase + self._warp_px[None, :]) @ self._warp_ax
-        dy = np.sin(phase + self._warp_py[None, :]) @ self._warp_ay
+        dx = np.einsum("ij,j->i", np.sin(phase + self._warp_px[None, :]), self._warp_ax)
+        dy = np.einsum("ij,j->i", np.sin(phase + self._warp_py[None, :]), self._warp_ay)
 
         out = np.empty_like(pts)
         out[:, 0] = np.clip(x + dx * taper, 0.0, self.width - 1.0)

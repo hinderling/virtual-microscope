@@ -43,7 +43,7 @@ class SmoothNoise2D:
 
     def __call__(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
         arg = np.multiply.outer(x, self._k[:, 0]) + np.multiply.outer(y, self._k[:, 1]) + self._ph
-        return np.sin(arg) @ self._amp
+        return np.einsum("...k,k->...", np.sin(arg), self._amp)
 
 
 def smooth_loop(values: np.ndarray, sigma: float) -> np.ndarray:
@@ -316,7 +316,7 @@ def build_layer(
         nrm = inward_normals(cont)
         turn = np.linalg.norm(np.roll(nrm, -2, axis=0) - np.roll(nrm, 2, axis=0), axis=1)
         corner.append(np.clip(smooth_loop(turn, 1.5) / 0.9, 0.0, 1.0))
-        loc = (cont - cont.mean(axis=0)) @ np.array([[ca, -sa], [sa, ca]])
+        loc = np.einsum("ij,jk->ik", cont - cont.mean(axis=0), np.array([[ca, -sa], [sa, ca]]))
         length.append(np.ptp(loc[:, 0]))
         width.append(np.ptp(loc[:, 1]))
 

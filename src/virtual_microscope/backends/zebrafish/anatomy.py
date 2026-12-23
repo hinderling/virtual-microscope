@@ -66,7 +66,6 @@ class Curves:
 
 
 NOTO_X0, NOTO_X1 = 226.0, 886.0
-VENT_X = 566.0
 
 
 def make_curves(rng: np.random.Generator) -> Curves:
