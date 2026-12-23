@@ -1436,7 +1436,8 @@ def _strands_step(c, p, act, net, n, fa, strand, trace, env, near, ox, oy, h, rs
             continue
         s[S_AGE] += h
         rx, ry, d = _nearest(p, n, s[S_X], s[S_Y])
-        ease = 1.0 - math.exp(-h / 1.2)
+        # Roots glide along the membrane; one that draws in fast takes them with it
+        ease = 1.0 - math.exp(-h / (1.2 - 0.95 * min(3.0 * ball, 1.0)))
         if s[S_KIND] == FILO or s[S_DY] == 0.0:
             s[S_RX] += (rx - s[S_RX]) * ease
             s[S_RY] += (ry - s[S_RY]) * ease
