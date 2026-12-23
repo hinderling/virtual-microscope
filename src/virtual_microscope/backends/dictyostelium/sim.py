@@ -21,7 +21,7 @@ import numpy as np
 
 from virtual_microscope.backends.dictyostelium import amoebae as am
 from virtual_microscope.backends.dictyostelium.population import Population
-from virtual_microscope.backends.dictyostelium.render import DictyosteliumRenderer
+from virtual_microscope.backends.dictyostelium.render import DictyosteliumRenderer, digitise
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.image_utils import fast_blur
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
@@ -255,14 +255,43 @@ class DictyosteliumSim(SimBase):
         dt, self._trail_due = self._trail_due, 0.0
         pop = self.population
         C, rear = pop.C, pop.B[:, am.K - 1]
-        slug = C[:, am.C_SLUG]
-        amount = (0.0035 + 0.030 * slug * (pop.rank > 0.45)) * dt * (C[:, am.C_DEAD] < 0.5)
+        alone = (1.0 - C[:, am.C_COAT]) * (C[:, am.C_DEAD] < 0.5)
         lay = np.zeros_like(self._trail)
-        x, y = rear[:, 0], rear[:, 1]
-        ok = (x > 1) & (y > 1) & (x < self.width - 2) & (y < self.height - 2)
-        np.add.at(lay, (y[ok].astype(int), x[ok].astype(int)), amount[ok] * 14.0)
+        self._deposit(lay, rear[:, 0], rear[:, 1], 0.049 * dt * alone)
+        for a in pop.aggregates.values():
+            if a.phase == "slug":
+                self._leave_sheath(lay, a)
         self._trail *= np.exp(-dt / 160.0)
-        self._trail += cv2.GaussianBlur(lay, (0, 0), 1.3)
+        self._trail += cv2.GaussianBlur(lay, (0, 0), 1.1)
+
+    @staticmethod
+    def _deposit(lay, x, y, amount) -> None:
+        h, w = lay.shape
+        ok = (x > 1) & (y > 1) & (x < w - 2) & (y < h - 2)
+        np.add.at(lay, (y[ok].astype(int), x[ok].astype(int)), amount[ok])
+
+    def _leave_sheath(self, lay, a) -> None:
+        """The slime tube collapses behind the slug: two wrinkled edges, a thin film between."""
+        s = a.path[: a.n_path, 2]
+        end = float(s[-1]) - a.length
+        if end <= 0.0 or a.size < 0.9:
+            return
+        start, a.tail = (end if a.tail is None else a.tail), end
+        at = 0.5 * np.arange(np.ceil(start / 0.5), np.ceil(end / 0.5))   # every half micrometre once
+        if len(at) == 0:
+            return
+        x, y = np.interp(at, s, a.path[: a.n_path, 0]), np.interp(at, s, a.path[: a.n_path, 1])
+        tx = np.interp(at + 3.0, s, a.path[: a.n_path, 0]) - np.interp(at - 3.0, s, a.path[: a.n_path, 0])
+        ty = np.interp(at + 3.0, s, a.path[: a.n_path, 1]) - np.interp(at - 3.0, s, a.path[: a.n_path, 1])
+        tn = np.hypot(tx, ty) + 1e-9
+        wide = 0.50 * a.half_width
+        for side in (-1.0, 1.0):
+            off = side * wide * (1.0 + 0.10 * np.sin(0.31 * at + side + a.uid) + 0.06 * np.sin(0.83 * at + 2.0 * a.uid))
+            fold = 0.6 + 0.4 * np.sin(0.19 * at + 2.1 * side + a.uid)
+            self._deposit(lay, x - ty / tn * off, y + tx / tn * off, 12.0 * fold)
+        for k in range(-3, 4):
+            off = wide * 0.28 * k
+            self._deposit(lay, x - ty / tn * off, y + tx / tn * off, 1.0 + 0.7 * np.sin(0.27 * at + 1.7 * k + a.uid))
 
     def trail_map(self) -> np.ndarray:
         return self._trail
@@ -346,11 +375,7 @@ class DictyosteliumSim(SimBase):
                 idx, amp = self._renderer.get_hot_pixels(f.shape)
                 f.reshape(-1)[idx] += amp * gain
         f += offset
-        noise = self._noise_rng.standard_normal(f.shape, dtype=np.float32)
-        f += noise * (read + shot * np.sqrt(np.maximum(f, 0.0)))
-        over = np.maximum(f - 238.0, 0.0)
-        f = np.minimum(f, 238.0) + 16.0 * (1.0 - np.exp(-over / 26.0))
-        return np.clip(f, 0.0, 255.0).astype(np.uint8)
+        return digitise(f, self._noise_rng.standard_normal(f.shape, dtype=np.float32), read, shot)
 
     # ── Ground truth ─────────────────────────────────────────────────────────
 

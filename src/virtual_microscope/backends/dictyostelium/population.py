@@ -26,13 +26,18 @@ H_MAX = 0.1          # longest mechanical sub-step (sim-s)
 # nipple-like tip, a swollen front, a thinning tail.  Cells are spread so that
 # every cross-section is packed equally.
 _SLUG_Q = np.linspace(0.0, 1.0, 101)
-_SLUG_W = ((0.30 + 0.70 * np.sin(0.5 * np.pi * np.clip(_SLUG_Q / 0.30, 0, 1)) ** 1.3)
-           * (1.0 - 0.45 * np.clip((_SLUG_Q - 0.4) / 0.6, 0, 1) ** 1.6))
+_SLUG_W = ((0.36 + 0.64 * np.sin(0.5 * np.pi * np.clip(_SLUG_Q / 0.34, 0, 1)) ** 1.4)
+           * (1.0 - 0.34 * np.clip((_SLUG_Q - 0.4) / 0.6, 0, 1) ** 1.6))
 _SLUG_CDF = np.concatenate([[0.0], np.cumsum(0.5 * (_SLUG_W[1:] ** 2 + _SLUG_W[:-1] ** 2))])
 _SLUG_FILL = float(_SLUG_CDF[-1] / (len(_SLUG_Q) - 1))   # volume relative to a cylinder
 _SLUG_CDF /= _SLUG_CDF[-1]
 _BIN = 8.0           # bin of the cell-density map used to find mounds (µm)
 _CELL_VOLUME = 268.0 # µm³ of a cell with a 4 µm radius
+
+
+def _smooth(x):
+    x = np.clip(x, 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
 
 
 @dataclass
@@ -48,14 +53,29 @@ class Aggregate:
     phase: str = "mound"       # "mound" → "slug"
     ripe: float = 40.0         # age at which the tip forms
     radius: float = 20.0
+    growth: float = 0.0        # cells arriving per second (smoothed)
+    stays: bool = False        # never migrates, only raises a tip
+    aspect: float = 9.0        # slender or stout slug
+    rise: float = 0.0          # 0..1 height of the tip on top of the mound
+    # the smooth dome around the cells of a mound
+    mx: float = 0.0
+    my: float = 0.0
+    shape: np.ndarray | None = None  # xx, xy, yy of the footprint ellipse (um^2)
+    volume: float = 0.0
+    dome: float = 0.0          # 0..1 heap of cells -> closed tissue
+    left: float = 1.0          # share of the mound not yet drawn into the slug
+    turn: float = 0.0          # how far the mound has rotated
+    axis: np.ndarray | None = None   # direction in which the mound stretches into a slug
     # slug only
     heading: float = 0.0
     wander: np.ndarray = field(default_factory=lambda: np.zeros(4))
-    path: np.ndarray | None = None
+    path: np.ndarray | None = None   # x, y, distance crawled by the tip
     n_path: int = 0
     length: float = 100.0
     half_width: float = 15.0
+    size: float = 0.0          # 0..1 grows with the tip, shrinks when it falls apart
     time: float = 0.0
+    tail: float | None = None  # way of the tail, up to here the sheath is laid
 
 
 class Population:
@@ -94,7 +114,7 @@ class Population:
         self.g = int(np.ceil(self.span / self.cell)) + 2
         self._start = np.zeros(self.g * self.g + 1, dtype=np.int64)
         self._idx = np.zeros(n * K, dtype=np.int64)
-        self._sorted = np.zeros((n * K, 5))
+        self._sorted = np.zeros((n * K, 6))
         self._corr = np.zeros((n * K, 7))
         self._press = np.zeros(n)
         self.sense = 20.0
@@ -116,6 +136,8 @@ class Population:
         self.aggregates: dict[int, Aggregate] = {}
         self._next_uid = 1
         self._scan = 0.0
+        self._drawn_in = np.zeros(self.n)
+        self.fading: list[Aggregate] = []
         self._place_lawn()
         self.pacemakers = self._choose_pacemakers(n_pacemakers)
         self.set_periods(periods)
@@ -376,7 +398,9 @@ class Population:
                 a = self.aggregates[uids[0]]
             elif peak > 21.0:
                 a = Aggregate(self._next_uid, float(x[idx].mean()), float(y[idx].mean()))
-                a.ripe = float(self.rng.uniform(34.0, 52.0))
+                a.ripe = float(self.rng.uniform(30.0, 48.0))
+                a.aspect = float(self.rng.uniform(6.5, 12.5))
+                a.stays = bool(self.rng.random() < 0.22)
                 self._next_uid += 1
                 self.aggregates[a.uid] = a
             else:
@@ -386,6 +410,7 @@ class Population:
             r = np.hypot(x[idx] - a.x, y[idx] - a.y)
             near = idx[r < 1.45 * a.radius + 8.0]
             self.agg[near] = a.uid
+            a.growth += (2.0 * (len(near) - a.n) - a.growth) * 0.12
             a.n = len(near)
         # cells that fell off, and mounds that dissolved
         for uid, a in list(self.aggregates.items()):
@@ -396,8 +421,8 @@ class Population:
                 a.n = int((~far).sum())
                 if a.n < 12:
                     self.agg[self.agg == uid] = -1
-                    del self.aggregates[uid]
-            elif len(mine) < 4:
+                    self.fading.append(self.aggregates.pop(uid))
+            elif a.size < 0.02 and a.time > 5.0 or self._out_of_sight(a):
                 self.agg[mine] = -1
                 del self.aggregates[uid]
 
@@ -407,24 +432,82 @@ class Population:
         ease = 1.0 - np.exp(-h * 0.45)
         in_mound = np.zeros(self.n)
         in_slug = np.zeros(self.n)
-        self.angle += 0.16 * h * (0.6 + 0.8 * self.cross)
+        coat = np.zeros(self.n)
+        self._drawn_in = np.zeros(self.n)
+        for a in self.fading:            # swallowed by a bigger neighbour
+            a.dome *= np.exp(-h / 1.5)
+        self.fading = [a for a in self.fading if a.dome > 0.01]
         for a in list(self.aggregates.values()):
             idx = np.flatnonzero(self.agg == a.uid)
-            if len(idx) == 0:
-                continue
             a.age += h
+            if len(idx) == 0:
+                if a.phase == "slug":
+                    self._guide_slug(a, idx, h)
+                continue
             if a.phase == "mound":
                 self._guide_mound(a, idx, h)
                 # a small clump still follows the waves of its bigger neighbours
                 in_mound[idx] = np.clip((a.n - 35) / 90.0, 0.0, 1.0)
-                if a.age > a.ripe and a.n >= 60:
+                # slime and tight junctions turn the heap of cells into a tissue
+                xx, xy, yy = a.shape
+                half, diff = 0.5 * (xx + yy), np.hypot(0.5 * (xx - yy), xy)
+                stretched = np.sqrt((half + diff) / max(half - diff, 1.0))   # long clumps round up first
+                closed = (_smooth((a.n - 28) / 40.0) * _smooth((a.age - 3.0) / 17.0)
+                          * (1.0 - _smooth((stretched - 1.45) / 0.6)))
+                a.dome += (closed - a.dome) * ease
+                q = self._ellipse_radius(a, C[idx, am.C_CX], C[idx, am.C_CY])
+                coat[idx] = closed * (1.0 - _smooth((q - 0.95) / 0.40))    # streams stay cells
+                self._drawn_in[idx] = closed * (1.0 - _smooth((q - 0.72) / 0.28))
+                # A tip rises on top.  Most mounds then stretch into a slug; small ones
+                # and a few others stay where they are.
+                remain = (a.stays and a.n < 260) or a.n < 45
+                tipped = a.n >= 30 and a.age > (60.0 if remain else a.ripe - 8.0)
+                a.rise += (float(tipped) - a.rise) * (1.0 - np.exp(-h / (12.0 if remain else 5.0)))
+                if not remain and a.age > a.ripe and (a.growth < 0.5 or a.age > a.ripe + 28.0):
                     self._start_slug(a, idx)
             else:
+                a.dome += (1.0 - a.dome) * ease
+                a.rise *= np.exp(-h / 6.0)
                 self._guide_slug(a, idx, h)
                 in_mound[idx] = 1.0
                 in_slug[idx] = min(1.0, a.time / 6.0)
+                coat[idx] = 1.0
         C[:, am.C_AGG] += (in_mound - C[:, am.C_AGG]) * ease
         C[:, am.C_SLUG] += (in_slug - C[:, am.C_SLUG]) * ease
+        C[:, am.C_COAT] += (coat - C[:, am.C_COAT]) * (1.0 - np.exp(-h * 0.35))
+        C[:, am.C_BODY] += (self._drawn_in - C[:, am.C_BODY]) * (1.0 - np.exp(-h * 0.7))
+
+    @staticmethod
+    def _ellipse_radius(a: Aggregate, x, y) -> np.ndarray:
+        """Distance from the middle of the mound; 1 = edge of its footprint."""
+        xx, xy, yy = a.shape
+        dx, dy = x - a.mx, y - a.my
+        return np.sqrt(np.maximum((yy * dx * dx - 2.0 * xy * dx * dy + xx * dy * dy) / (xx * yy - xy * xy), 0.0))
+
+    @staticmethod
+    def _lean(a: Aggregate, f: float) -> float:
+        """A mound stretches and leans the way its slug leaves (0..1)."""
+        return _smooth(a.time / 18.0) * (1.0 - 0.5 * a.left) * f
+
+    def domes(self) -> np.ndarray:
+        """Mounds as smooth domes: ``x y ixx ixy iyy height turn uid tip`` (inverse shape matrix)."""
+        rows = []
+        for a in [*self.aggregates.values(), *self.fading]:
+            f = _smooth(a.left / 0.12) * np.cbrt(a.left) if a.phase == "slug" else 1.0
+            if a.shape is None or a.dome < 0.01 or f < 0.02:
+                continue
+            shape, x, y = a.shape * f * f, a.mx, a.my
+            if a.phase == "slug":
+                lean = self._lean(a, f)
+                ex, ey = a.axis
+                shape = shape + 0.9 * lean * a.radius ** 2 * f * np.array([ex * ex, ex * ey, ey * ey])
+                x, y = x + 0.45 * lean * a.radius * ex, y + 0.45 * lean * a.radius * ey
+            xx, xy, yy = shape
+            det = xx * yy - xy * xy
+            flat = np.sqrt(det)
+            height = min(1.5 * a.volume * f ** 3 / (np.pi * flat), 1.05 * np.sqrt(flat)) * a.dome
+            rows.append((x, y, yy / det, -xy / det, xx / det, height, a.turn, a.uid, a.rise))
+        return np.array(rows).reshape(-1, 9)
 
     def _guide_mound(self, a: Aggregate, idx: np.ndarray, h: float) -> None:
         C = self.C
@@ -436,6 +519,19 @@ class Population:
         a.radius += ((volume * 0.66) ** (1 / 3) - a.radius) * slow
         dx, dy = x - a.x, y - a.y
         r = np.hypot(dx, dy) + 1e-6
+        # Footprint: a dome of radius R seen from above has a variance of R^2 / 5
+        w = 1.0 - _smooth((r / a.radius - 1.0) / 0.5) + 1e-3
+        w /= w.sum()
+        cx, cy = float(w @ x), float(w @ y)
+        now = 5.0 * np.array([w @ (x - cx) ** 2, w @ ((x - cx) * (y - cy)), w @ (y - cy) ** 2]) + (4.0, 0.0, 4.0)
+        now = 0.75 * now + 0.25 * 0.5 * (now[0] + now[2]) * np.array([1.0, 0.0, 1.0])   # surface tension
+        if a.shape is None:
+            a.mx, a.my, a.shape, a.volume = cx, cy, now, volume / 0.70
+        a.mx += (cx - a.mx) * slow
+        a.my += (cy - a.my) * slow
+        a.shape = a.shape + (now - a.shape) * slow
+        a.volume += (volume / 0.70 - a.volume) * slow
+        a.turn += 1.9 * a.spin / max(a.radius, 10.0) * h
         # Self-organised vortex: whichever way the cells happen to circle wins
         turn = float(np.mean((dx * C[idx, am.C_VY] - dy * C[idx, am.C_VX]) / r))
         want = np.tanh(3.0 * turn + 1.5 * a.spin)
@@ -452,54 +548,104 @@ class Population:
         a.phase = "slug"
         a.time = 0.0
         volume = _CELL_VOLUME * float(np.sum((self.C[idx, am.C_R0] / 4.0) ** 3)) / 0.70
-        a.half_width = float(np.clip((volume / (np.pi * 0.62 * _SLUG_FILL * 9.0)) ** (1 / 3), 7.0, 24.0))
+        a.half_width = float(np.clip((volume / (np.pi * 0.62 * _SLUG_FILL * a.aspect)) ** (1 / 3), 5.5, 27.0))
         a.length = volume / (np.pi * 0.62 * _SLUG_FILL * a.half_width ** 2)
         # Slugs head for light: a common direction for the dish, with scatter
         base = getattr(self, "_light_side", None)
         if base is None:
             base = self._light_side = float(self.rng.uniform(0, 2 * np.pi))
-        a.heading = base + float(self.rng.normal(0, 0.8))
+        # ... and away from whatever is in the way
+        others = np.array([(b.x, b.y) for b in self.aggregates.values() if b is not a]).reshape(-1, 2) - (a.mx, a.my)
+        cost, a.heading = np.inf, base
+        for guess in base + self.rng.normal(0, 0.8, 12):
+            along = np.clip(others @ (np.cos(guess), np.sin(guess)), 0.0, 220.0)
+            gap = np.hypot(others[:, 0] - along * np.cos(guess), others[:, 1] - along * np.sin(guess))
+            c = float(np.sum(np.clip(1.0 - gap / 80.0, 0.0, 1.0))) + 0.15 * abs(guess - base)
+            if c < cost:
+                cost, a.heading = c, float(guess)
         a.wander = np.array([*self.rng.uniform(0, 2 * np.pi, 2), *self.rng.uniform(0.09, 0.2, 2)])
-        a.path = np.zeros((4096, 2))
-        a.path[0] = a.x, a.y
+        a.path = np.zeros((2048, 3))
+        a.path[0, :2] = a.mx, a.my
         a.n_path = 1
         # place in the body: cells on the tip side come first
         x, y = self.C[idx, am.C_CX] - a.x, self.C[idx, am.C_CY] - a.y
         lead = x * np.cos(a.heading) + y * np.sin(a.heading) + self.rng.normal(0, 0.35 * a.radius, len(idx))
         order = np.argsort(-lead)
-        self.rank[idx[order]] = (np.arange(len(idx)) + 0.5) / len(idx)
+        j = np.arange(len(idx))
+        self.rank[idx[order]] = (j + 0.5) / len(idx)
+        # every cell keeps its place: off the axis in the mound = off the axis in the slug
+        a.radius = float((a.shape[0] * a.shape[2] - a.shape[1] ** 2) ** 0.25)
+        dx, dy = self.C[idx, am.C_CX] - a.mx, self.C[idx, am.C_CY] - a.my
+        self.cross[idx] = np.clip(np.hypot(dx, dy) / (max(a.radius, 6.0) - 2.8), 0.05, 1.0)
+        self.angle[idx] = np.arctan2(dy, dx) - a.heading - 0.5 * np.pi
+        a.axis = np.array([np.cos(a.heading), np.sin(a.heading)])
+
+    @staticmethod
+    def _slug_width(a: Aggregate, q: np.ndarray) -> np.ndarray:
+        """Half width at ``q`` (0 = tip, 1 = tail) with slow waves running to the rear."""
+        wave = 1.0 + 0.075 * np.sin(2 * np.pi * (a.time / 7.5 - 1.5 * q)) * np.clip(q / 0.2, 0.0, 1.0)
+        return a.half_width * np.interp(q, _SLUG_Q, _SLUG_W) * wave
+
+    def slug_body(self, a: Aggregate) -> np.ndarray:
+        """The body as a row of spheres along the way of the tip: ``x y radius q``."""
+        s = a.path[: a.n_path, 2]
+        drawn = min(a.length, float(s[-1]))
+        m = max(2, int(drawn / max(0.11 * a.half_width, 0.8)) + 1)
+        back = np.linspace(0.0, drawn, m)
+        at = s[-1] - back
+        q = back / a.length
+        return np.column_stack([np.interp(at, s, a.path[: a.n_path, 0]), np.interp(at, s, a.path[: a.n_path, 1]),
+                                a.size * self._slug_width(a, q), q])
+
+    def _out_of_sight(self, a: Aggregate) -> bool:
+        if a.time < 20.0:
+            return False
+        x, y, r, _ = self.slug_body(a).T
+        r = r + 12.0
+        return bool(np.all((x < -r) | (y < -r) | (x > self.world + r) | (y > self.world + r)))
 
     def _guide_slug(self, a: Aggregate, idx: np.ndarray, h: float) -> None:
         C = self.C
         a.time += h
+        # A slug that cannot leave its well settles and falls apart from the rear
+        settling = self.boundary is not None and a.time > 110.0
+        grow = 1.0 - np.exp(-h * (0.10 if settling else 0.22))
+        a.size += (float(not settling) - a.size) * grow
+        if settling:
+            a.left *= np.exp(-h * 0.10)
         # Tip: crawls in pulses along a gently winding path
-        ramp = min(1.0, a.time / 10.0)
-        v = 2.3 * ramp * (1.0 + 0.28 * np.sin(2 * np.pi * a.time / 9.0))
+        ramp = min(1.0, a.time / 10.0) * (a.size if settling else 1.0)
+        v = (1.7 + 0.045 * a.half_width) * ramp * (1.0 + 0.28 * np.sin(2 * np.pi * a.time / 9.0))
         w = a.wander
-        turn = 0.030 * np.sin(w[2] * a.time + w[0]) + 0.022 * np.sin(1.7 * w[3] * a.time + w[1])
+        turn = 0.034 * np.sin(w[2] * a.time + w[0]) + 0.024 * np.sin(1.7 * w[3] * a.time + w[1])
         tip = a.path[a.n_path - 1]
         for b in self.aggregates.values():
             if b is a:
                 continue
-            bx, by = (b.path[b.n_path - 1] if b.phase == "slug" else (b.x, b.y))
+            bx, by = (b.path[b.n_path - 1, :2] if b.phase == "slug" else (b.x, b.y))
             ox, oy = tip[0] - bx, tip[1] - by
             d = np.hypot(ox, oy) + 1e-6
             if d < 110.0:   # steers clear of its neighbours
-                turn += 0.09 * (1 - d / 110.0) * np.sin(np.arctan2(oy, ox) - a.heading)
+                turn += 0.15 * (1 - d / 110.0) * np.sin(np.arctan2(oy, ox) - a.heading)
         if self.boundary is not None:
             sdf, nx, ny = self.boundary.sdf_and_normal(np.array([tip[0]]), np.array([tip[1]]))
-            near = np.clip(1.0 + (float(sdf[0]) + 2.0 * a.half_width) / 60.0, 0.0, 1.0)
-            turn += 0.35 * near * np.sin(np.arctan2(-float(ny[0]), -float(nx[0])) - a.heading)
-        a.heading += turn * h
-        new = tip + v * h * np.array([np.cos(a.heading), np.sin(a.heading)])
-        if a.n_path >= len(a.path):
-            a.path = np.concatenate([a.path, np.zeros_like(a.path)])
-        a.path[a.n_path] = new
-        a.n_path += 1
+            near = np.clip(1.0 + (float(sdf[0]) + 2.0 * a.half_width) / 120.0, 0.0, 1.0)
+            turn += 0.25 * near * np.sin(np.arctan2(-float(ny[0]), -float(nx[0])) - a.heading)
+        most = v / (3.4 * a.half_width)           # a thick body cannot bend sharply
+        a.heading += float(np.clip(turn, -most, most)) * h
+        new = (tip[0] + v * h * np.cos(a.heading), tip[1] + v * h * np.sin(a.heading), tip[2] + v * h)
+        # the last point is the tip itself; a new one is kept every micrometre
+        if a.n_path == 1 or tip[2] - a.path[a.n_path - 2, 2] >= 1.0:
+            if a.n_path >= len(a.path):
+                a.path = np.concatenate([a.path, np.zeros_like(a.path)])
+            a.n_path += 1
+        a.path[a.n_path - 1] = new
+        a.x, a.y = float(new[0]), float(new[1])
+        if len(idx) == 0:
+            return
 
         path = a.path[: a.n_path]
-        seg = np.hypot(np.diff(path[:, 0]), np.diff(path[:, 1]))
-        s = np.concatenate([[0.0], np.cumsum(seg)])
+        s = path[:, 2]
         q = np.interp(self.rank[idx], _SLUG_CDF, _SLUG_Q)      # 0 = tip, 1 = tail
         want = s[-1] - q * a.length
         inside = np.clip(want, 0.0, None)
@@ -510,27 +656,35 @@ class Population:
         ty = np.interp(ahead, s, path[:, 1]) - np.interp(back, s, path[:, 1]) + 1e-6 * np.sin(a.heading)
         tn = np.hypot(tx, ty)
         tx, ty = tx / tn, ty / tn
-        body = a.half_width * np.interp(q, _SLUG_Q, _SLUG_W)
+        body = self._slug_width(a, q)
         # What has not been drawn into the slug yet still sits in the mound
-        waiting = np.clip(-want / max(0.35 * a.length, 1.0), 0.0, 1.0)
-        waiting = waiting * waiting * (3 - 2 * waiting)
-        left = float(np.mean(want < 0.0))
-        rest_r = a.radius * max(left, 0.02) ** (1 / 3)
+        waiting = _smooth(-want / max(0.18 * a.length, 1.0))
+        self._drawn_in[idx] = 1.0 - settling
+        a.left += (float(np.mean(_smooth(-want / max(0.09 * a.length, 1.0)))) - a.left) * (1.0 - np.exp(-h * 0.8))
+        f = max(a.left, 0.02) ** (1 / 3)
+        rest_r = a.radius * f
+        lean = self._lean(a, f)
         half = body + (rest_r - body) * waiting
-        u = self.cross[idx] * np.cos(self.angle[idx]) * (half - 2.0)
-        z = 0.62 * half * (1.0 + 0.85 * self.cross[idx] * np.sin(self.angle[idx]))
-        lag = -waiting * self.cross[idx] * np.sin(1.7 * self.angle[idx]) * half * 0.8
+        # cells corkscrew through the tissue at crawling speed
+        self.angle[idx] += h * a.spin * np.minimum(1.8 / half, 0.2)
+        # cell centres stay one cell radius below the surface
+        out = self.cross[idx] * np.maximum(half - 2.8, 0.5)
+        side, lift = np.cos(self.angle[idx]), np.sin(self.angle[idx])
+        u = out * side
+        lag = waiting * (0.45 * lean * a.radius - out * lift * np.sqrt(1.0 + 0.9 * lean))
+        z = 0.62 * half * (1.0 + 0.85 * self.cross[idx] * lift)
+        layer = (self.rank[idx] * 97.0) % 1.0                  # height within the mound
+        z += (rest_r * np.sqrt(1.0 - 0.9 * self.cross[idx] ** 2) * layer - z) * waiting
         C[idx, am.C_TX] = px - ty * u + tx * lag
         C[idx, am.C_TY] = py + tx * u + ty * lag
         C[idx, am.C_TZ] = np.maximum(z, 2.4)
         C[idx, am.C_MX], C[idx, am.C_MY] = tx, ty
-        a.x, a.y = float(new[0]), float(new[1])
 
         # The rear loses cells; they stay behind on the trail and live on
         p = h * np.where(q > 0.86, 1 / 70.0, 1 / 1500.0) * min(1.0, a.time / 30.0)
         lost = idx[self.rng.random(len(idx)) < p]
-        if self.boundary is not None and a.time > 110.0:
-            lost = idx   # cannot leave the well: the slug falls apart again
+        if settling:
+            lost = idx[self.rng.random(len(idx)) < h * 0.12 * (0.3 + q)]
         if len(lost):
             self.agg[lost] = -1
             C[lost, am.C_DEV] = self.rng.uniform(0.1, 0.5, len(lost))

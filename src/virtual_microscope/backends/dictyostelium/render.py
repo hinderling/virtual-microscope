@@ -113,10 +113,12 @@ def _scale_disc(out, own, me, x, y, r, soft, f_seen, f_scat, f_fluo):
 
 @njit(cache=True, nogil=True, fastmath=True)
 def paint_cells(order, B, C, P, track, expr, rnd, edge, grain, t, x0, y0, s, focus, blur_um,
-                channel, detail, out, fmax, zmax, own, f, fp):
+                channel, detail, veil, skin, out, fmax, zmax, own, f, fp):
     """Paint all cells from the substrate upwards.
 
     ``channel`` 0 = transmitted light, 1 = Lifeact-GFP, 2 = cAMP sensor.
+    ``veil`` (0..1 per cell) fades out what a tissue hides anyway; cells of a
+    tissue end at its ``skin`` (0..1 per pixel).
     """
     hh, ww = own.shape
     W = am._W
@@ -223,7 +225,8 @@ def paint_cells(order, B, C, P, track, expr, rnd, edge, grain, t, x0, y0, s, foc
         sharp = 1.0 / (1.0 + (soft * 2.2) ** 2)
         camp = C[i, am.C_CAMP]
         ex = expr[i]
-        slime = max(0.8 * agg, C[i, am.C_SLUG])
+        slime = C[i, am.C_COAT] * C[i, am.C_BODY]        # lies under the skin of a tissue
+        shown = 1.0 - veil[i]
         me = i + 1
         for y in range(iy0, iy1):
             nyf = (y * ns + y0 * _NOISE_RES) + ny0
@@ -236,8 +239,10 @@ def paint_cells(order, B, C, P, track, expr, rnd, edge, grain, t, x0, y0, s, foc
                 e = edge[e0, a, b] * (1.0 - ew) + edge[e1, a, b] * ew
                 pod = min(fp[y, x] / v, 1.0)
                 v *= 1.0 + rough * (0.7 + 0.9 * pod) * min(max(e, -2.2), 2.2) * 0.55
-                cov = _step01((v - _CUT) * slope + 0.5)
-                if cov <= 0.0:
+                cov = _step01((v - _CUT) * slope + 0.5) * shown
+                if slime > 0.0:
+                    cov *= 1.0 - slime * (1.0 - skin[y, x])
+                if cov <= 0.004:
                     continue
                 q = max(v - _CUT, 0.0)
                 th = height * (1.16 * q / (q + 0.17)) * (1.0 - 0.45 * pod)
@@ -261,7 +266,7 @@ def paint_cells(order, B, C, P, track, expr, rnd, edge, grain, t, x0, y0, s, foc
                         sc *= 1.5
                     fl = 0.0
                 elif channel == 1:
-                    rim = np.exp(-((q - 0.10) / 0.13) ** 2)
+                    rim = np.exp(-((q - 0.10) / 0.13) ** 2) if q < 0.42 else 0.0
                     tail = 0.0
                     ruffle = max(e, 0.0)
                     fl = ex * (
@@ -277,9 +282,10 @@ def paint_cells(order, B, C, P, track, expr, rnd, edge, grain, t, x0, y0, s, foc
                 out[L_SEEN, y, x] = keep * out[L_SEEN, y, x] + cov * (th + 0.42 * over * out[L_SEEN, y, x])
                 out[L_OPD, y, x] = keep * out[L_OPD, y, x] + cov * (th + over * out[L_OPD, y, x])
                 out[L_SCAT, y, x] = keep * out[L_SCAT, y, x] + cov * (sc + 0.62 * over * out[L_SCAT, y, x])
-                out[L_FLUO, y, x] = keep * out[L_FLUO, y, x] + cov * (fl + 0.72 * over * out[L_FLUO, y, x])
+                if channel != 0:
+                    out[L_FLUO, y, x] = keep * out[L_FLUO, y, x] + cov * (fl + 0.72 * over * out[L_FLUO, y, x])
                 out[L_SLIME, y, x] = keep * out[L_SLIME, y, x] + cov * slime
-                if cov > 0.5:
+                if cov > 0.5 * shown:
                     fmax[y, x] = v
                     zmax[y, x] = cz
                     own[y, x] = me
@@ -324,7 +330,7 @@ def paint_cells(order, B, C, P, track, expr, rnd, edge, grain, t, x0, y0, s, foc
             if x < -3 * rs or y < -3 * rs or x > ww + 3 * rs or y > hh + 3 * rs:
                 continue
             sf = soft * s
-            fade = 1.0 / (1.0 + (soft / 0.9) ** 2)
+            fade = shown / (1.0 + (soft / 0.9) ** 2)
             if m == 0:
                 r = (1.45 + 0.35 * r1) * s
                 _scale_disc(out, own, me, x, y, r, 0.22 * s + 0.5 + sf, 1 - 0.14 * fade, 1 - 0.80 * fade, 1 - 0.26 * fade)
@@ -351,6 +357,7 @@ def paint_cells(order, B, C, P, track, expr, rnd, edge, grain, t, x0, y0, s, foc
                 gain = (r / re) ** 2
                 if gain < 0.05:
                     continue
+                gain *= shown
                 if channel == 0:
                     _spot(out, L_SCAT, own, me, i, x, y, (1.9 * re) * s + 0.5, 1.15 * gain * glint * (0.5 + r1), 0, 0)
                     _spot(out, L_OPD, own, me, i, x, y, (1.9 * re) * s + 0.5, 0.9 * gain, 0, 0)
@@ -393,13 +400,187 @@ def paint_rods(items, x0, y0, s, blur_um, focus, h_out, s_out):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def blend_coat(H, S, coat, bulk, mist):
-    for y in range(H.shape[0]):
-        for x in range(H.shape[1]):
-            k = min(coat[y, x], 1.0)
-            if k > 0.004:
-                H[y, x] += 0.72 * k * (1.15 * bulk[y, x] - H[y, x])
-                S[y, x] += 0.55 * k * (1.10 * mist[y, x] - S[y, x])
+def tissue_surface(cells, domes, balls, x0, y0, s, reach, heap, dome, body, bump):
+    """Height (µm) of mounds and slugs over the agar.
+
+    ``cells``: x, y, volume, z, bulge.  The volume of the cells at the foot of a
+    mound is spread over ``reach`` µm, so the sum *is* the local thickness of the
+    heap.  Cells just under the skin of a tissue push it up a little (``bump``).
+    ``domes``: see ``Population.domes``; the outline is a little lumpy and turns
+    with the cells.
+    ``balls``: x, y, radius of the spheres that make up the bodies of the slugs.
+    """
+    hh, ww = heap.shape
+    r = reach * s
+    for n in range(cells.shape[0]):
+        if cells[n, 2] < 2.0:
+            continue
+        cx, cy = (cells[n, 0] - x0) * s, (cells[n, 1] - y0) * s
+        amp = 3.0 * cells[n, 2] / (np.pi * reach * reach)
+        for j in range(max(int(cy - r) + 1, 0), min(int(cy + r) + 1, hh)):
+            dy2 = (j - cy) ** 2
+            for i in range(max(int(cx - r) + 1, 0), min(int(cx + r) + 1, ww)):
+                q = (dy2 + (i - cx) ** 2) / (r * r)
+                if q < 1.0:
+                    heap[j, i] += amp * (1.0 - q) * (1.0 - q)
+    for n in range(domes.shape[0]):
+        ixx, ixy, iyy, top, turn, uid, tip = domes[n, 2:9]
+        # the tip: a blunt papilla near the summit, which wanders as the mound turns
+        wide = 1.0 / (0.20 / np.sqrt(np.sqrt(max(ixx * iyy - ixy * ixy, 1e-9))) + 1.8) ** 2
+        off = 0.16 / np.sqrt(np.sqrt(max(ixx * iyy - ixy * ixy, 1e-9)))
+        ox, oy = off * np.cos(turn + uid), off * np.sin(turn + uid)
+        r = 1.15 * s / np.sqrt(min(ixx, iyy) - abs(ixy))  if min(ixx, iyy) > abs(ixy) else 80.0 * s
+        r = min(r, 80.0 * s)
+        cx, cy = (domes[n, 0] - x0) * s, (domes[n, 1] - y0) * s
+        for j in range(max(int(cy - r) + 1, 0), min(int(cy + r) + 1, hh)):
+            dy = (j - cy) / s
+            for i in range(max(int(cx - r) + 1, 0), min(int(cx + r) + 1, ww)):
+                dx = (i - cx) / s
+                q = ixx * dx * dx + 2.0 * ixy * dx * dy + iyy * dy * dy
+                if q > 1.3:
+                    continue
+                th = np.arctan2(dy, dx) - turn
+                q *= (1.0 + 0.05 * np.sin(2 * th + uid) + 0.045 * np.sin(3 * th + 2.1 * uid)
+                      + 0.022 * np.sin(5 * th + 0.7 * uid) + 0.012 * np.sin(8 * th + 1.7 * uid))
+                if q < 1.0:
+                    v = top * (1.0 - q) ** 0.72                  # rises gently from the agar
+                    if tip > 0.01:
+                        v += 0.42 * top * tip * np.exp(-0.5 * wide * ((dx - ox) ** 2 + (dy - oy) ** 2))
+                    dome[j, i] = max(dome[j, i], v)
+    for n in range(balls.shape[0]):
+        cx, cy, r = (balls[n, 0] - x0) * s, (balls[n, 1] - y0) * s, balls[n, 2] * s
+        for j in range(max(int(cy - r) + 1, 0), min(int(cy + r) + 1, hh)):
+            dy2 = (j - cy) ** 2
+            for i in range(max(int(cx - r) + 1, 0), min(int(cx + r) + 1, ww)):
+                d2 = r * r - dy2 - (i - cx) ** 2
+                if d2 > 0.0:
+                    # d2 / 2r = distance to the edge; the first pixels ramp up (no stair-steps)
+                    v = 1.24 * np.sqrt(d2) / s * min(1.0, d2 / (3.6 * r))
+                    if v > body[j, i]:
+                        body[j, i] = v
+    r = 5.2 * s
+    for n in range(cells.shape[0]):
+        cx, cy = (cells[n, 0] - x0) * s, (cells[n, 1] - y0) * s
+        i, j = int(cx), int(cy)
+        if cells[n, 4] < 0.01 or i < 0 or j < 0 or i >= ww or j >= hh:
+            continue
+        top = max(dome[j, i], body[j, i], 1.0)
+        amp = cells[n, 4] * _step01((cells[n, 3] / top - 0.25) / 0.40)
+        if amp < 0.01:
+            continue
+        for j in range(max(int(cy - r) + 1, 0), min(int(cy + r) + 1, hh)):
+            dy2 = (j - cy) ** 2
+            for i in range(max(int(cx - r) + 1, 0), min(int(cx + r) + 1, ww)):
+                q = (dy2 + (i - cx) ** 2) / (r * r)
+                if q < 1.0:
+                    bump[j, i] = max(bump[j, i], amp * (1.0 - q))
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def join_tissue(heap, dome, body, H, skin):
+    """One skin over mounds, slugs and the cells at their foot (see ``_tissue``)."""
+    h, w = H.shape
+    for y in range(h):
+        for x in range(w):
+            p, d, b = heap[y, x], dome[y, x], body[y, x]
+            if p + d + b < 1e-4:
+                H[y, x] = skin[y, x] = 0.0
+                continue
+            d2, b2 = d * d, b * b
+            H[y, x] = np.sqrt(np.sqrt(d2 * d2 + b2 * b2) + 0.6 * p * p)
+            # thin tissue at the foot of a mound still shows its cells; a slug is closed everywhere
+            skin[y, x] = _step01(max((d + 0.35 * p - 1.0) / 11.0, 0.5 * b))
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def mix_fluorescence(img, haze, skin):
+    """Cells of a tissue glow into each other."""
+    h, w = img.shape
+    for y in range(h):
+        for x in range(w):
+            c = min(max(skin[y, x], 0.0), 1.0)
+            if c > 0.004:
+                img[y, x] = img[y, x] * (1.0 - 0.45 * c) + 0.75 * c * haze[y, x]
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def add_trail(agar, trail):
+    """Dried slime lies on the agar and follows its relief."""
+    h, w = agar.shape
+    for y in range(h):
+        for x in range(w):
+            t = trail[y, x]
+            if t > 1e-4:
+                agar[y, x] += 2.6 * t / (1.0 + 0.5 * t) * (1.0 + 0.35 * agar[y, x])
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def expose_darkfield(img, bloom, pile, agar, dust, field, base, out):
+    """Sum of all stray and scattered light, with the soft shoulder of the camera."""
+    h, w = img.shape
+    for y in range(h):
+        for x in range(w):
+            p = pile[y, x]
+            light = 1.05 * (0.80 * img[y, x] + 0.20 * bloom[y, x] + 0.010 * p + 0.0016 * p * p)
+            if light > 0.03:
+                light = 1.0 - np.exp(-light)
+            else:                                  # empty agar, the same curve without exp()
+                light *= 1.0 - 0.5 * light
+            out[y, x] = (base + 2.4 * agar[y, x] + 11.0 * dust[y, x] + 205.0 * light) * field[y, x]
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def digitise(f, noise, read, shot):
+    """Read noise and shot noise, then a soft shoulder before the camera saturates."""
+    h, w = f.shape
+    out = np.empty((h, w), np.uint8)
+    for y in range(h):
+        for x in range(w):
+            v = f[y, x]
+            v += noise[y, x] * (read + shot * np.sqrt(max(v, 0.0)))
+            if v > 238.0:
+                v = 238.0 + 16.0 * (1.0 - np.exp(-(v - 238.0) / 26.0))
+            out[y, x] = int(min(max(v, 0.0), 255.0))
+    return out
+
+
+def _wide_blur(img, sigma: float):
+    """Blur for soft glows: half resolution is plenty."""
+    n = img.shape[0]
+    small = fast_blur(cv2.resize(img, (n // 2, n // 2), interpolation=cv2.INTER_AREA), 0.5 * sigma)
+    return cv2.resize(small, (n, n), interpolation=cv2.INTER_LINEAR)
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def shade_tissue(img, detail, relief, H, skin, inv_px, lx, ly):
+    """Dark-field light of the smooth, slime-covered surface, drawn over the cells.
+
+    The steep flank throws most light into the objective (bright, glossy rim); the
+    flat top is darker and gets lighter the more cells lie underneath.  ``skin`` is
+    how completely the surface hides the cells below, which only show as a faint
+    relief.
+    """
+    h, w = H.shape
+    for y in range(h):
+        yu, yd = max(y - 1, 0), min(y + 1, h - 1)
+        for x in range(w):
+            c = min(max(skin[y, x], 0.0), 1.0)
+            if c < 0.004:
+                continue
+            t = max(H[y, x], 0.0)
+            xl, xr = max(x - 1, 0), min(x + 1, w - 1)
+            gx = (H[y, xr] - H[y, xl]) * inv_px
+            gy = (H[yd, x] - H[yu, x]) * inv_px
+            g2 = gx * gx + gy * gy
+            up = 1.0 / np.sqrt(1.0 + 0.8 * g2)               # 1 = flat top, 0 = wall
+            side = (gx * lx + gy * ly) * up                  # facing the lamp or turned away
+            gloss = np.exp(-((up - 0.55) / 0.16) ** 2)
+            wet = np.exp(-((gx - 0.45 * lx) ** 2 + (gy - 0.45 * ly) ** 2) / 0.12)    # soft highlight
+            v = 0.13 + 0.62 * t / (t + 30.0)
+            v += 0.58 * (1.0 - up) ** 1.4 + 0.27 * gloss + 0.24 * wet * t / (t + 8.0)
+            v *= 1.0 + 0.62 * side
+            v *= 1.0 + relief * detail[y, x] * up
+            img[y, x] = img[y, x] * (1.0 - c) + c * v
 
 
 @njit(cache=True, nogil=True, fastmath=True)
@@ -416,6 +597,9 @@ def shade_darkfield(H, S, inv_px, lx, ly, out):
             xl, xr = max(x - 1, 0), min(x + 1, w - 1)
             gx = (H[y, xr] - H[y, xl]) * inv_px
             gy = (H[yd, x] - H[yu, x]) * inv_px
+            if gx == 0.0 and gy == 0.0:
+                out[y, x] = S[y, x] + 0.030 * H[y, x]
+                continue
             g = np.sqrt(gx * gx + gy * gy)
             side = 1.0 + (gx * lx + gy * ly) / (g + 0.4)
             out[y, x] = 0.30 * g * side / (1.0 + 0.16 * g) + S[y, x] + 0.030 * H[y, x]
@@ -438,6 +622,7 @@ class DictyosteliumRenderer:
         self.reset(seed)
 
     def reset(self, seed: int) -> None:
+        self._agar_seen = None
         rng = np.random.default_rng(seed + 5150)
         self._make_agar(rng)
         self._make_litter(rng)
@@ -551,8 +736,12 @@ class DictyosteliumRenderer:
             a[:] = 0
         return buf
 
-    def maps(self, sim, channel: int):
-        """Thickness, scatter, fluorophore and owner maps of the field of view."""
+    def maps(self, sim, channel: int, skin: np.ndarray | None = None, veil: np.ndarray | None = None):
+        """Thickness, scatter, fluorophore and owner maps of the field of view.
+
+        ``skin`` is the outline of the tissues in view (from ``_tissue``), ``veil``
+        how far each cell disappears in them.
+        """
         vb = sim._viewport_bounds(clamp=True)
         s_out = vb.scale
         ss = 1.5 if s_out < 1.5 else 1       # low power: cells are few pixels wide
@@ -563,8 +752,15 @@ class DictyosteliumRenderer:
         x, y = C[:, am.C_CX], C[:, am.C_CY]
         pad = 20.0
         vis = np.flatnonzero((x > vb.x0 - pad) & (x < vb.x1 + pad) & (y > vb.y0 - pad) & (y < vb.y1 + pad))
-        order = vis[np.argsort(C[vis, am.C_CZ], kind="stable")]
+        if veil is None:
+            veil = np.zeros(len(C))
+        order = vis[veil[vis] < 0.97]
+        order = order[np.argsort(C[order, am.C_CZ], kind="stable")]
         out, fmax, zmax, own, f, fp, tmp = self._buffers(n)
+        if skin is None:
+            skin = self._bare(n)
+        elif skin.shape[0] != n:
+            skin = cv2.resize(skin, (n, n), interpolation=cv2.INTER_LINEAR)
         blur = self._NA_BLUR.get(int(sim.current_objectiv), 0.1)
         focus = float(sim.focal_plane - sim.tissue_z)
         expr = sim._expr_gfp if channel == 1 else sim._expr_camp
@@ -583,7 +779,7 @@ class DictyosteliumRenderer:
             hairs[:, 5] = 0.55 * np.tile(expr[vis], 4)
             paint_rods(hairs, vb.x0, vb.y0, s, blur, focus, out[L_FLUO], tmp)
         paint_cells(order, pop.B, C, pop.P, pop.track, expr, _RND, _noise("edge"), _noise("grain"),
-                    pop.t, vb.x0, vb.y0, s, focus, blur, channel, detail,
+                    pop.t, vb.x0, vb.y0, s, focus, blur, channel, detail, veil, skin,
                     out, fmax, zmax, own, f, fp)
         return vb, ss, s, out, own, tmp
 
@@ -613,55 +809,114 @@ class DictyosteliumRenderer:
         z = np.zeros(len(f))
         return np.column_stack([x, y, z, z, f[:, 2], 0.8 * f[:, 4], 1.6 * f[:, 4], f[:, 3]])
 
-    def _agar_view(self, vb, trail: np.ndarray | None) -> np.ndarray:
+    def _agar_view(self, vb, trail: np.ndarray) -> np.ndarray:
         """Agar relief in the window, plus slime trails, at output resolution."""
         n = vb.out_w
         M = np.float32([[1 / vb.scale, 0, vb.x0], [0, 1 / vb.scale, vb.y0]])
         flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
-        a = cv2.warpAffine(self._agar, M, (n, n), flags=flags, borderMode=cv2.BORDER_WRAP)
-        if vb.scale > 1.5:
-            q = 8.0 / vb.scale
-            F = np.float32([[q, 0, vb.x0 * 8.0], [0, q, vb.y0 * 8.0]])
-            w = 0.5 if vb.scale < 3 else 0.8
-            a = a + w * cv2.warpAffine(self._agar_fine, F, (n, n), flags=flags, borderMode=cv2.BORDER_WRAP)
-        if trail is not None:
-            tr = cv2.warpAffine(trail, M, (n, n), flags=flags, borderMode=cv2.BORDER_REPLICATE)
-            a = a + 2.6 * tr / (1.0 + 0.5 * tr) * (1.0 + 0.35 * a)
+        key = (vb.scale, vb.x0, vb.y0, n)
+        if self._agar_seen is None or self._agar_seen[0] != key:      # the agar never changes
+            a = cv2.warpAffine(self._agar, M, (n, n), flags=flags, borderMode=cv2.BORDER_WRAP)
+            if vb.scale > 1.5:
+                q = 8.0 / vb.scale
+                F = np.float32([[q, 0, vb.x0 * 8.0], [0, q, vb.y0 * 8.0]])
+                w = 0.5 if vb.scale < 3 else 0.8
+                a = a + w * cv2.warpAffine(self._agar_fine, F, (n, n), flags=flags, borderMode=cv2.BORDER_WRAP)
+            self._agar_seen = key, a
+        a = self._agar_seen[1].copy()
+        add_trail(a, cv2.warpAffine(trail, M, (n, n), flags=flags, borderMode=cv2.BORDER_REPLICATE))
         return a
 
     # ── Contrast methods ─────────────────────────────────────────────────────
 
     def darkfield(self, sim) -> np.ndarray:
-        vb, ss, s, out, _, tmp = self.maps(sim, 0)
-        n = vb.out_w
+        vb = sim._viewport_bounds(clamp=True)
+        low = vb.scale < 1.5
+        n, pop = vb.out_w, sim.population
+        C = pop.C
+        tissue, skin = self._tissue(sim, vb)
+        coated, veil = skin is not None, None
+        if coated:
+            # low power shows the skin only; higher up, the cells near the surface shimmer through
+            veil = C[:, am.C_COAT] * C[:, am.C_BODY] * (1.0 if low else self._depth(C, tissue, vb))
+        vb, ss, s, out, _, tmp = self.maps(sim, 0, skin, veil)
         H = cv2.GaussianBlur(out[L_SEEN], (0, 0), max(0.55, 0.26 * s), dst=None)
-        S = cv2.GaussianBlur(out[L_SCAT], (0, 0), max(0.5, 0.20 * s))
-        self._slime_coat(H, S, out, s)
+        S = out[L_SCAT] if low else cv2.GaussianBlur(out[L_SCAT], (0, 0), max(0.5, 0.20 * s))
         shade_darkfield(H, S, 0.5 * s, *self._lamp, tmp)
         img = tmp if ss == 1 else cv2.resize(tmp, (n, n), interpolation=cv2.INTER_AREA)
-        # light scattered several times in thick piles leaves as a soft glow
-        glow = fast_blur(cv2.resize(out[L_OPD], (n // 4, n // 4), interpolation=cv2.INTER_AREA), 2.0 + 1.1 * vb.scale)
-        glow = cv2.resize(glow, (n, n), interpolation=cv2.INTER_LINEAR)
-        bloom = fast_blur(img, 2.2 + 1.6 * vb.scale)
-        light = 0.80 * img + 0.20 * bloom + 0.012 * glow + 0.0022 * glow * glow
-        agar = self._agar_view(vb, sim.trail_map())
-        back = self.DF_BG + 2.4 * agar + 11.0 * self._dust_view(n)
-        res = back + 205.0 * (1.0 - np.exp(-1.05 * light))
-        return res * self._field(n)
+        # Light scattered several times: where cells lie on top of each other the
+        # stream glows, its thin ends and single cells stay dimmer
+        m = n // 4
+        pile = cv2.resize(out[L_OPD], (m, m), interpolation=cv2.INTER_AREA)
+        if coated and not low:
+            pile *= 1.0 - np.minimum(cv2.resize(out[L_SLIME], (m, m), interpolation=cv2.INTER_AREA), 1.0)
+        pile = fast_blur(pile, 1.45 * vb.scale)
+        pile = cv2.resize(pile, (n, n), interpolation=cv2.INTER_LINEAR)
+        relief = {1: 0.0, 2: 0.26, 4: 0.36}.get(int(vb.scale), 0.42)
+        detail = img
+        if coated and relief:
+            detail = np.clip(img / (_wide_blur(img, 2.6 * vb.scale) + 0.06) - 1.0, -0.35, 0.35)
+        img *= 0.60 + 0.135 * np.minimum(pile, 8.0)
+        if coated:
+            lx, ly = self._lamp
+            shade_tissue(img, detail, relief, tissue, skin, 0.5 * vb.scale, lx / 0.26, ly / 0.26)
+        bloom = fast_blur(cv2.resize(img, (m, m), interpolation=cv2.INTER_AREA), 0.55 + 0.4 * vb.scale)
+        bloom = cv2.resize(bloom, (n, n), interpolation=cv2.INTER_LINEAR)
+        res = np.empty((n, n), np.float32)
+        expose_darkfield(img, bloom, pile, self._agar_view(vb, sim.trail_map()), self._dust_view(n),
+                         self._field(n), self.DF_BG, res)
+        return res
 
     @staticmethod
-    def _slime_coat(H, S, out, s: float) -> None:
-        """Mounds and slugs are wrapped in slime: single cells show through faintly."""
-        n = H.shape[0]
-        if float(out[L_SLIME, ::4, ::4].max()) < 0.05:
-            return
-        q = max(2, int(s))                     # work at ~1 px per µm
-        m = n // q
-        coat = fast_blur(cv2.resize(out[L_SLIME], (m, m), interpolation=cv2.INTER_AREA), 1.6 * s / q)
-        bulk = fast_blur(cv2.resize(out[L_OPD], (m, m), interpolation=cv2.INTER_AREA), 2.6 * s / q)
-        mist = fast_blur(cv2.resize(S, (m, m), interpolation=cv2.INTER_AREA), 2.2 * s / q)
-        coat, bulk, mist = (cv2.resize(a, (n, n), interpolation=cv2.INTER_LINEAR) for a in (coat, bulk, mist))
-        blend_coat(H, S, coat, bulk, mist)
+    def _tissue(sim, vb, fine: float = 1.0) -> tuple:
+        """Height (µm) of mounds and slugs, and how well their skin covers the cells (0..1).
+
+        ``(None, None)`` as long as there is no tissue in the sample.
+        """
+        pop, n = sim.population, vb.out_w
+        C = pop.C
+        if not (C[:, am.C_COAT] > 0.004).any():
+            return None, None
+        s = fine * min(vb.scale, 2.0)          # the skin is smooth: 0.5 µm per pixel is enough
+        m = int(round(n * s / vb.scale))
+        heap, dome, body, bump = (np.zeros((m, m), np.float32) for _ in range(4))
+        free = C[:, am.C_COAT] * (1.0 - C[:, am.C_BODY])       # cells at the foot form the slope
+        x, y = C[:, am.C_CX], C[:, am.C_CY]
+        i = np.flatnonzero((C[:, am.C_COAT] > 0.004) & (x > vb.x0 - 12) & (y > vb.y0 - 12) & (x < vb.x1 + 12) & (y < vb.y1 + 12))
+        volume = 4.19 * C[i, am.C_R0] ** 3 / 0.70
+        balls = [pop.slug_body(a)[:, :3] for a in pop.aggregates.values() if a.phase == "slug"]
+        balls = np.concatenate(balls) if balls else np.zeros((0, 3))
+        bulge = (0.7 if vb.scale < 1.5 else 1.7) * C[i, am.C_BODY] * (1.0 - 0.75 * C[i, am.C_SLUG])
+        tissue_surface(np.column_stack([x[i], y[i], volume * free[i], C[i, am.C_CZ] + C[i, am.C_RAD], bulge]), pop.domes(), balls,
+                       vb.x0, vb.y0, s, 10.0, heap, dome, body, bump)
+        H, skin = np.empty((m, m), np.float32), np.empty((m, m), np.float32)
+        join_tissue(heap, dome, body, H, skin)
+        both = np.minimum(dome, body)
+        if float(both.max()) > 1.0:            # no crease where a slug leaves its mound
+            H += np.minimum(_wide_blur(both, 2.5 * s) / 5.0, 1.0) * (_wide_blur(H, 3.2 * s) - H)
+        H = cv2.GaussianBlur(H + bump, (0, 0), 0.55 * s)
+        skin = cv2.GaussianBlur(skin, (0, 0), 0.5 * s)
+        if m == n:
+            return H, skin
+        # enlarged pixels would show up in the slopes
+        return tuple(cv2.GaussianBlur(cv2.resize(a, (n, n), interpolation=cv2.INTER_LINEAR), (0, 0), 0.6 * n / m)
+                     for a in (H, skin))
+
+    @staticmethod
+    def _depth(C, tissue, vb) -> np.ndarray:
+        """0 = near the top of its tissue, 1 = covered by several layers of cells."""
+        n = tissue.shape[0]
+        k = vb.scale * n / vb.out_w
+        i = np.clip((C[:, am.C_CX] - vb.x0) * k, 0, n - 1).astype(int)
+        j = np.clip((C[:, am.C_CY] - vb.y0) * k, 0, n - 1).astype(int)
+        level = (C[:, am.C_CZ] + C[:, am.C_RAD]) / np.maximum(tissue[j, i], 1.0)
+        return np.clip((0.48 - level) / 0.20, 0.0, 1.0)
+
+    def _bare(self, n: int) -> np.ndarray:
+        key = ("bare", n)
+        if key not in self._hot:
+            self._hot[key] = np.zeros((n, n), np.float32)
+        return self._hot[key]
 
     def _dust_view(self, n: int) -> np.ndarray:
         return self._dust if n == 512 else cv2.resize(self._dust, (n, n))
@@ -679,12 +934,17 @@ class DictyosteliumRenderer:
         """OPD / absorption / scatter fields for the shared condenser optics."""
         from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
-        vb, ss, s, out, _, _ = self.maps(sim, 0)
+        vb = sim._viewport_bounds(clamp=True)
+        tissue, skin = self._tissue(sim, vb)
+        vb, ss, s, out, _, _ = self.maps(sim, 0, skin)
         n = vb.out_w
         opd, scat = out[L_OPD], out[L_SCAT]
         if ss != 1:
             opd = cv2.resize(opd, (n, n), interpolation=cv2.INTER_AREA)
             scat = cv2.resize(scat, (n, n), interpolation=cv2.INTER_AREA)
+        if skin is not None:
+            opd = opd * (1.0 - 0.8 * skin) + 0.8 * skin * tissue
+            scat = scat * (1.0 - 0.6 * skin)
         agar = self._agar_view(vb, sim.trail_map())
         opd = 0.115 * opd + 0.012 * agar
         return OpticalPathField(opd=opd.astype(np.float32), absorb=(0.05 * opd).astype(np.float32),
@@ -692,12 +952,20 @@ class DictyosteliumRenderer:
 
     def fluorescence(self, sim, channel: int) -> np.ndarray:
         """Background-free photon image of GFP (1) or the cAMP sensor (2)."""
-        vb, ss, s, out, _, _ = self.maps(sim, channel)
+        vb, C = sim._viewport_bounds(clamp=True), sim.population.C
+        tissue, skin = self._tissue(sim, vb, 0.5)
+        coated, veil = skin is not None, None
+        if coated:
+            veil = C[:, am.C_COAT] * C[:, am.C_BODY] * self._depth(C, tissue, vb)
+        vb, ss, s, out, _, _ = self.maps(sim, channel, skin, veil)
         n = vb.out_w
         F = out[L_FLUO]
         img = cv2.GaussianBlur(F, (0, 0), max(0.6, 0.22 * s))
         if ss != 1:
             img = cv2.resize(img, (n, n), interpolation=cv2.INTER_AREA)
+        if coated:
+            # inside a tissue the light of neighbouring cells mixes, up to its smooth edge
+            mix_fluorescence(img, _wide_blur(img, 4.5 * vb.scale), skin)
         # widefield: light from above and below the focal plane
         haze = fast_blur(img, 4.0 * vb.scale) * 0.10 + fast_blur(img, 17.0 * vb.scale) * 0.10
         x = 0.92 * img + haze
@@ -714,6 +982,17 @@ class DictyosteliumRenderer:
 
     def labels(self, sim) -> np.ndarray:
         """Instance mask of the field of view (0 = background, i + 1 = cell i)."""
-        vb, ss, _, _, own, _ = self.maps(sim, 0)
+        _, skin = self._tissue(sim, sim._viewport_bounds(clamp=True))
+        vb, ss, _, out, own, _ = self.maps(sim, 0, skin)
         pick = ((np.arange(vb.out_w) + 0.5) * ss).astype(int)
-        return own[np.ix_(pick, pick)]
+        own = own[np.ix_(pick, pick)].copy()
+        if skin is not None:
+            # a tissue has no gaps: every pixel belongs to the nearest cell, up to its smooth edge
+            gaps = (own == 0) & (skin > 0.5)
+            if gaps.any() and own.any():
+                _, near = cv2.distanceTransformWithLabels((own == 0).astype(np.uint8), cv2.DIST_L2, 5,
+                                                          labelType=cv2.DIST_LABEL_PIXEL)
+                name = np.zeros(int(near.max()) + 1, own.dtype)
+                name[near[own > 0]] = own[own > 0]
+                own[gaps] = name[near[gaps]]
+        return own

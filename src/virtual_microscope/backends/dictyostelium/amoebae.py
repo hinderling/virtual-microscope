@@ -63,8 +63,10 @@ NP = 3   # pseudopod slots per cell
     C_AGE,     # time since the cell entered the sample
     C_CLIMB,   # individual readiness to climb
     C_BASE,    # cAMP level the cell has adapted to
+    C_COAT,    # 0..1 wrapped in the slime of a mound or slug (part of a tissue)
+    C_BODY,    # 0..1 lies inside the smooth body of its mound or slug
     NC,
-) = range(40)
+) = range(42)
 
 # ── Pseudopod columns ────────────────────────────────────────────────────────
 P_X, P_Y, P_S, P_MODE, P_T, P_DX, P_DY, P_BASE, P_LEN, NPC = range(10)
@@ -89,7 +91,7 @@ def _radius_from_volume(r0, length):
 
 @njit(cache=True, nogil=True)
 def sort_beads(B, C, x0, y0, inv, nx, ny, start, idx, S):
-    """Sort all spine beads into grid cells (``S``: x, y, z, radius, competence)."""
+    """Sort all spine beads into grid cells (``S``: x, y, z, radius, competence, body)."""
     n = B.shape[0]
     start[:] = 0
     m = n * K
@@ -114,6 +116,7 @@ def sort_beads(B, C, x0, y0, inv, nx, ny, start, idx, S):
         S[p, 0], S[p, 1], S[p, 2] = B[i, k, 0], B[i, k, 1], B[i, k, 2]
         S[p, 3] = C[i, C_RAD] * _W[k]
         S[p, 4] = C[i, C_DEV]
+        S[p, 5] = C[i, C_BODY] * C[i, C_SLUG]
 
 
 @njit(cache=True, nogil=True, fastmath=True)
@@ -135,6 +138,7 @@ def contacts(C, nx, ny, start, idx, S, corr, press):
                 a = idx[pa]
                 ia = a // K
                 ax, ay, az, ra, da = S[pa, 0], S[pa, 1], S[pa, 2], S[pa, 3], S[pa, 4]
+                inside = S[pa, 5] > 0.98
                 # rest of this cell and the one to the right, then the row below
                 for part in range(2):
                     if part == 0:
@@ -146,6 +150,9 @@ def contacts(C, nx, ny, start, idx, S, corr, press):
                         b0 = start[c + nx - (1 if gx > 0 else 0)]
                         b1 = start[c + nx + (2 if gx < nx - 1 else 1)]
                     for pb in range(b0, b1):
+                        # cells deep in a slug hold their place in the tissue
+                        if inside and S[pb, 5] > 0.98:
+                            continue
                         dx = ax - S[pb, 0]
                         dy = ay - S[pb, 1]
                         dz = az - S[pb, 2]

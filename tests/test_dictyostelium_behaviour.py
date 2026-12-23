@@ -11,6 +11,7 @@ import pytest
 
 from virtual_microscope.backends.dictyostelium import amoebae as am
 from virtual_microscope.backends.dictyostelium import create_sim
+from virtual_microscope.pipeline.image_utils import fast_blur
 
 
 def _advance(sim, seconds: float, dt: float) -> None:
@@ -139,16 +140,69 @@ def test_same_seed_same_sample_and_looking_changes_nothing():
     np.testing.assert_array_equal(a._camp, b._camp)
 
 
-@pytest.mark.parametrize("objective", [10, 20, 40])
-def test_label_image_matches_the_picture(objective):
-    """A plain threshold finds the cells that the ground truth lists."""
+@pytest.mark.parametrize(("objective", "seconds"), [(10, 10.0), (20, 10.0), (40, 10.0), (10, 130.0), (20, 130.0)])
+def test_label_image_matches_the_picture(objective, seconds):
+    """A plain threshold finds the cells that the ground truth lists, also in mounds and slugs."""
     sim = create_sim(seed=0)
-    _advance(sim, 10.0, 0.5)
+    _advance(sim, seconds, 0.5)
     img = _view(sim, 0, objective).astype(float)
     truth = sim.get_label_image() > 0
     found = img > 0.5 * (np.median(img[truth]) + np.median(img[~truth]))
     dice = 2.0 * np.sum(found & truth) / (found.sum() + truth.sum())
     assert dice > 0.85
+
+
+def test_mounds_turn_into_slugs_in_one_continuous_change():
+    """The surface of the tissue never moves more than a little per frame."""
+    sim = create_sim(seed=0)
+    sim.current_objectiv = 10
+    _advance(sim, 70.0, 0.5)
+    window = sim._viewport_bounds(clamp=True)
+    before, slugs = None, 0
+    for _ in range(500):
+        height, skin = sim._renderer._tissue(sim, window)
+        # A sharp edge that creeps on by 0.3 µm changes single pixels a lot; a pop
+        # changes a whole neighbourhood (by up to 1).
+        area = fast_blur(skin, 2.0)
+        if before is not None:
+            assert np.abs(height - before[0]).max() < 2.0       # µm in 0.1 s
+            assert np.abs(area - before[1]).max() < 0.25
+        before = height, area
+        sim.step(0.1)
+        slugs = max(slugs, sim.get_ground_truth()["n_slugs"])
+    assert slugs >= 2
+
+
+def test_slugs_come_in_all_sizes_and_some_mounds_stay():
+    volumes, resting = [], 0
+    for seed in (1, 2):
+        sim, seen = create_sim(seed=seed), {}
+        for _ in range(340):
+            sim.step(0.5)
+            for a in sim.population.aggregates.values():
+                if a.phase == "slug":
+                    seen[a.uid] = a.half_width ** 2 * a.length
+        volumes += list(seen.values())
+        resting += sum(a.phase == "mound" and a.stays for a in sim.population.aggregates.values())
+    assert max(volumes) > 4.0 * min(volumes)
+    assert resting >= 1
+
+
+def test_slug_follows_its_tip_and_bends_gently():
+    """The body lies on the way of the tip and never curls tighter than it is thick."""
+    sim = create_sim(seed=0)
+    _advance(sim, 150.0, 0.5)
+    slugs = [a for a in sim.population.aggregates.values() if a.phase == "slug" and a.time > 25.0]
+    assert slugs
+    for a in slugs:
+        way = a.path[: a.n_path]
+        x, y, radius, q = sim.population.slug_body(a).T
+        gap = np.hypot(x[:, None] - way[None, :, 0], y[:, None] - way[None, :, 1]).min(1)
+        assert gap.max() < 1.0
+        assert radius[q < 0.03].max() < 0.6 * radius.max()      # tapered tip
+        heading = np.unwrap(np.arctan2(np.diff(way[:, 1]), np.diff(way[:, 0])))
+        bend = np.abs(heading[10:] - heading[:-10]) / (way[11:, 2] - way[1:-10, 2])
+        assert bend.max() < 1.0 / (2.5 * a.half_width)
 
 
 def test_blue_light_makes_lit_cells_signal_and_attracts_the_others():
