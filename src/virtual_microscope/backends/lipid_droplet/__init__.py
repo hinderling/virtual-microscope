@@ -1,8 +1,9 @@
-"""lipid_droplet backend for virtual-microscope (LipidDropletSim + BODIPY 493/503).
+"""lipid_droplet backend for virtual-microscope: hepatocytes that store and burn fat.
 
-Simulates a confluent hepatocyte monolayer with intracellular neutral-lipid
-droplets stained with BODIPY 493/503, DAPI nuclei, membrane junctions, and
-phase-contrast morphology with subtle refractile droplet imprints.
+A living, confluent hepatocyte monolayer with neutral-lipid droplets in phase contrast,
+BODIPY 493/503, DAPI and a membrane marker.  Droplets are spheres that tremble, crowd,
+dent the nucleus and drain into each other; oleic acid fills the cells, forskolin
+empties them.
 """
 
 BACKEND_INFO = {
@@ -14,14 +15,17 @@ BACKEND_INFO = {
     "modality": "Phase-contrast + epifluorescence",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "Observe intracellular lipid droplets stained with BODIPY in a hepatocyte "
-        "monolayer. A configurable fraction of cells are steatotic (fatty) with "
-        "abundant large droplets. Track lipid accumulation over time. Temperature "
-        "affects metabolic rate; perfusion delivers lipogenic or lipolytic drugs."
+        "Watch hepatocytes store and burn fat. Some cells are lean, others steatotic "
+        "(fatty) with crowds of droplets that touch, drain into each other and dent "
+        "the nucleus. Switch Perfusion to Drug (oleic acid) and droplets light up and "
+        "swell within a minute; Drug_B (forskolin) melts them away again. In phase "
+        "contrast turn the focus: the bright beads with a dark rim invert. Segment "
+        "droplets in the BODIPY channel, nuclei in DAPI and cells in the membrane "
+        "channel, and compare with sim.label_images()."
     ),
     "device_effects": {
-        "Temperature": "Higher temperature increases lipid metabolism rate",
-        "Perfusion": "Delivers oleic acid (lipogenic) or forskolin (lipolytic) to modulate steatosis",
+        "Temperature": "Higher temperature speeds up lipid metabolism and all movement; 4 °C nearly stops them",
+        "Perfusion": "Drug = oleic acid (droplets appear and grow), Drug_B = forskolin (droplets shrink), Wash = medium, Fix = stops the sample",
     },
     "key_parameters": {
         "n_cells": "Number of hepatocytes (default 25)",
@@ -47,54 +51,21 @@ def create_sim(
     height=512,
     internal_scale=4,
 ) -> LipidDropletSim:
-    """Create a LipidDropletSim for lipid droplet imaging."""
+    """Create a hepatocyte culture with lipid droplets.
+
+    ``steatotic_fraction`` of the cells are fatty and hold ``steatotic_n_range`` droplets,
+    the others ``normal_n_range``; ``radius_range`` is their typical radius in px and
+    ``macrovesicular_fraction`` the share of fatty cells dominated by a few giant droplets.
+    """
     sim = LipidDropletSim(
-        n_cells=n_cells,
-        width=width,
-        height=height,
-        viewport_width=512,
-        viewport_height=512,
-        seed=seed,
-        jitter=0.7,
-        nucleus_fraction=0.3,
-        internal_scale=internal_scale,
-        textured_nuclei=True,
-        random_motility=0.04,
+        n_cells=n_cells, width=width, height=height, viewport_width=512, viewport_height=512,
+        seed=seed, internal_scale=internal_scale,
     )
-    sim._ld_init_kwargs = {
-        "steatotic_fraction": steatotic_fraction,
-        "normal_n_range": normal_n_range,
-        "steatotic_n_range": steatotic_n_range,
-        "radius_range": radius_range,
-        "macrovesicular_fraction": macrovesicular_fraction,
-    }
     sim.enable_lipid_droplets(
-        core=None,
-        normal_n_range=normal_n_range,
-        steatotic_n_range=steatotic_n_range,
-        steatotic_fraction=steatotic_fraction,
-        radius_range=radius_range,
-        intensity_mean=155.0,
-        intensity_std=42.0,
-        macrovesicular_fraction=macrovesicular_fraction,
+        normal_n_range=normal_n_range, steatotic_n_range=steatotic_n_range, steatotic_fraction=steatotic_fraction,
+        radius_range=radius_range, macrovesicular_fraction=macrovesicular_fraction,
     )
     return sim
-
-
-def _install_realistic_bodipy_render(sim: LipidDropletSim) -> None:
-    """Ensure ``sim`` uses LipidDropletSim's native 3D BODIPY 493/503 renderer.
-
-    Kept as a lightweight compatibility entry point — the full 3D spherical
-    droplet renderer, nuclear exclusion, diffuse cytoplasm, two-scale bloom,
-    and viewport-scale sCMOS sensor noise now live natively in
-    ``LipidDropletSim``.
-    """
-    if not hasattr(sim, "_ld_cells") or getattr(sim, "_ld_mode_id", None) is None:
-        return
-    sim._render_hooks[sim._ld_mode_id] = sim._render_lipid_droplets_full
-    if getattr(sim, "_ld_dirty", False) or sim._extra_channels[sim._ld_mode_id]["image"] is None:
-        sim._extra_channels[sim._ld_mode_id]["image"] = sim._render_lipid_droplets_full()
-        sim._ld_dirty = False
 
 
 def setup_lipid_droplet(
@@ -107,20 +78,10 @@ def setup_lipid_droplet(
     macrovesicular_fraction=0.15,
     **kwargs,
 ):
-    """Programmatic setup — .cfg is single source of truth for devices/channels.
-
-    ``macrovesicular_fraction`` defaults to 0.15: steatotic hepatocytes exhibit
-    a realistic mix of abundant micro-vesicular puncta, intermediate droplets,
-    and coalescing macro-vesicular globules.
-    """
+    """Load the culture into a microscope core; the .cfg defines devices and channels."""
     sim = create_sim(
-        n_cells=n_cells,
-        seed=seed,
-        steatotic_fraction=steatotic_fraction,
-        normal_n_range=normal_n_range,
-        steatotic_n_range=steatotic_n_range,
-        radius_range=radius_range,
-        macrovesicular_fraction=macrovesicular_fraction,
+        n_cells=n_cells, seed=seed, steatotic_fraction=steatotic_fraction, normal_n_range=normal_n_range,
+        steatotic_n_range=steatotic_n_range, radius_range=radius_range, macrovesicular_fraction=macrovesicular_fraction,
     )
     core = load_cfg(sim, Path(__file__).parent / "lipid_droplet.cfg")
     return core, sim
