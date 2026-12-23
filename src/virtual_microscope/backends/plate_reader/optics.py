@@ -195,10 +195,17 @@ def surface_height(lx, ly, s):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def _surface_at(x, y, surf):
-    """Liquid height at a plate position (inside the well array)."""
+def _cell(x, y):
+    """Column and row of the nearest well (a ray may leave the array within a step)."""
     cx = int((x + 6 * PITCH) / PITCH)
     cy = int((y + 4 * PITCH) / PITCH)
+    return min(max(cx, 0), 11), min(max(cy, 0), 7)
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def _surface_at(x, y, surf):
+    """Liquid height at a plate position (inside the well array)."""
+    cx, cy = _cell(x, y)
     return surface_height(
         x + 6 * PITCH - PITCH * (cx + 0.5), y + 4 * PITCH - PITCH * (cy + 0.5), surf[cy * 12 + cx]
     )
@@ -277,8 +284,7 @@ def _trace(ox, oy, oz, dx, dy, dz, tw, tb, ts, surf, wet, n_liq, bump, ink, pad,
         near = abs(sd)
         lx = ly = 0.0
         if inside:
-            cx = int((x + 6 * PITCH) / PITCH)
-            cy = int((y + 4 * PITCH) / PITCH)
+            cx, cy = _cell(x, y)
             lx = x + 6 * PITCH - PITCH * (cx + 0.5)
             ly = y + 4 * PITCH - PITCH * (cy + 0.5)
             iw = cy * 12 + cx
@@ -313,8 +319,7 @@ def _trace(ox, oy, oz, dx, dy, dz, tw, tb, ts, surf, wet, n_liq, bump, ink, pad,
         if sd2 < 0.0:
             m2 = PLASTIC
         elif abs(nx_) < 6 * PITCH and abs(ny_) < 4 * PITCH and Z_FLOOR - 0.2 < nz_ < Z_RIM:
-            c2 = int((nx_ + 6 * PITCH) / PITCH)
-            r2 = int((ny_ + 4 * PITCH) / PITCH)
+            c2, r2 = _cell(nx_, ny_)
             ax = nx_ + 6 * PITCH - PITCH * (c2 + 0.5)
             ay = ny_ + 4 * PITCH - PITCH * (r2 + 0.5)
             i2 = r2 * 12 + c2
@@ -379,8 +384,7 @@ def _trace(ox, oy, oz, dx, dy, dz, tw, tb, ts, surf, wet, n_liq, bump, ink, pad,
                         ig *= _bilinear(ink[1], u, v)
                         ib *= _bilinear(ink[2], u, v)
             else:
-                cx = int((px + 6 * PITCH) / PITCH)
-                cy = int((py + 4 * PITCH) / PITCH)
+                cx, cy = _cell(px, py)
                 lx = px + 6 * PITCH - PITCH * (cx + 0.5)
                 ly = py + 4 * PITCH - PITCH * (cy + 0.5)
                 s = surf[cy * 12 + cx]
@@ -396,7 +400,8 @@ def _trace(ox, oy, oz, dx, dy, dz, tw, tb, ts, surf, wet, n_liq, bump, ink, pad,
                 gx, gy, gz, ci = -gx, -gy, -gz, -ci
 
             if m2 == LIQUID and well < 0:
-                well = int((py + 4 * PITCH) / PITCH) * 12 + int((px + 6 * PITCH) / PITCH)
+                cx, cy = _cell(px, py)
+                well = cy * 12 + cx
                 mx, my = px, py
             if medium == LIQUID and m2 == PLASTIC and pz < Z_FLOOR + 0.3:
                 fx, fy = px, py
