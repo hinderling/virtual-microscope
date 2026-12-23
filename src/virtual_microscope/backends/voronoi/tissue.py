@@ -343,7 +343,7 @@ class Epithelium:
         order = calm[np.argsort(np.hypot(c[:, 0], c[:, 1] * 1.0) - 0.4 * np.sqrt(self.area(calm)))]
         for k in order[1:2]:
             self.phase[k] = 1.0 - 2.0 / self.cycle
-        self.births.clear()
+        self.births = [(k, m) for k, m in self.births if self.sister[k] >= 0]     # visible as sisters
 
     # ── Appearance of a new cell ──
 
@@ -561,12 +561,12 @@ class Epithelium:
         jj, ii = np.mgrid[0:PATCH, 0:PATCH]
         along = ((ii - self.mx[a]) * c + (jj - self.my[a]) * s) / ELL
         half = (1.0 / (1.0 + np.exp(np.clip(-along, -40, 40)))).astype(np.float32)
-        whole, box = self.phi[a].copy(), self.box[a].copy()
+        whole, box = self.phi[a].copy(), self.box[a].copy()        # the halves add up to the mother
         middle = np.array([(px + self.mx[a]) * self.h, (py + self.my[a]) * self.h])
         mother = int(self.id[a])
         keep = {n: np.copy(getattr(self, n)[a]) for n in (
             "vx", "vy", "base", "mit", "axis", "wobble", "hoechst", "ecad", "bulk", "tex", "splay", "poke",
-            "chrom", "chrom_walk", "polar", "nuc")}
+            "chrom", "chrom_walk", "polar", "nuc", "wave")}
         org = {n: getattr(self, n)[a].copy() for n in ("org_vel", "org_kind", "org_look", "org_amp", "org_walk")}
         spot = self.org[a].copy()
         for q, side in ((a, -1.0), (b, 1.0)):
@@ -640,6 +640,7 @@ class Epithelium:
             vy[s] += v * np.sin(self.axis[s])
         grip = np.full(cap, 1.0 - self.egta)
         ball = BALL * np.maximum(r, 0.35 * self.egta)
+        ball[s] *= smooth((self.mit[s] - CUT) / 6.0)                # the furrow starts gently
         soft = 1.25 - 0.95 * r * (self.mit >= 0.0)
         n_sub = max(1, int(math.ceil(dt / SUBSTEP - 1e-9)))
         sdt = dt / n_sub

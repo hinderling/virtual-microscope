@@ -88,6 +88,7 @@ class LivingEpitheliumSim(VoronoiSim):
         self._direct = False
         super().__init__(*args, **kwargs)
         self._mark = {name: self._to_slots(np.asarray(getattr(self, name))) for name in _MARKS}
+        self._relist()                                       # sisters that are there from the start look alike
         # The camera adds its noise in ``_finalize_output``; the pipelines blur, shift and bleach
         for pipe in (self._bf_pipeline, self._nuc_pipeline, self._mem_pipeline):
             pipe.noise_cfg = {}
@@ -139,6 +140,7 @@ class LivingEpitheliumSim(VoronoiSim):
         for name, old in marks.items():
             setattr(self, name, np.resize(old, self.n_cells))
             self._mark[name] = self._to_slots(getattr(self, name))
+        self._relist()
         self._fixed = 0.0
         self._fluidics_fixed = False
         self._reagent = {}
@@ -524,8 +526,8 @@ class LivingEpitheliumSim(VoronoiSim):
             return np.zeros((h, w), np.uint8)
         out = np.empty((h, w), np.uint8)
         pool = _noise_pool()
-        start = int(np.random.default_rng(
-            [int(self.seed) & 0xFFFFFFFF, int(self.mode), int(self._snap_count)]).integers(max(pool.size - h * w, 1)))
+        start = np.random.default_rng(
+            [int(self.seed) & 0xFFFFFFFF, int(self.mode), int(self._snap_count)]).integers(pool.size - w, size=h)
         fluo = self.mode != 0
         kn.expose(sig, _illumination(h, w, fluo), 1.0, FLUO_FLOOR.get(self.mode, 2.0) if fluo else 0.0,
                   0.075 if fluo else 0.022, 1.15 if fluo else 0.9, pool, start, out)

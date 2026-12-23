@@ -133,7 +133,7 @@ class Debris:
             self.z[i] = 1.0 + 5.0 * u
             # The dying cell condenses: at first it fills the hole it is squeezed out of
             fit = 0.80 * math.sqrt(max(float(tissue.area(np.array([k]))[0]), 0.0) / math.pi) / self.lump[i, 0, 2]
-            fit = min(max(fit, 1.0), 2.4)
+            fit = min(max(fit, 1.0), 1.8)
             self.size[i] = fit if self.amp[i] < 0.02 else self.size[i] + (fit - self.size[i]) * (1.0 - math.exp(-dt / 3.0))
         free = on & (self.rider < 0)
         if free.any():

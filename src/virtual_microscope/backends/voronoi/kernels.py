@@ -103,13 +103,13 @@ def borders(id1, id2, d1, d2, d3, table, ox, oy, s, ww, wh, ell, edge, near, cov
     """Distance ``edge`` of every pixel to the border of its cell (um, < 0 on bare substrate).
 
     Two sisters share one body until the contractile ring has passed: their border appears
-    from both ends inwards (``RING`` runs from beyond the cell's edge to -1.3).  ``near`` is the distance to the closest corner of three cells,
+    from both ends inwards (``RING`` runs from beyond the cell's edge to -1.3).
+    ``near`` is the distance to the closest corner of three cells,
     ``cover`` falls to 0 on bare substrate only: two cells in contact leave no gap.
     """
     h, w = id1.shape
     f32 = np.float32
     half = f32(0.5)
-    e = f32(ell)
     slack = f32(0.8 * ell)
     for y in range(h):
         wy = oy + (y + 0.5) / s
@@ -123,6 +123,7 @@ def borders(id1, id2, d1, d2, d3, table, ox, oy, s, ww, wh, ell, edge, near, cov
             a, b, c = d1[y, x], d2[y, x], d3[y, x]
             d = half * (a - b)
             t = half * (a - c)
+            free = a + slack
             if id2[y, x] >= 0 and table[k, RING] > f32(-1.3) and int(table[k, SISTER]) == id2[y, x]:
                 dx = f32(ox + (x + 0.5) / s) - table[k, MIDX]
                 dy = f32(wy) - table[k, MIDY]
@@ -131,12 +132,11 @@ def borders(id1, id2, d1, d2, d3, table, ox, oy, s, ww, wh, ell, edge, near, cov
                 off = abs(dy * table[k, AXC] - dx * table[k, AXS])
                 v = min(max((off - table[k, RING]) / f32(2.4) + half, f32(0.0)), f32(1.0))
                 v = v * v * (f32(3.0) - f32(2.0) * v)
-                both = f32(1.0) / (f32(1.0) + math.exp(-a / e)) + f32(1.0) / (f32(1.0) + math.exp(-b / e))
-                both = min(both, f32(0.995))
-                u = half * (max(a, e * f32(math.log(both / (f32(1.0) - both)))) - c)
+                joint = max(a, b)                         # both fields show the common body here
+                free += (f32(1.0) - v) * (joint - a)
+                u = half * (joint - c)
                 d = u + v * (d - u)
                 t = max(t, u) + v * (t - max(t, u))
-            free = a + slack
             v = min(max(free * f32(0.7) + f32(0.1), f32(0.0)), f32(1.0))
             cover[y, x] = v * v * (f32(3.0) - f32(2.0) * v)
             # Smooth minimum of the distances to the neighbour and to bare substrate
@@ -147,12 +147,12 @@ def borders(id1, id2, d1, d2, d3, table, ox, oy, s, ww, wh, ell, edge, near, cov
 
 @njit(cache=True, fastmath=True, nogil=True, inline="always")
 def _bilinear(tile, u, v):
-    n = tile.shape[0]
+    """Sample a periodic texture whose side is a power of two."""
+    mask = np.int32(tile.shape[0] - 1)
     fu, fv = math.floor(u), math.floor(v)
     a, b = np.float32(u - fu), np.float32(v - fv)
-    i, j = int(fu) % n, int(fv) % n
-    i1 = i + 1 if i + 1 < n else 0
-    j1 = j + 1 if j + 1 < n else 0
+    i, j = np.int32(fu) & mask, np.int32(fv) & mask
+    i1, j1 = (i + np.int32(1)) & mask, (j + np.int32(1)) & mask
     one = np.float32(1.0)
     return ((tile[j, i] * (one - a) + tile[j, i1] * a) * (one - b) + (tile[j1, i] * (one - a) + tile[j1, i1] * a) * b)
 
@@ -210,23 +210,25 @@ def shade_phase(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coa
             flat = table[k, HEIGHT] * (f32(0.50) + f32(0.10) * t + f32(0.30) * bump)
             # The cleft between two cells is where the light path is shortest; how clearly it
             # shows depends on how steeply the lateral membranes stand
-            seam = d / f32(0.62)
-            seam = math.exp(-seam * seam)
-            j = id2[y, x]
-            vary = f32(0.6)
-            if j >= 0:
-                ex = wx - table[j, CX]
-                ey = wy - table[j, CY]
-                ex -= fw * f32(math.floor(ex / fw + half))
-                ey -= fh * f32(math.floor(ey / fh + half))
-                vary = _bilinear(coarse, (half * (dx + ex) + table[k, TX] + table[j, TX]) * tile_px * f32(0.35),
-                                 (half * (dy + ey) + table[k, TY] + table[j, TY]) * tile_px * f32(0.35))
-                vary = min(max(f32(0.55) + f32(0.60) * vary, f32(-0.45)), f32(1.7))
-                m2 = max(m, table[j, ROUND])
-                vary *= one - f32(0.7) * m2
-            flat -= table[k, HEIGHT] * f32(0.36) * seam * vary
-            wide = d / f32(1.9) - one
-            flat += f32(0.05) * vary * math.exp(-wide * wide)        # cortical ridge next to the cleft
+            seam = vary = f32(0.0)
+            if d < f32(6.5):
+                seam = d / f32(0.62)
+                seam = math.exp(-seam * seam)
+                j = id2[y, x]
+                vary = f32(0.6)
+                if j >= 0:
+                    ex = wx - table[j, CX]
+                    ey = wy - table[j, CY]
+                    ex -= fw * f32(math.floor(ex / fw + half))
+                    ey -= fh * f32(math.floor(ey / fh + half))
+                    vary = _bilinear(coarse, (dx + ex + table[k, TX] + table[j, TX]) * tile_px * f32(0.18),
+                                     (dy + ey + table[k, TY] + table[j, TY]) * tile_px * f32(0.18))
+                    vary = min(max(f32(0.55) + f32(0.60) * vary, f32(-0.45)), f32(1.7))
+                    m2 = max(m, table[j, ROUND])
+                    vary *= one - f32(0.7) * m2
+                flat -= table[k, HEIGHT] * f32(0.36) * seam * vary
+                wide = d / f32(1.9) - one
+                flat += f32(0.05) * vary * math.exp(-wide * wide)    # cortical ridge next to the cleft
             grain = (f32(0.060) * tf + f32(0.055) * tc) * t * (f32(0.55) + f32(0.6) * bump) * (one - f32(0.80) * nuc[y, x])
             body = (one - m) * flat + (one - f32(0.55) * m) * grain
             if m > f32(0.002):
@@ -286,8 +288,9 @@ def shade_junctions(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine,
                     # Lateral walls lean towards the cell that spreads less at its base
                     lean = (table[k, SPLAY0] + table[k, SPLAY1] * (dx * table[k, SPLAY2] + dy * table[k, SPLAY3]) / r
                             - table[j, SPLAY0] - table[j, SPLAY1] * (ex * table[j, SPLAY2] + ey * table[j, SPLAY3]) / q)
-                    u = (half * (dx + ex) + table[k, TX] + table[j, TX]) * tile_px
-                    v = (half * (dy + ey) + table[k, TY] + table[j, TY]) * tile_px
+                    # Moves with the material of both cells
+                    u = half * (dx + ex + table[k, TX] + table[j, TX]) * tile_px
+                    v = half * (dy + ey + table[k, TY] + table[j, TY]) * tile_px
                     bead = f32(0.75) * _bilinear(coarse, u * f32(0.55), v * f32(0.55)) + f32(0.45) * _bilinear(fine, u * f32(0.8), v * f32(0.8))
                 amount = half * (own + other) * (one + f32(0.35) * mm)
                 a = d * sharp
@@ -459,24 +462,38 @@ def interfere(re, im, dre, dim, t, out):
 
 @njit(cache=True, fastmath=True, nogil=True)
 def wave(opd, loss, re, im):
-    """Complex amplitude behind the sample."""
+    """Complex amplitude behind the sample.
+
+    Sine and cosine from their series at a quarter of the angle, doubled twice: the compiler can
+    vectorise that, and it is exact to 1e-4 for the few radians a cell is thick.
+    """
     h, w = opd.shape
     f32 = np.float32
+    one, two = f32(1.0), f32(2.0)
     for y in range(h):
         for x in range(w):
-            a = f32(1.0) - loss[y, x]
-            re[y, x] = a * math.cos(opd[y, x])
-            im[y, x] = a * math.sin(opd[y, x])
+            a = one - loss[y, x]
+            q = f32(0.25) * opd[y, x]
+            q2 = q * q
+            s = q * (one - q2 * f32(1 / 6) * (one - q2 * f32(1 / 20) * (one - q2 * f32(1 / 42))))
+            c = one - q2 * f32(0.5) * (one - q2 * f32(1 / 12) * (one - q2 * f32(1 / 30) * (one - q2 * f32(1 / 56))))
+            s, c = two * s * c, one - two * s * s
+            re[y, x] = a * (one - two * s * s)
+            im[y, x] = a * two * s * c
 
 
 @njit(cache=True, fastmath=True, nogil=True)
 def expose(sig, flat, gain, offset, shot, read, pool, start, out):
-    """Camera: illumination profile, photon and read noise, 8-bit conversion."""
+    """Camera: illumination profile, photon and read noise, 8-bit conversion.
+
+    ``start`` gives every row its own place in the ``pool`` of normal deviates: with a single
+    offset the noise of two frames would be shifted copies of each other.
+    """
     h, w = sig.shape
     f32 = np.float32
     g, o, a, b = f32(gain), f32(offset), f32(shot), f32(read * read)
     for y in range(h):
-        row = pool[start + y * w:start + (y + 1) * w]
+        row = pool[start[y]:start[y] + w]
         for x in range(w):
             c = sig[y, x] * flat[y, x] * g
             c += math.sqrt(max(c, f32(0.0)) * a + b) * row[x] + o + f32(0.5)

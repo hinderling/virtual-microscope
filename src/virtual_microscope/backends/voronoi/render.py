@@ -143,13 +143,45 @@ class View:
         t, shape = self.t, (self.h, self.w)
         ell = ELL * t.h
         psi = np.empty((max(len(self.seen), 1), PATCH, PATCH), F32)
-        kn.distances(t.phi, self.seen, t.box, psi, ell, 4.6 * ell)
+        box = t.box.copy()
+        kn.distances(t.phi, self.seen, box, psi, ell, 4.6 * ell)
+        for a, k in enumerate(self.seen):
+            if self.table[k, kn.RING] > -1.3:
+                self._join(psi[a], k, box, ell)
         self.id1, self.id2 = np.empty(shape, np.int32), np.empty(shape, np.int32)
         d1, d2, d3 = (np.empty(shape, F32) for _ in range(3))
-        kn.territories(psi, self.which, self.seen, self.u0, self.v0, self.step, t.box, self.id1, self.id2, d1, d2, d3)
+        kn.territories(psi, self.which, self.seen, self.u0, self.v0, self.step, box, self.id1, self.id2, d1, d2, d3)
         self.edge, self.near, self.cover = (np.empty(shape, F32) for _ in range(3))
         kn.borders(self.id1, self.id2, d1, d2, d3, self.table, self.ox, self.oy, self.s, t.w, t.hgt, ell,
                    self.edge, self.near, self.cover)
+
+    def _join(self, psi: np.ndarray, k: int, box: np.ndarray, ell: float) -> None:
+        """Where the contractile ring is still open, a daughter shows the outline of the common body.
+
+        The two halves add up to the mother at the moment of division, so nothing changes on
+        screen until the ring constricts.
+        """
+        t, tab = self.t, self.table
+        s = int(t.sister[k])
+        dx = int((t.px0[s] - t.px0[k] + t.nx // 2) % t.nx - t.nx // 2)
+        dy = int((t.py0[s] - t.py0[k] + t.ny // 2) % t.ny - t.ny // 2)
+        both = t.phi[k].copy()
+        y0, y1, x0, x1 = max(dy, 0), min(PATCH + dy, PATCH), max(dx, 0), min(PATCH + dx, PATCH)
+        both[y0:y1, x0:x1] += t.phi[s, y0 - dy:y1 - dy, x0 - dx:x1 - dx]
+        box[k, 0], box[k, 1] = min(box[k, 0], max(t.box[s, 0] + dy, 0)), max(box[k, 1], min(t.box[s, 1] + dy, PATCH))
+        box[k, 2], box[k, 3] = min(box[k, 2], max(t.box[s, 2] + dx, 0)), max(box[k, 3], min(t.box[s, 3] + dx, PATCH))
+        lo = 1.0 / (1.0 + math.exp(4.6))
+        both = np.clip(both, lo, 1.0 - lo)
+        both = ell * np.log(both / (1.0 - both))
+        # Node positions relative to the middle of the spindle (um)
+        mid = t.wrap(tab[k, [kn.MIDX, kn.MIDY]] - np.array([t.px0[k], t.py0[k]]) * t.h - 0.5 * PATCH * t.h) + 0.5 * PATCH * t.h
+        x = np.arange(PATCH)[None, :] * t.h - mid[0]
+        y = np.arange(PATCH)[:, None] * t.h - mid[1]
+        c, sn = tab[k, kn.AXC], tab[k, kn.AXS]
+        v = np.clip((np.abs(y * c - x * sn) - tab[k, kn.RING]) / 2.4 + 0.5, 0.0, 1.0)
+        v = v * v * (3.0 - 2.0 * v)
+        both += 0.01 * t.side[k] * (x * c + y * sn)                # a hair's breadth decides who owns a pixel
+        psi += ((1.0 - v) * (both - psi)).astype(F32)
 
     def _nuclei(self) -> None:
         """Interphase nuclei: coverage, stained chromatin and its texture."""
@@ -252,8 +284,8 @@ class View:
             a.append(c[:, :, 4] + t.turn[k][:, None] * (1.0 - pro) + (lay - c[:, :, 4]) * pro + 0.12 * w[:, :, 2])
             length.append(c[:, :, 3] * size * (1.15 - 0.25 * pro))
             width.append(np.full_like(px, 0.62 * size) + 0.25 * (1.0 - pro) + 0.35 * pack)
-            # Before anaphase the two halves lie on top of each other
-            amp.append(np.zeros_like(px) + 0.5 * mine * (1.0 + (t.sister[k] >= 0)[:, None]) * self.condensed[q][:, None])
+            # One of the two chromatids of every chromosome; before anaphase they lie on top of each other
+            amp.append(np.zeros_like(px) + 0.6 * mine * self.condensed[q][:, None])
         x, y, a, length, width, amp = (np.stack(v, 1).reshape(len(q), -1) for v in (x, y, a, length, width, amp))
         blur = 0.05 * abs(self.focus)
         width = np.hypot(width, blur)
@@ -309,7 +341,7 @@ class View:
             soft = np.clip((soft - 0.2) / 0.8, 0.0, 1.0)
             kn.stamp_ellipses(opd, x, y, r, r, one, none, path, soft, self.id1, who)
             # Large dying cells are lenses too: bright in the middle, dark at the rim
-            lens = F32(0.30) * path * np.clip((r / s - 3.0) / 4.0, 0.0, 1.0)
+            lens = F32(0.55) * path * np.clip((r / s - 3.0) / 5.0, 0.0, 1.0)
             kn.stamp_ellipses(self.gleam, x, y, r * F32(0.86), r * F32(0.86), one, none, lens, one, self.id1, who)
             kn.stamp_ellipses(loss, x, y, r, r, one, none, F32(0.10) * path, soft, self.id1, who)
         self._path = opd, np.clip(loss, 0.0, 0.85, out=loss)

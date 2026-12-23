@@ -22,7 +22,7 @@ import math
 import numpy as np
 from numba import njit
 
-PATCH = 84            # nodes along the side of a cell's patch: must hold the largest, most stretched cell
+PATCH = 96            # nodes along the side of a cell's patch: must hold the largest, most stretched cell
 ELL = 1.25            # half width of an outline (nodes)
 RATE = 0.27           # relaxation rate of the field (1/s); curvature flow has mobility RATE * ELL**2
 FILL = 0.9            # speed at which overlaps are resolved (nodes/s) ...
