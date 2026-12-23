@@ -292,51 +292,46 @@ def movie_cardio(seed: int = 0) -> list[np.ndarray]:
 
 # ── 5. celegans ──────────────────────────────────────────────────────────────
 
+def _celegans_look(sim, objective: int, x: float, y: float) -> np.ndarray:
+    """DIC picture with the turret at ``objective`` and the stage at (x, y)."""
+    sim.current_objectiv = objective
+    sim._dof = sim._dof_table.get(objective, 4.0)
+    _center_camera(sim, x, y)
+    return to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0))
+
+
 def movie_celegans(seed: int = 0) -> list[np.ndarray]:
-    """20x crawling C. elegans: Nomarski DIC -> myo-2::GFP pharynx + myo-3::mCherry muscle."""
+    """C. elegans plate: 10x overview, then 20x on one adult: DIC -> GFP pharynx + mCherry muscle."""
     from virtual_microscope.backends.celegans import create_sim
 
     stop_realtime_engine()
-    sim = create_sim(world_size=1024, worm_length=240.0, worm_width=20.0, seed=seed)
+    sim = create_sim(seed=seed)
     sim.auto_step = False
-    sim.current_objectiv = 20
-    sim._dof = sim._dof_table.get(20, 4.0)
 
-    cam_x, cam_y = sim.get_body_center()
-    n_frames = 96
+    x0, y0 = sim.width / 2.0, sim.height / 2.0
+    cam = np.array(sim.get_body_center())
+    n_frames, turret = 110, 46
     frames: list[np.ndarray] = []
     for i in range(n_frames):
         if i > 0:
-            sim.step(dt=0.05)
-
-        wx, wy = sim.get_body_center()
-        # Smoothly damped camera follow so agar background visibly drifts past the crawling worm
-        cam_x += 0.16 * (wx - cam_x)
-        cam_y += 0.16 * (wy - cam_y)
-        margin = 135.0
-        cam_x = float(np.clip(cam_x, margin, sim.width - margin))
-        cam_y = float(np.clip(cam_y, margin, sim.height - margin))
-        _center_camera(sim, cam_x, cam_y)
-
-        dic = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0))
-        alpha_gfp = smoothstep(26, 42, i)
-        alpha_mch = smoothstep(56, 70, i)
-        if alpha_gfp <= 0.0:
+            sim.step(dt=0.1)
+        # the stage chases the worm with some lag, so the agar drifts past
+        cam += 0.22 * (np.array(sim.get_body_center()) - cam)
+        if i < turret:
+            frames.append(_celegans_look(sim, 10, x0, y0))
+            continue
+        dic = _celegans_look(sim, 20, *cam)
+        if i < turret + 4:
+            frames.append(crossfade(_celegans_look(sim, 10, x0, y0), dic, (i - turret + 1) / 5.0))
+            continue
+        alpha = smoothstep(72, 88, i)
+        if alpha <= 0.0:
             frames.append(dic)
             continue
-
-        gfp = snap_mode(sim, mode=1, exposure=58.0, intensity=1.0)
-        gfp_rgb = _linear_lut(gfp, (42.0, 248.0, 56.0))
-        if alpha_mch > 0.0:
-            mch = snap_mode(sim, mode=2, exposure=55.0, intensity=1.0)
-            mch_rgb = _linear_lut(mch, (235.0, 58.0, 92.0))
-            mch_scaled = (mch_rgb.astype(np.float32) * alpha_mch).astype(np.uint8)
-            fluo = screen_merge(gfp_rgb, mch_scaled)
-        else:
-            fluo = add_scmos_floor(gfp_rgb, pedestal=2.2, read_sigma=1.2)
-        bf_w = 0.28 * alpha_mch
-        comp = overlay_fluo_on_bf(dic, fluo, bf_weight=bf_w, fluo_weight=1.0)
-        frames.append(crossfade(dic, comp, alpha_gfp))
+        gfp = _linear_lut(snap_mode(sim, mode=1, exposure=55.0, intensity=1.0), (42.0, 248.0, 56.0))
+        mch = _linear_lut(snap_mode(sim, mode=2, exposure=55.0, intensity=1.0), (235.0, 58.0, 92.0))
+        comp = overlay_fluo_on_bf(dic, screen_merge(gfp, mch), bf_weight=0.28, fluo_weight=1.0)
+        frames.append(crossfade(dic, comp, alpha))
 
     return frames
 
