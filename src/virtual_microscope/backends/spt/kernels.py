@@ -11,7 +11,7 @@ from __future__ import annotations
 import numpy as np
 from numba import njit
 
-from .cells import NT, TILE_PER_UM, cell_height, edge_distance, nucleus_q, wrap_sample
+from .cells import NT, ROUND, TILE_PER_UM, cell_height, edge_distance, nucleus_q, wrap_sample
 
 H = 0.01          # s, internal tick
 HIST = 100        # ticks remembered (1 s): longest exposure with full motion blur
@@ -336,6 +336,10 @@ def draw_movers(buf, hx, hy, hz, ha, head, n_sub, i0, i1, xc, yc, ppu, W, focus,
     pad = 40.0
     for i in range(i0, i1):
         ax = ay = az = aw = 0.0
+        # Sub-images closer together than a fraction of the (defocused) spot are taken as one.
+        jz = int(min(max((hz[head, i] - focus + zmax) / dz, 0.0), lut.shape[0] - 1.0))
+        join = 0.10 + (0.10 * max(cut[jz] - 7.0, 0.0)) ** 2
+        faint = 0.25 / lut[jz, 0]
         ox = hx[head, i] - xc
         oy = hy[head, i] - yc
         sx = xc + W * np.round(ox / W)
@@ -354,14 +358,15 @@ def draw_movers(buf, hx, hy, hz, ha, head, n_sub, i0, i1, xc, yc, ppu, W, focus,
                 a *= np.exp(-z * inv_d)
             px = (hx[k, i] - sx) * ppu + 0.5 * w - 0.5
             py = (hy[k, i] - sy) * ppu + 0.5 * h - 0.5
-            if aw > 0.0 and (px - ax / aw) ** 2 + (py - ay / aw) ** 2 > 0.10:
-                splat(buf, ax / aw, ay / aw, az / aw - focus, aw * gain, lut, dz, zmax, dr, cut)
+            if aw > 0.0 and (px - ax / aw) ** 2 + (py - ay / aw) ** 2 > join:
+                if aw * gain * n_sub > faint:
+                    splat(buf, ax / aw, ay / aw, az / aw - focus, aw * gain, lut, dz, zmax, dr, cut)
                 ax = ay = az = aw = 0.0
             ax += a * px
             ay += a * py
             az += a * z
             aw += a
-        if aw > 0.0:
+        if aw * gain * n_sub > faint:
             splat(buf, ax / aw, ay / aw, az / aw - focus, aw * gain, lut, dz, zmax, dr, cut)
 
 
@@ -430,7 +435,7 @@ def draw_puffs(buf, ev, xc, yc, ppu, W, inv_d, gain, sig_psf, d_spread):
 
 
 @njit(cache=True, nogil=True)
-def draw_cells(out, xc, yc, um_per_node, W, cx, cy, R, Sl, rmax, nuc, h_lam, h_nuc, haze, membrane, dense,
+def draw_cells(out, xc, yc, um_per_node, W, cx, cy, R, Sl, vel, rmax, nuc, h_lam, h_nuc, haze, membrane, dense,
                tile, soft, inv_d, leak, b_mem, b_haze):
     """Diffuse fluorescence of every cell in view: basal membrane sheet plus cytoplasmic haze.
 
@@ -469,10 +474,19 @@ def draw_cells(out, xc, yc, um_per_node, W, cx, cy, R, Sl, rmax, nuc, h_lam, h_n
                         if d > -2.5 * soft:
                             u = min(max(0.5 + d / (4.0 * soft), 0.0), 1.0)
                             cov = u * u * (3.0 - 2.0 * u)
-                            # The rim of the lamella is folded and closest to the glass.
-                            rim = 1.0 + 0.30 * np.exp(-((d - 0.35) / 0.45) ** 2) + 0.16 * np.exp(-max(d, 0.0) / 2.2)
+                            rim = 1.0
+                            if d < 6.0 and h_lam[c] < ROUND:
+                                # Where the edge is protruding, the lamellipodium is folded and lies
+                                # flat on the glass: a bright band that comes and goes with the activity.
+                                f = (np.arctan2(y - cy[c], x - cx[c]) / 6.2831853) % 1.0 * NT
+                                m = int(f)
+                                v = vel[c, m % NT] * (1.0 - f + m) + vel[c, (m + 1) % NT] * (f - m)
+                                act = min(max(0.35 + 9.0 * v, 0.05), 1.3)
+                                rim += act * (0.45 * np.exp(-((d - 0.40) / 0.45) ** 2) + 0.24 * np.exp(-max(d, 0.0) / 1.8))
                             if inv_d > 0.0:
                                 g = min(max(0.080 - 0.024 * t, 0.022), 0.17)
+                                if h_lam[c] > ROUND:     # only the underside of a round cell touches
+                                    g += 0.30 * max(0.0, 1.0 - d / (0.62 * rmax[c])) ** 2
                                 e = np.exp(-g * inv_d) * (1.0 - 0.18 * np.exp(-0.7 * q))
                             else:
                                 e = 1.0 + 0.06 * t
@@ -742,3 +756,19 @@ def step_specks(h, K, W, no_bleach, power, rng):
                 K[i, SP_VIS] = 0.0
         elif u < 0.25 * h:
             K[i, SP_ON] = 1.0
+
+
+@njit(cache=True, nogil=True)
+def step_crowd(h, cell, D, diff, cx, cy, R, Sl, rng):
+    """Membrane molecules of overexpressing cells: far too many to track, so only their shimmer counts."""
+    s = np.sqrt(2.0 * diff * h)
+    for i in range(len(cell)):
+        x = D[i, 0] + s * rng.standard_normal()
+        y = D[i, 1] + s * rng.standard_normal()
+        d = edge_distance(x, y, cell[i], cx, cy, R, Sl)
+        if d < 0.15:                         # step back in towards the middle of the cell
+            r = np.hypot(x - cx[cell[i]], y - cy[cell[i]]) + 1e-9
+            m = min(2.0 * (0.15 - d), 1.5) / r
+            x -= m * (x - cx[cell[i]])
+            y -= m * (y - cy[cell[i]])
+        D[i, 0], D[i, 1] = x, y

@@ -60,10 +60,10 @@ class SPTSim(SimBase):
     PX_SCALE = 0.5                      # µm per world pixel
 
     # Expected camera counts at 50 ms exposure and intensity 1, in the middle of the field.
-    _MOLECULE = 1250.0                  # one GFP touching the glass, summed over its spot (100x)
-    _GLASS_TIRF, _GLASS_WF = 8.0, 40.0  # medium, immersion oil
-    _MEMBRANE_TIRF, _MEMBRANE_WF = 40.0, 9.0
-    _HAZE_WF = 15.0                     # per µm of cell thickness
+    _MOLECULE = 2600.0                  # one GFP touching the glass, summed over its spot (100x)
+    _GLASS_TIRF, _GLASS_WF = 11.0, 44.0  # medium, immersion oil
+    _MEMBRANE_TIRF, _MEMBRANE_WF = 66.0, 11.0
+    _HAZE_WF = 18.0                     # per µm of cell thickness
 
     def __init__(
         self,
@@ -130,7 +130,8 @@ class SPTSim(SimBase):
         self._world_um = world_size * self.PX_SCALE
         self._cells = CellField(self._world_um, self._seed)
         self._tiles = noise_tiles(self._seed)
-        self._tile = np.empty((512, 512), np.float32)
+        self._tile = np.empty((512, 512), np.float32)       # basal membrane: fine and coarse patches
+        self._tile_body = np.empty((512, 512), np.float32)  # cell body: only soft, out-of-focus shapes
         self._tile_time = -1e9
         self._refresh_tile()
         self._tracks, self._track_len = microtubules(self._cells, 18, 96, self._seed)
@@ -165,7 +166,7 @@ class SPTSim(SimBase):
             rng.uniform(0, 2 * np.pi, nb), np.zeros(nb), rng.uniform(0.35, 1.0, nb),
             rng.normal(0, 0.12, nb), rng.uniform(10, 70, nb),
         ])
-        self._adh_cell = np.concatenate([np.zeros(34, np.int64), np.repeat(np.arange(1, n), 14)])
+        self._adh_cell = np.concatenate([np.zeros(64, np.int64), np.repeat(np.arange(1, n), 26)])
         self._adh = np.zeros((len(self._adh_cell), 7))
         c = self._cells
         for i in range(len(self._adh)):
@@ -173,6 +174,13 @@ class SPTSim(SimBase):
         self._adh[:, K.A_AGE] = rng.uniform(0, 1, len(self._adh)) * self._adh[:, K.A_LIFE]
         self._gran_cell = np.concatenate([np.zeros(46, np.int64), np.repeat(np.arange(1, n), 16)])
         ng = len(self._gran_cell)
+        crowd = np.flatnonzero(c.dense)
+        self._crowd_cell = np.repeat(crowd, (2600 * c.dense[crowd]).astype(int))
+        self._crowd = np.empty((len(self._crowd_cell), 2))
+        for i, q in enumerate(self._crowd_cell):
+            self._crowd[i] = K.random_in_cell(q, 0.3, c.cx, c.cy, c.R, c.S, c.rmax, rng)
+        self._crowd_z = np.full(len(self._crowd), 0.07)
+        self._crowd_amp = rng.lognormal(-0.3, 0.45, len(self._crowd))
         a, rad = rng.uniform(0, 2 * np.pi, ng), rng.normal(8.8, 2.4, ng).clip(5.0, 15.0)
         self._gran = np.zeros((ng, 6))
         self._gran[:, K.G_X] = c.cx[self._gran_cell] + c.nuc[self._gran_cell, 0] + rad * np.cos(a)
@@ -253,7 +261,7 @@ class SPTSim(SimBase):
             a = f + side * rng.uniform(0.35, 0.75)
             spots.append(W / 2 + rng.uniform(12.0, 15.5) * np.array([np.cos(a), np.sin(a)]))
         for p in spots:
-            rows.append((*p, 0.05, rng.uniform(4.5, 8.0), 1.0, 1.0, 2.0))
+            rows.append((*p, 0.05, rng.uniform(6.0, 11.0), 1.0, 1.0, 2.0))
         self._specks = np.array(rows, float)
 
     def _warm_up(self) -> None:
@@ -277,7 +285,8 @@ class SPTSim(SimBase):
     def _refresh_tile(self) -> None:
         """Adhesion pattern of the membranes; it changes over tens of seconds, so 5 updates/s suffice."""
         if abs(self._time - self._tile_time) >= 0.2 - 1e-9:
-            blend_tiles(*self._tiles, self._time, np.array([210.0, 95.0, 41.0]), np.array([0.55, 0.60, 0.55]), self._tile)
+            blend_tiles(*self._tiles, self._time, np.array([210.0, 95.0, 41.0]), np.array([0.50, 0.55, 0.50]), 1.0, self._tile)
+            blend_tiles(*self._tiles, self._time, np.array([150.0, 61.0, 41.0]), np.array([0.70, 0.42, 0.0]), 0.0, self._tile_body)
             self._tile_time = self._time
 
     def _advance(self, n_ticks: int, dark: bool) -> None:
@@ -301,6 +310,7 @@ class SPTSim(SimBase):
         K.step_fibres(h, self._fib_cell, self._fib, c.R, rng)
         K.step_adhesions(h, self._adh_cell, self._adh, c.cx, c.cy, c.R, c.S, c.rmax, c.lead, rng)
         K.step_granules(h, self._gran_cell, self._gran, c.cx, c.cy, c.R, c.S, c.nuc, c.h_lam, c.h_nuc, rng)
+        K.step_crowd(h, self._crowd_cell, self._crowd, self.D_free, c.cx, c.cy, c.R, c.S, rng)
         K.step_specks(h, self._specks, self._world_um, dark, self._laser_power, rng)
         # Thermal drift of the stage: a few nanometres per second, wandering, never far.
         k = np.exp(-h / 25.0)
@@ -376,8 +386,8 @@ class SPTSim(SimBase):
         soft = max(0.11, 0.7 / ppu)
         gain = 0.65 if (tirf and not evan) else 1.0
         K.draw_cells(
-            coarse, xc, yc, 2.0 / ppu, self._world_um, c.cx, c.cy, c.R, c.S, c.rmax, c.nuc, c.h_lam, c.h_nuc,
-            c.haze, c.membrane, c.dense, self._tile, soft, inv_d, leak * gain,
+            coarse, xc, yc, 2.0 / ppu, self._world_um, c.cx, c.cy, c.R, c.S, c.vel, c.rmax, c.nuc, c.h_lam, c.h_nuc,
+            c.haze, c.membrane, c.dense, self._tile if evan else self._tile_body, soft, inv_d, leak * gain,
             self._MEMBRANE_TIRF if evan else gain * self._MEMBRANE_WF, self._HAZE_WF,
         )
         blur = abs(focus) * 0.45 * ppu * 0.5
@@ -407,11 +417,14 @@ class SPTSim(SimBase):
         K.draw_fibres(buf, self._fib_cell, self._fib, c.cx, c.cy, c.R, xc, yc, ppu, W, sig_f, mem, c.membrane, dim)
         K.draw_filopodia(buf, self._filo_cell, self._filo, c.cx, c.cy, c.R, xc, yc, ppu, W, sig_f, mem, c.membrane, dim)
         if evan:
-            K.draw_adhesions(buf, self._adh_cell, self._adh, xc, yc, ppu, W, float(np.hypot(sig_f, 0.16 * ppu)), 11.0 * dim, c.membrane)
+            K.draw_adhesions(buf, self._adh_cell, self._adh, xc, yc, ppu, W, float(np.hypot(sig_f, 0.13 * ppu)), 24.0 * dim, c.membrane)
         g, s = self._gran, self._specks
         K.draw_points(buf, g[:, 0], g[:, 1], g[:, 2], g[:, 3], xc, yc, ppu, W, focus, inv_d, point * 1.7, *lut)
         K.draw_points(buf, s[:, 0], s[:, 1], s[:, 2], s[:, 3] * s[:, 4] * s[:, 5], xc, yc, ppu, W, focus, inv_d, point * 0.75, *lut)
 
+        if len(self._crowd):
+            K.draw_points(buf, self._crowd[:, 0], self._crowd[:, 1], self._crowd_z, self._crowd_amp, xc, yc, ppu, W,
+                          focus, inv_d, point, *lut)
         n_sub = int(np.clip(round(exposure_ms / (1000.0 * K.H)), 1, K.HIST))
         hist = (self._hx, self._hy, self._hz, self._ha, self._head, n_sub)
         view = (xc, yc, ppu, W, focus, inv_d)

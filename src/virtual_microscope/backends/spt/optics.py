@@ -85,12 +85,12 @@ def illumination_map(tirf: bool, objective: int, h: int, w: int, seed: int) -> n
     u = (xn - cx) * np.cos(phi) + (yn - cy) * np.sin(phi)
     v = -(xn - cx) * np.sin(phi) + (yn - cy) * np.cos(phi)
     r2 = (u * ell) ** 2 + (v / ell) ** 2
-    beam = np.exp(-(0.62 if tirf else 0.2) * r2)
+    beam = np.exp(-(0.78 if tirf else 0.22) * r2)
     k_fr = 1.0 if tirf else 0.35
     fringes = np.ones_like(beam)
     # Two sets of slightly bent interference fringes that share a rough direction.
     base = rng.uniform(0, np.pi)
-    for amp, period in ((0.040, rng.uniform(38, 60)), (0.028, rng.uniform(90, 150)), (0.016, rng.uniform(17, 24))):
+    for amp, period in ((0.065, rng.uniform(38, 60)), (0.050, rng.uniform(90, 150)), (0.022, rng.uniform(17, 24))):
         a = base + rng.normal(0, 0.35)
         bend = rng.uniform(-0.22, 0.22)
         t = (xn * np.cos(a) + yn * np.sin(a)) + bend * (-xn * np.sin(a) + yn * np.cos(a)) ** 2
@@ -110,11 +110,11 @@ def illumination_map(tirf: bool, objective: int, h: int, w: int, seed: int) -> n
         qx, qy = dust.uniform(0, w), dust.uniform(0, h)
         rd = np.sqrt((xx - qx) ** 2 + ((yy - qy) * dust.uniform(0.85, 1.15)) ** 2)
         rad0 = dust.uniform(9, 20)
-        disc = 1.0 / (1.0 + np.exp((rd - rad0) / 2.2))
+        disc = 0.5 - 0.5 * np.tanh((rd - rad0) / 4.4)
         core = np.exp(-(rd / (0.45 * rad0)) ** 2)
         shade -= dust.uniform(0.03, 0.075) * (disc - 0.45 * core)
     out = beam * np.maximum(fringes, 0.2) * shade
-    return (out * (1.18 if tirf else 1.06)).astype(np.float32)
+    return (out * (1.24 if tirf else 1.06)).astype(np.float32)
 
 
 class Camera:

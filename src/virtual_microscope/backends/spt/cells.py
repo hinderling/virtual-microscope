@@ -15,9 +15,10 @@ from numba import njit
 from scipy.ndimage import gaussian_filter, gaussian_filter1d
 
 NT = 512          # outline nodes per cell
-N_SLOW = 48       # control points of the slow protrusion pattern
+N_SLOW = 30       # control points of the slow protrusion pattern
 N_RUF = 144       # control points of the fast ruffles
 CONTACT_GAP = 0.22
+ROUND = 3.0         # lamella height above which a cell counts as rounded up
 
 
 # ── Outline geometry (kernels) ───────────────────────────────────────────────
@@ -132,6 +133,7 @@ def move_edge(c, h, cx, cy, R, Rh, S, lead, slow, ruf, vel, rmax, W, scratch, rn
     _smooth_ou(slow[c], scratch[:N_SLOW], np.exp(-h / 16.0), np.sqrt(1.0 - np.exp(-2 * h / 16.0)), 1, rng)
     _smooth_ou(ruf[c], scratch[:N_RUF], np.exp(-h / 3.5), np.sqrt(1.0 - np.exp(-2 * h / 3.5)), 1, rng)
     dth = 2.0 * np.pi / NT
+    size = min(1.2, rmax[c] / 24.0)
     k_v = 1.0 - np.exp(-h / 1.2)
     top = 0.0
     for i in range(NT):
@@ -139,7 +141,7 @@ def move_edge(c, h, cx, cy, R, Rh, S, lead, slow, ruf, vel, rmax, W, scratch, rn
         act = _ring(slow[c], u)
         r = R[c, i]
         # Protrusion follows actin activity; slow elastic recovery keeps the cell its size.
-        want = lead[c, i] * (0.085 * act + 0.030 * _ring(ruf[c], u)) - (r - Rh[c, i]) / 45.0
+        want = size * lead[c, i] * (0.062 * act + 0.045 * _ring(ruf[c], u)) - (r - Rh[c, i]) / 45.0
         p = _contact_push(c, i * dth, r, cx, cy, R, S, rmax, W, CONTACT_GAP)
         if p > 0.0:                       # contact inhibition: stop and give way
             want = min(want, 0.0) - 0.5 * p
@@ -190,6 +192,9 @@ def cell_height(d, q, h_lam, h_nuc):
     """Distance from the basal to the dorsal membrane: thin lamella, dome over the nucleus."""
     if d <= 0.0:
         return 0.0
+    if h_lam > ROUND:           # rounded-up cell: a ball sitting on the glass
+        f = 1.0 - min(d / h_lam, 1.0)
+        return h_nuc * np.sqrt(max(1.0 - f * f, 0.0))
     return 0.18 * (1.0 - np.exp(-d / 0.25)) + h_lam * (1.0 - np.exp(-d / 4.0)) + h_nuc * np.exp(-0.62 * q) * (
         1.0 - np.exp(-d / 1.5)
     )
@@ -205,7 +210,7 @@ def _outline(rng: np.random.Generator, radius: float, front: float, kind: str) -
         r = np.ones(NT)
         for m in range(2, 7):
             r += rng.normal(0, 0.06 / m) * np.cos(m * th + rng.uniform(0, 6.28))
-        return radius * r, np.full(NT, 0.25)
+        return radius * r, np.full(NT, 0.10)
 
     # Adhesion corners. The front is a wide fan, the rear ends in a tail, the sides are pulled in.
     n_front = int(rng.integers(3, 5))
@@ -247,8 +252,8 @@ def _outline(rng: np.random.Generator, radius: float, front: float, kind: str) -
     r = np.interp(th, a, np.hypot(dense[:, 0], dense[:, 1]), period=2 * np.pi)
     r = gaussian_filter1d(r, 5.0, mode="wrap")
     # Small irregularities on all scales: no edge of a living cell is a drawn curve.
-    for m in range(5, 46):
-        r += rng.normal(0, 0.055 / m**0.9) * np.cos(m * th + rng.uniform(0, 6.28))
+    for m in range(7, 60):
+        r += rng.normal(0, 0.060 / m**0.85) * np.cos(m * th + rng.uniform(0, 6.28))
     r *= radius / np.sqrt(np.mean(r**2))
     lead = 0.30 + 0.80 * np.exp(-((np.angle(np.exp(1j * (th - front))) / (0.62 * fan)) ** 2) ** 1.5)
     lead += 0.35 * gaussian_filter1d(np.clip(rng.normal(0, 6, NT), -9, 12), 26, mode="wrap").clip(0)
@@ -319,8 +324,8 @@ class CellField:
                 rng.uniform(6.4, 8.4) if not rnd else 5.0, rng.uniform(4.6, 6.0) if not rnd else 4.4,
                 fronts[c] + rng.normal(0, 0.5),
             )
-            self.h_lam[c] = 1.0 * rng.uniform(0.7, 1.3) if not rnd else 5.0
-            self.h_nuc[c] = 4.4 * rng.uniform(0.8, 1.2) if not rnd else 8.0
+            self.h_lam[c] = 1.0 * rng.uniform(0.7, 1.3) if not rnd else radii[c]
+            self.h_nuc[c] = 4.4 * rng.uniform(0.8, 1.2) if not rnd else 6.5
         # Haze: diffuse fluorescence in the cytoplasm. Transfection is patchy: most neighbours show
         # only autofluorescence, a few overexpress far beyond single-molecule density.
         self.haze = rng.uniform(0.42, 0.75, n)
@@ -357,18 +362,26 @@ TILE_PER_UM = 8.0
 
 
 @njit(cache=True, nogil=True)
-def blend_tiles(cs, sn, t, periods, weights, out):
-    """Current state of the churning texture (unit-ish variance)."""
+def blend_tiles(cs, sn, t, periods, weights, patchy, out):
+    """Current state of the churning texture (unit-ish variance).
+
+    `patchy` > 0 adds sparse small tight contacts and dark lifted pockets on top of the soft shading,
+    as in the footprint of a real cell.
+    """
     n = out.shape[0]
+    patchy = np.float32(patchy)
+    lim_m, lim_f = np.float32(0.9 * weights[1]), np.float32(1.1 * weights[2])
     a0, b0 = np.float32(weights[0] * np.cos(6.2831853 * t / periods[0])), np.float32(weights[0] * np.sin(6.2831853 * t / periods[0]))
     a1, b1 = np.float32(weights[1] * np.cos(6.2831853 * t / periods[1])), np.float32(weights[1] * np.sin(6.2831853 * t / periods[1]))
     a2, b2 = np.float32(weights[2] * np.cos(6.2831853 * t / periods[2])), np.float32(weights[2] * np.sin(6.2831853 * t / periods[2]))
     for i in range(n):
         for j in range(n):
-            out[i, j] = (
-                a0 * cs[0, i, j] + b0 * sn[0, i, j] + a1 * cs[1, i, j] + b1 * sn[1, i, j]
-                + a2 * cs[2, i, j] + b2 * sn[2, i, j]
-            )
+            m = a1 * cs[1, i, j] + b1 * sn[1, i, j]
+            f = a2 * cs[2, i, j] + b2 * sn[2, i, j]
+            v = a0 * cs[0, i, j] + b0 * sn[0, i, j] + m + f
+            if patchy > 0.0:
+                v += patchy * (max(f - lim_f, np.float32(0.0)) * np.float32(2.4) - max(-m - lim_m, np.float32(0.0)) * np.float32(1.6))
+            out[i, j] = v
 
 
 def microtubules(cells: CellField, n_tracks: int, nodes: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
@@ -392,7 +405,7 @@ def microtubules(cells: CellField, n_tracks: int, nodes: int, seed: int) -> tupl
             d = edge_distance(x, y, 0, cells.cx, cells.cy, cells.Rh, cells.S)
             if d < 1.6:
                 break
-            curv += -curv * 0.05 + rng.normal(0, 0.014)
+            curv += -curv * 0.04 + rng.normal(0, 0.026)
             if d < 5.0:       # near the edge microtubules bend and run along it
                 rad = np.arctan2(y - cells.cy[0], x - cells.cx[0])
                 out = np.sin(a - rad)
