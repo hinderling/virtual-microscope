@@ -185,35 +185,27 @@ def movie_reaction_diffusion(seed: int = 0) -> list[np.ndarray]:
 # ── 4. sperm ─────────────────────────────────────────────────────────────────
 
 def movie_sperm(seed: int = 0) -> list[np.ndarray]:
-    """20x CASA mammalian spermatozoa: luminous negative phase-contrast -> Hoechst/DAPI overlay."""
+    """20x CASA semen sample, 0.1x real time: swimmers around a clump, then their stained nuclei."""
     from virtual_microscope.backends.sperm import create_sim
-    from virtual_microscope.backends.sperm.showcase import _best_cluster_offset
 
-    sim = create_sim(n_sperm=104, seed=seed)
+    sim = create_sim(n_sperm=130, seed=seed + 4)
     sim.auto_step = False
-    for _ in range(4):
-        sim.step(dt=0.30)
     sim.current_objectiv = 20
-    sim._dof = sim._dof_table.get(20, 4.0)
-    sim.focal_plane = 0.0
-    sim.camera_offset = _best_cluster_offset(sim, fov_world=256.0, min_sep=11.0)
+    # The clump with its glued cells sits in the upper left third of the field.
+    sim.camera_offset = sim._bodies[0, :2] + np.array([34.0, 26.0]) - 256.0
 
     n_frames = 96
     frames: list[np.ndarray] = []
     for i in range(n_frames):
-        dapi_in = smoothstep(46.0, 62.0, float(i))
-        neg = snap_mode(sim, mode=0, exposure=50.0)
-        neg_rgb = to_rgb_gray(neg)
-        if dapi_in <= 0.0:
-            frame = neg_rgb
-        else:
-            dapi = snap_mode(sim, mode=1, exposure=100.0)
-            dapi_rgb = _lut_fixed(dapi, (38.0, 112.0, 255.0), lo=2.5, hi=185.0, gamma=0.88, highlight_white=0.22)
-            # Crisp luminous negative-phase flagella + glowing royal-blue posterior nuclei
-            merged = screen_merge((neg_rgb.astype(np.float32) * (1.0 - 0.28 * dapi_in)).astype(np.uint8), dapi_rgb)
-            frame = crossfade(neg_rgb, merged, dapi_in)
+        dapi_in = smoothstep(58.0, 72.0, float(i))
+        frame = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
+        if dapi_in > 0.0:
+            dapi = snap_mode(sim, mode=1, exposure=60.0)
+            nuclei = _lut_fixed(dapi, (38.0, 112.0, 255.0), lo=9.0, hi=200.0, gamma=0.88, highlight_white=0.22)
+            merged = screen_merge((frame.astype(np.float32) * (1.0 - 0.28 * dapi_in)).astype(np.uint8), nuclei)
+            frame = crossfade(frame, merged, dapi_in)
         frames.append(frame)
-        sim.step(dt=0.22)
+        sim.step(dt=0.16)
     return frames
 
 

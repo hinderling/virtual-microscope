@@ -296,7 +296,7 @@ class SpermRenderer:
     """Turns the state of a :class:`SpermSim` into camera frames (float32, 0-255)."""
 
     PHASE_BG = 55.0      # dark-medium grey of negative phase contrast
-    DAPI_BG = 4.0
+    DAPI_BG = 5.0       # free dye and stray light
     _GAIN = {10: 2.5, 20: 2.4, 40: 2.5, 100: 2.7}
 
     def __init__(self, seed: int = 42):
@@ -349,7 +349,6 @@ class SpermRenderer:
         far, far_low, _ = self._splat_all(sim, kind, obj, origin, 0.5 * scale, half, shutter, _FAR_Z, 1e9, div // 2)
         img += cv2.warpAffine(far, np.float32([[0.5, 0.0, -0.25], [0.0, 0.5, -0.25]]), (shape[1], shape[0]),
                               flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
-        far_low *= 4.0
         low += far_low[:low.shape[0], :low.shape[1]]
         return img, low, div, obj
 
@@ -395,7 +394,7 @@ class SpermRenderer:
         # Shoulder before full well, and a little haze from everything out of focus.
         sig = 420.0 * (1.0 - np.exp(-sig / 420.0))
         ill = self._illumination(shape)
-        return (self.DAPI_BG + sig * (0.35 + 0.65 * ill)).astype(np.float32)
+        return ((self.DAPI_BG + sig) * (0.35 + 0.65 * ill)).astype(np.float32)
 
     def render_transmitted_fields(self, sim, origin, scale: float, shape):
         """Optical path, absorption and scatter for the rig's own condenser optics."""

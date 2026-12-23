@@ -201,7 +201,7 @@ def build_sperm(n, rng, head_length, head_width, tail_length, beat_hz, wavelengt
                 if len(swimmers) < 6:
                     break
                 i = swimmers.pop()
-                ang += rng.uniform(0.55, 1.55)
+                ang += rng.uniform(0.35, 0.85) if rng.random() < 0.6 else rng.uniform(1.3, 2.6)
                 r0 = rad * rng.uniform(0.45, 1.05)
                 hz = rng.uniform(-2.2, 2.2)
                 P[i, ph.PSLT] = rng.normal(0.0, 0.55)

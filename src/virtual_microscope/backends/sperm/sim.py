@@ -86,7 +86,9 @@ class SpermSim(SimBase):
         self._head_length = float(head_length_px)
         self._head_width = float(head_width_px)
         self._tail_length = float(tail_length_px)
-        self._noise_rng = np.random.default_rng(seed + 202)
+        self._noise_seed = seed + 202
+        self._noise_rng = np.random.default_rng(self._noise_seed)
+        self._pixel_gain: np.ndarray | None = None      # fixed pattern of the camera chip
 
         self._well_boundary = None
         self._period = float(world_size + self.SEAM_MARGIN_UM)
@@ -152,7 +154,7 @@ class SpermSim(SimBase):
         self._default_transmitted_modality = "phase"
         self._transmitted_bg_level = 148.0
         self._sample_fluorophores = [
-            SampleFluorophore("dapi", 1, "DAPI", relative_brightness=1.0),
+            SampleFluorophore("dapi", 1, "DAPI", relative_brightness=1.5),
         ]
         # The kernels already contain the point spread function; the pipelines keep the hooks
         # for photobleaching and modality profiles.
@@ -339,8 +341,11 @@ class SpermSim(SimBase):
         return viewport.astype(np.float32, copy=False) * np.float32(gain)
 
     def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
-        """Camera: shot noise, read noise, offset, soft shoulder before saturation."""
-        f = np.maximum(viewport, np.float32(0.0))
+        """Camera: pixel-to-pixel gain, shot and read noise, offset, soft shoulder before saturation."""
+        if self._pixel_gain is None or self._pixel_gain.shape != viewport.shape:
+            self._pixel_gain = 1.0 + 0.008 * np.random.default_rng(self._noise_seed).standard_normal(
+                viewport.shape, dtype=np.float32)
+        f = np.maximum(viewport, np.float32(0.0)) * self._pixel_gain
         shot = np.float32(0.055 if self.mode == 0 else 0.16)
         noise = self._noise_rng.standard_normal(f.shape, dtype=np.float32)
         f = f + noise * np.sqrt(shot * f + np.float32(1.7))
