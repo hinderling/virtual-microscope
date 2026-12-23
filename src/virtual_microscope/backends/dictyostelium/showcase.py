@@ -41,88 +41,57 @@ def _composite_fluo(gfp_gray: np.ndarray, camp_gray: np.ndarray) -> np.ndarray:
     return np.clip(rgb, 0.0, 255.0).astype(np.uint8)
 
 
-def _best_mound_offset(sim, fov_world: float) -> np.ndarray:
-    """Center FOV on the mound with the richest surrounding streaming network."""
-    margin = fov_world * 0.5
-    best_score = -1e9
-    best_cx, best_cy = sim.width * 0.5, sim.height * 0.5
-
-    ax = getattr(sim, "_pacemaker_anchor_x", None)
-    ay = getattr(sim, "_pacemaker_anchor_y", None)
-    if ax is not None and len(ax) > 0:
-        candidates = [(float(ax[i]), float(ay[i])) for i in range(len(ax))]
+def largest_mound_offset(sim) -> np.ndarray:
+    """Stage offset that centres the largest mound (or the densest crowd) at 20x."""
+    groups = [a for a in sim.population.aggregates.values() if a.phase == "mound"]
+    margin = 0.25 * sim.width
+    inner = [a for a in groups if margin < a.x < sim.width - margin and margin < a.y < sim.height - margin]
+    if inner or groups:
+        best = max(inner or groups, key=lambda a: a.n)
+        x, y = best.x, best.y
     else:
-        candidates = [
-            (float(sim._cell_x[i]), float(sim._cell_y[i]))
-            for i in sim._pacemaker_indices
-        ]
-    if not candidates:
-        candidates = [(sim.width * 0.5, sim.height * 0.5)]
-
-    for px, py in candidates:
-        cx = float(np.clip(px, margin, sim.width - margin))
-        cy = float(np.clip(py, margin, sim.height - margin))
-        # Penalize clamping displacement so the mound stays nicely centered in the FOV
-        center_shift = float(np.hypot(px - cx, py - cy))
-        d = np.hypot(sim._cell_x - cx, sim._cell_y - cy)
-        in_fov = d < fov_world * 0.46
-        score = (
-            float(np.sum(in_fov & (sim._cell_state == sim.STATE_STREAMING))) * 1.6
-            + float(np.sum(in_fov & (sim._cell_state == sim.STATE_AGGREGATED))) * 1.0
-            - center_shift * 2.5
-        )
-        if score > best_score:
-            best_score = score
-            best_cx, best_cy = cx, cy
-
-    return np.array([
-        best_cx - sim.viewport_width / 2.0,
-        best_cy - sim.viewport_height / 2.0,
-    ])
+        cells = np.column_stack([sim._cell_x, sim._cell_y])
+        crowd = [np.sum(np.hypot(*(cells - c).T) < 40.0) for c in cells[::7]]
+        x, y = cells[::7][int(np.argmax(crowd))]
+    x = np.clip(x, margin, sim.width - margin)
+    y = np.clip(y, margin, sim.height - margin)
+    return np.array([x - sim.viewport_width / 2.0, y - sim.viewport_height / 2.0])
 
 
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
-    """Return 4 visually compelling 512x512 RGB images of the dictyostelium backend.
+    """Return 4 512x512 RGB images that follow one sample through aggregation.
 
-    1. Dark-field streaming & aggregation mound (20x, mode 0)
-    2. cAMP biosensor spiral & concentric target waves (10x, mode 2)
-    3. Polarized Lifeact-GFP chemotaxing amoebae in streams (20x, mode 1)
-    4. Dual-channel composite: GFP cells + cAMP waves during aggregation (10x)
+    1. Dark-field: branching streams run into a mound (20x)
+    2. cAMP sensor: waves sweep over the lawn (10x)
+    3. Lifeact-GFP: crawling amoebae with pseudopods (20x)
+    4. GFP + cAMP: the whole field while streams form (10x)
     """
     from virtual_microscope.backends.dictyostelium import create_sim
 
-    sim = create_sim(n_cells=560, n_pacemakers=3, seed=seed, pulse_period=10)
+    sim = create_sim(seed=seed)
     sim.auto_step = False
 
-    # Advance to lush multi-arm spiral & concentric target wave propagation (t=28)
-    for _ in range(28):
-        sim.step(dt=1.0)
+    def look(objective: int, offset=(0.0, 0.0)) -> None:
+        sim.current_objectiv = objective
+        sim._dof = sim._dof_table.get(objective, 6.0)
+        sim.camera_offset = np.asarray(offset, dtype=float)
 
-    # 2 — cAMP reporter spiral & target waves across the field (10x)
-    sim.current_objectiv = 10
-    sim._dof = sim._dof_table.get(10, 6.0)
-    sim.camera_offset = np.array([0.0, 0.0])
-    camp_waves = snap_channel(sim, mode=2, exposure=55.0)
-    img2 = _colorize_scientific(camp_waves, _CAMP_MID, _CAMP_HI, gamma=0.90)
+    sim.step(dt=8.0)
+    look(10)
+    waves = snap_channel(sim, mode=2, exposure=60.0)
+    img2 = _colorize_scientific(waves, _CAMP_MID, _CAMP_HI, gamma=0.90)
 
-    # Advance into rich dendritic head-to-tail streaming & mound formation (t=44)
-    for _ in range(16):
-        sim.step(dt=1.0)
+    sim.step(dt=2.0)
+    look(20)
+    crawling = snap_channel(sim, mode=1, exposure=60.0)
+    img3 = _colorize_scientific(crawling, _GFP_MID, _GFP_HI, gamma=0.88)
 
-    # 4 — Dual-channel composite at 10x (GFP cells + cAMP spiral/target waves)
-    gfp_10x = snap_channel(sim, mode=1, exposure=60.0)
-    camp_10x = snap_channel(sim, mode=2, exposure=52.0)
-    img4 = _composite_fluo(gfp_10x, camp_10x)
+    sim.step(dt=27.0)
+    look(10)
+    img4 = _composite_fluo(snap_channel(sim, mode=1, exposure=60.0), snap_channel(sim, mode=2, exposure=60.0))
 
-    # 1 — Dark-field 20x centered on luminous aggregation mound & branching streams
-    sim.current_objectiv = 20
-    sim._dof = sim._dof_table.get(20, 4.0)
-    sim.camera_offset = _best_mound_offset(sim, fov_world=256.0)
-    df_20x = snap_channel(sim, mode=0, exposure=54.0)
-    img1 = apply_cmap(df_20x, "gray", stretch=False)
-
-    # 3 — Polarized Lifeact-GFP chemotaxing amoebae converging into mound (20x)
-    gfp_20x = snap_channel(sim, mode=1, exposure=64.0)
-    img3 = _colorize_scientific(gfp_20x, _GFP_MID, _GFP_HI, gamma=0.88)
+    sim.step(dt=11.0)
+    look(20, largest_mound_offset(sim))
+    img1 = apply_cmap(snap_channel(sim, mode=0, exposure=52.0), "gray", stretch=False)
 
     return [img1, img2, img3, img4]

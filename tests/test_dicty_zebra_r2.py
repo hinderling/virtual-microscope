@@ -109,7 +109,7 @@ def test_dictyostelium_continuous_streaming_and_channels():
 def test_dictyostelium_slm_optogenetics_temperature_and_reset():
     """SLM bPAC illumination triggers local cAMP pulses & waves; Temperature modulates
     kinetics; ResetDevice cleanly re-seeds a fresh vegetative lawn."""
-    core, sim = setup_dictyostelium(n_cells=180, n_pacemakers=2, seed=11)
+    core, sim = setup_dictyostelium(n_cells=1200, n_pacemakers=2, seed=11)
     try:
         sim.auto_step = False
 
@@ -139,10 +139,17 @@ def test_dictyostelium_slm_optogenetics_temperature_and_reset():
         gt_slm = sim.get_ground_truth()
         assert gt_slm["camp_max"] > 0.1, f"SLM did not deposit cAMP: {gt_slm}"
 
+        # bPAC and the sensor sit inside the cells, so the lit cells light up,
+        # not the empty agar between them
         core.snapImage()
-        camp_img = core.getImage()
-        roi_spot = camp_img[h // 4 - 24:h // 4 + 24, w // 4 - 24:w // 4 + 24]
-        assert float(roi_spot.mean()) > 40.0, f"SLM spot not bright in cAMP-reporter: {roi_spot.mean():.1f}"
+        camp_img = core.getImage().astype(float)
+        cells = sim.get_label_image() > 0
+        yy, xx = np.mgrid[:512, :512]
+        d = np.hypot(xx - w // 4, yy - h // 4)
+        lit = float(camp_img[cells & (d < 30)].mean())
+        agar = float(camp_img[~cells].mean())
+        assert lit > 60.0, f"Lit cells not bright in cAMP-reporter: {lit:.1f}"
+        assert lit > 4.0 * agar, f"Signal is not confined to cells: {lit:.1f} vs {agar:.1f}"
 
         # 3. ResetDevice restores fresh vegetative sample cleanly
         core.setState("Reset", 1)
