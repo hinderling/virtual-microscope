@@ -381,26 +381,26 @@ Simulates Gray-Scott reaction-diffusion Turing patterns with activator and inhib
 
 ## sperm
 
-*Motile mammalian spermatozoa (20 um CASA wet-mount chamber) — Negative phase-contrast CASA + epifluorescence (Hoechst/DAPI chromatin)*
+*Motile human-like spermatozoa (semen in a 20 um CASA wet-mount chamber) — Negative phase-contrast CASA + epifluorescence (Hoechst/DAPI chromatin)*
 
-Motile mammalian spermatozoa (~36 per 512x512 chamber) in a 20 um wet-mount CASA negative phase-contrast + Hoechst/DAPI counting chamber. Coupled 24-node elastohydrodynamic Resistive Force Theory (RFT) flagellar swimming generates physical forward thrust (VSL/VCL), lateral head displacement (ALH), 3D helical head-roll optical flashes, and WHO 6th-edition CASA subpopulations (rapid progressive, hyperactivated, non-progressive circular, and immotile/sluggish).
+Live human-like semen in a 20 um deep wet mount, seen by a CASA microscope: about 55 sperm per 512x512 um field in negative phase contrast and Hoechst/DAPI. Heads roll and flash, tails beat in 3D and run through focus. Progressive, hyperactivated, circling and immotile cells mix with misshapen ones (coiled, bent, double-headed, headless), a clump with glued cells tugging at it, leukocytes, an epithelial cell on the glass and drifting debris. Cells collide, push and dent each other; the slide continues in every direction.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/sperm_01.png" width="24%"> <img src="gallery/frames/sperm_02.png" width="24%"> <img src="gallery/frames/sperm_03.png" width="24%"> <img src="gallery/frames/sperm_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF)
 
-**Experiment guide:** Acquire a 30-100 frame timelapse at 10x or 20x (dt=0.25-1.0, ~25-100 ms/frame) at 37 C. Detect luminous pyriform heads (or DAPI posterior nuclei), link nearest-neighbor tracks, and compute canonical WHO 6th-edition CASA metrics:
+**Experiment guide:** One step (dt=1) is 0.1 s of sample time, so the live view is a tenfold slow motion. Acquire a 30-100 frame timelapse at 10x or 20x (dt=0.25-0.5, 25-50 ms/frame) at 37 C. Detect the bright heads (or the DAPI nuclei), link nearest-neighbour tracks and compute the WHO 6th-edition CASA metrics:
   - VCL (curvilinear velocity): total point-to-point path length / time (um/s)
   - VSL (straight-line velocity): start-to-end net displacement / time (um/s)
   - VAP (average path velocity): smoothed-path length / time (um/s)
   - ALH (amplitude of lateral head displacement): lateral sway about VAP (um)
   - BCF (beat-cross frequency): flagellar beat crossing rate (Hz)
-  - LIN (linearity): VSL / VCL (rapid progressive > 0.55; hyperactivated < 0.45)
-Use ZStage (-10 to +10 um) to rack focus across swimming depths, Temperature (4/20/37 C) to measure Q10~2.1 motility kinetics, and Perfusion (Drug = high-viscosity methylcellulose, Drug_B = capacitation hyperactivator, Wash/Off = reversible recovery).
+  - LIN (linearity): VSL / VCL (rapid progressive > 0.55; hyperactivated < 0.5)
+Then try what makes real CASA hard: tell round cells and loose heads from sperm (DAPI helps: leukocytes have lobed or large nuclei), keep identities through crossings, and deal with cells that leave the focal plane. sim.get_motility_state() gives the truth, with pixel_positions and cell_ids for the current view. Compare with 20 C, with Perfusion=Drug (viscous medium) and Drug_B (hyperactivation), or follow one cell with the stage.
 
-**Devices:** ZStage — Moves the focal plane across the 20 um counting chamber (z in [-10, +10] um), bringing swimmers at different depths into sharp focus with Z-dependent PSF defocus and phase-halo contrast inversion. | Temperature — Q10 ~ 2.1 scaling on flagellar beat-cross frequency (BCF) and progressive velocity: 37 C optimal mammalian motility, 20 C sluggish, 4 C cold-immobilized (fully reversible upon warming). | Perfusion — Drug = high-viscosity methylcellulose immobilizer (damps beat amplitude and stalls progression); Drug_B = capacitation bicarbonate-caffeine hyperactivator (triggers vigorous high-amplitude asymmetric whip-like hyperactivated motility, high VCL/ALH and low LIN); Wash/Off = reversible return to baseline CASA motility; Fix = chemical immobilization.
+**Devices:** ZStage — Moves the focal plane through the 20 um film (z in [-10, +10] um). Swimmers keep to layers near the middle; the epithelial cell, dirt and some dead cells lie on the glass at -10. Defocused heads turn into rings and finally reverse their contrast. | Temperature — Sets the beat rate (Q10 ~ 2.1) and with it swimming speed: fast at 37 C, sluggish at 20 C, almost still at 4 C, reversible. Above 40 C motility suffers. | Perfusion — Drug = methylcellulose: viscous medium, slow beat, no rolling, little progress. Drug_B = bicarbonate/caffeine: hyperactivation, deep one-sided whips and star-shaped tracks (high VCL and ALH, low LIN). Both act gradually and wash out with Wash/Off. Fix = aldehyde: cells stiffen within a second in the pose they had, for good.
 
-**Parameters:** `n_sperm` (Number of spermatozoa in the world (default 36)) · `head_length_px` (Pyriform head major axis in world px / um (default 8.4)) · `head_width_px` (Pyriform head face-on minor axis in world px / um (default 4.9)) · `tail_length_px` (24-node elastohydrodynamic flagellum length in world px / um (default 48.0)) · `beat_frequency_hz` (Baseline flagellar beat frequency at 37 C in Hz (default 13.5)) · `wave_wavelength_px` (Baseline flagellar spatial wavelength in world px (default 28.0)) · `subpop_fractions` (WHO CASA class weights (progressive, hyperactivated, circular, immotile)) · `seed` (RNG seed)
+**Parameters:** `n_sperm` (Number of sperm on the simulated 672x672 um patch (default 96, about 55 per 10x field)) · `head_length_px` (Mean head length in um (default 8.2)) · `head_width_px` (Mean head width seen face-on in um (default 4.5)) · `tail_length_px` (Mean flagellum length in um (default 54)) · `beat_frequency_hz` (Mean flagellar beat frequency at 37 C in Hz (default 13.5)) · `wave_wavelength_px` (Wavelength of the flagellar wave in um (default 42)) · `subpop_fractions` (Weights of the classes (progressive, hyperactivated, circular, immotile)) · `seed` (RNG seed)
 
 ## spheroid
 
