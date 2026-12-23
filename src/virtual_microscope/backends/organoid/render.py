@@ -1,16 +1,21 @@
 """Optics of the organoid: how cells at all heights contribute to the image of one focal plane.
 
-* ``section``: which cell owns each pixel of the focal plane.  Every cell is a column around
-  its axis; its width varies with height (nucleus, rounded mitotic body on a stalk), so the
-  contacts between staggered cells bend like in a real pseudostratified epithelium.
-* ``shade_junctions`` / ``shade_wall``: E-cadherin and transmitted light of that section.  A
-  membrane that crosses the focal plane at an angle is smeared by the depth of the optical
-  section, exactly as in a confocal image: crisp where it stands upright, a broad veil where
-  it lies flat.
+* ``section``: which cells meet each point of the focal plane.  Every cell is a column around its
+  axis; its width varies with height (nucleus, rounded mitotic body on a stalk), so the contacts
+  between staggered cells bend like in a real pseudostratified epithelium.
+* ``shade_junctions``: E-cadherin of that section.  A membrane that crosses the focal plane at an
+  angle is smeared by the depth of the optical section, exactly as in a confocal image: crisp
+  where it stands upright, a broad veil where it lies flat.
 * ``draw_nuclei``: ellipsoidal nuclei and chromosomes, integrated along the optical axis.
-* ``spread_haze`` / ``spread_layers``: everything out of focus.  In transmitted light a
-  defocused cell acts as a weak lens, bright on one side of focus and dark on the other.
-* ``draw_bodies``: shed cells, fragments and debris.
+* ``spread_haze``: fluorescence out of focus.
+
+Transmitted light crosses the whole organoid, so brightfield is a projection, not a section:
+
+* ``spread_layers``: shadow of all cells above and below.  A defocused cell is also a weak lens,
+  bright on one side of focus and dark on the other.
+* ``shade_wall``: the tissue in focus, with refraction fringes at both surfaces of the sheet.
+* ``draw_granules``, ``draw_bodies``: Paneth granules, shed cells, fragments and debris.
+* ``compose``: puts these together.
 
 All kernels add into float32 images; coordinates are micrometres, ``ppu`` is pixels per um.
 """
@@ -196,7 +201,8 @@ def section(n, geo, pair, x0, y0, z, ppu, warp, ids, surf):
             gx, gy, half, tall, sn = geo[j, PX], geo[j, PY], geo[j, HALF], geo[j, H], geo[j, SN]
             ball, fade, weight = geo[j, BALL], geo[j, FADE], geo[j, WEIGHT]
             for r in range(r0, r1):
-                ca, cb = _span(y0 + (r + 0.5) * px - gy, dz, nx, ny, nz, tt + WARP, hf + WARP, gx - x0, ppu, c0, c1)
+                ca, cb = _span(y0 + (r + 0.5) * px - gy, dz, nx, ny, nz, tt + WARP, hf + WARP, gx - x0, ppu,
+                               c0, c1)
                 for c in range(ca, cb):
                     dx = x0 + (c + 0.5) * px + warp[r, c, 0] - gx
                     dy = y0 + (r + 0.5) * px + warp[r, c, 1] - gy
@@ -441,7 +447,7 @@ def shade_junctions(img, warp, ids, surf, geo, x0, y0, z, ppu, res, sz, tile, dr
 
 
 @fast
-def _organelles(geo, j, x, y, z, s, t2, tile_a, tile_b, speck, mix, layer, fine, detail, out):
+def _organelles(geo, j, x, y, z, s, t2, tile_a, tile_b, speck, mix, upper, fine, detail, out):
     """What light meets inside cell ``j``: optical path, absorption and contrast of small grains."""
     # the pattern is stretched along the cell, as organelles in a columnar cell line up
     vx, vy = x - geo[j, PX], y - geo[j, PY]
@@ -475,8 +481,10 @@ def _organelles(geo, j, x, y, z, s, t2, tile_a, tile_b, speck, mix, layer, fine,
         # vesicles, lysosomes, mitochondria; another set comes into focus every few micrometres
         ax = 6.0 * px + 211.0 * geo[j, RND + 9] + 2.0 * geo[j, WOB1]
         ay = 6.0 * py + 167.0 * geo[j, RND + 8] + 2.0 * geo[j, WOB2]
-        w = 0.5 + 0.5 * math.sin(1.1 * z + layer + 6.28 * geo[j, RND + 4])
-        grain = w * _tile(speck, ax, ay) + (1.0 - w) * _tile(speck, ax + 101.0, ay + 57.0)
+        if upper > 0.03:
+            grain = upper * _tile(speck, ax, ay)
+        if upper < 0.97:
+            grain += (1.0 - upper) * _tile(speck, ax + 101.0, ay + 57.0)
         grain *= detail * (0.8 + 1.1 * apical) * (1.0 - 0.92 * in_nuc)
         if in_nuc > 0.02:
             # nucleoli, at the places where they are dark in DAPI
@@ -522,6 +530,11 @@ def shade_wall(opd, dark, lens, warp, ids, surf, geo, x0, y0, z, ppu, res, tile_
     detail = _s01((ppu - 1.2) / 2.8)
     s2 = 0.42 ** 2 + (0.35 * px) ** 2
     wide = 0.55 + 0.30 * depth                             # width of a fringe (um)
+    inner = wide * (1.2 - 0.45 * detail)
+    reach = 5.0 * wide
+    # which of two sets of vesicles is in focus in each cell
+    upper = 0.5 + 0.5 * np.sin(1.1 * z + layer + 6.28 * geo[:, RND + 4])
+    upper = upper * upper * (3.0 - 2.0 * upper)
     for r in range(hh):
         rc = min(int((r + 0.5) * grid), ids.shape[0] - 1)
         for c in range(ww):
@@ -536,15 +549,13 @@ def shade_wall(opd, dark, lens, warp, ids, surf, geo, x0, y0, z, ppu, res, tile_
             solid = _s01(w0 / 0.3)
             slope = max(-1.0, min(1.0, at[3]))
             steep = 1.0 - slope * slope                    # no outline where the sheet lies flat
-            rough = _tile(tile_b, x * 0.55 + 0.4 * z, y * 0.55)
-            rough = 0.5 * rough + 1.1 * rough * rough
             inside = 0.0
             far = 9.0
             bulge = crypt = 0.5
             if u > -2.2 and v > -2.2:
                 m = _cells(ids, rc, cc, x, y, z, geo, kid, ev)
                 i = kid[0]
-                _organelles(geo, i, x, y, z, ev[0, 0], ev[0, 1], tile_a, tile_b, speck, mix, layer, fine, detail, f)
+                _organelles(geo, i, x, y, z, ev[0, 0], ev[0, 1], tile_a, tile_b, speck, mix, upper[i], fine, detail, f)
                 p, a0, grain, sw, line = f[0], f[1], f[2], 1.0, 0.0
                 bulge, crypt, flat = geo[i, RND + 11], geo[i, CRYPT], abs(geo[i, NZ])
                 for b in range(1, m):
@@ -562,10 +573,12 @@ def shade_wall(opd, dark, lens, warp, ids, surf, geo, x0, y0, z, ppu, res, tile_
                     if k == geo[i, PAIR]:
                         w *= _s01((geo[i, CUT] * 1.25 * geo[i, H] - v) / 3.0)
                     line = max(line, w)
-                    w = (math.exp(-1.7 * math.sqrt(q)) - 0.03) / 0.97
+                    if q > 1.2:
+                        continue
+                    w = (math.exp(-2.1 * math.sqrt(q)) - 0.1002) / 0.8998
                     if w > 0.0:                          # the other cell is within the section
-                        _organelles(geo, k, x, y, z, ev[b, 0], ev[b, 1], tile_a, tile_b, speck, mix, layer, fine,
-                                    detail, f)
+                        _organelles(geo, k, x, y, z, ev[b, 0], ev[b, 1], tile_a, tile_b, speck, mix, upper[k], fine,
+                                    detail * _s01(4.0 * w - 0.4), f)
                         p += w * f[0]
                         a0 += w * f[1]
                         grain += w * f[2]
@@ -577,19 +590,26 @@ def shade_wall(opd, dark, lens, warp, ids, surf, geo, x0, y0, z, ppu, res, tile_
                 bulge *= sw
                 crypt *= sw
                 # free surfaces are scalloped: every cell bulges a little, basally and at the lumen
-                dome = 1.0 - math.exp(-far / 1.6)
-                u += 0.9 * (dome - 0.6) * (0.4 + bulge)
-                v += 0.7 * (dome - 0.6)
+                if min(u, v) < reach:
+                    dome = 0.4 - math.exp(-far / 1.6)
+                    u += 0.9 * dome * (0.4 + bulge)
+                    v += 0.7 * dome
                 soft = 0.7 + 0.35 * depth * flat * sw
                 inside = _s01(0.5 + 0.5 * u / soft) * _s01(0.5 + 0.5 * v / soft) * solid
                 opd[r, c] += (p * sw - 0.13 * line) * inside
                 dark[r, c] += (a0 * sw + 0.04 * line) * inside
                 lens[r, c] += grain * sw * inside
+            if min(u, v) > reach:
+                continue
             # gel and lumen content bend light differently, and nowhere is the border even
+            rough = _tile(tile_b, x * 0.55 + 0.4 * z, y * 0.55)
+            rough = 0.5 * rough + 1.1 * rough * rough
             x = steep * solid
-            lens[r, c] += x * (0.35 + 1.3 * rough) * _fringe(v, slope, wide)
-            lens[r, c] += x * (0.25 + 0.9 * rough) * 0.75 * _fringe(u, slope, 0.75 * wide)
-            dark[r, c] += solid * (0.04 + 0.30 * rough * steep) * _gauss(0.5 * (v / (0.9 * wide)) ** 2)
+            if v < reach:
+                lens[r, c] += x * (0.35 + 1.3 * rough) * _fringe(v, slope, wide)
+                dark[r, c] += solid * (0.04 + 0.30 * rough * steep) * _gauss(0.5 * (v / (0.9 * wide)) ** 2)
+            if u < reach:
+                lens[r, c] += x * (0.25 + 0.9 * rough) * (0.55 + 0.20 * detail) * _fringe(u, slope, inner)
             # brush border: a dense fringe of microvilli on the lumen side, long on villus cells
             if detail > 0.0 and -3.0 < u < 2.0:
                 q = _tile(speck, 7.0 * x0 + 9.0 * (c * px), 7.0 * y0 + 9.0 * (r * px))
@@ -884,7 +904,7 @@ def draw_bodies(opd, dark, lens, fluo, mode, m, pos, rad, mass, ecad, solid, rnd
 
 
 @fast
-def expose(img, a, near, wide, dark, lens, low, tile, speck, x0, y0, z, ppu, level, light):
+def compose(img, a, near, wide, dark, lens, low, tile, speck, x0, y0, z, ppu, level, light):
     """Puts the brightfield image together.  ``a, near, wide``: optical path of the section, at two
     more blurs: partially coherent light shows its small-scale curvature.  ``low``: absorption,
     contrast and debris cloud of everything that is out of focus."""
@@ -901,7 +921,8 @@ def expose(img, a, near, wide, dark, lens, low, tile, speck, x0, y0, z, ppu, lev
                 d += q * 2.2 * t * t
                 t = max(0.0, 2.6 * t - 1.1)                 # crumbs sit where the slime is dense
                 t *= (first * (_tile(speck, x * 2.3, y * 2.3) + 0.7 * _tile(speck, x * 5.1 + 40.0, y * 5.1))
-                      + (1.0 - first) * (_tile(speck, x * 2.3 + 77.0, y * 2.3) + 0.7 * _tile(speck, x * 5.1, y * 5.1 + 90.0)))
+                      + (1.0 - first) * (_tile(speck, x * 2.3 + 77.0, y * 2.3)
+                                         + 0.7 * _tile(speck, x * 5.1, y * 5.1 + 90.0)))
                 q = 5.0 * crisp * min(1.0, 2.0 * q) * t
             else:
                 q = 0.0

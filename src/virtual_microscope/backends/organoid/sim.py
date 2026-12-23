@@ -350,8 +350,10 @@ class OrganoidSim(SimBase):
         clump = kind >= 0.64
         size = np.exp(1.1 * (r[:, 0] - 0.5)) * np.select([swollen, ghost, smear], [1.05, 1.35, 0.85], 0.95)
         out = {
-            "pos": b["pos"], "rad": b["rad"] * (1.0 + late * (size - 1.0)), "mass": b["mass"] * (0.15 + 0.85 * b["out"]),
-            "solid": (0.45 + 0.5 * r[:, 7]) * (1 - late) + late * np.select([swollen, ghost, smear], [0.22, 0.10, 0.45], 1.0),
+            "pos": b["pos"], "rad": b["rad"] * (1.0 + late * (size - 1.0)),
+            "mass": b["mass"] * (0.15 + 0.85 * b["out"]),
+            "solid": ((0.45 + 0.5 * r[:, 7]) * (1 - late)
+                      + late * np.select([swollen, ghost, smear], [0.22, 0.10, 0.45], 1.0)),
             "asp": 1.0 + late * np.where(smear, 1.2 + 1.8 * r[:, 6], 0.25 * r[:, 6]),
             "glow": np.where(swollen, 0.35 + 0.65 * late, 0.30 * (1 - late)) * b["out"],
             "rnd": r, "spin": b["spin"], "age": b["age"], "ecad": b["ecad"], "out": b["out"],
@@ -409,10 +411,11 @@ class OrganoidSim(SimBase):
             if not len(k):
                 continue
             full = m is not None or q == ppu
-            o = m if m is not None else (opd, dark, lens) if full else [np.zeros(self._grid(view, q), np.float32) for _ in "abc"]
+            o = m or ((opd, dark, lens) if full else [np.zeros(self._grid(view, q), np.float32) for _ in range(3)])
             path = np.zeros_like(o[0]) if q < 1.0 else o[0]       # far out of focus its path is of no use
-            rd.draw_bodies(path, o[1], o[2], path, 0, len(k), b["pos"][k], b["rad"][k], b["mass"][k], one[:0], b["solid"][k],
-                           b["rnd"][k], b["spin"][k], b["asp"][k], b["glow"][k], x0, y0, z, q, blur, depth, self._cyto[0], 6.0 * mix)
+            rd.draw_bodies(path, o[1], o[2], path, 0, len(k), b["pos"][k], b["rad"][k], b["mass"][k], one[:0],
+                           b["solid"][k], b["rnd"][k], b["spin"][k], b["asp"][k], b["glow"][k], x0, y0, z, q, blur,
+                           depth, self._cyto[0], 6.0 * mix)
             if not full:
                 for a, part in zip((opd, dark, lens), o):
                     a += cv2.resize(part, (w, h), interpolation=cv2.INTER_CUBIC)
@@ -424,8 +427,8 @@ class OrganoidSim(SimBase):
         t = self.tissue
         k = t.nb_
         if k:
-            rd.spread_haze(cloud, k, t.b["pos"][:k], t.b["mass"][:k] * t.b["out"][:k] * np.minimum(t.b["rad"][:k] / 3.0, 1.3),
-                           x0, y0, z, 0.5, -9.0, 90.0)
+            amount = t.b["mass"][:k] * t.b["out"][:k] * np.minimum(t.b["rad"][:k] / 3.0, 1.3)
+            rd.spread_haze(cloud, k, t.b["pos"][:k], amount, x0, y0, z, 0.5, -9.0, 90.0)
 
         # curved borders between gel, tissue and lumen refract light out of the aperture
         gx = cv2.Sobel(phase, cv2.CV_32F, 1, 0, ksize=3, scale=0.0625)
@@ -459,8 +462,8 @@ class OrganoidSim(SimBase):
         half = cv2.resize(near, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
         wide = cv2.resize(cv2.GaussianBlur(half, (0, 0), max(0.8, 0.98 * ppu)), (w, h))
         img = np.empty((h, w), np.float32)
-        rd.expose(img, a, near, wide, dark, lens, rest, self._cyto[1], self._vesicles, x0, y0, view[5], ppu,
-                  0.95 * self.lumen_opacity, 190.0)
+        rd.compose(img, a, near, wide, dark, lens, rest, self._cyto[1], self._vesicles, x0, y0, view[5], ppu,
+                   0.95 * self.lumen_opacity, 190.0)
         return self._to_camera(cv2.GaussianBlur(img, (0, 0), psf))
 
     def _haze(self, view, cen, amp, near, far, img) -> None:
@@ -507,9 +510,9 @@ class OrganoidSim(SimBase):
             for m, r in ((~far, ppu), (far, min(1.0, ppu))):
                 hh, ww = int(math.ceil(h / ppu * r)), int(math.ceil(w / ppu * r))
                 part = img if r == ppu else np.zeros((hh, ww), np.float32)
-                rd.draw_bodies(part, part, part, part, 1, int(m.sum()), b["pos"][m], b["rad"][m], t.b["mass"][:k][m], level[m],
-                               b["out"][m], b["rnd"][m], b["spin"][m], b["asp"][m], b["glow"][m], x0, y0, z, r, 0.3, depth,
-                               self._cyto[0], mix)
+                rd.draw_bodies(part, part, part, part, 1, int(m.sum()), b["pos"][m], b["rad"][m], t.b["mass"][:k][m],
+                               level[m], b["out"][m], b["rnd"][m], b["spin"][m], b["asp"][m], b["glow"][m], x0, y0, z,
+                               r, 0.3, depth, self._cyto[0], mix)
                 if part is not img:
                     img += cv2.resize(part, (w, h), interpolation=cv2.INTER_CUBIC)
         self._haze(view, s["pos"], 0.085 * s["weight"], 1.0 + depth, 34.0, img)

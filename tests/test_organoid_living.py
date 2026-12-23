@@ -67,6 +67,51 @@ def test_images_change_smoothly(mode):
     assert min(change) > 0.0
 
 
+def test_no_pixel_pops_when_cells_divide():
+    """Anaphase starts from the one plate and the one cell that were there: nothing appears at once."""
+    sim = create_sim(n_buds=6, outer_radius=104, seed=3)
+    divided = sim.get_ground_truth()["n_divisions"]
+    prev = {m: _clean(sim, m) for m in (0, 1)}
+    for _ in range(40):
+        sim.step(0.1)
+        for m, limit in ((0, 25), (1, 100)):
+            now = _clean(sim, m)
+            assert np.count_nonzero(np.abs(now - prev[m]) > limit) == 0
+            prev[m] = now
+    assert sim.get_ground_truth()["n_divisions"] > divided
+
+
+def test_brightfield_shows_a_thick_refracting_object():
+    sim = create_sim(n_buds=6, outer_radius=104, wall_thickness=25)
+    for _ in range(5):
+        sim.step(1.0)
+    img = _clean(sim, 0, 20)
+    low, mid, high = np.percentile(img, (1, 50, 99.8))
+    assert high - low > 100 and low < 0.5 * mid
+    assert img.min() > 5 and img.max() < 245, "nothing is clipped"
+    # crypts are denser than the thin wall between them
+    lab, s = sim.get_cell_labels(), sim._scene()
+    crypt = dict(zip(s["uid"] + 1, s["c"]))
+    c = np.vectorize(lambda u: crypt.get(u, 0.0))(lab)
+    assert img[(lab > 0) & (c > 0.8)].mean() < img[(lab > 0) & (c < 0.2)].mean() - 8
+
+
+def test_border_fringe_swaps_through_focus():
+    """Above the equator the bright line runs inside the border of a sphere, below it outside."""
+    sim = create_sim(n_buds=0, outer_radius=70, seed=9)
+    side = {}
+    for z in (-40.0, 40.0):
+        sim.focal_plane = z
+        img = _clean(sim, 0, 20)
+        warp, ids, surf, res = sim._section(sim._view())
+        w = np.maximum(surf[..., 2], 1e-6)
+        depth, solid = -surf[..., 1] / w, surf[..., 2] > 0.5
+        img = img[::2, ::2] if img.shape != depth.shape else img
+        inside, outside = solid & (np.abs(depth - 1.6) < 0.6), solid & (np.abs(depth + 1.3) < 0.6)
+        side[z] = img[inside].mean() - img[outside].mean()
+    assert side[40.0] - side[-40.0] > 15
+
+
 def test_behaviour_does_not_depend_on_dt():
     out = []
     for dt in (0.1, 1.0):
