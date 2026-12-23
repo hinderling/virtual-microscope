@@ -21,6 +21,16 @@ from virtual_microscope.backends.dictyostelium import amoebae as am
 from virtual_microscope.backends.dictyostelium.amoebae import K, NP
 
 H_MAX = 0.1          # longest mechanical sub-step (sim-s)
+
+# Slug outline along the body (0 = tip, 1 = tail) relative to its half width: a
+# nipple-like tip, a swollen front, a thinning tail.  Cells are spread so that
+# every cross-section is packed equally.
+_SLUG_Q = np.linspace(0.0, 1.0, 101)
+_SLUG_W = ((0.30 + 0.70 * np.sin(0.5 * np.pi * np.clip(_SLUG_Q / 0.30, 0, 1)) ** 1.3)
+           * (1.0 - 0.45 * np.clip((_SLUG_Q - 0.4) / 0.6, 0, 1) ** 1.6))
+_SLUG_CDF = np.concatenate([[0.0], np.cumsum(0.5 * (_SLUG_W[1:] ** 2 + _SLUG_W[:-1] ** 2))])
+_SLUG_FILL = float(_SLUG_CDF[-1] / (len(_SLUG_Q) - 1))   # volume relative to a cylinder
+_SLUG_CDF /= _SLUG_CDF[-1]
 _BIN = 8.0           # bin of the cell-density map used to find mounds (µm)
 _CELL_VOLUME = 268.0 # µm³ of a cell with a 4 µm radius
 
@@ -441,8 +451,8 @@ class Population:
         a.phase = "slug"
         a.time = 0.0
         volume = _CELL_VOLUME * float(np.sum((self.C[idx, am.C_R0] / 4.0) ** 3)) / 0.70
-        a.half_width = float(np.clip((volume / (np.pi * 0.62 * 7.0)) ** (1 / 3), 7.0, 24.0))
-        a.length = volume / (np.pi * 0.62 * a.half_width ** 2)
+        a.half_width = float(np.clip((volume / (np.pi * 0.62 * _SLUG_FILL * 9.0)) ** (1 / 3), 7.0, 24.0))
+        a.length = volume / (np.pi * 0.62 * _SLUG_FILL * a.half_width ** 2)
         # Slugs head for light: a common direction for the dish, with scatter
         base = getattr(self, "_light_side", None)
         if base is None:
@@ -489,7 +499,8 @@ class Population:
         path = a.path[: a.n_path]
         seg = np.hypot(np.diff(path[:, 0]), np.diff(path[:, 1]))
         s = np.concatenate([[0.0], np.cumsum(seg)])
-        want = s[-1] - self.rank[idx] * a.length
+        q = np.interp(self.rank[idx], _SLUG_CDF, _SLUG_Q)      # 0 = tip, 1 = tail
+        want = s[-1] - q * a.length
         inside = np.clip(want, 0.0, None)
         px, py = np.interp(inside, s, path[:, 0]), np.interp(inside, s, path[:, 1])
         ahead = np.minimum(inside + 4.0, s[-1])
@@ -498,10 +509,7 @@ class Population:
         ty = np.interp(ahead, s, path[:, 1]) - np.interp(back, s, path[:, 1]) + 1e-6 * np.sin(a.heading)
         tn = np.hypot(tx, ty)
         tx, ty = tx / tn, ty / tn
-        # Body outline: pointed tip, slightly swollen front, thinner tail
-        q = self.rank[idx]
-        prof = np.sqrt(np.clip(q / 0.16, 0.0, 1.0)) * (1.0 - 0.38 * np.clip((q - 0.35) / 0.65, 0, 1) ** 1.5)
-        body = a.half_width * (0.25 + 0.75 * prof)
+        body = a.half_width * np.interp(q, _SLUG_Q, _SLUG_W)
         # What has not been drawn into the slug yet still sits in the mound
         waiting = np.clip(-want / max(0.35 * a.length, 1.0), 0.0, 1.0)
         waiting = waiting * waiting * (3 - 2 * waiting)

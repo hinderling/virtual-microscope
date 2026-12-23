@@ -154,7 +154,9 @@ def paint_cells(order, B, C, P, track, expr, rnd, edge, grain, t, x0, y0, s, foc
             if ps < 0.03:
                 continue
             b = int(P[i, q, am.P_BASE])
-            r = (1.05 + 0.32 * rad) * _SPREAD * (0.35 + 0.65 * ps)
+            # a stretched pod gets a thicker root, so it never falls into beads
+            far = np.sqrt((P[i, q, am.P_X] - B[i, b, 0]) ** 2 + (P[i, q, am.P_Y] - B[i, b, 1]) ** 2)
+            r = max((1.05 + 0.32 * rad) * (0.35 + 0.65 * ps), 0.24 * far) * _SPREAD
             for m in range(3):
                 a = 1.0 - 0.34 * m
                 kx[nk] = (B[i, b, 0] + a * (P[i, q, am.P_X] - B[i, b, 0]) - x0) * s
@@ -266,7 +268,7 @@ def paint_cells(order, B, C, P, track, expr, rnd, edge, grain, t, x0, y0, s, foc
                     )
                     sc = 0.0
                 else:
-                    fl = ex * th * (0.030 + 0.215 * camp) * (1.0 + 0.10 * gr * sharp)
+                    fl = ex * th * (0.038 + 0.215 * camp) * (1.0 + 0.10 * gr * sharp)
                     sc = 0.0
                 keep = 1.0 - cov
                 out[L_SEEN, y, x] = keep * out[L_SEEN, y, x] + cov * (th + 0.42 * over * out[L_SEEN, y, x])
@@ -542,8 +544,8 @@ class DictyosteliumRenderer:
         """Thickness, scatter, fluorophore and owner maps of the field of view."""
         vb = sim._viewport_bounds(clamp=True)
         s_out = vb.scale
-        ss = 2 if s_out < 1.5 else 1
-        n = vb.out_w * ss
+        ss = 1.5 if s_out < 1.5 else 1       # low power: cells are few pixels wide
+        n = int(vb.out_w * ss)
         s = s_out * ss
         pop = sim.population
         C = pop.C
@@ -615,7 +617,7 @@ class DictyosteliumRenderer:
         n = H.shape[0]
         if float(out[L_SLIME, ::4, ::4].max()) < 0.05:
             return
-        q = max(1, int(2.0 * s) // 2)          # work at ~1 px per µm
+        q = max(2, int(s))                     # work at ~1 px per µm
         m = n // q
         coat = fast_blur(cv2.resize(out[L_SLIME], (m, m), interpolation=cv2.INTER_AREA), 1.6 * s / q)
         bulk = fast_blur(cv2.resize(out[L_OPD], (m, m), interpolation=cv2.INTER_AREA), 2.6 * s / q)
@@ -675,4 +677,5 @@ class DictyosteliumRenderer:
     def labels(self, sim) -> np.ndarray:
         """Instance mask of the field of view (0 = background, i + 1 = cell i)."""
         vb, ss, _, _, own, _ = self.maps(sim, 0)
-        return own[::ss, ::ss].copy()
+        pick = ((np.arange(vb.out_w) + 0.5) * ss).astype(int)
+        return own[np.ix_(pick, pick)]

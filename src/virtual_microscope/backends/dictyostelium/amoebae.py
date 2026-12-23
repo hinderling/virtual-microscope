@@ -376,8 +376,8 @@ def crawl(h, B, C, P, U, x0, y0, inv, nx, ny, start, S, idx, cinv, cn, head, nxt
         # ── Pseudopods ──
         quiet = max(agg, slug)
         C[i, C_NEXT] -= h * (0.75 + 0.7 * surge) * (1.0 - 0.9 * cringe)
-        if C[i, C_NEXT] <= 0.0 and cringe < 0.35:
-            C[i, C_NEXT] += 1.0 + 1.0 * U[i, 0]
+        if C[i, C_NEXT] <= 0.0 and cringe < 0.35 and slug < 0.4:
+            C[i, C_NEXT] = max(C[i, C_NEXT], -0.2) + 1.0 + 1.0 * U[i, 0]
             C[i, C_SIDE] = -C[i, C_SIDE] if U[i, 1] < 0.8 else C[i, C_SIDE]
             many = 2 if (U[i, 2] < 0.42 - 0.22 * dev * surge) else 1
             # Unpolarised cells also push out pods from their flanks
@@ -464,7 +464,16 @@ def crawl(h, B, C, P, U, x0, y0, inv, nx, ny, start, S, idx, cinv, cn, head, nxt
                 if P[i, q, P_S] < 0.02:
                     P[i, q, P_MODE] = POD_IDLE
                     P[i, q, P_S] = 0.0
-            if cringe > 0.45 and P[i, q, P_MODE] != POD_IDLE:
+            # a pod never tears off: if the body is carried away it lets go
+            ex, ey = P[i, q, P_X] - bx, P[i, q, P_Y] - by
+            el2 = np.sqrt(ex * ex + ey * ey) + 1e-9
+            most = 1.15 * P[i, q, P_LEN]
+            if el2 > most:
+                pull = (1.0 - most / el2) * (1.0 - np.exp(-h * 8.0))
+                P[i, q, P_X] -= ex * pull
+                P[i, q, P_Y] -= ey * pull
+                P[i, q, P_MODE] = POD_RETRACT
+            if (cringe > 0.45 or slug > 0.5) and P[i, q, P_MODE] != POD_IDLE:
                 P[i, q, P_MODE] = POD_RETRACT
             if P[i, q, P_MODE] == POD_GROW or P[i, q, P_MODE] == POD_HOLD:
                 w = P[i, q, P_S] ** 2 * (0.15 + max(0.0, along) ** 2)
@@ -542,9 +551,14 @@ def relax(h, B, C, corr, press, gravity):
             w = corr[a, 3]
             s = 1.7 * ac / (0.12 + w)
             glue = 1.5 * h / (0.7 + corr[a, 6]) * (1.0 - slug)
-            B[i, k, 0] += corr[a, 0] * s + corr[a, 4] * glue
-            B[i, k, 1] += corr[a, 1] * s + corr[a, 5] * glue
-            B[i, k, 2] += corr[a, 2] * s
+            mx = corr[a, 0] * s + corr[a, 4] * glue
+            my = corr[a, 1] * s + corr[a, 5] * glue
+            mz = corr[a, 2] * s
+            # viscous: nothing is squeezed out faster than ~6 µm per second
+            slow = 1.0 / (1.0 + np.sqrt(mx * mx + my * my + mz * mz) / (6.0 * h + 1e-12))
+            B[i, k, 0] += mx * slow
+            B[i, k, 1] += my * slow
+            B[i, k, 2] += mz * slow
         # spine length (twice, front to rear) and bending stiffness
         rest = C[i, C_LEN] / (K - 1)
         for _ in range(2):
