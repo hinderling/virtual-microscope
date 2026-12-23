@@ -50,14 +50,30 @@ def outline_slope(c, R, S):
 
 
 @njit(cache=True, nogil=True)
-def _contact_push(c, th, r, cx, cy, R, S, rmax, W, gap):
+def _neighbours(c, cx, cy, rmax, W, near):
+    """Collect the cells that cell c could touch; returns how many there are."""
+    n = 0
+    for o in range(len(cx)):
+        dx = cx[c] - cx[o]
+        dy = cy[c] - cy[o]
+        dx -= W * np.round(dx / W)
+        dy -= W * np.round(dy / W)
+        if o != c and n < len(near) and dx * dx + dy * dy < (rmax[c] + rmax[o] + 1.0) ** 2:
+            near[n] = o
+            n += 1
+    return n
+
+
+@njit(cache=True, nogil=True)
+def _contact_push(c, th, r, near, n_near, cx, cy, R, S, rmax, W, gap):
     """How far (µm) the outline point (th, r) of cell c reaches into a neighbour."""
+    if n_near == 0:
+        return 0.0
     x = cx[c] + r * np.cos(th)
     y = cy[c] + r * np.sin(th)
     worst = 0.0
-    for o in range(len(cx)):
-        if o == c:
-            continue
+    for k in range(n_near):
+        o = near[k]
         dx = x - cx[o]
         dy = y - cy[o]
         dx -= W * np.round(dx / W)
@@ -74,14 +90,16 @@ def _contact_push(c, th, r, cx, cy, R, S, rmax, W, gap):
 def separate_homes(cx, cy, Rh, S, W, n_iter):
     """Let freshly placed cells give way to each other until nobody overlaps."""
     rmax = np.empty(len(cx))
+    near = np.empty(16, np.int64)
     dth = 2.0 * np.pi / NT
     for _ in range(n_iter):
         for c in range(len(cx)):
             rmax[c] = Rh[c].max()
             outline_slope(c, Rh, S)
         for c in range(len(cx)):
+            n_near = _neighbours(c, cx, cy, rmax, W, near)
             for i in range(NT):
-                p = _contact_push(c, i * dth, Rh[c, i], cx, cy, Rh, S, rmax, W, 0.5)
+                p = _contact_push(c, i * dth, Rh[c, i], near, n_near, cx, cy, Rh, S, rmax, W, 0.5)
                 if p > 0.0:
                     Rh[c, i] = max(2.0, Rh[c, i] - 0.45 * p)
             prev = Rh[c, NT - 1]
@@ -136,13 +154,15 @@ def move_edge(c, h, cx, cy, R, Rh, S, lead, slow, ruf, vel, rmax, W, scratch, rn
     size = min(1.2, rmax[c] / 24.0)
     k_v = 1.0 - np.exp(-h / 1.2)
     top = 0.0
+    near = np.empty(16, np.int64)
+    n_near = _neighbours(c, cx, cy, rmax, W, near)
     for i in range(NT):
         u = i / NT
         act = _ring(slow[c], u)
         r = R[c, i]
         # Protrusion follows actin activity; slow elastic recovery keeps the cell its size.
         want = size * lead[c, i] * (0.062 * act + 0.045 * _ring(ruf[c], u)) - (r - Rh[c, i]) / 45.0
-        p = _contact_push(c, i * dth, r, cx, cy, R, S, rmax, W, CONTACT_GAP)
+        p = _contact_push(c, i * dth, r, near, n_near, cx, cy, R, S, rmax, W, CONTACT_GAP)
         if p > 0.0:                       # contact inhibition: stop and give way
             want = min(want, 0.0) - 0.5 * p
         vel[c, i] += (want - vel[c, i]) * k_v

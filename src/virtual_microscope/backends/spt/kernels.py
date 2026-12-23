@@ -18,9 +18,13 @@ HIST = 100        # ticks remembered (1 s): longest exposure with full motion bl
 
 FREE, CONFINED, DIRECTED, CYTOSOL, DORSAL = 0, 1, 2, 3, 4
 RUN, PAUSE, LEAVE, DOCK = 0, 1, 2, 3
+EDGE_SPEED = 0.5  # µm/s, safe upper bound for a moving cell edge
 
-# Columns of the per-particle float state.
+# Columns of the per-particle float state. AX, AY: corral centre. S, U: position along and across the
+# microtubule. V, VT: speed and target speed. ZT: target height (vesicles) or height of the cell above
+# (cytosol). ROOM: distance the particle may still travel before the cell edge has to be checked again.
 X, Y, Z, AX, AY, S, U, V, VT, TIMER, ZT, VIS, UNIT = range(13)
+ROOM = S
 N_STATE = 13
 
 # Entries of the parameter vector.
@@ -91,6 +95,7 @@ def new_molecule(i, kind, st, non, noff, molecule_unit, P, cx, cy, R, Sl, rmax, 
         x += r * np.cos(a)
         y += r * np.sin(a)
     st[i, X], st[i, Y] = x, y
+    st[i, ROOM] = 0.0
     st[i, Z] = membrane_gap(x, y, tile)
     st[i, UNIT] = molecule_unit * min(max(np.exp(0.26 * rng.standard_normal()), 0.5), 1.8)
     non[i] = 2 if rng.random() < 0.16 else 1        # some are dimers: two bleaching steps
@@ -172,8 +177,10 @@ def advance(n_ticks, kind, st, mode, track, non, noff, ident, next_id, hx, hy, h
 
             if k != DIRECTED and k != CONFINED:
                 # The cell edge is a wall: bounce back along the inward normal.
-                for _k in range(2):
+                st[i, ROOM] -= np.abs(x - st[i, X]) + np.abs(y - st[i, Y]) + EDGE_SPEED * H
+                for _k in range(3 if st[i, ROOM] < 0.0 else 0):
                     d = edge_distance(x, y, 0, cx, cy, R, Sl)
+                    st[i, ROOM] = 0.8 * (d - 0.12)
                     if d >= 0.12:
                         break
                     gx = edge_distance(x + 0.02, y, 0, cx, cy, R, Sl) - d
@@ -185,8 +192,10 @@ def advance(n_ticks, kind, st, mode, track, non, noff, ident, next_id, hx, hy, h
             if k == FREE or k == CONFINED:
                 z += (membrane_gap(x, y, tile) - z) * kz
             elif k == CYTOSOL or k == DORSAL:
-                d = edge_distance(x, y, 0, cx, cy, R, Sl)
-                top = max(cell_height(d, nucleus_q(x, y, 0, cx, cy, nuc), P[P_HLAM], P[P_HNUC]), 0.12)
+                if (head + i) % 5 == 0:
+                    d = edge_distance(x, y, 0, cx, cy, R, Sl)
+                    st[i, ZT] = max(cell_height(d, nucleus_q(x, y, 0, cx, cy, nuc), P[P_HLAM], P[P_HNUC]), 0.12)
+                top = max(st[i, ZT], 0.12)
                 if k == DORSAL:
                     z += (top - z) * kz
                 else:

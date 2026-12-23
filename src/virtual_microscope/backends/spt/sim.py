@@ -45,6 +45,13 @@ _PSF_CACHE: dict[tuple, PSF] = {}
 
 SLOW_TICKS = 10      # cell edges, filopodia, ... move every 0.1 s
 FAR_EVERY = 5        # cells other than the main one every 0.5 s
+TEXTURE_TICKS = 100  # molecules feel the slowly changing membrane-glass distance, updated every 1 s
+
+# Churning texture: (periods in s, weights) of its three spatial scales, and sparse patchiness.
+_TEXTURE = {
+    "membrane": (np.array([210.0, 95.0, 41.0]), np.array([0.50, 0.55, 0.50]), 1.0),
+    "body": (np.array([150.0, 61.0, 41.0]), np.array([0.70, 0.42, 0.0]), 0.0),   # soft: out of focus
+}
 
 
 class SPTSim(SimBase):
@@ -130,10 +137,9 @@ class SPTSim(SimBase):
         self._world_um = world_size * self.PX_SCALE
         self._cells = CellField(self._world_um, self._seed)
         self._tiles = noise_tiles(self._seed)
-        self._tile = np.empty((512, 512), np.float32)       # basal membrane: fine and coarse patches
-        self._tile_body = np.empty((512, 512), np.float32)  # cell body: only soft, out-of-focus shapes
-        self._tile_time = -1e9
-        self._refresh_tile()
+        self._tile = np.empty((512, 512), np.float32)       # membrane-glass distance felt by molecules
+        blend_tiles(*self._tiles, 0.0, *_TEXTURE["membrane"], self._tile)
+        self._shown: dict[str, tuple[float, np.ndarray]] = {}   # the same texture, as last drawn
         self._tracks, self._track_len = microtubules(self._cells, 18, 96, self._seed)
         self._make_surface()
         self._make_particles()
@@ -174,7 +180,11 @@ class SPTSim(SimBase):
         self._adh[:, K.A_AGE] = rng.uniform(0, 1, len(self._adh)) * self._adh[:, K.A_LIFE]
         self._gran_cell = np.concatenate([np.zeros(46, np.int64), np.repeat(np.arange(1, n), 16)])
         ng = len(self._gran_cell)
+        # Overexpressing neighbours: thousands of molecules that are in the picture but not in the ground
+        # truth. They look the same at any time, so they are only moved while somebody looks at them.
         crowd = np.flatnonzero(c.dense)
+        self._crowd_in_view = False
+        self._crowd_rng = np.random.default_rng([self._seed, 13])
         self._crowd_cell = np.repeat(crowd, (2600 * c.dense[crowd]).astype(int))
         self._crowd = np.empty((len(self._crowd_cell), 2))
         for i, q in enumerate(self._crowd_cell):
@@ -268,7 +278,6 @@ class SPTSim(SimBase):
         """Let shapes, filopodia and motion blur settle before the first image (no clock, no bleaching)."""
         for _ in range(int(60.0 / 0.5)):
             self._slow_step(0.5, everything=True, dark=True)
-        self._refresh_tile()
         self._advance(K.HIST, dark=True)
         self._drift_accumulator[:] = 0.0
 
@@ -281,13 +290,6 @@ class SPTSim(SimBase):
         p[K.P_BLINK], p[K.P_RECOV] = self.blink_rate, self.recovery_rate
         p[K.P_BLEACH], p[K.P_REPL] = self.bleach_rate, self.replenish_rate
         p[K.P_HLAM], p[K.P_HNUC], p[K.P_FUSE] = c.h_lam[0], c.h_nuc[0], 0.35
-
-    def _refresh_tile(self) -> None:
-        """Adhesion pattern of the membranes; it changes over tens of seconds, so 5 updates/s suffice."""
-        if abs(self._time - self._tile_time) >= 0.2 - 1e-9:
-            blend_tiles(*self._tiles, self._time, np.array([210.0, 95.0, 41.0]), np.array([0.50, 0.55, 0.50]), 1.0, self._tile)
-            blend_tiles(*self._tiles, self._time, np.array([150.0, 61.0, 41.0]), np.array([0.70, 0.42, 0.0]), 0.0, self._tile_body)
-            self._tile_time = self._time
 
     def _advance(self, n_ticks: int, dark: bool) -> None:
         c = self._cells
@@ -304,13 +306,13 @@ class SPTSim(SimBase):
         c, rng = self._cells, self._slow_rng
         scratch = np.empty(max(NT, N_RUF))
         for q in range(c.n if everything else 1):
-            step = h if (q == 0 or everything is True and h >= 0.5) else h * FAR_EVERY
-            move_edge(q, step, c.cx, c.cy, c.R, c.Rh, c.S, c.lead, c.slow, c.ruf, c.vel, c.rmax, c.world, scratch, rng)
+            move_edge(q, h if q == 0 else max(h, 0.1 * FAR_EVERY), c.cx, c.cy, c.R, c.Rh, c.S, c.lead, c.slow, c.ruf, c.vel, c.rmax, c.world, scratch, rng)
         K.step_filopodia(h, self._filo_cell, self._filo, c.lead, rng)
         K.step_fibres(h, self._fib_cell, self._fib, c.R, rng)
         K.step_adhesions(h, self._adh_cell, self._adh, c.cx, c.cy, c.R, c.S, c.rmax, c.lead, rng)
         K.step_granules(h, self._gran_cell, self._gran, c.cx, c.cy, c.R, c.S, c.nuc, c.h_lam, c.h_nuc, rng)
-        K.step_crowd(h, self._crowd_cell, self._crowd, self.D_free, c.cx, c.cy, c.R, c.S, rng)
+        if self._crowd_in_view:
+            K.step_crowd(h, self._crowd_cell, self._crowd, self.D_free, c.cx, c.cy, c.R, c.S, self._crowd_rng)
         K.step_specks(h, self._specks, self._world_um, dark, self._laser_power, rng)
         # Thermal drift of the stage: a few nanometres per second, wandering, never far.
         k = np.exp(-h / 25.0)
@@ -339,7 +341,8 @@ class SPTSim(SimBase):
             todo -= n
             if self._tick % SLOW_TICKS == 0:
                 self._slow_step(0.1, everything=self._tick % (SLOW_TICKS * FAR_EVERY) == 0, dark=dark)
-        self._refresh_tile()
+            if self._tick % TEXTURE_TICKS == 0:
+                blend_tiles(*self._tiles, self._tick * K.H, *_TEXTURE["membrane"], self._tile)
         self._accumulate_z_drift(dt)
 
     def step_autonomous(self, dt: float = 0.1) -> None:
@@ -370,6 +373,15 @@ class SPTSim(SimBase):
             _PSF_CACHE[key] = PSF(na, um_px / mult)
         return _PSF_CACHE[key], 1.0 / um_px, (1.0 / depth if tirf and depth > 0 else 0.0), na
 
+    def _texture(self, name: str) -> np.ndarray:
+        """Churning texture at the current time, redrawn when it has visibly changed (every 0.1 s)."""
+        t, tile = self._shown.get(name, (-1e9, None))
+        if abs(self._time - t) >= 0.1 - 1e-9:
+            tile = np.empty((512, 512), np.float32) if tile is None else tile
+            blend_tiles(*self._tiles, self._time, *_TEXTURE[name], tile)
+            self._shown[name] = (self._time, tile)
+        return tile
+
     def _cell_layer(self, tirf: bool, inv_d: float) -> np.ndarray:
         """Diffuse fluorescence of glass and cells, evaluated on half the camera resolution."""
         xc, yc, ppu = self._view()
@@ -387,7 +399,7 @@ class SPTSim(SimBase):
         gain = 0.65 if (tirf and not evan) else 1.0
         K.draw_cells(
             coarse, xc, yc, 2.0 / ppu, self._world_um, c.cx, c.cy, c.R, c.S, c.vel, c.rmax, c.nuc, c.h_lam, c.h_nuc,
-            c.haze, c.membrane, c.dense, self._tile if evan else self._tile_body, soft, inv_d, leak * gain,
+            c.haze, c.membrane, c.dense, self._texture("membrane" if evan else "body"), soft, inv_d, leak * gain,
             self._MEMBRANE_TIRF if evan else gain * self._MEMBRANE_WF, self._HAZE_WF,
         )
         blur = abs(focus) * 0.45 * ppu * 0.5
@@ -422,7 +434,10 @@ class SPTSim(SimBase):
         K.draw_points(buf, g[:, 0], g[:, 1], g[:, 2], g[:, 3], xc, yc, ppu, W, focus, inv_d, point * 1.7, *lut)
         K.draw_points(buf, s[:, 0], s[:, 1], s[:, 2], s[:, 3] * s[:, 4] * s[:, 5], xc, yc, ppu, W, focus, inv_d, point * 0.75, *lut)
 
-        if len(self._crowd):
+        half = 0.5 * self.viewport_width / ppu
+        far = [np.abs((v[c.dense > 0] - o + W / 2) % W - W / 2) for v, o in ((c.cx, xc), (c.cy, yc))]
+        self._crowd_in_view = bool(np.any(np.maximum(*far) < half + 26.0))
+        if self._crowd_in_view:
             K.draw_points(buf, self._crowd[:, 0], self._crowd[:, 1], self._crowd_z, self._crowd_amp, xc, yc, ppu, W,
                           focus, inv_d, point, *lut)
         n_sub = int(np.clip(round(exposure_ms / (1000.0 * K.H)), 1, K.HIST))
@@ -536,7 +551,7 @@ class SPTSim(SimBase):
         h, w = self.viewport_height, self.viewport_width
         coarse = np.zeros((h // 2, w // 2), np.float32)
         cell_optical_path(coarse, xc, yc, 2.0 / ppu, self._world_um, c.cx, c.cy, c.R, c.S, c.rmax, c.nuc,
-                          c.h_lam, c.h_nuc, self._tile)
+                          c.h_lam, c.h_nuc, self._texture("body"))
         opd = cv2.resize(coarse, (w, h), interpolation=cv2.INTER_LINEAR)
         for x, y, amp in zip(g[:, 0], g[:, 1], g[:, 3]):
             dx, dy = x - xc, y - yc
