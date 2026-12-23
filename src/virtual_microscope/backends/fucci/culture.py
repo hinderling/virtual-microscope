@@ -20,7 +20,7 @@ from virtual_microscope.backends.fucci import mechanics as mc
 G1, S, G2, M = 0, 1, 2, 3
 CELL_AREA = 660.0            # um^2 per cell in a confluent sheet
 MAX_STEP = 0.25              # longest step of the mechanics (s)
-N_CHROM = 34                 # chromosomes that are drawn per mitotic cell
+N_CHROM = 42                 # chromosomes that are drawn per mitotic cell
 N_NUCLEOLI = 5
 N_FRAG, N_BLEB = 6, 9
 HELD_AT = 0.45               # a spindle poison holds cells here (share of mitosis)
@@ -169,6 +169,7 @@ class Culture:
         self.mother[k] = 0 if mother is None else self.id[mother]
         self.freq[k] = mc.TAU / r.uniform(14.0, 34.0, mc.N_WANDER)
         self.freq[k, mc.W_LOBE:mc.W_LOBE + 6] = mc.TAU / r.uniform(9.0, 22.0, 6)
+        self.freq[k, mc.W_OFF:mc.W_OFF + 2] = mc.TAU / r.uniform(20.0, 45.0, 2)
         self.freq[k, mc.W_SPINDLE] = mc.TAU / r.uniform(3.0, 5.0)
         self.wave[k] = r.uniform(0, mc.TAU, mc.N_WANDER)
         self.g1_rate[k] = np.clip(r.lognormal(0.0, 0.24), 0.58, 1.7)
@@ -505,8 +506,8 @@ class Culture:
             firm = np.where(self.alive, self.vis, 0.0)
             # The nucleus trails behind the leading edge and sits off centre
             back = -0.30 * ramp(0.1, 0.5, np.hypot(self.vx, self.vy))
-            tx = 0.62 * w[:, mc.W_OFF] + back * np.cos(self.pol)
-            ty = 0.62 * w[:, mc.W_OFF + 1] + back * np.sin(self.pol)
+            tx = 0.55 * w[:, mc.W_OFF] + back * np.cos(self.pol)
+            ty = 0.55 * w[:, mc.W_OFF + 1] + back * np.sin(self.pol)
             self.wx, self.wy = self.x + self.nx, self.y + self.ny
             mc.push_nuclei(h, self.W, self.H, n, firm, self.wx, self.wy, self.nx, self.ny, self.nz, self.ang, self.nr,
                            self.dent, tx, ty, 1.4 * w[:, mc.W_DEPTH], self.Rb, self.rnd)

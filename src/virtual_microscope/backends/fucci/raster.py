@@ -166,8 +166,8 @@ def draw_chromosomes(buf, ox, oy, sc, W, H, idx, x, y, wx, wy, ang, rn, u, cond,
                 hx, hy = rn[k] * r0 * math.cos(a0 + ang[k]) + nxo, rn[k] * r0 * math.sin(a0 + ang[k]) + nyo
                 yp, zp = wide * r0 / 0.86 * math.sin(a0), wide * r0 / 0.86 * math.cos(a0)
                 shake = 0.20 * (1.0 - 0.7 * ana)
-                jx = shake * math.sin(3.1 * t + chrom[k, c, 6]) + 0.5 * shake * math.sin(5.3 * t + 2.0 * chrom[k, c, 6])
-                jy = 0.8 * shake * math.sin(2.3 * t + 1.7 * chrom[k, c, 6])
+                jx = shake * math.sin(1.5 * t + chrom[k, c, 6]) + 0.5 * shake * math.sin(2.6 * t + 2.0 * chrom[k, c, 6])
+                jy = 0.8 * shake * math.sin(1.2 * t + 1.7 * chrom[k, c, 6])
                 for s in range(two):
                     sign = 2.0 * s - 1.0
                     xp = 0.62 * chrom[k, c, 3] * (1.0 - 0.45 * ana) + jx + zp * math.sin(tilt[k]) * (1.0 - 0.75 * ana)
