@@ -1,12 +1,10 @@
 """Showcase images for the optogenetic backend.
 
-4 pure-microscopy frames highlighting polarized fibroblast morphology and
-optogenetic PA-Rac1 light-guided crawling (zero synthetic tracks or text):
-  1. Unstimulated migrating fibroblasts in phase contrast (random polarity)
-  2. Early blue SLM illumination at upper margins — cells re-polarizing upward
-  3. Directed upward crawling under SLM guidance with stretched & snapping tails
-  4. Co-registered epifluorescence merge: DAPI nuclei (blue) + mScarlet3
-     membrane/cortical actin (orange-red) highlighting ruffling leading edges
+Four plain micrographs:
+  1. Freely crawling fibroblasts in phase contrast, one of them dividing
+  2. The first seconds of blue light ahead of each nucleus: cells turn towards it
+  3. All cells crawl towards the light, trailing retraction fibres
+  4. The same field in fluorescence: DAPI (blue) and F-actin (orange)
 """
 
 from __future__ import annotations
@@ -17,12 +15,7 @@ from virtual_microscope._showcase_utils import apply_cmap, snap_channel
 
 
 def _build_top_mask(sim) -> np.ndarray:
-    """Create an SLM mask placing a blue spot right on each cell's upper leading rim.
-
-    Each spot is centered ~0.98 * cell.base_r above the soma center with radius
-    ~0.58 * cell.base_r so it overlaps the upper membrane margin before
-    stimulation and frames the stimulated lamellipodium directly inside the disc.
-    """
+    """SLM pattern with one spot on the upper edge of every cell in view."""
     h, w = sim.viewport_height, sim.viewport_width
     mask = np.zeros((h, w), dtype=np.uint8)
     ox, oy = float(sim.camera_offset[0]), float(sim.camera_offset[1])
@@ -114,45 +107,29 @@ def _merge_fluo_rgb(dapi: np.ndarray, membrane: np.ndarray) -> np.ndarray:
 
 
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
-    """Return 4 pure-microscopy 512x512 RGB showcase frames from an oversized 768x768 coverslip."""
+    """Return the four 512x512 RGB showcase frames."""
     from virtual_microscope.backends.optogenetic import create_sim
 
-    sim = create_sim(n_cells=92, world_size=768, base_radius=19.5, seed=seed)
+    # a coverslip larger than the field, so that the image never shows a cell twice
+    sim = create_sim(n_cells=62, world_size=768, base_radius=20.0, seed=seed)
     sim.camera_offset = np.array([128.0, 128.0], dtype=np.float64)
     sim.auto_step = False
 
-    dt = 0.02
-    frames: list[np.ndarray] = []
+    def steer(seconds: float) -> np.ndarray:
+        for k in range(int(round(seconds / 0.1))):
+            if k % 3 == 0:
+                sim.apply_optogenetic_stimulator(_build_top_mask(sim))
+            sim.step(0.1)
+        return _build_top_mask(sim)
 
-    # Frame 0: Unstimulated migrating fibroblasts in pure phase contrast
-    bf0 = snap_channel(sim, mode=0, exposure=100.0)
-    frames.append(apply_cmap(bf0, "gray", stretch=False))
+    def phase() -> np.ndarray:
+        return apply_cmap(snap_channel(sim, mode=0, exposure=70.0), "gray", stretch=False)
 
-    # Advance into early SLM stimulation (cells turning & extending fans upward)
-    for sub in range(70):
-        if sub % 4 == 0:
-            mask = _build_top_mask(sim)
-        sim.apply_optogenetic_stimulator(mask)
-        sim.step(dt=dt)
-
-    mask1 = _build_top_mask(sim)
-    bf1 = snap_channel(sim, mode=0, exposure=100.0)
-    frames.append(_overlay_mask(apply_cmap(bf1, "gray", stretch=False), mask1, alpha=0.15))
-
-    # Continue directed crawling migration (polarized fronts, stretched/snapping tails)
-    for sub in range(170):
-        if sub % 4 == 0:
-            mask = _build_top_mask(sim)
-        sim.apply_optogenetic_stimulator(mask)
-        sim.step(dt=dt)
-
-    mask2 = _build_top_mask(sim)
-    bf2 = snap_channel(sim, mode=0, exposure=100.0)
-    frames.append(_overlay_mask(apply_cmap(bf2, "gray", stretch=False), mask2, alpha=0.15))
-
-    # Frame 3: Co-registered fluorescence composite (DAPI + mScarlet3 membrane/actin)
-    dapi = snap_channel(sim, mode=1, exposure=95.0)
-    mem = snap_channel(sim, mode=2, exposure=100.0)
-    frames.append(_merge_fluo_rgb(dapi, mem))
-
+    frames = [phase()]
+    for seconds in (5.0, 18.0):
+        mask = steer(seconds)
+        frames.append(_overlay_mask(phase(), mask, alpha=0.15))
+    dapi = snap_channel(sim, mode=1, exposure=80.0)
+    actin = snap_channel(sim, mode=2, exposure=110.0)
+    frames.append(_merge_fluo_rgb(dapi, actin))
     return frames

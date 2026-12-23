@@ -283,19 +283,19 @@ Simulates living DIV 14 primary hippocampal neurons cultured over a flat protopl
 
 ## optogenetic
 
-*Polarized migrating fibroblasts with PA-Rac1 optogenetic actuator — Phase-contrast + epifluorescence*
+*Migrating fibroblasts with the light-activated Rac1 switch PA-Rac1 — Phase-contrast + epifluorescence*
 
-Simulates polarized migrating fibroblasts with optogenetic PA-Rac1-like SLM stimulation driving directional protrusion, re-polarization, and crawling migration with tethered rear-tail retraction.
+Crawling fibroblasts whose shape emerges from a phase field, wave-pinning Rac and adhesions fixed to the glass. They ruffle, drag tails that stick and snap back, push each other aside, divide and die. Light from the SLM activates Rac (PA-Rac1): the lit edge protrudes and the rest of the cell lets go and follows.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/optogenetic_01.png" width="24%"> <img src="gallery/frames/optogenetic_02.png" width="24%"> <img src="gallery/frames/optogenetic_03.png" width="24%"> <img src="gallery/frames/optogenetic_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF)
 
-**Experiment guide:** Adherent fibroblasts exhibit front-rear polarity with broad ruffling lamellipodia, ovoid nuclei with nucleoli, perinuclear granules, and contractile trailing tails. Draw SLM illumination masks to locally activate Rac1 protrusion, steer cell polarity, and induce directed crawling migration.
+**Experiment guide:** Watch the thin, ruffling front, the lagging nucleus and the retraction fibres that stay on the glass; one cell is dividing when the lamp goes on. Then draw light with the SLM: a spot on one edge turns a cell within seconds, and a spot kept just ahead of each nucleus (segment DAPI, shift, project, repeat) steers the whole dish. Light in the middle of a cell or on a rounded one does little - find out why.
 
-**Devices:** SLM — Locally activates PA-Rac1 protrusion in illuminated cell margins, steering polarity and crawling motility
+**Devices:** SLM — Activates Rac where light falls: the lit edge protrudes, the dark rest of the cell contracts and lets go. Stays on until the pattern changes
 
-**Parameters:** `n_cells` (Number of cells (default 30)) · `world_size` (World size in pixels (default 600)) · `base_radius` (Base cell soma scale in pixels (default 20))
+**Parameters:** `n_cells` (Number of cells (default 30)) · `world_size` (World size in pixels (default 600)) · `base_radius` (Cell size: radius in pixels of a small spread cell (default 20))
 
 ## organoid
 

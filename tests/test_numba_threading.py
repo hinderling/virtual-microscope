@@ -215,30 +215,18 @@ def test_parallel_ranges_partitioning_and_exceptions(monkeypatch):
 
 def test_deterministic_parallel_vs_inline(monkeypatch):
     """1-worker inline and 4-worker parallel produce bit-identical physics."""
-    from virtual_microscope.sims.cell.cell import update_all_cells_parallel
+    from virtual_microscope.sims.cell.population import Population
 
     def _run(workers: str):
         monkeypatch.setenv("VM_NUM_WORKERS", workers)
-        rng = np.random.RandomState(123)
-        n, nv = 96, 24
-        centers = rng.uniform(0.0, 600.0, (n, 2))
-        velocities = np.zeros((n, 2))
-        base_radii = rng.uniform(14.0, 22.0, n)
-        radii = np.repeat(base_radii[:, None], nv, axis=1)
-        angles = np.linspace(0.0, 2.0 * np.pi, nv, endpoint=False)
-        areas = np.pi * base_radii ** 2
-        for step_idx in range(3):
-            update_all_cells_parallel(
-                centers, velocities, radii, angles, base_radii, areas,
-                600.0, 600.0, 0.05, step_count=step_idx,
-            )
-        return centers, velocities, radii
+        pop = Population(500, 500, n_cells=24, base_radius=16.0, seed=3, warm_up=1.0)
+        pop.light[:250] = 1.0
+        for _ in range(5):
+            pop.step(0.1)
+        return pop.phi, pop.rac, pop.fa, pop.st
 
-    c1, v1, r1 = _run("1")
-    c4, v4, r4 = _run("4")
-    assert np.array_equal(c1, c4)
-    assert np.array_equal(v1, v4)
-    assert np.array_equal(r1, r4)
+    for one, four in zip(_run("1"), _run("4")):
+        assert np.array_equal(one, four)
 
 
 def test_all_numba_backends_without_numba_threading_layer():
@@ -266,7 +254,7 @@ for name in backends:
     assert isinstance(frame, np.ndarray) and frame.size > 0, f"{name}: bad frame"
     print(f"OK:{name}:{frame.shape}")
 
-# Also exercise ScatteredCellSim(cell_type="normal") to hit update_all_cells_parallel
+# Also exercise ScatteredCellSim(cell_type="normal"), the dish without light-sensitive cells
 from virtual_microscope.sims.cell.sim import ScatteredCellSim
 sc = ScatteredCellSim(width=600, height=600, n_cells=64, cell_type="normal", seed=0)
 sc.step()

@@ -411,7 +411,7 @@ def _movie_neuron(seed: int = 0) -> list[np.ndarray]:
 
 
 def _movie_optogenetic(seed: int = 0) -> list[np.ndarray]:
-    """Polarized fibroblasts steered upward by blue SLM discs -> live F-actin + DAPI reveal."""
+    """Fibroblasts crawl and divide -> light spots steer them all upwards -> actin and DAPI."""
     from virtual_microscope.backends.optogenetic import create_sim
     from virtual_microscope.backends.optogenetic.showcase import (
         _build_top_mask,
@@ -420,48 +420,30 @@ def _movie_optogenetic(seed: int = 0) -> list[np.ndarray]:
     )
 
     stop_realtime_engine()
-    # Oversized 768x768 coverslip eliminates toroidal edge wrapping in the 512x512 FOV
-    sim = create_sim(n_cells=68, world_size=768, base_radius=19.5, seed=seed)
+    # A coverslip larger than the field, so that no cell shows twice
+    sim = create_sim(n_cells=62, world_size=768, base_radius=20.0, seed=seed)
     sim.camera_offset = np.array([128.0, 128.0], dtype=np.float64)
     sim.auto_step = False
 
-    n_frames = 100
     frames: list[np.ndarray] = []
+    for i in range(120):
+        light = smoothstep(28.0, 32.0, float(i)) * (1.0 - smoothstep(84.0, 88.0, float(i)))
+        fluo = smoothstep(84.0, 94.0, float(i))
+        mask = _build_top_mask(sim) if i >= 28 else None
 
-    for i in range(n_frames):
-        mask = _build_top_mask(sim)
-        bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=95.0))
+        view = to_rgb_gray(snap_mode(sim, mode=0, exposure=68.0)) if fluo < 1.0 else None
+        if light > 0.0:
+            view = _overlay_mask(view, mask, color=(36, 178, 255), alpha=0.15 * light)
+        if fluo > 0.0:
+            merged = _merge_fluo_rgb(
+                snap_mode(sim, mode=1, exposure=80.0), snap_mode(sim, mode=2, exposure=110.0)
+            )
+            view = merged if view is None else crossfade(view, merged, fluo)
+        frames.append(view)
 
-        # Smoothly turn on soft optical blue SLM illumination discs over frames 6..15
-        slm_on = smoothstep(6.0, 15.0, float(i))
-        slm_off = 1.0 - smoothstep(54.0, 66.0, float(i))
-        slm_alpha = 0.15 * slm_on * slm_off
-        if slm_alpha > 0.005:
-            bf_view = _overlay_mask(bf, mask, color=(36, 178, 255), alpha=slm_alpha)
-        else:
-            bf_view = bf
-
-        # Crossfade into live migrating F-actin + DAPI over frames 56..68 so substrate-anchored
-        # stress-fiber assembly/disassembly is clearly visible during frames 68..100!
-        fluo_alpha = smoothstep(56.0, 68.0, float(i))
-        if fluo_alpha <= 0.0:
-            frames.append(bf_view)
-        else:
-            nuc_raw = snap_mode(sim, mode=1, exposure=100.0)
-            mem_raw = snap_mode(sim, mode=2, exposure=108.0)
-            fluo = _merge_fluo_rgb(nuc_raw, mem_raw)
-            frames.append(crossfade(bf_view, fluo, fluo_alpha))
-
-        # Advance optogenetic closed-loop stimulation & passive-tail fibroblast crawling
-        if i < 8:
-            for _ in range(3):
-                sim.step(dt=0.025)
-        else:
-            for sub in range(7):
-                if sub % 4 == 0:
-                    cur_mask = _build_top_mask(sim)
-                sim.apply_optogenetic_stimulator(cur_mask)
-                sim.step(dt=0.025)
+        for _ in range(4):
+            sim.apply_optogenetic_stimulator(mask)
+            sim.step(dt=0.1)
 
     del sim
     return frames

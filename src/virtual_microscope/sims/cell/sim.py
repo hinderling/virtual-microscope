@@ -1,559 +1,399 @@
-# Optimized microscope simulation based on the nwe opto-loop implmentation
+"""ScatteredCellSim - migrating fibroblasts that can be steered with light."""
+
+from __future__ import annotations
+
+import math
+
+import cv2
 import numpy as np
-from typing import Optional, List, Union, Literal, Sequence
+
 from virtual_microscope.base import SimBase
-from virtual_microscope.sims.cell.optogenetic import OptogeneticCell
-from virtual_microscope.sims.cell.drug import DrugResponseCell
-from virtual_microscope.sims.cell.renderer import CellCycleRenderer
-from virtual_microscope.sims.cell.spatial_grid import SpatialGrid
-from virtual_microscope.sims.cell.cell import CellBase, update_all_cells_parallel, check_collision
-from virtual_microscope.sims.cell.normal import NormalCell
-from virtual_microscope.sims.cell.cycle import CellCycleNormal
-from virtual_microscope.sims.cell.cycle_manager import CellCycleManager
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
-import cv2
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
+from virtual_microscope.sims.cell.dirt import Dirt
+from virtual_microscope.sims.cell.motility import (
+    F_S, F_X, F_Y, P_AREA, S_AREA, S_CX, S_CY, S_LIT, S_NR, S_NX, S_NY, S_ROUND, S_VX, S_VY,
+)
+from virtual_microscope.sims.cell.population import FLOATING, Population, edge_towards
+from virtual_microscope.sims.cell.renderer import CellRenderer, View
+
+PHASES = ("interphase", "prophase", "metaphase", "anaphase", "spreading", "apoptosis", "detached")
+N_RAY = 24              # directions in which the ground-truth outline is reported
+LIGHT_BLUR = 3.2        # px: spread of the pattern by scatter and by diffusion of active Rac
+
+
+class CellView:
+    """Read-only look at one cell of the population."""
+
+    __slots__ = ("_sim", "_i")
+
+    def __init__(self, sim: "ScatteredCellSim", i: int):
+        self._sim, self._i = sim, i
+
+    @property
+    def id(self) -> int:
+        return int(self._sim.pop.born[self._i])
+
+    @property
+    def center(self) -> np.ndarray:
+        """Centre of the nucleus in world px."""
+        return self._sim._wrapped(self._sim.pop.st[self._i, [S_NX, S_NY]])
+
+    @property
+    def vel(self) -> np.ndarray:
+        return self._sim.pop.st[self._i, [S_VX, S_VY]].copy()
+
+    @property
+    def base_r(self) -> float:
+        """Radius of a disc with the cell's resting spread area."""
+        return math.sqrt(self._sim.pop.par[self._i, P_AREA] / math.pi)
+
+    @property
+    def area(self) -> float:
+        return float(self._sim.pop.st[self._i, S_AREA])
+
+    @property
+    def r(self) -> np.ndarray:
+        """Distance from the nucleus to the outline in 24 directions."""
+        return self._sim._rays(self._i)
+
+    @property
+    def phase(self) -> str:
+        return PHASES[int(self._sim.pop.mode[self._i])]
 
 
 class ScatteredCellSim(SimBase):
-    """Optmized microscope simulation with modular cell types."""
+    """Scattered fibroblasts on glass; blue light through the SLM activates Rac where it falls.
+
+    ``cell_type`` is ``"optogenetic"`` (all cells carry the light-sensitive Rac),
+    ``"normal"`` (none does - the control dish) or ``"mixed"`` (30 % do).
+
+    **Light** is on for as long as the SLM shows a pattern.  :meth:`apply_optogenetic_stimulator`
+    switches it on from a script; a black pattern or ``None`` switches it off.
+    """
 
     continuous = True
     wellplate_expand_world: int = 1024
-    wellplate_step_dt: float = 0.05
+    wellplate_step_dt: float = 0.1
+    default_step_dt: float = 0.1
 
-    def __init__(self, width: int = 1500, height: int = 1500,
-                 n_cells: int = 240, cell_type: str = "optogenetic",
-                 viewport_width: int = 512, viewport_height: int = 512,
-                 base_radius: float = 20.0, seed: int = 0,
-                 cell_mix: Optional[dict] = None, concentration: float = 0.01, drug_type: Literal["growth", "mobility", "apoptosis"] = "growth"):
+    # signal per ms of exposure (grey levels)
+    GAIN = {0: 2.0, 1: 2.35, 2: 3.1}
+
+    def __init__(self, width: int = 1500, height: int = 1500, n_cells: int = 240,
+                 cell_type: str = "optogenetic", viewport_width: int = 512, viewport_height: int = 512,
+                 base_radius: float = 20.0, seed: int = 0):
         super().__init__(
-            width=width, height=height,
-            viewport_width=viewport_width, viewport_height=viewport_height,
-            seed=seed, internal_scale=1,
-            fixed_dt=0.005,
+            width=width, height=height, viewport_width=viewport_width, viewport_height=viewport_height,
+            seed=seed, internal_scale=1, fixed_dt=0.1,
             mode_map={
                 ("SCFP2(434/474)", "UV"): 1,           # DAPI
                 ("mScarlet3(569/592)", "GREEN"): 2,    # membrane
             },
         )
-
-        self.n_cells = n_cells
-        self.base_radius = base_radius
+        share = {"optogenetic": 1.0, "normal": 0.0, "mixed": 0.3}
+        if cell_type not in share:
+            raise ValueError(f"Unknown cell type {cell_type!r}; expected one of {sorted(share)}")
+        self.seed = int(seed)
         self.cell_type = cell_type
-        self.cell_mix = cell_mix
-        self.concentration = concentration
-        self.drug_type = drug_type
-        # Initialize components
-        self.renderer = CellCycleRenderer(viewport_width, viewport_height)
-        self.spatial_grid = SpatialGrid(width, height, base_radius * 3)
+        self.base_radius = float(base_radius)
+        self._n_start = int(n_cells)
+        self._sensitive = share[cell_type]
 
-        # Per-channel optical pipelines (noise, PSF, vignette)
-        if cell_type == "optogenetic":
-            self._pipeline = {
-                0: OpticalPipeline(
-                    psf_sigma=0.28, noise={"photon_scale": 14.0, "read_std": 1.3},
-                    vignette=0.10, rng_seed=seed + 300),
-                1: OpticalPipeline(
-                    psf_sigma=0.30, noise={"photon_scale": 10.0, "read_std": 1.5},
-                    vignette=0.08, rng_seed=seed + 301),
-                2: OpticalPipeline(
-                    psf_sigma=0.30, noise={"photon_scale": 10.0, "read_std": 1.5},
-                    vignette=0.08, rng_seed=seed + 302),
-            }
-        else:
-            self._pipeline = {
-                0: OpticalPipeline(
-                    psf_sigma=0.4, noise={"photon_scale": 8.0, "read_std": 2.0},
-                    vignette=0.08, rng_seed=seed + 300),
-                1: OpticalPipeline(
-                    psf_sigma=0.6, noise={"photon_scale": 5.0, "read_std": 2.5},
-                    vignette=0.10, rng_seed=seed + 301),
-                2: OpticalPipeline(
-                    psf_sigma=0.6, noise={"photon_scale": 5.0, "read_std": 2.5},
-                    vignette=0.10, rng_seed=seed + 302),
-            }
-
-        # Initialize cells based on type
-        self._rng = np.random.RandomState(seed)
-
-        # Create cell objects
-        self._cells = self._create_cells()
-        self._resolve_initial_overlaps()
-        self._init_numpy_arrays()
-        self._step_count = 0
-
-        # Modular rig optics declarations (Phase default + FPbase DAPI/mScarlet3)
+        # bleaching, adaptive optics and modality switches act through these
+        self._pipeline = {m: OpticalPipeline(rng_seed=seed + 300 + m) for m in (0, 1, 2)}
         self._default_transmitted_modality = "phase"
         self._transmitted_bg_level = 136.0
         self._sample_fluorophores = [
             SampleFluorophore("dapi", 1, "DAPI"),
             SampleFluorophore("actin", 2, "mScarlet3"),
         ]
-        self._tx_fields_cache = None
+        self._well_boundary = None
+        self._create()
 
-        # Initialize cell cycle manager if using cell cycle cells
-        self.cycle_manager: Optional[CellCycleManager] = None
-        if self.cell_type == "cycle":
-            self.cycle_manager = CellCycleManager(max_divisions=10, track_stats=True)
+    def _create(self) -> None:
+        # a crowded dish needs less time to look lived-in, and start-up stays short
+        warm = 22.0 * min(1.0, 45.0 / max(self._n_start, 1))
+        self.pop = Population(self.width, self.height, self._n_start, self.base_radius, self.seed,
+                              light_sensitive=self._sensitive, warm_up=warm)
+        self.dirt = Dirt(self.width, self.height, self.seed)
+        self.renderer = CellRenderer(self.pop, self.dirt, self.seed)
+        self._camera_rng = np.random.default_rng(self.seed + 300)
+        self._mask_seen = None
+        self._step_count = 0
+        self._time = 0.0
+        self._tx_cache = None
+        self._ray_cache: dict = {}
 
+    def reset(self, seed: int | None = None) -> None:
+        """Back to the freshly seeded dish."""
+        if seed is not None:
+            self.seed = int(seed)
+        super().reset(self.seed)
+        self._create()
+        if self._well_boundary is not None:
+            self.set_well_boundary(self._well_boundary)
 
-    def _create_cells(self) -> List[Union[OptogeneticCell, DrugResponseCell, NormalCell, CellCycleNormal]]:
-        """Create cells of specific type."""
-        cells = []
-        if self.cell_mix is None:
+    # ── time ──────────────────────────────────────────────────────────
 
-            for i in range(self.n_cells):
-                seed = self._rng.randint(0, 10000)
+    def step(self, dt: float = 0.1) -> None:
+        """Advance the dish by ``dt`` seconds (of compressed time)."""
+        dt = float(dt)
+        if dt <= 0.0:
+            return
+        self.pop.step(dt)
+        self.dirt.time += dt
+        self._time += dt
+        self._step_count += 1
 
-                if self.cell_type == "optogenetic":
-                    cell = OptogeneticCell(self.width, self.height, self.base_radius,vertices=24, seed=seed) # to check
+    # ── light ─────────────────────────────────────────────────────────
 
-                elif self.cell_type == "drug":
-                    cell = DrugResponseCell(self.width, self.height, self.base_radius, vertices=24, seed=seed) # to check
-                elif self.cell_type == "normal":
-                    cell = NormalCell(self.width, self.height, self.base_radius, vertices = 24, seed= seed)
-                elif self.cell_type == "mixed":
-                    # Default mixed population
-                        cell_choice = self._rng.choice(['normal', 'optogenetic'], p=[0.7, 0.3])
-                        if cell_choice == 'normal':
-                            cell = NormalCell(
-                                self.width, self.height, self.base_radius,
-                                vertices=24, seed=seed
-                            )
-                        else:
-                            cell = OptogeneticCell(
-                                self.width, self.height, self.base_radius,
-                                vertices=24, seed=seed
-                            )
-                elif self.cell_type == "cycle":
-                    cell = CellCycleNormal(self.width, self.height, self.base_radius, vertices=24, seed=seed, initial_state='M', initial_mitosis='Metaphase', initial_divisions=10, initial_time=496)
-                else:
-                    raise ValueError(f"Unknow celly type: {self.cell_type}")
-                
-                cells.append(cell)
-        else:
-            # cell_mix = {"normal": 60, "optogenetic": 40, "drug": 20}
-            #total = sum(self.cell_mix.values())
-            for cell_type, count in self.cell_mix.items():
-                for _ in range(count):
-                    seed = self._rng.randint(0, 10000)
-                    
-                    if cell_type == "normal":
-                        cell = NormalCell(
-                            self.width, self.height, self.base_radius,
-                            vertices=24, seed=seed
-                        )
-                    elif cell_type == "optogenetic":
-                        cell = OptogeneticCell(
-                            self.width, self.height, self.base_radius,
-                            vertices=24, seed=seed
-                        )
-                    elif cell_type == "drug":
-                        cell = DrugResponseCell(
-                            self.width, self.height, self.base_radius,
-                            vertices=24, seed=seed
-                        )
-                    else:
-                        continue
-                    
-                    cells.append(cell)
-            
-            # Shuffle cells for random positioning
-            self._rng.shuffle(cells)
-            #self.n_cells = len(cells)
+    @property
+    def _stim_mask(self):
+        """Light pattern on the world grid (the bridge sets ``None`` when the SLM is cleared)."""
+        return self.pop.light
 
-        return cells
+    @_stim_mask.setter
+    def _stim_mask(self, value) -> None:
+        if value is None:
+            self.pop.light[:] = 0.0
+            self._mask_seen = None
 
-    def _resolve_initial_overlaps(self, min_gap: float = 2.0,
-                                  max_attempts: int = 500) -> None:
-        """Reposition cells so none overlap at initialisation.
+    def _handle_mask(self, mask: np.ndarray) -> None:
+        bridge = getattr(self, "_rig_bridge", None)
+        if bridge is not None:
+            proc = getattr(bridge, "_slm_processor", None)
+            if proc is not None and mask is proc.raw_mask:
+                # the bridge announces a new pattern on its own world grid: use the original
+                if bridge._current_slm_mask is not None:
+                    self.apply_optogenetic_stimulator(bridge._current_slm_mask)
+                return
+            if getattr(bridge, "_current_slm_mask", None) is None and not np.any(mask):
+                return          # no pattern was ever loaded: leave scripted light alone
+        self.apply_optogenetic_stimulator(mask)
 
-        For each cell, rejection-sample a new position until it is at
-        least ``base_r_i + base_r_j + min_gap`` from every previously
-        placed cell (with periodic wrapping).  For elongated optogenetic
-        fibroblasts, prefers slightly wider spacing and falls back smoothly
-        if the field is crowded.
-        """
-        placed: list[tuple[np.ndarray, float]] = []  # (center, effective_r)
-        w, h = self.width, self.height
-        is_opto = self.cell_type == "optogenetic"
-        gaps = (8.0, 2.0, -4.0, -10.0) if is_opto else (min_gap,)
+    def apply_optogenetic_stimulator(self, mask: np.ndarray | None) -> None:
+        """Project ``mask`` (camera px, 0..255 or bool) onto the sample until the next call."""
+        if mask is None:
+            self._stim_mask = None
+            return
+        m = np.asarray(mask)
+        if m.ndim == 3:
+            m = m.max(axis=2)
+        origin = self._view_origin()
+        key = (m.shape, origin, int(self.current_objectiv), hash(m.tobytes()))
+        if key == self._mask_seen:
+            return
+        self._mask_seen = key
+        light = self.pop.light
+        light[:] = 0.0
+        if not m.any():
+            return
+        m = m.astype(np.float32)
+        m /= max(255.0 if m.max() > 1.0 else 1.0, 1e-6)
+        x0, y0, s = origin
+        h, w = m.shape
+        fw, fh = self.viewport_width / s, self.viewport_height / s
+        nx, ny = int(math.ceil(fw)) + 1, int(math.ceil(fh)) + 1
+        ix, iy = math.floor(x0), math.floor(y0)
+        # pattern averaged onto the world grid
+        a = np.array([[fw / w, 0, x0 - ix + (0.5 * fw / w - 0.5)], [0, fh / h, y0 - iy + (0.5 * fh / h - 0.5)]])
+        if fw / w < 1.0:
+            m = cv2.GaussianBlur(m, (0, 0), 0.45 * w / fw)
+        pad = int(4 * LIGHT_BLUR)
+        a[:, 2] += pad
+        patch = cv2.warpAffine(m, a, (nx + 2 * pad, ny + 2 * pad), flags=cv2.INTER_LINEAR)
+        patch = cv2.GaussianBlur(patch, (0, 0), LIGHT_BLUR)
+        xs = (np.arange(patch.shape[1]) + ix - pad) % self.width
+        ys = (np.arange(patch.shape[0]) + iy - pad) % self.height
+        # the world is periodic: overlapping rims add up by taking the brighter one
+        flat = light.ravel()
+        np.maximum.at(flat, (ys[:, None] * self.width + xs[None, :]).ravel(), patch.ravel())
+        np.clip(light, 0.0, 1.0, out=light)
 
-        for cell in self._cells:
-            c_eff = (
-                max(cell.base_r * 1.15, float(getattr(cell, "_max_reach_px", cell.base_r * 1.45)) * 0.62)
-                if is_opto
-                else cell.base_r
-            )
-            found = False
-            for gap in gaps:
-                for _ in range(max_attempts // 2):
-                    candidate = np.array([
-                        self._rng.uniform(0, w),
-                        self._rng.uniform(0, h),
-                    ], dtype=np.float64)
-
-                    ok = True
-                    for other_center, other_r in placed:
-                        dvec = candidate - other_center
-                        dvec[0] -= w * round(dvec[0] / w)
-                        dvec[1] -= h * round(dvec[1] / h)
-                        dist = np.sqrt(dvec[0] ** 2 + dvec[1] ** 2)
-                        if dist < c_eff + other_r + gap:
-                            ok = False
-                            break
-
-                    if ok:
-                        cell.center = candidate
-                        found = True
-                        break
-                if found:
-                    break
-
-            placed.append((cell.center.copy(), c_eff))
-
-    def _init_numpy_arrays(self):
-        """Initialize numpy arrays from cell objects for fast physics."""
-        self.centers = np.zeros((self.n_cells, 2), dtype=np.float64)
-        self.velocities = np.zeros((self.n_cells, 2), dtype=np.float64)
-        self.radii = np.zeros((self.n_cells, 24), dtype=np.float64)
-        self.base_radii = np.zeros(self.n_cells, dtype=np.float64)
-        self.areas = np.zeros(self.n_cells, dtype=np.float64)
-        self.angles = np.linspace(0, 2 * np.pi, 24, endpoint=False)
-        
-        # Copy data from cell objects to arrays
-        for i, cell in enumerate(self._cells):
-            self.centers[i] = cell.center
-            self.velocities[i] = cell.vel
-            self.radii[i] = cell.r
-            self.base_radii[i] = cell.base_r
-            self.areas[i] = cell.area0
-
-    def _sync_arrays_to_cells(self):
-        """Sync numpy arrays back to cell objects."""
-        for i, cell in enumerate(self._cells):
-            cell.center = self.centers[i].copy()
-            cell.vel = self.velocities[i].copy()
-            cell.r = self.radii[i].copy()
-    
-    def _resync_arrays_after_division(self):
-        """Rebuild numpy arrays when cell count changes due to divisions/apoptosis."""
-        n_cells = len(self._cells)
-        
-        # Only rebuild if size changed
-        if n_cells != len(self.centers):
-            # Create new arrays with new size
-            self.centers = np.zeros((n_cells, 2), dtype=np.float64)
-            self.velocities = np.zeros((n_cells, 2), dtype=np.float64)
-            self.radii = np.zeros((n_cells, 24), dtype=np.float64)
-            self.base_radii = np.zeros(n_cells, dtype=np.float64)
-            self.areas = np.zeros(n_cells, dtype=np.float64)
-            
-            # Copy data from all cells
-            for i, cell in enumerate(self._cells):
-                self.centers[i] = cell.center
-                self.velocities[i] = cell.vel
-                self.radii[i] = cell.r
-                self.base_radii[i] = cell.base_r
-                self.areas[i] = cell.area0
-            
-            # Update tracking variable
-            self.n_cells = n_cells
-    
-
-    def step(self, dt: float = 0.005) -> None:
-        """Advance physics by *dt*.  Called by RealtimeEngine or manually."""
-        if self.cell_type == "optogenetic" and self.cell_mix is None:
-            # Polarized fibroblast crawling physics (replaces isotropic circular Brownian motion)
-            for cell in self._cells:
-                if hasattr(cell, "update_behavior"):
-                    cell.update_behavior(dt)  # type: ignore
-            self._step_count += 1
-        else:
-            # Snapshot optogenetic cells in mixed populations so circular physics doesn't overwrite them
-            opto_backup = [
-                (i, c.center.copy(), c.vel.copy(), c.r.copy())
-                for i, c in enumerate(self._cells)
-                if isinstance(c, OptogeneticCell)
-            ]
-            update_all_cells_parallel(
-                self.centers, self.velocities, self.radii, self.angles,
-                self.base_radii, self.areas, self.width, self.height, dt,
-                step_count=self._step_count,
-            )
-            self._step_count += 1
-
-            # Sync back to cell objects
-            self._sync_arrays_to_cells()
-
-            # Restore optogenetic cells before their own polarized crawling update
-            for i, c_pos, c_vel, c_r in opto_backup:
-                self._cells[i].center = c_pos
-                self._cells[i].vel = c_vel
-                self._cells[i].r = c_r
-
-            # Call cell-specific behaviours (safe - no list modification during iteration)
-            for cell in self._cells:
-                if hasattr(cell, "update_behavior"):
-                    cell.update_behavior(dt)  # type: ignore
-
-        # Handle collisions
-        self._handle_collisions_with_spatial_grid()
-
-        # Enforce physical PlateSpec well-wall confinement if attached
-        wb = getattr(self, "_well_boundary", None)
-        if wb is not None:
-            for cell in self._cells:
-                margin = float(getattr(cell, "base_r", self.base_radius)) + 6.0
-                cx_n, cy_n, hit, wnx, wny = wb.confine_points(
-                    cell.center[0], cell.center[1], margin=margin
-                )
-                if hit:
-                    cell.center[0] = float(np.clip(cx_n, margin, self.width - margin))
-                    cell.center[1] = float(np.clip(cy_n, margin, self.height - margin))
-                    vn = float(cell.vel[0]) * float(wnx) + float(cell.vel[1]) * float(wny)
-                    if vn > 0.0:
-                        cell.vel[0] -= 2.0 * vn * float(wnx)
-                        cell.vel[1] -= 2.0 * vn * float(wny)
-
-        # Sync collision/behavior changes back to arrays so next step
-        # starts from the corrected positions, velocities, and radii
-        for i, cell in enumerate(self._cells):
-            self.centers[i] = cell.center
-            self.velocities[i] = cell.vel
-            self.radii[i] = cell.r
-
-        # Update cell cycle dynamics (divisions, apoptosis)
-        # This modifies self._cells (adds/removes cells), so do it last
-        if self.cycle_manager is not None:
-            self.cycle_manager.update(self._cells, self) # type: ignore
-            # Resync numpy arrays after cell list changes
-            # This protects against index misalignment by rebuilding arrays completely
-            self._resync_arrays_after_division()
+    # ── well walls ────────────────────────────────────────────────────
 
     def set_well_boundary(self, boundary) -> None:
-        """Attach a physical PlateSpec well boundary and confine all cells."""
+        """Confine the cells to a physical well; cells that lie outside are moved in."""
         self._well_boundary = boundary
+        pop = self.pop
         if boundary is None:
+            pop.wall[:] = 0.0
             return
-        rng = np.random.default_rng(int(getattr(self, "seed", 0)) + 12345)
-        for i, cell in enumerate(self._cells):
-            cell._well_boundary = boundary
-            margin = float(getattr(cell, "base_r", self.base_radius)) + 6.0
-            sdf, _, _ = boundary.sdf_and_normal(cell.center[0], cell.center[1])
-            if float(sdf) > -margin:
-                rx, ry = boundary.sample_inside(
-                    rng, 1, margin=margin, width=self.width, height=self.height
-                )
-                cell.center[0] = float(rx[0])
-                cell.center[1] = float(ry[0])
-            self.centers[i] = cell.center
+        y, x = np.mgrid[:self.height, :self.width]
+        sdf, _, _ = boundary.sdf_and_normal(x, y)
+        pop.wall[:] = np.clip((np.asarray(sdf) + 7.0) / 3.0, 0.0, 1.5)
+        rng = np.random.default_rng(self.seed + 12345)
+        margin = 1.9 * self.base_radius
+        moved = False
+        for i in np.flatnonzero(pop.alive):
+            c = self._wrapped(pop.st[i, [S_CX, S_CY]])
+            if float(boundary.sdf_and_normal(c[0], c[1])[0]) <= -margin:
+                continue
+            best, gap = c, -1.0
+            others = self._wrapped(pop.st[pop.alive][:, [S_CX, S_CY]])
+            for _ in range(40):
+                qx, qy = boundary.sample_inside(rng, 1, margin=margin, width=self.width, height=self.height)
+                q = np.array([float(qx[0]), float(qy[0])])
+                g = float(np.hypot(*(others - q).T).min())
+                if g > gap:
+                    best, gap = q, g
+            d = np.round(best - pop.st[i, [S_CX, S_CY]]).astype(int)
+            pop._translate(i, int(d[0]), int(d[1]))
+            moved = True
+        if moved:
+            pop.step(2.0)       # neighbours make room
 
-    def _handle_collisions_with_spatial_grid(self) -> None:
-        """Use SpatialGrid for collision detection."""
-        self.spatial_grid.clear()
-        
-        # Add all cells to spatial grid
-        for i, cell in enumerate(self._cells):
-            self.spatial_grid.add_cell(cell, i)
-        
-        # Check collisions only for nearby cells
-        checked_pairs = set()
-        for i, cell in enumerate(self._cells):
-            potential = self.spatial_grid.get_potential_collisions(cell, i)
-            
-            for j in potential:
-                if (i, j) not in checked_pairs and (j, i) not in checked_pairs:
-                    if cell.check_collision(self._cells[j]):
-                        # Additional collision response for normal cells
-                        if isinstance(cell, NormalCell):
-                            cell.respond_to_collision(self._cells[j])
-                        #if isinstance(self._cells[j], NormalCell):
-                        #    self._cells[j].respond_to_collision(cell)
-                    
-                    checked_pairs.add((i, j))
+    # ── ground truth ──────────────────────────────────────────────────
 
-    def apply_optogenetic_stimulator(self, mask: np.ndarray) -> None:
-        """Apply optogenetic stimulation to cells.
+    def _wrapped(self, p: np.ndarray) -> np.ndarray:
+        return np.mod(p, (self.width, self.height))
 
-        The mask is in viewport/camera space.  Cell vertex positions are
-        converted from world to viewport coordinates using camera_offset
-        so the mask always corresponds to what the camera sees.
-        """
-        if self.cell_type != "optogenetic":
-            return
-        if mask is None or not np.any(mask):
-            return
+    @property
+    def _live(self) -> np.ndarray:
+        """Slots of the cells that sit on the glass."""
+        return np.flatnonzero(self.pop.alive & (self.pop.mode != FLOATING))
 
-        offset = tuple(self.camera_offset)
+    @property
+    def n_cells(self) -> int:
+        return len(self._live)
 
-        for cell in self._cells:
-            if isinstance(cell, OptogeneticCell):
-                cell.stimulate(mask, camera_offset=offset)
+    @property
+    def _cells(self) -> list[CellView]:
+        return [CellView(self, int(i)) for i in self._live]
 
-        # Sync changes back to arrays
-        for i, cell in enumerate(self._cells):
-            self.radii[i] = cell.r
-            self.velocities[i] = cell.vel
-        self._tx_fields_cache = None
+    @property
+    def centers(self) -> np.ndarray:
+        """``(n, 2)`` nucleus centres in world px."""
+        return self._wrapped(self.pop.st[self._live][:, [S_NX, S_NY]])
 
+    @property
+    def velocities(self) -> np.ndarray:
+        return self.pop.st[self._live][:, [S_VX, S_VY]]
 
-    def apply_drug(self, concentration: float, drug_type: str = "growth") -> None:
-        """Apply drug to all cells"""
-        if self.cell_type != "drug":
-            return
-        
-        for cell in self._cells:
-            if isinstance(cell, DrugResponseCell):
-                cell.apply_drug(concentration, drug_type)
-        
-        # Sync changes back to arrays
-        for i, cell in enumerate(self._cells):
-            self.base_radii[i] = cell.base_r
-            self.radii[i] = cell.r
-            self.areas[i] = cell.area0
-        self._tx_fields_cache = None
+    @property
+    def areas(self) -> np.ndarray:
+        return self.pop.st[self._live, S_AREA]
 
-    
-    def _handle_mask(self, mask: np.ndarray) -> None:
-        """Process an SLM mask for optogenetic stimulation or drug response."""
-        if self.cell_type == "optogenetic":
-            self.apply_optogenetic_stimulator(mask)
-        elif self.cell_type == "drug":
-            if np.any(mask):
-                self.apply_drug(self.concentration, self.drug_type)
+    @property
+    def base_radii(self) -> np.ndarray:
+        return np.sqrt(self.pop.par[self._live, P_AREA] / math.pi)
 
-    def _render_transmitted_fields(self):
-        """Return cached viewport-space OpticalPathField for unified condenser optics."""
-        cache_key = (
-            int(self._step_count),
-            tuple(np.round(self.camera_offset, 3)),
-            int(self.current_objectiv),
-        )
-        cached = getattr(self, "_tx_fields_cache", None)
-        if cached is not None and cached[0] == cache_key:
-            return cached[1]
+    @property
+    def angles(self) -> np.ndarray:
+        return np.linspace(0.0, 2.0 * math.pi, N_RAY, endpoint=False)
 
-        scale = float(self.current_objectiv) / 10.0
-        fields = self.renderer.render_transmitted_fields(
-            self._cells,
-            camera_offset=tuple(self.camera_offset),
-            focal_plane=0.0,
-            world_size=(self.width, self.height),
-            scale=scale,
-        )
-        self._tx_fields_cache = (cache_key, fields)
-        return fields
+    @property
+    def radii(self) -> np.ndarray:
+        """``(n, 24)`` distances from nucleus to outline."""
+        return np.array([self._rays(int(i)) for i in self._live]).reshape(-1, N_RAY)
 
-    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
-        """Render clean float32 viewport photon field with FLUO_BG pedestal removed."""
-        for cell in self._cells:
-            self._update_cell_fluorescence(cell, mode_id)
-        if self.cell_type == "cycle":
-            img = self.renderer.render_cell_cycle(
-                self._cells, mode_id,  # type: ignore
-                tuple(self.camera_offset),
-                0.0,
-            )
-        else:
-            img = self.renderer.render_cells(
-                self._cells, mode_id,  # type: ignore
-                tuple(self.camera_offset),
-                0.0,
-                world_size=(self.width, self.height),
-            )
-        if img.ndim == 3:
-            img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        return np.maximum(
-            img.astype(np.float32) - np.float32(self.renderer.FLUO_BG),
-            np.float32(0.0),
-        )
+    def _rays(self, i: int) -> np.ndarray:
+        p = self.pop
+        x, y = p.st[i, S_NX], p.st[i, S_NY]
+        out = np.empty(N_RAY)
+        for k, a in enumerate(self.angles):
+            _, _, d = edge_towards(p.phi, p.org, i, x + 0.75 * p.P * math.cos(a), y + 0.75 * p.P * math.sin(a), x, y)
+            out[k] = 0.75 * p.P - d if d >= 0.0 else 0.0
+        return out
+
+    def get_ground_truth(self) -> dict:
+        """What a perfect image analysis would find in the current field of view.
+
+        ``labels`` and ``nuclei`` are viewport-sized label images whose values are the cell
+        ``ids``; positions are given in world px and in camera px."""
+        live, p = self._live, self.pop
+        view = self._view()
+        labels, nuclei = self.renderer.label_images(view, live)
+        c = self.centers
+        x0, y0, s = self._view_origin()
+        px = (c - (x0, y0)) % (self.width, self.height) * s
+        return {
+            "ids": p.born[live].copy(),
+            "centers": c,
+            "centers_px": px,
+            "areas": self.areas.copy(),
+            "velocities": self.velocities.copy(),
+            "phase": [PHASES[int(m)] for m in p.mode[live]],
+            "lit_fraction": p.st[live, S_LIT].copy(),
+            "roundness": p.st[live, S_ROUND].copy(),
+            "nuclear_radii": p.st[live, S_NR].copy(),
+            "adhesions": [p.fa[i][p.fa[i, :, F_S] > 0.1][:, [F_X, F_Y]] for i in live],
+            "labels": labels,
+            "nuclei": nuclei,
+            "time": self._time,
+        }
+
+    # ── imaging ───────────────────────────────────────────────────────
+
+    def _view_origin(self) -> tuple[float, float, float]:
+        """World position of the image corner, and viewport px per world px."""
+        fov = float(self._FOV_MAP.get(self.current_objectiv, 512))
+        s = self.viewport_width / fov
+        x = float(self.camera_offset[0] + self._drift_accumulator[0]) + 0.5 * (self.viewport_width - fov)
+        y = float(self.camera_offset[1] + self._drift_accumulator[1]) + 0.5 * (self.viewport_height - self.viewport_height / s)
+        return x, y, s
+
+    def _view(self) -> View:
+        x, y, s = self._view_origin()
+        return View(x, y, s, self.viewport_width, self.viewport_height)
+
+    def _focus(self) -> tuple[float, float]:
+        """Blur per um (viewport px) and height of the focal plane above the cells."""
+        dz = float(self.focal_plane - self.tissue_z)
+        half = 0.5 * self._dof_table.get(self.current_objectiv, 6.0)
+        # within the depth of field nothing blurs
+        dz = math.copysign(max(abs(dz) - half, 0.0), dz)
+        return self._blur_scale_table.get(self.current_objectiv, 0.5), dz
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
-        """Render the current cell state for the given channel mode.
+        """Signal of the chosen channel, in grey levels per 100 ms."""
+        view, (blur, dz) = self._view(), self._focus()
+        if mode == 1:
+            return 100.0 * self.GAIN[1] * self.renderer.dapi(view, blur, dz)
+        if mode == 2:
+            return 100.0 * self.GAIN[2] * self.renderer.actin(view, blur, dz)
+        return 100.0 * self.GAIN[0] * self.renderer.phase(view, blur, dz)
 
-        Updates per-cell fluorescence, then delegates to the CellCycleRenderer.
-        Returns a BGR uint8 image at viewport resolution (internal_scale=1,
-        so _crop_fov is a no-op identity).
-        """
-        # Update cell fluorescence based on mode
-        for cell in self._cells:
-            self._update_cell_fluorescence(cell, mode)
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Photon field for spectral mixing (the rig adds focus, exposure and noise)."""
+        blur, _ = self._focus()
+        draw = self.renderer.dapi if mode_id == 1 else self.renderer.actin
+        return 90.0 * self.GAIN[mode_id] * draw(self._view(), blur, 0.0)
 
-        # Render frame based on cell type
-        if self.cell_type == "cycle":
-            img = self.renderer.render_cell_cycle(
-                self._cells, mode,  # type: ignore
-                tuple(self.camera_offset),
-                self.focal_plane)
-        else:
-            img = self.renderer.render_cells(
-                self._cells, mode,  # type: ignore
-                tuple(self.camera_offset),
-                self.focal_plane,
-                world_size=(self.width, self.height))
-
-        return img
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Optical path of the sample for the rig's own condenser optics."""
+        view = self._view()
+        key = (self._step_count, view.key())
+        if self._tx_cache is None or self._tx_cache[0] != key:
+            path, scat, glare = self.renderer.optical_path(view, self._focus()[0], 0.0)
+            m = (view.H - self.viewport_height) // 2
+            path, scat = 1.35 * (path + 0.6 * glare)[m:-m, m:-m], scat[m:-m, m:-m]
+            self._tx_cache = (key, OpticalPathField(opd=path.astype(np.float32), absorb=0.35 * scat, scatter=scat,
+                                                    scale=view.scale))
+        return self._tx_cache[1]
 
     def _crop_fov(self, full: np.ndarray) -> np.ndarray:
-        """Pass viewport-sized renders through without double-cropping.
-
-        CellCycleRenderer already applies camera_offset and objective
-        magnification (_crop_and_rescale), so SimBase._crop_fov must NOT
-        crop and upscale a second time at 20x/40x/100x.
-        """
+        """The renderer already draws the field of view itself."""
         return full
 
-    def _apply_exposure(self, viewport: np.ndarray, exposure: float,
-                        intensity: float) -> np.ndarray:
-        """Apply uniform exposure scaling for all modes.
+    def _apply_defocus(self, img: np.ndarray) -> np.ndarray:
+        """Focus is part of the rendering: cells, floating cells and dirt lie at different heights."""
+        return img
 
-        ScatteredCellSim uses a single formula (intensity * 0.01 * exposure)
-        for all channels, unlike the base class which uses 2x for BF mode.
-        """
-        scale = intensity * 0.01 * exposure
-        return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
-
-
-    def _on_objective_changed(self, mag: int, dof: float) -> None:
-        """Forward objective changes to the cell renderer."""
-        self.renderer.set_objective(mag, dof)
-            
-
-    def _update_cell_fluorescence(self, cell: CellBase, mode: int) -> None:
-        """Update cell fluorescence base on mode"""
-        if isinstance(cell, NormalCell):
-            if mode == 0:
-                # Brightfield - no fluorescence visible
-                pass # Keep markes ans skip
-            elif mode == 1:
-                # Shows nucleus only if cell has marker
-                if not cell.has_nucleus_marker:
-                    cell.nucleus_fluorescence = 0.0
-            elif mode == 2:
-                # Show membrane only if cell has marker
-                if not cell.has_membrane_marker:
-                    cell.membrane_fluorescence[:] = 0.0
-        
-        # For other types of cell (optogenetic/drug), always show fluorescence
-        if mode == 0:
-            cell.nucleus_fluorescence = 0.0
-            cell.membrane_fluorescence[:] = 0.0
-        elif mode == 1:
-            cell.nucleus_fluorescence = 1.0
-        elif mode == 2:
-            cell.membrane_fluorescence[:] = 1.0
-
-
-    def get_visible_cells(self) -> Sequence[CellBase | CellCycleNormal]:
-        """Get cells visible in current viewport."""
-        return self.renderer._get_visible_cells(self._cells, tuple(self.camera_offset))
-    
-    def reset(self) -> None:
-        """Reset simulation."""
-        self._cells = self._create_cells()
-        self._resolve_initial_overlaps()
-        self._init_numpy_arrays()
-        self._step_count = 0
-        self._tx_fields_cache = None
+    def _apply_exposure(self, viewport: np.ndarray, exposure: float, intensity: float) -> np.ndarray:
+        """Lamp profile, exposure, photon and read noise, 8-bit camera."""
+        h, w = viewport.shape[:2]
+        gain = float(intensity) * float(exposure) * 0.01
+        img = viewport.astype(np.float32, copy=False)
+        if self.mode == 0:
+            img = img * self.dirt.lamp(h, w) * np.float32(gain)
+            offset, shot, read = 0.0, 0.016, 0.7
+        else:
+            lamp = np.float32(0.35) * self.dirt.lamp(h, w) + np.float32(0.65)
+            img = (img + np.float32(2.4)) * lamp * np.float32(gain)
+            offset, shot, read = 4.0, 0.055, 1.05
+        noise = self._camera_rng.standard_normal((h, w), dtype=np.float32)
+        img = img + offset + noise * np.sqrt(np.maximum(img, 0.0) * np.float32(shot) + np.float32(read * read))
+        return np.clip(img + 0.5, 0, 255).astype(np.uint8)
