@@ -238,7 +238,7 @@ class CellRenderer:
         some = np.flatnonzero(rough > 1e-3)
         if len(some):
             x, y = cen[some, 0, None] + r[some] * _COS, cen[some, 1, None] + r[some] * _SIN
-            f = 0.034 * self.tiles.bumps(0.27 * x, 0.27 * y, t) + 0.013 * self.tiles.bumps(0.9 * x + 31.0, 0.9 * y, t)
+            f = 0.062 * self.tiles.bumps(0.17 * x, 0.17 * y, t) + 0.013 * self.tiles.bumps(0.9 * x + 31.0, 0.9 * y, t)
             blebs = stack("blebs")[some]
             boil = np.where(dying, ease(clock, *life.T_BLEB), 0.18 * np.where(stage == MITOSIS, 0.0, ease(age, 1.0, 6.0)))[some]
             for b in range(blebs.shape[1]):
@@ -385,10 +385,11 @@ class CellRenderer:
         self._splats(img, origin, scale, xy, radius, np.broadcast_to(np.asarray(density)[..., None], xy.shape[:-1]),
                      np.broadcast_to(np.asarray(depth)[..., None], xy.shape[:-1]))
 
-    def _threads(self, vis, origin, scale, shape) -> np.ndarray:
+    def _threads(self, vis, origin, scale, shape, weight=None) -> np.ndarray:
         """Retraction fibres, from old adhesions to the edge that left them, and the bridges between sisters."""
         p = self.pop
         img = np.zeros(shape, np.float32)
+        weight = dict(zip(vis.tolist(), np.ones(len(vis)) if weight is None else weight))
         lines = []                              # start, end, sag, strength, weight along the thread
         on = np.flatnonzero(np.isin(p.fibre_cell, vis))
         if len(on):
@@ -397,10 +398,10 @@ class CellRenderer:
                 if s > 0.01 and ln > 0.05:
                     d = p.centers[c] - (ax, ay)
                     d *= (ln + 0.8) / max(float(np.hypot(*d)), 1e-6)
-                    lines.append(((ax, ay), d, 0.05 * np.sin(ax * 1.7 + ay), s * min(1.0, ln / 2.0), 1.0))
+                    lines.append(((ax, ay), d, 0.05 * np.sin(ax * 1.7 + ay), s * weight[int(c)] * min(1.0, ln / 2.0), 1.0))
         for a, b, age in p.bridges:
             i, j = p.row_of[int(a)], p.row_of[int(b)]
-            if i not in vis and j not in vis:
+            if i not in weight and j not in weight:
                 continue
             d = p.centers[j] - p.centers[i]
             gap = max(float(np.hypot(*d)), 1e-6)
@@ -410,7 +411,7 @@ class CellRenderer:
             s = float((1.0 - ease(age, 0.55 * life.BRIDGE_LIFE, life.BRIDGE_LIFE)) * (1.0 - ease(ln, 14.0, 30.0)))
             if ln > 0.0 and s > 0.01:
                 start = p.centers[i] + d * (e[0] - 0.8)
-                lines.append((start, d * (ln + 1.6), 0.04 * np.sin(a), 1.7 * s, 0.0))
+                lines.append((start, d * (ln + 1.6), 0.04 * np.sin(a), 1.7 * s * weight.get(i, weight.get(j)), 0.0))
         for (x, y), d, sag, s, foot in lines:
             ln = float(np.hypot(*d))
             m = max(3, int(ln * min(scale, 3.0) * 1.2))
@@ -424,7 +425,7 @@ class CellRenderer:
             splat(img, (knot - origin) * scale, np.array([max(0.4 * scale, 0.5)]), np.array([0.8 * s * min(1.0, scale)]))
         return img
 
-    def _filopodia(self, g, t, origin, scale, shape) -> np.ndarray:
+    def _filopodia(self, g, t, origin, scale, shape, weight) -> np.ndarray:
         """Microspikes: short stiff hairs that grow out of a free edge and are withdrawn within seconds."""
         img = np.zeros(shape, np.float32)
         slot = np.arange(N_FILOPODIA)
@@ -445,6 +446,7 @@ class CellRenderer:
         pts = root[:, None] + u[None, :, None] * way[:, None]
         sig = np.sqrt((0.13 * scale) ** 2 + 0.45 ** 2)
         amp = 0.20 * scale * (length[:, None] + 0.5) * scale / m / (2.5 * sig * sig) * (1.0 - 0.6 * u) * np.minimum(1.0, length[:, None])
+        amp *= np.broadcast_to(np.asarray(weight, float)[:, None], on.shape)[on][:, None]
         splat(img, ((pts - origin) * scale).reshape(-1, 2), np.full(pts.shape[0] * m, sig), amp.ravel())
         return img
 
@@ -571,7 +573,7 @@ class CellRenderer:
             self._chromatin(phi, g, origin, scale, shape, np.full(len(vis), 0.5 * CHROMOSOME_RAD), t, only_condensed=True)
             threads = self._threads(vis, origin, scale, shape)
             if scale >= 0.8:
-                threads += 0.4 * self._filopodia(g, t, origin, scale, shape)
+                threads += self._filopodia(g, t, origin, scale, shape, np.full(len(vis), 0.4))
             phi += FIBRE_RAD * threads
             scat += 0.3 * threads
             self._draw_remains(phi, g, t, origin, scale, 0.30)
@@ -681,8 +683,8 @@ class CellRenderer:
                 self._rods(img, origin, scale, pos, turn, tab[..., 2], 0.6 * tab[..., 3], 0.34, 0.36 * lv * tab[..., 4])
                 tab, _, _, pos = self._organelles(g, "endo", t)
                 self._splats(img, origin, scale, pos, tab[..., 2], 0.9 * lv * tab[..., 3], tab[..., 4])
-                img += 0.45 * self.MEMBRANE * self._filopodia(g, t, origin, scale, shape)
-            img += 0.40 * self.MEMBRANE * self._threads(vis, origin, scale, shape)
+                img += self._filopodia(g, t, origin, scale, shape, 0.45 * level[:, 0])
+            img += self._threads(vis, origin, scale, shape, 0.40 * tr[:, cl.EXPR_FGFR] * self.MEMBRANE)
             self._draw_remains(img, g, t, origin, scale, 0.55 * level[:, 0])
             return img
         a = self.pop.signals[vis, cl.SIG_KTR]
@@ -691,7 +693,7 @@ class CellRenderer:
         level[:, 0] = e * (self.KTR_CYTO_LO + a * (self.KTR_CYTO_HI - self.KTR_CYTO_LO) + 4.5 * (1.0 - g["envelope"]))
         level[:, 1] = e * (self.KTR_NUC_HI - a * (self.KTR_NUC_HI - self.KTR_NUC_LO))
         img, _, _ = self._bodies(g, mode, origin, scale, shape, level, t)
-        self._chromatin(img, g, origin, scale, shape, -0.8 * level[:, 0], t, only_condensed=True)      # chromosomes exclude it
+        self._chromatin(img, g, origin, scale, shape, -1.5 * level[:, 0], t, only_condensed=True)      # chromosomes exclude it
         if scale >= 0.8:                                    # and so do vesicles
             tab, _, _, pos = self._organelles(g, "gran", t)
             self._splats(img, origin, scale, pos, tab[..., 2],

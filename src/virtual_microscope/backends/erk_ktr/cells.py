@@ -58,6 +58,7 @@ R_MAX = 3.0             # outline limit, in units of base_r
 # ── protrusion ────────────────────────────────────────────────────────
 PROTRUDE = 1.7          # um/s: lamellipodial speed of a resting cell ...
 PROTRUDE_DRIVE = 3.6    # ... and what full signalling activity adds
+SIDEWAYS = 0.75         # speed of its flanks, relative to its front
 LAMEL_TAU = 0.9         # s: assembly / collapse time of a lamellipodium
 SHEET_TAU = 3.0         # s: time in which a stretch of edge flattens or thickens
 MODE_AMP = np.array([1.0, 0.75, 0.55, 0.30, 0.18, 0.10])
@@ -536,7 +537,10 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
             if inward > 0.0:              # tension is balanced at the rear, not in a protruding sheet
                 inward *= 1.0 - (0.45 + 0.4 * drive) * lamel[i, v]
             free = 1.0 - hold[v]
-            vel = push * lamel[i, v]
+            # a protruding sheet also spreads sideways, so that lobes get broad shoulders
+            beside = lamel[i, v + 1 if v + 1 < nv else 0] if rp > rm else lamel[i, v - 1 if v > 0 else nv - 1]
+            flank = _ease((abs(rp - rm) / (2.0 * _DTH * rv) - 0.35) / 0.9)
+            vel = push * max(lamel[i, v], SIDEWAYS * flank * beside)
             vel -= inward * free * free if inward > 0.0 else inward
             if pull < 0.0:                # a slack cell spreads where it protrudes; a quiet edge stays taut
                 vel -= (1.0 - SLACK) * pull * (1.0 - spread * (1.0 - lamel[i, v]))

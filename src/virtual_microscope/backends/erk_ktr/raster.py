@@ -187,8 +187,9 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                     near *= (1.0 - 0.85 * inside) * webby
                     if near > 0.02:
                         ox, oy = ndx + 0.55 * g2, ndy + 0.55 * g3
-                        org = near * (web_at[i, 0, 0] * _sample(web, (ox + web_at[i, 0, 1]) * tex_scale, (oy + web_at[i, 0, 2]) * tex_scale)
+                        org = (web_at[i, 0, 0] * _sample(web, (ox + web_at[i, 0, 1]) * tex_scale, (oy + web_at[i, 0, 2]) * tex_scale)
                                       + web_at[i, 1, 0] * _sample(web, (ox + web_at[i, 1, 1]) * tex_scale, (oy + web_at[i, 1, 2]) * tex_scale))
+                        org = near * org / (1.0 + 0.28 * max(org, 0.0))         # crowded, not stacked
 
                 # membrane ruffles: ridges parallel to the edge that travel inwards
                 ruf = 0.0
@@ -213,18 +214,20 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                     out[y, x] += cover * phi
                     aux[y, x] += cover * (0.05 * h + 0.25 * ruf + 0.2 * nl * inside + 0.12 * max(org, 0.0))
                 elif mode == 2:
-                    fold = 0.27 * (1.0 + 0.13 * g1 + 0.15 * g2 + 0.10 * org) * (1.0 + 0.13 * min(h, 8.0))
+                    fold = 0.27 * (1.0 + 0.085 * g1 + 0.055 * g2 + 0.16 * org) * (1.0 + 0.16 * min(h, 8.0))
                     jn = joined[i, k] * (1.0 - f) + joined[i, k1] * f
                     # seen from above, the walls between cells and steep flanks hold more membrane per pixel
                     side = (1.0 - sh) * np.exp(-(d / 0.75) ** 2) * (0.13 + 0.16 * g2 + 0.45 * flat + 0.42 * jn)
                     tip = act * np.exp(-((d - 0.3) / 0.6) ** 2) * (0.22 + 0.18 * g2)
                     val = fold + max(0.0, side) + max(0.0, tip) + 0.80 * ruf * (1.0 + 0.35 * g1)
+                    if flat > 0.0:               # a sphere seen from above: its wall is a soft bright ring
+                        val += flat * ((0.42 + 0.10 * g2) * np.exp(-((d - 0.9) / 0.95) ** 2) - 0.10 * dome + 0.05 * g3)
                     val *= 1.0 - 0.20 * inside * spread
                     out[y, x] += cover * level[i, 0] * val * (1.0 - flat * (1.0 - 0.75 * blurred - 0.25 * min(1.0, d / 0.8)))
                 else:
                     # widefield: signal ~ concentration x thickness, saturating with depth of field
                     hc = 6.5 * (1.0 - np.exp(-h / 6.5)) * spread + 7.4 * (0.3 + 0.7 * dome) * blurred * flat
-                    cyt = level[i, 0] * hc * (1.0 + 0.09 * g1 + 0.10 * g2 - 0.13 * org)
+                    cyt = level[i, 0] * hc * (1.0 + (1.0 - 0.55 * flat) * (0.07 * g1 + 0.08 * g2) - 0.15 * org)
                     if inside > 0.0:
                         ch = _sample(chroma, tx, ty)
                         lens = np.sqrt(max(0.0, 1.0 - (1.0 - min(1.0, max(0.0, nd) / (0.6 * nmean))) ** 2.0))
