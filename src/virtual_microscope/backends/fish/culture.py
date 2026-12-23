@@ -373,10 +373,10 @@ class Culture:
             w = np.clip(1.5 - np.abs(far), 0, 1)
             c.sd = np.where(np.sign(near) == np.sign(far), w * near + (1 - w) * far, far).astype(np.float32)
             c.area = float(mask.sum()) / s ** 2
-            # shrink the window to the cell plus room for its filopodia
+            # shrink the window to the cell
             ys, xs = np.flatnonzero(mask.any(1)), np.flatnonzero(mask.any(0))
-            y0, x0 = max(0, ys[0] // s - 9), max(0, xs[0] // s - 9)
-            y1, x1 = min(sd.shape[0] // s, ys[-1] // s + 10), min(sd.shape[1] // s, xs[-1] // s + 10)
+            y0, x0 = max(0, ys[0] // s - 2), max(0, xs[0] // s - 2)
+            y1, x1 = min(sd.shape[0] // s, ys[-1] // s + 3), min(sd.shape[1] // s, xs[-1] // s + 3)
             c.sd = c.sd[y0 * s:y1 * s, x0 * s:x1 * s].copy()
             c.x0, c.y0 = c.x0 + int(x0), c.y0 + int(y0)
 
@@ -705,7 +705,8 @@ class Culture:
         gy = cv2.Sobel(c.sd, cv2.CV_32F, 0, 1)
         n = int(rng.poisson(13 if not c.mitotic else 16))
         drawn = 0
-        im = np.zeros((c.sd.shape[0] // s * p, c.sd.shape[1] // s * p), np.uint8)
+        pad = 14                                   # µm, longer than any spike
+        im = np.zeros(((c.sd.shape[0] // s + 2 * pad) * p, (c.sd.shape[1] // s + 2 * pad) * p), np.uint8)
         hot = rng.uniform(0, len(con), 3)          # spikes come in bunches
         for _ in range(n):
             k = int(rng.normal(hot[rng.integers(3)], 0.05 * len(con))) % len(con)
@@ -720,13 +721,13 @@ class Culture:
             a = np.arctan2(v[1], v[0]) + rng.normal(0, 0.42)
             t = np.linspace(-0.6, L, 8)
             bend = rng.normal(0, 0.012) * t ** 2
-            q = np.column_stack([x / s + t * np.cos(a) - bend * np.sin(a), y / s + t * np.sin(a) + bend * np.cos(a)])
+            q = pad + np.column_stack([x / s + t * np.cos(a) - bend * np.sin(a), y / s + t * np.sin(a) + bend * np.cos(a)])
             cv2.polylines(im, [np.rint(q * p * 16).astype(np.int32)], False, int(rng.uniform(40, 200)), 1, cv2.LINE_AA, 4)
             drawn += 1
         if drawn:
             f = cv2.GaussianBlur(im.astype(np.float32) / 255.0, (0, 0), 0.16 * p)
-            self._add(self.mem_low, 1.1 * f, c.x0, c.y0)
-            self._add(self.phi, 0.12 * f, c.x0, c.y0)
+            self._add(self.mem_low, 1.1 * f, c.x0 - pad, c.y0 - pad)
+            self._add(self.phi, 0.12 * f, c.x0 - pad, c.y0 - pad)
 
     # ── RNA ──────────────────────────────────────────────────────────────
 
