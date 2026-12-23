@@ -13,6 +13,7 @@ import time
 
 os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
 
+import cv2
 import numpy as np
 import pytest
 
@@ -57,12 +58,12 @@ class TestPlantCellElodeaRework:
         _stop_engine()
         try:
             sim.auto_step = False
-            # 1. Brightfield living green Elodea appearance (internal BGR)
+            # 1. Living green Elodea in brightfield, true RGB like the other colour backends
             core.setConfig("Channel", "brightfield")
             bf0 = core.snap()
             assert bf0.shape == (512, 512, 3)
             assert bf0.dtype == np.uint8
-            b, g, r = bf0[..., 0].astype(np.float32), bf0[..., 1].astype(np.float32), bf0[..., 2].astype(np.float32)
+            r, g, b = (bf0[..., c].astype(np.float32) for c in range(3))
             # Living green chloroplasts have strong green dominance over blue (G - B > 35)
             green_px = (g - b > 35.0) & (g > r + 10.0)
             green_frac = float(green_px.mean())
@@ -169,6 +170,137 @@ class TestPlantCellElodeaRework:
                 assert mean_ms < 85.0, f"plant_cell {ch} too slow: {mean_ms:.1f} ms/frame"
         finally:
             core.unloadAllDevices()
+
+
+class TestPlantCellLivingLeaf:
+    """Behaviour a biologist would check by eye."""
+
+    @staticmethod
+    def _inside(sheet) -> float:
+        """Smallest distance of any organelle centre to the membrane of its cell (>0 inside)."""
+        worst = np.inf
+        for c, outline in enumerate(sheet.p):
+            for i in range(sheet.off[c], sheet.off[c + 1]):
+                x, y = sheet.pos[i, :2]
+                worst = min(worst, cv2.pointPolygonTest(outline.astype(np.float32), (float(x), float(y)), True))
+        return worst
+
+    def test_streaming_does_not_depend_on_the_time_step(self):
+        travelled = []
+        for dt in (0.1, 1.0):
+            sim = create_plant_sim(seed=5)
+            sheet = sim.upper
+            start = sheet.pos.copy()
+            for _ in range(round(12 / dt)):
+                sim.step(dt)
+            green = ~sheet.is_nucleus & sheet.alive[sheet.cell]
+            travelled.append(np.linalg.norm(sheet.pos - start, axis=1)[green].mean())
+        assert travelled[0] > 8.0, "cyclosis should be obvious within seconds"
+        assert travelled[1] == pytest.approx(travelled[0], rel=0.12)
+
+    def test_nothing_jumps_during_a_salt_and_water_cycle(self):
+        sim = create_plant_sim(seed=4)
+        sheet = sim.upper
+        fastest_body = fastest_membrane = 0.0
+        for i in range(400):
+            if i == 5:
+                sim.apply_salt()
+            elif i == 220:
+                sim.apply_water()
+            pos, outline = sheet.pos.copy(), sheet.p.copy()
+            sim.step(0.1)
+            fastest_body = max(fastest_body, np.linalg.norm(sheet.pos - pos, axis=1).max())
+            fastest_membrane = max(fastest_membrane, np.linalg.norm(sheet.p - outline, axis=2).max())
+        # A chloroplast is ~10 units across: no body moves by its own radius in a frame
+        assert fastest_body < 4.5
+        assert fastest_membrane < 3.0
+
+    def test_protoplast_leaves_the_corners_first_rounds_up_and_refills_the_cell(self):
+        sim = create_plant_sim(seed=5)
+        sheet = sim.upper
+        assert sheet.membrane_gap().max() < 0.5
+        sim.apply_salt(0.8)
+        for _ in range(6):
+            sim.step(1.0)
+        gap, corner = sheet.membrane_gap()[sheet.alive], sim._upper_leaf.corner[sheet.alive]
+        assert gap[corner > 0.6].mean() > 1.5 * gap[corner < 0.2].mean()
+        assert sheet.hecht_length().max() > 3.0
+        assert self._inside(sheet) > 0.0
+
+        for _ in range(35):
+            sim.step(1.0)
+        solidity = [
+            cv2.contourArea(o.astype(np.float32)) / cv2.contourArea(cv2.convexHull(o.astype(np.float32)))
+            for o in sheet.p[sheet.alive]
+        ]
+        assert np.median(solidity) > 0.97, "late protoplasts are convex"
+        strong = sheet.fill_fraction()[sheet.alive].mean()
+        assert strong < 0.60
+        assert sheet.fill_fraction()[~sheet.alive].min() > 0.98, "a dead cell does not plasmolyse"
+        assert self._inside(sheet) > 0.0
+
+        # Half the salt, a milder answer: students can titrate it
+        sim.apply_salt(0.5)
+        for _ in range(25):
+            sim.step(1.0)
+        mild = sheet.fill_fraction()[sheet.alive].mean()
+        assert strong + 0.1 < mild < 0.9
+
+        sim.apply_water()
+        for _ in range(25):
+            sim.step(1.0)
+        assert sheet.fill_fraction().min() > 0.98
+        assert sheet.membrane_gap().max() < 0.6
+
+    def test_chloroplasts_in_one_plane_do_not_pass_through_each_other(self):
+        sim = create_plant_sim(seed=8)
+        for _ in range(20):
+            sim.step(0.5)
+        sheet = sim.upper
+        deep = pairs = 0
+        for c in np.where(sheet.alive)[0]:
+            i = np.arange(sheet.off[c] + 1, sheet.off[c + 1])
+            d = np.linalg.norm(sheet.pos[i, None] - sheet.pos[None, i], axis=2)
+            reach = sheet.rad[i, None] + sheet.rad[None, i]
+            flat = np.abs(sheet.nrm3[i, 2]) > 0.9
+            level = np.abs(sheet.pos[i, None, 2] - sheet.pos[None, i, 2]) < 0.5
+            both = np.triu(flat[:, None] & flat[None, :] & level, 1)
+            pairs += int((both & (d < 1.3 * reach)).sum())
+            deep += int((both & (d < 0.6 * reach)).sum())
+        assert pairs > 20
+        assert deep <= 0.05 * pairs
+
+    def test_masks_match_the_pictures(self):
+        sim = create_plant_sim(seed=2)
+        sim.step(0.5)
+        sim.current_objectiv = 20
+        walls = sim._render_for_mode(2)[..., 0].astype(np.float32)
+        cells = sim.get_label_mask("cells")
+        assert walls[cells == 0].mean() > 2.0 * walls[cells > 0].mean()
+        nuclei = sim.get_label_mask("nuclei") > 0
+        dapi = sim._render_for_mode(1)[..., 0].astype(np.float32)
+        assert dapi[nuclei].mean() > 3.0 * dapi[~nuclei].mean()
+        # Students must be able to segment the walls with a plain Otsu threshold
+        smooth = cv2.GaussianBlur(np.clip(walls, 0, 255).astype(np.uint8), (0, 0), 2)
+        _, found = cv2.threshold(smooth, 0, 1, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        truth = cells == 0
+        assert (truth & (found > 0)).sum() / (truth | (found > 0)).sum() > 0.6
+
+        sim.apply_salt(0.8)
+        for _ in range(25):
+            sim.step(1.0)
+        assert (sim.get_label_mask("protoplasts") > 0).sum() < 0.68 * (sim.get_label_mask("cells") > 0).sum()
+
+    def test_rendering_does_not_advance_the_leaf(self):
+        a, b = create_plant_sim(seed=9), create_plant_sim(seed=9)
+        for _ in range(6):
+            for mode in range(4):
+                a._render_for_mode(mode)
+            a.step(0.5)
+            b.step(0.5)
+        np.testing.assert_array_equal(a.upper.pos, b.upper.pos)
+        np.testing.assert_array_equal(a.upper.p, b.upper.p)
+
 
 
 # ── fibroblast: 40x Nomarski DIC & Live Crawling Rework ──────────────────────

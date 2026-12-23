@@ -539,42 +539,43 @@ def _movie_organoid(seed: int = 0) -> list[np.ndarray]:
 
 
 def _movie_plant_cell(seed: int = 0) -> list[np.ndarray]:
-    """Living green Elodea: cyclosis -> Perfusion plasmolysis & washout -> Chlorophyll+Calcofluor+DAPI."""
+    """Elodea leaf at 20x: cyclosis -> plasmolysis in salt water -> recovery -> fluorescence."""
     from virtual_microscope.backends.plant_cell import create_sim
 
     stop_realtime_engine()
     sim = create_sim(world_size=512, staining="elodea", seed=seed, internal_scale=4)
+    sim.current_objectiv = 20
 
-    dapi0 = snap_mode(sim, mode=1, exposure=55.0).astype(np.float32)
-    cfw0 = snap_mode(sim, mode=2, exposure=55.0).astype(np.float32)
-    chl0 = snap_mode(sim, mode=3, exposure=55.0).astype(np.float32)
-    dapi_lo, dapi_hi = float(np.percentile(dapi0, 0.5)) * 0.5, max(float(np.percentile(dapi0, 99.8)), 45.0)
-    cfw_lo, cfw_hi = float(np.percentile(cfw0, 0.5)) * 0.5, max(float(np.percentile(cfw0, 99.75)), 45.0)
-    chl_lo, chl_hi = float(np.percentile(chl0, 0.5)) * 0.5, max(float(np.percentile(chl0, 99.7)), 45.0)
+    # (channel mode, tint, percentile taken as white)
+    channels = ((3, (255.0, 56.0, 68.0), 99.7), (2, (34.0, 218.0, 252.0), 99.75), (1, (88.0, 118.0, 255.0), 99.8))
+    ranges = {}
+    for mode, _, hi_pct in channels:
+        ref = snap_mode(sim, mode=mode, exposure=55.0).astype(np.float32)
+        ranges[mode] = (float(np.percentile(ref, 0.5)) * 0.5, max(float(np.percentile(ref, hi_pct)), 45.0))
 
-    def _snap_bf_rgb() -> np.ndarray:
-        bf = snap_mode(sim, mode=0, exposure=50.0)
-        return to_rgb_gray(bf[..., ::-1].copy() if bf.ndim == 3 else bf)
+    def _fluorescence() -> np.ndarray:
+        out = None
+        for mode, tint, _ in channels:
+            img = _tint_fixed_range(snap_mode(sim, mode=mode, exposure=55.0), tint, *ranges[mode], core_desat=34.0)
+            out = img if out is None else screen_merge(out, img)
+        return out
 
+    salt, water, dark, end = 18, 58, 80, 96
     frames: list[np.ndarray] = []
-    for i in range(96):
-        if i == 16:
+    for i in range(end):
+        if i == salt:
             sim.state_devices["Perfusion"] = {"label": "Drug", "state": "4"}
-        elif i == 46:
+        elif i == water:
             sim.state_devices["Perfusion"] = {"label": "Wash", "state": "6"}
         if i > 0:
-            sim.step(dt=0.85 if i < 46 else 1.05)
-
-        bf_rgb = _snap_bf_rgb()
-        if i < 68:
-            frames.append(bf_rgb)
+            sim.step(dt=0.3 if i < salt else (0.6 if i < dark else 0.3))
+        a = smoothstep(float(dark - 6), float(dark + 2), float(i))
+        bf = snap_mode(sim, mode=0, exposure=50.0) if a < 1.0 else None
+        if a <= 0.0:
+            frames.append(bf)
         else:
-            dapi_rgb = _tint_fixed_range(snap_mode(sim, mode=1, exposure=55.0), (88.0, 118.0, 255.0), dapi_lo, dapi_hi, core_desat=34.0)
-            cfw_rgb = _tint_fixed_range(snap_mode(sim, mode=2, exposure=55.0), (34.0, 218.0, 252.0), cfw_lo, cfw_hi, core_desat=34.0)
-            chl_rgb = _tint_fixed_range(snap_mode(sim, mode=3, exposure=55.0), (255.0, 56.0, 68.0), chl_lo, chl_hi, core_desat=34.0)
-            fluo = screen_merge(screen_merge(chl_rgb, cfw_rgb), dapi_rgb)
-            a = smoothstep(68.0, 79.0, float(i))
-            frames.append(crossfade(bf_rgb, fluo, a) if a < 1.0 else fluo)
+            fluo = _fluorescence()
+            frames.append(fluo if bf is None else crossfade(bf, fluo, a))
 
     del sim
     return frames
