@@ -52,7 +52,8 @@ DRUGS = {
     "rotenone": {"psi": 0.30, "onset": 0.060, "washout": 0.045, "curl": 0.6, "short": 0.62, "break": 0.7},
 }
 CATCHUP = 120.0           # time that is really simulated when a well is revisited
-GAIN_MT, GAIN_TM, GAIN_DAPI = 25.0, 23.0, 118.0
+GAIN_MT, GAIN_TM, GAIN_DAPI = 27.0, 27.0, 118.0
+PEDESTAL = 1.8           # camera offset, in grey levels
 
 
 class MitoSim(SimBase):
@@ -60,6 +61,8 @@ class MitoSim(SimBase):
 
     continuous = True
     default_step_dt = 1.0
+    # Field of view in world pixels per objective (6 px are about 1 um): 85, 43, 32 and 21 um
+    _FOV_MAP = {100: 128, 40: 192, 20: 256}
 
     def __init__(
         self,
@@ -127,6 +130,8 @@ class MitoSim(SimBase):
         self._drug_target = 1.0
         self._drug_strength = 0.0          # how much drug has acted, 0 to 1
         self._hyperfuse = 0.0              # stress-induced hyperfusion while the cell recovers
+        self._tmrm_cell = 1.0              # TMRM the cell still holds, 1 at rest, ~0.1 fully uncoupled
+        self._tmrm_pulse = 0.0             # dye just released from the matrix, still in the cytosol
         self._fixed_sample = False
 
         self._build(seed)
@@ -185,6 +190,7 @@ class MitoSim(SimBase):
 
     def _update_drug(self, dt: float) -> None:
         """Potential follows the drug exponentially; the shape of the network follows the potential."""
+        was = self._psi
         if self._drug_active:
             self._psi += (self._drug_target - self._psi) * (1.0 - math.exp(-self._drug_rate * dt))
             if self._drug_washing_out and self._psi > 0.995:
@@ -199,6 +205,12 @@ class MitoSim(SimBase):
         q = self._drug_strength
         psi = float(self._psi)
         knit = self._hyperfuse * psi
+        # TMRM is Nernstian: without a potential it equilibrates with the medium and leaves the cell,
+        # and the dye the matrix lets go of lights up the cytosol on the way out
+        goal = 0.12 + 0.88 * psi
+        tau = 13.0 if goal > self._tmrm_cell else 26.0   # re-uptake follows the potential, loss is slower
+        self._tmrm_cell += (goal - self._tmrm_cell) * (1.0 - math.exp(-dt / tau))
+        self._tmrm_pulse = self._tmrm_pulse * math.exp(-dt / 10.0) + 3.0 * max(was - psi, 0.0)
         env = self.net.env
         env[:] = ENV_REST
         env[E_PSI] = psi
@@ -278,9 +290,11 @@ class MitoSim(SimBase):
         mod = self._active_modality_profile()
         name = (self.state_devices.get("Modality") or {}).get("label", "confocal")
         sectioning = {"widefield_scout": 26.0, "confocal": 7.0, "sted_burst": 4.5}.get(name, 9.0)
-        haze = {"widefield_scout": 0.30, "confocal": 0.055, "sted_burst": 0.03}.get(name, 0.10)
+        haze = {"widefield_scout": 0.30, "confocal": 0.10, "sted_burst": 0.03}.get(name, 0.10)
         psf = float(mod.get("psf_sigma_mult", 1.0)) * self._active_sted_factor()
-        return {"psf": (0.5 + 0.17 * v.s) / 0.5 * psf, "section": sectioning, "haze": haze,
+        # Diffraction limit in camera pixels: a little sharper than a real 1.4 NA objective at 10x,
+        # close to it once the field is zoomed in
+        return {"psf": (0.55 + 0.16 * v.s) * psf, "section": sectioning, "haze": haze,
                 "spread": 1.0 if name != "widefield_scout" else 1.25}
 
     def _active_sted_factor(self) -> float:
@@ -299,13 +313,11 @@ class MitoSim(SimBase):
         if mode == 1:
             sig = self.painter.dapi(v, self._focus_um()) * GAIN_DAPI
         else:
-            mt, tm = self.painter.mitochondria(v, self._focus_um(), self._psi, self._optics(v))
+            leak = self._tmrm_cell + 2.0 * self._tmrm_pulse
+            mt, tm = self.painter.mitochondria(v, self._focus_um(), leak, self._optics(v))
+            # The potential of each single mitochondrion already sets how much TMRM it holds
             sig = (mt * GAIN_MT if mode == 2 else tm * GAIN_TM) * self._bleach
-            if mode == 3:
-                sig *= 0.08 + 0.92 * self._psi ** 1.5
-            else:
-                sig *= 0.52 + 0.48 * self._psi
-        return np.clip(3.0 + sig, 0.0, 255.0).astype(np.uint8)
+        return np.clip(PEDESTAL + sig, 0.0, 255.0).astype(np.uint8)
 
     def _render_transmitted_fields(self) -> OpticalPathField:
         key = self._view_key()
@@ -373,7 +385,7 @@ class MitoSim(SimBase):
                 out = self._fluorescence(mode_id).astype(np.float32)
             finally:
                 self.mode = saved
-            return np.maximum(out - np.float32(3.0), np.float32(0.0))
+            return np.maximum(out - np.float32(PEDESTAL), np.float32(0.0))
         return super()._render_raw_fluo_channel(mode_id)
 
     def _get_pad_bg(self) -> int:
@@ -543,6 +555,7 @@ class MitoSim(SimBase):
         self._psi, self._bleach = 1.0, 1.0
         self._drug_active = self._drug_washing_out = self._fixed_sample = False
         self._drug_name, self._drug_strength, self._hyperfuse = None, 0.0, 0.0
+        self._tmrm_cell, self._tmrm_pulse = 1.0, 0.0
         self.fission_rate, self.fusion_rate = self._base_fission_rate, self._base_fusion_rate
         self._version += 1
         self._cache.clear()

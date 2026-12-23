@@ -128,7 +128,8 @@ def paint_tubules(a, b, f, g, nb, ew, n, x0, y0, s, focus, spread, section, wide
                 e = t ** sharp if f[j, NK] > f[i, NK] else 1.0 - (1.0 - t) ** sharp
                 bell = 4.0 * t * (1.0 - t)
                 r = (f[i, R] + (f[j, R] - f[i, R]) * e) * (1.0 - pinch * bell * bell)
-                grain = 1.0 + fade * bell * (0.17 * math.sin(phase + 9.0 * t) + 0.13 * math.sin(1.7 * phase - 17.0 * t))
+                # Cristae are far below the diffraction limit; all that is left of them is a ripple
+                grain = 1.0 + fade * (0.55 + 0.45 * bell) * (0.20 * math.sin(phase + 9.0 * t) + 0.15 * math.sin(1.7 * phase - 17.0 * t))
                 dz = f[i, Z] + (f[j, Z] - f[i, Z]) * t - focus
                 blur = spread * dz
                 rho2 = (r * wide) ** 2 + blur * blur + (0.35 / s) ** 2
@@ -275,7 +276,7 @@ class Painter:
 
     # -- fluorescence --------------------------------------------------------------------------
 
-    def mitochondria(self, v: View, focus_um: float, psi: float, optics: dict) -> tuple[np.ndarray, np.ndarray]:
+    def mitochondria(self, v: View, focus_um: float, leak: float, optics: dict) -> tuple[np.ndarray, np.ndarray]:
         """Photon fields of the matrix dye (MitoTracker Green) and of TMRM."""
         net, focus = self.net, FOCUS + focus_um * UM
         a, b = np.zeros((v.h, v.w), np.float32), np.zeros((v.h, v.w), np.float32)
@@ -287,9 +288,11 @@ class Painter:
         cytosol = free * (1.0 + 0.30 * v.tile(self.mid, 0.75, 0.17 * t, -0.13 * t))
         glow = np.zeros((v.h, v.w), np.float32)
         paint_spots(glow, self.glow, v.x0, v.y0, v.s)
+        # ``leak`` is how much TMRM is in the cytosol compared with a resting cell: a depolarized
+        # mitochondrion lets its dye go, it glows briefly in the cytosol, then leaves the cell
         out = []
-        for img, cyto, spark in ((a, 0.055, 1.3), (b, 0.075, 0.6)):
-            sharp = fast_blur(img, PSF * optics["psf"] * v.s)
+        for img, cyto, spark in ((a, 0.042, 1.3), (b, 0.030 * leak, 0.6)):
+            sharp = fast_blur(img, optics["psf"])
             haze = 0.55 * fast_blur(img, 5.0 * v.s) + fast_blur(img, 17.0 * v.s)
             out.append(sharp + optics["haze"] * haze + cyto * (0.5 + 3.0 * optics["haze"]) * cytosol + spark * glow)
         return out[0], out[1]

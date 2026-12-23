@@ -621,14 +621,18 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
             goal, rate = (0.10, 1.6) if f[i, FT] > 0.0 else (f[i, PI] * psi, 0.55)
             f[i, P] += (goal - f[i, P]) * (1 - math.exp(-rate * h)) + 1.2 * h * m_p
             if g[i, MODE] == M_REST:
-                f[i, R0] += h * (0.12 * m_r + 0.055 * (CALIBER * (1.0 + 0.55 * drug) - f[i, R0]))
+                swell = 1.0 + 0.9 * drug * (0.15 + 0.0017 * ((g[i, COMP] * 40503) % 1000))
+                f[i, R0] += h * (0.12 * m_r + 0.055 * (CALIBER * swell - f[i, R0]))
             if not g[i, OVER]:
                 f[i, ZF] += 0.30 * h * m_z
             # Length: tips are a little compact; uncoupled mitochondria shorten, small ones to a ball
             goal = 0.80 if deg < 2 else 1.0
             goal *= min(max(surplus, 0.8), 1.25) ** -0.7
             if env[E_SHORT] < 1.0:
+                # Pieces differ in how far they round up: some stay short rods, others swell to balls
+                vary = 0.80 + 0.0004 * ((g[i, COMP] * 2654435761) % 1000)
                 short = env[E_SHORT] + 0.18 if g[i, KS] and size > 5 else env[E_SHORT] if size > 4 else 0.22 + (env[E_SHORT] - 0.45) * 0.55
+                short *= vary
                 goal = min(goal, max(short, 0.12))
             f[i, L] += (goal - f[i, L]) * (1 - math.exp(-h / 4.0))
             # Radius: thinner when stretched, fatter when shortened, pinched at a neck
