@@ -617,7 +617,7 @@ class VolvoxRenderer:
             soft = 1.0 / (1.0 + np.exp(np.clip((q - 1.0) * edge / (0.6 * view.scale + 0.3 * pad), -40, 40)))
             jelly = soft * (0.25 + 0.75 * np.sqrt(np.maximum(1.0 - q * q, 0.0)))
             opd[y0:y1, x0:x1] += (vis * (0.2 + 0.1 * free) * jelly).astype(np.float32)
-        return opd * 0.75, np.maximum(absorb, 0.0) * 0.9, np.maximum(absorb, 0.0) * 0.12
+        return opd * 0.60, np.maximum(absorb, 0.0) * 0.9, np.maximum(absorb, 0.0) * 0.09
 
 
 class View:

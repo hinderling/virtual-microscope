@@ -140,11 +140,19 @@ def _source_points(na_c: float, n: int) -> np.ndarray:
     return np.stack([r * np.cos(a), r * np.sin(a)], 1)
 
 
-def _image(objects, pitch, dz_list, na, na_c, n_src):
+def _image(objects, pitch, dz_list, na, na_c, round_objects):
     """Abbe images log(I/I0) of thin objects ``(absorption, phase)`` lying ``dz`` um above focus.
 
-    Returns ``images[object][defocus]``.
+    Every point of the condenser aperture gives a coherent image, the intensities add up.  For round
+    objects all points at the same distance from the axis give the same image turned around, so one
+    point per ring and a circular average do.  Returns ``images[object][defocus]``.
     """
+    if round_objects:
+        n_src = 7
+        source = np.column_stack([na_c * np.sqrt((np.arange(n_src) + 0.5) / n_src), np.zeros(n_src)])
+    else:
+        n_src = 9
+        source = _source_points(na_c, n_src)
     n = objects[0][0].shape[0]
     f = sfft.fftfreq(n, pitch).astype(np.float32)
     fy, fx = np.meshgrid(f, f, indexing="ij")
@@ -152,7 +160,7 @@ def _image(objects, pitch, dz_list, na, na_c, n_src):
     k0 = N_MEDIUM / WAVELENGTH
     cut = na / WAVELENGTH
     acc = np.zeros((len(dz_list), len(objects), n, n), np.float32)
-    for qx, qy in _source_points(na_c, n_src) / WAVELENGTH:
+    for qx, qy in source / WAVELENGTH:
         f2 = (fx + np.float32(qx)) ** 2 + (fy + np.float32(qy)) ** 2
         pupil = 1.0 / (1.0 + np.exp(np.minimum((np.sqrt(f2) / cut - 1.0) * 40.0, 50.0)))
         kz = np.sqrt(np.maximum(k0 ** 2 - f2, 0.0)) - np.sqrt(k0 ** 2 - qx ** 2 - qy ** 2)
@@ -161,12 +169,15 @@ def _image(objects, pitch, dz_list, na, na_c, n_src):
             filt = pupil * (np.cos(arg) + 1j * np.sin(arg))
             field = sfft.ifft2(obj * filt.astype(np.complex64), overwrite_x=True)
             acc[i] += (1.0 + field.real) ** 2 + field.imag ** 2
-    logi = np.log(np.clip(acc / n_src, 0.12, 4.0))
+    acc /= n_src
+    if round_objects:
+        acc = np.array([[_radial_mean(im - 1.0) + 1.0 for im in ims] for ims in acc])
+    logi = np.log(np.clip(acc, 0.12, 4.0))
     return [[logi[i, o] for i in range(len(dz_list))] for o in range(len(objects))]
 
 
 def _radial_mean(img: np.ndarray) -> np.ndarray:
-    """Remove the last traces of the discrete condenser points from a symmetric sprite."""
+    """Circular average around the centre; the corners outside the largest circle become 0."""
     n = img.shape[0]
     y, x = np.mgrid[:n, :n] - n // 2
     r = np.hypot(x, y)
@@ -250,7 +261,7 @@ def get_bank(objective: int, shape: str = "cell", kind: str = "light") -> Sprite
                         pair = [BALL_ABSORPTION * chord, BALL_RETARDATION * chord]
                     objects.append(pair if near else [_radial_mean(m) for m in pair])
             if light:
-                images = _image(objects, pitch, LEVELS[idx], na, na_c, 9 if near else 26)
+                images = _image(objects, pitch, LEVELS[idx], na, na_c, not (near and voxels))
             else:
                 which = 0 if kind == "chl" else 1
                 images = [[_defocus(o[which], abs(float(LEVELS[il])) * spread / pitch, 0.24 / na / pitch)
@@ -262,8 +273,6 @@ def get_bank(objective: int, shape: str = "cell", kind: str = "light") -> Sprite
                 for il, im in zip(idx, ims):
                     im = cv2.blur(im, (box, box))                    # camera pixels integrate
                     cut = im[c - half * fine: c + half * fine + 1: fine, c - half * fine: c + half * fine + 1: fine]
-                    if not near:
-                        cut = _radial_mean(cut)
                     stacks[il].append(cut * _taper(2 * half + 1))
             for il in idx:
                 block = np.stack(stacks[il]).astype(np.float32)

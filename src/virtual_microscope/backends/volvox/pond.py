@@ -29,7 +29,7 @@ from numba import njit
 
 from virtual_microscope.backends.volvox.lattice import Template, make_template
 
-PERIOD = 1024.0        # um, repeat length of the pond
+PERIOD = 920.0         # um, repeat length of the pond
 LIGHT_TURN = 0.55      # rad/s, turning rate towards strong light
 HALF_DEPTH = 95.0      # um, half thickness of the swimming layer
 LAYER = -28.0          # um, middle of that layer: at focus 0 the camera looks onto the upper cells
@@ -414,7 +414,7 @@ def swim(h, noise, pos, frame, turn, pitch, phase, R, speed, spin, light, light_
 
 
 @njit(cache=True, nogil=True)
-def drift(h, noise, xyz, vel, kind, swim_speed, pos, axis, R, U, spin, period, box, half_depth):
+def drift(h, noise, xyz, vel, kind, reach, swim_speed, pos, axis, R, U, spin, period, box, half_depth):
     """Carry debris (kind 0), bacteria (1) and unicellular algae (2) with the flow."""
     flow = np.zeros(3)
     n = len(xyz)
@@ -434,7 +434,7 @@ def drift(h, noise, xyz, vel, kind, swim_speed, pos, axis, R, U, spin, period, b
         for j in range(len(R)):                    # nothing enters a spheroid
             dx, dy, dz = _wrap(xyz[i, 0] - pos[j, 0], period), _wrap(xyz[i, 1] - pos[j, 1], period), xyz[i, 2] - pos[j, 2]
             d = np.sqrt(dx * dx + dy * dy + dz * dz) + 1e-6
-            lim = R[j] + GEL + 1.5
+            lim = R[j] + GEL + reach[i]
             if d < lim:
                 g = min(1.0, 6.0 * h) * (lim - d) / d
                 xyz[i, 0] += g * dx
@@ -592,7 +592,7 @@ class Pond:
 
     def _scatter_debris(self) -> None:
         rng = self.rng
-        n_grain, n_bact, n_alga, n_floc = 420, 110, 12, 20
+        n_grain, n_bact, n_alga, n_floc = 420, 110, 14, 26
         n = n_grain + n_bact + n_alga + n_floc
         self.dirt_xyz = np.column_stack([rng.uniform(-0.5, 0.5, (n, 2)) * PERIOD + self.center,
                                          LAYER + rng.uniform(-1, 1, n) * (HALF_DEPTH + 25)])
@@ -605,26 +605,30 @@ class Pond:
         self.dirt_speed = np.r_[np.zeros(n_grain), rng.uniform(5, 11, n_bact), rng.uniform(9, 14, n_alga), np.zeros(n_floc)]
         self.dirt_turn = rng.normal(0, 0.05, (n, 3))
         self.dirt_angle = rng.uniform(0, 6.28, n)
+        self.dirt_reach = np.full(n, 1.5)          # um, how close its middle gets to a spheroid
         moving = self.dirt_speed > 0
         self.dirt_vel[moving] = rng.normal(size=(moving.sum(), 3)) * self.dirt_speed[moving, None] * [0.6, 0.6, 0.2]
         # flocs: loose random clusters of mucus, dead cells and grains; some are cyanobacterial threads
         self.flocs = []
         for i in range(n_floc):
             if i % 4 == 3:
-                m = int(rng.integers(16, 40))
+                m = int(rng.integers(16, 46))
                 bend = np.cumsum(np.cumsum(rng.normal(0, 0.012, m)) + rng.normal(0, 0.015))
-                p = np.cumsum(np.column_stack([np.cos(bend), np.sin(bend), 0.15 * np.sin(bend)]) * 2.3, 0)
-                rad = np.full(m, 0.52) * rng.uniform(0.94, 1.06, m)
-                green = np.full(m, 0.55)
+                p = np.cumsum(np.column_stack([np.cos(bend), np.sin(bend), 0.15 * np.sin(bend)]) * 2.2, 0)
+                rad = np.full(m, 1.18) * rng.uniform(0.93, 1.07, m)
+                rad[int(rng.integers(3, m - 3))] = 1.6       # a heterocyst
+                tone, green = rng.uniform(1.1, 1.5, m), np.full(m, 0.55)
             else:
-                m = int(rng.integers(14, 60))
+                m = int(rng.integers(20, 130))
                 p = [np.zeros(3)]
                 for _ in range(m - 1):
-                    p.append(p[int(rng.integers(max(0, len(p) - 14), len(p)))] + rng.normal(0, 1.7, 3))
+                    p.append(p[int(rng.integers(max(0, len(p) - 22), len(p)))] + rng.normal(0, 1.6, 3))
                 p = np.array(p) * [1.25, 0.9, 0.7]
-                rad = np.clip(rng.lognormal(-1.0, 0.5, m), 0.14, 0.95)
+                rad = np.clip(rng.lognormal(-0.75, 0.55, m), 0.18, 1.7)
+                tone = rng.uniform(0.4, 1.7, m) * np.where(rng.random(m) < 0.2, -0.6, 1.0)
                 green = np.where(rng.random(m) < 0.10, 0.8, 0.03)
-            self.flocs.append((p - p.mean(0), rad, rng.uniform(0.3, 1.0, m), green))
+            self.flocs.append((p - p.mean(0), rad, tone, green))
+            self.dirt_reach[n - n_floc + i] = 0.7 * np.linalg.norm(p - p.mean(0), axis=1).max()
 
     # -- time ---------------------------------------------------------------------------
 
@@ -644,7 +648,10 @@ class Pond:
     def _live(self, h: float, growth: float) -> None:
         rng = self.rng
         born = []
-        crowded = sum(not (s.diving or s.vitality < 0.98) for s in self.spheroids) - self.capacity
+        here = [s for s in self.spheroids if not s.diving and s.vitality > 0.98]
+        crowded = len(here) - self.capacity
+        # projected area of the spheroids relative to that of a well-mixed population
+        filled = sum(s.r_max ** 2 if s.surfacing else s.radius ** 2 for s in here) / (self.capacity * 0.55 * self.radius ** 2)
         for s in self.spheroids:
             waiting = bool(s.brood.inside.any())
             if s.vitality > 0.98 and (s.age < 1.0 or waiting):
@@ -684,8 +691,9 @@ class Pond:
             if young and rng.random() < 1.0 - math.exp(-h * 0.25 * crowded):
                 s = young[int(rng.integers(len(young)))]
                 s.diving, s.pitch = True, -0.93
-        elif crowded < -3 and rng.random() < 1.0 - math.exp(-h * 0.08 * -crowded):
-            s = self._new(self.radius * float(rng.uniform(1.0, 1.2)), float(rng.uniform(0.1, 0.85)), self._vary_gonidia())
+        if filled < 0.85 and rng.random() < 1.0 - math.exp(-h * 0.6 * (0.85 - filled)):
+            # after a wave of births the pond is full of hatchlings: older ones come up from below
+            s = self._new(self.radius * float(rng.uniform(1.0, 1.2)), float(rng.uniform(0.35, 0.9)), self._vary_gonidia())
             s.pos[:] = [*(self.center + rng.uniform(-0.5, 0.5, 2) * (PERIOD if self.period else 300.0)), ABYSS + 1.0]
             s.pitch, s.surfacing = 0.9, True
             s.frame = frame_from_axis(np.array([0.3, 0.1, 0.9]), 0.0)
@@ -784,7 +792,7 @@ class Pond:
                 self._widen_hole(s)
         speed_kind = self.dirt_speed * self.activity
         kind = np.where(self.dirt_kind == 3, 0, self.dirt_kind)
-        drift(dt, self.rng.standard_normal((len(kind), 3)), self.dirt_xyz, self.dirt_vel, kind, speed_kind, pos,
+        drift(dt, self.rng.standard_normal((len(kind), 3)), self.dirt_xyz, self.dirt_vel, kind, self.dirt_reach, speed_kind, pos,
               axis, R, speed, spin, self.period, np.array([*self.center, 0.5 * PERIOD]), HALF_DEPTH + 25.0)
         self.dirt_angle += dt * self.dirt_turn[:, 0]
 
