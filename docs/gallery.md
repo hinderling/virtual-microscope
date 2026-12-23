@@ -329,17 +329,23 @@ Simulates living green Elodea / leaf mesophyll plant tissue with translucent dou
 
 ## plate_reader
 
-*96-well microplate (absorbance / fluorescence) — Plate reader heatmap*
+*96-well microplate (absorbance / fluorescence) — Plate reader heatmap + plate photography*
 
-Simulates a microplate reader producing well-based absorbance or fluorescence heatmaps. Channels vary by assay preset (viability, ELISA, Bradford, etc.).
+Simulates a microplate reader with a camera. Two channels give one absorbance or fluorescence value per well; the photo channel shows the 96-well plate itself while the assay runs. A dispenser adds reagent column by column, colour streaks through the wells and develops to the endpoint: MTT crystals dissolve into purple, an ELISA turns blue and then yellow under the stop solution, Bradford reagent goes from brown to blue, kinase and luminescence plates start to glow. Menisci, bubbles, lint, pen marks and pipetting errors differ from plate to plate.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/plate_reader_01.png" width="24%"> <img src="gallery/frames/plate_reader_02.png" width="24%"> <img src="gallery/frames/plate_reader_03.png" width="24%"> <img src="gallery/frames/plate_reader_04.png" width="24%"></p>
 
-![static](https://img.shields.io/badge/static-CBCBCC) ![primary](https://img.shields.io/badge/primary-ADD3FF) ![reference](https://img.shields.io/badge/reference-ADD3FF) ![Channel](https://img.shields.io/badge/Channel-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![primary](https://img.shields.io/badge/primary-ADD3FF) ![reference](https://img.shields.io/badge/reference-ADD3FF) ![photo](https://img.shields.io/badge/photo-ADD3FF) ![Channel](https://img.shields.io/badge/Channel-DBC8FF) ![Assay](https://img.shields.io/badge/Assay-DBC8FF)
 
-**Experiment guide:** Simulates a microplate reader producing well-based absorbance or fluorescence readings displayed as a heatmap. Choose from assay presets (viability, ELISA, Bradford, kinase, etc.) that set appropriate wavelengths and dose–response curves. Useful for training plate-layout analysis and hit-calling pipelines.
+**Experiment guide:** Choose an assay preset (viability, ELISA, Bradford, kinase, luminescence). It sets the wavelengths, the dyes and the dose–response curves. Watch the photo channel: the assay runs by itself and is finished after about 45 s. Then:
+  - take a reading (primary minus reference) and fit IC50 and Z' from the 8x12 image;
+  - find the 96 wells in the photo, measure their colour and compare it with the reading;
+  - take readings while the colour develops and see when the curve is good enough;
+  - look for outliers: the photo shows why a well is off (missed by the pipette, too little volume, lint and bubbles).
 
-**Parameters:** `assay_type` (Assay preset: 'viability', 'elisa', 'bradford', etc. (default 'viability'))
+**Devices:** Assay — Run: normal speed; Fast-forward: 8 times faster; Restart: play the assay again from the first drop; Endpoint: skip to the finished plate.
+
+**Parameters:** `assay_type` (Assay preset: 'viability', 'elisa', 'bradford', 'kinase', 'fluorescence' (CellTiter-Glo luminescence) (default 'viability')) · `kinetic` (True: the assay develops after opening (default in `setup_plate_reader`); False: the plate is finished and readings are the endpoint (default in `create_sim`))
 
 ## pollen_tube
 

@@ -583,94 +583,56 @@ def _movie_plant_cell(seed: int = 0) -> list[np.ndarray]:
 # ── 13. plate_reader ─────────────────────────────────────────────────────────
 
 
-def _movie_plate_reader(seed: int = 0) -> list[np.ndarray]:
-    """Photorealistic 96-well microplates: animated MTT -> TMB ELISA -> Bradford -> Fluorescence tour."""
-    from virtual_microscope.backends.plate_reader import create_sim
-    from virtual_microscope.backends.plate_reader.showcase import (
-        _render_black_fluorescence_plate,
-        _render_clear_plate,
-    )
+def _plate_reader_shot(assay: str, seed: int, start: float, dt: float, n: int, window):
+    """``n`` photographs of a running assay from protocol time ``start`` on.
 
+    ``window`` is (x, y) of a 512x512 close-up in the camera picture at its first and last frame,
+    or None for the whole plate.
+    """
+    from virtual_microscope.backends.plate_reader import create_sim
+
+    sim = create_sim(assay_type=assay, seed=seed, kinetic=True)
+    sim.step(start)
+    shot = []
+    for i in range(n):
+        if i:
+            sim.step(dt)
+        if window is None:
+            shot.append(sim.render_plate_image())
+            continue
+        photo = snap_mode(sim, mode=2)
+        (x0, y0), (x1, y1) = window
+        a = smoothstep(0.0, n - 1.0, float(i))
+        centre = (x0 + (x1 - x0) * a + 256.0, y0 + (y1 - y0) * a + 256.0)
+        shot.append(cv2.getRectSubPix(photo, (512, 512), centre))
+    return shot
+
+
+def _movie_plate_reader(seed: int = 0) -> list[np.ndarray]:
+    """96-well plates at work: MTT crystals dissolve, an ELISA is stopped, Bradford, kinase glow."""
     stop_realtime_engine()
 
-    # Capture live 8x12 plate reader detector readings for all 4 assay presets
-    sim_v = create_sim(assay_type="viability", seed=seed)
-    data_v = snap_mode(sim_v, mode=0, exposure=50.0, intensity=1.0).astype(np.float32)
-
-    sim_e = create_sim(assay_type="elisa", seed=seed + 1)
-    data_e = snap_mode(sim_e, mode=0, exposure=50.0, intensity=1.0).astype(np.float32)
-
-    sim_b = create_sim(assay_type="bradford", seed=seed + 2)
-    data_b = snap_mode(sim_b, mode=0, exposure=50.0, intensity=1.0).astype(np.float32)
-
-    sim_f = create_sim(assay_type="kinase", seed=seed + 3)
-    data_f = snap_mode(sim_f, mode=0, exposure=50.0, intensity=1.0).astype(np.float32)
-
-    del sim_v, sim_e, sim_b, sim_f
-
-    # Smooth column-staggered kinetic development envelope (8x12) so color rises organically
-    col_idx = np.linspace(0.0, 1.0, 12, dtype=np.float32)[None, :]
-    row_idx = np.linspace(0.0, 1.0, 8, dtype=np.float32)[:, None]
-
-    def _develop_clear(
-        target: np.ndarray,
-        baseline: float,
-        progress: float,
-        style: str,
-        plate_seed: int,
-    ) -> np.ndarray:
-        # Per-well smooth reaction progress with gentle enzymatic wave
-        p_well = np.clip((progress * 1.28 - 0.14 * col_idx - 0.08 * row_idx), 0.0, 1.0)
-        p_well = p_well * p_well * (3.0 - 2.0 * p_well)
-        cur = baseline + (target - baseline) * p_well
-        return _render_clear_plate(cur, assay_style=style, seed=plate_seed)
-
-    # 4 segments of 24 frames each = 96 frames total (continuous kinetic ramps, 0 frozen frames)
-    n_frames = 96
+    fade, n = 6, 24
+    shots = [
+        # DMSO reaches the purple formazan crystals, column after column
+        _plate_reader_shot("viability", seed, 6.6, 0.14, n + fade, ((300, 90), (420, 130))),
+        # acid turns the blue ELISA yellow in streaks
+        _plate_reader_shot("elisa", seed + 1, 29.6, 0.13, n + fade, ((180, 170), (300, 120))),
+        # brown Bradford reagent turns blue where there is protein
+        _plate_reader_shot("bradford", seed + 2, 4.0, 0.42, n + fade, None),
+        # a kinase reaction starts to glow in a black plate
+        _plate_reader_shot("kinase", seed + 3, 9.0, 0.7, n, None),
+    ]
     frames: list[np.ndarray] = []
-
-    for i in range(n_frames):
-        if i < 23:
-            # Segment 1 (0..22): MTT formazan purple viability continuous kinetic development
-            prog = smoothstep(0.0, 22.0, float(i))
-            p = 0.16 + 0.84 * prog
-            frames.append(_develop_clear(data_v, 700.0, p, "viability", seed))
-        elif i < 46:
-            # Segment 2 (23..45): Crossfade into TMB/HRP golden-amber ELISA continuous development
-            t_local = i - 23
-            p = 0.14 + 0.86 * smoothstep(0.0, 22.0, float(t_local))
-            e_cur = _develop_clear(data_e, 450.0, p, "elisa", seed + 1)
-            if t_local < 6:
-                a = smoothstep(0.0, 5.0, float(t_local))
-                v_live = _develop_clear(data_v, 700.0, 1.0, "viability", seed)
-                frames.append(crossfade(v_live, e_cur, a))
-            else:
-                frames.append(e_cur)
-        elif i < 68:
-            # Segment 3 (46..67): Crossfade into Coomassie Bradford metachromatic blue-to-brown shift
-            t_local = i - 46
-            p = 0.12 + 0.88 * smoothstep(0.0, 21.0, float(t_local))
-            b_cur = _develop_clear(data_b, 1200.0, p, "bradford", seed + 2)
-            if t_local < 6:
-                a = smoothstep(0.0, 5.0, float(t_local))
-                e_live = _develop_clear(data_e, 450.0, 1.0, "elisa", seed + 1)
-                frames.append(crossfade(e_live, b_cur, a))
-            else:
-                frames.append(b_cur)
-        else:
-            # Segment 4 (68..95): Crossfade onto black-walled glowing emerald kinetic fluorescence plate
-            t_local = i - 68
-            prog = smoothstep(0.0, 27.0, float(t_local))
-            p_well = np.clip((prog * 1.25 - 0.12 * col_idx - 0.08 * row_idx), 0.0, 1.0)
-            p_well = 0.12 + 0.88 * (p_well * p_well * (3.0 - 2.0 * p_well))
-            f_cur = _render_black_fluorescence_plate(data_f * p_well, seed=seed + 3)
-            if t_local < 6:
-                a = smoothstep(0.0, 5.0, float(t_local))
-                b_live = _develop_clear(data_b, 1200.0, 1.0, "bradford", seed + 2)
-                frames.append(crossfade(b_live, f_cur, a))
-            else:
-                frames.append(f_cur)
-
+    for k, shot in enumerate(shots):
+        if k == 0:
+            frames += shot[:n]
+            continue
+        # the last frames of the previous shot run on underneath the cross-fade
+        tail = shots[k - 1][n : n + fade]
+        frames += [crossfade(old, new, smoothstep(-1.0, fade, float(i)))
+                   for i, (old, new) in enumerate(zip(tail, shot))]
+        frames += shot[fade:n]
     return frames
 
 
