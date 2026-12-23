@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 from virtual_microscope._showcase_utils import (
-    apply_cmap, composite_add, gray_to_rgb, snap_channel, to_gray,
+    composite_add, gray_to_rgb, snap_channel, to_gray,
 )
 
 # Authentic epifluorescence emission tints (R, G, B)
