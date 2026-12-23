@@ -631,6 +631,8 @@ def draw_strands(img, strand, ox, oy, scale, gain, spike):
                             run += swell * math.exp(-g * g)
                     if limb == 1:
                         run *= 0.7
+                    else:                   # many may share one root: they thin out towards it
+                        run *= 0.45 + 0.55 * min(t * long / 4.0, 1.0)
                 else:
                     run = 1.0 - 0.6 * t
                 amp[i] = gain * s[K.S_W] * thick * run
