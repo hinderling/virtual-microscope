@@ -18,7 +18,6 @@ by averaging is kept as scatter, which is what an unresolved texture does to lig
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
 
 import cv2
 import numpy as np
@@ -32,8 +31,6 @@ W, H = int((X1 - X0) * S), int((Y1 - Y0) * S)
 
 # ink channels
 TAN, YOLK, MEL, MEL_FAR, DARK, IRID, XANTH, SCAT = range(8)
-# gfp channels
-G_NEAR, G_MID, G_FAR, G_AUTO, ISV_ID, ISV_F = range(6)     # + a second (id, fraction) pair for the far side
 PHI_SCALE = 1500.0                           # phi is stored as int16
 
 # Depth of the three planes and of the organs (um above the midplane, + = towards the objective)
@@ -123,7 +120,7 @@ def somite_borders(rng: np.random.Generator) -> np.ndarray:
 # ── Painting kernels ─────────────────────────────────────────────────────────
 
 @njit(cache=True, nogil=True, error_model="numpy", inline="always")
-def _chevron(v, up, down):
+def chevron(v, up, down):
     """Posterior shift of a myoseptum at height ``v`` from the axis: a rounded '<'."""
     a = np.sqrt(v * v + 12.0) - 3.46
     if v < 0.0:
@@ -152,8 +149,13 @@ def _paint_trunk(pn, pm, pf, tan, xan, dorsal, ventral, axis, noto, cord, belly,
                 continue
             cover = min(1.0, (1.0 - abs(u)) * half * S)
             # the throat floor thins out to a membrane where it closes over the pericardium
-            throat = sstep(172.0, 204.0, x) * sstep(276.0, 246.0, x) * sstep(v - 30.0, v - 1.5, y + 1.6 * tex(cloud, x * 2.2, 77.0))
-            hb = np.sqrt(1.0 - u * u) * (1.0 - 0.94 * throat)
+            # behind the jaw the body wall curves up and fades there
+            rise = sstep(164.0, 206.0, x)
+            rim, soft = v + 3.0 - 19.0 * rise, 2.5 + 11.5 * rise
+            throat = sstep(276.0, 246.0, x) * sstep(rim - soft, rim + soft, y + 1.6 * rise * tex(cloud, x * 2.2, 77.0))
+            keep = 1.0 - throat * sstep(v - 9.0, v - 1.0, y)
+            hb = np.sqrt(1.0 - u * u) * (1.0 - 0.99 * throat)
+            pn[iy, ix] += 0.30 * sstep(0.02, 0.2, rise) * sstep(0.85, 0.45, rise) * np.exp(-((y - v - 0.3 + 12.5 * rise) / 0.75) ** 2)
             cl = tex(cloud, x * 1.7 + 40.0, y * 1.7)
             # The body is a flattened cylinder; its tapering rim refracts light out of the lens.
             depth = hb * min(1.0, half / 22.0) ** 0.6
@@ -161,8 +163,8 @@ def _paint_trunk(pn, pm, pf, tan, xan, dorsal, ventral, axis, noto, cord, belly,
             haze = 0.24 + 0.50 * depth * (1.0 + 0.18 * cl) + 0.040 * tex(mid, x * 1.1, y * 1.1)
             # Skin: large flat periderm cells with raised borders, facing us
             e = tex(edge, x * 3.9 + 1.6 * tex(mid, x, y), y * 4.3)
-            pn[iy, ix] -= 0.050 * np.exp(-(e / 0.07) ** 2)
-            pn[iy, ix] += 0.030 * tex(fine, x * 3.0 + 11.0, y * 3.0)
+            pn[iy, ix] -= keep * 0.050 * np.exp(-(e / 0.07) ** 2)
+            pn[iy, ix] += keep * 0.030 * tex(fine, x * 3.0 + 11.0, y * 3.0)
 
             rel = y - axis[ix]
             hn = noto[ix]
@@ -174,7 +176,7 @@ def _paint_trunk(pn, pm, pf, tan, xan, dorsal, ventral, axis, noto, cord, belly,
                 for side in range(2):
                     # Left and right segments never project exactly onto each other
                     sx = x + (0.0 if side == 0 else soff) + 0.55 * tex(cloud, x * 0.9 + 200.0 * side, y * 1.3 + 77.0)
-                    s = sx - _chevron(rel + (0.0 if side == 0 else 1.4), up, down)
+                    s = sx - chevron(rel + (0.0 if side == 0 else 1.4), up, down)
                     k = (s - X0) * S
                     if k < 0.0 or k >= w - 1:
                         continue
@@ -211,13 +213,13 @@ def _paint_trunk(pn, pm, pf, tan, xan, dorsal, ventral, axis, noto, cord, belly,
                 pm[iy, ix] -= on * 0.12 * np.exp(-((t - 0.52) * cord[ix] / 0.55) ** 2)
                 haze += on * 0.075
             # Dense small cells of brain, head mesenchyme and pharynx
-            head = 1.0 - sstep(214.0, 262.0, x + 0.3 * rel)
+            head = keep * (1.0 - sstep(214.0, 262.0, x + 0.3 * rel))
             if head > 0.0:
                 pm[iy, ix] += head * 0.30 * (0.5 - tex(near, x * 11.0 + 5.0, y * 11.0))
                 pn[iy, ix] += head * 0.15 * (0.5 - tex(near, x * 8.0 + 300.0, y * 8.0 + 100.0))
                 pm[iy, ix] += head * 0.34 * tex(mid, x * 1.4, y * 1.4)
                 haze += head * (0.20 + 0.07 * tex(cloud, x * 3.1, y * 3.1))
-            tan[iy, ix] += haze * cover * (1.0 - 0.90 * throat)
+            tan[iy, ix] += haze * cover * keep * (1.0 - 0.90 * throat)
             # Yellow pigment cells tint head and back
             back = sstep(d + 30.0, d - 6.0, y) * (0.50 + 0.40 * head) * sstep(880.0, 640.0, x)
             xan[iy, ix] += back * max(0.0, 0.50 + 0.10 * tex(mid, x * 1.6 + 60.0, y * 1.6) + 0.10 * cl)
@@ -391,28 +393,6 @@ def _paint_pigment(val, q, along, lo, hi, x0, y0, x1, y1):
             q[iy, ix] = 1e9
 
 
-@njit(cache=True, nogil=True, error_model="numpy")
-def _paint_vessel(img, q, along, amp, wall, seed, fine, cloud, idx, from_top, isv_id, isv_f, x0, y0, x1, y1):
-    """Endothelial tube: brighter where the wall is seen edge-on, uneven from cell to cell."""
-    for iy in range(y0, y1):
-        for ix in range(x0, x1):
-            d = q[iy, ix]
-            if d < 1.0:
-                inner = 1.0 - wall
-                shell = np.sqrt(1.0 - d * d)
-                if d < inner:
-                    shell -= 0.86 * np.sqrt(inner * inner - d * d)
-                a = along[iy, ix]
-                patch = 1.0 + 0.20 * tex(cloud, ix * 0.62 + seed * 57.0, iy * 0.62 + seed * 31.0) + 0.09 * tex(fine, ix * 0.8, iy * 0.8)
-                val = amp * shell * max(patch, 0.35)
-                if idx >= 0:
-                    if val > img[iy, ix]:
-                        isv_id[iy, ix] = idx + 1
-                        isv_f[iy, ix] = 1.0 - a if from_top else a      # sprouts always grow upwards
-                img[iy, ix] = max(img[iy, ix], val) + 0.35 * min(img[iy, ix], val)
-            q[iy, ix] = 1e9
-
-
 class Painter:
     """Accumulates tubes, blobs and outlines on the atlas canvases."""
 
@@ -540,7 +520,7 @@ def _paint_head(p: Painter, c: Curves):
         p.tube(p.tan, catmull_rom(j), 0.05)
     # Operculum margin and the cleithrum, the first bone, behind the gills
     p.tube(p.pn, catmull_rom([[190, 246, 0.6], [203, 256, 0.8], [208, 270, 0.9], [201, 284, 0.8], [186, 291, 0.5]]), 0.40)
-    p.tube(p.pn, catmull_rom([[239, 243, 0.6], [246, 254, 0.8], [246, 268, 0.9], [239, 281, 0.7]]), 0.62)
+    p.tube(p.pn, catmull_rom([[239, 244, 0.35], [244.5, 250.5, 0.6], [246.8, 259, 0.7], [244.5, 267.5, 0.6], [238.5, 274, 0.4], [230.5, 277.5, 0.15]]), 0.34)
     # Mouth: a narrow dark cleft that runs back below the eye
     p.tube(p.pm, catmull_rom([[99.5, 255.5, 1.3], [108, 257.5, 1.1], [118, 260.5, 0.8], [128, 262.5, 0.4]]), -1.3)
     p.tube(p.tan, catmull_rom([[100, 255.5, 1.1], [108, 257.5, 0.9], [120, 261, 0.5]]), 0.18)
@@ -716,210 +696,12 @@ def _paint_blood_sites(p: Painter, c: Curves):
             p.blob(p.pm, x, p.rng.uniform(top, bot), r, r * p.rng.uniform(0.8, 1.0), 0, 0.42, 0.06, -0.05)
 
 
-# ── Vessels ──────────────────────────────────────────────────────────────────
-
-@dataclass
-class Vessel:
-    """One blood vessel: centre line with radius, depth, brightness and place in the circuit."""
-
-    name: str
-    pts: np.ndarray          # (n, 3) x, y, radius
-    z: float                 # um
-    speed: float             # mean flow, world units / s (0 = no blood cells)
-    pulse: float             # 0 steady ... 1 strongly pulsatile
-    amp: float = 0.8         # GFP brightness
-    isv: int = -1
-    next: tuple = ()         # names of downstream vessels
-    weight: float = 1.0      # share of the flow entering from upstream
-
-
-def make_vessels(rng: np.random.Generator, c: Curves, som: np.ndarray) -> tuple[list[Vessel], int]:
-    """Closed circuit: heart - gill arches - aorta - tail loop, segmentals and head - veins - heart."""
-    out: list[Vessel] = []
-
-    def add(name, ctrl, z, speed=0.0, pulse=0.2, amp=0.8, wob=0.5, nxt=(), weight=1.0, isv=-1, smooth=8, tort=0.0):
-        """Vessel through control points; ``tort`` adds the small irregular bends and bulges of capillaries."""
-        k = np.asarray(ctrl, float).copy()
-        k[1:-1, :2] += rng.normal(0, wob, (len(k) - 2, 2))
-        c_ = catmull_rom(k, smooth)
-        if tort > 0.0 and len(c_) > 8:
-            u = np.linspace(0.0, 1.0, len(c_))
-            size = np.hypot(*np.ptp(c_[:, :2], axis=0))
-            hold = np.sin(np.pi * u) ** 0.5               # ends stay on their parent vessels
-            for q in range(3):
-                w = sum(rng.normal() / k_ * np.sin(2 * np.pi * k_ * u * max(1.0, size / 28.0) + rng.uniform(0, 6.28)) for k_ in (1, 2, 3))
-                if q < 2:
-                    c_[:, q] += tort * 0.75 * min(1.0, size / 14.0) * hold * w
-                else:
-                    c_[:, 2] *= (1.0 + 0.16 * w).clip(0.6, 1.6)
-        out.append(Vessel(name, c_, z, speed, pulse, amp, isv, tuple(nxt), weight))
-
-    # Trunk axis. The tail end of the artery bends round into the vein.
-    x = np.linspace(236, 820, 74)
-    art = np.column_stack([x, c.at("aorta", x) + 0.35 * np.sin(x * 0.045 + rng.uniform(0, 6)), np.interp(x, [236, 560, 820], [2.5, 2.2, 1.35])])
-    tail_y = c.at("vein", 820)
-    loop = [[832, c.at("aorta", 832) + 0.3, 1.2], [839, c.at("aorta", 836) + 1.7, 1.15], [834, tail_y + 0.4, 1.3], [820, tail_y, 1.6]]
-    root = catmull_rom([[203, 244.6, 1.3], [214, 245.4, 1.6], [225, 246.6, 2.0], [*art[0, :2], 2.4]], 6)[:-1]
-    out.append(Vessel("aorta", np.vstack([root, art, catmull_rom(loop, 6)]), 4.0, 62.0, 0.85, 1.0, -1, ("vein",), 1.0))
-    x = np.linspace(820, 250, 74)
-    ven = np.column_stack([x, c.at("vein", x) + 0.45 * np.sin(x * 0.06 + rng.uniform(0, 6)), np.interp(x, [250, 560, 640, 820], [3.1, 2.8, 2.5, 1.6])])
-    bend = catmull_rom([[*ven[-1, :2], 3.1], [247.2, 257, 3.2], [246, 263, 3.3]], 6)[1:]
-    out.append(Vessel("vein", np.vstack([ven, bend]), 0.0, 40.0, 0.28, 0.80, -1, ("ccv",), 1.0))
-    # Duct over the front of the yolk back to the atrium
-    add("ccv", [[246.5, 259, 3.2], [246, 266, 3.5], [249.5, 277, 3.7], [253.5, 288, 3.6], [252, 296, 3.4], [249, 301, 3.2]], 10.0, 34.0, 0.35, 0.62, 0.4, ("heart",))
-    add("heart", [[249, 301, 2.8], [232, 301, 2.8], [220, 306, 2.4], [208, 309, 2.4], [203, 299, 1.9], [199, 291, 1.5]], 16.0, 0.0, 1.0, 0.0, 0.0,
-        ("arch3", "arch4", "arch5", "arch6"))
-    # Gill arch arteries into the paired roots of the aorta; the front one feeds the head
-    for k, wgt in zip(range(4), (1.2, 1.0, 1.0, 0.8)):
-        x = 186 + 9.5 * k
-        add(f"arch{3 + k}", [[199, 291, 1.4], [x - 4, 287 - 1.3 * k, 1.1], [x + 5, 276, 1.05], [x + 9, 262, 1.05], [x + 12 - 2.4 * k, 251, 1.2], [(206, 212, 220, 229)[k], (245, 245.6, 246.3, 247)[k], 1.4]],
-            20.0 - 7 * k, 44.0, 0.9, 0.62, 0.7, ("ica",) if k == 0 else ("aorta",), wgt)
-    # Head: internal carotid under the brain, hindbrain channels, drained by the head sinus
-    add("ica", [[206, 245, 1.5], [194, 246, 1.4], [180, 250, 1.3], [167, 245, 1.2], [160, 228, 1.1], [160, 216, 1.1]], 6.0, 36.0, 0.7, 0.70, 0.6, ("pcs", "bca", "eye"), tort=0.35)
-    add("pcs", [[160, 216, 1.1], [150, 214, 1.0], [138, 210, 1.0], [126, 212, 0.9], [117, 221, 0.8], [117, 235, 0.8], [124, 248, 0.9], [134, 258, 1.0], [150, 265, 1.1], [168, 260, 1.4]], 26.0, 26.0, 0.4, 0.60, 0.8, ("phs",), tort=0.7)
-    add("bca", [[160, 216, 1.1], [172, 218, 1.1], [184, 222, 1.1], [198, 220, 1.2], [214, 224, 1.2], [230, 229, 1.0], [246, 229.5, 0.8], [262, c.at("axis", 262) - 9.5, 0.7], [280, c.at("axis", 280) - 9, 0.65],
-                [287, c.at("axis", 287) - 4, 0.65], [289, c.at("vein", 289), 0.9]], 2.0, 30.0, 0.5, 0.60, 0.4, ("vein",), tort=0.6)
-    add("eye", [[160, 216, 0.9], [159, 227, 0.8], [158, 238, 0.7], [152, 245, 0.7], [146, 240, 0.7], [148, 232, 0.6], [156, 230, 0.6], [163, 238, 0.7], [168, 252, 0.9], [170, 259, 1.0]], 30.0, 16.0, 0.3, 0.42, 0.3, ("phs",), 0.5, tort=0.4)
-    sinus = np.array([[168, 260, 1.4], [180, 254, 1.6], [192, 244, 1.7], [202, 240, 1.7], [216, 241, 1.8], [232, 243, 2.0], [244, 246, 2.2], [250, c.at("vein", 250), 2.4]])
-    for k in range(7):          # central arteries loop through the hindbrain
-        x = 177 + 11.0 * k + rng.uniform(-3.5, 3.5)
-        lift = rng.uniform(-3.0, 4.5)
-        add(f"cta{k}", [[x, 220 + 0.9 * k, 0.8], [x + rng.normal(0, 2), 212 + 0.8 * k, 0.65], [x + rng.normal(1, 1.5), 205 + 0.6 * k + lift, 0.6], [x + rng.uniform(2, 6), 200 + 0.6 * k + lift, 0.6], [x + rng.uniform(6, 11), 202 + 0.7 * k + lift, 0.6], [x + rng.uniform(6, 13), 208 + 0.8 * k, 0.65], [x + 13, 215 + 0.8 * k, 0.75], [min(x + 16, 250), 232, 0.85], [min(x + 18, 250), np.interp(min(x + 18, 250), sinus[:, 0], sinus[:, 1]), 0.9]],
-            rng.uniform(-22, 26), 18.0 if k in (1, 3, 5) else 0.0, 0.3, rng.uniform(0.38, 0.62), 1.3, ("phs",), 0.5, tort=0.7)
-    add("phs", sinus, 20.0, 32.0, 0.25, 0.66, 0.5, ("ccv",), tort=0.5)
-    add("mcev", [[196, 189.5, 0.9], [193, 197, 1.0], [191, 207, 1.0], [190, 219, 1.1], [188, 232, 1.2], [190, 243, 1.4]], 28.0, 0.0, 0.2, 0.62, 0.9, tort=0.6)
-    add("dlv", [[118, 222, 0.6], [131, 206, 0.8], [150, 195, 0.8], [172, 190, 0.9], [196, 192.5, 1.0], [222, 196, 0.9], [248, 200, 0.8], [270, 203, 0.7]], 8.0, 0.0, 0.2, 0.50, 0.9, tort=0.7)
-    for a0, r in ((0.0, 0), (1.1, 1), (2.2, 2), (3.3, 3), (4.4, 4), (5.4, 5)):  # radial vessels on the eye cup
-        a = a0 + rng.normal(0, 0.15)
-        add(f"eye{r}", [[EYE[0] + 0.36 * EYE[2] * np.cos(a), EYE[1] + 0.36 * EYE[3] * np.sin(a), 0.6], [EYE[0] + 0.7 * EYE[2] * np.cos(a + 0.12), EYE[1] + 0.7 * EYE[3] * np.sin(a + 0.12), 0.55],
-                        [EYE[0] + 1.03 * EYE[2] * np.cos(a + 0.05), EYE[1] + 1.03 * EYE[3] * np.sin(a + 0.05), 0.6]], 34.0, amp=0.30, wob=0.7, tort=0.4)
-    th = np.linspace(0, 2 * np.pi, 15)
-    ring = np.column_stack([EYE[0] + EYE[2] * (0.37 + 0.02 * np.cos(3 * th)) * np.cos(th), EYE[1] + EYE[3] * (0.37 + 0.015 * np.sin(2 * th)) * np.sin(th), np.full(15, 0.65)])
-    add("eyering", ring, 34.0, amp=0.34, wob=0.12, tort=0.3)
-    ring[:, :2] = np.column_stack([EYE[0] + 1.03 * EYE[2] * np.cos(th), EYE[1] + 1.03 * EYE[3] * np.sin(th)])
-    add("eyerim", ring, 34.0, amp=0.32, wob=0.15, tort=0.5)
-    # Brain capillaries: a loose web between the big vessels, at all depths
-    knots = np.array([[128, 208], [140, 204], [152, 200], [164, 196], [177, 196], [189, 201], [170, 208], [183, 212], [197, 209], [208, 204], [220, 206],
-                      [232, 210], [158, 209], [146, 212], [205, 216], [219, 217], [175, 222], [190, 226], [240, 218], [128, 219]], float)
-    knots += rng.normal(0, 2.2, knots.shape)
-    for i in range(len(knots)):
-        near = np.argsort(np.hypot(*(knots - knots[i]).T))[1:5]
-        for j_ in near[rng.random(4) < 0.30]:
-            a, b = knots[i], knots[j_]
-            bend = rng.normal(0, 0.28, 2)[:, None] * np.array([[b[1] - a[1], a[0] - b[0]]])
-            r = rng.uniform(0.5, 0.85)
-            add(f"cap{len(out)}", [[*a, r], [*(a + (b - a) * 0.35 + bend[0]), r * 0.85], [*(a + (b - a) * 0.7 + bend[1]), r * 0.85], [*b, r]],
-                rng.uniform(-34, 34), amp=rng.uniform(0.28, 0.55), wob=0.2, tort=0.8)
-    # Lower jaw and pectoral fin loops
-    add("jaw", [[184, 287.6, 0.9], [170, 288, 0.8], [150, 283, 0.7], [132, 278, 0.7], [118, 272, 0.6], [112, 265, 0.6], [122, 263, 0.6], [140, 268, 0.7], [160, 267, 0.8], [176, 258, 1.0]], 12.0, 14.0, 0.4, 0.40, 0.6, ("phs",), tort=0.6)
-    add("fin", [[250, 262, 0.9], [262, 257, 0.8], [280, 250, 0.7], [297, 247.5, 0.65], [303, 252, 0.6], [292, 260, 0.6], [272, 265, 0.7], [254, 266, 0.8]], 48.0, 0.0, 0.3, 0.42, 0.5, tort=0.5)
-
-    # Intersegmental vessels: follow the myosepta from aorta (or vein) to the dorsal vessel, left and right
-    n_isv = 0
-    borders = som[(som > 252) & (som < 822)]
-    for j, xs in enumerate(borders):
-        for far in (False, True):
-            dx = (0.0 if not far else -3.0) + rng.normal(0, 0.5)
-            arterial = rng.random() < 0.5
-            pts = []
-            for f in np.linspace(0, 1, 9):
-                base = c.at("aorta" if arterial else "vein", xs)
-                top = c.at("dlav", xs + 8)
-                y = base + (top - base) * f
-                rel = y - c.at("axis", xs)
-                up, down = c.at("axis", xs) - c.at("dorsal", xs), c.at("belly", xs) - c.at("axis", xs)
-                pts.append([xs + dx + _chevron(rel, up, down), y, 0.82 + 0.10 * rng.normal()])
-            pts = np.array(pts)
-            pts[1:-1, 0] += rng.normal(0, 0.42, 7)
-            pts[0, 2] = pts[-1, 2] = 1.0
-            r = catmull_rom(pts, 5)
-            r = r if arterial else r[::-1]       # venous vessels carry blood back down
-            out.append(Vessel(f"isv{j}{'f' if far else 'n'}", r, -26.0 if far else 26.0, rng.uniform(13, 22), 0.45, (0.42 if far else 0.72) * rng.uniform(0.8, 1.15),
-                              2 * j + int(far), ("dlav" if arterial else "vein",), 0.10))
-            n_isv = max(n_isv, 2 * j + 2)
-    for far in (False, True):
-        x = np.linspace(258, 836, 130)
-        wav = np.interp(x, np.linspace(258, 836, 46), rng.normal(0, 0.75, 46))
-        line = np.column_stack([x, c.at("dlav", x) + wav + (0.0 if not far else 1.3), np.interp(x, [258, 836], [0.95, 0.65])])
-        turn = catmull_rom([line[-1], [842, 0.5 * (line[-1, 1] + c.at("vein", 836)), 0.7], [834, c.at("vein", 828) - 0.6, 0.8], [824, c.at("vein", 820), 0.9]], 6)[1:]
-        out.append(Vessel("dlav" if not far else "dlavf", np.vstack([line, turn]),
-                          14.0 if not far else -14.0, 12.0 if not far else 0.0, 0.25, 0.62 if not far else 0.36, -1, ("vein",), 1.0))
-    # Tail vein plexus: a braided net below the vein that is still being pruned
-    nodes = []
-    x = 574.0
-    while x < 762:
-        gap = c.at("belly", x) - c.at("vein", x)
-        nodes.append([[x + rng.normal(0, 1.2), c.at("vein", x) + gap * f + rng.normal(0, 0.3 + 0.9 * f)] for f in (0.0, 0.42, 0.82)])
-        x += rng.uniform(7.5, 12.5)
-    for a, b in zip(nodes[:-1], nodes[1:]):
-        for (i, k) in ((0, 1), (1, 1), (1, 2), (2, 2), (2, 1), (1, 0)):
-            if rng.random() < (0.9 if i == k else 0.72):
-                m = [0.5 * (a[i][0] + b[k][0]), 0.5 * (a[i][1] + b[k][1]) + rng.normal(0, 1.1)]
-                r = rng.uniform(0.85, 1.7)
-                name = f"cvp{len(out)}"
-                add(name, [[*b[k], r], [*m, r * rng.uniform(0.8, 1.2)], [*a[i], r]], rng.uniform(-8, 8), amp=rng.uniform(0.45, 0.70), wob=0.0)
-    # Flow channels through that net: each runs forward along a row, then rises into the vein
-    for q, (row, last) in enumerate(((1, 2), (1, 9), (2, 5), (2, 11))):
-        first = min(len(nodes) - 1, last + int(rng.integers(5, 9)))
-        path = [[*nodes[first][0], 0.9]] + [[*nodes[i][row], 1.0] for i in range(first - 1, last, -1)] + [[*nodes[last][1], 1.0], [*nodes[last - 1][0], 0.9]]
-        add(f"cvp_lane{q}", path, 0.0, 15.0, 0.2, 0.0, 0.0, ("vein",), 0.05)
-    # Subintestinal basket draped over the yolk
-    top = [[254, 280.5, 1.0]] + [[x, 283 + rng.normal(0, 0.5), 0.85] for x in np.linspace(268, 470, 12)]
-    # fed by an artery that leaves the aorta behind the swim bladder and crosses the gut
-    feed = [[482, c.at("aorta", 482), 1.1], [483, 257, 1.0], [480, 268, 0.95], [477, 279, 0.9]]
-    add("siv", feed + top[::-1], 24.0, 11.0, 0.2, 0.55, 0.0, ("ccv",), 0.2, tort=0.7)
-    lowest = [[x, 283 + (21 + rng.normal(0, 3.2)) * np.sin(np.pi * np.clip((x - 262) / 190, 0, 1)) ** 0.8, 0.8] for x in np.linspace(268, 446, 12)]
-    add("siv2", lowest[::-1], 24.0, 9.0, 0.2, 0.52, 0.0, ("siv",), 0.1, tort=0.7)
-    for a, b in zip(top[2:10], lowest[1:9]):
-        if rng.random() < 0.18:
-            continue
-        a = [a[0] + rng.normal(0, 4.0), a[1], a[2]]
-        mx, my = 0.5 * (a[0] + b[0]) + rng.normal(0, 4), 0.5 * (a[1] + b[1]) + rng.normal(0, 2)
-        add(f"siv{len(out)}", [a, [mx, my, 0.65], b], 35.0, amp=rng.uniform(0.35, 0.55), wob=0.4, tort=0.6)
-    return out, n_isv
-
-
-# ── Atlas assembly ───────────────────────────────────────────────────────────
-
-@dataclass
-class Atlas:
-    phi: list            # mip levels, int16 (h, w, 3)
-    ink: list            # mip levels, uint8 (h, w, 8)
-    gfp: list            # mip levels, uint8 (h, w, 8)
-    curves: Curves
-    vessels: list
-    n_isv: int
-    melanophores: np.ndarray
-
-
-def _to_u8(a, top):
-    return np.clip(a * (255.0 / top), 0, 255).astype(np.uint8)
-
-
-INK_TOP = (1.4, 1.4, 1.2, 1.2, 1.1, 1.0, 1.0, 2.0)   # value stored as 255 in each ink channel
-
-
-def _mips(planes, tops, dtype):
-    levels = []
-    for lv in range(3):
-        if lv:
-            planes = [cv2.resize(p, (p.shape[1] // 2, p.shape[0] // 2), interpolation=cv2.INTER_AREA) for p in planes]
-        if dtype is np.int16:
-            levels.append(np.dstack([np.clip(p * t, -32767, 32767).astype(np.int16) for p, t in zip(planes, tops)]))
-        else:
-            levels.append(np.dstack([_to_u8(p, t) for p, t in zip(planes, tops)]))
-    return levels
-
-
-@lru_cache(maxsize=3)
-def get_atlas(seed: int) -> Atlas:
-    """Paint the larva for ``seed`` (about a second; kept for the last few animals)."""
-    p = Painter(seed)
+def paint_tissue(p: Painter) -> tuple[Curves, np.ndarray, np.ndarray]:
+    """Paint everything but the vessels -> (body curves, muscle borders, pigment cell positions)."""
     rng = p.rng
     c = make_curves(rng)
     som = somite_borders(rng)
     idx = np.interp(c.xs, som, np.arange(len(som)), left=-1.0, right=len(som) - 1.001)
-    f32 = lambda a: np.asarray(a, np.float32)
     t = p.t
     _paint_fin(p.pm, p.tan, c.dorsal, c.ventral, c.axis, c.fin_top, c.fin_bottom, t["fine"], t["mid"], t["cloud"], t["fibre"])
     _paint_trunk(p.pn, p.pm, p.pf, p.tan, p.xan, c.dorsal, c.ventral, c.axis, c.noto, c.cord, c.belly, idx,
@@ -951,57 +733,4 @@ def get_atlas(seed: int) -> Atlas:
     for ox, oy, r in ((OTIC[0] - 7.5, OTIC[1] + 5.2, 2.3), (OTIC[0] + 6.5, OTIC[1] + 3.6, 3.5)):
         p.blob(p.pn, ox, oy, r * 1.08, r * 0.95, rng.uniform(0, 180), 5.0, 0.05, 0.5)
         p.blob(p.tan, ox, oy, r * 1.0, r * 0.9, 0, 0.35, 0.05)
-
-    # Unresolved refraction: gradient energy of the fine map that coarser views cannot show
-    phi = [f32(p.pn), f32(p.pm), f32(p.pf)]
-    tot = phi[0] + phi[1] + phi[2]
-    gx, gy = cv2.Sobel(tot, cv2.CV_32F, 1, 0, scale=S / 8), cv2.Sobel(tot, cv2.CV_32F, 0, 1, scale=S / 8)
-    big = cv2.GaussianBlur(tot, (0, 0), 5.0)
-    bx, by = cv2.Sobel(big, cv2.CV_32F, 1, 0, scale=S / 8), cv2.Sobel(big, cv2.CV_32F, 0, 1, scale=S / 8)
-    rough = cv2.GaussianBlur((gx - bx) ** 2 + (gy - by) ** 2, (0, 0), 4.0)
-    scat = np.minimum(rough, 2.0)
-
-    vessels, n_isv = make_vessels(rng, c, som)
-    gfp = [np.zeros((H, W), np.float32) for _ in range(8)]
-    # The plexus is one connected cavity with pillars of tissue in it, so its tubes are merged first
-    x0, y0, x1, y1 = W, H, 0, 0
-    for v in vessels:
-        if v.name.startswith("cvp") and v.amp > 0.0:
-            b = tube_distance(p._q, p._along, np.asarray(v.pts, np.float64), X0, Y0, S)
-            x0, y0, x1, y1 = min(x0, b[0]), min(y0, b[1]), max(x1, b[2]), max(y1, b[3])
-    _paint_vessel(gfp[1], p._q, p._along, 0.62, 0.40, 1.0, t["fine"], t["cloud"], -1, False, gfp[ISV_ID], gfp[ISV_F], x0, y0, x1, y1)
-    for k, v in enumerate(vessels):
-        if v.amp <= 0.0 or v.name.startswith("cvp"):
-            continue
-        layer = 0 if v.z > 12 else (1 if v.z > -12 else 2)
-        box = tube_distance(p._q, p._along, np.asarray(v.pts, np.float64), X0, Y0, S)
-        _paint_vessel(gfp[layer], p._q, p._along, v.amp, min(0.85, 0.62 / v.pts[:, 2].mean()), float(k + 1), t["fine"], t["cloud"],
-                      v.isv, v.next == ("vein",), gfp[ISV_ID + 2 * (layer == 2)], gfp[ISV_F + 2 * (layer == 2)], *box)
-        # endothelial nuclei bulge out of the wall and are the brightest spots of the vessel
-        length = np.hypot(*np.diff(v.pts[:, :2], axis=0).T).sum()
-        for _ in range(int(length / 9.0) if v.isv < 0 else rng.integers(1, 3)):
-            i = int(rng.integers(2, max(3, len(v.pts) - 2)))
-            d = v.pts[min(i + 1, len(v.pts) - 1), :2] - v.pts[i - 1, :2]
-            off = rng.choice([-1, 1]) * v.pts[i, 2] * 0.75
-            nn = np.array([-d[1], d[0]]) / (np.hypot(*d) + 1e-9)
-            p.blob(gfp[layer], v.pts[i, 0] + nn[0] * off, v.pts[i, 1] + nn[1] * off, 1.5, 0.75, np.degrees(np.arctan2(d[1], d[0])), 0.42 * v.amp, 0.05)
-    # Which segmental vessel a pixel belongs to, with a margin so that a retracting vessel leaves nothing behind
-    for q in (ISV_ID, ISV_ID + 2):
-        for _ in range(3):
-            wide, empty = cv2.dilate(gfp[q], np.ones((3, 3), np.uint8)), gfp[q] == 0
-            gfp[q + 1] = np.where(empty, cv2.dilate(gfp[q + 1], np.ones((3, 3), np.uint8)), gfp[q + 1])
-            gfp[q] = np.where(empty, wide, gfp[q])
-    # Autofluorescence: yolk above all, a little from skin, gut and pigment cells
-    auto = 0.42 * p.yolk + 0.17 * p.tan + 0.10 * p.xan + 0.05 * (p.dark > 0.3)
-    auto *= 1.0 - 0.55 * np.clip(p.mel, 0, 1)
-    levels = []
-    planes = gfp[:3] + [auto]
-    for lv in range(3):
-        k = 1 << lv
-        if lv:
-            planes = [cv2.resize(q, (q.shape[1] // 2, q.shape[0] // 2), interpolation=cv2.INTER_AREA) for q in planes]
-        levels.append(np.dstack([_to_u8(q, 1.6) for q in planes[:3]] + [_to_u8(planes[3], 1.0)]
-                                + [f(gfp[q + i][k // 2::k, k // 2::k]) for q in (ISV_ID, ISV_ID + 2) for i, f in enumerate((lambda a: a.astype(np.uint8), lambda a: _to_u8(a, 1.0)))]))
-
-    ink = [p.tan, p.yolk, p.mel, p.melf, p.dark, p.irid, p.xan, scat]
-    return Atlas(_mips(phi, (PHI_SCALE,) * 3, np.int16), _mips(ink, INK_TOP, np.uint8), levels, c, vessels, n_isv, spots)
+    return c, som, spots

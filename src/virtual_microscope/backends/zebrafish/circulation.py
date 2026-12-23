@@ -63,24 +63,8 @@ class Circulation:
         self.exits = np.array(rows, float).reshape(-1, 3)
         self.exit0 = np.array(self.exit0, np.int64)
         # Side branches passed on the way: (parent, position, branch vessel, probability)
-        side = []
-        aorta, dlav, vein = names["aorta"], names["dlav"], names["vein"]
-        for i, v in enumerate(vessels):
-            if v.speed <= 0:
-                continue
-            if v.isv >= 0:
-                parent, prob = (aorta, 0.035) if v.next == ("dlav",) else (dlav, 0.35)
-                side.append((parent, nearest(parent, *v.pts[0, :2]), i, prob))
-            elif v.name.startswith("cvp_lane"):
-                side.append((vein, nearest(vein, *v.pts[0, :2]), i, 0.05))
-            elif v.name == "siv":
-                side.append((aorta, nearest(aorta, *v.pts[0, :2]), i, 0.03))
-            elif v.name == "siv2":
-                side.append((names["siv"], nearest(names["siv"], *v.pts[0, :2]), i, 0.30))
-            elif v.name == "jaw":
-                side.append((names["arch3"], nearest(names["arch3"], *v.pts[0, :2]), i, 0.12))
-            elif v.name.startswith("cta"):
-                side.append((names["bca"], nearest(names["bca"], *v.pts[0, :2]), i, 0.25))
+        side = [(names[v.source[0]], nearest(names[v.source[0]], *v.pts[0, :2]), i, v.source[1])
+                for i, v in enumerate(vessels) if v.speed > 0 and v.source]
         self.side = np.array(sorted(side), float).reshape(-1, 4)
 
         n = int(n_cells)

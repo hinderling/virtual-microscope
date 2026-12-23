@@ -85,6 +85,30 @@ def test_vessels_join_end_to_end():
             assert np.hypot(*(entry - v.pts[-1, :2])) < 9.0, f"{v.name} -> {b.vessels[t].name}"
 
 
+@pytest.mark.parametrize("seed", [1, 42])
+def test_painted_vessels_form_a_network_without_loose_ends(seed):
+    vessels = create_sim(seed=seed)._atlas.vessels
+    loose = []
+    for v in vessels:
+        others = np.vstack([w.pts[:, :2] for w in vessels if w is not v])
+        if v.amp > 0:
+            loose += [v.name for end in (v.pts[0], v.pts[-1]) if np.hypot(*(others - end[:2]).T).min() > 4.0]
+    assert set(loose) <= {"sprout", "sivf"}      # one growing tip, and the shadow of the far yolk vessels
+
+
+def test_missing_segmental_vessels_leave_the_dorsal_vessel_whole():
+    sim = create_sim(seed=5)
+    line = next(v for v in sim._atlas.vessels if v.name == "dlav").pts
+    before = _snap(sim, 1, 20, (450, 240)).astype(float)
+    sim._isv_growth[:] = sim._isv_now[:] = 0.0
+    after = _snap(sim, 1, 20, (450, 240)).astype(float)
+    x, y = ((line[:, 0] - (450 - 128)) * 2).astype(int), ((line[:, 1] - (240 - 128)) * 2).astype(int)
+    seen = (x > 10) & (x < 500)
+    ridge = [np.array([im[b - 5:b + 6, a].max() for a, b in zip(x[seen], y[seen])]) for im in (before, after)]
+    assert ridge[1].min() > 0.4 * np.median(ridge[0])
+    assert after.sum() < before.sum()
+
+
 @pytest.mark.parametrize("dt", [0.1, 1.0])
 def test_behaviour_per_second_does_not_depend_on_the_step(dt):
     fine, coarse = create_sim(seed=7), create_sim(seed=7)

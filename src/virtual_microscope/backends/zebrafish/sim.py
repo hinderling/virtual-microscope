@@ -26,8 +26,9 @@ import numpy as np
 
 from virtual_microscope.backends.zebrafish import optics as op
 from virtual_microscope.backends.zebrafish.anatomy import (
-    EYE, INK_TOP, SWIM_BLADDER, Z_FAR, Z_MID, Z_NEAR, get_atlas,
+    EYE, SWIM_BLADDER, Z_FAR, Z_MID, Z_NEAR,
 )
+from virtual_microscope.backends.zebrafish.atlas import INK_TOP, get_atlas
 from virtual_microscope.backends.zebrafish.circulation import FLOW_WAVE, Circulation, splat_cells
 from virtual_microscope.backends.zebrafish.heart import CENTRE, NTH, Z_HEART, Heart, atrial_squeeze, paint_heart, ventricular_squeeze
 from virtual_microscope.backends.zebrafish.textures import tiles
@@ -421,12 +422,13 @@ class ZebrafishSim(SimBase):
         gm *= 1.0 - 0.34 * np.minimum(cells_m, 1.0)
         na = {10: 0.16, 20: 0.26, 40: 0.40, 100: 0.55}.get(int(self.current_objectiv), 0.3)
         psf = 0.25 + 0.10 * s
-        b = lambda a, zz: fast_blur(a, float(np.hypot(psf, self._blur_px(zz, na, s))))
-        sig = b(gn, 26.0) + b(gm, Z_MID) + b(gf, -26.0) + b(endo, Z_HEART) * np.float32(0.75)
-        # Light scattered in 300 um of tissue surrounds every vessel with a veil
-        veil = fast_blur(sig, 7.0 * s)
+        # tissue on top of a vessel scatters its light, whatever the focus: ``soft`` world units
+        b = lambda a, zz, soft: fast_blur(a, float(np.sqrt(psf**2 + self._blur_px(zz, na, s) ** 2 + (soft * s) ** 2)))
+        sig = b(gn, 26.0, 0.0) + b(gm, Z_MID, 0.34) + b(gf, -26.0, 1.0) + b(endo, Z_HEART, 0.0) * np.float32(0.75)
+        # Widefield: light from other depths and scattered light surround the vessels with haze
+        halo, veil = fast_blur(sig, 2.6 * s), fast_blur(sig, 11.0 * s)
         tissue = fast_blur(auto, float(np.hypot(0.8 * s, self._blur_px(Z_MID, na, s))))
-        return sig * np.float32(225.0) + veil * np.float32(60.0) + tissue * np.float32(34.0) + np.float32(5.0)
+        return sig * np.float32(205.0) + halo * np.float32(70.0) + veil * np.float32(125.0) + tissue * np.float32(46.0) + np.float32(5.0)
 
     def _render_mcherry(self) -> np.ndarray:
         """Heart muscle on a nearly black background."""
