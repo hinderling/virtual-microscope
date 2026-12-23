@@ -184,7 +184,9 @@ def paint_layer(i0, i1, x0, y0, px, world, band, fine, lab, sec, dep, nuc, cells
                 bundle = _ramp(_tile(tile2, a / 26.0, b / 5.0 + seed), -1.4, 0.6)
                 cover = q[6] * bundle * _ramp(d, 0.6, 3.2) * (1.0 - 0.9 * inside)
                 shift = 0.55 * _tile(tile2, a / 40.0 + seed, b / 7.0)
-                z = math.cos(6.2831853 * a / q[7] + shift)
+                # A row of sarcomeres runs out and picks up again further along
+                run = _ramp(_tile(tile1, a / 11.0, b / 6.0 + seed), -1.3, 1.0)
+                z = run * math.cos(6.2831853 * a / q[7] + shift)
                 opd_v = (body + 0.16 * around
                          + cover * (0.07 * fine * streak + 0.125 * band * z * (0.6 + 0.4 * _ramp(streak, -0.5, 1.0)))
                          + 0.045 * fine * grain)
@@ -195,7 +197,7 @@ def paint_layer(i0, i1, x0, y0, px, world, band, fine, lab, sec, dep, nuc, cells
                 # Cytosolic dye: the cell is a wedge, thin at the rim, piled up around the
                 # nucleus, and kept out of the nucleus and the myofibrils themselves.
                 soft = _ramp(nd, -1.3, 1.5)
-                dens = body / 0.92 * (1.0 - 0.45 * soft) * (1.0 - 0.40 * math.exp(-d / 2.2))
+                dens = body / 0.92 * (1.0 - 0.45 * soft) * (1.0 - 0.33 * math.exp(-d / 1.4))
                 dens *= 1.0 + 0.16 * lump + cover * (0.12 * fine * streak - 0.115 * band * z) \
                     + 0.10 * fine * grain
                 dens += 0.22 * around * (1.0 - soft)

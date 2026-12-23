@@ -687,7 +687,11 @@ def build_tissue(n_cells: int, world: float, seed: int) -> dict:
     cells["thickness"] = np.where(is_cm, 0.92 * np.exp(rng.normal(0.0, 0.13, n) + 0.13 * cl),
                                   0.60 * np.exp(rng.normal(0.0, 0.2, n)))
     cells["strength"] = np.where(is_cm, np.exp(rng.normal(0.0, 0.42, n) + 0.35 * cl), 0.0)
-    cells["fibrils"] = np.where(is_cm, np.clip(rng.normal(0.72, 0.3, n), 0.12, 1.3), 0.0)
+    # Only part of a culture is well striated: many cells never get their myofibrils
+    # into register, and those stay smooth even at 100x.
+    mature = rng.random(n) < 0.55
+    cells["fibrils"] = np.where(is_cm, np.where(mature, np.clip(rng.normal(0.85, 0.25, n), 0.3, 1.3),
+                                                np.clip(rng.normal(0.18, 0.12, n), 0.0, 0.45)), 0.0)
     cells["sarcomere"] = rng.normal(1.92, 0.06, n)
     cells["expression"] = np.where(is_cm, np.exp(rng.normal(0.0, 0.27, n)),
                                    0.34 * np.exp(rng.normal(0.0, 0.35, n)))

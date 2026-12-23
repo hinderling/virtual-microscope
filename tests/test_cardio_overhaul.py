@@ -84,11 +84,15 @@ def test_wave_travels_across_the_dish_and_sweeps_every_coupled_cell():
     assert (first < 0).mean() < 0.02, "part of the coupled layer never activates"
     spread = (first.max() - first.min()) * 0.01
     assert 0.08 < spread < 0.8, f"activation spread {spread:.3f} s is not a travelling wave"
-    # The pacemaker end goes first, the far side last
-    pm = sim.centers[sim._pacemaker_cells].mean(0)
-    d = np.hypot(*(sim.centers[cm] - pm).T)
+    # Whichever cell goes first -- the pacemaker, or a leaky cell that beat it to it --
+    # the rest follow in order of their distance from it, the far side last.
     good = first >= 0
-    assert np.corrcoef(d[good], first[good])[0, 1] > 0.6
+    pos = sim.centers[cm][good]
+    src = pos[np.argmin(first[good])]
+    w = sim.width
+    d = np.hypot((pos[:, 0] - src[0] + w / 2) % w - w / 2,
+                 (pos[:, 1] - src[1] + w / 2) % w - w / 2)
+    assert np.corrcoef(d, first[good])[0, 1] > 0.7
 
 
 def test_beat_to_beat_variation_without_any_jump():

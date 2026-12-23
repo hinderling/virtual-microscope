@@ -640,7 +640,7 @@ class CardioSim(SimBase):
         render.spread_value(view.lab, lut, glow)
         # Calcium diffuses through the junctions, so the step from cell to cell is
         # smooth over a few micrometres instead of a stained-glass edge
-        cv2.GaussianBlur(glow, (0, 0), max(0.6, 2.6 / px), dst=glow)
+        cv2.GaussianBlur(glow, (0, 0), max(0.6, 1.8 / px), dst=glow)
         glow *= view.dye
         if self._waves:
             w = np.array([(c + 1, a, self._time - t0, size, self._state[c, phys.CA])
@@ -664,7 +664,7 @@ class CardioSim(SimBase):
         self._splat("dirt", self._tissue["dirt"][0], sig, x0, y0, px, mag, dz, amount=0.16,
                     loose=True, jiggle=0.8, blur=0.8)
         # Widefield: light from above and below the focal plane washes over the frame
-        sig = 0.80 * sig + 0.26 * fast_blur(sig, 9.0 / px)
+        sig = 0.84 * sig + 0.20 * fast_blur(sig, 9.0 / px)
         return 205.0 * sig / (1.0 + 0.30 * sig)
 
     def _cx43_photons(self) -> np.ndarray:
