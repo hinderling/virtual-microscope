@@ -2,9 +2,9 @@
 
 4 pure-microscopy 512x512 RGB frames highlighting the multi-well optoFGFR +
 ERK-KTR translocation biosensor workflow (zero text or synthetic overlays):
-  1. Phase contrast — crawling cells with thin grey lamellipodia, dark thick
-     bodies, drawn-out tails, nuclei with nucleoli, perinuclear granules, and
-     the odd detached cell shining bright.
+  1. Phase contrast — islands of crawling cells with thin pale lamellipodia,
+     shared borders, nuclei with nucleoli, perinuclear organelles, debris, and
+     dividing or dying cells shining bright.
   2. Two-color epifluorescence — plasma-membrane optoFGFR-mVenus (yellow-green,
      polarized lacy Golgi + sub-micron endocytic vesicles) + H2B-miRFP670
      chromatin nuclei (magenta with nucleolar exclusion voids).
@@ -92,7 +92,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     """Return 4 pure-microscopy 512x512 RGB showcase frames for erk_ktr."""
     from virtual_microscope.backends.erk_ktr import create_sim
 
-    sim = create_sim(n_cells=32, well_size=1024.0, n_wells=1, base_radius=23.0, seed=seed + 7)
+    sim = create_sim(n_cells=40, well_size=1024.0, n_wells=1, base_radius=22.0, seed=seed + 7)
 
     # Brief settle so focal-adhesion crawl dynamics look natural
     for _ in range(40):

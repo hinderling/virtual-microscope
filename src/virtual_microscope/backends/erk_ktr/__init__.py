@@ -2,10 +2,12 @@
 
 BACKEND_INFO = {
     "description": (
-        "Simulates a multi-well culture of crawling cells expressing the optoFGFR "
-        "optogenetic actuator (mVenus), an ERK-KTR nuclear-to-cytosolic "
-        "translocation biosensor (mScarlet3), and an H2B nuclear marker (miRFP670), "
-        "with a projected CyanStim SLM light path for closed-loop feedback control."
+        "Simulates a multi-well culture of crawling epithelial-like cells expressing "
+        "the optoFGFR optogenetic actuator (mVenus), an ERK-KTR nuclear-to-cytosolic "
+        "translocation biosensor (mScarlet3), and an H2B nuclear marker (miRFP670). "
+        "Cells form islands with shared, curved borders, divide, die, and pass ERK "
+        "pulses on to their neighbours. A projected CyanStim SLM light path allows "
+        "closed-loop feedback control."
     ),
     "channels": ["phase-contrast", "miRFP", "mVenus", "mScarlet", "CyanStim"],
     "continuous": True,
@@ -15,14 +17,19 @@ BACKEND_INFO = {
     "instrument_class": "compound_microscope",
     "experiment_guide": (
         "Cells crawl inside rounded-square wells: thin lamellipodia protrude and "
-        "ruffle, adhesions stay fixed on the substrate, tails stretch, detach and "
-        "leave retraction fibres, and contact makes cells turn away. Segment nuclei in miRFP (H2B-miRFP670), read out "
-        "pathway activity via the cytoplasm-to-nucleus (C/N) ratio of ERK-KTR "
-        "in mScarlet (bright nuclei when resting, exporting to the cytoplasm "
-        "after stimulation), inspect optoFGFR expression in mVenus, and deliver "
-        "spatially patterned blue light pulses through the SLM in the CyanStim "
-        "channel. Use sim.well_positions to visit multiple wells and "
-        "sim.slm_affine for DMD calibration exercises."
+        "ruffle, adhesions stay fixed on the substrate, tails stretch, detach and leave "
+        "retraction fibres. Neighbours press against each other, stick together and "
+        "part again. Watch for mitoses (rounding up, metaphase plate, furrow, midbody) "
+        "and apoptoses (blebbing, nuclear fragments, a corpse that floats off): a dying "
+        "cell sets off a wave of ERK activity in the cells around it. Segment nuclei in "
+        "miRFP (H2B-miRFP670), read out pathway activity via the cytoplasm-to-nucleus "
+        "(C/N) ratio of ERK-KTR in mScarlet (bright nuclei when resting, exporting to "
+        "the cytoplasm after stimulation), inspect optoFGFR expression in mVenus, and "
+        "deliver spatially patterned blue light pulses through the SLM in the CyanStim "
+        "channel. Use turnover=0 for a quiet culture without divisions, deaths and "
+        "spontaneous pulses, sim.lineage and sim.cell_ids as ground truth for tracking, "
+        "sim.well_positions to visit multiple wells and sim.slm_affine for DMD "
+        "calibration exercises."
     ),
     "device_effects": {
         "SLM": (
@@ -33,10 +40,11 @@ BACKEND_INFO = {
         "NewExperiment": "Resets or recreates the cell population with a fresh deterministic seed",
     },
     "key_parameters": {
-        "n_cells": "Cell density per 10x field of view (default 20)",
+        "n_cells": "Cell density per 10x field of view (default 45)",
         "n_wells": "Number of wells or (nx, ny) grid (default 2)",
         "well_size": "Side length of each rounded-square well in um (default 2048)",
         "base_radius": "Mean cell radius in um (default 20)",
+        "turnover": "Pace of divisions, deaths and spontaneous ERK pulses (default 1, 0 = none)",
     },
 }
 

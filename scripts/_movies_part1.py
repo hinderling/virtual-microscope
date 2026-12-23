@@ -825,12 +825,13 @@ def _erk_ktr_lut(ktr: np.ndarray) -> np.ndarray:
 
 
 def movie_erk_ktr(seed: int = 0) -> list[np.ndarray]:
-    """OptoFGFR + ERK-KTR reversible translocation under targeted CyanStim SLM pulses."""
+    """Cells crawl, divide and die in phase contrast; then ERK-KTR leaves the nuclei where CyanStim
+    pulses from the SLM hit the field, and returns."""
     from virtual_microscope.backends.erk_ktr import create_sim
     from virtual_microscope.backends.erk_ktr.showcase import _tint_ktr
 
     stop_realtime_engine()
-    sim = create_sim(n_cells=32, well_size=1024.0, n_wells=1, base_radius=23.0, seed=seed + 7)
+    sim = create_sim(n_cells=40, well_size=1024.0, n_wells=1, base_radius=22.0, seed=seed + 7)
     for _ in range(40):
         sim.step(0.05)
 
@@ -852,7 +853,7 @@ def movie_erk_ktr(seed: int = 0) -> list[np.ndarray]:
                     sim.stimulate(None)
                 sim.step(0.05)
 
-        alpha_fluo = smoothstep(8, 18, i)
+        alpha_fluo = smoothstep(16, 26, i)
         if alpha_fluo <= 0.0:
             sim.mode = 0
             bf = sim.snap_frame(exposure=52.0)
