@@ -4,21 +4,17 @@ from __future__ import annotations
 
 import numpy as np
 
-from virtual_microscope._showcase_utils import (
-    apply_cmap,
-    snap_channel,
-    to_gray,
-)
+from virtual_microscope._showcase_utils import snap_channel, to_gray
 
 
 def _colorize_calcium(img: np.ndarray) -> np.ndarray:
-    """Map GCaMP / YC3.6 Ca2+ fluorescence to green without clipping tip peaks.
+    """Map GCaMP Ca2+ fluorescence to green without clipping tip peaks.
 
     Uses full dynamic range (99.98th percentile) so bright tip-focused Ca2+
     domes clearly stand out against the translucent granular shank.
     """
     gray = to_gray(img).astype(np.float32)
-    lo = float(np.percentile(gray, 2.0))
+    lo = float(np.percentile(gray, 50.0)) + 4.0      # above the camera noise of the empty field
     hi = float(max(np.percentile(gray, 99.98), lo + 40.0))
     norm = np.clip((gray - lo) / (hi - lo), 0.0, 1.0)
     # Slight gamma lift keeps granular shank visible while blazing bright at tips
@@ -42,37 +38,35 @@ def _merge_bf_fluo(bf_rgb: np.ndarray, fluo_rgb: np.ndarray) -> np.ndarray:
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     """Return 4 visually compelling 512x512 RGB images of the pollen_tube backend.
 
-    1. Brightfield / phase-contrast — germinating pollen grains & growing tubes
-    2. Tip-focused Ca2+ fluorescence (GCaMP / YC3.6, green) at same timepoint
-    3. Growth progression — elongated pollen tubes with callose plugs (later t)
-    4. Composite — brightfield + tip-focused Ca2+ fluorescence merge
+    1. 10x brightfield: grains and growing tubes
+    2. Tip-focused Ca2+ fluorescence of the same moment (green)
+    3. 40x brightfield: clear zone, streaming organelles and nuclei behind one tip
+    4. Later, 10x composite: brightfield + Ca2+
     """
     from virtual_microscope.backends.pollen_tube import create_sim
 
     sim = create_sim(n_tubes=10, seed=seed)
     sim.auto_step = False  # decouple imaging from simulation stepping
-
-    # Grow to mid-germination stage
-    for _ in range(75):
+    for _ in range(22):
         sim.step(dt=1.0)
 
-    # 1 — True-color Brightfield
-    bf_early = snap_channel(sim, mode=0, exposure=50.0)
-    img1 = bf_early if bf_early.ndim == 3 else apply_cmap(bf_early, "gray", stretch=False)
+    img1 = snap_channel(sim, mode=0).copy()
+    img2 = _colorize_calcium(snap_channel(sim, mode=1))
 
-    # 2 — Tip-focused Ca2+ fluorescence (green)
-    ca_early = snap_channel(sim, mode=1, exposure=95.0)
-    img2 = _colorize_calcium(ca_early)
+    # the tip that lies closest to the middle of the field
+    truth = sim.get_ground_truth()
+    tips = np.array(truth["tip_positions"])
+    far = np.hypot(*(tips - 256.0).T) + 1e3 * (np.array(truth["arc_lengths_px"]) < 50.0)
+    i = int(np.argmin(far))
+    back = 32.0 * np.array([np.cos(truth["headings_rad"][i]), np.sin(truth["headings_rad"][i])])
+    home = sim.camera_offset.copy()
+    sim.current_objectiv = 40
+    sim.camera_offset[:] = tips[i] - back - 256.0
+    img3 = snap_channel(sim, mode=0).copy()
+    sim.current_objectiv = 10
+    sim.camera_offset[:] = home
 
-    # 3 — Growth progression (advance further so tubes elongate & form callose plugs)
-    for _ in range(95):
+    for _ in range(60):
         sim.step(dt=1.0)
-    bf_late = snap_channel(sim, mode=0, exposure=50.0)
-    img3 = bf_late if bf_late.ndim == 3 else apply_cmap(bf_late, "gray", stretch=False)
-
-    # 4 — Composite (brightfield + green tip-focused Ca2+ fluorescence)
-    ca_late = snap_channel(sim, mode=1, exposure=95.0)
-    ca_late_rgb = _colorize_calcium(ca_late)
-    img4 = _merge_bf_fluo(img3, ca_late_rgb)
-
+    img4 = _merge_bf_fluo(snap_channel(sim, mode=0), _colorize_calcium(snap_channel(sim, mode=1)))
     return [img1, img2, img3, img4]
