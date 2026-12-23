@@ -1633,13 +1633,14 @@ def _organelles_step(c, org, wide, ox, oy, h, rc):
         u, w = dx * xa + dy * ya, -dx * ya + dy * xa
         fu, fw = -u / 900.0, -w / 380.0
         # ... but not pressed against the nucleus
-        far = 2.2 * _step01((r - 0.5 * (c[NRX] + c[NRY]) * c[NSC] - 1.0) / 9.0)
+        young = (1.0 - c[GROWN]) * (1.0 - c[ROUND])
+        far = 2.2 * _step01((r - 0.5 * (c[NRX] + c[NRY]) * c[NSC] - 1.0) / 9.0) * (1.0 - 0.9 * min(1.6 * young, 1.0))
         vx += (fu * xa - fw * ya) * far
         vy += (fu * ya + fw * xa) * far
         # A spreading cell takes its cytoplasm along
-        vx += dx * 0.10 * (1.0 - c[GROWN]) * (1.0 - c[ROUND])
-        vy += dy * 0.10 * (1.0 - c[GROWN]) * (1.0 - c[ROUND])
-        rim = 0.80 - 0.45 * (1.0 - c[GROWN]) * (1.0 - c[ROUND])     # a young cell has no bare margin yet
+        vx += dx * 0.22 * young
+        vy += dy * 0.22 * young
+        rim = 0.80 - 0.45 * young     # a young cell has no bare margin yet
         if v < rim:
             g = math.hypot(gx, gy) + 1e-6
             press = (rim - v) * (2.2 + 9.0 * c[ROUND])

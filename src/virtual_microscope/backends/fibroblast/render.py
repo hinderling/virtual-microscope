@@ -875,6 +875,8 @@ class CellView:
         if net.max() < 0.015:
             return img
         k = (len(self.ex) - 1) // n
+        for _ in range(2):                  # filaments branch sideways too: no steps along the edge
+            net = 0.25 * (np.roll(net, 1, 0) + np.roll(net, -1, 0)) + 0.5 * net
         ring = np.append(np.arange(n), 0)
         # Below ~0.5 um per pixel the filaments are not resolved
         lamellipodium(img, self.ex[::k].copy(), self.ey[::k].copy(), net[ring], float(self.c[K.FLOW]), *cu.grain, *self.org, self.scale,
