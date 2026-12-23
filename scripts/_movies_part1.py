@@ -333,86 +333,34 @@ def movie_cleavage_furrow(seed: int = 0) -> list[np.ndarray]:
 # ── 7. colony_counter ────────────────────────────────────────────────────────
 
 def movie_colony_counter(seed: int = 0) -> list[np.ndarray]:
-    """Cinematic agar plate tour: LB spread -> blue-white X-gal 2x zoom -> GFP GelDoc."""
+    """Time-lapse of growing agar plates: blue-white screen (with a close look at
+    colonies that meet), a mouldy LB plate, and GFP colonies under blue light."""
     from virtual_microscope.backends.colony_counter import create_sim
 
     stop_realtime_engine()
-    sim_lb = create_sim(
-        n_colonies=110,
-        plate_type="spread",
-        colony_size_range=(4, 15),
-        satellite_fraction=0.06,
-        seed=seed,
-    )
-    img_lb = to_rgb_gray(snap_mode(sim_lb, mode=0, exposure=50.0, intensity=1.0))
-
-    sim_bw = create_sim(
-        n_colonies=110,
-        plate_type="spread",
-        colony_size_range=(4, 15),
-        satellite_fraction=0.05,
-        staining="blue-white",
-        blue_fraction=0.38,
-        seed=seed + 1,
-    )
-    img_bw = to_rgb_gray(snap_mode(sim_bw, mode=0, exposure=50.0, intensity=1.0))
-
-    sim_gfp = create_sim(
-        n_colonies=130,
-        plate_type="spread",
-        colony_size_range=(3.5, 14),
-        satellite_fraction=0.05,
-        staining="gfp",
-        seed=seed + 2,
-    )
-    img_gfp = to_rgb_gray(snap_mode(sim_gfp, mode=2, exposure=50.0, intensity=1.0))
-
-    del sim_lb, sim_bw, sim_gfp
-
-    n_frames = 96
+    plates = [
+        # (parameters, mode, frames, time units per frame, zoom target)
+        (dict(n_colonies=130, staining="blue-white", blue_fraction=0.38, satellite_fraction=0.05, seed=seed + 1),
+         0, 46, 2.6, (2.0, 330.0, 200.0)),
+        (dict(n_colonies=150, seed=seed + 15), 0, 34, 6.5, (1.35, 226.0, 296.0)),
+        (dict(n_colonies=150, staining="gfp", seed=seed + 2), 2, 34, 2.6, (1.25, 230.0, 285.0)),
+    ]
+    fade = 8
     frames: list[np.ndarray] = []
-    for i in range(n_frames):
-        if i < 18:
-            # LB agar whole-plate gentle push-in
-            t = smoothstep(0, 18, i)
-            fr = _zoom_pan(img_lb, zoom=1.0 + 0.08 * t, cx=256.0, cy=256.0)
-        elif i < 28:
-            # Seamless cross-fade LB -> whole-plate blue-white X-gal plate (continuous zoom)
-            a = smoothstep(18, 28, i)
-            t_lb = 0.08 + 0.02 * a
-            lb_f = _zoom_pan(img_lb, zoom=1.0 + t_lb, cx=256.0, cy=256.0)
-            bw_f = _zoom_pan(img_bw, zoom=1.0 + 0.04 * a, cx=256.0 - 2.0 * a, cy=256.0 + 1.5 * a)
-            fr = crossfade(lb_f, bw_f, a)
-        elif i < 68:
-            # Smooth continuous 2.15x zoom-in onto glossy turquoise & cream colonies, glide, ease out
-            if i < 47:
-                t = smoothstep(28, 47, i)
-                z = 1.04 + 1.11 * t
-                cx = 254.0 - 16.0 * t
-                cy = 257.5 + 12.5 * t
-            elif i < 57:
-                t = smoothstep(47, 57, i)
-                z = 2.15
-                cx = 238.0 + 28.0 * t
-                cy = 270.0 - 20.0 * t
+    for kw, mode, n, dt, (zoom, cx, cy) in plates:
+        sim = create_sim(**kw)
+        start = len(frames)
+        for i in range(n):
+            t = smoothstep(n * 0.35, n * 0.85, i)
+            img = to_rgb_gray(snap_mode(sim, mode=mode, exposure=50.0, intensity=1.0))
+            img = _zoom_pan(img, zoom=1.0 + (zoom - 1.0) * t, cx=256.0 + (cx - 256.0) * t, cy=256.0 + (cy - 256.0) * t)
+            if start and i < fade:                   # overlaps the end of the previous plate
+                k = start - fade + i
+                frames[k] = crossfade(frames[k], img, smoothstep(0, fade - 1, i))
             else:
-                t = smoothstep(57, 68, i)
-                z = 2.15 - 1.15 * t
-                cx = 266.0 - 10.0 * t
-                cy = 250.0 + 6.0 * t
-            fr = _zoom_pan(img_bw, zoom=z, cx=cx, cy=cy)
-        elif i < 77:
-            # Cross-fade blue-white plate -> glowing emerald GelDoc GFP plate
-            a = smoothstep(68, 77, i)
-            gfp_f = _zoom_pan(img_gfp, zoom=1.0 + 0.03 * a, cx=256.0 + 2.0 * a, cy=256.0 - 1.5 * a)
-            fr = crossfade(img_bw, gfp_f, a)
-        else:
-            # Glowing GFP plate gentle push-in
-            t = smoothstep(77, n_frames - 1, i)
-            fr = _zoom_pan(img_gfp, zoom=1.03 + 0.12 * t, cx=258.0 + 10.0 * t, cy=254.5 - 6.5 * t)
-
-        frames.append(fr)
-
+                frames.append(img)
+            sim.step(dt)
+        del sim
     return frames
 
 
