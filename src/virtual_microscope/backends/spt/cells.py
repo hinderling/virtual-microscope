@@ -388,44 +388,63 @@ class CellField:
         self.haze[[k == "round" for k in kinds]] *= 1.3
 
 
-def noise_tiles(seed: int) -> tuple[np.ndarray, np.ndarray]:
-    """Building blocks of slowly churning texture on a periodic 64 µm tile (0.125 µm per pixel).
-
-    Returns (cos, sin) stacks for three spatial scales: cos[b]*cos(wt) + sin[b]*sin(wt) changes
-    everywhere at once but with a different phase at every place, so patches form and dissolve on
-    the spot instead of the whole pattern sliding or breathing.
-    """
-    rng = np.random.default_rng([seed, 37])
-    cs, sn = [], []
-    for sigma_um in (2.4, 0.75, 0.26):
-        g = [gaussian_filter(rng.standard_normal((512, 512)), sigma_um / 0.125, mode="wrap") for _ in range(2)]
-        g = [a / a.std() for a in g]
-        cs.append(g[0])
-        sn.append(g[1])
-    return np.array(cs, np.float32), np.array(sn, np.float32)
-
-
 TILE_PER_UM = 8.0
 
 
-@njit(cache=True, nogil=True)
-def blend_tiles(cs, sn, t, periods, weights, patchy, out):
-    """Current state of the churning texture (unit-ish variance).
+class ChurningTexture:
+    """Slowly changing texture on a periodic 64 µm tile (0.125 µm per pixel).
 
-    `patchy` > 0 adds sparse small tight contacts and dark lifted pockets on top of the soft shading,
-    as in the footprint of a real cell.
+    Each of its three spatial scales passes from one random pattern to the next, an unrelated one. While
+    it does so patches form and dissolve on the spot: nothing slides, breathes or ever comes back. The
+    state is a function of time alone, so it does not matter how often anybody looks.
     """
+
+    def __init__(self, seed: int) -> None:
+        self._seed = seed
+        rng = np.random.default_rng([seed, 37])
+        self._base = []
+        for sigma_um in (2.4, 0.75, 0.26):
+            g = gaussian_filter(rng.standard_normal((512, 512)), sigma_um * TILE_PER_UM, mode="wrap")
+            self._base.append((g / g.std()).astype(np.float32))
+        self._recent: dict[tuple[int, int], np.ndarray] = {}
+
+    def _pattern(self, scale: int, k: int) -> np.ndarray:
+        """k-th pattern of one scale: the base noise turned, mirrored and shifted at random."""
+        g = self._recent.pop((scale, k), None)
+        if g is None:
+            rng = np.random.default_rng([self._seed, 43, scale, k])
+            turns, mirror, dy, dx = rng.integers(0, (4, 2, 512, 512))
+            g = np.rot90(self._base[scale], turns)
+            g = np.ascontiguousarray(np.roll(g.T if mirror else g, (dy, dx), (0, 1)))
+        self._recent[(scale, k)] = g
+        if len(self._recent) > 12:
+            del self._recent[next(iter(self._recent))]
+        return g
+
+    def blend(self, t: float, turnover: tuple[float, ...], weights: tuple[float, ...], patchy: float, out: np.ndarray) -> None:
+        """Texture at time t; `turnover` is the time (s) each scale takes to become a new pattern."""
+        parts, amps = [], []
+        for scale, (tau, weight) in enumerate(zip(turnover, weights)):
+            u = t / tau + 1.0 + 0.37 * scale
+            k = int(u)
+            angle = 0.5 * np.pi * (u - k)      # cos/sin weights keep the contrast constant on the way
+            parts += [self._pattern(scale, k), self._pattern(scale, k + 1)]
+            amps += [weight * np.cos(angle), weight * np.sin(angle)]
+        _blend(*parts, np.array(amps, np.float32), 0.9 * weights[1], 1.1 * weights[2], patchy, out)
+
+
+@njit(cache=True, nogil=True)
+def _blend(c0, c1, m0, m1, f0, f1, amps, lim_m, lim_f, patchy, out):
+    """Mix the patterns; `patchy` > 0 adds sparse small tight contacts and dark lifted pockets on top of
+    the soft shading, as in the footprint of a real cell."""
     n = out.shape[0]
-    patchy = np.float32(patchy)
-    lim_m, lim_f = np.float32(0.9 * weights[1]), np.float32(1.1 * weights[2])
-    a0, b0 = np.float32(weights[0] * np.cos(6.2831853 * t / periods[0])), np.float32(weights[0] * np.sin(6.2831853 * t / periods[0]))
-    a1, b1 = np.float32(weights[1] * np.cos(6.2831853 * t / periods[1])), np.float32(weights[1] * np.sin(6.2831853 * t / periods[1]))
-    a2, b2 = np.float32(weights[2] * np.cos(6.2831853 * t / periods[2])), np.float32(weights[2] * np.sin(6.2831853 * t / periods[2]))
+    patchy, lim_m, lim_f = np.float32(patchy), np.float32(lim_m), np.float32(lim_f)
+    a0, a1, a2, a3, a4, a5 = amps
     for i in range(n):
         for j in range(n):
-            m = a1 * cs[1, i, j] + b1 * sn[1, i, j]
-            f = a2 * cs[2, i, j] + b2 * sn[2, i, j]
-            v = a0 * cs[0, i, j] + b0 * sn[0, i, j] + m + f
+            m = a2 * m0[i, j] + a3 * m1[i, j]
+            f = a4 * f0[i, j] + a5 * f1[i, j]
+            v = a0 * c0[i, j] + a1 * c1[i, j] + m + f
             if patchy > 0.0:
                 v += patchy * (max(f - lim_f, np.float32(0.0)) * np.float32(2.4) - max(-m - lim_m, np.float32(0.0)) * np.float32(1.6))
             out[i, j] = v

@@ -30,14 +30,13 @@ from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 from . import kernels as K
 from .cells import (
     CellField,
+    ChurningTexture,
     N_RUF,
     NT,
-    blend_tiles,
     cell_optical_path,
     edge_distance,
     microtubules,
     move_edge,
-    noise_tiles,
 )
 from .optics import OBJECTIVES, PSF, Camera, illumination_map
 
@@ -47,10 +46,10 @@ SLOW_TICKS = 10      # cell edges, filopodia, ... move every 0.1 s
 FAR_EVERY = 5        # cells other than the main one every 0.5 s
 TEXTURE_TICKS = 100  # molecules feel the slowly changing membrane-glass distance, updated every 1 s
 
-# Churning texture: (periods in s, weights) of its three spatial scales, and sparse patchiness.
+# Churning texture: (turnover in s, weight) of its three spatial scales, and sparse patchiness.
 _TEXTURE = {
-    "membrane": (np.array([210.0, 95.0, 41.0]), np.array([0.50, 0.55, 0.50]), 1.0),
-    "body": (np.array([150.0, 61.0, 41.0]), np.array([0.70, 0.42, 0.0]), 0.0),   # soft: out of focus
+    "membrane": ((80.0, 38.0, 18.0), (0.50, 0.55, 0.50), 1.0),
+    "body": ((60.0, 25.0, 18.0), (0.70, 0.42, 0.0), 0.0),   # soft: out of focus
 }
 
 
@@ -136,9 +135,9 @@ class SPTSim(SimBase):
 
         self._world_um = world_size * self.PX_SCALE
         self._cells = CellField(self._world_um, self._seed)
-        self._tiles = noise_tiles(self._seed)
+        self._churn = ChurningTexture(self._seed)
         self._tile = np.empty((512, 512), np.float32)       # membrane-glass distance felt by molecules
-        blend_tiles(*self._tiles, 0.0, *_TEXTURE["membrane"], self._tile)
+        self._churn.blend(0.0, *_TEXTURE["membrane"], self._tile)
         self._shown: dict[str, tuple[float, np.ndarray]] = {}   # the same texture, as last drawn
         self._tracks, self._track_len = microtubules(self._cells, 18, 96, self._seed)
         self._make_surface()
@@ -342,7 +341,7 @@ class SPTSim(SimBase):
             if self._tick % SLOW_TICKS == 0:
                 self._slow_step(0.1, everything=self._tick % (SLOW_TICKS * FAR_EVERY) == 0, dark=dark)
             if self._tick % TEXTURE_TICKS == 0:
-                blend_tiles(*self._tiles, self._tick * K.H, *_TEXTURE["membrane"], self._tile)
+                self._churn.blend(self._tick * K.H, *_TEXTURE["membrane"], self._tile)
         self._accumulate_z_drift(dt)
 
     def step_autonomous(self, dt: float = 0.1) -> None:
@@ -378,7 +377,7 @@ class SPTSim(SimBase):
         t, tile = self._shown.get(name, (-1e9, None))
         if abs(self._time - t) >= 0.1 - 1e-9:
             tile = np.empty((512, 512), np.float32) if tile is None else tile
-            blend_tiles(*self._tiles, self._time, *_TEXTURE[name], tile)
+            self._churn.blend(self._time, *_TEXTURE[name], tile)
             self._shown[name] = (self._time, tile)
         return tile
 
