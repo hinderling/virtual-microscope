@@ -26,7 +26,7 @@ BACKEND_INFO = {
         "that thin out and let go. Switch to phalloidin and follow single stress fibers: their "
         "ends stay on focal adhesions fixed to the glass while the cell moves over them, and "
         "fibers fade and are replaced rather than being carried along; after a turn the old set fades "
-        "while a new one forms along the new course. At 40x-100x the bright band at the front is the "
+        "while a new one forms along the new course. From 20x up, the bright ragged band at the front is the "
         "branched network: it drives the edge forward and thickens where a resting edge starts to move. DAPI shows nuclei with "
         "chromatin texture and dark nucleoli at different depths. A cell is always about to divide: "
         "follow the chromosomes in DAPI from rosette to plate to two sets, and count mitotic cells. "

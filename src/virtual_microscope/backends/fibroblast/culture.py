@@ -16,9 +16,10 @@ Everything that the microscope shows is derived from the state advanced here.
 * **Stress fibres** are strung between pegs: ventral and cap fibres between two, dorsal
   fibres between one and a transverse arc.  Arcs form behind the lamellipodium and flow
   rearwards.  A fibre never moves with the cell; when an anchor is lost it slackens, thins,
-  shortens and fades, while others assemble elsewhere.  Traction runs along the direction of
-  travel: fibres in line with it are loaded and last, others thin out and dissolve sooner.  In
-  return a well aligned set of fibres steadies the direction of travel.
+  shortens and fades, while others assemble elsewhere.  A map of tension, set by the free
+  flanks and the course of the cell, tells which way they run: along arms and tails, fanning
+  out towards the front.  Fibres in line with it are loaded and last, others thin out and
+  dissolve sooner.  In return the fibres and a slender shape steady the direction of travel.
 * **Nucleus, vesicles and mitochondria** are free bodies dragged along by the cytoplasm.
 * **Perturbations** only change rates: polymerisation, contractility, turnover, and which
   directions are favourable (cyclic strain destabilises adhesions pulled along its axis).
