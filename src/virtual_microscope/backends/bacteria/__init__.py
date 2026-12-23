@@ -2,14 +2,15 @@
 
 BACKEND_INFO = {
     "description": (
-        "Continuous open-boundary microfluidic chemostat simulation of rod-shaped "
-        "E. coli bacteria with smooth exponential elongation, septal pinching and "
-        "seamless division. Swimmers run in gentle curves and turn through each "
-        "tumble; in microcolonies growing rods push each other into aligned patches. "
-        "Surplus cells leave with the medium: swimmers drift out of the field, colony "
-        "cells peel off the rim and are carried away, while the rest keep dividing "
-        "indefinitely. Supports SLM optogenetic stimulation / phototaxis and "
-        "Temperature control."
+        "E. coli in a shallow flow chamber: microcolonies grow on the glass while swimmers "
+        "run and tumble at all heights above them. Every cell is an elastic rod that "
+        "elongates, pinches a septum and splits; neighbours push, bend and line each other "
+        "up, and crowded colonies buckle into a second layer. Swimmers land and found new "
+        "colonies, others let go and leave with the medium, now and then a cell bursts and "
+        "leaves an empty ghost, so the culture keeps dividing indefinitely. Phase contrast "
+        "and fluorescence are computed with wave optics from one 3D sample: halos, "
+        "defocus rings and floating debris follow the focus. Supports SLM stimulation / "
+        "phototaxis, antibiotic disks and Temperature control."
     ),
     "channels": ["phase-contrast", "GFP", "DAPI"],
     "continuous": True,
@@ -18,15 +19,14 @@ BACKEND_INFO = {
     "modality": "Phase-contrast + epifluorescence",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "Run long-horizon timelapses in continuous chemostat steady state: "
-        "bacteria grow, pinch septa, and divide indefinitely while peripheral "
-        "cells wash out across the open microfluidic boundary to maintain a "
-        "stable population density. Use phase-contrast (mode 0) for rod "
-        "morphology and septa, GFP (mode 1) for cytoplasmic reporter expression, "
-        "and DAPI (mode 2) for bi-lobed nucleoid segregation. Apply SLM masks "
-        "for localized attractant injection or phototaxis, and vary Temperature "
-        "(4°C cold arrest + filamentation, 37°C optimal rapid division, 42°C "
-        "heat shock) to probe growth kinetics."
+        "Run long timelapses in steady state: at 37°C the culture doubles about every "
+        "20 s, at the 20°C it starts with every minute. Use phase-contrast (mode 0) for rod "
+        "shape, septa and ghosts, GFP (mode 1) for the uneven expression of a cytoplasmic "
+        "reporter (easiest to segment), and DAPI (mode 2) to watch nucleoids separate "
+        "before division. Turn the focus to find swimmers above the glass. Apply SLM masks "
+        "for localized attractant injection or phototaxis. Vary Temperature: 4°C stops "
+        "division but not growth, so cells become long bent filaments that are cut back to "
+        "normal length after rewarming; 42°C slows everything down."
     ),
     "device_effects": {
         "SLM": (
@@ -41,8 +41,9 @@ BACKEND_INFO = {
         ),
     },
     "key_parameters": {
-        "n_cells": "Initial cell count (default 30)",
-        "world_size": "World size in pixels (default 512)",
+        "n_cells": "Initial cell count (default 200)",
+        "attached_fraction": "Share of cells that start in colonies on the glass, the rest swims (default 0.5)",
+        "world_size": "World size in µm (default 512)",
         "chemostat_mode": "Open-boundary microfluidic washout steady state (default True)",
     },
 }
@@ -53,7 +54,7 @@ from virtual_microscope.backends.bacteria.sim import BacteriaSim
 from virtual_microscope._init_standard import load_cfg
 
 
-def create_sim(n_cells=30, seed=42, world_size=512, internal_scale=4, **kwargs) -> BacteriaSim:
+def create_sim(n_cells=200, seed=42, world_size=512, internal_scale=4, **kwargs) -> BacteriaSim:
     """Create a bacteria simulation."""
     return BacteriaSim(
         world_size=world_size,
@@ -66,7 +67,7 @@ def create_sim(n_cells=30, seed=42, world_size=512, internal_scale=4, **kwargs) 
     )
 
 
-def setup_bacteria(n_cells=30, seed=42, world_size=512, internal_scale=4, **kwargs):
+def setup_bacteria(n_cells=200, seed=42, world_size=512, internal_scale=4, **kwargs):
     """Programmatic setup — .cfg is single source of truth for devices/channels."""
     sim = create_sim(
         n_cells=n_cells, seed=seed, world_size=world_size,

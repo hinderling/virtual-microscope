@@ -96,62 +96,37 @@ def _center_camera(sim, wx: float, wy: float) -> None:
 # ── 1. bacteria ──────────────────────────────────────────────────────────────
 
 def movie_bacteria(seed: int = 0) -> list[np.ndarray]:
-    """100x agarose-pad E. coli microcolonies growing & dividing into palisade rafts.
+    """E. coli at 100x: microcolonies divide, push and bend while swimmers pass above them.
 
-    Phase-contrast intro -> smooth cross-fade into multicolor Phase + GFP + DAPI
-    bi-lobed nucleoids composite as colonies keep elongating and dividing.
+    More than a generation at 37 °C. Phase contrast first, then a slow cross-fade into the
+    composite with GFP and DAPI nucleoids.
     """
     from virtual_microscope.backends.bacteria import create_sim
+    from virtual_microscope.backends.bacteria.showcase import composite
 
     stop_realtime_engine()
-    sim = create_sim(n_cells=30, seed=seed, world_size=512, internal_scale=4)
+    sim = create_sim(seed=seed)
     sim.auto_step = False
     sim.current_objectiv = 100
     sim._dof = sim._dof_table.get(100, 0.6)
-
-    cx0, cy0 = sim.width * 0.5, sim.height * 0.5
-    sim.seed_microcolonies(
-        centers=[
-            (cx0 - 9.0, cy0 - 7.0),
-            (cx0 + 13.0, cy0 + 9.0),
-            (cx0 - 14.0, cy0 + 15.0),
-            (cx0 + 15.0, cy0 - 15.0),
-            (cx0 + 1.0, cy0 + 19.0),
-        ],
-        growth_steps=88,
-        dt=1.0,
-        temperature=37.0,
-    )
     sim.state_devices["Temperature"] = {"label": "37.0"}
+    for _ in range(120):
+        sim.step(dt=0.1)
 
-    n_frames = 96
+    n_frames = 240
     frames: list[np.ndarray] = []
     for i in range(n_frames):
         if i > 0:
-            sim.step(dt=0.5)  # about two generations in the clip
-
-        bf = snap_mode(sim, mode=0, exposure=50.0, intensity=1.0)
-        bf_rgb = to_rgb_gray(bf)
-
-        alpha = smoothstep(30, 50, i)
+            sim.step(dt=0.12)
+        phase = snap_mode(sim, mode=0, exposure=50.0, intensity=1.0)
+        gray = to_rgb_gray(phase)
+        alpha = smoothstep(130, 160, i)
         if alpha <= 0.0:
-            frames.append(bf_rgb)
+            frames.append(gray)
             continue
-
         gfp = snap_mode(sim, mode=1, exposure=50.0, intensity=1.0)
-        dapi = snap_mode(sim, mode=2, exposure=55.0, intensity=1.0)
-
-        # Calibrated gains from bacteria/showcase.py
-        phase_base = bf_rgb.astype(np.float32) * 0.28
-        gfp_rgb = _linear_lut(gfp, (0.02 * 255.0 * 0.88, 0.78 * 255.0 * 0.88, 0.03 * 255.0 * 0.88))
-        dapi_rgb = _linear_lut(dapi, (0.12 * 255.0 * 1.10, 0.38 * 255.0 * 1.10, 1.00 * 255.0 * 1.10))
-        comp = np.clip(
-            phase_base + gfp_rgb.astype(np.float32) + dapi_rgb.astype(np.float32),
-            0.0,
-            255.0,
-        ).astype(np.uint8)
-        frames.append(crossfade(bf_rgb, comp, alpha))
-
+        dapi = snap_mode(sim, mode=2, exposure=50.0, intensity=1.0)
+        frames.append(crossfade(gray, composite(phase, gfp, dapi), alpha))
     return frames
 
 
