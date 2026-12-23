@@ -141,6 +141,7 @@ class StressGranuleSim(SimBase):
         # Reporter kinetics run as hooks after the cells have moved, once per internal time step
         self._step_hooks = [self._advance_granules]
         self._cell_cache: tuple | None = None
+        self._acc = np.zeros((0, 0), np.float32)      # scratch image in which droplets merge
 
         # Everything but resolution, bleaching and modality is done here in floating point
         for m in range(4):
@@ -436,7 +437,7 @@ class StressGranuleSim(SimBase):
         g = self.granules.g[i]
         if not g[:, G_ON].any():
             return
-        if not hasattr(self, "_acc") or self._acc.shape != out.shape:
+        if self._acc.shape != out.shape:
             self._acc = np.zeros_like(out)
         h, w = out.shape
         box = np.array([w, 0, h, 0], np.int64)
@@ -541,8 +542,11 @@ class StressGranuleSim(SimBase):
         w, h = self.viewport_width, self.viewport_height
         out = {k: np.zeros((h, w), np.int32) for k in ("cells", "nuclei", "granules")}
         c = self.culture
-        to = lambda p, sx, sy: np.rint(((p + (sx - x0, sy - y0)) * sc - 0.5) * 16).astype(np.int32)
         t = np.linspace(0.0, 2.0 * np.pi, 40, endpoint=False)
+
+        def to(p, sx, sy):
+            return np.rint(((p + (sx - x0, sy - y0)) * sc - 0.5) * 16).astype(np.int32)
+
         for i, sx, sy in self._visible(x0, y0, sc, w, h):
             cv2.fillPoly(out["cells"], [to(rd.smooth_outline(c.P[i], c.act[i], 4)[0], sx, sy)], i + 1, shift=4)
         for i, sx, sy in self._visible(x0, y0, sc, w, h):

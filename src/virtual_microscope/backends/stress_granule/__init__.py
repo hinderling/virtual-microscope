@@ -1,45 +1,45 @@
-"""stress_granule backend for virtual-microscope (StressGranuleSim + crisp 60x G3BP1-GFP)."""
+"""stress_granule backend: crawling G3BP1-GFP cells whose stress granules condense and dissolve."""
 
 BACKEND_INFO = {
     "description": (
-        "Simulates crisp 60x high-NA G3BP1-GFP stress granule assembly and "
-        "guaranteed reversible dissolution in adherent epithelial cells: sharp "
-        "DAPI nuclei with clear dark nucleoli, well-defined polygonal cytoplasmic "
-        "G3BP1 silhouettes, and crisp bright irregular cytoplasmic condensates."
+        "Spread, crawling cells that express the stress granule protein G3BP1-GFP. Without "
+        "stress the protein is dissolved: a soft glow that is brightest where the cell is thick, "
+        "with a dark nucleus and dark vesicles. Under arsenite, heat or light it condenses into "
+        "many small droplets that jiggle, ride along microtubules, touch, fuse and round up while "
+        "the glow between them fades, and it dissolves again after washout."
     ),
     "channels": ["phase-contrast", "DAPI", "membrane", "granule-channel"],
     "continuous": True,
     "extra_devices": ["SLM", "Temperature", "Perfusion", "Fluidics", "Modality", "DeformableMirror", "SIMPattern"],
-    "specimen": "Adherent epithelial cells with G3BP1-GFP stress granule reporter",
-    "modality": "Phase-contrast + high-NA epifluorescence",
+    "specimen": "Adherent human cells with G3BP1-GFP stress granule reporter",
+    "modality": "Phase contrast + widefield epifluorescence",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "Observe fully reversible, repeatable G3BP1-GFP stress granule assembly "
-        "and dissolution. At baseline (37 C, Perfusion='Off'/'Medium'), G3BP1-GFP "
-        "is smoothly diffuse throughout the polygonal cytoplasm with sharp oval "
-        "nuclear exclusion (0 foci). Trigger stress granule assembly via: "
-        "(1) Heat shock: set Temperature >= 42 C (e.g., 42 C or 43 C); "
-        "(2) Arsenite / oxidative perfusion: set Perfusion='Drug' (state 4) or 'Drug_B' (state 5), "
-        "or Fluidics='drug_A'/'drug_B'; "
-        "(3) Localised optogenetic stress: project a non-zero SLM mask; or "
-        "(4) Programmatically via sim.set_stress_granule_active(True). "
-        "To trigger full smooth recovery back to diffuse baseline (0 foci), "
-        "return Temperature to 37 C and/or wash out Perfusion ('Off'/'Medium'/'Wash') "
-        "or Fluidics ('buffer'/'wash') and step ~20-30 time units. The stress -> "
-        "recovery cycle is 100% repeatable. Query sim.get_stress_granule_state() "
-        "for live foci counts and stressed-cell fraction."
+        "Start in 'granule-channel' at 20x or 40x and watch one full cycle in about a minute and a "
+        "half. At 37 C without drug the G3BP1-GFP is diffuse; now and then one or two cells show a "
+        "short spontaneous episode. Trigger assembly with (1) heat shock: Temperature >= 42 C; "
+        "(2) arsenite: Perfusion='Drug' (state 4) or 'Drug_B' (state 5), or Fluidics='drug_A'/"
+        "'drug_B'; (3) light: project an SLM mask, only illuminated cells respond; or (4) "
+        "sim.set_stress_granule_active(True). First specks appear after about 10 s, by 30 s there "
+        "are dozens per cell, and then their number falls while their size grows, because they fuse "
+        "and compete for the same protein. Measure this together with the falling intensity of the "
+        "cytosol. Return to 37 C and wash (Perfusion 'Off'/'Medium'/'Wash', Fluidics 'buffer'/"
+        "'wash') and everything dissolves within 20-30 s; the cycle can be repeated. Cells differ in "
+        "expression level and in how early they respond. sim.get_stress_granule_state() returns "
+        "counts, sim.get_granules() positions and radii, and sim.get_label_masks() cell, nucleus "
+        "and granule labels of the current view to score a segmentation."
     ),
     "device_effects": {
-        "Temperature": "Heat shock (>=42 C) induces rapid stress granule assembly; returning to <=37 C smoothly dissolves all granules back to diffuse baseline",
-        "Perfusion": "States 'Drug' (4) / 'Drug_B' (5) deliver arsenite/oxidative stressors inducing assembly; 'Off' (0) / 'Medium' (1) / 'Wash' (2) washes out stressor for full baseline recovery",
-        "Fluidics": "Reagents 'drug_A'/'drug_B' induce assembly; 'buffer'/'wash' triggers full reversible dissolution",
-        "SLM": "Triggers localised stress granule assembly strictly in illuminated cells; clearing mask allows local recovery",
+        "Temperature": "Heat shock (>=42 C) makes G3BP1 condense into granules; back at 37 C they dissolve. In the cold all movement slows down",
+        "Perfusion": "States 'Drug' (4) / 'Drug_B' (5) deliver arsenite, which induces assembly; 'Off' (0) / 'Medium' (1) / 'Wash' (6) wash it out and the granules dissolve; 'Fix' (8) stops all movement",
+        "Fluidics": "Reagents 'drug_A'/'drug_B' induce assembly; 'buffer'/'wash' lets the granules dissolve",
+        "SLM": "Light induces granules only where the mask hits a cell; they dissolve once the mask is cleared",
     },
     "key_parameters": {
-        "n_cells": "Number of cells (default 40)",
-        "formation_rate": "Stress granule formation rate (default 0.42)",
-        "dissolution_rate": "Stress granule dissolution rate on washout/37C recovery (default 0.09)",
-        "max_foci_per_cell": "Saturation cap per cell (default 36)",
+        "n_cells": "Number of cells in the 512 x 512 um field (default 40)",
+        "formation_rate": "How fast granules nucleate and grow (default 0.42)",
+        "dissolution_rate": "How fast they dissolve after washout (default 0.09)",
+        "max_foci_per_cell": "Most granules in one cell (default 36)",
     },
 }
 
@@ -61,7 +61,7 @@ def create_sim(
     height=512,
     internal_scale=4,
 ) -> StressGranuleSim:
-    """Create a StressGranuleSim for crisp 60x G3BP1-GFP stress granule imaging."""
+    """Create the simulation without a microscope around it."""
     return StressGranuleSim(
         n_cells=n_cells,
         width=width,
@@ -86,7 +86,7 @@ def setup_stress_granule(
     heterogeneity=0.32,
     **kwargs,
 ):
-    """Programmatic setup — .cfg is single source of truth for devices/channels."""
+    """Create the simulation and a microscope core with the devices of stress_granule.cfg."""
     sim = create_sim(
         n_cells=n_cells,
         seed=seed,

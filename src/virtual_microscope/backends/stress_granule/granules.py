@@ -185,7 +185,8 @@ def advance_granules(g, nuc, geo, inside, ox, oy, dnuc, dcent, stress, sens, poo
                 d = math.sqrt(d2) + 1e-6
                 both = ra + rb
                 small = min(ra, rb)
-                grip = step01((small - 0.25) / 0.35)
+                # Nascent specks hardly interact, but what is already inside a droplet is swallowed whole
+                grip = max(step01((small - 0.25) / 0.35), step01(4.0 - 3.5 * d / max(ra, rb)))
                 ux, uy = dx / d, dy / d
                 if d < 1.02 * both and small > 0.4:
                     # Wetted droplets hold on to each other: motors no longer pull them apart

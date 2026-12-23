@@ -97,7 +97,7 @@ class Dirt:
 
     def optical_path(self, out: np.ndarray, x0, y0, sc) -> None:
         h, w = out.shape
-        for x, y, r, amp, _, ell, ang, _ in self.speck:
+        for x, y, r, amp, _, ell, ang, _ in self.speck[self.speck[:, 2] * sc > 0.32]:
             R = math.hypot(r, 0.4 / sc) * sc
             for px, py in self._place(x, y, x0, y0, sc, w, h, 4 * R):
                 _blob(out, px, py, R, lambda d, t: 0.85 * amp * min(r / 0.6, 1.0) * np.exp(

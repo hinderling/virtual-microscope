@@ -19,7 +19,7 @@ import numpy as np
 from numba import njit
 
 from virtual_microscope.backends.stress_granule.cells import (
-    F_BOW, F_G, F_NODE, F_ON, F_X, F_Y, GRID, MTX, MTY, N_MITO, N_NODE, NANG, NRX, NRY, NX, NY,
+    F_BOW, F_G, F_NODE, F_ON, F_X, F_Y, GRID, MTX, MTY, N_MITO, NANG, NRX, NRY, NX, NY,
     O_AMP, O_ANG, O_CURV, O_SIZE, O_X, O_Y, O_Z, U_A, U_E, U_R, U_X, U_Y, U_Z, WIN, insert_crossing,
 )
 from virtual_microscope.backends.stress_granule.granules import (
@@ -375,40 +375,48 @@ def _thread(out, px, py, ang, curv, ln, w, amp, bead):
     """
     f = np.float32
     h, n = out.shape
+    n_seg = 1 if abs(curv) * ln < 2.5 else 4         # a bend below a third of a pixel does not show
     xs = np.empty(5)
     ys = np.empty(5)
     x = y = 0.0
-    st = ln / 4.0
-    for k in range(5):
+    st = ln / n_seg
+    for k in range(n_seg + 1):
         xs[k], ys[k] = x, y
-        a = ang + curv * (k + 0.5 - 2.0) * 0.5
+        a = ang + curv * ((k + 0.5) / n_seg - 0.5) * 2.0
         x += st * math.cos(a)
         y += st * math.sin(a)
-    mx, my = xs[2], ys[2]
-    for k in range(5):
+    mx, my = 0.5 * xs[n_seg], 0.5 * ys[n_seg]
+    if n_seg == 4:
+        mx, my = xs[2], ys[2]
+    x0 = x1 = px
+    y0 = y1 = py
+    for k in range(n_seg + 1):
         xs[k] += px - mx
         ys[k] += py - my
+        x0, x1 = min(x0, xs[k]), max(x1, xs[k])
+        y0, y1 = min(y0, ys[k]), max(y1, ys[k])
     r = 2.3 * w + 1.0
-    i0, i1 = max(int(xs.min() - r), 0), min(int(xs.max() + r) + 2, n)
-    j0, j1 = max(int(ys.min() - r), 0), min(int(ys.max() + r) + 2, h)
+    i0, i1 = max(int(x0 - r), 0), min(int(x1 + r) + 2, n)
+    j0, j1 = max(int(y0 - r), 0), min(int(y1 + r) + 2, h)
     if i0 >= i1 or j0 >= j1:
         return
-    k2 = 1.0 / (w * w)
-    inv = 1.0 / (st * st + 1e-9)
+    k2 = f(1.0 / (w * w))
+    inv = f(1.0 / (st * st + 1e-9))
     for j in range(j0, j1):
         for i in range(i0, i1):
-            best = 1e9
-            for k in range(4):
-                ex, ey = xs[k + 1] - xs[k], ys[k + 1] - ys[k]
-                dx, dy = i - xs[k], j - ys[k]
-                t = min(max((dx * ex + dy * ey) * inv, 0.0), 1.0)
+            best, at = f(1e9), f(0.0)
+            for k in range(n_seg):
+                ex, ey = f(xs[k + 1] - xs[k]), f(ys[k + 1] - ys[k])
+                dx, dy = f(i - xs[k]), f(j - ys[k])
+                t = min(max((dx * ex + dy * ey) * inv, f(0.0)), f(1.0))
                 q = (dx - t * ex) ** 2 + (dy - t * ey) ** 2
-                q *= 1.0 + bead * math.cos(2.3 * (k + t) + 9.0 * curv)
                 if q < best:
-                    best = q
+                    best, at = q, (f(k) + t) / f(n_seg)
             best *= k2
-            if best < 5.5:
-                out[j, i] += f(amp * math.exp(-best))
+            if best < f(9.0):
+                if bead > 0.0:
+                    best *= f(1.0) + f(bead) * math.cos(f(9.2) * at + f(9.0 * curv))
+                out[j, i] += f(amp) * math.exp(-best)
 
 
 @njit(cache=True, fastmath=True)

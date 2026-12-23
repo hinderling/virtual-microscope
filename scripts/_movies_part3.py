@@ -330,78 +330,32 @@ def movie_spt(seed: int = 0) -> list[np.ndarray]:
 # ── 7. stress_granule ────────────────────────────────────────────────────────
 
 def movie_stress_granule(seed: int = 0) -> list[np.ndarray]:
-    """40x arsenite stress perfusion (Perfusion=4): live G3BP1-GFP + DAPI granule assembly."""
+    """40x arsenite pulse: G3BP1-GFP condenses, droplets fuse, and all of it dissolves after washout."""
     from virtual_microscope.backends.stress_granule import setup_stress_granule
-
-    # Quick 0.05s dry-run to locate the interior cell that develops the densest SG cluster
-    probe_core, probe_sim = setup_stress_granule(
-        n_cells=55,
-        seed=seed,
-        formation_rate=0.55,
-        max_foci_per_cell=30,
-        realtime=False,
-    )
-    probe_core.setState("Perfusion", 4)
-    for _ in range(44):
-        probe_sim.step(dt=1.0)
-    interior = [
-        idx for idx in range(probe_sim.n_cells)
-        if probe_sim.alive[idx]
-        and 120.0 <= probe_sim.cell_centroids[idx][0] <= probe_sim.width - 120.0
-        and 120.0 <= probe_sim.cell_centroids[idx][1] <= probe_sim.height - 120.0
-    ]
-    target_xy = (0.0, 0.0)
-    if interior:
-        hot = max(
-            interior,
-            key=lambda idx: (
-                sum(f["r"] * f["intensity"] for f in probe_sim._sg_cells[idx])
-                * float(probe_sim._sg_cell_brightness[idx])
-            ),
-        )
-        hcx, hcy = float(probe_sim.cell_centroids[hot][0]), float(probe_sim.cell_centroids[hot][1])
-        target_xy = (hcx - probe_sim.width / 2.0, hcy - probe_sim.height / 2.0)
-    del probe_core, probe_sim
+    from virtual_microscope.backends.stress_granule.showcase import brightest_neighbourhood
 
     stop_realtime_engine()
-    core, sim = setup_stress_granule(
-        n_cells=55,
-        seed=seed,
-        formation_rate=0.55,
-        max_foci_per_cell=30,
-        realtime=False,
-    )
-    core.setXYPosition(target_xy[0], target_xy[1])
-    core.setState("Objective", 2)  # 40x
+    core, sim = setup_stress_granule(seed=seed, realtime=False)
+    core.setXYPosition(*brightest_neighbourhood(sim, 128.0))
+    core.setProperty("Objective", "Label", "40x")
+    core.setExposure(50.0)
 
-    n_frames = 96
+    # The drug is already on its way when the movie starts, so the first specks show within a second
+    core.setState("Perfusion", 4)
+    for _ in range(12):
+        sim.step(dt=0.5)
+
     frames: list[np.ndarray] = []
-    for i in range(n_frames):
-        # Baseline unstressed (0..7) -> arsenite assembly (8..55) -> washout dissolution to baseline (56..95)
-        if i == 8:
-            core.setState("Perfusion", 4)
-        elif i == 56:
-            core.setState("Perfusion", 0)
-
+    for i in range(96):
+        if i == 60:
+            core.setState("Perfusion", 6)          # washout
         core.setConfig("Channel", "granule-channel")
-        core.setExposure(54.0)
-        sg_raw = core.snap()
-
+        gfp = _lut_fixed(core.snap(), (30.0, 255.0, 60.0), lo=5.0, hi=185.0, gamma=0.80, highlight_white=0.30)
         core.setConfig("Channel", "DAPI")
-        core.setExposure(52.0)
-        dapi_raw = core.snap()
-
-        # Fixed calibration preserves diffuse cytoplasm baseline, sCMOS floor & granule nucleation
-        sg_rgb = _lut_fixed(
-            sg_raw, (24.0, 255.0, 52.0), lo=2.0, hi=248.0, gamma=0.90, highlight_white=0.38
-        )
-        dapi_rgb = _lut_fixed(
-            dapi_raw, (22.0, 82.0, 248.0), lo=1.5, hi=250.0, gamma=1.05
-        )
-        frames.append(screen_merge(dapi_rgb, sg_rgb))
-
-        sim.step(dt=0.45 if i < 8 else 0.75)
-
+        dapi = _lut_fixed(core.snap(), (30.0, 80.0, 250.0), lo=5.0, hi=215.0, gamma=0.90)
+        frames.append(screen_merge(dapi, gfp))
+        for _ in range(2):
+            sim.step(dt=0.4)
     return frames
 
 
