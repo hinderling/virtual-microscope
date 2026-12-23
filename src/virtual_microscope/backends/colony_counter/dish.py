@@ -124,7 +124,6 @@ def _spline(pts, n=14):
 def _write(ink, rng, text, radius, angle, height, pen):
     """Felt pen on the underside of the dish, following its edge, seen mirrored."""
     x = 0.0
-    n = ink.shape[0]
     slant = rng.uniform(-0.05, 0.16)
     for ch in text:
         if ch == " ":
@@ -145,7 +144,6 @@ def _write(ink, rng, text, radius, angle, height, pen):
         x += (0.78 if ch != "m" else 0.86) * size
         if ch in "1l/.-":
             x -= 0.22
-    return n
 
 
 def _dots(shape, rng, n, r_lo, r_hi, where, power=2.0):
