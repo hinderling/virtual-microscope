@@ -597,93 +597,35 @@ def movie_fibroblast(seed: int = 0) -> list[np.ndarray]:
 # ── 10. fish ─────────────────────────────────────────────────────────────────
 
 def movie_fish(seed: int = 0) -> list[np.ndarray]:
-    """40x clinical HER2-FISH: 3D Z-focus rack + gentle XY slide glide across nuclei."""
-    from virtual_microscope.backends.fish.sim import FishSim
-    from virtual_microscope.backends.fish.showcase import (
-        _merge_dapi_fish,
-        _tint_dapi,
-        _tint_spectrum_green,
-        _tint_spectrum_orange,
-    )
+    """40x two-colour smFISH: focus through the cells, glide on, strip the probes and re-hybridise."""
+    from virtual_microscope.backends.fish import create_sim
+    from virtual_microscope.backends.fish.showcase import merge
 
     stop_realtime_engine()
-    sim = FishSim(
-        n_cells=72,
-        width=512,
-        height=512,
-        viewport_width=512,
-        viewport_height=512,
-        seed=seed + 11,
-        jitter=0.65,
-        nucleus_fraction=0.40,
-        internal_scale=4,
-        textured_nuclei=True,
-    )
+    sim = create_sim(seed=seed + 7)
     sim.current_objectiv = 40
     sim._dof = sim._dof_table.get(40, 1.5)
-    sim.enable_fish_probes(
-        locus_copies=2,
-        amplified_fraction=0.42,
-        deleted_fraction=0.05,
-        amplified_copies_range=(7, 13),
-        probe_intensity=238.0,
-        probe_intensity_std=16.0,
-        fwhm_world_px=0.82,
-        cluster_amplified=True,
-    )
+    x0, y0 = sim.width / 2.0, sim.height / 2.0          # an amplified cell sits here
 
-    # Pick a high-amplification starting point and a rich destination across diploid + amplified nuclei
-    gt = sim.get_fish_copy_numbers()
-    cells = gt.get("per_cell", [])
-    amp_cells = [c for c in cells if c["is_amplified"] and 95.0 <= c["x"] <= 417.0 and 95.0 <= c["y"] <= 417.0]
-    if amp_cells:
-        best = max(
-            amp_cells,
-            key=lambda c: sum(
-                p["copy_number"]
-                for p in amp_cells
-                if abs(p["x"] - c["x"]) <= 54.0 and abs(p["y"] - c["y"]) <= 54.0
-            ),
-        )
-        x0, y0 = float(best["x"]), float(best["y"])
-    else:
-        x0, y0 = 256.0, 256.0
-
-    # Glide target ~88 world-px away toward center/opposite quadrant so we sweep diploid & amplified cells
-    dx = 84.0 if x0 < 256.0 else -84.0
-    dy = 48.0 if y0 < 256.0 else -48.0
-    x1 = float(np.clip(x0 + dx, 85.0, 427.0))
-    y1 = float(np.clip(y0 + dy, 85.0, 427.0))
-
-    n_frames = 96
     frames: list[np.ndarray] = []
-    for i in range(n_frames):
-        # Smooth overlapping 3D Z-focus rack (-4.2 -> +1.3 -> 0.0) & continuous XY glide (zero pivot pause)
-        if i < 34:
-            tz = smoothstep(0.0, 34.0, float(i))
-            z = -4.2 + 5.5 * tz
-        elif i < 52:
-            tz = smoothstep(34.0, 52.0, float(i))
-            z = 1.3 - 1.3 * tz
+    for i in range(96):
+        # focus comes down from above the cells, passes them and settles
+        if i < 30:
+            z = 5.5 - 6.7 * smoothstep(0.0, 30.0, float(i))
         else:
-            z = 0.0
+            z = -1.2 + 1.3 * smoothstep(30.0, 42.0, float(i))
         sim.focal_plane = float(sim.tissue_z + z)
-
-        txy = smoothstep(26.0, float(n_frames - 1), float(i))
-        wx = x0 + (x1 - x0) * txy
-        wy = y0 + (y1 - y0) * txy
-
-        _center_camera(sim, wx, wy)
+        glide = smoothstep(26.0, 60.0, float(i))
+        _center_camera(sim, x0 + 46.0 * glide, y0 - 22.0 * glide)
+        if i == 54:
+            sim.state_devices["Fluidics"] = {"label": "wash"}
+        if i == 74:
+            sim.state_devices["Fluidics"] = {"label": "probe"}
+        sim.step(1.0)
         dapi = snap_mode(sim, mode=1, exposure=55.0, intensity=1.0)
-        fish = snap_mode(sim, mode=sim._fish_mode_id, exposure=55.0, intensity=1.0)
-        fish_g = snap_mode(sim, mode=sim._fish_green_mode_id, exposure=55.0, intensity=1.0)
-        comp = _merge_dapi_fish(
-            _tint_dapi(dapi),
-            _tint_spectrum_orange(fish),
-            _tint_spectrum_green(fish_g),
-        )
-        frames.append(comp)
-
+        red = snap_mode(sim, mode=sim._fish_mode_id, exposure=55.0, intensity=1.0)
+        green = snap_mode(sim, mode=sim._fish_green_mode_id, exposure=55.0, intensity=1.0)
+        frames.append(merge(dapi, red, green))
     return frames
 
 

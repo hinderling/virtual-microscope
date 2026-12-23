@@ -207,13 +207,15 @@ def phase_contrast(phi: np.ndarray, absorb: np.ndarray, objective: int, dz: floa
     u = np.pad(u, pad, mode="reflect")
     f2 = _frequency_grid(u.shape[0], ppu)
     # ring half-width in cycles/µm: low magnification rings are relatively wider
-    fr = {10: 0.016, 20: 0.020, 40: 0.028, 100: 0.040}.get(int(objective), 0.04)
+    fr = {10: 0.016, 20: 0.020, 40: 0.028, 100: 0.028}.get(int(objective), 0.028)
     ring = np.exp(-f2 / (2 * fr ** 2))
     t = 0.42                                 # amplitude transmission of the ring
     transfer = (1 - ring) + ring * t * 1j    # positive contrast: dense = dark
     pupil = np.clip(1.0 + (na * 1.35 / lam - np.sqrt(f2)) * lam / na, 0, 1)
-    # partial coherence of the condenser annulus washes out distant fringes
-    damp = np.exp(-f2 * (0.10 * dz) ** 2 * (2 * np.pi) ** 2 * 0.5)
+    # light comes in through an annulus: out of focus its many directions no
+    # longer register, the more so the wider the cone of the objective
+    smear = {10: 0.05, 20: 0.10, 40: 0.16, 100: 0.24}.get(int(objective), 0.15)
+    damp = np.exp(-f2 * (smear * dz) ** 2 * (2 * np.pi) ** 2 * 0.5)
     prop = np.exp(-1j * np.pi * (lam / 1.33) * dz * f2)
     out = sfft.ifft2(sfft.fft2(u, workers=1) * (transfer * pupil * damp * prop).astype(np.complex64), workers=1)
     out = out[pad:-pad, pad:-pad]

@@ -309,8 +309,8 @@ class Culture:
             sd = cv2.GaussianBlur(sd, (0, 0), 1.6 * s)
             o = rng.uniform(0, 512, 6)
             # outlines meander; some stretches ruffle, others are pulled taut
-            sd += 1.9 * tile_window(self.t_low, sd.shape, 2.6 / s, 0.0, o[0], o[1])
-            ruffle = np.clip(0.35 + 0.8 * tile_window(self.t_low, sd.shape, 2.0 / s, 1.1, o[4], o[5]), 0, 1.6)
+            sd += rng.uniform(0.6, 1.7) * tile_window(self.t_low, sd.shape, rng.uniform(1.5, 2.8) / s, 0.0, o[0], o[1])
+            ruffle = np.clip(0.15 + 0.8 * tile_window(self.t_low, sd.shape, 1.2 / s, 1.1, o[4], o[5]), 0, 1.6)
             sd += 0.8 * ruffle * tile_window(self.t_low, sd.shape, 9.0 / s, 0.7, o[2], o[3])
             c.sd = sd
 
@@ -533,10 +533,10 @@ class Culture:
                     d = np.maximum(d, np.minimum(6.0 * zf - np.abs(U), 1.35 - np.abs(V - v0)))
             elif face_on:
                 rr = np.hypot(U, V)
-                d = np.minimum(6.6 - rr, rr - 1.6) if abs(dz) < 1.6 else np.full_like(U, -1.0)
+                d = np.minimum(6.6 - rr, rr - 1.6) if abs(dz) < 1.6 else np.full_like(U, -9.0)
             else:
                 d = np.minimum(7.4 * zf - np.abs(U), 1.75 - np.abs(V + 0.012 * U ** 2))
-            d = d + 0.55 * lump + 0.12 * planes[k]
+            d = d + 0.42 * lump + 0.12 * planes[k]
             occ = np.clip(d / 0.45 + 0.5, 0, 1)
             stack[k] = np.clip(occ * (1.0 + 0.16 * planes[k]) * 104.0, 0, 255)
         nu.stack = stack
@@ -616,7 +616,7 @@ class Culture:
             over = 0.55 + 0.55 * np.clip(rho, 0, 1) ** 5 * body
             cyt = inside * over + (1 - inside) * cyt
             cyt = m * cyt * (1 + 0.14 * mid)
-            optical = 0.115 * cyt + 0.078 * h_nuc
+            optical = 0.115 * cyt * (1 - 0.08 * mid) + 0.078 * h_nuc
 
         # diffuse probe + autofluorescence: mitochondria stand out a little
         organelles = 0.80 + 0.42 * mito * np.clip(cyt, 0, 1.5) + 0.10 * fine + 0.12 * low
@@ -631,7 +631,7 @@ class Culture:
         # membrane stain (WGA): sheet, folded rim, Golgi ribbon, nuclear envelope
         rim_gain = np.clip(0.60 + 0.75 * low + 0.45 * mid, 0.05, 2.4)
         rim = np.exp(-((d - 0.35) / 0.42) ** 2) * rim_gain
-        sheet = m * (0.34 + 0.09 * fine + 0.10 * mid + 0.05 * low) + 0.07 * cyt * (1 + 0.5 * mito)
+        sheet = m * (0.34 + 0.08 * fine + 0.045 * mid + 0.05 * low) + 0.07 * cyt * (1 + 0.5 * mito)
         self._add(self.mem_low, sheet + 0.85 * rim * (2.6 if c.mitotic else 1.0), c.x0, c.y0)
         self._vesicles(c, cyt, d)
         if c.mitotic:
@@ -654,7 +654,7 @@ class Culture:
         fibres = tile_window(self.t_mid, shape, 1.6 * q, c.angle, o[10], o[11], stretch=0.05)
         bundles = np.clip(0.9 * tile_window(self.t_low, shape, 0.8 * q, 0.3, o[11], o[10]), 0, 1.5)
         optical = (optical + 0.19 * nucleolar
-                   + 0.105 * mito * (0.75 + 0.3 * low + 0.2 * mid) * np.clip(cyt, 0, 1.6) * (1 - inside)
+                   + 0.090 * mito * (0.75 + 0.3 * low + 0.2 * mid) * np.clip(cyt, 0, 1.6) * (1 - inside)
                    + 0.026 * fine * m * np.clip(cyt, 0.3, 1.5) + 0.020 * fibres * bundles * m * (1 - inside)
                    + 0.05 * np.exp(-((d - 0.3) / 0.5) ** 2) * rim_gain
                    + 0.07 * np.exp(-((rho - 1) * nu.b / 0.35) ** 2))
@@ -736,6 +736,15 @@ class Culture:
         w = np.maximum(cyt - 0.12, 0) * np.clip(1 + 0.45 * tile_window(
             self.t_mid, cyt.shape, 2.2 / self.ppu, 0.2, *self.rng.uniform(0, 512, 2)), 0.1, 2.2)
         w = cv2.resize(w, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+        if c.mitotic:      # condensed chromosomes exclude RNA
+            nu = c.nucleus
+            k = 2 * NUC_PPU // self.ppu
+            dna = cv2.resize(nu.stack.max(0), None, fx=1 / k, fy=1 / k, interpolation=cv2.INTER_AREA) > 8
+            oy, ox = int(round((nu.y0 - c.y0) * self.ppu / 2)), int(round((nu.x0 - c.x0) * self.ppu / 2))
+            ys, xs = np.nonzero(dna)
+            ys, xs = ys + oy, xs + ox
+            ok = (ys >= 0) & (xs >= 0) & (ys < w.shape[0]) & (xs < w.shape[1])
+            w[ys[ok], xs[ok]] = 0
         c.rna_cdf = np.cumsum(w.ravel(), dtype=np.float64)
         c.rna_w = w.shape[1]
         c.cyt = cv2.resize(cyt, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
@@ -753,12 +762,6 @@ class Culture:
         u = rng.uniform(0.08, 0.92, n) * t
         # above a nucleus the cytoplasm is split into a thin floor and a thin roof
         z = Z_GLASS + np.where((hn > 0.5) & (u > 0.45), u + hn, u)
-        if c.mitotic:      # chromosomes exclude RNA
-            nu = c.nucleus
-            dv = -(x - nu.x) * np.sin(nu.angle) + (y - nu.y) * np.cos(nu.angle)
-            bad = np.abs(dv) < 2.4
-            y = np.where(bad, y + np.sign(dv + 1e-9) * 3.0 * np.cos(nu.angle), y)
-            x = np.where(bad, x - np.sign(dv + 1e-9) * 3.0 * np.sin(nu.angle), x)
         return x, y, z
 
     def nuclear_points(self, nu: Nucleus, n: int, rng, rho_max=0.85, sep=0.0):

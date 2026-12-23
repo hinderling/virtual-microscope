@@ -41,6 +41,9 @@ _Z_LOW, _Z_HIGH = Z_GLASS + 0.5, Z_GLASS + 2.4
 # blue light focuses a little deeper than the rest (residual axial colour)
 _DAPI_SHIFT = 0.5
 
+# glow of mounting medium and loose dye, shaped by the lamp and nothing else
+_MEDIUM = {PHASE: 0.0, DAPI: 1.4, MEMBRANE: 2.2, FISH_RED: 2.4, FISH_GREEN: 3.2}
+
 _OFFSET = 5.0         # camera baseline
 
 
@@ -91,6 +94,9 @@ class FishSim(SimBase):
         self.occupancy = 1.0
 
         self._camera_rng = np.random.default_rng(self.seed + 73019)
+        chip = np.random.default_rng(40961)            # the camera, same for every slide
+        self._fixed_pattern = (_OFFSET + chip.normal(0, 0.35, (viewport_height, viewport_width))
+                               + chip.normal(0, 0.22, (1, viewport_width))).astype(np.float32)
         self._dose = np.zeros((5, self.height // 2, self.width // 2), np.float32)
         self._ao = OpticalPipeline(psf_sigma=1.0)
 
@@ -348,13 +354,13 @@ class FishSim(SimBase):
         return cache[kind]
 
     def _expose(self, clean: np.ndarray, exposure: float, intensity: float) -> np.ndarray:
-        """Photon noise, read noise, hot pixels and offset of an sCMOS camera."""
+        """Photon noise, read noise, fixed pattern, hot pixels and offset of an sCMOS camera."""
         scale = max(0.0, float(exposure) / 50.0 * float(intensity))
-        sig = clean * self._illumination(self.mode) * np.float32(scale)
+        sig = (clean + _MEDIUM[self.mode]) * self._illumination(self.mode) * np.float32(scale)
         shot, read = (0.10, 1.2) if self.mode == PHASE else (0.16, 1.35)
         warm = 1.0 + 0.012 * max(0.0, self._get_temperature() - 20.0)
         noise = self._camera_rng.standard_normal(sig.shape, dtype=np.float32)
-        out = sig + _OFFSET + noise * np.sqrt((read * warm) ** 2 + shot * np.maximum(sig, 0))
+        out = sig + self._fixed_pattern + noise * np.sqrt((read * warm) ** 2 + shot * np.maximum(sig, 0))
         idx, amp = hot_pixels(sig.shape, fraction=5e-5, seed=88123, intensity=(8.0, 26.0))
         out.reshape(-1)[idx] += amp * min(float(exposure) / 50.0, 3.0)
         return np.clip(out, 0, 255).astype(np.uint8)
