@@ -340,7 +340,7 @@ class SpheroidSim(SimBase):
         # Shape = own wobble + flattening of surface cells + squeezing by the neighbours
         A = 0.105 * t.shp * np.array([1.0, 1.0, 1.0, 0.75, 0.75, 0.75])
         A -= np.where(np.arange(6) < 3, A[:, :3].mean(axis=1, keepdims=True), 0.0)
-        flat = 0.42 * t.expo[:, None]
+        flat = 0.32 * t.expo[:, None]
         A[:, :3] += flat * (nn ** 2 - 1.0 / 3.0)
         A[:, 3:] += flat * nn[:, [0, 0, 1]] * nn[:, [1, 2, 2]]
         A += np.clip(0.55 * t.stress, -0.22, 0.22)
@@ -804,21 +804,22 @@ class SpheroidSim(SimBase):
     def _render_transmitted_fields(self) -> OpticalPathField:
         """Optical path, absorption and scatter for condenser modalities of a modular rig."""
         c, v, z0 = self._specimen(), self._view(), float(self.focal_plane - self.tissue_z)
-        _, _, phase, dark = self._bright_layers(c, v, z0)
+        _, layers, phase, dark = self._bright_layers(c, v, z0)
         maps = self._light_path(c, v, z0)
-        fade = np.exp(-maps["path"] * (1.0 / 75.0))
+        # Many cell layers scramble the wavefront: single outlines are lost a few cells deep
+        fade = np.exp(-maps["path"] * (1.0 / 26.0))
         fine, coarse = v.A.zeros(), v.B.zeros()
         k = np.flatnonzero(c["loose"] > 0.01)
         b = c["bits"]
         for pos, r, amp, seed in ((c["pos"][k], c["rad"][k] * 1.12, 0.55 * c["loose"][k], c["seed"][k]),
                                   (b["pos"], b["r"], 0.30 * b["vis"], b["seed"])):
-            self._splat_loose(fine, coarse, v, z0, pos, r, amp, seed, c["t"], 0.12)
+            self._splat_loose(fine, coarse, v, z0, pos, r, amp, seed, c["t"], 0.16)
         loose = v.compose(fine, coarse, None)
         body, tau = blur(maps["height"], 1.0) * (0.45 / max(self.radius, 1.0)), blur(maps["tau"], 1.0)
         dark = v.compose(dark, v.B.zeros(), fade)
         return OpticalPathField(
-            opd=v.compose(0.55 * phase * v.to_fine(fade), body, None) + loose,
-            absorb=np.maximum(v.compose(v.A.zeros(), tau, None) + dark + 0.25 * loose, 0.0),
+            opd=v.compose(0.55 * phase * v.to_fine(fade), body + 1.2 * layers, None) + loose,
+            absorb=np.maximum(v.compose(v.A.zeros(), tau, None) + dark + 0.12 * loose, 0.0),
             scatter=np.maximum(v.compose(v.A.zeros(), 0.35 * tau, None) + 0.9 * dark + 0.45 * loose, 0.0),
             scale=float(v.s),
         )
