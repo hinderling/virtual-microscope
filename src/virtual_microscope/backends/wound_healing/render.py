@@ -72,7 +72,9 @@ def _logit() -> np.ndarray:
 def _distances(phi, ids, box, lut, out):
     for k in range(ids.shape[0]):
         c = ids[k]
-        out[k] = lut[0]
+        for b in range(max(box[c, 2] - 2, 0), min(box[c, 3] + 2, phi.shape[1])):
+            for a in range(max(box[c, 0] - 2, 0), min(box[c, 1] + 2, phi.shape[2])):
+                out[k, b, a] = lut[0]
         for b in range(box[c, 2], box[c, 3]):
             for a in range(box[c, 0], box[c, 1]):
                 out[k, b, a] = lut[int(phi[c, b, a] * np.float32(LUT - 1) + np.float32(0.5))]
@@ -127,8 +129,8 @@ def _occupy(row0, row1, ox, oy, scale, dist, org, box, tab, rough1, rough2, one,
             w[1, x] = (f(3.0) * t * t * t - f(6.0) * t * t + f(4.0)) / f(6.0)
             w[2, x] = (f(3.0) * q * q * q - f(6.0) * q * q + f(4.0)) / f(6.0)
             w[3, x] = t * t * t / f(6.0)
-        line[:3] = f(-11.0)
-        line[size + 3:] = f(-11.0)
+        line[:] = f(-11.0)
+        i0, i1 = max(box[k, 0] - 1, 0), min(box[k, 1] + 1, size)
         for y in range(y0, y1):
             v = v0 + y * step
             j = int(math.floor(v))
@@ -138,7 +140,7 @@ def _occupy(row0, row1, ox, oy, scale, dist, org, box, tab, rough1, rough2, one,
             c, d = (f(3.0) * q * q * q - f(6.0) * q * q + f(4.0)) / f(6.0), t * t * t / f(6.0)
             r0, r1 = dist[k, max(j - 1, 0)], dist[k, j]
             r2, r3 = dist[k, min(j + 1, size - 1)], dist[k, min(j + 2, size - 1)]
-            for i in range(size):
+            for i in range(i0, i1):
                 line[i + 3] = a * r0[i] + b * r1[i] + c * r2[i] + d * r3[i]
             _best_two(line, ix[x0:x1], w[:, x0:x1], rough1[y, x0:x1], rough2[y, x0:x1], tab[k, WAVE_C], tab[k, WAVE_S],
                       k, one[y, x0:x1], two[y, x0:x1], who[y, x0:x1], nxt[y, x0:x1], x1 - x0)

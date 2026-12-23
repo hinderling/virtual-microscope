@@ -58,7 +58,7 @@ def _row_drive(f, s, wob, act, out, m, x0, dy, q, push, act_on):
         p += core * max(one - xx * dx * dx - f32(2.0) * xy * dx * dy - yy * dy2, zero)
         # ... a rounded cell is a taut sphere, and far-flung parts are reeled in
         p += ball * min(max(f32(0.55) * (radius - d), f32(-2.6)), f32(2.6))
-        out[a] = p - f32(0.10) * max(d - span, zero)
+        out[a] = p - f32(0.14) * max(d - span, zero)
     if act_on:
         for a in range(m):
             dx = x0 + f32(a) * f32(GRID)

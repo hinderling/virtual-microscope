@@ -290,7 +290,7 @@ class Sheet:
         self.pad = GRID * math.ceil(max(84.0, 3.6 * self.r_mean) / GRID)
         self.gnx = int(round((self.width + 2.0 * self.pad) / GRID)) + 1
         self.gny = int(round((self.height + 2.0 * self.pad) / GRID)) + 1
-        self.patch = int(np.clip(8 * math.ceil(5.4 * self.r_mean / GRID / 8.0), 40, 96))
+        self.patch = int(np.clip(8 * math.ceil(7.4 * self.r_mean / GRID / 8.0), 48, 120))
         side = (self.width + 2.0 * self.pad) * (self.height + 2.0 * self.pad)
         n = int(round(n_cells * side / (self.width * self.height)))
         self.cap = 0
@@ -946,6 +946,9 @@ class Sheet:
         out = self._measure(ids)
         hit = ids[out[ids, 7] > 6.0]
         self.shock[hit] = np.maximum(self.shock[hit], self.rng.uniform(0.75, 1.3, len(hit)))
+        self.edge[hit] = np.maximum(self.edge[hit], np.clip(out[hit, 7] / (0.42 * self.r0[hit]) - 0.9, 0.0, 1.0))
+        size = np.maximum(np.hypot(out[hit, 5], out[hit, 6]), 1e-9)
+        self.headx[hit], self.heady[hit] = out[hit, 5] / size, out[hit, 6] / size
         self.bare = self._bare_area()
         self.open = self.healing = True
         S = np.minimum(self.S, 1.0)
