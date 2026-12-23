@@ -34,8 +34,8 @@ def distances(phi, slots, box, out, ell, top):
 
 
 @njit(cache=True, fastmath=True, nogil=True)
-def territories(psi, which, slots, u0, v0, step, box, id1, id2, d1, d2, d3):
-    """Find the cell under every pixel and its two closest rivals.
+def territories(psi, which, slots, u0, v0, step, box, id1, id2, id3, d1, d2, d3, d4):
+    """Find the cell under every pixel and its three closest rivals.
 
     ``psi`` is interpolated with cubic B-splines, so outlines are smooth at any magnification.
     Image ``q`` shows cell ``slots[which[q]]``; pixel x lies at node ``u0[q] + x * step``.
@@ -45,9 +45,11 @@ def territories(psi, which, slots, u0, v0, step, box, id1, id2, d1, d2, d3):
     f32 = np.float32
     id1[:] = -1
     id2[:] = -1
+    id3[:] = -1
     d1[:] = FAR
     d2[:] = FAR
     d3[:] = FAR
+    d4[:] = FAR
     line = np.empty(p, np.float32)
     kx = np.empty(w, np.int64)
     wx = np.empty((w, 4), np.float32)
@@ -82,28 +84,35 @@ def territories(psi, which, slots, u0, v0, step, box, id1, id2, d1, d2, d3):
             for x in range(x0, x1):
                 i = kx[x]
                 c = wx[x, 0] * line[i] + wx[x, 1] * line[i + 1] + wx[x, 2] * line[i + 2] + wx[x, 3] * line[i + 3]
-                if c <= d3[y, x]:
+                if c <= d4[y, x]:
                     continue
-                if c > d1[y, x]:
+                if c <= d3[y, x]:
+                    d4[y, x] = c
+                    continue
+                d4[y, x] = d3[y, x]
+                if c > d2[y, x]:
                     d3[y, x] = d2[y, x]
-                    d2[y, x] = d1[y, x]
-                    id2[y, x] = id1[y, x]
-                    d1[y, x] = c
-                    id1[y, x] = k
-                elif c > d2[y, x]:
-                    d3[y, x] = d2[y, x]
-                    d2[y, x] = c
-                    id2[y, x] = k
+                    id3[y, x] = id2[y, x]
+                    if c > d1[y, x]:
+                        d2[y, x] = d1[y, x]
+                        id2[y, x] = id1[y, x]
+                        d1[y, x] = c
+                        id1[y, x] = k
+                    else:
+                        d2[y, x] = c
+                        id2[y, x] = k
                 else:
                     d3[y, x] = c
+                    id3[y, x] = k
 
 
 @njit(cache=True, fastmath=True, nogil=True)
-def borders(id1, id2, d1, d2, d3, table, ox, oy, s, ww, wh, ell, edge, near, cover):
+def borders(id1, id2, id3, d1, d2, d3, d4, table, ox, oy, s, ww, wh, ell, edge, near, cover):
     """Distance ``edge`` of every pixel to the border of its cell (um, < 0 on bare substrate).
 
     Two sisters share one body until the contractile ring has passed: their border appears
-    from both ends inwards (``RING`` runs from beyond the cell's edge to -1.3).
+    from both ends inwards (``RING`` runs from beyond the cell's edge to -1.3).  Up to then
+    they count as one cell, and ``id2`` becomes the closest true neighbour of the pair.
     ``near`` is the distance to the closest corner of three cells,
     ``cover`` falls to 0 on bare substrate only: two cells in contact leave no gap.
     """
@@ -124,19 +133,27 @@ def borders(id1, id2, d1, d2, d3, table, ox, oy, s, ww, wh, ell, edge, near, cov
             d = half * (a - b)
             t = half * (a - c)
             free = a + slack
-            if id2[y, x] >= 0 and table[k, RING] > f32(-1.3) and int(table[k, SISTER]) == id2[y, x]:
-                dx = f32(ox + (x + 0.5) / s) - table[k, MIDX]
-                dy = f32(wy) - table[k, MIDY]
+            i, j = id2[y, x], id3[y, x]
+            p = -1                                            # one of two sisters among the closest three
+            if i >= 0 and table[k, RING] > f32(-1.3) and (int(table[k, SISTER]) == i or int(table[k, SISTER]) == j):
+                p = k
+            elif j >= 0 and table[i, RING] > f32(-1.3) and int(table[i, SISTER]) == j:
+                p = i
+            if p >= 0:
+                dx = f32(ox + (x + 0.5) / s) - table[p, MIDX]
+                dy = f32(wy) - table[p, MIDY]
                 dx -= f32(ww) * f32(math.floor(dx / f32(ww) + half))
                 dy -= f32(wh) * f32(math.floor(dy / f32(wh) + half))
-                off = abs(dy * table[k, AXC] - dx * table[k, AXS])
-                v = min(max((off - table[k, RING]) / f32(2.4) + half, f32(0.0)), f32(1.0))
+                off = abs(dy * table[p, AXC] - dx * table[p, AXS])
+                v = min(max((off - table[p, RING]) / f32(2.4) + half, f32(0.0)), f32(1.0))
                 v = v * v * (f32(3.0) - f32(2.0) * v)
-                joint = max(a, b)                         # both fields show the common body here
-                free += (f32(1.0) - v) * (joint - a)
-                u = half * (joint - c)
-                d = u + v * (d - u)
-                t = max(t, u) + v * (t - max(t, u))
+                u = half * (a - d4[y, x])
+                t = u + v * (t - u)
+                if p == k and int(table[k, SISTER]) == i:
+                    u = half * (a - c)                        # both fields show the common body here
+                    d = u + v * (d - u)
+                    if v < half:
+                        id2[y, x] = j
             v = min(max(free * f32(0.7) + f32(0.1), f32(0.0)), f32(1.0))
             cover[y, x] = v * v * (f32(3.0) - f32(2.0) * v)
             # Smooth minimum of the distances to the neighbour and to bare substrate

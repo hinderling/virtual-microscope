@@ -149,11 +149,12 @@ class View:
         for a, k in enumerate(self.seen):
             if self.table[k, kn.RING] > -1.3:
                 self._join(psi[a], k, box, ell)
-        self.id1, self.id2 = np.empty(shape, np.int32), np.empty(shape, np.int32)
-        d1, d2, d3 = (np.empty(shape, F32) for _ in range(3))
-        kn.territories(psi, self.which, self.seen, self.u0, self.v0, self.step, box, self.id1, self.id2, d1, d2, d3)
+        self.id1, self.id2, id3 = (np.empty(shape, np.int32) for _ in range(3))
+        d1, d2, d3, d4 = (np.empty(shape, F32) for _ in range(4))
+        kn.territories(psi, self.which, self.seen, self.u0, self.v0, self.step, box, self.id1, self.id2, id3,
+                       d1, d2, d3, d4)
         self.edge, self.near, self.cover = (np.empty(shape, F32) for _ in range(3))
-        kn.borders(self.id1, self.id2, d1, d2, d3, self.table, self.ox, self.oy, self.s, t.w, t.hgt, ell,
+        kn.borders(self.id1, self.id2, id3, d1, d2, d3, d4, self.table, self.ox, self.oy, self.s, t.w, t.hgt, ell,
                    self.edge, self.near, self.cover)
 
     def _join(self, psi: np.ndarray, k: int, box: np.ndarray, ell: float) -> None:
