@@ -24,6 +24,7 @@ from scipy import fft as sfft
 
 UM_PER_PX = 0.35
 N_MEDIUM = 1.36
+OPENING = {"phase": 0.62, "brightfield": 0.80}     # share of the aperture free for refracted light
 DN_LIPID = 0.105
 
 # magnification -> numerical aperture
@@ -71,7 +72,6 @@ def bead_table(mag: int, mode: str, dn: float = DN_LIPID) -> np.ndarray:
     The last axis runs over distance / ``extent(r)``.
     """
     na = NA.get(mag, 0.42)
-    n = 128
     out = np.empty((N_R, N_Z, N_Q), dtype=np.float32)
     # Points on the condenser aperture (radius / NA) with their colour (um) and weight.
     # White light washes out the finest interference rings.
@@ -81,6 +81,7 @@ def bead_table(mag: int, mode: str, dn: float = DN_LIPID) -> np.ndarray:
         sources = ((0.10, 0.55, 0.5), (0.24, 0.50, 1.0), (0.42, 0.59, 1.4))
     for a, r in enumerate(_radii()):
         half = 1.12 * extent(r)
+        n = 96 if r < 3.0 else 128
         dx = 2.0 * half / n * UM_PER_PX
         ax = (np.arange(n) - n // 2) * dx
         rho = np.hypot(ax[None], ax[:, None])
@@ -91,6 +92,13 @@ def bead_table(mag: int, mode: str, dn: float = DN_LIPID) -> np.ndarray:
             for sy in (-0.25, 0.25):
                 q = (ax[None] + sx * dx) ** 2 + (ax[:, None] + sy * dx) ** 2
                 thick += 0.5 * np.sqrt(np.maximum(R * R - q, 0.0))
+        # A ball is a strong lens: rays near its rim are bent past the aperture and lost,
+        # which draws the bold dark outline (bolder at low aperture)
+        bend = OPENING[mode] * na / N_MEDIUM / (2.0 * dn / N_MEDIUM)
+        crit = bend / math.hypot(1.0, bend)
+        x = np.clip((rho / R - crit) / 0.055, -40.0, 40.0)
+        limb = np.where(rho < R + 0.5 * dx, 1.0 - 0.80 / (1.0 + np.exp(-x)), 1.0)
+        limb = cv2.GaussianBlur(limb, (0, 0), 0.7)
         f = np.fft.fftfreq(n, dx)
         fx, fy = f[None], f[:, None]
         f2 = fx ** 2 + fy ** 2
@@ -101,7 +109,7 @@ def bead_table(mag: int, mode: str, dn: float = DN_LIPID) -> np.ndarray:
         for rel, lam, weight in sources:
             pupil = 1.0 / (1.0 + np.exp(np.minimum((np.sqrt(f2) * lam / na - 1.0) / 0.02, 60.0)))
             kz = 2.0 * np.pi * np.sqrt(np.maximum((N_MEDIUM / lam) ** 2 - f2, 0.0))
-            obj = np.exp(2j * np.pi / lam * dn * thick)
+            obj = np.exp(2j * np.pi / lam * dn * thick) * limb
             k = int(round(rel * na / lam * n * dx))
             wave = np.exp(2j * np.pi * k * np.arange(n) / n)[None]
             spec = sfft.fft2((obj * wave).astype(np.complex64), workers=1)
@@ -122,7 +130,12 @@ def bead_table(mag: int, mode: str, dn: float = DN_LIPID) -> np.ndarray:
         for b in range(N_Q - 2, -1, -1):
             if count[b] == 1 and b > 0:
                 prof[:, b] = prof[:, b + 1]
-        edge = np.clip((np.linspace(0.0, 1.0, N_Q) - 0.72) / 0.28, 0.0, 1.0)
+        # Large droplets are never perfect spheres, which blurs the target-like rings inside
+        q = np.linspace(0.0, 1.0, N_Q)
+        soft = cv2.GaussianBlur(prof.astype(np.float32), (0, 0), sigmaX=7.0, sigmaY=0.01, borderType=cv2.BORDER_REFLECT)
+        w = min(max((r - 3.0) / 4.0, 0.0), 0.85) / (1.0 + np.exp(np.clip((q * extent(r) / r - 0.78) / 0.05, -40, 40)))
+        prof = prof * (1.0 - w) + soft * w
+        edge = np.clip((q - 0.72) / 0.28, 0.0, 1.0)
         fade = 1.0 - edge * edge * (3.0 - 2.0 * edge)
         prof = (prof - prof[:, -6:].mean(1, keepdims=True)) * fade
         out[a] = prof
@@ -266,8 +279,8 @@ def stamp_balls(img, px, py, r, sigma, amp, scale, table):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def stamp_rods(img, own, px, py, ang, half, width, amp, cell, scale):
-    """Add soft capsules (mitochondria, granules); each is clipped to its own cell."""
+def stamp_rods(img, own, px, py, ang, half, width, bend, amp, cell, scale):
+    """Add soft, slightly curved capsules (mitochondria); each is clipped to its own cell."""
     f32 = np.float32
     H, W = img.shape
     for i in range(px.shape[0]):
@@ -282,6 +295,7 @@ def stamp_rods(img, own, px, py, ang, half, width, amp, cell, scale):
         s = f32(math.sin(ang[i]))
         g = f32(0.5 / (w * w))
         A = f32(amp[i])
+        k = f32(bend[i] / scale)
         Lf = f32(L)
         cut = f32(2.4 * w) ** 2
         off = f32(math.exp(-0.5 * 2.4 ** 2))
@@ -291,8 +305,9 @@ def stamp_rods(img, own, px, py, ang, half, width, amp, cell, scale):
                 if own[y, x] != cell[i]:
                     continue
                 dx = f32(x - px[i])
-                t = abs(dx * c + dy * s) - Lf
-                n = dy * c - dx * s
+                u = dx * c + dy * s
+                t = abs(u) - Lf
+                n = dy * c - dx * s - k * u * u
                 d2 = n * n
                 if t > f32(0.0):
                     d2 += t * t

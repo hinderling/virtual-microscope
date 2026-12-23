@@ -42,7 +42,7 @@ MAX_NUCLEOLI = 5
 
 # Cells
 SHAPE_RATE = 0.30     # 1/s, elastic return of an element to its place in the cell
-PLASTIC_TAU = 45.0    # s, the cell forgets its old shape
+PLASTIC_TAU = 160.0   # s, the cell forgets its old shape
 RUFFLE_SD, RUFFLE_TAU = 3.6, 22.0    # px, s: active wandering of the elements
 HEIGHT = 19.0         # px, apical height of an average cell
 
@@ -60,7 +60,7 @@ STICK = 1.8           # px, reach of the adhesion between droplets
 R_BORN = 0.18         # px, droplets appear and vanish far below the resolution limit
 TRANSFER_RATE = 0.0042  # 1/s per touching pair
 
-MITO_PER_CELL = 110
+MITO_PER_CELL = 190
 
 
 # ── Geometry of the monolayer ────────────────────────────────────────────────
@@ -571,8 +571,8 @@ class Culture:
         self.lipolytic = 0.0
         self.transfers = 0
         self._build_cells()
-        self._build_nuclei()
         self._build_textures()
+        self._build_nuclei()
         self._clear_droplets()
         self._build_mitochondria()
 
@@ -625,16 +625,21 @@ class Culture:
             self.skin[i] = np.mean(-KAPPA * np.log(np.exp(-d / KAPPA).sum(1)))
         self.swell = np.ones(n)
         self.ruffle = rng.normal(0.0, RUFFLE_SD, (n, K, 2)) * 0.5
-        for _ in range(420):
-            relax_elements(self.ex, self.ey, self.vx, self.vy, self.qx, self.qy, self.ruffle,
-                           self.spacing, self.swell, 0.25, W, H, 0.55, 0.7, 0.02)
+        # The cells grow from compact seeds until they fill the dish.  Placing them at full
+        # size would trap elements behind a neighbour and tear pieces off a cell.
+        self.ex = c[:, :1] + 0.3 * self.qx
+        self.ey = c[:, 1:] + 0.3 * self.qy
+        for i in range(480):
+            size = np.full(n, 0.3 + 0.7 * min(1.0, i / 300.0))
+            relax_elements(self.ex, self.ey, self.vx, self.vy, self.qx, self.qy, self.ruffle * size[:, None, None],
+                           self.spacing, size, 0.25, W, H, 0.55, 0.7, 0.02)
         self.vx[:] = 0.0
         self.vy[:] = 0.0
         self.neigh = np.empty((n, N_NEIGH), dtype=np.int64)
         cell_neighbours(self.ex, self.ey, W, H, self.neigh)
         self.top = HEIGHT * np.exp(rng.normal(0.0, 0.10, n))
         self.top0 = self.top.copy()
-        self.density = np.exp(rng.normal(0.0, 0.10, n))         # granularity / protein content
+        self.density = np.exp(rng.normal(0.0, 0.14, n))         # granularity / protein content
         self.swirl = np.zeros((n, 3))
         self.hub = np.zeros((n, 2))
         # Own metabolism: some cells store lipid, others burn it, and this drifts
@@ -665,6 +670,14 @@ class Culture:
         self.nr = np.array(r0)
         self.nvx, self.nvy = np.zeros(m), np.zeros(m)
         self.nwander = np.zeros((m, 2))
+        # Find a place inside the cell; a nucleus that does not fit is smaller
+        for i in range(120):
+            vx, vy = self._nuclear_velocity(0.3)
+            self.nx += 0.3 * vx
+            self.ny += 0.3 * vy
+            if i >= 60:
+                room = self.planes(self.nx, self.ny, self.ncell)[:, 0] - 2.0
+                self.nr -= 0.05 * np.clip(self.nr - room, 0.0, None) * (self.nr > 7.5)
         # Outline: a circle with a few low harmonics; ``nfree`` = (relaxed, after contacts)
         th = 2 * np.pi * np.arange(N_ANG) / N_ANG
         form = np.ones((m, N_ANG))
@@ -710,7 +723,7 @@ class Culture:
         per = np.round(MITO_PER_CELL * self.density[: self.n_cells]
                        * self.area[: self.n_cells] / self.area[: self.n_cells].mean()).astype(int)
         cell = np.repeat(np.arange(self.n_cells), per)
-        x, y = self.random_points(cell, 1.5, peri=0.35)
+        x, y = self.random_points(cell, 1.5, peri=0.6)
         m = len(cell)
         self.mcell = cell
         d = np.hypot(self._dx(x[:, None] - self.ex[cell]), self._dy(y[:, None] - self.ey[cell]))
@@ -725,9 +738,15 @@ class Culture:
         # Mitochondria radiate loosely from the nucleus
         c = np.array([self._centre(i) for i in range(self.n_cells)])
         self.mang = np.arctan2(self._dy(y - c[cell, 1]), self._dx(x - c[cell, 0])) + rng.normal(0.0, 0.7, m)
-        self.mhalf = np.column_stack([rng.gamma(4.0, 0.55, m) + 0.5, rng.uniform(0.62, 0.95, m)])
+        self.mhalf = np.column_stack([rng.gamma(3.5, 0.75, m) + 0.6, rng.uniform(0.55, 0.85, m)])
+        self.mbend = rng.normal(0.0, 0.055, m)                  # curvature (1/px)
         self.mz = rng.uniform(0.2, 0.8, m)
-        self.mdark = rng.uniform(0.55, 1.15, m)
+        self.mdark = rng.uniform(0.35, 1.1, m)
+        # Some are compact and dense: lysosomes, peroxisomes, residual bodies
+        dense = rng.random(m) < 0.30
+        self.mhalf[dense, 0] = rng.uniform(0.0, 0.5, dense.sum())
+        self.mhalf[dense, 1] = rng.uniform(0.50, 0.95, dense.sum())
+        self.mdark[dense] = rng.uniform(0.6, 1.7, dense.sum())
 
     # ── Small helpers ────────────────────────────────────────────────────────
 
@@ -964,11 +983,21 @@ class Culture:
         b = math.exp(-h / 12.0)
         self.swirl = self.swirl * b + math.sqrt(1 - b * b) * np.array([0.0030, 0.09, 0.09]) * rng.standard_normal(self.swirl.shape)
 
-        # Nuclei: carried by the cytoplasm, wander a little, stay clear of border and twin
         m = len(self.nx)
-        p = self.planes(self.nx, self.ny, self.ncell)
         c = math.exp(-h / 6.0)
         self.nwander = self.nwander * c + math.sqrt(1 - c * c) * 0.10 * rng.standard_normal((m, 2))
+        vx, vy = self._nuclear_velocity(h)
+        self._nuclear_drift = np.column_stack([vx, vy])
+        self.nspin = self.nspin * c + math.sqrt(1 - c * c) * 0.006 * rng.standard_normal(m)
+        self.nang += h * self.nspin
+        q = math.exp(-h / 40.0)
+        d = self.nucleoli[..., :3] - self.nucleoli_home
+        self.nucleoli[..., :3] = self.nucleoli_home + d * q + math.sqrt(1 - q * q) * 0.05 * rng.standard_normal(d.shape)
+        self.nz += (1.0 - math.exp(-h / 6.0)) * (0.46 * self.top[self.ncell] - self.nz)
+
+    def _nuclear_velocity(self, h: float) -> tuple[np.ndarray, np.ndarray]:
+        """Nuclei are carried by the cytoplasm, wander a little, stay clear of border and twin."""
+        p = self.planes(self.nx, self.ny, self.ncell)
         lack = np.maximum(self.nr * 0.98 + 3.0 - p[:, 0], 0.0) * (1.0 - math.exp(-h / 2.5)) / h
         cx, cy = self.ex.mean(1)[self.ncell], self.ey.mean(1)[self.ncell]
         vx = p[:, 3] + self.nwander[:, 0] + lack * p[:, 1] + 0.010 * self._dx(cx - self.nx)
@@ -982,13 +1011,7 @@ class Culture:
             vy[k] -= f * dy / d
             vx[k + 1] += f * dx / d
             vy[k + 1] += f * dy / d
-        self._nuclear_drift = np.column_stack([vx, vy])
-        self.nspin = self.nspin * c + math.sqrt(1 - c * c) * 0.006 * rng.standard_normal(m)
-        self.nang += h * self.nspin
-        q = math.exp(-h / 40.0)
-        d = self.nucleoli[..., :3] - self.nucleoli_home
-        self.nucleoli[..., :3] = self.nucleoli_home + d * q + math.sqrt(1 - q * q) * 0.05 * rng.standard_normal(d.shape)
-        self.nz += (1.0 - math.exp(-h / 6.0)) * (0.46 * self.top[self.ncell] - self.nz)
+        return vx, vy
 
     def _growth(self, h: float, metabolism: float) -> np.ndarray:
         """Radial growth rate of every droplet (px/s); also creates new droplets."""
@@ -1000,7 +1023,7 @@ class Culture:
         # Resting cells hover around their own set point
         rest = 0.0045 * self.mood * np.where(self.mood > 0.0, room, 1.0) * (1.0 - max(self.lipogenic, self.lipolytic))
         size = self.r / (self.r + 1.0)
-        rate = metabolism * self.taste * size * (0.062 * gen - 0.105 * lys + rest)[self.cell]
+        rate = metabolism * self.taste * size * (0.062 * gen - 0.058 * lys + rest)[self.cell]
         # Newborn droplets are filled by the ER until they reach their first size
         young = self.goal > self.r
         rate = np.where(young, np.maximum(rate, 0.0) + metabolism * 0.22 * (1.0 - 0.6 * self.lipolytic), rate)

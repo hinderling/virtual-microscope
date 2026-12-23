@@ -22,6 +22,8 @@ from virtual_microscope.pipeline.image_utils import fast_blur
 F32 = np.float32
 FOCUS_HEIGHT = 0.42 * cu.HEIGHT     # focal plane (px above the glass) at Z = 0
 FAR = 1e3
+DEEP = 20.0         # px; further inside a cell its height no longer depends on the border
+REACH = 78.0        # px around the elements of a cell in which its distance is evaluated; must cover 2 DEEP
 
 
 # ── Geometry kernels ─────────────────────────────────────────────────────────
@@ -56,10 +58,10 @@ def raster_cells(ox, oy, scale, ex, ey, skin, kind, warp, WW, HH, step, b1, b2, 
     best = np.full((ny, nx), f32(FAR))
     px = np.empty(cu.K, np.float32)
     py = np.empty(cu.K, np.float32)
-    reach = f32(60.0)
+    reach = f32(REACH)
     inv = f32(1.0 / (step * scale))
     kap = f32(cu.KAPPA)
-    slack = f32(60.0)
+    slack = f32(2.0 * DEEP + 4.0)
     for c in range(ex.shape[0]):
         cx = 0.0
         cy = 0.0
@@ -144,8 +146,8 @@ def shape_layer(b1, b2, bg, own, top, lumen, patchy, thick, edge, free, tube):
     half = f32(0.5)
     for y in range(H):
         for x in range(W):
-            e = half * (b2[y, x] - b1[y, x])
-            f = half * (bg[y, x] - b1[y, x])
+            e = min(half * (b2[y, x] - b1[y, x]), f32(DEEP))
+            f = min(half * (bg[y, x] - b1[y, x]), f32(DEEP))
             edge[y, x] = e
             free[y, x] = f
             if f <= f32(0.0) or own[y, x] < 0:
@@ -252,7 +254,11 @@ def compose_phase(own, edge, free, thick, tube, body, rim, chro, nucl, mito, gra
             w = tube[y, x]
             # Cleft between neighbours; it opens into a canaliculus where w > 0
             d = e - w
-            line = math.exp(-e * e * s2) * (f32(0.20) + f32(0.05) * patchy[y, x])
+            # neighbours overlap obliquely here and meet edge to edge there, so the line
+            # changes its strength and width, frays and nearly vanishes in places
+            j = min(max(f32(0.75) + f32(0.30) * patchy[y, x] + f32(0.22) * grain[y, x], f32(0.12)), f32(1.9))
+            line = j * (f32(0.15) * math.exp(-e * e * s2) + f32(0.07) * math.exp(-e * f32(0.45)))
+            line -= f32(0.06) * math.exp(-(e - f32(3.4)) ** 2 * f32(0.35)) * max(patchy[y, x], f32(0.0))
             if w > f32(0.05):
                 k = min(w, one)
                 lum = one / (one + math.exp(min(max(d * f32(3.2), f32(-30.0)), f32(30.0))))
@@ -260,9 +266,9 @@ def compose_phase(own, edge, free, thick, tube, body, rim, chro, nucl, mito, gra
                 line += k * (f32(0.62) * lum - f32(0.16) * wall)
             f = free[y, x]
             hem = f32(0.10) * math.exp(-(f - f32(1.8)) ** 2 * f32(0.25))
-            v = t * (f32(0.80) * g + cyt * (f32(0.050) * grain[y, x] + f32(0.045) * patchy[y, x]))
+            v = t * (f32(0.80) * g + cyt * (f32(0.060) * grain[y, x] + f32(0.075) * patchy[y, x]))
             v += cyt * mito[y, x] * f32(0.26) * g + hem - line * min(t * f32(2.0), one)
-            v += -f32(0.17) * min(b * f32(1.6), one) + f32(0.055) * rim[y, x] + f32(0.022) * chro[y, x] * b
+            v += -f32(0.17) * min(b * f32(1.6), one) + f32(0.065) * rim[y, x] + f32(0.055) * chro[y, x] * b
             v += f32(0.34) * nucl[y, x] * min(b * f32(3.0), one)
             opd[y, x] = v
 
@@ -278,14 +284,16 @@ def compose_membrane(own, edge, free, thick, tube, body, grain, patchy, lumen, b
     for y in range(H):
         for x in range(W):
             t = thick[y, x]
+            f = free[y, x]
             if t <= f32(0.0):
-                out[y, x] = f32(0.0)
+                # Bare glass; the margin of the next cell still glows through its blur
+                d = f - f32(0.9)
+                out[y, x] = f32(46.0) * amp * math.exp(-d * d * s2 * f32(0.6)) if f > f32(-12.0) else f32(0.0)
                 continue
             e = edge[y, x]
             w = tube[y, x]
-            f = free[y, x]
             # Junctional density varies along a contact, and the wall may be slanted
-            j = min(max(f32(0.72) + f32(0.24) * patchy[y, x] + f32(0.16) * lumen[y, x], f32(0.30)), f32(1.5))
+            j = min(max(f32(0.72) + f32(0.26) * patchy[y, x] + f32(0.16) * lumen[y, x] + f32(0.10) * grain[y, x], f32(0.30)), f32(1.7))
             lean = f32(2.6) + f32(1.5) * min(max(f32(0.8) * lumen[y, x] - f32(0.5) * patchy[y, x], f32(-1.0)), f32(2.0))
             v = f32(0.0)
             if e < f32(26.0):
@@ -296,7 +304,7 @@ def compose_membrane(own, edge, free, thick, tube, body, grain, patchy, lumen, b
             if f < f32(20.0):
                 d = f - f32(0.9)
                 v += (one + f32(0.35) * patchy[y, x]) * f32(46.0) * amp * math.exp(-d * d * s2 * f32(0.6))
-            v += t * (f32(13.0) + f32(3.2) * grain[y, x] + f32(3.0) * patchy[y, x]) * (one - f32(0.42) * min(f32(1.5) * body[y, x], one))
+            v += t * (f32(14.0) + f32(5.0) * grain[y, x] + f32(3.6) * patchy[y, x]) * (one - f32(0.42) * min(f32(1.5) * body[y, x], one))
             out[y, x] = max(v, f32(0.0))
 
 
@@ -369,17 +377,45 @@ class Dirt:
             rng.uniform(0, W, n), rng.uniform(0, H, n), rng.uniform(42.0, 60.0, n), rng.uniform(1.6, 3.6, n), rng.uniform(0.25, 0.5, n)])
         self.drift = np.zeros((n, 2))
         self.wind = np.zeros(2)
-        # One rounded-up dead cell stuck to the layer: main body, then blebs
+        # One rounded-up dead cell stuck to the layer, preferably where it came from
         if culture.n_gap:
             c = np.array(culture._centre(culture.n_cells)) + rng.normal(0.0, 4.0, 2)
         else:
             c = rng.uniform((0, 0), (W, H))
-        t = rng.uniform(0, 2 * np.pi, 5)
-        rb = rng.uniform(3.5, 7.0, 5)
-        self.corpse = np.vstack([[0.0, 0.0, 13.0], np.column_stack([11.5 * np.cos(t), 11.5 * np.sin(t), rb])])
         self.corpse_at = c
         self.corpse_v = np.zeros(3)
         self.corpse_tilt = np.zeros(3)
+        self._draw_corpse(rng)
+
+    CORPSE_PX, CORPSE_RES = 72, 4       # size of its picture (world px), samples per px
+    CORPSE_Z = 12.0
+
+    def _draw_corpse(self, rng: np.random.Generator) -> None:
+        """Pictures of the dead cell: thickness, phase contrast and brightfield (relative to 1).
+
+        The body has shrunk and blebbed, its content has clotted into coarse granules.
+        """
+        n = self.CORPSE_PX * self.CORPSE_RES
+        ax = (np.arange(n) + 0.5) / self.CORPSE_RES - 0.5 * self.CORPSE_PX
+        x, y = np.meshgrid(ax, ax)
+        wob = [cu.noise_tile(rng, (n, n), 4.0 * self.CORPSE_RES) for _ in range(2)]
+        x, y = x + 0.9 * wob[0], y + 0.9 * wob[1]
+        t = rng.uniform(0, 2 * np.pi, 6)
+        lobes = [(0.0, 0.0, 11.5), *zip(rng.uniform(8, 12, 6) * np.cos(t), rng.uniform(8, 12, 6) * np.sin(t), rng.uniform(2.6, 5.5, 6))]
+        q = sum(np.exp(-(np.hypot(x - a, y - b) - r) / 1.1) for a, b, r in lobes)
+        d = -1.1 * np.log(q + 1e-12)                                    # distance from the outline, < 0 inside
+        inside = 1.0 / (1.0 + np.exp(np.clip(d / 0.45, -40, 40)))
+        thick = np.sqrt(np.clip(-d, 0.0, 11.5) / 11.5)
+        clot = np.tanh(0.8 * cu.noise_tile(rng, (n, n), 1.5 * self.CORPSE_RES) + 0.7 * cu.noise_tile(rng, (n, n), 0.7 * self.CORPSE_RES))
+        halo = np.where(d > 0.0, np.exp(-d / 4.0), 0.0)
+        rim = np.exp(-0.5 * ((d + 0.5) / 0.7) ** 2)
+        phase = 0.62 * halo + inside * (0.42 + 0.42 * clot - 0.10 * thick) - 0.55 * rim
+        bright = 0.10 * halo * np.exp(-d / 6.0) + inside * (-0.20 + 0.20 * clot) - 0.42 * rim
+        self.corpse = {
+            "thick": (thick * (1.0 + 0.35 * clot) * inside).astype(F32),
+            "phase": phase.astype(F32), "brightfield": bright.astype(F32), "inside": inside.astype(F32),
+            "dna": (inside * np.clip(cu.noise_tile(rng, (n, n), 2.4 * self.CORPSE_RES) - 0.9, 0.0, 1.2) * (d < -2.5)).astype(F32),
+        }
 
     def step(self, dt: float) -> None:
         rng = self.rng
@@ -393,14 +429,27 @@ class Dirt:
         self.corpse_v = self.corpse_v * b + math.sqrt(1 - b * b) * np.array([0.5, 0.5, 0.03]) * rng.standard_normal(3)
         self.corpse_tilt += dt * (self.corpse_v - 0.25 * self.corpse_tilt)
 
-    def corpse_parts(self) -> np.ndarray:
-        """(x, y, radius) of the dead cell's body and blebs."""
-        a = self.corpse_tilt[2]
-        c, s = math.cos(a), math.sin(a)
-        p = self.corpse.copy()
-        p[:, 0] = self.corpse_at[0] + self.corpse_tilt[0] + c * self.corpse[:, 0] - s * self.corpse[:, 1]
-        p[:, 1] = self.corpse_at[1] + self.corpse_tilt[1] + s * self.corpse[:, 0] + c * self.corpse[:, 1]
-        return p
+    def corpse_picture(self, kind: str, view, sigma: float) -> np.ndarray | None:
+        """Picture ``kind`` of the dead cell in the field of view, blurred by ``sigma`` (world px)."""
+        ox, oy, scale, H, W = view
+        c, s = math.cos(self.corpse_tilt[2]), math.sin(self.corpse_tilt[2])
+        k = self.CORPSE_RES / scale
+        n = self.CORPSE_PX * self.CORPSE_RES
+        x, y = self.corpse_at + self.corpse_tilt[:2]
+        out = None
+        u, v = (x - ox) % self.W, (y - oy) % self.H
+        for i in range(-1, int(W / scale / self.W) + 2):
+            for j in range(-1, int(H / scale / self.H) + 2):
+                a, b = u + i * self.W, v + j * self.H
+                if min(a, b) < -0.7 * self.CORPSE_PX or a > W / scale + 0.7 * self.CORPSE_PX or b > H / scale + 0.7 * self.CORPSE_PX:
+                    continue
+                if out is None:
+                    out = np.zeros((H, W), dtype=F32)
+                    pic = cv2.GaussianBlur(self.corpse[kind], (0, 0), self.CORPSE_RES * math.hypot(sigma, 0.4 / scale))
+                px, py = a * scale - 0.5, b * scale - 0.5
+                M = np.array([[k * c, k * s, 0.5 * n - k * (c * px + s * py)], [-k * s, k * c, 0.5 * n + k * (s * px - c * py)]])
+                out += cv2.warpAffine(pic, M, (W, H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+        return out
 
 
 class Scene:
@@ -547,14 +596,19 @@ class Scene:
         m = q[..., 3] > 0.0
         dz = (c.nz[i][:, None] + 0.42 * nr * q[..., 2] - focus)[m]
         rad = q[..., 3][m]
-        optics.stamp_balls(nucl, qx[m], qy[m], rad, np.hypot(s0 + 0.35, 0.6 * blur * dz), np.full(len(rad), 0.62), scale, optics.ball_table())
+        sig = np.hypot(s0 + 0.35, 0.6 * blur * dz)
+        # Two or three lobes each: nucleoli are lumpy, not round
+        turn = (c.nang[i][:, None] + 9.0 * q[..., 0] + 5.0 * q[..., 2])[m]
+        for grow, off, a in ((1.0, 0.0, 0.0), (0.72, 0.75, 0.0), (0.55, 0.95, 2.2)):
+            optics.stamp_balls(nucl, qx[m] + scale * off * rad * np.cos(turn + a), qy[m] + scale * off * rad * np.sin(turn + a),
+                               grow * rad, sig, np.full(len(rad), 0.46), scale, optics.ball_table())
 
         mito = z()
         j, mx, my = self._visible(c.mx, c.my, 8.0, view)
         dz = c.mz[j] * 0.75 * c.top[c.mcell[j]] - focus
         sig = np.sqrt(c.mhalf[j, 1] ** 2 + s0 ** 2 + (0.8 * blur * dz) ** 2)
         amp = c.mdark[j] * (c.mhalf[j, 1] / sig) ** 1.3
-        optics.stamp_rods(mito, own, mx, my, c.mang[j] + c.mspin[j], c.mhalf[j, 0], sig, amp, c.mcell[j], scale)
+        optics.stamp_rods(mito, own, mx, my, c.mang[j] + c.mspin[j], c.mhalf[j, 0], sig, c.mbend[j], amp, c.mcell[j], scale)
 
         geo = dict(own=own, thick=thick, edge=edge, free=free, tube=tube, patchy=patchy, lumen=lumen, grain=grain,
                    body=body, rim=rim, chro=chro, nucl=nucl, mito=mito, nuclei=(i, px, py))
@@ -588,11 +642,12 @@ class Scene:
             j, qx, qy = self._visible(part[:, 0], part[:, 1], stretch * optics.extent(part[:, 3]), view)
             optics.stamp_beads(prod, none, qx, qy, part[j, 3], part[j, 2] - focus, part[j, 4],
                                np.full(len(j), stretch), *self.tilt, scale, table)
-        p = d.corpse_parts()
-        small = np.where(np.arange(len(p)) == 0, 4.3, 2.3)
-        j, qx, qy = self._visible(p[:, 0], p[:, 1], p[:, 2] / small * optics.extent(small), view)
-        optics.stamp_beads(prod, cover, qx, qy, small[j], np.full(len(j), 3.0) + 0.3 * (FOCUS_HEIGHT - focus),
-                           np.where(j == 0, 0.85, 0.5), (p[:, 2] / small)[j], *(2.0 * self.tilt), scale, table)
+        blur = 0.5 + 0.35 * optics.blur_per_px(mag) * abs(d.CORPSE_Z - focus)
+        dead = d.corpse_picture(mode, view, blur)
+        if dead is not None:
+            hide = d.corpse_picture("inside", view, blur)
+            cover = np.maximum(cover, hide)
+            prod *= F32(1.0) + dead
         return prod, cover
 
     def relief(self, view, focus: float, mag: int) -> tuple[np.ndarray, np.ndarray]:
@@ -607,9 +662,9 @@ class Scene:
         d = self.dirt
         j, qx, qy = self._visible(d.fixed[:, 0], d.fixed[:, 1], d.fixed[:, 3] + 8.0, view)
         optics.stamp_balls(lens, qx, qy, d.fixed[j, 3], np.full(len(j), 0.8), 0.4 * d.fixed[j, 4], scale, optics.ball_table())
-        p = d.corpse_parts()
-        j, qx, qy = self._visible(p[:, 0], p[:, 1], p[:, 2] + 8.0, view)
-        optics.stamp_balls(lens, qx, qy, p[j, 2], np.full(len(j), 1.5), np.full(len(j), 0.5), scale, optics.ball_table())
+        dead = d.corpse_picture("thick", view, 0.4)
+        if dead is not None:
+            lens += F32(1.1) * dead
         return opd + lens, lens
 
     def labels(self, view, mag: int, r_min: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -693,9 +748,9 @@ class Scene:
         j, px, py = self._visible(f[:, 0], f[:, 1], f[:, 3] + 14.0, view)
         optics.stamp_balls(img, px, py, f[j, 3], np.hypot(self.psf(mag), 0.6 * optics.blur_per_px(mag) * (f[j, 2] - focus)),
                            55.0 * f[j, 4], scale, table)
-        p = d.corpse_parts()
-        j, px, py = self._visible(p[:, 0], p[:, 1], p[:, 2] + 14.0, view)
-        optics.stamp_balls(img, px, py, p[j, 2], np.full(len(j), 1.6 + 0.3 * dz), np.where(j == 0, 24.0, 13.0), scale, table)
+        dead = d.corpse_picture("thick", view, 0.5 + 0.45 * optics.blur_per_px(mag) * abs(d.CORPSE_Z - focus))
+        if dead is not None:
+            img += F32(52.0) * dead
         # Widefield: light from above and below the focal plane spreads over the neighbourhood
         haze = F32(1.0 - self.sectioning) * (F32(0.075) * fast_blur(img, 6.0 * scale) + F32(0.085) * fast_blur(img, 22.0 * scale))
         img = img + cyt + haze + F32(2.0)
@@ -736,10 +791,9 @@ class Scene:
         f = d.fixed[~d.glow][::2]
         j, qx, qy = self._visible(f[:, 0], f[:, 1], f[:, 3] + 14.0, view)
         optics.stamp_balls(extra, qx, qy, f[j, 3], np.hypot(s0, 0.6 * k * (f[j, 2] - focus)), 14.0 * f[j, 4], scale, table)
-        p = d.corpse_parts()        # condensed, fragmented chromatin of the dead cell
-        at = np.array([[-2.0, 1.0, 4.6], [4.2, -2.4, 2.9], [1.0, 5.2, 2.2]])
-        j, qx, qy = self._visible(p[0, 0] + at[:, 0], p[0, 1] + at[:, 1], 30.0, view)
-        optics.stamp_balls(extra, qx, qy, at[j, 2], np.full(len(j), 1.3 + 0.7 * k * abs(16.0 - focus)), np.full(len(j), 74.0), scale, table)
+        dead = d.corpse_picture("dna", view, 0.6 + 0.5 * k * abs(d.CORPSE_Z - focus))      # clumps of condensed chromatin
+        if dead is not None:
+            extra += F32(150.0) * dead
         return out + auto + extra + F32(1.6)
 
     def membrane(self, view, focus: float, mag: int) -> np.ndarray:
@@ -757,8 +811,9 @@ class Scene:
         optics.stamp_balls(hole, px, py, c.r[i], sig, 0.030 * c.r[i], scale, optics.ball_table())
         inside = np.minimum(np.maximum(g["edge"] - F32(1.5), 0.0) * F32(0.4), F32(1.0))
         img *= F32(1.0) - np.minimum(hole, F32(0.6)) * inside
-        p = self.dirt.corpse_parts()
-        j, qx, qy = self._visible(p[:, 0], p[:, 1], p[:, 2] + 14.0, view)
-        optics.stamp_balls(img, qx, qy, p[j, 2], np.full(len(j), 1.5 + 0.3 * dz), np.where(j == 0, 17.0, 14.0), scale, optics.ball_table())
+        d = self.dirt
+        dead = d.corpse_picture("thick", view, 0.5 + 0.45 * optics.blur_per_px(mag) * abs(d.CORPSE_Z - focus))
+        if dead is not None:
+            img += F32(38.0) * dead
         img = fast_blur(img, max(0.35, 0.35 * s * scale))
         return img + F32(0.10 * (1.0 - self.sectioning)) * fast_blur(img, 9.0 * scale) + F32(2.0)
