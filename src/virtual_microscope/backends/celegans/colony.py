@@ -136,7 +136,7 @@ class Colony:
     def _amp(self, m: int) -> float:
         """Peak curvature x length for the present gait (levamisole etc. reduce it)."""
         s = self.sim
-        ang = min(1.05, max(0.0, s.wave_amplitude) / max(s.wavelength, 1.0) * 4.2)
+        ang = min(1.05, max(0.0, s.wave_amplitude) / max(s.wavelength, 1.0) * 3.35)
         return ang * 2 * math.pi / max(self.W[m, B.LAM], 0.2)
 
     def _pose_from_tape(self, m: int, x: float, y: float, heading: float) -> None:
@@ -152,6 +152,20 @@ class Colony:
         self.X[m, 0], self.Y[m, 0] = x, y
         B.place_body(w, self.KAP[m], self.X[m], self.Y[m])
         B.refresh_radii(np.array([m]), self.W, self.RN, self.plump)
+
+    def past_path(self, m: int, lengths: float) -> tuple[np.ndarray, np.ndarray]:
+        """Where worm ``m`` came from: its own wave continued behind the tail."""
+        w, n = self.W[m], B.N_NODES
+        u = 1.0 + np.arange(int(lengths * (n - 1))) / (n - 1)
+        i = np.floor((w[B.Q] - u) * B.TAPE_RES).astype(int) % B.TAPE_LEN
+        bend = 0.94 * self.tape[m][i] + 0.9 * (u - 1.0) * np.sin(1.7 * u + w[B.SEED])
+        x, y = self.X[m], self.Y[m]
+        th = math.atan2(y[-2] - y[-1], x[-2] - x[-1]) + np.cumsum(bend) / (n - 1)
+        ds = w[B.LEN] / (n - 1)
+        px, py = x[-1] - np.cumsum(np.cos(th)) * ds, y[-1] - np.cumsum(np.sin(th)) * ds
+        inside = [B.wall_sdf(a, b, self.wall)[0] < -(self.wall_margin + w[B.RAD]) for a, b in zip(px, py)]
+        end = len(px) if all(inside) else inside.index(False)
+        return px[:end], py[:end]
 
     def _free_spot(self, m: int, gap: float) -> bool:
         """True if worm ``m`` touches neither others nor the wall."""
@@ -169,7 +183,7 @@ class Colony:
         span = min(s.width, s.height, 2048) / 2.0 - 40.0
         self._new_worm(1.0, cx, cy, rng.uniform(0, 2 * math.pi), slot=0)
         lead = self.brain[0]
-        lead.update(roamer=True, next_rev=rng.uniform(19, 34), next_lay=rng.uniform(7, 14), drift=0.1)
+        lead.update(roamer=True, next_rev=rng.uniform(21, 34), next_lay=rng.uniform(17, 24), drift=0.1)
         hx, hy = math.cos(self.heading(0)), math.sin(self.heading(0))
         todo = [(rng.uniform(0.93, 1.06), "a") for _ in range(n_adults - 1)]
         todo += [(k, "l") for k in np.resize([0.62, 0.24, 0.40, 0.19, 0.72, 0.30, 0.22, 0.50], n_larvae)]
@@ -185,7 +199,10 @@ class Colony:
                 else:
                     x, y = cx + rng.uniform(-span, span), cy + rng.uniform(-span, span)
                 m = self._new_worm(float(scale), x, y, rng.uniform(0, 2 * math.pi))
-                if self._free_spot(m, 7.0):
+                along = (self.X[m] - cx) * hx + (self.Y[m] - cy) * hy
+                across = np.abs((self.Y[m] - cy) * hx - (self.X[m] - cx) * hy)
+                in_road = np.any((along > 0) & (along < 460) & (across < 75))   # the lead worm starts unhindered
+                if self._free_spot(m, 7.0) and not in_road:
                     near += int(close)
                     break
                 self.alive[m] = False

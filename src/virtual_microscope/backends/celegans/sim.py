@@ -145,6 +145,9 @@ class CelegansSim(SimBase):
                               well=self._well_boundary)
         col = self._colony
         for m in col.active:                               # animals already lie in their groove
+            pace = 1.0 / 47 / max(0.05, self.speed / self.worm_length)
+            px, py = col.past_path(m, 1.5 + (m * 7) % 5)
+            self._substrate.press_past(px, py, float(col.RN[m].max()), self._groove(m), pace)
             self._substrate.press(col.X[m], col.Y[m], col.RN[m], self._groove(m), whole=True)
         self._sync_lead()
 

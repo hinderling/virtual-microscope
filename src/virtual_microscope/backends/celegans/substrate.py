@@ -227,6 +227,13 @@ class Substrate:
         i0, i1 = (1, N_NODES - 2) if whole else (10, 37)
         _stamp(self.trench, math.exp(self._log_gain), X, Y, R, i0, i1, depth)
 
+    def press_past(self, X: np.ndarray, Y: np.ndarray, radius: float, depth: float, pace: float) -> None:
+        """Groove of a body that crawled in along (X, Y), newest point first, ``pace`` s per node."""
+        R = np.full(len(X), radius)
+        for i in range(0, len(X) - 1, 8):
+            fade = math.exp(-(i + 24) * pace / TAU_TRACK)
+            _stamp(self.trench, math.exp(self._log_gain), X, Y, R, i, min(i + 8, len(X) - 1), depth * fade)
+
     # ── textures ─────────────────────────────────────────────────────────
 
     def tiles(self, scale: float) -> dict[str, np.ndarray]:
