@@ -18,6 +18,8 @@ the phase / DIC / darkfield optics of the modular rig, so they always agree.
 
 from __future__ import annotations
 
+import threading
+
 import cv2
 import numpy as np
 from numba import njit
@@ -91,7 +93,7 @@ class BloodSmearSim(SimBase):
 
     instrument_class: str = "compound_microscope"
     wellplate_supported: bool = False
-    free_pan: bool = False
+    free_pan: bool = True  # the smear goes on beyond the world tile
 
     # World units across the 512 px camera: a red cell (11.6 units) is ~59 px wide
     # at 100x and ~12 px at 10x.
@@ -151,12 +153,13 @@ class BloodSmearSim(SimBase):
             SampleFluorophore("nuclei_aid", 1, "mScarlet3"),
             SampleFluorophore("membrane_aid", 2, "miRFP670"),
         ]
+        self._lock = threading.RLock()  # live view and snaps may come from two threads
         self._prepare_slide()
 
     def _prepare_slide(self):
         self._noise_rng = np.random.default_rng(self._seed + 7777)
         self._smear = Smear(
-            self.width, self.n_rbc, self.n_wbc, self.n_platelets, 
+            self.width, self.n_rbc, self.n_wbc, self.n_platelets,
             {**self.WBC_TYPES, "smudge": {"size_um": 15.0}},
             self._wbc_diff, self._abnormal_rbc, self._rouleaux_fraction, self._seed, self._featured,
         )
@@ -227,7 +230,7 @@ class BloodSmearSim(SimBase):
         film = 0.55 + 0.9 * np.clip(-t, 0, 1.6)
         film = film * (1 + 0.16 * noise(0.55, 0.55, 40) + 0.22 * noise(0.08, 0.60, 210))
         if x0 + fov > 1.1 * W:  # behind the feather edge only streaks and a drying rim remain
-            e = np.stack([self._smear.edge(gy[:, 0], int(np.floor(v / W))) [i] for i, v in enumerate(gy[:, 0])])[:, None]
+            e = np.stack([self._smear.edge(v, int(np.floor(v / W))) for v in gy[:, 0]])[:, None]
             d = gx - e
             film = film * (1 - 0.72 * np.clip(d / 14 + 0.5, 0, 1)) + 0.35 * np.exp(-((d - 5) / 6.0) ** 2)
         return np.maximum(film, 0.02).astype(np.float32)
@@ -315,6 +318,10 @@ class BloodSmearSim(SimBase):
 
     def _render_viewport(self, mode: int) -> np.ndarray:
         """Noise-free viewport picture of any registered channel (float32)."""
+        with self._lock:
+            return self._view(mode)
+
+    def _view(self, mode: int) -> np.ndarray:
         extra = self._extra_channels.get(mode, {}).get("image")
         if extra is not None:
             return self._crop_fov(extra).astype(np.float32)
@@ -327,7 +334,8 @@ class BloodSmearSim(SimBase):
         """In-focus photon field for the spectral mixer of the modular rig."""
         if mode_id in self._extra_channels:
             return self._render_viewport(mode_id)
-        return self._fluorescence(mode_id).astype(np.float32)
+        with self._lock:
+            return self._fluorescence(mode_id).astype(np.float32)
 
     def snap_frame(self, mask=None, exposure: float = 50.0, intensity: float = 1.0, **kwargs) -> np.ndarray:
         """RGB uint8 frame at the active objective, stage position and focus."""
@@ -359,7 +367,8 @@ class BloodSmearSim(SimBase):
         key = (round(x0, 4), round(y0, 4), round(fov, 4))
         if self._tx_fields_cache is not None and self._tx_fields_cache[0] == key:
             return self._tx_fields_cache[1]
-        dye, above, _ = self._dye()
+        with self._lock:
+            dye, above, _ = self._dye()
         if above is not None:
             dye = dye + above
         opd = np.clip(dye[..., 3] * 1.45, 0.0, 1.6)

@@ -112,6 +112,7 @@ def raster_red(out, x0, y0, scale, x, y, R, look, dye, T):
         tu, tv = L[L_TU] * TEX, L[L_TV] * TEX
         w = L[L_EDGE] + aa
         wet = L[L_WET]
+        stick = 0.78 + 0.44 * L[L_TV]  # how much membrane dye this cell took up
         for iy in range(iy0, iy1):
             dy = y0 + (iy + 0.5) / scale - y[c]
             for ix in range(ix0, ix1):
@@ -134,7 +135,7 @@ def raster_red(out, x0, y0, scale, x, y, R, look, dye, T):
                 core = 1.0 - sstep(L[L_PIN], L[L_POUT], q)
                 h *= 1.0 - L[L_PALLOR] * core
                 if L[L_TARGET] > 0.0:
-                    h += e * L[L_TARGET] * (1.0 - sstep(0.10, 0.40, q))
+                    h += e * L[L_TARGET] * (1.0 - sstep(0.2 * L[L_PIN], 0.86 * L[L_PIN], q))
                 h *= 1.0 + ca * u + sa * v
                 h += e * L[L_RIM] * bump((s - 0.55) / 0.55)
                 h *= 1.0 + L[L_MOTTLE] * (0.75 * cloud + 0.45 * grain + 0.25 * fine)
@@ -152,7 +153,8 @@ def raster_red(out, x0, y0, scale, x, y, R, look, dye, T):
                 out[iy, ix, 1] += h * dye[c, 1]
                 out[iy, ix, 2] += h * dye[c, 2]
                 out[iy, ix, 3] += 0.62 * path * L[L_OPD]
-                out[iy, ix, 4] += e * (0.10 + 0.05 * h) + 0.62 * bump((s - 0.40) / 0.52) * (1.0 + 0.10 * grain)
+                out[iy, ix, 4] += stick * (e * (0.11 + 0.05 * h) * (1.0 + 0.25 * cloud)
+                                           + 0.60 * bump((s - 0.42) / 0.55) * max(0.3, 1.0 + 0.20 * cloud + 0.10 * grain))
 
 
 @njit(cache=True, nogil=True)

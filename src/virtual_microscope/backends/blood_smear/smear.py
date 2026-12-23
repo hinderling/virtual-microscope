@@ -476,10 +476,12 @@ def _appearance(rng, kinds, flat, wet):
             L[i, L_THICK] *= 1.12
             L[i, L_PALLOR] *= rng.choice([0.0, 0.0, 0.45])
         elif name == "target":
-            L[i, L_TARGET] = rng.uniform(0.50, 0.95)
+            L[i, L_TARGET] = rng.uniform(0.35, 0.95)
+            L[i, [L_OX, L_OY]] = rng.normal(0, 0.065, 2)
+            L[i, L_PASP] = 1 + abs(rng.normal(0, 0.28))
             L[i, L_PALLOR] = rng.uniform(0.72, 0.92)
             L[i, L_POUT] = rng.uniform(0.78, 0.86)
-            L[i, L_PIN] = rng.uniform(0.40, 0.52)
+            L[i, L_PIN] = rng.uniform(0.32, 0.56)
         elif name == "polychromatic":
             L[i, L_PALLOR] *= 0.25
             L[i, L_THICK] *= 0.95
@@ -752,6 +754,9 @@ class Smear:
             for i, (t, fx, fy) in enumerate(self.featured[: self.n_wbc]):
                 types[i] = t
                 spots.append((fx, fy))
+            if types and not spots:  # something to look at where the stage starts, even at 100x
+                a = rng.uniform(0, 2 * np.pi)
+                spots.append((W / 2 + 27 * np.cos(a), W / 2 + 27 * np.sin(a)))
         else:
             n = int(rng.poisson(self.n_wbc * (1.0 if k <= 0 else 0.75))) if k <= 1 else 0
             types = [names[i] for i in rng.choice(len(names), n, p=frac)]

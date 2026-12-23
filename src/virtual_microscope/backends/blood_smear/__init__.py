@@ -1,7 +1,7 @@
 """blood_smear backend for virtual-microscope."""
 
 BACKEND_INFO = {
-    "description": "Simulates a stained peripheral blood smear with RBCs, WBCs, and platelets. Supports abnormal morphologies and rouleaux formation.",
+    "description": "Stained peripheral blood smear with soft red cells that press against each other, white cells with lobed or folded nuclei, platelets, stain grains and drying artefacts. The slide is endless: thick end to the left, feather edge to the right. Supports abnormal morphologies and rouleaux.",
     "channels": ["wright-giemsa", "nuclei-aid", "membrane-aid"],
     "continuous": False,
     "extra_devices": [],
@@ -9,17 +9,23 @@ BACKEND_INFO = {
     "modality": "Brightfield histology (RGB output)",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "A fixed, stained peripheral blood smear. Navigate the slide to find "
-        "RBCs, WBCs (neutrophils, lymphocytes, monocytes), and platelets. Switch "
-        "between composite Wright-Giemsa view and auxiliary channels highlighting "
-        "nuclei or membranes. Useful for training automated differential "
-        "white-cell counters and detecting abnormal morphologies."
+        "A fixed, stained peripheral blood smear. Scan at 10x for the monolayer "
+        "where red cells just touch, switch to 100x and count a white-cell "
+        "differential (neutrophils, lymphocytes, monocytes, eosinophils, rare "
+        "basophils). Drive left into the thick end with its stacked red cells, or "
+        "right to the feather edge, where cells dry flat and large white cells "
+        "collect. Focus up and down: cell edges flip between bright and dark, and "
+        "stain grains come into focus above the cells. The nuclei-aid and "
+        "membrane-aid channels are easy targets for a first segmentation; "
+        "sim.get_label_image() and sim.get_visible_cells() give the matching "
+        "ground truth for the current view, sim.get_ground_truth() the counts of "
+        "the start field at 10x."
     ),
     "device_effects": {},
     "key_parameters": {
-        "n_rbc": "Red blood cell count (default 800)",
-        "n_wbc": "White blood cell count (default 15)",
-        "abnormal_rbc": "Dict of abnormality fractions (e.g. sickle, target)",
+        "n_rbc": "Red blood cells in the start field (default 1150)",
+        "n_wbc": "White blood cells in the start field (default 15)",
+        "abnormal_rbc": "Dict of abnormality fractions (sickle, target, spherocyte, elliptocyte, schistocyte, polychromatic, howell_jolly, basophilic_stippling, echinocyte, teardrop, stomatocyte)",
         "rouleaux_fraction": "Fraction of RBCs in rouleaux stacks (default 0.0)",
     },
 }
@@ -30,7 +36,7 @@ from virtual_microscope.backends.blood_smear.sim import BloodSmearSim
 from virtual_microscope._init_standard import load_cfg
 
 
-def create_sim(world_size=512, n_rbc=800, n_wbc=15, n_platelets=25,
+def create_sim(world_size=512, n_rbc=1150, n_wbc=15, n_platelets=60,
                abnormal_rbc=None, rouleaux_fraction=0.0,
                seed=42, internal_scale=4) -> BloodSmearSim:
     """Create a blood smear simulation."""
@@ -48,8 +54,8 @@ def create_sim(world_size=512, n_rbc=800, n_wbc=15, n_platelets=25,
     )
 
 
-def setup_blood_smear(world_size=512, n_rbc=800, n_wbc=15,
-                                 n_platelets=25, abnormal_rbc=None,
+def setup_blood_smear(world_size=512, n_rbc=1150, n_wbc=15,
+                                 n_platelets=60, abnormal_rbc=None,
                                  rouleaux_fraction=0.0,
                                  seed=42, internal_scale=4):
     """Programmatic setup — .cfg is single source of truth for devices/channels."""

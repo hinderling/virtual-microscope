@@ -111,7 +111,7 @@ def _nucleus(rng, kind, R):
             return _sausage(rng, R, rng.uniform(0.33, 0.39), 0.30, rng.uniform(1.8, 2.6), 0.06)
         if style < 0.8:  # horseshoe
             return _sausage(rng, R, rng.uniform(0.25, 0.30), 0.43, rng.uniform(3.0, 4.1), 0.16)
-        return _lobed_nucleus(rng, 3, 0.36, R, (1.0, 1.4), (0.66, 0.86), (1.5, 2.4))  # folded
+        return _sausage(rng, R, rng.uniform(0.30, 0.35), 0.36, rng.uniform(2.6, 3.4), 0.10, wob=0.24)  # folded over itself
     # lymphocyte: round, often with a shallow dent
     r = R * (rng.uniform(0.75, 0.86) if R < 8.4 else rng.uniform(0.62, 0.74))
     t, off = rng.uniform(0, 2 * np.pi), (0.95 * R - r) * rng.uniform(0.3, 0.85)
