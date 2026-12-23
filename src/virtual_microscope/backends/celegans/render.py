@@ -122,11 +122,13 @@ class Renderer:
                 continue
             k = col.scale[m]
             b = col.brain[m]
+            # out of the egg the coils no longer cover each other
+            opa = 1.0 - 0.38 * math.exp(-max(0.0, col.time - b["born"]) / 2.5)
             P = np.array([w[B.LEN] * w[B.SHORT], w[B.RAD] / math.sqrt(w[B.SHORT]), sc,
                           A.pharynx_fraction(k), w[B.VENTRAL], w[B.PUMP], col.time, w[B.SEED],
-                          min(1.0, max(0.0, (k - 0.80) / 0.10)), b["ov"][0], b["ov"][1], 1.0, k])
+                          min(1.0, max(0.0, (k - 0.80) / 0.10)), b["ov"][0], b["ov"][1], opa, k])
             out.append((A.ribbon(X, Y, sub), P[1] * sc, float(col.plump[m]), P, col.KAP[m],
-                        w[B.SEED], float(col.depth[m]), 1.0))
+                        w[B.SEED], float(col.depth[m]), opa))
         return out
 
     def _eggs(self, col, view: View):
@@ -150,7 +152,8 @@ class Renderer:
         X = cx + sc * (ca * xy[:, 0] - sa * xy[:, 1])
         Y = cy + sc * (sa * xy[:, 0] + ca * xy[:, 1])
         L = float(np.hypot(np.diff(xy[:, 0]), np.diff(xy[:, 1])).sum())
-        P = np.array([L, rad, sc, 0.34, 1.0, 0.0, col.time, seed, 0.0, 0.0, 0.0, op, 0.18])
+        k = L / col.sim.worm_length
+        P = np.array([L, rad, sc, A.pharynx_fraction(k), 1.0, 0.0, col.time, seed, 0.0, 0.0, 0.0, op, k])
         return (A.ribbon(X, Y, 2 if sc < 3 else 4), rad * sc, 0.0, P, np.zeros(B.N_NODES), seed, 0.0, op)
 
     def _map(self, rib, r0: float, plump: float, pad: float, view: View) -> int:
@@ -174,11 +177,11 @@ class Renderer:
         for e, cx, cy in self._eggs(col, view):               # laid eggs lie under the worms
             if col.eggs[e, C.EFREE] > 0:
                 self._draw_egg(col, view, e, cx, cy, mid, top, absb, cover, 0)
-        for rib, r0, plump, P, _k, key, depth, _op in self._bodies(col, view):
+        for rib, r0, plump, P, _k, key, depth, opa in self._bodies(col, view):
             for layer, op in ((mid, (1.0 - depth) ** 2), (deep, 2.0 * depth * (1.0 - depth))):
                 if op <= 0.0:
                     continue
-                P[11] = op
+                P[11] = op * opa
                 n = self._map(rib, r0, plump, 1.0 + 1.1 * r0, view)
                 A.shade_transmitted(n, *self._buf, layer, top if layer is mid else layer, absb, cover, self.tile, P)
                 frac = min(1.0, 0.30 + 0.75 * P[12])
@@ -238,7 +241,7 @@ class Renderer:
             P[11] *= 0.62
             m = self._map(r, r0, plump, 0.8, view)
             A.shade_transmitted(m, *self._buf, mid, top, absb, cover, self.tile, P)
-            A.splat_particles(self._particles(key, 1.0), 0.32, *r, r0, plump, P, 0, mid, top, absb)
+            A.splat_particles(self._particles(key, 1.0), min(1.0, 0.30 + 0.75 * P[12]), *r, r0, plump, P, 0, mid, top, absb)
 
     def _scratches(self, sub, agar: np.ndarray, view: View) -> None:
         sc = view.scale

@@ -121,7 +121,7 @@ class Colony:
             drift_until=self.time + rng.uniform(3, 9), next_rev=self.time + rng.uniform(5, 26),
             roamer=False, omega_next=False, pboc=self.time + rng.uniform(3, 40), pboc_t=-1.0,
             next_lay=self.time + rng.uniform(4, 45), laying=-1, ov=[0.0, 0.0], ov_on=[False, False],
-            next_ov=self.time + rng.uniform(2, 30), born=self.time - (rng.uniform(0, 400) if scale > .8 else 0),
+            next_ov=self.time + rng.uniform(2, 30), born=self.time - rng.uniform(20, 400 if scale > 0.8 else 120),
             growth=rng.uniform(0.85, 1.15), bump=0.0, burrow=False,
             life=rng.uniform(700, 1300), speed=rng.uniform(0.9, 1.1), hatch=0.0,
         )
@@ -324,7 +324,7 @@ class Colony:
         length = float(np.hypot(np.diff(x), np.diff(y)).sum())
         m = self._new_worm(length / self.sim.worm_length, x[0], y[0], 0.0)
         w = self.W[m]
-        w[B.RAD] = rad
+        w[B.RAD], w[B.SEED], w[B.VENTRAL], w[B.SHORT] = rad, E[e, ESEED], 1.0, 1.0      # same animal as in the egg
         th = np.unwrap(np.arctan2(y[:-1] - y[1:], x[:-1] - x[1:]))
         self.KAP[m] = 0.0
         self.KAP[m, 1:n - 1] = np.diff(th) * (n - 1)
@@ -337,7 +337,7 @@ class Colony:
         self.tape[m] = k
         w[B.HVAL] = self.KAP[m, 1] / 1.05
         w[B.OFFS] = w[B.HVAL] - w[B.AMP] * math.sin(w[B.PHI])
-        self.brain[m].update(hatch=1.0, next_rev=self.time + 25.0, state="roam", until=self.time + 20)
+        self.brain[m].update(hatch=1.0, born=self.time, next_rev=self.time + 25.0, state="roam", until=self.time + 20)
 
     # ── behaviour ────────────────────────────────────────────────────────
 

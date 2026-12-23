@@ -364,12 +364,14 @@ def advance(dt, n_sub, act, W, tape, KAP, X, Y, RN, wall, wall_margin, eggs, n_e
                 tgt *= w[STIFF]
                 if w[TWITCH] > 0.0:
                     tgt += w[TWITCH] * smooth_noise(t + 3.0 * u, w[SEED] + 17.0, 1.1) * 5.0
+                # sharper bends than this only exist in the egg; they open gradually
+                lim = max(30.0, abs(KAP[m, j]))
                 KAP[m, j] += (tgt - KAP[m, j]) * relax
                 if anyc:
                     d2 = (sm[j - 1] - 2.0 * sm[j] + sm[j + 1]) / (ds * ds)
                     # normal = left of heading; s runs backwards -> sign
                     KAP[m, j] -= d2 * w[LEN] * w[SHORT] * min(1.0, 16.0 * h) * 1.0
-                KAP[m, j] = max(-30.0, min(30.0, KAP[m, j]))
+                KAP[m, j] = max(-lim, min(lim, KAP[m, j]))
 
             # shape change first, then the rigid motion that balances all forces
             yx[0] = X[m, 0]; yy[0] = Y[m, 0]
