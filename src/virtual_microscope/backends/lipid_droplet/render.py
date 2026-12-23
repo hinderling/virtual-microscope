@@ -61,6 +61,8 @@ def raster_cells(ox, oy, scale, ex, ey, skin, kind, warp, WW, HH, step, b1, b2, 
     reach = f32(REACH)
     inv = f32(1.0 / (step * scale))
     kap = f32(cu.KAPPA)
+    k256 = f32(1.0 / (256.0 * cu.KAPPA))
+    acc = np.empty(nx, np.float32)
     slack = f32(2.0 * DEEP + 4.0)
     for c in range(ex.shape[0]):
         cx = 0.0
@@ -92,12 +94,25 @@ def raster_cells(ox, oy, scale, ex, ey, skin, kind, warp, WW, HH, step, b1, b2, 
                     continue
                 for j in range(j0, j1 + 1):
                     for i in range(i0, i1 + 1):
-                        q = f32(0.0)
-                        for k in range(cu.K):
-                            dx = gx[j, i] - px[k]
-                            dy = gy[j, i] - py[k]
-                            q += math.exp(-math.sqrt(dx * dx + dy * dy) / kap)
-                        f = -kap * math.log(q + f32(1e-30)) - f32(skin[c])
+                        acc[i] = f32(0.0)
+                    for k in range(cu.K):
+                        qx = px[k]
+                        qy = py[k]
+                        for i in range(i0, i1 + 1):
+                            dx = gx[j, i] - qx
+                            dy = gy[j, i] - qy
+                            # exp(-d / kappa) as (1 - d / 256 kappa)^256, which the compiler can vectorise
+                            e = f32(1.0) - math.sqrt(dx * dx + dy * dy) * k256
+                            e = e * e
+                            e = e * e
+                            e = e * e
+                            e = e * e
+                            e = e * e
+                            e = e * e
+                            e = e * e
+                            acc[i] += e * e
+                    for i in range(i0, i1 + 1):
+                        f = -kap * math.log(acc[i] + f32(1e-30)) - f32(skin[c])
                         phi[j, i] = f
                         if f < best[j, i]:
                             best[j, i] = f
@@ -431,27 +446,33 @@ class Dirt:
         self.corpse_v = self.corpse_v * b + math.sqrt(1 - b * b) * np.array([0.5, 0.5, 0.03]) * rng.standard_normal(3)
         self.corpse_tilt += dt * (self.corpse_v - 0.25 * self.corpse_tilt)
 
-    def corpse_picture(self, kind: str, view, sigma: float) -> np.ndarray | None:
-        """Picture ``kind`` of the dead cell in the field of view, blurred by ``sigma`` (world px)."""
+    def corpse_pictures(self, view, sigma: float, *kinds: str):
+        """Yield ``(window, picture, ...)`` for every place where the dead cell is in view.
+
+        ``window`` indexes the part of the image it covers; ``sigma`` is the blur (world px).
+        """
         ox, oy, scale, H, W = view
         c, s = math.cos(self.corpse_tilt[2]), math.sin(self.corpse_tilt[2])
         k = self.CORPSE_RES / scale
         n = self.CORPSE_PX * self.CORPSE_RES
+        half = 0.71 * self.CORPSE_PX * scale
         x, y = self.corpse_at + self.corpse_tilt[:2]
-        out = None
         u, v = (x - ox) % self.W, (y - oy) % self.H
+        pics = None
         for i in range(-1, int(W / scale / self.W) + 2):
             for j in range(-1, int(H / scale / self.H) + 2):
-                a, b = u + i * self.W, v + j * self.H
-                if min(a, b) < -0.7 * self.CORPSE_PX or a > W / scale + 0.7 * self.CORPSE_PX or b > H / scale + 0.7 * self.CORPSE_PX:
+                px, py = (u + i * self.W) * scale - 0.5, (v + j * self.H) * scale - 0.5
+                x0, x1 = max(0, int(px - half)), min(W, int(px + half) + 1)
+                y0, y1 = max(0, int(py - half)), min(H, int(py + half) + 1)
+                if x0 >= x1 or y0 >= y1:
                     continue
-                if out is None:
-                    out = np.zeros((H, W), dtype=F32)
-                    pic = cv2.GaussianBlur(self.corpse[kind], (0, 0), self.CORPSE_RES * math.hypot(sigma, 0.4 / scale))
-                px, py = a * scale - 0.5, b * scale - 0.5
-                M = np.array([[k * c, k * s, 0.5 * n - k * (c * px + s * py)], [-k * s, k * c, 0.5 * n + k * (s * px - c * py)]])
-                out += cv2.warpAffine(pic, M, (W, H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
-        return out
+                if pics is None:
+                    blur = self.CORPSE_RES * math.hypot(sigma, 0.4 / scale)
+                    pics = [fast_blur(self.corpse[kind], blur) for kind in kinds]
+                qx, qy = px - x0, py - y0
+                M = np.array([[k * c, k * s, 0.5 * n - k * (c * qx + s * qy)], [-k * s, k * c, 0.5 * n + k * (s * qx - c * qy)]])
+                yield (slice(y0, y1), slice(x0, x1)), *(
+                    cv2.warpAffine(p, M, (x1 - x0, y1 - y0), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP) for p in pics)
 
 
 class Scene:
@@ -532,15 +553,17 @@ class Scene:
     def _tile(self, tile: np.ndarray, period: tuple[float, float], ox, oy, scale, H, W) -> np.ndarray:
         """Resample a periodic tile of world size ``period`` to the field of view."""
         ny, nx = tile.shape
+        f = int(nx / period[0] / scale + 0.5)
+        if f > 1:                   # minified: average first, otherwise the grain aliases
+            nx, ny = nx // f, ny // f
+            tile = cv2.resize(tile, (nx, ny), interpolation=cv2.INTER_AREA)
         kx, ky = nx / period[0], ny / period[1]        # samples per world px
         i0, j0 = int(math.floor(ox * kx)) - 2, int(math.floor(oy * ky)) - 2
         cols = np.arange(i0, i0 + int(math.ceil(W / scale * kx)) + 6) % nx
         rows = np.arange(j0, j0 + int(math.ceil(H / scale * ky)) + 6) % ny
-        crop = tile[rows[:, None], cols[None, :]]
+        crop = tile.take(rows, axis=0).take(cols, axis=1)
         M = np.array([[kx / scale, 0.0, ox * kx - i0 + 0.5 * kx / scale - 0.5],
                       [0.0, ky / scale, oy * ky - j0 + 0.5 * ky / scale - 0.5]])
-        if kx / scale > 1.6:        # minified: average first, otherwise the grain aliases
-            crop = cv2.GaussianBlur(crop, (0, 0), 0.42 * kx / scale)
         flags = (cv2.INTER_LINEAR if kx / scale > 0.45 else cv2.INTER_CUBIC) | cv2.WARP_INVERSE_MAP
         return cv2.warpAffine(crop, M, (W, H), flags=flags, borderMode=cv2.BORDER_REPLICATE)
 
@@ -645,11 +668,9 @@ class Scene:
             optics.stamp_beads(prod, none, qx, qy, part[j, 3], part[j, 2] - focus, part[j, 4],
                                np.full(len(j), stretch), *self.tilt, scale, table)
         blur = 0.5 + 0.35 * optics.blur_per_px(mag) * abs(d.CORPSE_Z - focus)
-        dead = d.corpse_picture(mode, view, blur)
-        if dead is not None:
-            hide = d.corpse_picture("inside", view, blur)
-            cover = np.maximum(cover, hide)
-            prod *= F32(1.0) + dead
+        for at, dead, hide in d.corpse_pictures(view, blur, mode, "inside"):
+            cover[at] = np.maximum(cover[at], hide)
+            prod[at] *= F32(1.0) + dead
         return prod, cover
 
     def relief(self, view, focus: float, mag: int) -> tuple[np.ndarray, np.ndarray]:
@@ -664,9 +685,8 @@ class Scene:
         d = self.dirt
         j, qx, qy = self._visible(d.fixed[:, 0], d.fixed[:, 1], d.fixed[:, 3] + 8.0, view)
         optics.stamp_balls(lens, qx, qy, d.fixed[j, 3], np.full(len(j), 0.8), 0.4 * d.fixed[j, 4], scale, optics.ball_table())
-        dead = d.corpse_picture("thick", view, 0.4)
-        if dead is not None:
-            lens += F32(1.1) * dead
+        for at, dead in d.corpse_pictures(view, 0.4, "thick"):
+            lens[at] += F32(1.1) * dead
         return opd + lens, lens
 
     def labels(self, view, mag: int, r_min: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -750,9 +770,8 @@ class Scene:
         j, px, py = self._visible(f[:, 0], f[:, 1], f[:, 3] + 14.0, view)
         optics.stamp_balls(img, px, py, f[j, 3], np.hypot(self.psf(mag), 0.6 * optics.blur_per_px(mag) * (f[j, 2] - focus)),
                            55.0 * f[j, 4], scale, table)
-        dead = d.corpse_picture("thick", view, 0.5 + 0.45 * optics.blur_per_px(mag) * abs(d.CORPSE_Z - focus))
-        if dead is not None:
-            img += F32(52.0) * dead
+        for at, dead in d.corpse_pictures(view, 0.5 + 0.45 * optics.blur_per_px(mag) * abs(d.CORPSE_Z - focus), "thick"):
+            img[at] += F32(52.0) * dead
         # Widefield: light from above and below the focal plane spreads over the neighbourhood
         haze = F32(1.0 - self.sectioning) * (F32(0.075) * fast_blur(img, 6.0 * scale) + F32(0.085) * fast_blur(img, 22.0 * scale))
         img = img + cyt + haze + F32(2.0)
@@ -793,9 +812,9 @@ class Scene:
         f = d.fixed[~d.glow][::2]
         j, qx, qy = self._visible(f[:, 0], f[:, 1], f[:, 3] + 14.0, view)
         optics.stamp_balls(extra, qx, qy, f[j, 3], np.hypot(s0, 0.6 * k * (f[j, 2] - focus)), 14.0 * f[j, 4], scale, table)
-        dead = d.corpse_picture("dna", view, 0.6 + 0.5 * k * abs(d.CORPSE_Z - focus))      # clumps of condensed chromatin
-        if dead is not None:
-            extra += F32(150.0) * dead
+        # Clumps of condensed chromatin in the dead cell
+        for at, dead in d.corpse_pictures(view, 0.6 + 0.5 * k * abs(d.CORPSE_Z - focus), "dna"):
+            extra[at] += F32(150.0) * dead
         return out + auto + extra + F32(1.6)
 
     def membrane(self, view, focus: float, mag: int) -> np.ndarray:
@@ -824,8 +843,7 @@ class Scene:
                           26.0 * c.mdark[k] ** 2 * (0.6 * c.mhalf[k, 1] / sig) ** 1.5, c.mcell[k], scale)
         img += ves
         d = self.dirt
-        dead = d.corpse_picture("thick", view, 0.5 + 0.45 * optics.blur_per_px(mag) * abs(d.CORPSE_Z - focus))
-        if dead is not None:
-            img += F32(38.0) * dead
+        for at, dead in d.corpse_pictures(view, 0.5 + 0.45 * optics.blur_per_px(mag) * abs(d.CORPSE_Z - focus), "thick"):
+            img[at] += F32(38.0) * dead
         img = fast_blur(img, max(0.35, 0.35 * s * scale))
         return img + F32(0.17 * (1.0 - self.sectioning)) * fast_blur(img, 9.0 * scale) + F32(2.0)

@@ -145,7 +145,7 @@ def bead_table(mag: int, mode: str, dn: float = DN_LIPID) -> np.ndarray:
         prof = (prof - prof[:, -6:].mean(1, keepdims=True)) * fade
         out[a] = prof
     # Condenser and camera never deliver the contrast of an ideal system
-    out = np.where(out > 0.0, 0.92 * np.tanh(out / 1.7), 0.84 * np.tanh(out / 0.72))
+    out = np.where(out > 0.0, 0.84 * np.tanh(out / 1.6), 0.84 * np.tanh(out / 0.72))
     return cv2.GaussianBlur(out.reshape(-1, 1, N_Q), (0, 0), sigmaX=0.6, sigmaY=0.0001).reshape(out.shape).astype(np.float32)
 
 
