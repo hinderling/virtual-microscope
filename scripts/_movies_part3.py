@@ -323,50 +323,27 @@ def movie_stress_granule(seed: int = 0) -> list[np.ndarray]:
 # ── 8. volvox ────────────────────────────────────────────────────────────────
 
 def movie_volvox(seed: int = 0) -> list[np.ndarray]:
-    """20x tumbling 3D-rolling Volvox carteri: brightfield -> Chlorophyll + Pherophorin ECM."""
+    """20x: focus through a spinning Volvox mother -> chloroplasts + matrix honeycomb -> her juveniles hatch."""
     from virtual_microscope.backends.volvox import create_sim
-    from virtual_microscope.backends.volvox.showcase import _composite_fluo
+    from virtual_microscope.backends.volvox.showcase import _composite_fluo, look_at
 
-    sim = create_sim(n_somatic=320, n_gonidia=6, colony_radius=74.0, seed=seed)
-    sim.current_objectiv = 20
-    sim._dof = sim._dof_table.get(20, 4.0)
-    sim.focal_plane = 0.0
-
-    # Initialize camera smoothly centered on the colony
-    cam = np.array([
-        sim.colony_pos[0] - sim.viewport_width / 2.0,
-        sim.colony_pos[1] - sim.viewport_height / 2.0,
-    ], dtype=float)
-
-    n_frames = 96
+    sim = create_sim(seed=seed)
+    mother = sim.tracked
+    sim.step(36.0)
+    n_frames = 120
     frames: list[np.ndarray] = []
     for i in range(n_frames):
-        target = np.array([
-            sim.colony_pos[0] - sim.viewport_width / 2.0,
-            sim.colony_pos[1] - sim.viewport_height / 2.0,
-        ], dtype=float)
-        # Smooth camera tracking keeps the tumbling colony effortlessly framed
-        cam = cam + 0.35 * (target - cam)
-        sim.camera_offset = cam.copy()
-
-        alpha = smoothstep(32.0, 52.0, float(i))
-        if alpha <= 0.0:
-            bf = snap_mode(sim, mode=0, exposure=50.0)
-            frame = to_rgb_gray(bf)
-        elif alpha >= 1.0:
-            chl = snap_mode(sim, mode=1, exposure=52.0)
-            ecm = snap_mode(sim, mode=2, exposure=52.0)
-            frame = _composite_fluo(chl, ecm)
-        else:
-            bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
-            chl = snap_mode(sim, mode=1, exposure=52.0)
-            ecm = snap_mode(sim, mode=2, exposure=52.0)
-            fluo = _composite_fluo(chl, ecm)
-            frame = crossfade(bf, fluo, alpha)
-
-        frames.append(frame)
-        sim.step(dt=0.28)
-
+        # from the upper cell layer down to the equator, up again for the honeycomb, back for the hatching
+        height = 0.85 - 0.85 * smoothstep(8.0, 34.0, float(i)) + 0.75 * smoothstep(38.0, 52.0, float(i))
+        height -= 0.75 * smoothstep(66.0, 80.0, float(i))
+        look_at(sim, mother, 20, height)
+        fluo = smoothstep(36.0, 48.0, float(i)) * (1.0 - smoothstep(66.0, 78.0, float(i)))
+        bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0)) if fluo < 1.0 else None
+        merged = None
+        if fluo > 0.0:
+            merged = _composite_fluo(snap_mode(sim, mode=1, exposure=60.0), snap_mode(sim, mode=2, exposure=60.0))
+        frames.append(bf if merged is None else merged if bf is None else crossfade(bf, merged, fluo))
+        sim.step(dt=0.24)
     return frames
 
 
