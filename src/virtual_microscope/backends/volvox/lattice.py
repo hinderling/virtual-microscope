@@ -86,7 +86,7 @@ def _cleavage_tree(cells: np.ndarray):
                 continue
             c = cells[g] - cells[g].mean(0)
             axis = np.linalg.svd(c, full_matrices=False)[2][0]
-            o = np.argsort(c @ axis, kind="stable")
+            o = np.argsort(np.einsum("ij,j->i", c, axis), kind="stable")
             h = len(g) // 2
             nxt += [g[o[:h]], g[o[h:]]]
             par += [ig, ig]

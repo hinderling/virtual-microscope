@@ -54,7 +54,7 @@ def smooth(x: float) -> float:
 
 def rotation(w: np.ndarray) -> np.ndarray:
     """Rotation matrix of the rotation vector ``w``."""
-    a = math.sqrt(float(w @ w))
+    a = math.sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2])
     if a < 1e-12:
         return np.eye(3)
     x, y, z = w / a
@@ -65,6 +65,29 @@ def rotation(w: np.ndarray) -> np.ndarray:
         [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
         [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
     ])
+
+
+def to_world(frame: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """Turn body coordinates (one vector or n x 3) by ``frame``.
+
+    Not written with ``@``: on arrays this small Apple's BLAS can read past the end of the input.
+    """
+    return np.einsum("ij,...j->...i", frame, points)
+
+
+def compose(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Product of two 3 x 3 matrices (see ``to_world`` for why it is not ``a @ b``)."""
+    return np.einsum("ij,jk->ik", a, b)
+
+
+def orthonormal(frame: np.ndarray) -> np.ndarray:
+    """Remove the drift from right angles that many small turns add up to."""
+    x, y, z = frame.T
+    x = x / np.linalg.norm(x)
+    y = y - np.sum(x * y) * x
+    y /= np.linalg.norm(y)
+    z = z - np.sum(x * z) * x - np.sum(y * z) * y
+    return np.column_stack([x, y, z / np.linalg.norm(z)])
 
 
 def frame_from_axis(axis: np.ndarray, roll: float = 0.0) -> np.ndarray:
@@ -174,6 +197,16 @@ class Spheroid:
     def freedom(self) -> float:
         """0 inside the mother, 1 once the young spheroid has unfolded its own glassy coat."""
         return smooth(self.age / 0.045)
+
+    @property
+    def roughness(self) -> float:
+        """Tightly packed juveniles are bumpier; the outline evens out as they swell."""
+        return 1.6 - 0.6 * self.freedom
+
+    @property
+    def outline_harm(self) -> np.ndarray:
+        """Harmonics of the outline, shared by the picture and the ground-truth labels."""
+        return self.harm * self.roughness
 
     @property
     def visibility(self) -> float:
@@ -526,11 +559,11 @@ class Pond:
         main.pos[:] = [*self.center, LAYER - 3.0]
         main.pace = 1.0
         main.pitch = 0.1
-        main.frame = frame_from_axis(np.array([1.0, 0.45, 0.1]) @ rotation(np.array([0, 0, rng.uniform(-0.5, 0.5)])),
+        main.frame = frame_from_axis(to_world(rotation(np.array([0, 0, rng.uniform(-0.5, 0.5)])).T, np.array([1.0, 0.45, 0.1])),
                                      rng.uniform(0, 6.28))
         main.tracked = True
         if main.brood.n:                           # a juvenile near the focus lies close to the middle
-            p = main.pos + main.brood.pos @ main.frame.T
+            p = main.pos + to_world(main.frame, main.brood.pos)
             i = int(np.argmin(np.abs(p[:, 2]) + 0.2 * np.hypot(*(p[:, :2] - self.center).T)))
             d = p[i, :2] - self.center
             main.pos[:2] -= d * (1.0 - min(1.0, 14.0 / (np.hypot(*d) + 1e-6))) * 0.8
@@ -671,7 +704,7 @@ class Pond:
                 phase = s.age + b.lag
                 for i in np.flatnonzero(b.inside):
                     w = 0.02 + 0.55 * smooth((phase[i] - T_SPIN) / 0.12) * self.activity
-                    b.frame[i] = rotation(b.spin_axis[i] * w * h) @ b.frame[i]
+                    b.frame[i] = compose(rotation(b.spin_axis[i] * w * h), b.frame[i])
                     if phase[i] >= T_HATCH and s.lysis <= 0:
                         born.append((s, i))
             if s.holes.size:                       # holes close again, but never completely
@@ -717,8 +750,8 @@ class Pond:
         b.child[i] = None
         child.uid = self.next_uid
         self.next_uid += 1
-        child.pos = mother.pos + mother.frame @ b.pos[i]
-        child.frame = mother.frame @ b.frame[i]
+        child.pos = mother.pos + to_world(mother.frame, b.pos[i])
+        child.frame = compose(mother.frame, b.frame[i])
         child.pitch = float(self.rng.uniform(-0.3, 0.3))
         child.mother = mother
         child.exit_dir = b.pos[i] / (np.linalg.norm(b.pos[i]) + 1e-9)
@@ -781,9 +814,7 @@ class Pond:
         for i, s in enumerate(sp):
             if s.vitality < 0.98:
                 pos[i, 2] -= dt * 2.2 * (1.0 - s.vitality)            # a dead spheroid sinks
-            q, _ = np.linalg.qr(frame[i])
-            q *= np.sign((q * frame[i]).sum(0))
-            s.pos, s.frame, s.turn, s.phase = pos[i], q, turn[i], float(phase[i])
+            s.pos, s.frame, s.turn, s.phase = pos[i], orthonormal(frame[i]), turn[i], float(phase[i])
         for i, s in enumerate(sp):
             rows = []
             for j in np.flatnonzero(dent[i] > 0):

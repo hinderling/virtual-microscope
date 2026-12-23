@@ -193,3 +193,18 @@ def test_focus_sections_through_the_spheroid():
     top, middle = sharpness(0.95), sharpness(0.0)
     assert top[0] > 2.0 * middle[0]      # upper cell layer in focus: detail in the centre
     assert middle[1] > 2.0 * top[1]      # equator in focus: a crisp rim
+
+
+def test_small_swimmers_turn_smoothly():
+    sim = create_sim(seed=42)
+    swimmers = sim.pond.dirt_speed > 0
+    start = sim.pond.dirt_axis[swimmers].copy()
+    before, turns = start, []
+    for _ in range(200):
+        sim.step(0.05)
+        axis = sim.pond.dirt_axis[swimmers].copy()
+        turns.append(np.degrees(np.arccos(np.clip((axis * before).sum(1), -1.0, 1.0))))
+        before = axis
+    assert np.max(turns) < 20.0                                  # degrees per 50 ms
+    assert np.max(np.abs(np.diff(turns, axis=0))) < 6.0          # no shivering
+    assert np.median((before * start).sum(1)) < 0.98             # but they do wander

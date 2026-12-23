@@ -407,11 +407,11 @@ class VolvoxRenderer:
             weight = (1 - f) / share + f
             tone = amp * weight
             as_cells = life.smooth((x - 5.2) / 1.6)
-            world = center + (p * radius) @ frame.T
+            world = center + life.to_world(frame, p * radius)
             if as_cells < 1.0:
                 self._add_balls(world, np.full(len(p), r), tone * (1 - as_cells), view)
             if as_cells > 0.0:
-                self._free_cells(world, p @ frame.T, np.full(len(p), r / CELL_RADIUS), tone * as_cells * 1.3, view)
+                self._free_cells(world, life.to_world(frame, p), np.full(len(p), r / CELL_RADIUS), tone * as_cells * 1.3, view)
             grain = amp * (1.0 - life.smooth(x / 5.0))
         else:
             t = child.template
@@ -429,11 +429,11 @@ class VolvoxRenderer:
             size = np.minimum(t.tree_radius[-1] * radius / CELL_RADIUS, child.cell_scale(radius)) * (
                 1 + (child.cell_size - 1) * tau / 32)
             tone = amp * 1.3 * (1 + (child.cell_tone - 1) * tau / 32)
-            self._free_cells(center + (p * radius) @ frame.T, u @ frame.T, size, tone, view)
+            self._free_cells(center + life.to_world(frame, p * radius), life.to_world(frame, u), size, tone, view)
             return
         if grain > 0.02 and kind != "path":
             g = self._granules[k] * radius
-            self._add_balls(center + g @ frame.T, self._granule_size[k] * (0.5 + radius / 12.0),
+            self._add_balls(center + life.to_world(frame, g), self._granule_size[k] * (0.5 + radius / 12.0),
                             0.9 * grain * self._granule_tone[k], view)
 
     def _free_cells(self, world, axis, size, tone, view) -> None:
@@ -467,7 +467,7 @@ class VolvoxRenderer:
                 free = s.freedom
                 if kind == "chl":
                     green *= 0.85 + 0.15 * free
-                rng = self._add_cells(s, center, frame, s.radius, s.cell_scale(), vis * green, view, dents, loose, 1.6 - 0.6 * free)
+                rng = self._add_cells(s, center, frame, s.radius, s.cell_scale(), vis * green, view, dents, loose, s.roughness)
                 shells.append((s, center, frame, s.radius, vis, dents, rng, loose, free, 0.4 + 0.6 * free))
                 if free < 1.0:
                     self._envelopes.append((center, s.radius + 1.4, vis * (1.0 - free)))
@@ -482,14 +482,14 @@ class VolvoxRenderer:
         radii = s.embryo_radius()
         amp = (1.0 if kind != "chl" else 0.85) * vis
         for i in np.flatnonzero(b.inside):
-            c = center + frame @ b.pos[i]
+            c = center + life.to_world(frame, b.pos[i])
             r = float(radii[i])
             x = (c[0] - view.cx) * view.scale + view.w * 0.5
             y = (c[1] - view.cy) * view.scale + view.h * 0.5
             lim = r * view.scale + view.margin
             if x < -lim or y < -lim or x > view.w + lim or y > view.h + lim:
                 continue
-            f = frame @ b.frame[i]
+            f = life.compose(frame, b.frame[i])
             phase = s.age + b.lag[i]
             turning = max(0.0, 1.0 - ((phase - 0.5 * (life.T_INVERT + life.T_EXPAND)) / 0.05) ** 2)
             self._envelopes.append((c, r * (1.0 + 0.16 * turning) + 1.4, vis * free))
@@ -507,7 +507,7 @@ class VolvoxRenderer:
             if grown > 0.0 and child.brood.n:            # the next generation is already there
                 g = child.brood
                 q = r / child.radius
-                self._add_balls(c + (g.pos * q) @ f.T, child.embryo_radius() * q * (0.35 + 0.65 * grown),
+                self._add_balls(c + life.to_world(f, g.pos * q), child.embryo_radius() * q * (0.35 + 0.65 * grown),
                                 YOUNG_GONIDIA * amp * grown, view)
 
     def _dirt(self, pond, view, kind: str) -> None:
@@ -533,7 +533,7 @@ class VolvoxRenderer:
                 pts, rad, tone, green = pond.flocs[j]
                 a = pond.dirt_angle[i]
                 turn = life.rotation(np.array([0.35 * math.sin(0.7 * a), 0.3 * math.cos(0.9 * a), a]))
-                self._add_balls(p + pts @ turn.T, rad, (1.9 * green if kind == "chl" else 2.4 * tone) * pond.dirt_tone[i], view)
+                self._add_balls(p + life.to_world(turn, pts), rad, (1.9 * green if kind == "chl" else 2.4 * tone) * pond.dirt_tone[i], view)
 
     def _stamp(self, view, kind: str) -> list[np.ndarray]:
         acc = new_accumulators(view.h, view.w)
@@ -557,7 +557,7 @@ class VolvoxRenderer:
             if strength < 0.01:
                 continue
             gap = self._gap(s, frame, r)
-            silhouette(r, s.harm * (1.6 - 0.6 * free), frame, dents, 0.8 + (GEL - 0.8) * free, self._sil)
+            silhouette(r, s.outline_harm, frame, dents, 0.8 + (GEL - 0.8) * free, self._sil)
             self._outline(acc, c, view, strength, spread, gap, 0)
             if hair is not None and s.lysis <= 0 and hairy > 0:
                 draw_flagella(hair, self._rows, n0, n1, view.scale, sim.pond.beat, 7.0 if view.scale < 4 else 5.0,
@@ -583,7 +583,7 @@ class VolvoxRenderer:
         gap = np.ones(N_SIL)
         a = np.arange(N_SIL) * 2 * np.pi / N_SIL
         for hx, hy, hz, rad, _ in s.holes:
-            d = frame @ np.array([hx, hy, hz])
+            d = life.to_world(frame, np.array([hx, hy, hz]))
             c = np.clip(np.cos(a) * d[0] + np.sin(a) * d[1], -1, 1)
             gap *= 1.0 - np.exp(-((np.arccos(c) / max(rad / r, 1e-3)) ** 4))
         return gap
@@ -606,11 +606,11 @@ class VolvoxRenderer:
             amp = vis * (0.45 + 0.55 * s.vitality)
             mature = free * life.smooth(s.age / 0.8)
             depth = 1.2 + 0.8 * free + 2.5 * mature
-            draw_walls(*buf, t.cells, t.comp_start, t.comp_vertex, t.vertices, s.cell_tone, r + (0.3 + (GEL - 0.3) * free) * 0.6, s.harm * (1.6 - 0.6 * free),
+            draw_walls(*buf, t.cells, t.comp_start, t.comp_vertex, t.vertices, s.cell_tone, r + (0.3 + (GEL - 0.3) * free) * 0.6, s.outline_harm,
                        frame, s.holes[:, :4], dents, cx, cy, c[2] - view.focus, view.scale, spread, depth,
                        0.45 + 0.55 * mature, 0.30, lum * amp * (0.20 + 0.55 * free), 0.8 * loose,
                        self._merged(c[2] - view.focus, r, t.spacing, 0.6 * spread), max(0.75, 0.25 * view.scale), s.cell_drift, float(w), float(h))
-            silhouette(r, s.harm * (1.6 - 0.6 * free), frame, dents, 0.6 + (GEL - 0.6) * free, self._sil)
+            silhouette(r, s.outline_harm, frame, dents, 0.6 + (GEL - 0.6) * free, self._sil)
             self._outline(shell, c, view, amp * (0.07 + 0.13 * free) * (1 - life.smooth(1.4 * s.lysis)), 0.6 * spread,
                           self._gap(s, frame, r), 1)
         # every gonidium, embryo and juvenile sits in a glowing envelope of its own
@@ -634,7 +634,7 @@ class VolvoxRenderer:
         yy, xx = np.mgrid[:view.h, :view.w].astype(np.float32)
         for s, c, frame, r, vis, dents, _, loose, free, _ in shells:
             cx, cy = (c[0] - view.cx) * view.scale + view.w * 0.5, (c[1] - view.cy) * view.scale + view.h * 0.5
-            silhouette(r, s.harm * (1.6 - 0.6 * free), frame, dents, 0.8 + (GEL - 0.8) * free, self._sil)
+            silhouette(r, s.outline_harm, frame, dents, 0.8 + (GEL - 0.8) * free, self._sil)
             R = self._sil.mean() * view.scale
             pad = 6 + spread * abs(c[2] - view.focus) * view.scale
             x0, x1 = max(0, int(cx - 1.1 * R - pad)), min(view.w, int(cx + 1.1 * R + pad) + 1)
@@ -662,7 +662,7 @@ class View:
         self.margin = 14.0 * self.scale + 24.0
 
     def rotate(self, m: np.ndarray) -> np.ndarray:
-        return m if self._stage is None else self._stage @ m
+        return m if self._stage is None else life.compose(self._stage, m)
 
     def images(self, pos, reach: float, period: float):
         """Positions of a spheroid (and its periodic copies) that touch the field of view."""

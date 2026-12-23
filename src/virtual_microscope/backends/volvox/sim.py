@@ -362,7 +362,7 @@ class VolvoxSim(SimBase):
                 dents = s.contacts.copy()
                 if len(dents):
                     dents[:, :3] = view.rotate(dents[:, :3].T).T
-                silhouette(s.radius, s.harm, view.rotate(s.frame), dents, GEL, sil)
+                silhouette(s.radius, s.outline_harm, view.rotate(s.frame), dents, 0.8 + (GEL - 0.8) * s.freedom, sil)
                 pts = (ring * sil[:, None] + [x - view.cx, y - view.cy]) * view.scale + [view.w / 2, view.h / 2]
                 cv2.fillPoly(labels, [np.round(pts * 16).astype(np.int32)], s.uid + 1, shift=4)
         return labels
