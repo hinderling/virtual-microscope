@@ -196,7 +196,8 @@ def _hump(q2):
 
 
 @njit(cache=True, fastmath=True, nogil=True)
-def shade_phase(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coarse, dish, tile_px, nuc, opd, scat, gleam):
+def shade_phase(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coarse, dish, threads, tile_px, thread_px,
+                nuc, opd, scat, gleam):
     """Optical path (rad) of the sheet: flat cell bodies, their contents and their borders.
 
     A border is bright where two tall, bulging cells meet in a cleft.  Between spread cells the
@@ -234,7 +235,7 @@ def shade_phase(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coa
             # Organelles crowd around the nucleus; the margin of the cell is thin and clear
             nx, ny = dx - table[k, NUCX], dy - table[k, NUCY]
             out = max(math.sqrt(nx * nx + ny * ny) - table[k, NUCR], f32(0.0)) / table[k, BALL_R]
-            crowd = one / (one + f32(9.0) * out * out)
+            crowd = one / (one + f32(7.0) * out * out)
             t = one - min(d / table[k, RIM], one)
             t = one - t * t * (f32(3.0) - f32(2.0) * t)
             crowd *= crowd * (one + f32(0.25) * tc)
@@ -278,8 +279,15 @@ def shade_phase(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coa
                 # Below a rounded cell nothing of its footprint shows
                 amount *= one - lift
                 side -= high * f32(0.46) * amount
-            flat = high * (f32(0.52) + f32(0.05) * t + f32(0.10) * bulge * min(d / f32(9.0), one) + f32(0.24) * crowd) + side
-            grain = table[k, GRAIN] * (f32(0.066) * tf + f32(0.060) * tc) * t * (f32(0.22) + f32(1.05) * crowd) * (one - f32(0.80) * nuc[y, x])
+            flat = high * (f32(0.56) + f32(0.05) * t + f32(0.10) * bulge * min(d / f32(9.0), one)) + side
+            # A slowly changing displacement bends the mitochondria; away from the nucleus only the
+            # stoutest are left.  The nucleus is clear of all this.
+            grain = f32(0.0)
+            if nuc[y, x] < f32(0.995):
+                mito = _bilinear(threads, (dx + table[k, TX] + f32(0.30) * tc) * thread_px, (dy + table[k, TY] - f32(0.22) * tc) * thread_px)
+                mito = max(mito - f32(0.55) * (one - min(f32(1.25) * crowd, one)), f32(0.0))
+                grain = t * (one - nuc[y, x]) * (f32(0.055) * crowd + table[k, GRAIN] * (
+                    f32(0.21) * mito * (f32(0.55) + f32(0.45) * crowd) + (f32(0.018) * tf + f32(0.016) * tc) * (f32(0.45) + crowd)))
             m = table[k, DOMED]
             body = (one - m) * flat + (one - f32(0.55) * m) * grain
             if m > f32(0.0):                                          # contracted cells without cadherins
@@ -384,17 +392,19 @@ def lay_body(u, glow, u0, v0, step, unit, top, lift, inward, stay, height, mx_, 
             # From the margin towards the middle
             g = min(max(lift * (one + inward) - inward * min(z / top, one), f32(0.0)), one)
             g = f32(stay * (0.35 + 0.65 * lift)) * g * g * (f32(3.0) - f32(2.0) * g)
-            c = min(z / f32(0.42), one)
+            # (the cortex is thicker here and thinner there, so nothing runs evenly around the cell)
+            n1, n2 = _bilinear(coarse, a * f32(0.31), b * f32(0.31)), _bilinear(coarse, a * f32(0.27) + f32(91.0), b * f32(0.27) + f32(37.0))
+            c = min(z / (f32(0.46) * min(max(one + f32(0.40) * n2, f32(0.45)), f32(1.7))), one)
             c = g * c * c * (f32(3.0) - f32(2.0) * c)
             # The path stays short of where phase contrast turns over, or the granules would invert:
             # what makes a round cell bright is refraction
-            opd[y, x] = opd[y, x] * (one - f32(0.60) * c) + g * f32(0.16) * height * z + c * (f32(0.075) * tc + f32(0.085) * tf)
+            opd[y, x] = opd[y, x] * (one - f32(0.60) * c) + g * f32(0.17) * height * z * (f32(1.9) - f32(0.9) * z) + c * (f32(0.075) * tc + f32(0.085) * tf)
             loss[y, x] += c * f32(0.08)
             # Light gathers in the middle and, more so, along the steep flank
-            q = (z - f32(0.50)) / f32(0.24)
-            shade = (f32(0.075) + f32(0.055) * z * z + f32(0.095) * f32(lift * lift) * math.exp(-q * q)) * min(z / f32(0.3), one)
+            q = (z - f32(0.46) - f32(0.12) * n2) / (f32(0.24) * max(one + f32(0.45) * n1, f32(0.4)))
+            shade = (f32(0.070) + f32(0.045) * z * z + f32(0.060) * f32(lift * lift) * max(one + f32(1.1) * n1, f32(0.0)) * math.exp(-q * q)) * min(z / f32(0.3), one)
             gleam[y, x] = gleam[y, x] * (one - c) + g * height * shade * max(one + f32(0.42) * tc + f32(0.40) * tf, f32(0.2)) \
-                + (one - c) * shine * max(one + f32(0.55) * _bilinear(coarse, a * f32(0.31), b * f32(0.31)), f32(0.1))
+                + (one - c) * shine * max(one + f32(0.35) * n1, f32(0.1))
 
 
 @njit(cache=True, fastmath=True, nogil=True)
@@ -502,7 +512,7 @@ def stamp_nuclei(px, py, radii, cs, sn, amp, soft, level, contrast, spin, toff, 
 
     ``radii`` holds the outline (um) at equal steps of the diamond angle, which needs no
     arctangent.  ``body`` receives the coverage, ``glow`` the stained chromatin and ``chroma``
-    the bare chromatin texture.  ``soft`` is the width of the rim (um): nuclei off the focal
+    the optical path of chromatin and envelope (rad).  ``soft`` is the width of the rim (um): nuclei off the focal
     plane have softer outlines.
     """
     h, w = body.shape
@@ -543,7 +553,9 @@ def stamp_nuclei(px, py, radii, cs, sn, amp, soft, level, contrast, spin, toff, 
                 b = dy * cs[q] - dx * sn[q]
                 t = _bilinear(tile, (a + toff[q]) * tile_px, (b + f32(1.7) * toff[q]) * tile_px)
                 body[y, x] = max(body[y, x], c * amp[q])
-                chroma[y, x] += c * amp[q] * t
+                # In transmitted light: nearly smooth inside, a faint line where the envelope stands upright
+                line = f32(4.0) * c * (one - c)
+                chroma[y, x] += amp[q] * (f32(0.020) * c * t + f32(0.050) * line * line)
                 # A slightly brighter rim: heterochromatin lines the envelope
                 rim = math.exp(-(u - f32(0.93)) ** 2 * f32(90.0)) * f32(0.07)
                 glow[y, x] += amp[q] * level[q] * c * dome * max(one + contrast[q] * t + rim, f32(0.25))
@@ -578,6 +590,18 @@ def stamp_ellipses(out, gx, gy, ga, gb, gc, gs, amp, soft, owner, who):
                 if z <= f32(0.0):
                     continue
                 out[y, x] += gain * (soft[q] * z * z + (one - soft[q]) * math.sqrt(z))
+
+
+@njit(cache=True, fastmath=True, nogil=True)
+def level_off(opd, limit, room):
+    """Let the path approach ``limit + room``: beyond that phase contrast turns black and shows nothing."""
+    h, w = opd.shape
+    one, inv = np.float32(1.0), np.float32(1.0 / room)
+    top = np.float32(limit)
+    for y in range(h):
+        for x in range(w):
+            e = max(opd[y, x] - top, np.float32(0.0))
+            opd[y, x] += e / (one + e * inv) - e
 
 
 @njit(cache=True, fastmath=True, nogil=True)

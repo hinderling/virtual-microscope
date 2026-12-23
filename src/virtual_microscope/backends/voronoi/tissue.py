@@ -387,7 +387,7 @@ class Epithelium:
         self.polar[k] = rng.standard_normal(2)
         self.walks.renew(self, k, self.noise)
         look = self.looks.standard_normal(4)
-        self.skin[k] = np.exp(0.24 * look[0]), np.exp(0.34 * look[1]), 2.6 * np.exp(0.40 * look[2]), 0.22 * look[3]
+        self.skin[k] = np.exp(0.24 * look[0]), np.exp(np.clip(0.26 * look[1], -0.45, 0.45)), 2.6 * np.exp(0.40 * look[2]), 0.22 * look[3]
         self.skin_aim[k] = self.skin[k]                             # daughters start like their mother
         for a in range(N_ORG):
             self._new_organelle(k, a)

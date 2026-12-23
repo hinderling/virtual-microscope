@@ -11,6 +11,7 @@ the channels are then shaded from the same layers, so they always agree with eac
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 
 import cv2
 import numpy as np
@@ -23,6 +24,7 @@ from virtual_microscope.pipeline.image_utils import fast_blur
 
 TILE = 256
 TILE_PX = 4.0              # texture samples per um
+THREAD_PX = 8.0            # the same for the mitochondria, which are finer
 RING_OPEN = 1.35           # half width of the open contractile ring / cell radius
 
 # Phase contrast
@@ -30,7 +32,8 @@ HALO_UM = (6.0, 21.0)      # the halo has a narrow core and a wide skirt (size o
 RING_T = 0.50              # amplitude transmission of the phase ring
 GLEAM = 2.6                # refracted light in the middle of a round cell
 BODY = 1.30                # path through the middle of a round cell (rad)
-HALO = 0.22                # glow of a round cell on the sheet around it
+HALO = 0.30                # glow of a round cell on the sheet around it
+DARKEST = (0.64, 0.20)     # the path of the sheet levels off from here, within this room (rad)
 F32 = np.float32
 
 
@@ -51,6 +54,43 @@ class Textures:
     def step(self, dt: float) -> None:
         for t in (self.fine, self.coarse, self.chroma):
             t.step(dt)
+
+
+@lru_cache(maxsize=1)
+def _thread_tile() -> np.ndarray:
+    """Periodic picture of a mitochondrial network: short, bent filaments of different darkness."""
+    rng = np.random.default_rng(4711)
+    size, n, ds = 512, 1050, 0.07                                # samples, filaments, step (um)
+    xy = rng.uniform(0.0, size / THREAD_PX, (n, 2))
+    ang, turn = rng.uniform(0.0, 2.0 * math.pi, n), rng.normal(0.0, 0.5, n)
+    long, dark = np.clip(rng.lognormal(0.75, 0.55, n), 0.5, 7.0), rng.uniform(0.35, 1.0, n)
+    out = np.zeros((size, size), F32)
+    for i in range(int(7.0 / ds)):
+        on = i * ds < long
+        taper = np.minimum(np.minimum(i * ds, long - i * ds) / 0.25, 1.0)[on]
+        p = xy[on] * THREAD_PX
+        a = np.floor(p).astype(int)
+        f = p - a
+        for ox, oy in ((0, 0), (1, 0), (0, 1), (1, 1)):          # share of the four samples around the point
+            v = np.abs(1 - ox - f[:, 0]) * np.abs(1 - oy - f[:, 1])
+            np.maximum.at(out, ((a[:, 1] + oy) % size, (a[:, 0] + ox) % size), (dark[on] * taper * np.sqrt(v)).astype(F32))
+        turn += rng.normal(0.0, 0.30, n) - 0.10 * turn           # filaments meander
+        ang += turn * ds
+        xy += ds * np.column_stack([np.cos(ang), np.sin(ang)])
+    wide = cv2.GaussianBlur(np.pad(out, 16, mode="wrap"), (0, 0), 0.15 * THREAD_PX)[16:-16, 16:-16]
+    return np.minimum(wide * F32(0.95 / np.quantile(wide, 0.995)), 1.2).astype(F32)
+
+
+@lru_cache(maxsize=8)
+def _threads(s: float, blur: float) -> tuple[np.ndarray, float]:
+    """The network as it is resolved at ``s`` pixels per um and ``blur`` um out of focus; its samples per um."""
+    sigma = math.hypot(0.40 * THREAD_PX / s, blur * THREAD_PX)
+    if sigma < 0.5:
+        return _thread_tile(), THREAD_PX
+    p = int(3 * sigma) + 1
+    tile = cv2.GaussianBlur(np.pad(_thread_tile(), p, mode="wrap"), (0, 0), sigma)[p:-p, p:-p]
+    f = 4 if sigma > 3.0 else 2 if sigma > 1.5 else 1            # a smaller tile is faster to read
+    return tile[::f, ::f].copy(), THREAD_PX / f
 
 
 def _resolved(tile: np.ndarray, s: float, extra: float = 0.0) -> np.ndarray:
@@ -121,8 +161,8 @@ class View:
         # Squeezed cells are tall and dome, stretched ones lie flat; patches of the sheet differ too
         volume = t.bulk[k] * t.base[k] * t._growth(k)
         tall = (volume * t.a_ref / area) ** 0.45 * (1.0 + 0.20 * t.relief(*pos.T))
-        # (up to where phase contrast is darkest: beyond that nuclei and granules would vanish)
-        tab[k, kn.HEIGHT] = 1.13 * (0.62 + 0.48 * _soft((tall - 0.62) / 0.48)) * (1.0 - 0.25 * t.egta)
+        # (0.1 rad are 40 grey levels: thickness must leave room for what the cells contain)
+        tab[k, kn.HEIGHT] = (0.72 + 0.21 * _soft((tall - 0.62) / 0.48)) * (1.0 - 0.10 * t.egta)
         tab[k, kn.BULGE] = _soft((tall - 0.70) / 0.55 + t.skin[k, 3] + 0.10 * t.wave[k, 1])
         tab[k, kn.LIFT] = t.raised(k)
         tab[k, kn.DOMED] = 0.26 * smooth(t.egta)
@@ -132,7 +172,7 @@ class View:
         # What an extruded cell leaves behind thins out until only the gap is left (see Epithelium: 14 nodes)
         stay = self._staying(k)
         left = np.where(t.ext[k] >= 0, smooth((t.nodes[k] - 14.0) / 300.0), 1.0)
-        tab[k, kn.HEIGHT] = 0.95 * left + stay * (tab[k, kn.HEIGHT] - 0.95 * left)
+        tab[k, kn.HEIGHT] = 0.82 * left + stay * (tab[k, kn.HEIGHT] - 0.82 * left)
         tab[k, kn.GRAIN] *= stay
         tab[k, kn.BULGE] *= stay
         tab[k, kn.BALL_R] = r_cell
@@ -353,7 +393,7 @@ class View:
         for k, lift in zip(k[ok], lift[ok]):
             paired = t.sister[k] >= 0
             field, box = self._pair(k) if paired else (t.phi[k], t.box[k])
-            pad = 7
+            pad = 12
             j0, i0 = box[0] - pad, box[2] - pad
             size = np.array([(box[1] - box[0] + 2 * pad) * t.h, (box[3] - box[2] + 2 * pad) * t.h])
             left, up = (t.px0[k] + i0) * t.h, (t.py0[k] + j0) * t.h
@@ -364,7 +404,8 @@ class View:
             f = cv2.copyMakeBorder(field[box[0]:box[1], box[2]:box[3]], pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0.0)
             f = cv2.GaussianBlur(f, (0, 0), 0.8 + 1.5 * lift)
             f = np.minimum(f, 1.0)
-            f += self._cortex(k, f, lift, j0, i0)
+            shape, lean, more = self._lobes(k, f)
+            f += self._cortex(k, f, lift, j0, i0, shape)
             # The body overhangs the contact line
             mask = np.clip((f - (0.5 - 0.20 * lift)) / 0.34 + 0.5, 0.0, 1.0)
             mask = (mask * mask * (3.0 - 2.0 * mask)).astype(F32)
@@ -374,19 +415,21 @@ class View:
                 pinch = self._pinch(k, field, box, pad)
             u = np.empty_like(mask)
             kn.inflate(mask, pinch, u, max(30, max(mask.shape) // 2))
-            glow = cv2.GaussianBlur(mask, (0, 0), 2.6) * F32(HALO * lift * lift)
+            # The halo is wide on one side and narrow on the other
+            lean = np.clip(0.5 + 0.6 * lean, 0.0, 1.0)
+            tight, broad = cv2.GaussianBlur(mask, (0, 0), 1.6), cv2.GaussianBlur(mask, (0, 0), 4.8)
+            glow = lean * tight * tight * (3.0 - 2.0 * tight) + (1.0 - lean) * broad * (2.0 - broad)
+            glow = (glow * np.clip(1.0 + 0.95 * more, 0.05, 2.2) * (HALO * lift * lift)).astype(F32)
             fade = float(self._staying(k))
             glow *= F32(fade)
             top = 2.0 * math.sqrt(max(float(u.max()) - 0.10, 1e-3)) / unit
             inward = 0.9 if t.mit[k] < ANAPHASE else 0.0
             step = self.step
             q = TILE_PX * float(t.skin[k, 0])
-            cx, cy = t.position(np.array([k]))[0]
+            mx, my = (t.mx[k] - i0) * t.h, (t.my[k] - j0) * t.h                    # centroid, seen from the corner of the box
             for x, y in spots:
                 # Position of the first pixel in the texture of the cell
-                dx, dy = t.wrap(np.array([self.ox + 0.5 / self.s - cx, self.oy + 0.5 / self.s - cy]))
-                if abs(dx) > 0.5 * t.w - 1.0 or abs(dy) > 0.5 * t.hgt - 1.0:
-                    dx, dy = self.ox - cx, self.oy - cy
+                dx, dy = self.ox + 0.5 / self.s - x - mx, self.oy + 0.5 / self.s - y - my
                 kn.lay_body(u, glow, (self.ox - x) / t.h + 0.5 * step, (self.oy - y) / t.h + 0.5 * step, step, unit, top,
                             lift, inward, fade, BODY, (dx + t.tex[k, 0]) * q, (dy + t.tex[k, 1]) * q, q / self.s,
                             fine, coarse, opd, loss, self.gleam)
@@ -396,14 +439,37 @@ class View:
         t = self.t
         return (1.0 - t.outside(k)) * np.where(t.ext[k] >= 0, smooth((t.nodes[k] - 14.0) / 50.0), 1.0)
 
-    def _cortex(self, k: int, f: np.ndarray, lift: float, j0: int, i0: int) -> np.ndarray:
-        """Undulation and blebs of a rounded cell, as a change of its field ``f``."""
+    def _lobes(self, k: int, f: np.ndarray) -> list:
+        """Three independent slow waves (about -1 .. 1) around the circumference of a rounded cell."""
+        t = self.t
+        rng = np.random.default_rng([int(t.mother_id[k] if t.sister[k] >= 0 else t.id[k]), 6])
+        ny, nx = f.shape
+        y, x = np.arange(ny, dtype=F32)[:, None], np.arange(nx, dtype=F32)[None, :]
+        total = float(f.sum()) + 1e-6
+        dy, dx = y - float((f.sum(1) @ y[:, 0])) / total, x - float((f.sum(0) @ x[0])) / total
+        r2 = dx * dx + dy * dy
+        turn = (dx + 1j * dy) / np.sqrt(r2 + 1e-3)                # exp(i angle); its powers are the harmonics
+        two = turn * turn
+        waves = {1: turn, 2: two, 3: two * turn, 5: two * two * turn}
+        middle = r2 / (r2 + 9.0)                                  # nothing sharp where the waves meet
+        out = []
+        for q in range(3):
+            total = 0.0
+            for n, a in ((1, 0.5 if q else 0.0), (2, 0.6), (3, 0.5), (5, 0.3)):
+                period, start, swing = rng.uniform(20.0, 45.0), rng.uniform(0, 6.283), rng.uniform(0, 6.283)
+                at = start + 0.8 * math.sin(2.0 * math.pi * t.time / period + swing)
+                total = total + a * (waves[n].real * math.cos(at) - waves[n].imag * math.sin(at))
+            out.append((total * middle).astype(F32))
+        return out
+
+    def _cortex(self, k: int, f: np.ndarray, lift: float, j0: int, i0: int, shape: np.ndarray) -> np.ndarray:
+        """Undulation, uneven outline (``shape``) and blebs of a rounded cell, as a change of its field ``f``."""
         t = self.t
         ny, nx = f.shape
         rough = t.rough_map.now
         jj = (np.arange(ny) + t.py0[k] + j0) % len(rough)
         ii = (np.arange(nx) + t.px0[k] + i0) % len(rough)
-        out = (0.085 * lift) * rough[jj][:, ii]
+        out = (0.085 * rough[jj][:, ii] + 0.20 * shape) * (lift * np.minimum(f / 0.25, 1.0))      # nothing outside the cell
         # A family keeps its blebs through the division
         rng = np.random.default_rng([int(t.mother_id[k] if t.sister[k] >= 0 else t.id[k]), 5])
         n = 9
@@ -454,15 +520,18 @@ class View:
         opd, loss, self.gleam = (np.empty(shape, F32) for _ in range(3))
         # Cells differ in the size of their grain (COARSE): smooth for those that sample the tiles fastest
         fine, coarse = _resolved(self.tex.fine.now, s / 1.5, 0.05 * abs(self.focus)), _resolved(self.tex.coarse.now, s / 1.5)
+        threads, thread_px = _threads(s, round(0.05 * abs(self.focus), 2))
         kn.shade_phase(self.id1, self.id2, self.edge, self.near, self.cover, self.table, self.ox, self.oy, s, t.w, t.hgt,
-                       fine, coarse, self.tex.dish, TILE_PX, self.body, opd, loss, self.gleam)
+                       fine, coarse, self.tex.dish, threads, TILE_PX, thread_px,
+                       self.body, opd, loss, self.gleam)
         # Nuclei: less protein than the cytoplasm around them, so they are slightly paler
-        opd += F32(-0.115) * self.body + F32(0.035) * self.grain
+        opd += F32(-0.018) * self.body + self.grain
         x, y, a, b, c, sn, amp, who = self.nucleoli()
-        kn.stamp_ellipses(opd, x, y, a, b, c, sn, F32(0.30) * amp, np.zeros(len(x), F32), self.id1, who)
-        for kinds, gain, soft in (((GRANULE, ENDOSOME), 0.27, 1.0), ((MITO,), 0.13, 1.0), ((DROPLET,), 0.62, 0.0)):
+        kn.stamp_ellipses(opd, x, y, a, b, c, sn, F32(0.17) * amp, np.zeros(len(x), F32), self.id1, who)
+        for kinds, gain, soft in (((GRANULE, ENDOSOME), 0.13, 1.0), ((MITO,), 0.08, 1.0), ((DROPLET,), 0.24, 0.0)):
             x, y, a, b, c, sn, amp, who = self.organelles(kinds)
             kn.stamp_ellipses(opd, x, y, a, b, c, sn, F32(gain) * amp, np.full(len(x), soft, F32), self.id1, who)
+        kn.level_off(opd, DARKEST[0] + 1.5 * t.egta, DARKEST[1])
         self._bodies(opd, loss, fine, coarse)
         self.plate = F32(1.0) - np.exp(F32(-0.8) * self.rods())
         opd += F32(0.25) * self.plate
