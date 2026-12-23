@@ -108,7 +108,7 @@ class Heart:
 
         a1, v1 = rim(ac, ra, vc, 4.0), rim(vc, rv, ac, 6.5)
         a2, v2 = rim(ac, ra, self.vein, 3.5), rim(vc, rv, self.b0, 6.5)
-        return np.array([[*a1, *v1, 5.2, 5.6, 0.95, 0.75], [*a2, *self.vein, 4.4, 3.4, 0.16, 0.7],
+        return np.array([[*a1, *v1, 5.2, 5.6, 0.70, 0.75], [*a2, *self.vein, 4.4, 3.4, 0.16, 0.7],
                          [*v2, *(self.b0 + [1.0, 1.6]), 4.2, 3.4 * bulb, 0.40, 0.7]])
 
     def lumen_path(self, st: dict):
@@ -210,7 +210,7 @@ def paint_heart(rx, ry, x0, y0, x1, y1, phi, haze, blood, myo, endo, light,
                     seam = np.exp(-(b / 0.09) ** 2)
                     g = tex(fine, mx * 9.0, my * 9.0)
                     if ch == 0:
-                        p_myo += (1.10 * wall + 0.05 * outer) * (0.52 + 0.62 * c + 0.30 * f) * (1.0 - 0.26 * seam) * (1.0 + 0.05 * g)
+                        p_myo += (1.55 * wall + 0.07 * outer) * (0.52 + 0.62 * c + 0.30 * f) * (1.0 - 0.26 * seam) * (1.0 + 0.05 * g)
                     else:
                         # compact outer wall plus muscular ridges (trabeculae) reaching into the cavity
                         a1 = tex(mid, mx * 3.1 + 11.0, my * 3.1 + 70.0)

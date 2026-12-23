@@ -249,35 +249,35 @@ def test_zebrafish_fluo_channels_heart_beat_and_pharmacology():
         assert max(a_radii) - min(a_radii) > 1.5, "Atrium not beating"
         assert not np.allclose(sim._rbc_param, rbc0), "RBCs not circulating"
 
+        # The bath reaches the animal within seconds, so the heart glides to its new rate
+        def soak():
+            for _ in range(30):
+                sim.step(dt=1.0)
+            return sim.get_heart_rate()
+
         # 3. Temperature Q10 pharmacology (15°C slow -> 28°C baseline -> 37°C fast)
         core.setState("Temperature", 9)  # 28°C
-        sim._read_temperature()
-        hr_28 = sim.get_heart_rate()
+        hr_28 = soak()
         core.setState("Temperature", 6)  # 15°C
-        sim._read_temperature()
-        hr_15 = sim.get_heart_rate()
+        hr_15 = soak()
         core.setState("Temperature", 4)  # 37°C
-        sim._read_temperature()
-        hr_37 = sim.get_heart_rate()
+        hr_37 = soak()
         assert hr_15 < hr_28 * 0.55, f"Expected bradycardia at 15°C: {hr_15} vs {hr_28}"
         assert hr_37 > hr_28 * 1.55, f"Expected tachycardia at 37°C: {hr_37} vs {hr_28}"
         core.setState("Temperature", 9)
-        sim._read_temperature()
+        soak()
 
         # 4. Tricaine Anesthesia bath perfusion & reversible recovery
         core.setState("Anesthesia", 1)  # 0.01% -> 50%
-        sim._read_anesthesia()
-        hr_01 = sim.get_heart_rate()
+        hr_01 = soak()
         core.setState("Anesthesia", 3)  # 0.04% -> 5%
-        sim._read_anesthesia()
-        hr_04 = sim.get_heart_rate()
+        hr_04 = soak()
         assert hr_01 == pytest.approx(hr_28 * 0.50, rel=0.05)
         assert hr_04 == pytest.approx(hr_28 * 0.05, rel=0.05)
 
         # Washout back to None restores 100% baseline heart rate
         core.setState("Anesthesia", 0)
-        sim._read_anesthesia()
-        assert sim.get_heart_rate() == pytest.approx(hr_28, rel=0.02)
+        assert soak() == pytest.approx(hr_28, rel=0.02)
     finally:
         _stop_engine()
 

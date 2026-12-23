@@ -443,7 +443,7 @@ class ZebrafishSim(SimBase):
         na = {10: 0.16, 20: 0.26, 40: 0.40, 100: 0.55}.get(int(self.current_objectiv), 0.3)
         sig = fast_blur(myo, float(np.hypot(0.25 + 0.10 * s, self._blur_px(Z_HEART, na, s) * 0.6)))
         veil = fast_blur(myo, 6.0 * s)
-        return sig * np.float32(196.0) + veil * np.float32(46.0) + fast_blur(auto, 1.2 * s) * np.float32(9.0) + np.float32(4.5)
+        return sig * np.float32(245.0) + veil * np.float32(50.0) + fast_blur(auto, 1.2 * s) * np.float32(9.0) + np.float32(4.5)
 
     # ── SimBase hooks: rendering already happens in view space ───────────
 
