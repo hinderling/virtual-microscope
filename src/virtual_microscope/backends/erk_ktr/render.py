@@ -27,9 +27,10 @@ import numpy as np
 
 from virtual_microscope.backends.erk_ktr import cells as cl
 from virtual_microscope.backends.erk_ktr import life
+from virtual_microscope.backends.erk_ktr import chromosomes
 from virtual_microscope.backends.erk_ktr import raster as ra
 from virtual_microscope.backends.erk_ktr.culture import BLUR_PER_UM, Culture
-from virtual_microscope.backends.erk_ktr.life import DYING, MITOSIS, ease
+from virtual_microscope.backends.erk_ktr.life import DYING, MITOSIS, ease, glide
 from virtual_microscope.backends.erk_ktr.optics import blur
 from virtual_microscope.backends.erk_ktr.raster import N_OUT, N_SHAPE, splat
 from virtual_microscope.backends.erk_ktr.textures import Tiles, jiggle, shared_tiles, wander
@@ -46,15 +47,15 @@ N_GOLGI = 22
 N_ENDO = 30
 N_FILOPODIA = 16
 N_NUCLEOLI = 5
-N_REMAINS = 24                  # apoptotic bodies
+N_REMAINS = 20                  # apoptotic bodies ...
+N_LUMP = 3                      # ... each a lump of a few merged ones
 N_FRAGMENT = 6                  # pieces of an apoptotic nucleus
-ROD_BEADS = 6
 
 # optical path (radians at 550 nm)
 GRANULE_RAD = 0.42
 DROPLET_RAD = 1.2
 VACUOLE_RAD = -0.50             # watery vesicles look bright
-CHROMOSOME_RAD = 0.75
+CHROMOSOME_RAD = 0.45
 BODY_RAD = 0.62                 # the smooth body's phase saturates here (shade-off)
 FIBRE_RAD = 0.48
 OPD_PER_RAD, SCATTER_GAIN = 0.62, 0.8      # units of the shared condenser optics
@@ -101,18 +102,35 @@ class _Look:
         # blebs of a detached cell: direction, width, size
         self.blebs = np.column_stack([rng.uniform(0, _TWO_PI, 11), rng.uniform(0.15, 0.42, 11), rng.uniform(0.55, 1.15, 11)])
         self.blebs[:, 2] *= self.blebs[:, 1]                       # as high as they are wide
-        # what is left of it after apoptosis: direction, distance, radius (um); pieces of the nucleus
+        # what is left of it after apoptosis: direction, distance, radius (um), how fast it moves off, rises
+        # and in which direction it strays, how dense it is.  A few big pieces, many small ones
         n = N_REMAINS
-        big = np.arange(n) < 6
+        size = np.sort(np.exp(rng.normal(-0.15, 0.62, n)))[::-1].clip(0.35, 2.6)
+        size[0] = rng.uniform(2.4, 3.8)
         self.remains = np.column_stack([
-            rng.uniform(0, _TWO_PI) + np.arange(n) * 2.4 + rng.normal(0.0, 0.5, n),
-            np.where(big, rng.uniform(0.25, 0.85, n), rng.uniform(0.45, 1.0, n)),
-            np.where(big, rng.uniform(1.8, 3.7, n), (0.5 + rng.gamma(1.3, 0.65, n)).clip(0.5, 2.8))])
+            rng.uniform(0, _TWO_PI, n), np.sqrt(rng.uniform(0.02, 1.0, n)) * np.where(np.arange(n) < 3, 0.55, 1.0), size,
+            rng.gamma(1.6, 0.55, n) / size ** 0.4, rng.uniform(0.3, 1.7, n), rng.normal(0.0, 5.0, n), rng.normal(0.0, 5.0, n),
+            rng.uniform(0.35, 1.25, n)])
+        # lumps: offset and size of the parts relative to the whole, share of the material
+        part = np.stack([rng.normal(0.0, 0.62, (n, N_LUMP)), rng.normal(0.0, 0.62, (n, N_LUMP)),
+                         rng.uniform(0.35, 0.85, (n, N_LUMP)), rng.uniform(0.3, 1.0, (n, N_LUMP))], -1)
+        part[:, 0] = (0.0, 0.0, 0.85, 1.0)
+        self.lumps = part
         k = int(rng.randint(3, N_FRAGMENT + 1))
         self.fragments = np.column_stack([rng.uniform(0, _TWO_PI, N_FRAGMENT), np.sqrt(rng.uniform(0.05, 1.0, N_FRAGMENT)),
-                                          rng.uniform(0.7, 1.7, N_FRAGMENT) * (np.arange(N_FRAGMENT) < k)])
+                                          3.0 ** rng.uniform(0.0, 1.0, N_FRAGMENT) * (np.arange(N_FRAGMENT) < k)])      # unequal
         a = rng.uniform(0, _TWO_PI)
         self.drift = np.array([np.cos(a), np.sin(a)]) * rng.uniform(8.0, 26.0)
+
+
+class _Clone:
+    """What a round cell looks like: drawn for a mother at the start of mitosis and shared by her daughters."""
+
+    def __init__(self, seed: int):
+        rng = np.random.default_rng([int(seed) & 0x7FFFFFFF, 815])
+        self.glare = float(rng.uniform(0.70, 1.15))
+        self.key = int(rng.integers(1 << 30))
+        self.chromosomes = chromosomes.draw_set(seed)
 
 
 def _rounded_square(center_px, half_px: float, corner_px: float, n_arc: int = 24) -> np.ndarray:
@@ -133,9 +151,9 @@ def _upsample(r: np.ndarray) -> np.ndarray:
     return out
 
 
-_WOBBLE = ((13, 0.16), (19, 0.14), (29, 0.11), (41, 0.09), (57, 0.06))       # (harmonic, amplitude in um)
-_WAVE_C = np.array([np.cos(m * _ANG) for m in range(58)])
-_WAVE_S = np.array([np.sin(m * _ANG) for m in range(58)])
+_WOBBLE = ((11, 0.17), (17, 0.14), (26, 0.10), (37, 0.07))       # (harmonic, amplitude in um)
+_WAVE_C = np.array([np.cos(m * _ANG) for m in range(38)])
+_WAVE_S = np.array([np.sin(m * _ANG) for m in range(38)])
 
 
 def _harmonics(a, b, orders) -> np.ndarray:
@@ -146,11 +164,9 @@ def _harmonics(a, b, orders) -> np.ndarray:
 
 def _lookup(r: np.ndarray, ang: np.ndarray) -> np.ndarray:
     """Values of (n, N_OUT) outlines at (n, m) angles."""
-    t = (ang / _TWO_PI * N_OUT) % N_OUT
-    k = t.astype(np.int64)
-    f = t - k
-    rows = np.arange(len(r))[:, None]
-    return r[rows, k % N_OUT] * (1 - f) + r[rows, (k + 1) % N_OUT] * f
+    out = np.empty(ang.shape)
+    ra.lookup(r, ang, out)
+    return out
 
 
 def _oval(a, b, rel, power) -> np.ndarray:
@@ -163,7 +179,7 @@ class CellRenderer:
 
     PHASE_BG = 128.0
     RING_T = 0.88               # amplitude transmission of the phase ring
-    LENS_GAIN = 1.45            # round cells focus light like ball lenses
+    LENS_GAIN = 1.12            # round cells focus light like ball lenses
     HALO, SHADE = 1.6, 0.10     # thick flanks: light thrown outside, light regained inside
     HALO_PX = 7.0               # width of the phase ring's low-pass (px at 10x)
     PHASE_WALL, PHASE_WALL_EDGE = 88, 205
@@ -189,6 +205,7 @@ class CellRenderer:
         self.culture = Culture(seed, self.wells, self.well_half, self.corner_radius)
         self.tiles = shared_tiles()
         self._looks: dict[int, _Look] = {}
+        self._clones: dict[int, _Clone] = {}
         self._geom: tuple | None = None
         self._wall_cache: tuple | None = None
 
@@ -201,6 +218,16 @@ class CellRenderer:
                 self._looks = {k: v for k, v in self._looks.items() if k in self.pop.row_of}
             lk = self._looks[cell] = _Look(int(self.pop.seeds[i]))
         return lk
+
+    def clone(self, i: int) -> _Clone:
+        """What the cell in row ``i`` looks like when it is round."""
+        key = int(self.pop.clone[i]) >> 1
+        cl_ = self._clones.get(key)
+        if cl_ is None:
+            if len(self._clones) > 4 * self.pop.n + 200:
+                self._clones.clear()
+            cl_ = self._clones[key] = _Clone(key)
+        return cl_
 
     # ── geometry ─────────────────────────────────────────────────────────
 
@@ -218,6 +245,7 @@ class CellRenderer:
         if self._geom is not None and self._geom[0] == key:
             return self._geom[1]
         looks = [self.look(int(i)) for i in vis]
+        clones = [self.clone(int(i)) for i in vis]
         stack = lambda name: np.array([getattr(lk, name) for lk in looks])
         cen, st, tr, form = p.centers[vis], p.state[vis], p.traits[vis], p.form[vis]
         keys = np.array([lk.key for lk in looks])
@@ -232,26 +260,43 @@ class CellRenderer:
                          [wander(keys + 3 * m + 1, t, 5.0) * a for m, a in _WOBBLE], [m for m, _ in _WOBBLE])
         # while a round cell spreads (or lets go) it has a thin margin all around: a fried egg
         sheet = _upsample(p.sheet[vis]).clip(0, 1)
+        r = r + wob * (0.15 + 0.85 * np.maximum(sheet, 2.0 * (spread * (1.0 - spread))[:, None]))     # an edge under tension is smooth
         sheet = np.maximum(sheet, 2.6 * (spread * (1.0 - spread))[:, None])
-        r = r + wob * (0.15 + 0.85 * sheet)          # an edge under tension is smooth
 
-        # detached cells are never perfect spheres.  The bumps are a function of place and time, so that
-        # two daughters start with the very outline of their mother
+        # Detached cells are never perfect spheres: their cortex is uneven, and small blebs come and go.  All of it is
+        # a function of place and time, so that two daughters start with the very outline of their mother
+        tau = np.where(stage == MITOSIS, clock, life.T_SPLIT + age)
+        cleft = life.furrow(stage, clock)
         rough = np.minimum(1.0, 1.8 * (1.0 - spread))
         some = np.flatnonzero(rough > 1e-3)
         if len(some):
+            f = form[some]
+            along = np.cos(_ANG - st[some, cl.SPINDLE, None])
             x, y = cen[some, 0, None] + r[some] * _COS, cen[some, 1, None] + r[some] * _SIN
-            f = 0.062 * self.tiles.bumps(0.17 * x, 0.17 * y, t) + 0.013 * self.tiles.bumps(0.9 * x + 31.0, 0.9 * y, t)
-            # (the furrow side of a newborn is still as smooth as the furrow was)
-            f *= 1.0 - (1.0 - ease(age[some], 0.0, 5.0))[:, None] * ease(-np.cos(_ANG - st[some, cl.SPINDLE, None]), -0.2, 0.8)
-            blebs = stack("blebs")[some]
+            bumps = self.tiles.bumps
+            lively = (ease(tau[some], 20.0, 27.0) * (1.0 - ease(tau[some], 36.0, 46.0)))[:, None]     # cytokinesis is the wildest time
+            wart = 0.10 + 0.13 * lively
+            out = ((0.060 + 0.025 * lively) * bumps(0.17 * x, 0.17 * y, t) + (0.050 + 0.040 * lively) * bumps(0.08 * x + 11.0, 0.08 * y, t)
+                   + 0.011 * bumps(0.9 * x + 31.0, 0.9 * y, t)
+                   + wart * ease(bumps(0.42 * x + 57.0, 0.42 * y, t), 0.7, 2.3))
+            # the furrow is smooth, and so is the side of a newborn that comes from it
+            side = np.where(along > 0.0, f[:, life.F_SEP1, None], f[:, life.F_SEP2, None])
+            lobe = np.where(along > 0.0, f[:, life.F_LOBE1, None], f[:, life.F_LOBE2, None])
+            inner = np.where(stage[some, None] == MITOSIS, (side - r[some] * np.abs(along)) / lobe, -along)
+            fresh = np.where(stage == MITOSIS, ease(cleft, 0.3, 1.0), 1.0 - ease(age, 0.0, 4.0))[some, None]
+            out *= 1.0 - fresh * ease(inner, -0.2, 0.8)
+            slope = np.gradient(np.hstack([r[some, -1:], r[some], r[some, :1]]), axis=1)[:, 1:-1] * (N_OUT / _TWO_PI) / r[some]
+            r[some] += rough[some, None] * lobe * out * np.sqrt(1.0 + np.minimum(slope * slope, 3.0))
+        some = np.flatnonzero(dying & (rough > 1e-3))
+        if len(some):
+            blebs = np.array([looks[i].blebs for i in some])
             room = ease(-_upsample(p.press[vis[some]]), 0.0, 5.0)        # no bleb grows into a neighbour
-            boil = np.where(dying, ease(clock, *life.T_BLEB), 0.18 * np.where(stage == MITOSIS, 0.0, ease(age, 1.0, 6.0)))[some]
+            boil, f = ease(clock[some], *life.T_BLEB) * rough[some], 0.0
             for b in range(blebs.shape[1]):
                 grown = boil * ease(0.45 + 0.5 * wander(keys[some] + 540 + b, t, 2.8))      # they swell and shrink back
                 d = np.abs((_ANG[None, :] - blebs[:, b, 0, None] + np.pi) % _TWO_PI - np.pi)
-                f += room * (grown * blebs[:, b, 2])[:, None] * np.exp(-(d / blebs[:, b, 1, None]) ** 4)
-            r[some] *= 1.0 + rough[some, None] * f
+                f = f + room * (grown * blebs[:, b, 2])[:, None] * np.exp(-(d / blebs[:, b, 1, None]) ** 4)
+            r[some] *= 1.0 + f
 
         # nucleus: irregular oval, slowly wobbling; or a bar of condensed chromosomes
         cond = life.condensation(stage, clock, age)
@@ -263,7 +308,7 @@ class CellRenderer:
         even = np.sqrt(a * b)
         rounder = np.maximum(0.6 * (1.0 - spread), collapse)
         a, b = a + (even - a) * rounder, b + (even - b) * rounder
-        bar = form[:, life.F_LOBE] * (0.60 - 0.08 * segregated - 0.08 * (stage != MITOSIS))
+        bar = np.minimum(form[:, life.F_LOBE1], form[:, life.F_LOBE2]) * (0.60 - 0.08 * segregated - 0.08 * (stage != MITOSIS))
         a, b = a + (bar - a) * plate, b + (1.75 - 0.35 * np.maximum(segregated, stage != MITOSIS) - b) * plate
         ang = st[:, cl.NUC_ANG].copy()
         rel = _ANG[None, :] - ang[:, None]
@@ -280,6 +325,7 @@ class CellRenderer:
             ca.append(u * c - v * s)
             sa.append(u * s + v * c)
         nr *= 1.0 + _harmonics(ca, sa, range(2, 7))
+        nr *= np.where(dying, 1.0 - 0.5 * ease(clock, *life.T_FRAGMENT), 1.0)[:, None]       # it goes into its fragments
         # squeezed where the cell is narrow
         px = nuc[:, None, 0] + nr * _COS - cen[:, None, 0]
         py = nuc[:, None, 1] + nr * _SIN - cen[:, None, 1]
@@ -305,8 +351,12 @@ class CellRenderer:
         shape[:, ra.S_ROUND_R], shape[:, ra.S_SOFT] = 1.02 * form[:, life.F_ROUND], 0.7
         shape[:, ra.S_AMOUNT] = np.where(dying, 1.0 - ease(clock, life.T_CRUMBLE[0] + 3.0, life.T_CRUMBLE[1]), 1.0)
         shape[:, ra.S_WEB] = stack("webby") * organs
+        shape[:, ra.S_GLARE] = np.array([c.glare for c in clones]) * (1.0 - 0.35 * collapse)
+        shape[:, ra.S_PLATE] = np.where(stage == MITOSIS, ease(clock, *life.T_ALIGN) * (1.0 - ease(clock, 19.0, 24.0)), 0.0)
         shape[:, ra.S_CLEAVE], shape[:, ra.S_SPINDLE] = form[:, life.F_CLEAVE], st[:, cl.SPINDLE]
-        shape[:, ra.S_SEP], shape[:, ra.S_LOBE], shape[:, ra.S_NECK] = form[:, life.F_SEP], form[:, life.F_LOBE], form[:, life.F_NECK]
+        shape[:, ra.S_SEP1:ra.S_FILL + 1] = form[:, life.F_SEP1:life.F_FILL + 1]
+        shape[:, ra.S_CLOSE] = ease(cleft, 0.70, 1.0)
+        shape[:, ra.S_LEAN], shape[:, ra.S_TILT] = st[:, cl.LEAN], st[:, cl.TILT]
 
         known = stack("nucleoli").reshape(-1, N_NUCLEOLI, 7)
         nl = np.zeros((len(vis), N_NUCLEOLI, 9))
@@ -320,19 +370,21 @@ class CellRenderer:
         nl[..., 6], nl[..., 7] = np.cos(nl[..., 4]), np.sin(nl[..., 4])
         nl[..., 8] = 0.15 + 0.26 * np.abs(depth)
 
+        rim = np.empty((len(vis), N_OUT + 1, 5), np.float32)
+        lamel, joined = _upsample(p.lamel[vis]).clip(0, 1), _upsample(p.junction[vis]).clip(0, 1)
+        ra.pack_rim(r, sheet, lamel, joined, rim)
         g = dict(
-            vis=vis, looks=looks, keys=keys, cen=cen, r=r, nuc=nuc, nr=nr, nmean=np.maximum(nr.mean(axis=1), 0.3 * nref), shape=shape,
-            nucleoli=nl, spread=spread, sheet=sheet, lamel=_upsample(p.lamel[vis]).clip(0, 1),
-            joined=_upsample(p.junction[vis]).clip(0, 1), tex=p.tex[vis], golgi=np.arctan2(p.golgi_dirs[vis, 1], p.golgi_dirs[vis, 0]),
+            vis=vis, looks=looks, clones=clones, tau=tau, rim=rim, keys=keys, cen=cen, r=r, nuc=nuc, nr=nr, nmean=np.maximum(nr.mean(axis=1), 0.3 * nref), shape=shape,
+            nucleoli=nl.astype(np.float32), nrim=np.hstack([nr, nr[:, :1]]).astype(np.float32), spread=spread, joined=joined, tex=p.tex[vis], golgi=np.arctan2(p.golgi_dirs[vis, 1], p.golgi_dirs[vis, 0]),
             organs=organs, cond=cond, segregated=segregated, collapse=collapse, dying=dying, clock=clock, stage=stage, ang=ang,
-            offset=cl.chromatid_offset(form, st), plate=plate, spindle=st[:, cl.SPINDLE], form=form, envelope=envelope,
+            offset=cl.chromatid_offset(form, st), spindle=st[:, cl.SPINDLE], form=form, envelope=envelope,
         )
         self._geom = (key, g)
         return g
 
     def _edge_distance(self, g: dict, scale: float) -> dict:
         """Distance to the edge (um) on a coarse grid around each cell."""
-        s, pad = min(self.DIST_SCALE, max(0.8, 0.6 * scale)), 2.0
+        s, pad = min(self.DIST_SCALE, max(0.55, 0.55 * scale)), 3.5
         if g.get("dist_scale") == s:
             return g
         cen, r = g["cen"], g["r"]
@@ -340,6 +392,7 @@ class CellRenderer:
         org = np.column_stack([x.min(1), y.min(1)]) - pad
         size = np.column_stack([y.max(1), x.max(1)]) + pad - org[:, ::-1]
         dims = np.ceil(size * s).astype(np.int64) + 1
+        dims = np.maximum(dims, 6)
         dist = np.zeros((len(r), *(dims.max(axis=0) if len(r) else (1, 1))), np.float32)
         parallel_ranges(len(r), ra.edge_distance, r, org, dims, float(s), dist, min_per_worker=8)
         g.update(dist=dist, dist_org=org + cen, dist_shape=dims, dist_scale=s)
@@ -377,7 +430,7 @@ class CellRenderer:
 
     def _rods(self, img, origin, scale, pos, ang, length, bend, radius, density, depth=0.0):
         """Bent rods as chains of blobs."""
-        u = np.linspace(-0.5, 0.5, ROD_BEADS)
+        u = np.linspace(-0.5, 0.5, 3 if scale < 1.5 else 6)
         a = ang[..., None] + bend[..., None] * u * 1.6
         xy = pos[..., None, :] + (length[..., None] * u)[..., None] * np.stack([np.cos(a), np.sin(a)], -1)
         self._splats(img, origin, scale, xy, radius, np.broadcast_to(np.asarray(density)[..., None], xy.shape[:-1]),
@@ -392,20 +445,21 @@ class CellRenderer:
         img = np.zeros(shape, np.float32)
         lo, hi = np.asarray(origin) - 50.0, np.asarray(origin) + np.array([shape[1], shape[0]]) / scale + 50.0
         near = lambda xy: np.all((xy > lo) & (xy < hi), axis=-1)
-        lines = []                              # start, end, sag, strength, weight along the thread
+        lines = [np.zeros((0, 8))]          # x, y, way (2), sag, strength, foot at the start, knot
         on = np.flatnonzero(near(p.fibre_xy))
         if len(on):
             strength, length = p.fibre_strength()[on], p.fibre_length()[on]
-            for (ax, ay), c, s, ln in zip(p.fibre_xy[on], p.fibre_cell[on], strength, length):
-                if s > 0.01 and ln > 0.05:
-                    d = p.centers[c] - (ax, ay)
-                    d /= max(float(np.hypot(*d)), 1e-6)
-                    s *= weight[int(c)] * min(1.0, ln / 2.0)
-                    for q, share in enumerate((0.62, 0.42, 0.30, 0.22)):      # a bundle of unequal strands
-                        h = np.sin((ax * 1.7 + ay) * (1.0 + 2.3 * q) + np.arange(4) * 2.1 + q)
-                        start = np.array([ax - 1.5 * q * h[0] * d[1], ay + 1.5 * q * h[0] * d[0]]) + d * ln * 0.28 * q * h[1] ** 2
-                        end = np.array([ax - 0.9 * q * h[2] * d[1], ay + 0.9 * q * h[2] * d[0]]) + d * (ln + 0.8)
-                        lines.append((start, end - start, 0.07 * h[3], share * s, 1.0))
+            foot, c = p.fibre_xy[on], p.fibre_cell[on]
+            d = p.centers[c] - foot
+            d /= np.maximum(np.hypot(d[:, 0], d[:, 1]), 1e-6)[:, None]
+            across = np.column_stack([-d[:, 1], d[:, 0]])
+            strength = strength * np.asarray(weight)[c] * np.minimum(1.0, length / 2.0)
+            for q, share in enumerate((0.62, 0.42, 0.30, 0.22)):      # a bundle of unequal strands
+                h = np.sin((foot[:, 0] * 1.7 + foot[:, 1]) * (1.0 + 2.3 * q) + np.arange(4)[:, None] * 2.1 + q)
+                start = foot + across * (1.5 * q * h[0])[:, None] + d * (length * 0.28 * q * h[1] ** 2)[:, None]
+                end = foot + across * (0.9 * q * h[2])[:, None] + d * (length + 0.8)[:, None]
+                one = np.ones(len(on))
+                lines.append(np.column_stack([start, end - start, 0.07 * h[3], share * strength, one, one]))
         for a, b, age in p.bridges:
             i, j = p.row_of[int(a)], p.row_of[int(b)]
             if not near(p.centers[i]):
@@ -418,24 +472,21 @@ class CellRenderer:
             s = float((1.0 - ease(age, 0.55 * life.BRIDGE_LIFE, life.BRIDGE_LIFE)) * (1.0 - ease(ln, 14.0, 30.0)))
             if ln > 0.0 and s > 0.01:
                 start = p.centers[i] + d * (e[0] - 0.8)
-                lines.append((start, d * (ln + 1.6), 0.04 * np.sin(a), 1.7 * s * weight[i], 0.0))
-        for i in np.flatnonzero((p.form[:, life.F_CLEAVE] > 0.0) & near(p.centers)):          # the same bridge before the sisters part
-            s = float(ease(life.furrow(p.state[i, cl.STAGE], p.state[i, cl.CLOCK]), 0.75, 1.0))
-            if s > 0.01:
-                d = np.array([np.cos(p.state[i, cl.SPINDLE]), np.sin(p.state[i, cl.SPINDLE])])
-                ln = 2.0 * max(p.form[i, life.F_SEP] - p.form[i, life.F_LOBE], 0.0)
-                lines.append((p.centers[i] - d * (0.5 * ln + 0.8), d * (ln + 1.6), 0.0, 1.7 * s * weight[int(i)], 0.0))
-        for (x, y), d, sag, s, foot in lines:
-            ln = float(np.hypot(*d))
-            m = max(3, int(ln * min(scale, 3.0) * 1.2))
-            u = (np.arange(m) + 0.5) / m
-            bend = sag * np.sin(np.pi * u)
-            pts = np.column_stack([x + u * d[0] - bend * d[1], y + u * d[1] + bend * d[0]])
-            sig = np.sqrt((0.16 * scale) ** 2 + 0.45 ** 2)
-            per = s * 0.34 * scale * ln * scale / m / (2.5 * sig * sig) * (0.7 + 0.5 * (1 - u) * foot)
-            splat(img, (pts - origin) * scale, np.full(m, sig), per)
-            knot = np.array([[x, y]]) if foot else np.array([[x + 0.5 * d[0], y + 0.5 * d[1]]])     # old adhesion, midbody
-            splat(img, (knot - origin) * scale, np.array([max(0.4 * scale, 0.5)]), np.array([0.8 * s * min(1.0, scale)]))
+                lines.append([[*start, *(d * (ln + 1.6)), 0.04 * np.sin(a), 1.7 * s * float(ease(ln, 0.0, 2.0)) * weight[i], 0.0, 1.0]])
+            # where they peel apart, shreds of membrane span the gap for a moment
+            for q, turn in enumerate((0.55, -0.42, 0.24, -0.70)):
+                last = 5.0 + 9.0 * abs(np.sin(1.7 * a + 2.3 * q))
+                u, v = turn + 0.12 * np.sin(a + 5.0 * q), -turn + 0.12 * np.sin(2.0 * a + 3.0 * q)
+                da = np.array([d[0] * np.cos(u) - d[1] * np.sin(u), d[0] * np.sin(u) + d[1] * np.cos(u)])
+                db = -np.array([d[0] * np.cos(v) - d[1] * np.sin(v), d[0] * np.sin(v) + d[1] * np.cos(v)])
+                pa = p.centers[i] + da * (p.edge_towards(np.array([i]), (p.centers[i] + da)[None])[0] - 0.4)
+                pb = p.centers[j] + db * (p.edge_towards(np.array([j]), (p.centers[j] + db)[None])[0] - 0.4)
+                way = pb - pa
+                span = float(np.hypot(*way))
+                s = float(ease(age, 1.0, 4.0) * ease(span, 0.6, 2.0) * (1.0 - ease(span, 0.6 * last, last)) * (1.0 - ease(age, 12.0, 20.0)))
+                if s > 0.01 and way[0] * d[0] + way[1] * d[1] > 0.0:
+                    lines.append([[*pa, *way, 0.10 * np.sin(a + q), 0.55 * s * weight[i], 0.0, 0.0]])
+        ra.draw_threads(img, np.concatenate(lines), np.asarray(origin, float), float(scale))
         return img
 
     def _filopodia(self, g, t, origin, scale, shape, weight) -> np.ndarray:
@@ -469,82 +520,98 @@ class CellRenderer:
         return img
 
     def _remains(self, g, t):
-        """Apoptotic bodies: what a dead cell crumbles into and how it floats off."""
+        """Apoptotic bodies: what a dead cell crumbles into and how the pieces come apart and float off."""
         i = np.flatnonzero(g["dying"] & (g["clock"] > life.T_CRUMBLE[0] - 3.0))
         if not len(i):
             return None
         tab = np.array([g["looks"][k].remains for k in i])
+        part = np.array([g["looks"][k].lumps for k in i])
         keys = g["keys"][i, None] + 7000 + 13 * np.arange(N_REMAINS)
         clock = g["clock"][i, None]
-        up = ease(clock, *life.T_LIFT)
-        radius = 0.90 * g["r"][i].mean(axis=1)[:, None] * tab[..., 1] * (1.0 + 0.5 * up)
+        up, away = ease(clock, *life.T_LIFT), glide(clock, life.T_CRUMBLE[0], life.T_GONE)
+        radius = 0.85 * g["r"][i].mean(axis=1)[:, None] * tab[..., 1] + 9.0 * away * tab[..., 3]
         pos = g["cen"][i, None] + radius[..., None] * np.stack([np.cos(tab[..., 0]), np.sin(tab[..., 0])], -1)
-        pos = pos + jiggle(keys, t) * (0.6 + 2.5 * up)[..., None]
+        pos = pos + jiggle(keys, t) * (0.6 + 2.5 * up)[..., None] + tab[..., 5:7] * away[..., None]
         pos = pos + np.array([g["looks"][k].drift for k in i])[:, None] * (up ** 1.5)[..., None]
-        z = 34.0 * up + 1.2 * np.abs(wander(keys + 3, t, 20.0))
-        sigma = np.hypot(0.55 * tab[..., 2], BLUR_PER_UM * z)
-        weight = ease(clock, life.T_CRUMBLE[0] - 3.0, life.T_CRUMBLE[1] - 3.0) * (1.0 - ease(up, 0.75, 1.0)) * np.square(0.55 * tab[..., 2] / sigma)
-        return i, pos, sigma, weight, tab[..., 2]
+        # the lumps turn over slowly
+        turn = 0.9 * wander(keys + 5, t, 8.0)
+        c, s = np.cos(turn)[..., None], np.sin(turn)[..., None]
+        ox, oy = tab[..., 2, None] * part[..., 0], tab[..., 2, None] * part[..., 1]
+        pos = pos[:, :, None] + np.stack([ox * c - oy * s, ox * s + oy * c], -1)
+        size = tab[..., 2, None] * part[..., 2]
+        z = 34.0 * up * tab[..., 4] + 1.2 * np.abs(wander(keys + 3, t, 20.0))
+        sigma = np.hypot(0.55 * size, BLUR_PER_UM * z[..., None])
+        weight = (ease(clock, life.T_CRUMBLE[0] - 3.0, life.T_CRUMBLE[1] - 3.0) * (1.0 - ease(up, 0.75, 1.0)) * tab[..., 7])[..., None]
+        weight = weight * part[..., 3] * np.square(0.55 * size / sigma) * np.minimum(size, 1.0 + 0.4 * size)
+        return i, pos, sigma, weight
 
     def _draw_remains(self, img, g, t, origin, scale, amount):
         rest = self._remains(g, t)
         if rest is not None:
-            i, pos, sigma, weight, size = rest
+            i, pos, sigma, weight = rest
             splat(img, ((pos - origin) * scale).reshape(-1, 2), np.hypot(sigma * scale, 0.45).ravel(),
-                  (weight * size * np.broadcast_to(amount, len(g["vis"]))[i, None]).ravel())
+                  (weight * np.broadcast_to(amount, len(g["vis"]))[i, None, None]).ravel())
 
     def _bodies(self, g, mode, origin, scale, shape, level, t):
-        out, aux = np.zeros(shape, np.float32), np.zeros(shape, np.float32)
-        base = np.zeros(shape if mode == 0 else (1, 1), np.float32)
+        out, aux = np.zeros(shape, np.float32), np.zeros(shape if mode == 0 else (1, 1), np.float32)
+        base, lens = np.zeros_like(aux), np.zeros_like(aux)
         fine, coarse = self.tiles.cytosol(t, scale)
         g = self._edge_distance(g, scale)
-        args = (mode, out, aux, base, float(scale), np.asarray(origin, float), g["cen"], g["r"], g["sheet"], g["lamel"], g["joined"],
-                g["dist"], g["dist_org"], float(g["dist_scale"]), g["dist_shape"], g["nuc"], g["nr"], g["nucleoli"], g["shape"],
-                level, g["tex"], self.tiles.web_layers(g["keys"], t), fine, coarse, self.tiles.fixed("chromatin", scale),
-                self.tiles.fixed("ridges", scale), self.tiles.fixed("web", scale), fine.shape[0] / Tiles.WORLD, float(t))
+        args = (mode, out, aux, base, lens, float(scale), np.asarray(origin, float), g["cen"], g["rim"], g["dist"], g["dist_org"],
+                float(g["dist_scale"]), g["dist_shape"], g["nuc"], g["nrim"], g["nucleoli"], g["shape"],
+                level, g["tex"], self.tiles.web_layers(g["keys"], t).astype(np.float32), fine, coarse, self.tiles.fixed("chromatin", scale),
+                self.tiles.fixed("ridges", scale), self.tiles.fixed("web", scale), (fine.shape[0] - 1) / Tiles.WORLD, float(t))
         parallel_ranges(shape[0], ra.draw_cells, *args, min_per_worker=32)
-        return out, aux, base
+        return out, aux, base, lens
 
-    def _chromatin(self, img, g, origin, scale, shape, level, t, only_condensed=False):
-        """Nuclei, mitotic figures and nuclear fragments."""
-        cond, collapse, q = g["cond"], g["collapse"], g["segregated"]
+    def _nuclei(self, img, g, origin, scale, shape, level, t):
+        """Interphase chromatin, and the pieces of an apoptotic nucleus."""
+        cond, collapse = g["cond"], g["collapse"]
         broken = np.where(g["dying"], ease(g["clock"], *life.T_FRAGMENT), 0.0)
         # DNA is conserved: the more compact, the brighter
-        bright = level * (1.0 + 0.75 * cond + 0.8 * collapse) * (1.0 - broken)
-        if only_condensed:
-            bright = bright * np.maximum(1.0 - g["envelope"], 0.0)
-        two = np.flatnonzero(q > 0.0)
-        apart = np.ones(len(cond))
-        apart[two] = 0.5 + 0.5 * ease(q[two], 0.08, 0.5)
-        u = np.column_stack([np.cos(g["spindle"]), np.sin(g["spindle"])]) * g["offset"][:, None]
-        rows = np.concatenate([np.arange(len(cond)), two])
-        pos = np.concatenate([g["nuc"] + u, (g["nuc"] - u)[two]])
-        pos[g["stage"][rows] == MITOSIS] += (g["cen"] - g["nuc"])[rows][g["stage"][rows] == MITOSIS] * q[rows][g["stage"][rows] == MITOSIS, None]
-        tex = g["tex"][rows] + np.concatenate([u, -u[two]])
-        nr = g["nr"][rows]
-        ragged = np.flatnonzero(g["plate"][rows] > 0.02)         # chromosome arms stick out of a mitotic figure
-        if len(ragged):
-            x, y = tex[ragged, 0, None] + nr[ragged] * _COS, tex[ragged, 1, None] + nr[ragged] * _SIN
-            nr[ragged] *= 1.0 + 0.13 * g["plate"][rows][ragged, None] * self.tiles.bumps(2.0 * x, 2.0 * y, t)
+        bright = level * (1.0 + 0.75 * cond + 0.8 * collapse) * (1.0 - broken) * (1.0 - chromosomes.visibility(cond))
         texture = 0.17 + 0.30 * np.sin(np.pi * np.clip(cond, 0, 1)) - 0.07 * collapse
         dome = 0.55 + 0.2 * cond
         fine, coarse = self.tiles.cytosol(t, scale)
-        args = (img, float(scale), np.asarray(origin, float), pos, nr, g["nucleoli"][rows], g["ang"][rows], (bright * apart)[rows],
-                texture[rows], dome[rows], tex, coarse, self.tiles.fixed("chromatin", scale),
-                coarse.shape[0] / Tiles.WORLD)
+        args = (img, float(scale), np.asarray(origin, float), g["nuc"], g["nrim"], g["nucleoli"], g["ang"], bright, texture, dome,
+                g["tex"], coarse, self.tiles.fixed("chromatin", scale), (coarse.shape[0] - 1) / Tiles.WORLD)
         parallel_ranges(shape[0], ra.draw_nuclei, *args, min_per_worker=64)
         i = np.flatnonzero(broken > 0.0)
         if len(i):
             tab = np.array([g["looks"][k].fragments for k in i])
             up = ease(g["clock"][i, None], *life.T_LIFT)
-            reach = (0.8 + 2.9 * broken[i, None] + 3.0 * up) * tab[..., 1]
             keys = g["keys"][i, None] + 7300 + 13 * np.arange(N_FRAGMENT)
+            reach = (0.8 + 4.6 * broken[i, None] + 9.0 * up * (0.5 + 0.3 * wander(keys, 0.0, 1.0))) * tab[..., 1]
             at = g["nuc"][i, None] + reach[..., None] * np.stack([np.cos(tab[..., 0]), np.sin(tab[..., 0])], -1)
             at = at + jiggle(keys, t) * (0.6 + 2.0 * up)[..., None]
             at = at + np.array([g["looks"][k].drift for k in i])[:, None] * (up ** 1.5)[..., None]
             sigma = np.hypot(0.62 * np.maximum(tab[..., 2], 0.1), BLUR_PER_UM * 34.0 * up)
             amp = 1.9 * level[i, None] * broken[i, None] * np.square(0.62 * tab[..., 2] / sigma) * (1.0 - ease(up, 0.75, 1.0))
             splat(img, ((at - origin) * scale).reshape(-1, 2), np.hypot(sigma * scale, 0.45).ravel(), amp.ravel())
+
+    def _mitoses(self, img, g, origin, scale, level, t) -> bool:
+        """Add the condensed chromosomes; ``level``: what a dense plate of every cell amounts to."""
+        shown = chromosomes.visibility(g["cond"])
+        i = np.flatnonzero((shown > 0.0) & ~g["dying"])
+        if not len(i):
+            return False
+        mother, form = g["stage"][i] == MITOSIS, g["form"][i]
+        side = np.where(mother, 0, 1 - 2 * (self.pop.clone[g["vis"][i]] & 1))
+        spindle = g["spindle"][i] + np.where(side < 0, np.pi, 0.0)              # as the mother saw it
+        size = np.where(mother[:, None], form[:, [life.F_LOBE1, life.F_LOBE2]], form[:, [life.F_ROUND, life.F_ROUND]])
+        seg, wide, mine = chromosomes.arms(
+            np.array([g["clones"][k].chromosomes for k in i]), np.array([g["clones"][k].key for k in i]), side, g["tau"][i], t,
+            size, g["offset"][i], 0.95 * g["nr"][i].mean(axis=1), g["ang"][i] - spindle, 1.0 - shown[i])
+        c, s = np.cos(spindle)[:, None], np.sin(spindle)[:, None]
+        mid = g["nuc"][i] + (g["cen"] - g["nuc"])[i] * np.where(mother, ease(g["clock"][i], *life.T_ALIGN), 0.0)[:, None]
+        xy = np.empty_like(seg)
+        for k in (0, 2):
+            xy[..., k] = mid[:, 0, None] + seg[..., k] * c - seg[..., k + 1] * s
+            xy[..., k + 1] = mid[:, 1, None] + seg[..., k] * s + seg[..., k + 1] * c
+        start = np.concatenate([[0], np.cumsum(mine.sum(axis=1))])
+        ra.stamp_chromosomes(img, xy[mine], wide[mine], start, np.broadcast_to(level, len(shown))[i] * shown[i],
+                             np.asarray(origin, float), float(scale), 0.18)
+        return True
 
     # ── wells ────────────────────────────────────────────────────────────
 
@@ -573,28 +640,33 @@ class CellRenderer:
                                   max(1, int(round(self.WALL_EDGE_UM * scale))), lineType=cv2.LINE_AA, shift=4)
                 img = blur(img8.astype(np.float32), self.WALL_BLUR_UM * scale)
             film = self.tiles.fixed("film", scale)
-            k = film.shape[0] / Tiles.WORLD
+            n = film.shape[0] - 1
+            k = n / Tiles.WORLD
             jj, ii = np.meshgrid((np.arange(shape[1]) / scale + origin[0]) * k, (np.arange(shape[0]) / scale + origin[1]) * k)
-            n = film.shape[0]
-            spots = cv2.remap(np.pad(film, (0, 1), mode="wrap"), (jj % n).astype(np.float32), (ii % n).astype(np.float32), cv2.INTER_LINEAR)
+            spots = cv2.remap(film, (jj % n).astype(np.float32), (ii % n).astype(np.float32), cv2.INTER_LINEAR)
             self._wall_cache = (key, img * (1.0 + 0.0065 * spots))
         return self._wall_cache[1]
 
     # ── channels ─────────────────────────────────────────────────────────
 
     def _optical_path(self, origin, scale, shape, t):
-        """(phase in rad, scatter density, phase of the smooth bodies, light focused by round objects)."""
+        """(phase in rad, scatter density, phase of the smooth bodies, light focused by round objects, chromosomes)."""
         vis = self._visible(origin, scale, shape)
-        lens = np.zeros(shape, np.float32)
+        dark = np.zeros(shape, np.float32)
         if len(vis):
             g = self._geometry(vis, t)
-            phi, scat, body = self._bodies(g, 0, origin, scale, shape, np.zeros((len(vis), 2)), t)
+            phi, scat, body, lens = self._bodies(g, 0, origin, scale, shape, np.zeros((len(vis), 2)), t)
             if scale >= 0.35:
                 tab, _, _, pos = self._organelles(g, "gran", t)
                 on = g["organs"][:, None]
                 self._splats(phi, origin, scale, pos, tab[..., 2], tab[..., 3] * on, tab[..., 4])
                 self._splats(scat, origin, scale, pos, tab[..., 2], np.abs(tab[..., 3]) * on * 0.6, tab[..., 4])
-            self._chromatin(phi, g, origin, scale, shape, np.full(len(vis), 0.5 * CHROMOSOME_RAD), t, only_condensed=True)
+            some = self._mitoses(dark, g, origin, scale, 1.0, t)
+            if g["collapse"].any():                 # pyknotic nuclei are just as dense
+                self._nuclei(dark, g, origin, scale, shape, 0.40 * g["collapse"], t)
+                some = True
+            if some:
+                phi += CHROMOSOME_RAD * dark
             threads = self._threads(origin, scale, shape, np.ones(self.pop.n))
             if scale >= 0.8:
                 threads += self._filopodia(g, t, origin, scale, shape, np.full(len(vis), 0.4))
@@ -603,64 +675,43 @@ class CellRenderer:
             self._draw_remains(phi, g, t, origin, scale, 0.46)
             self._draw_remains(body, g, t, origin, scale, 0.34)
             self._draw_remains(lens, g, t, origin, scale, 0.12)
-            self._ball_lenses(lens, g, origin, scale)
         else:
-            phi, scat, body = (np.zeros(shape, np.float32) for _ in range(3))
+            phi, scat, body, lens = (np.zeros(shape, np.float32) for _ in range(4))
         xy, sigma, path, shine, _ = self.culture.blobs(origin, scale, shape, t)
         px, xy = np.hypot(sigma * scale, 0.45), (xy - origin) * scale
         dim = np.square(sigma * scale / px)
         splat(phi, xy, px, 1.6 * path * dim)
         splat(scat, xy, px, np.abs(path) * dim)
         splat(lens, xy, px, shine * dim)
-        return phi, scat, body, lens
+        return phi, scat, body, lens, dark
 
-    def _ball_lenses(self, img, g, origin, scale) -> None:
-        """Light concentrated in the middle of rounded-up cells, one spot per lobe of a dividing one."""
-        flat = 1.0 - g["spread"]
-        i = np.flatnonzero(flat > 0.01)
-        if not len(i):
-            return
-        amp = ease(flat[i], 0.0, 0.75) * g["shape"][i, ra.S_AMOUNT] * (1.0 - 0.35 * g["collapse"][i])
-        split = np.where(g["stage"][i] == MITOSIS, 1.0, 0.0)
-        r = np.where(split > 0.0, g["form"][i, life.F_LOBE], np.minimum(1.08 * g["r"][i].mean(axis=1), g["form"][i, life.F_ROUND]))
-        sep = g["form"][i, life.F_SEP] * split
-        u = np.column_stack([np.cos(g["spindle"][i]), np.sin(g["spindle"][i])]) * sep[:, None]
-        each = 0.5 + 0.5 * ease(sep / np.maximum(r, 1e-6), 0.1, 0.95)
-        c = g["cen"][i]
-        for sign in (1.0, -1.0):
-            at = (c + sign * u - origin) * scale
-            splat(img, at, 0.62 * r * scale, 0.85 * amp * np.where(split > 0.0, each, 0.5))
-            # light spilt to one side: the condenser is never perfectly centred
-            splat(img, at + np.array([0.18, -0.14]) * (r * scale)[:, None], 1.05 * r * scale, 0.15 * amp * np.where(split > 0.0, each, 0.5))
-
-    def phase_contrast(self, phi, scat, body, lenses, scale) -> np.ndarray:
+    def phase_contrast(self, phi, scat, body, lenses, dark, scale) -> np.ndarray:
         """Phase-contrast image relative to the empty field.
 
         ``body`` is the part of the path ``phi`` that belongs to the smooth cell body.  The ring
         cannot tell wide, thick objects from background (shade-off), so that part saturates,
         while small structures keep their contrast; the light it loses is the halo.
         """
-        phi, steep = ra.saturate(phi, body, BODY_RAD)
-        rel = self._zernike(phi, scale)
-        glow = 0.65 * blur(steep, 1.6 * scale + 0.5) + 0.75 * blur(steep, 5.0 * scale + 0.5)
-        inner = phi - blur(phi, 2.5 * scale) if lenses.any() else phi          # organelles, blurred by the round body
-        return ra.compose_phase(rel, inner, body, glow, lenses, scat, self.HALO, self.SHADE, self.LENS_GAIN)
-
-    def _zernike(self, phi: np.ndarray, scale: float) -> np.ndarray:
-        """Relative intensity (1 = empty field) behind a positive phase-contrast objective."""
+        h, w = phi.shape
+        full = lambda a: cv2.resize(a, (w, h), interpolation=cv2.INTER_LINEAR)
+        less = lambda a, k: cv2.resize(a, (w // k, h // k), interpolation=cv2.INTER_AREA) if k > 1 else a
+        phi, steep = ra.saturate(phi, body, lenses, BODY_RAD)
+        half = less(steep, 2)
+        glow = full(0.65 * blur(half, 0.8 * scale + 0.25) + 0.75 * blur(half, 2.5 * scale + 0.25))
+        inner = phi - blur(phi, 2.5 * scale)          # organelles, blurred by the round body
         re, im = cv2.polarToCart(np.ones_like(phi), phi)
-        psf = 0.30 + 0.28 * scale               # the wave itself is diffraction limited
+        psf = 0.30 + 0.28 * scale                     # the wave itself is diffraction limited
         re, im = cv2.GaussianBlur(re, (0, 0), psf), cv2.GaussianBlur(im, (0, 0), psf)
+        if lenses.any():
+            lenses = cv2.GaussianBlur(lenses, (0, 0), psf)
+        # light that passes the phase ring: a low-pass, with a thin skirt that reaches much further, the shade-off of large cells
         sigma = self.HALO_PX * np.sqrt(scale)
-        re0, im0 = blur(re, sigma), blur(im, sigma)
-        # a thin skirt of the ring image reaches much further: the shade-off of large cells
-        re0 = 0.75 * re0 + 0.25 * blur(re, 3.5 * sigma)
-        im0 = 0.75 * im0 + 0.25 * blur(im, 3.5 * sigma)
-        t = self.RING_T
-        # E = (u - u0) - i t u0
-        er = re - re0 + t * im0
-        ei = im - im0 - t * re0
-        return (er * er + ei * ei) / (t * t)
+        k = max(1, min(1 << int(np.log2(max(sigma / 1.7, 1.0))), min(h, w) // 8))
+        ring = []
+        for part in (re, im):
+            near = cv2.GaussianBlur(less(part, k), (0, 0), sigma / k)
+            ring.append(full(0.75 * near + 0.25 * blur(near, 3.35 * sigma / k)))
+        return ra.compose_phase(re, im, *ring, self.RING_T, inner, body, glow, lenses, dark, scat, self.HALO, self.SHADE, self.LENS_GAIN)
 
     def render(self, mode: int, origin, scale: float, shape: tuple[int, int], t: float = 0.0) -> np.ndarray:
         """One channel as float32 gray levels at 50 ms exposure (before PSF and noise)."""
@@ -683,12 +734,13 @@ class CellRenderer:
         g = self._geometry(vis, t)
         tr = self.pop.traits[vis]
         if mode == 1:
-            self._chromatin(img, g, origin, scale, shape, tr[:, cl.EXPR_H2B] * self.H2B, t)
+            self._nuclei(img, g, origin, scale, shape, tr[:, cl.EXPR_H2B] * self.H2B, t)
+            self._mitoses(img, g, origin, scale, tr[:, cl.EXPR_H2B] * self.H2B * 1.45, t)
             return img
         level = np.zeros((len(vis), 2))
         if mode == 2:
             level[:, 0] = tr[:, cl.EXPR_FGFR] * self.MEMBRANE
-            img, _, _ = self._bodies(g, mode, origin, scale, shape, level, t)
+            img = self._bodies(g, mode, origin, scale, shape, level, t)[0]
             lv = (level[:, 0] * g["organs"])[:, None]
             if scale >= 0.35:
                 tab, keys, _, _ = self._organelles(g, "golgi", t)
@@ -696,7 +748,7 @@ class CellRenderer:
                 rad = _lookup(g["nr"], ang) + tab[..., 1]
                 pos = g["nuc"][:, None] + rad[..., None] * np.stack([np.cos(ang), np.sin(ang)], -1) + 0.8 * jiggle(keys, t)
                 turn = ang + np.pi / 2 + tab[..., 3]
-                self._rods(img, origin, scale, pos, turn, tab[..., 2], 0.6 * tab[..., 3], 0.34, 0.36 * lv * tab[..., 4])
+                self._rods(img, origin, scale, pos, turn, tab[..., 2], 0.6 * tab[..., 3], 0.34, (0.72 if scale < 1.5 else 0.36) * lv * tab[..., 4])
                 tab, _, _, pos = self._organelles(g, "endo", t)
                 self._splats(img, origin, scale, pos, tab[..., 2], 0.9 * lv * tab[..., 3], tab[..., 4])
                 img += self._filopodia(g, t, origin, scale, shape, 0.45 * level[:, 0])
@@ -709,8 +761,10 @@ class CellRenderer:
         cyto = self.KTR_CYTO_LO + a * (self.KTR_CYTO_HI - self.KTR_CYTO_LO)
         level[:, 0] = e * (self.KTR_MIXED + (cyto - self.KTR_MIXED) * g["envelope"])
         level[:, 1] = e * (self.KTR_NUC_HI - a * (self.KTR_NUC_HI - self.KTR_NUC_LO))
-        img, _, _ = self._bodies(g, mode, origin, scale, shape, level, t)
-        self._chromatin(img, g, origin, scale, shape, -2.4 * level[:, 0], t, only_condensed=True)      # chromosomes exclude it
+        img = self._bodies(g, mode, origin, scale, shape, level, t)[0]
+        dark = np.zeros(shape, np.float32)
+        if self._mitoses(dark, g, origin, scale, 0.42, t):           # chromosomes exclude it
+            img *= 1.0 - dark
         if scale >= 0.8:                                    # and so do vesicles
             tab, _, _, pos = self._organelles(g, "gran", t)
             self._splats(img, origin, scale, pos, tab[..., 2],
@@ -721,7 +775,7 @@ class CellRenderer:
     def transmitted_fields(self, origin, scale: float, shape: tuple[int, int], t: float = 0.0) -> OpticalPathField:
         """The same optical path for the shared condenser optics (brightfield, phase, DIC, darkfield)."""
         origin = np.asarray(origin, dtype=np.float64)
-        phi, scat, self.last_body, self.last_lenses = self._optical_path(origin, scale, shape, t)
+        phi, scat, self.last_body, self.last_lenses, self.last_dark = self._optical_path(origin, scale, shape, t)
         opd = OPD_PER_RAD * phi
         absorb = 0.05 * phi
         scatter = SCATTER_GAIN * scat
@@ -758,7 +812,7 @@ class ZernikeEngine(TransmittedOpticsEngine):
         if modality != "phase" or lenses is None or lenses.shape != opd_f.shape:
             return super()._render_core(opd_f, abs_f, scat_f, rgb_abs_f, modality=modality, scale=scale,
                                         defocus_um=defocus_um, dic_angle_deg=dic_angle_deg, bg_level=bg_level)
-        rel = self._owner.renderer.phase_contrast(opd_f / OPD_PER_RAD, scat_f / SCATTER_GAIN, body, lenses, scale)
+        rel = self._owner.renderer.phase_contrast(opd_f / OPD_PER_RAD, scat_f / SCATTER_GAIN, body, lenses, self._owner.renderer.last_dark, scale)
         # walls absorb; the cells' own absorption is negligible
         rel = rel * np.exp(-np.maximum(abs_f - 0.10, 0.0))
         if abs(defocus_um) > 0.1:

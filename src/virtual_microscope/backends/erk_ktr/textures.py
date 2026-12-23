@@ -9,32 +9,42 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
+from numba import njit
 
 _WALK = np.random.default_rng(90125).standard_normal(1 << 16).astype(np.float32)
 # Brownian motion in a soft cage: (time scale in s, amplitude in um)
 JIGGLE = ((0.35, 0.05), (1.1, 0.10), (3.8, 0.24), (15.0, 0.60))
 
 
+@njit(cache=True, nogil=True)
+def _wander(key, t, tau, amp, walk, out):
+    """Add ``amp`` times a smooth random function of ``t`` for every ``key``."""
+    for n in range(key.size):
+        k0 = key[n]
+        x = t / tau + (k0 % 997) / 997.0
+        k = int(np.floor(x))
+        f = x - k
+        f = f * f * f * (f * (6.0 * f - 15.0) + 10.0)
+        a, b = walk[(k0 * 7919 + k * 104729) & 0xFFFF], walk[(k0 * 7919 + (k + 1) * 104729) & 0xFFFF]
+        out[n] += amp * (a * (1.0 - f) + b * f) / np.sqrt((1.0 - f) ** 2 + f * f)
+
+
 def wander(key: np.ndarray, t: float, tau: float) -> np.ndarray:
     """Smooth unit-variance random function of ``t`` for every integer ``key``."""
-    key = np.asarray(key)
-    x = t / tau + (key % 997) / 997.0
-    k = np.floor(x).astype(np.int64)
-    f = (x - k).astype(np.float32)
-    f = f * f * f * (f * (6.0 * f - 15.0) + 10.0)
-    base = key * 7919
-    a = _WALK[(base + k * 104729) & 0xFFFF]
-    b = _WALK[(base + (k + 1) * 104729) & 0xFFFF]
-    return (a * (1.0 - f) + b * f) / np.sqrt((1.0 - f) ** 2 + f * f)
+    key = np.asarray(key, dtype=np.int64)
+    out = np.zeros(key.size)
+    _wander(key.ravel(), float(t), float(tau), 1.0, _WALK, out)
+    return out.reshape(key.shape)
 
 
 def jiggle(key: np.ndarray, t: float) -> np.ndarray:
     """(..., 2) displacement in um."""
-    out = np.zeros((*key.shape, 2), np.float32)
+    flat = key.ravel()
+    out = np.zeros((2, flat.size))
     for n, (tau, amp) in enumerate(JIGGLE):
-        out[..., 0] += amp * wander(key + 131 * n + 17, t, tau)
-        out[..., 1] += amp * wander(key + 131 * n + 5003, t, tau)
-    return out
+        for axis, shift in enumerate((17, 5003)):
+            _wander(flat + 131 * n + shift, float(t), tau, amp, _WALK, out[axis])
+    return np.stack([out[0].reshape(key.shape), out[1].reshape(key.shape)], -1)
 
 
 def _organelle_web(n: int, res: float, rng: np.random.Generator) -> np.ndarray:
@@ -107,10 +117,11 @@ class Tiles:
         self._now: tuple | None = None
 
     def _resample(self, tile, scale):
+        """A tile of ``size(scale)`` px whose first row and column are repeated at the end, for the interpolation."""
         n = max(16, int(round(self.WORLD * scale)))
-        if n == tile.shape[0]:
-            return tile
-        return cv2.resize(tile, (n, n), interpolation=cv2.INTER_AREA if n < tile.shape[0] else cv2.INTER_LINEAR)
+        if n != tile.shape[0]:
+            tile = cv2.resize(tile, (n, n), interpolation=cv2.INTER_AREA if n < tile.shape[0] else cv2.INTER_LINEAR)
+        return cv2.copyMakeBorder(tile, 0, 1, 0, 1, cv2.BORDER_WRAP)
 
     def size(self, scale: float) -> int:
         """Side (px) of the tiles at ``scale`` px/um."""
@@ -145,12 +156,11 @@ class Tiles:
     def bumps(self, x: np.ndarray, y: np.ndarray, t: float) -> np.ndarray:
         """Coarse grain at the points ``x, y`` (um), renewed within seconds."""
         tile = self.cytosol(t, self.RES)[1]
-        n = tile.shape[0]
+        n = tile.shape[0] - 1
         x, y = (x * self.RES) % n, (y * self.RES) % n
-        i, j = x.astype(int), y.astype(int)
+        i, j = np.minimum(x.astype(int), n - 1), np.minimum(y.astype(int), n - 1)
         fx, fy = x - i, y - j
-        i, j = i % n, j % n
-        i1, j1 = (i + 1) % n, (j + 1) % n
+        i1, j1 = i + 1, j + 1
         return (tile[j, i] * (1 - fx) + tile[j, i1] * fx) * (1 - fy) + (tile[j1, i] * (1 - fx) + tile[j1, i1] * fx) * fy
 
     def web_layers(self, keys: np.ndarray, t: float) -> np.ndarray:

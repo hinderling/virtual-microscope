@@ -46,7 +46,8 @@ from numba import njit
 
 from virtual_microscope.backends.erk_ktr import life
 from virtual_microscope.backends.erk_ktr.life import (
-    DYING, F_AREA, F_BASE, F_BODY, F_CLEAVE, F_LOBE, F_NECK, F_NUC, F_SEP, F_ROUND, F_SOLID, INTERPHASE, MITOSIS, N_FORM)
+    DYING, F_AREA, F_BASE, F_BODY, F_CLEAVE, F_FILL, F_LOBE1, F_LOBE2, F_NUC, F_ROUND, F_SEP1, F_SEP2, F_SKEW, F_SOLID,
+    INTERPHASE, MITOSIS, N_FORM)
 from virtual_microscope.pipeline.threading_utils import parallel_ranges
 
 # ── outline ───────────────────────────────────────────────────────────
@@ -126,6 +127,8 @@ CUSHION = 6.0           # ... and the width over which the thick cell body resis
 # ── rounding up ───────────────────────────────────────────────────────
 ROUND_TAU = 3.8         # s
 
+DEPART = 1.0            # um/s: speed at which two sisters part
+
 # ── signalling ────────────────────────────────────────────────────────
 # signalling state columns (one row per cell)
 (SIG_SINCE, SIG_ACTIVITY, SIG_NOISE, SIG_KTR, SIG_MOTILITY,
@@ -141,17 +144,19 @@ KTR_BASE = 0.05         # mean baseline activity (0..0.1 band)
 
 GRIP, LETTING_GO = 1.0, 2.0         # adhesion states (0 = free slot)
 REF_VMAX = 4.5          # um/s: a reference point lags when a cell loses a large lobe at once
+F = np.float32
 _TWO_PI = 2.0 * np.pi
 _DTH = _TWO_PI / N_VERT
 _ANG = np.arange(N_VERT) * _DTH
 _COS, _SIN = np.cos(_ANG), np.sin(_ANG)
 _MODE_COS = np.array([np.cos(m * _ANG) for m in range(1, N_MODE + 1)])
 _MODE_SIN = np.array([np.sin(m * _ANG) for m in range(1, N_MODE + 1)])
+MODE_COS32, MODE_SIN32 = _MODE_COS.astype(np.float32), _MODE_SIN.astype(np.float32)
 
 # per-cell scalar state (columns of Population.state)
 (POL, POL_STR, MOT, AREA_OU, SPREAD, ROUND_TARGET, AXIS, NUC_ANG, DRIVE,
- CUE_X, CUE_Y, CUE_TX, CUE_TY, STAGE, CLOCK, AGE, GROWTH, SPINDLE, CROWD) = range(19)
-N_STATE = 19
+ CUE_X, CUE_Y, CUE_TX, CUE_TY, STAGE, CLOCK, AGE, GROWTH, SPINDLE, CROWD, TEMPO, LEAN, TILT) = range(22)
+N_STATE = 22
 # per-cell constants (columns of Population.traits): adult size, habits, expression levels
 (BASE_R, AREA0, ELONG, VIGOUR, GRIP_LIFE, NUC_A, NUC_B, COHESION,
  EXPR_H2B, EXPR_FGFR, EXPR_KTR) = range(11)
@@ -198,20 +203,33 @@ def _edge_radius(r, i, phi):
 
 
 @njit(cache=True, nogil=True)
-def _dumbbell(c, sep, lobe, neck):
-    """Outline of two overlapping discs at +-``sep`` joined by a neck of half width ``neck``,
-    in the direction with cosine ``c`` to the spindle."""
-    c = abs(c)
-    s = np.sqrt(max(1.0 - c * c, 1e-9))
-    disc = lobe * lobe - sep * sep * s * s
-    circle = sep * c + np.sqrt(disc) if disc > 0.0 else 0.0
-    return max(circle, min(neck / s, np.sqrt(sep * sep + neck * neck)))
+def _two_lobes(c, s, form, tilt):
+    """Outline of a dividing cell in the direction ``(c, s)`` to its spindle: two discs that melt into each other."""
+    a, b, y = form[F_SEP1], -form[F_SEP2], form[F_SKEW]
+    p, q = c * a + s * y, c * b + s * y
+    r1 = p + np.sqrt(max(form[F_LOBE1] ** 2 - a * a - y * y + p * p, 0.0))
+    r2 = q + np.sqrt(max(form[F_LOBE2] ** 2 - b * b - y * y + q * q, 0.0))
+    k = form[F_FILL] * (1.0 - 0.5 * tilt * s) + 1e-6
+    return max(r1, r2) + 0.25 * k * max(0.0, 1.0 - abs(r1 - r2) / k) ** 2
+
+
+@njit(cache=True, nogil=True)
+def seam(b, size, lean, tilt):
+    """Where the new membrane between two sisters lies, along the spindle, at the distance ``b`` from it."""
+    b = b / size
+    return size * (0.50 * lean * b * b + 0.12 * tilt * (np.sin(3.0 * b + 2.0 * lean) - np.sin(2.0 * lean)))
 
 
 @njit(cache=True, nogil=True)
 def _ease(x: float) -> float:
     x = min(max(x, 0.0), 1.0)
     return x * x * (3.0 - 2.0 * x)
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def _ease32(x):
+    x = min(max(x, F(0.0)), F(1.0))
+    return x * x * (F(3.0) - F(2.0) * x)
 
 
 @njit(cache=True, nogil=True)
@@ -231,6 +249,19 @@ def fast_atan2(y: float, x: float) -> float:
     if x < 0.0:
         r = 3.14159274 - r
     return -r if y < 0.0 else r
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def _direction(x, y):
+    """The angle of ``(x, y)`` in outline samples, 0 .. N_VERT, in single precision and without branches."""
+    ax, ay = abs(x), abs(y)
+    a = min(ax, ay) / max(max(ax, ay), F(1e-9))
+    s = a * a
+    t = ((F(-0.0464964749) * s + F(0.15931422)) * s - F(0.327622764)) * s * a + a
+    t = F(1.57079637) - t if ay > ax else t
+    t = F(3.14159274) - t if x < F(0.0) else t
+    t = (-t if y < F(0.0) else t) * F(1.0 / _DTH)
+    return t + F(N_VERT) if t < F(0.0) else t
 
 
 @njit(cache=True, nogil=True)
@@ -276,10 +307,19 @@ def sense_contacts(lo, hi, centers, r, rmax, form, cell_well, press, shove,
     negative (minus the width of the cleft) up to ``SENSE`` um before contact.  ``shove``
     separates cell bodies that would merge.  A corpse coming off the glass loses its footprint
     gradually (``F_SOLID``).  Reads the outlines only, writes rows ``lo:hi`` only.
+
+    Every second vertex looks for neighbours, those between take the mean.
     """
     nv = r.shape[1]
+    ns = nv // 2
+    one = F(1.0)
+    X, Y, BEST = np.empty(2 * ns, F), np.empty(2 * ns, F), np.empty(2 * ns, F)
+    FAR, T, A, C = np.empty(ns, F), np.empty(ns, F), np.empty(ns, F), np.empty(ns, F)
     for i in range(lo, hi):
-        press[i, :] = -99.0
+        for m in range(ns):
+            X[m] = X[m + ns] = r[i, 2 * m] * _COS[2 * m]
+            Y[m] = Y[m + ns] = r[i, 2 * m] * _SIN[2 * m]
+            BEST[m] = BEST[m + ns] = F(-99.0)
         shove[i, 0] = shove[i, 1] = 0.0
         cx, cy = centers[i, 0], centers[i, 1]
         for gy in range(max(0, by[i] - 1), min(gny, by[i] + 2)):
@@ -301,36 +341,37 @@ def sense_contacts(lo, hi, centers, r, rmax, form, cell_well, press, shove,
                         shove[i, 0] += 1.5 * body * dx / dc
                         shove[i, 1] += 1.5 * body * dy / dc
                     lim = reach
-                    for v in range(nv):
-                        px = dx + r[i, v] * _COS[v]
-                        py = dy + r[i, v] * _SIN[v]
-                        d2 = px * px + py * py
-                        if d2 > lim * lim:
-                            continue
-                        d = np.sqrt(d2)
-                        t = fast_atan2(py, px) / _DTH
-                        if t < 0.0:
-                            t += nv
-                        k = int(t)
-                        f = t - k
-                        if k >= nv:
-                            k -= nv
-                        a, c = r[j, k] * solid, r[j, k + 1 if k + 1 < nv else 0] * solid
-                        rj = a * (1.0 - f) + c * f
-                        q = (c - a) / (_DTH * rj)
-                        depth = (rj - d) / np.sqrt(1.0 + q * q)
-                        if depth > press[i, v]:
-                            press[i, v] = depth
+                    # only edges in a certain sector around its direction can be so close to a neighbour
+                    first, count = 0, ns
+                    if dc > lim:
+                        rho = min(np.sqrt(dc * dc - lim * lim), rmax[i])
+                        beside = int(np.arccos(min((dc * dc - lim * lim + rho * rho) / (2.0 * dc * rho), 1.0)) / (2.0 * _DTH)) + 2
+                        first, count = int(fast_atan2(-dy, -dx) / (2.0 * _DTH)) + 2 * ns - beside, min(2 * beside + 1, ns)
+                    first %= ns
+                    fdx, fdy, flim, fsolid = F(dx), F(dy), F(lim), F(solid)
+                    for m in range(count):
+                        px, py = fdx + X[first + m], fdy + Y[first + m]
+                        FAR[m] = np.sqrt(px * px + py * py)
+                    for m in range(count):
+                        T[m] = _direction(fdx + X[first + m], fdy + Y[first + m])
+                    for m in range(count):
+                        k = min(int(T[m]), nv - 1)
+                        A[m], C[m] = r[j, k], r[j, k + 1 if k + 1 < nv else 0]
+                    for m in range(count):
+                        a, c = A[m] * fsolid, C[m] * fsolid
+                        f = T[m] - np.floor(T[m])
+                        rj = a * (one - f) + c * f
+                        q = (c - a) * F(1.0 / _DTH) / rj
+                        depth = (rj - FAR[m]) / np.sqrt(one + q * q)
+                        BEST[first + m] = max(BEST[first + m], depth if FAR[m] <= flim else F(-99.0))
+        for m in range(ns):
+            BEST[m] = max(BEST[m], BEST[m + ns], F(-SENSE - 1.0))
         # The cortex feels a neighbour over a short stretch of edge, not at a point.  Without this the
         # corners of two outlines can lock into each other like the teeth of two combs.
-        first = before = max(press[i, 0], -SENSE - 1.0)
-        last = max(press[i, nv - 1], -SENSE - 1.0)
-        prev = last
-        for v in range(nv):
-            here = before
-            after = max(press[i, v + 1], -SENSE - 1.0) if v + 1 < nv else first
-            press[i, v] = 0.25 * (prev + 2.0 * here + after)
-            prev, before = here, after
+        for m in range(ns):
+            before, here, after = BEST[m - 1 if m else ns - 1], BEST[m], BEST[m + 1 if m + 1 < ns else 0]
+            press[i, 2 * m] = F(0.75) * here + F(0.125) * (before + after)
+            press[i, 2 * m + 1] = F(0.5) * (here + after)
 
 
 # ------------------------------------------------------------ #
@@ -347,9 +388,14 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
     which leaves a fibre.
     """
     nv = r.shape[1]
-    drdt = np.empty(nv)
     hold = np.empty(nv)
-    osc = np.empty(nv)
+    R, LA = np.empty(nv + 4, F), np.empty(nv + 2, F)
+    INW, VEL, FREE, SPROUT = np.empty(nv, F), np.empty(nv, F), np.empty(nv, F), np.empty(nv, F)
+    COS, SIN = _COS.astype(F), _SIN.astype(F)
+    zero, one = F(0.0), F(1.0)
+    osc = np.empty(nv, F)
+    turn_by = _TWO_PI * dt / MODE_PERIOD * np.where(np.arange(N_MODE) % 2 == 1, 1.0, -1.0)
+    still_c, still_s = np.cos(turn_by), np.sin(turn_by)
     k_grip, k_fade = 1.0 - np.exp(-dt / ADH_MATURE), 1.0 - np.exp(-dt / ADH_FADE)
     k_nuc, k_axis = 1.0 - np.exp(-dt / NUC_TAU), 1.0 - np.exp(-dt / AXIS_TAU)
     k_lam = 1.0 - np.exp(-dt / LAMEL_TAU)
@@ -358,6 +404,7 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
     k_cil_off = 1.0 - np.exp(-dt / CIL_OFF)
     k_join = 1.0 - np.exp(-dt / JUNCTION_ON)
     k_part = 1.0 - np.exp(-dt / JUNCTION_OFF)
+    quick, slow, making, losing = F(k_cil_on), F(k_cil_off), F(k_join), F(k_part)
     k_pol = 1.0 - np.exp(-dt / POL_TAU)
     k_light = 1.0 - np.exp(-dt / MOTILITY_TAU)
     k_cue = 1.0 - np.exp(-dt / 0.5)
@@ -384,32 +431,42 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
         # two-stage relaxation would need another state; a rate limited by the
         # distance to both ends gives the same smooth start and end
         s0 = st[SPREAD]
-        st[SPREAD] = s0 + (st[ROUND_TARGET] - s0) * (0.06 + abs(1.0 - st[ROUND_TARGET] - s0)) * dt / ROUND_TAU * 2.0
+        st[SPREAD] = s0 + (st[ROUND_TARGET] - s0) * (0.06 + abs(1.0 - st[ROUND_TARGET] - s0)) * dt / ROUND_TAU * 2.0 * st[TEMPO]
         spread = _ease(st[SPREAD])
+        # a cell lets go of the glass on one side first
+        late = st[SPINDLE] + 3.0 * st[TILT]
+        hurry = 2.0 * _ease((st[CLOCK] - 8.0) / 4.0) if st[STAGE] == MITOSIS else 0.0
 
         # 2. polarity: turns gradually towards light and away from contacts, and
         #    weakens while it points the wrong way (collapse first, then a new front)
-        crowd = 0.0
+        crowd = zero
+        ready = F(spread * _ease((st[AGE] - 5.0) / 15.0))
         for v in range(nv):
-            touching = _ease((press[i, v] - 0.5 * LAP * sheet[i, v]) / CONTACT_NEAR + 1.0)
-            k = k_cil_on if touching > cil[i, v] else k_cil_off
-            cil[i, v] += (touching - cil[i, v]) * k
+            touching = _ease32((press[i, v] - F(0.5 * LAP) * sheet[i, v]) * F(1.0 / CONTACT_NEAR) + one)
+            b = cil[i, v]
+            cil[i, v] = b + (touching - b) * (quick if touching > b else slow)
             crowd += touching
-            # a junction needs lasting contact between two spread cells
-            joined = _ease((press[i, v] + 2.0) / 1.5) * spread
-            junction[i, v] += (joined - junction[i, v]) * (k_join if joined > junction[i, v] else k_part)
-            light_target[i, v] -= light_target[i, v] * k_light
-            light[i, v] += (light_target[i, v] - light[i, v]) * k_cue
+        for v in range(nv):                # a junction needs lasting contact between two spread cells
+            joined = _ease32((press[i, v] + F(2.0)) * F(1.0 / 1.5)) * ready
+            b = junction[i, v]
+            junction[i, v] = b + (joined - b) * (making if joined > b else losing)
+        shone = zero
+        for v in range(nv):
+            shone += light[i, v] + light_target[i, v]
+        if shone > 0.0:
+            for v in range(nv):
+                light_target[i, v] -= light_target[i, v] * k_light
+                light[i, v] += (light_target[i, v] - light[i, v]) * k_cue
         st[CUE_TX] -= st[CUE_TX] * k_light
         st[CUE_TY] -= st[CUE_TY] * k_light
         st[CUE_X] += (st[CUE_TX] - st[CUE_X]) * k_cue
         st[CUE_Y] += (st[CUE_TY] - st[CUE_Y]) * k_cue
         st[CROWD] += (crowd / nv - st[CROWD]) * k_cil_off
         cue = np.sqrt(st[CUE_X] ** 2 + st[CUE_Y] ** 2)
-        ax = ay = 0.0
+        ax = ay = zero
         for v in range(nv):
-            ax -= cil[i, v] * _COS[v]
-            ay -= cil[i, v] * _SIN[v]
+            ax -= cil[i, v] * COS[v]
+            ay -= cil[i, v] * SIN[v]
         ax *= 4.0 / nv
         ay *= 4.0 / nv
         away = min(1.0, np.sqrt(ax * ax + ay * ay))
@@ -437,14 +494,16 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
         # 3. protrusion rhythm: damped oscillators, one per angular mode
         osc[:] = 0.0
         for m in range(N_MODE):
-            w = _TWO_PI / MODE_PERIOD[m] * (1.0 + 0.6 * drive) * dt * (1.0 if m % 2 else -1.0)
-            cw, sw = np.cos(w), np.sin(w)
+            cw, sw = still_c[m], still_s[m]
+            if drive > 1e-9:
+                w = _TWO_PI / MODE_PERIOD[m] * (1.0 + 0.6 * drive) * dt * (1.0 if m % 2 else -1.0)
+                cw, sw = np.cos(w), np.sin(w)
             a, b = modes[i, m, 0], modes[i, m, 1]
             modes[i, m, 0] = (a * cw - b * sw) * m_decay + m_kick * normals[i, 3 + 2 * m]
             modes[i, m, 1] = (a * sw + b * cw) * m_decay + m_kick * normals[i, 4 + 2 * m]
-            a, b = MODE_AMP[m] * modes[i, m, 0], MODE_AMP[m] * modes[i, m, 1]
+            a, b = F(MODE_AMP[m] * modes[i, m, 0]), F(MODE_AMP[m] * modes[i, m, 1])
             for v in range(nv):
-                osc[v] += a * _MODE_COS[m, v] + b * _MODE_SIN[m, v]
+                osc[v] += a * MODE_COS32[m, v] + b * MODE_SIN32[m, v]
 
         area = 0.0
         gx = gy = 0.0
@@ -489,7 +548,7 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
                     off += back * (ADH_OFF_REAR + ADH_OFF_DRIVE * drive)
                 if rho < 0.45 * base:          # overrun by the body
                     off += 1.0
-                off += 0.8 * (1.0 - spread)
+                off += (1.0 - spread) * (0.12 + 1.7 * _ease(0.55 - 0.65 * np.cos(phi - late)) + hurry)
                 if uniforms[i, 3 + k] < 1.0 - np.exp(-off * dt):
                     a[3] = LETTING_GO
                     if ((back > 0.3 and rho > 1.05 * base) or st[ROUND_TARGET] < 0.5) and a[2] > 0.4:
@@ -504,7 +563,10 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
             k0 = int(np.floor(phi / _DTH + 0.5))
             for q in range(-n_side, n_side + 1):
                 off_a = ((k0 + q) * _DTH - phi) / width
-                h = a[2] * near * np.exp(-0.5 * off_a * off_a)
+                h = 1.0 - off_a * off_a * (0.5 / 8.0)          # (a gaussian, near enough)
+                h = h * h if h > 0.0 else 0.0
+                h *= h
+                h *= a[2] * near * h
                 v = k0 + q
                 if v < 0:
                     v += nv
@@ -515,98 +577,115 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
 
         # 5. normal velocity of the edge
         push = PROTRUDE * (0.7 + 0.6 * tr[VIGOUR]) + PROTRUDE_DRIVE * drive
-        vx, vy = gx / 0.6, gy / 0.6     # reference point relaxes to the centroid, without a rush
+        cleave = form[i, F_CLEAVE]
+        # reference point relaxes to the centroid, without a rush
+        vx, vy = gx / 0.6 * (1.0 - cleave), gy / 0.6 * (1.0 - cleave)
         fast = 1.0 / np.sqrt(1.0 + (vx * vx + vy * vy) / (REF_VMAX * REF_VMAX))
         vx *= fast
         vy *= fast
-        fan = 0.0
+        fan = zero
+        fcp, fsp, bold, rhythm = F(cp), F(sp), F(FRONT_GAIN * pstr), F(RHYTHM * (1.0 - 0.75 * drive))
+        per_size, fspread = F(1.0 / size), F(spread)
         for v in range(nv):
-            c = _COS[v] * cp + _SIN[v] * sp
-            front = 0.5 + 0.5 * c
-            act = (FRONT_GAIN * pstr * front * front + RHYTHM * (1.0 - 0.75 * drive) * osc[v]
-                   + LIGHT_GAIN * light[i, v] * (0.35 + 0.65 * front)
-                   - TENSION * (1.0 - front) * max(0.0, r[i, v] / size - STRETCH1) - 1.1 * cil[i, v])
-            lam = _ease((act - THRESHOLD) / 0.5 + 0.5) * spread
-            lamel[i, v] += (lam - lamel[i, v]) * k_lam
+            front = F(0.5) + F(0.5) * (COS[v] * fcp + SIN[v] * fsp)
+            act = (bold * front * front + rhythm * osc[v] + F(LIGHT_GAIN) * F(light[i, v]) * (F(0.35) + F(0.65) * front)
+                   - F(TENSION) * (one - front) * max(zero, F(r[i, v]) * per_size - F(STRETCH1)) - F(1.1) * F(cil[i, v]))
+            VEL[v] = _ease32((act - F(THRESHOLD)) * F(2.0) + F(0.5)) * fspread
+        for v in range(nv):
+            lamel[i, v] += (VEL[v] - lamel[i, v]) * F(k_lam)
             fan += lamel[i, v]
+        for v in range(nv):        # a round cell pushes out a few broad sheets, first where it is free
+            SPROUT[v] = F(0.25) + F(1.25) * _ease32(F(0.35) + F(0.42) * osc[v] + F(0.45) * (COS[v] * fcp + SIN[v] * fsp) - F(0.5) * F(cil[i, v]))
         # the pool of actin and membrane is limited: many fronts are all weaker
         push *= min(1.0, 0.42 * nv / max(fan, 1e-6))
         nx, ny = nuc[i, 0] - cx, nuc[i, 1] - cy
         stiff = min(STIFFNESS, 0.015 / dt)
         for v in range(nv):
-            rv = r[i, v]
-            rp, rm = r[i, v + 1 if v + 1 < nv else 0], r[i, v - 1 if v > 0 else nv - 1]
-            sheet[i, v] += (lamel[i, v] - sheet[i, v]) * k_sheet
-            along = _COS[v] * caxis + _SIN[v] * saxis
+            FREE[v] = 1.0 - hold[v]
+        # Short loops over single precision copies with a margin of neighbours: the compiler can vectorise them
+        for v in range(nv):
+            R[v + 2], LA[v + 1] = r[i, v], lamel[i, v]
+        R[0], R[1], R[nv + 2], R[nv + 3] = R[nv], R[nv + 1], R[2], R[3]
+        LA[0], LA[nv + 1] = LA[nv], LA[1]
+        for v in range(nv):
+            sheet[i, v] += (lamel[i, v] - sheet[i, v]) * F(k_sheet)
+        steady = F(max(pull, SLACK * pull) + CORTEX * (1.0 + 0.6 * drive))
+        axial, taper, recoil = F(AXIAL * tr[ELONG]), F(2.0 * TAPER * tr[ELONG] * spread), F(RECOIL * spread)
+        relief, ax_c, ax_s = F(0.45 + 0.4 * drive), F(caxis), F(saxis)
+        for v in range(nv):
+            along = COS[v] * ax_c + SIN[v] * ax_s
             c2 = along * along
-            inward = max(pull, SLACK * pull) + CORTEX * (1.0 + 0.6 * drive) + AXIAL * (1.0 - 2.0 * c2) * tr[ELONG]
-            if along < 0.0:
-                inward -= 2.0 * TAPER * tr[ELONG] * along * np.sqrt(1.0 - c2) * spread
-            # elastic recoil of a stretched, quiet tail
-            inward += RECOIL * max(0.0, rv / size - STRETCH1) * (1.0 - lamel[i, v]) * spread
-            if inward > 0.0:              # tension is balanced at the rear, not in a protruding sheet
-                inward *= 1.0 - (0.45 + 0.4 * drive) * lamel[i, v]
-            free = 1.0 - hold[v]
+            inward = (steady + axial * (one - F(2.0) * c2) - taper * min(along, zero) * abs(SIN[v] * ax_c - COS[v] * ax_s)
+                      # elastic recoil of a stretched, quiet tail
+                      + recoil * max(zero, R[v + 2] * per_size - F(STRETCH1)) * (one - LA[v + 1]))
+            # tension is balanced at the rear, not in a protruding sheet, and held by adhesions
+            a = inward * (one - relief * LA[v + 1]) * FREE[v] * FREE[v]
+            INW[v] = a if inward > zero else inward
+        fpush = F(push)
+        loose = F(-(1.0 - SLACK) * min(pull, 0.0))
+        # sisters do not stick to each other: they crawl off in opposite directions
+        leave = DEPART * st[TEMPO] * _ease((st[AGE] - 1.0) / 4.0) * (1.0 - _ease((st[AGE] - 14.0) / 14.0))
+        leave_x, leave_y = F(leave * np.cos(st[SPINDLE])), F(leave * np.sin(st[SPINDLE]))
+        for v in range(nv):
+            rv, rp, rm = R[v + 2], R[v + 3], R[v + 1]
             # a protruding sheet also spreads sideways, so that lobes get broad shoulders
-            beside = lamel[i, v + 1 if v + 1 < nv else 0] if rp > rm else lamel[i, v - 1 if v > 0 else nv - 1]
-            flank = _ease((abs(rp - rm) / (2.0 * _DTH * rv) - 0.35) / 0.9)
-            vel = push * max(lamel[i, v], SIDEWAYS * flank * beside)
-            vel -= inward * free * free if inward > 0.0 else inward
-            if pull < 0.0:                # a slack cell spreads where it protrudes; a quiet edge stays taut
-                vel -= (1.0 - SLACK) * pull * (1.0 - spread * (1.0 - lamel[i, v]))
-            over = press[i, v] - LAP * sheet[i, v] * spread - TOUCH
-            if over > 0.0:
-                if vel > 0.0:                 # nobody pushes on into a neighbour
-                    vel *= max(0.0, 1.0 - 1.5 * over)
-                vel -= min(CONTACT_VMAX, CONTACT_K * over) * form[i, F_SOLID]
-            elif over > -SENSE:
-                if vel > 0.0:
-                    vel *= min(1.0, -over / CONTACT_NEAR)
-                # both edges are drawn into the cleft; a wide one does not hold
-                vel -= JUNCTION_K * (0.4 + 0.6 * cohesion) * (1.0 - 0.7 * drive) * junction[i, v] * over / (1.0 + (over / JUNCTION_REACH) ** 4)
+            beside = LA[v + 2] if rp > rm else LA[v]
+            flank = _ease32((abs(rp - rm) * F(0.5 / _DTH) / rv - F(0.35)) * F(1.0 / 0.9))
+            # a slack cell spreads where it protrudes; a quiet edge stays taut
+            VEL[v] = (fpush * max(LA[v + 1], F(SIDEWAYS) * flank * beside) - INW[v]
+                      + loose * ((one - fspread) * SPROUT[v] + fspread * LA[v + 1])
+                      + leave_x * COS[v] + leave_y * SIN[v])
+        lap, solid = F(LAP * spread), F(form[i, F_SOLID])
+        join = F(JUNCTION_K * (0.4 + 0.6 * cohesion) * (1.0 - 0.7 * drive))
+        for v in range(nv):
+            vel, over = VEL[v], F(press[i, v]) - lap * F(sheet[i, v]) - F(TOUCH)
+            # nobody pushes on into a neighbour, and overlapping edges separate ...
+            damp = max(zero, one - F(1.5) * over) if over > zero else min(one, -over * F(1.0 / CONTACT_NEAR))
+            apart = min(F(CONTACT_VMAX), F(CONTACT_K) * over) * solid
+            # ... but joined ones are drawn into the cleft between them; a wide one does not hold
+            a = over * F(1.0 / JUNCTION_REACH)
+            a = a * a
+            closing = join * F(junction[i, v]) * over / (one + a * a) if over > F(-SENSE) else zero
+            VEL[v] = (vel * damp if vel > zero else vel) - (apart if over > zero else closing)
+        near_x, near_y, keep_out = F(nx), F(ny), F(nuc_r + NUC_MARGIN)
+        for v in range(nv):
             # the cortex cannot cut into the nucleus
-            room = (nx * _COS[v] + ny * _SIN[v]) + nuc_r + NUC_MARGIN - rv
-            if room > 0.0:
-                vel += 3.0 * room
-            room += CUSHION
-            if room > 0.0:
-                vel += CORTEX * room / (0.5 * CUSHION)
+            room = near_x * COS[v] + near_y * SIN[v] + keep_out - R[v + 2]
+            VEL[v] += F(3.0) * max(room, zero) + F(CORTEX / (0.5 * CUSHION)) * max(room + F(CUSHION), zero)
+        slack, inv_dth = F(0.25 / dt), F(1.0 / _DTH)
+        for v in range(nv):
             # upwind slope (Godunov): the edge may be steep, it must not ring
-            if vel > 0.0:
-                g = max(rp - rv, rm - rv, 0.0)
-            else:
-                g = max(rv - rp, rv - rm, 0.0)
-            room = 0.25 * g / dt              # (see the note on step size below)
-            g /= rv * _DTH
-            normal = vel + max(-room, min(room, vel * (np.sqrt(1.0 + g * g) - 1.0)))
-            normal = max(-14.0, min(14.0, normal))
-            d1 = (rp - rm) / (2.0 * _DTH)
-            m2 = rv * rv + d1 * d1
-            smooth = free * min(LINE_TENSION * (1.0 + 45.0 * (1.0 - spread) ** 2 + 5.0 * drive * lamel[i, v]) / m2, 0.22 * _DTH * _DTH / dt)
-            even = smooth / (_DTH * _DTH)     # rate at which a vertex follows its neighbours
-            curv = -smooth * (rv + 2.0 * d1 * d1 / rv)
+            vel, rv, rp, rm = VEL[v], R[v + 2], R[v + 3], R[v + 1]
+            g = max(rp - rv, rm - rv, zero) if vel > zero else max(rv - rp, rv - rm, zero)
+            room = slack * g                  # (see the note on step size below)
+            g *= inv_dth / rv
+            extra = vel * (np.sqrt(one + g * g) - one)
+            VEL[v] = max(F(-14.0), min(F(14.0), vel + max(-room, min(room, extra))))
+        tense = F(LINE_TENSION * (1.0 + 45.0 * (1.0 - spread) ** 4))
+        ruffly, most, cap = F(LINE_TENSION * 5.0 * drive), F(0.22 * _DTH * _DTH / dt), F(0.22 / dt)
+        fvx, fvy, fstiff = F(vx), F(vy), F(stiff)
+        for v in range(nv):
+            rv, rp, rm = R[v + 2], R[v + 3], R[v + 1]
+            d1 = (rp - rm) * F(0.5) * inv_dth
+            smooth = FREE[v] * min((tense + ruffly * LA[v + 1]) / (rv * rv + d1 * d1), most)
             # lobes and tails have a broad base: a flank that runs straight at the nucleus fills up
-            cliff = max(abs(rp - rv), abs(rm - rv)) / (rv * _DTH) - STEEP
-            if cliff > 0.0:
-                even += FILL * _ease(cliff / 3.0)
+            cliff = max(abs(rp - rv), abs(rm - rv)) * inv_dth / rv - F(STEEP)
             # Step size: everything that evens out neighbouring vertices must together move one by less than
             # the difference in a step, or the outline breaks up into teeth.
-            curv += min(even, 0.22 / dt) * (rp + rm - 2.0 * rv)
+            even = min(smooth * inv_dth * inv_dth + F(FILL) * _ease32(cliff * F(1.0 / 3.0)), cap)
+            curv = -smooth * (rv + F(2.0) * d1 * d1 / rv) + even * (rp + rm - F(2.0) * rv)
             # the cortex is stiff: it does not fold at the scale of the sampling (longer waves are not affected)
-            rpp, rmm = r[i, v + 2 if v + 2 < nv else v + 2 - nv], r[i, v - 2 if v > 1 else v - 2 + nv]
-            curv -= stiff * (rpp + rmm - 4.0 * (rp + rm) + 6.0 * rv)
-            drift = -(vx * _COS[v] + vy * _SIN[v]) + (-vx * _SIN[v] + vy * _COS[v]) * d1 / rv
-            drdt[v] = normal + curv + drift
-        cleave = form[i, F_CLEAVE]
+            curv -= fstiff * (R[v + 4] + R[v] - F(4.0) * (rp + rm) + F(6.0) * rv)
+            VEL[v] += curv - (fvx * COS[v] + fvy * SIN[v]) + (fvy * COS[v] - fvx * SIN[v]) * d1 / rv
         cspin, sspin = np.cos(st[SPINDLE]), np.sin(st[SPINDLE])
         # cortical tension of a detached cell pulls it into a ball
         ball = np.sqrt(area / np.pi)
         k_ball = 1.0 - np.exp(-dt * 0.45 * (1.0 - spread) ** 2)
         for v in range(nv):
-            r[i, v] += drdt[v] * dt + (ball - r[i, v]) * k_ball
-            if cleave > 0.0:              # the contractile ring and the spindle set the shape
-                c = _COS[v] * cspin + _SIN[v] * sspin
-                goal = _dumbbell(c, form[i, F_SEP], form[i, F_LOBE], form[i, F_NECK])
+            r[i, v] += VEL[v] * dt + (ball - r[i, v]) * k_ball * (1.0 - hold[v])
+        if cleave > 0.0:                  # the contractile ring and the spindle set the shape
+            for v in range(nv):
+                goal = _two_lobes(_COS[v] * cspin + _SIN[v] * sspin, _SIN[v] * cspin - _COS[v] * sspin, form[i], st[TILT])
                 r[i, v] += (goal - r[i, v]) * (1.0 - np.exp(-dt * 7.0 * cleave))
         cx += vx * dt
         cy += vy * dt
@@ -704,6 +783,59 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
             st[NUC_ANG] += d * (1.0 - np.exp(-dt * 1.1 * _ease((st[CLOCK] - 4.0) / 6.0)))
         # ... which rocks until the chromatids are pulled apart
         st[SPINDLE] += 0.05 * sq * (1.0 - cleave) * normals[i, 4 + 2 * N_MODE]
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def attend(dt, state, drive, golgi, radii, rmax):
+    """Slow things that need no thread: drive of the crawling machinery, direction of the Golgi, reach of the cells."""
+    k, kg = 1.0 - np.exp(-dt / DRIVE_TAU), 1.0 - np.exp(-dt / 40.0)
+    for i in range(state.shape[0]):
+        state[i, DRIVE] += (drive[i] - state[i, DRIVE]) * k
+        a = golgi[i, 0] + (np.cos(state[i, POL]) - golgi[i, 0]) * kg
+        b = golgi[i, 1] + (np.sin(state[i, POL]) - golgi[i, 1]) * kg
+        norm = max(np.sqrt(a * a + b * b), 1e-9)
+        golgi[i, 0], golgi[i, 1] = a / norm, b / norm
+        top = 0.0
+        for v in range(radii.shape[1]):
+            top = max(top, radii[i, v])
+        rmax[i] = top
+
+
+@njit(cache=True, nogil=True)
+def tick(dt, state, signals, dice, room, cell_well, turnover, event):
+    """Advance the clocks of life by ``dt`` and mark what is due: ``event[i]`` is 1 for a cell that starts to
+    divide, 2 to die, 3 to pulse, 4 for one that splits in two, 5 for a corpse that is gone."""
+    grow = 1.0 - np.exp(-dt / life.GROWTH_TAU)
+    for i in range(state.shape[0]):
+        s = state[i]
+        event[i] = 0
+        s[AGE] += dt
+        s[GROWTH] += (1.0 - s[GROWTH]) * grow
+        if s[STAGE] != INTERPHASE:
+            s[CLOCK] += dt
+            if s[STAGE] == MITOSIS and s[CLOCK] >= life.T_SPLIT:
+                event[i] = 4
+            elif s[STAGE] == DYING and s[CLOCK] >= life.T_GONE:
+                event[i] = 5
+        elif turnover > 0.0:
+            divide = life.DIVIDE_RATE * room[cell_well[i]] * (1.0 - 0.5 * s[CROWD]) if s[GROWTH] > 0.9 else 0.0
+            die = life.DEATH_RATE * (0.7 + 1.2 * s[CROWD])
+            if dice[i, 0] < 1.0 - np.exp(-turnover * divide * dt):
+                event[i] = 1
+            elif dice[i, 1] < 1.0 - np.exp(-turnover * die * dt):
+                event[i] = 2
+            elif (dice[i, 2] < 1.0 - np.exp(-turnover * life.PULSE_RATE * dt) and signals[i, SIG_PULSE] > life.REFRACTORY
+                    and np.isinf(signals[i, SIG_FIRE_AT])):
+                event[i] = 3
+
+
+@njit(cache=True, nogil=True)
+def beyond_edge(xy, rows, centers, radii, out):
+    """Distance (um) of the points ``xy`` from the edges of the cells in ``rows``, 0 inside."""
+    for n in range(rows.shape[0]):
+        i = rows[n]
+        dx, dy = xy[n, 0] - centers[i, 0], xy[n, 1] - centers[i, 1]
+        out[n] = max(np.sqrt(dx * dx + dy * dy) - _edge_radius(radii, i, fast_atan2(dy, dx)), 0.0)
 
 
 def update_signalling(sig: np.ndarray, dt: float, normals: np.ndarray) -> None:
@@ -831,10 +963,12 @@ class Population:
             "traits": zeros(N_TRAIT), "state": zeros(N_STATE), "signals": zeros(N_SIG), "form": zeros(N_FORM),
             "released": zeros(3), "modes": zeros(N_MODE, 2), "adh": zeros(N_ADH, 5), "tex": zeros(2),
             "cell_well": zeros(dtype=np.int64), "seeds": zeros(dtype=np.int64), "ids": zeros(dtype=np.int64),
-            "lit": zeros(dtype=bool), **{name: zeros(N_VERT) for name in self._PER_VERTEX},
+            "clone": zeros(dtype=np.int64),     # what a mother's chromosomes and round shape look like; shared by her daughters
+            "lit": zeros(dtype=bool), "radii": zeros(N_VERT), **{name: zeros(N_VERT, dtype=np.float32) for name in self._PER_VERTEX[1:]},
         }
         self._bind()
         self.centers[:], self.seeds[:], self.cell_well[:], self.ids[:] = centers, seeds, cell_well, np.arange(n)
+        self.clone[:] = 2 * self.seeds
         self.next_id = n
         self.row_of = {i: i for i in range(n)}
         self.lineage: list[tuple] = []      # (time, "division", mother, daughter, daughter) or (time, "death", cell)
@@ -852,6 +986,8 @@ class Population:
         s[:, NUC_ANG] = s[:, AXIS] + rng.normal(0.0, 0.4, n)
         s[:, ROUND_TARGET] = s[:, SPREAD] = 1.0
         s[:, AGE] = 1e3
+        s[:, TEMPO] = 1.0
+        s[:, LEAN], s[:, TILT] = rng.uniform(-1.0, 1.0, (2, n))
         s[:, GROWTH] = np.clip(1.0 - 0.45 * rng.random(n) ** 3, BIRTH_MIN, 1.0)
         if self.turnover > 0.0:             # a culture in full swing: some cells are already at it when we arrive
             k = min(self.turnover, 5.0)
@@ -942,7 +1078,8 @@ class Population:
 
     def _shape_up(self) -> None:
         t, s = self.traits, self.state
-        life.body_form(t[:, BASE_R], t[:, AREA0], s[:, GROWTH], s[:, STAGE], s[:, CLOCK], s[:, AGE], s[:, SPREAD], self.form)
+        life.body_form(t[:, BASE_R], t[:, AREA0], s[:, GROWTH], s[:, STAGE], s[:, CLOCK], s[:, AGE], s[:, SPREAD],
+                       s[:, LEAN], s[:, TILT], self.form)
 
     def _run(self, kernel, *args) -> None:
         """Run a row-wise kernel, split over threads for large populations."""
@@ -952,21 +1089,17 @@ class Population:
         if not self.n:
             return
         s = self.state
-        s[:, DRIVE] += (self.signals[:, SIG_MOTILITY] - s[:, DRIVE]) * (1.0 - np.exp(-dt / DRIVE_TAU))
-        rmax = self.radii.max(axis=1)
+        rmax = np.empty(self.n)
+        attend(dt, s, self.signals[:, SIG_MOTILITY], self.golgi_dirs, self.radii, rmax)
         grid = build_grid(self.centers, 2.0 * float(rmax.max()) + SENSE + 1.0)
         self._run(sense_contacts, self.centers, self.radii, rmax, self.form, self.cell_well,
                   self.press, self.shove, *grid)
-        normals = self.rng.standard_normal((self.n, 5 + 2 * N_MODE))
-        uniforms = self.rng.random((self.n, 4 + N_ADH))
+        normals = self.rng.standard_normal((self.n, 5 + 2 * N_MODE), dtype=np.float32)
+        uniforms = self.rng.random((self.n, 4 + N_ADH), dtype=np.float32)
         self._run(crawl, dt, self.centers, self.velocities, self.radii, self.lamel, self.sheet,
                   self.cil, self.junction, self.light, self.light_target, self.press, self.shove, self.modes,
                   self.adh, self.nuc, s, self.traits, self.form, normals, uniforms, self.wells,
                   self.cell_well, self.half, self.corner, self.released)
-        u = np.column_stack([np.cos(s[:, POL]), np.sin(s[:, POL])])
-        g = self.golgi_dirs
-        g += (u - g) * (1.0 - np.exp(-dt / 40.0))
-        g /= np.maximum(np.hypot(g[:, 0], g[:, 1]), 1e-9)[:, None]
         self._update_fibres(dt)
 
     # ── division and death ───────────────────────────────────────────────
@@ -975,32 +1108,29 @@ class Population:
         """Advance the life cycle: growth, new divisions and deaths, births and removals."""
         s = self.state
         self.time += dt
-        s[:, AGE] += dt
-        s[:, GROWTH] += (1.0 - s[:, GROWTH]) * (1.0 - np.exp(-dt / life.GROWTH_TAU))
-        busy = s[:, STAGE] != INTERPHASE
-        s[busy, CLOCK] += dt
+        dice, room = np.empty((0, 3)), np.empty(0)
         if self.turnover > 0.0:
-            u = self.life_rng.random((self.n, 3))
+            dice = self.life_rng.random((self.n, 3))
             count = np.bincount(self.cell_well, minlength=len(self.wells))
-            free = np.clip((life.CAPACITY - count / np.maximum(self.seeded, 1)) / (life.CAPACITY - 1.0), 0.0, 1.5)
-            crowd = s[:, CROWD]
-            divide = life.DIVIDE_RATE * free[self.cell_well] * (1.0 - 0.5 * crowd) * (s[:, GROWTH] > 0.9)
-            die = life.DEATH_RATE * (0.7 + 1.2 * crowd)
-            chance = lambda rate: 1.0 - np.exp(-self.turnover * rate * dt)
-            rest = ~busy
-            for i in np.flatnonzero(rest & (u[:, 0] < chance(divide))):
+            room = np.clip((life.CAPACITY - count / np.maximum(self.seeded, 1)) / (life.CAPACITY - 1.0), 0.0, 1.5)
+        event = np.empty(self.n, np.int64)
+        tick(dt, s, self.signals, dice, room, self.cell_well, self.turnover, event)
+        for i in np.flatnonzero((event > 0) & (event < 4)):
+            if event[i] == 1:
                 s[i, STAGE], s[i, CLOCK] = MITOSIS, 0.0
                 s[i, SPINDLE] = s[i, AXIS] + 0.35 * (self.life_rng.random() - 0.5)
-            for i in np.flatnonzero(rest & (s[:, STAGE] == INTERPHASE) & (u[:, 1] < chance(die))):
+                s[i, LEAN], s[i, TILT] = self.life_rng.uniform(-1.0, 1.0, 2)
+                s[i, TEMPO] = self.life_rng.uniform(0.9, 1.25)
+                self.clone[i] = 2 * self.seeds[i]           # (the last bit tells her daughters apart)
+            elif event[i] == 2:
                 s[i, STAGE], s[i, CLOCK] = DYING, 0.0
                 self._alarm(i, life.WAVE_ONSET)
-            for i in np.flatnonzero(rest & (u[:, 2] < chance(life.PULSE_RATE)) & (self.signals[:, SIG_PULSE] > life.REFRACTORY)
-                                    & np.isinf(self.signals[:, SIG_FIRE_AT])):
+            else:
                 self.signals[i, SIG_FIRE_AT], self.signals[i, SIG_ROW] = self.time, life.WAVE_ROWS
-        s[:, ROUND_TARGET] = np.where((s[:, STAGE] == INTERPHASE) | (s[:, CLOCK] < 0.0), 1.0, 0.0)
-        for i in np.flatnonzero((s[:, STAGE] == MITOSIS) & (s[:, CLOCK] >= life.T_SPLIT)):
+        s[:, ROUND_TARGET] = (s[:, STAGE] == INTERPHASE) | (s[:, CLOCK] < 0.0)
+        for i in np.flatnonzero(event == 4):
             self._divide(int(i))
-        for i in np.flatnonzero((s[:, STAGE] == DYING) & (s[:, CLOCK] >= life.T_GONE))[::-1]:
+        for i in np.flatnonzero(event == 5)[::-1]:
             self.lineage.append((self.time, "death", int(self.ids[i])))
             self._drop_row(int(i))
         self._shape_up()
@@ -1011,24 +1141,32 @@ class Population:
         mother, outline = int(self.ids[k]), self.radii[k].copy()
         c, spindle = self.centers[k].copy(), float(self.state[k, SPINDLE])
         u = np.array([np.cos(spindle), np.sin(spindle)])
-        sep, lobe, gap = float(self.form[k, F_SEP]), float(self.form[k, F_LOBE]), float(chromatid_offset(self.form[k:k + 1], self.state[k:k + 1])[0])
+        form, lean, tilt = self.form[k].copy(), float(self.state[k, LEAN]), float(self.state[k, TILT])
+        gaps = chromatid_offset(self.form[k:k + 1], self.state[k:k + 1])[0]
         rim = outline[:, None] * np.column_stack([_COS, _SIN])
         fibres = np.flatnonzero(self.fibre_cell == k)
-        side = (self.fibre_xy[fibres] - c) @ u if len(fibres) else np.zeros(0)
+        side = ((self.fibre_xy[fibres] - c) * u).sum(axis=1)
         j = self._new_row()
         for a in self._store.values():
             a[j] = a[k]
         self.fibre_cell[fibres[side < 0.0]] = j
         pair = []
-        for row, sign in ((k, 1.0), (j, -1.0)):
+        for row, sign, sep, lobe, gap in ((k, 1.0, form[F_SEP1], form[F_LOBE1], gaps[0]), (j, -1.0, form[F_SEP2], form[F_LOBE2], gaps[1])):
             centre = c + sign * sep * u
             half = rim[(rim * (sign * u)).sum(axis=1) > 0.0] - sign * sep * u
             phi = np.arctan2(half[:, 1], half[:, 0]) % _TWO_PI
             order = np.argsort(phi)
             seen = np.interp(_ANG, phi[order], np.hypot(half[:, 0], half[:, 1])[order], period=_TWO_PI)
-            # the side of the furrow was hardly sampled from the middle of the mother: there it is a disc
+            # the side of the furrow was hardly sampled from the middle of the mother: there it is a disc ...
             away = life.ease(np.cos(_ANG - spindle) * sign, -0.6, 0.0)
-            self.radii[row] = lobe + (seen - lobe) * away
+            seen = lobe + (seen - lobe) * away
+            # ... cut off by the new membrane between the sisters
+            ca, sa = np.cos(_ANG - spindle), np.sin(_ANG - spindle)
+            facing, cut = sign * ca < -1e-3, seen
+            for _ in range(12):
+                wall = (seam(cut * sa, 0.5 * (form[F_LOBE1] + form[F_LOBE2]), lean, tilt) - sign * sep) / np.where(facing, ca, 1.0)
+                cut = np.where(facing, np.clip(0.5 * (cut + wall), 0.3 * lobe, seen), seen)
+            self.radii[row] = cut
             self.centers[row] = centre
             self.tex[row] += c + sign * gap * u - self.nuc[row]          # the texture stays where it is
             self.nuc[row] = c + sign * gap * u
@@ -1050,11 +1188,13 @@ class Population:
             s[GROWTH] = min(1.0, ball / adult)
             t[EXPR_H2B:] = inherited                # sisters keep the expression level of the clone
             s[STAGE], s[CLOCK], s[AGE], s[ROUND_TARGET] = INTERPHASE, 0.0, 0.0, 1.0
+            s[TEMPO] = rng.uniform(0.60, 1.35)              # one sister is quicker on her feet than the other
             s[NUC_ANG] = spindle + 0.5 * np.pi
             s[SPINDLE] = np.arctan2(sign * u[1], sign * u[0])           # away from the sister
             s[POL] = np.arctan2(sign * u[1], sign * u[0]) + rng.normal(0.0, 0.5)
             s[AXIS], s[POL_STR] = s[POL], 0.4
             self.seeds[row] = rng.integers(1 << 31)
+            self.clone[row] += sign < 0
             self.ids[row] = self.next_id
             self.row_of[self.next_id] = row
             pair.append(self.next_id)
@@ -1154,8 +1294,9 @@ class Population:
 
     def fibre_length(self) -> np.ndarray:
         """Distance (um) from each fibre's anchor to the cell edge in its direction."""
-        d = self.fibre_xy - self.centers[self.fibre_cell]
-        return np.maximum(np.hypot(d[:, 0], d[:, 1]) - self.edge_towards(self.fibre_cell, self.fibre_xy), 0.0)
+        out = np.empty(len(self.fibre_cell))
+        beyond_edge(self.fibre_xy, self.fibre_cell, self.centers, self.radii, out)
+        return out
 
     def fibre_strength(self) -> np.ndarray:
         """Visibility 0..1; fades with age and with stretch, reaching 0 before removal."""
@@ -1168,7 +1309,7 @@ BIRTH_MIN = 0.5
 
 
 def chromatid_offset(form: np.ndarray, state: np.ndarray) -> np.ndarray:
-    """Distance (um) of the separating chromatids from the middle of a dividing cell."""
-    q = life.segregation(state[:, STAGE], state[:, CLOCK])
-    return q * (0.35 * form[:, life.F_ROUND] * (1.0 - life.furrow(state[:, STAGE], state[:, CLOCK]))
-                + 1.12 * form[:, F_SEP])
+    """(n, 2) distances (um) of the two separating sets of chromatids from the middle of a dividing cell."""
+    q = life.segregation(state[:, STAGE], state[:, CLOCK])[:, None]
+    early = 0.40 * form[:, F_ROUND] * (1.0 - life.furrow(state[:, STAGE], state[:, CLOCK]))
+    return q * (early[:, None] + 1.10 * form[:, [F_SEP1, F_SEP2]])
