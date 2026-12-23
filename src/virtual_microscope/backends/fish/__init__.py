@@ -53,36 +53,17 @@ def create_sim(
     internal_scale=4,
 ) -> FishSim:
     """Create a FishSim for crisp 60x high-NA dual-color FISH & smFISH imaging."""
-    sim = FishSim(
+    return FishSim(
         n_cells=n_cells,
         width=width,
         height=height,
-        viewport_width=512,
-        viewport_height=512,
         seed=seed,
-        jitter=0.6,
-        nucleus_fraction=0.35,
         internal_scale=internal_scale,
-        textured_nuclei=True,
-    )
-    sim._fish_init_kwargs = {
-        "locus_copies": locus_copies,
-        "amplified_fraction": amplified_fraction,
-        "deleted_fraction": deleted_fraction,
-        "amplified_copies_range": amplified_copies_range,
-    }
-    sim.enable_fish_probes(
-        core=None,
         locus_copies=locus_copies,
         amplified_fraction=amplified_fraction,
         deleted_fraction=deleted_fraction,
         amplified_copies_range=amplified_copies_range,
-        probe_intensity=242.0,
-        probe_intensity_std=16.0,
-        fwhm_world_px=0.50,
-        cluster_amplified=True,
     )
-    return sim
 
 
 def setup_fish(
