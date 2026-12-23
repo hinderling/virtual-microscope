@@ -126,6 +126,40 @@ def test_molecules_sit_where_they_belong(sim):
                 assert c.nucleus.rho(c.nucleus.x + dx, c.nucleus.y + dy).max() < 1.05
 
 
+def test_reset_restores_the_slide_or_loads_another():
+    s, other = create_sim(n_cells=8, seed=2), create_sim(n_cells=8, seed=9)
+    fresh = s.get_fish_copy_numbers()
+    s.state_devices["Fluidics"] = {"label": "wash"}
+    s.step(20.0)
+    s.reset()
+    assert s.occupancy == 1.0 and s.get_fish_copy_numbers() == fresh
+    s.reset(9)
+    assert s.get_fish_copy_numbers() == other.get_fish_copy_numbers()
+    _aim(s, RED, 20), _aim(other, RED, 20)
+    assert np.array_equal(s._clean(RED), other._clean(RED))
+
+
+def test_neighbours_and_masks_agree(sim):
+    lab, graph = sim.get_label_image(), sim.get_neighbor_graph()
+    assert set(np.unique(lab)) - {0} == set(range(1, sim.n_cells + 1))
+    assert all(i in graph[j] for i in graph for j in graph[i])
+    assert np.mean([len(v) for v in graph.values()]) > 1.5        # cells touch instead of floating apart
+    for i, cell in enumerate(sim.get_ground_truth()["cells"]):
+        shown = np.count_nonzero(lab == i + 1) / SHAPE_PPU ** 2
+        assert 0.6 * cell["area"] < shown <= 1.02 * cell["area"]  # overlaps hide a part
+
+
+def test_stage_and_focus_drift_move_the_view():
+    s = create_sim(n_cells=8, seed=2)
+    _aim(s, 0, 40)
+    before = s._clean(0).copy()
+    s.stage_drift_rate, s.z_drift_rate = 0.5, 0.02
+    s.fast_forward(10.0)
+    assert s.get_stage_drift()[0] == pytest.approx(5.0) and s.get_z_drift() == pytest.approx(0.2)
+    s.focal_plane = s.tissue_z                                     # refocus: only the shift is left
+    np.testing.assert_allclose(s._clean(0)[100:400, 100:400], before[100:400, 120:420], atol=0.3)
+
+
 def test_deleted_gene_is_a_true_negative():
     gt = create_sim(seed=3, deleted_fraction=0.6).get_fish_copy_numbers()["per_cell"]
     lost = [p for p in gt if p["copy_number"] == 0]

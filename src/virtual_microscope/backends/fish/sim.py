@@ -23,8 +23,8 @@ from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 from . import optics
-from .culture import INTERPHASE, PLANE_Z, SHAPE_PPU, Z_GLASS, Culture
-from .probes import GREEN, MRNA, NASCENT, RED, SPECK, Hybridisation
+from .culture import PLANE_Z, SHAPE_PPU, Z_GLASS, Culture
+from .probes import GREEN, MRNA, RED, SPECK, Hybridisation
 
 PHASE, DAPI, MEMBRANE, FISH_RED, FISH_GREEN = range(5)
 
@@ -83,11 +83,10 @@ class FishSim(SimBase):
         })
         self.stage_drift_angle = 0.0
 
-        self.culture = Culture(n_cells, width, height, internal_scale, seed)
-        self._layers = self._build_pyramid()
-        self.enable_fish_probes(locus_copies=locus_copies, amplified_fraction=amplified_fraction,
-                                deleted_fraction=deleted_fraction,
-                                amplified_copies_range=amplified_copies_range)
+        self._probe_design = dict(locus_copies=locus_copies, amplified_fraction=amplified_fraction,
+                                  deleted_fraction=deleted_fraction,
+                                  amplified_copies_range=amplified_copies_range)
+        self._new_slide()
         # chemistry: concentration of strip / probe solution over the cells and
         # the fraction of binding sites that carry a probe
         self._strip = self._probe = 0.0
@@ -101,6 +100,12 @@ class FishSim(SimBase):
         self._ao = OpticalPipeline(psf_sigma=1.0)
 
     # ── specimen ─────────────────────────────────────────────────────────
+
+    def _new_slide(self) -> None:
+        """Grow, fix and hybridise the culture that belongs to ``self.seed``."""
+        self.culture = Culture(self.n_cells, self.width, self.height, self.internal_scale, self.seed)
+        self._layers = self._build_pyramid()
+        self.enable_fish_probes(**self._probe_design)
 
     def _build_pyramid(self) -> dict:
         """World layers at every magnification, finest first."""
@@ -176,6 +181,10 @@ class FishSim(SimBase):
                     break
             self._drift(dt)
         self._time += dt
+
+    def fast_forward(self, dt: float) -> None:
+        """Catch up after a visit to another well: :meth:`step` is exact for any ``dt``."""
+        self.step(max(float(dt), 0.0))
 
     def _drift(self, dt: float) -> None:
         self._accumulate_z_drift(dt)
@@ -517,9 +526,66 @@ class FishSim(SimBase):
             lab = lab[y1:y2, x1:x2]
         return round(float((lab > 0).mean()), 4)
 
+    def get_contact_lengths(self) -> list[tuple[int, int, float]]:
+        """``(i, j, µm)`` for every pair of cells that touch, also across the world edge."""
+        lab, n = self.culture.labels.astype(np.int64), self.n_cells + 1
+        pairs = np.zeros(n * n, np.int64)
+        for axis in (0, 1):
+            other = np.roll(lab, -1, axis)
+            m = (lab != other) & (lab > 0) & (other > 0)
+            lo, hi = np.minimum(lab[m], other[m]), np.maximum(lab[m], other[m])
+            pairs += np.bincount(lo * n + hi, minlength=n * n)
+        # counting pixel edges overestimates a slanted line by 4/pi on average
+        return [(int(k // n) - 1, int(k % n) - 1, round(float(pairs[k]) / SHAPE_PPU * np.pi / 4, 1))
+                for k in np.flatnonzero(pairs)]
+
+    def get_neighbor_graph(self) -> dict[int, set[int]]:
+        """Which cells touch which."""
+        graph: dict[int, set[int]] = {i: set() for i in range(self.n_cells)}
+        for i, j, _ in self.get_contact_lengths():
+            graph[i].add(j)
+            graph[j].add(i)
+        return graph
+
+    def _position(self, i: int) -> tuple[float, float]:
+        nu = self.culture.cells[i].nucleus
+        return float(nu.x % self.width), float(nu.y % self.height)
+
+    def get_tracking_snapshot(self) -> dict:
+        """Cell positions in the format of the live backends (fixed cells do not move)."""
+        cells = []
+        for i in range(self.n_cells):
+            x, y = self._position(i)
+            cells.append({"id": i, "x": round(x, 1), "y": round(y, 1), "alive": False,
+                          "visible": True, "apoptosis_stage": 0})
+        return {"frame": int(self._snap_count), "n_alive": 0, "n_visible": self.n_cells, "cells": cells}
+
+    def get_cell_state(self) -> dict[int, dict]:
+        """Position and expression of every cell."""
+        return {i: {"alive": False, "centroid_xy": list(self._position(i)), "expression": float(k.mrna[RED]),
+                    "is_mitotic": self.culture.cells[i].mitotic}
+                for i, k in enumerate(self.hybrid.cells)}
+
+    def get_fluidics_state(self) -> dict:
+        """Reagent over the slide and the fraction of target sites that carry a probe."""
+        label = str((self.state_devices.get("Fluidics") or {}).get("label", "buffer"))
+        return {"label": label, "is_fixed": True, "probe_active": label == "probe",
+                "probe_occupancy": round(float(self.occupancy), 3)}
+
+    def get_stage_drift(self) -> tuple[float, float]:
+        """Stage drift so far (µm)."""
+        return float(self._drift_accumulator[0]), float(self._drift_accumulator[1])
+
+    def reset_stage_drift(self) -> None:
+        self._drift_accumulator[:] = 0.0
+
     def reset(self, seed: int | None = None) -> None:
-        """Back to the freshly hybridised slide (a new one if ``seed`` is given)."""
+        """Back to the freshly hybridised slide; another ``seed`` puts in another slide."""
         super().reset(seed)
+        if seed is not None and int(seed) != self.seed:
+            self.seed = int(seed)
+            self._new_slide()
         self._strip = self._probe = 0.0
         self.occupancy, self._time = 1.0, 0.0
+        self._camera_rng = np.random.default_rng(self.seed + 73019)
         self.reset_photobleaching()

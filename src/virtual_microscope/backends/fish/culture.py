@@ -611,7 +611,8 @@ class Culture:
             inside = np.clip((1 - rho) * nu.b / 0.5 + 0.5, 0, 1)
             h_nuc = 2 * nu.half_height(rho).astype(np.float32) * inside
             # thin lamella, thicker cell body around the nucleus
-            body = (2.4 + 0.35 * low) * np.exp(-(dn / (6.2 + 0.8 * mid)) ** 2)
+            reach = rng.uniform(4.6, 8.6)          # some cells keep their organelles close, others spread them
+            body = (rng.uniform(1.7, 2.9) + 0.35 * low) * np.exp(-(dn / (reach + 0.8 * mid)) ** 2)
             cyt = 0.20 + 0.75 * (1 - np.exp(-dp / 5.0)) + body * (1 - np.exp(-dp / 3.0))
             over = 0.55 + 0.55 * np.clip(rho, 0, 1) ** 5 * body
             cyt = inside * over + (1 - inside) * cyt
@@ -651,11 +652,11 @@ class Culture:
 
         # optical path for transmitted light
         # stress fibres come in a few bundles, not as a grating over the whole cell
-        fibres = tile_window(self.t_mid, shape, 1.6 * q, c.angle, o[10], o[11], stretch=0.05)
+        fibres = tile_window(self.t_mid, shape, 1.9 * q, c.angle, o[10], o[11], stretch=0.06)
         bundles = np.clip(0.9 * tile_window(self.t_low, shape, 0.8 * q, 0.3, o[11], o[10]), 0, 1.5)
         optical = (optical + 0.19 * nucleolar
-                   + 0.090 * mito * (0.75 + 0.3 * low + 0.2 * mid) * np.clip(cyt, 0, 1.6) * (1 - inside)
-                   + 0.026 * fine * m * np.clip(cyt, 0.3, 1.5) + 0.020 * fibres * bundles * m * (1 - inside)
+                   + rng.uniform(0.055, 0.110) * mito * (0.75 + 0.3 * low + 0.2 * mid) * np.clip(cyt, 0, 1.6) * (1 - inside)
+                   + 0.026 * fine * m * np.clip(cyt, 0.3, 1.5) + rng.uniform(0.0, 0.020) * fibres * bundles * m * (1 - inside)
                    + 0.05 * np.exp(-((d - 0.3) / 0.5) ** 2) * rim_gain
                    + 0.07 * np.exp(-((rho - 1) * nu.b / 0.35) ** 2))
         if c.mitotic:      # condensed chromosomes are the densest thing around
