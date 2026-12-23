@@ -24,7 +24,7 @@ from .noise import BLOB, CLOUD, rnd, smax, smp, sstep
 
 # ── parameters shared with the kernels (float64 vector P) ────────────────────
 (P_SEED, P_GRADE, P_R0, P_SPACE, P_T0, P_EPI, P_GOBLET, P_CELLS, P_FATX, P_FATY, P_FATR, P_FOLX, P_FOLY, P_FOLR,
- P_TUMX, P_TUMY, P_TUMR, P_COLL, P_XL, P_XR, P_HB, P_NUCSC, P_MITO, P_CROWD, P_N) = range(25)
+ P_TUMX, P_TUMY, P_TUMR, P_XL, P_XR, P_HB, P_NUCSC, P_MITO, P_HX, P_HY, P_N) = range(25)
 
 TAB_X0, TAB_DX, TAB_N = -4200.0, 6.0, 1401
 (T_Y, T_U, T_A, T_V) = range(4)
@@ -36,7 +36,7 @@ NG = int((CHUNK + 2 * MARGIN) / GRID) + 1
 
 # field planes
 (F_B, F_BZ, F_GX, F_GY, F_TANG, F_H, F_C2, F_S2, F_FAT, F_EDGE, F_VD, F_VW, F_VT, F_D, F_FOLL, F_TUM, F_LUM, F_WM,
- F_VH, F_BASE, F_VGX, F_VGY, F_N) = range(23)
+ F_VH, F_BASE, F_VGX, F_VGY, F_FOLD, F_N) = range(24)
 
 VES_CAP, VES_VENULE, VES_ARTERIOLE, VES_LYMPH, VES_NERVE = range(5)
 
@@ -262,7 +262,7 @@ def epithelium(x, y, z, P, tab, tex):
     b = smax(-sd + 6.0 * m, d - top, 13.0)
     if d < -5.0:
         b = min(b, d + 2.0)
-    H = P[P_EPI] * (1.0 + 0.10 * smp(tex, BLOB, u * 0.4, v * 0.4 + d * 0.3))
+    H = P[P_EPI] * (1.0 + 0.06 * smp(tex, BLOB, u * 0.4, v * 0.4 + d * 0.3))
     lum = b - H
     tum = 0.0
     if g >= 1.5:
@@ -376,6 +376,40 @@ def fat_field(x, y, h, P, tex):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
+def fold_field(x, y, P, tex):
+    """Creases made when the ribbon floated on to the glass: positive (um) inside a fold, where the tissue lies double.
+
+    None is laid across the middle of the parking position; panning a field or two finds the first one.
+    """
+    seed = int(P[P_SEED]) + 900
+    S = 620.0
+    best = -50.0
+    i0 = int(np.floor(x / S))
+    j0 = int(np.floor(y / S))
+    for j in range(j0 - 1, j0 + 2):
+        for i in range(i0 - 1, i0 + 2):
+            if rnd(i, j, seed) > 0.62:
+                continue
+            cx = (i + rnd(i, j, seed + 1)) * S
+            cy = (j + rnd(i, j, seed + 2)) * S
+            L = 60.0 + 150.0 * rnd(i, j, seed + 3)
+            if (cx - P[P_HX]) ** 2 + (cy - P[P_HY]) ** 2 < (190.0 + L) ** 2:
+                continue
+            t = 1.57 + 1.5 * (rnd(i, j, seed + 4) - 0.5)       # mostly along the direction of the crypts
+            c = np.cos(t)
+            s = np.sin(t)
+            p = (x - cx) * c + (y - cy) * s
+            q = -(x - cx) * s + (y - cy) * c
+            if abs(p) > L:
+                continue
+            q += 0.0011 * (rnd(i, j, seed + 5) - 0.5) * p * p + 7.0 * smp(tex, BLOB, p * 0.15 + 60 * i, 9.0 + 40 * j)
+            w = (3.0 + 7.0 * rnd(i, j, seed + 6)) * (1.0 - (p / L) ** 2) * (1.0 + 0.25 * smp(tex, BLOB, p * 0.4, 70.0 * i))
+            f = w - abs(q) - 0.4
+            best = f if f > best else best
+    return best
+
+
+@njit(cache=True, nogil=True, fastmath=True)
 def compute_fields(cx, cy, P, tab, tex, ves, nves, F):
     """Fill the field planes of chunk (cx, cy) on a 2 um grid that includes the margin."""
     X0 = cx * CHUNK - MARGIN
@@ -397,6 +431,7 @@ def compute_fields(cx, cy, P, tab, tex, ves, nves, F):
             F[F_VH, j, i] = hs
             F[F_EDGE, j, i] = edge_distance(x, y, h, P, tex)
             F[F_FAT, j, i] = fat_field(x, y, h, P, tex)
+            F[F_FOLD, j, i] = fold_field(x, y, P, tex)
             wm = MM_HALF * (1.0 + 0.22 * smp(tex, BLOB, x * 0.12, y * 0.12)) / max(np.cos(a), 0.4)
             F[F_WM, j, i] = wm
             r = np.sqrt((x - P[P_FOLX]) ** 2 + (1.15 * (y - P[P_FOLY])) ** 2)

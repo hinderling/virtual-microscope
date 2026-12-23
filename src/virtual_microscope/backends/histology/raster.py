@@ -17,7 +17,7 @@ from .cells import (
 from .noise import BLOB, CLOUD, CLUMP, FIL, GRAIN, rnd, smp, sstep, streak
 from .tissue import (
     F_B, F_BASE, F_BZ, F_C2, F_D, F_EDGE, F_FAT, F_FOLL, F_GX, F_GY, F_H, F_LUM, F_N, F_S2, F_TANG, F_TUM, F_VD, F_VH,
-    F_VT, F_VW, F_WM, GRID, MARGIN, NG, P_COLL, P_GRADE, P_SEED, SUBMUCOSA, VES_ARTERIOLE, VES_CAP, VES_LYMPH,
+    F_VT, F_VW, F_WM, F_FOLD, GRID, MARGIN, NG, P_GRADE, P_HX, P_HY, P_SEED, SUBMUCOSA, VES_ARTERIOLE, VES_CAP, VES_LYMPH,
     VES_NERVE, VES_VENULE)
 
 THICK = 4.0         # um, thickness of the section
@@ -135,6 +135,12 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
     f = np.zeros(F_N, np.float32)
     row = np.zeros((F_N, NG), np.float32)
     aa = 0.5 * q + 0.12
+    gain = np.zeros((N, N), np.float32)
+    ka = -0.42 + 0.5 * rnd(1, 2, seed + 77)          # direction in which the knife travelled
+    kc = np.cos(ka)
+    ks = np.sin(ka)
+    k1 = 150.0 + 90.0 * rnd(3, 2, seed + 77)
+    k2 = -330.0 - 200.0 * rnd(4, 2, seed + 77)
 
     for j in range(N):
         Y = Y0 + (j + 0.5) * q
@@ -156,13 +162,31 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
             if edge < -2.0:
                 continue
             tiss = sstep(-0.8, 0.8, edge)
+            # ── what the technician left behind: thickness, knife scores, folds ──
+            p = (X - P[P_HX]) * kc + (Y - P[P_HY]) * ks
+            t = -(X - P[P_HX]) * ks + (Y - P[P_HY]) * kc
+            n1 = smp(tex, BLOB, X * 0.042 + 210, Y * 0.042)
+            a = 1.0 + 0.055 * n1 + 0.030 * smp(tex, BLOB, X * 0.17, Y * 0.17 + 120)
+            a += 0.040 * sstep(0.2, 1.4, n1) * np.sin(p * 0.115 + 1.2 * smp(tex, BLOB, X * 0.03, Y * 0.03))      # chatter
+            for kk in range(2):
+                d = t - (k1 if kk == 0 else k2) - 1.5 * smp(tex, BLOB, p * 0.03, 5.0 + 90 * kk)
+                if abs(d) < 6.0:
+                    on = sstep(-0.5, 0.9, smp(tex, BLOB, p * 0.12, 33.0 + 60 * kk))
+                    a *= 1.0 - 0.62 * on * np.exp(-(d / 0.75) ** 2)
+                    a *= 1.0 + 0.16 * on * np.exp(-((d - 1.7) / 1.0) ** 2)
+            fo = f[F_FOLD]
+            if fo > -3.0:
+                a *= 1.0 + sstep(-aa, aa, fo) * (0.85 + 0.35 * sstep(2.5, 3.5, fo) + 0.12 * smp(tex, BLOB, X * 0.9, Y * 0.9)) - 0.25 * np.exp(-((fo + 1.2) / 0.8) ** 2)
+            # dye collects along the margins of the tissue
+            a *= 1.0 + 0.22 * np.exp(-max(edge, 0.0) / 14.0)
+            gain[j, i] = a
             m10 = smp(tex, BLOB, X * 1.7, Y * 1.7)
             m5 = smp(tex, BLOB, X * 3.4 + 40, Y * 3.4 + 90)
             gr = smp(tex, GRAIN, X * 9.0, Y * 9.0)
             gr2 = smp(tex, GRAIN, X * 22.0 + 100, Y * 22.0)
             cl = smp(tex, CLOUD, X * 0.55, Y * 0.55)
             b = f[F_B] + 0.40 * m10 + 0.18 * m5
-            lum = f[F_LUM] + 1.0 * m10 + 0.35 * m5
+            lum = f[F_LUM] + 0.50 * m10 + 0.12 * m5
             tum = f[F_TUM]
             fine = 0.5 * lod1 * gr + 0.3 * lod05 * gr2
 
@@ -259,7 +283,8 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                         dx = X - (NU[k, N_X] + 0.62 * (NU[k, N_CX] - NU[k, N_X]) * 1.6)
                         dy = Y - (NU[k, N_Y] + 0.62 * (NU[k, N_CY] - NU[k, N_Y]) * 1.6)
                         hof = np.exp(-(dx * dx + dy * dy) / 2.6)
-                        ce, ch = 0.40 - 0.13 * hof + 0.05 * fine, 0.33 - 0.17 * hof + 0.04 * fine
+                        mt = smp(tex, CLOUD, X * 5.0, Y * 5.0)
+                        ce, ch = 0.35 - 0.12 * hof + 0.05 * fine + 0.02 * mt, 0.37 - 0.21 * hof + 0.04 * fine + 0.03 * mt
                         H = H * (1 - w) + ch * w
                         E = E * (1 - w) + ce * w
                     elif kd == K_EOS:
@@ -328,6 +353,12 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                 else:
                     Ee = 0.27 + 0.10 * u + 0.05 * ce + 0.05 * fine + 0.03 * cl
                     He = 0.20 - 0.05 * u + 0.08 * ce + 0.04 * fine + 0.02 * m10
+                # organelles and filaments line up with the long axis of the cell
+                gn = np.sqrt(f[F_GX] ** 2 + f[F_GY] ** 2)
+                st = streak(bank, X * 3.9, Y * 3.9, np.arctan2(f[F_GY], f[F_GX])) * sstep(0.2, 0.8, gn) * f[F_TANG]
+                gt = smp(tex, CLOUD, X * 3.3 + 50, Y * 3.3)
+                Ee += (0.022 * st + 0.022 * gt) * (0.4 + 0.6 * lod1)
+                He += (0.020 * st + 0.024 * gt) * (0.4 + 0.6 * lod1)
                 # lateral membranes
                 bd = (ef2[j, i] - ef1[j, i]) * 4.6
                 if ef1[j, i] < 1.2:
@@ -377,7 +408,7 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                 s1 = smp(tex, FIL, X * 1.5 + 3.0 * m10, Y * 1.5 + 3.0 * m5)
                 nec = 0.0
                 if tum > 0.5 and f[F_D] < 330.0:
-                    nec = sstep(1.5, 8.0, lum + 3.0 * cl) * sstep(0.10, 0.25, f[F_VH])
+                    nec = sstep(1.0, 6.0, lum - 2.5 + 3.0 * cl + 3.5 * smp(tex, BLOB, X * 0.28, Y * 0.28 + 44)) * sstep(0.10, 0.25, f[F_VH])
                 if nec > 0.0:
                     # dirty necrosis: smudgy pink ghosts of cells, frothy gaps and nuclear dust in drifts
                     c1 = smp(tex, CLOUD, X * 4.3 + 77, Y * 4.3)
@@ -415,7 +446,7 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
         for j in range(N):
             for i in range(N):
                 for c in range(3):
-                    v = od[k, j, i, c] * OD_SCALE
+                    v = od[k, j, i, c] * gain[j, i] * OD_SCALE
                     out[k, j, i, c] = 0 if v < 0 else (65535 if v > 65535 else int(v + 0.5))
 
 
@@ -448,7 +479,7 @@ def _look(kind, fl, h):
         return 0.15, 0.86, 0.12, 0.08, 0.12, 8.0, 0
     # ordinary epithelium: some nuclei are open and pale, others dense
     v = (h * 7.9) % 1.0
-    return 0.11, 0.66 + 0.16 * (v - 0.5), 0.17, 0.10, 0.26 + 0.14 * (0.5 - v), 7.0, 1 if v < 0.6 else 0
+    return 0.095, 0.66 + 0.16 * (v - 0.5), 0.17, 0.10, 0.26 + 0.14 * (0.5 - v), 7.0, 1 if v < 0.6 else 0
 
 
 @njit(cache=True, nogil=True, fastmath=True)
@@ -468,7 +499,7 @@ def label_nuclei(X0, Y0, q, NU, nn, tex, out):
         r = 1.35 * max(a, b) + 1.0
         o1 = 511.0 * h
         o2 = 511.0 * ((h * 37.7) % 1.0)
-        fw = 16.0 / max(3.0, 1.5 * a)
+        fw = 16.0 / max(3.6, 1.9 * a)
         for j in range(max(0, int((y - r - Y0) / q)), min(h_, int((y + r - Y0) / q) + 2)):
             dy = Y0 + (j + 0.5) * q - y
             for i in range(max(0, int((x - r - X0) / q)), min(w_, int((x + r - X0) / q) + 2)):
@@ -513,7 +544,7 @@ def _nuclei(X0, Y0, q, N, nl, NU, nn, tex, od, lod1, lod05):
         o1 = 511.0 * h
         o2 = 511.0 * ((h * 37.7) % 1.0)
         wob, lev, clump, grain, rim, fc, nuc = _look(kind, fl, h)
-        fw = 16.0 / max(3.0, 1.5 * a)
+        fw = 16.0 / max(3.6, 1.9 * a)
         n1x = 0.45 * a * np.cos(6.28 * h)
         n1y = 0.40 * b * np.sin(17.0 * h)
         n2x = -0.35 * a * np.cos(9.0 * h)

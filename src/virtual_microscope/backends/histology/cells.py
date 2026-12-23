@@ -14,7 +14,7 @@ from numba import njit
 from .noise import BLOB, CLOUD, rnd, smp, sstep
 from .tissue import (
     CHUNK, F_B, F_BASE, F_C2, F_EDGE, F_FAT, F_FOLL, F_GX, F_GY, F_H, F_LUM, F_S2, F_TANG, F_TUM, F_VD, F_VGX, F_VGY,
-    F_VH, F_VT, F_VW, F_WM, GRID, MARGIN, NG, P_CELLS, P_COLL, P_GOBLET, P_GRADE, P_MITO, P_NUCSC, P_SEED, SUBMUCOSA,
+    F_VH, F_VT, F_VW, F_WM, GRID, MARGIN, NG, P_CELLS, P_GOBLET, P_GRADE, P_MITO, P_NUCSC, P_SEED, SUBMUCOSA,
     VES_ARTERIOLE, VES_CAP, VES_LYMPH, VES_NERVE, VES_VENULE)
 
 # columns of a nucleus (a cell with nucleus)
@@ -468,6 +468,13 @@ def place_cells(cx, cy, P, F, tex, NU, VA, RB):
                             bend = 0.10
                         if kind != K_FIBRO:
                             ax, ay = np.cos(6.283 * r7), np.sin(6.283 * r7)
+                    elif not tum and h > 60.0 and rnd(i, j, seed + 12) < 0.55 * sstep(1.05, 1.9, smp(tex, BLOB, x * 0.055 + 170, y * 0.07)):
+                        cls = CL_RBC                 # bleeding caused by the biopsy forceps
+                        va = 3.4 * (0.92 + 0.12 * r5)
+                        vb = va * (0.72 + 0.28 * r6)
+                        hz = 1.2
+                        z = (r4 - 0.5) * 3.0
+                        ea, eb = va * 0.72, vb * 0.72
                     elif tum and rnd(i, j, seed + 12) < 0.02 * sstep(0.9, 1.7, smp(tex, BLOB, x * 0.09 + 70, y * 0.09)):
                         cls = CL_RBC                 # leaked red cells
                         va = vb = 3.4

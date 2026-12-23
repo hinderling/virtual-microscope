@@ -20,16 +20,19 @@ _EXP = np.exp(-np.arange(_EXP_N, dtype=np.float32) * (_EXP_MAX / _EXP_N)).astype
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def develop(od, vec, i0, flat, lut, out):
-    """Beer-Lambert: ``od (h, w, 3 dyes)`` with ``vec (3 dyes, rgb)`` to 8-bit RGB, times the flat field."""
+def develop(od, grey, vec, i0, flat, lut, out):
+    """Beer-Lambert: ``od (h, w, 3 dyes)`` with ``vec (3 dyes, rgb)`` to 8-bit RGB, times the flat field.
+
+    grey: ``(h, w)`` colourless density of dirt and bubbles, the same in every channel.
+    """
     h, w = od.shape[0], od.shape[1]
     s = lut.shape[0] / 6.0
     top = lut.shape[0] - 1
     for y in range(h):
         for x in range(w):
-            a, b, c = od[y, x, 0], od[y, x, 1], od[y, x, 2]
+            a, b, c, g = od[y, x, 0], od[y, x, 1], od[y, x, 2], grey[y, x]
             for k in range(3):
-                t = int((a * vec[0, k] + b * vec[1, k] + c * vec[2, k]) * s)
+                t = int((a * vec[0, k] + b * vec[1, k] + c * vec[2, k] + g) * s)
                 t = 0 if t < 0 else (top if t > top else t)
                 v = i0[k] * lut[t] * flat[y, x, k] + 0.5
                 out[y, x, k] = 255 if v > 255.0 else int(v)
@@ -79,10 +82,10 @@ def surface_height(x, y, tex):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def draw_dirt(od, x0, y0, q, focus, spread, seed, tex):
+def draw_dirt(od, grey, x0, y0, q, focus, spread, seed, tex):
     """Add specks that lie on or in the preparation: they move with the stage and have their own focus.
 
-    od: ``(h, w, 3)`` stain density of the view with corner (x0, y0) and pixel size q um.
+    od: ``(h, w, 3)`` stain density of the view with corner (x0, y0) and pixel size q um; grey: colourless density.
     focus: height of the focal plane (um); spread: blur radius (um) per um of defocus.
     Returns the number of specks drawn.
     """
@@ -131,22 +134,16 @@ def draw_dirt(od, x0, y0, q, focus, spread, seed, tex):
                             od[jj, ii, 0] += 1.5 * a * g
                             od[jj, ii, 1] += 0.35 * a * g
                         elif k == 1:
-                            v = (0.16 * a + 0.42 * rim) * g
-                            od[jj, ii, 0] += v
-                            od[jj, ii, 1] += 0.45 * v
-                            od[jj, ii, 2] += 0.5 * v
+                            grey[jj, ii] += (0.10 * a + 0.38 * rim) * g
                         else:
-                            v = (0.04 * a + 0.30 * rim) * g
-                            od[jj, ii, 0] += v
-                            od[jj, ii, 1] += 0.45 * v
-                            od[jj, ii, 2] += 0.3 * v
+                            grey[jj, ii] += (0.03 * a + 0.26 * rim) * g
     return n
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def draw_bubble(od, x0, y0, q, bx, by, br, focus, tex):
+def draw_bubble(grey, x0, y0, q, bx, by, br, focus, tex):
     """Air bubble trapped in the mounting medium: a lens with a thick dark rim and a bright, dry-looking middle."""
-    h, w = od.shape[0], od.shape[1]
+    h, w = grey.shape
     for j in range(h):
         dy = y0 + (j + 0.5) * q - by
         if abs(dy) > br * 1.3:
@@ -161,7 +158,4 @@ def draw_bubble(od, x0, y0, q, bx, by, br, focus, tex):
             e = 5.0 + 0.4 * abs(focus)
             rim = np.exp(-((d + 7.0) / e) ** 2) + 0.30 * np.exp(-((d + 21.0) / (0.8 * e)) ** 2)
             glow = np.exp(-((d - 3.5) / 3.0) ** 2) - 0.6 * np.exp(-((d + 14.0) / 3.0) ** 2) * -1.0
-            v = 1.75 * rim - 0.05 * glow
-            od[j, i, 0] += 1.05 * v
-            od[j, i, 1] += 0.45 * v
-            od[j, i, 2] += 0.65 * v
+            grey[j, i] += 1.5 * rim - 0.04 * glow

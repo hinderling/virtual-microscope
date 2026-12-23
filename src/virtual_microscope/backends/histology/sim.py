@@ -114,6 +114,7 @@ class HistologySim(SimBase):
         cellularity = float(np.clip((max(1, n_nuclei) / 200.0) ** 0.5, 0.4, 1.6))
         self.slide = Slide(seed, self.grade, cellularity, fat_home=self.tissue_type == "adipose")
         self._home = self._parking_position()
+        self.slide.P[T.P_HX], self.slide.P[T.P_HY] = self._home
         rng = np.random.default_rng(seed + 2024)
         self._stain = O.stain_matrix(rng)
         self._bubble = (float(rng.uniform(150, 420) * rng.choice([-1, 1])), float(rng.uniform(95, 150)))
@@ -197,13 +198,13 @@ class HistologySim(SimBase):
         p = fast_blur(a, lo)
         return p + (fast_blur(a, hi) - p) * w
 
-    def _density_view(self) -> np.ndarray:
-        """Stain density of the view as the lens sees it: focus applied, dirt added. float32 ``(h, w, 3)``."""
+    def _density_view(self) -> tuple[np.ndarray, np.ndarray]:
+        """The view as the lens sees it, focus applied: stain density ``(h, w, 3)`` and colourless dirt ``(h, w)``."""
         focus = float(self.focal_plane - self.tissue_z)
         x0, y0, fov = self._view()
         key = (round(x0, 4), round(y0, 4), self.current_objectiv, round(focus, 4), self.viewport_width, self.viewport_height)
         if self._od_cache is not None and self._od_cache[0] == key:
-            return self._od_cache[1]
+            return self._od_cache[1:]
         layers, x0, y0, q = self._layers()
         nl, H, W = layers.shape[:3]
         g = np.linspace(0, 1, 7)
@@ -213,18 +214,19 @@ class HistologySim(SimBase):
             zk = 0.0 if nl == 1 else (k - 1) * R.THICK / 3.0
             od += self._defocus_layer(layers[k], focus - zk - height)
         spread = self._FOCUS_SLOPE.get(self.current_objectiv, 0.5) * q
-        O.draw_dirt(od, x0, y0, q, focus, spread, self._seed + 4000, self.slide.tex)
+        grey = np.zeros((H, W), np.float32)
+        O.draw_dirt(od, grey, x0, y0, q, focus, spread, self._seed + 4000, self.slide.tex)
         bx, br = self._bubble
         by = self._bubble_y()
         if abs(x0 + 0.5 * fov - bx) < fov + 1.5 * br and abs(y0 + 0.5 * fov - by) < fov + 1.5 * br:
-            O.draw_bubble(od, x0, y0, q, bx, by, br, focus, self.slide.tex)
-        self._od_cache = (key, od)
+            O.draw_bubble(grey, x0, y0, q, bx, by, br, focus, self.slide.tex)
+        self._od_cache = (key, od, grey)
         if self._last_corner is not None:
             m = np.array([x0, y0]) - self._last_corner
             if np.hypot(*m) < fov:
                 self._motion = (float(m[0]), float(m[1]))
         self._last_corner = np.array([x0, y0])
-        return od
+        return od, grey
 
     def _bubble_y(self) -> float:
         """The bubble floats over bare glass, off the luminal surface of the mucosa."""
@@ -236,7 +238,7 @@ class HistologySim(SimBase):
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
         """Noise-free RGB picture of the view for channel ``mode`` at the default exposure."""
-        od = self._density_view()
+        od, grey = self._density_view()
         key = self._od_cache[0]
         hit = self._pic_cache.get(mode)
         if hit is not None and hit[0] == key:
@@ -250,7 +252,7 @@ class HistologySim(SimBase):
         elif mode == 2:
             vec[0] = 0.0
         out = np.empty((H, W, 3), np.uint8)
-        O.develop(od, vec, O.HE_I0, self._flat[(H, W)], O._EXP, out)
+        O.develop(od, grey, vec, O.HE_I0, self._flat[(H, W)], O._EXP, out)
         self._pic_cache[mode] = (key, out)
         return out.copy()
 
