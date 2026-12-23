@@ -221,7 +221,9 @@ class Tissue:
         volume = 4.0 / 3.0 * math.pi * R ** 3 / max(n, 1)
         self.spacing = float((volume * 1.27) ** (1.0 / 3.0))
         a = self.spacing
-        # A lumpy ball: low-order bumps on the surface
+        # Never a perfect ball: slightly oval, with low-order bumps on the surface
+        oval = np.exp(np.clip(rng.normal(0.0, 0.045, 3), -0.08, 0.08))
+        oval /= np.cbrt(oval.prod())
         d = rng.normal(size=(9, 3))
         d /= np.linalg.norm(d, axis=1, keepdims=True)
         amp = rng.normal(0.0, 0.05, 9)
@@ -233,7 +235,7 @@ class Tissue:
             u = np.linalg.norm(p, axis=1) + 1e-9
             lump = (np.maximum((p / u[:, None]) @ d.T, 0.0) ** 3 * amp).sum(axis=1)
             pts = np.vstack([pts, p[u < 0.965 * R * (1.0 + lump - 0.02)]])
-        pos = pts[:m]
+        pos = pts[:m] * oval
         self.n = m
         k = m
         self.pos = pos
@@ -245,7 +247,7 @@ class Tissue:
         self.stress = np.zeros((k, 6))
         self.normal = np.zeros((k, 3))
         self.expo = np.zeros(k)
-        self.depth = np.maximum(0.0, R - np.linalg.norm(pos, axis=1))
+        self.depth = np.maximum(0.0, R - np.linalg.norm(pos / oval, axis=1))
         self.cyc = rng.uniform(0.0, 1.0, k)
         self.cyc_len = CYCLE * rng.uniform(0.75, 1.25, k)
         self.mit = np.full(k, -1.0)                        # time since mitotic entry, -1 = interphase

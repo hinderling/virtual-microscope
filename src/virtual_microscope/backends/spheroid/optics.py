@@ -43,7 +43,7 @@ def make_noise(seed: int, sigmas: tuple[float, ...]) -> np.ndarray:
         spec = np.fft.rfftn(rng.standard_normal((NVOL, NVOL, NVOL)).astype(np.float32))
         # band-pass: no power at the scale of the whole tile
         spec = spec * (np.exp(-2.0 * (np.pi * s) ** 2 * k2) - np.exp(-2.0 * (np.pi * 3.2 * s) ** 2 * k2))
-        v = np.fft.irfftn(spec, s=(NVOL,) * 3)
+        v = np.fft.irfftn(spec, s=(NVOL,) * 3, axes=(0, 1, 2))
         out[..., c] = v / v.std()
     return out
 

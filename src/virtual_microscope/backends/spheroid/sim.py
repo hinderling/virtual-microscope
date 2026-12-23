@@ -367,7 +367,7 @@ class SpheroidSim(SimBase):
         nucv = np.where(t.mit >= 0.0, 1.0 - smooth(t.mit / (0.7 * T_ROUND)), 1.0)
         nucv = np.where(young, smooth((t.ts - T_SEP) / (0.6 * T_RESPREAD)), nucv)
         starving = smooth((t.depth - 0.75 * t.prolif_depth) / max(t.viable_depth - 0.6 * t.prolif_depth, 1.0))
-        leak = np.where(dead, 1.0 - smooth(td / np.where(t.apop, 11.0, 7.0)), 1.0)
+        leak = np.where(dead, 1.0 - smooth(td / np.where(t.apop, 15.0, 9.0)), 1.0)
         cal = 104.0 * t.cal0 * (1.0 - 0.50 * starving) * (1.0 + 0.50 * mitotic)    # a round cell is a thick cell
         cal = cal / np.sqrt(1.0 + (cal / 250.0) ** 2) * leak
         pi = np.where(dead, smooth((td - 3.0) / 9.0) * (1.0 - gone), 0.0) * t.pi0
