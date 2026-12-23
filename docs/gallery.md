@@ -207,15 +207,15 @@ Simulates a monochrome UV/SYBR agarose DNA gel, chemiluminescent Western blot, a
 
 *H&E-stained tissue section — Brightfield histopathology (RGB output)*
 
-Simulates H&E-stained histology tissue sections with configurable tissue type and tumour grade. Supports separate hematoxylin and eosin pseudo-channels.
+One continuous H&E slide of colon wall, several millimetres wide: crypts, immune cells, muscle, collagen, vessels, ganglia and fat, or an adenoma or carcinoma in their place. Hematoxylin and eosin are also available as separate channels.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/histology_01.png" width="24%"> <img src="gallery/frames/histology_02.png" width="24%"> <img src="gallery/frames/histology_03.png" width="24%"> <img src="gallery/frames/histology_04.png" width="24%"></p>
 
 ![static](https://img.shields.io/badge/static-CBCBCC) ![H-and-E](https://img.shields.io/badge/H--and--E-ADD3FF) ![hematoxylin](https://img.shields.io/badge/hematoxylin-ADD3FF) ![eosin](https://img.shields.io/badge/eosin-ADD3FF)
 
-**Experiment guide:** A static stained tissue section. Switch between composite H&E view, isolated hematoxylin (nuclei), and eosin (cytoplasm/stroma) channels. Navigate across the slide with XY stage and zoom with objectives. Useful for training histopathology image analysis pipelines.
+**Experiment guide:** A fixed, stained section of the large bowel. Start at 10x and drive the stage: from the gut lumen down through the crypts, the muscularis mucosae and the submucosa with its vessels and fat. Then go to 40x, turn the focus through the 4 um section and look for plasma cells, eosinophils and mitoses. Compare grades 0 to 3 to see glands lose their order. The hematoxylin channel is a good start for a nucleus segmentation; get_nuclei_labels() and get_gland_mask() give the matching masks. Fold lines, knife scores, dust and an air bubble are part of the slide, as in real life.
 
-**Parameters:** `tissue_type` (Tissue morphology preset (default 'glandular')) · `grade` (Tumour differentiation grade (default 0 = normal)) · `n_nuclei` (Number of nuclei to generate (default 200))
+**Parameters:** `tissue_type` (Where the stage is parked: 'glandular' (default), 'epithelium', 'connective', 'adipose', 'mixed') · `grade` (0 normal mucosa (default), 1 adenoma, 2 moderately and 3 poorly differentiated carcinoma) · `n_nuclei` (Cellularity of the connective tissue (default 200; more is a denser infiltrate)) · `seed` (Another seed is another patient and another staining batch (default 42))
 
 ## lipid_droplet
 

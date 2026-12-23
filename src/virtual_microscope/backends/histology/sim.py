@@ -327,7 +327,7 @@ class HistologySim(SimBase):
         tot = od_e + 1.1 * od_h
         # high-angle scatter comes from sharp refractive steps (chromatin, membranes, red cells), not from bulk stain
         fine = np.abs(tot - cv2.GaussianBlur(tot, (0, 0), 1.8))
-        scatter = np.clip(np.maximum(fine - 0.10, 0.0) * 1.1, 0.0, 0.85).astype(np.float32)
+        scatter = np.clip(np.maximum(fine - 0.10, 0.0) * 0.8, 0.0, 0.85).astype(np.float32)
         field = OpticalPathField(
             opd=opd, absorb=absorb, scatter=scatter,
             rgb_absorb=rgb_to_beer_lambert_absorb(rgb.astype(np.float32), float(O.HE_I0.max())),
