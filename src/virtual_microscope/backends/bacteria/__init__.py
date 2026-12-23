@@ -53,7 +53,7 @@ from virtual_microscope.backends.bacteria.sim import BacteriaSim
 from virtual_microscope._init_standard import load_cfg
 
 
-def create_sim(n_cells=30, seed=42, world_size=512, internal_scale=4, **kwargs) -> BacteriaSim:
+def create_sim(n_cells=150, seed=42, world_size=512, internal_scale=4, **kwargs) -> BacteriaSim:
     """Create a bacteria simulation."""
     return BacteriaSim(
         world_size=world_size,
@@ -66,7 +66,7 @@ def create_sim(n_cells=30, seed=42, world_size=512, internal_scale=4, **kwargs) 
     )
 
 
-def setup_bacteria(n_cells=30, seed=42, world_size=512, internal_scale=4, **kwargs):
+def setup_bacteria(n_cells=150, seed=42, world_size=512, internal_scale=4, **kwargs):
     """Programmatic setup — .cfg is single source of truth for devices/channels."""
     sim = create_sim(
         n_cells=n_cells, seed=seed, world_size=world_size,

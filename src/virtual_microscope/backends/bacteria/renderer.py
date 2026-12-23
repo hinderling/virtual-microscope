@@ -1,14 +1,13 @@
-"""Fast viewport-space optical renderer for the bacteria backend.
+"""Turns the state of the sample into camera pictures.
 
-Renders E. coli rod-shaped bacilli directly into camera viewport coordinates
-(H x W float32) at any objective magnification (10x, 20x, 40x, 100x), using:
-  - Exact anti-aliased curved & septum-pinched capsules (see ``raster.py``)
-  - Batched multi-shell optical-path thickness dome ``T`` with Zernike shade-off
-  - Physically grounded phase-contrast halo from ``blur(T) - T``
-  - World-anchored periodic agarose-pad texture & subtle stationary debris
-  - Cytoplasmic GFP with clonal lognormal heterogeneity & widefield bloom
-  - Bi-lobed / segregated DAPI nucleoids strictly excluding the cell poles
-  - Fast pyramid Gaussian blur (constant cost for any blur radius)
+One description of every cell (axis, radius, septum, nucleoid, granules, height above the
+glass) is projected into thin sheets (``raster.py``) that are imaged by the wave optics of
+``optics.py``. Phase contrast, GFP and DAPI therefore always show the same cells, and the
+focus knob moves the focal plane through the sample.
+
+Dirt comes in three kinds, as on a real microscope: specks stuck to the glass move with
+the stage, particles in the medium drift at their own height, and dust on the optics stays
+put in the picture whatever the stage does.
 """
 
 from __future__ import annotations
@@ -17,20 +16,15 @@ import cv2
 import numpy as np
 
 from virtual_microscope.backends.bacteria import raster
+from virtual_microscope.backends.bacteria.optics import Lens, sheet_heights
 
-
-_TEX_WORLD_UM = 96.0      # periodic texture tile side in world units
-_TEX_PX_PER_UM = 4.0      # native tile generation resolution
-_SUBPIX_SHIFT = 3         # cv2 fixed-point sub-pixel shift (1/8 px precision)
-_SUBPIX_MULT = 1 << _SUBPIX_SHIFT
+_TILE_PER_UM = 4.0          # resolution of the cytoplasm texture
+_MARGIN = 32                # px rendered beyond the picture: halos reach in from outside
+FOCUS_HEIGHT = 0.5          # µm above the glass, middle of an attached cell
 
 
 def fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast Gaussian blur for 2D float32 arrays at any ``sigma``.
-
-    Large kernels downsample by a power-of-two factor (INTER_AREA), blur at
-    reduced resolution, and upsample back (INTER_LINEAR) so cost stays ~constant.
-    """
+    """Gaussian blur of a 2D float32 array at a cost that hardly depends on ``sigma``."""
     if sigma <= 0.25:
         return img
     if sigma < 4.0:
@@ -46,470 +40,320 @@ def fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
     return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
+def _filtered_noise(n: int, rng, transfer) -> np.ndarray:
+    """Periodic noise tile with unit variance; ``transfer(k)`` for k in cycles per pixel."""
+    f = np.fft.fftfreq(n)
+    k = np.hypot(f[:, None], f[None, :])
+    t = np.real(np.fft.ifft2(np.fft.fft2(rng.standard_normal((n, n))) * transfer(k)))
+    t -= t.mean()
+    return (t / (t.std() + 1e-9)).astype(np.float32)
+
+
 class BacteriaRenderer:
-    """Photorealistic viewport-space renderer for E. coli microscopy."""
+    """Camera pictures (float32, about 0..255, without noise) of a ``BacteriaSim``."""
 
-    # Phase-contrast optical constants (authentic 100x agarose pad matching real E. coli)
-    PHASE_BG = 144.0              # smooth medium neutral gray (~134-140 after vignette)
-    PHASE_BODY_DARK = 96.0        # optical-path darkening at full T=1
-    PHASE_SHADEOFF = 26.0         # Zernike interior shade-off (rim darker than center)
-    PHASE_HALO_TIGHT = 195.0      # crisp narrow luminous halo hugging cell flanks & clefts
-    PHASE_HALO_WIDE = 62.0        # gentle outer bright halo decay
-    PHASE_TEX_AMP = 2.6           # subtle agarose pad organic shading
-    PHASE_CYTO_TEX = 11.5         # mottled intracellular cytoplasmic phase texture
-
-    # Fluorescence constants (clean velvety dark sCMOS baseline)
-    GFP_BG = 4.0
-    GFP_PEAK = 182.0
-    GFP_GLOW = 0.18
-
-    DAPI_BG = 2.4
-    DAPI_CYTO_SILHOUETTE = 20.0   # faint cell outline revealing dark poles
-    DAPI_PEAK = 218.0
-    DAPI_GLOW = 0.15
+    PHASE_BG = 118.0        # grey level of empty medium
+    GFP_BG = 5.0
+    GFP_GAIN = 215.0        # per µm of cytoplasm at expression level 1
+    DAPI_BG = 3.5
+    DAPI_GAIN = 250.0
+    _DAPI_CYTOPLASM = 0.055  # unbound dye and RNA: faint cell outline
 
     def __init__(self, seed: int = 42, world_size: int = 512):
         self._seed = int(seed)
-        self._world_size = int(world_size)
-
-        # Periodic world-space low-frequency agarose pad texture tile (Fourier filtered)
+        self._world_size = float(world_size)
         rng = np.random.default_rng(self._seed + 9101)
-        n = int(_TEX_WORLD_UM * _TEX_PX_PER_UM)
-        k = np.fft.fftfreq(n)
-        k2 = k[:, None] ** 2 + k[None, :] ** 2
+        # Granular cytoplasm, ~0.25 µm. Two tiles are mixed with a slowly turning phase per
+        # cell: granules churn, nothing slides.
+        def grain(k):
+            return np.exp(-2.0 * (np.pi * 0.17 * _TILE_PER_UM * k) ** 2)
+        self._cyto = tuple(_filtered_noise(512, rng, grain) for _ in range(2))
+        self._lenses: dict[tuple, Lens] = {}
+        self._glass: dict[float, np.ndarray] = {}
+        self._dust_cache: dict[tuple, tuple] = {}
+        self._make_specks(np.random.default_rng(self._seed + 31337))
 
-        # Smooth agarose pad substrate shading (~2.2 um correlation length)
-        sig_pad = 2.2 * _TEX_PX_PER_UM
-        g_pad = np.exp(-2.0 * (np.pi * sig_pad) ** 2 * k2)
-        pad = np.real(np.fft.ifft2(np.fft.fft2(rng.standard_normal((n, n))) * g_pad))
-        self._pad_tile = ((pad - pad.mean()) / (pad.std() + 1e-6)).astype(np.float32)
+    # ── dirt ──
 
-        # Intracellular texture (~0.30 µm correlation length). Two independent tiles are
-        # mixed with a slowly turning phase per cell: granules churn, nothing slides.
-        n_c = 512
-        k = np.fft.fftfreq(n_c)
-        g_cyto = np.exp(-2.0 * (np.pi * 0.30 * _TEX_PX_PER_UM) ** 2 * (k[:, None] ** 2 + k[None, :] ** 2))
-        tiles = []
-        for _ in range(2):
-            cyto = np.real(np.fft.ifft2(np.fft.fft2(rng.standard_normal((n_c, n_c))) * g_cyto))
-            tiles.append(((cyto - cyto.mean()) / (cyto.std() + 1e-6)).astype(np.float32))
-        self._cyto_tiles = tuple(tiles)
+    def _make_specks(self, rng) -> None:
+        """Small deposits on the glass: single grains and a few irregular clumps."""
+        area = (self._world_size + 40.0) ** 2
+        n = int(area / 210.0)
+        x = rng.uniform(-20, self._world_size + 20, n)
+        y = rng.uniform(-20, self._world_size + 20, n)
+        r = np.clip(rng.lognormal(np.log(0.17), 0.35, n), 0.08, 0.5)
+        a = 1.5 * r * rng.uniform(0.15, 1.1, n) * np.where(rng.random(n) < 0.85, 1.0, -0.8)
+        parts = [np.stack([x, y, r, a], 1)]
+        for _ in range(int(area / 5200.0)):
+            m = int(rng.integers(3, 12))
+            walk = np.cumsum(rng.normal(0.0, 0.27, (m, 2)), axis=0)
+            q = np.empty((m, 4))
+            q[:, :2] = walk + rng.uniform(-20, self._world_size + 20, 2)
+            q[:, 2] = np.clip(rng.lognormal(np.log(0.24), 0.4, m), 0.1, 0.7)
+            q[:, 3] = q[:, 2] * rng.uniform(0.3, 1.2, m)
+            parts.append(q)
+        s = np.concatenate(parts)
+        self._speck = s
+        self._speck_z = np.clip(0.5 * s[:, 2], 0.05, 0.4)
+        self._speck_squash = rng.uniform(0.45, 1.0, len(s))
+        self._speck_angle = rng.uniform(0.0, np.pi, len(s))
+        self._speck_glow = np.where(rng.random(len(s)) < 0.10, rng.uniform(0.05, 0.35, len(s)), 0.0)
 
-        self._pad_cache: dict[float, np.ndarray] = {}
-
-        # Stationary agarose-pad micro-debris specks (world coords, very subtle)
-        deb_rng = np.random.default_rng(self._seed + 31337)
-        n_deb = max(55, (world_size * world_size) // 4000)
-        self._debris_x = deb_rng.uniform(0, world_size, n_deb).astype(np.float32)
-        self._debris_y = deb_rng.uniform(0, world_size, n_deb).astype(np.float32)
-        self._debris_r = deb_rng.uniform(0.16, 0.42, n_deb).astype(np.float32)
-        signs = np.where(deb_rng.random(n_deb) < 0.72, -1.0, 1.0)
-        self._debris_amp = (signs * deb_rng.uniform(7.0, 16.0, n_deb)).astype(np.float32)
-
-    def _sample_tile(
-        self,
-        tile_src: np.ndarray,
-        cache: dict[float, np.ndarray],
-        ox: float,
-        oy: float,
-        scale: float,
-        h: int,
-        w: int,
-    ) -> np.ndarray:
-        """Sample a periodic world-space texture tile into viewport coords."""
+    def _glass_texture(self, ox, oy, scale, shape) -> np.ndarray:
+        """Faint unevenness of glass and medium, fixed to the sample (µm of cytoplasm)."""
         key = round(scale, 4)
-        tile = cache.get(key)
-        if tile is None:
-            n = max(16, int(round(_TEX_WORLD_UM * scale)))
-            interp = cv2.INTER_AREA if scale < _TEX_PX_PER_UM else cv2.INTER_LINEAR
-            tile = cv2.resize(tile_src, (n, n), interpolation=interp)
-            cache[key] = tile
+        if key not in self._glass:
+            rng = np.random.default_rng(self._seed + 77 + int(100 * key))
+
+            def spectrum(k):
+                um = k * scale                  # cycles per µm
+                broad = 1.0 / (1.0 + (um / 0.05) ** 2) * 0.35
+                fine = np.exp(-((um / 1.5) ** 2)) * (um > 0) * 0.40
+                return (broad + fine) * np.exp(-((um / 3.0) ** 4))
+            self._glass[key] = 0.020 * _filtered_noise(1024, rng, spectrum)
+        tile = self._glass[key]
         n = tile.shape[0]
-        shift_x = int(round(ox * scale))
-        shift_y = int(round(oy * scale))
-        ix = (np.arange(w, dtype=np.int32) + shift_x) % n
-        iy = (np.arange(h, dtype=np.int32) + shift_y) % n
-        return tile[iy[:, None], ix[None, :]]
+        h, w = shape
+        sx, sy = (ox * scale) % n, (oy * scale) % n
+        ix, iy = int(sx), int(sy)
+        fx, fy = np.float32(sx - ix), np.float32(sy - iy)
+        rows = np.take(tile, np.arange(iy, iy + h + 1), axis=0, mode="wrap")
+        t = np.take(rows, np.arange(ix, ix + w + 1), axis=1, mode="wrap")
+        t = t[:, :-1] * (1 - fx) + t[:, 1:] * fx
+        return t[:-1] * (1 - fy) + t[1:] * fy
+
+    def _dust(self, shape) -> tuple[np.ndarray, np.ndarray]:
+        """Transmission of dusty optics and unevenness of the lamp, fixed in the picture."""
+        key = tuple(shape)
+        if key not in self._dust_cache:
+            h, w = shape
+            rng = np.random.default_rng(self._seed + 555)
+            y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+            y, x = y / h, x / w
+            d = np.ones((h, w), np.float32)
+            for _ in range(int(rng.integers(5, 9))):
+                # out-of-focus grain: a soft disc with a brighter edge
+                r = rng.uniform(0.012, 0.045)
+                q = np.hypot(x - rng.uniform(0, 1), (y - rng.uniform(0, 1)) * rng.uniform(0.8, 1.2)) / r
+                d += rng.uniform(0.008, 0.026) * (
+                    0.8 * np.exp(-((q - 1.15) / 0.22) ** 2) - np.exp(-(q / 0.85) ** 4))
+            for _ in range(3):
+                # soft shadow of a fibre far from the image plane
+                a, b, c = rng.uniform(0, 1), rng.uniform(0, 1), rng.uniform(0, np.pi)
+                u = (x - a) * np.cos(c) + (y - b) * np.sin(c)
+                v = -(x - a) * np.sin(c) + (y - b) * np.cos(c) + 1.5 * u * u * rng.uniform(-1, 1)
+                d -= rng.uniform(0.006, 0.014) * np.exp(-(v / 0.009) ** 2 - (u / 0.09) ** 4)
+            lamp = np.zeros((h, w), np.float32)
+            for _ in range(4):
+                kx, ky, p = rng.normal(0, 2.4), rng.normal(0, 2.4), rng.uniform(0, 6.28)
+                lamp += rng.uniform(0.010, 0.022) * np.sin(kx * x + ky * y + p)
+            # readout columns of the camera differ by a hair
+            d *= 1.0 + 0.0012 * rng.standard_normal((1, w)).astype(np.float32)
+            self._dust_cache[key] = (d * (1.0 + lamp), 1.0 + 1.6 * lamp)
+        return self._dust_cache[key]
+
+    # ── geometry of the visible cells ──
 
     @staticmethod
-    def _visible_indices(sim, ox: float, oy: float, fov_w: float, fov_h: float) -> np.ndarray:
-        """Return indices of cells whose bounding boxes intersect the viewport."""
+    def _visible(sim, ox, oy, fov_w, fov_h) -> np.ndarray:
         if len(sim.x) == 0:
-            return np.empty(0, dtype=np.int32)
-        margin = 2.0 + 0.5 * sim._cell_lengths(slice(None))
-        mask = (
-            (sim.x >= ox - margin)
-            & (sim.x <= ox + fov_w + margin)
-            & (sim.y >= oy - margin)
-            & (sim.y <= oy + fov_h + margin)
-        )
-        return np.flatnonzero(mask)
+            return np.empty(0, dtype=np.int64)
+        m = 2.0 + 0.55 * sim._cell_lengths(slice(None))
+        return np.flatnonzero((sim.x >= ox - m) & (sim.x <= ox + fov_w + m)
+                              & (sim.y >= oy - m) & (sim.y <= oy + fov_h + m))
 
-    def _rasterize(self, sim, vis, ox, oy, scale, shape, body, rim, texture, nuclei=False):
-        """Paint the visible cells with per-cell brightness ``body`` and outline ``rim``."""
+    def _describe(self, sim, vis, what):
+        """Axis curves, per-cell table and nucleoid lobes of cells ``vis``."""
         phase = sim._cell_phases(vis)
-        length = sim._cell_lengths(vis)
-        cold = sim._cold_elongation[vis]
-        # Constriction of the last 40 % of the cycle, ending as two complete poles
-        t = np.clip((phase - 0.60) / 0.40, 0.0, 1.0)
-        pinch = t * t * (3.0 - 2.0 * t)
-        geom = np.empty((len(vis), 8))
-        geom[:, raster.CX] = (sim.x[vis] - ox) * scale
-        geom[:, raster.CY] = (sim.y[vis] - oy) * scale
-        geom[:, raster.ANGLE] = sim.theta[vis]
-        geom[:, raster.HALF_LEN] = 0.5 * length * scale
-        geom[:, raster.HALF_WID] = np.maximum(0.55, 0.5 * sim._cell_widths(vis) * scale)
-        geom[:, raster.BEND] = sim._cell_bends(vis, length)
-        geom[:, raster.PINCH] = pinch
-        # The cross wall is visible until the daughters' own poles have replaced it
-        geom[:, raster.SEPTUM] = np.clip((phase - 0.78) / 0.12, 0.0, 1.0) * (1.0 - pinch) * 2.0
-        val = np.empty((len(vis), 9))
-        val[:, raster.V_BODY] = body
-        val[:, raster.V_RIM] = rim
-        val[:, raster.V_TEX_SHIFT] = sim._texture_shift[vis]
-        val[:, raster.V_TEX_PHASE] = sim._texture_phase[vis] + 0.35 * sim._time
-        # Concentration of DNA, constant over the cycle: replication keeps up with growth
-        val[:, raster.V_DNA] = 0.97 * sim._dapi_cell_factor[vis] * (1.0 - sim._ghost[vis])
-        # One nucleoid splits into two that settle at the future cell centres
-        val[:, raster.V_NUC_SEP] = 0.16 + 0.34 * phase
-        val[:, raster.V_NUC_LEN] = 0.28 - 0.06 * phase
-        # Lobes lie slightly askew in mid-cycle and line up again before division
-        val[:, raster.V_NUC_SKEW] = sim._dapi_lobe_jitter[vis] * np.sin(np.pi * phase)
-        val[:, raster.V_COLD] = cold
-        return raster.rasterize(
-            geom, val, scale, shape,
-            rim_px=max(1.0, 0.16 * scale), septum_px=max(1.0, 0.24 * scale),
-            tiles=self._cyto_tiles if texture else None, tile_per_um=_TEX_PX_PER_UM,
-            nuclei=nuclei,
-        )
-
-    # ── Mode 0: Phase-Contrast ────────────────────────────────────────────
-
-    def render_phase(
-        self,
-        sim,
-        ox: float,
-        oy: float,
-        scale: float,
-        shape: tuple[int, int],
-    ) -> np.ndarray:
-        """Render phase-contrast micrograph as float32 (H, W) in ~[0, 255]."""
-        h, w = shape
-        fov_w = w / scale
-        fov_h = h / scale
-
-        # 1. Smooth neutral-gray agarose pad + subtle low-frequency organic shading
-        pad_tex = self._sample_tile(self._pad_tile, self._pad_cache, ox, oy, scale, h, w)
-        img = np.full((h, w), self.PHASE_BG, dtype=np.float32)
-        img += self.PHASE_TEX_AMP * pad_tex
-
-        # 2. Subtle stationary substrate micro-debris (only if resolvable)
-        if scale >= 1.5:
-            dmask = (
-                (self._debris_x >= ox - 2.0)
-                & (self._debris_x <= ox + fov_w + 2.0)
-                & (self._debris_y >= oy - 2.0)
-                & (self._debris_y <= oy + fov_h + 2.0)
-            )
-            didx = np.flatnonzero(dmask)
-            if len(didx) > 0:
-                deb_pos = np.zeros((h, w), dtype=np.uint8)
-                deb_neg = np.zeros((h, w), dtype=np.uint8)
-                for di in didx:
-                    dx = (float(self._debris_x[di]) - ox) * scale
-                    dy = (float(self._debris_y[di]) - oy) * scale
-                    dr = max(0.5, float(self._debris_r[di]) * scale)
-                    amp = float(self._debris_amp[di])
-                    pt = (int(round(dx * _SUBPIX_MULT)), int(round(dy * _SUBPIX_MULT)))
-                    rad = max(1, int(round(dr * _SUBPIX_MULT)))
-                    val = int(min(255, abs(amp) * 6.0))
-                    target = deb_pos if amp > 0 else deb_neg
-                    cv2.circle(target, pt, rad, val, -1, lineType=cv2.LINE_AA, shift=_SUBPIX_SHIFT)
-                deb_field = (deb_pos.astype(np.float32) - deb_neg.astype(np.float32)) / 6.0
-                deb_field = fast_blur(deb_field, max(0.6, 0.25 * scale))
-                img += deb_field
-
-        # 3. Antibiotic disks (if placed)
-        for dcx_w, dcy_w, dr_w, _strength in sim._antibiotic_disks:
-            dcx = (dcx_w - ox) * scale
-            dcy = (dcy_w - oy) * scale
-            dr = dr_w * scale
-            if -dr <= dcx <= w + dr and -dr <= dcy <= h + dr:
-                disk_mask = np.zeros((h, w), dtype=np.uint8)
-                cv2.circle(
-                    disk_mask,
-                    (int(round(dcx)), int(round(dcy))),
-                    max(1, int(round(dr))),
-                    255,
-                    -1,
-                    lineType=cv2.LINE_AA,
-                )
-                dm = fast_blur(disk_mask.astype(np.float32) / 255.0, max(1.0, 0.8 * scale))
-                img = img * (1.0 - dm) + 215.0 * dm
-
-        vis = self._visible_indices(sim, ox, oy, fov_w, fov_h)
-        if len(vis) == 0:
-            return img
-
-        # 4. Optical thickness of all rods, brighter septa, and pale remnants of lysed cells
+        axes = np.empty((len(vis), (sim._nodes.shape[1] - 1) * raster.FINE + 1, 4))
+        raster.smooth_axes(np.ascontiguousarray(sim._nodes[vis]), axes)
         ghost = sim._ghost[vis]
-        dens = sim._phase_density[vis] * (1.0 - ghost) + 0.16 * ghost
-        # Detached cells ride above the focal plane and lose contrast
-        dens = dens * (1.0 - 0.45 * sim._lift[vis])
-        cells = self._rasterize(sim, vis, ox, oy, scale, (h, w), body=dens,
-                                rim=(1.0 - 0.85 * ghost) * (1.0 - 0.6 * sim._lift[vis]),
-                                texture=scale >= 2.0)
-        T = fast_blur(cells["body"], max(0.32, 0.13 * scale))
-        sep_f = None
-        if scale >= 2.0:
-            sep_f = fast_blur(cells["septum"], max(0.32, 0.13 * scale))
-            T = np.clip(T - 0.56 * sep_f * T, 0.0, 1.35)
-
-        # Shade-off (dark outer envelope, subtly lighter mottled interior)
-        S = fast_blur(cells["core"], max(0.45, 0.22 * scale))
-        if scale >= 2.0:
-            interior_mod = self.PHASE_SHADEOFF * S + self.PHASE_CYTO_TEX * cells["tex"] * np.minimum(T, 1.0)
+        g = np.zeros((len(vis), raster.N_COLUMNS))
+        g[:, raster.G_RADIUS] = 0.5 * sim._cell_widths(vis)
+        g[:, raster.G_AXIS] = axes[:, -1, 3]
+        # Constriction of the last 35 % of the cycle, ending as two complete poles
+        t = np.clip((phase - 0.65) / 0.35, 0.0, 1.0)
+        g[:, raster.G_PINCH] = t * t * (3.0 - 2.0 * t)
+        g[:, raster.G_BULGE] = sim._bulge[vis]
+        g[:, raster.G_TEX_SHIFT] = sim._texture_shift[vis]
+        g[:, raster.G_TEX_PHASE] = sim._texture_phase[vis] + 0.45 * sim._time
+        g[:, raster.G_WOBBLE] = sim._wobble[vis]
+        dna = sim._dapi_cell_factor[vis]
+        g[:, raster.G_LOBE_LEN] = sim._lobe_len[vis] * (1.0 + 0.5 * ghost)
+        g[:, raster.G_LOBE_WID] = 0.70 * g[:, raster.G_RADIUS]
+        g[:, raster.G_ROUGH] = 1.0
+        half = 0.5 * g[:, raster.G_AXIS]
+        g[:, raster.G_INC_U] = sim._inclusion_pole[vis] * (half - 0.05)
+        g[:, raster.G_INC_V] = 0.12 * np.sin(sim._wobble[vis] + 0.21 * sim._time)
+        g[:, raster.G_INC_R] = 0.21
+        g[:, raster.G_INC_AMP] = 1.3 * sim._inclusion[vis] * (1.0 - ghost)
+        if what == raster.PHASE:
+            # A lysed cell keeps its wall but loses nearly all of its contents
+            g[:, raster.G_LEVEL] = sim._phase_density[vis] * (1.0 - 0.80 * ghost)
+            g[:, raster.G_MOTTLE] = 0.085 + 0.32 * ghost
+            g[:, raster.G_DNA] = 1.0 - ghost
+        elif what == raster.CYTOPLASM:
+            g[:, raster.G_LEVEL] = sim._gfp_levels(vis) * (1.0 - 0.93 * ghost)
+            g[:, raster.G_MOTTLE] = 0.085 + 0.2 * ghost
+            g[:, raster.G_DNA] = 1.0 - ghost
         else:
-            interior_mod = self.PHASE_SHADEOFF * S
+            g[:, raster.G_LEVEL] = self._DAPI_CYTOPLASM * (1.0 - 0.7 * ghost)
+            g[:, raster.G_DNA] = dna * (1.0 - 0.75 * ghost)
+        return axes, g, np.ascontiguousarray(sim._lobes[vis])
 
-        # 5. Zernike phase-contrast optical-path gradient halo: blur(T) - T
-        # Plus crisp bright boundary cleft between closely packed palisade neighbors
-        halo_tight = np.clip(fast_blur(T, 0.44 * scale) - T, 0.0, None)
-        halo_wide = np.clip(fast_blur(T, 1.12 * scale) - T, 0.0, None)
-        rim_f = fast_blur(cells["rim"], max(0.32, 0.13 * scale))
-        # Cleft brightens right along exterior/contact boundary without washing out cell core
-        cleft_bright = rim_f * np.clip(1.05 - 0.85 * S, 0.0, 1.0)
+    def _lens(self, scale: float, shape) -> Lens:
+        mag = 100 if scale > 5.6 else 40 if scale > 2.8 else 20 if scale > 1.4 else 10
+        key = (mag, tuple(shape), round(scale, 4))
+        if key not in self._lenses:
+            if len(self._lenses) > 5:
+                self._lenses.pop(next(iter(self._lenses)))
+            self._lenses[key] = Lens(mag, shape, scale)
+        return self._lenses[key]
 
-        img += (
-            -self.PHASE_BODY_DARK * T
-            + interior_mod
-            + self.PHASE_HALO_TIGHT * halo_tight
-            + self.PHASE_HALO_WIDE * halo_wide
-            + 26.0 * cleft_bright
-        )
-        if sep_f is not None:
-            img += 24.0 * sep_f * np.clip(T * 1.4, 0.0, 1.0)
-        return np.clip(img, 0.0, 255.0)
+    def _sheets(self, sim, what, ox, oy, scale, shape, dirt=True):
+        """Thickness (or dye) of the sample cut into sheets around the focal plane."""
+        h, w = shape
+        lens = self._lens(scale, shape)
+        z = lens.heights
+        focus = FOCUS_HEIGHT + float(sim.focal_plane - sim.tissue_z)
+        # Samples per pixel: enough for a rod that is only one pixel wide
+        ss = 1 if scale >= 11 else 2 if scale > 2.8 else 3 if scale > 1.4 else 4
+        vis = self._visible(sim, ox, oy, w / scale, h / scale)
+        axes, geom, lobes = self._describe(sim, vis, what)
+        axes[:, :, 2] -= focus
+        used = np.zeros(len(z), np.uint8)
+        raster.used_sheets(axes, np.ones(len(vis)), z, used)
+        grains = self._grains(sim, what, ox, oy, w / scale, h / scale, focus) if dirt else None
+        if grains is not None and len(grains[0]):
+            for zz in np.unique(np.searchsorted(z, grains[2])):
+                used[max(min(zz, len(z) - 1), 0)] = 1
+                used[max(min(zz, len(z) - 1) - 1, 0)] = 1
+        glass = None
+        if dirt and what == raster.PHASE:
+            glass = int(np.argmin(np.abs(z + focus)))
+            used[glass] = 1
+        which = np.flatnonzero(used)
+        slot = np.zeros(len(z), np.int64)
+        slot[which] = np.arange(len(which))
+        sheets = np.zeros((max(len(which), 1), h, w), np.float32)
+        if len(vis):
+            raster.paint(sheets, slot, z, axes, geom, lobes, float(ox), float(oy), float(scale), ss,
+                         what, self._cyto[0], self._cyto[1], _TILE_PER_UM)
+        if grains is not None and len(grains[0]):
+            raster.paint_grains(sheets, slot, z, *grains, float(ox), float(oy), float(scale), max(ss, 2))
+        if glass is not None:
+            sheets[slot[glass]] += self._glass_texture(ox, oy, scale, shape)
+        return lens, sheets, which
 
-    def render_transmitted_fields(
-        self,
-        sim,
-        ox: float,
-        oy: float,
-        scale: float,
-        shape: tuple[int, int],
-    ):
-        """Return viewport-space ``OpticalPathField`` for unified condenser optics."""
+    def _grains(self, sim, what, ox, oy, fw, fh, focus):
+        """Specks on the glass and particles in the medium that are in view."""
+        s = self._speck
+        i = np.flatnonzero((s[:, 0] > ox - 1) & (s[:, 0] < ox + fw + 1)
+                           & (s[:, 1] > oy - 1) & (s[:, 1] < oy + fh + 1))
+        f = sim._particles
+        j = np.flatnonzero((f["x"] > ox - 3) & (f["x"] < ox + fw + 3)
+                           & (f["y"] > oy - 3) & (f["y"] < oy + fh + 3))
+        if what == raster.PHASE:
+            a, b = s[i, 3], f["amount"][j] * f["fresh"][j]
+        else:
+            a = self._speck_glow[i] * s[i, 2]
+            b = f["glow"][j] * f["amount"][j] * f["fresh"][j]
+        keep_i, keep_j = a != 0.0, b != 0.0
+        i, j, a, b = i[keep_i], j[keep_j], a[keep_i], b[keep_j]
+        return (np.r_[s[i, 0], f["x"][j]], np.r_[s[i, 1], f["y"][j]],
+                np.r_[self._speck_z[i], f["z"][j]] - focus,
+                np.r_[s[i, 2], f["r"][j]], np.r_[self._speck_squash[i], f["squash"][j]],
+                np.r_[self._speck_angle[i], f["angle"][j]], np.r_[a, b])
+
+    @staticmethod
+    def _padded(ox, oy, scale, shape):
+        h, w = shape
+        m = _MARGIN
+        return ox - m / scale, oy - m / scale, (h + 2 * m, w + 2 * m), (slice(m, m + h), slice(m, m + w))
+
+    # ── channels ──
+
+    def render_phase(self, sim, ox, oy, scale, shape) -> np.ndarray:
+        """Zernike phase contrast."""
+        px, py, big, cut = self._padded(ox, oy, scale, shape)
+        lens, sheets, which = self._sheets(sim, raster.PHASE, px, py, scale, big)
+        img = lens.phase_image(sheets, which)[cut] * self.PHASE_BG
+        img *= self._dust(shape)[0]
+        self._draw_disks(sim, img, ox, oy, scale, 14.0)
+        return self._shoulder(img)
+
+    @staticmethod
+    def _shoulder(img):
+        """The brightest glare is compressed instead of clipped, as in a camera's response."""
+        over = np.maximum(img - 205.0, 0.0)
+        return np.minimum(img, 205.0) + 42.0 * (1.0 - np.exp(-over / 42.0))
+
+    def render_gfp(self, sim, ox, oy, scale, shape) -> np.ndarray:
+        """Cytoplasmic GFP, widefield."""
+        px, py, big, cut = self._padded(ox, oy, scale, shape)
+        lens, sheets, which = self._sheets(sim, raster.CYTOPLASM, px, py, scale, big)
+        img = lens.fluorescence_image(sheets, which, 0.51)[cut]
+        return np.clip((self.GFP_BG + self.GFP_GAIN * img) * self._dust(shape)[1], 0.0, 255.0)
+
+    def render_dapi(self, sim, ox, oy, scale, shape) -> np.ndarray:
+        """DAPI: nucleoids, and very faintly the rest of the cell."""
+        px, py, big, cut = self._padded(ox, oy, scale, shape)
+        lens, sheets, which = self._sheets(sim, raster.DNA, px, py, scale, big)
+        img = lens.fluorescence_image(sheets, which, 0.46)[cut]
+        return np.clip((self.DAPI_BG + self.DAPI_GAIN * img) * self._dust(shape)[1], 0.0, 255.0)
+
+    def _draw_disks(self, sim, img, ox, oy, scale, value) -> None:
+        """Paper disks soaked with antibiotic: opaque, with a frayed edge."""
+        h, w = img.shape
+        for cx, cy, r, _ in sim._antibiotic_disks:
+            x, y = (cx - ox) * scale, (cy - oy) * scale
+            rad = r * scale
+            if x + rad < -20 or y + rad < -20 or x - rad > w + 20 or y - rad > h + 20:
+                continue
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            a = np.arctan2(yy - y, xx - x)
+            fray = 0.02 * np.sin(23 * a + 1) + 0.015 * np.sin(57 * a) + 0.02 * np.sin(11 * a + 2)
+            d = rad * (1.0 + fray) - np.hypot(xx - x, yy - y)
+            cover = np.clip(d / (1.2 * scale) + 0.5, 0.0, 1.0)
+            fibres = self._glass_texture(ox * 3, oy * 3, scale, (h, w)) * 400.0
+            img += cover * (value + fibres - img)
+
+    def render_transmitted_fields(self, sim, ox, oy, scale, shape):
+        """Optical path of the sample for the rig's own condenser optics."""
         from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
-        h, w = shape
-        fov_w = w / scale
-        fov_h = h / scale
-
-        # 1. Subtle agarose pad background OPD + micro-debris
-        pad_tex = self._sample_tile(self._pad_tile, self._pad_cache, ox, oy, scale, h, w)
-        opd = (0.015 * pad_tex).astype(np.float32)
-        absorb = np.zeros((h, w), dtype=np.float32)
-        scatter = np.zeros((h, w), dtype=np.float32)
-
-        if scale >= 1.5:
-            dmask = (
-                (self._debris_x >= ox - 2.0)
-                & (self._debris_x <= ox + fov_w + 2.0)
-                & (self._debris_y >= oy - 2.0)
-                & (self._debris_y <= oy + fov_h + 2.0)
-            )
-            didx = np.flatnonzero(dmask)
-            if len(didx) > 0:
-                deb_u8 = np.zeros((h, w), dtype=np.uint8)
-                for di in didx:
-                    dx = (float(self._debris_x[di]) - ox) * scale
-                    dy = (float(self._debris_y[di]) - oy) * scale
-                    dr = max(0.5, float(self._debris_r[di]) * scale)
-                    pt = (int(round(dx * _SUBPIX_MULT)), int(round(dy * _SUBPIX_MULT)))
-                    rad = max(1, int(round(dr * _SUBPIX_MULT)))
-                    val = int(min(255, abs(float(self._debris_amp[di])) * 8.0))
-                    cv2.circle(deb_u8, pt, rad, val, -1, lineType=cv2.LINE_AA, shift=_SUBPIX_SHIFT)
-                deb_f = fast_blur(deb_u8.astype(np.float32) / 255.0, max(0.55, 0.24 * scale))
-                opd += 0.14 * deb_f
-                absorb += 0.04 * deb_f
-                scatter += 0.22 * deb_f
-
-        # 2. Antibiotic disks (if placed)
-        for dcx_w, dcy_w, dr_w, _strength in sim._antibiotic_disks:
-            dcx = (dcx_w - ox) * scale
-            dcy = (dcy_w - oy) * scale
-            dr = dr_w * scale
-            if -dr <= dcx <= w + dr and -dr <= dcy <= h + dr:
-                disk_mask = np.zeros((h, w), dtype=np.uint8)
-                cv2.circle(
-                    disk_mask,
-                    (int(round(dcx)), int(round(dcy))),
-                    max(1, int(round(dr))),
-                    255,
-                    -1,
-                    lineType=cv2.LINE_AA,
-                )
-                dm = fast_blur(disk_mask.astype(np.float32) / 255.0, max(1.0, 0.8 * scale))
-                opd += 0.85 * dm
-                absorb += 0.40 * dm
-                scatter += 0.65 * dm
-
-        vis = self._visible_indices(sim, ox, oy, fov_w, fov_h)
-        if len(vis) == 0:
-            return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=float(scale))
-
-        # 3. Rod-shaped cells: optical path dome, division septa and cell-wall scatter
-        ghost = sim._ghost[vis]
-        cells = self._rasterize(sim, vis, ox, oy, scale, (h, w), body=1.0 - 0.82 * ghost,
-                                rim=1.0 - 0.85 * ghost, texture=scale >= 2.0)
-        T = fast_blur(cells["body"], max(0.32, 0.13 * scale))
-        wall_f = fast_blur(cells["rim"], max(0.32, 0.14 * scale))
-        sep_f = None
-        if scale >= 2.0:
-            sep_f = fast_blur(cells["septum"], max(0.35, 0.14 * scale))
-            T = np.clip(T - 0.45 * sep_f * T, 0.0, 1.0)
-
-        # Rod capsule OPD dome (~0.62–0.76) with subtle internal nucleoid/cytoplasmic modulation
-        cell_opd = 0.68 * T + 0.08 * wall_f
-        if scale >= 2.0:
-            cell_opd = cell_opd + 0.055 * cells["tex"] * T
-
-        opd += cell_opd
-        absorb += 0.042 * T + 0.025 * wall_f
-        scatter += 0.54 * wall_f + 0.14 * T
-        if sep_f is not None:
-            scatter += 0.12 * sep_f * T
-
+        _, sheets, which = self._sheets(sim, raster.PHASE, ox, oy, scale, shape)
+        t = np.zeros(shape, np.float32)
+        z = sheet_heights(self._lens(scale, shape).mag)
+        focus = float(sim.focal_plane - sim.tissue_z)
+        for sheet, j in zip(sheets, which):
+            # heights above the attached layer; the engine defocuses the whole field itself
+            t += fast_blur(sheet, 0.35 * abs(z[j] + focus) * scale)
+        wall = np.abs(cv2.Laplacian(t, cv2.CV_32F)) if scale > 1.4 else np.zeros_like(t)
+        wall = fast_blur(wall, 0.12 * scale)
+        cover = np.zeros(shape, np.float32)
+        self._draw_disks(sim, cover, ox, oy, scale, 1.0)
+        cover = np.clip(cover, 0.0, 1.2)
         return OpticalPathField(
-            opd=opd,
-            absorb=absorb,
-            scatter=scatter,
+            opd=0.72 * t + 0.85 * cover,
+            absorb=0.045 * np.maximum(t, 0.0) + 1.6 * cover,
+            scatter=0.16 * np.maximum(t, 0.0) + np.minimum(0.8 * wall, 0.6) + 0.6 * cover,
             scale=float(scale),
         )
 
-    # ── Mode 1: Cytoplasmic GFP ───────────────────────────────────────────
-
-    def render_gfp(
-        self,
-        sim,
-        ox: float,
-        oy: float,
-        scale: float,
-        shape: tuple[int, int],
-    ) -> np.ndarray:
-        """Render cytoplasmic GFP widefield fluorescence as float32 (H, W)."""
-        h, w = shape
-        fov_w = w / scale
-        fov_h = h / scale
-
-        vis = self._visible_indices(sim, ox, oy, fov_w, fov_h)
-        if len(vis) == 0:
-            return np.full((h, w), self.GFP_BG, dtype=np.float32)
-
-        cell_f = sim._gfp_cell_factor[vis]
-        if sim._gfp_induced or sim._gfp_basal_expression > 0:
-            level = sim.gfp_expression[vis] * cell_f
-        else:
-            level = 0.88 * cell_f
-        # A lysed cell loses its cytoplasmic protein
-        level = level * (1.0 - 0.86 * sim._ghost[vis])
-        cells = self._rasterize(sim, vis, ox, oy, scale, (h, w), body=level, rim=0.0,
-                                texture=scale >= 2.0)
-        sig = self.GFP_PEAK * cells["body"]
-        if scale >= 2.0:
-            sig *= 1.0 - 0.55 * fast_blur(cells["septum"], max(0.35, 0.14 * scale))
-            sig *= 1.0 + 0.16 * cells["tex"]
-
-        sig = fast_blur(sig, max(0.40, 0.16 * scale))
-        if self.GFP_GLOW > 0.0:
-            sig = sig + self.GFP_GLOW * fast_blur(sig, max(1.5, 2.4 * scale))
-
-        return np.clip(self.GFP_BG + sig, 0.0, 255.0)
-
-    # ── Mode 2: DAPI Nucleoids ────────────────────────────────────────────
-
-    def render_dapi(
-        self,
-        sim,
-        ox: float,
-        oy: float,
-        scale: float,
-        shape: tuple[int, int],
-    ) -> np.ndarray:
-        """Render DAPI DNA fluorescence with bi-lobed pole-excluding nucleoids."""
-        h, w = shape
-        fov_w = w / scale
-        fov_h = h / scale
-
-        vis = self._visible_indices(sim, ox, oy, fov_w, fov_h)
-        if len(vis) == 0:
-            return np.full((h, w), self.DAPI_BG, dtype=np.float32)
-
-        ghost = sim._ghost[vis]
-        cells = self._rasterize(sim, vis, ox, oy, scale, (h, w), body=1.0 - 0.45 * ghost,
-                                rim=0.0, texture=scale >= 2.5, nuclei=True)
-        # Dim cytoplasm shows the outline and the dark poles
-        cyto_f = fast_blur(np.minimum(cells["body"] / 0.52, 1.0), max(0.35, 0.15 * scale))
-        nuc = self.DAPI_PEAK * cells["nuc"]
-        if scale >= 2.5:
-            nuc *= 1.0 + 0.12 * cells["tex"]
-
-        nuc = fast_blur(nuc, max(0.45, 0.19 * scale))
-        if self.DAPI_GLOW > 0.0:
-            nuc = nuc + self.DAPI_GLOW * fast_blur(nuc, max(1.4, 2.2 * scale))
-
-        img = self.DAPI_BG + self.DAPI_CYTO_SILHOUETTE * cyto_f + nuc
-        return np.clip(img, 0.0, 255.0)
-
-    # ── Mode 2 (alternate): Attractant heatmap ────────────────────────────
-
-    def render_attractant(
-        self,
-        sim,
-        ox: float,
-        oy: float,
-        scale: float,
-        shape: tuple[int, int],
-    ) -> np.ndarray:
-        """Render attractant concentration heatmap + cell markers in viewport space."""
+    def render_attractant(self, sim, ox, oy, scale, shape) -> np.ndarray:
+        """Map of the attractant with the cells as dots."""
         h, w = shape
         field = sim._attractant
         if field.max() < 0.001:
             return np.zeros((h, w), dtype=np.float32)
-
-        fov_w = w / scale
-        fov_h = h / scale
-
-        M = np.array(
-            [[1.0 / scale, 0.0, ox], [0.0, 1.0 / scale, oy]],
-            dtype=np.float32,
-        )
-        sampled = cv2.warpAffine(
-            field, M, (w, h),
-            flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=0.0,
-        )
-        img = (sampled / max(float(field.max()), 0.01) * 200.0).clip(0.0, 255.0)
-
-        vis = self._visible_indices(sim, ox, oy, fov_w, fov_h)
-        if len(vis) > 0:
-            dots = np.zeros((h, w), dtype=np.uint8)
-            rad = max(1, int(round(0.6 * scale * _SUBPIX_MULT)))
-            for idx in vis:
-                if not sim.alive[idx]:
-                    continue
-                cx = (float(sim.x[idx]) - ox) * scale
-                cy = (float(sim.y[idx]) - oy) * scale
-                cv2.circle(
-                    dots,
-                    (int(round(cx * _SUBPIX_MULT)), int(round(cy * _SUBPIX_MULT))),
-                    rad,
-                    255,
-                    -1,
-                    lineType=cv2.LINE_AA,
-                    shift=_SUBPIX_SHIFT,
-                )
-            img = np.maximum(img, dots.astype(np.float32))
-        return img
+        m = np.array([[1.0 / scale, 0.0, ox], [0.0, 1.0 / scale, oy]], dtype=np.float32)
+        img = cv2.warpAffine(field, m, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                             borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+        img = (img / max(float(field.max()), 0.01) * 200.0).clip(0.0, 255.0)
+        vis = self._visible(sim, ox, oy, w / scale, h / scale)
+        dots = np.zeros((h, w), dtype=np.uint8)
+        for i in vis[sim.alive[vis]]:
+            at = (int(round((sim.x[i] - ox) * scale * 8)), int(round((sim.y[i] - oy) * scale * 8)))
+            cv2.circle(dots, at, max(1, int(round(4.8 * scale))), 255, -1, cv2.LINE_AA, 3)
+        return np.maximum(img, dots.astype(np.float32))

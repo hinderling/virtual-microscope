@@ -1,16 +1,18 @@
-"""Motion kernels for the bacteria backend: swimming and rod-rod contact.
+"""Mechanics of bacteria as slender elastic rods in three dimensions.
 
-Two rules keep the motion free of jitter:
+Every cell is a chain of ``NODES`` points along its axis, from the centre of one polar
+cap to the other, with the cell radius around it. The same kernel moves all cells:
 
-* Every random influence acts on a *rate* (turning rate, drift velocity) with a
-  finite memory, never on a position. Bacteria are overdamped but not white noise:
-  what the camera sees between two frames is a smooth path.
-* A pair of rods touches at up to four points (each rod end against the other
-  rod). A single "closest point" flips from one end to the other when two rods
-  lie nearly parallel, which is the normal state of a packed colony, and every
-  flip reverses the torque.
+* Swimmers are propelled along their axis (run and tumble), feel the flow of the
+  medium, follow the glass once they are near it, and bounce off or climb over others.
+* Attached cells are held down by adhesion. They lengthen, push, slide along each
+  other, bend, and where a colony is under pressure some are squeezed up into a second
+  layer.
 
-Units are world pixels (about 1 µm), seconds and radians.
+Everything is overdamped. Random influences act on *rates* with a memory (turning rate,
+drift velocity), never on a position, so that paths are smooth at any time step.
+
+Units: world pixels (= µm), seconds, radians. ``z`` is the height above the glass.
 """
 
 from __future__ import annotations
@@ -18,231 +20,444 @@ from __future__ import annotations
 import numpy as np
 from numba import njit
 
-SWIM_SUBSTEP = 0.05          # s, resolves the start and end of a tumble
-PACK_SUBSTEP = 0.10          # s
-PACK_SWEEPS = 6              # Gauss-Seidel sweeps per substep
-CONTACT_GAP = 0.14           # µm of liquid left between touching cells, half from each
+NODES = 7
+SUBSTEP = 0.05               # s with swimmers about: they move most of a cell width in it
+COLONY_SUBSTEP = 0.10        # s for attached cells only
+SWEEPS = 3                   # constraint sweeps per substep
+CHAMBER_HEIGHT = 50.0        # µm
 
-_SPEED_TAU = 0.07            # s, flagellar bundle forming / falling apart
+_SPEED_TAU = 0.09            # s, flagellar bundle forming / falling apart
 _TUMBLE_SPEED = 0.12         # fraction of the run speed kept during a tumble
 _TURN_TAU = 0.6              # s, memory of the turning rate during a run
-_WALL_REACH = 8.0            # µm over which a wall turns a swimmer
+_NEAR_GLASS = 3.0            # µm, height below which the glass guides a swimmer
+_SETTLE_TAU = 0.7            # s, adhesion pulls an attached cell back onto the glass
+_PULL_RANGE = 0.45           # µm, reach of the adhesion between neighbours
+_PULL_RATE = 0.10            # µm/s
+_LIFT_MOBILITY = 0.55        # mobility upwards relative to sideways
+_MAX_SLIDE = 3.0             # µm/s, friction limits how fast attached cells give way
+_MAX_BUMP = 14.0             # µm/s, the same for swimmers
+_WALL_REACH = 8.0            # µm over which the wall of a well turns a swimmer
 _WALL_TURN = 9.0             # rad/s at head-on incidence
 
-_COHESION_RANGE = 1.1        # µm
-_COHESION_RATE = 0.05        # µm/s, capillary pull on an agarose pad
-_MAX_SLIDE = 4.0             # µm/s, substrate friction limits how fast contacts resolve
-_MAX_SPIN = 2.5              # rad/s
+
+# ── random numbers owned by the simulation (reproducible, no global state) ──
+
+@njit(cache=True, nogil=True, inline="always")
+def _uniform(state):
+    """splitmix64, in (0, 1)."""
+    state[0] += np.uint64(0x9E3779B97F4A7C15)
+    z = state[0]
+    z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+    z = z ^ (z >> np.uint64(31))
+    return (float(z >> np.uint64(11)) + 0.5) * 1.1102230246251565e-16
+
+
+@njit(cache=True, nogil=True, inline="always")
+def _normal(state):
+    return np.sqrt(-2.0 * np.log(_uniform(state))) * np.cos(2.0 * np.pi * _uniform(state))
+
+
+# ── shape helpers ──
+
+@njit(cache=True, nogil=True)
+def pose(P, x, y, z, theta, pitch):
+    """Centre, heading and tilt of every chain."""
+    K = P.shape[1]
+    for i in range(P.shape[0]):
+        sx = sy = sz = 0.0
+        for k in range(K):
+            sx += P[i, k, 0]
+            sy += P[i, k, 1]
+            sz += P[i, k, 2]
+        x[i], y[i], z[i] = sx / K, sy / K, sz / K
+        dx = P[i, K - 1, 0] - P[i, 0, 0]
+        dy = P[i, K - 1, 1] - P[i, 0, 1]
+        dz = P[i, K - 1, 2] - P[i, 0, 2]
+        # keep the running angle continuous across +-pi
+        a = np.arctan2(dy, dx)
+        theta[i] += (a - theta[i] + np.pi) % (2.0 * np.pi) - np.pi
+        pitch[i] = np.arctan2(dz, np.sqrt(dx * dx + dy * dy))
 
 
 @njit(cache=True, nogil=True)
-def swim(
-    x, y, theta, speed, turn, is_running, run_timer, tumble_timer, tumble_rate,
-    active, v_run, curl, sdf0, wall_nx, wall_ny, wall_margin,
-    normals, unif, h, mean_run, mean_tumble, turn_sd,
-):
-    """Advance run-and-tumble swimmers by ``len(normals)`` substeps of ``h`` seconds.
+def place(P, i, x, y, z, theta, pitch, axis, kappa):
+    """Lay chain ``i`` out as an arc of length ``axis`` and curvature ``kappa``."""
+    K = P.shape[1]
+    ch = np.cos(theta)
+    sh = np.sin(theta)
+    cp = np.cos(pitch)
+    sp = np.sin(pitch)
+    mean = 0.0
+    for k in range(K):
+        s = axis * (k / (K - 1) - 0.5)
+        mean += 0.5 * kappa * s * s / K
+    for k in range(K):
+        s = axis * (k / (K - 1) - 0.5)
+        v = 0.5 * kappa * s * s - mean
+        P[i, k, 0] = x + s * cp * ch - v * sh
+        P[i, k, 1] = y + s * cp * sh + v * ch
+        P[i, k, 2] = z + s * sp
 
-    ``speed`` is the fraction of ``v_run`` currently reached and ``turn`` the
-    fluctuating turning rate. During a tumble the body turns *through* its new
-    angle at ``tumble_rate``; it never appears at the new heading. ``sdf0`` and
-    the wall normal are taken at the start of the call and extended linearly,
-    which is exact for flat walls. Pass ``sdf0 = -1e9`` where there is no wall.
+
+@njit(cache=True, nogil=True)
+def halves(P, i, radius, axis, first, second):
+    """Chains of the two daughters of rod ``i``: together they cover it exactly."""
+    K = P.shape[1]
+    total = axis + 2.0 * radius
+    sub = max(0.5 * total - 2.0 * radius, 1e-3)
+    for part in range(2):
+        out = first if part == 0 else second
+        start = 0.0 if part == 0 else axis - sub
+        for k in range(K):
+            s = (start + sub * k / (K - 1)) / axis * (K - 1)
+            m = min(max(int(np.floor(s)), 0), K - 2)
+            f = s - m
+            a = max(m - 1, 0)
+            b = min(m + 2, K - 1)
+            for d in range(3):
+                p0, p1, p2, p3 = P[i, a, d], P[i, m, d], P[i, m + 1, d], P[i, b, d]
+                if a == m:
+                    p0 = 2.0 * p1 - p2
+                if b == m + 1:
+                    p3 = 2.0 * p2 - p1
+                out[k, d] = p1 + 0.5 * f * (
+                    p2 - p0 + f * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3
+                                   + f * (3.0 * (p1 - p2) + p3 - p0)))
+
+
+# ── contacts ──
+
+@njit(cache=True, nogil=True)
+def _closest(px, py, pz, P, j, k):
+    """Position of the point nearest to p on segment k of chain j, as a fraction."""
+    ax, ay, az = P[j, k, 0], P[j, k, 1], P[j, k, 2]
+    ex = P[j, k + 1, 0] - ax
+    ey = P[j, k + 1, 1] - ay
+    ez = P[j, k + 1, 2] - az
+    e2 = ex * ex + ey * ey + ez * ez
+    t = 0.0
+    if e2 > 1e-12:
+        t = ((px - ax) * ex + (py - ay) * ey + (pz - az) * ez) / e2
+        t = min(max(t, 0.0), 1.0)
+    dx = px - ax - t * ex
+    dy = py - ay - t * ey
+    dz = pz - az - t * ez
+    return t, dx, dy, dz
+
+
+@njit(cache=True, nogil=True)
+def _find_contacts(P, rad, grip, reach, ci, cn, cj, cs, touching):
+    """List (cell, node, other cell, segment) for everything closer than ``reach``."""
+    n, K = P.shape[0], P.shape[1]
+    lo = np.empty((n, 3))
+    hi = np.empty((n, 3))
+    for i in range(n):
+        for d in range(3):
+            a = b = P[i, 0, d]
+            for k in range(1, K):
+                a = min(a, P[i, k, d])
+                b = max(b, P[i, k, d])
+            lo[i, d] = a - rad[i] - 0.5 * reach
+            hi[i, d] = b + rad[i] + 0.5 * reach
+        touching[i] = 0.0
+    order = np.argsort(lo[:, 0])
+    m = 0
+    cap = ci.shape[0]
+    for a in range(n):
+        i = order[a]
+        for b in range(a + 1, n):
+            j = order[b]
+            if lo[j, 0] > hi[i, 0]:
+                break
+            if lo[j, 1] > hi[i, 1] or hi[j, 1] < lo[i, 1] or lo[j, 2] > hi[i, 2] or hi[j, 2] < lo[i, 2]:
+                continue
+            limit = rad[i] + rad[j] + reach
+            nearest = 1e9
+            for side in range(2):
+                p, q = (i, j) if side == 0 else (j, i)
+                for k in range(K):
+                    px, py, pz = P[p, k, 0], P[p, k, 1], P[p, k, 2]
+                    if (px < lo[q, 0] or px > hi[q, 0] or py < lo[q, 1] or py > hi[q, 1]):
+                        if (px < lo[q, 0] - rad[p] or px > hi[q, 0] + rad[p]
+                                or py < lo[q, 1] - rad[p] or py > hi[q, 1] + rad[p]):
+                            continue
+                    best = 1e18
+                    seg = 0
+                    for s in range(K - 1):
+                        _, dx, dy, dz = _closest(px, py, pz, P, q, s)
+                        d2 = dx * dx + dy * dy + dz * dz
+                        if d2 < best:
+                            best = d2
+                            seg = s
+                    if best < limit * limit:
+                        nearest = min(nearest, best)
+                        if m < cap:
+                            ci[m] = p
+                            cn[m] = k
+                            cj[m] = q
+                            cs[m] = seg
+                            m += 1
+            if nearest < 1e8:
+                gap = np.sqrt(nearest) - rad[i] - rad[j]
+                w = min(max(1.0 - gap / reach, 0.0), 1.0)
+                touching[i] += w * grip[j]
+                touching[j] += w * grip[i]
+    return m
+
+
+@njit(cache=True, nogil=True)
+def _resolve(P, rad, mob, grip, h, ci, cn, cj, cs, m, reverse, press):
+    """One sweep over all contacts: overlapping bodies part, close neighbours cling."""
+    pull = _PULL_RATE * h / SWEEPS
+    for q in range(m):
+        c = m - 1 - q if reverse else q
+        i, k, j, s = ci[c], cn[c], cj[c], cs[c]
+        t, dx, dy, dz = _closest(P[i, k, 0], P[i, k, 1], P[i, k, 2], P, j, s)
+        d = np.sqrt(dx * dx + dy * dy + dz * dz)
+        if d < 1e-6:
+            dz = 1e-6
+            d = 1e-6
+        depth = rad[i] + rad[j] - d
+        if depth <= 0.0:
+            if depth < -_PULL_RANGE:
+                continue
+            # zero at contact and at the end of its range, so it never switches on abruptly
+            f = -depth / _PULL_RANGE
+            move = -pull * 4.0 * f * (1.0 - f) * grip[i] * grip[j]
+            if move == 0.0:
+                continue
+        else:
+            move = 0.45 * depth
+            press[i] += depth
+            press[j] += depth
+        nx, ny, nz = dx / d, dy / d, dz / d
+        wi, wj = mob[i], mob[j]
+        aniso = nx * nx + ny * ny + _LIFT_MOBILITY * nz * nz
+        lam = move / ((wi + wj * ((1.0 - t) ** 2 + t * t)) * aniso)
+        a = wi * lam
+        P[i, k, 0] += a * nx
+        P[i, k, 1] += a * ny
+        P[i, k, 2] += a * nz * _LIFT_MOBILITY
+        for e in range(2):
+            b = wj * lam * (t if e else 1.0 - t)
+            P[j, s + e, 0] -= b * nx
+            P[j, s + e, 1] -= b * ny
+            P[j, s + e, 2] -= b * nz * _LIFT_MOBILITY
+
+
+@njit(cache=True, nogil=True)
+def _elastic(P, i, seg, kappa, stiff):
+    """Keep the chain at its length and pull it back towards its own curvature."""
+    K = P.shape[1]
+    for k in range(1, K - 1):
+        tx = P[i, k + 1, 0] - P[i, k - 1, 0]
+        ty = P[i, k + 1, 1] - P[i, k - 1, 1]
+        tn = np.sqrt(tx * tx + ty * ty) + 1e-9
+        sag = -0.5 * kappa * seg * seg
+        ox = 0.5 * (P[i, k - 1, 0] + P[i, k + 1, 0]) - sag * ty / tn - P[i, k, 0]
+        oy = 0.5 * (P[i, k - 1, 1] + P[i, k + 1, 1]) + sag * tx / tn - P[i, k, 1]
+        oz = 0.5 * (P[i, k - 1, 2] + P[i, k + 1, 2]) - P[i, k, 2]
+        for d in range(3):
+            o = 0.5 * stiff * (ox if d == 0 else oy if d == 1 else oz)
+            P[i, k, d] += o
+            P[i, k - 1, d] -= 0.5 * o
+            P[i, k + 1, d] -= 0.5 * o
+    for r in range(2):
+        for q in range(K - 1):
+            k = q if r == 0 else K - 2 - q
+            dx = P[i, k + 1, 0] - P[i, k, 0]
+            dy = P[i, k + 1, 1] - P[i, k, 1]
+            dz = P[i, k + 1, 2] - P[i, k, 2]
+            d = np.sqrt(dx * dx + dy * dy + dz * dz) + 1e-12
+            f = 0.5 * (d - seg) / d
+            P[i, k, 0] += f * dx
+            P[i, k, 1] += f * dy
+            P[i, k, 2] += f * dz
+            P[i, k + 1, 0] -= f * dx
+            P[i, k + 1, 1] -= f * dy
+            P[i, k + 1, 2] -= f * dz
+
+
+# ── one time step ──
+
+@njit(cache=True, nogil=True)
+def _swim(i, h, z, pitch, heading, S, running, active, v_run, curl, leaving, mean_run,
+          mean_tumble, turn_sd, bias, wall_gap, wnx, wny, rs):
+    """Speed, turning rate and tilting rate of swimmer ``i`` for this substep.
+
+    Columns of ``S``: speed fraction, turning rate, tilting rate, run timer,
+    tumble timer, tumble turning rate, tumble tilting rate.
     """
-    k_speed = 1.0 - np.exp(-h / _SPEED_TAU)
-    k_stop = 1.0 - np.exp(-h / 0.35)
     keep = np.exp(-h / _TURN_TAU)
     kick = turn_sd * np.sqrt(1.0 - keep * keep)
-    n_sub, n = normals.shape
-    for i in range(n):
-        x0 = x[i]
-        y0 = y[i]
-        for k in range(n_sub):
-            turn[i] = turn[i] * keep + kick * normals[k, i]
-            if active[i]:
-                if is_running[i]:
-                    run_timer[i] -= h
-                    speed[i] += (1.0 - speed[i]) * k_speed
-                    theta[i] += (turn[i] + curl[i]) * speed[i] * h
-                    if run_timer[i] <= 0.0:
-                        is_running[i] = False
-                        dur = mean_tumble * (1.0 - np.log(max(unif[k, i, 0], 1e-9)))
-                        tumble_timer[i] = dur
-                        # Sum of four exponentials: mean 68 degrees, as in free swimmers
-                        p = 1.0
-                        for m in range(1, 5):
-                            p *= max(unif[k, i, m], 1e-9)
-                        angle = min(-0.297 * np.log(p), 2.9)
-                        if unif[k, i, 5] < 0.5:
-                            angle = -angle
-                        tumble_rate[i] = angle / dur
-                else:
-                    use = min(h, max(tumble_timer[i], 0.0))
-                    theta[i] += tumble_rate[i] * use
-                    tumble_timer[i] -= h
-                    speed[i] += (_TUMBLE_SPEED - speed[i]) * k_speed
-                    if tumble_timer[i] <= 0.0:
-                        is_running[i] = True
-                        run_timer[i] = -mean_run * np.log(max(unif[k, i, 0], 1e-9))
-            else:
-                speed[i] -= speed[i] * k_stop
-                if speed[i] < 1e-4:
-                    speed[i] = 0.0
-                    continue
-            c = np.cos(theta[i])
-            s = np.sin(theta[i])
-            gap = sdf0[i] + (x[i] - x0) * wall_nx[i] + (y[i] - y0) * wall_ny[i] + wall_margin
-            if gap > -_WALL_REACH:
-                # A wall turns the swimmer along itself; it then follows the wall
-                vn = c * wall_nx[i] + s * wall_ny[i]
-                if vn > 0.0:
-                    side = 1.0 if (wall_nx[i] * s - wall_ny[i] * c) >= 0.0 else -1.0
-                    near = min(1.0 + gap / _WALL_REACH, 1.0)
-                    theta[i] += side * _WALL_TURN * vn * near * h
-                    c = np.cos(theta[i])
-                    s = np.sin(theta[i])
-            x[i] += v_run[i] * speed[i] * c * h
-            y[i] += v_run[i] * speed[i] * s * h
-            gap = sdf0[i] + (x[i] - x0) * wall_nx[i] + (y[i] - y0) * wall_ny[i] + wall_margin
-            if gap > 0.0:
-                x[i] -= gap * wall_nx[i]
-                y[i] -= gap * wall_ny[i]
-
-
-@njit(cache=True, nogil=True)
-def _end_contact(i, j, sign, x, y, theta, half, radius, skin, inv_len, inv_rot, relax, pull):
-    """Resolve the contact of one end of rod ``i`` with the body of rod ``j``."""
-    ci = np.cos(theta[i])
-    si = np.sin(theta[i])
-    cj = np.cos(theta[j])
-    sj = np.sin(theta[j])
-    ax = sign * half[i] * ci
-    ay = sign * half[i] * si
-    dx = x[i] + ax - x[j]
-    dy = y[i] + ay - y[j]
-    t = dx * cj + dy * sj
-    t = min(max(t, -half[j]), half[j])
-    bx = t * cj
-    by = t * sj
-    dx -= bx
-    dy -= by
-    dist = np.sqrt(dx * dx + dy * dy)
-    if dist < 1e-6:
-        return
-    depth = radius[i] + radius[j] + skin[i] + skin[j] - dist
-    if depth <= 0.0:
-        if depth > -_COHESION_RANGE:
-            # Zero at contact and at the end of its range, so it never switches on abruptly
-            q = -depth / _COHESION_RANGE
-            move = -pull * 4.0 * q * (1.0 - q)
+    S[i, 1] = S[i, 1] * keep + kick * _normal(rs)
+    S[i, 2] = S[i, 2] * keep + 0.35 * kick * _normal(rs)
+    near = np.exp(-max(min(z, CHAMBER_HEIGHT - z) - 0.5, 0.0) / _NEAR_GLASS)
+    yaw = tilt = 0.0
+    if active[i]:
+        if running[i]:
+            # Climbing towards an attractant postpones the next tumble
+            S[i, 3] -= h * (1.0 - bias[i])
+            S[i, 0] += (1.0 - S[i, 0]) * (1.0 - np.exp(-h / _SPEED_TAU))
+            # Counter-rotation of body and flagella next to glass bends runs to one side
+            yaw = (S[i, 1] + curl[i] * near) * S[i, 0]
+            tilt = S[i, 2] * S[i, 0] * (1.0 - near)
+            if S[i, 3] <= 0.0:
+                running[i] = False
+                dur = mean_tumble * (1.0 - np.log(_uniform(rs)))
+                S[i, 4] = dur
+                # Sum of four exponentials: mean 68 degrees, as in free swimmers
+                angle = min(-0.297 * np.log(_uniform(rs) * _uniform(rs) * _uniform(rs) * _uniform(rs)), 2.9)
+                S[i, 5] = (angle if _uniform(rs) < 0.5 else -angle) / dur
+                S[i, 6] = 0.55 * _normal(rs) / dur
         else:
-            return
+            yaw = S[i, 5]
+            tilt = S[i, 6]
+            S[i, 4] -= h
+            S[i, 0] += (_TUMBLE_SPEED - S[i, 0]) * (1.0 - np.exp(-h / _SPEED_TAU))
+            if S[i, 4] <= 0.0:
+                running[i] = True
+                S[i, 3] = -mean_run * np.log(_uniform(rs))
     else:
-        move = relax * depth
-    nx = dx / dist
-    ny = dy / dist
-    ti = ax * ny - ay * nx
-    tj = bx * ny - by * nx
-    lam = move / (inv_len[i] + inv_len[j] + inv_rot[i] * ti * ti + inv_rot[j] * tj * tj)
-    x[i] += inv_len[i] * lam * nx
-    y[i] += inv_len[i] * lam * ny
-    theta[i] += inv_rot[i] * ti * lam
-    x[j] -= inv_len[j] * lam * nx
-    y[j] -= inv_len[j] * lam * ny
-    theta[j] -= inv_rot[j] * tj * lam
+        S[i, 0] -= S[i, 0] * (1.0 - np.exp(-h / 0.35))
+    # The glass aligns a swimmer with itself; one that has just let go points away
+    goal = 0.30 if leaving[i] and z < 4.0 else 0.0
+    tilt += (goal - pitch) * (2.2 * near + 0.25) * S[i, 0]
+    if wall_gap > -_WALL_REACH:
+        # The side wall of a well turns the swimmer along itself; it then follows the wall
+        c, s = np.cos(heading), np.sin(heading)
+        vn = c * wnx + s * wny
+        if vn > 0.0:
+            side = 1.0 if (wnx * s - wny * c) >= 0.0 else -1.0
+            yaw += side * _WALL_TURN * vn * min(1.0 + wall_gap / _WALL_REACH, 1.0)
+    return v_run[i] * S[i, 0], yaw, tilt
 
 
 @njit(cache=True, nogil=True)
-def _segments_cross(i, j, x, y, theta, half):
-    ci = np.cos(theta[i])
-    si = np.sin(theta[i])
-    cj = np.cos(theta[j])
-    sj = np.sin(theta[j])
-    det = ci * sj - si * cj
-    if abs(det) < 1e-6:
-        return False
-    dx = x[j] - x[i]
-    dy = y[j] - y[i]
-    s = (dx * sj - dy * cj) / det
-    t = (dx * si - dy * ci) / det
-    return abs(s) < half[i] and abs(t) < half[j]
-
-
-@njit(cache=True, nogil=True)
-def pack(
-    x, y, theta, length, radius, skin, drift_x, drift_y, drift_t,
-    pair_i, pair_j, dt, n_sub, growth_ratio,
+def advance(
+    P, theta, rad, axis0, axis1, kappa, grip, hinge, drift, S, running, active, leaving, spin,
+    v_run, curl, bias, flow, flow_x, flow_y, wall, wall_margin, mean_run, mean_tumble, turn_sd,
+    dt, n_sub, rs, touching, press,
 ):
-    """Overdamped packing of growing rods, in place.
+    """Move all cells by ``dt`` in ``n_sub`` substeps, in place.
 
-    ``length`` is the length at the end of the step and ``growth_ratio`` its
-    ratio to the length at the start, so rods lengthen while they push instead of
-    growing first and separating afterwards. Mobility follows slender-body drag
-    (translation ~ 1/L, rotation ~ 12/L³). ``skin`` is each cell's half of the gap.
+    ``axis0`` and ``axis1`` are the axis lengths at the start and end of the step: rods
+    lengthen while they push. ``grip`` is the adhesion, 0 swimming ... 1 attached.
+    ``wall`` holds signed distance and outward normal of a well wall per cell.
+    ``touching`` returns how many attached neighbours a cell has, ``press`` how hard it
+    is squeezed (mean overlap per node).
     """
-    n = x.shape[0]
+    n, K = P.shape[0], P.shape[1]
     h = dt / n_sub
-    half = np.empty(n)
-    inv_len = np.empty(n)
-    inv_rot = np.empty(n)
-    x0 = np.empty(n)
-    y0 = np.empty(n)
-    t0 = np.empty(n)
-    max_slide = _MAX_SLIDE * h
-    max_spin = _MAX_SPIN * h
-    pull = _COHESION_RATE * h / PACK_SWEEPS
-    m = pair_i.shape[0]
-    for k in range(n_sub):
-        f = 1.0 / growth_ratio + (1.0 - 1.0 / growth_ratio) * (k + 1) / n_sub
+    cap = max(64, 90 * n)
+    ci = np.empty(cap, np.int32)
+    cn = np.empty(cap, np.int32)
+    cj = np.empty(cap, np.int32)
+    cs = np.empty(cap, np.int32)
+    mob = np.empty(n)
+    seg = np.empty(n)
+    stiff = np.empty(n)
+    before = np.empty((K, 3))
+    old = np.empty_like(P)
+    move_x = np.zeros(n)
+    move_y = np.zeros(n)
+    for i in range(n):
+        press[i] = 0.0
+    keep = np.exp(-h / 2.5)
+    kick = np.sqrt(1.0 - keep * keep)
+    fold = 1.0 - np.exp(-h / 2.5)
+    for sub in range(n_sub):
+        f = (sub + 1.0) / n_sub
         for i in range(n):
-            li = length[i] * f
-            half[i] = max(0.5 * li - radius[i], 0.0)
-            inv_len[i] = 1.0 / li
-            inv_rot[i] = 12.0 / (li * li * li)
-            x0[i] = x[i]
-            y0[i] = y[i]
-            t0[i] = theta[i]
-            x[i] += drift_x[i] * h
-            y[i] += drift_y[i] * h
-            theta[i] += drift_t[i] * h
-        for sweep in range(PACK_SWEEPS):
-            for q in range(m):
-                # Alternate the direction so that no end of the list is favoured
-                p = q if sweep % 2 == 0 else m - 1 - q
-                i = pair_i[p]
-                j = pair_j[p]
-                dx = x[i] - x[j]
-                dy = y[i] - y[j]
-                reach = half[i] + half[j] + radius[i] + radius[j] + CONTACT_GAP + _COHESION_RANGE
-                d2 = dx * dx + dy * dy
-                if d2 > reach * reach:
-                    continue
-                if _segments_cross(i, j, x, y, theta, half):
-                    # Only possible when a swimmer has just settled on another cell
-                    d = np.sqrt(d2)
-                    if d > 1e-6:
-                        ux = dx / d
-                        uy = dy / d
-                    else:
-                        ux = -np.sin(theta[j])
-                        uy = np.cos(theta[j])
-                    move = 0.5 * max_slide / PACK_SWEEPS
-                    x[i] += move * ux
-                    y[i] += move * uy
-                    x[j] -= move * ux
-                    y[j] -= move * uy
-                    continue
-                _end_contact(i, j, 1.0, x, y, theta, half, radius, skin, inv_len, inv_rot, 0.7, pull)
-                _end_contact(i, j, -1.0, x, y, theta, half, radius, skin, inv_len, inv_rot, 0.7, pull)
-                _end_contact(j, i, 1.0, x, y, theta, half, radius, skin, inv_len, inv_rot, 0.7, pull)
-                _end_contact(j, i, -1.0, x, y, theta, half, radius, skin, inv_len, inv_rot, 0.7, pull)
+            seg[i] = (axis0[i] + (axis1[i] - axis0[i]) * f) / (K - 1)
+            # A longer piece of rod bends more easily
+            stiff[i] = 1.0 / (1.0 + 2.6 * seg[i] ** 3)
+            mob[i] = 1.0 - 0.75 * grip[i]
+            cx = cy = cz = 0.0
+            for k in range(K):
+                cx += P[i, k, 0] / K
+                cy += P[i, k, 1] / K
+                cz += P[i, k, 2] / K
+            ex = P[i, K - 1, 0] - P[i, 0, 0]
+            ey = P[i, K - 1, 1] - P[i, 0, 1]
+            ez = P[i, K - 1, 2] - P[i, 0, 2]
+            flat = np.sqrt(ex * ex + ey * ey) + 1e-9
+            heading = np.arctan2(ey, ex)
+            pitch = np.arctan2(ez, flat)
+            free = (1.0 - grip[i]) ** 2
+            vx = vy = vz = yaw = tilt = 0.0
+            if free > 0.0:
+                gap = wall[i, 0] + move_x[i] * wall[i, 1] + move_y[i] * wall[i, 2] + wall_margin
+                v, yaw, tilt = _swim(
+                    i, h, cz, pitch, heading, S, running, active, v_run, curl, leaving,
+                    mean_run, mean_tumble, turn_sd, bias, gap, wall[i, 1], wall[i, 2], rs)
+                rel = min(max(cz / CHAMBER_HEIGHT, 0.0), 1.0)
+                u = flow * 4.0 * rel * (1.0 - rel) * free
+                vx = v * free * np.cos(pitch) * ex / flat + u * flow_x
+                vy = v * free * np.cos(pitch) * ey / flat + u * flow_y
+                vz = v * free * np.sin(pitch)
+                yaw *= free
+                tilt *= free
+                if gap > 0.0:
+                    vx -= gap * wall[i, 1] / h
+                    vy -= gap * wall[i, 2] / h
+            # Slow wander of attached cells: a drift velocity with a memory
+            for d in range(3):
+                drift[i, d] = drift[i, d] * keep + kick * _normal(rs)
+            vx += 0.020 * drift[i, 0] * grip[i]
+            vy += 0.020 * drift[i, 1] * grip[i]
+            yaw += 0.012 * drift[i, 2] * grip[i]
+            # A cell that has just caught the glass with one pole turns about that pole
+            hold = 4.0 * grip[i] * (1.0 - grip[i])
+            yaw += spin[i] * hold * free
+            da = yaw * h + hinge[i] * fold
+            hinge[i] -= hinge[i] * fold
+            px = cx + hold * (P[i, 0, 0] - cx)
+            py = cy + hold * (P[i, 0, 1] - cy)
+            c, s = np.cos(da), np.sin(da)
+            hx, hy = ex / flat, ey / flat
+            ct, st = np.cos(tilt * h), np.sin(tilt * h)
+            down = grip[i] * (1.0 - np.exp(-h / _SETTLE_TAU))
+            for k in range(K):
+                x = P[i, k, 0] - px
+                y = P[i, k, 1] - py
+                z = P[i, k, 2] - cz
+                if st != 0.0:
+                    a = x * hx + y * hy
+                    x += (a * ct - z * st - a) * hx
+                    y += (a * ct - z * st - a) * hy
+                    z = a * st + z * ct
+                P[i, k, 0] = px + x * c - y * s + vx * h
+                P[i, k, 1] = py + x * s + y * c + vy * h
+                zz = cz + z + vz * h
+                P[i, k, 2] = zz + (rad[i] - zz) * down
+            move_x[i] += vx * h
+            move_y[i] += vy * h
         for i in range(n):
-            dx = x[i] - x0[i]
-            dy = y[i] - y0[i]
-            d = np.sqrt(dx * dx + dy * dy)
-            if d > max_slide:
-                x[i] = x0[i] + dx * max_slide / d
-                y[i] = y0[i] + dy * max_slide / d
-            spin = theta[i] - t0[i]
-            if abs(spin) > max_spin:
-                theta[i] = t0[i] + np.sign(spin) * max_spin
+            for k in range(K):
+                for d in range(3):
+                    old[i, k, d] = P[i, k, d]
+        m = _find_contacts(P, rad, grip, _PULL_RANGE, ci, cn, cj, cs, touching)
+        for sweep in range(SWEEPS):
+            # Alternate the direction so that no end of the list is favoured
+            _resolve(P, rad, mob, grip, h, ci, cn, cj, cs, m, sweep % 2 == 1, press)
+            for i in range(n):
+                _elastic(P, i, seg[i], kappa[i], stiff[i])
+                for k in range(K):
+                    P[i, k, 2] = min(max(P[i, k, 2], rad[i]), CHAMBER_HEIGHT - rad[i])
+        for i in range(n):
+            top = 0.0
+            for k in range(K):
+                dx = P[i, k, 0] - old[i, k, 0]
+                dy = P[i, k, 1] - old[i, k, 1]
+                dz = P[i, k, 2] - old[i, k, 2]
+                top = max(top, dx * dx + dy * dy + dz * dz)
+            limit = (_MAX_BUMP + (_MAX_SLIDE - _MAX_BUMP) * grip[i]) * h
+            if top > limit * limit:
+                g = limit / np.sqrt(top)
+                for k in range(K):
+                    for d in range(3):
+                        P[i, k, d] = old[i, k, d] + g * (P[i, k, d] - old[i, k, d])
+    for i in range(n):
+        press[i] /= n_sub * SWEEPS * K
