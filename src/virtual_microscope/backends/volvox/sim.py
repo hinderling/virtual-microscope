@@ -1,121 +1,56 @@
-"""
-VolvoxSim — 3D colonial green alga (Volvox carteri) simulation.
+"""VolvoxSim: a drop of pond water with living Volvox spheroids under the microscope.
 
-A Volvox carteri spheroid consists of ~200-500 biflagellate somatic cells
-embedded around the periphery of a translucent hollow gelatinous extracellular
-matrix (ECM) sphere, plus 4-8 large reproductive gonidia / daughter colonies
-suspended inside the hollow interior at distinct 3D Z depths.
-
-The colony rolls continuously in 3D around its swimming axis as it swims
-through the aqueous medium, and exhibits phototaxis toward SLM illumination
-with temperature-dependent flagellar beat kinetics (Q10 ~ 1.5, optimal ~25 C).
+The biology lives in :mod:`pond` (swimming, contacts, life cycle, debris), the geometry of a
+spheroid in :mod:`lattice`, the microscope optics in :mod:`optics` and :mod:`render`.  This
+module connects them to the shared simulation interface: channels, objectives, stage, focus,
+light patterns, temperature, well plates and ground truth.
 
 Channels:
-  - mode 0 (brightfield): Transmitted-light brightfield / DIC with luminous
-      aqueous background, glassy hollow gelatinous ECM sphere, razor-sharp
-      equatorial somatic cells (with delicate cytoplasmic bridges & flagella),
-      defocused front/back hemisphere cells, and dense stippled internal
-      daughter colonies with true per-depth 3D Z-defocus.
-  - mode 1 (chlorophyll): Widefield chlorophyll autofluorescence showing
-      individual cup-shaped somatic chloroplasts arrayed in 3D around the
-      sphere + intensely glowing, granularly stippled daughter colonies and
-      authentic widefield bloom.
-  - mode 2 (pherophorin): Extracellular-matrix glycoprotein (PhII:YFP)
-      fluorescence showing the limb-brightened outer ECM boundary shell,
-      3D spherical Voronoi honeycomb compartment lattice, and nested
-      daughter-colony ECM envelopes.
+  - mode 0 (brightfield): transmitted light with the condenser stopped down
+  - mode 1 (chlorophyll): widefield autofluorescence of the chloroplasts
+  - mode 2 (pherophorin): PhII:YFP, the walls of the matrix compartments
 
-Usage:
-    sim = VolvoxSim(n_somatic=300, n_gonidia=6, colony_radius=60, seed=42)
-    bridge = SimulationBridge(sim)
+Units: 1 world pixel = 1 um, 1 time unit = 1 s.
 """
 
 from __future__ import annotations
 
+import math
+
 import cv2
 import numpy as np
-from scipy.spatial import SphericalVoronoi, cKDTree
 
+from virtual_microscope.backends.volvox.optics import OBJECTIVES
+from virtual_microscope.backends.volvox.pond import GEL, Pond, rotation
+from virtual_microscope.backends.volvox.render import N_SIL, View, VolvoxRenderer, silhouette
 from virtual_microscope.base import SimBase
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
-from virtual_microscope.backends.volvox.render import VolvoxRenderer
+from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
-
-def _fibonacci_sphere(n: int, radius: float) -> np.ndarray:
-    """Generate n points uniformly distributed on a sphere surface."""
-    if n <= 0:
-        return np.zeros((0, 3), dtype=np.float64)
-    idx = np.arange(n, dtype=np.float64)
-    golden = (1.0 + np.sqrt(5.0)) / 2.0
-    theta = np.arccos(np.clip(1.0 - 2.0 * (idx + 0.5) / n, -1.0, 1.0))
-    phi = 2.0 * np.pi * idx / golden
-    sin_t = np.sin(theta)
-    return np.column_stack([
-        radius * sin_t * np.cos(phi),
-        radius * sin_t * np.sin(phi),
-        radius * np.cos(theta),
-    ])
-
-
-def _quat_from_axis_angle(axis: np.ndarray, angle: float) -> np.ndarray:
-    """Return unit quaternion [w, x, y, z] for rotation by angle (rad) about axis."""
-    norm = float(np.linalg.norm(axis))
-    if norm < 1e-12 or abs(angle) < 1e-12:
-        return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
-    u = np.asarray(axis, dtype=np.float64) / norm
-    half = 0.5 * float(angle)
-    s = np.sin(half)
-    return np.array([np.cos(half), u[0] * s, u[1] * s, u[2] * s], dtype=np.float64)
-
-
-def _quat_mul(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
-    """Hamilton product of two [w, x, y, z] quaternions."""
-    w1, x1, y1, z1 = q1
-    w2, x2, y2, z2 = q2
-    q = np.array([
-        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
-        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
-        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
-        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
-    ], dtype=np.float64)
-    n = float(np.linalg.norm(q))
-    return q / n if n > 1e-12 else np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
-
-
-def _quat_to_matrix(q: np.ndarray) -> np.ndarray:
-    """Convert unit quaternion [w, x, y, z] to 3x3 SO(3) rotation matrix."""
-    w, x, y, z = q
-    return np.array([
-        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w),       2.0 * (x * z + y * w)],
-        [2.0 * (x * y + z * w),       1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
-        [2.0 * (x * z - y * w),       2.0 * (y * z + x * w),       1.0 - 2.0 * (x * x + y * y)],
-    ], dtype=np.float64)
-
-
-def _rotation_matrix(axis: np.ndarray, angle: float) -> np.ndarray:
-    """Rodrigues rotation matrix for axis-angle rotation."""
-    return _quat_to_matrix(_quat_from_axis_angle(axis, angle))
+LIGHT_GRID = 32                # the projected pattern is sensed on a coarse grid
 
 
 class VolvoxSim(SimBase):
-    """Volvox carteri 3D colony simulation compatible with SimulationBridge."""
+    """Volvox carteri spheroids swimming, growing and hatching in a drop of water."""
 
     continuous = True
-    _default_temperature = 25.0
+    free_pan = True
+    wellplate_viewport_direct = True
     wellplate_step_dt: float = 0.1
+    _default_temperature = 25.0
 
     def __init__(
         self,
-        n_somatic: int = 300,
+        n_somatic: int = 900,
         n_gonidia: int = 6,
-        colony_radius: float = 60.0,
+        colony_radius: float = 70.0,
         world_size: int = 512,
         viewport_width: int = 512,
         viewport_height: int = 512,
         seed: int = 42,
-        swim_speed: float = 3.0,
-        rotation_speed: float = 0.15,
+        swim_speed: float = 8.0,
+        rotation_speed: float = 0.30,
         fixed_dt: float = 1.0,
         internal_scale: int = 1,
     ):
@@ -134,140 +69,26 @@ class VolvoxSim(SimBase):
                 ("mScarlet3(569/592)", "GREEN"): 2,
             },
         )
-
+        self.seed = int(seed)
         self.n_somatic = int(n_somatic)
         self.n_gonidia = int(n_gonidia)
-        self.colony_radius = float(colony_radius)
-        self.seed = int(seed)
-        self._ivw = viewport_width * internal_scale
-        self._ivh = viewport_height * internal_scale
-
-        # ── Colony 3D kinematic state ────────────────────────────────────
-        self.colony_pos = np.array([
-            world_size / 2.0,
-            world_size / 2.0,
-            0.0,  # Z position (um)
-        ], dtype=np.float64)
-        # Initial swimming heading (slightly oblique for dynamic motion)
-        init_heading = float(self.rng.uniform(0.35, 1.15))
-        self.swim_dir = np.array([
-            np.cos(init_heading),
-            np.sin(init_heading),
-            0.0,
-        ], dtype=np.float64)
-        self.colony_axis = self.swim_dir.copy()
-        self.rotation_angle = 0.0
-        # Full 3D unit-quaternion SO(3) orientation (drift-free smooth 3D rolling)
-        self._quat = _quat_mul(
-            _quat_from_axis_angle(np.array([0.0, 1.0, 0.0]), 0.18),
-            _quat_from_axis_angle(np.array([1.0, 0.0, 0.0]), -0.14),
-        )
-        self._rot_mat = _quat_to_matrix(self._quat)
-        self._orthonorm_counter = 0
-
-        # Dynamics parameters
         self.swim_speed = float(swim_speed)
         self.rotation_speed = float(rotation_speed)
-        self.brownian_noise = 0.25
-        self._heading_noise = 0.045
+        self.rotation_angle = 0.0
+        self.pond = Pond(self.n_somatic, self.n_gonidia, float(colony_radius), self.swim_speed, self.rotation_speed,
+                         (world_size / 2.0, world_size / 2.0), self.seed)
+        self._well_boundary = None
 
-        # ── 1. Outer 3D somatic cell lattice ─────────────────────────────
-        base_pts = _fibonacci_sphere(self.n_somatic, self.colony_radius)
-        nn_spacing = 2.0 * self.colony_radius / np.sqrt(max(1, self.n_somatic))
-        jitter_sigma = nn_spacing * 0.15
-        if self.n_somatic > 0:
-            jit = self.rng.normal(0.0, jitter_sigma, base_pts.shape)
-            perturbed = base_pts + jit
-            norms = np.linalg.norm(perturbed, axis=1, keepdims=True)
-            norms[norms < 1e-12] = 1.0
-            unit_pts = perturbed / norms
-            radial_var = self.rng.normal(1.0, 0.014, (self.n_somatic, 1))
-            self._somatic_local = unit_pts * self.colony_radius * radial_var
-        else:
-            unit_pts = np.zeros((0, 3), dtype=np.float64)
-            self._somatic_local = np.zeros((0, 3), dtype=np.float64)
+        self._light_mask: np.ndarray | None = None      # last projected pattern, viewport pixels
+        self._light_view: tuple | None = None
 
-        # Per-cell biological properties
-        self.somatic_brightness = np.clip(
-            self.rng.lognormal(mean=0.0, sigma=0.22, size=self.n_somatic),
-            0.58,
-            1.45,
-        ).astype(np.float32)
-        self._somatic_size = self.rng.uniform(0.84, 1.16, self.n_somatic).astype(np.float32)
-        self.somatic_radius_px = 2.2
-        self.gonidia_radius_px = 12.5
-
-        # Cup-shaped chloroplast local tangent direction (eccentric cup)
-        if self.n_somatic > 0:
-            chloro_raw = self.rng.normal(0.0, 1.0, (self.n_somatic, 3))
-            proj = np.sum(chloro_raw * unit_pts, axis=1, keepdims=True)
-            chloro_tang = chloro_raw - proj * unit_pts
-            cn = np.linalg.norm(chloro_tang, axis=1, keepdims=True)
-            cn[cn < 1e-12] = 1.0
-            self._chloro_offset_local = chloro_tang / cn
-        else:
-            self._chloro_offset_local = np.zeros((0, 3), dtype=np.float64)
-
-        # Eyespot pigment tangent vectors (independent RNG)
-        eye_rng = np.random.default_rng(self.seed + 4242)
-        self._has_eyespot = eye_rng.random(self.n_somatic) < 0.75
-        if self.n_somatic > 0:
-            eye_tang = eye_rng.normal(0.0, 1.0, (self.n_somatic, 3))
-            proj_e = np.sum(eye_tang * unit_pts, axis=1, keepdims=True)
-            eye_tang -= proj_e * unit_pts
-            en = np.linalg.norm(eye_tang, axis=1, keepdims=True)
-            en[en < 1e-12] = 1.0
-            self._eyespot_offset_local = eye_tang / en
-        else:
-            self._eyespot_offset_local = np.zeros((0, 3), dtype=np.float64)
-
-        # Precompute cytoplasmic bridge neighbor edges on the 3D sphere
-        self._bridge_edges = self._build_cytoplasmic_bridges(
-            self._somatic_local, nn_spacing * 1.36
-        )
-
-        # Precompute 3D Spherical Voronoi ECM honeycomb compartment walls
-        self._voronoi_verts_local, self._voronoi_edges, self._voronoi_edge_mid_local = (
-            self._build_voronoi_honeycomb(unit_pts, self.colony_radius * 1.015)
-        )
-        v_rng = np.random.default_rng(self.seed + 6131)
-        self._voronoi_edge_var = v_rng.uniform(
-            0.82, 1.18, len(self._voronoi_edges)
-        ).astype(np.float32)
-
-        # ── 2. Internal daughter colonies / gonidia (3D packed spheroids) ──
-        self._init_daughter_colonies()
-        # Keep backwards-compatible aliases
-        self.n_juvenile = self.n_gonidia
-        self._juvenile_local = self._gonidia_local
-        self._juvenile_radius = self._gonidia_radius
-        self._juvenile_brightness = self.gonidia_brightness
-
-        # ── 3. Sparse, subtle aqueous micro-debris in culture medium ─────
-        deb_rng = np.random.default_rng(self.seed + 9911)
-        n_floaters = 14
-        self._floater_xy = deb_rng.uniform(16.0, world_size - 16.0, (n_floaters, 2))
-        self._floater_z = deb_rng.uniform(-24.0, 24.0, n_floaters)
-        self._floater_r = deb_rng.uniform(0.9, 2.3, n_floaters)
-        self._floater_dark = deb_rng.uniform(0.28, 0.72, n_floaters)
-
-        # ── 4. SLM phototaxis ────────────────────────────────────────────
-        self._current_slm_mask = None
-        self.phototaxis_strength = 0.16
-
-        # ── 5. Optical pipelines & viewport-space 3D renderer ────────────
-        # Clean PSF + subtle vignette per channel; sCMOS read+shot noise is
-        # applied after linear exposure scaling in _finalize_output.
-        self._pipeline = {
-            0: OpticalPipeline(psf_sigma=0.52, vignette=0.06, rng_seed=self.seed + 1000),
-            1: OpticalPipeline(psf_sigma=0.62, vignette=0.06, rng_seed=self.seed + 1001),
-            2: OpticalPipeline(psf_sigma=0.62, vignette=0.06, rng_seed=self.seed + 1002),
-        }
         self._renderer = VolvoxRenderer(seed=self.seed)
         self._noise_rng = np.random.default_rng(self.seed + 8888)
+        self._optics_cache: dict = {}
         self._current_intensity = 1.0
+        # only used when photobleaching is switched on
+        self._pipeline = {m: OpticalPipeline(psf_sigma=0.0, vignette=0.0, rng_seed=self.seed + 1000 + m) for m in (0, 1, 2)}
 
-        # Modular rig optics declarations (3D Volvox transmitted optics + FPbase Chlorophyll/mScarlet3)
         self._default_transmitted_modality = "brightfield"
         self._transmitted_bg_level = 158.0
         self._sample_fluorophores = [
@@ -275,482 +96,291 @@ class VolvoxSim(SimBase):
             SampleFluorophore("ecm", 2, "mScarlet3"),
         ]
 
-        # Compatibility attributes
-        self._cells = []
-        self._chloro_dir_world = self._chloro_offset_local.copy()
-        self._eyespot_dir_world = self._eyespot_offset_local.copy()
-        self._juvenile_world = self._gonidia_local + self.colony_pos
-        self._daughter_emb_world: list[np.ndarray] = []
-        self._voronoi_verts_world = self._voronoi_verts_local + self.colony_pos
-        self._voronoi_mid_world = self._voronoi_edge_mid_local + self.colony_pos
+    # -- The tracked spheroid (starts in the middle of the field) ------------------------
 
-    # ── Geometry precomputation helpers ──────────────────────────────────
+    @property
+    def tracked(self):
+        """The spheroid reported as "the colony"; passes on to a living one when it dies."""
+        for s in self.pond.spheroids:
+            if s.tracked:
+                return s
+        return self.pond.spheroids[0]
 
-    @staticmethod
-    def _build_cytoplasmic_bridges(pts: np.ndarray, max_dist: float) -> np.ndarray:
-        """Build unique undirected nearest-neighbor somatic cell bridge edges."""
-        if len(pts) < 2:
-            return np.zeros((0, 2), dtype=np.int32)
-        tree = cKDTree(pts)
-        pairs = tree.query_pairs(r=max_dist, output_type="ndarray")
-        return pairs.astype(np.int32)
+    @property
+    def colony_pos(self) -> np.ndarray:
+        return self.tracked.pos
 
-    @staticmethod
-    def _build_voronoi_honeycomb(
-        unit_pts: np.ndarray, radius: float
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Compute exact 3D spherical Voronoi polygonal honeycomb walls."""
-        if len(unit_pts) < 4:
-            return (
-                np.zeros((0, 3), dtype=np.float64),
-                np.zeros((0, 2), dtype=np.int32),
-                np.zeros((0, 3), dtype=np.float64),
-            )
-        sv = SphericalVoronoi(unit_pts, radius=1.0)
-        sv.sort_vertices_of_regions()
-        verts = sv.vertices * float(radius)
+    @property
+    def colony_radius(self) -> float:
+        return self.tracked.radius
 
-        edge_set: set[tuple[int, int]] = set()
-        for region in sv.regions:
-            m = len(region)
-            for k in range(m):
-                a = int(region[k])
-                b = int(region[(k + 1) % m])
-                if a > b:
-                    a, b = b, a
-                edge_set.add((a, b))
+    @property
+    def swim_dir(self) -> np.ndarray:
+        return self.tracked.axis
 
-        edges = np.array(sorted(edge_set), dtype=np.int32)
-        mids = 0.5 * (verts[edges[:, 0]] + verts[edges[:, 1]])
-        return verts, edges, mids
-
-    def _init_daughter_colonies(self) -> None:
-        """Place n_gonidia large stippled daughter colonies inside the hollow sphere.
-
-        Daughter colonies are arranged asymmetrically at distinct 3D Z depths
-        (roughly half near the equatorial focal band so default Z=0 immediately
-        reveals crisp embryonic stippling, and half offset axially so Z-focus
-        sweeps bring front and back daughter colonies cleanly into focus).
-        """
-        n = self.n_gonidia
-        R = self.colony_radius
-        if n <= 0:
-            self._gonidia_local = np.zeros((0, 3), dtype=np.float64)
-            self._gonidia_radius = np.zeros(0, dtype=np.float32)
-            self.gonidia_brightness = np.zeros(0, dtype=np.float32)
-            self._daughter_emb_local: list[np.ndarray] = []
-            self._daughter_emb_bright: list[np.ndarray] = []
-            return
-
-        drng = np.random.default_rng(self.seed + 31337)
-        # Radii: ~19% to 25% of parent colony radius (authentic mature V. carteri)
-        radii = drng.uniform(0.195, 0.248, n).astype(np.float32) * R
-        # Sort largest first for clean non-overlapping packing
-        radii = np.sort(radii)[::-1]
-
-        positions = np.zeros((n, 3), dtype=np.float64)
-        # Target Z bands: ~60% near equator (|z| <= 0.10 R), ~40% clearly off-equator
-        # (|z| in [0.24 R, 0.38 R]) so default Z=0 shows vivid depth contrast AND
-        # Z-sweeping brings anterior & posterior daughters into crisp focus.
-        n_eq = max(1, int(np.ceil(n * 0.60)))
-        z_targets = np.zeros(n, dtype=np.float64)
-        for i in range(n):
-            if i < n_eq:
-                z_targets[i] = drng.uniform(-0.08, 0.08) * R
-            else:
-                sign = 1.0 if ((i - n_eq) % 2 == 0) else -1.0
-                z_targets[i] = sign * drng.uniform(0.24, 0.36) * R
-
-        # Base angular spacing around the equatorial ring + well-separated off-equator
-        # daughters so all 6 daughters read cleanly without stacking in XY at t=0.
-        base_az = drng.uniform(0.0, 2.0 * np.pi)
-        for i in range(n):
-            ri = float(radii[i])
-            max_radial = R * 0.84 - ri
-            placed = False
-            best_cand = None
-            best_clearance = -1e9
-            for attempt in range(180):
-                if i < n_eq:
-                    ang = base_az + (2.0 * np.pi * i / max(1, n_eq)) + drng.uniform(-0.34, 0.34)
-                    r_xy = drng.uniform(0.44, 0.56) * R
-                else:
-                    ang = base_az + (2.0 * np.pi * (i - n_eq + 0.5) / max(1, n - n_eq)) + drng.uniform(-0.45, 0.45)
-                    r_xy = drng.uniform(0.24, 0.46) * R
-                z_val = z_targets[i] + (0.0 if attempt < 60 else drng.uniform(-0.07, 0.07) * R)
-                cand = np.array([r_xy * np.cos(ang), r_xy * np.sin(ang), z_val], dtype=np.float64)
-                cnorm = float(np.linalg.norm(cand))
-                if cnorm > max_radial:
-                    cand *= max_radial / (cnorm + 1e-12)
-                # Enforce BOTH 3D non-overlap and clean 2D projected XY separation
-                ok = True
-                min_3d = 1e9
-                min_xy = 1e9
-                min_gap = 0.07 * R if attempt < 90 else 0.02 * R
-                xy_factor = 0.82 if attempt < 90 else 0.65
-                for k in range(i):
-                    d3 = float(np.linalg.norm(cand - positions[k])) - (ri + float(radii[k]))
-                    d2 = float(np.hypot(cand[0] - positions[k, 0], cand[1] - positions[k, 1])) - xy_factor * (ri + float(radii[k]))
-                    min_3d = min(min_3d, d3)
-                    min_xy = min(min_xy, d2)
-                    if d3 < min_gap or d2 < 0.0:
-                        ok = False
-                        break
-                score = min(min_3d, min_xy)
-                if score > best_clearance:
-                    best_clearance = score
-                    best_cand = cand
-                if ok:
-                    positions[i] = cand
-                    placed = True
-                    break
-            if not placed:
-                positions[i] = best_cand if best_cand is not None else cand
-
-        self._gonidia_local = positions
-        self._gonidia_radius = radii
-        self.gonidia_brightness = drng.uniform(0.92, 1.12, n).astype(np.float32)
-
-        # Dense miniature 3D embryonic somatic-cell lattices inside each daughter sphere
-        self._daughter_emb_local = []
-        self._daughter_emb_bright = []
-        for i in range(n):
-            ri = float(radii[i])
-            n_emb = int(np.clip(round(170 * (ri / (0.22 * R)) ** 1.35), 125, 210))
-            emb_pts = _fibonacci_sphere(n_emb, ri * 0.91)
-            emb_nn = 2.0 * ri * 0.91 / np.sqrt(max(1, n_emb))
-            emb_jit = drng.normal(0.0, emb_nn * 0.14, emb_pts.shape)
-            emb_p = emb_pts + emb_jit
-            en = np.linalg.norm(emb_p, axis=1, keepdims=True)
-            en[en < 1e-12] = 1.0
-            emb_local = emb_p / en * (ri * 0.91)
-            self._daughter_emb_local.append(emb_local)
-            self._daughter_emb_bright.append(
-                drng.uniform(0.75, 1.25, n_emb).astype(np.float32)
-            )
-
-    # ── Physics & Dynamics ───────────────────────────────────────────────
+    # -- Time ---------------------------------------------------------------------------
 
     def _temp_speed_factor(self) -> float:
-        """Temperature-dependent speed factor for Volvox (green alga).
-
-        Optimal at ~25 C. Q10 ~ 1.5 for flagellar beating.
-        Cold slows, heat above 35 C causes stress.
-        """
+        """Flagella and growth slow down in the cold and fail above ~35 C."""
         temp = self._get_temperature()
         if temp <= 25.0:
-            return self._temp_q10_factor(
-                q10=1.5, t_ref=25.0, cold_cutoff=8.0, heat_cutoff=None, temp=temp
-            )
-        if temp <= 35.0:
-            return 1.0 - 0.04 * (temp - 25.0)
-        return max(0.05, 0.6 - 0.15 * (temp - 35.0))
+            return self._temp_q10_factor(q10=1.9, t_ref=25.0, cold_cutoff=8.0, heat_cutoff=None, temp=temp)
+        if temp <= 32.0:
+            return 1.0 + 0.03 * (temp - 25.0)
+        return max(0.02, 1.21 - 0.16 * (temp - 32.0))
 
-    def step(self, dt: float = 1.0):
-        """Advance colony 3D rolling and swimming dynamics smoothly by dt."""
-        self._accumulate_z_drift(dt)
-
+    def step(self, dt: float = 1.0) -> None:
+        """Advance swimming, contacts and the life cycle by ``dt`` seconds."""
         dt = float(dt)
-        sqrt_dt = float(np.sqrt(max(dt, 1e-9)))
-        temp_factor = self._temp_speed_factor()
+        if dt <= 0.0:
+            return
+        self._accumulate_z_drift(dt)
+        self._advance(dt)
 
-        # 1) Smooth persistent angular wander on swimming heading
-        d_theta = float(self.rng.normal(0.0, self._heading_noise * sqrt_dt))
-        R_yaw = _rotation_matrix(np.array([0.0, 0.0, 1.0]), d_theta)
-        self.swim_dir = R_yaw @ self.swim_dir
-        self.swim_dir[2] = 0.0
-        sn = float(np.linalg.norm(self.swim_dir))
-        if sn > 1e-12:
-            self.swim_dir /= sn
+    def fast_forward(self, lag: float) -> None:
+        """Catch up an unobserved well: long gaps are simulated coarsely, at most 150 s of them."""
+        self._advance(min(float(lag), 150.0), max_h=0.25)
+        self._time += max(0.0, float(lag) - 150.0)
 
-        # 2) True 3D unit-quaternion spherical rolling around swimming axis
-        # (authentic helical Volvox carteri roll with zero floating-point drift)
-        d_angle = self.rotation_speed * dt * temp_factor
-        self.rotation_angle = (self.rotation_angle + d_angle) % (2.0 * np.pi)
-        roll_axis = np.array([
-            self.swim_dir[0] * 0.88 - self.swim_dir[1] * 0.25,
-            self.swim_dir[1] * 0.88 + self.swim_dir[0] * 0.25,
-            0.35,
-        ], dtype=np.float64)
-        roll_axis /= float(np.linalg.norm(roll_axis)) + 1e-12
-        self.colony_axis = roll_axis
-        self._quat = _quat_mul(_quat_from_axis_angle(roll_axis, d_angle), self._quat)
-        self._rot_mat = _quat_to_matrix(self._quat)
-
-        # 3) Smooth forward propulsion + gentle Brownian drift (scales with sqrt(dt))
-        self.colony_pos[:2] += self.swim_dir[:2] * self.swim_speed * dt * temp_factor
-        self.colony_pos[:2] += self.rng.normal(0.0, self.brownian_noise * sqrt_dt, 2)
-
-        # 4) Soft reflection at physical well boundary (or world box)
-        r = self.colony_radius
-        wb = getattr(self, "_well_boundary", None)
-        if wb is not None:
-            px, py, hit, nx, ny = wb.confine_points(
-                self.colony_pos[0], self.colony_pos[1], margin=r + 4.0
-            )
-            if hit:
-                self.colony_pos[0] = float(px)
-                self.colony_pos[1] = float(py)
-                vn = float(self.swim_dir[0]) * float(nx) + float(self.swim_dir[1]) * float(ny)
-                if vn > 0.0:
-                    self.swim_dir[0] -= 2.0 * vn * float(nx)
-                    self.swim_dir[1] -= 2.0 * vn * float(ny)
-                jitter = float(self.rng.uniform(-0.24, 0.24))
-                self.swim_dir = _rotation_matrix(np.array([0.0, 0.0, 1.0]), jitter) @ self.swim_dir
-                self.swim_dir[2] = 0.0
-                self.swim_dir /= float(np.linalg.norm(self.swim_dir)) + 1e-12
-        for axis in (0, 1):
-            lim = self.width if axis == 0 else self.height
-            if self.colony_pos[axis] < r:
-                self.colony_pos[axis] = r
-                self.swim_dir[axis] = abs(self.swim_dir[axis])
-                jitter = float(self.rng.uniform(-0.24, 0.24))
-                self.swim_dir = _rotation_matrix(np.array([0.0, 0.0, 1.0]), jitter) @ self.swim_dir
-                self.swim_dir /= float(np.linalg.norm(self.swim_dir)) + 1e-12
-            elif self.colony_pos[axis] > lim - r:
-                self.colony_pos[axis] = lim - r
-                self.swim_dir[axis] = -abs(self.swim_dir[axis])
-                jitter = float(self.rng.uniform(-0.24, 0.24))
-                self.swim_dir = _rotation_matrix(np.array([0.0, 0.0, 1.0]), jitter) @ self.swim_dir
-                self.swim_dir /= float(np.linalg.norm(self.swim_dir)) + 1e-12
-
+    def _advance(self, dt: float, max_h: float = 0.1) -> None:
+        activity = self._temp_speed_factor()
+        self.pond.step(dt, activity, min(activity, 1.3), max_h)
+        self.rotation_angle = (self.rotation_angle + self.rotation_speed * self.pond.activity * dt) % (2 * math.pi)
         self._time += dt
 
     def set_well_boundary(self, boundary) -> None:
-        """Attach a physical PlateSpec well boundary and confine colony position."""
+        """Confine the pond to a well: walls instead of the periodic pond."""
         self._well_boundary = boundary
         if boundary is None:
             return
-        px, py, _, _, _ = boundary.confine_points(
-            self.colony_pos[0], self.colony_pos[1], margin=self.colony_radius + 4.0
-        )
-        self.colony_pos[0] = float(px)
-        self.colony_pos[1] = float(py)
+        self.pond.enclose(boundary)
 
-    def step_autonomous(self, dt: float = 1.0):
-        """Background dynamics — applies cached SLM phototaxis then steps."""
-        if self._current_slm_mask is not None and np.any(self._current_slm_mask):
-            self._apply_phototaxis(scale=float(dt))
-        self.step(dt)
+    def reset(self, seed: int | None = None) -> None:
+        self.__init__(n_somatic=self.n_somatic, n_gonidia=self.n_gonidia, colony_radius=self.pond.radius,
+                      world_size=self.width, viewport_width=self.viewport_width, viewport_height=self.viewport_height,
+                      seed=self.seed if seed is None else seed, swim_speed=self.swim_speed,
+                      rotation_speed=self.rotation_speed, fixed_dt=self.fixed_dt)
 
-    def _viewport_geometry(self) -> tuple[tuple[float, float], float, tuple[int, int]]:
-        """Return ((center_x, center_y), px_per_world, (out_h, out_w))."""
-        out_w, out_h = self.viewport_width, self.viewport_height
-        fov_world = float(self._FOV_MAP.get(self.current_objectiv, min(512, self.width)))
-        scale = out_w / fov_world
-        center_x = float(self.camera_offset[0] + self._drift_accumulator[0]) + out_w * 0.5
-        center_y = float(self.camera_offset[1] + self._drift_accumulator[1]) + out_h * 0.5
-        return (center_x, center_y), scale, (out_h, out_w)
+    # -- Light patterns -----------------------------------------------------------------
 
-    def _apply_phototaxis(self, scale: float = 1.0):
-        """Steer colony smoothly toward the centroid of SLM illumination."""
-        mask = self._current_slm_mask
-        ys, xs = np.where(mask)
-        if len(xs) == 0:
-            return
+    def _handle_mask(self, mask: np.ndarray) -> None:
+        """Light pattern projected through the objective: Volvox swims towards it.
 
-        (center_x, center_y), px_per_world, (vh, vw) = self._viewport_geometry()
-        light_cx = center_x + (float(np.mean(xs)) - vw * 0.5) / px_per_world
-        light_cy = center_y + (float(np.mean(ys)) - vh * 0.5) / px_per_world
-
-        dx = light_cx - self.colony_pos[0]
-        dy = light_cy - self.colony_pos[1]
-        dist = float(np.hypot(dx, dy))
-        if dist < 1.0:
-            return
-
-        target_dir = np.array([dx / dist, dy / dist, 0.0], dtype=np.float64)
-        cross = np.cross(self.swim_dir, target_dir)
-        sin_angle = float(np.linalg.norm(cross))
-        if sin_angle > 0.005:
-            max_steer = self.phototaxis_strength * float(scale)
-            dot = float(np.clip(np.dot(self.swim_dir, target_dir), -1.0, 1.0))
-            full_angle = float(np.arccos(dot))
-            steer_angle = min(max_steer, full_angle)
-            steer_axis = cross / sin_angle
-            self.swim_dir = _rotation_matrix(steer_axis, steer_angle) @ self.swim_dir
-            self.swim_dir[2] = 0.0
-            self.swim_dir /= float(np.linalg.norm(self.swim_dir)) + 1e-12
-
-    # ── 3D World Projection (with RotationStage composition) ─────────────
-
-    def _get_world_positions(self) -> tuple[np.ndarray, np.ndarray]:
-        """Compute current 3D world positions of all cells, daughters, and ECM lattice.
-
-        Composes the active RotationStage device angle (about world Y) with
-        the colony's 3D orientation so a stage twist genuinely re-projects
-        which somatic cells and daughter colonies sit front vs back.
-        Identity at stage_angle == 0 short-circuits for exact byte-equivalence.
+        The device layer calls this with the pattern in world coordinates when it is set, and with
+        the camera-shaped pattern on every snap; the latter is what counts.
         """
-        stage_angle = self._active_rotation_angle_rad()
-        if abs(stage_angle) > 1e-6:
-            R_stage = _rotation_matrix(np.array([0.0, 1.0, 0.0]), stage_angle)
-            R = R_stage @ self._rot_mat
-        else:
-            R = self._rot_mat
+        bridge = getattr(self, "_rig_bridge", None)
+        if bridge is not None and getattr(bridge, "_current_slm_mask", None) is not None:
+            mask = bridge._current_slm_mask
+        mask = np.asarray(mask)
+        if mask.ndim == 3:
+            mask = mask.max(axis=2)
+        if not mask.any():
+            self.pond.light_target, self._light_mask = 0.0, None
+            return
+        view = (*self._camera_center(), self._scale())
+        if mask is self._light_mask and view == self._light_view:
+            return
+        self._light_mask, self._light_view = mask, view
+        level = mask.astype(np.float32)
+        level /= max(1.0, float(level.max()))
+        g = cv2.resize(level, (LIGHT_GRID, LIGHT_GRID), interpolation=cv2.INTER_AREA)
+        ys, xs = np.nonzero(g > 0.01)
+        cx, cy, scale = view
+        step = self.viewport_width / scale / LIGHT_GRID
+        self.pond.light_points = np.column_stack([cx + (xs + 0.5 - LIGHT_GRID / 2) * step,
+                                                  cy + (ys + 0.5 - LIGHT_GRID / 2) * step, g[ys, xs]])
+        self.pond.light_cell = step * step
+        self.pond.light_target = 1.0
 
-        RT = R.T
-        pos = self.colony_pos
+    # -- Camera geometry ----------------------------------------------------------------
 
-        somatic_world = self._somatic_local @ RT + pos
-        gonidia_world = self._gonidia_local @ RT + pos
-        self._juvenile_world = gonidia_world
+    def _scale(self) -> float:
+        return self.viewport_width / float(self._FOV_MAP.get(self.current_objectiv, 512))
 
-        # Co-rotate chloroplast cup & eyespot directions
-        self._chloro_dir_world = self._chloro_offset_local @ RT
-        self._eyespot_dir_world = self._eyespot_offset_local @ RT
+    def _camera_center(self) -> tuple[float, float]:
+        return (float(self.camera_offset[0] + self._drift_accumulator[0]) + self.viewport_width * 0.5,
+                float(self.camera_offset[1] + self._drift_accumulator[1]) + self.viewport_height * 0.5)
 
-        # Co-rotate embryonic somatic lattices inside each daughter colony
-        self._daughter_emb_world = [
-            emb_local @ RT + gonidia_world[i]
-            for i, emb_local in enumerate(self._daughter_emb_local)
-        ]
+    def _view(self) -> View:
+        angle = self._active_rotation_angle_rad()
+        stage = rotation(np.array([0.0, angle, 0.0])) if abs(angle) > 1e-6 else None
+        objective = self.current_objectiv if self.current_objectiv in OBJECTIVES else 10
+        return View(*self._camera_center(), self._scale(), self.viewport_height, self.viewport_width,
+                    objective, self.focal_plane - self.tissue_z, stage)
 
-        # Co-rotate 3D Voronoi ECM honeycomb vertices & edge midpoints
-        if len(self._voronoi_verts_local) > 0:
-            self._voronoi_verts_world = self._voronoi_verts_local @ RT + pos
-            self._voronoi_mid_world = self._voronoi_edge_mid_local @ RT + pos
-
-        return somatic_world, gonidia_world
-
-    # ── SimBase rendering & optics hooks ─────────────────────────────────
-
-    def _apply_sample_rotation(self, img: np.ndarray) -> np.ndarray:
-        """No-op — RotationStage is composed directly in 3D _get_world_positions."""
-        return img
-
-    def _render_transmitted_fields(self):
-        """Return viewport-space 3D physical OpticalPathField for unified condenser optics."""
-        somatic_world, gonidia_world = self._get_world_positions()
-        center_xy, scale, shape = self._viewport_geometry()
-        return self._renderer.render_transmitted_fields(
-            self, somatic_world, gonidia_world, self._daughter_emb_world,
-            center_xy, scale, shape,
-        )
-
-    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
-        """Render clean float32 viewport photon field without sCMOS noise or pedestal."""
-        somatic_world, gonidia_world = self._get_world_positions()
-        center_xy, scale, shape = self._viewport_geometry()
-        if mode_id == 2:
-            raw = self._renderer.render_pherophorin(
-                self, somatic_world, gonidia_world,
-                self._voronoi_verts_world, self._voronoi_mid_world,
-                center_xy, scale, shape,
-            )
-        else:
-            raw = self._renderer.render_chlorophyll(
-                self, somatic_world, gonidia_world, self._daughter_emb_world,
-                center_xy, scale, shape,
-            )
-        return raw.astype(np.float32, copy=False)
-
-    def _spectral_state_key(self) -> tuple:
-        return (
-            round(float(getattr(self, "_time", 0.0)), 6),
-            round(float(self.focal_plane - self.tissue_z), 4),
-            round(float(self.rotation_angle), 5),
-            round(float(self._active_rotation_angle_rad()), 5),
-            tuple(np.round(self.camera_offset, 3)),
-            int(self.current_objectiv),
-        )
-
-    def _effective_modular_defocus_um(self) -> float:
-        """Volvox renders per-cell 3D Z-defocus internally (no extra modular blur)."""
-        return 0.0
-
-    def _render_frame(self) -> np.ndarray:
-        """Render current channel directly at viewport resolution (H, W) uint8."""
-        somatic_world, gonidia_world = self._get_world_positions()
-        center_xy, scale, shape = self._viewport_geometry()
-
-        if self.mode == 0:
-            return self._renderer.render_brightfield(
-                self, somatic_world, gonidia_world, self._daughter_emb_world,
-                center_xy, scale, shape,
-            )
-        if self.mode == 2:
-            return self._renderer.render_pherophorin(
-                self, somatic_world, gonidia_world,
-                self._voronoi_verts_world, self._voronoi_mid_world,
-                center_xy, scale, shape,
-            )
-        return self._renderer.render_chlorophyll(
-            self, somatic_world, gonidia_world, self._daughter_emb_world,
-            center_xy, scale, shape,
-        )
+    # -- Rendering ----------------------------------------------------------------------
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
-        return self._render_frame()
+        """Photon image (float32, viewport size) before exposure and camera noise."""
+        view = self._view()
+        light, dust = self._illumination(view)
+        if mode == 0:
+            log = self._renderer.transmitted(self, view)
+            # stray light keeps even an embryo from being black
+            img = 203.0 * light * dust * (0.955 * np.exp(log) + 0.045)
+            if self._light_mask is not None:
+                img *= 1.0 + 0.05 * self.pond.light_level * self._pattern_glow()
+            return img
+        return self._fluorescence(mode, view) * (0.35 + 0.65 * light)
+
+    def _fluorescence(self, mode: int, view: View) -> np.ndarray:
+        if mode == 2:
+            raw = self._renderer.pherophorin(self, view)
+            gain, haze = 165.0, 5.0
+        else:
+            raw = self._renderer.chlorophyll(self, view)
+            gain, haze = {10: 110.0, 20: 150.0, 40: 185.0}.get(view.objective, 230.0), 3.0
+        # light scattered in the thick sample and in the optics: a broad veil around bright things
+        h, w = raw.shape
+        small = cv2.resize(raw, (w // 8, h // 8), interpolation=cv2.INTER_AREA)
+        veil = cv2.resize(cv2.GaussianBlur(small, (0, 0), 6.0), (w, h), interpolation=cv2.INTER_LINEAR)
+        img = gain * (raw + 0.10 * veil) + haze
+        return 244.0 * (1.0 - np.exp(-img / 244.0)) if mode == 1 else np.minimum(img, 250.0 - 60.0 * np.exp(-img / 90.0))
+
+    def _illumination(self, view: View) -> tuple[np.ndarray, np.ndarray]:
+        """Uneven lamp light and the dust on the optics; both belong to the microscope, not to the sample."""
+        key = (view.h, view.w, view.objective)
+        if key not in self._optics_cache:
+            rng = np.random.default_rng(self.seed + 515 + view.objective)
+            y, x = np.mgrid[: view.h, : view.w].astype(np.float32)
+            x, y = x / view.w - 0.5, y / view.h - 0.5
+            a, b = rng.uniform(-0.05, 0.05, 2)
+            light = 1.0 - 0.32 * ((x - a) ** 2 + (y - b) ** 2) + 0.05 * (a * x + b * y) / 0.05 * 0.7
+            blotch = cv2.resize(rng.normal(0, 1, (5, 5)).astype(np.float32), (view.w, view.h), interpolation=cv2.INTER_CUBIC)
+            light *= 1.0 + 0.008 * blotch
+            dust = np.zeros((view.h, view.w), np.float32)
+            for _ in range(int(rng.integers(3, 6))):
+                # specks on the camera window and lenses, far out of focus: pale discs with rings
+                cx, cy, r = rng.uniform(-0.5, 0.5), rng.uniform(-0.5, 0.5), rng.uniform(0.008, 0.032)
+                d = np.hypot((x - cx) * (1 + rng.uniform(-0.12, 0.12)), y - cy) / r
+                rim = np.exp(-0.5 * ((d - 0.92) / 0.13) ** 2) - 0.6 * np.exp(-0.5 * ((d - 1.25) / 0.14) ** 2)
+                dust -= rng.uniform(0.006, 0.026) * (rim + 0.45 / (1 + np.exp(np.minimum((d - 0.85) * 14, 40))))
+            for _ in range(int(rng.integers(3, 7))):
+                cx, cy = rng.uniform(-0.5, 0.5, 2)
+                d2 = ((x - cx) ** 2 + (y - cy) ** 2) * view.w ** 2
+                dust -= rng.uniform(0.03, 0.09) * np.exp(-d2 / rng.uniform(3.0, 14.0))
+            self._optics_cache[key] = (light, 1.0 + dust)
+        return self._optics_cache[key]
+
+    def _pattern_glow(self) -> np.ndarray:
+        m = self._light_mask.astype(np.float32)
+        m = cv2.resize(m / max(1.0, float(m.max())), (64, 64), interpolation=cv2.INTER_AREA)
+        return cv2.resize(cv2.GaussianBlur(m, (0, 0), 1.2), (self.viewport_width, self.viewport_height), interpolation=cv2.INTER_LINEAR)
 
     def _crop_fov(self, full: np.ndarray) -> np.ndarray:
-        """Pass viewport-sized renders through without redundant crop/resize."""
-        if full.shape[0] == self.viewport_height and full.shape[1] == self.viewport_width:
-            return full
-        return cv2.resize(full, (self.viewport_width, self.viewport_height))
+        return full                                     # rendered at viewport size
 
     def _apply_defocus(self, img: np.ndarray) -> np.ndarray:
-        """No-op — Volvox handles per-cell & per-daughter 3D Z-defocus internally."""
-        return img
+        return img                                      # every cell carries its own defocus
 
-    def _apply_exposure(
-        self, viewport: np.ndarray, exposure: float, intensity: float
-    ) -> np.ndarray:
-        """True linear camera exposure & illumination scaling: (exposure/50) * intensity."""
+    def _apply_sample_rotation(self, img: np.ndarray) -> np.ndarray:
+        return img                                      # RotationStage turns the spheroids in 3D
+
+    def _apply_pipeline(self, viewport: np.ndarray, exposure: float) -> np.ndarray:
+        pipe = self._pipeline[self.mode]
+        if self.mode > 0 and (self._photobleach_rate > 0.0 or pipe.photobleach_rate > 0.0 or self._modality_active()):
+            u8 = np.clip(viewport, 0.0, 255.0).astype(np.uint8)
+            return super()._apply_pipeline(u8, exposure).astype(np.float32)
+        return viewport
+
+    def _modality_active(self) -> bool:
+        return any(d in self.state_devices for d in ("Modality", "DeformableMirror", "STEDDepletion"))
+
+    def _apply_exposure(self, viewport: np.ndarray, exposure: float, intensity: float) -> np.ndarray:
         self._current_intensity = float(intensity)
-        scale = max(0.0, (float(exposure) / 50.0) * float(intensity))
-        return np.clip(viewport.astype(np.float32) * scale, 0.0, 255.0)
+        return viewport * np.float32(max(0.0, exposure / 50.0 * intensity))
 
     def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
-        """Apply realistic sCMOS read+shot noise & subtle hot pixels -> grayscale uint8."""
-        gray = viewport if viewport.ndim == 2 else cv2.cvtColor(viewport, cv2.COLOR_BGR2GRAY)
-        f = gray.astype(np.float32)
-        exp_ratio = float(getattr(self, "_current_exposure", 50.0)) / 50.0
-        illum = float(getattr(self, "_current_intensity", 1.0))
-
-        if self.mode == 0:
-            # Clean transmitted-light sCMOS noise (no harsh static grain)
-            read_std = 0.85
-            photon_k = 0.09
-        else:
-            # Scientific fluorescence sCMOS readout with clean dark read-noise floor
-            read_std = 1.45
-            photon_k = 0.28
-            if illum > 0.0:
-                idx, amp = self._renderer.get_hot_pixels(f.shape)
-                f.reshape(-1)[idx] += amp * max(exp_ratio, 0.05)
-                f += 4.2  # authentic sCMOS black-level pedestal (zero clipped voids)
-            else:
-                f += 1.5  # dark-frame camera baseline when illumination is off
-
+        """sCMOS camera: offset, photon noise, read noise and a slight fixed pattern."""
+        f = np.asarray(viewport, np.float32)
+        key = ("camera", f.shape)
+        if key not in self._optics_cache:
+            rng = np.random.default_rng(self.seed + 99)
+            gain = 1.0 + rng.normal(0, 0.004, f.shape) + rng.normal(0, 0.0015, (1, f.shape[1]))
+            offset = 3.2 + rng.normal(0, 0.25, f.shape) + rng.normal(0, 0.18, (1, f.shape[1]))
+            hot = rng.choice(f.size, int(1.2e-4 * f.size), replace=False)
+            offset.ravel()[hot] += rng.uniform(4, 16, hot.size)
+            self._optics_cache[key] = (gain.astype(np.float32), offset.astype(np.float32))
+        gain, offset = self._optics_cache[key]
+        read, shot = (1.1, 0.020) if self.mode == 0 else (1.3, 0.10)
         noise = self._noise_rng.standard_normal(f.shape, dtype=np.float32)
-        f += noise * (read_std + photon_k * np.sqrt(np.maximum(f, 0.0)))
-        return np.clip(f, 0.0, 255.0).astype(np.uint8)
+        out = f * gain + offset + noise * np.sqrt(read * read + shot * np.maximum(f, 0.0))
+        return np.clip(out + 0.5, 0.0, 255.0).astype(np.uint8)
 
-    def _handle_mask(self, mask: np.ndarray):
-        """Cache SLM mask for phototaxis steering."""
-        self._current_slm_mask = mask
+    # -- Modular rig ---------------------------------------------------------------------
 
-    def _auto_step_tick(self):
-        """Apply phototaxis response before the physics step."""
-        if self._current_slm_mask is not None and np.any(self._current_slm_mask):
-            self._apply_phototaxis(scale=1.0)
-        super()._auto_step_tick()
+    def _render_transmitted_fields(self):
+        view = self._view()
+        opd, absorb, scatter = self._renderer.paths(self, view)
+        return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=view.scale)
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        return self._fluorescence(mode_id, self._view()).astype(np.float32)
+
+    def _spectral_state_key(self) -> tuple:
+        return (round(self._time, 6), round(float(self.focal_plane - self.tissue_z), 4),
+                round(float(self._active_rotation_angle_rad()), 5), tuple(np.round(self.camera_offset, 3)),
+                int(self.current_objectiv))
+
+    def _effective_modular_defocus_um(self) -> float:
+        return 0.0                                      # defocus is part of the rendered fields
+
+    # -- Ground truth --------------------------------------------------------------------
+
+    def get_colonies(self) -> list[dict]:
+        """Every spheroid of the pond near its position closest to the camera (world px, um)."""
+        cx, cy = self._camera_center()
+        p = self.pond.period
+        out = []
+        for s in self.pond.spheroids:
+            x, y = float(s.pos[0]), float(s.pos[1])
+            if p:
+                x, y = x - p * round((x - cx) / p), y - p * round((y - cy) / p)
+            half = 0.5 * self.viewport_width / self._scale() + s.radius
+            out.append({
+                "id": s.uid, "x": round(x, 1), "y": round(y, 1), "z": round(float(s.pos[2]), 1),
+                "radius": round(s.radius, 1), "stage": s.stage, "age": round(s.age, 3),
+                "n_juveniles": int(s.brood.inside.sum()), "n_somatic": len(s.template.cells),
+                "swim_direction": [round(float(v), 3) for v in s.axis],
+                "in_view": bool(abs(x - cx) < half and abs(y - cy) < half and s.visibility > 0.05),
+                "tracked": bool(s.tracked),
+            })
+        return out
+
+    def get_label_image(self) -> np.ndarray:
+        """Instance labels (id + 1, 0 = background) of the spheroids in the current field of view."""
+        view = self._view()
+        labels = np.zeros((view.h, view.w), np.int32)
+        sil = np.zeros(N_SIL)
+        a = np.arange(N_SIL) * 2 * np.pi / N_SIL
+        ring = np.column_stack([np.cos(a), np.sin(a)])
+        for s in sorted(self.pond.spheroids, key=lambda s: s.pos[2]):
+            if s.visibility < 0.3:
+                continue
+            for x, y in view.images(s.pos, s.radius + 5.0, self.pond.period):
+                dents = s.contacts.copy()
+                if len(dents):
+                    dents[:, :3] = view.rotate(dents[:, :3].T).T
+                silhouette(s.radius, s.harm, view.rotate(s.frame), dents, GEL, sil)
+                pts = (ring * sil[:, None] + [x - view.cx, y - view.cy]) * view.scale + [view.w / 2, view.h / 2]
+                cv2.fillPoly(labels, [np.round(pts * 16).astype(np.int32)], s.uid + 1, shift=4)
+        return labels
 
     def get_ground_truth(self) -> dict:
-        """Return current colony state for grading."""
-        self._get_world_positions()
+        """State of the tracked spheroid plus a list of all spheroids (``colonies``)."""
+        s = self.tracked
         return {
-            "colony_x": round(float(self.colony_pos[0]), 1),
-            "colony_y": round(float(self.colony_pos[1]), 1),
-            "colony_z": round(float(self.colony_pos[2]), 1),
-            "colony_radius": self.colony_radius,
-            "n_somatic": self.n_somatic,
-            "n_gonidia": self.n_gonidia,
+            "colony_x": round(float(s.pos[0]), 1),
+            "colony_y": round(float(s.pos[1]), 1),
+            "colony_z": round(float(s.pos[2]), 1),
+            "colony_radius": round(s.radius, 1),
+            "colony_id": s.uid,
+            "stage": s.stage,
+            "n_somatic": len(s.template.cells),
+            "n_gonidia": int(s.brood.inside.sum()),
             "rotation_angle": round(float(self.rotation_angle), 3),
-            "swim_direction": [
-                round(float(self.swim_dir[0]), 3),
-                round(float(self.swim_dir[1]), 3),
-            ],
+            "swim_direction": [round(float(s.axis[0]), 3), round(float(s.axis[1]), 3)],
             "time": round(float(self._time), 1),
+            "colonies": self.get_colonies(),
         }

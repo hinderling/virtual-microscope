@@ -35,7 +35,7 @@ from virtual_microscope.backends.volvox.sim import VolvoxSim
 from virtual_microscope._init_standard import load_cfg
 
 
-def create_sim(n_somatic=300, n_gonidia=6, colony_radius=60.0, swim_speed=3.0, rotation_speed=0.15, seed=42, internal_scale=1) -> VolvoxSim:
+def create_sim(n_somatic=900, n_gonidia=6, colony_radius=70.0, swim_speed=8.0, rotation_speed=0.30, seed=42, internal_scale=1) -> VolvoxSim:
     """Create a Volvox carteri 3D simulation."""
     return VolvoxSim(
         n_somatic=n_somatic,
@@ -51,7 +51,7 @@ def create_sim(n_somatic=300, n_gonidia=6, colony_radius=60.0, swim_speed=3.0, r
     )
 
 
-def setup_volvox(n_somatic=300, n_gonidia=6, colony_radius=60.0, swim_speed=3.0, rotation_speed=0.15, seed=42, internal_scale=1):
+def setup_volvox(n_somatic=900, n_gonidia=6, colony_radius=70.0, swim_speed=8.0, rotation_speed=0.30, seed=42, internal_scale=1):
     """Programmatic setup — .cfg is single source of truth for devices/channels."""
     sim = create_sim(n_somatic=n_somatic, n_gonidia=n_gonidia, colony_radius=colony_radius, swim_speed=swim_speed, rotation_speed=rotation_speed, seed=seed, internal_scale=internal_scale)
     core = load_cfg(sim, Path(__file__).parent / "volvox.cfg")

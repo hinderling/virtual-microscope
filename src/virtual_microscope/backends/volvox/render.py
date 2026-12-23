@@ -1,1340 +1,644 @@
-"""Fast viewport-space 3D optical renderer for Volvox carteri microscopy.
+"""Draws the pond as the camera sees it: one state, every contrast.
 
-Renders three physically grounded microscopy channels directly at viewport
-resolution (e.g. 512x512) using vectorized subpixel bilinear splatting,
-depth-binned 3D Z-sectioning, and fast power-of-two pyramid Gaussian blur:
+The scene is projected cell by cell.  Every visible somatic cell, blastomere and grain becomes a row
+``x, y, height above focus, axis, size, amplitude, variant`` (:func:`place_cells`), and the rows
+are stamped with the through-focus sprites of :mod:`optics`.  What is not a cell is added on top: the
+glassy outline of the matrix, the flagella, and in the pherophorin channel the walls of the
+matrix compartments.
 
-  - Mode 0 (Brightfield / DIC):
-      Luminous, clean aqueous culture-medium background with subtle uneven
-      Koehler illumination and sparse out-of-focus micro-debris; glassy
-      translucent hollow gelatinous ECM spheroid with delicate refractive
-      hyaline outer meniscus; ~300 3D-projected biflagellate somatic cells
-      (razor-sharp dark pear-shaped equatorial cells with faint cytoplasmic
-      bridges and delicate radial flagella + softly defocused front/back
-      hemisphere cells); and dense, richly stippled internal daughter
-      colonies (gonidia / juvenile spheroids) suspended at distinct 3D Z
-      depths with true per-daughter Z-defocus and embryonic cell stippling.
-
-  - Mode 1 (Chlorophyll Autofluorescence):
-      Individual glowing cup-shaped somatic chloroplasts arrayed around the
-      3D sphere with energy-conserving 3D PSF defocus (crisp bright
-      equatorial ring of distinct cup-shaped dots + softly defocused dim
-      front/back hemisphere spots) plus intensely glowing, granularly
-      stippled internal daughter colonies and authentic widefield bloom.
-
-  - Mode 2 (Pherophorin ECM / PhII:YFP):
-      Delicate glowing outer ECM boundary shell with true 3D spherical
-      limb-brightening and Z-sectioning, a crisp 3D spherical Voronoi
-      honeycomb compartment lattice encasing every somatic cell, and
-      nested glowing daughter-colony ECM envelopes.
+* transmitted light: everything adds in ``log(I/I0)``;
+* chlorophyll: chloroplasts, gonidia, embryos and the green part of the debris;
+* pherophorin: compartment walls (bubble-like, touching their neighbours halfway and leaving
+  gaps at the corners), the boundary zone and the envelopes of the gonidia;
+* optical path / absorption maps for the condensers of the modular rig.
 """
 
 from __future__ import annotations
 
+import math
+
 import cv2
 import numpy as np
+from numba import njit
+
+from virtual_microscope.backends.volvox import pond as life
+from virtual_microscope.backends.volvox.lattice import inversion_profile
+from virtual_microscope.backends.volvox.optics import (
+    CELL_RADIUS, OBJECTIVES, collapse, get_bank, new_accumulators, stamp_cells, LEVELS,
+)
+
+GEL = life.GEL
+YOUNG_GONIDIA = 1.6             # gonidia of juveniles are small but densely packed with chloroplast
+HALO = 0.30                     # log(I/I0) of the brightest possible halo
+N_SIL = 256                     # angular samples of an outline
+WALL_SIGMA = np.array([0.0, 1.1, 2.2, 4.4, 8.8, 17.6, 40.0], np.float32)   # blur bins, viewport px
 
 
-# ── Fast optical blur & camera hot-pixel cache ──────────────────────────
-
-_HOT_SEED = 20260924
-_HOT_FRACTION = 1.5e-4
-_hot_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
-
-# Depth-blur bin centers (viewport pixels). 7 finely spaced bins across the
-# optical sweet spot [0..8.5 px] with linear inter-bin weight interpolation
-# give C1-smooth Z-sectioning and silky 3D rolling with zero bin-popping.
-_BLUR_BINS = np.array([0.0, 0.75, 1.55, 2.55, 3.85, 5.60, 8.60], dtype=np.float32)
-_N_BINS = len(_BLUR_BINS)
+# -- Surface of a spheroid ------------------------------------------------------------------
 
 
-def fast_blur(img: np.ndarray, sigma: float) -> np.ndarray:
-    """Fast Gaussian blur for float32 arrays via power-of-two pyramid."""
-    if sigma <= 0.30:
-        return img
-    if sigma < 3.5:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    h, w = img.shape[:2]
-    k = 1 << int(np.log2(sigma / 2.0))
-    while k > 1 and (w // k < 8 or h // k < 8):
-        k >>= 1
-    if k <= 1:
-        return cv2.GaussianBlur(img, (0, 0), sigma)
-    sw, sh = max(4, w // k), max(4, h // k)
-    small = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), sigma / k)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+@njit(cache=True, nogil=True, fastmath=True)
+def _surface(ux, uy, uz, R, harm, frame, holes, dents, out):
+    """World offset from the centre of the surface point with body direction u."""
+    for k in range(len(holes)):
+        hx, hy, hz, rad = holes[k, 0], holes[k, 1], holes[k, 2], holes[k, 3]
+        c = ux * hx + uy * hy + uz * hz
+        if c < 0.0 or rad <= 0.0:
+            continue
+        # cells are pushed aside around an opening
+        s = np.sqrt(max(1.0 - c * c, 1e-12))
+        th = np.arctan2(s, c)
+        a = min(rad / R, 1.2)
+        t2 = np.sqrt(th * th + a * a * np.exp(-((th / (2.6 * a)) ** 2)))
+        g, f = np.sin(t2) / s, np.cos(t2) - np.sin(t2) * c / s
+        ux, uy, uz = g * ux + f * hx, g * uy + f * hy, g * uz + f * hz
+    x2, y2, z2 = ux * ux, uy * uy, uz * uz
+    r = 1.0 + harm[0] * ux * uy * 1.7 + harm[1] * uy * uz * 1.7 + harm[2] * (1.5 * z2 - 0.5) + harm[3] * ux * uz * 1.7
+    r += harm[4] * (x2 - y2) + harm[5] * uz * (2.5 * z2 - 1.5) + harm[6] * ux * (5 * z2 - 1) + harm[7] * uy * (5 * z2 - 1)
+    r += 2.0 * harm[8] * uz * (x2 - y2) + 4.0 * harm[9] * ux * uy * uz + harm[10] * ux * (x2 - 3 * y2) + harm[11] * uy * (3 * x2 - y2)
+    r *= R
+    wx = r * (frame[0, 0] * ux + frame[0, 1] * uy + frame[0, 2] * uz)
+    wy = r * (frame[1, 0] * ux + frame[1, 1] * uy + frame[1, 2] * uz)
+    wz = r * (frame[2, 0] * ux + frame[2, 1] * uy + frame[2, 2] * uz)
+    for k in range(len(dents)):
+        # flattened where a neighbour presses, with a slight bulge around the facet
+        nx, ny, nz, depth = dents[k, 0], dents[k, 1], dents[k, 2], dents[k, 3]
+        s = wx * nx + wy * ny + wz * nz
+        over = s - (R - depth)
+        width = 0.6 + 0.45 * depth
+        cut = width * np.log1p(np.exp(min(over / width, 30.0)))
+        cut = (cut - width * np.log1p(np.exp(-(R - depth) / width))) * (1.0 - np.exp(-depth / 0.5))
+        g = 0.35 * depth / R
+        wx, wy, wz = wx + g * (wx - s * nx) - cut * nx, wy + g * (wy - s * ny) - cut * ny, wz + g * (wz - s * nz) - cut * nz
+    out[0], out[1], out[2] = wx, wy, wz
 
 
-def _bin_weights(sigmas: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Map continuous blur sigmas to bracketing bin indices (b0, b1) and w1."""
-    s = np.clip(sigmas, 0.0, float(_BLUR_BINS[-1]))
-    b1 = np.searchsorted(_BLUR_BINS, s, side="right")
-    b1 = np.clip(b1, 1, _N_BINS - 1)
-    b0 = b1 - 1
-    lo = _BLUR_BINS[b0]
-    hi = _BLUR_BINS[b1]
-    w1 = np.clip((s - lo) / np.maximum(hi - lo, 1e-6), 0.0, 1.0)
-    return b0, b1, w1
+@njit(cache=True, nogil=True, fastmath=True)
+def place_cells(rows, n0, u, size, tone, depth, tilt, scatter, R, harm, frame, holes, dents,
+                cx, cy, cz, scale, csize, amp, loose, vw, vh, margin):
+    """Append the somatic cells of one spheroid to ``rows``; returns the new row count.
+
+    ``cx, cy`` is the centre in viewport pixels, ``cz`` its height above focus (um); ``loose``
+    (um) lets the cells of a dissolving spheroid drift apart.
+    """
+    p = np.empty(3)
+    for i in range(len(u)):
+        _surface(u[i, 0], u[i, 1], u[i, 2], R, harm, frame, holes, dents, p)
+        g = 1.0 + depth[i] * csize / R
+        x = cx + (p[0] * g + loose * scatter[i, 0]) * scale
+        y = cy + (p[1] * g + loose * scatter[i, 1]) * scale
+        if x < -margin or y < -margin or x > vw + margin or y > vh + margin:
+            continue
+        a0, a1, a2 = u[i, 0] + tilt[i, 0], u[i, 1] + tilt[i, 1], u[i, 2] + tilt[i, 2]
+        s = 1.0 / np.sqrt(a0 * a0 + a1 * a1 + a2 * a2)
+        rows[n0, 0], rows[n0, 1] = x, y
+        rows[n0, 2] = cz + p[2] * g + loose * (scatter[i, 2] - 0.8)
+        for k in range(3):
+            rows[n0, 3 + k] = s * (frame[k, 0] * a0 + frame[k, 1] * a1 + frame[k, 2] * a2)
+        rows[n0, 6] = csize * size[i]
+        rows[n0, 7] = amp * tone[i]
+        rows[n0, 8] = i
+        n0 += 1
+    return n0
 
 
-def _soft_highlight_rolloff(arr: np.ndarray, knee: float = 230.0,
-                            headroom: float = 24.0) -> np.ndarray:
-    """Smooth sCMOS-like saturation knee so dense highlights retain texture."""
-    over = np.maximum(arr - knee, 0.0)
-    return np.where(arr > knee, knee + headroom * np.tanh(over / headroom), arr)
+@njit(cache=True, nogil=True, fastmath=True)
+def silhouette(R, harm, frame, dents, gel, out):
+    """Outline radius (um) of a spheroid in the image plane for equally spaced angles."""
+    n = len(out)
+    p = np.empty(3)
+    none = np.zeros((0, 4))
+    for i in range(n):
+        a = 2 * np.pi * i / n
+        c, s = np.cos(a), np.sin(a)
+        _surface(c * frame[0, 0] + s * frame[1, 0], c * frame[0, 1] + s * frame[1, 1],
+                 c * frame[0, 2] + s * frame[1, 2], R + gel, harm, frame, none, dents, p)
+        out[i] = np.sqrt(p[0] ** 2 + p[1] ** 2)
 
 
-def _splat_bilinear(buf: np.ndarray, xs: np.ndarray, ys: np.ndarray,
-                    amps: np.ndarray) -> None:
-    """Vectorized subpixel-exact bilinear impulse splat into float32 2D buffer."""
-    if len(xs) == 0:
-        return
+@njit(cache=True, nogil=True, fastmath=True)
+def draw_outline(buf, cx, cy, scale, sil, dz, gain, spread, gap, mode):
+    """Edge of the clear matrix.
+
+    mode 0 (transmitted light): the jelly is only slightly denser than water, so its edge is a faint
+    refraction line that splits into a bright and a dark fringe out of focus, and it dims the interior
+    by a few percent.  mode 1 (fluorescence): a thin glowing shell, brightest where the line of
+    sight grazes it.  ``gap`` (N_SIL) fades the line where a daughter is breaking through.
+    """
     h, w = buf.shape
-    ix = np.floor(xs).astype(np.int32)
-    iy = np.floor(ys).astype(np.int32)
-    valid = (ix >= 0) & (ix < w - 1) & (iy >= 0) & (iy < h - 1)
-    if not np.any(valid):
+    n = len(sil)
+    rmax = sil.max() * scale
+    sig = np.sqrt((0.55 * scale) ** 2 + 0.6 + (spread * dz * scale) ** 2)     # px
+    pad = 5.0 * sig + 2.0
+    x0, x1 = max(0, int(cx - rmax - pad)), min(w, int(cx + rmax + pad) + 2)
+    y0, y1 = max(0, int(cy - rmax - pad)), min(h, int(cy + rmax + pad) + 2)
+    r_in = sil.min() * scale - pad
+    flip = np.tanh(dz / 9.0)
+    mean = sil.mean() * scale
+    for j in range(y0, y1):
+        dy = j - cy
+        for i in range(x0, x1):
+            dx = i - cx
+            r2 = dx * dx + dy * dy
+            if r2 >= (rmax + pad) ** 2:
+                continue
+            r = np.sqrt(r2)
+            inner = r < r_in or r_in < 0 and r < 0.2 * rmax
+            if inner:
+                q = r / mean
+                chord = np.sqrt(max(1.0 - q * q, 0.0))
+                buf[j, i] += gain * ((-0.016 - 0.020 * chord) if mode == 0 else 0.42 / max(chord, 0.16))
+                continue
+            a = np.arctan2(dy, dx) / (2 * np.pi) * n
+            if a < 0:
+                a += n
+            k = int(a)
+            f = a - k
+            k0, k1 = k % n, (k + 1) % n
+            edge = (sil[k0] + f * (sil[k1] - sil[k0])) * scale
+            fade = gap[k0] + f * (gap[k1] - gap[k0])
+            d = (r - edge) / sig
+            q = min(r / edge, 1.0)
+            chord = np.sqrt(max(1.0 - q * q, 0.0))
+            inside = 1.0 / (1.0 + np.exp(min(max(2.5 * d, -40.0), 40.0)))
+            if mode == 0:
+                g0 = np.exp(-0.5 * d * d)
+                g1 = np.exp(-0.5 * (d - 1.7) ** 2)
+                g2 = np.exp(-0.5 * (d + 1.7) ** 2)
+                line = -(0.13 - 0.04 * abs(flip)) * g0 + (0.060 + 0.06 * flip) * g1 + (0.035 - 0.06 * flip) * g2
+                line *= np.sqrt(1.3 * scale / max(sig, 1.3 * scale))
+                buf[j, i] += gain * (fade * line - inside * (0.016 + 0.020 * chord))
+            else:
+                # shell of finite thickness, softened by the blur
+                graze = np.sqrt(max(sig, 0.8 * scale) / edge)
+                buf[j, i] += gain * inside * fade * 0.42 / np.sqrt(chord * chord + 1.1 * graze * graze)
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def _splat(buf, x, y, a):
+    h, w = buf.shape
+    if x < 0 or y < 0 or x >= w - 1 or y >= h - 1:
         return
-    ix = ix[valid]
-    iy = iy[valid]
-    fx = (xs[valid] - ix).astype(np.float32)
-    fy = (ys[valid] - iy).astype(np.float32)
-    a = amps[valid].astype(np.float32)
-    wx0 = 1.0 - fx
-    wy0 = 1.0 - fy
-    np.add.at(buf, (iy, ix), a * wx0 * wy0)
-    np.add.at(buf, (iy, ix + 1), a * fx * wy0)
-    np.add.at(buf, (iy + 1, ix), a * wx0 * fy)
-    np.add.at(buf, (iy + 1, ix + 1), a * fx * fy)
+    i, j = int(x), int(y)
+    f, g = x - i, y - j
+    buf[j, i] += a * (1 - f) * (1 - g)
+    buf[j, i + 1] += a * f * (1 - g)
+    buf[j + 1, i] += a * (1 - f) * g
+    buf[j + 1, i + 1] += a * f * g
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def draw_flagella(buf, rows, n0, n1, scale, phase, reach_z, amp, body_axis):
+    """Two flagella per cell for the cells seen from the side near the focal plane.
+
+    They beat far too fast for the camera, so every flagellum is a faint fan: the exposure adds up
+    neighbouring phases of the stroke.  A slow wave of the beat phase (metachronal wave) runs from
+    the front of the spheroid to its rear.
+    """
+    for m in range(n0, n1):
+        nx, ny, nz = rows[m, 3], rows[m, 4], rows[m, 5]
+        s = np.sqrt(nx * nx + ny * ny)
+        dz = rows[m, 2]
+        vis = (1.0 - min(1.0, (dz / reach_z) ** 2)) * min(1.0, max(0.0, (s - 0.72) / 0.2)) * rows[m, 7] * amp
+        if vis <= 0.02:
+            continue
+        nx, ny = nx / s, ny / s
+        # the power stroke sweeps towards the rear
+        tx, ty = -ny, nx
+        back = -(tx * body_axis[0] + ty * body_axis[1])
+        lat = nx * body_axis[0] + ny * body_axis[1] + nz * body_axis[2]
+        length = 13.0 * rows[m, 6] ** 0.5 * scale
+        x0 = rows[m, 0] + nx * 2.9 * rows[m, 6] * scale
+        y0 = rows[m, 1] + ny * 2.9 * rows[m, 6] * scale
+        n = max(10, int(length * 1.1))
+        ds = length / n
+        for side in range(2):
+            for sub in range(4):
+                ph = phase - 5.5 * lat + 0.5 * side + 0.38 * sub + 0.35 * np.sin(12.9898 * rows[m, 8])
+                lean = 0.25 * back + 0.75 * np.cos(ph)
+                curl = 0.9 * np.sin(ph) * back
+                x, y = x0 + (side - 0.5) * tx * 1.2 * scale, y0 + (side - 0.5) * ty * 1.2 * scale
+                for k in range(n):
+                    a = lean * min(1.0, 2.5 * k / n) + curl * (k / n) ** 1.5
+                    c, q = np.cos(a), np.sin(a)
+                    x += ds * (c * nx + q * tx)
+                    y += ds * (c * ny + q * ty)
+                    _splat(buf, x, y, 0.25 * vis * ds * (1.0 - 0.45 * k / n))
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def draw_walls(b0, b1, b2, b3, b4, b5, b6, u, start, corner, vertices, tone, R, harm, frame, holes, dents, cx, cy, cz,
+               scale, spread, wall, bubble, dash, amp, loose, scatter, vw, vh):
+    """Matrix compartments: each cell sits in its own closed, rounded chamber.
+
+    The chamber outline is the quadratic B-spline of the Voronoi polygon.  It touches the outlines of
+    the neighbours in the middle of every edge and leaves small gaps at the corners, as the PhII:YFP
+    walls of an expanding spheroid do.  ``bubble`` < 1 pulls it back towards the polygon.
+    Points are collected in buffers by the amount of defocus.
+    """
+    nv = len(vertices)
+    P = np.empty((nv, 3), np.float32)
+    p = np.empty(3)
+    for i in range(nv):
+        _surface(vertices[i, 0], vertices[i, 1], vertices[i, 2], R, harm, frame, holes, dents, p)
+        P[i, 0], P[i, 1], P[i, 2] = p[0], p[1], p[2]
+    nb = len(WALL_SIGMA)
+    for i in range(len(u)):
+        m = start[i + 1] - start[i]
+        if m < 3:
+            continue
+        q0 = P[corner[start[i]]]
+        x, y = cx + q0[0] * scale, cy + q0[1] * scale
+        lim = 24.0 * scale
+        if x < -lim or y < -lim or x > vw + lim or y > vh + lim:
+            continue
+        lx, ly, lz = loose * scatter[i, 0], loose * scatter[i, 1], loose * scatter[i, 2]
+        a = amp * (0.62 + 0.38 * tone[i])
+        for e in range(m):
+            v0 = P[corner[start[i] + e]]
+            v1 = P[corner[start[i] + (e + 1) % m]]
+            v2 = P[corner[start[i] + (e + 2) % m]]
+            ex, ey = v2[0] - v0[0], v2[1] - v0[1]
+            len_ = 0.5 * np.sqrt(ex * ex + ey * ey + (v2[2] - v0[2]) ** 2)
+            z = cz + v1[2] + lz
+            sig = min(max(abs(z) * spread * scale * 0.62, 0.0), WALL_SIGMA[nb - 1] * 0.999)
+            b = 0
+            while b < nb - 2 and sig >= WALL_SIGMA[b + 1]:
+                b += 1
+            f = (sig - WALL_SIGMA[b]) / (WALL_SIGMA[b + 1] - WALL_SIGMA[b])
+            step = 0.75 if b == 0 else min(0.8 * WALL_SIGMA[b] + 0.4, 6.0)
+            n = max(1, int(len_ * scale / step + 0.5))
+            # the wall is a sheet reaching inwards; seen from the side it becomes a radial line
+            side = wall / R * np.sqrt(v1[0] ** 2 + v1[1] ** 2) * scale
+            n_deep = 1 + int(side / max(0.9, 0.8 * WALL_SIGMA[b]))
+            w = a * len_ / n / n_deep
+            for k in range(n):
+                t = (k + 0.5) / n
+                c0, c1, c2 = 0.5 * (1 - t) ** 2, 0.5 + t * (1 - t), 0.5 * t * t
+                c1b = c1 + (1 - bubble) * (c0 + c2) * 0.8
+                k0 = (1.0 - c1b) / max(c0 + c2, 1e-6)
+                c0b, c2b = c0 * k0, c2 * k0
+                wx = c0b * v0[0] + c1b * v1[0] + c2b * v2[0]
+                wy = c0b * v0[1] + c1b * v1[1] + c2b * v2[1]
+                # patchy secretion along the wall
+                ww = w * (1.0 + dash * np.sin(7.0 * i + 2.3 * e + 5.0 * t))
+                for d in range(n_deep):
+                    g = 1.0 - wall * (d + 0.5) / n_deep / R
+                    x, y = cx + (wx * g + lx) * scale, cy + (wy * g + ly) * scale
+                    for ib, wb in ((b, 1.0 - f), (b + 1, f)):
+                        if wb < 1e-3:
+                            continue
+                        if ib == 0:
+                            _splat(b0, x, y, ww * wb)
+                        elif ib == 1:
+                            _splat(b1, x, y, ww * wb)
+                        elif ib == 2:
+                            _splat(b2, x, y, ww * wb)
+                        elif ib == 3:
+                            _splat(b3, (x + 0.5) / 2 - 0.5, (y + 0.5) / 2 - 0.5, ww * wb * 0.25)
+                        elif ib == 4:
+                            _splat(b4, (x + 0.5) / 4 - 0.5, (y + 0.5) / 4 - 0.5, ww * wb / 16)
+                        elif ib == 5:
+                            _splat(b5, (x + 0.5) / 8 - 0.5, (y + 0.5) / 8 - 0.5, ww * wb / 64)
+                        else:
+                            _splat(b6, (x + 0.5) / 8 - 0.5, (y + 0.5) / 8 - 0.5, ww * wb / 64)
+
+
+# -- Scene assembly -------------------------------------------------------------------------
 
 
 class VolvoxRenderer:
-    """Stateless-per-frame viewport-space 3D renderer for VolvoxSim."""
+    """Turns a :class:`~pond.Pond` into viewport-sized float images."""
 
     def __init__(self, seed: int = 42):
-        self._seed = seed
-        self._bg_cache: dict[tuple[int, int], np.ndarray] = {}
+        rng = np.random.default_rng(seed + 777)
+        self._rows = np.zeros((4096, 9))
+        self._balls = np.zeros((1024, 9))
+        # grains on the glass of a gonidium or early embryo: unit positions
+        g = rng.normal(size=(3, 44, 3))
+        self._granules = g / np.linalg.norm(g, axis=2, keepdims=True) * rng.uniform(0.55, 0.96, (3, 44, 1))
+        self._granule_size = rng.uniform(0.18, 0.55, (3, 44))
+        self._granule_tone = np.where(rng.random((3, 44)) < 0.4, -0.9, 1.0) * rng.uniform(0.5, 1.2, (3, 44))
+        self._sil = np.zeros(N_SIL)
+        self._rng = rng
+        self._field_cache: dict = {}
+
+    # .. list building ..................................................................
+
+    def _add_balls(self, xyz, radius, amp, view) -> None:
+        """Queue homogeneous spheres given in world um."""
+        n = len(xyz)
+        if self._nb + n > len(self._balls):
+            self._balls = np.vstack([self._balls, np.zeros((max(n, len(self._balls)), 9))])
+        r = self._balls[self._nb: self._nb + n]
+        r[:, 0] = (xyz[:, 0] - view.cx) * view.scale + view.w * 0.5
+        r[:, 1] = (xyz[:, 1] - view.cy) * view.scale + view.h * 0.5
+        r[:, 2] = xyz[:, 2] - view.focus
+        r[:, 6] = np.asarray(radius) / CELL_RADIUS
+        r[:, 7] = amp
+        self._nb += n
+
+    def _reserve(self, n: int) -> None:
+        if self._n + n > len(self._rows):
+            self._rows = np.vstack([self._rows, np.zeros((max(n, len(self._rows)), 9))])
+
+    def _add_cells(self, s, center, frame, radius, csize, amp, view, dents, loose=0.0, rough=1.0) -> tuple[int, int]:
+        """Queue the somatic cells of a spheroid; ``rough`` 0..1 fades in its individual irregularities."""
+        t = s.template
+        self._reserve(len(t.cells))
+        n0 = self._n
+        x = (center[0] - view.cx) * view.scale + view.w * 0.5
+        y = (center[1] - view.cy) * view.scale + view.h * 0.5
+        self._n = place_cells(
+            self._rows, n0, t.cells, s.cell_size, s.cell_tone, s.cell_depth * np.float32(rough), s.cell_axis * np.float32(rough),
+            s.cell_drift, radius, s.harm * rough, frame, s.holes[:, :4], dents, x, y, center[2] - view.focus, view.scale, csize, amp, loose,
+            float(view.w), float(view.h), view.margin)
+        return n0, self._n
 
     @staticmethod
-    def get_hot_pixels(shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
-        """Return cached (flat_indices, amplitude_at_50ms) camera hot pixels."""
-        if shape not in _hot_cache:
-            rng = np.random.default_rng(_HOT_SEED + shape[0] * 31 + shape[1])
-            n = max(1, int(_HOT_FRACTION * shape[0] * shape[1]))
-            idx = rng.choice(shape[0] * shape[1], n, replace=False)
-            amp = rng.uniform(10.0, 32.0, n).astype(np.float32)
-            _hot_cache[shape] = (idx, amp)
-        return _hot_cache[shape]
+    def _squash(child) -> np.ndarray:
+        """Embryos are never perfectly round."""
+        return 1.0 + 2.2 * child.harm_rest[[0, 1, 3]]
 
-    def _koehler_bg(self, shape: tuple[int, int]) -> np.ndarray:
-        """Clean luminous aqueous brightfield background with subtle Koehler shading."""
-        if shape not in self._bg_cache:
-            h, w = shape
-            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-            nx = (xx - w * 0.46) / (w * 0.5)
-            ny = (yy - h * 0.44) / (h * 0.5)
-            r2 = nx * nx + ny * ny
-            # Subtle Koehler radial illumination + gentle brightfield oblique shading
-            bg = 230.0 - 9.0 * r2 - 5.0 * (nx * 0.65 + ny * 0.75)
-            self._bg_cache[shape] = np.clip(bg, 188.0, 238.0).astype(np.float32)
-        return self._bg_cache[shape]
+    def _embryo(self, mother, i, center, frame, radius, amp, free, view, kind) -> None:
+        """A gonidium, an embryo in cleavage or an embryo in inversion."""
+        phase = mother.age + mother.brood.lag[i]
+        child = mother.brood.child[i]
+        k = i % 3
+        if phase < life.T_CLEAVE or child is None:
+            self._add_balls(center[None], [radius], amp * (YOUNG_GONIDIA + (1.0 - YOUNG_GONIDIA) * free), view)
+            grain = amp * free * life.smooth(radius / 5.0)
+        elif phase < life.T_INVERT:
+            t = child.template
+            last = len(t.tree_radius) - 1
+            x = (phase - life.T_CLEAVE) / (life.T_INVERT - life.T_CLEAVE) * last
+            g = min(int(x), last - 1)
+            f = life.smooth((x - g) / 0.75)          # a quick division, then a pause
+            a, b = t.tree_offset[g + 1], t.tree_offset[g + 2]
+            par = t.tree_parent[a:b]
+            p = (1 - f) * t.tree_pos[par] + f * t.tree_pos[a:b]
+            p = p * [1.0, 1.0, -1.0] * self._squash(child)      # still inside out
+            r = radius * ((1 - f) * t.tree_radius[g] + f * t.tree_radius[g + 1])
+            share = np.bincount(par - t.tree_offset[g], minlength=t.tree_offset[g + 1] - t.tree_offset[g])[par - t.tree_offset[g]]
+            weight = (1 - f) / share + f
+            tone = amp * weight * (1.0 + 0.35 * life.smooth((x - 3.0) / 4.0))
+            as_cells = life.smooth((x - 5.2) / 1.6)
+            world = center + (p * radius) @ frame.T
+            if as_cells < 1.0:
+                self._add_balls(world, np.full(len(p), r), tone * (1 - as_cells), view)
+            if as_cells > 0.0:
+                self._free_cells(world, p @ frame.T, np.full(len(p), r / CELL_RADIUS), tone * as_cells * 1.3, view)
+            grain = amp * (1.0 - life.smooth(x / 5.0))
+        else:
+            t = child.template
+            tau = (phase - life.T_INVERT) / (life.T_EXPAND - life.T_INVERT) * (len(inversion_profile()) - 1)
+            prof = inversion_profile()
+            j = min(int(tau), len(prof) - 2)
+            curve = prof[j] + (tau - j) * (prof[j + 1] - prof[j])
+            u = t.cells
+            arc = np.arccos(np.clip(u[:, 2], -1, 1)) / np.pi * (len(curve) - 1)
+            r = np.interp(arc, np.arange(len(curve)), curve[:, 0])
+            z = np.interp(arc, np.arange(len(curve)), curve[:, 1])
+            rho = np.hypot(u[:, 0], u[:, 1]) + 1e-9
+            p = np.column_stack([u[:, 0] / rho * r, u[:, 1] / rho * r, z]) * (1.0 - t.tree_radius[-1])
+            p *= 1.0 + (self._squash(child) - 1.0) * max(0.0, 1.0 - tau / 24.0)
+            size = np.minimum(t.tree_radius[-1] * radius / CELL_RADIUS, child.cell_scale(radius)) * (
+                1 + (child.cell_size - 1) * tau / 32)
+            tone = amp * 1.35 * 1.3 * (1 + (child.cell_tone - 1) * tau / 32)
+            self._free_cells(center + (p * radius) @ frame.T, u @ frame.T, size, tone, view)
+            return
+        if grain > 0.02 and kind != "path":
+            g = self._granules[k] * radius
+            self._add_balls(center + g @ frame.T, self._granule_size[k] * (0.5 + radius / 12.0),
+                            0.9 * grain * self._granule_tone[k], view)
 
-    # ── Optical defocus helper ──────────────────────────────────────────
+    def _free_cells(self, world, axis, size, tone, view) -> None:
+        n = len(world)
+        self._reserve(n)
+        r = self._rows[self._n: self._n + n]
+        r[:, 0] = (world[:, 0] - view.cx) * view.scale + view.w * 0.5
+        r[:, 1] = (world[:, 1] - view.cy) * view.scale + view.h * 0.5
+        r[:, 2] = world[:, 2] - view.focus
+        r[:, 3:6] = axis
+        r[:, 6], r[:, 7], r[:, 8] = size, tone, np.arange(n)
+        self._n += n
+
+    def _scene(self, sim, view, kind: str):
+        """Fill the cell and ball lists; yields one record per visible (juvenile or free) spheroid."""
+        self._n = self._nb = 0
+        self._envelopes = []
+        shells = []
+        for s in sim.pond.spheroids:
+            vis = s.visibility
+            if vis <= 0.003:
+                continue
+            for cx, cy in view.images(s.pos, s.radius + 30.0, sim.pond.period):
+                center = np.array([cx, cy, s.pos[2] * view.z_sign])
+                frame = view.rotate(s.frame)
+                dents = s.contacts.copy()
+                if len(dents):
+                    dents[:, :3] = view.rotate(dents[:, :3].T).T
+                green = 0.12 + 0.88 * s.vitality if kind == "chl" else 0.35 + 0.65 * s.vitality
+                loose = 11.0 * s.lysis
+                free = s.freedom
+                if kind == "chl":
+                    green *= 0.85 + 0.15 * free
+                rng = self._add_cells(s, center, frame, s.radius, s.cell_scale(), vis * green, view, dents, loose)
+                shells.append((s, center, frame, s.radius, vis, dents, rng, loose, free, 0.4 + 0.6 * free))
+                if free < 1.0:
+                    self._envelopes.append((center, s.radius + 1.4, vis * (1.0 - free)))
+                self._brood(s, center, frame, vis, free, view, kind, shells)
+        self._dirt(sim.pond, view, kind)
+        return shells
+
+    def _brood(self, s, center, frame, vis, free, view, kind, shells) -> None:
+        b = s.brood
+        if not b.n:
+            return
+        radii = s.embryo_radius()
+        amp = (1.0 if kind != "chl" else 0.85) * vis
+        for i in np.flatnonzero(b.inside):
+            c = center + frame @ b.pos[i]
+            r = float(radii[i])
+            x = (c[0] - view.cx) * view.scale + view.w * 0.5
+            y = (c[1] - view.cy) * view.scale + view.h * 0.5
+            lim = r * view.scale + view.margin
+            if x < -lim or y < -lim or x > view.w + lim or y > view.h + lim:
+                continue
+            f = frame @ b.frame[i]
+            phase = s.age + b.lag[i]
+            turning = max(0.0, 1.0 - ((phase - 0.5 * (life.T_INVERT + life.T_EXPAND)) / 0.05) ** 2)
+            self._envelopes.append((c, r * (1.0 + 0.16 * turning) + 1.4, vis * free))
+            if phase < life.T_EXPAND or b.child[i] is None:
+                self._embryo(s, i, c, f, r, amp, free, view, kind)
+                continue
+            child = b.child[i]
+            swell = life.smooth((phase - life.T_EXPAND) / 0.06)
+            t = child.template
+            size = (1 - swell) * min(t.tree_radius[-1] * r / CELL_RADIUS, child.cell_scale(r)) + swell * child.cell_scale(r)
+            tone = amp * ((1 - swell) * 1.35 * 1.3 + swell)
+            rng = self._add_cells(child, c, f, r * ((1 - swell) * (1.0 - t.tree_radius[-1]) + swell), size, tone, view, np.zeros((0, 4)), rough=swell)
+            shells.append((child, c, f, r, vis * swell, np.zeros((0, 4)), rng, 0.0, 0.0, 0.4 * life.smooth((phase - 0.70) / 0.15)))
+            grown = life.smooth((phase - 0.70) / 0.28)
+            if grown > 0.0 and child.brood.n:            # the next generation is already there
+                g = child.brood
+                q = r / child.radius
+                self._add_balls(c + (g.pos * q) @ f.T, child.embryo_radius() * q * (0.35 + 0.65 * grown),
+                                YOUNG_GONIDIA * amp * grown, view)
+
+    def _dirt(self, pond, view, kind: str) -> None:
+        xyz = pond.dirt_xyz
+        d = xyz[:, :2] - [view.cx, view.cy]
+        if pond.period:
+            d -= pond.period * np.round(d / pond.period)
+        half = 0.5 * view.w / view.scale + 45.0
+        near = np.flatnonzero((np.abs(d[:, 0]) < half) & (np.abs(d[:, 1]) < half))
+        for i in near:
+            what = pond.dirt_kind[i]
+            p = np.array([[view.cx + d[i, 0], view.cy + d[i, 1], xyz[i, 2] * view.z_sign]])
+            if what == 0:
+                if kind != "chl":
+                    self._add_balls(p, [pond.dirt_size[i] * CELL_RADIUS * 0.8], pond.dirt_tone[i] * 3.6, view)
+            elif what == 1:
+                if kind != "chl":
+                    v = pond.dirt_vel[i]
+                    e = v / (np.linalg.norm(v) + 1e-9) * 0.62
+                    self._add_balls(p + np.outer([-1, 0, 1], e), np.full(3, 0.42), pond.dirt_tone[i] * 2.2, view)
+            elif what == 2:
+                v = pond.dirt_vel[i]
+                v = v / (np.linalg.norm(v) + 1e-9)
+                self._free_cells(p, v[None], pond.dirt_size[i], pond.dirt_tone[i], view)
+            else:
+                j = i - (len(pond.dirt_kind) - len(pond.flocs))
+                pts, rad, tone, green = pond.flocs[j]
+                a = pond.dirt_angle[i]
+                turn = life.rotation(np.array([0.35 * math.sin(0.7 * a), 0.3 * math.cos(0.9 * a), a]))
+                self._add_balls(p + pts @ turn.T, rad, (1.9 * green if kind == "chl" else 2.4 * tone) * pond.dirt_tone[i], view)
+
+    def _stamp(self, view, kind: str) -> list[np.ndarray]:
+        acc = new_accumulators(view.h, view.w)
+        for rows, n, shape in ((self._rows, self._n, "cell"), (self._balls, self._nb, "ball")):
+            if n:
+                bank = get_bank(view.objective, shape, kind)
+                stamp_cells(*acc, bank.data, bank.meta, bank.pitch, LEVELS, bank.sizes, rows, n)
+        return acc
+
+    # .. channels .......................................................................
+
+    def transmitted(self, sim, view) -> np.ndarray:
+        """log(I / I0) of the sample in transmitted light."""
+        shells = self._scene(sim, view, "light")
+        acc = self._stamp(view, "light")
+        spread = OBJECTIVES[view.objective][2] / 1.33 * 0.75
+        hair = np.zeros((view.h, view.w), np.float32) if view.scale >= 2 else None
+        for s, c, frame, r, vis, dents, (n0, n1), loose, free, hairy in shells:
+            silhouette(r, s.harm, frame, dents, 0.8 + (GEL - 0.8) * free, self._sil)
+            strength = vis * (0.5 + 0.5 * free) * (1.0 - life.smooth(1.4 * s.lysis))
+            gap = self._gap(s, frame, r)
+            draw_outline(acc[0], (c[0] - view.cx) * view.scale + view.w * 0.5, (c[1] - view.cy) * view.scale + view.h * 0.5,
+                         view.scale, self._sil, c[2] - view.focus, strength, spread, gap, 0)
+            if hair is not None and s.lysis <= 0 and hairy > 0:
+                draw_flagella(hair, self._rows, n0, n1, view.scale, sim.pond.beat, 7.0 if view.scale < 4 else 5.0,
+                              s.vitality * hairy, frame[:, 2])
+        log = collapse(acc)
+        if hair is not None:
+            log -= cv2.GaussianBlur(hair, (0, 0), 0.55 + 0.13 * view.scale) * (0.16 if view.scale < 4 else 0.20)
+        # Light refracted into a halo is limited: overlapping halos do not add up without end
+        return np.minimum(log, HALO * (1.0 - np.exp(-np.maximum(log, 0.0) / HALO)))
 
     @staticmethod
-    def _defocus_sigma(abs_dz: np.ndarray | float, obj: int) -> np.ndarray | float:
-        """Compute viewport-pixel Gaussian defocus sigma for axial distance |dz|.
+    def _gap(s, frame, r) -> np.ndarray:
+        """Fade of the outline where the wall is open, per outline angle."""
+        gap = np.ones(N_SIL)
+        a = np.arange(N_SIL) * 2 * np.pi / N_SIL
+        for hx, hy, hz, rad, _ in s.holes:
+            d = frame @ np.array([hx, hy, hz])
+            c = np.clip(np.cos(a) * d[0] + np.sin(a) * d[1], -1, 1)
+            gap *= 1.0 - np.exp(-((np.arccos(c) / max(rad / r, 1e-3)) ** 4))
+        return gap
 
-        Sub-linear inside the colony's axial depth so polar front/back cells
-        appear as distinct softly defocused spots (matching real widefield
-        Volvox micrographs) while growing smoothly for large external Z sweeps.
-        """
-        half_dof = {10: 6.0, 20: 4.8, 40: 2.5, 100: 1.2}.get(obj, 4.8)
-        slope = {10: 0.105, 20: 0.165, 40: 0.28, 100: 0.44}.get(obj, 0.165)
-        defocus = np.maximum(0.0, np.asarray(abs_dz, dtype=np.float32) - half_dof)
-        sig = slope * np.power(defocus, 0.78)
-        return np.minimum(sig, float(_BLUR_BINS[-1]))
+    def chlorophyll(self, sim, view) -> np.ndarray:
+        self._scene(sim, view, "chl")
+        return collapse(self._stamp(view, "chl"))
 
-    @staticmethod
-    def _world_to_vp(world_xy: np.ndarray, center_xy: tuple[float, float],
-                     scale: float, shape: tuple[int, int]) -> np.ndarray:
-        """Project world XY coordinates into viewport pixel coordinates."""
-        h, w = shape
-        out = np.empty((world_xy.shape[0], 2), dtype=np.float32)
-        out[:, 0] = (world_xy[:, 0] - center_xy[0]) * scale + w * 0.5
-        out[:, 1] = (world_xy[:, 1] - center_xy[1]) * scale + h * 0.5
+    def pherophorin(self, sim, view) -> np.ndarray:
+        shells = self._scene(sim, view, "chl")
+        h, w = view.h, view.w
+        half, quarter, eighth = [(-(-h // f), -(-w // f)) for f in (2, 4, 8)]
+        buf = [np.zeros(sh, np.float32) for sh in ((h, w),) * 3 + (half, quarter, eighth, eighth)]
+        shell = np.zeros((h, w), np.float32)
+        spread = OBJECTIVES[view.objective][3]
+        lum = (0.5 * view.scale) ** 1.7              # a wall of 1 um covers more pixels at high power
+        for s, c, frame, r, vis, dents, _, loose, free, _ in shells:
+            t = s.template
+            cx, cy = (c[0] - view.cx) * view.scale + w * 0.5, (c[1] - view.cy) * view.scale + h * 0.5
+            amp = vis * (0.45 + 0.55 * s.vitality)
+            mature = free * life.smooth(s.age / 0.8)
+            depth = 1.2 + 0.8 * free + 2.5 * mature
+            draw_walls(*buf, t.cells, t.comp_start, t.comp_vertex, t.vertices, s.cell_tone, r + (0.3 + (GEL - 0.3) * free) * 0.6, s.harm,
+                       frame, s.holes[:, :4], dents, cx, cy, c[2] - view.focus, view.scale, spread, depth,
+                       0.45 + 0.55 * mature, 0.30, lum * amp * (0.20 + 0.55 * free), 0.8 * loose, s.cell_drift, float(w), float(h))
+            silhouette(r, s.harm, frame, dents, 0.6 + (GEL - 0.6) * free, self._sil)
+            draw_outline(shell, cx, cy, view.scale, self._sil, c[2] - view.focus, amp * (0.07 + 0.13 * free) * (1 - life.smooth(1.4 * s.lysis)),
+                         0.6 * spread, self._gap(s, frame, r), 1)
+        # every gonidium, embryo and juvenile sits in a glowing envelope of its own
+        for c, r, amp in self._envelopes:
+            self._sil[:] = r
+            draw_outline(shell, (c[0] - view.cx) * view.scale + w * 0.5, (c[1] - view.cy) * view.scale + h * 0.5, view.scale,
+                         self._sil, c[2] - view.focus, 0.07 * amp, 0.6 * spread, np.ones(N_SIL), 1)
+        fine = 0.42 * view.scale                     # half width of a wall
+        out = shell
+        for k, b in enumerate(buf):
+            f = 1 if k < 3 else (2, 4, 8, 8)[k - 3]
+            b = cv2.GaussianBlur(b, (0, 0), float(math.hypot(fine, WALL_SIGMA[k], 0.55)) / f)
+            out += cv2.resize(b, (w, h), interpolation=cv2.INTER_LINEAR) if f > 1 else b
         return out
 
-    # ────────────────────────────────────────────────────────────────────
-    # Mode 0: Brightfield / DIC
-    # ────────────────────────────────────────────────────────────────────
-
-    def render_brightfield(
-        self,
-        sim,
-        somatic_world: np.ndarray,
-        gonidia_world: np.ndarray,
-        daughter_emb_world: list[np.ndarray],
-        center_xy: tuple[float, float],
-        scale: float,
-        shape: tuple[int, int],
-    ) -> np.ndarray:
-        """Render translucent glassy Volvox brightfield/DIC frame (uint8 HxW)."""
-        h, w = shape
-        obj = sim.current_objectiv
-        z_focus = float(sim.focal_plane - sim.tissue_z)
-        canvas = self._koehler_bg(shape).copy()
-
-        # ── 1. Sparse subtle aqueous micro-debris (out-of-focus specks) ──
-        self._draw_aqueous_debris(canvas, sim, center_xy, scale, shape, z_focus, obj)
-
-        # Colony viewport center & radius
-        col_vp = self._world_to_vp(
-            sim.colony_pos.reshape(1, 3), center_xy, scale, shape
-        )[0]
-        ccx, ccy = float(col_vp[0]), float(col_vp[1])
-        r_world = float(sim.colony_radius)
-        r_col = r_world * scale
-        r_ecm = r_col * 1.055  # hyaline gelatinous sheath sits slightly outside somatic layer
-
-        pad = int(np.ceil(max(24.0, r_ecm * 0.22 + 18.0)))
-        x0 = max(0, int(np.floor(ccx - r_ecm)) - pad)
-        x1 = min(w, int(np.ceil(ccx + r_ecm)) + pad)
-        y0 = max(0, int(np.floor(ccy - r_ecm)) - pad)
-        y1 = min(h, int(np.ceil(ccy + r_ecm)) + pad)
-        if x0 >= x1 or y0 >= y1:
-            return np.clip(canvas, 0.0, 255.0).astype(np.uint8)
-
-        rcx, rcy = ccx - x0, ccy - y0
-
-        # ── 2. Translucent hollow gelatinous ECM sphere ──────────────────
-        dz_col = float(z_focus - sim.colony_pos[2])
-        sigma_col = float(self._defocus_sigma(abs(dz_col), obj))
-        self._draw_bf_ecm_sphere(
-            canvas[y0:y1, x0:x1], rcx, rcy, r_ecm, r_world, dz_col, sigma_col, scale
-        )
-
-        # Project somatic cells into ROI coords
-        som_vp = self._world_to_vp(somatic_world, center_xy, scale, shape)
-        som_rx = som_vp[:, 0] - x0
-        som_ry = som_vp[:, 1] - y0
-        som_z = somatic_world[:, 2].astype(np.float32)
-        som_dz = som_z - z_focus
-        som_sig = self._defocus_sigma(np.abs(som_dz), obj)
-
-        # Split somatic cells into back hemisphere vs equator+front hemisphere
-        col_z = float(sim.colony_pos[2])
-        back_mask = som_z < (col_z - 0.06 * r_world)
-        front_mask = ~back_mask
-
-        # ── 3. Pass A: Back-hemisphere somatic cells (behind daughters) ──
-        self._render_bf_somatic_subset(
-            canvas[y0:y1, x0:x1],
-            sim,
-            som_rx,
-            som_ry,
-            som_sig,
-            back_mask,
-            scale,
-            draw_bridges=False,
-            draw_flagella=False,
-            ccx_roi=rcx,
-            ccy_roi=rcy,
-            r_col=r_col,
-        )
-
-        # ── 4. Pass B: Internal daughter colonies / gonidia (back-to-front) ──
-        if sim.n_gonidia > 0:
-            gon_vp = self._world_to_vp(gonidia_world, center_xy, scale, shape)
-            z_order = np.argsort(gonidia_world[:, 2])  # back (-Z) to front (+Z)
-            for idx in z_order:
-                self._draw_bf_daughter(
-                    canvas,
-                    sim,
-                    int(idx),
-                    float(gon_vp[idx, 0]),
-                    float(gon_vp[idx, 1]),
-                    float(gonidia_world[idx, 2]),
-                    daughter_emb_world[idx],
-                    center_xy,
-                    scale,
-                    z_focus,
-                    obj,
-                )
-
-        # ── 5. Pass C: Equatorial & front-hemisphere somatic cells + bridges + flagella ──
-        self._render_bf_somatic_subset(
-            canvas[y0:y1, x0:x1],
-            sim,
-            som_rx,
-            som_ry,
-            som_sig,
-            front_mask,
-            scale,
-            draw_bridges=True,
-            draw_flagella=(scale >= 1.5),
-            ccx_roi=rcx,
-            ccy_roi=rcy,
-            r_col=r_col,
-        )
-
-        return np.clip(canvas, 0.0, 255.0).astype(np.uint8)
-
-    def _draw_aqueous_debris(
-        self,
-        canvas: np.ndarray,
-        sim,
-        center_xy: tuple[float, float],
-        scale: float,
-        shape: tuple[int, int],
-        z_focus: float,
-        obj: int,
-    ) -> None:
-        """Render very faint, subtle water-borne micro-debris in culture medium."""
-        h, w = shape
-        n_f = len(sim._floater_xy)
-        if n_f == 0:
-            return
-        vp = self._world_to_vp(sim._floater_xy, center_xy, scale, shape)
-        for i in range(n_f):
-            fx, fy = float(vp[i, 0]), float(vp[i, 1])
-            fr = float(sim._floater_r[i]) * scale
-            if fx < -20 or fx >= w + 20 or fy < -20 or fy >= h + 20:
-                continue
-            fz = float(sim._floater_z[i])
-            sig = float(self._defocus_sigma(abs(fz - z_focus), obj)) + 0.8
-            dark = float(sim._floater_dark[i])
-            rad = max(3, int(np.ceil(fr * 1.6 + sig * 2.5)))
-            x0 = max(0, int(fx) - rad)
-            x1 = min(w, int(fx) + rad + 1)
-            y0 = max(0, int(fy) - rad)
-            y1 = min(h, int(fy) + rad + 1)
+    def paths(self, sim, view) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(optical path, absorption, scatter) for the rig's condensers."""
+        shells = self._scene(sim, view, "path")
+        opd = collapse(self._stamp(view, "path"))
+        absorb = collapse(self._stamp(view, "chl"))
+        spread = OBJECTIVES[view.objective][2] / 1.33
+        yy, xx = np.mgrid[:view.h, :view.w].astype(np.float32)
+        for s, c, frame, r, vis, dents, _, loose, free, _ in shells:
+            cx, cy = (c[0] - view.cx) * view.scale + view.w * 0.5, (c[1] - view.cy) * view.scale + view.h * 0.5
+            silhouette(r, s.harm, frame, dents, 0.8 + (GEL - 0.8) * free, self._sil)
+            R = self._sil.mean() * view.scale
+            pad = 6 + spread * abs(c[2] - view.focus) * view.scale
+            x0, x1 = max(0, int(cx - 1.1 * R - pad)), min(view.w, int(cx + 1.1 * R + pad) + 1)
+            y0, y1 = max(0, int(cy - 1.1 * R - pad)), min(view.h, int(cy + 1.1 * R + pad) + 1)
             if x0 >= x1 or y0 >= y1:
                 continue
-            yy, xx = np.ogrid[y0:y1, x0:x1]
-            d = np.sqrt((xx - fx) ** 2 + (yy - fy) ** 2).astype(np.float32)
-            eff_r = max(1.0, fr + sig * 0.55)
-            atten = dark * (1.0 / (1.0 + 0.35 * sig))
-            core = np.exp(-(d ** 2) / (2.0 * (eff_r * 0.55) ** 2))
-            ring = np.exp(-((d - eff_r * 1.15) ** 2) / (2.0 * (max(0.9, eff_r * 0.35)) ** 2))
-            canvas[y0:y1, x0:x1] += (-12.0 * core + 5.5 * ring) * atten
-
-    def _draw_bf_ecm_sphere(
-        self,
-        roi: np.ndarray,
-        rcx: float,
-        rcy: float,
-        r_ecm: float,
-        r_world: float,
-        dz_col: float,
-        sigma_col: float,
-        scale: float,
-    ) -> None:
-        """Render the glassy translucent hollow gelatinous ECM sphere in brightfield."""
-        rh, rw = roi.shape
-        yy, xx = np.ogrid[0:rh, 0:rw]
-        dx = (xx - rcx).astype(np.float32)
-        dy = (yy - rcy).astype(np.float32)
-        dist = np.sqrt(dx * dx + dy * dy)
-        r_norm = dist / max(r_ecm, 1.0)
-
-        inside = r_norm < 1.0
-        gel = np.zeros((rh, rw), dtype=np.float32)
-        r_in_norm = 0.85
-        rn = np.minimum(r_norm, 1.0)
-        wall = np.zeros_like(dist)
-        m_shell = inside & (rn >= r_in_norm)
-        m_core = inside & (rn < r_in_norm)
-        wall[m_shell] = np.sqrt(np.maximum(0.0, 1.0 - rn[m_shell] ** 2))
-        wall[m_core] = (
-            np.sqrt(np.maximum(0.0, 1.0 - rn[m_core] ** 2))
-            - np.sqrt(np.maximum(0.0, r_in_norm ** 2 - rn[m_core] ** 2))
-        )
-        wmax = float(wall.max()) if wall.max() > 0 else 1.0
-        wall /= wmax
-
-        # Luminous glassy hollow interior: clean translucent hyaline sphere with subtle limb refraction
-        gel[inside] = -(1.8 + 7.2 * wall[inside])
-
-        # Subtle DIC directional 3D curvature relief
-        dir_dot = (-dx * 0.707 - dy * 0.707) / max(r_ecm, 1.0)
-        gel[inside] += 3.8 * dir_dot[inside] * (0.35 + 0.65 * rn[inside])
-
-        # Crisp double-contoured hyaline boundary meniscus (matching Volvox brightfield micrograph)
-        rim_w = max(0.70, 0.72 * scale)
-        halo_w = max(1.15, 1.35 * scale)
-        meniscus = (
-            -46.0 * np.exp(-((dist - r_ecm) ** 2) / (2.0 * rim_w ** 2))
-            + 19.0 * np.exp(-((dist - (r_ecm - 1.8 * rim_w)) ** 2) / (2.0 * halo_w ** 2))
-            - 14.0 * np.exp(-((dist - (r_ecm - 3.6 * rim_w)) ** 2) / (2.0 * (rim_w * 1.1) ** 2))
-            + 13.0 * np.exp(-((dist - (r_ecm + 2.0 * rim_w)) ** 2) / (2.0 * halo_w ** 2))
-        )
-        meniscus *= (1.0 - 0.22 * dir_dot)
-
-        if sigma_col > 0.35:
-            meniscus = fast_blur(meniscus, sigma_col * 1.15)
-            gel = fast_blur(gel, min(sigma_col * 0.85, 10.0))
-
-        # Subtle optical-section rim when Z slices off-equator (|dz| < R_ecm)
-        r_ecm_world = r_world * 1.055
-        if abs(dz_col) > 8.0 and abs(dz_col) < r_ecm_world * 0.93:
-            r_sec = np.sqrt(max(0.0, r_ecm_world ** 2 - dz_col ** 2)) * scale
-            sec_w = max(1.2, 1.45 * scale)
-            sec_strength = 0.42 * (r_sec / max(r_ecm, 1.0))
-            meniscus = meniscus + (
-                -14.0 * sec_strength * np.exp(-((dist - r_sec) ** 2) / (2.0 * sec_w ** 2))
-                + 6.0 * sec_strength * np.exp(-((dist - (r_sec + 1.8 * sec_w)) ** 2) / (2.0 * (sec_w * 1.3) ** 2))
-            )
-
-        roi += gel + meniscus
-
-    def _render_bf_somatic_subset(
-        self,
-        roi: np.ndarray,
-        sim,
-        rx: np.ndarray,
-        ry: np.ndarray,
-        sigmas: np.ndarray,
-        mask: np.ndarray,
-        scale: float,
-        draw_bridges: bool,
-        draw_flagella: bool,
-        ccx_roi: float,
-        ccy_roi: float,
-        r_col: float,
-    ) -> None:
-        """Vectorized depth-binned rendering of 3D somatic cells in brightfield."""
-        rh, rw = roi.shape
-        idxs = np.where(mask)[0]
-        if len(idxs) == 0:
-            return
-
-        # 1) Delicate gossamer cytoplasmic bridges linking neighboring in-focus cells
-        if draw_bridges and len(sim._bridge_edges) > 0:
-            a = sim._bridge_edges[:, 0]
-            b = sim._bridge_edges[:, 1]
-            near = mask[a] & mask[b] & (sigmas[a] < 1.9) & (sigmas[b] < 1.9)
-            if np.any(near):
-                bridge_buf = np.zeros((rh, rw), dtype=np.float32)
-                for ia, ib in zip(a[near], b[near]):
-                    avg_s = 0.5 * (float(sigmas[ia]) + float(sigmas[ib]))
-                    val = 12.5 * max(0.25, 1.0 - avg_s / 2.2)
-                    p0 = (int(round(rx[ia] * 16)), int(round(ry[ia] * 16)))
-                    p1 = (int(round(rx[ib] * 16)), int(round(ry[ib] * 16)))
-                    cv2.line(bridge_buf, p0, p1, val, 1, cv2.LINE_AA, shift=4)
-                roi -= bridge_buf
-
-        # 2) Delicate radial biflagella on sharp equatorial rim cells (>= 20x)
-        if draw_flagella:
-            flag_buf = np.zeros((rh, rw), dtype=np.float32)
-            flag_len = 5.6 * scale
-            for i in idxs:
-                if sigmas[i] > 1.1:
-                    continue
-                dx_c = float(rx[i] - ccx_roi)
-                dy_c = float(ry[i] - ccy_roi)
-                d_c = float(np.hypot(dx_c, dy_c))
-                if d_c < r_col * 0.85:
-                    continue
-                ux, uy = dx_c / (d_c + 1e-6), dy_c / (d_c + 1e-6)
-                tx, ty = -uy, ux
-                phase = float(sim.rotation_angle * 3.0 + i * 0.7)
-                sway = 0.22 * np.sin(phase)
-                val = 9.0 * max(0.3, 1.0 - float(sigmas[i]) / 1.3)
-                for side in (-1.0, 1.0):
-                    sx = float(rx[i] + ux * (1.4 * scale))
-                    sy = float(ry[i] + uy * (1.4 * scale))
-                    mx = sx + (ux * 0.60 + tx * (side * 0.22 + sway)) * flag_len
-                    my = sy + (uy * 0.60 + ty * (side * 0.22 + sway)) * flag_len
-                    ex = sx + (ux * 1.00 + tx * (side * 0.48 - sway * 0.7)) * flag_len
-                    ey = sy + (uy * 1.00 + ty * (side * 0.48 - sway * 0.7)) * flag_len
-                    cv2.line(
-                        flag_buf,
-                        (int(round(sx * 16)), int(round(sy * 16))),
-                        (int(round(mx * 16)), int(round(my * 16))),
-                        val, 1, cv2.LINE_AA, shift=4,
-                    )
-                    cv2.line(
-                        flag_buf,
-                        (int(round(mx * 16)), int(round(my * 16))),
-                        (int(round(ex * 16)), int(round(ey * 16))),
-                        val * 0.55, 1, cv2.LINE_AA, shift=4,
-                    )
-            roi -= flag_buf
-
-        # 3) Vectorized depth-binned somatic cell bodies + refractive phase halos
-        xs = rx[idxs]
-        ys = ry[idxs]
-        sigs = sigmas[idxs]
-        b0, b1, w1 = _bin_weights(sigs)
-        w0 = 1.0 - w1
-
-        # Intrinsic somatic cell Gaussian width (viewport px) — crisp small refractile somatic cells
-        sig_cell = max(0.62, 0.84 * scale)
-        # Integrated flux needed so peak after GaussianBlur(sig_cell) ≈ 126 ADU
-        flux_scale = float(2.0 * np.pi * sig_cell * sig_cell)
-        # Depth attenuation: back-hemisphere cells (draw_bridges=False) gently veiled through ECM
-        depth_atten = 0.78 if not draw_bridges else 1.0
-        base_amp = (
-            124.0
-            * depth_atten
-            * flux_scale
-            * (0.80 + 0.24 * np.minimum(sim.somatic_brightness[idxs], 1.45))
-            * sim._somatic_size[idxs]
-        )
-        # Eccentric chloroplast dark basal pole offset (for sharp bins)
-        cdx = sim._chloro_dir_world[idxs, 0].astype(np.float32) * (sig_cell * 0.50)
-        cdy = sim._chloro_dir_world[idxs, 1].astype(np.float32) * (sig_cell * 0.50)
-
-        total_delta = np.zeros((rh, rw), dtype=np.float32)
-
-        for b in range(_N_BINS):
-            m0 = (b0 == b) & (w0 > 0.01)
-            m1 = (b1 == b) & (w1 > 0.01)
-            if not (np.any(m0) or np.any(m1)):
-                continue
-
-            sig_b = float(_BLUR_BINS[b])
-            sig_tot = float(np.hypot(sig_cell, sig_b))
-
-            # Gently preserve defocused contrast so front/back hemisphere cells
-            # read as soft, delicate translucent spots (not heavy dark blotches)
-            defocus_keep = 1.0 + 0.19 * (sig_b ** 0.90)
-
-            imp = np.zeros((rh, rw), dtype=np.float32)
-            for m, wt_arr in ((m0, w0), (m1, w1)):
-                if not np.any(m):
-                    continue
-                wt = wt_arr[m]
-                _splat_bilinear(imp, xs[m], ys[m], base_amp[m] * wt * defocus_keep)
-                if b <= 1:
-                    # Slight eccentric basal chloroplast darkening (cup-shaped body)
-                    _splat_bilinear(
-                        imp, xs[m] + cdx[m], ys[m] + cdy[m],
-                        base_amp[m] * 0.26 * wt,
-                    )
-
-            ab = fast_blur(imp, sig_tot)
-            # Crisp dark-olive absorption with realistic translucent ceiling
-            ab_sat = 142.0 * (1.0 - np.exp(-ab / 142.0))
-
-            # Crisp bright hyaline sheath / Becke phase halo around in-focus somatic cells
-            if b <= 3:
-                sig_halo = float(np.hypot(sig_cell * 2.15, sig_b))
-                hb = fast_blur(imp, sig_halo)
-                halo_gain = 0.48 * max(0.22, 1.0 - sig_b / 4.2)
-                # Luminous bright hyaline ring around each somatic cell
-                halo = np.maximum(0.0, hb * halo_gain - ab * 0.06)
-                total_delta += halo - ab_sat
-            else:
-                total_delta -= ab_sat * 0.68
-
-        roi += total_delta
-
-    def _draw_bf_daughter(
-        self,
-        canvas: np.ndarray,
-        sim,
-        idx: int,
-        gx: float,
-        gy: float,
-        gz: float,
-        emb_world: np.ndarray,
-        center_xy: tuple[float, float],
-        scale: float,
-        z_focus: float,
-        obj: int,
-    ) -> None:
-        """Render a single dense, richly stippled daughter colony in brightfield."""
-        h, w = canvas.shape
-        jr_world = float(sim._gonidia_radius[idx])
-        jr = max(4.0, jr_world * scale)
-        # Daughter spheres show pronounced depth contrast when axially offset
-        sig = float(self._defocus_sigma(abs(gz - z_focus), obj)) * 1.30
-
-        pad = int(np.ceil(max(8.0, jr * 0.28 + sig * 3.0 + 4.0)))
-        x0 = max(0, int(np.floor(gx - jr)) - pad)
-        x1 = min(w, int(np.ceil(gx + jr)) + pad)
-        y0 = max(0, int(np.floor(gy - jr)) - pad)
-        y1 = min(h, int(np.ceil(gy + jr)) + pad)
-        if x0 >= x1 or y0 >= y1:
-            return
-
-        ph, pw = y1 - y0, x1 - x0
-        lcx, lcy = gx - x0, gy - y0
-
-        yy, xx = np.ogrid[0:ph, 0:pw]
-        dx = (xx - lcx).astype(np.float32)
-        dy = (yy - lcy).astype(np.float32)
-        dist = np.sqrt(dx * dx + dy * dy)
-        rn = dist / max(jr, 1.0)
-        inside = rn < 1.0
-
-        # 1) Dense dark daughter spheroid body (darker limb, translucent core)
-        body = np.zeros((ph, pw), dtype=np.float32)
-        r_in = 0.78
-        rn_c = np.minimum(rn, 1.0)
-        thick = np.zeros_like(dist)
-        m_sh = inside & (rn_c >= r_in)
-        m_co = inside & (rn_c < r_in)
-        thick[m_sh] = np.sqrt(np.maximum(0.0, 1.0 - rn_c[m_sh] ** 2))
-        thick[m_co] = (
-            np.sqrt(np.maximum(0.0, 1.0 - rn_c[m_co] ** 2))
-            - np.sqrt(np.maximum(0.0, r_in ** 2 - rn_c[m_co] ** 2))
-        )
-        tmax = float(thick.max()) if thick.max() > 0 else 1.0
-        thick /= tmax
-
-        dens_mult = float(sim.gonidia_brightness[idx])
-        dir_dot = (-dx * 0.707 - dy * 0.707) / max(jr, 1.0)
-        # Lighter translucent hyaline interior inside daughter sphere (so crisp embryonic cells pop!)
-        body[inside] = (
-            -(14.0 + 38.0 * thick[inside]) * dens_mult
-            + 14.0 * dir_dot[inside] * (0.35 + 0.65 * rn_c[inside])
-        )
-
-        # 2) Razor-crisp glassy hyaline capsule rim (thin dark refractive wall + luminous inner/outer Becke halo)
-        rim_w = max(0.68, 0.68 * scale)
-        halo_w = max(1.15, 1.25 * scale)
-        rim = (
-            -78.0 * np.exp(-((dist - jr) ** 2) / (2.0 * rim_w ** 2))
-            + 28.0 * np.exp(-((dist - (jr + 1.80 * rim_w)) ** 2) / (2.0 * halo_w ** 2))
-            + 20.0 * np.exp(-((dist - (jr - 1.75 * rim_w)) ** 2) / (2.0 * (halo_w * 0.85) ** 2))
-        )
-        rim *= (1.0 - 0.22 * dir_dot)
-
-        # 3) Individually resolved crisp miniature embryonic somatic cells inside daughter sphere!
-        emb_vp = self._world_to_vp(emb_world, center_xy, scale, (h, w))
-        ex = emb_vp[:, 0] - x0
-        ey = emb_vp[:, 1] - y0
-        ez_rel = (emb_world[:, 2] - gz).astype(np.float32)
-
-        sig_emb = max(0.48, 0.50 * scale)
-        emb_flux = float(2.0 * np.pi * sig_emb * sig_emb)
-        z_norm = ez_rel / max(jr_world, 1.0)
-        # Split front/equatorial embryonic cells (sharp high-contrast) vs back cells (soft translucent)
-        wt_front = (0.35 + 0.65 * np.clip((z_norm + 0.25) / 0.95, 0.0, 1.0)).astype(np.float32)
-        emb_amps = 126.0 * emb_flux * wt_front * sim._daughter_emb_bright[idx]
-
-        imp = np.zeros((ph, pw), dtype=np.float32)
-        _splat_bilinear(imp, ex, ey, emb_amps)
-        stipple = fast_blur(imp, sig_emb)
-        stipple_sat = 144.0 * (1.0 - np.exp(-stipple / 144.0))
-        # High-clarity interstitial hyaline gaps + luminous micro-halo around each embryonic cell
-        stipple_bg = fast_blur(stipple_sat, max(1.4, sig_emb * 2.6))
-        stipple_relief = np.where(inside, -1.16 * stipple_sat + 0.66 * stipple_bg, 0.0)
-
-        patch = body + rim + stipple_relief
-
-        # 4) True per-daughter 3D Z-defocus blur + subtle depth occlusion through parent sphere
-        depth_veil = 1.0 - 0.18 * float(np.clip(-(gz - sim.colony_pos[2]) / max(sim.colony_radius, 1.0), 0.0, 1.0))
-        patch *= depth_veil
-        if sig > 0.30:
-            patch = fast_blur(patch, sig)
-
-        roi = canvas[y0:y1, x0:x1]
-        neg = np.minimum(patch, 0.0)
-        pos = np.maximum(patch, 0.0)
-        atten_factor = np.exp(neg / 158.0)
-        canvas[y0:y1, x0:x1] = np.clip(roi * atten_factor + pos, 14.0, 252.0)
-
-    # ────────────────────────────────────────────────────────────────────
-    # Mode 1: Chlorophyll Autofluorescence
-    # ────────────────────────────────────────────────────────────────────
-
-    def render_chlorophyll(
-        self,
-        sim,
-        somatic_world: np.ndarray,
-        gonidia_world: np.ndarray,
-        daughter_emb_world: list[np.ndarray],
-        center_xy: tuple[float, float],
-        scale: float,
-        shape: tuple[int, int],
-    ) -> np.ndarray:
-        """Render widefield chlorophyll autofluorescence (individual cups + stippled daughters)."""
-        h, w = shape
-        obj = sim.current_objectiv
-        z_focus = float(sim.focal_plane - sim.tissue_z)
-        acc = np.zeros((h, w), dtype=np.float32)
-
-        col_vp = self._world_to_vp(
-            sim.colony_pos.reshape(1, 3), center_xy, scale, shape
-        )[0]
-        ccx, ccy = float(col_vp[0]), float(col_vp[1])
-        r_world = float(sim.colony_radius)
-        r_col = r_world * scale
-
-        pad = int(np.ceil(max(32.0, r_col * 0.28 + 24.0)))
-        x0 = max(0, int(np.floor(ccx - r_col)) - pad)
-        x1 = min(w, int(np.ceil(ccx + r_col)) + pad)
-        y0 = max(0, int(np.floor(ccy - r_col)) - pad)
-        y1 = min(h, int(np.ceil(ccy + r_col)) + pad)
-        if x0 >= x1 or y0 >= y1:
-            return np.zeros((h, w), dtype=np.uint8)
-
-        rh, rw = y1 - y0, x1 - x0
-        rcx, rcy = ccx - x0, ccy - y0
-        roi = acc[y0:y1, x0:x1]
-
-        # ── 1. Very delicate tangential chlorophyll limb-scatter veil ────
-        dz_col = float(z_focus - sim.colony_pos[2])
-        sigma_col = float(self._defocus_sigma(abs(dz_col), obj))
-        yy, xx = np.ogrid[0:rh, 0:rw]
-        dist = np.sqrt((xx - rcx) ** 2 + (yy - rcy) ** 2).astype(np.float32)
-        rim_w = max(1.8, 2.1 * scale)
-        limb_veil = 12.0 * np.exp(-((dist - r_col * 0.99) ** 2) / (2.0 * rim_w ** 2))
-        if sigma_col > 0.35:
-            limb_veil = fast_blur(limb_veil, sigma_col)
-        roi += limb_veil
-
-        # ── 2. Vectorized somatic cell cup-shaped chloroplasts (3D PSF!) ──
-        som_vp = self._world_to_vp(somatic_world, center_xy, scale, shape)
-        som_rx = som_vp[:, 0] - x0
-        som_ry = som_vp[:, 1] - y0
-        som_dz = np.abs(somatic_world[:, 2].astype(np.float32) - z_focus)
-        som_sig = self._defocus_sigma(som_dz, obj)
-        b0, b1, w1 = _bin_weights(som_sig)
-        w0 = 1.0 - w1
-
-        sig_cell = max(0.75, 1.02 * scale)
-        flux_scale = float(2.0 * np.pi * sig_cell * sig_cell)
-        base_amp = (
-            195.0
-            * flux_scale
-            * sim.somatic_brightness
-            * (0.85 + 0.15 * sim._somatic_size)
-        )
-        # Cup-shaped chloroplast dipole offset (bright cup apex + dim basal notch)
-        cdx = sim._chloro_dir_world[:, 0].astype(np.float32) * (sig_cell * 0.52)
-        cdy = sim._chloro_dir_world[:, 1].astype(np.float32) * (sig_cell * 0.52)
-
-        for b in range(_N_BINS):
-            m0 = (b0 == b) & (w0 > 0.01)
-            m1 = (b1 == b) & (w1 > 0.01)
-            if not (np.any(m0) or np.any(m1)):
-                continue
-
-            sig_b = float(_BLUR_BINS[b])
-            sig_tot = float(np.hypot(sig_cell, sig_b))
-            # Natural PSF dimming on out-of-focus hemisphere dots so the sharp
-            # equatorial ring shines brightest while hemisphere dots stay distinct
-            defocus_keep = 1.0 + 0.36 * (sig_b ** 1.0)
-
-            imp = np.zeros((rh, rw), dtype=np.float32)
-            for m, wt_arr in ((m0, w0), (m1, w1)):
-                if not np.any(m):
-                    continue
-                wt = wt_arr[m]
-                if b <= 1:
-                    # Asymmetric cup-shaped crescent: bright shifted lobe + basal hollow
-                    _splat_bilinear(imp, som_rx[m] + cdx[m], som_ry[m] + cdy[m],
-                                    base_amp[m] * 0.88 * wt)
-                    _splat_bilinear(imp, som_rx[m], som_ry[m],
-                                    base_amp[m] * 0.34 * wt)
-                    _splat_bilinear(imp, som_rx[m] - cdx[m] * 1.15, som_ry[m] - cdy[m] * 1.15,
-                                    -base_amp[m] * 0.24 * wt)
-                else:
-                    _splat_bilinear(imp, som_rx[m], som_ry[m],
-                                    base_amp[m] * wt * defocus_keep)
-
-            blurred = fast_blur(imp, sig_tot)
-            roi += np.maximum(blurred, 0.0)
-
-        # ── 3. Internal daughter colonies (lushly stippled glowing spheroids!) ──
-        if sim.n_gonidia > 0:
-            gon_vp = self._world_to_vp(gonidia_world, center_xy, scale, shape)
-            for idx in range(sim.n_gonidia):
-                self._draw_chl_daughter(
-                    acc,
-                    sim,
-                    idx,
-                    float(gon_vp[idx, 0]),
-                    float(gon_vp[idx, 1]),
-                    float(gonidia_world[idx, 2]),
-                    daughter_emb_world[idx],
-                    center_xy,
-                    scale,
-                    z_focus,
-                    obj,
-                )
-
-        # ── 4. Authentic widefield out-of-focus fluorescence bloom ─────────
-        bloom_sig = max(3.5, 5.8 * scale)
-        acc[y0:y1, x0:x1] += 0.11 * fast_blur(acc[y0:y1, x0:x1], bloom_sig)
-        acc = _soft_highlight_rolloff(acc, knee=226.0, headroom=28.0)
-        return np.clip(acc, 0.0, 255.0).astype(np.uint8)
-
-    def _draw_chl_daughter(
-        self,
-        acc: np.ndarray,
-        sim,
-        idx: int,
-        gx: float,
-        gy: float,
-        gz: float,
-        emb_world: np.ndarray,
-        center_xy: tuple[float, float],
-        scale: float,
-        z_focus: float,
-        obj: int,
-    ) -> None:
-        """Render a single intensely glowing, richly stippled daughter colony in Chl."""
-        h, w = acc.shape
-        jr_world = float(sim._gonidia_radius[idx])
-        jr = max(4.0, jr_world * scale)
-        sig = float(self._defocus_sigma(abs(gz - z_focus), obj)) * 1.25
-
-        pad = int(np.ceil(max(8.0, jr * 0.30 + sig * 3.0 + 6.0)))
-        x0 = max(0, int(np.floor(gx - jr)) - pad)
-        x1 = min(w, int(np.ceil(gx + jr)) + pad)
-        y0 = max(0, int(np.floor(gy - jr)) - pad)
-        y1 = min(h, int(np.ceil(gy + jr)) + pad)
-        if x0 >= x1 or y0 >= y1:
-            return
-
-        ph, pw = y1 - y0, x1 - x0
-        lcx, lcy = gx - x0, gy - y0
-
-        yy, xx = np.ogrid[0:ph, 0:pw]
-        dist = np.sqrt((xx - lcx) ** 2 + (yy - lcy) ** 2).astype(np.float32)
-        inside = dist < jr * 1.03
-
-        # Delicate limb-brightened chlorophyll shell base (NOT a flat saturated circle!)
-        patch = np.zeros((ph, pw), dtype=np.float32)
-        rim_sig = max(0.95, jr * 0.085)
-        g_bright = float(sim.gonidia_brightness[idx])
-        shell_glow = g_bright * (
-            30.0 * np.exp(-((dist - jr * 0.95) ** 2) / (2.0 * rim_sig ** 2))
-            + 9.0 * np.exp(-(dist ** 2) / (2.0 * (max(2.0, jr * 0.68)) ** 2))
-        )
-        patch[inside] = shell_glow[inside]
-
-        # Vectorized dense glowing embryonic chloroplasts (crisp resolved stippling!)
-        emb_vp = self._world_to_vp(emb_world, center_xy, scale, (h, w))
-        ex = emb_vp[:, 0] - x0
-        ey = emb_vp[:, 1] - y0
-        ez_rel = np.abs(emb_world[:, 2] - gz).astype(np.float32)
-
-        sig_emb = max(0.54, 0.55 * scale)
-        emb_flux = float(2.0 * np.pi * sig_emb * sig_emb)
-        z_norm = ez_rel / max(jr_world, 1.0)
-        # Limb-brightened equatorial embryonic cells glow brightest
-        wt = (0.68 + 0.52 * (1.0 - np.minimum(z_norm, 1.0))).astype(np.float32)
-        emb_amps = 98.0 * emb_flux * g_bright * wt * sim._daughter_emb_bright[idx]
-
-        imp = np.zeros((ph, pw), dtype=np.float32)
-        _splat_bilinear(imp, ex, ey, emb_amps)
-        patch += fast_blur(imp, sig_emb)
-
-        # Preserve crisp granular contrast before defocus blur
-        patch = _soft_highlight_rolloff(patch, knee=210.0, headroom=36.0)
-
-        if sig > 0.30:
-            # Natural widefield defocus softening (soft glow, zero flat blowout)
-            patch = fast_blur(patch, sig) * (1.0 + 0.04 * min(sig, 4.0))
-
-        acc[y0:y1, x0:x1] += patch
-
-    # ────────────────────────────────────────────────────────────────────
-    # Mode 2: Pherophorin ECM (PhII:YFP)
-    # ────────────────────────────────────────────────────────────────────
-
-    def render_pherophorin(
-        self,
-        sim,
-        somatic_world: np.ndarray,
-        gonidia_world: np.ndarray,
-        voronoi_verts_world: np.ndarray,
-        voronoi_mid_world: np.ndarray,
-        center_xy: tuple[float, float],
-        scale: float,
-        shape: tuple[int, int],
-    ) -> np.ndarray:
-        """Render pherophorin ECM glycoprotein shell + crisp 3D Voronoi honeycomb lattice."""
-        h, w = shape
-        obj = sim.current_objectiv
-        z_focus = float(sim.focal_plane - sim.tissue_z)
-        acc = np.zeros((h, w), dtype=np.float32)
-
-        col_vp = self._world_to_vp(
-            sim.colony_pos.reshape(1, 3), center_xy, scale, shape
-        )[0]
-        ccx, ccy = float(col_vp[0]), float(col_vp[1])
-        r_world = float(sim.colony_radius)
-        r_ecm_world = r_world * 1.045
-        r_ecm = r_ecm_world * scale
-
-        pad = int(np.ceil(max(30.0, r_ecm * 0.28 + 20.0)))
-        x0 = max(0, int(np.floor(ccx - r_ecm)) - pad)
-        x1 = min(w, int(np.ceil(ccx + r_ecm)) + pad)
-        y0 = max(0, int(np.floor(ccy - r_ecm)) - pad)
-        y1 = min(h, int(np.ceil(ccy + r_ecm)) + pad)
-        if x0 >= x1 or y0 >= y1:
-            return np.zeros((h, w), dtype=np.uint8)
-
-        rh, rw = y1 - y0, x1 - x0
-        rcx, rcy = ccx - x0, ccy - y0
-        roi = acc[y0:y1, x0:x1]
-
-        # ── 1. Outer ECM boundary shell with true 3D limb-brightening & Z-sectioning ──
-        dz_col = float(z_focus - sim.colony_pos[2])
-        sigma_col = float(self._defocus_sigma(abs(dz_col), obj))
-        yy, xx = np.ogrid[0:rh, 0:rw]
-        dist = np.sqrt((xx - rcx) ** 2 + (yy - rcy) ** 2).astype(np.float32)
-        rn = dist / max(r_ecm, 1.0)
-
-        veil = np.zeros((rh, rw), dtype=np.float32)
-        inside = rn < 1.0
-        limb_path = 1.0 / np.sqrt(np.maximum(0.08, 1.0 - np.minimum(rn, 0.999) ** 2))
-        veil[inside] = 5.5 * np.minimum(limb_path[inside], 3.8)
-
-        rim_sig = max(1.05, 1.25 * scale)
-        outer_rim = 132.0 * np.exp(-((dist - r_ecm) ** 2) / (2.0 * rim_sig ** 2))
-        outer_rim += 26.0 * np.exp(-((dist - r_ecm * 1.01) ** 2) / (2.0 * (rim_sig * 2.5) ** 2))
-        if sigma_col > 0.35:
-            outer_rim = fast_blur(outer_rim, sigma_col)
-            veil = fast_blur(veil, max(1.5, sigma_col * 0.7))
-        else:
-            veil = fast_blur(veil, max(1.2, 1.1 * scale))
-        roi += veil + outer_rim
-
-        # Crisp optical-section ring when Z slices off-equator (|dz| < R_ecm)
-        if abs(dz_col) > 6.0 and abs(dz_col) < r_ecm_world * 0.95:
-            r_sec = np.sqrt(max(0.0, r_ecm_world ** 2 - dz_col ** 2)) * scale
-            sec_sig = max(1.05, 1.25 * scale)
-            sec_w = 0.85 * (r_sec / max(r_ecm, 1.0))
-            roi += 118.0 * sec_w * np.exp(-((dist - r_sec) ** 2) / (2.0 * sec_sig ** 2))
-
-        # ── 2. Crisp 3D Spherical Voronoi Honeycomb Compartment Lattice ──
-        if len(sim._voronoi_edges) > 0:
-            v_vp = self._world_to_vp(voronoi_verts_world, center_xy, scale, shape)
-            vx = v_vp[:, 0] - x0
-            vy = v_vp[:, 1] - y0
-            mid_z = voronoi_mid_world[:, 2].astype(np.float32)
-            mid_dz = np.abs(mid_z - z_focus)
-            # Authentic 3D optical sectioning on the gelatinous ECM compartment lattice:
-            # crisp near the equatorial focal band, softly attenuating & blurring out of plane
-            mid_sig = self._defocus_sigma(mid_dz, obj) * 0.88
-            b0_arr, b1_arr, w1_arr = _bin_weights(mid_sig)
-
-            mid_r_xy = np.hypot(
-                voronoi_mid_world[:, 0] - sim.colony_pos[0],
-                voronoi_mid_world[:, 1] - sim.colony_pos[1],
-            )
-            limb_wt = 0.62 + 0.68 * np.clip(mid_r_xy / max(r_world, 1.0), 0.0, 1.0)
-            # Smooth continuous front-to-back optical depth attenuation (authentic 3D sectioning)
-            hemi_z = (mid_z - np.float32(sim.colony_pos[2])) / np.float32(max(r_world * 0.28, 2.0))
-            hemi_wt = np.float32(0.45) + np.float32(0.68) / (np.float32(1.0) + np.exp(-np.clip(hemi_z, -10.0, 10.0)))
-            z_sec_wt = np.exp(-np.float32(0.5) * (mid_dz / np.float32(max(r_world * 0.65, 10.0))) ** 2)
-
-            edge_bins = [None] * _N_BINS
-            thickness = max(1, int(round(0.58 * scale)))
-            edges = sim._voronoi_edges
-
-            for e_idx in range(len(edges)):
-                a, b_v = int(edges[e_idx, 0]), int(edges[e_idx, 1])
-                x_a, y_a = float(vx[a]), float(vy[a])
-                x_b, y_b = float(vx[b_v]), float(vy[b_v])
-                if (max(x_a, x_b) < -8 or min(x_a, x_b) >= rw + 8
-                        or max(y_a, y_b) < -8 or min(y_a, y_b) >= rh + 8):
-                    continue
-                p0 = (int(round(x_a * 16)), int(round(y_a * 16)))
-                p1 = (int(round(x_b * 16)), int(round(y_b * 16)))
-                base_val = (
-                    92.0
-                    * float(limb_wt[e_idx])
-                    * float(hemi_wt[e_idx])
-                    * float(0.45 + 0.55 * z_sec_wt[e_idx])
-                    * float(sim._voronoi_edge_var[e_idx])
-                )
-
-                bn0 = int(b0_arr[e_idx])
-                bn1 = int(b1_arr[e_idx])
-                wt1 = float(w1_arr[e_idx])
-                wt0 = 1.0 - wt1
-                for bn, wt in ((bn0, wt0), (bn1, wt1)):
-                    if wt < 0.02:
-                        continue
-                    if edge_bins[bn] is None:
-                        edge_bins[bn] = np.zeros((rh, rw), dtype=np.float32)
-                    # Compensate 1D line spread when blurred so honeycomb mesh stays luminous
-                    sig_bn = float(_BLUR_BINS[bn])
-                    spread_comp = 1.0 + 0.65 * sig_bn
-                    cv2.line(
-                        edge_bins[bn],
-                        p0,
-                        p1,
-                        base_val * wt * spread_comp,
-                        thickness,
-                        cv2.LINE_AA,
-                        shift=4,
-                    )
-
-            for bn in range(_N_BINS):
-                if edge_bins[bn] is None:
-                    continue
-                roi += fast_blur(edge_bins[bn], float(_BLUR_BINS[bn]))
-
-        # ── 3. Nested daughter-colony pherophorin ECM envelopes ──────────
-        if sim.n_gonidia > 0:
-            gon_vp = self._world_to_vp(gonidia_world, center_xy, scale, shape)
-            for idx in range(sim.n_gonidia):
-                gx, gy = float(gon_vp[idx, 0]), float(gon_vp[idx, 1])
-                gz = float(gonidia_world[idx, 2])
-                jr_world = float(sim._gonidia_radius[idx]) * 1.04
-                jr = max(3.5, jr_world * scale)
-                sig = float(self._defocus_sigma(abs(gz - z_focus), obj)) * 1.25
-
-                dpad = int(np.ceil(max(6.0, jr * 0.25 + sig * 3.0 + 4.0)))
-                dx0 = max(0, int(np.floor(gx - jr)) - dpad)
-                dx1 = min(w, int(np.ceil(gx + jr)) + dpad)
-                dy0 = max(0, int(np.floor(gy - jr)) - dpad)
-                dy1 = min(h, int(np.ceil(gy + jr)) + dpad)
-                if dx0 >= dx1 or dy0 >= dy1:
-                    continue
-                dyy, dxx = np.ogrid[dy0:dy1, dx0:dx1]
-                dd = np.sqrt((dxx - gx) ** 2 + (dyy - gy) ** 2).astype(np.float32)
-                drn = dd / max(jr, 1.0)
-                d_sig = max(0.95, 0.95 * scale)
-                g_bright = float(sim.gonidia_brightness[idx])
-                d_patch = g_bright * (
-                    104.0 * np.exp(-((dd - jr) ** 2) / (2.0 * d_sig ** 2))
-                    + 11.0 * np.where(
-                        drn < 1.0,
-                        1.0 / np.sqrt(np.maximum(0.14, 1.0 - np.minimum(drn, 0.999) ** 2)),
-                        0.0,
-                    )
-                )
-                if sig > 0.30:
-                    d_patch = fast_blur(d_patch, sig) * (1.0 + 0.16 * min(sig, 4.5))
-                acc[dy0:dy1, dx0:dx1] += d_patch
-
-        # ── 4. Widefield bloom & highlight knee ──────────────────────────
-        bloom_sig = max(3.0, 5.0 * scale)
-        acc[y0:y1, x0:x1] += 0.11 * fast_blur(acc[y0:y1, x0:x1], bloom_sig)
-        acc = _soft_highlight_rolloff(acc, knee=226.0, headroom=28.0)
-        return np.clip(acc, 0.0, 255.0).astype(np.uint8)
-
-    # ────────────────────────────────────────────────────────────────────
-    # Unified Transmitted Condenser Optics: Physical OpticalPathField
-    # ────────────────────────────────────────────────────────────────────
-
-    def render_transmitted_fields(
-        self,
-        sim,
-        somatic_world: np.ndarray,
-        gonidia_world: np.ndarray,
-        daughter_emb_world: list[np.ndarray],
-        center_xy: tuple[float, float],
-        scale: float,
-        shape: tuple[int, int],
-    ):
-        """Return viewport-space 3D physical OpticalPathField(opd, absorb, scatter, scale)
-        of the rotating Volvox carteri colony for unified BF / Phase / DIC / Darkfield."""
-        from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
-
-        h, w = shape
-        obj = sim.current_objectiv
-        z_focus = float(sim.focal_plane - sim.tissue_z)
-
-        opd = np.zeros((h, w), dtype=np.float32)
-        absorb = np.zeros((h, w), dtype=np.float32)
-        scatter = np.zeros((h, w), dtype=np.float32)
-
-        # ── 1. Sparse aqueous micro-debris floaters ──────────────────────
-        n_f = len(sim._floater_xy)
-        if n_f > 0:
-            fvp = self._world_to_vp(sim._floater_xy, center_xy, scale, shape)
-            for i in range(n_f):
-                fx, fy = float(fvp[i, 0]), float(fvp[i, 1])
-                fr = float(sim._floater_r[i]) * scale
-                if fx < -20 or fx >= w + 20 or fy < -20 or fy >= h + 20:
-                    continue
-                fz = float(sim._floater_z[i])
-                sig = float(self._defocus_sigma(abs(fz - z_focus), obj)) + 0.8
-                dark = float(sim._floater_dark[i])
-                rad = max(3, int(np.ceil(fr * 1.6 + sig * 2.5)))
-                fx0, fx1 = max(0, int(fx) - rad), min(w, int(fx) + rad + 1)
-                fy0, fy1 = max(0, int(fy) - rad), min(h, int(fy) + rad + 1)
-                if fx0 >= fx1 or fy0 >= fy1:
-                    continue
-                yy_f, xx_f = np.ogrid[fy0:fy1, fx0:fx1]
-                d_f = np.sqrt((xx_f - fx) ** 2 + (yy_f - fy) ** 2).astype(np.float32)
-                eff_r = max(1.0, fr + sig * 0.55)
-                atten = np.float32(dark / (1.0 + 0.35 * sig))
-                core = np.exp(-(d_f ** 2) / (2.0 * (eff_r * 0.55) ** 2))
-                opd[fy0:fy1, fx0:fx1] += core * (atten * np.float32(0.18))
-                absorb[fy0:fy1, fx0:fx1] += core * (atten * np.float32(0.14))
-                scatter[fy0:fy1, fx0:fx1] += core * (atten * np.float32(0.24))
-
-        # Colony viewport bounding box
-        col_vp = self._world_to_vp(
-            sim.colony_pos.reshape(1, 3), center_xy, scale, shape
-        )[0]
-        ccx, ccy = float(col_vp[0]), float(col_vp[1])
-        r_world = float(sim.colony_radius)
-        r_col = r_world * scale
-        r_ecm = r_col * 1.055
-
-        pad = int(np.ceil(max(26.0, r_ecm * 0.25 + 18.0)))
-        x0 = max(0, int(np.floor(ccx - r_ecm)) - pad)
-        x1 = min(w, int(np.ceil(ccx + r_ecm)) + pad)
-        y0 = max(0, int(np.floor(ccy - r_ecm)) - pad)
-        y1 = min(h, int(np.ceil(ccy + r_ecm)) + pad)
-        if x0 >= x1 or y0 >= y1:
-            return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=float(scale))
-
-        rh, rw = y1 - y0, x1 - x0
-        rcx, rcy = ccx - x0, ccy - y0
-        opd_roi = opd[y0:y1, x0:x1]
-        abs_roi = absorb[y0:y1, x0:x1]
-        sct_roi = scatter[y0:y1, x0:x1]
-
-        # ── 2. Hollow gelatinous ECM sphere (smooth spherical shell OPD + refractive meniscus) ──
-        dz_col = float(z_focus - sim.colony_pos[2])
-        sigma_col = float(self._defocus_sigma(abs(dz_col), obj))
-        yy, xx = np.ogrid[0:rh, 0:rw]
-        dx = (xx - rcx).astype(np.float32)
-        dy = (yy - rcy).astype(np.float32)
-        dist = np.sqrt(dx * dx + dy * dy)
-        r_norm = dist / max(r_ecm, 1.0)
-        inside = r_norm < 1.0
-        rn = np.minimum(r_norm, 1.0)
-
-        r_in_norm = 0.85
-        wall = np.zeros_like(dist)
-        m_shell = inside & (rn >= r_in_norm)
-        m_core = inside & (rn < r_in_norm)
-        wall[m_shell] = np.sqrt(np.maximum(0.0, 1.0 - rn[m_shell] ** 2))
-        wall[m_core] = (
-            np.sqrt(np.maximum(0.0, 1.0 - rn[m_core] ** 2))
-            - np.sqrt(np.maximum(0.0, r_in_norm ** 2 - rn[m_core] ** 2))
-        )
-        wmax = float(wall.max()) if wall.max() > 0 else 1.0
-        wall /= wmax
-
-        rim_w = max(0.95, 1.0 * scale)
-        meniscus_ring = np.exp(-((dist - r_ecm) ** 2) / (2.0 * rim_w ** 2))
-
-        ecm_opd = np.where(inside, np.float32(0.14) + np.float32(0.42) * wall, np.float32(0.0)) + np.float32(0.24) * meniscus_ring
-        ecm_abs = np.where(inside, np.float32(0.04) + np.float32(0.11) * wall, np.float32(0.0)) + np.float32(0.24) * meniscus_ring
-        ecm_sct = np.float32(0.32) * meniscus_ring + np.where(inside, np.float32(0.04) * wall, np.float32(0.0))
-
-        # Off-equator optical-section ring when Z slices off-equator
-        r_ecm_world = r_world * 1.055
-        if abs(dz_col) > 8.0 and abs(dz_col) < r_ecm_world * 0.93:
-            r_sec = np.sqrt(max(0.0, r_ecm_world ** 2 - dz_col ** 2)) * scale
-            sec_w = max(1.2, 1.45 * scale)
-            sec_strength = np.float32(0.45 * (r_sec / max(r_ecm, 1.0)))
-            sec_ring = np.exp(-((dist - r_sec) ** 2) / (2.0 * sec_w ** 2)) * sec_strength
-            ecm_opd += sec_ring * np.float32(0.22)
-            ecm_abs += sec_ring * np.float32(0.18)
-            ecm_sct += sec_ring * np.float32(0.22)
-
-        if sigma_col > 0.35:
-            ecm_opd = fast_blur(ecm_opd, min(sigma_col * 1.05, 10.0))
-            ecm_abs = fast_blur(ecm_abs, min(sigma_col * 1.05, 10.0))
-            ecm_sct = fast_blur(ecm_sct, min(sigma_col * 1.05, 10.0))
-
-        opd_roi += ecm_opd
-        abs_roi += ecm_abs
-        sct_roi += ecm_sct
-
-        # ── 3. Internal daughter colonies / gonidia (3D per-daughter Z-defocus + stippling) ──
-        if sim.n_gonidia > 0:
-            gon_vp = self._world_to_vp(gonidia_world, center_xy, scale, shape)
-            z_order = np.argsort(gonidia_world[:, 2])
-            for idx in z_order:
-                idx = int(idx)
-                gx = float(gon_vp[idx, 0])
-                gy = float(gon_vp[idx, 1])
-                gz = float(gonidia_world[idx, 2])
-                jr_world = float(sim._gonidia_radius[idx])
-                jr = max(4.0, jr_world * scale)
-                sig = float(self._defocus_sigma(abs(gz - z_focus), obj)) * 1.30
-
-                dpad = int(np.ceil(max(8.0, jr * 0.28 + sig * 3.0 + 4.0)))
-                dx0 = max(0, int(np.floor(gx - jr)) - dpad)
-                dx1 = min(w, int(np.ceil(gx + jr)) + dpad)
-                dy0 = max(0, int(np.floor(gy - jr)) - dpad)
-                dy1 = min(h, int(np.ceil(gy + jr)) + dpad)
-                if dx0 >= dx1 or dy0 >= dy1:
-                    continue
-
-                ph, pw = dy1 - dy0, dx1 - dx0
-                lcx, lcy = gx - dx0, gy - dy0
-                dyy, dxx = np.ogrid[0:ph, 0:pw]
-                dd = np.sqrt((dxx - lcx) ** 2 + (dyy - lcy) ** 2).astype(np.float32)
-                drn = dd / max(jr, 1.0)
-                d_inside = drn < 1.0
-                drn_c = np.minimum(drn, 1.0)
-
-                r_in = 0.78
-                thick = np.zeros_like(dd)
-                m_sh = d_inside & (drn_c >= r_in)
-                m_co = d_inside & (drn_c < r_in)
-                thick[m_sh] = np.sqrt(np.maximum(0.0, 1.0 - drn_c[m_sh] ** 2))
-                thick[m_co] = (
-                    np.sqrt(np.maximum(0.0, 1.0 - drn_c[m_co] ** 2))
-                    - np.sqrt(np.maximum(0.0, r_in ** 2 - drn_c[m_co] ** 2))
-                )
-                tmax = float(thick.max()) if thick.max() > 0 else 1.0
-                thick /= tmax
-
-                dens_mult = np.float32(sim.gonidia_brightness[idx])
-                d_rim_w = max(0.85, 0.85 * scale)
-                d_rim = np.exp(-((dd - jr) ** 2) / (2.0 * d_rim_w ** 2))
-
-                # Dense miniature embryonic somatic-cell stippling
-                emb_world = daughter_emb_world[idx]
-                emb_vp = self._world_to_vp(emb_world, center_xy, scale, (h, w))
-                ex = emb_vp[:, 0] - dx0
-                ey = emb_vp[:, 1] - dy0
-                ez_rel = (emb_world[:, 2] - gz).astype(np.float32)
-                sig_emb = max(0.54, 0.56 * scale)
-                emb_flux = float(2.0 * np.pi * sig_emb * sig_emb)
-                z_norm = ez_rel / max(jr_world, 1.0)
-                wt = (0.45 + 0.55 * np.clip((z_norm + 0.35) / 1.05, 0.0, 1.0)).astype(np.float32)
-                emb_amps = 1.0 * emb_flux * wt * sim._daughter_emb_bright[idx]
-
-                imp = np.zeros((ph, pw), dtype=np.float32)
-                _splat_bilinear(imp, ex, ey, emb_amps)
-                stip = fast_blur(imp, sig_emb)
-                stip_n = np.where(d_inside, np.float32(1.0) - np.exp(-stip * np.float32(0.85)), np.float32(0.0))
-
-                d_opd = (
-                    np.where(d_inside, (np.float32(0.32) + np.float32(0.46) * thick) * dens_mult, np.float32(0.0))
-                    + np.float32(0.26) * d_rim
-                    + np.float32(0.34) * stip_n
-                )
-                d_abs = (
-                    np.where(d_inside, (np.float32(0.24) + np.float32(0.34) * thick) * dens_mult, np.float32(0.0))
-                    + np.float32(0.36) * d_rim
-                    + np.float32(0.42) * stip_n
-                )
-                d_sct = (
-                    np.where(d_inside, np.float32(0.18) * thick * dens_mult, np.float32(0.0))
-                    + np.float32(0.42) * d_rim
-                    + np.float32(0.48) * stip_n
-                )
-
-                if sig > 0.30:
-                    d_opd = fast_blur(d_opd, sig)
-                    d_abs = fast_blur(d_abs, sig)
-                    d_sct = fast_blur(d_sct, sig)
-
-                opd[dy0:dy1, dx0:dx1] += d_opd
-                absorb[dy0:dy1, dx0:dx1] += d_abs
-                scatter[dy0:dy1, dx0:dx1] += d_sct
-
-        # ── 4. ~300 Surface somatic cells (depth-binned 3D splatting + bridges + flagella rim) ──
-        som_vp = self._world_to_vp(somatic_world, center_xy, scale, shape)
-        som_rx = som_vp[:, 0] - x0
-        som_ry = som_vp[:, 1] - y0
-        som_z = somatic_world[:, 2].astype(np.float32)
-        som_dz = som_z - z_focus
-        som_sig = self._defocus_sigma(np.abs(som_dz), obj)
-
-        # Delicate cytoplasmic bridges linking neighboring in-focus equatorial cells
-        if len(sim._bridge_edges) > 0:
-            a = sim._bridge_edges[:, 0]
-            b = sim._bridge_edges[:, 1]
-            near = (som_sig[a] < 1.9) & (som_sig[b] < 1.9)
-            if np.any(near):
-                bridge_buf = np.zeros((rh, rw), dtype=np.float32)
-                for ia, ib in zip(a[near], b[near]):
-                    avg_s = 0.5 * (float(som_sig[ia]) + float(som_sig[ib]))
-                    val = max(0.25, 1.0 - avg_s / 2.2)
-                    p0 = (int(round(som_rx[ia] * 16)), int(round(som_ry[ia] * 16)))
-                    p1 = (int(round(som_rx[ib] * 16)), int(round(som_ry[ib] * 16)))
-                    cv2.line(bridge_buf, p0, p1, val, 1, cv2.LINE_AA, shift=4)
-                opd_roi += bridge_buf * np.float32(0.11)
-                sct_roi += bridge_buf * np.float32(0.16)
-
-        # Delicate surface flagella scatter rim on equatorial peripheral cells (all mags!)
-        flag_buf = np.zeros((rh, rw), dtype=np.float32)
-        flag_len = max(4.2, 5.6 * scale)
-        for i in range(len(som_rx)):
-            if som_sig[i] > 1.35:
-                continue
-            dx_c = float(som_rx[i] - rcx)
-            dy_c = float(som_ry[i] - rcy)
-            d_c = float(np.hypot(dx_c, dy_c))
-            if d_c < r_col * 0.84:
-                continue
-            ux, uy = dx_c / (d_c + 1e-6), dy_c / (d_c + 1e-6)
-            tx, ty = -uy, ux
-            phase = float(sim.rotation_angle * 3.0 + i * 0.7)
-            sway = 0.22 * np.sin(phase)
-            val = max(0.30, 1.0 - float(som_sig[i]) / 1.5)
-            for side in (-1.0, 1.0):
-                sx = float(som_rx[i] + ux * (1.4 * scale))
-                sy = float(som_ry[i] + uy * (1.4 * scale))
-                mx = sx + (ux * 0.60 + tx * (side * 0.22 + sway)) * flag_len
-                my = sy + (uy * 0.60 + ty * (side * 0.22 + sway)) * flag_len
-                ex_f = sx + (ux * 1.00 + tx * (side * 0.48 - sway * 0.7)) * flag_len
-                ey_f = sy + (uy * 1.00 + ty * (side * 0.48 - sway * 0.7)) * flag_len
-                cv2.line(
-                    flag_buf,
-                    (int(round(sx * 16)), int(round(sy * 16))),
-                    (int(round(mx * 16)), int(round(my * 16))),
-                    val, 1, cv2.LINE_AA, shift=4,
-                )
-                cv2.line(
-                    flag_buf,
-                    (int(round(mx * 16)), int(round(my * 16))),
-                    (int(round(ex_f * 16)), int(round(ey_f * 16))),
-                    val * 0.55, 1, cv2.LINE_AA, shift=4,
-                )
-        opd_roi += flag_buf * np.float32(0.10)
-        sct_roi += flag_buf * np.float32(0.38)
-        abs_roi += flag_buf * np.float32(0.05)
-
-        # Depth-binned somatic cell bodies (smooth C1 interpolation across 7 blur bins)
-        b0, b1, w1 = _bin_weights(som_sig)
-        w0 = 1.0 - w1
-        sig_cell = max(0.72, 1.02 * scale)
-        flux_scale = float(2.0 * np.pi * sig_cell * sig_cell)
-        base_amp = (
-            flux_scale
-            * (0.80 + 0.24 * np.minimum(sim.somatic_brightness, 1.45))
-            * sim._somatic_size
-        )
-        cdx = sim._chloro_dir_world[:, 0].astype(np.float32) * (sig_cell * 0.55)
-        cdy = sim._chloro_dir_world[:, 1].astype(np.float32) * (sig_cell * 0.55)
-
-        for b in range(_N_BINS):
-            m0 = (b0 == b) & (w0 > 0.01)
-            m1 = (b1 == b) & (w1 > 0.01)
-            if not (np.any(m0) or np.any(m1)):
-                continue
-            sig_b = float(_BLUR_BINS[b])
-            sig_tot = float(np.hypot(sig_cell, sig_b))
-            defocus_keep = 1.0 + 0.24 * (sig_b ** 0.95)
-
-            imp = np.zeros((rh, rw), dtype=np.float32)
-            for m, wt_arr in ((m0, w0), (m1, w1)):
-                if not np.any(m):
-                    continue
-                wt = wt_arr[m]
-                _splat_bilinear(imp, som_rx[m], som_ry[m], base_amp[m] * wt * defocus_keep)
-                if b <= 1:
-                    _splat_bilinear(
-                        imp, som_rx[m] + cdx[m], som_ry[m] + cdy[m],
-                        base_amp[m] * 0.28 * wt,
-                    )
-
-            cell_f = fast_blur(imp, sig_tot)
-            cell_sat = np.float32(1.0) - np.exp(-cell_f * np.float32(0.95))
-            opd_roi += cell_sat * np.float32(0.68)
-            abs_roi += cell_sat * np.float32(0.85)
-            sct_roi += cell_sat * np.float32(0.72)
-
-        return OpticalPathField(
-            opd=opd,
-            absorb=np.maximum(absorb, np.float32(0.0)),
-            scatter=np.maximum(scatter, np.float32(0.0)),
-            scale=float(scale),
-        )
+            dx, dy = xx[y0:y1, x0:x1] - cx, yy[y0:y1, x0:x1] - cy
+            ang = np.arctan2(dy, dx) / (2 * np.pi) * N_SIL
+            edge = np.interp(ang.ravel() % N_SIL, np.arange(N_SIL + 1), np.r_[self._sil, self._sil[0]]).reshape(ang.shape) * view.scale
+            q = np.hypot(dx, dy) / edge
+            soft = 1.0 / (1.0 + np.exp(np.clip((q - 1.0) * edge / (0.6 * view.scale + 0.3 * pad), -40, 40)))
+            jelly = soft * (0.25 + 0.75 * np.sqrt(np.maximum(1.0 - q * q, 0.0)))
+            opd[y0:y1, x0:x1] += (vis * (0.2 + 0.1 * free) * jelly).astype(np.float32)
+        return opd * 0.75, np.maximum(absorb, 0.0) * 0.9, np.maximum(absorb, 0.0) * 0.12
+
+
+class View:
+    """Where the camera looks: viewport geometry in world um."""
+
+    def __init__(self, cx, cy, scale, h, w, objective, focus, stage_rotation=None):
+        self.cx, self.cy, self.scale = float(cx), float(cy), float(scale)
+        self.h, self.w, self.objective, self.focus = int(h), int(w), int(objective), float(focus)
+        self.z_sign = 1.0
+        self._stage = stage_rotation
+        self.margin = 14.0 * self.scale + 24.0
+
+    def rotate(self, m: np.ndarray) -> np.ndarray:
+        return m if self._stage is None else self._stage @ m
+
+    def images(self, pos, reach: float, period: float):
+        """Positions of a spheroid (and its periodic copies) that touch the field of view."""
+        hx, hy = 0.5 * self.w / self.scale + reach, 0.5 * self.h / self.scale + reach
+        x, y = float(pos[0]), float(pos[1])
+        if period:
+            x -= period * round((x - self.cx) / period)
+            y -= period * round((y - self.cy) / period)
+        if abs(x - self.cx) < hx and abs(y - self.cy) < hy:
+            yield x, y
