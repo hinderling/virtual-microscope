@@ -43,7 +43,7 @@ GRAIN_OPD = 0.105        # endomembranes
 NUCLEUS_OPD, ENVELOPE_OPD, CHROMATIN_OPD = -0.075, 0.075, 0.030
 NUCLEOLUS_OPD = 0.40
 VESICLE_OPD = 0.30
-LIP_OPD = 0.30           # thick rolled margin of a freshly wounded cell
+LIP_OPD = 0.27           # thick rolled margin of a freshly wounded cell
 DOME_OPD = 1.05          # mitotic sphere
 PLATE_OPD = 0.45         # condensed chromosomes
 SPARKLE = 0.95           # refracted light of round cells, which bypasses the phase plate
@@ -249,9 +249,10 @@ def _shade_light(
                 thick += f(OVERLAP_OPD) * min(max((a - e) * f(1.1), zero), one_) * ramp
 
             glint = zero
-            if lp > f(0.01) and D < f(14.0):
-                a = (D - f(4.0) - f(1.2) * p) * f(0.26)
-                thick += lp * f(LIP_OPD) * _bell(a * a) * (one_ + f(0.45) * g)
+            if lp > f(0.01) and D < f(17.0):
+                # Rolled up in some places, torn thin in others
+                a = (D - f(4.2) - f(1.8) * p - f(1.2) * bo) / (f(3.4) + f(1.3) * g + f(0.8) * br)
+                thick += lp * f(LIP_OPD) * _bell(a * a) * min(max(f(0.75) + f(0.60) * g + f(0.40) * p + f(0.12) * tl, f(0.06)), f(1.7))
             # Ruffles: a dancing margin and folds that travel back towards the cell body
             if sp > f(0.01) and D < f(21.0):
                 act = sp * (one_ - lp)
