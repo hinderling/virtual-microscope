@@ -41,6 +41,7 @@ G1, S_BUD, G2_BUD, M_BUD = 0, 1, 2, 3
 H_MAX = 0.10          # internal substep
 SLOW = 2              # organelles and detachment are updated every SLOW substeps
 CELL = 8.0            # neighbour grid spacing
+BIRTH_SCAR = 0.45     # chitin of the birth scar relative to a bud scar
 NECK = 0.55           # neck half width before the septum closes
 FLY_TOP = 46.0        # height above the glass at which a floating cell is out of sight
 
@@ -78,6 +79,7 @@ FIELDS = {
     "scar": ((NS, 4), np.float64),   # unit direction in the cell frame, chitin amount
     "nscar": ((), np.int64),
     "birth": ((4,), np.float64),
+    "plug": ((), np.float64),        # what is left of the last septum on the fresh scar
     "wall": ((2,), np.float64),      # how mature (thick, chitin-rich) the cell wall is
     "tex": ((2, 2), np.float64),
     "bond": ((), np.int64),          # sister still glued on through the old septum
@@ -227,7 +229,7 @@ def _random_shape(S, i, L, rng):
 
 
 @njit(cache=True, nogil=True, error_model="numpy")
-def _start_bud(S, i, n, rng):
+def _start_bud(S, i, n, T, rng):
     """Pick a bud site: near a pole, beside (never on) an old scar, preferably into free space."""
     a, b, c = _axes(S, i, 0)
     best, bang, bel = -1e9, 0.0, 0.0
@@ -269,6 +271,7 @@ def _start_bud(S, i, n, rng):
     S.r[i, 1] = 0.02
     S.wall[i, 1] = 0.45
     S.th[i, 1] = S.th[i, 0] + S.bang[i]
+    S.pos[i, 1, 0], S.pos[i, 1, 1], S.pos[i, 1, 2], _, _ = _bud_target(S, i, T)
     _random_shape(S, i, 1, rng)
     _init_organelles(S, i, 1, rng, True)
     # the chitin ring is laid down at the bud site and later stays behind as the bud scar
@@ -315,7 +318,7 @@ def _divide(S, i, n, T, rng):
     S.dying[j] = S.heat[j] = S.arrest[j] = S.shmoo[j] = 0.0
     S.heat[j] = S.heat[i]
     S.nscar[j] = 0
-    S.birth[j, 0], S.birth[j, 1], S.birth[j, 2], S.birth[j, 3] = -1.0, 0.0, 0.0, 0.45
+    S.birth[j, 0], S.birth[j, 1], S.birth[j, 2], S.birth[j, 3] = -1.0, 0.0, 0.0, BIRTH_SCAR
     S.fly[j], S.ftop[j] = S.fly[i], S.ftop[i]
     S.press[j], S.touch[j], S.crowd[j] = S.press[i], S.touch[i], S.crowd[i]
     for k in range(4):
@@ -323,6 +326,7 @@ def _divide(S, i, n, T, rng):
     S.bond[j] = i
     S.bonds[j] = 1.0
     S.prog[i] = S.prog[j] = 0.0
+    S.plug[i] = S.plug[j] = 1.0
     S.rt[i] = min(3.45, S.rt[i] + 0.06)     # mothers grow, and their vacuole with them,
     S.vft[i, 0] = min(0.66, S.vft[i, 0] + 0.04)      # a little with every birth
 
@@ -352,6 +356,7 @@ def _cycle(S, i, n, h, gf, hot, drug, thr, T, maxn, food, rng):
         S.shmoo[i] *= math.exp(-h * gf / (0.9 * T))
     S.r[i, 0] += (S.rt[i] - S.r[i, 0]) * (1.0 - math.exp(-h * g * 2.2 / T))
 
+    S.plug[i] *= math.exp(-h * g * 6.0 / T)
     S.wall[i, 0] += (1.0 + 0.05 * S.nscar[i] - S.wall[i, 0]) * (1.0 - math.exp(-h * g * 1.6 / T))
     if S.phase[i] > G1:
         rate = h * g / (0.55 * T)
@@ -372,7 +377,7 @@ def _cycle(S, i, n, h, gf, hot, drug, thr, T, maxn, food, rng):
     if S.phase[i] == G1:
         S.phase[i] = S_BUD
         S.timer[i] += 0.20 * T
-        _start_bud(S, i, n, rng)
+        _start_bud(S, i, n, T, rng)
     elif S.phase[i] == S_BUD:
         S.phase[i] = G2_BUD
         S.timer[i] += 0.20 * T
@@ -426,6 +431,7 @@ def _organelles(S, i, h, act, T, rng):
     em = math.exp(-h * act / 9.0)
     km = math.sqrt(1.0 - em * em)
     soft = 1.0 - math.exp(-h / 0.25)
+    slur = 1.0 - math.exp(-h / 0.8)
     live = 1.0 - S.dying[i]
 
     # cells that are not budding roll a little on the glass, which turns scars into view
@@ -504,6 +510,7 @@ def _organelles(S, i, h, act, T, rng):
         rv = S.vf[i, L] * r
         for m in range(NV):
             q = rv * (math.exp(2.4 * S.vmix[i, L, m]) / tot) ** (1.0 / 3.0)
+            q = S.vac[i, L, m, 3] + (q - S.vac[i, L, m, 3]) * slur   # membranes give way slowly
             S.vac[i, L, m, 3] = q
             if q > rbig:
                 big, rbig = m, q

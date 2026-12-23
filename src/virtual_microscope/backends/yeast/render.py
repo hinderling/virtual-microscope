@@ -137,22 +137,20 @@ class YeastRenderer:
         aloft = np.where(S.fly[:n] > 0, t * t * (3 - 2 * t), 0.0)
         fade = np.clip((44.0 - up) / 14.0, 0.0, 1.0)
         idx = np.flatnonzero(near)
-        v = {"s": s, "H": H, "W": W, "bx": bx, "by": by, "idx": idx, "m": len(idx),
+        v = {"s": s, "H": H, "W": W, "bx": bx, "by": by, "idx": idx,
              "sharp": 1.0 - aloft[idx], "ghost": (aloft * fade)[idx], "fade": fade[idx], "zf": zf,
              "sub": SUB.get(int(sim.current_objectiv), 1)}
-        geo = np.zeros((len(idx), raster.NGEO))
-        raster.geometry(S, idx, len(idx), col.T, geo)
+        geo = np.zeros((2 * len(idx), raster.NGEO))
+        v["lobes"] = raster.geometry(S, idx, len(idx), col.T, geo)
         b = self._buf.get((H, W))
         if b is None:
-            b = self._buf[(H, W)] = dict(
-                q1=np.zeros((H, W), np.float32), q2=np.zeros((H, W), np.float32),
-                id1=np.full((H, W), -1, np.int32), id2=np.full((H, W), -1, np.int32),
-                tmp=np.zeros((H, W), np.float32), share=np.zeros((H, W), np.float32))
+            b = self._buf[(H, W)] = (np.zeros((H, W, 4), np.float32), np.full((H, W, 2), -1, np.int32),
+                                     np.zeros((H, W), np.float32))
         else:
-            b["q1"][:] = b["q2"][:] = 0.0
-            b["id1"][:] = b["id2"][:] = -1
-        raster.owners(geo, len(idx), bx, by, s, b["q1"], b["q2"], b["id1"], b["id2"])
-        v["geo"], v["buf"] = geo, b
+            b[0][:] = 0.0
+            b[1][:] = -1
+        raster.owners(geo, v["lobes"], bx, by, s, b[0], b[1])
+        v["geo"], (v["top"], v["own"], v["tmp"]) = geo, b
         self._cells = (key, v)
         return v
 
@@ -211,8 +209,8 @@ class YeastRenderer:
             lev = [1.6, 3.4]
         else:
             lev = list(Z_LAYERS)
-        if hi > lev[-1] + 0.4:
-            lev += [q for q in (v["zf"] - 1.5, v["zf"] + 1.5, v["zf"] + 4.0) if q > lev[-1] + 0.5]
+        # when focused up into the stream, levels follow the focus
+        lev += [q for q in (v["zf"] - 1.5, v["zf"] + 1.5, v["zf"] + 4.0) if q > lev[-1] + 0.5]
         a = max(0, sum(q <= lo for q in lev) - 1)
         e = min(len(lev), len(lev) - sum(q >= hi for q in lev) + 1)
         lev = lev[a:max(e, a + 1)]
@@ -220,10 +218,9 @@ class YeastRenderer:
         field = np.zeros((len(lev), H, W), np.complex64)
         wave, phase = self._glass_wave(v)
         opd = phase.copy()
-        b = v["buf"]
-        raster.phase_map(S, v["idx"], v["m"], v["geo"], v["sharp"], v["bx"], v["by"], v["s"], v["sub"],
-                         sim.colony.T, self._texture(sim), b["q1"], b["q2"], b["id1"], b["id2"],
-                         b["tmp"], b["share"], np.asarray(lev), field, opd)
+        raster.phase_map(S, v["idx"], v["lobes"], v["geo"], v["sharp"], v["bx"], v["by"], v["s"], v["sub"],
+                         sim.colony.T, self._texture(sim), v["top"], v["own"], v["tmp"],
+                         np.asarray(lev), field, opd)
         return field, opd, lev
 
     def render_phase_contrast(self, sim, x0, y0, fov, h, w, zf: float = FOCUS) -> np.ndarray:
@@ -306,10 +303,8 @@ class YeastRenderer:
         v = self._view(sim, x0, y0, fov, h, w, zf)
         mag = int(sim.current_objectiv)
         layers, sig, cone = self._focus_layers(v, mag)
-        b = v["buf"]
-        raster.wall_light(sim.colony.S, v["idx"], v["m"], v["geo"], v["fade"], v["bx"], v["by"], v["s"],
-                          v["sub"], sim.colony.T, zf, cone, sig, self._chitin,
-                          b["q1"], b["q2"], b["id1"], b["id2"], layers)
+        raster.wall_light(sim.colony.S, v["idx"], v["lobes"], v["geo"], v["fade"], v["bx"], v["by"],
+                          v["s"], v["sub"], zf, cone, sig, self._chitin, v["top"], v["own"], layers)
         self._glow(v, layers, 26.0, zf, cone, sig)
         return 1.2 + self._merge(layers, sig, v["s"], mag)
 
@@ -318,10 +313,9 @@ class YeastRenderer:
         mag = int(sim.current_objectiv)
         layers, sig, cone = self._focus_layers(v, mag)
         if sim.gfp_expression:
-            b = v["buf"]
-            raster.cytosol_light(sim.colony.S, v["idx"], v["m"], v["geo"], v["fade"], v["bx"], v["by"],
+            raster.cytosol_light(sim.colony.S, v["idx"], v["lobes"], v["geo"], v["fade"], v["bx"], v["by"],
                                  v["s"], v["sub"], sim.colony.T, zf, cone, sig, self._texture(sim),
-                                 b["q1"], b["q2"], b["id1"], b["id2"], layers)
+                                 v["top"], v["own"], layers)
         self._glow(v, layers, 16.0, zf, cone, sig)
         return 2.6 + np.maximum(self._merge(layers, sig, v["s"], mag), 0.0)
 

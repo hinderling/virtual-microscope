@@ -1,15 +1,16 @@
 """Turns colony state into optical fields, pixel by pixel.
 
-Every cell is a pair of slightly irregular ellipsoids (body and bud) joined by a
-smooth neck. For each pixel we need the length of the light path through wall,
-cytoplasm, vacuole and nucleus; everything any channel shows follows from those
-lengths. ``Q`` below is the squared half-height of the cell above/below its
-mid-plane: positive inside the outline, zero on it, so it doubles as an implicit
-outline and as thickness.
+Every cell is one or two slightly irregular ellipsoids, its *lobes*: body and bud. For
+each pixel we need the length of the light path through wall, cytoplasm, vacuole and
+nucleus; everything any channel shows follows from those lengths. ``Q`` below is the
+squared half-height of a lobe above/below its mid-plane: positive inside the outline,
+zero on it, so it doubles as an implicit outline and as thickness.
 
-Neighbours pressed against each other share a contact face: the pixel belongs to
-whichever cell is thicker there, so two cells never show through one another
-unless one really lies above the other.
+Lobes pressed against each other share a contact face: a height range that two of them
+claim is counted once, so nothing shows through anything else unless one really lies
+above the other. Mother and bud are joined the same way, plus a neck that closes while
+the septum grows. When the two become separate cells there is nothing left to change,
+which is why a division never flickers.
 """
 
 from __future__ import annotations
@@ -19,9 +20,9 @@ import math
 import numpy as np
 from numba import njit
 
-from .colony import M_BUD, NG, NP, NV, _axes, _ss, septum
+from .colony import BIRTH_SCAR, M_BUD, NG, NP, NV, _axes, _ss, septum
 
-NGEO = 40            # floats of cached geometry per cell
+NGEO = 24            # floats of cached geometry per lobe
 WALL = 0.17          # cell wall thickness (um)
 K0 = 2.0 * math.pi / 0.55
 # refractive index above that of the medium
@@ -38,122 +39,123 @@ _SIN = np.sin(_PH).astype(np.float32)
 
 @njit(cache=True, nogil=True, error_model="numpy")
 def geometry(S, idx, m, T, geo):
-    """Cache what every pixel of a cell needs: transforms, outline irregularity, neck."""
+    """Cache what every pixel of a lobe needs. Returns the number of lobes.
+
+    Per lobe: x, y, cos, sin, 1/a, 1/b, c^2 | 7 egg shape, 8-11 irregularity | 12 z |
+    13 wall | 14 mating projection | 15 neck fillet, 16 septum, 17 partner lobe |
+    18-21 bounding box | 22 slot in ``idx``, 23 lobe number.
+    """
+    e = 0
     for n in range(m):
         i = idx[n]
-        g = geo[n]
-        for L in range(2):
-            o = 14 * L
-            if S.r[i, L] <= 0.0:
-                g[o + 4] = 0.0
-                continue
+        two = S.r[i, 1] > 0.0
+        for L in range(2 if two else 1):
+            g = geo[e]
             a, b, c = _axes(S, i, L)
-            g[o], g[o + 1] = S.pos[i, L, 0], S.pos[i, L, 1]
-            g[o + 2], g[o + 3] = math.cos(S.th[i, L]), math.sin(S.th[i, L])
-            g[o + 4], g[o + 5], g[o + 6] = 1.0 / a, 1.0 / b, c * c
-            g[o + 7] = S.shape[i, L, 0]
+            g[0], g[1], g[12] = S.pos[i, L, 0], S.pos[i, L, 1], S.pos[i, L, 2]
+            g[2], g[3] = math.cos(S.th[i, L]), math.sin(S.th[i, L])
+            g[4], g[5], g[6] = 1.0 / a, 1.0 / b, c * c
+            g[7] = S.shape[i, L, 0]
             crumple = 1.0 + 1.6 * S.dying[i]
             a2, a3 = 2.0 * S.shape[i, L, 1] * crumple, 2.0 * S.shape[i, L, 3] * crumple
-            g[o + 8], g[o + 9] = a2 * math.cos(S.shape[i, L, 2]), a2 * math.sin(S.shape[i, L, 2])
-            g[o + 10], g[o + 11] = a3 * math.cos(S.shape[i, L, 4]), a3 * math.sin(S.shape[i, L, 4])
-            g[o + 12] = S.pos[i, L, 2]
-            g[o + 13] = 2.0 * c * WALL * (0.55 + 0.45 * S.wall[i, L])
-        g[28] = S.shmoo[i]
-        g[29] = 1.7 * (1.0 - 0.85 * septum(S, i, T)) * min(1.0, S.r[i, 1]) if S.r[i, 1] > 0 else 0.0
-        # bounding box
-        ra = 1.10 * max(1.0 / g[4], 1.0 / g[5]) + 0.3 + 1.6 * S.shmoo[i]
-        g[30], g[31], g[32], g[33] = g[0] - ra, g[1] - ra, g[0] + ra, g[1] + ra
-        if g[18] > 0.0:
-            rb = 1.10 * max(1.0 / g[18], 1.0 / g[19]) + 0.3
-            g[30], g[31] = min(g[30], g[14] - rb), min(g[31], g[15] - rb)
-            g[32], g[33] = max(g[32], g[14] + rb), max(g[33], g[15] + rb)
+            g[8], g[9] = a2 * math.cos(S.shape[i, L, 2]), a2 * math.sin(S.shape[i, L, 2])
+            g[10], g[11] = a3 * math.cos(S.shape[i, L, 4]), a3 * math.sin(S.shape[i, L, 4])
+            g[13] = 2.0 * c * WALL * (0.55 + 0.45 * S.wall[i, L])
+            g[14] = S.shmoo[i] if L == 0 else 0.0
+            g[15] = g[16] = 0.0
+            g[17] = -1.0
+            if two:
+                g[16] = septum(S, i, T)
+                g[15] = 1.7 * (1.0 - g[16]) * min(1.0, S.r[i, 1])
+                g[17] = e + 1 - 2 * L
+            R = 1.10 * max(a, b) + 0.3 + 1.6 * g[14]
+            g[18], g[19], g[20], g[21] = g[0] - R, g[1] - R, g[0] + R, g[1] + R
+            g[22], g[23] = n, L
+            e += 1
+    return e
 
 
 @njit(cache=True, nogil=True, error_model="numpy", inline="always")
-def _lobe_q(g, o, x, y, shmoo):
-    if g[o + 4] <= 0.0:
-        return -1e3
-    dx, dy = x - g[o], y - g[o + 1]
-    u = (dx * g[o + 2] + dy * g[o + 3]) * g[o + 4]
-    v = (-dx * g[o + 3] + dy * g[o + 2]) * g[o + 5]
-    if shmoo > 0.01 and u > 0.0:
+def _lone_q(g, x, y):
+    dx, dy = x - g[0], y - g[1]
+    u = (dx * g[2] + dy * g[3]) * g[4]
+    v = (-dx * g[3] + dy * g[2]) * g[5]
+    if g[14] > 0.01 and u > 0.0:
         t = v * v / 0.20                    # blunt-tipped projection
-        u /= 1.0 + 0.42 * shmoo * math.exp(-t * t)
-    v *= 1.0 + g[o + 7] * u
+        u /= 1.0 + 0.42 * g[14] * math.exp(-t * t)
+    v *= 1.0 + g[7] * u
     r2 = u * u + v * v
     if r2 > 2.0:
-        return g[o + 6] * (1.0 - r2)
-    r2 *= 1.0 - (g[o + 8] * (u * u - v * v) - g[o + 9] * 2.0 * u * v
-                 + g[o + 10] * (u * u * u - 3.0 * u * v * v) - g[o + 11] * (3.0 * u * u * v - v * v * v))
-    return g[o + 6] * (1.0 - r2)
+        return g[6] * (1.0 - r2)
+    r2 *= 1.0 - (g[8] * (u * u - v * v) - g[9] * 2.0 * u * v
+                 + g[10] * (u * u * u - 3.0 * u * v * v) - g[11] * (3.0 * u * u * v - v * v * v))
+    return g[6] * (1.0 - r2)
 
 
 @njit(cache=True, nogil=True, error_model="numpy", inline="always")
-def _cell_q(g, x, y):
-    """(Q of the whole cell, share of the bud lobe 0..1)."""
-    q0 = _lobe_q(g, 0, x, y, g[28])
-    if g[18] <= 0.0:
-        return q0, 0.0
-    q1 = _lobe_q(g, 14, x, y, 0.0)
-    k = g[29] + 1e-3
-    d = abs(q0 - q1)
-    h = 1.0 - d / k if d < k else 0.0
-    q = (q0 if q0 > q1 else q1) + 0.25 * h * h * k
-    w = 0.5 + 0.5 * (q1 - q0) / 2.6        # wide, so body and bud blend in height and content
-    return q, (0.0 if w < 0.0 else (1.0 if w > 1.0 else w))
+def _lobe_q(geo, e, x, y):
+    """Q of lobe ``e``, including its half of the open neck to its partner."""
+    g = geo[e]
+    q = _lone_q(g, x, y)
+    k = g[15]
+    if k > 1e-3 and q > -k:
+        d = abs(q - _lone_q(geo[int(g[17])], x, y))
+        if d < k:
+            q += 0.25 * k * (1.0 - d / k) ** 2
+    return q
 
 
 @njit(cache=True, nogil=True, error_model="numpy", inline="always")
-def _box(g, x0, y0, s, W, H, grow):
-    ix0 = max(0, int((g[30] - grow - x0) * s))
-    iy0 = max(0, int((g[31] - grow - y0) * s))
-    ix1 = min(W, int((g[32] + grow - x0) * s) + 2)
-    iy1 = min(H, int((g[33] + grow - y0) * s) + 2)
-    return ix0, iy0, ix1, iy1
+def _box(g, x0, y0, s, W, H):
+    return (max(0, int((g[18] - x0) * s)), max(0, int((g[19] - y0) * s)),
+            min(W, int((g[20] - x0) * s) + 2), min(H, int((g[21] - y0) * s) + 2))
 
 
 @njit(cache=True, nogil=True, error_model="numpy")
-def owners(geo, m, x0, y0, s, q1, q2, id1, id2):
-    """The two thickest cells at every pixel (buffers must be cleared by the caller)."""
-    H, W = q1.shape
+def owners(geo, m, x0, y0, s, top, own):
+    """The two thickest lobes at every pixel: ``top`` = Q, z, Q, z and ``own`` = who.
+
+    The caller has to clear the buffers.
+    """
+    H, W, _ = own.shape
     for n in range(m):
-        g = geo[n]
-        ix0, iy0, ix1, iy1 = _box(g, x0, y0, s, W, H, 0.0)
+        z = geo[n, 12]
+        ix0, iy0, ix1, iy1 = _box(geo[n], x0, y0, s, W, H)
         for iy in range(iy0, iy1):
             y = y0 + (iy + 0.5) / s
             for ix in range(ix0, ix1):
-                q, _ = _cell_q(g, x0 + (ix + 0.5) / s, y)
-                if q > q1[iy, ix]:
-                    q2[iy, ix], id2[iy, ix] = q1[iy, ix], id1[iy, ix]
-                    q1[iy, ix], id1[iy, ix] = q, n
-                elif q > q2[iy, ix]:
-                    q2[iy, ix], id2[iy, ix] = q, n
+                q = _lobe_q(geo, n, x0 + (ix + 0.5) / s, y)
+                p, o = top[iy, ix], own[iy, ix]
+                if q <= p[2]:
+                    continue
+                if q > p[0]:
+                    p[2], p[3], o[1] = p[0], p[1], o[0]
+                    p[0], p[1], o[0] = q, z, n
+                else:
+                    p[2], p[3], o[1] = q, z, n
 
 
 @njit(cache=True, nogil=True, error_model="numpy", inline="always")
-def _shared(geo, n, q, w, q1, q2, id1, id2, iy, ix):
-    """(fraction of this cell's column that is its own, strength of a contact face here).
+def _shared(geo, n, q, p, o):
+    """(fraction of this lobe's column that is its own, strength of a contact face here).
 
-    Two columns that share a height range belong to cells pressed together: that range is
+    Two columns that share a height range belong to bodies pressed together: that range is
     counted once, mostly for the thicker one. Cells at different heights keep their full
     columns and overlap in projection, as they do under the microscope.
     """
-    o, qo = id1[iy, ix], q1[iy, ix]
-    if o == n:
-        o, qo = id2[iy, ix], q2[iy, ix]
-    if o < 0 or qo <= 0.0:
+    k = 1 if o[0] == n else 0
+    qo, zo, who = p[2 * k], p[2 * k + 1], o[k]
+    if qo <= 0.0:
         return 1.0, 0.0
-    go = geo[o]
-    zi = geo[n, 12] * (1.0 - w) + (geo[n, 26] * w if geo[n, 18] > 0.0 else 0.0)
-    zo = go[12]
-    if go[18] > 0.0 and abs(go[26] - zi) < abs(zo - zi):
-        zo = go[26]
+    zi = geo[n, 12]
     h, ho = math.sqrt(q), math.sqrt(qo)
     both = min(zi + h, zo + ho) - max(zi - h, zo - ho)
     if both <= 0.0:
         return 1.0, 0.0
     f = both / (2.0 * min(h, ho))
     face = math.exp(-((q - qo) * 0.85) ** 2) * f * f
+    if who == geo[n, 17]:
+        face *= geo[n, 16]                 # no wall between mother and bud before the septum
     # hand over gradually, or the switch between two heights would show up as a line
     lose = 1.0 - _ss(-1.3, 1.3, q - qo)
     return max(0.0, 1.0 - lose * both / (2.0 * h)), face
@@ -234,8 +236,8 @@ def _tile(tile, u, v):
 
 
 @njit(cache=True, nogil=True, error_model="numpy")
-def phase_map(S, idx, m, geo, amp, x0, y0, s, sub, T, tile, q1, q2, id1, id2, buf, share, zlev, field, opd):
-    """Accumulate each cell's scattered wave exp(i phi) - 1 into the z-level it sits in.
+def phase_map(S, idx, m, geo, amp, x0, y0, s, sub, T, tile, top, own, buf, zlev, field, opd):
+    """Accumulate each lobe's scattered wave exp(i phi) - 1 into the z-levels it sits in.
 
     ``field`` is complex64 (levels, H, W); ``opd`` collects the plain phase (radians) for
     the shared rig optics. ``sub`` x ``sub`` samples per pixel keep small cells smooth.
@@ -244,35 +246,33 @@ def phase_map(S, idx, m, geo, amp, x0, y0, s, sub, T, tile, q1, q2, id1, id2, bu
     J, H, W = field.shape
     tab = np.zeros((2 * NV + 2, 4))
     per = _LUT_N / (2.0 * math.pi)
-    for n in range(m):
-        i, g = idx[n], geo[n]
-        ix0, iy0, ix1, iy1 = _box(g, x0, y0, s, W, H, 0.0)
-        if ix1 <= ix0 or iy1 <= iy0:
+    fine = sub == 1
+    for n in np.argsort(geo[:m, 12]):          # light meets the lowest cell first
+        g = geo[n]
+        i, L, A = idx[int(g[22])], int(g[23]), amp[int(g[22])]
+        ix0, iy0, ix1, iy1 = _box(g, x0, y0, s, W, H)
+        if ix1 <= ix0 or iy1 <= iy0 or A <= 0.0:
             continue
         bridge = _organelle_table(S, i, T, tab)
-        if amp[n] <= 0.0:
-            continue
         dy_ = S.dying[i]
         cyt = DN_CYT * S.dens[i] * (1.0 - 0.45 * dy_)
         grain = 0.055 + 0.13 * dy_
-        fine = sub == 1
         # 1. phase of the cell body
         for iy in range(iy0, iy1):
             for ix in range(ix0, ix1):
-                acc = w = 0.0
+                acc = 0.0
                 for k in range(sub * sub):
                     x = x0 + (ix + ((k % sub) + 0.5) / sub) / s
                     y = y0 + (iy + ((k // sub) + 0.5) / sub) / s
-                    q, w = _cell_q(g, x, y)
+                    q = _lobe_q(geo, n, x, y)
                     if q <= 0.0:
                         continue
-                    vis, face = _shared(geo, n, q, w, q1, q2, id1, id2, iy, ix)
+                    vis, face = _shared(geo, n, q, top[iy, ix], own[iy, ix])
                     if vis <= 0.0:
                         continue
                     h = math.sqrt(q)
-                    qi = q - (g[13] * (1.0 - w) + (g[27] * w if g[18] > 0.0 else 0.0))
+                    qi = q - g[13]
                     hi = math.sqrt(qi) if qi > 0.0 else 0.0
-                    L = 1 if w > 0.5 else 0
                     qv = _vac_q(tab, L, x, y)
                     hv = min(math.sqrt(qv), hi) if qv > 0.0 else 0.0
                     qn = _nuc_q(tab, bridge, x, y)
@@ -281,63 +281,52 @@ def phase_map(S, idx, m, geo, amp, x0, y0, s, sub, T, tile, q1, q2, id1, id2, bu
                     p += 0.10 * h * DN_WALL * face       # walls seen edge-on where cells press
                     c = cyt
                     if fine:
-                        t = _tile(tile, (x - g[14 * L]) * 5.0 + 9.0 * S.tex[i, L, 0],
-                                  (y - g[14 * L + 1]) * 5.0 + 9.0 * S.tex[i, L, 1])
-                        c *= 1.0 + grain * t
+                        c *= 1.0 + grain * _tile(tile, (x - g[0]) * 5.0 + 9.0 * S.tex[i, L, 0],
+                                                 (y - g[1]) * 5.0 + 9.0 * S.tex[i, L, 1])
                     p += (hi - hv - hn) * c + hv * DN_VAC + hn * DN_NUC * S.dens[i]
                     acc += 2.0 * K0 * p * vis
                 buf[iy - iy0, ix - ix0] = acc / (sub * sub)
-                share[iy - iy0, ix - ix0] = w
         # 2. granules: small dense spheres, blurrier the further they are from mid-plane
-        if s > 1.5:
-            for L in range(2):
-                if S.r[i, L] < 0.4:
+        if s > 1.5 and S.r[i, L] >= 0.4:
+            young = min(1.0, S.r[i, L] / 1.7)
+            for k in range(NG):
+                r = S.gra[i, L, k, 3] * young
+                if r < 0.05:
                     continue
-                cth, sth = math.cos(S.th[i, L]), math.sin(S.th[i, L])
-                young = min(1.0, S.r[i, L] / 1.7)
-                for k in range(NG):
-                    r = S.gra[i, L, k, 3] * young
-                    if r < 0.05:
-                        continue
-                    px, py, pz = S.gra[i, L, k, 0], S.gra[i, L, k, 1], S.gra[i, L, k, 2]
-                    x = S.pos[i, L, 0] + px * cth - py * sth
-                    y = S.pos[i, L, 1] + px * sth + py * cth
-                    w2 = 0.55 * r * r + (0.16 * pz) ** 2 + (0.30 / s) ** 2
-                    dn = DN_POLYP if k >= NG - NP else DN_LIPID
-                    peak = K0 * dn * 1.6 * r * (0.55 * r * r) / w2
-                    R = 2.6 * math.sqrt(w2)
-                    jx0, jx1 = max(ix0, int((x - R - x0) * s)), min(ix1, int((x + R - x0) * s) + 2)
-                    jy0, jy1 = max(iy0, int((y - R - y0) * s)), min(iy1, int((y + R - y0) * s) + 2)
-                    for iy in range(jy0, jy1):
-                        yy = y0 + (iy + 0.5) / s - y
-                        for ix in range(jx0, jx1):
-                            xx = x0 + (ix + 0.5) / s - x
-                            if buf[iy - iy0, ix - ix0] > 0.0:
-                                buf[iy - iy0, ix - ix0] += peak * math.exp(-(xx * xx + yy * yy) / (2 * w2))
-        # 3. scattered wave, shared between the two z-levels next to the cell
-        z = S.pos[i, 0, 2]
+                px, py, pz = S.gra[i, L, k, 0], S.gra[i, L, k, 1], S.gra[i, L, k, 2]
+                x = g[0] + px * g[2] - py * g[3]
+                y = g[1] + px * g[3] + py * g[2]
+                w2 = 0.55 * r * r + (0.16 * pz) ** 2 + (0.30 / s) ** 2
+                dn = DN_POLYP if k >= NG - NP else DN_LIPID
+                peak = K0 * dn * 1.6 * r * (0.55 * r * r) / w2
+                R = 2.6 * math.sqrt(w2)
+                jx0, jx1 = max(ix0, int((x - R - x0) * s)), min(ix1, int((x + R - x0) * s) + 2)
+                jy0, jy1 = max(iy0, int((y - R - y0) * s)), min(iy1, int((y + R - y0) * s) + 2)
+                for iy in range(jy0, jy1):
+                    yy = y0 + (iy + 0.5) / s - y
+                    for ix in range(jx0, jx1):
+                        xx = x0 + (ix + 0.5) / s - x
+                        if buf[iy - iy0, ix - ix0] > 0.0:
+                            buf[iy - iy0, ix - ix0] += peak * math.exp(-(xx * xx + yy * yy) / (2 * w2))
+        # 3. scattered wave, split between the two z-levels next to the lobe
+        j, f = 0, 0.0
+        if J > 1 and g[12] > zlev[0]:
+            while j < J - 2 and g[12] > zlev[j + 1]:
+                j += 1
+            f = min(1.0, (g[12] - zlev[j]) / (zlev[j + 1] - zlev[j]))
         for iy in range(iy0, iy1):
             for ix in range(ix0, ix1):
                 p = buf[iy - iy0, ix - ix0]
                 if p == 0.0:
                     continue
-                opd[iy, ix] += p
                 k = int(p * per) % _LUT_N
-                re, im = amp[n] * (_COS[k] - 1.0), amp[n] * _SIN[k]
-                zz = z
-                if g[18] > 0.0:
-                    w = share[iy - iy0, ix - ix0]
-                    zz = z * (1.0 - w) + g[26] * w
-                if J == 1 or zz <= zlev[0]:
-                    field[0, iy, ix] += np.complex64(complex(re, im))
-                elif zz >= zlev[J - 1]:
-                    field[J - 1, iy, ix] += np.complex64(complex(re, im))
-                else:
-                    j = 0
-                    while zz > zlev[j + 1]:
-                        j += 1
-                    f = (zz - zlev[j]) / (zlev[j + 1] - zlev[j])
-                    field[j, iy, ix] += np.complex64(complex(re * (1 - f), im * (1 - f)))
+                re, im = A * (_COS[k] - 1.0), A * _SIN[k]
+                # this light has already been retarded by whatever else is in the column
+                k = int((opd[iy, ix] + 6.0 * math.pi) * per) % _LUT_N
+                re, im = re * _COS[k] - im * _SIN[k], re * _SIN[k] + im * _COS[k]
+                opd[iy, ix] += A * p
+                field[j, iy, ix] += np.complex64(complex(re * (1.0 - f), im * (1.0 - f)))
+                if f > 0.0:
                     field[j + 1, iy, ix] += np.complex64(complex(re * f, im * f))
 
 
@@ -361,36 +350,32 @@ def _put(layers, iy, ix, v, d, inv_s, sig):
 
 
 @njit(cache=True, nogil=True, error_model="numpy")
-def wall_light(S, idx, m, geo, amp, x0, y0, s, sub, T, zf, spread, sig, tile, q1, q2, id1, id2, layers):
+def wall_light(S, idx, m, geo, amp, x0, y0, s, sub, zf, spread, sig, tile, top, own, layers):
     """Calcofluor-White: chitin shell, bud scars, birth scar and septum of every cell."""
     _, H, W = layers.shape
-    A = 1.0 / (sub * sub)
     for n in range(m):
-        i, g = idx[n], geo[n]
-        ix0, iy0, ix1, iy1 = _box(g, x0, y0, s, W, H, 0.0)
-        zc0, zc1 = g[12] - zf, (g[26] - zf if g[18] > 0.0 else 0.0)
-        d = S.dying[i]
-        base = 105.0 * amp[n]
+        g = geo[n]
+        i, L, A = idx[int(g[22])], int(g[23]), amp[int(g[22])]
+        ix0, iy0, ix1, iy1 = _box(g, x0, y0, s, W, H)
+        zc, d = g[12] - zf, S.dying[i]
+        base = 105.0 * A * S.wall[i, L] / (sub * sub)      # young walls (buds) hold little chitin
         for iy in range(iy0, iy1):
             for ix in range(ix0, ix1):
                 for k in range(sub * sub):
                     x = x0 + (ix + ((k % sub) + 0.5) / sub) / s
                     y = y0 + (iy + ((k // sub) + 0.5) / sub) / s
-                    q, w = _cell_q(g, x, y)
+                    q = _lobe_q(geo, n, x, y)
                     if q <= 0.0:
                         continue
-                    vis, face = _shared(geo, n, q, w, q1, q2, id1, id2, iy, ix)
+                    vis, face = _shared(geo, n, q, top[iy, ix], own[iy, ix])
                     if vis <= 0.0:
                         continue
                     h = math.sqrt(q)
-                    qi = q - (g[13] * (1.0 - w) + (g[27] * w if g[18] > 0.0 else 0.0))
+                    qi = q - g[13]
                     hi = math.sqrt(qi) if qi > 0.0 else 0.0
-                    L = 1 if w > 0.5 else 0
-                    # chitin is patchy, and young walls (buds) hold little of it
-                    t = _tile(tile, (x - g[14 * L]) * 1.7 + 9.0 * S.tex[i, L, 1],
-                              (y - g[14 * L + 1]) * 1.7 + 9.0 * S.tex[i, L, 0])
-                    e = base * vis * A * (1.0 + 0.16 * t) * (S.wall[i, 0] * (1.0 - w) + S.wall[i, 1] * w)
-                    zc = zc0 * (1.0 - w) + zc1 * w
+                    t = _tile(tile, (x - g[0]) * 1.7 + 9.0 * S.tex[i, L, 1],      # patchy
+                              (y - g[1]) * 1.7 + 9.0 * S.tex[i, L, 0])
+                    e = base * vis * (1.0 + 0.16 * t)
                     half = 0.5 * (h + hi)
                     v = e * (h - hi)
                     _put(layers, iy, ix, v, abs(zc + half), spread, sig)
@@ -399,26 +384,28 @@ def wall_light(S, idx, m, geo, amp, x0, y0, s, sub, T, zf, spread, sig, tile, q1
                         _put(layers, iy, ix, 0.22 * e * h * face, abs(zc), spread, sig)
                     if d > 0.0:                      # dead cells let the dye in
                         _put(layers, iy, ix, 0.26 * e * d * hi * (1.0 + 0.5 * t), abs(zc), spread, sig)
-        _scars(S, i, g, amp[n], x0, y0, s, T, zc0, spread, sig, layers)
+        _scars(S, i, L, g, A, x0, y0, s, zf, spread, sig, layers)
 
 
 @njit(cache=True, nogil=True, error_model="numpy")
-def _scars(S, i, g, amp, x0, y0, s, T, zc, spread, sig, layers):
-    """Chitin rings on the mother surface; also the ring in the open neck and the septum."""
+def _scars(S, i, L, g, amp, x0, y0, s, zf, spread, sig, layers):
+    """Chitin rings of a lobe: bud scars, the ring in the open neck with its septum, birth scar."""
     _, H, W = layers.shape
     a, b, c = 1.0 / g[4], 1.0 / g[5], math.sqrt(g[6])
-    cth, sth = g[2], g[3]
-    ns = S.nscar[i]
-    sept = septum(S, i, T)
+    ns = S.nscar[i] if L == 0 else 0
     area = 1.0 / (s * s)
     for k in range(ns + 1):
-        sc = S.birth[i] if k == ns else S.scar[i, k]
-        amt = sc[3]
+        birth = k == ns
+        live = not birth and k == ns - 1 and S.r[i, 1] > 0.0
+        plug = 0.30 + 0.80 * S.plug[i] if (birth and ns == 0) or k == ns - 1 else 0.30
+        if live:
+            plug = 1.1 * g[16]
+        if L == 1:                                  # the future birth scar of the bud
+            nx, ny, nz, amt, plug = -1.0, 0.0, 0.0, BIRTH_SCAR * g[16], 0.30 + 0.80 * g[16]
+        else:
+            nx, ny, nz, amt = S.birth[i] if birth else S.scar[i, k]
         if amt < 0.02:
             continue
-        birth = k == ns
-        live = (k == ns - 1) and S.r[i, 1] > 0.0
-        nx, ny, nz = sc[0], sc[1], sc[2]
         R = 1.0 / math.sqrt((nx / a) ** 2 + (ny / b) ** 2 + (nz / c) ** 2)
         # local frame of the ring: centre on the surface, axis = scar direction
         px, py, pz = nx * R, ny * R, nz * R
@@ -428,32 +415,33 @@ def _scars(S, i, g, amp, x0, y0, s, T, zc, spread, sig, layers):
             tx, ty, lt = 1.0, 0.0, 1.0
         tx, ty = tx / lt, ty / lt
         bx, by, bz = -nz * ty, nz * tx, nx * ty - ny * tx
-        rr = 0.62 if birth else (0.50 if not live else min(0.50, 0.95 * S.r[i, 1]))
-        # sample ring (and septum disc) as points; each is splatted with sub-pixel weights
+        rr = min(0.62 if birth else 0.50, 0.9 * b)
+        if live:
+            rr = min(rr, 0.95 * S.r[i, 1])
+        # sample ring and the plug inside it as points; each is splatted with sub-pixel weights
         ring = 8.5 * amt * (0.55 if birth else 1.0)
         npt = 40
-        for q in range(npt + (26 if (live and sept > 0.0) or not live else 0)):
+        for q in range(npt + (26 if plug > 0.0 else 0)):
             if q < npt:
-                f, w = 2.0 * math.pi * q / npt, ring / npt
+                f, w, lift = 2.0 * math.pi * q / npt, ring / npt, 0.05
                 rad = rr
-            else:                                   # plug inside the ring
+            else:
                 u = (q - npt + 0.5) / 26.0
-                f, rad = 2.399963 * (q - npt), rr * math.sqrt(u) * 0.95
-                w = ring / 26.0 * (1.1 * sept if live else 0.30) * (0.6 if birth else 1.0)
+                f, rad, lift = 2.399963 * (q - npt), rr * math.sqrt(u) * 0.95, 0.0
+                w = ring / 26.0 * plug * (0.6 if birth else 1.0)
             cf, sf = rad * math.cos(f), rad * math.sin(f)
-            lift = 0.05 if q < npt else 0.0
             ux = px + tx * cf + bx * sf + nx * lift
             uy = py + ty * cf + by * sf + ny * lift
             uz = pz + bz * sf + nz * lift
-            wx = (g[0] + ux * cth - uy * sth - x0) * s - 0.5
-            wy = (g[1] + ux * sth + uy * cth - y0) * s - 0.5
+            wx = (g[0] + ux * g[2] - uy * g[3] - x0) * s - 0.5
+            wy = (g[1] + ux * g[3] + uy * g[2] - y0) * s - 0.5
             fx, fy = math.floor(wx), math.floor(wy)
             ix, iy = int(fx), int(fy)
             if ix < 0 or iy < 0 or ix + 1 >= W or iy + 1 >= H:
                 continue
             fx, fy = wx - fx, wy - fy
             v = amp * w / area * 22.0
-            dz = abs(zc + uz)
+            dz = abs(g[12] - zf + uz)
             _put(layers, iy, ix, v * (1 - fx) * (1 - fy), dz, spread, sig)
             _put(layers, iy, ix + 1, v * fx * (1 - fy), dz, spread, sig)
             _put(layers, iy + 1, ix, v * (1 - fx) * fy, dz, spread, sig)
@@ -471,48 +459,46 @@ def _slab(layers, iy, ix, e, zc, h, spread, sig):
 
 
 @njit(cache=True, nogil=True, error_model="numpy")
-def cytosol_light(S, idx, m, geo, amp, x0, y0, s, sub, T, zf, spread, sig, tile, q1, q2, id1, id2, layers):
+def cytosol_light(S, idx, m, geo, amp, x0, y0, s, sub, T, zf, spread, sig, tile, top, own, layers):
     """GFP reporter: fills the cytosol, enriched in the nucleus, kept out of the vacuole."""
     _, H, W = layers.shape
     tab = np.zeros((2 * NV + 2, 4))
-    A = 1.0 / (sub * sub)
     for n in range(m):
-        i, g = idx[n], geo[n]
-        ix0, iy0, ix1, iy1 = _box(g, x0, y0, s, W, H, 0.0)
+        g = geo[n]
+        i, L, A = idx[int(g[22])], int(g[23]), amp[int(g[22])]
+        ix0, iy0, ix1, iy1 = _box(g, x0, y0, s, W, H)
         if ix1 <= ix0 or iy1 <= iy0:
             continue
         bridge = _organelle_table(S, i, T, tab)
-        zc0, zc1 = g[12] - zf, (g[26] - zf if g[18] > 0.0 else 0.0)
-        gain = S.gfp[i] * 0.33 * A * amp[n]
+        zc = g[12] - zf
+        gain = S.gfp[i] * 0.33 * A / (sub * sub)
         keep = 1.0 - S.dying[i]
+        o = L * (NV + 1)
         for iy in range(iy0, iy1):
             for ix in range(ix0, ix1):
                 for k in range(sub * sub):
                     x = x0 + (ix + ((k % sub) + 0.5) / sub) / s
                     y = y0 + (iy + ((k // sub) + 0.5) / sub) / s
-                    q, w = _cell_q(g, x, y)
-                    qi = q - (g[13] * (1.0 - w) + (g[27] * w if g[18] > 0.0 else 0.0))
+                    q = _lobe_q(geo, n, x, y)
+                    qi = q - g[13]
                     if qi <= 0.0:
                         continue
-                    vis, face = _shared(geo, n, q, w, q1, q2, id1, id2, iy, ix)
+                    vis, face = _shared(geo, n, q, top[iy, ix], own[iy, ix])
                     if vis <= 0.0:
                         continue
-                    L = 1 if w > 0.5 else 0
-                    t = _tile(tile, (x - g[14 * L]) * 4.0 + 9.0 * S.tex[i, L, 0],
-                              (y - g[14 * L + 1]) * 4.0 + 9.0 * S.tex[i, L, 1])
-                    e = gain * vis * (1.0 + 0.10 * t)
-                    e *= 1.0 - 0.8 * face
-                    zc = zc0 * (1.0 - w) + zc1 * w
+                    t = _tile(tile, (x - g[0]) * 4.0 + 9.0 * S.tex[i, L, 0],
+                              (y - g[1]) * 4.0 + 9.0 * S.tex[i, L, 1])
+                    e = gain * vis * (1.0 + 0.10 * t) * (1.0 - 0.8 * face)
                     _slab(layers, iy, ix, e, zc, math.sqrt(qi), spread, sig)
-                    o = L * (NV + 1)
                     qv = _vac_q(tab, L, x, y)
                     if qv > 0.0:
-                        zv = zc
-                        for r in range(o, o + NV):   # height of the lobe in this pixel
+                        zv = wt = 0.0                # mean height of the vacuole lobes here
+                        for r in range(o, o + NV):
                             dx, dy = x - tab[r, 0], y - tab[r, 1]
-                            if tab[r, 3] ** 2 - dx * dx - dy * dy > 0.6 * qv:
-                                zv = zc + tab[r, 2]
-                        _slab(layers, iy, ix, -0.90 * e * keep, zv, math.sqrt(qv), spread, sig)
+                            u = max(tab[r, 3] ** 2 - dx * dx - dy * dy, 0.0) + 1e-6
+                            zv += u * tab[r, 2]
+                            wt += u
+                        _slab(layers, iy, ix, -0.90 * e * keep, zc + zv / wt, math.sqrt(qv), spread, sig)
                     qn = _nuc_q(tab, bridge, x, y)
                     if qn > 0.0:
                         _slab(layers, iy, ix, 0.85 * e * keep, zc + tab[o + NV, 2],
