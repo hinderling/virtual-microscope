@@ -115,65 +115,51 @@ def _composite_max(*imgs: np.ndarray) -> np.ndarray:
 # ── 2. histology ─────────────────────────────────────────────────────────────
 
 
+def _histology_stains(sim, a: float) -> np.ndarray:
+    """Picture with a stain sweep: a = 0 composite, 1 hematoxylin only, 2 eosin only, 3 composite again."""
+    a = float(np.clip(a, 0.0, 3.0))
+    k = min(int(a), 2)
+    order = (0, 1, 2, 0)
+    f = to_rgb_gray(snap_mode(sim, mode=order[k], exposure=50.0))
+    if a == k:
+        return f
+    return crossfade(f, to_rgb_gray(snap_mode(sim, mode=order[k + 1], exposure=50.0)), a - k)
+
+
 def _movie_histology(seed: int = 0) -> list[np.ndarray]:
-    """20x H&E whole-slide glide: Grade 0 normal crypts -> Grade 3 adenocarcinoma + H/E stain reveal."""
+    """One drive across a slide of colon: 10x from the lumen to the submucosa, 40x focusing, then a carcinoma."""
     from virtual_microscope.backends.histology import create_sim
 
     stop_realtime_engine()
-    sim_norm = create_sim(tissue_type="glandular", seed=seed, grade=0, internal_scale=4)
-    sim_norm.current_objectiv = 20
-
-    sim_tum = create_sim(tissue_type="glandular", seed=seed + 10, grade=3, internal_scale=4)
-    sim_tum.current_objectiv = 20
-
-    n_frames = 96
+    slide = create_sim(tissue_type="glandular", seed=seed, grade=0)
+    tumour = create_sim(tissue_type="glandular", seed=seed + 4, grade=2)
+    tumour.current_objectiv = 20
     frames: list[np.ndarray] = []
 
-    for i in range(n_frames):
-        # Continuous smooth curved 20x XY slide trajectory across world space
-        u = i / float(n_frames - 1)
-        ox = -95.0 + 190.0 * smoothstep(0.0, 0.72, u) + 18.0 * smoothstep(0.72, 1.0, u)
-        oy = -52.0 * np.cos(u * np.pi * 1.15) + 22.0 * np.sin(u * np.pi * 2.0)
-
-        if i < 32:
-            # Phase 1: Pure Grade 0 normal polarized glandular crypts & wavy pink stroma
-            sim_norm.camera_offset = np.array([ox, oy], dtype=np.float64)
-            frames.append(to_rgb_gray(snap_mode(sim_norm, mode=0, exposure=50.0)))
-        elif i < 50:
-            # Phase 2: Smooth glide transition from Grade 0 normal crypts into Grade 3 adenocarcinoma
-            a = smoothstep(32.0, 49.0, float(i))
-            sim_norm.camera_offset = np.array([ox, oy], dtype=np.float64)
-            sim_tum.camera_offset = np.array([ox - 20.0, oy], dtype=np.float64)
-            f0 = to_rgb_gray(snap_mode(sim_norm, mode=0, exposure=50.0))
-            f3 = to_rgb_gray(snap_mode(sim_tum, mode=0, exposure=50.0))
-            frames.append(crossfade(f0, f3, a))
+    for i in range(96):
+        a = b = None
+        if i < 46:
+            # low power: surface epithelium, crypts, muscularis mucosae, collagen and vessels pass by
+            u = smoothstep(-6.0, 44.0, float(i))
+            slide.current_objectiv, slide.focal_plane = 10, 0.0
+            slide.camera_offset = np.array([-30.0 + 90.0 * u, -230.0 + 620.0 * u])
+            a = to_rgb_gray(snap_mode(slide, mode=0, exposure=50.0))
+        if 40 <= i < 72:
+            # high power: the focus knob is turned through the thickness of the section
+            slide.current_objectiv = 40
+            slide.camera_offset = np.array([-30.0 + 1.1 * (i - 40), 60.0])
+            slide.focal_plane = 1.9 * np.cos((i - 40) / 32.0 * 2.0 * np.pi)
+            b = to_rgb_gray(snap_mode(slide, mode=0, exposure=50.0))
+        if i >= 66:
+            # moderately differentiated carcinoma, taken apart into its two stains
+            tumour.camera_offset = np.array([-40.0 + 2.2 * (i - 66), 0.6 * (i - 66)])
+            t = smoothstep(75.0, 78.0, float(i)) + smoothstep(82.0, 85.0, float(i)) + smoothstep(89.0, 92.0, float(i))
+            c = _histology_stains(tumour, t)
+            frames.append(c if b is None else crossfade(b, c, smoothstep(65.0, 72.0, float(i))))
+        elif b is None:
+            frames.append(a)
         else:
-            # Phase 3: Grade 3 adenocarcinoma + crisp Beer-Lambert H&E -> Hematoxylin -> Eosin -> H&E reveal
-            sim_tum.camera_offset = np.array([ox - 20.0, oy], dtype=np.float64)
-            if i < 58:
-                frames.append(to_rgb_gray(snap_mode(sim_tum, mode=0, exposure=50.0)))
-            elif i < 64:
-                he = to_rgb_gray(snap_mode(sim_tum, mode=0, exposure=50.0))
-                h_only = to_rgb_gray(snap_mode(sim_tum, mode=1, exposure=50.0))
-                frames.append(crossfade(he, h_only, smoothstep(58.0, 63.0, float(i))))
-            elif i < 71:
-                # Hold pure Hematoxylin (blue-purple pleomorphic nuclei only)
-                frames.append(to_rgb_gray(snap_mode(sim_tum, mode=1, exposure=50.0)))
-            elif i < 76:
-                h_only = to_rgb_gray(snap_mode(sim_tum, mode=1, exposure=50.0))
-                e_only = to_rgb_gray(snap_mode(sim_tum, mode=2, exposure=50.0))
-                frames.append(crossfade(h_only, e_only, smoothstep(71.0, 75.0, float(i))))
-            elif i < 83:
-                # Hold pure Eosin (pink cytoplasm & wavy collagen stroma only)
-                frames.append(to_rgb_gray(snap_mode(sim_tum, mode=2, exposure=50.0)))
-            elif i < 89:
-                e_only = to_rgb_gray(snap_mode(sim_tum, mode=2, exposure=50.0))
-                he = to_rgb_gray(snap_mode(sim_tum, mode=0, exposure=50.0))
-                frames.append(crossfade(e_only, he, smoothstep(83.0, 88.0, float(i))))
-            else:
-                frames.append(to_rgb_gray(snap_mode(sim_tum, mode=0, exposure=50.0)))
-
-    del sim_norm, sim_tum
+            frames.append(b if a is None else crossfade(a, b, smoothstep(39.0, 46.0, float(i))))
     return frames
 
 
