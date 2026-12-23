@@ -6,6 +6,7 @@ import os
 
 os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
 
+import cv2
 import numpy as np
 import pytest
 
@@ -131,7 +132,7 @@ def test_leaders_pull_fingers_out_of_a_wide_front():
         for _ in range(70):
             sim.step(dt=1.0)
         sheet = sim._sheet
-        covered = sheet.phi[sheet._world_slices()] > 0.0
+        covered = sheet.S[sheet._world_slices()] > 0.5
         half = covered.shape[1] // 2
         for side in (covered[:, :half], covered[:, half:][:, ::-1]):
             front = 2.0 * np.cumprod(side, axis=1).sum(axis=1)      # grid nodes are 2 px apart
@@ -144,11 +145,14 @@ def test_ecadherin_sits_between_cells_but_not_on_the_free_edge():
     sim = create_sim(n_cells=180, seed=6)
     for _ in range(25):
         sim.step(dt=1.0)
-    out = sim._layers()
-    free, junction = out["free"], out["junction"]
-    assert np.quantile(junction[free > 30.0], 0.97) > 0.6
-    assert junction[(free > 0.0) & (free < 4.0)].max() < 0.05
-    assert junction[free < -1.0].max() == 0.0
+    scene = sim._scene()
+    covered = scene.covered()
+    depth = cv2.distanceTransform((covered > 0.5).astype(np.uint8), cv2.DIST_L2, 5)
+    signal = scene.junctions()
+    deep, margin = signal[depth > 40.0], signal[(depth > 0.0) & (depth < 5.0)]
+    assert np.quantile(deep, 0.97) > 0.6
+    assert np.quantile(margin, 0.97) < 0.25 * np.quantile(deep, 0.97)      # only the dim cytoplasmic pool
+    assert signal[covered == 0.0].max() == 0.0
 
 
 def test_new_junctions_mature_gradually_after_the_fronts_meet():
@@ -194,7 +198,9 @@ def test_rendering_does_not_advance_the_sample():
                 _snap(b, mode, objective)
     assert np.array_equal(a.centers, b.centers)
     assert np.array_equal(a._sheet.phi, b._sheet.phi)
-    assert np.array_equal(a._cytosol.now[0], b._cytosol.now[0])
+    assert a._churn.time == b._churn.time
+    assert np.array_equal(a._dish.x, b._dish.x)
+    assert [d["x"] for d in a._wound_sparse_debris] == [d["x"] for d in b._wound_sparse_debris]
 
 
 def test_reset_restores_the_fresh_scratch():
@@ -216,3 +222,191 @@ def test_density_is_restored_by_division_not_by_insertion():
         sim.step(dt=1.0)
     now = int(sim.alive[: sim.n_cells].sum())
     assert wounded < now < 1.2 * 180
+
+
+def _nuclei(sim) -> tuple[np.ndarray, np.ndarray]:
+    """Slots and nuclear radii of flat living cells inside the field of view."""
+    s = sim._sheet
+    ids = np.flatnonzero(s.alive & (s.leave < 0.0) & (s.mit < 0.0) & (s.age > 60.0) & (s.x > 0) & (s.x < 512) & (s.y > 0) & (s.y < 512))
+    return ids, s.r0[ids] * np.sqrt(s.nuc_axes[ids].prod(1))
+
+
+def test_cells_deform_against_each_other_instead_of_overlapping():
+    """Confluent cells tile the plane; nuclei keep clear of each other also where the sheet is dragged."""
+    sim = create_sim(n_cells=180, seed=11)
+    sheet = sim._sheet
+    rows, cols = sheet._world_slices()
+    for _ in range(6):
+        for _ in range(20):
+            sim.step(dt=1.0)
+        S = sheet.S[rows, cols]
+        inner = cv2.erode((S > 0.5).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+        assert np.quantile(S[inner], 0.005) > 0.70 and np.quantile(S[inner], 0.995) < 1.25
+        ids, r = _nuclei(sim)
+        d = np.hypot(sheet.x[ids, None] - sheet.x[ids], sheet.y[ids, None] - sheet.y[ids]) + 1e3 * np.eye(len(ids))
+        assert np.mean((d < 0.75 * (r[:, None] + r)).any(1)) < 0.03
+
+
+@pytest.mark.parametrize("dt", [1.0, 0.25])
+def test_outlines_change_gradually(dt):
+    """No patch of substrate is covered or bared at once, also while cells round up, split and are squeezed out."""
+    sim = create_sim(n_cells=180, seed=13)
+    sheet = sim._sheet
+    window = sheet._world_slices()
+    for _ in range(round(90 / dt)):
+        before = np.minimum(sheet.S[window], 1.0)
+        area, alive = sheet.area.copy(), sheet.alive & (sheet.mit < 0.0)
+        sim.step(dt=dt)
+        k = np.flatnonzero(alive & sheet.alive[: len(alive)] & (area > 100.0))
+        k = k[(sheet.x[k] > 0) & (sheet.x[k] < 512) & (sheet.y[k] > 0) & (sheet.y[k] < 512)]
+        assert np.abs(sheet.area[k] / area[k] - 1.0).max() < 0.20
+        # A border moves less than two grid nodes per step
+        assert np.abs(np.minimum(sheet.S[window], 1.0) - before).max() < 0.95 * max(dt, 0.5)
+
+
+def test_mitoses_are_seen_from_the_start_and_go_on():
+    """Someone who opens the sample sees dividing cells at once, during closure and long after it."""
+    sim = create_sim(n_cells=180, seed=14)
+    sheet = sim._sheet
+
+    def _round():
+        inside = (sheet.x > 0) & (sheet.x < 512) & (sheet.y > 0) & (sheet.y < 512)
+        return int((sheet.alive & inside & (sheet.rounding() > 0.5)).sum())
+    seen = [_round()]
+    for _ in range(300):
+        sim.step(dt=1.0)
+        seen.append(_round())
+    seen = np.array(seen)
+    assert seen[:30].max() >= 2
+    assert all(part.mean() > 0.5 for part in np.array_split(seen, 6))
+    assert seen.max() < 0.12 * 180                      # but never a synchronous burst
+
+
+def test_daughters_share_the_mother_and_separate_smoothly():
+    sim = create_sim(n_cells=180, seed=15, confluent=True)
+    sheet = sim._sheet
+    pair, gap = None, []
+    for _ in range(120):
+        sim.step(dt=0.5)
+        if pair is None:
+            new = np.flatnonzero(sheet.alive & (sheet.sister >= 0) & (sheet.since < 0.6))
+            if len(new) == 0:
+                continue
+            i = int(new[0])
+            pair = (i, int(sheet.sister[i]))
+        i, j = pair
+        if sheet.since[i] < 30.0:
+            assert 0.6 < sheet.area[i] / sheet.area[j] < 1.0 / 0.6
+            gap.append(float(np.hypot(sheet.x[i] - sheet.x[j], sheet.y[i] - sheet.y[j])))
+    gap = np.array(gap)
+    assert gap[0] < 4.0 and gap[-1] > 12.0
+    assert np.abs(np.diff(gap)).max() < 1.8
+
+
+def test_squeezed_cells_leave_as_floating_corpses():
+    """A dying cell shrinks, is replaced by a refractile ball in the same place and then drifts away."""
+    sim = create_sim(n_cells=180, seed=16, confluent=True)
+    sheet = sim._sheet
+    middle = np.hypot(sheet.x - 256, sheet.y - 256) + 1e6 * ~sheet.alive
+    c = int(np.argmin(middle))
+    sheet.leave[c] = 0.0
+    area, gone = sheet.area[c], False
+    track = []
+    for _ in range(80):
+        sim.step(dt=1.0)
+        body = [d for d in sim._wound_sparse_debris if d["source"] == "shed" and np.hypot(d["x"] - 256, d["y"] - 256) < 60]
+        track += [(d["x"], d["y"], d["alpha"], d["z_float"]) for d in body[:1]]
+        gone |= not sheet.alive[c]
+        if not gone:
+            assert sheet.area[c] < 1.10 * area
+            area = sheet.area[c]
+    x, y, alpha, z = np.array(track).T
+    assert gone and area < 40.0
+    assert np.hypot(np.diff(x), np.diff(y)).max() < 2.0
+    assert np.abs(np.diff(alpha)).max() < 0.15 and alpha.max() > 0.9
+    assert z[-1] > z[0] + 3.0
+    assert sim._sheet.S[sheet._world_slices()][100:156, 100:156].min() > 0.4        # the gap has closed under it
+
+
+def test_scratch_marks_stay_put_while_cells_crawl_over_them():
+    sim = create_sim(n_cells=180, seed=17)
+    grooves = sim._dish.across.copy()
+    assert len(grooves) >= 3 and np.abs(grooves - 256.0).max() < 90.0
+    for _ in range(40):
+        sim.step(dt=1.0)
+    assert np.array_equal(sim._dish.across, grooves)
+    other = create_sim(n_cells=180, seed=17, confluent=True)
+    assert len(other._dish.across) == 0
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_nuclei_can_be_segmented_and_match_the_ground_truth(seed):
+    """A plain Otsu threshold on DAPI finds nearly every nucleus where the ground truth says."""
+    sim = create_sim(n_cells=180, seed=seed)
+    for _ in range(20):
+        sim.step(dt=1.0)
+    img = cv2.GaussianBlur(_snap(sim, 1).astype(np.uint8), (0, 0), 1.0)
+    _, mask = cv2.threshold(img, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    n, _, stats, spots = cv2.connectedComponentsWithStats(mask)
+    spots = spots[1:][stats[1:, cv2.CC_STAT_AREA] > 25]
+    n = sim.n_cells
+    truth = sim.centers[:n][sim.alive[:n]]
+    truth = truth[((truth > 10) & (truth < 502)).all(1)]
+    d = np.hypot(truth[:, None, 0] - spots[None, :, 0], truth[:, None, 1] - spots[None, :, 1]).min(1)
+    assert (d < 9.0).mean() > 0.93
+    assert abs(len(spots) - len(truth)) < 0.22 * len(truth)
+
+
+@pytest.mark.parametrize("objective", [10, 20, 40, 100])
+def test_images_have_no_holes(objective):
+    """Phase contrast never clips to black patches, whatever debris is in view."""
+    for seed in (3, 4):
+        sim = create_sim(n_cells=180, seed=seed)
+        for _ in range(3):
+            assert _snap(sim, 0, objective).min() > 5.0
+            for _ in range(12):
+                sim.step(dt=1.0)
+
+
+def test_a_long_unobserved_period_gives_the_same_picture_as_watching_it():
+    """Skipping time closes the wound as far, keeps cells apart and lineages traceable."""
+    for lag in (45.0, 120.0):
+        watched, skipped = (create_sim(n_cells=180, seed=3) for _ in range(2))
+        start = watched.get_wound_area()
+        for _ in range(int(lag)):
+            watched.step(dt=1.0)
+        n = skipped.n_cells
+        skipped.fast_forward(lag)
+        assert abs(watched.get_wound_area() - skipped.get_wound_area()) < 0.2 * start
+        a, b = (int(s.alive[: s.n_cells].sum()) for s in (watched, skipped))
+        assert abs(a - b) < 0.12 * a
+        assert skipped.alive[:n].sum() > 0.9 * watched.alive[:n].sum()
+        S = skipped._sheet.S[skipped._sheet._world_slices()]
+        assert np.quantile(S, 0.995) < 1.3
+        assert skipped._time == watched._time
+
+
+def test_wound_can_be_segmented_in_phase_contrast():
+    """The usual exercise works in spite of debris and residue: the gap is where local texture is weak."""
+    def _blur(im, sigma):
+        return cv2.GaussianBlur(im, (0, 0), sigma)
+
+    scores = []
+    for seed in (18, 3, 9):
+        sim = create_sim(n_cells=180, seed=seed)
+        for _ in range(20):
+            sim.step(dt=1.0)
+        image = _snap(sim, 0)
+        sheet = sim._sheet
+        bare = (sheet.S[sheet._world_slices()] < 0.5).astype(np.uint8)
+        bare = cv2.resize(bare, image.shape[::-1], interpolation=cv2.INTER_NEAREST) > 0
+        detail = image - _blur(image, 30)
+        texture = np.sqrt(np.maximum(_blur(detail ** 2, 5) - _blur(detail, 5) ** 2, 0.0))
+        texture = _blur(np.minimum(texture, np.quantile(texture, 0.97)), 4)
+        best = 0.0
+        for limit in np.quantile(texture, np.linspace(0.05, 0.5, 19)):
+            _, labels, stats, _ = cv2.connectedComponentsWithStats((texture < limit).astype(np.uint8))
+            gap = labels == 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+            best = max(best, (gap & bare).sum() / (gap | bare).sum())
+        scores.append(best)
+    assert np.mean(scores) > 0.7 and min(scores) > 0.55, scores

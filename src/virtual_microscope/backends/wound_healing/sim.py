@@ -18,15 +18,16 @@ from functools import lru_cache
 import cv2
 import numpy as np
 
-from virtual_microscope.backends.cleavage_furrow.sim import _get_base_tiles
-from virtual_microscope.backends.cleavage_furrow.tissue import N_DIR, CytosolNoise
+from virtual_microscope.backends.cleavage_furrow.litter import FLOW, dust_map, light_field
+from virtual_microscope.backends.cleavage_furrow.texture import Churn
 from virtual_microscope.backends.wound_healing import debris as db
 from virtual_microscope.backends.wound_healing import render as rd
 from virtual_microscope.backends.wound_healing.debris import (  # noqa: F401  (public for tools and tests)
     MAX_ACTIVE_LASER_DEBRIS as _MAX_ACTIVE_LASER_DEBRIS,
 )
 from virtual_microscope.backends.wound_healing.debris import _render_laser_debris_phase  # noqa: F401
-from virtual_microscope.backends.wound_healing.sheet import DIVISION_RATE, GRID, Sheet
+from virtual_microscope.backends.wound_healing.dish import Dish
+from virtual_microscope.backends.wound_healing.sheet import DIVISION_RATE, GRID, N_DIR, Sheet, smooth
 from virtual_microscope.pipeline.image_utils import fast_blur
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
@@ -36,16 +37,17 @@ from virtual_microscope.sims.voronoi.tissue_dynamics import _ELECTRODE_VECTORS, 
 SPEED_REF = 2.4             # ``migration_speed`` at which the sheet moves with its reference speed
 MOTILITY_REF = 0.5          # the same for ``random_motility``
 GALVANO_DRIFT = 0.16        # px / step of directed crawling per unit of galvanotaxis strength
-TEXTURE_PX = 128.0          # period of the cytoplasmic texture (world px)
 BORDER = 6.0                # cells are listed from this depth inside the world until as far outside
 CLOSED_AREA = 6.0           # px^2 of bare substrate below which a wound counts as closed
+LEAP_FROM, SETTLE = 16.0, 6.0      # unobserved time (steps) that is skipped / simulated after skipping
 KILL_FRACTION = 0.25        # illuminated share of a cell that is lethal
 
 PHASE_LEVEL = 118.0         # grey level of the empty field in phase contrast
 PHASE_CONTRAST = 0.92
 SHOULDER, HEADROOM = 165.0, 75.0      # highlights approach SHOULDER + HEADROOM ...
 TOE, FOOTROOM = 66.0, 45.0            # ... and shadows TOE - FOOTROOM
-DAPI_GAIN, ECAD_GAIN, CYTO_GAIN = 230.0, 88.0, 7.0
+DAPI_GAIN, ECAD_GAIN = 190.0, 112.0
+DAPI_STAIN = 1.9            # DAPI is a dim dye, but nuclei bind a lot of it
 FLUO_FLOOR = 5.0            # camera offset and medium autofluorescence
 HAZE = 0.10                 # out-of-focus light in widefield fluorescence
 
@@ -99,13 +101,19 @@ class WoundHealingSim(DynamicVoronoiSim):
         self._wound_rng = np.random.default_rng(int(self.seed) + 4242)
 
         self._layers_cache: tuple | None = None
+        self._shading_maps: dict[tuple, np.ndarray] = {}
         self._viewport_direct = False
-        self._cytosol = CytosolNoise(_get_base_tiles(), TEXTURE_PX, self.seed)
+        self._churn = Churn(self.seed)
+        self._dish = Dish(self.width, self.height, self.seed)
         self._sheet = Sheet(self.width, self.height, self.n_cells, self.seed)
-        self._cell_slot = np.flatnonzero(self._inside(0.0))[: self.n_cells]
+        self._cell_slot = self._sheet.first.copy()
+        self._alive_seen = np.ones(self.n_cells, bool)
+        self._gone = np.zeros(self.n_cells, bool)       # an index is never given to another cell
         self._recompute_tissue()
         self._remember_start()
-        rd.warm_up(self._sheet, self._cytosol)
+        # Load or compile the drawing kernels before the first image is taken
+        scene = rd.Scene(self._sheet, self._churn, self._marks(), 0.0, 0.0, 0.125, 64, 64, 0.0)
+        scene.light(), scene.dna(), scene.junctions()
 
     # ── Sheet <-> public per-cell arrays ──────────────────────────────────
 
@@ -122,7 +130,7 @@ class WoundHealingSim(DynamicVoronoiSim):
             return
         n = self.n_cells
         slot = self._cell_slot
-        killed = slot[self._alive_seen & ~self.alive[:n]] if hasattr(self, "_alive_seen") else slot[:0]
+        killed = slot[self._alive_seen & ~self.alive[:n]]
         killed = killed[s.alive[killed]]
         if len(killed):                     # e.g. targeted laser ablation of single cells
             dead = np.zeros(s.cap, bool)
@@ -134,6 +142,7 @@ class WoundHealingSim(DynamicVoronoiSim):
         current = slot[self._live_listed()]
         listed[current] = True
         s.born, born = [], s.born
+        s.freed[:] = False
         mothers = {d: m for m, d in born}
         for c in np.flatnonzero(self._inside(-BORDER) & ~listed):
             self._list_cell(int(c), mothers.get(int(c)))
@@ -159,11 +168,8 @@ class WoundHealingSim(DynamicVoronoiSim):
         self._invalidate_render_cache()
 
     def _live_listed(self) -> np.ndarray:
-        """Which public cells still exist; an index is never given to another cell."""
-        n = self.n_cells
-        if not hasattr(self, "_gone"):
-            self._gone = np.zeros(n, bool)
-        return self._sheet.alive[self._cell_slot] & ~self._gone[:n]
+        """Which public cells still exist."""
+        return self._sheet.alive[self._cell_slot] & ~self._gone[: self.n_cells]
 
     def _list_cell(self, slot: int, mother_slot: int | None) -> None:
         """Append sheet cell ``slot`` to the public arrays."""
@@ -191,8 +197,8 @@ class WoundHealingSim(DynamicVoronoiSim):
 
     def _default_brightness(self, slot):
         """Marker brightness of cells that are not listed (yet)."""
-        t = self._sheet.tex_off[slot]
-        return 0.7 + 0.3 * t[..., 0], 0.6 + 0.3 * t[..., 1]
+        t = self._sheet.look[slot]
+        return 0.7 + 0.3 * t[..., 1], 0.6 + 0.3 * t[..., 5]
 
     def _marks(self) -> dict:
         """Relative DAPI and E-cadherin brightness of every sheet cell."""
@@ -267,7 +273,7 @@ class WoundHealingSim(DynamicVoronoiSim):
             s.death_rate += self._homeostatic_base_apo * min(n / max(self.target_cells, 1), 3.0)
         speed, field = self._drive()
         s.step(dt, speed, field, coarse)
-        self._cytosol.step(dt)
+        self._churn.step(dt)
 
     # Migration, wound closure, division and death are all part of the sheet
     def _update_wound_phantoms(self, dt: float, max_sub: int | None = None) -> None: ...
@@ -279,15 +285,27 @@ class WoundHealingSim(DynamicVoronoiSim):
 
     def _step_debris(self, dt: float) -> None:
         """Debris lifts off, drifts, fades; cells that crawl under attached debris lift it."""
-        items = self._wound_sparse_debris
-        if not items or dt <= 0.0:
+        if dt <= 0.0:
             return
         s = self._sheet
+        label = str(getattr(self, "_fluidics_target_label", "") or "")
+        self._dish.step(dt, 0.35 * FLOW.get(label, 0.0), s)
+        items = self._wound_sparse_debris
+        # Dying cells are squeezed out of the sheet as refractile balls
+        known = {d.get("host", -1) for d in items}
+        for c in np.flatnonzero(s.alive & (s.leave >= 0.0)):
+            if int(c) not in known:
+                items.append(db.corpse(c, s.x[c], s.y[c], s.r_mean, self._time, self._debris_rng))
         for d in items:
-            if d.get("stuck"):
-                i = int(np.clip((d["x"] + s.pad) / GRID, 0, s.gnx - 1))
-                j = int(np.clip((d["y"] + s.pad) / GRID, 0, s.gny - 1))
-                d["stuck"] = bool(s.phi[j, i] < 2.0)
+            c = d.get("host", -1)
+            if c >= 0:
+                if s.alive[c] and s.leave[c] >= 0.0:
+                    d["x"], d["y"], d["alpha"] = float(s.x[c]), float(s.y[c]), float(smooth((s.leave[c] - 14.0) / 22.0))
+                    d["vx"], d["vy"] = float(s.vx[c]), float(s.vy[c])
+                else:
+                    d["host"] = -1
+            elif d.get("stuck"):
+                d["stuck"] = bool(s.coverage_at(d["x"], d["y"]) < 0.7)
         while dt > 1e-9:
             part = min(dt, 2.0)
             items = db.step(items, part, self._debris_rng, self.width, self.height)
@@ -307,27 +325,28 @@ class WoundHealingSim(DynamicVoronoiSim):
         self._step_debris(dt)
 
     def fast_forward(self, dt: float) -> None:
-        """Catch up a long unobserved period with coarser internal steps."""
+        """Catch up a long unobserved period: skip most of it, then let the sheet settle."""
         dt = float(dt)
         if dt <= 0.0:
             return
         if getattr(self, "_fluidics_fixed", False):
             self._time += dt
             return
-        n = max(1, math.ceil(dt / 12.0))
-        rate = self._temp_rate_factor()
-        for _ in range(n):
-            part = dt / n * rate
-            self._migrate(part, coarse=12.0)
-            self._sync_perfusion_drug_state(part)
-            self._sync_fluidics_state(part)
-            self._apply_translocation(part)
-            for hook in self._step_hooks:
-                hook(part)
+        part = dt * self._temp_rate_factor()
+        if part > LEAP_FROM:
+            self._sheet.leap(part - SETTLE, self._drive()[0])
+            self._migrate(SETTLE)
+        else:
+            self._migrate(part)
+        self._sync_perfusion_drug_state(part)
+        self._sync_fluidics_state(part)
+        self._apply_translocation(part)
+        for hook in self._step_hooks:
+            hook(part)
         self._step_debris(dt)
         self._accumulate_z_drift(dt)
         self._recompute_tissue()
-        self.frame_count += n
+        self.frame_count += 1
         self._time += dt
 
     # ── Wounds ────────────────────────────────────────────────────────────
@@ -342,9 +361,10 @@ class WoundHealingSim(DynamicVoronoiSim):
             self.wound_region = self._wound_mask = self._wound_phantoms = self._wound_phantom_weights = None
             return
         rows, cols = s._world_slices()
-        j, i = np.nonzero(s.phi[rows, cols][::4, ::4] < 0.0)
+        S = s.S[rows, cols]
+        j, i = np.nonzero(S[::4, ::4] < 0.5)
         if len(j) == 0:
-            j, i = (np.array([v // 4]) for v in np.unravel_index(int(np.argmin(s.phi[rows, cols])), s.phi[rows, cols].shape))
+            j, i = (np.array([v // 4]) for v in np.unravel_index(int(np.argmin(S)), S.shape))
         self._wound_phantoms = np.column_stack([i, j]) * 4.0 * GRID
         self._wound_phantom_weights = np.zeros(len(j))
 
@@ -389,7 +409,10 @@ class WoundHealingSim(DynamicVoronoiSim):
         zone = max(0.8 * jagged * math.sqrt(self.width * self.height / max(int(self.alive[:n].sum()), 1)), 1e-6)
         dead = self.alive[:n] & (self._wound_rng.random(n) < np.clip(0.5 - 0.5 * dist / zone, 0.0, 1.0))
         sites = self.centers[:n][dead].copy()
+        foot, _ = self._sheet.footprint(self._cell_slot[dead], self.height, self.width)
         res = self._open_wound(dead, None, (shape, center, size), area, append=False)
+        if shape != "circle":
+            self._dish.scratch(center, size, foot)
         self._wound_sparse_debris = db.scrapings(sites, self._sheet.r_mean, self._time, self.seed)
         return res
 
@@ -413,6 +436,7 @@ class WoundHealingSim(DynamicVoronoiSim):
         ys, xs = np.nonzero(mask)
         region = ("mask", (float(xs.mean()), float(ys.mean())), (float(np.ptp(xs) + 1), float(np.ptp(ys) + 1)))
         centers = [tuple(map(float, c)) for c in self.centers[:n][dead]]
+        self._dish.burn(*self._sheet.footprint(self._cell_slot[dead], self.height, self.width), mask)
         res = self._open_wound(dead, mask, region, mask.copy(), append)
         return {**res, "ablation_mask_area": int(mask.sum()), "ablated_centers": centers}
 
@@ -549,7 +573,8 @@ class WoundHealingSim(DynamicVoronoiSim):
         """Restore the settled sheet and cut the configured scratch again."""
         self._sheet = copy.deepcopy(self._sheet_start)
         self._sheet.version = -1
-        self._cytosol = CytosolNoise(_get_base_tiles(), TEXTURE_PX, self.seed)
+        self._churn = Churn(self.seed)
+        self._dish = Dish(self.width, self.height, self.seed)
         # Forget all cells that were listed since the sheet settled
         self._cell_slot = self._slot_start.copy()
         n = len(self._cell_slot)
@@ -613,31 +638,30 @@ class WoundHealingSim(DynamicVoronoiSim):
         """Signed distance (um) of the focal plane from the mid-plane of the sheet."""
         return float(self.focal_plane - self.tissue_z)
 
-    def _layers(self) -> dict:
-        """Sample layers of the current field of view, shared by all channels."""
+    def _scene(self) -> rd.Scene:
+        """The current field of view, shared by all channels."""
         view = self._view()
         key = (view, self._focus(), self._sheet.version)
         if self._layers_cache is None or self._layers_cache[0] != key:
             ox, oy, scale, h, w = view
-            out = rd.raster(self._sheet, self._cytosol, self._marks(), ox, oy, scale, h, w, self._focus())
-            self._layers_cache = (key, out)
+            self._layers_cache = (key, rd.Scene(self._sheet, self._churn, self._marks(), ox, oy, scale, h, w, self._focus()), {})
         return self._layers_cache[1]
 
-    def _transmitted(self) -> dict:
-        """The same layers with granules and floating debris added to the transmitted-light fields."""
-        out = self._layers()
-        if not out.get("complete"):
-            ox, oy, scale, _, _ = self._view()
-            rd.add_granules(self._sheet, out, ox, oy, scale, self._focus())
-            self._augment_transmitted_fields_full(out["opd"], out["absorb"], out["scatter"], scale, ox, oy)
-            out["complete"] = True
-        return out
+    def _transmitted(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Optical path, absorption and scatter of the whole sample in view."""
+        scene, done = self._scene(), self._layers_cache[2]
+        if "light" not in done:
+            out = scene.light().copy()
+            self._dish.draw(out, scene.covered(), scene.ox, scene.oy, scene.scale, scene.focus)
+            self._augment_transmitted_fields_full(*out, scene.scale, scene.ox, scene.oy)
+            done["light"] = out
+        return done["light"]
 
     def _phase_image(self) -> np.ndarray:
         scale = self._view()[2]
-        out = self._transmitted()
-        blur = 0.55 + 0.30 * math.sqrt(scale)
-        rel = rd.phase_contrast(out["opd"], out["absorb"], out["scatter"], scale, blur)
+        blur = 0.50 + 0.30 * math.sqrt(scale)
+        rel = rd.phase_contrast(*self._transmitted(), scale, blur)
+        rel *= self._shading(0, rel.shape)
         img = np.float32(PHASE_LEVEL) * (np.float32(1.0) + np.float32(PHASE_CONTRAST) * (rel - np.float32(1.0)))
         # Refractile cells are many times brighter than the field; the camera curve compresses them
         over = np.maximum(img - np.float32(SHOULDER), np.float32(0.0))
@@ -649,17 +673,27 @@ class WoundHealingSim(DynamicVoronoiSim):
     def _fluo_image(self, mode: int) -> np.ndarray:
         """Photon signal of DAPI (1) or E-cadherin (2) without camera offset."""
         ox, oy, scale, h, w = self._view()
-        out = self._layers()
+        scene = self._scene()
         if mode == 1:
-            sig = np.float32(DAPI_GAIN) * out["dna"] + np.float32(1.6) * out["cyto"]
+            sig = np.float32(DAPI_GAIN) * scene.dna()
             if self._wound_sparse_debris:
                 extra = np.zeros((1, h, w), np.float32)
                 db.add_debris_dna(self._wound_sparse_debris, extra, ox, oy, scale, self._focus())
                 sig += extra[0]
         else:
-            sig = np.float32(ECAD_GAIN) * out["junction"] + np.float32(CYTO_GAIN) * out["cyto"]
+            sig = np.float32(ECAD_GAIN) * scene.junctions()
         sig += np.float32(HAZE) * fast_blur(sig, 9.0 * math.sqrt(scale))
+        sig *= self._shading(mode, sig.shape)
         return sig
+
+    def _shading(self, mode: int, shape: tuple[int, int]) -> np.ndarray:
+        """Uneven illumination and dust on the optics; both stay put when the stage moves."""
+        fluo, obj = int(mode > 0), int(self.current_objectiv)
+        key = (fluo, obj, shape)
+        if key not in self._shading_maps:
+            seed = int(self.seed) + 17 * fluo
+            self._shading_maps[key] = light_field(shape, seed, (0.13, 0.20)[fluo]) * dust_map(shape, int(self.seed), 0 if fluo else obj)
+        return self._shading_maps[key]
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
         self._viewport_direct = mode in (0, 1, 2)
@@ -682,6 +716,9 @@ class WoundHealingSim(DynamicVoronoiSim):
         """Fixed sub-level noise; hides contour lines that 8-bit rounding leaves in dim gradients."""
         return np.random.default_rng(0).uniform(-0.5, 0.5, shape).astype(np.float32)
 
+    def _brightness_scale_for_active_fluorophore(self) -> float:
+        return super()._brightness_scale_for_active_fluorophore() * (DAPI_STAIN if self.mode == 1 else 1.0)
+
     def _crop_fov(self, full: np.ndarray) -> np.ndarray:
         return full if self._viewport_direct else super()._crop_fov(full)
 
@@ -691,12 +728,11 @@ class WoundHealingSim(DynamicVoronoiSim):
         return cv2.GaussianBlur(self._fluo_image(mode_id), (0, 0), _PSF[mode_id].get(int(self.current_objectiv), 0.8))
 
     def _render_transmitted_fields(self) -> OpticalPathField:
-        out = self._transmitted()
-        return OpticalPathField(opd=out["opd"], absorb=out["absorb"], scatter=out["scatter"], scale=self._view()[2])
+        opd, absorb, scatter = self._transmitted()
+        return OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=self._view()[2])
 
     def _build_transmitted_fields_full(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
         """Transmitted-light fields of the whole world at one sample per world px."""
-        out = rd.raster(self._sheet, self._cytosol, self._marks(), 0.0, 0.0, 1.0, self.height, self.width, self._focus())
-        rd.add_granules(self._sheet, out, 0.0, 0.0, 1.0, self._focus())
-        self._augment_transmitted_fields_full(out["opd"], out["absorb"], out["scatter"], 1)
-        return out["opd"], out["absorb"], out["scatter"], 1
+        out = rd.Scene(self._sheet, self._churn, self._marks(), 0.0, 0.0, 1.0, self.height, self.width, self._focus()).light().copy()
+        self._augment_transmitted_fields_full(*out, 1)
+        return out[0], out[1], out[2], 1

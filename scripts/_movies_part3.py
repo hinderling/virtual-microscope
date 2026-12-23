@@ -380,7 +380,7 @@ def movie_voronoi(seed: int = 0) -> list[np.ndarray]:
 # ── 11. wound_healing ────────────────────────────────────────────────────────
 
 def movie_wound_healing(seed: int = 0) -> list[np.ndarray]:
-    """10x SLM laser ablation + radial wound closure + DAPI/E-cadherin reveal."""
+    """10x SLM laser ablation, closure by crawling cells, mitoses; DAPI/E-cadherin reveal as the gap seals."""
     from virtual_microscope.backends.wound_healing import setup_wound_healing
 
     stop_realtime_engine()
@@ -413,10 +413,10 @@ def movie_wound_healing(seed: int = 0) -> list[np.ndarray]:
         if alpha > 0.0:
             core.setConfig("Channel", "DAPI")
             core.setExposure(100.0)
-            nuc_rgb = _lut_fixed(core.snap(), (40.0, 185.0, 255.0), lo=6.0, hi=238.0)
+            nuc_rgb = _lut_fixed(core.snap(), (40.0, 185.0, 255.0), lo=6.0, hi=215.0)
             core.setConfig("Channel", "membrane")
             core.setExposure(100.0)
-            mem_rgb = _lut_fixed(core.snap(), (245.0, 45.0, 215.0), lo=7.0, hi=200.0)
+            mem_rgb = _lut_fixed(core.snap(), (245.0, 45.0, 215.0), lo=7.0, hi=255.0)
             fluo_rgb = screen_merge(nuc_rgb, mem_rgb)
         else:
             fluo_rgb = None
@@ -428,7 +428,7 @@ def movie_wound_healing(seed: int = 0) -> list[np.ndarray]:
         else:
             frames.append(crossfade(bf_rgb, fluo_rgb, alpha))
 
-        sim.step(dt=0.55)
+        sim.step(dt=0.8)
 
     return frames
 

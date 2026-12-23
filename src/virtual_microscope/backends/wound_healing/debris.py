@@ -20,18 +20,21 @@ DEFOCUS_PX = 0.62          # blur radius (world px) per um of defocus
 CHROMATIN_GAIN = 1.7       # decondensed DNA of lysed nuclei binds DAPI strongly
 GLINT = 2.3               # refracted light at the centre of an intact dead cell
 LEAK_TAU = 75.0            # steps in which dead cells lose their contents and refractility
-DETACH_RATE = 1.0 / 90.0   # loss of dead cells that still stick to the plastic (per step)
+DETACH_RATE = 1.8 / 90.0   # loss of dead cells that still stick to the plastic (per step)
 
 # kind: (peak optical path, profile power, rim, absorption, scatter); a low power is a flat
 # sheet, 0.5 a sphere, 2 a soft body.  Intact dead cells are refractile: on top of this they get
 # a highlight ``GLINT`` that fades as their membrane leaks.
 _OPTICS = {
-    "ghost": (0.30, 0.45, 0.10, 0.05, 0.16),
+    "ghost": (0.13, 0.40, 0.11, 0.03, 0.10),       # empty hull with a crumpled margin and some contents
     "bleb": (0.85, 0.50, 0.00, 0.08, 0.60),
     "granule": (0.42, 0.60, 0.00, 0.12, 0.40),
     "dead": (0.95, 0.55, 0.00, 0.02, 0.10),        # intact, rounded
     "leaky": (0.34, 0.45, 0.06, 0.05, 0.12),       # membrane broken: dull and granular
     "shred": (0.40, 0.35, 0.18, 0.08, 0.45),
+    "grain": (0.34, 0.60, 0.00, 0.10, 0.12),
+    "flake": (0.07, 0.30, 0.07, 0.02, 0.05),       # scrap of a membrane or of the matrix
+    "strand": (0.00, 1.00, 0.00, 0.00, 0.00),      # rolled-up strip of the sheet: only its lumps
 }
 
 
@@ -53,16 +56,46 @@ def _lumps(rng, intact: bool) -> np.ndarray:
 
     Columns: angle, distance and size (relative to the radius), optical path, highlight.
     """
-    n = int(rng.integers(6, 14))
+    n = int(rng.integers(12, 30))
     grains = np.column_stack([
-        rng.uniform(0.0, 2.0 * math.pi, n), 0.85 * np.sqrt(rng.uniform(0.0, 1.0, n)),
-        rng.uniform(0.08, 0.22, n), rng.uniform(0.10, 0.45, n), rng.uniform(0.0, 0.12, n)])
+        rng.uniform(0.0, 2.0 * math.pi, n), 0.88 * np.sqrt(rng.uniform(0.0, 1.0, n)),
+        np.clip(rng.lognormal(math.log(0.075), 0.55, n), 0.03, 0.34), rng.uniform(-0.12, 0.34, n), rng.uniform(0.0, 0.12, n)])
     m = int(rng.integers(1, 6)) if intact else int(rng.integers(0, 3))
     side = rng.uniform(0.0, 2.0 * math.pi)              # blebs prefer one side
     blebs = np.column_stack([
         side + rng.normal(0.0, 1.1, m), rng.uniform(0.75, 1.10, m), rng.uniform(0.20, 0.52, m),
         rng.uniform(0.25, 0.60, m), rng.uniform(0.15, 0.60, m)])
     return np.vstack([grains, blebs])
+
+
+def _clot(rng) -> np.ndarray:
+    """Lumps of unequal size stuck together."""
+    m = int(rng.integers(1, 6))
+    return np.column_stack([
+        rng.uniform(0.0, 2.0 * math.pi, m), rng.uniform(0.6, 2.2, m), rng.uniform(0.25, 0.95, m),
+        rng.uniform(0.15, 0.55, m), rng.uniform(0.0, 0.25, m)])
+
+
+def _strip(rng) -> np.ndarray:
+    """A curled strand, thicker in some places than in others."""
+    m = 34
+    u = np.linspace(-1.0, 1.0, m)
+    bend = rng.normal(0.0, 1.3) * u + rng.normal(0.0, 1.0) * np.sin(2.6 * u + rng.uniform(0.0, 6.28)) + 0.4 * np.sin(7.0 * u + rng.uniform(0.0, 6.28))
+    x, y = np.cumsum(np.cos(bend)), np.cumsum(np.sin(bend))
+    x, y = (x - x.mean()) * 2.0 / m, (y - y.mean()) * 2.0 / m
+    thick = 0.055 * rng.uniform(0.7, 1.5) * (1.0 - 0.75 * u * u) * np.exp(0.5 * np.sin(5.0 * u + rng.uniform(0.0, 6.28)))
+    return np.column_stack([np.arctan2(y, x), np.hypot(x, y), thick + 0.015, 0.30 * (0.6 + 0.4 * np.sin(9.0 * u + rng.uniform(0.0, 6.28))),
+                            np.full(m, 0.05)])
+
+
+def corpse(slot: int, x: float, y: float, r_cell: float, created_time: float, rng) -> dict:
+    """A dying cell that is being squeezed out of the sheet; it follows cell ``slot`` until it is free."""
+    return _base(
+        "shed", "dead", x, y, r_cell * rng.uniform(0.34, 0.46), rng, host=int(slot), alpha=0.0, lumps=_lumps(rng, True),
+        form=rng.normal(0.0, 1.0, 8) * np.repeat([0.055, 0.030, 0.016, 0.010], 2), intact=float(rng.uniform(0.8, 1.0)),
+        leak=float(rng.lognormal(0.0, 0.5)) / LEAK_TAU, z_float=1.2, vz=float(rng.uniform(0.3, 0.6)),
+        lifetime=float(rng.uniform(45.0, 70.0)), jitter_sigma=0.22, created_time=float(created_time),
+        has_dapi=True, dapi_val=float(rng.uniform(90.0, 140.0)), drift_bias=tuple(rng.normal(0.0, 0.28, 2)))
 
 
 def lysate(
@@ -106,7 +139,12 @@ def lysate(
         for k in range(1 if dense or rng.random() > 0.42 else 2):
             x, y = _place(ax, ay, 3.4 if k == 0 else 7.2)
             r = rng.uniform(5.4, 10.6) if k == 0 else rng.uniform(4.0, 6.6)
-            items.append(_add("ghost", x, y, r, (0.2, 0.78), (0.19, 0.32), 0.9, (0.24, 0.38), (28.0, 41.0)))
+            m = int(rng.integers(7, 16))
+            rest = np.column_stack([
+                rng.uniform(0.0, 6.28, m), 0.9 * np.sqrt(rng.uniform(0.0, 1.0, m)), rng.uniform(0.05, 0.20, m) * rng.uniform(0.5, 1.6),
+                rng.uniform(0.10, 0.50, m), rng.uniform(0.0, 0.2, m)])
+            items.append(_add("ghost", x, y, r, (0.2, 0.78), (0.19, 0.32), 0.9, (0.24, 0.38), (28.0, 41.0), lumps=rest,
+                              form=rng.normal(0.0, 1.0, 8) * np.repeat([0.11, 0.06, 0.05, 0.035], 2)))
         for _ in range(1 if dense else int(rng.integers(1, 4))):
             x, y = _place(ax, ay, 7.0)
             items.append(_add("bleb", x, y, rng.uniform(1.6, 3.8), (0.28, 0.96), (0.23, 0.37), 1.2, (0.32, 0.48), (31.0, 44.0)))
@@ -124,15 +162,15 @@ def lysate(
 
 
 def scrapings(sites: np.ndarray, r_cell: float, created_time: float, seed: int) -> list[dict]:
-    """Rounded dead cells and shreds left in a scratch, near the given torn-out ``sites``."""
+    """Rounded dead cells and shreds that rinsing left in a scratch, near the given torn-out ``sites``."""
     rng = np.random.default_rng(int(seed) + 92927)
     items = []
     n = len(sites)
     if n == 0:
         return items
-    for k in rng.permutation(n)[: max(2, int(round(0.24 * n)))]:
+    for k in rng.permutation(n)[: max(2, int(round(0.13 * n)))]:
         x, y = sites[k] + rng.normal(0.0, 0.35 * r_cell, 2)
-        for q in range(int(rng.choice([1, 1, 1, 1, 2, 3]))):       # dead cells often clump
+        for q in range(int(rng.choice([1, 1, 1, 1, 1, 2, 3]))):       # dead cells often clump
             r = r_cell * float(np.clip(rng.lognormal(-1.22, 0.30), 0.15, 0.52))
             intact = bool(rng.random() < 0.6)
             items.append(_base(
@@ -146,12 +184,19 @@ def scrapings(sites: np.ndarray, r_cell: float, created_time: float, seed: int) 
             a = rng.uniform(0.0, 2.0 * math.pi)
             gap = rng.uniform(1.0, 2.4) * r
             x, y = x + gap * math.cos(a), y + gap * math.sin(a)
-    for k in rng.integers(0, n, int(1.1 * n)):
-        x, y = sites[k] + rng.normal(0.0, 0.7 * r_cell, 2)
+    # Fragments of every size: many grains, some pale flakes, clots and twisted strips of the sheet
+    for k in rng.integers(0, n, int(1.2 * n)):
+        x, y = sites[k] + rng.normal(0.0, 0.75 * r_cell, 2)
+        kind = str(rng.choice(["grain", "flake", "shred", "strand"], p=[0.73, 0.03, 0.17, 0.07]))
+        r = {"grain": 0.030 * rng.lognormal(0.0, 0.45), "flake": rng.uniform(0.09, 0.27),
+             "shred": rng.uniform(0.05, 0.12), "strand": rng.uniform(0.25, 0.75)}[kind]
+        extra = {"shred": lambda: _clot(rng), "strand": lambda: _strip(rng)}.get(kind)
+        rough = {"flake": 1.2, "strand": 0.0}.get(kind, 1.0)
         items.append(_base(
-            "scratch", "shred", x, y, r_cell * rng.uniform(0.03, 0.11), rng, stuck=True,
-            z_float=float(rng.uniform(0.2, 1.5)), lifetime=float(rng.uniform(25.0, 60.0)), jitter_sigma=0.25,
-            created_time=float(created_time)))
+            "scratch", kind, x, y, r_cell * r, rng, stuck=True,
+            form=rng.normal(0.0, 1.0, 8) * np.repeat([0.12, 0.06, 0.05, 0.04], 2) * rough,
+            z_float=float(rng.uniform(-0.4, 1.4)), lifetime=float(rng.uniform(25.0, 60.0)), jitter_sigma=0.25,
+            created_time=float(created_time), **({"lumps": extra()} if extra else {})))
     return items
 
 
@@ -165,10 +210,13 @@ def step(items: list[dict], dt: float, rng: np.random.Generator, width: float, h
     for d in items:
         if "leak" in d:         # crawled under and pushed about, dead cells leak faster
             d["intact"] *= math.exp(-dt * d["leak"] * (1.0 if d.get("stuck") else 2.0))
+        if d.get("host", -1) >= 0:      # still part of the sheet, moved along by its owner
+            kept.append(d)
+            continue
         if d.get("stuck"):
-            # Tethered to the plastic: it only trembles about its attachment
-            a = math.exp(-dt / 2.0)
-            q = 0.35 * math.sqrt(1.0 - a * a)
+            # Tethered to the plastic: it only sways about its attachment
+            a = math.exp(-dt / 12.0)
+            q = 0.25 * math.sqrt(1.0 - a * a)
             d["x"] = d["x0"] + a * (d["x"] - d["x0"]) + q * float(rng.standard_normal())
             d["y"] = d["y0"] + a * (d["y"] - d["y0"]) + q * float(rng.standard_normal())
             if rng.random() < DETACH_RATE * dt:
@@ -179,14 +227,14 @@ def step(items: list[dict], dt: float, rng: np.random.Generator, width: float, h
         alpha = max(0.0, 1.0 - age / d["lifetime"]) ** FADE_POWER
         if alpha < 0.012:
             continue
-        ease = min(1.0, age / 4.0) if d["source"] == "scratch" else 1.0
+        ease = 1.0 if d["source"] == "laser" else min(1.0, age / 6.0)
         d["z_float"] = max(0.15, d["z_float"] + ease * d["vz"] * dt + max(-0.02 * dt, 0.03 * root * float(rng.standard_normal())))
         s = d["jitter_sigma"]
         bx, by = d["drift_bias"]
-        d["vx"] = d["vx"] * damp + bx * (1.0 - damp) + 0.28 * s * root * float(rng.standard_normal())
-        d["vy"] = d["vy"] * damp + by * (1.0 - damp) + 0.28 * s * root * float(rng.standard_normal())
-        d["x"] += d["vx"] * dt + s * root * float(rng.standard_normal())
-        d["y"] += d["vy"] * dt + s * root * float(rng.standard_normal())
+        d["vx"] = d["vx"] * damp + bx * (1.0 - damp) + 0.34 * s * root * float(rng.standard_normal())
+        d["vy"] = d["vy"] * damp + by * (1.0 - damp) + 0.34 * s * root * float(rng.standard_normal())
+        d["x"] += d["vx"] * dt
+        d["y"] += d["vy"] * dt
         if not (-24.0 < d["x"] < width + 24.0 and -24.0 < d["y"] < height + 24.0):
             continue
         d["rot"] += d["vrot"] * dt
@@ -213,7 +261,7 @@ def _stamp(out, cx, cy, a, c, s, form, wide, power, amp):
                 d = math.sqrt(dx * dx + dy * dy) + 1e-6
                 ux = (dx * c[k] + dy * s[k]) / d
                 uy = (-dx * s[k] + dy * c[k]) / d
-                q = d * inv / (1.0 + _outline(ux, uy, form, k))
+                q = d * inv / max(1.0 + _outline(ux, uy, form, k), 0.35)
                 if q < 1.0:
                     z = (1.0 - q * q) ** power[k]
                     for m in range(out.shape[0]):
@@ -247,6 +295,8 @@ def add_debris(items: list[dict], out: np.ndarray, ox: float, oy: float, scale: 
         blur = DEFOCUS_PX * max(0.0, abs(d["z_float"] - focus) - 0.6) * scale
         base = ((d["x"] - ox) * scale, (d["y"] - oy) * scale, d["r"] * scale, d["rot"], blur)
         rows.append((*base, power, d["form"], w * opd, w * absorb, w * scat))
+        if opd == 0.0:
+            rows.pop()
         if rim > 0.0:      # crumpled margin: a slightly smaller, inverted sheet on a thicker one
             rows.append((*base[:2], 1.08 * base[2], *base[3:], power, d["form"], w * rim, 0.0, w * rim))
             rows.append((*base[:2], 0.86 * base[2], *base[3:], power, d["form"], -w * rim, 0.0, -w * rim))
