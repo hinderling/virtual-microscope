@@ -55,6 +55,7 @@ def _run_reentrant_exposure_restart(core: UniMMCore, new_exposure: float = 100.0
             core.stopSequenceAcquisition()
             core.startContinuousSequenceAcquisition(0)
 
+    core.snapImage()                # the first picture on a new computer compiles code; not timed here
     core.events.exposureChanged.connect(_on_exposure_changed)
     try:
         core.startContinuousSequenceAcquisition(0)
