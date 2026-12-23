@@ -19,6 +19,7 @@ DIC, DAPI, ACTIN = 0, 1, 2
 MARGIN = 70.0            # floating things leave and return beyond the border of the dish (um)
 DRIFT = 1.1              # typical speed in the medium (um per step) ...
 DRIFT_MEMORY = 25.0      # ... which changes slowly
+FILM_UM = 4.0            # grid of the film of adsorbed dye
 
 
 class Surroundings:
@@ -35,6 +36,7 @@ class Surroundings:
             rng.uniform(-MARGIN, width + MARGIN, n), rng.uniform(-MARGIN, height + MARGIN, n), rng.uniform(26.0, 75.0, n),
             rng.uniform(2.5, 8.0, n), rng.normal(0.0, DRIFT, n), rng.normal(0.0, DRIFT, n), rng.uniform(1.2, 2.6, n),
             rng.uniform(0.0, 60.0, n) * (rng.random(n) < 0.5), rng.uniform(5.0, 40.0, n)])
+        self.film = self._film(rng)
         self.optics = self._optics(rng)
         self.shade = self._shade(rng)
 
@@ -43,10 +45,10 @@ class Surroundings:
     def _crumbs(self, rng: np.random.Generator, area: float) -> np.ndarray:
         """Specks, alone or in clumps: x, y, two radii, angle, optical path, DAPI, actin."""
         out = []
-        for _ in range(int(rng.poisson(34 * area))):
+        for _ in range(int(rng.poisson(58 * area))):
             x, y = rng.uniform(-10.0, self.size + 10.0)
             many = 1 if rng.random() < 0.72 else int(rng.integers(2, 9))
-            size = 0.28 + 0.75 * rng.random() ** 2.5
+            size = 0.20 + 0.80 * rng.random() ** 3.5
             dapi = rng.uniform(15.0, 80.0) if rng.random() < 0.12 else 0.0
             actin = rng.uniform(12.0, 90.0) if rng.random() < 0.45 else 0.0
             for _ in range(many):
@@ -66,6 +68,13 @@ class Surroundings:
             q = np.cumsum(np.stack([np.cos(bend), np.sin(bend)], 1) * step, 0) + rng.uniform(0.0, self.size)
             out.append((q, 0.55 if hair else 0.16, 0.16 if hair else rng.uniform(0.012, 0.035), 7.0 if hair else 0.0))
         return out
+
+    def _film(self, rng: np.random.Generator) -> np.ndarray:
+        """Dye and protein that stick to the glass: a faint, blotchy glow between the cells."""
+        w, h = (np.ceil((self.size + 40.0) / FILM_UM)).astype(int) + 1
+        noise = [cv2.GaussianBlur(rng.standard_normal((h, w)).astype(np.float32), (0, 0), q) for q in (1.2, 5.0, 16.0)]
+        out = sum(k * n / max(float(n.std()), 1e-6) for k, n in zip((0.25, 0.45, 0.6), noise))
+        return np.maximum(2.4 + out, 0.4).astype(np.float32)
 
     def _optics(self, rng: np.random.Generator) -> np.ndarray:
         """Grey-level offsets of dust on the optics: soft rings and grease, 512 px wide."""
@@ -105,6 +114,11 @@ class Surroundings:
         """Add the signal of one channel (optical path, or fluorescence) to a frame."""
         gain = {DIC: 5, DAPI: 6, ACTIN: 7}[channel]
         h, w = img.shape
+        if channel != DIC:
+            k = 1.0 / (scale * FILM_UM)
+            aff = np.array([[k, 0.0, (x0 + 20.0) / FILM_UM], [0.0, k, (y0 + 20.0) / FILM_UM]])
+            film = cv2.warpAffine(self.film, aff, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+            img += np.float32(1.0 if channel == ACTIN else 0.5) * film
         q = self.crumbs
         if len(q):
             blur = 0.22 * abs(focus)

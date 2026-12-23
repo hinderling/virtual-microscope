@@ -2,14 +2,17 @@
 
 BACKEND_INFO = {
     "description": (
-        "Simulates live migrating fibroblasts from one mechanical model per cell: a contractile "
+        "Simulates a living culture of fibroblasts from one mechanical model per cell: a contractile "
         "membrane pinned to focal adhesions that stay fixed on the glass. A branched actin network "
         "grows at the leading edge and pushes it forward, or slides back and folds into ruffles. New "
         "adhesions form behind the edge, some mature, stress fibers assemble between them along the "
         "direction of travel and dissolve when an anchor is lost, and thin tails stretch, detach and "
-        "retract. Rendered in Nomarski DIC with DAPI and phalloidin fluorescence. Actin drugs, "
-        "temperature and uniaxial stretch act by changing the assembly, turnover and contraction "
-        "rates."
+        "retract. Neighbours slide thin margins over each other but not their bodies. Cells divide "
+        "(rounding on retraction fibers, metaphase plate, contractile ring, respreading daughters), "
+        "now and then one dies, blebs and floats off, and newcomers crawl in. Time is compressed. "
+        "Rendered in Nomarski DIC with DAPI and phalloidin fluorescence, with debris on the glass, "
+        "out-of-focus floaters and dust on the optics. Actin drugs, temperature and uniaxial stretch "
+        "act by changing the assembly, turnover and contraction rates."
     ),
     "channels": ["brightfield", "DAPI", "phalloidin"],
     "continuous": True,
@@ -25,7 +28,11 @@ BACKEND_INFO = {
         "fibers fade and are replaced rather than being carried along; after a turn the old set fades "
         "while a new one forms along the new course. At 40x-100x the bright band at the front is the "
         "branched network: it drives the edge forward and thickens where a resting edge starts to move. DAPI shows nuclei with "
-        "chromatin texture and dark nucleoli at different depths. Set Perfusion='Drug' "
+        "chromatin texture and dark nucleoli at different depths. A cell is always about to divide: "
+        "follow the chromosomes in DAPI from rosette to plate to two sets, and count mitotic cells. "
+        "Nocodazole arrests cells in metaphase; without actin or myosin the ring fails and cells "
+        "become binucleate. Ground truth lists every cell by id, with mother, phase and nuclei. "
+        "Set Perfusion='Drug' "
         "(cytochalasin-D) or 'Drug_B' (latrunculin-A) to dissolve F-actin and pull cells back "
         "onto their last adhesions, then 'Wash' or 'Off' to watch them respread; 'Fix' freezes "
         "the specimen. From Python, sim.apply_drug('blebbistatin') or 'y27632' dissolves stress "

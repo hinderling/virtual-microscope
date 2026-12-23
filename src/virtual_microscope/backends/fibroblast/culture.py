@@ -651,7 +651,7 @@ def _outline_step(c, p, act, net, cort, con, n, fa, noise, env, core, ox, oy, wo
         side_on = (ahead / (math.hypot(rx, ry) + 1e-6)) if c[AGE] < 60.0 else 1.0
         want = max(want, env[E_POLAR] * respread * min(max(0.75 + 0.35 * zs, 0.0), 1.2) * (0.62 + 0.38 * side_on))
         # Without myosin the edge sprouts branches in many directions instead of one fan
-        want += env[E_BRANCH] * 0.9 * _step01((z - 0.9) / 0.8)
+        want = max(want, env[E_BRANCH] * 1.3 * _step01((z - 0.5) / 0.8))
         # Protrusion is fed from the cell body and starves far away from it
         want *= 1.0 - 0.9 * _step01((math.hypot(rx, ry) - 0.6 * REACH * c[SIZE]) / (0.6 * REACH * c[SIZE]))
         # Contact inhibition of locomotion
