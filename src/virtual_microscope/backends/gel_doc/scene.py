@@ -168,6 +168,47 @@ class Canvas:
         return sl, self.u[sl] - g.lane_u[i], self.v[sl] - (g.well_v - 0.5 * g.well_h)
 
 
+# ── Fine surface grain, seen only when zoomed in ────────────────────────────
+
+TILE_PX, TILE_RES = 1024, 6  # px, px per world px: repeats only after 170 world px
+
+
+def surface_grain(modality: str, seed: int) -> np.ndarray:
+    """Seamless tile of relative brightness (or stain) variation, mean 0."""
+    rng = np.random.default_rng([seed, 31])
+
+    def grain(sigma, stretch=1.0):
+        pad = 64
+        f = rng.normal(0.0, 1.0, (TILE_PX, TILE_PX)).astype(np.float32)
+        f = cv2.copyMakeBorder(f, pad, pad, pad, pad, cv2.BORDER_WRAP)
+        f = cv2.GaussianBlur(f, (0, 0), sigma * TILE_RES * stretch, sigmaY=sigma * TILE_RES)
+        f = f[pad:-pad, pad:-pad]
+        return (f - f.mean()) / f.std()
+
+    fine, mid, broad = grain(0.22), grain(0.6), grain(1.7, stretch=1.6)
+    if modality == "western":  # pores and fibres of the membrane
+        return 0.050 * fine + 0.055 * mid + 0.04 * broad
+    if modality == "coomassie":
+        return 0.030 * fine + 0.030 * mid + 0.03 * broad
+    # agarose: cloudy, with pits and undissolved grains that catch the light
+    pits = np.clip(mid - 2.7, 0.0, None) - 0.8 * np.clip(-mid - 2.7, 0.0, None)
+    return 0.012 * fine + 0.020 * mid + 0.022 * broad + 0.16 * pits
+
+
+def sample_tile(tile, x0, y0, scale, w, h):
+    """The tile, repeated over the tray, as seen in a view (bilinear)."""
+
+    def axis(start, n):
+        q = (start + (np.arange(n) + 0.5) / scale) * TILE_RES - 0.5
+        i = np.floor(q).astype(np.int64)
+        return i % TILE_PX, (i + 1) % TILE_PX, (q - i).astype(np.float32)
+
+    c0, c1, fx = axis(x0, w)
+    r0, r1, fy = axis(y0, h)
+    rows = tile[r0] * (1.0 - fy)[:, None] + tile[r1] * fy[:, None]
+    return rows[:, c0] * (1.0 - fx) + rows[:, c1] * fx
+
+
 def _sig(d, w):
     """Soft step: 1 inside (d << 0), 0 outside."""
     return 1.0 / (1.0 + np.exp(np.clip(d / w, -30.0, 30.0)))
