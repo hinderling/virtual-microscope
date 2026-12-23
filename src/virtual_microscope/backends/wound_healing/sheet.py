@@ -322,7 +322,6 @@ class Sheet:
         m = int(np.clip(n_cells, 1, n - 1))
         s = 2.0 / (far[rank[m - 1]] + far[rank[m]])
         x, y = cx + s * (x - cx), cy + s * (y - cy)
-        self.first = np.sort(rank[:m])          # the cells that are in view at the start
         self.alive[:n] = True
         self.x[:n], self.y[:n] = x, y
         self.age[:n] = GROWTH_DUR * self.rng.uniform(1.0, 3.0, n)
@@ -354,11 +353,24 @@ class Sheet:
         far = np.maximum(np.abs(self.x - cx) / cx, np.abs(self.y - cy) / cy)
         ripe = self.rng.permutation(np.flatnonzero(self.alive & (far < 0.93)))[: max(1, round(0.018 * n_cells))]
         self.start_mitosis(ripe)
-        self.mit[ripe] = self.rng.uniform(1.0, 0.9 * M_SPLIT, len(ripe))
+        self.mit[ripe] = self.rng.uniform(1.0, M_SPLIT - 6.0, len(ripe))
         for _ in range(14):
             self._move(ids, 1.0, np.zeros((self.cap, 2)))
         self.x[ids], self.y[ids] = self._target(ids)
         self.vx[:] = self.vy[:] = 0.0
+        # Shift the field of view by a few nodes if this brings exactly ``n_cells`` into it
+        def _seen(shift):
+            x, y = self.x[ids] + shift[0] * GRID, self.y[ids] + shift[1] * GRID
+            return (x >= 0.0) & (x <= self.width) & (y >= 0.0) & (y <= self.height)
+        shifts = sorted(((i, j) for i in range(-6, 7) for j in range(-6, 7)), key=lambda v: v[0] ** 2 + v[1] ** 2)
+        shift = min(shifts, key=lambda v: abs(int(_seen(v).sum()) - n_cells))
+        self.x[ids] += shift[0] * GRID
+        self.y[ids] += shift[1] * GRID
+        far = np.maximum(np.abs(self.x[ids] - cx) / cx, np.abs(self.y[ids] - cy) / cy)
+        self.first = np.sort(ids[np.argsort(far)[:m]])        # the cells that are in view at the start
+        self.org[ids] += shift
+        self._recount(ids)
+        self._measure(ids)
         self.ext[ids] = self.outlines(ids)
 
     def _pack(self, n: int) -> tuple[np.ndarray, np.ndarray]:

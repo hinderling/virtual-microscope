@@ -106,6 +106,8 @@ class WoundHealingSim(DynamicVoronoiSim):
         self._dish = Dish(self.width, self.height, self.seed)
         self._sheet = Sheet(self.width, self.height, self.n_cells, self.seed)
         self._cell_slot = self._sheet.first.copy()
+        self._alive_seen = np.ones(self.n_cells, bool)
+        self._gone = np.zeros(self.n_cells, bool)       # an index is never given to another cell
         self._recompute_tissue()
         self._remember_start()
         # Load or compile the drawing kernels before the first image is taken
@@ -127,7 +129,7 @@ class WoundHealingSim(DynamicVoronoiSim):
             return
         n = self.n_cells
         slot = self._cell_slot
-        killed = slot[self._alive_seen & ~self.alive[:n]] if hasattr(self, "_alive_seen") else slot[:0]
+        killed = slot[self._alive_seen & ~self.alive[:n]]
         killed = killed[s.alive[killed]]
         if len(killed):                     # e.g. targeted laser ablation of single cells
             dead = np.zeros(s.cap, bool)
@@ -165,11 +167,8 @@ class WoundHealingSim(DynamicVoronoiSim):
         self._invalidate_render_cache()
 
     def _live_listed(self) -> np.ndarray:
-        """Which public cells still exist; an index is never given to another cell."""
-        n = self.n_cells
-        if not hasattr(self, "_gone"):
-            self._gone = np.zeros(n, bool)
-        return self._sheet.alive[self._cell_slot] & ~self._gone[:n]
+        """Which public cells still exist."""
+        return self._sheet.alive[self._cell_slot] & ~self._gone[: self.n_cells]
 
     def _list_cell(self, slot: int, mother_slot: int | None) -> None:
         """Append sheet cell ``slot`` to the public arrays."""

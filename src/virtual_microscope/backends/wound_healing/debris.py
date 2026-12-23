@@ -26,7 +26,7 @@ DETACH_RATE = 1.0 / 90.0   # loss of dead cells that still stick to the plastic 
 # sheet, 0.5 a sphere, 2 a soft body.  Intact dead cells are refractile: on top of this they get
 # a highlight ``GLINT`` that fades as their membrane leaks.
 _OPTICS = {
-    "ghost": (0.30, 0.45, 0.10, 0.05, 0.16),
+    "ghost": (0.13, 0.40, 0.11, 0.03, 0.10),       # empty hull with a crumpled margin and some contents
     "bleb": (0.85, 0.50, 0.00, 0.08, 0.60),
     "granule": (0.42, 0.60, 0.00, 0.12, 0.40),
     "dead": (0.95, 0.55, 0.00, 0.02, 0.10),        # intact, rounded
@@ -139,7 +139,12 @@ def lysate(
         for k in range(1 if dense or rng.random() > 0.42 else 2):
             x, y = _place(ax, ay, 3.4 if k == 0 else 7.2)
             r = rng.uniform(5.4, 10.6) if k == 0 else rng.uniform(4.0, 6.6)
-            items.append(_add("ghost", x, y, r, (0.2, 0.78), (0.19, 0.32), 0.9, (0.24, 0.38), (28.0, 41.0)))
+            m = int(rng.integers(7, 16))
+            rest = np.column_stack([
+                rng.uniform(0.0, 6.28, m), 0.9 * np.sqrt(rng.uniform(0.0, 1.0, m)), rng.uniform(0.05, 0.20, m) * rng.uniform(0.5, 1.6),
+                rng.uniform(0.10, 0.50, m), rng.uniform(0.0, 0.2, m)])
+            items.append(_add("ghost", x, y, r, (0.2, 0.78), (0.19, 0.32), 0.9, (0.24, 0.38), (28.0, 41.0), lumps=rest,
+                              form=rng.normal(0.0, 1.0, 8) * np.repeat([0.11, 0.06, 0.05, 0.035], 2)))
         for _ in range(1 if dense else int(rng.integers(1, 4))):
             x, y = _place(ax, ay, 7.0)
             items.append(_add("bleb", x, y, rng.uniform(1.6, 3.8), (0.28, 0.96), (0.23, 0.37), 1.2, (0.32, 0.48), (31.0, 44.0)))

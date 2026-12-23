@@ -3,9 +3,10 @@
 BACKEND_INFO = {
     "description": (
         "Simulates an epithelial scratch-wound and repeatable SLM laser-ablation "
-        "healing assay in a mechanically coupled cell sheet. Wounded edges first "
+        "healing assay in a sheet of soft, deformable cells. Wounded edges first "
         "recoil, then extend ruffling lamellipodia; leader cells pull their "
-        "followers forward and new junctions form where fronts meet. Projecting "
+        "followers forward and new junctions form where fronts meet. Cells round "
+        "up and divide throughout, and crowded ones are squeezed out. Projecting "
         "any non-zero mask on the SLM lyses the cells below it into drifting "
         "debris and opens a wound of arbitrary shape."
     ),
@@ -25,8 +26,10 @@ BACKEND_INFO = {
         "and core.displaySLMImage('SLM') (or sim.apply_slm_mask(mask)), then step "
         "and snap phase-contrast / DAPI / membrane frames to watch the edge "
         "recoil, spread and close the gap. sim.get_wound_area() returns the bare "
-        "area in px^2. Closure is about three times faster at 37 C than at the "
-        "20 C at which the rig starts. Use Electrode for galvanotaxis, "
+        "area in px^2. The rig starts at 37 C, where a default scratch closes "
+        "within about 100 steps; at 20 C it takes three times as long. Grooves "
+        "that the pipette tip left in the plastic can serve as landmarks. Use "
+        "Electrode for galvanotaxis, "
         "Temperature to scale all rates, and Perfusion or Fluidics to modulate "
         "motility."
     ),

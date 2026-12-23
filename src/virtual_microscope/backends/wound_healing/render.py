@@ -182,10 +182,11 @@ def _plate(dx, dy, t, i, form):
     a = (dx * t[i, NC] + dy * t[i, NS]) / t[i, NRX]
     w = (-dx * t[i, NS] + dy * t[i, NC]) / t[i, NRY] + f(3.0) * form[i, 2] * (a * a - f(0.4))
     u = t[i, TOX] * f(0.37)
-    q = f(0.92) + f(0.15) * math.sin(f(4.3) * a + u) + f(0.13) * math.sin(f(9.1) * a + f(1.7) * u)
-    g = f(0.95) + f(0.10) * math.sin(f(2.6) * w + u) + f(0.07) * math.sin(f(5.2) * w - u)
-    q = min(max((q - abs(w)) * f(1.4), f(0.0)), f(1.0)) * min(max((g - abs(a)) * f(3.2), f(0.0)), f(1.0))
-    return q * (f(0.78) + f(0.22) * math.sin(f(7.7) * a - u))
+    side = f(1.0) if w > f(0.0) else f(-1.0)          # both faces are frayed, each in its own way
+    q = f(1.02) + f(0.10) * math.sin(f(5.3) * a + u + side) + f(0.07) * math.sin(f(11.0) * a + f(1.7) * u - f(2.0) * side)
+    g = f(1.0) + f(0.08) * math.sin(f(2.6) * w + u) + f(0.05) * math.sin(f(5.2) * w - u)
+    q = min(max((q - abs(w)) * f(1.25), f(0.0)), f(1.0)) * min(max((g - abs(a)) * f(2.6), f(0.0)), f(1.0))
+    return q * (f(0.88) + f(0.12) * math.sin(f(6.1) * a - u))
 
 
 @njit(cache=True, fastmath=True, nogil=True)
