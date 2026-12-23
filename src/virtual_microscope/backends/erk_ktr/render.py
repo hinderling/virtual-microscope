@@ -239,12 +239,15 @@ class CellRenderer:
         if len(some):
             x, y = cen[some, 0, None] + r[some] * _COS, cen[some, 1, None] + r[some] * _SIN
             f = 0.062 * self.tiles.bumps(0.17 * x, 0.17 * y, t) + 0.013 * self.tiles.bumps(0.9 * x + 31.0, 0.9 * y, t)
+            # (the furrow side of a newborn is still as smooth as the furrow was)
+            f *= 1.0 - (1.0 - ease(age[some], 0.0, 5.0))[:, None] * ease(-np.cos(_ANG - st[some, cl.SPINDLE, None]), -0.2, 0.8)
             blebs = stack("blebs")[some]
+            room = ease(-_upsample(p.press[vis[some]]), 0.0, 5.0)        # no bleb grows into a neighbour
             boil = np.where(dying, ease(clock, *life.T_BLEB), 0.18 * np.where(stage == MITOSIS, 0.0, ease(age, 1.0, 6.0)))[some]
             for b in range(blebs.shape[1]):
-                grown = boil * ease(0.45 + 0.5 * wander(keys[some] + 540 + b, t, 2.0))      # they swell and shrink back
+                grown = boil * ease(0.45 + 0.5 * wander(keys[some] + 540 + b, t, 2.8))      # they swell and shrink back
                 d = np.abs((_ANG[None, :] - blebs[:, b, 0, None] + np.pi) % _TWO_PI - np.pi)
-                f += (grown * blebs[:, b, 2])[:, None] * np.exp(-(d / blebs[:, b, 1, None]) ** 4)
+                f += room * (grown * blebs[:, b, 2])[:, None] * np.exp(-(d / blebs[:, b, 1, None]) ** 4)
             r[some] *= 1.0 + rough[some, None] * f
 
         # nucleus: irregular oval, slowly wobbling; or a bar of condensed chromosomes
@@ -260,8 +263,6 @@ class CellRenderer:
         bar = form[:, life.F_LOBE] * (0.60 - 0.08 * segregated - 0.08 * (stage != MITOSIS))
         a, b = a + (bar - a) * plate, b + (1.75 - 0.35 * np.maximum(segregated, stage != MITOSIS) - b) * plate
         ang = st[:, cl.NUC_ANG].copy()
-        turn = (st[:, cl.SPINDLE] + 0.5 * np.pi - ang + 0.5 * np.pi) % np.pi - 0.5 * np.pi
-        ang += np.where(stage == MITOSIS, turn * plate, 0.0)
         nr = _oval(a[:, None], b[:, None], _ANG[None, :] - ang[:, None], 2.0 + 2.2 * plate[:, None])
         shape_h = stack("nuc_h").reshape(-1, 5, 2) * (1.0 + 1.1 * cond)[:, None, None] * (1.0 - 0.8 * collapse)[:, None, None]
         shape_h *= np.where(stage == MITOSIS, 1.0 - ease(clock, 14.0, 20.0), ease(age, 0.0, 8.0))[:, None, None]
@@ -273,11 +274,6 @@ class CellRenderer:
             ca.append(u * c - v * s)
             sa.append(u * s + v * c)
         nr *= 1.0 + _harmonics(ca, sa, range(2, 7))
-        ragged = np.flatnonzero(plate > 0.02)                    # chromosome arms stick out of a mitotic figure
-        if len(ragged):
-            for sign in (1.0, -1.0):                             # (both sets of chromatids share one outline)
-                x, y = nuc[ragged, 0, None] + sign * nr[ragged] * _COS, nuc[ragged, 1, None] + sign * nr[ragged] * _SIN
-                nr[ragged] *= 1.0 + 0.10 * plate[ragged, None] * self.tiles.bumps(1.5 * x, 1.5 * y, t)
         # squeezed where the cell is narrow
         px = nuc[:, None, 0] + nr * _COS - cen[:, None, 0]
         py = nuc[:, None, 1] + nr * _SIN - cen[:, None, 1]
@@ -300,9 +296,11 @@ class CellRenderer:
         shape[:, ra.S_AXIS], shape[:, ra.S_NUC_ANG] = st[:, cl.AXIS], ang
         shape[:, ra.S_ELONG] = np.sqrt(1.0 + 0.22 * tr[:, cl.ELONG])
         shape[:, ra.S_SPREAD], shape[:, ra.S_ENVELOPE] = spread, envelope
-        shape[:, ra.S_ROUND_R], shape[:, ra.S_SOFT] = 1.1 * form[:, life.F_ROUND], 0.7
+        shape[:, ra.S_ROUND_R], shape[:, ra.S_SOFT] = 1.02 * form[:, life.F_ROUND], 0.7
         shape[:, ra.S_AMOUNT] = np.where(dying, 1.0 - ease(clock, *life.T_CRUMBLE), 1.0)
         shape[:, ra.S_WEB] = stack("webby") * organs
+        shape[:, ra.S_CLEAVE], shape[:, ra.S_SPINDLE] = form[:, life.F_CLEAVE], st[:, cl.SPINDLE]
+        shape[:, ra.S_SEP], shape[:, ra.S_LOBE], shape[:, ra.S_NECK] = form[:, life.F_SEP], form[:, life.F_LOBE], form[:, life.F_NECK]
 
         known = stack("nucleoli").reshape(-1, N_NUCLEOLI, 7)
         nl = np.zeros((len(vis), N_NUCLEOLI, 9))
@@ -321,7 +319,7 @@ class CellRenderer:
             nucleoli=nl, spread=spread, sheet=sheet, lamel=_upsample(p.lamel[vis]).clip(0, 1),
             joined=_upsample(p.junction[vis]).clip(0, 1), tex=p.tex[vis], golgi=np.arctan2(p.golgi_dirs[vis, 1], p.golgi_dirs[vis, 0]),
             organs=organs, cond=cond, segregated=segregated, collapse=collapse, dying=dying, clock=clock, stage=stage, ang=ang,
-            offset=cl.chromatid_offset(form, st), spindle=st[:, cl.SPINDLE], form=form, envelope=envelope,
+            offset=cl.chromatid_offset(form, st), plate=plate, spindle=st[:, cl.SPINDLE], form=form, envelope=envelope,
         )
         self._geom = (key, g)
         return g
@@ -412,6 +410,12 @@ class CellRenderer:
             if ln > 0.0 and s > 0.01:
                 start = p.centers[i] + d * (e[0] - 0.8)
                 lines.append((start, d * (ln + 1.6), 0.04 * np.sin(a), 1.7 * s * weight.get(i, weight.get(j)), 0.0))
+        for i in vis[p.form[vis, life.F_CLEAVE] > 0.0]:          # the same bridge before the sisters part
+            s = float(ease(life.furrow(p.state[i, cl.STAGE], p.state[i, cl.CLOCK]), 0.75, 1.0))
+            if s > 0.01:
+                d = np.array([np.cos(p.state[i, cl.SPINDLE]), np.sin(p.state[i, cl.SPINDLE])])
+                ln = 2.0 * max(p.form[i, life.F_SEP] - p.form[i, life.F_LOBE], 0.0)
+                lines.append((p.centers[i] - d * (0.5 * ln + 0.8), d * (ln + 1.6), 0.0, 1.7 * s * weight[int(i)], 0.0))
         for (x, y), d, sag, s, foot in lines:
             ln = float(np.hypot(*d))
             m = max(3, int(ln * min(scale, 3.0) * 1.2))
@@ -497,16 +501,22 @@ class CellRenderer:
             bright = bright * np.maximum(1.0 - g["envelope"], 0.0)
         two = np.flatnonzero(q > 0.0)
         apart = np.ones(len(cond))
-        apart[two] = 0.5 + 0.42 * ease(q[two], 0.08, 0.5)
+        apart[two] = 0.5 + 0.5 * ease(q[two], 0.08, 0.5)
         u = np.column_stack([np.cos(g["spindle"]), np.sin(g["spindle"])]) * g["offset"][:, None]
         rows = np.concatenate([np.arange(len(cond)), two])
         pos = np.concatenate([g["nuc"] + u, (g["nuc"] - u)[two]])
         pos[g["stage"][rows] == MITOSIS] += (g["cen"] - g["nuc"])[rows][g["stage"][rows] == MITOSIS] * q[rows][g["stage"][rows] == MITOSIS, None]
+        tex = g["tex"][rows] + np.concatenate([u, -u[two]])
+        nr = g["nr"][rows]
+        ragged = np.flatnonzero(g["plate"][rows] > 0.02)         # chromosome arms stick out of a mitotic figure
+        if len(ragged):
+            x, y = tex[ragged, 0, None] + nr[ragged] * _COS, tex[ragged, 1, None] + nr[ragged] * _SIN
+            nr[ragged] *= 1.0 + 0.13 * g["plate"][rows][ragged, None] * self.tiles.bumps(2.0 * x, 2.0 * y, t)
         texture = 0.17 + 0.30 * np.sin(np.pi * np.clip(cond, 0, 1)) - 0.07 * collapse
         dome = 0.55 + 0.2 * cond
         fine, coarse = self.tiles.cytosol(t, scale)
-        args = (img, float(scale), np.asarray(origin, float), pos, g["nr"][rows], g["nucleoli"][rows], g["ang"][rows], (bright * apart)[rows],
-                texture[rows], dome[rows], g["tex"][rows] + np.concatenate([u, -u[two]]), coarse, self.tiles.fixed("chromatin", scale),
+        args = (img, float(scale), np.asarray(origin, float), pos, nr, g["nucleoli"][rows], g["ang"][rows], (bright * apart)[rows],
+                texture[rows], dome[rows], tex, coarse, self.tiles.fixed("chromatin", scale),
                 coarse.shape[0] / Tiles.WORLD)
         parallel_ranges(shape[0], ra.draw_nuclei, *args, min_per_worker=64)
         i = np.flatnonzero(broken > 0.0)
@@ -597,7 +607,7 @@ class CellRenderer:
             return
         amp = ease(flat[i], 0.0, 0.75) * g["shape"][i, ra.S_AMOUNT] * (1.0 - 0.35 * g["collapse"][i])
         split = np.where(g["stage"][i] == MITOSIS, 1.0, 0.0)
-        r = np.where(split > 0.0, g["form"][i, life.F_LOBE], g["r"][i].mean(axis=1))
+        r = np.where(split > 0.0, g["form"][i, life.F_LOBE], np.minimum(g["r"][i].mean(axis=1), 1.05 * g["form"][i, life.F_ROUND]))
         sep = g["form"][i, life.F_SEP] * split
         u = np.column_stack([np.cos(g["spindle"][i]), np.sin(g["spindle"][i])]) * sep[:, None]
         each = 0.5 + 0.5 * ease(sep / np.maximum(r, 1e-6), 0.1, 0.95)

@@ -22,8 +22,9 @@ LAMELLA_H = 0.32                # height of a lamella
 SLAB_H = 1.05                   # height of the cell body away from the nucleus
 
 # columns of ``shape``, one row per cell
-(S_MOUND, S_WIDTH, S_AXIS, S_ELONG, S_SPREAD, S_NUC_ANG, S_ROUND_R, S_SOFT, S_ENVELOPE, S_AMOUNT, S_WEB) = range(11)
-N_SHAPE = 11
+(S_MOUND, S_WIDTH, S_AXIS, S_ELONG, S_SPREAD, S_NUC_ANG, S_ROUND_R, S_SOFT, S_ENVELOPE, S_AMOUNT, S_WEB,
+ S_CLEAVE, S_SPINDLE, S_SEP, S_LOBE, S_NECK) = range(16)
+N_SHAPE = 16
 
 
 @njit(cache=True, nogil=True)
@@ -78,12 +79,13 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
         nmax = nuc_r[i].max() + um
         nmean = nuc_r[i].mean()
         flat = 1.0 - spread
-        low = deep = 0.0
+        cleave, sep, lobe, neck = shape[i, S_CLEAVE], shape[i, S_SEP], shape[i, S_LOBE], shape[i, S_NECK]
+        cs, ss = np.cos(shape[i, S_SPINDLE]), np.sin(shape[i, S_SPINDLE])
+        deep = core = 1.0
         if flat > 0.0:
-            # same volume at every stage: a wide cell that begins to round up is still low
-            wide = np.sqrt((outline[i] * outline[i]).mean())
-            low = min(1.0, shape[i, S_ROUND_R] / wide) ** 3
+            # a cell that rounds up or respreads is a ball in the middle of a thin margin (a fried egg)
             deep = max(dist[i].max(), 1.0)        # the dome peaks where the edge is furthest away
+            core = min(deep, shape[i, S_ROUND_R])
         for y in range(y0, y1):
             wy = y * um + origin[1]
             dy = wy - cen[i, 1]
@@ -120,8 +122,15 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                     fx, fy = gx - ix, gy - iy
                     dg = ((dist[i, iy, ix] * (1 - fx) + dist[i, iy, ix + 1] * fx) * (1 - fy)
                           + (dist[i, iy + 1, ix] * (1 - fx) + dist[i, iy + 1, ix + 1] * fx) * fy)
-                    b = _ease(dg / 1.6)
+                    b = _ease(dg / (1.6 + 5.0 * flat))
                     d = min(d, dg + 0.8) * (1.0 - b) + dg * b
+                if cleave > 0.0:                 # two discs and a neck; on the outer side the ray formula is exact
+                    a = abs(dx * cs + dy * ss)
+                    b = abs(-dx * ss + dy * cs)
+                    da = max(lobe - np.sqrt((a - sep) ** 2 + b * b), neck - b if a < sep else 0.0, 0.0)
+                    near = _ease(0.5 - (a - sep) / lobe)
+                    da = min(max(d_edge, 0.0), da * near + max(d_edge, 0.0) * (1.0 - near))
+                    d += (da - d) * cleave
                 sh = (sheet[i, k] * (1.0 - f) + sheet[i, k1] * f) * spread
 
                 # texture, attached to the nucleus but renewed and warped all the time
@@ -140,12 +149,13 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                 rise = 1.0 - np.exp(-(d / wf) ** 2)
                 h = (LAMELLA_H * (1.0 - np.exp(-d / 0.45)) * (1.0 + 0.18 * g2)
                      + (SLAB_H * (1.0 - 0.45 * sh) + hm * np.exp(-m2 * (0.75 + 0.25 * m2))) * rise)
-                dome = blurred = 0.0
+                dome = blurred = dd = 0.0
                 if flat > 0.0:
-                    blurred = 1.0 - np.exp(-(d / 1.5) ** 2)      # the widest part of a ball is above the focal plane
-                    dd = min(d, deep)
-                    dome = np.sqrt(dd * (2.0 * deep - dd)) / deep
-                    ball = low * (1.7 * dome * deep + 4.0 * (1.0 - np.exp(-d / shape[i, S_SOFT])))
+                    dd = min(max(d - (deep - core), 0.0), core)
+                    blurred = 1.0 - np.exp(-(dd / 1.5) ** 2)     # the widest part of a ball is above the focal plane
+                    dome = np.sqrt(dd * (2.0 * core - dd)) / core
+                    margin = 1.0 - np.exp(-d / shape[i, S_SOFT])
+                    ball = 1.7 * dome * core + 4.0 * min(margin, 0.22 + blurred)
                     h = h * spread + ball * flat
 
                 # nucleus
@@ -221,12 +231,12 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                     tip = act * np.exp(-((d - 0.3) / 0.6) ** 2) * (0.22 + 0.18 * g2)
                     val = fold + max(0.0, side) + max(0.0, tip) + 0.80 * ruf * (1.0 + 0.35 * g1)
                     if flat > 0.0:               # a sphere seen from above: its wall is a soft bright ring
-                        val += flat * ((0.42 + 0.10 * g2) * np.exp(-((d - 0.9) / 0.95) ** 2) - 0.10 * dome + 0.05 * g3)
+                        val += flat * ((0.42 + 0.10 * g2) * np.exp(-((dd - 0.9) / 0.95) ** 2) * min(1.0, dd) - 0.10 * dome + 0.05 * g3)
                     val *= 1.0 - 0.20 * inside * spread
                     out[y, x] += cover * level[i, 0] * val * (1.0 - flat * (1.0 - 0.75 * blurred - 0.25 * min(1.0, d / 0.8)))
                 else:
                     # widefield: signal ~ concentration x thickness, saturating with depth of field
-                    hc = 6.5 * (1.0 - np.exp(-h / 6.5)) * spread + 7.4 * (0.3 + 0.7 * dome) * blurred * flat
+                    hc = 6.5 * (1.0 - np.exp(-h / 6.5)) * spread + (7.4 * (0.3 + 0.7 * dome) * blurred + 0.8 * min(1.0, d)) * flat
                     cyt = level[i, 0] * hc * (1.0 + (1.0 - 0.55 * flat) * (0.07 * g1 + 0.08 * g2) - 0.15 * org)
                     if inside > 0.0:
                         ch = _sample(chroma, tx, ty)

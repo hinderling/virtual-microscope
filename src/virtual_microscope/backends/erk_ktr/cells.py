@@ -204,7 +204,8 @@ def _edge_radius(r, i, phi):
 
 @njit(cache=True, nogil=True)
 def _dumbbell(c, sep, lobe, neck):
-    """Scalar version of ``life.dumbbell``."""
+    """Outline of two overlapping discs at +-``sep`` joined by a neck of half width ``neck``,
+    in the direction with cosine ``c`` to the spindle."""
     c = abs(c)
     s = np.sqrt(max(1.0 - c * c, 1e-9))
     disc = lobe * lobe - sep * sep * s * s
@@ -546,6 +547,8 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
                 vel -= (1.0 - SLACK) * pull * (1.0 - spread * (1.0 - lamel[i, v]))
             over = press[i, v] - LAP * sheet[i, v] * spread - TOUCH
             if over > 0.0:
+                if vel > 0.0:                 # nobody pushes on into a neighbour
+                    vel *= max(0.0, 1.0 - 1.5 * over)
                 vel -= min(CONTACT_VMAX, CONTACT_K * over) * form[i, F_SOLID]
             elif over > -SENSE:
                 if vel > 0.0:
@@ -669,12 +672,16 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
                 fx -= room * _COS[v]
                 fy -= room * _SIN[v]
         if cleave <= 0.0:                  # a furrow passes between the chromatids, not through a nucleus
-            nuc[i, 0] += fx * min(1.0, 2.0 * dt)
-            nuc[i, 1] += fy * min(1.0, 2.0 * dt)
+            back = min(1.0, 2.0 * dt) * _ease(st[AGE] / 6.0)         # chromatids start out at the poles
+            nuc[i, 0] += fx * back
+            nuc[i, 1] += fy * back
         follow = 1.0 - np.exp(-dt / 14.0) if st[STAGE] == INTERPHASE else 0.0
         st[NUC_ANG] += (0.5 * np.sin(2.0 * (st[AXIS] - st[NUC_ANG])) * follow * spread
                         + 0.02 * sq * normals[i, 3 + 2 * N_MODE])
-        # the spindle rocks until the chromatids are pulled apart
+        if st[STAGE] == MITOSIS:           # the chromosomes line up across the spindle ...
+            d = _wrap(2.0 * (st[SPINDLE] + 0.5 * np.pi - st[NUC_ANG])) * 0.5
+            st[NUC_ANG] += d * (1.0 - np.exp(-dt * 1.1 * _ease((st[CLOCK] - 4.0) / 6.0)))
+        # ... which rocks until the chromatids are pulled apart
         st[SPINDLE] += 0.05 * sq * (1.0 - cleave) * normals[i, 4 + 2 * N_MODE]
 
 
@@ -983,7 +990,7 @@ class Population:
         mother, outline = int(self.ids[k]), self.radii[k].copy()
         c, spindle = self.centers[k].copy(), float(self.state[k, SPINDLE])
         u = np.array([np.cos(spindle), np.sin(spindle)])
-        sep, gap = float(self.form[k, F_SEP]), float(chromatid_offset(self.form[k:k + 1], self.state[k:k + 1])[0])
+        sep, lobe, gap = float(self.form[k, F_SEP]), float(self.form[k, F_LOBE]), float(chromatid_offset(self.form[k:k + 1], self.state[k:k + 1])[0])
         rim = outline[:, None] * np.column_stack([_COS, _SIN])
         fibres = np.flatnonzero(self.fibre_cell == k)
         side = (self.fibre_xy[fibres] - c) @ u if len(fibres) else np.zeros(0)
@@ -997,10 +1004,13 @@ class Population:
             half = rim[(rim * (sign * u)).sum(axis=1) > 0.0] - sign * sep * u
             phi = np.arctan2(half[:, 1], half[:, 0]) % _TWO_PI
             order = np.argsort(phi)
-            self.radii[row] = np.interp(_ANG, phi[order], np.hypot(half[:, 0], half[:, 1])[order], period=_TWO_PI)
+            seen = np.interp(_ANG, phi[order], np.hypot(half[:, 0], half[:, 1])[order], period=_TWO_PI)
+            # the side of the furrow was hardly sampled from the middle of the mother: there it is a disc
+            away = life.ease(np.cos(_ANG - spindle) * sign, -0.6, 0.0)
+            self.radii[row] = lobe + (seen - lobe) * away
             self.centers[row] = centre
+            self.tex[row] += c + sign * gap * u - self.nuc[row]          # the texture stays where it is
             self.nuc[row] = c + sign * gap * u
-            self.tex[row] = (self.tex[row] + sign * gap * u) % 96.0
             for name in self._PER_VERTEX[1:]:
                 getattr(self, name)[row] = 0.0
             self.adh[row] = 0.0
@@ -1016,6 +1026,7 @@ class Population:
             s[STAGE], s[CLOCK], s[AGE], s[ROUND_TARGET] = INTERPHASE, 0.0, 0.0, 1.0
             s[GROWTH] = life.BIRTH_SIZE * size / t[AREA0]
             s[NUC_ANG] = spindle + 0.5 * np.pi
+            s[SPINDLE] = np.arctan2(sign * u[1], sign * u[0])           # away from the sister
             s[POL] = np.arctan2(sign * u[1], sign * u[0]) + rng.normal(0.0, 0.5)
             s[AXIS], s[POL_STR] = s[POL], 0.4
             self.seeds[row] = rng.integers(1 << 31)

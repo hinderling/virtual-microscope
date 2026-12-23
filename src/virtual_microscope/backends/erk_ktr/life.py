@@ -84,11 +84,6 @@ def segregation(stage, clock):
     return np.where(stage == MITOSIS, ease(clock, *T_SEGREGATE), 0.0)
 
 
-def lift(stage, clock):
-    """0 on the glass .. 1 out of sight."""
-    return np.where(stage == DYING, ease(clock, *T_LIFT), 0.0)
-
-
 def body_form(base_r, area0, growth, stage, clock, age, spread, out):
     """Fill ``out`` (n, N_FORM) with the sizes that the mechanics and the renderer need."""
     size = np.sqrt(growth)
@@ -108,20 +103,10 @@ def body_form(base_r, area0, growth, stage, clock, age, spread, out):
     lobe = round_r * (1.0 - (1.0 - np.sqrt(BIRTH_SIZE)) * q)
     out[:, F_LOBE] = lobe
     out[:, F_SEP] = 1.03 * lobe * q
-    out[:, F_NECK] = 0.96 * round_r * (1.0 - q) + 0.7 * q
+    out[:, F_NECK] = 0.96 * round_r * (1.0 - q) + 0.3 * q
     out[:, F_CLEAVE] = np.where(stage == MITOSIS, ease(clock, T_SEGREGATE[0], T_FURROW[0] + 1.0), 0.0)
     out[:, F_ROUND] = round_r
     return out
-
-
-def dumbbell(cos_phi, sep, lobe, neck):
-    """Outline r(phi) of two overlapping circles at +-``sep`` joined by a neck of half width ``neck``."""
-    c = np.abs(cos_phi)
-    s = np.sqrt(np.maximum(1.0 - c * c, 1e-9))
-    disc = lobe * lobe - sep * sep * s * s
-    circle = np.where(disc > 0.0, sep * c + np.sqrt(np.maximum(disc, 0.0)), 0.0)
-    strip = np.minimum(neck / s, np.hypot(sep, neck))
-    return np.maximum(circle, strip)
 
 
 def pulse_shape(since):
