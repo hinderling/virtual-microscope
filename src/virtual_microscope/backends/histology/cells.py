@@ -159,7 +159,7 @@ def place_cells(cx, cy, P, F, tex, NU, VA, RB):
                 malig = g >= 0.5
                 gob = P[P_GOBLET]
                 if tum:
-                    gob *= 0.3
+                    gob = 0.025 if g < 2.5 else 0.012
                 if not tum and base > 330.0:
                     gob *= 0.35                      # few goblet cells on the surface
                 # goblet cells come in runs, some crypts are full of them, others nearly spent
@@ -176,7 +176,7 @@ def place_cells(cx, cy, P, F, tex, NU, VA, RB):
                     pr = 0.02 + 0.5 * r3
                 else:
                     # cell in division: rounded up at the lumen side, in the lower (proliferating) half of the crypt
-                    pm = P[P_MITO] * (1.0 if (base < 150.0 or tum) else 0.12)
+                    pm = P[P_MITO] * (1.0 if (base < 150.0 or tum) else (0.12 if base < 230.0 else 0.0))
                     if lum < -4.0 and lum > (-12.0 if not tum else -30.0) and r8 < pm:
                         cls = CL_NUC
                         flag = FL_MITOTIC
@@ -190,11 +190,11 @@ def place_cells(cx, cy, P, F, tex, NU, VA, RB):
                         if g >= 1.5:
                             na *= 1.15 + 0.5 * ph
                             nb *= 1.2
-                        conc = 2.1
+                        conc = 1.5
                         ea = eb = 5.4
                         ca = cb = 6.3 + 1.2 * (g >= 1.5)
                         pr = 0.001 * r3
-                    elif (base < 130.0 or tum) and r8 > 1.0 - (0.0006 + 0.0011 * g) and lum < -3.0:
+                    elif (base < 130.0 or tum) and r8 > 1.0 - (0.0006 + 0.0003 * g) and lum < -3.0:
                         cls = CL_NUC
                         flag = FL_APOPTOTIC
                         na = nb = 1.5 + 0.9 * r5
@@ -217,7 +217,7 @@ def place_cells(cx, cy, P, F, tex, NU, VA, RB):
                         pr = 0.6 * r3
                     else:
                         if not malig:
-                            lo, hi = 2.7, 11.0
+                            lo, hi = 1.0 + 1.6 * tang, 11.0      # nuclei stand close to the basement membrane
                             la, lb = 4.35, 2.75
                         elif g < 1.5:
                             lo, hi = 3.2, 6.0 + 0.50 * depth      # pencil-shaped, pseudostratified nuclei
@@ -227,15 +227,15 @@ def place_cells(cx, cy, P, F, tex, NU, VA, RB):
                             la, lb = 4.35, 2.75
                         elif g < 2.5:
                             lo, hi = 3.4, 7.0 + 0.55 * depth
-                            la, lb = 5.2, 3.35
+                            la, lb = 6.0, 3.0
                         else:
                             lo, hi = 3.4, depth - 3.5
-                            la, lb = 4.9, 3.9
+                            la, lb = 4.6, 3.5
                         if b > lo and b < hi and lum < -3.5:
                             cls = CL_NUC
                             sz = 0.84 + 0.32 * r5
                             if tum:
-                                sz = (0.74 + 0.62 * r5 + 0.28 * (g >= 2.5) * r6 * r6) * P[P_NUCSC]
+                                sz = (0.76 + 0.46 * r5 + (0.75 * r8 ** 4 if g >= 2.5 else 0.0)) * P[P_NUCSC]
                                 flag = FL_MALIGNANT
                             e = la / lb * (0.82 + 0.36 * r6)
                             nb = lb * sz
@@ -244,10 +244,12 @@ def place_cells(cx, cy, P, F, tex, NU, VA, RB):
                             t = 0.42 * (r7 - 0.5) * (1.0 + 0.8 * g)
                             ax = ux * np.cos(t) - uy * np.sin(t)
                             ay = ux * np.sin(t) + uy * np.cos(t)
-                            conc = (1.02 if not malig else 1.08) * (0.82 + 0.36 * r8)
+                            conc = (1.02 if not malig else 1.08) * (0.82 + 0.36 * r7)
                             ea, eb = na * 0.78, nb * (0.80 if not malig else 0.82)
+                            if tum and g >= 2.5:
+                                ea, eb = na * 0.98, nb * 1.02
                             pr = 0.3 + 0.7 * r3 + 0.012 * abs(b - 6.0)
-                            if not malig and b < 4.6:
+                            if not malig and b < 4.3 and tang > 0.6:
                                 # squeezed flat against the basement membrane under a full goblet cell
                                 ax, ay = -uy, ux
                                 na, nb = 3.9 * sz, 1.75 * sz
@@ -297,15 +299,15 @@ def place_cells(cx, cy, P, F, tex, NU, VA, RB):
                             conc = 1.05
                             ea, eb = na * 0.9, 2.3
                     elif vd < -1.6:
-                        full = smp(tex, BLOB, x * 0.10 + 40, y * 0.10) + (0.9 if vt == VES_VENULE else (0.1 if vt == VES_CAP else (-0.4 if vt == VES_ARTERIOLE else -3.0)))
+                        full = smp(tex, BLOB, x * 0.10 + 40, y * 0.10) + (1.2 if vt == VES_VENULE else (0.35 if vt == VES_CAP else (-0.4 if vt == VES_ARTERIOLE else -3.0)))
                         if full > 0.0:
                             cls = CL_RBC
-                            va = 3.5 * (0.88 + 0.2 * r5)
-                            vb = va * (0.62 + 0.38 * r6)
+                            va = 3.5 * (0.90 + 0.16 * r5)
+                            vb = va * (0.70 + 0.30 * r6)
                             hz = 1.0 + 0.8 * r7
                             t = 6.283 * r7
                             ax, ay = np.cos(t), np.sin(t)
-                            ea, eb = va * 0.78, vb * 0.78
+                            ea, eb = va * 0.70, vb * 0.70
                             z = (r4 - 0.5) * 3.0
                     elif vd > -0.6 and vd < 1.7 and r8 < 0.42:
                         cls = CL_NUC
@@ -466,7 +468,7 @@ def place_cells(cx, cy, P, F, tex, NU, VA, RB):
                             bend = 0.10
                         if kind != K_FIBRO:
                             ax, ay = np.cos(6.283 * r7), np.sin(6.283 * r7)
-                    elif tum and rnd(i, j, seed + 12) < 0.012:
+                    elif tum and rnd(i, j, seed + 12) < 0.02 * sstep(0.9, 1.7, smp(tex, BLOB, x * 0.09 + 70, y * 0.09)):
                         cls = CL_RBC                 # leaked red cells
                         va = vb = 3.4
                         hz = 1.2

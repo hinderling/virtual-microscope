@@ -25,24 +25,35 @@ OD_SCALE = 16000.0  # uint16 counts per unit of optical density
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def _collagen(x, y, tex, seed):
-    """Interwoven, crimped collagen bundles of the submucosa. Returns (density, sheen)."""
-    dens = 0.0
-    sheen = 0.0
+def _collagen(x, y, tex, seed, lod, loose):
+    """Interwoven, crimped collagen bundles of the submucosa: eosin density.
+
+    Three sheets of bundles are laid over each other. A bundle hides what is below it, has its own thickness and fine
+    fibrils, and is set off from its neighbours by a pale cleft, so the eye can follow single bundles through the weave.
+    loose: 0 .. 1, oedema that lets the bundles shrink and come apart.
+    """
+    E = 0.015
     for k in range(3):
-        a = 0.25 + 0.62 * (k - 1) + 0.35 * rnd(k, 5, seed)
+        a = 0.12 + 0.50 * (k - 1) + 0.30 * rnd(k, 5, seed)
         c = np.cos(a)
         s = np.sin(a)
-        p = x * c + y * s
+        p = x * c + y * s + 60.0 * k
         q = -x * s + y * c
-        q += 22.0 * smp(tex, BLOB, x * 0.055 + 71 * k, y * 0.055) + 5.0 * smp(tex, BLOB, x * 0.23, y * 0.23 + 37 * k)
-        q += 1.7 * np.sin(p * 0.27 + 2.4 * smp(tex, BLOB, x * 0.2 + 19 * k, y * 0.2) + 0.10 * q)
-        n = smp(tex, BLOB, p * 0.16 + 91 * k, q * 1.5) + 0.45 * smp(tex, BLOB, p * 0.10, q * 0.62 + 47 * k)
-        m = sstep(-0.35, 0.55, n)
-        st = smp(tex, GRAIN, p * 0.35, q * 7.0 + 23 * k)
-        dens += m * (0.78 + 0.16 * st)
-        sheen += m * st
-    return dens, sheen
+        q += 26.0 * smp(tex, BLOB, x * 0.050 + 71 * k, y * 0.050) + 6.0 * smp(tex, BLOB, x * 0.19, y * 0.19 + 37 * k)
+        ph = 1.6 * smp(tex, BLOB, p * 0.13 + 19 * k, q * 0.20)
+        q += (1.5 + 0.7 * smp(tex, BLOB, x * 0.11 + 5, y * 0.11 + 30 * k)) * np.sin(p * 0.21 + ph)
+        # bundle profile: stretched noise, its level tells how thick the bundle is here
+        n = smp(tex, BLOB, p * 0.115 + 91 * k, q * 1.05) + 0.40 * smp(tex, BLOB, p * 0.07, q * 0.45 + 47 * k)
+        t = n - 1.25 * loose * (0.8 + 0.2 * k)
+        m = sstep(-0.42, 0.02, t)
+        edge = np.exp(-((t + 0.34) / 0.16) ** 2)
+        tone = smp(tex, BLOB, p * 0.05 + 13 * k, q * 0.62 + 200)
+        fib = smp(tex, GRAIN, p * 0.30, q * 5.0 + 23 * k)
+        fib2 = smp(tex, GRAIN, p * 0.9, q * 14.0 + 23 * k) * lod
+        e = 0.30 + 0.075 * tone + 0.045 * fib + 0.035 * fib2 + 0.05 * min(n, 1.2)
+        E = E * (1.0 - 0.82 * m) + e * m
+        E *= 1.0 - 0.45 * edge
+    return E
 
 
 @njit(cache=True, nogil=True, fastmath=True)
@@ -177,8 +188,10 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                     fd, f3, fnx, fny, fh = fat_cell(X, Y, seed, tex)
                     # membranes thicken into small triangles where three cells meet
                     t = 0.38 + 0.16 * m10 + 1.5 * np.exp(-max(f3, 0.0) / 1.7)
+                    # the outermost cells of a lobule close it off towards the collagen
+                    fd = min(fd, fat)
                     m = 1.0 - sstep(t - 0.3 - aa, t + 0.3 + aa, fd)
-                    E = 0.46 * m * (0.85 + 0.2 * m5) + 0.010
+                    E = 0.46 * m * (0.92 + 0.10 * m10) + 0.010
                     H = 0.09 * m
                     body = 0.0
                 elif h < -SUBMUCOSA or (abs(hm) < wm and tum < 0.6):
@@ -187,7 +200,7 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                     if cross:
                         s1 = 0.55 * smp(tex, BLOB, X * 3.1, Y * 3.1)
                         s3 = smp(tex, FIL, X * 0.9, Y * 0.9)
-                        cleft = sstep(0.9, 1.9, s3)
+                        cleft = 0.8 * sstep(1.2, 2.6, s3 + 0.5 * smp(tex, BLOB, X * 0.3, Y * 0.3))
                     else:
                         s1 = 0.7 * streak(bank, X * 4.1, Y * 4.1, th) + 0.45 * lod1 * streak(bank, X * 11.3, Y * 11.3, th)
                         s3 = streak(bank, X * 1.17 + 60, Y * 1.17, th)
@@ -200,11 +213,8 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                     body = sstep(0.0, 6.0, wm - abs(hm)) if h > -SUBMUCOSA else sstep(0.0, 12.0, -SUBMUCOSA - h)
                 if body < 1.0 and fat <= 0.0:
                     if hm < 0.0 and tum < 0.5:
-                        de, sh = _collagen(X, Y, tex, seed)
-                        op = sstep(-0.9, 0.9, cl + 0.5 * smp(tex, BLOB, X * 0.12, Y * 0.12))
-                        de *= 0.62 + 0.5 * op
-                        E2 = 0.23 * de + 0.03 * sh * lod1 + 0.012
-                        H2 = 0.018 * de + 0.006
+                        E2 = _collagen(X, Y, tex, seed, lod1, sstep(-0.4, 2.0, smp(tex, BLOB, X * 0.11 + 55, Y * 0.17) + 0.4 * cl))
+                        H2 = 0.07 * E2
                     else:
                         E2 = 0.24
                         H2 = 0.05
@@ -212,11 +222,8 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                     H = H * body + H2 * (1 - body)
                 elif fat <= 0.0 and body >= 1.0 and not (h < -SUBMUCOSA or (abs(hm) < wm and tum < 0.6)):
                     if h < 0.0 and tum < 0.5:
-                        de, sh = _collagen(X, Y, tex, seed)
-                        op = sstep(-0.9, 0.9, cl + 0.5 * smp(tex, BLOB, X * 0.12, Y * 0.12))
-                        de *= 0.62 + 0.5 * op
-                        E = 0.23 * de + 0.03 * sh * lod1 + 0.012
-                        H = 0.018 * de + 0.006
+                        E = _collagen(X, Y, tex, seed, lod1, sstep(-0.4, 2.0, smp(tex, BLOB, X * 0.11 + 55, Y * 0.17) + 0.4 * cl))
+                        H = 0.07 * E
                     elif tum > 0.5:
                         # desmoplastic stroma: loose, bluish young matrix with pink strands
                         s1 = np.exp(-(streak(bank, X * 2.9, Y * 2.9, th) / 0.42) ** 2) - 0.38 + 0.35 * lod1 * streak(bank, X * 9.7, Y * 9.7, th)
@@ -246,7 +253,7 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                 if k >= 0 and cf1[j, i] < 1.12:
                     kd = int(NU[k, N_KIND])
                     ra = NU[k, N_CB]
-                    w = sstep(0.0, 0.9, (1.0 - cf1[j, i]) * ra + 0.5 + 0.5 * m5) * sstep(-0.1, 0.55, (cf2[j, i] - cf1[j, i]) * ra)
+                    w = sstep(0.0, 0.9, (1.0 - cf1[j, i]) * ra + 0.5 + 0.30 * m10 + 0.10 * m5) * sstep(-0.1, 0.55, (cf2[j, i] - cf1[j, i]) * ra)
                     if kd == K_PLASMA:
                         # amphophilic cytoplasm with a pale hof beside the nucleus
                         dx = X - (NU[k, N_X] + 0.62 * (NU[k, N_CX] - NU[k, N_X]) * 1.6)
@@ -276,7 +283,7 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                         E = E * (1 - w) + 0.30 * w
                 # vessels and nerves
                 if vt >= 0 and vd < vw + 3.0:
-                    vv = vd + 0.35 * m5
+                    vv = vd + 0.30 * m10
                     if vt == VES_NERVE:
                         w = sstep(1.0, -1.5, vv)
                         s1 = streak(bank, X * 5.3, Y * 5.3, th)
@@ -288,16 +295,16 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                         if vt == VES_ARTERIOLE:
                             s1 = streak(bank, X * 4.7, Y * 4.7, th)
                             w = sstep(vw + 1.5, vw - 1.0, vv + 0.8 * m10)
-                            E = E * (1 - w) + w * (0.47 + 0.15 * s1)
-                            H = H * (1 - w) + w * (0.12 + 0.05 * s1)
+                            E = E * (1 - w) + w * (0.45 + 0.085 * s1)
+                            H = H * (1 - w) + w * (0.12 + 0.03 * s1)
                             # wavy internal elastic lamina
-                            e = np.exp(-((vv - 1.5 - 0.5 * np.sin(12.0 * m10)) / 0.45) ** 2)
+                            e = np.exp(-((vv - 1.5 - 0.45 * m10) / 0.45) ** 2)
                             E += 0.22 * e
                         else:
                             e = np.exp(-((vv - 0.55 * vw) / (0.55 * vw + 0.25)) ** 2)
                             E += 0.24 * e * (1.0 - lumen)
                             H += 0.03 * e * (1.0 - lumen)
-                        pl = 0.02 if vt != VES_VENULE else 0.05 + 0.03 * cl
+                        pl = 0.035 if vt != VES_VENULE else 0.075 + 0.03 * cl
                         E = E * (1 - lumen) + pl * lumen
                         H = H * (1 - lumen) + 0.006 * lumen
                         R = R * (1 - lumen)
@@ -319,8 +326,8 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                     Ee = 0.34 + 0.06 * u + 0.05 * ce + 0.06 * fine + 0.03 * cl
                     He = 0.25 - 0.05 * u + 0.09 * ce + 0.05 * fine + 0.03 * m10
                 else:
-                    Ee = 0.30 + 0.09 * u + 0.05 * ce + 0.05 * fine + 0.03 * cl
-                    He = 0.17 - 0.03 * u + 0.08 * ce + 0.04 * fine + 0.02 * m10
+                    Ee = 0.27 + 0.10 * u + 0.05 * ce + 0.05 * fine + 0.03 * cl
+                    He = 0.20 - 0.05 * u + 0.08 * ce + 0.04 * fine + 0.02 * m10
                 # lateral membranes
                 bd = (ef2[j, i] - ef1[j, i]) * 4.6
                 if ef1[j, i] < 1.2:
@@ -335,7 +342,7 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                 k = vid[j, i]
                 if k >= 0 and vf1[j, i] < 1.15:
                     ra = VA[k, V_B]
-                    w1 = (1.0 - vf1[j, i]) * ra + 0.25 * m5 + 0.25 * m10
+                    w1 = (1.0 - vf1[j, i]) * ra + 0.06 * m5 + 0.30 * m10
                     w2 = (vf2[j, i] - vf1[j, i]) * ra * 0.62 - 0.32
                     w = w1 if w1 < w2 else w2
                     rim = np.exp(-((w + 0.10) / 0.5) ** 2)
@@ -353,30 +360,32 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                 k = cid[j, i]
                 if k >= 0 and cf1[j, i] < 1.1:
                     fl = int(NU[k, N_FLAG])
-                    w = sstep(1.08, 0.86, cf1[j, i])
+                    rc = cf1[j, i] + 0.10 * m10 + 0.03 * m5
+                    w = sstep(1.05, 0.88, rc)
                     if fl & FL_APOPTOTIC:
-                        in_ = sstep(0.80, 0.66, cf1[j, i])
-                        Ee = Ee * (1 - w) + w * (0.03 + 0.60 * in_)
-                        He = He * (1 - w) + w * (0.02 + 0.14 * in_)
+                        in_ = sstep(0.90, 0.72, rc + 0.05 * smp(tex, BLOB, X * 0.9, Y * 0.9))
+                        Ee = Ee * (1 - w) + w * (0.10 + 0.46 * in_)
+                        He = He * (1 - w) + w * (0.05 + 0.16 * in_)
                     elif fl & FL_MITOTIC:
                         Ee = Ee * (1 - w) + w * (0.17 + 0.04 * fine)
                         He = He * (1 - w) + w * (0.085 + 0.03 * fine)
                     elif int(NU[k, N_KIND]) == K_LYMPHO:
-                        Ee = Ee * (1 - 0.8 * w) + 0.02 * w
-                        He = He * (1 - 0.8 * w) + 0.01 * w
+                        Ee = Ee * (1 - 0.62 * w)
+                        He = He * (1 - 0.70 * w)
             # ── lumen ──────────────────────────────────────────────────
             if lum > -3.0:
                 s1 = smp(tex, FIL, X * 1.5 + 3.0 * m10, Y * 1.5 + 3.0 * m5)
                 nec = 0.0
-                if tum > 0.5 and f[F_D] < 1e9:
-                    nec = sstep(1.0, 7.0, lum + 3.0 * cl) * sstep(0.10, 0.25, f[F_VH])
-                    # tissue facing the bowel lumen has been rinsed clean
+                if tum > 0.5 and f[F_D] < 330.0:
+                    nec = sstep(1.5, 8.0, lum + 3.0 * cl) * sstep(0.10, 0.25, f[F_VH])
                 if nec > 0.0:
-                    # dirty necrosis: granular pink ghosts mixed with nuclear dust
-                    c1 = smp(tex, CLUMP, X * 2.6, Y * 2.6)
-                    c3 = smp(tex, CLUMP, X * 7.0 + 30, Y * 7.0)
-                    El = nec * max(0.0, 0.42 + 0.13 * c1 + 0.10 * cl + 0.09 * fine)
-                    Hl = nec * (0.12 + 0.05 * c1 + 0.30 * max(0.0, c3 - 0.7) * max(0.0, 1.0 + cl))
+                    # dirty necrosis: smudgy pink ghosts of cells, frothy gaps and nuclear dust in drifts
+                    c1 = smp(tex, CLOUD, X * 4.3 + 77, Y * 4.3)
+                    c2_ = smp(tex, CLUMP, X * 1.7 + 6 * m10, Y * 1.7)
+                    c3 = smp(tex, CLUMP, X * 6.1 + 5 * c1, Y * 6.1 + 30)
+                    drift = sstep(-0.3, 1.3, cl + 0.6 * smp(tex, BLOB, X * 0.6, Y * 0.6))
+                    El = nec * max(0.0, 0.36 + 0.10 * c1 + 0.05 * c2_ + 0.07 * cl + 0.05 * fine)
+                    Hl = nec * max(0.0, 0.09 + 0.05 * c1 + 0.03 * c2_ + 0.26 * drift * max(0.0, c3 - 0.5))
                 else:
                     # threads and pools of secreted mucus, thinning out away from the surface
                     far = np.exp(-max(lum, 0.0) / 34.0)
@@ -433,7 +442,8 @@ def _look(kind, fl, h):
     if kind == K_GANGLION:
         return 0.04, 0.50, 0.08, 0.08, 0.45, 9.0, 2
     if fl & FL_MALIGNANT:
-        return 0.16, 0.56, 0.24, 0.10, 0.36, 5.0, 1 + int(3.0 * ((h * 13.3) % 1.0))
+        v = (h * 7.9) % 1.0
+        return 0.075, 0.46 + 0.36 * v, 0.16, 0.13, 0.42 - 0.24 * v, 6.0, 1 + int(2.4 * ((h * 13.3) % 1.0))
     if fl & FL_SQUEEZED:
         return 0.15, 0.86, 0.12, 0.08, 0.12, 8.0, 0
     # ordinary epithelium: some nuclei are open and pale, others dense
@@ -585,8 +595,8 @@ def _red_cells(X0, Y0, q, N, nl, RB, nr, tex, od):
             for i in range(i0, i1):
                 dx = X0 + (i + 0.5) * q - x
                 w1 = smp(tex, BLOB, dx * 3.0 + o, dy * 3.0)
-                u = (dx * c + dy * s) / a + 0.13 * w1
-                v = (-dx * s + dy * c) / b + 0.10 * smp(tex, BLOB, dx * 3.0, dy * 3.0 + o)
+                u = (dx * c + dy * s) / a + 0.05 * w1
+                v = (-dx * s + dy * c) / b + 0.05 * smp(tex, BLOB, dx * 3.0, dy * 3.0 + o)
                 rr = u * u + v * v
                 if rr >= 1.0:
                     continue

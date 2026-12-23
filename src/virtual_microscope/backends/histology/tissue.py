@@ -179,8 +179,8 @@ def tumour_field(x, y, z, P, tex):
     seed = int(P[P_SEED]) + 5000
     g3 = P[P_GRADE] >= 2.5
     S = 98.0 if g3 else 128.0
-    xs = x + z * 0.9
-    ys = y - z * 0.6
+    xs = x + z * 0.35
+    ys = y - z * 0.25
     wx = 17 * smp(tex, BLOB, xs * 0.13, ys * 0.13) + 4.0 * smp(tex, BLOB, xs * 0.36 + 40, ys * 0.36)
     wy = 17 * smp(tex, BLOB, xs * 0.13 + 90, ys * 0.13 + 50) + 4.0 * smp(tex, BLOB, xs * 0.36, ys * 0.36 + 140)
     px = xs + wx
@@ -252,7 +252,7 @@ def epithelium(x, y, z, P, tab, tex):
     v = v0 + h * sa + z * ca
     g = P[P_GRADE]
     f = 16.0 / 130.0
-    top = P[P_T0] + 13.0 * smp(tex, BLOB, u * f, v * f) + 5.0 * smp(tex, BLOB, u * 0.4 + 9, v * 0.4)
+    top = P[P_T0] + 9.0 * smp(tex, BLOB, u * f, v * f) + 1.5 * smp(tex, BLOB, u * 0.4 + 9, v * 0.4)
     if d < -40.0 or d > top + 70.0:
         sd, base, hs = 60.0, d, 0.5          # no crypts below the muscle or out in the bowel lumen
     else:
