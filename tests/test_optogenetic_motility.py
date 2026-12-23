@@ -8,6 +8,7 @@ import pytest
 
 from virtual_microscope.backends.optogenetic import create_sim
 from virtual_microscope.sims.cell import motility as mo
+from virtual_microscope.sims.cell.population import ANAPHASE, SPREADING
 
 
 def _run(sim, seconds, dt=0.1):
@@ -82,6 +83,7 @@ def test_neighbours_press_but_do_not_run_through_each_other():
     sim = create_sim(n_cells=70, world_size=500, seed=2)
     _run(sim, 15.0)
     mo.add_occupancy(sim.pop.occ, sim.pop.phi, sim.pop.box, sim.pop.org, sim.pop.weight, sim.pop.alive)
+    assert np.isfinite(sim.pop.phi).all() and np.isfinite(sim.pop.rac).all()
     covered = sim.pop.occ > 0.5
     assert (sim.pop.occ > 1.5).sum() < 0.01 * covered.sum()
     assert covered.mean() > 0.5         # and it really is a crowd
@@ -114,7 +116,10 @@ def test_light_ahead_of_the_nucleus_steers_only_sensitive_cells():
             _run(sim, 0.4)
         end = _nuclei(sim)
         up = [start[k][1] - end[k][1] for k in start.keys() & end.keys()]
-        moved[kind] = np.median([u for u in up if abs(u) < 200])
+        up = [u for u in up if abs(u) < 200]
+        moved[kind] = np.median(up)
+        if kind == "optogenetic":       # individuals: some race ahead, some hardly react
+            assert np.percentile(up, 85) - np.percentile(up, 15) > 15.0
     assert moved["optogenetic"] > 10.0
     assert abs(moved["normal"]) < 5.0
 
@@ -141,6 +146,28 @@ def test_light_lands_where_the_camera_shows_it(objective, offset):
     y, x = np.nonzero(sim.pop.light > 0.5 * sim.pop.light.max())
     assert x.mean() == pytest.approx(x0 + 380 / s, abs=1.0)
     assert y.mean() == pytest.approx(y0 + 140 / s, abs=1.0)
+
+
+def test_daughters_part_without_a_flicker():
+    """Two cells take over from one: granules, highlights and brightness must carry on."""
+    sim = create_sim(n_cells=6, world_size=512, seed=1)
+    p = sim.pop
+    i = int(np.argmax(p.alive & (p.mode == 0)))
+    p._start_mitosis(i)
+    while p.mode[i] != ANAPHASE:
+        sim.step(0.1)
+    sim.current_objectiv, sim.mode = 20, 0
+    sim.camera_offset = p.st[i, [mo.S_CX, mo.S_CY]] - 256.0
+    last, parted, change = None, 0, {True: [], False: []}
+    while parted < 12:
+        frame = cv2.blur(sim._render_for_mode(0).astype(np.float32), (5, 5))
+        now = p.mode[i] == SPREADING
+        if last is not None:
+            change[bool(now and parted == 1)].append(np.abs(frame - last).max())
+        parted += int(now)
+        last = frame
+        sim.step(0.1)
+    assert max(change[True]) < 1.5 * max(change[False])
 
 
 def test_a_division_is_under_way_when_the_lamp_goes_on():

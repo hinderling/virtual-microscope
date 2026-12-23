@@ -47,10 +47,11 @@ RAC_CONTACT = 6.5       # /s: loss where a neighbour is touched
 LAM_TAU = 7.0           # s
 POLAR_GAIN = 0.55       # how much the internal compass (microtubules, Golgi) favours the front
 POLAR_TAU = 9.0         # s: memory of that compass
-LIGHT_PUSH = 2.00       # extra protrusion speed in full light
+LIGHT_PUSH = 2.40       # extra protrusion speed in full light
+LIGHT_WINS = 0.55       # a lit front draws the Rac activators away from the dark parts of the edge
 REAR_PULL = 0.55        # px/s: a polarised cell contracts at its back (Rho opposes Rac) ...
-REAR_LIT = 5.5          # ... this much more when its front is lit ...
-REAR_FREE = 0.35        # /s: ... and then it also lets go of its dark adhesions
+REAR_LIT = 5.0          # ... this much more when its front is lit ...
+REAR_FREE = 0.60        # /s: ... and then it also lets go of its dark adhesions
 PUSH_HALF = 0.85        # Rac level of half-maximal protrusion
 
 # ── edge ──────────────────────────────────────────────────────────────
@@ -61,6 +62,7 @@ REACH_PULL = 0.12       # /s: elastic pull on parts far from the nucleus
 SQUEEZE = 0.16          # /s: spindle-shaped cells resist getting broad
 GRIP = 45.0             # friction of an edge that hangs on an adhesion
 GRIP_R = 2.3            # px of edge held by one adhesion
+WOBBLE = 0.34           # px/s: cortical fluctuations of a rounded cell
 CUSHION = 5.0           # px/s: the outline cannot be pulled across the nucleus
 CUSHION_W = 2.6         # px of cytoplasm around it
 CONTACT_STICK = 0.9     # px/s: edges that nearly touch zip up (cadherins), except at the back of a cell
@@ -77,15 +79,17 @@ FA_ON, FA_OFF = 1.6, 0.55           # s: maturation and release
 FA_LOAD = 0.030         # /s per squared pull: stretched adhesions let go
 
 # per-cell constants
-(P_AREA, P_RHO, P_PUSH, P_GRIP, P_SPINDLE, P_LIGHT, P_NOISE, P_POLAR) = range(8)
-N_PAR = 8
+(P_AREA, P_RHO, P_PUSH, P_GRIP, P_SPINDLE, P_LIGHT, P_NOISE, P_POLAR, P_LAG, P_KEEP, P_WIDTH, P_TAIL,
+ P_VEER) = range(13)
+N_PAR = 13
 
 # per-cell state
 (S_AREA, S_RAC, S_CX, S_CY, S_NX, S_NY, S_AXIS, S_ELONG, S_MXX, S_MXY, S_MYY,
  S_FX, S_FY, S_ROUND, S_AREAF, S_VIGOUR, S_PHASE, S_LIT, S_FURROW, S_DIVAX,
  S_VX, S_VY, S_BX, S_BY, S_GHOST, S_PX, S_PY, S_TOUCH, S_NR, S_ORPHAN,
- S_EX, S_EY, S_EHILL) = range(33)
-N_ST = 33
+ S_EX, S_EY, S_EHILL, S_RESP, S_LX, S_LY,
+ S_TX, S_TY) = range(38)        # S_TX, S_TY: shift of the granule pattern against the nucleus
+N_ST = 38
 
 # adhesion columns
 (F_X, F_Y, F_S, F_ON, F_AGE, F_LOAD, F_OUT) = range(7)
@@ -177,6 +181,17 @@ def add_occupancy(occ, phi, box, org, weight, alive):
 
 
 @njit(cache=True, nogil=True)
+def _glow(li, x, y, lx, ly, lit, narrow):
+    """Photo-activation felt at ``(x, y)`` (from the cell's centre).  The activated Rac does not stay
+    under the spot ``li``: it reaches the edge on the lit side, in a sector that is wide or narrow."""
+    if lit <= 0.0:
+        return li
+    r = math.sqrt(x * x + y * y) + 1e-6
+    c = (x * lx + y * ly) / r
+    return max(li, 0.85 * lit * _ease((c - narrow) / 0.45) * _ease((r - 6.0) / 12.0))
+
+
+@njit(cache=True, nogil=True)
 def _advance(i, phi, rac, lam, box, org, st, par, fa, bleb, occ, wall, light, tiles,
              rng, h, pn, rn, ln, grip, conn):
     """One substep of one cell: outline, Rac and lamella fields, then adhesions."""
@@ -199,14 +214,21 @@ def _advance(i, phi, rac, lam, box, org, st, par, fa, bleb, occ, wall, light, ti
     rho = par[i, P_RHO] * st[i, S_VIGOUR] * (1.0 - rnd) + 0.35 * rnd
     pool = max(rho - st[i, S_RAC] / area, 0.0)
     push = par[i, P_PUSH]
-    lit_gain = RAC_LIGHT * par[i, P_LIGHT] * (1.0 - rnd)
+    # how far the cell has woken up to the light: some answer at once, some take their time
+    resp = st[i, S_RESP]
+    lit_gain = RAC_LIGHT * max(par[i, P_LIGHT], 1.0) * (1.0 - rnd) * resp
+    spread = min(RAC_DIFF * par[i, P_WIDTH], 0.23 / max(h, 1e-6))       # explicit scheme: stable below 1/4
     nx, ny = st[i, S_NX] - ox, st[i, S_NY] - oy
     cx, cy = st[i, S_CX] - ox, st[i, S_CY] - oy
     ax, ay = math.cos(st[i, S_AXIS]), math.sin(st[i, S_AXIS])
     reach = 1.75 * math.sqrt(target / math.pi)
     spindle = par[i, P_SPINDLE] * (1.0 - rnd)
     wide = math.sqrt(target / math.pi) * (1.0 - 0.52 * spindle)
-    lit = min(4.0 * st[i, S_LIT], 1.0) * min(par[i, P_LIGHT], 1.0)
+    lit = resp
+    # direction of the light, shorter than 1 if it hits the middle; each cell veers off a little
+    cv, sv = math.cos(par[i, P_VEER]), math.sin(par[i, P_VEER])
+    lx, ly = cv * st[i, S_LX] - sv * st[i, S_LY], sv * st[i, S_LX] + cv * st[i, S_LY]
+    narrow = 0.85 - 1.05 * (par[i, P_WIDTH] - 0.35)
     fur = st[i, S_FURROW]
     nr = st[i, S_NR]
     orphans = st[i, S_ORPHAN] > 0.0
@@ -219,7 +241,9 @@ def _advance(i, phi, rac, lam, box, org, st, par, fa, bleb, occ, wall, light, ti
     half = math.sqrt(area / math.pi)
     px_, py_ = st[i, S_PX] * POLAR_GAIN * par[i, P_POLAR] / half, st[i, S_PY] * POLAR_GAIN * par[i, P_POLAR] / half
     back_x, back_y = -st[i, S_PX] / half, -st[i, S_PY] / half
-    rear = REAR_PULL * (1.0 + REAR_LIT * lit) * (1.0 - rnd) * par[i, P_PUSH] / 2.5
+    rear = REAR_PULL * (1.0 + REAR_LIT * lit) * (1.0 - rnd) * par[i, P_PUSH] / 2.5 * par[i, P_TAIL]
+    # standing waves of the cortex, each with its own slow beat
+    w2, w3, w5 = math.cos(1.3 * st[i, S_PHASE] + sh), math.cos(1.9 * st[i, S_PHASE] + 2.0 * sh), math.cos(2.9 * st[i, S_PHASE] + 3.0 * sh)
     vcap = min(VMAX, 0.62 / max(h, 1e-6))
     ks2 = KSTEEP * KSTEEP
 
@@ -243,7 +267,7 @@ def _advance(i, phi, rac, lam, box, org, st, par, fa, bleb, occ, wall, light, ti
     A = R = SX = SY = 0.0
     BM = BX = BY = 0.0
     RX = RY = 0.0
-    lit_sum = touch = 0.0
+    lit_sum = LX = LY = touch = 0.0
     seed_w = 0.0
     seed_x = seed_y = -1
     seed_h = 0.0
@@ -288,12 +312,18 @@ def _advance(i, phi, rac, lam, box, org, st, par, fa, bleb, occ, wall, light, ti
                     if spindle > 0.0:
                         side = abs(-(x - cx) * ay + (y - cy) * ax)
                         pull += SQUEEZE * spindle * max(side - wide, 0.0)
-                    li = light[wy, wx]
-                    back = min(max(rx * back_x + ry * back_y, 0.0), 1.2)
+                    li = _glow(light[wy, wx], x - cx, y - cy, lx, ly, lit, narrow)
+                    back = max(rx * back_x + ry * back_y, -lit * (rx * lx + ry * ly) / half)
+                    back = min(max(back, 0.0), 1.2)
                     pull += rear * (1.0 - li) * back
                     pull *= (1.0 - 0.72 * hill) / (1.0 + GRIP * (1.0 - rnd) * grip[y, x])
-                    v = push * (1.0 + LIGHT_PUSH * li * lit) * hill * slack - pull + 0.9 * fill * (0.35 + hill)
-                    v += rnd * 5.0 * (target / area - 1.0)
+                    v = push * (1.0 + LIGHT_PUSH * li * lit) * hill * slack - pull
+                    v += 0.9 * fill * (0.35 + hill * (1.0 + 4.0 * lit * li))    # spare membrane goes to the front
+                    if rnd > 0.0:
+                        v += rnd * 5.0 * (target / area - 1.0)
+                        ang = math.atan2(y - cy, x - cx)
+                        v += rnd * WOBBLE * (0.6 * w2 * math.cos(2.0 * ang + sh) + 1.0 * w3 * math.cos(3.0 * ang + 1.7 * sh)
+                                             + 1.5 * w5 * math.cos(5.0 * ang + 2.9 * sh))
                     if far < nr + 2.0 * CUSHION_W and fur == 0.0:
                         v += CUSHION * (1.0 - _ease((far - nr) / (2.0 * CUSHION_W)))
                     v -= CONTACT_PUSH * max(other - CONTACT_FREE, 0.0)
@@ -330,15 +360,19 @@ def _advance(i, phi, rac, lam, box, org, st, par, fa, bleb, occ, wall, light, ti
                         lapr += rac[i, y + dy, x + dx] - a
                         lapl += lam[i, y + dy, x + dx] - lm
                 noise = c1 * tiles[0, (y + oy + sh) % T, (x + ox) % T] + c2 * tiles[1, (y + oy) % T, (x + ox + sh) % T]
-                li = light[wy, wx]
+                spot = light[wy, wx]
+                li = _glow(spot, x - cx, y - cy, lx, ly, lit, narrow)
                 compass = 1.0 + min(max((x - cx) * px_ + (y - cy) * py_, -0.7), 0.7)
-                src = RAC_BASAL * (1.0 + namp * noise) + compass * a * a / (1.0 + a * a) + lit_gain * li
+                src = RAC_BASAL * (1.0 + namp * noise) + compass * a * a / (1.0 + a * a) * (1.0 - LIGHT_WINS * resp * (1.0 - li)) \
+                    + lit_gain * li * max(1.0 + 1.1 * namp * noise, 0.0)        # lobes, not one even arc
                 src *= pool / (1.0 + RAC_DAMP * lm * (1.0 - 0.7 * li))
-                rnew = a + h * (RAC_DIFF * lapr + RAC_RATE * (max(src, 0.0) - a)
+                rnew = a + h * (spread * lapr + RAC_RATE * (max(src, 0.0) - a)
                                 - RAC_CONTACT * max(other - CONTACT_FEEL, 0.0) * a)
                 lnew = lm + h * ((a - lm) / LAM_TAU + 0.8 * lapl)
                 rnew = max(rnew, 0.0)
-                lit_sum += li * p
+                lit_sum += spot * p
+                LX += spot * p * (x - cx)
+                LY += spot * p * (y - cy)
             else:
                 # the soft rim outside the cortex simply mirrors the edge next to it
                 sw_, sr, sl = p * p + 1e-6, a * (p * p + 1e-6), lm * (p * p + 1e-6)
@@ -415,10 +449,18 @@ def _advance(i, phi, rac, lam, box, org, st, par, fa, bleb, occ, wall, light, ti
         # the compass follows the front and saturates
         d = math.sqrt(st[i, S_FX] ** 2 + st[i, S_FY] ** 2) / half
         g = 1.0 / max(d, 0.12) * min(d / 0.12, 1.0) / half
-        kp = 1.0 - math.exp(-h * (1.0 + 1.5 * lit) / POLAR_TAU)     # light resets the compass
+        kp = 1.0 - math.exp(-h * (1.0 + 4.0 * lit) / (POLAR_TAU * par[i, P_KEEP]))     # light resets the compass
         st[i, S_PX] += kp * (st[i, S_FX] * g - st[i, S_PX])
         st[i, S_PY] += kp * (st[i, S_FY] * g - st[i, S_PY])
     st[i, S_LIT] = lit_sum / A
+    if lit_sum > 1.0:
+        r = max(math.sqrt(LX * LX + LY * LY), 8.0 * lit_sum)
+        k = 1.0 - math.exp(-h / 0.8)
+        st[i, S_LX] += k * (LX / r - st[i, S_LX])
+        st[i, S_LY] += k * (LY / r - st[i, S_LY])
+    want = min(4.0 * st[i, S_LIT], 1.0) * min(par[i, P_LIGHT], 1.0)
+    tau = par[i, P_LAG] if want > resp else 6.0 * par[i, P_KEEP]
+    st[i, S_RESP] += (want - resp) * (1.0 - math.exp(-h / tau))
     st[i, S_TOUCH] = touch
     axis = 0.5 * math.atan2(2.0 * mxy, mxx - myy)
     root = math.sqrt((mxx - myy) ** 2 + 4.0 * mxy * mxy)
@@ -456,7 +498,7 @@ def _advance(i, phi, rac, lam, box, org, st, par, fa, bleb, occ, wall, light, ti
             if p > 0.995 and lam[i, iy, ix] < 0.45 and far < 0.8 * reach:
                 off += 0.10     # adhesions under the body turn over
             if lit > 0.0:
-                off += REAR_FREE * lit * (1.0 - light[(iy + oy) % H, (ix + ox) % W])
+                off += REAR_FREE * par[i, P_TAIL] ** 2 * lit * (1.0 - light[(iy + oy) % H, (ix + ox) % W])
             if p < 0.12:
                 off += 1.2
             if rand(rng, i) < 1.0 - math.exp(-off * h):
@@ -514,6 +556,24 @@ def recentre(phi, rac, lam, box, org, alive, margin):
 
 
 @njit(cache=True, nogil=True)
+def _crosses(fa, sf, i, a, b):
+    """Would a bundle between adhesions ``a`` and ``b`` run across an existing one?"""
+    x1, y1, x2, y2 = fa[i, a, F_X], fa[i, a, F_Y], fa[i, b, F_X], fa[i, b, F_Y]
+    for k in range(N_SF):
+        if sf[i, k, B_S] <= 0.0 or sf[i, k, B_ON] != 1.0:
+            continue
+        c, d = int(sf[i, k, B_I]), int(sf[i, k, B_J])
+        x3, y3, x4, y4 = fa[i, c, F_X], fa[i, c, F_Y], fa[i, d, F_X], fa[i, d, F_Y]
+        s1 = (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1)
+        s2 = (x2 - x1) * (y4 - y1) - (y2 - y1) * (x4 - x1)
+        s3 = (x4 - x3) * (y1 - y3) - (y4 - y3) * (x1 - x3)
+        s4 = (x4 - x3) * (y2 - y3) - (y4 - y3) * (x2 - x3)
+        if s1 * s2 < 0.0 and s3 * s4 < 0.0:
+            return True
+    return False
+
+
+@njit(cache=True, nogil=True)
 def update_fibres(i0, i1, fa, sf, st, rng, alive, h):
     """Stress fibres span two adhesions; they thicken, tire and vanish, but never slide."""
     for i in range(i0, i1):
@@ -527,7 +587,10 @@ def update_fibres(i0, i1, fa, sf, st, rng, alive, h):
             a, b = int(sf[i, k, B_I]), int(sf[i, k, B_J])
             if sf[i, k, B_ON] == 1.0:
                 held = fa[i, a, F_ON] == 1.0 and fa[i, b, F_ON] == 1.0
-                if not held or rand(rng, i) < 1.0 - math.exp(-h / 24.0):
+                fx, fy = fa[i, b, F_X] - fa[i, a, F_X], fa[i, b, F_Y] - fa[i, a, F_Y]
+                off = (fx * math.sin(st[i, S_AXIS]) - fy * math.cos(st[i, S_AXIS])) ** 2 / (fx * fx + fy * fy + 1e-6)
+                # bundles that no longer run along the cell are taken apart
+                if not held or rand(rng, i) < 1.0 - math.exp(-h * (1.0 / 26.0 + 0.35 * off)):
                     sf[i, k, B_ON] = 0.0
                 sf[i, k, B_S] += (1.0 - sf[i, k, B_S]) * (1.0 - math.exp(-h / 4.0))
             else:
@@ -553,6 +616,8 @@ def update_fibres(i0, i1, fa, sf, st, rng, alive, h):
             # tension runs along the cell, and so do the cables that carry it
             along = abs(dx * ca + dy * sa) / length
             if rand(rng, i) > 0.02 + 0.98 * along ** 16:
+                continue
+            if _crosses(fa, sf, i, a, b):
                 continue
             busy = 0            # one bundle per adhesion, or they fan out like a star
             for k in range(N_SF):

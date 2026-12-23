@@ -29,9 +29,9 @@ from virtual_microscope.pipeline.threading_utils import parallel_ranges
 from virtual_microscope.sims.cell import motility as mo
 from virtual_microscope.sims.cell.motility import (
     F_ON, F_OUT, F_S, F_X, F_Y, KSTEEP, MAX_DT, N_BLEB, N_FA, N_PAR, N_SF, N_ST, P_AREA,
-    P_LIGHT, P_SPINDLE, S_AREA, S_AREAF, S_AXIS, S_BX, S_BY, S_CX, S_CY, S_DIVAX, S_EHILL,
-    S_ELONG, S_EX, S_EY, S_FURROW, S_GHOST, S_LIT, S_NR, S_NX, S_NY, S_PHASE, S_PX, S_PY,
-    S_RAC, S_ROUND, S_VIGOUR,
+    P_LIGHT, P_RHO, P_SPINDLE, P_WIDTH, S_AREA, S_AREAF, S_AXIS, S_BX, S_BY, S_CX, S_CY, S_DIVAX, S_EHILL,
+    S_ELONG, S_EX, S_EY, S_FURROW, S_GHOST, S_NR, S_NX, S_NY, S_PHASE, S_PX, S_PY,
+    S_RAC, S_RESP, S_ROUND, S_TX, S_TY, S_VIGOUR,
 )
 
 # ── what a cell contains ──────────────────────────────────────────────
@@ -41,6 +41,7 @@ N_CHROM = 36            # chromosome arms shown in mitosis
 N_CHC = 20              # chromocentres (bright DAPI dots of mouse nuclei)
 N_NCL = 4               # nucleoli at most
 N_RUF = 7               # ruffles travelling at the same time
+N_ARC = 6               # transverse actin arcs behind them
 N_HARM = 6              # nuclear outline: harmonics 2, 3, 4 (cos, sin)
 BEAD = 1.55             # px between beads
 NUC_TAU = 1.9           # s: nucleus follows the cell body
@@ -48,10 +49,11 @@ NUC_TAU = 1.9           # s: nucleus follows the cell body
 # ── life ──────────────────────────────────────────────────────────────
 CYCLE = 900.0           # s between divisions of one cell (one every ~30 s among 30 cells)
 INTERPHASE, ROUNDING, METAPHASE, ANAPHASE, SPREADING, DYING, FLOATING = range(7)
-T_ROUND = 10.0          # s: prophase until fully round
-T_META = 11.0           # s: plate
+T_ROUND = 13.0          # s: prophase until fully round
+T_META = 10.0           # s: plate
+T_SPREAD = 18.0         # s: a daughter flattens out again
 T_FURROW = 1.6          # s after anaphase onset until the furrow bites
-T_DIE = 13.0            # s of shrinking and blebbing
+T_DIE = 15.0            # s of shrinking and blebbing
 T_FLOAT = 26.0          # s of drifting out of focus
 ROUND_AREA = 0.235      # footprint of a round cell relative to the spread one
 PLATE = 0.29            # half length of the metaphase plate / base radius
@@ -258,6 +260,11 @@ def _smooth(x):
     return x * x * (3.0 - 2.0 * x)
 
 
+def _ramp(x):
+    """Nearly steady rise from 0 to 1 with soft ends (changes that must never look like a switch)."""
+    return 0.6 * np.clip(x, 0.0, 1.0) + 0.4 * _smooth(x)
+
+
 class Population:
     """All cells of one dish, as flat arrays (one row per slot)."""
 
@@ -299,6 +306,7 @@ class Population:
         self.mdir = np.zeros((M, N_MITO, 2))
         self.mamp = np.zeros((M, N_MITO))
         self.ruffle = np.zeros((M, N_RUF, 8))   # x, y, age, life, speed, strength, breadth, width
+        self.arc = np.zeros((M, N_ARC, 8))      # same columns
         self.tether = np.zeros((max(60, M * N_TETHER_PER_CELL), 10))
 
         self.trail = np.zeros((M * N_TRAIL_PER_CELL, 4))    # x, y, strength, size
@@ -349,7 +357,13 @@ class Population:
         else:               # spread and idle
             p = [1.35 * area, rng.uniform(1.8, 2.1), k * rng.uniform(1.3, 1.9), rng.uniform(22, 40),
                  0.0, 1.0, rng.uniform(1.8, 3.0), rng.uniform(0.2, 0.6)]
-        p[P_LIGHT] = rng.uniform(0.75, 1.25) if rng.random() < self.light_sensitive else 0.0
+        # expression of the light switch differs from cell to cell, and some hardly have any
+        dose = float(np.clip(1.3 * math.exp(rng.normal(0.0, 0.42)), 0.5, 2.2)) if rng.random() > 0.05 else 0.2
+        p[P_LIGHT] = dose if rng.random() < self.light_sensitive else 0.0
+        p += [0.3 + rng.gamma(1.2, 1.0), math.exp(rng.normal(0.0, 0.55)),     # delay (s), persistence
+              rng.uniform(0.35, 1.15), rng.uniform(0.60, 1.60),               # front width, grip of the tail
+              rng.normal(0.0, 0.30)]                                          # angle by which it misses the light
+        p[P_RHO] *= 0.86 + 0.20 * p[P_WIDTH]        # broad fronts need more Rac
         self.par[i] = p
         self.nuc_r[i] = 0.40 * self.base * (p[P_AREA] / (690.0 * k * k * math.pi)) ** 0.28 * rng.uniform(0.92, 1.10)
         self.look[i] = self.look_goal[i] = rng.random(8)
@@ -498,7 +512,7 @@ class Population:
         # moods: vigour wanders, light refreshes it
         a = math.exp(-h / 30.0)
         st[:, S_VIGOUR] = 1.0 + (st[:, S_VIGOUR] - 1.0) * a \
-            + 0.10 * math.sqrt(max(1 - a * a, 0.0)) * self._noise(M) + h * 0.012 * st[:, S_LIT]
+            + 0.10 * math.sqrt(max(1 - a * a, 0.0)) * self._noise(M) + h * 0.0025 * st[:, S_RESP]
         st[:, S_PHASE] += h * 2 * math.pi / (11.0 + 8.0 * self.look[:, 1])
         parallel_ranges(M, mo.advance_cells, self.phi, self.rac, self.lam, self.box, self.org, st,
                         self.par, self.fa, self.bleb, self.occ, self.wall, self.light, self.tiles,
@@ -521,8 +535,8 @@ class Population:
         push = np.empty((M, 2))
         nucleus_push(self.phi, self.org, st, nuc, self.alive, push)
         # a cell crawling towards light pulls its nucleus along harder
-        k = 1.0 - np.exp(-h / NUC_TAU * (1.0 + np.minimum(4.0 * st[:, S_LIT], 1.0)))
-        ahead = 0.5 * np.minimum(4.0 * st[:, S_LIT], 1.0)
+        k = 1.0 - np.exp(-h / NUC_TAU * (1.0 + 2.0 * st[:, S_RESP]))
+        ahead = 0.9 * st[:, S_RESP]
         for c, (n, b, m) in enumerate(((S_NX, S_BX, S_CX), (S_NY, S_BY, S_CY))):
             step = k * (st[:, b] + ahead * (st[:, m] - st[:, b]) - st[:, n]) + (1.0 - math.exp(-6.0 * h)) * push[:, c]
             step = np.clip(step, -5.0 * h, 5.0 * h) * self.alive
@@ -559,6 +573,17 @@ class Population:
                 ru[i, free[0]] = (st[i, S_EX], st[i, S_EY], 0.0, rng.uniform(3.0, 7.0), k * rng.uniform(1.3, 2.6),
                                   rng.uniform(0.35, 1.0) * st[i, S_EHILL], k * rng.uniform(4.0, 12.0), rng.uniform(0.7, 1.3))
 
+        # transverse arcs condense at the base of the lamellipodium and flow back with the lamella
+        arc = self.arc
+        arc[:, :, 2] += h
+        arc[:, :, 5] *= arc[:, :, 2] < arc[:, :, 3]
+        go = self.alive & (st[:, S_EHILL] > 0.30) & (rng.random(self.M) < 1.0 - math.exp(-0.75 * h))
+        for i in np.flatnonzero(go):
+            free = np.flatnonzero(arc[i, :, 5] <= 0.0)
+            if len(free):
+                arc[i, free[0]] = (st[i, S_EX], st[i, S_EY], 0.0, rng.uniform(7.0, 13.0), k * rng.uniform(0.7, 1.3),
+                                   rng.uniform(0.4, 1.0), k * rng.uniform(9.0, 19.0), rng.uniform(0.45, 0.80))
+
     def _tethers(self, h: float) -> None:
         """Edges peeling off a living adhesion leave a retraction fibre behind."""
         fa, te = self.fa, self.tether
@@ -582,7 +607,7 @@ class Population:
             if te[k, R_AGE] > te[k, R_LIFE] or not (self.alive[i] and self.alive[j]) or far > 4.5 * self.base:
                 te[k, R_ON] = 0.0
             if te[k, R_ON] == 1.0:
-                te[k, R_S] += (1.0 - te[k, R_S]) * (1.0 - math.exp(-h / 0.5))
+                te[k, R_S] += (1.0 - te[k, R_S]) * (1.0 - math.exp(-h / 0.9))
             else:
                 te[k, R_S] *= math.exp(-h / 0.7)
                 te[k, R_S] *= te[k, R_S] > 0.02
@@ -598,7 +623,7 @@ class Population:
     def _add_tether(self, i, x, y, kind, life, peer=0) -> None:
         free = np.flatnonzero(self.tether[:, R_S] <= 0.0)
         if len(free):
-            self.tether[free[0]] = (x, y, i, 1e-3 if kind == RETRACTION else 0.6, 1.0, 0.0, life,
+            self.tether[free[0]] = (x, y, i, 1e-3 if kind == RETRACTION else 0.08, 1.0, 0.0, life,
                                     self.rng.normal(0.0, 0.05), kind, peer)
 
     def _wrap(self) -> None:
@@ -617,7 +642,7 @@ class Population:
         for cx, cy in ((S_CX, S_CY), (S_NX, S_NY), (S_BX, S_BY)):
             self.st[i, cx] += dx
             self.st[i, cy] += dy
-        for f in (self.fa[i], self.gran[i], self.bleb[i], self.ruffle[i]):
+        for f in (self.fa[i], self.gran[i], self.bleb[i], self.ruffle[i], self.arc[i]):
             f[:, 0] += dx
             f[:, 1] += dy
         self.mito[i] += (dx, dy)
@@ -673,7 +698,7 @@ class Population:
         ch = self.chrom[i]
         ch[:, 0], ch[:, 1] = d * np.cos(a), d * np.sin(a)
         ch[:, 2] = rng.uniform(0, math.pi, N_CHROM)
-        ch[:, 3] = rng.uniform(0.75, 1.5, N_CHROM) * r / 8.0
+        ch[:, 3] = rng.uniform(0.6, 1.8, N_CHROM) * r / 8.0
         ch[:, 4] = rng.uniform(0.75, 1.1, N_CHROM)
         ch[:, 5] = rng.normal(0.0, 1.0, N_CHROM)
 
@@ -690,30 +715,45 @@ class Population:
     def _plate(self, i: int):
         u = np.linspace(-1.0, 1.0, N_CHROM // 2).repeat(2)
         size = PLATE * self.base * (self.par[i, P_AREA] / 2160.0 * (20.0 / self.base) ** 2) ** 0.33
-        return u * size
+        return (u + 0.07 * self.chrom[i, ::-1, 5]) * size
+
+    def _across(self, i: int, along: np.ndarray, wide: float) -> np.ndarray:
+        """Distance of each arm from the ideal plate: the plate is bent, and its chromosomes
+        keep oscillating to and fro between the spindle poles."""
+        u, t = along / (PLATE * self.base), self.time
+        own = self.chrom[i, :, 5]
+        a, b = 6.28 * self.look[i, 2], 6.28 * self.look[i, 3]
+        bend = 0.045 * np.sin(2.3 * u + a + 0.13 * t) + 0.030 * np.sin(5.1 * u + b - 0.21 * t)
+        return self.base * (wide * own + bend + 0.028 * np.sin((0.7 + 0.25 * own) * t + 9.0 * own))
 
     def _rounding(self, i: int, h: float) -> None:
         t, st = self.clock[i], self.st[i]
         self.cond[i] = _smooth(t / 5.5)
-        st[S_ROUND] = _smooth((t - 2.0) / (T_ROUND - 3.0))
+        st[S_ROUND] = _ramp((t - 1.0) / (T_ROUND - 1.5))
+        self._mitotic_blebs(i, h)
         st[S_AREAF] = self.grow[i] + (ROUND_AREA - self.grow[i]) * st[S_ROUND]
-        self.nebd[i] = _smooth((t - 5.0) / 2.5)
-        if t > 6.5:
+        self.nebd[i] = _smooth((t - 5.0) / 3.5)
+        if t > 7.0:
             along = self._plate(i)
-            g = _smooth((t - 6.5) / 4.0)
-            self._chromosomes(i, along, 0.10 * self.base * (1.4 - g) * self.chrom[i, :, 5], 0.6 * self.chrom[i, :, 5],
+            g = _smooth((t - 7.0) / 6.0)
+            self._chromosomes(i, along, self._across(i, along, 0.045 + 0.09 * (1.0 - g)), 0.9 * self.chrom[i, :, 5],
                               4.0 - 2.6 * g, 0.10, h)
         else:
             self.chrom[i, :, :2] += 0.05 * math.sqrt(h) * self._noise(N_CHROM, 2)
         if t > T_ROUND:
             self._set(i, METAPHASE)
 
+    def _mitotic_blebs(self, i: int, h: float) -> None:
+        if self.st[i, S_ROUND] > 0.5 and self.rng.random() < 1.0 - math.exp(-0.45 * h):
+            self._bleb(i, self.rng.uniform(0, 2 * math.pi), 3.2)
+
     def _metaphase(self, i: int, h: float) -> None:
         st = self.st[i]
         st[S_ROUND], st[S_AREAF], self.cond[i], self.nebd[i] = 1.0, ROUND_AREA, 1.0, 1.0
-        st[S_DIVAX] += 0.05 * math.sqrt(h) * self._noise(1)[0]      # the spindle rocks
-        self._chromosomes(i, self._plate(i), 0.042 * self.base * self.chrom[i, :, 5],
-                          0.8 * self.chrom[i, :, 5], 1.3, 0.09, h)
+        st[S_DIVAX] += 0.09 * math.sqrt(h) * self._noise(1)[0]      # the spindle rocks
+        self._mitotic_blebs(i, h)
+        along = self._plate(i)
+        self._chromosomes(i, along, self._across(i, along, 0.045), 0.9 * self.chrom[i, :, 5], 1.3, 0.12, h)
         if self.clock[i] > T_META:
             self._set(i, ANAPHASE)
 
@@ -723,7 +763,7 @@ class Population:
         along = self._plate(i) * (1.0 - 0.25 * _smooth(t / 5.0))
         sep = 0.46 * self.base * _smooth(t / 5.0)
         bow = 1.0 - 0.28 * (along / max(np.abs(along).max(), 1e-6)) ** 2
-        self._chromosomes(i, along, side * sep * bow + 0.02 * self.base * self.chrom[i, :, 5],
+        self._chromosomes(i, along, side * sep * bow + 0.036 * self.base * self.chrom[i, :, 5],
                           0.35 * self.chrom[i, :, 5], 0.7, 0.06, h)
         st[S_FURROW] = _smooth((t - T_FURROW) / 3.0) * (1.0 + 0.10 * max(t - 6.0, 0.0))
         st[S_AREAF] = ROUND_AREA * (1.0 + 0.30 * _smooth(t / 4.0))
@@ -763,6 +803,7 @@ class Population:
         self.fa[i] = self.fa[j] = 0.0
         self.sf[i] = self.sf[j] = 0.0
         self.ruffle[i] = self.ruffle[j] = 0.0
+        self.arc[i] = self.arc[j] = 0.0
         self.bleb[j], self.bleb_t[j] = 0.0, -1.0
         self.alive[j], self.weight[j], self.lift[j], self.float[j] = True, 1.0, 0.0, 0.0
         self._new_id(j)
@@ -787,6 +828,9 @@ class Population:
             nx, ny = cx + ch[mine, 0].mean(), cy + ch[mine, 1].mean()
             ch[:, 0] += cx - nx
             ch[:, 1] += cy - ny
+            # the granules stay where they are although the nucleus is a new one
+            self.st[k, S_TX] += nx - self.st[k, S_NX]
+            self.st[k, S_TY] += ny - self.st[k, S_NY]
             self.st[k, S_NX], self.st[k, S_NY] = nx, ny
             self.st[k, S_AXIS] = t + 0.5 * math.pi
             self.st[k, S_PX], self.st[k, S_PY] = side * c, side * s
@@ -817,7 +861,7 @@ class Population:
 
     def _spreading(self, i: int, h: float) -> None:
         t, st = self.clock[i], self.st[i]
-        g = _smooth((t - 1.5) / 11.0)
+        g = _ramp((t - 1.5) / (T_SPREAD - 2.0))
         st[S_ROUND] = 1.0 - g
         self.grow[i] = max(self.grow[i], 0.62)
         a0 = 0.5 * ROUND_AREA * 1.25
@@ -830,7 +874,7 @@ class Population:
         self.ramp[i] = _smooth(t / 14.0)
         if t < 5.0 and self.rng.random() < 1.0 - math.exp(-0.8 * h):
             self._bleb(i, self.rng.uniform(0, 2 * math.pi), 4.0)
-        if t > 14.0:
+        if t > T_SPREAD:
             self.gran[i, :, 4] = np.abs(self.gran[i, :, 4])
             self.mamp[i] = np.abs(self.mamp[i])
             self.cond[i] = self.nebd[i] = 0.0
@@ -843,8 +887,8 @@ class Population:
 
     def _dying(self, i: int, h: float) -> None:
         t, st = self.clock[i], self.st[i]
-        st[S_ROUND] = _smooth(t / 6.0)
-        st[S_AREAF] = self.grow[i] + (0.17 - self.grow[i]) * _smooth(t / 8.0)
+        st[S_ROUND] = _ramp(t / 11.0)
+        st[S_AREAF] = self.grow[i] + (0.17 - self.grow[i]) * _ramp(t / 11.5)
         st[S_NR] = self.nuc_r[i] * (1.0 - 0.42 * _smooth((t - 1.0) / 8.0))
         if t > 2.5 and self.rng.random() < 1.0 - math.exp(-3.2 * h):
             self._bleb(i, self.rng.uniform(0, 2 * math.pi), 6.0)
@@ -873,7 +917,7 @@ class Population:
         self.alive[i] = False
         self.phi[i] = 0.0
         self.box[i] = 0
-        for f in (self.st, self.fa, self.sf, self.bleb, self.gvel, self.mdir, self.ruffle):
+        for f in (self.st, self.fa, self.sf, self.bleb, self.gvel, self.mdir, self.ruffle, self.arc):
             f[i] = 0.0
         self.mode[i], self.cond[i], self.nebd[i], self.grow[i] = INTERPHASE, 0.0, 0.0, 1.0
         self.lift[i], self.weight[i], self.fade[i], self.bleb_t[i] = 0.0, 1.0, 1.0, -1.0

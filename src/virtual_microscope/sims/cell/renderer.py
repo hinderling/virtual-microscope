@@ -23,12 +23,12 @@ from numba import njit
 
 from virtual_microscope.sims.cell import motility as mo
 from virtual_microscope.sims.cell.motility import (
-    B_BEND, B_I, B_J, B_S, B_W, F_X, F_Y, KSTEEP, P_AREA, S_AREA, S_CX, S_CY, S_FURROW,
-    S_NR, S_NX, S_NY, S_PHASE, S_ROUND,
+    B_BEND, B_I, B_J, B_S, B_W, F_S, F_X, F_Y, KSTEEP, S_AREA, S_CX, S_CY, S_FURROW,
+    S_NR, S_NX, S_NY, S_PHASE, S_ROUND, S_TX, S_TY,
 )
 from virtual_microscope.sims.cell.population import (
-    ANAPHASE, DYING, MIDBODY, R_BEND, R_CELL, R_KIND, R_PEER, R_S, R_X, R_Y, ROUND_AREA,
-    SPREADING, Population, edge_towards,
+    ANAPHASE, DYING, MIDBODY, R_AGE, R_BEND, R_CELL, R_KIND, R_PEER, R_S, R_X, R_Y, SPREADING, Population,
+    edge_towards,
 )
 
 MARGIN = 24             # viewport px drawn around the image, so that halos enter smoothly
@@ -38,7 +38,7 @@ TILE_RES = 4            # texture samples per world px
 PATH_LAMELLA = 0.13     # thin sheet at an active edge
 PATH_EDGE = 0.34        # steep flank of a quiet edge
 PATH_BODY = 0.62        # cytoplasm piled up around the nucleus
-PATH_ROUND = 1.05       # middle of a rounded cell, beyond which refraction takes over
+PATH_ROUND = 0.92       # middle of a rounded cell, beyond which refraction takes over
 PATH_RUFFLE = 0.30
 RING_LEAK = 0.55        # amplitude transmitted by the phase ring
 HALO_NEAR, HALO_FAR, HALO_MIX = 3.6, 15.0, 0.42      # px: how far the surround wave reaches
@@ -65,12 +65,18 @@ def _step(x):
 
 
 @njit(cache=True, nogil=True)
-def cell_fields(phi, rac, lam, out):
-    """Per grid point: signed distance to the outline, lamella weight, edge activity.
+def cell_fields(phi, rac, lam, occ, wide, x0, y0, beat, out):
+    """Per grid point: signed distance to the outline, lamella weight, edge activity and
+    how much the outline is hollowed out there (the mean of ``phi`` around the point).
+
+    Where a neighbour is close, the thin rim of the cell reaches over or under it, here more
+    and there less, so that two touching cells never share a line of even width.
 
     The distance comes from the profile of ``phi`` itself next to the edge (hence with
     sub-pixel accuracy) and from two sweeps further inside."""
     H, W = phi.shape
+    OH, OW = occ.shape
+    c1, c2 = math.cos(beat), math.sin(beat)
     for y in range(H):
         for x in range(W):
             p = phi[y, x]
@@ -84,6 +90,11 @@ def cell_fields(phi, rac, lam, out):
             a, l = rac[y, x], lam[y, x]
             out[y, x, 2] = l * l / (l * l + 0.30)
             out[y, x, 3] = a * a / (a * a + 0.72)
+    for y in range(2, H - 2):
+        for x in range(2, W - 2):
+            if -3.0 < out[y, x, 0] < 4.0:
+                out[y, x, 1] = (phi[y - 2, x - 2] + phi[y - 2, x] + phi[y - 2, x + 2] + phi[y, x - 2] + phi[y, x]
+                                + phi[y, x + 2] + phi[y + 2, x - 2] + phi[y + 2, x] + phi[y + 2, x + 2]) / 9.0
     for y in range(1, H):
         for x in range(1, W - 1):
             d = min(out[y, x, 0], out[y - 1, x, 0] + 1.0, out[y, x - 1, 0] + 1.0,
@@ -94,6 +105,17 @@ def cell_fields(phi, rac, lam, out):
             d = min(out[y, x, 0], out[y + 1, x, 0] + 1.0, out[y, x + 1, 0] + 1.0,
                     out[y + 1, x + 1, 0] + 1.414, out[y + 1, x - 1, 0] + 1.414)
             out[y, x, 0] = d
+    for y in range(H):
+        wy = (y + y0) % OH
+        for x in range(W):
+            d = out[y, x, 0]
+            if -3.5 < d < 3.0:
+                other = occ[wy, (x + x0) % OW] - phi[y, x]
+                if other > 0.03:
+                    u, v = 1.8 * (x + x0), 1.8 * (y + y0)       # shorter waves than elsewhere
+                    n = c1 * _tile(wide, u, v) + c2 * _tile(wide, v + 31.0, u)
+                    reach = min(max(0.75 + 1.1 * n, -0.6), 2.6)
+                    out[y, x, 0] = d + _step((other - 0.03) / 0.13) * _step((3.0 - d) / 3.0) * reach
 
 
 @njit(cache=True, nogil=True)
@@ -111,12 +133,13 @@ def nuclear_radius(h, aspect, nr, out):
 
 
 @njit(cache=True, nogil=True)
-def compose(mode, img, scat, glare, F, fx0, fy0, vx0, vy0, scale, st, nuc, nrad, ncl, chroc, cond, nebd, ruf,
-            tiles, look, rc, tall, amount):
+def compose(mode, img, scat, glare, F, fx0, fy0, vx0, vy0, scale, st, nuc, nrad, ncl, chroc, cond, nebd, ruf, arc,
+            tiles, look, rc, flatten, tilt, amount):
     """Paint one cell into ``img``: optical path (mode 0), DAPI (1) or actin (2).
 
     A cell that bulges acts as a lens and sends light past the phase ring.  That part does not
-    interfere; it goes to ``glare`` (0..1) and grows gradually as the cell rounds up.
+    interfere; it goes to ``glare`` (0..1).  A cell that rounds up thickens from its edge
+    inwards; one that spreads again (``flatten``) grows a flat rim around a shrinking dome.
 
     ``F`` holds the cell's fields already resampled to viewport px, its corner at viewport
     position ``(fx0, fy0)``; ``(vx0, vy0)`` is the world position of viewport px (0, 0)."""
@@ -125,7 +148,8 @@ def compose(mode, img, scat, glare, F, fx0, fy0, vx0, vy0, scale, st, nuc, nrad,
     nx, ny, nr = st[S_NX], st[S_NY], st[S_NR]
     ca, sa = math.cos(nuc[0]), math.sin(nuc[0])
     rnd = st[S_ROUND]
-    rb = 1.0 - (1.0 - rnd) ** 2
+    # round cells sit a little askew
+    ta, tb = tilt * math.cos(6.28 * look[2]), tilt * math.sin(6.28 * look[2])
     ph = st[S_PHASE]
     # two texture layers take turns; each is at rest while it is visible
     c1, c2 = math.cos(ph), math.sin(ph)
@@ -150,13 +174,14 @@ def compose(mode, img, scat, glare, F, fx0, fy0, vx0, vy0, scale, st, nuc, nrad,
             lam, act = min(max(F[y, x, 1], 0.0), 1.0), min(max(F[y, x, 2], 0.0), 1.0)
             # the edge is never perfectly smooth, least of all where it advances
             if d < 7.0:
-                rough = (0.22 + 0.38 * act) * (1.0 - 0.75 * rnd)
+                rough = (0.22 + 0.38 * act) * (1.0 - 0.70 * rnd)
                 d += rough * (e1 * _tile(mid, wx + k1, wy) + e2 * _tile(mid, wx, wy + k2))
                 d += 0.16 * rough * (e2 * _tile(fine, wx, wy + k1) + e1 * _tile(fine, wx + k2, wy))
             if d <= -soft:
                 continue
             cover = _step((d + soft) / (2.0 * soft))
             dx, dy = wx - nx, wy - ny
+            gx, gy = dx + st[S_TX], dy + st[S_TY]
             r2 = dx * dx + dy * dy
             near = math.exp(-0.5 * r2 / (2.05 * nr) ** 2)
             dp = max(d, 0.0)
@@ -178,8 +203,8 @@ def compose(mode, img, scat, glare, F, fx0, fy0, vx0, vy0, scale, st, nuc, nrad,
                 steep = PATH_EDGE * (1.0 - math.exp(-(dp + 0.1) / 2.6))
                 path = lam * flat + (1.0 - lam) * steep
                 path += PATH_BODY * near * (1.0 - math.exp(-dp / 4.5))
-                tex = c1 * _tile(mid, dx + k1, dy + k2) + c2 * _tile(mid, dx + k2, dy + k1)
-                gr = c3 * _tile(fine, dx + k2, dy + k1) + c4 * _tile(fine, dx + k1, dy + k2)
+                tex = c1 * _tile(mid, gx + k1, gy + k2) + c2 * _tile(mid, gx + k2, gy + k1)
+                gr = c3 * _tile(fine, gx + k2, gy + k1) + c4 * _tile(fine, gx + k1, gy + k2)
                 w_ = 0.25 + 0.75 * near
                 path += w_ * (1.0 - 0.8 * inside) * (0.075 * tex + 0.050 * gr) * min(dp / 2.0, 1.0) * (1.0 - 0.6 * lam)
                 for k in range(ruf.shape[0]):
@@ -189,9 +214,18 @@ def compose(mode, img, scat, glare, F, fx0, fy0, vx0, vy0, scale, st, nuc, nrad,
                 if rnd > 0.0:
                     q = min(dp / rc, 1.0)
                     cap = PATH_ROUND * math.sqrt(q * (2.0 - q))
-                    path = path * (1.0 - rb) + rb * (cap + 0.10 * tex + 0.08 * gr)
-                    lens = rnd * rnd * tall * _step((dp / rc - 0.06) / 0.30)
-                    glare[y + fy0, x + fx0] += amount * cover * lens
+                    if flatten:         # the new rim starts out as a very thin sheet
+                        path *= 1.0 - 0.45 * math.sqrt(rnd)
+                    path = path * (1.0 - rnd) + rnd * (cap + min(3.0 * q, 1.0) * (0.10 * tex + 0.12 * gr))
+                    askew = ((wx - st[S_CX]) * ta + (wy - st[S_CY]) * tb) / rc
+                    wave = _tile(wide, gx + k1, gy + k2)
+                    lens = _step((q + 0.13 + 0.07 * wave + 0.08 * askew) / 0.36)
+                    if flatten:
+                        lens *= _step((q + 0.5 - 1.6 * (1.0 - rnd)) / 0.5) * rnd ** 0.7
+                    else:
+                        lens *= _step(2.0 * rnd - q + 0.10 * wave * (1.0 - rnd)) * rnd ** 0.7
+                    lens *= 0.80 + 0.13 * askew + 0.07 * wave
+                    glare[y + fy0, x + fx0] += amount * cover * min(max(lens, 0.0), 1.0)
                 if inside > 0.0:
                     path -= 0.10 * inside * (1.0 - rnd)
                     path += 0.13 * keep * math.exp(-0.5 * (dn / max(0.45, 0.6 * inv)) ** 2) * (1.0 - 0.7 * rnd)
@@ -223,27 +257,34 @@ def compose(mode, img, scat, glare, F, fx0, fy0, vx0, vy0, scale, st, nuc, nrad,
             else:
                 mesh = e1 * _tile(fine, wx + k1, wy + k2) + e2 * _tile(fine, wx + k2, wy + k1)
                 tex = c1 * _tile(mid, wx + k1, wy + k2) + c2 * _tile(mid, wx + k2, wy + k1)
-                val = 0.13 * (1.0 - math.exp(-(dp + 0.3) / 1.0)) * (1.0 + 0.20 * tex + 0.08 * mesh)
-                val += 0.10 * near * (1.0 - 0.45 * inside)
-                front = act * (math.exp(-dp / 1.5) + 0.35 * math.exp(-dp / 5.0))
-                val += 0.40 * front * max(1.0 + 0.16 * mesh + 0.34 * tex, 0.1)
+                val = 0.070 * (1.0 - math.exp(-(dp + 0.3) / 1.0)) * (1.0 + 0.34 * tex + 0.16 * mesh)
+                # thick cell body: haze from above the focal plane, shaded by the nucleus
+                val += 0.125 * near * (1.0 - math.exp(-dp / 4.0)) * (1.0 - 0.62 * inside) * (1.0 + 0.16 * tex)
+                front = act * (math.exp(-dp / 1.3) + 0.42 * math.exp(-dp / 4.5))
+                val += 0.56 * front * max(1.0 + 0.24 * mesh + 0.42 * tex, 0.1)
+                for k in range(arc.shape[0]):
+                    if arc[k, 5] > 0.0:
+                        val += 0.21 * _ruffle(arc[k], wx, wy, d, wide, k2) * max(1.0 + 0.4 * tex, 0.2)
                 # cortical cables where the edge is slack and pulled in between adhesions
-                cable = 0.55 + 0.45 * _tile(wide, wx + k2, wy)
-                val += 0.27 * (1.0 - act) * (1.0 - 0.6 * rnd) * max(cable, 0.1) * math.exp(-0.5 * ((dp - 0.6) / 0.6) ** 2)
+                if dp < 3.5:
+                    hollow = _step((F[y, x, 3] - 0.5 - 0.17 * min(d, 2.4)) / 0.10)
+                    cable = (0.10 + 0.50 * hollow) * max(0.8 + 0.35 * _tile(wide, wx + k2, wy), 0.15)
+                    val += (1.0 - 0.8 * act) * (1.0 - 0.7 * rnd) * cable * math.exp(-0.5 * ((dp - 0.7) / 0.65) ** 2)
                 for k in range(ruf.shape[0]):
                     if ruf[k, 5] > 0.0:
                         val += 0.42 * _ruffle(ruf[k], wx, wy, d, wide, k1) * (1.0 + 0.25 * mesh)
                 if rnd > 0.0:
                     q = min(dp / rc, 1.0)
-                    ball = 0.30 + 0.62 * math.exp(-dp / 1.5) + 0.22 * math.sqrt(q * (2.0 - q))
-                    val = val * (1.0 - rnd) + rnd * ball * (1.0 + 0.10 * tex + 0.06 * mesh)
+                    wave = _tile(wide, gx + k1, gy + k2)
+                    ball = 0.24 + max(0.50 + 0.20 * wave, 0.1) * math.exp(-dp / 1.5) + 0.20 * math.sqrt(q * (2.0 - q))
+                    val = val * (1.0 - rnd) + rnd * ball * (1.0 + 0.20 * tex + 0.12 * mesh)
                 img[y + fy0, x + fx0] += val * cover * amount * (0.7 + 0.6 * look[5])
 
 
 @njit(cache=True, nogil=True, inline="always")
 def _ruffle(r, wx, wy, d, wide, k1):
     """Height of one membrane fold: a wobbly line parallel to the edge, moving inwards."""
-    if d > 16.0:
+    if d > 18.0:
         return 0.0
     g = ((wx - r[0]) ** 2 + (wy - r[1]) ** 2) / (r[6] * r[6] + (r[4] * r[2]) ** 2)
     if g > 7.0:
@@ -346,9 +387,32 @@ def draw_organelles(img, scat, gran, mito, mamp, ramp, vx0, vy0, sx, sy, scale, 
 
 
 @njit(cache=True, nogil=True)
-def draw_fibres(img, sf, fa, phi, org, vx0, vy0, scale, sigma, amp):
-    """Stress fibres: loose bundles of filaments between two adhesions on the glass."""
+def draw_fibres(img, sf, fa, phi, org, nx, ny, nr, vx0, vy0, scale, sigma, amp):
+    """Contractile actin: bundles between two adhesions on the glass, and short dorsal
+    fibres that rise from an adhesion under the front towards the arcs."""
     P = phi.shape[0]
+    thin = 0.24 * scale / sigma
+    for k in range(fa.shape[0]):
+        if fa[k, F_S] < 0.15:
+            continue
+        x, y = fa[k, F_X], fa[k, F_Y]
+        ix, iy = min(max(int(round(x - org[0])), 0), P - 1), min(max(int(round(y - org[1])), 0), P - 1)
+        s = amp * fa[k, F_S] * _step((phi[iy, ix] - 0.4) / 0.5)
+        if s < 0.004:
+            continue
+        dx, dy = nx - x, ny - y
+        r = math.sqrt(dx * dx + dy * dy) + 1e-6
+        dx, dy = dx / r, dy / r
+        px, py = (x - vx0) * scale, (y - vy0) * scale
+        # the adhesion plaque itself: a short dash pointing along the pull
+        draw_line(img, px, py, px + 1.9 * dx * scale, py + 1.9 * dy * scale, 1.25 * sigma, 1.15 * s * thin, 0.0)
+        far = _step((r / nr - 1.5) / 0.8)
+        if far > 0.0:
+            own = 0.5 + 0.5 * math.sin(2.7 * x + 1.9 * y)       # fixed by where it sits
+            l = (3.5 + 5.0 * own) * min(fa[k, F_S], 1.0)
+            for j in range(3):          # tapers off as it rises out of focus
+                draw_line(img, px, py, px + l * (j + 1) / 3 * dx * scale, py + l * (j + 1) / 3 * dy * scale, sigma,
+                          0.20 * s * far * (0.4 + own) * thin, 0.05 * (own - 0.5))
     for k in range(sf.shape[0]):
         if sf[k, B_S] <= 0.0:
             continue
@@ -361,21 +425,24 @@ def draw_fibres(img, sf, fa, phi, org, vx0, vy0, scale, sigma, amp):
             ix = min(max(int(round(xa + t * (xb - xa) - org[0])), 0), P - 1)
             iy = min(max(int(round(ya + t * (yb - ya) - org[1])), 0), P - 1)
             low = min(low, phi[iy, ix])
-        s = amp * sf[k, B_S] * sf[k, B_W] * min(max((low - 0.3) / 0.6, 0.0), 1.0) * 0.24 * scale / sigma
+        s = amp * sf[k, B_S] * sf[k, B_W] * min(max((low - 0.3) / 0.6, 0.0), 1.0) * thin
         if s < 0.003:
             continue
         length = math.sqrt((xb - xa) ** 2 + (yb - ya) ** 2)
         ux, uy = -(yb - ya) / length, (xb - xa) / length
-        for f in range(4):
-            # fixed offsets derived from the bundle's own numbers
-            g = math.sin(127.1 * sf[k, B_BEND] * 7.0 + 2.4 * f)
+        bend = sf[k, B_BEND]
+        for f in range(6):
+            # filaments with fixed offsets derived from the bundle's own numbers: they join, part
+            # and end at different places along the bundle
+            g = math.sin(889.7 * bend + 2.4 * f)
             q = math.sin(311.7 * sf[k, B_W] + 1.7 * f)
-            o1, o2 = 1.5 * g, 1.5 * q
-            cut1, cut2 = 0.10 * (1.0 + q) * (f > 0), 0.10 * (1.0 + g) * (f > 0)
-            x0, y0 = xa + cut1 * (xb - xa) + o1 * ux * (f > 0), ya + cut1 * (yb - ya) + o1 * uy * (f > 0)
-            x1, y1 = xb - cut2 * (xb - xa) + o2 * ux * (f > 0), yb - cut2 * (yb - ya) + o2 * uy * (f > 0)
+            o1, o2 = 1.7 * g, 1.7 * q
+            side = 1.0 if f > 0 else 0.0
+            cut1, cut2 = side * 0.20 * (1.0 + q), side * 0.20 * (1.0 + g)
+            x0, y0 = xa + cut1 * (xb - xa) + side * o1 * ux, ya + cut1 * (yb - ya) + side * o1 * uy
+            x1, y1 = xb - cut2 * (xb - xa) + side * o2 * ux, yb - cut2 * (yb - ya) + side * o2 * uy
             draw_line(img, (x0 - vx0) * scale, (y0 - vy0) * scale, (x1 - vx0) * scale, (y1 - vy0) * scale, sigma,
-                      s * (1.0 if f == 0 else 0.55 + 0.35 * g * q), sf[k, B_BEND] + 0.02 * g)
+                      s * (0.75 if f == 0 else 0.42 + 0.30 * g * q), bend + 0.05 * g)
 
 
 @njit(cache=True, nogil=True)
@@ -404,9 +471,10 @@ def split_wave(path, c, s):
 
 
 @njit(cache=True, nogil=True)
-def interfere(path, c, s, c1, s1, c2, s2, glare, out):
+def interfere(path, c, s, c1, s1, c2, s2, glare, halo, out):
     """Intensity behind a positive phase ring, relative to the empty field."""
     a, m = RING_LEAK, HALO_MIX
+    lit = halo.shape[0] > 1
     for y in range(c.shape[0]):
         for x in range(c.shape[1]):
             cb = m * c1[y, x] + (1.0 - m) * c2[y, x]
@@ -416,9 +484,11 @@ def interfere(path, c, s, c1, s1, c2, s2, glare, out):
             i = (re * re + im * im) / (a * a) - 1.0
             t = TONE_DARK if i < 0.0 else TONE_BRIGHT
             v = 1.0 + t * math.tanh(i / t)
-            g = min(glare[y, x], 1.0)
-            if g > 0.0:         # denser things inside a bright cell (chromosomes) look darker
-                v += g * (max(2.45 - 0.62 * path[y, x], 0.9) - v)
+            if lit:
+                g = min(glare[y, x], 1.0)
+                # denser things inside a bright cell (granules, chromosomes) look darker, its thinner flank brighter
+                v += g * (max(1.60 - 0.80 * (path[y, x] - 0.95), 0.7) - v)
+                v += 0.62 * halo[y, x] * (1.0 - 0.8 * g)      # light thrown out around the cell
             out[y, x] = v
 
 
@@ -491,9 +561,14 @@ class CellRenderer:
         x0, x1 = max(0, x0 - 4), min(P, x1 + 4)
         y0, y1 = max(0, y0 - 4), min(P, y1 + 4)
         f = np.empty((y1 - y0, x1 - x0, 4), np.float32)
-        cell_fields(p.phi[i, y0:y1, x0:x1], p.rac[i, y0:y1, x0:x1], p.lam[i, y0:y1, x0:x1], f)
+        f[:, :, 1] = 0.0
+        cell_fields(p.phi[i, y0:y1, x0:x1], p.rac[i, y0:y1, x0:x1], p.lam[i, y0:y1, x0:x1],
+                    p.occ if p.weight[i] >= 1.0 else self.none, self.tiles[2], x0 + p.org[i, 0], y0 + p.org[i, 1],
+                    p.st[i, S_PHASE], f)
+        hollow = cv2.blur(f[:, :, 1], (3, 3))
         f[:, :, 0] = cv2.blur(f[:, :, 0], (3, 3))
         f[:, :, 1:3] = f[:, :, 2:4]
+        f[:, :, 3] = hollow
         # corner of the patch in viewport px
         ox = (x0 + p.org[i, 0] + sx - view.x0) * s
         oy = (y0 + p.org[i, 1] + sy - view.y0) * s
@@ -517,23 +592,22 @@ class CellRenderer:
         rad = np.empty(65)
         nuclear_radius(p.nuc_h[i], p.nuc[i, 1], p.st[i, S_NR], rad)
         compose(mode, img, scat, glare, F, ax, ay, view.x0 - sx, view.y0 - sy, view.scale, p.st[i], p.nuc[i], rad,
-                p.nucleoli[i], p.chroc[i], float(p.cond[i]), float(p.nebd[i]), p.ruffle[i], self.tiles, p.look[i], *self._ball(i), amount)
+                p.nucleoli[i], p.chroc[i], float(p.cond[i]), float(p.nebd[i]), p.ruffle[i], p.arc[i],
+                self.tiles, p.look[i], *self._ball(i), amount)
 
-    def _ball(self, i: int) -> tuple[float, float]:
-        """Radius over which a round cell curves, and how strongly it bulges (0..1).
+    def _ball(self, i: int) -> tuple[float, bool, float]:
+        """Radius over which a round cell curves, whether it is flattening, and how askew it sits (0..1).
 
         While the furrow cuts in, one ball gradually becomes two smaller ones, so nothing
         changes at the moment they separate."""
         p, st = self.pop, self.pop.st[i]
-        full = 1.12 * ROUND_AREA * p.par[i, P_AREA]
-        area = max(st[S_AREA], 1.0)
-        r = math.sqrt(area / math.pi)
+        r = math.sqrt(max(st[S_AREA], 1.0) / math.pi)
         if p.mode[i] == ANAPHASE:
             g = min(st[S_FURROW], 1.0)
-            return r * (1.0 - 0.293 * g), 1.0
+            return r * (1.0 - 0.293 * g), False, 1.0 - g
         if p.mode[i] == SPREADING:
-            return r, min(1.0, 0.68 * full / area)
-        return r, min(1.0, full / area)      # constant volume: wide means flat
+            return r, True, min(p.clock[i] / 5.0, 1.0)
+        return r, False, 1.0
 
     def _tethers(self, img, view: View, amp: float, dot: float, psf: float) -> None:
         """Retraction fibres and midbodies."""
@@ -559,7 +633,10 @@ class CellRenderer:
                 u = [(xa + sx - view.x0) * s, (ya + sy - view.y0) * s, (xb + sx - view.x0) * s, (yb + sy - view.y0) * s]
                 draw_line(img, *u, sig * width, amp * strength * t[R_S], t[R_BEND])
                 if t[R_KIND] == MIDBODY:
-                    draw_spot(img, 0.5 * (u[0] + u[2]), 0.5 * (u[1] + u[3]), max(1.0 * s, psf), 2.0 * amp * t[R_S])
+                    # the dense knot in the middle condenses while the bridge thins out
+                    knot = min(t[R_AGE] / 3.0, 1.0)
+                    draw_spot(img, 0.5 * (u[0] + u[2]), 0.5 * (u[1] + u[3]), max(1.0 * s, psf),
+                              2.0 * amp * t[R_S] * knot * knot * (3.0 - 2.0 * knot))
                 else:
                     draw_spot(img, u[0], u[1], math.hypot(0.4 * s, psf), dot * t[R_S] * strength)
 
@@ -641,9 +718,9 @@ class CellRenderer:
                 continue
             self._paint(0, path, scat, glare, i, sx, sy, view)
             draw_organelles(path, scat, p.gran[i], p.mito[i], p.mamp[i], float(p.ramp[i]), view.x0, view.y0,
-                            sx, sy, s, 0.6 * psf, 0.22 * s ** 0.7, 1.0 - 0.75 * p.st[i, S_ROUND] ** 0.5)
+                            sx, sy, s, 0.6 * psf, 0.22 * s ** 0.7, 1.0 - 0.45 * p.st[i, S_ROUND])
             if p.cond[i] > 0.0:
-                self._chromosomes(path, i, sx, sy, view, 0.55 * p.cond[i], 0.6 * psf)
+                self._chromosomes(path, i, sx, sy, view, 0.52 * p.cond[i], 0.6 * psf)
         self._tethers(path, view, 0.34, 0.16, 0.6 * psf)
         layers = [(path, glare, defocus)]
         for i, sx, sy in lifted:
@@ -676,7 +753,11 @@ class CellRenderer:
         split_wave(path, c, q)
         near, far = HALO_NEAR * s, HALO_FAR * s
         out = np.empty_like(path)
-        interfere(path, c, q, _blur_small(c, near), _blur_small(q, near), _blur_small(c, far), _blur_small(q, far), glare, out)
+        halo = self.none
+        if glare.any():
+            halo = 0.6 * _blur_small(glare, 1.5 * s) + 0.4 * _blur_small(glare, 5.0 * s)
+        interfere(path, c, q, _blur_small(c, near), _blur_small(q, near), _blur_small(c, far), _blur_small(q, far),
+                  glare, halo, out)
         return out[MARGIN:-MARGIN, MARGIN:-MARGIN]
 
     # ── fluorescence ──────────────────────────────────────────────────
@@ -723,8 +804,9 @@ class CellRenderer:
                 extra = a if extra is None else extra + a
                 continue
             self._paint(2, img, self.none, self.none, i, sx, sy, view)
-            draw_fibres(img, p.sf[i], p.fa[i], p.phi[i], p.org[i], view.x0 - sx, view.y0 - sy, s,
-                        math.hypot(0.24 * s, 0.7 * psf), 0.36 * (1.0 - p.st[i, S_ROUND]))
+            draw_fibres(img, p.sf[i], p.fa[i], p.phi[i], p.org[i], p.st[i, S_NX], p.st[i, S_NY],
+                        p.st[i, S_NR], view.x0 - sx, view.y0 - sy, s, math.hypot(0.24 * s, 0.7 * psf),
+                        0.40 * (1.0 - p.st[i, S_ROUND]))
         self._tethers(img, view, 0.30, 0.16, 0.7 * psf)
         return self._widefield(img, extra, psf, blur_per_um, defocus, s, 0.16)
 
