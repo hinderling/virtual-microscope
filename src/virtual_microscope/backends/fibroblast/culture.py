@@ -114,7 +114,7 @@ ENV_REST = np.array([1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0,
 
 # ── Contour mechanics ────────────────────────────────────────────────────────
 LINE = 2.8          # line tension / drag (um^2 per step)
-SIGMA = 0.16        # contractile pressure / drag (um per step); LINE / SIGMA = free arc radius
+SIGMA = 0.20        # contractile pressure / drag (um per step); LINE / SIGMA = free arc radius
 K_AREA = 0.9        # extra pressure per relative area excess
 V_EDGE = 2.5        # speed of a fully active leading edge
 COHERE = 8.0        # distance over which neighbouring stretches of the edge protrude together (um)
@@ -159,7 +159,7 @@ FOLLOW = 0.030      # rate at which polarity turns towards the part of the edge 
 
 # ── Adhesion life cycle ──────────────────────────────────────────────────────
 FA_FRONT_RATE = 2.6      # nascent adhesions per step along an active front
-FA_SIDE_RATE = 1.0      # adhesions per step along flanks and tail
+FA_SIDE_RATE = 0.6      # adhesions per step along flanks and tail
 FA_GROW, FA_DECAY = 3.2, 3.0   # filter time constants
 FA_SLIP = 0.35           # inward creep of a yielding rear adhesion (um per step)
 STRAIN_TURNOVER = 0.085  # extra release rate per 10 % strain along the pulling direction
@@ -712,7 +712,7 @@ def _outline_step(c, p, act, net, cort, con, n, fa, noise, env, core, ox, oy, wo
     if c[FUR] > 0.0 and ball > 0.3:
         # The contractile ring draws the equator in to a smooth waist
         waist = R_ROUND + (1.2 - R_ROUND) * _step01(c[FUR])
-        close = (1.0 - math.exp(-h / 0.3)) * ball
+        close = (1.0 - math.exp(-h / 0.08)) * ball      # far stronger than what pulls the bridge open
         for i in range(n):
             rx, ry = old[i, 0] - c[NX], old[i, 1] - c[NY]
             along, across = rx * ax + ry * ay, -rx * ay + ry * ax
@@ -739,6 +739,9 @@ def _outline_step(c, p, act, net, cort, con, n, fa, noise, env, core, ox, oy, wo
         push = 0.0
         if room[i, 0] < MIN_WIDTH:
             push += MIN_WIDTH - room[i, 0]
+        if c[FUR] > 0.0 and ball > 0.3:     # except where the ring is there to bring them together
+            along = (p[i, 0] - c[NX]) * ax + (p[i, 1] - c[NY]) * ay
+            push *= 1.0 - _step01(4.0 * c[FUR]) * math.exp(-(along / 5.0) ** 4)
         if room[i, 1] < MIN_WIDTH:          # two arms of one cell inhibit each other like neighbours
             push -= MIN_WIDTH - room[i, 1]
             con[i] += (1.2 - con[i]) * (1.0 - math.exp(-h / 1.0))
@@ -1304,7 +1307,7 @@ def _strands_step(c, p, act, net, n, fa, strand, trace, env, near, ox, oy, h, rs
     for k in range(MAX_STRAND):
         active += strand[k, S_KIND] == FILO
     # Filopodia and microspikes: bundles pushed out of the active edge, exploring and drawn back
-    if active < 22 and c[LEAD] > 6.0 and _hit(rs, 1.7 * min(c[LEAD] / 35.0, 1.3) * env[E_POLY], h):
+    if active < 22 and c[LEAD] > 6.0 and _hit(rs, 1.3 * min(c[LEAD] / 35.0, 1.3) * env[E_POLY], h):
         i = int(_uni(rs) * n)
         for _ in range(12):
             if act[i] > 0.25:
@@ -1313,7 +1316,7 @@ def _strands_step(c, p, act, net, n, fa, strand, trace, env, near, ox, oy, h, rs
         for k in range(MAX_STRAND):
             if strand[k, S_KIND] == 0.0 and act[i] > 0.25:
                 l, j = (i - 2) % n, (i + 2) % n
-                ang = math.atan2(-(p[j, 0] - p[l, 0]), p[j, 1] - p[l, 1]) + 0.38 * _gau(rs)
+                ang = math.atan2(-(p[j, 0] - p[l, 0]), p[j, 1] - p[l, 1]) + 0.52 * _gau(rs)
                 s = strand[k]
                 s[:] = 0.0
                 s[S_KIND] = FILO
@@ -1336,11 +1339,11 @@ def _strands_step(c, p, act, net, n, fa, strand, trace, env, near, ox, oy, h, rs
             f[A_TETHER] = -1.0              # each peg leaves one
             _new_tether(c, p, n, strand, f[A_X], f[A_Y], 10.0 + 30.0 * _uni(rs) ** 1.5, 0.55 + 0.45 * _uni(rs), 1.2 + 3.5 * min(3.0 * ball, 1.0), rs)
     # ... and so does any retreating edge, wherever it still sticks to the glass
-    for _ in range(_events(rs, 0.07 * n, h) if c[PHASE] < DYING else 0):
+    for _ in range(_events(rs, (0.040 + 0.03 * min(3.0 * ball, 1.0)) * n, h) if c[PHASE] < DYING else 0):
         i = int(_uni(rs) * n)
         back = -net[i, NET_VEL]
         if back > 0.30 and act[i] < 0.35 and _uni(rs) < min(back / 1.6, 1.0):
-            _new_tether(c, p, n, strand, p[i, 0], p[i, 1], 1.5 + 26.0 * _uni(rs) ** 3, 0.10 + 0.55 * _uni(rs) ** 2.2, 1.0 + 7.5 * _uni(rs) + 3.0 * min(3.0 * ball, 1.0), rs)
+            _new_tether(c, p, n, strand, p[i, 0], p[i, 1], 1.5 + 26.0 * _uni(rs) ** 3, 0.06 + 0.50 * _uni(rs) ** 2.5, 1.0 + 13.0 * _uni(rs) + 3.0 * min(3.0 * ball, 1.0), rs)
     for k in range(MAX_STRAND):
         s = strand[k]
         if s[S_KIND] == 0.0:
@@ -1424,7 +1427,7 @@ def _new_tether(c, p, n, strand, x, y, life, thick, room, rs):
 @njit(cache=True)
 def _new_trace(trace, s, rs):
     """A torn tether leaves a speck of membrane, sometimes a short streak, on the glass."""
-    if _uni(rs) > 0.55:
+    if _uni(rs) > 0.30:
         return
     for k in range(MAX_TRACE):
         t = trace[k]
@@ -1433,7 +1436,7 @@ def _new_trace(trace, s, rs):
             t[T_ON] = 1.0
             t[T_X], t[T_Y] = s[S_X], s[S_Y]
             t[T_ANG] = math.atan2(s[S_Y] - s[S_RY], s[S_X] - s[S_RX])
-            t[T_LEN] = 0.3 + 2.6 * _uni(rs) ** 3
+            t[T_LEN] = 0.25 + 1.6 * _uni(rs) ** 4
             t[T_LIFE] = 60.0 + 200.0 * _uni(rs)
             return
 
@@ -1872,14 +1875,14 @@ def streak_tile() -> np.ndarray:
 
 # kind: spread area (um^2), its log spread, half-width of the front (um), isotropy, tail, speed, fibres
 CELL_KINDS = {
-    "spindle": (1900.0, 0.20, 10.0, 0.0, 0.5, 1.1, 34),
-    "typical": (3300.0, 0.26, 34.0, 0.0, 1.0, 1.05, 56),
+    "spindle": (1900.0, 0.24, 11.0, 0.0, 0.8, 1.15, 34),
+    "typical": (3100.0, 0.30, 26.0, 0.0, 1.0, 1.05, 56),
     "star": (3000.0, 0.22, 20.0, 0.0, 0.6, 1.0, 44),
     "large": (7200.0, 0.18, 55.0, 0.60, 0.7, 0.8, 84),
     "round": (1050.0, 0.12, 13.0, 0.85, 1.0, 0.6, 8),
 }
 KINDS = tuple(CELL_KINDS)
-KIND_SHARE = np.cumsum([0.24, 0.36, 0.18, 0.17, 0.05])
+KIND_SHARE = np.cumsum([0.28, 0.30, 0.24, 0.14, 0.04])
 BINUCLEATE = 0.06           # share of founders with two nuclei
 
 DIVISION_EVERY = 58.0       # mean time between divisions in a dish of 18 cells
@@ -2064,7 +2067,7 @@ class Culture:
     def _fill_nucleus(self, m: int, side: int, rng: np.random.Generator) -> None:
         """Outline, nucleoli and chromocentres of one nucleus."""
         s, c = self.s, self.s.c[m]
-        sd = np.concatenate([np.repeat([0.034, 0.030, 0.018, 0.010], 2), [1.0]])
+        sd = np.concatenate([np.repeat([0.036, 0.026, 0.011, 0.005], 2), [1.0]])
         s.form[m, side, N_FORM:] = rng.normal(0.0, 1.0, N_FORM) * sd
         s.form[m, side, :N_FORM] = s.form[m, side, N_FORM:]
         placed: list[tuple[float, float, float]] = []

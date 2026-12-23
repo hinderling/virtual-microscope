@@ -8,7 +8,7 @@ import pytest
 cv2 = pytest.importorskip("cv2")
 
 from virtual_microscope.backends.fibroblast import culture as K
-from virtual_microscope.backends.fibroblast.sim import FibroblastSim
+from virtual_microscope.backends.fibroblast.sim import PACE, FibroblastSim
 
 
 def make(seed=3, n_cells=12):
@@ -18,9 +18,15 @@ def make(seed=3, n_cells=12):
     return sim
 
 
-def _run(sim, minutes):
-    for _ in range(minutes):
+def _run(sim, steps):
+    for _ in range(steps):
         sim.step(1.0)
+
+
+def spread(sim):
+    """Rows of the cells that sit flat on the glass and are in no phase of division or death."""
+    c = sim.culture.s.c
+    return [m for m in sim.culture.rows() if c[m, K.PHASE] == K.INTERPHASE and c[m, K.ROUND] < 0.02]
 
 
 def snap(sim, mode):
@@ -40,17 +46,15 @@ def track():
     sim = make()
     adhesions, fibres, bodies = {}, {}, []
     for t in range(90):
-        cells = sim.get_ground_truth()["cells"]
-        bodies.append(np.array(sim.get_cell_positions()))
-        for m, cell in enumerate(sim._cells):
-            sites = np.array([(a["wx"], a["wy"]) for a in cell["focal_adhesions"]])
+        # Cells come, go and divide: they are known by their id
+        bodies.append({cell["id"]: (cell["cx"], cell["cy"]) for cell in sim._cells})
+        for cell in sim._cells:
             for a in cell["focal_adhesions"]:
-                adhesions.setdefault(a["uid"], []).append((t, m, a["wx"], a["wy"], a["maturity"], a["releasing"]))
+                adhesions.setdefault(a["uid"], []).append((t, cell["id"], a["wx"], a["wy"], a["maturity"], a["releasing"]))
             for f in cell["fibers"]:
-                fibres.setdefault(f["uid"], []).append((t, f["maturity"], *f["p0_world"], *f["p1_world"]))
-        assert len(cells) == 12
-        sim.step(1.0)
-    return adhesions, fibres, np.array(bodies)
+                fibres.setdefault(f["uid"], []).append((t, f["maturity"], *f["p0_world"], *f["p1_world"], cell["id"]))
+        sim.step(1.0 / PACE)
+    return adhesions, fibres, bodies
 
 
 def test_adhesions_stay_on_the_glass_while_the_cell_moves(track):
@@ -62,7 +66,7 @@ def test_adhesions_stay_on_the_glass_while_the_cell_moves(track):
             continue
         (t0, m, x0, y0, *_), (t1, _, x1, y1, *_) = held[0], held[-1]
         slips.append(np.hypot(x1 - x0, y1 - y0))
-        travelled.append(np.hypot(*(bodies[t1, m] - bodies[t0, m])))
+        travelled.append(math.dist(bodies[t1][m], bodies[t0][m]))
     assert len(slips) > 100
     assert max(slips) < 0.05
     assert np.percentile(travelled, 75) > 8.0
@@ -81,14 +85,15 @@ def test_adhesions_and_fibres_turn_over(track):
 
 
 def test_fibres_never_jump_or_glide(track):
-    _, fibres, _ = track
+    _, fibres, bodies = track
     for life in fibres.values():
-        q = np.array(life)
+        owner = life[-1][-1]
+        q = np.array([v[:-1] for v in life])
         assert np.ptp(q[:, 2:], axis=0).max() < 1e-6            # anchors fixed for life
-        if q[0, 0] > 0:
+        if q[0, 0] > 0 and owner in bodies[int(q[0, 0]) - 1]:
             assert q[0, 1] < 0.15                               # assembled from nothing
-        if q[-1, 0] < 89:
-            assert q[-1, 1] < 0.15                              # faded before it went
+        if q[-1, 0] < 89 and owner in bodies[int(q[-1, 0]) + 1]:
+            assert q[-1, 1] < 0.15                              # faded before it went (unless the cell has left)
         if len(q) > 1:
             assert np.abs(np.diff(q[:, 1])).max() < 0.35
 
@@ -98,7 +103,7 @@ def test_ventral_fibre_ends_sit_on_adhesions():
     for _ in range(10):
         sim.step(1.0)
     s, checked = sim.culture.s, 0
-    for m in range(12):
+    for m in sim.culture.rows():
         for k in np.flatnonzero((s.fib[m, :, K.F_KIND] == K.VENTRAL) & (s.fib[m, :, K.F_OFF] == 0)):
             for end in (0, 1):
                 a = s.fa[m, int(s.fib[m, k, K.F_A + end])]
@@ -123,13 +128,13 @@ def test_images_change_smoothly():
 def test_time_step_does_not_change_the_biology():
     def outcome(dt):
         path, fibres, area = [], [], []
-        for seed in (1, 2, 3):
+        for seed in range(1, 7):
             sim = make(seed)
-            start = np.array(sim.get_cell_positions())
-            for _ in range(round(40 / dt)):
+            start = {c["id"]: (c["cx"], c["cy"]) for c in sim._cells}
+            for _ in range(round(20 / dt)):
                 sim.step(dt)
-            path.append(np.hypot(*(np.array(sim.get_cell_positions()) - start).T).mean())
-            fibres.append(np.mean([len(c["fibers"]) for c in sim._cells]))
+            path.append(np.mean([math.dist(start[c["id"]], (c["cx"], c["cy"])) for c in sim._cells if c["id"] in start]))
+            fibres.append(np.mean([len(c["fibers"]) for c in sim._cells if c["phase"] == "interphase"]))
             area.append((snap(sim, 2) > 14).mean())
         return np.array([np.mean(path), np.mean(fibres), np.mean(area)])
 
@@ -188,8 +193,8 @@ def test_actin_drugs_dissolve_fibres_and_washout_restores_them(drug):
 
     def solidity(sim):
         out = []
-        for p, n in zip(sim.culture.s.p, sim.culture.s.n):
-            q = p[:n].astype(np.float32)
+        for m in spread(sim):
+            q = sim.culture.s.p[m, :sim.culture.s.n[m]].astype(np.float32)
             out.append(cv2.contourArea(q) / cv2.contourArea(cv2.convexHull(q)))
         return np.mean(out)
 
@@ -231,12 +236,18 @@ def test_branched_cells_never_lose_an_arm_at_once():
     sim = make(seed=7, n_cells=20)
     sim.apply_drug("blebbistatin")
     s = sim.culture.s
-    before = s.c[:, [K.CX, K.CY, K.AREA]].copy()
-    for _ in range(130):
-        sim.step(1.0)
-        now = s.c[:, [K.CX, K.CY, K.AREA]].copy()
-        assert np.hypot(*(now - before)[:, :2].T).max() < 5.0
-        assert (np.abs(now - before)[:, 2] / s.c[:, K.AREA0]).max() < 0.10
+
+    def state():
+        return {int(s.c[m, K.CID]): s.c[m, [K.CX, K.CY, K.AREA, K.AREA0]].copy() for m in spread(sim)}
+
+    before = state()
+    for _ in range(260):
+        sim.step(0.5 / PACE)                # half a minute
+        now = state()
+        for cid in now.keys() & before.keys():
+            d = np.abs(now[cid] - before[cid])
+            assert np.hypot(d[0], d[1]) < 3.0
+            assert d[2] / now[cid][3] < 0.07
         before = now
     assert s.n.max() < K.MAX_P - 20
 
@@ -257,17 +268,17 @@ def test_fibre_axis_follows_travel():
         sim = make(seed=seed, n_cells=20)
         s = sim.culture.s
         for _ in range(3):
-            start = s.c[:, [K.NX, K.NY]].copy()
-            _run(sim, 30)
-            way = s.c[:, [K.NX, K.NY]] - start
-            for m in np.flatnonzero(np.hypot(*way.T) > 14.0):
+            start = {int(s.c[m, K.CID]): s.c[m, [K.NX, K.NY]].copy() for m in spread(sim)}
+            _run(sim, round(30 / PACE))
+            way = {m: s.c[m, [K.NX, K.NY]] - start[int(s.c[m, K.CID])] for m in spread(sim) if int(s.c[m, K.CID]) in start}
+            for m in (q for q in way if np.hypot(*way[q]) > 14.0):
                 f = s.fib[m]
                 f = f[np.isin(f[:, K.F_KIND], (K.VENTRAL, K.CAP)) & (f[:, K.F_W] > 0.03)]
                 if len(f) < 5:
                     continue
                 ang = np.arctan2(f[:, K.F_Y1] - f[:, K.F_Y0], f[:, K.F_X1] - f[:, K.F_X0])
                 axis = 0.5 * np.angle((f[:, K.F_W] * np.exp(2j * ang)).sum())
-                d = axis - math.atan2(way[m, 1], way[m, 0])
+                d = axis - math.atan2(way[m][1], way[m][0])
                 off.append(abs(math.degrees(math.atan(math.tan(d)))))
     assert len(off) > 25
     assert np.median(off) < 18.0            # 45 without any relation
@@ -284,11 +295,12 @@ def test_branched_actin_precedes_and_drives_protrusion():
     for seed in (5, 6):
         sim = make(seed=seed, n_cells=20)
         s = sim.culture.s
-        frames = []
+        frames, flat = [], set(spread(sim))
         for _ in range(80):
-            frames.append([(s.p[m, :s.n[m]].copy(), s.net[m, :s.n[m], 0].copy()) for m in range(20)])
-            sim.step(0.5)
-        for m in range(20):
+            frames.append([(s.p[m, :s.n[m]].copy(), s.net[m, :s.n[m], 0].copy()) for m in range(len(s.n))])
+            sim.step(0.5 / PACE)
+            flat &= set(spread(sim))
+        for m in sorted(flat):
             rate = {}
             for k in range(1, 79):
                 p = frames[k][m][0]
@@ -319,24 +331,30 @@ def test_branched_actin_precedes_and_drives_protrusion():
 
 @pytest.mark.parametrize("drug, low, high", [("cytochalasin_d", 0.0, 0.10), ("blebbistatin", 0.6, 9.0)])
 def test_branched_actin_under_drugs(drug, low, high):
-    """Cytochalasin D collapses the branched network; without myosin only the fibres go."""
-    sim = make(seed=5, n_cells=20)
-    s = sim.culture.s
+    """Cytochalasin D collapses the branched network; without myosin only the fibres go.
 
-    def network():
-        return sum(s.net[m, :s.n[m], :K.N_NET].sum() for m in range(len(s.n)))
+    Cells divide and pause in the meantime, hence the comparison with an untreated twin dish.
+    """
+    def amounts(sim):                       # per cell that is spread on the glass
+        s = sim.culture.s
+        rows = spread(sim)
+        return np.array([np.mean([s.net[m, :s.n[m], :K.N_NET].sum() for m in rows]), np.mean([s.fib[m, :, K.F_W].sum() for m in rows])])
 
-    def fibres():
-        return s.fib[..., K.F_W].sum()
-
-    rest, bundles = network(), fibres()
-    sim.apply_drug(drug)
-    _run(sim, 45)
-    assert low <= network() / rest <= high
-    assert fibres() < 0.25 * bundles
-    sim.remove_drug()
-    _run(sim, 60)
-    assert network() > 0.5 * rest
+    treated, control = make(seed=5, n_cells=20), make(seed=5, n_cells=20)
+    treated.apply_drug(drug)
+    _run(treated, 30)
+    _run(control, 30)
+    level = np.zeros((2, 2))
+    for _ in range(15):
+        treated.step(1.0)
+        control.step(1.0)
+        level += amounts(treated), amounts(control)
+    network, fibres = level[0] / level[1]
+    assert low <= network <= high
+    assert fibres < 0.25
+    treated.remove_drug()
+    _run(treated, 60)
+    assert amounts(treated)[0] > 0.5 * level[1, 0] / 15
 
 
 def test_cells_are_independent_of_thread_count(monkeypatch):
@@ -347,3 +365,94 @@ def test_cells_are_independent_of_thread_count(monkeypatch):
         _run(sim, 10)
         out.append((sim.culture.s.p.copy(), sim.culture.s.fnode.copy()))
     assert np.array_equal(out[0][0], out[1][0]) and np.array_equal(out[0][1], out[1][1])
+
+
+# ── Division, death, neighbours ──────────────────────────────────────────────
+
+def _by_id(sim):
+    return {c["id"]: c for c in sim._cells}
+
+
+def test_visitor_sees_a_whole_division_within_a_minute():
+    for seed in (3, 42):
+        sim = make(seed=seed, n_cells=18)
+        seen, children = set(), {}
+        for _ in range(120):
+            sim.step(0.5)
+            for cid, c in _by_id(sim).items():
+                seen.add(c["phase"])
+                if c["mother"] >= 0:
+                    children.setdefault(c["mother"], set()).add(cid)
+        assert {"rounding", "metaphase", "cytokinesis", "respreading"} <= seen
+        assert any(len(q) == 2 for q in children.values())
+
+
+def test_division_is_continuous():
+    """Mother and daughters share outline, area and DNA at the moment of abscission."""
+    sim = make(seed=42, n_cells=18)
+    before, checked = _by_id(sim), 0
+    before = {k: (c["area"], c["nuclei"]) for k, c in before.items()}
+    for _ in range(1600):
+        sim.step(0.05)
+        now = _by_id(sim)
+        for mother in {c["mother"] for k, c in now.items() if k not in before and c["mother"] in before}:
+            young = [c for c in now.values() if c["mother"] == mother]
+            assert len(young) == 2 and mother not in now
+            area, nuclei = before[mother]
+            assert abs(sum(c["area"] for c in young) / area - 1.0) < 0.15
+            for c in young:
+                assert min(math.dist(c["nuclei"][0], q) for q in nuclei) < 1.0
+            checked += 1
+        before = {k: (c["area"], c["nuclei"]) for k, c in now.items()}
+    assert checked >= 1
+
+
+def test_nuclei_do_not_run_into_each_other():
+    """Thin margins of neighbours overlap, the thick bodies around the nuclei do not."""
+    sim = make(seed=4, n_cells=24)
+    for _ in range(60):
+        sim.step(1.0)
+        pairs = [(c["id"], q) for c in sim._cells if c["phase"] not in ("detached", "dying") for q in c["nuclei"]]
+        who, at = np.array([p[0] for p in pairs]), np.array([p[1] for p in pairs])
+        d = np.hypot(*(at[:, None] - at[None]).transpose(2, 0, 1)) + 1e3 * (who[:, None] == who[None])
+        assert d.min() > 6.0
+
+
+def test_nocodazole_arrests_cells_in_metaphase():
+    sim = make(seed=42, n_cells=18)
+    sim.apply_drug("nocodazole")
+    _run(sim, 90)
+    phases = [c["phase"] for c in sim._cells]
+    assert phases.count("metaphase") >= 2
+    assert "cytokinesis" not in phases
+
+
+def test_threshold_on_dapi_finds_the_nuclei():
+    """A student's segmentation works in spite of debris, and agrees with the ground truth."""
+    found = expected = matched = 0
+    for seed in (1, 2, 3):
+        sim = make(seed=seed, n_cells=18)
+        sim.current_objectiv = 10
+        f = cv2.GaussianBlur(snap(sim, 1), (0, 0), 1.0).astype(np.uint8)
+        _, mask = cv2.threshold(f, 0, 255, cv2.THRESH_OTSU)
+        n, _, stats, at = cv2.connectedComponentsWithStats(mask)
+        spots = at[1:][stats[1:, cv2.CC_STAT_AREA] > 25]
+        nuclei = np.array([q for c in sim._cells for q in c["nuclei"] if 12 < q[0] < 500 and 12 < q[1] < 500])
+        d = np.hypot(*(nuclei[:, None] - spots[None]).transpose(2, 0, 1))
+        found, expected, matched = found + len(spots), expected + len(nuclei), matched + (d.min(1) < 6.0).sum()
+    assert matched >= 0.9 * expected
+    assert found <= 1.25 * expected
+
+
+def test_dirt_on_the_optics_stays_and_dirt_on_the_glass_moves():
+    sim = make(seed=1, n_cells=0)
+    sim.current_objectiv = 20
+    env = sim.surroundings
+    sim.camera_offset = np.array([0.0, 0.0])
+    a = np.zeros((512, 512), np.float32)
+    b = np.zeros((512, 512), np.float32)
+    env.draw(a, 0, 100.0, 100.0, 2.0, 0.0)
+    env.draw(b, 0, 110.0, 100.0, 2.0, 0.0)
+    assert a.max() > 0.05
+    assert np.abs(a[30:-30, 50:-50] - b[30:-30, 30:-70]).max() < 0.02 * a.max()
+    assert np.array_equal(env.on_camera((512, 512)), env.on_camera((512, 512)))
