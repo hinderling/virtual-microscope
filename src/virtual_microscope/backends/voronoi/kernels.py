@@ -224,6 +224,8 @@ def shade_phase(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coa
                     vary = min(max(f32(0.55) + f32(0.60) * vary, f32(-0.45)), f32(1.7))
                     m2 = max(m, table[j, ROUND])
                     vary *= one - f32(0.7) * m2
+                    sure = min(max((near[y, x] - edge[y, x]) / f32(1.1), f32(0.0)), one)
+                    vary = f32(0.55) + sure * (vary - f32(0.55))      # see shade_junctions
                 # Upright membranes give a fine line, slanting ones a broad one
                 seam = d / (f32(0.44) + f32(0.20) * abs(vary))
                 seam = math.exp(-seam * seam)
@@ -239,7 +241,7 @@ def shade_phase(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coa
                 by -= fh * f32(math.floor(by / fh + half))
                 z = _ball(bx, by, math.sqrt(bx * bx + by * by), d, table, k)
                 body += m * (f32(0.35) * table[k, HEIGHT] + table[k, BALL_H] * z * (one + f32(0.035) * tc + f32(0.02) * tf))
-                gleam[y, x] = cover[y, x] * math.sqrt(m) * table[k, BALL_H] * z * z * z * (one + f32(0.10) * tc + f32(0.06) * tf)
+                gleam[y, x] = cover[y, x] * m * (f32(2.0) - m) * table[k, BALL_H] * z * z * z * (one + f32(0.10) * tc + f32(0.06) * tf)
             opd[y, x] = body * cover[y, x] + bare * (one - cover[y, x])
             scat[y, x] = cover[y, x] * (f32(0.05) * seam * abs(vary) + f32(0.15) * m)
 
@@ -278,6 +280,9 @@ def shade_junctions(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine,
                 bead = f32(0.0)
                 mm = m
                 r = math.sqrt(dx * dx + dy * dy) + f32(1e-3)
+                # Next to a corner two neighbours are equally close: what depends on the neighbour
+                # fades out there, or the corner would flicker whenever the two swap places
+                sure = min(max((near[y, x] - edge[y, x]) / f32(1.1), f32(0.0)), one)
                 if j >= 0:
                     other = table[j, ECAD]
                     ex = wx - table[j, CX]
@@ -293,6 +298,10 @@ def shade_junctions(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine,
                     u = half * (dx + ex + table[k, TX] + table[j, TX]) * tile_px
                     v = half * (dy + ey + table[k, TY] + table[j, TY]) * tile_px
                     bead = f32(0.75) * _bilinear(coarse, u * f32(0.55), v * f32(0.55)) + f32(0.45) * _bilinear(fine, u * f32(0.8), v * f32(0.8))
+                    other = own + sure * (other - own)
+                    mm = m + sure * (mm - m)
+                    lean *= sure
+                    bead *= sure
                 amount = half * (own + other) * (one + f32(0.35) * mm)
                 a = d * sharp
                 corner = near[y, x] / f32(1.5)
