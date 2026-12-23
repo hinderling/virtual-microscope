@@ -25,7 +25,7 @@ import numpy as np
 from numba import njit
 
 from virtual_microscope.backends.pollen_tube import growth as g
-from virtual_microscope.backends.pollen_tube.grains import SIZE, SPAN, grain_bank
+from virtual_microscope.backends.pollen_tube.grains import SPAN, grain_bank
 from virtual_microscope.backends.pollen_tube.growth import node_at, smooth
 
 SIGMA = np.array([0.0, 1.7, 5.0, 13.0, 34.0])     # blur of the defocus levels (output pixels)
@@ -70,7 +70,7 @@ def make_tiles(seed: int) -> list[np.ndarray]:
     return tiles
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True)
 def tex(tile, u, v):
     """Bilinear lookup in a periodic tile whose side is a power of two."""
     m = tile.shape[0] - 1
@@ -84,14 +84,14 @@ def tex(tile, u, v):
 
 # ── defocus levels ──────────────────────────────────────────────────────────
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True)
 def blur_of(z, focus, gain, half_dof):
     """Blur (px) of a structure at height ``z``: flat within the depth of field."""
     d = z - focus
     return gain * (math.sqrt(d * d + half_dof * half_dof) - half_dof) * 1.15
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True)
 def level(sig, sigma):
     """Lower level and weight of the upper one, so that the variance of the blur is right."""
     n = sigma.shape[0]
@@ -171,7 +171,7 @@ def trace_tube(P, cnt, length, i, ox, oy, sc, H, W, near, arc, side, touched):
     return n
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True)
 def flow_texture(tile, res, s, d, u, clk, salt):
     """Texture carried along the tube at speed ``u``.
 
@@ -305,7 +305,7 @@ def draw_tubes(mode, phi, amb, S, state, P, cnt, plugs, nplug, tile, coarse, res
 
 # ── small round and rod shaped bodies ───────────────────────────────────────
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True)
 def stamp(img, lv, w, x, y, a, b, c, s, amp, H, W):
     """Soft ellipsoid with half axes ``a`` (along (c, s)) and ``b``, in pixels."""
     m = max(a, b) + 0.5

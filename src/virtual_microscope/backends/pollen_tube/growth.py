@@ -109,7 +109,7 @@ def gauss(state):
     return (rand(state) + rand(state) + rand(state) + rand(state) - 2.0) * 1.7320508
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True)
 def smooth(x):
     if x <= 0.0:
         return 0.0
@@ -118,18 +118,18 @@ def smooth(x):
     return x * x * (3.0 - 2.0 * x)
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True)
 def wrap(a):
     return (a + math.pi) % (2.0 * math.pi) - math.pi
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True)
 def ease(dt, tau):
     """Fraction of the way travelled in ``dt`` by an exponential relaxation."""
     return 1.0 - math.exp(-dt / tau)
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True)
 def pulse(theta):
     """Growth pulses rise faster than they fall."""
     return 0.90 * (math.sin(theta) + 0.24 * math.sin(2.0 * theta - 0.7))
@@ -210,7 +210,7 @@ def germinate(S, state, P, cnt, i, ang):
 # ── contacts of a growing tip ───────────────────────────────────────────────
 
 @njit(cache=True, nogil=True)
-def feel(S, state, P, cnt, box, enc, emode, n_tubes, i, rng):
+def feel(S, P, cnt, box, enc, emode, n_tubes, i, rng):
     """Look ahead of tip ``i``; return (turn per um, slowing 0..1, height to reach)."""
     s = S[i]
     last = cnt[i] - 1
@@ -356,8 +356,8 @@ def push_apart(S, state, P, cnt, box, n_tubes, i, dt):
 
 
 @njit(cache=True, nogil=True)
-def settle_grains(S, state, P, cnt, box, n_tubes, dt):
-    """Loose grains never overlap each other or a tube that is already there."""
+def settle_grains(S, state, dt):
+    """Loose grains never overlap; one that carries a tube is anchored and does not budge."""
     n = S.shape[0]
     give = ease(dt, 1.5)
     for i in range(n):
@@ -396,7 +396,7 @@ def advance(S, state, P, cnt, box, enc, emode, waves, kinks, plugs, nplug, pores
     """
     n_tubes = P.shape[0]
     M = P.shape[1]
-    settle_grains(S, state, P, cnt, box, n_tubes, dt)
+    settle_grains(S, state, dt)
     for i in range(S.shape[0]):
         s = S[i]
         s[SPIN] += dt * (0.012 + 0.030 * s[HYD]) * s[FILL] * (1.0 if state[i] != BYSTANDER else 0.0)
@@ -470,7 +470,7 @@ def advance(S, state, P, cnt, box, enc, emode, waves, kinks, plugs, nplug, pores
             s[PRE] += dt
             reach *= 1.0 - 0.9 * smooth(s[PRE] / 6.0)
         s[LIFE] += (reach - s[LIFE]) * ease(dt, 5.0)
-        turn, slow, rest = feel(S, state, P, cnt, box, enc, emode, n_tubes, i, rng)
+        turn, slow, rest = feel(S, P, cnt, box, enc, emode, n_tubes, i, rng)
         s[GCON] += ((1.0 - slow) - s[GCON]) * ease(dt, 2.0)
         young = 0.40 + 0.60 * smooth(s[LEN] / 28.0)
         rate = s[BASE] * drug[0] * s[LIFE] * s[GCON] * young * max(0.0, 1.0 + amp * pulse(s[THETA]))
