@@ -376,6 +376,7 @@ class SpheroidSim(SimBase):
         # A cell that let go is drawn with the tissue while it still touches it, then on its own
         loose = np.where(t.det >= 0.0, smooth(t.det / LOOSE_FADE) * (1.0 - smooth(t.touch)), 0.0)
 
+        alpha = (1.0 - loose) * (1.0 - 0.85 * gone)
         self._spec = dict(
             R=R.astype(f32), t=f32(t.clock), n=t.n,
             pos=(t.pos @ R.T).astype(f32), M=M.astype(f32), rad=rad.astype(f32), reach=reach.astype(f32),
@@ -383,7 +384,9 @@ class SpheroidSim(SimBase):
             zone=(rad + reach + 1.6 + 2.0 * smooth(3.0 * np.maximum(t.expo, rnd)) + 1.6 * bleb).astype(f32),
             bleb=bleb.astype(f32), sis=t.sis.astype(np.int32),
             link=np.where(t.sis >= 0, smooth((t.ts - 0.35 * T_SEP) / (0.75 * T_SEP)), 1.0).astype(f32),
-            alpha=((1.0 - loose) * (1.0 - 0.85 * gone)).astype(f32),
+            alpha=alpha.astype(f32),
+            # Two sisters start as two bodies in the same place: together they count as one
+            share=(alpha * np.where(t.ts < T_SEP, 0.5 + 0.5 * smooth(t.ts / T_SEP), 1.0)).astype(f32),
             loose=loose.astype(f32),
             cal=cal.astype(f32),
             dens=(1.0 + 0.07 * t.tone + 0.22 * mitotic - np.where(dead, 0.12 * smooth(td / 20.0), 0.0)).astype(f32),
@@ -422,14 +425,9 @@ class SpheroidSim(SimBase):
 
     def _light_path(self, c: dict, v: "_View", z0: float) -> dict:
         """Coarse maps of what the light crosses: tissue below the focus, total optical depth."""
-        tau = np.zeros(v.B.shape, np.float32)
-        bottom, top = np.full(tau.shape, 1e3, np.float32), np.full(tau.shape, -1e3, np.float32)
-        optics.project(tau, bottom, top, v.B.x0, v.B.y0, v.B.px, c["pos"], c["rad"],
-                       np.where(c["alpha"] > 0.5, c["mu"], 0.0).astype(np.float32), 4.0)
-        inside = bottom < 900.0
-        path = blur(np.where(inside, np.clip(z0 - bottom, 0.0, None), 0.0), 4.0 / v.B.px)
-        height = blur(np.where(inside, top - bottom, 0.0), 3.5 / v.B.px)
-        return dict(tau=tau, path=path, height=height)
+        tau, path, height = v.B.zeros(), v.B.zeros(), v.B.zeros()
+        optics.project(tau, path, height, v.B.x0, v.B.y0, v.B.px, z0, c["pos"], c["rad"], c["mu"], c["share"], 4.0)
+        return dict(tau=tau, path=blur(path, 3.0 / v.B.px), height=blur(height, 3.0 / v.B.px))
 
     # ── Fluorescence ─────────────────────────────────────────────────────
 
@@ -498,7 +496,7 @@ class SpheroidSim(SimBase):
             dz = np.abs(pos[:, 2] - z0)
             deep = np.interp(z0, [c["lo"][2], c["hi"][2]], [0.0, 1.0]) * 0.9
             sig = np.sqrt((1.1 * v.sxy) ** 2 + (0.55 * v.tan * np.maximum(dz - 1.5, 0.0)) ** 2
-                          + (deep * (c["loose"][k0] < 0.5)) ** 2).astype(np.float32)
+                          + (deep * (1.0 - c["loose"][k0])) ** 2).astype(np.float32)
             amp = (185.0 * c["pi"][k0] * np.exp(-dz / 30.0)).astype(np.float32)
             rad, frag, fs, sp, seed = c["pin"][k0], c["frag"][k0], c["fsize"][k0], c["spread"][k0], c["seed"][k0]
             for img, g, k, share in v.split(fine, coarse, sig):
@@ -587,6 +585,91 @@ class SpheroidSim(SimBase):
         out = v.compose(fine, coarse, None)
         return np.exp(np.minimum(out, 0.30, out=out), out=out)
 
+    # ── Volumetric view ──────────────────────────────────────────────────
+
+    def _render_volume(self, mode: int) -> np.ndarray:
+        """The whole spheroid at once, as a light-sheet stack shown by a volume renderer.
+
+        Planes are composited from the far to the near side; living tissue veils what lies
+        behind it, so the dead core glows through the translucent shell.
+        """
+        c, v = self._specimen(), self._view()
+        px = max(v.A.px, 0.9)
+        g = _Grid(v.A.x0, v.A.y0, px, int(v.A.w * v.A.px / px), int(v.A.h * v.A.px / px))
+        out = g.zeros()
+        dz = 4.0
+        reach = float(np.abs(c["pos"][:, 2]).max()) + dz
+        zs = np.arange(reach, -reach - dz, -dz)
+        zmid, half = 0.5 * (zs[0] + zs[-1]), 0.5 * (zs[0] - zs[-1]) + 1e-3
+        dead = np.flatnonzero(c["pi"] > 0.01)
+        npos = c["pos"][dead] + c["noff"][dead]
+        loose = np.flatnonzero((c["loose"] > 0.01) & (c["cal"] > 1.0))
+        below = None
+        for z in zs:
+            p = self._sections.cut(c, g, z, 0.45 * px, 1.4, margin=2.0)
+            shading = 0.72 + 0.28 * (zmid - z) / half              # depth cue: the near side is brighter
+            if p is not None:
+                cal = p.paste(self._sections.shade(c, p, True))
+                solid = np.clip(p.paste((p.f1 < 2.2).astype(np.float32)), 0.0, 1.0)
+                if mode == 1:
+                    # Relief: light falls from the upper left on the living surface
+                    lit = 1.0
+                    if below is not None:
+                        gx = cv2.Sobel(below, cv2.CV_32F, 1, 0, scale=0.125)
+                        gy = cv2.Sobel(below, cv2.CV_32F, 0, 1, scale=0.125)
+                        lit = np.clip(1.0 + 1.1 * blur(gx + gy, 1.0), 0.55, 1.6)
+                    veil = np.exp(-0.17 * dz * blur(np.minimum(cal / 90.0, 1.3), 0.6))
+                    out = out * veil + 1.05 * shading * lit * (1.0 - veil) * cal
+                    below = solid
+                else:
+                    out *= np.exp(-0.0085 * dz * solid)
+            if mode == 1:
+                k = loose[np.abs(c["pos"][loose, 2] - z) <= 0.5 * dz]
+                if len(k):
+                    optics.splat_bodies(out, g.x0, g.y0, g.px, c["pos"][k, 0], c["pos"][k, 1], c["rad"][k] * 1.12,
+                                        (0.75 * shading * c["cal"] * c["loose"])[k].astype(np.float32),
+                                        np.full(len(k), 0.7 * px, np.float32), c["seed"][k],
+                                        np.full(len(k), 0.07, np.float32), self._sections.tex_vol, c["t"])
+            if mode == 2:
+                k = np.flatnonzero(np.abs(npos[:, 2] - z) <= 0.5 * dz)
+                if len(k):
+                    i = dead[k]
+                    optics.splat_nuclei(out, g.x0, g.y0, g.px, npos[k, 0], npos[k, 1], (150.0 * shading * c["pi"][i]).astype(np.float32),
+                                        np.full(len(k), 0.55 * px + 0.25, np.float32), c["pin"][i], c["frag"][i], c["fsize"][i],
+                                        c["spread"][i], c["seed"][i], self._sections.tex_vol, c["t"], 3.0)
+        if mode == 2:
+            out += 0.35 * blur(out, 5.0 / px)
+        return cv2.resize(out, (v.w, v.h), interpolation=cv2.INTER_CUBIC).clip(0.0, None)
+
+    def render_3d_view(self, mode: int = 0, yaw: float | None = None, pitch: float | None = None,
+                       roll: float | None = None, degrees: bool = False, exposure: float = 50.0,
+                       intensity: float = 1.0, apply_optics: bool = True) -> np.ndarray:
+        """Volume view of one channel from any side, without disturbing the state of the microscope."""
+        saved = self._rot_yaw, self._rot_pitch, self._rot_roll, self._volumetric_3d, self.mode
+        unit = math.pi / 180.0 if degrees else 1.0
+        try:
+            self._volumetric_3d, self.mode = True, int(mode)
+            self.set_rotation(*(old if new is None else new * unit for new, old in zip((yaw, pitch, roll), saved)))
+            view = self._render_viewport(self.mode)
+            if apply_optics:
+                return self._apply_optics_and_exposure(view, exposure, intensity)
+            return np.clip(view * (exposure / 50.0 * intensity), 0.0, 255.0).astype(np.uint8)
+        finally:
+            self._rot_yaw, self._rot_pitch, self._rot_roll, self._volumetric_3d, self.mode = saved
+
+    def render_3d_live_dead(self, yaw: float | None = None, pitch: float | None = None, roll: float | None = None,
+                            degrees: bool = False, exposure: float = 52.0, intensity: float = 1.0,
+                            apply_optics: bool = True) -> np.ndarray:
+        """RGB volume view: living cells (calcein) green, dead nuclei (propidium iodide) red."""
+        cal, pi = (self.render_3d_view(m, yaw, pitch, roll, degrees, exposure, intensity, apply_optics)
+                   .astype(np.float32) / 255.0 for m in (1, 2))
+        rgb = cal[..., None] * np.float32([26, 232, 58]) + pi[..., None] * np.float32([250, 30, 24])
+        # soft shoulder instead of flat clipped patches
+        rgb = np.minimum(rgb, 218.0) + 37.0 * np.tanh(np.maximum(rgb - 218.0, 0.0) / 37.0)
+        return np.clip(rgb, 0, 255).astype(np.uint8)
+
+    # ── Dispatch ─────────────────────────────────────────────────────────
+
     def _render_viewport(self, mode: int) -> np.ndarray:
         """Noise-free image of one channel at camera resolution (float32)."""
         extra = self._extra_channels.get(mode)
@@ -596,6 +679,8 @@ class SpheroidSim(SimBase):
                 img = extra["render_fn"]()
             if img is not None:
                 return self._crop_fov(img).astype(np.float32)
+        if self._volumetric_3d and mode in (1, 2):
+            return self._render_volume(mode) + 4.0
         c, view, z0 = self._specimen(), self._view(), float(self.focal_plane - self.tissue_z)
         if mode == 1:
             return self._calcein(c, view, z0) + 4.5            # dye in the medium

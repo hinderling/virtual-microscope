@@ -37,6 +37,7 @@ MAX_SUBSTEP = 0.5       # longest integration step (s); keeps the relaxation sta
 T_ROUND, T_META = 7.0, 7.0        # rounding up, metaphase
 T_SPLIT = T_ROUND + T_META        # anaphase onset: one particle becomes two
 T_SEP = 9.0                       # sisters move apart
+T_CUT = 8.0                       # the bridge between them is cut
 T_RESPREAD = 14.0                 # sisters lose their roundness again
 CYCLE = 560.0                     # mean time between divisions of a rim cell
 T_REGROW = 90.0                   # daughter grows back to full volume
@@ -73,7 +74,7 @@ def smooth(x):
 # ── Compiled kernels ─────────────────────────────────────────────────────────
 
 @njit(cache=True, nogil=True)
-def _pair_forces(pos, r, w, coh, sis, sis_len, free, F, S, N, W, K):
+def _pair_forces(pos, r, w, coh, sis, sis_len, hold, free, F, S, N, W, K):
     """Contact forces, stress tensor and outward normal from a uniform grid."""
     n = pos.shape[0]
     F[:] = 0.0
@@ -123,18 +124,17 @@ def _pair_forces(pos, r, w, coh, sis, sis_len, free, F, S, N, W, K):
                             if d2 < (REACH_ADH * rest) ** 2:
                                 d = math.sqrt(d2) + 1e-9
                                 f = 0.0
-                                if sis[i] == j and sis_len[i] >= 0.0:
-                                    # Sister cells: the spindle, then the midbody, sets the distance
-                                    f = 1.6 * (sis_len[i] - d)
-                                    ww = 1.0
+                                u = d / rest
+                                ww = w[i] * w[j]
+                                if u < 1.0:
+                                    f = STIFF * rest * (1.0 - u) * (1.0 + 1.5 * (1.0 - u))
                                 else:
-                                    u = d / rest
-                                    ww = w[i] * w[j]
-                                    if u < 1.0:
-                                        f = STIFF * rest * (1.0 - u) * (1.0 + 1.5 * (1.0 - u))
-                                    else:
-                                        q = (u - 1.0) / (REACH_ADH - 1.0)
-                                        f = -STICK * rest * (u - 1.0) * (1.0 - q) ** 2 * coh[i] * coh[j]
+                                    q = (u - 1.0) / (REACH_ADH - 1.0)
+                                    f = -STICK * rest * (u - 1.0) * (1.0 - q) ** 2 * coh[i] * coh[j]
+                                if sis[i] == j and hold[i] > 0.0:
+                                    # Sister cells: the spindle, then the midbody, sets the distance
+                                    f = hold[i] * 1.6 * (sis_len[i] - d) + (1.0 - hold[i]) * f
+                                    ww = hold[i] + (1.0 - hold[i]) * ww
                                 dx /= d
                                 dy /= d
                                 dz /= d
@@ -336,7 +336,7 @@ class Tissue:
         self.r_full[new] = 0.5 * self.spacing * rng.uniform(0.75, 1.1, len(new))
         alive = rng.random(len(new)) < 0.30
         self.dead[new] = np.where(alive, -1.0, rng.uniform(8.0, 150.0, len(new)))
-        self.life[new] = LOOSE_LIFE * rng.uniform(0.7, 3.0, len(new))
+        self.life[new] = LOOSE_LIFE * rng.uniform(0.7, 3.0, len(new)) + np.maximum(self.dead[new], 0.0) * rng.random(len(new))
         self.apop[new] = True
         self._alloc()
         # Sub-cellular fragments: x, y, z, radius, birth, life span, brightness (calcein, PI), density
@@ -433,18 +433,20 @@ class Tissue:
         free = self.det >= 0.0
         isdead = self.dead >= 0.0
         coh = np.where(isdead, 1.0 - 0.6 * smooth(self.dead / 15.0), 1.0)
-        coh = np.where(free, coh * 0.12 * (1.0 - smooth(self.det / 4.0)), coh)
+        away = np.where(free, smooth(self.det / 6.0), 0.0)   # letting go takes a few seconds
+        coh = coh * (1.0 - away)
         w = np.where(self.ts < T_SEP, 0.5 + 0.5 * smooth(self.ts / T_SEP), 1.0)
         # Nascent sisters are pushed apart by the spindle; afterwards they are ordinary neighbours
-        paired = (self.sis >= 0) & (self.ts < T_SEP)
+        paired = (self.sis >= 0) & (self.ts < T_SEP + T_CUT)
+        hold = np.where(paired, 1.0 - smooth((self.ts - T_SEP) / T_CUT), 0.0)
         if paired.any():                                     # the spindle turns with its two cells
             i = np.flatnonzero(paired)
-            away = self.pos[i] - self.pos[self.sis[i]]
-            gap = np.linalg.norm(away, axis=1, keepdims=True)
-            ax = self.axis[i] + (1.0 - math.exp(-h / 2.5)) * smooth(gap / 4.0) * (away / (gap + 1e-9) - self.axis[i])
+            span = self.pos[i] - self.pos[self.sis[i]]
+            gap = np.linalg.norm(span, axis=1, keepdims=True)
+            ax = self.axis[i] + (1.0 - math.exp(-h / 2.5)) * smooth(gap / 4.0) * (span / (gap + 1e-9) - self.axis[i])
             self.axis[i] = ax / np.linalg.norm(ax, axis=1, keepdims=True)
-        length = np.where(paired, 2.0 * (1.0 - SISTER_SHRINK) * self.rm * smooth(self.ts / T_SEP), -1.0)
-        _pair_forces(self.pos, r, w, coh, self.sis, length, free, self._F, self._S, self._N, self._W, self._K)
+        length = 2.0 * (1.0 - SISTER_SHRINK) * self.rm * smooth(self.ts / T_SEP)
+        _pair_forces(self.pos, r, w, coh, self.sis, length, hold, free, self._F, self._S, self._N, self._W, self._K)
         self.touch += (1.0 - math.exp(-h / 2.5)) * (np.minimum(1.0, 4.0 * self._K) - self.touch)
 
         # Smoothly filtered surroundings: outward normal, exposure and stress
@@ -469,7 +471,7 @@ class Tissue:
         crawl = (CRAWL_BULK + (CRAWL_RIM - CRAWL_BULK) * e) * (self.mot - e * along * unit)
         crawl *= (np.where(isdead, 1.0 - smooth(self.dead / 6.0), 1.0) * (1.0 - self.roundness()) * activity)[:, None]
         v = self._F + crawl
-        v -= (TENSION * self.expo * (~free))[:, None] * unit
+        v -= (TENSION * self.expo * (1.0 - away))[:, None] * unit
 
         rho = np.linalg.norm(self.pos, axis=1) + 1e-9
         if flow:
@@ -504,7 +506,7 @@ class Tissue:
 
     def _drift(self, p, age, unit, activity) -> np.ndarray:
         """Loose cells leave the surface, follow slow convection and sink."""
-        v = 0.55 * np.exp(-age / 9.0)[:, None] * unit
+        v = 0.55 * (smooth(age / 6.0) * np.exp(-age / 12.0))[:, None] * unit
         v += self._convection(p) * smooth(age / 12.0)[:, None]
         v[:, 2] -= 0.10 * smooth(age / 12.0)
         gap = p[:, 2] - self.floor(np.hypot(p[:, 0], p[:, 1]))
@@ -630,14 +632,14 @@ class Tissue:
         leave |= budding & (u < 1.0 - math.exp(-h * BUD_RATE))
         if leave.any():
             self.det[leave] = 0.0
-            self.life[leave] = LOOSE_LIFE * rng.uniform(0.7, 2.2, int(leave.sum()))
+            self.life[leave] = np.maximum(self.dead[leave], 0.0) + LOOSE_LIFE * rng.uniform(0.7, 2.2, int(leave.sum()))
             self._spawn_bits(self.pos[leave & (self.dead >= 0.0)])
         crowded = max(0, self.n_free() - 320)
         gone = (self.dead > self.life + LYSIS)
         if crowded:                                          # the oldest loose cells dissolve first
             old = np.flatnonzero(free & (self.dead >= 0.0) & (self.dead < self.life))
             old = old[np.argsort(-self.det[old])][:crowded]
-            self.life[old] = np.minimum(self.life[old], self.dead[old])
+            self.life[old] = self.dead[old]
         if gone.any():
             self._keep(~gone)
 

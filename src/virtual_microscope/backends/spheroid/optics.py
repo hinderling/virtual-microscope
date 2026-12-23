@@ -417,11 +417,14 @@ def splat_refractile(img, x0, y0, px, cx, cy, dz, r, amp, absb, seedoff, rough, 
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def project(tau, bottom, top, x0, y0, px, pos, r, mu, spread):
-    """Optical depth along the axis, and the lower and upper surface, on a coarse grid."""
+def project(tau, path, height, x0, y0, px, z0, pos, r, mu, share, spread):
+    """Sums along the axis on a coarse grid: optical depth, um of tissue below the focus, um in total.
+
+    Every cell adds its own volume, so the maps change smoothly when cells move, leave or dissolve.
+    """
     h, w = tau.shape
     for c in range(pos.shape[0]):
-        if mu[c] <= 0.0:
+        if share[c] <= 0.0:
             continue
         R = r[c] * 1.18
         S = R + spread
@@ -430,20 +433,17 @@ def project(tau, bottom, top, x0, y0, px, pos, r, mu, spread):
         v0 = max(0, int((pos[c, 1] - S - y0) / px))
         v1 = min(h, int((pos[c, 1] + S - y0) / px) + 2)
         # conserve the cell's volume on the widened footprint
-        vol = 4.0 / 3.0 * math.pi * R ** 3 / (math.pi * S * S * 0.5)
+        length = share[c] * 4.0 / 3.0 * math.pi * R ** 3 / (math.pi * S * S * 0.5)
+        below = min(max(0.5 + (z0 - pos[c, 2]) / (2.0 * R), 0.0), 1.0)
         for v in range(v0, v1):
             dy = y0 + v * px - pos[c, 1]
             for u in range(u0, u1):
                 dx = x0 + u * px - pos[c, 0]
-                q = (dx * dx + dy * dy) / (S * S)
-                if q >= 1.0:
-                    continue
-                tau[v, u] += mu[c] * vol * (1.0 - q)
-                e = 0.7 * R * (1.0 - q)
-                if pos[c, 2] - e < bottom[v, u]:
-                    bottom[v, u] = pos[c, 2] - e
-                if pos[c, 2] + e > top[v, u]:
-                    top[v, u] = pos[c, 2] + e
+                q = 1.0 - (dx * dx + dy * dy) / (S * S)
+                if q > 0.0:
+                    tau[v, u] += mu[c] * length * q
+                    path[v, u] += below * length * q
+                    height[v, u] += length * q
 
 
 @njit(cache=True, nogil=True, fastmath=True)
