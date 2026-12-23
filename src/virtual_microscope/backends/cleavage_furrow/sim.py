@@ -959,6 +959,8 @@ class CleavageFurrowSim(SimBase):
             a = _smootherstep(ana / 15.0)
             near, far = 0.50 * R * a, 0.93 * d
             dch = 0.5 * (near + far + math.sqrt((near - far) ** 2 + (0.10 * R) ** 2 * a))
+            # The new nuclei have settled in the middle of the daughters when these part
+            dch += (d - dch) * _smootherstep(float(self._scission_age[i]) / self._ABSCISSION_DUR)
             out.update(anaphase=a, d=d, shift=shift, dch=(dch, dch),
                        compact=_smootherstep((ana - 15.0) / 22.0),
                        vis=1.0 - _smootherstep((ana - 30.0) / 24.0),
@@ -1040,9 +1042,11 @@ class CleavageFurrowSim(SimBase):
         cy = float(self._mother_cy[i]) + shift * float(self._ax_y[i])
         g[:] = (cx, cy, self._ax_x[i], self._ax_y[i], d, *self._lobe_radii(i), k,
                 max(0.14, max(rr, self._scission_frac * R) / max(d + r_L, 1.0)), pinch, 1.0, part)
+        shape = self._tissue.lobe_outlines(int(self._slot_cell[i]))
         body.update(
-            slot=i, shape=self._tissue.lobe_outlines(int(self._slot_cell[i])), foot=np.ones(ts.N_EXT, np.float32),
-            blebs=self._blebs.table(i, d, r_L, bleb * float(np.clip(self._contractility, 0.0, 1.0))),
+            slot=i, shape=shape, foot=np.ones(ts.N_EXT, np.float32),
+            blebs=self._blebs.table(i, d, self._lobe_radii(i), (g[bd.G_AX], g[bd.G_AY]), shape,
+                                    bleb * float(np.clip(self._contractility, 0.0, 1.0))),
             spindle=self._spindle(i), anaphase_age=ana)
 
     def _dead_bodies(self) -> list[dict]:
@@ -1052,11 +1056,12 @@ class CleavageFurrowSim(SimBase):
             g[bd.G_CX], g[bd.G_CY], g[bd.G_AX] = d.x, d.y, 1.0
             g[bd.G_R1] = g[bd.G_R2] = d.r
             g[bd.G_ROUND] = g[bd.G_MING] = g[bd.G_PART] = 1.0
+            shape = np.repeat((d.shape * ts.SHAPE_SD * ts.MOTHER_ROUGHNESS)[None], 2, axis=0).astype(np.float32)
             out.append({
                 "g": g, "lift": 1.0, "z": d.z, "weight": d.weight, "slot": -1, "cell": -1, "spindle": None,
-                "shape": np.repeat((d.shape * ts.SHAPE_SD * ts.MOTHER_ROUGHNESS)[None], 2, axis=0).astype(np.float32),
+                "shape": shape,
                 "foot": np.ones(ts.N_EXT, np.float32), "gids": (-1, -1), "tex": np.repeat(d.tex_off[None], 2, axis=0),
-                "blebs": self._dead_blebs.table(d.slot, 0.0, d.r, ts._smooth(min(d.age / 10.0, 1.0))), "grain": 2.2,
+                "blebs": self._dead_blebs.table(d.slot, 0.0, (d.r, d.r), (1.0, 0.0), shape, ts._smooth(min(d.age / 10.0, 1.0))), "grain": 2.2,
                 "afloat": True, "myosin": d.myosin, "alive": 1.0 - ts._smooth(d.age / 40.0)})
         return out
 
@@ -1179,8 +1184,9 @@ class CleavageFurrowSim(SimBase):
             for j in rows:
                 host[j, [og.H_MX, og.H_MY, og.H_AX, og.H_AY]] = cx, cy, math.cos(s["axis"]), math.sin(s["axis"])
                 w = s["spindle"]
-                if w > 0.01:
-                    # A weak spindle is a small one: organelles are pushed out gradually
+                if w > 0.0:
+                    # A weak spindle is small and leaky: organelles leave and return gradually
+                    host[j, og.H_SPC] = ts._smooth(min(w / 0.6, 1.0))
                     host[j, og.H_SPL], host[j, og.H_SPW] = s["half_len"] * (0.3 + 0.7 * w), s["half_wid"] * (0.3 + 0.7 * w)
             if not lobe[rows[0]]:
                 # Condensing chromatin of prophase
@@ -1260,9 +1266,9 @@ class CleavageFurrowSim(SimBase):
             R = br["R"]
             thin = 1.0 - 0.45 * _smootherstep(br["age"] / 40.0)
             half = 0.055 * R * thin
+            dots.append((*mid, 0.075 * R, 0.15 * vis * (1.0 - cut), 0.5))      # midbody
             if cut < 0.001:
                 lines.append((path, half, 0.085 * vis))
-                dots.append((*mid, 0.075 * R, 0.15 * vis, 0.5))
             else:
                 # Cut beside the midbody: both stumps are reeled in
                 far, near = (path[::-1], path) if br["keeper"] == 0 else (path, path[::-1])
@@ -1272,7 +1278,8 @@ class CleavageFurrowSim(SimBase):
                 lines.append((stump, half, 0.085 * (1.0 - cut)))
                 lines.append((other, half, 0.085 * (1.0 - cut)))
         for r in self._remnants:
-            show = _smootherstep((self._REMNANT_LIFE - r["age"]) / 90.0)
+            # It takes over from the midbody that has just been cut off
+            show = _smootherstep(r["age"] / 9.0) * _smootherstep((self._REMNANT_LIFE - r["age"]) / 90.0)
             dots.append((r["x"], r["y"], 1.65 * r["size"], 0.19 * show, 0.4))
             dots.append((r["x"] + 1.1 * math.cos(r["phase"][0]), r["y"] + 1.1 * math.sin(r["phase"][0]), 0.8 * r["size"], 0.12 * show, 0.3))
 
@@ -1378,7 +1385,7 @@ class CleavageFurrowSim(SimBase):
                 continue
             i, g = b["slot"], b["g"]
             seg, wid = self._chromosomes.segments(
-                i, s["R"], s["axis"], 0.92 * float(self._tissue.nuc_axes[self._slot_cell[i], 0]) * s["R"] * _FLAT_OVER_ROUND,
+                i, s["R"], s["axis"], float(self._division_axis[i]), 0.92 * float(self._tissue.nuc_axes[self._slot_cell[i], 0]) * s["R"] * _FLAT_OVER_ROUND,
                 float(self._nebd_age[i]), self._time, s["anaphase"], s["dch"], s["compact"])
             soft = 0.5 * self._blur_px(b["z"] - focus) + 0.16 * scale
             bd.stamp_chromosomes(chrom, own, np.array(b["gids"], np.int64), seg, wid, g[bd.G_CX], g[bd.G_CY],
@@ -1392,8 +1399,7 @@ class CleavageFurrowSim(SimBase):
         og.stamp_dots(specks, own, edge, knots)
         # Debris sits well above the layer, where even weak objectives lose focus
         haze = 0.5 * relative_blur + 0.13
-        pts, par = self._litter.fibres(origin_x, origin_y, scale, focus, haze)
-        og.stamp_lines(specks, own, edge, pts, par, no_beads, 1.0)
+        og.stamp_lines(specks, own, edge, *self._litter.fibres(origin_x, origin_y, scale, focus, haze), 1.0)
         bright, absorbing = self._litter.dots(origin_x, origin_y, W / scale, H / scale, scale, focus, haze)
         bright[:, 3] *= 0.42
         og.stamp_dots(specks, own, edge, bright)
@@ -1509,7 +1515,7 @@ class CleavageFurrowSim(SimBase):
             # Anaphase: the equator is enriched in a broad zone and the poles are cleared,
             # then the zone narrows into the ring
             focusing = _smootherstep(p / 0.32)
-            band = 1.5 * _smootherstep(p / 0.10) * (1.0 - 0.8 * _smootherstep((p - 0.7) / 0.3))
+            band = 1.5 * _smootherstep(p / 0.10) * (1.0 - 0.8 * _smootherstep((p - 0.7) / 0.3)) * (1.0 - late)
             polar = 0.42 * _smootherstep(p / 0.15) * (1.0 - late)
             width = R * (0.62 - 0.30 * focusing)
             peak = self._myosin_peak_frac
@@ -1518,7 +1524,7 @@ class CleavageFurrowSim(SimBase):
             ring_r = max(f * R, 0.8)
             ring_w = max(1.15, R * (0.066 + 0.24 * (1.0 - focusing)))
         elif i >= 0 and self._phase[i] == self.PHASE_FLATTENING:
-            cortex = 48.0
+            cortex -= 10.0 * _smootherstep(float(self._flatten_prog[i]) / 0.3)
         x0, y0, x1, y1 = b["box"]
         patch = np.empty((y1 - y0, x1 - x0), np.float32)
         tilt = float(self._ring_tilt[i]) if i >= 0 else 0.1

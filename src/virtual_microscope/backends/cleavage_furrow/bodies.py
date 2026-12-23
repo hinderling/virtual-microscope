@@ -126,6 +126,8 @@ def press(a, b, lift_a, lift_b):
     wa = f32(lift_a / (lift_a + lift_b))
     wb = f32(1.0) - wa
     soft = f32(1.6)
+    # A neighbour that has barely risen cannot dent a tall one yet
+    ra, rb = min(f32(2.0) * wb, f32(1.0)) / (f32(4.0) * soft), min(f32(2.0) * wa, f32(1.0)) / (f32(4.0) * soft)
     for y in range(a.shape[0]):
         for x in range(a.shape[1]):
             ea, eb = a[y, x], b[y, x]
@@ -133,10 +135,10 @@ def press(a, b, lift_a, lift_b):
                 continue
             cut = wa * ea - wb * eb
             h = max(soft - abs(ea - cut), f32(0.0))
-            a[y, x] = max(ea, cut) + h * h / (f32(4.0) * soft)
+            a[y, x] = max(ea, cut) + h * h * ra
             cut = -cut
             h = max(soft - abs(eb - cut), f32(0.0))
-            b[y, x] = max(eb, cut) + h * h / (f32(4.0) * soft)
+            b[y, x] = max(eb, cut) + h * h * rb
 
 
 @njit(cache=True, fastmath=True)
@@ -157,6 +159,7 @@ def paint_body(sdf, lift, px0, py0, x0, y0, inv, g, gids, tox, toy, spl, spw, sp
     rin = f32(max(1.0, 0.5 * (g[G_R1] + g[G_R2])))
     top = f32(height * BALL_OPD * lift)
     lf = f32(lift)
+    share = _step3(f32(4.0) * lf)
     d = f32(g[G_D])
     ax, ay = f32(g[G_AX]), f32(g[G_AY])
     for y in range(h):
@@ -190,7 +193,7 @@ def paint_body(sdf, lift, px0, py0, x0, y0, inv, g, gids, tox, toy, spl, spw, sp
                 tf += q * (tf2 - tf)
                 tc += q * (tc2 - tc)
             clear = zero
-            if spv > 0.01:
+            if spv > 0.0:
                 a = (wx * f32(spx) + wy * f32(spy)) / f32(spl)
                 b = (wy * f32(spx) - wx * f32(spy)) / f32(spw)
                 clear = f32(spv) * _step3(f32(1.5) * (f32(1.1) - a * a - b * b))
@@ -201,12 +204,19 @@ def paint_body(sdf, lift, px0, py0, x0, y0, inv, g, gids, tox, toy, spl, spw, sp
             if afloat:
                 val += f32(AFLOAT_TEXTURE * 1.25 * grain) * lf * prof * mask * (f32(0.72) * tf + f32(0.42) * tc)
             opd[y, x] = val
-            if mask > f32(0.5) and not afloat:
-                own[yy, xx] = gids[k]
-                edge[yy, xx] = max(edge[yy, xx] * (one - lf), depth)
-                env[yy, xx] = env[yy, xx] * (one - lf) + lf * f32(1.25 * grain) * prof * (one - f32(0.85) * clear)
-                tex_f[yy, xx] = tf
-                tex_c[yy, xx] = tc
+            if mask <= f32(0.5) or afloat:
+                continue
+            # A cell that only begins to rise is still the flat cell it was, seen in the sheet
+            new = one
+            if own[yy, xx] == gids[k]:
+                new = share
+            elif depth < f32(4.0) * (one - share):
+                continue
+            own[yy, xx] = gids[k]
+            edge[yy, xx] = max(edge[yy, xx] * (one - lf), new * depth)
+            env[yy, xx] = env[yy, xx] * (one - lf) + lf * f32(1.25 * grain) * prof * (one - f32(0.85) * clear)
+            tex_f[yy, xx] += new * (tf - tex_f[yy, xx])
+            tex_c[yy, xx] += new * (tc - tex_c[yy, xx])
 
 
 @njit(cache=True, fastmath=True)
@@ -270,6 +280,11 @@ def body_myosin(sig, sdf, px0, py0, x0, y0, inv, g, cortex, pool, lift, band, po
 N_CHROM = 23
 
 
+def _short_way(angle: np.ndarray) -> np.ndarray:
+    """Wrap a turning angle to -pi .. pi."""
+    return (angle + math.pi) % (2.0 * math.pi) - math.pi
+
+
 class Chromosomes:
     """Condensed chromosomes of every cycling slot, each with a kinetochore and two arms.
 
@@ -309,11 +324,12 @@ class Chromosomes:
         self.width[i] = rng.uniform(0.031, 0.044, n)
         self.lag[i] = rng.normal(0.0, 0.034, (n, 2))
 
-    def segments(self, i: int, R: float, axis: float, nuc_r: float, since_nebd: float, time: float,
+    def segments(self, i: int, R: float, axis: float, rest: float, nuc_r: float, since_nebd: float, time: float,
                  anaphase: float, d_ch, compact: float) -> tuple[np.ndarray, np.ndarray]:
         """Arm segments ``(x0, y0, x1, y1)`` relative to the cell centre, and half widths.
 
-        ``since_nebd`` drives congression, ``anaphase`` (0..1) the parting of the sisters to
+        ``axis`` is the momentary direction of the rocking spindle, ``rest`` the one it rocks
+        about.  ``since_nebd`` drives congression, ``anaphase`` (0..1) the parting of the sisters to
         the distances ``d_ch`` on either side, and ``compact`` (0..1) telophase compaction.
         """
         cong = _smooth((since_nebd - self.delay[i]) / 9.0)[:, None]
@@ -333,13 +349,16 @@ class Chromosomes:
         ks = cong * ks + (1.0 - cong) * (hs + 0.018 * side)
         kt = cong * kt + (1.0 - cong) * ht
         # Arms: outwards from the plate in metaphase, trailing behind the kinetochore in anaphase
-        out = np.arctan2(seat * 1.2, 0.35 * np.sin(self.turn[i])[:, None]) * np.ones(2)
-        meta = np.stack([np.cos(out), np.sin(out)], -1)
-        trail = np.stack([-side * np.ones_like(seat), 0.55 * seat * np.ones(2)], -1)
-        pro = np.stack([np.cos(self.turn[i] - axis), np.sin(self.turn[i] - axis)], -1)[:, None, :]
+        meta = np.arctan2(seat * 1.2, 0.35 * np.sin(self.turn[i])[:, None]) * np.ones(2)
+        trail = np.arctan2(0.55 * seat * np.ones(2), -side * np.ones_like(seat))
+        pro = (self.turn[i] - axis)[:, None] * np.ones(2)
         a = anaphase * (1.0 - 0.5 * compact)
-        base = (1.0 - a) * (cong[..., None] * meta + (1.0 - cong[..., None]) * pro) + a * trail
-        ang = np.arctan2(base[..., 1], base[..., 0]) + 0.35 * self.lean[i][:, None] * (1.0 - 0.7 * a)
+        # Arms swing the short way round; in the plate they may point to either side.  The way is
+        # chosen once, from the resting axis: decided anew at every moment, it would flip
+        goal = self.turn[i][:, None] - rest
+        meta = goal + 0.5 * _short_way(2.0 * (meta - goal))
+        trail = meta + _short_way(trail - meta)
+        ang = (1.0 - a) * (pro + cong * (meta - pro)) + a * trail + 0.35 * self.lean[i][:, None] * (1.0 - 0.7 * a)
         spread = self.splay[i] * (1.0 - 0.55 * a)
         length = self.arms[i] * (1.0 - 0.62 * compact) * (1.0 + 0.25 * a)
         segs = []
@@ -425,14 +444,23 @@ class Blebs:
         for i, k in np.argwhere(self.par[..., 3] >= self.par[..., 4]):
             self._renew(int(i), int(k))
 
-    def table(self, i: int, d: float, r: float, weight: float) -> np.ndarray:
-        """``(along, across, radius)`` of all blebs on lobes of radius ``r`` at ``+-d``."""
+    def table(self, i: int, d: float, radii, axis, shape: np.ndarray, weight: float) -> np.ndarray:
+        """``(along, across, radius)`` of all blebs of a body.
+
+        They sit on the actual outline of the lobes at ``-+d`` (``radii``, relative outline
+        harmonics ``shape``), so that even a nascent bleb is attached to the membrane.
+        """
         side, ang, size, age, life = self.par[i].T
         u = age / life
         grow = _smooth(u / 0.16) * (1.0 - _smooth((u - 0.22) / 0.78))
+        k = (side > 0.0).astype(np.int64)
+        c, s = side * np.cos(ang), np.sin(ang)
+        r = np.asarray(radii)[k]
+        rim = np.array([_outline(np.float32(p * axis[0] - q * axis[1]), np.float32(p * axis[1] + q * axis[0]), shape, j)
+                        for p, q, j in zip(c, s, k)])
         rad = size * r * grow * weight
-        dist = r - 0.45 * rad
-        return np.column_stack([side * (d + dist * np.cos(ang)), dist * np.sin(ang), rad])
+        dist = r * (1.0 + rim) - 0.45 * rad
+        return np.column_stack([side * d + dist * c, dist * s, rad])
 
 
 NO_BLEBS = np.zeros((0, 3))

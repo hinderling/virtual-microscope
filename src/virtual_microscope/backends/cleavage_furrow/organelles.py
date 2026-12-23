@@ -19,7 +19,7 @@ import math
 import numpy as np
 from numba import njit
 
-from virtual_microscope.backends.cleavage_furrow.tissue import _diffuse
+from virtual_microscope.backends.cleavage_furrow.tissue import _sway
 
 N_VES, N_MITO, MAX_NUCL = 84, 26, 6
 N_PTS = 5                     # polyline points of a mitochondrion
@@ -61,6 +61,9 @@ class Organelles:
         # u, v (fraction of the nuclear axes), radius, depth, lobes (cos2, sin2, cos3, sin3)
         self.nucl = np.zeros((cap, MAX_NUCL, 8), f32)
         self.nucl_walk = rng.standard_normal((cap, MAX_NUCL, 3), dtype=f32)
+        # Normalised rates of change of the random motions above
+        self.jig_v, self.worm_v, self.nucl_walk_v = (
+            rng.standard_normal(a.shape, dtype=f32) for a in (self.jig, self.worm, self.nucl_walk))
 
     # ── Birth ──
 
@@ -127,7 +130,7 @@ class Organelles:
         or out during the division itself.
         """
         ax, ay = axis
-        for name, count in (("ves", N_VES), ("mito", N_MITO)):
+        for name in ("ves", "mito"):
             src, dst = getattr(self, name)[mother], getattr(self, name)[kid]
             rad = src[:, 1]
             x, y = rad * np.cos(src[:, 0]), rad * np.sin(src[:, 0])
@@ -144,9 +147,8 @@ class Organelles:
             getattr(self, name + "_new")[kid] = ~mine
             fro = getattr(self, name + "_from")[kid]
             fro[:, 0], fro[:, 1] = x, y
-            del count
-        self.jig[kid], self.run[kid] = self.jig[mother], self.run[mother]
-        self.worm[kid] = self.worm[mother]
+        for state in (self.jig, self.jig_v, self.run, self.worm, self.worm_v):
+            state[kid] = state[mother]
         # The kid's own (still invisible) organelles start from a neutral pose
         self.run[kid][self.ves_new[kid] > 0.5] = 0.0
 
@@ -160,9 +162,9 @@ class Organelles:
         """
         if dt <= 0.0 or len(active) == 0:
             return
-        _diffuse(self.jig, JIG_TAU, dt, self.rng)
-        _diffuse(self.worm, MITO_TAU, dt, self.rng)
-        _diffuse(self.nucl_walk, (NUCL_TAU, NUCL_TAU, DEPTH_TAU), dt, self.rng)
+        _sway(self.jig, self.jig_v, JIG_TAU, dt, self.rng)
+        _sway(self.worm, self.worm_v, MITO_TAU, dt, self.rng)
+        _sway(self.nucl_walk, self.nucl_walk_v, (NUCL_TAU, NUCL_TAU, DEPTH_TAU), dt, self.rng)
         _transport(self.ves, self.run, active, calm.astype(np.float32), length.astype(np.float32), float(dt), self.rng)
 
     def nucleolus_pose(self, ids) -> np.ndarray:
@@ -205,7 +207,7 @@ def _transport(ves, run, active, calm, length, dt, rng):
 
 # Columns of the host table: everything needed to turn (angle, fraction) into a position
 (H_X, H_Y, H_C, H_S, H_RX, H_RY, H_NVIS, H_GID, H_CELL, H_LIFT,
- H_MX, H_MY, H_MR, H_MIX, H_AX, H_AY, H_SPL, H_SPW, H_Z, H_NEW, H_NCOL) = range(21)
+ H_MX, H_MY, H_MR, H_MIX, H_AX, H_AY, H_SPL, H_SPW, H_SPC, H_Z, H_NEW, H_NCOL) = range(22)
 
 
 @njit(cache=True, fastmath=True, inline="always")
@@ -219,7 +221,7 @@ def _locate(th, f, host, ext, j):
     e = ext[j, k] * (1.0 - w) + ext[j, k + 1 if k + 1 < m else 0] * w
     ct, st = math.cos(th), math.sin(th)
     inner = 0.0
-    if host[j, H_NVIS] > 0.01:
+    if host[j, H_NVIS] > 0.0:
         a = (ct * host[j, H_C] + st * host[j, H_S]) / host[j, H_RX]
         b = (st * host[j, H_C] - ct * host[j, H_S]) / host[j, H_RY]
         inner = (1.06 / math.sqrt(a * a + b * b) + 0.7) * host[j, H_NVIS]
@@ -243,7 +245,7 @@ def _host_position(th, f, fx, fy, host, ext, j):
         dx, dy = x - host[j, H_MX], y - host[j, H_MY]
         s = (dx * host[j, H_AX] + dy * host[j, H_AY]) / host[j, H_SPL]
         t = (dy * host[j, H_AX] - dx * host[j, H_AY]) / host[j, H_SPW]
-        clear = min(max(1.6 * (1.15 - s * s - t * t), 0.0), 1.0)
+        clear = host[j, H_SPC] * min(max(1.6 * (1.15 - s * s - t * t), 0.0), 1.0)
     return x, y, 1.0 - clear
 
 

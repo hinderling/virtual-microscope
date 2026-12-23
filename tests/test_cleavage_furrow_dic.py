@@ -503,6 +503,58 @@ def test_nothing_pops_while_cells_divide_bleb_and_leave(mode):
     assert max(peak) < 5.0 * np.median(peak)
 
 
+@pytest.mark.parametrize("mode", [0, 1])
+def test_no_isolated_jump_at_high_frame_rate(mode):
+    """What moves keeps moving: no spot may change in one single step and rest before and after.
+
+    This is what a flipped chromosome, a texture swapped at a change of phase or an organelle
+    population switched on at a threshold looks like, however small it is.
+    """
+    cv2 = pytest.importorskip("cv2")
+    sim = cleavage_furrow.create_sim(n_cells=12, seed=3)
+    sim.auto_step = False
+    for _ in range(590):
+        sim.step(0.1)
+    render = sim._render_bf if mode == 0 else sim._render_myosin
+    maps, worst = [], 0.0
+    last = None
+    phases = {tuple(sim._phase)}
+    for _ in range(180):
+        sim.step(0.1)
+        phases.add(tuple(sim._phase))
+        frame = render(112.0, 122.0, 2.0, 512, 512).astype(np.float32)
+        if last is not None:
+            maps.append(cv2.resize(cv2.GaussianBlur(np.abs(frame - last), (0, 0), 2.0), (128, 128), interpolation=cv2.INTER_AREA))
+        last = frame
+        if len(maps) == 3:
+            around = np.maximum(*(cv2.dilate(maps[k], np.ones((5, 5))) for k in (0, 2)))
+            worst = max(worst, float(np.where(maps[1] > 7.0, maps[1] / (around + 1.5), 0.0).max()))
+            maps.pop(0)
+    assert len(phases) > 1, "the clip must contain a change of phase"
+    assert worst < 3.5
+
+
+def test_random_motion_is_smooth_and_independent_of_the_step():
+    """Fluctuations have the same spread at any step size, and no kicks from frame to frame."""
+    from virtual_microscope.backends.cleavage_furrow.tissue import _sway
+
+    rng = np.random.default_rng(0)
+    for dt in (0.1, 1.0, 8.0):
+        x, v = rng.standard_normal((2, 4000, 2), dtype=np.float32)
+        x0 = x.copy()
+        for _ in range(int(round(16.0 / dt))):
+            _sway(x, v, (10.0, 40.0), dt, rng)
+        lag = 2.0 * 16.0 / np.array([10.0, 40.0])
+        assert np.allclose(x.std(0), 1.0, atol=0.06) and np.allclose(v.std(0), 1.0, atol=0.06)
+        assert np.allclose((x * x0).mean(0), (1.0 + lag) * np.exp(-lag), atol=0.08)
+    # Successive displacements are almost the same: there is a velocity
+    a = x.copy()
+    _sway(x, v, (10.0, 40.0), 0.1, rng)
+    b = x.copy()
+    _sway(x, v, (10.0, 40.0), 0.1, rng)
+    assert np.corrcoef((b - a).ravel(), (x - b).ravel())[0, 1] > 0.9
+
+
 def test_raised_cells_press_against_each_other():
     """Two round cells share a contact face instead of showing through one another."""
     from virtual_microscope.backends.cleavage_furrow import bodies
@@ -531,7 +583,7 @@ def test_chromosomes_congress_wobble_and_part():
     def spread() -> tuple[float, float]:
         s = sim._spindle(i)
         seg, _ = sim._chromosomes.segments(
-            i, s["R"], s["axis"], 10.0, float(sim._nebd_age[i]), sim._time, s["anaphase"], s["dch"], s["compact"])
+            i, s["R"], s["axis"], float(sim._division_axis[i]), 10.0, float(sim._nebd_age[i]), sim._time, s["anaphase"], s["dch"], s["compact"])
         along = seg[:, ::2].mean(1) * np.cos(s["axis"]) + seg[:, 1::2].mean(1) * np.sin(s["axis"])
         return float(np.abs(along).mean()), s["axis"]
 

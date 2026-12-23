@@ -123,6 +123,36 @@ def _diffuse(x: np.ndarray, tau, dt: float, rng: np.random.Generator) -> None:
     _decay_and_kick(x.reshape(-1, m), np.atleast_1d(a), np.atleast_1d(b), _gauss(rng, x.shape).reshape(-1, m))
 
 
+@njit(cache=True, fastmath=True, nogil=True)
+def _swing(x, v, s, n1, n2):
+    """Exact update of critically damped oscillators; ``s`` is the step in units of 1 / rate."""
+    for k in range(x.shape[1]):
+        e = math.exp(-s[k])
+        q11 = max(1.0 - e * e * ((1.0 + s[k]) ** 2 + s[k] ** 2), 0.0)
+        q12 = 2.0 * (s[k] * e) ** 2
+        q22 = max(1.0 - e * e * ((1.0 - s[k]) ** 2 + s[k] ** 2), 0.0)
+        l11 = math.sqrt(q11)
+        l21 = q12 / l11 if l11 > 1e-12 else 0.0
+        l22 = math.sqrt(max(q22 - l21 * l21, 0.0))
+        a, b, c = np.float32(e * (1.0 + s[k])), np.float32(e * s[k]), np.float32(e * (1.0 - s[k]))
+        p, q, r = np.float32(l11), np.float32(l21), np.float32(l22)
+        for i in range(x.shape[0]):
+            x0, v0 = x[i, k], v[i, k]
+            x[i, k] = a * x0 + b * v0 + p * n1[i, k]
+            v[i, k] = c * v0 - b * x0 + q * n1[i, k] + r * n2[i, k]
+
+
+def _sway(x: np.ndarray, v: np.ndarray, tau, dt: float, rng: np.random.Generator) -> None:
+    """Like :func:`_diffuse`, but with inertia: random motion that is smooth at any frame rate.
+
+    A plain random walk gets an independent kick in every frame, however short, and
+    trembles; here the velocity ``v`` (also unit variance) changes gradually.
+    """
+    s = 2.0 * float(dt) / np.atleast_1d(np.asarray(tau, dtype=np.float64))
+    m = s.size
+    _swing(x.reshape(-1, m), v.reshape(-1, m), s, _gauss(rng, x.shape).reshape(-1, m), _gauss(rng, x.shape).reshape(-1, m))
+
+
 class CytosolNoise:
     """Cytoplasmic texture that churns in place instead of being carried around.
 

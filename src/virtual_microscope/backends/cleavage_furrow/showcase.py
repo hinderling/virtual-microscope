@@ -31,7 +31,7 @@ def _colorize_mrfp(gray: np.ndarray) -> np.ndarray:
 
 
 def _composite_bf_myosin(bf_gray: np.ndarray, myo_gray: np.ndarray) -> np.ndarray:
-    """Overlay glowing crimson-magenta Myosin-II-mRFP onto phase-contrast brightfield."""
+    """Overlay glowing crimson-magenta Myosin-II-mRFP onto the DIC image."""
     bf = contrast_stretch(bf_gray, plow=0.3, phigh=99.7).astype(np.float32)
     base = np.stack([bf, bf, bf], axis=-1) * 0.88
 

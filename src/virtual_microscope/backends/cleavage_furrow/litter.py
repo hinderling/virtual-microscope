@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
-from virtual_microscope.backends.cleavage_furrow.tissue import _diffuse
+from virtual_microscope.backends.cleavage_furrow.tissue import _sway
 
 # Medium flow (world px / step) for the labels of the perfusion pump
 FLOW = {"Slow": 1.0, "Medium": 2.5, "Fast": 6.0, "Drug": 2.5, "Drug_B": 2.5, "Wash": 5.0, "Probe": 1.0}
@@ -34,7 +34,7 @@ class Litter:
         self.adrift = np.arange(n) >= n_lying
         self.x, self.y = rng.uniform(-MARGIN, self.world + MARGIN, (2, n))
         self.z = np.where(self.adrift, rng.uniform(4.0, 30.0, n), rng.uniform(-0.5, 3.0, n))
-        self.wander = rng.standard_normal((n, 3), dtype=np.float32)
+        self.wander, self.wander_v = rng.standard_normal((2, n, 3), dtype=np.float32)
         self.flow = 0.0
         # Every particle is a cluster of unequal grains, seldom a sphere
         m = self.MAX_GRAINS
@@ -49,22 +49,26 @@ class Litter:
         self.grain[..., 3] = rng.uniform(0.35, 1.0, n)[:, None] * (np.arange(m) < count[:, None])
         self.dark = rng.random(n) < 0.35          # pigmented / dense debris also absorbs
         self.spin = rng.uniform(0.0, 2.0 * math.pi, n)
-        # Lint: a few long textile fibres settled somewhere above the layer
-        m = int(rng.poisson(1.1 * area / 512.0 ** 2))
-        s = np.linspace(-0.5, 0.5, 5)
-        a, bend = rng.uniform(0.0, 2.0 * math.pi, m), rng.normal(0.0, 0.9, (m, 2))
-        heading = a[:, None] + bend[:, :1] * s + bend[:, 1:] * np.sin(5.0 * s)
-        length = rng.uniform(70.0, 190.0, m)[:, None]
+        # Lint: the odd curly textile fibre lying across the top of the layer
+        m = int(rng.poisson(0.7 * area / 512.0 ** 2))
+        s = np.linspace(-0.5, 0.5, 22)
+        curl, wave = rng.normal(0.0, 1.6, (m, 1)), rng.uniform(3.0, 11.0, (2, m, 1))
+        heading = rng.uniform(0.0, 2.0 * math.pi, (m, 1)) + curl * s
+        for freq, swing in zip(wave, (0.55, 0.30)):
+            heading = heading + swing * np.sin(freq * s + rng.uniform(0.0, 6.28, (m, 1)))
+        length = rng.uniform(60.0, 150.0, (m, 1))
         self.lint = np.stack([
-            rng.uniform(0.0, self.world, m)[:, None] + length * (np.cumsum(np.cos(heading), 1) - 2.5 * np.cos(a)[:, None]) / 5.0,
-            rng.uniform(0.0, self.world, m)[:, None] + length * (np.cumsum(np.sin(heading), 1) - 2.5 * np.sin(a)[:, None]) / 5.0,
+            rng.uniform(0.0, self.world, (m, 1)) + length / len(s) * np.cumsum(np.cos(heading), 1),
+            rng.uniform(0.0, self.world, (m, 1)) + length / len(s) * np.cumsum(np.sin(heading), 1),
         ], -1)
-        self.lint_z = rng.uniform(5.0, 14.0, m)
-        self.lint_width = rng.uniform(0.7, 1.5, m)
+        self.lint_z = rng.uniform(9.0, 18.0, m)
+        self.lint_width = rng.uniform(0.6, 1.2, m)
+        self.lint_twist = np.column_stack([
+            rng.uniform(0.05, 0.14, m), rng.uniform(0.0, 6.28, m), rng.uniform(0.10, 0.25, m)])
 
     def step(self, dt: float, flow: float, move) -> None:
         """``move(x, y)`` returns the displacement of the cell layer at the given points."""
-        _diffuse(self.wander, (9.0, 9.0, 30.0), dt, self.rng)
+        _sway(self.wander, self.wander_v, (9.0, 9.0, 30.0), dt, self.rng)
         self.flow += (flow - self.flow) * (1.0 - math.exp(-dt / 2.5))
         a = self.adrift
         dx, dy = move(self.x[~a], self.y[~a])
@@ -80,12 +84,14 @@ class Litter:
         self.x[a] = (self.x[a] + MARGIN) % span - MARGIN
         self.y[a] = (self.y[a] + MARGIN) % span - MARGIN
 
-    def fibres(self, ox: float, oy: float, scale: float, focus: float, blur_per_um: float) -> tuple[np.ndarray, np.ndarray]:
-        """Polylines and ``(half width, optical path, -1)`` of the lint, in output pixels."""
+    def fibres(self, ox: float, oy: float, scale: float, focus: float,
+               blur_per_um: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Polylines, ``(half width, optical path, -1)`` and twist of the lint, in output pixels."""
         wide = np.hypot(self.lint_width, blur_per_um * np.abs(self.lint_z - focus))
-        path = 0.30 * (self.lint_width / wide) ** 0.8
+        path = 0.20 * (self.lint_width / wide) ** 0.6
         pts = ((self.lint - (ox, oy)) * scale).astype(np.float32)
-        return np.ascontiguousarray(pts), np.column_stack([wide * scale, path, np.full(len(wide), -1.0)]).astype(np.float32)
+        par = np.column_stack([wide * scale, path, np.full(len(wide), -1.0)]).astype(np.float32)
+        return np.ascontiguousarray(pts), par, (self.lint_twist / (scale, 1.0, 1.0)).astype(np.float32)
 
     def dots(self, ox: float, oy: float, fov_w: float, fov_h: float, scale: float, focus: float,
              blur_per_um: float) -> tuple[np.ndarray, np.ndarray]:

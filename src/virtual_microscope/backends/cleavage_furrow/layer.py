@@ -38,11 +38,13 @@ from virtual_microscope.backends.cleavage_furrow.tissue import (
     SHAPE_TAU,
     SPIN_SD,
     SPIN_TAU,
-    _diffuse,
     _smooth,
+    _sway,
     relax_particles,
 )
 from virtual_microscope.backends.cleavage_furrow.texture import TILE_WORLD
+
+REACH_SPEED = 2.5       # px / step at which the contents of a cell can follow its border
 
 
 class Tissue:
@@ -87,8 +89,12 @@ class Tissue:
         # Both lobes start with the mother's outline and end with those of the daughters
         self.lobe_kids = np.zeros((cap, 2), np.int64)
         self.lobe_mix = np.zeros(cap)
+        self.reach = np.zeros((cap, N_EXT), np.float32)  # distance to the border, all around
+        self.tracked = np.zeros(cap, bool)
         self.nuc_form = np.clip(_unit(8), -1.8, 1.8)   # permanent dents of the nuclear envelope ...
         self.nuc_wave = _unit(8)                       # ... and its slow undulation
+        # Their (normalised) rates of change
+        self.shape_v, self.nuc_drift_v, self.nuc_spin_v, self.nuc_wave_v = _unit(8), _unit(2), _unit(), _unit(8)
         self.sister = np.full(cap, -1)
         self.since = np.full(cap, 1e3)                 # steps since separation from the sister
         self.tele = np.full(cap, 1e3)                  # steps since the anaphase that made the nucleus
@@ -188,14 +194,15 @@ class Tissue:
     # ── Dynamics ──
 
     def _fluctuate(self, dt: float) -> None:
-        """Brownian motion of outlines, nuclei and organelles."""
+        """Random, but smooth motion of outlines, nuclei and organelles."""
         rng = self.noise
-        _diffuse(self.shape, SHAPE_TAU, dt, rng)
-        _diffuse(self.nuc_drift, DRIFT_TAU, dt, rng)
-        _diffuse(self.nuc_wave, 0.7 * SHAPE_TAU, dt, rng)
-        _diffuse(self.nuc_spin, SPIN_TAU, dt, rng)
+        _sway(self.shape, self.shape_v, SHAPE_TAU, dt, rng)
+        _sway(self.nuc_drift, self.nuc_drift_v, DRIFT_TAU, dt, rng)
+        _sway(self.nuc_wave, self.nuc_wave_v, 0.7 * SHAPE_TAU, dt, rng)
+        _sway(self.nuc_spin, self.nuc_spin_v, SPIN_TAU, dt, rng)
         self.rot += SPIN_SD * self.nuc_spin * dt
-        self.roughness[(self.state == CELL) & (self.mh == 0.0)] = MOTHER_ROUGHNESS
+        flat = (self.state == CELL) & (self.mh == 0.0)
+        self.roughness[flat] += (MOTHER_ROUGHNESS - self.roughness[flat]) * (1.0 - math.exp(-dt / 20.0))
         live = np.flatnonzero(self.state != FREE)
         r = self.r_flat[live] * self.size()[live]
         busy = np.zeros(self.cap)
@@ -315,6 +322,7 @@ class Tissue:
 
         n_iter = int(np.clip(math.ceil(dt), 1, 6))
         self.relax(n_iter, min(0.14, 0.07 * dt / n_iter))
+        self._track_reach(max(dt, dt_growth))
         self.fibres.step(dt, self.state == CELL, self.x, self.y, self.r_flat * self.size(), self.long_axis)
 
     # ── View assembly ──
@@ -324,8 +332,8 @@ class Tissue:
         spread = (1.0 - self.peel()[ids]) * (1.0 - self.mh[ids]) ** 2 * (1.0 - _smooth(self.extrude[ids]))
         return self.stretch[ids] * self.r[ids] * spread
 
-    def table(self, x0: float, y0: float, x1: float, y1: float) -> dict:
-        """Parameter table (:mod:`.sheet` columns) and outlines of all cells in a rectangle."""
+    def _footprints(self, x0: float, y0: float, x1: float, y1: float) -> tuple[np.ndarray, ...]:
+        """``(ids, lobe, side, half, c, shape)``: parameters of all footprints in a rectangle."""
         parent, px, py, pr, _, k = self._particles()
         m = 105.0
         vis = np.flatnonzero((px > x0 - m) & (px < x1 + m) & (py > y0 - m) & (py < y1 + m))
@@ -348,7 +356,7 @@ class Tissue:
         c[:, sh.PX], c[:, sh.PY], c[:, sh.HALF] = px, py, half
         c[:, sh.UX], c[:, sh.UY] = np.cos(self.long_axis[ids]), np.sin(self.long_axis[ids])
         # The last bit of footprint of a leaving cell closes before the cell is gone
-        closing = 11.0 * np.where(lobe, 0.0, _smooth((self.extrude[ids] - 0.5) / 0.45))
+        closing = (11.0 + r) * np.where(lobe, 0.0, _smooth((self.extrude[ids] - 0.5) / 0.45))
         c[:, sh.W] = r + CLEFT * mh * small - 0.64 * half - closing
         c[:, sh.R] = r
         c[:, sh.CUT] = r + REACH * (1.0 - mh) * small - 0.5 * half
@@ -367,12 +375,40 @@ class Tissue:
         face = np.clip(0.5 * (dist - PEEL_GAP), 0.6 * r, 1.05 * r + PEEL_SKIRT) - PEEL_SKIRT
         c[:, sh.PEEL], c[:, sh.SDX], c[:, sh.SDY], c[:, sh.FACE] = peel, sdx, sdy, face
 
-        ext = sh.territory_radii(c, shape, N_EXT)
+        return ids, lobe, side, half, c, shape
+
+    def _reach_now(self, c: np.ndarray, todo: np.ndarray) -> np.ndarray:
+        """Distance from the centres to the borders of the footprints ``todo``, all around."""
+        ext = sh.territory_radii(c, todo, N_EXT)
         th = 2.0 * math.pi * np.arange(N_EXT) / N_EXT
-        f = np.clip((np.cos(th) * sdx[:, None] + np.sin(th) * sdy[:, None]) / 0.8, 0.0, 1.0)
-        f = f * f * (3.0 - 2.0 * f) * peel[:, None]
+        f = np.clip((np.cos(th) * c[:, sh.SDX, None] + np.sin(th) * c[:, sh.SDY, None]) / 0.8, 0.0, 1.0)
+        f = f * f * (3.0 - 2.0 * f) * c[:, sh.PEEL, None]
         cut = c[:, sh.CUT]
-        ext = np.minimum(ext, cut[:, None] - f * np.maximum(cut - face - PEEL_SKIRT, 0.0)[:, None])
+        return np.minimum(ext, cut[:, None] - f * np.maximum(cut - c[:, sh.FACE] - PEEL_SKIRT, 0.0)[:, None])
+
+    def _track_reach(self, dt: float) -> None:
+        """Let the reach of every flat cell follow its borders at a limited speed.
+
+        Nucleus and organelles are laid out inside this reach.  A border can jump along a ray
+        that grazes a neighbour's corner; the contents of the cell must not jump with it.
+        """
+        m = self.world + 2.0 * self.PAD
+        ids, lobe, _, _, c, _ = self._footprints(-m, -m, 2.0 * m, 2.0 * m)
+        ids, now = ids[~lobe], self._reach_now(c, ~lobe)[~lobe]
+        old = np.where(self.tracked[ids, None], self.reach[ids], now)
+        self.tracked[:] = False
+        self.tracked[ids] = True
+        self.reach[ids] = old + np.clip(now - old, -REACH_SPEED * dt, REACH_SPEED * dt)
+
+    def table(self, x0: float, y0: float, x1: float, y1: float) -> dict:
+        """Parameter table (:mod:`.sheet` columns) and outlines of all cells in a rectangle."""
+        ids, lobe, side, half, c, shape = self._footprints(x0, y0, x1, y1)
+        px, py, r, mh = c[:, sh.PX], c[:, sh.PY], c[:, sh.R], c[:, sh.MH]
+        known = self.tracked[ids] & ~lobe
+        ext = self.reach[ids]
+        if not known.all():
+            ext[~known] = self._reach_now(c, ~known)[~known]
+        th = 2.0 * math.pi * np.arange(N_EXT) / N_EXT
         area = 0.5 * np.sum(ext ** 2, axis=1) * (2.0 * math.pi / N_EXT) + 1e-3
         sx = np.sum(ext ** 3 * np.cos(th), axis=1) / (1.5 * np.sum(ext ** 2, axis=1) + 1e-6)
         sy = np.sum(ext ** 3 * np.sin(th), axis=1) / (1.5 * np.sum(ext ** 2, axis=1) + 1e-6)

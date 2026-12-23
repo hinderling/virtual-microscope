@@ -331,12 +331,14 @@ def raster_sheet(*args, height: int) -> None:
 
 
 @njit(cache=True, fastmath=True)
-def territory_radii(c, shape, n_dir):
-    """Distance from every cell's centre to its border in ``n_dir`` directions (bisection)."""
+def territory_radii(c, todo, n_dir):
+    """Distance from the centre of the cells ``todo`` to their border in ``n_dir`` directions."""
     n = c.shape[0]
     out = np.empty((n, n_dir), np.float32)
     near = np.empty(n, np.int64)
     for i in range(n):
+        if not todo[i]:
+            continue
         top = c[i, CUT] + c[i, HALF]
         m = 0
         for j in range(n):
@@ -351,7 +353,7 @@ def territory_radii(c, shape, n_dir):
             ex, ey = np.float32(math.cos(th)), np.float32(math.sin(th))
             # The reach of a capsule is direction dependent
             lo, hi = 0.0, float(top)
-            for _ in range(8):
+            for _ in range(13):         # fine enough for motion without visible steps
                 t = 0.5 * (lo + hi)
                 x, y = c[i, PX] + np.float32(t) * ex, c[i, PY] + np.float32(t) * ey
                 dx, dy = _toward(x, y, c, i)
