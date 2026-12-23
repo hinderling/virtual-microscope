@@ -420,7 +420,7 @@ def compute_fields(cx, cy, P, tab, tex, ves, nves, F):
         for i in range(NG):
             x = X0 + i * GRID
             b, lum, h, d, base, tum, hs, tx, ty, a = epithelium(x, y, 0.0, P, tab, tex)
-            b2 = epithelium(x, y, dzz, P, tab, tex)[0] if abs(b) < 45.0 else b
+            b2 = epithelium(x, y, dzz, P, tab, tex)[0] if b > -8.0 and lum < 8.0 else b
             F[F_B, j, i] = b
             F[F_BZ, j, i] = (b2 - b) / dzz
             F[F_LUM, j, i] = lum

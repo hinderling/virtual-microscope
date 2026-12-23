@@ -151,8 +151,6 @@ class Slide:
         ci, cj = 0.5 * (i0 + i1), 0.5 * (j0 + j1)
         ring.sort(key=lambda t: -((t[0] - ci) * mx + (t[1] - cj) * my))
         for i, j in ring:
-            if (i - ci) * mx + (j - cj) * my <= 0:
-                break
             # the cells come first and may take a frame of their own
             tw = TILE / level
             for cy in range(int(np.floor((j * tw - 24) / T.CHUNK)), int(np.floor(((j + 1) * tw + 24) / T.CHUNK)) + 1):

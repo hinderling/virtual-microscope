@@ -286,12 +286,12 @@ class HistologySim(SimBase):
         return out
 
     def _look_ahead(self) -> None:
-        """While the stage is moving, use a few ms per frame to draw what comes into view next."""
-        if self._motion != (0.0, 0.0):
-            x0, y0, fov = self._view()
-            level, nl = self._level()
-            self.slide.prefetch(x0, y0, int(fov * level), int(fov * level * self.viewport_height / self.viewport_width),
-                                level, nl, self._motion, self.PREFETCH_S)
+        """Use a few ms per frame to draw what the stage will show next: ahead of a moving stage first."""
+        x0, y0, fov = self._view()
+        level, nl = self._level()
+        self.slide.prefetch(x0, y0, int(fov * level), int(fov * level * self.viewport_height / self.viewport_width),
+                            level, nl, self._motion, self.PREFETCH_S)
+        self._motion = (0.6 * self._motion[0], 0.6 * self._motion[1])
 
     def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
         """True RGB uint8 output."""

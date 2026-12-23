@@ -30,7 +30,7 @@ LAT = 2.5           # um, lattice of proposals
 PAD = 18.0          # um, proposals outside the chunk that can still influence its cells
 
 
-@njit(cache=True, nogil=True, fastmath=True, inline="always")
+@njit(cache=True, nogil=True, fastmath=True)
 def fld(F, k, gx, gy):
     """Bilinear field value at grid position (gx, gy) of a chunk."""
     i = int(gx)

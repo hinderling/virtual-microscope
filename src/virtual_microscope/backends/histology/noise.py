@@ -80,7 +80,7 @@ def streak_bank() -> np.ndarray:
     return out
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True)
 def rnd(ix, iy, s):
     """Uniform random number in [0, 1) that depends only on three integers."""
     h = (ix * 374761393 + iy * 668265263 + s * 1442695041) & 0xFFFFFFFF
@@ -90,7 +90,7 @@ def rnd(ix, iy, s):
     return h * (1.0 / 4294967296.0)
 
 
-@njit(cache=True, nogil=True, fastmath=True, inline="always")
+@njit(cache=True, nogil=True, fastmath=True)
 def smp(tex, k, x, y):
     """Bilinear sample of periodic texture ``k`` at texel position (x, y)."""
     fx = np.floor(x)
@@ -122,7 +122,7 @@ def streak(bank, x, y, theta):
     return (a * (1 - w) + b * w) / np.sqrt(1.0 - 0.9 * w * (1 - w))
 
 
-@njit(cache=True, nogil=True, fastmath=True, inline="always")
+@njit(cache=True, nogil=True, fastmath=True)
 def sstep(a, b, x):
     """Smooth 0 -> 1 ramp between a and b."""
     t = (x - a) / (b - a)
@@ -130,7 +130,7 @@ def sstep(a, b, x):
     return t * t * (3.0 - 2.0 * t)
 
 
-@njit(cache=True, nogil=True, fastmath=True, inline="always")
+@njit(cache=True, nogil=True, fastmath=True)
 def smax(a, b, k):
     """Smooth maximum: rounds the crease where two surfaces meet over a width ~k."""
     h = k - abs(a - b)
