@@ -381,7 +381,7 @@ class CleavageFurrowSim(SimBase):
                 # One cell is already in metaphase when the shutter opens
                 if self._round_prog[i] > 0.45:
                     self._round_prog[i] = 1.0
-                    self._meta_age[i] = 0.35 * self._meta_dur[i]
+                    self._meta_age[i] = (0.55 + 0.40 * ((0.618 * i) % 1.0)) * self._meta_dur[i]
                 self._nebd_age[i] = max(0.0, self._round_prog[i] - self._NEBD) * self._ROUNDING_DUR + self._meta_age[i]
             elif ph in (self.PHASE_INGRESSION, self.PHASE_ABSCISSION):
                 closed = self._ring_initial_frac * self._R_equator[i] - self._ring_radius[i]
@@ -1390,8 +1390,11 @@ class CleavageFurrowSim(SimBase):
         og.stamp_lines(specks, scene["flat"], edge, pts[:below], par[:below], taper, 0.35)
         og.stamp_lines(specks, own, edge, pts[below:], par[below:], no_beads, 1.0)
         og.stamp_dots(specks, own, edge, knots)
-        bright, absorbing = self._litter.dots(
-            origin_x, origin_y, W / scale, H / scale, scale, focus, 0.5 * relative_blur + 0.06)
+        # Debris sits well above the layer, where even weak objectives lose focus
+        haze = 0.5 * relative_blur + 0.13
+        pts, par = self._litter.fibres(origin_x, origin_y, scale, focus, haze)
+        og.stamp_lines(specks, own, edge, pts, par, no_beads, 1.0)
+        bright, absorbing = self._litter.dots(origin_x, origin_y, W / scale, H / scale, scale, focus, haze)
         bright[:, 3] *= 0.42
         og.stamp_dots(specks, own, edge, bright)
         absorbing[:, 3] *= 0.5

@@ -39,7 +39,8 @@ class Litter:
         # Every particle is a cluster of unequal grains, seldom a sphere
         m = self.MAX_GRAINS
         size = np.clip(rng.lognormal(math.log(0.62), 0.50, n), 0.30, 2.3)
-        size[self.adrift] = np.clip(1.9 * size[self.adrift], 0.9, 3.4)    # small ones are lost in the blur
+        # Of what floats, only the larger bits are noticeable: small ones are lost in the blur
+        size[self.adrift] = np.clip(2.6 * size[self.adrift], 1.3, 5.0)
         count = np.where(size > 0.8, rng.integers(2, m + 1, n), rng.integers(1, 3, n))
         self.grain = np.zeros((n, m, 4))          # dx, dy, radius, optical path
         self.grain[..., 0:2] = rng.normal(0.0, 0.95, (n, m, 2)) * size[:, None, None]
@@ -48,6 +49,18 @@ class Litter:
         self.grain[..., 3] = rng.uniform(0.35, 1.0, n)[:, None] * (np.arange(m) < count[:, None])
         self.dark = rng.random(n) < 0.35          # pigmented / dense debris also absorbs
         self.spin = rng.uniform(0.0, 2.0 * math.pi, n)
+        # Lint: a few long textile fibres settled somewhere above the layer
+        m = int(rng.poisson(1.1 * area / 512.0 ** 2))
+        s = np.linspace(-0.5, 0.5, 5)
+        a, bend = rng.uniform(0.0, 2.0 * math.pi, m), rng.normal(0.0, 0.9, (m, 2))
+        heading = a[:, None] + bend[:, :1] * s + bend[:, 1:] * np.sin(5.0 * s)
+        length = rng.uniform(70.0, 190.0, m)[:, None]
+        self.lint = np.stack([
+            rng.uniform(0.0, self.world, m)[:, None] + length * (np.cumsum(np.cos(heading), 1) - 2.5 * np.cos(a)[:, None]) / 5.0,
+            rng.uniform(0.0, self.world, m)[:, None] + length * (np.cumsum(np.sin(heading), 1) - 2.5 * np.sin(a)[:, None]) / 5.0,
+        ], -1)
+        self.lint_z = rng.uniform(5.0, 14.0, m)
+        self.lint_width = rng.uniform(0.7, 1.5, m)
 
     def step(self, dt: float, flow: float, move) -> None:
         """``move(x, y)`` returns the displacement of the cell layer at the given points."""
@@ -66,6 +79,13 @@ class Litter:
         span = self.world + 2 * MARGIN
         self.x[a] = (self.x[a] + MARGIN) % span - MARGIN
         self.y[a] = (self.y[a] + MARGIN) % span - MARGIN
+
+    def fibres(self, ox: float, oy: float, scale: float, focus: float, blur_per_um: float) -> tuple[np.ndarray, np.ndarray]:
+        """Polylines and ``(half width, optical path, -1)`` of the lint, in output pixels."""
+        wide = np.hypot(self.lint_width, blur_per_um * np.abs(self.lint_z - focus))
+        path = 0.30 * (self.lint_width / wide) ** 0.8
+        pts = ((self.lint - (ox, oy)) * scale).astype(np.float32)
+        return np.ascontiguousarray(pts), np.column_stack([wide * scale, path, np.full(len(wide), -1.0)]).astype(np.float32)
 
     def dots(self, ox: float, oy: float, fov_w: float, fov_h: float, scale: float, focus: float,
              blur_per_um: float) -> tuple[np.ndarray, np.ndarray]:
@@ -138,7 +158,6 @@ def dust_map(shape: tuple[int, int], seed: int, objective: int) -> np.ndarray:
     """
     h, w = shape
     out = np.ones((h, w), np.float32)
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     unit = w / 512.0
     for sub, n, radius, depth in ((0, 8, (2.4, 6.5), (0.025, 0.075)), (1 + int(objective), 3, (13.0, 30.0), (0.012, 0.026))):
         rng = np.random.default_rng((int(seed) & 0x7FFFFFFF, 4001, sub))
@@ -146,11 +165,14 @@ def dust_map(shape: tuple[int, int], seed: int, objective: int) -> np.ndarray:
             cx, cy = rng.uniform(0.03, 0.97, 2) * (w, h)
             r, amp = rng.uniform(*radius) * unit, rng.uniform(*depth)
             ang, squash = rng.uniform(0.0, math.pi), rng.uniform(0.7, 1.0)
-            dx, dy = xx - cx, yy - cy
+            x0, y0 = max(0, int(cx - 2.4 * r)), max(0, int(cy - 2.4 * r))
+            part = out[y0:int(cy + 2.4 * r) + 1, x0:int(cx + 2.4 * r) + 1]
+            dy, dx = np.ogrid[:part.shape[0], :part.shape[1]]
+            dx, dy = dx + x0 - cx, dy + y0 - cy
             u, v = dx * math.cos(ang) + dy * math.sin(ang), (dy * math.cos(ang) - dx * math.sin(ang)) / squash
             q = np.sqrt(u * u + v * v) / r
             # Defocused speck: soft shadow inside a faint bright ring
-            out -= amp * np.exp(-(q ** 3)) - 0.42 * amp * np.exp(-((q - 1.45) / 0.28) ** 2)
+            part -= (amp * np.exp(-(q ** 3)) - 0.42 * amp * np.exp(-((q - 1.45) / 0.28) ** 2)).astype(np.float32)
     return cv2.GaussianBlur(out, (0, 0), 0.8 * unit)
 
 
@@ -158,7 +180,7 @@ def light_field(shape: tuple[int, int], seed: int, strength: float) -> np.ndarra
     """Uneven illumination: an off-centre falloff, a slight tilt and very broad blotches."""
     h, w = shape
     rng = np.random.default_rng((int(seed) & 0x7FFFFFFF, 4002))
-    yy, xx = np.mgrid[-1:1:complex(0, h), -1:1:complex(0, w)].astype(np.float32)
+    yy, xx = np.mgrid[-1:1:33j, -1:1:33j]       # smooth enough for a coarse grid
     cx, cy = rng.uniform(-0.35, 0.35, 2)
     ang = rng.uniform(0.0, 2.0 * math.pi)
     out = 1.0 - strength * (0.62 * ((xx - cx) ** 2 + (yy - cy) ** 2) - 0.25)
@@ -166,4 +188,4 @@ def light_field(shape: tuple[int, int], seed: int, strength: float) -> np.ndarra
     for _ in range(3):
         kx, ky = rng.normal(0.0, 1.7, 2)
         out += 0.10 * strength * np.cos(kx * xx + ky * yy + rng.uniform(0.0, 6.28))
-    return out.astype(np.float32)
+    return cv2.resize(out.astype(np.float32), (w, h), interpolation=cv2.INTER_CUBIC)
