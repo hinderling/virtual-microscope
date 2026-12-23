@@ -131,7 +131,7 @@ def place_cells(cx, cy, P, F, tab, tex, NU, VA, RB):
                 want_v = b > 8.0 + 3.2 * tang and lum < -4.4 and rnd(i // 2, j // 2, seed + 10) < gob
                 if want_v:
                     cls = CL_VAC
-                    s = 0.80 + 0.42 * r5
+                    s = 0.68 + 0.58 * r5            # just refilling up to swollen
                     va = 7.4 * s * (0.62 + 0.38 * tang)
                     vb = 5.4 * s * (0.90 + 0.2 * r6)
                     ea, eb = va * 0.84, vb * 0.90

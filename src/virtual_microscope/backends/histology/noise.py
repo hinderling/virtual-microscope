@@ -95,19 +95,49 @@ def smp(tex, k, x, y):
     """Bilinear sample of periodic texture ``k`` at texel position (x, y)."""
     fx = np.floor(x)
     fy = np.floor(y)
-    ix = int(fx)
-    iy = int(fy)
-    fx = x - fx
-    fy = y - fy
-    x0 = ix & TEX_MASK
-    x1 = (ix + 1) & TEX_MASK
-    y0 = iy & TEX_MASK
-    y1 = (iy + 1) & TEX_MASK
+    x0 = int(fx) & TEX_MASK
+    y0 = int(fy) & TEX_MASK
+    x1 = (x0 + 1) & TEX_MASK
+    y1 = (y0 + 1) & TEX_MASK
+    u = np.float32(x - fx)
+    v = np.float32(y - fy)
     a = tex[k, y0, x0]
     c = tex[k, y1, x0]
-    a += (tex[k, y0, x1] - a) * fx
-    c += (tex[k, y1, x1] - c) * fx
-    return a + (c - a) * fy
+    a += (tex[k, y0, x1] - a) * u
+    c += (tex[k, y1, x1] - c) * u
+    return a + (c - a) * v
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def smp_row(tex, k, x0, dx, y, out):
+    """``out[i] = smp(tex, k, x0 + i * dx, y)``: a whole pixel row at a fraction of the price."""
+    fy = np.floor(y)
+    y0 = int(fy) & TEX_MASK
+    y1 = (y0 + 1) & TEX_MASK
+    fy = y - fy
+    for i in range(len(out)):
+        x = x0 + i * dx
+        fx = np.floor(x)
+        a0 = int(fx) & TEX_MASK
+        a1 = (a0 + 1) & TEX_MASK
+        fx = x - fx
+        a = tex[k, y0, a0] + (tex[k, y0, a1] - tex[k, y0, a0]) * fx
+        c = tex[k, y1, a0] + (tex[k, y1, a1] - tex[k, y1, a0]) * fx
+        out[i] = a + (c - a) * fy
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def angle(y, x):
+    """``arctan2(y, x)`` to 0.0005 rad, several times faster than the library: enough to orient a texture."""
+    ax, ay = abs(x), abs(y)
+    a = (ay if ay < ax else ax) / ((ax if ax > ay else ay) + 1e-12)
+    s = a * a
+    r = ((-0.0464964749 * s + 0.15931422) * s - 0.327622764) * s * a + a
+    if ay > ax:
+        r = 0.5 * np.pi - r
+    if x < 0.0:
+        r = np.pi - r
+    return -r if y < 0.0 else r
 
 
 @njit(cache=True, nogil=True, fastmath=True)
@@ -116,8 +146,8 @@ def streak(bank, x, y, theta):
     t = theta * (N_DIR / np.pi)
     k = int(np.floor(t))
     w = t - k
-    a = smp(bank, k % N_DIR, x, y)
-    b = smp(bank, (k + 1) % N_DIR, x, y)
+    a = smp(bank, k & (N_DIR - 1), x, y)
+    b = smp(bank, (k + 1) & (N_DIR - 1), x, y)
     # the two layers are only partly alike; keep the contrast constant while one hands over to the other
     return (a * (1 - w) + b * w) / np.sqrt(1.0 - 0.9 * w * (1 - w))
 

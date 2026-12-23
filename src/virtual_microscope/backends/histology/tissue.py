@@ -33,10 +33,13 @@ CHUNK = 128.0       # um, side of one scene chunk
 GRID = 2.0          # um, spacing of the field nodes
 MARGIN = 24.0       # um, overlap computed around a chunk
 NG = int((CHUNK + 2 * MARGIN) / GRID) + 1
+BLOCK = 16          # nodes, side of the patches in which the fields are computed; neighbouring chunks share them
+VES_REACH = 110.0   # um, a vessel whose centre is farther away has no influence on a node
 
-# field planes
-(F_B, F_BZ, F_GX, F_GY, F_TANG, F_H, F_C2, F_S2, F_FAT, F_EDGE, F_VD, F_VW, F_VT, F_D, F_FOLL, F_TUM, F_LUM, F_WM,
- F_VH, F_BASE, F_VGX, F_VGY, F_FOLD, F_N) = range(24)
+# field planes; those before F_RAW are plain functions of the position, the others are derived from their slopes
+(F_B, F_BZ, F_GX, F_GY, F_H, F_FAT, F_EDGE, F_VD, F_VW, F_VT, F_D, F_FOLL, F_TUM, F_LUM, F_WM, F_VH, F_BASE, F_FOLD,
+ F_HM, F_THICK, F_LOOSE, F_CLEFT, F_Q0, F_Q1, F_Q2, F_TANG, F_C2, F_S2, F_VGX, F_VGY, F_N) = range(31)
+F_RAW = F_TANG
 
 VES_CAP, VES_VENULE, VES_ARTERIOLE, VES_LYMPH, VES_NERVE = range(5)
 
@@ -56,7 +59,7 @@ def build_table(seed: int) -> np.ndarray:
         return amp * out
 
     # only long waves here: every position in the mucosa is measured from this line, so a kink would be
-    # carried all the way up to the surface. The small undulations of the muscle are added in compute_fields.
+    # carried all the way up to the surface. The small undulations of the muscle are added in compute_block.
     tilt = 0.64 + 0.38 * np.cos(np.pi * (x + 330 + rng.uniform(-70, 70)) / 950.0)
     ymm = 300.0 + wave(1900, 55, 3)
     ymm -= np.interp(0.0, x, ymm) - 300.0
@@ -95,6 +98,9 @@ def frame(x, y, tab):
     return h, u, v, a, nrm, sl * nrm
 
 
+_NEAR_FIRST = (0, 1, -1, 2)
+
+
 @njit(cache=True, nogil=True, fastmath=True)
 def crypt_field(u, v, d, P, tex):
     """Signed distance (um, positive outside) to the basement membrane of the nearest crypt, in tissue space.
@@ -117,24 +123,37 @@ def crypt_field(u, v, d, P, tex):
     bh = 0.5
     bbase = 0.0
     jit = 0.17 + 0.06 * g
-    for j in range(j0 - 1, j0 + 3):
+    lean = 3.0 + 3.0 * g
+    # a crypt this much nearer than its axis is as near as it can get (widest calibre, splitting, longest oval)
+    slim = 1.0 / (1.16 + 0.10 * g)
+    wide = 1.22 * R0 + 2.0
+    split = 0.12 + 0.16 * g
+    # the lattice cell around the point first, so that most of the others can be ruled out at a glance
+    for jo in _NEAR_FIRST:
+        j = j0 + jo
         i0 = int(np.floor(uu / S - 0.5 * (j & 1)))
-        for i in range(i0 - 1, i0 + 3):
+        for io in _NEAR_FIRST:
+            i = i0 + io
             r1 = rnd(i, j, seed + 1)
             if rnd(i, j, seed + 9) < 0.025:
                 continue
             r2 = rnd(i, j, seed + 2)
+            du = uu - (i + 0.5 * (j & 1) + jit * (2 * r1 - 1)) * S
+            dv = vv - (j + jit * (2 * r2 - 1)) * rs
+            r6 = rnd(i, j, seed + 6)
+            # only the two nearest crypts matter
+            if (np.sqrt(du * du + dv * dv) - 1.42 * lean) * slim - wide * (1.62 if r6 < split else 1.0) > second:
+                continue
             r3 = rnd(i, j, seed + 3)
             r4 = rnd(i, j, seed + 4)
             r5 = rnd(i, j, seed + 5)
-            ax = (i + 0.5 * (j & 1) + jit * (2 * r1 - 1)) * S + (3 + 3 * g) * np.sin(d / 61.0 + 6.28 * r3)
-            ay = (j + jit * (2 * r2 - 1)) * rs + (3 + 3 * g) * np.sin(d / 73.0 + 6.28 * r4)
-            du = uu - ax
-            dv = vv - ay
+            du -= lean * np.sin(d / 61.0 + 6.28 * r3)
+            dv -= lean * np.sin(d / 73.0 + 6.28 * r4)
             if du * du + dv * dv > (1.7 * S) ** 2:
                 continue
             base = 6.0 + 20.0 * r3 * r3
-            R = R0 * (0.86 + 0.26 * r4 + 0.10 * np.exp(-((d - base - 28.0) / 34.0) ** 2))
+            # some crypts are slender, others wide, and none is a tube of constant width; at most 1.22 R0, see `wide`
+            R = R0 * (0.78 + 0.31 * r4 + 0.08 * np.exp(-((d - base - 28.0) / 34.0) ** 2) + 0.05 * np.sin(d / 37.0 + 6.28 * r5))
             # oval cross-section with its own long axis
             c2 = np.cos(3.14 * r5)
             s2 = np.sin(3.14 * r5)
@@ -146,8 +165,6 @@ def crypt_field(u, v, d, P, tex):
             dz = d - (base + R)
             if dz > 0:
                 dz = 0.0
-            r6 = rnd(i, j, seed + 6)
-            split = 0.12 + 0.16 * g
             if r6 < split:
                 # crypt fission: the base is already two, the neck still one
                 hs = base + 90.0 + 130.0 * rnd(i, j, seed + 7)
@@ -378,6 +395,13 @@ def fat_field(x, y, h, P, tex):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
+def fat_warp(x, y, tex):
+    """Slow noise that shears the lattice of the adipocytes."""
+    return (x + 6.0 * smp(tex, BLOB, x * 0.19, y * 0.19) + 0.8 * smp(tex, BLOB, x * 0.5 + 50, y * 0.5),
+            y + 6.0 * smp(tex, BLOB, x * 0.19 + 91, y * 0.19 + 33) + 0.8 * smp(tex, BLOB, x * 0.5, y * 0.5 + 70))
+
+
+@njit(cache=True, nogil=True, fastmath=True)
 def fat_cell(x, y, seed, tex):
     """Adipocytes as a foam: (distance to the membrane, to the third cell, membrane normal, cell centre,
     centre of the neighbour).
@@ -385,8 +409,7 @@ def fat_cell(x, y, seed, tex):
     A power diagram on a jittered lattice, sheared by slow noise so that no membrane is a straight line.
     """
     S = 56.0
-    xw = x + 6.0 * smp(tex, BLOB, x * 0.19, y * 0.19) + 0.8 * smp(tex, BLOB, x * 0.5 + 50, y * 0.5)
-    yw = y + 6.0 * smp(tex, BLOB, x * 0.19 + 91, y * 0.19 + 33) + 0.8 * smp(tex, BLOB, x * 0.5, y * 0.5 + 70)
+    xw, yw = fat_warp(x, y, tex)
     i0 = int(np.floor(xw / S))
     j0 = int(np.floor(yw / S))
     d1 = d2 = d3 = 1e9
@@ -418,6 +441,12 @@ def in_fat(xc, yc, P, tab, tex):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
+def fat_shoulder(x, y, fd, f3, tex):
+    """Distance to the membrane where a fat cell bulges into the collagen: its corners are rounded off."""
+    return -smax(-fd, -f3, 22.0) - 0.6 + 0.5 * smp(tex, BLOB, x * 0.5, y * 0.5)
+
+
+@njit(cache=True, nogil=True, fastmath=True)
 def fat_at(x, y, P, tab, tex):
     """(is this inside an adipocyte, distance to its membrane, distance to the third cell, membrane normal).
 
@@ -427,10 +456,94 @@ def fat_at(x, y, P, tab, tex):
     if not in_fat(xc, yc, P, tab, tex):
         return False, 0.0, 0.0, 0.0, 0.0
     if fd < 14.0 and f3 < 32.0 and not in_fat(xn, yn, P, tab, tex):
-        fd = -smax(-fd, -f3, 22.0) - 0.6 + 0.5 * smp(tex, BLOB, x * 0.5, y * 0.5)
+        fd = fat_shoulder(x, y, fd, f3, tex)
         if fd < 0.0:
             return False, 0.0, 0.0, 0.0, 0.0
     return True, fd, f3, nx, ny
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def fat_sites(x0, y0, x1, y1, P, tab, tex):
+    """Adipocyte lattice of a box, worked out once for all its pixels.
+
+    Returns (table[j, i] = centre x, y, size bonus, 1 if it holds a fat cell; index of the first column; first row).
+    """
+    S = 56.0
+    seed = int(P[P_SEED])
+    ia, ja = int(np.floor((x0 - 40.0) / S)) - 2, int(np.floor((y0 - 40.0) / S)) - 2
+    ib, jb = int(np.floor((x1 + 40.0) / S)) + 3, int(np.floor((y1 + 40.0) / S)) + 3
+    t = np.zeros((jb - ja, ib - ia, 4))
+    for j in range(ja, jb):
+        for i in range(ia, ib):
+            q = t[j - ja, i - ia]
+            q[0] = (i + 0.5 + 0.8 * (rnd(i, j, seed + 71) - 0.5)) * S
+            q[1] = (j + 0.5 + 0.8 * (rnd(i, j, seed + 72) - 0.5)) * S
+            q[2] = 900.0 * rnd(i, j, seed + 73)
+            q[3] = 1.0 if in_fat(q[0], q[1], P, tab, tex) else 0.0
+    return t, ia, ja
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def fat_shortlist(x, y, r, t, ia, ja, tex, out):
+    """Adipocytes that can be among the three nearest anywhere within ``r`` um of (x, y): fills ``out[n, 4]``.
+
+    Returns their number, 0 if none of them is a fat cell.
+    """
+    S = 56.0
+    xw, yw = fat_warp(x, y, tex)
+    r *= 3.0                                 # the warp stretches distances, at most by this much
+    i0 = int(np.floor(xw / S)) - ia
+    j0 = int(np.floor(yw / S)) - ja
+    m, n = t.shape[0], t.shape[1]
+    d1 = d2 = d3 = 1e9                       # upper bounds of the three smallest distances
+    for j in range(max(0, j0 - 2), min(m, j0 + 3)):
+        for i in range(max(0, i0 - 2), min(n, i0 + 3)):
+            e = np.sqrt((xw - t[j, i, 0]) ** 2 + (yw - t[j, i, 1]) ** 2)
+            d = (e + r) ** 2 - t[j, i, 2]
+            if d < d1:
+                d1, d2, d3 = d, d1, d2
+            elif d < d2:
+                d2, d3 = d, d2
+            elif d < d3:
+                d3 = d
+    k = 0
+    any_fat = False
+    for j in range(max(0, j0 - 2), min(m, j0 + 3)):
+        for i in range(max(0, i0 - 2), min(n, i0 + 3)):
+            e = np.sqrt((xw - t[j, i, 0]) ** 2 + (yw - t[j, i, 1]) ** 2)
+            e = e - r if e > r else 0.0
+            if e * e - t[j, i, 2] <= d3:
+                out[k, 0], out[k, 1], out[k, 2], out[k, 3] = t[j, i, 0], t[j, i, 1], t[j, i, 2], t[j, i, 3]
+                any_fat = any_fat or t[j, i, 3] > 0.0
+                k += 1
+    return k if any_fat else 0
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def fat_near(x, y, c, n, tex):
+    """The same as :func:`fat_at` without the normal, from the ``n`` cells of :func:`fat_shortlist`."""
+    xw, yw = fat_warp(x, y, tex)
+    d1 = d2 = d3 = 1e9
+    x1 = y1 = x2 = y2 = f1 = f2 = 0.0
+    for k in range(n):
+        px, py = c[k, 0], c[k, 1]
+        d = (xw - px) ** 2 + (yw - py) ** 2 - c[k, 2]
+        if d < d1:
+            d3 = d2
+            d2, x2, y2, f2 = d1, x1, y1, f1
+            d1, x1, y1, f1 = d, px, py, c[k, 3]
+        elif d < d2:
+            d3 = d2
+            d2, x2, y2, f2 = d, px, py, c[k, 3]
+        elif d < d3:
+            d3 = d
+    if f1 == 0.0:
+        return False, 0.0, 0.0
+    e = np.sqrt((x2 - x1) ** 2 + (y2 - y1) ** 2) + 1e-6
+    fd, f3 = (d2 - d1) / (2 * e), (d3 - d1) / (2 * e)
+    if fd < 14.0 and f3 < 32.0 and f2 == 0.0:
+        fd = fat_shoulder(x, y, fd, f3, tex)
+    return fd >= 0.0, fd, f3
 
 
 @njit(cache=True, nogil=True, fastmath=True)
@@ -468,15 +581,65 @@ def fold_field(x, y, P, tex):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def compute_fields(cx, cy, P, tab, tex, ves, nves, F):
-    """Fill the field planes of chunk (cx, cy) on a 2 um grid that includes the margin."""
-    X0 = cx * CHUNK - MARGIN
-    Y0 = cy * CHUNK - MARGIN
+def fold_within(x, y, r, P):
+    """False if no fold can come closer than 15 um to the disc of radius r around (x, y)."""
+    seed = int(P[P_SEED]) + 900
+    S = 620.0
+    i0 = int(np.floor(x / S))
+    j0 = int(np.floor(y / S))
+    for j in range(j0 - 1, j0 + 2):
+        for i in range(i0 - 1, i0 + 2):
+            if rnd(i, j, seed) > 0.62:
+                continue
+            L = 60.0 + 150.0 * rnd(i, j, seed + 3)
+            t = 1.57 + 1.5 * (rnd(i, j, seed + 4) - 0.5)
+            dx = x - (i + rnd(i, j, seed + 1)) * S
+            dy = y - (j + rnd(i, j, seed + 2)) * S
+            p = abs(dx * np.cos(t) + dy * np.sin(t)) - L
+            q = abs(-dx * np.sin(t) + dy * np.cos(t)) - 65.0       # room for its bends and its width
+            if p < r + 15.0 and q < r + 15.0:
+                return True
+    return False
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def section_thickness(x, y, P, tex):
+    """Relative thickness of the section: slow waves, and the chatter of the vibrating knife here and there."""
+    n1 = smp(tex, BLOB, x * 0.042 + 210, y * 0.042)
+    a = 1.0 + 0.055 * n1 + 0.030 * smp(tex, BLOB, x * 0.17, y * 0.17 + 120)
+    kc, ks = knife_direction(P)
+    p = (x - P[P_HX]) * kc + (y - P[P_HY]) * ks
+    return a + 0.040 * sstep(0.2, 1.4, n1) * np.sin(p * 0.115 + 1.2 * smp(tex, BLOB, x * 0.03, y * 0.03))
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def knife_direction(P):
+    """Unit vector in which the knife travelled."""
+    a = -0.42 + 0.5 * rnd(1, 2, int(P[P_SEED]) + 77)
+    return np.cos(a), np.sin(a)
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def sheet_direction(k, seed):
+    """Unit vector of the main direction of collagen sheet k."""
+    a = 0.10 + 0.42 * (k - 1) + 0.35 * (rnd(k, 5, seed) - 0.5)
+    return np.cos(a), np.sin(a)
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def compute_block(bx, by, P, tab, tex, ves, nves, F):
+    """Raw field planes ``F[F_RAW, BLOCK, BLOCK]`` on the 2 um nodes of block (bx, by).
+
+    ves: all vessels whose centre is within VES_REACH of the block, more do no harm.
+    """
     dzz = 2.0
-    for j in range(NG):
-        y = Y0 + j * GRID
-        for i in range(NG):
-            x = X0 + i * GRID
+    seed = int(P[P_SEED])
+    half = 0.5 * BLOCK * GRID
+    folded = fold_within(bx * BLOCK * GRID + half, by * BLOCK * GRID + half, 1.42 * half, P)
+    for j in range(BLOCK):
+        y = (by * BLOCK + j) * GRID
+        for i in range(BLOCK):
+            x = (bx * BLOCK + i) * GRID
             b, lum, h, d, base, tum, hs, tx, ty, a = epithelium(x, y, 0.0, P, tab, tex)
             b2 = epithelium(x, y, dzz, P, tab, tex)[0] if b > -8.0 and lum < 8.0 else b
             F[F_B, j, i] = b
@@ -489,11 +652,27 @@ def compute_fields(cx, cy, P, tab, tex, ves, nves, F):
             F[F_VH, j, i] = hs
             F[F_EDGE, j, i] = edge_distance(x, y, h, P, tex)
             F[F_FAT, j, i] = fat_field(x, y, h, P, tex)
-            F[F_FOLD, j, i] = fold_field(x, y, P, tex)
+            F[F_FOLD, j, i] = fold_field(x, y, P, tex) if folded else -50.0
             wm = MM_HALF * (1.0 + 0.22 * smp(tex, BLOB, x * 0.12, y * 0.12)) / max(np.cos(a), 0.4)
             F[F_WM, j, i] = wm
             r = np.sqrt((x - P[P_FOLX]) ** 2 + (1.15 * (y - P[P_FOLY])) ** 2)
             F[F_FOLL, j, i] = P[P_FOLR] - r + 14 * smp(tex, BLOB, x * 0.12, y * 0.12)
+            # everything that varies over many cells is cheaper here than pixel by pixel
+            F[F_HM, j, i] = h + 5.0 * smp(tex, BLOB, x * 0.22, y * 0.22)
+            F[F_THICK, j, i] = section_thickness(x, y, P, tex)
+            F[F_LOOSE, j, i] = smp(tex, BLOB, x * 0.11 + 55, y * 0.17)
+            F[F_CLEFT, j, i] = smp(tex, BLOB, x * 0.16 + 60, y * 0.16 + 13)
+            for k in range(3):
+                # collagen: coordinate across the wavy, crimped bundles of sheet k
+                q = 0.0
+                if h < 60.0:
+                    c, s = sheet_direction(k, seed)
+                    p = x * c + y * s + 60.0 * k
+                    q = -x * s + y * c
+                    q += 24.0 * smp(tex, BLOB, x * 0.035 + 71 * k, y * 0.035) + 3.6 * smp(tex, BLOB, x * 0.15, y * 0.15 + 37 * k)
+                    ph = 1.6 * smp(tex, BLOB, p * 0.13 + 19 * k, q * 0.20)
+                    q += (1.5 + 0.7 * smp(tex, BLOB, x * 0.11 + 5, y * 0.11 + 30 * k)) * np.sin(p * 0.21 + ph)
+                F[F_Q0 + k, j, i] = q
             # nearest vessel
             vd = 60.0
             vk = -1
@@ -522,6 +701,13 @@ def compute_fields(cx, cy, P, tab, tex, ves, nves, F):
             # layer tangent, replaced below where something bends the fibres
             F[F_GX, j, i] = tx
             F[F_GY, j, i] = ty
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def finish_fields(cx, cy, P, tex, F):
+    """Slopes, tangency and fibre directions of chunk (cx, cy), once its raw planes are filled in."""
+    X0 = cx * CHUNK - MARGIN
+    Y0 = cy * CHUNK - MARGIN
     for j in range(NG):
         jm = j - 1 if j > 0 else 0
         jp = j + 1 if j < NG - 1 else j

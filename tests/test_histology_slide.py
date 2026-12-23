@@ -58,6 +58,54 @@ def test_stage_moves_the_tissue_and_nothing_else(normal):
     assert np.abs(a - b).mean() > 15.0
 
 
+def _pan(sim, *stops, frames=9):
+    """Drive the stage from stop to stop, taking a picture at every step."""
+    for a, b in zip(stops, stops[1:]):
+        for t in np.linspace(0, 1, frames)[1:]:
+            sim.camera_offset = np.array(a) + t * (np.array(b) - np.array(a))
+            sim.snap_frame()
+
+
+@pytest.mark.parametrize("obj", [10, 20, 40, 100])
+def test_view_does_not_depend_on_the_way_to_it(obj):
+    f = 5120.0 / obj                                       # field of view, um
+    goal = (0.90 * f + 0.37, 0.70 * f + 0.61)
+    ways = {
+        "jump": [goal],
+        "straight": [(0.0, 0.0), goal],
+        "round the corner and back": [(0.0, 0.0), (1.6 * f, 0.1 * f), (1.2 * f, 1.3 * f), goal],
+    }
+    seen = {}
+    for name, stops in ways.items():
+        sim = create_sim(seed=23)
+        sim.current_objectiv = obj
+        sim.focal_plane = 0.7
+        if name != "jump":
+            # interrupt the work done ahead at another point on every way
+            sim.FRAME_S = (0.018, 0.018) if name == "straight" else (0.030, 0.030)
+            _pan(sim, *stops)
+        seen[name] = _clean(sim, xy=goal)
+    assert np.array_equal(seen["jump"], seen["straight"])
+    assert np.array_equal(seen["jump"], seen["round the corner and back"])
+
+
+def test_tiles_are_ready_before_the_stage_reaches_them():
+    sim = create_sim(seed=23)
+    sim.FRAME_S = (10.0, 10.0)                             # a computer that is never short of time
+    sim.snap_frame()
+    for i in range(1, 4):
+        sim.camera_offset = np.array([12.0 * i, 3.0 * i])
+        sim.snap_frame()
+    level, nl = sim._level()
+    drawn = set(sim.slide._tiles)
+    for i in range(4, 10):
+        sim.camera_offset = np.array([12.0 * i, 3.0 * i])
+        x0, y0, fov = sim._view()
+        n = int(fov * level)
+        sim.slide.density(x0, y0, n, n, level, nl)
+        assert set(sim.slide._tiles) == drawn
+
+
 def test_slow_stage_and_slow_focus_move_the_picture_smoothly(normal):
     f = [_clean(normal, xy=(0.02 * i, 0), obj=100, z=0.0) for i in range(12)]
     steps = [np.abs(q - p).mean() for p, q in zip(f, f[1:])]

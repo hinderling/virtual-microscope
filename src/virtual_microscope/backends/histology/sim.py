@@ -18,6 +18,8 @@ separation). All three come from the same stain densities, and so do the ground-
 
 from __future__ import annotations
 
+import time
+
 import cv2
 import numpy as np
 
@@ -70,7 +72,8 @@ class HistologySim(SimBase):
 
     # blur (camera px per um of defocus) once an object is out of the depth of field
     _FOCUS_SLOPE = {10: 0.42, 20: 0.85, 40: 1.5, 100: 3.4}
-    PREFETCH_S = 0.008
+    # CPU time (s) that a frame may take including the work done ahead, while the stage moves and while it rests
+    FRAME_S = (0.034, 0.020)
 
     def __init__(
         self,
@@ -124,7 +127,8 @@ class HistologySim(SimBase):
         self._noise: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
         self._od_cache: tuple | None = None
         self._pic_cache: dict[int, tuple] = {}
-        self._last_corner: np.ndarray | None = None
+        self._last_place: tuple[int, np.ndarray] | None = None
+        self._frame_start = 0.0
         self._motion = (0.0, 0.0)
         self._world: dict | None = None
 
@@ -166,50 +170,50 @@ class HistologySim(SimBase):
 
     # ── stain density of the view ─────────────────────────────────────────
 
-    def _layers(self) -> tuple[np.ndarray, float, float, float]:
-        """Density layers at camera resolution, float32 ``(nl, h, w, 3)``, with corner and pixel size (um)."""
+    def _layers(self) -> tuple[np.ndarray, int]:
+        """Depth layers of the view at tile resolution, uint16 ``(nl, h, w, 3)`` with a border of ``pad`` pixels."""
         x0, y0, fov = self._view()
         level, nl = self._level()
-        W, H = self.viewport_width, self.viewport_height
-        q = fov / W
-        s = q * level                                          # rendered pixels per camera pixel
-        w, h = int(round(W * s)), int(round(H * s))
-        out = np.empty((nl, H, W, 3), np.float32)
-        if w > W:
-            raw = self.slide.density(x0, y0, w, h, level, nl)
-            pics = [cv2.resize(a, (W, H), interpolation=cv2.INTER_AREA) for a in raw]
-        else:
-            # place the picture to a fraction of a pixel, so that a slowly driven stage glides instead of stepping
-            px, py = int(np.floor(x0 * level)) - 2, int(np.floor(y0 * level)) - 2
-            raw = self.slide.density(px / level, py / level, w + 6, h + 6, level, nl)
-            fx, fy = x0 * level - px, y0 * level - py
-            i, j = int(round(fx)), int(round(fy))
-            if abs(s - 1.0) < 1e-6 and max(abs(fx - i), abs(fy - j)) < 0.02:
-                pics = [a[j:j + H, i:i + W] for a in raw]
-            else:
-                m = np.array([[s, 0.0, 0.5 * s - 0.5 + fx], [0.0, s, 0.5 * s - 0.5 + fy]])
-                pics = [cv2.warpAffine(a, m, (W, H), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
-                                       borderMode=cv2.BORDER_REPLICATE) for a in raw]
-        for k, a in enumerate(pics):
-            np.multiply(a, np.float32(1.0 / R.OD_SCALE), out=out[k], casting="unsafe")
-        return out, x0, y0, q
+        s = fov / self.viewport_width * level                  # tile pixels per camera pixel
+        w, h = int(round(self.viewport_width * s)), int(round(self.viewport_height * s))
+        if w > self.viewport_width:
+            return self.slide.density(x0, y0, w, h, level, nl), 0
+        pad = 4
+        x, y = np.floor(x0 * level) - pad, np.floor(y0 * level) - pad
+        return self.slide.density(x / level, y / level, w + 2 * pad, h + 2 * pad, level, nl), pad
 
-    def _defocus_layer(self, a: np.ndarray, dz: np.ndarray) -> np.ndarray:
-        """Blur one layer by its local distance ``dz`` (coarse map, um) from the focal plane."""
+    def _to_camera(self, img: np.ndarray, pad: int) -> np.ndarray:
+        """Bring a picture at tile resolution, as :meth:`_layers` cut it out, on to the pixels of the camera."""
+        W, H = self.viewport_width, self.viewport_height
+        if pad == 0:
+            return cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+        # place it to a fraction of a pixel, so that a slowly driven stage glides instead of stepping
+        x0, y0, _ = self._view()
+        level, _ = self._level()
+        img = O.shifted(img, x0 * level - np.floor(x0 * level), y0 * level - np.floor(y0 * level))
+        img = img[pad:-pad, pad:-pad]
+        return img if img.shape[:2] == (H, W) else cv2.resize(img, (W, H), interpolation=cv2.INTER_CUBIC)
+
+    def _defocus_onto(self, out: np.ndarray, a: np.ndarray, dz: np.ndarray, scale: float = 1.0) -> None:
+        """Add layer ``a`` to ``out``, blurred by its local distance ``dz`` (coarse map, um) from the focal plane.
+
+        scale: pixels of the layer per camera pixel.
+        """
         obj = self.current_objectiv
         half = 0.5 * self._dof_table.get(obj, 6.0) * (0.8 if obj >= 40 else 0.55)
         # rounded onset: nothing snaps when the focus knob is turned slowly
         s = self._FOCUS_SLOPE.get(obj, 0.5) * (np.sqrt(dz * dz + half * half) - half) * self.viewport_width / 512.0
+        s *= scale
         lo, hi = float(s.min()), float(min(s.max(), 40.0))
         lo = min(lo, hi)
         if hi < 0.25:
-            return a
-        if hi - lo < 0.30:
-            return fast_blur(a, 0.5 * (lo + hi))
-        w = np.clip((s - lo) / (hi - lo), 0, 1).astype(np.float32)
-        w = cv2.resize(w, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_LINEAR)[..., None]
-        p = fast_blur(a, lo)
-        return p + (fast_blur(a, hi) - p) * w
+            out += a
+        elif hi - lo < 0.30:
+            out += fast_blur(a, 0.5 * (lo + hi))
+        else:
+            w = np.clip((s - lo) / (hi - lo), 0, 1).astype(np.float32)
+            w = cv2.resize(w, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_LINEAR)
+            O.add_blend(out, fast_blur(a, lo), fast_blur(a, hi), w)
 
     def _density_view(self) -> tuple[np.ndarray, np.ndarray]:
         """The view as the lens sees it, focus applied: stain density ``(h, w, 3)`` and colourless dirt ``(h, w)``."""
@@ -218,14 +222,25 @@ class HistologySim(SimBase):
         key = (round(x0, 4), round(y0, 4), self.current_objectiv, round(focus, 4), self.viewport_width, self.viewport_height)
         if self._od_cache is not None and self._od_cache[0] == key:
             return self._od_cache[1:]
-        layers, x0, y0, q = self._layers()
-        nl, H, W = layers.shape[:3]
+        W, H = self.viewport_width, self.viewport_height
+        q = fov / W
+        raw, pad = self._layers()
+        nl = len(raw)
         g = np.linspace(0, 1, 7)
         height = np.array([[O.surface_height(x0 + u * W * q, y0 + v * H * q, self.slide.tex) for u in g] for v in g])
-        od = np.zeros((H, W, 3), np.float32)
-        for k in range(nl):
-            zk = 0.0 if nl == 1 else (k - 1) * R.THICK / 3.0
-            od += self._defocus_layer(layers[k], focus - zk - height)
+        if nl == 1:
+            sharp = self._to_camera(raw[0], pad).astype(np.float32)
+            sharp *= np.float32(1.0 / R.OD_SCALE)
+            od = np.zeros_like(sharp)
+            self._defocus_onto(od, sharp, focus - height)
+        else:
+            od = np.zeros(raw.shape[1:], np.float32)
+            layer = np.empty_like(od)
+            scale = (raw.shape[2] - 2 * pad) / W
+            for k in range(nl):
+                np.multiply(raw[k], np.float32(1.0 / R.OD_SCALE), out=layer, casting="unsafe")
+                self._defocus_onto(od, layer, focus - (k - 1) * R.THICK / 3.0 - height, scale)
+            od = np.ascontiguousarray(self._to_camera(od, pad))
         spread = self._FOCUS_SLOPE.get(self.current_objectiv, 0.5) * q
         grey = np.zeros((H, W), np.float32)
         O.draw_dirt(od, grey, x0, y0, q, focus, spread, self._seed + 4000, self.slide.tex)
@@ -234,11 +249,12 @@ class HistologySim(SimBase):
         if abs(x0 + 0.5 * fov - bx) < fov + 1.5 * br and abs(y0 + 0.5 * fov - by) < fov + 1.5 * br:
             O.draw_bubble(grey, x0, y0, q, bx, by, br, focus, self.slide.tex)
         self._od_cache = (key, od, grey)
-        if self._last_corner is not None:
-            m = np.array([x0, y0]) - self._last_corner
-            if np.hypot(*m) < fov:
+        obj, here = self.current_objectiv, np.array([x0, y0])
+        if self._last_place is not None and self._last_place[0] == obj:
+            m = here - self._last_place[1]
+            if np.hypot(*m) < 0.5 * fov:
                 self._motion = (float(m[0]), float(m[1]))
-        self._last_corner = np.array([x0, y0])
+        self._last_place = (obj, here)
         return od, grey
 
     def _bubble_y(self) -> float:
@@ -251,6 +267,7 @@ class HistologySim(SimBase):
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
         """Noise-free RGB picture of the view for channel ``mode`` at the default exposure."""
+        self._frame_start = time.thread_time()
         od, grey = self._density_view()
         key = self._od_cache[0]
         hit = self._pic_cache.get(mode)
@@ -299,11 +316,13 @@ class HistologySim(SimBase):
         return out
 
     def _look_ahead(self) -> None:
-        """Use a few ms per frame to draw what the stage will show next: ahead of a moving stage first."""
+        """Spend what is left of this frame's time on what the stage will show next."""
         x0, y0, fov = self._view()
         level, nl = self._level()
+        moving = np.hypot(*self._motion) > 1e-3 * fov
+        end = self._frame_start + self.FRAME_S[0 if moving else 1]
         self.slide.prefetch(x0, y0, int(fov * level), int(fov * level * self.viewport_height / self.viewport_width),
-                            level, nl, self._motion, self.PREFETCH_S)
+                            level, nl, self._motion, 1 if moving else 2, lambda: time.thread_time() > end)
         self._motion = (0.6 * self._motion[0], 0.6 * self._motion[1])
 
     def _finalize_output(self, viewport: np.ndarray) -> np.ndarray:
@@ -316,7 +335,8 @@ class HistologySim(SimBase):
 
     def _sharp_density(self) -> np.ndarray:
         """In-focus density of the view; the rig's own optics add the defocus."""
-        return self._layers()[0].sum(0)
+        raw, pad = self._layers()
+        return self._to_camera(raw.sum(0, dtype=np.float32) / np.float32(R.OD_SCALE), pad)
 
     def _render_transmitted_fields(self) -> OpticalPathField:
         """Absorption of the dyes plus refraction and scatter of the tissue itself."""

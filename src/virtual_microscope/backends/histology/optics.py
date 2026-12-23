@@ -20,6 +20,30 @@ _EXP = np.exp(-np.arange(_EXP_N, dtype=np.float32) * (_EXP_MAX / _EXP_N)).astype
 
 
 @njit(cache=True, nogil=True, fastmath=True)
+def add_blend(out, near, far, w):
+    """``out += near + (far - near) * w`` for pictures ``(h, w, 3)`` and a weight map ``(h, w)``."""
+    n, m = w.shape
+    for y in range(n):
+        for x in range(m):
+            for k in range(3):
+                out[y, x, k] += near[y, x, k] + (far[y, x, k] - near[y, x, k]) * w[y, x]
+
+
+def shifted(img: np.ndarray, fx: float, fy: float) -> np.ndarray:
+    """Picture moved left and up by a fraction (0 .. 1) of a pixel, cubic interpolation."""
+    if max(fx, fy) < 0.01:
+        return img
+    k = []
+    for t in (fx, fy):
+        a = -0.75
+        u = 1.0 - t
+        w = [((a * (t + 1) - 5 * a) * (t + 1) + 8 * a) * (t + 1) - 4 * a, ((a + 2) * t - (a + 3)) * t * t + 1,
+             ((a + 2) * u - (a + 3)) * u * u + 1]
+        k.append(np.float32([*w, 1.0 - sum(w)]))
+    return cv2.sepFilter2D(img, -1, k[0], k[1], anchor=(1, 1), borderType=cv2.BORDER_REPLICATE)
+
+
+@njit(cache=True, nogil=True, fastmath=True)
 def develop(od, grey, vec, i0, flat, lut, out):
     """Beer-Lambert: ``od (h, w, 3 dyes)`` with ``vec (3 dyes, rgb)`` to 8-bit RGB, times the flat field.
 
