@@ -29,6 +29,14 @@ def _sim(**kw):
     return sim
 
 
+def _diastole(sim, limit=400):
+    """Step until the dish is quiet, so a trace starts just before an upstroke."""
+    for _ in range(limit):
+        if sim.get_mean_calcium() < 0.06:
+            return
+        sim.step(0.01)
+
+
 def _trace(sim, n, dt, f):
     out = []
     for _ in range(n):
@@ -49,18 +57,28 @@ def test_beats_at_the_requested_rate_with_fast_rise_and_slow_decay():
     period = np.diff(peaks) * 0.02
     assert 0.8 < period.mean() < 1.25
 
-    k = int(peaks[5])
-    rise = ca[k] - ca[k - 5]
-    fall = ca[k] - ca[k + 5]
-    assert rise > 2.0 * fall, f"transient not asymmetric (rise {rise:.3f} vs fall {fall:.3f})"
     assert ca.min() < 0.12, "calcium never returns to rest between beats"
+
+
+def test_single_cell_transient_rises_fast_and_decays_slowly():
+    """Calcium in one cell shoots up and then trickles back, as the SR refills."""
+    sim = _sim(seed=0, arrhythmia_fraction=0.0, normal_freq=1.0)
+    cell = int(sim._pacemaker_cells[0])
+    ca = _trace(sim, 500, 0.01, lambda s: float(s._state[cell, phys.CA]))
+    k = int(np.argmax(ca[100:400])) + 100
+    up = int(np.argmax(ca[k::-1] < 0.1 * ca[k]))               # frames from 10 % up to the peak
+    down = int(np.argmax(ca[k:] < 0.1 * ca[k]))                # frames from the peak back to 10 %
+    # hiPSC-CM: ~0.15-0.25 s to the peak, then a slow SERCA-driven decay
+    assert 0.05 < up * 0.01 < 0.25, f"upstroke takes {up * 10:.0f} ms"
+    assert down > 2.0 * up, f"decay ({down * 10:.0f} ms) is not slower than the rise ({up * 10:.0f} ms)"
 
 
 def test_wave_travels_across_the_dish_and_sweeps_every_coupled_cell():
     """Cells do not fire at once: the wave takes time to cross and reaches all of them."""
     sim = _sim(seed=3, arrhythmia_fraction=0.0)
     sim.step(0.5)
-    ca = _trace(sim, 110, 0.01, lambda s: s._cell_intensities.copy())
+    _diastole(sim)
+    ca = _trace(sim, 150, 0.01, lambda s: s._cell_intensities.copy())
     cm = sim._is_myocyte
     first = np.where(ca[:, cm].max(0) > 0.3, np.argmax(ca[:, cm] > 0.3, axis=0), -1)
     assert (first < 0).mean() < 0.02, "part of the coupled layer never activates"
@@ -81,7 +99,11 @@ def test_beat_to_beat_variation_without_any_jump():
     period = np.diff(peaks) * 0.02
     assert period.std() > 0.003, "beat intervals are metronomic"
     assert period.std() < 0.25 * period.mean()
-    assert np.abs(np.diff(ca)).max() < 0.1, "calcium jumps between frames"
+    # Continuity: what the dish does in a frame has to halve when the frame halves.
+    coarse = np.abs(np.diff(ca)).max()
+    fine = np.abs(np.diff(_trace(_sim(seed=5, arrhythmia_fraction=0.0), 600, 0.01,
+                                 lambda s: s.get_mean_calcium()))).max()
+    assert fine < 0.62 * coarse, f"calcium jumps between frames ({fine:.3f} vs {coarse:.3f})"
 
 
 def test_leaky_cells_show_local_waves_between_beats():
@@ -122,21 +144,35 @@ def test_contraction_shortens_sarcomeres_and_moves_the_image():
 
 
 def test_contraction_drags_the_neighbourhood_along():
-    """A contracting cell pulls the tissue around it: displacement reaches beyond its own area."""
+    """A contracting cell pulls the tissue around it: its quiet neighbours move too."""
     sim = _sim(seed=2, arrhythmia_fraction=0.0)
-    best = None
-    for _ in range(70):
-        sim.step(0.02)
+    _diastole(sim)
+    active = None
+    for _ in range(70):                       # catch the wave front, not the whole dish
+        sim.step(0.01)
         force = sim._state[:, phys.FORCE]
-        if best is None or force.max() > best:
-            best = force.max()
-            active = force > 0.4 * force.max()
+        hot = force > 0.4 * force.max() if force.max() > 0.05 else np.zeros(len(force), bool)
+        if 0.05 < hot.mean() < 0.35:
+            active = hot
             ux, uy, _ = sim._sheet.solve(force)
-            moved = np.hypot(ux, uy) > 0.25 * np.hypot(ux, uy).max()
-    lab = sim._sheet._lab
-    act_area = np.isin(lab, np.flatnonzero(active) + 1)
-    act_area = act_area[::2, ::2] | act_area[1::2, ::2] | act_area[::2, 1::2] | act_area[1::2, 1::2]
-    assert moved.mean() > 1.3 * act_area.mean(), "only the contracting cells themselves move"
+            break
+    assert active is not None, "never caught a partly contracted dish"
+
+    lab = sim._sheet._lab[::2, ::2]           # the sheet is solved on half the atlas grid
+    mag = np.hypot(ux, uy)
+    per_cell = np.array([mag[lab == c + 1].mean() if (lab == c + 1).any() else np.nan
+                         for c in range(sim.n_cells)])
+    ptr, nbr = sim._ptr, sim._nbr
+    touching = np.zeros(sim.n_cells, bool)
+    for c in np.flatnonzero(active):
+        touching[nbr[ptr[c]:ptr[c + 1]]] = True
+    ring = touching & ~active                 # quiet cells that share a border with an active one
+    far = ~touching & ~active
+    for c in np.flatnonzero(ring):            # two steps out: clearly outside the pulling patch
+        far[nbr[ptr[c]:ptr[c + 1]]] = False
+    a, r, f = (np.nanmean(per_cell[m]) for m in (active, ring, far))
+    assert r > 0.3 * a, f"quiet neighbours barely move ({r:.3f} vs {a:.3f} um)"
+    assert r > 1.5 * f, f"the pull does not fall off with distance ({r:.3f} vs {f:.3f} um)"
 
 
 def test_cells_never_overlap_or_tear_open_while_beating():
@@ -162,7 +198,9 @@ def test_behaviour_does_not_depend_on_the_step_size():
     traces = []
     for dt in (0.005, 0.05):
         sim = _sim(seed=7, arrhythmia_fraction=0.0)
-        traces.append(_trace(sim, int(round(4.0 / dt)), dt, lambda s: s.get_mean_calcium())[::int(round(0.05 / dt))])
+        every = int(round(0.05 / dt))
+        # sample at the same moments in both runs: t = 0.05, 0.10, ...
+        traces.append(_trace(sim, int(round(4.0 / dt)), dt, lambda s: s.get_mean_calcium())[every - 1::every])
     a, b = (t[: min(map(len, traces))] for t in traces)
     assert np.abs(a - b).max() < 0.06, f"step size changes the dynamics (max diff {np.abs(a - b).max():.3f})"
 
@@ -315,7 +353,10 @@ def test_every_channel_and_objective_renders_sensibly():
     core, sim = setup_cardio(seed=8)
     _stop_live_engine()
     sim.auto_step = False
-    sim.step(0.45)
+    for _ in range(300):                       # look while the layer is firing
+        sim.step(0.01)
+        if sim.get_active_fraction() > 0.4:
+            break
     for obj in ("10x", "20x", "40x", "100x"):
         core.setProperty("Objective", "Label", obj)
         for ch in ("phase-contrast", "GCaMP", "cell-junctions"):

@@ -602,8 +602,9 @@ class CardioSim(SimBase):
         opd, mag, px = self._optical_path()
         self._transmitted_engine.halo_um = _OPTICS[mag][4]
         np.maximum(opd, 0.0, out=opd)
-        dense = np.maximum(opd - 0.45, 0.0)
-        return OpticalPathField(opd=opd, absorb=0.25 * dense, scatter=1.4 * dense, scale=1.0 / px)
+        # Dense bodies (dead cells, debris) swallow and scatter light, but only so much
+        dense = np.clip(opd - 0.45, 0.0, 0.6)
+        return OpticalPathField(opd=opd, absorb=0.15 * dense, scatter=1.0 * dense, scale=1.0 / px)
 
     def _effective_modular_defocus_um(self) -> float:
         # Defocus is already part of the fields; a small remainder keeps brightfield contrast,
@@ -626,8 +627,8 @@ class CardioSim(SimBase):
     def _cell_brightness(self) -> np.ndarray:
         """GCaMP signal per cell relative to its dye load: resting level plus transient."""
         ca = np.clip(self._state[:, phys.CA] * self._drug_amplitude_mult, 0.0, 1.6)
-        bright = 0.17 + 1.2 * ca ** 1.25 / (0.32 + ca ** 1.25)
-        return np.where(self._is_myocyte, bright, 0.36)
+        bright = 0.15 + 1.0 * ca ** 1.25 / (0.32 + ca ** 1.25)
+        return np.where(self._is_myocyte, bright, 0.33)
 
     def _gcamp_photons(self) -> np.ndarray:
         """Mode 1 before the camera."""

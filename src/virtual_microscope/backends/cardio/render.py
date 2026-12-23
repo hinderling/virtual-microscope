@@ -192,9 +192,13 @@ def paint_layer(i0, i1, x0, y0, px, world, band, fine, lab, sec, dep, nuc, cells
                 # The nucleus is less dense than the contractile cytoplasm but bulges a little;
                 # only its envelope stands out as a thin line.
                 opd_v += -0.17 * inside + 0.13 * math.exp(-(nd / 0.30) ** 2) + 0.05 * inside * fine * grain
-                dens = body / 0.92 * (1.0 - 0.52 * inside)
-                dens *= 1.0 + cover * (0.13 * fine * streak - 0.16 * band * z) + 0.06 * fine * grain
-                dens += 0.18 * around * (1.0 - inside)
+                # Cytosolic dye: the cell is a wedge, thin at the rim, piled up around the
+                # nucleus, and kept out of the nucleus and the myofibrils themselves.
+                soft = _ramp(nd, -1.3, 1.5)
+                dens = body / 0.92 * (1.0 - 0.45 * soft) * (1.0 - 0.40 * math.exp(-d / 2.2))
+                dens *= 1.0 + 0.16 * lump + cover * (0.12 * fine * streak - 0.115 * band * z) \
+                    + 0.10 * fine * grain
+                dens += 0.22 * around * (1.0 - soft)
             else:
                 # Flat stromal cell: thin lamella, a few stress fibres, bulging nucleus
                 open_ = _ramp(along, -0.4, 1.6)
@@ -204,7 +208,7 @@ def paint_layer(i0, i1, x0, y0, px, world, band, fine, lab, sec, dep, nuc, cells
                 opd_v = body + 0.13 * fine * cable + 0.035 * fine * grain
                 opd_v += 0.14 * around + 0.05 * inside + 0.10 * math.exp(-(nd / 0.35) ** 2) \
                     + 0.05 * inside * fine * grain
-                dens = body / 0.75 + 0.55 * around - 0.10 * inside
+                dens = body / 0.75 * (1.0 + 0.10 * lump) + 0.5 * around - 0.10 * _ramp(nd, -1.3, 1.5)
             opd[i, j] = opd_v
             dye[i, j] = q[8] * dens if dens > 0.0 else 0.0
 

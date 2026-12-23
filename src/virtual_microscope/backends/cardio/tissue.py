@@ -609,7 +609,7 @@ def make_plaques(cells, lab, second, depth, nuc, world, rng):
     h = world / n
     disc = _sprites((jj[k] + rng.random(m)) * h, (ii[k] + rng.random(m)) * h, rng.normal(0.8, 1.2, m),
                     0.33 * size * rng.uniform(1.0, 2.1, m), 0.20 * size ** 0.5, nrm[k] + 0.5 * np.pi,
-                    rng.gamma(2.0, 0.5, m) * size, lab[ii[k], jj[k]] - 1)
+                    rng.gamma(1.05, 0.95, m) * size, lab[ii[k], jj[k]] - 1)
     w = np.where((kind[lab] == CM) & (nuc < -0.3), np.exp((nuc + 0.35) / 1.8) + 0.05, 0.0)
     count = 7 * cells["n_cells"]
     x, y, i, j = _scatter(w, count, world, rng)
@@ -628,18 +628,18 @@ def make_dirt(cells, lab, depth, world, rng):
     for k in range(n_dead):
         r = rng.uniform(3.4, 5.6)
         z = rng.uniform(3.0, 7.0)
-        rows.append((x[k], y[k], z, r, r * rng.uniform(0.82, 1.0), rng.uniform(0, np.pi), rng.uniform(2.6, 3.6), k))
+        rows.append((x[k], y[k], z, r, r * rng.uniform(0.82, 1.0), rng.uniform(0, np.pi), rng.uniform(4.2, 5.6), k))
         for _ in range(rng.integers(1, 6)):
             ph, rb = rng.uniform(0, 2 * np.pi), rng.uniform(0.9, 2.4)
             rows.append((x[k] + (r + 0.55 * rb) * math.cos(ph), y[k] + (r + 0.55 * rb) * math.sin(ph),
                          z + rng.normal(0, 1.0), rb, rb * rng.uniform(0.75, 1.0), rng.uniform(0, np.pi),
-                         rng.uniform(1.2, 2.6), k))
+                         rng.uniform(2.2, 3.6), k))
     n_bits = int(rng.poisson(70 * area))
     x, y, _, _ = _scatter(w, n_bits, world, rng)
     for k in range(n_bits):
         r = min(2.2, 0.45 * math.exp(rng.normal(0.0, 0.55)))
         rows.append((x[k], y[k], rng.uniform(0.5, 5.0), r * rng.uniform(1.0, 1.8), r, rng.uniform(0, np.pi),
-                     rng.uniform(0.7, 2.6), n_dead + k))
+                     rng.uniform(1.0, 3.0), n_dead + k))
     a = np.asarray(rows)
     return _sprites(*a.T)
 
@@ -685,7 +685,7 @@ def build_tissue(n_cells: int, world: float, seed: int) -> dict:
     cl = _sample_grid(clump, cells["cx"], cells["cy"], world)
     n = n_cells
     cells["thickness"] = np.where(is_cm, 0.92 * np.exp(rng.normal(0.0, 0.13, n) + 0.13 * cl),
-                                  0.46 * np.exp(rng.normal(0.0, 0.2, n)))
+                                  0.60 * np.exp(rng.normal(0.0, 0.2, n)))
     cells["strength"] = np.where(is_cm, np.exp(rng.normal(0.0, 0.42, n) + 0.35 * cl), 0.0)
     cells["fibrils"] = np.where(is_cm, np.clip(rng.normal(0.72, 0.3, n), 0.12, 1.3), 0.0)
     cells["sarcomere"] = rng.normal(1.92, 0.06, n)

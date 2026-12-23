@@ -32,11 +32,12 @@ U, V, STORE, CA, ACT, FORCE, LAG = range(7)
 P_KIND, P_LOAD, P_DECAY, P_RELEASE, P_GAIN = range(5)
 # Entries of the clock vector: phases, current periods and counters of the impulse sources
 PM_PHASE, PM_JIT, EC_PHASE, EC_LEFT, EC_QUIET, LT_PHASE, N_PM, N_EC, N_LT, K_JIT, T_PULSE_PM, T_PULSE_EC, \
-    T_PULSE_LT = range(13)
-N_CLOCK = 13
+    T_PULSE_LT, PM_PREV, EC_PREV = range(15)
+N_CLOCK = 15
 
 TAU = 80.0            # action-potential time units per second
-H_MAX = 0.0011        # longest internal substep (s)
+H_MAX = 0.001         # longest internal substep (s); every usual frame time is a
+                      # whole multiple of it, so the step size cannot shift the beat
 PULSE = 0.018         # duration of the depolarising current at an impulse source (s)
 
 
@@ -60,14 +61,22 @@ def advance(state, par, ptr, nbr, g, pm, ec, light, clock, jitter, span,
             any_light = True
     for _ in range(n_sub):
         # ── Impulse sources ──
-        # A wave arriving from elsewhere resets a source, so the fastest one leads.
+        # The clock of a source restarts whenever its cell is activated — by itself or
+        # by a wave that arrives first.  So the fastest source captures the rest, and a
+        # premature beat delays the next spontaneous one (overdrive suppression).
         for src in range(2):
             cells = pm if src == 0 else ec
-            ph, pulse = (PM_PHASE, T_PULSE_PM) if src == 0 else (EC_PHASE, T_PULSE_EC)
+            ph = PM_PHASE if src == 0 else EC_PHASE
+            prev = PM_PREV if src == 0 else EC_PREV
+            pulse = T_PULSE_PM if src == 0 else T_PULSE_EC
             if clock[pulse] > 0.0:
                 clock[pulse] -= h
-            elif cells.shape[0] and state[cells[0], U] > 0.6:
+            u_src = state[cells[0], U] if cells.shape[0] else 0.0
+            # Only a wave that arrives well after the last beat restarts the clock; the
+            # source's own upstroke, a few ms behind its own stimulus, must not.
+            if clock[prev] < 0.6 <= u_src and clock[ph] > 0.15:
                 clock[ph] = 0.0
+            clock[prev] = u_src
         clock[PM_PHASE] += h * pm_rate * (1.0 + 0.07 * clock[PM_JIT])
         if clock[PM_PHASE] >= 1.0:
             clock[PM_PHASE] -= 1.0
