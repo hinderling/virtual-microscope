@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 
+import cv2
 import numpy as np
 
 from virtual_microscope.backends.celegans import body as B
@@ -31,7 +32,6 @@ EX, EY, EANG, EA, EB, EFREE, EHOST, EU, EV, EAGE, ESEED, ESLOT, ELAY, EROT, EFAD
 
 EGG_HALF_LEN = 0.0262    # of the adult body length
 EGG_HALF_WID = 0.0158
-HATCH_SCALE = 0.175      # body length of a fresh L1 / adult length
 DEVELOP_S = 460.0        # fertilisation to hatching, seconds of simulated time
 
 STAGES = ((0.30, "L1"), (0.42, "L2"), (0.56, "L3"), (0.80, "L4"), (9.0, "adult"))
@@ -355,8 +355,10 @@ class Colony:
         back = (int(w[B.Q] * B.TAPE_RES) - np.arange(B.TAPE_LEN)) / B.TAPE_RES
         u = np.arange(n) / (n - 1)
         k = np.interp(back, u, self.KAP[m] / (1.05 - 0.11 * u), left=self.KAP[m, 1] / 1.05, right=0.0)
-        self.tape[m] = k
-        w[B.HVAL] = self.KAP[m, 1] / 1.05
+        # the kinks of the folded embryo straighten into round bends
+        k = cv2.GaussianBlur(k.reshape(1, -1), (0, 0), 0.055 * B.TAPE_RES).ravel()
+        self.tape[m] = np.clip(k, -13.0, 13.0)
+        w[B.HVAL] = float(self.tape[m][int(w[B.Q] * B.TAPE_RES) % B.TAPE_LEN])
         w[B.OFFS] = w[B.HVAL] - w[B.AMP] * math.sin(w[B.PHI])
         self.brain[m].update(hatch=1.0, born=self.time, next_rev=self.time + 25.0, state="roam", until=self.time + 20)
 

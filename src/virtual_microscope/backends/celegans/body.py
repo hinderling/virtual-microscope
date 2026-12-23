@@ -364,9 +364,9 @@ def advance(dt, n_sub, act, W, tape, KAP, X, Y, RN, wall, wall_margin, eggs, n_e
                 tgt *= w[STIFF]
                 if w[TWITCH] > 0.0:
                     tgt += w[TWITCH] * smooth_noise(t + 3.0 * u, w[SEED] + 17.0, 1.1) * 5.0
-                # sharper bends than this only exist in the egg; they open gradually
+                # sharper bends than this only exist in the egg; they open slowly
                 lim = max(30.0, abs(KAP[m, j]))
-                KAP[m, j] += (tgt - KAP[m, j]) * relax
+                KAP[m, j] += (tgt - KAP[m, j]) * relax * min(1.0, (20.0 / (abs(KAP[m, j]) + 1e-9)) ** 2)
                 if anyc:
                     d2 = (sm[j - 1] - 2.0 * sm[j] + sm[j + 1]) / (ds * ds)
                     # normal = left of heading; s runs backwards -> sign

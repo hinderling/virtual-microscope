@@ -147,13 +147,6 @@ class Substrate:
         outlier = np.clip(mid * 0.7 + fine * 0.5 - 1.55, 0.0, 1.0) * (1.0 - body)
         self.lawn = np.clip(lawn + 0.7 * outlier, 0.0, 1.8).astype(np.float32)[: self.h // 4, : self.w // 4]
 
-    def lawn_at(self, x: float, y: float) -> float:
-        iy = min(self.lawn.shape[0] - 1, max(0, int(y / 4)))
-        ix = min(self.lawn.shape[1] - 1, max(0, int(x / 4)))
-        return float(self.lawn[iy, ix])
-
-    # ── dirt: rows of (x, y, kind, size, angle, seed, depth) ─────────────
-
     def _build_dirt(self, rng: np.random.Generator) -> None:
         area = min(self.w, 2600) * min(self.h, 2600) / 512.0 ** 2
         cx, cy = self.w / 2, self.h / 2
