@@ -536,7 +536,9 @@ class LivingSheet:
         self.rad[self.is_nucleus] = rng.uniform(9.0, 11.5, c)
         self.thk[self.is_nucleus] = self.rad[self.is_nucleus] * rng.uniform(0.50, 0.66, c)
         self.shape_id = rng.integers(0, 1 << 20, m)
-        self.pigment = np.clip(rng.normal(1.0, 0.10, m) * rng.normal(1.0, 0.07, c)[self.cell], 0.6, 1.4)
+        self.pigment = np.clip(rng.normal(1.0, 0.15, m) * rng.normal(1.0, 0.09, c)[self.cell], 0.55, 1.5)
+        # Flat, old plastids show a weak outline, plump ones a strong one
+        self.outline = rng.uniform(0.45, 1.0, m)
         self.vig = np.clip(rng.normal(0.85, 0.25, m), 0.2, 1.5)
         self.vig[rng.random(m) < 0.12] *= 0.15          # stuck to the cortex
         self.vig[self.is_nucleus] = 0.22

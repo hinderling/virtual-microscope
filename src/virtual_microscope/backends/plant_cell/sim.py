@@ -626,7 +626,7 @@ class PlantCellSim(SimBase):
         def amps(sh, layer):
             alive = sh.alive[sh.cell]
             chl = np.where(sh.is_nucleus, 0.0, sh.pigment * np.where(alive, 1.0, 0.45))
-            ref = np.where(sh.is_nucleus, 0.42, np.where(alive, 0.36, 0.42))
+            ref = np.where(sh.is_nucleus, 0.42, np.where(alive, 0.38, 0.42) * sh.outline)
             return chl, ref
 
         def pigment(sh, layer):
@@ -811,10 +811,13 @@ class PlantCellSim(SimBase):
         if self._tx_fields_cache is not None and self._tx_fields_cache[0] == key:
             return self._tx_fields_cache[1]
         base, od, g, stain = self._transmitted_layers(v)
-        walls = np.clip(self._base(v, "cellulose"), 0.0, 1.3)
-        opd = 0.62 * walls + 0.42 * np.minimum(od, 2.5) - 0.55 * np.clip(g, -1.0, 0.4)
-        scatter = 0.22 * walls + 0.30 * np.minimum(od, 2.0) + 0.6 * np.clip(-g, 0.0, 1.0)
-        absorb = 0.05 * walls + 0.10 * np.minimum(od, 2.0)
+        # The flat cell faces are smooth and clear: only walls on edge retard light
+        walls = np.clip(self._base(v, "cellulose") - 0.17, 0.0, 1.1)
+        plastids = np.minimum(od, 2.5)
+        opd = 0.52 * walls + 0.26 * plastids - 0.40 * np.clip(g, -1.0, 0.4)
+        # In dark field edges and small grains glow, not whole bodies
+        scatter = 0.05 * walls + 0.03 * plastids + 0.22 * np.clip(-g - 0.04, 0.0, 1.0)
+        absorb = 0.04 * walls + 0.06 * plastids
         dye = od[..., None] * np.array(self._dye.chlorophyll, np.float32) - base - 0.8 * g[..., None]
         if stain is not None:
             dye = dye + stain[..., None] * np.array(self._dye.protoplasm, np.float32)
