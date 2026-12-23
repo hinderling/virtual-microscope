@@ -211,6 +211,9 @@ def _tessellate(phi, org, box, ids, x, y, r, ny, nx, reach, bend_x, bend_y):
                 phi[c] = np.float32(0.0)
             far = r[k] + reach + 12.0 + 1.5 * r.mean()
             half = min(size // 2 - 1, int(far / GRID) + 1)
+            # The box spans what has been written, which lies on the grid
+            a0 = b0 = size
+            a1 = b1 = 0
             for b in range(size // 2 - half, size // 2 + half):
                 for a in range(size // 2 - half, size // 2 + half):
                     i, j = org[c, 0] + a, org[c, 1] + b
@@ -226,8 +229,12 @@ def _tessellate(phi, org, box, ids, x, y, r, ny, nx, reach, bend_x, bend_y):
                         other = two[j, i] if who[j, i] == k else one[j, i]
                         d = min(0.5 * (other - e), reach - e) / XI
                         f = 1.0 / (1.0 + math.exp(min(max(-d, -30.0), 30.0)))
-                        phi[c, b, a] = f if f > 1e-3 else 0.0
-            box[c] = np.array([size // 2 - half, size // 2 + half, size // 2 - half, size // 2 + half])
+                        if f > 1e-3:
+                            phi[c, b, a] = f
+                            a0, a1, b0, b1 = min(a0, a), max(a1, a + 1), min(b0, b), max(b1, b + 1)
+            if a1 <= a0:                # nothing left of it
+                a0, a1, b0, b1 = size // 2, size // 2, size // 2, size // 2
+            box[c, 0], box[c, 1], box[c, 2], box[c, 3] = a0, a1, b0, b1
 
 
 @njit(cache=True, fastmath=True)
@@ -373,6 +380,7 @@ class Sheet:
         far = np.maximum(np.abs(self.x[ids] - cx) / cx, np.abs(self.y[ids] - cy) / cy)
         self.first = np.sort(ids[np.argsort(far)[:m]])        # the cells that are in view at the start
         self.org[ids] += shift
+        self._crop(ids)
         self._recount(ids)
         self._measure(ids)
         self.ext[ids] = self.outlines(ids)
@@ -573,6 +581,15 @@ class Sheet:
         return self.S[j, i]
 
     # ── Bodies ──
+
+    def _crop(self, ids) -> None:
+        """Cut off whatever lies beyond the grid."""
+        for axis, nodes in enumerate((self.gnx, self.gny)):
+            for c in ids:
+                lo, hi = max(-int(self.org[c, axis]), 0), min(nodes - int(self.org[c, axis]), self.patch)
+                body = self.phi[c].T if axis == 0 else self.phi[c]
+                body[:lo] = body[max(hi, 0):] = 0.0
+                self.box[c, 2 * axis: 2 * axis + 2] = np.clip(self.box[c, 2 * axis: 2 * axis + 2], lo, max(hi, lo))
 
     def _recount(self, ids) -> None:
         """Rebuild the coverage and the areas from the cell shapes."""

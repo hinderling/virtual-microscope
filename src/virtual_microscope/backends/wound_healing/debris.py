@@ -20,7 +20,7 @@ DEFOCUS_PX = 0.62          # blur radius (world px) per um of defocus
 CHROMATIN_GAIN = 1.7       # decondensed DNA of lysed nuclei binds DAPI strongly
 GLINT = 2.3               # refracted light at the centre of an intact dead cell
 LEAK_TAU = 75.0            # steps in which dead cells lose their contents and refractility
-DETACH_RATE = 1.0 / 90.0   # loss of dead cells that still stick to the plastic (per step)
+DETACH_RATE = 1.8 / 90.0   # loss of dead cells that still stick to the plastic (per step)
 
 # kind: (peak optical path, profile power, rim, absorption, scatter); a low power is a flat
 # sheet, 0.5 a sphere, 2 a soft body.  Intact dead cells are refractile: on top of this they get
@@ -162,15 +162,15 @@ def lysate(
 
 
 def scrapings(sites: np.ndarray, r_cell: float, created_time: float, seed: int) -> list[dict]:
-    """Rounded dead cells and shreds left in a scratch, near the given torn-out ``sites``."""
+    """Rounded dead cells and shreds that rinsing left in a scratch, near the given torn-out ``sites``."""
     rng = np.random.default_rng(int(seed) + 92927)
     items = []
     n = len(sites)
     if n == 0:
         return items
-    for k in rng.permutation(n)[: max(2, int(round(0.24 * n)))]:
+    for k in rng.permutation(n)[: max(2, int(round(0.13 * n)))]:
         x, y = sites[k] + rng.normal(0.0, 0.35 * r_cell, 2)
-        for q in range(int(rng.choice([1, 1, 1, 1, 2, 3]))):       # dead cells often clump
+        for q in range(int(rng.choice([1, 1, 1, 1, 1, 2, 3]))):       # dead cells often clump
             r = r_cell * float(np.clip(rng.lognormal(-1.22, 0.30), 0.15, 0.52))
             intact = bool(rng.random() < 0.6)
             items.append(_base(
@@ -185,7 +185,7 @@ def scrapings(sites: np.ndarray, r_cell: float, created_time: float, seed: int) 
             gap = rng.uniform(1.0, 2.4) * r
             x, y = x + gap * math.cos(a), y + gap * math.sin(a)
     # Fragments of every size: many grains, some pale flakes, clots and twisted strips of the sheet
-    for k in rng.integers(0, n, int(1.9 * n)):
+    for k in rng.integers(0, n, int(1.2 * n)):
         x, y = sites[k] + rng.normal(0.0, 0.75 * r_cell, 2)
         kind = str(rng.choice(["grain", "flake", "shred", "strand"], p=[0.73, 0.03, 0.17, 0.07]))
         r = {"grain": 0.030 * rng.lognormal(0.0, 0.45), "flake": rng.uniform(0.09, 0.27),

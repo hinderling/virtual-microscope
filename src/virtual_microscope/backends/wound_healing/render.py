@@ -495,7 +495,7 @@ class Scene:
         low = 1.0 - 0.45 * s.thin[ids]
         t[:, TALL] = np.clip(math.pi * r0 ** 2 * size / s.area[ids], low, 1.6) * (0.86 + 0.28 * look[:, 0])
         t[:, MASS] = 0.84 + 0.32 * look[:, 1]
-        t[:, GRAIN] = 0.45 + 1.0 * look[:, 2] ** 1.5
+        t[:, GRAIN] = 0.68 + 0.95 * look[:, 2] ** 1.5
         t[:, GROOVE] = 0.40 * (look[:, 3] - 0.5)
         t[:, SPREAD] = s.spread[ids]
         t[:, LIP] = smooth(np.minimum(s.shock[ids], 1.0) / 0.9) * smooth(s.edge[ids] / 0.6)

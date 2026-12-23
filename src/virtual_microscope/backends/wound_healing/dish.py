@@ -24,7 +24,7 @@ from virtual_microscope.backends.wound_healing import debris as db
 KNOT = 9.0           # spacing of the points that describe a groove (px)
 CHATTER = 0.45       # ... and of those that describe its fine irregularity
 MARGIN = 60.0
-FILM_OPD = 0.045
+FILM_OPD = 0.027
 UNDER_CELLS = 0.45   # visibility of grooves below cells
 
 
@@ -123,7 +123,8 @@ class Dish:
         along = (1.4, 9.0) if not self.flip else (9.0, 1.4)
         streak = cv2.GaussianBlur(streak, (0, 0), sigmaX=along[0], sigmaY=along[1])
         grain = cv2.GaussianBlur(grain, (0, 0), 2.2) / 0.128
-        patch = np.clip(0.55 + 0.9 * cv2.GaussianBlur(grain, (0, 0), 9.0) * 4.0, 0.0, 1.6)
+        slow = cv2.GaussianBlur(rng.standard_normal(footprint.shape, dtype=np.float32), (0, 0), 26.0) / 0.0108
+        patch = np.clip(0.45 + 0.9 * cv2.GaussianBlur(grain, (0, 0), 9.0) * 3.0 + 0.40 * slow, 0.0, 1.8)
         film = patch * np.clip(0.45 + 0.35 * streak / streak.std() + 0.40 * grain, 0.0, 2.2)
         film += 1.4 * footprint * np.clip(0.5 + 0.8 * patch, 0.0, 1.3)
         yy, xx = np.ogrid[: footprint.shape[0], : footprint.shape[1]]

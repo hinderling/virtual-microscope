@@ -384,3 +384,29 @@ def test_a_long_unobserved_period_gives_the_same_picture_as_watching_it():
         S = skipped._sheet.S[skipped._sheet._world_slices()]
         assert np.quantile(S, 0.995) < 1.3
         assert skipped._time == watched._time
+
+
+def test_wound_can_be_segmented_in_phase_contrast():
+    """The usual exercise works in spite of debris and residue: the gap is where local texture is weak."""
+    def _blur(im, sigma):
+        return cv2.GaussianBlur(im, (0, 0), sigma)
+
+    scores = []
+    for seed in (18, 3, 9):
+        sim = create_sim(n_cells=180, seed=seed)
+        for _ in range(20):
+            sim.step(dt=1.0)
+        image = _snap(sim, 0)
+        sheet = sim._sheet
+        bare = (sheet.S[sheet._world_slices()] < 0.5).astype(np.uint8)
+        bare = cv2.resize(bare, image.shape[::-1], interpolation=cv2.INTER_NEAREST) > 0
+        detail = image - _blur(image, 30)
+        texture = np.sqrt(np.maximum(_blur(detail ** 2, 5) - _blur(detail, 5) ** 2, 0.0))
+        texture = _blur(np.minimum(texture, np.quantile(texture, 0.97)), 4)
+        best = 0.0
+        for limit in np.quantile(texture, np.linspace(0.05, 0.5, 19)):
+            _, labels, stats, _ = cv2.connectedComponentsWithStats((texture < limit).astype(np.uint8))
+            gap = labels == 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+            best = max(best, (gap & bare).sum() / (gap | bare).sum())
+        scores.append(best)
+    assert np.mean(scores) > 0.7 and min(scores) > 0.55, scores
