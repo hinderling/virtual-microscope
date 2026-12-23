@@ -35,7 +35,7 @@ from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 from . import render as rd
 from . import tissue as ts
-from .tissue import Organoids, nucleus_axes, smooth01
+from .tissue import Organoids, chromatin_level, nucleus_axes, smooth01
 
 # objective -> (axial half width of the optical section, blur per um of defocus in transmitted light)
 OPTICS = {10: (2.6, 0.13), 20: (1.7, 0.17), 40: (0.95, 0.25), 100: (0.65, 0.36)}
@@ -216,16 +216,16 @@ class OrganoidSim(SimBase):
         for j in sis:
             pair[j] = where.get(int(i["sis"][j]), -1)
         cut = np.where(busy, smooth01((mit - ts.T_ANA) / (ts.T_CUT - ts.T_ANA)), 1.0)
-        a, b = nucleus_axes(f["h"], f["c"], f["rnd"])
-        b = np.minimum(b, 0.56 * f["d"])
+        # sisters start as one cell: together they weigh as much as their mother
+        weight = f["mass"] * np.where(pair >= 0, 0.5 + 0.5 * cut, 1.0)
         nrm = f["nrm"]
         # two directions within the sheet, turning smoothly with the cell axis
         ref = np.where(np.abs(nrm[:, 2:3]) < 0.8, np.array([[0.0, 0.0, 1.0]]), np.array([[1.0, 0.0, 0.0]]))
         t1 = np.cross(nrm, ref)
         t1 /= np.sqrt((t1 * t1).sum(1, keepdims=True)) + 1e-9
         t2 = np.cross(nrm, t1)
-        s = dict(f, n=n, ball=ball, pair=pair, cut=cut, nuc=np.stack([a, b], 1), t1=t1, t2=t2,
-                 uid=i["uid"], org=i["org"])
+        s = dict(f, n=n, ball=ball, pair=pair, cut=cut, weight=weight, t1=t1, t2=t2,
+                 nuc=nucleus_axes(f["h"], f["c"], f["d"], f["rnd"]), uid=i["uid"], tag=i["tag"], org=i["org"])
         s["chromatin"] = self._chromatin_bodies(s)
         return s
 
@@ -234,7 +234,6 @@ class OrganoidSim(SimBase):
         t = self.tissue
         live = np.nonzero(s["die"] < 0)[0]
         mit = s["mit"][live]
-        a, b = s["nuc"][live, 0], s["nuc"][live, 1]
         nrm = s["nrm"][live]
         rnd = s["rnd"][live]
         m = len(live)
@@ -244,7 +243,7 @@ class OrganoidSim(SimBase):
                          * (1.0 - smooth01((mit - ts.T_CUT + 4.0) / (ts.T_END - ts.T_CUT + 4.0))), 0.0)
         split = np.where(busy & (mit >= ts.T_ANA), smooth01((mit - ts.T_ANA) / 6.0), 0.0)
         half = np.where(busy & (mit >= ts.T_ANA), 1.0, 0.0)
-        ax = np.stack([a, b * (1.0 + 0.16 * (rnd[:, 7] - 0.5)), b * (1.0 - 0.16 * (rnd[:, 7] - 0.5))], 1)
+        ax = s["nuc"][live]
         thin = 1.35 - half * (0.65 - 0.35 * split)
         goal = np.stack([np.full(m, 3.7) - 0.7 * split, thin, np.full(m, 3.6) - 0.8 * split], 1)
         ax = ax + plate[:, None] * (goal - ax)
@@ -256,8 +255,7 @@ class OrganoidSim(SimBase):
         fr = np.stack([nrm, e1, np.cross(nrm, e1)], 1)
         cen = s["pos"][live] + nrm * s["sn"][live, None] + s["axm"][live] * (0.6 * half * plate + 1.6 * split * plate)[:, None]
         cond = np.where(busy, smooth01(mit / 4.0) * (1.0 - smooth01((mit - ts.T_CUT + 3.0) / (ts.T_END - ts.T_CUT))), 0.0)
-        content = np.clip(s["clk"][live], 0, 1)
-        amp = (0.72 + 0.30 * rnd[:, 11]) * (1.0 + 0.18 * content) * (1.0 - 0.22 * s["pan"][live])
+        amp = chromatin_level(s["clk"][live], s["pan"][live], rnd)
         amp = amp * (1 - cond) + 1.75 * cond
         wob = s["wob"][live]
 
@@ -284,8 +282,8 @@ class OrganoidSim(SimBase):
                 # the pieces start as one nucleus: only the first carries the light until they part
                 share = 1.0 if part == 0 else burst[:, 0]
                 parts.append((q["pos"][dead] + away * burst * 0.52 * q["rad"][dead, None], frd,
-                              np.maximum(q["nuc"][dead] * size, 0.35), (0.9 + 1.7 * shrink) * fade * share,
-                              shrink, np.resize(q["rnd"][dead], (len(dead), 8))))
+                              np.maximum(q["nuc"][dead] * size, 0.35), (q["amp"][dead] * (1 - shrink) + 2.6 * shrink) * fade * share,
+                              shrink, q["tex"][dead]))
         n2 = sum(len(p[0]) for p in parts)
         out = {
             "cen": np.concatenate([cen] + [p[0] for p in parts]),
@@ -293,7 +291,7 @@ class OrganoidSim(SimBase):
             "ax": np.concatenate([ax] + [p[2] for p in parts]),
             "amp": np.concatenate([amp] + [p[3] for p in parts]),
             "cond": np.concatenate([cond] + [p[4] for p in parts]),
-            "rnd": np.concatenate([rnd] + [np.concatenate([p[5], p[5][:, :4]], 1) for p in parts]),
+            "rnd": np.concatenate([rnd] + [p[5] for p in parts]),
             "wob": np.concatenate([wob, np.zeros((n2, 6))]),
         }
         out["m"] = len(out["cen"])
@@ -319,16 +317,16 @@ class OrganoidSim(SimBase):
         def make():
             x0, y0, ppu, h, w, z, _ = view
             s = self._scene()
-            id1, id2 = np.empty((h, w), np.int32), np.empty((h, w), np.int32)
+            id1, id2, id3 = (np.empty((h, w), np.int32) for _ in range(3))
             sa, sb, w0 = (np.empty((h, w), np.float32) for _ in range(3))
             # contacts are pulled about by the cytoskeleton: displace them by about half a um
             shift = 9.0 * math.sin(0.02 * self._time) + 1.7 * z
             wx, wy = (0.42 * self._sample_grain(x0 + a, y0 + b, ppu, h, w, 0.95).astype(np.float32)
                       + 0.8 * self._sample_grain(x0 + b, y0 + a, ppu, h, w, 0.32).astype(np.float32)
                       for a, b in ((shift, 31.0), (57.0, -shift)))
-            rd.section(s["n"], s["pos"], s["nrm"], s["d"], s["h"], s["mass"], s["sn"], s["ball"], s["pair"],
-                       x0, y0, z, ppu, wx, wy, id1, id2, sa, sb, w0)
-            return wx, wy, id1, id2, sa, sb, w0
+            rd.section(s["n"], s["pos"], s["nrm"], s["d"], s["h"], s["mass"], s["weight"], s["sn"], s["ball"], s["pair"],
+                       x0, y0, z, ppu, wx, wy, id1, id2, id3, sa, sb, w0)
+            return wx, wy, id1, id2, id3, sa, sb, w0
         return self._cached("section", make, view)
 
     def _fields(self, view):
@@ -343,7 +341,7 @@ class OrganoidSim(SimBase):
         mix = 0.5 + 0.5 * math.sin(0.11 * self._time)
         sec = self._section(view)
         rd.shade_wall(opd, dark, *sec, s["pos"], s["nrm"], s["d"], s["h"], s["mass"], s["sn"], s["ball"], s["pair"],
-                      s["cut"], s["gob"], s["pan"], s["rnd"], s["nuc"], s["wob"], x0, y0, z, ppu, *self._cyto,
+                      s["cut"], s["gob"], s["rnd"], s["nuc"], s["wob"], x0, y0, z, ppu, *self._cyto,
                       mix, depth)
         rd.draw_granules(opd, dark, s["n"], s["pos"], s["nrm"], s["h"], s["sn"], s["d"], s["pan"], s["rnd"],
                          s["wob"], s["t1"], s["t2"], x0, y0, z, ppu, depth)
@@ -354,7 +352,7 @@ class OrganoidSim(SimBase):
         for lo, hi, res in ((0.0, 4.4, min(1.0, ppu)), (4.4, 1e9, 0.5)):
             hh, ww = int(math.ceil(h / ppu * res)), int(math.ceil(w / ppu * res))
             a, b, c = (np.zeros((hh, ww), np.float32) for _ in range(3))
-            rd.spread_layers(a, b, c, lo, hi, s["n"], s["pos"], s["nrm"], s["d"], s["h"], s["mass"],
+            rd.spread_layers(a, b, c, lo, hi, s["n"], s["pos"], s["nrm"], s["d"], s["h"], s["weight"],
                              x0, y0, z, res, blur)
             for full, part in ((phase, a), (dark, 0.0030 * b), (lens, 0.0042 * c)):
                 full += part if part.shape == full.shape else cv2.resize(part, (w, h), interpolation=cv2.INTER_CUBIC)
@@ -467,7 +465,7 @@ class OrganoidSim(SimBase):
         img = np.zeros((h, w), np.float32)
         mix = 3.0 * math.sin(0.05 * self._time)
         rd.shade_junctions(img, *self._section(view), s["pos"], s["nrm"], s["d"], s["h"], s["mass"], s["sn"], s["ball"],
-                           s["pair"], s["cut"], s["gob"], s["rnd"], s["uid"], s["nuc"], x0, y0, z, ppu, depth,
+                           s["pair"], s["cut"], s["gob"], s["rnd"], s["tag"], s["nuc"], x0, y0, z, ppu, depth,
                            self._cyto[1], mix)
         k = t.nb_
         if k:
@@ -475,7 +473,7 @@ class OrganoidSim(SimBase):
             level = 0.55 * b["ecad"] * b["out"] * np.exp(-b["age"] / 200.0)
             rd.draw_bodies(img, img, img, img, 1, k, b["pos"], b["rad"], b["mass"], level, b["out"],
                            b["rnd"], b["spin"], x0, y0, z, ppu, 0.3, depth, self._cyto[0], mix)
-        self._haze(view, s["pos"], 0.085 * s["mass"], 1.0 + depth, 34.0, img)
+        self._haze(view, s["pos"], 0.085 * s["weight"], 1.0 + depth, 34.0, img)
         img = cv2.GaussianBlur(img, (0, 0), max(0.45, 0.20 * ppu))
         return self._to_camera(162.0 * img + 2.0)
 
@@ -787,7 +785,7 @@ class OrganoidSim(SimBase):
 
     def get_cell_labels(self) -> np.ndarray:
         """Label image (camera pixels) of the cells cut by the focal plane; 0 is background."""
-        _, _, id1, _, sa, sb, w0 = self._section(self._view())
+        _, _, id1, _, _, sa, sb, w0 = self._section(self._view())
         inside = (id1 >= 0) & (w0 > 0.02) & (sa > 0) & (sb < 0)
         lab = np.where(inside, self._scene()["uid"][np.maximum(id1, 0)] + 1, 0).astype(np.int32)
         size = (int(self.viewport_width), int(self.viewport_height))

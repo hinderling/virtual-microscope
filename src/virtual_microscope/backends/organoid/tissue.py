@@ -60,7 +60,7 @@ FLOATS = {                    # per-cell state: name -> number of components
     "d": 1, "area": 1, "h": 1, "mass": 1, "c": 1, "tipz": 1, "pan": 1, "gob": 1,
     "clk": 1, "spd": 1, "mit": 1, "die": 1, "sn": 1,
 }
-INTS = ("org", "uid", "sis", "kid")
+INTS = ("org", "uid", "sis", "kid", "tag")     # tag: which texture its membranes carry (inherited)
 
 
 def smooth01(x):
@@ -751,7 +751,8 @@ class Organoids:
         self.b = {"pos": np.zeros((b, 3)), "vel": np.zeros((b, 3)), "rad": np.zeros(b), "age": np.zeros(b),
                   "life": np.zeros(b), "out": np.zeros(b), "mass": np.zeros(b), "dna": np.zeros(b),
                   "goal": np.zeros(b), "nuc": np.zeros((b, 3)), "nrm": np.zeros((b, 3)),
-                  "rnd": np.zeros((b, 8)), "spin": np.zeros(b), "ecad": np.zeros(b)}
+                  "rnd": np.zeros((b, 8)), "spin": np.zeros(b), "ecad": np.zeros(b),
+                  "tex": np.zeros((b, 12)), "amp": np.zeros(b)}
         self.b_org = np.zeros(b, np.int64)
 
         self.nb = np.zeros((cap, MAX_NB), np.int64)
@@ -830,7 +831,6 @@ class Organoids:
         self.amp0[o, :12] = rng.normal(0.0, 1.0, 12) * np.repeat([0.050, 0.030], [5, 7])
         self.amp0[o, 12] = 0.007
         self.amp0[o, 13:] = rng.uniform(0, 2 * np.pi, 5)
-        self.amp[o] = self.amp0[o]
         if n_buds:
             for u in self._bud_directions(n_buds, 0.10 if main else 0.5):
                 length = rng.uniform(0.35, 1.05) * min(r_mid, 85.0)
@@ -839,6 +839,7 @@ class Organoids:
             for u in self._bud_directions(int(np.clip(round(radius / 26.0), 2, 5)), 0.16 if main else 0.6):
                 self._new_crypt(o, u, rng.uniform(4, 20), rng.uniform(42, 78), rng.uniform(0.45, 0.9))
         self.rad[o] = r_mid * (1.0 - self._absorbed(o))
+        self._wrinkle(o)
         self._nodes()
         own = np.nonzero(self.cr_org[:self.ncr] == o)[0]
         area = 4 * math.pi * r_mid ** 2 + float(sum(2 * math.pi * self.cr["rad"][k] * self.cr["len"][k] for k in own))
@@ -882,7 +883,7 @@ class Organoids:
         f["die"][s] = -1.0
         f["sn"][s] = 2.0
         self.i["org"][s] = o
-        self.i["uid"][s] = np.arange(self.next_uid, self.next_uid + m)
+        self.i["uid"][s] = self.i["tag"][s] = np.arange(self.next_uid, self.next_uid + m)
         self.next_uid += m
         self.n += m
         self.n0[o] = m
@@ -939,7 +940,7 @@ class Organoids:
                            nuc=rad * rng.uniform(0.42, 0.75, 3), ecad=rng.uniform(0.0, 0.7), mass=1.0)
 
     def _add_body(self, o, pos, rad, *, life, age=0.0, out=0.0, dna=0.0, nuc=None, nrm=(0, 0, 1.0), ecad=0.5,
-                  mass=1.0, goal=None) -> None:
+                  mass=1.0, goal=None, tex=None, amp=1.0) -> None:
         if self.nb_ >= MAX_BODIES:
             return
         k = self.nb_
@@ -957,6 +958,8 @@ class Organoids:
         b["nrm"][k] = nrm
         b["ecad"][k] = ecad
         b["rnd"][k] = self.rng.random(8)
+        b["tex"][k] = self.rng.random(12) if tex is None else tex
+        b["amp"][k] = amp
         b["spin"][k] = self.rng.uniform(0, 2 * np.pi)
         self.b_org[k] = o
         self.nb_ += 1
@@ -1074,10 +1077,7 @@ class Organoids:
             free = float(loose[own].mean()) if own.any() else 1.0
             self.body[o] = np.clip(self.body[o] * (1.0 + dt * 0.02 * np.clip(1.0 - free, -0.3, 0.3)),
                                    0.82 * self.rad0[o], 1.22 * self.rad0[o])
-            taut = float(np.clip(1.0 - self.swell[o] / 0.25, 0.25, 1.0))
-            self.amp[o, :12] = (self.amp0[o, :12] + 0.010 * self.lump[o]) * (0.6 + 0.4 * taut)
-            self.amp[o, 12] = (0.007 + 0.06 * absorbed) * taut
-            self.amp[o, 13:] = self.amp0[o, 13:]
+            self._wrinkle(o)
             # breathing: slow inflation; now and then the wall gives way and the lumen loses fluid
             if self.leak[o] > 0:
                 self.leak[o] -= dt
@@ -1094,6 +1094,13 @@ class Organoids:
         cen, rad, amp, node, nrad = before
         carry_cells(self.n, self.f["pos"], self.i["org"], cen, rad, amp, k, self.cr_org, node, nrad,
                     self.cen, self.rad, self.node)
+
+    def _wrinkle(self, o: int) -> None:
+        """Irregularity of the body: smoothed out by pressure, wrinkled when fluid is lost."""
+        taut = float(np.clip(1.0 - self.swell[o] / 0.25, 0.25, 1.0))
+        self.amp[o, :12] = (self.amp0[o, :12] + 0.010 * self.lump[o]) * (0.6 + 0.4 * taut)
+        self.amp[o, 12] = (self.amp0[o, 12] + 0.06 * self._absorbed(o)) * taut
+        self.amp[o, 13:] = self.amp0[o, 13:]
 
     def _absorbed(self, o: int) -> float:
         """Share of its radius a body has lost: villus cells between the crypts take up fluid."""
@@ -1158,7 +1165,7 @@ class Organoids:
         # G2 -> M, held back where cells are squeezed and when the organoid outgrows its gel
         ready = np.nonzero((f["clk"][:n] >= 1.0) & (mit < 0) & (die < 0) & (self.i["sis"][:n] < 0))[0]
         for j in ready:
-            room = float(np.clip((1.5 - full[org[j]]) / 0.35, 0.02, 1.0) * smooth01((loose[j] - 0.84) / 0.12))
+            room = float(np.clip((1.5 - full[org[j]]) / 0.35, 0.0, 1.0) * smooth01((loose[j] - 0.84) / 0.12))
             if rng.random() < dt * tf * 0.5 * room:
                 self._enter_mitosis(j)
         before = self.next_uid, self.n
@@ -1186,10 +1193,11 @@ class Organoids:
         """A cell starts to be squeezed out; its body now belongs to the lumen."""
         f = self.f
         f["die"][j] = 0.0
-        w = nucleus_axes(f["h"][j], 0.0, f["rnd"][j])
+        w = nucleus_axes(f["h"][j], f["c"][j], f["d"][j], f["rnd"][j])
         self._add_body(int(self.i["org"][j]), f["pos"][j] + f["nrm"][j] * f["sn"][j], 2.4, goal=self.rng.uniform(3.4, 4.6),
-                       life=self.rng.uniform(140, 380), dna=1.0, nuc=np.array([w[0], w[1], w[1]]),
-                       nrm=f["nrm"][j].copy(), ecad=1.0, mass=1.0)
+                       life=self.rng.uniform(140, 380), dna=1.0, nuc=w, nrm=f["nrm"][j].copy(),
+                       ecad=1.0, mass=1.0, tex=f["rnd"][j].copy(),
+                       amp=float(chromatin_level(f["clk"][j], f["pan"][j], f["rnd"][j])))
         self.n_shed += 1
 
     def _split(self, j: int) -> None:
@@ -1213,8 +1221,7 @@ class Organoids:
         f["pos"][j] -= 0.06 * ax              # contact pressure moves them apart from here
         f["pos"][n] += 0.06 * ax
         f["axm"][n] = -ax
-        f["rnd"][n] = self.rng.random(12)
-        f["rnd"][n, 4:8] = f["rnd"][j, 4:8]
+        f["rnd"][n, :4] = self.rng.random(4)     # own fate and size; looks are inherited, so nothing flips
         f["spd"][n] = 1.0 / self.rng.uniform(170.0, 310.0)
         self.i["uid"][n] = self.next_uid
         self.i["sis"][n] = self.i["uid"][j]
@@ -1235,7 +1242,14 @@ class Organoids:
         self.n = last
 
 
-def nucleus_axes(h, c, rnd):
-    """Half axes of an interphase nucleus (along and across the cell); constant volume."""
+def nucleus_axes(h, c, d, rnd):
+    """Half axes (along the cell, and two across) of an interphase nucleus of constant volume."""
     a = np.clip(5.2 + 0.4 * c + 1.4 * (rnd[..., 5] - 0.5), 1.8, 0.36 * h)
-    return a, np.sqrt(68.0 * (0.85 + 0.3 * rnd[..., 6]) / a)
+    b = np.minimum(np.sqrt(68.0 * (0.85 + 0.3 * rnd[..., 6]) / a), 0.56 * d)
+    e = 0.16 * (rnd[..., 7] - 0.5)
+    return np.stack([a, b * (1.0 + e), b * (1.0 - e)], -1)
+
+
+def chromatin_level(clk, pan, rnd):
+    """DAPI brightness of an interphase nucleus: DNA content, compaction, cell type."""
+    return (0.72 + 0.30 * rnd[..., 11]) * (1.0 + 0.18 * np.clip(clk, 0, 1)) * (1.0 - 0.22 * pan)

@@ -110,16 +110,46 @@ def _radius(s, half, sn, ball, fade):
     return half * r * fade
 
 
+WARP = 2.0                                               # more than the pixel displacement ever is (um)
+FAR = 4.5                                                # lag of the third cell beyond which it never shows
+
+
 @njit(cache=True, nogil=True, fastmath=True)
-def section(n, pos, nrm, d, h, mass, sn, ball, pair, x0, y0, z, ppu, wx, wy, id1, id2, sa, sb, w0):
-    """Nearest and second nearest cell column of every pixel, and the smoothed distances to
+def _span(dy, dz, nx, ny, nz, rad, half, cx, ppu, c0, c1):
+    """Columns of one image row that a cylinder (radius ``rad``, half length ``half``) covers."""
+    s0 = dy * ny + dz * nz                                # height along the axis at dx = 0
+    lo, hi = -1e6, 1e6
+    a = 1.0 - nx * nx
+    q = dy * dy + dz * dz - s0 * s0 - rad * rad
+    if a > 1e-4:
+        b = nx * s0
+        q = b * b - a * q
+        if q <= 0.0:
+            return 0, 0
+        q = math.sqrt(q)
+        lo, hi = (b - q) / a, (b + q) / a
+    if abs(nx) > 1e-4:
+        u, v = (-half - s0) / nx, (half - s0) / nx
+        lo, hi = max(lo, min(u, v)), min(hi, max(u, v))
+    elif abs(s0) > half:
+        return 0, 0
+    if hi <= lo:
+        return 0, 0
+    return max(c0, int(max((lo + cx) * ppu, 0.0))), min(c1, int(max((hi + cx) * ppu, 0.0)) + 2)
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def section(n, pos, nrm, d, h, mass, weight, sn, ball, pair, x0, y0, z, ppu, wx, wy, id1, id2, id3, sa, sb, w0):
+    """The three nearest cell columns of every pixel, and the smoothed distances to
     the lumen side (``sa`` > 0: inside the wall) and the basal side (``sb`` < 0: inside).
     ``wx, wy`` displace the pixels a little, so that no membrane is ruler-straight."""
     hh, ww = id1.shape
     d1 = np.full((hh, ww), np.float32(1e9))
     d2 = np.full((hh, ww), np.float32(1e9))
+    d3 = np.full((hh, ww), np.float32(1e9))
     id1[:] = -1
     id2[:] = -1
+    id3[:] = -1
     sa[:] = 0.0
     sb[:] = 0.0
     w0[:] = 0.0
@@ -153,7 +183,9 @@ def section(n, pos, nrm, d, h, mass, sn, ball, pair, x0, y0, z, ppu, wx, wy, id1
         half = 0.5 * d[i]
         it2 = 1.0 / (tt * tt)
         for r in range(r0, r1):
-            for c in range(c0, c1):
+            ca, cb = (c0, c1) if p >= 0 else _span(y0 + (r + 0.5) * px - pos[i, 1], dz, nrm[i, 0], nrm[i, 1], nz,
+                                                   tt + WARP, hf + WARP, pos[i, 0] - x0, ppu, c0, c1)
+            for c in range(ca, cb):
                 dx = x0 + (c + 0.5) * px + wx[r, c] - pos[i, 0]
                 dy = y0 + (r + 0.5) * px + wy[r, c] - pos[i, 1]
                 s = dx * nrm[i, 0] + dy * nrm[i, 1] + dz * nz
@@ -164,7 +196,7 @@ def section(n, pos, nrm, d, h, mass, sn, ball, pair, x0, y0, z, ppu, wx, wy, id1
                     rr = _radius(s, half, sn[i], ball[i], fade)
                     q = t2 / (rr * rr + 1e-4) + _beyond(s, h[i])
                     w = 1.0 - t2 * it2
-                    w = w * w * mass[i] * _s01((hf - abs(s)) / 5.0)
+                    w = w * w * weight[i] * _s01((hf - abs(s)) / 5.0)
                     w0[r, c] += w
                     sa[r, c] += w * (s + 0.5 * h[i])
                     sb[r, c] += w * (s - 0.5 * h[i])
@@ -181,20 +213,29 @@ def section(n, pos, nrm, d, h, mass, sn, ball, pair, x0, y0, z, ppu, wx, wy, id1
                             q = k
                             own = p
                         w = 1.0 - t2 * it2
-                        w = w * w * mass[p] * _s01((hf - abs(s)) / 5.0)
+                        w = w * w * weight[p] * _s01((hf - abs(s)) / 5.0)
                         w0[r, c] += w
                         sa[r, c] += w * (s + 0.5 * h[p])
                         sb[r, c] += w * (s - 0.5 * h[p])
                 if q < d1[r, c]:
+                    d3[r, c] = d2[r, c]
+                    id3[r, c] = id2[r, c]
                     d2[r, c] = d1[r, c]
                     id2[r, c] = id1[r, c]
                     d1[r, c] = q
                     id1[r, c] = own
                 elif q < d2[r, c]:
+                    d3[r, c] = d2[r, c]
+                    id3[r, c] = id2[r, c]
                     d2[r, c] = q
                     id2[r, c] = own
+                elif q < d3[r, c]:
+                    d3[r, c] = q
+                    id3[r, c] = own
     for r in range(hh):
         for c in range(ww):
+            if d3[r, c] - d1[r, c] > FAR:
+                id3[r, c] = -1
             if w0[r, c] > 1e-3:
                 sa[r, c] /= w0[r, c]
                 sb[r, c] /= w0[r, c]
@@ -203,33 +244,32 @@ def section(n, pos, nrm, d, h, mass, sn, ball, pair, x0, y0, z, ppu, wx, wy, id1
 @njit(cache=True, nogil=True, fastmath=True)
 def _contact(i, k, x, y, z, pos, nrm, d, h, mass, sn, ball, out):
     """Distance to the contact between cells i and k and the z component of its normal."""
-    g = np.zeros(3)
-    f = 0.0
+    f = gx = gy = gz = 0.0
     for a in range(2):
         j = i if a == 0 else k
         sg = -1.0 if a == 0 else 1.0
+        nx, ny, nz = nrm[j, 0], nrm[j, 1], nrm[j, 2]
         vx = x - pos[j, 0]
         vy = y - pos[j, 1]
         vz = z - pos[j, 2]
-        s = vx * nrm[j, 0] + vy * nrm[j, 1] + vz * nrm[j, 2]
+        s = vx * nx + vy * ny + vz * nz
+        t2 = vx * vx + vy * vy + vz * vz - s * s
         rr = _radius(s, 0.5 * d[j], sn[j], ball[j], math.sqrt(mass[j]))
         q = sg / (rr * rr + 1e-4)
-        f += q * (vx * vx + vy * vy + vz * vz - s * s)
-        g[0] += 2.0 * q * (vx - s * nrm[j, 0])
-        g[1] += 2.0 * q * (vy - s * nrm[j, 1])
-        g[2] += 2.0 * q * (vz - s * nrm[j, 2])
         e = abs(s) - 0.5 * h[j] - 2.5
+        end = 0.0
         if e > 0.0:
             f += sg * 0.25 * e * e
-            e *= sg * 0.5 * (1.0 if s > 0.0 else -1.0)
-            for b in range(3):
-                g[b] += e * nrm[j, b]
-        if a == 0:
-            out[2] = s
-            out[3] = vx * vx + vy * vy + vz * vz - s * s
-    m = math.sqrt(g[0] ** 2 + g[1] ** 2 + g[2] ** 2) + 1e-6
+            end = sg * 0.5 * e * (1.0 if s > 0.0 else -1.0)
+        f += q * t2
+        gx += 2.0 * q * (vx - s * nx) + end * nx
+        gy += 2.0 * q * (vy - s * ny) + end * ny
+        gz += 2.0 * q * (vz - s * nz) + end * nz
+        out[2 + 2 * a] = s                       # height and squared axial distance in either cell
+        out[3 + 2 * a] = t2
+    m = math.sqrt(gx * gx + gy * gy + gz * gz) + 1e-6
     out[0] = f / m
-    out[1] = g[2] / m
+    out[1] = gz / m
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -238,13 +278,47 @@ def _contact(i, k, x, y, z, pos, nrm, d, h, mass, sn, ball, out):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def shade_junctions(img, wx, wy, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, pair, cut, gob, rnd, uid, nuc,
-                    x0, y0, z, ppu, sz, tile, drift):
-    """Adds E-cadherin: lateral membranes, brightest in the belt next to the lumen."""
+def _cytosol(j, x, y, s, t2, pos, d, h, sn, gob, rnd, nuc, tile, drift):
+    """Weak E-cadherin inside cell ``j``: patchy, no signal in the nucleus and in mucus."""
+    tx = _tile(tile, (x - pos[j, 0]) * 3.1 + 97.0 * rnd[j, 8], (y - pos[j, 1]) * 3.1 + 61.0 * rnd[j, 9] + drift)
+    q = ((s - sn[j]) / nuc[j, 0]) ** 2 + t2 / (nuc[j, 1] ** 2)
+    v = (0.055 + 0.085 * tx * tx) * (1.0 - 0.72 * _s01((1.25 - q) / 0.5))
+    if gob[j] > 0.05:
+        q = ((s + 0.24 * h[j]) / (0.21 * h[j])) ** 2 + t2 / (0.16 * d[j] * d[j])
+        v *= 1.0 - 0.85 * gob[j] * _s01((1.2 - q) / 0.5)
+    return v
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def _junction(i, k, x, y, u, v, e, sig2, pos, mass, pair, cut, h, rnd, tag, tile, drift):
+    """Light of the contact between cells i and k at distance ``e``; u, v: depth below the surfaces."""
+    # both cells contribute; the noise belongs to the contact, not to one side
+    own = 0.72 + 0.28 * (rnd[i, 10] + rnd[k, 10])
+    mx = 0.5 * (pos[i, 0] + pos[k, 0])
+    my = 0.5 * (pos[i, 1] + pos[k, 1])
+    spot = _tile(tile, (x - mx) * 2.3 + 0.37 * (tag[i] + tag[k]) + 0.6 * drift, (y - my) * 2.3 - 0.5 * drift)
+    belt = math.exp(-0.5 * ((u - 1.4) / 1.5) ** 2)
+    base = 0.62 + 0.30 * _s01(1.0 - v / 9.0)
+    g = own * (base * (0.72 + 0.62 * spot) + 1.25 * belt)
+    if k == pair[i]:                                          # the furrow comes from the basal side
+        g *= _s01((cut[i] * 1.25 * h[i] - v) / 3.0) * (0.5 + 0.5 * cut[i])
+    g *= min(1.0, 1.4 * min(mass[i], mass[k]) + 0.1)
+    fall = math.exp(-0.5 * e * e / sig2) - 0.00248
+    return g * 0.42 / math.sqrt(sig2 + 0.02) * max(fall, 0.0)
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def shade_junctions(img, wx, wy, id1, id2, id3, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, pair, cut, gob, rnd, tag,
+                    nuc, x0, y0, z, ppu, sz, tile, drift):
+    """Adds E-cadherin: lateral membranes, brightest in the belt next to the lumen.
+
+    Where a contact lies nearly flat in the focal plane both cells share the pixel, weighted by
+    the light each sends through the optical section; so nothing switches when it drifts past.
+    """
     hh, ww = id1.shape
     px = 1.0 / ppu
     sm2 = 0.30 ** 2 + (0.42 * px) ** 2
-    o = np.zeros(4)
+    o = np.zeros(6)
     for r in range(hh):
         for c in range(ww):
             i = id1[r, c]
@@ -256,49 +330,51 @@ def shade_junctions(img, wx, wy, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn,
                 continue
             x = x0 + (c + 0.5) * px + wx[r, c]
             y = y0 + (r + 0.5) * px + wy[r, c]
-            tx = _tile(tile, (x - pos[i, 0]) * 3.1 + 97.0 * rnd[i, 8], (y - pos[i, 1]) * 3.1 + 61.0 * rnd[i, 9] + drift)
-            inside = _s01(0.5 + u / 1.2) * _s01(0.5 + v / 1.2)
             val = 0.0
-            s = 0.0
-            t2 = 0.0
-            for a in range(2):
-                k = id2[r, c] if a == 0 else pair[i]
-                if k < 0:
+            cyt = -1.0
+            sw = 1.0
+            wk = wl = 0.0
+            nz2 = nrm[i, 2] ** 2
+            for a in range(3):
+                k = id2[r, c] if a == 0 else id3[r, c] if a == 1 else pair[i]
+                if k < 0 or (a == 2 and (k == id2[r, c] or k == id3[r, c])):
                     continue
                 _contact(i, k, x, y, z, pos, nrm, d, h, mass, sn, ball, o)
-                s = o[2]
-                t2 = o[3]
+                if cyt < 0.0:
+                    cyt = _cytosol(i, x, y, o[2], o[3], pos, d, h, sn, gob, rnd, nuc, tile, drift)
                 e = o[0]
                 sig2 = sm2 * (1.0 - o[1] * o[1]) + 0.09 * o[1] * o[1] + sz * sz * o[1] * o[1]
                 if e * e > 12.0 * sig2:
                     continue
-                # both cells contribute; the noise belongs to the contact, not to one side
-                own = 0.72 + 0.28 * (rnd[i, 10] + rnd[k, 10])
-                mx = 0.5 * (pos[i, 0] + pos[k, 0])
-                my = 0.5 * (pos[i, 1] + pos[k, 1])
-                spot = _tile(tile, (x - mx) * 2.3 + 0.37 * (uid[i] + uid[k]) + 0.6 * drift, (y - my) * 2.3 - 0.5 * drift)
-                belt = math.exp(-0.5 * ((u - 1.4) / 1.5) ** 2)
-                base = 0.62 + 0.30 * _s01(1.0 - v / 9.0)
-                g = own * (base * (0.72 + 0.62 * spot) + 1.25 * belt)
-                if a == 1:                                    # the furrow comes from the basal side
-                    front = cut[i] * 1.25 * h[i]
-                    g *= _s01((front - v) / 3.0) * (0.5 + 0.5 * cut[i])
-                g *= min(1.0, 1.4 * min(mass[i], mass[k]) + 0.1)
-                val = max(val, g * 0.42 / math.sqrt(sig2 + 0.02) * math.exp(-0.5 * e * e / sig2))
+                w = math.exp(-1.7 * abs(e) / math.sqrt(sig2))
+                if w > 0.03:
+                    w = (w - 0.03) / 0.97
+                    cyt += w * _cytosol(k, x, y, o[4], o[5], pos, d, h, sn, gob, rnd, nuc, tile, drift)
+                    nz2 += w * nrm[k, 2] ** 2
+                    sw += w
+                    if a == 0:
+                        wk = w
+                    elif a == 1:
+                        wl = w
+                val = max(val, _junction(i, k, x, y, u, v, e, sig2, pos, mass, pair, cut, h, rnd, tag, tile, drift))
+            if id2[r, c] >= 0 and id3[r, c] >= 0 and max(wk, wl) > 0.0:
+                # where three cells meet, the contact between the other two fades into this cell;
+                # at full weight on the border, so nothing changes when the owner does
+                k, a = id2[r, c], id3[r, c]
+                _contact(k, a, x, y, z, pos, nrm, d, h, mass, sn, ball, o)
+                sig2 = sm2 * (1.0 - o[1] * o[1]) + 0.09 * o[1] * o[1] + sz * sz * o[1] * o[1]
+                if o[0] * o[0] < 12.0 * sig2:
+                    val = max(val, max(wk, wl) * _junction(k, a, x, y, u, v, o[0], sig2, pos, mass, pair, cut, h, rnd,
+                                                           tag, tile, drift))
             solid = _s01(w0[r, c] / 0.3)
             val *= _s01(0.2 + u / 1.6) * _s01(0.35 + v / 1.4)
-            # weak cortical signal at the free surfaces, patchy cytoplasm, dark nucleus
-            nz2 = nrm[i, 2] ** 2
-            sl = 0.45 ** 2 + sz * sz * nz2
+            # weak cortical signal at the free surfaces
+            tx = _tile(tile, x * 3.1 + 11.0, y * 3.1 + drift)
+            sl = 0.45 ** 2 + sz * sz * nz2 / sw
             val += 0.17 * math.exp(-0.5 * (u - 0.3) ** 2 / sl) / math.sqrt(sl / 0.2) * (0.6 + 0.8 * tx)
             val += 0.10 * math.exp(-0.5 * (v - 0.3) ** 2 / sl) / math.sqrt(sl / 0.2)
-            q = ((s - sn[i]) / nuc[i, 0]) ** 2 + t2 / (nuc[i, 1] ** 2)
-            cyt = 0.055 + 0.085 * tx * tx
-            cyt *= 1.0 - 0.72 * _s01((1.25 - q) / 0.5)
-            if gob[i] > 0.05:                                  # mucus store of a goblet cell: a void
-                th = ((s + 0.24 * h[i]) / (0.21 * h[i])) ** 2 + t2 / (0.16 * d[i] * d[i])
-                cyt *= 1.0 - 0.85 * gob[i] * _s01((1.2 - th) / 0.5)
-            img[r, c] += (val + cyt * inside) * solid
+            inside = _s01(0.5 + u / 1.2) * _s01(0.5 + v / 1.2)
+            img[r, c] += (val + max(cyt, 0.0) / sw * inside) * solid
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -307,12 +383,37 @@ def shade_junctions(img, wx, wy, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn,
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def shade_wall(opd, dark, wx, wy, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, pair, cut, gob, pan, rnd, nuc, wob,
-               x0, y0, z, ppu, tile_a, tile_b, mix, depth):
+def _organelles(j, x, y, s, t2, pos, d, h, sn, ball, gob, rnd, nuc, wob, tile_a, tile_b, mix, fine, out):
+    """Optical path and absorption inside cell ``j``: churning organelles, nucleus, mucus."""
+    # two independent, slowly exchanging textures = organelles on the move
+    ax = (x - pos[j, 0]) * 2.6 + 131.0 * rnd[j, 8] + 1.2 * wob[j, 1]
+    ay = (y - pos[j, 1]) * 2.6 + 77.0 * rnd[j, 9] + 1.2 * wob[j, 2]
+    tex = ((1.0 - mix) * _tile(tile_a, ax, ay) + mix * _tile(tile_b, ax + 40.0, ay + 90.0) - 0.5) * fine
+    q = ((s - sn[j]) / nuc[j, 0]) ** 2 + t2 / (nuc[j, 1] ** 2)
+    in_nuc = _s01((1.35 - q) / 0.7)
+    rim = in_nuc * (1.0 - in_nuc) * 4.0
+    apical = _s01((sn[j] - s) / 6.0 + 0.4)                # organelles gather towards the lumen
+    p = 0.62 + 0.08 * (rnd[j, 3] - 0.5) + tex * (0.62 + 0.40 * apical) * (1.0 - 0.72 * in_nuc)
+    p += -0.06 * in_nuc - 0.035 * rim
+    a = 0.05 + 0.10 * (0.45 + apical) * (0.35 + tex) * (1.0 - 0.7 * in_nuc) + 0.008 * rim
+    if ball[j] > 0.0:                                       # rounded cells: clear, bright
+        p += 0.10 * ball[j] * _s01((1.0 - t2 / (0.42 * d[j] * d[j])) * 1.5)
+    if gob[j] > 0.05:
+        g = gob[j] * _s01((1.15 - ((s + 0.24 * h[j]) / (0.21 * h[j])) ** 2 - t2 / (0.16 * d[j] * d[j])) / 0.5)
+        p += -0.22 * g
+        a *= 1.0 - 0.6 * g
+    out[0] = p
+    out[1] = a
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def shade_wall(opd, dark, wx, wy, id1, id2, id3, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, pair, cut, gob, rnd, nuc,
+               wob, x0, y0, z, ppu, tile_a, tile_b, mix, depth):
     """Optical path and absorption of the epithelium in the focal plane."""
     hh, ww = id1.shape
     px = 1.0 / ppu
-    o = np.zeros(4)
+    o = np.zeros(6)
+    f = np.zeros(2)
     fine = min(1.0, 0.35 + 0.33 * ppu)
     for r in range(hh):
         for c in range(ww):
@@ -325,59 +426,54 @@ def shade_wall(opd, dark, wx, wy, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn
                 continue
             x = x0 + (c + 0.5) * px + wx[r, c]
             y = y0 + (r + 0.5) * px + wy[r, c]
-            soft = 0.7 + 0.35 * depth * abs(nrm[i, 2])
-            e = 9.0
-            k = id2[r, c]
-            tilt = 0.0
-            s = 0.0
-            t2 = 0.0
             line = 0.0
-            for a in range(2):
-                k = id2[r, c] if a == 0 else pair[i]
-                if k < 0:
+            far = 9.0
+            sw = 0.0
+            p = a0 = flat = bulge = 0.0
+            for a in range(3):
+                k = id2[r, c] if a == 0 else id3[r, c] if a == 1 else pair[i]
+                if k < 0 or (a == 2 and (k == id2[r, c] or k == id3[r, c])):
                     continue
                 _contact(i, k, x, y, z, pos, nrm, d, h, mass, sn, ball, o)
-                s = o[2]
-                t2 = o[3]
-                tilt = o[1] * o[1]
-                sig2 = 0.42 ** 2 + (0.35 * px) ** 2 + depth * depth * tilt
-                q = 0.45 / math.sqrt(sig2) * math.exp(-0.5 * o[0] * o[0] / sig2)
-                if a == 1:
+                if sw == 0.0:
+                    _organelles(i, x, y, o[2], o[3], pos, d, h, sn, ball, gob, rnd, nuc, wob, tile_a, tile_b, mix, fine, f)
+                    p, a0, sw = f[0], f[1], 1.0
+                    flat, bulge = abs(nrm[i, 2]), rnd[i, 11]
+                e = abs(o[0])
+                sig2 = 0.42 ** 2 + (0.35 * px) ** 2 + depth * depth * o[1] * o[1]
+                q = 0.45 / math.sqrt(sig2) * math.exp(-0.5 * e * e / sig2)
+                if k == pair[i]:
                     q *= _s01((cut[i] * 1.25 * h[i] - v) / 3.0)
                 line = max(line, q)
-                e = min(e, abs(o[0]))
+                far = min(far, e)
+                w = math.exp(-1.7 * e / math.sqrt(sig2))
+                if w > 0.03:                                 # the other cell is within the section
+                    w = (w - 0.03) / 0.97
+                    _organelles(k, x, y, o[4], o[5], pos, d, h, sn, ball, gob, rnd, nuc, wob, tile_a, tile_b, mix, fine, f)
+                    p += w * f[0]
+                    a0 += w * f[1]
+                    flat += w * abs(nrm[k, 2])
+                    bulge += w * rnd[k, 11]
+                    sw += w
+            if sw == 0.0:
+                continue
+            flat /= sw
+            p = p / sw - 0.11 * line
+            a0 = a0 / sw + 0.035 * line
             # free surfaces are scalloped: every cell bulges a little, basally and at the lumen
-            dome = 1.0 - math.exp(-e / 1.6)
-            uu = u + 0.9 * (dome - 0.6) * (0.4 + rnd[i, 11])
+            dome = 1.0 - math.exp(-far / 1.6)
+            uu = u + 0.9 * (dome - 0.6) * (0.4 + bulge / sw)
             vv = v + 0.7 * (dome - 0.6)
+            soft = 0.7 + 0.35 * depth * flat
             solid = _s01(w0[r, c] / 0.3)
             inside = _s01(0.5 + 0.5 * uu / soft) * _s01(0.5 + 0.5 * vv / soft) * solid
-            # cytoplasm: two independent slowly exchanging textures = churning organelles
-            ax = (x - pos[i, 0]) * 2.6 + 131.0 * rnd[i, 8] + 1.2 * wob[i, 1]
-            ay = (y - pos[i, 1]) * 2.6 + 77.0 * rnd[i, 9] + 1.2 * wob[i, 2]
-            tex = (1.0 - mix) * _tile(tile_a, ax, ay) + mix * _tile(tile_b, ax + 40.0, ay + 90.0)
-            tex = (tex - 0.5) * fine
-            q = ((s - sn[i]) / nuc[i, 0]) ** 2 + t2 / (nuc[i, 1] ** 2)
-            in_nuc = _s01((1.35 - q) / 0.7)
-            rim = in_nuc * (1.0 - in_nuc) * 4.0
-            # organelles gather at the lumen side of the nucleus
-            apical = _s01((sn[i] - s) / 6.0 + 0.4)
-            p = 0.62 + 0.08 * (rnd[i, 3] - 0.5) + tex * (0.62 + 0.40 * apical) * (1.0 - 0.72 * in_nuc)
-            p += -0.06 * in_nuc - 0.035 * rim - 0.11 * line
-            a0 = 0.05 + 0.10 * (0.45 + apical) * (0.35 + tex) * (1.0 - 0.7 * in_nuc) + 0.035 * line + 0.008 * rim
-            if ball[i] > 0.0:                                   # rounded cells: clear cytoplasm, bright halo
-                p += 0.10 * ball[i] * _s01((1.0 - t2 / (0.42 * d[i] * d[i])) * 1.5)
-            if gob[i] > 0.05:
-                th = ((s + 0.24 * h[i]) / (0.21 * h[i])) ** 2 + t2 / (0.16 * d[i] * d[i])
-                g = gob[i] * _s01((1.15 - th) / 0.5)
-                p += -0.22 * g
-                a0 *= 1.0 - 0.6 * g
+            tex = (_tile(tile_a, x * 2.6, y * 2.6) - 0.5) * fine
             # brush border: a dense fringe lining the lumen
-            brush = math.exp(-0.5 * ((uu - 0.4) / (0.55 + 0.3 * depth * abs(nrm[i, 2]))) ** 2)
-            opd[r, c] += p * inside
+            brush = math.exp(-0.5 * ((uu - 0.4) / (0.55 + 0.3 * depth * flat)) ** 2)
             # basal surface: patchy, because the membrane is wrinkled and matrix sticks to it
-            skin = math.exp(-0.5 * (vv / (0.7 + 0.3 * depth * abs(nrm[i, 2]))) ** 2)
+            skin = math.exp(-0.5 * (vv / (0.7 + 0.3 * depth * flat)) ** 2)
             skin *= 0.25 + 1.5 * _tile(tile_b, x * 0.55 + 0.4 * z, y * 0.55)
+            opd[r, c] += p * inside
             dark[r, c] += a0 * inside + ((0.15 + 0.10 * tex) * brush + 0.13 * skin) * (0.5 + 0.5 * inside) * solid
 
 
@@ -480,7 +576,7 @@ def draw_nuclei(img, m, cen, fr, ax, amp, cond, rnd, wob, x0, y0, z, ppu, sz, vo
                 q = 1.0 / max(1.0, u0 * u0 + u1 * u1 + u2 * u2)
                 bend = q * (k1 * u0 * u1 + k2 * u0 * u2 + k3 * u1 * u2 + k4 * u0 * (q * u1 * u1 - 0.3))
                 tex = _vol(vol, l0 * 3.0 + 64.0 * rnd[i, 8] + 1.5 * wob[i, 4],
-                           l1 * 3.0 + 64.0 * rnd[i, 9] + 1.5 * wob[i, 5], l2 * 3.0 + 64.0 * rnd[i, 10])
+                           l1 * 3.0 + 64.0 * rnd[i, 9] + 1.5 * wob[i, 5], l2 * 3.0 + 64.0 * rnd[i, 0])
                 cc = mm[0, 0] * dx * dx + 2.0 * mm[0, 1] * dx * dy + mm[1, 1] * dy * dy
                 cc *= 1.0 + 0.55 * bend - lump * 0.5 * (tex - 0.9)
                 bb = mm[0, 2] * dx + mm[1, 2] * dy
@@ -492,7 +588,7 @@ def draw_nuclei(img, m, cen, fr, ax, amp, cond, rnd, wob, x0, y0, z, ppu, sz, vo
                 zb = (-bb + q) / az
                 v = 1.0 / (1.0 + math.exp(-g * (zb - zf))) - 1.0 / (1.0 + math.exp(-g * (za - zf)))
                 v *= min(1.0, 2.2 * q / math.sqrt(az))
-                con = fine * (1.0 - 0.55 * cond[i])
+                con = fine * (1.0 - 0.85 * cond[i])
                 t = 1.0 + con * (tex - 1.0)
                 if cond[i] < 0.9:
                     for s in range(2):

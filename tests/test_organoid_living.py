@@ -180,11 +180,11 @@ def test_ground_truth_matches_the_image():
     _, mask = cv2.threshold(img.astype(np.uint8), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     x0, y0, *_ = sim._view()
     p = sim.get_nuclei()["position"]
-    seen = p[np.abs(p[:, 2]) < 0.8]
+    seen = p[np.abs(p[:, 2]) < 1.5]                      # slightly out of focus counts, too
     c, r = ((seen[:, 0] - x0) * 2).astype(int), ((seen[:, 1] - y0) * 2).astype(int)
     ok = (c > 5) & (c < 507) & (r > 5) & (r < 507)
-    assert ok.sum() > 15
-    assert (mask[r[ok], c[ok]] > 0).mean() > 0.9
+    assert ok.sum() > 20
+    assert (mask[r[ok], c[ok]] > 0).mean() > 0.95
     labels = sim.get_cell_labels()
     assert labels.shape == img.shape
     assert len(np.unique(labels)) > 40
