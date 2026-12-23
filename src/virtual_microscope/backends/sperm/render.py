@@ -297,10 +297,9 @@ class SpermRenderer:
 
     PHASE_BG = 55.0      # dark-medium grey of negative phase contrast
     DAPI_BG = 5.0       # free dye and stray light
-    _GAIN = {10: 2.5, 20: 2.4, 40: 2.5, 100: 2.7}
+    _GAIN = {10: 3.7, 20: 3.5, 40: 3.4, 100: 3.4}
 
     def __init__(self, seed: int = 42):
-        self._rng = np.random.default_rng(int(seed) + 918273)
         self._discs = {k: np.column_stack(sp._disc(v[0])) for k, v in _SAMPLES.items()}
         self._optics_dirt: dict[tuple[int, int], np.ndarray] = {}
         self._dirt_seed = int(seed) + 4711
@@ -383,8 +382,8 @@ class SpermRenderer:
         c -= big[:shape[0], :shape[1]]
         c *= np.float32(self._GAIN[obj])
         # Bright side saturates slowly, dark side cannot go below no light.
-        out = np.where(c > 0.0, 3.3 * (1.0 - np.exp(-np.maximum(c, 0.0) / 3.3)),
-                       -0.72 * (1.0 - np.exp(np.minimum(c, 0.0) / 0.72)))
+        out = np.where(c > 0.0, 3.4 * (1.0 - np.exp(-np.maximum(c, 0.0) / 3.4)),
+                       -0.66 * (1.0 - np.exp(np.minimum(c, 0.0) / 0.95)))
         return (self.PHASE_BG * self._illumination(shape) * (1.0 + out)).astype(np.float32)
 
     def render_dapi(self, sim, origin, scale: float, shape, shutter: float = 0.005) -> np.ndarray:
