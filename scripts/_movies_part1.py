@@ -173,11 +173,12 @@ def movie_blood_smear(seed: int = 0) -> list[np.ndarray]:
 # ── 3. cardio ────────────────────────────────────────────────────────────────
 
 def movie_cardio(seed: int = 0) -> list[np.ndarray]:
-    """20x swirling iPSC-cardiomyocyte syncytium beating rhythmically.
+    """20x iPSC-cardiomyocyte culture beating in real time (0.05 s per frame at 20 fps).
 
-    Phase-contrast contraction wave reveal -> smooth cross-fade into vivid
-    GCaMP6f (green) systolic waves + Cx43/N-cadherin (amber-orange) junctions +
-    SLM optical pacing pulse at frame 56.
+    Phase contrast first: the layer twitches once a second and drags its debris
+    along. Then a cross-fade into GCaMP6f (green) with the Cx43 plaques (amber)
+    that carry the wave, and at frame 58 a spot of blue light takes the pacing
+    over until it is switched off again.
     """
     from virtual_microscope.backends.cardio import create_sim
 
@@ -185,15 +186,16 @@ def movie_cardio(seed: int = 0) -> list[np.ndarray]:
     sim = create_sim(
         grid_size=512,
         n_cells=300,
-        normal_freq=1.1,
+        normal_freq=1.0,
         arrhythmia_fraction=0.0,
-        coupling_strength=2.4,
+        coupling_strength=2.0,
         seed=seed,
         internal_scale=4,
     )
     sim.auto_step = False
     sim.current_objectiv = 20
     sim._dof = sim._dof_table.get(20, 4.0)
+    sim.step(0.6)                      # start just before a beat, not on a cold dish
 
     # Calibrate Cx43 junctional bounds once at baseline
     cx43_probe = snap_mode(sim, mode=2, exposure=60.0, intensity=1.0)
@@ -203,18 +205,18 @@ def movie_cardio(seed: int = 0) -> list[np.ndarray]:
     yy, xx = np.ogrid[:512, :512]
     slm_spot = ((xx - 340) ** 2 + (yy - 180) ** 2) <= (42 ** 2)
 
-    n_frames = 96
+    n_frames = 100
     frames: list[np.ndarray] = []
     for i in range(n_frames):
-        if i == 56:
+        if i == 58:
             sim._handle_mask(slm_spot)
-        elif i == 72:
+        elif i == 82:
             sim._handle_mask(None)
         if i > 0:
-            sim.step(dt=0.22)
+            sim.step(dt=0.05)          # one camera frame of culture time
 
         bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0))
-        alpha = smoothstep(20, 32, i)
+        alpha = smoothstep(26, 38, i)
         if alpha <= 0.0:
             frames.append(bf)
             continue
@@ -222,8 +224,8 @@ def movie_cardio(seed: int = 0) -> list[np.ndarray]:
         gcamp = snap_mode(sim, mode=1, exposure=55.0, intensity=1.0)
         cx43 = snap_mode(sim, mode=2, exposure=60.0, intensity=1.0)
 
-        # Fixed diastolic floor subtraction makes every beat pulse dark -> blazing emerald
-        gcamp_rgb = _linear_lut(gcamp, (18.0, 245.0, 72.0), lo=22.0, hi=248.0, gamma=1.18)
+        # A fixed diastolic floor makes every beat pulse from dark to emerald
+        gcamp_rgb = _linear_lut(gcamp, (18.0, 245.0, 72.0), lo=42.0, hi=248.0, gamma=1.18)
         cx43_rgb = _linear_lut(cx43, (255.0, 118.0, 32.0), lo=cx43_lo, hi=cx43_hi)
         fluo = screen_merge(gcamp_rgb, (cx43_rgb.astype(np.float32) * 0.85).astype(np.uint8))
         comp = overlay_fluo_on_bf(bf, fluo, bf_weight=0.16, fluo_weight=1.0)
