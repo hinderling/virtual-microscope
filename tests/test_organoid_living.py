@@ -204,9 +204,15 @@ def test_focus_travels_through_the_volume():
 def test_culture_reaches_a_steady_state():
     t = ts.Organoids(9, 70.0, 20.0, 400, 3, (256.0, 256.0, 0.0), neighbours=False)
     n0 = t.n
+    dividing = []
     for _ in range(500):
         t.step(1.0, 1.0)
+        dividing.append(int((t.f["mit"][:t.n] >= 0).sum()))
     assert 0.6 * n0 < t.n < 1.9 * n0
+    # a crowded culture divides slowly but steadily, never in synchronous waves
+    late = np.array(dividing[200:])
+    assert late.min() > 0
+    assert late.max() < 5 * np.median(late)
     assert t.nb_ <= ts.MAX_BODIES
     assert np.isfinite(t.f["pos"][:t.n]).all()
 

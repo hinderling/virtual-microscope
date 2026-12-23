@@ -731,6 +731,7 @@ class Organoids:
         self.leak = np.zeros(no)              # ... and sudden release
         self.secrete = np.zeros(no)           # ... and the part driven by a drug
         self.n0 = np.zeros(no)
+        self.pace = np.ones(no)               # cell cycle speed; falls as the organoid fills up
         self.vol = np.zeros(no)
         self.surf = np.zeros(no)
         self.mid = np.zeros((no, 3))
@@ -1005,9 +1006,9 @@ class Organoids:
         f, c = self.f, self.cr
         clk = f["clk"] if cycle else f["clk"].copy()
         live_cells(self.n, dt, tf, f["pos"], f["act"], f["rnd"], f["wob"], f["pul"], self.kick, f["h"], f["mass"], f["c"],
-                   f["tipz"], f["pan"], f["gob"], clk, f["spd"], f["mit"], f["die"], f["sn"], self.i["org"],
-                   self.nb, self.nnb, self.dpref, self.hpref, self.stretch, self.swell, self.wall, self.width,
-                   self.ncr, self.tip, c["zone"], c["mat"], self.cr_org)
+                   f["tipz"], f["pan"], f["gob"], clk, f["spd"] * self.pace[self.i["org"]], f["mit"],
+                   f["die"], f["sn"], self.i["org"], self.nb, self.nnb, self.dpref, self.hpref, self.stretch,
+                   self.swell, self.wall, self.width, self.ncr, self.tip, c["zone"], c["mat"], self.cr_org)
 
     def _move(self, dt: float) -> None:
         f, n = self.f, self.n
@@ -1160,13 +1161,16 @@ class Organoids:
         f, n, rng = self.f, self.n, self.rng
         mit, die = f["mit"][:n], f["die"][:n]
         org = self.i["org"][:n]
+        # contact inhibition: a full organoid cycles slowly (rather than stopping cells at the last
+        # step, which would release them in synchronous waves)
         full = np.array([np.sum(org == o) / max(self.n0[o], 1) for o in range(self.n_org)])
+        pace = self.pace[:self.n_org]
+        pace += min(dt * tf / 10.0, 1.0) * (np.clip((1.65 - full) / 0.6, 0.0, 1.0) - pace)
         loose = f["d"][:n] / np.maximum(self.dpref[:n] * self.stretch[:n], 1.0)
-        # G2 -> M, held back where cells are squeezed and when the organoid outgrows its gel
+        # G2 -> M, held back where cells are squeezed
         ready = np.nonzero((f["clk"][:n] >= 1.0) & (mit < 0) & (die < 0) & (self.i["sis"][:n] < 0))[0]
         for j in ready:
-            room = float(np.clip((1.5 - full[org[j]]) / 0.35, 0.0, 1.0) * smooth01((loose[j] - 0.84) / 0.12))
-            if rng.random() < dt * tf * 0.5 * room:
+            if rng.random() < dt * tf * 0.2 * smooth01((loose[j] - 0.80) / 0.14):
                 self._enter_mitosis(j)
         before = self.next_uid, self.n
         for j in np.nonzero((mit >= T_ANA) & (self.i["sis"][:n] < 0) & (self.i["kid"][:n] < 1))[0]:
