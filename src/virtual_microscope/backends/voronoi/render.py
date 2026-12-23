@@ -111,9 +111,10 @@ class View:
         tab[k, kn.CX], tab[k, kn.CY] = pos.T
         # Without cadherins the cells contract into domes
         tab[k, kn.ROUND] = rnd = np.maximum(rnd, 0.26 * smooth(t.egta))
-        # Squeezed cells are tall, stretched ones thin
+        # Squeezed cells are tall, stretched ones thin (up to where phase contrast is darkest:
+        # beyond that point nuclei and granules would vanish)
         volume = t.bulk[k] * t.base[k] * t._growth(k)
-        tab[k, kn.HEIGHT] = 1.15 * np.clip((volume * t.a_ref / area) ** 0.45, 0.65, 1.5) * (1.0 - 0.25 * t.egta)
+        tab[k, kn.HEIGHT] = 1.15 * np.clip((volume * t.a_ref / area) ** 0.45, 0.65, 1.10) * (1.0 - 0.25 * t.egta)
         tab[k, kn.BALL_R] = r_cell
         tab[k, kn.BALL_H] = 1.30 * (1.0 - 0.95 * smooth((t.ext[k] - 8.0) / 18.0))
         tab[k, kn.BX], tab[k, kn.BY] = pos.T

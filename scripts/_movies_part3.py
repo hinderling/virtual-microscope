@@ -458,67 +458,37 @@ def movie_volvox(seed: int = 0) -> list[np.ndarray]:
 # ── 10. voronoi ──────────────────────────────────────────────────────────────
 
 def movie_voronoi(seed: int = 0) -> list[np.ndarray]:
-    """20x confluent MDCK monolayer: XY slide pan + Z-focus rack + Phase->DAPI->Ecad->Composite."""
+    """20x living epithelium: one cell rounds up, divides and settles back between its neighbours.
+
+    Phase contrast -> chromosomes and E-cadherin during metaphase, anaphase and cytokinesis ->
+    phase contrast again while the daughters flatten.
+    """
     from virtual_microscope.backends.voronoi import create_sim
 
-    sim = create_sim(n_cells=90, seed=seed, internal_scale=4)
+    sim = create_sim(seed=seed)
     sim.current_objectiv = 20
     sim._dof = sim._dof_table.get(20, 4.0)
+    sheet = sim._tissue
+    # The sheet always holds a cell close to the middle that is about to enter mitosis
+    ready = sheet.live[(sheet.mit[sheet.live] < 0.0) & (sheet.phase[sheet.live] > 0.99)]
+    off = sheet.position(ready) - 256.0
+    x, y = off[np.argmin(np.hypot(off[:, 0], off[:, 1]))]
 
-    n_frames = 96
     frames: list[np.ndarray] = []
-
-    for i in range(n_frames):
-        u = i / float(n_frames - 1)
-        # Smooth organic XY slide pan staying safely inside the 512x512 world at 20x (fov=256)
-        dx = 68.0 * np.sin(2.0 * np.pi * u * 0.65 - 0.5)
-        dy = 46.0 * np.sin(2.0 * np.pi * u * 0.45 + 0.3)
-        sim.camera_offset = np.array([dx, dy], dtype=float)
-
-        # Gentle Z-focus rack at the beginning (-10 um -> sharp 0.0 um by frame 18)
-        z_in = 1.0 - smoothstep(0.0, 18.0, float(i))
-        sim.focal_plane = float(-10.5 * z_in)
-
-        # Seamless channel sweep:
-        #   0..22: Phase-contrast (with Z focus-in)
-        #  22..33: Phase -> DAPI royal blue
-        #  33..46: DAPI royal blue
-        #  46..57: DAPI -> E-cadherin magenta
-        #  57..69: E-cadherin magenta
-        #  69..80: E-cadherin -> DAPI + E-cadherin multicolor composite
-        #  80..95: Multicolor composite
-        w_bf = 1.0 - smoothstep(22.0, 33.0, float(i))
-        w_dapi_solo = smoothstep(22.0, 33.0, float(i)) * (1.0 - smoothstep(46.0, 57.0, float(i)))
-        w_ecad_solo = smoothstep(46.0, 57.0, float(i)) * (1.0 - smoothstep(69.0, 80.0, float(i)))
-        w_comp = smoothstep(69.0, 80.0, float(i))
-
-        bf_rgb = None
-        if w_bf > 0.0:
-            bf_raw = snap_mode(sim, mode=0, exposure=55.0)
-            bf_rgb = _format_phase_fixed(bf_raw, lo=16.0, hi=238.0)
-
-        dapi_rgb = None
-        if (w_dapi_solo + w_comp) > 0.0:
-            nuc_raw = snap_mode(sim, mode=1, exposure=100.0)
-            dapi_rgb = tint_linear(nuc_raw, LUT_DAPI, gain=1.08, floor=1.5, gamma=0.95)
-
-        ecad_rgb = None
-        if (w_ecad_solo + w_comp) > 0.0:
-            mem_raw = snap_mode(sim, mode=2, exposure=100.0)
-            ecad_rgb = tint_linear(mem_raw, LUT_MAGENTA, gain=1.28, floor=2.0, gamma=0.95)
-
+    for i in range(96):
+        u = i / 95.0
+        # A slow hand on the stage
+        sim.camera_offset = np.array([x + 26.0 * (u - 0.5), y + 14.0 * np.sin(np.pi * (u - 0.5))])
+        fluo = smoothstep(26.0, 35.0, float(i)) * (1.0 - smoothstep(70.0, 80.0, float(i)))
         acc = np.zeros((512, 512, 3), dtype=np.float32)
-        if w_bf > 0.0 and bf_rgb is not None:
-            acc += bf_rgb.astype(np.float32) * w_bf
-        if w_dapi_solo > 0.0 and dapi_rgb is not None:
-            acc += dapi_rgb.astype(np.float32) * w_dapi_solo
-        if w_ecad_solo > 0.0 and ecad_rgb is not None:
-            acc += ecad_rgb.astype(np.float32) * w_ecad_solo
-        if w_comp > 0.0 and dapi_rgb is not None and ecad_rgb is not None:
-            acc += screen_merge(dapi_rgb, ecad_rgb).astype(np.float32) * w_comp
-
+        if fluo < 1.0:
+            acc += (1.0 - fluo) * _format_phase_fixed(snap_mode(sim, mode=0, exposure=50.0), lo=14.0, hi=236.0)
+        if fluo > 0.0:
+            dna = tint_linear(snap_mode(sim, mode=1, exposure=62.0), LUT_DAPI, gain=1.15, floor=2.0, gamma=0.92)
+            ecad = tint_linear(snap_mode(sim, mode=2, exposure=62.0), LUT_MAGENTA, gain=1.20, floor=2.0, gamma=0.92)
+            acc += fluo * screen_merge(dna, ecad)
         frames.append(np.clip(acc, 0.0, 255.0).astype(np.uint8))
-
+        sim.step(0.7)
     return frames
 
 

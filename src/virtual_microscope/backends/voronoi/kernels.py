@@ -212,8 +212,6 @@ def shade_phase(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coa
             # shows depends on how steeply the lateral membranes stand
             seam = vary = f32(0.0)
             if d < f32(6.5):
-                seam = d / f32(0.62)
-                seam = math.exp(-seam * seam)
                 j = id2[y, x]
                 vary = f32(0.6)
                 if j >= 0:
@@ -226,7 +224,10 @@ def shade_phase(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coa
                     vary = min(max(f32(0.55) + f32(0.60) * vary, f32(-0.45)), f32(1.7))
                     m2 = max(m, table[j, ROUND])
                     vary *= one - f32(0.7) * m2
-                flat -= table[k, HEIGHT] * f32(0.36) * seam * vary
+                # Upright membranes give a fine line, slanting ones a broad one
+                seam = d / (f32(0.44) + f32(0.20) * abs(vary))
+                seam = math.exp(-seam * seam)
+                flat -= table[k, HEIGHT] * f32(0.38) * seam * vary
                 wide = d / f32(1.9) - one
                 flat += f32(0.05) * vary * math.exp(-wide * wide)    # cortical ridge next to the cleft
             grain = (f32(0.060) * tf + f32(0.055) * tc) * t * (f32(0.55) + f32(0.6) * bump) * (one - f32(0.80) * nuc[y, x])
