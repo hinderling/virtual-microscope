@@ -68,7 +68,7 @@ class View:
         # The same amount of histone in a smaller nucleus is brighter
         dense = c.amp_dna * (c.dna / 2.0) * (165.0 / np.maximum(c.narea, 40.0)) ** 0.8
         # Chromatin gathers into threads before the envelope opens
-        thread = 1.0 + 1.6 * ramp(0.0, 0.12, c.u) * (c.phase == 3)
+        thread = 1.0 + 1.6 * ramp(0.0, 0.12, c.u) * (1.0 - ramp(0.25, 0.40, c.u))
         self.nuclei(buf, dense, c.vis, 0.17 * thread, 0.36, 0.08, 0.45)
         self.chromosomes(buf, 2.9 * c.amp_dna, 0.0)
         self.remains(buf, 2.1 * self.c.corpses.dna)
@@ -298,7 +298,7 @@ class View:
             blur = np.minimum(0.6 * self.soft(zs), 3.5)
             st = np.concatenate([0.12 * np.sin(on * 1.0), np.zeros(x.size)])
             tu = np.concatenate([on * 1.0, np.zeros(x.size)])
-            self._balls(glow, xs, ys, rs_, 0.8 * am, blur, st, tu, 0.7, rough=0.16)
+            self._balls(glow, xs, ys, rs_, 0.8 * am, blur, st, tu, 0.7, rough=0.07)
             self._balls(opd, xs, ys, rs_ * 1.12, 0.75 * am, blur, st, tu, 0.7)
             # Condensed chromatin is dark inside the bright body
             seen = np.flatnonzero(d.on & (d.p > 0.26))

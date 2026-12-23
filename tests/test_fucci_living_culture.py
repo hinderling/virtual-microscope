@@ -52,10 +52,39 @@ def test_nothing_jumps(movie):
             if a[i][4] != 3 and b[i][4] != 3:             # there is no nucleus during mitosis
                 size.append(abs(a[i][3] - b[i][3]))
             colour.append(max(abs(a[i][1] - b[i][1]), abs(a[i][2] - b[i][2])))
-    assert max(far) < 1.2, f"a nucleus jumped {max(far):.2f} um in 0.1 s"
+    assert max(far) < 0.6, f"a nucleus jumped {max(far):.2f} um in 0.1 s"
     assert np.median(far) > 0.005, "the culture stands still"
     assert max(colour) < 0.12
-    assert max(size) < 0.8
+    assert max(size) < 0.2
+
+
+def test_sisters_look_the_same_before_and_after_the_cut():
+    """At the moment of division nothing changes in the picture, neither chromatin nor cell bodies."""
+    sim = create_sim(seed=5)
+    for _ in range(10):
+        sim.step(1.0)
+    seen = 0
+    for _ in range(120):
+        c = sim._cult
+        ripe = np.flatnonzero((c.twin >= 0) & (c.timer > 0.985 * c.durations[3]))
+        if not len(ripe):
+            sim.step(0.05)
+            continue
+        k, j = int(ripe[0]), int(c.twin[ripe[0]])
+        sim.camera_offset[:] = c.x[k] - 256.0, c.y[k] - 256.0
+        sim.current_objectiv = 40
+        before = {m: cv2.GaussianBlur(_snap(sim, m), (0, 0), 1.5) for m in (0, 5)}
+        while c.twin[k] == j:
+            sim.step(0.05)
+        for m, old in before.items():
+            change = np.abs(cv2.GaussianBlur(_snap(sim, m), (0, 0), 1.5) - old)
+            for q in (k, j):                              # look at the sisters, not at restless neighbours
+                u, v = (int(256 + 4 * (d - 256.0)) for d in (c.wx[q] - sim.camera_offset[0], c.wy[q] - sim.camera_offset[1]))
+                assert change[v - 20:v + 20, u - 20:u + 20].max() < 14, f"mode {m} pops at division"
+        seen += 1
+        if seen >= 4:
+            break
+    assert seen >= 2
 
 
 def test_same_story_at_any_time_step():

@@ -141,12 +141,12 @@ def draw_chromosomes(buf, ox, oy, sc, W, H, idx, x, y, wx, wy, ang, rn, u, cond,
         early = rn[k] + math.hypot(wx[k] - x[k], wy[k] - y[k]) if poles[k] <= 0.02 else 0.0
         reach = max(11.0 * math.sqrt(size[k]) + poles[k], early) + 3.0 + 3.0 * soft[k]
         prog = u[k]
-        wide = 6.6 * math.sqrt(size[k]) * (1.0 - 0.20 * _step((prog - 0.52) / 0.3))
+        wide = 6.6 * math.sqrt(size[k]) * (1.0 - 0.20 * _step((prog - 0.52) / 0.3) - 0.10 * _step((prog - 0.74) / 0.2))
         apart = poles[k]
         two = 2 if apart > 0.02 else 1
         ana = _step((prog - 0.52) / 0.10)
         tel = _step((prog - 0.72) / 0.18)
-        slim = 0.42 + 0.38 * tel
+        slim = 0.42 + 0.20 * tel
         sg = math.sqrt(slim * slim + soft[k] * soft[k])
         gain = 1.35 * slim / sg * (1.0 if two == 2 else 2.0) * (1.0 + 0.25 * tel)
         for m in range(_images(x[k], y[k], reach, ox, oy, sc, W, H, w, h, img)):
@@ -357,7 +357,7 @@ def draw_balls(buf, ox, oy, sc, W, H, x, y, r, amp, soft, stretch, turn, hollow,
                         t = min(q / big, 1.0)
                         shape = (0.45 + 0.55 * math.sqrt(1.0 - t * t)) * (1.0 - ring) + ring * (0.55 + 0.55 * t * t * t)
                         if rough > 0.0:
-                            shape *= 1.0 + rough * _sample(tile, ppu, a + 7.3 * k, b + 3.1 * k) / (1.0 + s * s)
+                            shape *= 1.0 + rough * _sample(tile, ppu, 0.4 * a + 7.3 * k, 0.4 * b + 3.1 * k) / (1.0 + s * s)
                         buf[j, i] += level * e * shape
 
 

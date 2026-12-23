@@ -307,7 +307,7 @@ class Culture:
         grown = np.select([self.phase[k] == G1, self.phase[k] == S, self.phase[k] == G2],
                           [158.0 + 24.0 * p, 182.0 + 62.0 * p, 244.0 + 34.0 * p], 278.0)
         young = np.where(self.phase[k] == G1, np.exp(-self.birth[k] / 4.0), 0.0)
-        return (grown * (1.0 - young) + 72.0 * young) * self.nsize[k] * self.nucleus_share
+        return (grown * (1.0 - young) * self.nsize[k] + 74.0 * young * self.size[k]) * self.nucleus_share
 
     def _long_axis(self, k: int) -> float:
         """Cells divide along their long axis (Hertwig)."""
@@ -367,6 +367,8 @@ class Culture:
                 self.wx[q] = self.x[k] + s * self.ax_c[k] * self.poles[k]
                 self.wy[q] = self.y[k] + s * self.ax_s[k] * self.poles[k]
             self.vis[j], self.shell[j] = self.vis[k], self.shell[k]
+            # The new envelope closes tightly around the chromosomes, then the nucleus swells
+            self.narea[k] = self.narea[j] = (54.0 + 20.0 * float(ramp(0.82, 1.0, u[k]))) * self.size[k] * self.nucleus_share
         self.z = self.nz * (1.0 - 0.6 * self.rnd) + 1.0 * self.rnd
         self.z[self.twin[split]] = self.z[split]
         mc.shape_nuclei(n, np.maximum(self.vis, self.shell), self.narea * shrink ** 2, self.n1, self.n2, self.ang, self.w[:, mc.W_NUC:mc.W_NUC + 8],
@@ -407,7 +409,6 @@ class Culture:
             self.phase[j], self.timer[j], self.birth[j] = G1, 0.0, 0.0
             across = self.axis[k] + 0.5 * math.pi         # flat plates turn into flat nuclei
             for q in (k, j):
-                self.narea[q] = 72.0 * self.nsize[q] * self.nucleus_share
                 self.n1[q], self.n2[q] = 0.34 * math.cos(2 * across), 0.34 * math.sin(2 * across)
                 self.nz[q] = 0.0
             self.n = max(self.n, j + 1)
@@ -505,6 +506,9 @@ class Culture:
             self.nx[q], self.ny[q] = sign * c * (poles - sep), sign * s * (poles - sep)
             self.pol[q] = math.atan2(sign * s, sign * c) + 0.8 * self.w[q, mc.W_TURN]     # sisters crawl apart
             self.e1[q] = self.e2[q] = 0.0
+        # From now on two bodies with one lobe each take part in the pushing
+        self.sep[k] = self.sep[j] = 0.0
+        self.here[j], self.rnd[j], self.Rb[j] = 1.0, self.rnd[k], self.Rb[k]
         self.line[k] = self._descend(int(self.line[k]), 1)
         dice = self._dice(k, 4)
         self.g1_rate[k] = np.clip(dice.lognormal(0.0, 0.24), 0.58, 1.7)
@@ -528,7 +532,8 @@ class Culture:
         want = self._natural_radius(k) * (1.24 - 0.24 * ramp(0.02, 0.22, self.press))
         self.R += (want - self.R) * (1.0 - math.exp(-h / 5.0))
         if n:
-            firm = np.where(self.alive, self.vis, 0.0)
+            # Chromosomes on the spindle push nobody; new nuclei become firm little by little
+            firm = np.where(self.alive & ((self.phase != M) | (self.u < 0.2)), self.vis * ease, 0.0)
             # The nucleus trails behind the leading edge and sits off centre
             back = -0.30 * ramp(0.1, 0.5, np.hypot(self.vx, self.vy))
             tx = 0.55 * w[:, mc.W_OFF] + back * np.cos(self.pol)
