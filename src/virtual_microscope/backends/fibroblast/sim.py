@@ -27,6 +27,7 @@ from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 from . import culture as K
 from . import render
+from .surroundings import ACTIN, DAPI, DIC, Surroundings
 
 FIBRE_TYPES = {K.VENTRAL: "ventral", K.DORSAL: "dorsal", K.CAP: "perinuclear_cap", K.ARC: "transverse_arc"}
 VISIBLE = 0.05            # fibres and adhesions below this level are not counted
@@ -253,16 +254,7 @@ class FibroblastSim(SimBase):
         self._records: dict[int, dict] = {}       # fibre / adhesion uid -> persistent description
         self._dicts_version = -1
 
-        # Dust on the coverslip (x, y, radius, optical path) and a few floating beads
-        n_dust = max(12, int(self.width * self.height / 18000))
-        n_bead = max(1, int(self.rng.poisson(max(1, n_cells // 10))))
-        size = np.array([self.width, self.height])
-        self._dust = np.column_stack([
-            self.rng.uniform(8, size - 8, (n_dust, 2)), self.rng.uniform(0.45, 1.15, n_dust),
-            self.rng.uniform(0.18, 0.50, n_dust)])
-        self._beads = np.column_stack([
-            self.rng.uniform(22, size - 22, (n_bead, 2)), self.rng.uniform(1.4, 2.5, n_bead)])
-        self._bg_grad = self.rng.uniform(-1.8, 1.8, 2)     # slightly uneven illumination
+        self.surroundings = Surroundings(self.width, self.height, seed)
 
     # ------------------------------------------------------------------
     # Rendering
@@ -286,7 +278,7 @@ class FibroblastSim(SimBase):
         key = self._view_key()
         if self._view_cache is None or self._view_cache[0] != key:
             x0, y0, scale, h, w = self._viewport_params()
-            self._view_cache = key, render.views(self.culture, x0, y0, scale, (h, w))
+            self._view_cache = key, render.views(self.culture, x0, y0, scale, (h, w), self._focus())
         return self._view_cache[1]
 
     def _render_transmitted_fields(self) -> OpticalPathField:
@@ -296,17 +288,11 @@ class FibroblastSim(SimBase):
         if cached is not None:
             return cached
         x0, y0, scale, h, w = self._viewport_params()
-        opd, absorb, scatter = render.optical_path(self.culture, self._cell_views(), (h, w), self._focus())
-        one = np.ones(1)
-        for spots in (self._dust, self._beads):
-            for q in spots:
-                x, y = (q[0] - x0) * scale, (q[1] - y0) * scale
-                r = math.sqrt((q[2] * scale) ** 2 + 0.5)
-                if not (-r < x < w + r and -r < y < h + r):
-                    continue
-                amp = (q[3] if len(q) > 3 else 0.85) * min(1.0, (q[2] * scale / r) ** 2)
-                for field, gain in ((opd, 1.0), (absorb, 0.2), (scatter, 0.8)):
-                    render.bumps(field, one * x, one * y, one * r, one * r, one, 0 * one, one * amp * gain, 0.6 * one)
+        opd, absorb, scatter = render.optical_path(self.culture, self._cell_views(), (h, w), self._focus(), _blur)
+        loose = np.zeros((h, w), np.float32)
+        self.surroundings.draw(loose, DIC, x0, y0, scale, self._focus())
+        for field, gain in ((opd, 1.0), (absorb, 0.2), (scatter, 0.8)):
+            field += np.float32(gain) * loose
         for field in (opd, absorb, scatter):
             np.maximum(field, 0.0, out=field)
         if len(self._tx_field_cache) >= 8:
@@ -326,19 +312,20 @@ class FibroblastSim(SimBase):
         k = np.float32(0.125 * root * 0.70710678)
         shear = (cv2.Sobel(mix, cv2.CV_32F, 1, 0, ksize=3) + cv2.Sobel(mix, cv2.CV_32F, 0, 1, ksize=3)) * k
         img = np.tanh(shear) * np.float32(98.0) - cv2.GaussianBlur(field.absorb, (0, 0), max(0.45, 0.42 * root)) * np.float32(22.0)
-        img += np.float32(143.0) + np.float32(self._bg_grad[0]) * np.linspace(-1, 1, w, dtype=np.float32)[None, :]
-        img += np.float32(self._bg_grad[1]) * np.linspace(-1, 1, h, dtype=np.float32)[:, None]
+        img += np.float32(143.0) + self.surroundings.on_camera((h, w))
         return np.clip(img, 0.0, 255.0).astype(np.uint8)
 
     def _render_fluorescence(self, mode: int) -> np.ndarray:
         """Clean photon field of DAPI (1) or phalloidin (2) on a dark pedestal of 4."""
-        _, _, _, h, w = self._viewport_params()
+        x0, y0, scale, h, w = self._viewport_params()
         views = self._cell_views()
         if mode == 1:
             sig = render.dapi(self.culture, views, (h, w), self._focus(), _blur)
+            self.surroundings.draw(sig, DAPI, x0, y0, scale, self._focus())
         else:
             foci = self._profile().get("foci", 0.0) * self._drug_effect
             sig = render.phalloidin(self.culture, views, (h, w), _blur, foci)
+            self.surroundings.draw(sig, ACTIN, x0, y0, scale, self._focus())
             # Soft shoulder of the camera curve: heavy cables do not burn out
             sig = np.float32(330.0) * sig / (sig + np.float32(230.0))
         return np.clip(np.float32(4.0) + sig, 0.0, 255.0).astype(np.uint8)
@@ -497,6 +484,7 @@ class FibroblastSim(SimBase):
         self._strain_felt += (self._stretch_strain - self._strain_felt) * (1.0 - math.exp(-dt / STRAIN_ONSET))
         self._update_environment()
         self.culture.run(effective, self._substep)
+        self.surroundings.step(dt)
         self._state_version += 1
 
     def step_autonomous(self, dt: float = 1.0):
