@@ -77,8 +77,8 @@ from virtual_microscope.backends.fucci.sim import FucciSim
 from virtual_microscope._init_standard import load_cfg
 
 
-def create_sim(n_cells=320, seed=42, g1_duration=30, s_duration=15, g2_duration=10, m_duration=8, division_on_m=True, width=512, height=512, internal_scale=4) -> FucciSim:
-    """Create a living FUCCI culture; about 330 cells make a 512 um field confluent."""
+def create_sim(n_cells=340, seed=42, g1_duration=30, s_duration=15, g2_duration=10, m_duration=8, division_on_m=True, width=512, height=512, internal_scale=4) -> FucciSim:
+    """Create a living FUCCI culture; about 400 cells make a 512 um field confluent."""
     return FucciSim(
         n_cells=n_cells, seed=seed, width=width, height=height, internal_scale=internal_scale,
         g1_duration=g1_duration, s_duration=s_duration, g2_duration=g2_duration, m_duration=m_duration,
@@ -86,7 +86,7 @@ def create_sim(n_cells=320, seed=42, g1_duration=30, s_duration=15, g2_duration=
     )
 
 
-def setup_fucci(n_cells=320, seed=42, g1_duration=30, s_duration=15, g2_duration=10, m_duration=8, division_on_m=True, **kwargs):
+def setup_fucci(n_cells=340, seed=42, g1_duration=30, s_duration=15, g2_duration=10, m_duration=8, division_on_m=True, **kwargs):
     """Programmatic setup — .cfg is single source of truth for devices/channels."""
     sim = create_sim(n_cells=n_cells, seed=seed, g1_duration=g1_duration, s_duration=s_duration, g2_duration=g2_duration, m_duration=m_duration, division_on_m=division_on_m)
     core = load_cfg(

@@ -45,7 +45,7 @@ CHANNELS = {
     SYTOX: ("SYTOX-Blue", "SCFP2(434/474)", "UV"),
 }
 # Grey levels at 50 ms and full power; light of the medium and of the cytoplasm
-LEVEL = {GEMININ: 118.0, CDT1: 122.0, H2B: 78.0, SYTOX: 84.0}
+LEVEL = {GEMININ: 150.0, CDT1: 130.0, H2B: 82.0, SYTOX: 90.0}
 FLOOR = {GEMININ: 5.0, CDT1: 4.0, H2B: 3.4, SYTOX: 3.6}
 CYTOSOL = {GEMININ: 3.4, CDT1: 1.9, H2B: 1.1, SYTOX: 1.6}
 HAZE = {GEMININ: 0.16, CDT1: 0.14, H2B: 0.13, SYTOX: 0.12}
@@ -77,7 +77,7 @@ class FucciSim(SimBase):
     _fucci_timer = _per_cell("timer", "Progress in the current phase (s at full speed).")
     _fucci_mitotic_blend = _per_cell("open", "1 when the nuclear envelope is gone.")
 
-    def __init__(self, n_cells: int = 320, width: int = 512, height: int = 512, viewport_width: int = 512,
+    def __init__(self, n_cells: int = 340, width: int = 512, height: int = 512, viewport_width: int = 512,
                  viewport_height: int = 512, seed: int = 42, internal_scale: int = 4, nucleus_fraction: float = 0.45,
                  g1_duration: float = 30, s_duration: float = 15, g2_duration: float = 10, m_duration: float = 8,
                  division_on_m: bool = True, max_cells: int | None = None):

@@ -49,18 +49,18 @@ class View:
 
     # ── Nuclei ────────────────────────────────────────────────────────────
 
-    def nuclei(self, buf, level, grain, hole, rim, dome) -> None:
+    def nuclei(self, buf, level, show, grain, hole, rim, dome) -> None:
         c = self.c
         n = c.n
         soft = self.soft(c.z)
         blur = self.k * np.abs(c.z - self.focus)
         r2 = c.narea / math.pi
-        amp = level * c.vis * c.nuc_scale ** -1.2 * r2 / (r2 + 1.6 * blur ** 2)
+        amp = level * show * c.nuc_scale ** -1.2 * r2 / (r2 + 1.6 * blur ** 2)
         idx = np.flatnonzero((amp[:n] > 1e-3) & self._seen(c.wx[:n], c.wy[:n], 24.0 + 1.4 * soft[:n]))
         ta, tb, share = self.tex.chromatin(math.hypot(self.psf * 0.6, self.k * self.focus))
         fine = 1.0 / (1.0 + (blur / 0.6) ** 2)
         rs.draw_nuclei(buf, *self.box, idx, c.wx, c.wy, c.ang, c.nr, amp, soft, grain * c.contrast * fine, ta, tb, share,
-                       c.tex, c.nucleoli, c.nz, hole, rim, dome)
+                       c.tex, c.spots, c.nz, hole, rim, dome)
 
     def h2b(self) -> np.ndarray:
         """Chromatin: interphase nuclei, chromosomes, remains of dead cells."""
@@ -69,7 +69,7 @@ class View:
         dense = c.amp_dna * (c.dna / 2.0) * (165.0 / np.maximum(c.narea, 40.0)) ** 0.8
         # Chromatin gathers into threads before the envelope opens
         thread = 1.0 + 1.6 * ramp(0.0, 0.12, c.u) * (c.phase == 3)
-        self.nuclei(buf, dense, 0.23 * thread, 0.52, 0.10, 0.42)
+        self.nuclei(buf, dense, c.vis, 0.17 * thread, 0.36, 0.08, 0.45)
         self.chromosomes(buf, 2.9 * c.amp_dna, 0.0)
         self.remains(buf, 2.1 * self.c.corpses.dna)
         return buf
@@ -89,7 +89,7 @@ class View:
         """Cdt1 or Geminin: soluble, so it fills the nucleus evenly and the whole cell in mitosis."""
         c, buf = self.c, self.canvas()
         dense = level * (190.0 / np.maximum(c.narea, 60.0)) ** 0.35
-        self.nuclei(buf, dense * (1.0 - c.open), grain, hole, 0.0, 0.55)
+        self.nuclei(buf, dense, c.shell, grain, hole, 0.0, 0.55)
         loose = np.where(c.alive & (c.phase == 3), level * c.open, 0.0)
         idx = np.flatnonzero(loose > 2e-3)
         if len(idx):
@@ -158,13 +158,13 @@ class View:
                 "gain": 1.0 + 7.0 * c.rnd[cell], "pinch": c.pinch[cell], "rnd": c.rnd[cell], "off": c.tex[shape],
                 "wob": 0.25 + 0.95 * flat, "nx": (c.wx[nuc] - x + 0.5 * c.W) % c.W - 0.5 * c.W,
                 "ny": (c.wy[nuc] - y + 0.5 * c.H) % c.H - 0.5 * c.H, "rn": np.sqrt(np.maximum(c.narea[nuc], 60.0) / math.pi),
-                "tone": 0.86 + 0.28 * ((c.id[cell] * 0.618) % 1.0)}
+                "tone": 0.80 + 0.40 * ((c.id[cell] * 0.618) % 1.0)}
         rows = {q: v[seen] for q, v in rows.items()}
         h, w = self.h // shrink, self.w // shrink
         depth, gap, own = np.empty((h, w), F32), np.empty((h, w), F32), np.empty((h, w), np.int32)
         rs.paint_bodies(depth, gap, own, self.ox, self.oy, self.sc / shrink, self.c.W, self.c.H, rows["x"], rows["y"], rows["R"],
                         rows["e1"], rows["e2"], rows["lob"], rows["gain"], rows["cell"], rows["pinch"], rows["wob"],
-                        self.tex.wobble(), rows["off"])
+                        self.tex.wobble(), rows["off"], rows["nx"], rows["ny"], rows["rn"], 1.0 - rows["rnd"])
         return rows, depth, gap, own
 
     def cytosol(self, spots: bool = False) -> np.ndarray:
@@ -213,7 +213,7 @@ class View:
             if c.vis[k] > 0.5:
                 ta, tb, share = self.tex.chromatin(0.5)
                 rs.draw_nuclei(buf, *self.box, np.array([k]), c.wx, c.wy, c.ang, c.nr, one, 0.2 * one, none, ta, tb, share, c.tex,
-                               c.nucleoli, c.nz, 0.0, 0.0, 0.0)
+                               c.spots, c.nz, 0.0, 0.0, 0.0)
             elif c.alive[k] and c.condensed[k] > 0.3:
                 rs.draw_chromosomes(buf, *self.box, np.array([k]), c.x, c.y, c.wx, c.wy, c.ang, np.sqrt(c.narea / math.pi), c.u, one,
                                     c.poles, c.ax_c, c.ax_s, c.tilt, c.size, c.chrom, 1.3 * one, c.clock, self.soft(0 * c.z), 0.0)
@@ -234,10 +234,10 @@ class View:
         rows, depth, gap, own = self.bodies(half)
         h, w = depth.shape
         opd, glow = np.empty((h, w), F32), np.empty((h, w), F32)
-        threads, granules = self.tex.cytoplasm()
+        clouds, organelles = self.tex.cytoplasm()
         away = self.k * abs(self.focus)
         rs.cell_optics(opd, glow, depth, gap, own, self.ox, self.oy, self.sc / half, c.W, c.H, rows["x"], rows["y"], rows["R"],
-                       rows["rnd"], rows["nx"], rows["ny"], rows["rn"], rows["off"], rows["tone"], threads, granules, 1.0)
+                       rows["rnd"], rows["nx"], rows["ny"], rows["rn"], rows["off"], rows["tone"], clouds, organelles, self.tex.wobble())
         if half > 1:
             opd = cv2.resize(opd, (self.w, self.h), interpolation=cv2.INTER_LINEAR)
             glow = cv2.resize(glow, (self.w, self.h), interpolation=cv2.INTER_LINEAR)
@@ -245,8 +245,10 @@ class View:
         idx = np.flatnonzero((c.vis[:n] > 1e-3) & self._seen(c.wx[:n], c.wy[:n], 26.0))
         ta, tb, share = self.tex.chromatin(max(self.psf * 0.6, 0.3))
         rs.nucleus_optics(opd, *self.box, idx, c.wx, c.wy, c.ang, c.nr, c.vis * c.here * (1.0 - 0.8 * c.rnd),
-                          np.full(c.cap, 0.8 * self.psf), ta, ta.shape[0] / 64.0, c.tex, c.nucleoli, c.nz)
-        self.chromosomes(glow, np.full(c.cap, -0.34), 0.0)
+                          np.full(c.cap, 0.8 * self.psf), ta, ta.shape[0] / 64.0, c.tex, c.spots, c.nz)
+        dark = self.canvas()
+        self.chromosomes(dark, np.full(c.cap, 0.30), 0.0)
+        glow -= dark
         self._litter_optics(opd, glow)
         if away > 0.12:
             opd, glow = fast_blur(opd, away * self.sc), fast_blur(glow, away * self.sc)
@@ -277,10 +279,11 @@ class View:
             am = np.concatenate([body[:, 0] * 0.80, (0.62 * out * fade).ravel()])
             z = d.z[on][:, None] + 2.0
             zs = np.concatenate([z[:, 0], np.broadcast_to(z, x.shape).ravel()])
+            blur = np.minimum(0.6 * self.soft(zs), 3.5)
             st = np.concatenate([0.12 * np.sin(on * 1.0), np.zeros(x.size)])
             tu = np.concatenate([on * 1.0, np.zeros(x.size)])
-            rs.draw_balls(glow, *self.box, xs, ys, rs_, am, self.soft(zs) * 0.8, st, tu, 0.7)
-            rs.draw_balls(opd, *self.box, xs, ys, rs_ * 1.12, 0.75 * am, self.soft(zs) * 0.8, st, tu, 0.7)
+            rs.draw_balls(glow, *self.box, xs, ys, rs_, 0.8 * am, blur, st, tu, 0.7)
+            rs.draw_balls(opd, *self.box, xs, ys, rs_ * 1.12, 0.75 * am, blur, st, tu, 0.7)
             # Condensed chromatin is dark inside the bright body
             seen = np.flatnonzero(d.on & (d.p > 0.26))
             if len(seen):
@@ -300,12 +303,12 @@ class View:
         """Zernike phase contrast in grey levels: thick is dark, edges carry a halo, round cells glare."""
         opd, glow = self.path()
         s = self.sc
-        opd = cv2.GaussianBlur(opd, (0, 0), 0.55 * self.psf * s + 0.25)
-        around = 0.62 * fast_blur(opd, 4.2 * s) + 0.33 * fast_blur(opd, 13.0 * s)
+        opd = cv2.GaussianBlur(opd, (0, 0), 0.5 * self.psf * s + 0.2)
+        around = 0.55 * fast_blur(opd, 2.8 * s) + 0.35 * fast_blur(opd, 11.0 * s)
         wet = np.maximum(glow, 0.0)
-        halo = fast_blur(wet, 2.6 * s)
-        img = F32(128.0) - F32(118.0) * (opd - around) + F32(205.0) * glow + F32(62.0) * (halo - wet * F32(0.9))
-        return F32(20.0) + F32(212.0) * _shoulder((img - F32(20.0)) / F32(212.0))
+        halo = 0.65 * fast_blur(wet, 1.7 * s) + 0.35 * fast_blur(wet, 5.0 * s)
+        img = F32(128.0) - F32(235.0) * (opd - around) + F32(190.0) * glow + F32(170.0) * np.maximum(halo - wet * F32(0.9), 0.0)
+        return F32(16.0) + F32(222.0) * _shoulder((img - F32(16.0)) / F32(222.0))
 
 
 def _shoulder(x: np.ndarray) -> np.ndarray:

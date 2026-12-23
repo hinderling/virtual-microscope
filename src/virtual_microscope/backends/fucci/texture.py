@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
+import cv2
 import numpy as np
 
 F32 = np.float32
@@ -52,18 +53,39 @@ def _blur(img: np.ndarray, sigma_um: float) -> np.ndarray:
 
 
 def _specks(n: int, rng: np.random.Generator, count: int, r_um: tuple[float, float]) -> np.ndarray:
-    """Vesicles and granules: small soft dots of mixed size."""
+    """Vesicles and granules: small dots of mixed size, a third of them hollow."""
     y, x = np.mgrid[0:n, 0:n] * (TILE_UM / n)
     out = np.zeros((n, n))
-    pad = 6
+    pad = 8
     for _ in range(count):
-        cx, cy, r = rng.uniform(0, TILE_UM), rng.uniform(0, TILE_UM), rng.uniform(*r_um)
+        cx, cy, r = rng.uniform(0, TILE_UM), rng.uniform(0, TILE_UM), r_um[0] + (r_um[1] - r_um[0]) * rng.random() ** 2.5
         ix, iy = int(cx * n / TILE_UM), int(cy * n / TILE_UM)
         jj = np.arange(ix - pad, ix + pad + 1) % n
         ii = (np.arange(iy - pad, iy + pad + 1) % n)[:, None]
         dx = (x[ii, jj] - cx + TILE_UM / 2) % TILE_UM - TILE_UM / 2
         dy = (y[ii, jj] - cy + TILE_UM / 2) % TILE_UM - TILE_UM / 2
-        out[ii, jj] += np.exp(-(dx * dx + dy * dy) / (2.0 * r * r)) * rng.uniform(0.5, 1.0)
+        q = (dx * dx + dy * dy) / (r * r)
+        out[ii, jj] += np.exp(-0.5 * q * q) * rng.uniform(0.4, 1.0) * (1.0 if rng.random() < 0.7 else -0.8)
+    return out
+
+
+def _worms(n: int, rng: np.random.Generator, count: int) -> np.ndarray:
+    """Mitochondria: short bent threads."""
+    big = np.zeros((n + 128, n + 128), F32)               # drawn with a margin, then wrapped around
+    for _ in range(count):
+        m = int(rng.integers(5, 13))
+        turn = rng.uniform(0, 2 * np.pi) + np.cumsum(rng.normal(0, 0.38, m))
+        x = 64 + rng.uniform(0, n) + np.cumsum(2.6 * np.cos(turn))
+        y = 64 + rng.uniform(0, n) + np.cumsum(2.6 * np.sin(turn))
+        pts = np.round(np.stack([x, y], 1) * 16).astype(np.int32)[None]
+        one = float(rng.uniform(0.5, 1.0))
+        cv2.polylines(big, pts, False, one, int(rng.integers(2, 4)), cv2.LINE_AA, 4)
+    big = cv2.GaussianBlur(big, (0, 0), 0.8)
+    out = big[64:64 + n, 64:64 + n].copy()
+    out[-64:] = np.maximum(out[-64:], big[:64, 64:64 + n])
+    out[:64] = np.maximum(out[:64], big[64 + n:, 64:64 + n])
+    out[:, -64:] = np.maximum(out[:, -64:], big[64:64 + n, :64])
+    out[:, :64] = np.maximum(out[:, :64], big[64:64 + n, 64 + n:])
     return out
 
 
@@ -78,9 +100,10 @@ def _patterns(seed: int) -> dict:
         chromatin.append(np.stack([_blur(base, b) if b else base for b in BLUR_UM]).astype(F32))
     cyto = []
     for _ in range(N_PATTERNS):
-        threads = _noise(CYTO_PX, rng, ((0.7, 0.6), (1.6, 0.8)))
-        cyto.append(np.stack([_unit(threads), 1.6 * _specks(CYTO_PX, rng, 620, (0.22, 0.52))]).astype(F32))
-    wobble = [_noise(WOBBLE_PX, rng, ((3.2, 0.55), (6.5, 1.0))).astype(F32) for _ in range(N_PATTERNS)]
+        soft = _noise(CYTO_PX, rng, ((0.5, 0.5), (1.5, 0.8), (3.5, 0.5)))
+        fine = 1.3 * _worms(CYTO_PX, rng, 700) + 1.5 * _specks(CYTO_PX, rng, 900, (0.20, 0.75))
+        cyto.append(np.stack([soft, fine]).astype(F32))
+    wobble = [_noise(WOBBLE_PX, rng, ((2.4, 0.22), (5.0, 0.6), (10.0, 1.0))).astype(F32) for _ in range(N_PATTERNS)]
     return {"chromatin": np.stack(chromatin), "cyto": np.stack(cyto), "wobble": np.stack(wobble)}
 
 
@@ -120,16 +143,17 @@ class Textures:
         return self._mix(("c", i), tiles[:, i], 0), self._mix(("c", i + 1), tiles[:, i + 1], 0), level - i
 
     def cytoplasm(self) -> tuple[np.ndarray, np.ndarray]:
-        """Threads (zero mean) and granules (positive)."""
+        """Clouds (zero mean) and organelles (mostly positive: they are denser than the cytosol)."""
         t = self._p["cyto"]
-        if "granules" not in self._cache:
-            # Granules come and go one by one, so their weights stay positive
+        if "organelles" not in self._cache:
+            # Organelles come and go one by one, so their weights stay positive
             w = 0.5 + 0.5 * np.cos(self._omega[1] * self.clock + self._phase[1])
+            w /= np.sqrt((w * w).sum())
             out = t[0, 1] * F32(w[0])
             for a, b in zip(t[1:, 1], w[1:]):
                 out += a * F32(b)
-            self._cache["granules"] = out
-        return self._mix("threads", t[:, 0], 1), self._cache["granules"]
+            self._cache["organelles"] = out
+        return self._mix("clouds", t[:, 0], 1), self._cache["organelles"]
 
     def wobble(self) -> np.ndarray:
         return self._mix("wobble", self._p["wobble"], 2)

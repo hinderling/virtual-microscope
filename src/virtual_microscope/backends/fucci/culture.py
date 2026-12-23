@@ -18,7 +18,7 @@ import numpy as np
 from virtual_microscope.backends.fucci import mechanics as mc
 
 G1, S, G2, M = 0, 1, 2, 3
-CELL_AREA = 800.0            # um^2 per cell in a confluent sheet
+CELL_AREA = 660.0            # um^2 per cell in a confluent sheet
 MAX_STEP = 0.25              # longest step of the mechanics (s)
 N_CHROM = 34                 # chromosomes that are drawn per mitotic cell
 N_NUCLEOLI = 5
@@ -112,7 +112,7 @@ class Culture:
         self.durations = dict(durations)
         self.divide = divide
         self.capacity = self.W * self.H / CELL_AREA
-        self.max_cells = int(max_cells) if max_cells is not None else int(1.2 * max(self.capacity, n_cells, 40))
+        self.max_cells = int(max_cells) if max_cells is not None else int(1.18 * max(self.capacity, n_cells, 40))
         self.nucleus_share = float(nucleus_share)
         cap = self.cap = self.max_cells + 12
         f, i, b = (lambda *s: np.zeros((cap, *s))), np.zeros(cap, int), np.zeros(cap, bool)
@@ -142,7 +142,7 @@ class Culture:
         self.tex = f(2)                                   # place in the chromatin tile
         self.contrast = f()
         self.nucleoli = f(N_NUCLEOLI, 5)                  # x, y, radius, height, stretch
-        self.micronucleus = f(3)                          # angle, distance, radius (0: none)
+        self.spots = f(N_NUCLEOLI, 5)                     # the nucleoli where they are right now
         # Mitosis
         self.axis, self.tilt = f(), f()
         self.chrom = f(N_CHROM, 8)
@@ -178,8 +178,8 @@ class Culture:
         self.strain[k] = 0.0
         if mother is None:
             giant = r.random() < 0.018                    # a few polyploid giants in every cancer line
-            self.size[k] = np.clip(r.lognormal(0.0, 0.10), 0.78, 1.3) * (1.32 if giant else 1.0)
-            self.nsize[k] = np.clip(r.lognormal(0.0, 0.15), 0.68, 1.5) * (1.9 if giant else 1.0)
+            self.size[k] = np.clip(r.lognormal(0.0, 0.17), 0.68, 1.5) * (1.32 if giant else 1.0)
+            self.nsize[k] = np.clip(r.lognormal(0.0, 0.18), 0.66, 1.65) * (1.9 if giant else 1.0)
             self.nwarp[k] = r.uniform(0.6, 1.35) * (1.9 if giant else 1.0)
             self.amp_red[k] = np.clip(r.lognormal(-0.10, 0.42), 0.32, 2.1)
             self.amp_green[k] = np.clip(r.lognormal(-0.10, 0.42), 0.32, 2.1)
@@ -198,9 +198,9 @@ class Culture:
         r = self.rng
         self.ang[k] = r.uniform(0, mc.TAU)
         self.tex[k] = r.uniform(0, 64.0, 2)
-        self.contrast[k] = r.uniform(0.75, 1.3)
+        self.contrast[k] = r.uniform(0.65, 1.2)
         self.dent[k] = 0.0
-        count = int(r.choice([1, 2, 3, 4, 5], p=[0.14, 0.3, 0.3, 0.17, 0.09]))
+        count = int(r.choice([1, 2, 3, 4, 5], p=[0.20, 0.34, 0.28, 0.13, 0.05]))
         self.nucleoli[k] = 0.0
         for q in range(count):
             for _ in range(12):                           # not on top of each other
@@ -209,7 +209,6 @@ class Culture:
                 if all((px - o[0]) ** 2 + (py - o[1]) ** 2 > 0.13 for o in self.nucleoli[k, :q]):
                     break
             self.nucleoli[k, q] = px, py, r.uniform(0.6, 1.0) * 0.30 / count ** 0.33, r.uniform(-1, 1), r.uniform(-0.35, 0.35)
-        self.micronucleus[k] = (r.uniform(0, mc.TAU), r.uniform(1.12, 1.4), r.uniform(0.7, 1.4)) if r.random() < 0.035 else 0.0
         c = self.chrom[k]
         # Place in the nucleus, place on the plate, arm direction and length, trembling, delay
         c[:, 0], c[:, 1] = r.uniform(0, mc.TAU, N_CHROM), 0.86 * np.sqrt(r.random(N_CHROM))
@@ -280,13 +279,13 @@ class Culture:
         d = self.durations
         p = self.timer[k] / np.array([d[q] for q in range(4)])[self.phase[k]]
         grown = np.select([self.phase[k] == G1, self.phase[k] == S, self.phase[k] == G2], [0.40 * p, 0.40 + 0.35 * p, 0.75 + 0.25 * p], 1.0)
-        return 17.3 * self.size[k] * (0.90 + 0.17 * np.clip(grown, 0, 1))
+        return 15.8 * self.size[k] * (0.90 + 0.17 * np.clip(grown, 0, 1))
 
     def _nucleus_target(self, k):
         d = self.durations
         p = np.clip(self.timer[k] / np.array([d[q] for q in range(4)])[self.phase[k]], 0, 1)
         grown = np.select([self.phase[k] == G1, self.phase[k] == S, self.phase[k] == G2],
-                          [150.0 + 22.0 * p, 172.0 + 60.0 * p, 232.0 + 34.0 * p], 266.0)
+                          [158.0 + 24.0 * p, 182.0 + 62.0 * p, 244.0 + 34.0 * p], 278.0)
         young = np.where(self.phase[k] == G1, np.exp(-self.birth[k] / 4.0), 0.0)
         return (grown * (1.0 - young) + 72.0 * young) * self.nsize[k] * self.nucleus_share
 
@@ -314,9 +313,9 @@ class Culture:
         self.rnd = np.where(mit, ramp(0.0, 0.24, u) * (1.0 if self.divide else 1.0 - ramp(0.6, 1.0, u)),
                             np.where(young, 1.0 - ramp(0.2, 8.0, self.birth), 0.0))
         # Volume is kept when a cell rounds up: the footprint shrinks
-        round_r = 10.1 * np.sqrt(self.size) * np.where(mit, 1.0 - 0.20 * part * ramp(SPLIT, 0.86, u), 0.80)
+        round_r = 9.7 * np.sqrt(self.size) * np.where(mit, 1.0 - 0.20 * part * ramp(SPLIT, 0.86, u), 0.80)
         self.Rb = self.R * (1.0 - self.rnd) + round_r * self.rnd
-        self.sep = np.where(mit, part * 7.7 * np.sqrt(self.size) * ramp(SPLIT + 0.01, 0.90, u), 0.0)
+        self.sep = np.where(mit, part * 7.4 * np.sqrt(self.size) * ramp(SPLIT + 0.01, 0.90, u), 0.0)
         self.pinch = np.where(mit, part * ramp(0.66, 0.97, u), 1.0)
         self.condensed = np.where(mit, ramp(0.02, 0.20, u) * (1.0 - ramp(0.76, 1.0, u)), 0.0)
         self.open = np.where(mit, ramp(0.17, 0.26, u), 0.0)             # nuclear envelope gone
@@ -332,6 +331,13 @@ class Culture:
         shrink = 1.0 - 0.38 * ramp(0.02, 0.36, dead)
         self.nuc_scale = shrink
         self.vis = np.where(self.alive | self.unborn, (1.0 - self.condensed) * (1.0 - ramp(0.27, 0.42, dead)), 0.0)
+        self.shell = np.where(self.alive | self.unborn, (1.0 - self.open + ramp(0.80, 1.0, u)) * (1.0 - ramp(0.27, 0.42, dead)), 0.0)
+        # Nucleoli drift through the nucleus, swell and shrink a little
+        drift = self.w[:, mc.W_NUCLEOLI:mc.W_NUCLEOLI + 2 * N_NUCLEOLI].reshape(self.cap, N_NUCLEOLI, 2)
+        self.spots[:] = self.nucleoli
+        self.spots[:, :, :2] += 0.085 * drift
+        self.spots[:, :, 2] *= 1.0 + 0.10 * drift[:, :, 1]
+        self.spots[:, :, 4] += 0.15 * drift[:, :, 0]
         # Where the nuclei are
         self.wx, self.wy = self.x + self.nx, self.y + self.ny
         split = np.flatnonzero(mit & (self.twin >= 0))
@@ -340,10 +346,10 @@ class Culture:
             for q, s in ((k, -1.0), (j, 1.0)):
                 self.wx[q] = self.x[k] + s * self.ax_c[k] * self.poles[k]
                 self.wy[q] = self.y[k] + s * self.ax_s[k] * self.poles[k]
-            self.vis[j] = self.vis[k]
+            self.vis[j], self.shell[j] = self.vis[k], self.shell[k]
         self.z = self.nz + 3.2 * self.rnd
         self.z[self.twin[split]] = self.z[split]
-        mc.shape_nuclei(n, self.vis, self.narea * shrink ** 2, self.n1, self.n2, self.ang, self.w[:, mc.W_NUC:mc.W_NUC + 8],
+        mc.shape_nuclei(n, np.maximum(self.vis, self.shell), self.narea * shrink ** 2, self.n1, self.n2, self.ang, self.w[:, mc.W_NUC:mc.W_NUC + 8],
                         self.nwarp * (1.0 - 0.6 * self.rnd), self.dent, self.nr)
         self._levels(p)
 
@@ -410,7 +416,7 @@ class Culture:
         ahead = ok.sum() + 0.55 * (ok & (self.phase >= S)).sum()       # cells that are committed to divide
         full = float(ramp(0.76, 1.22, ahead / self.capacity))
         local = np.clip(full * (0.62 + 0.62 * ramp(0.10, 0.55, press)), 0.0, 1.0)
-        return 1.5 - 1.16 * local, 1.12 - 0.62 * full
+        return 1.5 - 1.30 * local, 1.12 - 0.72 * full
 
     def _cycle(self, h: float) -> None:
         d, ok = self.durations, self._healthy()
@@ -463,7 +469,7 @@ class Culture:
         self.n_born = max(self.n_born, j + 1)
         self.phase[j], self.timer[j], self.birth[j] = G1, over, over
         c, s, size = self.ax_c[k], self.ax_s[k], math.sqrt(self.size[k])
-        sep, poles = 7.7 * size, 8.6 * size
+        sep, poles = 7.4 * size, 8.6 * size
         x, y = self.x[k], self.y[k]
         self.size[j] = self.size[k]                       # both rounded halves are the same at first
         for a in (self.vx, self.vy, self.press, self.R, self.e1, self.e2, self.nz):
@@ -496,8 +502,8 @@ class Culture:
             firm = np.where(self.alive, self.vis, 0.0)
             # The nucleus trails behind the leading edge and sits off centre
             back = -0.30 * ramp(0.1, 0.5, np.hypot(self.vx, self.vy))
-            tx = 0.42 * w[:, mc.W_OFF] + back * np.cos(self.pol)
-            ty = 0.42 * w[:, mc.W_OFF + 1] + back * np.sin(self.pol)
+            tx = 0.62 * w[:, mc.W_OFF] + back * np.cos(self.pol)
+            ty = 0.62 * w[:, mc.W_OFF + 1] + back * np.sin(self.pol)
             self.wx, self.wy = self.x + self.nx, self.y + self.ny
             mc.push_nuclei(h, self.W, self.H, n, firm, self.wx, self.wy, self.nx, self.ny, self.nz, self.ang, self.nr,
                            self.dent, tx, ty, 0.9 * w[:, mc.W_DEPTH], self.Rb, self.rnd)
@@ -542,7 +548,7 @@ class Culture:
             return
         p, slot = c.p[on], c.slot[on]
         # Dead cells pile up while the poison is there; a wash takes them away
-        pace = np.where(p < 1.0, 1.0 / c.life[on], 0.085)
+        pace = np.where(p < 1.0, 1.0 / c.life[on], 0.11)
         pace = pace * (1.0 - 0.70 * max(self.poison, self.heat) * ramp(0.55, 0.68, p)) * (1.0 + 1.6 * self.wash * ramp(0.4, 0.6, p))
         p = c.p[on] = p + h * pace
         bound = slot >= 0

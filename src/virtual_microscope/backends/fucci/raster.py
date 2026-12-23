@@ -106,12 +106,12 @@ def draw_nuclei(buf, ox, oy, sc, W, H, idx, x, y, ang, nr, amp, soft, grain, ta,
                             break
                         du, dv = a - nucleoli[k, p, 0] * rbar, b - nucleoli[k, p, 1] * rbar
                         e = nucleoli[k, p, 4]
-                        dd = math.sqrt(du * du * (1.0 + e) + dv * dv * (1.0 - e)) / rn - 0.13 * c
+                        dd = math.sqrt(du * du * (1.0 + e) + dv * dv * (1.0 - e)) / rn - 0.26 * c
                         if dd < 1.9:
                             f_in = _step((1.22 + sf / rn * 0.5 - dd) / (0.42 + sf / rn))
                             f *= 1.0 - hole * f_in * (1.0 - 0.32 * abs(nucleoli[k, p, 3]))
                             if hole > 0.0:                # chromatin is packed around the nucleolus
-                                f += 0.35 * hole * g / (g + 0.1) * math.exp(-((dd - 1.35) / 0.22) ** 2)
+                                f += 0.16 * hole * g / (g + 0.1) * math.exp(-((dd - 1.4) / 0.35) ** 2)
                     buf[j, i] += amp[k] * edge * val * max(f, 0.05)
 
 
@@ -131,7 +131,8 @@ def draw_chromosomes(buf, ox, oy, sc, W, H, idx, x, y, wx, wy, ang, rn, u, cond,
         k = idx[q]
         if cond[k] <= 0.002 or amp[k] <= 1e-3:
             continue
-        reach = 13.0 * math.sqrt(size[k]) + poles[k] + 3.0 * soft[k]
+        early = rn[k] + math.hypot(wx[k] - x[k], wy[k] - y[k]) if poles[k] <= 0.02 else 0.0
+        reach = max(11.0 * math.sqrt(size[k]) + poles[k], early) + 3.0 + 3.0 * soft[k]
         prog = u[k]
         wide = 6.6 * math.sqrt(size[k]) * (1.0 - 0.20 * _step((prog - 0.52) / 0.3))
         apart = poles[k]
@@ -221,12 +222,12 @@ def _outline(u, v, r2, R, e1, e2, lob, wob):
 
 
 @njit(cache=True, nogil=True)
-def paint_bodies(depth, gap, own, ox, oy, sc, W, H, x, y, R, e1, e2, lob, gain, group, pinch, wob, tile, off):
+def paint_bodies(depth, gap, own, ox, oy, sc, W, H, x, y, R, e1, e2, lob, gain, group, pinch, wob, tile, off, nx, ny, rn, keep):
     """Share the dish out among the cell bodies: every point belongs to the cell it lies deepest in.
 
     ``depth``: distance to the free outline of the owner, ``gap``: distance to the contact line.
     ``group``: the two lobes of a dividing cell have the same number; the line between them fades in
-    with ``pinch``.
+    with ``pinch``.  A nucleus (``nx, ny, rn``) is never left outside: the border bends around it.
     """
     h, w = depth.shape
     ppu = tile.shape[0] / 64.0
@@ -252,6 +253,11 @@ def paint_bodies(depth, gap, own, ox, oy, sc, W, H, x, y, R, e1, e2, lob, gain, 
                         continue
                     n = _sample(tile, ppu, u + off[k, 0], v + off[k, 1]) * wob[k] if wob[k] > 0.02 else 0.0
                     d = _outline(u, v, r2, R[k], e1[k], e2[k], lob[k], n)
+                    if d < -9.0:
+                        continue
+                    q2 = ((u - nx[k]) ** 2 + (v - ny[k]) ** 2) / (rn[k] * rn[k])
+                    if q2 < 3.2:
+                        d += keep[k] * 7.0 * (1.0 - q2 / 3.2) ** 2
                     if d < -4.0:
                         continue
                     s = d * gain[k] if d > 0.0 else d
@@ -352,26 +358,21 @@ def expose(sig, light, floor, shot, read, pool, start, out):
 
 
 @njit(cache=True, nogil=True)
-def cell_optics(opd, glow, depth, gap, own, ox, oy, sc, W, H, x, y, R, rnd, nx, ny, rn, off, tone, threads, granules, fine):
+def cell_optics(opd, glow, depth, gap, own, ox, oy, sc, W, H, x, y, R, rnd, nx, ny, rn, off, tone, clouds, organelles, wobble):
     """Optical thickness of the sheet (``opd``) and refraction by rounded cells (``glow``).
 
-    A spread cell is a thin skirt with a thick middle around the nucleus, filled with threads and
-    granules that are crowded near the nucleus.  A rounded cell is a ball.
+    A spread cell is a thin skirt with a thicker middle, full of threads and granules that crowd
+    near the nucleus.  Where two cells meet, one often lies over the other, so the line between
+    them is sharp in one place and lost in the next.  A rounded cell is a ball with a bright rim.
     """
     h, w = opd.shape
-    ppu = threads.shape[0] / 64.0
+    ppu, ppw = clouds.shape[0] / 64.0, wobble.shape[0] / 64.0
     for j in range(h):
         wy0 = oy + (j + 0.5) / sc
         for i in range(w):
             k = own[j, i]
-            if k < 0:
-                opd[j, i] = 0.0
-                glow[j, i] = 0.0
-                continue
-            d = depth[j, i]
-            e = min(d, gap[j, i])
+            d = depth[j, i] if k >= 0 else -1.0
             if d <= 0.0:
-                # Just outside: nothing but the light spill of the membrane
                 opd[j, i] = 0.0
                 glow[j, i] = 0.0
                 continue
@@ -379,23 +380,30 @@ def cell_optics(opd, glow, depth, gap, own, ox, oy, sc, W, H, x, y, R, rnd, nx, 
             u -= W * math.floor(u / W + 0.5)
             v -= H * math.floor(v / H + 0.5)
             q = math.hypot(u - nx[k], v - ny[k]) / rn[k]
-            wall = 1.0 - math.exp(-e / 1.15)
-            skirt = 1.0 - math.exp(-e / 5.0)
-            mid = math.exp(-max(q - 0.55, 0.0) ** 2 / 1.1)
-            t = wall * (0.20 + 0.16 * skirt + 0.44 * mid)
-            out = _step((q - 0.85) / 0.4)                  # only outside the nucleus
-            near = math.exp(-((q - 1.45) / 0.75) ** 2)
             su, sv = u + off[k, 0], v + off[k, 1]
-            a = _sample(threads, ppu, su, sv)
-            b = _sample(granules, ppu, sv + 17.0, su + 5.0)
-            t += out * wall * fine * (0.045 * a * (0.35 + near) + 0.26 * b * (0.10 + 0.9 * near)) * (1.0 - rnd[k])
-            t *= tone[k]
+            a = _sample(clouds, ppu, su, sv)
+            b = _sample(organelles, ppu, sv + 17.0, su + 5.0)
+            f = _sample(wobble, ppw, su + 31.0, sv + 11.0)
             r = rnd[k]
+            free = 1.0 - 0.75 * math.exp(-d / 0.9)
+            seam = min(max(0.42 + 0.38 * f, 0.0), 1.0)
+            seam += (1.0 - seam) * r
+            wall = free * (1.0 - seam * math.exp(-gap[j, i] / 0.8))
+            e = min(d, gap[j, i])
+            skirt = 1.0 - math.exp(-e / 4.5)
+            mid = math.exp(-max(q - 0.4, 0.0) ** 2 / 1.5)
+            t = 0.17 + 0.09 * skirt + 0.20 * mid * skirt
+            out = 0.30 + 0.70 * _step((q - 0.80) / 0.45)    # few organelles above the nucleus
+            near = math.exp(-(max(q - 1.35, 0.0) / 0.85) ** 2)
+            t += out * skirt * (0.022 * a + (b - 0.45) * (0.05 + 0.17 * near)) * (1.0 - r)
+            t *= wall * tone[k]
             if r > 0.0:
                 s = min(e / R[k], 1.0)
                 ball = math.sqrt(1.0 - (1.0 - s) * (1.0 - s))
-                t = t * (1.0 - r) + r * (1.05 * ball + 0.05 * a * ball)
-                glow[j, i] = r * r * ball * ball * (1.0 + 0.09 * a + 0.10 * b)
+                t = t * (1.0 - r) + r * 0.55 * ball
+                rim = math.exp(-((d - 1.0) / 1.1) ** 2) * (1.0 + 0.45 * f)
+                body = _step(e / 1.0)
+                glow[j, i] = r * r * r * body * (0.26 + 0.24 * rim + 0.17 * ball + 0.035 * a + 0.09 * (b - 0.45))
             else:
                 glow[j, i] = 0.0
             opd[j, i] = t
@@ -433,7 +441,7 @@ def nucleus_optics(opd, ox, oy, sc, W, H, idx, x, y, ang, nr, amp, soft, ta, ppu
                     if d <= -2.0 * sf:
                         continue
                     c = _sample(ta, ppu, a + tex[k, 0], b + tex[k, 1])
-                    f = -0.155 * _step(0.5 + 0.5 * d / sf) * (1.0 - 0.16 * c)
+                    f = -0.085 * _step(0.5 + 0.5 * d / sf) + 0.012 * c * _step(d / sf)
                     f += 0.075 * math.exp(-(d / sf) ** 2)
                     for p in range(nucleoli.shape[1]):
                         rn = nucleoli[k, p, 2] * rbar
@@ -441,9 +449,9 @@ def nucleus_optics(opd, ox, oy, sc, W, H, idx, x, y, ang, nr, amp, soft, ta, ppu
                             break
                         du, dv = a - nucleoli[k, p, 0] * rbar, b - nucleoli[k, p, 1] * rbar
                         e = nucleoli[k, p, 4]
-                        dd = math.sqrt(du * du * (1.0 + e) + dv * dv * (1.0 - e)) / rn - 0.10 * c
+                        dd = math.sqrt(du * du * (1.0 + e) + dv * dv * (1.0 - e)) / rn - 0.20 * c
                         if dd < 2.2:
-                            f += 0.36 * _step((1.15 + sf / rn * 0.5 - dd) / (0.5 + sf / rn)) * (1.0 - 0.3 * abs(nucleoli[k, p, 3]))
+                            f += 0.21 * _step((1.15 + sf / rn * 0.5 - dd) / (0.5 + sf / rn)) * (1.0 - 0.3 * abs(nucleoli[k, p, 3]))
                     opd[j, i] += amp[k] * f
 
 
