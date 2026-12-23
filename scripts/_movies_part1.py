@@ -344,63 +344,52 @@ def movie_celegans(seed: int = 0) -> list[np.ndarray]:
 # ── 6. cleavage_furrow ───────────────────────────────────────────────────────
 
 def movie_cleavage_furrow(seed: int = 0) -> list[np.ndarray]:
-    """20x cytokinesis: phase-contrast + Myosin-II-mRFP contractile ring peak & abscission."""
+    """20x DIC of a whole division, metaphase wobble to respreading; myosin fades in for the ring."""
     from virtual_microscope.backends.cleavage_furrow import create_sim
 
     stop_realtime_engine()
-    sim = create_sim(n_cells=12, seed=seed)
-    sim.auto_step = False
-    sim.current_objectiv = 20
 
-    # Center 20x FOV on the hero ingressing cell to capture full rounding -> ring -> abscission -> flattening
-    ing = np.flatnonzero(sim._phase == sim.PHASE_INGRESSION)
-    focus = int(ing[0]) if len(ing) > 0 else 0
-    best_cx = float(np.clip(sim._mother_cx[focus], 128.0, sim.width - 128.0))
-    best_cy = float(np.clip(sim._mother_cy[focus], 128.0, sim.height - 128.0))
-    _center_camera(sim, best_cx, best_cy)
+    def at_first_metaphase():
+        """Wait for a well placed cell in metaphase, shortly before its anaphase."""
+        sim = create_sim(n_cells=12, seed=seed)
+        sim.auto_step = False
+        sim.current_objectiv = 20
+        while sim._step_count < 400:
+            ready = (sim._phase == sim.PHASE_ROUNDING) & (sim._meta_dur - sim._meta_age < 10.0) & (sim._meta_age > 0.0)
+            central = np.maximum(np.abs(sim._mother_cx - 256.0), np.abs(sim._mother_cy - 256.0)) < 130.0
+            if (ready & central).any():
+                break
+            sim.step(dt=1.0)
+        i = int(np.argmax(ready & central))
+        cx, cy = (float(np.clip(c[i], 128.0, sim.width - 128.0)) for c in (sim._mother_cx, sim._mother_cy))
+        _center_camera(sim, cx, cy)
+        return sim, i
 
-    # Probe peak myosin intensity at mid-ingression on a shadow copy so LUT scale stays fixed
-    probe_sim = create_sim(n_cells=12, seed=seed)
-    probe_sim.auto_step = False
-    probe_sim.current_objectiv = 20
-    _center_camera(probe_sim, best_cx, best_cy)
-    for _ in range(30):
-        probe_sim.step(dt=1.15)
-    myo_peak = snap_mode(probe_sim, mode=1, exposure=100.0, intensity=1.0).astype(np.float32)
-    myo_lo = float(np.percentile(myo_peak, 15.0))
-    myo_hi = max(myo_lo + 15.0, float(np.percentile(myo_peak, 99.85)))
-    del probe_sim
+    # Fixed display range from a shadow copy, taken when the ring is brightest
+    probe, i = at_first_metaphase()
+    while probe._phase[i] != probe.PHASE_INGRESSION or probe._ring_radius[i] > 0.6 * probe._R_equator[i]:
+        probe.step(dt=1.0)
+    peak = snap_mode(probe, mode=1, exposure=100.0, intensity=1.0).astype(np.float32)
+    myo_lo = float(np.percentile(peak, 20.0))
+    myo_hi = max(myo_lo + 15.0, float(np.percentile(peak, 99.7)))
+    del probe
 
-    n_frames = 96
+    sim, _ = at_first_metaphase()
     frames: list[np.ndarray] = []
-    for i in range(n_frames):
-        if i > 0:
-            sim.step(dt=1.15)
-
-        bf_raw = snap_mode(sim, mode=0, exposure=50.0, intensity=1.0).astype(np.float32)
-        # Gentle calibrated tone mapping preserves crisp DIC halos & spread interphase monolayer
-        bf_norm = np.clip((bf_raw - 16.0) / 228.0, 0.0, 1.0) * 255.0
-        base = np.stack([bf_norm, bf_norm, bf_norm], axis=-1)
-
-        # Pure DIC/BF live cytokinesis intro (f=0..24), then smoothly fade in Myosin-II-mRFP ring
-        fl_alpha = smoothstep(22.0, 42.0, float(i))
-        if fl_alpha <= 0.0:
-            frames.append(np.clip(base, 0.0, 255.0).astype(np.uint8))
-            continue
-
-        myo_raw = snap_mode(sim, mode=1, exposure=100.0, intensity=1.0).astype(np.float32)
-        norm = np.clip((myo_raw - myo_lo) / (myo_hi - myo_lo), 0.0, 1.0)
-        vis = np.power(norm, 0.88)
-        core = np.power(np.clip((norm - 0.65) / 0.35, 0.0, 1.0), 1.3)
-
-        glow = np.empty_like(base)
-        glow[..., 0] = vis * 245.0 + core * 30.0
-        glow[..., 1] = vis * 32.0 + core * 120.0
-        glow[..., 2] = vis * 68.0 + core * 110.0
-
-        comp = np.clip(base * (1.0 - 0.14 * fl_alpha) + glow * fl_alpha, 0.0, 255.0).astype(np.uint8)
-        frames.append(comp)
-
+    for k in range(110):
+        if k > 0:
+            sim.step(dt=1.0)
+        dic = np.clip((snap_mode(sim, mode=0, exposure=50.0, intensity=1.0).astype(np.float32) - 16.0) / 228.0, 0.0, 1.0)
+        base = np.repeat(255.0 * dic[..., None], 3, axis=-1)
+        # Pure DIC first, then the myosin signal on top while the furrow closes
+        show = smoothstep(14.0, 26.0, float(k)) * (1.0 - smoothstep(82.0, 98.0, float(k)))
+        if show > 0.0:
+            myo = snap_mode(sim, mode=1, exposure=100.0, intensity=1.0).astype(np.float32)
+            norm = np.clip((myo - myo_lo) / (myo_hi - myo_lo), 0.0, 1.0)
+            core = np.clip((norm - 0.65) / 0.35, 0.0, 1.0) ** 1.3
+            glow = (norm ** 0.88)[..., None] * (245.0, 32.0, 68.0) + core[..., None] * (30.0, 120.0, 110.0)
+            base = base * (1.0 - 0.14 * show) + glow * show
+        frames.append(np.clip(base, 0.0, 255.0).astype(np.uint8))
     return frames
 
 

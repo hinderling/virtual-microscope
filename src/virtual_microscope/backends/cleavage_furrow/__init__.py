@@ -13,16 +13,18 @@ from virtual_microscope._init_standard import load_cfg
 
 BACKEND_INFO = {
     "description": (
-        "Confluent, mechanically coupled epithelial monolayer with ~2-4 "
-        "asynchronous mitoses at all times.  Neighbours creep in when a cell "
-        "rounds up and are pushed back out when its daughters respread.  Each "
-        "division runs through rounding (NEBD, chromosome congression, "
-        "retraction fibres) -> anaphase & contractile ring ingression (~0.30 "
-        "px/step at 20 deg C, modelling 2-4 um/min per Mabuchi 1994 / Carvalho "
-        "2009) -> abscission (intercellular bridge / Flemming body) -> "
-        "respreading and regrowth of both daughters.  Crowding-induced extrusion "
-        "(Eisenhoffer 2012) keeps the cell number constant.  Myosin-mRFP shows "
-        "faint junctional belts in the layer, a bright mitotic cortex, and a "
+        "Confluent, mechanically coupled epithelial monolayer with ~2-5 asynchronous mitoses at "
+        "all times.  Neighbours creep in when a cell rounds up and are pushed back out when its "
+        "daughters respread; round cells that meet flatten against each other.  Each division "
+        "runs through rounding (NEBD, chromosomes congressing one by one, a metaphase plate that "
+        "rocks, retraction fibres) -> anaphase, with a broad equatorial myosin band that narrows "
+        "into the contractile ring (~0.30 px/step at 20 deg C, modelling 2-4 um/min per Mabuchi "
+        "1994 / Carvalho 2009) and blebbing poles -> abscission (intercellular bridge / Flemming "
+        "body, cut on one side, remnant kept by one daughter) -> respreading and regrowth of both"
+        " daughters.  Crowding-induced extrusion (Eisenhoffer 2012) keeps the cell number "
+        "constant; shed cells bleb, let go and drift off.  Vesicles run along microtubules, "
+        "mitochondria wriggle, and nuclei, nucleoli and round cells each have their own focus.  "
+        "Myosin-mRFP shows junctional belts, stress fibres, a bright mitotic cortex, and a "
         "contractile ring peaking mid-ingression (Schroeder 1968)."
     ),
     "channels": ["brightfield", "myosin"],
@@ -44,16 +46,18 @@ BACKEND_INFO = {
         "     back into the interphase monolayer.\n"
         "  3. Pharmacology & temperature perturbations:\n"
         "     - Perfusion=Drug (blebbistatin): stalls contractile ring ingression "
-        "       (100% rate suppression).\n"
+        "       (100% rate suppression) while the chromosomes still part; stress fibres dissolve.\n"
         "     - Perfusion=Drug_B (Y-27632): reduces ingression rate to 0.5x.\n"
         "     - Perfusion=Wash: clears drug so stalled rings resume constriction.\n"
         "     - Temperature: Q10 = 2.3 (ref 20 deg C) scales ingression & mitotic speed."
     ),
     "device_effects": {
         "Perfusion": (
-            "Drug (blebbistatin, myosin II inhibitor): ingression rate -> 0 (active rings stall); "
+            "Drug (blebbistatin, myosin II inhibitor): ingression rate -> 0 (active rings stall, stress "
+            "fibres and blebs fade, chromosomes still segregate); "
             "Drug_B (Y-27632, ROCK inhibitor): ingression rate scaled to 0.5x; "
-            "Wash: drug cleared and stalled rings resume smooth ingression."
+            "Wash: drug cleared and stalled rings resume smooth ingression.  Any flow carries "
+            "floating debris along."
         ),
         "Temperature": (
             "Q10 = 2.3, reference 20 deg C (room temp / device default). "

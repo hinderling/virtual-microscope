@@ -243,7 +243,7 @@ def test_renderer_handover_is_seamless():
     def frame() -> np.ndarray:
         sim._tissue._update_radii()
         sim._pull_positions()
-        sim._geom_cache = None
+        sim._scene_cache = None
         return sim._render_bf(*view).astype(np.float32)
 
     def zoom():
@@ -311,21 +311,29 @@ def test_cytosol_churns_in_place():
     assert np.array_equal(a, b)
 
 
+def _nucleoli_map(sim, view, focus: float) -> np.ndarray:
+    """Nucleoli as they contribute to the optical path at a given focus offset."""
+    sim.focal_plane = sim.tissue_z + focus
+    sim._build_full_optical_fields(*view)
+    return sim._monolayer_geometry(*view)["nucl"].copy()
+
+
 def test_nucleoli_move_and_sit_at_different_depths():
     sim = cleavage_furrow.create_sim(n_cells=12, seed=0)
     sim.auto_step = False
     t = sim._tissue
     cells = np.flatnonzero((t.state == tissue.CELL) & (t.age >= tissue.GROWTH_DUR))[:20]
-    before = t.nucleolus_pose(cells)
+    before = t.organelles.nucleolus_pose(cells)
     real = before[..., 2] > 0.0
     assert before[..., 3][real].std() > 0.3
     # Fine focusing (inside the depth of field of the layer) changes which ones are crisp
-    args = [np.ones(20), np.ones(20), np.zeros(20), np.full(20, 13.0), np.full(20, 11.0), np.ones(20), np.arange(20)]
-    lower, upper = (tissue.nucleoli_args(before, *args, 0.0, 0.0, 4.0, z)[-1].reshape(real.shape)[real] for z in (-1.5, 1.5))
-    assert (lower < upper - 0.2).any() and (upper < lower - 0.2).any()
+    sim.current_objectiv = 20
+    view = sim._fov_transform()
+    lower, upper = (_nucleoli_map(sim, view, z) for z in (-1.5, 1.5))
+    assert (lower - upper).max() > 0.2 and (upper - lower).max() > 0.2
     for _ in range(30):
         sim.step(1.0)
-    moved = np.hypot(*np.moveaxis(t.nucleolus_pose(cells)[..., :2] - before[..., :2], -1, 0))[real]
+    moved = np.hypot(*np.moveaxis(t.organelles.nucleolus_pose(cells)[..., :2] - before[..., :2], -1, 0))[real]
     assert 0.02 < np.median(moved) < 0.25
 
 
@@ -338,12 +346,17 @@ def test_daughters_are_not_perfect_circles():
         sim.step(1.0)
     sim.current_objectiv = 40
     sim.camera_offset = np.array([sim._mother_cx[i] - 256.0, sim._mother_cy[i] - 256.0])
-    res = sim._dividing_cell_sdf(i, *sim._fov_transform(), need_blebs=False)
-    s_rel, t, mask, r_L, d = res[6], res[7], res[10], res[14], res[15]
-    for sgn in (-1.0, 1.0):
-        s = s_rel - sgn * d
-        rim = (mask > 0.3) & (mask < 0.7) & (s * sgn > 0.0)
-        r = np.hypot(s[rim], t[rim]) / r_L
+    ox, oy, scale, H, W = sim._fov_transform()
+    body = next(b for b in sim._monolayer_geometry(ox, oy, scale, H, W)["bodies"] if b["slot"] == i)
+    d, _, shift = sim._lobe_geometry(i)
+    x0, y0 = body["box"][:2]
+    yy, xx = np.nonzero(np.abs(body["sdf"]) < 0.6 / scale)
+    wx, wy = ox + (x0 + xx + 0.5) / scale - sim._mother_cx[i], oy + (y0 + yy + 0.5) / scale - sim._mother_cy[i]
+    ax, ay = sim._ax_x[i], sim._ax_y[i]
+    along, across = wx * ax + wy * ay - shift, wy * ax - wx * ay
+    for sgn, r_lobe in zip((-1.0, 1.0), sim._lobe_radii(i)):
+        s = along - sgn * d
+        r = np.hypot(s, across)[s * sgn > 0.0] / r_lobe
         assert 0.015 < r.std() < 0.12
 
 
@@ -424,8 +437,224 @@ def test_default_config_can_focus_through_nuclei():
     for z in (-1.5, 0.0, 1.5):
         core.setPosition(z)
         assert sim.focal_plane == pytest.approx(z)
+        sim._build_full_optical_fields(*view)
         planes[z] = sim._monolayer_geometry(*view)["nucl"].copy()
     for a, b in ((-1.5, 0.0), (0.0, 1.5), (-1.5, 1.5)):
         assert np.abs(planes[a] - planes[b]).max() > 0.1
     core.setPosition(0.0)
+    sim._build_full_optical_fields(*view)
     assert np.array_equal(sim._monolayer_geometry(*view)["nucl"], planes[0.0])
+
+
+# ── Layers, motion and dirt ──
+
+def _bodies(sim, view) -> list[dict]:
+    return sim._monolayer_geometry(*view)["bodies"]
+
+
+def test_rendering_does_not_advance_the_sample():
+    """Frames of an unchanged sample are identical, whatever was looked at in between."""
+    sim = cleavage_furrow.create_sim(n_cells=12, seed=2)
+    sim.auto_step = False
+    view = sim._fov_transform()
+    dic, myo = sim._render_bf(*view), sim._render_myosin(*view)
+    sim._render_bf(100.0, 90.0, 4.0, 256, 256)
+    assert np.array_equal(sim._render_bf(*view), dic)
+    assert np.array_equal(sim._render_myosin(*view), myo)
+
+
+def test_time_step_does_not_change_the_story():
+    """The same minute passes in ten small steps or in one large one."""
+    sims = {}
+    for dt in (1.0, 0.1):
+        sim = sims[dt] = cleavage_furrow.create_sim(n_cells=12, seed=4)
+        sim.auto_step = False
+        for _ in range(int(round(40.0 / dt))):
+            sim.step(dt)
+    a, b = sims[1.0], sims[0.1]
+    assert a._time == pytest.approx(b._time)
+    assert np.abs(a._ana_age - b._ana_age).max() < 2.5
+    busy = (a._phase == b._phase) & np.isin(a._phase, (a.PHASE_INGRESSION, a.PHASE_ROUNDING))
+    assert (a._phase == b._phase).mean() >= 0.75
+    assert np.abs(a._ring_radius - b._ring_radius)[busy].max(initial=0.0) < 0.8
+    assert np.array_equal(a._cytosol.at(1.0)[0].shape, b._cytosol.at(1.0)[0].shape)
+    assert np.abs(a._cytosol.at(1.0)[0] - b._cytosol.at(1.0)[0]).max() < 1e-2
+
+
+@pytest.mark.parametrize("mode", [0, 1])
+def test_nothing_pops_while_cells_divide_bleb_and_leave(mode):
+    """With short steps, no spot of the image changes abruptly, whatever event takes place."""
+    cv2 = pytest.importorskip("cv2")
+    sim = cleavage_furrow.create_sim(n_cells=12, seed=0)
+    sim.auto_step = False
+    for _ in range(104):
+        sim.step(1.0)
+    n0 = sim._tissue.total_extrusions
+    render = sim._render_bf if mode == 0 else sim._render_myosin
+    view = sim._fov_transform()
+    last, peak = render(*view).astype(np.float32), []
+    for _ in range(100):
+        sim.step(0.25)
+        frame = render(*view).astype(np.float32)
+        peak.append(float(cv2.blur(np.abs(frame - last), (9, 9)).max()))
+        last = frame
+    assert sim._tissue.total_extrusions > n0, "an extrusion must be part of the clip"
+    assert max(peak) < (42.0 if mode == 0 else 16.0)
+    assert max(peak) < 5.0 * np.median(peak)
+
+
+@pytest.mark.parametrize("mode", [0, 1])
+def test_no_isolated_jump_at_high_frame_rate(mode):
+    """What moves keeps moving: no spot may change in one single step and rest before and after.
+
+    This is what a flipped chromosome, a texture swapped at a change of phase or an organelle
+    population switched on at a threshold looks like, however small it is.
+    """
+    cv2 = pytest.importorskip("cv2")
+    sim = cleavage_furrow.create_sim(n_cells=12, seed=3)
+    sim.auto_step = False
+    for _ in range(590):
+        sim.step(0.1)
+    render = sim._render_bf if mode == 0 else sim._render_myosin
+    maps, worst = [], 0.0
+    last = None
+    phases = {tuple(sim._phase)}
+    for _ in range(180):
+        sim.step(0.1)
+        phases.add(tuple(sim._phase))
+        frame = render(112.0, 122.0, 2.0, 512, 512).astype(np.float32)
+        if last is not None:
+            maps.append(cv2.resize(cv2.GaussianBlur(np.abs(frame - last), (0, 0), 2.0), (128, 128), interpolation=cv2.INTER_AREA))
+        last = frame
+        if len(maps) == 3:
+            around = np.maximum(*(cv2.dilate(maps[k], np.ones((5, 5))) for k in (0, 2)))
+            worst = max(worst, float(np.where(maps[1] > 7.0, maps[1] / (around + 1.5), 0.0).max()))
+            maps.pop(0)
+    assert len(phases) > 1, "the clip must contain a change of phase"
+    assert worst < 3.5
+
+
+def test_random_motion_is_smooth_and_independent_of_the_step():
+    """Fluctuations have the same spread at any step size, and no kicks from frame to frame."""
+    from virtual_microscope.backends.cleavage_furrow.tissue import _sway
+
+    rng = np.random.default_rng(0)
+    for dt in (0.1, 1.0, 8.0):
+        x, v = rng.standard_normal((2, 4000, 2), dtype=np.float32)
+        x0 = x.copy()
+        for _ in range(int(round(16.0 / dt))):
+            _sway(x, v, (10.0, 40.0), dt, rng)
+        lag = 2.0 * 16.0 / np.array([10.0, 40.0])
+        assert np.allclose(x.std(0), 1.0, atol=0.06) and np.allclose(v.std(0), 1.0, atol=0.06)
+        assert np.allclose((x * x0).mean(0), (1.0 + lag) * np.exp(-lag), atol=0.08)
+    # Successive displacements are almost the same: there is a velocity
+    a = x.copy()
+    _sway(x, v, (10.0, 40.0), 0.1, rng)
+    b = x.copy()
+    _sway(x, v, (10.0, 40.0), 0.1, rng)
+    assert np.corrcoef((b - a).ravel(), (x - b).ravel())[0, 1] > 0.9
+
+
+def test_raised_cells_press_against_each_other():
+    """Two round cells share a contact face instead of showing through one another."""
+    from virtual_microscope.backends.cleavage_furrow import bodies
+
+    y, x = np.mgrid[0:80, 0:120].astype(np.float32)
+    a, b = np.hypot(x - 45.0, y - 40.0) - 20.0, np.hypot(x - 75.0, y - 40.0) - 20.0
+    a, b = a.astype(np.float32), b.astype(np.float32)
+    assert ((a < 0) & (b < 0)).sum() > 100
+    pa, pb = a.copy(), b.copy()
+    bodies.press(pa, pb, 1.0, 1.0)
+    assert ((pa < 0) & (pb < 0)).sum() == 0
+    assert pa[40, 58] < 0 < pa[40, 62] and pb[40, 62] < 0 < pb[40, 58]
+    assert np.allclose(pa[:, :40], a[:, :40]), "the far side keeps its shape"
+    # A cell that has almost flattened yields to a round one
+    pa, pb = a.copy(), b.copy()
+    bodies.press(pa, pb, 0.02, 1.0)
+    assert np.abs(pb - b).max() < 0.6 and pa[40, 58] > 0
+
+
+def test_chromosomes_congress_wobble_and_part():
+    """Scattered after envelope breakdown, a restless plate in metaphase, then two sets."""
+    sim = cleavage_furrow.create_sim(n_cells=12, seed=0)
+    sim.auto_step = False
+    i = _slot_about_to_round(sim)
+
+    def spread() -> tuple[float, float]:
+        s = sim._spindle(i)
+        seg, _ = sim._chromosomes.segments(
+            i, s["R"], s["axis"], float(sim._division_axis[i]), 10.0, float(sim._nebd_age[i]), sim._time, s["anaphase"], s["dch"], s["compact"])
+        along = seg[:, ::2].mean(1) * np.cos(s["axis"]) + seg[:, 1::2].mean(1) * np.sin(s["axis"])
+        return float(np.abs(along).mean()), s["axis"]
+
+    while sim._phase[i] != sim.PHASE_ROUNDING or sim._nebd_age[i] <= 0.0:
+        sim.step(1.0)
+    scattered, _ = spread()
+    axes = []
+    while sim._phase[i] == sim.PHASE_ROUNDING:
+        sim.step(1.0)
+        if sim._meta_age[i] > 8.0:
+            plate, axis = spread()
+            axes.append(axis)
+    assert plate < 0.6 * scattered, "chromosomes must congress to a plate"
+    assert 0.05 < np.ptp(axes) < 0.7, "the metaphase spindle rocks"
+    assert np.abs(np.diff(axes)).max() < 0.12, "but it does so smoothly"
+    for _ in range(18):
+        sim.step(1.0)
+    apart, _ = spread()
+    assert apart > 3.0 * plate, "sisters segregate in anaphase"
+
+
+def test_blebbistatin_stops_the_furrow_but_not_the_chromosomes():
+    sim = cleavage_furrow.create_sim(n_cells=12, seed=1)
+    sim.auto_step = False
+    i = _slot_about_to_round(sim)
+    while sim._phase[i] != sim.PHASE_INGRESSION:
+        sim.step(1.0)
+    sim.state_devices["Perfusion"] = {"label": "Drug"}
+    sim.step(1.0)
+    ring = float(sim._ring_radius[i])
+    for _ in range(25):
+        sim.step(1.0)
+    assert sim._ring_radius[i] == ring
+    s = sim._spindle(i)
+    assert s["anaphase"] == 1.0 and s["dch"][0] > 0.4 * s["R"]
+
+
+def test_dust_stays_with_the_camera_and_debris_with_the_sample():
+    sim = cleavage_furrow.create_sim(n_cells=12, seed=0)
+    sim.auto_step = False
+    H, W = sim.viewport_height, sim.viewport_width
+    light = sim._illumination(0, H, W).copy()
+    x = sim._litter.x.copy()
+    sim.camera_offset = sim.camera_offset + 40.0
+    assert np.array_equal(sim._illumination(0, H, W), light)
+    assert np.array_equal(sim._litter.x, x)
+    # Dirt and shading never dominate the picture
+    assert 0.0 < 1.0 - light.min() < 0.25 and light.std() < 0.08
+    # The pump carries floating particles along, not those lying on the cells
+    lying = ~sim._litter.adrift
+    sim.state_devices["Perfusion"] = {"label": "Fast"}
+    for _ in range(8):
+        sim.step(1.0)
+    moved = sim._litter.x - x
+    assert np.median(moved[~lying][moved[~lying] > 0]) > 5.0
+    assert np.abs(moved[lying]).max() < 5.0
+
+
+def test_ground_truth_outlines_match_the_image():
+    """Borders of the label map lie on visible edges: students can score a segmentation."""
+    sim = cleavage_furrow.create_sim(n_cells=12, seed=0)
+    sim.auto_step = False
+    sim.current_objectiv = 20
+    view = sim._fov_transform()
+    myo = sim._render_myosin(*view).astype(np.float32)
+    own = sim._monolayer_geometry(*view)["own"]
+    border = np.zeros(own.shape, bool)
+    border[:, 1:] |= own[:, 1:] != own[:, :-1]
+    border[1:] |= own[1:] != own[:-1]
+    inside = ~border
+    for s in range(1, 7):
+        for ax in (0, 1):
+            inside &= ~np.roll(border, s, ax) & ~np.roll(border, -s, ax)
+    assert myo[border].mean() > 1.3 * np.median(myo[inside])
