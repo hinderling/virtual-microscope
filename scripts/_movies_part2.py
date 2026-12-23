@@ -256,7 +256,7 @@ def _movie_lipid_droplet(seed: int = 0) -> list[np.ndarray]:
 
 
 def _movie_microfluidics(seed: int = 0) -> list[np.ndarray]:
-    """10x two-pump PDMS Y-junction laminar chemotaxis: co-flow -> pump flip -> Fickian diffusion."""
+    """20x behind the junction: neutrophils crawl, others arrive; pump flip; pumps stopped."""
     from virtual_microscope.backends.microfluidics import create_sim
     from virtual_microscope.backends.microfluidics.showcase import _merge_phase_fluo_dapi
 
@@ -269,12 +269,14 @@ def _movie_microfluidics(seed: int = 0) -> list[np.ndarray]:
         seed=seed,
         internal_scale=4,
     )
-    sim.current_objectiv = 10
-    sim._dof = sim._dof_table.get(10, 8.0)
+    # The field spans the whole channel: both walls, the interface, the first cells
+    sim.current_objectiv = 20
+    sim._dof = sim._dof_table[20]
+    sim.camera_offset[0] = 22.0
 
     # The cells are scattered and start to sense the gradient: accumulation is slow and
     # goes on during the whole movie
-    for _ in range(4):
+    for _ in range(12):
         sim.step(dt=1.0)
 
     # Calibrate fixed fluorescence dynamic range so diffusion decay is authentic (zero flicker)
@@ -287,14 +289,15 @@ def _movie_microfluidics(seed: int = 0) -> list[np.ndarray]:
     frames: list[np.ndarray] = []
 
     for i in range(n_frames):
-        if i == 40:
+        if i == 34:
             # Flip pump ratio -> green chemoattractant stream shifts upward, cells follow
             sim.set_pump_rates(pump_top="Slow", pump_bottom="Fast")
-        elif i == 68:
+        elif i == 70:
             # Stop both pumps -> advection halts and remaining fluorescein diffuses flat
             sim.set_pump_rates(pump_top="Off", pump_bottom="Off")
         if i > 0:
-            sim.step(dt=1.0)
+            # Short steps, so that the eye can follow the cells that float past
+            sim.step(dt=0.3)
 
         bf = snap_mode(sim, mode=0, exposure=50.0)
         if i < 18:
