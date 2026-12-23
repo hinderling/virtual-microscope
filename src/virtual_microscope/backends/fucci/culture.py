@@ -506,7 +506,7 @@ class Culture:
             ty = 0.62 * w[:, mc.W_OFF + 1] + back * np.sin(self.pol)
             self.wx, self.wy = self.x + self.nx, self.y + self.ny
             mc.push_nuclei(h, self.W, self.H, n, firm, self.wx, self.wy, self.nx, self.ny, self.nz, self.ang, self.nr,
-                           self.dent, tx, ty, 0.9 * w[:, mc.W_DEPTH], self.Rb, self.rnd)
+                           self.dent, tx, ty, 1.4 * w[:, mc.W_DEPTH], self.Rb, self.rnd)
         self.ang += 0.10 * w[:, mc.W_SPIN] * h
         born = self.alive & (self.phase != M)
         gain = 1.0 - math.exp(-h / 3.5)

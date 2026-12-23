@@ -137,6 +137,15 @@ class View:
         self.remains(buf, amp)
         return buf
 
+    def litter_light(self, buf, dna: float, dirt: float, fibre: float) -> None:
+        """Crumbs in the medium: some still hold DNA, all shine a little by themselves, lint most of all."""
+        q = self.litter
+        x, y, z = q.where()
+        amp = dna * q.glow * (q.glow > 0.2) + dirt * (0.4 + q.glow)
+        rs.draw_balls(buf, *self.box, x, y, q.r, amp, np.minimum(self.soft(z), 14.0), q.stretch, q.turn, 0.6)
+        if fibre > 0.0:
+            rs.draw_strand(buf, *self.box, q.fx, q.fy, q.fz, fibre, 0.9, self.k, self.focus)
+
     # ── Cell bodies ───────────────────────────────────────────────────────
 
     def bodies(self, shrink: int = 1) -> tuple:

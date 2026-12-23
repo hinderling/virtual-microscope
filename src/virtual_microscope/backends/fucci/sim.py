@@ -47,7 +47,9 @@ CHANNELS = {
 # Grey levels at 50 ms and full power; light of the medium and of the cytoplasm
 LEVEL = {GEMININ: 150.0, CDT1: 130.0, H2B: 82.0, SYTOX: 90.0}
 FLOOR = {GEMININ: 5.0, CDT1: 4.0, H2B: 3.4, SYTOX: 3.6}
-CYTOSOL = {GEMININ: 3.4, CDT1: 1.9, H2B: 1.1, SYTOX: 1.6}
+CYTOSOL = {GEMININ: 6.5, CDT1: 4.0, H2B: 2.6, SYTOX: 3.6}
+# Crumbs in the medium: light of DNA, own light, own light of lint (relative to the reporter)
+LITTER = {GEMININ: (0.0, 0.06, 0.05), CDT1: (0.0, 0.04, 0.03), H2B: (0.9, 0.0, 0.0), SYTOX: (0.9, 0.05, 0.16)}
 HAZE = {GEMININ: 0.16, CDT1: 0.14, H2B: 0.13, SYTOX: 0.12}
 PHASE_NAMES = {G1: "G1", S: "S", G2: "G2", M: "M"}
 _FLOW = {"Slow": 0.1, "Medium": 0.15, "Fast": 0.6, "Drug": 0.12, "Drug_B": 0.12, "Wash": 1.0, "wash": 1.0}
@@ -344,6 +346,7 @@ class FucciSim(SimBase):
             img = v.h2b()
         else:
             img = v.sytox()
+        v.litter_light(img, *LITTER[mode])
         img *= F32(LEVEL[mode])
         # Widefield: light from above and below the focus lies over everything
         img += F32(HAZE[mode]) * fast_blur(img, 9.0 * v.sc)
