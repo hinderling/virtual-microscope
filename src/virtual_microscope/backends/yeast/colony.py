@@ -917,7 +917,7 @@ class Colony:
         S.ftop[i] = 1e9
         for k in range(int(rng.choice([0, 1, 1, 2, 3, 5], p=[.2, .25, .2, .17, .12, .06]))):
             pole = 0.0 if rng.random() < 0.7 else np.pi
-            ang, el = pole + rng.normal(0.0, 0.8), rng.uniform(-1.2, 1.35)
+            ang, el = pole + rng.normal(0.0, 1.0), rng.uniform(-1.2, 1.35)
             S.scar[i, k] = (np.cos(el) * np.cos(ang), np.cos(el) * np.sin(ang), np.sin(el),
                             rng.uniform(0.7, 1.1))
             S.nscar[i] = k + 1

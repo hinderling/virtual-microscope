@@ -440,7 +440,7 @@ def _scars(S, i, L, g, amp, x0, y0, s, zf, spread, sig, layers):
             if ix < 0 or iy < 0 or ix + 1 >= W or iy + 1 >= H:
                 continue
             fx, fy = wx - fx, wy - fy
-            v = amp * w / area * 22.0
+            v = amp * w / area * 17.0
             dz = abs(g[12] - zf + uz)
             _put(layers, iy, ix, v * (1 - fx) * (1 - fy), dz, spread, sig)
             _put(layers, iy, ix + 1, v * fx * (1 - fy), dz, spread, sig)
