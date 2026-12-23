@@ -581,18 +581,19 @@ def movie_wound_healing(seed: int = 0) -> list[np.ndarray]:
 # ── 12. yeast ────────────────────────────────────────────────────────────────
 
 def movie_yeast(seed: int = 0) -> list[np.ndarray]:
-    """100x S. cerevisiae microcolony budding: phase-contrast -> Calcofluor-White + GFP."""
+    """100x S. cerevisiae microcolony budding at 30 C: phase-contrast -> Calcofluor-White + GFP."""
     from virtual_microscope.backends.yeast import create_sim
     from virtual_microscope.backends.yeast.showcase import _apply_lut
 
     sim = create_sim(world_size=512, n_cells=160, seed=seed, internal_scale=4)
     sim.auto_step = False
     sim.current_objectiv = 100
+    sim.state_devices["Temperature"] = {"label": "30"}
 
     n_frames = 96
     frames: list[np.ndarray] = []
     for i in range(n_frames):
-        alpha = smoothstep(36.0, 54.0, float(i))
+        alpha = smoothstep(44.0, 60.0, float(i))
 
         if alpha < 1.0:
             bf = snap_mode(sim, mode=0, exposure=50.0)
@@ -616,7 +617,7 @@ def movie_yeast(seed: int = 0) -> list[np.ndarray]:
         else:
             frames.append(crossfade(bf_rgb, fluo_rgb, alpha))
 
-        sim.step(dt=0.26)
+        sim.step(dt=0.18)
 
     return frames
 

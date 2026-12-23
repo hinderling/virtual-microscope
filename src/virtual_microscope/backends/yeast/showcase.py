@@ -27,10 +27,9 @@ def _apply_lut(gray: np.ndarray, base_rgb: tuple[float, float, float],
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     """Return 4 visually compelling 512x512 RGB images of the yeast backend.
 
-    Framed at 100x oil-immersion on budding S. cerevisiae microcolonies so
-    ovoid mother cells, emerging/mature buds, internal vacuoles, bright
-    Calcofluor-White bud-neck septum rings & bud scars, and cytoplasmic GFP
-    vacuolar exclusion voids read unmistakably.
+    Framed at 100x oil immersion on a budding S. cerevisiae microcolony: vacuoles and
+    granules in phase contrast, bud scars and neck rings in Calcofluor-White, nucleus and
+    vacuole in the GFP reporter.
     """
     from virtual_microscope.backends.yeast import create_sim
 
