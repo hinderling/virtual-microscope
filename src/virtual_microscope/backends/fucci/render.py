@@ -113,7 +113,11 @@ class View:
         if not len(on):
             return
         x, y, r, a, s, st, tu = self.pieces(on, amp)
-        rs.draw_balls(buf, *self.box, x, y, r, a, s, st, tu, 0.5)
+        self._balls(buf, x, y, r, a, s, st, tu, 0.5, rough=0.06)
+
+    def _balls(self, buf, x, y, r, amp, soft, stretch, turn, hollow, rough=0.0) -> None:
+        tile = self.tex.chromatin(0.0)[0]
+        rs.draw_balls(buf, *self.box, x, y, r, amp, soft, stretch, turn, hollow, tile, rough)
 
     def pieces(self, on, amp):
         d, f = self.c.corpses, self.c.corpses.frag[on]
@@ -144,7 +148,7 @@ class View:
         q = self.litter
         x, y, z = q.where()
         amp = dna * q.glow * (q.glow > 0.2) + dirt * (0.4 + q.glow)
-        rs.draw_balls(buf, *self.box, x, y, q.r, amp, np.minimum(self.soft(z), 14.0), q.stretch, q.turn, 0.6)
+        self._balls(buf, x, y, q.r, amp, np.minimum(self.soft(z), 14.0), q.stretch, q.turn, 0.6)
         if fibre > 0.0:
             rs.draw_strand(buf, *self.box, q.fx, q.fy, q.fz, fibre, 0.9, self.k, self.focus)
 
@@ -211,7 +215,7 @@ class View:
         x, y = (c.wx[k][:, None] + d * np.cos(a)).ravel(), (c.wy[k][:, None] + d * np.sin(a)).ravel()
         bright = np.clip(c.chrom[k, :many, 5] - 0.5, 0, 1) ** 2 * 11.0 * c.amp_red[k][:, None] * (1.0 - c.rnd[k])[:, None]
         r = np.full(x.shape, 0.42)
-        rs.draw_balls(buf, *self.box, x, y, r, bright.ravel(), np.repeat(self.soft(c.z[k] - 0.5), many), 0 * x, 0 * x, 0.3)
+        self._balls(buf, x, y, r, bright.ravel(), np.repeat(self.soft(c.z[k] - 0.5), many), 0 * x, 0 * x, 0.3)
 
     def nucleus_labels(self) -> np.ndarray:
         """Identity of the nucleus (or of its chromosomes or fragments) in every pixel."""
@@ -231,7 +235,7 @@ class View:
                                     c.poles, c.ax_c, c.ax_s, c.tilt, c.size, c.chrom, 1.3 * one, c.clock, self.soft(0 * c.z), 0.0)
             elif c.corpse[k] >= 0:
                 x, y, r, a, s, st, tu = self.pieces(np.array([c.corpse[k]]), 1.0)
-                rs.draw_balls(buf, *self.box, x, y, r, 0 * r + 1.3, 0 * s + 0.1, st, tu, 0.0)
+                self._balls(buf, x, y, r, 0 * r + 1.3, 0 * s + 0.1, st, tu, 0.0)
             on = (buf > 0.5) & (c.z[k] > best)
             labels[on], best[on] = c.id[owner], c.z[k]
         return labels
@@ -294,21 +298,21 @@ class View:
             blur = np.minimum(0.6 * self.soft(zs), 3.5)
             st = np.concatenate([0.12 * np.sin(on * 1.0), np.zeros(x.size)])
             tu = np.concatenate([on * 1.0, np.zeros(x.size)])
-            rs.draw_balls(glow, *self.box, xs, ys, rs_, 0.8 * am, blur, st, tu, 0.7)
-            rs.draw_balls(opd, *self.box, xs, ys, rs_ * 1.12, 0.75 * am, blur, st, tu, 0.7)
+            self._balls(glow, xs, ys, rs_, 0.8 * am, blur, st, tu, 0.7, rough=0.16)
+            self._balls(opd, xs, ys, rs_ * 1.12, 0.75 * am, blur, st, tu, 0.7)
             # Condensed chromatin is dark inside the bright body
             seen = np.flatnonzero(d.on & (d.p > 0.26))
             if len(seen):
                 bx, by, br, ba, bs, bt, bu = self.pieces(seen, 0.42)
                 neg = self.canvas()
-                rs.draw_balls(neg, *self.box, bx, by, br, ba, bs, bt, bu, 0.5)
+                self._balls(neg, bx, by, br, ba, bs, bt, bu, 0.5)
                 glow -= neg
         q = self.litter
         x, y, z = q.where()
         s = self.k * np.abs(z - self.focus)
         s = np.minimum(np.hypot(0.7 * self.psf, s), 9.0)
-        rs.draw_balls(glow, *self.box, x, y, q.r, np.full(len(x), 0.62), s, q.stretch, q.turn, 1.0)
-        rs.draw_balls(opd, *self.box, x, y, q.r * 1.25, np.full(len(x), 0.55), s, q.stretch, q.turn, 1.0)
+        self._balls(glow, x, y, q.r, np.full(len(x), 0.62), s, q.stretch, q.turn, 1.0)
+        self._balls(opd, x, y, q.r * 1.25, np.full(len(x), 0.55), s, q.stretch, q.turn, 1.0)
         rs.draw_strand(opd, *self.box, q.fx, q.fy, q.fz, 0.55, 1.1, self.k, self.focus)
 
     def phase(self) -> np.ndarray:

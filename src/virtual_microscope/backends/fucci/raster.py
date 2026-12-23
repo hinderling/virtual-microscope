@@ -324,9 +324,13 @@ def fill_round(buf, ox, oy, sc, W, H, idx, x, y, R, sep, axc, axs, e1, e2, lob, 
 
 
 @_fast()
-def draw_balls(buf, ox, oy, sc, W, H, x, y, r, amp, soft, stretch, turn, hollow):
-    """Smooth dense bodies (chromatin of dead cells, specks).  Out of focus they turn into rings."""
+def draw_balls(buf, ox, oy, sc, W, H, x, y, r, amp, soft, stretch, turn, hollow, tile, rough):
+    """Smooth dense bodies (chromatin of dead cells, specks).  Out of focus they turn into rings.
+
+    ``rough`` is the contrast of their inner structure, taken from ``tile``.
+    """
     h, w = buf.shape
+    ppu = tile.shape[0] / 64.0
     img = np.empty((4, 2))
     for k in range(len(x)):
         if amp[k] <= 1e-3 or r[k] <= 0.0:
@@ -352,6 +356,8 @@ def draw_balls(buf, ox, oy, sc, W, H, x, y, r, amp, soft, stretch, turn, hollow)
                     if e > 0.0:
                         t = min(q / big, 1.0)
                         shape = (0.45 + 0.55 * math.sqrt(1.0 - t * t)) * (1.0 - ring) + ring * (0.55 + 0.55 * t * t * t)
+                        if rough > 0.0:
+                            shape *= 1.0 + rough * _sample(tile, ppu, a + 7.3 * k, b + 3.1 * k) / (1.0 + s * s)
                         buf[j, i] += level * e * shape
 
 
