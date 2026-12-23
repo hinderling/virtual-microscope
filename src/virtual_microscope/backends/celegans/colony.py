@@ -123,7 +123,7 @@ class Colony:
             next_lay=self.time + rng.uniform(4, 45), laying=-1, ov=[0.0, 0.0], ov_on=[False, False],
             next_ov=self.time + rng.uniform(2, 30), born=self.time - rng.uniform(20, 400 if scale > 0.8 else 120),
             growth=rng.uniform(0.85, 1.15), bump=0.0, burrow=False,
-            life=rng.uniform(700, 1300), speed=rng.uniform(0.9, 1.1), hatch=0.0,
+            life=rng.uniform(700, 1300), speed=rng.uniform(0.9, 1.1), hatch=0.0, stays=rng.random() < 0.35,
         )
         return m
 
@@ -520,8 +520,8 @@ class Colony:
         for m in old[:1]:
             self.brain[m]["burrow"] = True
         if len(small) > self._target[1] + 3:
-            # most larvae die or leave; the largest are kept to become adults
-            m = min(small, key=lambda k: (self.scale[k] > 0.45, self.brain[k]["born"]))
+            # most larvae leave; about a third stay and grow up, so all stages are there
+            m = min(small, key=lambda k: (self.brain[k]["stays"], self.brain[k]["born"]))
             self.brain[m]["burrow"] = True
 
     # ── time ─────────────────────────────────────────────────────────────

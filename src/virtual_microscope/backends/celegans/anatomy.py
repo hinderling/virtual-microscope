@@ -379,22 +379,26 @@ def splat_particles(part, frac, px, py, nx, ny, r0, plump, P, mode, fa, fb, fc):
         if kind == NUCLEUS or kind == GERM:
             if mode == 1 or r < 1.1:
                 continue
-            reach = r + 1.6
+            # nuclei lie at all depths: few are cut through the middle and in focus
+            away = 0.5 + 0.5 * math.sin(7.3 * ph)              # 0 in focus .. 1 out of it
+            edge = max(0.9, (0.34 + 0.95 * away) * r)
+            core = (0.35 + 0.85 * math.cos(1.5 * away)) * (0.75 + 0.35 * math.sin(3.1 * ph))
+            ovl = 0.16 * math.sin(5.7 * ph)                     # slightly oval
+            reach = (r + 0.5 * edge) * 1.18 + 1.0
             x0 = max(0, int(cx - reach)); x1 = min(w - 1, int(cx + reach) + 1)
             y0 = max(0, int(cy - reach)); y1 = min(h - 1, int(cy + reach) + 1)
             fld = fb if part[i, 6] > 0.5 else fa
-            nl = (0.30 if kind == NUCLEUS else 0.42) * r
-            dx0 = 0.18 * r * math.sin(ph); dy0 = 0.18 * r * math.cos(ph)
-            edge = max(0.8, 0.28 * r)
+            nl = (0.30 if kind == NUCLEUS else 0.42) * r * (1.0 + 0.5 * away)
+            dx0 = 0.24 * r * math.sin(ph); dy0 = 0.24 * r * math.cos(ph)
             for yy in range(y0, y1 + 1):
                 for xx in range(x0, x1 + 1):
                     dx = xx - cx; dy = yy - cy
-                    d = math.sqrt(dx * dx + dy * dy)
+                    d = math.sqrt(dx * dx * (1.0 + ovl) + dy * dy * (1.0 - ovl) + 0.9 * ovl * dx * dy)
                     if d > reach:
                         continue
                     a = -amp * smooth(r + 0.5 * edge, r - 0.5 * edge, d)
                     dx -= dx0; dy -= dy0
-                    a += 1.15 * amp * math.exp(-(dx * dx + dy * dy) / (nl * nl + 0.2))
+                    a += core * amp * math.exp(-(dx * dx + dy * dy) / (nl * nl + 0.2))
                     fld[yy, xx] += a
             continue
         s2 = r * r * 0.5 + 0.36
@@ -459,7 +463,7 @@ def particle_table(seed: int, vs: float) -> np.ndarray:
     u = np.concatenate([np.clip(rng.normal(0.150, 0.026, n - 10), 0.075, 0.215), rng.uniform(0.89, 0.945, 10)])
     q = np.where(rng.random(n) < 0.5, -1, 1) * rng.uniform(0.30, 0.84, n)
     q[-10:] = rng.uniform(-0.55, 0.55, 10)
-    add(n, u, q, NUCLEUS, rng.uniform(0.44, 0.66, n), rng.uniform(0.025, 0.065, n), rng.random(n) < 0.4, rank=0.0)
+    add(n, u, q, NUCLEUS, rng.uniform(0.44, 0.92, n), rng.uniform(0.020, 0.062, n), rng.random(n) < 0.4, rank=0.0)
     # skin nuclei along the side, ventral cord nuclei along the belly
     n = 16
     add(n, np.linspace(0.12, 0.90, n) + rng.normal(0, 0.012, n), rng.normal(0, 0.14, n), NUCLEUS,
@@ -472,10 +476,10 @@ def particle_table(seed: int, vs: float) -> np.ndarray:
         g = []
         for iu, uc in enumerate(np.arange(a, b, 0.0088)):
             for iq in range(4):
-                g.append((uc + 0.0044 * (iq % 2) + rng.normal(0, 0.0009), 0.36 + 0.135 * iq + rng.normal(0, 0.018)))
+                g.append((uc + 0.0044 * (iq % 2) + rng.normal(0, 0.0021), 0.36 + 0.135 * iq + rng.normal(0, 0.036)))
         g = np.array(g)
-        add(len(g), g[:, 0], g[:, 1] * vs, GERM, rng.uniform(0.62, 0.76, len(g)),
-            rng.uniform(0.035, 0.055, len(g)), 0, rank=0.70)
+        add(len(g), g[:, 0], g[:, 1] * vs, GERM, rng.uniform(0.56, 0.84, len(g)),
+            rng.uniform(0.022, 0.058, len(g)), 0, rank=0.70)
     return np.vstack(rows).astype(np.float64)
 
 
