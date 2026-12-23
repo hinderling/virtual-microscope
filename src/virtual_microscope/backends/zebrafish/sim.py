@@ -262,7 +262,7 @@ class ZebrafishSim(SimBase):
         s = np.linspace(0.0, d[-1], 40)
         fine = np.column_stack([np.interp(s, d, path[:, k]) for k in range(3)])
         drive = self._cardiac_freq / 2.5 * self._strength
-        self._blood.step(dt, p0, self._phase, drive, self._isv_now, fine, float(d[-1]))
+        self._blood.step(dt, p0, self._phase, drive, self._isv_now, fine)
 
     def _gaze_angle(self, t: float) -> float:
         t0, a, b = self._gaze
@@ -365,9 +365,9 @@ class ZebrafishSim(SimBase):
         thr = 0.40 + 0.045 * np.sin(0.05 * self._time + self._wander[7])
         churn = 2.2 * np.sin(0.83 * self._time) + 1.4 * np.sin(1.31 * self._time + 1.0) + 0.9 * self._time
         op.sample_light(self._atlas.phi[lv], self._atlas.ink[lv], _TOPS, lv, rx, ry, s, thr, churn,
-                        pn, pm, pf, near, mid, far, scat, t["fine"], t["fibre"], t["cloud"])
+                        pn, pm, pf, near, mid, far, scat, t["fine"])
         self._paint_heart(view, rx, ry, True, pm, mid[..., 0], mid[..., 3], pm, pm)
-        op.paint_pectoral_fin(rx, ry, *self._fin_pose(), pn, near, mid[..., 0], t["fibre"], t["cloud"], t["near"])
+        op.paint_pectoral_fin(rx, ry, *self._fin_pose(), pn, mid[..., 0], t["fibre"], t["cloud"], t["near"])
         self._splat_blood(view, p, pn, pm, near[..., 2], mid[..., 3], 0.40, 0.44)
         na = {10: 0.12, 20: 0.17, 40: 0.24, 100: 0.34}.get(int(self.current_objectiv), 0.2)
         psf = 0.35 + 0.11 * s
@@ -381,7 +381,7 @@ class ZebrafishSim(SimBase):
         pn, pm, pf, near, mid, far, scat, na = self._light_layers(view)
         key = (x0, y0, s, ca, sa, h, w, round(self._focus(), 2))
         if self._medium_cache[0] != key:
-            gel = self._medium.view(x0, y0, s, ca, sa, h, w, self._focus(), na, None)
+            gel = self._medium.view(x0, y0, s, ca, sa, h, w, self._focus(), na)
             self._medium_cache = (key, gel * self._medium.lamp(h, w, int(self.current_objectiv)))
         out = np.empty((h, w, 3), np.float32)
         lens = 0.010 * min(1.0, 2.0 / s)

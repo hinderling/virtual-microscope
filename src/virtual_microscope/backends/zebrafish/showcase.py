@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 from virtual_microscope._showcase_utils import (
-    apply_cmap, composite_add, contrast_stretch, snap_channel, to_gray, GREEN,
+    apply_cmap, snap_channel, to_gray, GREEN,
 )
 
 # Realistic mCherry crimson-red emission color

@@ -99,11 +99,11 @@ class Circulation:
         self.vel = np.zeros((n, 2))
         self.lcg = rng.integers(1, 2**31, n).astype(np.uint64)
 
-    def step(self, dt: float, phase0: float, phase1: float, drive: float, isv_open: np.ndarray, hpath: np.ndarray, hlen: float):
+    def step(self, dt: float, phase0: float, phase1: float, drive: float, isv_open: np.ndarray, hpath: np.ndarray):
         """Advance all cells by ``dt`` while the cardiac phase runs from ``phase0`` to ``phase1``."""
         _advect(dt, phase0, phase1, drive, self.vessel, self.s, self.r1, self.r2, self.tumble, self.spin, self.off, self.pos, self.vel,
                 self.lcg, self.pts, self.start, self.length, self.speed, self.pulse, self.z, self.isv, self.dist, self.exit0, self.exits,
-                self.side, isv_open, FLOW_WAVE, self.heart, hpath, hlen)
+                self.side, isv_open, FLOW_WAVE, self.heart, hpath)
 
 
 @njit(cache=True, nogil=True, error_model="numpy", inline="always")
@@ -139,7 +139,7 @@ def _wave_at(wave, c):
 
 @njit(cache=True, nogil=True, error_model="numpy")
 def _advect(dt, phase0, phase1, drive, vessel, s, r1, r2, tumble, spin, off, pos, vel, lcg, pts, start, length, speed, pulse, z, isv, dist,
-            exit0, exits, side, isv_open, wave, heart, hpath, hlen):
+            exit0, exits, side, isv_open, wave, heart, hpath):
     n = s.shape[0]
     c = 0.5 * (phase0 + phase1)
     key = np.empty(n)

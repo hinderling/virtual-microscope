@@ -135,7 +135,7 @@ def _chevron(v, up, down):
 
 @njit(cache=True, nogil=True, error_model="numpy")
 def _paint_trunk(pn, pm, pf, tan, xan, dorsal, ventral, axis, noto, cord, belly, som, som_w, soff,
-                 fine, mid, cloud, fibre, edge, cell, near):
+                 fine, mid, cloud, fibre, edge, near):
     """Silhouette, muscle segments, spinal cord and tissue haze (all but organs)."""
     h, w = pm.shape
     for iy in range(h):
@@ -152,8 +152,8 @@ def _paint_trunk(pn, pm, pf, tan, xan, dorsal, ventral, axis, noto, cord, belly,
                 continue
             cover = min(1.0, (1.0 - abs(u)) * half * S)
             # the throat floor thins out to a membrane where it closes over the pericardium
-            throat = sstep(176.0, 200.0, x) * sstep(270.0, 250.0, x) * sstep(v - 17.0, v - 2.0, y)
-            hb = np.sqrt(1.0 - u * u) * (1.0 - 0.72 * throat)
+            throat = sstep(172.0, 204.0, x) * sstep(276.0, 246.0, x) * sstep(v - 30.0, v - 1.5, y + 1.6 * tex(cloud, x * 2.2, 77.0))
+            hb = np.sqrt(1.0 - u * u) * (1.0 - 0.94 * throat)
             cl = tex(cloud, x * 1.7 + 40.0, y * 1.7)
             # The body is a flattened cylinder; its tapering rim refracts light out of the lens.
             depth = hb * min(1.0, half / 22.0) ** 0.6
@@ -217,7 +217,7 @@ def _paint_trunk(pn, pm, pf, tan, xan, dorsal, ventral, axis, noto, cord, belly,
                 pn[iy, ix] += head * 0.15 * (0.5 - tex(near, x * 8.0 + 300.0, y * 8.0 + 100.0))
                 pm[iy, ix] += head * 0.34 * tex(mid, x * 1.4, y * 1.4)
                 haze += head * (0.20 + 0.07 * tex(cloud, x * 3.1, y * 3.1))
-            tan[iy, ix] += haze * cover * (1.0 - 0.62 * throat)
+            tan[iy, ix] += haze * cover * (1.0 - 0.90 * throat)
             # Yellow pigment cells tint head and back
             back = sstep(d + 30.0, d - 6.0, y) * (0.50 + 0.40 * head) * sstep(880.0, 640.0, x)
             xan[iy, ix] += back * max(0.0, 0.50 + 0.10 * tex(mid, x * 1.6 + 60.0, y * 1.6) + 0.10 * cl)
@@ -309,7 +309,7 @@ def _paint_fin(pm, tan, dorsal, ventral, axis, top, bottom, fine, mid, cloud, fi
 
 
 @njit(cache=True, nogil=True, error_model="numpy")
-def _paint_blob(field, cx, cy, rx, ry, ang, amp, wob, wall, seed, mid, cloud):
+def _paint_blob(field, cx, cy, rx, ry, ang, amp, wob, wall, seed, cloud):
     """An ellipsoidal lump of tissue with an irregular outline and an optional membrane."""
     h, w = field.shape
     r = max(rx, ry) * 1.35 + 1.0
@@ -331,9 +331,8 @@ def _paint_blob(field, cx, cy, rx, ry, ang, amp, wob, wall, seed, mid, cloud):
 
 
 @njit(cache=True, nogil=True, error_model="numpy")
-def _paint_eye(pn, dark, irid, cx, cy, rx, ry, fine, mid, cloud, near):
+def _paint_eye(pn, dark, irid, cx, cy, rx, ry, fine, mid, cloud):
     """Black pigment epithelium, silvery iridophores broken up by radial melanin, glassy lens."""
-    h, w = pn.shape
     r = max(rx, ry) * 1.3
     for iy in range(int((cy - r - Y0) * S), int((cy + r - Y0) * S) + 1):
         for ix in range(int((cx - r - X0) * S), int((cx + r - X0) * S) + 1):
@@ -432,7 +431,7 @@ class Painter:
 
     def blob(self, field, cx, cy, rx, ry, ang=0.0, amp=1.0, wob=0.05, wall=0.0):
         _paint_blob(field, cx, cy, rx, ry, np.radians(ang), amp, wob, wall, float(self.rng.integers(1, 90)),
-                    self.t["mid"], self.t["cloud"])
+                    self.t["cloud"])
 
     def outline(self, ctrl, depth, wobble=0.6):
         """Filled organic outline -> (thickness 0..1 rising from the rim over ``depth`` units, mask)."""
@@ -553,7 +552,7 @@ def _paint_head(p: Painter, c: Curves):
         q[:] = old + (q - old) * inside
 
 
-def _paint_viscera(p: Painter, c: Curves):
+def _paint_viscera(p: Painter):
     """Yolk, liver, gut and swim bladder."""
     rng, xx = p.rng, X0 + np.arange(W, dtype=np.float32)[None, :] / S
     # Yolk: strongly scattering amber platelets in a thin syncytial skin. The bulk is a deep ball,
@@ -676,6 +675,8 @@ def _paint_pigment_cells(p: Painter, c: Curves):
     # Head: a few very large cells over the brain, some on its far side
     for x, y in ((128, 211), (150, 199), (168, 193.5), (182, 199), (197, 195), (212, 197), (229, 203), (240, 198), (204, 209), (121, 224), (186, 288), (160, 286)):
         x, y = x + rng.normal(0, 3.0), y + rng.normal(0, 1.6)
+        if np.hypot((x - EYE[0]) / EYE[2], (y - EYE[1]) / EYE[3]) < 1.30:
+            continue                         # none sits on the eyeball
         near_rim = np.clip((y - c.at("dorsal", x)) / 14.0, 0.25, 1.0)
         cell(x, max(y, c.at("dorsal", x) + 2.0), rng.uniform(4.0, 7.2), 0.32 + 0.6 * near_rim * rng.uniform(0.7, 1.0), slope("dorsal", x), rng.random() < 0.25)
     # Ragged edges: pigment granules do not stop at a clean line
@@ -923,7 +924,7 @@ def get_atlas(seed: int) -> Atlas:
     _paint_fin(p.pm, p.tan, c.dorsal, c.ventral, c.axis, c.fin_top, c.fin_bottom, t["fine"], t["mid"], t["cloud"], t["fibre"])
     _paint_trunk(p.pn, p.pm, p.pf, p.tan, p.xan, c.dorsal, c.ventral, c.axis, c.noto, c.cord, c.belly, idx,
                  np.append(np.diff(som), 8.0), float(rng.uniform(3.0, 5.5) * rng.choice([-1, 1])),
-                 t["fine"], t["mid"], t["cloud"], t["fibre"], t["edge"], t["cell"], t["near"])
+                 t["fine"], t["mid"], t["cloud"], t["fibre"], t["edge"], t["near"])
     # Staggered seeds, two or three across the rod
     vx, vy, vw, x = [], [], [], NOTO_X0
     while x < NOTO_X1 + 6:
@@ -937,15 +938,15 @@ def get_atlas(seed: int) -> Atlas:
     _paint_notochord(p.pm, p.tan, c.axis, c.noto, np.array(vx)[order], np.array(vy)[order], np.array(vw)[order], t["cloud"], t["fibre"])
     _paint_fin_cells(p, c)
     _paint_head(p, c)
-    _paint_viscera(p, c)
+    _paint_viscera(p)
     _paint_blood_sites(p, c)
     spots = _paint_pigment_cells(p, c)
     # The far eye peeks out from behind the near one because no larva lies perfectly level
     dummy = np.zeros_like(p.irid)
     far = np.zeros_like(p.dark)
-    _paint_eye(p.pf, far, dummy, EYE[0] - 5.0, EYE[1] - 4.0, EYE[2] * 0.97, EYE[3] * 0.97, t["fine"], t["mid"], t["cloud"], t["near"])
+    _paint_eye(p.pf, far, dummy, EYE[0] - 5.0, EYE[1] - 4.0, EYE[2] * 0.97, EYE[3] * 0.97, t["fine"], t["mid"], t["cloud"])
     p.melf += 0.9 * far
-    _paint_eye(p.pn, p.dark, p.irid, *EYE, t["fine"], t["mid"], t["cloud"], t["near"])
+    _paint_eye(p.pn, p.dark, p.irid, *EYE, t["fine"], t["mid"], t["cloud"])
     # Ear stones on top of everything else in the head
     for ox, oy, r in ((OTIC[0] - 7.5, OTIC[1] + 5.2, 2.3), (OTIC[0] + 6.5, OTIC[1] + 3.6, 3.5)):
         p.blob(p.pn, ox, oy, r * 1.08, r * 0.95, rng.uniform(0, 180), 5.0, 0.05, 0.5)

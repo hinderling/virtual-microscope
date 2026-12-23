@@ -114,7 +114,7 @@ def displace_points(pos, p, out):
 
 
 @njit(cache=True, nogil=True, error_model="numpy")
-def paint_pectoral_fin(rx, ry, angle, fold, phi, near, tan, fibre, cloud, near_tile):
+def paint_pectoral_fin(rx, ry, angle, fold, phi, tan, fibre, cloud, near_tile):
     """Paddle-shaped fin on the near flank; ``fold`` is how far it is swung away from the body (rad)."""
     h, w = rx.shape
     bx, by, length = 250.0, 266.0, 47.0
@@ -152,7 +152,7 @@ def paint_pectoral_fin(rx, ry, angle, fold, phi, near, tan, fibre, cloud, near_t
 
 @njit(cache=True, nogil=True, error_model="numpy")
 def sample_light(phi, ink, tops, level, rx, ry, scale, thr, churn,
-                 pn, pm, pf, near, mid, far, scat, fine, fibre, ctile):
+                 pn, pm, pf, near, mid, far, scat, fine):
     """Atlas -> view for transmitted light.
 
     near: (pigment, iridophores, blood)  mid: (tissue, yolk, xanthophores, blood)  far: pigment.
@@ -399,7 +399,7 @@ class Medium:
             self._lamp[key] = f
         return self._lamp[key]
 
-    def view(self, x0, y0, scale, ca, sa, h, w, focus, na, body: np.ndarray) -> np.ndarray:
+    def view(self, x0, y0, scale, ca, sa, h, w, focus, na) -> np.ndarray:
         """Transmission of the gel around the larva. Light first crosses it, then the animal."""
         f = np.ones((h, w), np.float32)
         coc = np.abs(self.z - focus) * na / 5.0
