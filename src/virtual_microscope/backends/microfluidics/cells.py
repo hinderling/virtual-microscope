@@ -1,20 +1,28 @@
-"""Crawling amoeboid cells (neutrophil / dHL-60 like) for the chemotaxis chip.
+"""Neutrophil-like cells (dHL-60) for the chemotaxis chip: arrive, stick, crawl, leave.
 
-Each cell is a closed membrane contour that lies on the glass. The membrane only
-moves along its own normal, for a reason that exists in the cell:
+A cell on the glass is a closed membrane contour. The membrane moves along its own
+normal, and only for a reason that exists in the cell:
 
-* **Pseudopods** push a short stretch of membrane outwards. They appear mostly by
-  splitting off the current one, alternately left and right, live for some seconds,
-  compete with each other and die. This ordered splitting gives the persistent
-  zig-zag path of real amoeboid cells (Bosgraaf & Van Haastert 2009).
-* **Myosin** contracts the rear. The rear takes back exactly the area that the front
-  has gained, so the cell advances because front and rear work, and the flanks in
-  between stay where they grip the glass. No cell body is ever translated.
+* **Actin** pushes the front. A broad lamella follows the front-rear axis, and on top of
+  it pseudopods appear, mostly by splitting off the leading one, alternately left and
+  right; they live for some seconds, compete and die (Bosgraaf & Van Haastert 2009).
+* **Myosin** contracts the rear and takes back exactly the area that the front gained.
+  The cell advances because front and rear work; no crawling body is ever translated.
+  The middle of the rear lets go last, which draws out the uropod and leaves retraction
+  fibres stuck to the glass until they snap.
 * **Cortical tension** rounds the outline, **contacts** dent it.
 
-Chemotaxis does not steer the cell. It only biases which of the possible new
-pseudopods is made and how long it lives (Andrew & Insall 2007), so the path is a
-biased and noisy walk that keeps going after the cell has reached the attractant.
+The body behind the thin lamella is made of *beads* of endoplasm of constant volume. They
+are kept out of the actin-dense front, pressed by the rear, and carry the granules. Their
+sum gives the thickness, so a cell that rounds up becomes higher by itself.
+
+Chemotaxis does not steer the cell. It only biases which of the possible new pseudopods
+is made and how long it lives (Andrew & Insall 2007), so the path is a biased and noisy
+walk that keeps going after the cell has reached the attractant.
+
+Cells also come and go. A cell that arrives with the medium is a ball: it sinks, rolls
+along the glass, is arrested, flattens and starts to crawl. One that crawls out of the
+field, or is torn off by strong flow, is replaced later by a new arrival.
 
 The simulation clock runs faster than real time, like a time-lapse: one simulated
 second stands for roughly five seconds of a real crawling neutrophil.
@@ -23,189 +31,114 @@ second stands for roughly five seconds of a real crawling neutrophil.
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import numpy as np
 from numba import njit
 
-N_NODES = 72          # membrane nodes per cell
-N_PODS = 4            # pseudopod slots per cell
-N_GRANULES = 90       # visible granules and vesicles per cell
-MAX_LOBES = 4         # lobes of the segmented nucleus
+from virtual_microscope.backends.microfluidics.chip import CHANNEL_DEPTH_UM
+from virtual_microscope.backends.microfluidics.membrane import (
+    area_centroid,
+    bilinear,
+    bilinear_fluid,
+    depth_inside,
+    node_in_direction,
+    respace,
+    untangle,
+)
+
+N_NODES = 88          # membrane nodes per cell
+N_PODS = 6            # pseudopod slots per cell
+N_BEADS = 22          # beads of endoplasm per cell
+N_GRANULES = 200      # visible granules and vesicles per cell
+MAX_LOBES = 5         # lobes of the segmented nucleus
+N_FOLDS, FOLD_PTS = 5, 9   # membrane ruffles behind the leading edge
+N_FIBRES = 4          # retraction fibres per cell
+FIBRE_REACH = 13.0    # µm; a longer one snaps off the glass
+N_LITTER = 240        # membrane remnants left on the glass
 WALL_GAP = 3.2        # the leaning wall keeps membranes off its foot (world px)
+HOLD_SPEED = 1.2      # µm/s; adhesions slow any retreat that is not much faster
 SUBSTEP_S = 0.1       # internal time step; larger ``dt`` are split into these
 
+ATTACHED, ADRIFT, AWAY = 0, 1, 2
+
 # Pseudopod columns
-_POD_NODE, _POD_AGE, _POD_LIFE, _POD_SPEED, _POD_WIDTH, _POD_AMP = range(6)
-_POD_FIELDS = 6
+_POD_AGE, _POD_LIFE, _POD_SPEED, _POD_WIDTH, _POD_AMP = range(5)
+# Ruffle columns, and those of retraction fibres (anchor on the glass) and litter
+_FOLD_AGE, _FOLD_LIFE, _FOLD_AMP, _FOLD_VX, _FOLD_VY = range(5)
+_FIB_X, _FIB_Y, _FIB_AGE, _FIB_LIFE, _FIB_AMP = range(5)
+_LIT_X, _LIT_Y, _LIT_AGE, _LIT_LIFE, _LIT_R = range(5)
 
 
-@njit(cache=True, nogil=True)
-def _bilinear(field, gx, gy):
-    ny, nx = field.shape
-    gx = min(max(gx, 0.0), nx - 1.001)
-    gy = min(max(gy, 0.0), ny - 1.001)
-    i = int(gx)
-    j = int(gy)
-    fx = gx - i
-    fy = gy - j
-    return (
-        (field[j, i] * (1.0 - fx) + field[j, i + 1] * fx) * (1.0 - fy)
-        + (field[j + 1, i] * (1.0 - fx) + field[j + 1, i + 1] * fx) * fy
-    )
+class CellState(NamedTuple):
+    """All arrays of the population; the first axis is the cell."""
+
+    # outline
+    nodes_x: np.ndarray
+    nodes_y: np.ndarray
+    flutter: np.ndarray       # fine actin noise along the membrane
+    contact: np.ndarray       # 0..1 per node: pressed against a neighbour or a wall
+    push: np.ndarray          # 0..1 per node: how hard actin pushes there
+    riders: np.ndarray        # node positions of pseudopods, then of fibres
+    pods: np.ndarray
+    # whole cell
+    centre: np.ndarray
+    velocity: np.ndarray
+    body_r: np.ndarray        # radius of the stiff body, neighbours cannot press into it
+    equiv_r: np.ndarray       # radius of a disc with the spread area
+    round_r: np.ndarray       # radius of the cell in suspension
+    theta: np.ndarray
+    polarity: np.ndarray
+    activity: np.ndarray
+    act_target: np.ndarray
+    next_pod: np.ndarray
+    last_side: np.ndarray
+    tail_grip: np.ndarray
+    kd: np.ndarray
+    gain: np.ndarray
+    pace: np.ndarray
+    dye: np.ndarray           # fluorescent peptide taken up by the endosomes
+    # life with the flow
+    status: np.ndarray        # ATTACHED, ADRIFT, AWAY
+    grip: np.ndarray          # 0 drifts freely .. 1 held by the glass
+    spread: np.ndarray        # 0 ball .. 1 flattened
+    arrested: np.ndarray
+    height: np.ndarray        # gap between glass and cell (µm)
+    strength: np.ndarray      # shear (as speed of the medium) that tears the cell off
+    wait: np.ndarray
+    bond: np.ndarray          # slow noise of the tethers of a rolling cell
+    # interior
+    beads: np.ndarray         # x, y, z
+    bead_v: np.ndarray
+    lobes: np.ndarray         # x, y, z
+    lobe_v: np.ndarray
+    n_lobes: np.ndarray
+    gran_bead: np.ndarray
+    gran_off: np.ndarray      # position relative to the carrying bead
+    gran_v: np.ndarray
+    folds: np.ndarray
+    fold_info: np.ndarray
+    fibres: np.ndarray
+    litter: np.ndarray
+    counters: np.ndarray      # contours repaired (should stay rare)
 
 
-@njit(cache=True, nogil=True)
-def _bilinear_fluid(field, fluid, gx, gy, fallback):
-    """Bilinear sample over fluid grid cells only; ``fallback`` inside the PDMS."""
-    ny, nx = field.shape
-    gx = min(max(gx, 0.0), nx - 1.001)
-    gy = min(max(gy, 0.0), ny - 1.001)
-    i = int(gx)
-    j = int(gy)
-    fx = gx - i
-    fy = gy - j
-    acc = 0.0
-    wsum = 0.0
-    for dj in range(2):
-        for di in range(2):
-            if fluid[j + dj, i + di]:
-                w = (fx if di else 1.0 - fx) * (fy if dj else 1.0 - fy)
-                acc += w * field[j + dj, i + di]
-                wsum += w
-    if wsum > 1e-6:
-        return acc / wsum
-    return fallback
+class Surroundings(NamedTuple):
+    """Fields a cell feels, sampled on the grid of the flow solver or of the chip."""
 
-
-@njit(cache=True, nogil=True)
-def _area_centroid(px, py):
-    a = 0.0
-    cx = 0.0
-    cy = 0.0
-    n = px.shape[0]
-    x0 = px[0]
-    y0 = py[0]
-    for k in range(n):
-        m = k + 1 if k + 1 < n else 0
-        ax = px[k] - x0
-        ay = py[k] - y0
-        bx = px[m] - x0
-        by = py[m] - y0
-        cr = ax * by - bx * ay
-        a += cr
-        cx += (ax + bx) * cr
-        cy += (ay + by) * cr
-    a *= 0.5
-    if abs(a) < 1e-6:
-        return 0.0, x0, y0
-    return a, x0 + cx / (6.0 * a), y0 + cy / (6.0 * a)
-
-
-@njit(cache=True, nogil=True)
-def _respace(sx, sy, px, py, arc, pods, i):
-    """Write contour ``s`` to ``p`` with evenly spaced nodes (cubic along the arc).
-
-    The outline itself does not change. Pseudopods keep their place on the membrane.
-    """
-    m = sx.shape[0]
-    arc[0] = 0.0
-    for k in range(m):
-        kp = k + 1 if k + 1 < m else 0
-        arc[k + 1] = arc[k] + math.hypot(sx[kp] - sx[k], sy[kp] - sy[k])
-    per = arc[m]
-    seg = 0
-    for k in range(m):
-        want = per * k / m
-        while seg < m - 1 and arc[seg + 1] < want:
-            seg += 1
-        t = (want - arc[seg]) / max(arc[seg + 1] - arc[seg], 1e-9)
-        a = (seg - 1) % m
-        c = (seg + 1) % m
-        d = (seg + 2) % m
-        w0 = t * (-0.5 + t * (1.0 - 0.5 * t))
-        w1 = 1.0 + t * t * (-2.5 + 1.5 * t)
-        w2 = t * (0.5 + t * (2.0 - 1.5 * t))
-        w3 = t * t * (-0.5 + 0.5 * t)
-        px[k] = w0 * sx[a] + w1 * sx[seg] + w2 * sx[c] + w3 * sx[d]
-        py[k] = w0 * sy[a] + w1 * sy[seg] + w2 * sy[c] + w3 * sy[d]
-    for s in range(pods.shape[1]):
-        if pods[i, s, _POD_LIFE] > 0.0:
-            u = pods[i, s, _POD_NODE] % m
-            k = int(u)
-            pods[i, s, _POD_NODE] = ((arc[k] + (u - k) * (arc[k + 1] - arc[k])) / per * m) % m
-
-
-@njit(cache=True, nogil=True)
-def _untangle(px, py):
-    """Last resort: cut a loop off a contour that has crossed itself.
-
-    The smaller loop is dropped, like the membrane fragments that migrating cells leave
-    behind. Returns True if the contour was changed.
-    """
-    m = px.shape[0]
-    turn = 0.0
-    for k in range(m):
-        a = (k + 1) % m
-        b = (k + 2) % m
-        ux = px[a] - px[k]
-        uy = py[a] - py[k]
-        vx = px[b] - px[a]
-        vy = py[b] - py[a]
-        turn += math.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
-    if abs(turn - 2.0 * math.pi) < 0.5:
-        return False
-    for i in range(m):
-        i1 = (i + 1) % m
-        for j in range(i + 2, m):
-            j1 = (j + 1) % m
-            if j1 == i:
-                continue
-            rx = px[i1] - px[i]
-            ry = py[i1] - py[i]
-            qx = px[j1] - px[j]
-            qy = py[j1] - py[j]
-            den = rx * qy - ry * qx
-            if abs(den) < 1e-12:
-                continue
-            t = ((px[j] - px[i]) * qy - (py[j] - py[i]) * qx) / den
-            u = ((px[j] - px[i]) * ry - (py[j] - py[i]) * rx) / den
-            if t < 0.0 or t > 1.0 or u < 0.0 or u > 1.0:
-                continue
-            # Loop A holds nodes i+1..j, loop B the others: keep the one with more area
-            area = 0.0
-            for k in range(i + 1, j):
-                area += (px[k] - px[i]) * (py[k + 1] - py[i]) - (px[k + 1] - px[i]) * (py[k] - py[i])
-            total = 0.0
-            for k in range(m):
-                a = (k + 1) % m
-                total += (px[k] - px[i]) * (py[a] - py[i]) - (px[a] - px[i]) * (py[k] - py[i])
-            cx = px[i] + t * rx
-            cy = py[i] + t * ry
-            keep_a = area > total - area
-            n = j - i if keep_a else m - (j - i)
-            first = i + 1 if keep_a else j + 1
-            lx = np.empty(n + 1)
-            ly = np.empty(n + 1)
-            lx[0] = cx
-            ly[0] = cy
-            for k in range(n):
-                lx[k + 1] = px[(first + k) % m]
-                ly[k + 1] = py[(first + k) % m]
-            arc = np.zeros(n + 2)
-            for k in range(n + 1):
-                a = (k + 1) % (n + 1)
-                arc[k + 1] = arc[k] + math.hypot(lx[a] - lx[k], ly[a] - ly[k])
-            seg = 0
-            for k in range(m):
-                want = arc[n + 1] * k / m
-                while seg < n and arc[seg + 1] < want:
-                    seg += 1
-                f = (want - arc[seg]) / max(arc[seg + 1] - arc[seg], 1e-9)
-                a = (seg + 1) % (n + 1)
-                px[k] = lx[seg] + f * (lx[a] - lx[seg])
-                py[k] = ly[seg] + f * (ly[a] - ly[seg])
-            return True
-    return False
+    conc: np.ndarray
+    u: np.ndarray
+    v: np.ndarray
+    fluid: np.ndarray
+    grid_dx: float
+    wall_sdf: np.ndarray
+    sdf_origin: float
+    sdf_per_px: float
+    x_lo: float               # floor upstream of this is not coated, cells do not stick
+    x_exit: float
+    arm: np.ndarray           # inlet arms: centre y at x=0 (top, bottom), slope, half width
+    flow_top: float
+    flow_bot: float
 
 
 @njit(cache=True, nogil=True)
@@ -214,66 +147,325 @@ def _pod_envelope(age, life):
     if age <= 0.0 or age >= life:
         return 0.0
     u = age / life
-    up = min(1.0, u / 0.28)
-    down = min(1.0, (1.0 - u) / 0.42)
-    e = min(up, down)
+    e = min(1.0, u / 0.28, (1.0 - u) / 0.42)
     return e * e * (3.0 - 2.0 * e)
 
 
 @njit(cache=True, nogil=True)
-def _node_in_direction(px, py, cx, cy, dx, dy):
-    best = 0
-    bv = -1e18
-    for k in range(px.shape[0]):
-        v = (px[k] - cx) * dx + (py[k] - cy) * dy
-        if v > bv:
-            bv = v
-            best = k
-    return best
+def _wall(env, x, y):
+    """Distance to the chip wall and the unit vector that points away from it."""
+    sx = (x - env.sdf_origin) * env.sdf_per_px
+    sy = (y - env.sdf_origin) * env.sdf_per_px
+    e = 2.0 * env.sdf_per_px
+    wx = bilinear(env.wall_sdf, sx + e, sy) - bilinear(env.wall_sdf, sx - e, sy)
+    wy = bilinear(env.wall_sdf, sx, sy + e) - bilinear(env.wall_sdf, sx, sy - e)
+    ln = math.sqrt(wx * wx + wy * wy) + 1e-9
+    return bilinear(env.wall_sdf, sx, sy), wx / ln, wy / ln
 
 
 @njit(cache=True, nogil=True)
-def _depth_inside(x, y, px, py, nx, ny):
-    """Depth of a point below the membrane (negative outside) and the nearest node."""
-    best = 1e18
-    b = 0
-    for k in range(px.shape[0]):
-        e = (px[k] - x) ** 2 + (py[k] - y) ** 2
-        if e < best:
-            best = e
-            b = k
-    return (px[b] - x) * nx[b] + (py[b] - y) * ny[b], b
+def _translate(s, i, dx, dy):
+    for k in range(s.nodes_x.shape[1]):
+        s.nodes_x[i, k] += dx
+        s.nodes_y[i, k] += dy
+    for k in range(s.beads.shape[1]):
+        s.beads[i, k, 0] += dx
+        s.beads[i, k, 1] += dy
+    for k in range(s.lobes.shape[1]):
+        s.lobes[i, k, 0] += dx
+        s.lobes[i, k, 1] += dy
+    s.centre[i, 0] += dx
+    s.centre[i, 1] += dy
 
 
 @njit(cache=True, nogil=True)
-def _start_pod(
-    i, pods, last_side, theta, pol_act, grad_x, grad_y, drive, wall_x, wall_y,
-    px, py, cx, cy, radius, rng,
-):
+def make_round(s, i, x, y, radius, rng):
+    """Give cell ``i`` the shape it has in suspension: a slightly uneven ball."""
+    m = s.nodes_x.shape[1]
+    p2 = rng.uniform(0.0, 6.28)
+    p3 = rng.uniform(0.0, 6.28)
+    a2 = rng.uniform(0.01, 0.05)
+    a3 = rng.uniform(0.005, 0.03)
+    for k in range(m):
+        a = 2.0 * math.pi * k / m
+        r = radius * (1.0 + a2 * math.cos(2.0 * a + p2) + a3 * math.cos(3.0 * a + p3))
+        s.nodes_x[i, k] = x + r * math.cos(a)
+        s.nodes_y[i, k] = y + r * math.sin(a)
+        s.contact[i, k] = 0.0
+        s.push[i, k] = 0.0
+    s.centre[i, 0] = x
+    s.centre[i, 1] = y
+    for q in range(2):
+        cloud = s.beads if q == 0 else s.lobes
+        reach = 0.62 * radius if q == 0 else 0.35 * radius
+        for b in range(cloud.shape[1]):
+            while True:
+                dx = rng.uniform(-1.0, 1.0)
+                dy = rng.uniform(-1.0, 1.0)
+                dz = rng.uniform(-1.0, 1.0)
+                if dx * dx + dy * dy + dz * dz < 1.0:
+                    break
+            cloud[i, b, 0] = x + reach * dx
+            cloud[i, b, 1] = y + reach * dy
+            cloud[i, b, 2] = reach * dz
+    s.pods[i] = 0.0
+    s.folds[i] = 0.0
+    s.fold_info[i] = 0.0
+    s.fibres[i] = 0.0
+
+
+# ── Contacts ──────────────────────────────────────────────────────────────────
+
+
+@njit(cache=True, nogil=True)
+def _normals(s, h, nrm_x, nrm_y, fx, fy, reach):
+    n, m = s.nodes_x.shape
+    keep = math.exp(-h / 0.6)
+    for i in range(n):
+        far = 0.0
+        if s.status[i] == AWAY:
+            reach[i] = 0.0
+            continue
+        for k in range(m):
+            kp = k + 1 if k + 1 < m else 0
+            km = k - 1 if k > 0 else m - 1
+            tx = s.nodes_x[i, kp] - s.nodes_x[i, km]
+            ty = s.nodes_y[i, kp] - s.nodes_y[i, km]
+            ln = math.sqrt(tx * tx + ty * ty) + 1e-9
+            nrm_x[i, k] = ty / ln
+            nrm_y[i, k] = -tx / ln
+            fx[i, k] = 0.0
+            fy[i, k] = 0.0
+            s.contact[i, k] *= keep
+            r2 = (s.nodes_x[i, k] - s.centre[i, 0]) ** 2 + (s.nodes_y[i, k] - s.centre[i, 1]) ** 2
+            far = max(far, r2)
+        reach[i] = math.sqrt(far)
+
+
+@njit(cache=True, nogil=True)
+def _contacts(s, nrm_x, nrm_y, fx, fy, reach, shove):
+    """Membranes press on each other and give way; stiff bodies cannot pass each other."""
+    n, m = s.nodes_x.shape
+    gap0 = 0.55
+    for i in range(n):
+        shove[i, 0] = 0.0
+        shove[i, 1] = 0.0
+        if s.status[i] == AWAY:
+            continue
+        for j in range(n):
+            if i == j or s.status[j] == AWAY:
+                continue
+            dx = s.centre[j, 0] - s.centre[i, 0]
+            dy = s.centre[j, 1] - s.centre[i, 1]
+            lim = reach[i] + reach[j] + 1.0
+            d2 = dx * dx + dy * dy
+            if d2 > lim * lim:
+                continue
+            # A cell that floats high enough passes over the others
+            level = 1.0 - max(0.0, abs(s.height[i] - s.height[j]) - 3.0) / 3.0
+            if level <= 0.0:
+                continue
+            for k in range(m):
+                x = s.nodes_x[i, k]
+                y = s.nodes_y[i, k]
+                if (x - s.centre[j, 0]) ** 2 + (y - s.centre[j, 1]) ** 2 > (reach[j] + 1.0) ** 2:
+                    continue
+                bd = 1e18
+                b = 0
+                for q in range(m):
+                    e = (s.nodes_x[j, q] - x) ** 2 + (s.nodes_y[j, q] - y) ** 2
+                    if e < bd:
+                        bd = e
+                        b = q
+                d = (x - s.nodes_x[j, b]) * nrm_x[j, b] + (y - s.nodes_y[j, b]) * nrm_y[j, b]
+                if d < gap0 and bd < 36.0:
+                    f = level * min(3.2, 3.0 * (gap0 - d))
+                    fx[i, k] += f * nrm_x[j, b]
+                    fy[i, k] += f * nrm_y[j, b]
+                    shove[i, 0] += 2.0 * f * nrm_x[j, b] / m
+                    shove[i, 1] += 2.0 * f * nrm_y[j, b] / m
+                    s.contact[i, k] = max(s.contact[i, k], level * min(1.0, 0.45 + 0.4 * (gap0 - d)))
+            core = 1.04 * (s.body_r[i] + s.body_r[j])
+            d = math.sqrt(d2) + 1e-6
+            if d < core:
+                f = level * min(3.0, 2.6 * (core - d))
+                shove[i, 0] -= f * dx / d
+                shove[i, 1] -= f * dy / d
+                for k in range(m):
+                    fx[i, k] -= f * dx / d
+                    fy[i, k] -= f * dy / d
+
+
+# ── Life with the flow ────────────────────────────────────────────────────────
+
+
+@njit(cache=True, nogil=True)
+def _wait_outside(s, env, i, h, rng):
+    """A cell that has left waits upstream until the flow brings it to an inlet."""
+    q = env.flow_top + env.flow_bot
+    s.wait[i] -= h * min(q / 3.6, 2.5)
+    if s.wait[i] > 0.0 or q <= 1e-6:
+        return
+    top = rng.random() * q < env.flow_top
+    x = -13.0
+    yc = env.arm[0] + env.arm[2] * x if top else env.arm[1] - env.arm[2] * x
+    y = yc + rng.uniform(-0.7, 0.7) * (env.arm[3] - s.round_r[i] - WALL_GAP)
+    make_round(s, i, x, y, s.round_r[i], rng)
+    s.status[i] = ADRIFT
+    s.grip[i] = 0.0
+    s.spread[i] = 0.0
+    s.arrested[i] = 0.0
+    s.height[i] = rng.uniform(3.0, 16.0)
+    s.dye[i] = 0.0
+    s.activity[i] = 0.2
+    s.act_target[i] = rng.uniform(0.75, 1.0)
+    s.polarity[i, 0] = 0.0
+    s.polarity[i, 1] = 0.0
+
+
+@njit(cache=True, nogil=True)
+def _travel(s, env, i, h, shove, rng):
+    """Drift, sinking, rolling and arrest of a cell that is not (yet) held by the glass."""
+    x = s.centre[i, 0]
+    y = s.centre[i, 1]
+    r = s.round_r[i]
+    zc = min(0.95, (s.height[i] + r) / CHANNEL_DEPTH_UM)
+    prof = 6.0 * zc * (1.0 - zc)
+    gx = x / env.grid_dx - 0.5
+    gy = y / env.grid_dx - 0.5
+    uf = prof * bilinear_fluid(env.u, env.fluid, gx, gy, 0.0)
+    vf = prof * bilinear_fluid(env.v, env.fluid, gx, gy, 0.0)
+    speed = math.sqrt(uf * uf + vf * vf)
+
+    # Tethers to the coated glass hold a rolling cell back, now more and now less
+    near = math.exp(-s.height[i] / 1.1)
+    s.bond[i] += -s.bond[i] * h / 0.9 + math.sqrt(2.0 * h / 0.9) * rng.normal(0.0, 1.0)
+    held = near * (0.72 + 0.22 * math.tanh(s.bond[i]))
+    free = (1.0 - held) * (1.0 - s.grip[i]) ** 2
+    s.velocity[i, 0] += (free * uf - s.velocity[i, 0]) * (1.0 - math.exp(-h / 0.25))
+    s.velocity[i, 1] += (free * vf - s.velocity[i, 1]) * (1.0 - math.exp(-h / 0.25))
+    vx = s.velocity[i, 0]
+    vy = s.velocity[i, 1]
+    loose = 1.0 - s.grip[i]
+    # In fast flow a cell covers many microns per step: go in short steps, slide along walls
+    steps = 1 + int(h * math.hypot(vx, vy) / 0.8)
+    dx = h * (vx + loose * shove[0]) / steps
+    dy = h * (vy + loose * shove[1]) / steps
+    x1 = x
+    y1 = y
+    for _ in range(steps):
+        x1 += dx
+        y1 += dy
+        d, wx, wy = _wall(env, x1, y1)
+        gap = r + WALL_GAP + 0.3 - d
+        if gap > 0.0 and x1 > 0.0:
+            f = min(gap, 0.9)
+            x1 += f * wx
+            y1 += f * wy
+    _translate(s, i, x1 - x, y1 - y)
+
+    # Rolling: the interior turns about the axis across the path
+    v = math.sqrt(vx * vx + vy * vy)
+    if v > 1e-3:
+        ex = vx / v
+        ey = vy / v
+        ang = h * min(6.0, v / r * (0.25 + 0.75 * near)) * (1.0 - s.spread[i])
+        ca = math.cos(ang)
+        sa = math.sin(ang)
+        for q in range(2):
+            cloud = s.beads if q == 0 else s.lobes
+            for b in range(cloud.shape[1]):
+                a = (cloud[i, b, 0] - s.centre[i, 0]) * ex + (cloud[i, b, 1] - s.centre[i, 1]) * ey
+                z = cloud[i, b, 2]
+                a2 = a * ca + z * sa
+                cloud[i, b, 2] = z * ca - a * sa
+                cloud[i, b, 0] += (a2 - a) * ex
+                cloud[i, b, 1] += (a2 - a) * ey
+        for g in range(s.gran_off.shape[1]):
+            a = s.gran_off[i, g, 0] * ex + s.gran_off[i, g, 1] * ey
+            z = s.gran_off[i, g, 2]
+            a2 = a * ca + z * sa
+            s.gran_off[i, g, 2] = z * ca - a * sa
+            s.gran_off[i, g, 0] += (a2 - a) * ex
+            s.gran_off[i, g, 1] += (a2 - a) * ey
+
+    # Sinking; strong flow lifts a cell that has let go
+    lift = 0.9 * max(0.0, speed / 62.0 - 1.0) * (1.0 - s.spread[i])
+    # A cell that rolls into another one climbs over it
+    climb = min(7.0, 3.5 * math.hypot(shove[0], shove[1])) if s.arrested[i] < 0.5 else 0.0
+    s.height[i] = max(0.0, s.height[i] + h * loose * (lift + climb - 1.6))
+
+    coated = x > env.x_lo + 14.0
+    if s.arrested[i] < 0.5:
+        s.grip[i] *= math.exp(-h / 0.8)
+        s.spread[i] *= math.exp(-h / 1.6)
+        rate = 0.75 / (1.0 + (speed / 52.0) ** 4)
+        if near > 0.7 and coated and s.spread[i] < 0.35 and rng.random() < h * rate:
+            s.arrested[i] = 1.0
+            s.next_pod[i] = 2.0
+    else:
+        s.grip[i] += (1.0 - s.grip[i]) * (1.0 - math.exp(-h / 0.7))
+        s.spread[i] += (1.0 - s.spread[i]) * (1.0 - math.exp(-h / 9.0)) * s.grip[i]
+        if s.grip[i] > 0.985:
+            s.status[i] = ATTACHED
+            s.grip[i] = 1.0
+            s.velocity[i] = 0.0
+            s.height[i] = 0.0
+
+
+@njit(cache=True, nogil=True)
+def _hold(s, env, i, h, rng):
+    """A cell on the glass flattens; shear beyond its strength tears it off.
+
+    Now and then one lets go for no visible reason, so that there is always some traffic.
+    """
+    s.spread[i] += (1.0 - s.spread[i]) * (1.0 - math.exp(-h / 7.0))
+    gx = s.centre[i, 0] / env.grid_dx - 0.5
+    gy = s.centre[i, 1] / env.grid_dx - 0.5
+    uf = bilinear_fluid(env.u, env.fluid, gx, gy, 0.0)
+    vf = bilinear_fluid(env.v, env.fluid, gx, gy, 0.0)
+    over = math.sqrt(uf * uf + vf * vf) / s.strength[i] - 1.0
+    rate = 0.10 * min(1.0, 3.0 * max(0.0, over)) + (0.0025 if over > -0.95 else 0.0)
+    if s.spread[i] > 0.9 and rng.random() < h * rate:
+        s.status[i] = ADRIFT
+        s.arrested[i] = 0.0
+        s.velocity[i] = 0.0
+
+
+# ── Crawling ──────────────────────────────────────────────────────────────────
+
+
+@njit(cache=True, nogil=True)
+def _start_pod(s, i, grad_x, grad_y, drive, wall_x, wall_y, rng):
     """Choose place and strength of a new pseudopod, or give up if no slot is free."""
     slot = -1
     lead = -1
     lead_amp = 0.0
-    for k in range(pods.shape[1]):
-        if pods[i, k, _POD_LIFE] <= 0.0:
+    pods = s.pods[i]
+    for k in range(pods.shape[0]):
+        if pods[k, _POD_LIFE] <= 0.0:
             if slot < 0:
                 slot = k
-        elif pods[i, k, _POD_AMP] > lead_amp:
-            lead_amp = pods[i, k, _POD_AMP]
+        elif pods[k, _POD_AMP] > lead_amp:
+            lead_amp = pods[k, _POD_AMP]
             lead = k
     if slot < 0:
         return
-
+    px = s.nodes_x[i]
+    py = s.nodes_y[i]
+    cx = s.centre[i, 0]
+    cy = s.centre[i, 1]
+    act = s.activity[i]
     if lead >= 0 and rng.random() < 0.55 + 0.27 * drive:
-        # A cell that loses the gradient, also by reaching the saturated stream, gets less
-        # persistent: more of its pseudopods then arise anew, away from the leading one.
-        # Split: beside the leading pseudopod, usually on the other side than last time
-        node = int(pods[i, lead, _POD_NODE]) % px.shape[0]
+        # Split: beside the leading pseudopod, usually on the other side than last time.
+        # A cell that loses the gradient, also by reaching the saturated stream, gets
+        # less persistent: more of its pseudopods then arise anew, away from the leader.
+        node = int(s.riders[i, lead]) % px.shape[0]
         base = math.atan2(py[node] - cy, px[node] - cx)
         spread = 0.80
     else:
-        base = theta
-        spread = 1.25 + 1.6 * (1.0 - pol_act)
+        base = s.theta[i]
+        spread = 1.15 + 1.6 * (1.0 - act)
 
     best_ang = base
     best_side = 1.0
@@ -283,511 +475,647 @@ def _start_pod(
         ang = base + side * spread * (0.35 + 0.75 * rng.random())
         ux = math.cos(ang)
         uy = math.sin(ang)
-        score = (0.12 + 0.28 * drive) * math.cos(ang - theta)                       # persistence
-        score += 0.40 if side != last_side[i] else 0.0             # alternation
-        score += 4.4 * drive * (ux * grad_x + uy * grad_y)         # receptor signal
-        score += wall_x * ux + wall_y * uy                         # obstacles
+        score = (0.35 + 0.28 * drive) * math.cos(ang - s.theta[i])          # persistence
+        score += 0.40 if side != s.last_side[i] else 0.0                    # alternation
+        score += 4.4 * drive * (ux * grad_x + uy * grad_y)                  # receptor signal
+        score += wall_x * ux + wall_y * uy                                  # obstacles
         score += -0.75 * math.log(-math.log(rng.random() * 0.998 + 0.001))  # choice noise
         if score > best_score:
             best_score = score
             best_ang = ang
             best_side = side
-    last_side[i] = best_side
+    s.last_side[i] = best_side
     ux = math.cos(best_ang)
     uy = math.sin(best_ang)
     align = drive * (ux * grad_x + uy * grad_y)
-    pods[i, slot, _POD_NODE] = _node_in_direction(px, py, cx, cy, ux, uy)
-    pods[i, slot, _POD_AGE] = 0.0
-    pods[i, slot, _POD_LIFE] = (3.6 + 4.6 * rng.random()) * (1.0 + 0.55 * align)
-    pods[i, slot, _POD_SPEED] = (2.5 + 2.0 * rng.random()) * (0.35 + 0.65 * pol_act)
-    pods[i, slot, _POD_WIDTH] = radius * (0.16 + 0.28 * rng.random())
-    pods[i, slot, _POD_AMP] = 0.0
+    s.riders[i, slot] = node_in_direction(px, py, cx, cy, ux, uy)
+    pods[slot, _POD_AGE] = 0.0
+    pods[slot, _POD_LIFE] = (4.0 + 5.0 * rng.random()) * (1.0 + 0.55 * align)
+    pods[slot, _POD_SPEED] = (1.7 + 1.9 * rng.random()) * (0.35 + 0.65 * act)
+    # Mostly broad sheets, now and then a narrow finger
+    narrow = rng.random() < 0.22
+    pods[slot, _POD_WIDTH] = s.equiv_r[i] * (0.14 + 0.08 * rng.random() if narrow
+                                             else 0.26 + 0.30 * rng.random())
+    pods[slot, _POD_AMP] = 0.0
 
 
 @njit(cache=True, nogil=True)
-def _step_cells(
-    n_sub, h, motility, chemo_gain, has_flow,
-    nodes_x, nodes_y, ruffle, contact, pods, next_pod, last_side,
-    centre, body_r, equiv_r, theta, polarity, activity, act_target, spread_area,
-    kd, gain, pace, tail_grip,
-    lobes, lobe_v, n_lobes, granules, gran_v,
-    conc, vel_u, vel_v, fluid, grid_dx,
-    wall_sdf, sdf_origin, sdf_per_px, x_lo, x_hi, n_cut, rng,
-):
-    """Advance all cells by ``n_sub`` sub-steps of ``h`` seconds."""
-    n, m = nodes_x.shape
-    n_pod = pods.shape[1]
+def _signal(s, env, i, chemo_gain):
+    """Receptor signal: difference in occupancy across the cell (direction, strength)."""
+    if chemo_gain <= 0.0:
+        return 0.0, 0.0, 0.0
+    cx = s.centre[i, 0]
+    cy = s.centre[i, 1]
+    dx = env.grid_dx
+    c0 = bilinear_fluid(env.conc, env.fluid, cx / dx - 0.5, cy / dx - 0.5, 0.0)
+    sp = 1.1 * s.equiv_r[i]
+    ce = bilinear_fluid(env.conc, env.fluid, (cx + sp) / dx - 0.5, cy / dx - 0.5, c0)
+    cw = bilinear_fluid(env.conc, env.fluid, (cx - sp) / dx - 0.5, cy / dx - 0.5, c0)
+    cs = bilinear_fluid(env.conc, env.fluid, cx / dx - 0.5, (cy + sp) / dx - 0.5, c0)
+    cn = bilinear_fluid(env.conc, env.fluid, cx / dx - 0.5, (cy - sp) / dx - 0.5, c0)
+    occ = s.kd[i] / ((s.kd[i] + c0) * (s.kd[i] + c0))
+    gx = occ * (ce - cw) / (2.0 * sp)
+    gy = occ * (cs - cn) / (2.0 * sp)
+    mag = math.sqrt(gx * gx + gy * gy)
+    if mag < 1e-9:
+        return 0.0, 0.0, 0.0
+    return gx / mag, gy / mag, math.tanh(chemo_gain * s.gain[i] * mag / 0.0022)
+
+
+@njit(cache=True, nogil=True)
+def _actin(s, i, h, motility, ds):
+    """Where actin pushes the membrane: ``s.push`` (0..1+) and the summed speed ``vn``."""
+    m = s.nodes_x.shape[1]
+    px = s.nodes_x[i]
+    py = s.nodes_y[i]
+    cx = s.centre[i, 0]
+    cy = s.centre[i, 1]
+    push = s.push[i]
+    ready = min(1.0, max(0.0, (s.spread[i] - 0.30) / 0.35))
+    ux = math.cos(s.theta[i])
+    uy = math.sin(s.theta[i])
+    pol = min(1.0, 1.35 * math.hypot(s.polarity[i, 0], s.polarity[i, 1]))
+    vn = np.zeros(m)
+    # The broad lamella that a polarised cell keeps at its front
+    for k in range(m):
+        dx = px[k] - cx
+        dy = py[k] - cy
+        c = (dx * ux + dy * uy) / (math.sqrt(dx * dx + dy * dy) + 1e-9)
+        f = max(0.0, (c - 0.25) / 0.75)
+        push[k] = 0.42 * ready * pol * s.activity[i] * f * f * (3.0 - 2.0 * f)
+        vn[k] = 2.0 * push[k]
+    ax = 0.0
+    ay = 0.0
+    strong = 0.0
+    n_pod = s.pods.shape[1]
+    for q in range(n_pod):
+        strong += s.pods[i, q, _POD_AMP]
+    for q in range(n_pod):
+        pod = s.pods[i, q]
+        if pod[_POD_LIFE] <= 0.0:
+            continue
+        node = int(s.riders[i, q]) % m
+        frac = s.riders[i, q] - math.floor(s.riders[i, q])
+        # Pseudopods compete for the same actin, and a blocked one gives up
+        rate = 1.0 + (0.50 * (strong - pod[_POD_AMP]) if pod[_POD_AGE] > 1.2 else 0.0)
+        rate += 1.6 * s.contact[i, node]
+        pod[_POD_AGE] += h * motility * rate
+        amp = ready * _pod_envelope(pod[_POD_AGE], pod[_POD_LIFE])
+        pod[_POD_AMP] = amp
+        if pod[_POD_AGE] >= pod[_POD_LIFE]:
+            pod[_POD_LIFE] = 0.0
+            pod[_POD_AMP] = 0.0
+            continue
+        sig = max(1.1, pod[_POD_WIDTH]) / ds
+        half = min(int(3.0 * sig) + 1, m // 2 - 1)
+        for o in range(-half, half + 1):
+            k = (node + o) % m
+            g = amp * math.exp(-0.5 * ((o - frac) / sig) ** 2)
+            push[k] += g
+            vn[k] += pod[_POD_SPEED] * g
+        dx = px[node] - cx
+        dy = py[node] - cy
+        ln = math.sqrt(dx * dx + dy * dy) + 1e-9
+        ax += amp * dx / ln
+        ay += amp * dy / ln
+    for k in range(m):
+        free = 1.0 - 0.85 * s.contact[i, k]
+        push[k] = min(1.2, push[k]) * free
+        # overlapping sheets share the actin, they do not add up without limit
+        vn[k] = motility * free * vn[k] / (1.0 + 0.16 * vn[k])
+
+    # The front-rear axis follows what the pseudopods have achieved
+    k_pol = 1.0 - math.exp(-h * motility / 3.6)
+    an = math.sqrt(ax * ax + ay * ay)
+    if an > 1.0:
+        ax /= an
+        ay /= an
+    s.polarity[i, 0] += (ax - s.polarity[i, 0]) * k_pol
+    s.polarity[i, 1] += (ay - s.polarity[i, 1]) * k_pol
+    if math.hypot(s.polarity[i, 0], s.polarity[i, 1]) > 0.06:
+        s.theta[i] = math.atan2(s.polarity[i, 1], s.polarity[i, 0])
+    return vn
+
+
+@njit(cache=True, nogil=True)
+def _move_membrane(s, env, i, h, motility, vn, nrm_x, nrm_y, fx, fy, press_x, press_y,
+                   arc, rng):
+    """Protrusion, tension, contraction and contacts move the contour along its normal."""
+    m = s.nodes_x.shape[1]
+    px = s.nodes_x[i]
+    py = s.nodes_y[i]
+    cx = s.centre[i, 0]
+    cy = s.centre[i, 1]
+    act = s.activity[i]
+    spread = s.spread[i]
+    r_eq = s.equiv_r[i]
+    area, _, _ = area_centroid(px, py)
+    ux = math.cos(s.theta[i])
+    uy = math.sin(s.theta[i])
+    pol = min(1.0, 1.35 * math.hypot(s.polarity[i, 0], s.polarity[i, 1]))
+    per = 0.0
+    for k in range(m):
+        kp = k + 1 if k + 1 < m else 0
+        per += math.hypot(px[kp] - px[k], py[kp] - py[k])
+    ds = per / m
+    keep = math.exp(-h / 1.1)
+    kick = math.sqrt(1.0 - keep * keep)
+    sq_h = math.sqrt(h)
+    s.tail_grip[i] += (0.55 - s.tail_grip[i]) * h / 6.0 + 0.16 * sq_h * rng.normal(0.0, 1.0)
+    s.tail_grip[i] = min(1.0, max(0.05, s.tail_grip[i]))
+    uf = bilinear_fluid(env.u, env.fluid, cx / env.grid_dx - 0.5, cy / env.grid_dx - 0.5, 0.0)
+    vf = bilinear_fluid(env.v, env.fluid, cx / env.grid_dx - 0.5, cy / env.grid_dx - 0.5, 0.0)
+    tension = (0.55 + 0.75 * (1.0 - act)) * spread + 1.1 * (1.0 - spread)
+    tension = min(tension, 0.30 * ds * ds / h)
+    ball = (1.0 - spread) ** 2
+
+    pull_w = np.empty(m)
+    gained = 0.0
+    wsum = 0.0
+    for k in range(m):
+        s.flutter[i, k] = keep * s.flutter[i, k] + kick * rng.normal(0.0, 1.0)
+    for k in range(m):
+        kp = k + 1 if k + 1 < m else 0
+        km = k - 1 if k > 0 else m - 1
+        push = s.push[i, k]
+        # noise smoothed over ~5 nodes: the membrane flutters, it does not fizz
+        rf = 0.0
+        for o in range(-2, 3):
+            rf += s.flutter[i, (k + o) % m]
+        rf *= 0.447
+        nx = nrm_x[k]
+        ny = nrm_y[k]
+        lapx = px[kp] + px[km] - 2.0 * px[k]
+        lapy = py[kp] + py[km] - 2.0 * py[k]
+        curv = (lapx * nx + lapy * ny) / (ds * ds)
+        v = vn[k] * (1.0 + 0.55 * rf) + tension * curv
+        # A process that no longer pushes is drawn in from its tip. Curvature is taken over
+        # ±3 nodes here: a strong pull on single nodes would make the contour zigzag.
+        a = (k + 3) % m
+        b = (k - 3) % m
+        bend = ((px[a] + px[b] - 2.0 * px[k]) * nx + (py[a] + py[b] - 2.0 * py[k]) * ny) / (9.0 * ds * ds)
+        v += spread * motility * 3.2 * min(0.0, bend + 0.20) * max(0.0, 1.0 - 2.0 * push)
+        v += spread * motility * 0.12 * rf
+        # Shear of the medium: presses on the upstream face, draws out the lee side
+        v += 0.0042 * s.grip[i] * (uf * nx + vf * ny)
+        v += (fx[k] + press_x) * nx + (fy[k] + press_y) * ny
+        rx = px[k] - cx
+        ry = py[k] - cy
+        far = math.sqrt(rx * rx + ry * ry)
+        # Without hold on the glass the cortex pulls the cell into a ball
+        v += 1.3 * ball * (s.round_r[i] - far)
+        far /= r_eq
+        xi = (rx * ux + ry * uy) / r_eq
+        lat = (-rx * uy + ry * ux) / r_eq
+        rear = 1.0 / (1.0 + math.exp(4.0 * (xi + 0.10)))
+        # The middle of the rear lets go last: it is drawn out into the uropod
+        grip = s.tail_grip[i] * pol * math.exp(-0.5 * (lat / 0.36) ** 2)
+        w = 0.10 + pol * rear * (1.0 - 0.80 * grip) + 0.5 * (1.0 - pol)
+        # flanks far from the axis are pulled in, so that the body stays compact
+        w += 1.5 * max(0.0, far - 1.10) + 0.7 * pol * max(0.0, abs(lat) - 0.75)
+        w *= max(0.0, 1.0 - 1.3 * push)
+        # A stretched tail is reeled in at its tip instead of growing longer
+        v -= motility * 2.4 * max(0.0, -xi - 1.05) * max(0.0, -(nx * ux + ny * uy))
+        # Opposite membranes of a thin process hold it open, so that it is never pinched
+        # off, and two processes that meet do not grow into each other
+        thin = 1e18
+        cleft = 1e18
+        for o in range(8, m - 7):
+            b = (k + o) % m
+            ex = px[b] - px[k]
+            ey = py[b] - py[k]
+            e = ex * ex + ey * ey
+            if e < 12.0 and nx * nrm_x[b] + ny * nrm_y[b] < 0.1:
+                if ex * nx + ey * ny < 0.0:
+                    thin = min(thin, e)
+                else:
+                    cleft = min(cleft, e)
+        if thin < 12.0:
+            thin = math.sqrt(thin)
+            w *= min(1.0, max(0.0, (thin - 1.7) / 1.3))
+            if thin < 2.0:
+                v = max(v, 3.0 * (1.7 - thin))
+        if cleft < 1.44:
+            v = min(v, -3.0 * (1.0 - math.sqrt(cleft)))
+        pull_w[k] = w
+        vn[k] = v
+        gained += v * ds
+        wsum += w * ds
+
+    # Contraction returns the area the front gained; resting and round cells cover less
+    want = math.pi * (spread * r_eq**2 * (0.76 + 0.24 * act) + (1.0 - spread) * s.round_r[i] ** 2)
+    excess = gained + (area - want) / 1.3
+    pull = excess / max(wsum, 1e-6)
+    for k in range(m):
+        v = vn[k] - (min(4.0, pull * pull_w[k]) if pull > 0.0 else excess / per)
+        v = min(4.5, max(-4.5, v))
+        # Membrane that does not protrude sits on adhesions: it stays where it is under a
+        # weak pull and peels off under a strong one. This is what makes a cell crawl out of
+        # its own outline instead of gliding over the glass as a whole.
+        # A long thin tail has few adhesions left and slips.
+        far = math.hypot(px[k] - cx, py[k] - cy) / r_eq
+        hold = HOLD_SPEED * spread * s.grip[i] * max(0.0, 1.0 - 2.0 * s.push[i, k])
+        hold /= 1.0 + (far / 1.45) ** 6
+        v *= abs(v) / (abs(v) + hold + 1e-9)
+        x = px[k] + h * v * nrm_x[k]
+        y = py[k] + h * v * nrm_y[k]
+        d, wx, wy = _wall(env, x, y)
+        if d < WALL_GAP:
+            f = min(WALL_GAP - d, 8.0 * h)
+            x += f * wx
+            y += f * wy
+            s.contact[i, k] = 1.0
+        fx[k] = x
+        fy[k] = y
+    _maybe_fibre(s, i, h, vn, pol, ux, uy, rng)
+    respace(fx, fy, px, py, arc, s.riders[i])
+    if untangle(px, py):
+        s.counters[0] += 1
+        for q in range(s.riders.shape[1]):
+            node = int(s.riders[i, q]) % m
+            _, node = depth_inside(fx[node], fy[node], px, py, nrm_x, nrm_y)
+            s.riders[i, q] = node
+    _, nx_c, ny_c = area_centroid(px, py)
+    return nx_c, ny_c
+
+
+# ── What the crawling cell leaves behind ──────────────────────────────────────
+
+
+@njit(cache=True, nogil=True)
+def _maybe_fibre(s, i, h, vn, pol, ux, uy, rng):
+    """Where the rear is pulled off the glass, a fibre of membrane may stay attached."""
+    if s.status[i] != ATTACHED or s.spread[i] < 0.7 or rng.random() > h * 0.6 * pol:
+        return
+    m = s.nodes_x.shape[1]
+    n_pod = s.pods.shape[1]
+    slot = -1
+    for q in range(s.fibres.shape[1]):
+        if s.fibres[i, q, _FIB_LIFE] <= 0.0:
+            slot = q
+            break
+    if slot < 0:
+        return
+    k = int(rng.random() * m) % m
+    x = s.nodes_x[i, k] - s.centre[i, 0]
+    y = s.nodes_y[i, k] - s.centre[i, 1]
+    if (x * ux + y * uy) > -0.55 * s.equiv_r[i] or s.contact[i, k] > 0.2:
+        return
+    s.riders[i, n_pod + slot] = k
+    f = s.fibres[i, slot]
+    f[_FIB_X] = s.nodes_x[i, k]
+    f[_FIB_Y] = s.nodes_y[i, k]
+    f[_FIB_AGE] = 0.0
+    f[_FIB_LIFE] = rng.uniform(4.0, 13.0)
+    f[_FIB_AMP] = rng.uniform(0.5, 1.0)
+
+
+@njit(cache=True, nogil=True)
+def _fibres(s, i, h, rng):
+    m = s.nodes_x.shape[1]
+    n_pod = s.pods.shape[1]
+    for q in range(s.fibres.shape[1]):
+        f = s.fibres[i, q]
+        if f[_FIB_LIFE] <= 0.0:
+            continue
+        node = int(s.riders[i, n_pod + q]) % m
+        dx = s.nodes_x[i, node] - f[_FIB_X]
+        dy = s.nodes_y[i, node] - f[_FIB_Y]
+        d = math.sqrt(dx * dx + dy * dy) + 1e-9
+        old = f[_FIB_AGE] < f[_FIB_LIFE]
+        f[_FIB_AGE] += h * (1.0 + max(0.0, d - 7.0) + 6.0 * (1.0 - s.grip[i]))
+        if d > FIBRE_REACH:
+            f[_FIB_AGE] = max(f[_FIB_AGE], f[_FIB_LIFE])
+        if f[_FIB_AGE] < f[_FIB_LIFE]:
+            continue
+        if old and d > 2.0:
+            # It snaps at the glass: a bead of membrane stays, the fibre recoils
+            for k in range(s.litter.shape[0]):
+                if s.litter[k, _LIT_LIFE] <= 0.0:
+                    s.litter[k, _LIT_X] = f[_FIB_X]
+                    s.litter[k, _LIT_Y] = f[_FIB_Y]
+                    s.litter[k, _LIT_AGE] = 0.0
+                    s.litter[k, _LIT_LIFE] = rng.uniform(30.0, 90.0)
+                    s.litter[k, _LIT_R] = rng.uniform(0.22, 0.42)
+                    break
+        # The loose end recoils, and it goes along with a cell that the flow carries away.
+        # Left behind on the glass it would draw a long straight line across the channel.
+        step = min(d, max(h * (1.5 + 2.5 * d), d - FIBRE_REACH))
+        f[_FIB_X] += step * dx / d
+        f[_FIB_Y] += step * dy / d
+        if d < 0.6:
+            f[_FIB_LIFE] = 0.0
+
+
+@njit(cache=True, nogil=True)
+def _folds(s, i, h, motility, nrm_x, nrm_y, rng):
+    """Ruffles: the leading edge folds up; the fold stays behind as the front moves on."""
+    m = s.nodes_x.shape[1]
+    pts = s.folds.shape[2]
+    for q in range(s.folds.shape[1]):
+        info = s.fold_info[i, q]
+        if info[_FOLD_LIFE] <= 0.0:
+            continue
+        info[_FOLD_AGE] += h * motility
+        if info[_FOLD_AGE] >= info[_FOLD_LIFE]:
+            info[_FOLD_LIFE] = 0.0
+            continue
+        for p in range(pts):
+            s.folds[i, q, p, 0] += h * info[_FOLD_VX]
+            s.folds[i, q, p, 1] += h * info[_FOLD_VY]
+    if rng.random() > h * 1.1 * motility:
+        return
+    k = int(rng.random() * m) % m
+    if s.push[i, k] < 0.40 or s.contact[i, k] > 0.3:
+        return
+    for q in range(s.folds.shape[1]):
+        info = s.fold_info[i, q]
+        if info[_FOLD_LIFE] > 0.0:
+            continue
+        half = rng.uniform(2.0, 6.0)
+        inset = rng.uniform(0.5, 1.1)
+        for p in range(pts):
+            u = k + half * (2.0 * p / (pts - 1) - 1.0)
+            a = int(math.floor(u)) % m
+            b = (a + 1) % m
+            t = u - math.floor(u)
+            wob = inset * (1.0 + 0.35 * math.sin(1.7 * p + 9.0 * inset))
+            s.folds[i, q, p, 0] = ((1 - t) * (s.nodes_x[i, a] - wob * nrm_x[a])
+                                   + t * (s.nodes_x[i, b] - wob * nrm_x[b]))
+            s.folds[i, q, p, 1] = ((1 - t) * (s.nodes_y[i, a] - wob * nrm_y[a])
+                                   + t * (s.nodes_y[i, b] - wob * nrm_y[b]))
+        info[_FOLD_AGE] = 0.0
+        info[_FOLD_LIFE] = rng.uniform(2.0, 4.5)
+        info[_FOLD_AMP] = rng.uniform(0.4, 1.0)
+        info[_FOLD_VX] = -0.35 * nrm_x[k]
+        info[_FOLD_VY] = -0.35 * nrm_y[k]
+        return
+
+
+# ── Interior ──────────────────────────────────────────────────────────────────
+
+
+@njit(cache=True, nogil=True)
+def _interior(s, i, h, motility, vcx, vcy, nrm_x, nrm_y, rng):
+    """Endoplasm, nucleus and granules: carried along, pressed by the membrane, churning."""
+    px = s.nodes_x[i]
+    py = s.nodes_y[i]
+    cx = s.centre[i, 0]
+    cy = s.centre[i, 1]
+    r_eq = s.equiv_r[i]
+    flat = s.spread[i]
+    ux = math.cos(s.theta[i])
+    uy = math.sin(s.theta[i])
+    pol = min(1.0, 1.35 * math.hypot(s.polarity[i, 0], s.polarity[i, 1])) * flat
+    rest = 0.30 * r_eq * (0.55 + 0.45 * flat)
+    keep = math.exp(-h / 0.8)
+    kick = math.sqrt(1.0 - keep * keep)
+    settle = h * flat / 2.5
+    n_b = s.beads.shape[1]
+    for b in range(n_b):
+        x = s.beads[i, b, 0]
+        y = s.beads[i, b, 1]
+        z = s.beads[i, b, 2]
+        d, k = depth_inside(x, y, px, py, nrm_x, nrm_y)
+        # The actin gel of the lamella is dense: nothing larger than a vesicle gets in
+        margin = 1.0 + 0.5 * flat + 2.7 * min(1.0, s.push[i, k])
+        f = 4.0 * max(0.0, margin - d)
+        fx = -f * nrm_x[k]
+        fy = -f * nrm_y[k]
+        fz = -0.6 * z * flat
+        for c in range(n_b):
+            if c == b:
+                continue
+            ex = x - s.beads[i, c, 0]
+            ey = y - s.beads[i, c, 1]
+            ez = z - s.beads[i, c, 2]
+            e = ex * ex + ey * ey + ez * ez
+            if e < rest * rest:
+                e = math.sqrt(e) + 1e-6
+                g = 1.5 * (rest - e) / e
+                fx += g * ex
+                fy += g * ey
+                fz += g * ez * (1.0 - flat)
+        fx += 0.10 * (cx - 0.10 * pol * r_eq * ux - x)
+        fy += 0.10 * (cy - 0.10 * pol * r_eq * uy - y)
+        for c in range(3):
+            s.bead_v[i, b, c] = keep * s.bead_v[i, b, c] + kick * rng.normal(0.0, 1.0)
+        fx += 0.55 * motility * s.bead_v[i, b, 0]
+        fy += 0.55 * motility * s.bead_v[i, b, 1]
+        fz += 0.3 * motility * s.bead_v[i, b, 2]
+        g = h * min(1.0, 4.0 / (math.sqrt(fx * fx + fy * fy) + 1e-6))
+        s.beads[i, b, 0] = x + 0.9 * vcx + g * fx
+        s.beads[i, b, 1] = y + 0.9 * vcy + g * fy
+        s.beads[i, b, 2] = z + h * fz
+
+    # Nucleus: a chain of lobes that is dragged along behind the front
+    nl = int(s.n_lobes[i])
+    sep = 0.43 * r_eq * (0.75 + 0.25 * flat)
+    l_keep = math.exp(-h / 1.8)
+    l_kick = math.sqrt(1.0 - l_keep * l_keep)
+    for a in range(nl):
+        fx = 0.55 * (cx - 0.24 * pol * r_eq * ux - s.lobes[i, a, 0])
+        fy = 0.55 * (cy - 0.24 * pol * r_eq * uy - s.lobes[i, a, 1])
+        for b in range(nl):
+            if a == b:
+                continue
+            ex = s.lobes[i, a, 0] - s.lobes[i, b, 0]
+            ey = s.lobes[i, a, 1] - s.lobes[i, b, 1]
+            d = math.sqrt(ex * ex + ey * ey) + 1e-6
+            f = 2.6 * (sep - d) if abs(a - b) == 1 else 1.6 * max(0.0, 1.35 * sep - d)
+            f *= 0.4 + 0.6 * flat
+            fx += f * ex / d
+            fy += f * ey / d
+        d, k = depth_inside(s.lobes[i, a, 0], s.lobes[i, a, 1], px, py, nrm_x, nrm_y)
+        f = 5.0 * max(0.0, 0.28 * r_eq + 1.2 * min(1.0, s.push[i, k]) - d)
+        fx -= f * nrm_x[k]
+        fy -= f * nrm_y[k]
+        for c in range(2):
+            s.lobe_v[i, a, c] = l_keep * s.lobe_v[i, a, c] + l_kick * 0.36 * motility * rng.normal(0.0, 1.0)
+        fx += s.lobe_v[i, a, 0]
+        fy += s.lobe_v[i, a, 1]
+        g = h * min(1.0, 3.5 / (math.sqrt(fx * fx + fy * fy) + 1e-6))
+        s.lobes[i, a, 0] += 0.75 * vcx + g * fx
+        s.lobes[i, a, 1] += 0.75 * vcy + g * fy
+        s.lobes[i, a, 2] -= settle * s.lobes[i, a, 2]
+
+    # Granules dance in the endoplasm (Brownian motion in a crowded, moving fluid)
+    g_keep = math.exp(-h / 0.45)
+    g_kick = math.sqrt(1.0 - g_keep * g_keep)
+    for g in range(s.gran_off.shape[1]):
+        for c in range(3):
+            s.gran_v[i, g, c] = g_keep * s.gran_v[i, g, c] + g_kick * rng.normal(0.0, 1.0)
+            s.gran_off[i, g, c] += h * (1.9 * (0.35 + 0.65 * motility) * s.gran_v[i, g, c]
+                                        - s.gran_off[i, g, c] / 1.3)
+
+
+# ── One step of the whole population ──────────────────────────────────────────
+
+
+@njit(cache=True, nogil=True)
+def _step_cells(s, env, n_sub, h, motility, chemo_gain, rng):
+    n, m = s.nodes_x.shape
     nrm_x = np.zeros((n, m))
     nrm_y = np.zeros((n, m))
-    vn = np.zeros(m)
-    push_w = np.zeros(m)
-    pull_w = np.zeros(m)
-    dvx = np.zeros((n, m))
-    dvy = np.zeros((n, m))
+    fx = np.zeros((n, m))
+    fy = np.zeros((n, m))
     reach = np.zeros(n)
+    shove = np.zeros((n, 2))
     arc = np.zeros(m + 1)
-    tip_x = np.zeros(n_pod)
-    tip_y = np.zeros(n_pod)
-    sq_h = math.sqrt(h)
-    t_ruf = 1.3
-    ruf_keep = math.exp(-h / t_ruf)
-    ruf_kick = math.sqrt(1.0 - ruf_keep * ruf_keep)
-
+    press = np.zeros(2)
     for _ in range(n_sub):
-        # ── Outward normals and reach of every cell ──
+        _normals(s, h, nrm_x, nrm_y, fx, fy, reach)
+        _contacts(s, nrm_x, nrm_y, fx, fy, reach, shove)
         for i in range(n):
-            far = 0.0
-            for k in range(m):
-                kp = k + 1 if k + 1 < m else 0
-                km = k - 1 if k > 0 else m - 1
-                tx = nodes_x[i, kp] - nodes_x[i, km]
-                ty = nodes_y[i, kp] - nodes_y[i, km]
-                ln = math.sqrt(tx * tx + ty * ty) + 1e-9
-                nrm_x[i, k] = ty / ln
-                nrm_y[i, k] = -tx / ln
-                dvx[i, k] = 0.0
-                dvy[i, k] = 0.0
-                contact[i, k] *= math.exp(-h / 0.6)
-                r2 = (nodes_x[i, k] - centre[i, 0]) ** 2 + (nodes_y[i, k] - centre[i, 1]) ** 2
-                if r2 > far:
-                    far = r2
-            reach[i] = math.sqrt(far)
-
-        # ── Cell-cell contacts: membranes press on each other and give way ──
-        gap0 = 0.55
-        for i in range(n):
-            for j in range(n):
-                if i == j:
-                    continue
-                dx = centre[j, 0] - centre[i, 0]
-                dy = centre[j, 1] - centre[i, 1]
-                lim = reach[i] + reach[j] + 1.0
-                d2 = dx * dx + dy * dy
-                if d2 > lim * lim:
-                    continue
-                for k in range(m):
-                    x = nodes_x[i, k]
-                    y = nodes_y[i, k]
-                    if (x - centre[j, 0]) ** 2 + (y - centre[j, 1]) ** 2 > (reach[j] + 1.0) ** 2:
-                        continue
-                    bd = 1e18
-                    b = 0
-                    for q in range(m):
-                        e = (nodes_x[j, q] - x) ** 2 + (nodes_y[j, q] - y) ** 2
-                        if e < bd:
-                            bd = e
-                            b = q
-                    s = (x - nodes_x[j, b]) * nrm_x[j, b] + (y - nodes_y[j, b]) * nrm_y[j, b]
-                    if s < gap0 and bd < 36.0:
-                        f = min(3.2, 3.0 * (gap0 - s))
-                        dvx[i, k] += f * nrm_x[j, b]
-                        dvy[i, k] += f * nrm_y[j, b]
-                        contact[i, k] = max(contact[i, k], min(1.0, 0.45 + 0.4 * (gap0 - s)))
-                # Nuclei and packed cytoplasm: the stiff bodies cannot pass each other
-                core = 1.04 * (body_r[i] + body_r[j])
-                d = math.sqrt(d2) + 1e-6
-                if d < core:
-                    f = min(3.0, 2.6 * (core - d))
-                    for k in range(m):
-                        dvx[i, k] -= f * dx / d
-                        dvy[i, k] -= f * dy / d
-
-        for i in range(n):
-            px = nodes_x[i]
-            py = nodes_y[i]
-            area, cx, cy = _area_centroid(px, py)
-            r_eq = equiv_r[i]
-            act = activity[i]
-
-            # ── Rest and activity: cells pause, round up a little, and set off again ──
-            if act_target[i] > 0.5:
-                if rng.random() < h / 210.0:
-                    act_target[i] = 0.10
-            elif rng.random() < h / 42.0:
-                act_target[i] = 0.75 + 0.25 * rng.random()
-            act += (act_target[i] - act) * (1.0 - math.exp(-h * motility / 7.0))
-            activity[i] = act
-
-            # ── Receptor signal: difference in occupancy across the cell ──
-            gx = 0.0
-            gy = 0.0
-            drive = 0.0
-            if chemo_gain > 0.0:
-                c0 = _bilinear_fluid(conc, fluid, cx / grid_dx - 0.5, cy / grid_dx - 0.5, 0.0)
-                sp = 1.1 * r_eq
-                ce = _bilinear_fluid(conc, fluid, (cx + sp) / grid_dx - 0.5, cy / grid_dx - 0.5, c0)
-                cw = _bilinear_fluid(conc, fluid, (cx - sp) / grid_dx - 0.5, cy / grid_dx - 0.5, c0)
-                cs = _bilinear_fluid(conc, fluid, cx / grid_dx - 0.5, (cy + sp) / grid_dx - 0.5, c0)
-                cn = _bilinear_fluid(conc, fluid, cx / grid_dx - 0.5, (cy - sp) / grid_dx - 0.5, c0)
-                occ = kd[i] / ((kd[i] + c0) * (kd[i] + c0))
-                gx = occ * (ce - cw) / (2.0 * sp)
-                gy = occ * (cs - cn) / (2.0 * sp)
-                mag = math.sqrt(gx * gx + gy * gy)
-                drive = math.tanh(chemo_gain * gain[i] * mag / 0.0022)
-                if mag > 1e-9:
-                    gx /= mag
-                    gy /= mag
-
-            # ── Walls and the ends of the observed chamber discourage new pseudopods ──
-            sx = (cx - sdf_origin) * sdf_per_px
-            sy = (cy - sdf_origin) * sdf_per_px
-            d_wall = _bilinear(wall_sdf, sx, sy)
-            e = 2.0 * sdf_per_px
-            wx = _bilinear(wall_sdf, sx + e, sy) - _bilinear(wall_sdf, sx - e, sy)
-            wy = _bilinear(wall_sdf, sx, sy + e) - _bilinear(wall_sdf, sx, sy - e)
-            ln = math.sqrt(wx * wx + wy * wy) + 1e-9
-            wall_k = 2.2 * max(0.0, 1.0 - max(0.0, d_wall - r_eq) / 11.0)
-            wall_x = wall_k * wx / ln
-            wall_y = wall_k * wy / ln
-            if cx < x_lo:
-                wall_x += min(5.0, 0.12 * (x_lo - cx))
-            elif cx > x_hi:
-                wall_x -= min(5.0, 0.20 * (cx - x_hi))
-
+            if s.status[i] == AWAY:
+                _wait_outside(s, env, i, h, rng)
+                continue
             # The stiff body cannot be pressed flat against the wall
-            press = min(3.0, 3.0 * max(0.0, 1.02 * body_r[i] - d_wall))
-            press_x = press * wx / ln
-            press_y = press * wy / ln
+            d_wall, wx, wy = _wall(env, s.centre[i, 0], s.centre[i, 1])
+            f = min(3.0, 3.0 * max(0.0, 1.02 * s.body_r[i] - d_wall))
+            press[0] = f * wx
+            press[1] = f * wy
+            if s.status[i] == ADRIFT:
+                _travel(s, env, i, h, shove[i], rng)
+            else:
+                _hold(s, env, i, h, rng)
+            if s.centre[i, 0] > env.x_exit:
+                s.status[i] = AWAY
+                s.wait[i] = 1.0 + rng.exponential(9.0)
+                s.fibres[i] = 0.0
+                s.centre[i, 0] = -30.0
+                s.centre[i, 1] = env.arm[0]
+                for k in range(m):
+                    s.nodes_x[i, k] += -30.0 - env.x_exit
+                continue
 
-            # ── Birth of pseudopods ──
-            next_pod[i] -= h * motility
-            if next_pod[i] <= 0.0:
-                _start_pod(
-                    i, pods, last_side, theta[i], act, gx, gy, drive, wall_x, wall_y,
-                    px, py, cx, cy, r_eq, rng,
-                )
-                next_pod[i] = (0.9 + rng.exponential(1.3)) * pace[i] * (1.0 + 4.0 * (1.0 - act))
+            # Rest and activity: cells pause, round up a little, and set off again
+            if s.act_target[i] > 0.5:
+                if rng.random() < h / 210.0:
+                    s.act_target[i] = 0.10
+            elif rng.random() < h / 42.0:
+                s.act_target[i] = 0.75 + 0.25 * rng.random()
+            s.activity[i] += (s.act_target[i] - s.activity[i]) * (1.0 - math.exp(-h * motility / 7.0))
 
-            # ── Local arc length and pseudopod push ──
+            # Walls and the uncoated inlets discourage new pseudopods
+            wall_k = 2.2 * max(0.0, 1.0 - max(0.0, d_wall - s.equiv_r[i]) / 11.0)
+            wall_x = wall_k * wx
+            wall_y = wall_k * wy
+            if s.centre[i, 0] < env.x_lo:
+                wall_x += min(5.0, 0.12 * (env.x_lo - s.centre[i, 0]))
+            gx, gy, drive = _signal(s, env, i, chemo_gain)
+            if s.status[i] == ATTACHED and s.spread[i] > 0.35:
+                s.next_pod[i] -= h * motility
+                if s.next_pod[i] <= 0.0:
+                    _start_pod(s, i, gx, gy, drive, wall_x, wall_y, rng)
+                    s.next_pod[i] = ((0.7 + rng.exponential(1.0)) * s.pace[i]
+                                     * (1.0 + 4.0 * (1.0 - s.activity[i])))
             per = 0.0
             for k in range(m):
                 kp = k + 1 if k + 1 < m else 0
-                per += math.hypot(px[kp] - px[k], py[kp] - py[k])
-                push_w[k] = 0.0
-                vn[k] = 0.0
-            ds = per / m
-
-            ax = 0.0
-            ay = 0.0
-            strong = 0.0
-            for s in range(n_pod):
-                strong += pods[i, s, _POD_AMP]
-            for s in range(n_pod):
-                life = pods[i, s, _POD_LIFE]
-                if life <= 0.0:
-                    pods[i, s, _POD_AMP] = 0.0
-                    continue
-                node = int(pods[i, s, _POD_NODE]) % m
-                frac = pods[i, s, _POD_NODE] - math.floor(pods[i, s, _POD_NODE])
-                # Pseudopods compete for the same actin, and a blocked one gives up
-                rivals = strong - pods[i, s, _POD_AMP]
-                rate = 1.0 + (0.55 * rivals if pods[i, s, _POD_AGE] > 1.2 else 0.0)
-                rate += 1.6 * contact[i, node]
-                pods[i, s, _POD_AGE] += h * motility * rate
-                amp = _pod_envelope(pods[i, s, _POD_AGE], life)
-                pods[i, s, _POD_AMP] = amp
-                if pods[i, s, _POD_AGE] >= life:
-                    pods[i, s, _POD_LIFE] = 0.0
-                    pods[i, s, _POD_AMP] = 0.0
-                    continue
-                sig = max(1.2, pods[i, s, _POD_WIDTH]) / ds
-                half = int(3.2 * sig) + 1
-                half = min(half, m // 2 - 1)
-                for o in range(-half, half + 1):
-                    k = (node + o) % m
-                    g = amp * math.exp(-0.5 * ((o - frac) / sig) ** 2)
-                    push_w[k] += g * (1.0 - 0.85 * contact[i, k])
-                    vn[k] += motility * pods[i, s, _POD_SPEED] * g * (1.0 - 0.85 * contact[i, k])
-                dx = px[node] - cx
-                dy = py[node] - cy
-                ln = math.sqrt(dx * dx + dy * dy) + 1e-9
-                ax += amp * dx / ln
-                ay += amp * dy / ln
-
-            # ── Front-rear axis follows what the pseudopods have achieved ──
-            qx = polarity[i, 0]
-            qy = polarity[i, 1]
-            k_pol = 1.0 - math.exp(-h * motility / 3.2)
-            an = math.sqrt(ax * ax + ay * ay)
-            if an > 1.0:
-                ax /= an
-                ay /= an
-            qx += (ax - qx) * k_pol
-            qy += (ay - qy) * k_pol
-            polarity[i, 0] = qx
-            polarity[i, 1] = qy
-            q = math.sqrt(qx * qx + qy * qy)
-            if q > 0.06:
-                theta[i] = math.atan2(qy, qx)
-            ux = math.cos(theta[i])
-            uy = math.sin(theta[i])
-            pol = min(1.0, q * 1.35)
-
-            # ── Membrane speed along the normal ──
-            tension = 0.65 + 0.75 * (1.0 - act)
-            tail_grip[i] += (0.55 - tail_grip[i]) * h / 6.0 + 0.16 * sq_h * rng.normal(0.0, 1.0)
-            tail_grip[i] = min(1.0, max(0.05, tail_grip[i]))
-            uf = 0.0
-            vf = 0.0
-            if has_flow:
-                uf = _bilinear_fluid(vel_u, fluid, cx / grid_dx - 0.5, cy / grid_dx - 0.5, 0.0)
-                vf = _bilinear_fluid(vel_v, fluid, cx / grid_dx - 0.5, cy / grid_dx - 0.5, 0.0)
-            gained = 0.0
-            wsum = 0.0
+                per += math.hypot(s.nodes_x[i, kp] - s.nodes_x[i, k], s.nodes_y[i, kp] - s.nodes_y[i, k])
+            vn = _actin(s, i, h, motility, per / m)
+            # A drifting cell is moved as a whole, it is hardly dented
+            held = 0.15 + 0.85 * s.grip[i]
             for k in range(m):
-                kp = k + 1 if k + 1 < m else 0
-                km = k - 1 if k > 0 else m - 1
-                ruffle[i, k] = ruf_keep * ruffle[i, k] + ruf_kick * rng.normal(0.0, 1.0)
-                # smooth white noise over ~5 nodes for a membrane that flutters, not fizzes
-                rf = 0.0
-                for o in range(-3, 4):
-                    rf += ruffle[i, (k + o) % m]
-                rf *= 0.378
-                nx = nrm_x[i, k]
-                ny = nrm_y[i, k]
-                lapx = px[kp] + px[km] - 2.0 * px[k]
-                lapy = py[kp] + py[km] - 2.0 * py[k]
-                curv = (lapx * nx + lapy * ny) / (ds * ds)
-                v = vn[k] + tension * curv
-                # A process that no longer pushes is drawn in from its tip
-                v += motility * 3.2 * min(0.0, curv + 0.22) * max(0.0, 1.0 - 2.0 * push_w[k])
-                v += motility * (0.10 + 0.45 * min(1.0, push_w[k])) * rf
-                # Shear of the medium: presses on the upstream face, draws out the lee side
-                v += 0.0042 * (uf * nx + vf * ny)
-                v += (dvx[i, k] + press_x) * nx + (dvy[i, k] + press_y) * ny
-                xi = ((px[k] - cx) * ux + (py[k] - cy) * uy) / r_eq
-                lat = (-(px[k] - cx) * uy + (py[k] - cy) * ux) / r_eq
-                rear = 1.0 / (1.0 + math.exp(4.0 * (xi + 0.15)))
-                # The middle of the rear lets go last: it is drawn out into the uropod
-                grip = tail_grip[i] * pol * math.exp(-0.5 * (lat / 0.42) ** 2)
-                far = math.sqrt((px[k] - cx) ** 2 + (py[k] - cy) ** 2) / r_eq
-                w = 0.10 + pol * rear * (1.0 - 0.85 * grip) + 0.5 * (1.0 - pol)
-                w += 1.3 * max(0.0, far - 1.15)
-                w *= max(0.0, 1.0 - 1.3 * push_w[k])
-                # A stretched tail is reeled in at its tip instead of growing longer
-                v -= motility * 2.4 * max(0.0, -xi - 1.05) * max(0.0, -(nx * ux + ny * uy))
-                # Opposite membranes of a thin process hold it open, so that it is never
-                # pinched off, and two processes that meet do not grow into each other
-                thin = 1e18
-                cleft = 1e18
-                for o in range(7, m - 6):
-                    b = (k + o) % m
-                    ex = px[b] - px[k]
-                    ey = py[b] - py[k]
-                    e = ex * ex + ey * ey
-                    if e < 12.0 and nx * nrm_x[i, b] + ny * nrm_y[i, b] < 0.1:
-                        if ex * nx + ey * ny < 0.0:
-                            thin = min(thin, e)
-                        else:
-                            cleft = min(cleft, e)
-                if thin < 12.0:
-                    thin = math.sqrt(thin)
-                    w *= min(1.0, max(0.0, (thin - 2.1) / 1.3))
-                    if thin < 2.4:
-                        v = max(v, 3.0 * (2.1 - thin))
-                if cleft < 1.44:
-                    v = min(v, -3.0 * (1.0 - math.sqrt(cleft)))
-                pull_w[k] = w
-                vn[k] = v
-                gained += v * ds
-                wsum += w * ds
+                fx[i, k] *= held
+                fy[i, k] *= held
+            x, y = _move_membrane(s, env, i, h, motility, vn, nrm_x[i], nrm_y[i], fx[i], fy[i],
+                                  s.grip[i] * press[0], s.grip[i] * press[1], arc, rng)
+            vcx = x - s.centre[i, 0]
+            vcy = y - s.centre[i, 1]
+            s.centre[i, 0] = x
+            s.centre[i, 1] = y
+            _interior(s, i, h, motility, vcx, vcy, nrm_x[i], nrm_y[i], rng)
+            _folds(s, i, h, motility, nrm_x[i], nrm_y[i], rng)
+            _fibres(s, i, h, rng)
 
-            # Contraction returns the area the front gained; resting cells spread less
-            spread = spread_area[i] * (0.76 + 0.24 * act)
-            pull = (gained + (area - spread) / 2.2) / max(wsum, 1e-6)
-            for k in range(m):
-                w = pull_w[k] if pull > 0.0 else 1.0
-                p = pull if pull > 0.0 else (gained + (area - spread) / 2.2) / per
-                vn[k] -= min(4.0, p * w)
-
-            # ── Move the membrane, keep it off the wall, keep nodes evenly spaced ──
-            for k in range(m):
-                v = min(4.5, max(-4.5, vn[k]))
-                nx = nrm_x[i, k]
-                ny = nrm_y[i, k]
-                x = px[k] + h * v * nx
-                y = py[k] + h * v * ny
-                sx = (x - sdf_origin) * sdf_per_px
-                sy = (y - sdf_origin) * sdf_per_px
-                d = _bilinear(wall_sdf, sx, sy)
-                if d < WALL_GAP:
-                    e = sdf_per_px
-                    wx = _bilinear(wall_sdf, sx + e, sy) - _bilinear(wall_sdf, sx - e, sy)
-                    wy = _bilinear(wall_sdf, sx, sy + e) - _bilinear(wall_sdf, sx, sy - e)
-                    ln = math.sqrt(wx * wx + wy * wy) + 1e-9
-                    f = min(WALL_GAP - d, 8.0 * h)
-                    x += f * wx / ln
-                    y += f * wy / ln
-                    contact[i, k] = 1.0
-                dvx[i, k] = x
-                dvy[i, k] = y
-            _respace(dvx[i], dvy[i], px, py, arc, pods, i)
-
-            for s in range(n_pod):
-                node = int(pods[i, s, _POD_NODE]) % m
-                tip_x[s] = px[node]
-                tip_y[s] = py[node]
-            if _untangle(px, py):
-                n_cut[0] += 1
-                for s in range(n_pod):
-                    _, node = _depth_inside(tip_x[s], tip_y[s], px, py, nrm_x[i], nrm_y[i])
-                    pods[i, s, _POD_NODE] = node
-            _, nx_c, ny_c = _area_centroid(px, py)
-            vcx = nx_c - cx
-            vcy = ny_c - cy
-            centre[i, 0] = nx_c
-            centre[i, 1] = ny_c
-
-            # ── Nucleus: a chain of lobes that is dragged along behind the front ──
-            nl = int(n_lobes[i])
-            sep = 0.47 * r_eq
-            k_keep = math.exp(-h / 1.8)
-            for a in range(nl):
-                along = -0.20 * pol * r_eq
-                fx = 0.55 * (nx_c + along * ux - lobes[i, a, 0])
-                fy = 0.55 * (ny_c + along * uy - lobes[i, a, 1])
-                for b in range(nl):
-                    if a == b:
-                        continue
-                    dx = lobes[i, a, 0] - lobes[i, b, 0]
-                    dy = lobes[i, a, 1] - lobes[i, b, 1]
-                    d = math.sqrt(dx * dx + dy * dy) + 1e-6
-                    if abs(a - b) == 1:
-                        f = 2.6 * (sep - d)
-                    else:
-                        f = 1.8 * max(0.0, 1.45 * sep - d)
-                    fx += f * dx / d
-                    fy += f * dy / d
-                s, b = _depth_inside(lobes[i, a, 0], lobes[i, a, 1], px, py, nrm_x[i], nrm_y[i])
-                f = 5.0 * max(0.0, 0.31 * r_eq - s)
-                fx -= f * nrm_x[i, b]
-                fy -= f * nrm_y[i, b]
-                for c in range(2):
-                    lobe_v[i, a, c] = k_keep * lobe_v[i, a, c] + math.sqrt(1.0 - k_keep ** 2) * (
-                        0.34 * motility * rng.normal(0.0, 1.0))
-                fx += lobe_v[i, a, 0]
-                fy += lobe_v[i, a, 1]
-                f = h * min(1.0, 3.5 / (math.sqrt(fx * fx + fy * fy) + 1e-6))
-                lobes[i, a, 0] += 0.75 * vcx + f * fx
-                lobes[i, a, 1] += 0.75 * vcy + f * fy
-
-            # ── Granules: Brownian, carried by the streaming endoplasm, kept out of the
-            #    clear hyaline rim and of the nucleus ──
-            g_keep = math.exp(-h / 0.7)
-            g_kick = math.sqrt(1.0 - g_keep * g_keep)
-            for g in range(granules.shape[1]):
-                s, b = _depth_inside(granules[i, g, 0], granules[i, g, 1], px, py, nrm_x[i], nrm_y[i])
-                f = 6.0 * max(0.0, 1.5 - s)
-                fx = -f * nrm_x[i, b]
-                fy = -f * nrm_y[i, b]
-                for a in range(nl):
-                    dx = granules[i, g, 0] - lobes[i, a, 0]
-                    dy = granules[i, g, 1] - lobes[i, a, 1]
-                    d = math.sqrt(dx * dx + dy * dy) + 1e-6
-                    lim = 0.27 * r_eq
-                    if d < lim:
-                        fx += 4.0 * (lim - d) * dx / d
-                        fy += 4.0 * (lim - d) * dy / d
-                for c in range(3):
-                    gran_v[i, g, c] = g_keep * gran_v[i, g, c] + g_kick * rng.normal(0.0, 1.0)
-                xi = ((granules[i, g, 0] - nx_c) * ux + (granules[i, g, 1] - ny_c) * uy) / r_eq
-                stream = 1.0 + 0.4 * xi
-                fx += 0.035 * (nx_c - granules[i, g, 0])
-                fy += 0.035 * (ny_c - granules[i, g, 1])
-                fx += 0.85 * motility * gran_v[i, g, 0]
-                fy += 0.85 * motility * gran_v[i, g, 1]
-                f = h * min(1.0, 4.5 / (math.sqrt(fx * fx + fy * fy) + 1e-6))
-                granules[i, g, 0] += stream * vcx + f * fx
-                granules[i, g, 1] += stream * vcy + f * fy
-                granules[i, g, 2] += h * (0.6 * gran_v[i, g, 2] - 0.35 * granules[i, g, 2])
-
-
-@njit(cache=True, nogil=True)
-def _push_profile(pods, px, py):
-    m = px.shape[0]
-    out = np.zeros(m)
-    per = 0.0
-    for k in range(m):
-        a = (k + 1) % m
-        per += math.hypot(px[a] - px[k], py[a] - py[k])
-    for s in range(pods.shape[0]):
-        if pods[s, _POD_AMP] <= 0.0:
-            continue
-        sig = max(1.2, pods[s, _POD_WIDTH]) * m / per
-        for k in range(m):
-            off = (k - pods[s, _POD_NODE] + 0.5 * m) % m - 0.5 * m
-            out[k] = min(1.0, out[k] + pods[s, _POD_AMP] * math.exp(-0.5 * (off / sig) ** 2))
-    return out
+            # Receptors carry bound fluorescent peptide into the endosomes
+            c0 = bilinear_fluid(env.conc, env.fluid, x / env.grid_dx - 0.5, y / env.grid_dx - 0.5, 0.0)
+            s.dye[i] += h * (c0 * (1.0 - s.dye[i]) / 26.0 - s.dye[i] / 150.0)
+        for k in range(s.litter.shape[0]):
+            if s.litter[k, _LIT_LIFE] > 0.0:
+                s.litter[k, _LIT_AGE] += h
+                if s.litter[k, _LIT_AGE] >= s.litter[k, _LIT_LIFE]:
+                    s.litter[k, _LIT_LIFE] = 0.0
 
 
 class AmoeboidCells:
-    """State of all crawling cells. Every imaging channel reads from this one state."""
+    """The cell population. Every imaging channel reads from this one state."""
 
     def __init__(self, n_cells, rng, geometry, wall_sdf, sdf_origin, sdf_per_px):
-        self.n = int(n_cells)
-        self.geometry = geometry
-        self._wall = (wall_sdf.astype(np.float64), float(sdf_origin), float(sdf_per_px))
-        n = self.n
+        self.n = n = int(n_cells)
+        self.geometry = g = geometry
+        # Not a copy: the chip updates this map when a trapped bubble moves or shrinks
+        self._wall = (np.asarray(wall_sdf, np.float64), float(sdf_origin), float(sdf_per_px))
         # Radius of the stiff cell body, and of a disc with the spread area of the cell.
         # A few cells are clearly larger or smaller than the rest.
-        self.body_radius = np.clip(rng.lognormal(math.log(7.0), 0.13, n), 5.3, 9.3)
-        self.equiv_radius = self.body_radius * rng.uniform(1.17, 1.27, n)
-        self.spread_area = np.pi * self.equiv_radius**2
-        self.volume_height = rng.uniform(4.6, 6.4, n) * (self.equiv_radius / 8.5)
-        self.kd = rng.uniform(0.04, 0.14, n)
-        self.gain = rng.lognormal(0.0, 0.35, n)
-        self.pace = rng.uniform(0.75, 1.45, n)
-        self.act_target = np.where(rng.random(n) < 0.15, 0.10, rng.uniform(0.75, 1.0, n))
-        self.activity = self.act_target.copy()
-        self.theta = rng.uniform(-np.pi, np.pi, n)
-        self.polarity = np.stack([np.cos(self.theta), np.sin(self.theta)], 1) * (
-            0.5 * self.activity[:, None])
-        self.last_side = np.where(rng.random(n) < 0.5, -1.0, 1.0)
-        self.next_pod = rng.uniform(0.0, 2.0, n)
-        self.tail_grip = rng.uniform(0.2, 0.9, n)
-        self.pods = np.zeros((n, N_PODS, _POD_FIELDS))
-        self.contact = np.zeros((n, N_NODES))
-        self.ruffle = rng.standard_normal((n, N_NODES))
-        self.nuc_brightness = rng.lognormal(0.0, 0.16, n)
-        self.n_lobes = rng.choice([2, 3, 3, 3, 4], n).astype(np.int64)
-        self.lobe_size = rng.uniform(0.22, 0.35, (n, MAX_LOBES)) * self.equiv_radius[:, None]
-        self.granule_size = rng.lognormal(math.log(0.27), 0.38, (n, N_GRANULES)).clip(0.14, 0.62)
-        self.granule_phase = np.where(
-            rng.random((n, N_GRANULES)) < 0.75, 1.0, -0.6) * rng.uniform(0.4, 1.2, (n, N_GRANULES))
-        self.n_cut = np.zeros(1, dtype=np.int64)   # contours repaired (should stay rare)
+        body_r = np.clip(rng.lognormal(math.log(6.6), 0.13, n), 5.0, 8.8)
+        equiv_r = body_r * rng.uniform(1.20, 1.34, n)
+        theta = rng.uniform(-np.pi, np.pi, n)
+        act_target = np.where(rng.random(n) < 0.12, 0.10, rng.uniform(0.75, 1.0, n))
+        zeros = lambda *shape: np.zeros((n, *shape))
+        self.state = s = CellState(
+            nodes_x=zeros(N_NODES), nodes_y=zeros(N_NODES),
+            flutter=rng.standard_normal((n, N_NODES)), contact=zeros(N_NODES), push=zeros(N_NODES),
+            riders=zeros(N_PODS + N_FIBRES), pods=zeros(N_PODS, 5),
+            centre=zeros(2), velocity=zeros(2), body_r=body_r, equiv_r=equiv_r,
+            round_r=0.72 * equiv_r, theta=theta,
+            polarity=np.stack([np.cos(theta), np.sin(theta)], 1) * 0.5 * act_target[:, None],
+            activity=act_target.copy(), act_target=act_target,
+            next_pod=rng.uniform(0.0, 2.0, n), last_side=np.where(rng.random(n) < 0.5, -1.0, 1.0),
+            tail_grip=rng.uniform(0.2, 0.9, n), kd=rng.uniform(0.04, 0.14, n),
+            gain=rng.lognormal(0.0, 0.35, n), pace=rng.uniform(0.75, 1.45, n), dye=np.zeros(n),
+            status=np.zeros(n, np.int64), grip=np.ones(n), spread=np.ones(n), arrested=np.ones(n),
+            height=np.zeros(n), strength=rng.lognormal(math.log(128.0), 0.30, n).clip(82.0),
+            wait=np.zeros(n), bond=rng.standard_normal(n),
+            beads=zeros(N_BEADS, 3), bead_v=zeros(N_BEADS, 3),
+            lobes=zeros(MAX_LOBES, 3), lobe_v=zeros(MAX_LOBES, 3),
+            n_lobes=rng.choice([2, 3, 3, 4, 4, 5], n).astype(np.int64),
+            gran_bead=rng.integers(0, N_BEADS, (n, N_GRANULES)),
+            gran_off=rng.normal(0.0, 1.0, (n, N_GRANULES, 3)), gran_v=zeros(N_GRANULES, 3),
+            folds=zeros(N_FOLDS, FOLD_PTS, 2), fold_info=zeros(N_FOLDS, 5),
+            fibres=zeros(N_FIBRES, 5), litter=np.zeros((N_LITTER, 5)),
+            counters=np.zeros(1, np.int64),
+        )
+        # Fixed properties that only the painter needs
+        self.nuc_brightness = rng.lognormal(0.0, 0.18, n)
+        self.lobe_size = equiv_r[:, None] * rng.lognormal(math.log(0.27), 0.20, (n, MAX_LOBES)).clip(0.17, 0.36)
+        self.lobe_shape = np.stack([rng.uniform(1.05, 1.55, (n, MAX_LOBES)),
+                                    rng.uniform(-0.9, 0.9, (n, MAX_LOBES))], -1)
+        self.granule_size = rng.lognormal(math.log(0.21), 0.44, (n, N_GRANULES)).clip(0.10, 0.62)
+        self.granule_phase = (np.where(rng.random((n, N_GRANULES)) < 0.72, 1.0, -0.55)
+                              * rng.uniform(0.35, 1.2, (n, N_GRANULES)))
+        self.volume = 4.0 / 3.0 * np.pi * s.round_r**3 * rng.uniform(0.80, 0.95, n)
         self.alive = np.ones(n, dtype=np.bool_)
 
-        self.centre = self._scatter(rng)
-        ang = np.linspace(0.0, 2.0 * np.pi, N_NODES, endpoint=False)
-        r = self.equiv_radius[:, None] * 0.93
-        self.nodes_x = self.centre[:, :1] + r * np.cos(ang)
-        self.nodes_y = self.centre[:, 1:] + r * np.sin(ang)
-        self.lobes = self.centre[:, None, :] + rng.normal(0.0, 1.2, (n, MAX_LOBES, 2))
-        self.lobe_v = np.zeros((n, MAX_LOBES, 2))
-        rad = np.sqrt(rng.random((n, N_GRANULES))) * 0.75 * self.equiv_radius[:, None]
-        a = rng.uniform(0.0, 2.0 * np.pi, (n, N_GRANULES))
-        self.granules = np.stack([
-            self.centre[:, :1] + rad * np.cos(a),
-            self.centre[:, 1:] + rad * np.sin(a),
-            rng.normal(0.0, 0.6, (n, N_GRANULES)),
-        ], -1)
-        self.granule_v = np.zeros((n, N_GRANULES, 3))
+        # Most cells have settled before the experiment starts, a few are still to come
+        late = min(n // 6, 6)
+        first = self._scatter(rng)
+        for i in range(n):
+            make_round(s, i, first[i, 0], first[i, 1], 0.95 * equiv_r[i], rng)
+            if i < late:
+                s.status[i] = AWAY
+                s.wait[i] = 15.0 + 1.0 + 5.0 * i + rng.uniform(0.0, 4.0)
+                s.centre[i] = (-30.0, g.top_arm_center_y(0.0))
+                s.nodes_x[i] -= 30.0 + first[i, 0]
 
     def _scatter(self, rng):
         """Cells settle at random, but not on top of each other; a few land as pairs."""
         g = self.geometry
+        r = self.state.equiv_r
         pos = np.zeros((self.n, 2))
         for i in range(self.n):
             best, best_clear = None, -1e9
             for _ in range(160):
                 x = rng.uniform(g.chamber_x_min - 14.0, g.world_size - 6.0)
                 y = rng.uniform(g.y_top + 11.0, g.y_bot - 11.0)
-                if g.sdf_scalar(x, y) < self.equiv_radius[i] + 2.5:
+                if self._wall_distance(x, y) < r[i] + 3.0:
                     continue
                 clear = 1e9
                 if i:
                     d = np.hypot(pos[:i, 0] - x, pos[:i, 1] - y)
-                    clear = float(np.min(d - 1.02 * (self.equiv_radius[:i] + self.equiv_radius[i])))
+                    clear = float(np.min(d - 1.02 * (r[:i] + r[i])))
                 if clear > best_clear:
                     best, best_clear = (x, y), clear
                 if clear >= 0.0:
@@ -795,29 +1123,75 @@ class AmoeboidCells:
             pos[i] = best if best is not None else (g.chamber_x_min + 40.0, g.cy)
         return pos
 
-    def step(self, dt, rng, *, motility, chemo_gain, conc, u, v, fluid, grid_dx, has_flow):
+    def _wall_distance(self, x, y):
+        sdf, origin, per_px = self._wall
+        return bilinear(sdf, (x - origin) * per_px, (y - origin) * per_px)
+
+    def step(self, dt, rng, *, motility, chemo_gain, conc, u, v, fluid, grid_dx, flow):
         n_sub = max(1, int(math.ceil(dt / SUBSTEP_S - 1e-9)))
         wall, origin, per_px = self._wall
         g = self.geometry
-        _step_cells(
-            n_sub, dt / n_sub, motility, chemo_gain, has_flow,
-            self.nodes_x, self.nodes_y, self.ruffle, self.contact, self.pods,
-            self.next_pod, self.last_side, self.centre, self.body_radius,
-            self.equiv_radius, self.theta, self.polarity, self.activity,
-            self.act_target, self.spread_area, self.kd, self.gain, self.pace,
-            self.tail_grip, self.lobes, self.lobe_v, self.n_lobes, self.granules,
-            self.granule_v, conc, u, v, fluid, grid_dx, wall, origin, per_px,
-            g.x_nose + 16.0, float(g.world_size) - 4.0, self.n_cut, rng,
+        env = Surroundings(
+            conc, u, v, fluid, float(grid_dx), wall, origin, per_px,
+            float(g.x_nose + 16.0), float(g.world_size) + 14.0,
+            np.array([g.top_arm_center_y(0.0), g.bot_arm_center_y(0.0), g.tan_a, g.h_arm / g.cos_a]),
+            float(flow[0]), float(flow[1]),
         )
+        _step_cells(self.state, env, n_sub, dt / n_sub, float(motility), float(chemo_gain), rng)
+
+    # ── Read access ───────────────────────────────────────────────────────────
+
+    @property
+    def nodes_x(self):
+        return self.state.nodes_x
+
+    @property
+    def nodes_y(self):
+        return self.state.nodes_y
+
+    @property
+    def centre(self):
+        return self.state.centre
+
+    @property
+    def body_radius(self):
+        return self.state.body_r
+
+    @property
+    def equiv_radius(self):
+        return self.state.equiv_r
+
+    @property
+    def spread_area(self):
+        return np.pi * self.state.equiv_r**2
+
+    @property
+    def theta(self):
+        return self.state.theta
+
+    @property
+    def polarity(self):
+        return self.state.polarity
+
+    @property
+    def lobes(self):
+        return self.state.lobes
+
+    @property
+    def attached(self):
+        """Cells that sit on the glass, in contrast to floating, rolling or absent ones."""
+        return self.state.status == ATTACHED
+
+    @property
+    def present(self):
+        return self.state.status != AWAY
+
+    @property
+    def granules(self):
+        """World positions of all granules (cell, granule, xyz)."""
+        s = self.state
+        return np.take_along_axis(s.beads, s.gran_bead[..., None], axis=1) + s.gran_off
 
     def areas(self):
         x, y = self.nodes_x, self.nodes_y
         return 0.5 * np.abs(np.sum(x * np.roll(y, -1, 1) - np.roll(x, -1, 1) * y, axis=1))
-
-    def heights(self):
-        """Peak height: the volume is conserved, so a cell that spreads gets thinner."""
-        return self.volume_height * self.spread_area / np.maximum(self.areas(), 1.0)
-
-    def push_profile(self, i):
-        """0..1 per membrane node: how hard the actin network pushes there."""
-        return _push_profile(self.pods[i], self.nodes_x[i], self.nodes_y[i])

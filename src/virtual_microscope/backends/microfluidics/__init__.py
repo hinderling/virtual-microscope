@@ -7,9 +7,12 @@ BACKEND_INFO = {
         "PumpTop delivers clear buffer (C=0) and PumpBottom delivers fluorescein-tagged "
         "chemoattractant (C=1); adjusting their ratio steers the laminar interface and "
         "directs cell migration, while stopping both pumps triggers pure Fickian diffusion. "
-        "The chip has rough, leaning PDMS walls and a few flaws of its own (dust, lint, "
-        "microbubbles, an unbonded edge), and the neutrophil-like cells crawl with splitting "
-        "pseudopods and a contracting rear."
+        "The neutrophils crawl with a thin lamella and pseudopods in front and a contracting "
+        "tail, squeeze past each other and push red blood cells aside; new ones float in, "
+        "sink, stick and spread, and strong flow tears some off. The chip looks cast by hand and "
+        "used: ragged, leaning PDMS walls, residue in the corners, trapped air that shrinks "
+        "slowly, and other flaws at each stage position (an unbonded patch, a cut, dust, a "
+        "fingerprint); each seed is another chip."
     ),
     "channels": ["phase-contrast", "DAPI", "fluorescein"],
     "continuous": True,
@@ -29,7 +32,10 @@ BACKEND_INFO = {
         "sense no gradient and wander at random. Higher total flow (Fast/Fast) sharpens the "
         "boundary (high Péclet number), whereas stopping both pumps (Off/Off) lets the flow "
         "run down, so remaining dye diffuses flat by Fick's 2nd law, cells transition to "
-        "unbiased random exploration, and floating debris only shows Brownian motion."
+        "unbiased random exploration, and floating bodies sink or only show Brownian motion. "
+        "Fast flow also washes weakly attached cells off the glass. For segmentation: DAPI "
+        "separates neutrophils (lobed nuclei) from red blood cells and debris, which have none. "
+        "Move the stage up or down to inspect the PDMS on both sides of the channel."
     ),
     "device_effects": {
         "Temperature": "Scales chemotactic crawling motility (Q10 ~ 1.6) and molecular diffusion",
@@ -37,7 +43,7 @@ BACKEND_INFO = {
         "PumpBottom": "Lower inlet fluorescein-chemoattractant pump (Off/Slow/Medium/Fast); higher rate shifts the green stream upward",
     },
     "key_parameters": {
-        "n_cells": "Number of chemotactic cells in the observation chamber (default 36)",
+        "n_cells": "Number of chemotactic cells; about 30 are on the glass, the others arrive or drift by (default 36)",
         "channel_width": "Main observation chamber height in pixels (default 152)",
         "pump_top": "Initial PumpTop state: Off, Slow, Medium, Fast (default Medium)",
         "pump_bottom": "Initial PumpBottom state: Off, Slow, Medium, Fast (default Medium)",

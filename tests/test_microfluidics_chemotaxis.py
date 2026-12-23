@@ -147,13 +147,17 @@ def test_stopped_pumps_trigger_conservative_fickian_diffusion():
 
     _, c_top_0, c_bot_0, grad_0 = _vertical_profile_stats(sim, x_world=320.0)
     contrast_0 = c_bot_0 - c_top_0
-    mass_0 = float(sim.pde.conc[sim.pde.fluid].sum())
 
     # Stop both pumps -> u = 0, pure dC/dt = D lap(C) with Neumann zero-flux walls.
     # Fundamental vertical cosine mode timescale tau_1 = W^2 / (pi^2 D) ~ 97 s,
     # so 100 s reduces top-vs-bottom contrast below 40% while conserving total mass.
     sim.set_pump_rates(pump_top="Off", pump_bottom="Off")
-    for _ in range(100):
+    # While the pressure in the tubing runs down the pulsing pumps still deliver a little
+    for _ in range(15):
+        sim.step(1.0)
+    assert float(np.abs(sim.pde.u).max()) == 0.0
+    mass_0 = float(sim.pde.conc[sim.pde.fluid].sum())
+    for _ in range(85):
         sim.step(1.0)
 
     _, c_top_1, c_bot_1, grad_1 = _vertical_profile_stats(sim, x_world=320.0)
@@ -162,7 +166,7 @@ def test_stopped_pumps_trigger_conservative_fickian_diffusion():
 
     # Exact mass conservation under Neumann PDMS walls
     rel_mass_err = abs(mass_1 - mass_0) / max(mass_0, 1e-6)
-    assert rel_mass_err < 1e-3, f"Diffusion mass not conserved: err={rel_mass_err:.6f}"
+    assert rel_mass_err < 1e-4, f"Diffusion mass not conserved: err={rel_mass_err:.6f}"
 
     # Dramatic gradient & vertical contrast reduction
     assert grad_1 < 0.35 * grad_0, (
@@ -182,13 +186,16 @@ def test_cells_chemotactically_migrate_toward_chemoattractant():
     sim_chemo = create_sim(n_cells=36, channel_width=152, chemotaxis_strength=1.2, seed=42)
     sim_ctrl = create_sim(n_cells=36, channel_width=152, chemotaxis_strength=0.0, seed=42)
 
-    y0_chemo = float(sim_chemo._cell_y.mean())
+    # Cells also arrive and leave with the medium; only those on the glass can crawl
+    on_chemo, on_ctrl = sim_chemo._cell_attached, sim_ctrl._cell_attached
+    y0_chemo = float(sim_chemo._cell_y[on_chemo].mean())
     for _ in range(55):
         sim_chemo.step(1.0)
         sim_ctrl.step(1.0)
 
-    y1_chemo = float(sim_chemo._cell_y.mean())
-    y1_ctrl = float(sim_ctrl._cell_y.mean())
+    on_chemo, on_ctrl = sim_chemo._cell_attached, sim_ctrl._cell_attached
+    y1_chemo = float(sim_chemo._cell_y[on_chemo].mean())
+    y1_ctrl = float(sim_ctrl._cell_y[on_ctrl].mean())
 
     # Bottom stream is at larger y (256..332), so chemotactic cells must shift markedly downward
     assert y1_chemo > y0_chemo + 18.0, (
@@ -201,11 +208,11 @@ def test_cells_chemotactically_migrate_toward_chemoattractant():
     # Cells must occupy higher mean chemoattractant concentration than control
     c_chemo = float(np.mean([
         sim_chemo.sample_concentration(float(x), float(y))
-        for x, y in zip(sim_chemo._cell_x, sim_chemo._cell_y)
+        for x, y in zip(sim_chemo._cell_x[on_chemo], sim_chemo._cell_y[on_chemo])
     ]))
     c_ctrl = float(np.mean([
         sim_ctrl.sample_concentration(float(x), float(y))
-        for x, y in zip(sim_ctrl._cell_x, sim_ctrl._cell_y)
+        for x, y in zip(sim_ctrl._cell_x[on_ctrl], sim_ctrl._cell_y[on_ctrl])
     ]))
     assert c_chemo > c_ctrl + 0.18, (
         f"Chemotactic cells did not accumulate in attractant: C={c_chemo:.3f} vs ctrl={c_ctrl:.3f}"
@@ -214,22 +221,24 @@ def test_cells_chemotactically_migrate_toward_chemoattractant():
 
 def test_pump_flip_steers_cell_population_upward():
     """Raising PumpBottom relative to PumpTop shifts the stream up and shifts cell distribution up."""
-    sim_up = create_sim(n_cells=36, channel_width=152, pump_top="Slow", pump_bottom="Fast", seed=99)
-    sim_dn = create_sim(n_cells=36, channel_width=152, pump_top="Fast", pump_bottom="Slow", seed=99)
-
-    for _ in range(90):
-        sim_up.step(1.0)
-        sim_dn.step(1.0)
-
-    mean_y_up = float(sim_up._cell_y.mean())
-    mean_y_dn = float(sim_dn._cell_y.mean())
+    # Some cells have only just landed and have not steered yet: average over three chips
+    mean_y, n_upper = {}, {}
+    for top, bottom in (("Slow", "Fast"), ("Fast", "Slow")):
+        ys = []
+        for seed in (99, 1, 2):
+            sim = create_sim(n_cells=36, channel_width=152, pump_top=top, pump_bottom=bottom, seed=seed)
+            for _ in range(90):
+                sim.step(1.0)
+            ys.append(sim._cell_y[sim._cell_attached])
+        mean_y[top] = float(np.mean([y.mean() for y in ys]))
+        n_upper[top] = float(np.mean([np.sum(y < 280.0) for y in ys]))
+    mean_y_up, mean_y_dn = mean_y["Slow"], mean_y["Fast"]
     assert mean_y_up < mean_y_dn - 12.0, (
         f"Pump ratio flip did not steer cell population vertically: "
         f"Slow/Fast mean_y={mean_y_up:.1f} vs Fast/Slow mean_y={mean_y_dn:.1f}"
     )
     # Upper/mid chamber occupancy (y < 280) must be markedly higher when PumpBottom expands upward
-    n_upper_up = int(np.sum(sim_up._cell_y < 280.0))
-    n_upper_dn = int(np.sum(sim_dn._cell_y < 280.0))
+    n_upper_up, n_upper_dn = n_upper["Slow"], n_upper["Fast"]
     assert n_upper_up >= n_upper_dn + 5, (
         f"Expected markedly more cells at y<280 under Slow/Fast ({n_upper_up}) than Fast/Slow ({n_upper_dn})"
     )
@@ -265,14 +274,17 @@ def test_long_horizon_stability_and_steric_invariants():
         # Cell confinement & zero wall clipping
         assert np.isfinite(sim._cell_x).all() and np.isfinite(sim._cell_y).all()
         for i in range(sim.n_cells):
-            d_wall = sim.geom.sdf_scalar(float(sim._cell_x[i]), float(sim._cell_y[i]))
+            d_wall = sim.chip.clearance(float(sim._cell_x[i]), float(sim._cell_y[i]))
             assert d_wall >= float(sim._cell_radius[i]) * 0.85, (
                 f"Cell {i} clipped PDMS wall at step {total_steps}: sdf={d_wall:.2f}, r={sim._cell_radius[i]:.2f}"
             )
 
-        # Pairwise non-overlap invariant
-        for i in range(sim.n_cells):
-            for j in range(i + 1, sim.n_cells):
+        # Pairwise non-overlap invariant of the cells on the glass; a floating cell may
+        # pass above them
+        held = np.flatnonzero(sim._cell_attached)
+        assert len(held) > sim.n_cells // 2
+        for a, i in enumerate(held):
+            for j in held[a + 1:]:
                 dist = math.hypot(
                     float(sim._cell_x[j] - sim._cell_x[i]),
                     float(sim._cell_y[j] - sim._cell_y[i]),

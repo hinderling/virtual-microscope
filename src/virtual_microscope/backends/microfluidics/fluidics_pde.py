@@ -27,14 +27,21 @@ import math
 import cv2
 import numpy as np
 from numba import njit
+import scipy.ndimage as ndi
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
+from virtual_microscope.backends.microfluidics.bubble import air_depth, air_depth_map, trap_bubbles
+
 
 FLOW_LAG_S = 1.5             # compliance of tubing and elastomer (time constant)
-PULSE_DEPTH = 0.022          # relative flow ripple of a stepper-driven syringe
-PULSE_PERIOD_S = (4.7, 5.6)  # top, bottom pump
+PULSE_DEPTH = (0.065, 0.055)   # relative flow ripple of a stepper-driven syringe
+PULSE_PERIOD_S = (4.7, 6.1)    # top, bottom pump: one turn of the lead screw
 BIND_S, RELEASE_S = 22.0, 85.0  # dye uptake and release by protein film and PDMS
+CREEP = 0.42                   # speed of the medium near floor and roof, relative to the mean
+CREEP_MIX_S = 7.0              # diffusion across the depth joins both layers
+CREEP_SHARE = 0.40             # share of the depth that belongs to the slow layers
+BLEACH = 0.13                  # dye that stands still in the light loses this much
 
 
 # ── Exact analytic Y-junction signed distance field ──────────────────────────
@@ -73,6 +80,7 @@ class YJunctionGeometry:
         arm_width_ratio: float = 0.56,
         fillet_nose: float = 15.0,
         fillet_outer: float = 14.0,
+        bubble_seed: int | None = None,
     ) -> None:
         self.world_size = int(world_size)
         self.cy = 0.5 * float(world_size)
@@ -104,11 +112,19 @@ class YJunctionGeometry:
         self.fillet_nose = float(fillet_nose)
         self.fillet_outer = float(fillet_outer)
 
+        self.bubbles = []       # air that clings to a wall
         # Approximate X coordinate of the rounded PDMS apex nose tip
         self.x_nose = self._find_nose_x()
         # Observation chamber X range where chemotactic cells reside
         self.chamber_x_min = self.x_merge + 10.0
         self.chamber_x_max = float(world_size) - 10.0
+        self.bubble_seed = bubble_seed
+        self.fill()
+
+    def fill(self) -> None:
+        """Fill the dry chip with medium: the same air as at the start stays behind."""
+        if self.bubble_seed is not None:
+            self.bubbles = trap_bubbles(self, np.random.default_rng(self.bubble_seed))
 
     def _find_nose_x(self) -> float:
         xs = np.linspace(40.0, self.x_merge + 20.0, 400, dtype=np.float64)
@@ -117,8 +133,8 @@ class YJunctionGeometry:
         pos = np.where(s > 0.0)[0]
         return float(xs[pos[0]]) if len(pos) > 0 else self.x_merge - 24.0
 
-    def sdf_array(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
-        """Vectorized exact fluid signed distance (>0 fluid, <0 PDMS)."""
+    def sdf_array(self, x: np.ndarray, y: np.ndarray, bubble: bool = True) -> np.ndarray:
+        """Vectorized fluid signed distance (>0 fluid, <0 PDMS or trapped air)."""
         xf = np.asarray(x, dtype=np.float32)
         yf = np.asarray(y, dtype=np.float32)
 
@@ -152,10 +168,21 @@ class YJunctionGeometry:
         # Smooth filleted union: first join arms (rounds PDMS nose), then join main channel
         phi_arms = _smin_np(phi_top, phi_bot, self.fillet_nose)
         phi = _smin_np(phi_main, phi_arms, self.fillet_outer)
+        if bubble and self.bubbles:
+            xm, ym = np.atleast_2d(xf), np.atleast_2d(yf)
+            for b in self.bubbles:
+                phi = np.maximum(phi, air_depth_map(xm, ym, b.shape).reshape(phi.shape))
         return (-phi).astype(np.float32)
 
     def sdf_scalar(self, x: float, y: float) -> float:
-        """Fast scalar fluid signed distance (>0 fluid, <0 PDMS)."""
+        """Fast scalar fluid signed distance (>0 fluid, <0 PDMS or trapped air)."""
+        d = self.wall_scalar(x, y)
+        for b in self.bubbles:
+            d = min(d, -air_depth(x, y, b.shape))
+        return d
+
+    def wall_scalar(self, x: float, y: float) -> float:
+        """Signed distance to the walls alone, without trapped air."""
         dx_m = (self.x_merge - 8.0) - x
         dy_m = abs(y - self.cy) - self.h_main
         phi_main = math.hypot(max(dx_m, 0.0), max(dy_m, 0.0)) + min(max(dx_m, dy_m), 0.0)
@@ -179,10 +206,17 @@ class YJunctionGeometry:
 
     def sdf_and_normal(self, x: float, y: float) -> tuple[float, float, float]:
         """Return (sdf, nx, ny) where (nx, ny) points inward into fluid."""
-        d = self.sdf_scalar(x, y)
+        return self._with_normal(self.sdf_scalar, x, y)
+
+    def wall_and_normal(self, x: float, y: float) -> tuple[float, float, float]:
+        """The same for the walls alone, without trapped air."""
+        return self._with_normal(self.wall_scalar, x, y)
+
+    def _with_normal(self, sdf, x, y):
+        d = sdf(x, y)
         eps = 0.5
-        gx = self.sdf_scalar(x + eps, y) - self.sdf_scalar(x - eps, y)
-        gy = self.sdf_scalar(x, y + eps) - self.sdf_scalar(x, y - eps)
+        gx = sdf(x + eps, y) - sdf(x - eps, y)
+        gy = sdf(x, y + eps) - sdf(x, y - eps)
         norm = math.hypot(gx, gy)
         if norm > 1e-6:
             return d, gx / norm, gy / norm
@@ -462,6 +496,41 @@ def _diffuse_neumann(
             _apply_inlet_outlet_bc(c, fluid, top_inlet_mask, bot_inlet_mask, q_top, q_bot)
 
 
+@njit(cache=True)
+def _bend_around(c, bodies, dx):
+    """Shift the dye pattern around bodies on the floor, as streamlines part around them.
+
+    What is found at the distance ``s`` across the stream was at ``s0`` upstream, with
+    ``s^2 = s0^2 + a^2`` for a cylinder; ``a`` is smaller here because bodies fill only the
+    lower part of the channel.
+    """
+    ny, nx = c.shape
+    out = c.copy()
+    shift = np.zeros((ny, nx), np.float32)
+    for q in range(bodies.shape[0]):
+        bx = bodies[q, 0] / dx - 0.5
+        by = bodies[q, 1] / dx - 0.5
+        a = 0.62 * bodies[q, 2] / dx
+        rad = 4.0 * a + 1.0
+        for j in range(max(0, int(by - rad)), min(ny, int(by + rad) + 2)):
+            for i in range(max(0, int(bx - rad)), min(nx, int(bx + rad) + 2)):
+                x = i - bx
+                y = j - by
+                s = math.sqrt(x * x + y * y)
+                if s > rad:
+                    continue
+                fade = (1.0 - (s / rad) ** 2) ** 2
+                shift[j, i] += fade * a * a * y / (s * s + a * a)
+    for j in range(1, ny - 2):
+        for i in range(nx):
+            if shift[j, i] != 0.0:
+                y = min(ny - 1.001, max(0.0, j - float(shift[j, i])))
+                k = int(y)
+                f = y - k
+                out[j, i] = (1.0 - f) * c[k, i] + f * c[k + 1, i]
+    return out
+
+
 # ── Main 2D Fluidics PDE Solver Class ────────────────────────────────────────
 
 
@@ -512,6 +581,7 @@ class YJunctionFluidicsPDE:
         # Concentration field C in [0, 1] and reusable scratch arrays
         self.conc = np.zeros((self.grid_n, self.grid_n), dtype=np.float32)
         self.bound = np.zeros_like(self.conc)  # dye held by protein film and PDMS
+        self.creeping = np.zeros_like(self.conc)  # dye in the slow layers at floor and roof
         self._tmp1 = np.zeros_like(self.conc)
         self._tmp2 = np.zeros_like(self.conc)
         self._tmp3 = np.zeros_like(self.conc)
@@ -547,7 +617,42 @@ class YJunctionFluidicsPDE:
         _flood(0, n - 1, 1)           # Top PDMS elastomer
         _flood(n // 2, 0, 2)          # Left PDMS Y-apex wedge
         _flood(n - 1, n - 1, 3)       # Bottom PDMS elastomer
+        # Air that touches its wall only between two grid points belongs to that wall too
+        loose = solid & (labels == 0)
+        if loose.any():
+            j, i = ndi.distance_transform_edt(labels == 0, return_indices=True)[1]
+            labels[loose] = labels[j[loose], i[loose]]
         return labels
+
+    def follow_bubbles(self) -> None:
+        """Take over the present outline of the trapped air: walls, flow and dye.
+
+        Grid cells that the air leaves are filled by the medium around them, those it
+        enters give their dye to their neighbours, so no dye appears or gets lost.
+        """
+        self.sdf = self.geom.sdf_array(self.gx_world, self.gy_world)
+        fluid = self.sdf > 0.0
+        changed = np.argwhere(fluid != self.fluid)
+        if not len(changed):
+            return
+        n = self.grid_n
+        for j, i in changed:
+            near = [(a, b) for a in range(max(0, j - 1), min(n, j + 2))
+                    for b in range(max(0, i - 1), min(n, i + 2))
+                    if (a, b) != (j, i) and fluid[a, b] and self.fluid[a, b]]
+            for field in (self.conc, self.creeping, self.bound):
+                if fluid[j, i] and near:
+                    share = sum(field[p] for p in near) / (len(near) + 1)
+                    for p in near:
+                        field[p] *= len(near) / (len(near) + 1)
+                    field[j, i] = share
+                elif near:
+                    for p in near:
+                        field[p] += field[j, i] / len(near)
+                    field[j, i] = 0.0
+        self.fluid = fluid
+        self.u_top, self.v_top, self.u_bot, self.v_bot = self._solve_velocity_basis()
+        self._update_velocity()
 
     def _solve_velocity_basis(
         self,
@@ -563,99 +668,67 @@ class YJunctionFluidicsPDE:
         fluid = self.fluid
         islands = self._label_solid_islands()
 
-        # Dirichlet boundary values for psi_top (unit flux from top inlet, 0 from bottom)
-        psi_bc = np.zeros((n, n), dtype=np.float64)
-        is_dirichlet = np.zeros((n, n), dtype=np.bool_)
+        def poiseuille(rows):
+            s = np.linspace(0.0, 1.0, len(rows) + 2)[1:-1]
+            return 3.0 * s * s - 2.0 * s * s * s
 
-        # Solid PDMS walls: top=0, inner wedge=1, bottom=1
-        is_dirichlet[islands == 1] = True
-        psi_bc[islands == 1] = 0.0
-        is_dirichlet[islands == 2] = True
-        psi_bc[islands == 2] = 1.0
-        is_dirichlet[islands == 3] = True
-        psi_bc[islands == 3] = 1.0
-
-        # Left border x=0: top inlet gets Poiseuille P(s) in [0, 1], bottom inlet = 1
+        # Dirichlet values (unit flux from the top inlet, unit flux from the bottom one).
+        # Solid walls carry a constant: the flux that passes between them.
+        psi_bc = np.zeros((2, n, n), dtype=np.float64)
+        fixed = islands > 0
+        psi_bc[0][islands == 2] = 1.0
+        psi_bc[:, islands == 3] = 1.0
         top_js = np.where(self.top_inlet_mask[:, 0])[0]
-        if len(top_js) >= 2:
-            s = np.linspace(0.0, 1.0, len(top_js) + 2)[1:-1]
-            psi_bc[top_js, 0] = 3.0 * s * s - 2.0 * s * s * s
-            is_dirichlet[top_js, 0] = True
         bot_js = np.where(self.bot_inlet_mask[:, 0])[0]
-        if len(bot_js) >= 1:
-            psi_bc[bot_js, 0] = 1.0
-            is_dirichlet[bot_js, 0] = True
-
-        # Right border x=n-1: main channel outlet gets Poiseuille P(s) in [0, 1]
         out_js = np.where(fluid[:, n - 1])[0]
-        if len(out_js) >= 2:
-            s = np.linspace(0.0, 1.0, len(out_js) + 2)[1:-1]
-            psi_bc[out_js, n - 1] = 3.0 * s * s - 2.0 * s * s * s
-            is_dirichlet[out_js, n - 1] = True
+        psi_bc[0, top_js, 0] = poiseuille(top_js)
+        psi_bc[0, bot_js, 0] = 1.0
+        psi_bc[1, bot_js, 0] = poiseuille(bot_js)
+        psi_bc[:, out_js, n - 1] = poiseuille(out_js)
+        fixed[top_js, 0] = fixed[bot_js, 0] = fixed[out_js, n - 1] = True
 
         # Unknown interior fluid nodes
-        unknown = fluid & (~is_dirichlet)
-        idx_map = np.full((n, n), -1, dtype=np.int32)
-        unk_j, unk_i = np.where(unknown)
+        unk_j, unk_i = np.where(fluid & ~fixed)
         n_unk = len(unk_j)
-        idx_map[unk_j, unk_i] = np.arange(n_unk, dtype=np.int32)
+        idx_map = np.full((n + 2, n + 2), -1, dtype=np.int64)
+        idx_map[unk_j + 1, unk_i + 1] = np.arange(n_unk)
+        inside = np.zeros((n + 2, n + 2), dtype=bool)
+        inside[1:-1, 1:-1] = True
+        padded = np.pad(psi_bc, ((0, 0), (1, 1), (1, 1)))
 
         # Smooth Poiseuille vorticity RHS in the main channel (x > x_merge)
         # For P(s) = 3s^2 - 2s^3 with s = (y - y_top) / W,
         # d^2 P / dy^2 = 6(1 - 2s) / W^2  => discrete laplacian = dx^2 * d^2P/dy^2.
+        # A weight of 0.75 gives Poiseuille curvature while preserving strict
+        # monotonicity everywhere near the curved Y-junction.
         w_ch = self.geom.channel_width
-        y_top = self.geom.y_top
-        x_m = self.geom.x_merge
+        blend = np.clip((self.gx_world[unk_j, unk_i] - self.geom.x_merge) / 36.0, 0.0, 1.0)
+        blend = blend * blend * (3.0 - 2.0 * blend)
+        s_y = np.clip((self.gy_world[unk_j, unk_i] - self.geom.y_top) / w_ch, 0.0, 1.0)
+        forcing = -0.75 * blend * (dx * dx) * 6.0 * (1.0 - 2.0 * s_y) / (w_ch * w_ch)
+        rhs = np.stack([forcing, forcing], 1).astype(np.float64)
 
-        rows = []
-        cols = []
+        diag = np.zeros(n_unk)
+        rows, cols = [np.arange(n_unk)], [np.arange(n_unk)]
         vals = []
-        rhs = np.zeros(n_unk, dtype=np.float64)
-
-        for k in range(n_unk):
-            j = int(unk_j[k])
-            i = int(unk_i[k])
-            diag = 0.0
-            b_val = 0.0
-
-            # Subtle parabolic Poiseuille forcing blended smoothly past Y-merge
-            wx = float(self.gx_world[j, i])
-            wy = float(self.gy_world[j, i])
-            if wx > x_m:
-                blend = min(1.0, (wx - x_m) / 36.0)
-                blend = blend * blend * (3.0 - 2.0 * blend)
-                s_y = min(1.0, max(0.0, (wy - y_top) / w_ch))
-                # Discrete laplacian = sum(nb) - 4*center = dx^2 * lap(psi)
-                # Using 0.75 weight gives crisp Poiseuille curvature while preserving
-                # strict monotonicity everywhere near the curved Y-junction.
-                b_val += -0.75 * blend * (dx * dx) * 6.0 * (1.0 - 2.0 * s_y) / (w_ch * w_ch)
-
-            for nj, ni in ((j - 1, i), (j + 1, i), (j, i - 1), (j, i + 1)):
-                if nj < 0 or nj >= n or ni < 0 or ni >= n:
-                    continue
-                diag += 1.0
-                nb_idx = int(idx_map[nj, ni])
-                if nb_idx >= 0:
-                    rows.append(k)
-                    cols.append(nb_idx)
-                    vals.append(-1.0)
-                else:
-                    b_val += psi_bc[nj, ni]
-
-            rows.append(k)
-            cols.append(k)
-            vals.append(diag)
-            rhs[k] = b_val
-
-        A = sp.csr_matrix((vals, (rows, cols)), shape=(n_unk, n_unk))
-        sol = spla.spsolve(A, rhs)
-
-        psi_top = psi_bc.copy()
-        psi_top[unk_j, unk_i] = sol
-
-        # Exact vertical reflection gives psi_bot (unit flux from bottom inlet, 0 from top):
-        # top PDMS=0, wedge=0, bottom PDMS=1, bottom inlet P(s) in [0,1], outlet P(s) in [0,1].
-        psi_bot = 1.0 - psi_top[::-1, :]
+        for dj, di in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            jj, ii = unk_j + 1 + dj, unk_i + 1 + di
+            there = inside[jj, ii]
+            diag += there
+            nb = idx_map[jj, ii]
+            free = nb >= 0
+            rows.append(np.flatnonzero(free))
+            cols.append(nb[free])
+            vals.append(np.full(int(free.sum()), -1.0))
+            known = there & ~free
+            rhs[known] += padded[:, jj[known], ii[known]].T
+        vals.insert(0, diag)
+        A = sp.csc_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+                          shape=(n_unk, n_unk))
+        sol = spla.splu(A).solve(rhs)
+        psi_top, psi_bot = psi_bc[0].copy(), psi_bc[1].copy()
+        psi_top[unk_j, unk_i] = sol[:, 0]
+        psi_bot[unk_j, unk_i] = sol[:, 1]
 
         # Compute exact divergence-free velocities: u = +d(psi)/dy, v = -d(psi)/dx
         # Normalize so mean velocity in main channel for unit Q equals velocity_scale.
@@ -689,11 +762,17 @@ class YJunctionFluidicsPDE:
             self._update_velocity()
 
     def _update_velocity(self) -> None:
-        """Live velocity field by exact Stokes linear superposition."""
-        ripple = [
-            1.0 + PULSE_DEPTH * math.sin(2.0 * math.pi * self.time / period + phase)
-            for period, phase in zip(PULSE_PERIOD_S, (0.4, 2.1))
-        ]
+        """Live velocity field by exact Stokes linear superposition.
+
+        The two pumps pulse independently, so the interface between the streams sways by a
+        few microns and carries the waves downstream: a slow one for each turn of the lead
+        screw and a short one from the gear.
+        """
+        ripple = []
+        for depth, period, phase in zip(PULSE_DEPTH, PULSE_PERIOD_S, (0.4, 2.1)):
+            turn = 2.0 * math.pi * self.time / period + phase
+            ripple.append(1.0 + depth * (math.sin(turn) + 0.75 * math.sin(3.1 * turn + 1.0)
+                                         + 0.6 * math.sin(0.231 * turn)))
         qt = np.float32(self.flow_top * ripple[0])
         qb = np.float32(self.flow_bot * ripple[1])
         np.multiply(self.u_top, qt, out=self.u)
@@ -730,6 +809,7 @@ class YJunctionFluidicsPDE:
             | (self.gx_world >= self.geom.x_merge) & (self.gy_world >= y_split)
         )
         self.conc[bottom_half] = 1.0
+        self.creeping[:] = self.conc
         for _ in range(n_steps):
             self.step(dt=dt, diffusion_scale=1.0)
         self.bound[:] = 0.8 * self.conc
@@ -739,27 +819,33 @@ class YJunctionFluidicsPDE:
         dt = float(dt)
         if dt <= 0.0:
             return
-        settled = self.flow_top == self.q_top and self.flow_bot == self.q_bot
-        n = 1 if settled else max(1, int(math.ceil(dt / 0.34)))
+        n = max(1, int(math.ceil(dt / 0.34)))      # resolves pump pulses and flow changes
         for _ in range(n):
             self._advance_flow(dt / n)
-            self._transport(dt / n, diffusion_scale)
+            self._transport(self.conc, 1.0, dt / n, diffusion_scale)
+            # Near floor and roof the medium creeps and dye has more time to cross the
+            # interface, so the mixing zone is wider there ("butterfly effect"). This
+            # layer follows the middle one, which sees it only as a correction.
+            self._transport(self.creeping, CREEP, dt / n, 1.6 * diffusion_scale)
+            join = 1.0 - math.exp(-dt / n / CREEP_MIX_S)
+            self.creeping += np.float32(join) * (self.conc - self.creeping)
         # Binding is slow; released dye leaves more slowly than it came
         rate = np.where(self.conc > self.bound, 1.0 / BIND_S, 1.0 / RELEASE_S)
         self.bound += ((self.conc - self.bound) * (1.0 - np.exp(-dt * rate))).astype(np.float32)
 
-    def _transport(self, dt: float, diffusion_scale: float) -> None:
+    def _transport(self, conc: np.ndarray, pace: float, dt: float, diffusion_scale: float) -> None:
+        """Move and spread the dye ``conc`` in a layer that flows at ``pace`` times the mean."""
         q_tot = self.flow_top + self.flow_bot
 
         # 1. Advection (only when at least one pump is running)
         if q_tot > 1e-6:
             # Semi-Lagrangian BFECC is unconditionally stable; substep at CFL<=4.5
             max_u = max(float(np.abs(self._u_grid).max()), float(np.abs(self._v_grid).max()), 1e-6)
-            n_adv = max(1, min(8, int(math.ceil(max_u * dt / 4.5))))
-            dt_adv = dt / n_adv
+            n_adv = max(1, min(8, int(math.ceil(pace * max_u * dt / 4.5))))
+            dt_adv = pace * dt / n_adv
             for _ in range(n_adv):
                 _step_advect_bfecc(
-                    self.conc,
+                    conc,
                     self._tmp1,
                     self._tmp2,
                     self._tmp3,
@@ -781,7 +867,7 @@ class YJunctionFluidicsPDE:
             n_diff = max(1, int(math.ceil(alpha_tot / 0.20)))
             alpha = alpha_tot / n_diff
             _diffuse_neumann(
-                self.conc,
+                conc,
                 self._tmp1,
                 self.fluid,
                 self.top_inlet_mask,
@@ -792,26 +878,23 @@ class YJunctionFluidicsPDE:
                 self.flow_bot,
             )
 
-    def camera_maps(self) -> tuple[np.ndarray, np.ndarray]:
-        """Depth-averaged free dye as a camera sees it, and bound dye, both on the grid.
+    def camera_maps(self, cells=None) -> tuple[np.ndarray, np.ndarray]:
+        """Free dye summed over the depth, as a camera sees it, and bound dye, on the grid.
 
-        The grid resolves the mid-plane. Near floor and roof the medium creeps, dye has
-        more time to cross the interface there, and the mixing zone gets wider downstream
-        ("butterfly effect"). The camera adds up all depths, so a share of the image is a
-        blurred copy. Values are continued into the PDMS so that the wall itself, not the
-        coarse grid, limits the dye in the image.
+        ``cells`` is an optional array (x, y, radius) of bodies on the floor. The lower
+        layers of the medium part around them, so a front that passes close by is bent.
+        Values are continued into the PDMS so that the wall itself, not the coarse grid,
+        limits the dye in the image.
         """
+        column = self.conc + CREEP_SHARE * (self.creeping - self.conc)
+        # Dye that stands in the light bleaches; the stream brings fresh dye all the time
+        speed = np.hypot(self.u, self.v)
+        column *= 1.0 - BLEACH * np.exp(-speed / 22.0)
         fluid = self.fluid.astype(np.float32)
-        free = self._spread(self.conc, fluid, 1.4)
-        inside = np.where(self.fluid, self.conc, free)
-        creeping = self._spread(self.conc, fluid, 2.6)
-        run = np.clip((self.gx_world - self.geom.x_nose) / 260.0, 0.0, 1.0) ** (1.0 / 3.0)
-        q = self.flow_top + self.flow_bot
-        share = (0.42 * q / (q + 1.0)) * run
-        return (
-            (inside + share * (creeping - inside)).astype(np.float32),
-            self._spread(self.bound, fluid, 1.6),
-        )
+        column = np.where(self.fluid, column, self._spread(column, fluid, 1.4)).astype(np.float32)
+        if cells is not None and len(cells):
+            column = _bend_around(column, np.asarray(cells, np.float64), self.dx)
+        return column, self._spread(self.bound, fluid, 1.6)
 
     @staticmethod
     def _spread(field: np.ndarray, fluid: np.ndarray, sigma: float) -> np.ndarray:
