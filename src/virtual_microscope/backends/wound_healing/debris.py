@@ -56,10 +56,10 @@ def _lumps(rng, intact: bool) -> np.ndarray:
 
     Columns: angle, distance and size (relative to the radius), optical path, highlight.
     """
-    n = int(rng.integers(6, 14))
+    n = int(rng.integers(12, 30))
     grains = np.column_stack([
-        rng.uniform(0.0, 2.0 * math.pi, n), 0.85 * np.sqrt(rng.uniform(0.0, 1.0, n)),
-        rng.uniform(0.08, 0.22, n), rng.uniform(0.10, 0.45, n), rng.uniform(0.0, 0.12, n)])
+        rng.uniform(0.0, 2.0 * math.pi, n), 0.88 * np.sqrt(rng.uniform(0.0, 1.0, n)),
+        np.clip(rng.lognormal(math.log(0.075), 0.55, n), 0.03, 0.34), rng.uniform(-0.12, 0.34, n), rng.uniform(0.0, 0.12, n)])
     m = int(rng.integers(1, 6)) if intact else int(rng.integers(0, 3))
     side = rng.uniform(0.0, 2.0 * math.pi)              # blebs prefer one side
     blebs = np.column_stack([

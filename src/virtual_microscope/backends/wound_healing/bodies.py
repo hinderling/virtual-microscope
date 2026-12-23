@@ -20,8 +20,6 @@ Lengths are world px (1 um), times are simulation steps, velocities px / step.
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 from numba import njit
 

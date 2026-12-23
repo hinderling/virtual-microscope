@@ -617,7 +617,11 @@ class Scene:
         bright = g[..., 5]
         cols = np.stack([VESICLE_OPD * amp * (1.0 + 0.8 * bright), 0.06 * amp, 0.55 * amp * bright], -1)
         own = np.broadcast_to(np.arange(len(self.ids))[:, None], x.shape)
-        return self._dots(x, y, rad, rad * (0.55 + 0.45 * bright), ang * 2.3 + w[..., 2], cols, np.clip(0.25 + 0.3 * off, 0.0, 1.0), own)
+        # Every third one is a mitochondrion: a short thread, mostly pointing away from the nucleus
+        thread = (np.arange(N_VES) % 3 == 0) * (1.0 - bright)
+        long, slim = rad * (1.0 + 1.3 * thread), rad * (0.55 + 0.45 * bright) * (1.0 - 0.25 * thread)
+        turn = np.where(thread > 0.0, ang + 0.7 * w[..., 2], ang * 2.3 + w[..., 2])
+        return self._dots(x, y, long, slim, turn, cols, np.clip(0.25 + 0.3 * off, 0.0, 1.0), own)
 
 
 # ── Image formation ──────────────────────────────────────────────────────────

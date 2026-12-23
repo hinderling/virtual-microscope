@@ -88,7 +88,7 @@ SPIN_SD, SPIN_TAU = 0.010, 25.0
 DRIFT_SD, DRIFT_TAU = 0.06, 60.0
 
 N_NUCL = 5            # nucleoli per nucleus, at most
-N_VES = 34            # vesicles and droplets that are drawn one by one, per cell
+N_VES = 42            # vesicles and droplets that are drawn one by one, per cell
 N_DIR = 32            # directions in which outlines are sampled
 OUTLINE_TAU = 3.0     # organelles follow a moving outline with this delay
 
@@ -555,16 +555,17 @@ class Sheet:
                 out[k, a] = m[k] * (0.5 * (pos[j] - pos[i]) + gap * turn(self.axis[i]))
         return out
 
-    def footprint(self, ids, h: int, w: int) -> np.ndarray:
-        """World map of the outlines of the given cells."""
-        ridge = np.zeros_like(self.S)
+    def footprint(self, ids, h: int, w: int) -> tuple[np.ndarray, np.ndarray]:
+        """World maps of the outlines of the given cells and of the area they cover."""
+        ridge, body = np.zeros_like(self.S), np.zeros_like(self.S)
         for c in ids:
             a0, a1, b0, b1 = self.box[c]
             f = self.phi[c, b0:b1, a0:a1]
             i, j = self.org[c]
             ridge[j + b0:j + b1, i + a0:i + a1] += 2.0 * f * (1.0 - f)
+            body[j + b0:j + b1, i + a0:i + a1] += f
         rows, cols = self._world_slices()
-        return cv2.resize(ridge[rows, cols], (w, h), interpolation=cv2.INTER_LINEAR)
+        return tuple(cv2.resize(m[rows, cols], (w, h), interpolation=cv2.INTER_LINEAR) for m in (ridge, body))
 
     def coverage_at(self, x, y) -> np.ndarray:
         i = np.clip(np.rint((np.asarray(x) + self.pad) / GRID).astype(int), 0, self.gnx - 1)
@@ -988,14 +989,17 @@ class Sheet:
         b = self.box[ids]
         x0, x1 = ((self.org[ids, 0] + b[:, k]) * GRID - self.pad for k in (0, 1))
         y0, y1 = ((self.org[ids, 1] + b[:, k]) * GRID - self.pad for k in (2, 3))
-        hidden = (x1 < -4.0) | (x0 > self.width + 4.0) | (y1 < -4.0) | (y0 > self.height + 4.0)
+        far = 12.0                          # borders with cells in view must not show it either
+        hidden = (x1 < -far) | (x0 > self.width + far) | (y1 < -far) | (y0 > self.height + far)
         for i in ids[hidden & (self.strain[ids] > 1.45) & (self.mit[ids] < 0.0)][:4]:
             j = self._split(int(i), 0.5 * math.atan2(2.0 * self.xy[i], self.xx[i] - self.yy[i]))
             self.sister[i] = self.sister[j] = -1
             for n in (i, j):
                 self.mit[n], self.age[n], self.since[n] = -1.0, 2.0 * GROWTH_DUR, 1e3
                 self.x[n], self.y[n] = self._measured[n, 0] - self.pad, self._measured[n, 1] - self.pad
+                rank = self.look[n, 4]
                 self._appearance(int(n))
+                self.look[n, 4] = rank
         gone = ids[(self.area[ids] < 0.04 * math.pi * self.r_mean ** 2) & (self.leave[ids] < 0.0)]
         self.kill(gone)
 

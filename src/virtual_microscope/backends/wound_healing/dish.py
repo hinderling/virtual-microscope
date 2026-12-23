@@ -22,13 +22,14 @@ from virtual_microscope.backends.cleavage_furrow.tissue import _sway
 from virtual_microscope.backends.wound_healing import debris as db
 
 KNOT = 9.0           # spacing of the points that describe a groove (px)
+CHATTER = 0.45       # ... and of those that describe its fine irregularity
 MARGIN = 60.0
 FILM_OPD = 0.045
 UNDER_CELLS = 0.45   # visibility of grooves below cells
 
 
 @njit(cache=True, fastmath=True, nogil=True)
-def _grooves(out, across, amp, width, ox, oy, scale, y0):
+def _grooves(out, across, amp, width, rag, ox, oy, scale, y0):
     """Fine furrows with a raised lip that run along the rows' normal; ``across[k, m]`` is their x at knot m."""
     H, W = out.shape
     n_knots = across.shape[1]
@@ -39,18 +40,22 @@ def _grooves(out, across, amp, width, ox, oy, scale, y0):
             continue
         t -= m
         t = t * t * (3.0 - 2.0 * t)
-        s = (y + 0.5) / scale + oy
+        s = ((y + 0.5) / scale + oy) / CHATTER + 64.0
+        q = int(s)
+        s -= q
         for k in range(across.shape[0]):
             a = amp[k, m] + t * (amp[k, m + 1] - amp[k, m])
             if a < 0.002:
                 continue
             # Chatter of the tip: the furrow is ragged on a fine scale
-            u, v = math.sin((0.9 + 0.13 * k) * s + 5.0 * k), math.sin((2.3 + 0.21 * k) * s + 2.0 * k)
-            w = math.sin((5.1 + 0.17 * k) * s + 3.0 * k)
-            a *= max(0.70 + 0.35 * u * v + 0.25 * w, 0.0)
-            c = ((across[k, m] + t * (across[k, m + 1] - across[k, m])) + 0.16 * u + 0.12 * v * w - ox) * scale
-            h = max(width[k] * (1.0 + 0.25 * v) * scale, 0.7)
-            a *= width[k] * scale / h
+            n = q + 331 * k
+            n0, n1 = n % rag.shape[1], (n + 1) % rag.shape[1]
+            u = (1.0 - s) * rag[0, n0] + s * rag[0, n1]
+            v = (1.0 - s) * rag[1, n0] + s * rag[1, n1]
+            w = (1.0 - s) * rag[2, n0] + s * rag[2, n1]
+            a *= min(max(0.72 + 0.42 * u, 0.0), 1.8)
+            c = ((across[k, m] + t * (across[k, m + 1] - across[k, m])) + 0.22 * v - ox) * scale
+            h = max(width[k] * (1.0 + 0.30 * w) * scale, 0.7)
             for x in range(max(0, int(c - 3.5 * h)), min(W, int(c + 4.5 * h) + 2)):
                 u = (x + 0.5 - c) / h
                 out[y, x] += a * (0.55 * math.exp(-(u - 1.5) ** 2) - math.exp(-u * u))
@@ -81,6 +86,9 @@ class Dish:
         self.film: np.ndarray | None = None
         self.across = self.amp = np.zeros((0, 2))
         self.groove_width = np.zeros(0)
+        rag = [sum(cv2.GaussianBlur(rng.standard_normal((1, 4096)), (0, 0), sigmaX=q, sigmaY=1e-6) * q ** 0.7 for q in (1.1, 3.5, 12.0))
+               for _ in range(3)]
+        self.rag = np.vstack([t / t.std() for t in rag])
         self.y0, self.flip = 0.0, False
 
     # ── Scratching ──
@@ -122,6 +130,17 @@ class Dish:
         inside = np.minimum(0.5 * wide - abs((yy if self.flip else xx) - c), 14.0) / 14.0
         self.film = cv2.GaussianBlur((film * np.clip(inside, 0.0, 1.0)).astype(np.float32), (0, 0), 0.7)
 
+    def burn(self, footprint: np.ndarray, body: np.ndarray, cut: np.ndarray) -> None:
+        """What lysed cells leave on the plastic: patches of matrix, feet of former borders, dried drops."""
+        grain, slow = self.rng.standard_normal((2, *footprint.shape), dtype=np.float32)
+        grain = cv2.GaussianBlur(grain, (0, 0), 1.3) / 0.217
+        slow = cv2.GaussianBlur(slow, (0, 0), 9.0) / 0.0313
+        patch = np.clip(0.45 + 0.45 * slow, 0.0, 1.5)
+        film = patch * np.clip(0.35 + 0.40 * grain, 0.0, 2.0) + 1.1 * footprint * np.clip(0.7 + 0.6 * slow, 0.0, 1.5)
+        area = np.clip(np.maximum(body, cut.astype(np.float32)), 0.0, 1.0)
+        film = cv2.GaussianBlur((film * area).astype(np.float32), (0, 0), 0.7)
+        self.film = film if self.film is None else np.maximum(self.film, film)
+
     # ── Time ──
 
     def step(self, dt: float, flow: float, sheet) -> None:
@@ -156,7 +175,7 @@ class Dish:
                 film = cv2.warpAffine(self.film, m, (W, H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
                 out[0] += np.float32(FILM_OPD) * film * (np.float32(1.0) - covered)
             lines = np.zeros((W, H) if self.flip else (H, W), np.float32)
-            _grooves(lines, self.across, self.amp, self.groove_width, *((oy, ox) if self.flip else (ox, oy)), scale, self.y0)
+            _grooves(lines, self.across, self.amp, self.groove_width, self.rag, *((oy, ox) if self.flip else (ox, oy)), scale, self.y0)
             lines = lines.T if self.flip else lines
             out[0] += lines if covered is None else lines * (np.float32(1.0) - np.float32(1.0 - UNDER_CELLS) * covered)
         i = np.flatnonzero((self.x > ox - 25) & (self.x < ox + W / scale + 25) & (self.y > oy - 25) & (self.y < oy + H / scale + 25))

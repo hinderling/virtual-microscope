@@ -409,7 +409,7 @@ class WoundHealingSim(DynamicVoronoiSim):
         zone = max(0.8 * jagged * math.sqrt(self.width * self.height / max(int(self.alive[:n].sum()), 1)), 1e-6)
         dead = self.alive[:n] & (self._wound_rng.random(n) < np.clip(0.5 - 0.5 * dist / zone, 0.0, 1.0))
         sites = self.centers[:n][dead].copy()
-        foot = self._sheet.footprint(self._cell_slot[dead], self.height, self.width)
+        foot, _ = self._sheet.footprint(self._cell_slot[dead], self.height, self.width)
         res = self._open_wound(dead, None, (shape, center, size), area, append=False)
         if shape != "circle":
             self._dish.scratch(center, size, foot)
@@ -436,6 +436,7 @@ class WoundHealingSim(DynamicVoronoiSim):
         ys, xs = np.nonzero(mask)
         region = ("mask", (float(xs.mean()), float(ys.mean())), (float(np.ptp(xs) + 1), float(np.ptp(ys) + 1)))
         centers = [tuple(map(float, c)) for c in self.centers[:n][dead]]
+        self._dish.burn(*self._sheet.footprint(self._cell_slot[dead], self.height, self.width), mask)
         res = self._open_wound(dead, mask, region, mask.copy(), append)
         return {**res, "ablation_mask_area": int(mask.sum()), "ablated_centers": centers}
 
