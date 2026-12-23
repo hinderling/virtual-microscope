@@ -697,7 +697,7 @@ def _fucci_views(sim) -> tuple[np.ndarray, np.ndarray]:
 
 
 def movie_fucci(seed: int = 0) -> list[np.ndarray]:
-    """A crowded FUCCI culture: phase contrast -> four colours at 20x -> 10x with a drug pulse and recovery."""
+    """A crowded FUCCI culture at 20x: phase contrast -> four colours -> drug pulse -> wash and regrowth."""
     from virtual_microscope.backends.fucci import create_sim
 
     stop_realtime_engine()
@@ -709,17 +709,15 @@ def movie_fucci(seed: int = 0) -> list[np.ndarray]:
         sim.step(dt=1.0)
 
     frames: list[np.ndarray] = []
-    for i in range(108):
-        # 0-55: 20x, cells crawl, round up and divide; 56-73: 10x with Drug; 74-107: Wash and regrowth
-        far = i >= 56
-        sim.current_objectiv = 10 if far else 20
-        if i == 56:
+    sim.current_objectiv = 20
+    for i in range(120):
+        if i == 60:
             sim.state_devices["Perfusion"] = {"state": "4", "label": "Drug"}
-        elif i == 74:
+        elif i == 88:
             sim.state_devices["Perfusion"] = {"state": "6", "label": "Wash"}
-        sim.step(dt=1.0 if far else 0.4)
+        sim.step(dt=0.4 if i < 60 else 0.6)
         phase, dyes = _fucci_views(sim)
-        frames.append(crossfade(phase, dyes, 1.0 if far else smoothstep(12, 26, i)))
+        frames.append(crossfade(phase, dyes, smoothstep(14, 28, i)))
     return frames
 
 

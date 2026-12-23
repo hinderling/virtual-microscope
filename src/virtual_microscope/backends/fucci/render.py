@@ -162,14 +162,15 @@ class View:
         flat = 1.0 - c.rnd[cell]
         # The second lobe already has the shape of the sister
         shape = np.where((side > 0) & (c.twin[cell] >= 0), c.twin[cell], cell)
+        fade = ramp(0.02, 0.35, c.here[cell])            # what is left of a dying cell thins out
         lob = self._lobes()[shape] * (1.0 - 0.6 * c.rnd[cell])[:, None]
         nuc = shape
         seen = self._seen(x, y, 1.62 * R + 2.0)
         rows = {"cell": cell, "x": x, "y": y, "R": R, "e1": c.e1[cell] * flat, "e2": c.e2[cell] * flat, "lob": lob,
-                "gain": 1.0 + 7.0 * c.rnd[cell], "pinch": c.pinch[cell], "rnd": c.rnd[cell], "off": c.tex[shape],
+                "gain": 1.0 + 7.0 * c.rnd[cell], "pinch": c.pinch[cell], "rnd": c.rnd[cell] * fade, "off": c.tex[shape],
                 "wob": 0.20 + (0.40 + 0.55 * ramp(0.02, 0.16, c.press[cell])) * flat, "nx": (c.wx[nuc] - x + 0.5 * c.W) % c.W - 0.5 * c.W,
                 "ny": (c.wy[nuc] - y + 0.5 * c.H) % c.H - 0.5 * c.H, "rn": np.sqrt(np.maximum(c.narea[nuc], 60.0) / math.pi),
-                "tone": 0.80 + 0.40 * ((c.id[cell] * 0.618) % 1.0)}
+                "tone": fade * (0.80 + 0.40 * ((c.id[cell] * 0.618) % 1.0))}
         rows = {q: v[seen] for q, v in rows.items()}
         h, w = self.h // shrink, self.w // shrink
         depth, gap, own = np.empty((h, w), F32), np.empty((h, w), F32), np.empty((h, w), np.int32)
