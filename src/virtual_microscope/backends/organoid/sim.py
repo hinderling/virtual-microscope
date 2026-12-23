@@ -35,10 +35,11 @@ from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 from . import render as rd
 from . import tissue as ts
-from .tissue import Organoids, chromatin_level, nucleus_axes, smooth01
+from .tissue import Organoids, across, chromatin_level, nucleus_axes, smooth01
 
-# objective -> (axial half width of the optical section, blur per um of defocus in transmitted light)
-OPTICS = {10: (2.6, 0.13), 20: (1.7, 0.17), 40: (0.95, 0.25), 100: (0.65, 0.36)}
+# objective -> (axial half width of the optical section, blur per um of defocus in transmitted light,
+# width of the smallest visible spot), um
+OPTICS = {10: (2.6, 0.13, 0.42), 20: (1.7, 0.17, 0.26), 40: (0.95, 0.25, 0.17), 100: (0.65, 0.36, 0.11)}
 GEL_PERIOD = 1500.0            # the gel around the organoids repeats after this distance (um)
 
 
@@ -136,6 +137,7 @@ class OrganoidSim(SimBase):
         rng = np.random.default_rng([self._seed, 78])
         self._cyto = rd.cytoplasm_tile(rng), rd.cytoplasm_tile(rng)
         self._chromatin = rd.chromatin_volume(rng)
+        self._vesicles = rd.vesicle_tile(np.random.default_rng([self._seed, 79]))
         self._grain = cv2.GaussianBlur(np.tile(rng.normal(0, 1, (256, 256)).astype(np.float32), (3, 3)),
                                        (0, 0), 2.2)[256:512, 256:512]
         self._grain = np.tile(self._grain / self._grain.std(), (4, 4))       # periodic, no wrapping needed
@@ -180,7 +182,7 @@ class OrganoidSim(SimBase):
         return (b.x0, b.y0, ppu, int(round(out_h * ppu / full)), int(round(out_w * ppu / full)),
                 float(self.focal_plane - self.tissue_z) + self._sag, full)
 
-    def _optics(self) -> tuple[float, float]:
+    def _optics(self) -> tuple[float, float, float]:
         return OPTICS.get(int(self.current_objectiv), OPTICS[20])
 
     def _cached(self, name: str, make, view=None):
@@ -219,13 +221,11 @@ class OrganoidSim(SimBase):
         # sisters start as one cell: together they weigh as much as their mother
         weight = f["mass"] * np.where(pair >= 0, 0.5 + 0.5 * cut, 1.0)
         nrm = f["nrm"]
-        # two directions within the sheet, turning smoothly with the cell axis
-        ref = np.where(np.abs(nrm[:, 2:3]) < 0.8, np.array([[0.0, 0.0, 1.0]]), np.array([[1.0, 0.0, 0.0]]))
-        t1 = np.cross(nrm, ref)
-        t1 /= np.sqrt((t1 * t1).sum(1, keepdims=True)) + 1e-9
-        t2 = np.cross(nrm, t1)
+        t1, t2 = across(nrm)
         s = dict(f, n=n, ball=ball, pair=pair, cut=cut, weight=weight, t1=t1, t2=t2,
-                 nuc=nucleus_axes(f["h"], f["c"], f["d"], f["rnd"]), uid=i["uid"], tag=i["tag"], org=i["org"])
+                 nuc=nucleus_axes(f["h"], f["c"], f["d"], f["rnd"]), uid=i["uid"], sis=i["sis"], tag=i["tag"],
+                 org=i["org"])
+        s["geo"] = rd.pack_cells(s)
         s["chromatin"] = self._chromatin_bodies(s)
         return s
 
@@ -242,21 +242,25 @@ class OrganoidSim(SimBase):
         plate = np.where(busy, smooth01((mit - 1.5) / (ts.T_PLATE - 1.5))
                          * (1.0 - smooth01((mit - ts.T_CUT + 4.0) / (ts.T_END - ts.T_CUT + 4.0))), 0.0)
         split = np.where(busy & (mit >= ts.T_ANA), smooth01((mit - ts.T_ANA) / 6.0), 0.0)
-        half = np.where(busy & (mit >= ts.T_ANA), 1.0, 0.0)
+        # both halves start as the one plate they were, and get their own shape while they part
+        half = np.where(busy & (mit >= ts.T_ANA), smooth01((mit - ts.T_ANA) / 2.2), 0.0)
+        light = np.where(busy & (mit >= ts.T_ANA), 0.58 + 0.42 * half, 1.0)
         ax = s["nuc"][live]
-        thin = 1.35 - half * (0.65 - 0.35 * split)
+        thin = 1.35 - 0.65 * half + 0.35 * split
         goal = np.stack([np.full(m, 3.7) - 0.7 * split, thin, np.full(m, 3.6) - 0.8 * split], 1)
         ax = ax + plate[:, None] * (goal - ax)
         spin = s["axm"][live] - nrm * (s["axm"][live] * nrm).sum(1, keepdims=True)
         w = plate[:, None]
-        e1 = (1 - w) * s["t1"][live] + w * np.sign((spin * s["t1"][live]).sum(1, keepdims=True) + 1e-9) * spin
+        # the spindle axis was chosen on the side of t1; the younger sister looks the other way
+        side = np.where(s["uid"][live] > s["sis"][live], np.where(s["sis"][live] >= 0, -1.0, 1.0), 1.0)[:, None]
+        e1 = (1 - w) * s["t1"][live] + w * side * spin
         e1 -= nrm * (e1 * nrm).sum(1, keepdims=True)
         e1 /= np.sqrt((e1 * e1).sum(1, keepdims=True)) + 1e-9
         fr = np.stack([nrm, e1, np.cross(nrm, e1)], 1)
         cen = s["pos"][live] + nrm * s["sn"][live, None] + s["axm"][live] * (0.6 * half * plate + 1.6 * split * plate)[:, None]
         cond = np.where(busy, smooth01(mit / 4.0) * (1.0 - smooth01((mit - ts.T_CUT + 3.0) / (ts.T_END - ts.T_CUT))), 0.0)
         amp = chromatin_level(s["clk"][live], s["pan"][live], rnd)
-        amp = amp * (1 - cond) + 1.75 * cond
+        amp = (amp * (1 - cond) + 1.75 * cond) * light
         wob = s["wob"][live]
 
         # dead cells: the nucleus shrinks, gets bright and smooth, and falls apart
@@ -270,10 +274,7 @@ class OrganoidSim(SimBase):
             fade = np.clip(q["mass"][dead], 0, 1) * q["dna"][dead] * np.exp(-age / 260.0)
             shrink = smooth01(age / 14.0)
             nd = q["nrm"][dead]
-            ref = np.where(np.abs(nd[:, 2:3]) < 0.8, np.array([[0.0, 0.0, 1.0]]), np.array([[1.0, 0.0, 0.0]]))
-            d1 = np.cross(nd, ref)
-            d1 /= np.sqrt((d1 * d1).sum(1, keepdims=True)) + 1e-9
-            d2 = np.cross(nd, d1)
+            d1, d2 = across(nd)
             frd = np.stack([nd, d1, d2], 1)
             for part in range(3):
                 g = 2 * np.pi * (part / 3.0 + q["rnd"][dead, 6]) + q["spin"][dead]
@@ -314,121 +315,153 @@ class OrganoidSim(SimBase):
     # ── the focal plane ───────────────────────────────────────────────────
 
     def _section(self, view):
+        """Which cells meet the focal plane where, on a grid coarser than the image."""
         def make():
             x0, y0, ppu, h, w, z, _ = view
             s = self._scene()
-            id1, id2, id3 = (np.empty((h, w), np.int32) for _ in range(3))
-            sa, sb, w0 = (np.empty((h, w), np.float32) for _ in range(3))
+            res = max(0.5, 0.5 * ppu)
+            hh, ww = int(math.ceil(h / ppu * res)), int(math.ceil(w / ppu * res))
+            ids, surf = np.empty((hh, ww, rd.NEAR), np.int32), np.empty((hh, ww, 4), np.float32)
             # contacts are pulled about by the cytoskeleton: displace them by about half a um
             shift = 9.0 * math.sin(0.02 * self._time) + 1.7 * z
-            wx, wy = (0.42 * self._sample_grain(x0 + a, y0 + b, ppu, h, w, 0.95).astype(np.float32)
-                      + 0.8 * self._sample_grain(x0 + b, y0 + a, ppu, h, w, 0.32).astype(np.float32)
-                      for a, b in ((shift, 31.0), (57.0, -shift)))
-            rd.section(s["n"], s["pos"], s["nrm"], s["d"], s["h"], s["mass"], s["weight"], s["sn"], s["ball"], s["pair"],
-                       x0, y0, z, ppu, wx, wy, id1, id2, id3, sa, sb, w0)
-            return wx, wy, id1, id2, id3, sa, sb, w0
+            warp = cv2.merge([0.42 * self._sample_grain(x0 + a, y0 + b, res, hh, ww, 0.95)
+                              + 0.8 * self._sample_grain(x0 + b, y0 + a, res, hh, ww, 0.32)
+                              for a, b in ((shift, 31.0), (57.0, -shift))])
+            rd.section(s["n"], s["geo"], s["pair"], x0, y0, z, res, warp, ids, surf)
+            return warp, ids, surf, res
         return self._cached("section", make, view)
 
+    def _grid(self, view, res: float) -> tuple[int, int]:
+        """Size of a map of the field with ``res`` pixels per um."""
+        return int(math.ceil(view[3] / view[2] * res)), int(math.ceil(view[4] / view[2] * res))
+
+    def _debris(self) -> dict:
+        """Dead cells in the lumen as they are seen: with age each takes one of several ways."""
+        return self._cached("debris", self._make_debris)
+
+    def _make_debris(self) -> dict:
+        t = self.tissue
+        k = t.nb_
+        b = {key: v[:k] for key, v in t.b.items()}
+        r = b["rnd"]
+        late = smooth01((b["age"] - 12.0) / 70.0)
+        kind = r[:, 5]
+        swollen, ghost, smear = kind < 0.26, (kind >= 0.26) & (kind < 0.44), (kind >= 0.44) & (kind < 0.64)
+        clump = kind >= 0.64
+        size = np.exp(1.1 * (r[:, 0] - 0.5)) * np.select([swollen, ghost, smear], [1.05, 1.35, 0.85], 0.95)
+        out = {
+            "pos": b["pos"], "rad": b["rad"] * (1.0 + late * (size - 1.0)), "mass": b["mass"] * (0.15 + 0.85 * b["out"]),
+            "solid": (0.45 + 0.5 * r[:, 7]) * (1 - late) + late * np.select([swollen, ghost, smear], [0.22, 0.10, 0.45], 1.0),
+            "asp": 1.0 + late * np.where(smear, 1.2 + 1.8 * r[:, 6], 0.25 * r[:, 6]),
+            "glow": np.where(swollen, 0.35 + 0.65 * late, 0.30 * (1 - late)) * b["out"],
+            "rnd": r, "spin": b["spin"], "age": b["age"], "ecad": b["ecad"], "out": b["out"],
+        }
+        # clumps: crumbs of all sizes stick to the remains of a cell
+        c = np.nonzero(clump & (late > 0.02))[0]
+        parts = [out]
+        for g in range(4):
+            e = np.modf(r[c] * (3.7 + 2.3 * g) + 0.31 * g)[0]
+            f = 2 * np.pi * e[:, 0] + b["spin"][c]
+            way = out["rad"][c] * (0.75 + 0.75 * e[:, 1])
+            q = {key: v[c] for key, v in out.items()}
+            q["pos"] = b["pos"][c] + np.stack([way * np.cos(f), way * np.sin(f), way * (e[:, 2] - 0.5)], 1)
+            q["rad"] = late[c] * (0.5 + 2.1 * e[:, 3] ** 2)
+            q["rnd"], q["ecad"] = e, np.zeros(len(c))
+            parts.append(q)
+        return {key: np.concatenate([q[key] for q in parts]) for key in out}
+
     def _fields(self, view):
-        """Optical path, absorption and defocus contrast of everything the light passes."""
+        """Optical path, absorption and contrast of everything the light passes."""
         return self._cached("fields", lambda: self._make_fields(view), view)
 
     def _make_fields(self, view):
         x0, y0, ppu, h, w, z, _ = view
-        s, t = self._scene(), self.tissue
-        depth, blur = self._optics()
-        opd, dark, lens = (np.zeros((h, w), np.float32) for _ in range(3))
+        s = self._scene()
+        depth, blur, _ = self._optics()
         mix = 0.5 + 0.5 * math.sin(0.11 * self._time)
-        sec = self._section(view)
-        rd.shade_wall(opd, dark, *sec, s["pos"], s["nrm"], s["d"], s["h"], s["mass"], s["sn"], s["ball"], s["pair"],
-                      s["cut"], s["gob"], s["rnd"], s["nuc"], s["wob"], x0, y0, z, ppu, *self._cyto,
-                      mix, depth)
-        rd.draw_granules(opd, dark, s["n"], s["pos"], s["nrm"], s["h"], s["sn"], s["d"], s["pan"], s["rnd"],
-                         s["wob"], s["t1"], s["t2"], x0, y0, z, ppu, depth)
+        # in focus: optical path, absorption, contrast in full resolution
+        opd, dark, lens = (np.zeros((h, w), np.float32) for _ in range(3))
+        warp, ids, surf, res = self._section(view)
+        rd.shade_wall(opd, dark, lens, warp, ids, surf, s["geo"], x0, y0, z, ppu, res, *self._cyto, self._vesicles,
+                      mix, 0.07 * self._time, depth)
+        rd.draw_granules(opd, dark, lens, s["n"], s["geo"], x0, y0, z, ppu, depth)
 
-        # all cells above and below, each blurred by its own defocus: coarse grids for wide blurs
-        phase = np.zeros((h, w), np.float32)
-        wide = w / ppu
-        for lo, hi, res in ((0.0, 4.4, min(1.0, ppu)), (4.4, 1e9, 0.5)):
-            hh, ww = int(math.ceil(h / ppu * res)), int(math.ceil(w / ppu * res))
-            a, b, c = (np.zeros((hh, ww), np.float32) for _ in range(3))
-            rd.spread_layers(a, b, c, lo, hi, s["n"], s["pos"], s["nrm"], s["d"], s["h"], s["weight"],
-                             x0, y0, z, res, blur)
-            for full, part in ((phase, a), (dark, 0.0030 * b), (lens, 0.0042 * c)):
-                full += part if part.shape == full.shape else cv2.resize(part, (w, h), interpolation=cv2.INTER_CUBIC)
+        # Everything else is blurred: maps at 1/2 um and 1/4 um per pixel hold it, added up from
+        # coarse to fine.  First the cells: light crosses the whole organoid, not just its section.
+        coarse = [[np.zeros(self._grid(view, q), np.float32) for _ in range(3)] for q in (0.25, 0.5)]
+        opaque = 0.0024 + 0.0064 * s["c"] + 0.0050 * s["pan"]
+        for (lo, hi, q), m in zip(((5.5, 1e9, 0.25), (0.0, 5.5, 0.5)), coarse):
+            rd.spread_layers(*m, lo, hi, s["n"], s["pos"], s["nrm"], s["d"], s["h"], s["weight"], opaque,
+                             x0, y0, z, q, blur)
+        for m in coarse:
+            m[2] *= 0.0075
 
         # shed cells in the lumen and debris in the gel
-        k = t.nb_
-        b = {key: v[:k] for key, v in t.b.items()}
-        g = self._gel_bodies(x0, y0, wide)
-        pos = np.concatenate([b["pos"], g["pos"]])
-        rad = np.concatenate([b["rad"], g["rad"]])
-        mass = np.concatenate([b["mass"] * (0.15 + 0.85 * b["out"]), np.ones(len(g["rad"]))])
-        solid = np.concatenate([0.45 + 0.5 * b["rnd"][:, 7], g["solid"]])
-        rnd = np.concatenate([b["rnd"], g["rnd"]])
-        spin = np.concatenate([b["spin"], g["spin"]])
-        soft = blur * np.abs(pos[:, 2] - z)
-        zero = np.zeros(len(pos))
-        for lo, hi, res in ((0.0, 1.2, ppu), (1.2, 4.0, min(1.0, ppu)), (4.0, 1e9, 0.5)):
-            m = np.nonzero((soft >= lo) & (soft < hi))[0]
-            if not len(m):
+        b, g = self._debris(), self._gel_bodies(x0, y0, w / ppu)
+        one = np.ones(len(g["rad"]))
+        b = {key: np.concatenate([b[key], v]) for key, v in dict(
+            pos=g["pos"], rad=g["rad"], mass=one, solid=g["solid"], rnd=g["rnd"], spin=g["spin"],
+            asp=one + 0.8 * g["rnd"][:, 6] ** 2, glow=np.where(g["rad"] > 3.0, 0.6 * g["rnd"][:, 7] ** 2, 0.0)).items()}
+        soft = blur * np.abs(b["pos"][:, 2] - z)
+        for lo, hi, q, m in ((0.0, 1.1, ppu, (opd, dark, lens)), (1.1, 2.4, min(1.0, ppu), None),
+                             (2.4, 6.0, 0.5, coarse[1]), (6.0, 1e9, 0.25, coarse[0])):
+            k = np.nonzero((soft >= lo) & (soft < hi))[0]
+            if not len(k):
                 continue
-            hh, ww = int(math.ceil(h / ppu * res)), int(math.ceil(w / ppu * res))
-            same = (hh, ww) == (h, w)
-            o1, o2, o3 = (opd, dark, lens) if same else (np.zeros((hh, ww), np.float32) for _ in range(3))
-            rd.draw_bodies(o1, o2, o3, o1, 0, len(m), pos[m], rad[m], mass[m], zero[m], solid[m], rnd[m],
-                           spin[m], x0, y0, z, res, blur, depth, self._cyto[0], 6.0 * mix)
-            if not same:
-                for full, part in ((opd, o1), (dark, o2), (lens, o3)):
-                    full += cv2.resize(part, (w, h), interpolation=cv2.INTER_CUBIC)
+            full = m is not None or q == ppu
+            o = m if m is not None else (opd, dark, lens) if full else [np.zeros(self._grid(view, q), np.float32) for _ in "abc"]
+            path = np.zeros_like(o[0]) if q < 1.0 else o[0]       # far out of focus its path is of no use
+            rd.draw_bodies(path, o[1], o[2], path, 0, len(k), b["pos"][k], b["rad"][k], b["mass"][k], one[:0], b["solid"][k],
+                           b["rnd"][k], b["spin"][k], b["asp"][k], b["glow"][k], x0, y0, z, q, blur, depth, self._cyto[0], 6.0 * mix)
+            if not full:
+                for a, part in zip((opd, dark, lens), o):
+                    a += cv2.resize(part, (w, h), interpolation=cv2.INTER_CUBIC)
 
-        # mucus and fine debris hold the dead cells together in a dark, lumpy cloud
+        # slime and crumbs hold the dead cells together in a dark, lumpy cloud
+        phase, low, bend = (cv2.resize(m, coarse[1][0].shape[::-1], interpolation=cv2.INTER_CUBIC) for m in coarse[0])
+        phase, low, bend = phase + coarse[1][0], low + coarse[1][1], bend + coarse[1][2]
+        cloud = np.zeros_like(low)
+        t = self.tissue
+        k = t.nb_
         if k:
-            res = min(0.5, ppu)
-            a = np.zeros((int(math.ceil(h / ppu * res)), int(math.ceil(w / ppu * res))), np.float32)
-            rd.spread_haze(a, k, b["pos"], b["mass"] * b["out"] * np.minimum(b["rad"] / 3.0, 1.3), x0, y0, z, res,
-                           -9.0, 90.0)
-            cloud = cv2.resize(a, (w, h), interpolation=cv2.INTER_CUBIC)
-            tex = self._sample_grain(x0, y0, ppu, h, w, 0.9) + 0.8 * self._sample_grain(x0, y0, ppu, h, w, 0.33)
-            dark += self.lumen_opacity * 0.30 * cloud / (1.0 + 0.5 * cloud) * np.maximum(1.0 + 0.33 * tex, 0.0)
+            rd.spread_haze(cloud, k, t.b["pos"][:k], t.b["mass"][:k] * t.b["out"][:k] * np.minimum(t.b["rad"][:k] / 3.0, 1.3),
+                           x0, y0, z, 0.5, -9.0, 90.0)
 
         # curved borders between gel, tissue and lumen refract light out of the aperture
-        q = 1.0 / max(ppu, 1.0)
-        small = phase if q == 1.0 else cv2.resize(phase, None, fx=q, fy=q, interpolation=cv2.INTER_AREA)
-        gx = cv2.Sobel(small, cv2.CV_32F, 1, 0, ksize=3, scale=0.125)
-        gy = cv2.Sobel(small, cv2.CV_32F, 0, 1, ksize=3, scale=0.125)
+        gx = cv2.Sobel(phase, cv2.CV_32F, 1, 0, ksize=3, scale=0.0625)
+        gy = cv2.Sobel(phase, cv2.CV_32F, 0, 1, ksize=3, scale=0.0625)
         rim = gx * gx + gy * gy
-        rim = 0.018 * rim / (1.0 + 0.05 * rim)
-        dark += rim if q == 1.0 else cv2.resize(rim, (w, h), interpolation=cv2.INTER_CUBIC)
-
+        uneven = 1.0 + 0.45 * self._sample_grain(x0, y0, 0.5, *low.shape, 0.33)
+        low += 0.030 * rim / (1.0 + 0.05 * rim) * np.maximum(uneven, 0.1)
         # fine grain of the gel
-        if self._matrigel_integrity() > 0.01:
-            lens += 0.006 * self._matrigel_integrity() * self._sample_grain(x0, y0, ppu, h, w, 1.3)
-        return opd, dark, lens, phase
+        gel = self._matrigel_integrity()
+        if gel > 0.01:
+            bend += 0.010 * gel * self._sample_grain(x0, y0, 0.5, *low.shape, 0.9)
+        rest = cv2.resize(cv2.merge([low, bend, cloud, phase]), (w, h), interpolation=cv2.INTER_CUBIC)
+        return opd, dark, lens, rest
 
     def _sample_grain(self, x0, y0, ppu, h, w, scale) -> np.ndarray:
-        """Noise fixed to the sample, ``scale`` (<= 1.3) tile pixels per um; at most 1 px per um is
-        calculated because the pattern itself is coarser than that."""
-        res = min(1.0, ppu)
-        q = scale / res
-        hh, ww = int(math.ceil(h / ppu * res)), int(math.ceil(w / ppu * res))
-        off = 0.5 * (1.0 / res - 1.0 / ppu) if res != ppu else 0.0
-        m = np.array([[q, 0, scale * (x0 - off) % 256], [0, q, scale * (y0 - off) % 256]], np.float32)
-        out = cv2.warpAffine(self._grain, m, (ww, hh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
-        return out if (hh, ww) == (h, w) else cv2.resize(out, (w, h), interpolation=cv2.INTER_CUBIC)
+        """Noise fixed to the sample, ``scale`` tile pixels per um (features of about 2 / scale um),
+        for a map with ``ppu`` pixels per um."""
+        q = scale / ppu
+        m = np.array([[q, 0, scale * (x0 + 0.5 / ppu) % 256], [0, q, scale * (y0 + 0.5 / ppu) % 256]], np.float32)
+        return cv2.warpAffine(self._grain, m, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
 
     # ── channels ──────────────────────────────────────────────────────────
 
     def _render_bright(self, view) -> np.ndarray:
-        opd, dark, lens, _ = self._fields(view)
-        ppu = view[2]
+        opd, dark, lens, rest = self._fields(view)
+        x0, y0, ppu, h, w, _, _ = view
+        psf = max(0.42, self._optics()[2] * ppu)
         # partially coherent light: detail in focus is seen through its small-scale lens effect
-        a = cv2.GaussianBlur(opd, (0, 0), max(0.45, 0.30 * ppu))
-        fine = a - cv2.GaussianBlur(a, (0, 0), max(0.9, 0.75 * ppu))
-        broad = a - cv2.GaussianBlur(a, (0, 0), max(1.6, 2.1 * ppu))
-        x = np.tanh(0.62 * fine + 0.26 * broad + lens)
-        img = 178.0 * np.exp(-cv2.GaussianBlur(dark, (0, 0), max(0.45, 0.28 * ppu))) * (1.0 + x)
-        return self._to_camera(img)
+        a = cv2.GaussianBlur(opd, (0, 0), psf)
+        near = cv2.GaussianBlur(a, (0, 0), max(0.9, 0.75 * ppu))
+        half = cv2.resize(near, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+        wide = cv2.resize(cv2.GaussianBlur(half, (0, 0), max(0.8, 0.98 * ppu)), (w, h))
+        img = np.empty((h, w), np.float32)
+        rd.expose(img, a, near, wide, dark, lens, rest, self._cyto[1], self._vesicles, x0, y0, view[5], ppu,
+                  0.95 * self.lumen_opacity, 190.0)
+        return self._to_camera(cv2.GaussianBlur(img, (0, 0), psf))
 
     def _haze(self, view, cen, amp, near, far, img) -> None:
         """Adds light from cells out of focus; it is smooth, so 2 um pixels are enough."""
@@ -441,7 +474,7 @@ class OrganoidSim(SimBase):
     def _render_dapi(self, view) -> np.ndarray:
         x0, y0, ppu, h, w, z, _ = view
         c = self._scene()["chromatin"]
-        depth, _blur = self._optics()
+        depth, _, _ = self._optics()
         img = np.zeros((h, w), np.float32)
         fine = min(1.0, 0.45 + 0.2 * ppu)
         rd.draw_nuclei(img, c["m"], c["cen"], c["fr"], c["ax"], c["amp"], c["cond"], c["rnd"], c["wob"],
@@ -461,18 +494,24 @@ class OrganoidSim(SimBase):
     def _render_ecad(self, view) -> np.ndarray:
         x0, y0, ppu, h, w, z, _ = view
         s, t = self._scene(), self.tissue
-        depth, _blur = self._optics()
+        depth, _, _ = self._optics()
         img = np.zeros((h, w), np.float32)
         mix = 3.0 * math.sin(0.05 * self._time)
-        rd.shade_junctions(img, *self._section(view), s["pos"], s["nrm"], s["d"], s["h"], s["mass"], s["sn"], s["ball"],
-                           s["pair"], s["cut"], s["gob"], s["rnd"], s["tag"], s["nuc"], x0, y0, z, ppu, depth,
-                           self._cyto[1], mix)
+        warp, ids, surf, res = self._section(view)
+        rd.shade_junctions(img, warp, ids, surf, s["geo"], x0, y0, z, ppu, res, depth, self._cyto[1], mix)
         k = t.nb_
         if k:
-            b = {key: v[:k] for key, v in t.b.items()}
+            b = {key: v[:k] for key, v in self._debris().items()}
             level = 0.55 * b["ecad"] * b["out"] * np.exp(-b["age"] / 200.0)
-            rd.draw_bodies(img, img, img, img, 1, k, b["pos"], b["rad"], b["mass"], level, b["out"],
-                           b["rnd"], b["spin"], x0, y0, z, ppu, 0.3, depth, self._cyto[0], mix)
+            far = np.abs(b["pos"][:, 2] - z) > 7.0          # blurred ones need fewer pixels
+            for m, r in ((~far, ppu), (far, min(1.0, ppu))):
+                hh, ww = int(math.ceil(h / ppu * r)), int(math.ceil(w / ppu * r))
+                part = img if r == ppu else np.zeros((hh, ww), np.float32)
+                rd.draw_bodies(part, part, part, part, 1, int(m.sum()), b["pos"][m], b["rad"][m], t.b["mass"][:k][m], level[m],
+                               b["out"][m], b["rnd"][m], b["spin"][m], b["asp"][m], b["glow"][m], x0, y0, z, r, 0.3, depth,
+                               self._cyto[0], mix)
+                if part is not img:
+                    img += cv2.resize(part, (w, h), interpolation=cv2.INTER_CUBIC)
         self._haze(view, s["pos"], 0.085 * s["weight"], 1.0 + depth, 34.0, img)
         img = cv2.GaussianBlur(img, (0, 0), max(0.45, 0.20 * ppu))
         return self._to_camera(162.0 * img + 2.0)
@@ -490,12 +529,14 @@ class OrganoidSim(SimBase):
     def _render_transmitted_fields(self) -> OpticalPathField:
         """The same sample for the condenser optics of a modular rig (phase, DIC, darkfield)."""
         view = self._view()
-        opd, dark, lens, phase = self._fields(view)
-        lens = np.clip(lens, -0.6, 0.6)
+        opd, dark, lens, rest = self._fields(view)
+        cloud = rest[..., 2]
+        dark = dark + rest[..., 0] + 0.35 * self.lumen_opacity * cloud / (1.0 + 0.45 * cloud)
+        lens = np.clip(lens + rest[..., 1], -0.6, 0.6)
         return OpticalPathField(
-            opd=self._to_camera(opd + 0.045 * phase),
-            absorb=np.maximum(self._to_camera(1.5 * dark - 1.2 * lens), 0.0),
-            scatter=np.maximum(self._to_camera(0.8 * dark), 0.0),
+            opd=self._to_camera(opd + 0.045 * rest[..., 3]),
+            absorb=np.maximum(self._to_camera(1.2 * dark - 0.7 * lens), 0.0),
+            scatter=np.maximum(self._to_camera(0.6 * dark), 0.0),
             scale=float(view[-1]),
         )
 
@@ -785,8 +826,11 @@ class OrganoidSim(SimBase):
 
     def get_cell_labels(self) -> np.ndarray:
         """Label image (camera pixels) of the cells cut by the focal plane; 0 is background."""
-        _, _, id1, _, _, sa, sb, w0 = self._section(self._view())
-        inside = (id1 >= 0) & (w0 > 0.02) & (sa > 0) & (sb < 0)
-        lab = np.where(inside, self._scene()["uid"][np.maximum(id1, 0)] + 1, 0).astype(np.int32)
+        view = self._view()
+        x0, y0, ppu, h, w, z, _ = view
+        warp, ids, surf, res = self._section(view)
+        own = np.empty((h, w), np.int32)
+        rd.owners(own, warp, ids, surf, self._scene()["geo"], x0, y0, z, ppu, res)
+        lab = np.where(own >= 0, self._scene()["uid"][np.maximum(own, 0)] + 1, 0).astype(np.int32)
         size = (int(self.viewport_width), int(self.viewport_height))
         return lab if lab.shape == size[::-1] else cv2.resize(lab, size, interpolation=cv2.INTER_NEAREST)

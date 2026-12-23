@@ -1023,6 +1023,7 @@ class Organoids:
         f = self.f
         nrm = f["nrm"][j]
         v = np.cross(nrm, self.rng.normal(0, 1, 3))
+        v *= 1.0 if (v * across(nrm[None])[0][0]).sum() >= 0 else -1.0     # on one side: turns, never flips
         f["axm"][j] = v / (np.sqrt((v * v).sum()) + 1e-9)
         f["mit"][j] = 0.0
 
@@ -1244,6 +1245,15 @@ class Organoids:
         for v in (self.dpref, self.hpref, self.stretch):
             v[j] = v[last]
         self.n = last
+
+
+def across(n: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Two directions across the unit vectors ``n``.  They turn smoothly with ``n`` (except where it
+    points straight down), so whatever is laid out in this frame never flips."""
+    q = -1.0 / np.maximum(1.0 + n[:, 2], 1e-6)
+    b = n[:, 0] * n[:, 1] * q
+    return (np.stack([1.0 + n[:, 0] ** 2 * q, b, -n[:, 0]], 1),
+            np.stack([b, 1.0 + n[:, 1] ** 2 * q, -n[:, 1]], 1))
 
 
 def nucleus_axes(h, c, d, rnd):
