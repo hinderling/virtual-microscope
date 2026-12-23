@@ -673,7 +673,11 @@ class PlateCamera:
             return
         p = self.protocol
         clear = p.plate == "clear"
-        dye = p.product if clear else (0.05, 0.05, 0.05)
+        # splashes keep the colour of what was pipetted: no acid reaches a drop of blue TMB
+        # beside the well, and Bradford reagent without protein stays brown
+        dye = (0.05, 0.05, 0.05)
+        if clear:
+            dye = p.before if p.note in ("TNFa", "Bradford") else p.product
         relief, ink = plate_surface(self.seed, p, self._row_groups, dye)
         pad = light_pad(self.seed, lit=clear)
         lamps = ROOM_LAMPS
