@@ -61,32 +61,6 @@ def _subpixel_zoom_crop(
     )
 
 
-def _bodipy_lut_fixed(img: np.ndarray, lo: float = 2.0, hi: float = 220.0) -> np.ndarray:
-    """Calibrated BODIPY 493/503 emerald-lime LUT with fixed gain (matches showcase.py)."""
-    g = img[:, :, 0] if img.ndim == 3 else img
-    gf = g.astype(np.float32)
-    above = np.maximum(gf - lo, 0.0)
-    sub = np.clip(gf / max(lo, 1.0), 0.0, 1.0) * min(lo * 0.35, 2.0)
-    t = np.clip((above + sub) / max(hi - lo, 1.0), 0.0, 1.0)
-    r = np.clip((t ** 1.75) * 0.48 * 255.0, 0.0, 255.0)
-    g_c = np.clip((t ** 0.90) * 1.00 * 255.0, 0.0, 255.0)
-    b = np.clip((t ** 1.95) * 0.24 * 255.0, 0.0, 255.0)
-    return np.stack([r, g_c, b], axis=-1).astype(np.uint8)
-
-
-def _dapi_cobalt_fixed(img: np.ndarray, lo: float = 2.0, hi: float = 225.0) -> np.ndarray:
-    """Calibrated DAPI royal/cobalt-blue epifluorescence LUT with fixed gain."""
-    g = img[:, :, 0] if img.ndim == 3 else img
-    gf = g.astype(np.float32)
-    above = np.maximum(gf - lo, 0.0)
-    sub = np.clip(gf / max(lo, 1.0), 0.0, 1.0) * min(lo * 0.35, 2.0)
-    t = np.clip((above + sub) / max(hi - lo, 1.0), 0.0, 1.0)
-    r = np.clip((t ** 1.60) * 0.24 * 255.0, 0.0, 255.0)
-    g_c = np.clip((t ** 1.15) * 0.56 * 255.0, 0.0, 255.0)
-    b = np.clip((t ** 0.90) * 1.00 * 255.0, 0.0, 255.0)
-    return np.stack([r, g_c, b], axis=-1).astype(np.uint8)
-
-
 def _lysotracker_lut_fixed(img: np.ndarray) -> np.ndarray:
     """Calibrated LysoTracker Deep Red / hot-magenta LUT (matches showcase.py)."""
     g = img[:, :, 0] if img.ndim == 3 else img
@@ -207,48 +181,24 @@ def _movie_histology(seed: int = 0) -> list[np.ndarray]:
 
 
 def _movie_lipid_droplet(seed: int = 0) -> list[np.ndarray]:
-    """20x hepatocytes under oleic acid perfusion: BODIPY 493/503 + DAPI steatosis timelapse."""
+    """20x hepatocytes, 150 frames: phase contrast fades into the fluorescence merge while oleic acid fills the cells."""
     from virtual_microscope.backends.lipid_droplet import create_sim
+    from virtual_microscope.backends.lipid_droplet.showcase import merge_channels
 
     stop_realtime_engine()
-    sim = create_sim(n_cells=25, seed=seed, steatotic_fraction=0.14)
-    sim.enable_lipid_droplets(
-        normal_n_range=(1, 4),
-        steatotic_n_range=(10, 18),
-        steatotic_fraction=0.14,
-        radius_range=(2.8, 7.5),
-        intensity_mean=162.0,
-        intensity_std=42.0,
-        macrovesicular_fraction=0.16,
-    )
+    sim = create_sim(n_cells=25, seed=seed, steatotic_fraction=0.2)
     sim.current_objectiv = 20
     sim.camera_offset = np.array([0.0, 0.0], dtype=np.float64)
 
-    n_frames = 96
     frames: list[np.ndarray] = []
-
-    for i in range(n_frames):
-        if i == 10:
-            # Start oleic acid lipogenic perfusion
+    for i in range(150):
+        if i == 20:
             sim.state_devices["Perfusion"] = {"label": "Drug", "state": "4"}
         if i > 0:
-            sim.step(dt=0.65)
-
-        bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
-        dapi_raw = snap_mode(sim, mode=1, exposure=52.0)
-        bodipy_raw = snap_mode(sim, mode=3, exposure=52.0)
-
-        dapi_rgb = _dapi_cobalt_fixed(dapi_raw, lo=2.0, hi=220.0)
-        bodipy_rgb = _bodipy_lut_fixed(bodipy_raw, lo=2.0, hi=210.0)
-        fluo = screen_merge(bodipy_rgb, dapi_rgb)
-
-        # Smoothly reveal fluorescence over subtle phase-contrast hepatocyte borders
-        fluo_mix = smoothstep(2.0, 16.0, float(i))
-        bf_w = 1.0 - 0.76 * fluo_mix
-        fl_w = 1.05 * fluo_mix
-        frames.append(overlay_fluo_on_bf(bf, fluo, bf_weight=bf_w, fluo_weight=fl_w))
-
-    del sim
+            sim.step(dt=0.35)
+        phase = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
+        fluo = merge_channels(*(snap_mode(sim, mode=m, exposure=50.0) for m in (3, 1, 2)))
+        frames.append(crossfade(phase, fluo, smoothstep(14.0, 40.0, float(i))))
     return frames
 
 
