@@ -59,11 +59,22 @@ def ribbon(img, x, y, amp, left, right, arc, bead, phase):
     intensity along ``arc`` (um) like the alpha-actinin / myosin periodicity.
     """
     h, w = img.shape
-    m = x.shape[0]
-    if m < 2:
+    n = x.shape[0]
+    if n < 2:
         return
-    tx = np.empty(m)
-    ty = np.empty(m)
+    # Points closer than a few pixels add work but no detail, except at bends
+    pt = np.empty((8, n))
+    m = 0
+    for i in range(n):
+        if 0 < i < n - 1:
+            dx, dy = x[i] - pt[0, m - 1], y[i] - pt[1, m - 1]
+            ex, ey = x[i + 1] - x[i], y[i + 1] - y[i]
+            d2 = dx * dx + dy * dy
+            if d2 < 9.0 and dx * ex + dy * ey > 0.93 * math.sqrt(d2 * (ex * ex + ey * ey)):
+                continue
+        pt[0, m], pt[1, m], pt[2, m], pt[3, m], pt[4, m], pt[5, m] = x[i], y[i], amp[i], left[i], right[i], arc[i]
+        m += 1
+    x, y, amp, left, right, arc, tx, ty = pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6], pt[7]
     for i in range(m):
         a = i - 1 if i > 0 else 0
         b = i + 1 if i + 1 < m else m - 1
@@ -153,6 +164,12 @@ def lamellipodium(img, x, y, net, flow, tile, rough, x0, y0, scale, weave):
         nx[i], ny[i] = dy / q, -dx / q
     nx[m], ny[m] = nx[0], ny[0]
     layers = K.N_NET
+    # Filaments branch sideways too: no steps along the edge
+    raw, net = net, np.empty((m + 1, layers))
+    for i in range(m):
+        for a in range(layers):
+            net[i, a] = (6.0 * raw[i, a] + 4.0 * (raw[(i - 1) % m, a] + raw[(i + 1) % m, a]) + raw[(i - 2) % m, a] + raw[(i + 2) % m, a]) / 16.0
+    net[m] = net[0]
     tile_px = rough.shape[0] / TILE_UM
     dz = K.NET_DX * scale
     deep = (layers - 1) * dz
@@ -320,7 +337,7 @@ def outline(p, act, cort, n, k, c, strand, bleb, fine, coarse, out):
 
 
 @njit(cache=True, fastmath=True, nogil=True)
-def thickness(wide, x0, y0, c, out):
+def thickness(wide, x0, y0, c, dirs, ox, oy, out):
     """Smooth maps on a coarse grid: height above the glass, nearness of the body, fibre direction."""
     nx, ny, axis, elong = c[K.NX], c[K.NY], c[K.AXIS], c[K.ELONG]
     size = max(c[K.SIZE], 0.75) ** 0.6
@@ -342,14 +359,9 @@ def thickness(wide, x0, y0, c, out):
             body = math.exp(-r2 / 5.0)
             out[j, i, 0] = q * (0.05 + 0.20 * body + 0.75 / (1.0 + 0.9 * r2) ** 2)
             out[j, i, 1] = body
-            # Fine bundles follow the traction axis and bend along the flanks
-            if wide[j, i] > 0.97:
-                continue
-            gx = wide[j, min(i + 1, w - 1)] - wide[j, max(i - 1, 0)]
-            gy = wide[min(j + 1, h - 1), i] - wide[max(j - 1, 0), i]
-            d = math.atan2(gx, -gy) - c[K.PULL]
-            d = 0.5 * math.atan2(math.sin(2 * d), math.cos(2 * d))
-            out[j, i, 2] = d * 0.9 * K._step01((0.97 - wide[j, i]) / 0.35) * math.cos(d) ** 2
+            # Fine bundles follow the same map of tension as the fibres
+            d = K._director(dirs, ox, oy, x0 + i * MAP, y0 + j * MAP) - c[K.PULL]
+            out[j, i, 2] = d - math.pi * math.floor(d / math.pi + 0.5)
 
 
 @njit(cache=True, fastmath=True, nogil=True)
@@ -844,7 +856,7 @@ class CellView:
         near = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (0, 0), 1.7)
         wide = cv2.GaussianBlur(near, (0, 0), 2.9)
         self.maps = np.zeros((h, w, 5), np.float32)
-        thickness(wide, self.gx0, self.gy0, c, self.maps)
+        thickness(wide, self.gx0, self.gy0, c, s.dirs[m], s.ox[m], s.oy[m], self.maps)
         # A poorly spread cell is as voluminous as a flat one, hence thick
         self.maps[..., 0] *= np.float32(max(1.0, 0.8 / c[K.SIZE], 0.85 / max(c[K.GROWN], 0.3)))
         self.mask = np.zeros(self.shape, np.uint8)
@@ -875,8 +887,6 @@ class CellView:
         if net.max() < 0.015:
             return img
         k = (len(self.ex) - 1) // n
-        for _ in range(2):                  # filaments branch sideways too: no steps along the edge
-            net = 0.25 * (np.roll(net, 1, 0) + np.roll(net, -1, 0)) + 0.5 * net
         ring = np.append(np.arange(n), 0)
         # Below ~0.5 um per pixel the filaments are not resolved
         lamellipodium(img, self.ex[::k].copy(), self.ey[::k].copy(), net[ring], float(self.c[K.FLOW]), *cu.grain, *self.org, self.scale,
@@ -1015,23 +1025,27 @@ def draw_ruffles(img, ruf, edge, ex, ey, scale, c, gain, inner, outer, halo):
     _ring_mean(ey[:n], int(1.2 / step) + 1, by)
     x, y, amp, left, right = np.empty(n), np.empty(n), np.empty(n), np.empty(n), np.empty(n)
     buf = np.empty((4, n))
+    ang, rad = np.empty(n), np.empty(n)
+    for i in range(n):
+        dx, dy = edge[i, E_X] - c[K.NX], edge[i, E_Y] - c[K.NY]
+        ang[i], rad[i] = math.atan2(dy, dx), math.sqrt(dx * dx + dy * dy)
     for k in range(ruf.shape[0]):
         q = ruf[k]
         if q[K.R_ON] == 0.0 or q[K.R_W] < 0.006:
             continue
-        ca, sa, t = math.cos(q[K.R_ANG]), math.sin(q[K.R_ANG]), q[K.R_ANG]
+        t = q[K.R_ANG]
         # Start opposite to the ruffle, so that it is one unbroken stretch
-        far, first = 2.0, 0
+        far, first = -1.0, 0
         for i in range(n):
-            dx, dy = edge[i, E_X] - c[K.NX], edge[i, E_Y] - c[K.NY]
-            g = (dx * ca + dy * sa) / (math.sqrt(dx * dx + dy * dy) + 1e-6)
-            if g < far:
+            g = ang[i] - t
+            g = abs(g - 6.283185307 * math.floor(g / 6.283185307 + 0.5))
+            if g > far:
                 far, first = g, i
         m = 0
         for j in range(n):
             i = (first + j) % n
-            dx, dy = edge[i, E_X] - c[K.NX], edge[i, E_Y] - c[K.NY]
-            d = math.atan2(dy * ca - dx * sa, dx * ca + dy * sa) * math.sqrt(dx * dx + dy * dy)
+            g = ang[i] - t
+            d = (g - 6.283185307 * math.floor(g / 6.283185307 + 0.5)) * rad[i]
             u = d / q[K.R_WID]
             a = 0.0
             if abs(u) < 1.6:
@@ -1120,7 +1134,8 @@ def _each(items: list, work) -> list:
         for i in range(start, end):
             out[i] = work(items[i])
 
-    parallel_ranges(len(items), part, min_per_worker=2)
+    # Two threads: more of them mostly wait for the interpreter between the short kernels
+    parallel_ranges(len(items), part, min_per_worker=max(len(items) // 2, 1))
     return out
 
 

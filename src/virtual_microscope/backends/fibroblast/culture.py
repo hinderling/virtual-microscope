@@ -61,11 +61,11 @@ NET_SLIP = N_NET  # columns of the network array that hold its rearward speed ov
 NET_VEL = N_NET + 1   # ... and the speed of the membrane along its outward normal
 N_COL = N_NET + 2
 
-SUBSTEP = 0.5     # longest internal time step
+SUBSTEP = 0.55    # longest internal time step
 GRID = 1.5        # spacing of the coarse shape fields
 FIELD_DT = 1.0    # interval at which the coarse shape fields are refreshed
 WIN = 176         # width of the coarse window around each cell
-DIR_STEP = 4      # spacing of the map of fibre directions, in units of GRID ...
+DIR_STEP = 5      # spacing of the map of fibre directions, in units of GRID ...
 DIR_WIN = WIN // DIR_STEP + 2   # ... and its width
 
 # ── Per-cell scalars ─────────────────────────────────────────────────────────
@@ -481,23 +481,38 @@ def _untangle(p, act, net, cort, con, room, n):
 @njit(cache=True)
 def _facing_gaps(p, nx, ny, n, room):
     """Distance from every node to the nearest membrane that faces it, behind and in front."""
-    for i in range(n):
-        j = i + 4
-        while j < n:
-            dx, dy = p[j, 0] - p[i, 0], p[j, 1] - p[i, 1]
-            d2 = dx * dx + dy * dy
-            if d2 > FACING * FACING:
-                # Nodes are at most ~2 DS apart: jump over stretches that cannot be near
-                j += max(int((math.sqrt(d2) - FACING) / (2.0 * DS)), 1)
+    # Stretches of eight nodes in a circle each: most pairs are ruled out together
+    size = 8
+    blocks = (n + size - 1) // size
+    ring = np.empty((blocks, 3))
+    for a in range(blocks):
+        i0, i1 = a * size, min((a + 1) * size, n)
+        x = y = r2 = 0.0
+        for i in range(i0, i1):
+            x += p[i, 0]
+            y += p[i, 1]
+        x /= i1 - i0
+        y /= i1 - i0
+        for i in range(i0, i1):
+            r2 = max(r2, (p[i, 0] - x) ** 2 + (p[i, 1] - y) ** 2)
+        ring[a, 0], ring[a, 1], ring[a, 2] = x, y, math.sqrt(r2)
+    for a in range(blocks):
+        for b in range(a, blocks):
+            far = FACING + ring[a, 2] + ring[b, 2]
+            if (ring[a, 0] - ring[b, 0]) ** 2 + (ring[a, 1] - ring[b, 1]) ** 2 > far * far:
                 continue
-            if nx[i] * nx[j] + ny[i] * ny[j] < 0.0 and j - i <= n - 4:
-                d = math.sqrt(d2)
-                for k, off in ((i, dx * nx[i] + dy * ny[i]), (j, -dx * nx[j] - dy * ny[j])):
-                    # Beside each other along the same strand is not opposite each other
-                    if abs(off) > 0.6 * d:
-                        q = 1 if off > 0.0 else 0
-                        room[k, q] = min(room[k, q], abs(off))
-            j += 1
+            for i in range(a * size, min((a + 1) * size, n)):
+                for j in range(max(b * size, i + 4), min((b + 1) * size, n)):
+                    dx, dy = p[j, 0] - p[i, 0], p[j, 1] - p[i, 1]
+                    d2 = dx * dx + dy * dy
+                    if d2 > FACING * FACING or nx[i] * nx[j] + ny[i] * ny[j] >= 0.0 or j - i > n - 4:
+                        continue
+                    d = math.sqrt(d2)
+                    for k, off in ((i, dx * nx[i] + dy * ny[i]), (j, -dx * nx[j] - dy * ny[j])):
+                        # Beside each other along the same strand is not opposite each other
+                        if abs(off) > 0.6 * d:
+                            q = 1 if off > 0.0 else 0
+                            room[k, q] = min(room[k, q], abs(off))
 
 
 @njit(cache=True)
@@ -922,14 +937,14 @@ def _start_fibre(f, kind, uid, t, rs):
     f[F_PH] = _uni(rs)
 
 
-@njit(cache=True)
+@njit(cache=True, fastmath=True)
 def _director_field(c, p, act, n, ox, oy, out):
     """Map of the local direction of tension as ``(cos 2a, sin 2a)``.
 
     Tension runs along the free flanks: in an arm or a tail these leave only one way to go.  In
     a broad body it follows the course of the cell and fans out from the tail towards the front.
     """
-    k = 3                                   # the outline is sampled every ~5 um
+    k = 5                                   # the outline is sampled every ~8 um
     m = n // k
     ex, ey, ec, es = np.empty(m), np.empty(m), np.empty(m), np.empty(m)
     lo_x = lo_y = 1e9
@@ -2397,7 +2412,7 @@ class Culture:
         world = self.s.world
         rows = self.rows()
         patch: list = [None] * len(rows)
-        parallel_ranges(len(rows), self._cell_fields, rows, patch, min_per_worker=4)
+        parallel_ranges(len(rows), self._cell_fields, rows, patch, min_per_worker=max(len(rows) // 2, 1))
         world[:] = 0.0
         gh, gw = world.shape
         for wx, wy, core in patch:
