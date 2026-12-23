@@ -103,7 +103,7 @@ def _patterns(seed: int) -> dict:
         soft = _noise(CYTO_PX, rng, ((0.5, 0.5), (1.5, 0.8), (3.5, 0.5)))
         fine = 1.3 * _worms(CYTO_PX, rng, 700) + 1.5 * _specks(CYTO_PX, rng, 900, (0.20, 0.75))
         cyto.append(np.stack([soft, fine]).astype(F32))
-    wobble = [_noise(WOBBLE_PX, rng, ((2.4, 0.22), (5.0, 0.6), (10.0, 1.0))).astype(F32) for _ in range(N_PATTERNS)]
+    wobble = [_noise(WOBBLE_PX, rng, ((4.5, 0.34), (10.0, 1.0))).astype(F32) for _ in range(N_PATTERNS)]
     return {"chromatin": np.stack(chromatin), "cyto": np.stack(cyto), "wobble": np.stack(wobble)}
 
 

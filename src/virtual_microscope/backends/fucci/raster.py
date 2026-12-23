@@ -395,7 +395,7 @@ def cell_optics(opd, glow, depth, gap, own, ox, oy, sc, W, H, x, y, R, rnd, nx, 
             t = 0.17 + 0.09 * skirt + 0.20 * mid * skirt
             out = 0.30 + 0.70 * _step((q - 0.80) / 0.45)    # few organelles above the nucleus
             near = math.exp(-(max(q - 1.35, 0.0) / 0.85) ** 2)
-            t += out * skirt * (0.022 * a + (b - 0.45) * (0.05 + 0.17 * near)) * (1.0 - r)
+            t += out * skirt * (0.022 * a + (b - 0.45) * (0.05 + 0.17 * near)) * (1.0 - 0.6 * r)
             t *= wall * tone[k]
             if r > 0.0:
                 s = min(e / R[k], 1.0)

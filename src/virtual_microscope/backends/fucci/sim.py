@@ -118,8 +118,7 @@ class FucciSim(SimBase):
         """
         self._fucci_enabled = True
         self._fucci_durations = {G1: g1_duration, S: s_duration, G2: g2_duration, M: m_duration}
-        self._fucci_division_on_m = bool(division_on_m)
-        self._max_wanted = max_cells
+        self._max_wanted, self._may_divide = max_cells, bool(division_on_m)
         self._grow()
         if core is not None:
             for name, flt, led in CHANNELS.values():
@@ -128,7 +127,7 @@ class FucciSim(SimBase):
 
     def _grow(self) -> None:
         self._cult = Culture(self.width, self.height, self._n_wanted, self.seed, self._fucci_durations,
-                             max_cells=self._max_wanted, divide=self._fucci_division_on_m,
+                             max_cells=self._max_wanted, divide=self._may_divide,
                              nucleus_share=(self.nucleus_fraction / 0.45) ** 2)
         self._textures = Textures(self.seed)
         self._litter = Litter(self.width, self.height, self.seed)
@@ -156,6 +155,14 @@ class FucciSim(SimBase):
 
     def reset(self, seed: int | None = None) -> None:
         self.reset_sample(seed)
+
+    @property
+    def _fucci_division_on_m(self) -> bool:
+        return self._cult.divide
+
+    @_fucci_division_on_m.setter
+    def _fucci_division_on_m(self, on: bool) -> None:
+        self._may_divide = self._cult.divide = bool(on)
 
     # ── Per-cell quantities ───────────────────────────────────────────────
 

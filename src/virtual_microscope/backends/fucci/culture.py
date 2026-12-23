@@ -173,7 +173,7 @@ class Culture:
         self.wave[k] = r.uniform(0, mc.TAU, mc.N_WANDER)
         self.g1_rate[k] = np.clip(r.lognormal(0.0, 0.24), 0.58, 1.7)
         self.speed0[k] = np.clip(r.lognormal(-1.05, 0.45), 0.1, 0.95)
-        self.elong[k] = r.uniform(0.0, 0.20)
+        self.elong[k] = 0.30 * r.random() ** 1.4
         self.tolerance[k] = r.exponential(1.0)
         self.strain[k] = 0.0
         if mother is None:
@@ -242,8 +242,11 @@ class Culture:
         edge = np.concatenate([[0.0], np.cumsum(length)]) / length.sum()
         age = -np.log2(1.0 - 0.5 * (r.permutation(n) + r.random(n)) / n)
         ph = np.clip(np.searchsorted(edge, age, side="right") - 1, 0, 3)
+        done = (age - edge[ph]) / (edge[ph + 1] - edge[ph])
+        few = (ph == M) & (r.random(n) < 0.45)            # a few per cent in mitosis, not more
+        ph[few], done[few] = S, r.random(int(few.sum()))
         self.phase[:n] = ph
-        self.timer[:n] = (age - edge[ph]) / (edge[ph + 1] - edge[ph]) * np.array([d[q] for q in range(4)])[ph]
+        self.timer[:n] = done * np.array([d[q] for q in range(4)])[ph]
         self.birth[:n] = np.where(ph == G1, self.timer[:n] / max(slow[0].mean(), 0.1), 999.0)
         # Sisters stay close: the youngest cells come in pairs
         young = np.flatnonzero((ph == G1) & (self.timer[:n] < 0.45 * d[G1]))
@@ -436,7 +439,7 @@ class Culture:
         room = self.max_cells - int(self.alive.sum()) - int((ok & (self.phase == M)).sum())
         for k in np.flatnonzero(ok & (self.timer >= length[self.phase])):
             ph, over = int(self.phase[k]), float(self.timer[k] - length[self.phase[k]])
-            if ph == stop:
+            if ph == stop and (ph != M or self.held[k]):  # who has begun to part cannot be stopped
                 self.timer[k] = length[ph]
             elif ph == M:
                 self._divide(k, over)

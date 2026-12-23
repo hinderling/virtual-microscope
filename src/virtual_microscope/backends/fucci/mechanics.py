@@ -117,8 +117,8 @@ def push_bodies(dt, W, H, n, here, x, y, vx, vy, pol, speed, turn, R, rnd, e1, e
         g1 = -0.20 * s1[i] + elong[i] * math.cos(2.0 * pol[i])
         g2 = -0.20 * s2[i] + elong[i] * math.sin(2.0 * pol[i])
         m = math.hypot(g1, g2)
-        if m > 0.34:
-            g1, g2 = g1 * 0.34 / m, g2 * 0.34 / m
+        if m > 0.38:
+            g1, g2 = g1 * 0.38 / m, g2 * 0.38 / m
         e1[i] += (g1 - e1[i]) * ke
         e2[i] += (g2 - e2[i]) * ke
 
