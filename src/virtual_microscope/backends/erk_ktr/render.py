@@ -332,7 +332,7 @@ class CellRenderer:
 
     def _edge_distance(self, g: dict, scale: float) -> dict:
         """Distance to the edge (um) on a coarse grid around each cell."""
-        s, pad = min(self.DIST_SCALE, max(0.8, 1.1 * scale)), 2.0
+        s, pad = min(self.DIST_SCALE, max(0.8, 0.6 * scale)), 2.0
         if g.get("dist_scale") == s:
             return g
         cen, r = g["cen"], g["r"]
@@ -341,13 +341,7 @@ class CellRenderer:
         size = np.column_stack([y.max(1), x.max(1)]) + pad - org[:, ::-1]
         dims = np.ceil(size * s).astype(np.int64) + 1
         dist = np.zeros((len(r), *(dims.max(axis=0) if len(r) else (1, 1))), np.float32)
-        polys = np.rint(16.0 * s * np.stack([x[:, ::4] - org[:, :1], y[:, ::4] - org[:, 1:]], -1)).astype(np.int32)
-        for i in range(len(r)):
-            h, w = dims[i]
-            m = np.zeros((h, w), np.uint8)
-            cv2.fillPoly(m, [polys[i]], 1, shift=4)
-            d = cv2.distanceTransform(m, cv2.DIST_L2, 5)
-            dist[i, :h, :w] = cv2.GaussianBlur(np.maximum(d - 0.5, 0.0), (5, 5), 1.3) / s
+        parallel_ranges(len(r), ra.edge_distance, r, org, dims, float(s), dist, min_per_worker=8)
         g.update(dist=dist, dist_org=org + cen, dist_shape=dims, dist_scale=s)
         return g
 

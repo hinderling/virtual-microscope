@@ -311,6 +311,78 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
 
 
 @njit(cache=True, nogil=True, fastmath=True)
+def edge_distance(lo, hi, r, org, dims, s, dist):
+    """Distance to the edge (um) on a grid of ``s`` points per um around every cell ``lo:hi``.
+
+    ``org``: grid origin relative to the reference point of the cell.  The distance is a continuous
+    function of the outline: next to the edge it follows from where the outline crosses the grid lines,
+    further in from the eikonal equation.  (Counting pixels of a mask would make it jump whenever the
+    edge passes over one, and everything that depends on the depth in a cell would flicker.)
+    """
+    per_a = N_OUT / _TWO_PI
+    far = 1e6
+    f = np.empty((dist.shape[1], dist.shape[2]), np.float32)
+    u = np.empty_like(f)
+    for i in range(lo, hi):
+        h, w = dims[i, 0], dims[i, 1]
+        inner, outer = max(r[i].min() - 1.6 / s, 0.0) ** 2, (r[i].max() + 1.6 / s) ** 2
+        for y in range(h):
+            py = org[i, 1] + y / s
+            for x in range(w):
+                px = org[i, 0] + x / s
+                rho2 = px * px + py * py
+                if rho2 < inner or rho2 > outer:           # no edge near by
+                    f[y, x] = 1.0 if rho2 < inner else -1.0
+                    continue
+                t = fast_atan2(py, px) * per_a
+                if t < 0.0:
+                    t += N_OUT
+                k = int(t)
+                a = t - k
+                if k >= N_OUT:
+                    k -= N_OUT
+                f[y, x] = r[i, k] * (1.0 - a) + r[i, k + 1 if k + 1 < N_OUT else 0] * a - np.sqrt(rho2)
+        for y in range(h):
+            for x in range(w):
+                c = f[y, x]
+                if c <= 0.0 or y == 0 or x == 0 or y == h - 1 or x == w - 1:
+                    u[y, x] = 0.0
+                    continue
+                # where the outline crosses the grid lines through this point
+                m = min(f[y, x - 1], f[y, x + 1])
+                n = min(f[y - 1, x], f[y + 1, x])
+                inv = 0.0
+                if m < 0.0:
+                    inv += ((c - m) / c) ** 2
+                if n < 0.0:
+                    inv += ((c - n) / c) ** 2
+                u[y, x] = -1.0 / np.sqrt(inv) if inv > 0.0 else far        # (negative: known)
+        for sweep in range(4):
+            for yy in range(1, h - 1):
+                y = yy if sweep < 2 else h - 1 - yy
+                for xx in range(1, w - 1):
+                    x = xx if sweep % 2 == 0 else w - 1 - xx
+                    c = u[y, x]
+                    if c <= 0.0:
+                        continue
+                    a = min(abs(u[y, x - 1]), abs(u[y, x + 1]))
+                    b = min(abs(u[y - 1, x]), abs(u[y + 1, x]))
+                    d = a - b
+                    v = min(a, b) + 1.0 if abs(d) >= 1.0 else 0.5 * (a + b + np.sqrt(2.0 - d * d))
+                    if v < c:
+                        u[y, x] = v
+        # round off the crest (binomial filter in both directions)
+        for y in range(h):
+            for x in range(w):
+                x1, x2, x3, x4 = max(x - 1, 0), max(x - 2, 0), min(x + 1, w - 1), min(x + 2, w - 1)
+                f[y, x] = (0.24 * (abs(u[y, x1]) + abs(u[y, x3])) + 0.09 * (abs(u[y, x2]) + abs(u[y, x4])) + 0.34 * abs(u[y, x]))
+        for y in range(h):
+            y1, y2, y3, y4 = max(y - 1, 0), max(y - 2, 0), min(y + 1, h - 1), min(y + 2, h - 1)
+            for x in range(w):
+                dist[i, y, x] = (0.24 * (f[y1, x] + f[y3, x]) + 0.09 * (f[y2, x] + f[y4, x]) + 0.34 * f[y, x]) / s
+
+
+@njit(cache=True, nogil=True, fastmath=True)
 def draw_nuclei(y_lo, y_hi, out, scale, origin, pos, outline, nucleoli, angle, level, texture, dome, tex, coarse, chroma,
                 tex_scale):
     """Add chromatin: interphase nuclei, metaphase plates, separating chromatids.

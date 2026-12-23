@@ -7,6 +7,7 @@ determinism, reset, containment and the C/N readout.
 Most tests compare rows of the population over time.  They run with ``turnover=0``, a culture in
 which no cell divides, dies or fires on its own; ``TestLifeCycle`` covers the default.
 """
+import cv2
 import numpy as np
 import pytest
 
@@ -190,7 +191,6 @@ class TestPreserved:
 
 def right_sides(sim):
     """Light pattern that covers the right-hand part of every cell on the sensor."""
-    import cv2
 
     mask = np.zeros((512, 512), np.uint8)
     for c in sim._cells:
@@ -204,7 +204,6 @@ def right_sides(sim):
 
 def raster(sim, scale=1.0):
     """Number of cells covering each pixel of the first well."""
-    import cv2
 
     size = int(1100 * scale)
     origin = sim.wells[0] - 550.0
@@ -321,7 +320,6 @@ class TestCrawling:
 
     def test_uniform_light_spreads_a_cell_evenly(self):
         """Light all over a cell gives a smooth broad margin, not a star."""
-        import cv2
 
         sim = make(warm=1.0)
         ok, _ = on_sensor(sim)
@@ -580,6 +578,20 @@ class TestLifeCycle:
                 worst = max(worst, teeth(np.asarray(sim.radii)))
                 run(sim, 2.0, dt)
         assert worst < 7
+
+    def test_ruffles_do_not_flicker(self):
+        """The membrane channel changes little between moments 0.02 s apart, everywhere in the field."""
+        sim = make(n_cells=45, seed=0, warm=1.0, turnover=1.0)
+        sim.current_objective = "20x"
+        change, before = [], None
+        for _ in range(60):
+            run(sim, 0.02, 0.02)
+            now = sim.renderer.render(2, sim.view_origin, sim.scale, (512, 512), t=sim.time)
+            now = cv2.GaussianBlur(now, (0, 0), 1.0)
+            if before is not None:
+                change.append(np.abs(now - before).max())
+            before = now
+        assert np.median(change) < 14 and max(change) < 45
 
     def test_nuclei_can_be_segmented(self):
         """Thresholding and splitting the H2B channel finds nearly every cell and little else."""
