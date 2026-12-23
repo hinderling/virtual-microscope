@@ -50,6 +50,33 @@ def outline_slope(c, R, S):
 
 
 @njit(cache=True, nogil=True)
+def soft_outline(c, R, Rm, Sm):
+    """Outline of cell c without its small ruffles: the cell body does not follow every fold of the edge."""
+    w = 13
+    Rm[c] = R[c]
+    tmp = np.empty(NT)
+    for _ in range(3):
+        tmp[:] = Rm[c]
+        run = 0.0
+        for k in range(-w, w + 1):
+            run += tmp[k % NT]
+        for i in range(NT):
+            Rm[c, i] = run / (2 * w + 1)
+            run += tmp[(i + w + 1) % NT] - tmp[(i - w) % NT]
+    outline_slope(c, Rm, Sm)
+
+
+@njit(cache=True, nogil=True, inline="always")
+def body_depth(d, x, y, c, cx, cy, Rm, Sm):
+    """Edge distance for the shape of the cell body: exact at the rim, smooth further in."""
+    if d <= 0.4:
+        return d
+    u = min((d - 0.4) / 3.0, 1.0)
+    u = u * u * (3.0 - 2.0 * u)
+    return d + u * (max(edge_distance(x, y, c, cx, cy, Rm, Sm), 0.4) - d)
+
+
+@njit(cache=True, nogil=True)
 def _neighbours(c, cx, cy, rmax, W, near):
     """Collect the cells that cell c could touch; returns how many there are."""
     n = 0
@@ -450,7 +477,9 @@ def microtubules(cells: CellField, n_tracks: int, nodes: int, seed: int) -> tupl
 def cell_optical_path(out, xc, yc, um_per_node, W, cx, cy, R, S, rmax, nuc, h_lam, h_nuc, tile):
     """Optical path difference of the same cells for phase contrast / DIC on a modular rig."""
     gh, gw = out.shape
+    Rm, Sm = np.empty_like(R), np.empty_like(R)
     for c in range(len(cx)):
+        soft_outline(c, R, Rm, Sm)
         ox0, oy0 = cx[c] - xc, cy[c] - yc
         ext = rmax[c] + 0.5
         for ty in range(-1, 2):
@@ -469,6 +498,6 @@ def cell_optical_path(out, xc, yc, um_per_node, W, cx, cy, R, S, rmax, nuc, h_la
                             continue
                         q = nucleus_q(x, y, c, cx, cy, nuc)
                         t = wrap_sample(tile, x, y, TILE_PER_UM)
-                        out[i, j] += 0.17 * cell_height(d, q, h_lam[c], h_nuc[c]) * (1.0 + 0.10 * t) + 0.14 / (
+                        out[i, j] += 0.17 * cell_height(body_depth(d, x, y, c, cx, cy, Rm, Sm), q, h_lam[c], h_nuc[c]) * (1.0 + 0.10 * t) + 0.14 / (
                             1.0 + np.exp((q - 1.0) / 0.10)
                         )

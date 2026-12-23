@@ -11,7 +11,17 @@ from __future__ import annotations
 import numpy as np
 from numba import njit
 
-from .cells import NT, ROUND, TILE_PER_UM, cell_height, edge_distance, nucleus_q, wrap_sample
+from .cells import (
+    NT,
+    ROUND,
+    TILE_PER_UM,
+    body_depth,
+    cell_height,
+    edge_distance,
+    nucleus_q,
+    soft_outline,
+    wrap_sample,
+)
 
 H = 0.01          # s, internal tick
 HIST = 100        # ticks remembered (1 s): longest exposure with full motion blur
@@ -452,7 +462,9 @@ def draw_cells(out, xc, yc, um_per_node, W, cx, cy, R, Sl, vel, rmax, nuc, h_lam
     light); inv_d == 0 is widefield, where brightness simply follows the thickness of the cell.
     """
     gh, gw = out.shape
+    Rm, Sm = np.empty_like(R), np.empty_like(R)
     for c in range(len(cx)):
+        soft_outline(c, R, Rm, Sm)
         ox0 = cx[c] - xc
         oy0 = cy[c] - yc
         ext = rmax[c] + 5.0
@@ -475,7 +487,7 @@ def draw_cells(out, xc, yc, um_per_node, W, cx, cy, R, Sl, vel, rmax, nuc, h_lam
                         t = wrap_sample(tile, x, y, TILE_PER_UM)
                         # Out-of-focus light spills a little over the edge.
                         spill = 1.0 / (1.0 + np.exp(-(d - 0.35) / 0.55))
-                        hh = cell_height(max(d, 0.02), q, h_lam[c], h_nuc[c])
+                        hh = cell_height(max(body_depth(d, x, y, c, cx, cy, Rm, Sm), 0.02), q, h_lam[c], h_nuc[c])
                         # Perinuclear membranes (ER, Golgi) are bright, the nucleus itself is not.
                         ring = np.exp(-((np.sqrt(q) - 1.35) / 0.55) ** 2)
                         body = hh * (1.0 + 0.55 * ring - 0.30 * np.exp(-q * q)) * (1.0 + 0.13 * t)
