@@ -40,7 +40,7 @@ OPD_GRAIN = 0.085
 OPD_NET = 0.040          # branched network of the lamellipodium
 
 # Phalloidin brightness (grey levels before the camera curve)
-F_LAMELLA, F_BODY, F_MESH, F_COMB = 15.0, 60.0, 20.0, 60.0
+F_LAMELLA, F_BODY, F_MESH, F_COMB = 15.0, 60.0, 20.0, 44.0
 F_FIBRE, F_ANCHOR, F_NET, F_EDGE, F_CORTEX, F_STRAND, F_BALL = 330.0, 210.0, 250.0, 34.0, 210.0, 62.0, 95.0
 
 NET_ANGLE = 0.61         # branches lie at about +-35 degrees to the direction of growth
@@ -129,7 +129,7 @@ def _weave(tile, d, x, y, phase):
     a = d * math.pi / N_DIR
     c, s = math.cos(a), math.sin(a)
     k = tile.shape[0] / TILE_UM
-    n = _tile(tile, ((x * c + y * s) / 1.9 + 17.3 * d + 29.0 * phase) * k, ((y * c - x * s) / 0.36 + 41.7 * d + 13.0 * phase) * k)
+    n = _tile(tile, ((x * c + y * s) / 2.4 + 17.3 * d + 29.0 * phase) * k, ((y * c - x * s) / 0.42 + 41.7 * d + 13.0 * phase) * k)
     return max(n, 0.0)
 
 
@@ -210,7 +210,7 @@ def lamellipodium(img, x, y, net, flow, tile, rough, x0, y0, scale, weave):
                     mx, my = nx[i] * (1 - t) + nx[i + 1] * t, ny[i] * (1 - t) + ny[i + 1] * t
                     tone = 0.0
                     # The mesh is no lattice: directions differ from place to place, and so does its density
-                    lean = 0.9 * _tile(rough, gx * tile_px * 0.8 + 50.0, gy * tile_px * 0.8)
+                    lean = 0.65 * _tile(rough, gx * tile_px * 0.8 + 50.0, gy * tile_px * 0.8)
                     clump = _tile(tile, gx * tile_px * 0.8, gy * tile_px * 0.8)
                     for side in (-1.0, 1.0):
                         d = (grow + side * NET_ANGLE) / math.pi * N_DIR + lean
@@ -220,7 +220,7 @@ def lamellipodium(img, x, y, net, flow, tile, rough, x0, y0, scale, weave):
                             X, Y = gx + mx * slide[r], gy + my * slide[r]
                             tone += share[r] * ((1 - fd) * _weave(tile, int(d0) % N_DIR, X, Y, phase[r])
                                                 + fd * _weave(tile, int(d0 + 1) % N_DIR, X, Y, phase[r]))
-                    v *= max(1.0 + weave * (0.62 * (tone - 0.8) + 0.30 * clump), 0.2)
+                    v *= max(1.0 + weave * (0.74 * (tone - 0.8) + 0.16 * clump), 0.2)
                 if v > img[j, k]:
                     img[j, k] = v
 
@@ -448,9 +448,10 @@ def actin_field(img, mask, maps, gx0, gy0, ox, oy, scale, pull, stain_comb, radi
                             t = d - f
                             t = t * t * (3.0 - 2.0 * t)
                             a = int(f) % N_COMB
+                            bend = (0.55 * _tile(coarse, X * 0.62 + 11.0, Y * 0.62 + 77.0) + 0.8 * broad) * cp
                             q = (a + 1) % N_COMB
-                            s0 = _tile(comb, (X * cs[a, 0] + Y * cs[a, 1]) * cp + 37.0 * a, (Y * cs[a, 0] - X * cs[a, 1]) * cp + 91.0 * a)
-                            s1 = _tile(comb, (X * cs[q, 0] + Y * cs[q, 1]) * cp + 37.0 * q, (Y * cs[q, 0] - X * cs[q, 1]) * cp + 91.0 * q)
+                            s0 = _tile(comb, (X * cs[a, 0] + Y * cs[a, 1]) * cp + 37.0 * a, (Y * cs[a, 0] - X * cs[a, 1]) * cp + 91.0 * a + bend)
+                            s1 = _tile(comb, (X * cs[q, 0] + Y * cs[q, 1]) * cp + 37.0 * q, (Y * cs[q, 0] - X * cs[q, 1]) * cp + 91.0 * q + bend)
                             v += F_COMB * g * (s0 * (1 - t) + s1 * t)
                     if ball > 0.0:
                         # Cortex of a sphere in projection: brightest at its rim
@@ -536,10 +537,16 @@ def draw_fibres(img, fib, fnode, ox, oy, scale, c, gain, relief):
             ha, hb, hc, hd = _hash(phase, 4 * q + 1), _hash(phase, 4 * q + 2), _hash(phase, 4 * q + 3), _hash(phase, 4 * q + 4)
             side = 0.0 if q == 0 else (1.0 if q % 2 else -1.0) * (0.35 + 0.65 * ha) * (1.0 + 0.45 * (q // 2)) * spread
             start, stop = (0.0, 1.0) if q == 0 or not bundle else (0.42 * hc * hc, 1.0 - 0.42 * hd * hd)
+            part = (1.4 + 3.2 * hb) * (1.0 if side > 0.0 else -1.0) if q > 0 and bundle and long > 14.0 and ha < 0.40 else 0.0
+            if part != 0.0:                 # this strand leaves the bundle for an adhesion nearby
+                stop = 0.90 + 0.10 * hd
             for i in range(m):
                 v = u[i]
                 near = min(min(v, 1.0 - v) / 0.16, 1.0)
                 off = side * (near * (2.0 - near)) * (1.0 + 0.55 * math.sin((3.0 + 5.0 * hb) * v + 6.28 * hc)) * scale
+                if part != 0.0:
+                    g = max((v if hd > 0.5 else 1.0 - v) - 0.40, 0.0) / 0.60
+                    off += part * g * g * (1.25 - 0.25 * g) * scale
                 off += (0.0 if relief else 0.12) * near * math.sin(9.0 * v + ph + 2.0 * q) * scale
                 qx[i], qy[i] = x[i] - ty[i] * off, y[i] + tx[i] * off
                 run = 1.0 + 0.30 * math.sin((3.0 + 4.0 * ha) * v + ph + q) + 0.20 * math.sin((11.0 + 6.0 * hb) * v + 2.3 * ph + 1.9 * q)
@@ -570,36 +577,61 @@ def draw_fibres(img, fib, fnode, ox, oy, scale, c, gain, relief):
 
 @njit(cache=True, fastmath=True, nogil=True)
 def draw_strands(img, strand, ox, oy, scale, gain, spike):
-    """Draw filopodia and tethers.  Tethers are taut tubes with a few swellings along them."""
-    m = 13
+    """Draw filopodia and tethers.
+
+    Tethers are thin tubes: taut or slack, some forked, and beaded where the membrane swells.
+    """
+    m = 21
     x, y, amp, sig, arc = np.empty(m), np.empty(m), np.empty(m), np.empty(m), np.zeros(m)
     buf = np.empty((2, m))
     for k in range(strand.shape[0]):
         s = strand[k]
         if s[K.S_KIND] == 0.0 or s[K.S_W] < 0.004:
             continue
-        dx, dy = s[K.S_X] - s[K.S_RX], s[K.S_Y] - s[K.S_RY]
         held = s[K.S_KIND] == K.RETRACT
         thick = s[K.S_THICK] if held else 0.75
-        for i in range(m):
-            t = i / (m - 1.0)
-            bow = s[K.S_BOW] * 4.0 * t * (1.0 - t)
-            x[i] = (s[K.S_RX] + dx * t - dy * bow - ox) * scale
-            y[i] = (s[K.S_RY] + dy * t + dx * bow - oy) * scale
-            if held:
-                run = 0.75 + 0.35 * math.sin(7.0 * t + 40.0 * s[K.S_BOW]) + 0.5 * math.exp(-((t - 1.0) / 0.10) ** 2)
-            else:
-                run = 1.0 - 0.6 * t
-            amp[i] = gain * s[K.S_W] * thick * run
-            sig[i] = 0.10 + 0.05 * thick
-        _stroke(img, x, y, amp, sig, arc, scale, 0.0, 0.0, buf)
-        if spike > 0.0 and not held:
-            # The bundle is rooted in the branched network
+        dx, dy = s[K.S_X] - s[K.S_RX], s[K.S_Y] - s[K.S_RY]
+        long = math.sqrt(dx * dx + dy * dy)
+        seed = s[K.S_LEN] if held else 0.5
+        swell = 1.1 * max(_hash(seed, 1) - 0.35, 0.0) if held else 0.0
+        limbs = 2 if held and long > 5.0 and _hash(seed, 2) < 0.30 else 1
+        for limb in range(limbs):
+            t0, tilt, reach = 0.0, 0.0, 1.0
+            if limb == 1:                   # a side branch to a foothold of its own
+                t0 = 0.30 + 0.35 * _hash(seed, 3)
+                tilt = (0.25 + 0.35 * _hash(seed, 4)) * (1.0 if seed > 0.5 else -1.0)
+                reach = (1.0 - t0) * (0.45 + 0.55 * _hash(seed, 5))
+            wave = 0.0 if not held else s[K.S_BOW] * (1.6 * _hash(seed, 6) - 0.3)
             for i in range(m):
                 t = i / (m - 1.0)
-                x[i] = (s[K.S_RX] - s[K.S_DX] * SPIKE * t - ox) * scale
-                y[i] = (s[K.S_RY] - s[K.S_DY] * SPIKE * t - oy) * scale
-                amp[i] = spike * s[K.S_W] * (1.0 - t) ** 0.7
+                u = t0 if limb == 1 else t
+                bow = s[K.S_BOW] * 4.0 * u * (1.0 - u) + wave * math.sin(6.283 * u)
+                a, b = u, bow
+                if limb == 1:
+                    a, b = a + reach * t, b + reach * t * (tilt + 0.3 * tilt * t)
+                x[i] = (s[K.S_RX] + dx * a - dy * b - ox) * scale
+                y[i] = (s[K.S_RY] + dy * a + dx * b - oy) * scale
+                if held:
+                    run = 0.75 + 0.30 * math.sin(7.0 * t + 40.0 * s[K.S_BOW]) + 0.5 * math.exp(-((t - 1.0) * long / 0.9) ** 2)
+                    for q in range(4):
+                        g = (t - 0.12 - 0.8 * _hash(seed, 8 + q + 4 * limb)) * long / 0.75
+                        if abs(g) < 2.5:
+                            run += swell * math.exp(-g * g)
+                    if limb == 1:
+                        run *= 0.7
+                else:
+                    run = 1.0 - 0.6 * t
+                amp[i] = gain * s[K.S_W] * thick * run
+                sig[i] = 0.10 + 0.05 * thick
+            _stroke(img, x, y, amp, sig, arc, scale, 0.0, 0.0, buf)
+        if spike > 0.0 and not held:
+            # The bundle is rooted in the branched network
+            root = SPIKE * (0.7 + 0.8 * _hash(0.5 + 3.0 * abs(s[K.S_BOW]), 1))
+            for i in range(m):
+                t = i / (m - 1.0)
+                x[i] = (s[K.S_RX] - s[K.S_DX] * root * t - ox) * scale
+                y[i] = (s[K.S_RY] - s[K.S_DY] * root * t - oy) * scale
+                amp[i] = spike * s[K.S_W] * (1.0 - t * (0.55 + 0.45 * t))
             _stroke(img, x, y, amp, sig, arc, scale, 0.0, 0.0, buf)
 
 
@@ -1226,7 +1258,7 @@ def _actin_patch(cu: K.Culture, v: CellView, blur, aggregates: float) -> np.ndar
         under = 0.15 + 0.85 * np.clip((under - 0.15) / 0.4, 0.0, 1.0)
         bumps(img, x, y, ra, rb, np.cos(fa[:, K.A_ANG]), np.sin(fa[:, K.A_ANG]),
               F_ANCHOR * np.minimum(1.3 * sz ** 0.8, 1.2) * gain * load * under, np.full(len(x), 1.3))
-    draw_strands(img, s.strand[m], *v.org, scale, F_STRAND, 2.2 * F_STRAND)
+    draw_strands(img, s.strand[m], *v.org, scale, F_STRAND, 3.0 * F_STRAND)
     t = s.trace[m]
     t = t[(t[:, K.T_ON] > 0) & (t[:, K.T_W] > 0.004)]
     if len(t):

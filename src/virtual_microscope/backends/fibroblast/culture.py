@@ -1029,7 +1029,7 @@ def _seed_fibres(c, p, act, n, fa, fib, fnode, env, near, dirs, ox, oy, uid, t, 
                 f[F_OFF] = 1.0
     want = c[FIB_TARGET] * min(env[E_ASM], 1.4)
     lack = want - count[VENTRAL] - count[CAP]
-    born = _events(rs, 0.9 * min(lack / 4.0, 1.5) * env[E_ASM], h) if lack > 0.0 else 0
+    born = _events(rs, 1.6 * min(lack / 6.0, 1.5) * env[E_ASM], h) if lack > 0.0 else 0
     for _ in range(born):
         for _ in range(24):
             a = int(_uni(rs) * MAX_FA)
@@ -1131,7 +1131,7 @@ def _seed_fibres(c, p, act, n, fa, fib, fnode, env, near, dirs, ox, oy, uid, t, 
 
     # Transverse arcs condense at the base of an active lamellipodium
     lead = c[LEAD]
-    if count[ARC] < 4.0 and lead > 14.0 and _hit(rs, 0.13 * min(lead / 40.0, 1.3) * env[E_ASM] * env[E_POLY], h):
+    if count[ARC] < 5.0 and lead > 14.0 and _hit(rs, 0.20 * min(lead / 40.0, 1.3) * env[E_ASM] * env[E_POLY], h):
         slot = _fibre_slot(fib)
         top = 0
         for i in range(n):
@@ -1366,7 +1366,7 @@ def _strands_step(c, p, act, net, n, fa, strand, trace, env, near, ox, oy, h, rs
     for k in range(MAX_STRAND):
         active += strand[k, S_KIND] == FILO
     # Filopodia and microspikes: bundles pushed out of the active edge, exploring and drawn back
-    if active < 22 and c[LEAD] > 6.0 and _hit(rs, 1.3 * min(c[LEAD] / 35.0, 1.3) * env[E_POLY], h):
+    for _ in range(_events(rs, 2.6 * min(c[LEAD] / 35.0, 1.5) * env[E_POLY], h) if active < 30 and c[LEAD] > 6.0 else 0):
         i = int(_uni(rs) * n)
         for _ in range(12):
             if act[i] > 0.25:
@@ -1375,7 +1375,7 @@ def _strands_step(c, p, act, net, n, fa, strand, trace, env, near, ox, oy, h, rs
         for k in range(MAX_STRAND):
             if strand[k, S_KIND] == 0.0 and act[i] > 0.25:
                 l, j = (i - 2) % n, (i + 2) % n
-                ang = math.atan2(-(p[j, 0] - p[l, 0]), p[j, 1] - p[l, 1]) + 0.52 * _gau(rs)
+                ang = math.atan2(-(p[j, 0] - p[l, 0]), p[j, 1] - p[l, 1]) + 0.38 * _gau(rs)
                 s = strand[k]
                 s[:] = 0.0
                 s[S_KIND] = FILO
@@ -1383,7 +1383,7 @@ def _strands_step(c, p, act, net, n, fa, strand, trace, env, near, ox, oy, h, rs
                 s[S_RX], s[S_RY] = p[i, 0], p[i, 1]
                 s[S_DX], s[S_DY] = math.cos(ang), math.sin(ang)
                 # Most are microspikes, bundles within the lamellipodium that hardly stick out of it
-                s[S_LEN] = 2.5 + 7.5 * _uni(rs) ** 1.5 if _uni(rs) < 0.42 else 0.5 + 0.9 * _uni(rs)
+                s[S_LEN] = 2.0 + 6.5 * _uni(rs) ** 1.8 if _uni(rs) < 0.26 else 0.3 + 0.9 * _uni(rs)
                 s[S_LIFE] = 4.0 + 9.0 * _uni(rs)
                 s[S_BOW] = 0.07 * _gau(rs)
                 break
@@ -1395,10 +1395,12 @@ def _strands_step(c, p, act, net, n, fa, strand, trace, env, near, ox, oy, h, rs
             continue
         v, _, _ = _sample(near, f[A_X] / GRID - ox, f[A_Y] / GRID - oy)
         if v < LOST:
-            f[A_TETHER] = -1.0              # each peg leaves one
+            f[A_TETHER] = -1.0              # each peg leaves at most one
+            if _uni(rs) > 0.45 + 1.6 * ball:
+                continue
             _new_tether(c, p, n, strand, f[A_X], f[A_Y], 10.0 + 30.0 * _uni(rs) ** 1.5, 0.55 + 0.45 * _uni(rs), 1.2 + 3.5 * min(3.0 * ball, 1.0), rs)
     # ... and so does any retreating edge, wherever it still sticks to the glass
-    for _ in range(_events(rs, (0.040 + 0.03 * min(3.0 * ball, 1.0)) * n, h) if c[PHASE] < DYING else 0):
+    for _ in range(_events(rs, (0.014 + 0.056 * min(3.0 * ball, 1.0)) * n, h) if c[PHASE] < DYING else 0):
         i = int(_uni(rs) * n)
         back = -net[i, NET_VEL]
         if back > 0.30 and act[i] < 0.35 and _uni(rs) < min(back / 1.6, 1.0):
@@ -1410,8 +1412,9 @@ def _strands_step(c, p, act, net, n, fa, strand, trace, env, near, ox, oy, h, rs
         s[S_AGE] += h
         rx, ry, d = _nearest(p, n, s[S_X], s[S_Y])
         ease = 1.0 - math.exp(-h / 1.2)
-        s[S_RX] += (rx - s[S_RX]) * ease
-        s[S_RY] += (ry - s[S_RY]) * ease
+        if s[S_KIND] == FILO or s[S_DY] == 0.0:
+            s[S_RX] += (rx - s[S_RX]) * ease
+            s[S_RY] += (ry - s[S_RY]) * ease
         d = math.hypot(s[S_X] - s[S_RX], s[S_Y] - s[S_RY])
         v, _, _ = _sample(near, s[S_X] / GRID - ox, s[S_Y] / GRID - oy)
         if s[S_KIND] == FILO:
@@ -1437,11 +1440,18 @@ def _strands_step(c, p, act, net, n, fa, strand, trace, env, near, ox, oy, h, rs
             else:
                 # The grip on the glass fails: the tether recoils into the cell and leaves a trace
                 if s[S_DX] == 0.0:
-                    _new_trace(trace, s, rs)
+                    if _uni(rs) < 0.45 and d > 3.0 and ball < 0.1:
+                        s[S_DY] = 1.0       # ... or it snaps at the cell and shrinks where it lies
+                    else:
+                        _new_trace(trace, s, rs)
                 s[S_DX] += h
-                pull = 1.0 - math.exp(-h * 0.22 * min(s[S_DX] / 2.0, 1.0))
-                s[S_X] += (s[S_RX] - s[S_X]) * pull
-                s[S_Y] += (s[S_RY] - s[S_Y]) * pull
+                pull = 1.0 - math.exp(-h * (0.22 - 0.10 * s[S_DY]) * min(s[S_DX] / 2.0, 1.0))
+                if s[S_DY] > 0.0:
+                    s[S_RX] += (s[S_X] - s[S_RX]) * pull
+                    s[S_RY] += (s[S_Y] - s[S_RY]) * pull
+                else:
+                    s[S_X] += (s[S_RX] - s[S_X]) * pull
+                    s[S_Y] += (s[S_RY] - s[S_Y]) * pull
                 goal = _step01(d / 3.0) * (1.0 if s[S_DX] < 14.0 else 0.0)
             if v > 0.62:
                 goal = 0.0
@@ -1480,7 +1490,10 @@ def _new_tether(c, p, n, strand, x, y, life, thick, room, rs):
     s[S_RX], s[S_RY], _ = _nearest(p, n, x, y)
     s[S_LIFE] = life
     s[S_THICK] = thick
-    s[S_BOW] = 0.035 * _gau(rs)             # taut, hence almost straight
+    slack = 1.0 - min(3.0 * c[ROUND], 1.0)  # those of a rounded cell are taut, hence almost straight
+    s[S_BOW] = (0.035 + 0.09 * slack * _uni(rs)) * _gau(rs)
+    s[S_LEN] = 0.02 + 0.96 * _uni(rs)       # decides on swellings and forks
+    s[S_DY] = 0.0                           # 1 once it has snapped off the cell
 
 
 @njit(cache=True)
