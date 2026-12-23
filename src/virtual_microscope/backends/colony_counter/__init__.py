@@ -3,7 +3,7 @@
 BACKEND_INFO = {
     "description": "Simulates bacterial colony plates for colony counting assays. Supports spread/streak plate types with optional blue-white screening and GFP.",
     "channels": ["plate-image", "blue-channel", "gfp-channel"],
-    "continuous": False,
+    "continuous": True,
     "extra_devices": ["Channel"],
     "specimen": "Bacterial colony plate (agar)",
     "modality": "Brightfield plate imaging",
@@ -26,7 +26,7 @@ BACKEND_INFO = {
 from virtual_microscope.backends.colony_counter.sim import ColonySim
 
 
-def create_sim(n_colonies=200, plate_type="spread", seed=42, distribution="random", staining=None, blue_fraction=0.3, colony_size_range=(3, 15), satellite_fraction=0.0, dynamic=False, growth_rate=0.1, max_colony_radius=20.0, zone_discs=None) -> ColonySim:
+def create_sim(n_colonies=200, plate_type="spread", seed=42, distribution="random", staining=None, blue_fraction=0.3, colony_size_range=(3, 15), satellite_fraction=0.03, dynamic=True, growth_rate=0.1, max_colony_radius=20.0, zone_discs=None) -> ColonySim:
     """Create a colony counter simulation."""
     return ColonySim(
         n_colonies=n_colonies,
