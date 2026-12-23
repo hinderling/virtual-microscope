@@ -65,6 +65,6 @@ def setup_zebrafish(n_rbc=900, cardiac_freq=2.5, seed=42, internal_scale=2):
     """Programmatic setup — .cfg is single source of truth for devices/channels."""
     sim = create_sim(n_rbc=n_rbc, cardiac_freq=cardiac_freq, seed=seed, internal_scale=internal_scale)
     # 2.5 heartbeats per second need more than the usual 10 updates per second to look alive
-    core = load_cfg(sim, Path(__file__).parent / "zebrafish.cfg", tick_hz=30)
+    core = load_cfg(sim, Path(__file__).parent / "zebrafish.cfg")
     core.setState("Temperature", 9)  # 28°C optimal
     return core, sim

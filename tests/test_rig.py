@@ -412,7 +412,8 @@ class TestSampleHotSwapAndStateSync:
             assert sim_b.state_devices["EpiLED"]["wavelength_nm"] == 0
 
             # Dynamic pixel size updated for sim_b (0.5 / 4 at 40x)
-            assert core.getPixelSizeUm() == pytest.approx(0.125)
+            # The smear shows 180 world px at 40x, not 128 as most samples do
+            assert core.getPixelSizeUm() == pytest.approx(0.5 * 180 / 512)
 
             # RGB frame snaps cleanly on the same Camera device
             rgb_b = rig.snap_channel("Brightfield")

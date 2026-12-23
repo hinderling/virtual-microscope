@@ -102,7 +102,7 @@ class SimServer(GenericDevice):
         if getattr(sim, 'continuous', False) and hasattr(sim, 'step'):
             from virtual_microscope.engine.realtime import RealtimeEngine
             engine = RealtimeEngine(sim, time_scale=1.0,
-                                    tick_hz=10, idle_timeout=30.0,
+                                    idle_timeout=30.0,
                                     bridge=bridge)
             engine.patch_snap_frame()
             engine.start()

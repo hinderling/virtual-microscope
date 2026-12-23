@@ -115,7 +115,7 @@ def load_cfg(sim, cfg_path: Path, *,
              factory_kwargs: dict | None = None,
              realtime: bool | None = None,
              time_scale: float = 1.0,
-             tick_hz: int = 10,
+             tick_hz: float | None = None,
              idle_timeout: float = 30.0) -> UniMMCore:
     """Load a backend .cfg after pre-creating the simulation with custom params.
 
@@ -181,7 +181,7 @@ def load_cfg(sim, cfg_path: Path, *,
         engine.patch_snap_frame()
         engine.start()
         bridge._engine = engine
-        logger.info("RealtimeEngine auto-started for %s (tick_hz=%d, idle_timeout=%.0fs)",
+        logger.info("RealtimeEngine auto-started for %s (tick_hz=%s, idle_timeout=%.0fs)",
                     type(sim).__name__, tick_hz, idle_timeout)
 
     return core

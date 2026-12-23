@@ -299,7 +299,7 @@ class MicroscopeRig:
         *,
         realtime: bool = False,
         time_scale: float = 1.0,
-        tick_hz: int = 10,
+        tick_hz: float | None = None,
         idle_timeout: float = 30.0,
     ) -> UniMMCore:
         """Mount (or hot-swap) a biological sample onto this hardware rig.

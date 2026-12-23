@@ -1421,7 +1421,7 @@ def load_wellplate(
     seed: int = 0,
     realtime: bool | None = None,
     time_scale: float = 1.0,
-    tick_hz: int = 10,
+    tick_hz: float | None = None,
     idle_timeout: float = 30.0,
 ) -> tuple[UniMMCore, WellPlateBridge]:
     """Load any compatible microscopy backend onto a multi-well plate.
@@ -1494,7 +1494,7 @@ def load_wellplate(
         engine.start()
         bridge._engine = engine
         logger.info(
-            "RealtimeEngine started for WellPlateBridge(%s on %s, tick_hz=%d)",
+            "RealtimeEngine started for WellPlateBridge(%s on %s, tick_hz=%s)",
             backend,
             bridge.plate.name,
             tick_hz,

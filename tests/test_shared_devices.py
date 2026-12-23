@@ -1,12 +1,14 @@
-"""What every backend shares: camera gain, pixel size and the place where projected light lands."""
+"""What every backend shares: camera gain, pixel size, projected light and the live engine."""
 
 import importlib
+import time
 
 import cv2
 import numpy as np
 import pytest
 
 from virtual_microscope.engine import simulation_bridge as sb
+from virtual_microscope.engine.realtime import RealtimeEngine
 
 
 def _open(name):
@@ -98,3 +100,24 @@ def test_projected_light_lands_where_the_camera_sees_it(name):
     core.snapImage()
     assert np.abs(where(sim) - expected).max() < tolerance
     bridge.set_slm_mask(None)
+
+
+@pytest.mark.parametrize(("step_ms", "lowest", "highest"), [(0.0, 18.0, 31.0), (60.0, 4.0, 10.5)])
+def test_live_engine_is_smooth_but_leaves_time_for_the_camera(step_ms, lowest, highest):
+    """Cheap simulations move about as often as a live view refreshes, expensive ones less often."""
+    class Sample:
+        ticks = 0
+
+        def step(self, dt):
+            self.ticks += 1
+            time.sleep(step_ms / 1000.0)
+
+    sample = Sample()
+    engine = RealtimeEngine(sample)
+    engine.start()
+    time.sleep(1.0)                 # it needs a few ticks to learn what a step costs
+    first, start = sample.ticks, time.monotonic()
+    time.sleep(1.5)
+    rate = (sample.ticks - first) / (time.monotonic() - start)
+    engine.stop()
+    assert lowest < rate < highest

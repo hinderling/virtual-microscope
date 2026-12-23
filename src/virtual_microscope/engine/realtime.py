@@ -18,6 +18,10 @@ import time
 logger = logging.getLogger(__name__)
 
 
+SMOOTH_HZ = 30.0       # ticks per second of a cheap simulation
+CALM_HZ = 10.0         # ... and of an expensive one
+
+
 class RealtimeEngine:
     """Background dynamics engine for any sim with a step(dt) method.
 
@@ -26,11 +30,13 @@ class RealtimeEngine:
         time_scale: Wall-clock seconds to sim-seconds multiplier.
             1.0 = real-time, 5.0 = 5x faster.
         tick_hz: Background ticks per second (controls step granularity).
+            ``None`` ticks at up to 30 Hz, so that motion looks smooth live, and
+            slows down by itself (down to 10 Hz) when a step is expensive.
         max_dt: Maximum sim-time per tick (prevents large jumps when
             snap_frame blocks the engine thread). Default 1.0s sim-time.
     """
 
-    def __init__(self, sim, time_scale: float = 1.0, tick_hz: int = 10,
+    def __init__(self, sim, time_scale: float = 1.0, tick_hz: float | None = None,
                  max_dt: float = 1.0, idle_timeout: float = 0.0,
                  bridge=None):
         self._sim = sim
@@ -115,7 +121,8 @@ class RealtimeEngine:
                    if hasattr(self._sim, 'step_autonomous')
                    else self._sim.step)
 
-        interval = 1.0 / self._tick_hz
+        interval = 1.0 / (self._tick_hz or SMOOTH_HZ)
+        cost = 0.0
         while not self._stop.wait(interval):
             if self._paused:
                 last = time.monotonic()  # reset clock so no jump on resume
@@ -135,6 +142,7 @@ class RealtimeEngine:
             if self._max_dt > 0:
                 dt = min(dt, self._max_dt)
             with self._lock:
+                began = time.monotonic()
                 try:
                     step_fn(dt)
                     # Tick SLM processor so stimulation decays
@@ -143,3 +151,6 @@ class RealtimeEngine:
                         self._bridge._slm_processor.tick(dt)
                 except Exception:
                     logger.exception("RealtimeEngine step error")
+                cost += 0.2 * (time.monotonic() - began - cost)
+            if self._tick_hz is None:       # leave most of the time to the camera
+                interval = min(max(1.0 / SMOOTH_HZ, 3.0 * cost), 1.0 / CALM_HZ)

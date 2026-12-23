@@ -734,7 +734,7 @@ class SimulationBridge:
         *,
         realtime: bool = False,
         time_scale: float = 1.0,
-        tick_hz: int = 10,
+        tick_hz: float | None = None,
         idle_timeout: float = 30.0,
     ) -> None:
         """Mount a biological simulation onto this bridge without reloading devices.
