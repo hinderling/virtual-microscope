@@ -286,7 +286,22 @@ class CellRenderer:
             fresh = np.where(stage == MITOSIS, ease(cleft, 0.3, 1.0), 1.0 - ease(age, 0.0, 4.0))[some, None]
             out *= 1.0 - fresh * ease(inner, -0.2, 0.8)
             slope = np.gradient(np.hstack([r[some, -1:], r[some], r[some, :1]]), axis=1)[:, 1:-1] * (N_OUT / _TWO_PI) / r[some]
-            r[some] += rough[some, None] * lobe * out * np.sqrt(1.0 + np.minimum(slope * slope, 3.0))
+            out *= rough[some, None] * lobe
+            split = stage[some] == MITOSIS
+            parted = np.where(split, ease(cleft[some], 0.0, 0.3), 1.0 - ease(age[some], 0.0, 5.0))
+            plain = out * (1.0 + (np.sqrt(1.0 + np.minimum(slope * slope, 3.0)) - 1.0) * (1.0 - parted[:, None]))
+            # the two halves of a dividing cell bulge around their own centres, as they will when they are cells
+            for q in np.flatnonzero(split & (parted > 0.0)):
+                k, s = some[q], st[some[q], cl.SPINDLE]
+                sep = np.where(along[q] > 0.0, side[q], -side[q]) * parted[q]
+                px, py = r[k] * _COS - sep * np.cos(s), r[k] * _SIN - sep * np.sin(s)
+                far = 1.0 + out[q] / np.maximum(np.hypot(px, py), 1.0)
+                px, py = px * far + sep * np.cos(s), py * far + sep * np.sin(s)
+                a = np.arctan2(py, px) % _TWO_PI
+                order = np.argsort(a)
+                r[k] = np.interp(_ANG, a[order], np.hypot(px, py)[order], period=_TWO_PI)
+                plain[q] = 0.0
+            r[some] += plain
         some = np.flatnonzero(dying & (rough > 1e-3))
         if len(some):
             blebs = np.array([looks[i].blebs for i in some])
@@ -356,6 +371,7 @@ class CellRenderer:
         shape[:, ra.S_CLEAVE], shape[:, ra.S_SPINDLE] = form[:, life.F_CLEAVE], st[:, cl.SPINDLE]
         shape[:, ra.S_SEP1:ra.S_FILL + 1] = form[:, life.F_SEP1:life.F_FILL + 1]
         shape[:, ra.S_CLOSE] = ease(cleft, 0.70, 1.0)
+        shape[:, ra.S_FRESH] = np.where(stage == MITOSIS, 0.0, 1.0 - ease(age, 0.0, 5.0))
         shape[:, ra.S_LEAN], shape[:, ra.S_TILT] = st[:, cl.LEAN], st[:, cl.TILT]
 
         known = stack("nucleoli").reshape(-1, N_NUCLEOLI, 7)
@@ -559,7 +575,7 @@ class CellRenderer:
         g = self._edge_distance(g, scale)
         args = (mode, out, aux, base, lens, float(scale), np.asarray(origin, float), g["cen"], g["rim"], g["dist"], g["dist_org"],
                 float(g["dist_scale"]), g["dist_shape"], g["nuc"], g["nrim"], g["nucleoli"], g["shape"],
-                level, g["tex"], self.tiles.web_layers(g["keys"], t).astype(np.float32), fine, coarse, self.tiles.fixed("chromatin", scale),
+                level, g["tex"], self.tiles.web_layers(self.pop.kin[g["vis"]], t).astype(np.float32), fine, coarse, self.tiles.fixed("chromatin", scale),
                 self.tiles.fixed("ridges", scale), self.tiles.fixed("web", scale), (fine.shape[0] - 1) / Tiles.WORLD, float(t))
         parallel_ranges(shape[0], ra.draw_cells, *args, min_per_worker=32)
         return out, aux, base, lens

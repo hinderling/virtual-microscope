@@ -140,7 +140,7 @@ def body_form(base_r, area0, growth, stage, clock, age, spread, lean, tilt, out)
         f[F_SEP1] = lobe * q * np.sqrt(SEAM * SEAM + 2.0 * odd + (odd * q) ** 2)
         f[F_SEP2] = lobe * q * np.sqrt(SEAM * SEAM - 2.0 * odd + (odd * q) ** 2)
         f[F_SKEW] = 0.65 * tilt[i] * lobe * 4.0 * (q * (1.0 - q)) ** 2
-        f[F_FILL] = lobe * q * (2.2 * (1.0 - q) + 0.10)
+        f[F_FILL] = lobe * q * (2.2 * (1.0 - q) + 0.02)
         f[F_CLEAVE] = _ease(clock[i], (T_SEGREGATE[0], T_FURROW[0] + 1.0)) if stage[i] == MITOSIS else 0.0
 
 

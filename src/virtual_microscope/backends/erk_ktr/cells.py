@@ -127,6 +127,7 @@ CUSHION = 6.0           # ... and the width over which the thick cell body resis
 # ── rounding up ───────────────────────────────────────────────────────
 ROUND_TAU = 3.8         # s
 
+EDGE_VMAX = 10.0        # um/s: no edge is faster, however hard it is pushed or pulled
 DEPART = 1.0            # um/s: speed at which two sisters part
 
 # ── signalling ────────────────────────────────────────────────────────
@@ -660,7 +661,8 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
             room = slack * g                  # (see the note on step size below)
             g *= inv_dth / rv
             extra = vel * (np.sqrt(one + g * g) - one)
-            VEL[v] = max(F(-14.0), min(F(14.0), vel + max(-room, min(room, extra))))
+            vel += max(-room, min(room, extra))
+            VEL[v] = vel / np.sqrt(one + vel * vel * F(1.0 / EDGE_VMAX ** 2))
         tense = F(LINE_TENSION * (1.0 + 45.0 * (1.0 - spread) ** 4))
         ruffly, most, cap = F(LINE_TENSION * 5.0 * drive), F(0.22 * _DTH * _DTH / dt), F(0.22 / dt)
         fvx, fvy, fstiff = F(vx), F(vy), F(stiff)
@@ -684,9 +686,10 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
         for v in range(nv):
             r[i, v] += VEL[v] * dt + (ball - r[i, v]) * k_ball * (1.0 - hold[v])
         if cleave > 0.0:                  # the contractile ring and the spindle set the shape
+            ring = 1.0 - np.exp(-dt * 7.0 * cleave * (1.0 + 4.0 * (form[i, F_SEP1] / form[i, F_LOBE1]) ** 2))
             for v in range(nv):
                 goal = _two_lobes(_COS[v] * cspin + _SIN[v] * sspin, _SIN[v] * cspin - _COS[v] * sspin, form[i], st[TILT])
-                r[i, v] += (goal - r[i, v]) * (1.0 - np.exp(-dt * 7.0 * cleave))
+                r[i, v] += (goal - r[i, v]) * ring
         cx += vx * dt
         cy += vy * dt
         # 6. a gripped point does not slip: undo what the sampling smeared
@@ -963,12 +966,14 @@ class Population:
             "traits": zeros(N_TRAIT), "state": zeros(N_STATE), "signals": zeros(N_SIG), "form": zeros(N_FORM),
             "released": zeros(3), "modes": zeros(N_MODE, 2), "adh": zeros(N_ADH, 5), "tex": zeros(2),
             "cell_well": zeros(dtype=np.int64), "seeds": zeros(dtype=np.int64), "ids": zeros(dtype=np.int64),
+            "kin": zeros(dtype=np.int64),       # the organelles, handed down unchanged
             "clone": zeros(dtype=np.int64),     # what a mother's chromosomes and round shape look like; shared by her daughters
             "lit": zeros(dtype=bool), "radii": zeros(N_VERT), **{name: zeros(N_VERT, dtype=np.float32) for name in self._PER_VERTEX[1:]},
         }
         self._bind()
         self.centers[:], self.seeds[:], self.cell_well[:], self.ids[:] = centers, seeds, cell_well, np.arange(n)
         self.clone[:] = 2 * self.seeds
+        self.kin[:] = self.seeds
         self.next_id = n
         self.row_of = {i: i for i in range(n)}
         self.lineage: list[tuple] = []      # (time, "division", mother, daughter, daughter) or (time, "death", cell)
@@ -1158,7 +1163,7 @@ class Population:
             order = np.argsort(phi)
             seen = np.interp(_ANG, phi[order], np.hypot(half[:, 0], half[:, 1])[order], period=_TWO_PI)
             # the side of the furrow was hardly sampled from the middle of the mother: there it is a disc ...
-            away = life.ease(np.cos(_ANG - spindle) * sign, -0.6, 0.0)
+            away = life.ease(np.cos(_ANG - spindle) * sign, -0.90, -0.60)
             seen = lobe + (seen - lobe) * away
             # ... cut off by the new membrane between the sisters
             ca, sa = np.cos(_ANG - spindle), np.sin(_ANG - spindle)

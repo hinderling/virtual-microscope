@@ -24,8 +24,8 @@ SLAB_H = 1.05                   # height of the cell body away from the nucleus
 
 # columns of ``shape``, one row per cell
 (S_MOUND, S_WIDTH, S_AXIS, S_ELONG, S_SPREAD, S_NUC_ANG, S_ROUND_R, S_SOFT, S_ENVELOPE, S_AMOUNT, S_WEB, S_GLARE,
- S_PLATE, S_CLEAVE, S_SPINDLE, S_SEP1, S_SEP2, S_LOBE1, S_LOBE2, S_SKEW, S_FILL, S_CLOSE, S_LEAN, S_TILT) = range(24)
-N_SHAPE = 24
+ S_PLATE, S_CLEAVE, S_SPINDLE, S_SEP1, S_SEP2, S_LOBE1, S_LOBE2, S_SKEW, S_FILL, S_CLOSE, S_LEAN, S_TILT, S_FRESH) = range(25)
+N_SHAPE = 25
 
 
 @njit(cache=True, nogil=True, fastmath=True)
@@ -215,6 +215,7 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, lens, scale, origin, cen, rim, 
         inwards = F(tex[i, 1] - 0.75 * time)
         lone, tilt = shape[i, S_LEAN], shape[i, S_TILT]
         deep = max(F(dist[i].max()), one) if flat > zero else one       # the dome peaks where the edge is furthest away
+        deep += (lobe1 - deep) * F(shape[i, S_FRESH])                   # a newborn is still as thick as her mother was
         cell_x, cell_y = cen[i, 0], cen[i, 1]
         gs = F(dist_scale)
         g_lim = F(dist_shape[i, 1]) - F(1.01)
@@ -281,7 +282,7 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, lens, scale, origin, cen, rim, 
                     e2 = lobe2 - np.sqrt((a + sep2) ** 2 + (b - skew) ** 2)
                     e = max(e1, e2) + F(0.25) * fill * max(zero, one - abs(e1 - e2) / fill) ** 2
                     ray = max(RAY[m], zero)
-                    near = _ease(0.5 - (a - sep1) / lobe1 if a > zero else 0.5 + (a + sep2) / lobe2)
+                    near = _ease(0.1 - 1.15 * (a - sep1) / lobe1 if a > zero else 0.1 + 1.15 * (a + sep2) / lobe2)
                     e = min(ray, max(e, zero) * F(near) + ray * F(1.0 - near))
                     # it grows inwards from the furrow
                     if close > zero:
@@ -295,6 +296,7 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, lens, scale, origin, cen, rim, 
 
             # texture, attached to the nucleus but renewed and warped all the time
             ndx0, ndy = F(wx0 - nuc[i, 0]), F(wy - nuc[i, 1])
+            web_x, web_y = F(wx0 - nuc[i, 0] + tex[i, 0]), F(wy - nuc[i, 1] + tex[i, 1])
             tx, ty = (wx0 - nuc[i, 0] + tex[i, 0]) * tex_scale, (wy - nuc[i, 1] + tex[i, 1]) * tex_scale
             _grain(fine, n, tx, ty, step, G1)
             _grain(coarse, n, tx, ty, step, G2)
@@ -363,7 +365,7 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, lens, scale, origin, cen, rim, 
             for m in range(n):
                 near = ORG[m]
                 if near > F(0.02) and COV[m] > zero:
-                    ox, oy = ndx0 + F(m) * um + F(0.55) * G2[m], ndy + F(0.55) * G3[m]
+                    ox, oy = web_x + F(m) * um + F(0.55) * G2[m], web_y + F(0.55) * G3[m]
                     a = (web_at[i, 0, 0] * _sample(web, (ox + web_at[i, 0, 1]) * fine_scale, (oy + web_at[i, 0, 2]) * fine_scale)
                          + web_at[i, 1, 0] * _sample(web, (ox + web_at[i, 1, 1]) * fine_scale, (oy + web_at[i, 1, 2]) * fine_scale))
                     ORG[m] = near * a / (one + F(0.28) * max(a, zero))         # crowded, not stacked
