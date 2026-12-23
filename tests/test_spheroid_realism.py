@@ -232,3 +232,17 @@ def test_volume_view_leaves_the_microscope_untouched():
     rgb = sim.render_3d_live_dead(yaw=40, pitch=10, degrees=True)
     assert rgb.shape == (512, 512, 3) and rgb.dtype == np.uint8 and rgb.max() > 100
     assert (sim.rot_yaw, sim.rot_pitch, sim.volumetric_3d, sim.mode) == (0.2, 0.1, False, 1)
+
+
+def test_contacts_slide_instead_of_flipping_pixels():
+    """A focus step far below the resolution must not switch pixels from one cell to the next."""
+    sim = create_sim(seed=42)
+    sim.current_objectiv, sim.mode = 40, 1
+    flipped = 0
+    for z in np.linspace(-80.0, -58.0, 12):
+        frames = []
+        for step in (0.0, 0.004):
+            sim.focal_plane = float(z + step)
+            frames.append(sim._render_viewport(1).copy())          # before camera noise
+        flipped += int((np.abs(frames[1] - frames[0]) > 5.0).sum())
+    assert flipped < 120, f"{flipped} pixels jumped in 12 images"

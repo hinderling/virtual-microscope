@@ -202,6 +202,11 @@ def shade(cal, phase, dark, f1, f2, i1, i2, x0, y0, px, z, pos, M, reach, R, war
             mix, mem, other, e = 0.0, 0.0, 0.0, 2.3 if b < 0 else 0.5 * min(d2 - d1, 7.0)
             if b >= 0 and d2 - d1 < 4.6:
                 e = 0.5 * (d2 - d1)
+                # rounded saddle where two cells meet the medium
+                k = 1.8 - (d2 - d1)
+                if k > 0.0:
+                    d1 -= k * k / 7.2
+                    d2 -= k * k / 7.2
                 hx, hy, hz = _grad(x - pos[b, 0] + wx, y - pos[b, 1] + wy, z - pos[b, 2] + wz, M, b)
                 # How much of the neighbour is in focus here: it shows where this cell ends
                 other = _cdf((reach[b] - d2) / (math.sqrt((hx * hx + hy * hy) * sxy * sxy + hz * hz * sz * sz) + 1e-3)) * alpha[b]
@@ -213,16 +218,14 @@ def shade(cal, phase, dark, f1, f2, i1, i2, x0, y0, px, z, pos, M, reach, R, war
                 if q < 9.0:
                     q = 1.0 + 0.25 * q
                     mem = other * tm / math.sqrt(tm * tm + s2) / (q * q)
-                # rounded saddle where two cells meet the medium
-                k = 1.8 - (d2 - d1)
-                if k > 0.0:
-                    d1 -= k * k / 7.2
             cov = _cdf((reach[a] - d1) / se) * alpha[a]
             if cov + other <= 0.002:
                 continue
             # Weights of the two cells; symmetric, so nothing changes across the bisector
             wa = cov * (1.0 - mix * other)
             wb = other * (1.0 - (1.0 - mix) * cov)
+            # What is inside this cell fades towards the contact, where the neighbour takes over
+            own = 1.0 - 2.0 * mix
             # Cell-fixed frame; two copies of the texture creep through each other, so it churns
             bx = R[0, 0] * qx + R[1, 0] * qy + R[2, 0] * qz
             by = R[0, 1] * qx + R[1, 1] * qy + R[2, 1] * qz
@@ -260,21 +263,22 @@ def shade(cal, phase, dark, f1, f2, i1, i2, x0, y0, px, z, pos, M, reach, R, war
             if want == 1:
                 ves = (0.42 * _cdf((t1 - 1.15) * 2.2) + 0.40 * _cdf((t0 - 1.25) * 2.0)) * (1.0 - nuc)
                 lens = min(e, reach[a] - d1, 3.0) * (1.0 / 3.0)
-                s = bright[a] * (0.80 + 0.20 * lens * (2.0 - lens) + 0.13 * t2 + 0.07 * t1 + 0.05 * t0 * (1.0 - nuc)
-                                 - ves + 0.21 * nuc - 0.18 * nucleolus - 0.62 * chrom)
-                cal[v, u] = (max(s, 0.0) * wa + 0.95 * bright[b] * wb) * (1.0 - 0.62 * mem)
+                s = 0.20 * lens * (2.0 - lens) + 0.13 * t2 + 0.07 * t1 + 0.05 * t0 * (1.0 - nuc) \
+                    - ves + 0.21 * nuc - 0.18 * nucleolus - 0.62 * chrom
+                s = bright[a] * max(0.85 + own * (s - 0.05), 0.0)
+                cal[v, u] = (s * wa + 0.85 * bright[b] * wb) * (1.0 - 0.72 * mem * cov)
             else:
                 g = grain[a]
                 body = 1.0 - 0.75 * nuc
-                n = dens[a] * (1.0 + 0.14 * g * t2 + (0.17 * t1 + 0.20 * t0) * g * body
-                               - 0.17 * nuc + 0.42 * nucleolus + 0.5 * chrom)
+                n = dens[a] * (1.0 + own * (0.14 * g * t2 + (0.17 * t1 + 0.20 * t0) * g * body
+                                            - 0.17 * nuc + 0.42 * nucleolus + 0.5 * chrom))
                 # Every cell is a small lens: thickest in its middle
                 lens = min(e, reach[a] - d1, 3.6) * (1.0 / 3.6)
                 phase[v, u] = n * wa + dens[b] * wb + (0.60 * lens * (2.0 - lens) - (0.07 + 0.16 * warp[v, u, 3]) * mem) * cov
                 spots = 0.6 * _cdf((t1 - 1.0) * 1.8) + 0.9 * _cdf((t0 - 1.1) * 1.6)
                 # The sign of the line along a contact depends on how the membranes lie: it comes and goes
-                line = mem * (0.035 + 0.07 * warp[v, u, 3])
-                dark[v, u] = (0.20 * g * spots * body + line + 0.08 * chrom + 0.05 * nucleolus + 0.02 * g) * cov
+                line = mem * (0.048 + 0.085 * warp[v, u, 3])
+                dark[v, u] = (own * (0.20 * g * spots * body + 0.08 * chrom + 0.05 * nucleolus + 0.02 * g) + line) * cov
 
 
 @njit(cache=True, nogil=True, fastmath=True)

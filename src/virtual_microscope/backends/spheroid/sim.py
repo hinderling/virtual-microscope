@@ -92,6 +92,9 @@ class _View:
         self.B = _Grid(0, 0, q / s, w // q, h // q)
         self.B.x0, self.B.y0 = x + 0.5 * self.B.px, y + 0.5 * self.B.px
         self.sxy = max(sxy, 0.40 * self.A.px)
+        # Sections soften their edges analytically with one half of this blur and pass through a
+        # real point spread with the other, which also hides the pixels where three cells meet
+        self.half = math.sqrt(0.5) * self.sxy
 
     def to_fine(self, field, plane=None):
         """Coarse canvas -> fine canvas (or only the part covered by ``plane``)."""
@@ -438,9 +441,9 @@ class SpheroidSim(SimBase):
     def _calcein(self, c: dict, v: "_View", z0: float) -> np.ndarray:
         fine, coarse = v.A.zeros(), v.B.zeros()
         path = self._light_path(c, v, z0)["path"]
-        p = self._sections.cut(c, v.A, z0, v.sxy, v.sz, margin=3.0)
+        p = self._sections.cut(c, v.A, z0, v.half, v.sz, margin=3.0)
         if p is not None:
-            sharp = self._sections.shade(c, p, True)
+            sharp = blur(self._sections.shade(c, p, True), v.half / p.px)
             # Scattering on the way out turns part of the sharp image into a blurred one
             half = cv2.resize(sharp, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
             soft = cv2.resize(blur(half, 0.95 / v.A.px), (p.w, p.h), interpolation=cv2.INTER_LINEAR)
@@ -460,7 +463,7 @@ class SpheroidSim(SimBase):
         """Light of the layers above and below the focus."""
         for dz, thick in _LAYERS:
             sig = v.tan * dz + 0.6
-            weight = 0.050 * thick * math.exp(-dz / 26.0)
+            weight = 0.043 * thick * math.exp(-dz / 26.0)
             for z in (z0 - dz, z0 + dz):
                 if c["lo"][2] < z < c["hi"][2]:
                     g = v.B.around(c, sig / 1.6, 2.5 * sig)
@@ -535,9 +538,9 @@ class SpheroidSim(SimBase):
     def _bright_layers(self, c: dict, v: "_View", z0: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Log-intensity detail (fine, coarse), phase and absorption of the focal stack."""
         fine, coarse, phase, dark = v.A.zeros(), v.B.zeros(), v.A.zeros(), v.A.zeros()
-        p = self._sections.cut(c, v.A, z0, v.sxy, 1.3 * v.sz, margin=6.0)
+        p = self._sections.cut(c, v.A, z0, v.half, 1.3 * v.sz, margin=6.0)
         if p is not None:
-            ph, dk = self._sections.shade(c, p, False)
+            ph, dk = (blur(f, v.half / p.px) for f in self._sections.shade(c, p, False))
             phase[p.slice], dark[p.slice] = ph, dk
             # Refraction: a slight defocus turns edges of the refractive index into bright / dark lines
             wide = cv2.resize(ph, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
