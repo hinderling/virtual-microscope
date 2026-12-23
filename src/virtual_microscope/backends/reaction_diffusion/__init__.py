@@ -33,7 +33,7 @@ from virtual_microscope.backends.reaction_diffusion.sim import ReactionDiffusion
 from virtual_microscope._init_standard import load_cfg
 
 
-def create_sim(grid_size=512, preset="waves", F=None, K=None, steps_per_snap=200, seed=42) -> ReactionDiffusionSim:
+def create_sim(grid_size=512, preset="waves", F=None, K=None, steps_per_snap=None, seed=42) -> ReactionDiffusionSim:
     """Create a reaction-diffusion simulation."""
     return ReactionDiffusionSim(
         grid_size=grid_size,
@@ -47,7 +47,7 @@ def create_sim(grid_size=512, preset="waves", F=None, K=None, steps_per_snap=200
     )
 
 
-def setup_reaction_diffusion(grid_size=512, preset="waves", F=None, K=None, steps_per_snap=200, seed=42):
+def setup_reaction_diffusion(grid_size=512, preset="waves", F=None, K=None, steps_per_snap=None, seed=42):
     """Programmatic setup — .cfg is single source of truth for devices/channels."""
     sim = create_sim(grid_size=grid_size, preset=preset, F=F, K=K, steps_per_snap=steps_per_snap, seed=seed)
     core = load_cfg(sim, Path(__file__).parent / "reaction_diffusion.cfg")
