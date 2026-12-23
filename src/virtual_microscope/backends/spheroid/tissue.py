@@ -365,8 +365,8 @@ class Tissue:
         self._update_depth(1e3)
         self.vol = self._volumes(self.radii())
         debris = self.bits.copy()
-        for _ in range(50):
-            self._advance(0.5, 1.0, None)
+        for h in [0.5] * 50 + [0.1] * 15:                    # ends with the step of the live view
+            self._advance(h, 1.0, None)
         self.bits = debris
         self.time = self.clock = 0.0
         self.killed_by_drug = 0
@@ -482,7 +482,7 @@ class Tissue:
 
         rho = np.linalg.norm(self.pos, axis=1) + 1e-9
         if flow:
-            v += self._turnover_flow(h, r, rho)
+            v += self._turnover_flow(h, r, rho, 1.0 - away)
         if free.any():
             v[free] += self._drift(self.pos[free], self.det[free], unit[free], self.seed[free], self.mot[free])
         speed = np.linalg.norm(v, axis=1)
@@ -492,7 +492,7 @@ class Tissue:
         if free.any():
             self._confine(free)
 
-    def _turnover_flow(self, h, r, rho) -> np.ndarray:
+    def _turnover_flow(self, h, r, rho, held) -> np.ndarray:
         """Radial creep that carries tissue from where volume is made to where it is lost."""
         vol = self._volumes(r)
         grid = self._flow_r
@@ -507,8 +507,7 @@ class Tissue:
         total = np.concatenate([[0.0], np.cumsum(gain)])
         v = total / (3.0 * 0.68 * np.maximum(grid, 9.0) ** 2) * np.minimum(1.0, grid / 9.0)
         self._flow_v += (1.0 - math.exp(-h / 6.0)) * (v - self._flow_v)
-        speed = np.interp(rho, self._flow_r, self._flow_v)
-        speed[self.det >= 0.0] = 0.0
+        speed = np.interp(rho, self._flow_r, self._flow_v) * held
         return self.pos * (speed / np.maximum(rho, 1e-6))[:, None]
 
     def _drift(self, p, age, unit, seed, wander) -> np.ndarray:
@@ -519,9 +518,8 @@ class Tissue:
         v += (self._convection(p) + 0.05 * wander) * smooth(age / 12.0)[:, None]
         v[:, 2] -= (0.06 + 0.12 * ((seed % 991) / 991.0)) * smooth(age / 12.0)
         gap = p[:, 2] - self.floor(np.hypot(p[:, 0], p[:, 1]))
-        slow = smooth(gap / 9.0)
-        v[:, :2] *= (0.12 + 0.88 * slow)[:, None]
-        v[:, 2] = np.where(gap < 6.0, 0.25 * (6.0 - gap), v[:, 2] * slow)
+        v[:, :2] *= (0.12 + 0.88 * smooth(gap / 9.0))[:, None]
+        v[:, 2] = v[:, 2] * smooth((gap - 5.0) / 6.0) + 0.25 * np.maximum(0.0, 6.0 - gap)
         return v
 
     def _convection(self, p) -> np.ndarray:
