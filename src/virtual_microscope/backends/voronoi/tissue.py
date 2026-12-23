@@ -56,6 +56,8 @@ ROUGH = 0.13              # speed of junctional fluctuations (nodes/s)
 FULL = 1.12               # wished-for area relative to the room there is: keeps the sheet under slight pressure
 PRESSURE = 1.1            # outward speed per relative lack of area (nodes/s)
 
+RUNNERS, RUN_TIME = 5, 8.0        # every n-th granule is a vesicle that travels; persistence of a run (s)
+
 # Organelle kinds
 GRANULE, MITO, DROPLET, ENDOSOME = 0, 1, 2, 3
 
@@ -154,14 +156,15 @@ def stir(phi, live, mx_, my_, h, pos, vel, speed, kind, home, nuc, nr, env, nois
     n_sub = max(1, int(math.ceil(dt / 0.5)))
     s = dt / n_sub
     m = nr.shape[1]
-    decay = math.exp(-s / 1.6)
-    kick = math.sqrt(1.0 - decay * decay)
     c = 0
     for q in range(live.shape[0]):
         k = live[q]
         for a in range(pos.shape[1]):
             x, y = pos[k, a, 0], pos[k, a, 1]
             vx, vy = vel[k, a, 0], vel[k, a, 1]
+            # Vesicles on a microtubule run for many seconds, everything else jostles
+            decay = math.exp(-s / (RUN_TIME if kind[k, a] == 0 and a % RUNNERS == 0 else 1.6))
+            kick = math.sqrt(1.0 - decay * decay)
             for _ in range(n_sub):
                 vx = decay * vx + kick * noise[c]
                 vy = decay * vy + kick * noise[c + 1]
@@ -272,6 +275,13 @@ class Epithelium:
         self.wobble = np.zeros((cap, 1), np.float32)
         self.walks = Walks(wave=(cap, 8), nuc_walk=(cap, 2), nucl_walk=(cap, N_NUCL, 3), org_walk=(cap, N_ORG, 2),
                            chrom_walk=(cap, N_CHR, 3), wobble=(cap, 1))
+        # How a cell looks in transmitted light: size and strength of its grain, width of the clear
+        # rim, tendency to bulge.  Drawn from a stream of its own.
+        self.skin, self.skin_aim = np.zeros((cap, 4)), np.zeros((cap, 4))
+        self.looks = np.random.default_rng([int(seed), 13])
+        n_w = 7
+        self.relief_wave = np.column_stack([self.looks.choice([-2, -1, 1, 2], (n_w, 2)), self.looks.uniform(0, 6.283, n_w),
+                                            self.looks.uniform(0.5, 1.0, n_w)])
         self.poke = np.zeros((cap, 2), np.int64)
         self.rough_map = LivingNoise(NOISE, ((3.0, 1.0), (6.0, 0.7)), 11.0, int(seed) * 7 + 1)
 
@@ -376,6 +386,9 @@ class Epithelium:
         self.poke[k] = rng.integers(0, NOISE, 2)
         self.polar[k] = rng.standard_normal(2)
         self.walks.renew(self, k, self.noise)
+        look = self.looks.standard_normal(4)
+        self.skin[k] = np.exp(0.24 * look[0]), np.exp(0.34 * look[1]), 2.6 * np.exp(0.40 * look[2]), 0.22 * look[3]
+        self.skin_aim[k] = self.skin[k]                             # daughters start like their mother
         for a in range(N_ORG):
             self._new_organelle(k, a)
         r = 0.62 * math.sqrt(self.a_ref / math.pi) * np.sqrt(rng.uniform(0.25, 1.4, N_ORG))
@@ -435,6 +448,25 @@ class Epithelium:
         m = self.mit[k]
         r = np.where(m < 0.0, 0.0, smooth(m / ROUND) * (1.0 - smooth((m - FLATTEN) / (DONE - FLATTEN))))
         return np.maximum(r, 0.9 * smooth(self.ext[k] / 16.0))
+
+    def outside(self, k) -> np.ndarray:
+        """Share of an extruded cell that sits on top of the sheet instead of in it."""
+        size = np.sqrt(np.maximum(self.area(k), 0.0) / self.a_ref)
+        return np.where(self.ext[k] >= 0, smooth((self.ext[k] - 8.0) / 18.0) * (1.0 - smooth((size - 0.30) / 0.45)), 0.0)
+
+    def relief(self, x, y) -> np.ndarray:
+        """Slow undulation of the sheet: about +1 where cells stand tall and dome, -1 where they lie flat."""
+        x, y = np.asarray(x) / self.w, np.asarray(y) / self.hgt
+        out = 0.0
+        for kx, ky, phase, a in self.relief_wave:
+            out = out + a * np.cos(2.0 * math.pi * (kx * x + ky * y) + phase)
+        return out / math.sqrt(0.5 * float((self.relief_wave[:, 3] ** 2).sum()))
+
+    def raised(self, k) -> np.ndarray:
+        """How far a cell has bulged out of the sheet: follows the rounding, but takes its time."""
+        mit = self.mit[k]
+        rise = np.where((mit >= 0) & (mit < ANAPHASE), smooth((mit - 0.5) / 15.5), 1.0)
+        return np.where(mit >= 0, np.where(mit < ANAPHASE, rise, self.roundness(k)), self.roundness(k))
 
     def furrow(self, k) -> np.ndarray:
         """Opening of the contractile ring between two sisters: 1 open .. 0 closed."""
@@ -566,7 +598,7 @@ class Epithelium:
         mother = int(self.id[a])
         keep = {n: np.copy(getattr(self, n)[a]) for n in (
             "vx", "vy", "base", "mit", "axis", "wobble", "hoechst", "ecad", "bulk", "tex", "splay", "poke",
-            "chrom", "chrom_walk", "polar", "nuc", "wave")}
+            "chrom", "chrom_walk", "polar", "nuc", "wave", "skin")}
         org = {n: getattr(self, n)[a].copy() for n in ("org_vel", "org_kind", "org_look", "org_amp", "org_walk")}
         spot = self.org[a].copy()
         for q, side in ((a, -1.0), (b, 1.0)):
@@ -659,6 +691,7 @@ class Epithelium:
     def _contents(self, dt: float) -> None:
         """Nuclei, chromosomes, organelles."""
         k, rng = self.live, self.noise
+        self.skin[:, 1:] += (self.skin_aim[:, 1:] - self.skin[:, 1:]) * (1.0 - math.exp(-dt / 50.0))
         self.walks.step(self, dt, rng, wave=40.0, nuc_walk=55.0, nucl_walk=45.0, org_walk=25.0, chrom_walk=6.0, wobble=12.0)
         a = math.exp(-dt / 25.0)
         self.spin = a * self.spin + math.sqrt(1.0 - a * a) * gauss(rng, (self.cap,))
@@ -700,6 +733,7 @@ class Epithelium:
         self.org_amp[k] += (1.0 - self.org_amp[k]) * (1.0 - math.exp(-dt / 45.0))
         n_sub = max(1, int(math.ceil(dt / 0.5)))
         speed = np.where(self.org_kind == MITO, 0.10, 0.24) * self.scale * (1.0 - 0.45 * self.nocodazole)
+        speed[:, ::RUNNERS] += (0.55 * self.scale * (1.0 - self.nocodazole)) * (self.org_kind[:, ::RUNNERS] == GRANULE)
         stir(self.phi, k, self.mx, self.my, self.h, self.org, self.org_vel, speed, self.org_kind,
              self.org_look[:, :, 5], self.nuc, self.nr, env, gauss(rng, (len(k) * N_ORG * 2 * n_sub,)), dt)
 

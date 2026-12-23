@@ -14,9 +14,10 @@ from numba import njit
 FAR = np.float32(-1e3)
 
 # Columns of the per-cell table used by the shading kernels
-(CX, CY, ROUND, HEIGHT, BALL_R, BALL_H, BX, BY, SISTER, RING, AXC, AXS, MIDX, MIDY, TX, TY,
- ECAD, SPLAY0, SPLAY1, SPLAY2, SPLAY3, CYTO, FURROW, DYING) = range(24)
-N_COL = 24
+(CX, CY, ROUND, HEIGHT, BALL_R, BALL_H, SISTER, RING, AXC, AXS, MIDX, MIDY, TX, TY,
+ ECAD, SPLAY0, SPLAY1, SPLAY2, SPLAY3, CYTO, BULGE, LIFT, DOMED, NUCX, NUCY, NUCR,
+ GRAIN, COARSE, RIM) = range(29)
+N_COL = 29
 
 
 @njit(cache=True, nogil=True)
@@ -186,11 +187,21 @@ def _ball(px, py, r_px, d, table, k):
     return math.sqrt(max(f32(1.0) - u * u, f32(0.0)))
 
 
+@njit(cache=True, fastmath=True, nogil=True, inline="always")
+def _hump(q2):
+    """Compact stand-in for ``exp(-q2)``."""
+    v = max(np.float32(1.0) - np.float32(0.25) * q2, np.float32(0.0))
+    v *= v
+    return v * v
+
+
 @njit(cache=True, fastmath=True, nogil=True)
 def shade_phase(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coarse, dish, tile_px, nuc, opd, scat, gleam):
-    """Optical path (rad) of cell bodies and their borders.
+    """Optical path (rad) of the sheet: flat cell bodies, their contents and their borders.
 
-    ``gleam`` is the extra light that a rounded cell, a small ball lens, throws into the image.
+    A border is bright where two tall, bulging cells meet in a cleft.  Between spread cells the
+    path hardly changes and the line all but vanishes; where a tall cell stands next to a flat
+    one it has a dark and a pale side.  Rounded cells are laid on top by :func:`lay_body`.
     """
     h, w = id1.shape
     f32 = np.float32
@@ -202,8 +213,9 @@ def shade_phase(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coa
             d = edge[y, x]
             scat[y, x] = f32(0.0)
             gleam[y, x] = f32(0.0)
+            wx, wy = f32(ox + (x + 0.5) / s), f32(oy + (y + 0.5) / s)
             if k < 0 or cover[y, x] < one:                            # matrix and serum protein on the bare dish
-                u, v = f32(ox + (x + 0.5) / s) * f32(256.0 / ww), f32(oy + (y + 0.5) / s) * f32(256.0 / wh)
+                u, v = wx * f32(256.0 / ww), wy * f32(256.0 / wh)
                 bare = f32(0.020) * _bilinear(dish, f32(5.0) * u, f32(5.0) * v) + f32(0.014) * _bilinear(dish, u, v)
             else:
                 bare = f32(0.0)
@@ -211,56 +223,178 @@ def shade_phase(id1, id2, edge, near, cover, table, ox, oy, s, ww, wh, fine, coa
             if k < 0 or cover[y, x] <= f32(0.0):
                 continue
             d = max(d, f32(0.0))
-            wx, wy = f32(ox + (x + 0.5) / s), f32(oy + (y + 0.5) / s)
             dx = wx - table[k, CX]
             dy = wy - table[k, CY]
             dx -= fw * f32(math.floor(dx / fw + half))
             dy -= fh * f32(math.floor(dy / fh + half))
-            m = table[k, ROUND]
-            tf = _bilinear(fine, (dx + table[k, TX]) * tile_px, (dy + table[k, TY]) * tile_px)
-            tc = _bilinear(coarse, (dx + table[k, TX]) * tile_px, (dy + table[k, TY]) * tile_px)
-            # Apical surface: falls off towards the border, bulges over the nucleus
-            t = one - min(max(d, f32(0.0)) / f32(5.0), one)
-            t = one - t * t * t
-            r2 = (dx * dx + dy * dy) / (table[k, BALL_R] * table[k, BALL_R])
-            bump = math.exp(f32(-1.5) * r2)
-            flat = table[k, HEIGHT] * (f32(0.50) + f32(0.10) * t + f32(0.30) * bump)
-            # The cleft between two cells is where the light path is shortest; how clearly it
-            # shows depends on how steeply the lateral membranes stand
-            seam = vary = f32(0.0)
-            if d < f32(6.5):
+            high, bulge, lift = table[k, HEIGHT], table[k, BULGE], table[k, LIFT]
+            q = tile_px * table[k, COARSE]
+            tf = _bilinear(fine, (dx + table[k, TX]) * q, (dy + table[k, TY]) * q)
+            tc = _bilinear(coarse, (dx + table[k, TX]) * q, (dy + table[k, TY]) * q)
+            # Organelles crowd around the nucleus; the margin of the cell is thin and clear
+            nx, ny = dx - table[k, NUCX], dy - table[k, NUCY]
+            out = max(math.sqrt(nx * nx + ny * ny) - table[k, NUCR], f32(0.0)) / table[k, BALL_R]
+            crowd = one / (one + f32(9.0) * out * out)
+            t = one - min(d / table[k, RIM], one)
+            t = one - t * t * (f32(3.0) - f32(2.0) * t)
+            crowd *= crowd * (one + f32(0.25) * tc)
+            crowd = (crowd + table[k, LIFT] * (f32(0.35) - crowd)) * t
+            amount = side = f32(0.0)
+            if d < f32(7.0):
                 j = id2[y, x]
-                vary = f32(0.6)
+                strong, step, vary = bulge * bulge, f32(0.0), f32(0.0)
                 if j >= 0:
                     ex = wx - table[j, CX]
                     ey = wy - table[j, CY]
                     ex -= fw * f32(math.floor(ex / fw + half))
                     ey -= fh * f32(math.floor(ey / fh + half))
-                    vary = _bilinear(coarse, (dx + ex + table[k, TX] + table[j, TX]) * tile_px * f32(0.18),
-                                     (dy + ey + table[k, TY] + table[j, TY]) * tile_px * f32(0.18))
-                    vary = min(max(f32(0.55) + f32(0.60) * vary, f32(-0.45)), f32(1.7))
-                    m2 = max(m, table[j, ROUND])
-                    vary *= one - f32(0.7) * m2
-                    sure = min(max((near[y, x] - edge[y, x]) / f32(1.1), f32(0.0)), one)
-                    vary = f32(0.55) + sure * (vary - f32(0.55))      # see shade_junctions
-                # Upright membranes give a fine line, slanting ones a broad one
-                seam = d / (f32(0.44) + f32(0.20) * abs(vary))
-                seam = math.exp(-seam * seam)
-                flat -= table[k, HEIGHT] * f32(0.38) * seam * vary
-                wide = d / f32(1.9) - one
-                flat += f32(0.05) * vary * math.exp(-wide * wide)    # cortical ridge next to the cleft
-            grain = (f32(0.060) * tf + f32(0.055) * tc) * t * (f32(0.55) + f32(0.6) * bump) * (one - f32(0.80) * nuc[y, x])
+                    u = (dx + ex + table[k, TX] + table[j, TX]) * tile_px
+                    v = (dy + ey + table[k, TY] + table[j, TY]) * tile_px
+                    vary = f32(0.85) * _bilinear(coarse, u * f32(0.16), v * f32(0.16))
+                    if d < f32(2.4):                                  # short bends of the line itself
+                        q = one - d / f32(2.4)
+                        vary += f32(0.45) * q * _bilinear(coarse, u * f32(0.5), v * f32(0.5))
+                    sure = min(max((near[y, x] - edge[y, x]) / f32(1.1), f32(0.0)), one)      # see shade_junctions
+                    vary *= sure
+                    step = sure * (bulge - table[j, BULGE])
+                    high += f32(0.5) * sure * (table[j, HEIGHT] - high) * _hump(d * d / f32(4.0))     # no kink at the contact
+                    strong = bulge * (bulge + sure * (table[j, BULGE] - bulge))
+                    lift = max(lift, lift + sure * (table[j, LIFT] - lift))
+                # Irregular along its length: broken here, bright there
+                line = min(max(f32(0.42) + f32(0.62) * vary, f32(-0.12)), f32(1.5)) * (f32(0.10) + f32(1.05) * strong)
+                if near[y, x] < f32(2.6):
+                    corner = near[y, x] / f32(1.3)
+                    dot = max(_bilinear(dish, wx * f32(0.31), wy * f32(0.31)), f32(0.0))
+                    line += f32(0.42) * dot * (f32(0.25) + strong) * _hump(corner * corner)
+                wide = f32(0.34) + f32(0.42) * max(line, f32(0.0)) + f32(0.35) * abs(step)
+                q = d / wide
+                amount = line * _hump(q * q)
+                # The flank of a tall cell is dark, its flat neighbour pale; steep flanks show a second line
+                q = d / f32(7.0)
+                flank = f32(12.2) * q * (one - q) * (one - q) * (one - q) * min(q * f32(5.0), one)
+                side = high * flank * (f32(0.17) * step + f32(0.035) * line)
+                q = (d - f32(2.3) - f32(0.8) * vary) / f32(0.45)
+                amount += f32(0.55) * max(step - f32(0.12), f32(0.0)) * _hump(q * q)
+                # Below a rounded cell nothing of its footprint shows
+                amount *= one - lift
+                side -= high * f32(0.46) * amount
+            flat = high * (f32(0.52) + f32(0.05) * t + f32(0.10) * bulge * min(d / f32(9.0), one) + f32(0.24) * crowd) + side
+            grain = table[k, GRAIN] * (f32(0.066) * tf + f32(0.060) * tc) * t * (f32(0.22) + f32(1.05) * crowd) * (one - f32(0.80) * nuc[y, x])
+            m = table[k, DOMED]
             body = (one - m) * flat + (one - f32(0.55) * m) * grain
-            if m > f32(0.002):
-                bx = wx - table[k, BX]
-                by = wy - table[k, BY]
-                bx -= fw * f32(math.floor(bx / fw + half))
-                by -= fh * f32(math.floor(by / fh + half))
-                z = _ball(bx, by, math.sqrt(bx * bx + by * by), d, table, k)
-                body += m * (f32(0.35) * table[k, HEIGHT] + table[k, BALL_H] * z * (one + f32(0.035) * tc + f32(0.02) * tf))
+            if m > f32(0.0):                                          # contracted cells without cadherins
+                z = _ball(dx, dy, math.sqrt(dx * dx + dy * dy), d, table, k)
+                body += m * (f32(0.35) * high + table[k, BALL_H] * z * (one + f32(0.035) * tc + f32(0.02) * tf))
                 gleam[y, x] = cover[y, x] * m * (f32(2.0) - m) * table[k, BALL_H] * z * z * z * (one + f32(0.10) * tc + f32(0.06) * tf)
             opd[y, x] = body * cover[y, x] + bare * (one - cover[y, x])
-            scat[y, x] = cover[y, x] * (f32(0.05) * seam * abs(vary) + f32(0.15) * m)
+            scat[y, x] = cover[y, x] * f32(0.05) * abs(amount)
+
+
+@njit(cache=True, fastmath=True, nogil=True)
+def inflate(mask, pinch, u, rounds):
+    """Shape of a rounded cell from its outline, like a soap film blown up over it.
+
+    Solves ``laplace(u) = -1`` inside ``mask`` with ``u = 0`` outside by conjugate gradients.
+    ``2 sqrt(u)`` is the half sphere for a circle and the obvious generalisation for any other
+    outline; ``pinch`` ties the film down where the contractile ring has cut in.
+    """
+    h, w = mask.shape
+    f32 = np.float32
+    stiff = f32(4.0) + f32(5.0) * (f32(1.0) - mask) + f32(5.0) * pinch
+    u[:] = f32(0.0)
+    r = mask.copy()
+    z = r / stiff
+    p = z.copy()
+    a = np.zeros((h, w), np.float32)
+    rz = 0.0
+    for j in range(h):
+        for i in range(w):
+            rz += r[j, i] * z[j, i]
+    for _ in range(rounds):
+        pa = 0.0
+        for j in range(1, h - 1):
+            for i in range(1, w - 1):
+                a[j, i] = stiff[j, i] * p[j, i] - p[j, i - 1] - p[j, i + 1] - p[j - 1, i] - p[j + 1, i]
+                pa += p[j, i] * a[j, i]
+        if pa <= 1e-12:
+            break
+        al = f32(rz / pa)
+        new = 0.0
+        for j in range(1, h - 1):
+            for i in range(1, w - 1):
+                u[j, i] += al * p[j, i]
+                r[j, i] -= al * a[j, i]
+                z[j, i] = r[j, i] / stiff[j, i]
+                new += r[j, i] * z[j, i]
+        be = f32(new / max(rz, 1e-20))
+        rz = new
+        for j in range(1, h - 1):
+            for i in range(1, w - 1):
+                p[j, i] = z[j, i] + be * p[j, i]
+
+
+@njit(cache=True, fastmath=True, nogil=True, inline="always")
+def _spline(a, j, i, wy, wx):
+    s = np.float32(0.0)
+    for m in range(4):
+        s += wy[m] * (wx[0] * a[j + m, i] + wx[1] * a[j + m, i + 1] + wx[2] * a[j + m, i + 2] + wx[3] * a[j + m, i + 3])
+    return s
+
+
+@njit(cache=True, fastmath=True, nogil=True, inline="always")
+def _weights(t, w):
+    w[0] = (1 - t) ** 3 / 6.0
+    w[1] = (3 * t ** 3 - 6 * t * t + 4) / 6.0
+    w[2] = (-3 * t ** 3 + 3 * t * t + 3 * t + 1) / 6.0
+    w[3] = t ** 3 / 6.0
+
+
+@njit(cache=True, fastmath=True, nogil=True)
+def lay_body(u, glow, u0, v0, step, unit, top, lift, inward, stay, height, mx_, my_, scale, fine, coarse, opd, loss, gleam):
+    """Lay a rounded cell over the sheet.
+
+    ``u`` is the solution of :func:`inflate`, ``glow`` the halo it throws on the cells around it,
+    both on grid nodes; pixel x lies at node ``u0 + x * step``.  ``unit`` is the radius (nodes)
+    that counts as height 1, ``stay`` the presence.  ``lift`` runs from 0 (flat) to 1; with ``inward`` > 0 the margin
+    rises first and the middle follows.  ``(mx_, my_)`` is the texture position of pixel 0 and
+    ``scale`` the texture samples per pixel.
+    """
+    h, w = opd.shape
+    nh, nw = u.shape
+    f32 = np.float32
+    one = f32(1.0)
+    x0, x1 = max(int(math.ceil((1.0 - u0) / step)), 0), min(int(math.floor((nw - 3.01 - u0) / step)) + 1, w)
+    y0, y1 = max(int(math.ceil((1.0 - v0) / step)), 0), min(int(math.floor((nh - 3.01 - v0) / step)) + 1, h)
+    wx, wy = np.empty(4, np.float32), np.empty(4, np.float32)
+    top = f32(max(top, 0.05))
+    for y in range(y0, y1):
+        v = v0 + y * step
+        j = int(v)
+        _weights(v - j, wy)
+        for x in range(x0, x1):
+            q = u0 + x * step
+            i = int(q)
+            _weights(q - i, wx)
+            shine = _spline(glow, j - 1, i - 1, wy, wx)
+            z = f32(2.0) * math.sqrt(max(_spline(u, j - 1, i - 1, wy, wx) - f32(0.10), f32(0.0))) / f32(unit)
+            if z <= f32(0.0) and shine < f32(0.003):
+                continue
+            a, b = f32(mx_ + x * scale), f32(my_ + y * scale)
+            tc, tf = _bilinear(coarse, a, b), _bilinear(fine, a, b)
+            # From the margin towards the middle
+            g = min(max(lift * (one + inward) - inward * min(z / top, one), f32(0.0)), one)
+            g = f32(stay * (0.35 + 0.65 * lift)) * g * g * (f32(3.0) - f32(2.0) * g)
+            c = min(z / f32(0.42), one)
+            c = g * c * c * (f32(3.0) - f32(2.0) * c)
+            # The path stays short of where phase contrast turns over, or the granules would invert:
+            # what makes a round cell bright is refraction
+            opd[y, x] = opd[y, x] * (one - f32(0.60) * c) + g * f32(0.16) * height * z + c * (f32(0.075) * tc + f32(0.085) * tf)
+            loss[y, x] += c * f32(0.08)
+            # Light gathers in the middle and, more so, along the steep flank
+            q = (z - f32(0.50)) / f32(0.24)
+            shade = (f32(0.075) + f32(0.055) * z * z + f32(0.095) * f32(lift * lift) * math.exp(-q * q)) * min(z / f32(0.3), one)
+            gleam[y, x] = gleam[y, x] * (one - c) + g * height * shade * max(one + f32(0.42) * tc + f32(0.40) * tf, f32(0.2)) \
+                + (one - c) * shine * max(one + f32(0.55) * _bilinear(coarse, a * f32(0.31), b * f32(0.31)), f32(0.1))
 
 
 @njit(cache=True, fastmath=True, nogil=True)
@@ -444,6 +578,24 @@ def stamp_ellipses(out, gx, gy, ga, gb, gc, gs, amp, soft, owner, who):
                 if z <= f32(0.0):
                     continue
                 out[y, x] += gain * (soft[q] * z * z + (one - soft[q]) * math.sqrt(z))
+
+
+@njit(cache=True, fastmath=True, nogil=True)
+def lay_debris(up, opd, loss, gleam, fine, coarse, mx_, my_, scale):
+    """Things that float above the sheet: thin ones are pale shadows, thick ones gather light."""
+    h, w = up.shape
+    f32 = np.float32
+    one = f32(1.0)
+    for y in range(h):
+        for x in range(w):
+            p = up[y, x]
+            if p > f32(0.0):
+                a, b = f32(mx_ + x * scale), f32(my_ + y * scale)
+                p *= max(one + f32(0.30) * _bilinear(coarse, a, b) + f32(0.22) * _bilinear(fine, a, b), f32(0.2))
+                p = one - math.exp(-p)
+                opd[y, x] += f32(0.42) * p * (one - f32(0.6) * p)
+                gleam[y, x] += f32(0.60) * p * p
+                loss[y, x] += f32(0.05) * p
 
 
 @njit(cache=True, fastmath=True, nogil=True)

@@ -114,6 +114,8 @@ class LivingEpitheliumSim(VoronoiSim):
         self._tissue = t = Epithelium(self.width, self.height, self._n_wanted, seed, self._jitter, share)
         self._textures = Textures(int(seed))
         self._debris = Debris(t.w, t.hgt, seed, math.sqrt(t.a_ref / math.pi))
+        self._shed()                                         # cells that are on their way out from the start
+        self._debris.step(1e-6, t)
         self._listed = t.live.copy()
         self._sort_listing()
 
@@ -300,13 +302,16 @@ class LivingEpitheliumSim(VoronoiSim):
             before = len(t.live)
             t.step(dt)
             self._textures.step(dt * max(t.pace, 0.02))
-            for k in t.expelled:
-                self._debris.shed(k, *t.position(np.array([k]))[0])
-            t.expelled.clear()
+            self._shed()
             if t.births or len(t.live) != before:
                 self._relist()
         self._debris.step(dt, t)
         self._view_cache = None
+
+    def _shed(self) -> None:
+        for k in self._tissue.expelled:
+            self._debris.shed(k, *self._tissue.position(np.array([k]))[0])
+        self._tissue.expelled.clear()
 
     def _environment(self, dt: float) -> None:
         """Reagents arrive and are washed out gradually, the medium flows, the field pulls."""
@@ -622,7 +627,7 @@ def _illumination(h: int, w: int, fluo: bool) -> np.ndarray:
         # The lamp is never perfectly centred
         out = np.exp(-0.62 * ((u - 0.07) ** 2 + (v + 0.05) ** 2) / 0.5)
     else:
-        out = 1.0 + 0.07 * u - 0.045 * v - 0.16 * ((u - 0.05) ** 2 + (v + 0.08) ** 2)
+        out = 1.0 + 0.09 * u - 0.06 * v - 0.30 * ((u - 0.07) ** 2 + (v + 0.10) ** 2)
         # Dust on the camera window and the condenser: small rings and vague shadows
         for _ in range(5):
             cx, cy, r = rng.uniform(0, w), rng.uniform(0, h), rng.uniform(0.010, 0.022) * w

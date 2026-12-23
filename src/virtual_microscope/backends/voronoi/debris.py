@@ -27,15 +27,19 @@ class Debris:
     def __init__(self, width: float, height: float, seed: int, cell_radius: float):
         self.w, self.h = float(width), float(height)
         self.rng = np.random.default_rng([int(seed), 21])
+        self.turn = np.random.default_rng([int(seed), 22])      # tumbling
         self.r_cell = float(cell_radius)
         self.n_rest = max(3, int(round(PER_AREA * width * height)))
         cap = self.cap = 3 * self.n_rest + 24
         self.kind = np.zeros(cap, np.int64)
         self.amp = np.zeros(cap)                   # presence, 0 = free slot
         self.aim = np.zeros(cap)                   # presence it is heading for
+        self.show = np.ones(cap)                   # how far a corpse has come out of the sheet
         self.x, self.y, self.z = np.zeros(cap), np.zeros(cap), np.zeros(cap)
         self.vx, self.vy, self.vz = np.zeros(cap), np.zeros(cap), np.zeros(cap)
         self.rot, self.spin = np.zeros(cap), np.zeros(cap)
+        self.tip, self.roll = np.zeros(cap), np.zeros(cap)      # angle and speed of the turn out of the image plane
+        self.above = np.zeros((cap, LUMPS))        # height of the pieces within an item (um)
         self.size = np.ones(cap)
         self.age = np.zeros(cap)
         self.rider = np.full(cap, -1)              # slot of the sheet cell it still belongs to
@@ -73,7 +77,7 @@ class Debris:
         self.rider[i] = -1
         self.vx[i] = self.vy[i] = self.vz[i] = 0.0
         self.rot[i], self.spin[i] = rng.uniform(0, 2 * math.pi), rng.normal(0.0, 0.03)
-        self.size[i] = 1.0
+        self.size[i] = self.show[i] = 1.0
         self.wobble[i] = rng.normal(0.0, 1.0, (LUMPS, 2))
         p = self.lump[i]
         p[:] = 0.0
@@ -100,12 +104,18 @@ class Debris:
             r = rng.uniform(0.5, 1.4, m)
             p[:m] = np.column_stack([rng.normal(0.0, 1.2, (m, 2)), r, rng.uniform(0.6, 1.5, m), np.zeros(m)])
 
+        extent = np.hypot(p[:, 0], p[:, 1]).max() + 0.5
+        self.above[i] = np.where(p[:, 2] > 0, self.turn.uniform(-0.8, 0.8, LUMPS) * extent, 0.0)
+        self.tip[i] = 0.0
+        self.roll[i] = self.turn.choice([-1.0, 1.0]) * self.turn.uniform(0.03, 0.10)
+
     def shed(self, slot: int, x: float, y: float) -> None:
         """The sheet begins to squeeze out the cell in ``slot``."""
         i = self._free()
         self._reset(i, CORPSE)
         self.x[i], self.y[i], self.z[i] = x, y, 1.0
         self.rider[i] = slot
+        self.show[i] = 0.0
 
     # ── Dynamics ──
 
@@ -115,6 +125,7 @@ class Debris:
         self.flow = a * self.flow + math.sqrt(1.0 - a * a) * rng.normal(0.0, 0.30, 2)
         loose = self.rider < 0
         self.size[loose] += (1.0 - self.size[loose]) * (1.0 - math.exp(-dt / 6.0))
+        self.show[loose] += (1.0 - self.show[loose]) * (1.0 - math.exp(-dt / 6.0))
         on = (self.amp > 0.0) | (self.aim > 0.0) | (self.rider >= 0)
         self.age[on] += dt
         ride = self.rider >= 0
@@ -128,6 +139,7 @@ class Debris:
                 continue
             u = min(max((t - 9.0) / 18.0, 0.0), 1.0)
             self.amp[i] = max(self.amp[i], u * u * (3.0 - 2.0 * u))
+            self.show[i] = float(tissue.outside(np.array([k]))[0])
             x, y = tissue.position(np.array([k]))[0]
             self.x[i], self.y[i] = x, y
             self.z[i] = 1.0 + 5.0 * u
@@ -155,6 +167,7 @@ class Debris:
             self.amp[free] += (self.aim[free] - self.amp[free]) * (1.0 - math.exp(-dt / 12.0))
             self.amp[free & (self.aim <= 0.0) & (self.amp < 0.004)] = 0.0
         self.rot += self.spin * dt
+        self.tip[loose] += self.roll[loose] * dt * np.clip((self.z[loose] - 2.0) / 5.0, 0.0, 1.0)
         a = math.exp(-dt / 8.0)
         self.wobble = a * self.wobble + math.sqrt(1.0 - a * a) * rng.normal(0.0, 1.0, self.wobble.shape)
         rest = int(((self.rider < 0) & (self.aim > 0.0)).sum())
@@ -164,7 +177,7 @@ class Debris:
     # ── Drawing ──
 
     def pieces(self, ox: float, oy: float, s: float, w: int, h: int, focus: float):
-        """Position, blurred radius, softness, optical path and DNA of all pieces in a view (pixels)."""
+        """Position, blurred radius, softness, optical path, DNA and blur of all pieces in a view (pixels)."""
         i = np.flatnonzero(self.amp > 0.003)
         if len(i) == 0:
             return None
@@ -172,10 +185,15 @@ class Debris:
         p = self.lump[i]
         dx, dy = p[:, :, 0] + 0.25 * self.wobble[i, :, 0], p[:, :, 1] + 0.25 * self.wobble[i, :, 1]
         grow = self.size[i][:, None]
-        dx, dy = dx * grow, dy * grow
+        # Dead cells come apart slowly, and everything that floats tumbles
+        apart = np.where(self.kind[i] == CORPSE, 1.0 + 0.45 * (1.0 - np.exp(-self.age[i] / 60.0)), 1.0)[:, None]
+        ct, st = np.cos(self.tip[i])[:, None], np.sin(self.tip[i])[:, None]
+        dx, up = ct * dx + st * self.above[i], ct * self.above[i] - st * dx
+        up = up * (1.0 - np.exp(-self.age[i] / 30.0))[:, None]
+        dx, dy = dx * grow * apart, dy * grow * apart
         x = self.x[i][:, None] + c * dx - sn * dy
         y = self.y[i][:, None] + sn * dx + c * dy
-        up = np.abs(self.z[i] - 2.0 - focus)[:, None] * np.ones_like(x)
+        up = np.sqrt((self.z[i][:, None] + up - 2.0 - focus) ** 2 + 0.25)
         wide = BLUR * up
         r = p[:, :, 2] * grow
         big = np.sqrt(r * r + 2.2 * wide * wide)
@@ -189,5 +207,5 @@ class Debris:
                 ok = (r > 0) & (px > -margin * s) & (px < w + margin * s) & (py > -margin * s) & (py < h + margin * s)
                 if ok.any():
                     out.append(np.column_stack([px[ok], py[ok], big[ok] * s, wide[ok] / np.maximum(r[ok], 0.3),
-                                                (p[:, :, 3] * thin)[ok], (p[:, :, 4] * thin)[ok]]))
+                                                (p[:, :, 3] * thin * self.show[i][:, None])[ok], (p[:, :, 4] * thin)[ok], wide[ok] * s]))
         return np.vstack(out).astype(np.float32) if out else None
