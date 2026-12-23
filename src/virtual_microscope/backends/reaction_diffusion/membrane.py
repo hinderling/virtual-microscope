@@ -163,7 +163,7 @@ class Membrane:
         self.fly_v = rng.normal(0, 1, (2, k))
         self.fly_z, self.fly_zv = rng.uniform(0.3, 1.0, k), np.zeros(k)
         self.fly_r = rng.uniform(2.5, 7.0, k)
-        self.fly_amp = rng.uniform(0.10, 0.30, k)
+        self.fly_amp = rng.uniform(0.25, 0.70, k)
         self.flow = rng.normal(0, 0.35, 2)
 
     def step(self, dt: float) -> None:

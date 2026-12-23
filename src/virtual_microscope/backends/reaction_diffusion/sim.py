@@ -63,7 +63,7 @@ class ReactionDiffusionSim(SimBase):
         "spirals":   {"F": 0.0135, "K": 0.0438, "Du": 0.24, "Dv": 0.18},
         "spots":     {"F": 0.0300, "K": 0.0620, "Du": 0.24, "Dv": 0.12},
         "stripes":   {"F": 0.0400, "K": 0.0600, "Du": 0.24, "Dv": 0.12},
-        "mitosis":   {"F": 0.0367, "K": 0.0640, "Du": 0.24, "Dv": 0.12},
+        "mitosis":   {"F": 0.0367, "K": 0.0645, "Du": 0.24, "Dv": 0.12},
         "coral":     {"F": 0.0580, "K": 0.0630, "Du": 0.24, "Dv": 0.12},
         "labyrinth": {"F": 0.0290, "K": 0.0570, "Du": 0.24, "Dv": 0.12},
     }
@@ -71,23 +71,26 @@ class ReactionDiffusionSim(SimBase):
     # and how long (model time) it has been running already. Some membrane is still untouched.
     _HISTORY = {
         "waves": ("train", 60, 700), "spirals": ("phase", 30, 1300),
-        "spots": ("nuclei", 16, 5000), "stripes": ("nuclei", 14, 4200), "mitosis": ("nuclei", 14, 5000),
+        "spots": ("nuclei", 16, 5000), "stripes": ("nuclei", 14, 4200), "mitosis": ("nuclei", 22, 5000),
         "coral": ("nuclei", 14, 5000), "labyrinth": ("nuclei", 12, 3200),
     }
 
     # Model time per second. Spots and stripes develop slowly, so their film runs faster.
-    _PACE = {"waves": 50, "spirals": 45, "spots": 110, "stripes": 110, "mitosis": 110, "coral": 110,
-             "labyrinth": 110}
+    _PACE = {"waves": 36, "spirals": 36, "spots": 100, "stripes": 100, "mitosis": 120, "coral": 100,
+             "labyrinth": 100}
+    # Slow drift of the local kill rate, as strong as each pattern takes without losing its character.
+    _DRIFT = {"waves": 0.012, "spirals": 0.012, "spots": 0.024, "stripes": 0.012, "mitosis": 0.028,
+              "coral": 0.015, "labyrinth": 0.012}
 
     # PSF (camera px), peak signal, buffer background, share of the signal in the wide glow, grain
     _PSF = {10: 0.85, 20: 0.95, 40: 1.25, 100: 2.0}
     _GRAIN = {10: 0.030, 20: 0.045, 40: 0.060, 100: 0.070}
-    _LEVEL = {0: (158.0, 0.0, 0.0), 1: (158.0, 13.0, 0.10), 2: (172.0, 10.0, 0.09)}
+    _LEVEL = {0: (158.0, 0.0, 0.0), 1: (158.0, 16.0, 0.10), 2: (172.0, 10.0, 0.09)}
     _NOISE = {0: (1.5, 0.22), 1: (2.0, 0.50), 2: (2.0, 0.52)}   # read noise, shot-noise factor
 
     def __init__(
         self,
-        grid_size: int = 512,
+        grid_size: int = 640,
         viewport_width: int = 512,
         viewport_height: int = 512,
         preset: str = "waves",
@@ -125,8 +128,7 @@ class ReactionDiffusionSim(SimBase):
         self.Dv = float(params["Dv"] if Dv is None else Dv)
         self.dt = float(dt)
         self.steps_per_snap = int(self._PACE[self._preset] if steps_per_snap is None else steps_per_snap)
-        moving = self._HISTORY[self._preset][0] != "nuclei"
-        self.noise_amplitude = float((0.012 if moving else 0.022) if noise_amplitude is None else noise_amplitude)
+        self.noise_amplitude = float(self._DRIFT[self._preset] if noise_amplitude is None else noise_amplitude)
         self._seed = int(seed)
 
         self.sample_capabilities = {
@@ -144,7 +146,7 @@ class ReactionDiffusionSim(SimBase):
 
         self._stim_strength = 0.05      # feed rate added by light (excite)
         self._inhibit_strength = 0.02   # kill rate added by light (inhibit)
-        self._release = 0.004           # MinE released by light per unit of model time (excite)
+        self._release = 0.03           # MinE released by light per unit of model time (excite)
         self._slm_mode = 0
         self._stim_mask = None
         self._prepare_sample()
@@ -218,7 +220,7 @@ class ReactionDiffusionSim(SimBase):
         n = max(1, int(round(5 * self.width * self.height / 512.0 ** 2)))
         self._pacers = []
         for _ in range(n):
-            g = self._bump(rng.uniform(0, self.width), rng.uniform(0, self.height), rng.uniform(3.0, 4.0))
+            g = self._bump(rng.uniform(0, self.width), rng.uniform(0, self.height), rng.uniform(2.1, 2.4))
             g *= self.membrane.solid
             y, x = np.nonzero(g > 0.02)
             period = rng.uniform(17, 34)
@@ -285,8 +287,8 @@ class ReactionDiffusionSim(SimBase):
             flat = self._v.reshape(-1)
             for cells, weight, period, phase in self._pacers:
                 t = (self._clock + phase) % period
-                if t < 1.2:
-                    flat[cells] += np.float32(min(h, 0.2) * 2.6 * np.sin(np.pi * t / 1.2) ** 2) * weight
+                if t < 2.5:   # swells from a point, then the membrane around it tips over
+                    flat[cells] += np.float32(min(h, 0.2) * 2.0 * np.sin(np.pi * t / 2.5) ** 2) * weight
             self._integrate(model_time, rate)
             self._clock += h
         self.membrane.step(min(dt, 5.0))
@@ -307,7 +309,7 @@ class ReactionDiffusionSim(SimBase):
         dt = float(dt)
         if dt <= 0.0:
             return
-        shown = min(dt, 16.0)
+        shown = min(dt, 10.0)
         self.step(shown)
         rate = self.steps_per_snap * self.dt * self._temp_rate_factor()
         self._time += (dt - shown) * rate
@@ -320,11 +322,14 @@ class ReactionDiffusionSim(SimBase):
             self._slm_mode = 1 if dev.get("label", dev.get("Label", "excite")) == "inhibit" else 0
 
     def _handle_mask(self, mask) -> None:
-        """Project a camera-space SLM pattern onto the membrane."""
+        """Project an SLM pattern onto the membrane (camera frame, or already in world coordinates)."""
         self._read_slm_mode()
         mask = np.asarray(mask)
         if not mask.any():
             self._stim_mask = None
+            return
+        if mask.shape == (self.height, self.width) != (self.viewport_height, self.viewport_width):
+            self._stim_mask = np.clip(cv2.GaussianBlur(mask.astype(np.float32), (0, 0), 1.5), 0.0, 1.0)
             return
         x0, y0, scale = self._window()
         fw = min(int(round(self.viewport_width / scale)), self.width)
@@ -371,7 +376,7 @@ class ReactionDiffusionSim(SimBase):
         return tile.take(np.arange(iy, iy + h), 0, mode="wrap").take(np.arange(ix, ix + w), 1, mode="wrap")
 
     def _bilayer(self, win, w: int, h: int, objective: int):
-        """(cover, second-layer islands, relative amount of membrane) in view; cached while the stage rests."""
+        """Cover, second-layer islands, amount of membrane, protein on bare glass; cached while the stage rests."""
         key = (win, w, h, objective)
         if self._static is None or self._static[0] != key:
             s, mem = win[2], self.membrane
@@ -382,7 +387,9 @@ class ReactionDiffusionSim(SimBase):
             cover = cover * cover * (3 - 2 * cover)
             isle = np.clip(0.5 + self._view(mem.island, win, w, h) * s / (2 * soft), 0, 1)
             amount = self._view(mem.mottle, win, w, h) * (1 + 0.24 * isle) + 0.022 * grain
-            self._static = key, cover, isle, (cover * amount).astype(np.float32)
+            # Protein that sticks to bare glass: dim and blotchy.
+            bare = (1 - cover) * (0.14 + 0.025 * grain + 0.10 * (self._view(mem.mottle, win, w, h) - 1) * 6)
+            self._static = key, cover, isle, (cover * amount).astype(np.float32), bare.astype(np.float32)
         return self._static[1:]
 
     # -- image formation ----------------------------------------------------------------------------
@@ -394,7 +401,7 @@ class ReactionDiffusionSim(SimBase):
         protein = np.empty((self.height, self.width), np.float32)
         optics.protein_maps(self._u, self._v, mode, protein)
         signal = self._view(protein, win, w, h)
-        cover, isle, amount = self._bilayer(win, w, h, objective)
+        cover, isle, amount, bare = self._bilayer(win, w, h, objective)
 
         def to_view(x, y):
             return ((x - win[0]) * s - 0.5) % px, ((y - win[1]) * s - 0.5) % py
@@ -402,7 +409,7 @@ class ReactionDiffusionSim(SimBase):
         sx, sy = to_view(mem.speck_x + mem.speck_reach * mem.wiggle[0],
                          mem.speck_y + mem.speck_reach * mem.wiggle[1])
         fx, fy = to_view(*mem.fly)
-        extra = 0.14 * (1.0 - cover) if mode else np.zeros((h, w), np.float32)   # protein stuck to bare glass
+        extra = bare.copy() if mode else np.zeros((h, w), np.float32)
         # Three slides of grain, each swapped for a fresh one while invisible: the texture boils.
         phase = self._clock / 1.6 + np.arange(3) / 3.0
         turn = np.floor(phase).astype(int)
