@@ -174,3 +174,24 @@ def test_focus_knob_changes_the_picture_gradually():
     steps = [np.abs(b - a).mean() for a, b in zip(frames, frames[1:])]
     assert np.abs(frames[-1] - frames[0]).mean() > 8.0
     assert max(steps) < 3.0 * np.median(steps)
+
+
+def test_vacuoles_only_remove_light_that_is_there(monkeypatch):
+    """Nowhere, e.g. where a vacuole meets the wall, may the GFP light sum up below zero."""
+    sim = _sim(11)
+    merge, lowest = sim._renderer._merge, []
+
+    def spy(*args):
+        out = merge(*args)
+        lowest.append(float(out.min()))
+        return out
+
+    monkeypatch.setattr(sim._renderer, "_merge", spy)
+    S, n = sim.colony.S, sim.n_cells
+    S.vac[:n, 0, 0] = 0.0
+    S.vac[:n, 0, 0, 0] = 0.85 * S.r[:n, 0]          # large vacuoles bulging over the outline
+    S.vac[:n, 0, 0, 3] = 0.55 * S.r[:n, 0]
+    sim._stamp += 1
+    _clean(sim, 2)
+    assert len(lowest) == 1
+    assert lowest[0] > -0.1

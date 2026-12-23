@@ -489,7 +489,8 @@ def cytosol_light(S, idx, m, geo, amp, x0, y0, s, sub, T, zf, spread, sig, tile,
                     t = _tile(tile, (x - g[0]) * 4.0 + 9.0 * S.tex[i, L, 0],
                               (y - g[1]) * 4.0 + 9.0 * S.tex[i, L, 1])
                     e = gain * vis * (1.0 + 0.10 * t) * (1.0 - 0.8 * face)
-                    _slab(layers, iy, ix, e, zc, math.sqrt(qi), spread, sig)
+                    hi = math.sqrt(qi)
+                    _slab(layers, iy, ix, e, zc, hi, spread, sig)
                     qv = _vac_q(tab, L, x, y)
                     if qv > 0.0:
                         zv = wt = 0.0                # mean height of the vacuole lobes here
@@ -498,8 +499,11 @@ def cytosol_light(S, idx, m, geo, amp, x0, y0, s, sub, T, zf, spread, sig, tile,
                             u = max(tab[r, 3] ** 2 - dx * dx - dy * dy, 0.0) + 1e-6
                             zv += u * tab[r, 2]
                             wt += u
-                        _slab(layers, iy, ix, -0.90 * e * keep, zc + zv / wt, math.sqrt(qv), spread, sig)
+                        # it can only take away light that is there: keep it inside the cell
+                        hv = min(math.sqrt(qv), 0.95 * hi)
+                        zv = min(hi - hv, max(hv - hi, zv / wt))
+                        _slab(layers, iy, ix, -0.90 * e * keep, zc + zv, hv, spread, sig)
                     qn = _nuc_q(tab, bridge, x, y)
                     if qn > 0.0:
                         _slab(layers, iy, ix, 0.85 * e * keep, zc + tab[o + NV, 2],
-                              math.sqrt(qn), spread, sig)
+                              min(math.sqrt(qn), hi), spread, sig)
