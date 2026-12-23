@@ -60,6 +60,8 @@ PLATE = 0.29            # half length of the metaphase plate / base radius
 N_TETHER_PER_CELL = 9
 (R_X, R_Y, R_CELL, R_S, R_ON, R_AGE, R_LIFE, R_BEND, R_KIND, R_PEER) = range(10)
 RETRACTION, MIDBODY = 0.0, 1.0
+N_TRAIL_PER_CELL = 16   # specks of membrane left where a cell let go
+T_TRAIL = 45.0          # s until they are washed off
 
 WARM_UP = 22.0          # s that pass before anybody looks
 
@@ -299,6 +301,9 @@ class Population:
         self.mamp = np.zeros((M, N_MITO))
         self.ruffle = np.zeros((M, N_RUF, 8))   # x, y, age, life, speed, strength, breadth, width
         self.tether = np.zeros((max(60, M * N_TETHER_PER_CELL), 10))
+
+        self.trail = np.zeros((M * N_TRAIL_PER_CELL, 4))    # x, y, strength, size
+        self._next_trail = 0
 
         self.mode = np.zeros(M, np.int64)
         self.clock = np.zeros(M)            # s since the current phase began
@@ -558,6 +563,7 @@ class Population:
         """Edges peeling off a living adhesion leave a retraction fibre behind."""
         fa, te = self.fa, self.tether
         update_tethers(te, self.phi, self.org, self.st, h)
+        self.trail[:, 2] *= math.exp(-h / T_TRAIL)
         left = (fa[:, :, F_S] > 0.25) & (fa[:, :, F_OUT] < 0.35) & self.alive[:, None]
         for i, k in np.argwhere(left):
             fa[i, k, F_ON] = 0.0
@@ -565,6 +571,7 @@ class Population:
                 continue
             fa[i, k, F_OUT] = -1.0
             fa[i, k, F_S] = 0.2         # the footprint fades, its hold passes to the fibre
+            self._leave_trace(fa[i, k, F_X], fa[i, k, F_Y])
             if self.rng.random() < 0.75:
                 self._add_tether(i, fa[i, k, F_X], fa[i, k, F_Y], RETRACTION, self.rng.uniform(5.0, 15.0))
         mid = np.flatnonzero((te[:, R_S] > 0) & (te[:, R_KIND] == MIDBODY))
@@ -579,6 +586,14 @@ class Population:
             else:
                 te[k, R_S] *= math.exp(-h / 0.7)
                 te[k, R_S] *= te[k, R_S] > 0.02
+
+    def _leave_trace(self, x: float, y: float) -> None:
+        """Crawling cells leave crumbs of membrane on the glass."""
+        rng = self.rng
+        for _ in range(int(rng.integers(1, 4))):
+            self.trail[self._next_trail] = (x + rng.normal(0, 1.1), y + rng.normal(0, 1.1),
+                                            rng.uniform(0.3, 1.0), rng.uniform(0.20, 0.42))
+            self._next_trail = (self._next_trail + 1) % len(self.trail)
 
     def _add_tether(self, i, x, y, kind, life, peer=0) -> None:
         free = np.flatnonzero(self.tether[:, R_S] <= 0.0)

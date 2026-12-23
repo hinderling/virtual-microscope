@@ -45,7 +45,7 @@ class Dirt:
                     for _ in range(rng.integers(2, 6)):
                         dx, dy = rng.normal(0, 2.2, 2)
                         items.append(("speck", x + dx, y + dy, rng.uniform(0.25, 0.7), rng.uniform(0.3, 1.0), False, 0.0))
-            if rng.random() < 0.035:            # a lint fibre
+            if rng.random() < 0.020:            # a lint fibre
                 p = np.cumsum(np.vstack([rng.uniform(0, BLOCK, 2) + (bx * BLOCK, by * BLOCK), self._curl(rng)]), 0)
                 items.append(("lint", p, rng.uniform(0.3, 0.55), rng.uniform(0.35, 0.8)))
             if len(self._blocks) > 4000:
@@ -55,9 +55,24 @@ class Dirt:
 
     @staticmethod
     def _curl(rng) -> np.ndarray:
-        n = int(rng.integers(10, 26))
+        n = int(rng.integers(9, 60))
         a = rng.uniform(0, 6.28) + np.cumsum(np.cumsum(rng.normal(0, 0.07, n)))
         return 2.4 * np.stack([np.cos(a), np.sin(a)], -1)
+
+    def draw_glow(self, img: np.ndarray, view, amp: float, channel: int) -> None:
+        """A few specks fluoresce by themselves, not equally in every channel."""
+        from virtual_microscope.sims.cell.renderer import draw_spot
+        s = view.scale
+        x1, y1 = view.x0 + view.W / s, view.y0 + view.H / s
+        for by in range(math.floor(view.y0 / BLOCK), math.floor(y1 / BLOCK) + 1):
+            for bx in range(math.floor(view.x0 / BLOCK), math.floor(x1 / BLOCK) + 1):
+                for it in self._block(bx, by):
+                    if it[0] != "speck":
+                        continue
+                    _, x, y, size, a, _, ph = it
+                    glow = (7.13 * a + 3.7 * size + 0.41 * channel) % 1.0       # fixed by the speck's own numbers
+                    if glow > 0.62:
+                        draw_spot(img, (x - view.x0) * s, (y - view.y0) * s, max(size * s, 0.4), amp * (glow - 0.55))
 
     def draw_settled(self, path: np.ndarray, scat: np.ndarray, view) -> None:
         from virtual_microscope.sims.cell.renderer import draw_line, draw_spot

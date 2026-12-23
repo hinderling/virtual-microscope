@@ -463,6 +463,8 @@ class CellRenderer:
             mo.smooth_tiles(n, (11.0 * TILE_RES * k,), 23)[0],                   # gentle waves
         ])
         self.none = np.zeros((1, 1), np.float32)
+        # residue of medium and protein on the glass
+        self.film = mo.cloud_tile(1024, 2.2, 40.0, 0.9, seed + 31)
 
     # ── geometry ──────────────────────────────────────────────────────
 
@@ -560,6 +562,25 @@ class CellRenderer:
                 else:
                     draw_spot(img, u[0], u[1], math.hypot(0.4 * s, psf), dot * t[R_S] * strength)
 
+    def _film(self, path: np.ndarray, view: View) -> None:
+        """Faint unevenness of the coated glass; it travels with the stage."""
+        n = len(self.film)
+        s = view.scale
+        w, h = math.ceil(view.W / s) + 3, math.ceil(view.H / s) + 3
+        ix, iy = math.floor(view.x0), math.floor(view.y0)
+        part = self.film[np.ix_(np.arange(iy, iy + h) % n, np.arange(ix, ix + w) % n)]
+        m = np.array([[1.0 / s, 0.0, view.x0 - ix], [0.0, 1.0 / s, view.y0 - iy]])
+        path += 0.0075 * cv2.warpAffine(part, m, (view.W, view.H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+
+    def _trail(self, img: np.ndarray, view: View, amp: float) -> None:
+        s = view.scale
+        for x, y, a, r in self.pop.trail:
+            if a < 0.03:
+                continue
+            for sx, sy in self._images(x, y, view, 2.0):
+                sig = math.hypot(r * s, 0.35)
+                draw_spot(img, (x + sx - view.x0) * s, (y + sy - view.y0) * s, sig, amp * a * (r * s / sig) ** 2)
+
     def _images(self, x: float, y: float, view: View, pad: float = 45.0):
         p = self.pop
         w, h = view.W / view.scale, view.H / view.scale
@@ -609,7 +630,9 @@ class CellRenderer:
         scat, glare = np.zeros_like(path), np.zeros_like(path)
         psf = self.psf(s)
         cells = list(self._visible(view))
+        self._film(path, view)
         self.dirt.draw_settled(path, scat, view)
+        self._trail(path, view, 0.34)
         lifted = []
         for i, sx, sy in cells:
             if p.lift[i] > 0.0:
@@ -667,6 +690,7 @@ class CellRenderer:
         img = np.zeros((view.H, view.W), np.float32)
         psf = self.psf(s)
         extra = None
+        self.dirt.draw_glow(img, view, 0.22, 1)
         for i, sx, sy in self._visible(view):
             target = np.zeros_like(img) if p.lift[i] > 0.0 else img
             # shrinking (pyknotic) nuclei get denser
@@ -684,6 +708,8 @@ class CellRenderer:
         img = np.zeros((view.H, view.W), np.float32)
         psf = self.psf(s)
         extra = None
+        self.dirt.draw_glow(img, view, 0.35, 2)
+        self._trail(img, view, 0.16)
         for i, sx, sy in self._visible(view):
             if p.lift[i] > 0.0:
                 a = np.zeros_like(img)

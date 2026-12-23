@@ -63,9 +63,10 @@ GRIP = 45.0             # friction of an edge that hangs on an adhesion
 GRIP_R = 2.3            # px of edge held by one adhesion
 CUSHION = 5.0           # px/s: the outline cannot be pulled across the nucleus
 CUSHION_W = 2.6         # px of cytoplasm around it
+CONTACT_STICK = 1.5     # px/s: edges that nearly touch zip up (cadherins), until one cell pulls away
 CONTACT_PUSH = 11.0     # px/s per unit overlap
-CONTACT_FEEL = 0.22     # overlap of the soft outlines at which a neighbour is noticed
-CONTACT_FREE = 0.34     # ... and at which it pushes back
+CONTACT_FEEL = 0.34     # overlap of the soft outlines at which a neighbour is noticed
+CONTACT_FREE = 0.66     # ... and at which it pushes back
 
 # ── adhesions ─────────────────────────────────────────────────────────
 N_FA = 40
@@ -298,6 +299,8 @@ def _advance(i, phi, rac, lam, box, org, st, par, fa, bleb, occ, wall, light, ti
                     if orphans and conn[y, x] == 0:
                         v -= 3.0        # a pinched-off fragment dies back
                     v -= CONTACT_PUSH * max(other - CONTACT_FREE, 0.0)
+                    if other > 0.01:
+                        v += CONTACT_STICK * (1.0 - rnd) * min(other / 0.05, 1.0) * max(1.0 - other / 0.6, 0.0)
                     if fur > 0.0:
                         u = (x - cx) * dx_ + (y - cy) * dy_
                         v += fur * (1.5 * min(abs(u) / 10.0, 1.0) - 4.6 * math.exp(-0.5 * (u / 3.2) ** 2))
@@ -535,7 +538,7 @@ def update_fibres(i0, i1, fa, sf, st, rng, alive, h):
             continue
         go = 1.0 - math.exp(-14.0 * h)
         ca, sa = math.cos(st[i, S_AXIS]), math.sin(st[i, S_AXIS])
-        for _ in range(4):
+        for _ in range(9):
             if rand(rng, i) > go:
                 continue
             a, b = int(rand(rng, i) * N_FA), int(rand(rng, i) * N_FA)
@@ -551,17 +554,17 @@ def update_fibres(i0, i1, fa, sf, st, rng, alive, h):
             along = abs(dx * ca + dy * sa) / length
             if rand(rng, i) > 0.02 + 0.98 * along ** 16:
                 continue
-            busy = 0            # one adhesion anchors two bundles at most, or they fan out like a star
+            busy = 0            # one bundle per adhesion, or they fan out like a star
             for k in range(N_SF):
                 if sf[i, k, B_S] > 0.0:
                     ka, kb = sf[i, k, B_I], sf[i, k, B_J]
                     busy += (ka == a) + (kb == a) + (ka == b) + (kb == b)
-            if busy > 1:
+            if busy > 0:
                 continue
             sf[i, free, B_I], sf[i, free, B_J] = a, b
             sf[i, free, B_S], sf[i, free, B_ON] = 1e-3, 1.0
             sf[i, free, B_W] = 0.35 + 0.85 * rand(rng, i)
-            sf[i, free, B_BEND] = (rand(rng, i) - 0.5) * 0.14
+            sf[i, free, B_BEND] = (rand(rng, i) - 0.5) * 0.18
             break
 
 
