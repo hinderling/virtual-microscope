@@ -163,7 +163,7 @@ def paint_heart(rx, ry, x0, y0, x1, y1, phi, haze, blood, myo, endo, light,
                 q = r / rs
                 if q < 1.25:
                     # the sac wall shows below the throat and in front of the yolk only
-                    free = sstep(-14.0, -4.0, dy) * sstep(27.0, 20.0, dx)
+                    free = sstep(-21.0, -13.0, dy) * sstep(30.0, 22.0, dx)
                     p_phi += free * 0.55 * np.exp(-((r - rs) / 0.60) ** 2)
                     p_haze += free * 0.09 * np.exp(-((r - rs) / 0.8) ** 2)
                     if q < 1.0:
@@ -241,7 +241,7 @@ def paint_heart(rx, ry, x0, y0, x1, y1, phi, haze, blood, myo, endo, light,
                         p_haze += 0.05 * o
                         p_blood += 0.10 * o
                     else:
-                        p_myo += links[k, 6] * (o - 0.55 * o * o)
+                        p_myo += links[k, 6] * (o - 0.55 * o * o) * ((1.0 - s) ** 2 if k == 1 else 1.0)
                         p_endo += links[k, 7] * open_in * (c - 0.55 * c * c)
             # Outflow: pear-shaped elastic bulb, dim in the muscle channel
             ex = px - bx

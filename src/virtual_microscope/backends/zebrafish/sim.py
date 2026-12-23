@@ -388,9 +388,9 @@ class ZebrafishSim(SimBase):
         view = self._view()
         pn, pm, pf, near, mid, far, scat, _ = self._light_layers(view)
         od = near[..., 0] + far
-        rgb = np.stack([0.40 * mid[..., 0] + 0.70 * mid[..., 1] + 0.16 * mid[..., 3] + od,
-                        0.50 * mid[..., 0] + 0.92 * mid[..., 1] + 0.62 * mid[..., 3] + od,
-                        0.68 * mid[..., 0] + 1.38 * mid[..., 1] + 0.78 * mid[..., 3] + 0.34 * mid[..., 2] + od], axis=-1)
+        rgb = np.stack([0.40 * mid[..., 0] + 0.70 * mid[..., 1] + 0.17 * mid[..., 3] + 0.84 * od,
+                        0.50 * mid[..., 0] + 0.92 * mid[..., 1] + 0.50 * mid[..., 3] + od,
+                        0.68 * mid[..., 0] + 1.38 * mid[..., 1] + 0.68 * mid[..., 3] + 0.34 * mid[..., 2] + 1.18 * od], axis=-1)
         return OpticalPathField(
             opd=(pn + pm + pf) * np.float32(0.30), absorb=rgb[..., 1] * np.float32(1.2), scatter=scat * np.float32(0.25) + near[..., 1] * np.float32(0.6),
             rgb_absorb=rgb.astype(np.float32), scale=view[2])

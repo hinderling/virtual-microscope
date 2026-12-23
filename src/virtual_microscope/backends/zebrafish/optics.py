@@ -196,7 +196,7 @@ def sample_light(phi, ink, tops, level, rx, ry, scale, thr, churn,
                     # single melanosomes jostle inside the cell
                     grain = detail * (0.055 * tex(fine, x * 7.0 + churn, y * 7.0) + 0.055 * tex(fine, x * 7.0, y * 7.0 - 0.8 * churn + 90.0))
                 m = sstep(thr - 0.10, thr + 0.20, q2 + grain)
-                pig = m * (1.05 + 1.15 * sstep(thr + 0.05, thr + 0.60, q2))
+                pig = m * (0.62 + 1.70 * sstep(thr, thr + 0.52, q2))
             near[iy, ix, 0] = pig + 3.6 * q4
             near[iy, ix, 1] = q5
             if detail > 0.0 and q0 > 0.03:
@@ -275,9 +275,9 @@ def shade(pn, pm, pf, near, mid, far, scat, dn, dm, df, scale, light, out):
             irid = near[iy, ix, 1]
             od += 0.35 * irid
             sheen = irid * light[iy, ix]
-            out[iy, ix, 0] = 232.0 * t * np.exp(-(0.40 * tan + 0.70 * yolk + 0.02 * xan + 0.17 * blood + 0.96 * od)) + 25.0 * sheen
+            out[iy, ix, 0] = 232.0 * t * np.exp(-(0.40 * tan + 0.70 * yolk + 0.02 * xan + 0.17 * blood + 0.84 * od)) + 25.0 * sheen
             out[iy, ix, 1] = 225.0 * t * np.exp(-(0.50 * tan + 0.92 * yolk + 0.05 * xan + 0.50 * blood + 1.00 * od)) + 29.0 * sheen
-            out[iy, ix, 2] = 210.0 * t * np.exp(-(0.68 * tan + 1.38 * yolk + 0.34 * xan + 0.68 * blood + 1.04 * od)) + 31.0 * sheen
+            out[iy, ix, 2] = 210.0 * t * np.exp(-(0.68 * tan + 1.38 * yolk + 0.34 * xan + 0.68 * blood + 1.18 * od)) + 31.0 * sheen
 
 
 @njit(cache=True, nogil=True)
@@ -357,6 +357,9 @@ class Medium:
             self.r = np.r_[self.r, rng.uniform(0.25, 1.0, m)]
             self.z = np.r_[self.z, fz + rng.normal(0, 6, m)]
             self.amp = np.r_[self.amp, rng.uniform(0.10, 0.36, m)]
+        # nothing large floats right over the heart, the one spot everybody looks at
+        big = (np.hypot(self.x - 224.0, self.y - 296.0) < 52.0) & (self.r * self.amp > 0.12)
+        self.amp[big] *= 0.25
         # fibres and shreds: short curved threads
         self.threads = []
         for _ in range(9):
