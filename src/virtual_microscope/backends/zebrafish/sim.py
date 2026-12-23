@@ -115,6 +115,8 @@ class ZebrafishSim(SimBase):
         self._next_twitch = float(rng.uniform(7.0, 12.0))
         self._gaze = (-10.0, 0.0, 0.0)                   # start, from, to (rad)
         self._next_gaze = float(rng.uniform(3.0, 6.0))
+        self._fin_beat = (-10.0, 0.0, 1)                 # start, amplitude, number of strokes
+        self._next_fin = float(rng.uniform(2.0, 5.0))
         self._gut_phase = float(rng.uniform(0, 6.28))
         self._gulp_phase = 0.0
         self._wander = rng.uniform(0, 6.28, 10)
@@ -233,6 +235,10 @@ class ZebrafishSim(SimBase):
             r = self._move_rng
             self._twitch = (self._next_twitch, r.uniform(0.45, 1.0) * self._mobility, r.choice([-1.0, 1.0]))
             self._next_twitch += 2.5 + r.exponential(17.0)
+        while self._time >= self._next_fin:
+            r = self._move_rng
+            self._fin_beat = (self._next_fin, r.uniform(0.5, 1.0) * self._mobility, int(r.integers(2, 6)))
+            self._next_fin += 3.5 + r.exponential(6.5)
         while self._time >= self._next_gaze:
             r = self._move_rng
             self._gaze = (self._next_gaze, self._gaze_angle(self._next_gaze), r.uniform(-0.17, 0.17) * self._mobility)
@@ -256,6 +262,17 @@ class ZebrafishSim(SimBase):
         t0, a, b = self._gaze
         u = np.clip((t - t0) / 0.35, 0.0, 1.0)
         return a + (b - a) * u * u * u * (u * (6 * u - 15) + 10)
+
+    def _fin_pose(self) -> tuple[float, float]:
+        """(direction, fold) of the pectoral fin: folded back at rest, sculling in short bouts."""
+        t0, amp, strokes = self._fin_beat
+        u, w = (self._time - t0) / 0.46, self._wander
+        beat = 0.0
+        if 0.0 < u < strokes:
+            env = min(1.0, u, strokes - u)
+            beat = amp * env * env * (3 - 2 * env) * (0.5 - 0.5 * np.cos(2 * np.pi * u))
+        rest = 0.26 + 0.07 * np.sin(0.37 * self._time + w[8])
+        return -0.17 + 0.03 * np.sin(0.29 * self._time + w[9]) - 0.30 * beat, rest + 0.88 * beat
 
     def _deformation(self) -> np.ndarray:
         """Parameters of the displacement field at the present moment."""
@@ -318,7 +335,7 @@ class ZebrafishSim(SimBase):
         st, hh, t = self._heart_state(), self._heart, tiles()
         paint_heart(rx, ry, a0, b0, a1, b1, phi, haze, blood, myo, endo, light, *CENTRE,
                     st["rv"], st["rv_in"], st["ra"], st["ra_in"], hh.rv0, hh.ra0, *map(float, st["vc"]), *map(float, st["ac"]),
-                    float(st["twist"]), *map(float, hh.b0), float(st["bulb"]), st["sac"],
+                    float(st["twist"]), *map(float, hh.b0), float(st["bulb"]), st["sac"], st["links"],
                     t["mid"], t["fine"], t["edge"], t["cell"], t["cloud"])
 
     def _splat_blood(self, view, p, phi_n, phi_m, blood_n, blood_m, dphi, dens):
@@ -344,7 +361,8 @@ class ZebrafishSim(SimBase):
         op.sample_light(self._atlas.phi[lv], self._atlas.ink[lv], _TOPS, lv, rx, ry, s, thr, churn,
                         pn, pm, pf, near, mid, far, scat, t["fine"], t["fibre"], t["cloud"])
         self._paint_heart(view, rx, ry, True, pm, mid[..., 0], mid[..., 3], pm, pm)
-        self._splat_blood(view, p, pn, pm, near[..., 2], mid[..., 3], 0.42, 0.62)
+        op.paint_pectoral_fin(rx, ry, *self._fin_pose(), pn, near, mid[..., 0], t["fibre"], t["cloud"], t["near"])
+        self._splat_blood(view, p, pn, pm, near[..., 2], mid[..., 3], 0.40, 0.44)
         na = {10: 0.12, 20: 0.17, 40: 0.24, 100: 0.34}.get(int(self.current_objectiv), 0.2)
         psf = 0.35 + 0.11 * s
         bn, bm, bf = (float(np.hypot(psf, self._blur_px(z, na, s))) for z in (Z_NEAR, Z_MID, Z_FAR))
@@ -370,9 +388,9 @@ class ZebrafishSim(SimBase):
         view = self._view()
         pn, pm, pf, near, mid, far, scat, _ = self._light_layers(view)
         od = near[..., 0] + far
-        rgb = np.stack([0.40 * mid[..., 0] + 0.52 * mid[..., 1] + 0.16 * mid[..., 3] + od,
-                        0.50 * mid[..., 0] + 0.78 * mid[..., 1] + 0.62 * mid[..., 3] + od,
-                        0.68 * mid[..., 0] + 1.30 * mid[..., 1] + 0.78 * mid[..., 3] + 0.34 * mid[..., 2] + od], axis=-1)
+        rgb = np.stack([0.40 * mid[..., 0] + 0.70 * mid[..., 1] + 0.16 * mid[..., 3] + od,
+                        0.50 * mid[..., 0] + 0.92 * mid[..., 1] + 0.62 * mid[..., 3] + od,
+                        0.68 * mid[..., 0] + 1.38 * mid[..., 1] + 0.78 * mid[..., 3] + 0.34 * mid[..., 2] + od], axis=-1)
         return OpticalPathField(
             opd=(pn + pm + pf) * np.float32(0.30), absorb=rgb[..., 1] * np.float32(1.2), scatter=scat * np.float32(0.25) + near[..., 1] * np.float32(0.6),
             rgb_absorb=rgb.astype(np.float32), scale=view[2])
@@ -402,7 +420,7 @@ class ZebrafishSim(SimBase):
         # Light scattered in 300 um of tissue surrounds every vessel with a veil
         veil = fast_blur(sig, 7.0 * s)
         tissue = fast_blur(auto, float(np.hypot(0.8 * s, self._blur_px(Z_MID, na, s))))
-        return sig * np.float32(178.0) + veil * np.float32(34.0) + tissue * np.float32(26.0) + np.float32(5.0)
+        return sig * np.float32(225.0) + veil * np.float32(60.0) + tissue * np.float32(34.0) + np.float32(5.0)
 
     def _render_mcherry(self) -> np.ndarray:
         """Heart muscle on a nearly black background."""

@@ -37,7 +37,7 @@ G_NEAR, G_MID, G_FAR, G_AUTO, ISV_ID, ISV_F = range(6)
 PHI_SCALE = 1500.0                           # phi is stored as int16
 
 # Depth of the three planes and of the organs (um above the midplane, + = towards the objective)
-Z_NEAR, Z_MID, Z_FAR = 34.0, 0.0, -34.0
+Z_NEAR, Z_MID, Z_FAR = 28.0, 0.0, -30.0
 
 
 # ── Curves along the body axis ───────────────────────────────────────────────
@@ -80,15 +80,15 @@ def make_curves(rng: np.random.Generator) -> Curves:
                      [202, 191.5], [222, 193.5], [250, 196], [290, 198], [350, 199.5], [430, 202], [520, 207],
                      [610, 214], [700, 222.5], [780, 230.5], [840, 237], [872, 241.5], [889, 246]], xs) + sway
     ventral = _curve([[100, 247], [101, 258], [106, 267], [118, 276], [138, 284.5], [160, 291], [186, 294],
-                      [214, 291], [240, 285], [262, 280], [300, 276], [360, 275], [440, 276], [520, 276.5], [562, 274],
-                      [586, 268.5], [640, 266.5], [720, 264], [790, 260.5], [842, 256], [872, 251.5], [889, 246.5]], xs) + sway
+                      [214, 293], [240, 291], [262, 288.5], [300, 287], [360, 287.5], [440, 287], [520, 286], [552, 283.5],
+                      [572, 275], [590, 269], [640, 266.5], [720, 264], [790, 260.5], [842, 256], [872, 251.5], [889, 246.5]], xs) + sway
     axis = _curve([[206, 246], [226, 243.5], [262, 240.5], [330, 237.5], [430, 237.5], [540, 240], [640, 243],
                    [740, 246], [820, 247.5], [860, 247], [889, 244.5]], xs) + sway
     noto = _curve([[206, 3.0], [226, 5.4], [262, 7.2], [340, 7.6], [480, 7.4], [600, 6.6], [700, 5.6], [780, 4.4],
                    [840, 3.1], [874, 2.0], [889, 1.0]], xs)
     cord = _curve([[206, 15], [250, 11.5], [300, 9.8], [440, 9.2], [600, 8.0], [740, 6.0], [840, 3.8], [889, 1.4]], xs)
-    belly = np.minimum(ventral, _curve([[206, 282], [240, 272], [300, 268], [360, 267], [450, 268.5], [540, 271],
-                                        [566, 272], [600, 268], [889, 268]], xs) + sway)
+    belly = np.minimum(ventral, _curve([[206, 282], [240, 272], [300, 268], [360, 267], [450, 268], [540, 269],
+                                        [572, 269], [600, 268], [889, 268]], xs) + sway)
     bump = catmull_rom(np.column_stack([np.linspace(X0, X1, 26), rng.normal(0.0, 1.0, 26)]), 8)
     wav = np.interp(xs, bump[:, 0], bump[:, 1])
     fin_top = _curve([[300, 199], [330, 194], [380, 189], [460, 185.5], [560, 185], [660, 189], [750, 197], [820, 206.5],
@@ -136,7 +136,7 @@ def _paint_trunk(pn, pm, pf, tan, xan, dorsal, ventral, axis, noto, cord, belly,
             d, v = dorsal[ix], ventral[ix]
             if y < d - 1.0 or y > v + 1.0 or v - d < 0.6:
                 continue
-            rough = 0.22 * tex(mid, x * 2.3, y * 2.3) + 0.10 * tex(fine, x * 4.0, y * 4.0)
+            rough = 0.30 * tex(cloud, x * 1.9, y * 1.9)
             half = 0.5 * (v - d) + rough
             u = (y - 0.5 * (v + d)) / half
             if u <= -1.0 or u >= 1.0:
@@ -145,8 +145,8 @@ def _paint_trunk(pn, pm, pf, tan, xan, dorsal, ventral, axis, noto, cord, belly,
             cl = tex(cloud, x * 1.7 + 40.0, y * 1.7)
             # The body is a flattened cylinder; its tapering rim refracts light out of the lens.
             depth = hb * min(1.0, half / 22.0) ** 0.6
-            pm[iy, ix] += 5.0 * depth * (1.0 + 0.02 * cl)
-            haze = 0.20 + 0.42 * depth * (1.0 + 0.16 * cl) + 0.035 * tex(mid, x * 1.1, y * 1.1)
+            pm[iy, ix] += 9.0 * depth * (1.0 + 0.02 * cl)
+            haze = 0.24 + 0.50 * depth * (1.0 + 0.18 * cl) + 0.040 * tex(mid, x * 1.1, y * 1.1)
             # Skin: large flat periderm cells with raised borders, facing us
             e = tex(edge, x * 3.9 + 1.6 * tex(mid, x, y), y * 4.3)
             pn[iy, ix] -= 0.050 * np.exp(-(e / 0.07) ** 2)
@@ -181,12 +181,12 @@ def _paint_trunk(pn, pm, pf, tan, xan, dorsal, ventral, axis, noto, cord, belly,
                     fib = tex(fibre, fx, fy)
                     bulge = np.sqrt(max(0.0, 4.0 * f * (1.0 - f)))
                     tone = 0.10 * tex(cloud, seg * 131.0, 9.0)
-                    val = 0.62 * bulge - 0.42 * np.exp(-(dist / 0.62) ** 2) + 0.105 * fib * min(1.0, dist / 1.2) + tone
+                    val = 0.70 * bulge - 0.20 * np.exp(-(dist / 0.95) ** 2) + 0.125 * fib * min(1.0, dist / 1.2) + tone
                     # the horizontal septum splits each segment into a dorsal and a ventral half
                     val -= 0.16 * np.exp(-(rel / 0.8) ** 2)
                     if side == 0:
                         pn[iy, ix] += muscle * val
-                        haze += muscle * (0.05 + 0.045 * np.exp(-(dist / 0.8) ** 2) + 0.022 * fib)
+                        haze += muscle * (0.06 + 0.050 * np.exp(-(dist / 0.9) ** 2) + 0.026 * fib + 0.05 * tone)
                     else:
                         pf[iy, ix] += muscle * val
             if x > 210.0 and rel < -hn and rel > -hn - cord[ix] - 1.5 and x < 884.0:
@@ -203,16 +203,16 @@ def _paint_trunk(pn, pm, pf, tan, xan, dorsal, ventral, axis, noto, cord, belly,
             if head > 0.0:
                 pm[iy, ix] += head * 0.17 * (0.5 - tex(near, x * 11.0 + 5.0, y * 11.0))
                 pn[iy, ix] += head * 0.10 * (0.5 - tex(near, x * 8.0 + 300.0, y * 8.0 + 100.0))
-                pm[iy, ix] += head * 0.22 * tex(mid, x * 1.4, y * 1.4)
-                haze += head * (0.10 + 0.05 * tex(cloud, x * 3.1, y * 3.1))
+                pm[iy, ix] += head * 0.34 * tex(mid, x * 1.4, y * 1.4)
+                haze += head * (0.20 + 0.07 * tex(cloud, x * 3.1, y * 3.1))
             tan[iy, ix] += haze
             # Yellow pigment cells tint head and back
-            back = sstep(d + 26.0, d + 2.0, y) * (0.55 + 0.45 * head) * sstep(880.0, 640.0, x)
-            xan[iy, ix] += back * max(0.0, 0.52 + 0.26 * tex(mid, x * 1.6 + 60.0, y * 1.6))
+            back = sstep(d + 30.0, d - 6.0, y) * (0.50 + 0.40 * head) * sstep(880.0, 640.0, x)
+            xan[iy, ix] += back * max(0.0, 0.50 + 0.10 * tex(mid, x * 1.6 + 60.0, y * 1.6) + 0.10 * cl)
 
 
 @njit(cache=True, nogil=True)
-def _paint_notochord(pm, tan, axis, noto, sx, sy, fine, fibre):
+def _paint_notochord(pm, tan, axis, noto, sx, sy, sw, fine, fibre):
     """Rod of large fluid-filled cells inside a stiff sheath: packed soap bubbles, not bricks."""
     h, w = pm.shape
     n = sx.shape[0]
@@ -232,9 +232,9 @@ def _paint_notochord(pm, tan, axis, noto, sx, sy, fine, fibre):
                 f1, f2 = 1e9, 1e9
                 k = first
                 while k < n and sx[k] < x + 24.0:
-                    dx = (sx[k] - x) * 0.84
+                    dx = (sx[k] - x) * 7.0 / hn
                     dy = sy[k] - v / hn * 7.0
-                    dd = np.sqrt(dx * dx + dy * dy)
+                    dd = np.sqrt(dx * dx + dy * dy) - sw[k]
                     if dd < f1:
                         f2 = f1
                         f1 = dd
@@ -243,8 +243,8 @@ def _paint_notochord(pm, tan, axis, noto, sx, sy, fine, fibre):
                     k += 1
                 wall = f2 - f1
                 scale = hn / 7.0
-                lens = np.sqrt(min(1.0, wall / 6.0))
-                pm[iy, ix] += fade * (1.15 * lens * scale - 0.30 * np.exp(-(wall / 0.85) ** 2))
+                lens = np.sqrt(min(1.0, wall / 4.5))
+                pm[iy, ix] += fade * (1.25 * lens * scale - 0.16 * np.exp(-(wall / 0.9) ** 2))
                 pm[iy, ix] += fade * (1.0 * np.sqrt(1.0 - r * r) * scale)
                 # Vacuoles are clear: the rod is the brightest band of the trunk
                 tan[iy, ix] -= fade * 0.20 * np.sqrt(1.0 - r * r) * lens
@@ -453,8 +453,8 @@ def _paint_head(p: Painter, c: Curves):
     # Brain: forebrain, optic tectum, cerebellum, hindbrain. Lobes press against each other.
     for a in ((127, 217, 15, 11, -35, 1.3), (143, 206, 15, 11, -12, 1.2), (171, 203, 23, 14.5, 6, 1.8),
               (198, 206, 9, 12.5, 14, 1.3), (222, 213, 25, 12.5, 9, 1.5), (247, 221, 20, 9.5, 10, 1.0)):
-        p.blob(p.pm, *a[:4], ang=a[4], amp=a[5], wob=0.045, wall=0.16)
-        p.blob(p.tan, *a[:4], ang=a[4], amp=0.10, wob=0.045)
+        p.blob(p.pm, *a[:4], ang=a[4], amp=1.7 * a[5], wob=0.045, wall=0.14)
+        p.blob(p.tan, *a[:4], ang=a[4], amp=0.13, wob=0.045)
     # Fluid-filled ventricles are clearer than tissue
     p.blob(p.pm, 224, 199.5, 21, 4.4, 5, -0.9, 0.08)
     p.blob(p.tan, 224, 199.5, 21, 4.6, 5, -0.16, 0.08)
@@ -473,9 +473,9 @@ def _paint_head(p: Painter, c: Curves):
         p.tube(p.pn, catmull_rom(pts), 0.55)
     # Jaw and gill skeleton: glassy cartilage rods, stacked in depth
     rods = [
-        (p.pn, [[104, 262.5, 1.6], [116, 268, 2.0], [131, 271.5, 2.1], [146, 271, 2.2]], 1.0),          # Meckel's
+        (p.pn, [[106, 262, 1.4], [117, 266, 1.8], [131, 269, 2.0], [146, 269.5, 2.1]], 0.8),          # Meckel's
         (p.pn, [[146, 270.5, 2.6], [152, 266, 2.2], [155, 261, 1.8]], 0.8),                             # palatoquadrate
-        (p.pn, [[122, 279, 1.7], [140, 283, 2.3], [158, 283, 2.6], [172, 277, 2.2]], 0.9),              # ceratohyal
+        (p.pn, [[126, 274, 1.5], [141, 278, 2.1], [158, 279.5, 2.4], [172, 275, 2.1]], 0.7),              # ceratohyal
         (p.pn, [[172, 276, 2.4], [181, 266, 2.6], [189, 256, 2.0]], 0.8),                               # hyosymplectic
     ]
     for k in range(5):                                                                                  # gill arches
@@ -493,7 +493,7 @@ def _paint_head(p: Painter, c: Curves):
         p.tube(p.tan, catmull_rom(j), 0.05)
     # Operculum margin and the cleithrum, the first bone, behind the gills
     p.tube(p.pn, catmull_rom([[190, 246, 0.6], [203, 256, 0.8], [208, 270, 0.9], [201, 284, 0.8], [186, 291, 0.5]]), 0.40)
-    p.tube(p.pn, catmull_rom([[239, 243, 0.6], [246, 254, 1.0], [246, 268, 1.1], [239, 281, 0.8]]), 1.0)
+    p.tube(p.pn, catmull_rom([[239, 243, 0.6], [246, 254, 0.8], [246, 268, 0.9], [239, 281, 0.7]]), 0.62)
     # Mouth: a narrow dark cleft that runs back below the eye
     p.tube(p.pm, catmull_rom([[99.5, 255.5, 1.3], [108, 257.5, 1.1], [118, 260.5, 0.8], [128, 262.5, 0.4]]), -1.3)
     p.tube(p.tan, catmull_rom([[100, 255.5, 1.1], [108, 257.5, 0.9], [120, 261, 0.5]]), 0.18)
@@ -506,18 +506,19 @@ def _paint_viscera(p: Painter, c: Curves):
     # so it darkens towards its rim, where light leaves it at a steep angle.
     thick, mask = p.outline(YOLK_CTRL, 27.0, 0.75)
     grain = 0.55 * p.noise("mid", 1.5, 5, 9) + 0.45 * p.noise("mid", 3.4, 90, 40) + 0.35 * p.noise("fine", 3.0)
-    lobes = p.noise("edge", 1.15, 33, 70, 1.35)
-    p.yolk += mask * (0.30 + 0.52 * thick) * (1.0 + 0.10 * p.noise("cloud", 1.2, 80, 3) + 0.050 * grain)
-    p.pm += mask * (6.0 * thick + 0.13 * grain * thick - 0.16 * np.exp(-(lobes / 0.10) ** 2) * thick)
-    p.yolk += mask * 0.06 * np.exp(-(lobes / 0.13) ** 2) * thick
+    lobes = p.noise("edge", 2.3, 33, 70, 2.7)
+    patchy = p.noise("cloud", 2.1, 80, 3)
+    p.yolk += mask * (0.36 + 0.34 * thick) * (1.0 + 0.13 * patchy + 0.060 * grain)
+    p.pm += mask * (9.0 * thick + (0.24 * grain + 0.30 * patchy + 0.26 * np.sqrt(np.clip(lobes, 0, 0.5))) * thick)
+    p.yolk += mask * 0.05 * np.exp(-(lobes / 0.14) ** 2) * thick
     # Oil droplets of very different size, mostly crowded near the top
-    for _ in range(46):
+    for _ in range(90):
         x = rng.uniform(262, 500)
         frac = rng.beta(1.4, 2.4)
         lo = np.interp(x, [258, 300, 350, 400, 440, 500], [336, 350, 346, 312, 299, 291])
         y = 287 + (lo - 287) * frac
-        r = 0.7 + 2.3 * rng.beta(1.0, 4.5)
-        p.blob(p.pm if rng.random() < 0.6 else p.pn, x, y, r, r * rng.uniform(0.85, 1.05), rng.uniform(0, 180), 0.55 * r, 0.05, -0.10)
+        r = 0.6 + 3.0 * rng.beta(1.0, 5.5)
+        p.blob(p.pm if rng.random() < 0.6 else p.pn, x, y, r, r * rng.uniform(0.85, 1.05), rng.uniform(0, 180), 0.85 * r, 0.05, -0.10)
     # Liver lobe in front, wedged between heart, yolk and gut
     lt, lm = p.outline([[246, 279], [256, 271], [276, 270], [300, 274], [312, 281], [296, 288], [270, 290], [252, 288]], 9.0, 0.5)
     p.tan += lm * lt * (0.20 + 0.03 * p.noise("mid", 3.0, 7, 7))
@@ -525,7 +526,7 @@ def _paint_viscera(p: Painter, c: Curves):
     p.xan += lm * lt * 0.20
     # Gut: a wide folded bulb that narrows into a straight tube down to the vent
     gut = catmull_rom([[286, 272, 5.0], [310, 274.5, 7.6], [345, 277, 7.4], [390, 277.5, 6.0], [440, 277, 5.0], [500, 276.5, 4.4],
-                       [545, 277.5, 3.9], [559, 281, 3.0], [566, 287, 2.2]])
+                       [545, 277.5, 3.6], [560, 280.5, 2.6], [568, 285.5, 1.5]])
     p.tube(p.pm, gut, 2.3)
     p.tube(p.tan, gut, 0.15)
     for k in range(3):                      # mucosal folds and lumen
@@ -672,10 +673,22 @@ def make_vessels(rng: np.random.Generator, c: Curves, som: np.ndarray) -> tuple[
     """Closed circuit: heart - gill arches - aorta - tail loop, segmentals and head - veins - heart."""
     out: list[Vessel] = []
 
-    def add(name, ctrl, z, speed=0.0, pulse=0.2, amp=0.8, wob=0.5, nxt=(), weight=1.0, isv=-1, smooth=8):
+    def add(name, ctrl, z, speed=0.0, pulse=0.2, amp=0.8, wob=0.5, nxt=(), weight=1.0, isv=-1, smooth=8, tort=0.0):
+        """Vessel through control points; ``tort`` adds the small irregular bends and bulges of capillaries."""
         k = np.asarray(ctrl, float).copy()
         k[1:-1, :2] += rng.normal(0, wob, (len(k) - 2, 2))
-        out.append(Vessel(name, catmull_rom(k, smooth), z, speed, pulse, amp, isv, tuple(nxt), weight))
+        c_ = catmull_rom(k, smooth)
+        if tort > 0.0 and len(c_) > 8:
+            u = np.linspace(0.0, 1.0, len(c_))
+            size = np.hypot(*np.ptp(c_[:, :2], axis=0))
+            hold = np.sin(np.pi * u) ** 0.5               # ends stay on their parent vessels
+            for q in range(3):
+                w = sum(rng.normal() / k_ ** 0.7 * np.sin(2 * np.pi * k_ * u * max(1.0, size / 28.0) + rng.uniform(0, 6.28)) for k_ in (1, 2, 3, 5))
+                if q < 2:
+                    c_[:, q] += tort * 0.75 * min(1.0, size / 14.0) * hold * w
+                else:
+                    c_[:, 2] *= (1.0 + 0.16 * w).clip(0.6, 1.6)
+        out.append(Vessel(name, c_, z, speed, pulse, amp, isv, tuple(nxt), weight))
 
     # Trunk axis. The tail end of the artery bends round into the vein.
     x = np.linspace(236, 820, 74)
@@ -687,8 +700,8 @@ def make_vessels(rng: np.random.Generator, c: Curves, som: np.ndarray) -> tuple[
     ven = np.column_stack([x, c.at("vein", x) + 0.45 * np.sin(x * 0.06 + rng.uniform(0, 6)), np.interp(x, [250, 560, 640, 820], [3.1, 2.8, 2.5, 1.6])])
     out.append(Vessel("vein", ven, 0.0, 40.0, 0.28, 0.80, -1, ("ccv",), 1.0))
     # Duct over the front of the yolk back to the atrium
-    add("ccv", [[250, c.at("vein", 250), 3.1], [246, 262, 3.4], [249, 276, 3.7], [252, 290, 3.6], [250, 300, 3.2], [244, 305, 2.8]], 22.0, 34.0, 0.35, 0.62, 0.4, ("heart",))
-    add("heart", [[244, 305, 2.8], [232, 301, 2.8], [220, 306, 2.4], [208, 309, 2.4], [203, 299, 1.9], [199, 291, 1.5]], 16.0, 0.0, 1.0, 0.0, 0.0,
+    add("ccv", [[250, c.at("vein", 250), 3.1], [246, 262, 3.4], [249, 276, 3.7], [253.5, 288, 3.6], [252, 296, 3.4], [249, 301, 3.2]], 22.0, 34.0, 0.35, 0.62, 0.4, ("heart",))
+    add("heart", [[249, 301, 2.8], [232, 301, 2.8], [220, 306, 2.4], [208, 309, 2.4], [203, 299, 1.9], [199, 291, 1.5]], 16.0, 0.0, 1.0, 0.0, 0.0,
         ("arch3", "arch4", "arch5", "arch6"))
     # Gill arch arteries into the paired roots of the aorta; the front one feeds the head
     for k, wgt in zip(range(4), (1.2, 1.0, 1.0, 0.8)):
@@ -696,31 +709,44 @@ def make_vessels(rng: np.random.Generator, c: Curves, som: np.ndarray) -> tuple[
         add(f"arch{3 + k}", [[199, 291, 1.4], [x - 4, 287 - 1.3 * k, 1.1], [x + 5, 276, 1.05], [x + 9, 262, 1.05], [x + 12 - 2.4 * k, 251, 1.2], [236 if k else 206, 247.6 if k else 245, 1.6]],
             20.0 - 7 * k, 44.0, 0.9, 0.62, 0.7, ("ica",) if k == 0 else ("aorta",), wgt)
     # Head: internal carotid under the brain, hindbrain channels, drained by the head sinus
-    add("ica", [[206, 245, 1.5], [194, 246, 1.4], [180, 250, 1.3], [167, 245, 1.2], [160, 228, 1.1], [160, 216, 1.1]], 6.0, 36.0, 0.7, 0.70, 0.6, ("pcs", "bca", "eye"))
-    add("pcs", [[160, 216, 1.1], [150, 214, 1.0], [138, 210, 1.0], [126, 212, 0.9], [117, 221, 0.8], [117, 235, 0.8], [124, 248, 0.9], [134, 258, 1.0], [150, 265, 1.1], [168, 260, 1.4]], 26.0, 26.0, 0.4, 0.60, 0.8, ("phs",))
+    add("ica", [[206, 245, 1.5], [194, 246, 1.4], [180, 250, 1.3], [167, 245, 1.2], [160, 228, 1.1], [160, 216, 1.1]], 6.0, 36.0, 0.7, 0.70, 0.6, ("pcs", "bca", "eye"), tort=0.35)
+    add("pcs", [[160, 216, 1.1], [150, 214, 1.0], [138, 210, 1.0], [126, 212, 0.9], [117, 221, 0.8], [117, 235, 0.8], [124, 248, 0.9], [134, 258, 1.0], [150, 265, 1.1], [168, 260, 1.4]], 26.0, 26.0, 0.4, 0.60, 0.8, ("phs",), tort=0.7)
     add("bca", [[160, 216, 1.1], [172, 218, 1.1], [184, 222, 1.1], [198, 220, 1.2], [214, 224, 1.2], [230, 229, 1.0], [246, 229.5, 0.8], [262, c.at("axis", 262) - 9.5, 0.7], [280, c.at("axis", 280) - 9, 0.65],
-                [287, c.at("axis", 287) - 4, 0.65], [289, c.at("vein", 289), 0.9]], 2.0, 30.0, 0.5, 0.60, 0.4, ("vein",))
-    add("eye", [[160, 228, 0.8], [158, 238, 0.7], [152, 245, 0.7], [146, 240, 0.7], [148, 232, 0.6], [156, 230, 0.6], [163, 238, 0.7], [168, 252, 0.9], [170, 259, 1.0]], 30.0, 16.0, 0.3, 0.42, 0.3, ("phs",), 0.5)
+                [287, c.at("axis", 287) - 4, 0.65], [289, c.at("vein", 289), 0.9]], 2.0, 30.0, 0.5, 0.60, 0.4, ("vein",), tort=0.6)
+    add("eye", [[160, 228, 0.8], [158, 238, 0.7], [152, 245, 0.7], [146, 240, 0.7], [148, 232, 0.6], [156, 230, 0.6], [163, 238, 0.7], [168, 252, 0.9], [170, 259, 1.0]], 30.0, 16.0, 0.3, 0.42, 0.3, ("phs",), 0.5, tort=0.4)
     for k in range(7):          # central arteries loop through the hindbrain
-        x = 178 + 11.0 * k
-        add(f"cta{k}", [[x, 220 + 0.9 * k, 0.8], [x + rng.normal(0, 1), 212 + 0.8 * k, 0.65], [x + 1, 204 + 0.6 * k, 0.6], [x + 4, 199 + 0.6 * k, 0.6], [x + 8, 201 + 0.7 * k, 0.6], [x + 9, 208 + 0.8 * k, 0.65], [x + 13, 214 + 0.8 * k, 0.75], [min(x + 18, 252), 236, 0.9]],
-            rng.uniform(-22, 26), 18.0 if k in (1, 3, 5) else 0.0, 0.3, rng.uniform(0.38, 0.62), 0.9, ("phs2",), 0.5)
-    add("phs", [[168, 260, 1.4], [180, 254, 1.6], [192, 244, 1.7], [202, 240, 1.7], [216, 241, 1.8], [232, 243, 2.0], [244, 246, 2.2], [250, c.at("vein", 250), 2.4]], 20.0, 32.0, 0.25, 0.66, 0.5, ("ccv",))
+        x = 177 + 11.0 * k + rng.uniform(-3.5, 3.5)
+        lift = rng.uniform(-3.0, 4.5)
+        add(f"cta{k}", [[x, 220 + 0.9 * k, 0.8], [x + rng.normal(0, 2), 212 + 0.8 * k, 0.65], [x + rng.normal(1, 1.5), 205 + 0.6 * k + lift, 0.6], [x + rng.uniform(2, 6), 200 + 0.6 * k + lift, 0.6], [x + rng.uniform(6, 11), 202 + 0.7 * k + lift, 0.6], [x + rng.uniform(6, 13), 208 + 0.8 * k, 0.65], [x + 13, 215 + 0.8 * k, 0.75], [min(x + 18, 252), 236, 0.9]],
+            rng.uniform(-22, 26), 18.0 if k in (1, 3, 5) else 0.0, 0.3, rng.uniform(0.38, 0.62), 1.3, ("phs2",), 0.5, tort=0.7)
+    add("phs", [[168, 260, 1.4], [180, 254, 1.6], [192, 244, 1.7], [202, 240, 1.7], [216, 241, 1.8], [232, 243, 2.0], [244, 246, 2.2], [250, c.at("vein", 250), 2.4]], 20.0, 32.0, 0.25, 0.66, 0.5, ("ccv",), tort=0.5)
     add("phs2", [[232, 243, 1.8], [244, 247, 2.1], [250, c.at("vein", 250), 2.4]], 14.0, 32.0, 0.25, 0.0, 0.2, ("ccv",))
-    add("mcev", [[196, 189.5, 0.9], [193, 197, 1.0], [191, 207, 1.0], [190, 219, 1.1], [188, 232, 1.2], [190, 243, 1.4]], 28.0, 0.0, 0.2, 0.62, 0.6)
-    add("dlv", [[118, 222, 0.6], [131, 206, 0.8], [150, 195, 0.8], [172, 190, 0.9], [196, 192.5, 1.0], [222, 196, 0.9], [248, 200, 0.8], [270, 203, 0.7]], 8.0, 0.0, 0.2, 0.50, 0.7)
+    add("mcev", [[196, 189.5, 0.9], [193, 197, 1.0], [191, 207, 1.0], [190, 219, 1.1], [188, 232, 1.2], [190, 243, 1.4]], 28.0, 0.0, 0.2, 0.62, 0.9, tort=0.6)
+    add("dlv", [[118, 222, 0.6], [131, 206, 0.8], [150, 195, 0.8], [172, 190, 0.9], [196, 192.5, 1.0], [222, 196, 0.9], [248, 200, 0.8], [270, 203, 0.7]], 8.0, 0.0, 0.2, 0.50, 0.9, tort=0.7)
     for a0, r in ((0.0, 0), (1.1, 1), (2.2, 2), (3.3, 3), (4.4, 4), (5.4, 5)):  # radial vessels on the eye cup
         a = a0 + rng.normal(0, 0.15)
         add(f"eye{r}", [[EYE[0] + 0.36 * EYE[2] * np.cos(a), EYE[1] + 0.36 * EYE[3] * np.sin(a), 0.6], [EYE[0] + 0.7 * EYE[2] * np.cos(a + 0.12), EYE[1] + 0.7 * EYE[3] * np.sin(a + 0.12), 0.55],
-                        [EYE[0] + 1.03 * EYE[2] * np.cos(a + 0.05), EYE[1] + 1.03 * EYE[3] * np.sin(a + 0.05), 0.6]], 34.0, amp=0.30, wob=0.4)
+                        [EYE[0] + 1.03 * EYE[2] * np.cos(a + 0.05), EYE[1] + 1.03 * EYE[3] * np.sin(a + 0.05), 0.6]], 34.0, amp=0.30, wob=0.7, tort=0.4)
     th = np.linspace(0, 2 * np.pi, 15)
     ring = np.column_stack([EYE[0] + EYE[2] * (0.37 + 0.02 * np.cos(3 * th)) * np.cos(th), EYE[1] + EYE[3] * (0.37 + 0.015 * np.sin(2 * th)) * np.sin(th), np.full(15, 0.65)])
-    add("eyering", ring, 34.0, amp=0.42, wob=0.0)
+    add("eyering", ring, 34.0, amp=0.34, wob=0.35, tort=0.3)
     ring[:, :2] = np.column_stack([EYE[0] + 1.03 * EYE[2] * np.cos(th), EYE[1] + 1.03 * EYE[3] * np.sin(th)])
-    add("eyerim", ring, 34.0, amp=0.42, wob=0.35)
+    add("eyerim", ring, 34.0, amp=0.32, wob=0.6, tort=0.5)
+    # Brain capillaries: a loose web between the big vessels, at all depths
+    knots = np.array([[128, 208], [140, 204], [152, 200], [164, 196], [177, 196], [189, 201], [170, 208], [183, 212], [197, 209], [208, 204], [220, 206],
+                      [232, 210], [158, 209], [146, 212], [205, 216], [219, 217], [175, 222], [190, 226], [240, 218], [128, 219]], float)
+    knots += rng.normal(0, 2.2, knots.shape)
+    for i in range(len(knots)):
+        near = np.argsort(np.hypot(*(knots - knots[i]).T))[1:5]
+        for j_ in near[rng.random(4) < 0.40]:
+            a, b = knots[i], knots[j_]
+            bend = rng.normal(0, 0.28, 2)[:, None] * np.array([[b[1] - a[1], a[0] - b[0]]])
+            r = rng.uniform(0.5, 0.85)
+            add(f"cap{len(out)}", [[*a, r], [*(a + (b - a) * 0.35 + bend[0]), r * 0.85], [*(a + (b - a) * 0.7 + bend[1]), r * 0.85], [*b, r]],
+                rng.uniform(-34, 34), amp=rng.uniform(0.28, 0.55), wob=0.5, tort=0.5)
     # Lower jaw and pectoral fin loops
-    add("jaw", [[188, 290, 0.8], [170, 288, 0.8], [150, 283, 0.7], [132, 278, 0.7], [118, 272, 0.6], [112, 265, 0.6], [122, 263, 0.6], [140, 268, 0.7], [160, 267, 0.8], [176, 258, 1.0]], 12.0, 14.0, 0.4, 0.40, 0.6, ("phs",))
-    add("fin", [[250, 262, 0.9], [262, 257, 0.8], [280, 250, 0.7], [297, 247.5, 0.65], [303, 252, 0.6], [292, 260, 0.6], [272, 265, 0.7], [254, 266, 0.8]], 48.0, 0.0, 0.3, 0.42, 0.5)
+    add("jaw", [[188, 290, 0.8], [170, 288, 0.8], [150, 283, 0.7], [132, 278, 0.7], [118, 272, 0.6], [112, 265, 0.6], [122, 263, 0.6], [140, 268, 0.7], [160, 267, 0.8], [176, 258, 1.0]], 12.0, 14.0, 0.4, 0.40, 0.6, ("phs",), tort=0.6)
+    add("fin", [[250, 262, 0.9], [262, 257, 0.8], [280, 250, 0.7], [297, 247.5, 0.65], [303, 252, 0.6], [292, 260, 0.6], [272, 265, 0.7], [254, 266, 0.8]], 48.0, 0.0, 0.3, 0.42, 0.5, tort=0.5)
 
     # Intersegmental vessels: follow the myosepta from aorta (or vein) to the dorsal vessel, left and right
     n_isv = 0
@@ -773,12 +799,15 @@ def make_vessels(rng: np.random.Generator, c: Curves, som: np.ndarray) -> tuple[
         add(f"cvp_lane{q}", path, 0.0, 15.0, 0.2, 0.0, 0.0, ("vein",), 0.05)
     # Subintestinal basket draped over the yolk
     top = [[254, 280.5, 1.0]] + [[x, 283 + rng.normal(0, 0.5), 0.85] for x in np.linspace(268, 470, 12)]
-    add("siv", top[::-1], 30.0, 11.0, 0.2, 0.55, 0.0, ("ccv",), 0.2)
-    lowest = [[x, 283 + 25 * np.sin(np.pi * np.clip((x - 262) / 190, 0, 1)) ** 0.8 + rng.normal(0, 0.8), 0.8] for x in np.linspace(268, 446, 12)]
-    add("siv2", lowest, 40.0, 9.0, 0.2, 0.52, 0.0, ("siv",), 0.1)
+    add("siv", top[::-1], 30.0, 11.0, 0.2, 0.55, 0.0, ("ccv",), 0.2, tort=0.7)
+    lowest = [[x, 283 + (21 + rng.normal(0, 3.2)) * np.sin(np.pi * np.clip((x - 262) / 190, 0, 1)) ** 0.8, 0.8] for x in np.linspace(268, 446, 12)]
+    add("siv2", lowest, 40.0, 9.0, 0.2, 0.52, 0.0, ("siv",), 0.1, tort=0.7)
     for a, b in zip(top[2:10], lowest[1:9]):
-        mx, my = 0.5 * (a[0] + b[0]) + rng.normal(0, 3), 0.5 * (a[1] + b[1])
-        add(f"siv{len(out)}", [a, [mx, my, 0.65], b], 35.0, amp=rng.uniform(0.35, 0.55), wob=0.4)
+        if rng.random() < 0.18:
+            continue
+        a = [a[0] + rng.normal(0, 4.0), a[1], a[2]]
+        mx, my = 0.5 * (a[0] + b[0]) + rng.normal(0, 4), 0.5 * (a[1] + b[1]) + rng.normal(0, 2)
+        add(f"siv{len(out)}", [a, [mx, my, 0.65], b], 35.0, amp=rng.uniform(0.35, 0.55), wob=0.4, tort=0.6)
     return out, n_isv
 
 
@@ -829,14 +858,15 @@ def get_atlas(seed: int) -> Atlas:
                  np.append(np.diff(som), 8.0), float(rng.uniform(3.0, 5.5) * rng.choice([-1, 1])),
                  t["fine"], t["mid"], t["cloud"], t["fibre"], t["edge"], t["cell"], t["near"])
     # Staggered seeds, two or three across the rod
-    vx, vy, x = [], [], NOTO_X0
+    vx, vy, vw, x = [], [], [], NOTO_X0
     while x < NOTO_X1 + 6:
         hn = c.at("noto", x)
         vx.append(x + rng.normal(0, 1.0))
-        vy.append(rng.choice([-1, 1]) * rng.uniform(1.2, 4.9) if len(vy) % 3 else rng.uniform(-1.8, 1.8))
-        x += hn * rng.uniform(0.45, 1.05)
+        vy.append((1 if len(vy) % 2 else -1) * rng.uniform(0.6, 5.2))
+        vw.append(rng.uniform(0.0, 3.6))
+        x += hn * rng.uniform(0.42, 0.95)
     order = np.argsort(vx)
-    _paint_notochord(p.pm, p.tan, c.axis, c.noto, np.array(vx)[order], np.array(vy)[order], t["fine"], t["fibre"])
+    _paint_notochord(p.pm, p.tan, c.axis, c.noto, np.array(vx)[order], np.array(vy)[order], np.array(vw)[order], t["fine"], t["fibre"])
     _paint_head(p, c)
     _paint_viscera(p, c)
     _paint_blood_sites(p, c)
@@ -879,7 +909,7 @@ def get_atlas(seed: int) -> Atlas:
             nn = np.array([-d[1], d[0]]) / (np.hypot(*d) + 1e-9)
             p.blob(gfp[layer], v.pts[i, 0] + nn[0] * off, v.pts[i, 1] + nn[1] * off, 1.5, 0.75, np.degrees(np.arctan2(d[1], d[0])), 0.42 * v.amp, 0.05)
     # Autofluorescence: yolk above all, a little from skin, gut and pigment cells
-    auto = 0.34 * p.yolk + 0.10 * p.tan + 0.10 * p.xan + 0.05 * (p.dark > 0.3)
+    auto = 0.42 * p.yolk + 0.17 * p.tan + 0.10 * p.xan + 0.05 * (p.dark > 0.3)
     auto *= 1.0 - 0.55 * np.clip(p.mel, 0, 1)
     levels = []
     planes = gfp[:3] + [auto]

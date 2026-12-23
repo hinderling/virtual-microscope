@@ -113,6 +113,41 @@ def displace_points(pos, p, out):
         out[i, 2] = pos[i, 2]
 
 
+@njit(cache=True, nogil=True)
+def paint_pectoral_fin(rx, ry, angle, fold, phi, near, tan, fibre, cloud, near_tile):
+    """Paddle-shaped fin on the near flank; ``fold`` is how far it is swung away from the body (rad)."""
+    h, w = rx.shape
+    bx, by, length = 250.0, 266.0, 47.0
+    ca, sa = np.cos(angle), np.sin(angle)
+    cf = np.cos(fold)
+    for iy in range(h):
+        for ix in range(w):
+            dx, dy = rx[iy, ix] - bx, ry[iy, ix] - by
+            if dx < -12.0 or dx > 60.0 or dy < -44.0 or dy > 36.0:
+                continue
+            u = (dx * ca + dy * sa) / (cf * length)
+            v = (-dx * sa + dy * ca) / length
+            if u < -0.12 or u > 1.02:
+                continue
+            uu = max(u, 0.0)
+            v -= 0.10 * uu * uu - 0.03 * np.sin(5.0 * uu)                       # the blade is slightly cambered
+            half = (0.115 + 0.150 * sstep(0.05, 0.60, uu)) * np.sqrt(max(0.0, 1.0 - max(0.0, (uu - 0.62) / 0.40) ** 2))
+            half *= 1.0 + 0.030 * tex(cloud, u * 60.0, (3.0 if v > 0.0 else 90.0))
+            if half <= 0.0:
+                continue
+            edge = (half - abs(v)) * length
+            if edge <= 0.0:
+                continue
+            on = sstep(-0.12, 0.10, u)
+            sheet = 1.0 - np.exp(-edge / 0.8)
+            muscle = sstep(0.42, 0.16, uu) * np.sqrt(max(0.0, 1.0 - (v / (half * 0.86)) ** 2)) if abs(v) < half * 0.86 else 0.0
+            ray = tex(fibre, u * 95.0, np.arctan2(v, u + 0.55) * 230.0)
+            phi[iy, ix] += on * (0.55 * sheet / max(cf, 0.45) + 0.42 * np.exp(-((edge - 0.8) / 0.6) ** 2)
+                                 + 1.5 * muscle * (1.0 + 0.10 * ray) + 0.075 * ray * sheet * sstep(0.22, 0.55, uu)
+                                 + 0.10 * (0.5 - tex(near_tile, u * 330.0, v * 330.0)) * sheet)
+            tan[iy, ix] += on * (0.035 * sheet / max(cf, 0.45) + 0.13 * muscle + 0.06 * np.exp(-((edge - 0.6) / 0.6) ** 2))
+
+
 # ── Sampling the atlas ───────────────────────────────────────────────────────
 
 @njit(cache=True, nogil=True)
@@ -239,10 +274,10 @@ def shade(pn, pm, pf, near, mid, far, scat, dn, dm, df, scale, light, out):
             od = near[iy, ix, 0] + far[iy, ix]
             irid = near[iy, ix, 1]
             od += 0.35 * irid
-            sheen = irid * np.exp(-0.35 * od)
-            out[iy, ix, 0] = 232.0 * t * np.exp(-(0.40 * tan + 0.52 * yolk + 0.02 * xan + 0.16 * blood + 0.96 * od)) + 20.0 * sheen
-            out[iy, ix, 1] = 225.0 * t * np.exp(-(0.50 * tan + 0.78 * yolk + 0.05 * xan + 0.62 * blood + 1.00 * od)) + 24.0 * sheen
-            out[iy, ix, 2] = 210.0 * t * np.exp(-(0.68 * tan + 1.30 * yolk + 0.34 * xan + 0.78 * blood + 1.04 * od)) + 27.0 * sheen
+            sheen = irid * light[iy, ix]
+            out[iy, ix, 0] = 232.0 * t * np.exp(-(0.40 * tan + 0.70 * yolk + 0.02 * xan + 0.17 * blood + 0.96 * od)) + 25.0 * sheen
+            out[iy, ix, 1] = 225.0 * t * np.exp(-(0.50 * tan + 0.92 * yolk + 0.05 * xan + 0.50 * blood + 1.00 * od)) + 29.0 * sheen
+            out[iy, ix, 2] = 210.0 * t * np.exp(-(0.68 * tan + 1.38 * yolk + 0.34 * xan + 0.68 * blood + 1.04 * od)) + 31.0 * sheen
 
 
 @njit(cache=True, nogil=True)
@@ -311,6 +346,17 @@ class Medium:
         self.r = 0.28 + 0.9 * rng.beta(1.1, 6.0, n)
         self.z = rng.normal(0, 150, n)
         self.amp = rng.uniform(0.10, 0.55, n)
+        # flocs: ragged clumps of small grains (old medium, skin mucus, leftover chorion)
+        for _ in range(16):
+            m = int(rng.integers(5, 22))
+            fx, fy, fz, spread = rng.uniform(0, width), rng.uniform(0, height), rng.normal(0, 110), rng.uniform(0.7, 2.6)
+            a, st = rng.uniform(0, np.pi), rng.uniform(0.35, 1.0)
+            q = rng.normal(0, spread, (m, 2)) * [1.0, st]
+            self.x = np.r_[self.x, fx + q[:, 0] * np.cos(a) - q[:, 1] * np.sin(a)]
+            self.y = np.r_[self.y, fy + q[:, 0] * np.sin(a) + q[:, 1] * np.cos(a)]
+            self.r = np.r_[self.r, rng.uniform(0.25, 1.0, m)]
+            self.z = np.r_[self.z, fz + rng.normal(0, 6, m)]
+            self.amp = np.r_[self.amp, rng.uniform(0.10, 0.36, m)]
         # fibres and shreds: short curved threads
         self.threads = []
         for _ in range(9):
@@ -324,8 +370,8 @@ class Medium:
                 pts.append(p.copy())
             self.threads.append((np.array(pts), rng.uniform(0.20, 0.42), rng.normal(0, 90), rng.uniform(0.18, 0.45)))
         # a few air bubbles caught in the agarose, away from the animal
-        self.bubbles = [(rng.uniform(560, width - 30), rng.choice([rng.uniform(30, 140), rng.uniform(350, 480)]), rng.uniform(3.5, 9.5), rng.uniform(-60, 60)) for _ in range(3)]
-        self.bubbles.append((rng.uniform(60, 420), rng.uniform(410, 490), rng.uniform(2.5, 6.0), rng.uniform(-60, 60)))
+        self.bubbles = [(rng.uniform(560, width - 30), rng.choice([rng.uniform(30, 140), rng.uniform(350, 480)]), rng.uniform(3.5, 9.5), rng.uniform(-60, 60)) for _ in range(2)]
+        self.bubbles.append((rng.uniform(60, 420), rng.uniform(410, 490), rng.uniform(2.0, 11.0), rng.uniform(-120, 60)))
         # dust on camera window and tube lens: fixed on the picture
         m = 9
         self.dust = (rng.uniform(0, 512, m), rng.uniform(0, 512, m), rng.uniform(2.0, 9.0, m), rng.uniform(0.012, 0.040, m))

@@ -57,13 +57,14 @@ class Heart:
         self.rv0 = 12.0 * (1.0 + 0.13 * am[0] * np.cos(2 * (t - 0.55)) + 0.055 * am[1] * np.cos(3 * (t - 0.5) + ph[0])
                            + 0.018 * np.cos(5 * t + 9 * ph[1]))
         self.ra0 = 12.2 * (1.0 + 0.09 * am[2] * np.cos(2 * (t + 1.0)) + 0.05 * am[3] * np.cos(3 * t + 1.3 + ph[2])
-                           + 0.025 * np.cos(4 * t + 8 * ph[3]))
+                           + 0.030 * np.cos(4 * t + 8 * ph[3]) + 0.018 * np.cos(7 * t + 9 * ph[4]))
         self.v0 = np.array([212.5, 306.0]) + rng.uniform(-0.8, 0.8, 2)
         self.a0 = np.array([233.5, 303.0]) + rng.uniform(-0.8, 0.8, 2)
-        self.b0 = np.array([200.5, 294.0])
+        self.b0 = np.array([202.0, 295.0])
+        self.vein = np.array([249.0, 301.0])      # where the big yolk veins join
         # Sac outline relative to CENTRE: a taut line from throat to yolk
         self.sac0 = np.interp(t, np.linspace(0, 2 * np.pi, 13),
-                              [26, 25, 20.5, 17.6, 19.5, 25, 34, 36, 27, 21, 21, 24, 26])
+                              [27, 30, 24.5, 18.6, 18.4, 22.5, 31, 38, 27, 18, 18, 22, 27])
         f = np.fft.rfft(self.sac0)
         self.sac0 = np.fft.irfft(f * np.exp(-0.5 * (np.arange(len(f)) / 5.0) ** 2), NTH)
         self.wall_v = 0.70          # inner / outer radius when relaxed
@@ -94,8 +95,22 @@ class Heart:
             swell = 1.0 - 0.10 * min(edema, 2.0)
         bulb = 1.0 + 0.30 * s * float(_pulse(c, 0.27, 0.52, 1.10))
         sac = self.sac0 * (1.0 + edema * (0.10 + 0.34 * np.exp(-0.5 * ((t - 1.75) / 0.75) ** 2)))
-        return dict(rv=rv * swell, rv_in=rv_in * swell, ra=ra * swell, ra_in=ra_in * swell, vc=vc, ac=ac,
+        links = self._links(ac, vc, ra * swell, rv * swell, bulb)
+        return dict(links=links, rv=rv * swell, rv_in=rv_in * swell, ra=ra * swell, ra_in=ra_in * swell, vc=vc, ac=ac,
                     twist=-0.12 * vm, bulb=bulb, sac=sac, squeeze_v=vm, squeeze_a=am)
+
+    def _links(self, ac, vc, ra, rv, bulb):
+        """Necks between the parts: x0, y0, x1, y1, r0, r1, muscle and endothelial brightness."""
+        def rim(c, r, target, inset):
+            d = np.asarray(target) - c
+            th = np.arctan2(d[1], d[0]) % (2 * np.pi)
+            k = np.interp(th, np.append(_TH, 2 * np.pi), np.append(r, r[0])) - inset
+            return c + np.array([np.cos(th), np.sin(th)]) * k
+
+        a1, v1 = rim(ac, ra, vc, 4.0), rim(vc, rv, ac, 6.5)
+        a2, v2 = rim(ac, ra, self.vein, 3.5), rim(vc, rv, self.b0, 6.5)
+        return np.array([[*a1, *v1, 5.2, 5.6, 0.95, 0.75], [*a2, *self.vein, 4.4, 3.4, 0.16, 0.7],
+                         [*v2, *(self.b0 + [1.0, 1.6]), 4.2, 3.4 * bulb, 0.40, 0.7]])
 
     def lumen_path(self, st: dict):
         """Centre line and half width of the blood path: atrium - valve - ventricle - bulb."""
@@ -123,7 +138,7 @@ def _polar(tab, th):
 @njit(cache=True, nogil=True)
 def paint_heart(rx, ry, x0, y0, x1, y1, phi, haze, blood, myo, endo, light,
                 cx, cy, rv, rvi, ra, rai, rv0, ra0, vx, vy, ax, ay, twist, bx, by, bulb, sac,
-                mid, fine, edge, cell, cloud):
+                links, mid, fine, edge, cell, cloud):
     """Add the heart to the view between pixel rows ``y0:y1`` and columns ``x0:x1``.
 
     ``light`` selects transmitted light (phi, haze, blood) or fluorescence (myo, endo).
@@ -141,15 +156,19 @@ def paint_heart(rx, ry, x0, y0, x1, y1, phi, haze, blood, myo, endo, light,
             p_blood = 0.0
             p_myo = 0.0
             p_endo = 0.0
+            open_ = 1.0         # 0 inside a chamber: necks end where the chamber wall begins
+            open_in = 1.0       # the same for the inner lining
             if light:
                 rs = _polar(sac, np.arctan2(dy, dx))
                 q = r / rs
                 if q < 1.25:
-                    p_phi += 0.34 * np.exp(-((r - rs) / 0.55) ** 2)
-                    p_haze += 0.030 * np.exp(-((r - rs) / 0.7) ** 2)
+                    # the sac wall shows below the throat and in front of the yolk only
+                    free = sstep(-14.0, -4.0, dy) * sstep(27.0, 20.0, dx)
+                    p_phi += free * 0.55 * np.exp(-((r - rs) / 0.60) ** 2)
+                    p_haze += free * 0.09 * np.exp(-((r - rs) / 0.8) ** 2)
                     if q < 1.0:
                         p_phi += 1.5 * np.sqrt(1.0 - q * q)
-                        p_haze += 0.045 * np.sqrt(1.0 - q * q)
+                        p_haze += 0.24 * free * np.sqrt(1.0 - q * q)
             for ch in range(2):
                 ox, oy = (ax, ay) if ch == 0 else (vx, vy)
                 ex, ey = px - ox, py - oy
@@ -164,12 +183,14 @@ def paint_heart(rx, ry, x0, y0, x1, y1, phi, haze, blood, myo, endo, light,
                 q = e / ro
                 if q >= 1.0:
                     continue
+                open_ *= sstep(0.80, 1.0, q)
                 # Same point on the relaxed muscle
                 mx = np.cos(th) * q * r0
                 my = np.sin(th) * q * r0
                 outer = np.sqrt(1.0 - q * q)
                 qi = e / ri
                 inner = np.sqrt(1.0 - qi * qi) * ri / ro if qi < 1.0 else 0.0
+                open_in *= sstep(0.80, 1.05, qi)
                 wall = max(outer - inner, 0.0)
                 if light:
                     grain = tex(mid, mx * 5.0 + 90.0 * ch, my * 5.0)
@@ -190,7 +211,7 @@ def paint_heart(rx, ry, x0, y0, x1, y1, phi, haze, blood, myo, endo, light,
                     seam = np.exp(-(b / 0.09) ** 2)
                     g = tex(fine, mx * 9.0, my * 9.0)
                     if ch == 0:
-                        p_myo += wall * (0.72 + 0.34 * c + 0.18 * f) * (1.0 - 0.20 * seam) * (1.0 + 0.05 * g) * 1.15
+                        p_myo += (1.10 * wall + 0.05 * outer) * (0.52 + 0.62 * c + 0.30 * f) * (1.0 - 0.26 * seam) * (1.0 + 0.05 * g)
                     else:
                         # compact outer wall plus muscular ridges (trabeculae) reaching into the cavity
                         a1 = tex(mid, mx * 3.1 + 11.0, my * 3.1 + 70.0)
@@ -201,23 +222,27 @@ def paint_heart(rx, ry, x0, y0, x1, y1, phi, haze, blood, myo, endo, light,
                     # endocardium lines the cavity as a thin glowing sheet
                     lin = np.exp(-((e - ri + 0.5) / 0.75) ** 2)
                     p_endo += (0.60 * lin + 0.16 * inner) * (0.8 + 0.4 * f) * (0.8 if ch == 0 else 1.0)
-            # Narrow muscular canal with the valve between the chambers
-            tx, ty = vx - ax, vy - ay
-            l2 = tx * tx + ty * ty
-            s = ((px - ax) * tx + (py - ay) * ty) / l2
-            if 0.2 < s < 0.8:
-                wx = px - (ax + s * tx)
-                wy = py - (ay + s * ty) - 1.0
-                rc = 5.4 + 9.0 * (s - 0.5) ** 2
-                q = np.sqrt(wx * wx + wy * wy) / rc
+            # Elastic necks: vein - atrium, atrium - ventricle (the valve), ventricle - bulb
+            for k in range(links.shape[0]):
+                tx, ty = links[k, 2] - links[k, 0], links[k, 3] - links[k, 1]
+                l2 = tx * tx + ty * ty + 1e-6
+                s = ((px - links[k, 0]) * tx + (py - links[k, 1]) * ty) / l2
+                if s <= 0.0 or s >= 1.0 or open_in <= 0.0:
+                    continue
+                wx = px - links[k, 0] - s * tx
+                wy = py - links[k, 1] - s * ty
+                q = np.sqrt(wx * wx + wy * wy) / (links[k, 4] * (1 - s) + links[k, 5] * s)
                 if q < 1.0:
-                    w = sstep(0.2, 0.36, s) * sstep(0.8, 0.64, s) * np.sqrt(1.0 - q * q)
+                    fade = sstep(1.0, 0.75, s) if k > 0 else sstep(0.0, 0.2, s) * sstep(1.0, 0.8, s)
+                    c = np.sqrt(1.0 - q * q) * fade
+                    o = c * open_
                     if light:
-                        p_phi += 0.9 * w
-                        p_haze += 0.05 * w
+                        p_phi += 0.8 * o * (1.0 - o * 0.4)
+                        p_haze += 0.05 * o
+                        p_blood += 0.10 * o
                     else:
-                        p_myo += 0.55 * w * (0.6 + 0.4 * q)
-                        p_endo += 0.35 * w
+                        p_myo += links[k, 6] * (o - 0.55 * o * o)
+                        p_endo += links[k, 7] * open_in * (c - 0.55 * c * c)
             # Outflow: pear-shaped elastic bulb, dim in the muscle channel
             ex = px - bx
             ey = py - by
