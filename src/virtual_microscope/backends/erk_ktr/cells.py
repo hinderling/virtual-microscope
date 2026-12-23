@@ -270,7 +270,7 @@ def build_grid(centers: np.ndarray, cell_size: float):
 # ------------------------------------------------------------ #
 # Contacts
 # ------------------------------------------------------------ #
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, fastmath=True, error_model="numpy")
 def sense_contacts(lo, hi, centers, r, rmax, form, cell_well, press, shove,
                    order, start, bx, by, gnx, gny):
     """Overlap depth of every stretch of edge with neighbouring cells (um).
@@ -329,7 +329,7 @@ def sense_contacts(lo, hi, centers, r, rmax, form, cell_well, press, shove,
 # ------------------------------------------------------------ #
 # Crawling
 # ------------------------------------------------------------ #
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, fastmath=True, error_model="numpy")
 def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light, light_target, press,
           shove, modes, adh, nuc, state, traits, form, normals, uniforms, wells, cell_well, half,
           corner, released):
@@ -342,6 +342,9 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
     nv = r.shape[1]
     drdt = np.empty(nv)
     hold = np.empty(nv)
+    osc = np.empty(nv)
+    k_grip, k_fade = 1.0 - np.exp(-dt / ADH_MATURE), 1.0 - np.exp(-dt / ADH_FADE)
+    k_nuc, k_axis = 1.0 - np.exp(-dt / NUC_TAU), 1.0 - np.exp(-dt / AXIS_TAU)
     k_lam = 1.0 - np.exp(-dt / LAMEL_TAU)
     k_sheet = 1.0 - np.exp(-dt / SHEET_TAU)
     k_cil_on = 1.0 - np.exp(-dt / CIL_ON)
@@ -420,17 +423,21 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
         pstr = st[POL_STR]
         cp, sp = np.cos(pol), np.sin(pol)
         # long axis: nematic relaxation towards polarity
-        ka = (1.0 - np.exp(-dt / AXIS_TAU)) * pstr
+        ka = k_axis * pstr
         st[AXIS] += 0.5 * np.sin(2.0 * (pol - st[AXIS])) * ka
         caxis, saxis = np.cos(st[AXIS]), np.sin(st[AXIS])
 
         # 3. protrusion rhythm: damped oscillators, one per angular mode
+        osc[:] = 0.0
         for m in range(N_MODE):
             w = _TWO_PI / MODE_PERIOD[m] * (1.0 + 0.6 * drive) * dt * (1.0 if m % 2 else -1.0)
             cw, sw = np.cos(w), np.sin(w)
             a, b = modes[i, m, 0], modes[i, m, 1]
             modes[i, m, 0] = (a * cw - b * sw) * m_decay + m_kick * normals[i, 3 + 2 * m]
             modes[i, m, 1] = (a * sw + b * cw) * m_decay + m_kick * normals[i, 4 + 2 * m]
+            a, b = MODE_AMP[m] * modes[i, m, 0], MODE_AMP[m] * modes[i, m, 1]
+            for v in range(nv):
+                osc[v] += a * _MODE_COS[m, v] + b * _MODE_SIN[m, v]
 
         area = 0.0
         gx = gy = 0.0
@@ -456,15 +463,15 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
                 continue
             a[4] += dt
             if a[3] == GRIP:
-                a[2] += (1.0 - a[2]) * (1.0 - np.exp(-dt / ADH_MATURE))
+                a[2] += (1.0 - a[2]) * k_grip
             else:
-                a[2] -= a[2] * (1.0 - np.exp(-dt / ADH_FADE))
+                a[2] -= a[2] * k_fade
                 if a[2] < 0.01:
                     a[3] = 0.0
                     continue
             dx, dy = a[0] - cx, a[1] - cy
             rho = np.sqrt(dx * dx + dy * dy)
-            phi = np.arctan2(dy, dx)
+            phi = fast_atan2(dy, dx)
             if a[3] == GRIP:
                 back = -(dx * cp + dy * sp) / max(rho, 1e-6)
                 stretch = max(0.0, rho / size - STRETCH0)
@@ -485,12 +492,16 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
             if near <= 0.0:
                 continue
             width = ADH_REACH / max(rho, 2.0)
-            n_side = int(3.0 * width / _DTH) + 1
+            n_side = int(2.5 * width / _DTH) + 1
             k0 = int(np.floor(phi / _DTH + 0.5))
             for q in range(-n_side, n_side + 1):
-                off_a = _wrap((k0 + q) * _DTH - phi) / width
+                off_a = ((k0 + q) * _DTH - phi) / width
                 h = a[2] * near * np.exp(-0.5 * off_a * off_a)
-                v = (k0 + q) % nv
+                v = k0 + q
+                if v < 0:
+                    v += nv
+                elif v >= nv:
+                    v -= nv
                 if h > hold[v]:
                     hold[v] = h
 
@@ -501,11 +512,8 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
         fan = 0.0
         for v in range(nv):
             c = _COS[v] * cp + _SIN[v] * sp
-            osc = 0.0
-            for m in range(N_MODE):
-                osc += MODE_AMP[m] * (modes[i, m, 0] * _MODE_COS[m, v] + modes[i, m, 1] * _MODE_SIN[m, v])
             front = 0.5 + 0.5 * c
-            act = (FRONT_GAIN * pstr * front * front + RHYTHM * (1.0 - 0.75 * drive) * osc
+            act = (FRONT_GAIN * pstr * front * front + RHYTHM * (1.0 - 0.75 * drive) * osc[v]
                    + LIGHT_GAIN * light[i, v] * (0.35 + 0.65 * front)
                    - TENSION * (1.0 - front) * max(0.0, r[i, v] / size - STRETCH1) - 1.1 * cil[i, v])
             lam = _ease((act - THRESHOLD) / 0.5 + 0.5) * spread
@@ -516,10 +524,10 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
         nx, ny = nuc[i, 0] - cx, nuc[i, 1] - cy
         for v in range(nv):
             rv = r[i, v]
-            rp, rm = r[i, (v + 1) % nv], r[i, v - 1]
+            rp, rm = r[i, v + 1 if v + 1 < nv else 0], r[i, v - 1 if v > 0 else nv - 1]
             sheet[i, v] += (lamel[i, v] - sheet[i, v]) * k_sheet
-            c2 = (_COS[v] * caxis + _SIN[v] * saxis) ** 2
             along = _COS[v] * caxis + _SIN[v] * saxis
+            c2 = along * along
             inward = max(pull, SLACK * pull) + CORTEX * (1.0 + 0.6 * drive) + AXIAL * (1.0 - 2.0 * c2) * tr[ELONG]
             if along < 0.0:
                 inward -= 2.0 * TAPER * tr[ELONG] * along * np.sqrt(1.0 - c2) * spread
@@ -539,7 +547,7 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
                 if vel > 0.0:
                     vel *= min(1.0, -over / CONTACT_NEAR)
                 # both edges are drawn into the cleft; a wide one does not hold
-                vel -= JUNCTION_K * (0.4 + 0.6 * cohesion) * junction[i, v] * over * np.exp(-(over / JUNCTION_REACH) ** 2)
+                vel -= JUNCTION_K * (0.4 + 0.6 * cohesion) * junction[i, v] * over / (1.0 + (over / JUNCTION_REACH) ** 4)
             # the cortex cannot cut into the nucleus
             room = (nx * _COS[v] + ny * _SIN[v]) + nuc_r + NUC_MARGIN - rv
             if room > 0.0:
@@ -562,13 +570,14 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
             drift = -(vx * _COS[v] + vy * _SIN[v]) + (-vx * _SIN[v] + vy * _COS[v]) * d1 / rv
             drdt[v] = normal + curv + drift
         cleave = form[i, F_CLEAVE]
+        cspin, sspin = np.cos(st[SPINDLE]), np.sin(st[SPINDLE])
         # cortical tension of a detached cell pulls it into a ball
         ball = np.sqrt(area / np.pi)
         k_ball = 1.0 - np.exp(-dt * 0.45 * (1.0 - spread) ** 2)
         for v in range(nv):
             r[i, v] += drdt[v] * dt + (ball - r[i, v]) * k_ball
             if cleave > 0.0:              # the contractile ring and the spindle set the shape
-                c = _COS[v] * np.cos(st[SPINDLE]) + _SIN[v] * np.sin(st[SPINDLE])
+                c = _COS[v] * cspin + _SIN[v] * sspin
                 goal = _dumbbell(c, form[i, F_SEP], form[i, F_LOBE], form[i, F_NECK])
                 r[i, v] += (goal - r[i, v]) * (1.0 - np.exp(-dt * 7.0 * cleave))
         cx += vx * dt
@@ -581,11 +590,14 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
                 continue
             dx, dy = a[0] - cx, a[1] - cy
             rho = np.sqrt(dx * dx + dy * dy)
-            t = (np.arctan2(dy, dx) / _DTH) % nv
+            t = fast_atan2(dy, dx) / _DTH
+            if t < 0.0:
+                t += nv
             v = int(t)
             f = t - v
-            v %= nv
-            w = (v + 1) % nv
+            if v >= nv:
+                v -= nv
+            w = v + 1 if v + 1 < nv else 0
             miss = rho - (r[i, v] * (1.0 - f) + r[i, w] * f)
             if miss > 0.8:                 # the edge had slipped off before it gripped
                 a[3] = LETTING_GO
@@ -640,7 +652,7 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
         centers[i, 0], centers[i, 1] = cx, cy
 
         # 10. the nucleus is dragged along behind the centroid and turns slowly
-        kn = 1.0 - np.exp(-dt / NUC_TAU)
+        kn = k_nuc
         tx = cx + gx - NUC_REAR * base * pstr * cp
         ty = cy + gy - NUC_REAR * base * pstr * sp
         nuc[i, 0] += (tx - nuc[i, 0]) * kn + shove[i, 0] * dt
@@ -843,7 +855,7 @@ class Population:
         """Adult size, habits and expression of polyclonal cells: broad distributions, few outliers."""
         n = len(t)
         t[:, BASE_R] = base_r
-        t[:, AREA0] = np.pi * np.square(base_r) * np.clip(np.exp(rng.normal(0.18, 0.38, n)), 0.85, 3.2)
+        t[:, AREA0] = np.pi * np.square(base_r) * np.clip(np.exp(rng.normal(0.36, 0.38, n)), 0.95, 3.6)
         t[:, ELONG] = rng.gamma(2.2, 0.55, n).clip(0.1, 2.6)       # few spindles, many polygons
         t[:, VIGOUR] = rng.uniform(-0.25, 0.45, n)
         t[:, GRIP_LIFE] = np.exp(rng.normal(0.15, 0.55, n))

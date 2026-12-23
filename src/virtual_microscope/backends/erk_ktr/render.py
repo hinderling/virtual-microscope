@@ -44,6 +44,7 @@ _COS, _SIN = np.cos(_ANG), np.sin(_ANG)
 N_GRANULE = 46                  # vesicles, lysosomes, lipid droplets
 N_GOLGI = 22
 N_ENDO = 30
+N_FILOPODIA = 16
 N_NUCLEOLI = 5
 N_REMAINS = 24                  # apoptotic bodies
 N_FRAGMENT = 6                  # pieces of an apoptotic nucleus
@@ -423,6 +424,30 @@ class CellRenderer:
             splat(img, (knot - origin) * scale, np.array([max(0.4 * scale, 0.5)]), np.array([0.8 * s * min(1.0, scale)]))
         return img
 
+    def _filopodia(self, g, t, origin, scale, shape) -> np.ndarray:
+        """Microspikes: short stiff hairs that grow out of a free edge and are withdrawn within seconds."""
+        img = np.zeros(shape, np.float32)
+        slot = np.arange(N_FILOPODIA)
+        keys = g["keys"][:, None] + 8100 + 29 * slot
+        ang = (slot + 0.5 * wander(keys, 0.0, 1.0) + 0.35 * wander(keys + 1, t, 30.0)) * _TWO_PI / N_FILOPODIA
+        k = (ang / _TWO_PI * N_OUT).astype(np.int64) % N_OUT
+        row = np.arange(len(k))[:, None]
+        length = 4.0 * np.clip(wander(keys + 2, t, 7.0) - 0.45, 0.0, 1.3) * (1.0 - g["joined"][row, k]) * g["organs"][:, None]
+        on = length > 0.15
+        if not on.any():
+            return img
+        ang, length, edge = ang[on], length[on], _lookup(g["r"], ang)[on]
+        cen, lean = np.broadcast_to(g["cen"][:, None], (*on.shape, 2))[on], 0.35 * wander(keys[on] + 3, t, 12.0)
+        m = max(3, int(6.0 * min(scale, 3.0)))
+        u = (np.arange(m) + 0.5) / m
+        root = cen + (edge - 0.5)[:, None] * np.column_stack([np.cos(ang), np.sin(ang)])
+        way = np.column_stack([np.cos(ang + lean), np.sin(ang + lean)]) * (length + 0.5)[:, None]
+        pts = root[:, None] + u[None, :, None] * way[:, None]
+        sig = np.sqrt((0.13 * scale) ** 2 + 0.45 ** 2)
+        amp = 0.20 * scale * (length[:, None] + 0.5) * scale / m / (2.5 * sig * sig) * (1.0 - 0.6 * u) * np.minimum(1.0, length[:, None])
+        splat(img, ((pts - origin) * scale).reshape(-1, 2), np.full(pts.shape[0] * m, sig), amp.ravel())
+        return img
+
     def _remains(self, g, t):
         """Apoptotic bodies: what a dead cell crumbles into and how it floats off."""
         i = np.flatnonzero(g["dying"] & (g["clock"] > life.T_CRUMBLE[0]))
@@ -545,6 +570,8 @@ class CellRenderer:
                 self._splats(scat, origin, scale, pos, tab[..., 2], np.abs(tab[..., 3]) * on * 0.6, tab[..., 4])
             self._chromatin(phi, g, origin, scale, shape, np.full(len(vis), 0.5 * CHROMOSOME_RAD), t, only_condensed=True)
             threads = self._threads(vis, origin, scale, shape)
+            if scale >= 0.8:
+                threads += 0.4 * self._filopodia(g, t, origin, scale, shape)
             phi += FIBRE_RAD * threads
             scat += 0.3 * threads
             self._draw_remains(phi, g, t, origin, scale, 0.30)
@@ -566,7 +593,7 @@ class CellRenderer:
         i = np.flatnonzero(flat > 0.01)
         if not len(i):
             return
-        amp = flat[i] * g["shape"][i, ra.S_AMOUNT] * (1.0 - 0.35 * g["collapse"][i])
+        amp = ease(flat[i], 0.0, 0.75) * g["shape"][i, ra.S_AMOUNT] * (1.0 - 0.35 * g["collapse"][i])
         split = np.where(g["stage"][i] == MITOSIS, 1.0, 0.0)
         r = np.where(split > 0.0, g["form"][i, life.F_LOBE], g["r"][i].mean(axis=1))
         sep = g["form"][i, life.F_SEP] * split
@@ -654,13 +681,14 @@ class CellRenderer:
                 self._rods(img, origin, scale, pos, turn, tab[..., 2], 0.6 * tab[..., 3], 0.34, 0.36 * lv * tab[..., 4])
                 tab, _, _, pos = self._organelles(g, "endo", t)
                 self._splats(img, origin, scale, pos, tab[..., 2], 0.9 * lv * tab[..., 3], tab[..., 4])
+                img += 0.45 * self.MEMBRANE * self._filopodia(g, t, origin, scale, shape)
             img += 0.40 * self.MEMBRANE * self._threads(vis, origin, scale, shape)
             self._draw_remains(img, g, t, origin, scale, 0.55 * level[:, 0])
             return img
         a = self.pop.signals[vis, cl.SIG_KTR]
         e = tr[:, cl.EXPR_KTR]
         # without a nuclear envelope the reporter is everywhere
-        level[:, 0] = e * (self.KTR_CYTO_LO + a * (self.KTR_CYTO_HI - self.KTR_CYTO_LO) + 6.0 * (1.0 - g["envelope"]))
+        level[:, 0] = e * (self.KTR_CYTO_LO + a * (self.KTR_CYTO_HI - self.KTR_CYTO_LO) + 4.5 * (1.0 - g["envelope"]))
         level[:, 1] = e * (self.KTR_NUC_HI - a * (self.KTR_NUC_HI - self.KTR_NUC_LO))
         img, _, _ = self._bodies(g, mode, origin, scale, shape, level, t)
         self._chromatin(img, g, origin, scale, shape, -0.8 * level[:, 0], t, only_condensed=True)      # chromosomes exclude it

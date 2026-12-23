@@ -27,7 +27,7 @@ import cv2
 import numpy as np
 
 from .cells import OptogeneticCell, Population, well_sdf
-from .optics import Optics, blur
+from .optics import Optics, grime, haze
 from .render import CellRenderer, ZernikeEngine
 from virtual_microscope.base import ModularOpticsMixin
 from virtual_microscope.pipeline.spectral import SampleFluorophore
@@ -346,7 +346,7 @@ class OptoErkSim(ModularOpticsMixin):
                 lim = self.well_half - r - 2.0
                 best, score = None, -np.inf
                 for attempt in range(60):
-                    if n and rng.uniform() < 0.8 and attempt < 40:
+                    if n and rng.uniform() < 0.72 and attempt < 40:
                         k, a = rng.randint(n), rng.uniform(0.0, 2.0 * np.pi)
                         cand = xy[k] + (r + rad[k]) * rng.uniform(0.98, 1.1) * np.array([np.cos(a), np.sin(a)])
                     else:
@@ -574,7 +574,7 @@ class OptoErkSim(ModularOpticsMixin):
         sigma = (0.58 * (scale ** 0.5) + abs(defocus)) / float(b)
         if sigma > 0.05:
             img = cv2.GaussianBlur(img, (0, 0), sigma)
-        return img + np.float32(0.07) * blur(img, 7.0 * scale)
+        return haze(img, scale, 0.07) * grime(img.shape)
 
     def _render_cyan_stim(
         self,

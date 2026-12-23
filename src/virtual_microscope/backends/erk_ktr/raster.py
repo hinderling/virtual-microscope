@@ -140,8 +140,9 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                 rise = 1.0 - np.exp(-(d / wf) ** 2)
                 h = (LAMELLA_H * (1.0 - np.exp(-d / 0.45)) * (1.0 + 0.18 * g2)
                      + (SLAB_H * (1.0 - 0.45 * sh) + hm * np.exp(-m2 * (0.75 + 0.25 * m2))) * rise)
-                dome = 0.0
+                dome = blurred = 0.0
                 if flat > 0.0:
+                    blurred = 1.0 - np.exp(-(d / 1.5) ** 2)      # the widest part of a ball is above the focal plane
                     dd = min(d, deep)
                     dome = np.sqrt(dd * (2.0 * deep - dd)) / deep
                     ball = low * (1.7 * dome * deep + 4.0 * (1.0 - np.exp(-d / shape[i, S_SOFT])))
@@ -219,10 +220,10 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                     tip = act * np.exp(-((d - 0.3) / 0.6) ** 2) * (0.22 + 0.18 * g2)
                     val = fold + max(0.0, side) + max(0.0, tip) + 0.80 * ruf * (1.0 + 0.35 * g1)
                     val *= 1.0 - 0.20 * inside * spread
-                    out[y, x] += cover * level[i, 0] * val
+                    out[y, x] += cover * level[i, 0] * val * (1.0 - flat * (1.0 - 0.75 * blurred - 0.25 * min(1.0, d / 0.8)))
                 else:
                     # widefield: signal ~ concentration x thickness, saturating with depth of field
-                    hc = 6.5 * (1.0 - np.exp(-h / 6.5)) * spread + 7.4 * (0.3 * rise + 0.7 * dome) * flat
+                    hc = 6.5 * (1.0 - np.exp(-h / 6.5)) * spread + 7.4 * (0.3 + 0.7 * dome) * blurred * flat
                     cyt = level[i, 0] * hc * (1.0 + 0.09 * g1 + 0.10 * g2 - 0.13 * org)
                     if inside > 0.0:
                         ch = _sample(chroma, tx, ty)
