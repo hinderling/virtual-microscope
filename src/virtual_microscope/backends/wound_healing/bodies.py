@@ -62,7 +62,7 @@ def _row_drive(f, s, wob, act, out, m, x0, dy, q, push, act_on):
     if act_on:
         for a in range(m):
             dx = x0 + f32(a) * f32(GRID)
-            free = max(one - (s[a] - f[a]) * f32(3.2), zero)
+            free = max(one - f32(1.3) * (s[a] - f[a]) / (f32(1.03) - f[a]), zero)      # nobody else covers the rest
             far = max(np.sqrt(dx * dx + dy2) - reach, zero)
             out[a] += free * edge * max(drive * (f32(0.62) + act[a]) - f32(0.16) * far, f32(-2.6))
 
@@ -285,8 +285,9 @@ def measure(phi, org, box, ids, S, out):
                 xy += f * i * j
                 yy += f * j * j
                 if f < f32(0.99) and 0 < a < size - 1 and 0 < b < size - 1:
-                    free = f32(1.0) - (S[j, i] - f) * f32(3.2)
+                    free = f32(1.0) - f32(1.3) * (S[j, i] - f) / (f32(1.03) - f)
                     if free > f32(0.0):
+                        free *= free
                         tx -= free * f32(0.5) * (phi[c, b, a + 1] - phi[c, b, a - 1])
                         ty -= free * f32(0.5) * (phi[c, b + 1, a] - phi[c, b - 1, a])
                         arc += free * f * (f32(1.0) - f)

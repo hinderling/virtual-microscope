@@ -42,7 +42,7 @@ FOLLOW_TAU = 2.6      # steps in which the cell body catches up with its borders
 FOLLOW_MAX = 11.0     # ... from this distance at most (limits its speed)
 
 # Crawling (px / step at the default migration speed)
-EDGE_CRAWL, LEADER_CRAWL, TRAIN_CRAWL = 0.42, 1.35, 1.0
+EDGE_CRAWL, LEADER_CRAWL, TRAIN_CRAWL = 0.42, 1.70, 1.25
 CONTACT_FOLLOWING = 0.80     # share of the neighbours' velocity that a cell takes over
 POL_TAU = 7.0         # steps in which it does so
 ROAM_SD, ROAM_TAU = 0.10, 30.0      # weak persistent motility of every cell
@@ -60,7 +60,7 @@ SHOCK_TAU = 7.0       # recoil and lag before spreading starts
 RECOIL = 0.34         # contraction of a wounded edge cell / its area
 SPREAD_TAU = 13.0     # flattening of edge cells
 SPREAD_AREA, LEADER_AREA = 0.30, 0.85               # gain in area
-LEADER_GAP = 150.0    # minimum distance between leader cells of the same front
+LEADER_GAP = 115.0    # minimum distance between leader cells of the same front
 LEADER_ROOM = 34.0    # bare substrate ahead that a leader needs
 LEADER_RATE, LEADER_TAU = 0.10, 6.0
 TRAIN = (2, 4)        # cells that a leader takes along
@@ -71,14 +71,15 @@ FILL_TAU = 7.0        # cytoplasm flows into a new lamella with this delay
 
 # Cell cycle: one timer runs through rounding, metaphase, separation and respreading
 DIVISION_RATE = 1.0 / 1700.0      # of cells that have room
+BUSY_SHARE = 0.05     # share of cells in mitosis from which on others wait
 REGROW = 4.0          # cells that were stretched divide more often
 M_ROUND, M_SPLIT, M_APART, M_FLAT = 11.0, 23.0, 36.0, 60.0
 SISTER_GAP = 0.76     # half the final distance of round daughters / radius of their mother
 ROUND_R = 0.60        # radius of a mitotic cell relative to the spread cell
 GROWTH_DUR = 90.0
 EXTRUDE_RATE, EXTRUDE_DUR = 1.0 / 350.0, 50.0   # removal of squeezed cells from a crowded layer
-GOOD_AREA = 0.85      # cells below this share of their preferred area do not divide ...
-TIGHT = 0.80          # ... and below this one they are extruded
+GOOD_AREA = 0.80      # cells below this share of their preferred area do not divide ...
+TIGHT = 0.88          # ... and below this one they are extruded
 
 # Fluctuations: (standard deviation, correlation time)
 NUC_SD = np.repeat([0.055, 0.040, 0.020, 0.011], 2)      # nuclear outline, harmonics 2..5
@@ -278,7 +279,7 @@ class Sheet:
 
     _SCALARS = ("x", "y", "vx", "vy", "r0", "r", "area", "polx", "poly", "roamx", "roamy", "swayx", "swayy", "lam",
                 "leader", "spread", "thin", "shock", "edge", "train", "headx", "heady", "mit", "leave", "axis", "age",
-                "strain", "rot", "since", "gripx", "gripy", "xx", "xy", "yy", "wobx", "woby")
+                "strain", "rot", "since", "goal", "gripx", "gripy", "xx", "xy", "yy", "wobx", "woby")
 
     def __init__(self, width: int, height: int, n_cells: int, seed: int):
         self.width, self.height = float(width), float(height)
@@ -348,7 +349,12 @@ class Sheet:
         area = self.area[ids]
         # Preferred sizes follow the space that each cell has, but not entirely
         rest = np.sqrt(area / math.pi) * np.exp(self.rng.normal(0.0, 0.06, n))
-        self.r0[ids] = rest * math.sqrt(CROWDING * area.sum() / (math.pi * (rest ** 2).sum()))
+        self.r0[ids] = self.goal[ids] = rest * math.sqrt(CROWDING * area.sum() / (math.pi * (rest ** 2).sum()))
+        # A few cells are about to divide at any time
+        far = np.maximum(np.abs(self.x - cx) / cx, np.abs(self.y - cy) / cy)
+        ripe = self.rng.permutation(np.flatnonzero(self.alive & (far < 0.93)))[: max(1, round(0.018 * n_cells))]
+        self.start_mitosis(ripe)
+        self.mit[ripe] = self.rng.uniform(1.0, 0.9 * M_SPLIT, len(ripe))
         for _ in range(14):
             self._move(ids, 1.0, np.zeros((self.cap, 2)))
         self.x[ids], self.y[ids] = self._target(ids)
@@ -383,6 +389,7 @@ class Sheet:
             for name in self._SCALARS:
                 setattr(self, name, np.zeros(0))
             self.sister = np.zeros(0, np.int64)
+            self.freed = np.zeros(0, bool)           # emptied since the owner last looked; not reused before
             self.ahead = np.zeros(0, np.int64)       # next cell towards the tip of a finger
             self.nuc_axes = np.zeros((0, 2))
             self.nuc_off = np.zeros((0, 2))
@@ -443,10 +450,10 @@ class Sheet:
         self.wobx[i], self.woby[i] = rng.integers(0, NOISE, 2)
 
     def _allocate(self) -> int:
-        free = np.flatnonzero(~self.alive)
+        free = np.flatnonzero(~self.alive & ~self.freed)
         if len(free) == 0:
             self._grow(int(1.4 * self.cap) + 32)
-            free = np.flatnonzero(~self.alive)
+            free = np.flatnonzero(~self.alive & ~self.freed)
         i = int(free[0])
         for name in self._SCALARS:
             getattr(self, name)[i] = 0.0
@@ -460,6 +467,7 @@ class Sheet:
 
     def kill(self, ids) -> None:
         self.alive[ids] = False
+        self.freed[ids] = True
         self.sister[np.isin(self.sister, ids)] = -1
         self.ahead[np.isin(self.ahead, ids)] = -1
 
@@ -471,13 +479,18 @@ class Sheet:
         up = smooth(t / M_ROUND)
         return np.where(t < 0.0, 0.0, up * (1.0 - smooth((t - M_APART) / (M_FLAT - M_APART))))
 
+    def compact(self, ids) -> np.ndarray:
+        """How far the outline of a rounding cell has really drawn in: 0 still spread .. 1 ball."""
+        goal = self.r0[ids] * np.where(self.leave[ids] >= 0.0, 0.42, ROUND_R * np.where(self.sister[ids] >= 0, 1.0 - 0.24 * self.apart(ids), 1.0))
+        return smooth((1.42 - self.r[ids] / goal) / 0.36)
+
     def apart(self, ids=slice(None)) -> np.ndarray:
         """Separation of two sister cells: 0 one body .. 1 ordinary neighbours."""
         return smooth(self.since[ids] / (M_APART - M_SPLIT))
 
     def signed(self) -> np.ndarray:
         """Distance (px) to the free edge, > 0 below cells; exact near the edge, limited to +-9."""
-        s = np.clip(self.S, 1e-2, 1.0 - 1e-2)
+        s = np.clip(cv2.GaussianBlur(self.S, (0, 0), 0.8), 1e-2, 1.0 - 1e-2)
         return XI * np.log(s / (1.0 - s))
 
     def _world_slices(self):
@@ -526,6 +539,17 @@ class Sheet:
                 out[k, a] = m[k] * (0.5 * (pos[j] - pos[i]) + gap * turn(self.axis[i]))
         return out
 
+    def footprint(self, ids, h: int, w: int) -> np.ndarray:
+        """World map of the outlines of the given cells."""
+        ridge = np.zeros_like(self.S)
+        for c in ids:
+            a0, a1, b0, b1 = self.box[c]
+            f = self.phi[c, b0:b1, a0:a1]
+            i, j = self.org[c]
+            ridge[j + b0:j + b1, i + a0:i + a1] += 2.0 * f * (1.0 - f)
+        rows, cols = self._world_slices()
+        return cv2.resize(ridge[rows, cols], (w, h), interpolation=cv2.INTER_LINEAR)
+
     def coverage_at(self, x, y) -> np.ndarray:
         i = np.clip(np.rint((np.asarray(x) + self.pad) / GRID).astype(int), 0, self.gnx - 1)
         j = np.clip(np.rint((np.asarray(y) + self.pad) / GRID).astype(int), 0, self.gny - 1)
@@ -561,8 +585,8 @@ class Sheet:
         flat = full * size * (1.0 + SPREAD_AREA * self.spread[ids] + LEADER_AREA * self.leader[ids]
                               - RECOIL * np.minimum(self.shock[ids], 1.0) * self.edge[ids])
         ball = full * ROUND_R ** 2 * np.where(self.sister[ids] >= 0, 0.5 + 0.14 * self.apart(ids), 1.0)
-        gone = smooth(self.leave[ids] / EXTRUDE_DUR)
-        return ((1.0 - m) * flat + m * ball) * (1.0 - 0.93 * gone)
+        going, gone = smooth(self.leave[ids] / 16.0), smooth((self.leave[ids] - 14.0) / (EXTRUDE_DUR - 14.0))
+        return ((1.0 - m) * flat + m * ball) * (1.0 - going * (0.80 + 0.17 * gone))
 
     def _move(self, ids, dt: float, crawl: np.ndarray, speed: float = 1.0) -> None:
         """Let all borders follow the forces on them for ``dt``."""
@@ -576,9 +600,11 @@ class Sheet:
         par[ids, bd.SHAPE_XX] = a * c * c + b * s * s
         par[ids, bd.SHAPE_XY] = (a - b) * c * s
         par[ids, bd.SHAPE_YY] = a * s * s + b * c * c
-        par[ids, bd.CORE] = 5.0 * (1.0 - m) * (1.0 - smooth(self.leave[ids] / 20.0)) * smooth(self.age[ids] / 30.0)
+        par[ids, bd.CORE] = 5.0 * (1.0 - m) * (1.0 - smooth(self.leave[ids] / 10.0)) * smooth(self.age[ids] / 30.0)
         ball = ROUND_R * self.r0[ids] * np.where(self.sister[ids] >= 0, 1.0 - 0.20 * self.apart(ids), 1.0)
-        par[ids, bd.BALL], par[ids, bd.RADIUS] = m, ball
+        going = smooth(self.leave[ids] / 16.0)
+        par[ids, bd.BALL] = np.maximum(m, going)
+        par[ids, bd.RADIUS] = ball * (1.0 - going) + going * 0.42 * self.r0[ids] * (1.0 - 0.8 * smooth((self.leave[ids] - 14.0) / (EXTRUDE_DUR - 14.0)))
         # Sisters are pushed apart along the spindle axis
         gap = self.pole_offset(ids)
         par[ids, bd.CX] += gap[:, 0]
@@ -587,7 +613,7 @@ class Sheet:
         shock = np.minimum(self.shock[ids], 1.0)
         par[ids, bd.REACH] = self.r[ids] * 1.04 + self.lam[ids]
         par[ids, bd.PUSH] = PROTRUSION * speed * (1.0 - 1.5 * shock) * (1.0 + 0.6 * self.leader[ids])
-        par[ids, bd.WOBBLE] = WOBBLE * (1.0 - 0.75 * m) * min(1.0, 0.4 + 0.6 * speed)
+        par[ids, bd.WOBBLE] = WOBBLE * (1.0 - 0.75 * np.maximum(m, going)) * min(1.0, 0.4 + 0.6 * speed)
         par[ids, bd.SPAN] = self.r[ids] * 1.30 + self.lam[ids]
         par[ids, bd.OFF_X], par[ids, bd.OFF_Y] = self.wobx[ids], self.woby[ids]
         area0 = np.ones(self.cap)
@@ -690,7 +716,7 @@ class Sheet:
 
         def _relax(a, goal, tau):
             a[ids] += (goal - a[ids]) * (1.0 - np.exp(-dt / tau))
-        _relax(self.edge, np.clip((arc - 3.0) / (0.5 * self.r0[ids] + 1e-6), 0.0, 1.0), 4.0)
+        _relax(self.edge, np.clip(arc / (0.42 * self.r0[ids]) - 0.9, 0.0, 1.0), 4.0)
         edge = self.edge[ids]
         ready = 1.0 - smooth(self.shock[ids] / 0.7)
         size = np.maximum(np.hypot(tx, ty), 1e-9)
@@ -806,6 +832,7 @@ class Sheet:
         split = busy & (self.mit < M_SPLIT) & (self.mit + dt >= M_SPLIT)
         self.mit[busy] += dt
         self.mit[busy & (self.mit >= M_FLAT)] = -1.0
+        self.r0 += (self.goal - self.r0) * (1.0 - math.exp(-dt / GROWTH_DUR)) * (self.mit < 0.0)
         for i in np.flatnonzero(split):
             self._split(int(i), self.axis[i])
         a = self.alive
@@ -819,7 +846,9 @@ class Sheet:
         self.leave[tight & (self.rng.random(self.cap) < dt * (EXTRUDE_RATE * excess + self.death_rate))] = 0.0
         ok = calm & (self.leave < 0.0) & (self.age >= GROWTH_DUR) & (self.leader == 0.0) & (self.shock < 0.2)
         room = np.clip((self.strain - GOOD_AREA) / 0.12, 0.0, 1.3)
-        go = ok & (self.rng.random(self.cap) < self.division_rate * dt * room * (1.0 + REGROW * self.thin))
+        # Divisions come one after the other rather than in a burst
+        spare = np.clip(1.5 - busy.sum() / (BUSY_SHARE * max(a.sum(), 1)), 0.0, 1.0)
+        go = ok & (self.rng.random(self.cap) < self.division_rate * dt * room * spare * (1.0 + REGROW * self.thin))
         self.start_mitosis(np.flatnonzero(go))
         # The spindle aligns the condensing nucleus with the future division plane
         m = a & (self.mit >= 0.0) & (self.mit < M_SPLIT)
@@ -855,7 +884,9 @@ class Sheet:
         for n in (i, j):
             self.age[n] = self.since[n] = 0.0
             self.area[n] = self._patch_area(n)
-        self.r0[j] = 0.5 * (self.r_mean * float(np.clip(math.exp(self.rng.normal(0.0, 0.12)), 0.76, 1.3)) + self.r0[i])
+        # Daughters start alike and grow to different sizes
+        for n in (i, j):
+            self.goal[n] = 0.6 * self.r_mean * float(np.clip(math.exp(self.rng.normal(0.0, 0.17)), 0.7, 1.4)) + 0.4 * self.r0[i]
         self.sister[i], self.sister[j] = j, i
         self._measure(np.array([i, j]))
         return j

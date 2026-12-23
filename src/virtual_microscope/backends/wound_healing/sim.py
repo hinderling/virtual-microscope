@@ -18,6 +18,7 @@ from functools import lru_cache
 import cv2
 import numpy as np
 
+from virtual_microscope.backends.cleavage_furrow.litter import FLOW, dust_map, light_field
 from virtual_microscope.backends.cleavage_furrow.texture import Churn
 from virtual_microscope.backends.wound_healing import debris as db
 from virtual_microscope.backends.wound_healing import render as rd
@@ -25,7 +26,8 @@ from virtual_microscope.backends.wound_healing.debris import (  # noqa: F401  (p
     MAX_ACTIVE_LASER_DEBRIS as _MAX_ACTIVE_LASER_DEBRIS,
 )
 from virtual_microscope.backends.wound_healing.debris import _render_laser_debris_phase  # noqa: F401
-from virtual_microscope.backends.wound_healing.sheet import DIVISION_RATE, GRID, N_DIR, Sheet
+from virtual_microscope.backends.wound_healing.dish import Dish
+from virtual_microscope.backends.wound_healing.sheet import DIVISION_RATE, GRID, N_DIR, Sheet, smooth
 from virtual_microscope.pipeline.image_utils import fast_blur
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
@@ -43,7 +45,8 @@ PHASE_LEVEL = 118.0         # grey level of the empty field in phase contrast
 PHASE_CONTRAST = 0.92
 SHOULDER, HEADROOM = 165.0, 75.0      # highlights approach SHOULDER + HEADROOM ...
 TOE, FOOTROOM = 66.0, 45.0            # ... and shadows TOE - FOOTROOM
-DAPI_GAIN, ECAD_GAIN = 150.0, 110.0
+DAPI_GAIN, ECAD_GAIN = 190.0, 112.0
+DAPI_STAIN = 1.9            # DAPI is a dim dye, but nuclei bind a lot of it
 FLUO_FLOOR = 5.0            # camera offset and medium autofluorescence
 HAZE = 0.10                 # out-of-focus light in widefield fluorescence
 
@@ -97,8 +100,10 @@ class WoundHealingSim(DynamicVoronoiSim):
         self._wound_rng = np.random.default_rng(int(self.seed) + 4242)
 
         self._layers_cache: tuple | None = None
+        self._shading_maps: dict[tuple, np.ndarray] = {}
         self._viewport_direct = False
         self._churn = Churn(self.seed)
+        self._dish = Dish(self.width, self.height, self.seed)
         self._sheet = Sheet(self.width, self.height, self.n_cells, self.seed)
         self._cell_slot = self._sheet.first.copy()
         self._recompute_tissue()
@@ -134,6 +139,7 @@ class WoundHealingSim(DynamicVoronoiSim):
         current = slot[self._live_listed()]
         listed[current] = True
         s.born, born = [], s.born
+        s.freed[:] = False
         mothers = {d: m for m, d in born}
         for c in np.flatnonzero(self._inside(-BORDER) & ~listed):
             self._list_cell(int(c), mothers.get(int(c)))
@@ -279,12 +285,26 @@ class WoundHealingSim(DynamicVoronoiSim):
 
     def _step_debris(self, dt: float) -> None:
         """Debris lifts off, drifts, fades; cells that crawl under attached debris lift it."""
-        items = self._wound_sparse_debris
-        if not items or dt <= 0.0:
+        if dt <= 0.0:
             return
         s = self._sheet
+        label = str(getattr(self, "_fluidics_target_label", "") or "")
+        self._dish.step(dt, 0.35 * FLOW.get(label, 0.0), s)
+        items = self._wound_sparse_debris
+        # Dying cells are squeezed out of the sheet as refractile balls
+        known = {d.get("host", -1) for d in items}
+        for c in np.flatnonzero(s.alive & (s.leave >= 0.0)):
+            if int(c) not in known:
+                items.append(db.corpse(c, s.x[c], s.y[c], s.r_mean, self._time, self._debris_rng))
         for d in items:
-            if d.get("stuck"):
+            c = d.get("host", -1)
+            if c >= 0:
+                if s.alive[c] and s.leave[c] >= 0.0:
+                    d["x"], d["y"], d["alpha"] = float(s.x[c]), float(s.y[c]), float(smooth((s.leave[c] - 14.0) / 22.0))
+                    d["vx"], d["vy"] = float(s.vx[c]), float(s.vy[c])
+                else:
+                    d["host"] = -1
+            elif d.get("stuck"):
                 d["stuck"] = bool(s.coverage_at(d["x"], d["y"]) < 0.7)
         while dt > 1e-9:
             part = min(dt, 2.0)
@@ -388,7 +408,10 @@ class WoundHealingSim(DynamicVoronoiSim):
         zone = max(0.8 * jagged * math.sqrt(self.width * self.height / max(int(self.alive[:n].sum()), 1)), 1e-6)
         dead = self.alive[:n] & (self._wound_rng.random(n) < np.clip(0.5 - 0.5 * dist / zone, 0.0, 1.0))
         sites = self.centers[:n][dead].copy()
+        foot = self._sheet.footprint(self._cell_slot[dead], self.height, self.width)
         res = self._open_wound(dead, None, (shape, center, size), area, append=False)
+        if shape != "circle":
+            self._dish.scratch(center, size, foot)
         self._wound_sparse_debris = db.scrapings(sites, self._sheet.r_mean, self._time, self.seed)
         return res
 
@@ -549,6 +572,7 @@ class WoundHealingSim(DynamicVoronoiSim):
         self._sheet = copy.deepcopy(self._sheet_start)
         self._sheet.version = -1
         self._churn = Churn(self.seed)
+        self._dish = Dish(self.width, self.height, self.seed)
         # Forget all cells that were listed since the sheet settled
         self._cell_slot = self._slot_start.copy()
         n = len(self._cell_slot)
@@ -626,6 +650,7 @@ class WoundHealingSim(DynamicVoronoiSim):
         scene, done = self._scene(), self._layers_cache[2]
         if "light" not in done:
             out = scene.light().copy()
+            self._dish.draw(out, scene.covered(), scene.ox, scene.oy, scene.scale, scene.focus)
             self._augment_transmitted_fields_full(*out, scene.scale, scene.ox, scene.oy)
             done["light"] = out
         return done["light"]
@@ -634,6 +659,7 @@ class WoundHealingSim(DynamicVoronoiSim):
         scale = self._view()[2]
         blur = 0.50 + 0.30 * math.sqrt(scale)
         rel = rd.phase_contrast(*self._transmitted(), scale, blur)
+        rel *= self._shading(0, rel.shape)
         img = np.float32(PHASE_LEVEL) * (np.float32(1.0) + np.float32(PHASE_CONTRAST) * (rel - np.float32(1.0)))
         # Refractile cells are many times brighter than the field; the camera curve compresses them
         over = np.maximum(img - np.float32(SHOULDER), np.float32(0.0))
@@ -655,7 +681,17 @@ class WoundHealingSim(DynamicVoronoiSim):
         else:
             sig = np.float32(ECAD_GAIN) * scene.junctions()
         sig += np.float32(HAZE) * fast_blur(sig, 9.0 * math.sqrt(scale))
+        sig *= self._shading(mode, sig.shape)
         return sig
+
+    def _shading(self, mode: int, shape: tuple[int, int]) -> np.ndarray:
+        """Uneven illumination and dust on the optics; both stay put when the stage moves."""
+        fluo, obj = int(mode > 0), int(self.current_objectiv)
+        key = (fluo, obj, shape)
+        if key not in self._shading_maps:
+            seed = int(self.seed) + 17 * fluo
+            self._shading_maps[key] = light_field(shape, seed, (0.13, 0.20)[fluo]) * dust_map(shape, int(self.seed), 0 if fluo else obj)
+        return self._shading_maps[key]
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
         self._viewport_direct = mode in (0, 1, 2)
@@ -677,6 +713,9 @@ class WoundHealingSim(DynamicVoronoiSim):
     def _dither(shape: tuple[int, int]) -> np.ndarray:
         """Fixed sub-level noise; hides contour lines that 8-bit rounding leaves in dim gradients."""
         return np.random.default_rng(0).uniform(-0.5, 0.5, shape).astype(np.float32)
+
+    def _brightness_scale_for_active_fluorophore(self) -> float:
+        return super()._brightness_scale_for_active_fluorophore() * (DAPI_STAIN if self.mode == 1 else 1.0)
 
     def _crop_fov(self, full: np.ndarray) -> np.ndarray:
         return full if self._viewport_direct else super()._crop_fov(full)

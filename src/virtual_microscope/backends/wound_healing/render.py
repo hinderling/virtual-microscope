@@ -293,11 +293,14 @@ def _shade_light(
             plate = zero
             if C > f(0.01):
                 q = min(one_, f(1.8) * n0)
-                if t[i, SLIM] > f(0.01):
-                    q += t[i, SLIM] * (_plate(ddx, ddy, t, i, form) - q)
                 plate = C * q
             u, v = (xw - t[i, X]) * res + t[i, TOX] * 57.0, (yw - t[i, Y]) * res + t[i, TOY] * 57.0
             tf, tc = _tile_pair(fine, coarse, u, v)
+            if C > f(0.01):       # threads in prophase, later a plate
+                q = plate * min(max(f(0.34) + f(0.26) * tc + f(0.10) * tf, f(0.05)), one_)
+                if t[i, SLIM] > f(0.01):
+                    q += t[i, SLIM] * (C * _plate(ddx, ddy, t, i, form) - q)
+                plate = q
             env = f(0.16) + f(1.05) * bump * bump
             grain = (f(0.74) * tf + f(0.40) * tc) * env * ramp * te * (one_ - f(0.86) * body) * t[i, GRAIN]
             a = rim * f(9.0)
@@ -376,8 +379,11 @@ def _shade_junctions(row0, row1, ox, oy, scale, t, sister, one, two, who, nxt, f
                     if sister[i] == j:
                         ma *= one_ - t[i, FUSED]
                     spot = fine[jw, int(xw * res) % n]
-                    # Young junctions are rows of separate dots, mature ones a nearly even belt
-                    patch = f(0.92) + f(0.24) * border[y, x] + spot * (f(0.52) - f(0.26) * ma) + f(0.18) * gate[y, x]
+                    # Young junctions are rows of separate dots, mature ones a nearly even belt.
+                    # How much cadherin a border holds differs from one pair of neighbours to the next
+                    pair = t[i, RANK] + t[j, RANK]
+                    pair = f(0.52) + f(0.86) * abs(f(2.0) * (f(3.7) * pair - math.floor(f(3.7) * pair)) - one_)
+                    patch = pair * (f(0.88) + f(0.30) * border[y, x] + spot * (f(0.58) - f(0.28) * ma) + f(0.20) * gate[y, x])
                     a = e * f(1.05)
                     belt = _bell(a * a) * max(patch, f(0.10))
                     # Lateral membranes lean to one side and appear as a dim veil there
@@ -391,7 +397,7 @@ def _shade_junctions(row0, row1, ox, oy, scale, t, sister, one, two, who, nxt, f
             q2 = (dx * dx + dy * dy) / (t[i, R] * t[i, R])
             tf, tc = _tile_pair(fine, coarse, (xw - t[i, X]) * res + t[i, TOX] * 57.0, (yw - t[i, Y]) * res + t[i, TOY] * 57.0)
             ramp = _step3((fill[y, x] - f(0.55)) * f(2.6))
-            pool = (f(0.3) + f(0.7) * ramp) * (f(0.055) + f(0.075) / (one_ + f(5.0) * q2)) * (one_ + f(0.30) * tc + f(0.10) * tf)
+            pool = (f(0.3) + f(0.7) * ramp) * (f(0.085) + f(0.115) / (one_ + f(5.0) * q2)) * (one_ + f(0.30) * tc + f(0.10) * tf)
             # Vesicles on their way from the Golgi apparatus
             pool += f(0.075) * max(tf - f(1.3), zero) * ramp
             pool += f(0.12) * t[i, LIFT]
@@ -474,11 +480,12 @@ class Scene:
         s, ids = self.sheet, self.ids
         t = np.zeros((len(ids), N_COL))
         mh, r0 = s.rounding(ids), s.r0[ids]
-        leave = smooth(s.leave[ids] / 24.0)
+        leave = smooth(s.leave[ids] / 12.0)
+        gone = smooth((s.leave[ids] - 14.0) / 22.0)         # its remains are drawn as debris by then
         look = s.look[ids]
         t[:, X], t[:, Y], t[:, R] = s.x[ids], s.y[ids], np.maximum(s.r[ids], 5.0)
         t[:, MIT] = np.maximum(mh, leave)
-        t[:, LIFT] = smooth(1.7 * t[:, MIT] - 0.7)
+        t[:, LIFT] = smooth(1.7 * t[:, MIT] - 0.7) * s.compact(ids) * (1.0 - gone)
         # Constant volume: squeezed cells are tall, stretched ones thin until they have recovered
         size = 0.55 + 0.45 * smooth(s.age[ids] / GROWTH_DUR)
         low = 1.0 - 0.45 * s.thin[ids]
@@ -493,13 +500,13 @@ class Scene:
         t[:, TOX], t[:, TOY] = 7.0 * look[:, 6], 7.0 * look[:, 7]
         ang = 2.0 * math.pi * look[:, 6]
         t[:, WAVE_C], t[:, WAVE_S] = BORDER_ROUGH * np.cos(ang) * (1.0 - 0.6 * mh), BORDER_ROUGH * np.sin(ang) * (1.0 - 0.6 * mh)
-        t[:, ECAD], t[:, DNA] = marks["ecad"][ids], marks["dna"][ids] * (1.0 + 0.7 * leave)
+        t[:, ECAD], t[:, DNA] = marks["ecad"][ids], marks["dna"][ids] * (1.0 + 0.7 * leave) * (1.0 - gone)
 
         # Condensed chromosomes: plate in metaphase, two sets in anaphase, a nucleus again later
         m = s.mit[ids]
         cond = np.where(m < 0.0, 0.0, smooth(m / (0.8 * M_ROUND)) * (1.0 - smooth((m - M_APART + 4.0) / 14.0)))
         slim = np.where(m < 0.0, 0.0, smooth((m - 0.6 * M_ROUND) / (0.55 * M_ROUND)) * (1.0 - smooth((m - M_APART + 2.0) / 16.0)))
-        t[:, COND], t[:, SLIM] = np.maximum(cond, leave), slim
+        t[:, COND], t[:, SLIM] = np.maximum(cond, leave * (1.0 - gone)), slim
         has = s.sister[ids] >= 0
         apart = np.where(has, s.apart(ids), 1.0)
         t[:, FUSED] = np.where(has, 1.0 - apart, 0.0)
@@ -518,6 +525,10 @@ class Scene:
         t[:, NY] = t[:, Y] + soft * off[:, 1] * r0 + 1.25 * gap[:, 1]
         form = NUC_SD * (s.nuc_form[ids] + 0.35 * s.nuc_wave[ids]) * (1.0 + 1.2 * cond)[:, None]
         return t.astype(f32), form.astype(f32)
+
+    def covered(self) -> np.ndarray:
+        """Share of each pixel below cells."""
+        return np.where(self.who < 0, f32(0.0), np.clip(self.free * f32(self.scale) + f32(0.5), f32(0.0), f32(1.0)))
 
     # ── Channels ──
 
