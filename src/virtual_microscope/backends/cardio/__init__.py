@@ -95,6 +95,7 @@ def setup_cardio(
         seed=seed,
         internal_scale=internal_scale,
     )
-    core = load_cfg(sim, Path(__file__).parent / "cardio.cfg")
+    # A twitch takes a quarter of a second: tick often enough to show it as one smooth motion
+    core = load_cfg(sim, Path(__file__).parent / "cardio.cfg", tick_hz=30)
     core.setState("Temperature", 4)  # 37°C
     return core, sim

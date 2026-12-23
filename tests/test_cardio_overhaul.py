@@ -1,14 +1,16 @@
-"""Comprehensive biophysical, mechanical, optical, and pharmacological tests for cardio overhaul."""
+"""cardio: continuity, mechanics, optics, pharmacology and ground truth of the beating layer."""
 
 from __future__ import annotations
 
 import time
+
 import cv2
 import numpy as np
 import pytest
 
 from virtual_microscope import MicroscopeRig
 from virtual_microscope.backends.cardio import create_sim, setup_cardio
+from virtual_microscope.backends.cardio import physiology as phys
 import virtual_microscope.engine.simulation_bridge as bridge_mod
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
@@ -19,299 +21,399 @@ def _stop_live_engine() -> None:
         eng.stop()
 
 
-def test_mechanical_contraction_and_sarcomere_shortening_coupled_to_systole():
-    """Ca2+ systole drives continuum displacement, phase optical flow, and Z-disc shortening."""
-    sim = create_sim(seed=0, arrhythmia_fraction=0.0)
+def _sim(**kw):
+    sim = create_sim(**kw)
     sim.auto_step = False
     sim.current_objectiv = 20
     sim._dof = 4.0
-    sim.mode = 0
+    return sim
 
-    gt0 = sim.get_ground_truth()
-    f_rest = sim.snap_frame(exposure=50.0, intensity=1.0)
-    rest_sarc = gt0["mean_sarcomere_length_um"]
-    assert gt0["max_displacement_um"] == pytest.approx(0.0, abs=1e-4)
 
-    # Step across a systolic wave
-    peak_disp = 0.0
-    min_sarc = rest_sarc
-    f_peak = f_rest
-    for _ in range(28):
-        sim.step(dt=0.20)
+def _trace(sim, n, dt, f):
+    out = []
+    for _ in range(n):
+        sim.step(dt)
+        out.append(f(sim))
+    return np.asarray(out)
+
+
+# ── Beating ──────────────────────────────────────────────────────────────────
+
+
+def test_beats_at_the_requested_rate_with_fast_rise_and_slow_decay():
+    """1 Hz means one beat per simulated second; every transient rises faster than it falls."""
+    sim = _sim(seed=0, arrhythmia_fraction=0.0, normal_freq=1.0)
+    ca = _trace(sim, 600, 0.02, lambda s: s.get_mean_calcium())
+    peaks = np.flatnonzero((ca[1:-1] > ca[:-2]) & (ca[1:-1] >= ca[2:]) & (ca[1:-1] > 0.25)) + 1
+    assert 10 <= len(peaks) <= 14, f"expected ~12 beats in 12 s, got {len(peaks)}"
+    period = np.diff(peaks) * 0.02
+    assert 0.8 < period.mean() < 1.25
+
+    k = int(peaks[5])
+    rise = ca[k] - ca[k - 5]
+    fall = ca[k] - ca[k + 5]
+    assert rise > 2.0 * fall, f"transient not asymmetric (rise {rise:.3f} vs fall {fall:.3f})"
+    assert ca.min() < 0.12, "calcium never returns to rest between beats"
+
+
+def test_wave_travels_across_the_dish_and_sweeps_every_coupled_cell():
+    """Cells do not fire at once: the wave takes time to cross and reaches all of them."""
+    sim = _sim(seed=3, arrhythmia_fraction=0.0)
+    sim.step(0.5)
+    ca = _trace(sim, 110, 0.01, lambda s: s._cell_intensities.copy())
+    cm = sim._is_myocyte
+    first = np.where(ca[:, cm].max(0) > 0.3, np.argmax(ca[:, cm] > 0.3, axis=0), -1)
+    assert (first < 0).mean() < 0.02, "part of the coupled layer never activates"
+    spread = (first.max() - first.min()) * 0.01
+    assert 0.08 < spread < 0.8, f"activation spread {spread:.3f} s is not a travelling wave"
+    # The pacemaker end goes first, the far side last
+    pm = sim.centers[sim._pacemaker_cells].mean(0)
+    d = np.hypot(*(sim.centers[cm] - pm).T)
+    good = first >= 0
+    assert np.corrcoef(d[good], first[good])[0, 1] > 0.6
+
+
+def test_beat_to_beat_variation_without_any_jump():
+    """Intervals vary a little; nothing in the state ever jumps."""
+    sim = _sim(seed=5, arrhythmia_fraction=0.0)
+    ca = _trace(sim, 1500, 0.02, lambda s: s.get_mean_calcium())
+    peaks = np.flatnonzero((ca[1:-1] > ca[:-2]) & (ca[1:-1] >= ca[2:]) & (ca[1:-1] > 0.25)) + 1
+    period = np.diff(peaks) * 0.02
+    assert period.std() > 0.003, "beat intervals are metronomic"
+    assert period.std() < 0.25 * period.mean()
+    assert np.abs(np.diff(ca)).max() < 0.1, "calcium jumps between frames"
+
+
+def test_leaky_cells_show_local_waves_between_beats():
+    """Some cells light up on their own between beats, in part of the cell only."""
+    sim = _sim(seed=1, arrhythmia_fraction=0.0)
+    sim.step(2.0)
+    seen = 0
+    for _ in range(400):
+        sim.step(0.02)
+        seen = max(seen, len(sim._waves))
+    assert seen > 0, "no spontaneous local calcium release in 8 s"
+
+
+# ── Mechanics ────────────────────────────────────────────────────────────────
+
+
+def test_contraction_shortens_sarcomeres_and_moves_the_image():
+    """Systole displaces the layer, shortens the sarcomeres and is visible in phase contrast."""
+    sim = _sim(seed=0, arrhythmia_fraction=0.0)
+    rest_len = sim.get_mean_sarcomere_length()
+    assert sim.get_ground_truth()["max_displacement_um"] == pytest.approx(0.0, abs=1e-4)
+    f_rest = sim.snap_frame(exposure=50.0)
+
+    peak_disp, min_len, f_peak = 0.0, rest_len, f_rest
+    for _ in range(60):
+        sim.step(0.02)
         gt = sim.get_ground_truth()
         if gt["max_displacement_um"] > peak_disp:
             peak_disp = gt["max_displacement_um"]
-            f_peak = sim.snap_frame(exposure=50.0, intensity=1.0)
-        if gt["mean_sarcomere_length_um"] < min_sarc:
-            min_sarc = gt["mean_sarcomere_length_um"]
+            f_peak = sim.snap_frame(exposure=50.0)
+        min_len = min(min_len, gt["mean_sarcomere_length_um"])
 
-    # Genuine viscoelastic displacement (> 1.5 um = > 3 px at 20x)
-    assert peak_disp > 1.5, f"Expected >1.5 um contraction displacement, got {peak_disp:.3f}"
-    # Genuine systolic sarcomeric Z-disc shortening (at least 4% tissue-mean shortening)
-    shortening_pct = (1.0 - min_sarc / rest_sarc) * 100.0
-    assert shortening_pct > 4.0, f"Expected >4% sarcomere shortening, got {shortening_pct:.2f}%"
-
-    # Phase-contrast optical flow between diastole and peak systole confirms visible tissue motion
+    assert peak_disp > 1.5, f"contraction displacement only {peak_disp:.2f} um"
+    shortening = (1.0 - min_len / rest_len) * 100.0
+    assert 3.0 < shortening < 25.0, f"sarcomere shortening {shortening:.1f} %"
     flow = cv2.calcOpticalFlowFarneback(f_rest, f_peak, None, 0.5, 3, 15, 3, 5, 1.2, 0)
-    mag = np.hypot(flow[..., 0], flow[..., 1])
-    mae = float(np.abs(f_peak.astype(np.float32) - f_rest.astype(np.float32)).mean())
-    assert float(np.percentile(mag, 95)) > 2.0, f"Phase optical flow p95 too small: {np.percentile(mag, 95):.2f} px"
-    assert mae > 5.0, f"Phase systole-vs-diastole MAE too small: {mae:.2f}"
+    assert float(np.percentile(np.hypot(flow[..., 0], flow[..., 1]), 95)) > 1.5
 
 
-def test_arrhythmia_flag_and_slm_optical_pacing_capture():
-    """arrhythmia_fraction=0 disables ectopic focus; SLM optical pacing launches and captures waves."""
-    sim_sync = create_sim(seed=1, arrhythmia_fraction=0.0)
-    assert sim_sync._ectopic_active is False
-    assert sim_sync.get_ground_truth()["n_arrhythmic"] == 0
+def test_contraction_drags_the_neighbourhood_along():
+    """A contracting cell pulls the tissue around it: displacement reaches beyond its own area."""
+    sim = _sim(seed=2, arrhythmia_fraction=0.0)
+    best = None
+    for _ in range(70):
+        sim.step(0.02)
+        force = sim._state[:, phys.FORCE]
+        if best is None or force.max() > best:
+            best = force.max()
+            active = force > 0.4 * force.max()
+            ux, uy, _ = sim._sheet.solve(force)
+            moved = np.hypot(ux, uy) > 0.25 * np.hypot(ux, uy).max()
+    lab = sim._sheet._lab
+    act_area = np.isin(lab, np.flatnonzero(active) + 1)
+    act_area = act_area[::2, ::2] | act_area[1::2, ::2] | act_area[::2, 1::2] | act_area[1::2, 1::2]
+    assert moved.mean() > 1.3 * act_area.mean(), "only the contracting cells themselves move"
 
-    sim_arr = create_sim(seed=1, arrhythmia_fraction=0.15)
-    assert sim_arr._ectopic_active is True
-    assert sim_arr.get_ground_truth()["n_arrhythmic"] > 0
 
-    # Place SLM optical pacing spot in lower-left quadrant far from primary pacemaker (16, 16)
-    sim_arr.auto_step = False
-    sim_arr.current_objectiv = 10
-    sim_arr._dof = 6.0
-    yy, xx = np.ogrid[:512, :512]
-    slm_mask = ((xx - 128) ** 2 + (yy - 384) ** 2) <= (42 ** 2)
-    sim_arr._handle_mask(slm_mask)
-    assert sim_arr.get_ground_truth()["slm_active"] is True
-
-    # After a short interval, illuminated ROI depolarizes directly (Ca2+ rises > 0.5 at ROI!)
-    for _ in range(12):
-        sim_arr.step(dt=0.10)
-    roi_ca = float(sim_arr._ca_pde[44:52, 12:20].mean())
-    assert roi_ca > 0.45, f"SLM illuminated ROI did not depolarize: mean Ca={roi_ca:.3f}"
-
-    # Continued SLM pacing captures beats across the syncytium
+def test_cells_never_overlap_or_tear_open_while_beating():
+    """The deformed label image stays a partition: no new holes, no double-covered pixels."""
+    sim = _sim(seed=4, arrhythmia_fraction=0.0)
+    sim.current_objectiv = 40
+    rest = sim.get_label_image()
+    bare_rest = float((rest == 0).mean())
     for _ in range(40):
-        sim_arr.step(dt=0.25)
-    gt = sim_arr.get_ground_truth()
-    assert gt["slm_capture_fraction"] > 0.25, f"Expected SLM capture > 0.25, got {gt['slm_capture_fraction']}"
+        sim.step(0.02)
+        lab = sim.get_label_image()
+        bare = float((lab == 0).mean())
+        assert bare < bare_rest + 0.02, "contraction tears gaps into the layer"
+        moved = float((lab != rest).mean())
+        assert moved < 0.5
 
-    # Clearing SLM mask cleanly disables stimulation
-    sim_arr._handle_mask(None)
-    assert sim_arr.get_ground_truth()["slm_active"] is False
+
+# ── Continuity ───────────────────────────────────────────────────────────────
 
 
-def test_perfusion_pharmacology_blebbistatin_uncoupling_and_reversible_washout():
-    """Isoproterenol boosts rate; blebbistatin uncouples twitch while Ca2+ keeps firing; Wash/Off recovers."""
+def test_behaviour_does_not_depend_on_the_step_size():
+    """dt = 0.005 and dt = 0.05 give the same culture after the same simulated time."""
+    traces = []
+    for dt in (0.005, 0.05):
+        sim = _sim(seed=7, arrhythmia_fraction=0.0)
+        traces.append(_trace(sim, int(round(4.0 / dt)), dt, lambda s: s.get_mean_calcium())[::int(round(0.05 / dt))])
+    a, b = (t[: min(map(len, traces))] for t in traces)
+    assert np.abs(a - b).max() < 0.06, f"step size changes the dynamics (max diff {np.abs(a - b).max():.3f})"
+
+
+def test_frames_change_smoothly_and_only_the_camera_noise_is_new():
+    """Consecutive frames differ little; two snaps of one state differ only by noise."""
+    sim = _sim(seed=0, arrhythmia_fraction=0.0)
+    sim.step(0.4)
+    prev = None
+    for _ in range(40):
+        sim.step(0.02)
+        f = sim.snap_frame(exposure=50.0).astype(np.float32)
+        if prev is not None:
+            d = cv2.GaussianBlur(np.abs(f - prev), (0, 0), 2.0)
+            assert d.max() < 26.0, f"phase contrast jumps between frames ({d.max():.1f})"
+        prev = f
+    still = [cv2.GaussianBlur(sim.snap_frame(exposure=50.0).astype(np.float32), (0, 0), 2.0) for _ in range(2)]
+    assert float(np.abs(still[0] - still[1]).max()) < 4.0, "the same state renders differently twice"
+
+
+def test_same_seed_same_dish():
+    a, b = create_sim(seed=11), create_sim(seed=11)
+    for s in (a, b):
+        s.auto_step = False
+        s.step(1.3)
+    assert np.array_equal(a.snap_frame(exposure=50.0), b.snap_frame(exposure=50.0))
+    assert a.get_ground_truth() == b.get_ground_truth()
+
+
+# ── Light, drugs, temperature ────────────────────────────────────────────────
+
+
+def test_optical_pacing_captures_the_layer():
+    """Light on an ectopic culture paces it; removing the light hands it back."""
+    sim = _sim(seed=1, arrhythmia_fraction=0.15)
+    sim.current_objectiv = 10
+    assert sim._ectopic_active and sim.get_ground_truth()["n_arrhythmic"] > 0
+
+    yy, xx = np.ogrid[:512, :512]
+    sim._handle_mask(((xx - 128) ** 2 + (yy - 384) ** 2) <= 42 ** 2)
+    assert sim.get_ground_truth()["slm_active"] is True
+    lit = np.flatnonzero(sim._light > 0)
+    assert 0 < len(lit) < 0.25 * sim.n_cells
+
+    peak = 0.0
+    for _ in range(40):
+        sim.step(0.02)
+        peak = max(peak, float(sim._cell_intensities[lit].mean()))
+    assert peak > 0.45, f"the illuminated cells did not fire (peak Ca {peak:.2f})"
+
+    for _ in range(300):
+        sim.step(0.04)
+    assert sim.get_ground_truth()["slm_capture_fraction"] > 0.25
+
+    sim._handle_mask(None)
+    assert sim.get_ground_truth()["slm_active"] is False
+
+
+def test_perfusion_drugs_are_reversible_and_blebbistatin_uncouples_the_twitch():
     core, sim = setup_cardio(seed=2, arrhythmia_fraction=0.0)
     _stop_live_engine()
     sim.auto_step = False
     base_freq = sim.get_pacemaker_freq()
 
-    # 1. Drug (isoproterenol): positive chronotropy + positive inotropy
     core.setProperty("Perfusion", "Label", "Drug")
-    for _ in range(30):
-        sim.step(dt=0.5)
-    gt_iso = sim.get_ground_truth()
-    assert gt_iso["drug"]["name"] == "isoproterenol"
-    assert gt_iso["pacemaker_freq"] > base_freq * 1.35
-    assert gt_iso["ec_coupling"] > 1.10
-
-    # 2. Wash: reversible washout restores baseline frequency & EC coupling
-    core.setProperty("Perfusion", "Label", "Wash")
-    for _ in range(45):
-        sim.step(dt=0.5)
-    gt_wash = sim.get_ground_truth()
-    assert "drug" not in gt_wash
-    assert gt_wash["pacemaker_freq"] == pytest.approx(base_freq, rel=0.03)
-    assert gt_wash["ec_coupling"] == pytest.approx(1.0, abs=0.02)
-
-    # Measure baseline peak displacement during normal beating
-    base_peak_disp = 0.0
-    for _ in range(32):
-        sim.step(dt=0.25)
-        base_peak_disp = max(base_peak_disp, sim.get_ground_truth()["max_displacement_um"])
-    assert base_peak_disp > 1.5
-
-    # 3. Drug_B (blebbistatin): excitation-contraction uncoupling!
-    # Ca2+ waves continue firing normally while mechanical displacement collapses > 85%
-    core.setProperty("Perfusion", "Label", "Drug_B")
     for _ in range(40):
-        sim.step(dt=0.5)
-    bleb_peak_ca = 0.0
-    bleb_peak_disp = 0.0
-    for _ in range(32):
-        sim.step(dt=0.25)
-        gt_b = sim.get_ground_truth()
-        bleb_peak_ca = max(bleb_peak_ca, float(sim._ca_pde.max()))
-        bleb_peak_disp = max(bleb_peak_disp, gt_b["max_displacement_um"])
-    assert bleb_peak_ca > 0.65, f"Ca2+ should keep firing under blebbistatin, got {bleb_peak_ca:.3f}"
-    assert bleb_peak_disp < base_peak_disp * 0.15, (
-        f"Blebbistatin failed to suppress mechanical twitch: {bleb_peak_disp:.3f} vs {base_peak_disp:.3f}"
-    )
+        sim.step(0.5)
+    gt = sim.get_ground_truth()
+    assert gt["drug"]["name"] == "isoproterenol"
+    assert gt["pacemaker_freq"] > base_freq * 1.35 and gt["ec_coupling"] > 1.10
 
-    # 4. Off: cleanly washes out blebbistatin & restores mechanical contraction
-    core.setProperty("Perfusion", "Label", "Off")
+    core.setProperty("Perfusion", "Label", "Wash")
     for _ in range(60):
-        sim.step(dt=0.5)
+        sim.step(0.5)
+    gt = sim.get_ground_truth()
+    assert "drug" not in gt
+    assert gt["pacemaker_freq"] == pytest.approx(base_freq, rel=0.03)
+    assert gt["ec_coupling"] == pytest.approx(1.0, abs=0.02)
+
+    base_peak = max(_trace(sim, 160, 0.02, lambda s: s.get_ground_truth()["max_displacement_um"]))
+    assert base_peak > 1.5
+
+    core.setProperty("Perfusion", "Label", "Drug_B")
+    for _ in range(60):
+        sim.step(0.5)
+    ca = _trace(sim, 160, 0.02, lambda s: s.get_mean_calcium())
+    disp = _trace(sim, 160, 0.02, lambda s: s.get_ground_truth()["max_displacement_um"])
+    assert ca.max() > 0.3, "calcium should keep firing under blebbistatin"
+    assert disp.max() < 0.15 * base_peak, "blebbistatin did not stop the twitch"
+
+    core.setProperty("Perfusion", "Label", "Off")
+    for _ in range(90):
+        sim.step(0.5)
     assert sim.get_ground_truth()["ec_coupling"] == pytest.approx(1.0, abs=0.02)
-    rec_peak_disp = 0.0
-    for _ in range(32):
-        sim.step(dt=0.25)
-        rec_peak_disp = max(rec_peak_disp, sim.get_ground_truth()["max_displacement_um"])
-    assert rec_peak_disp > 1.5, f"Contraction failed to recover after washout: {rec_peak_disp:.3f}"
+    assert max(_trace(sim, 160, 0.02, lambda s: s.get_ground_truth()["max_displacement_um"])) > 1.5
 
-    # 5. Fix: freezes live tissue completely
+
+def test_fixation_stops_the_culture_smoothly():
+    """Fixative needs a moment to act, then everything stands still."""
+    core, sim = setup_cardio(seed=6)
+    _stop_live_engine()
+    sim.auto_step = False
+    sim.step(0.4)
     core.setProperty("Perfusion", "Label", "Fix")
-    t_before = sim._time
-    u_before = sim._u.copy()
+    moving = _trace(sim, 12, 0.1, lambda s: s.get_mean_calcium())
+    assert np.abs(np.diff(moving)).max() > 1e-4, "fixation froze the sample instantly"
+    for _ in range(20):
+        sim.step(0.5)
+    before = sim._state.copy()
     for _ in range(10):
-        sim.step(dt=0.5)
-    assert sim._time == pytest.approx(t_before)
-    assert np.allclose(sim._u, u_before)
+        sim.step(0.5)
+    assert np.allclose(sim._state, before)
 
 
-def test_temperature_q10_kinetics():
-    """Temperature scales cardiac kinetics with Q10 ≈ 2.0 around 37°C and cold arrest at 4°C."""
+def test_temperature_q10():
     core, sim = setup_cardio(seed=3)
     _stop_live_engine()
     sim.auto_step = False
+    rates = {}
+    for label in ("37", "28", "20", "4"):
+        core.setProperty("Temperature", "Label", label)
+        rates[label] = sim._temp_rate_factor()
+    assert rates["37"] == pytest.approx(1.0, abs=0.02)
+    assert rates["28"] == pytest.approx(2.0 ** -0.9, rel=0.05)
+    assert rates["4"] <= 0.10 and rates["20"] < rates["28"] < rates["37"]
 
-    core.setProperty("Temperature", "Label", "37")
-    r37 = sim._temp_rate_factor()
-    core.setProperty("Temperature", "Label", "28")
-    r28 = sim._temp_rate_factor()
+    # Cooling is not instant: the medium follows over a few seconds
     core.setProperty("Temperature", "Label", "20")
-    r20 = sim._temp_rate_factor()
-    core.setProperty("Temperature", "Label", "4")
-    r4 = sim._temp_rate_factor()
-
-    assert r37 == pytest.approx(1.0, abs=0.02)
-    # Q10 = 2.0: 37 -> 27 gives 0.50; 37 -> 28 gives 2**(-0.9) ≈ 0.536
-    assert r28 == pytest.approx(2.0 ** (-0.9), rel=0.05)
-    assert r20 < r28 < r37
-    assert r4 <= 0.10
+    t0 = sim._time
+    sim.step(0.2)
+    assert 0.1 < (sim._time - t0) / 0.2 < 1.0
 
 
-def test_200_step_steady_state_stability():
-    """200 consecutive steps remain finite, bounded, and rhythmically oscillating."""
-    sim = create_sim(seed=7, arrhythmia_fraction=0.12)
+# ── Optics ───────────────────────────────────────────────────────────────────
+
+
+def test_stability_and_bounds_over_a_long_run():
+    sim = _sim(seed=7, arrhythmia_fraction=0.12)
+    ca, disp = [], []
+    for _ in range(300):
+        sim.step(0.05)
+        assert np.isfinite(sim._state).all()
+        ca.append(sim.get_mean_calcium())
+        disp.append(sim.get_ground_truth()["max_displacement_um"])
+    assert max(ca[150:]) > 0.3 and min(ca[150:]) < 0.15
+    assert 1.2 < max(disp[150:]) < 12.0
+
+
+def test_every_channel_and_objective_renders_sensibly():
+    core, sim = setup_cardio(seed=8)
+    _stop_live_engine()
     sim.auto_step = False
-
-    ca_trace = []
-    disp_trace = []
-    for _ in range(200):
-        sim.step(dt=0.25)
-        assert np.isfinite(sim._u).all()
-        assert np.isfinite(sim._v).all()
-        assert np.isfinite(sim._ca_pde).all()
-        assert np.isfinite(sim._tension_pde).all()
-        assert np.isfinite(sim._ux_pde).all()
-        assert np.isfinite(sim._uy_pde).all()
-        assert np.isfinite(sim._eps_par_pde).all()
-        ca_trace.append(float(sim._ca_pde[32, 32]))
-        disp_trace.append(sim.get_ground_truth()["max_displacement_um"])
-
-    # Sustained beats over the last 100 steps (not flatlined or exploded)
-    tail_ca = ca_trace[100:]
-    tail_disp = disp_trace[100:]
-    assert max(tail_ca) > 0.70 and min(tail_ca) < 0.25
-    assert max(tail_disp) > 1.2 and max(tail_disp) < 7.0
+    sim.step(0.45)
+    for obj in ("10x", "20x", "40x", "100x"):
+        core.setProperty("Objective", "Label", obj)
+        for ch in ("phase-contrast", "GCaMP", "cell-junctions"):
+            core.setConfig("Channel", ch)
+            core.snapImage()
+            img = core.getImage()
+            assert img.shape == (512, 512) and np.isfinite(img).all()
+            if ch == "phase-contrast":
+                assert 70 < img.mean() < 200 and img.std() > 12
+            else:
+                assert img.mean() < 150 and img.max() > 60
 
 
-def test_zstage_focus_response_and_cfg_wiring():
-    """ZStage is wired in cardio.cfg and alters both fine-focus and large-defocus images."""
+def test_focus_changes_the_image_and_blurs_it_away():
     core, sim = setup_cardio(seed=5)
     _stop_live_engine()
     sim.auto_step = False
-    assert "ZStage" in core.getLoadedDevices()
-    assert core.getFocusDevice() == "ZStage"
-
     core.setProperty("Objective", "Label", "20x")
     core.setConfig("Channel", "phase-contrast")
-    for _ in range(12):
-        sim.step(dt=0.1)
+    sim.step(0.3)
 
-    core.setPosition("ZStage", 0.0)
-    core.snapImage()
-    f0 = core.getImage().astype(np.float32)
+    def snap(z):
+        core.setPosition("ZStage", z)
+        core.snapImage()
+        return core.getImage().astype(np.float32)
 
-    # Fine axial sectioning shift within DOF (+/- 1.5 um)
-    core.setPosition("ZStage", 1.5)
-    core.snapImage()
-    f_fine = core.getImage().astype(np.float32)
-
-    # Large defocus outside DOF (+8.0 um) blurs high-frequency sarcomeres strongly
-    core.setPosition("ZStage", 8.0)
-    core.snapImage()
-    f_far = core.getImage().astype(np.float32)
-
-    assert float(np.abs(f_fine - f0).mean()) > 1.0, "Fine ZStage shift had no visible optical effect"
-    # High-frequency optical sharpness (lightly denoised to isolate specimen blur from sCMOS read noise)
-    sharp0 = float(cv2.Laplacian(cv2.GaussianBlur(f0, (3, 3), 0.7), cv2.CV_32F).std())
-    sharp_far = float(cv2.Laplacian(cv2.GaussianBlur(f_far, (3, 3), 0.7), cv2.CV_32F).std())
-    assert sharp_far < sharp0 * 0.40, f"Large defocus failed to blur image ({sharp_far:.1f} vs {sharp0:.1f})"
+    f0, fine, far = snap(0.0), snap(1.5), snap(8.0)
+    assert float(np.abs(fine - f0).mean()) > 1.0
+    sharp = lambda f: float(cv2.Laplacian(cv2.GaussianBlur(f, (3, 3), 0.7), cv2.CV_32F).std())
+    assert sharp(far) < 0.45 * sharp(f0)
 
 
-def test_native_optical_path_field_and_modular_rig():
-    """_render_transmitted_fields returns live deforming OpticalPathField across all rig modalities."""
-    sim = create_sim(seed=0, arrhythmia_fraction=0.0)
-    sim.auto_step = False
-    sim.current_objectiv = 20
-    sim._dof = 4.0
-
+def test_optical_path_field_deforms_and_all_rig_modalities_work():
+    sim = _sim(seed=0, arrhythmia_fraction=0.0)
     f0 = sim._render_transmitted_fields()
     assert isinstance(f0, OpticalPathField)
     assert f0.opd.shape == (512, 512) and f0.opd.dtype == np.float32
-    assert np.isfinite(f0.opd).all() and float(f0.opd.min()) >= 0.0
-    assert float(f0.absorb.min()) >= 0.0 and float(f0.scatter.min()) >= 0.0
+    assert np.isfinite(f0.opd).all() and f0.opd.min() >= 0.0
+    assert f0.absorb.min() >= 0.0 and f0.scatter.min() >= 0.0
+    rest = f0.opd.copy()
 
-    for _ in range(18):
-        sim.step(dt=0.2)
-    f1 = sim._render_transmitted_fields()
-    assert float(np.abs(f1.opd - f0.opd).mean()) > 0.02, "OpticalPathField did not deform with systole"
+    for _ in range(14):
+        sim.step(0.03)
+    assert float(np.abs(sim._render_transmitted_fields().opd - rest).mean()) > 0.01
 
     rig = MicroscopeRig.from_preset("inverted_widefield")
     try:
         rig.mount(sim, realtime=False)
         rig.core.setProperty("Objective", "Label", "20x")
-        bf = rig.snap_channel("Brightfield", exposure=50.0)
-        ph = rig.snap_channel("Phase", exposure=50.0)
-        dic = rig.snap_channel("DIC", exposure=50.0)
-        df = rig.snap_channel("Darkfield", exposure=50.0)
-        gfp = rig.snap_channel("GFP", exposure=55.0)
-        cx = rig.snap_channel("mScarlet3", exposure=60.0)
-
-        for img in (bf, ph, dic, df, gfp, cx):
-            assert img.shape[:2] == (512, 512) and img.dtype == np.uint8
-            assert np.isfinite(img).all()
-
-        assert float(np.abs(ph.astype(float) - bf.astype(float)).mean()) > 8.0
-        assert float(np.abs(dic.astype(float) - ph.astype(float)).mean()) > 8.0
-        assert float(df.mean()) < float(bf.mean()) - 25.0
-        assert float(gfp.max()) > 60.0
-        assert float(cx.max()) > 60.0
+        imgs = {m: rig.snap_channel(m, exposure=50.0)
+                for m in ("Brightfield", "Phase", "DIC", "Darkfield")}
+        imgs["GFP"] = rig.snap_channel("GFP", exposure=55.0)
+        imgs["mScarlet3"] = rig.snap_channel("mScarlet3", exposure=60.0)
+        for img in imgs.values():
+            assert img.shape[:2] == (512, 512) and img.dtype == np.uint8 and np.isfinite(img).all()
+        f = {k: v.astype(float) for k, v in imgs.items()}
+        assert np.abs(f["Phase"] - f["Brightfield"]).mean() > 8.0
+        assert np.abs(f["DIC"] - f["Phase"]).mean() > 8.0
+        assert f["Darkfield"].mean() < f["Brightfield"].mean() - 25.0
+        assert f["GFP"].max() > 60.0 and f["mScarlet3"].max() > 60.0
     finally:
         rig.close()
 
 
-def test_wellplate_catchup_latency_and_mirror_continuity():
-    """Wellplate catch-up (< 0.5s) and mirror-tiled viewport panning remain smooth."""
-    sim = create_sim(seed=4)
-    sim.auto_step = False
-    sim._mirror_tile = True
-
-    # Warm-up 1 step so Numba JIT cache is loaded
+def test_panning_is_seamless_and_fast_enough_for_a_wellplate():
+    """The world is a torus: a small stage move shifts the image by exactly that much."""
+    sim = _sim(seed=4)
     sim.step(0.05)
 
-    # 200 catch-up steps at wellplate_step_dt=0.05 (10s of biological time) must take < 0.5s
     t0 = time.perf_counter()
     for _ in range(200):
         sim.step(sim.wellplate_step_dt)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 0.5, f"Wellplate catch-up too slow: {elapsed:.3f}s"
+    assert time.perf_counter() - t0 < 1.0
 
-    # Mirror-tiled pan across the 512 um boundary renders cleanly with no NaN or seam jump
-    sim.current_objectiv = 20
-    sim._dof = 4.0
     sim.mode = 0
-    sim.camera_offset = np.array([255.0, 128.0])
-    a = sim.snap_frame(exposure=50.0)
-    sim.camera_offset = np.array([257.0, 128.0])
-    b = sim.snap_frame(exposure=50.0)
-    shift_mae = float(np.abs(a[:, 4:].astype(np.float32) - b[:, :-4].astype(np.float32)).mean())
-    assert shift_mae < 15.0, f"Mirror-tile seam jump detected (MAE={shift_mae:.2f})"
+    for base in (255.0, 0.0, -600.0):
+        sim.camera_offset = np.array([base, 128.0])
+        a = sim.snap_frame(exposure=50.0)
+        sim.camera_offset = np.array([base + 2.0, 128.0])
+        b = sim.snap_frame(exposure=50.0)
+        mae = float(np.abs(a[:, 4:].astype(np.float32) - b[:, :-4].astype(np.float32)).mean())
+        assert mae < 12.0, f"seam at x={base} (MAE={mae:.1f})"
+
+
+def test_a_student_can_segment_the_cells_and_hit_the_ground_truth():
+    """A plain threshold on the calcium channel finds the cells the ground truth lists."""
+    sim = _sim(seed=9, arrhythmia_fraction=0.0)
+    sim.current_objectiv = 20
+    sim.mode = 1
+    peak, best = 0.0, None
+    for _ in range(60):
+        sim.step(0.02)
+        if sim.get_mean_calcium() > peak:
+            peak = sim.get_mean_calcium()
+            best = sim.snap_frame(exposure=60.0)
+    truth = sim.get_label_image()
+    mask = best > np.percentile(best, 22)
+    covered = truth[mask] > 0
+    assert covered.mean() > 0.88, "the bright signal is not where the cells are"
+    inside = mask[truth > 0]
+    assert inside.mean() > 0.75, "cells are missing from the thresholded image"

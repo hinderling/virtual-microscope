@@ -1,46 +1,33 @@
-"""CardioSim — Mechanically coupled beating human iPSC-derived cardiomyocyte syncytium.
+"""CardioSim — a beating culture of iPSC-derived cardiomyocytes.
 
-Models an elongated, swirling, anastomosing monolayer of human iPSC-derived
-cardiomyocytes with genuine coupled cardiac electrophysiology, excitation-
-contraction coupling, and 2D continuum viscoelastic mechanics:
+The dish holds a confluent but untidy layer: cardiomyocytes of every size and shape,
+islands of flat stromal cells that conduct badly and only get pulled along, a few holes,
+dead cells and fragments stuck on top.  It is made of three modules:
 
-  - Electrophysiology: Anisotropic Aliev-Panfilov reaction-diffusion PDE
-    conducting along the swirling myofibrillar fiber axis, spontaneous
-    pacemaker initiation, optional ectopic arrhythmic focus (when
-    arrhythmia_fraction > 0), and ChR2 optogenetic SLM optical pacing that
-    captures and overrides arrhythmia.
-  - Continuum Mechanics & Dynamic Sarcomeres: Intracellular Ca2+ drives
-    active anisotropic contractile stress along each cell's myofibrillar
-    axis, displacing the coupled 2D Kelvin-Voigt viscoelastic tissue mesh
-    (ux, uy) and pulling neighboring cells during systole with smooth
-    viscoelastic relaxation in diastole. Transverse Z-disc sarcomeric
-    striations visibly shorten their spacing during systole (~14% contraction)
-    while perinuclear organelles exhibit subtle live cytoplasmic jitter.
-  - Native OpticalPathField & Multi-Channel Rendering:
-      * Mode 0 (phase-contrast): Rendered natively through OpticalPathField
-        (opd, absorb, scatter) and TransmittedOpticsEngine ("phase"), so
-        Phase-Contrast, DIC, Brightfield, and Darkfield are all crisp and
-        consistent across default cardio.cfg and MicroscopeRig.
-      * Mode 1 (GCaMP6f): Striated myofibrillar Ca2+ transient waves with
-        soft oval/binucleate nuclear exclusions over a visible dim resting
-        syncytium (smooth wavefront, zero stained-glass clipping).
-      * Mode 2 (cell-junctions — Cx43): Discrete pinpoint stepped
-        intercalated disc plaques at longitudinal cell-cell poles plus
-        sparse lateral puncta moving in exact mechanical lockstep.
+* ``tissue``      rest-state anatomy (cells, nuclei, organelles, plaques, dirt)
+* ``physiology``  action potential, calcium and force per cell; the elastic sheet
+* ``render``      optics and compositing
 
-Supports SLM optogenetic pacing, Temperature Q10 ≈ 2.0 kinetics, Perfusion
-pharmacology (isoproterenol, blebbistatin EC-uncoupling, verapamil, lidocaine,
-caffeine, Wash/Off recovery, Fix), ZStage fine focus sectioning, objective
-switching (10x/20x/40x/100x), exact XY pan, and wellplate mirror tiling.
+One mechanical and electrical state drives every channel:
+
+* mode 0 phase contrast (brightfield, DIC and darkfield on a modular rig)
+* mode 1 GCaMP6f: calcium transients, plus local calcium waves in a few leaky cells
+* mode 2 connexin-43-mScarlet3: gap-junction plaques
+
+``dt`` is in seconds and beating rates are true hertz: at ``normal_freq=1`` the culture
+beats once per second of simulated time.
 """
 
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
+
 import cv2
 import numpy as np
 
 from virtual_microscope.base import SimBase
+from virtual_microscope.pipeline.image_utils import fast_blur
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import (
@@ -48,144 +35,134 @@ from virtual_microscope.pipeline.transmitted_optics import (
     TransmittedOpticsEngine,
 )
 
-from .mechanics import step_cardiac_pde_and_mechanics
-from .render import (
-    compose_cx43_field,
-    compose_gcamp_field,
-    compose_transmitted_fields,
-)
-from .tissue import (
-    _blur,
-    build_director_field,
-    build_tissue_atlas,
-    generate_cells,
-)
+from . import physiology as phys
+from . import render
+from .tissue import CM, build_tissue
+
+# Objective: PSF sigma (um), visibility of sarcomeres and of fine texture, defocus blur
+# (um per um out of focus), radius of the phase halo (um)
+_OPTICS = {
+    10: (0.62, 0.00, 0.60, 0.10, 6.6),
+    20: (0.34, 0.80, 0.95, 0.22, 4.4),
+    40: (0.21, 1.00, 1.00, 0.40, 3.0),
+    100: (0.12, 1.00, 1.00, 0.80, 2.0),
+}
+
+_PAD_UM = 8.0         # rest-state margin around a frame: more than the largest displacement
+_SLACK_PX = 24        # extra margin, so that small stage moves reuse the painted view
+
+_DRUGS = {            # beating rate, conduction, calcium amplitude, force, relaxation, leaky stores
+    "isoproterenol": dict(freq_mult=1.50, Du_mult=1.10, amplitude_mult=1.15, ec_coupling=1.25, relax=1.35, leak=2.5),
+    "blebbistatin": dict(freq_mult=1.00, Du_mult=1.00, amplitude_mult=1.00, ec_coupling=0.03, relax=1.0, leak=1.0),
+    "verapamil": dict(freq_mult=0.68, Du_mult=0.70, amplitude_mult=0.62, ec_coupling=0.60, relax=1.0, leak=0.3),
+    "lidocaine": dict(freq_mult=1.00, Du_mult=0.50, amplitude_mult=1.00, ec_coupling=0.95, relax=1.0, leak=1.0),
+    "caffeine": dict(freq_mult=1.35, Du_mult=0.90, amplitude_mult=1.12, ec_coupling=1.10, relax=0.85, leak=5.0),
+}
 
 
-# ---------------------------------------------------------------------------
-# Fast OpticalPipeline subclass (cached remap + fast float32 sCMOS noise)
-# ---------------------------------------------------------------------------
-
-class _FastOpticalPipeline(OpticalPipeline):
-    """OpticalPipeline with cached cv2.remap chromatic shift and fast sCMOS noise."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._remap_cache: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
-
-    def _apply_chromatic_lateral(self, img: np.ndarray, wavelength_nm: float) -> np.ndarray:
-        if not self.chromatic_cfg or wavelength_nm <= 0:
-            return img
-
-        ref_wl = self.chromatic_cfg.get("reference_wavelength", 550)
-        obj_type = self.chromatic_cfg.get("objective_type", "fluorite")
-        lateral_coeff = self._LATERAL_COEFF.get(obj_type, 0.008)
-        wl_diff = (wavelength_nm - ref_wl) / 100.0
-
-        h, w = img.shape[:2]
-        cx, cy = w * 0.5, h * 0.5
-        corner_r = math.hypot(cx, cy)
-        if corner_r * lateral_coeff * abs(wl_diff) < 0.2:
-            return img
-
-        key = (h, w, obj_type, round(wl_diff, 5))
-        maps = self._remap_cache.get(key)
-        if maps is None:
-            y_grid, x_grid = np.mgrid[:h, :w].astype(np.float32)
-            dx = x_grid - cx
-            dy = y_grid - cy
-            factor = float(lateral_coeff * wl_diff)
-            map_x = (x_grid - factor * dx).astype(np.float32)
-            map_y = (y_grid - factor * dy).astype(np.float32)
-            maps = (map_x, map_y)
-            self._remap_cache[key] = maps
-
-        map_x, map_y = maps
-        return cv2.remap(
-            img, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
-        )
+class _CameraPipeline(OpticalPipeline):
+    """OpticalPipeline with single-precision shot + read noise (fast enough for live view)."""
 
     def _apply_noise(self, img: np.ndarray, exposure_ms: float = 50.0) -> np.ndarray:
-        photon_scale = self.noise_cfg.get("photon_scale", 0)
-        read_std = self.noise_cfg.get("read_std", 0)
-        dark_current = self.noise_cfg.get("dark_current", 0)
-        banding_std = self.noise_cfg.get("banding_std", 0)
-
-        if photon_scale <= 0 and read_std <= 0 and dark_current <= 0 and banding_std <= 0:
+        photons = self.noise_cfg.get("photon_scale", 0) * max(exposure_ms / 50.0, 0.1)
+        read = float(self.noise_cfg.get("read_std", 0))
+        if photons <= 0 and read <= 0:
             return img
-
         f = img.astype(np.float32)
-        if dark_current > 0:
-            f += float(dark_current * (exposure_ms / 100.0))
-
-        if photon_scale > 0 or read_std > 0:
-            if photon_scale > 0:
-                eff_scale = float(photon_scale * max(exposure_ms / 50.0, 0.1))
-                var = np.maximum(f, 0.0) * (1.0 / eff_scale) + float(read_std * read_std)
-                std = np.sqrt(var)
-            else:
-                std = float(read_std)
-            if f.ndim == 3:
-                z = self.rng.standard_normal(f.shape[:2], dtype=np.float32)
-                f += z[:, :, None] * std
-            else:
-                z = self.rng.standard_normal(f.shape, dtype=np.float32)
-                f += z * std
-
-        if banding_std > 0:
-            row_offsets = self.rng.normal(0, banding_std, f.shape[0]).astype(np.float32)
-            if f.ndim == 3:
-                f += row_offsets[:, None, None]
-            else:
-                f += row_offsets[:, None]
-
+        var = np.maximum(f, 0.0) * np.float32(1.0 / photons if photons > 0 else 0.0) + np.float32(read * read)
+        z = self.rng.standard_normal(f.shape[:2], dtype=np.float32)
+        z *= np.sqrt(var if var.ndim == 2 else var[:, :, 0])
+        f += z if f.ndim == 2 else z[:, :, None]
         return np.clip(f, 0.0, 255.0).astype(np.uint8)
 
 
-# ---------------------------------------------------------------------------
-# CardioSim
-# ---------------------------------------------------------------------------
+class _Condenser(TransmittedOpticsEngine):
+    """Transmitted light of this microscope: physical phase contrast, imperfect Koehler
+    illumination and dirt in the light path (fixed to the frame, not to the dish)."""
+
+    halo_um = 4.4
+
+    def __init__(self, seed: int = 0, **kw):
+        super().__init__(seed=seed, **kw)
+        rng = np.random.default_rng([seed, 5])
+        self._dust = [(rng.uniform(0, 1), rng.uniform(0, 1), rng.uniform(0.006, 0.022), rng.uniform(0.015, 0.05))
+                      for _ in range(9)]
+        self._specks = [(rng.uniform(0, 1), rng.uniform(0, 1), rng.uniform(0.0016, 0.003), rng.uniform(0.05, 0.12))
+                        for _ in range(4)]
+        self._tilt = rng.normal(0.0, 0.035, 2)
+        self._lamp: dict[tuple[int, int], np.ndarray] = {}
+
+    def lamp(self, h: int, w: int) -> np.ndarray:
+        """Relative illumination over the frame."""
+        if (h, w) not in self._lamp:
+            y, x = np.mgrid[:h, :w].astype(np.float32)
+            y, x = y / h, x / w
+            f = 1.0 + self._tilt[0] * (x - 0.5) * 2 + self._tilt[1] * (y - 0.5) * 2
+            for cx, cy, r, a in self._dust:            # far out of focus: soft rings
+                q = np.hypot(x - cx, y - cy) / r
+                f *= 1.0 - a * np.exp(-((q - 0.75) / 0.42) ** 2) + 0.35 * a * np.exp(-(q / 0.4) ** 2)
+            for cx, cy, r, a in self._specks:          # close to the sensor: small and dark
+                f *= 1.0 - a * np.exp(-((x - cx) ** 2 + (y - cy) ** 2) / r ** 2)
+            self._lamp[(h, w)] = f.astype(np.float32)
+        return self._lamp[(h, w)]
+
+    def _render_core(self, opd_f, abs_f, scat_f, rgb_abs_f, *, modality, scale, defocus_um,
+                     dic_angle_deg, bg_level):
+        if modality == "phase":
+            loss = 0.55 * abs_f if scat_f is None else np.minimum(0.55 * abs_f + 0.10 * scat_f, 0.8)
+            img = render.phase_contrast(opd_f, loss, self.halo_um * scale, level=0.80 * bg_level)
+            # The camera response rolls off above the working range
+            over = np.maximum(img - 185.0, 0.0)
+            img = np.minimum(img, 185.0) + 62.0 * (1.0 - np.exp(-over / 62.0))
+        else:
+            img = super()._render_core(opd_f, abs_f, scat_f, rgb_abs_f, modality=modality, scale=scale,
+                                       defocus_um=defocus_um, dic_angle_deg=dic_angle_deg, bg_level=bg_level)
+        lamp = self.lamp(*img.shape[:2])
+        return img * (lamp if img.ndim == 2 else lamp[..., None])
+
+
+class _RestView:
+    """The relaxed layer around one frame, painted on the sensor's pixel lattice."""
+
+    def __init__(self, sim: "CardioSim", mag: int, px: float, j0: int, i0: int, size: int):
+        self.px, self.j0, self.i0, self.size = px, j0, i0, size
+        self.x0, self.y0 = j0 * px, i0 * px
+        t, shape = sim._tissue, (size, size)
+        psf, band, fine, _, _ = _OPTICS[mag]
+        self.lab, sec = np.empty(shape, np.int32), np.empty(shape, np.int32)
+        dep, nuc = np.empty(shape, np.float32), np.empty(shape, np.float32)
+        render.locate(0, size, self.x0, self.y0, px, t["label"], t["second"], t["depth"], t["nuc"],
+                      self.lab, sec, dep, nuc)
+        opd, dye = np.empty(shape, np.float32), np.empty(shape, np.float32)
+        self.axial = np.empty(shape, np.float32)
+        render.paint_layer(0, size, self.x0, self.y0, px, t["world"], band, fine, self.lab, sec, dep, nuc,
+                           sim._cell_table, *render.noise_tiles(), opd, dye, self.axial)
+        s = max(0.5, psf / px)
+        self.opd = cv2.GaussianBlur(opd, (0, 0), s)
+        self.dye = dye
+        # Unbound connexin and autofluorescence: a faint outline of every myocyte
+        self.haze = cv2.GaussianBlur(dye * (0.55 + 0.75 * np.exp(-(dep / 0.55) ** 2)), (0, 0), max(0.6, 1.2 * s))
+        self._focus_key = None
+        self._soft = self.opd
+
+    def focused(self, blur_px: float) -> np.ndarray:
+        """Optical path as seen ``blur_px`` out of focus."""
+        if blur_px < 0.35:
+            return self.opd
+        if self._focus_key != round(blur_px, 2):
+            self._focus_key = round(blur_px, 2)
+            self._soft = fast_blur(self.opd, blur_px)
+        return self._soft
+
 
 class CardioSim(SimBase):
-    """Mechanically coupled beating iPSC-derived cardiomyocyte syncytium."""
+    """Beating monolayer of human iPSC-derived cardiomyocytes."""
 
     continuous = True
-    wellplate_tiling: str | None = "mirror"
+    # The world is a torus, so wells and stage panning tile without seams or mirror planes
+    wellplate_tiling: str | None = "toroidal"
     wellplate_step_dt: float = 0.05
-
-    # Exposed PDE grid size (for ground-truth / SLM / compatibility)
-    SIM_SIZE = 128
-    # Internal smooth Aliev-Panfilov + viscoelastic mechanics grid
-    _PDE_N = 64
-    # High-resolution geometric tissue atlas (1024x1024 for 512 um dish -> 2 px/um)
-    _ATLAS_SIZE = 1024
-
-    def _apply_exposure(self, viewport: np.ndarray, exposure: float,
-                        intensity: float) -> np.ndarray:
-        """Linear exposure & illumination scaling: (exposure / 50) * intensity."""
-        scale = (float(exposure) / 50.0) * float(intensity)
-        if scale <= 0.0:
-            return np.zeros_like(viewport)
-        if abs(scale - 1.0) < 1e-6:
-            return viewport
-        return np.clip(viewport.astype(np.float32) * scale, 0.0, 255.0).astype(np.uint8)
-
-    def _apply_defocus(self, img: np.ndarray) -> np.ndarray:
-        """Fast pyramid Gaussian defocus blur based on distance from focal plane."""
-        dz = abs(self.focal_plane - self.tissue_z)
-        half_dof = self._dof / 2.0
-        if dz <= half_dof:
-            return img
-        sigma = min(
-            (dz - half_dof) * self._blur_scale_table.get(self.current_objectiv, 0.5),
-            30.0,
-        )
-        if sigma < 0.3:
-            return img
-        if img.ndim == 2:
-            return np.clip(_blur(img.astype(np.float32), sigma), 0, 255).astype(np.uint8)
-        ch0 = np.clip(_blur(img[:, :, 0].astype(np.float32), sigma), 0, 255).astype(np.uint8)
-        return np.stack([ch0, ch0, ch0], axis=2)
+    free_pan = True
 
     def __init__(
         self,
@@ -208,384 +185,242 @@ class CardioSim(SimBase):
             auto_step=True, snaps_per_step=1,
             mode_map={
                 ("TagGFP2(483/506)", "BLUE"): 1,      # GCaMP6f
-                ("mScarlet3(569/592)", "GREEN"): 2,   # cell-junctions (Cx43)
+                ("mScarlet3(569/592)", "GREEN"): 2,   # connexin-43
             },
         )
-
         self._seed = int(seed)
-        self._noise_rng = np.random.default_rng(seed + 7777)
         self.normal_freq = float(normal_freq)
         self.arrhythmia_freq = float(arrhythmia_freq)
         self.arrhythmia_fraction = float(arrhythmia_fraction)
         self.coupling_strength = float(coupling_strength)
-        self._last_was_direct_vp = False
-        self._state_version = 0
+        self._direct = True
 
-        # ── 1. Organic swirling myofibrillar syncytium & geometric atlas ──
-        self._q1_atlas, self._q2_atlas, self._theta_atlas = build_director_field(
-            self._ATLAS_SIZE, self._seed
-        )
-        cells = generate_cells(n_cells, grid_size, self._theta_atlas, self.rng, self._seed)
-        self.n_cells = int(cells["n_cells"])
-        self.centers = cells["centers"]
-        self.cell_radius = cells["cell_radius"]
-        self._r_perp_base = cells["r_perp_base"]
-        self._cell_orientation = cells["orientation"]
-        self._cell_cos = cells["cos"]
-        self._cell_sin = cells["sin"]
-        self._cell_expr_gcamp = cells["expr_gcamp"]
-        self._cell_sarc_period = cells["sarc_period"]
+        # ── Anatomy ──
+        self._tissue = t = build_tissue(int(n_cells), float(grid_size), self._seed)
+        cells = t["cells"]
+        self.n_cells = n = cells["n_cells"]
+        self.centers = np.column_stack([cells["cx"], cells["cy"]])
+        self.cell_radius = np.sqrt(cells["area"] / np.pi)
+        self._is_myocyte = cells["kind"] == CM
+        rng = np.random.default_rng([self._seed, 7302])
+        self._cell_table = np.column_stack([
+            cells["kind"], cells["cx"], cells["cy"], np.cos(cells["theta"]), np.sin(cells["theta"]),
+            cells["thickness"], cells["fibrils"], cells["sarcomere"], cells["expression"],
+            rng.uniform(0.0, 40.0, n)]).astype(np.float64)
+        self._make_wander(rng)
 
-        self._atlas = build_tissue_atlas(self._ATLAS_SIZE, float(grid_size), cells, self._seed)
-        self._labels_atlas = self._atlas["labels"]
+        # ── Physiology ──
+        self._sheet = phys.ElasticSheet(t)
+        self._ptr, self._nbr, self._g = phys.neighbour_lists(*t["contacts"], n)
+        size = np.clip(np.sqrt(cells["area"] / cells["area"].mean()), 0.6, 1.8)
+        self._par = np.column_stack([
+            cells["kind"], size, 0.25 * np.exp(rng.normal(0.0, 0.18, n)),
+            13.0 * np.exp(rng.normal(0.0, 0.15, n)), np.exp(rng.normal(0.0, 0.12, n))]).astype(np.float64)
+        self._choose_impulse_sources(rng)
+        self._jitter = np.clip(rng.standard_normal(4096), -2.5, 2.5)
+        # Cells whose calcium stores leak: they show local waves between beats, always
+        # starting from the same weak spot
+        self._leaky = rng.choice(np.flatnonzero(self._is_myocyte),
+                                 max(1, int(0.13 * self._is_myocyte.sum())), replace=False)
+        self._leak_site = rng.uniform(-0.8, 0.8, len(self._leaky)) * self.cell_radius[self._leaky]
+        self._leak_draws = rng.exponential(1.0, (len(self._leaky), 256))
+        self._leak_sizes = rng.uniform(0.0, 1.0, (len(self._leaky), 256))
+        self._leak_rate = 0.22 * np.exp(rng.normal(0.0, 0.5, len(self._leaky)))
 
-        # ── 2. Continuous anisotropic Aliev-Panfilov PDE + 2D continuum mechanics ──
-        N = self.SIM_SIZE
-        M = self._PDE_N
-        self._pde_scale = grid_size / N  # world um per SIM_SIZE pixel (4.0)
+        # ── Pharmacology ──
+        self._drug_profiles = _DRUGS
+        self._drug_onset_rate, self._drug_washout_rate = 0.06, 0.05
+        self._base_Du = 1.0
+        self._base_pacemaker_period = 1.0 / max(0.05, self.normal_freq)
+        self._base_ectopic_period = 1.0 / max(0.05, self.arrhythmia_freq)
+        self._version = 0
+        self._reset_state()
 
-        # Compatibility parameters
-        self.steps_per_snap = 8
-        self.Du = 1.0
-        self.pde_dt = 0.005
-
-        # Aliev-Panfilov parameters tuned for crisp physiological cardiac beats
-        # (fast systolic wave traversal + complete diastolic relaxation between beats)
-        self._ap_k = 8.0
-        self._ap_a = 0.12
-        self._ap_eps0 = 0.015
-        self._ap_mu1 = 0.18
-        self._ap_mu2 = 0.30
-        # 1 beat at 1.0 Hz = 6.0 dt units = 48.0 tau units (8.0 tau per dt=1.0)
-        self._tau_per_dt = 8.0
-        self._beat_dt_unit = 6.0
-
-        # Anisotropic fiber diffusion tensor & fiber director on M x M PDE mesh
-        q1_pde = cv2.resize(self._q1_atlas, (M, M), interpolation=cv2.INTER_AREA)
-        q2_pde = cv2.resize(self._q2_atlas, (M, M), interpolation=cv2.INTER_AREA)
-        th_pde = 0.5 * np.arctan2(q2_pde, q1_pde)
-        self._c_th_pde = np.cos(th_pde).astype(np.float32)
-        self._s_th_pde = np.sin(th_pde).astype(np.float32)
-
-        ex_rng = np.random.default_rng(seed + 1313)
-        ex_raw = ex_rng.normal(0.0, 1.0, (M, M)).astype(np.float32)
-        ex_smooth = cv2.GaussianBlur(ex_raw, (0, 0), 1.6)
-        het_pde = (0.92 + 0.20 * np.tanh(ex_smooth * 0.85)).astype(np.float32)
-
-        # Longitudinal conduction ~2.1x faster than transverse conduction
-        d_par, d_perp = 2.08, 0.78
-        c_th = self._c_th_pde
-        s_th = self._s_th_pde
-        self._Dxx = ((d_par * c_th * c_th + d_perp * s_th * s_th) * het_pde).astype(np.float32)
-        self._Dyy = ((d_par * s_th * s_th + d_perp * c_th * c_th) * het_pde).astype(np.float32)
-        self._Dxy = (((d_par - d_perp) * c_th * s_th) * het_pde).astype(np.float32)
-        self._excitability = cv2.resize(het_pde, (N, N), interpolation=cv2.INTER_LINEAR)
-
-        # Electrophysiology & coupled 2D continuum mechanics state fields (M x M)
-        self._u = np.zeros((M, M), dtype=np.float32)
-        self._v = np.zeros((M, M), dtype=np.float32)
-        self._ca_pde = np.zeros((M, M), dtype=np.float32)
-        self._tension_pde = np.zeros((M, M), dtype=np.float32)
-        self._strain_pde = self._tension_pde  # backwards-compatible alias
-        self._ux_pde = np.zeros((M, M), dtype=np.float32)
-        self._uy_pde = np.zeros((M, M), dtype=np.float32)
-        self._eps_par_pde = np.zeros((M, M), dtype=np.float32)
-
-        # Exposed SIM_SIZE fields for compatibility
-        self._ca_state = np.zeros((N, N), dtype=np.int32)
-        self._gcamp = np.zeros((N, N), dtype=np.float64)
-        self._t_since_ex = np.full((N, N), 1e6, dtype=np.float32)
-
-        # Primary pacemaker & optional ectopic arrhythmic site
-        self._pacemaker_main = (N // 4, N // 4)
-        self._pacemaker_radius = 6
-        self._ectopic_center = (3 * N // 4, 3 * N // 4)
-        self._ectopic_radius = 4
-        self._ectopic_active = bool(self.arrhythmia_fraction > 0.0)
-
-        Ym, Xm = np.ogrid[:M, :M]
-        pm_x = self._pacemaker_main[0] * (M / N)
-        pm_y = self._pacemaker_main[1] * (M / N)
-        ec_x = self._ectopic_center[0] * (M / N)
-        ec_y = self._ectopic_center[1] * (M / N)
-        self._pm_mask_pde = (((Xm - pm_x) ** 2 + (Ym - pm_y) ** 2) < (3.2 ** 2)).astype(np.bool_)
-        self._ec_mask_pde = (((Xm - ec_x) ** 2 + (Ym - ec_y) ** 2) < (2.7 ** 2)).astype(np.bool_)
-
-        Yn, Xn = np.ogrid[:N, :N]
-        self._pm_mask = (
-            (Xn - self._pacemaker_main[0]) ** 2
-            + (Yn - self._pacemaker_main[1]) ** 2
-            < self._pacemaker_radius ** 2
-        )
-        self._ec_mask = (
-            (Xn - self._ectopic_center[0]) ** 2
-            + (Yn - self._ectopic_center[1]) ** 2
-            < self._ectopic_radius ** 2
-        )
-
-        # Periods (in biological seconds)
-        self._pacemaker_period = 1.0 / max(0.05, self.normal_freq)
-        self._ectopic_period = 1.0 / max(0.05, self.arrhythmia_freq)
-        self._pm_phase = 0.96
-        self._ec_phase = 0.32
-
-        # Mark arrhythmic cells near ectopic focus (0 if arrhythmia_fraction == 0)
-        self._is_arrhythmic = np.zeros(self.n_cells, dtype=bool)
-        if self._ectopic_active:
-            n_arrhythmic = max(1, int(round(self.n_cells * self.arrhythmia_fraction)))
-            ectopic_world = (
-                self._ectopic_center[0] * self._pde_scale,
-                self._ectopic_center[1] * self._pde_scale,
-            )
-            dist_to_ectopic = np.hypot(
-                self.centers[:, 0] - ectopic_world[0],
-                self.centers[:, 1] - ectopic_world[1],
-            )
-            sorted_idx = np.argsort(dist_to_ectopic)
-            self._is_arrhythmic[sorted_idx[:n_arrhythmic]] = True
-
-        # SLM optogenetic pacing state
-        self._stim_mask: np.ndarray | None = None
-        self._stim_mask_pde: np.ndarray | None = None
-        self._empty_stim_pde = np.zeros((M, M), dtype=np.bool_)
-        self._stim_strength = 2.4
-        self._pm_fire_count = 0
-        self._ec_fire_count = 0
-        self._slm_fire_count = 0
-
-        # Per-cell calcium intensity & dye loading
-        self._cell_intensities = np.zeros(self.n_cells, dtype=np.float64)
-        self._dye_loading = np.clip(self._cell_expr_gcamp * 0.78, 0.45, 1.15)
-
-        # Cardiac pharmacology (chronotropic, dromotropic & EC-coupling profiles)
-        self._drug_active = False
-        self._drug_name: str | None = None
-        self._drug_effect = 0.0
-        self._drug_onset_rate = 0.06
-        self._drug_washout_rate = 0.05
-        self._drug_washing_out = False
-        self._base_Du = self.Du
-        self._base_pacemaker_period = self._pacemaker_period
-        self._base_ectopic_period = self._ectopic_period
-        self._drug_profiles = {
-            "isoproterenol": {
-                "freq_mult": 1.50, "Du_mult": 1.10, "amplitude_mult": 1.12, "ec_coupling": 1.22,
-            },
-            "blebbistatin": {
-                "freq_mult": 1.00, "Du_mult": 1.00, "amplitude_mult": 1.00, "ec_coupling": 0.04,
-            },
-            "verapamil": {
-                "freq_mult": 0.68, "Du_mult": 0.60, "amplitude_mult": 0.75, "ec_coupling": 0.68,
-            },
-            "lidocaine": {
-                "freq_mult": 1.00, "Du_mult": 0.40, "amplitude_mult": 1.00, "ec_coupling": 0.95,
-            },
-            "caffeine": {
-                "freq_mult": 1.35, "Du_mult": 0.85, "amplitude_mult": 1.15, "ec_coupling": 1.10,
-            },
-        }
-        self._drug_amplitude_mult = 1.0
-        self._ec_coupling = 1.0
-        self._perfusion_fixed = False
-        self._last_perfusion_label: str | None = None
-
-        # Precompute cell-to-PDE coordinates
-        self._cell_pde_y = np.clip(
-            (self.centers[:, 1] / self._pde_scale).astype(int), 0, N - 1
-        )
-        self._cell_pde_x = np.clip(
-            (self.centers[:, 0] / self._pde_scale).astype(int), 0, N - 1
-        )
-        self._cell_m_y = np.clip(
-            (self.centers[:, 1] * (M / grid_size)).astype(int), 0, M - 1
-        )
-        self._cell_m_x = np.clip(
-            (self.centers[:, 0] * (M / grid_size)).astype(int), 0, M - 1
-        )
-
-        self._sync_exposed_fields()
-
-        # Render caches (invalidated automatically via _state_version)
-        self._mech_vp_cache: dict[tuple, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-        self._tx_field_cache: dict[tuple, OpticalPathField] = {}
-
-        # Native transmitted condenser optics engine (shared optical physics for Mode 0)
-        self._tx_engine = TransmittedOpticsEngine(seed=seed + 900)
+        # ── Optics ──
+        self._views: OrderedDict[tuple, _RestView] = OrderedDict()
+        self._solution_key: tuple | None = None
+        self._maps_cache: tuple | None = None
+        self._ones = np.ones(max(len(s[0]) for s in self._all_sprites()), np.float32)
+        self._transmitted_engine = _Condenser(seed=self._seed + 900)
         self._default_transmitted_modality = "phase"
         self._transmitted_bg_level = 146.0
         self._sample_fluorophores = [
             SampleFluorophore("gcamp", 1, "GCaMP6f"),
             SampleFluorophore("cx43", 2, "mScarlet3"),
         ]
-
-        # Optical pipelines (Mode 0 uses native TransmittedOpticsEngine PSF + sCMOS pipeline noise)
-        chromatic_fl = {
-            "objective_type": "fluorite",
-            "reference_wavelength": 550,
-            "magnification": 40,
-        }
+        noise = {0: (16.0, 1.4), 1: (7.0, 1.7), 2: (8.0, 1.5)}
         self._pipeline = {
-            0: _FastOpticalPipeline(
-                psf_sigma=0.0, noise={"photon_scale": 16.0, "read_std": 1.4},
-                vignette=0.09, rng_seed=seed + 300),
-            1: _FastOpticalPipeline(
-                psf_sigma=0.62, noise={"photon_scale": 7.0, "read_std": 1.7},
-                vignette=0.10, chromatic=chromatic_fl, rng_seed=seed + 301),
-            2: _FastOpticalPipeline(
-                psf_sigma=0.52, noise={"photon_scale": 8.0, "read_std": 1.5},
-                vignette=0.08, chromatic=chromatic_fl, rng_seed=seed + 302),
+            m: _CameraPipeline(psf_sigma=0.0, noise={"photon_scale": p, "read_std": r},
+                               vignette=0.10, rng_seed=self._seed + 300 + m)
+            for m, (p, r) in noise.items()
         }
 
     # ------------------------------------------------------------------
-    # Backwards-compatible properties
+    # Construction helpers
     # ------------------------------------------------------------------
 
-    @property
-    def theta(self):
-        return self._cell_intensities * 2.0 * math.pi
+    def _all_sprites(self):
+        o = self._tissue["organelles"]
+        return [o["mito"], o["stroma"], o["fat"], o["nucleoli"], self._tissue["plaques"],
+                self._tissue["vesicles"], self._tissue["dirt"]]
 
-    @theta.setter
-    def theta(self, val):
-        self._u[:] = 0.0
-        self._v[:] = 0.0
-        self._ca_pde[:] = 0.0
-        self._tension_pde[:] = 0.0
-        self._ux_pde[:] = 0.0
-        self._uy_pde[:] = 0.0
-        self._eps_par_pde[:] = 0.0
-        self._pm_phase = 0.0
-        self._ec_phase = 0.32
-        self._state_version += 1
-        self._sync_exposed_fields()
+    def _make_wander(self, rng):
+        """Phases and angular frequencies of the confined random walk of every small object."""
+        def table(m):
+            w = np.empty((m, 8), np.float32)
+            w[:, :4] = rng.uniform(0.0, 2.0 * np.pi, (m, 4))
+            w[:, [4, 6]] = rng.uniform(1.6, 5.0, (m, 2))
+            w[:, [5, 7]] = rng.uniform(0.12, 0.6, (m, 2))
+            return w
 
-    @property
-    def omega(self):
-        freqs = np.full(self.n_cells, 2.0 * math.pi * self.get_pacemaker_freq())
-        freqs[self._is_arrhythmic] = 2.0 * math.pi * self.get_ectopic_freq()
-        return freqs
+        self._wander = {}
+        names = ("mito", "stroma", "fat", "nucleoli", "plaques", "vesicles", "dirt")
+        for name, s in zip(names, self._all_sprites()):
+            if name in ("nucleoli", "dirt"):         # parts of one body move together
+                self._wander[name] = table(int(s[1].max()) + 1)[s[1]]
+            else:
+                self._wander[name] = table(len(s[0]))
 
-    @omega.setter
-    def omega(self, val):
-        mean_omega = float(np.mean(val))
-        if mean_omega > 0:
-            self._pacemaker_period = 2.0 * math.pi / mean_omega
+    def _nearest_myocytes(self, x, y, k):
+        cm = np.flatnonzero(self._is_myocyte)
+        w = self.width
+        d = np.hypot((self.centers[cm, 0] - x + w / 2) % w - w / 2,
+                     (self.centers[cm, 1] - y + w / 2) % w - w / 2)
+        return cm[np.argsort(d)[:k]]
 
-    @property
-    def _base_omega(self):
-        return self.omega
+    def _choose_impulse_sources(self, rng):
+        """Primary pacemaker and (optional) ectopic focus, a good half field apart."""
+        w = self.width
+        x, y = rng.uniform(0.16, 0.34, 2) * w
+        if rng.random() < 0.5:
+            x = w - x
+        ex, ey = (x + rng.uniform(0.42, 0.58) * w) % w, (y + rng.uniform(0.42, 0.58) * w) % w
+        self._pacemaker_cells = self._nearest_myocytes(x, y, 5)
+        n_arr = int(round(self.n_cells * self.arrhythmia_fraction)) if self.arrhythmia_fraction > 0 else 0
+        self._ectopic_active = n_arr > 0
+        zone = self._nearest_myocytes(ex, ey, max(1, n_arr))
+        self._is_arrhythmic = np.zeros(self.n_cells, dtype=bool)
+        if self._ectopic_active:
+            self._is_arrhythmic[zone] = True
+        self._ectopic_cells = zone[: max(1, min(len(zone), 5))]
+        self._pacemaker_position = (float(x), float(y))
+        self._ectopic_position = (float(ex), float(ey))
 
-    @_base_omega.setter
-    def _base_omega(self, val):
-        pass
-
-    @property
-    def _base_coupling(self):
-        return self.coupling_strength
-
-    @_base_coupling.setter
-    def _base_coupling(self, val):
-        self.coupling_strength = float(val)
-
-    # ------------------------------------------------------------------
-    # Continuous electrophysiology + coupled 2D continuum mechanics
-    # ------------------------------------------------------------------
-
-    def _evolve_continuous(self, dt_eff: float):
-        """Advance Aliev-Panfilov electrophysiology + Ca2+ + viscoelastic mechanics."""
-        if dt_eff <= 0.0 or self._perfusion_fixed:
-            return
-
-        tau_total = float(dt_eff) * self._tau_per_dt
-        du_mult = max(0.15, float(self.Du))
-        # Safe CFL stability bound for both anisotropic EP PDE and 2D elastic PDE
-        dt_max = min(0.068 / max(du_mult, 0.5), 0.065)
-        n_sub = max(1, int(math.ceil(tau_total / dt_max)))
-        dt_tau = tau_total / n_sub
-        dt_sub_clock = float(dt_eff) / n_sub
-
-        pm_rate = 1.0 / max(0.25, self._beat_dt_unit * self._pacemaker_period)
-        ec_rate = 1.0 / max(0.25, self._beat_dt_unit * self._ectopic_period)
-
-        has_stim = self._stim_mask_pde is not None
-        stim_arr = self._stim_mask_pde if has_stim else self._empty_stim_pde
-
-        pm_ph, ec_ph, pm_f, ec_f, slm_f = step_cardiac_pde_and_mechanics(
-            self._u,
-            self._v,
-            self._ca_pde,
-            self._tension_pde,
-            self._ux_pde,
-            self._uy_pde,
-            self._eps_par_pde,
-            self._Dxx,
-            self._Dyy,
-            self._Dxy,
-            self._c_th_pde,
-            self._s_th_pde,
-            self._pm_mask_pde,
-            self._ec_mask_pde,
-            stim_arr,
-            has_stim,
-            bool(self._ectopic_active),
-            n_sub,
-            float(dt_tau),
-            float(dt_sub_clock),
-            float(pm_rate),
-            float(ec_rate),
-            float(self._pm_phase),
-            float(self._ec_phase),
-            float(du_mult),
-            float(self._stim_strength),
-            float(self._ec_coupling),
-            float(self._ap_k),
-            float(self._ap_a),
-            float(self._ap_eps0),
-            float(self._ap_mu1),
-            float(self._ap_mu2),
-        )
-        self._pm_phase = float(pm_ph)
-        self._ec_phase = float(ec_ph)
-        self._pm_fire_count += int(pm_f)
-        self._ec_fire_count += int(ec_f)
-        self._slm_fire_count += int(slm_f)
-
-        self._time += float(dt_eff)
-        self._state_version += 1
-        self._sync_exposed_fields()
-
-    def _sync_exposed_fields(self):
-        N = self.SIM_SIZE
-        ca_128 = cv2.resize(self._ca_pde, (N, N), interpolation=cv2.INTER_LINEAR)
-        u_128 = cv2.resize(self._u, (N, N), interpolation=cv2.INTER_LINEAR)
-        v_128 = cv2.resize(self._v, (N, N), interpolation=cv2.INTER_LINEAR)
-        self._gcamp = ca_128.astype(np.float64)
-        self._ca_state = np.where(u_128 > 0.35, 1, np.where(v_128 > 0.35, 5, 0)).astype(np.int32)
-        self._update_intensities()
-
-    def _update_intensities(self):
-        gc_vals = self._ca_pde[self._cell_m_y, self._cell_m_x]
-        self._cell_intensities = (
-            np.clip(gc_vals, 0.0, 1.0) * self._dye_loading * self._drug_amplitude_mult
-        )
-
-    def _get_stimulated_cells(self) -> np.ndarray:
-        if self._stim_mask is None:
-            return np.zeros(self.n_cells, dtype=bool)
-        return self._stim_mask[self._cell_pde_y, self._cell_pde_x].copy()
+    def _reset_state(self):
+        n = self.n_cells
+        self._state = np.zeros((n, 7), np.float64)
+        self._state[:, phys.STORE] = 1.0
+        self._clock = np.zeros(phys.N_CLOCK, np.float64)
+        self._clock[phys.PM_PHASE] = 0.8
+        self._clock[phys.EC_QUIET] = 4.5
+        self._clock[phys.LT_PHASE] = 1.0
+        self._light = np.zeros(n, np.float64)
+        self._leak_next = 0.25 + self._leak_draws[:, 0]
+        self._leak_count = np.ones(len(self._leaky), np.int64)
+        self._leak_hazard = np.zeros(len(self._leaky))
+        self._waves: list[tuple[int, float, float, float]] = []   # cell, site, start time, size
+        self._time = 0.0
+        self._snap_count = 0
+        self._warmth = None                 # the medium follows the stage-top heater slowly
+        self._vitality = 1.0                # goes to 0 while the fixative acts
+        self._perfusion_fixed = False
+        self._last_perfusion_label = None
+        self._drug_active, self._drug_name = False, None
+        self._drug_effect, self._drug_washing_out = 0.0, False
+        self._set_drug_multipliers()
+        self._version += 1
+        self._solution_key = None
+        self._maps_cache = None
 
     # ------------------------------------------------------------------
-    # Temperature (Q10 ≈ 2.0) & Perfusion pharmacology
+    # Dynamics
     # ------------------------------------------------------------------
 
     def _temp_rate_factor(self) -> float:
-        """Beating-rate multiplier (Q10 = 2.0 around 37°C)."""
+        """Rate multiplier at the set temperature (Q10 = 2 around 37 °C)."""
         return self._temp_q10_factor(
             q10=2.0, t_ref=37.0, cold_cutoff=15.0, cold_floor=0.05,
             heat_cutoff=42.0, heat_slope=0.3, heat_floor=0.1,
         )
 
+    def _relax_to(self, dt):
+        """Warm-up / cool-down of the medium and penetration of the fixative.
+
+        Returns the biological time that passes during ``dt``.
+        """
+        goal = math.log(self._temp_rate_factor())
+        if self._warmth is None:
+            self._warmth = goal
+        start = self._warmth
+        self._warmth = goal + (self._warmth - goal) * math.exp(-dt / 2.5)
+        rate = math.exp(0.5 * (start + self._warmth))
+        if self._perfusion_fixed:
+            alive = self._vitality
+            self._vitality = max(0.0, alive - dt / 1.2)
+            rate *= 0.5 * (alive + self._vitality)
+        else:
+            self._vitality = min(1.0, self._vitality + dt / 1.2)
+        return dt * rate
+
+    def step(self, dt: float = 1.0):
+        """Advance the culture by ``dt`` seconds."""
+        self._sync_perfusion_device()
+        dt = max(0.0, float(dt))
+        self._accumulate_z_drift(dt)
+        left = dt
+        while True:                         # slow controls are updated at least every 50 ms
+            h = min(left, 0.05)
+            self._update_drug_effect(h)
+            self._advance_cells(self._relax_to(h))
+            left -= h
+            if left <= 1e-9:
+                break
+
+    def step_autonomous(self, dt: float = 1.0):
+        """Background dynamics (the stage-top incubator keeps running between snaps)."""
+        self.step(dt)
+
+    _FRAME_DT = 0.04        # s of culture time per snap when nothing else drives the clock
+
+    def _auto_step_tick(self):
+        """Without the live engine, snapping in a loop plays the beat at ~25 frames per beat."""
+        if self.auto_step and self._snap_count > 0 and self._snap_count % self.snaps_per_step == 0:
+            self.step(float(self.fixed_dt) if self.fixed_dt else self._FRAME_DT)
+
+    def _advance_cells(self, span: float):
+        phys.advance(
+            self._state, self._par, self._ptr, self._nbr, self._g,
+            self._pacemaker_cells, self._ectopic_cells, self._light, self._clock, self._jitter,
+            float(span), 0.13 * self.coupling_strength * self.Du,
+            1.0 / self._pacemaker_period, 1.0 / self._ectopic_period, 1.7,
+            bool(self._ectopic_active), float(self._ec_coupling), float(self._relax_mult),
+        )
+        if span <= 0.0:
+            return
+        self._time += span
+        self._leak(span)
+        self._version += 1
+
+    def _leak(self, span: float):
+        """Start local calcium waves; exact event times, independent of the step size."""
+        rate = self._leak_rate * self._leak_mult
+        self._leak_hazard += rate * span
+        for k in np.flatnonzero(self._leak_hazard >= self._leak_next):
+            late = (self._leak_hazard[k] - self._leak_next[k]) / rate[k]
+            q = self._leak_count[k] % self._leak_draws.shape[1]
+            self._waves.append((int(self._leaky[k]), float(self._leak_site[k]), self._time - late,
+                                float(self._leak_sizes[k, q])))
+            self._leak_hazard[k] -= self._leak_next[k]
+            self._leak_next[k] = 0.25 + self._leak_draws[k, q]
+            self._leak_count[k] += 1
+        self._waves = [w for w in self._waves if self._time - w[2] < 2.2]
+
+    # ------------------------------------------------------------------
+    # Pharmacology
+    # ------------------------------------------------------------------
+
     def _sync_perfusion_device(self):
-        """Couple Perfusion state device to cardiac pharmacology & fixation."""
+        """Couple the Perfusion state device to drugs, wash-out and fixation."""
         perf = self.state_devices.get("Perfusion")
         if not perf:
             return
@@ -593,397 +428,346 @@ class CardioSim(SimBase):
         if label == self._last_perfusion_label:
             return
         self._last_perfusion_label = label
+        self._perfusion_fixed = label == "Fix"
         if label == "Drug":
-            self._perfusion_fixed = False
             if self._drug_name != "isoproterenol" or self._drug_washing_out:
-                self.apply_drug("isoproterenol", onset_rate=0.08)
+                self.apply_drug("isoproterenol", onset_rate=0.12)
         elif label == "Drug_B":
-            self._perfusion_fixed = False
             if self._drug_name != "blebbistatin" or self._drug_washing_out:
-                self.apply_drug("blebbistatin", onset_rate=0.10)
-        elif label == "Wash":
-            self._perfusion_fixed = False
-            if self._drug_active:
-                self.remove_drug(washout_rate=0.08)
-        elif label == "Off":
-            self._perfusion_fixed = False
-            if self._drug_active:
-                self.remove_drug(washout_rate=0.06)
-        elif label == "Fix":
-            self._perfusion_fixed = True
-        else:
-            self._perfusion_fixed = False
-
-    def step(self, dt: float = 1.0):
-        """Advance simulation smoothly by dt (supports dt=0.05..1.0+)."""
-        self._sync_perfusion_device()
-        temp_factor = self._temp_rate_factor()
-        self._accumulate_z_drift(dt)
-        self._update_drug_effect(dt)
-        self._evolve_continuous(dt * temp_factor)
-
-    def step_autonomous(self, dt: float = 1.0):
-        """Advance continuous PDE + mechanics + SLM pacing + drug kinetics."""
-        self.step(dt)
-
-    # ------------------------------------------------------------------
-    # Viewport geometry & upsampled mechanics field cache
-    # ------------------------------------------------------------------
-
-    def _viewport_params(self) -> tuple[float, float, float, int, int]:
-        vb = self._viewport_bounds()
-        return vb.x0, vb.y0, vb.scale, vb.out_h, vb.out_w
-
-    def _crop_world_array(
-        self,
-        arr: np.ndarray,
-        x0: float,
-        y0: float,
-        fov_world: float,
-        out_w: int,
-        out_h: int,
-        interp: int = cv2.INTER_LINEAR,
-    ) -> np.ndarray:
-        ah, aw = arr.shape[:2]
-        sx = aw / float(self.width)
-        sy = ah / float(self.height)
-        fx0 = x0 * sx
-        fy0 = y0 * sy
-        fw = fov_world * sx
-        fh = fov_world * sy
-        if getattr(self, "_mirror_tile", False) and (
-            fx0 < 0.0 or fy0 < 0.0 or fx0 + fw > aw or fy0 + fh > ah
-        ):
-            px = max(1.0, 2.0 * (aw - 1))
-            py = max(1.0, 2.0 * (ah - 1))
-            xs = (np.arange(out_w, dtype=np.float32) * np.float32(fw / out_w) + np.float32(fx0)) % np.float32(px)
-            ys = (np.arange(out_h, dtype=np.float32) * np.float32(fh / out_h) + np.float32(fy0)) % np.float32(py)
-            xs = np.where(xs < aw, xs, np.float32(px) - xs).astype(np.float32)
-            ys = np.where(ys < ah, ys, np.float32(py) - ys).astype(np.float32)
-            map_x = np.broadcast_to(xs[None, :], (out_h, out_w))
-            map_y = np.broadcast_to(ys[:, None], (out_h, out_w))
-            return cv2.remap(arr, map_x, map_y, interpolation=interp, borderMode=cv2.BORDER_REFLECT_101)
-        M = np.array([
-            [out_w / fw, 0.0, -fx0 * (out_w / fw)],
-            [0.0, out_h / fh, -fy0 * (out_h / fh)],
-        ], dtype=np.float32)
-        return cv2.warpAffine(
-            arr, M, (out_w, out_h), flags=interp, borderMode=cv2.BORDER_REPLICATE
-        )
-
-    def _get_mech_viewport(
-        self,
-        x0: float,
-        y0: float,
-        fov_world: float,
-        out_w: int,
-        out_h: int,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Return cached viewport-upsampled (ux, uy, tension, eps_par) for current step."""
-        key = (self._state_version, round(x0, 2), round(y0, 2), round(fov_world, 2), out_w, out_h)
-        cached = self._mech_vp_cache.get(key)
-        if cached is not None:
-            return cached
-        if len(self._mech_vp_cache) >= 4:
-            self._mech_vp_cache.clear()
-        ux_vp = self._crop_world_array(self._ux_pde, x0, y0, fov_world, out_w, out_h, cv2.INTER_CUBIC)
-        uy_vp = self._crop_world_array(self._uy_pde, x0, y0, fov_world, out_w, out_h, cv2.INTER_CUBIC)
-        ten_vp = self._crop_world_array(self._tension_pde, x0, y0, fov_world, out_w, out_h, cv2.INTER_CUBIC)
-        np.clip(ten_vp, 0.0, 1.35, out=ten_vp)
-        ep_vp = self._crop_world_array(self._eps_par_pde, x0, y0, fov_world, out_w, out_h, cv2.INTER_LINEAR)
-        res = (
-            np.ascontiguousarray(ux_vp, dtype=np.float32),
-            np.ascontiguousarray(uy_vp, dtype=np.float32),
-            np.ascontiguousarray(ten_vp, dtype=np.float32),
-            np.ascontiguousarray(ep_vp, dtype=np.float32),
-        )
-        self._mech_vp_cache[key] = res
-        return res
-
-    # ------------------------------------------------------------------
-    # Native OpticalPathField & Multi-Channel Rendering
-    # ------------------------------------------------------------------
-
-    def _fine_focus_dz(self) -> float:
-        """Signed fine Z-focus offset relative to tissue plane (um)."""
-        return float(self.focal_plane - self.tissue_z)
-
-    def _render_transmitted_fields(self) -> OpticalPathField:
-        """Return viewport-space OpticalPathField with live deformation & sarcomere shortening."""
-        x0, y0, scale, out_h, out_w = self._viewport_params()
-        fov_world = out_w / scale
-        dz = self._fine_focus_dz()
-        mirror = bool(getattr(self, "_mirror_tile", False))
-        key = (
-            self._state_version, round(x0, 2), round(y0, 2),
-            round(fov_world, 2), out_w, out_h, round(dz, 2), mirror,
-        )
-        cached = self._tx_field_cache.get(key)
-        if cached is not None:
-            return cached
-
-        ux_vp, uy_vp, ten_vp, ep_vp = self._get_mech_viewport(x0, y0, fov_world, out_w, out_h)
-        opd, absorb, scatter = compose_transmitted_fields(
-            out_h, out_w, x0, y0, scale, float(self.width), self._ATLAS_SIZE,
-            mirror, float(self._time), dz,
-            ux_vp, uy_vp, ten_vp, ep_vp, self._atlas,
-        )
-        field = OpticalPathField(opd=opd, absorb=absorb, scatter=scatter, scale=scale)
-        if len(self._tx_field_cache) >= 6:
-            self._tx_field_cache.clear()
-        self._tx_field_cache[key] = field
-        return field
-
-    def _render_bf(self) -> np.ndarray:
-        """Mode 0: Native Zernike positive phase-contrast via OpticalPathField."""
-        field = self._render_transmitted_fields()
-        dz = self._fine_focus_dz()
-        # Subtle continuous axial PSF shift inside DOF; larger defocus also handled by _apply_defocus
-        fine_defocus = float(np.clip(dz, -4.0, 4.0)) * 0.35
-        img_f = self._tx_engine._render_core(
-            field.opd,
-            field.absorb,
-            field.scatter,
-            None,
-            modality="phase",
-            scale=field.scale,
-            defocus_um=fine_defocus,
-            dic_angle_deg=45.0,
-            bg_level=self._transmitted_bg_level,
-        )
-        return np.clip(img_f, 0.0, 255.0).astype(np.uint8)
-
-    def _render_gcamp_viewport(
-        self, x0: float, y0: float, fov_world: float, scale: float, out_w: int, out_h: int
-    ) -> np.ndarray:
-        """Mode 1: Striated GCaMP6f Ca2+ wave with oval nuclear exclusion & smooth wavefront."""
-        ux_vp, uy_vp, ten_vp, ep_vp = self._get_mech_viewport(x0, y0, fov_world, out_w, out_h)
-        ca_soft = cv2.GaussianBlur(self._ca_pde, (0, 0), 0.90)
-        ca_vp = self._crop_world_array(ca_soft, x0, y0, fov_world, out_w, out_h, cv2.INTER_CUBIC)
-        np.clip(ca_vp, 0.0, 1.0, out=ca_vp)
-        cell_ca_arr = np.ascontiguousarray(
-            self._ca_pde[self._cell_m_y, self._cell_m_x], dtype=np.float32
-        )
-
-        mirror = bool(getattr(self, "_mirror_tile", False))
-        sig = compose_gcamp_field(
-            out_h, out_w, x0, y0, scale, float(self.width), self._ATLAS_SIZE,
-            mirror, float(self._drug_amplitude_mult),
-            ux_vp, uy_vp, ten_vp, ep_vp,
-            np.ascontiguousarray(ca_vp, dtype=np.float32),
-            cell_ca_arr,
-            self._atlas,
-        )
-
-        # Gentle fine-focus axial attenuation / softening within DOF
-        dz = abs(self._fine_focus_dz())
-        if dz > 0.15:
-            fine_sig = min(dz * 0.25 * math.sqrt(max(scale, 0.5)), 2.5)
-            sig = _blur(sig, fine_sig)
-
-        # Realistic widefield epifluorescence bloom (soft glow without washing out nuclei/striations)
-        bloom_med = _blur(sig, 4.4 * scale)
-        bloom_wide = _blur(sig, 12.5 * scale)
-        sig = sig + 0.14 * bloom_med + 0.06 * bloom_wide
-
-        # Filmic Reinhard highlight rolloff keeps sarcomeres & nuclear exclusions crisp at peak systole
-        sig_tone = sig / (1.0 + 0.42 * sig)
-        img_f = 4.2 + sig_tone * 238.0
-        return np.clip(img_f, 0.0, 255.0).astype(np.uint8)
-
-    def _render_mem_viewport(
-        self, x0: float, y0: float, fov_world: float, scale: float, out_w: int, out_h: int
-    ) -> np.ndarray:
-        """Mode 2: Discrete pinpoint stepped Cx43 intercalated disc plaques."""
-        ux_vp, uy_vp, ten_vp, _ = self._get_mech_viewport(x0, y0, fov_world, out_w, out_h)
-        mirror = bool(getattr(self, "_mirror_tile", False))
-        mem = compose_cx43_field(
-            out_h, out_w, x0, y0, scale, float(self.width), self._ATLAS_SIZE,
-            mirror, ux_vp, uy_vp, ten_vp, self._atlas,
-        )
-        dz = abs(self._fine_focus_dz())
-        if dz > 0.15:
-            fine_sig = min(dz * 0.28 * math.sqrt(max(scale, 0.5)), 2.5)
-            mem = _blur(mem, fine_sig)
-        return np.clip(mem, 0.0, 255.0).astype(np.uint8)
-
-    def _spectral_state_key(self) -> tuple:
-        return super()._spectral_state_key() + (int(self._state_version),)
-
-    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
-        """Clean float32 viewport photon field without dark pedestal or noise (for MicroscopeRig)."""
-        if mode_id in (1, 2):
-            x0, y0, scale, out_h, out_w = self._viewport_params()
-            fov_world = out_w / scale
-            if mode_id == 1:
-                raw = self._render_gcamp_viewport(x0, y0, fov_world, scale, out_w, out_h).astype(np.float32)
-            else:
-                raw = self._render_mem_viewport(x0, y0, fov_world, scale, out_w, out_h).astype(np.float32)
-            return np.maximum(raw - np.float32(4.2), np.float32(0.0))
-        return super()._render_raw_fluo_channel(mode_id)
-
-    # ------------------------------------------------------------------
-    # Template-method hooks
-    # ------------------------------------------------------------------
-
-    def _render_for_mode(self, mode: int) -> np.ndarray:
-        """Render the active channel directly into 2D viewport sensor pixels."""
-        if mode in self._extra_channels:
-            self._last_was_direct_vp = False
-            return self._extra_channels[mode]["image"]
-
-        self._last_was_direct_vp = True
-        if mode == 0:
-            return self._render_bf()
-
-        x0, y0, scale, out_h, out_w = self._viewport_params()
-        fov_world = out_w / scale
-        if mode == 1:
-            return self._render_gcamp_viewport(x0, y0, fov_world, scale, out_w, out_h)
-        elif mode == 2:
-            return self._render_mem_viewport(x0, y0, fov_world, scale, out_w, out_h)
-        return self._render_bf()
-
-    def _crop_fov(self, full: np.ndarray) -> np.ndarray:
-        if self._last_was_direct_vp:
-            return full
-        return super()._crop_fov(full)
-
-    def _handle_mask(self, mask: np.ndarray) -> None:
-        """Map SLM optogenetic pacing mask to world, SIM_SIZE, and PDE grids."""
-        if mask is not None and np.any(mask):
-            world_mask = self._map_slm_to_world(mask).astype(np.float32)
-            self._stim_mask = (
-                cv2.resize(world_mask, (self.SIM_SIZE, self.SIM_SIZE), interpolation=cv2.INTER_AREA)
-                > 0.05
-            )
-            self._stim_mask_pde = (
-                cv2.resize(world_mask, (self._PDE_N, self._PDE_N), interpolation=cv2.INTER_AREA)
-                > 0.05
-            )
-            # Ensure tiny valid viewport spots always map to at least 1 PDE pixel
-            if not np.any(self._stim_mask_pde):
-                ys, xs = np.nonzero(world_mask > 0.0)
-                if len(ys) > 0:
-                    my = int(np.clip(round(float(ys.mean()) * self._PDE_N / self.height), 0, self._PDE_N - 1))
-                    mx = int(np.clip(round(float(xs.mean()) * self._PDE_N / self.width), 0, self._PDE_N - 1))
-                    self._stim_mask_pde[my, mx] = True
-                    sy = int(np.clip(round(float(ys.mean()) * self.SIM_SIZE / self.height), 0, self.SIM_SIZE - 1))
-                    sx = int(np.clip(round(float(xs.mean()) * self.SIM_SIZE / self.width), 0, self.SIM_SIZE - 1))
-                    self._stim_mask[sy, sx] = True
-        else:
-            self._stim_mask = None
-            self._stim_mask_pde = None
-
-    def reset(self, seed: int = None):
-        super().reset(seed)
-        self._u[:] = 0.0
-        self._v[:] = 0.0
-        self._ca_pde[:] = 0.0
-        self._tension_pde[:] = 0.0
-        self._ux_pde[:] = 0.0
-        self._uy_pde[:] = 0.0
-        self._eps_par_pde[:] = 0.0
-        self._pm_phase = 0.96
-        self._ec_phase = 0.32
-        self._pm_fire_count = 0
-        self._ec_fire_count = 0
-        self._slm_fire_count = 0
-        self._snap_count = 0
-        self._time = 0.0
-        self._stim_mask = None
-        self._stim_mask_pde = None
-        self._drug_active = False
-        self._drug_name = None
-        self._drug_effect = 0.0
-        self._drug_washing_out = False
-        self._drug_amplitude_mult = 1.0
-        self._ec_coupling = 1.0
-        self._perfusion_fixed = False
-        self._last_perfusion_label = None
-        self.Du = self._base_Du
-        self._pacemaker_period = self._base_pacemaker_period
-        self._ectopic_period = self._base_ectopic_period
-        self._state_version += 1
-        self._mech_vp_cache.clear()
-        self._tx_field_cache.clear()
-        self._sync_exposed_fields()
-
-    # ------------------------------------------------------------------
-    # Pharmacology (chronotropic, dromotropic & EC-coupling kinetics)
-    # ------------------------------------------------------------------
+                self.apply_drug("blebbistatin", onset_rate=0.12)
+        elif label in ("Wash", "Off") and self._drug_active:
+            self.remove_drug(washout_rate=0.10 if label == "Wash" else 0.07)
 
     def apply_drug(self, drug_name: str, onset_rate: float = 0.06):
-        """Apply a cardiac drug with gradual physiological onset."""
+        """Wash in a drug; ``onset_rate`` is the fraction of the full effect per second."""
         key = drug_name.lower().replace("-", "_").replace(" ", "_")
         if key not in self._drug_profiles:
-            raise ValueError(
-                f"Unknown drug: {drug_name}. "
-                f"Available: {list(self._drug_profiles.keys())}"
-            )
-        self._drug_active = True
-        self._drug_name = key
-        self._drug_effect = 0.0
+            raise ValueError(f"Unknown drug: {drug_name}. Available: {list(self._drug_profiles.keys())}")
+        # A drug that is still washing out keeps the level it has; another one starts from zero
+        self._drug_effect = self._drug_effect if key == self._drug_name else 0.0
+        self._drug_active, self._drug_name = True, key
         self._drug_onset_rate = float(onset_rate)
         self._drug_washing_out = False
 
     def remove_drug(self, washout_rate: float = 0.05):
-        """Begin reversible drug washout back to physiological baseline."""
-        if not self._drug_active:
-            return
-        self._drug_washing_out = True
-        self._drug_washout_rate = float(washout_rate)
+        """Begin wash-out back to baseline."""
+        if self._drug_active:
+            self._drug_washing_out = True
+            self._drug_washout_rate = float(washout_rate)
 
     def _update_drug_effect(self, dt: float = 1.0):
         if not self._drug_active:
             return
-
         if self._drug_washing_out:
             self._drug_effect = max(0.0, self._drug_effect - self._drug_washout_rate * dt)
             if self._drug_effect <= 0.001:
-                self._drug_active = False
-                self._drug_name = None
-                self._drug_effect = 0.0
-                self._drug_washing_out = False
-                self.Du = self._base_Du
-                self._pacemaker_period = self._base_pacemaker_period
-                self._ectopic_period = self._base_ectopic_period
-                self._drug_amplitude_mult = 1.0
-                self._ec_coupling = 1.0
-                return
+                self._drug_active, self._drug_name = False, None
+                self._drug_effect, self._drug_washing_out = 0.0, False
         else:
             self._drug_effect = min(1.0, self._drug_effect + self._drug_onset_rate * dt)
+        self._set_drug_multipliers()
 
-        profile = self._drug_profiles[self._drug_name]
+    def _set_drug_multipliers(self):
+        p = self._drug_profiles[self._drug_name] if self._drug_active else {}
         e = self._drug_effect
 
-        freq_mult = 1.0 + e * (profile["freq_mult"] - 1.0)
-        self._pacemaker_period = self._base_pacemaker_period / max(0.1, freq_mult)
-        self._ectopic_period = self._base_ectopic_period / max(0.1, freq_mult)
+        def mult(key):
+            return 1.0 + e * (p.get(key, 1.0) - 1.0)
 
-        Du_mult = 1.0 + e * (profile["Du_mult"] - 1.0)
-        self.Du = self._base_Du * Du_mult
-
-        self._drug_amplitude_mult = 1.0 + e * (profile["amplitude_mult"] - 1.0)
-        self._ec_coupling = 1.0 + e * (profile["ec_coupling"] - 1.0)
+        self._pacemaker_period = self._base_pacemaker_period / mult("freq_mult")
+        self._ectopic_period = self._base_ectopic_period / mult("freq_mult")
+        self.Du = self._base_Du * mult("Du_mult")
+        self._drug_amplitude_mult = mult("amplitude_mult")
+        self._ec_coupling = mult("ec_coupling")
+        self._relax_mult = mult("relax")
+        self._leak_mult = mult("leak")
 
     # ------------------------------------------------------------------
-    # Ground truth & mechanical telemetry
+    # Optical pacing
     # ------------------------------------------------------------------
+
+    def _handle_mask(self, mask: np.ndarray) -> None:
+        """Light on channelrhodopsin: every well-lit myocyte becomes a pacemaker."""
+        if mask is None or not np.any(mask):
+            self._light[:] = 0.0
+            return
+        vb = self._viewport_bounds(clamp=False)
+        lab = self._sheet._lab                      # cell map on a coarse grid
+        m = lab.shape[0]
+        c = (np.arange(m) + 0.5) * self.width / m
+        mh, mw = mask.shape[:2]
+        jx = np.floor(((c - vb.x0) % self.width) / vb.fov_world * mw).astype(int)
+        iy = np.floor(((c - vb.y0) % self.height) / vb.fov_world * mh).astype(int)
+        lit = np.zeros(lab.shape, bool)
+        mask = np.asarray(mask, bool)
+        ok_y, ok_x = iy < mh, jx < mw
+        lit[np.ix_(ok_y, ok_x)] = mask[np.ix_(iy[ok_y], jx[ok_x])]
+        if not lit.any():                           # spot smaller than one grid cell
+            ys, xs = np.nonzero(mask)
+            x = (vb.x0 + (xs.mean() + 0.5) / mw * vb.fov_world) % self.width
+            y = (vb.y0 + (ys.mean() + 0.5) / mh * vb.fov_world) % self.height
+            lit[int(y / self.height * m) % m, int(x / self.width * m) % m] = True
+        total = np.bincount(lab.ravel(), minlength=self.n_cells + 1)[1:]
+        hit = np.bincount(lab[lit], minlength=self.n_cells + 1)[1:]
+        frac = hit / np.maximum(total, 1)
+        self._light = np.where((frac > 0.12) | ((hit == hit.max()) & (hit > 0)),
+                               np.clip(1.6 * frac, 0.4, 1.0), 0.0)
+        self._light[~self._is_myocyte] = 0.0
+
+    # ------------------------------------------------------------------
+    # View preparation
+    # ------------------------------------------------------------------
+
+    def _frame(self):
+        """Objective, frame origin (um), pixel size (um) and signed defocus (um)."""
+        vb = self._viewport_bounds(clamp=False)
+        mag = self.current_objectiv if self.current_objectiv in _OPTICS else 10
+        return mag, vb.x0, vb.y0, 1.0 / vb.scale, float(self.focal_plane - self.tissue_z)
+
+    def _rest_view(self, mag, x0, y0, px) -> _RestView:
+        """Painted relaxed layer covering the frame plus the largest displacement."""
+        need = int(math.ceil(_PAD_UM / px)) + 1
+        out = max(self.viewport_width, self.viewport_height)
+        j, i = math.floor(x0 / px), math.floor(y0 / px)
+        for key in reversed(self._views):
+            v = self._views[key]
+            if key[0] == mag and v.px == px and v.j0 <= j - need and v.i0 <= i - need \
+                    and v.j0 + v.size >= j + out + need + 1 and v.i0 + v.size >= i + out + need + 1:
+                self._views.move_to_end(key)
+                return v
+        pad = need + _SLACK_PX
+        v = _RestView(self, mag, px, j - pad, i - pad, out + 2 * pad + 1)
+        self._views[(mag, j, i)] = v
+        while len(self._views) > 4:
+            self._views.popitem(last=False)
+        return v
+
+    def _solve_sheet(self):
+        """Displacement of the layer and of the loosely attached dirt for the current state."""
+        if self._solution_key != self._version:
+            self._lag_u = self._sheet.solve(self._state[:, phys.LAG])
+            self._u = self._sheet.solve(self._state[:, phys.FORCE])
+            self._solution_key = self._version
+        return self._u, self._lag_u
+
+    def _displacement_maps(self, x0, y0, px, view):
+        """``cv2.remap`` maps from frame pixels into ``view``, and the local thickening."""
+        key = (self._version, x0, y0, px, view.j0, view.i0)
+        if self._maps_cache is None or self._maps_cache[0] != key:
+            (ux, uy, div), _ = self._solve_sheet()
+            step, h, w = 8, self.viewport_height, self.viewport_width
+            nh, nw = h // step + 2, w // step + 2
+            mx, my, md = (np.empty((nh, nw), np.float32) for _ in range(3))
+            render.coarse_maps(x0, y0, px, step, float(self.width), ux, uy, div, mx, my, md)
+            maps = render.refine_maps(mx, my, md, step, h, w, x0 / px - view.j0, y0 / px - view.i0, 1.0 / px)
+            self._maps_cache = (key, maps)
+        return self._maps_cache[1]
+
+    def _splat(self, name, sprites, out, x0, y0, px, mag, dz, *, amount=1.0, jiggle=1.0,
+               loose=False, blur=1.0):
+        psf, _, _, dof, _ = _OPTICS[mag]
+        u, lag = self._solve_sheet()
+        ux, uy = (lag if loose else u)[:2]
+        gain = self._ones[: len(sprites)] if amount == 1.0 else np.full(len(sprites), amount, np.float32)
+        render.splat(sprites, self._wander[name], gain, float(self._time), x0, y0, px, float(self.width),
+                     ux, uy, psf, dz, dof * blur, jiggle, render._EXP, out)
+
+    # ------------------------------------------------------------------
+    # Channels
+    # ------------------------------------------------------------------
+
+    def _optical_path(self):
+        """Optical path (rad) over the frame; organelles and dirt included."""
+        mag, x0, y0, px, dz = self._frame()
+        view = self._rest_view(mag, x0, y0, px)
+        mx, my, thick = self._displacement_maps(x0, y0, px, view)
+        rest = view.focused(_OPTICS[mag][3] * abs(dz) / px)
+        opd = cv2.remap(rest, mx, my, cv2.INTER_LINEAR)
+        opd *= thick                     # volume is conserved: what shortens gets thicker
+        o = self._tissue["organelles"]
+        self._splat("mito", o["mito"][0], opd, x0, y0, px, mag, dz)
+        self._splat("stroma", o["stroma"][0], opd, x0, y0, px, mag, dz, jiggle=1.5)
+        self._splat("fat", o["fat"][0], opd, x0, y0, px, mag, dz)
+        self._splat("nucleoli", o["nucleoli"][0], opd, x0, y0, px, mag, dz, jiggle=0.7)
+        self._splat("dirt", self._tissue["dirt"][0], opd, x0, y0, px, mag, dz,
+                    loose=True, jiggle=0.8, blur=0.5)
+        # Optical path of a cell relative to the medium: a few tenths of a radian.
+        # Far below that the phase plate shows nothing; far above, thick objects
+        # swing back to bright (the familiar reversal inside dead cells).
+        opd *= np.float32(0.38)
+        return opd, mag, px
+
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Optical path, absorption and scatter of the frame for the shared condenser optics."""
+        opd, mag, px = self._optical_path()
+        self._transmitted_engine.halo_um = _OPTICS[mag][4]
+        np.maximum(opd, 0.0, out=opd)
+        dense = np.maximum(opd - 0.45, 0.0)
+        return OpticalPathField(opd=opd, absorb=0.25 * dense, scatter=1.4 * dense, scale=1.0 / px)
+
+    def _effective_modular_defocus_um(self) -> float:
+        # Defocus is already part of the fields; a small remainder keeps brightfield contrast,
+        # which vanishes for unstained cells in perfect focus.
+        return float(np.clip(0.8 + 0.5 * (self.focal_plane - self.tissue_z), -2.5, 2.5))
+
+    def _modular_spectral_postprocess(self, img, exposure, intensity):
+        for hook in (self._apply_off_axis_lateral_shift, self._apply_sample_rotation,
+                     self._apply_lightsheet_envelope, self._apply_sim_pattern):
+            img = hook(img)
+        return img
+
+    def _render_bf(self) -> np.ndarray:
+        f = self._render_transmitted_fields()
+        img = self._transmitted_engine._render_core(
+            f.opd, f.absorb, f.scatter, None, modality="phase", scale=f.scale, defocus_um=0.0,
+            dic_angle_deg=45.0, bg_level=self._transmitted_bg_level)
+        return np.clip(img, 0.0, 255.0).astype(np.uint8)
+
+    def _cell_brightness(self) -> np.ndarray:
+        """GCaMP signal per cell relative to its dye load: resting level plus transient."""
+        ca = np.clip(self._state[:, phys.CA] * self._drug_amplitude_mult, 0.0, 1.6)
+        bright = 0.17 + 1.2 * ca ** 1.25 / (0.32 + ca ** 1.25)
+        return np.where(self._is_myocyte, bright, 0.36)
+
+    def _gcamp_photons(self) -> np.ndarray:
+        """Mode 1 before the camera."""
+        mag, x0, y0, px, dz = self._frame()
+        view = self._rest_view(mag, x0, y0, px)
+        mx, my, thick = self._displacement_maps(x0, y0, px, view)
+        lut = np.concatenate([[0.0], self._cell_brightness()]).astype(np.float32)
+        glow = np.empty(view.lab.shape, np.float32)
+        render.spread_value(view.lab, lut, glow)
+        # Calcium diffuses through the junctions, so the step from cell to cell is
+        # smooth over a few micrometres instead of a stained-glass edge
+        cv2.GaussianBlur(glow, (0, 0), max(0.6, 2.6 / px), dst=glow)
+        glow *= view.dye
+        if self._waves:
+            w = np.array([(c + 1, a, self._time - t0, size, self._state[c, phys.CA])
+                          for c, a, t0, size in self._waves if self._time >= t0],
+                         np.float64).reshape(-1, 5)
+            idx = w[:, 0].astype(int) - 1
+            reach = 2.2 * self.cell_radius[idx] + 12.0
+            render.local_waves(view.lab, view.dye, view.axial, w, self.centers[idx, 0],
+                               self.centers[idx, 1], reach, view.x0, view.y0, px,
+                               float(self.width), glow)
+        psf, _, _, dof, _ = _OPTICS[mag]
+        # Mitochondria and lipid droplets keep the dye out of their volume
+        self._splat("mito", self._tissue["organelles"]["mito"][0], glow, view.x0, view.y0, px, mag, dz,
+                    amount=-0.085, jiggle=0.0)
+        self._splat("fat", self._tissue["organelles"]["fat"][0], glow, view.x0, view.y0, px, mag, dz,
+                    amount=-0.5, jiggle=0.0)
+        np.maximum(glow, 0.0, out=glow)
+        sig = cv2.remap(glow, mx, my, cv2.INTER_LINEAR)
+        sig *= thick
+        sig = fast_blur(sig, math.hypot(max(0.6, 1.15 * psf / px), dof * abs(dz) / px))
+        self._splat("dirt", self._tissue["dirt"][0], sig, x0, y0, px, mag, dz, amount=0.16,
+                    loose=True, jiggle=0.8, blur=0.8)
+        # Widefield: light from above and below the focal plane washes over the frame
+        sig = 0.80 * sig + 0.26 * fast_blur(sig, 9.0 / px)
+        return 205.0 * sig / (1.0 + 0.30 * sig)
+
+    def _cx43_photons(self) -> np.ndarray:
+        """Mode 2 before the camera."""
+        mag, x0, y0, px, dz = self._frame()
+        view = self._rest_view(mag, x0, y0, px)
+        mx, my, _ = self._displacement_maps(x0, y0, px, view)
+        sig = 0.075 * cv2.remap(view.haze, mx, my, cv2.INTER_LINEAR)
+        t = self._tissue
+        self._splat("plaques", t["plaques"][0], sig, x0, y0, px, mag, dz, jiggle=0.25)
+        self._splat("vesicles", t["vesicles"][0], sig, x0, y0, px, mag, dz, jiggle=3.0)
+        self._splat("dirt", t["dirt"][0], sig, x0, y0, px, mag, dz, amount=0.05, loose=True,
+                    jiggle=0.8, blur=0.8)
+        np.maximum(sig, 0.0, out=sig)
+        sig += 0.22 * fast_blur(sig, 6.0 / px)
+        return 235.0 * sig / (1.0 + 0.35 * sig)
+
+    _FLOOR = 4.2            # camera offset
+
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        """Photon field without offset and noise (spectral mixing on a modular rig)."""
+        if mode_id == 1:
+            return self._gcamp_photons()
+        if mode_id == 2:
+            return self._cx43_photons()
+        return super()._render_raw_fluo_channel(mode_id)
+
+    def _spectral_state_key(self) -> tuple:
+        return super()._spectral_state_key() + (int(self._version),)
+
+    def _render_for_mode(self, mode: int) -> np.ndarray:
+        self._direct = mode not in self._extra_channels
+        if not self._direct:
+            return self._extra_channels[mode]["image"]
+        if mode in (1, 2):
+            photons = self._gcamp_photons() if mode == 1 else self._cx43_photons()
+            return np.clip(photons + self._FLOOR, 0.0, 255.0).astype(np.uint8)
+        return self._render_bf()
+
+    def _crop_fov(self, full: np.ndarray) -> np.ndarray:
+        return full if self._direct else super()._crop_fov(full)
+
+    def _apply_defocus(self, img: np.ndarray) -> np.ndarray:
+        """Defocus of the specimen is already part of every rendered channel."""
+        return img if self._direct else super()._apply_defocus(img)
+
+    def _apply_exposure(self, viewport: np.ndarray, exposure: float, intensity: float) -> np.ndarray:
+        """Linear exposure: ``exposure / 50 ms * intensity``."""
+        scale = max(0.0, float(exposure) / 50.0 * float(intensity))
+        if abs(scale - 1.0) < 1e-6:
+            return viewport
+        return np.clip(viewport.astype(np.float32) * scale, 0.0, 255.0).astype(np.uint8)
+
+    def reset(self, seed: int = None):
+        """Back to a resting culture; the dish itself (cells, dirt) stays the same."""
+        super().reset(seed)
+        self._reset_state()
+
+    # ------------------------------------------------------------------
+    # Ground truth
+    # ------------------------------------------------------------------
+
+    @property
+    def theta(self) -> np.ndarray:
+        """Beat phase proxy per cell (rad)."""
+        return self._cell_intensities * 2.0 * math.pi
+
+    @property
+    def omega(self) -> np.ndarray:
+        """Angular beating frequency of the source each cell belongs to (rad/s)."""
+        w = np.full(self.n_cells, 2.0 * math.pi * self.get_pacemaker_freq())
+        w[self._is_arrhythmic] = 2.0 * math.pi * self.get_ectopic_freq()
+        return w
+
+    @property
+    def _cell_intensities(self) -> np.ndarray:
+        """Cytosolic calcium per cell, 0 (rest) to ~1 (peak); ~0 in stromal cells."""
+        return np.clip(self._state[:, phys.CA] * self._drug_amplitude_mult, 0.0, 1.2)
+
+    def _group(self, group: str) -> np.ndarray:
+        if group == "normal":
+            return self._is_myocyte & ~self._is_arrhythmic
+        if group == "arrhythmic":
+            return self._is_arrhythmic
+        return self._is_myocyte
+
+    def get_label_image(self) -> np.ndarray:
+        """Cell labels (0 = cell-free, 1..n) of the current frame, contraction included."""
+        mag, x0, y0, px, _ = self._frame()
+        view = self._rest_view(mag, x0, y0, px)
+        mx, my, _ = self._displacement_maps(x0, y0, px, view)
+        return cv2.remap(view.lab.astype(np.float32), mx, my, cv2.INTER_NEAREST).astype(np.int32)
+
+    def get_cell_types(self) -> np.ndarray:
+        """``'cardiomyocyte'`` or ``'stromal'`` per cell (index = label - 1)."""
+        return np.where(self._is_myocyte, "cardiomyocyte", "stromal")
 
     def get_mean_calcium(self, group: str = "all") -> float:
-        if group == "normal":
-            idx = ~self._is_arrhythmic
-        elif group == "arrhythmic":
-            idx = self._is_arrhythmic
-        else:
-            idx = np.ones(self.n_cells, dtype=bool)
-        if not np.any(idx):
-            return 0.0
-        return round(float(self._cell_intensities[idx].mean()), 4)
+        idx = self._group(group)
+        return round(float(self._cell_intensities[idx].mean()), 4) if idx.any() else 0.0
 
     def get_active_fraction(self, threshold: float = 0.3) -> float:
-        return round(float((self._cell_intensities > threshold).mean()), 4)
+        """Fraction of the cardiomyocytes that are in a calcium transient."""
+        return round(float((self._cell_intensities[self._is_myocyte] > threshold).mean()), 4)
 
     def get_pacemaker_freq(self) -> float:
         return round(1.0 / max(0.01, self._pacemaker_period), 3)
@@ -992,45 +776,36 @@ class CardioSim(SimBase):
         return round(1.0 / max(0.01, self._ectopic_period), 3)
 
     def get_order_parameter(self) -> float:
-        phases = self._cell_intensities * 2.0 * math.pi
-        z = np.exp(1j * phases)
-        return round(float(abs(z.mean())), 4)
+        return self.get_group_order("all")
 
     def get_group_order(self, group: str = "all") -> float:
-        if group == "normal":
-            idx = ~self._is_arrhythmic
-        elif group == "arrhythmic":
-            idx = self._is_arrhythmic
-        else:
-            idx = np.ones(self.n_cells, dtype=bool)
-        if not np.any(idx):
+        idx = self._group(group)
+        if not idx.any():
             return 1.0
-        phases = self._cell_intensities[idx] * 2.0 * math.pi
-        z = np.exp(1j * phases)
-        return round(float(abs(z.mean())), 4)
+        return round(float(abs(np.exp(1j * self.theta[idx]).mean())), 4)
 
     def get_mean_frequency(self, group: str = "all") -> float:
-        if group == "arrhythmic":
-            return self.get_ectopic_freq()
-        return self.get_pacemaker_freq()
+        return self.get_ectopic_freq() if group == "arrhythmic" else self.get_pacemaker_freq()
 
     def get_displacement_stats(self) -> tuple[float, float]:
-        """Return (mean_displacement_um, max_displacement_um) across the tissue mesh."""
-        mag = np.hypot(self._ux_pde, self._uy_pde)
+        """Mean and maximum displacement of the layer (um)."""
+        ux, uy = self._solve_sheet()[0][:2]
+        mag = np.hypot(ux, uy)
         return float(mag.mean()), float(mag.max())
 
     def get_mean_sarcomere_length(self) -> float:
-        """Return instantaneous tissue-mean sarcomere length (um), reflecting systolic shortening."""
-        base_len = float(np.mean(self._cell_sarc_period))
-        sarc_mult = np.clip(1.0 - 0.14 * self._tension_pde + 0.16 * self._eps_par_pde, 0.78, 1.12)
-        return round(base_len * float(sarc_mult.mean()), 4)
+        """Current mean sarcomere length (um) over the contractile part of the layer."""
+        self._solve_sheet()
+        base = float(self._tissue["cells"]["sarcomere"][self._is_myocyte].mean())
+        return round(base * (1.0 + self._sheet.fibre_strain()), 4)
 
     def get_ground_truth(self) -> dict:
         mean_disp, max_disp = self.get_displacement_stats()
-        total_fires = self._pm_fire_count + self._ec_fire_count + self._slm_fire_count
-        slm_cap = (self._slm_fire_count / total_fires) if total_fires > 0 else 0.0
+        c = self._clock
+        fires = c[phys.N_PM] + c[phys.N_EC] + c[phys.N_LT]
         gt = {
             "n_cells": self.n_cells,
+            "n_cardiomyocytes": int(self._is_myocyte.sum()),
             "order_parameter": self.get_order_parameter(),
             "normal_R": self.get_group_order("normal"),
             "arrhythmic_R": self.get_group_order("arrhythmic"),
@@ -1042,15 +817,15 @@ class CardioSim(SimBase):
             "n_arrhythmic": int(self._is_arrhythmic.sum()),
             "mean_calcium": self.get_mean_calcium(),
             "active_fraction": self.get_active_fraction(),
-            "mean_active_tension": round(float(self._tension_pde.mean()), 4),
+            "mean_active_tension": round(float(self._state[self._is_myocyte, phys.FORCE].mean()), 4),
             "mean_displacement_um": round(mean_disp, 4),
             "max_displacement_um": round(max_disp, 4),
             "mean_sarcomere_length_um": self.get_mean_sarcomere_length(),
             "ec_coupling": round(float(self._ec_coupling), 3),
-            "slm_active": bool(self._stim_mask_pde is not None),
-            "slm_capture_fraction": round(float(slm_cap), 3),
-            "pacemaker_position_pde": self._pacemaker_main,
-            "ectopic_position_pde": self._ectopic_center,
+            "slm_active": bool(self._light.any()),
+            "slm_capture_fraction": round(float(c[phys.N_LT] / fires), 3) if fires else 0.0,
+            "pacemaker_position_um": self._pacemaker_position,
+            "ectopic_position_um": self._ectopic_position,
             "time": round(self._time, 2),
             "conduction_Du": round(self.Du, 2),
         }
