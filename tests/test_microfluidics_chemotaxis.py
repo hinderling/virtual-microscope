@@ -221,23 +221,24 @@ def test_cells_chemotactically_migrate_toward_chemoattractant():
 
 def test_pump_flip_steers_cell_population_upward():
     """Raising PumpBottom relative to PumpTop shifts the stream up and shifts cell distribution up."""
-    sim_up = create_sim(n_cells=36, channel_width=152, pump_top="Slow", pump_bottom="Fast", seed=99)
-    sim_dn = create_sim(n_cells=36, channel_width=152, pump_top="Fast", pump_bottom="Slow", seed=99)
-
-    for _ in range(90):
-        sim_up.step(1.0)
-        sim_dn.step(1.0)
-
-    y_up = sim_up._cell_y[sim_up._cell_attached]
-    y_dn = sim_dn._cell_y[sim_dn._cell_attached]
-    mean_y_up, mean_y_dn = float(y_up.mean()), float(y_dn.mean())
+    # Some cells have only just landed and have not steered yet: average over three chips
+    mean_y, n_upper = {}, {}
+    for top, bottom in (("Slow", "Fast"), ("Fast", "Slow")):
+        ys = []
+        for seed in (99, 1, 2):
+            sim = create_sim(n_cells=36, channel_width=152, pump_top=top, pump_bottom=bottom, seed=seed)
+            for _ in range(90):
+                sim.step(1.0)
+            ys.append(sim._cell_y[sim._cell_attached])
+        mean_y[top] = float(np.mean([y.mean() for y in ys]))
+        n_upper[top] = float(np.mean([np.sum(y < 280.0) for y in ys]))
+    mean_y_up, mean_y_dn = mean_y["Slow"], mean_y["Fast"]
     assert mean_y_up < mean_y_dn - 12.0, (
         f"Pump ratio flip did not steer cell population vertically: "
         f"Slow/Fast mean_y={mean_y_up:.1f} vs Fast/Slow mean_y={mean_y_dn:.1f}"
     )
     # Upper/mid chamber occupancy (y < 280) must be markedly higher when PumpBottom expands upward
-    n_upper_up = int(np.sum(y_up < 280.0))
-    n_upper_dn = int(np.sum(y_dn < 280.0))
+    n_upper_up, n_upper_dn = n_upper["Slow"], n_upper["Fast"]
     assert n_upper_up >= n_upper_dn + 5, (
         f"Expected markedly more cells at y<280 under Slow/Fast ({n_upper_up}) than Fast/Slow ({n_upper_dn})"
     )

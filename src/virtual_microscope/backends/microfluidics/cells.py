@@ -392,13 +392,13 @@ def _travel(s, env, i, h, shove, rng):
     lift = 0.9 * max(0.0, speed / 62.0 - 1.0) * (1.0 - s.spread[i])
     # A cell that rolls into another one climbs over it
     climb = min(7.0, 3.5 * math.hypot(shove[0], shove[1])) if s.arrested[i] < 0.5 else 0.0
-    s.height[i] = max(0.0, s.height[i] + h * loose * (lift + climb - 1.15))
+    s.height[i] = max(0.0, s.height[i] + h * loose * (lift + climb - 1.6))
 
     coated = x > env.x_lo + 14.0
     if s.arrested[i] < 0.5:
         s.grip[i] *= math.exp(-h / 0.8)
         s.spread[i] *= math.exp(-h / 1.6)
-        rate = 0.42 / (1.0 + (speed / 52.0) ** 4)
+        rate = 0.75 / (1.0 + (speed / 52.0) ** 4)
         if near > 0.7 and coated and s.spread[i] < 0.35 and rng.random() < h * rate:
             s.arrested[i] = 1.0
             s.next_pod[i] = 2.0
@@ -711,7 +711,10 @@ def _move_membrane(s, env, i, h, motility, vn, nrm_x, nrm_y, fx, fy, press_x, pr
         # Membrane that does not protrude sits on adhesions: it stays where it is under a
         # weak pull and peels off under a strong one. This is what makes a cell crawl out of
         # its own outline instead of gliding over the glass as a whole.
+        # A long thin tail has few adhesions left and slips.
+        far = math.hypot(px[k] - cx, py[k] - cy) / r_eq
         hold = HOLD_SPEED * spread * s.grip[i] * max(0.0, 1.0 - 2.0 * s.push[i, k])
+        hold /= 1.0 + (far / 1.45) ** 6
         v *= abs(v) / (abs(v) + hold + 1e-9)
         x = px[k] + h * v * nrm_x[k]
         y = py[k] + h * v * nrm_y[k]
