@@ -622,7 +622,7 @@ def make_dirt(cells, lab, depth, world, rng):
     """Dead cells (a shrunken body with blebs) and fragments resting on the layer."""
     area = (world / 512.0) ** 2
     rows = []
-    n_dead = max(1, int(rng.poisson(6.0 * area)))
+    n_dead = max(1, int(rng.poisson(3.5 * area)))
     w = (np.exp(-depth / 1.2) + 0.04) * np.exp(0.9 * periodic_noise(lab.shape[0], 60.0, rng))
     x, y, _, _ = _scatter(w, n_dead, world, rng)
     for k in range(n_dead):

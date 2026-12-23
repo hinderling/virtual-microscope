@@ -2,10 +2,12 @@
 
 BACKEND_INFO = {
     "description": (
-        "Mechanically coupled beating human iPSC-derived cardiomyocyte syncytium "
-        "with anisotropic Aliev-Panfilov cardiac wave propagation, live 2D viscoelastic "
-        "tissue contraction & Z-disc sarcomere shortening, GCaMP6f Ca2+ transients, "
-        "discrete Cx43 intercalated discs, SLM optical pacing, Temperature Q10, and Perfusion pharmacology."
+        "Confluent human iPSC-derived cardiomyocyte culture, beating in real time: every cell "
+        "is its own excitable unit, coupled to the neighbours it actually touches, so waves "
+        "start at a pacemaker cell and spread across the dish cell by cell. Each myocyte pulls "
+        "along its own axis and the whole elastic sheet deforms, dragging quiet neighbours, "
+        "stromal cells and debris with it. GCaMP6f calcium, Cx43-mScarlet3 gap junctions and "
+        "true Zernike phase contrast, with optical pacing, Q10 temperature and perfusion."
     ),
     "channels": ["phase-contrast", "GCaMP", "cell-junctions"],
     "continuous": True,
@@ -14,32 +16,36 @@ BACKEND_INFO = {
     "modality": "Phase-contrast + epifluorescence",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "Observe a mechanically coupled beating monolayer of elongated, branching "
-        "iPSC-derived cardiomyocytes. Phase-contrast (and DIC/Brightfield/Darkfield via "
-        "OpticalPathField) reveals swirling myofibrillar streams, crisp transverse Z-disc "
-        "striations that visibly shorten during systole, oval/binucleate nuclei with dark "
-        "nucleoli, and propagating elastic contraction waves pulling adjacent cells. "
-        "GCaMP6f tracks smooth anisotropic Ca2+ waves with oval nuclear exclusions, while "
-        "cell-junctions resolves discrete punctate Cx43 intercalated disc plaques. "
-        "Use SLM to optically pace and capture arrhythmic ectopic foci, Perfusion to deliver "
-        "isoproterenol (Drug: +rate/+inotropy) or blebbistatin (Drug_B: uncouples mechanical "
-        "contraction while Ca2+ keeps firing) with reversible Wash/Off recovery, Temperature "
-        "for Q10 ≈ 2.0 chronotropy, and ZStage for fine axial focus sectioning."
+        "Time runs in seconds: at the default 1 Hz the layer beats once a second and a wave "
+        "needs about a quarter of a second to cross the 10x field. Phase-contrast (and "
+        "DIC/Brightfield/Darkfield on a modular rig) shows myofibril bundles with Z-line "
+        "striation that shortens in systole, oval and binucleate nuclei with nucleoli, flat "
+        "stromal cells wedged between the myocytes, gaps in the layer, and dead cells and "
+        "debris that ride along with every beat. GCaMP6f shows the wave arrive cell by cell "
+        "with a fast rise and a slow decay, spontaneous local release in leaky cells between "
+        "beats, and the odd ectopic run; cell-junctions resolves the Cx43 plaques that carry "
+        "it. Watch for beat-to-beat variation and for a quiet cell that stays dark. "
+        "Use SLM to pace optically (lit myocytes fire at 1.7 Hz and capture the dish), "
+        "Perfusion for isoproterenol (Drug: faster, stronger), blebbistatin (Drug_B: the "
+        "twitch stops while calcium keeps cycling), verapamil, lidocaine (slower conduction) "
+        "or caffeine, with reversible Wash/Off and Fix; Temperature for Q10 ≈ 2 chronotropy "
+        "(the medium takes a few seconds to follow); ZStage to focus through the layer."
     ),
     "device_effects": {
-        "SLM": "Optogenetically depolarizes illuminated excitable cells, launching waves that capture and override arrhythmia",
-        "Temperature": "Beat frequency and conduction kinetics scale with temperature (Q10 ≈ 2.0 around 37°C)",
+        "SLM": "Lit myocytes become a 1.7 Hz pacemaker and launch waves that capture the dish",
+        "Temperature": "Beat rate and kinetics follow the set temperature (Q10 ≈ 2 around 37°C), with a few seconds of lag",
         "Perfusion": (
-            "Drug: isoproterenol (+50% rate, +inotropy); "
-            "Drug_B: blebbistatin (uncouples mechanical twitch while Ca2+ waves continue); "
-            "Wash/Off: reversible washout; Fix: freezes live tissue"
+            "Drug: isoproterenol (+50% rate, +inotropy, leakier stores); "
+            "Drug_B: blebbistatin (the twitch stops, the calcium transient does not); "
+            "also verapamil, lidocaine and caffeine; "
+            "Wash/Off: reversible washout; Fix: the layer stops moving over about a second"
         ),
-        "ZStage": "Fine axial sectioning across basal myofibrils, mid-plane nuclei/sarcomeres, and apical granules",
+        "ZStage": "Focus through the layer: substrate-level myofibrils, nuclei, and granules and debris above",
     },
     "key_parameters": {
-        "n_cells": "Number of cardiomyocytes (default 300)",
-        "normal_freq": "Primary pacemaker frequency in Hz (default 1.0)",
-        "arrhythmia_fraction": "Fraction of cells near ectopic focus; 0 disables ectopic firing (default 0.12)",
+        "n_cells": "Number of cells in the dish, myocytes and stroma together (default 300)",
+        "normal_freq": "Pacemaker rate in Hz, i.e. beats per second (default 1.0)",
+        "arrhythmia_fraction": "Size of the ectopic focus; 0 disables ectopic firing (default 0.12)",
     },
 }
 
