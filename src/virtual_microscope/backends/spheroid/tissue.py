@@ -434,7 +434,8 @@ class Tissue:
         isdead = self.dead >= 0.0
         coh = np.where(isdead, 1.0 - 0.6 * smooth(self.dead / 15.0), 1.0)
         away = np.where(free, smooth(self.det / 6.0), 0.0)   # letting go takes a few seconds
-        coh = coh * (1.0 - away)
+        # Dead cells stay sticky (free DNA): they hang on to the spheroid and to each other
+        coh = coh * (1.0 - away * np.where(isdead, 0.35, 0.75))
         w = np.where(self.ts < T_SEP, 0.5 + 0.5 * smooth(self.ts / T_SEP), 1.0)
         # Nascent sisters are pushed apart by the spindle; afterwards they are ordinary neighbours
         paired = (self.sis >= 0) & (self.ts < T_SEP + T_CUT)
@@ -477,7 +478,7 @@ class Tissue:
         if flow:
             v += self._turnover_flow(h, r, rho)
         if free.any():
-            v[free] += self._drift(self.pos[free], self.det[free], unit[free], activity)
+            v[free] += self._drift(self.pos[free], self.det[free], unit[free], self.seed[free], self.mot[free])
         speed = np.linalg.norm(v, axis=1)
         limit = 3.0
         v *= (limit / np.maximum(speed, limit))[:, None]
@@ -504,11 +505,13 @@ class Tissue:
         speed[self.det >= 0.0] = 0.0
         return self.pos * (speed / np.maximum(rho, 1e-6))[:, None]
 
-    def _drift(self, p, age, unit, activity) -> np.ndarray:
+    def _drift(self, p, age, unit, seed, wander) -> np.ndarray:
         """Loose cells leave the surface, follow slow convection and sink."""
-        v = 0.55 * (smooth(age / 6.0) * np.exp(-age / 12.0))[:, None] * unit
-        v += self._convection(p) * smooth(age / 12.0)[:, None]
-        v[:, 2] -= 0.10 * smooth(age / 12.0)
+        own = (seed % 997) / 997.0
+        push = (0.12 + 0.75 * own ** 2) * smooth(age / 6.0) * np.exp(-age / (8.0 + 14.0 * own))
+        v = push[:, None] * unit
+        v += (self._convection(p) + 0.05 * wander) * smooth(age / 12.0)[:, None]
+        v[:, 2] -= (0.06 + 0.12 * ((seed % 991) / 991.0)) * smooth(age / 12.0)
         gap = p[:, 2] - self.floor(np.hypot(p[:, 0], p[:, 1]))
         slow = smooth(gap / 9.0)
         v[:, :2] *= (0.12 + 0.88 * slow)[:, None]
@@ -627,7 +630,7 @@ class Tissue:
         # Dead cells at the surface let go; a few live ones bud off as well
         ready = ~free & (self.dead > 9.0) & (self.expo > 0.30)
         u = rng.random(n)
-        leave = ready & (u < 1.0 - math.exp(-h * 0.06))
+        leave = ready & (u < 1.0 - math.exp(-h * 0.035))
         budding = ~free & alive & calm & (self.expo > 0.6) & (self.depth < 8.0) & (self.n_free() < 90)
         leave |= budding & (u < 1.0 - math.exp(-h * BUD_RATE))
         if leave.any():

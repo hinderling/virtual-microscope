@@ -384,7 +384,7 @@ def splat_refractile(img, x0, y0, px, cx, cy, dz, r, amp, absb, seedoff, rough, 
         ab = absb[c] * rc * rc / (rc * rc + 2.0 * s * s)
         if g < 0.004 and ab < 0.004:
             continue
-        L = 1.35 * ring + 3.6 * wd
+        L = 1.5 * ring + 3.6 * wd
         u0 = max(0, int((cx[c] - L - x0) / px))
         u1 = min(w, int((cx[c] + L - x0) / px) + 2)
         v0 = max(0, int((cy[c] - L - y0) / px))
@@ -396,6 +396,10 @@ def splat_refractile(img, x0, y0, px, cx, cy, dz, r, amp, absb, seedoff, rough, 
         f = 2.0 / max(rc, 0.7)
         det = 1.0 / (1.0 + (tan * far / (0.35 * rc + 0.3)) ** 2)      # internal detail fades first
         iw = 1.0 / wd
+        # Rarely a perfect ball: oval, lumpy, with a granular inside once it has died
+        stretch = 1.6 * rough[c] * rc / ring
+        ca, sa = math.cos(5.0 * o), math.sin(5.0 * o)
+        gr = 0.6 + 5.0 * rough[c]
         for v in range(v0, v1):
             y = y0 + v * px - cy[c]
             for u in range(u0, u1):
@@ -404,15 +408,17 @@ def splat_refractile(img, x0, y0, px, cx, cy, dz, r, amp, absb, seedoff, rough, 
                 if d2 > L * L:
                     continue
                 n = _tri(tex, 1, x * f + o, y * f + 1.7 * o, 0.05 * t + o)
-                e = (math.sqrt(d2) - ring * (1.0 + rough[c] * n)) * iw
+                along = (ca * x + sa * y) ** 2
+                e = (math.sqrt(d2 + stretch * (along - 0.5 * d2)) - ring * (1.0 + rough[c] * n)) * iw
+                lit = 1.0 + 0.30 * (0.8 * x - 0.6 * y) / L + 0.8 * rough[c] * n     # the lamp is never centred perfectly
                 q = e * e
                 rim = 1.0 / (1.0 + 0.5 * q * (1.0 + 0.5 * q))
                 q = (e - 2.2) ** 2
                 halo = 1.0 / (1.0 + 0.4 * q * (1.0 + 0.4 * q))
                 core = _cdf(-e - 0.8)
-                val = -(0.66 - 0.30 * side) * rim + (0.24 + 0.16 * side) * halo + (0.20 - 0.40 * side) * core
+                val = -(0.66 - 0.30 * side) * rim * lit + (0.24 + 0.16 * side) * halo * (2.0 - lit) + (0.20 - 0.40 * side) * core
                 if det > 0.05:
-                    val += det * core * (0.20 * n - 0.32 * max(0.0, _tri(tex, 0, x * 1.3 + o, y * 1.3 - o, o + 0.03 * t) - 0.3))
+                    val += det * core * gr * (0.22 * n - 0.34 * max(0.0, _tri(tex, 0, x * 1.9 + o, y * 1.9 - o, o + 0.04 * t) - 0.2))
                 img[v, u] += g * val - ab * _cdf(-e)
 
 
