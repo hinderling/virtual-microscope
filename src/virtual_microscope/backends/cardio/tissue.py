@@ -7,8 +7,8 @@ Everything that exists while the culture is relaxed is laid out here once:
   cells that sit in clusters between them.  Every cell is a short chain of soft nodes;
   the territories are the additively weighted Voronoi partition of all nodes, relaxed
   until the cells fill the dish.  Neighbours therefore always share one border and wrap
-  around each other.  A few holes stay open; their rims are scalloped, because a
-  spread cell spans concave arcs between its adhesions.
+  around each other.  A few small holes stay open where the cells around them do not
+  quite meet; thin lamellae reach in from the rim.
 * **Organelles** — mitochondria, lipid droplets, nucleoli: individual objects at their
   own height, so that they can jiggle and go out of focus one by one.
 * **Gap-junction plaques** on the borders between cardiomyocytes, denser at cell ends.
@@ -100,7 +100,9 @@ def raster_territories(nx, ny, nr, n_cells, hole_x, hole_y, hole_r, warp_x, warp
                     dy = yw + warp_y[i, j]
                     v = math.sqrt(dx * dx + dy * dy) - r
                     if c < 0:
-                        v *= 3.0        # nobody can creep into a hole
+                        # A flat funnel: the cells around a hole shape it.  They bulge into it
+                        # and it runs out into the clefts between them.
+                        v = 0.7 * (v + r) - 1.3 * r
                     if l1[i, j] == lab:
                         if v < b1[i, j]:
                             b1[i, j] = v
@@ -228,13 +230,13 @@ def layout_cells(n_cells: int, world: float, rng: np.random.Generator) -> dict:
     taper = np.clip(rng.normal(0.45, 0.28, (n_cells, 2)), 0.0, 0.92)
     taper[~is_cm] = np.clip(taper[~is_cm] + 0.2, 0.0, 0.95)
 
-    # Holes in the layer: each a few overlapping discs, hence a scalloped rim
+    # Holes in the layer, one or two seeds each; the cells around them give them their shape
     holes = []
     for _ in range(max(1, int(round(6 * (world / 512.0) ** 2)))):
         hx, hy = rng.uniform(0.0, world, 2)
         ang = _sample_grid(director, np.array([hx]), np.array([hy]), world)[0]
-        size = rng.uniform(8.0, 15.0)
-        for s in range(rng.integers(2, 5)):
+        size = rng.uniform(6.0, 12.0)
+        for s in range(rng.integers(1, 3)):
             holes.append((hx + s * size * 1.25 * math.cos(ang) + rng.normal(0, 2.5),
                           hy + s * size * 1.25 * math.sin(ang) + rng.normal(0, 2.5),
                           size * rng.uniform(0.55, 1.1)))

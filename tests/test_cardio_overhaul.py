@@ -520,36 +520,46 @@ def _striation_period(img, mask, theta, px_um, lo=1.4, hi=2.8):
     return 1.0 / ((k + sub) * freq[1]), b / np.median(spec[wide])
 
 
-def test_a_mature_cell_is_striated_at_40x_and_the_striation_shortens_in_the_beat():
-    """Myofibrils of a mature cell show up as rows that close up as the cell contracts."""
+def test_mature_cells_are_striated_at_40x_and_the_striation_shortens_in_the_beat():
+    """Myofibrils of mature cells show up as rows that close up as the layer contracts.
+
+    A single cell can be stretched by stronger neighbours, so the most mature ones are judged together.
+    """
     core, sim = setup_cardio(seed=42)
     _stop_live_engine()
     sim.auto_step = False
     cells = sim._tissue["cells"]
-    pick = int(np.argmax(np.where(cells["kind"] == 0, cells["fibrils"] * np.sqrt(cells["area"]), 0.0)))
-    core.setXYPosition(float(cells["cx"][pick] - 256.0), float(cells["cy"][pick] - 256.0))
-    core.waitForDevice(core.getXYStageDevice())
     core.setProperty("Objective", "Label", "40x")       # 0.25 um per pixel
     core.setConfig("Channel", "phase-contrast")
     sim.step(0.4)
-    _diastole(sim)
-    core.snapImage()
-    rest = np.asarray(core.getImage())
-    slack, sharp = _striation_period(rest, sim.get_label_image() == pick + 1, cells["theta"][pick], 0.25)
+    spacing, clear, change = [], [], []
+    for pick in np.argsort(np.where(cells["kind"] == 0, -cells["fibrils"] * np.sqrt(cells["area"]), 0.0))[:7]:
+        core.setXYPosition(float(cells["cx"][pick] - 256.0), float(cells["cy"][pick] - 256.0))
+        core.waitForDevice(core.getXYStageDevice())
+
+        def measure():
+            core.snapImage()
+            return _striation_period(np.asarray(core.getImage()), sim.get_label_image() == pick + 1, cells["theta"][pick], 0.25)
+
+        _diastole(sim)
+        slack, sharp = measure()
+        peak, short = -1.0, None
+        for _ in range(120):
+            sim.step(0.01)
+            moved = sim.get_ground_truth()["max_displacement_um"]
+            if moved > peak:
+                peak, short = moved, measure()
+        spacing.append(slack)
+        clear.append(sharp)
+        if short[1] > 2.5:                              # still resolved while it moves
+            change.append(short[0] / slack)
     # Sarcomeres of a relaxed hiPSC-CM sit near 1.8-2.0 um and the rows are the strongest
     # periodic feature of the cell, not one bump among many.
-    assert 1.6 < slack < 2.4, f"relaxed striation spacing is {slack:.2f} um"
-    assert sharp > 2.5, f"the striation hardly stands out (peak {sharp:.1f} x the median)"
-    peak, shot, mask = -1.0, None, None
-    for _ in range(120):
-        sim.step(0.01)
-        if sim.get_ground_truth()["max_displacement_um"] > peak:
-            peak = sim.get_ground_truth()["max_displacement_um"]
-            core.snapImage()
-            shot, mask = np.asarray(core.getImage()), sim.get_label_image() == pick + 1
-    short, _ = _striation_period(shot, mask, cells["theta"][pick], 0.25)
-    assert short < 0.97 * slack, f"striation spacing {slack:.2f} -> {short:.2f} um does not shorten"
-    assert short > 0.70 * slack, f"striation spacing collapses from {slack:.2f} to {short:.2f} um"
+    assert 1.7 < np.median(spacing) < 2.1, f"relaxed striation spacing is {np.median(spacing):.2f} um"
+    assert min(clear) > 2.5, f"the striation hardly stands out (peak {min(clear):.1f} x the median)"
+    assert len(change) >= 5
+    assert np.median(change) < 0.975 and min(change) < 0.95, f"striation spacing does not shorten: {np.round(change, 3)}"
+    assert min(change) > 0.70, f"striation spacing collapses: {np.round(change, 3)}"
 
 
 def test_stromal_cells_are_quieter_than_myocytes_in_phase():

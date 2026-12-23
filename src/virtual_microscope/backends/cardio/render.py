@@ -145,7 +145,9 @@ def paint_layer(i0, i1, x0, y0, px, world, band, fine, lab, dep, nuc, cells, til
             if c == BARE:
                 g = _tile(tile1, 3 * x * unit, 3 * y * unit)
                 g2 = _tile(tile2, 7 * x * unit, 7 * y * unit)
-                opd[i, j] = 0.05 * g + 0.10 * _ramp(g2, 1.1, 2.4)
+                # Neighbours reach in with ragged, very thin lamellae, so the rim is no hard step
+                reach = 5.0 + 3.0 * _tile(tile2, 2 * x * unit, 2 * y * unit)
+                opd[i, j] = 0.05 * g + 0.16 * _ramp(g2, 0.9, 2.2) + 0.42 * math.exp(-(d / max(reach, 1.5)) ** 2)
                 dye[i, j] = 0.0
                 axial[i, j] = 0.0
                 continue
