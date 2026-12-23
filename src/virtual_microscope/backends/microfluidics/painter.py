@@ -151,7 +151,9 @@ def _paint_cell(
             n = min(1.0, max(0.0, (nuc[j, i] - 0.26) / 0.36))
             n = n * n * (3.0 - 2.0 * n) * m
             e = min(1.0, max(0.0, 2.0 * inner[j, i] - 1.0))
-            bulk = body[j, i] * (0.25 + 0.75 * e)
+            # The body rises steeply from the thin lamella
+            up = min(1.0, max(0.0, (body[j, i] - 0.25) / 1.7))
+            bulk = body[j, i] * up * up * (3.0 - 2.0 * up) * (0.25 + 0.75 * e)
             solid = min(1.0, bulk / 1.6)
             hh = sheet * (1.0 + 0.16 * tex) + bulk
             thick[j, i] = m * hh
@@ -358,7 +360,7 @@ class CellPainter:
         thick, phase, nuc, dye = (np.empty((h, w), np.float32) for _ in range(4))
         nl = int(s.n_lobes[i])
         churn = 0.45 * time + 2.4 * i
-        bead_r = 0.50 * s.equiv_r[i]
+        bead_r = 0.45 * s.equiv_r[i]
         bead_h = 3.0 * cells.volume[i] / (s.beads.shape[1] * math.pi * bead_r**2)
         flat = float(s.spread[i])
         _paint_cell(

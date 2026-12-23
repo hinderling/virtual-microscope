@@ -344,6 +344,11 @@ class MicrofluidicsSim(SimBase):
     def _cell_alive(self) -> np.ndarray:
         return self.cells.alive
 
+    @property
+    def _cell_attached(self) -> np.ndarray:
+        """True for cells on the glass; the others float, roll or are not in the chip."""
+        return self.cells.attached
+
     # ── Viewport & Optical Helpers ───────────────────────────────────────────
 
     def _current_fov(self) -> tuple[float, float, float, int, int, float]:
@@ -484,13 +489,14 @@ class MicrofluidicsSim(SimBase):
         dy_sample = float(ys[1] - ys[0])
         grad_abs = np.abs(np.gradient(cs, dy_sample))
 
+        on_glass = self._cell_attached
         positions = []
         alignments = []
         for i in range(self.n_cells):
             xi, yi = float(self._cell_x[i]), float(self._cell_y[i])
             c0, gx, gy = self.pde.sample_conc_and_gradient(xi, yi, span=float(self._cell_radius[i]))
             gmag = math.hypot(gx, gy)
-            if gmag > 1e-4:
+            if gmag > 1e-4 and on_glass[i]:
                 align = (math.cos(self._cell_theta[i]) * gx + math.sin(self._cell_theta[i]) * gy) / gmag
                 alignments.append(float(align))
             positions.append({
@@ -502,7 +508,14 @@ class MicrofluidicsSim(SimBase):
                 "local_conc": round(float(c0), 3),
                 "grad_y": round(float(gy), 5),
                 "alive": bool(self._cell_alive[i]),
+                # Cells come and go with the medium: those not on the glass float above it
+                # or roll; those not in the chip are waiting upstream and are not visible
+                "attached": bool(on_glass[i]),
+                "in_chip": bool(self.cells.present[i]),
+                "height_um": round(float(self.cells.state.height[i]), 2),
+                "internalised_dye": round(float(self.cells.state.dye[i]), 3),
             })
+        p = self.particles
 
         return {
             "n_cells": self.n_cells,
@@ -515,10 +528,18 @@ class MicrofluidicsSim(SimBase):
             "interface_y_mid": round(interface_y, 2),
             "max_vertical_gradient": round(float(grad_abs.max()), 5),
             "mean_vertical_gradient": round(float(grad_abs.mean()), 5),
-            "mean_cell_y": round(float(self._cell_y.mean()), 2),
+            "mean_cell_y": round(float(self._cell_y[on_glass].mean()) if on_glass.any() else 0.0, 2),
+            "n_attached": int(on_glass.sum()),
             "mean_chemotactic_alignment": round(float(np.mean(alignments)) if alignments else 0.0, 3),
             "time": round(float(self.time), 2),
             "cell_positions": positions,
+            # Other bodies a segmentation will meet: red cells have no nucleus, the remains
+            # of dead cells show condensed fragments in DAPI
+            "red_cells": [
+                {"x": round(float(p.red_x[k]), 2), "y": round(float(p.red_y[k]), 2),
+                 "height_um": round(float(p.red_z[k]), 2)} for k in p.red_present()
+            ],
+            "dead_cells": [{"x": round(r["x"], 2), "y": round(r["y"], 2)} for r in p.remains],
         }
 
     def enable_photobleaching(self, rate: float = 0.001) -> None:

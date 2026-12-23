@@ -56,6 +56,7 @@ N_FOLDS, FOLD_PTS = 5, 9   # membrane ruffles behind the leading edge
 N_FIBRES = 4          # retraction fibres per cell
 N_LITTER = 240        # membrane remnants left on the glass
 WALL_GAP = 3.2        # the leaning wall keeps membranes off its foot (world px)
+HOLD_SPEED = 1.2      # µm/s; adhesions slow any retreat that is not much faster
 SUBSTEP_S = 0.1       # internal time step; larger ``dt`` are split into these
 
 ATTACHED, ADRIFT, AWAY = 0, 1, 2
@@ -322,7 +323,7 @@ def _wait_outside(s, env, i, h, rng):
 
 
 @njit(cache=True, nogil=True)
-def _travel(s, env, i, h, shove, wall_push, rng):
+def _travel(s, env, i, h, shove, rng):
     """Drift, sinking, rolling and arrest of a cell that is not (yet) held by the glass."""
     x = s.centre[i, 0]
     y = s.centre[i, 1]
@@ -345,9 +346,22 @@ def _travel(s, env, i, h, shove, wall_push, rng):
     vx = s.velocity[i, 0]
     vy = s.velocity[i, 1]
     loose = 1.0 - s.grip[i]
-    dx = h * (vx + loose * (shove[0] + wall_push[0]))
-    dy = h * (vy + loose * (shove[1] + wall_push[1]))
-    _translate(s, i, dx, dy)
+    # In fast flow a cell covers many microns per step: go in short steps, slide along walls
+    steps = 1 + int(h * math.hypot(vx, vy) / 0.8)
+    dx = h * (vx + loose * shove[0]) / steps
+    dy = h * (vy + loose * shove[1]) / steps
+    x1 = x
+    y1 = y
+    for _ in range(steps):
+        x1 += dx
+        y1 += dy
+        d, wx, wy = _wall(env, x1, y1)
+        gap = r + WALL_GAP + 0.3 - d
+        if gap > 0.0 and x1 > 0.0:
+            f = min(gap, 0.9)
+            x1 += f * wx
+            y1 += f * wy
+    _translate(s, i, x1 - x, y1 - y)
 
     # Rolling: the interior turns about the axis across the path
     v = math.sqrt(vx * vx + vy * vy)
@@ -376,7 +390,9 @@ def _travel(s, env, i, h, shove, wall_push, rng):
 
     # Sinking; strong flow lifts a cell that has let go
     lift = 0.9 * max(0.0, speed / 62.0 - 1.0) * (1.0 - s.spread[i])
-    s.height[i] = max(0.0, s.height[i] + h * loose * (lift - 1.15))
+    # A cell that rolls into another one climbs over it
+    climb = min(7.0, 3.5 * math.hypot(shove[0], shove[1])) if s.arrested[i] < 0.5 else 0.0
+    s.height[i] = max(0.0, s.height[i] + h * loose * (lift + climb - 1.15))
 
     coated = x > env.x_lo + 14.0
     if s.arrested[i] < 0.5:
@@ -609,7 +625,7 @@ def _move_membrane(s, env, i, h, motility, vn, nrm_x, nrm_y, fx, fy, press_x, pr
     uf = bilinear_fluid(env.u, env.fluid, cx / env.grid_dx - 0.5, cy / env.grid_dx - 0.5, 0.0)
     vf = bilinear_fluid(env.v, env.fluid, cx / env.grid_dx - 0.5, cy / env.grid_dx - 0.5, 0.0)
     tension = (0.55 + 0.75 * (1.0 - act)) * spread + 1.1 * (1.0 - spread)
-    tension = min(tension, 0.42 * ds * ds / h)
+    tension = min(tension, 0.30 * ds * ds / h)
     ball = (1.0 - spread) ** 2
 
     pull_w = np.empty(m)
@@ -632,8 +648,12 @@ def _move_membrane(s, env, i, h, motility, vn, nrm_x, nrm_y, fx, fy, press_x, pr
         lapy = py[kp] + py[km] - 2.0 * py[k]
         curv = (lapx * nx + lapy * ny) / (ds * ds)
         v = vn[k] * (1.0 + 0.55 * rf) + tension * curv
-        # A process that no longer pushes is drawn in from its tip
-        v += spread * motility * 3.2 * min(0.0, curv + 0.20) * max(0.0, 1.0 - 2.0 * push)
+        # A process that no longer pushes is drawn in from its tip. Curvature is taken over
+        # ±3 nodes here: a strong pull on single nodes would make the contour zigzag.
+        a = (k + 3) % m
+        b = (k - 3) % m
+        bend = ((px[a] + px[b] - 2.0 * px[k]) * nx + (py[a] + py[b] - 2.0 * py[k]) * ny) / (9.0 * ds * ds)
+        v += spread * motility * 3.2 * min(0.0, bend + 0.20) * max(0.0, 1.0 - 2.0 * push)
         v += spread * motility * 0.12 * rf
         # Shear of the medium: presses on the upstream face, draws out the lee side
         v += 0.0042 * s.grip[i] * (uf * nx + vf * ny)
@@ -683,11 +703,16 @@ def _move_membrane(s, env, i, h, motility, vn, nrm_x, nrm_y, fx, fy, press_x, pr
 
     # Contraction returns the area the front gained; resting and round cells cover less
     want = math.pi * (spread * r_eq**2 * (0.76 + 0.24 * act) + (1.0 - spread) * s.round_r[i] ** 2)
-    excess = gained + (area - want) / 2.2
+    excess = gained + (area - want) / 1.3
     pull = excess / max(wsum, 1e-6)
     for k in range(m):
         v = vn[k] - (min(4.0, pull * pull_w[k]) if pull > 0.0 else excess / per)
         v = min(4.5, max(-4.5, v))
+        # Membrane that does not protrude sits on adhesions: it stays where it is under a
+        # weak pull and peels off under a strong one. This is what makes a cell crawl out of
+        # its own outline instead of gliding over the glass as a whole.
+        hold = HOLD_SPEED * spread * s.grip[i] * max(0.0, 1.0 - 2.0 * s.push[i, k])
+        v *= abs(v) / (abs(v) + hold + 1e-9)
         x = px[k] + h * v * nrm_x[k]
         y = py[k] + h * v * nrm_y[k]
         d, wx, wy = _wall(env, x, y)
@@ -870,7 +895,7 @@ def _interior(s, i, h, motility, vcx, vcy, nrm_x, nrm_y, rng):
         fx += 0.55 * motility * s.bead_v[i, b, 0]
         fy += 0.55 * motility * s.bead_v[i, b, 1]
         fz += 0.3 * motility * s.bead_v[i, b, 2]
-        g = h * min(1.0, 5.0 / (math.sqrt(fx * fx + fy * fy) + 1e-6))
+        g = h * min(1.0, 4.0 / (math.sqrt(fx * fx + fy * fy) + 1e-6))
         s.beads[i, b, 0] = x + 0.9 * vcx + g * fx
         s.beads[i, b, 1] = y + 0.9 * vcy + g * fy
         s.beads[i, b, 2] = z + h * fz
@@ -912,7 +937,7 @@ def _interior(s, i, h, motility, vcx, vcy, nrm_x, nrm_y, rng):
     for g in range(s.gran_off.shape[1]):
         for c in range(3):
             s.gran_v[i, g, c] = g_keep * s.gran_v[i, g, c] + g_kick * rng.normal(0.0, 1.0)
-            s.gran_off[i, g, c] += h * (2.1 * (0.35 + 0.65 * motility) * s.gran_v[i, g, c]
+            s.gran_off[i, g, c] += h * (1.9 * (0.35 + 0.65 * motility) * s.gran_v[i, g, c]
                                         - s.gran_off[i, g, c] / 1.3)
 
 
@@ -943,7 +968,7 @@ def _step_cells(s, env, n_sub, h, motility, chemo_gain, rng):
             press[0] = f * wx
             press[1] = f * wy
             if s.status[i] == ADRIFT:
-                _travel(s, env, i, h, shove[i], press, rng)
+                _travel(s, env, i, h, shove[i], rng)
             else:
                 _hold(s, env, i, h, rng)
             if s.centre[i, 0] > env.x_exit:
@@ -982,9 +1007,13 @@ def _step_cells(s, env, n_sub, h, motility, chemo_gain, rng):
                 kp = k + 1 if k + 1 < m else 0
                 per += math.hypot(s.nodes_x[i, kp] - s.nodes_x[i, k], s.nodes_y[i, kp] - s.nodes_y[i, k])
             vn = _actin(s, i, h, motility, per / m)
-            loose = s.grip[i]    # a drifting cell is moved as a whole, not dented
+            # A drifting cell is moved as a whole, it is hardly dented
+            held = 0.15 + 0.85 * s.grip[i]
+            for k in range(m):
+                fx[i, k] *= held
+                fy[i, k] *= held
             x, y = _move_membrane(s, env, i, h, motility, vn, nrm_x[i], nrm_y[i], fx[i], fy[i],
-                                  loose * press[0], loose * press[1], arc, rng)
+                                  s.grip[i] * press[0], s.grip[i] * press[1], arc, rng)
             vcx = x - s.centre[i, 0]
             vcy = y - s.centre[i, 1]
             s.centre[i, 0] = x
@@ -1045,7 +1074,7 @@ class AmoeboidCells:
         self.lobe_size = equiv_r[:, None] * rng.lognormal(math.log(0.27), 0.20, (n, MAX_LOBES)).clip(0.17, 0.36)
         self.lobe_shape = np.stack([rng.uniform(1.05, 1.55, (n, MAX_LOBES)),
                                     rng.uniform(-0.9, 0.9, (n, MAX_LOBES))], -1)
-        self.granule_size = rng.lognormal(math.log(0.21), 0.36, (n, N_GRANULES)).clip(0.11, 0.55)
+        self.granule_size = rng.lognormal(math.log(0.21), 0.44, (n, N_GRANULES)).clip(0.10, 0.62)
         self.granule_phase = (np.where(rng.random((n, N_GRANULES)) < 0.72, 1.0, -0.55)
                               * rng.uniform(0.35, 1.2, (n, N_GRANULES)))
         self.volume = 4.0 / 3.0 * np.pi * s.round_r**3 * rng.uniform(0.80, 0.95, n)
