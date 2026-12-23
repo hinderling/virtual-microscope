@@ -41,7 +41,7 @@ OPD_NET = 0.040          # branched network of the lamellipodium
 
 # Phalloidin brightness (grey levels before the camera curve)
 F_LAMELLA, F_BODY, F_MESH, F_COMB = 15.0, 60.0, 20.0, 60.0
-F_FIBRE, F_ANCHOR, F_NET, F_EDGE, F_CORTEX, F_STRAND, F_BALL = 330.0, 210.0, 190.0, 34.0, 210.0, 62.0, 95.0
+F_FIBRE, F_ANCHOR, F_NET, F_EDGE, F_CORTEX, F_STRAND, F_BALL = 330.0, 210.0, 250.0, 34.0, 210.0, 62.0, 95.0
 
 NET_ANGLE = 0.61         # branches lie at about +-35 degrees to the direction of growth
 N_DIR = 8                # filament directions for which the pattern is laid out
@@ -129,7 +129,7 @@ def _weave(tile, d, x, y, phase):
     a = d * math.pi / N_DIR
     c, s = math.cos(a), math.sin(a)
     k = tile.shape[0] / TILE_UM
-    n = _tile(tile, ((x * c + y * s) / 3.2 + 17.3 * d + 29.0 * phase) * k, ((y * c - x * s) / 0.50 + 41.7 * d + 13.0 * phase) * k)
+    n = _tile(tile, ((x * c + y * s) / 1.9 + 17.3 * d + 29.0 * phase) * k, ((y * c - x * s) / 0.36 + 41.7 * d + 13.0 * phase) * k)
     return max(n, 0.0)
 
 
@@ -209,15 +209,18 @@ def lamellipodium(img, x, y, net, flow, tile, rough, x0, y0, scale, weave):
                 if weave > 0.0:
                     mx, my = nx[i] * (1 - t) + nx[i + 1] * t, ny[i] * (1 - t) + ny[i + 1] * t
                     tone = 0.0
+                    # The mesh is no lattice: directions differ from place to place, and so does its density
+                    lean = 0.9 * _tile(rough, gx * tile_px * 0.8 + 50.0, gy * tile_px * 0.8)
+                    clump = _tile(tile, gx * tile_px * 0.8, gy * tile_px * 0.8)
                     for side in (-1.0, 1.0):
-                        d = (grow + side * NET_ANGLE) / math.pi * N_DIR
+                        d = (grow + side * NET_ANGLE) / math.pi * N_DIR + lean
                         d0 = math.floor(d)
                         fd = d - d0
                         for r in range(2):
                             X, Y = gx + mx * slide[r], gy + my * slide[r]
                             tone += share[r] * ((1 - fd) * _weave(tile, int(d0) % N_DIR, X, Y, phase[r])
                                                 + fd * _weave(tile, int(d0 + 1) % N_DIR, X, Y, phase[r]))
-                    v *= 1.0 + weave * (tone - 0.8)
+                    v *= max(1.0 + weave * (0.62 * (tone - 0.8) + 0.30 * clump), 0.2)
                 if v > img[j, k]:
                     img[j, k] = v
 
@@ -1203,7 +1206,7 @@ def _actin_patch(cu: K.Culture, v: CellView, blur, aggregates: float) -> np.ndar
         img *= 1.0 - np.float32(0.20 * (1.0 - ball)) * body
 
     # The branched network behind the leading edge, and the growing ends right at the membrane
-    img += F_NET * v.network(cu, 0.55)
+    img += F_NET * v.network(cu, 0.80)
     draw_edge(img, v.edge, v.ex, v.ey, *v.org, scale, c, ball, F_CORTEX)
     draw_ruffles(img, s.ruf[m], v.edge, v.ex, v.ey, scale, c, 120.0, 0.55, 0.30, 0.22)
     draw_fibres(img, s.fib[m], s.fnode[m], *v.org, scale, c, F_FIBRE, False)
