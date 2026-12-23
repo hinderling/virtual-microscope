@@ -103,8 +103,11 @@ class _Look:
         self.blebs[:, 2] *= self.blebs[:, 1]                       # as high as they are wide
         # what is left of it after apoptosis: direction, distance, radius (um); pieces of the nucleus
         n = N_REMAINS
-        self.remains = np.column_stack([rng.uniform(0, _TWO_PI, n), rng.beta(1.6, 1.3, n),
-                                        (0.45 + rng.gamma(1.1, 0.75, n)).clip(0.45, 3.4)])
+        big = np.arange(n) < 6
+        self.remains = np.column_stack([
+            rng.uniform(0, _TWO_PI) + np.arange(n) * 2.4 + rng.normal(0.0, 0.5, n),
+            np.where(big, rng.uniform(0.25, 0.85, n), rng.uniform(0.45, 1.0, n)),
+            np.where(big, rng.uniform(1.8, 3.7, n), (0.5 + rng.gamma(1.3, 0.65, n)).clip(0.5, 2.8))])
         k = int(rng.randint(3, N_FRAGMENT + 1))
         self.fragments = np.column_stack([rng.uniform(0, _TWO_PI, N_FRAGMENT), np.sqrt(rng.uniform(0.05, 1.0, N_FRAGMENT)),
                                           rng.uniform(0.7, 1.7, N_FRAGMENT) * (np.arange(N_FRAGMENT) < k)])
@@ -297,7 +300,7 @@ class CellRenderer:
         shape[:, ra.S_ELONG] = np.sqrt(1.0 + 0.22 * tr[:, cl.ELONG])
         shape[:, ra.S_SPREAD], shape[:, ra.S_ENVELOPE] = spread, envelope
         shape[:, ra.S_ROUND_R], shape[:, ra.S_SOFT] = 1.02 * form[:, life.F_ROUND], 0.7
-        shape[:, ra.S_AMOUNT] = np.where(dying, 1.0 - ease(clock, *life.T_CRUMBLE), 1.0)
+        shape[:, ra.S_AMOUNT] = np.where(dying, 1.0 - ease(clock, life.T_CRUMBLE[0] + 3.0, life.T_CRUMBLE[1]), 1.0)
         shape[:, ra.S_WEB] = stack("webby") * organs
         shape[:, ra.S_CLEAVE], shape[:, ra.S_SPINDLE] = form[:, life.F_CLEAVE], st[:, cl.SPINDLE]
         shape[:, ra.S_SEP], shape[:, ra.S_LOBE], shape[:, ra.S_NECK] = form[:, life.F_SEP], form[:, life.F_LOBE], form[:, life.F_NECK]
@@ -456,20 +459,20 @@ class CellRenderer:
 
     def _remains(self, g, t):
         """Apoptotic bodies: what a dead cell crumbles into and how it floats off."""
-        i = np.flatnonzero(g["dying"] & (g["clock"] > life.T_CRUMBLE[0]))
+        i = np.flatnonzero(g["dying"] & (g["clock"] > life.T_CRUMBLE[0] - 3.0))
         if not len(i):
             return None
         tab = np.array([g["looks"][k].remains for k in i])
         keys = g["keys"][i, None] + 7000 + 13 * np.arange(N_REMAINS)
         clock = g["clock"][i, None]
         up = ease(clock, *life.T_LIFT)
-        radius = 0.80 * g["r"][i].mean(axis=1)[:, None] * tab[..., 1] * (1.0 + 0.9 * up)
+        radius = 0.90 * g["r"][i].mean(axis=1)[:, None] * tab[..., 1] * (1.0 + 0.5 * up)
         pos = g["cen"][i, None] + radius[..., None] * np.stack([np.cos(tab[..., 0]), np.sin(tab[..., 0])], -1)
         pos = pos + jiggle(keys, t) * (0.6 + 2.5 * up)[..., None]
         pos = pos + np.array([g["looks"][k].drift for k in i])[:, None] * (up ** 1.5)[..., None]
         z = 34.0 * up + 1.2 * np.abs(wander(keys + 3, t, 20.0))
         sigma = np.hypot(0.55 * tab[..., 2], BLUR_PER_UM * z)
-        weight = ease(clock, *life.T_CRUMBLE) * (1.0 - ease(up, 0.75, 1.0)) * np.square(0.55 * tab[..., 2] / sigma)
+        weight = ease(clock, life.T_CRUMBLE[0] - 3.0, life.T_CRUMBLE[1] - 3.0) * (1.0 - ease(up, 0.75, 1.0)) * np.square(0.55 * tab[..., 2] / sigma)
         return i, pos, sigma, weight, tab[..., 2]
 
     def _draw_remains(self, img, g, t, origin, scale, amount):
@@ -496,7 +499,7 @@ class CellRenderer:
         cond, collapse, q = g["cond"], g["collapse"], g["segregated"]
         broken = np.where(g["dying"], ease(g["clock"], *life.T_FRAGMENT), 0.0)
         # DNA is conserved: the more compact, the brighter
-        bright = level * (1.0 + 0.95 * cond + 1.0 * collapse) * (1.0 - broken)
+        bright = level * (1.0 + 0.75 * cond + 0.8 * collapse) * (1.0 - broken)
         if only_condensed:
             bright = bright * np.maximum(1.0 - g["envelope"], 0.0)
         two = np.flatnonzero(q > 0.0)
@@ -586,8 +589,9 @@ class CellRenderer:
                 threads += self._filopodia(g, t, origin, scale, shape, np.full(len(vis), 0.4))
             phi += FIBRE_RAD * threads
             scat += 0.3 * threads
-            self._draw_remains(phi, g, t, origin, scale, 0.30)
-            self._draw_remains(lens, g, t, origin, scale, 0.13)
+            self._draw_remains(phi, g, t, origin, scale, 0.46)
+            self._draw_remains(body, g, t, origin, scale, 0.34)
+            self._draw_remains(lens, g, t, origin, scale, 0.12)
             self._ball_lenses(lens, g, origin, scale)
         else:
             phi, scat, body = (np.zeros(shape, np.float32) for _ in range(3))
@@ -695,7 +699,7 @@ class CellRenderer:
                 self._splats(img, origin, scale, pos, tab[..., 2], 0.9 * lv * tab[..., 3], tab[..., 4])
                 img += self._filopodia(g, t, origin, scale, shape, 0.45 * level[:, 0])
             img += self._threads(vis, origin, scale, shape, 0.40 * tr[:, cl.EXPR_FGFR] * self.MEMBRANE)
-            self._draw_remains(img, g, t, origin, scale, 0.55 * level[:, 0])
+            self._draw_remains(img, g, t, origin, scale, 0.30 * level[:, 0])
             return img
         a = self.pop.signals[vis, cl.SIG_KTR]
         e = tr[:, cl.EXPR_KTR]
@@ -708,7 +712,7 @@ class CellRenderer:
             tab, _, _, pos = self._organelles(g, "gran", t)
             self._splats(img, origin, scale, pos, tab[..., 2],
                          -1.4 * (level[:, 0] * g["organs"])[:, None] * np.minimum(np.abs(tab[..., 3]), 1.0), tab[..., 4])
-        self._draw_remains(img, g, t, origin, scale, 2.2 * level[:, 0])
+        self._draw_remains(img, g, t, origin, scale, 1.3 * level[:, 0])
         return img
 
     def transmitted_fields(self, origin, scale: float, shape: tuple[int, int], t: float = 0.0) -> OpticalPathField:

@@ -43,8 +43,8 @@ T_SHRINK = (0.0, 14.0)
 T_BLEB = (2.0, 9.0)
 T_PYKNOSIS = (4.0, 12.0)
 T_FRAGMENT = (12.0, 20.0)           # nucleus breaks up
-T_CRUMBLE = (18.0, 27.0)            # so does the cell
-T_LIFT = (24.0, 50.0)               # the remains come off the glass
+T_CRUMBLE = (16.0, 29.0)            # the cell contracts into a clump of apoptotic bodies ...
+T_LIFT = (27.0, 50.0)               # ... which comes off the glass
 T_GONE = 50.0
 
 # endogenous ERK pulses
@@ -90,7 +90,8 @@ def body_form(base_r, area0, growth, stage, clock, age, spread, out):
     dying = stage == DYING
     shrink = np.where(dying, ease(clock, *T_SHRINK), 0.0)
     out[:, F_BASE] = base_r * size
-    out[:, F_AREA] = area = area0 * growth * (1.0 - 0.42 * shrink)
+    crumble = np.where(dying, ease(clock, *T_CRUMBLE), 0.0)
+    out[:, F_AREA] = area = area0 * growth * (1.0 - 0.42 * shrink) * (1.0 - 0.45 * crumble)
     round_r = np.sqrt(ROUND_AREA * area / np.pi)
     cond = condensation(stage, clock, age)
     out[:, F_NUC] = np.minimum(size, 1.0) * (1.0 - 0.28 * cond) * (1.0 - 0.45 * np.where(dying, ease(clock, *T_PYKNOSIS), 0.0))
@@ -98,7 +99,7 @@ def body_form(base_r, area0, growth, stage, clock, age, spread, out):
     s = np.clip(spread, 0.0, 1.0)
     s = s * s * (3.0 - 2.0 * s)
     out[:, F_BODY] = 0.62 * out[:, F_BASE] * s + 0.98 * round_r * (1.0 - s)
-    out[:, F_SOLID] = 1.0 - np.where(dying, ease(clock, *T_CRUMBLE), 0.0)
+    out[:, F_SOLID] = 1.0 - np.where(dying, ease(clock, T_CRUMBLE[0] + 3.0, T_CRUMBLE[1] + 8.0), 0.0)
     # dumbbell: two spheres that keep the volume of the mother and end up side by side
     lobe = round_r * (1.0 - (1.0 - np.sqrt(BIRTH_SIZE)) * q)
     out[:, F_LOBE] = lobe
