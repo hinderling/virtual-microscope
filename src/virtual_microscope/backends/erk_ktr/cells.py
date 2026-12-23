@@ -886,7 +886,7 @@ class Population:
         t[:, NUC_A], t[:, NUC_B] = nuc_r * aspect, nuc_r / aspect
         t[:, EXPR_H2B] = np.exp(rng.normal(0.0, 0.28, n)).clip(0.58, 1.6)
         t[:, EXPR_FGFR] = np.exp(rng.normal(0.0, 0.45, n)).clip(0.36, 2.0)
-        t[:, EXPR_KTR] = np.exp(rng.normal(0.0, 0.38, n)).clip(0.48, 1.9)
+        t[:, EXPR_KTR] = np.exp(rng.normal(0.0, 0.36, n)).clip(0.48, 1.6)
 
     # ── rows ─────────────────────────────────────────────────────────────
 

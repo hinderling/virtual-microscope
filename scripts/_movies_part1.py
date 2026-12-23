@@ -861,7 +861,7 @@ def movie_erk_ktr(seed: int = 0) -> list[np.ndarray]:
             continue
 
         sim.mode = 4
-        ktr = sim.snap_frame(exposure=62.0)
+        ktr = sim.snap_frame(exposure=48.0)
         comp = _tint_ktr(ktr)
 
         # Delicate optical 470 nm DMD beam halo while SLM illuminates the right ROI

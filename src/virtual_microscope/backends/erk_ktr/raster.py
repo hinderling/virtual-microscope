@@ -279,7 +279,9 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                     phi = body + (0.013 * g1 + 0.018 * g2) * min(1.0, 0.4 + 0.3 * h)
                     if flat > 0.0:               # the crowded interior of a round cell, seen through its bulge
                         phi += flat * (0.075 * g1 + 0.06 * g3 + 0.05 * _sample(chroma, ty, tx)) * rise
-                    phi += WEB_RAD * org + RUFFLE_RAD * ruf + 0.05 * act * _fade((d / 0.7) ** 2)
+                    phi += WEB_RAD * org + RUFFLE_RAD * ruf
+                    # the rim of a lamella is dense with actin, a little unevenly
+                    phi += spread * (0.02 + 0.10 * act) * _fade(((d - 0.35) / 0.5) ** 2) * max(0.0, 1.0 + 0.45 * g2)
                     if inside > 0.0:
                         ch = _sample(chroma, tx, ty)
                         phi += inside * spread * (NUCLEUS_RAD + 0.045 * ch + NUCLEOLUS_RAD * nl + ENVELOPE_RAD * rim)
@@ -298,7 +300,7 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                     out[y, x] += cover * level[i, 0] * val * (1.0 - flat * (1.0 - 0.75 * blurred - 0.25 * min(1.0, d / 0.8)))
                 else:
                     # widefield: signal ~ concentration x thickness, saturating with depth of field
-                    hc = 6.5 * (1.0 - _fade(h / 6.5)) * spread + (7.4 * (0.3 + 0.7 * dome) * blurred + 0.8 * min(1.0, d)) * flat
+                    hc = 6.5 * (1.0 - _fade(h / 6.5)) * spread + (7.6 * (0.12 + 0.88 * dome) * blurred + 0.7 * min(1.0, d)) * flat
                     cyt = level[i, 0] * hc * (1.0 + (1.0 - 0.55 * flat) * (0.07 * g1 + 0.08 * g2) - 0.15 * org)
                     if inside > 0.0:
                         ch = _sample(chroma, tx, ty)

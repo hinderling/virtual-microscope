@@ -29,7 +29,9 @@ def _tint_ktr(ktr: np.ndarray) -> np.ndarray:
     raw = ktr.astype(np.float32)
     # Preserve genuine subtle live sCMOS dark-floor read noise (never flat (0,0,0) void)
     bg_floor = np.clip(0.9 + raw * 0.34, 0.9, 5.5)
-    k = np.clip((raw - 9.0) / 212.0, 0.0, 1.0) ** 0.90
+    k = np.maximum(raw - 9.0, 0.0) / 212.0
+    # soft shoulder: thick round cells and bright nuclei keep their texture
+    k = np.where(k > 0.6, 0.6 + 0.4 * np.tanh((k - 0.6) / 0.5), k) ** 0.90
     rgb = np.zeros((*k.shape, 3), dtype=np.float32)
     rgb[..., 0] = 248.0 * k + 1.00 * bg_floor
     rgb[..., 1] = 104.0 * (k ** 1.15) + 0.52 * bg_floor
@@ -125,7 +127,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     # Frame 4: Post-stimulation ERK-KTR-mScarlet3 translocation
     # (illuminated right-half cells: dark ovoid nuclei + bright 3D-dome cytoplasm;
     #  unstimulated left-half controls: textured bright ovoid nuclei + nucleolar voids)
-    ktr_post = _snap(sim, mode=4, exposure=62.0)
+    ktr_post = _snap(sim, mode=4, exposure=48.0)
     f4 = _tint_ktr(ktr_post)
 
     return [f1, f2, f3, f4]

@@ -176,6 +176,7 @@ class CellRenderer:
     MEMBRANE = 128.0
     KTR_CYTO_LO, KTR_CYTO_HI = 9.2, 24.0         # per um of cytoplasm
     KTR_NUC_LO, KTR_NUC_HI = 24.0, 124.0
+    KTR_MIXED = 14.5                              # per um, without a nuclear envelope
 
     DIST_SCALE = 1.6            # px per um of the edge-distance grid
 
@@ -439,7 +440,7 @@ class CellRenderer:
         return img
 
     def _filopodia(self, g, t, origin, scale, shape, weight) -> np.ndarray:
-        """Microspikes: short stiff hairs that grow out of a free edge and are withdrawn within seconds."""
+        """Microspikes: short, slightly bent hairs, rooted in the margin, that grow and are withdrawn within seconds."""
         img = np.zeros(shape, np.float32)
         slot = np.arange(N_FILOPODIA)
         keys = g["keys"][:, None] + 8100 + 29 * slot
@@ -454,11 +455,16 @@ class CellRenderer:
         cen, lean = np.broadcast_to(g["cen"][:, None], (*on.shape, 2))[on], 0.35 * wander(keys[on] + 3, t, 12.0)
         m = max(3, int(6.0 * min(scale, 3.0)))
         u = (np.arange(m) + 0.5) / m
-        root = cen + (edge - 0.5)[:, None] * np.column_stack([np.cos(ang), np.sin(ang)])
-        way = np.column_stack([np.cos(ang + lean), np.sin(ang + lean)]) * (length + 0.5)[:, None]
-        pts = root[:, None] + u[None, :, None] * way[:, None]
+        inner = np.minimum(1.6, 0.4 + length)                      # part of the hair that lies in the margin
+        root = cen + (edge - inner)[:, None] * np.column_stack([np.cos(ang), np.sin(ang)])
+        length = length + inner
+        way = np.column_stack([np.cos(ang + lean), np.sin(ang + lean)]) * length[:, None]
+        side = np.column_stack([-way[:, 1], way[:, 0]])
+        bend = 0.16 * wander(keys[on] + 4, t, 9.0) + 0.05 * wander(keys[on] + 5, t, 3.5)
+        bow = bend[:, None] * u * u + 0.05 * wander(keys[on] + 6, t, 5.0)[:, None] * np.sin(5.0 * u)
+        pts = root[:, None] + u[None, :, None] * way[:, None] + bow[..., None] * side[:, None]
         sig = np.sqrt((0.13 * scale) ** 2 + 0.45 ** 2)
-        amp = 0.20 * scale * (length[:, None] + 0.5) * scale / m / (2.5 * sig * sig) * (1.0 - 0.6 * u) * np.minimum(1.0, length[:, None])
+        amp = 0.20 * scale * length[:, None] * scale / m / (2.5 * sig * sig) * (1.0 - 0.6 * u) * np.minimum(1.0, (length - inner)[:, None])
         amp *= np.broadcast_to(np.asarray(weight, float)[:, None], on.shape)[on][:, None]
         splat(img, ((pts - origin) * scale).reshape(-1, 2), np.full(pts.shape[0] * m, sig), amp.ravel())
         return img
@@ -700,11 +706,12 @@ class CellRenderer:
             return img
         a = self.pop.signals[vis, cl.SIG_KTR]
         e = tr[:, cl.EXPR_KTR]
-        # without a nuclear envelope the reporter is everywhere
-        level[:, 0] = e * (self.KTR_CYTO_LO + a * (self.KTR_CYTO_HI - self.KTR_CYTO_LO) + 4.5 * (1.0 - g["envelope"]))
+        # without a nuclear envelope the reporter is everywhere, whatever ERK does
+        cyto = self.KTR_CYTO_LO + a * (self.KTR_CYTO_HI - self.KTR_CYTO_LO)
+        level[:, 0] = e * (self.KTR_MIXED + (cyto - self.KTR_MIXED) * g["envelope"])
         level[:, 1] = e * (self.KTR_NUC_HI - a * (self.KTR_NUC_HI - self.KTR_NUC_LO))
         img, _, _ = self._bodies(g, mode, origin, scale, shape, level, t)
-        self._chromatin(img, g, origin, scale, shape, -1.5 * level[:, 0], t, only_condensed=True)      # chromosomes exclude it
+        self._chromatin(img, g, origin, scale, shape, -2.4 * level[:, 0], t, only_condensed=True)      # chromosomes exclude it
         if scale >= 0.8:                                    # and so do vesicles
             tab, _, _, pos = self._organelles(g, "gran", t)
             self._splats(img, origin, scale, pos, tab[..., 2],
