@@ -299,17 +299,19 @@ Simulates polarized migrating fibroblasts with optogenetic PA-Rac1-like SLM stim
 
 ## organoid
 
-*Intestinal organoid cross-section — Brightfield + epifluorescence*
+*Mouse small-intestinal organoids in Matrigel — Brightfield + epifluorescence*
 
-Simulates a 3D organoid cross-section with lumen, wall cells, and optional budding. Features E-cadherin junctional staining and DAPI nuclear label.
+Living intestinal organoids in a Matrigel dome. Crypts bud and elongate, crypt cells divide at the lumen side of the wall, old villus cells are shed into the dark lumen content. Focus through the volume from pole to pole; E-cadherin marks cell junctions, DAPI the nuclei.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/organoid_01.png" width="24%"> <img src="gallery/frames/organoid_02.png" width="24%"> <img src="gallery/frames/organoid_03.png" width="24%"> <img src="gallery/frames/organoid_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![E-cadherin](https://img.shields.io/badge/E--cadherin-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Reset](https://img.shields.io/badge/Reset-DBC8FF) ![RotationStage](https://img.shields.io/badge/RotationStage-DBC8FF) ![LightSheetY](https://img.shields.io/badge/LightSheetY-DBC8FF) ![LightSheetTiltX](https://img.shields.io/badge/LightSheetTiltX-DBC8FF) ![LightSheetTiltY](https://img.shields.io/badge/LightSheetTiltY-DBC8FF)
 
-**Experiment guide:** View a cross-section through a 3D organoid with a central lumen, polarised wall cells, and optional budding crypts. E-cadherin highlights cell–cell junctions; DAPI labels nuclei. Track organoid growth and morphogenesis over time. Useful for training organoid segmentation and morphometric analysis pipelines.
+**Experiment guide:** Start at 10x in brightfield: one organoid, its neighbours at other heights, and debris in the gel. Focus from -100 to +100 um to see the wall change from cobblestones (pole) to a ring of columns (equator). At 40x the field opens on a crypt: watch nuclei rise to the lumen side, divide and return (DAPI), and cells being squeezed out into the lumen (E-cadherin). Perfuse Drug (forskolin) to swell the lumen, then Wash and count the new crypts. Exercises: segment and count nuclei per plane, measure swelling curves, reconstruct the volume from a z-stack.
 
-**Parameters:** `outer_radius` (Organoid outer radius in pixels (default 120)) · `n_cells` (Number of cells in the organoid wall (default 400)) · `n_buds` (Number of crypt buds (default 0))
+**Devices:** Perfusion — Drug = forskolin: the lumen swells within about 30 s and the wall gets thin; after wash-out it collapses and folds out new crypts. Drug_B = inflammatory cytokine: villus cells die and are shed. Fix = life stops until Reset · Temperature — Pace of life (twice as fast at 37 C as at 20 C); 42 C kills cells; at 4 C the gel melts and the organoids sink
+
+**Parameters:** `outer_radius` (Organoid outer radius in um (default 120)) · `n_cells` (Requested cell number; sets the cell width within its natural range (default 400)) · `n_buds` (Crypts that have already grown out at the start; 0 = young cyst about to bud (default 0))
 
 ## plant_cell
 

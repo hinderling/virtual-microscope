@@ -90,9 +90,10 @@ def _vol(t, x, y, z):
 
 @njit(cache=True, nogil=True, fastmath=True)
 def _beyond(s, h):
-    """Cost of claiming space past the ends of the cell: opposite walls meet halfway."""
-    e = abs(s) - 0.5 * h
-    return 0.0 if e <= 0.0 else 0.09 * e * e
+    """Cost of claiming space well past the ends of the cell: opposite walls meet halfway, but
+    neighbours in one sheet always share the full height of the wall."""
+    e = abs(s) - 0.5 * h - 2.5
+    return 0.0 if e <= 0.0 else 0.25 * e * e
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -103,7 +104,7 @@ def _beyond(s, h):
 @njit(cache=True, nogil=True, fastmath=True)
 def _radius(s, half, sn, ball, fade):
     """Half width of a cell at height ``s``; ``ball`` = 1 for a rounded mitotic cell."""
-    r = 1.0 + 0.20 * _bump((s - sn) / 4.0)
+    r = 1.0 + 0.10 * _bump((s - sn) / 6.0)
     if ball > 0.0:
         r += ball * (0.36 + 1.02 * _bump((s - sn) / 6.5) - r)
     return half * r * fade
@@ -217,10 +218,10 @@ def _contact(i, k, x, y, z, pos, nrm, d, h, mass, sn, ball, out):
         g[0] += 2.0 * q * (vx - s * nrm[j, 0])
         g[1] += 2.0 * q * (vy - s * nrm[j, 1])
         g[2] += 2.0 * q * (vz - s * nrm[j, 2])
-        e = abs(s) - 0.5 * h[j]
+        e = abs(s) - 0.5 * h[j] - 2.5
         if e > 0.0:
-            f += sg * 0.09 * e * e
-            e *= sg * 0.18 * (1.0 if s > 0.0 else -1.0)
+            f += sg * 0.25 * e * e
+            e *= sg * 0.5 * (1.0 if s > 0.0 else -1.0)
             for b in range(3):
                 g[b] += e * nrm[j, b]
         if a == 0:

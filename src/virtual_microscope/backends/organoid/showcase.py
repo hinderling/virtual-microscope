@@ -13,20 +13,14 @@ _ECAD_GREEN = (35, 235, 60)
 
 
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
-    """Return 4 visually compelling 512x512 RGB images of a budding 3D intestinal organoid."""
+    """Return 4 visually compelling 512x512 RGB images of a living, budding intestinal organoid."""
     from virtual_microscope.backends.organoid import create_sim
 
-    sim = create_sim(
-        outer_radius=104,
-        wall_thickness=25,
-        n_cells=480,
-        n_buds=7,
-        seed=seed,
-        internal_scale=4,
-        lumen_opacity=0.65,
-    )
+    sim = create_sim(outer_radius=100, wall_thickness=20, n_cells=480, n_buds=6, seed=seed, lumen_opacity=0.65)
+    for _ in range(25):          # let shed cells and divisions accumulate
+        sim.step(1.0)
 
-    # 1. Transmitted brightfield (preserve realistic Matrigel background tone)
+    # 1. Transmitted brightfield (natural grey levels)
     bf = snap_channel(sim, mode=0, exposure=50.0)
     img1 = apply_cmap(bf, "gray", stretch=False)
 

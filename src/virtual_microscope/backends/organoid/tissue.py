@@ -317,7 +317,9 @@ def move_cells(n, dt, pos, nrm, act, d, area, h, mass, mit, rnd, wob, uid, sis,
             mx = 0.5 * (nrm[i, 0] + nrm[j, 0])
             my = 0.5 * (nrm[i, 1] + nrm[j, 1])
             mz = 0.5 * (nrm[i, 2] + nrm[j, 2])
-            lev = K_SHEET * both * (1.0 - x * x) * (rx * mx + ry * my + rz * mz)
+            # crowding acts within the sheet only (else it would buckle); across it cells level out
+            up = (rx * mx + ry * my + rz * mz) / (mx * mx + my * my + mz * mz + 1e-9)
+            lev = K_SHEET * both * (1.0 - x * x) * up - g * up
             f[i, 0] += g * rx + lev * mx
             f[i, 1] += g * ry + lev * my
             f[i, 2] += g * rz + lev * mz
@@ -337,7 +339,7 @@ def move_cells(n, dt, pos, nrm, act, d, area, h, mass, mit, rnd, wob, uid, sis,
         area[i] = 3.14159 * d[i] * d[i] / dens       # density kernel of radius 2 d
         hav[i] = (hs + h[i]) / (hw + 1.0)
         # each cell sits a little higher or lower than its neighbours, and drifts
-        g = -K_SURF * (dist[i] - 1.6 * (rnd[i, 7] - 0.5) - 0.5 * wob[i, 1])
+        g = -K_SURF * (dist[i] - 1.0 * (rnd[i, 7] - 0.5) - 0.35 * wob[i, 1])
         for a in range(3):
             f[i, a] += g * grad[i, a] + act[i, a]
     for i in range(n):
@@ -345,7 +347,7 @@ def move_cells(n, dt, pos, nrm, act, d, area, h, mass, mit, rnd, wob, uid, sis,
         g = dt / (1.0 + v / 4.0)
         # the cell axis: across the sheet, aligned with the neighbours, slightly tilted
         q = math.sqrt(t[i, 0] ** 2 + t[i, 1] ** 2 + t[i, 2] ** 2) + 1e-9
-        tilt = 0.13
+        tilt = 0.10
         lx = grad[i, 0] * 0.6 + 0.4 * t[i, 0] / q + tilt * wob[i, 3]
         ly = grad[i, 1] * 0.6 + 0.4 * t[i, 1] / q + tilt * wob[i, 4]
         lz = grad[i, 2] * 0.6 + 0.4 * t[i, 2] / q + tilt * wob[i, 5]
