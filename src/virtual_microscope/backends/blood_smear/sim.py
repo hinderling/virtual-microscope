@@ -30,8 +30,10 @@ from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 from .leukocytes import SPRITE_SCALE, paint_white_cell
 from .optics import Lightpath, halve
-from .smear import KIND, KINDS, RBC_R, UM_PER_UNIT, Smear, fast_atan2, outline_radius
+from .smear import KIND, KINDS, Smear, fast_atan2, outline_radius
 from .stain import make_textures, raster_blobs, raster_dots, raster_film, raster_red, raster_spindles
+
+LOOK_AHEAD = 260.0  # world units around the view in which tiles are made ahead of time
 
 _TEXTURES: dict[int, np.ndarray] = {}
 
@@ -186,11 +188,14 @@ class BloodSmearSim(SimBase):
     def _effective_modular_defocus_um(self) -> float:
         return float(self.focal_plane) - self.get_focus_height()
 
-    def _tiles_in(self, x0, y0, x1, y1, margin=22.0):
+    def _tile_keys(self, x0, y0, x1, y1, margin=22.0):
+        """Tiles that reach into the box, nearest to its middle first."""
         W = self._smear.W
-        for j in range(int(np.floor((y0 - margin) / W)), int(np.floor((y1 + margin) / W)) + 1):
-            for k in range(int(np.floor((x0 - margin) / W)), int(np.floor((x1 + margin) / W)) + 1):
-                yield self._smear.tile(k, j)
+        keys = [(k, j)
+                for j in range(int(np.floor((y0 - margin) / W)), int(np.floor((y1 + margin) / W)) + 1)
+                for k in range(int(np.floor((x0 - margin) / W)), int(np.floor((x1 + margin) / W)) + 1)]
+        cx, cy = 0.5 * (x0 + x1) / W - 0.5, 0.5 * (y0 + y1) / W - 0.5
+        return sorted(keys, key=lambda q: (q[0] - cx) ** 2 + (q[1] - cy) ** 2)
 
     def _sprite(self, w, scale):
         """White-cell sprite with a resolution close to the requested one."""
@@ -255,7 +260,7 @@ class BloodSmearSim(SimBase):
         out = np.zeros((H, W, 6), np.float32)
         x1, y1 = x0 + W / scale, y0 + H / scale
         T = self._tex
-        tiles = list(self._tiles_in(x0, y0, x1, y1))
+        tiles = [self._smear.tile(*q) for q in self._tile_keys(x0, y0, x1, y1)]
 
         def seen(x, y, pad):
             return np.flatnonzero((x > x0 - pad) & (x < x1 + pad) & (y > y0 - pad) & (y < y1 + pad))
@@ -295,6 +300,7 @@ class BloodSmearSim(SimBase):
         if len(self._dye_cache) >= 6:
             self._dye_cache.pop(next(iter(self._dye_cache)))
         self._dye_cache[key] = hit = (out, above, height / max(weight, 1.0))
+        self._smear.prepare(self._tile_keys(x0, y0, x1, y1, margin=LOOK_AHEAD)[:30])
         return hit
 
     # ── Pictures ─────────────────────────────────────────────────────────────
@@ -447,7 +453,7 @@ class BloodSmearSim(SimBase):
     def _labelled(self, x0, y0, fov):
         label = 0
         rows = []
-        for t in self._tiles_in(x0, y0, x0 + fov, y0 + fov):
+        for t in [self._smear.tile(*q) for q in self._tile_keys(x0, y0, x0 + fov, y0 + fov)]:
             for x, y, R, k in zip(t.red.x, t.red.y, t.red.R, t.red.kind):
                 if x0 - 14 < x < x0 + fov + 14 and y0 - 14 < y < y0 + fov + 14:
                     rows.append(("rbc", KINDS[k], float(x), float(y), R))

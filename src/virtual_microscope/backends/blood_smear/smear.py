@@ -19,6 +19,7 @@ stiffer white cells. Some pairs simply dried on top of each other.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -409,7 +410,7 @@ def _sickle(rng):
     return np.stack([x, y, w], 1), _smooth_ring(outline, 1)
 
 
-def _rest_outline(rng, kind, flat):
+def _rest_outline(rng, kind):
     """Unstressed outline of one unusual red cell."""
     if kind == "schistocyte":
         return _schistocyte(rng)
@@ -542,6 +543,9 @@ class Smear:
         self.featured = list(featured or [])
         self._tiles: dict = {}
         self._strips: dict = {}
+        self._making = threading.Lock()
+        self._wanted: list = []
+        self._worker = None
 
     # -- zones along the smear ------------------------------------------------
 
@@ -588,7 +592,7 @@ class Smear:
     def _rng(self, tag, k=0, j=0):
         return np.random.default_rng([self.seed, tag, k & 0xFFFF, j & 0xFFFF])
 
-    def _seed_red(self, rng, n, x0, x1, y0, y1, keep_out, j):
+    def _seed_red(self, rng, n, x0, x1, y0, y1, keep_out):
         """n random positions: denser towards the thick end, with free patches."""
         if n <= 0:
             return np.zeros(0), np.zeros(0)
@@ -635,7 +639,7 @@ class Smear:
             if name == "sickle":
                 discs[i], rest[i] = _sickle(rng)
             else:
-                rest[i] = _rest_outline(rng, name, flat[i])
+                rest[i] = _rest_outline(rng, name)
         return RedCells(
             x=np.asarray(x, float).copy(), y=np.asarray(y, float).copy(), R=rest.astype(np.float32),
             kind=np.asarray(kinds, np.int8), uid=rng.integers(1, 2**31 - 1, n),
@@ -695,7 +699,7 @@ class Smear:
             n = int(round(self.n_rbc / W**2 * float(self.density(xm).mean()) * (box[1] - box[0]) * (box[3] - box[2])))
             if box[0] > 1.95 * W:
                 n = 0
-            x, y = self._seed_red(rng, n, *box, (), 0)
+            x, y = self._seed_red(rng, n, *box, ())
             red = self._make_red(rng, x, y, self._random_kinds(rng, n))
             if which == "V":
                 self._pack(red, period=W)
@@ -724,12 +728,30 @@ class Smear:
     # -- whole tiles --------------------------------------------------------------
 
     def tile(self, k, j):
-        key = (k, j)
-        if key not in self._tiles:
-            if len(self._tiles) > 60:  # a long walk over the slide: forget the oldest
-                self._tiles.pop(next(iter(self._tiles)))
-            self._tiles[key] = self._make_tile(k, j)
-        return self._tiles[key]
+        t = self._tiles.get((k, j))
+        if t is None:
+            with self._making:
+                t = self._tiles.get((k, j))  # the background thread may have been faster
+                if t is None:
+                    t = self._make_tile(k, j)
+                    if len(self._tiles) > 60:  # a long walk over the slide: forget the oldest
+                        self._tiles.pop(next(iter(self._tiles)))
+                    self._tiles[(k, j)] = t
+        return t
+
+    def prepare(self, keys):
+        """Make tiles in the background, so that the stage never stops at a seam.
+
+        A tile depends on the seed and its place only, so who makes it, and when,
+        changes nothing in the picture."""
+        self._wanted = [key for key in keys if key not in self._tiles]
+        if self._wanted and (self._worker is None or not self._worker.is_alive()):
+            self._worker = threading.Thread(target=self._work, name="blood-smear-tiles", daemon=True)
+            self._worker.start()
+
+    def _work(self):
+        while wanted := self._wanted:
+            self.tile(*wanted.pop(0))
 
     def _place_white(self, rng, k, j):
         W, S = self.W, STRIP
@@ -808,7 +830,7 @@ class Smear:
         else:
             n = int(round(self.n_rbc / W**2 * float(self.density(xm).mean()) * (x1 - x0) * (y1 - y0)))
         keep_out = [(w.x, w.y, w.radius) for w in white + ghosts]
-        x, y = self._seed_red(rng, n, x0, x1, y0, y1, keep_out, j)
+        x, y = self._seed_red(rng, n, x0, x1, y0, y1, keep_out)
         if home:
             kinds = self._exact_kinds(rng, n, v, h)
         else:
@@ -820,9 +842,8 @@ class Smear:
             red = self._cut_edge(red, j)
         frac = self.rouleaux_fraction if k >= 0 else max(self.rouleaux_fraction, 0.16 if k == -1 else 0.30)
         stacks = self._stack_coins(rng, red, frac, keep_out, home)
-        up = self._seam("H", k)
         frozen = RedCells.join([self._near_seams(k, j, (0.0, W)),
-                                h.take(slice(None), j * W), up.take(slice(None), (j + 1) * W)])
+                                h.take(slice(None), j * W), h.take(slice(None), (j + 1) * W)])
         self._pack(red, frozen, white + ghosts)
         for s in stacks:
             s["center"] = (float(red.x[s["indices"]].mean()), float(red.y[s["indices"]].mean()))

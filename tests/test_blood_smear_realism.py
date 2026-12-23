@@ -86,6 +86,18 @@ def test_slide_is_the_same_whichever_way_it_is_explored():
     assert np.array_equal(look(a, 40, 300, 280), look(b, 40, 300, 280))
 
 
+def test_tiles_are_ready_before_the_stage_gets_there():
+    """No stall at a seam: neighbours are made in the background, with the same content."""
+    s, t = BloodSmearSim(seed=9), BloodSmearSim(seed=9)
+    look(s, 10, 120, 256)
+    s._smear._worker.join(timeout=60)
+    assert (-2, 0) not in s._smear._tiles and (-1, 0) in s._smear._tiles
+    look(s, 10, 0, 256)
+    s._smear._worker.join(timeout=60)
+    ready = s._smear._tiles[(-2, 0)]  # not in view yet: that starts at x = -256
+    assert np.array_equal(ready.red.R, t._smear.tile(-2, 0).red.R)
+
+
 def test_no_border_around_the_world_tile(sim):
     """Cells continue across every tile seam, except behind the feather edge."""
     for x, y in ((0, 256), (512, 256), (256, 0), (256, 512), (-512, 700)):
