@@ -93,7 +93,7 @@ def used_sheets(axes, vis_level, heights, used):
                 used[j + 1] = 1
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, fastmath=True)
 def paint(sheets, slot, heights, axes, geom, lobes, ox, oy, scale, ss, what, tile_a, tile_b, tile_per_um):
     """Add all cells to ``sheets``. ``slot[j]`` is the array index of sheet height ``j``.
 
@@ -122,7 +122,7 @@ def paint(sheets, slot, heights, axes, geom, lobes, ox, oy, scale, ss, what, til
         if level <= 0.0 and what != DNA:
             continue
         bulge = geom[c, G_BULGE]
-        rm = r0 * 1.06 + bulge
+        rm = r0 * 1.06 + bulge + 0.3 / fine
         x0 = int(np.floor((axes[c, :, 0].min() - rm - ox) * fine))
         x1 = int(np.ceil((axes[c, :, 0].max() + rm - ox) * fine)) + 1
         y0 = int(np.floor((axes[c, :, 1].min() - rm - oy) * fine))
@@ -171,6 +171,7 @@ def paint(sheets, slot, heights, axes, geom, lobes, ox, oy, scale, ss, what, til
         rough = geom[c, G_ROUGH]
         mottle = geom[c, G_MOTTLE]
         inv = 1.0 / (fine * fine)
+        soft = 0.29 / fine
         for y in range(ny):
             for x in range(nx):
                 d2 = dist[y, x] * inv
@@ -185,10 +186,13 @@ def paint(sheets, slot, heights, axes, geom, lobes, ox, oy, scale, ss, what, til
                     r += pinch * (np.sqrt(max(r * r - (r - e) ** 2, 0.0)) - r)
                 if bulge > 0.0:
                     r += bulge * np.exp(-6.0 * e * e)
-                h2 = r * r - d2
+                # Mean over the width of the sample (two Gauss points): edges stay smooth
+                # at any position, although the chord ends with a vertical slope
+                d = np.sqrt(d2)
+                h2 = r * r - (d - soft) ** 2
                 if h2 <= 0.0:
                     continue
-                chord = 2.0 * np.sqrt(h2)
+                chord = np.sqrt(h2) + np.sqrt(max(r * r - (d + soft) ** 2, 0.0))
                 v = side[y, x] / fine
                 u = s - mid
                 tu = (u + geom[c, G_TEX_SHIFT]) * tile_per_um

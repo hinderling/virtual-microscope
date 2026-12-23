@@ -25,6 +25,7 @@ LAMBDA = 0.55               # µm, green light for phase contrast
 N_MEDIUM = 1.335
 INDEX_STEP = 0.050          # refractive index of cytoplasm above the medium
 PHASE_PER_UM = 2.0 * np.pi / LAMBDA * INDEX_STEP
+_ABSORB = 0.045             # light lost by scattering, relative to the phase delay
 
 # objective: (NA, NA of the phase ring, its half width, transmission of the ring)
 _LENSES = {
@@ -37,9 +38,9 @@ _LENSES = {
 # them apart. A cell between two sheets is shared by both.
 _SHEETS = {
     10: (0, 7, 16, 30, 50),
-    20: (0, 2.8, 6.5, 12, 20, 32, 50),
-    40: (0, 1.2, 2.6, 4.5, 7.5, 12, 19, 30, 48),
-    100: (0, 0.7, 1.5, 2.5, 3.8, 5.6, 8.2, 12, 18, 27, 40, 58),
+    20: (0, 2.8, 6.5, 13, 26, 50),
+    40: (0, 1.2, 2.6, 4.6, 8, 14, 26, 50),
+    100: (0, 0.7, 1.5, 2.5, 3.9, 6.0, 9.5, 16, 28, 50),
 }
 
 
@@ -53,13 +54,32 @@ def sheet_heights(mag: int) -> np.ndarray:
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def _accumulate(fr, fi, kr, ki, er, ei):
-    """e += f * k for complex arrays given as separate parts (this vectorises)."""
-    for y in range(fr.shape[0]):
-        a, b, c, d, r, i = fr[y], fi[y], kr[y], ki[y], er[y], ei[y]
+def _accumulate(f, kr, ki, e):
+    """e += f * k (complex; written out so that the compiler can vectorise it)."""
+    for y in range(f.shape[0]):
+        a, c, d, o = f[y], kr[y], ki[y], e[y]
         for x in range(a.shape[0]):
-            r[x] += a[x] * c[x] - b[x] * d[x]
-            i[x] += a[x] * d[x] + b[x] * c[x]
+            p, q = a[x].real, a[x].imag
+            o[x] += complex(p * c[x] - q * d[x], p * d[x] + q * c[x])
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def _accumulate_real(f, kr, ki, a, b):
+    """a += f * kr, b += f * ki on the half plane of a real transform."""
+    for y in range(f.shape[0]):
+        o, c, d, p, q = f[y], kr[y], ki[y], a[y], b[y]
+        for x in range(o.shape[0]):
+            p[x] += o[x] * c[x]
+            q[x] += o[x] * d[x]
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def _add_weak(e, a, b, s):
+    """e += (i - s) * (a + i b)."""
+    for y in range(e.shape[0]):
+        o, p, q = e[y], a[y], b[y]
+        for x in range(o.shape[0]):
+            o[x] += complex(-q[x] - s * p[x], p[x] - s * q[x])
 
 
 @njit(cache=True, nogil=True, fastmath=True)
@@ -129,17 +149,31 @@ class Lens:
 
     def phase_image(self, sheets: np.ndarray, which) -> np.ndarray:
         """Intensity relative to empty medium of ``sheets[i]`` (thickness, µm) at height ``which[i]``."""
-        er = np.zeros(self.shape, np.float32)
-        ei = np.zeros(self.shape, np.float32)
-        u = np.empty(self.shape, np.complex64)
+        w = self.shape[1]
+        half = w // 2 + 1
+        full = np.zeros(self.shape, np.complex64)
+        weak_a = weak_b = None
+        middle = len(self.heights) // 2
         for sheet, j in zip(sheets, which):
-            _wave_from_thickness(sheet, np.float32(0.045), u)
-            f = sfft.fft2(u)
             kr, ki = self._wave_kernel(int(j))
-            _accumulate(f.real, f.imag, kr, ki, er, ei)
-        e = np.empty(self.shape, np.complex64)
-        e.real, e.imag = er, ei
-        e = sfft.ifft2(e, overwrite_x=True)
+            if abs(int(j) - middle) <= 2:
+                u = np.empty(self.shape, np.complex64)
+                _wave_from_thickness(sheet, np.float32(_ABSORB), u)
+                _accumulate(sfft.fft2(u, overwrite_x=True), kr, ki, full)
+                continue
+            # Out of focus the wave is faint everywhere: its square can be left out, and a
+            # transform of real numbers does the job
+            if weak_a is None:
+                weak_a = np.zeros((self.shape[0], half), np.complex64)
+                weak_b = np.zeros_like(weak_a)
+            _accumulate_real(sfft.rfft2(sheet), kr[:, :half], ki[:, :half], weak_a, weak_b)
+        e = sfft.ifft2(full, overwrite_x=True)
+        if weak_a is not None:
+            a = sfft.irfft2(weak_a, s=self.shape, overwrite_x=True)
+            b = sfft.irfft2(weak_b, s=self.shape, overwrite_x=True)
+            a *= np.float32(PHASE_PER_UM)
+            b *= np.float32(PHASE_PER_UM)
+            _add_weak(e, a, b, np.float32(_ABSORB))
         out = np.empty(self.shape, np.float32)
         _intensity(e, np.float32(self.direct.real), np.float32(self.direct.imag), out)
         return out

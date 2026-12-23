@@ -748,7 +748,7 @@ class BacteriaSim(SimBase):
         # Cells at the rim or on top of a colony have few neighbours to hold on to
         ids = np.where(held, self.colony_id, 0)
         size = np.bincount(ids[held], minlength=1)[ids] if np.any(held) else np.zeros(len(ids))
-        loose = np.clip((4.5 - self._crowd) / 3.0, 0.0, 1.0) + (self.z > 1.1)
+        loose = np.clip((3.7 - self._crowd) / 2.0, 0.0, 1.0) + 0.5 * (self.z > 1.2)
         rate = loose * (0.0015 + 0.09 * np.clip((size - 75.0) / 60.0, 0.0, 3.0) + 0.5 * over) * min(1.0, 2.0 * growth)
         go = held & self.alive & (self._grip >= 1.0) & (size > 1)
         go &= self.rng.random(len(go)) < 1.0 - np.exp(-rate * dt)

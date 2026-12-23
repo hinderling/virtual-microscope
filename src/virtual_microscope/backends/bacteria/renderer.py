@@ -108,7 +108,7 @@ class BacteriaRenderer:
             def spectrum(k):
                 um = k * scale                  # cycles per µm
                 broad = 1.0 / (1.0 + (um / 0.05) ** 2) * 0.35
-                fine = np.exp(-((um / 1.5) ** 2)) * (um > 0) * 0.40
+                fine = np.exp(-((um / 1.5) ** 2)) * (um > 0) * 0.35 * min(1.0, scale / 8.0)
                 return (broad + fine) * np.exp(-((um / 3.0) ** 4))
             self._glass[key] = 0.020 * _filtered_noise(1024, rng, spectrum)
         tile = self._glass[key]
@@ -116,11 +116,12 @@ class BacteriaRenderer:
         h, w = shape
         sx, sy = (ox * scale) % n, (oy * scale) % n
         ix, iy = int(sx), int(sy)
-        fx, fy = np.float32(sx - ix), np.float32(sy - iy)
-        rows = np.take(tile, np.arange(iy, iy + h + 1), axis=0, mode="wrap")
-        t = np.take(rows, np.arange(ix, ix + w + 1), axis=1, mode="wrap")
-        t = t[:, :-1] * (1 - fx) + t[:, 1:] * fx
-        return t[:-1] * (1 - fy) + t[1:] * fy
+        # bilinear sample at a fixed sub-pixel offset, as a small convolution
+        fx, fy = sx - ix, sy - iy
+        t = np.take(np.take(tile, np.arange(iy, iy + h + 1), axis=0, mode="wrap"),
+                    np.arange(ix, ix + w + 1), axis=1, mode="wrap")
+        k = np.outer([1.0 - fy, fy], [1.0 - fx, fx]).astype(np.float32)
+        return cv2.filter2D(t, -1, k, anchor=(0, 0))[:h, :w]
 
     def _dust(self, shape) -> tuple[np.ndarray, np.ndarray]:
         """Transmission of dusty optics and unevenness of the lamp, fixed in the picture."""
@@ -217,7 +218,7 @@ class BacteriaRenderer:
         z = lens.heights
         focus = FOCUS_HEIGHT + float(sim.focal_plane - sim.tissue_z)
         # Samples per pixel: enough for a rod that is only one pixel wide
-        ss = 1 if scale >= 11 else 2 if scale > 2.8 else 3 if scale > 1.4 else 4
+        ss = 1 if scale > 5.6 else 2 if scale > 1.4 else 3
         vis = self._visible(sim, ox, oy, w / scale, h / scale)
         axes, geom, lobes = self._describe(sim, vis, what)
         axes[:, :, 2] -= focus
