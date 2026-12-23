@@ -28,10 +28,10 @@ from numba import njit
 from virtual_microscope.pipeline.threading_utils import parallel_ranges
 from virtual_microscope.sims.cell import motility as mo
 from virtual_microscope.sims.cell.motility import (
-    B_I, B_J, B_ON, B_S, F_ON, F_OUT, F_S, F_X, F_Y, KSTEEP, MAX_DT, N_BLEB, N_FA, N_PAR,
-    N_SF, N_ST, P_AREA, P_GRIP, P_LIGHT, P_NOISE, P_POLAR, P_PUSH, P_RHO, P_SPINDLE,
-    S_AREA, S_AREAF, S_AXIS, S_BX, S_BY, S_CX, S_CY, S_DIVAX, S_ELONG, S_FURROW, S_GHOST,
-    S_EHILL, S_EX, S_EY, S_LIT, S_NR, S_NX, S_NY, S_PHASE, S_PX, S_PY, S_RAC, S_ROUND, S_VIGOUR, S_VX, S_VY,
+    F_ON, F_OUT, F_S, F_X, F_Y, KSTEEP, MAX_DT, N_BLEB, N_FA, N_PAR, N_SF, N_ST, P_AREA,
+    P_LIGHT, P_SPINDLE, S_AREA, S_AREAF, S_AXIS, S_BX, S_BY, S_CX, S_CY, S_DIVAX, S_EHILL,
+    S_ELONG, S_EX, S_EY, S_FURROW, S_GHOST, S_LIT, S_NR, S_NX, S_NY, S_PHASE, S_PX, S_PY,
+    S_RAC, S_ROUND, S_VIGOUR,
 )
 
 # ── what a cell contains ──────────────────────────────────────────────
@@ -126,7 +126,6 @@ def _drift(x, y, i, phi, lam, org, st, nuc, h):
 @njit(cache=True, nogil=True)
 def move_organelles(i0, i1, phi, lam, org, st, nuc, gran, gvel, mito, mdir, alive, noise, h):
     """Brownian jiggle, microtubule runs, and being pushed about by the rest of the cell."""
-    kick = 1.0 - math.exp(-h / 0.45)
     keep = math.exp(-h / 0.45)
     amp = math.sqrt(max(1.0 - keep * keep, 0.0))
     M = noise.shape[0]
@@ -198,7 +197,7 @@ def nucleus_push(phi, org, st, nuc, alive, out):
             t = k * math.pi / 8.0
             u, v = (nr * math.sqrt(ne) + 2.0) * math.cos(t), (nr / math.sqrt(ne) + 2.0) * math.sin(t)
             dx, dy = u * c - v * s, u * s + v * c
-            p, gx, gy = sample(phi[i], st[i, S_NX] + dx - org[i, 0], st[i, S_NY] + dy - org[i, 1])
+            p, _, _ = sample(phi[i], st[i, S_NX] + dx - org[i, 0], st[i, S_NY] + dy - org[i, 1])
             if p < 0.95:
                 f = (0.95 - p) * 0.8 / (nr + 2.0)
                 out[i, 0] -= f * dx
@@ -328,7 +327,7 @@ class Population:
         self.tiles = mo.smooth_tiles(128, (wl, wl), 5)
         self._gauss = np.random.default_rng(99).standard_normal(1 << 17)
 
-        self._seed_cells(warm_up)
+        self._seed_cells()
         self._schedule(warm_up)
         for _ in range(int(round(warm_up / MAX_DT))):
             self._substep(MAX_DT)
@@ -359,7 +358,7 @@ class Population:
         self._count += 1
         self.born[i] = self._count
 
-    def _seed_cells(self, warm_up: float) -> None:
+    def _seed_cells(self) -> None:
         rng, P, W, H = self.rng, self.P, self.W, self.H
         n = self.n_target
         yy, xx = np.mgrid[:P, :P].astype(np.float64) - P / 2
@@ -510,7 +509,7 @@ class Population:
         mo.update_fibres(0, M, self.fa, self.sf, st, self.streams, alive, h)
         self._tethers(h)
         self._ruffles(h)
-        mo.recentre(self.phi, self.rac, self.lam, self.box, self.org, st, alive, 5)
+        mo.recentre(self.phi, self.rac, self.lam, self.box, self.org, alive, 5)
         before = math.floor(self.time / 0.4)
         self.time += h
         if math.floor(self.time / 0.4) != before:

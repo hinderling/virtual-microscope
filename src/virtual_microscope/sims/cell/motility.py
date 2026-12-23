@@ -74,7 +74,6 @@ N_SF = 26
 FA_RATE = 6.5           # /s: nucleation attempts per cell
 FA_SPACE = 5.2          # px
 FA_ON, FA_OFF = 1.6, 0.55           # s: maturation and release
-FA_LIFE = 26.0          # s
 FA_LOAD = 0.030         # /s per squared pull: stretched adhesions let go
 
 # per-cell constants
@@ -491,7 +490,7 @@ def advance_cells(i0, i1, phi, rac, lam, box, org, st, par, fa, bleb, occ, wall,
 
 
 @njit(cache=True, nogil=True)
-def recentre(phi, rac, lam, box, org, st, alive, margin):
+def recentre(phi, rac, lam, box, org, alive, margin):
     """Shift a cell's patch by whole grid points before the cell reaches its border."""
     P = phi.shape[1]
     for i in range(phi.shape[0]):

@@ -23,12 +23,12 @@ from numba import njit
 
 from virtual_microscope.sims.cell import motility as mo
 from virtual_microscope.sims.cell.motility import (
-    B_BEND, B_I, B_J, B_S, B_W, F_X, F_Y, KSTEEP, S_AXIS, S_CX, S_CY, S_NR, S_NX, S_NY,
-    P_AREA, S_AREA, S_FURROW, S_PHASE, S_ROUND,
+    B_BEND, B_I, B_J, B_S, B_W, F_X, F_Y, KSTEEP, P_AREA, S_AREA, S_CX, S_CY, S_FURROW,
+    S_NR, S_NX, S_NY, S_PHASE, S_ROUND,
 )
 from virtual_microscope.sims.cell.population import (
-    ANAPHASE, DYING, MIDBODY, R_BEND, R_CELL, R_KIND, R_PEER, R_S, R_X, R_Y, ROUND_AREA, SPREADING, Population,
-    edge_towards,
+    ANAPHASE, DYING, MIDBODY, R_BEND, R_CELL, R_KIND, R_PEER, R_S, R_X, R_Y, ROUND_AREA,
+    SPREADING, Population, edge_towards,
 )
 
 MARGIN = 24             # viewport px drawn around the image, so that halos enter smoothly
@@ -198,7 +198,7 @@ def compose(mode, img, scat, glare, F, fx0, fy0, vx0, vy0, scale, st, nuc, nrad,
                     path += 0.035 * inside * _tile(fine, u + k1, v + k2)
                     for k in range(ncl.shape[0]):
                         if ncl[k, 4] > 0.0:
-                            path += 0.42 * inside * _nucleolus(ncl[k], u, v, nr, mid, k1, soft)
+                            path += 0.42 * inside * _nucleolus(ncl[k], u, v, nr, soft)
                 img[y + fy0, x + fx0] += path * cover * amount
                 scat[y + fy0, x + fx0] += cover * amount * (0.05 + 0.25 * near * (1.0 - inside))
             elif mode == 1:
@@ -217,7 +217,7 @@ def compose(mode, img, scat, glare, F, fx0, fy0, vx0, vy0, scale, st, nuc, nrad,
                             q += 0.62 * chroc[k, 3] * (chroc[k, 2] / rr) ** 2 * math.exp(-0.5 * g)
                     for k in range(ncl.shape[0]):
                         if ncl[k, 4] > 0.0:
-                            q -= 0.55 * _nucleolus(ncl[k], u, v, nr, mid, k1, soft)
+                            q -= 0.55 * _nucleolus(ncl[k], u, v, nr, soft)
                     val += inside * dome * max(q, 0.1) * (1.0 - 0.75 * cond) * (0.62 + 0.45 * look[4])
                 img[y + fy0, x + fx0] += val * amount
             else:
@@ -259,7 +259,7 @@ def _ruffle(r, wx, wy, d, wide, k1):
 
 
 @njit(cache=True, nogil=True, inline="always")
-def _nucleolus(n, u, v, nr, mid, k1, soft):
+def _nucleolus(n, u, v, nr, soft):
     """Irregular dense body; those above or below the focal plane look softer."""
     ex, ey = u - n[0] * nr, v - n[1] * nr
     r = n[2] * nr
@@ -683,7 +683,11 @@ class CellRenderer:
 
     def _chromosomes(self, img, i, sx, sy, view: View, amp, psf) -> None:
         p, s = self.pop, view.scale
-        x, y = (p.st[i, S_CX], p.st[i, S_CY]) if p.nebd[i] > 0 and p.mode[i] != 4 else (p.st[i, S_NX], p.st[i, S_NY])
+        # they start in the nucleus; as its envelope dissolves they are handed over to the spindle,
+        # which sits in the middle of the cell; daughters carry them in their new nuclei
+        g = 0.0 if p.mode[i] == SPREADING else p.nebd[i]
+        x = p.st[i, S_NX] + g * (p.st[i, S_CX] - p.st[i, S_NX])
+        y = p.st[i, S_NY] + g * (p.st[i, S_CY] - p.st[i, S_NY])
         draw_chromosomes(img, p.chrom[i], (x + sx - view.x0) * s, (y + sy - view.y0) * s, s, psf, amp)
 
     def dapi(self, view: View, blur_per_um: float, defocus: float) -> np.ndarray:
