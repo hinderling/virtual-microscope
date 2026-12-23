@@ -259,8 +259,12 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tab, tex, bank, NU, nn, VA, nv
                         H *= 1.0 - 0.65 * o
                     else:
                         # lamina propria: a sponge of fine strands around the cells
-                        s1 = 1.25 * np.exp(-(streak(bank, X * 3.7, Y * 3.7, th) / 0.36) ** 2) - 0.45 + 0.30 * lod1 * streak(bank, X * 12.1, Y * 12.1, th)
                         s3 = smp(tex, BLOB, X * 1.05 + 9, Y * 1.05)
+                        # single strands show in some places, elsewhere they melt into a felt
+                        w = sstep(-0.9, 1.1, smp(tex, BLOB, X * 0.55 + 40, Y * 0.55))
+                        s1 = (0.30 + 0.95 * w) * (np.exp(-(streak(bank, X * 3.3, Y * 3.3, th) / 0.42) ** 2) - 0.42)
+                        s1 += 0.34 * streak(bank, X * 1.5 + 70, Y * 1.5, th) + 0.14 * lod1 * streak(bank, X * 9.1, Y * 9.1, th)
+                        s1 += 0.12 * lod1 * smp(tex, CLOUD, X * 4.1, Y * 4.1 + 23)
                         E = 0.235 + 0.15 * s1 + 0.03 * cl + 0.03 * fine
                         H = 0.060 + 0.03 * s1
                         o = sstep(0.25, 1.35, s3 + 0.35 * cl - 0.55 * s1)
@@ -631,8 +635,8 @@ def _red_cells(X0, Y0, q, N, nl, RB, nr, tex, od):
             for i in range(i0, i1):
                 dx = X0 + (i + 0.5) * q - x
                 w1 = smp(tex, BLOB, dx * 3.0 + o, dy * 3.0)
-                u = (dx * c + dy * s) / a + 0.09 * w1
-                v = (-dx * s + dy * c) / b + 0.09 * smp(tex, BLOB, dx * 3.0, dy * 3.0 + o)
+                u = (dx * c + dy * s) / a + 0.065 * w1
+                v = (-dx * s + dy * c) / b + 0.065 * smp(tex, BLOB, dx * 3.0, dy * 3.0 + o)
                 rr = u * u + v * v
                 if rr >= 1.0:
                     continue
