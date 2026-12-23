@@ -239,6 +239,8 @@ def _sheet_rows(row0, row1, ox, oy, scale, c, shape, warp_x, warp_y, tile_f, til
                     ne = emax
                     rival = zero
                     gap = meet = zero
+                    ig = one / math.sqrt(ux[b, r] * ux[b, r] + uy[b, r] * uy[b, r] + f32(1e-6))
+                    fx, fy = -ux[b, r] * ig, -uy[b, r] * ig      # inward normal of the free edge
                     lap = f32(-9.0)          # how deep the pixel lies under a neighbour's lamella
                     under = zero
                     for k in range(m_t):
@@ -252,11 +254,20 @@ def _sheet_rows(row0, row1, ox, oy, scale, c, shape, warp_x, warp_y, tile_f, til
                             continue
                         ej = dp / math.sqrt(g2)
                         j = cand[k]
-                        # A border with a cell that does not reach this far is a free edge;
-                        # membrane tension rounds the corners of free edges
+                        # A border with a cell that does not reach this far is a free edge
+                        # (rivals come into range without a step)
                         other = ej + ragged + f32(3.0) * max(reach[k, r] - dist[k, r], zero)
+                        other += f32(TENSION) * _step3((ej - emax + f32(1.5)) * f32(0.25))
+                        # Membrane tension rounds the corner where two free edges meet: the more,
+                        # the sharper the turn (none for parallel edges, such as those towards
+                        # the two halves of a cell that only begins to divide)
+                        ig = one / math.sqrt(g2)
                         h = max(f32(TENSION) - abs(free - other), zero)
-                        free = min(free, other) - h * h * f32(0.25 / TENSION)
+                        turn = min(max(one - (gx * fx + gy * fy) * ig, zero), one)
+                        w = min(max(half + (free - other) * f32(0.5 / TENSION), zero), one)
+                        free = min(free, other) - turn * h * h * f32(0.25 / TENSION)
+                        fx += w * (gx * ig - fx)
+                        fy += w * (gy * ig - fy)
                         # Near a raised neighbour the margin ends just before touching it ...
                         rr = max(c[j, MH], c[i, MH])
                         rr *= rr
