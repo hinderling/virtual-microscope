@@ -116,68 +116,36 @@ def movie_pollen_tube(seed: int = 0) -> list[np.ndarray]:
 
 # ── 2. reaction_diffusion ────────────────────────────────────────────────────
 
-def _rd_egfp(gray: np.ndarray) -> np.ndarray:
-    """Authentic eGFP / TagGFP2 LUT from reaction_diffusion showcase."""
-    x = _gray2d(gray) / 255.0
-    r = (0.28 * np.power(x, 1.50) + 0.05 * x) * 255.0
-    g = (0.96 * np.power(x, 0.94) + 0.04 * x) * 255.0
-    b = (0.16 * np.power(x, 1.80) + 0.04 * x) * 255.0
-    return np.stack([r, g, b], axis=-1).clip(0, 255).astype(np.uint8)
-
-
-def _rd_mscarlet(gray: np.ndarray) -> np.ndarray:
-    """Authentic mScarlet3 LUT from reaction_diffusion showcase."""
-    x = _gray2d(gray) / 255.0
-    r = (0.98 * np.power(x, 0.93) + 0.02 * x) * 255.0
-    g = (0.52 * np.power(x, 1.30) + 0.04 * x) * 255.0
-    b = (0.16 * np.power(x, 1.95) + 0.02 * x) * 255.0
-    return np.stack([r, g, b], axis=-1).clip(0, 255).astype(np.uint8)
-
-
 def movie_reaction_diffusion(seed: int = 0) -> list[np.ndarray]:
-    """20x Gray-Scott spirals: activator-U (eGFP) + inhibitor-V (mScarlet3) + mid-video SLM pulse."""
+    """10x Min protein waves: label-free -> two-colour TIRF; a ring of light then starts a new wave."""
     from virtual_microscope.backends.reaction_diffusion import create_sim
+    from virtual_microscope.backends.reaction_diffusion.showcase import two_colour
 
-    sim = create_sim(grid_size=512, preset="spirals", seed=seed)
+    sim = create_sim(preset="waves", seed=seed)
     sim.auto_step = False
-    sim.current_objectiv = 20
+    for _ in range(20):
+        sim.step(dt=0.1)
 
-    # Establish mature self-organizing spiral waves
-    for _ in range(6):
-        sim.step(dt=1.0)
-
-    # Circular SLM perturbation mask slightly off-center so new wave trains radiate asymmetrically
-    yy, xx = np.ogrid[:512, :512]
-    slm_mask = ((xx - 236) ** 2 + (yy - 248) ** 2) <= 58 ** 2
-
-    n_frames = 96
+    yy, xx = np.mgrid[:512, :512]
+    ring = np.abs(np.hypot(xx - 262, yy - 250) - 46) < 9
+    dark = np.zeros_like(ring)
     frames: list[np.ndarray] = []
-    for i in range(n_frames):
-        # Mid-video SLM mask pulse (frames 32..44) seeding a fresh perturbation domain
-        if 32 <= i <= 44:
-            sim._handle_mask(slm_mask)
-        else:
-            sim._stim_mask = None
-
-        u_raw = snap_mode(sim, mode=1, exposure=50.0)
-        v_raw = snap_mode(sim, mode=2, exposure=50.0)
-
-        # Balanced multicolor merge: rich emerald activator-U + punchy fiery mScarlet3 crests
-        u_clean = np.clip(_gray2d(u_raw) - 10.0, 0.0, 255.0)
-        v_clean = np.clip((_gray2d(v_raw) - 14.0) * (255.0 / 241.0), 0.0, 255.0)
-        u_rgb = (_rd_egfp(u_clean).astype(np.float32) * 0.56).clip(0, 255).astype(np.uint8)
-        v_rgb = _rd_mscarlet(v_clean)
-        merged = screen_merge(u_rgb, v_rgb)
-        frames.append(merged)
-
-        # Keep stim mask active during the PDE step for the SLM pulse window
-        if 32 <= i <= 44:
-            sim._handle_mask(slm_mask)
-        else:
-            sim._stim_mask = None
-        sim.step(dt=0.26)
-
-    sim._stim_mask = None
+    for i in range(200):
+        lit = 96 <= i < 128
+        light = ring if lit else dark
+        colour = smoothstep(34.0, 56.0, float(i))
+        frame = None
+        if colour < 1.0:
+            sim.mode = 0
+            frame = to_rgb_gray(sim.snap_frame(mask=light, exposure=60.0))
+        if colour > 0.0:
+            sim.mode = 1
+            mind = sim.snap_frame(mask=light, exposure=55.0)
+            sim.mode = 2
+            merged = two_colour(mind, sim.snap_frame(mask=light, exposure=55.0))
+            frame = merged if frame is None else crossfade(frame, merged, colour)
+        frames.append(frame)
+        sim.step(dt=0.12)
     return frames
 
 
