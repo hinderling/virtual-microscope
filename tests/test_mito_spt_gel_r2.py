@@ -7,6 +7,7 @@ import time
 
 os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
 
+import cv2
 import numpy as np
 import pytest
 
@@ -102,6 +103,139 @@ def test_mito_continuous_steady_state_and_reversible_cccp_washout():
     for _ in range(40):
         sim.step()
     assert sim.get_network_state()["membrane_potential"] > 0.85
+
+
+# ── 1b. mito: continuity, step-size independence and bodies that do not overlap ──
+
+
+def _mito_sim(**kw):
+    from virtual_microscope.backends.mito import create_sim
+
+    sim = create_sim(**kw)
+    sim.auto_step = False
+    return sim
+
+
+def test_mito_motion_is_continuous_and_nothing_pops():
+    """Frame to frame the image changes smoothly: no object appears, vanishes or jumps."""
+    sim = _mito_sim(n_tubules=300, n_cells=3, fixed_dt=0.0, seed=4)
+    for _ in range(30):
+        sim.step(1.0)
+    sim.mode = 2
+    prev = sim.snap_frame(exposure=60.0).astype(np.float32)
+    peaks = []
+    for _ in range(40):
+        sim.step(0.5)
+        cur = sim.snap_frame(exposure=60.0).astype(np.float32)
+        d = np.abs(cur - prev)
+        # the largest change in any 5x5 neighbourhood, so camera noise does not count
+        peaks.append(float(cv2.blur(d, (5, 5)).max()))
+        prev = cur
+    peaks = np.array(peaks)
+    assert peaks.max() < 2.5 * np.median(peaks) + 12.0, f"a jump: {peaks}"
+
+
+def test_mito_behaviour_does_not_depend_on_step_size():
+    """Ten steps of 0.1 s do the same per second as one step of 1 s."""
+    out = {}
+    for dt, n in ((0.1, 300), (1.0, 30)):
+        sim = _mito_sim(n_tubules=300, n_cells=3, fixed_dt=0.0, seed=4)
+        for _ in range(n):
+            sim.step(dt)
+        st = sim.get_network_state()
+        out[dt] = (sim._time, st["n_fragments"], st["total_nodes"])
+    assert out[0.1][0] == pytest.approx(out[1.0][0], rel=1e-6)
+    for a, b in zip(out[0.1][1:], out[1.0][1:]):
+        assert abs(a - b) < 0.22 * max(a, b), f"{out}"
+
+
+def test_mito_bodies_keep_their_distance_and_stay_in_their_cell():
+    """Mitochondria push each other apart instead of overlapping, and stay inside their cell."""
+    from virtual_microscope.backends.mito.network import CELLID, COMP, KIND, MITO, R, X, Y, Z
+
+    sim = _mito_sim(n_tubules=420, n_cells=3, fixed_dt=0.0, seed=9)
+    for _ in range(45):
+        sim.step(1.0)
+    net = sim.net
+    n = net.n
+    live = (net.g[:n, KIND] == MITO).nonzero()[0]
+    xy = net.f[live][:, [X, Y]]
+    z = net.f[live, Z]
+    r = net.f[live, R]
+    cell = net.g[live, CELLID]
+    comp = net.g[live, COMP]
+    # nearest neighbour of a sample of nodes: never deeply inside each other
+    rng = np.random.default_rng(0)
+    deep = 0
+    for i in rng.choice(len(live), 400, replace=False):
+        # distance in space: two mitochondria may cross if one of them lies above the other
+        d = np.sqrt((xy[:, 0] - xy[i, 0]) ** 2 + (xy[:, 1] - xy[i, 1]) ** 2 + (z - z[i]) ** 2)
+        close = np.where(comp != comp[i], d, 1e9)   # parts of one mitochondrion may of course touch
+        k = int(np.argmin(close))
+        if close[k] < 0.45 * (r[i] + r[k]):
+            deep += 1
+    assert deep == 0, f"{deep} nodes sit inside another mitochondrion"
+
+    # every node is inside the cell it belongs to
+    from virtual_microscope.backends.mito.cells import F_IN
+    outside = 0
+    for i in range(len(live)):
+        k = int(cell[i])
+        g = sim.cells.fields[k]
+        gx = int(np.clip((xy[i, 0] + 64) / 2.0, 0, g.shape[1] - 1))
+        gy = int(np.clip((xy[i, 1] + 64) / 2.0, 0, g.shape[0] - 1))
+        outside += g[gy, gx, F_IN] < 0.25
+    assert outside < 0.02 * len(live), f"{outside}/{len(live)} nodes left their cell"
+
+
+def test_mito_ground_truth_matches_the_image():
+    """The label mask of the mitochondria covers what is bright in the MitoTracker frame."""
+    sim = _mito_sim(n_tubules=380, n_cells=3, fixed_dt=0.0, seed=12)
+    for _ in range(40):
+        sim.step(1.0)
+    sim.mode = 2
+    img = sim.snap_frame(exposure=70.0).astype(np.float32)
+    mask = sim.get_mito_mask()
+    assert mask.shape == img.shape[:2]
+    assert mask.max() >= 80
+    inside = img[mask > 0]
+    outside = img[mask == 0]
+    assert inside.mean() > 4.0 * outside.mean()
+    # a plain threshold finds most of the labelled mitochondria
+    found = np.unique(mask[img > np.percentile(img, 97)])
+    assert len(found[found > 0]) > 0.25 * mask.max()
+
+
+def test_mito_rendering_does_not_advance_the_biology():
+    """Snapping frames, panning or changing objective must not move a single mitochondrion."""
+    sim = _mito_sim(n_tubules=300, n_cells=3, fixed_dt=0.0, seed=6)
+    for _ in range(20):
+        sim.step(1.0)
+    before = sim.net.f[: sim.net.n].copy()
+    t0 = sim._time
+    for mode in (0, 1, 2, 3):
+        sim.mode = mode
+        sim.snap_frame(exposure=55.0)
+    sim.camera_offset = (30.0, -20.0)
+    sim.state_devices["Objective"] = {"label": "40x"}
+    sim.mode = 2
+    sim.snap_frame(exposure=55.0)
+    assert sim._time == t0
+    assert np.array_equal(before, sim.net.f[: sim.net.n])
+
+
+def test_mito_same_seed_same_result():
+    """Two sims with the same seed stay identical, device for device."""
+    a, b = _mito_sim(seed=21, fixed_dt=0.0), _mito_sim(seed=21, fixed_dt=0.0)
+    for sim in (a, b):
+        for _ in range(12):
+            sim.step(1.0)
+        sim.state_devices["Perfusion"] = {"state": 4, "label": "Drug"}
+        for _ in range(8):
+            sim.step(1.0)
+    assert a.get_network_state() == b.get_network_state()
+    a.mode = b.mode = 3
+    assert np.array_equal(a.snap_frame(exposure=60.0), b.snap_frame(exposure=60.0))
 
 
 # ── 2. spt: 100x grayscale TIRF/EMCCD + steady-state replenishment ──────────

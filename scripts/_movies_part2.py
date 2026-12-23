@@ -271,7 +271,12 @@ def _movie_microfluidics(seed: int = 0) -> list[np.ndarray]:
 
 
 def _movie_mito(seed: int = 0) -> list[np.ndarray]:
-    """Multi-cell confocal MitoTracker+TMRM -> CCCP fragmentation -> Washout recovery."""
+    """Living mitochondrial network: baseline reticulum -> CCCP -> washout recovery.
+
+    The shot opens on the phase image of the cells, dissolves into the two dyes, drifts across the
+    field, then watches one cell closely while an uncoupler takes the potential away and the washout
+    lets the network knit itself back together.
+    """
     from virtual_microscope.backends.mito import create_sim
     from virtual_microscope.backends.mito.showcase import compose_mito_tmrm_rgb
 
@@ -287,17 +292,24 @@ def _movie_mito(seed: int = 0) -> list[np.ndarray]:
         internal_scale=4,
     )
     sim.auto_step = False
+    for _ in range(20):            # let the network settle before the camera starts
+        sim.step()
 
     frames: list[np.ndarray] = []
     for i in range(96):
-        if i == 24:
+        if i == 30:                # move in on one cell for the drug
+            sim.state_devices["Objective"] = {"label": "40x"}
+        if i == 40:
             sim.state_devices["Perfusion"] = {"state": 4, "label": "Drug"}
-        elif i == 56:
+        elif i == 70:
             sim.state_devices["Perfusion"] = {"state": 6, "label": "Wash"}
         if i > 0:
             sim.step()
-        mt = snap_mode(sim, mode=2, exposure=66.0 + 18.0 * smoothstep(24.0, 55.0, float(i)))
-        tm = snap_mode(sim, mode=3, exposure=68.0 + 14.0 * smoothstep(56.0, 90.0, float(i)))
+        # The stage creeps the way a real one does, in fractions of a pixel
+        sim.camera_offset = (14.0 * smoothstep(0.0, 95.0, float(i)) - 4.0,
+                             9.0 * smoothstep(0.0, 95.0, float(i)))
+        mt = snap_mode(sim, mode=2, exposure=64.0 + 12.0 * smoothstep(40.0, 95.0, float(i)))
+        tm = snap_mode(sim, mode=3, exposure=70.0)
         fluo = compose_mito_tmrm_rgb(mt, tm)
         if i < 14:
             bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
