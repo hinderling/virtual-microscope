@@ -367,7 +367,8 @@ def _movie_neuron(seed: int = 0) -> list[np.ndarray]:
     from virtual_microscope.backends.neuron import create_sim
 
     stop_realtime_engine()
-    sim = create_sim(n_neurons=8, world_size=512, seed=seed, internal_scale=4)
+    # The culture students see by default; its lit neuron has three clear partners
+    sim = create_sim(n_neurons=8, world_size=512, seed=seed + 42, internal_scale=4)
     sim.auto_step = False
 
     # Light goes on a well-connected excitatory neuron that stands clear of its neighbours
@@ -392,12 +393,12 @@ def _movie_neuron(seed: int = 0) -> list[np.ndarray]:
             sim.apply_slm_mask(spot()[0])
         elif i == 57:
             sim.apply_slm_mask(np.zeros((512, 512), dtype=np.uint8))
-        elif i == 74:
+        elif i == 70:
             sim.enable_calcium_activity()
             sim.state_devices["Perfusion"] = {"state": 5, "label": "Drug_B"}
         if i > 0:
             # Crawling and growth are shown faster than the electrical activity
-            sim.step(dt=0.5 if i < 30 else 0.12)
+            sim.step(dt=0.5 if i < 30 else 0.12 if i < 70 else 0.2)
 
         a = smoothstep(30.0, 42.0, float(i))
         if a <= 0.0:
