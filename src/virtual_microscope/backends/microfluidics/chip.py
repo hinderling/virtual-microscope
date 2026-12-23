@@ -130,6 +130,39 @@ def _stamp_bubble(img, cx, cy, a, blur, amp):
             img[j, i] += amp * v
 
 
+@njit(cache=True, nogil=True)
+def _stamp_air(img, air, d_wall, cx, cy, r, scale, blur):
+    """A large bubble in the channel, clinging to the wall.
+
+    Air in water is a strong diverging lens: only the light through its centre reaches the
+    objective, all the rest of the bubble is black. In the middle it shows a tiny image of
+    the phase annulus of the condenser.
+    """
+    h, w = img.shape
+    rad = (r + 16.0) * scale
+    s = 0.35 * blur + 0.25
+    for j in range(max(0, int(cy - rad)), min(h, int(cy + rad) + 2)):
+        for i in range(max(0, int(cx - rad)), min(w, int(cx + rad) + 2)):
+            dx = (i - cx) / scale
+            dy = (j - cy) / scale
+            # the wall presses it a little out of round
+            a = math.atan2(dy, dx)
+            rho = math.sqrt(dx * dx + dy * dy) * (1.0 + 0.012 * math.cos(2.0 * a) + 0.008 * math.sin(3.0 * a))
+            d = r - rho
+            wet = 1.0 / (1.0 + math.exp(-(d_wall[j, i] - 1.0) / 0.5))
+            inside = 1.0 / (1.0 + math.exp(-max(-60.0, min(60.0, d / s))))
+            q = rho / r
+            light = 0.05 + 0.10 * q * q + 0.80 * math.exp(-((q / 0.40) ** 4))
+            light += 0.55 * math.exp(-0.5 * ((q - 0.21) / (0.045 + 0.02 * blur)) ** 2)
+            light += 0.16 * math.exp(-0.5 * ((d - 1.6) / (0.5 + 0.3 * blur)) ** 2)
+            v = inside * (light - 1.0 - img[j, i])
+            if d < 0.0:
+                v += 0.42 * math.exp(-0.5 * ((d + 1.0 + 0.6 * blur) / (0.6 + 0.5 * blur)) ** 2)
+                v += 0.10 * math.cos(2.1 * (-d) ** 0.85 - 1.2) * math.exp(d / 5.0) + 0.05 * math.exp(d / 9.0)
+            img[j, i] += wet * v
+            air[j, i] = wet * inside
+
+
 class PDMSChip:
     """One individual chip: rough walls plus its own few flaws."""
 
@@ -151,7 +184,7 @@ class PDMSChip:
         self.map_origin = float(c[0])
         x, y = np.meshgrid(c, c)
         g = self.geom
-        sdf = g.sdf_array(x, y)
+        sdf = g.sdf_array(x, y, bubble=False)
         shape = (n, n)
         p = MAP_PER_PX
         # Resist edge roughness: waves of some 10 µm, finer notches of 2-3 µm
@@ -172,6 +205,11 @@ class PDMSChip:
             rough += sgn * rng.uniform(0.9, 1.7) * np.exp(
                 -0.5 * (((x - wx) / sx) ** 2 + ((y - wy) / sy) ** 2))
         self.sdf = (sdf + rough * np.exp(-0.5 * (sdf / 9.0) ** 2)).astype(np.float32)
+        # Free medium: what cells and particles can enter, outside walls and trapped air
+        self.free = self.sdf
+        if g.bubble is not None:
+            bx, by, br = g.bubble
+            self.free = np.minimum(self.sdf, np.hypot(x - bx, y - by) - br + 1.8)
         self.taper = np.clip(2.5 + 0.8 * smooth_noise(rng, shape, 55 * p)
                              + 0.16 * smooth_noise(rng, shape, 7 * p), 0.9, 4.2).astype(np.float32)
         self.edge_gain = np.clip(0.92 + 0.24 * smooth_noise(rng, shape, 33 * p)
@@ -224,11 +262,11 @@ class PDMSChip:
         bulk += lifted * np.clip((-self.sdf - 2.0) / 3.0, 0.0, 1.0)
 
         # Protein from the medium: a hardly visible film, thicker in the slow corners
-        film = smooth_noise(rng, shape, 5.0 * p) + 0.8 * smooth_noise(rng, shape, 1.6 * p)
+        film = smooth_noise(rng, shape, 5.0 * p) + 1.1 * smooth_noise(rng, shape, 1.6 * p)
         cover = np.clip(smooth_noise(rng, shape, 46 * p) - 0.35, 0.0, 1.5)
         cover += 1.3 * np.exp(-np.maximum(self.sdf, 0.0) / 7.0)
         lumen = np.clip(self.sdf / 2.0, 0.0, 1.0)
-        bulk += 0.0085 * film * cover * lumen
+        bulk += 0.011 * film * cover * lumen
         self.bulk = bulk.astype(np.float32)
         self.film = (np.clip(cover, 0.0, 2.0) * lumen).astype(np.float32)
 
@@ -286,12 +324,17 @@ class PDMSChip:
                 y = (g.y_top + 3.4) if top else (g.y_bot - 3.4)
                 grain(x, y + rng.normal(0, 0.9), rng.uniform(0.5, 1.4), rng.uniform(0, 6),
                       rng.uniform(0.15, 0.45), rng.uniform(0.1, 0.7), rng.uniform(1.0, 1.6), 0.3)
-        # Specks stuck to the channel floor
-        for _ in range(int(rng.integers(4, 8))):
-            x = rng.uniform(g.x_merge - 60.0, self.size - 5.0)
-            y = rng.uniform(g.y_top + 8.0, g.y_bot - 8.0)
-            if g.sdf_scalar(x, y) > 5.0:
-                grain(x, y, rng.uniform(0.35, 0.8), 0.0, rng.uniform(0.12, 0.35), rng.uniform(0, 0.4))
+        # Specks stuck to the channel floor: platelets, bits of cells, salt. They lie in
+        # loose groups where the medium has stood for a while.
+        for _ in range(int(rng.integers(7, 11))):
+            x0, y0 = rng.uniform(0.0, self.size), rng.uniform(g.y_top - 60.0, g.y_bot + 60.0)
+            sx, sy = rng.uniform(6.0, 45.0), rng.uniform(4.0, 22.0)
+            for _ in range(int(rng.integers(1, 9))):
+                x, y = x0 + rng.normal(0, sx), y0 + rng.normal(0, sy)
+                if g.sdf_scalar(x, y) > 3.5:
+                    grain(x, y, float(np.clip(rng.lognormal(-0.85, 0.42), 0.2, 1.3)), rng.uniform(-0.5, 1.5),
+                          rng.uniform(0.10, 0.42), rng.uniform(0, 0.4), rng.uniform(1.0, 1.8),
+                          rng.uniform(0.0, 0.45))
 
         # One lint fibre, from a wipe or a lab coat; cellulose glows under UV
         x, y = self._solid_point(rng, hi=-32.0)
@@ -306,6 +349,16 @@ class PDMSChip:
         head = rng.uniform(0, np.pi)
         pts = self._curl(rng, x, y, rng.uniform(70.0, 150.0), 0.006, heading=head)
         self.scratch = (pts, rng.uniform(12.0, 30.0), smooth_noise(rng, (1, len(pts)), 6.0)[0])
+
+        # Dye that has fallen out of solution: bright specks on the floor and in crevices
+        self.specks = []
+        for _ in range(int(rng.integers(12, 20))):
+            x = rng.uniform(0.0, self.size)
+            y = rng.uniform(g.y_top - 40.0, self.size - 60.0)
+            d = g.sdf_scalar(x, y)
+            if d > 2.0 or (d > -2.5 and rng.random() < 0.5):
+                self.specks.append((x, y, float(np.clip(rng.lognormal(-0.7, 0.5), 0.25, 1.5)),
+                                    rng.uniform(0.15, 1.0) * (0.4 if y < g.cy else 1.0)))
 
         # Microbubbles from incomplete degassing sit together
         x, y = self._solid_point(rng, hi=-26.0)
@@ -411,7 +464,8 @@ class PDMSChip:
 
         Returns a dict: ``contrast`` relative phase-contrast brightness of all chip
         structures, ``lumen`` 0..1 share of channel, ``depth`` 0..1 local channel depth,
-        ``wall`` 0..1 the leaning wall, ``film`` and ``glow`` (autofluorescence).
+        ``wall`` 0..1 the leaning wall, ``film``, ``glow`` (autofluorescence) and
+        ``specks`` (precipitated dye).
         """
         scale = out_w / fov
         shape = (out_h, out_w)
@@ -473,6 +527,24 @@ class PDMSChip:
                 blur = math.hypot(0.45, 0.6 * cone * abs(z - focus)) * scale
                 _stamp_bubble(contrast, px, py, r * scale, blur, 0.62)
 
+        if self.geom.bubble is not None:
+            x, y, r = self.geom.bubble
+            px, py = (x - x0) * scale - 0.5, (y - y0) * scale - 0.5
+            air = np.zeros(shape, np.float32)
+            blur = math.hypot(0.5 / scale, 0.25 * cone * abs(0.5 * CHANNEL_DEPTH_UM - focus))
+            _stamp_air(contrast, air, d, px, py, r, scale, blur)
+            depth *= 1.0 - 0.97 * air
+
+        specks = np.zeros(shape, np.float32)
+        for x, y, r, amp in self.specks:
+            px, py = (x - x0) * scale - 0.5, (y - y0) * scale - 0.5
+            m = (4.0 * r + 6.0) * scale
+            if -m < px < out_w + m and -m < py < out_h + m:
+                w = math.hypot(r, cone * abs(focus) + 0.25)
+                _stamp_particle(specks, px, py, r * scale, 0.0, max(w * scale, 0.6),
+                                -amp * (r / w) ** 1.6, 1.0, 0.0, 0.0)
+        np.maximum(specks, 0.0, out=specks)
+
         lumen = np.clip(0.5 + (d - 0.5 * taper) * min(scale, 2.0) * 0.6, 0.0, 1.0)
         return {
             "contrast": contrast,
@@ -481,4 +553,5 @@ class PDMSChip:
             "wall": wall,
             "film": self.sample(self.film, x0, y0, fov, out_h, out_w),
             "glow": glow,
+            "specks": specks,
         }

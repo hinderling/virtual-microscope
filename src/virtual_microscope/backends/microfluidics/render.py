@@ -1,8 +1,8 @@
 """Image formation for the microfluidic chemotaxis chip.
 
-One pass over the cells produces maps of their physical properties in the camera field
-of view: thickness, optical phase, nuclei, granules. All channels, and the modular
-optics path, are made from these same maps, so the cells agree everywhere.
+``painter`` turns the state of the specimen into maps of physical properties (thickness,
+optical path, nuclei, internalised dye). All channels, and the modular optics path, are
+made from these same maps here, so the specimen agrees everywhere.
 
 Phase contrast is computed as in the instrument. The light behind the specimen is a
 complex wave ``exp(i*phase)``. Its slowly varying part passes through the phase ring,
@@ -21,202 +21,30 @@ import numpy as np
 from numba import njit
 
 from virtual_microscope.backends.microfluidics import chip as chip_mod
-from virtual_microscope.backends.microfluidics.particles import AGGREGATE, DEAD_CELL
-from virtual_microscope.pipeline.image_utils import fast_blur, make_periodic_tile
-from virtual_microscope.pipeline.threading_utils import parallel_ranges
+from virtual_microscope.backends.microfluidics.particles import AGGREGATE
+from virtual_microscope.pipeline.image_utils import fast_blur
 
-# Radians of phase per µm of cytoplasm (index 1.3505 in medium of 1.337, 550 nm)
-PHASE_PER_UM = 2.0 * math.pi * 0.0135 / 0.55
-EDGE_UM = 0.95                   # thickness of the thin sheet at the cell margin
+# Radians of phase per µm of cytoplasm. Lower than the index difference suggests, because
+# a real ring also lets much of the light diffracted by the bulk of a cell pass (shade-off)
+PHASE_PER_UM = 0.098
 HALO_UM = {10: 6.0, 20: 5.0, 40: 3.8, 100: 2.6}  # reach of the phase halo
 RING_AMPLITUDE = 1.25            # transmission of the phase ring
 PHASE_GAIN = 0.95                # loss of contrast by finite ring width and stray light
+FOCUS_UM = 2.0                   # the focus on crawling cells lies this far above the glass
 
 PDMS_LEVEL, LUMEN_LEVEL = 118.0, 134.0
 DYE_LEVEL = 158.0                # full-depth channel at C = 1, 50 ms
 DAPI_LEVEL = 172.0
-STREAK_S = 0.20                  # simulated seconds of drift during a 50 ms exposure
-
-
-# ── Cells ─────────────────────────────────────────────────────────────────────
-
-
-@njit(cache=True, nogil=True)
-def _cell_layers(
-    mask, dist, ss, ox, oy, height, body_r, tile_a, tile_b, tc, ts, tile_dx, tile_dy,
-    px, py, push, lobes, lobe_r, gran, gran_r, gran_p,
-    thick, phase, nuc, chrom,
-):
-    """Fill the property maps of one cell on a grid of ``ss`` samples per world px."""
-    h, w = mask.shape
-    tn = tile_a.shape[0]
-    inv = 1.0 / ss
-    nl = lobes.shape[0]
-    reach = 0.62 * body_r
-    for j in range(h):
-        y = oy + (j + 0.5) * inv
-        for i in range(w):
-            m = mask[j, i]
-            if m <= 0.0:
-                thick[j, i] = 0.0
-                phase[j, i] = 0.0
-                nuc[j, i] = 0.0
-                chrom[j, i] = 0.0
-                continue
-            x = ox + (i + 0.5) * inv
-            t = min(1.0, dist[j, i] * inv / reach)
-            dome = t * t * (3.0 - 2.0 * t)
-            dome = 0.45 * t + 0.55 * dome
-            # The cell is thickest over its nucleus; pseudopods and tail are flat
-            dn = 1e18
-            for q in range(nl):
-                dn = min(dn, (x - lobes[q, 0]) ** 2 + (y - lobes[q, 1]) ** 2)
-            dn /= 0.75 * body_r * body_r
-            dome *= 0.22 + 0.78 / (1.0 + dn * (1.0 + dn * (0.5 + dn / 6.0)))
-            hh = EDGE_UM + (height - EDGE_UM) * dome
-            # Texture of the endoplasm; two patterns turn into each other as it churns
-            tx = int((x - tile_dx) * 4.0 + 4096.0) % tn
-            ty = int((y - tile_dy) * 4.0 + 4096.0) % tn
-            a = tile_a[ty, tx]
-            b = tile_b[ty, tx]
-            tex = a * tc + b * ts
-            # Nucleus: lobes joined by thin bridges
-            # A slow warp keeps the lobes from being discs.
-            f = 0.0
-            xs = x - lobes[0, 0]
-            ys = y - lobes[0, 1]
-            u0 = x + 0.36 * math.sin(0.85 * ys + 1.9 * lobe_r[0] + 0.8 * ts) + 0.2 * math.sin(1.5 * xs + 2.0 * tc)
-            v0 = y + 0.36 * math.sin(0.80 * xs + 3.1 * lobe_r[0] - 0.7 * tc) + 0.2 * math.sin(1.4 * ys + 2.0 * ts)
-            for q in range(nl if dn < 1.4 else 0):
-                r2 = ((u0 - lobes[q, 0]) ** 2 + (v0 - lobes[q, 1]) ** 2) / (lobe_r[q] * lobe_r[q])
-                if r2 < 2.6:
-                    g = math.exp(-0.7 * r2 * r2)
-                    f = max(f, g) + 0.22 * min(f, g)
-                if q + 1 < nl:
-                    ex = lobes[q + 1, 0] - lobes[q, 0]
-                    ey = lobes[q + 1, 1] - lobes[q, 1]
-                    u = ((u0 - lobes[q, 0]) * ex + (v0 - lobes[q, 1]) * ey) / (ex * ex + ey * ey + 1e-6)
-                    u = min(1.0, max(0.0, u))
-                    r2 = (u0 - lobes[q, 0] - u * ex) ** 2 + (v0 - lobes[q, 1] - u * ey) ** 2
-                    r2 /= 0.34 * lobe_r[q] * lobe_r[q]
-                    if r2 < 1.4:  # beyond this the bridge is below the visible threshold
-                        f = max(f, 0.75 * math.exp(-0.75 * r2))
-            n = min(1.0, max(0.0, (f - 0.28) / 0.34))
-            n = n * n * (3.0 - 2.0 * n) * m
-            thick[j, i] = hh * m
-            phase[j, i] = m * (hh * (1.0 + 0.10 * tex * dome * (1.0 - 0.6 * n)))
-            nuc[j, i] = n * (0.72 + 0.28 * min(1.0, f))
-            chrom[j, i] = a
-
-    # Granules and vesicles. Where many pile up their effect saturates.
-    grains = np.zeros((h, w), np.float32)
-    for g in range(gran.shape[0]):
-        blur = math.sqrt(gran_r[g] ** 2 + (0.30 * gran[g, 2]) ** 2 + (0.35 * inv) ** 2)
-        amp = 4.6 * gran_p[g] * gran_r[g] * (gran_r[g] / blur) ** 1.4
-        cx = (gran[g, 0] - ox) * ss - 0.5
-        cy = (gran[g, 1] - oy) * ss - 0.5
-        rad = 2.6 * blur * ss
-        k = -0.5 / (blur * ss) ** 2
-        for j in range(max(0, int(cy - rad)), min(h, int(cy + rad) + 2)):
-            for i in range(max(0, int(cx - rad)), min(w, int(cx + rad) + 2)):
-                if mask[j, i] > 0.0:
-                    grains[j, i] += amp * math.exp(k * ((i - cx) ** 2 + (j - cy) ** 2))
-    for j in range(h):
-        for i in range(w):
-            if grains[j, i] != 0.0:
-                phase[j, i] += mask[j, i] * 2.4 * math.tanh(grains[j, i] / 2.4)
-
-    # Ruffled, actin-dense margin of the pushing pseudopods
-    for q in range(px.shape[0]):
-        if push[q] < 0.06:
-            continue
-        cx = (px[q] - ox) * ss - 0.5
-        cy = (py[q] - oy) * ss - 0.5
-        sg = 0.75 * ss
-        rad = 2.4 * sg
-        for j in range(max(0, int(cy - rad)), min(h, int(cy + rad) + 2)):
-            for i in range(max(0, int(cx - rad)), min(w, int(cx + rad) + 2)):
-                if mask[j, i] > 0.0:
-                    e = math.exp(-0.5 * ((i - cx) ** 2 + (j - cy) ** 2) / (sg * sg))
-                    phase[j, i] += mask[j, i] * 0.75 * push[q] * e
-
-
-class CellPainter:
-    """Rasterises the cell population into property maps of the field of view."""
-
-    def __init__(self, seed):
-        self._tile_a = make_periodic_tile(256, 2.4, seed=seed + 1)
-        self._tile_b = make_periodic_tile(256, 2.4, seed=seed + 2)
-        for t in ("_tile_a", "_tile_b"):
-            a = getattr(self, t).astype(np.float64)
-            setattr(self, t, (a - a.mean()) / a.std())
-
-    def paint(self, cells, time, x0, y0, scale, out_h, out_w):
-        shape = (out_h, out_w)
-        maps = {k: np.zeros(shape, np.float32) for k in ("thick", "phase", "nuc")}
-        # Outlines are drawn on a finer grid than the camera has at low magnification, so
-        # that cells of a few pixels still move and deform smoothly
-        n_ss = max(1, int(round((3.0 if scale < 1.5 else 4.0) / scale)))
-        heights = cells.heights()
-        boxes = []
-        for i in range(cells.n):
-            px, py = cells.nodes_x[i], cells.nodes_y[i]
-            c0 = int(math.floor((px.min() - 2.0 - x0) * scale))
-            r0 = int(math.floor((py.min() - 2.0 - y0) * scale))
-            c1 = int(math.ceil((px.max() + 2.0 - x0) * scale))
-            r1 = int(math.ceil((py.max() + 2.0 - y0) * scale))
-            if c1 > 0 and r1 > 0 and c0 < out_w and r0 < out_h:
-                boxes.append((i, c0, r0, c1, r1))
-        done = [None] * len(boxes)
-
-        def work(start, end):
-            for k in range(start, end):
-                done[k] = self._paint_one(cells, time, heights, boxes[k], x0, y0, scale, n_ss)
-
-        parallel_ranges(len(boxes), work, min_per_worker=3)
-        for (_, c0, r0, c1, r1), layers in zip(boxes, done):
-            a0, a1 = max(0, r0), min(out_h, r1)
-            b0, b1 = max(0, c0), min(out_w, c1)
-            for name, arr in zip(("thick", "phase", "nuc"), layers):
-                maps[name][a0:a1, b0:b1] += arr[a0 - r0:a1 - r0, b0 - c0:b1 - c0]
-        return maps
-
-    def _paint_one(self, cells, time, heights, box, x0, y0, scale, n_ss):
-        i, c0, r0, c1, r1 = box
-        ss = scale * n_ss
-        px, py = cells.nodes_x[i], cells.nodes_y[i]
-        w, h = (c1 - c0) * n_ss, (r1 - r0) * n_ss
-        ox, oy = x0 + c0 / scale, y0 + r0 / scale
-        poly = np.stack([(px - ox) * ss - 0.5, (py - oy) * ss - 0.5], 1)
-        raw = np.zeros((h, w), np.uint8)
-        cv2.fillPoly(raw, [np.rint(poly * 16.0).astype(np.int32)], 255, cv2.LINE_AA, 4)
-        dist = cv2.distanceTransform((raw > 127).astype(np.uint8), cv2.DIST_L2, 5)
-        dist = cv2.GaussianBlur(dist, (0, 0), 0.45 * ss)
-        mask = raw.astype(np.float32) * np.float32(1.0 / 255.0)
-        thick, phase, nuc, chrom = (np.empty((h, w), np.float32) for _ in range(4))
-        nl = int(cells.n_lobes[i])
-        churn = 0.55 * time + 2.4 * i
-        _cell_layers(
-            mask, dist, ss, ox, oy, float(heights[i]), float(cells.equiv_radius[i]),
-            self._tile_a, self._tile_b, math.cos(churn), math.sin(churn),
-            cells.lobes[i, 0, 0] + 13.7 * i, cells.lobes[i, 0, 1] + 5.3 * i,
-            px, py, cells.push_profile(i), cells.lobes[i, :nl], cells.lobe_size[i, :nl],
-            cells.granules[i], cells.granule_size[i], cells.granule_phase[i],
-            thick, phase, nuc, chrom,
-        )
-        nuc *= (1.0 + 0.16 * chrom) * np.float32(cells.nuc_brightness[i])
-        if n_ss == 1:
-            return thick, phase, nuc
-        size = (c1 - c0, r1 - r0)
-        return tuple(cv2.resize(a, size, interpolation=cv2.INTER_AREA) for a in (thick, phase, nuc))
+ENDOSOME_LEVEL = 74.0            # an endosome full of fluorescent peptide
+STREAK_S = 0.05                  # simulated seconds that pass during a 50 ms exposure
 
 
 # ── Drifting particles ────────────────────────────────────────────────────────
 
 
 @njit(cache=True, nogil=True)
-def _streak(img, cx, cy, dx, dy, r, spread, ring, amp, refractile, tilt):
-    """A particle that moves by (dx, dy) during the exposure."""
+def _streak(img, cx, cy, dx, dy, spread, ring, amp):
+    """A small particle that moves by (dx, dy) during the exposure."""
     h, w = img.shape
     ln = math.sqrt(dx * dx + dy * dy)
     fine = 0.6 * spread if ring <= 0.0 else 0.35 * min(spread, math.sqrt(ring))
@@ -228,53 +56,40 @@ def _streak(img, cx, cy, dx, dy, r, spread, ring, amp, refractile, tilt):
         y = cy + u * dy
         for j in range(max(0, int(y - rad)), min(h, int(y + rad) + 2)):
             for i in range(max(0, int(x - rad)), min(w, int(x + rad) + 2)):
-                d = math.sqrt((i - x) ** 2 + (j - y) ** 2)
-                if refractile:
-                    # A rounded dead cell acts as a small lens. It is never a perfect sphere.
-                    a = math.atan2(j - y, i - x) - tilt
-                    d *= 1.0 + 0.07 * math.cos(2.0 * a) + 0.05 * math.sin(3.0 * a + tilt)
-                    v = (0.62 + 0.25 * math.cos(a)) * math.exp(-((d / (0.72 * r)) ** 4))
-                    v -= 0.85 * math.exp(-0.5 * ((d - r) / (0.17 * r + 0.4 * (spread - r))) ** 2)
-                    v += 0.42 * math.exp(-0.5 * ((d - 1.42 * r) / (0.22 * r + 0.4 * (spread - r))) ** 2)
-                elif ring > 0.0:
-                    v = -math.cos(d * d / ring) * math.exp(-0.5 * (d / spread) ** 2 - 0.09 * d * d / ring)
+                d2 = (i - x) ** 2 + (j - y) ** 2
+                if ring > 0.0:
+                    v = -math.cos(d2 / ring) * math.exp(-0.5 * d2 / (spread * spread) - 0.09 * d2 / ring)
                 else:
-                    v = (-math.exp(-0.5 * (d / spread) ** 2)
+                    d = math.sqrt(d2)
+                    v = (-math.exp(-0.5 * d2 / (spread * spread))
                          + 0.45 * math.exp(-0.5 * ((d - 2.0 * spread) / (0.6 * spread)) ** 2))
                 img[j, i] += amp * v / n
 
 
-def paint_particles(sim, x0, y0, scale, shape, focus, objective, exposure, channel):
-    """Contrast (phase), share of DAPI signal, or displaced dye of the drifting debris."""
+def paint_debris(sim, x0, y0, scale, shape, focus, objective, exposure, fluorescent=False):
+    """Phase-contrast change caused by the drifting debris, or its own fluorescence."""
     p = sim.particles
     out = np.zeros(shape, np.float32)
     cone = chip_mod.CONE.get(int(objective), 0.055)
     t_open = STREAK_S * float(exposure) / 50.0
     for k in p.present():
-        dead = p.kind[k] == DEAD_CELL
-        if channel != "phase" and not dead:
+        if fluorescent and p.shine[k] <= 0.0:
             continue
         cx, cy = (p.x[k] - x0) * scale - 0.5, (p.y[k] - y0) * scale - 0.5
-        prof = 6.0 * p.z[k] * (1.0 - p.z[k])
-        u, v = sim.sample_velocity(p.x[k], p.y[k])
-        dx, dy = u * prof * t_open * scale, v * prof * t_open * scale
+        dx, dy = p.velocity[k] * t_open * scale
         off = abs(p.z[k] * chip_mod.CHANNEL_DEPTH_UM - focus)
         r = float(p.radius[k])
         w = math.hypot(r, cone * off)
         m = 4.0 * w * scale + 0.5 * math.hypot(dx, dy) + 4.0
         if not (-m < cx < shape[1] + m and -m < cy < shape[0] + m):
             continue
-        if channel == "phase":
-            amp = 0.55 if dead else (0.34 if p.kind[k] == AGGREGATE else 0.42) * p.strength[k] * (r / w)
-            ring = 0.10 * off * scale * scale if (cone * off > 1.1 * r and not dead) else 0.0
-            _streak(out, cx, cy, dx, dy, r * scale, w * scale, ring, amp, dead, p.spin[k])
+        if fluorescent:
+            _streak(out, cx, cy, dx, dy, w * scale, 0.0, -p.shine[k] * (r / w) ** 1.6)
         else:
-            size = (0.55 if channel == "dapi" else 0.85) * r
-            _streak(out, cx, cy, dx, dy, size * scale, math.hypot(size, cone * off) * scale, 0.0,
-                    -1.0, False, 0.0)
-    if channel != "phase":
-        np.maximum(out, 0.0, out=out)
-    return out
+            amp = (0.34 if p.kind[k] == AGGREGATE else 0.42) * p.strength[k] * (r / w)
+            ring = 0.10 * off * scale * scale if cone * off > 1.1 * r else 0.0
+            _streak(out, cx, cy, dx, dy, w * scale, ring, amp)
+    return np.maximum(out, 0.0) if fluorescent else out
 
 
 # ── Optics ────────────────────────────────────────────────────────────────────
@@ -286,7 +101,7 @@ def _wide_blur(a, sigma):
     if f == 1:
         return cv2.GaussianBlur(a, (0, 0), sigma, borderType=cv2.BORDER_REPLICATE)
     h, w = a.shape
-    small = cv2.resize(a, (w // f, h // f), interpolation=cv2.INTER_AREA)
+    small = cv2.resize(a, (max(1, w // f), max(1, h // f)), interpolation=cv2.INTER_AREA)
     small = cv2.GaussianBlur(small, (0, 0), sigma / f, borderType=cv2.BORDER_REPLICATE)
     return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
@@ -322,18 +137,41 @@ _LIGHT_CACHE: dict = {}
 
 
 def illumination(shape, kind):
-    """Lamp profile. It belongs to the microscope, so it does not move with the chip."""
+    """Lamp profile and dirt on the optics. Both stay in place when the chip moves."""
     key = (shape, kind)
     if key not in _LIGHT_CACHE:
         h, w = shape
         y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+        px, py = x / w * 512.0, y / h * 512.0
         x, y = x / w - 0.5, y / h - 0.5
         if kind == "lamp":      # Koehler light, condenser slightly off centre
             f = 1.0 - 0.34 * ((x - 0.07) ** 2 + 1.1 * (y + 0.05) ** 2) + 0.05 * x - 0.03 * y
+            dirt = 1.0
         else:                   # epi light guide, brighter towards one side
             f = np.exp(-0.95 * ((x + 0.09) ** 2 + 1.15 * (y - 0.06) ** 2))
+            dirt = 0.5
+        rng = np.random.default_rng(1234 if kind == "lamp" else 1235)
+        for _ in range(7):      # dust near the camera and in the field stop: soft discs
+            cx, cy, r = rng.uniform(20, 492), rng.uniform(20, 492), rng.uniform(5.0, 17.0)
+            d = np.hypot(px - cx, (py - cy) * rng.uniform(0.9, 1.1))
+            disc = 1.0 / (1.0 + np.exp(np.minimum((d - r) / 1.6, 50.0)))
+            rim = np.exp(-0.5 * ((d - r) / 2.2) ** 2)
+            f *= 1.0 - dirt * rng.uniform(0.006, 0.020) * (disc + 0.8 * rim)
         _LIGHT_CACHE[key] = (f / f.max()).astype(np.float32)
     return _LIGHT_CACHE[key]
+
+
+def _overlap(patch, shape):
+    """Slices of a patch and of the image where they overlap, or None."""
+    h, w = patch["phase"].shape
+    r, c = patch["row"], patch["col"]
+    a0, a1, b0, b1 = max(0, r), min(shape[0], r + h), max(0, c), min(shape[1], c + w)
+    if a0 >= a1 or b0 >= b1:
+        return None
+    return np.s_[a0 - r:a1 - r, b0 - c:b1 - c], np.s_[a0:a1, b0:b1]
+
+
+# ── Channels ──────────────────────────────────────────────────────────────────
 
 
 def render_phase(sim, x0, y0, fov, shape, scale):
@@ -341,11 +179,16 @@ def render_phase(sim, x0, y0, fov, shape, scale):
     chip = sim._chip_view(dz)
     maps = sim._cell_maps()
     img = PDMS_LEVEL + (LUMEN_LEVEL - PDMS_LEVEL) * chip["lumen"]
-    # The focus on the cells lies about 2 µm above the glass
-    drift = paint_particles(sim, x0, y0, scale, shape, dz + 2.0, sim.current_objectiv,
-                            sim._current_exposure, "phase")
+    drift = paint_debris(sim, x0, y0, scale, shape, dz + FOCUS_UM, sim.current_objectiv,
+                         sim._current_exposure)
     img *= 1.0 + chip["contrast"] + fast_blur(drift, 0.5)
     img *= phase_contrast(maps["phase"] * np.float32(PHASE_PER_UM), scale, sim.current_objectiv, dz)
+    for patch in maps["aloft"]:
+        where = _overlap(patch, shape)
+        if where is not None:
+            light = phase_contrast(patch["phase"] * np.float32(PHASE_PER_UM), scale,
+                                   sim.current_objectiv, dz - patch["height"])
+            img[where[1]] *= light[where[0]]
     img *= illumination(shape, "lamp")
     # The camera curve bends before white, so halos keep their shape
     knee = np.float32(188.0)
@@ -353,14 +196,25 @@ def render_phase(sim, x0, y0, fov, shape, scale):
     return np.where(img > knee, knee + 62.0 * (1.0 - np.exp(-over / 62.0)), np.maximum(img, 3.0))
 
 
+def _add_aloft(sim, out, name, dz, shape, scale):
+    """Add a map of the floating bodies, each blurred by its own distance from focus."""
+    cone = chip_mod.CONE.get(int(sim.current_objectiv), 0.055)
+    for patch in sim._cell_maps()["aloft"]:
+        where = _overlap(patch, shape)
+        if where is not None and patch[name].any():
+            s = math.hypot(0.4, 1.3 * cone * abs(dz - patch["height"]) * scale)
+            out[where[1]] += fast_blur(patch[name], s)[where[0]]
+
+
 def render_dapi(sim, x0, y0, fov, shape, scale, focus_blur=True):
     dz = float(sim.focal_plane) - float(sim.tissue_z) if focus_blur else 0.0
     chip = sim._chip_view(dz)
     maps = sim._cell_maps()
-    dead = paint_particles(sim, x0, y0, scale, shape, dz + 2.0, sim.current_objectiv,
-                           sim._current_exposure, "dapi")
-    signal = DAPI_LEVEL * maps["nuc"] + 150.0 * np.minimum(dead, 1.5) + 0.35 * maps["thick"]
-    sharp = cv2.GaussianBlur(signal, (0, 0), math.hypot(0.55, 0.24 * scale))
+    signal = DAPI_LEVEL * maps["nuc"] + 0.35 * maps["thick"]
+    lifted = np.zeros(shape, np.float32)
+    _add_aloft(sim, lifted, "nuc", dz, shape, scale)
+    signal += DAPI_LEVEL * lifted
+    sharp = cv2.GaussianBlur(signal, (0, 0), math.hypot(0.55, 0.22 * scale))
     out = 0.90 * sharp + 0.10 * _wide_blur(signal, 3.6 * scale)
     out = sim._focus_blur(out, dz)
     out += 26.0 * chip["glow"] + 1.6 + 0.7 * chip["film"]
@@ -379,19 +233,25 @@ def render_dye(sim, x0, y0, fov, shape, scale, focus_blur=True):
     c = cv2.warpAffine(conc, m, (w, h), flags=flags, borderMode=cv2.BORDER_REPLICATE)
     b = cv2.warpAffine(bound, m, (w, h), flags=flags, borderMode=cv2.BORDER_REPLICATE)
     np.clip(c, 0.0, 1.0, out=c)
-    # Cells and debris displace dye over their own height
-    solid = maps["thick"] / np.float32(chip_mod.CHANNEL_DEPTH_UM)
-    dead = paint_particles(sim, x0, y0, scale, shape, dz + 2.0, sim.current_objectiv,
-                           sim._current_exposure, "dye")
-    column = c * chip["depth"] * np.maximum(1.0 - 1.1 * solid - 0.32 * np.minimum(dead, 1.0), 0.2)
+    # Whatever is in the channel displaces dye over its own height
+    solid = maps["thick"].copy()
+    _add_aloft(sim, solid, "thick", dz, shape, scale)
+    solid /= np.float32(chip_mod.CHANNEL_DEPTH_UM)
+    column = c * chip["depth"] * np.maximum(1.0 - 1.1 * solid, 0.2)
     # Dye bound to protein film and soaked into the first microns of the elastomer
     column += 0.10 * b * (0.4 * chip["film"] + 1.2 * chip["wall"])
     # The camera sees the whole depth of the liquid at once: one part sharp, the rest
     # out of focus. That light also spreads over the dark PDMS.
     near = cv2.GaussianBlur(column, (0, 0), math.hypot(0.55, 0.34 * scale))
     out = 0.70 * near + 0.18 * _wide_blur(column, 4.6 * scale) + 0.12 * _wide_blur(column, 24.0 * scale)
+    out *= DYE_LEVEL
+    # What the cells have swallowed lies in the focal plane, and so do specks of dye
+    specks = ENDOSOME_LEVEL * maps["dye"]
+    specks += 90.0 * paint_debris(sim, x0, y0, scale, shape, dz + FOCUS_UM, sim.current_objectiv,
+                                  sim._current_exposure, fluorescent=True)
+    out += cv2.GaussianBlur(specks, (0, 0), math.hypot(0.5, 0.16 * scale))
     out = sim._focus_blur(out, dz)
-    return (DYE_LEVEL * out + 9.0 * chip["glow"] + 2.0) * illumination(shape, "epi")
+    return (out + 9.0 * chip["glow"] + 110.0 * chip["specks"] + 2.0) * illumination(shape, "epi")
 
 
 def transmitted_fields(sim, x0, y0, fov, shape, scale):
@@ -403,13 +263,16 @@ def transmitted_fields(sim, x0, y0, fov, shape, scale):
     """
     chip = sim._chip_view(0.0)
     maps = sim._cell_maps()
-    drift = paint_particles(sim, x0, y0, scale, shape, 2.0, sim.current_objectiv,
-                            sim._current_exposure, "phase")
+    drift = paint_debris(sim, x0, y0, scale, shape, FOCUS_UM, sim.current_objectiv,
+                         sim._current_exposure)
+    path, thick = maps["phase"].copy(), maps["thick"].copy()
+    _add_aloft(sim, path, "phase", 0.0, shape, scale)
+    _add_aloft(sim, thick, "thick", 0.0, shape, scale)
     solid = 1.0 - chip["lumen"]
     flaws = np.clip(chip["contrast"] + drift, -1.0, 0.8)
     dark = np.maximum(-flaws, 0.0)
-    opd = 0.62 * solid - 0.38 * flaws + 0.17 * maps["phase"]
+    opd = 0.62 * solid - 0.38 * flaws + 0.17 * path
     opd -= min(0.0, float(opd.min()))
-    absorb = 0.05 * solid + 0.55 * dark + 0.012 * maps["thick"]
-    scatter = 0.04 * solid + 0.9 * dark + 0.05 * np.maximum(maps["phase"] - maps["thick"], 0.0)
+    absorb = 0.05 * solid + 0.55 * dark + 0.012 * thick
+    scatter = 0.04 * solid + 0.9 * dark + 0.05 * np.maximum(path - thick, 0.0)
     return opd.astype(np.float32), absorb.astype(np.float32), scatter.astype(np.float32)

@@ -6,14 +6,16 @@ The parts:
 
 ``fluidics_pde``  geometry, laminar flow and the advection-diffusion of the dye
 ``chip``          the individual PDMS chip: rough leaning walls, dust, bubbles, flaws
-``particles``     debris and loose cells carried by the medium
-``cells``         crawling amoeboid cells: membrane, pseudopods, nucleus, granules
-``render``        image formation of all channels from one common state
+``particles``     debris, red cells and remains of dead cells
+``cells``         neutrophils: they arrive, stick, crawl and leave (``membrane``: contours)
+``painter``       turns this state into maps of thickness, optical path, nuclei, dye
+``render``        image formation of all channels from these common maps
 
 Channels:
-  - mode 0 (phase-contrast): chip, drifting debris and crawling cells
+  - mode 0 (phase-contrast): chip, drifting debris, red cells and crawling cells
   - mode 1 (DAPI):           segmented nuclei; lint and dust glow faintly
-  - mode 2 (fluorescein):    dye concentration times channel depth, displaced by cells
+  - mode 2 (fluorescein):    dye concentration times channel depth, displaced by cells;
+                             cells that were in the stream keep glowing endosomes
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ from virtual_microscope.backends.microfluidics.fluidics_pde import (
     YJunctionGeometry,
     YJunctionFluidicsPDE,
 )
+from virtual_microscope.backends.microfluidics.painter import CellPainter
 from virtual_microscope.backends.microfluidics.particles import SuspendedParticles
 
 DARK_LEVEL = 3.8      # camera offset in the fluorescence channels
@@ -145,6 +148,7 @@ class MicrofluidicsSim(SimBase):
             arm_width_ratio=0.55,
             fillet_nose=15.0,
             fillet_outer=14.0,
+            bubble_seed=self._seed + 555,
         )
 
         # Scale velocity slightly if caller passed custom flow_speed != 3.0
@@ -162,7 +166,7 @@ class MicrofluidicsSim(SimBase):
         self._noise_rng = np.random.default_rng(self._seed + 999)
 
         self.chip = PDMSChip(self.geom, self._seed + 777)
-        self._painter = render.CellPainter(self._seed + 404)
+        self._painter = CellPainter(self._seed + 404)
         self._reset_simulation_state(self._seed)
 
     # ── Initialization & Reset ───────────────────────────────────────────────
@@ -185,7 +189,7 @@ class MicrofluidicsSim(SimBase):
             self.pde.conc.fill(0.0)
             self.pde.bound.fill(0.0)
 
-        wall = (self.chip.sdf, self.chip.map_origin, 1.0 / self.chip.map_step)
+        wall = (self.chip.free, self.chip.map_origin, 1.0 / self.chip.map_step)
         self.cells = AmoeboidCells(self.n_cells, self._rng, self.geom, *wall)
         self.particles = SuspendedParticles(self.geom, self._rng, *wall)
         # The cells have been crawling before the first image, not yet sensing
@@ -299,10 +303,10 @@ class MicrofluidicsSim(SimBase):
         # 2. Crawling cells sense the live concentration field
         self._step_cells(dt, chemo_gain=self.chemotaxis_strength if self.has_gradient else 0.0)
 
-        # 3. Debris and loose cells drift with the live flow
+        # 3. Debris and red cells drift with the live flow, cells push them aside
         self.particles.step(
             dt, self._rng, self.pde.u, self.pde.v, self.pde.fluid, self.pde.dx,
-            self.pde.flow_top, self.pde.flow_bot, self._temp_diffusion_factor(),
+            self.pde.flow_top, self.pde.flow_bot, self._temp_diffusion_factor(), self.cells,
         )
         self._state_id += 1
 
@@ -310,7 +314,7 @@ class MicrofluidicsSim(SimBase):
         self.cells.step(
             dt, self._rng, motility=self._temp_motility_factor(), chemo_gain=chemo_gain,
             conc=self.pde.conc, u=self.pde.u, v=self.pde.v, fluid=self.pde.fluid,
-            grid_dx=self.pde.dx, has_flow=self.pde.flow_top + self.pde.flow_bot > 0.0,
+            grid_dx=self.pde.dx, flow=(self.pde.flow_top, self.pde.flow_bot),
         )
 
     # Per-cell state, read by analysis code
@@ -384,10 +388,11 @@ class MicrofluidicsSim(SimBase):
 
     def _cell_maps(self) -> dict:
         x0, y0, _, h, w, scale = self._current_fov()
-        key = (self._state_id, round(x0, 3), round(y0, 3), scale, h, w)
+        t_open = render.STREAK_S * self._current_exposure / 50.0
+        key = (self._state_id, round(x0, 3), round(y0, 3), scale, h, w, t_open)
         cached = self._cell_cache
         if cached is None or cached[0] != key:
-            maps = self._painter.paint(self.cells, self.time, x0, y0, scale, h, w)
+            maps = self._painter.paint(self.cells, self.particles, self.time, t_open, x0, y0, scale, h, w)
             cached = self._cell_cache = (key, maps)
         return cached[1]
 
