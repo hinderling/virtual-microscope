@@ -121,6 +121,19 @@ def test_picture_moves_with_the_stage_without_jumps(sim):
     assert np.abs(a - c).mean() < 0.35 * np.abs(a - look(sim, 100, 256 + px, 256)).mean()
 
 
+def test_no_pop_in_while_scanning(sim):
+    """Driving across tile seams and the feather edge: every frame is the previous one,
+    shifted. Nothing appears late, vanishes early or shimmers."""
+    sim.current_objectiv = 10
+    for x in (505.0, 730.0):
+        frames = []
+        for i in range(8):
+            sim.camera_offset = np.array([x + 3 * i - 256.0, 40.0])
+            frames.append(sim._dye()[0][..., :3].copy())
+        for a, b in zip(frames, frames[1:]):
+            assert np.abs(a[:, 3:] - b[:, :-3]).max() < 0.05
+
+
 def test_focus_is_sharpest_at_focus_height_and_edges_flip(sim):
     def sharp(im):
         return cv2.Laplacian(im[..., 1], cv2.CV_32F).var()
@@ -166,3 +179,17 @@ def test_only_camera_noise_differs_between_frames(sim):
     a, b = sim.snap_frame().astype(float), sim.snap_frame().astype(float)
     assert 0.3 < np.abs(a - b).mean() < 4.0
     assert np.abs(cv2.blur(a, (32, 32)) - cv2.blur(b, (32, 32))).max() < 1.5
+
+
+def test_darkfield_shows_rims_not_glowing_discs():
+    """Dried cells diffract at their edges: rims bright, interiors dim, glass dark."""
+    from virtual_microscope.pipeline.transmitted_optics import TransmittedOpticsEngine
+
+    s = BloodSmearSim(seed=0)
+    look(s, 100, 256, 256)
+    lab = (s.get_label_image("rbc") > 0).astype(np.uint8)
+    df = TransmittedOpticsEngine().render(s._render_transmitted_fields(), modality="darkfield", noise_std=0.0)
+    inside = cv2.erode(lab, np.ones((15, 15), np.uint8)) > 0
+    rim = (lab > 0) & ~(cv2.erode(lab, np.ones((5, 5), np.uint8)) > 0)
+    glass = cv2.dilate((s.get_label_image() > 0).astype(np.uint8), np.ones((25, 25), np.uint8)) == 0
+    assert df[rim].mean() > 1.5 * df[inside].mean() > 1.5 * df[glass].mean()

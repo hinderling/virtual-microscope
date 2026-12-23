@@ -216,9 +216,14 @@ class BloodSmearSim(SimBase):
         return mips[level], SPRITE_SCALE / level
 
     def _film(self, x0, y0, fov):
-        """Coarse map of dried plasma: thick end hazy, streaked along the smear."""
-        W, n = self._smear.W, 49
-        gx, gy = np.meshgrid(np.linspace(x0, x0 + fov, n), np.linspace(y0, y0 + fov, n))
+        """Coarse map of dried plasma: thick end hazy, streaked along the smear.
+
+        The nodes sit at fixed places on the slide, so the film does not shimmer
+        while the stage moves. Returns the map, its origin and its spacing."""
+        W, step = self._smear.W, fov / 64.0
+        gx0, gy0 = np.floor(x0 / step) * step, np.floor(y0 / step) * step
+        rows = int(np.ceil(64.0 * self.viewport_height / self.viewport_width)) + 3
+        gx, gy = np.meshgrid(gx0 + step * np.arange(67), gy0 + step * np.arange(rows))
         T = self._tex[..., 0]
 
         def noise(fx, fy, off):
@@ -230,10 +235,13 @@ class BloodSmearSim(SimBase):
         film = 0.55 + 0.9 * np.clip(-t, 0, 1.6)
         film = film * (1 + 0.16 * noise(0.55, 0.55, 40) + 0.22 * noise(0.08, 0.60, 210))
         if x0 + fov > 1.1 * W:  # behind the feather edge only streaks and a drying rim remain
-            e = np.stack([self._smear.edge(v, int(np.floor(v / W))) for v in gy[:, 0]])[:, None]
+            tile = np.floor(gy[:, :1] / W).astype(int)
+            e = np.empty(tile.shape)
+            for j in np.unique(tile):
+                e[tile == j] = self._smear.edge(gy[:, :1][tile == j], int(j))
             d = gx - e
             film = film * (1 - 0.72 * np.clip(d / 14 + 0.5, 0, 1)) + 0.35 * np.exp(-((d - 5) / 6.0) ** 2)
-        return np.maximum(film, 0.02).astype(np.float32)
+        return np.maximum(film, 0.02).astype(np.float32), float(gx0), float(gy0), float(step)
 
     def _dye(self):
         """Dye amounts (H, W, 6) in the field, and the same for dirt lying above the cells."""
@@ -283,7 +291,7 @@ class BloodSmearSim(SimBase):
                 raster_blobs(above, x0, y0, s, d.x[hi], d.y[hi], d.R[hi], d.body[hi], d.grain[hi], d.look[hi], T)
                 height += float(d.look[hi, 5].sum())
                 weight += len(hi)
-        raster_film(out, x0, y0, s, self._film(x0, y0, fov), np.array([0.040, 0.050, 0.022]), T)
+        raster_film(out, x0, y0, s, *self._film(x0, y0, fov), np.array([0.040, 0.050, 0.022]), T)
         if len(self._dye_cache) >= 6:
             self._dye_cache.pop(next(iter(self._dye_cache)))
         self._dye_cache[key] = hit = (out, above, height / max(weight, 1.0))
@@ -371,13 +379,15 @@ class BloodSmearSim(SimBase):
             dye, above, _ = self._dye()
         if above is not None:
             dye = dye + above
-        opd = np.clip(dye[..., 3] * 1.45, 0.0, 1.6)
+        # Dried cells under mounting medium: thin, with little index contrast left. They
+        # diffract at rims and granules only, so darkfield shows rings, not glowing discs.
+        opd = np.clip(dye[..., 3] * 0.85, 0.0, 1.2)
         fine = np.abs(opd - cv2.GaussianBlur(opd, (0, 0), 1.6))
         glass = -np.log(self._light.glass / self._light.glass.max()).astype(np.float32)
         field = OpticalPathField(
             opd=opd,
             absorb=np.clip(dye[..., :3].mean(2) * 0.24, 0.0, 0.40),
-            scatter=np.clip(1.9 * fine + 0.25 * dye[..., 5], 0.0, 1.4),
+            scatter=np.clip(0.8 * fine + 0.12 * dye[..., 5], 0.0, 1.0),
             rgb_absorb=((dye[..., :3] + glass) / 0.85).astype(np.float32),
             scale=float(self.current_objectiv) / 10.0,
         )

@@ -96,8 +96,8 @@ def _sausage(rng, R, thick, arc, span, bulge, wob=0.12):
 
 def _nucleus(rng, kind, R):
     if kind == "neutrophil":
-        if rng.random() < 0.05:  # band form: not yet segmented
-            return _sausage(rng, R, 0.20, 0.50, rng.uniform(2.6, 3.8), 0.15)
+        if rng.random() < 0.035:  # band form: not yet segmented
+            return _sausage(rng, R, 0.19, 0.50, rng.uniform(3.2, 4.2), 0.12, wob=0.06)
         n = int(rng.choice([2, 3, 4, 5], p=[0.12, 0.42, 0.34, 0.12]))
         return _lobed_nucleus(rng, n, rng.uniform(0.25, 0.33), R, (1.05, 1.75), (1.00, 1.42), (0.26, 0.55))
     if kind == "eosinophil":

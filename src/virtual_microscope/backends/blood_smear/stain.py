@@ -68,22 +68,22 @@ def bump(x):
 
 
 @njit(cache=True, nogil=True)
-def raster_film(out, x0, y0, scale, coarse, tint, T):
+def raster_film(out, x0, y0, scale, coarse, gx0, gy0, step, tint, T):
     """Dried plasma: a barely tinted, faintly grainy film on the glass."""
     H, W = out.shape[:2]
     ch, cw = coarse.shape
     for iy in range(H):
-        gy = (iy + 0.5) / H * (ch - 1)
-        j = min(int(gy), ch - 2)
-        fy = gy - j
         wy = y0 + (iy + 0.5) / scale
+        gy = (wy - gy0) / step
+        j = min(max(int(gy), 0), ch - 2)
+        fy = gy - j
         for ix in range(W):
-            gx = (ix + 0.5) / W * (cw - 1)
-            i = min(int(gx), cw - 2)
+            wx = x0 + (ix + 0.5) / scale
+            gx = (wx - gx0) / step
+            i = min(max(int(gx), 0), cw - 2)
             fx = gx - i
             film = ((coarse[j, i] * (1 - fx) + coarse[j, i + 1] * fx) * (1 - fy)
                     + (coarse[j + 1, i] * (1 - fx) + coarse[j + 1, i + 1] * fx) * fy)
-            wx = x0 + (ix + 0.5) / scale
             a, b, _ = tex3(T, wx * 5.3 + wy * 1.1, wy * 5.3 - wx * 1.1)
             film *= 1.0 + 0.16 * a + 0.13 * b
             if film < 0.0:
@@ -132,7 +132,8 @@ def raster_red(out, x0, y0, scale, x, y, R, look, dye, T):
                 pu, pv = u - L[L_OX], v - L[L_OY]
                 qa, qb = pu * cp + pv * sp, (pv * cp - pu * sp) * L[L_PASP]
                 q = np.sqrt(qa * qa + qb * qb) * (1.0 + 0.030 * cloud)
-                core = 1.0 - sstep(L[L_PIN], L[L_POUT], q)
+                lean = 1.5 * (ca * u + sa * v) / max(rho, 0.1)  # the window has a sharper side
+                core = 1.0 - sstep(min(L[L_PIN] + max(lean, 0.0), 0.9 * L[L_POUT]), L[L_POUT], q)
                 h *= 1.0 - L[L_PALLOR] * core
                 if L[L_TARGET] > 0.0:
                     h += e * L[L_TARGET] * (1.0 - sstep(0.2 * L[L_PIN], 0.86 * L[L_PIN], q))
