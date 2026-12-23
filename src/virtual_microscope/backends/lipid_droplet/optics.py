@@ -130,6 +130,11 @@ def bead_table(mag: int, mode: str, dn: float = DN_LIPID) -> np.ndarray:
         for b in range(N_Q - 2, -1, -1):
             if count[b] == 1 and b > 0:
                 prof[:, b] = prof[:, b + 1]
+        # The lamp has a finite bandwidth and size, so fringes fade with distance from focus
+        for b, z in enumerate(_depths()):
+            blur = 0.055 * abs(z) / extent(r) * (N_Q - 1)
+            if blur > 0.3:
+                prof[b] = cv2.GaussianBlur(prof[b].astype(np.float32)[None], (0, 0), sigmaX=blur, sigmaY=0.01, borderType=cv2.BORDER_REFLECT)[0]
         # Large droplets are never perfect spheres, which blurs the target-like rings inside
         q = np.linspace(0.0, 1.0, N_Q)
         soft = cv2.GaussianBlur(prof.astype(np.float32), (0, 0), sigmaX=7.0, sigmaY=0.01, borderType=cv2.BORDER_REFLECT)

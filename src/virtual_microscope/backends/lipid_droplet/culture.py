@@ -476,7 +476,7 @@ def relax_outlines(h, rad, nfree, nhalf):
 
 @njit(cache=True, nogil=True, fastmath=True)
 def advance_mitochondria(
-    decay, kick, yield_, mx, my, home, weight, wob, wobv, shove, spin, ang, half, cell,
+    decay, kick, yield_, mx, my, home, weight, wob, wobv, shove, spin, spinv, ang, half, cell,
     ex, ey, first, order, x, y, r, z, nfirst, nx, ny, nrad, noise, W, H,
 ):
     """Mitochondria wobble around a place fixed in their cell and dodge droplets."""
@@ -491,7 +491,8 @@ def advance_mitochondria(
         for d in range(2):
             wobv[m, d] = wobv[m, d] * decay + kick * 2.6 * noise[m, d]
             wob[m, d] += (1.0 - decay) * (wobv[m, d] - wob[m, d])
-        spin[m] = spin[m] * decay + kick * 0.45 * noise[m, 2]
+        spinv[m] = spinv[m] * decay + kick * 0.6 * noise[m, 2]
+        spin[m] += (1.0 - decay) * (spinv[m] - spin[m])
         px += wob[m, 0]
         py += wob[m, 1]
         qx = px + shove[m, 0]
@@ -537,26 +538,35 @@ def noise_tile(rng: np.random.Generator, shape: tuple[int, int], sigma: float) -
 class Churn:
     """Periodic texture that is renewed in place instead of being carried around.
 
-    Every step the tile fades a little and receives a randomly shifted copy of its own
-    kind.  Its statistics stay constant while each spot does its own random walk.
+    Three randomly shifted copies of one tile fade in and out one after the other; a copy
+    gets a new shift while it is invisible.  The variance stays constant, every spot changes
+    smoothly at its own pace (no flicker at any frame rate), and the state depends only on
+    the elapsed time.  ``tau`` is the time after which the pattern is no longer recognisable.
     """
 
     def __init__(self, tile: np.ndarray, tau: float, rng: np.random.Generator):
-        self.base, self.now, self.tau, self.rng = tile, tile, float(tau), rng
+        self.base, self.period, self.rng = tile, 3.0 * float(tau), rng
+        self.phase = np.arange(3) / 3.0 + rng.random() / 3.0
+        self.copies = [self._shifted() for _ in range(3)]
+        self._mix()
+
+    def _shifted(self) -> np.ndarray:
+        shift = tuple(int(self.rng.integers(n)) for n in self.base.shape)
+        return np.roll(self.base, shift, axis=(0, 1)) * (1.0 if self.rng.random() < 0.5 else -1.0)
+
+    def _mix(self) -> None:
+        # sin^2 envelopes a third of a period apart: the sum of their squares is 9/8
+        w = np.sin(np.pi * self.phase) ** 2 / math.sqrt(1.125)
+        self.now = cv2.addWeighted(cv2.addWeighted(self.copies[0], w[0], self.copies[1], w[1], 0.0), 1.0, self.copies[2], w[2], 0.0)
 
     def step(self, dt: float) -> None:
         if dt <= 0.0:
             return
-        a = math.exp(-dt / self.tau)
-        ny, nx = self.base.shape
-        jy, jx = int(self.rng.integers(ny)), int(self.rng.integers(nx))
-        b = math.sqrt(1.0 - a * a) * (1.0 if self.rng.random() < 0.5 else -1.0)
-        out = np.empty_like(self.now)
-        for ys, yd in ((slice(0, ny - jy), slice(jy, ny)), (slice(ny - jy, ny), slice(0, jy))):
-            for xs, xd in ((slice(0, nx - jx), slice(jx, nx)), (slice(nx - jx, nx), slice(0, jx))):
-                if ys.stop > ys.start and xs.stop > xs.start:
-                    out[yd, xd] = cv2.addWeighted(self.now[yd, xd], a, self.base[ys, xs], b, 0.0)
-        self.now = out
+        self.phase = self.phase + dt / self.period
+        for k in np.flatnonzero(self.phase >= 1.0):
+            self.phase[k] %= 1.0
+            self.copies[k] = self._shifted().astype(np.float32)
+        self._mix()
 
 
 class Culture:
@@ -734,7 +744,7 @@ class Culture:
         self.mx, self.my = x.copy(), y.copy()
         self.mwob, self.mwobv = np.zeros((m, 2)), np.zeros((m, 2))
         self.mshove = np.zeros((m, 2))
-        self.mspin = np.zeros(m)
+        self.mspin, self.mspinv = np.zeros(m), np.zeros(m)
         # Mitochondria radiate loosely from the nucleus
         c = np.array([self._centre(i) for i in range(self.n_cells)])
         self.mang = np.arctan2(self._dy(y - c[cell, 1]), self._dx(x - c[cell, 0])) + rng.normal(0.0, 0.7, m)
@@ -1096,7 +1106,7 @@ class Culture:
         decay = math.exp(-dt / tau)
         advance_mitochondria(
             decay, math.sqrt(1 - decay * decay), 1.0 - math.exp(-dt / 0.6),
-            self.mx, self.my, self.mhome, self.mweight, self.mwob, self.mwobv, self.mshove, self.mspin, self.mang,
+            self.mx, self.my, self.mhome, self.mweight, self.mwob, self.mwobv, self.mshove, self.mspin, self.mspinv, self.mang,
             self.mhalf, self.mcell, self.ex, self.ey, first, order, self.x, self.y, self.r, self.z,
             self.nfirst, self.nx, self.ny, self.nrad,
             self.rng.standard_normal((len(self.mx), 3), dtype=np.float32), self.W, self.H)

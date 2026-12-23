@@ -288,7 +288,9 @@ def compose_membrane(own, edge, free, thick, tube, body, grain, patchy, lumen, b
             if t <= f32(0.0):
                 # Bare glass; the margin of the next cell still glows through its blur
                 d = f - f32(0.9)
-                out[y, x] = f32(46.0) * amp * math.exp(-d * d * s2 * f32(0.6)) if f > f32(-12.0) else f32(0.0)
+                v = f32(46.0) * amp * math.exp(-d * d * s2 * f32(0.6)) if f > f32(-12.0) else f32(0.0)
+                # Footprints: membrane left behind by the cell that detached
+                out[y, x] = v + f32(4.5) * max(patchy[y, x] + f32(0.6) * grain[y, x], f32(0.0))
                 continue
             e = edge[y, x]
             w = tube[y, x]
@@ -298,7 +300,7 @@ def compose_membrane(own, edge, free, thick, tube, body, grain, patchy, lumen, b
             v = f32(0.0)
             if e < f32(26.0):
                 d = e - w
-                v = j * (amp * f32(150.0) * math.exp(-d * d * s2) + f32(24.0) * math.exp(-e / lean))
+                v = j * (amp * f32(150.0) * math.exp(-d * d * s2) + f32(30.0) * math.exp(-e / lean))
                 if w > f32(0.05):
                     v += min(w, one) * f32(62.0) * math.exp(-max(d, f32(0.0)) * f32(0.8))
             if f < f32(20.0):
@@ -606,7 +608,7 @@ class Scene:
         mito = z()
         j, mx, my = self._visible(c.mx, c.my, 8.0, view)
         dz = c.mz[j] * 0.75 * c.top[c.mcell[j]] - focus
-        sig = np.sqrt(c.mhalf[j, 1] ** 2 + s0 ** 2 + (0.8 * blur * dz) ** 2)
+        sig = np.sqrt((0.85 * c.mhalf[j, 1]) ** 2 + s0 ** 2 + (0.5 * blur * dz) ** 2)
         amp = c.mdark[j] * (c.mhalf[j, 1] / sig) ** 1.3
         optics.stamp_rods(mito, own, mx, my, c.mang[j] + c.mspin[j], c.mhalf[j, 0], sig, c.mbend[j], amp, c.mcell[j], scale)
 
@@ -811,9 +813,19 @@ class Scene:
         optics.stamp_balls(hole, px, py, c.r[i], sig, 0.030 * c.r[i], scale, optics.ball_table())
         inside = np.minimum(np.maximum(g["edge"] - F32(1.5), 0.0) * F32(0.4), F32(1.0))
         img *= F32(1.0) - np.minimum(hole, F32(0.6)) * inside
+        # Endocytic vesicles and lysosomes carry some of the marker
+        ves = np.zeros((H, W), dtype=F32)
+        k = np.flatnonzero(c.mhalf[:, 0] < 0.5)
+        j, px, py = self._visible(c.mx[k], c.my[k], 6.0, view)
+        k = k[j]
+        z = c.mz[k] * 0.75 * c.top[c.mcell[k]] - focus
+        sig = np.sqrt((0.6 * c.mhalf[k, 1]) ** 2 + self.psf(mag) ** 2 + (0.5 * optics.blur_per_px(mag) * z) ** 2)
+        optics.stamp_rods(ves, g["own"], px, py, c.mang[k], c.mhalf[k, 0], sig, c.mbend[k],
+                          26.0 * c.mdark[k] ** 2 * (0.6 * c.mhalf[k, 1] / sig) ** 1.5, c.mcell[k], scale)
+        img += ves
         d = self.dirt
         dead = d.corpse_picture("thick", view, 0.5 + 0.45 * optics.blur_per_px(mag) * abs(d.CORPSE_Z - focus))
         if dead is not None:
             img += F32(38.0) * dead
         img = fast_blur(img, max(0.35, 0.35 * s * scale))
-        return img + F32(0.10 * (1.0 - self.sectioning)) * fast_blur(img, 9.0 * scale) + F32(2.0)
+        return img + F32(0.17 * (1.0 - self.sectioning)) * fast_blur(img, 9.0 * scale) + F32(2.0)
