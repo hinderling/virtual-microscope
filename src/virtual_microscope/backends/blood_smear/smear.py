@@ -379,7 +379,7 @@ def _echinocyte(rng):
     c = (np.arange(n) + rng.normal(0, 0.16, n)) * 2 * np.pi / n + rng.uniform(0, 6)
     out = np.full(K, 0.90)
     for a in c:
-        out += rng.uniform(0.06, 0.15) * np.exp(-(_wrap(THETA - a) / 0.115) ** 2)
+        out += rng.uniform(0.04, 0.16) * np.exp(-(_wrap(THETA - a) / rng.uniform(0.09, 0.15)) ** 2)
     return RBC_R * rng.uniform(0.86, 0.98) * out * (1 + _harmonics(rng, 1, (0.03, 0.015))[0])
 
 
@@ -434,7 +434,7 @@ def _rest_outline(rng, kind, flat):
 
 # Optical density of eosin-stained haemoglobin and of the RNA-tinted young cell
 HB = np.array([0.135, 0.420, 0.375])
-HB_YOUNG = np.array([0.235, 0.405, 0.300])
+HB_YOUNG = np.array([0.190, 0.410, 0.330])
 
 
 def _appearance(rng, kinds, flat, wet):
@@ -467,6 +467,7 @@ def _appearance(rng, kinds, flat, wet):
         if name == "spherocyte":
             L[i, L_THICK] *= 1.30
             L[i, L_PALLOR] = 0.0
+            L[i, L_EDGE] = rng.uniform(1.3, 2.0)  # a ball, not a disc
             L[i, L_ASYM] *= 0.4
         elif name == "sickle":
             L[i, L_THICK] *= 1.18
@@ -480,16 +481,16 @@ def _appearance(rng, kinds, flat, wet):
             L[i, L_POUT] = rng.uniform(0.78, 0.86)
             L[i, L_PIN] = rng.uniform(0.40, 0.52)
         elif name == "polychromatic":
-            L[i, L_PALLOR] *= 0.12
+            L[i, L_PALLOR] *= 0.25
             L[i, L_THICK] *= 0.95
-            mix = rng.uniform(0.45, 1.0)
+            mix = rng.uniform(0.35, 0.95)
             dye[i] = HB * (1 - mix) + HB_YOUNG * mix
         elif name == "echinocyte":
             L[i, L_PALLOR] *= 0.75
             L[i, L_MOTTLE] = 0.12
         elif name == "stomatocyte":
-            L[i, L_PASP] = rng.uniform(2.6, 3.8)
-            L[i, L_POUT], L[i, L_PIN] = 0.80, 0.30
+            L[i, L_PASP] = rng.uniform(1.9, 3.0)
+            L[i, L_POUT], L[i, L_PIN] = 0.80, rng.uniform(0.0, 0.22)
             L[i, L_PALLOR] = rng.uniform(0.7, 0.9)
         elif name in ("elliptocyte", "teardrop"):
             L[i, L_PALLOR] *= 0.9
@@ -506,7 +507,7 @@ WHITE_OUTLINE = {  # relative low-harmonic roughness, softness against red cells
     "monocyte": ((0.055, 0.042, 0.034, 0.024, 0.016), 0.38),
     "eosinophil": ((0.028, 0.022, 0.016, 0.010, 0.008), 0.10),
     "basophil": ((0.034, 0.026, 0.018, 0.012, 0.010), 0.14),
-    "smudge": ((0.20, 0.13, 0.10, 0.08, 0.06), 0.55),
+    "smudge": ((0.24, 0.12, 0.06, 0.04, 0.03), 0.55),
 }
 
 
@@ -544,7 +545,7 @@ class Smear:
 
     def density(self, x):
         t = np.asarray(x) / self.W
-        return np.where(t < 0, 1.12 + 0.75 * _ramp(-t / 1.4), np.where(t < 1, 1.12 - 0.24 * t, 0.88))
+        return np.where(t < 0, 1.12 + 1.15 * _ramp(-t / 1.4), np.where(t < 1, 1.12 - 0.24 * t, 0.88))
 
     def overlap(self, x):
         t = np.asarray(x) / self.W
@@ -568,6 +569,18 @@ class Smear:
             out = out + b * np.sin(np.pi * f) ** 2 * np.sin(2 * np.pi * h * f + own.uniform(0, 6.28))
         return np.clip(out, 1.2, 1.9) * W
 
+    def height(self, x, y):
+        """Height of the cells above the nominal focus (um): glass is never perfectly
+        flat and the film gets thicker. Zero where the slide is first looked at."""
+        ph = np.random.default_rng([self.seed, 92]).uniform(0, 6.28, 4)
+
+        def h(x, y):
+            u, v = x / 512.0, y / 512.0
+            return (0.16 * np.sin(5.1 * u + 1.7 * v + ph[0]) + 0.13 * np.sin(1.9 * u - 5.7 * v + ph[1])
+                    + 0.07 * np.sin(9.3 * u + 7.1 * v + ph[2]) + 0.45 * _ramp(-x / self.W / 1.4))
+
+        return float(h(x, y) - h(0.5 * self.W, 0.5 * self.W))
+
     # -- red cells --------------------------------------------------------------
 
     def _rng(self, tag, k=0, j=0):
@@ -587,7 +600,7 @@ class Smear:
             m = 3 * n + 16
             x, y = np.interp(rng.random(m), cdf, gx), rng.uniform(y0, y1, m)
             lump = sum(a * np.sin(kx * x + ky * y + p) for a, kx, ky, p in waves) / np.sqrt(7.0)
-            ok = rng.random(m) < np.clip(0.55 + 0.38 * lump, 0.10, 1.0)
+            ok = rng.random(m) < np.clip(0.55 + 0.27 * lump * (1 - 0.45 * np.clip(-x / self.W, 0, 1)), 0.10, 1.0)
             for wx, wy, wr in keep_out:
                 ok &= (x - wx) ** 2 + (y - wy) ** 2 > (wr + 2.0) ** 2
             xs.append(x[ok]), ys.append(y[ok])
@@ -612,7 +625,7 @@ class Smear:
         r0 = RBC_R * rng.normal(1.0, 0.045, n)[:, None] * (1 + 0.07 * flat[:, None])
         rest = r0 * (1 + _harmonics(rng, n, (0.020, 0.017, 0.010, 0.006, 0.004)))
         # Pulled along by the spreading film: weak common elongation
-        el = np.abs(rng.normal(0, 0.05, n))[:, None]
+        el = (np.abs(rng.normal(0, 0.05, n)) * np.where(rng.random(n) < 0.07, 2.4, 1.0))[:, None]
         rest *= 1 + el * np.cos(2 * (THETA[None] - rng.normal(0.25, 0.7, (n, 1))))
         discs = np.zeros((n, SICKLE_DISCS, 3), dtype=np.float32)
         for i in np.flatnonzero(kinds):
@@ -649,7 +662,7 @@ class Smear:
         stack = cat([red.stack, fz.stack, np.full(nw, -1)]).astype(np.int64)
         pos = cat([red.pos, fz.pos, np.zeros(nw, np.int64)]).astype(np.int64)
         bond = cat([red.bond, fz.bond, np.zeros(nw)])
-        for n_iter, contact in ((30, 1.0), (30, 0.985), (30, 0.965)):
+        for n_iter, contact in ((30, 1.0), (30, 0.97), (30, 0.94)):
             pairs = _find_pairs(x, y, R.max(1).astype(np.float64), mob, soft, 3.5, period)
             _settle(x, y, R, mob, uid, overlap, stack, pos, bond, pairs, n_iter, contact, period)
         # Sickles are stiff polymers: they push, but keep their own shape.
@@ -743,10 +756,12 @@ class Smear:
             n = int(rng.poisson(self.n_wbc * (1.0 if k <= 0 else 0.75))) if k <= 1 else 0
             types = [names[i] for i in rng.choice(len(names), n, p=frac)]
         ghosts = [] if (k > 1 or self.n_wbc == 0) else ["smudge"] * int(
-            home and self.n_wbc >= 8 or (not home and rng.random() < 0.6))
+            home and self.n_wbc >= 8 or (not home and rng.random() < 0.4))
         out = []
         for i, t in enumerate(types + ghosts):
             radius = (self.white_types[t]["size_um"] / 2 / UM_PER_UNIT) * rng.uniform(0.93, 1.07)
+            if t == "lymphocyte" and rng.random() < 0.25:  # large lymphocyte
+                radius *= rng.uniform(1.12, 1.35)
             if i < len(spots):
                 x, y = spots[i]
             else:
@@ -834,13 +849,13 @@ class Smear:
         pool = list(rng.permutation(np.flatnonzero(red.kind == 0)))
         stacks = []
         while want >= 3 and len(pool) >= 3:
-            m = min(want, len(pool), int(rng.integers(4, 10)))
+            m = min(want, len(pool), int(rng.choice([4, 5, 6, 7, 8, 10, 13])))
             if want - m in (1, 2):
                 m = min(want, len(pool))
             idx = [int(pool.pop()) for _ in range(m)]
             want -= m
             step = RBC_R * 2 * rng.uniform(0.30, 0.50)
-            ang, turn = rng.uniform(0, 2 * np.pi), rng.normal(0, 0.10)
+            ang, turn = rng.uniform(0, 2 * np.pi), rng.normal(0, 0.13)
             x, y = red.x[idx[0]], red.y[idx[0]]
             for _ in range(12):
                 if all(np.hypot(x - a, y - b) > r + 16 for a, b, r in keep_out):
@@ -849,7 +864,7 @@ class Smear:
             for q, i in enumerate(idx):
                 red.x[i], red.y[i] = x, y
                 red.stack[i], red.pos[i] = int(red.uid[idx[0]]), q
-                red.bond[i] = step * rng.uniform(0.82, 1.18)
+                red.bond[i] = step * rng.uniform(0.70, 1.35)
                 t = THETA - ang
                 squeeze = rng.uniform(0.80, 0.92)  # coins lean against each other
                 red.R[i] = RBC_R * 1.03 / np.sqrt((np.cos(t) / squeeze) ** 2 + np.sin(t) ** 2) \
@@ -859,7 +874,7 @@ class Smear:
                 red.look[i, L_RIM] += 0.14
                 x += np.cos(ang) * red.bond[i]
                 y += np.sin(ang) * red.bond[i]
-                ang += turn + rng.normal(0, 0.10)
+                ang += turn + rng.normal(0, 0.16)
             stacks.append({"indices": idx, "center": (0.0, 0.0),
                            "angle_deg": float(np.degrees(ang) % 180.0), "n_cells": m})
         return stacks
@@ -873,12 +888,12 @@ class Smear:
             r = rho * red.R[i, int(a / (2 * np.pi) * K) % K]
             rows.append((red.x[i] + r * np.cos(a), red.y[i] + r * np.sin(a), rng.uniform(0.62, 0.92), 0.95, 1.30, 0.42, 0.7))
         for i in np.flatnonzero(red.kind == KIND["basophilic_stippling"]):
-            for _ in range(int(rng.integers(22, 60))):
+            for _ in range(int(rng.integers(30, 90))):
                 a, rho = rng.uniform(0, 2 * np.pi), 0.88 * np.sqrt(rng.random())
                 r = rho * red.R[i, int(a / (2 * np.pi) * K) % K]
-                q = rng.uniform(0.35, 1.0)
-                rows.append((red.x[i] + r * np.cos(a), red.y[i] + r * np.sin(a), rng.uniform(0.20, 0.42),
-                             0.75 * q, 0.62 * q, 0.16 * q, 0.0))
+                q = rng.uniform(0.12, 0.72)
+                rows.append((red.x[i] + r * np.cos(a), red.y[i] + r * np.sin(a), rng.uniform(0.16, 0.38),
+                             0.70 * q, 0.62 * q, 0.20 * q, 0.0))
         return np.array(rows, float).reshape(-1, 7)
 
     # -- platelets, stain and dirt --------------------------------------------------
@@ -910,14 +925,14 @@ class Smear:
                 if not clump[0]:
                     clump[0], clump[1] = px, py
                 clump[2] -= 1
-        r = np.where(rng.random(n) < 0.05, rng.uniform(3.0, 4.2, n), rng.uniform(1.35, 2.25, n))
+        r = np.where(rng.random(n) < 0.05, rng.uniform(3.0, 4.2, n), rng.uniform(1.45, 2.5, n))
         on = covered_by(x, y, red.x, red.y, red.R) >= 0 if len(red) and n else np.zeros(n, bool)
         look = np.stack([rng.random(n), rng.random(n), np.where(on, rng.uniform(0.5, 0.9, n), 0.0),
                          rng.uniform(0.35, 0.6, n), rng.uniform(0.5, 0.8, n), np.zeros(n)], 1).astype(np.float32)
         tone = rng.normal(1, 0.14, (n, 1)).clip(0.6, 1.4)
         body = np.array([[0.150, 0.250, 0.090]]) * tone * rng.normal(1, 0.06, (n, 3))
         grain = np.array([[0.44, 0.86, 0.32]]) * tone * rng.uniform(0.6, 1.15, (n, 1))
-        R = _tiny_outline(rng, n, r, (0.13, 0.09, 0.07, 0.05, 0.045, 0.04))
+        R = _tiny_outline(rng, n, r, (0.12, 0.07, 0.045, 0.03, 0.02, 0.02))
         return Blobs(x, y, R, body.astype(np.float32), grain.astype(np.float32), look)
 
     def _make_dirt(self, rng, tile, k, j):
@@ -937,11 +952,11 @@ class Smear:
             x, y = anywhere()
             for _ in range(int(rng.integers(3, 16))):
                 add(x + rng.normal(0, 3.4), y + rng.normal(0, 2.6), rng.lognormal(-0.75, 0.45),
-                    purple * rng.uniform(0.5, 1.3), 0.5, rng.uniform(0.9, 1.7), 0.35)
-        for _ in range(int(rng.poisson(75 * area))):  # crumbs of protein and lysed cells in the film
+                    purple * rng.uniform(0.4, 1.0), 0.5, rng.uniform(0.55, 1.1), 0.35)
+        for _ in range(int(rng.poisson(120 * area))):  # crumbs of protein and lysed cells in the film
             x, y = anywhere()
             c = np.array([[0.10, 0.16, 0.07], [0.16, 0.15, 0.06], [0.07, 0.13, 0.12]])[rng.integers(3)]
-            add(x, y, rng.lognormal(-0.70, 0.45), c * rng.uniform(0.5, 1.6), 0.10, rng.uniform(-0.1, 0.3), 0.5)
+            add(x, y, rng.lognormal(-0.70, 0.45), c * rng.lognormal(0.0, 0.5), 0.12, rng.uniform(-0.1, 0.3), 0.5)
         for _ in range(int(rng.poisson(7 * area))):  # refractile dust, colourless
             x, y = anywhere()
             add(x, y, rng.lognormal(-0.15, 0.4), np.array([0.22, 0.22, 0.24]) * rng.uniform(0.4, 1.2),

@@ -145,8 +145,8 @@ def raster_red(out, x0, y0, scale, x, y, R, look, dye, T):
                     lim = L[L_POUT] * 0.72
                     hole = 1.0 - sstep(lim, lim + 0.07 + 0.18 * aa, qe)
                     h *= 1.0 - 0.80 * wet * hole
-                    h += 0.30 * wet * bump((qe - lim - 0.06) / 0.07)
-                    path = h + wet * hole * (0.9 + 0.5 * grain)
+                    h += 0.34 * wet * bump((qe - lim - 0.05) / 0.06)
+                    path = h + wet * hole * (1.0 + 0.30 * bead)
                 h *= L[L_THICK]
                 out[iy, ix, 0] += h * dye[c, 0]
                 out[iy, ix, 1] += h * dye[c, 1]
@@ -246,12 +246,12 @@ def raster_blobs(out, x0, y0, scale, x, y, R, body, grain_od, look, T):
                         out[iy, ix, q] *= k
                 if s <= -aa:
                     continue
-                cloud, grain, fine = tex3(T, tu + dx * 6.0, tv + dy * 6.0)
+                cloud, grain, fine = tex3(T, tu + dx * 5.0, tv + dy * 5.0)
                 e = sstep(0.0, 1.0, (s + aa) / ew)
                 b = e * (1.0 + 0.20 * cloud + 0.10 * grain)
                 g = 0.0
                 if granular:
-                    g = e * sstep(-0.6, 1.3, 0.45 * grain + 0.55 * cloud + 2.0 * (0.58 - r / Rt))
+                    g = e * sstep(-0.7, 1.4, 0.32 * grain + 0.70 * cloud + 2.0 * (0.62 - r / Rt))
                 for q in range(3):
                     out[iy, ix, q] += b * body[c, q] + g * grain_od[c, q]
                 out[iy, ix, 3] += look[c, 3] * (e + 0.6 * g)

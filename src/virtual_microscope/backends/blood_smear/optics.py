@@ -21,12 +21,12 @@ from numba import njit
 from virtual_microscope.pipeline.image_utils import fast_blur
 
 # Per objective: resolution (px), defocus blur (px per um), refraction gain,
-# height offset of red/blue (um), extra defocus in the field corners (um)
+# height offset of the red and blue image (um)
 LENS = {
-    10: dict(psf=0.62, blur=0.26, fringe=0.050, colour=(-0.55, 0.70), curve=2.2),
-    20: dict(psf=0.66, blur=0.48, fringe=0.10, colour=(-0.35, 0.45), curve=1.2),
-    40: dict(psf=0.74, blur=1.05, fringe=0.32, colour=(-0.16, 0.20), curve=0.55),
-    100: dict(psf=0.92, blur=2.0, fringe=0.95, colour=(-0.07, 0.09), curve=0.30),
+    10: dict(psf=0.62, blur=0.26, fringe=0.050, colour=(-0.55, 0.70)),
+    20: dict(psf=0.66, blur=0.48, fringe=0.10, colour=(-0.35, 0.45)),
+    40: dict(psf=0.74, blur=1.05, fringe=0.32, colour=(-0.16, 0.20)),
+    100: dict(psf=0.92, blur=2.0, fringe=0.95, colour=(-0.07, 0.09)),
 }
 
 
@@ -42,6 +42,30 @@ def expose(img, gain, noise, oy, ox, out):
                     v = 0.0
                 v += noise[oy + y, ox + x, c] * (0.75 + 0.090 * np.sqrt(v)) + 0.5
                 out[y, x, c] = 0 if v <= 0.0 else (255 if v >= 255.0 else int(v))
+
+
+@njit(cache=True, nogil=True)
+def refract(t, near, far, swing):
+    """Becke line: light bends towards the denser side of an edge."""
+    H, W = near.shape
+    for y in range(H):
+        for x in range(W):
+            d = near[y, x] - far[y, x]
+            for c in range(3):
+                t[y, x, c] *= min(1.9, max(0.25, 1.0 + swing[c] * d))
+
+
+@njit(cache=True, nogil=True)
+def develop(t, soft, corner, lamp, glass):
+    """Camera sharpening, softer field corners (curved field), stray light, lamp."""
+    H, W = corner.shape
+    for y in range(H):
+        for x in range(W):
+            k = 0.30 - 1.05 * min(1.0, corner[y, x])
+            for c in range(3):
+                v = t[y, x, c]
+                v += k * (v - soft[y, x, c])
+                t[y, x, c] = (0.975 * v + 0.022) * lamp[y, x, c] * glass[c]
 
 
 @njit(cache=True, nogil=True)
@@ -88,7 +112,7 @@ class Lightpath:
         slope = rng.normal(0, 0.012, 2)
         lamp *= (1 + slope[0] * self._u + slope[1] * self._v)[..., None]
         self.lamp = (lamp * self._dust(rng)[..., None]).astype(np.float32)
-        self.corner = ((self._u - 0.12) ** 2 + (self._v + 0.08) ** 2)[..., None].astype(np.float32) * 0.5
+        self.corner = ((self._u - 0.12) ** 2 + (self._v + 0.08) ** 2).astype(np.float32) * 0.5
         self.noise = bayer_noise(rng, h + 64, w + 64).astype(np.float32)
 
     def _dust(self, rng):
@@ -107,36 +131,37 @@ class Lightpath:
 
     def _through_focus(self, dye, lens, dz):
         """RGB transmittance of a dye layer lying dz micrometres out of focus."""
-        t = np.exp(-dye[..., :3])
-        opd = dye[..., 3]
-        out = np.empty_like(t)
-        for c, shift in enumerate((lens["colour"][0], 0.0, lens["colour"][1])):
-            z = dz + shift
-            sigma = float(np.hypot(lens["psf"], lens["blur"] * z))
-            a = fast_blur(t[..., c], sigma)
-            swing = float(np.tanh(z * lens["fringe"] * 1.6))
-            if abs(swing) > 0.004:
-                near = fast_blur(opd, max(0.6, 0.85 * sigma))
-                far = fast_blur(opd, 1.75 * sigma + 0.7)
-                a = a * np.clip(1.0 + 1.45 * swing * (near - far), 0.25, 1.9)
-            out[..., c] = a
-        return out
+        z = [dz + lens["colour"][0], dz, dz + lens["colour"][1]]
+        sigma = np.hypot(lens["psf"], lens["blur"] * np.array(z))
+        t = cv2.exp(-dye[..., :3])
+        if sigma.max() - sigma.min() < 0.04:
+            t = fast_blur(t, float(sigma[1]))
+        else:
+            t = cv2.merge([fast_blur(c, float(q)) for c, q in zip(cv2.split(t), sigma)])
+        # A thin fringe hugs every edge; further out of focus it dissolves
+        swing = 1.45 * np.tanh(np.array(z) * lens["fringe"] * 1.6) / (1.0 + (sigma / 5.0) ** 2)
+        if np.abs(swing).max() > 0.004:
+            opd = np.ascontiguousarray(dye[..., 3])
+            near = fast_blur(opd, max(0.6, 0.85 * float(sigma[1])))
+            far = fast_blur(near, 1.1 * float(sigma[1]) + 0.7)
+            refract(t, near, far, swing.astype(np.float32))
+        return t
 
     def brightfield(self, dye, over, over_height, mag, dz):
         """Noise-free colour picture in counts (glass ~ 240) before exposure."""
         lens = LENS[mag]
         t = self._through_focus(dye, lens, dz)
-        edge = self._through_focus(dye, lens, dz + lens["curve"])
-        t += (edge - t) * np.minimum(self.corner, 1.0)
         if over is not None:  # stain grains and dust above the cells
             t *= self._through_focus(over, lens, dz - over_height)
         h, w = self.shape
+        planes = list(cv2.split(t))
         for c, k in ((0, 1.0010), (2, 0.9989)):  # red and blue images differ in size
             m = np.array([[k, 0, (1 - k) * w / 2], [0, k, (1 - k) * h / 2]], np.float32)
-            t[..., c] = cv2.warpAffine(t[..., c], m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        t += 0.30 * (t - cv2.GaussianBlur(t, (0, 0), 1.3))  # the camera's own sharpening
-        t = 0.975 * t + 0.022  # stray light: the darkest nucleus is never black
-        return (t * self.lamp * self.glass.astype(np.float32)).astype(np.float32)
+            planes[c] = cv2.warpAffine(planes[c], m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        t = cv2.merge(planes)
+        soft = cv2.GaussianBlur(t, (0, 0), 1.3)
+        develop(t, soft, self.corner, self.lamp, self.glass.astype(np.float32))
+        return t
 
     def glow(self, field, mag, dz, floor):
         """Fluorescence-style picture of one dye: blur, haze, uneven excitation."""

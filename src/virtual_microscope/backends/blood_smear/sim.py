@@ -175,6 +175,14 @@ class BloodSmearSim(SimBase):
         vb = self._viewport_bounds(clamp=False)
         return vb.x0, vb.y0, vb.fov_world, vb.scale
 
+    def get_focus_height(self) -> float:
+        """ZStage position (um) at which the cells in the middle of the view are sharp."""
+        x0, y0, fov, _ = self._viewport_world_bounds()
+        return float(self.tissue_z) + self._smear.height(x0 + 0.5 * fov, y0 + 0.5 * fov)
+
+    def _effective_modular_defocus_um(self) -> float:
+        return float(self.focal_plane) - self.get_focus_height()
+
     def _tiles_in(self, x0, y0, x1, y1, margin=22.0):
         W = self._smear.W
         for j in range(int(np.floor((y0 - margin) / W)), int(np.floor((y1 + margin) / W)) + 1):
@@ -232,12 +240,10 @@ class BloodSmearSim(SimBase):
         if hit is not None:
             return hit
         W, H = self.viewport_width, self.viewport_height
-        ss = 2 if scale < 2.2 else 1  # low magnification: average real detail, do not skip it
-        s = scale * ss
-        out = np.zeros((H * ss, W * ss, 6), np.float32)
+        s = scale
+        out = np.zeros((H, W, 6), np.float32)
         x1, y1 = x0 + W / scale, y0 + H / scale
         T = self._tex
-        raster_film(out, x0, y0, s, self._film(x0, y0, fov), np.array([0.040, 0.050, 0.022]), T)
         tiles = list(self._tiles_in(x0, y0, x1, y1))
 
         def seen(x, y, pad):
@@ -270,13 +276,11 @@ class BloodSmearSim(SimBase):
             raster_blobs(out, x0, y0, s, d.x[lo], d.y[lo], d.R[lo], d.body[lo], d.grain[lo], d.look[lo], T)
             if len(hi):
                 if above is None:
-                    above = np.zeros((H * ss, W * ss, 6), np.float32)
+                    above = np.zeros((H, W, 6), np.float32)
                 raster_blobs(above, x0, y0, s, d.x[hi], d.y[hi], d.R[hi], d.body[hi], d.grain[hi], d.look[hi], T)
                 height += float(d.look[hi, 5].sum())
                 weight += len(hi)
-        if ss == 2:
-            out = halve(out)
-            above = halve(above) if above is not None else None
+        raster_film(out, x0, y0, s, self._film(x0, y0, fov), np.array([0.040, 0.050, 0.022]), T)
         if len(self._dye_cache) >= 6:
             self._dye_cache.pop(next(iter(self._dye_cache)))
         self._dye_cache[key] = hit = (out, above, height / max(weight, 1.0))
@@ -287,7 +291,7 @@ class BloodSmearSim(SimBase):
     def _picture(self, mode: int) -> np.ndarray:
         """Noise-free picture of the current field and focus, in counts at 50 ms."""
         x0, y0, fov, _ = self._viewport_world_bounds()
-        dz = float(self.focal_plane) - float(self.tissue_z)
+        dz = self._effective_modular_defocus_um()
         mag = int(self.current_objectiv)
         key = (mode, round(x0, 4), round(y0, 4), mag, round(dz, 4))
         img = self._picture_cache.get(key)
