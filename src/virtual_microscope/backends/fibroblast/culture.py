@@ -1557,9 +1557,10 @@ def _organelles_step(c, org, wide, ox, oy, h, rc):
         fu, fw = -u / 900.0, -w / 380.0
         vx += (fu * xa - fw * ya) * 2.2
         vy += (fu * ya + fw * xa) * 2.2
-        if v < 0.80:
+        rim = 0.80 - 0.45 * (1.0 - c[GROWN]) * (1.0 - c[ROUND])     # a young cell has no bare margin yet
+        if v < rim:
             g = math.hypot(gx, gy) + 1e-6
-            press = (0.80 - v) * (2.2 + 9.0 * c[ROUND])
+            press = (rim - v) * (2.2 + 9.0 * c[ROUND])
             vx += gx / g * press
             vy += gy / g * press
         if c[FUR] > 0.0:                    # the closing ring parts them between the daughters

@@ -25,13 +25,13 @@ from virtual_microscope.pipeline.threading_utils import parallel_ranges
 from . import culture as K
 
 MIN_SIGMA_PX = 0.55      # sampling limit: finer structures get fainter, not thinner
-MAP = 1.25               # grid spacing of the smooth thickness map (um)
+MAP = 1.5                # grid spacing of the smooth thickness map (um)
 TILE_UM, TILE_PX = 128.0, 512
 
 # Optical path of the parts of a cell (arbitrary units of the DIC renderer)
 OPD_SHEET = 0.050        # thin lamella
 OPD_BODY = 1.05          # perinuclear cytoplasm
-OPD_BALL = 5.2           # a rounded cell is a sphere of cytoplasm
+OPD_BALL = 2.7           # a rounded cell is a sphere of cytoplasm
 OPD_NUCLEUS = 0.16
 OPD_ENVELOPE = 0.045
 OPD_NUCLEOLUS = 0.46
@@ -246,6 +246,12 @@ def bumps(img, x, y, ra, rb, c, s, amp, power):
 (E_X, E_Y, E_LEAD, E_CABLE, E_NX, E_NY, E_ARC, E_TONE, NE) = range(9)
 
 
+@njit(cache=True, inline="always")
+def _swell(t):
+    """Size of a bleb over its life: out in a rush, back in slowly."""
+    return K._step01(t / 0.18) * (1.0 - K._step01((t - 0.35) / 0.65))
+
+
 @njit(cache=True, fastmath=True, nogil=True)
 def outline(p, act, cort, n, k, c, strand, bleb, fine, coarse, out):
     """Fine outline (um) with everything that is too small for the mechanics.
@@ -283,7 +289,7 @@ def outline(p, act, cort, n, k, c, strand, bleb, fine, coarse, out):
         s = strand[i]
         if s[K.S_KIND] != K.RETRACT or s[K.S_W] < 0.01:
             continue
-        a = 1.5 * s[K.S_W] * s[K.S_THICK] * (1.0 - 0.5 * ball)
+        a = 1.5 * s[K.S_W] * s[K.S_THICK] * (1.0 - 0.85 * ball)
         for r in range(m):
             dx, dy = out[r, E_X] - s[K.S_RX], out[r, E_Y] - s[K.S_RY]
             d2 = dx * dx + dy * dy
@@ -294,13 +300,13 @@ def outline(p, act, cort, n, k, c, strand, bleb, fine, coarse, out):
         if b[K.B_ON] == 0.0:
             continue
         t = b[K.B_AGE] / b[K.B_LIFE]
-        a = b[K.B_SIZE] * min(t / 0.18, 1.0) ** 2 * (3.0 - 2.0 * min(t / 0.18, 1.0)) * (1.0 - K._step01((t - 0.35) / 0.65))
+        a = b[K.B_SIZE] * _swell(t)
         for r in range(m):
             dx, dy = out[r, E_X] - c[K.NX], out[r, E_Y] - c[K.NY]
             q = math.atan2(dy, dx) - b[K.B_ANG]
             q = math.atan2(math.sin(q), math.cos(q)) * math.sqrt(dx * dx + dy * dy) / b[K.B_WID]
             if abs(q) < 2.2:
-                move[r] += a * math.exp(-abs(q) ** 3)
+                move[r] += a * math.exp(-abs(q) ** 2.4)
     for r in range(m):
         out[r, E_X] += move[r] * out[r, E_NX]
         out[r, E_Y] += move[r] * out[r, E_NY]
@@ -321,6 +327,9 @@ def thickness(wide, x0, y0, c, out):
     h, w = wide.shape
     for j in range(h):
         for i in range(w):
+            out[j, i, 3] = wide[j, i]
+            if wide[j, i] < 0.02:
+                continue
             dx, dy = x0 + i * MAP - nx, y0 + j * MAP - ny
             u = (dx * ca + dy * sa) / la
             v = (-dx * sa + dy * ca) / lb
@@ -328,15 +337,16 @@ def thickness(wide, x0, y0, c, out):
             q = min(max((wide[j, i] - 0.46) / 0.50, 0.0), 1.0)
             q = q * q * (3.0 - 2.0 * q)
             body = math.exp(-r2 / 5.0)
-            out[j, i, 0] = q * (0.05 + 0.20 * body + 0.75 * math.exp(-r2 ** 0.8 * 1.25))
+            out[j, i, 0] = q * (0.05 + 0.20 * body + 0.75 / (1.0 + 0.9 * r2) ** 2)
             out[j, i, 1] = body
             # Fine bundles follow the traction axis and bend along the flanks
+            if wide[j, i] > 0.97:
+                continue
             gx = wide[j, min(i + 1, w - 1)] - wide[j, max(i - 1, 0)]
             gy = wide[min(j + 1, h - 1), i] - wide[max(j - 1, 0), i]
             d = math.atan2(gx, -gy) - c[K.PULL]
             d = 0.5 * math.atan2(math.sin(2 * d), math.cos(2 * d))
             out[j, i, 2] = d * 0.9 * K._step01((0.97 - wide[j, i]) / 0.35) * math.cos(d) ** 2
-            out[j, i, 3] = wide[j, i]
 
 
 @njit(cache=True, fastmath=True, nogil=True)
@@ -633,10 +643,25 @@ def nucleus(body, rim, tex, x, y, ang, rx, ry, form, still, churn, scale, seed):
 
 
 @njit(cache=True, fastmath=True, nogil=True)
-def optical_field(path, rough, mask, height, body, wide, clear, ox, oy, nx, ny, scale, fine, coarse, comb, pull, stain_comb,
-                  depth, radius, ball):
-    """Optical path of cytoplasm: smooth lamella, granular hump, and the sphere of a rounded cell."""
+def optical_field(path, height, mask, maps, gx0, gy0, clear, ox, oy, nx, ny, scale, fine, coarse, comb, pull, stain_comb,
+                  radius, ball):
+    """Optical path of cytoplasm: smooth lamella, granular hump, and the sphere of a rounded cell.
+
+    DIC shows the slope of these maps, so they are sampled with quadratic B-splines: unlike
+    bilinear or cubic interpolation these leave no trace of the coarse grid in the derivative.
+    """
     h, w = path.shape
+    mh, mw = maps.shape[:2]
+    k = 1.0 / (scale * MAP)
+    col = np.empty(w, np.int64)
+    tap = np.empty((w, 3))
+    for i in range(w):
+        u = min(max((ox - gx0) / MAP + i * k, 1.0), mw - 2.001)
+        c = int(u + 0.5)
+        t = u - c
+        col[i] = c - 1
+        tap[i, 0], tap[i, 1], tap[i, 2] = 0.5 * (0.5 - t) ** 2, 0.75 - t * t, 0.5 * (0.5 + t) ** 2
+    row = np.empty((mw, 5))
     px, cp = TILE_PX / TILE_UM, comb.shape[0] / TILE_UM
     fp = fine.shape[0] / TILE_UM
     du = 1.0 / scale
@@ -649,16 +674,27 @@ def optical_field(path, rough, mask, height, body, wide, clear, ox, oy, nx, ny, 
     cb, sb = math.cos(b * math.pi / N_COMB), math.sin(b * math.pi / N_COMB)
     lace = scale >= 0.8
     for j in range(h):
+        v = min(max((oy - gy0) / MAP + j * k, 1.0), mh - 2.001)
+        r = int(v + 0.5)
+        t = v - r
+        t0, t1, t2 = 0.5 * (0.5 - t) ** 2, 0.75 - t * t, 0.5 * (0.5 + t) ** 2
+        for i in range(mw):
+            for q in range(5):
+                row[i, q] = maps[r - 1, i, q] * t0 + maps[r, i, q] * t1 + maps[r + 1, i, q] * t2
         for i in range(w):
             if mask[j, i] == 0:
                 continue
             m = mask[j, i] * (1.0 / 255.0)
             X, Y = ox + i * du, oy + j * du
-            tall = height[j, i]
-            v = OPD_SHEET * (0.35 + 0.65 * min(max((wide[j, i] - 0.45) / 0.3, 0.0), 1.0)) + 0.10 * body[j, i] + OPD_BODY * tall
+            r, t0, t1, t2 = col[i], tap[i, 0], tap[i, 1], tap[i, 2]
+            tall = row[r, 0] * t0 + row[r + 1, 0] * t1 + row[r + 2, 0] * t2
+            near = row[r, 1] * t0 + row[r + 1, 1] * t1 + row[r + 2, 1] * t2
+            wide = row[r, 3] * t0 + row[r + 1, 3] * t1 + row[r + 2, 3] * t2
+            height[j, i] = tall
+            v = OPD_SHEET * (0.35 + 0.65 * min(max((wide - 0.45) / 0.3, 0.0), 1.0)) + 0.10 * near + OPD_BODY * tall
             z = 0.0
             if ball > 0.0:
-                z = _dome(depth[j, i], radius)
+                z = _dome(row[r, 4] * t0 + row[r + 1, 4] * t1 + row[r + 2, 4] * t2, radius)
                 v += (OPD_BALL * z - v) * ball
             grit = tall * clear[j, i] * min(max((tall - 0.06) / 0.30, 0.10), 1.0)
             if lace:
@@ -672,9 +708,8 @@ def optical_field(path, rough, mask, height, body, wide, clear, ox, oy, nx, ny, 
                 if stain_comb > 0.02:
                     s0 = _tile(comb, (X * ca + Y * sa) * cp + 37.0 * a, (Y * ca - X * sa) * cp + 91.0 * a)
                     s1 = _tile(comb, (X * cb + Y * sb) * cp + 37.0 * b, (Y * cb - X * sb) * cp + 91.0 * b)
-                    v += 0.022 * stain_comb * (1.0 - ball) * min(max((wide[j, i] - 0.6) / 0.3, 0.0), 1.0) * (s0 * (1 - turn) + s1 * turn)
+                    v += 0.022 * stain_comb * (1.0 - ball) * min(max((wide - 0.6) / 0.3, 0.0), 1.0) * (s0 * (1 - turn) + s1 * turn)
             path[j, i] += v * m
-            rough[j, i] = grit * m
 
 
 @njit(cache=True, fastmath=True, nogil=True)
@@ -766,8 +801,6 @@ class CellView:
         outline(s.p[m], s.act[m], s.cort[m], n, k, c, strands, s.bleb[m], *cu.grain, edge)
         self.edge = edge
         self.ex, self.ey = self.px(edge[:, :2])
-        self.nx, self.ny, self.lead, self.cable = edge[:, E_NX], edge[:, E_NY], edge[:, E_LEAD], edge[:, E_CABLE]
-        self.arc, self.tone = edge[:, E_ARC], edge[:, E_TONE]
         # Smooth maps are made from this very outline so that they never trail behind it
         self.gx0, self.gy0 = lo - 9.0 * MAP
         w, h = (np.ceil((hi - lo) / MAP) + 19).astype(int)
@@ -793,13 +826,11 @@ class CellView:
         f = s.fib[m]
         self.combed = float(np.clip(f[f[:, K.F_KIND] > 0, K.F_W].sum() / 4.0, 0.0, 1.0)) * (1.0 - c[K.ROUND])
 
-    def smooth(self, channels) -> list[np.ndarray]:
-        """Selected smooth maps at full resolution."""
+    def height(self) -> np.ndarray:
+        """Thickness at full resolution, for signals that only need its gross shape."""
         k = self.scale * MAP
         aff = np.array([[1 / k, 0, (self.org[0] - self.gx0) / MAP], [0, 1 / k, (self.org[1] - self.gy0) / MAP]])
-        flags = cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP
-        out = cv2.warpAffine(self.maps[..., channels], aff, self.shape[::-1], flags=flags)
-        return list(cv2.split(out))
+        return cv2.warpAffine(self.maps[..., 0], aff, self.shape[::-1], flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
 
     def network(self, cu: K.Culture, weave: float) -> np.ndarray:
         """Branched actin of the lamellipodium by density, with ``weave`` as filament contrast."""
@@ -827,21 +858,6 @@ class CellView:
             img = blur(img, self.soft * self.scale)
         return img if self.fade >= 1.0 else img * np.float32(self.fade)
 
-    def line(self, img, x, y, amp, left_um, right_um=None, bead=0.0, phase=0.0):
-        """Splat a curve given in px whose physical half-widths are in um."""
-        right_um = left_um if right_um is None else right_um
-        m = len(x)
-        out = []
-        for um in (left_um, right_um):
-            s = np.broadcast_to(np.asarray(um, dtype=np.float64) * self.scale, (m,))
-            out.append(np.sqrt(s * s + MIN_SIGMA_PX * MIN_SIGMA_PX))
-        thin = 0.5 * (np.broadcast_to(left_um, (m,)) + np.broadcast_to(right_um, (m,))) * self.scale
-        gain = thin / (0.5 * (out[0] + out[1]))
-        a = np.ascontiguousarray(np.broadcast_to(amp, (m,)) * gain, dtype=np.float64)
-        x, y = np.ascontiguousarray(x, np.float64), np.ascontiguousarray(y, np.float64)
-        ribbon(img, x, y, a, np.ascontiguousarray(out[0]), np.ascontiguousarray(out[1]),
-               np.zeros(m), float(bead), float(phase))
-
 
 def views(cu: K.Culture, x0: float, y0: float, scale: float, shape: tuple[int, int], focus: float) -> list[CellView]:
     """The cells that reach into the viewport."""
@@ -850,37 +866,153 @@ def views(cu: K.Culture, x0: float, y0: float, scale: float, shape: tuple[int, i
     return [v for v in _each(cu.rows(), lambda m: CellView(cu, m, x0, y0, scale, shape, focus)) if v.ok]
 
 
-def _smooth_ring(a: np.ndarray, um: float, v: CellView) -> np.ndarray:
-    """Gaussian smoothing over ``um`` along the closed edge."""
-    ring = a[:-1]
-    f = np.fft.rfftfreq(len(ring), v.arc[-1] / len(ring))
-    out = np.fft.irfft(np.fft.rfft(ring) * np.exp(-2.0 * (np.pi * um * f) ** 2), len(ring))
-    return np.append(out, out[0])
+@njit(cache=True, fastmath=True, nogil=True)
+def _line(img, x, y, amp, left, right, scale, buf):
+    """Splat a curve given in px with physical half-widths (um) on its two sides."""
+    m = x.shape[0]
+    a, l, r, z = buf[0, :m], buf[1, :m], buf[2, :m], buf[3, :m]
+    for i in range(m):
+        wl, wr = left[i] * scale, right[i] * scale
+        l[i], r[i] = math.sqrt(wl * wl + MIN_SIGMA_PX * MIN_SIGMA_PX), math.sqrt(wr * wr + MIN_SIGMA_PX * MIN_SIGMA_PX)
+        a[i] = amp[i] * (wl + wr) / (l[i] + r[i])
+        z[i] = 0.0
+    ribbon(img, x, y, a, l, r, z, 0.0, 0.0)
 
 
-def _ruffle_lines(v: CellView, cu: K.Culture):
-    """Ruffles are offsets of the current edge, travelling inwards; they wave, break up and overlap."""
-    on = cu.s.ruf[v.m]
-    on = on[(on[:, K.R_ON] > 0.0) & (on[:, K.R_W] > 0.006)]
-    if len(on) == 0:
-        return
-    nx, ny = _smooth_ring(v.nx, 4.0, v), _smooth_ring(v.ny, 4.0, v)
-    bx, by = _smooth_ring(v.ex, 1.0, v), _smooth_ring(v.ey, 1.0, v)
-    dx, dy = v.edge[:, E_X] - v.c[K.NX], v.edge[:, E_Y] - v.c[K.NY]
-    th, r = np.arctan2(dy, dx), np.hypot(dx, dy)
-    for q in on:
-        d = np.angle(np.exp(1j * (th - q[K.R_ANG]))) * r
-        patch = 0.72 + 0.45 * np.sin(0.62 * d + 11.0 * q[K.R_ANG]) + 0.25 * v.tone
-        amp = np.exp(-(d / q[K.R_WID]) ** 4) * q[K.R_W] * np.clip(v.lead * 1.5, 0.0, 1.0) * np.clip(patch, 0.0, 1.5)
-        idx = np.flatnonzero(amp > 0.01)
-        if len(idx) < 3:
+@njit(cache=True, fastmath=True, nogil=True)
+def _ring_mean(a, half, out):
+    """Two passes of a running mean over a closed ring."""
+    n = a.shape[0]
+    half = min(half, (n - 1) // 2)
+    src, dst = a.copy(), out
+    for _ in range(2):
+        t = 0.0
+        for k in range(-half, half + 1):
+            t += src[k % n]
+        for i in range(n):
+            dst[i] = t / (2 * half + 1)
+            t += src[(i + half + 1) % n] - src[(i - half) % n]
+        src[:] = dst
+
+
+@njit(cache=True, fastmath=True, nogil=True)
+def draw_edge(img, edge, ex, ey, ox, oy, scale, c, ball, strength):
+    """Phalloidin along the outline: growing tips, cortex, taut flank bundles, contractile ring."""
+    m = edge.shape[0]
+    x, y, amp, left, right = np.empty(m), np.empty(m), np.empty(m), np.empty(m), np.empty(m)
+    buf = np.empty((4, m))
+    ax, ay = math.cos(c[K.SEPA]), math.sin(c[K.SEPA])
+    ring = 260.0 * math.sin(math.pi * min(0.1 + 0.8 * c[K.FUR], 1.0)) if c[K.FUR] > 0.0 else 0.0
+    for i in range(m):
+        patchy = min(max(1.0 + 0.45 * edge[i, E_TONE], 0.2), 2.0)
+        along = ((edge[i, E_X] - c[K.NX]) * ax + (edge[i, E_Y] - c[K.NY]) * ay) / 2.0
+        amp[i] = (F_EDGE * edge[i, E_LEAD] + 7.0) * patchy + ball * (110.0 * patchy + ring * math.exp(-along * along))
+        left[i], right[i] = 0.28 + 0.25 * ball, 0.12 + 0.10 * ball
+    _line(img, ex, ey, amp, left, right, scale, buf)
+    # Taut flanks are lined by bundles, heavier where the arc is long and held firmly
+    top = 0.0
+    for i in range(m):
+        heavy = edge[i, E_CABLE] * min(max(0.75 + 0.55 * edge[i, E_TONE], 0.15), 1.8) * (1.0 - ball)
+        x[i], y[i] = ex[i] - 0.35 * scale * edge[i, E_NX], ey[i] - 0.35 * scale * edge[i, E_NY]
+        amp[i] = strength * heavy
+        left[i] = right[i] = 0.13 + 0.22 * min(heavy, 1.5)
+        top = max(top, amp[i])
+    if top > 0.5:
+        _line(img, x, y, amp, left, right, scale, buf)
+
+
+@njit(cache=True, fastmath=True, nogil=True)
+def draw_edge_relief(img, edge, ex, ey, scale, c, ball):
+    """DIC of the outline: cables are ridges, a spread edge is a step so low that it comes and goes."""
+    m = edge.shape[0]
+    amp, left, right, buf = np.empty(m), np.full(m, 0.55), np.full(m, 0.16), np.empty((4, m))
+    size = (38.0 * c[K.SIZE]) ** 2
+    for i in range(m):
+        near = math.exp(-((edge[i, E_X] - c[K.NX]) ** 2 + (edge[i, E_Y] - c[K.NY]) ** 2) / size)
+        tone = edge[i, E_TONE]
+        amp[i] = (0.012 * min(max(0.5 + 0.55 * tone, 0.1), 1.4) + 0.20 * edge[i, E_CABLE] * (0.25 + 0.75 * near) * (0.8 + 0.25 * tone)) * (1.0 - 0.7 * ball)
+    _line(img, ex, ey, amp, left, right, scale, buf)
+
+
+@njit(cache=True, fastmath=True, nogil=True)
+def draw_blebs(img, bleb, edge, ox, oy, scale, c, gain):
+    """Blebs are little spheres of clear cytoplasm that sit on the surface."""
+    h, w = img.shape
+    m = edge.shape[0]
+    for k in range(bleb.shape[0]):
+        b = bleb[k]
+        if b[K.B_ON] == 0.0:
             continue
-        # Cut the closed edge where the ruffle is absent
-        gap = np.flatnonzero(np.diff(idx) > 1)
-        idx = np.concatenate([idx[gap[0] + 1:], idx[:gap[0] + 1]]) if len(gap) else idx
-        wave = q[K.R_D] * (1.0 + 0.22 * np.sin(0.45 * d[idx] + 7.0 * q[K.R_ANG]) + 0.13 * np.sin(1.1 * d[idx] + 3.0 * q[K.R_ANG]))
-        depth = wave * v.scale
-        yield bx[idx] - depth * nx[idx], by[idx] - depth * ny[idx], amp[idx]
+        size = b[K.B_SIZE] * _swell(b[K.B_AGE] / b[K.B_LIFE])
+        if size < 0.05:
+            continue
+        ca, sa = math.cos(b[K.B_ANG]), math.sin(b[K.B_ANG])
+        best, at = -2.0, 0
+        for i in range(m):
+            dx, dy = edge[i, E_X] - c[K.NX], edge[i, E_Y] - c[K.NY]
+            g = (dx * ca + dy * sa) / (math.sqrt(dx * dx + dy * dy) + 1e-6)
+            if g > best:
+                best, at = g, i
+        r = (0.35 * size + 0.8 * b[K.B_WID]) * scale
+        x = (edge[at, E_X] - ox) * scale - 0.85 * r * edge[at, E_NX]
+        y = (edge[at, E_Y] - oy) * scale - 0.85 * r * edge[at, E_NY]
+        a = gain * size / 3.4
+        for j in range(max(int(y - r), 0), min(int(y + r) + 2, h)):
+            for i in range(max(int(x - r), 0), min(int(x + r) + 2, w)):
+                q = 1.0 - ((i - x) ** 2 + (j - y) ** 2) / (r * r)
+                if q > 0.0:
+                    img[j, i] += a * math.sqrt(q)
+
+
+@njit(cache=True, fastmath=True, nogil=True)
+def draw_ruffles(img, ruf, edge, ex, ey, scale, c, gain, inner, outer, halo):
+    """Ruffles are offsets of the current edge, travelling inwards; they wave, break up and overlap."""
+    if not (ruf[:, K.R_ON] > 0.0).any():
+        return
+    n = edge.shape[0] - 1
+    step = max(edge[n, E_ARC] / n, 1e-3)
+    nx, ny, bx, by = np.empty(n), np.empty(n), np.empty(n), np.empty(n)
+    _ring_mean(edge[:n, E_NX], int(5.0 / step) + 1, nx)
+    _ring_mean(edge[:n, E_NY], int(5.0 / step) + 1, ny)
+    _ring_mean(ex[:n], int(1.2 / step) + 1, bx)
+    _ring_mean(ey[:n], int(1.2 / step) + 1, by)
+    x, y, amp, left, right = np.empty(n), np.empty(n), np.empty(n), np.empty(n), np.empty(n)
+    buf = np.empty((4, n))
+    for k in range(ruf.shape[0]):
+        q = ruf[k]
+        if q[K.R_ON] == 0.0 or q[K.R_W] < 0.006:
+            continue
+        ca, sa, t = math.cos(q[K.R_ANG]), math.sin(q[K.R_ANG]), q[K.R_ANG]
+        # Start opposite to the ruffle, so that it is one unbroken stretch
+        far, first = 2.0, 0
+        for i in range(n):
+            dx, dy = edge[i, E_X] - c[K.NX], edge[i, E_Y] - c[K.NY]
+            g = (dx * ca + dy * sa) / (math.sqrt(dx * dx + dy * dy) + 1e-6)
+            if g < far:
+                far, first = g, i
+        m = 0
+        for j in range(n):
+            i = (first + j) % n
+            dx, dy = edge[i, E_X] - c[K.NX], edge[i, E_Y] - c[K.NY]
+            d = math.atan2(dy * ca - dx * sa, dx * ca + dy * sa) * math.sqrt(dx * dx + dy * dy)
+            u = d / q[K.R_WID]
+            a = 0.0
+            if abs(u) < 1.6:
+                patch = min(max(0.72 + 0.45 * math.sin(0.62 * d + 11.0 * t) + 0.25 * edge[i, E_TONE], 0.0), 1.5)
+                a = math.exp(-u ** 4) * q[K.R_W] * min(max(edge[i, E_LEAD] * 1.5, 0.0), 1.0) * patch
+            elif m == 0:
+                continue
+            elif abs(u) > 2.0:
+                break
+            depth = q[K.R_D] * (1.0 + 0.22 * math.sin(0.45 * d + 7.0 * t) + 0.13 * math.sin(1.1 * d + 3.0 * t)) * scale
+            x[m], y[m], amp[m] = bx[i] - depth * nx[i], by[i] - depth * ny[i], gain * a
+            left[m], right[m] = inner, outer
+            m += 1
+        if m < 3:
+            continue
+        _line(img, x[:m], y[:m], amp[:m], left[:m], right[:m], scale, buf)
+        if halo > 0.0:
+            _line(img, x[:m], y[:m], halo * amp[:m], 2.7 * left[:m], 2.7 * right[:m], scale, buf)
 
 
 def _nucleus(v: CellView, cu: K.Culture):
@@ -963,11 +1095,9 @@ def _optical_patch(cu: K.Culture, v: CellView, focus: float, blur):
         for a in (body, rim, chrom):
             a *= np.float32(1.0 - cond)
     clear = np.maximum(1.0 - 1.25 * body, 0.0)
-    height, near, wide, depth = v.smooth([0, 1, 3, 4])
-    path, rough = v.blank(), v.blank()
-    grains = cu.grain_at(scale)
-    optical_field(path, rough, v.mask, height, near, wide, clear, *v.org, c[K.NX], c[K.NY], scale, grains[0], cu.grain[1],
-                  _comb(cu, scale), c[K.PULL] % math.pi, v.combed, depth, v.radius, ball)
+    path, height = v.blank(), v.blank()
+    optical_field(path, height, v.mask, v.maps, v.gx0, v.gy0, clear, *v.org, c[K.NX], c[K.NY], scale, cu.grain_at(scale)[0], cu.grain[1],
+                  _comb(cu, scale), c[K.PULL] % math.pi, v.combed, v.radius, ball)
     inside = v.mask * np.float32(1.0 / 255.0)
 
     # Vesicles, droplets and mitochondria, each at its own depth
@@ -982,19 +1112,19 @@ def _optical_patch(cu: K.Culture, v: CellView, focus: float, blur):
     amp = d[:, K.O_AMP] * d[:, K.O_W] * (d[:, K.O_R] * 1.45 * scale / r) / big
     bumps(dots, x, y, r, r, np.ones(len(x)), np.zeros(len(x)), amp, np.full(len(x), 1.4))
     threads(dots, o, first, *v.org, scale, 0.42, focus, np.empty((2, 7)))
+    # Crowded vesicles hide each other instead of adding up without end
+    dots = 1.3 * np.tanh(dots / 1.3)
     dots *= inside * clear * np.minimum(0.30 + 2.2 * height + ball, 1.0)
-    path += OPD_ORGANELLE * dots * np.float32(1.0 + 0.8 * ball)
+    path += OPD_ORGANELLE * dots * np.float32(1.0 + 0.25 * ball)
 
     path += OPD_NET * v.network(cu, 0.35) * inside
 
     lines = v.blank()
-    near_body = np.exp(-(((v.edge[:, E_X] - c[K.NX]) ** 2 + (v.edge[:, E_Y] - c[K.NY]) ** 2) / (38.0 * c[K.SIZE]) ** 2))
-    # Edge: contractile cables are ridges; a spread edge is a step so low that it comes and goes
-    faint = np.clip(0.5 + 0.55 * v.tone, 0.1, 1.4)
-    v.line(lines, v.ex, v.ey, (0.012 * faint + 0.20 * v.cable * (0.25 + 0.75 * near_body) * (0.8 + 0.25 * v.tone)) * (1.0 - 0.7 * ball), 0.55, 0.16)
-    for x, y, a in _ruffle_lines(v, cu):
-        v.line(lines, x, y, 0.13 * a, 0.9, 0.40)
+    draw_edge_relief(lines, v.edge, v.ex, v.ey, scale, c, ball)
+    draw_ruffles(lines, s.ruf[m], v.edge, v.ex, v.ey, scale, c, 0.13, 0.9, 0.40, 0.0)
     draw_fibres(lines, s.fib[m], s.fnode[m], *v.org, scale, c, 0.060, True)
+    if c[K.BLEB] > 0.0 or s.bleb[m, :, K.B_ON].any():
+        draw_blebs(path, s.bleb[m], v.edge, *v.org, scale, c, 0.9)
     path += lines
     path += OPD_NUCLEUS * body + OPD_ENVELOPE * rim + 0.022 * chrom * body
     marbles = v.blank()
@@ -1047,8 +1177,7 @@ def _dapi_patch(cu: K.Culture, v: CellView, focus: float, blur) -> np.ndarray:
     if cond > 0.0:
         sig = sig + _chromosomes(v, cu) * np.float32(cond * 330.0 * cu.stain[v.m, 0])
     # Cytoplasm is just visible: unbound dye, mitochondrial DNA, autofluorescence
-    (height,) = v.smooth([0])
-    sig = sig + (1.4 + 5.0 * height + 4.0 * v.ball) * v.mask * np.float32(1.0 / 255.0)
+    sig = sig + (1.4 + 5.0 * v.height() + 4.0 * v.ball) * v.mask * np.float32(1.0 / 255.0)
     return v.settle(sig, blur)
 
 
@@ -1075,20 +1204,8 @@ def _actin_patch(cu: K.Culture, v: CellView, blur, aggregates: float) -> np.ndar
 
     # The branched network behind the leading edge, and the growing ends right at the membrane
     img += F_NET * v.network(cu, 0.55)
-    patchy = np.clip(1.0 + 0.45 * v.tone, 0.2, 2.0)
-    v.line(img, v.ex, v.ey, (F_EDGE * v.lead + 7.0) * patchy, 0.28, 0.12)
-    if ball > 0.0:
-        v.line(img, v.ex, v.ey, 150.0 * ball * patchy, 0.55, 0.22)
-        if c[K.FUR] > 0.0:                  # the contractile ring
-            along = (v.edge[:, E_X] - c[K.NX]) * math.cos(c[K.SEPA]) + (v.edge[:, E_Y] - c[K.NY]) * math.sin(c[K.SEPA])
-            v.line(img, v.ex, v.ey, 260.0 * ball * math.sin(math.pi * min(0.1 + 0.8 * c[K.FUR], 1.0)) * np.exp(-(along / 2.0) ** 2), 0.6, 0.25)
-    # Taut flanks are lined by bundles, heavier where the arc is long and held firmly
-    heavy = v.cable * np.clip(0.75 + 0.55 * v.tone, 0.15, 1.8)
-    inset = 0.35 * scale
-    v.line(img, v.ex - inset * v.nx, v.ey - inset * v.ny, F_CORTEX * heavy, 0.14 + 0.24 * np.clip(heavy, 0.0, 1.5))
-    for x, y, a in _ruffle_lines(v, cu):
-        v.line(img, x, y, 120.0 * a, 0.55, 0.30)
-        v.line(img, x, y, 26.0 * a, 1.5, 0.9)
+    draw_edge(img, v.edge, v.ex, v.ey, *v.org, scale, c, ball, F_CORTEX)
+    draw_ruffles(img, s.ruf[m], v.edge, v.ex, v.ey, scale, c, 120.0, 0.55, 0.30, 0.22)
     draw_fibres(img, s.fib[m], s.fnode[m], *v.org, scale, c, F_FIBRE, False)
 
     fa = s.fa[m]
