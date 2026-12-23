@@ -142,6 +142,7 @@ class MitoSim(SimBase):
         self._bleach = 1.0
         self._version = 0
         self._cache: dict[tuple, np.ndarray] = {}
+        self._dust: tuple | None = None
         self._tx_cache: dict[tuple, OpticalPathField] = {}
         self._direct_vp = True
 
@@ -278,7 +279,8 @@ class MitoSim(SimBase):
     # ------------------------------------------------------------------------------------------
 
     def _view(self) -> View:
-        vb = self._viewport_bounds(snap_int=True)
+        # Not snapped to whole world pixels: the stage can creep by a fraction of a pixel
+        vb = self._viewport_bounds(snap_int=False)
         return View(vb.x0, vb.y0, vb.scale, vb.out_h, vb.out_w)
 
     def _focus_um(self) -> float:
@@ -341,6 +343,26 @@ class MitoSim(SimBase):
             bg_level=self._transmitted_bg_level, noise_std=0.0)
         return np.clip(frame, 0, 255).astype(np.uint8)
 
+    def _sensor(self, img: np.ndarray) -> np.ndarray:
+        """Dirt on the camera window and a few hot pixels: fixed to the sensor, not to the sample."""
+        h, w = img.shape[:2]
+        got = self._dust
+        if got is None or got[0] != (h, w):
+            rng = np.random.default_rng(self._seed + 991)
+            dust = np.ones((h, w), np.float32)
+            for _ in range(rng.integers(3, 7)):
+                x, y = rng.uniform(0, w), rng.uniform(0, h)
+                r = rng.uniform(0.012, 0.045) * max(h, w)
+                yy, xx = np.ogrid[:h, :w]
+                d = ((xx - x) ** 2 + (yy - y) ** 2) / (r * r)
+                dust -= rng.uniform(0.05, 0.16) * np.exp(-d * 1.6).astype(np.float32) * (1.0 + 0.5 * np.cos(4.0 * d))
+            hot = np.zeros((h, w), np.float32)
+            for _ in range(int(h * w / 42000)):
+                hot[rng.integers(0, h), rng.integers(0, w)] = rng.uniform(40, 190)
+            self._dust = ((h, w), np.clip(dust, 0.7, 1.0), hot)
+            got = self._dust
+        return np.clip(img.astype(np.float32) * got[1] + got[2], 0, 255).astype(np.uint8)
+
     def _render_for_mode(self, mode: int) -> np.ndarray:
         if mode in self._extra_channels:
             self._direct_vp = False
@@ -349,7 +371,7 @@ class MitoSim(SimBase):
         key = (mode,) + self._view_key()
         got = self._cache.get(key)
         if got is None:
-            got = self._transmitted() if mode == 0 else self._fluorescence(mode)
+            got = self._sensor(self._transmitted() if mode == 0 else self._fluorescence(mode))
             if len(self._cache) > 10:
                 self._cache.clear()
             self._cache[key] = got

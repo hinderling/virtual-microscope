@@ -325,8 +325,9 @@ class Painter:
         height = self.grids(v)[0]
         opd = 0.045 * fast_blur(body, 0.35 * v.s) + 0.0150 * height
         # Cytoplasm: endoplasmic reticulum and fine granules, stirred all the time
-        thick = np.minimum(height / 16.0, 1.0)
-        grain = v.tile(self.fine, 0.9, 0.35 * t, 0.11 * t) + 0.8 * v.tile(self.mid, 0.8, -0.24 * t, 0.27 * t)
+        thick = 0.35 + 0.65 * np.minimum(height / 16.0, 1.0)
+        grain = (v.tile(self.fine, 0.9, 0.35 * t, 0.11 * t) + 0.8 * v.tile(self.mid, 0.8, -0.24 * t, 0.27 * t)
+                 + 0.40 * v.tile(self.fine, 2.2, -0.13 * t, -0.31 * t))
         inside = np.minimum(body, 1.0)
         nuc = np.zeros(shape, np.float32)
         lobes = np.zeros(shape, np.float32)
@@ -334,7 +335,7 @@ class Painter:
             dome = np.clip(fast_blur(m, 5.0 * v.s) * 1.9 - 0.62, 0.0, 1.0)
             nuc[y0:y0 + sub.h, x0:x0 + sub.w] += fast_blur(m, 0.7 * v.s) * (0.45 + 0.55 * np.sqrt(dome))
             paint_spots(lobes[y0:y0 + sub.h, x0:x0 + sub.w], self._lobes(k, b, focus - FOCUS), sub.x0, sub.y0, sub.s)
-        opd += (0.012 + 0.026 * thick) * grain * inside * (1.0 - 0.75 * np.minimum(nuc, 1.0))
+        opd += (0.009 + 0.020 * thick) * grain * inside * (1.0 - 0.75 * np.minimum(nuc, 1.0))
         opd += 0.060 * nuc + 0.17 * np.minimum(lobes, 1.2)
         mito, spare = np.zeros(shape, np.float32), np.zeros(shape, np.float32)
         paint_tubules(mito, spare, net.f, net.g, net.nb, net.ew, net.n, v.x0, v.y0, v.s, focus, 0.30, 1e3, 1.05, 1.0, 0.0, 0.5)

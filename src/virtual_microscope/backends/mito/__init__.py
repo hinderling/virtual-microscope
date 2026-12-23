@@ -1,36 +1,27 @@
 """mito backend for virtual-microscope."""
 
 BACKEND_INFO = {
-    "description": "Simulates a multi-cell 60x confocal field (3-5 neighboring spread mammalian cells) with branching perinuclear mitochondrial networks dual-stained with MitoTracker Green and TMRM membrane-potential dye, DAPI nuclei, continuous homeostatic fission/fusion steady state, and reversible CCCP depolarization & fragmentation.",
+    "description": 'A living mitochondrial network in three to five spread cells on glass: sausage-shaped tubules of varying caliber that lie along the microtubules, bend and slide in the stirred cytoplasm, press against each other, pull thin tubules out, fuse tip to tip or tip to side and divide at a visible neck. MitoTracker Green reports matrix mass, TMRM the membrane potential of every single mitochondrion, DAPI the nuclei, and phase contrast the cells with their vesicles and droplets. An uncoupler swells and beads the network and takes the potential away; the washout knits it back.',
     "channels": ["brightfield", "DAPI", "MitoTracker", "TMRM"],
     "continuous": True,
     "extra_devices": ["Temperature", "Perfusion", "Modality", "DeformableMirror", "SIMPattern"],
-    "specimen": "Multi-cell monolayer of spread mammalian cells with MitoTracker Green + TMRM mitochondria and DAPI nuclei",
-    "modality": "Phase-contrast brightfield + multi-channel 60x confocal/epifluorescence",
+    "specimen": "Spread mammalian cells (COS-7 / U2OS like) with MitoTracker Green + TMRM mitochondria, DAPI nuclei and refractile cytoplasm",
+    "modality": "Phase contrast plus three-channel 60x fluorescence, live",
     "instrument_class": "compound_microscope",
-    "experiment_guide": (
-        "Image 3-5 neighboring spread mammalian cells harboring dense branching perinuclear "
-        "mitochondrial networks wrapped around dark oval nuclear voids. Acquire MitoTracker Green "
-        "(structural mitochondrial mass) and TMRM (Nernstian membrane potential Δψm) alongside "
-        "DAPI nuclei and phase-contrast brightfield. At baseline, balanced fission, fusion, and "
-        "sinuous cytoskeletal motility maintain a continuous steady-state reticulum indefinitely. "
-        "Switch Perfusion to Drug (CCCP) to depolarize TMRM and progressively fragment tubules "
-        "into swollen beads/puncta; switch Perfusion to Wash or Off to cleanly re-fuse the tubular "
-        "network and restore TMRM membrane potential back to steady state."
-    ),
+    "experiment_guide": 'Open on the dual-stained field: perinuclear mitochondria are dense and partly out of focus, the peripheral ones lie flat, sharp and well separated along the microtubules. Fusion and fission happen somewhere in the field every few seconds, so a time lapse of a minute already shows both; tubules are pulled out behind a motor and either retract or fuse, and single mitochondria flicker in TMRM while keeping their MitoTracker signal. Compare the two channels to tell mass from potential. Switch Perfusion to Drug (CCCP): the potential collapses, the dye it held glows briefly in the cytosol and leaves the cell, and the network beads up into swollen spheres and rings within a minute. Drug_B (oligomycin) is milder. Wash or Off brings the potential back and the cell goes through a fusion-dominant phase that re-knits the reticulum. Fix freezes the sample for a still. The ground truth carries per-cell outlines, nuclei, event positions and a per-mitochondrion label mask, so segmentation and tracking exercises can be scored.',
     "device_effects": {
-        "Perfusion": "Drug applies CCCP uncoupler (depolarizes TMRM & fragments tubules); Drug_B applies oligomycin; Wash/Off washes out drug and triggers tubular re-fusion & Δψm recovery; Fix arrests live dynamics",
-        "Temperature": "Modulates fission, fusion, and cytoskeletal motility rates with Q10≈2 kinetics (optimal 37°C)",
-        "Modality": "Switches optical resolution between widefield_scout, confocal (0.7x PSF), and sted_burst (0.25x PSF on MitoTracker)",
-        "DeformableMirror": "Applies Zernike optical aberrations or adaptive optics correction",
-        "SIMPattern": "Applies structured illumination excitation stripes for super-resolution imaging",
+        'Perfusion': 'Drug perfuses CCCP (potential collapses, tubules swell and bead up, TMRM redistributes into the cytosol and leaves the cell); Drug_B perfuses oligomycin (milder, partial); Wash/Off washes the drug out, the potential returns and a fusion-dominant phase re-knits the network; Fix arrests all motion',
+        'Temperature': 'Q10 ~ 2 on motor runs, fission, fusion and the stirring of the cytoplasm (37 C is the reference)',
+        'Modality': 'widefield_scout shows the out-of-focus haze of the whole cell, confocal sections it away, sted_burst sharpens MitoTracker at the cost of fast bleaching',
+        'DeformableMirror': 'Zernike aberrations or their correction',
+        'SIMPattern': 'Structured illumination stripes',
     },
     "key_parameters": {
-        "n_tubules": "Initial total mitochondrial tubules across the multi-cell field (default 380)",
-        "fragmentation": "Baseline fragmentation level 0–1 (default 0.0)",
-        "fission_rate": "Baseline fission probability per step (default 0.03)",
-        "fusion_rate": "Baseline fusion probability per step (default 0.03)",
-        "n_cells": "Number of full interior spread cells in the field (default 3, range 3–5)",
+        'n_tubules': 'Mitochondria in the field at the start, scaled with the world area (default 520)',
+        'fragmentation': 'Fraction that starts as short pieces rather than tubules, 0-1 (default 0.0)',
+        'fission_rate': 'Multiplier on the baseline rate of neck formation (default 0.03 = x1)',
+        'fusion_rate': 'Multiplier on the baseline rate of tip docking (default 0.03 = x1)',
+        'n_cells': 'Cells fully inside the field; their neighbours reach in from outside (default 3)',
     },
 }
 

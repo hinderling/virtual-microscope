@@ -59,7 +59,7 @@ HASH = 7.0               # contact grid
 FLOW_N = 128             # flow tile
 HOME = 0.80              # F_IN below which organelles are pushed back: lamellipodia stay empty
 
-K_BOND, K_BEND, K_PUSH = 6.0, 4.5, 5.0       # rates of the restoring forces (1/s)
+K_BOND, K_BEND, K_PUSH = 6.0, 4.5, 9.0       # rates of the restoring forces (1/s)
 K_TRACK = 0.26           # rate at which tubules settle along the microtubules (1/s)
 V_RUN, V_TUBE, V_DOCK = 4.6, 6.0, 2.6        # px/s
 RATE_FISSION = 3.6e-4    # per node and second
@@ -621,7 +621,7 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
             goal, rate = (0.10, 1.6) if f[i, FT] > 0.0 else (f[i, PI] * psi, 0.55)
             f[i, P] += (goal - f[i, P]) * (1 - math.exp(-rate * h)) + 1.2 * h * m_p
             if g[i, MODE] == M_REST:
-                swell = 1.0 + 0.9 * drug * (0.15 + 0.0017 * ((g[i, COMP] * 40503) % 1000))
+                swell = 1.0 + 0.5 * drug * (0.15 + 0.0017 * ((g[i, COMP] * 40503) % 1000))
                 f[i, R0] += h * (0.12 * m_r + 0.055 * (CALIBER * swell - f[i, R0]))
             if not g[i, OVER]:
                 f[i, ZF] += 0.30 * h * m_z
@@ -752,7 +752,7 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
                         nb[i] = -1
                         # the matrix it held goes into its neighbours, which grow fatter
                         for q in (a, b):
-                            f[q, R0] = min(math.sqrt(f[q, R0] ** 2 + 0.5 * f[i, R0] ** 2), 2.8 * CALIBER)
+                            f[q, R0] = min(math.sqrt(f[q, R0] ** 2 + 0.5 * f[i, R0] ** 2), 2.1 * CALIBER)
                         _kill(g, nb, ew, meta, free, i)
                         continue
 
@@ -1000,7 +1000,7 @@ class Network:
     def _vesicles(self, k, w, cdf, ax) -> None:
         """Lysosomes, endosomes and a few lipid droplets, crowded around the nucleus."""
         rng = self.rng
-        m = int(round(110 * float((w > 0).sum()) / 9000.0))
+        m = int(round(165 * float((w > 0).sum()) / 9000.0))
         body = np.cumsum((w * np.clip(self.cells.fields[k, ..., F_H] / 26.0, 0.05, 1.0)).ravel())
         for v in range(m):
             i = int(self.meta[0])
