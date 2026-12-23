@@ -28,15 +28,15 @@ Continuous open-boundary microfluidic chemostat simulation of rod-shaped E. coli
 
 *Peripheral blood smear (Wright-Giemsa stain) — Brightfield histology (RGB output)*
 
-Simulates a stained peripheral blood smear with RBCs, WBCs, and platelets. Supports abnormal morphologies and rouleaux formation.
+Stained peripheral blood smear with soft red cells that press against each other, white cells with lobed or folded nuclei, platelets, stain grains and drying artefacts. The slide is endless: thick end to the left, feather edge to the right. Supports abnormal morphologies and rouleaux.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/blood_smear_01.png" width="24%"> <img src="gallery/frames/blood_smear_02.png" width="24%"> <img src="gallery/frames/blood_smear_03.png" width="24%"> <img src="gallery/frames/blood_smear_04.png" width="24%"></p>
 
 ![static](https://img.shields.io/badge/static-CBCBCC) ![wright-giemsa](https://img.shields.io/badge/wright--giemsa-ADD3FF) ![nuclei-aid](https://img.shields.io/badge/nuclei--aid-ADD3FF) ![membrane-aid](https://img.shields.io/badge/membrane--aid-ADD3FF)
 
-**Experiment guide:** A fixed, stained peripheral blood smear. Navigate the slide to find RBCs, WBCs (neutrophils, lymphocytes, monocytes), and platelets. Switch between composite Wright-Giemsa view and auxiliary channels highlighting nuclei or membranes. Useful for training automated differential white-cell counters and detecting abnormal morphologies.
+**Experiment guide:** A fixed, stained peripheral blood smear. Scan at 10x for the monolayer where red cells just touch, switch to 100x and count a white-cell differential (neutrophils, lymphocytes, monocytes, eosinophils, rare basophils). Drive left into the thick end with its stacked red cells, or right to the feather edge, where cells dry flat and large white cells collect. Focus up and down: cell edges flip between bright and dark, and stain grains come into focus above the cells. The nuclei-aid and membrane-aid channels are easy targets for a first segmentation; sim.get_label_image() and sim.get_visible_cells() give the matching ground truth for the current view, sim.get_ground_truth() the counts of the start field at 10x.
 
-**Parameters:** `n_rbc` (Red blood cell count (default 800)) · `n_wbc` (White blood cell count (default 15)) · `abnormal_rbc` (Dict of abnormality fractions (e.g. sickle, target)) · `rouleaux_fraction` (Fraction of RBCs in rouleaux stacks (default 0.0))
+**Parameters:** `n_rbc` (Red blood cells in the start field (default 1150)) · `n_wbc` (White blood cells in the start field (default 15)) · `abnormal_rbc` (Dict of abnormality fractions (sickle, target, spherocyte, elliptocyte, schistocyte, polychromatic, howell_jolly, basophilic_stippling, echinocyte, teardrop, stomatocyte)) · `rouleaux_fraction` (Fraction of RBCs in rouleaux stacks (default 0.0))
 
 ## cardio
 

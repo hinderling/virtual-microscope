@@ -158,73 +158,40 @@ def movie_bacteria(seed: int = 0) -> list[np.ndarray]:
 # ── 2. blood_smear ───────────────────────────────────────────────────────────
 
 def movie_blood_smear(seed: int = 0) -> list[np.ndarray]:
-    """100x Wright-Giemsa peripheral blood smear: Z-focus rack + smooth XY slide scan."""
+    """100x scan of a Wright-Giemsa smear for a white-cell differential.
+
+    Focus comes up through the bright and dark edge lines of the red cells, then the
+    stage glides past neutrophil, lymphocyte, monocyte, eosinophil and basophil.
+    """
+    from virtual_microscope.backends.blood_smear.showcase import center_on
     from virtual_microscope.backends.blood_smear.sim import BloodSmearSim
-    from virtual_microscope.backends.blood_smear.showcase import _place_featured_wbcs
 
     stop_realtime_engine()
+    mx, my = 256.0, 256.0
     sim = BloodSmearSim(
-        world_size=512,
-        n_rbc=960,
         n_wbc=26,
-        n_platelets=165,
-        abnormal_rbc={
-            "sickle": 0.07,
-            "target": 0.07,
-            "spherocyte": 0.05,
-            "elliptocyte": 0.05,
-            "schistocyte": 0.04,
-        },
-        rouleaux_fraction=0.14,
+        n_platelets=110,
+        abnormal_rbc={"sickle": 0.05, "target": 0.05, "spherocyte": 0.03, "schistocyte": 0.03},
+        rouleaux_fraction=0.08,
         seed=seed + 23,
-        internal_scale=4,
+        featured_wbcs=[
+            ("neutrophil", mx - 66.0, my - 30.0),
+            ("lymphocyte", mx - 38.0, my + 2.0),
+            ("monocyte", mx - 6.0, my - 20.0),
+            ("eosinophil", mx + 24.0, my + 16.0),
+            ("basophil", mx + 58.0, my + 6.0),
+            ("neutrophil", mx + 74.0, my + 38.0),
+        ],
     )
     sim.current_objectiv = 100
-    sim._dof = sim._dof_table.get(100, 0.5)
-
-    # Anchor mid-point of slide scan near a prominent rouleaux stack near center
-    mid_x, mid_y = 256.0, 256.0
-    if sim._rouleaux_stacks:
-        best_stack = min(
-            sim._rouleaux_stacks,
-            key=lambda st: (st["center"][0] - 256.0) ** 2 + (st["center"][1] - 256.0) ** 2,
-        )
-        mid_x = float(np.clip(best_stack["center"][0], 140.0, 372.0))
-        mid_y = float(np.clip(best_stack["center"][1], 140.0, 372.0))
-
-    # Place rich hematology differential cleanly along a gentle diagonal S-curve path
-    _place_featured_wbcs(
-        sim,
-        mid_x,
-        mid_y,
-        [
-            ("neutrophil", -52.0, -24.0),
-            ("lymphocyte", -34.0, -4.0),
-            ("monocyte", -8.0, -14.0),
-            ("eosinophil", 18.0, 12.0),
-            ("basophil", 44.0, 6.0),
-            ("neutrophil", 56.0, 26.0),
-        ],
-        clear_fov_radius=95.0,
-    )
 
     n_frames = 96
     frames: list[np.ndarray] = []
     for i in range(n_frames):
-        u = i / (n_frames - 1)
-        # Smooth ease-in-out glide across ~120 world-px (~1.9 FOV widths at 100x)
-        s = smoothstep(0.0, 1.0, u)
-        wx = mid_x - 58.0 + 116.0 * s
-        wy = mid_y - 24.0 + 48.0 * s + 9.0 * np.sin(2.0 * np.pi * s)
-
-        # Brief smooth Z-focus rack from softly defocused into razor-sharp oil-immersion focus
-        z_t = 1.0 - smoothstep(0.0, 22.0, float(i))
-        sim.focal_plane = float(sim.tissue_z + 2.8 * z_t)
-
-        _center_camera(sim, wx, wy)
-        frame = snap_mode(sim, mode=0, exposure=50.0, intensity=1.0)
-        frames.append(to_rgb_gray(frame))
-
+        s = smoothstep(0.0, 1.0, i / (n_frames - 1))
+        center_on(sim, mx - 60.0 + 122.0 * s, my - 20.0 + 38.0 * s + 9.0 * np.sin(2.0 * np.pi * s))
+        sim.focal_plane += 2.4 * (1.0 - smoothstep(0.0, 24.0, float(i)))
+        frames.append(to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0)))
     return frames
 
 
