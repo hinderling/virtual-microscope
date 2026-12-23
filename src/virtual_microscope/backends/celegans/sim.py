@@ -52,6 +52,8 @@ DRUGS = {
                        twitch=0.0, pump=0.0, lay=0.3, onset=0.10, washout=0.02),
 }
 
+_EGG_ID = 100001            # ids of eggs start here, worms count from 1
+
 
 class CelegansSim(SimBase):
     """A small population of C. elegans on an agar pad (see module docstring)."""
@@ -431,7 +433,7 @@ class CelegansSim(SimBase):
         return float(np.hypot(np.diff(c.X[0]), np.diff(c.Y[0])).sum())
 
     def get_label_image(self) -> np.ndarray:
-        """Integer mask of the current field: worm index + 1, eggs from 1001."""
+        """Integer mask of the current field: ``id`` of the worms and eggs in the ground truth."""
         view = self._view()
         lab = np.zeros((view.h, view.w), np.int32)
         col, R = self._colony, self._renderer
@@ -439,12 +441,12 @@ class CelegansSim(SimBase):
             E = col.eggs[e]
             if E[C.EFREE] > 0 and E[C.EFADE] == 0:
                 cv2.ellipse(lab, ((cx, cy), (2 * E[C.EA] * view.scale, 2 * E[C.EB] * view.scale),
-                                  math.degrees(E[C.EANG])), int(1001 + e), -1)
-        keys = {float(col.W[m, B.SEED]): m for m in col.active}
+                                  math.degrees(E[C.EANG])), int(_EGG_ID + e), -1)
+        keys = {float(col.W[m, B.SEED]): int(col.uid[m]) for m in col.active}
         for rib, r0, plump, _P, _k, key, depth, _op in R._bodies(col, view):
             if depth < 0.5:
                 n = R._map(rib, r0, plump, 0.0, view)
-                lab.ravel()[R._buf[0][:n]] = keys[key] + 1
+                lab.ravel()[R._buf[0][:n]] = keys[key]
         return lab
 
     def get_ground_truth(self) -> dict:
@@ -465,7 +467,7 @@ class CelegansSim(SimBase):
             "wave_frequency": round(self.wave_frequency, 3),
             "worms": [
                 {
-                    "id": int(m),
+                    "id": int(col.uid[m]),
                     "stage": col.stage_name(m),
                     "behaviour": "burrowing" if col.brain[m]["burrow"] else col.brain[m]["state"],
                     "head_position": [float(col.X[m, 0]), float(col.Y[m, 0])],
@@ -477,6 +479,7 @@ class CelegansSim(SimBase):
             ],
             "eggs": [
                 {
+                    "id": int(_EGG_ID + e),
                     "position": [float(E[e, C.EX]), float(E[e, C.EY])],
                     "age": round(float(E[e, C.EAGE]), 3),
                     "hatched": bool(E[e, C.EFADE] > 0),

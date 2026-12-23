@@ -252,13 +252,16 @@ def shade_transmitted(n, idx, uu, vv, rr, mid, top, absb, cover, tile, P):
                 lum = smooth(0.02, 0.10, x) * smooth(0.985, 0.94, x)
                 m -= (0.10 + 0.10 * pump * meta) * opa * math.exp(-yl * yl) * lum
                 m += 0.035 * opa * math.exp(-((abs(yl) - 1.9) / 0.8) ** 2) * lum
-                # grinder: interlocking plates in the back bulb, rocking with each pump
+                # grinder: three interlocking plates in the back bulb that rock with
+                # each pump; every animal lies a little differently on its side
                 if x > 0.76:
                     gy = pq * 2.1
-                    rock = 0.55 * pump
-                    g0 = math.exp(-(tbx * tbx * 1.2 + gy * gy))
-                    teeth = math.sin(5.2 * tbx - 2.6 * abs(gy) + 1.2 + rock) * math.cos(2.4 * gy - rock)
-                    m += 0.17 * opa * g0 * teeth
+                    g2 = tbx * tbx * 1.2 + gy * gy
+                    g0 = math.exp(-g2)
+                    lie = 0.5 * math.sin(3.7 * seed) + 0.7 * pump
+                    teeth = math.cos(3.0 * math.atan2(gy, 1.1 * tbx) + lie) * math.sqrt(g2) * 1.5
+                    teeth += 0.45 * ns(tile, s * 1.1 + ox, y * 1.1 + 140.0) - 0.35 * math.exp(-5.0 * g2)
+                    m += 0.13 * opa * g0 * teeth
                     a += 0.30 * g0
         # nerve ring: a smooth collar across the isthmus
         if 0.58 < x < 0.82 and inph < 0.9:

@@ -311,6 +311,8 @@ class Renderer:
         shape = (view.h, view.w)
         near, far = np.zeros(shape, np.float32), np.zeros(shape, np.float32)
         bodies = [(b, 1.0) for b in self._bodies(col, view)]
+        for b, _on in bodies:
+            b[3][11] = 1.0                                    # crossing coils hide nothing here
         first = 0.70 if mode == 1 else 0.62                   # promoters switch on in the egg
         for e, cx, cy in self._eggs(col, view):
             on = min(1.0, max(0.0, (col.eggs[e, C.EAGE] - first) / 0.12))

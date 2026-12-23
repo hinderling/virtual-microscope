@@ -59,6 +59,8 @@ class Colony:
         self.depth = np.zeros(MAX_WORMS)          # 0 on the surface, 1 burrowed out of sight
         self.eggs = np.zeros((MAX_EGGS, 16))
         self.brain: list[dict | None] = [None] * MAX_WORMS
+        self.uid = np.zeros(MAX_WORMS, int)                  # never reused, unlike the slots
+        self._born = 0
         self.time = 0.0
         self.wall = np.zeros(6)
         self.wall_margin = 6.0
@@ -95,6 +97,8 @@ class Colony:
         w[:] = 0.0
         self.KAP[m] = 0.0
         self.alive[m] = True
+        self._born += 1
+        self.uid[m] = self._born
         self.scale[m] = scale
         self.depth[m] = 0.0
         w[B.SEED] = rng.uniform(0.0, 50.0)
@@ -255,7 +259,7 @@ class Colony:
     def _fill_uterus(self, m: int) -> None:
         rng = self.rng
         for side in (0, 1):
-            for slot in range(int(rng.integers(2, 5))):
+            for slot in range(int(rng.integers(2, 4))):
                 e = self._new_egg(AGE_LAID * (0.92 - 0.27 * slot) * rng.uniform(0.8, 1.0))
                 if e < 0:
                     return
@@ -265,7 +269,7 @@ class Colony:
     def _slot_uv(self, m: int, side: int, slot: int, e: int) -> tuple[float, float]:
         """Place of an egg in the uterus: a loose queue in front of the vulva."""
         wob = math.sin(self.eggs[e, ESEED] * 7.0)
-        d = 0.024 + 0.0445 * slot + 0.003 * wob
+        d = 0.027 + 0.0535 * slot + 0.003 * wob
         return 0.505 + (d if side else -d), 0.17 * wob - 0.10 * self.W[m, B.VENTRAL] * (slot == 0)
 
     def uterus(self, m: int, side: int | None = None) -> list[int]:
@@ -489,7 +493,7 @@ class Colony:
                         slot = len(self.uterus(m, side))
                         E[e, [EHOST, ESLOT]] = m, side * 10 + slot
                         E[e, EU], E[e, EV] = (0.655 if side else 0.355), -0.22 * w[B.VENTRAL]
-            elif self.time >= b["next_ov"] and awake > 0.25 and len(self.uterus(m, side)) < 4:
+            elif self.time >= b["next_ov"] and awake > 0.25 and len(self.uterus(m, side)) < 3:
                 b["ov_on"][side] = True
                 b["next_ov"] = self.time + rng.uniform(9, 24)
 

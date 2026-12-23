@@ -22,17 +22,18 @@ def _colorize_linear(img: np.ndarray, rgb: tuple[int, int, int]) -> np.ndarray:
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     """Return 4 visually compelling 512x512 RGB images of the celegans backend.
 
-    Uses 20x objective centered on the worm body to showcase authentic adult
-    C. elegans anatomy across all three optical channels:
-      1. Nomarski DIC (translucent 3D bas-relief, bilobed pharynx, embryos, gut)
-      2. myo-2::GFP pharynx + subtle autofluorescent gut granules (green)
-      3. myo-3::mCherry longitudinal diamond-cell body-wall muscle (crimson-red)
-      4. Composite GFP + mCherry dual-channel epifluorescence merge
+    The 20x field around the lead adult, in all channels:
+      1. Nomarski DIC (pharynx, gut, embryos in the uterus, tracks in the lawn)
+      2. myo-2::GFP pharynx and autofluorescent gut granules (green)
+      3. myo-3::mCherry body-wall muscle (red)
+      4. merge of the two fluorescence channels
     """
     from virtual_microscope.backends.celegans import create_sim
 
-    sim = create_sim(world_size=1024, worm_length=240.0, worm_width=20.0, seed=seed)
+    sim = create_sim(seed=seed)
     sim.auto_step = False
+    for _ in range(30):
+        sim.step(0.1)
     sim.current_objectiv = 20  # 20x objective (256 world-px FOV -> 2x native resolution)
     sim._dof = sim._dof_table.get(20, 4.0)
 
@@ -47,9 +48,7 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     gfp = snap_channel(sim, mode=1, exposure=55.0)
     mch = snap_channel(sim, mode=2, exposure=55.0)
 
-    # Raw linear grayscale for DIC preserves neutral-gray agar & subtle OP50 lawn
     img1 = apply_cmap(bf, "gray", stretch=False)
-    # Realistic pan-neuronal GFP emerald-green and fibrous mCherry crimson LUTs
     img2 = _colorize_linear(gfp, (42, 248, 56))
     img3 = _colorize_linear(mch, (235, 58, 92))
     img4 = composite_add(img2, img3)
