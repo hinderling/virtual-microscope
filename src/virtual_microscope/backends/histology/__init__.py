@@ -1,7 +1,7 @@
 """histology backend for virtual-microscope."""
 
 BACKEND_INFO = {
-    "description": "Simulates H&E-stained histology tissue sections with configurable tissue type and tumour grade. Supports separate hematoxylin and eosin pseudo-channels.",
+    "description": "One continuous H&E slide of colon wall, several millimetres wide: crypts, immune cells, muscle, collagen, vessels, ganglia and fat, or an adenoma or carcinoma in their place. Hematoxylin and eosin are also available as separate channels.",
     "channels": ["H-and-E", "hematoxylin", "eosin"],
     "continuous": False,
     "extra_devices": [],
@@ -9,16 +9,19 @@ BACKEND_INFO = {
     "modality": "Brightfield histopathology (RGB output)",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "A static stained tissue section. Switch between composite H&E view, "
-        "isolated hematoxylin (nuclei), and eosin (cytoplasm/stroma) channels. "
-        "Navigate across the slide with XY stage and zoom with objectives. Useful "
-        "for training histopathology image analysis pipelines."
+        "A fixed, stained section of the large bowel. Start at 10x and drive the stage: from the gut lumen "
+        "down through the crypts, the muscularis mucosae and the submucosa with its vessels and fat. Then go to "
+        "40x, turn the focus through the 4 um section and look for plasma cells, eosinophils and mitoses. "
+        "Compare grades 0 to 3 to see glands lose their order. The hematoxylin channel is a good start for a "
+        "nucleus segmentation; get_nuclei_labels() and get_gland_mask() give the matching masks. Fold lines, "
+        "knife scores, dust and an air bubble are part of the slide, as in real life."
     ),
     "device_effects": {},
     "key_parameters": {
-        "tissue_type": "Tissue morphology preset (default 'glandular')",
-        "grade": "Tumour differentiation grade (default 0 = normal)",
-        "n_nuclei": "Number of nuclei to generate (default 200)",
+        "tissue_type": "Where the stage is parked: 'glandular' (default), 'epithelium', 'connective', 'adipose', 'mixed'",
+        "grade": "0 normal mucosa (default), 1 adenoma, 2 moderately and 3 poorly differentiated carcinoma",
+        "n_nuclei": "Cellularity of the connective tissue (default 200; more is a denser infiltrate)",
+        "seed": "Another seed is another patient and another staining batch (default 42)",
     },
 }
 
@@ -29,7 +32,7 @@ from virtual_microscope._init_standard import load_cfg
 
 
 def create_sim(tissue_type="glandular", world_size=512, n_nuclei=200, seed=42, internal_scale=4, grade=0) -> HistologySim:
-    """Create a histology simulation."""
+    """Create a histology simulation (see :class:`HistologySim` for the parameters)."""
     return HistologySim(
         tissue_type=tissue_type,
         world_size=world_size,

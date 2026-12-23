@@ -172,13 +172,20 @@ class HistologySim(SimBase):
         level, nl = self._level()
         W, H = self.viewport_width, self.viewport_height
         q = fov / W
-        w, h = int(round(W * q * level)), int(round(H * q * level))
-        raw = self.slide.density(x0, y0, w, h, level, nl)
+        s = q * level                                          # rendered pixels per camera pixel
+        w, h = int(round(W * s)), int(round(H * s))
         out = np.empty((nl, H, W, 3), np.float32)
-        for k in range(nl):
-            a = raw[k]
-            if (w, h) != (W, H):
-                a = cv2.resize(a, (W, H), interpolation=cv2.INTER_AREA if w > W else cv2.INTER_CUBIC)
+        if w > W:
+            raw = self.slide.density(x0, y0, w, h, level, nl)
+            pics = [cv2.resize(a, (W, H), interpolation=cv2.INTER_AREA) for a in raw]
+        else:
+            # place the picture to a fraction of a pixel, so that a slowly driven stage glides instead of stepping
+            px, py = int(np.floor(x0 * level)) - 2, int(np.floor(y0 * level)) - 2
+            raw = self.slide.density(px / level, py / level, w + 6, h + 6, level, nl)
+            m = np.array([[s, 0.0, 0.5 * s - 0.5 + x0 * level - px], [0.0, s, 0.5 * s - 0.5 + y0 * level - py]])
+            pics = [cv2.warpAffine(a, m, (W, H), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                                   borderMode=cv2.BORDER_REPLICATE) for a in raw]
+        for k, a in enumerate(pics):
             np.multiply(a, np.float32(1.0 / R.OD_SCALE), out=out[k], casting="unsafe")
         return out, x0, y0, q
 
@@ -376,9 +383,9 @@ class HistologySim(SimBase):
             k, _, st, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8), connectivity=4)
             return int((st[1:, cv2.CC_STAT_AREA] >= amin).sum())
 
-        bowel = maps["h"] * 1.0 > 0
         lumen = maps["lum"] > 0
-        surface = blobs(cv2.dilate((lumen & bowel).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0, 2500 // 16 * 8)
+        # the gut lumen is the one large empty area above the muscle; crypt lumina are far smaller
+        surface = blobs(cv2.dilate((lumen & (maps["h"] > 0)).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0, 1250)
         fat = maps["fat"] > 0
         self._world = dict(
             origin=(x0, y0), maps=maps,
