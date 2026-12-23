@@ -23,7 +23,9 @@ F32 = np.float32
 FOCUS_HEIGHT = 0.42 * cu.HEIGHT     # focal plane (px above the glass) at Z = 0
 FAR = 1e3
 DEEP = 20.0         # px; further inside a cell its height no longer depends on the border
-REACH = 78.0        # px around the elements of a cell in which its distance is evaluated; must cover 2 DEEP
+# px beyond its own surface in which the distance to a cell is evaluated.  Must cover 2 DEEP plus
+# the slack of the smooth minimum and of the warp, else the height field steps along a straight line.
+REACH = 2.0 * DEEP + 32.0
 
 
 # ── Geometry kernels ─────────────────────────────────────────────────────────
@@ -58,13 +60,13 @@ def raster_cells(ox, oy, scale, ex, ey, skin, kind, warp, WW, HH, step, b1, b2, 
     best = np.full((ny, nx), f32(FAR))
     px = np.empty(cu.K, np.float32)
     py = np.empty(cu.K, np.float32)
-    reach = f32(REACH)
     inv = f32(1.0 / (step * scale))
     kap = f32(cu.KAPPA)
     k256 = f32(1.0 / (256.0 * cu.KAPPA))
     acc = np.empty(nx, np.float32)
     slack = f32(2.0 * DEEP + 4.0)
     for c in range(ex.shape[0]):
+        reach = REACH + skin[c]
         cx = 0.0
         cy = 0.0
         for k in range(cu.K):
@@ -259,8 +261,9 @@ def compose_phase(own, edge, free, thick, tube, body, rim, chro, nucl, mito, gra
         for x in range(W):
             t = thick[y, x]
             if t <= f32(0.0):
-                # Protein film and residues on the bare substrate
-                opd[y, x] = f32(0.018) * grain[y, x]
+                # Bare glass: protein film and the patchy footprints of the cell that was there
+                foot = max(patchy[y, x] + f32(0.7) * grain[y, x] - f32(0.3), f32(0.0))
+                opd[y, x] = f32(0.020) * grain[y, x] + f32(0.034) * patchy[y, x] + f32(0.075) * min(foot, f32(2.0))
                 continue
             b = body[y, x]
             cyt = one - f32(0.9) * min(b * f32(2.0), one)
@@ -386,6 +389,11 @@ class Dirt:
             p = np.cumsum(rng.normal(0.0, 1.5, (m, 2)), axis=0)
             clumps.append(np.column_stack([
                 c + p, np.full(m, 7.0) + rng.normal(0.0, 2.0, m), np.exp(rng.normal(0.25, 0.45, m)), rng.uniform(0.35, 0.8, m)]))
+        # Crumbs of the detached cells stick to the bare glass
+        for g in range(culture.n_cells, culture.n_cells + culture.n_gap):
+            m = int(rng.integers(6, 13))
+            p = np.array(culture._centre(g)) + rng.normal(0.0, 0.42 * math.sqrt(culture.area[g] / math.pi), (m, 2))
+            clumps.append(np.column_stack([p, rng.uniform(1.0, 9.0, m), np.exp(rng.normal(-0.55, 0.45, m)), rng.uniform(0.3, 0.8, m)]))
         self.fixed = np.vstack([specks, *clumps])
         self.glow = rng.random(len(self.fixed)) < 0.35      # some of it takes up dye
         # Particles floating in the medium, far above the focal plane
@@ -526,7 +534,7 @@ class Scene:
             d = np.hypot((x + 1) * n / 2 - u, (y + 1) * n / 2 - v)
             disc = 1.0 / (1.0 + np.exp((d - r) / (0.16 * r + 0.8)))
             ring = np.exp(-0.5 * ((d - r) / (0.14 * r + 0.8)) ** 2)
-            dust += rng.uniform(0.012, 0.035) * (0.9 * ring - 0.45 * disc)
+            dust += rng.uniform(0.020, 0.055) * (0.9 * ring - 0.45 * disc)
         hair = np.zeros((n, n), dtype=F32)
         p = rng.uniform(60, n - 60, 2)
         a = rng.uniform(0, 2 * np.pi)
@@ -535,7 +543,7 @@ class Scene:
             a += rng.normal(0.0, 0.16)
             pts.append(pts[-1] + 3.5 * np.array([math.cos(a), math.sin(a)]))
         cv2.polylines(hair, [np.rint(np.array(pts) * 16).astype(np.int32)], False, 1.0, 2, cv2.LINE_AA, 4)
-        phase *= 1.0 - dust - 0.045 * cv2.GaussianBlur(hair, (0, 0), 2.6)
+        phase *= 1.0 - dust - 0.070 * cv2.GaussianBlur(hair, (0, 0), 2.6)
         self.light_tx = phase.astype(F32)
         cx, cy = rng.normal(0.0, 0.18, 2)
         r2 = (x - cx) ** 2 + (y - cy) ** 2
@@ -795,7 +803,7 @@ class Scene:
                 level[y0:y1, x0:x1][near & disc[y0:y1, x0:x1]] = c.ndna[k]
         b = g["body"]
         img = level * (F32(0.30) * np.minimum(b * F32(2.2), F32(1.0)) + F32(0.70) * b)
-        img *= F32(1.0) + F32(0.17) * g["chro"] + F32(0.05) * g["patchy"]
+        img *= F32(1.0) + F32(0.21) * g["chro"] + F32(0.05) * g["patchy"]
         img += level * F32(0.10) * g["rim"] * (b > 0.0)
         img *= F32(1.0) - F32(0.72) * np.minimum(g["nucl"], F32(1.0))
         s0, k = self.psf(mag), optics.blur_per_px(mag)
@@ -803,7 +811,7 @@ class Scene:
         sharp = fast_blur(img, scale * math.hypot(1.0 * s0 + 0.12, 0.7 * k * max(dz - 1.5, 0.0)))
         soft = fast_blur(img, scale * (2.2 + 0.6 * k * dz))
         w = F32(0.34 * (1.0 - self.sectioning))
-        out = F32(128.0) * ((F32(1.0) - w) * sharp + w * soft) + F32(9.0 * (1.0 - self.sectioning)) * fast_blur(img, 11.0 * scale)
+        out = F32(155.0) * ((F32(1.0) - w) * sharp + w * soft) + F32(9.0 * (1.0 - self.sectioning)) * fast_blur(img, 11.0 * scale)
         # Faint autofluorescence of the cytoplasm and of the lipid (retinoids)
         auto = F32(2.6) * g["thick"] * (F32(1.0) + F32(0.25) * g["patchy"]) + F32(0.028) * self._droplet_light(view, focus, mag)
         d = self.dirt

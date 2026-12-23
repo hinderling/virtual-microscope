@@ -221,15 +221,15 @@ Simulates H&E-stained histology tissue sections with configurable tissue type an
 
 *Hepatocytes with intracellular lipid droplets — Phase-contrast + epifluorescence*
 
-Simulates intracellular lipid droplets stained with BODIPY for hepatic steatosis studies. Features steatotic and normal cell populations with temperature and perfusion.
+A living hepatocyte monolayer that stores and burns fat. Lipid droplets are solid spheres in three dimensions: they tremble, crowd, dent the nucleus and drain into each other, next to bile canaliculi, mitochondria, binucleate cells and the odd dead cell. Lean and steatotic cells sit side by side, and drugs fill or empty them within a minute.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/lipid_droplet_01.png" width="24%"> <img src="gallery/frames/lipid_droplet_02.png" width="24%"> <img src="gallery/frames/lipid_droplet_03.png" width="24%"> <img src="gallery/frames/lipid_droplet_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![DAPI](https://img.shields.io/badge/DAPI-ADD3FF) ![membrane](https://img.shields.io/badge/membrane-ADD3FF) ![bodipy-channel](https://img.shields.io/badge/bodipy--channel-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Perfusion](https://img.shields.io/badge/Perfusion-DBC8FF) ![Fluidics](https://img.shields.io/badge/Fluidics-DBC8FF) ![Modality](https://img.shields.io/badge/Modality-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
-**Experiment guide:** Observe intracellular lipid droplets stained with BODIPY in a hepatocyte monolayer. A configurable fraction of cells are steatotic (fatty) with abundant large droplets. Track lipid accumulation over time. Temperature affects metabolic rate; perfusion delivers lipogenic or lipolytic drugs.
+**Experiment guide:** Watch hepatocytes store and burn fat. Some cells are lean, others steatotic (fatty) with crowds of droplets that touch, drain into each other and dent the nucleus. Switch Perfusion to Drug (oleic acid) and droplets light up and swell within a minute; Drug_B (forskolin) melts them away again. In phase contrast turn the focus: the bright beads with a dark rim invert. Segment droplets in the BODIPY channel, nuclei in DAPI and cells in the membrane channel, and compare with sim.label_images().
 
-**Devices:** Temperature — Higher temperature increases lipid metabolism rate | Perfusion — Delivers oleic acid (lipogenic) or forskolin (lipolytic) to modulate steatosis
+**Devices:** Temperature — Higher temperature speeds up lipid metabolism and all movement; 4 °C nearly stops them | Perfusion — Drug = oleic acid (droplets appear and grow), Drug_B = forskolin (droplets shrink), Wash = medium, Fix = stops the sample
 
 **Parameters:** `n_cells` (Number of hepatocytes (default 25)) · `steatotic_fraction` (Fraction of steatotic cells (default 0.4))
 

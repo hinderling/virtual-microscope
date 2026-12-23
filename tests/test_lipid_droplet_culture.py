@@ -73,9 +73,9 @@ def test_lipid_is_conserved_when_droplets_drain_into_each_other():
     assert np.sum(c.r ** 3) == pytest.approx(before, rel=1e-3)
 
 
-@pytest.mark.parametrize("seed", [0, 3, 11])
-def test_cells_are_whole_and_the_layer_has_no_seams(seed):
-    sim = create_sim(seed=seed)
+@pytest.mark.parametrize("seed, n_cells", [(0, 25), (3, 25), (11, 25), (2, 4), (2, 80)])
+def test_cells_are_whole_and_the_layer_has_no_seams(seed, n_cells):
+    sim = create_sim(seed=seed, n_cells=n_cells)
     H, W = sim.height, sim.width
     cells = sim.label_images()["cells"]
     for i, (cx, cy) in enumerate(sim.centers):

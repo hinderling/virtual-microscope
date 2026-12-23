@@ -21,7 +21,7 @@ def merge_channels(
     g = norm(bodipy, 225.0)
     rgb = np.stack([0.50 * g ** 2.6, g ** 1.25, 0.42 * g ** 3.0], axis=-1)
     if dapi is not None:
-        b = norm(dapi, 175.0)
+        b = norm(dapi, 215.0)
         rgb += np.stack([0.16 * b ** 1.5, 0.36 * b ** 1.2, 0.95 * b], axis=-1)
     if membrane is not None:
         m = norm(membrane, 230.0)

@@ -7,7 +7,12 @@ empties them.
 """
 
 BACKEND_INFO = {
-    "description": "Simulates intracellular lipid droplets stained with BODIPY for hepatic steatosis studies. Features steatotic and normal cell populations with temperature and perfusion.",
+    "description": (
+        "A living hepatocyte monolayer that stores and burns fat. Lipid droplets are solid spheres in three "
+        "dimensions: they tremble, crowd, dent the nucleus and drain into each other, next to bile canaliculi, "
+        "mitochondria, binucleate cells and the odd dead cell. Lean and steatotic cells sit side by side, and "
+        "drugs fill or empty them within a minute."
+    ),
     "channels": ["phase-contrast", "DAPI", "membrane", "bodipy-channel"],
     "continuous": True,
     "extra_devices": ["Temperature", "Perfusion", "Fluidics", "Modality", "DeformableMirror", "SIMPattern"],

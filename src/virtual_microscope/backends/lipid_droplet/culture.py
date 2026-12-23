@@ -634,7 +634,9 @@ class Culture:
                          rad[i] * np.sin(t)[:, None] - 0.86 * rad[i] * (rho * np.sin(phi))[None])
             self.skin[i] = np.mean(-KAPPA * np.log(np.exp(-d / KAPPA).sum(1)))
         self.swell = np.ones(n)
-        self.ruffle = rng.normal(0.0, RUFFLE_SD, (n, K, 2)) * 0.5
+        # Small cells in a crowded dish ruffle less, or the waves would pinch pieces off them
+        self.waviness = min(1.0, math.sqrt(self.area.mean() / 7200.0))
+        self.ruffle = rng.normal(0.0, RUFFLE_SD * self.waviness, (n, K, 2)) * 0.5
         # The cells grow from compact seeds until they fill the dish.  Placing them at full
         # size would trap elements behind a neighbour and tear pieces off a cell.
         self.ex = c[:, :1] + 0.3 * self.qx
@@ -723,7 +725,7 @@ class Culture:
         self._warps = [
             Churn((2.3 * noise_tile(rng, (ny, nx), 5.5) + 0.55 * noise_tile(rng, (ny, nx), 1.9)).astype(np.float32), 55.0, rng)
             for _ in range(2)]
-        self.warp = np.stack([w.now for w in self._warps])
+        self.warp = self.waviness ** 2 * np.stack([w.now for w in self._warps])
         # Slow lateral variation of junctions, lumina and cytoplasm; world resolution / 2
         self.patchy = Churn(noise_tile(rng, (ny, nx), 4.5), 40.0, rng)
         self.lumen = Churn(noise_tile(rng, (ny, nx), 9.0), 70.0, rng)
@@ -972,7 +974,7 @@ class Culture:
             left -= h
         for t in (*self._warps, self.patchy, self.lumen):
             t.step(dt)
-        self.warp = np.stack([w.now for w in self._warps])
+        self.warp = self.waviness ** 2 * np.stack([w.now for w in self._warps])
         a = math.exp(-dt / 240.0)
         self.mood = self.mood * a + math.sqrt(1.0 - a * a) * rng.standard_normal(len(self.mood))
         self.time += dt
@@ -980,7 +982,7 @@ class Culture:
     def _move_cells(self, h: float) -> None:
         rng = self.rng
         a = math.exp(-h / RUFFLE_TAU)
-        self.ruffle = self.ruffle * a + math.sqrt(1 - a * a) * RUFFLE_SD * rng.standard_normal(self.ruffle.shape)
+        self.ruffle = self.ruffle * a + math.sqrt(1 - a * a) * RUFFLE_SD * self.waviness * rng.standard_normal(self.ruffle.shape)
         # A cell that fills up with fat swells, in height more than in area
         fat = self.lipid_volume()
         s = 1.0 - math.exp(-h / 8.0)
