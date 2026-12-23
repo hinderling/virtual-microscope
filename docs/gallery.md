@@ -500,17 +500,17 @@ Simulates an epithelial scratch-wound and repeatable SLM laser-ablation healing 
 
 *Saccharomyces cerevisiae (budding yeast in microfluidic chemostat) — Phase-contrast + epifluorescence*
 
-Continuous open-boundary microfluidic chemostat simulation of budding yeast (S. cerevisiae) with Calcofluor-White chitin cell-wall / bud-scar staining and cytoplasmic GFP reporter (with vacuolar exclusion voids). Peripheral cells wash out smoothly across the outer boundary so interior mother-daughter budding, bud scar accumulation, and fluorescence dynamics continue at steady density indefinitely.
+Living microcolonies of budding yeast (S. cerevisiae) growing on glass in a perfused chamber. Buds appear as a pimple, swell, receive their nucleus through the neck and separate from the mother; growing colonies push, tilt and squeeze their cells, and the medium stream carries loosely held cells away, so growth continues at a steady density. Wave-optical phase contrast with vacuoles, dancing granules and real focus behaviour, Calcofluor-White for cell wall and bud scars, and a cytosolic GFP reporter.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/yeast_01.png" width="24%"> <img src="gallery/frames/yeast_02.png" width="24%"> <img src="gallery/frames/yeast_03.png" width="24%"> <img src="gallery/frames/yeast_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![phase-contrast](https://img.shields.io/badge/phase--contrast-ADD3FF) ![Calcofluor-White](https://img.shields.io/badge/Calcofluor--White-ADD3FF) ![GFP-reporter](https://img.shields.io/badge/GFP--reporter-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![DeformableMirror](https://img.shields.io/badge/DeformableMirror-DBC8FF) ![OffAxisLED](https://img.shields.io/badge/OffAxisLED-DBC8FF)
 
-**Experiment guide:** Run continuous long-horizon budding timelapses in steady-state chemostat mode: interior microcolonies cycle smoothly through G1 -> S nascent bud -> G2 teardrop -> M hourglass scission while peripheral cells wash out across the open boundary to maintain stable density. Track replicative bud-scar accumulation in Calcofluor-White (mode 1), cytoplasmic GFP with vacuolar voids (mode 2), and morphology in phase-contrast (mode 0). Modulate Temperature (optimal 30°C, cold arrest <8°C, lethal >=42°C) or apply phase-specific arrest drugs (nocodazole, hydroxyurea, alpha_factor).
+**Experiment guide:** Buds emerge and divide within the first seconds; one cycle takes about 15 s at 30°C and 30 s at the 20°C at which the rig starts. Phase-contrast (mode 0): follow a bud from pimple to daughter, watch vacuoles fuse and split, turn the focus knob to see halos invert, tell dead cells (grainy, no vacuole) from living ones. Calcofluor-White (mode 1): count bud scars to estimate how often a cell has divided, focus up to see scars face-on; dead cells fill with dye. GFP-reporter (mode 2): cytosol with a bright nucleus and dark vacuole, good for segmentation, tracking and single-cell intensity. Compare against the ground truth, which counts the attached cells. Try nocodazole or hydroxyurea (large-budded arrest, nucleus undivided at the neck), alpha_factor (unbudded cells grow mating projections), cold (<8°C, growth stops) and heat (>=42°C, cells die one after another).
 
-**Devices:** Temperature — Cell-cycle rate peaks at 30°C (Q10=2.0 from 8-30°C); <8°C arrests budding cleanly; >=42°C triggers lethal heat shock.
+**Devices:** Temperature — Cell-cycle rate peaks at 30°C (Q10=2.0 from 8-30°C) and drops above 37°C; <8°C growth and budding stop; >=42°C is lethal within seconds.
 
-**Parameters:** `n_cells` (Initial cell count (default 200)) · `world_size` (World size in pixels (default 512)) · `division_time` (Mean division time in steps (default 15.0)) · `chemostat_mode` (Open-boundary microfluidic washout steady state (default True)) · `continuous` (Run continuous realtime chemostat mode (default True))
+**Parameters:** `n_cells` (Initial cell count (default 200)) · `world_size` (World size in pixels (default 512)) · `division_time` (Mean division time at 30°C in time units (default 15.0)) · `chemostat_mode` (Medium stream that carries loose cells away (default True)) · `continuous` (Run continuous realtime chemostat mode (default True))
 
 ## zebrafish
 
