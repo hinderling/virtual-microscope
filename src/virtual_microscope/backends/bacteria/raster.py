@@ -151,13 +151,16 @@ def paint(sheets, slot, heights, axes, geom, lobes, ox, oy, scale, ss, what, til
             for y in range(max(int(min(ay, by) - w), 0), min(int(max(ay, by) + w) + 2, ny)):
                 for x in range(max(int(min(ax, bx) - w), 0), min(int(max(ax, bx) + w) + 2, nx)):
                     px, py = x - ax, y - ay
-                    t = (px * ex + py * ey) / e2
-                    t = min(max(t, 0.0), 1.0)
+                    along = (px * ex + py * ey) / e2
+                    t = min(max(along, 0.0), 1.0)
                     qx, qy = px - t * ex, py - t * ey
                     d2 = qx * qx + qy * qy
                     if d2 < dist[y, x]:
                         dist[y, x] = d2
-                        pos[y, x] = s0 + t * ds
+                        # In the round poles the position runs on beyond the axis; held at its
+                        # end, whatever lies there would be drawn out into streaks
+                        pole = (m == 0 and along < 0.0) or (m == M - 2 and along > 1.0)
+                        pos[y, x] = s0 + (along if pole else t) * ds
                         side[y, x] = (ex * py - ey * px) / en
                         height[y, x] = z0 + t * dz
         mid = 0.5 * axis
@@ -179,7 +182,7 @@ def paint(sheets, slot, heights, axes, geom, lobes, ox, oy, scale, ss, what, til
                 s = pos[y, x]
                 e = abs(s - mid)
                 # Cell walls are never perfectly even
-                r = r0 * (1.0 + 0.035 * np.sin(2.1 * (s - mid) + wob) * min(1.0, 2.0 * min(s, axis - s) + 0.2))
+                r = r0 * (1.0 + 0.035 * np.sin(2.1 * (s - mid) + wob) * min(1.0, 2.0 * max(min(s, axis - s), 0.0) + 0.2))
                 if pinch > 0.0 and e < r:
                     # Two daughter poles facing each other at the middle
                     r += pinch * (np.sqrt(max(r * r - (r - e) ** 2, 0.0)) - r)

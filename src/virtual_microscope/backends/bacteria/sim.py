@@ -269,12 +269,14 @@ class BacteriaSim(SimBase):
         for k, s in enumerate(sizes[1:], start=1):
             r = 2.2 + 1.35 * np.sqrt(s)
             for _ in range(200):
-                if k <= 7:       # company within the field of a 40x lens
-                    d, a = rng.uniform(15, 30 + 7 * k), rng.uniform(0, 2 * np.pi)
+                if k <= 3:       # company within the field of a 40x lens
+                    d, a = rng.uniform(18, 55), rng.uniform(0, 2 * np.pi)
                     q = (0.5 * w + d * np.cos(a), 0.5 * w + d * np.sin(a))
+                elif k <= 10:    # and of a 20x lens
+                    q = tuple(0.5 * w + rng.uniform(-min(125.0, 0.5 * w - 12), min(125.0, 0.5 * w - 12), 2))
                 else:
                     q = tuple(rng.uniform(12, w - 12, 2))
-                if all(np.hypot(q[0] - c[0], q[1] - c[1]) > r + b + 2.5 for c, b in zip(spots, reach)):
+                if all(np.hypot(q[0] - c[0], q[1] - c[1]) > r + b + (2.5 if k <= 3 else 14.0) for c, b in zip(spots, reach)):
                     break
             spots.append(q)
             reach.append(r)
