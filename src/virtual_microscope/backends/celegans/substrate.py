@@ -47,38 +47,41 @@ def large_noise(rng: np.random.Generator, size: int, sigma: float) -> np.ndarray
 
 
 @njit(cache=True, nogil=True)
-def _stamp(trench, ridge, gain, X, Y, R, i0, i1, depth):
+def _stamp(trench, gain, X, Y, R, i0, i1, depth):
     """Press the body between nodes i0..i1 into the agar."""
     h, w = trench.shape
     for i in range(i0, i1):
         ax = X[i]; ay = Y[i]; bx = X[i + 1]; by = Y[i + 1]
         ra = R[i]; rb = R[i + 1]
-        pad = 1.75 * max(ra, rb) + 2.0
+        pad = 1.12 * max(ra + 0.4, rb + 0.4, 2.3) + 1.0
         x0 = max(0, int(min(ax, bx) - pad)); x1 = min(w - 1, int(max(ax, bx) + pad) + 1)
         y0 = max(0, int(min(ay, by) - pad)); y1 = min(h - 1, int(max(ay, by) + pad) + 1)
         ex = bx - ax; ey = by - ay
         l2 = ex * ex + ey * ey + 1e-9
+        top = depth * gain
         for yy in range(y0, y1 + 1):
             for xx in range(x0, x1 + 1):
+                if trench[yy, xx] >= top:
+                    continue
                 gx = xx + 0.5 - ax; gy = yy + 0.5 - ay
                 t = (gx * ex + gy * ey) / l2
-                on = -0.25 < t < 1.25                       # walls only beside the body
                 t = 0.0 if t < 0 else (1.0 if t > 1 else t)
                 dx = gx - t * ex; dy = gy - t * ey
-                r = ra + (rb - ra) * t
-                q = math.sqrt(dx * dx + dy * dy) / (r + 0.4)
-                if q < 1.12:
-                    v = 1.0 - (q / 1.12) ** 2
-                    v = depth * v * (2.0 - v) * gain
+                r = 1.12 * max(ra + (rb - ra) * t + 0.4, 2.3)    # the raster cannot hold less
+                v = 1.0 - (dx * dx + dy * dy) / (r * r)
+                if v > 0.0:
+                    v = top * v * (2.0 - v)
                     if v > trench[yy, xx]:
                         trench[yy, xx] = v
-                    keep = max(0.0, (q - 0.80) / 0.32)       # the body wipes older walls away
-                    ridge[yy, xx] = min(ridge[yy, xx], depth * gain * keep)
-                elif q < 1.75 and on:
-                    v = math.sin(3.1415927 * (q - 1.12) / 0.63)
-                    v = depth * v * v * gain
-                    if v > ridge[yy, xx] and trench[yy, xx] < 0.12 * depth * gain:
-                        ridge[yy, xx] = v
+
+
+def _rim(trench: np.ndarray) -> np.ndarray:
+    """Agar and bacteria pushed out of a groove pile up along its edge.
+
+    Taken from the groove itself, so the wall is there wherever the groove ends -
+    also after a body slid sideways or a later track cut through an older one.
+    """
+    return np.maximum(cv2.GaussianBlur(trench, (0, 0), 2.4) - trench, 0.0) * 2.5
 
 
 def _rods_tile(rng: np.random.Generator, size: int, length: float, width: float, cover: float) -> np.ndarray:
@@ -115,7 +118,6 @@ class Substrate:
         self.seed = int(seed)
         rng = np.random.default_rng(self.seed + 611)
         self.trench = np.zeros((self.h, self.w), np.float32)
-        self.ridge = np.zeros((self.h, self.w), np.float32)
         self._log_gain = 0.0
         self._tiles: dict[int, dict[str, np.ndarray]] = {}
         self.lawn_radius = float(lawn_radius)
@@ -207,7 +209,7 @@ class Substrate:
             x = rng.uniform(cx - hx, cx + hx) + np.cumsum(np.cos(th)) * ds
             y = rng.uniform(cy - hy, cy + hy) + np.cumsum(np.sin(th)) * ds
             age = float(rng.uniform(0.18, 0.85)) ** 1.3
-            _stamp(self.trench, self.ridge, 1.0, x, y, np.full(n, r * 0.94), 0, n - 1,
+            _stamp(self.trench, 1.0, x, y, np.full(n, r * 0.94), 0, n - 1,
                    age * min(1.0, 0.25 + 0.75 * r / 9.0))
 
     # ── time ─────────────────────────────────────────────────────────────
@@ -217,14 +219,13 @@ class Substrate:
         if self._log_gain > 30.0:                            # keep float32 in range
             f = np.float32(math.exp(-self._log_gain))
             self.trench *= f
-            self.ridge *= f
             self._log_gain = 0.0
 
     def press(self, X: np.ndarray, Y: np.ndarray, R: np.ndarray, depth: float, whole: bool = False) -> None:
         """Stamp a body.  Its middle is widest and passes everywhere, so that part
         is enough while crawling; ``whole`` is for bodies placed on the plate."""
         i0, i1 = (1, N_NODES - 2) if whole else (10, 37)
-        _stamp(self.trench, self.ridge, math.exp(self._log_gain), X, Y, R, i0, i1, depth)
+        _stamp(self.trench, math.exp(self._log_gain), X, Y, R, i0, i1, depth)
 
     # ── textures ─────────────────────────────────────────────────────────
 
@@ -267,45 +268,50 @@ class Substrate:
                               borderMode=cv2.BORDER_REPLICATE)
 
     @staticmethod
-    def _view(img: np.ndarray, k: float, x0: float, y0: float, scale: float, w: int, h: int) -> np.ndarray:
-        """Resample a raster with ``k`` px per world px into the viewport."""
+    def _crop(img: np.ndarray, k: float, x0: float, y0: float, scale: float, w: int, h: int):
+        """Part of a raster (``k`` px per world px) under the viewport, and where it starts."""
         s = scale / k                                         # viewport px per raster px
-        ix, iy = int(math.floor(x0 * k)) - 3, int(math.floor(y0 * k)) - 3
-        nx, ny = int(math.ceil(w / s)) + 7, int(math.ceil(h / s)) + 7
-        X0, Y0 = max(0, ix), max(0, iy)
-        crop = img[Y0:min(img.shape[0], iy + ny), X0:min(img.shape[1], ix + nx)]
+        m = 10                                                # room for blurring
+        X0, Y0 = max(0, int(math.floor(x0 * k)) - m), max(0, int(math.floor(y0 * k)) - m)
+        X1, Y1 = int(math.floor(x0 * k) + math.ceil(w / s)) + m, int(math.floor(y0 * k) + math.ceil(h / s)) + m
+        return img[Y0:max(Y0, Y1), X0:max(X0, X1)], X0, Y0
+
+    @staticmethod
+    def _zoom(crop, X0: int, Y0: int, k: float, x0: float, y0: float, scale: float, w: int, h: int) -> np.ndarray:
+        """Resample such a part into the viewport."""
         if crop.size == 0:
             return np.zeros((h, w), np.float32)
+        s = scale / k
         M = np.array([[1 / s, 0, x0 * k - X0 + 0.5 / s - 0.5], [0, 1 / s, y0 * k - Y0 + 0.5 / s - 0.5]], np.float32)
         inter = cv2.INTER_LINEAR if s <= 1.01 else cv2.INTER_CUBIC
         return cv2.warpAffine(crop, M, (w, h), flags=inter | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
 
     def view_lawn(self, x0: float, y0: float, scale: float, w: int, h: int) -> np.ndarray:
         """Bacterial film left in the viewport (its faint glow in fluorescence)."""
-        g = math.exp(-self._log_gain)
-        trench = self._view(self.trench, 1.0, x0, y0, scale, w, h) * g
-        return self._view(self.lawn, 0.25, x0, y0, scale, w, h) * (1.0 - 0.8 * np.clip(trench, 0.0, 1.0))
+        at = (x0, y0, scale, w, h)
+        trench = self._zoom(*self._crop(self.trench, 1.0, *at), 1.0, *at) * math.exp(-self._log_gain)
+        return self._zoom(*self._crop(self.lawn, 0.25, *at), 0.25, *at) * (1.0 - 0.8 * np.clip(trench, 0.0, 1.0))
 
     def view(self, x0: float, y0: float, scale: float, w: int, h: int):
-        """Relief of the surface in the viewport: ``(opd, lawn, trench, ridge)``."""
+        """Relief of the surface in the viewport: ``(opd, lawn, trench)``."""
         t = self.tiles(scale)
-        g = math.exp(-self._log_gain)
-        trench = self._view(self.trench, 1.0, x0, y0, scale, w, h) * g
-        ridge = self._view(self.ridge, 1.0, x0, y0, scale, w, h) * g
-        lawn = self._view(self.lawn, 0.25, x0, y0, scale, w, h)
+        at = (x0, y0, scale, w, h)
+        raw, X0, Y0 = self._crop(self.trench, 1.0, *at)
+        raw = raw * np.float32(math.exp(-self._log_gain))
+        trench = self._zoom(raw, X0, Y0, 1.0, *at)
+        rim = self._zoom(_rim(raw), X0, Y0, 1.0, *at) if raw.size else trench
+        lawn = self._zoom(*self._crop(self.lawn, 0.25, *at), 0.25, *at)
         if scale > 1.5:                                      # hide the raster's pixels
             trench = cv2.GaussianBlur(trench, (0, 0), 0.45 * scale)
-            ridge = cv2.GaussianBlur(ridge, (0, 0), 0.45 * scale)
         ox, oy = x0 * scale, y0 * scale
         agar = self._shift(t["agar"], ox, oy, w, h)
         grain = self._shift(t["lawn"], ox, oy, w, h)
         clump = self._shift(t["clump"], ox, oy, w, h)
-        opd = _relief(lawn, trench, ridge, agar, grain, clump, float(scale))
-        return opd, lawn, trench, ridge
+        return _relief(lawn, trench, rim, agar, grain, clump, float(scale)), lawn, trench
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def _relief(lawn, trench, ridge, agar, grain, clump, scale):
+def _relief(lawn, trench, rim, agar, grain, clump, scale):
     """Combine layers: worms clear the lawn in their track and heap it at the sides."""
     h, w = lawn.shape
     out = np.empty((h, w), np.float32)
@@ -315,11 +321,13 @@ def _relief(lawn, trench, ridge, agar, grain, clump, scale):
         for x in range(w):
             t = trench[y, x]
             t = 0.0 if t < 0 else (1.0 if t > 1 else t)
-            r = ridge[y, x]
+            r = rim[y, x]
             r = 0.0 if r < 0 else r
             l = lawn[y, x]
             c = clump[y, x]
-            lw = l * (1.0 - 0.80 * t) + 0.75 * r * c * min(1.0, 0.25 + l)
-            out[y, x] = (a_agar * agar[y, x] + a_lawn * grain[y, x] * lw + 0.30 * lw
-                         - 0.36 * t + 0.13 * r * (0.35 + 0.65 * c))
+            # smears of bacteria stay behind on the floor of the track
+            left = 1.0 - t * (0.50 + 0.30 * min(1.0, c))
+            lw = l * left + 0.55 * r * c * min(1.0, 0.25 + l)
+            out[y, x] = (a_agar * agar[y, x] + a_lawn * grain[y, x] * lw + 0.22 * lw
+                         - 0.17 * t + 0.085 * r * (0.25 + 0.75 * c))
     return out

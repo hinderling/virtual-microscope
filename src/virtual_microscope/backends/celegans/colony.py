@@ -144,7 +144,7 @@ class Colony:
         n = B.N_NODES
         for j in range(1, n - 1):
             u = j / (n - 1)
-            self.KAP[m, j] = B._tape_read(self.tape[m], w[B.Q], w[B.HVAL], w[B.Q] - u) * (1.10 - 0.30 * u)
+            self.KAP[m, j] = B._tape_read(self.tape[m], w[B.Q], w[B.HVAL], w[B.Q] - u) * (1.05 - 0.11 * u)
         # turn the pose so that the chord over one wave points along ``heading``
         th = np.cumsum(self.KAP[m, 1:n - 1]) / (n - 1)
         k = max(4, int(min(1.0, w[B.LAM]) * (n - 1)) - 1)
@@ -333,9 +333,9 @@ class Colony:
         # curvature already on the tape: the rest of the body follows the head out
         back = (int(w[B.Q] * B.TAPE_RES) - np.arange(B.TAPE_LEN)) / B.TAPE_RES
         u = np.arange(n) / (n - 1)
-        k = np.interp(back, u, self.KAP[m] / (1.10 - 0.30 * u), left=self.KAP[m, 1] / 1.1, right=0.0)
+        k = np.interp(back, u, self.KAP[m] / (1.05 - 0.11 * u), left=self.KAP[m, 1] / 1.05, right=0.0)
         self.tape[m] = k
-        w[B.HVAL] = self.KAP[m, 1] / 1.1
+        w[B.HVAL] = self.KAP[m, 1] / 1.05
         w[B.OFFS] = w[B.HVAL] - w[B.AMP] * math.sin(w[B.PHI])
         self.brain[m].update(hatch=1.0, next_rev=self.time + 25.0, state="roam", until=self.time + 20)
 
@@ -522,6 +522,7 @@ class Colony:
             B.refresh_radii(act, self.W, self.RN, self.plump)
             B.advance(h, n_sub, act, self.W, self.tape, self.KAP, self.X, self.Y, self.RN,
                       self.wall, self.wall_margin, self.eggs, MAX_EGGS)
+            B.separate_eggs(self.eggs, h)
             self.time += h
             self._step_eggs(h)
             self._thin_out()

@@ -135,9 +135,10 @@ def map_body(px, py, nx, ny, r0, plump, pad, w, h, idx, uu, qq, rr):
 @njit(cache=True, nogil=True, fastmath=True)
 def pharynx_radius(x):
     """Half-width of the pharynx as a fraction of the body's, x = u / pharynx length."""
-    if x <= 0.03 or x >= 1.0:
+    if x <= 0.02 or x >= 1.0:
         return 0.0
-    pc = 0.33 * smooth(0.03, 0.14, x) * smooth(0.64, 0.50, x) * (1.0 + 0.25 * x)
+    d = min(1.0, (x - 0.02) / 0.055)                         # blunt front end behind the lips
+    pc = 0.37 * math.sqrt(d * (2.0 - d)) * smooth(0.64, 0.50, x) * (1.0 + 0.25 * x)
     d = (x - 0.500) / 0.115
     mc = 0.56 * math.sqrt(max(0.0, 1.0 - d * d))
     isth = 0.185 * smooth(0.55, 0.62, x) * smooth(0.90, 0.80, x)
@@ -341,7 +342,8 @@ def splat_particles(part, frac, px, py, nx, ny, r0, plump, P, mode, fa, fb, fc):
     h, w = fa.shape
     m = len(px)
     L = P[0]; sc = P[2]; T = P[6]; opa = P[11]; k = P[12]
-    size = k ** 0.45
+    size = k ** 0.55
+    soft = 0.40 + 0.60 * k                                    # small animals are clearer
     for i in range(int(len(part) * 1.0)):
         kind = part[i, 2]
         vis = (frac - part[i, 7]) * 12.0                       # small worms own fewer
@@ -373,7 +375,7 @@ def splat_particles(part, frac, px, py, nx, ny, r0, plump, P, mode, fa, fb, fc):
             cx += jit * (math.sin(4.1 * T + 5 * ph) + 0.7 * math.sin(7.3 * T + 11 * ph))
             cy += jit * (math.sin(4.7 * T + 7 * ph) + 0.7 * math.sin(6.6 * T + 13 * ph))
         r = part[i, 3] * size * sc
-        amp = part[i, 4] * opa * vis
+        amp = part[i, 4] * opa * vis * soft
         if kind == NUCLEUS or kind == GERM:
             if mode == 1 or r < 1.1:
                 continue
@@ -605,7 +607,7 @@ def shade_muscle(n, idx, uu, vv, rr, near, far, tile, P, KAP, gain):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def shade_egg(mid, absb, cover, cx, cy, ang, a, b, sc, seed, cells, nc, w_cells, shell, inside, tile, empty, haze):
+def shade_egg(mid, absb, cover, cx, cy, ang, a, b, sc, seed, cells, nc, w_cells, shell, inside, tile, empty, haze, planes):
     """An embryo in its shell (sizes in px).
 
     cells: (x, y, z, radius, nucleus) in units of the half length; the optical
@@ -630,19 +632,28 @@ def shade_egg(mid, absb, cover, cx, cy, ang, a, b, sc, seed, cells, nc, w_cells,
             d *= 1.0 + k1 * X * min(1.0, d) + k2 * (2 * X * X - 1) * min(1.0, d)
             if empty > 0:
                 th = math.atan2(Y, X)
-                d *= 1.0 + 0.13 * math.sin(2 * th + seed) + 0.07 * math.sin(5 * th + 2 * seed)
+                # sagging outline with a torn end where the larva left
+                d *= (1.0 + 0.09 * math.sin(2 * th + seed) + 0.05 * math.sin(3 * th + 2 * seed)
+                      + 0.045 * ns(tile, 6.0 * math.cos(th) + seed * 5.0, 6.0 * math.sin(th)))
+                tear = 1.0 - 0.9 * math.exp(-(math.sin(0.5 * (th - seed)) / 0.20) ** 2)
+            for p in range(len(planes)):                         # flattened where eggs touch
+                g = 1.0 + (dx * planes[p, 0] + dy * planes[p, 1] - planes[p, 2] + 0.5 * wl) / b
+                k = min(1.0, max(0.0, 0.5 + (g - d) / 0.24))
+                d = d * (1.0 - k) + g * k + 0.12 * k * (1.0 - k)
             out = (d - 1.0) * b
-            if out > 0.62 * b + 1:
+            if out > 0.34 * b + 1:
                 continue
             m = 0.0; ab = 0.0
             if out > 0:
                 if inside == 0:
-                    m += 0.085 * haze * math.exp(-out / (0.22 * b + 0.5))
+                    m += 0.085 * haze * math.exp(-out / (0.22 * b + 0.5)) * smooth(0.34 * b, 0.0, out)
             cov = smooth(0.7, -0.7, out)
             z = math.sqrt(max(0.0, 1.0 - min(1.0, d) ** 2))
             if empty > 0:
                 e = (out + 0.5 * wl) / wl
-                m += 0.085 * empty * math.exp(-e * e) + 0.03 * empty * z * (1 + ns(tile, px / sc + seed, py / sc))
+                fold = ns(tile, px / sc * 0.42 + seed * 3.0, py / sc * 0.42)
+                m += empty * (0.060 * tear * (0.8 + 0.35 * fold) * math.exp(-e * e)
+                              + z * (0.020 + 0.030 * math.exp(-(fold / 0.22) ** 2)))
                 mid[yy, xx] += m
                 continue
             m += (0.085 * haze + 0.38 * z * (1 - 0.15 * z)) * cov * shell * (0.55 if inside else 1.0)
@@ -668,7 +679,7 @@ def shade_egg(mid, absb, cover, cx, cy, ang, a, b, sc, seed, cells, nc, w_cells,
                 incell = smooth(0.10, -0.02, b1 / (r + 0.05))
                 gap = (b2 - b1) / (2.2 * r + 0.05) * a          # ~ px to the neighbour's border
                 g = math.exp(-(gap / (1.1 * wl)) ** 2)
-                m -= w_cells * incell * 0.050 * g
+                m -= w_cells * incell * 0.060 * g
                 m += w_cells * incell * 0.10 * r * 1.6 * math.sqrt(max(0.0, 1.0 - min(1.0, (ex * ex + ey * ey) / (r * r + 1e-6))))
                 # yolk granules everywhere but in the nucleus
                 rn = r * 0.46
@@ -679,7 +690,7 @@ def shade_egg(mid, absb, cover, cx, cy, ang, a, b, sc, seed, cells, nc, w_cells,
                     rz = math.sqrt(rz)
                     nu = cells[k, 4] * smooth(rz * 1.12, rz * 0.82, dn)
                 gr = 0.70 * ns(tile, px / sc * f2 + seed * 9.0, py / sc * f2) + 0.55 * ns(tile, px / sc * min(6.5, sc) + 50.0, py / sc * min(6.5, sc) + seed)
-                m += w_cells * incell * (0.036 * gr * (1.0 - 0.85 * nu) - 0.050 * nu)
+                m += w_cells * incell * (0.052 * gr * (1.0 - 0.88 * nu) - 0.050 * nu)
                 m += w_cells * nu * 0.045 * math.exp(-(dn / (0.30 * rn + 1e-6)) ** 2) * smooth(0.12, 0.03, r - 0.25)
                 ab += w_cells * incell * 0.10
             mid[yy, xx] += m

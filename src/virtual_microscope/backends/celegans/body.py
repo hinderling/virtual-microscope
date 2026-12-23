@@ -42,7 +42,7 @@ TAPE_RES = 256.0        # ... at this many samples per body length
 N_COLS = 36
 
 DRAG_T = 1.0            # drag along the body (per px length)
-DRAG_N = 26.0           # drag across the body: the groove holds it
+DRAG_N = 45.0           # drag across the body: the groove holds it
 STIFF_CONTACT = 9.0e3
 H_MAX = 0.02            # longest mechanical substep (s)
 
@@ -166,7 +166,7 @@ def advance(dt, n_sub, act, W, tape, KAP, X, Y, RN, wall, wall_margin, eggs, n_e
 
     act:   indices of the worms that exist
     KAP:   curvature per joint, X/Y node positions, RN node half-widths
-    eggs:  (x, y, angle, half-length, half-width, vx-less push flag) free eggs
+    eggs:  egg table of ``colony.py``; only eggs lying on the agar take part
     """
     h = dt / n_sub
     nw = len(act)
@@ -248,8 +248,8 @@ def advance(dt, n_sub, act, W, tape, KAP, X, Y, RN, wall, wall_margin, eggs, n_e
                         if i > n - 12:
                             rear = max(rear, rel)
             for e in range(n_eggs):          # laid eggs are pushed, but resist a little
-                if eggs[e, 5] < 0.5:
-                    continue
+                if eggs[e, 5] < 0.5 or 0.0 < eggs[e, 14] < 25.0:
+                    continue                 # in a uterus, or a shell with its larva still inside
                 ex = eggs[e, 0]; ey = eggs[e, 1]
                 if ex < bb[a, 0] - 9 or ex > bb[a, 2] + 9 or ey < bb[a, 1] - 9 or ey > bb[a, 3] + 9:
                     continue
@@ -317,7 +317,7 @@ def advance(dt, n_sub, act, W, tape, KAP, X, Y, RN, wall, wall_margin, eggs, n_e
                 w[PHI] += 6.2831853 * dq / w[LAM]
                 w[OFFS] *= math.exp(-dq / 0.09)
                 # obstacles bend the head; the body behind copies the detour
-                tgt = 6.5 * max(-1.0, min(1.0, -0.9 * w[SIDE]))
+                tgt = 5.0 * max(-1.0, min(1.0, -0.9 * w[SIDE]))
                 w[DEFL] += (tgt - w[DEFL]) * (1.0 - math.exp(-h / 0.35))
                 hv = _head_command(w)
                 i0 = int(math.floor(q_old * TAPE_RES))
@@ -357,10 +357,10 @@ def advance(dt, n_sub, act, W, tape, KAP, X, Y, RN, wall, wall_margin, eggs, n_e
             f2 = smooth_noise(t, w[SEED] + 9.0, 1.5)
             for j in range(1, n - 1):
                 u = j / (n - 1)
-                tgt = _tape_read(tape[m], w[Q], w[HVAL], w[Q] - u) * (1.10 - 0.30 * u)
-                if u < 0.22:                 # the nose keeps probing on its own
-                    tgt += fa * (7.0 * f1 * math.exp(-((u - 0.11) / 0.055) ** 2)
-                                 + 6.0 * f2 * math.exp(-((u - 0.05) / 0.035) ** 2))
+                tgt = _tape_read(tape[m], w[Q], w[HVAL], w[Q] - u) * (1.05 - 0.11 * u)
+                if u < 0.30:                 # the nose keeps probing on its own
+                    tgt += fa * (3.6 * f1 * math.exp(-((u - 0.12) / 0.065) ** 2)
+                                 + 4.2 * f2 * math.exp(-((u - 0.055) / 0.035) ** 2))
                 tgt *= w[STIFF]
                 if w[TWITCH] > 0.0:
                     tgt += w[TWITCH] * smooth_noise(t + 3.0 * u, w[SEED] + 17.0, 1.1) * 5.0
@@ -431,6 +431,39 @@ def refresh_radii(act, W, RN, plump):
                            r * radius_profile(min(max(u, 0.004), 0.992), plump[m]))
             if W[m, PBOC] > 0.0 and u > 0.55:
                 RN[m, i] *= 1.0 + 0.09 * W[m, PBOC] * math.sin(3.1415927 * (u - 0.55) / 0.45)
+
+
+@njit(cache=True, nogil=True)
+def _egg_radius(egg, nx, ny):
+    """Distance from the centre of an egg to its shell in direction (nx, ny)."""
+    ca = math.cos(egg[2]); sa = math.sin(egg[2])
+    al = nx * ca + ny * sa; pe = -nx * sa + ny * ca
+    return 1.0 / math.sqrt((al / egg[3]) ** 2 + (pe / egg[4]) ** 2)
+
+
+@njit(cache=True, nogil=True)
+def separate_eggs(eggs, h):
+    """Laid eggs are hard: when a worm shoves one, it shoves the next."""
+    n = len(eggs)
+    k = 1.0 - math.exp(-9.0 * h)
+    for i in range(n):
+        if eggs[i, 15] == 0 or eggs[i, 5] < 0.5 or eggs[i, 14] > 0:
+            continue
+        for j in range(i):
+            if eggs[j, 15] == 0 or eggs[j, 5] < 0.5 or eggs[j, 14] > 0:
+                continue
+            dx = eggs[i, 0] - eggs[j, 0]; dy = eggs[i, 1] - eggs[j, 1]
+            r = eggs[i, 3] + eggs[j, 3]
+            d2 = dx * dx + dy * dy
+            if d2 > r * r:
+                continue
+            d = math.sqrt(d2) + 1e-6
+            dx /= d; dy /= d
+            ov = _egg_radius(eggs[i], dx, dy) + _egg_radius(eggs[j], dx, dy) - d
+            if ov > 0.0:
+                p = 0.5 * ov * k
+                eggs[i, 0] += dx * p; eggs[i, 1] += dy * p
+                eggs[j, 0] -= dx * p; eggs[j, 1] -= dy * p
 
 
 def place_body(w: np.ndarray, kap: np.ndarray, x: np.ndarray, y: np.ndarray) -> None:

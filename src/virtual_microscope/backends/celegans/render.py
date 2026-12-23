@@ -165,7 +165,7 @@ class Renderer:
         """Unblurred layers: dict of optical path per depth, absorption, coverage."""
         shape = (view.h, view.w)
         mid, top, deep, absb, cover = (np.zeros(shape, np.float32) for _ in range(5))
-        agar, lawn, trench, _ridge = sub.view(view.x0, view.y0, view.scale, view.w, view.h)
+        agar, lawn, trench = sub.view(view.x0, view.y0, view.scale, view.w, view.h)
         absb += 0.045 * lawn * (1.0 - 0.7 * np.clip(trench, 0, 1))
         self._scratches(sub, agar, view)
         A.shade_dirt(sub.dirt, agar, deep, absb, view.x0, view.y0, view.scale, self.tile, 0.0)
@@ -190,6 +190,20 @@ class Renderer:
                 self._draw_egg(col, view, e, cx, cy, mid, top, absb, cover, 1, fade)
         return {"mid": mid, "top": top, "deep": deep, "agar": agar}, absb, cover
 
+    def _pressed(self, col, view, e, cx, cy) -> np.ndarray:
+        """Contact planes (nx, ny, distance) of an egg with its neighbours in the uterus."""
+        E, sc = col.eggs, view.scale
+        rows = []
+        for o in col.uterus(int(E[e, C.EHOST])):
+            dx, dy = (E[o, C.EX] - view.x0) * sc - 0.5 - cx, (E[o, C.EY] - view.y0) * sc - 0.5 - cy
+            d = math.hypot(dx, dy)
+            if o == e or d < 1e-3 or d > 2.2 * E[e, C.EA] * sc:
+                continue
+            # an egg being laid slips past the others, a fresh one is still soft
+            loose = min(1.0, 3.0 * max(E[e, C.ELAY], E[o, C.ELAY])) + max(0.0, 1.0 - min(E[e, C.EAGE], E[o, C.EAGE]) / 0.01)
+            rows.append((dx / d, dy / d, 0.5 * d + 1.5 * loose * E[e, C.EA] * sc))
+        return np.array(rows, np.float64).reshape(-1, 3)
+
     def _draw_egg(self, col, view, e, cx, cy, mid, top, absb, cover, inside, fade=1.0):
         E = col.eggs
         age, sc, seed = E[e, C.EAGE], view.scale, float(E[e, C.ESEED])
@@ -206,17 +220,18 @@ class Renderer:
         wc = 1.0 - min(1.0, max(0.0, (age - AGE_BODY) / (AGE_CELLS_END - AGE_BODY)))
         shell = min(1.0, 0.25 + age / 0.03) * fade
         gone = E[e, C.EFADE]
+        planes = self._pressed(col, view, e, cx, cy) if inside else np.zeros((0, 3))
         if gone > 0.0:                                        # hatched: only the shell is left
             f = min(1.0, gone / 6.0)
             keep = max(0.0, 1.0 - gone / 150.0)
             if f < 1.0:
                 A.shade_egg(mid, absb, cover, cx, cy, E[e, C.EANG], a, b, sc, seed, now, 0, 0.0,
-                            1.0 - f, inside, self.tile, 0.0, 1.0)
+                            1.0 - f, inside, self.tile, 0.0, 1.0, planes)
             A.shade_egg(mid, absb, cover, cx, cy, E[e, C.EANG], a, b * (1 - 0.14 * f), sc, seed, now, 0, 0.0,
-                        0.0, inside, self.tile, f * keep, 1.0)
+                        0.0, inside, self.tile, f * keep, 1.0, planes)
             return
         A.shade_egg(mid, absb, cover, cx, cy, E[e, C.EANG], a, b, sc, seed, now, n, wc * fade,
-                    shell, inside, self.tile, 0.0, 1.0)
+                    shell, inside, self.tile, 0.0, 1.0, planes)
         rib = self._folded(col, view, e, cx, cy)
         if rib is not None:
             r, r0, plump, P, _k, key, _d, _op = rib

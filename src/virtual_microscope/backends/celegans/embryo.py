@@ -136,15 +136,15 @@ def folded_body(age: float, t: float, seed: float, a: float, b: float, n: int):
     f = f * f * (3 - 2 * f)
     passes = 0.95 + 2.25 * f
     active = min(1.0, max(0.0, (age - 0.66) / 0.06))
-    rad = b * (0.52 - 0.155 * f)
+    rad = b * (0.60 - 0.215 * f)
     ax, by = (a - rad) * 0.93, max(0.2, b - rad) * 0.95
     roll = 0.5 * seed + 1.5 * active * _noise(t, seed, 0.045)
     slide = 0.075 * active * _noise(t, seed + 3.0, 0.11) + 0.012 * active * _noise(t, seed + 5.0, 0.8)
     s = np.linspace(0.0, 1.0, 6 * n)
     ph = np.pi * passes * (s + slide * (1 - 0.4 * s))
     x = ax * np.cos(ph) * (1.0 - 0.10 * np.sin(3 * s + seed))
-    y0 = (2.0 * s - 1.0) * (0.35 + 0.35 * f) + 0.20 * np.sin(ph * 1.0 + 0.4)
-    z0 = 0.55 * np.sin(2.1 * np.pi * s + seed) * f
+    y0 = (2.0 * s - 1.0) * (0.30 + 0.62 * f) + 0.22 * np.sin(ph + 0.4)
+    z0 = 0.95 * np.sin(2.6 * np.pi * s + seed) * f
     y = by * (y0 * math.cos(roll) + z0 * math.sin(roll))
     z = by * (-y0 * math.sin(roll) + z0 * math.cos(roll))
     # stay inside the shell
