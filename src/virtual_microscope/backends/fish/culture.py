@@ -105,6 +105,17 @@ def sample_tile(tile, xs, ys, scale=1.0, angle=0.0, ox=0.0, oy=0.0) -> np.ndarra
     return cv2.remap(tile, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
 
 
+def tile_window(tile, shape, step=1.0, angle=0.0, ox=0.0, oy=0.0, stretch=1.0) -> np.ndarray:
+    """:func:`sample_tile` for a regular grid; ``step`` tile px per output px.
+
+    ``stretch`` < 1 draws the pattern out along ``angle``.
+    """
+    c, s = np.cos(angle) * step, np.sin(angle) * step
+    m = np.float32([[c * stretch, s * stretch, ox], [-s, c, oy]])
+    return cv2.warpAffine(tile, m, (shape[1], shape[0]), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                          borderMode=cv2.BORDER_WRAP)
+
+
 # ── data ─────────────────────────────────────────────────────────────────────
 
 @dataclass
@@ -130,14 +141,14 @@ class Nucleus:
         """Outline radius (µm) at angle ``th`` in the nuclear frame."""
         r = self.a * self.b / np.sqrt((self.b * np.cos(th)) ** 2 + (self.a * np.sin(th)) ** 2)
         w = 1.0
-        for m, (amp, ph) in enumerate(self.harmonics, start=2):
+        for m, (amp, ph) in enumerate(self.harmonics.tolist(), start=2):
             w = w + amp * np.cos(m * th + ph)
         return r * w
 
     def rho(self, x, y):
         """Normalised radius: 0 at the centre, 1 on the outline."""
         dx, dy = x - self.x, y - self.y
-        c, s = np.cos(self.angle), np.sin(self.angle)
+        c, s = float(np.cos(self.angle)), float(np.sin(self.angle))
         u, v = dx * c + dy * s, -dx * s + dy * c
         return np.hypot(u, v) / self.radius(np.arctan2(v, u))
 
@@ -296,12 +307,11 @@ class Culture:
             n = 2 * half * s
             sd = _polygon_distance((outline + [c.x - c.x0, c.y - c.y0]) * s, n) / s
             sd = cv2.GaussianBlur(sd, (0, 0), 1.6 * s)
-            gy, gx = np.mgrid[0:n, 0:n].astype(np.float32) / s
             o = rng.uniform(0, 512, 6)
             # outlines meander; some stretches ruffle, others are pulled taut
-            sd += 1.9 * sample_tile(self.t_low, gx, gy, 2.6, 0.0, o[0], o[1])
-            ruffle = np.clip(0.35 + 0.8 * sample_tile(self.t_low, gx, gy, 2.0, 1.1, o[4], o[5]), 0, 1.6)
-            sd += 0.8 * ruffle * sample_tile(self.t_low, gx, gy, 9.0, 0.7, o[2], o[3])
+            sd += 1.9 * tile_window(self.t_low, sd.shape, 2.6 / s, 0.0, o[0], o[1])
+            ruffle = np.clip(0.35 + 0.8 * tile_window(self.t_low, sd.shape, 2.0 / s, 1.1, o[4], o[5]), 0, 1.6)
+            sd += 0.8 * ruffle * tile_window(self.t_low, sd.shape, 9.0 / s, 0.7, o[2], o[3])
             c.sd = sd
 
     def _round_up(self, c: Cell) -> None:
@@ -314,7 +324,8 @@ class Culture:
         gy, gx = np.mgrid[0:n, 0:n].astype(np.float32) / s
         dx, dy = gx - (c.x - c.x0), gy - (c.y - c.y0)
         th = np.arctan2(dy, dx)
-        r = c.radius * (1 + 0.05 * np.cos(2 * th + rng.uniform(0, 6)) + 0.03 * np.cos(3 * th + rng.uniform(0, 6)))
+        r = c.radius * (1 + 0.06 * np.cos(2 * th + rng.uniform(0, 6)) + 0.035 * np.cos(3 * th + rng.uniform(0, 6))
+                          + 0.02 * np.cos(5 * th + rng.uniform(0, 6)))
         c.sd = (r - np.hypot(dx, dy)).astype(np.float32)
 
     def _resolve_contacts(self) -> None:
@@ -342,8 +353,7 @@ class Culture:
                     continue
                 # mostly a narrow seam, sometimes one lamella rides far over the other
                 lap = rng.uniform(4.0, 9.0) if rng.random() < 0.24 else rng.uniform(0.5, 2.2)
-                gy, gx = np.mgrid[0:da.shape[0], 0:da.shape[1]].astype(np.float32)
-                lap = lap * (1 + 0.45 * sample_tile(self.t_low, gx, gy, 3.0, 0, *rng.uniform(0, 512, 2)))
+                lap = lap * (1 + 0.45 * tile_window(self.t_low, da.shape, 3.0, 0, *rng.uniform(0, 512, 2)))
                 if a.mitotic or b.mitotic:      # spread neighbours tuck under the round cell
                     lap = 9.0
                 new[i][sa] = np.minimum(new[i][sa], 0.5 * (da - db + lap))
@@ -363,6 +373,12 @@ class Culture:
             w = np.clip(1.5 - np.abs(far), 0, 1)
             c.sd = np.where(np.sign(near) == np.sign(far), w * near + (1 - w) * far, far).astype(np.float32)
             c.area = float(mask.sum()) / s ** 2
+            # shrink the window to the cell plus room for its filopodia
+            ys, xs = np.flatnonzero(mask.any(1)), np.flatnonzero(mask.any(0))
+            y0, x0 = max(0, ys[0] // s - 9), max(0, xs[0] // s - 9)
+            y1, x1 = min(sd.shape[0] // s, ys[-1] // s + 10), min(sd.shape[1] // s, xs[-1] // s + 10)
+            c.sd = c.sd[y0 * s:y1 * s, x0 * s:x1 * s].copy()
+            c.x0, c.y0 = c.x0 + int(x0), c.y0 + int(y0)
 
     def _frame_a_cell(self) -> None:
         """Put the slide on the stage so that the centre of travel is worth a look:
@@ -436,19 +452,22 @@ class Culture:
         nu.nucleoli = np.array(spots, dtype=float).reshape(-1, 5)
         c.nucleus = nu
 
-
-    def _nucleoli(self, nu: Nucleus, X, Y):
-        """Yield (lateral distance / radius, height, radius) per nucleolus.
+    def _nucleoli(self, nu: Nucleus, x0: float, y0: float, ppu: int, shape):
+        """Yield (window, lateral distance / radius, height, radius) per nucleolus.
 
         Lumpy, not round: compound bodies grown from several organiser regions.
         The same field shapes them in every channel.
         """
-        ca, sa = np.cos(nu.angle), np.sin(nu.angle)
-        for u, v, z, r, o in nu.nucleoli:
-            cx, cy = nu.x + u * ca - v * sa, nu.y + u * sa + v * ca
-            dx, dy = (X - cx).astype(np.float32), (Y - cy).astype(np.float32)
-            lump = 0.24 * sample_tile(self.t_low, dx / r * 34, dy / r * 34, 1.0, 0.0, o, 1.7 * o)
-            yield np.hypot(dx, dy) / r + lump, z, r
+        ca, sa = float(np.cos(nu.angle)), float(np.sin(nu.angle))
+        for u, v, z, r, o in nu.nucleoli.tolist():
+            cx, cy = (nu.x + u * ca - v * sa - x0) * ppu, (nu.y + u * sa + v * ca - y0) * ppu
+            h = int(np.ceil(2.1 * r * ppu)) + 1
+            iy, ix = max(0, int(cy) - h), max(0, int(cx) - h)
+            win = np.s_[iy:min(shape[0], int(cy) + h), ix:min(shape[1], int(cx) + h)]
+            gy, gx = np.mgrid[win].astype(np.float32)
+            dx, dy = (gx - cx) / (r * ppu), (gy - cy) / (r * ppu)
+            lump = 0.24 * sample_tile(self.t_low, dx * 34, dy * 34, 1.0, 0.0, o, 1.7 * o)
+            yield win, np.hypot(dx, dy) + lump, z, r
 
     def _build_stack(self, nu: Nucleus) -> None:
         """Fill the optical planes of a nucleus with chromatin.
@@ -467,8 +486,8 @@ class Culture:
         X, Y = gx / s + float(nu.x0), gy / s + float(nu.y0)
         ang, ox, oy = rng.uniform(0, 6.28), rng.uniform(0, 256), rng.uniform(0, 256)
         k0 = int(rng.integers(0, 16))
-        planes = [sample_tile(self.chromatin[(k0 + k) % 16], gx, gy, 1.0, ang, ox, oy) for k in range(N_PLANES)]
-        ca, sa = np.cos(nu.angle), np.sin(nu.angle)
+        planes = [tile_window(self.chromatin[(k0 + k) % 16], (n, n), 1.0, ang, ox, oy) for k in range(N_PLANES)]
+        ca, sa = float(np.cos(nu.angle)), float(np.sin(nu.angle))
         U = (X - nu.x) * ca + (Y - nu.y) * sa
         V = -(X - nu.x) * sa + (Y - nu.y) * ca
         stack = np.zeros((N_PLANES, n, n), np.uint8)
@@ -478,7 +497,7 @@ class Culture:
         rho = np.hypot(U, V) / nu.radius(np.arctan2(V, U))
         hh = nu.half_height(rho).astype(np.float32)
         edge = (1.0 - rho) * nu.b                     # µm inside the outline
-        bodies = list(self._nucleoli(nu, X, Y))
+        bodies = list(self._nucleoli(nu, nu.x0, nu.y0, s, (n, n)))
         for k, z in enumerate(PLANE_Z):
             dz = z - nu.z0
             occ = np.clip((hh - abs(dz)) / PLANE_DZ + 0.5, 0, 1) * np.clip(edge / 0.25 + 0.5, 0, 1)
@@ -488,19 +507,19 @@ class Culture:
             shell = np.exp(-np.maximum(np.minimum(edge, 1.4 * (hh - abs(dz))), 0) / 0.45)
             t = planes[k]
             rho_dna = 0.95 + 0.34 * t + 0.42 * np.maximum(t - 0.8, 0) ** 1.4 + 0.42 * shell
-            for q, nz, r in bodies:
-                q = np.hypot(np.maximum(q, 0), 1.1 * (z - nz) / r)
+            for win, dist, nz, r in bodies:
+                q = np.hypot(np.maximum(dist, 0), 1.1 * (z - nz) / r)
                 hole = np.clip((1.10 - q) / 0.26, 0, 1)
                 rim = np.exp(-((q - 1.26) / 0.18) ** 2)
-                rho_dna = rho_dna * (1 - 0.88 * hole) + 0.55 * rim * (1 - hole) * np.clip(0.6 + 0.6 * t, 0, 2)
+                rho_dna[win] = (rho_dna[win] * (1 - 0.88 * hole)
+                                + 0.55 * rim * (1 - hole) * np.clip(0.6 + 0.6 * t[win], 0, 2))
             stack[k] = np.clip(occ * np.maximum(rho_dna, 0.08) * 88.0 * nu.dna ** 0.25, 0, 255)
         nu.stack = stack
 
     def _chromosomes(self, nu, stack, planes, U, V) -> None:
         """Condensed chromosomes: a metaphase plate (edge-on or face-on) or anaphase."""
         rng = self.rng
-        gy, gx = np.mgrid[0:U.shape[0], 0:U.shape[1]].astype(np.float32)
-        lump = sample_tile(self.t_mid, gx, gy, 1.15, 0.4, *rng.uniform(0, 512, 2))
+        lump = tile_window(self.t_mid, U.shape, 1.15, 0.4, *rng.uniform(0, 512, 2))
         face_on = nu.phase == METAPHASE and rng.random() < 0.3
         for k, z in enumerate(PLANE_Z):
             dz = z - nu.z0
@@ -524,13 +543,16 @@ class Culture:
 
     # ── baking the thin layers ───────────────────────────────────────────
 
-    def _add(self, layer: np.ndarray, win: np.ndarray, x0: float, y0: float, how=np.add) -> None:
+    def _add(self, layer: np.ndarray, win: np.ndarray, x0: float, y0: float) -> None:
         """Add a window (origin in µm) to a periodic world layer."""
-        p = self.ppu
-        ys = (np.arange(win.shape[0]) + int(round(y0 * p))) % layer.shape[0]
-        xs = (np.arange(win.shape[1]) + int(round(x0 * p))) % layer.shape[1]
-        ix = np.ix_(ys, xs)
-        layer[ix] = how(layer[ix], win)
+        (h, w), p = layer.shape, self.ppu
+        oy, ox = int(round(y0 * p)), int(round(x0 * p))
+        # the window may cross the seam: add it piece by piece
+        for wy in range(oy // h, (oy + win.shape[0] - 1) // h + 1):
+            a0, a1 = max(oy, wy * h), min(oy + win.shape[0], (wy + 1) * h)
+            for wx in range(ox // w, (ox + win.shape[1] - 1) // w + 1):
+                b0, b1 = max(ox, wx * w), min(ox + win.shape[1], (wx + 1) * w)
+                layer[a0 - wy * h:a1 - wy * h, b0 - wx * w:b1 - wx * w] += win[a0 - oy:a1 - oy, b0 - ox:b1 - ox]
 
     def _bake(self) -> None:
         """Paint cytoplasm, membrane and optical path of all cells, place all RNA."""
@@ -549,21 +571,28 @@ class Culture:
             ix = np.ix_(ys, xs)
             cover[ix] += (c.sd > 0).astype(np.uint8)
             self.labels[ix] = np.where((c.sd > 0) & ((self.labels[ix] == 0) | (c.sd > 1.5)), i + 1, self.labels[ix])
-        for i, c in enumerate(self.cells):
-            self._bake_cell(i, c, cover)
+        self._impulses = np.zeros((2, *shape), np.float32)
+        for c in self.cells:
+            self._bake_cell(c, cover)
+        s = 0.18 * p                                   # ~0.4 µm wide, unit peak
+        for dots, layer in zip(self._impulses, (self.mem_low, self.mem_high)):
+            dots = cv2.GaussianBlur(dots, (0, 0), s, borderType=cv2.BORDER_REFLECT) * (2 * np.pi * s * s)
+            layer += 0.85 * dots
+            self.phi += 0.050 * cv2.GaussianBlur(dots, (0, 0), 0.2 * p)
+        del self._impulses
 
-    def _bake_cell(self, i: int, c: Cell, cover: np.ndarray) -> None:
+    def _bake_cell(self, c: Cell, cover: np.ndarray) -> None:
         rng = self.rng
         p, nu = self.ppu, c.nucleus
-        n = c.sd.shape[0] // SHAPE_PPU * p
-        gy, gx = np.mgrid[0:n, 0:n].astype(np.float32)
-        d = cv2.resize(c.sd, (n, n), interpolation=cv2.INTER_CUBIC)
-        o = rng.uniform(0, 512, 12)
-        ang = float(rng.uniform(0, np.pi))
-        fine = sample_tile(self.t_fine, gx, gy, 4 / p, ang, o[0], o[1])
-        mid = sample_tile(self.t_mid, gx, gy, 4 / p, ang, o[2], o[3])
-        low = sample_tile(self.t_low, gx, gy, 4 / p, ang, o[4], o[5])
-        mito = sample_tile(self.t_mito, gx, gy, 4 / p, ang, o[6], o[7])
+        shape = (c.sd.shape[0] // SHAPE_PPU * p, c.sd.shape[1] // SHAPE_PPU * p)
+        gy, gx = np.mgrid[0:shape[0], 0:shape[1]].astype(np.float32)
+        d = cv2.resize(c.sd, shape[::-1], interpolation=cv2.INTER_CUBIC)
+        o = rng.uniform(0, 512, 12).tolist()
+        ang, q = float(rng.uniform(0, np.pi)), 4.0 / p
+        fine = tile_window(self.t_fine, shape, q, ang, o[0], o[1])
+        mid = tile_window(self.t_mid, shape, q, ang, o[2], o[3])
+        low = tile_window(self.t_low, shape, q, ang, o[4], o[5])
+        mito = tile_window(self.t_mito, shape, q, ang, o[6], o[7])
         d = d + 0.10 * mid * np.exp(-np.abs(d))
         m = np.clip(d / 0.45 + 0.5, 0, 1)
         X, Y = gx / p + c.x0, gy / p + c.y0
@@ -575,36 +604,36 @@ class Culture:
             h_nuc = np.zeros_like(cyt)
             rho = np.full_like(cyt, 9.0)
             inside = np.zeros_like(cyt)
-            optical = 0.155 * m * tall
+            optical = 0.195 * m * tall * (1 + 0.035 * mid + 0.03 * low)
         else:
             rho = nu.rho(X, Y).astype(np.float32)
             dn = np.maximum(rho - 1, 0) * nu.b
             inside = np.clip((1 - rho) * nu.b / 0.5 + 0.5, 0, 1)
             h_nuc = 2 * nu.half_height(rho).astype(np.float32) * inside
             # thin lamella, thicker cell body around the nucleus
-            body = (2.5 + 0.5 * low) * np.exp(-(dn / (6.0 + 1.5 * mid)) ** 2)
+            body = (2.4 + 0.35 * low) * np.exp(-(dn / (6.2 + 0.8 * mid)) ** 2)
             cyt = 0.20 + 0.75 * (1 - np.exp(-dp / 5.0)) + body * (1 - np.exp(-dp / 3.0))
             over = 0.55 + 0.55 * np.clip(rho, 0, 1) ** 5 * body
             cyt = inside * over + (1 - inside) * cyt
             cyt = m * cyt * (1 + 0.14 * mid)
-            optical = 0.125 * cyt + 0.082 * h_nuc
-        c.z_top = Z_GLASS + cyt + h_nuc
+            optical = 0.115 * cyt + 0.078 * h_nuc
 
         # diffuse probe + autofluorescence: mitochondria stand out a little
         organelles = 0.80 + 0.42 * mito * np.clip(cyt, 0, 1.5) + 0.10 * fine + 0.12 * low
         glow = cyt * np.maximum(organelles, 0.2) * c.tint
         lo = np.minimum(cyt, 1.0) / np.maximum(cyt, 1e-3)
         nucleolar = np.zeros_like(cyt)
-        for q, _z, _r in self._nucleoli(nu, X, Y):
-            nucleolar = np.maximum(nucleolar, np.clip((1.12 - q) / 0.4, 0, 1))
+        for win, dist, _z, _r in self._nucleoli(nu, c.x0, c.y0, p, shape):
+            nucleolar[win] = np.maximum(nucleolar[win], np.clip((1.16 - dist) / 0.5, 0, 1))
         self._add(self.cyto_low, glow * lo, c.x0, c.y0)
         self._add(self.cyto_high, glow * (1 - lo) + c.tint * h_nuc * (0.36 + 0.20 * nucleolar), c.x0, c.y0)
 
         # membrane stain (WGA): sheet, folded rim, Golgi ribbon, nuclear envelope
-        rim_gain = np.clip(0.85 + 0.55 * low + 0.25 * mid, 0.15, 2.2)
+        rim_gain = np.clip(0.60 + 0.75 * low + 0.45 * mid, 0.05, 2.4)
         rim = np.exp(-((d - 0.35) / 0.42) ** 2) * rim_gain
-        sheet = m * (0.42 + 0.07 * fine + 0.06 * mid) + 0.05 * cyt
-        self._add(self.mem_low, sheet + 1.15 * rim * (2.2 if c.mitotic else 1.0), c.x0, c.y0)
+        sheet = m * (0.34 + 0.09 * fine + 0.10 * mid + 0.05 * low) + 0.07 * cyt * (1 + 0.5 * mito)
+        self._add(self.mem_low, sheet + 0.85 * rim * (2.6 if c.mitotic else 1.0), c.x0, c.y0)
+        self._vesicles(c, cyt, d)
         if c.mitotic:
             high = 0.10 * cyt * (1 + 0.2 * fine)
         else:
@@ -612,36 +641,71 @@ class Culture:
             off = float(nu.radius(th - nu.angle)) + 2.2
             gxo, gyo = X - nu.x - off * np.cos(th), Y - nu.y - off * np.sin(th)
             along, across = -gxo * np.sin(th) + gyo * np.cos(th), gxo * np.cos(th) + gyo * np.sin(th)
-            golgi = np.exp(-(along / 5.5) ** 2 - ((across + 0.05 * along ** 2) / 2.6) ** 2)
-            ribbon = sample_tile(self.t_mito, gx, gy, 5.2 / p, ang + 1, o[8], o[9])
-            envelope = np.exp(-((rho - 1) * nu.b / 0.45) ** 2) * (1 + 0.25 * mid)
-            high = (golgi * m * (0.25 + 3.4 * ribbon) + 0.75 * envelope
+            golgi = np.exp(-(along / 5.0) ** 2 - ((across + 0.05 * along ** 2) / 2.2) ** 2) * np.clip(1 + 0.8 * mid, 0, 2)
+            ribbon = tile_window(self.t_mito, shape, 7.5 / p, ang + 1, o[8], o[9])
+            envelope = np.exp(-((rho - 1) * nu.b / 0.45) ** 2) * np.clip(1 + 0.35 * mid + 0.3 * low, 0.2, 2)
+            high = (golgi * m * (0.35 + 2.4 * ribbon) + 0.62 * envelope
                     + inside * (0.28 + 0.05 * fine) + 0.06 * np.maximum(cyt - 0.8, 0) * (1 + 1.2 * mito))
         self._add(self.mem_high, high, c.x0, c.y0)
-        c.free_edge = self._microspikes(c, cover)
+        self._microspikes(c, cover)
 
         # optical path for transmitted light
-        fibres = sample_tile(self.t_mid, (gx * np.cos(c.angle) + gy * np.sin(c.angle)) * 0.10,
-                             (-gx * np.sin(c.angle) + gy * np.cos(c.angle)) * 1.5, 4 / p, 0, o[10], o[11])
-        optical = (optical + 0.24 * nucleolar + 0.085 * mito * (0.6 + 0.5 * low + 0.3 * mid) * np.clip(cyt, 0, 1.6) * (1 - inside)
-                   + 0.028 * fine * m * np.clip(cyt, 0.3, 1.5) + 0.022 * fibres * m * (1 - inside)
+        # stress fibres come in a few bundles, not as a grating over the whole cell
+        fibres = tile_window(self.t_mid, shape, 1.6 * q, c.angle, o[10], o[11], stretch=0.05)
+        bundles = np.clip(0.9 * tile_window(self.t_low, shape, 0.8 * q, 0.3, o[11], o[10]), 0, 1.5)
+        optical = (optical + 0.19 * nucleolar
+                   + 0.105 * mito * (0.75 + 0.3 * low + 0.2 * mid) * np.clip(cyt, 0, 1.6) * (1 - inside)
+                   + 0.026 * fine * m * np.clip(cyt, 0.3, 1.5) + 0.020 * fibres * bundles * m * (1 - inside)
                    + 0.05 * np.exp(-((d - 0.3) / 0.5) ** 2) * rim_gain
                    + 0.07 * np.exp(-((rho - 1) * nu.b / 0.35) ** 2))
+        if c.mitotic:      # condensed chromosomes are the densest thing around
+            self._add_chromosome_phase(nu)
         self._add(self.phi, optical, c.x0, c.y0)
-        self._transcribe(i, c, cyt, h_nuc, X, Y)
+        self._transcribe(c, cyt, h_nuc)
 
-    def _microspikes(self, c: Cell, cover: np.ndarray) -> int:
+    def _vesicles(self, c: Cell, cyt: np.ndarray, d: np.ndarray) -> None:
+        """Endosomes and lysosomes: glycan-rich dots, dense near the nucleus.
+
+        Collected as impulses for the whole world and blurred once at the end.
+        """
+        rng, p = self.rng, self.ppu
+        n = int(rng.lognormal(5.1, 0.45)) // (6 if c.mitotic else 1)
+        w = np.cumsum((np.maximum(cyt[::2, ::2] - 0.25, 0) ** 1.6 * (d[::2, ::2] > 0.5)).ravel(), dtype=np.float64)
+        k = np.minimum(np.searchsorted(w, rng.uniform(0, w[-1], n)), len(w) - 1)
+        iy, ix = np.divmod(k, (cyt.shape[1] + 1) // 2)
+        ys = (2 * iy + rng.integers(0, 2, n) + c.y0 * p) % self.mem_low.shape[0]
+        xs = (2 * ix + rng.integers(0, 2, n) + c.x0 * p) % self.mem_low.shape[1]
+        size = np.clip(rng.lognormal(-0.5, 0.65, n), 0.1, 4.0).astype(np.float32)
+        low = rng.random(n) < 0.45
+        np.add.at(self._impulses[0], (ys[low], xs[low]), size[low])
+        np.add.at(self._impulses[1], (ys[~low], xs[~low]), size[~low])
+
+    def _add_chromosome_phase(self, nu: Nucleus) -> None:
+        """Dark plate inside the bright, round mitotic cell.
+
+        The cell is so thick that its phase has gone past the darkest shade of
+        phase contrast and looks bright again; the plate must not add to that.
+        Dense chromatin scatters light away, which a phase object cannot do, so
+        the effect is painted as a phase deficit.
+        """
+        proj = np.minimum(nu.stack.sum(0, dtype=np.float32) * (PLANE_DZ / 104.0) / 6.0, 1.0)
+        k = NUC_PPU // self.ppu
+        if k > 1:
+            proj = cv2.resize(proj, None, fx=1 / k, fy=1 / k, interpolation=cv2.INTER_AREA)
+        self._add(self.phi, -0.50 * proj, nu.x0, nu.y0)
+
+    def _microspikes(self, c: Cell, cover: np.ndarray) -> None:
         """Filopodia and retraction fibres on edges that face bare glass."""
         rng, s, p = self.rng, SHAPE_PPU, self.ppu
         cs, _ = cv2.findContours((c.sd > 0.2).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
         if not cs:
-            return 0
+            return
         con = max(cs, key=len)[:, 0].astype(np.float64)
         gx = cv2.Sobel(c.sd, cv2.CV_32F, 1, 0)
         gy = cv2.Sobel(c.sd, cv2.CV_32F, 0, 1)
         n = int(rng.poisson(13 if not c.mitotic else 16))
         drawn = 0
-        im = np.zeros((c.sd.shape[0] // s * p,) * 2, np.uint8)
+        im = np.zeros((c.sd.shape[0] // s * p, c.sd.shape[1] // s * p), np.uint8)
         hot = rng.uniform(0, len(con), 3)          # spikes come in bunches
         for _ in range(n):
             k = int(rng.normal(hot[rng.integers(3)], 0.05 * len(con))) % len(con)
@@ -663,15 +727,14 @@ class Culture:
             f = cv2.GaussianBlur(im.astype(np.float32) / 255.0, (0, 0), 0.16 * p)
             self._add(self.mem_low, 1.1 * f, c.x0, c.y0)
             self._add(self.phi, 0.12 * f, c.x0, c.y0)
-        return drawn
 
     # ── RNA ──────────────────────────────────────────────────────────────
 
-    def _transcribe(self, i, c, cyt, h_nuc, X, Y) -> None:
-        """Remember where RNA can be; molecules are drawn by :meth:`express`."""
+    def _transcribe(self, c, cyt, h_nuc) -> None:
+        """Remember where RNA can be; :mod:`probes` draws the molecules."""
         # free cytoplasm by volume, with patches that organelles keep clear
-        w = np.maximum(cyt - 0.12, 0) * np.clip(1 + 0.45 * sample_tile(
-            self.t_mid, X * 4, Y * 4, 0.55, 0.2, *self.rng.uniform(0, 512, 2)), 0.1, 2.2)
+        w = np.maximum(cyt - 0.12, 0) * np.clip(1 + 0.45 * tile_window(
+            self.t_mid, cyt.shape, 2.2 / self.ppu, 0.2, *self.rng.uniform(0, 512, 2)), 0.1, 2.2)
         w = cv2.resize(w, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
         c.rna_cdf = np.cumsum(w.ravel(), dtype=np.float64)
         c.rna_w = w.shape[1]
@@ -730,7 +793,7 @@ class Culture:
             q = rng.normal(0, 0.45 * r, (n, 3))
             g = np.exp(rng.normal(-1.1, 0.6, 4)) * (1.0, 1.3, 0.35, 2.2)
             pts += [(x + a, y + b, Z_GLASS + r + abs(e), *(g * 3.2 / n)) for a, b, e in q]
-            self._bump(x, y, r, 0.75)
+            self._bump(x, y, r, 0.45)
         for _ in range(int(rng.poisson(1.6 * scale))):        # one dead cell gone to pieces
             x, y = rng.uniform(0, self.w), rng.uniform(0, self.h)
             for _ in range(int(rng.integers(4, 9))):
@@ -740,7 +803,7 @@ class Culture:
                 q = rng.normal(0, 1, (n, 3))
                 q *= r * rng.uniform(0, 1, (n, 1)) ** (1 / 3) / np.linalg.norm(q, axis=1, keepdims=True)
                 pts += [(cx + a, cy + b, cz + e, 0.05, 0.07, 1.5, 0.12) for a, b, e in q]
-                self._bump(cx, cy, r * 1.2, 0.9)
+                self._bump(cx, cy, r * 1.2, 0.5)
         self.fibre = rng.random() < 0.55
         if self.fibre:                                        # lint, lying on top of the cells
             a, x, y = rng.uniform(0, 6.28), rng.uniform(0, self.w), rng.uniform(0, self.h)
@@ -759,8 +822,10 @@ class Culture:
         h = int(np.ceil(r + 1.5))
         x0, y0 = int(np.floor(x)) - h, int(np.floor(y)) - h
         gy, gx = np.mgrid[0:(2 * h + 1) * p, 0:(2 * h + 1) * p] / p
-        q = np.hypot(gx - (x - x0), gy - (y - y0)) / r
-        self._add(self.phi, (phase * np.sqrt(np.clip(1 - q ** 2, 0, 1))).astype(np.float32), x0, y0)
+        dx, dy = gx - (x - x0), gy - (y - y0)
+        o = self.rng.uniform(0, 512, 2)
+        q = np.hypot(dx, dy) / r + 0.16 * sample_tile(self.t_low, dx / r * 28, dy / r * 28, 1.0, 0.0, *o)
+        self._add(self.phi, (phase * np.sqrt(np.clip(1 - np.maximum(q, 0) ** 2, 0, 1))).astype(np.float32), x0, y0)
 
 
 # ── geometry helpers ─────────────────────────────────────────────────────────

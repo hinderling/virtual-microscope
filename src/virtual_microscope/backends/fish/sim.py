@@ -32,8 +32,8 @@ PHASE, DAPI, MEMBRANE, FISH_RED, FISH_GREEN = range(5)
 _WAVELENGTH = {DAPI: 0.46, MEMBRANE: 0.61, FISH_RED: 0.58, FISH_GREEN: 0.52}
 
 # grey values at 50 ms: peak of one mRNA in focus, and 1 µm of cytoplasm
-_SPOT_GAIN = {10: 32.0, 20: 78.0, 40: 150.0, 100: 150.0}
-_CYTO_GAIN = {10: 7.5, 20: 9.0, 40: 10.5, 100: 9.0}
+_SPOT_GAIN = {10: 32.0, 20: 78.0, 40: 150.0, 100: 185.0}
+_CYTO_GAIN = {10: 7.5, 20: 9.0, 40: 10.5, 100: 10.0}
 
 # best-focus height of the two layers that carry diffuse cytoplasmic light
 _Z_LOW, _Z_HIGH = Z_GLASS + 0.5, Z_GLASS + 2.4
@@ -99,10 +99,14 @@ class FishSim(SimBase):
     def _build_pyramid(self) -> dict:
         """World layers at every magnification, finest first."""
         c = self.culture
+        self._unit: dict[str, float] = {}
         out: dict[str, list[tuple[float, np.ndarray]]] = {}
         for name in ("cyto_low", "cyto_high", "mem_low", "mem_high", "phi"):
-            im, p = getattr(c, name), float(c.ppu)
+            raw, p = getattr(c, name), float(c.ppu)
             delattr(c, name)
+            # 16-bit storage: a well plate keeps many of these worlds in memory
+            self._unit[name] = max(float(raw.max()), 1e-6) / 65535.0
+            im = np.rint(np.maximum(raw, 0) / self._unit[name]).astype(np.uint16)
             levels = [(p, im)]
             while p > 1:
                 im, p = cv2.resize(im, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA), p / 2
@@ -192,13 +196,13 @@ class FishSim(SimBase):
         if p >= s:        # pyramid level matches the camera
             iy = (int(round(y0 * p)) + np.arange(ih)) % h
             ix = (int(round(x0 * p)) + np.arange(iw)) % w
-            return im[iy][:, ix]
+            return im[iy][:, ix].astype(np.float32) * np.float32(self._unit[name])
         f = s / p         # 100x: interpolate the finest level
         fx, fy = np.floor(x0 * p) - 2, np.floor(y0 * p) - 2
         iy = (int(fy) + np.arange(int(ih / f) + 6)) % h
         ix = (int(fx) + np.arange(int(iw / f) + 6)) % w
         m = np.float32([[1 / f, 0, x0 * p - fx], [0, 1 / f, y0 * p - fy]])
-        return cv2.warpAffine(im[iy][:, ix], m, (iw, ih), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP)
+        return cv2.warpAffine(im[iy][:, ix].astype(np.float32) * np.float32(self._unit[name]), m, (iw, ih), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP)
 
     def _to_px(self, x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """World µm -> camera px, choosing the periodic image nearest to the view."""
@@ -222,8 +226,11 @@ class FishSim(SimBase):
             return 1.0
         return float(np.exp(-0.5 * (dz / 0.9) ** 2))
 
-    def _thin(self, name: str, z: float, base: float = 0.0) -> np.ndarray:
+    def _thin(self, name: str, z: float, base: float = 0.0, depth: float = 0.55) -> np.ndarray:
+        """A layer ``depth`` µm thick to either side of ``z``: while focus is inside
+        it, some of it is always sharp."""
         dz = z + self.tissue_z - self.focal_plane
+        dz = np.sign(dz) * (np.hypot(max(abs(dz) - depth, 0.0), 0.15) - 0.15)
         return self._section(dz) * optics.blur_layer(self._layer(name), self.current_objectiv, dz, base)
 
     # ── channels (clean photon images, grey values at 50 ms) ─────────────
@@ -302,7 +309,7 @@ class FishSim(SimBase):
 
     def _render_membrane(self, mode: int) -> np.ndarray:
         obj = self.current_objectiv
-        img = 62.0 * self._thin("mem_low", Z_GLASS + 0.35, 0.5) + 60.0 * self._thin("mem_high", _Z_HIGH, 0.5)
+        img = 62.0 * self._thin("mem_low", Z_GLASS + 0.6, 0.5) + 60.0 * self._thin("mem_high", _Z_HIGH, 0.5, 1.0)
         gr, de = self.hybrid.granules, self.culture.debris
         img += 0.7 * _SPOT_GAIN.get(obj, 100.0) * self._points(
             np.r_[gr[:, 0], de[:, 0]], np.r_[gr[:, 1], de[:, 1]], np.r_[gr[:, 2], de[:, 2]],

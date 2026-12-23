@@ -22,7 +22,7 @@ from virtual_microscope.pipeline.image_utils import fast_blur
 
 # objective -> (numerical aperture, camera blur in px)
 # The NAs are effective ones: a mount is never perfectly index matched.
-OBJECTIVES = {10: (0.32, 0.50), 20: (0.70, 0.55), 40: (1.05, 0.62), 100: (1.30, 0.85)}
+OBJECTIVES = {10: (0.32, 0.60), 20: (0.70, 0.70), 40: (1.05, 0.80), 100: (1.30, 0.95)}
 N_MEDIUM = 1.46
 
 Z_STEP = 0.1          # µm between tabulated defocus planes
@@ -217,4 +217,5 @@ def phase_contrast(phi: np.ndarray, absorb: np.ndarray, objective: int, dz: floa
     prop = np.exp(-1j * np.pi * (lam / 1.33) * dz * f2)
     out = sfft.ifft2(sfft.fft2(u, workers=1) * (transfer * pupil * damp * prop).astype(np.complex64), workers=1)
     out = out[pad:-pad, pad:-pad]
-    return (np.abs(out) ** 2 / t ** 2).astype(np.float32)
+    camera = OBJECTIVES.get(int(objective), OBJECTIVES[40])[1]
+    return fast_blur((np.abs(out) ** 2 / t ** 2).astype(np.float32), 0.85 * camera)
