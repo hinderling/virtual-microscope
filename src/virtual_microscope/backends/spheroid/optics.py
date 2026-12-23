@@ -176,7 +176,7 @@ def _grad(qx, qy, qz, M, c):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def shade(cal, phase, dark, f1, f2, i1, i2, x0, y0, px, z, pos, M, rad, reach, R, warp, t, sxy, sz, tex,
+def shade(cal, phase, dark, f1, f2, i1, i2, x0, y0, px, z, pos, M, reach, R, warp, t, sxy, sz, tex,
           bright, dens, grain, alpha, toff, noff, nrad, nucv, plate, axis, sep, want, level):
     """Turn a section into calcein signal (want=1) or refractive index and absorption (want=0).
 
@@ -266,7 +266,8 @@ def shade(cal, phase, dark, f1, f2, i1, i2, x0, y0, px, z, pos, M, rad, reach, R
             else:
                 g = grain[a]
                 body = 1.0 - 0.75 * nuc
-                n = dens[a] * (1.0 + 0.14 * g * t2 + (0.17 * t1 + 0.20 * t0) * g * body - 0.17 * nuc + 0.42 * nucleolus + 0.5 * chrom)
+                n = dens[a] * (1.0 + 0.14 * g * t2 + (0.17 * t1 + 0.20 * t0) * g * body
+                               - 0.17 * nuc + 0.42 * nucleolus + 0.5 * chrom)
                 # Every cell is a small lens: thickest in its middle
                 lens = min(e, reach[a] - d1, 3.6) * (1.0 / 3.6)
                 phase[v, u] = n * wa + dens[b] * wb + (0.60 * lens * (2.0 - lens) - (0.07 + 0.16 * warp[v, u, 3]) * mem) * cov
@@ -418,7 +419,8 @@ def splat_refractile(img, x0, y0, px, cx, cy, dz, r, amp, absb, seedoff, rough, 
                 core = _cdf(-e - 0.8)
                 val = -(0.66 - 0.30 * side) * rim * lit + (0.24 + 0.16 * side) * halo * (2.0 - lit) + (0.20 - 0.40 * side) * core
                 if det > 0.05:
-                    val += det * core * gr * (0.22 * n - 0.34 * max(0.0, _tri(tex, 0, x * 1.9 + o, y * 1.9 - o, o + 0.04 * t) - 0.2))
+                    grains = max(0.0, _tri(tex, 0, x * 1.9 + o, y * 1.9 - o, o + 0.04 * t) - 0.2)
+                    val += det * core * gr * (0.22 * n - 0.34 * grains)
                 img[v, u] += g * val - ab * _cdf(-e)
 
 
@@ -534,7 +536,7 @@ class SectionRenderer:
         """Calcein brightness, or (refractive index, absorption), of a section."""
         out = np.zeros((p.h, p.w), np.float32)
         dark = out if fluorescence else np.zeros((p.h, p.w), np.float32)
-        shade(out, out, dark, p.f1, p.f2, p.i1, p.i2, p.x0, p.y0, p.px, p.z, c["pos"], c["M"], c["rad"], c["reach"],
+        shade(out, out, dark, p.f1, p.f2, p.i1, p.i2, p.x0, p.y0, p.px, p.z, c["pos"], c["M"], c["reach"],
               c["R"], p.warp, c["t"], p.sxy, p.sz, self.tex_vol, c["cal"], c["dens"], c["grain"], c["alpha"],
               c["toff"], c["noff"], c["nrad"], c["nucv"], c["plate"], c["axis"], c["sep"], 1 if fluorescence else 0,
               2 if p.px < 0.4 else 1 if p.px < 0.7 else 0)

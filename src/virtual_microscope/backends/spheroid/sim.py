@@ -25,7 +25,7 @@ from virtual_microscope.base import SimBase
 from virtual_microscope.backends.spheroid import optics
 from virtual_microscope.backends.spheroid.optics import SectionRenderer, blur
 from virtual_microscope.backends.spheroid.tissue import (
-    LYSIS, T_META, T_RESPREAD, T_ROUND, T_SEP, Tissue, smooth,
+    LYSIS, T_RESPREAD, T_ROUND, T_SEP, Tissue, smooth,
 )
 from virtual_microscope.pipeline.image_utils import hot_pixels
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
@@ -371,7 +371,10 @@ class SpheroidSim(SimBase):
         cal = 104.0 * t.cal0 * (1.0 - 0.50 * starving) * (1.0 + 0.50 * mitotic)    # a round cell is a thick cell
         cal = cal / np.sqrt(1.0 + (cal / 250.0) ** 2) * leak
         pi = np.where(dead, smooth((td - 3.0) / 9.0) * (1.0 - gone), 0.0) * t.pi0 / np.sqrt(1.0 + (t.pi0 / 1.7) ** 2)
-        spread = np.where(dead, smooth((td - 12.0) / np.where(t.apop, 40.0, 110.0)) * np.where(t.apop, 0.25 + 0.75 * t.crumble, 0.55 * t.crumble), 0.0)
+        # Dead nuclei fall apart: quickly and thoroughly in apoptosis, late and partly in necrosis
+        crumbs = np.where(t.apop, 0.25 + 0.75 * t.crumble, 0.55 * t.crumble)
+        spread = np.where(dead, crumbs * smooth((td - 12.0) / np.where(t.apop, 40.0, 110.0)), 0.0)
+        pyknotic = np.where(t.apop, 0.22, 0.27) * t.spacing * (t.nrad / 0.6) * (0.55 + 0.45 * t.pi0)
 
         # A cell that let go is drawn with the tissue while it still touches it, then on its own
         loose = np.where(t.det >= 0.0, smooth(t.det / LOOSE_FADE) * (1.0 - smooth(t.touch)), 0.0)
@@ -397,7 +400,7 @@ class SpheroidSim(SimBase):
             axis=(t.axis @ R.T).astype(f32),
             sep=np.where(young, 2.1 * smooth(t.ts / (0.45 * T_SEP)), 0.0).astype(f32),
             pi=pi.astype(f32), spread=spread.astype(f32),
-            pin=(np.where(t.apop, 0.44, 0.54) * (t.nrad / 0.6) * (0.55 + 0.45 * t.pi0) * 0.5 * t.spacing * (1.0 + 0.25 * gone)).astype(f32),
+            pin=(pyknotic * (1.0 + 0.25 * gone)).astype(f32),
             frag=np.einsum("ij,nkj->nki", R, t.frag).astype(f32), fsize=t.fsize.astype(f32),
             seed=((t.seed % 6007) * 0.0107).astype(f32),
             mu0=MU_LIVE,

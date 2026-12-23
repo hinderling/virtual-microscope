@@ -110,7 +110,6 @@ def test_divisions_are_visible_in_the_first_minute_and_continuous():
     assert sim.get_ground_truth()["n_mitotic"] > 20
     born, known = 0, set(sim.tissue.uid.tolist())
     for _ in range(600):
-        volume = float((sim.tissue.radii() ** 3).sum())
         sim.step(0.1)
         t = sim.tissue
         fresh = np.array([u not in known for u in t.uid])
@@ -121,7 +120,6 @@ def test_divisions_are_visible_in_the_first_minute_and_continuous():
                 assert np.linalg.norm(t.pos[i] - t.pos[sister]) < 0.2      # one body at first
                 assert t.radii()[i] == pytest.approx(t.radii()[sister], rel=1e-3)
         known.update(t.uid.tolist())
-        assert volume > 0
     assert born > 40
 
 

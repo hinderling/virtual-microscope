@@ -75,7 +75,14 @@ def smooth(x):
 
 @njit(cache=True, nogil=True)
 def _pair_forces(pos, r, w, coh, sis, sis_len, hold, free, F, S, N, W, K):
-    """Contact forces, stress tensor and outward normal from a uniform grid."""
+    """Contact forces between neighbours, found with a uniform grid.
+
+    In:  ``w`` weight of a cell in a contact, ``coh`` its stickiness; ``sis``/``sis_len``/``hold``
+         index of the sister cell, their set distance and how firmly the spindle holds it;
+         ``free`` marks cells that have left the tissue.
+    Out: ``F`` force, ``S`` stress tensor, ``N``/``W`` mean direction towards open space (weighted
+         sum and weight), ``K`` closeness of the nearest cell that belongs to the tissue.
+    """
     n = pos.shape[0]
     F[:] = 0.0
     S[:] = 0.0
@@ -438,7 +445,7 @@ class Tissue:
         self._depth_age += h
         if self._depth_age > 1.0:
             self._update_depth(self._depth_age)
-        self._move_bits(h, activity)
+        self._move_bits(h)
 
     def _relax(self, h: float, flow: bool, activity: float = 1.0) -> None:
         """One overdamped step of all positions."""
@@ -671,7 +678,7 @@ class Tissue:
             rng.uniform(120.0, 420.0, m), rng.uniform(0.0, 0.8, m) ** 2, rng.uniform(0.0, 0.8, m) ** 2,
             rng.uniform(0.6, 1.4, m), rng.uniform(0.0, 64.0, m)])])
 
-    def _move_bits(self, h, activity) -> None:
+    def _move_bits(self, h) -> None:
         b = self.bits
         if not len(b):
             return
