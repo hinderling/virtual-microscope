@@ -60,6 +60,7 @@ N_PARAM: int = 25
 BX, BY, BZ, BTH, BR, BVX, BVY, BVZ, BVT, BKIND, BPH = range(11)
 N_BODY: int = 11
 BODY_ROUND_CELL, BODY_CLUMP, BODY_FLOC = 0.0, 1.0, 2.0
+BODY_SQUAME: float = 3.0       # lies flat on the slide: nothing pushes it, everything passes above
 
 # ── Suspended particles ──────────────────────────────────────────────────────
 QX, QY, QZ, QVX, QVY, QVZ, QD, QR, QKIND = range(9)
@@ -157,8 +158,14 @@ def flagellum_shape(s, p, bend, visc: float, rb) -> None:
 
 
 @njit(cache=True, nogil=True)
-def place_nodes(s, p, rb, m, pts) -> None:
-    """Head spheres and tail nodes in the lab frame."""
+def place_nodes(s, p, rb, m, pts, half_z) -> None:
+    """Head spheres and tail nodes in the lab frame.
+
+    A tail that beats towards the glass flattens against it: beyond 70 % of the half depth the
+    height is compressed smoothly so that it never passes the surface.
+    """
+    free = 0.70 * half_z
+    room = half_z - 0.4 - free
     rotation(s[STH], s[SPI], s[SRO], m)
     for h in range(N_HEAD_PTS):
         off = (0.27 - 0.27 * h) * p[PHL]
@@ -168,6 +175,10 @@ def place_nodes(s, p, rb, m, pts) -> None:
         for c in range(3):
             pts[N_HEAD_PTS + k, c] = (
                 s[SX + c] + m[c, 0] * rb[k, 0] + m[c, 1] * rb[k, 1] + m[c, 2] * rb[k, 2])
+        z = pts[N_HEAD_PTS + k, 2]
+        if abs(z) > free:
+            flat = free + room * math.tanh((abs(z) - free) / room)
+            pts[N_HEAD_PTS + k, 2] = flat if z > 0.0 else -flat
 
 
 @njit(cache=True, nogil=True)
@@ -343,6 +354,8 @@ def _contacts(S, P, pts, frc, B, dent_goal, bfrc, period, touch) -> None:
                     frc[j, b, 2] += f * dz
 
     for b in range(nb):
+        if B[b, BKIND] == BODY_SQUAME:
+            continue
         rad = B[b, BR]
         for i in range(n):
             ox = _wrap(B[b, BX] - S[i, SX], period)
@@ -383,6 +396,8 @@ def _contacts(S, P, pts, frc, B, dent_goal, bfrc, period, touch) -> None:
                         if w > dent_goal[b, slot]:
                             dent_goal[b, slot] = w
         for o in range(b + 1, nb):
+            if B[o, BKIND] == BODY_SQUAME:
+                continue
             dx = _wrap(B[o, BX] - B[b, BX], period)
             dy = _wrap(B[o, BY] - B[b, BY], period)
             dz = B[o, BZ] - B[b, BZ]
@@ -438,8 +453,8 @@ def step_scene(S, P, bend, rb, pts, vel, B, dent, Q, rng, env, wall, n_sub: int,
     """Advance the whole preparation by ``n_sub`` substeps of ``dt`` (1.0 = 0.1 s of sample time).
 
     ``wall`` is (n, 3): signed distance and outward normal of a well wall at each head (may be
-    empty).  ``travel`` returns the unwrapped displacement, ``wraps`` counts passages through the
-    hidden seam of the periodic slide.
+    empty).  ``travel`` returns the unwrapped displacement, ``wraps`` (n, 2) counts periods, so that
+    position + period * wraps never jumps.
     """
     n = S.shape[0]
     nb = B.shape[0]
@@ -517,7 +532,7 @@ def step_scene(S, P, bend, rb, pts, vel, B, dent, Q, rng, env, wall, n_sub: int,
                 s[SAM] += relax * (p[PAM] * v_amp * (1.0 + 0.42 * s[SHY]) * (1.0 + 0.08 * w3) * gate - s[SAM])
                 turn = 1.0 if p[PRR] >= 0.0 else -1.0
                 s[SCB] += relax * (p[PCB] * (1.0 + 0.25 * w2) * (1.0 + 0.10 * (visc - 1.0))
-                                   + turn * 1.20 * s[SHY] * (0.74 + 0.45 * w3) - s[SCB])
+                                   + turn * s[SHY] * (1.65 + 0.95 * w3) - s[SCB])
             roll_goal = p[PRR] * 6.283185307179586 * temp * v_roll * (1.0 - 0.70 * h1) * alive
             s[SRR] += relax * (roll_goal * (1.0 - s[SATW]) - s[SRR])
             omega = 6.283185307179586 * s[SFR]
@@ -528,7 +543,7 @@ def step_scene(S, P, bend, rb, pts, vel, B, dent, Q, rng, env, wall, n_sub: int,
             # ── Adhesion comes and goes ──
             if s[SATT] == FREE:
                 if touch[i] >= 0.0 and alive > 0.5 and B[int(touch[i]), BKIND] == BODY_CLUMP:
-                    if _uniform(rng) < 1.0 - math.exp(-0.35 * dt) and s[SAM] > 0.2:
+                    if _uniform(rng) < 1.0 - math.exp(-1.0 * dt) and s[SAM] > 0.2:
                         b = int(touch[i])
                         dx = _wrap(pts[i, 0, 0] - B[b, BX], period)
                         dy = _wrap(pts[i, 0, 1] - B[b, BY], period)
@@ -538,7 +553,7 @@ def step_scene(S, P, bend, rb, pts, vel, B, dent, Q, rng, env, wall, n_sub: int,
                         s[SAZ] = pts[i, 0, 2] - B[b, BZ]
                         P[i, PSLT] = s[STH] + 3.141592653589793 - math.atan2(dy, dx)
                         s[SATW] = 0.0
-                        s[STIM] = 60.0 + 200.0 * _uniform(rng)
+                        s[STIM] = 100.0 + 500.0 * _uniform(rng)
             else:
                 s[STIM] -= dt * (0.3 + 0.7 * min(temp, 1.0))
                 goal = 1.0 if s[STIM] > 0.0 else 0.0
@@ -550,13 +565,9 @@ def step_scene(S, P, bend, rb, pts, vel, B, dent, Q, rng, env, wall, n_sub: int,
             rotation(s[STH], s[SPI], s[SRO], m)
             _adhesion(S, P, pts, frc, B, bfrc, period, i, m)
 
-            # ── Glass and well walls ──
-            for a in range(N_PTS):
-                over = abs(pts[i, a, 2]) - (half_z - 0.5)
-                if over > 0.0:
-                    f = _push(over, _TAIL)
-                    frc[i, a, 2] -= f if pts[i, a, 2] > 0.0 else -f
-                if has_wall:
+            # ── Wall of a well ──
+            if has_wall:
+                for a in range(N_PTS):
                     d = (wall[i, 0] + wall[i, 1] * (pts[i, a, 0] - start[i, 0])
                          + wall[i, 2] * (pts[i, a, 1] - start[i, 1]) + 9.0)
                     if d > 0.0:
@@ -605,8 +616,10 @@ def step_scene(S, P, bend, rb, pts, vel, B, dent, Q, rng, env, wall, n_sub: int,
                 for k in range(1, N_NODES):
                     g0 += cur[k, 0] * ds
                     g1 += cur[k, 1] * ds
-                    bend[i, k, 0] += give * (g0 - bend[i, k, 0])
-                    bend[i, k, 1] += give * (g1 - bend[i, k, 1])
+                    # Bounded rate: water has to be pushed aside, so a knock never snaps the tail.
+                    lim = 0.035 * k / (N_NODES - 1.0) + 0.005
+                    bend[i, k, 0] += lim * math.tanh(give * (g0 - bend[i, k, 0]) / lim)
+                    bend[i, k, 1] += lim * math.tanh(give * (g1 - bend[i, k, 1]) / lim)
             else:
                 for k in range(1, N_NODES):
                     bend[i, k, 0] -= give * bend[i, k, 0]
@@ -639,7 +652,11 @@ def step_scene(S, P, bend, rb, pts, vel, B, dent, Q, rng, env, wall, n_sub: int,
             vz = m[2, 0] * sol[0] + m[2, 1] * sol[1] + m[2, 2] * sol[2]
             s[SX] += (vx + s[SVX] + flow_x * slip) * sec
             s[SY] += (vy + s[SVY] + flow_y * slip) * sec
-            s[SZ] += (vz + s[SVZ]) * sec
+            # Water between head and glass has to be squeezed out: the last micrometres take ever longer.
+            vz += s[SVZ]
+            if vz * s[SZ] > 0.0:
+                vz *= 1.0 - _smooth(0.65 * half_z, 0.92 * half_z, abs(s[SZ]))
+            s[SZ] += vz * sec
             sr, cr = math.sin(s[SRO]), math.cos(s[SRO])
             q = -s[SPI]
             yaw = (sol[3] * sr + sol[4] * cr) / math.cos(q)
@@ -649,7 +666,7 @@ def step_scene(S, P, bend, rb, pts, vel, B, dent, Q, rng, env, wall, n_sub: int,
             # Near the glass cells align with it; each keeps to its own layer.
             goal = 0.045 * (p[PZP] + 1.6 * w3 - s[SZ])
             goal = -0.16 if goal < -0.16 else (0.16 if goal > 0.16 else goal)
-            q += (1.0 - math.exp(-(0.4 + 4.0 * swim) * sec)) * (-goal - q)
+            q += (1.0 - math.exp(-(0.6 + 7.0 * swim) * sec)) * (-goal - q)
             s[SPI] = -(-0.9 if q < -0.9 else (0.9 if q > 0.9 else q))
             s[SRO] += (roll_rate + yaw * math.sin(q)) * sec
 
@@ -657,13 +674,15 @@ def step_scene(S, P, bend, rb, pts, vel, B, dent, Q, rng, env, wall, n_sub: int,
             s[SLAT] = max(lat, s[SLAT] * math.exp(-dt / 1.0))
 
             before = pts[i].copy()
-            place_nodes(s, p, rb[i], m, pts[i])
+            place_nodes(s, p, rb[i], m, pts[i], half_z)
             for a in range(N_PTS):
                 for c in range(3):
                     vel[i, a, c] = (pts[i, a, c] - before[a, c]) / sec
 
         # ── Leukocytes, clumps, flocs ──
         for b in range(nb):
+            if B[b, BKIND] == BODY_SQUAME:
+                continue
             rad = B[b, BR]
             drag = _WATER * visc * 18.85 * rad * (1.0 if B[b, BKIND] != BODY_CLUMP else 1.6)
             keep = math.exp(-dt / 3.0)
@@ -715,6 +734,7 @@ def step_scene(S, P, bend, rb, pts, vel, B, dent, Q, rng, env, wall, n_sub: int,
                 ux = Q[q, QVX] + flow_x * slip
                 uy = Q[q, QVY] + flow_y * slip
                 uz = Q[q, QVZ]
+                wx = wy = wz = total = 0.0
                 gx = int(math.floor(x / cell))
                 gy = int(math.floor(y / cell))
                 for ddy in range(-1, 2):
@@ -733,14 +753,17 @@ def step_scene(S, P, bend, rb, pts, vel, B, dent, Q, rng, env, wall, n_sub: int,
                             dz = z - pts[i, a, 2]
                             r2 = dx * dx + dy * dy + dz * dz
                             if r2 < 81.0:
-                                w = 0.42 * math.exp(-r2 / 11.0) * alive
-                                ux += w * vel[i, a, 0]
-                                uy += w * vel[i, a, 1]
-                                uz += w * vel[i, a, 2]
+                                w = math.exp(-r2 / 11.0)
+                                total += w
+                                wx += w * vel[i, a, 0]
+                                wy += w * vel[i, a, 1]
+                                wz += w * vel[i, a, 2]
                             idx = nxt[idx]
-                Q[q, QX] = x + ux * sec
-                Q[q, QY] = y + uy * sec
-                z += uz * sec
+                # Dragged along by the nearest tails, always slower than they move.
+                w = 0.55 * alive / (1.0 + total)
+                Q[q, QX] = x + (ux + w * wx) * sec
+                Q[q, QY] = y + (uy + w * wy) * sec
+                z += (uz + w * wz) * sec
                 # Reflect softly at the glass.
                 lim = half_z - 0.3
                 if z > lim:
@@ -762,7 +785,7 @@ def step_scene(S, P, bend, rb, pts, vel, B, dent, Q, rng, env, wall, n_sub: int,
                         S[i, SAX + c] -= shift * period
                     for a in range(N_PTS):
                         pts[i, a, c] -= shift * period
-                    wraps[i] += 1
+                    wraps[i, c] += int(shift)
         S[i, STH] -= 6.283185307179586 * math.floor(S[i, STH] / 6.283185307179586)
         S[i, SRO] -= 6.283185307179586 * math.floor(S[i, SRO] / 6.283185307179586)
     if period > 0.0:

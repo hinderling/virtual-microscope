@@ -20,10 +20,11 @@ from virtual_microscope.backends.sperm.optics import blur_index, kernels, splat,
 # Contrast per um^3 of dense material (condensed chromatin, axoneme), background = 1.
 _DENSITY = 1.75
 # Sampling per magnification: head points, tail points.
-_SAMPLES = {10: (40, 60), 20: (130, 110), 40: (420, 170), 100: (1200, 260)}
+_SAMPLES = {10: (40, 60), 20: (130, 110), 40: (420, 170), 100: (900, 240)}
 # Depth levels are dithered from point to point.  The sequence must not resonate with the golden
 # angle of the head sampling, or the levels sort into star-shaped sectors.
 _DITH = 0.7548776662466927
+_FAR_Z = 3.0      # um from focus beyond which fringes are broad
 
 
 @njit(cache=True, nogil=True, inline="always")
@@ -54,7 +55,7 @@ def _tail_mass(s: float, length: float, bead: float) -> float:
 
 @njit(cache=True, nogil=True)
 def draw_sperm(img, low, low_div, table, radius, near, S, P, M, pts, vel, disc,
-               n_tail, ox, oy, scale, period, focus, shutter, dna: bool) -> None:
+               n_tail, ox, oy, scale, period, focus, near_z, far_z, shutter, dna: bool) -> None:
     """Add all sperm in view.  ``dna`` draws the stained nucleus instead of the optical path."""
     h, w = img.shape
     n_disc = disc.shape[0]
@@ -82,53 +83,64 @@ def draw_sperm(img, low, low_div, table, radius, near, S, P, M, pts, vel, disc,
             tilt = math.sqrt(max(1.0 - m[2, 2] * m[2, 2], 0.0))
             area = math.pi * hl * hw / n_disc
             round_off = 0.45 * area + hv * hv
-            for q in range(n_disc):
-                a, b = disc[q, 0], disc[q, 1]
-                rho2 = a * a + b * b
-                ang = math.atan2(b, a)
-                lump = 1.0 + rho2 * (M[i, sp.MC2] * math.cos(2.0 * ang + M[i, sp.MP2])
-                                     + M[i, sp.MC3] * math.cos(3.0 * ang + M[i, sp.MP3]))
-                back = min(a, 0.0) ** 2
-                u = hl * a * lump
-                # Outline: a blunt oval, drawn in towards the implantation of the tail.
-                blunt = math.sqrt(1.0 + (0.50 if a > 0.0 else 0.22) * a * a)
-                narrow = 1.0 + M[i, sp.MTAPER] * a - M[i, sp.MBASE] * back
-                v = hw * (b * narrow * blunt * lump + M[i, sp.MSKEW] * (a * a - 0.4))
-                thick = 0.92 * (1.0 - rho2) ** 0.30 if rho2 < 1.0 else 0.0
-                if dna:
-                    # DNA fills almost the whole head; only the very rim and the cap tip lack it.
-                    mass = thick * (1.0 - _step(0.80, 0.98, rho2)) * M[i, sp.MDAPI]
-                    mass *= 1.0 - 0.30 * _step(0.35, 0.85, a)
-                    mass *= 1.0 + 0.10 * math.sin(5.1 * a + 3.0 * b + M[i, sp.MP2])
-                else:
-                    cap = _step(0.02, 0.16, a)
-                    mass = thick * (1.08 + (M[i, sp.MACRO] - 1.08) * cap)
-                    # Apical ridge, and the faint line where the cap ends.
-                    mass *= 1.0 + 0.38 * _step(0.62, 0.90, rho2) * _step(0.25, 0.7, a)
-                    mass *= 1.0 - 0.13 * math.exp(-((a - 0.06 + 0.12 * b * b + 0.03 * math.sin(4.0 * b + M[i, sp.MP3])) / 0.085) ** 2)
-                for va, vb, vr in ((sp.MV1A, sp.MV1B, sp.MV1R), (sp.MV2A, sp.MV2B, sp.MV2R)):
-                    r = M[i, vr]
-                    if r > 0.0:
-                        d2 = (a - M[i, va]) ** 2 + (b - M[i, vb]) ** 2
-                        mass *= 1.0 - 0.55 * math.exp(-d2 / (r * r))
-                x = cx + m[0, 0] * u + m[0, 1] * v
-                y = cy + m[1, 0] * u + m[1, 1] * v
-                z = S[i, ph.SZ] + m[2, 0] * u + m[2, 1] * v - focus
-                dith = (q * _DITH) % 1.0
-                iz = z_index(z, dith)
-                # In profile the head is a wedge: about 1 um thick behind, thin at the cap.
-                side = tilt * (0.27 - 0.09 * a)
-                splat_blurred(img, low, low_div, x * scale - 0.5, y * scale - 0.5,
-                              mass * area * M[i, sp.MHEAD] * (1.0 if dna else _DENSITY),
-                              math.sqrt(round_off + side * side), table[iz], radius[iz], near[iz])
+            twin = M[i, sp.MTWIN] == 1.0            # two heads on one midpiece
+            for copy in range(2 if twin else 1):
+                lean = (0.42 if copy == 0 else -0.55) if twin else 0.0
+                shift = (0.75 if copy == 0 else -0.80) * hw if twin else 0.0
+                ct, st = math.cos(lean), math.sin(lean)
+                for q in range(n_disc):
+                    a, b = disc[q, 0], disc[q, 1]
+                    rho2 = a * a + b * b
+                    ang = math.atan2(b, a)
+                    lump = 1.0 + rho2 * (M[i, sp.MC2] * math.cos(2.0 * ang + M[i, sp.MP2])
+                                         + M[i, sp.MC3] * math.cos(3.0 * ang + M[i, sp.MP3]))
+                    back = min(a, 0.0) ** 2
+                    u = hl * a * lump
+                    # Outline: a blunt oval, drawn in towards the implantation of the tail.
+                    blunt = math.sqrt(1.0 + (0.50 if a > 0.0 else 0.22) * a * a)
+                    narrow = 1.0 + M[i, sp.MTAPER] * a - M[i, sp.MBASE] * back
+                    v = hw * (b * narrow * blunt * lump + M[i, sp.MSKEW] * (a * a - 0.4))
+                    thick = 0.92 * (1.0 - rho2) ** 0.30 if rho2 < 1.0 else 0.0
+                    if dna:
+                        # DNA fills almost the whole head; only the very rim and the cap tip lack it.
+                        mass = thick * (1.0 - _step(0.80, 0.98, rho2)) * M[i, sp.MDAPI]
+                        mass *= 1.0 - 0.30 * _step(0.35, 0.85, a)
+                        mass *= 1.0 + 0.10 * math.sin(5.1 * a + 3.0 * b + M[i, sp.MP2])
+                    else:
+                        cap = _step(0.02, 0.16, a)
+                        mass = thick * (1.08 + (M[i, sp.MACRO] - 1.08) * cap)
+                        # Apical ridge, and the faint line where the cap ends.
+                        mass *= 1.0 + 0.38 * _step(0.62, 0.90, rho2) * _step(0.25, 0.7, a)
+                        mass *= 1.0 - 0.13 * math.exp(-((a - 0.06 + 0.12 * b * b + 0.03 * math.sin(4.0 * b + M[i, sp.MP3])) / 0.085) ** 2)
+                    for va, vb, vr in ((sp.MV1A, sp.MV1B, sp.MV1R), (sp.MV2A, sp.MV2B, sp.MV2R)):
+                        r = M[i, vr]
+                        if r > 0.0:
+                            d2 = (a - M[i, va]) ** 2 + (b - M[i, vb]) ** 2
+                            mass *= 1.0 - 0.55 * math.exp(-d2 / (r * r))
+                    u, v = ct * u - st * v, st * u + ct * v + shift
+                    x = cx + m[0, 0] * u + m[0, 1] * v
+                    y = cy + m[1, 0] * u + m[1, 1] * v
+                    z = S[i, ph.SZ] + m[2, 0] * u + m[2, 1] * v - focus
+                    if not near_z <= abs(z) < far_z:
+                        continue
+                    dith = (q * _DITH) % 1.0
+                    iz = z_index(z, dith)
+                    # In profile the head is a wedge: about 1 um thick behind, thin at the cap.
+                    side = tilt * (0.27 - 0.09 * a)
+                    splat_blurred(img, low, low_div, x * scale - 0.5, y * scale - 0.5,
+                                  mass * area * M[i, sp.MHEAD] * (1.0 if dna else _DENSITY),
+                                  math.sqrt(round_off + side * side), table[iz], radius[iz], near[iz])
         if dna or M[i, sp.MTAIL] <= 0.0:
             continue
 
         # ── Flagellum: Catmull-Rom through the 24 nodes ──
         length = P[i, ph.PTL]
         step = length / n_tail
-        for q in range(n_tail):
-            s = (q + 0.5) * step
+        base = ph.N_HEAD_PTS
+        double = M[i, sp.MTWIN] == 2.0
+        for q in range(2 * n_tail if double else n_tail):
+            second = q >= n_tail
+            s = ((q - n_tail if second else q) + 0.5) * step
             f = s / length * (ph.N_NODES - 1)
             k = int(f)
             t = f - k
@@ -143,9 +155,17 @@ def draw_sperm(img, low, low_div, table, radius, near, S, P, M, pts, vel, disc,
             c3 = 0.5 * (t3 - t2)
             x = c0 * pts[i, k0, 0] + c1 * pts[i, k1, 0] + c2 * pts[i, k2, 0] + c3 * pts[i, k3, 0] + sx
             y = c0 * pts[i, k0, 1] + c1 * pts[i, k1, 1] + c2 * pts[i, k2, 1] + c3 * pts[i, k3, 1] + sy
+            z = c0 * pts[i, k0, 2] + c1 * pts[i, k1, 2] + c2 * pts[i, k2, 2] + c3 * pts[i, k3, 2]
+            if second:
+                # The spare flagellum of a two-tailed cell: shorter waves, about in antiphase.
+                dx, dy, dz = x - pts[i, base, 0] - sx, y - pts[i, base, 1] - sy, z - pts[i, base, 2]
+                side = -1.72 * (dx * m[0, 1] + dy * m[1, 1] + dz * m[2, 1]) - 0.10 * s
+                x, y, z = x + side * m[0, 1], y + side * m[1, 1], z + side * m[2, 1]
+            z -= focus
+            if not near_z <= abs(z) < far_z:
+                continue
             if x < -margin or y < -margin or x > fw + margin or y > fh + margin:
                 continue
-            z = (c0 * pts[i, k0, 2] + c1 * pts[i, k1, 2] + c2 * pts[i, k2, 2] + c3 * pts[i, k3, 2]) - focus
             # Motion blur: only the sweep across the filament smears it.
             dx, dy = pts[i, k2, 0] - pts[i, k1, 0], pts[i, k2, 1] - pts[i, k1, 1]
             norm = math.hypot(dx, dy) + 1e-6
@@ -168,6 +188,8 @@ def draw_sperm(img, low, low_div, table, radius, near, S, P, M, pts, vel, disc,
             bx = pts[i, k, 0] + t * (pts[i, k + 1, 0] - pts[i, k, 0]) + sx
             by = pts[i, k, 1] + t * (pts[i, k + 1, 1] - pts[i, k, 1]) + sy
             bz = pts[i, k, 2] + t * (pts[i, k + 1, 2] - pts[i, k, 2]) - focus
+            if not near_z <= abs(bz) < far_z:
+                continue
             for q in range(24):
                 a, r = q * 2.399963, rad * math.sqrt((q + 0.5) / 24.0)
                 x = bx + r * (m[0, 0] * math.cos(a) * 1.25 + m[0, 1] * (math.sin(a) + 0.35))
@@ -182,7 +204,7 @@ def draw_sperm(img, low, low_div, table, radius, near, S, P, M, pts, vel, disc,
 
 @njit(cache=True, nogil=True)
 def draw_bodies(img, low, low_div, table, radius, near, B, dent, cloud, start, time,
-                ox, oy, scale, period, focus, dna: bool) -> None:
+                ox, oy, scale, period, focus, near_z, far_z, dna: bool) -> None:
     """Leukocytes (dented by whatever pushes them, granules jiggling), clumps and flocs."""
     h, w = img.shape
     fw, fh = w / scale, h / scale
@@ -203,7 +225,9 @@ def draw_bodies(img, low, low_div, table, radius, near, B, dent, cloud, start, t
             mass = cloud[q, sp.CDNA] if dna else cloud[q, sp.CMASS]
             if mass == 0.0:
                 continue
-            u, v, z = cloud[q, sp.CX], cloud[q, sp.CY], cloud[q, sp.CZ]
+            u, v, z = cloud[q, sp.CX], cloud[q, sp.CY], B[b, ph.BZ] + cloud[q, sp.CZ] - focus
+            if not near_z <= abs(z) < far_z:
+                continue
             if soft:
                 # The outline breathes slowly and gives way under contact.
                 rr = math.sqrt(u * u + v * v) / rad
@@ -225,14 +249,15 @@ def draw_bodies(img, low, low_div, table, radius, near, B, dent, cloud, start, t
             x = cx + ca * u - sa * v
             y = cy + sa * u + ca * v
             dith = (q * _DITH) % 1.0
-            iz = z_index(B[b, ph.BZ] + z - focus, dith)
+            iz = z_index(z, dith)
             ib = blur_index(cloud[q, sp.CSIG])
             splat(img, low, low_div, x * scale - 0.5, y * scale - 0.5, mass,
                   table[iz, ib], radius[iz, ib], near[iz, ib])
 
 
 @njit(cache=True, nogil=True)
-def draw_particles(img, low, low_div, table, radius, near, Q, ox, oy, scale, period, focus) -> None:
+def draw_particles(img, low, low_div, table, radius, near, Q, ox, oy, scale, period, focus,
+                   near_z, far_z) -> None:
     """Suspended granules, refractile droplets and vesicles."""
     h, w = img.shape
     fw, fh = w / scale, h / scale
@@ -243,10 +268,12 @@ def draw_particles(img, low, low_div, table, radius, near, Q, ox, oy, scale, per
             y -= period * round((y - 0.5 * fh) / period)
         if x < -12.0 or y < -12.0 or x > fw + 12.0 or y > fh + 12.0:
             continue
+        z = Q[q, ph.QZ] - focus
+        if not near_z <= abs(z) < far_z:
+            continue
         r = Q[q, ph.QR]
         kind = Q[q, ph.QKIND]
-        dith = (q * _DITH) % 1.0
-        iz = z_index(Q[q, ph.QZ] - focus, dith)
+        iz = z_index(z, (q * _DITH) % 1.0)
         if kind == 2.0:
             # Vesicle: thin membrane around cytoplasm.
             ib = blur_index(0.16)
@@ -270,7 +297,7 @@ class SpermRenderer:
 
     PHASE_BG = 55.0      # dark-medium grey of negative phase contrast
     DAPI_BG = 4.0
-    _GAIN = {10: 2.0, 20: 2.1, 40: 2.4, 100: 2.7}
+    _GAIN = {10: 2.5, 20: 2.4, 40: 2.5, 100: 2.7}
 
     def __init__(self, seed: int = 42):
         self._rng = np.random.default_rng(int(seed) + 918273)
@@ -313,20 +340,37 @@ class SpermRenderer:
 
     def _accumulate(self, sim, kind: str, origin, scale: float, shape, shutter: float):
         obj = min(_SAMPLES, key=lambda k: abs(math.log(k / (10.0 * max(scale, 0.1)))))
+        # At high magnification whatever is far out of focus has only broad fringes: it is drawn on
+        # half the pixels, which costs a quarter.
+        if scale < 3.0:
+            return (*self._splat_all(sim, kind, obj, origin, scale, shape, shutter, 0.0, 1e9), obj)
+        half = ((shape[0] + 1) // 2 + 1, (shape[1] + 1) // 2 + 1)
+        img, low, div = self._splat_all(sim, kind, obj, origin, scale, shape, shutter, 0.0, _FAR_Z)
+        far, far_low, _ = self._splat_all(sim, kind, obj, origin, 0.5 * scale, half, shutter, _FAR_Z, 1e9, div // 2)
+        img += cv2.warpAffine(far, np.float32([[0.5, 0.0, -0.25], [0.0, 0.5, -0.25]]), (shape[1], shape[0]),
+                              flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+        far_low *= 4.0
+        low += far_low[:low.shape[0], :low.shape[1]]
+        return img, low, div, obj
+
+    def _splat_all(self, sim, kind: str, obj: int, origin, scale: float, shape, shutter: float,
+                   near_z: float, far_z: float, div: int = 0):
+        """Everything whose distance from the focal plane is within ``near_z .. far_z``."""
         ks = kernels(kind, obj, scale)
         img = np.zeros(shape, dtype=np.float32)
-        div = max(2, int(round(2.0 * scale)))
+        div = div or max(2, int(round(2.0 * scale)))
         low = np.zeros((shape[0] // div + 1, shape[1] // div + 1), dtype=np.float32)
         dna = kind == "fluo"
-        view = (float(origin[0]), float(origin[1]), float(scale), sim._period, float(sim.focal_plane))
+        view = (float(origin[0]), float(origin[1]), float(scale), sim._period, float(sim.focal_plane),
+                near_z, far_z)
+        optics = (img, low, div, ks.table, ks.radius_px, ks.near_sum)
         t = float(sim._env[ph.ETIME])
-        draw_bodies(img, low, div, ks.table, ks.radius_px, ks.near_sum, sim._bodies, sim._dent,
-                    sim._cloud, sim._cloud_start, t, *view, dna)
+        draw_bodies(*optics, sim._bodies, sim._dent, sim._cloud, sim._cloud_start, t, *view, dna)
         if not dna:
-            draw_particles(img, low, div, ks.table, ks.radius_px, ks.near_sum, sim._particles, *view)
-        draw_sperm(img, low, div, ks.table, ks.radius_px, ks.near_sum, sim._S, sim._P, sim._M,
-                   sim._pts, sim._vel, self._discs[obj], _SAMPLES[obj][1], *view, float(shutter), dna)
-        return img, low, div, obj
+            draw_particles(*optics, sim._particles, *view)
+        draw_sperm(*optics, sim._S, sim._P, sim._M, sim._pts, sim._vel, self._discs[obj],
+                   _SAMPLES[obj][1], *view, float(shutter), dna)
+        return img, low, div
 
     # ── Channels ─────────────────────────────────────────────────────────
 

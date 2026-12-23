@@ -118,7 +118,7 @@ class SpermSim(SimBase):
         self._pts = np.zeros((n, ph.N_PTS, 3))
         self._vel = np.zeros((n, ph.N_PTS, 3))
         self._travel = np.zeros((n, 2))
-        self._wraps = np.zeros(n, dtype=np.int64)
+        self._wraps = np.zeros((n, 2), dtype=np.int64)
         self._kernel_rng = np.array([np.uint64(seed) * np.uint64(2654435761) + np.uint64(97)], dtype=np.uint64)
         self._env = np.zeros(ph.N_ENV)
         self._env[ph.EALIVE] = 1.0
@@ -161,7 +161,7 @@ class SpermSim(SimBase):
 
         # Let overlaps relax and the beats settle before anyone looks.
         self._recompute_lab_tails()
-        self._advance(10.0)
+        self._advance(10.0 if self.n_sperm <= 200 else 3.0)
         self._env[ph.ETIME] = 0.0
         self._wraps[:] = 0
 
@@ -206,6 +206,10 @@ class SpermSim(SimBase):
     # ── Dynamics ─────────────────────────────────────────────────────────
 
     def _advance(self, dt: float) -> None:
+        if self._env[ph.EALIVE] == 0.0:
+            self._travel[:] = 0.0          # cross-linked: nothing moves any more
+            self._vel[:] = 0.0
+            return
         n_sub = max(1, math.ceil(dt / ph.MAX_SUB_DT - 1e-9)) if dt > 0.0 else 0
         wall = np.empty((0, 3))
         if self._well_boundary is not None:
@@ -241,18 +245,18 @@ class SpermSim(SimBase):
 
     def fast_forward(self, lag: float) -> None:
         """Catch up an unwatched well: the drop is in steady state, so a short stretch will do."""
-        run = min(float(lag), 12.0)
+        run = min(float(lag), 4.0)
         while run > 1e-9:
             self.step(min(run, 0.5))
             run -= 0.5
-        self._time += max(0.0, float(lag) - 12.0)
+        self._time += max(0.0, float(lag) - 4.0)
 
     def _recompute_lab_tails(self) -> None:
         """Rebuild head and tail points after a cell was placed by hand."""
         m = np.empty((3, 3))
         for i in range(self.n_sperm):
             ph.flagellum_shape(self._S[i], self._P[i], self._bend[i], self._viscosity_rel, self._rb[i])
-            ph.place_nodes(self._S[i], self._P[i], self._rb[i], m, self._pts[i])
+            ph.place_nodes(self._S[i], self._P[i], self._rb[i], m, self._pts[i], self.CHAMBER_HALF_Z_UM)
         self._vel[:] = 0.0
 
     def set_well_boundary(self, boundary) -> None:
@@ -349,22 +353,34 @@ class SpermSim(SimBase):
 
     # ── Ground truth ─────────────────────────────────────────────────────
 
+    def _copies_in_view(self):
+        """World position, pixel position and identity of the copy of each cell nearest to the view."""
+        (ox, oy), scale, (h, w) = self._viewport_params()
+        xy = np.column_stack([self._head_x, self._head_y])
+        ids = np.arange(self.n_sperm)
+        if self._period > 0.0:
+            centre = np.array([ox + 0.5 * w / scale, oy + 0.5 * h / scale])
+            shift = np.round((xy - centre) / self._period).astype(np.int64)
+            xy = xy - self._period * shift
+            # Which copy this is, folded into one non-negative number.
+            k = self._wraps + shift
+            k = np.where(k >= 0, 2 * k, -2 * k - 1)
+            total = k[:, 0] + k[:, 1]
+            ids = ids + self.n_sperm * (total * (total + 1) // 2 + k[:, 1])
+        px = (xy - np.array([ox, oy])) * scale - 0.5
+        inside = (px[:, 0] >= 0) & (px[:, 1] >= 0) & (px[:, 0] < w) & (px[:, 1] < h)
+        return xy, px, inside, ids
+
     def get_motility_state(self) -> dict:
         """Per-cell truth: position, orientation, class, kinematics and place in the current image.
 
-        ``cell_ids`` stay with a cell until it leaves through the hidden seam; whoever enters on the
-        other side counts as a new cell.  ``pixel_positions`` are (x, y) of the head in the current
-        view, ``in_view`` tells which of them are inside the picture.
+        ``pixel_positions`` are (x, y) of the head in the current view and ``in_view`` tells which of
+        them are inside the picture.  A cell keeps its ``cell_ids`` entry for as long as it stays
+        around the view; one that leaves on one side and enters on the other counts as a new cell.
         """
-        (ox, oy), scale, (h, w) = self._viewport_params()
-        rel = np.column_stack([self._head_x - ox, self._head_y - oy])
-        if self._period > 0.0:
-            half = 0.5 * np.array([w, h]) / scale
-            rel -= self._period * np.round((rel - half) / self._period)
-        px = rel * scale - 0.5
-        inside = (px[:, 0] >= 0) & (px[:, 1] >= 0) & (px[:, 0] < w) & (px[:, 1] < h)
+        xy, px, inside, ids = self._copies_in_view()
         return {
-            "head_positions": np.stack([self._head_x, self._head_y], axis=-1).tolist(),
+            "head_positions": xy.tolist(),
             "head_z_um": self._head_z.tolist(),
             "headings_rad": self._heading.tolist(),
             "roll_phases_rad": self._roll_phase.tolist(),
@@ -372,7 +388,7 @@ class SpermSim(SimBase):
             "alh_um": self._inst_alh.tolist(),
             "bcf_hz": self._inst_bcf_hz.tolist(),
             "subpopulations": [SUBPOP_NAMES[int(s)] for s in self._subpop],
-            "cell_ids": (np.arange(self.n_sperm) + self.n_sperm * self._wraps).tolist(),
+            "cell_ids": ids.tolist(),
             "pixel_positions": px.tolist(),
             "in_view": inside.tolist(),
             "attached": (self._S[:, ph.SATT] != ph.FREE).tolist(),

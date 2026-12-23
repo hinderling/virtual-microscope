@@ -13,8 +13,8 @@ from virtual_microscope.backends.sperm import physics as ph
 
 # ── Appearance columns per sperm ─────────────────────────────────────────────
 (MTAPER, MBASE, MSKEW, MC2, MP2, MC3, MP3, MV1A, MV1B, MV1R, MV2A, MV2B, MV2R,
- MDROP, MDROPR, MDAPI, MHEAD, MTAIL, MACRO, MBEAD) = range(20)
-N_MORPH = 20
+ MDROP, MDROPR, MDAPI, MHEAD, MTAIL, MACRO, MBEAD, MTWIN) = range(21)
+N_MORPH = 21
 
 # ── Appearance points of passive bodies ──────────────────────────────────────
 (CX, CY, CZ, CMASS, CSIG, CWOB, CFRQ, CPHA, CDNA) = range(9)
@@ -129,7 +129,7 @@ def build_sperm(n, rng, head_length, head_width, tail_length, beat_hz, wavelengt
     k = int(c.sum())
     P[c, ph.PFR] *= rng.uniform(0.72, 0.98, k)
     P[c, ph.PAM] *= rng.uniform(0.72, 0.92, k)
-    P[c, ph.PCB] = side[c] * rng.uniform(0.60, 1.05, k)
+    P[c, ph.PCB] = side[c] * rng.uniform(0.85, 1.35, k)
     P[c, ph.PRR] *= 0.05
     P[c, ph.PFL] = 16.0
     P[c, ph.PEL] = 0.05
@@ -144,7 +144,7 @@ def build_sperm(n, rng, head_length, head_width, tail_length, beat_hz, wavelengt
             P[i, ph.PAM] *= rng.uniform(0.30, 0.55)
             P[i, ph.PCB] = rng.normal(0.0, 0.5)
             continue
-        P[i, ph.PAM] = 0.0
+        P[i, ph.PAM] = P[i, ph.PFR] = P[i, ph.PRR] = 0.0
         P[i, ph.PCB] = 0.0
         P[i, ph.PC0] = rng.normal(0.0, 0.8)                 # dead: a relaxed, irregular curve
         P[i, ph.PC1] = rng.normal(0.0, 0.32)
@@ -161,6 +161,13 @@ def build_sperm(n, rng, head_length, head_width, tail_length, beat_hz, wavelengt
     # Some live cells carry a bent neck too; they swim in tight, odd arcs.
     bent = (sub != ph.SUBPOP_IMMOTILE) & (rng.random(n) < 0.035)
     P[bent, ph.PNK] = side[bent] * rng.uniform(0.5, 1.1, int(bent.sum()))
+
+    # Double heads (1) and double tails (2): rare, and memorable when a student finds one.
+    if n >= 24:
+        ok = np.flatnonzero((sub != ph.SUBPOP_CIRCULAR) & (P[:, ph.PNK] == 0.0) & (P[:, ph.PTL] > 20.0)
+                            & (np.abs(P[:, ph.PC0]) < 3.0) & (P[:, ph.PFL] == 0.0))
+        picked = rng.permutation(ok)[:2 * max(1, n // 80)]
+        M[picked, MTWIN] = 1.0 + np.arange(len(picked)) % 2
 
     # ── Where they are ──
     lo, hi = (0.0, period) if period > 0.0 else spread
@@ -205,7 +212,7 @@ def build_sperm(n, rng, head_length, head_width, tail_length, beat_hz, wavelengt
                 S[i, ph.STH] = ang + np.pi + P[i, ph.PSLT]
                 S[i, ph.SATT], S[i, ph.SATW] = b, 1.0
                 S[i, ph.SAX], S[i, ph.SAY], S[i, ph.SAZ] = r0, ang, hz
-                S[i, ph.STIM] = 80.0 * rng.uniform(1.0, 8.0)
+                S[i, ph.STIM] = 250.0 * rng.uniform(1.0, 8.0)
                 S[i, ph.SRO] = 0.0
         for j in range(max(1, n // 45)):
             if len(swimmers) < 6:
@@ -296,14 +303,64 @@ def _floc(rng, rad):
     return rows
 
 
+def _squame(rng):
+    """Shed squamous epithelial cell: a wide, wafer-thin polygon lying on the slide.
+
+    Folded borders, a small dense nucleus and scattered granules; the film itself hardly shows.
+    """
+    rows = []
+    rad = rng.uniform(20.0, 27.0)
+    k = int(rng.integers(5, 8))
+    corner = (np.arange(k) + rng.uniform(-0.28, 0.28, k)) * 2 * np.pi / k
+    far = rad * rng.uniform(0.80, 1.18, k)
+    px, py = far * np.cos(corner), far * np.sin(corner)
+    # Border: sides sag between the corners, corners are rounded, folds are uneven.
+    t = np.linspace(0.0, k, 40 * k, endpoint=False)
+    i, f = t.astype(int), t % 1.0
+    sag = 1.0 - rng.uniform(0.04, 0.16, k)[i] * np.sin(np.pi * f)
+    bx = ((1 - f) * px[i] + f * px[(i + 1) % k]) * sag
+    by = ((1 - f) * py[i] + f * py[(i + 1) % k]) * sag
+    soft = np.exp(-0.5 * (np.arange(-18, 19) / 6.0) ** 2)
+    soft /= soft.sum()
+    bx, by = (np.convolve(np.r_[v[-18:], v, v[:18]], soft, "valid") for v in (bx, by))
+    wander = np.convolve(rng.standard_normal(len(t) + 24), np.ones(25) / 5.0, "valid")
+    bx, by = bx + 0.45 * wander, by + 0.45 * np.roll(wander, 60)
+    fold = np.clip(0.55 + 0.75 * np.convolve(rng.standard_normal(len(t) + 28), np.ones(29) / 5.4, "valid"), 0.10, 1.9)
+    step = np.hypot(np.diff(bx, append=bx[:1]), np.diff(by, append=by[:1]))
+    for x, y, m, d in zip(bx, by, fold, step):
+        rows.append((x, y, 0.35 * m, 0.20 * m * d, 0.34, 0.0, 0.0, 0.0, 0.0))
+    # Creases running inwards from the border.
+    for _ in range(int(rng.integers(4, 8))):
+        j = int(rng.integers(len(t)))
+        x, y = bx[j], by[j]
+        turn = np.arctan2(-y, -x) + rng.normal(0, 0.8)
+        n = int(rng.integers(18, 52))
+        for q in range(n):
+            turn += rng.normal(0, 0.07)
+            x, y = x + 0.36 * np.cos(turn), y + 0.36 * np.sin(turn)
+            rows.append((x, y, 0.2, 0.065 * np.sin(np.pi * (q + 0.5) / n), 0.30, 0.0, 0.0, 0.0, 0.0))
+    for _ in range(int(rng.integers(140, 220))):
+        j, r = int(rng.integers(len(t))), np.sqrt(rng.random()) * 0.94
+        rows.append((bx[j] * r, by[j] * r, rng.uniform(-0.1, 0.4), rng.lognormal(np.log(0.040), 0.7),
+                     rng.uniform(0.15, 0.40), 0.0, 0.0, 0.0, 0.0))
+    ox, oy, a0 = *(rng.normal(0, 0.10, 2) * rad), rng.uniform(0, np.pi)
+    x, y = _disc(90)
+    for a, b in zip(3.9 * x, 2.9 * y):
+        u, v = ox + a * np.cos(a0) - b * np.sin(a0), oy + a * np.sin(a0) + b * np.cos(a0)
+        bump = 1.0 + 0.4 * rng.standard_normal()
+        rows.append((u, v, 0.4, 0.062 * bump, 0.42, 0.0, 0.0, 0.0, 0.36))
+    return rows
+
+
 def build_bodies(rng, period, spread, half_z, view_centre, n_sperm):
     """Return ``(B, cloud, start)``: body states and their appearance points (CSR layout)."""
     lo, hi = (0.0, period) if period > 0.0 else spread
     fields = ((hi - lo) / 512.0) ** 2
     n_round = max(2, min(60, int(round(2.6 * fields))))
     n_clump = max(1, min(8, int(round(0.7 * fields)))) if n_sperm >= 24 else 0
+    n_flat = max(1, min(12, int(round(1.2 * fields)))) if n_sperm >= 24 else 0
     n_floc = max(5, min(220, int(round(11.0 * fields))))
-    B = np.zeros((n_round + n_clump + n_floc, ph.N_BODY))
+    B = np.zeros((n_round + n_clump + n_floc + n_flat, ph.N_BODY))
     clouds, start = [], [0]
     for b in range(len(B)):
         for _ in range(30):
@@ -314,6 +371,10 @@ def build_bodies(rng, period, spread, half_z, view_centre, n_sperm):
                     a = rng.uniform(0, 2 * np.pi)
                     xy = view_centre + rng.uniform(62.0, 92.0) * np.array([np.cos(a), np.sin(a)])
                 break
+            if b == len(B) - 1:
+                # One squame reaches into the default field from the side.
+                a = rng.uniform(0, 2 * np.pi)
+                xy = view_centre + rng.uniform(150.0, 200.0) * np.array([np.cos(a), np.sin(a)])
             # Keep the middle of the default view free for the swimmers.
             d = np.abs(xy - view_centre).max()
             if d > 40.0 and (b == 0 or np.min(np.hypot(*(B[:b, :2] - xy).T)) > 24.0):
@@ -324,6 +385,9 @@ def build_bodies(rng, period, spread, half_z, view_centre, n_sperm):
         elif b < n_clump + n_round:
             kind, rad = ph.BODY_ROUND_CELL, rng.uniform(4.4, 6.4)
             rows, z = _leukocyte(rng, rad), rng.uniform(-3.0, 1.0)
+        elif b >= len(B) - n_flat:
+            kind, rad = ph.BODY_SQUAME, 24.0
+            rows, z = _squame(rng), -half_z + 0.3
         else:
             kind, rad = ph.BODY_FLOC, rng.uniform(0.9, 2.6)
             rows, z = _floc(rng, rad), np.clip(rng.normal(-1.0, 4.0), -half_z + 1.0, half_z - 1.0)

@@ -9,6 +9,7 @@ import pytest
 
 from virtual_microscope import MicroscopeRig
 from virtual_microscope.backends.sperm import BACKEND_INFO, create_sim, setup_sperm
+from virtual_microscope.backends.sperm import physics as ph
 from virtual_microscope.backends.sperm.physics import (
     N_NODES,
     SUBPOP_CIRCULAR,
@@ -18,6 +19,11 @@ from virtual_microscope.backends.sperm.physics import (
 )
 
 
+def _unwrap(sim, d):
+    """Displacement on the periodic slide (cells that leave through the hidden seam re-enter)."""
+    return d - sim._period * np.round(d / sim._period)
+
+
 def _measure_casa_tracks(sim, n_steps: int = 24, dt: float = 0.5) -> dict[str, np.ndarray]:
     """Advance sim and compute WHO 6th-edition per-cell VCL, VSL, VAP, LIN, ALH."""
     pos = np.empty((n_steps + 1, sim.n_sperm, 2), dtype=np.float64)
@@ -25,8 +31,8 @@ def _measure_casa_tracks(sim, n_steps: int = 24, dt: float = 0.5) -> dict[str, n
     pos[0, :, 1] = sim._head_y
     for k in range(1, n_steps + 1):
         sim.step(dt=dt)
-        pos[k, :, 0] = sim._head_x
-        pos[k, :, 1] = sim._head_y
+        now = np.column_stack([sim._head_x, sim._head_y])
+        pos[k] = pos[k - 1] + _unwrap(sim, now - pos[k - 1] % sim._period)
 
     dt_sec = dt * 0.1
     total_sec = n_steps * dt_sec
@@ -52,8 +58,8 @@ def _measure_casa_tracks(sim, n_steps: int = 24, dt: float = 0.5) -> dict[str, n
     }
 
 
-def test_rft_subpopulations_and_who_casa_kinematics():
-    """Verify all 4 WHO 6th-ed CASA subpopulations have distinct RFT kinematics."""
+def test_subpopulations_and_who_casa_kinematics():
+    """Verify all 4 WHO 6th-ed CASA subpopulations have distinct kinematics."""
     sim = create_sim(n_sperm=64, seed=42)
     assert sim._tail_x.shape == (64, N_NODES)
     assert sim._tail_y.shape == (64, N_NODES)
@@ -149,6 +155,9 @@ def test_zstage_focus_response_and_3d_chamber_confinement():
         sim._roll_phase[0] = 0.0
         sim._recompute_lab_tails()
         sim.camera_offset = np.array([0.0, 0.0])
+        # Only the cell: granules floating at other depths come into focus on their own.
+        sim._particles = sim._particles[:0]
+        sim._cloud[:] = 0.0
 
         roi = (slice(216, 296), slice(216, 296))
 
@@ -198,14 +207,14 @@ def test_temperature_q10_and_reversibility():
         assert core.getStateLabel("Temperature") == "37"
         assert sim._get_temperature() == pytest.approx(37.0)
 
-        for _ in range(4):
+        for _ in range(16):   # the beat follows the temperature with a delay
             sim.step(0.5)
         bcf_37 = float(sim._inst_bcf_hz.mean())
         spd_37 = float(sim._speed.mean())
 
         # Cool to 20 C -> Q10 = 2.1 -> ratio ~ 2.1^(-1.7) ~ 0.283
         core.setStateLabel("Temperature", "20")
-        for _ in range(4):
+        for _ in range(16):   # the beat follows the temperature with a delay
             sim.step(0.5)
         bcf_20 = float(sim._inst_bcf_hz.mean())
         spd_20 = float(sim._speed.mean())
@@ -215,7 +224,7 @@ def test_temperature_q10_and_reversibility():
 
         # Cold-immobilize at 4 C
         core.setStateLabel("Temperature", "4")
-        for _ in range(4):
+        for _ in range(16):   # the beat follows the temperature with a delay
             sim.step(0.5)
         bcf_4 = float(sim._inst_bcf_hz.mean())
         spd_4 = float(sim._speed.mean())
@@ -224,7 +233,7 @@ def test_temperature_q10_and_reversibility():
 
         # Reversible recovery back to 37 C
         core.setStateLabel("Temperature", "37")
-        for _ in range(4):
+        for _ in range(16):   # the beat follows the temperature with a delay
             sim.step(0.5)
         bcf_rec = float(sim._inst_bcf_hz.mean())
         spd_rec = float(sim._speed.mean())
@@ -260,13 +269,13 @@ def test_perfusion_viscosity_hyperactivation_and_washout_reversibility():
 
         # Wash back to baseline
         core.setStateLabel("Perfusion", "Wash")
-        for _ in range(14):
+        for _ in range(24):
             sim.step(0.5)
         assert sim._viscosity_rel < 1.25
 
         # Drug_B = capacitation bicarbonate-caffeine hyperactivator
         core.setStateLabel("Perfusion", "Drug_B")
-        for _ in range(12):
+        for _ in range(20):
             sim.step(0.5)
         assert sim._hyperact_drug > 0.85
         hyp = _measure_casa_tracks(sim, n_steps=18, dt=0.5)
@@ -276,16 +285,18 @@ def test_perfusion_viscosity_hyperactivation_and_washout_reversibility():
 
         # Washout restores baseline CASA motility cleanly
         core.setStateLabel("Perfusion", "Wash")
-        for _ in range(16):
+        for _ in range(28):
             sim.step(0.5)
         assert sim._hyperact_drug < 0.10
         rec = _measure_casa_tracks(sim, n_steps=16, dt=0.5)
         assert float(rec["vcl"][prog].mean()) == pytest.approx(base_vcl, rel=0.25)
         assert float(rec["lin"][prog].mean()) > base_lin - 0.12
 
-        # Fix immobilizes completely
+        # Fix stops the cells within a second, in the pose they had, and washing does not revive them
         core.setStateLabel("Perfusion", "Fix")
-        sim.step(0.5)
+        for _ in range(20):
+            sim.step(0.5)
+        core.setStateLabel("Perfusion", "Wash")
         x0 = sim._head_x.copy()
         y0 = sim._head_y.copy()
         sim.step(0.5)
@@ -295,40 +306,101 @@ def test_perfusion_viscosity_hyperactivation_and_washout_reversibility():
         core.unloadAllDevices()
 
 
-def test_200_step_steady_state_stability_and_smooth_walls():
-    """200-step long run stays finite, inside chamber, with zero teleports or wall pileup."""
+def test_200_step_steady_state_stability():
+    """A long run stays finite, between the glasses, without teleports or crowding."""
     sim = create_sim(n_sperm=40, seed=99)
+    prev = np.column_stack([sim._head_x, sim._head_y])
     max_jump = 0.0
-    prev_x = sim._head_x.copy()
-    prev_y = sim._head_y.copy()
-
     for _ in range(200):
         sim.step(0.5)
-        dx = sim._head_x - prev_x
-        dy = sim._head_y - prev_y
-        jump = float(np.max(np.hypot(dx, dy)))
-        if jump > max_jump:
-            max_jump = jump
-        prev_x = sim._head_x.copy()
-        prev_y = sim._head_y.copy()
-
-        assert np.all(np.isfinite(sim._head_x))
-        assert np.all(np.isfinite(sim._head_y))
-        assert np.all(np.isfinite(sim._head_z))
-        assert np.all(np.isfinite(sim._tail_x))
-        assert np.all(np.isfinite(sim._tail_y))
-        assert float(sim._head_x.min()) >= 6.0 and float(sim._head_x.max()) <= sim.width - 6.0
-        assert float(sim._head_y.min()) >= 6.0 and float(sim._head_y.max()) <= sim.height - 6.0
-        assert float(sim._head_z.min()) >= -10.0 and float(sim._head_z.max()) <= 10.0
-
-    # Zero teleporting jumps (smooth continuous swimming)
+        now = np.column_stack([sim._head_x, sim._head_y])
+        max_jump = max(max_jump, float(np.hypot(*_unwrap(sim, now - prev).T).max()))
+        prev = now
+        for a in (sim._head_x, sim._head_y, sim._head_z, sim._tail_x, sim._tail_y, sim._bodies, sim._particles):
+            assert np.all(np.isfinite(a))
+        assert now.min() >= 0.0 and now.max() <= sim._period
+        assert np.abs(sim._head_z).max() < 10.0 and np.abs(sim._tail_z).max() < 10.0
     assert max_jump < 22.0
-    # Healthy steady-state interior distribution (not trapped in corners)
-    in_interior = (
-        (sim._head_x > 40.0) & (sim._head_x < sim.width - 40.0)
-        & (sim._head_y > 40.0) & (sim._head_y < sim.height - 40.0)
-    )
-    assert int(np.sum(in_interior)) >= int(0.45 * sim.n_sperm)
+    # The seam of the periodic slide never enters the default field of view.
+    assert sim._period > sim.width
+    # Cells stay spread over the slide.
+    counts, _, _ = np.histogram2d(sim._head_x, sim._head_y, bins=2, range=[[0, sim._period]] * 2)
+    assert counts.min() >= 3
+
+
+def test_motion_is_smooth_and_independent_of_step_size():
+    """Nothing snaps: node steps are bounded by the beat; dt only sets how often one looks."""
+    sim = create_sim(seed=9)
+    prev, prev_d = sim._pts.copy(), None
+    for _ in range(500):
+        sim.step(0.05)                                   # 5 ms of sample time
+        d = sim._pts - prev
+        d[..., :2] = _unwrap(sim, d[..., :2])
+        assert np.linalg.norm(d, axis=-1).max() < 6.0    # tip of a hyperactivated tail: ~5 um
+        if prev_d is not None:
+            assert np.linalg.norm((d - prev_d)[:, 1], axis=-1).max() < 1.2
+        prev, prev_d = sim._pts.copy(), d
+
+    fine, coarse = create_sim(seed=5), create_sim(seed=5)
+    for _ in range(100):
+        fine.step(0.1)
+    for _ in range(10):
+        coarse.step(1.0)
+    gap = np.column_stack([fine._head_x - coarse._head_x, fine._head_y - coarse._head_y])
+    assert np.hypot(*_unwrap(fine, gap).T).max() < 1.0
+
+
+def test_swimmer_pushes_and_dents_a_leukocyte():
+    """A head never swims through a round cell: it presses, dents it and shoves it aside."""
+    sim = create_sim(seed=11)
+    swimmer = int(np.flatnonzero(
+        (sim._subpop == SUBPOP_PROGRESSIVE) & (sim._S[:, ph.SATT] == ph.FREE)
+        & (sim._P[:, ph.PNK] == 0.0) & (sim._P[:, ph.PFL] == 0.0))[0])
+    cell = int(np.flatnonzero(sim._bodies[:, ph.BKIND] == ph.BODY_ROUND_CELL)[0])
+    # Clear the stage.
+    far = np.hypot(sim._head_x - 336.0, sim._head_y - 336.0) < 120.0
+    sim._head_x[far] = (sim._head_x[far] + 300.0) % sim._period
+    near = np.hypot(sim._bodies[:, 0] - 336.0, sim._bodies[:, 1] - 336.0) < 120.0
+    sim._bodies[near, 0] = (sim._bodies[near, 0] + 300.0) % sim._period
+    sim._bodies[cell, :3] = 336.0, 336.0, 0.0
+    sim._S[swimmer, [ph.SX, ph.SY, ph.SZ, ph.SPI, ph.STH]] = 318.0, 335.5, 0.0, 0.0, 0.0
+    sim._P[swimmer, ph.PZP] = 0.0
+    sim._bend[:] = 0.0
+    sim._recompute_lab_tails()
+    start = sim._bodies[cell, :2].copy()
+    dent, closest = 0.0, 1e9
+    for _ in range(160):
+        sim.step(0.05)
+        dent = max(dent, float(sim._dent[cell].max()))
+        closest = min(closest, float(np.linalg.norm(sim._pts[swimmer, 1] - sim._bodies[cell, :3])))
+    assert closest > 0.8 * sim._bodies[cell, ph.BR]
+    assert dent > 0.1
+    assert np.hypot(*(sim._bodies[cell, :2] - start)) > 0.5
+
+
+def test_ground_truth_points_at_the_heads_in_the_image():
+    """Reported pixel positions sit on bright heads, also after the stage moved far away."""
+    sim = create_sim(seed=2)
+    sim.current_objectiv, sim.mode = 20, 1
+    for offset in ((0.0, 0.0), (-900.0, 430.0)):
+        sim.camera_offset = np.array(offset)
+        img = cv2.GaussianBlur(sim.snap_frame(exposure=100.0).astype(np.float32), (5, 5), 1.0)
+        state = sim.get_motility_state()
+        px = np.array(state["pixel_positions"])
+        good = np.array(state["in_view"]) & (np.abs(sim._head_z) < 3.0)
+        inner = np.all((px > 8) & (px < 504), axis=1) & good
+        assert inner.sum() >= 3
+        at = np.round(px[inner]).astype(int)
+        assert np.mean(img[at[:, 1], at[:, 0]] > 30.0) > 0.9
+
+
+def test_rendering_does_not_advance_the_sample():
+    a, b = create_sim(seed=6), create_sim(seed=6)
+    for _ in range(5):
+        a.snap_frame(exposure=50.0)
+        a.step(0.5)
+        b.step(0.5)
+    assert np.array_equal(a._S, b._S) and np.array_equal(a._particles, b._particles)
 
 
 def test_modular_rig_optics_and_negative_phase_defaults():
@@ -357,14 +429,14 @@ def test_modular_rig_optics_and_negative_phase_defaults():
         rig.mount(sim, realtime=False)
         rig.core.setState("Objective", 1)
         bf = rig.snap_channel("Brightfield", exposure=50.0)
-        ph = rig.snap_channel("Phase", exposure=50.0)
+        phase = rig.snap_channel("Phase", exposure=50.0)
         dic = rig.snap_channel("DIC", exposure=50.0)
         df = rig.snap_channel("Darkfield", exposure=50.0)
         ep = rig.snap_channel("DAPI", exposure=80.0)
 
         assert float(bf.mean()) > float(df.mean()) + 40.0
-        assert float(np.mean(np.abs(bf.astype(np.float32) - ph.astype(np.float32)))) > 8.0
-        assert float(np.mean(np.abs(ph.astype(np.float32) - dic.astype(np.float32)))) > 5.0
+        assert float(np.mean(np.abs(bf.astype(np.float32) - phase.astype(np.float32)))) > 8.0
+        assert float(np.mean(np.abs(phase.astype(np.float32) - dic.astype(np.float32)))) > 5.0
         assert float(ep.max()) >= 80.0
     finally:
         rig.close()

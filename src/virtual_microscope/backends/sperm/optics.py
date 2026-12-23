@@ -128,6 +128,8 @@ def _build(kind: str, objective: int, scale: float) -> KernelSet:
 
     if kind == "phase":
         transfer = _phase_transfer(na, lam, freqs, zs)
+        # The lamp is not monochromatic and the ring has a soft edge: fringes wash out with depth.
+        transfer = transfer * np.exp(-2.0 * (np.pi * np.outer(0.11 * na * np.abs(zs), freqs)) ** 2)
     elif kind == "fluo":
         # Incoherent OTF from the defocused pupil: PSF on a fine radial grid, then Hankel transform.
         rho = (np.arange(96) + 0.5) / 96.0 * na
