@@ -488,54 +488,39 @@ def movie_yeast(seed: int = 0) -> list[np.ndarray]:
 # ── 13. zebrafish ────────────────────────────────────────────────────────────
 
 def movie_zebrafish(seed: int = 0) -> list[np.ndarray]:
-    """48 hpf zebrafish embryo: live beating myl7:mCherry heart + flk1:GFP vessels + flowing RBCs."""
+    """20x living larva: beating heart, streaming blood and gulping jaw, then the same beats in fluorescence."""
     from virtual_microscope.backends.zebrafish import create_sim
 
-    sim = create_sim(n_rbc=35, cardiac_freq=2.5, seed=seed, internal_scale=2)
+    sim = create_sim(seed=seed)
+    sim.current_objectiv = 20
     sim.focal_plane = 0.0
 
     n_frames = 96
-    dt_s = 0.04  # 3.84 s total -> ~9.6 crisp systole/diastole heartbeats @ 2.5 Hz (10 frames/beat)
+    dt_s = 0.04  # 25 fps of biology shown at 20 fps: ten pictures per heartbeat
     frames: list[np.ndarray] = []
-
     for i in range(n_frames):
-        # Gentle pan from head/heart across trunk vasculature while keeping beating heart framed
-        pan_t = smoothstep(8.0, 88.0, float(i))
-        sim.camera_offset = np.array([42.0 + 74.0 * pan_t, 0.0], dtype=float)
+        # Stage drifts from the head towards the trunk vessels
+        pan = smoothstep(30.0, 95.0, float(i))
+        sim.camera_offset = np.array([-32.0 + 46.0 * pan, 14.0 - 10.0 * pan], dtype=float)
 
-        # Channel choreography:
-        #   0..22: pure translucent brightfield (anatomy + beating heart + flowing RBCs)
-        #  22..40: smooth fade into BF + fluorescence overlay
-        #  40..58: smooth fade into pure glowing flk1:GFP + myl7:mCherry fluorescence
-        #  58..95: pure multicolor fluorescence with ongoing heartbeats & RBC flow
-        fluo_in = smoothstep(22.0, 40.0, float(i))
-        bf_out = smoothstep(42.0, 58.0, float(i))
-        bf_weight = 1.0 - bf_out
-
-        bf_rgb = None
-        if bf_weight > 0.0:
-            bf_raw = snap_mode(sim, mode=0, exposure=50.0)
-            bf_rgb = to_rgb_gray(bf_raw)
-
+        # Brightfield alone, then labels over it, then labels alone
+        fluo_in = smoothstep(36.0, 54.0, float(i))
+        bf_weight = 1.0 - smoothstep(60.0, 76.0, float(i))
+        bf_rgb = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0)) if bf_weight > 0.0 else None
         fluo_rgb = None
         if fluo_in > 0.0:
-            gfp_raw = snap_mode(sim, mode=1, exposure=60.0)
-            mch_raw = snap_mode(sim, mode=2, exposure=60.0)
-            # Threshold low-level yolk autofluorescence during BF+GFP overlay so golden yolk stays pure amber
+            # the faint glow of the yolk is held back while the brightfield picture is still there
             gfp_lo = 28.0 * bf_weight + 4.0 * (1.0 - bf_weight)
-            gfp_rgb = _lut_fixed(gfp_raw, (24.0, 255.0, 42.0), lo=gfp_lo, hi=250.0, gamma=0.90)
-            mch_rgb = _lut_fixed(mch_raw, (255.0, 34.0, 72.0), lo=0.0, hi=250.0, gamma=0.88)
+            gfp_rgb = _lut_fixed(snap_mode(sim, mode=1, exposure=60.0), (40.0, 255.0, 70.0), lo=gfp_lo, hi=225.0, gamma=1.30)
+            mch_rgb = _lut_fixed(snap_mode(sim, mode=2, exposure=60.0), (255.0, 34.0, 72.0), lo=0.0, hi=250.0, gamma=0.88)
             fluo_rgb = screen_merge(gfp_rgb, mch_rgb)
 
-        if fluo_in <= 0.0:
+        if fluo_rgb is None:
             frame = bf_rgb
-        elif bf_weight <= 0.0:
+        elif bf_rgb is None:
             frame = fluo_rgb
         else:
-            # Blend smoothly from pure BF -> dimmed BF + glowing fluo -> pure fluo
-            bf_scale = bf_weight * (1.0 - 0.30 * fluo_in)
-            frame = overlay_fluo_on_bf(bf_rgb, fluo_rgb, bf_weight=bf_scale, fluo_weight=fluo_in)
-
+            frame = overlay_fluo_on_bf(bf_rgb, fluo_rgb, bf_weight=bf_weight * (1.0 - 0.30 * fluo_in), fluo_weight=fluo_in)
         frames.append(frame)
         sim.step(dt=dt_s)
 
