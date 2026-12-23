@@ -346,16 +346,25 @@ class PlantCellSim(SimBase):
 
         r = self._map_res
         mx, my = (gx + _PAD) * r - 0.5, (gy + _PAD) * r - 0.5
-        interp = cv2.INTER_CUBIC if v.scale / k > r else cv2.INTER_LINEAR
         sdf_map, lam_map, _, tone_map = self._maps[layer]
-        rep = cv2.BORDER_REPLICATE
-        sdf = cv2.remap(sdf_map, mx, my, interp, borderMode=rep)
-        lam2 = cv2.remap(lam_map, mx, my, interp, borderMode=rep)
-        lo = cv2.remap(self._tile_slow, gx - 0.5, gy - 0.5, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
-        hi = cv2.remap(self._tile_fine, gx * 2.0, gy * 2.0, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+        rep, wrap = cv2.BORDER_REPLICATE, cv2.BORDER_WRAP
+        lo = cv2.remap(self._tile_slow, gx - 0.5, gy - 0.5, cv2.INTER_LINEAR, borderMode=wrap)
         # Walls lean: their upper edge is displaced against the focal plane
         lean_x = 1.5 * r * (1.0 if layer == 0 else -0.6)
-        lean = cv2.remap(sdf_map, mx + lean_x * (1.0 + 0.5 * lo), my - 0.7 * lean_x, interp, borderMode=rep)
+        if v.scale / k > r:
+            # Zoomed in beyond the resolution of the maps
+            step = k / v.scale
+            x0, y0 = v.x0 + (0.5 - pad) * step, v.y0 + (0.5 - pad) * step
+            at = ((x0 + _PAD) * r - 0.5, (y0 + _PAD) * r - 0.5, step * r, h, w)
+            sdf, lam2 = optics.enlarge(sdf_map, *at), optics.enlarge(lam_map, *at)
+            hi = optics.enlarge(self._tile_fine, x0 * 2.0, y0 * 2.0, step * 2.0, h, w, True)
+            way = cv2.INTER_CUBIC
+        else:
+            sdf = cv2.remap(sdf_map, mx, my, cv2.INTER_LINEAR, borderMode=rep)
+            lam2 = cv2.remap(lam_map, mx, my, cv2.INTER_LINEAR, borderMode=rep)
+            hi = cv2.remap(self._tile_fine, gx * 2.0, gy * 2.0, cv2.INTER_LINEAR, borderMode=wrap)
+            way = cv2.INTER_LINEAR
+        lean = cv2.remap(sdf_map, mx + lean_x * (1.0 + 0.5 * lo), my - 0.7 * lean_x, way, borderMode=rep)
         if what == "log":
             tone = cv2.remap(tone_map, mx, my, cv2.INTER_NEAREST, borderMode=rep)
             out = np.empty((h, w, 3), dtype=np.float32)

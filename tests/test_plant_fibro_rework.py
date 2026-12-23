@@ -291,6 +291,37 @@ class TestPlantCellLivingLeaf:
             sim.step(1.0)
         assert (sim.get_label_mask("protoplasts") > 0).sum() < 0.68 * (sim.get_label_mask("cells") > 0).sum()
 
+    def test_zoomed_in_walls_show_no_map_pixels(self):
+        from virtual_microscope.backends.plant_cell import optics
+
+        # Slopes and parabolas come out exact, also between the samples of the map
+        y, x = np.mgrid[0:40, 0:40].astype(np.float32)
+        big = optics.enlarge(0.7 * x - 0.4 * y + 0.03 * x * x, 5.0, 6.0, 0.125, 200, 180)
+        yy, xx = np.mgrid[0:200, 0:180] * 0.125 + np.array([6.0, 5.0])[:, None, None]
+        np.testing.assert_allclose(big, 0.7 * xx - 0.4 * yy + 0.03 * xx * xx, atol=1e-3)
+        # Periodic noise tiles go on over their edge
+        tile = np.random.default_rng(0).normal(size=(16, 16)).astype(np.float32)
+        np.testing.assert_allclose(
+            optics.enlarge(tile, -4.0, 13.0, 0.25, 30, 30, True), optics.enlarge(tile, 12.0, -3.0, 0.25, 30, 30, True),
+            atol=1e-5)
+
+        # At 100x a map pixel covers 4 x 4 camera pixels: no pattern may repeat with it
+        # (a plain cubic filter reaches 2.2 to 3.7 here, a clean picture about 1)
+        for seed in (0, 3):
+            sim = create_plant_sim(seed=seed)
+            sim.current_objectiv = 100
+            sim.camera_offset = np.array([-150.0, -90.0])
+            view = sim._view()
+            assert view.scale == pytest.approx(4 * sim._map_res)
+            wall = sim._wall_field(view, 0, "log")[..., 1]
+            for picture in (wall, wall.T):
+                n = len(picture) // 4 * 4
+                slope = np.gradient(picture[:n], axis=0) * np.hanning(n)[:, None]
+                power = (np.abs(np.fft.rfft(slope, axis=0)) ** 2).mean(axis=1)
+                k = n // 4
+                around = np.median(np.r_[power[k - 14:k - 3], power[k + 4:k + 15]])
+                assert power[k - 1:k + 2].max() < 1.6 * around
+
     def test_rendering_does_not_advance_the_leaf(self):
         a, b = create_plant_sim(seed=9), create_plant_sim(seed=9)
         for _ in range(6):

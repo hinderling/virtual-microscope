@@ -326,6 +326,51 @@ def splat_lines(out, scale, x0, y0, a, b, amp_a, amp_b, sigma):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
+def _taps(first, step, n, size, wrap):
+    """Catmull-Rom weights and source samples for ``n`` positions ``first + i * step``."""
+    at, wt = np.empty((n, 4), np.int64), np.empty((n, 4), np.float32)
+    for i in range(n):
+        p = first + i * step
+        j = math.floor(p)
+        f = p - j
+        wt[i, 0] = ((-0.5 * f + 1.0) * f - 0.5) * f
+        wt[i, 1] = (1.5 * f - 2.5) * f * f + 1.0
+        wt[i, 2] = ((-1.5 * f + 2.0) * f + 0.5) * f
+        wt[i, 3] = (0.5 * f - 0.5) * f * f
+        for k in range(4):
+            q = j - 1 + k
+            at[i, k] = q % size if wrap else min(max(q, 0), size - 1)
+    return at, wt
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def enlarge(src, x0, y0, step, h, w, wrap=False):
+    """Smoothly enlarged part of a map: ``out[i, j] = src(y0 + i * step, x0 + j * step)``.
+
+    Unlike the cubic filter of OpenCV this one keeps straight slopes straight.
+    The shading of the walls follows the slope of the distance map, where the
+    ripples of the other filter show up as a grid of map pixels.
+    """
+    ax, wx = _taps(x0, step, w, src.shape[1], wrap)
+    ay, wy = _taps(y0, step, h, src.shape[0], wrap)
+    out = np.empty((h, w), np.float32)
+    rows = np.empty((4, w), np.float32)
+    held = np.full(4, -1, np.int64)                    # source rows already enlarged sideways
+    for i in range(h):
+        for k in range(4):
+            r = ay[i, k]
+            if held[r & 3] != r:
+                held[r & 3] = r
+                for j in range(w):
+                    rows[r & 3, j] = (wx[j, 0] * src[r, ax[j, 0]] + wx[j, 1] * src[r, ax[j, 1]]
+                                      + wx[j, 2] * src[r, ax[j, 2]] + wx[j, 3] * src[r, ax[j, 3]])
+        a, b, c, d = rows[ay[i, 0] & 3], rows[ay[i, 1] & 3], rows[ay[i, 2] & 3], rows[ay[i, 3] & 3]
+        for j in range(w):
+            out[i, j] = wy[i, 0] * a[j] + wy[i, 1] * b[j] + wy[i, 2] * c[j] + wy[i, 3] * d[j]
+    return out
+
+
+@njit(cache=True, nogil=True, fastmath=True)
 def shade_walls(out, sdf, lean, lam2, lo, hi, gain, scale, sig, wall_tint, cell_tint, strength, gas_depth):
     """Log-transmission of one sheet of cell walls and the empty cells between.
 
