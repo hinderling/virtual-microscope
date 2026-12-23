@@ -377,7 +377,12 @@ class Dish:
         gx, gy = np.gradient(z, axis=1) * S, np.gradient(z, axis=0) * S
         if drops:                                                # droplets are lenses: bright on the far side
             lens = np.clip(gx * self.key[0] + gy * self.key[1], -0.5, 0.5) * (body > 0)
-            img *= 1.0 + 0.55 * lens[..., None] - 0.10 * (body > 0)[..., None]
+            img *= 1.0 + 0.34 * lens[..., None] - 0.05 * (body > 0)[..., None]
+            for x, y, rad, *_ in self.droplets:                  # ... with the lamp mirrored on the near side
+                x0, x1, y0, y1 = self._box(x, y, rad)
+                gl = np.hypot(self.X[y0:y1, x0:x1] - x - 0.45 * rad * self.key[0],
+                              self.Y[y0:y1, x0:x1] - y - 0.45 * rad * self.key[1])
+                img[y0:y1, x0:x1] += (105.0 * np.exp(-(gl / (0.16 * rad + 0.22)) ** 2))[..., None]
         # the wall towards the lamps throws a soft shadow and a wavy line of focused light on the agar
         lee = np.clip(np.cos(self.th - np.arctan2(self.key[1], self.key[0])), 0, 1)
         inset = R - r - 15.0 * lee + 1.6 * smooth_noise(rng, (n, n), 10, 0.6)
