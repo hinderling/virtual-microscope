@@ -79,7 +79,7 @@ def distance_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         body = (d >= 2.1 + lean) & (d <= 3.35 + lean) & (z >= 0.9) & (z <= Z_DECK)
         body |= (d >= 2.1 + lean) & (z >= Z_DECK_LOW) & (z <= Z_DECK)
         skirt = (d >= 0.0) & (d <= 1.25) & (z <= 3.4)
-        skirt |= (d >= 0.0) & (d <= 3.2) & (z >= 2.3) & (z <= 3.4)
+        skirt |= (d >= 0.0) & (d <= 5.4) & (z >= 2.3) & (z <= 3.4)
         # d = 0 is the outline: shift by half a millimetre so the outside is in the table
         _TABLES = (well, _signed_distance(body, 0.14), _signed_distance(_shift(skirt), 0.12))
     return _TABLES
@@ -121,7 +121,8 @@ def _lookup(tab, a, z):
     s = (tab[i, j] * (1 - fu) + tab[i + 1, j] * fu) * (1 - fv) + (
         tab[i, j + 1] * (1 - fu) + tab[i + 1, j + 1] * fu
     ) * fv
-    return s + extra
+    # beyond the table: a safe lower bound of the distance
+    return np.sqrt(s * s + extra * extra) if extra > 0.0 and s > 0.0 else s + extra
 
 
 @njit(cache=True, nogil=True, fastmath=True)
@@ -147,10 +148,10 @@ def _solid(x, y, z, tw, tb, ts):
         lx -= PITCH * (int(lx / PITCH) + 0.5)
         ly -= PITCH * (int(ly / PITCH) + 0.5)
         return _lookup(tw, np.sqrt(lx * lx + ly * ly), z)
-    return min(
-        _lookup(tb, _inset(x, y, 3.6, 9.0), z),
-        _lookup(ts, _inset(x, y, 3.2, 0.0) + _D0, z),
-    )
+    d_body = _inset(x, y, 3.6, 6.5)
+    # the skirt's ledge runs up to the body, also where the body has its cut corners
+    skirt = max(_lookup(ts, _inset(x, y, 3.2, 0.0) + _D0, z), d_body - 3.0)
+    return min(_lookup(tb, d_body, z), skirt)
 
 
 @njit(cache=True, nogil=True, fastmath=True)
@@ -286,7 +287,7 @@ def _trace(ox, oy, oz, dx, dy, dz, tw, tb, ts, surf, wet, n_liq, bump, ink, pad,
         if before > near:
             # aim just behind the surface; crossing it is detected below and located exactly
             closing = min(1.0, max(0.25, 1.1 * (before - near) / step))
-            step = min(near / closing, 1.2 if medium != PLASTIC else 0.7) + 0.004
+            step = min(near / closing, max(near, 1.2 if medium != PLASTIC else 0.7)) + 0.004
         else:
             # moving away from the nearest surface: nothing in the mould is thinner than 0.3 mm
             step = max(1.7 * near, 0.28)
@@ -594,7 +595,7 @@ def _bake_rows(
                     light = o[0]
                     a[0] += light
                 sq += light * light
-                if k == 1 and abs(light - last_w) < 0.02 and abs(o[1] - last_l) < 0.25:
+                if k == 1 and not opaque and abs(light - last_w) < 0.02 and abs(o[1] - last_l) < 0.25:
                     break
                 last_w, last_l = light, o[1]
             owner[i, j] = own
@@ -645,6 +646,55 @@ class View:
         return ((bx - p[3]) * p[0] + 0.5 * self.width, (by - p[4]) * p[0] + 0.5 * self.height)
 
 
+def _share_along_edges(view: View, acc, noisy):
+    """Smooth noisy pixels around the rims (along the circle) and along the sides of the plate."""
+    h, w = noisy.shape
+    k = view.px_per_mm
+    parts = (slice(0, 4), slice(4, 8))
+    # nothing better is known inside the wells and in the corners: share with all neighbours
+    out = np.concatenate([
+        acc[..., q] + (cv2.GaussianBlur(acc[..., q], (0, 0), 1.35) - acc[..., q]) * noisy[..., None]
+        for q in parts], axis=2)
+    # sides of the plate
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    x0, y0 = view.to_pixels(0.0, 0.0)
+    dx, dy = PLATE_W / 2 - np.abs(xx - x0) / k, PLATE_H / 2 - np.abs(yy - y0) / k
+    n = int(1.6 * k) | 1
+    for size, across, along in (((n, 1), dy, dx), ((1, n), dx, dy)):
+        weight = noisy * np.clip((4.3 - across) / 0.3, 0, 1) * np.clip((along - 6.5) / 3.0, 0, 1)
+        for part in parts:
+            soft = cv2.blur(acc[..., part], size)
+            out[..., part] += (soft - out[..., part]) * weight[..., None]
+    # rims of the wells: unroll every ring, average along it, roll it back
+    reach = 4.75 * k
+    size = (int(np.ceil(reach)), 128)
+    half = int(np.ceil(reach)) + 2
+    kernel = cv2.getGaussianKernel(17, 4.0).astype(np.float32)
+    grid = np.mgrid[-half : half + 1, -half : half + 1].astype(np.float32)
+    for r in range(8):
+        for c in range(12):
+            cx, cy = view.to_pixels((c - 5.5) * PITCH, (r - 3.5) * PITCH, Z_RIM)
+            ix, iy = int(round(cx)), int(round(cy))
+            if ix - half < 0 or iy - half < 0 or ix + half >= w or iy + half >= h:
+                continue
+            box = (slice(iy - half, iy + half + 1), slice(ix - half, ix + half + 1))
+            px, py = grid[1] + ix - cx, grid[0] + iy - cy
+            rho = np.hypot(px, py)
+            phi = np.mod(np.arctan2(py, px), 2 * np.pi) * size[1] / (2 * np.pi) + 16
+            ring = np.clip((rho / k - 3.30) / 0.15, 0, 1) * np.clip((4.65 - rho / k) / 0.15, 0, 1)
+            weight = (noisy[box] * ring)[..., None]
+            for part in parts:
+                patch = np.ascontiguousarray(acc[box][..., part])
+                polar = cv2.warpPolar(patch, size, (float(cx - ix + half), float(cy - iy + half)),
+                                      reach, cv2.WARP_POLAR_LINEAR | cv2.INTER_LINEAR)
+                polar = np.concatenate([polar[-16:], polar, polar[:16]])
+                polar = cv2.filter2D(polar, -1, kernel)
+                soft = cv2.remap(polar, (rho * size[0] / reach).astype(np.float32),
+                                 phi.astype(np.float32), cv2.INTER_LINEAR)
+                out[box][..., part] += (soft - out[box][..., part]) * weight
+    return out
+
+
 def bake(view: View, surf, wet, n_liq, bump, ink, pad, lamps, *, opaque=False, albedo=0.0,
          spp=6, only_wells=False):
     """Trace the whole frame. Returns (layer, transmission of ink on the plate, owning well).
@@ -674,18 +724,15 @@ def bake(view: View, surf, wet, n_liq, bump, ink, pad, lamps, *, opaque=False, a
     with ThreadPoolExecutor(workers) as pool:
         list(pool.map(rows, starts))
 
+    # Rims and walls act as tiny lenses that a few rays per pixel cannot resolve.  Along a rim or
+    # an edge the picture hardly changes, so noisy pixels share their rays along that direction.
+    noisy = np.clip(cv2.GaussianBlur(rough, (0, 0), 1.5) / 0.05, 0.0, 1.0)
+    acc = _share_along_edges(view, acc, noisy)
+
     # The lens and sensor soften the picture by a fraction of a pixel.  Blurring the light sums
-    # (not their ratios) does exactly that.  Rims and walls act as tiny lenses that a few rays per
-    # pixel cannot resolve: where the rays of a pixel disagree, more of the neighbourhood is shared.
-    noisy = cv2.GaussianBlur(rough, (0, 0), 1.2)[..., None]
-    noisy = np.clip(noisy / 0.10, 0.0, 1.0)
-
-    def soften(img):
-        fine = cv2.GaussianBlur(img, (0, 0), view.softness)
-        coarse = cv2.GaussianBlur(img, (0, 0), 2.1 * view.softness)
-        return fine + (coarse - fine) * noisy
-
-    acc = np.concatenate([soften(acc[..., :4]), soften(acc[..., 4:])], axis=2)
+    # (not their ratios) does exactly that.
+    acc = np.concatenate([cv2.GaussianBlur(a, (0, 0), view.softness)
+                          for a in (acc[..., :4], acc[..., 4:])], axis=2)
     rgb = cv2.GaussianBlur(rgb, (0, 0), view.softness)
     lit = np.maximum(acc[..., 1], 1e-4)
     for k in (2, 4, 5) if opaque else (2, 4, 5, 6, 7):

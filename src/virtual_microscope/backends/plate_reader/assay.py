@@ -210,7 +210,7 @@ def _stir(m, tmp, chem, blob, rate_chem, rate_blob, jet_age, par, t, dt):
                 ) * fy
                 v += dt * (rc * (chem[w, i, j] - v) + rb * (blob[w, i, j] - v))
                 # sinking cool threads keep a trace of unevenness alive
-                v += dt * 0.05 * np.sin(1.1 * pair + 0.5 * quad + p[4]) - dt * 0.12 * (v - 1.0)
+                v += dt * 0.03 * np.sin(1.1 * pair + 0.5 * quad + p[4]) - dt * 0.25 * (v - 1.0)
                 if v < 0.02:
                     v = 0.02
                 tmp[i, j] = v
@@ -250,7 +250,7 @@ class Stirring:
         blob = np.exp(-d2 / (2 * 0.75**2)) + 0.04
         self._blob = self._mean_one(blob, inside)
         if self.crystals is not None:
-            chem = self.crystals + 0.05
+            chem = self.crystals**2 + 0.02
         else:
             # enzyme sits on the walls and unevenly on the floor
             u2 = (x * x + y * y) / 3.35**2

@@ -30,7 +30,7 @@ LN10 = 2.302585
 WELL_AREA = np.pi * (0.5 * (optics.R_FLOOR + optics.R_TOP)) ** 2
 WELL_X = np.tile((np.arange(N_COLS) - 5.5) * optics.PITCH, N_ROWS)
 WELL_Y = np.repeat((np.arange(N_ROWS) - 3.5) * optics.PITCH, N_COLS)
-DETAIL = 72                      # texture samples across a well floor
+DETAIL = 90                      # texture samples across a well floor
 _BUMP_PX = 12.0                  # samples per mm of the plate surface maps
 _PAD_PX = 5.0                    # samples per mm of the light pad (240 x 180 mm)
 
@@ -262,11 +262,23 @@ def crystal_field(seed: int) -> np.ndarray:
     big = rng.normal(0, 1, (n, 7, 7)).astype(np.float32)
     mid = rng.normal(0, 1, (n, 26, 26)).astype(np.float32)
     fine = rng.normal(0, 1, (n, DETAIL, DETAIL)).astype(np.float32)
+    needles = np.zeros((4, DETAIL * 2, DETAIL * 2), np.float32)
+    for img in needles:                      # crystals grow as fine needles in little fans
+        for _ in range(420):
+            c, a = rng.uniform(0, 2 * DETAIL, 2), rng.uniform(0, np.pi)
+            for _ in range(3):
+                q, l = a + rng.normal(0, 0.4), rng.uniform(2, 6)
+                _stroke(img, [c, c + l * np.array([np.cos(q), np.sin(q)])],
+                        float(rng.uniform(0.4, 1.0)), 1)
     swirl = rng.uniform(0, 6.28, n)
     for w in range(n):
         f = 0.55 * cv2.resize(big[w], (DETAIL, DETAIL), interpolation=cv2.INTER_CUBIC)
         f += 0.55 * cv2.resize(mid[w], (DETAIL, DETAIL), interpolation=cv2.INTER_CUBIC)
-        f += 0.75 * fine[w]
+        # every well shows another piece of the needle field
+        o = rng.integers(0, DETAIL, 2)
+        part = needles[w % 4][o[0] : o[0] + DETAIL, o[1] : o[1] + DETAIL]
+        part = part[:: 1 if w % 3 else -1, :: 1 if w % 2 else -1]
+        f += 1.9 * (part - 0.3) + 0.9 * cv2.GaussianBlur(fine[w], (0, 0), 0.8)
         # shaking on the way to the reader swept cells to one side and to the rim
         f += 0.7 * u**3 + 0.35 * (x * np.cos(swirl[w]) + y * np.sin(swirl[w])) / 3.2
         out[w] = f
@@ -286,10 +298,10 @@ def debris_field(seed: int, contaminated) -> np.ndarray:
             c = (int(16 * (DETAIL / 2 + r * k * np.cos(a))), int(16 * (DETAIL / 2 + r * k * np.sin(a))))
             cv2.circle(img, c, int(16 * rng.uniform(0.4, 1.0)), float(rng.uniform(0.2, 0.7)), -1,
                        cv2.LINE_AA, 4)
-        if w in contaminated or rng.random() < 0.04:
-            pts = _curve(rng, DETAIL / 2 + rng.uniform(-14, 14, 2), rng.uniform(2.5, 5) * k, 1.8)
-            _stroke(img, pts, float(rng.uniform(0.4, 0.8)), 1)
-        out[w] = LN10 * cv2.GaussianBlur(img, (0, 0), 0.6)
+        if w in contaminated or rng.random() < 0.025:
+            pts = _curve(rng, DETAIL / 2 + rng.uniform(-16, 16, 2), rng.uniform(1.5, 4.5) * k, 0.7)
+            _stroke(img, pts, float(rng.uniform(0.3, 0.7)), 1)
+        out[w] = LN10 * cv2.GaussianBlur(img, (0, 0), 0.75)
     return out
 
 
@@ -343,7 +355,7 @@ def _relight(layers, own, ink, state, pattern, crystals, debris, ka, kb, light, 
             c = rel * s[7] * conv * (1.0 + s[8] * (m - 1.0))
             solid = 0.0
             if s[9] > 0.002:
-                t = (s[9] - _tex(crystals, w, p[6], p[7])) * 6.0
+                t = (s[9] - _tex(crystals, w, p[6], p[7])) * 4.0
                 if t > 0.0:
                     solid = min(t, 1.0) * s[10]
             if s[11] > 0.0:
@@ -385,7 +397,9 @@ def _glow(layers, own, state, pattern, debris, colour, ambient, lamp, wall, out,
                 if s[5] < 0.9995:
                     conv = (1.0 - np.exp(m * np.log(1.0 - s[5]))) / (s[5] + 1e-6)
                 grey = np.exp(-0.9 * _tex(debris, w, p[4], p[5])) if s[11] > 0.0 else 1.0
-                e += fw * p[1] * grey * (0.25 + 0.75 * p[2] * s[1 + l0 + q]) * (
+                # the lamp comes in from one side and the curved surface gathers its light
+                side = 1.0 + 0.045 * (0.8 * p[4] - 0.6 * p[5]) + 0.012 * (p[4] * p[4] + p[5] * p[5])
+                e += fw * p[1] * grey * (0.25 + 0.75 * p[2] * s[1 + l0 + q]) * side * (
                     1.0 + s[8] * (conv - 1.0))
             e += fw * p[6] * wall
         e *= s[7]
@@ -460,8 +474,11 @@ def _cover(lin, cover, body, sx, sy, dim):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def _bubble(lin, x, y, r, ppmm, strength, lamp):
-    """One bubble on the surface: a thin dome in a collar of climbing liquid."""
+def _bubble(lin, x, y, r, rim_x, rim_y, rim_r, strength, lamp):
+    """One bubble on the surface: a thin dome in a collar of climbing liquid.
+
+    The rim of the well (a circle in the picture) hides what lies behind it.
+    """
     h, w = lin.shape[:2]
     m = 1.5 * r + 1.5
     soft = 0.55 / r
@@ -472,14 +489,18 @@ def _bubble(lin, x, y, r, ppmm, strength, lamp):
             d = np.sqrt(dx * dx + dy * dy)
             if d > 1.0 + 1.5 / r + 0.5:
                 continue
+            free = rim_r - np.sqrt((j + 0.5 - rim_x) ** 2 + (i + 0.5 - rim_y) ** 2)
+            if free <= 0.0:
+                continue
+            seen = strength * min(1.0, 0.6 * free)
             ring = np.exp(-(((d - 0.93) / (0.085 + soft)) ** 2)) * 0.085 / (0.085 + soft) * 1.5
             collar = np.exp(-(((d - 1.13) / (0.12 + soft)) ** 2)) * 0.12 / (0.12 + soft)
             inner = np.exp(-(((d - 0.74) / (0.10 + soft)) ** 2)) * 0.10 / (0.10 + soft)
-            t = 1.0 - strength * min(0.85, 0.80 * ring + 0.26 * collar) + strength * 0.13 * inner
+            t = 1.0 - seen * min(0.85, 0.80 * ring + 0.26 * collar) + seen * 0.13 * inner
             # the dome mirrors the lamp once outside and, upside down, once inside
             g1 = np.exp(-(((dx - 0.46) ** 2 + (dy + 0.44) ** 2) / (0.016 + soft * soft)))
             g2 = np.exp(-(((dx + 0.50) ** 2 + (dy - 0.47) ** 2) / (0.010 + soft * soft)))
-            a = strength * lamp * (g1 * 0.016 / (0.016 + soft * soft)
+            a = seen * lamp * (g1 * 0.016 / (0.016 + soft * soft)
                                    + 0.45 * g2 * 0.010 / (0.010 + soft * soft))
             for c in range(3):
                 lin[i, j, c] = lin[i, j, c] * t + a
@@ -608,7 +629,7 @@ class PlateCamera:
             layer, rgb, own = optics.bake(
                 self.view, surf, np.ones(N_WELLS, np.uint8), p.refraction, relief, ink, pad, lamps,
                 opaque=not clear, albedo={"clear": 0.0, "black": 0.045, "white": 0.82}[p.plate],
-                spp=8 if last else 4, only_wells=not last,
+                spp=6 if last else 3, only_wells=not last,
             )
             layers.append(layer)
             owners.append(own)
@@ -651,7 +672,7 @@ class PlateCamera:
             self._tone, self._spread = _tone_curve(0.10, 0.55, 0.085)
         else:
             white = p.plate == "white"
-            self._ambient = np.array([0.9, 1.0, 1.15]) * (0.011 if white else 0.16)
+            self._ambient = np.array([0.9, 1.0, 1.15]) * (0.007 if white else 0.16)
             self._lamp = np.array([0.9, 1.0, 1.1]) * (0.006 if white else 0.05)
             still = base[..., :1] * self._ambient + base[..., 3:4] * self._lamp
             self._tone, self._spread = _tone_curve(0.0, 1.5, 0.11)
@@ -688,13 +709,15 @@ class PlateCamera:
         for k in range(n_lv):
             t[:, 1 + k] = 1.0 / depth[k]
         od = np.maximum(s.od.ravel(), 0.0)
-        made = s.reaction.ravel()
+        made = s.reaction.ravel().copy()
+        made[list(self._unfilled)] = 0.0
         stop = s.stopped.ravel()
         name = p.note
         if n_lv == 3:      # ELISA: blue until the acid comes, then yellow
             t[:, 4] = 0.55 * od * made
             t[:, 5] = np.clip(stop, 0, 1)
-            t[:, 6] = np.clip(1 - 5 * stop, 0, 1)
+            # until the acid comes the streaks are blue dye, afterwards they are acid
+            t[:, 6] = np.exp(-np.maximum(self.course.since(s.time, 1).ravel(), 0.0) / 0.12)
             t[:, 7] = od * made
         elif p.before_od > 0.3:   # Bradford: the brown dye itself turns blue
             bound = np.minimum(od / 1.75, 0.97)
@@ -705,7 +728,7 @@ class PlateCamera:
             t[:, 4] = p.before_od * (1 - np.clip(t[:, 0], 0, 1))
             t[:, 5] = np.clip(made, 0, 1)
             t[:, 7] = od
-        t[:, 8] = 0.45 * t[:, 5] ** 4
+        t[:, 8] = 0.35 * t[:, 5] ** 4
         if name == "MTT":
             # living cells made the crystals: many where the finished well is dark
             t[:, 9] = np.clip(0.30 + 0.33 * od, 0, 0.95) * (od > 0.02) * np.clip(1 - 1.06 * made, 0, 1)
@@ -777,8 +800,9 @@ class PlateCamera:
             z = [optics.surface_height(x, y, self.surfaces[i][w]) for i in (k, k + 1)]
             z = z[0] + (z[1] - z[0]) * (lv - k)
             px, py = self.view.to_pixels(WELL_X[w] + x, WELL_Y[w] + y, z)
-            _bubble(self._lin, float(px), float(py), r * self.view.px_per_mm, self.view.px_per_mm,
-                    vis, lamp)
+            rx, ry = self.view.to_pixels(WELL_X[w], WELL_Y[w], optics.Z_RIM)
+            _bubble(self._lin, float(px), float(py), r * self.view.px_per_mm, float(rx), float(ry),
+                    (optics.R_TOP + 0.05) * self.view.px_per_mm, vis, lamp)
 
     def _draw_dispenser(self, x_mm):
         """The eight-channel head passes between camera and plate, out of focus and dark."""
