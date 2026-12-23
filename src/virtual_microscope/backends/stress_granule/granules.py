@@ -146,16 +146,18 @@ def advance_granules(g, nuc, geo, inside, ox, oy, dnuc, dcent, stress, sens, poo
             e, ex, ey = sample_grad(inside[c], (o[G_X] - ox[c]) / GRID, (o[G_Y] - oy[c]) / GRID)
             need = 0.55 + 0.12 * min(r, 2.0)
             if e < need:
+                # Motors do not carry it through the membrane: it slides along or is pushed back
                 q = math.hypot(ex, ey) + 1e-4
-                f = 2.6 * (need - e)
+                f = 4.0 * (need - e) - min((vx * ex + vy * ey) / q, 0.0) * step01((need - e) / 0.15)
                 vx += f * ex / q
                 vy += f * ey / q
             # The nucleus is stiffer than a droplet: the granule is held off and flattens against it
             gap, ux, uy = nucleus_gap(nuc[c], o[G_X], o[G_Y], 0.0)
             press = 0.92 * r + 0.25 - gap
             if press > 0.0:
-                vx += 0.8 * press * ux
-                vy += 0.8 * press * uy
+                f = 0.8 * press - min(vx * ux + vy * uy, 0.0) * step01(press / 0.4)
+                vx += f * ux
+                vy += f * uy
                 f = h * 0.22 * min(press / r, 0.6)
                 o[G_C2] -= f * (ux * ux - uy * uy)
                 o[G_S2] -= f * 2.0 * ux * uy

@@ -112,7 +112,7 @@ def test_granules_stay_in_the_cytoplasm(stressed):
     c = stressed.culture
     for q in stressed.get_granules():
         i, x, y = q["cell"], q["x"], q["y"]
-        assert nucleus_gap(c.nuc[i], x, y, 0.0)[0] > -1.0           # it may lie on the slope of the nucleus
+        assert nucleus_gap(c.nuc[i], x, y, 0.0)[0] > -0.6           # it may lie on the slope of the nucleus
         assert cv2.pointPolygonTest(c.P[i].astype(np.float32), (x, y), True) > -0.5
 
 
