@@ -142,6 +142,18 @@ def test_ground_truth_matches_the_picture_and_band_volume_measures_amount():
     assert np.corrcoef(volume, amount)[0, 1] > 0.93
 
 
+def test_ladder_carryover_is_faint_and_reported():
+    found = 0
+    for seed in range(6):
+        sim = _quiet(seed=seed, experiment="pcr", migration_progress=1.0)
+        gt = sim.get_ground_truth()
+        for lane, fraction in gt["ladder_carryover"].items():
+            assert not gt["conditions"][lane]["is_ladder"]
+            assert 0.0 < fraction < 0.05
+            found += 1
+    assert found > 0
+
+
 def test_lower_exposure_recovers_saturated_bands():
     sim = _quiet(seed=1, migration_progress=1.0)
     assert (sim.snap_frame(exposure=60)[..., 0] == 255).sum() > 50

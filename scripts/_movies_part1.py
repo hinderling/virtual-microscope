@@ -757,7 +757,7 @@ def movie_gel_doc(seed: int = 0) -> list[np.ndarray]:
     # (sim, seconds per frame, frames); neighbours overlap by a short cross-fade
     fade = 5
     clips = []
-    for sim, dt, n in ((dna, 1.4, 54), (blot, 0.9, 22), (protein, 1.9, 36)):
+    for sim, dt, n in ((dna, 1.4, 54), (blot, 0.9, 22), (protein, 2.6, 36)):
         if sim is blot:
             sim.start_electrophoresis()  # fresh substrate: starts dark
             sim.step(1.5)

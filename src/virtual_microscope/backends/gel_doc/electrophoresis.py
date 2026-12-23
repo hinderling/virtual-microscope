@@ -202,11 +202,13 @@ class Run:
             elif "bands" in cond and cond.get("label") != "Empty":
                 self._load_sample(i, cond, load, name, host, host_amt)
         # a pipette tip that touched the next well: a faint copy of the ladder
+        self.carryover: dict[int, float] = {}
         for i, cond in enumerate(conditions):
             if cond.get("is_ladder") and self.modality != "western":
                 nb = i + 1 if i + 1 < n else i - 1
                 if 0 <= nb < n and not conditions[nb].get("is_ladder") and rng.random() < 0.5:
                     f = rng.uniform(0.02, 0.045)
+                    self.carryover[nb] = round(float(f), 4)
                     for r in [r for r in self._rows if r["lane"] == i and r["ladder"]]:
                         self._add(nb, r["size"], r["amount"] * f)
 
@@ -363,7 +365,7 @@ class Run:
             small = np.minimum(self.size, 300.0) ** -0.6
             var = np.where(self.is_ladder, 0.75, 1.0) * (1.5 + 15.0 * small * t)
         # overloaded bands are thick, sharp in front and drag a haze behind them
-        sig = np.sqrt(var) * (1.0 + (0.62 if self.is_dna else 0.50) * self.over)
+        sig = np.sqrt(var) * (1.0 + 0.85 * self.over)
         grown = self.extra_sigma * (np.sqrt(p) if self.is_dna else p)
         # In the well the sample is a cloud; it stacks into a sharp band as it
         # is pulled against the gel wall.
@@ -375,7 +377,7 @@ class Run:
         trail = np.where(wide, sig, sig * (1.22 + 0.25 * self.over))
         # band ends taper; heavy protein bands swell in the middle
         end = 1.0 - (0.16 if self.is_dna else 0.36) * np.abs(s) ** 4
-        swell = 1.0 + self.over[:, None] * (0.10 if self.is_dna else 0.42) * (1.0 - s * s)
+        swell = 1.0 + self.over[:, None] * (0.20 if self.is_dna else 0.62) * (1.0 - s * s)
         shape = np.clip(end * swell, 0.45, None)
         # lateral profile
         edge = np.clip((0.065 if self.is_dna else 0.10) + 0.05 * t + self.soft, 0.0, 0.6)[:, None]

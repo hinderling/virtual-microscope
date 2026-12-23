@@ -435,7 +435,10 @@ class GelDocSim:
         conditions, ladder_sizes (= ladder_mw), n_lanes, gel_type, is_dna,
         size_unit and experiment_name describe the experiment. band_positions maps
         size to the fraction of the run length covered at the end of a run (lanes
-        deviate a little: smile, wells). bands lists where every band is now.
+        deviate a little: smile, wells). bands lists where every band is now, and
+        ladder_carryover the lanes with a faint copy of the ladder (as a fraction).
+        Not listed: smears, primer-dimers, host proteins and unspecific bands, all
+        much weaker than the bands of the experiment.
         """
         sizes = set(float(x) for x in self._ladder)
         for cond in self._conditions:
@@ -467,4 +470,5 @@ class GelDocSim:
             "lane_starts_px": [(round(float(x), 1), round(float(y), 1)) for x, y in lanes],
             "lane_widths_px": [round(float(t), 1) for t in g.tooth],
             "bands": self.get_band_table(),
+            "ladder_carryover": dict(self.run.carryover),
         }
