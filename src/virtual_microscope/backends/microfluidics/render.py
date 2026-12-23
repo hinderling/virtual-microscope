@@ -50,6 +50,8 @@ def _streak(img, cx, cy, dx, dy, spread, ring, amp):
     fine = 0.6 * spread if ring <= 0.0 else 0.35 * min(spread, math.sqrt(ring))
     n = min(60, max(1, int(ln / (fine + 0.2)) + 1))
     rad = 3.6 * spread + 2.0
+    if ring > 0.0:      # outer rings are washed out by the finite coherence
+        rad = min(rad, math.sqrt(45.0 * ring))
     for q in range(n):
         u = (q + 0.5) / n - 0.5
         x = cx + u * dx
@@ -115,8 +117,8 @@ def _interfere(c, s, cl, sl, t, gain, out):
             out[j, i] = 1.0 + gain * ((re * re + im * im) / (t * t) - 1.0)
 
 
-def phase_contrast(phase, scale, objective, dz):
-    """Brightness of a phase object relative to the empty field, Zernike positive."""
+def _wave_behind(phase, scale, objective, dz):
+    """Light behind a thin phase object, as real and imaginary part in the focal plane."""
     c, s = cv2.polarToCart(None, phase)
     cone = chip_mod.CONE.get(int(objective), 0.055)
     psf = math.hypot(max(0.50, 0.17 * scale), 0.8 * cone * dz * scale)
@@ -127,8 +129,34 @@ def phase_contrast(phase, scale, objective, dz):
         k = float(np.clip(0.033 * dz * scale * scale, -0.9 * psf * psf, 0.9 * psf * psf))
         lc, ls = cv2.Laplacian(c, cv2.CV_32F), cv2.Laplacian(s, cv2.CV_32F)
         c, s = c - k * ls, s + k * lc
+    return c, s
+
+
+@njit(cache=True, nogil=True)
+def _pass_through(c, s, a, b, row, col):
+    """Send the wave (c, s) through another object with transmission (a, b) in its way."""
+    for j in range(max(0, -row), min(a.shape[0], c.shape[0] - row)):
+        for i in range(max(0, -col), min(a.shape[1], c.shape[1] - col)):
+            re = c[j + row, i + col]
+            im = s[j + row, i + col]
+            c[j + row, i + col] = re * a[j, i] - im * b[j, i]
+            s[j + row, i + col] = re * b[j, i] + im * a[j, i]
+
+
+def phase_contrast(maps, scale, objective, dz):
+    """Brightness of the specimen relative to the empty field, Zernike positive.
+
+    The light goes through the cells on the glass and then through whatever floats above
+    them. The optical paths add up before the phase ring turns them into brightness, so a
+    ball that drifts over a flat cell changes gradually with the thickness below it.
+    """
+    c, s = _wave_behind(maps["phase"] * np.float32(PHASE_PER_UM), scale, objective, dz)
+    for p in maps["aloft"]:
+        if _overlap(p, c.shape) is not None:
+            a, b = _wave_behind(p["phase"] * np.float32(PHASE_PER_UM), scale, objective, dz - p["height"])
+            _pass_through(c, s, a, b, p["row"], p["col"])
     halo = HALO_UM.get(int(objective), 5.0) * scale
-    out = np.empty_like(phase)
+    out = np.empty_like(c)
     _interfere(c, s, _wide_blur(c, halo), _wide_blur(s, halo), RING_AMPLITUDE, PHASE_GAIN, out)
     return out
 
@@ -148,7 +176,7 @@ def illumination(shape, kind):
             f = 1.0 - 0.34 * ((x - 0.07) ** 2 + 1.1 * (y + 0.05) ** 2) + 0.05 * x - 0.03 * y
             dirt = 1.0
         else:                   # epi light guide, brighter towards one side
-            f = np.exp(-0.95 * ((x + 0.09) ** 2 + 1.15 * (y - 0.06) ** 2))
+            f = np.exp(-1.35 * ((x + 0.13) ** 2 + 1.2 * (y - 0.09) ** 2)) + 0.05 * x
             dirt = 0.5
         rng = np.random.default_rng(1234 if kind == "lamp" else 1235)
         for _ in range(7):      # dust near the camera and in the field stop: soft discs
@@ -182,13 +210,7 @@ def render_phase(sim, x0, y0, fov, shape, scale):
     drift = paint_debris(sim, x0, y0, scale, shape, dz + FOCUS_UM, sim.current_objectiv,
                          sim._current_exposure)
     img *= 1.0 + chip["contrast"] + fast_blur(drift, 0.5)
-    img *= phase_contrast(maps["phase"] * np.float32(PHASE_PER_UM), scale, sim.current_objectiv, dz)
-    for patch in maps["aloft"]:
-        where = _overlap(patch, shape)
-        if where is not None:
-            light = phase_contrast(patch["phase"] * np.float32(PHASE_PER_UM), scale,
-                                   sim.current_objectiv, dz - patch["height"])
-            img[where[1]] *= light[where[0]]
+    img *= phase_contrast(maps, scale, sim.current_objectiv, dz)
     img *= illumination(shape, "lamp")
     # The camera curve bends before white, so halos keep their shape
     knee = np.float32(188.0)
@@ -239,7 +261,7 @@ def render_dye(sim, x0, y0, fov, shape, scale, focus_blur=True):
     solid /= np.float32(chip_mod.CHANNEL_DEPTH_UM)
     column = c * chip["depth"] * np.maximum(1.0 - 1.1 * solid, 0.2)
     # Dye bound to protein film and soaked into the first microns of the elastomer
-    column += 0.10 * b * (0.4 * chip["film"] + 1.2 * chip["wall"])
+    column += 0.10 * b * (0.4 * chip["film"] + 1.2 * chip["wall"]) + 0.23 * b * chip["soak"]
     # The camera sees the whole depth of the liquid at once: one part sharp, the rest
     # out of focus. That light also spreads over the dark PDMS.
     near = cv2.GaussianBlur(column, (0, 0), math.hypot(0.55, 0.34 * scale))

@@ -9,8 +9,10 @@ BACKEND_INFO = {
         "directs cell migration, while stopping both pumps triggers pure Fickian diffusion. "
         "The neutrophils crawl with a thin lamella and pseudopods in front and a contracting "
         "tail, squeeze past each other and push red blood cells aside; new ones float in, "
-        "sink, stick and spread, and strong flow tears some off. The chip has rough, leaning "
-        "PDMS walls and flaws of its own (a trapped air bubble, dust, lint, an unbonded edge)."
+        "sink, stick and spread, and strong flow tears some off. The chip looks cast by hand and "
+        "used: ragged, leaning PDMS walls, residue in the corners, trapped air that shrinks "
+        "slowly, and other flaws at each stage position (an unbonded patch, a cut, dust, a "
+        "fingerprint); each seed is another chip."
     ),
     "channels": ["phase-contrast", "DAPI", "fluorescein"],
     "continuous": True,
@@ -32,7 +34,8 @@ BACKEND_INFO = {
         "run down, so remaining dye diffuses flat by Fick's 2nd law, cells transition to "
         "unbiased random exploration, and floating bodies sink or only show Brownian motion. "
         "Fast flow also washes weakly attached cells off the glass. For segmentation: DAPI "
-        "separates neutrophils (lobed nuclei) from red blood cells and debris, which have none."
+        "separates neutrophils (lobed nuclei) from red blood cells and debris, which have none. "
+        "Move the stage up or down to inspect the PDMS on both sides of the channel."
     ),
     "device_effects": {
         "Temperature": "Scales chemotactic crawling motility (Q10 ~ 1.6) and molecular diffusion",

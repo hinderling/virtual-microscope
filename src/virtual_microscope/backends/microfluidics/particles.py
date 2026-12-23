@@ -5,7 +5,10 @@
   roof lag behind those in the middle, and are out of focus by their own height.
 * **Red cells** left over from the isolation. They tumble in the shear (slowly while flat,
   fast while edge-on), sink, and lie on the glass, where crawling cells push them aside.
+  A few have dried onto the glass before the experiment and never leave with the flow.
 * **Remains** of one or two dead cells: a heap of blebs with a condensed nucleus.
+* **Strands** of protein and cell debris that hang on a rough spot of the wall. The flow
+  stretches them downstream and makes them tremble; without flow they go limp.
 
 Without flow everything only shows Brownian motion and settles.
 """
@@ -22,6 +25,8 @@ from virtual_microscope.backends.microfluidics.membrane import bilinear, bilinea
 
 GRIT, AGGREGATE = 0, 1
 RED_FLATNESS = 0.30     # thickness / diameter of a red cell
+GLUED = 2.0             # value of ``red_stuck`` for red cells that no flow can remove
+STRAND_PTS = 9
 
 
 @njit(cache=True, nogil=True)
@@ -127,7 +132,7 @@ def _red_cells(n_sub, h, x, y, z, r, wait, tilt, axis, slip, stuck, vel, u, v, f
             # On the glass: some stick by a point of their membrane, others slide along
             if stuck[k] > 0.5:
                 slip[k] *= math.exp(-h / 0.6)
-                if rng.random() < h * (0.004 + 0.05 * max(0.0, speed / 55.0 - 1.0)):
+                if stuck[k] < GLUED and rng.random() < h * (0.004 + 0.05 * max(0.0, speed / 55.0 - 1.0)):
                     stuck[k] = 0.0
             else:
                 slip[k] += (1.0 - 0.72 * low - slip[k]) * (1.0 - math.exp(-h / 0.5))
@@ -172,15 +177,53 @@ def _red_cells(n_sub, h, x, y, z, r, wait, tilt, axis, slip, stuck, vel, u, v, f
             wait[k] -= n_sub * h * flow
 
 
+@njit(cache=True, nogil=True)
+def _wave_strands(strands, anchor, length, lean, along, sway, clock, dt, u, v, fluid, grid_dx):
+    """Bring the strands into the shape that wall, flow and their own tremor give them."""
+    pts = strands.shape[1]
+    follow = 1.0 - math.exp(-dt / 0.35)
+    for k in range(strands.shape[0]):
+        x0, y0, nx, ny = anchor[k]
+        # velocity where most of the strand lies, some way off the wall
+        gx = (x0 + 0.45 * length[k] * nx) / grid_dx - 0.5
+        gy = (y0 + 0.45 * length[k] * ny) / grid_dx - 0.5
+        uf = bilinear_fluid(u, fluid, gx, gy, 0.0)
+        vf = bilinear_fluid(v, fluid, gx, gy, 0.0)
+        speed = math.hypot(uf, vf)
+        lean[k] += (math.tanh(speed / 16.0) - lean[k]) * (1.0 - math.exp(-dt / 0.8))
+        if speed > 1.0:
+            along[k] = 1.0 if uf * ny - vf * nx > 0.0 else -1.0
+        clock[k] += dt * (0.5 + 0.10 * min(speed, 60.0))
+        tx = ny * along[k]
+        ty = -nx * along[k]
+        step = length[k] / (pts - 1)
+        x = x0
+        y = y0
+        for p in range(1, pts):
+            s = p / (pts - 1)
+            out = 1.0 - 0.93 * lean[k] * min(1.0, 2.2 * s)
+            down = 0.25 + 1.2 * lean[k] * min(1.0, 2.2 * s)
+            wave = (0.10 + 0.28 * lean[k]) * s * (math.sin(5.0 * s - clock[k] + 2.0 * k)
+                                                  + 0.8 * sway[k, 0]) + 0.35 * s * sway[k, 1] * (1.0 - lean[k])
+            dx = out * nx + down * tx + wave * nx
+            dy = out * ny + down * ty + wave * ny
+            ln = math.sqrt(dx * dx + dy * dy) + 1e-9
+            x += step * dx / ln
+            y += step * dy / ln
+            strands[k, p, 0] += follow * (x - strands[k, p, 0])
+            strands[k, p, 1] += follow * (y - strands[k, p, 1])
+
+
 class SuspendedParticles:
     """Debris, red cells and remains. What leaves the field re-enters later at an inlet."""
 
     MARGIN = 14.0
 
     def __init__(self, geometry, rng, sdf, origin, per_px, n_grit=52, n_aggregates=4, n_red=15,
-                 n_remains=2):
+                 n_remains=2, n_glued=4, n_strands=4):
         self.geom = geometry
-        self._sdf = (sdf.astype(np.float64), float(origin), float(per_px))
+        # Not a copy: the chip updates this map when a trapped bubble moves or shrinks
+        self._sdf = (np.asarray(sdf, np.float64), float(origin), float(per_px))
         n = n_grit + n_aggregates
         self.kind = np.array([GRIT] * n_grit + [AGGREGATE] * n_aggregates)
         self.radius = np.concatenate([
@@ -196,6 +239,7 @@ class SuspendedParticles:
         self.wait = np.zeros(n)
         self.velocity = np.zeros((n, 2))
 
+        n_red += n_glued
         self.red_r = rng.normal(3.62, 0.24, n_red).clip(3.0, 4.1)
         self.red_x, self.red_y = self._anywhere(rng, self.red_r + 4.0)
         self.red_z = np.where(rng.random(n_red) < 0.55, 0.0, rng.uniform(1.0, 20.0, n_red))
@@ -203,6 +247,7 @@ class SuspendedParticles:
         self.red_axis = rng.uniform(-np.pi, np.pi, n_red)
         self.red_slip = np.zeros(n_red)
         self.red_stuck = (self.red_z == 0.0).astype(np.float64)
+        self._glue_reds(rng, n_glued)
         self.red_wait = np.zeros(n_red)
         self.red_v = np.zeros((n_red, 2))
         # Individual dimple: some are deep cups, a few almost flat
@@ -213,6 +258,7 @@ class SuspendedParticles:
         self.red_r *= np.where(self.red_crumple > 0.0, 0.92, 1.0)
 
         self._make_remains(rng, n_remains)
+        self._make_strands(rng, n_strands)
 
     def _anywhere(self, rng, clear, x_min=0.0):
         g = self.geom
@@ -228,6 +274,44 @@ class SuspendedParticles:
     def _wall(self, x, y):
         sdf, origin, per_px = self._sdf
         return bilinear(sdf, (x - origin) * per_px, (y - origin) * per_px)
+
+    def _glue_reds(self, rng, n):
+        """The last ``n`` red cells lie where the medium stood still: beside the walls."""
+        g = self.geom
+        for k in range(len(self.red_r) - n, len(self.red_r)):
+            for _ in range(400):
+                x, y = rng.uniform(20.0, g.world_size - 12.0), rng.uniform(20.0, g.world_size - 20.0)
+                others = np.hypot(np.delete(self.red_x, k) - x, np.delete(self.red_y, k) - y)
+                if 7.0 < self._wall(x, y) < 15.0 and others.min() > 9.0:
+                    self.red_x[k], self.red_y[k] = x, y
+                    break
+            self.red_z[k] = self.red_tilt[k] = 0.0
+            self.red_stuck[k] = GLUED
+
+    def _make_strands(self, rng, n):
+        """Strands hang on side walls, one of them close to the junction."""
+        g = self.geom
+        self.strand_anchor = np.zeros((n, 4))       # x, y and the direction off the wall
+        for k in range(n):
+            lo, hi = (g.x_merge - 45.0, g.x_merge + 25.0) if k == 0 else (30.0, g.world_size - 40.0)
+            for _ in range(500):
+                x, y = rng.uniform(lo, hi), rng.uniform(20.0, g.world_size - 20.0)
+                d, nx, ny = g.wall_and_normal(x, y)
+                if not 2.0 < d < 20.0:
+                    continue
+                x, y = x - (d - 1.0) * nx, y - (d - 1.0) * ny
+                apart = np.hypot(self.strand_anchor[:k, 0] - x, self.strand_anchor[:k, 1] - y)
+                if self._wall(x + 6.0 * nx, y + 6.0 * ny) > 4.0 and (k == 0 or apart.min() > 55.0):
+                    break
+            self.strand_anchor[k] = x, y, nx, ny
+        self.strand_length = rng.uniform(9.0, 24.0, n)
+        self.strand_width = rng.uniform(0.55, 1.05, n)
+        self.strand_lean = np.zeros(n)
+        self.strand_side = np.ones(n)
+        self.strand_sway = np.zeros((n, 2))
+        self._strand_clock = rng.uniform(0, 6.28, n)
+        s = np.linspace(0.0, 1.0, STRAND_PTS)[None, :, None] * self.strand_length[:, None, None]
+        self.strands = self.strand_anchor[:, None, :2] + s * self.strand_anchor[:, None, 2:]
 
     def _make_remains(self, rng, n):
         """Blebs (x, y, r, height) of dead cells, and the fragments of their nuclei."""
@@ -284,6 +368,10 @@ class SuspendedParticles:
         keep = math.exp(-dt / 0.6)
         self.sway *= keep
         self.sway += math.sqrt(1.0 - keep * keep) * 0.11 * rng.standard_normal(self.sway.shape)
+        self.strand_sway *= keep
+        self.strand_sway += math.sqrt(1.0 - keep * keep) * 0.6 * rng.standard_normal(self.strand_sway.shape)
+        _wave_strands(self.strands, self.strand_anchor, self.strand_length, self.strand_lean,
+                      self.strand_side, self.strand_sway, self._strand_clock, dt, u, v, fluid, grid_dx)
 
     def present(self):
         return np.flatnonzero(self.wait <= 0.0)

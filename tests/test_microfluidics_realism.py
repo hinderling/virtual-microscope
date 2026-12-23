@@ -11,6 +11,8 @@ import numpy as np
 import pytest
 
 from virtual_microscope.backends.microfluidics import create_sim
+from virtual_microscope.backends.microfluidics.bubble import air_depth_map
+from virtual_microscope.backends.microfluidics.render import phase_contrast
 
 
 def _snap(sim, mode, objective=10, centre=(256, 256), dz=0.0):
@@ -145,7 +147,6 @@ def test_outlines_stay_simple_and_off_the_wall():
     """Contours never cross themselves, keep their area, and stay in the channel."""
     sim = create_sim(seed=5)
     cells = sim.cells
-    free = sim.chip.sample(sim.chip.free, 0, 0, 512, 512, 512)
     for top, bottom in (("Medium", "Medium"), ("Fast", "Fast"), ("Off", "Off")):
         sim.set_pump_rates(top, bottom)
         for _ in range(40):
@@ -156,11 +157,9 @@ def test_outlines_stay_simple_and_off_the_wall():
             assert np.allclose(turn, 2.0 * np.pi, atol=0.05)
             ratio = cells.areas() / cells.spread_area
             assert ratio.min() > 0.5 and ratio.max() < 1.3
-            # Neither walls nor the trapped bubble are entered
+            # Neither the printed walls nor trapped air, where it is now, are entered
             held = cells.attached
-            ix = np.clip(x[held].astype(int), 0, 511)
-            iy = np.clip(y[held].astype(int), 0, 511)
-            assert free[iy, ix].min() > 0.0
+            assert min(sim.chip.clearance(a, b) for a, b in zip(x[held].flat, y[held].flat)) > 0.0
 
 
 def test_cells_keep_moving_after_they_found_the_attractant():
@@ -234,17 +233,121 @@ def test_neighbours_press_but_do_not_overlap():
     assert touching > 30
 
 
-def test_the_trapped_bubble_holds_no_dye_and_bends_the_flow():
+def test_trapped_air_is_uneven_holds_no_dye_and_bends_the_flow():
+    counts = {len(create_sim(n_cells=4, seed=k).geom.bubbles) for k in range(8)}
+    assert counts == {0, 1, 2}
     sim = create_sim(seed=2)
-    bx, by, r = sim.geom.bubble
     for _ in range(20):
         sim.step(1.0)
-    assert np.hypot(*sim.sample_velocity(bx, by)) < 0.05
-    img = _snap(sim, 2)
-    y, x = np.mgrid[0:512, 0:512]
-    d = np.hypot(x - bx, y - by)
-    side = (d > r + 4) & (d < r + 10) & (sim._chip_view(0.0)["lumen"] > 0.99)
-    assert img[d < 0.6 * r].mean() < 0.35 * img[side].mean()
+    b = sim.geom.bubbles[0]
+    # It hangs on the wall and its outline is not a circle
+    assert abs(sim.geom.wall_scalar(*b.foot)) < 0.5
+    y, x = np.mgrid[0:512, 0:512].astype(np.float32)
+    depth = air_depth_map(x, y, b.shape)
+    free = sim.chip.sample(sim.chip.sdf, 0, 0, 512, 512, 512)
+    rim = (np.abs(depth) < 0.6) & (free > 2.0)
+    away = np.hypot(x[rim] - x[rim].mean(), y[rim] - y[rim].mean())
+    assert away.std() > 0.02 * b.r
+    cx, cy = b.shape[:2] + 0.3 * b.r * b.shape[4:6]
+    assert np.hypot(*sim.sample_velocity(cx, cy)) < 0.05
+    img = _snap(sim, 2).astype(np.float32)
+    bottom = max(sim.geom.bubbles, key=lambda q: q.foot[1])
+    if bottom.foot[1] > 256:        # there is dye only in the lower stream
+        depth = air_depth_map(x, y, bottom.shape)
+        inside, side = (depth > 0.4 * bottom.r) & (free > 3), (depth < -4) & (depth > -10) & (free > 6)
+        assert img[inside].mean() < 0.45 * img[side].mean()
+
+
+def test_trapped_air_shrinks_slowly_and_loses_no_dye():
+    sim = create_sim(seed=42)
+    b = sim.geom.bubbles[0]
+    sizes, feet = [], []
+    for _ in range(150):
+        sim.step(1.0)
+        sizes.append(b.r)
+        feet.append(b.foot)
+    change = -np.diff(sizes)
+    assert change.min() > 0.0 and change.max() < 0.05
+    assert np.hypot(*np.diff(feet, axis=0).T).max() < 1.5
+    # When the outline crosses grid cells, dye is moved, not made or lost
+    before = float(sim.pde.conc.sum())
+    b.r *= 0.7
+    sim.pde.follow_bubbles()
+    assert float(sim.pde.conc.sum()) == pytest.approx(before, rel=1e-4)
+    assert (sim.pde.conc[~sim.pde.fluid] == 0.0).all() and sim.pde.conc.max() <= 1.0 + 1e-6
+
+
+def test_border_of_the_dye_widens_sways_and_bends_around_cells():
+    sim = create_sim(seed=42)
+    rows = np.s_[190:325]
+    place, width = [], []
+    for _ in range(40):
+        sim.step(0.5)
+        c = cv2.resize(sim._dye_maps()[0], (512, 512), interpolation=cv2.INTER_LINEAR)[rows]
+        at = [np.argmax(c > q, axis=0) for q in (0.25, 0.45, 0.70)]
+        width.append(at[2] - at[0])
+        place.append(at[1])
+    width = np.mean(width, axis=0)
+    assert width[470:500].mean() > 1.6 * width[165:190].mean()
+    assert 0.4 < np.std(place, axis=0)[200:500].mean() < 4.0
+    # Near floor and roof the medium is slower and the zone of mixing wider
+    column = np.s_[50:78, 100]
+    steep = [np.abs(np.diff(f[column])).max() for f in (sim.pde.creeping, sim.pde.conc)]
+    assert steep[0] < 0.85 * steep[1]
+    plain, bent = sim.pde.camera_maps()[0], sim.pde.camera_maps(np.array([[340.0, 262.0, 8.0]]))[0]
+    moved = np.abs(plain - bent)
+    assert moved.max() > 0.03 and moved[:, :70].max() == 0.0
+
+
+def test_strands_hang_on_the_wall_and_tremble_in_the_flow():
+    sim = create_sim(seed=42)
+    p = sim.particles
+    roots = p.strands[:, 0].copy()
+    tips = []
+    for _ in range(120):
+        sim.step(0.1)
+        tips.append(p.strands[:, -1].copy())
+    tips = np.array(tips)
+    assert np.array_equal(p.strands[:, 0], roots)
+    assert max(abs(sim.chip.clearance(x, y)) for x, y in roots) < 6.0
+    hop = np.linalg.norm(np.diff(tips, axis=0), axis=2)
+    assert 0.02 < hop[40:].mean() < 1.0 and hop.max() < 3.0
+    flow = tips[-1] - roots
+    main = roots[:, 0] > sim.geom.x_merge + 20.0
+    assert (flow[main, 0] > 0.5 * p.strand_length[main]).all()
+    sim.set_pump_rates("Off", "Off")
+    for _ in range(12):
+        sim.step(1.0)
+    assert (p.strand_lean < 0.05).all()
+
+
+def test_no_fibre_is_drawn_out_into_a_line_across_the_channel():
+    """Cells that strong flow tears off take their retraction fibres along."""
+    for seed in (42, 11):
+        sim = create_sim(seed=seed)
+        s = sim.cells.state
+        sim.set_pump_rates("Fast", "Fast")
+        for _ in range(100):
+            sim.step(1.0)
+            for i, q in np.argwhere(s.fibres[..., 3] > 0.0):
+                node = int(s.riders[i, s.pods.shape[1] + q]) % s.nodes_x.shape[1]
+                long = np.hypot(s.nodes_x[i, node] - s.fibres[i, q, 0], s.nodes_y[i, node] - s.fibres[i, q, 1])
+                assert long < 25.0
+
+
+def test_a_ball_passing_over_a_cell_changes_gradually():
+    """Optical paths add up, so brightness follows the thickness below without a switch."""
+    y, x = np.mgrid[0:120, 0:200].astype(np.float32)
+    cell = 9.0 * np.clip(1.0 - np.hypot(x - 130, y - 60) / 34.0, 0.0, 1.0)
+    yb, xb = np.mgrid[0:61, 0:61].astype(np.float32)
+    ball = 26.0 * np.sqrt(np.clip(1.0 - ((xb - 30) ** 2 + (yb - 30) ** 2) / 14.0**2, 0.0, 1.0))
+    middle = []
+    for col in range(0, 101):
+        maps = {"phase": cell, "aloft": [{"phase": ball, "height": 8.0, "row": 30, "col": col}]}
+        middle.append(phase_contrast(maps, 2.0, 20, 0.0)[55:66, col + 25:col + 36].mean())
+    middle = np.array(middle)
+    assert np.ptp(middle) > 0.1
+    assert np.abs(np.diff(middle)).max() < 0.12 * np.ptp(middle)
 
 
 def test_ground_truth_describes_what_is_visible():
@@ -275,6 +378,41 @@ def test_chip_flaws_belong_to_the_chip():
     # Another chip has other flaws, the same seed gives the same chip
     assert create_sim(n_cells=4, seed=42).chip.grains == sim.chip.grains
     assert create_sim(n_cells=4, seed=43).chip.grains != sim.chip.grains
+
+
+def test_every_part_of_the_slab_has_a_flaw_of_its_own():
+    chips = [create_sim(n_cells=4, seed=k).chip for k in (1, 2, 3)]
+    for chip in chips:
+        kinds = [name for name, _, _ in chip.flaws]
+        assert len(set(kinds)) == len(kinds) >= 10
+        assert {"unbonded"} <= set(kinds)
+        # Something else in each corner of the slab
+        corners = {(x > 256, y > 256) for _, x, y in chip.flaws}
+        assert len(corners) == 4
+    layouts = [{name: (x, y) for name, x, y in c.flaws}["unbonded"] for c in chips]
+    assert len(set(layouts)) == 3
+
+
+def test_walls_are_rough_but_the_lumen_stays_clean():
+    for seed in (5, 42):
+        sim = create_sim(n_cells=4, seed=seed)
+        g, sdf = sim.geom, sim.chip.sdf
+        at = [int((v - sim.chip.map_origin) * 2.0) for v in (230.0, 500.0, g.y_top - 9.0, g.y_top + 9.0)]
+        edge = np.argmax(sdf[at[2]:at[3], at[0]:at[1]] > 0.0, axis=0) / 2.0
+        assert 0.35 < edge.std() < 2.5
+        view = sim.chip.view(200.0, 128.0, 256.0, 512, 512, 0.0, 20)
+        lumen = np.abs(view["contrast"][view["sdf"] > 14.0])
+        assert np.quantile(lumen, 0.97) < 0.12      # an adherent cell reaches 0.5
+
+
+def test_stage_reaches_over_the_slab_beside_the_channel():
+    sim = create_sim(n_cells=4, seed=42)
+    (x0, x1), (y0, y1) = sim.stage_limits
+    assert x0 == x1 == 0.0 and y1 == -y0 > 40.0
+    a, b = _snap(sim, 0), _snap(sim, 0, centre=(256, 256 + y1))
+    d = int(y1)
+    left, right = a[d:].astype(np.float32), b[:-d].astype(np.float32)
+    assert np.corrcoef(left.ravel(), right.ravel())[0, 1] > 0.9
 
 
 def test_dye_image_keeps_its_gradation():

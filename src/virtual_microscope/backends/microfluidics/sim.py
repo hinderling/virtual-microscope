@@ -5,8 +5,10 @@ PumpTop delivers buffer (C = 0), PumpBottom fluorescein-tagged chemoattractant (
 The parts:
 
 ``fluidics_pde``  geometry, laminar flow and the advection-diffusion of the dye
-``chip``          the individual PDMS chip: rough leaning walls, dust, bubbles, flaws
-``particles``     debris, red cells and remains of dead cells
+``bubble``        air that stayed behind in the channel
+``chip``          the individual PDMS chip: rough leaning walls, deposits, dust
+``flaws``         casting and handling flaws, dealt out over the slab
+``particles``     debris, red cells, remains of dead cells, strands on the walls
 ``cells``         neutrophils: they arrive, stick, crawl and leave (``membrane``: contours)
 ``painter``       turns this state into maps of thickness, optical path, nuclei, dye
 ``render``        image formation of all channels from these common maps
@@ -31,6 +33,7 @@ from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 from virtual_microscope.backends.microfluidics import render
+from virtual_microscope.backends.microfluidics.bubble import GONE_UM
 from virtual_microscope.backends.microfluidics.cells import AmoeboidCells
 from virtual_microscope.backends.microfluidics.chip import PDMSChip
 from virtual_microscope.backends.microfluidics.devices import PUMP_FLOW_RATES
@@ -43,6 +46,7 @@ from virtual_microscope.backends.microfluidics.particles import SuspendedParticl
 
 DARK_LEVEL = 3.8      # camera offset in the fluorescence channels
 SETTLE_S = 14.0       # crawling before the first frame, so that no cell starts as a disc
+SLAB_MARGIN = 48.0    # the stage reaches this far over the PDMS above and below the channel
 
 
 def _parse_pump_value(val: str | float | int) -> tuple[float, str]:
@@ -131,6 +135,7 @@ class MicrofluidicsSim(SimBase):
 
         # Render caches: the chip per field of view and focus, cells and dye per state
         self._chip_cache: dict = {}
+        self._air_cache = None
         self._cell_cache = None
         self._dye_cache = None
         self._state_id = 0
@@ -180,6 +185,11 @@ class MicrofluidicsSim(SimBase):
         self._lbl_bot = self._init_lbl_bot
         self._manual_pump_override = False
 
+        self.geom.fill()
+        self.pde.follow_bubbles()
+        self.chip.follow_bubbles()
+        self._air_drawn = self._air_key()
+
         # Converge laminar fluorescein profile to crisp initial steady state
         self.pde.time = 0.0
         self.pde.set_pump_rates(self._q_top, self._q_bot, settle=True)
@@ -187,6 +197,7 @@ class MicrofluidicsSim(SimBase):
             self.pde.initialize_steady_state(n_steps=34, dt=0.65)
         else:
             self.pde.conc.fill(0.0)
+            self.pde.creeping.fill(0.0)
             self.pde.bound.fill(0.0)
 
         wall = (self.chip.free, self.chip.map_origin, 1.0 / self.chip.map_step)
@@ -197,7 +208,7 @@ class MicrofluidicsSim(SimBase):
         self._state_id += 1
 
     def reset_sample(self, seed: int | None = None) -> None:
-        """Reset concentration field, cells and debris. The chip stays the same."""
+        """Reset dye, trapped air, cells and debris. The chip stays the same."""
         use_seed = self._seed if seed is None else int(seed)
         self._reset_simulation_state(use_seed)
 
@@ -296,7 +307,8 @@ class MicrofluidicsSim(SimBase):
         self.time += dt
         self._accumulate_z_drift(dt)
 
-        # 1. Advance 2D advection-diffusion PDE
+        # 1. Trapped air, then the advection-diffusion of the dye around it
+        self._step_air(dt)
         if self.has_gradient:
             self.pde.step(dt=dt, diffusion_scale=self._temp_diffusion_factor())
 
@@ -309,6 +321,24 @@ class MicrofluidicsSim(SimBase):
             self.pde.flow_top, self.pde.flow_bot, self._temp_diffusion_factor(), self.cells,
         )
         self._state_id += 1
+
+    def _step_air(self, dt: float) -> None:
+        """Bubbles creep and shrink; walls, flow and dye follow in steps of 0.1 µm."""
+        if not self.geom.bubbles:
+            return
+        speed = self.pde.velocity_scale * (self.pde.flow_top + self.pde.flow_bot)
+        for b in self.geom.bubbles:
+            b.step(dt, speed, self._rng)
+        self.geom.bubbles = [b for b in self.geom.bubbles if b.r > GONE_UM]
+        key = self._air_key()
+        if key != self._air_drawn:
+            self._air_drawn = key
+            self.pde.follow_bubbles()
+            self.chip.follow_bubbles()
+
+    def _air_key(self) -> tuple:
+        """Outline of the trapped air, coarse enough to change only now and then."""
+        return tuple((*np.round(b.shape[:2], 1), round(b.r, 1), round(b.lean, 2)) for b in self.geom.bubbles)
 
     def _step_cells(self, dt: float, chemo_gain: float) -> None:
         self.cells.step(
@@ -351,6 +381,13 @@ class MicrofluidicsSim(SimBase):
 
     # ── Viewport & Optical Helpers ───────────────────────────────────────────
 
+    @property
+    def stage_limits(self) -> tuple[tuple[float, float], tuple[float, float]]:
+        """Stage travel. The slab is larger than the simulated field, so the stage can go
+        further over the PDMS above and below the channel, at 10x too."""
+        (x0, x1), (y0, y1) = self._fov_pan_limits()
+        return (x0, x1), (y0 - SLAB_MARGIN, y1 + SLAB_MARGIN)
+
     def _current_fov(self) -> tuple[float, float, float, int, int, float]:
         """Return (x0, y0, fov_world, out_h, out_w, scale_px_per_world)."""
         obj = int(getattr(self, "current_objectiv", 10))
@@ -389,7 +426,14 @@ class MicrofluidicsSim(SimBase):
             while len(self._chip_cache) >= 3:
                 self._chip_cache.pop(next(iter(self._chip_cache)), None)
             self._chip_cache[key] = view
-        return view
+        # Air in the channel moves a little now and then and is added on top
+        shapes = [np.round(b.shape, 2) for b in self.geom.bubbles]
+        if not shapes:
+            return view
+        key = (key, tuple(s.tobytes() for s in shapes))
+        if self._air_cache is None or self._air_cache[0] != key:
+            self._air_cache = (key, self.chip.with_air(view, shapes, x0, y0, fov, dz, self.current_objectiv))
+        return self._air_cache[1]
 
     def _cell_maps(self) -> dict:
         x0, y0, _, h, w, scale = self._current_fov()
@@ -404,7 +448,9 @@ class MicrofluidicsSim(SimBase):
     def _dye_maps(self) -> tuple[np.ndarray, np.ndarray]:
         cached = self._dye_cache
         if cached is None or cached[0] != self._state_id:
-            cached = self._dye_cache = (self._state_id, self.pde.camera_maps())
+            on = self.cells.attached
+            bodies = np.column_stack([self.cells.centre[on], self.cells.state.equiv_r[on]])
+            cached = self._dye_cache = (self._state_id, self.pde.camera_maps(bodies))
         return cached[1]
 
     def _spectral_state_key(self) -> tuple:

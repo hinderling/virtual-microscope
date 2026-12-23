@@ -54,6 +54,7 @@ N_GRANULES = 200      # visible granules and vesicles per cell
 MAX_LOBES = 5         # lobes of the segmented nucleus
 N_FOLDS, FOLD_PTS = 5, 9   # membrane ruffles behind the leading edge
 N_FIBRES = 4          # retraction fibres per cell
+FIBRE_REACH = 13.0    # µm; a longer one snaps off the glass
 N_LITTER = 240        # membrane remnants left on the glass
 WALL_GAP = 3.2        # the leaning wall keeps membranes off its foot (world px)
 HOLD_SPEED = 1.2      # µm/s; adhesions slow any retreat that is not much faster
@@ -783,6 +784,8 @@ def _fibres(s, i, h, rng):
         d = math.sqrt(dx * dx + dy * dy) + 1e-9
         old = f[_FIB_AGE] < f[_FIB_LIFE]
         f[_FIB_AGE] += h * (1.0 + max(0.0, d - 7.0) + 6.0 * (1.0 - s.grip[i]))
+        if d > FIBRE_REACH:
+            f[_FIB_AGE] = max(f[_FIB_AGE], f[_FIB_LIFE])
         if f[_FIB_AGE] < f[_FIB_LIFE]:
             continue
         if old and d > 2.0:
@@ -795,7 +798,9 @@ def _fibres(s, i, h, rng):
                     s.litter[k, _LIT_LIFE] = rng.uniform(30.0, 90.0)
                     s.litter[k, _LIT_R] = rng.uniform(0.22, 0.42)
                     break
-        step = min(d, h * (1.5 + 2.5 * d))
+        # The loose end recoils, and it goes along with a cell that the flow carries away.
+        # Left behind on the glass it would draw a long straight line across the channel.
+        step = min(d, max(h * (1.5 + 2.5 * d), d - FIBRE_REACH))
         f[_FIB_X] += step * dx / d
         f[_FIB_Y] += step * dy / d
         if d < 0.6:
@@ -1041,7 +1046,8 @@ class AmoeboidCells:
     def __init__(self, n_cells, rng, geometry, wall_sdf, sdf_origin, sdf_per_px):
         self.n = n = int(n_cells)
         self.geometry = g = geometry
-        self._wall = (wall_sdf.astype(np.float64), float(sdf_origin), float(sdf_per_px))
+        # Not a copy: the chip updates this map when a trapped bubble moves or shrinks
+        self._wall = (np.asarray(wall_sdf, np.float64), float(sdf_origin), float(sdf_per_px))
         # Radius of the stiff cell body, and of a disc with the spread area of the cell.
         # A few cells are clearly larger or smaller than the rest.
         body_r = np.clip(rng.lognormal(math.log(6.6), 0.13, n), 5.0, 8.8)

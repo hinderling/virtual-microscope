@@ -20,7 +20,8 @@ from virtual_microscope.pipeline.threading_utils import parallel_ranges
 
 RED_INDEX = 3.0          # haemoglobin: index contrast of a red cell relative to cytoplasm
 N_ENDOSOMES = 13         # granules that are endosomes and collect the fluorescent peptide
-PATCH_MARGIN_UM = 15.0   # a floating body keeps its phase halo inside its patch
+N_VESICLES = 7           # small ones that travel in the lamella
+PATCH_MARGIN_UM = 7.0    # room for the blur of a floating body in its patch
 
 
 @njit(cache=True, nogil=True)
@@ -87,8 +88,8 @@ def _nucleus(f, lobes, sizes, shape, nl, ox, oy, ss, wob):
 @njit(cache=True, nogil=True)
 def _paint_cell(
     mask, inner, ss, ox, oy, beads, bead_r, bead_h, sheet, lobes, lobe_size, lobe_shape, nl, wob,
-    gran_bead, gran_off, gran_r, gran_p, folds, fold_info, uptake, flat,
-    tile_a, tile_b, tc, ts, tile_dx, tile_dy, thick, phase, nuc, dye,
+    gran_bead, gran_off, gran_r, gran_p, folds, fold_info, vesicles, uptake, flat,
+    tile_a, tile_b, tc, ts, tile_dx, tile_dy, churn, thick, phase, nuc, dye,
 ):
     """Property maps of one cell on a grid of ``ss`` samples per world px."""
     h, w = mask.shape
@@ -132,6 +133,15 @@ def _paint_cell(
                 y = (1 - t) * folds[q, p, 1] + t * folds[q, p + 1, 1]
                 a = env * 4.0 * along * (1.0 - along) * (0.75 + 0.25 * math.sin(5.0 * along + 7.0 * life))
                 _bump(ridge, (x - ox) * ss - 0.5, (y - oy) * ss - 0.5, (0.72 + 0.35 * u) * ss, 0.95 * a, 3)
+    for q in range(vesicles.shape[0]):
+        _bump(ridge, (vesicles[q, 0] - ox) * ss - 0.5, (vesicles[q, 1] - oy) * ss - 0.5,
+              2.45 * vesicles[q, 2] * ss, flat * vesicles[q, 3], 3)
+    # Middle of the cell, from which faint waves of the lamella are arranged
+    mx = lobes[:, 0].mean()
+    my = lobes[:, 1].mean()
+    p1 = 0.3 * wob
+    p2 = 1.0 - 0.2 * wob
+    c1, s1, c2, s2 = math.cos(p1), math.sin(p1), math.cos(p2), math.sin(p2)
     inv = 1.0 / ss
     for j in range(h):
         y = oy + (j + 0.5) * inv
@@ -155,7 +165,18 @@ def _paint_cell(
             up = min(1.0, max(0.0, (body[j, i] - 0.25) / 1.7))
             bulk = body[j, i] * up * up * (3.0 - 2.0 * up) * (0.25 + 0.75 * e)
             solid = min(1.0, bulk / 1.6)
-            hh = sheet * (1.0 + 0.16 * tex) + bulk
+            wave = 0.0
+            if solid < 0.7:
+                # Shallow ruffles run back from the rim; their arcs are bent and broken up
+                dx = x - mx
+                dy = y - my
+                r = math.sqrt(dx * dx + dy * dy) + 1e-3
+                co = dx / r
+                si = dy / r
+                bent = 1.6 * (si * c1 + co * s1) + 1.2 * (2.0 * si * co * c2 + (co * co - si * si) * s2)
+                wave = math.sin(3.1 * r + bent + 0.8 * tex + 0.55 * churn)
+                wave *= (1.0 - solid / 0.7) * max(0.0, 0.45 + 0.55 * tile_b[ty, tx] + 0.4 * (co * c2 + si * s2))
+            hh = sheet * (1.0 + 0.24 * tex + 0.34 * wave) + bulk
             thick[j, i] = m * hh
             g = 2.6 * math.tanh(grains[j, i] / 2.6)
             phase[j, i] = m * lens * (hh * (1.0 - 0.16 * n) + 0.10 * tex * solid + ridge[j, i]
@@ -225,6 +246,25 @@ def _caps(phase, thick, blebs, sx, sy, x0, y0, scale, index):
                     t = 2.0 * math.sqrt(e) * blebs[b, 3]
                     thick[j, i] += t
                     phase[j, i] += index * t
+
+
+@njit(cache=True, nogil=True)
+def _strands(phase, strands, width, x0, y0, scale):
+    """Strands of debris on the wall: strings of uneven lumps, thinner towards the tip."""
+    pts = strands.shape[1]
+    for k in range(strands.shape[0]):
+        for p in range(pts - 1):
+            dx = strands[k, p + 1, 0] - strands[k, p, 0]
+            dy = strands[k, p + 1, 1] - strands[k, p, 1]
+            steps = int(math.sqrt(dx * dx + dy * dy) / (0.35 * width[k])) + 1
+            for o in range(steps):
+                t = o / steps
+                s = (p + t) / (pts - 1)
+                lump = 1.0 + 0.45 * math.sin(17.0 * s + 5.0 * k) + 0.35 * math.sin(39.0 * s + 9.0 * k)
+                r = max(width[k] * (1.25 - 0.6 * s) * (0.75 + 0.35 * lump), 0.9 / scale)
+                _bump(phase, (strands[k, p, 0] + t * dx - x0) * scale - 0.5,
+                      (strands[k, p, 1] + t * dy - y0) * scale - 0.5, r * scale,
+                      0.95 * max(0.15, lump) * (1.1 - 0.5 * s) * width[k] / r, 3)
 
 
 @njit(cache=True, nogil=True)
@@ -321,6 +361,7 @@ class CellPainter:
             for x, y, r, v in heap["chromatin"]:
                 _bump(maps["nuc"], (x + 0.5 * sx - x0) * scale - 0.5, (y + 0.5 * sy - y0) * scale - 0.5,
                       1.5 * r * scale + 0.5, 1.25 * v, 2)
+        _strands(maps["phase"], particles.strands, particles.strand_width, x0, y0, scale)
         _leftovers(maps["phase"], s.fibres, s.riders, N_PODS, s.nodes_x, s.nodes_y, s.litter,
                    x0, y0, scale)
         return maps
@@ -369,12 +410,22 @@ class CellPainter:
         bead_r = 0.45 * s.equiv_r[i]
         bead_h = 3.0 * cells.volume[i] / (s.beads.shape[1] * math.pi * bead_r**2)
         flat = float(s.spread[i])
+        # A few small vesicles travel in the thin lamella between body and rim
+        q = np.arange(N_VESICLES)
+        k = (q * 0.618 + 0.31 * i) % 1.0 * poly.shape[0]
+        k = k.astype(np.int64)
+        out = 0.66 + 0.15 * np.sin(0.11 * time + 2.4 * q + i)
+        mid = s.lobes[i, :nl, :2].mean(axis=0)
+        size = cells.granule_size[i, :N_VESICLES].clip(0.16, 0.34)
+        vesicles = np.stack([mid[0] + out * (s.nodes_x[i, k] - mid[0]), mid[1] + out * (s.nodes_y[i, k] - mid[1]),
+                             size, np.where(q % 3 == 0, -0.55, 1.15) * size / 0.26], 1)
         _paint_cell(
             mask, inner, ss, ox, oy, s.beads[i], bead_r, bead_h, 0.78 * flat + 0.2, s.lobes[i, :nl],
             cells.lobe_size[i], cells.lobe_shape[i], nl, 0.35 * time + 1.7 * i,
             s.gran_bead[i], s.gran_off[i], cells.granule_size[i], cells.granule_phase[i],
-            s.folds[i], s.fold_info[i], float(s.dye[i]), flat, *self._tiles, math.cos(churn), math.sin(churn),
-            s.lobes[i, 0, 0] + 13.7 * i, s.lobes[i, 0, 1] + 5.3 * i, thick, phase, nuc, dye,
+            s.folds[i], s.fold_info[i], vesicles, float(s.dye[i]), flat, *self._tiles, math.cos(churn),
+            math.sin(churn), s.lobes[i, 0, 0] + 13.7 * i, s.lobes[i, 0, 1] + 5.3 * i, churn,
+            thick, phase, nuc, dye,
         )
         nuc *= np.float32(cells.nuc_brightness[i])
         layers = (thick, phase, nuc, dye)

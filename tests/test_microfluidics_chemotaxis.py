@@ -274,7 +274,7 @@ def test_long_horizon_stability_and_steric_invariants():
         # Cell confinement & zero wall clipping
         assert np.isfinite(sim._cell_x).all() and np.isfinite(sim._cell_y).all()
         for i in range(sim.n_cells):
-            d_wall = sim.geom.sdf_scalar(float(sim._cell_x[i]), float(sim._cell_y[i]))
+            d_wall = sim.chip.clearance(float(sim._cell_x[i]), float(sim._cell_y[i]))
             assert d_wall >= float(sim._cell_radius[i]) * 0.85, (
                 f"Cell {i} clipped PDMS wall at step {total_steps}: sdf={d_wall:.2f}, r={sim._cell_radius[i]:.2f}"
             )
