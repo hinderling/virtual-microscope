@@ -108,7 +108,8 @@ class Culture:
     def __init__(self, width: float, height: float, n_cells: int, seed: int, durations: dict, *,
                  max_cells: int | None = None, divide: bool = True, nucleus_share: float = 1.0):
         self.W, self.H = float(width), float(height)
-        self.rng = np.random.default_rng([int(seed), 5150])
+        self.seed = int(seed) & 0xFFFFFFFF
+        self.rng = np.random.default_rng([self.seed, 5150])         # only for setting up the dish
         self.durations = dict(durations)
         self.divide = divide
         self.capacity = self.W * self.H / CELL_AREA
@@ -121,6 +122,7 @@ class Culture:
         self.n_born = 0                                   # slots that have ever held a cell
         self.alive, self.unborn = b.copy(), b.copy()
         self.id, self.mother = i.copy(), i.copy()
+        self.line = i.copy()                              # pedigree number, see ``_dice``
         self._next_id = 1
         # Body
         self.x, self.y, self.vx, self.vy, self.pol = f(), f(), f(), f(), f()
@@ -162,9 +164,23 @@ class Culture:
 
     # ── Seeding ───────────────────────────────────────────────────────────
 
+    def _dice(self, k: int, what: int) -> np.random.Generator:
+        """Random numbers that belong to one cell and one event of its life.
+
+        They depend on the family tree only, not on what happens elsewhere in the dish, so the same
+        seed tells the same story at any time step.
+        """
+        return np.random.default_rng([self.seed, int(self.line[k]), what])
+
+    @staticmethod
+    def _descend(line: int, which: int) -> int:
+        """Pedigree number of a daughter."""
+        return (line * 6364136223846793005 + 1442695040888963407 * which + 1) & 0x7FFFFFFFFFFFFFFF
+
     def _traits(self, k: int, mother: int | None = None) -> None:
         """Everything that is decided at birth."""
-        r = self.rng
+        self.line[k] = k + 1 if mother is None else self._descend(int(self.line[mother]), 2)
+        r = self._dice(k, 0)
         self.id[k], self._next_id = self._next_id, self._next_id + 1
         self.mother[k] = 0 if mother is None else self.id[mother]
         self.freq[k] = mc.TAU / r.uniform(14.0, 34.0, mc.N_WANDER)
@@ -195,8 +211,8 @@ class Culture:
                 a[k] = a[mother]
         self._nucleus_traits(k)
 
-    def _nucleus_traits(self, k: int) -> None:
-        r = self.rng
+    def _nucleus_traits(self, k: int, what: int = 1) -> None:
+        r = self._dice(k, what)
         self.ang[k] = r.uniform(0, mc.TAU)
         self.tex[k] = r.uniform(0, 64.0, 2)
         self.contrast[k] = r.uniform(0.65, 1.2)
@@ -357,6 +373,12 @@ class Culture:
                         self.nwarp * (1.0 - 0.6 * self.rnd), self.dent, self.nr)
         self._levels(p)
 
+    def settle(self) -> None:
+        """Give every nucleus the size that belongs to its phase at once, then update the picture."""
+        k = np.flatnonzero(self.alive & (self.phase != M))
+        self.narea[k] = self._nucleus_target(k)
+        self.pose()
+
     def _levels(self, p: np.ndarray) -> None:
         red, green = reporter_levels(self.phase, np.where(self.phase == M, self.u, p), self.red0)
         fade = np.where(self.alive, 1.0 - ramp(0.0, 0.36, self.dead), 0.0)
@@ -379,7 +401,7 @@ class Culture:
             j = int(free[0])
             self._traits(j, mother=k)
             keep = self.id[k]
-            self._nucleus_traits(k)                       # both daughters build new nuclei
+            self._nucleus_traits(k, 2)                    # both daughters build new nuclei
             self.id[k] = keep
             self.unborn[j], self.twin[k] = True, j
             self.phase[j], self.timer[j], self.birth[j] = G1, 0.0, 0.0
@@ -452,7 +474,7 @@ class Culture:
                 if ph == G2:
                     room -= 1
                     self.axis[k] = self._long_axis(k)
-                    self.tilt[k] = self.rng.normal(0.0, 0.28)
+                    self.tilt[k] = self._dice(k, 3).normal(0.0, 0.28)
                 self.phase[k], self.timer[k] = ph + 1, over
 
     def _divide(self, k: int, over: float) -> None:
@@ -483,8 +505,10 @@ class Culture:
             self.nx[q], self.ny[q] = sign * c * (poles - sep), sign * s * (poles - sep)
             self.pol[q] = math.atan2(sign * s, sign * c) + 0.8 * self.w[q, mc.W_TURN]     # sisters crawl apart
             self.e1[q] = self.e2[q] = 0.0
-        self.g1_rate[k] = np.clip(self.rng.lognormal(0.0, 0.24), 0.58, 1.7)
-        self.tolerance[k], self.strain[k] = self.rng.exponential(1.0), 0.0
+        self.line[k] = self._descend(int(self.line[k]), 1)
+        dice = self._dice(k, 4)
+        self.g1_rate[k] = np.clip(dice.lognormal(0.0, 0.24), 0.58, 1.7)
+        self.tolerance[k], self.strain[k] = dice.exponential(1.0), 0.0
         self.mother[k] = self.mother[j] = self.id[k]
         self.id[k], self._next_id = self._next_id, self._next_id + 1
         self.n_divisions += 1
@@ -525,7 +549,7 @@ class Culture:
             return False
         self._drop_twin(k)
         self.corpse[k] = self.corpses.add(k, self.x[k] + self.nx[k], self.y[k] + self.ny[k], self.Rb[k],
-                                          math.sqrt(max(self.narea[k], 40.0) / math.pi), self.amp_dna[k], self.rng)
+                                          math.sqrt(max(self.narea[k], 40.0) / math.pi), self.amp_dna[k], self._dice(k, 5))
         self.n_deaths += 1
         return True
 
@@ -561,10 +585,10 @@ class Culture:
         held = 1.0 - ramp(0.42, 0.62, p[bound])
         free = np.ones(len(on))
         free[bound] = 1.0 - held
-        t = self.clock
+        t, own = self.clock, c.spin[on]
         flow = self.wash * 9.0 * ramp(0.45, 1.0, p)
-        ux = free * (0.55 * np.sin(0.23 * t + 1.7 * on) + 0.35 * np.sin(0.41 * t + 0.6 * on)) + flow
-        uy = free * (0.55 * np.sin(0.19 * t + 2.3 * on) + 0.35 * np.cos(0.37 * t + 0.9 * on)) - 0.35 * flow
+        ux = free * (0.55 * np.sin(0.23 * t + 90.0 * own) + 0.35 * np.sin(0.41 * t + 30.0 * own)) + flow
+        uy = free * (0.55 * np.sin(0.19 * t + 120.0 * own) + 0.35 * np.cos(0.37 * t + 50.0 * own)) - 0.35 * flow
         g = 1.0 - math.exp(-h / 1.2) if h > 0 else 0.0
         c.vx[on] += (ux - c.vx[on]) * g
         c.vy[on] += (uy - c.vy[on]) * g

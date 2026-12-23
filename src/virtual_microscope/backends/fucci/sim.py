@@ -195,6 +195,19 @@ class FucciSim(SimBase):
         c, n = self._cult, self.n_cells
         return np.sqrt(c.narea[:n] / math.pi) * c.nuc_scale[:n]
 
+    def sister_nuclei(self, k: int) -> tuple[np.ndarray, np.ndarray] | None:
+        """Centres ``(2, 2)`` and radii ``(2,)`` (um) of the two future nuclei of a dividing cell.
+
+        ``None`` before anaphase.  The first one stays with index ``k`` after the division.
+        """
+        c = self._cult
+        j = int(c.twin[k])
+        if j < 0:
+            return None
+        pair = [k, j]
+        at = np.stack([c.wx[pair] % c.W, c.wy[pair] % c.H], axis=1)
+        return at, np.sqrt(c.narea[pair] / math.pi) * c.nuc_scale[pair]
+
     @property
     def apoptotic(self) -> np.ndarray:
         return self._cult.corpse[: self.n_cells] >= 0
@@ -314,7 +327,7 @@ class FucciSim(SimBase):
 
     def _apply_fucci_intensities(self) -> None:
         """Recompute everything that follows from phase and timer (after a script has edited them)."""
-        self._cult.pose()
+        self._cult.settle()
         self._mixer_reset()
 
     def _invalidate_fucci_cache(self) -> None:
