@@ -36,11 +36,12 @@ def wander(t, freq, phase, out):
 
 
 @njit(cache=True, nogil=True)
-def push_bodies(dt, W, H, n, here, x, y, vx, vy, pol, speed, turn, R, rnd, e1, e2, sep, axc, axs, press, elong):
+def push_bodies(dt, W, H, n, here, x, y, vx, vy, pol, speed, turn, R, rnd, e1, e2, sep, axc, axs, press, elong, ease):
     """Contacts between cell bodies.  A dividing cell consists of two lobes.
 
     Neighbours hold on to each other over short gaps, resist being squeezed, and are flattened
-    against each other.  Rounded cells are stiff and let go of their neighbours.
+    against each other.  Rounded cells are stiff and let go of their neighbours.  ``ease`` (0 to 1) is
+    the freedom of a cell to move: newborn sisters take over their own motion little by little.
     """
     fx, fy, stiff = np.zeros(n), np.zeros(n), np.zeros(n)
     load, s1, s2 = np.zeros(n), np.zeros(n), np.zeros(n)
@@ -106,8 +107,8 @@ def push_bodies(dt, W, H, n, here, x, y, vx, vy, pol, speed, turn, R, rnd, e1, e
             pol[i] += 0.9 * min(v, 0.5) * math.sin(math.atan2(vy[i], vx[i]) - pol[i]) * dt
         go = speed[i] * (1.0 - rnd[i]) * here[i]
         damp = (1.0 - math.exp(-stiff[i] * dt)) / (stiff[i] * dt) if stiff[i] * dt > 1e-6 else 1.0
-        ux = go * math.cos(pol[i]) + fx[i] * damp
-        uy = go * math.sin(pol[i]) + fy[i] * damp
+        ux = (go * math.cos(pol[i]) + fx[i] * damp) * ease[i]
+        uy = (go * math.sin(pol[i]) + fy[i] * damp) * ease[i]
         vx[i] += (ux - vx[i]) * kv
         vy[i] += (uy - vy[i]) * kv
         x[i] = (x[i] + ux * dt) % W
@@ -137,7 +138,7 @@ def ray(nr, k, angle):
 
 
 @njit(cache=True, nogil=True)
-def push_nuclei(dt, W, H, n, firm, wx, wy, nx, ny, nz, ang, nr, dent, tx, ty, tz, R, rnd):
+def push_nuclei(dt, W, H, n, firm, wx, wy, nx, ny, nz, ang, nr, dent, tx, ty, tz, R, rnd, ease):
     """Nuclei are held loosely by their cells, push each other aside, dent, or slide over each other."""
     k0, kz = 1.0 - math.exp(-dt / 2.2), 1.0 - math.exp(-dt / 6.0)
     kd = math.exp(-dt / 2.0)
@@ -145,8 +146,8 @@ def push_nuclei(dt, W, H, n, firm, wx, wy, nx, ny, nz, ang, nr, dent, tx, ty, tz
         if firm[i] <= 0.0:
             continue
         lim = 0.45 * R[i]
-        nx[i] += (tx[i] * lim - nx[i]) * k0
-        ny[i] += (ty[i] * lim - ny[i]) * k0
+        nx[i] += (tx[i] * lim - nx[i]) * k0 * ease[i]
+        ny[i] += (ty[i] * lim - ny[i]) * k0 * ease[i]
         nz[i] += (tz[i] - nz[i]) * kz
         for q in range(N_RAY):
             dent[i, q] *= kd

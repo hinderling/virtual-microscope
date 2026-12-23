@@ -519,9 +519,10 @@ class Culture:
         n, w = self.n, self.w
         local = ramp(0.10, 0.60, self.press)
         speed = 0.0 * self.speed0 if still else self.speed0 * (1.0 - 0.55 * local) * (0.8 + 0.35 * w[:, mc.W_NUCLEOLI]).clip(0.15)
+        ease = np.where(self.phase == G1, ramp(0.0, 2.0, self.birth), 1.0)
         mc.push_bodies(h, self.W, self.H, n, self.here, self.x, self.y, self.vx, self.vy, self.pol, speed,
                        0.16 * w[:, mc.W_TURN], self.Rb, self.rnd, self.e1, self.e2, self.sep, self.ax_c, self.ax_s,
-                       self.press, self.elong)
+                       self.press, self.elong, ease)
         k = np.arange(self.cap)
         # Cells spread out where there is room
         want = self._natural_radius(k) * (1.24 - 0.24 * ramp(0.02, 0.22, self.press))
@@ -534,7 +535,7 @@ class Culture:
             ty = 0.55 * w[:, mc.W_OFF + 1] + back * np.sin(self.pol)
             self.wx, self.wy = self.x + self.nx, self.y + self.ny
             mc.push_nuclei(h, self.W, self.H, n, firm, self.wx, self.wy, self.nx, self.ny, self.nz, self.ang, self.nr,
-                           self.dent, tx, ty, 1.4 * w[:, mc.W_DEPTH], self.Rb, self.rnd)
+                           self.dent, tx, ty, 1.4 * w[:, mc.W_DEPTH], self.Rb, self.rnd, ease)
         self.ang += 0.10 * w[:, mc.W_SPIN] * h
         born = self.alive & (self.phase != M)
         gain = 1.0 - math.exp(-h / 3.5)

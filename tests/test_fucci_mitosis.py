@@ -99,14 +99,14 @@ def test_fucci_continuous_mitosis_stages_and_zero_pop_handoff():
     assert pole_sig > mid_sig * 1.6, f"Expected separated anaphase poles: poles={pole_sig:.1f}, mid={mid_sig:.1f}"
     assert sim._geminin_intensity[target] < 0.15
 
-    # 4. Late Telophase (u = 0.95) -> Division handoff (step dt=1.0)
-    sim._fucci_timer[target] = 9.5
+    # 4. End of telophase -> division handoff, looked at closely (a jump, not the drift of a whole second)
+    sim._fucci_timer[target] = 9.9
     sim._apply_fucci_intensities()
     sim._invalidate_fucci_cache()
     (cm_pre, cp_pre), (rtm_pre, rtp_pre) = sim.sister_nuclei(target)
     born_before = {int(i) for i in sim.cell_ids[sim.alive]}
 
-    sim.step(dt=1.0)
+    sim.step(dt=0.2)
     assert sim._fucci_phase[target] == 0, "Target cell should have entered G1 after completing M"
     newborn = [k for k in np.flatnonzero(sim.alive) if int(sim.cell_ids[k]) not in born_before]
     assert len(newborn) >= 2, "Division should create two daughter cells"
@@ -118,10 +118,10 @@ def test_fucci_continuous_mitosis_stages_and_zero_pop_handoff():
 
     err_parent = float(np.linalg.norm(pos[target] - cm_pre))
     err_child = float(np.linalg.norm(pos[child_idx] - cp_pre))
-    assert err_parent < 1.2, f"Parent nucleus jumped {err_parent:.2f} px at division handoff"
-    assert err_child < 1.2, f"Child nucleus jumped {err_child:.2f} px at division handoff"
-    assert abs(float(sim.nucleus_radii[target]) - rtm_pre) < 0.6
-    assert abs(float(sim.nucleus_radii[child_idx]) - rtp_pre) < 0.6
+    assert err_parent < 0.6, f"Parent nucleus jumped {err_parent:.2f} px at division handoff"
+    assert err_child < 0.6, f"Child nucleus jumped {err_child:.2f} px at division handoff"
+    assert abs(float(sim.nucleus_radii[target]) - rtm_pre) < 0.3
+    assert abs(float(sim.nucleus_radii[child_idx]) - rtp_pre) < 0.3
 
 
 def test_fucci_nocodazole_metaphase_arrest_and_showcase():
