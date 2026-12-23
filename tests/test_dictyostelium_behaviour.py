@@ -202,3 +202,17 @@ def test_reset_while_the_clock_is_running():
         stop.set()
         ticking.join(timeout=5)
     assert not ticking.is_alive()
+
+
+def test_freshly_filled_well_looks_like_a_lawn():
+    """Cells moved into a round well take their pseudopods with them."""
+    from virtual_microscope.engine.wellplate import PlateSpec, WellPlateBridge
+
+    plate = PlateSpec(name="micro-circle", rows=1, columns=1, well_spacing_um=(1000.0, 1000.0),
+                      well_size_um=(600.0, 600.0), circular=True)
+    sim = WellPlateBridge("dictyostelium", plate=plate, seed=13).get_well_sim("A1", catch_up=False)
+    pop = sim.population
+    reach = np.linalg.norm(pop.P[..., :2] - pop.B[:, :1, :2], axis=-1)[pop.P[..., am.P_S] > 0.02]
+    assert reach.max() < 25.0
+    _view(sim, 0, 10)
+    assert 0.1 < np.mean(sim.get_label_image() > 0) < 0.6

@@ -145,6 +145,7 @@ class Population:
 
     def _put(self, idx, x, y, angle) -> None:
         C, B = self.C, self.B
+        self.P[idx] = 0.0      # pseudopods do not stay behind
         c, s = np.cos(angle), np.sin(angle)
         C[idx, am.C_PX], C[idx, am.C_PY] = c, s
         C[idx, am.C_CX], C[idx, am.C_CY] = x, y
