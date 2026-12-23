@@ -562,8 +562,11 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
             drift = -(vx * _COS[v] + vy * _SIN[v]) + (-vx * _SIN[v] + vy * _COS[v]) * d1 / rv
             drdt[v] = normal + curv + drift
         cleave = form[i, F_CLEAVE]
+        # cortical tension of a detached cell pulls it into a ball
+        ball = np.sqrt(area / np.pi)
+        k_ball = 1.0 - np.exp(-dt * 0.45 * (1.0 - spread) ** 2)
         for v in range(nv):
-            r[i, v] += drdt[v] * dt
+            r[i, v] += drdt[v] * dt + (ball - r[i, v]) * k_ball
             if cleave > 0.0:              # the contractile ring and the spindle set the shape
                 c = _COS[v] * np.cos(st[SPINDLE]) + _SIN[v] * np.sin(st[SPINDLE])
                 goal = _dumbbell(c, form[i, F_SEP], form[i, F_LOBE], form[i, F_NECK])
@@ -988,11 +991,12 @@ class Population:
             self.velocities[row] = 0.0
             self.modes[row] = rng.standard_normal((N_MODE, 2))
             t, s = self.traits[row], self.state[row]
-            size, expression = t[AREA0] * s[GROWTH], t[EXPR_H2B:].copy()
+            size, inherited = t[AREA0] * s[GROWTH], t[EXPR_H2B:].copy()
             fresh = np.zeros((1, N_TRAIT))
             self._draw_traits(rng, fresh, 0.5 * (t[BASE_R] + self.base_radius * rng.uniform(0.76, 1.24, 1)))
+            fresh[0, AREA0] = max(np.sqrt(t[AREA0] * fresh[0, AREA0]), life.BIRTH_SIZE * size)
             t[:] = fresh[0]
-            t[EXPR_H2B:] = expression               # sisters inherit the clone's expression
+            t[EXPR_H2B:] = inherited                # sisters keep the expression level of the clone
             s[STAGE], s[CLOCK], s[AGE], s[ROUND_TARGET] = INTERPHASE, 0.0, 0.0, 1.0
             s[GROWTH] = life.BIRTH_SIZE * size / t[AREA0]
             s[NUC_ANG] = spindle + 0.5 * np.pi

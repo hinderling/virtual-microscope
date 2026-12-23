@@ -45,7 +45,7 @@ N_GRANULE = 46                  # vesicles, lysosomes, lipid droplets
 N_GOLGI = 22
 N_ENDO = 30
 N_NUCLEOLI = 5
-N_REMAINS = 16                  # apoptotic bodies
+N_REMAINS = 24                  # apoptotic bodies
 N_FRAGMENT = 6                  # pieces of an apoptotic nucleus
 ROD_BEADS = 6
 
@@ -97,13 +97,13 @@ class _Look:
         self.endo = np.column_stack([
             rng.uniform(0, _TWO_PI, n), rng.beta(1.0, 1.6, n) + 0.04, rng.uniform(0.15, 0.34, n),
             0.25 + rng.gamma(1.5, 0.28, n).clip(0, 1.6), rng.normal(0.0, 0.8, n)])
-        # when detached: uneven outline, blebs (direction, width, size, pace)
-        self.lumps = rng.normal(0.0, 1.0, (4, 2)) * np.array([0.032, 0.014, 0.008, 0.005])[:, None]
-        self.blebs = np.column_stack([rng.uniform(0, _TWO_PI, 8), rng.uniform(0.16, 0.36, 8), rng.uniform(0.14, 0.48, 8)])
+        # blebs of a detached cell: direction, width, size
+        self.blebs = np.column_stack([rng.uniform(0, _TWO_PI, 11), rng.uniform(0.15, 0.42, 11), rng.uniform(0.55, 1.15, 11)])
+        self.blebs[:, 2] *= self.blebs[:, 1]                       # as high as they are wide
         # what is left of it after apoptosis: direction, distance, radius (um); pieces of the nucleus
         n = N_REMAINS
-        self.remains = np.column_stack([rng.uniform(0, _TWO_PI, n), np.sqrt(rng.uniform(0.0, 1.0, n)),
-                                        (0.8 + rng.gamma(2.0, 0.45, n)).clip(0.8, 3.0)])
+        self.remains = np.column_stack([rng.uniform(0, _TWO_PI, n), rng.beta(1.6, 1.3, n),
+                                        (0.45 + rng.gamma(1.1, 0.75, n)).clip(0.45, 3.4)])
         k = int(rng.randint(3, N_FRAGMENT + 1))
         self.fragments = np.column_stack([rng.uniform(0, _TWO_PI, N_FRAGMENT), np.sqrt(rng.uniform(0.05, 1.0, N_FRAGMENT)),
                                           rng.uniform(0.7, 1.7, N_FRAGMENT) * (np.arange(N_FRAGMENT) < k)])
@@ -151,8 +151,9 @@ def _lookup(r: np.ndarray, ang: np.ndarray) -> np.ndarray:
     return r[rows, k % N_OUT] * (1 - f) + r[rows, (k + 1) % N_OUT] * f
 
 
-def _oval(a, b, rel) -> np.ndarray:
-    return a * b / np.sqrt(b * b + (a * a - b * b) * np.square(np.sin(rel)))
+def _oval(a, b, rel, power) -> np.ndarray:
+    """Superellipse r(rel): an ellipse for ``power`` 2, a blunt bar for larger ones."""
+    return (np.abs(np.cos(rel) / a) ** power + np.abs(np.sin(rel) / b) ** power) ** (-1.0 / power)
 
 
 class CellRenderer:
@@ -161,7 +162,7 @@ class CellRenderer:
     PHASE_BG = 128.0
     RING_T = 0.88               # amplitude transmission of the phase ring
     LENS_GAIN = 1.45            # round cells focus light like ball lenses
-    HALO, SHADE = 1.9, 0.10     # thick flanks: light thrown outside, light regained inside
+    HALO, SHADE = 1.6, 0.10     # thick flanks: light thrown outside, light regained inside
     HALO_PX = 7.0               # width of the phase ring's low-pass (px at 10x)
     PHASE_WALL, PHASE_WALL_EDGE = 88, 205
     WALL_EDGE_UM = 6.0
@@ -230,21 +231,19 @@ class CellRenderer:
         sheet = np.maximum(sheet, 2.6 * (spread * (1.0 - spread))[:, None])
         r = r + wob * (0.15 + 0.85 * sheet)          # an edge under tension is smooth
 
-        # detached cells are lumpy, dying ones bleb all over; sisters start with the shape of their mother
-        calm = np.where(stage == MITOSIS, 0.8 * (1.0 - ease(clock, 14.0, 20.0)), ease(age, 0.0, 6.0))
-        rough = np.where(dying, 1.0, calm) * np.minimum(1.0, 1.8 * (1.0 - spread))
+        # detached cells are never perfect spheres.  The bumps are a function of place and time, so that
+        # two daughters start with the very outline of their mother
+        rough = np.minimum(1.0, 1.8 * (1.0 - spread))
         some = np.flatnonzero(rough > 1e-3)
         if len(some):
-            lumps, blebs = stack("lumps")[some], stack("blebs")[some]
-            f = np.zeros((len(some), N_OUT))
-            for m in range(4):
-                for c, wave in enumerate((_WAVE_C[m + 2], _WAVE_S[m + 2])):
-                    f += (lumps[:, m, c] + 0.007 * wander(keys[some] + 500 + 2 * m + c, t, 6.0))[:, None] * wave
-            boil = np.where(dying, ease(clock, *life.T_BLEB), 0.10)[some]
+            x, y = cen[some, 0, None] + r[some] * _COS, cen[some, 1, None] + r[some] * _SIN
+            f = 0.034 * self.tiles.bumps(0.27 * x, 0.27 * y, t) + 0.013 * self.tiles.bumps(0.9 * x + 31.0, 0.9 * y, t)
+            blebs = stack("blebs")[some]
+            boil = np.where(dying, ease(clock, *life.T_BLEB), 0.18 * np.where(stage == MITOSIS, 0.0, ease(age, 1.0, 6.0)))[some]
             for b in range(blebs.shape[1]):
-                grown = boil * np.clip(0.35 + 0.75 * wander(keys[some] + 540 + b, t, 2.2), 0.0, 1.3)
+                grown = boil * ease(0.45 + 0.5 * wander(keys[some] + 540 + b, t, 2.0))      # they swell and shrink back
                 d = np.abs((_ANG[None, :] - blebs[:, b, 0, None] + np.pi) % _TWO_PI - np.pi)
-                f += (grown * blebs[:, b, 2])[:, None] * np.exp(-(d / blebs[:, b, 1, None]) ** 2)
+                f += (grown * blebs[:, b, 2])[:, None] * np.exp(-(d / blebs[:, b, 1, None]) ** 4)
             r[some] *= 1.0 + rough[some, None] * f
 
         # nucleus: irregular oval, slowly wobbling; or a bar of condensed chromosomes
@@ -262,7 +261,7 @@ class CellRenderer:
         ang = st[:, cl.NUC_ANG].copy()
         turn = (st[:, cl.SPINDLE] + 0.5 * np.pi - ang + 0.5 * np.pi) % np.pi - 0.5 * np.pi
         ang += np.where(stage == MITOSIS, turn * plate, 0.0)
-        nr = _oval(a[:, None], b[:, None], _ANG[None, :] - ang[:, None])
+        nr = _oval(a[:, None], b[:, None], _ANG[None, :] - ang[:, None], 2.0 + 2.2 * plate[:, None])
         shape_h = stack("nuc_h").reshape(-1, 5, 2) * (1.0 + 1.1 * cond)[:, None, None] * (1.0 - 0.8 * collapse)[:, None, None]
         shape_h *= np.where(stage == MITOSIS, 1.0 - ease(clock, 14.0, 20.0), ease(age, 0.0, 8.0))[:, None, None]
         ca, sa = [], []
@@ -273,6 +272,11 @@ class CellRenderer:
             ca.append(u * c - v * s)
             sa.append(u * s + v * c)
         nr *= 1.0 + _harmonics(ca, sa, range(2, 7))
+        ragged = np.flatnonzero(plate > 0.02)                    # chromosome arms stick out of a mitotic figure
+        if len(ragged):
+            for sign in (1.0, -1.0):                             # (both sets of chromatids share one outline)
+                x, y = nuc[ragged, 0, None] + sign * nr[ragged] * _COS, nuc[ragged, 1, None] + sign * nr[ragged] * _SIN
+                nr[ragged] *= 1.0 + 0.10 * plate[ragged, None] * self.tiles.bumps(1.5 * x, 1.5 * y, t)
         # squeezed where the cell is narrow
         px = nuc[:, None, 0] + nr * _COS - cen[:, None, 0]
         py = nuc[:, None, 1] + nr * _SIN - cen[:, None, 1]
@@ -428,7 +432,7 @@ class CellRenderer:
         keys = g["keys"][i, None] + 7000 + 13 * np.arange(N_REMAINS)
         clock = g["clock"][i, None]
         up = ease(clock, *life.T_LIFT)
-        radius = 0.85 * g["r"][i].mean(axis=1)[:, None] * tab[..., 1] * (1.0 + 0.9 * up)
+        radius = 0.80 * g["r"][i].mean(axis=1)[:, None] * tab[..., 1] * (1.0 + 0.9 * up)
         pos = g["cen"][i, None] + radius[..., None] * np.stack([np.cos(tab[..., 0]), np.sin(tab[..., 0])], -1)
         pos = pos + jiggle(keys, t) * (0.6 + 2.5 * up)[..., None]
         pos = pos + np.array([g["looks"][k].drift for k in i])[:, None] * (up ** 1.5)[..., None]
@@ -543,8 +547,8 @@ class CellRenderer:
             threads = self._threads(vis, origin, scale, shape)
             phi += FIBRE_RAD * threads
             scat += 0.3 * threads
-            self._draw_remains(phi, g, t, origin, scale, 0.42)
-            self._draw_remains(lens, g, t, origin, scale, 0.10)
+            self._draw_remains(phi, g, t, origin, scale, 0.30)
+            self._draw_remains(lens, g, t, origin, scale, 0.13)
             self._ball_lenses(lens, g, origin, scale)
         else:
             phi, scat, body = (np.zeros(shape, np.float32) for _ in range(3))
@@ -584,7 +588,7 @@ class CellRenderer:
         """
         phi = phi - body + BODY_RAD * np.tanh(body / BODY_RAD) + 0.09 * body
         rel = self._zernike(phi, scale)
-        steep = np.minimum(np.maximum(body - 0.35, 0.0), 0.9)
+        steep = np.minimum(np.maximum(body - 0.45, 0.0), 0.9)
         glow = 0.65 * blur(steep, 1.6 * scale + 0.5) + 0.75 * blur(steep, 5.0 * scale + 0.5)
         rel = rel + self.HALO * glow * np.exp(-body / 0.16) + self.SHADE * glow
         # round cells focus the light: brightest in the middle, falling off towards the edge

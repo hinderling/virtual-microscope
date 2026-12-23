@@ -11,8 +11,8 @@ N_OUT = 384                     # outline samples for drawing (smooth at 100x)
 
 # optical path (radians at 550 nm)
 RAD_PER_UM = 0.21               # cytoplasm against medium
-NUCLEUS_RAD = -0.13             # nucleoplasm is less dense than the organelle-rich cytoplasm
-ENVELOPE_RAD = 0.15
+NUCLEUS_RAD = -0.19             # nucleoplasm is less dense than the organelle-rich cytoplasm
+ENVELOPE_RAD = 0.21
 NUCLEOLUS_RAD = 0.40
 RUFFLE_RAD = 0.24
 WEB_RAD = 0.125                 # mitochondria, vesicles, granules
@@ -140,9 +140,11 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                 rise = 1.0 - np.exp(-(d / wf) ** 2)
                 h = (LAMELLA_H * (1.0 - np.exp(-d / 0.45)) * (1.0 + 0.18 * g2)
                      + (SLAB_H * (1.0 - 0.45 * sh) + hm * np.exp(-m2 * (0.75 + 0.25 * m2))) * rise)
+                dome = 0.0
                 if flat > 0.0:
                     dd = min(d, deep)
-                    ball = low * (1.7 * np.sqrt(dd * (2.0 * deep - dd)) + 4.0 * (1.0 - np.exp(-d / shape[i, S_SOFT])))
+                    dome = np.sqrt(dd * (2.0 * deep - dd)) / deep
+                    ball = low * (1.7 * dome * deep + 4.0 * (1.0 - np.exp(-d / shape[i, S_SOFT])))
                     h = h * spread + ball * flat
 
                 # nucleus
@@ -181,7 +183,7 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                 org = 0.0
                 if webby > 0.0:
                     near = np.exp(-max(out_n, 0.0) / (0.75 * lm)) * (0.25 + 0.75 * rise) * rise
-                    near *= (1.0 - 0.72 * inside) * webby
+                    near *= (1.0 - 0.85 * inside) * webby
                     if near > 0.02:
                         ox, oy = ndx + 0.55 * g2, ndy + 0.55 * g3
                         org = near * (web_at[i, 0, 0] * _sample(web, (ox + web_at[i, 0, 1]) * tex_scale, (oy + web_at[i, 0, 2]) * tex_scale)
@@ -193,13 +195,16 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                 if act > 0.02 and d < 12.0:
                     # one tile period around the cell, so the pattern closes on itself
                     a = _sample(ridges, (t / N_OUT) * ridges.shape[0] + tex[i, 0] * tex_scale,
-                                (d + 0.55 * g2 - 0.75 * time + tex[i, 1]) * tex_scale)
-                    ruf = act * spread * np.exp(-((d - 2.2) / 4.0) ** 2) * max(0.0, a - 0.25) * (1.0 - np.exp(-d * 1.5))
+                                (d + 0.8 * g2 + 0.5 * g3 - 0.75 * time + tex[i, 1]) * tex_scale)
+                    ruf = (act * spread * np.exp(-((d - 1.8) / 3.2) ** 2) * max(0.0, a - 0.35) * (1.0 - np.exp(-d * 1.5))
+                           * _ease(0.55 + 0.5 * g3))
 
                 if mode == 0:
                     body = RAD_PER_UM * h
                     base[y, x] += cover * body
-                    phi = body + (0.013 * g1 + 0.018 * g2) * min(1.0, 0.4 + 0.3 * h) * (0.35 + 0.65 * spread)
+                    phi = body + (0.013 * g1 + 0.018 * g2) * min(1.0, 0.4 + 0.3 * h)
+                    if flat > 0.0:               # the crowded interior of a round cell, seen through its bulge
+                        phi += flat * (0.075 * g1 + 0.06 * g3 + 0.05 * _sample(chroma, ty, tx)) * rise
                     phi += WEB_RAD * org + RUFFLE_RAD * ruf + 0.05 * act * np.exp(-(d / 0.7) ** 2)
                     if inside > 0.0:
                         ch = _sample(chroma, tx, ty)
@@ -217,7 +222,7 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                     out[y, x] += cover * level[i, 0] * val
                 else:
                     # widefield: signal ~ concentration x thickness, saturating with depth of field
-                    hc = 6.5 * (1.0 - np.exp(-h / 6.5))
+                    hc = 6.5 * (1.0 - np.exp(-h / 6.5)) * spread + 7.4 * (0.3 * rise + 0.7 * dome) * flat
                     cyt = level[i, 0] * hc * (1.0 + 0.09 * g1 + 0.10 * g2 - 0.13 * org)
                     if inside > 0.0:
                         ch = _sample(chroma, tx, ty)

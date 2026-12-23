@@ -98,7 +98,7 @@ def body_form(base_r, area0, growth, stage, clock, age, spread, out):
     out[:, F_AREA] = area = area0 * growth * (1.0 - 0.42 * shrink)
     round_r = np.sqrt(ROUND_AREA * area / np.pi)
     cond = condensation(stage, clock, age)
-    out[:, F_NUC] = size * (1.0 - 0.28 * cond) * (1.0 - 0.45 * np.where(dying, ease(clock, *T_PYKNOSIS), 0.0))
+    out[:, F_NUC] = np.minimum(size, 1.0) * (1.0 - 0.28 * cond) * (1.0 - 0.45 * np.where(dying, ease(clock, *T_PYKNOSIS), 0.0))
     q = furrow(stage, clock)
     s = np.clip(spread, 0.0, 1.0)
     s = s * s * (3.0 - 2.0 * s)

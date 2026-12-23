@@ -99,7 +99,7 @@ class Tiles:
         self.coarse = [tile(1.3) for _ in range(4)]
         self.chromatin = 0.70 * tile(0.34) + 0.75 * tile(0.95)
         # ridges running along the edge: long in x (arc length), narrow in y (depth)
-        self.ridges = tile(1.0, (k[None, :] * 1.5) ** 2 + (k[:, None] * 0.36) ** 2)
+        self.ridges = tile(1.0, (k[None, :] * 1.05) ** 2 + (k[:, None] * 0.36) ** 2)
         # stains and unevenness of the plastic, fixed to the sample
         self.film = 0.6 * tile(1.6) + 0.8 * tile(5.0) + 0.35 * tile(0.5)
         self.web = _organelle_web(int(self.WORLD * self.WEB_RES), self.WEB_RES, rng)
@@ -141,6 +141,17 @@ class Tiles:
                 out.append(self._resample(mix, scale))
             self._now = (key, tuple(out))
         return self._now[1]
+
+    def bumps(self, x: np.ndarray, y: np.ndarray, t: float) -> np.ndarray:
+        """Coarse grain at the points ``x, y`` (um), renewed within seconds."""
+        tile = self.cytosol(t, self.RES)[1]
+        n = tile.shape[0]
+        x, y = (x * self.RES) % n, (y * self.RES) % n
+        i, j = x.astype(int), y.astype(int)
+        fx, fy = x - i, y - j
+        i, j = i % n, j % n
+        i1, j1 = (i + 1) % n, (j + 1) % n
+        return (tile[j, i] * (1 - fx) + tile[j, i1] * fx) * (1 - fy) + (tile[j1, i] * (1 - fx) + tile[j1, i1] * fx) * fy
 
     def web_layers(self, keys: np.ndarray, t: float) -> np.ndarray:
         """(cell, 2 layers, [weight, x, y]): the organelle web is renewed in two alternating layers.
