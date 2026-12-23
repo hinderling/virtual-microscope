@@ -317,7 +317,7 @@ def test_fibres_run_along_migrating_cells():
     def deviation(angle, axis):
         return np.degrees(np.abs(np.arctan(np.tan(angle - axis))))
 
-    rows = []
+    rows, cells = [], []
     for seed in (1, 3, 42):
         sim = make(seed=seed, n_cells=18)
         s = sim.culture.s
@@ -336,6 +336,7 @@ def test_fibres_run_along_migrating_cells():
                 x, y = f[:, K.F_X1] - f[:, K.F_X0], f[:, K.F_Y1] - f[:, K.F_Y0]
                 angle, mass = np.arctan2(y, x), f[:, K.F_W] * np.hypot(x, y)
                 rows.append(np.stack([deviation(angle, c[K.AXIS]), deviation(angle, math.atan2(way[1], way[0])), mass], 1))
+                cells.append(deviation(0.5 * np.angle((mass * np.exp(2j * angle)).sum()), c[K.AXIS]))
     assert len(rows) > 60
     q = np.concatenate(rows)
 
@@ -346,6 +347,7 @@ def test_fibres_run_along_migrating_cells():
     assert share(0, 35.0) > 0.88
     assert share(0, 60.0) > 0.95            # ... and hardly any across the cell
     assert share(1, 25.0) > 0.68            # (0.28 without any relation)
+    assert np.mean(np.array(cells) > 35.0) < 0.065      # cells striped crosswise are the exception
 
 
 def test_lamellipodium_is_a_band_of_a_few_micrometres():
