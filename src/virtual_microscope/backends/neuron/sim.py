@@ -279,7 +279,7 @@ class NeuronSim(SimBase):
         # Thick stretches lie flat on the carpet: broader than tall
         self._flat = 1.0 / (1.0 + (net.r / 4.6) ** 2)
         # MAP2 binds the microtubules of dendrites: more of it there than in the cell body
-        self._map2 = 1.0 + 0.6 * np.clip((net.s - r_soma) / 45.0, 0.0, 1.0) + 0.7 * np.clip((net.s - 60.0) / 110.0, 0.0, 1.0)
+        self._map2 = 1.0 + 0.6 * np.clip((net.s - r_soma) / 45.0, 0.0, 1.0) + 1.1 * np.clip((net.s - 60.0) / 110.0, 0.0, 1.0)
         self._root_amp *= self._flat
         self._near = [np.array(v, np.int64) for v in self._near]
         self._dend = np.flatnonzero(net.kind == DENDRITE)

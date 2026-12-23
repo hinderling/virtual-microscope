@@ -398,7 +398,7 @@ def _movie_neuron(seed: int = 0) -> list[np.ndarray]:
             sim.state_devices["Perfusion"] = {"state": 5, "label": "Drug_B"}
         if i > 0:
             # Crawling and growth are shown faster than the electrical activity
-            sim.step(dt=0.5 if i < 30 else 0.12 if i < 70 else 0.2)
+            sim.step(dt=0.5 if i < 30 else 0.12 if i < 70 else 0.27)
 
         a = smoothstep(30.0, 42.0, float(i))
         if a <= 0.0:
