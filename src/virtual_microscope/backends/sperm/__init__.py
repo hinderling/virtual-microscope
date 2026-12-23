@@ -87,12 +87,12 @@ from virtual_microscope.backends.sperm.sim import SpermSim
 from virtual_microscope._init_standard import load_cfg
 
 
-def create_sim(n_sperm=36, seed=42, **kwargs) -> SpermSim:
+def create_sim(n_sperm=96, seed=42, **kwargs) -> SpermSim:
     """Create a sperm CASA simulation."""
     return SpermSim(n_sperm=n_sperm, seed=seed, **kwargs)
 
 
-def setup_sperm(n_sperm=36, seed=42, realtime=None, **kwargs):
+def setup_sperm(n_sperm=96, seed=42, realtime=None, **kwargs):
     """Programmatic setup — .cfg is single source of truth for devices."""
     sim = create_sim(n_sperm=n_sperm, seed=seed, **kwargs)
     core = load_cfg(sim, Path(__file__).parent / "sperm.cfg", realtime=realtime)
