@@ -363,44 +363,46 @@ def _movie_mito(seed: int = 0) -> list[np.ndarray]:
 
 
 def _movie_neuron(seed: int = 0) -> list[np.ndarray]:
-    """DIV 14 hippocampal neurons: phase over astrocyte carpet -> ChR2 SLM cascade -> Bicuculline burst."""
+    """Hippocampal culture: glia, growth cones and microglia in phase -> a light-evoked cascade -> bicuculline bursts."""
     from virtual_microscope.backends.neuron import create_sim
 
     stop_realtime_engine()
     sim = create_sim(n_neurons=8, world_size=512, seed=seed, internal_scale=4)
     sim.auto_step = False
-    sim._ca_base_dim = 0.58
 
     adj = sim.get_connectivity_ground_truth().get("adjacency", {})
     cands = [i for i, n in enumerate(sim.neurons) if not n.get("inhibitory") and len(adj.get(i, [])) >= 1]
     tgt_i = max(cands, key=lambda i: len(adj.get(i, []))) if cands else 0
-    tgt = sim.neurons[tgt_i]
-    tx, ty, sr = int(round(tgt["soma_x"])), int(round(tgt["soma_y"])), int(round(tgt["soma_r"] * 1.45))
-    slm_mask = np.zeros((512, 512), dtype=np.uint8)
-    cv2.circle(slm_mask, (tx, ty), sr, 255, -1)
     yy, xx = np.ogrid[:512, :512]
-    ring = np.exp(-0.5 * ((np.hypot(xx - tx, yy - ty) - sr) / 1.4) ** 2)[..., None]
+
+    def spot():
+        n = sim.neurons[tgt_i]
+        d = np.hypot(xx - n["soma_x"], yy - n["soma_y"])
+        r = 1.2 * n["soma_r"]
+        return (d < r).astype(np.uint8) * 255, np.exp(-0.5 * ((d - r - 4.0) / 1.4) ** 2)[..., None]
 
     frames: list[np.ndarray] = []
-    for i in range(96):
-        if i == 38:
-            sim.apply_slm_mask(slm_mask)
-        elif i == 43:
+    for i in range(120):
+        if i == 52:
+            sim.apply_slm_mask(spot()[0])
+        elif i == 57:
             sim.apply_slm_mask(np.zeros((512, 512), dtype=np.uint8))
-        elif i == 66:
+        elif i == 74:
             sim.state_devices["Perfusion"] = {"state": 5, "label": "Drug_B"}
         if i > 0:
-            sim.step(dt=0.65 if i < 24 else 0.90)
+            # Crawling and growth are shown faster than the electrical activity
+            sim.step(dt=0.5 if i < 30 else 0.12)
 
-        a = smoothstep(18.0, 32.0, float(i))
+        a = smoothstep(30.0, 42.0, float(i))
         if a <= 0.0:
             frames.append(to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0)))
             continue
-        map2_rgb = tint_linear(snap_mode(sim, mode=1, exposure=54.0), LUT_GFP, gain=1.16, floor=1.5)
-        syn_rgb = tint_linear(snap_mode(sim, mode=2, exposure=54.0), LUT_MAGENTA, gain=1.15, floor=1.5)
+        map2_rgb = tint_linear(snap_mode(sim, mode=1, exposure=54.0), LUT_GFP, gain=1.16, floor=5.0)
+        syn_rgb = tint_linear(snap_mode(sim, mode=2, exposure=54.0), LUT_MAGENTA, gain=1.15, floor=4.0)
         fluo = screen_merge(map2_rgb, syn_rgb)
-        if 38 <= i < 45:
-            fluo = np.clip(fluo.astype(np.float32) + ring * np.array([40.0, 195.0, 255.0]) * 0.60, 0, 255).astype(np.uint8)
+        if 52 <= i < 57:
+            ring = spot()[1] * np.array([40.0, 195.0, 255.0]) * 0.60
+            fluo = np.clip(fluo.astype(np.float32) + ring, 0, 255).astype(np.uint8)
         frames.append(crossfade(to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0)), fluo, a) if a < 1.0 else fluo)
 
     del sim

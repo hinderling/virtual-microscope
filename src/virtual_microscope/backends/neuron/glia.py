@@ -46,13 +46,13 @@ def _sheet(thick, lipo, cell, cx, cy, ca, sa, asp, size, wx, wy, hole, tiles, re
             e = 0.5 * (d2 - d1) * 58.0                       # distance to the border
             # Filaments run along the cell and bend with it
             u = (px * ca[k] + py * sa[k]) * 0.13 + k * 31.0
-            v = (py * ca[k] - px * sa[k]) * 1.25 + 0.6 * wx[y, x]
+            v = (py * ca[k] - px * sa[k]) * 1.25 + 1.15 * wx[y, x] - 0.5 * wy[y, x]
             fib = _tile(tiles, 1.0, 0.0, u, v)
             patch = _tile(tiles, 0.0, 1.0, px * 0.16 + 50.0, py * 0.16)
             mott = 0.75 * _tile(tiles, 0.7, 0.7, px * 0.9, py * 0.9 + 77.0) + 0.65 * _tile(tiles, 0.7, -0.7, py * 2.3, px * 2.3)
             body = math.exp(-(d1 / 0.42) ** 2)
             t = 0.42 + 1.25 * body + 0.10 * patch + (0.10 + 0.10 * body) * mott
-            t += 0.17 * fib * min(1.0, max(0.0, 0.55 + 0.6 * patch)) * (1.0 - 0.6 * body)
+            t += 0.12 * fib * min(1.0, max(0.0, 0.55 + 0.6 * patch)) * (1.0 - 0.6 * body)
             # Ragged margin: a step over the neighbour's lamella, only partly in evidence
             vis = min(1.0, max(0.0, 0.45 + 0.75 * patch))
             t += vis * (0.30 * math.exp(-0.5 * (e / 1.1) ** 2) - 0.24 * math.exp(-0.5 * ((e - 3.4) / 1.7) ** 2))

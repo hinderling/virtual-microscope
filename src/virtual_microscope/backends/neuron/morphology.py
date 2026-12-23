@@ -160,7 +160,7 @@ def _grow_dendrites(rng, sx, sy, sr, p_cell, p_ang, p_rad, p_budget, p_branch, l
             y += ds * math.sin(th)
             theta[c] = th
             target[c] = max(0.52, target[c] * math.exp(-ds / 260.0))
-            ease = 0.24 if order[c] == 0 and k < 16 else 0.34
+            ease = 0.17 if order[c] == 0 and k < 24 else 0.34
             X[c, k + 1], Y[c, k + 1] = x, y
             R[c, k + 1] = R[c, k] + ease * (target[c] - R[c, k])
             S[c, k + 1] = S[c, k] + ds
@@ -411,9 +411,11 @@ def grow_culture(rng, somata: list[dict], n_visible: int, size: float, *, n_thro
         r = R[c, :m].copy()
         interneuron = somata[int(cell[c])]["inhibitory"]
         # Calibre is never constant: gentle swellings (mitochondria), beaded in interneurons
-        r *= 1.0 + (0.17 if interneuron else 0.09) * _coloured(rng, m, 2.6 if interneuron else 4.0)
+        swell = (0.20 if interneuron else 0.10) * _coloured(rng, m, 3.4 if interneuron else 4.6)
+        swell[1:-1] = 0.25 * (swell[:-2] + swell[2:]) + 0.5 * swell[1:-1]
+        r *= 1.0 + swell * (1.0 - 0.6 * np.exp(-S[c, :m] / 30.0))
         tail = min(6, m)
-        r[-tail:] *= np.linspace(1.0, 0.45, tail)
+        r[-tail:] *= np.linspace(1.0, 0.3, tail)
         chains.append((xy[:, 0], xy[:, 1], r, S[c, :m].copy(), DENDRITE, int(cell[c]), int(pc[c]), int(pk[c]), None))
 
     dx = np.concatenate([c[0] for c in chains])

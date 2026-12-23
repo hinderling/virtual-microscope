@@ -99,8 +99,8 @@ class Microglia:
             self.x[i] += h * self.vx[i]
             self.y[i] += h * self.vy[i]
 
-    def outline(self, i: int) -> np.ndarray:
-        """Polar table: broad ruffled front, narrow rear drawn out into a tail."""
+    def outline(self, i: int) -> tuple[np.ndarray, np.ndarray]:
+        """Polar tables of the thin sheet (ruffled front, tail, processes) and of the thick body."""
         a = polar_angles() - self.heading[i]
         fast = min(1.0, math.hypot(self.vx[i], self.vy[i]) / 2.1)
         front = np.exp(1.5 * (np.cos(a) - 1.0))
@@ -109,6 +109,7 @@ class Microglia:
         s, u = self.shape.value[i], self.ruffle.value[i]
         for m in range(5):
             r = r + (0.13 / (m + 1.4)) * (s[0, m] * np.cos((m + 2) * a) + s[1, m] * np.sin((m + 2) * a))
+        body = 0.34 + 0.40 * r + 0.10 * np.cos(2.0 * a) * (0.4 + fast)
         for m in range(6):
             r = r + (0.006 + 0.020 * front) * (u[0, m] * np.cos((m + 6) * a) + u[1, m] * np.sin((m + 6) * a))
         for m in range(4):
@@ -116,7 +117,8 @@ class Microglia:
             d = _wrap(a - self.arm_ang[i, m] - 0.4 * q[0, m])
             size = 0.5 + 0.5 * math.tanh(1.5 * q[1, m])
             r = r + size * (0.55 * np.exp(-0.5 * (d / 0.17) ** 2) + 0.14 * np.exp(-0.5 * (d / 0.45) ** 2))
-        return self.r[i] * np.maximum(0.45, r)
+        r = np.maximum(0.45, r)
+        return self.r[i] * r, self.r[i] * np.minimum(body, 0.94 * r)
 
     def granules(self, i: int):
         """Vesicles in the cell body, kept behind the lamella and stirred as the cell moves."""

@@ -75,7 +75,7 @@ def draw_ribbons(buf, X, Y, R, V, B, c0, c1, e0, e1, S, arc, tiles, wa, wb, tex,
         n = math.sqrt(tx0 * tx0 + ty0 * ty0) + 1e-9
         tx0 /= n
         ty0 /= n
-        shift = float((c * 97) % 251)
+        shift = float((e0[c] * 97) % 251)                    # texture belongs to the chain
         for i in range(a, b - 1):
             x0, y0, x1, y1 = X[i], Y[i], X[i + 1], Y[i + 1]
             if i + 2 < e1[c]:
@@ -294,7 +294,7 @@ def _wide_blur(img, sigma):
 
 
 def phase_contrast(phi: np.ndarray, absorb: np.ndarray, detail: np.ndarray, halo_px: float, phi0: float,
-                   ring_t: float = 0.62, flare: float = 0.21) -> np.ndarray:
+                   ring_t: float = 0.55, flare: float = 0.25) -> np.ndarray:
     """Zernike phase contrast, relative to an empty field (= 1).
 
     The light that passes the phase ring consists of the undisturbed background (phase
@@ -310,7 +310,7 @@ def phase_contrast(phi: np.ndarray, absorb: np.ndarray, detail: np.ndarray, halo
     h, w = phi.shape
     wave = np.empty((h, w, 2), np.float32)
     _wave(phi, absorb, wave)
-    share = np.float32(0.42)
+    share = np.float32(0.70)
     direct = share * _wide_blur(wave, halo_px)
     direct[..., 0] += (1.0 - share) * np.float32(math.cos(phi0))
     direct[..., 1] += (1.0 - share) * np.float32(math.sin(phi0))

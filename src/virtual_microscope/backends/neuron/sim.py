@@ -47,7 +47,7 @@ _GAIN = {10: 1.0, 20: 1.0, 40: 1.15, 100: 1.45}
 _Z_CARPET = -1.5
 # Cell bodies are spread: thickness at the centre / radius
 _FLAT = 0.66
-_HALO_PX = {10: 7.0, 20: 10.0, 40: 17.0, 100: 30.0}
+_HALO_PX = {10: 10.5, 20: 15.0, 40: 25.0, 100: 45.0}
 
 _DRUGS = {
     # onset / washout per s, and what the drug does
@@ -225,8 +225,9 @@ class NeuronSim(SimBase):
         if kind == "pyramidal":
             prim.append((ax, rng.uniform(2.1, 3.0), rng.uniform(240.0, 400.0)))
             k = int(rng.integers(3, 6))
-            for a in np.linspace(-1.25, 1.25, k) if k > 1 else (0.0,):
-                prim.append((ax + math.pi + a + rng.normal(0.0, 0.24), rng.uniform(1.1, 1.8), rng.uniform(120.0, 260.0)))
+            fan = rng.uniform(0.75, 1.2)
+            for a in np.linspace(-fan, fan, k):
+                prim.append((ax + math.pi + a + rng.normal(0.0, 0.2), rng.uniform(1.1, 1.8), rng.uniform(120.0, 260.0)))
             branching = 0.034
         elif kind == "bipolar":
             prim += [(ax, rng.uniform(1.4, 2.0), rng.uniform(150.0, 280.0)),
@@ -272,16 +273,16 @@ class NeuronSim(SimBase):
         for s in self._somata:
             r, kind = s["r"], s["type"]
             a = ang - s["axis"]
-            t = np.ones_like(ang) * 0.90
+            t = np.ones_like(ang) * 0.87
             if kind == "pyramidal":
-                t += 0.10 * np.cos(a) + 0.03 * np.cos(2 * a) + 0.035 * np.cos(3 * a)
+                t += 0.13 * np.cos(a) + 0.06 * np.cos(2 * a) + 0.05 * np.cos(3 * a)
             elif kind == "bipolar":
                 t += 0.20 * np.cos(2 * a)
             for m in range(2, 6):
-                t += rng.normal(0.0, 0.075 / m) * np.cos(m * ang) + rng.normal(0.0, 0.075 / m) * np.sin(m * ang)
+                t += rng.normal(0.0, 0.12 / m) * np.cos(m * ang) + rng.normal(0.0, 0.12 / m) * np.sin(m * ang)
             for p, q, _ in s["primaries"]:
                 d = np.abs((ang - p + np.pi) % (2 * np.pi) - np.pi)
-                t += 0.07 * min(1.3, q / 2.0) * np.exp(-0.5 * (d / 0.35) ** 2)
+                t += 0.11 * min(1.3, q / 2.0) * np.exp(-0.5 * (d / 0.33) ** 2)
             s["outline"] = r * t
             nr = s["nuc_r"]
             q = 0.09 * r
@@ -289,20 +290,32 @@ class NeuronSim(SimBase):
             e, f = rng.uniform(0.0, 0.10), s["axis"] + rng.normal(0.0, 0.4)
             s["nuc_outline"] = nr * (1.0 + e * np.cos(2 * (ang - f)) + 0.022 * np.cos(3 * ang + rng.uniform(0, 6))
                                      + 0.014 * np.cos(5 * ang + rng.uniform(0, 6)))
+            # The nucleus may lie off centre, but always inside a rind of cytoplasm
+            for _ in range(12):
+                px = s["nuc_off"][0] + s["nuc_outline"] * np.cos(ang)
+                py = s["nuc_off"][1] + s["nuc_outline"] * np.sin(ang)
+                rind = np.interp(np.arctan2(py, px), ang, s["outline"], period=2 * np.pi) - np.hypot(px, py)
+                if rind.min() > 0.13 * r:
+                    break
+                s["nuc_off"] = 0.8 * s["nuc_off"]
+                s["nuc_outline"] = 0.975 * s["nuc_outline"]
+            nr = s["nuc_r"] = float(s["nuc_outline"].mean())
             k = 1 if rng.random() < 0.62 else int(rng.integers(2, 4))
             d, f = rng.uniform(0.0, 0.5, k) * nr, rng.uniform(0, 2 * np.pi, k)
             s["nucleoli"] = np.stack([d * np.cos(f), d * np.sin(f), rng.uniform(1.25, 2.0, k) * (0.8 if k > 1 else 1.0)], 1)
-            m = int(6.5 * r)
+            m = int(13.0 * r)
             f = rng.uniform(0, 2 * np.pi, m)
             # Organelles crowd between nucleus and membrane, and at one side (Golgi)
             u = rng.uniform(0.0, 1.0, m) ** 0.8
             s["org_f"], s["org_u"] = f, u
             s["org_out"] = np.interp(f, ang % (2 * np.pi), s["outline"], period=2 * np.pi)
-            s["org_r"] = 0.36 * np.exp(rng.normal(0.0, 0.34, m))
+            s["org_r"] = 0.30 * np.exp(rng.normal(0.0, 0.42, m))
+            s["org_w"] = np.exp(rng.normal(-0.1, 0.5, m))
             s["org_a"] = rng.uniform(0.0, np.pi, m)
             s["org_e"] = 1.0 + 1.6 * rng.random(m) ** 2             # mitochondria among round vesicles
-            s["org_z"] = rng.normal(0.0, 1.0, m)
-            s["org_dense"] = np.where(rng.random(m) < 0.82, 1.0, -0.75)      # a few pale vacuoles
+            s["org_z"] = rng.normal(0.0, 1.5, m)
+            s["org_dense"] = np.where(rng.random(m) < 0.85, 1.0, -0.30)      # a few pale vacuoles
+            s["plump"] = rng.uniform(0.62, 1.0)                     # flat cells are grey, tall ones phase-bright
             s["golgi"] = rng.uniform(-math.pi, math.pi)
             s["tile"] = rng.uniform(0.0, 256.0, 2)
             s["breath"] = rng.uniform(0, 2 * np.pi, 3)
@@ -525,12 +538,8 @@ class NeuronSim(SimBase):
             dyn.transport(self._ves_rng, n, tf, self._track_len, v["axon"], v["track"], v["s"], v["v"], v["way"],
                           v["pause"], v["speed"], v["travel"], v["n_pause"], v["n_turn"], self._bouton_near, net.c0,
                           self._node_step)
-        kx, ky, ph = self._wave_k
         self._x, self._y = self._bx + self._dx, self._by + self._dy
-        sx, sy = self._soma_rest[:, 0].copy(), self._soma_rest[:, 1].copy()
-        ux, uy = np.zeros_like(sx), np.zeros_like(sx)
-        dyn.substrate_shift(sx, sy, self._wave_amp.value, kx, ky, ph, ux, uy)
-        self._soma_xy = np.stack([sx + ux, sy + uy], 1)
+        self._soma_xy = np.stack(self._carried(self._soma_rest[:, 0], self._soma_rest[:, 1]), 1)
         for i, d in enumerate(self.neurons):
             d["soma_x"], d["soma_y"] = float(self._soma_xy[i, 0]), float(self._soma_xy[i, 1])
             d["nuc_x"] = d["soma_x"] + float(self._somata[i]["nuc_off"][0])
@@ -638,6 +647,12 @@ class NeuronSim(SimBase):
     def _px(self, view, x, y):
         S = view["S"]
         return (np.asarray(x) - view["x0"]) * S, (np.asarray(y) - view["y0"]) * S
+
+    def _carried(self, x, y):
+        """Points stuck to the carpet, at their present place."""
+        ux, uy = np.empty(len(x)), np.empty(len(x))
+        dyn.substrate_shift(np.ascontiguousarray(x), np.ascontiguousarray(y), self._wave_amp.value, *self._wave_k, ux, uy)
+        return x + ux, y + uy
 
     def _boil_weights(self, period: float) -> tuple[float, float]:
         """Two tiles rotated into each other: texture that churns without ever repeating a jump."""
@@ -754,8 +769,11 @@ class NeuronSim(SimBase):
                       np.asarray(table, np.float64), float(height), float(power), float(lamella))
         return (out, edge) if rim else out
 
-    def _soma_layers(self, view, i, power=0.66):
-        """Thickness of cell body with proximal dendrites, and of the nucleus."""
+    def _soma_layers(self, view, i, power=0.66, tex=0.16, level=None):
+        """Thickness of cell body with proximal dendrites, and of the nucleus.
+
+        ``level`` (per node) weights the dendrites relative to the cell body.
+        """
         s, net = self._somata[i], self._net
         x, y = self._soma_xy[i]
         box = self._patch(view, x, y, s["r"] + 34.0)
@@ -776,8 +794,9 @@ class NeuronSim(SimBase):
         body = np.zeros_like(dome)
         c = self._near[i]
         if len(c):
-            self._ribbons(view, body, self._x, self._y, net.r, self._root_amp, net.z, net.c0[c],
-                          np.minimum(self._far0[c] + 1, net.c1[c]), net.c0[c], net.c1[c], net.arc, 0.10, True, box[:2])
+            amp = self._root_amp if level is None else self._root_amp * level
+            self._ribbons(view, body, self._x, self._y, net.r, amp, net.z, net.c0[c],
+                          np.minimum(self._far0[c] + 1, net.c1[c]), net.c0[c], net.c1[c], net.arc, tex, True, box[:2])
         rs.merge_bodies(body, dome)
         np.minimum(nuc, 0.86 * body, out=nuc)
         return box, body, nuc, rim, dome
@@ -795,6 +814,7 @@ class NeuronSim(SimBase):
     def _all_blebs(self, view, buf, gain_dense, gain_glow):
         x, y, r, z, dense, glow = self._debris.blebs()
         ok = r > 0.02
+        x, y = self._carried(x, y)
         amp = gain_dense * dense + gain_glow * glow
         self._spots(view, buf, x[ok], y[ok], r[ok], amp[ok], z[ok])
 
@@ -812,7 +832,7 @@ class NeuronSim(SimBase):
         node = node * self._axon_root
         bright = node * np.where(is_dend, rest + gain * self._g_node, 0.42 * (rest + gain * g_axon))
         c = self._dend
-        self._ribbons(view, buf, self._x, self._y, net.r, bright, net.z, self._far0[c], net.c1[c], net.c0[c], net.c1[c], net.arc, 0.13)
+        self._ribbons(view, buf, self._x, self._y, net.r, bright, net.z, self._far0[c], net.c1[c], net.c0[c], net.c1[c], net.arc, 0.19)
         c = self._axons[~self._cone_set[self._axons]]
         self._ribbons(view, buf, self._x, self._y, net.r, bright, net.z, net.c0[c], net.c1[c], arc=net.arc)
         shafts, tips = self._cone_shafts()
@@ -830,7 +850,8 @@ class NeuronSim(SimBase):
 
         wa, wb = self._boil_weights(11.0)
         for i in range(n_all):
-            lay = self._soma_layers(view, i)
+            # Calcium in the first stretch of a dendrite may differ from that in the cell body
+            lay = self._soma_layers(view, i, tex=0.19, level=(rest + gain * self._g_node) / (rest + gain * self._g[i]))
             if lay is None:
                 continue
             box, body, nuc, _, _ = lay
@@ -844,10 +865,10 @@ class NeuronSim(SimBase):
             buf[box[1]:box[3], box[0]:box[2]] += (self._expr[i] * (rest + gain * near_g)) * np.maximum(sig, 0.0)
         # Lipofuscin and dead material glow a little in the green
         self._all_blebs(view, buf, 0.0, 9.0)
-        self._add_carpet_glow(view, buf, 2.6)
+        self._add_carpet_glow(view, buf, 5.0)
         buf = cv2.GaussianBlur(buf, (0, 0), max(0.35, view["post"]))
-        buf = rs.widefield_haze(buf, 0.10, 0.17, view["S"])
-        return self._shoulder(_GAIN.get(view["obj"], 1.0) * buf + 3.0)
+        buf = rs.widefield_haze(buf, 0.10, 0.24, view["S"])
+        return self._shoulder(_GAIN.get(view["obj"], 1.0) * buf + 6.5)
 
     def _render_red(self) -> np.ndarray:
         """Synaptophysin: boutons, vesicle packets in transit, a trace of dye along axons."""
@@ -896,10 +917,10 @@ class NeuronSim(SimBase):
                         -np.sin(f), np.cos(f), 1.5, box[:2])
             buf[box[1]:box[3], box[0]:box[2]] += self._expr[i] * fast_blur(sig, 0.5 * view["S"])
         self._all_blebs(view, buf, 0.0, 7.0)
-        self._add_carpet_glow(view, buf, 1.7)
+        self._add_carpet_glow(view, buf, 3.4)
         buf = cv2.GaussianBlur(buf, (0, 0), max(0.35, view["post"]))
-        buf = rs.widefield_haze(buf, 0.12, 0.20, view["S"])
-        return self._shoulder(_GAIN.get(view["obj"], 1.0) * buf + 2.4)
+        buf = rs.widefield_haze(buf, 0.12, 0.26, view["S"])
+        return self._shoulder(_GAIN.get(view["obj"], 1.0) * buf + 5.0)
 
     @staticmethod
     def _shoulder(img):
@@ -978,12 +999,13 @@ class NeuronSim(SimBase):
         thick = np.zeros((H, W), np.float32)                  # cytoplasm, world px
         dense = np.zeros((H, W), np.float32)                  # organelles, world px (denser material)
         c = self._carpet
-        mx, my = c.mitochondria(t)
+        mx, my = self._carried(*c.mitochondria(t))
         if len(c.m0):
             self._ribbons(view, dense, mx, my, c.mr, 1.5, _Z_CARPET * 0.5, c.m0, c.m1)
-        gx, gy = c.granules(t)
+        gx, gy = self._carried(*c.granules(t))
         self._spots(view, dense, gx, gy, c.gr, 1.6, _Z_CARPET * 0.5)
-        self._spots(view, dense, *self._grit, 0.0)
+        x, y, r, a = self._grit
+        self._spots(view, dense, *self._carried(x, y), r, a, 0.0)
 
         k = self._dend
         self._ribbons(view, thick, self._x, self._y, net.r, net.amp, net.z, self._far0[k], net.c1[k], net.c0[k], net.c1[k], net.arc, 0.16)
@@ -1014,18 +1036,18 @@ class NeuronSim(SimBase):
             rs.boil(tex, (box[0] / S + view["x0"] - self._soma_xy[i, 0]) * 1.9 + s["tile"][1],
                     (box[1] / S + view["y0"] - self._soma_xy[i, 1]) * 1.9 + s["tile"][0], 1.9 / S, self._tiles, wa, wb)
             cyto = np.maximum(body - nuc, 0.0)
-            thick[sl] += (cyto * (1.0 + 0.035 * tex) + 0.86 * nuc) + 1.0 * dome
+            thick[sl] += (cyto * (1.0 + 0.022 * tex) + 0.86 * nuc) + s["plump"] * dome * dome / (0.62 * s["r"])
             x, y = self._soma_xy[i]
             local = 0.30 * rim * np.minimum(1.0, body)
             nl = s["nucleoli"]
             self._spots(view, local, x + s["nuc_off"][0] + nl[:, 0] + 0.25 * np.sin(0.2 * t + nl[:, 1]),
                         y + s["nuc_off"][1] + nl[:, 1] + 0.25 * np.cos(0.17 * t + nl[:, 0]), nl[:, 2], 1.5, 0.7 * s["z"], off=box[:2])
             ox, oy = self._organelles(i)
-            self._spots(view, local, ox, oy, s["org_r"], 1.9 * s["org_dense"], 0.8 * s["z"] + s["org_z"],
+            self._spots(view, local, ox, oy, s["org_r"], 1.15 * s["org_dense"] * s["org_w"], 0.8 * s["z"] + s["org_z"],
                         np.cos(s["org_a"]), np.sin(s["org_a"]), s["org_e"], off=box[:2])
             dense[sl] += local
         self._draw_microglia(view, thick, dense)
-        self._all_blebs(view, thick, 2.1, 0.0)
+        self._all_blebs(view, thick, 1.6, 0.0)
 
         phi += np.float32(_PHASE) * thick
         phi = cv2.GaussianBlur(phi, (0, 0), max(0.35, view["post"]))
@@ -1040,14 +1062,14 @@ class NeuronSim(SimBase):
             if box is None:
                 continue
             sl = np.s_[box[1]:box[3], box[0]:box[2]]
-            out = g.outline(i)
+            out, core = g.outline(i)
             sheet = self._body(view, box, x, y, out, 1.5, 0.8, 0.35)
             h = g.heading[i]
             a = rs.polar_angles() - h
             bx, by = x - 0.18 * g.r[i] * math.cos(h), y - 0.18 * g.r[i] * math.sin(h)
-            core = 0.30 * g.r[i] + 0.44 * out
-            dome = self._body(view, box, bx, by, core, 1.30 * g.r[i], 0.5)
-            rs.merge_bodies(sheet, fast_blur(dome, 0.35 * view["S"]))
+            dome = self._body(view, box, bx, by, core, 1.0, 0.5)
+            dome = g.r[i] * (0.58 * dome + 0.45 * dome * dome)       # steep margin, tall centre with the nucleus
+            rs.merge_bodies(sheet, fast_blur(dome, 0.45 * view["S"]))
             thick[sl] += fast_blur(sheet, max(0.6, 0.35 * view["S"]))
             gx, gy, gr = g.granules(i)
             self._spots(view, dense, gx, gy, gr, 2.0, np.linspace(-1.0, 1.8, len(gx)))
