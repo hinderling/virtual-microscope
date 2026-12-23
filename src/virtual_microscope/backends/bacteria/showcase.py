@@ -19,60 +19,42 @@ def _tint(gray: np.ndarray, rgb: tuple[float, float, float],
     return out
 
 
-def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
-    """Return 4 visually compelling 512x512 RGB images of the bacteria backend.
+def composite(phase: np.ndarray, gfp: np.ndarray, dapi: np.ndarray) -> np.ndarray:
+    """Phase contrast with GFP in green and nucleoids in blue."""
+    out = (phase.astype(np.float32) * 0.30)[..., None]
+    out = out + _tint(gfp, (0.02, 0.78, 0.03), gain=0.80)
+    out = out + _tint(dapi, (0.12, 0.38, 1.0), gain=1.0)
+    return np.clip(out, 0.0, 255.0).astype(np.uint8)
 
-    1. Phase contrast (100x agarose pad) — growing E. coli microcolonies with
-       dark phase-dense rods, luminous halos, and dividing septa
-    2. GFP fluorescence (green) — cytoplasmic GFP rods on a clean dark floor
-    3. Grown & dividing microcolonies (phase contrast after growth at 37°C)
-    4. Composite: phase contrast + GFP (green) + DAPI nucleoids (blue-cyan)
+
+def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
+    """Return 4 512x512 RGB images of the bacteria backend, all of the same culture.
+
+    1. Phase contrast at 100x: microcolonies on the glass, swimmers above them
+    2. The same field in GFP: every clone has its own brightness
+    3. Phase contrast after about two generations at 37 °C
+    4. The same field as a composite of phase contrast, GFP and DAPI
     """
     from virtual_microscope.backends.bacteria import create_sim
 
-    sim = create_sim(n_cells=30, seed=seed, world_size=512, internal_scale=4)
+    sim = create_sim(seed=seed)
     sim.auto_step = False
     sim.current_objectiv = 100
     sim._dof = sim._dof_table.get(100, 0.6)
-
-    # Organic asymmetric microcolony placement across the 100x FOV (64 um):
-    # hero colony upper-left/center, medium colonies lower-right & lower-left,
-    # and an emerging cluster upper-right
-    cx0, cy0 = sim.width * 0.5, sim.height * 0.5
-    sim.seed_microcolonies(
-        centers=[
-            (cx0 - 9.0, cy0 - 7.0),
-            (cx0 + 13.0, cy0 + 9.0),
-            (cx0 - 14.0, cy0 + 15.0),
-            (cx0 + 15.0, cy0 - 15.0),
-            (cx0 + 1.0, cy0 + 19.0),
-        ],
-        growth_steps=82,
-        dt=1.0,
-        temperature=37.0,
-    )
-
-    # 1 — Phase contrast (t = 0)
-    bf = snap_channel(sim, mode=0, exposure=50.0, intensity=1.0)
-    img1 = apply_cmap(bf, "gray", stretch=False)
-
-    # 2 — Cytoplasmic GFP fluorescence (t = 0, green)
-    gfp = snap_channel(sim, mode=1, exposure=55.0, intensity=1.0)
-    img2 = _tint(gfp, (0.07, 1.0, 0.08), gain=1.04)
-
-    # 3 — Grown & dividing microcolonies (advance at 37°C)
     sim.state_devices["Temperature"] = {"label": "37.0"}
-    for _ in range(28):
-        sim.step(dt=1.0)
-    bf_grown = snap_channel(sim, mode=0, exposure=50.0, intensity=1.0)
-    img3 = apply_cmap(bf_grown, "gray", stretch=False)
 
-    # 4 — Multi-channel composite: subtle phase + emerald GFP + vivid blue DAPI nucleoids
-    gfp_grown = snap_channel(sim, mode=1, exposure=50.0, intensity=1.0)
-    dapi_grown = snap_channel(sim, mode=2, exposure=55.0, intensity=1.0)
-    phase_base = (bf_grown.astype(np.float32) * 0.28)[..., None]
-    gfp_rgb = _tint(gfp_grown, (0.02, 0.78, 0.03), gain=0.88).astype(np.float32)
-    dapi_rgb = _tint(dapi_grown, (0.12, 0.38, 1.0), gain=1.10).astype(np.float32)
-    img4 = np.clip(phase_base + gfp_rgb + dapi_rgb, 0.0, 255.0).astype(np.uint8)
+    def grow(seconds):
+        for _ in range(int(round(seconds / 0.1))):
+            sim.step(dt=0.1)
 
-    return [img1, img2, img3, img4]
+    grow(6.0)
+    phase = snap_channel(sim, mode=0, exposure=50.0, intensity=1.0)
+    gfp = snap_channel(sim, mode=1, exposure=50.0, intensity=1.0)
+    img1 = apply_cmap(phase, "gray", stretch=False)
+    img2 = _tint(gfp, (0.07, 1.0, 0.08))
+
+    grow(38.0)
+    phase = snap_channel(sim, mode=0, exposure=50.0, intensity=1.0)
+    gfp = snap_channel(sim, mode=1, exposure=50.0, intensity=1.0)
+    dapi = snap_channel(sim, mode=2, exposure=50.0, intensity=1.0)
+    return [img1, img2, apply_cmap(phase, "gray", stretch=False), composite(phase, gfp, dapi)]

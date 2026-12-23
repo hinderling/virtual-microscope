@@ -27,6 +27,7 @@ SWEEPS = 3                   # constraint sweeps per substep
 CHAMBER_HEIGHT = 50.0        # µm
 
 _SPEED_TAU = 0.09            # s, flagellar bundle forming / falling apart
+_TUMBLE_TURN = 9.0          # rad/s, fastest turn during a tumble
 _TUMBLE_SPEED = 0.12         # fraction of the run speed kept during a tumble
 _TURN_TAU = 0.6              # s, memory of the turning rate during a run
 _NEAR_GLASS = 3.0            # µm, height below which the glass guides a swimmer
@@ -305,12 +306,13 @@ def _swim(i, h, z, pitch, heading, S, running, active, v_run, curl, leaving, mea
             tilt = S[i, 2] * S[i, 0] * (1.0 - near)
             if S[i, 3] <= 0.0:
                 running[i] = False
-                dur = mean_tumble * (1.0 - np.log(_uniform(rs)))
-                S[i, 4] = dur
                 # Sum of four exponentials: mean 68 degrees, as in free swimmers
                 angle = min(-0.297 * np.log(_uniform(rs) * _uniform(rs) * _uniform(rs) * _uniform(rs)), 2.9)
+                # A large turn takes longer: the body swings round, it does not snap
+                dur = max(mean_tumble * (1.0 - np.log(_uniform(rs))), angle / _TUMBLE_TURN)
+                S[i, 4] = dur
                 S[i, 5] = (angle if _uniform(rs) < 0.5 else -angle) / dur
-                S[i, 6] = 0.55 * _normal(rs) / dur
+                S[i, 6] = min(max(0.55 * _normal(rs), -1.0), 1.0) / dur
         else:
             yaw = S[i, 5]
             tilt = S[i, 6]

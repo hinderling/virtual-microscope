@@ -269,14 +269,15 @@ class BacteriaSim(SimBase):
         for k, s in enumerate(sizes[1:], start=1):
             r = 2.2 + 1.35 * np.sqrt(s)
             for _ in range(200):
-                if k <= 3:       # company within the field of a 40x lens
-                    d, a = rng.uniform(18, 55), rng.uniform(0, 2 * np.pi)
+                if k <= 4:       # company within the field of a 100x and of a 40x lens
+                    d = rng.uniform(16, 34) if k <= 2 else rng.uniform(34, 62)
+                    a = rng.uniform(0, 2 * np.pi)
                     q = (0.5 * w + d * np.cos(a), 0.5 * w + d * np.sin(a))
                 elif k <= 10:    # and of a 20x lens
                     q = tuple(0.5 * w + rng.uniform(-min(125.0, 0.5 * w - 12), min(125.0, 0.5 * w - 12), 2))
                 else:
                     q = tuple(rng.uniform(12, w - 12, 2))
-                if all(np.hypot(q[0] - c[0], q[1] - c[1]) > r + b + (2.5 if k <= 3 else 14.0) for c, b in zip(spots, reach)):
+                if all(np.hypot(q[0] - c[0], q[1] - c[1]) > r + b + (2.5 if k <= 4 else 14.0) for c, b in zip(spots, reach)):
                     break
             spots.append(q)
             reach.append(r)
@@ -974,7 +975,7 @@ class BacteriaSim(SimBase):
             self._width_goal[k] = np.clip(0.8 * self.width_factor[k] + 0.2 + rng.normal(0, 0.032), 0.84, 1.18)
             self._curvature_goal[k] = np.clip(0.5 * self._cell_curvature[k] + rng.normal(0, 0.07), -0.22, 0.22)
             self._density_goal[k] = np.clip(0.65 * self._phase_density[k] + 0.35 + rng.normal(0, 0.065), 0.75, 1.22)
-            self._gfp_goal[k] = np.clip(self._gfp_cell_factor[k] * np.exp(rng.normal(0.0, 0.17)), 0.20, 1.35)
+            self._gfp_goal[k] = np.clip(self._gfp_cell_factor[k] * np.exp(rng.normal(0.0, 0.22)), 0.20, 1.35)
             self._dapi_goal[k] = np.clip(self._dapi_cell_factor[k] * np.exp(rng.normal(0.0, 0.10)), 0.68, 1.45)
             if self.colony_id[k] >= 0:
                 # New poles are not joined: neighbours and glass make the pair fold
@@ -1292,6 +1293,8 @@ class BacteriaSim(SimBase):
             "n_cells": int(alive_mask.sum()),
             "n_dead": int((~alive_mask).sum()),
             "positions": positions.tolist() if len(positions) > 0 else [],
+            "heights": self.z[alive_mask].tolist(),          # µm above the glass, same order
+            "n_attached": int(np.count_nonzero(self.colony_id[alive_mask] >= 0)),
             "mean_speed": round(float(self.run_speed), 1),
             "time": round(self._time, 2),
             "n_total_ever": int(len(self.x) + self._total_washed_out),
