@@ -13,12 +13,12 @@ from numba import njit
 from .cells import (
     FL_APOPTOTIC, FL_LOBE, FL_MALIGNANT, FL_MITOTIC, FL_SQUEEZED, K_ADIPO, K_ENDO, K_EOS, K_EPI, K_FIBRO, K_GANGLION,
     K_LYMPHO, K_MACRO, K_PLASMA, K_SCHWANN, K_SMC, N_A, N_B, N_BEND, N_C, N_CA, N_CB, N_CC, N_CONC, N_CS, N_CX, N_CY,
-    N_FLAG, N_H, N_HZ, N_KIND, N_S, N_X, N_Y, N_Z, V_A, V_B, V_C, V_H, V_HZ, V_S, V_X, V_Y, V_Z, fat_cell)
+    N_FLAG, N_H, N_HZ, N_KIND, N_S, N_X, N_Y, N_Z, V_A, V_B, V_C, V_H, V_HZ, V_S, V_X, V_Y, V_Z)
 from .noise import BLOB, CLOUD, CLUMP, FIL, GRAIN, rnd, smp, sstep, streak
 from .tissue import (
     F_B, F_BASE, F_BZ, F_C2, F_D, F_EDGE, F_FAT, F_FOLL, F_GX, F_GY, F_H, F_LUM, F_N, F_S2, F_TANG, F_TUM, F_VD, F_VH,
     F_VT, F_VW, F_WM, F_FOLD, GRID, MARGIN, NG, P_GRADE, P_HX, P_HY, P_SEED, SUBMUCOSA, VES_ARTERIOLE, VES_CAP, VES_LYMPH,
-    VES_NERVE, VES_VENULE)
+    VES_NERVE, VES_VENULE, fat_at)
 
 THICK = 4.0         # um, thickness of the section
 OD_SCALE = 16000.0  # uint16 counts per unit of optical density
@@ -34,16 +34,17 @@ def _collagen(x, y, tex, seed, lod, loose):
     """
     E = 0.015
     for k in range(3):
-        a = 0.12 + 0.50 * (k - 1) + 0.30 * rnd(k, 5, seed)
+        a = 0.10 + 0.42 * (k - 1) + 0.35 * (rnd(k, 5, seed) - 0.5)
         c = np.cos(a)
         s = np.sin(a)
         p = x * c + y * s + 60.0 * k
         q = -x * s + y * c
-        q += 26.0 * smp(tex, BLOB, x * 0.050 + 71 * k, y * 0.050) + 6.0 * smp(tex, BLOB, x * 0.19, y * 0.19 + 37 * k)
+        q += 24.0 * smp(tex, BLOB, x * 0.035 + 71 * k, y * 0.035) + 3.6 * smp(tex, BLOB, x * 0.15, y * 0.15 + 37 * k)
         ph = 1.6 * smp(tex, BLOB, p * 0.13 + 19 * k, q * 0.20)
         q += (1.5 + 0.7 * smp(tex, BLOB, x * 0.11 + 5, y * 0.11 + 30 * k)) * np.sin(p * 0.21 + ph)
         # bundle profile: stretched noise, its level tells how thick the bundle is here
-        n = smp(tex, BLOB, p * 0.115 + 91 * k, q * 1.05) + 0.40 * smp(tex, BLOB, p * 0.07, q * 0.45 + 47 * k)
+        n = (0.72 * smp(tex, BLOB, p * 0.110 + 91 * k, q * 1.15) + 0.62 * smp(tex, BLOB, p * 0.07, q * 0.47 + 47 * k)
+             + 0.42 * smp(tex, BLOB, p * 0.16 + 33, q * 2.7 + 11 * k))
         t = n - 1.25 * loose * (0.8 + 0.2 * k)
         m = sstep(-0.42, 0.02, t)
         edge = np.exp(-((t + 0.34) / 0.16) ** 2)
@@ -90,7 +91,7 @@ def _splat(O, n, cx, cy, ca, cb, cc, cs, flare, X0, Y0, q, N, f1, f2, ident, bas
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB, nr, out):
+def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tab, tex, bank, NU, nn, VA, nv, RB, nr, out):
     """Render the N x N tile with corner (X0, Y0) um and pixel size q um into ``out[nl, N, N, 3]`` (uint16)."""
     seed = int(P[P_SEED])
     g = P[P_GRADE]
@@ -203,19 +204,18 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                 c2 = f[F_C2]
                 s2 = f[F_S2]
                 th = 0.5 * np.arctan2(s2, c2)
-                fat = f[F_FAT] + 1.5 * m10
+                adip = False
+                if f[F_FAT] > -75.0:
+                    adip, fd, f3, fnx, fny = fat_at(X, Y, P, tab, tex)
                 foll = f[F_FOLL]
                 hm = h + 5.0 * smp(tex, BLOB, X * 0.22, Y * 0.22)
                 body = 1.0
-                if fat > 0.0:
+                if adip:
                     # adipocytes: the lipid was dissolved away, only the membranes and slips of cytoplasm remain
-                    fd, f3, fnx, fny, fh = fat_cell(X, Y, seed, tex)
                     # membranes thicken into small triangles where three cells meet
-                    t = 0.38 + 0.16 * m10 + 1.5 * np.exp(-max(f3, 0.0) / 1.7)
-                    # the outermost cells of a lobule close it off towards the collagen
-                    fd = min(fd, fat)
+                    t = 0.38 + 0.07 * m10 + 1.5 * np.exp(-max(f3, 0.0) / 1.7)
                     m = 1.0 - sstep(t - 0.3 - aa, t + 0.3 + aa, fd)
-                    E = 0.46 * m * (0.92 + 0.10 * m10) + 0.010
+                    E = 0.44 * m + 0.010
                     H = 0.09 * m
                     body = 0.0
                 elif h < -SUBMUCOSA or (abs(hm) < wm and tum < 0.6):
@@ -235,7 +235,7 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                     H *= 1.0 - 0.7 * cleft
                     # the muscle frays into the neighbouring stroma
                     body = sstep(0.0, 6.0, wm - abs(hm)) if h > -SUBMUCOSA else sstep(0.0, 12.0, -SUBMUCOSA - h)
-                if body < 1.0 and fat <= 0.0:
+                if body < 1.0 and not adip:
                     if hm < 0.0 and tum < 0.5:
                         E2 = _collagen(X, Y, tex, seed, lod1, sstep(-0.4, 2.0, smp(tex, BLOB, X * 0.11 + 55, Y * 0.17) + 0.4 * cl))
                         H2 = 0.07 * E2
@@ -244,7 +244,7 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                         H2 = 0.05
                     E = E * body + E2 * (1 - body)
                     H = H * body + H2 * (1 - body)
-                elif fat <= 0.0 and body >= 1.0 and not (h < -SUBMUCOSA or (abs(hm) < wm and tum < 0.6)):
+                elif not adip and body >= 1.0 and not (h < -SUBMUCOSA or (abs(hm) < wm and tum < 0.6)):
                     if h < 0.0 and tum < 0.5:
                         E = _collagen(X, Y, tex, seed, lod1, sstep(-0.4, 2.0, smp(tex, BLOB, X * 0.11 + 55, Y * 0.17) + 0.4 * cl))
                         H = 0.07 * E
@@ -284,7 +284,7 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                         dy = Y - (NU[k, N_Y] + 0.62 * (NU[k, N_CY] - NU[k, N_Y]) * 1.6)
                         hof = np.exp(-(dx * dx + dy * dy) / 2.6)
                         mt = smp(tex, CLOUD, X * 5.0, Y * 5.0)
-                        ce, ch = 0.35 - 0.12 * hof + 0.05 * fine + 0.02 * mt, 0.37 - 0.21 * hof + 0.04 * fine + 0.03 * mt
+                        ce, ch = 0.29 - 0.09 * hof + 0.05 * fine + 0.02 * mt, 0.44 - 0.25 * hof + 0.04 * fine + 0.03 * mt
                         H = H * (1 - w) + ch * w
                         E = E * (1 - w) + ce * w
                     elif kd == K_EOS:
@@ -319,7 +319,7 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tex, bank, NU, nn, VA, nv, RB,
                         lumen = sstep(aa, -aa, vv)
                         if vt == VES_ARTERIOLE:
                             s1 = streak(bank, X * 4.7, Y * 4.7, th)
-                            w = sstep(vw + 1.5, vw - 1.0, vv + 0.8 * m10)
+                            w = sstep(vw + 1.5, vw - 1.0, vv + 0.4 * m10)
                             E = E * (1 - w) + w * (0.45 + 0.085 * s1)
                             H = H * (1 - w) + w * (0.12 + 0.03 * s1)
                             # wavy internal elastic lamina

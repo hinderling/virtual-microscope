@@ -23,7 +23,7 @@ CACHE_BYTES = 220_000_000       # stained tiles kept in memory
 # what changes with the tumour grade: 0 normal, 1 adenoma with low-grade dysplasia, 2 moderately and
 # 3 poorly differentiated adenocarcinoma
 GRADES = {
-    0: dict(R0=31.0, SPACE=76.0, EPI=23.0, GOBLET=0.80, NUCSC=1.00, MITO=0.006),
+    0: dict(R0=31.0, SPACE=76.0, EPI=23.0, GOBLET=0.80, NUCSC=1.00, MITO=0.012),
     1: dict(R0=42.0, SPACE=97.0, EPI=31.0, GOBLET=0.26, NUCSC=1.00, MITO=0.012),
     2: dict(R0=31.0, SPACE=76.0, EPI=23.0, GOBLET=0.70, NUCSC=1.08, MITO=0.0030),
     3: dict(R0=31.0, SPACE=76.0, EPI=23.0, GOBLET=0.70, NUCSC=1.22, MITO=0.0042),
@@ -33,9 +33,11 @@ GRADES = {
 class Slide:
     """One H&E slide of colon wall, addressed in micrometres."""
 
-    def __init__(self, seed: int, grade: int = 0, cellularity: float = 1.0, fat_home: bool = False):
+    def __init__(self, seed: int, grade: int = 0, cellularity: float = 1.0, fat: float = 170.0, no_fat: float = 0.0):
         self.seed = int(seed)
-        self.tex = texture_bank()
+        # another seed looks at another part of the (periodic) noise
+        shift = np.random.default_rng(self.seed + 71).integers(0, 512, 2)
+        self.tex = np.ascontiguousarray(np.roll(texture_bank(), tuple(int(v) for v in shift), axis=(1, 2)))
         self.bank = streak_bank()
         self.tab = T.build_table(self.seed)
         rng = np.random.default_rng(self.seed + 313)
@@ -45,7 +47,8 @@ class Slide:
         P[T.P_R0], P[T.P_SPACE], P[T.P_T0], P[T.P_EPI] = g["R0"], g["SPACE"], 385.0, g["EPI"]
         P[T.P_GOBLET], P[T.P_NUCSC], P[T.P_MITO] = g["GOBLET"], g["NUCSC"], g["MITO"]
         P[T.P_CELLS] = cellularity
-        P[T.P_FATX], P[T.P_FATY], P[T.P_FATR] = rng.uniform(-60, 60), self.muscle_y(0.0) + 420.0, 420.0 if fat_home else 170.0
+        P[T.P_FATX], P[T.P_FATY], P[T.P_FATR] = rng.uniform(-90, 90), self.muscle_y(0.0) + 420.0, fat
+        P[T.P_NOFAT] = no_fat
         side = 1 if rng.random() < 0.5 else -1
         P[T.P_FOLX] = side * rng.uniform(480, 620)
         P[T.P_FOLY] = self.muscle_y(P[T.P_FOLX]) - 40.0
@@ -83,7 +86,7 @@ class Slide:
         NU = np.zeros((1600, C.N_COLS), np.float32)
         VA = np.zeros((500, C.V_COLS), np.float32)
         RB = np.zeros((1200, C.V_COLS), np.float32)
-        a, b, c = C.place_cells(cx, cy, self.P, F, self.tex, NU, VA, RB)
+        a, b, c = C.place_cells(cx, cy, self.P, F, self.tab, self.tex, NU, VA, RB)
         s = (F, NU[:a].copy(), VA[:b].copy(), RB[:c].copy(), ves[:n].copy())
         self._scenes[key] = s
         while len(self._scenes) > 420:
@@ -117,7 +120,7 @@ class Slide:
         RB = self.objects(x0, y0, x0 + w, y0 + w, 3, 6.0)
         t = np.zeros((nl, TILE, TILE, 3), np.uint16)
         R.raster_tile(x0, y0, 1.0 / level, TILE, nl, cx * T.CHUNK, cy * T.CHUNK, self.scene(cx, cy)[0], self.P,
-                      self.tex, self.bank, NU, len(NU), VA, len(VA), RB, len(RB), t)
+                      self.tab, self.tex, self.bank, NU, len(NU), VA, len(VA), RB, len(RB), t)
         self._tiles[key] = t
         self._bytes += t.nbytes
         while self._bytes > CACHE_BYTES and len(self._tiles) > 40:

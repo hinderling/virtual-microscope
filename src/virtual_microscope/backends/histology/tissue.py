@@ -24,7 +24,7 @@ from .noise import BLOB, CLOUD, rnd, smax, smp, sstep
 
 # ── parameters shared with the kernels (float64 vector P) ────────────────────
 (P_SEED, P_GRADE, P_R0, P_SPACE, P_T0, P_EPI, P_GOBLET, P_CELLS, P_FATX, P_FATY, P_FATR, P_FOLX, P_FOLY, P_FOLR,
- P_TUMX, P_TUMY, P_TUMR, P_XL, P_XR, P_HB, P_NUCSC, P_MITO, P_HX, P_HY, P_N) = range(25)
+ P_TUMX, P_TUMY, P_TUMR, P_XL, P_XR, P_HB, P_NUCSC, P_MITO, P_HX, P_HY, P_NOFAT, P_N) = range(26)
 
 TAB_X0, TAB_DX, TAB_N = -4200.0, 6.0, 1401
 (T_Y, T_U, T_A, T_V) = range(4)
@@ -371,8 +371,66 @@ def fat_field(x, y, h, P, tex):
     # stray lobules elsewhere along the submucosa
     g = 95 * smp(tex, BLOB, x * 0.040 + 100, y * 0.055 + 30) - 105.0 + 12 * smp(tex, BLOB, x * 0.25, y * 0.25)
     f = f if f > g else g
-    lim = min(-h - 60.0, h + SUBMUCOSA - 25.0)
+    lim = min(-h - 75.0, h + SUBMUCOSA - 45.0)
+    if P[P_NOFAT] > 0.0:
+        lim = min(lim, np.sqrt((x - P[P_HX]) ** 2 + (y - P[P_HY]) ** 2) - P[P_NOFAT])
     return f if f < lim else lim
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def fat_cell(x, y, seed, tex):
+    """Adipocytes as a foam: (distance to the membrane, to the third cell, membrane normal, cell centre,
+    centre of the neighbour).
+
+    A power diagram on a jittered lattice, sheared by slow noise so that no membrane is a straight line.
+    """
+    S = 56.0
+    xw = x + 6.0 * smp(tex, BLOB, x * 0.19, y * 0.19) + 0.8 * smp(tex, BLOB, x * 0.5 + 50, y * 0.5)
+    yw = y + 6.0 * smp(tex, BLOB, x * 0.19 + 91, y * 0.19 + 33) + 0.8 * smp(tex, BLOB, x * 0.5, y * 0.5 + 70)
+    i0 = int(np.floor(xw / S))
+    j0 = int(np.floor(yw / S))
+    d1 = d2 = d3 = 1e9
+    x1 = y1 = x2 = y2 = 0.0
+    for j in range(j0 - 2, j0 + 3):
+        for i in range(i0 - 2, i0 + 3):
+            px = (i + 0.5 + 0.8 * (rnd(i, j, seed + 71) - 0.5)) * S
+            py = (j + 0.5 + 0.8 * (rnd(i, j, seed + 72) - 0.5)) * S
+            d = (xw - px) ** 2 + (yw - py) ** 2 - 900.0 * rnd(i, j, seed + 73)
+            if d < d1:
+                d3 = d2
+                d2, x2, y2 = d1, x1, y1
+                d1, x1, y1 = d, px, py
+            elif d < d2:
+                d3 = d2
+                d2, x2, y2 = d, px, py
+            elif d < d3:
+                d3 = d
+    nx = x2 - x1
+    ny = y2 - y1
+    n = np.sqrt(nx * nx + ny * ny) + 1e-6
+    return (d2 - d1) / (2 * n), (d3 - d1) / (2 * n), nx / n, ny / n, x1, y1, x2, y2
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def in_fat(xc, yc, P, tab, tex):
+    """Whether the adipocyte territory with centre (xc, yc) holds a fat cell: lobules end in whole cells."""
+    return fat_field(xc, yc, frame(xc, yc, tab)[0], P, tex) > 0.0
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def fat_at(x, y, P, tab, tex):
+    """(is this inside an adipocyte, distance to its membrane, distance to the third cell, membrane normal).
+
+    Inside a lobule the cells touch; towards the collagen each one bulges with a round shoulder.
+    """
+    fd, f3, nx, ny, xc, yc, xn, yn = fat_cell(x, y, int(P[P_SEED]), tex)
+    if not in_fat(xc, yc, P, tab, tex):
+        return False, 0.0, 0.0, 0.0, 0.0
+    if fd < 14.0 and f3 < 32.0 and not in_fat(xn, yn, P, tab, tex):
+        fd = -smax(-fd, -f3, 22.0) - 0.6 + 0.5 * smp(tex, BLOB, x * 0.5, y * 0.5)
+        if fd < 0.0:
+            return False, 0.0, 0.0, 0.0, 0.0
+    return True, fd, f3, nx, ny
 
 
 @njit(cache=True, nogil=True, fastmath=True)
@@ -445,8 +503,8 @@ def compute_fields(cx, cy, P, tab, tex, ves, nves, F):
                 ra = ves[k, 2]
                 if abs(dx) > ra + 60 or abs(dy) > ra + 60:
                     continue
-                w = 0.16 * ves[k, 3]
-                fw = 9.0 / ves[k, 3]
+                w = 0.12 * ves[k, 3]
+                fw = 6.0 / ves[k, 3]
                 dx += w * smp(tex, BLOB, x * fw + 100 * ves[k, 8], y * fw)
                 dy += w * smp(tex, BLOB, x * fw, y * fw + 100 * ves[k, 8])
                 p = (dx * ves[k, 4] + dy * ves[k, 5]) / ra

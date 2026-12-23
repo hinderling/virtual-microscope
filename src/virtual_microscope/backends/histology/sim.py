@@ -112,7 +112,8 @@ class HistologySim(SimBase):
         self._pipeline = {0: p, 1: p, 2: p}
 
         cellularity = float(np.clip((max(1, n_nuclei) / 200.0) ** 0.5, 0.4, 1.6))
-        self.slide = Slide(seed, self.grade, cellularity, fat_home=self.tissue_type == "adipose")
+        self.slide = Slide(seed, self.grade, cellularity, fat={"adipose": 420.0, "mixed": 230.0}.get(self.tissue_type, 170.0),
+                           no_fat=280.0 if self.tissue_type == "connective" else 0.0)
         self._home = self._parking_position()
         self.slide.P[T.P_HX], self.slide.P[T.P_HY] = self._home
         rng = np.random.default_rng(seed + 2024)

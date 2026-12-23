@@ -15,7 +15,7 @@ from .noise import BLOB, CLOUD, rnd, smp, sstep
 from .tissue import (
     CHUNK, F_B, F_BASE, F_C2, F_EDGE, F_FAT, F_FOLL, F_GX, F_GY, F_H, F_LUM, F_S2, F_TANG, F_TUM, F_VD, F_VGX, F_VGY,
     F_VH, F_VT, F_VW, F_WM, GRID, MARGIN, NG, P_CELLS, P_GOBLET, P_GRADE, P_MITO, P_NUCSC, P_SEED, SUBMUCOSA,
-    VES_ARTERIOLE, VES_CAP, VES_LYMPH, VES_NERVE, VES_VENULE)
+    VES_ARTERIOLE, VES_CAP, VES_LYMPH, VES_NERVE, VES_VENULE, fat_at)
 
 # columns of a nucleus (a cell with nucleus)
 (N_X, N_Y, N_Z, N_A, N_B, N_C, N_S, N_HZ, N_KIND, N_H, N_CONC, N_BEND, N_FLAG, N_CX, N_CY, N_CA, N_CB, N_CC, N_CS,
@@ -45,42 +45,6 @@ def fld(F, k, gx, gy):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def fat_cell(x, y, seed, tex):
-    """Adipocytes as a foam: returns (distance to the membrane, distance to the nearest corner-ish, nx, ny, hash).
-
-    A power diagram on a jittered lattice, sheared by slow noise so that no membrane is a straight line.
-    """
-    S = 56.0
-    xw = x + 6.0 * smp(tex, BLOB, x * 0.19, y * 0.19) + 0.8 * smp(tex, BLOB, x * 0.5 + 50, y * 0.5)
-    yw = y + 6.0 * smp(tex, BLOB, x * 0.19 + 91, y * 0.19 + 33) + 0.8 * smp(tex, BLOB, x * 0.5, y * 0.5 + 70)
-    i0 = int(np.floor(xw / S))
-    j0 = int(np.floor(yw / S))
-    d1 = d2 = d3 = 1e9
-    x1 = y1 = x2 = y2 = 0.0
-    hs = 0.0
-    for j in range(j0 - 2, j0 + 3):
-        for i in range(i0 - 2, i0 + 3):
-            px = (i + 0.5 + 0.8 * (rnd(i, j, seed + 71) - 0.5)) * S
-            py = (j + 0.5 + 0.8 * (rnd(i, j, seed + 72) - 0.5)) * S
-            w = rnd(i, j, seed + 73)
-            d = (xw - px) ** 2 + (yw - py) ** 2 - 900.0 * w
-            if d < d1:
-                d3 = d2
-                d2, x2, y2 = d1, x1, y1
-                d1, x1, y1 = d, px, py
-                hs = w
-            elif d < d2:
-                d3 = d2
-                d2, x2, y2 = d, px, py
-            elif d < d3:
-                d3 = d
-    nx = x2 - x1
-    ny = y2 - y1
-    n = np.sqrt(nx * nx + ny * ny) + 1e-6
-    return (d2 - d1) / (2 * n), (d3 - d1) / (2 * n), nx / n, ny / n, hs
-
-
-@njit(cache=True, nogil=True, fastmath=True)
 def _ell(dx, dy, a, b, c, s):
     """Radius of an ellipse (a, b; axis c, s) in the direction (dx, dy)."""
     p = dx * c + dy * s
@@ -90,7 +54,7 @@ def _ell(dx, dy, a, b, c, s):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def place_cells(cx, cy, P, F, tex, NU, VA, RB):
+def place_cells(cx, cy, P, F, tab, tex, NU, VA, RB):
     """Fill NU, VA, RB with the cells whose lattice point lies in chunk (cx, cy); returns the three counts."""
     seed = int(P[P_SEED]) + 700
     g = P[P_GRADE]
@@ -274,6 +238,9 @@ def place_cells(cx, cy, P, F, tex, NU, VA, RB):
                 if s2 < 0:
                     ty = -ty
                 foll = fld(F, F_FOLL, gx, gy)
+                adip = False
+                if fat > -75.0:
+                    adip, fd, f3, fnx, fny = fat_at(x, y, P, tab, tex)
                 ax, ay = tx, ty
                 t = 0.7 * (r7 - 0.5)
                 if vt >= 0 and vd < vw + 0.8:
@@ -330,9 +297,8 @@ def place_cells(cx, cy, P, F, tex, NU, VA, RB):
                         bend = -0.02
                         conc = 0.95
                         ea, eb = na * 1.1, 2.3
-                elif fat > 1.0:
-                    fd, f3, fnx, fny, fh = fat_cell(x, y, int(P[P_SEED]), tex)
-                    if fd < 1.6 and r8 < (0.035 if f3 > 6.0 else 0.22):
+                elif adip:
+                    if fd < 1.6 and r8 < (0.010 if f3 > 6.0 else 0.10):
                         cls = CL_NUC
                         kind = K_ADIPO if f3 > 6.0 or r5 < 0.4 else K_ENDO
                         na, nb, hz = 3.6 + 1.6 * r5, 1.2 + 0.5 * r6, 1.6

@@ -136,7 +136,7 @@ def draw_dirt(od, grey, x0, y0, q, focus, spread, seed, tex):
                         elif k == 1:
                             grey[jj, ii] += (0.10 * a + 0.38 * rim) * g
                         else:
-                            grey[jj, ii] += (0.03 * a + 0.26 * rim) * g
+                            grey[jj, ii] += (0.03 * a + 0.17 * rim) * g
     return n
 
 
