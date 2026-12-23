@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import math
 
+import cv2
 import numpy as np
 from numba import njit
 
@@ -300,7 +301,7 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
     a_wob = math.exp(-h / 22.0)
     b_wob = 0.10 * math.sqrt(1 - a_wob ** 2)
     a_zf = math.exp(-h / 60.0)
-    b_zf = 0.10 * math.sqrt(1 - a_zf ** 2)
+    b_zf = 0.31 * math.sqrt(1 - a_zf ** 2)
     f_bond, f_bend, f_push = 1 - math.exp(-K_BOND * h), 1 - math.exp(-K_BEND * h), 1 - math.exp(-K_PUSH * h)
     f_curl = 1 - math.exp(-3.0 * h)
 
@@ -423,7 +424,10 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
             # Height: each has its own level, squeezed flat where the cell is thin
             f[i, ZF] = 0.42 + (f[i, ZF] - 0.42) * a_zf + b_zf * _gauss(s) if kind == MITO and not g[i, OVER] else f[i, ZF]
             lo = f[i, R] + 0.5
-            hi = max(_sample(fields, k, x, y, F_H) - f[i, R] * 0.6, lo)
+            tall = _sample(fields, k, x, y, F_H)
+            # The network hugs the floor of the cell; only what rides over the nucleus is high up,
+            # and that is what the focal plane sees as a blurred veil
+            hi = max((tall if g[i, OVER] else min(tall, 12.0)) - f[i, R] * 0.6, lo)
             goal = lo + min(max(f[i, ZF], 0.0), 1.0) * (hi - lo)
             disp[i, 2] += (goal - f[i, Z]) * (1 - math.exp(-0.7 * h))
 
@@ -450,7 +454,7 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
                         d = math.sqrt(d2 + dz * dz) + 1e-3
                         if d >= reach:
                             continue
-                        w = f_push * 0.5 * (reach - d) / d
+                        w = f_push * (0.5 - 0.22 * drug) * (reach - d) / d
                         lift = 0.85 if dz >= 0.0 else -0.85       # exactly level: one slides over the other
                         disp[i, 0] += w * dx
                         disp[i, 1] += w * dy
@@ -621,7 +625,7 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
             goal, rate = (0.10, 1.6) if f[i, FT] > 0.0 else (f[i, PI] * psi, 0.55)
             f[i, P] += (goal - f[i, P]) * (1 - math.exp(-rate * h)) + 1.2 * h * m_p
             if g[i, MODE] == M_REST:
-                swell = 1.0 + 0.5 * drug * (0.15 + 0.0017 * ((g[i, COMP] * 40503) % 1000))
+                swell = 1.0 + 0.5 * drug * (0.10 + 0.0030 * ((g[i, COMP] * 40503) % 1000))
                 f[i, R0] += h * (0.12 * m_r + 0.055 * (CALIBER * swell - f[i, R0]))
             if not g[i, OVER]:
                 f[i, ZF] += 0.30 * h * m_z
@@ -635,9 +639,15 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
                 short *= vary
                 goal = min(goal, max(short, 0.12))
             f[i, L] += (goal - f[i, L]) * (1 - math.exp(-h / 4.0))
-            # Radius: thinner when stretched, fatter when shortened, pinched at a neck
+            # Radius: thinner when stretched, fatter when shortened, pinched at a neck.
+            # A slow wave of matrix travels along the tubule, so no tubule has one width.
             pull = min(max(span / max(deg, 1) / (SPACING * f[i, L]), 0.8), 1.9) if deg else 1.0
-            goal = f[i, R0] * (1.0 + f[i, WOB]) * pull ** -0.5 * f[i, L] ** -0.33 * (1.0 + 0.16 * f[i, PB])
+            wave = 0.19 * math.sin(f[i, TEX] - 0.22 * t) + 0.09 * math.sin(1.7 * f[i, TEX] + 0.13 * t)
+            taper = 1.0 - 0.26 * (deg < 2) * (0.25 + 0.0015 * ((g[i, COMP] * 69069 + i) % 500))
+            goal = (f[i, R0] * (1.0 + f[i, WOB] + wave) * taper
+                    * pull ** -0.5 * f[i, L] ** -0.33 * (1.0 + 0.16 * f[i, PB]))
+            if goal > 4.3:      # even a fully swollen mitochondrion stays under ~1.5 um across
+                goal = 4.3
             if g[i, NKS] == N_CLOSING or g[i, NKS] == N_TRYING:
                 f[i, NK] = min(f[i, NK] + h / T_NECK * (1.0 + 0.8 * drug), 1.0)
                 if g[i, NKS] == N_TRYING and f[i, NK] > 0.62:
@@ -723,7 +733,7 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
                 f[m, X] += 0.125 * (tx + wx)
                 f[m, Y] += 0.125 * (ty + wy)
                 f[m, FADE] = 0.0
-                f[m, TEX] = 6.2831 * _u(s)
+                f[m, TEX] = 0.5 * (f[i, TEX] + f[j, TEX])      # the matrix wave stays smooth
                 f[m, KAP] = 0.0
                 nb[i, q] = m
                 _swap(nb, j, i, m)
@@ -752,7 +762,9 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
                         nb[i] = -1
                         # the matrix it held goes into its neighbours, which grow fatter
                         for q in (a, b):
-                            f[q, R0] = min(math.sqrt(f[q, R0] ** 2 + 0.5 * f[i, R0] ** 2), 2.1 * CALIBER)
+                            # Each piece has its own ceiling, so the swollen ones are not one size
+                            ceil = (1.45 + 0.0014 * ((g[q, COMP] * 24571) % 1000)) * CALIBER
+                            f[q, R0] = min(math.sqrt(f[q, R0] ** 2 + 0.5 * f[i, R0] ** 2), ceil)
                         _kill(g, nb, ew, meta, free, i)
                         continue
 
@@ -767,6 +779,12 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
                     continue
             if mode == M_GROW and f[i, RUNT] <= 0.0 and g[i, DOCK] < 0:
                 g[i, MODE] = M_RETRACT
+
+            # A stub left on a branch point is not a rigid antenna: it is pulled back in
+            if deg == 1 and mode == M_REST and size > 6 and _deg(nb, a) == 3 and g[i, NKS] == N_OPEN:
+                dx, dy = f[a, X] - f[i, X], f[a, Y] - f[i, Y]
+                if dx * dx + dy * dy < (1.5 * SPACING) ** 2 and _u(s) < 0.05 * h:
+                    g[i, MODE] = M_RETRACT
 
             if deg <= 1 and mode != M_RETRACT:
                 # Motor runs, more frequent away from the crowded cell centre
@@ -895,16 +913,29 @@ class Network:
     def _populate(self, n_mito: int, fragmentation: float) -> None:
         rng, fld = self.rng, self.cells.fields
         ax = np.arange(self.cells.g) * CELL - PAD + 0.5 * CELL
-        weight = []
+        weight, share = [], []
+        ax0 = np.arange(self.cells.g) * CELL - PAD + 0.5 * CELL
+        gx, gy = np.meshgrid(ax0, ax0)
         for k in range(len(fld)):
+            b = self.cells.bodies[k]
             ok = (fld[k, ..., F_IN] > HOME + 0.02) & (fld[k, ..., F_NUC] < 0.05)
-            weight.append(ok * (0.30 + 1.15 * np.clip(fld[k, ..., F_H] / 26.0, 0.0, 1.0) ** 1.15))
+            w = ok * (0.22 + 1.5 * np.clip(fld[k, ..., F_H] / 26.0, 0.0, 1.0) ** 1.3)
+            # The side the centrosome is on carries more of the network, and the cell has
+            # regions where there is simply nothing
+            d = np.hypot(gx - b.centre[0], gy - b.centre[1]) + 1e-3
+            side = ((gx - b.centre[0]) * b.polar[0] + (gy - b.centre[1]) * b.polar[1]) / d
+            patch = cv2.resize(smooth_noise(48, 2.6, rng), (self.cells.g, self.cells.g),
+                               interpolation=cv2.INTER_CUBIC)
+            share.append(float(w.sum()) * b.load)
+            weight.append(w * (1.0 + 0.38 * side) * np.clip(0.80 + 0.70 * patch, 0.22, 1.7))
         # ``n_mito`` counts what the world shows; the margin around it is filled at the same density
         seen = (ax > 0) & (ax < self.cells.size)
-        total = sum(float(w[np.ix_(seen, seen)].sum()) for w in weight)
+        vis = [float(w[np.ix_(seen, seen)].sum()) / max(float(w.sum()), 1e-6) for w in weight]
+        # Each cell's count follows its own spread area, so no cell is left bare by its empty patches
+        total = sum(q * v for q, v in zip(share, vis))
         occupied: dict = {}
         for k, w in enumerate(weight):
-            m = int(round(n_mito * float(w.sum()) / max(total, 1e-6)))
+            m = int(round(n_mito * share[k] / max(total, 1e-6)))
             cdf = np.cumsum(w.ravel())
             if m == 0 or cdf[-1] <= 0:
                 continue
@@ -944,7 +975,9 @@ class Network:
         heading = math.atan2(side * self._at(k, x, y, F_TY), side * self._at(k, x, y, F_TX)) + rng.normal(0, 0.45)
         stray = rng.normal(0, 0.30)
         own, pts = int(self.meta[0]), []
-        over = rng.random() < 0.11       # lying on top of the nucleus, in another plane
+        over = rng.random() < 0.17       # lying on top of the nucleus, in another plane
+        if over:
+            zf = 0.84 + 0.12 * rng.random()      # it rides over the nuclear bulge, far off focus
         for _ in range(size):
             pts.append((x, y))
             tx, ty = self._at(k, x, y, F_TX), self._at(k, x, y, F_TY)
@@ -962,8 +995,10 @@ class Network:
                 if not self._clear(occupied, k, nx, ny, zf, own) or self._at(k, nx, ny, F_IN) < HOME:
                     break
             x, y = nx, ny
-        caliber = CALIBER * float(np.clip(rng.lognormal(0.0, 0.15), 0.72, 1.35))
-        dye, pot, tex = float(rng.lognormal(0.0, 0.26)), float(np.clip(rng.normal(1.0, 0.17), 0.45, 1.35)), rng.uniform(0, 6.28, len(pts))
+        caliber = CALIBER * float(np.clip(rng.lognormal(-0.02, 0.24), 0.58, 1.55))
+        dye, pot = float(rng.lognormal(0.0, 0.26)), float(np.clip(rng.normal(1.0, 0.17), 0.45, 1.35))
+        # The phase runs along the tubule, so the matrix wave is smooth from node to node
+        tex = rng.uniform(0, 6.28) + np.cumsum(rng.normal(0.75, 0.25, len(pts)))
         first = int(self.meta[0])
         for m, (px, py) in enumerate(pts):
             i = int(self.meta[0])

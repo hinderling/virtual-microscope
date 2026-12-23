@@ -61,6 +61,10 @@ class _Body:
         self.nuc_amp = np.repeat([0.030, 0.022, 0.013, 0.008], 2)
         self.nuc_d = np.zeros(3)
         self.outline = self.nucleus = None
+        self.mtoc = np.zeros(2)       # centrosome relative to the nucleus centre
+        self.polar = (1.0, 0.0)       # the side the cell is denser on
+        self.swirl = 0.0              # how far the array sweeps away from straight radial
+        self.load = 1.0               # this cell's share of the mitochondrial mass
 
     def advance(self, dt, rng):
         self.d_reach = _ou(self.d_reach, 70.0, 5.0, dt, rng)
@@ -161,12 +165,12 @@ class Cells:
 
             def limit(a):
                 """How far the cell can spread in direction ``a`` before it meets a neighbour."""
-                u = np.array([math.cos(a), math.sin(a)])
+                ux, uy = math.cos(a), math.sin(a)
                 lim = 1.22 * free * math.hypot(math.cos(a - axis) * elong, math.sin(a - axis) / elong)
-                for d in others:
-                    along = float(d @ u)
+                for dx, dy in others:
+                    along = dx * ux + dy * uy
                     if along > 1e-6:
-                        lim = min(lim, 0.5 * float(d @ d) / along + 9.0)
+                        lim = min(lim, 0.5 * (dx * dx + dy * dy) / along + 9.0)
                 return lim
 
             n = int(rng.integers(7, 10))
@@ -181,7 +185,14 @@ class Cells:
             na = rng.uniform(44.0, 58.0) * (1.0 if n_full <= 3 else 0.86)
             nb = na * rng.uniform(0.66, 0.82)
             nuc = (c + rng.uniform(-5, 5, 2), na, nb, axis + rng.normal(0, 0.35))
-            out.append(_Body(c, ang, reach, sag, nuc, i < n_full, rng))
+            body = _Body(c, ang, reach, sag, nuc, i < n_full, rng)
+            # The centrosome lies to one side of the nucleus; the cell is denser on that side
+            lead = rng.uniform(0, 2.0 * math.pi)
+            body.mtoc = np.array([math.cos(lead), math.sin(lead)]) * rng.uniform(0.5, 1.15) * na
+            body.polar = (math.cos(lead + rng.normal(0, 0.5)), math.sin(lead + rng.normal(0, 0.5)))
+            body.swirl = float(rng.uniform(-0.65, 0.65))   # the array turns one way in this cell
+            body.load = float(rng.uniform(0.72, 1.32))     # and carries its own share of mitochondria
+            out.append(body)
         return out
 
     # -- fields --------------------------------------------------------------------------------
@@ -206,8 +217,10 @@ class Cells:
         ax = np.arange(self.g, dtype=np.float32) * CELL - PAD + 0.5 * CELL
         x, y = np.meshgrid(ax, ax)
         cx, cy, ang = b.nuc_pose
-        dx, dy = x - cx, y - cy
-        u, v = dx * math.cos(ang) + dy * math.sin(ang), -dx * math.sin(ang) + dy * math.cos(ang)
+        # Microtubules radiate from the centrosome, not from the middle of the nucleus
+        dx, dy = x - (cx + b.mtoc[0]), y - (cy + b.mtoc[1])
+        nx, ny = x - cx, y - cy
+        u, v = nx * math.cos(ang) + ny * math.sin(ang), -nx * math.sin(ang) + ny * math.cos(ang)
         rho = np.hypot(u / b.nuc_a, v / b.nuc_b)
         r = np.hypot(dx, dy) + 1e-3
         rx, ry = dx / r, dy / r
@@ -222,8 +235,9 @@ class Cells:
         hand = 1.0 if self.rng.random() < 0.5 else -1.0
         tx = rx - hand * ry * wrap + (-gy / gn) * sgn * along
         ty = ry + hand * rx * wrap + (gx / gn) * sgn * along
-        turn = (cv2.resize(smooth_noise(64, 7.0, self.rng), (self.g, self.g), interpolation=cv2.INTER_CUBIC) * 0.80
-                + cv2.resize(smooth_noise(64, 2.6, self.rng), (self.g, self.g), interpolation=cv2.INTER_CUBIC) * 0.26)
+        turn = (cv2.resize(smooth_noise(64, 7.0, self.rng), (self.g, self.g), interpolation=cv2.INTER_CUBIC) * 0.95
+                + cv2.resize(smooth_noise(64, 2.6, self.rng), (self.g, self.g), interpolation=cv2.INTER_CUBIC) * 0.26
+                + b.swirl * np.tanh(r / 90.0))
         c, s = np.cos(turn), np.sin(turn)
         tx, ty = tx * c - ty * s, tx * s + ty * c
         n = np.hypot(tx, ty) + 1e-6

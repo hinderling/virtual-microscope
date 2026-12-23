@@ -52,8 +52,19 @@ DRUGS = {
     "rotenone": {"psi": 0.30, "onset": 0.060, "washout": 0.045, "curl": 0.6, "short": 0.62, "break": 0.7},
 }
 CATCHUP = 120.0           # time that is really simulated when a well is revisited
-GAIN_MT, GAIN_TM, GAIN_DAPI = 27.0, 27.0, 118.0
+GAIN_MT, GAIN_TM, GAIN_DAPI = 30.0, 30.0, 118.0
 PEDESTAL = 1.8           # camera offset, in grey levels
+KNEE = 182.0             # grey level above which the camera's response bends over
+
+
+def _shoulder(x: np.ndarray) -> np.ndarray:
+    """Grey levels with a soft top: bright mitochondria keep their structure instead of clipping."""
+    out = np.asarray(x, np.float32)
+    hi = out > KNEE
+    if hi.any():
+        head = np.float32(255.0 - KNEE)
+        out[hi] = KNEE + head * (1.0 - np.exp(-(out[hi] - KNEE) / head))
+    return np.clip(out, 0.0, 255.0).astype(np.uint8)
 
 
 class MitoSim(SimBase):
@@ -124,6 +135,7 @@ class MitoSim(SimBase):
         # Membrane potential and the drug that is acting
         self._psi = 1.0
         self._drug_name: str | None = None
+        self._perfusion_label = "Off"
         self._drug_active = False
         self._drug_washing_out = False
         self._drug_rate = 0.0
@@ -180,6 +192,11 @@ class MitoSim(SimBase):
         perf = self.state_devices.get("Perfusion")
         label = (perf.get("label") or perf.get("Label") or "Off") if isinstance(perf, dict) else "Off"
         self._fixed_sample = label == "Fix"
+        # Only a turn of the tap changes what is in the bath, so a drug applied from a script
+        # is not washed off by a perfusion device that has been sitting at "Off" all along
+        if label == self._perfusion_label:
+            return
+        self._perfusion_label = label
         if label == "Drug":
             if not self._drug_active or self._drug_washing_out or self._drug_name != "cccp":
                 self.apply_drug("cccp")
@@ -294,9 +311,9 @@ class MitoSim(SimBase):
         sectioning = {"widefield_scout": 26.0, "confocal": 7.0, "sted_burst": 4.5}.get(name, 9.0)
         haze = {"widefield_scout": 0.30, "confocal": 0.10, "sted_burst": 0.03}.get(name, 0.10)
         psf = float(mod.get("psf_sigma_mult", 1.0)) * self._active_sted_factor()
-        # Diffraction limit in camera pixels: a little sharper than a real 1.4 NA objective at 10x,
-        # close to it once the field is zoomed in
-        return {"psf": (0.55 + 0.16 * v.s) * psf, "section": sectioning, "haze": haze,
+        # Diffraction limit of a 1.4 NA objective, in camera pixels: 0.19 um FWHM across the
+        # field, so a zoomed-in view is as soft as the real one and nothing is super-resolved
+        return {"psf": max(0.55, 0.47 * v.s) * psf, "section": sectioning, "haze": haze,
                 "spread": 1.0 if name != "widefield_scout" else 1.25}
 
     def _active_sted_factor(self) -> float:
@@ -319,7 +336,7 @@ class MitoSim(SimBase):
             mt, tm = self.painter.mitochondria(v, self._focus_um(), leak, self._optics(v))
             # The potential of each single mitochondrion already sets how much TMRM it holds
             sig = (mt * GAIN_MT if mode == 2 else tm * GAIN_TM) * self._bleach
-        return np.clip(PEDESTAL + sig, 0.0, 255.0).astype(np.uint8)
+        return _shoulder(PEDESTAL + sig)
 
     def _render_transmitted_fields(self) -> OpticalPathField:
         key = self._view_key()
@@ -400,7 +417,7 @@ class MitoSim(SimBase):
         scale = min(float(intensity) * 0.02 * float(exposure), 2.2)
         if abs(scale - 1.0) < 1e-6:
             return viewport
-        return (viewport.astype(np.float32) * scale).clip(0, 255).astype(np.uint8)
+        return _shoulder(viewport.astype(np.float32) * scale)
 
     def _spectral_state_key(self) -> tuple:
         return super()._spectral_state_key() + (self._version, round(self._psi, 4))
@@ -582,6 +599,7 @@ class MitoSim(SimBase):
         self._counts = dict.fromkeys(self._counts, 0)
         self._psi, self._bleach = 1.0, 1.0
         self._drug_active = self._drug_washing_out = self._fixed_sample = False
+        self._perfusion_label = "Off"
         self._drug_name, self._drug_strength, self._hyperfuse = None, 0.0, 0.0
         self._tmrm_cell, self._tmrm_pulse = 1.0, 0.0
         self.fission_rate, self.fusion_rate = self._base_fission_rate, self._base_fusion_rate

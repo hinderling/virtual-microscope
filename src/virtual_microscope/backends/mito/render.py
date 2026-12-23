@@ -19,12 +19,13 @@ from numba import njit
 from virtual_microscope.pipeline.image_utils import fast_blur
 
 from .cells import CELL, F_H, F_NUC, PAD, Cells, fill, smooth_noise
-from .network import (C, CELLID, DROPLET, FADE, KIND, MITO, NK, P, PB, R, TEX, X, Y, Z, Network, tangent)
+from .network import (C, CALIBER, CELLID, DROPLET, FADE, KIND, MITO, NK, P, PB, R, SIZE, TEX, X, Y, Z,
+                      Network, tangent)
 
 FOCUS = 4.0             # height of the focal plane when the stage says 0: the flat periphery is sharp
 UM = 6.0                # px per um
 PSF = 0.50              # sigma of the in-focus image of a point
-SPREAD = 0.42           # growth of the blur radius per px of defocus
+SPREAD = 0.52           # growth of the blur radius per px of defocus
 TILE = 256
 
 
@@ -76,7 +77,8 @@ def _ball(a, b, x, y, rho2, soft, wa, wb):
         for u in range(u0, u1 + 1):
             q = 1.0 - dy - (u - x) * (u - x) * inv
             if q > 0.0:
-                q *= hard + smooth * q
+                # Smooth at the rim as well as at the centre: no object has a cut edge
+                q *= q * (3.0 - 2.0 * q) * (hard + smooth * q)
                 a[v, u] += wa * q
                 b[v, u] += wb * q
 
@@ -97,16 +99,20 @@ def paint_tubules(a, b, f, g, nb, ew, n, x0, y0, s, focus, spread, section, wide
         if not (x0 - reach < px < x0 + w / s + reach and y0 - reach < py < y0 + h / s + reach):
             continue
         pot_i = max(f[i, P], 0.0) ** power * dim
+        fat = f[i, R] / CALIBER - 1.2
+        # A swollen piece of one or two nodes reads as a single body, not as a chain of balls
+        blob = fat > 0.05 and g[i, SIZE] < 3
         cap = 1.0
         for k in range(3):
             j = nb[i, k]
-            if j < 0:
+            if j < 0 or blob:
                 continue
             open_ = ew[i, k]
             cap -= 0.5 * open_
             if j < i:
                 continue
-            # Hermite curve between the two nodes
+            # The drawn curve is a cubic B-spline whose control points are the nodes: it is
+            # smooth across every node, so no bend of the chain shows up as a kink.
             tx, ty = tangent(f, nb, ew, i, j)
             sx, sy = tangent(f, nb, ew, j, i)
             dx, dy = f[j, X] - px, f[j, Y] - py
@@ -119,17 +125,28 @@ def paint_tubules(a, b, f, g, nb, ew, n, x0, y0, s, focus, spread, section, wide
             pot_j = max(f[j, P], 0.0) ** power * dim
             phase = f[i, TEX] + f[j, TEX]
             fade = min(f[i, FADE], f[j, FADE]) * level
+            # Virtual control points before i and after j (a tip mirrors itself, so a tip stays put)
+            ax_, ay_ = dx - 2.0 * tx, dy - 2.0 * ty
+            bx_, by_ = -2.0 * sx, -2.0 * sy
+            tex_i, tex_d = f[i, TEX], f[j, TEX] - f[i, TEX]
             for q in range(m):
                 t = (q + 0.5) / m
                 t2, t3 = t * t, t * t * t
-                h10, h01, h11 = t3 - 2 * t2 + t, 3 * t2 - 2 * t3, t3 - t2
-                x = px + h10 * tx + h01 * dx - h11 * sx
-                y = py + h10 * ty + h01 * dy - h11 * sy
+                c0 = (1.0 - t) * (1.0 - t) * (1.0 - t)
+                c2 = 3.0 * t2 + 3.0 * t - 3.0 * t3 + 1.0
+                x = px + (c0 * ax_ + c2 * dx + t3 * bx_) * 0.16666667
+                y = py + (c0 * ay_ + c2 * dy + t3 * by_) * 0.16666667
                 e = t ** sharp if f[j, NK] > f[i, NK] else 1.0 - (1.0 - t) ** sharp
                 bell = 4.0 * t * (1.0 - t)
-                r = (f[i, R] + (f[j, R] - f[i, R]) * e) * (1.0 - pinch * bell * bell)
+                # The phase runs along the tubule, so caliber and matrix density swell and thin
+                # over a micron or two: no tubule has one width or one brightness
+                ph = tex_i + tex_d * t
+                r = ((f[i, R] + (f[j, R] - f[i, R]) * e) * (1.0 - pinch * bell * bell)
+                     * (1.0 + 0.17 * math.sin(3.0 * ph + 0.7)))
                 # Cristae are far below the diffraction limit; all that is left of them is a ripple
-                grain = 1.0 + fade * (0.55 + 0.45 * bell) * (0.20 * math.sin(phase + 9.0 * t) + 0.15 * math.sin(1.7 * phase - 17.0 * t))
+                grain = (1.0 + 0.24 * math.sin(2.1 * ph) + 0.12 * math.sin(5.1 * ph + 2.0)
+                         + fade * (0.55 + 0.45 * bell)
+                         * (0.22 * math.sin(phase + 9.0 * t) + 0.16 * math.sin(1.7 * phase - 17.0 * t)))
                 dz = f[i, Z] + (f[j, Z] - f[i, Z]) * t - focus
                 blur = spread * dz
                 rho2 = (r * wide) ** 2 + blur * blur + (0.35 / s) ** 2
@@ -138,12 +155,46 @@ def paint_tubules(a, b, f, g, nb, ew, n, x0, y0, s, focus, spread, section, wide
                 _ball(a, b, (x - x0) * s - 0.5, (y - y0) * s - 0.5, rho2 * s * s, soft,
                       amp * (f[i, C] + (f[j, C] - f[i, C]) * t), amp * (pot_i + (pot_j - pot_i) * t))
         if cap > 0.0:
-            r, dz = f[i, R], f[i, Z] - focus
+            r, zc, cx, cy = f[i, R], f[i, Z], px, py
+            if blob:
+                # The pair is one body: both halves share a centre, so they share one lumen
+                jj = -1
+                for k in range(3):
+                    if nb[i, k] >= 0:
+                        jj = nb[i, k]
+                if jj >= 0:
+                    if jj < i:
+                        continue
+                    dxb, dyb = f[jj, X] - px, f[jj, Y] - py
+                    cx, cy = px + 0.5 * dxb, py + 0.5 * dyb
+                    zc = 0.5 * (zc + f[jj, Z])
+                    r = 0.5 * (r + f[jj, R]) + 0.30 * math.sqrt(dxb * dxb + dyb * dyb)
+                    pot_i = 0.5 * (pot_i + max(f[jj, P], 0.0) ** power * dim)
+            dz = zc - focus
             blur = spread * dz
             rho2 = (r * wide) ** 2 + blur * blur + (0.35 / s) ** 2
             soft = min(1.0, blur * blur / (r * r + 0.05))
             amp = cap * 2.6667 * r * r * r / rho2 / (1.0 + (dz / section) ** 2)
-            _ball(a, b, (px - x0) * s - 0.5, (py - y0) * s - 0.5, rho2 * s * s, soft, amp * f[i, C], amp * pot_i)
+            u, v = (cx - x0) * s - 0.5, (cy - y0) * s - 0.5
+            if fat > 0.05 and g[i, SIZE] < 5:
+                # Only some of them clear their matrix out into a true ring; the rest are
+                # merely dented, so the swollen population is never a row of identical discs
+                ph = f[i, TEX]
+                ring = 0.26 + 0.74 * max(math.sin(2.7 * ph + 1.3), 0.0) ** 0.55
+                swell = min(fat, 1.0)
+                hollow = ((0.34 + 0.26 * ring) * r * wide) ** 2 + blur * blur + (0.35 / s) ** 2
+                wl = -(0.10 + 0.72 * ring) * swell * amp
+                bud = (0.52 * r * wide) ** 2 + blur * blur + (0.35 / s) ** 2
+                wb = 0.26 * swell * amp
+                # Whatever leaves the middle lights up the rim: the blob keeps its signal
+                k = amp - (wl * hollow + wb * bud) / rho2
+                _ball(a, b, u, v, rho2 * s * s, soft, k * f[i, C], k * pot_i)
+                _ball(a, b, u + 0.46 * r * math.cos(ph) * s, v + 0.46 * r * math.sin(ph) * s,
+                      bud * s * s, soft, wb * f[i, C], wb * pot_i)
+                _ball(a, b, u - 0.10 * r * math.cos(ph) * s, v - 0.10 * r * math.sin(ph) * s,
+                      hollow * s * s, soft, wl * f[i, C], wl * pot_i)
+            else:
+                _ball(a, b, u, v, rho2 * s * s, soft, amp * f[i, C], amp * pot_i)
 
 
 @njit(cache=True, nogil=True, fastmath=True)
