@@ -46,7 +46,7 @@ class OrganoidSim(SimBase):
     """Budding intestinal organoid with its neighbours, in three dimensions."""
 
     continuous = True
-    _default_temperature = 37.0
+    _default_temperature = 20.0
 
     def __init__(self, outer_radius=120, wall_thickness=20, n_cells=400,
                  n_buds=0, world_size=512, seed=42,
@@ -72,15 +72,9 @@ class OrganoidSim(SimBase):
         self.n_buds = int(n_buds)
         self.lumen_opacity = float(np.clip(lumen_opacity, 0.0, 1.0))
 
-        # The organoid sits off centre so that high magnification opens on its wall, not on the
-        # empty lumen, and neighbours fill the free side of the field.
         rng = np.random.default_rng([self._seed, 77])
-        a = rng.uniform(0, 2 * np.pi)
-        off = 0.55 * float(outer_radius)
-        self._home = np.array([0.5 * world_size + off * math.cos(a), 0.5 * world_size + off * math.sin(a), 0.0])
         self.tissue = Organoids(self._seed, float(outer_radius), float(wall_thickness), int(n_cells), self.n_buds,
-                                tuple(self._home), lumen_fill=self.lumen_opacity)
-        self._radius0 = self._radii()
+                                (0.5 * world_size, 0.5 * world_size, 0.0), lumen_fill=self.lumen_opacity)
 
         # drug, heat and fixation act with a delay
         self._swell_rate, self._swell_max, self._shrink_rate = 1.6, 34.0, 0.5
@@ -144,7 +138,7 @@ class OrganoidSim(SimBase):
         self._chromatin = rd.chromatin_volume(rng)
         self._grain = cv2.GaussianBlur(np.tile(rng.normal(0, 1, (256, 256)).astype(np.float32), (3, 3)),
                                        (0, 0), 2.2)[256:512, 256:512]
-        self._grain /= self._grain.std()
+        self._grain = np.tile(self._grain / self._grain.std(), (4, 4))       # periodic, no wrapping needed
         h, w = self.viewport_height, self.viewport_width
         yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
         u, v = xx / w - 0.5, yy / h - 0.5
@@ -327,9 +321,14 @@ class OrganoidSim(SimBase):
             s = self._scene()
             id1, id2 = np.empty((h, w), np.int32), np.empty((h, w), np.int32)
             sa, sb, w0 = (np.empty((h, w), np.float32) for _ in range(3))
+            # contacts are pulled about by the cytoskeleton: displace them by about half a um
+            shift = 9.0 * math.sin(0.02 * self._time) + 1.7 * z
+            wx, wy = (0.42 * self._sample_grain(x0 + a, y0 + b, ppu, h, w, 0.95).astype(np.float32)
+                      + 0.8 * self._sample_grain(x0 + b, y0 + a, ppu, h, w, 0.32).astype(np.float32)
+                      for a, b in ((shift, 31.0), (57.0, -shift)))
             rd.section(s["n"], s["pos"], s["nrm"], s["d"], s["h"], s["mass"], s["sn"], s["ball"], s["pair"],
-                       x0, y0, z, ppu, id1, id2, sa, sb, w0)
-            return id1, id2, sa, sb, w0
+                       x0, y0, z, ppu, wx, wy, id1, id2, sa, sb, w0)
+            return wx, wy, id1, id2, sa, sb, w0
         return self._cached("section", make, view)
 
     def _fields(self, view):
@@ -352,7 +351,7 @@ class OrganoidSim(SimBase):
         # all cells above and below, each blurred by its own defocus: coarse grids for wide blurs
         phase = np.zeros((h, w), np.float32)
         wide = w / ppu
-        for lo, hi, res in ((0.0, 5.5, min(1.0, ppu)), (5.5, 1e9, 0.5)):
+        for lo, hi, res in ((0.0, 4.4, min(1.0, ppu)), (4.4, 1e9, 0.5)):
             hh, ww = int(math.ceil(h / ppu * res)), int(math.ceil(w / ppu * res))
             a, b, c = (np.zeros((hh, ww), np.float32) for _ in range(3))
             rd.spread_layers(a, b, c, lo, hi, s["n"], s["pos"], s["nrm"], s["d"], s["h"], s["mass"],
@@ -379,11 +378,21 @@ class OrganoidSim(SimBase):
             hh, ww = int(math.ceil(h / ppu * res)), int(math.ceil(w / ppu * res))
             same = (hh, ww) == (h, w)
             o1, o2, o3 = (opd, dark, lens) if same else (np.zeros((hh, ww), np.float32) for _ in range(3))
-            rd.draw_bodies(o1, o2, o3, o1, 0, len(m), pos[m], rad[m], mass[m], zero[m], zero[m], solid[m], rnd[m],
+            rd.draw_bodies(o1, o2, o3, o1, 0, len(m), pos[m], rad[m], mass[m], zero[m], solid[m], rnd[m],
                            spin[m], x0, y0, z, res, blur, depth, self._cyto[0], 6.0 * mix)
             if not same:
                 for full, part in ((opd, o1), (dark, o2), (lens, o3)):
                     full += cv2.resize(part, (w, h), interpolation=cv2.INTER_CUBIC)
+
+        # mucus and fine debris hold the dead cells together in a dark, lumpy cloud
+        if k:
+            res = min(0.5, ppu)
+            a = np.zeros((int(math.ceil(h / ppu * res)), int(math.ceil(w / ppu * res))), np.float32)
+            rd.spread_haze(a, k, b["pos"], b["mass"] * b["out"] * np.minimum(b["rad"] / 3.0, 1.3), x0, y0, z, res,
+                           -9.0, 90.0)
+            cloud = cv2.resize(a, (w, h), interpolation=cv2.INTER_CUBIC)
+            tex = self._sample_grain(x0, y0, ppu, h, w, 0.9) + 0.8 * self._sample_grain(x0, y0, ppu, h, w, 0.33)
+            dark += self.lumen_opacity * 0.30 * cloud / (1.0 + 0.5 * cloud) * np.maximum(1.0 + 0.33 * tex, 0.0)
 
         # curved borders between gel, tissue and lumen refract light out of the aperture
         q = 1.0 / max(ppu, 1.0)
@@ -396,11 +405,19 @@ class OrganoidSim(SimBase):
 
         # fine grain of the gel
         if self._matrigel_integrity() > 0.01:
-            m = np.array([[1.3 / ppu, 0, 1.3 * x0], [0, 1.3 / ppu, 1.3 * y0]], np.float32)
-            grain = cv2.warpAffine(self._grain, m, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-                                   borderMode=cv2.BORDER_WRAP)
-            lens += 0.006 * self._matrigel_integrity() * grain
+            lens += 0.006 * self._matrigel_integrity() * self._sample_grain(x0, y0, ppu, h, w, 1.3)
         return opd, dark, lens, phase
+
+    def _sample_grain(self, x0, y0, ppu, h, w, scale) -> np.ndarray:
+        """Noise fixed to the sample, ``scale`` (<= 1.3) tile pixels per um; at most 1 px per um is
+        calculated because the pattern itself is coarser than that."""
+        res = min(1.0, ppu)
+        q = scale / res
+        hh, ww = int(math.ceil(h / ppu * res)), int(math.ceil(w / ppu * res))
+        off = 0.5 * (1.0 / res - 1.0 / ppu) if res != ppu else 0.0
+        m = np.array([[q, 0, scale * (x0 - off) % 256], [0, q, scale * (y0 - off) % 256]], np.float32)
+        out = cv2.warpAffine(self._grain, m, (ww, hh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+        return out if (hh, ww) == (h, w) else cv2.resize(out, (w, h), interpolation=cv2.INTER_CUBIC)
 
     # ── channels ──────────────────────────────────────────────────────────
 
@@ -441,7 +458,7 @@ class OrganoidSim(SimBase):
                            np.zeros((len(k), 6)), x0, y0, z, ppu, depth, self._chromatin, fine)
         self._haze(view, c["cen"], 0.16 * c["amp"] * np.minimum(1.0, c["ax"].prod(1) / 40.0), 2.0 + depth, 30.0, img)
         img = cv2.GaussianBlur(img, (0, 0), max(0.5, 0.24 * ppu))
-        return self._to_camera(118.0 * img + 2.0)
+        return self._to_camera(146.0 * img + 2.0)
 
     def _render_ecad(self, view) -> np.ndarray:
         x0, y0, ppu, h, w, z, _ = view
@@ -456,11 +473,11 @@ class OrganoidSim(SimBase):
         if k:
             b = {key: v[:k] for key, v in t.b.items()}
             level = 0.55 * b["ecad"] * b["out"] * np.exp(-b["age"] / 200.0)
-            rd.draw_bodies(img, img, img, img, 2, k, b["pos"], b["rad"], b["mass"], b["dna"], level, b["out"],
+            rd.draw_bodies(img, img, img, img, 1, k, b["pos"], b["rad"], b["mass"], level, b["out"],
                            b["rnd"], b["spin"], x0, y0, z, ppu, 0.3, depth, self._cyto[0], mix)
         self._haze(view, s["pos"], 0.085 * s["mass"], 1.0 + depth, 34.0, img)
         img = cv2.GaussianBlur(img, (0, 0), max(0.45, 0.20 * ppu))
-        return self._to_camera(150.0 * img + 2.0)
+        return self._to_camera(162.0 * img + 2.0)
 
     def _clean_image(self, mode: int) -> np.ndarray:
         """Noise-free image of a channel, camera pixels, float32."""
@@ -554,14 +571,13 @@ class OrganoidSim(SimBase):
     # ── life ──────────────────────────────────────────────────────────────
 
     def _temp_factor(self) -> float:
-        """Metabolic rate relative to 37 C (Q10 = 2)."""
+        """Speed of life.  Time is compressed so far that the unheated stage (20 C) already shows
+        divisions within the first minute; warming to 37 C doubles the pace, cold stops it."""
         temp = self._get_temperature()
-        if temp < 10:
-            return 0.05
-        factor = 2.0 ** ((temp - 37.0) / 10.0)
-        if temp > 42:
-            factor *= max(0.05, 1.0 - (temp - 42.0) * 0.3)
-        return float(factor)
+        rate = 1.6 ** ((temp - 20.0) / 10.0) * float(smooth01((temp - 5.0) / 13.0))
+        if temp > 40.0:                                     # heat shock
+            rate *= max(0.1, 1.0 - 0.2 * (temp - 40.0))
+        return max(0.03, float(rate))
 
     def _matrigel_integrity(self) -> float:
         """Matrigel is a liquid on ice and a gel above about 15 C."""
@@ -771,7 +787,7 @@ class OrganoidSim(SimBase):
 
     def get_cell_labels(self) -> np.ndarray:
         """Label image (camera pixels) of the cells cut by the focal plane; 0 is background."""
-        id1, _, sa, sb, w0 = self._section(self._view())
+        _, _, id1, _, sa, sb, w0 = self._section(self._view())
         inside = (id1 >= 0) & (w0 > 0.02) & (sa > 0) & (sb < 0)
         lab = np.where(inside, self._scene()["uid"][np.maximum(id1, 0)] + 1, 0).astype(np.int32)
         size = (int(self.viewport_width), int(self.viewport_height))

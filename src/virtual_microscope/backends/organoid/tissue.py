@@ -766,8 +766,9 @@ class Organoids:
         self.kill = 0.0                       # extra death rate (heat, cytokine)
 
         self._add_organoid(np.asarray(centre, float), radius, n_buds, True, lumen_fill)
+        self._bring_crypt_to(np.asarray(centre, float))
         if neighbours:
-            self._add_neighbours(np.asarray(centre, float), radius, n_buds, lumen_fill)
+            self._add_neighbours(self.cen[0].copy(), np.asarray(centre, float), radius, n_buds, lumen_fill)
         self._settle()
 
     # ── building ──────────────────────────────────────────────────────────
@@ -831,6 +832,7 @@ class Organoids:
         elif radius > 38:      # a young cyst already carries the first bulging stem-cell zones
             for u in self._bud_directions(int(np.clip(round(radius / 26.0), 2, 5)), 0.16 if main else 0.6):
                 self._new_crypt(o, u, rng.uniform(4, 20), rng.uniform(42, 78), rng.uniform(0.45, 0.9))
+        self.rad[o] = r_mid * (1.0 - self._absorbed(o))
         self._nodes()
         own = np.nonzero(self.cr_org[:self.ncr] == o)[0]
         area = 4 * math.pi * r_mid ** 2 + float(sum(2 * math.pi * self.cr["rad"][k] * self.cr["len"][k] for k in own))
@@ -881,11 +883,27 @@ class Organoids:
         self._fill_lumen(o, centre, r_mid - 0.5 * self.wall, lumen_fill * (1.0 if main else 0.7))
         return o
 
-    def _add_neighbours(self, centre, radius, n_buds, lumen_fill) -> None:
+    def _bring_crypt_to(self, spot) -> None:
+        """Moves the organoid so that one crypt wall lies at ``spot``: high magnification then
+        opens on dividing cells and not on the empty lumen."""
+        k = self.ncr
+        if k:
+            m = int(np.argmin(np.abs(self.tip[:k, 2] - self.cen[0, 2]) + 0.15 * self.cr["len"][:k]))
+            here = 0.5 * (self.node[m, -1] + self.node[m, -2])
+        else:
+            here = self.cen[0] + np.array([self.rad[0], 0.0, 0.0])
+        move = spot - here
+        move[2] = 0.0
+        self.cen[0] += move
+        self.f["pos"][:self.n] += move
+        self.b["pos"][:self.nb_] += move
+        self._nodes()
+
+    def _add_neighbours(self, centre, spot, radius, n_buds, lumen_fill) -> None:
         """Smaller organoids of the same passage, elsewhere and at other heights in the gel."""
         rng = self.rng
         reach = radius + (75.0 if n_buds else 40.0)
-        toward = math.atan2(256.0 - centre[1], 256.0 - centre[0])   # the free side of the field
+        toward = math.atan2(spot[1] - centre[1], spot[0] - centre[0])   # the free side of the field
         for turn, r, buds, z in ((rng.uniform(-0.5, 0.0), rng.uniform(42, 54), 0, rng.uniform(20, 45)),
                                  (rng.uniform(0.75, 1.1), rng.uniform(30, 37), 0, -rng.uniform(40, 70)),
                                  (rng.uniform(2.6, 3.4), rng.uniform(50, 62), 3, rng.uniform(-20, 20))):
@@ -897,7 +915,7 @@ class Organoids:
     def _fill_lumen(self, o, centre, r_in, amount) -> None:
         """Dead cells of the past days: a loose clump, settled towards the bottom."""
         rng = self.rng
-        m = int(np.clip(amount * 260 * (r_in / 100.0) ** 2, 0, MAX_BODIES - 120 - self.nb_))
+        m = int(np.clip(amount * 380 * (r_in / 100.0) ** 2, 0, MAX_BODIES - 130 - self.nb_))
         if m <= 0 or r_in < 6:
             return
         hub = rng.normal(0, 0.22, (4, 3)) * r_in
@@ -912,7 +930,7 @@ class Organoids:
             life = rng.uniform(150, 420)
             self._add_body(o, p[j] + centre, rad, life=life, age=rng.uniform(0, 0.7) * life, out=1.0,
                            dna=(rng.uniform(0.35, 1.1) if rng.random() < (0.55 if whole else 0.30) else 0.0),
-                           nuc=np.full(3, rad * rng.uniform(0.35, 0.6)), ecad=rng.uniform(0.0, 0.7), mass=1.0)
+                           nuc=rad * rng.uniform(0.42, 0.75, 3), ecad=rng.uniform(0.0, 0.7), mass=1.0)
 
     def _add_body(self, o, pos, rad, *, life, age=0.0, out=0.0, dna=0.0, nuc=None, nrm=(0, 0, 1.0), ecad=0.5,
                   mass=1.0, goal=None) -> None:
@@ -1043,9 +1061,7 @@ class Organoids:
         q = math.exp(-dt / 60.0)
         self.lump[:no] = q * self.lump[:no] + math.sqrt(1 - q * q) * rng.normal(0, 1, (no, 12))
         for o in range(no):
-            own = self.cr_org[:k] == o
-            size = float(np.sum(c["mat"][:k][own] * np.clip(c["len"][:k][own] / 70.0, 0, 1.2)))
-            absorbed = 0.13 * math.tanh(size / 4.0)
+            absorbed = self._absorbed(o)
             own = (org == o) & (f["c"][:n] < 0.4)
             free = float(loose[own].mean()) if own.any() else 1.0
             self.body[o] = np.clip(self.body[o] * (1.0 + dt * 0.02 * np.clip(1.0 - free, -0.3, 0.3)),
@@ -1070,6 +1086,13 @@ class Organoids:
         cen, rad, amp, node, nrad = before
         carry_cells(self.n, self.f["pos"], self.i["org"], cen, rad, amp, k, self.cr_org, node, nrad,
                     self.cen, self.rad, self.node)
+
+    def _absorbed(self, o: int) -> float:
+        """Share of its radius a body has lost: villus cells between the crypts take up fluid."""
+        k = self.ncr
+        own = self.cr_org[:k] == o
+        size = float(np.sum(self.cr["mat"][:k][own] * np.clip(self.cr["len"][:k][own] / 70.0, 0, 1.2)))
+        return 0.13 * math.tanh(size / 4.0)
 
     def bud_somewhere(self, o: int = 0) -> bool:
         """Starts a new crypt in the largest free stretch of villus epithelium."""
@@ -1206,5 +1229,5 @@ class Organoids:
 
 def nucleus_axes(h, c, rnd):
     """Half axes of an interphase nucleus (along and across the cell); constant volume."""
-    a = np.clip(4.5 + 0.5 * c + 1.0 * (rnd[..., 5] - 0.5), 1.8, 0.36 * h)
-    return a, np.sqrt(44.0 * (0.9 + 0.25 * rnd[..., 6]) / a)
+    a = np.clip(5.2 + 0.4 * c + 1.4 * (rnd[..., 5] - 0.5), 1.8, 0.36 * h)
+    return a, np.sqrt(68.0 * (0.85 + 0.3 * rnd[..., 6]) / a)

@@ -33,6 +33,17 @@ def _bump(x):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
+def _gauss(e):
+    """exp(-e) for blurred spots: runs out smoothly at e = 8 and is much faster."""
+    e = 1.0 - 0.125 * e
+    if e <= 0.0:
+        return 0.0
+    e *= e
+    e *= e
+    return e * e
+
+
+@njit(cache=True, nogil=True, fastmath=True)
 def _s01(x):
     if x <= 0.0:
         return 0.0
@@ -77,6 +88,13 @@ def _vol(t, x, y, z):
     return a * (1 - z) + b * z
 
 
+@njit(cache=True, nogil=True, fastmath=True)
+def _beyond(s, h):
+    """Cost of claiming space past the ends of the cell: opposite walls meet halfway."""
+    e = abs(s) - 0.5 * h
+    return 0.0 if e <= 0.0 else 0.09 * e * e
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Who owns which pixel of the focal plane
 # ──────────────────────────────────────────────────────────────────────────────
@@ -92,9 +110,10 @@ def _radius(s, half, sn, ball, fade):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def section(n, pos, nrm, d, h, mass, sn, ball, pair, x0, y0, z, ppu, id1, id2, sa, sb, w0):
+def section(n, pos, nrm, d, h, mass, sn, ball, pair, x0, y0, z, ppu, wx, wy, id1, id2, sa, sb, w0):
     """Nearest and second nearest cell column of every pixel, and the smoothed distances to
-    the lumen side (``sa`` > 0: inside the wall) and the basal side (``sb`` < 0: inside)."""
+    the lumen side (``sa`` > 0: inside the wall) and the basal side (``sb`` < 0: inside).
+    ``wx, wy`` displace the pixels a little, so that no membrane is ruler-straight."""
     hh, ww = id1.shape
     d1 = np.full((hh, ww), np.float32(1e9))
     d2 = np.full((hh, ww), np.float32(1e9))
@@ -109,7 +128,7 @@ def section(n, pos, nrm, d, h, mass, sn, ball, pair, x0, y0, z, ppu, id1, id2, s
         if p >= 0 and p < i:
             continue                                     # drawn together with its sister
         tt = 1.55 * d[i]
-        hf = 0.5 * h[i] + 3.0
+        hf = 0.5 * h[i] + 6.0
         nz = nrm[i, 2]
         dz = z - pos[i, 2]
         if abs(dz) > hf * abs(nz) + tt * math.sqrt(max(0.0, 1.0 - nz * nz)):
@@ -133,18 +152,18 @@ def section(n, pos, nrm, d, h, mass, sn, ball, pair, x0, y0, z, ppu, id1, id2, s
         half = 0.5 * d[i]
         it2 = 1.0 / (tt * tt)
         for r in range(r0, r1):
-            dy = y0 + (r + 0.5) * px - pos[i, 1]
             for c in range(c0, c1):
-                dx = x0 + (c + 0.5) * px - pos[i, 0]
+                dx = x0 + (c + 0.5) * px + wx[r, c] - pos[i, 0]
+                dy = y0 + (r + 0.5) * px + wy[r, c] - pos[i, 1]
                 s = dx * nrm[i, 0] + dy * nrm[i, 1] + dz * nz
                 own = i
                 t2 = dx * dx + dy * dy + dz * dz - s * s
                 q = 1e9
                 if s < hf and s > -hf and t2 < tt * tt:
                     rr = _radius(s, half, sn[i], ball[i], fade)
-                    q = t2 / (rr * rr + 1e-4)
+                    q = t2 / (rr * rr + 1e-4) + _beyond(s, h[i])
                     w = 1.0 - t2 * it2
-                    w = w * w * mass[i]
+                    w = w * w * mass[i] * _s01((hf - abs(s)) / 5.0)
                     w0[r, c] += w
                     sa[r, c] += w * (s + 0.5 * h[i])
                     sb[r, c] += w * (s - 0.5 * h[i])
@@ -156,12 +175,12 @@ def section(n, pos, nrm, d, h, mass, sn, ball, pair, x0, y0, z, ppu, id1, id2, s
                     t2 = ax * ax + ay * ay + az * az - s * s
                     if s < hf and s > -hf and t2 < tt * tt:
                         rr = _radius(s, 0.5 * d[p], sn[p], ball[p], 1.0)
-                        k = t2 / (rr * rr + 1e-4)
+                        k = t2 / (rr * rr + 1e-4) + _beyond(s, h[p])
                         if k < q:
                             q = k
                             own = p
                         w = 1.0 - t2 * it2
-                        w = w * w * mass[p]
+                        w = w * w * mass[p] * _s01((hf - abs(s)) / 5.0)
                         w0[r, c] += w
                         sa[r, c] += w * (s + 0.5 * h[p])
                         sb[r, c] += w * (s - 0.5 * h[p])
@@ -181,7 +200,7 @@ def section(n, pos, nrm, d, h, mass, sn, ball, pair, x0, y0, z, ppu, id1, id2, s
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def _contact(i, k, x, y, z, pos, nrm, d, mass, sn, ball, out):
+def _contact(i, k, x, y, z, pos, nrm, d, h, mass, sn, ball, out):
     """Distance to the contact between cells i and k and the z component of its normal."""
     g = np.zeros(3)
     f = 0.0
@@ -198,6 +217,12 @@ def _contact(i, k, x, y, z, pos, nrm, d, mass, sn, ball, out):
         g[0] += 2.0 * q * (vx - s * nrm[j, 0])
         g[1] += 2.0 * q * (vy - s * nrm[j, 1])
         g[2] += 2.0 * q * (vz - s * nrm[j, 2])
+        e = abs(s) - 0.5 * h[j]
+        if e > 0.0:
+            f += sg * 0.09 * e * e
+            e *= sg * 0.18 * (1.0 if s > 0.0 else -1.0)
+            for b in range(3):
+                g[b] += e * nrm[j, b]
         if a == 0:
             out[2] = s
             out[3] = vx * vx + vy * vy + vz * vz - s * s
@@ -212,7 +237,7 @@ def _contact(i, k, x, y, z, pos, nrm, d, mass, sn, ball, out):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def shade_junctions(img, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, pair, cut, gob, rnd, uid, nuc,
+def shade_junctions(img, wx, wy, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, pair, cut, gob, rnd, uid, nuc,
                     x0, y0, z, ppu, sz, tile, drift):
     """Adds E-cadherin: lateral membranes, brightest in the belt next to the lumen."""
     hh, ww = id1.shape
@@ -220,7 +245,6 @@ def shade_junctions(img, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, p
     sm2 = 0.30 ** 2 + (0.42 * px) ** 2
     o = np.zeros(4)
     for r in range(hh):
-        y = y0 + (r + 0.5) * px
         for c in range(ww):
             i = id1[r, c]
             if i < 0 or w0[r, c] < 0.02:
@@ -229,7 +253,8 @@ def shade_junctions(img, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, p
             v = -sb[r, c]
             if u < -2.5 or v < -2.5:
                 continue
-            x = x0 + (c + 0.5) * px
+            x = x0 + (c + 0.5) * px + wx[r, c]
+            y = y0 + (r + 0.5) * px + wy[r, c]
             tx = _tile(tile, (x - pos[i, 0]) * 3.1 + 97.0 * rnd[i, 8], (y - pos[i, 1]) * 3.1 + 61.0 * rnd[i, 9] + drift)
             inside = _s01(0.5 + u / 1.2) * _s01(0.5 + v / 1.2)
             val = 0.0
@@ -239,7 +264,7 @@ def shade_junctions(img, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, p
                 k = id2[r, c] if a == 0 else pair[i]
                 if k < 0:
                     continue
-                _contact(i, k, x, y, z, pos, nrm, d, mass, sn, ball, o)
+                _contact(i, k, x, y, z, pos, nrm, d, h, mass, sn, ball, o)
                 s = o[2]
                 t2 = o[3]
                 e = o[0]
@@ -259,6 +284,7 @@ def shade_junctions(img, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, p
                     g *= _s01((front - v) / 3.0) * (0.5 + 0.5 * cut[i])
                 g *= min(1.0, 1.4 * min(mass[i], mass[k]) + 0.1)
                 val = max(val, g * 0.42 / math.sqrt(sig2 + 0.02) * math.exp(-0.5 * e * e / sig2))
+            solid = _s01(w0[r, c] / 0.3)
             val *= _s01(0.5 + u / 1.0) * _s01(0.5 + v / 1.0)
             # weak cortical signal at the free surfaces, patchy cytoplasm, dark nucleus
             nz2 = nrm[i, 2] ** 2
@@ -271,7 +297,7 @@ def shade_junctions(img, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, p
             if gob[i] > 0.05:                                  # mucus store of a goblet cell: a void
                 th = ((s + 0.24 * h[i]) / (0.21 * h[i])) ** 2 + t2 / (0.16 * d[i] * d[i])
                 cyt *= 1.0 - 0.85 * gob[i] * _s01((1.2 - th) / 0.5)
-            img[r, c] += val + cyt * inside
+            img[r, c] += (val + cyt * inside) * solid
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -280,7 +306,7 @@ def shade_junctions(img, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, p
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def shade_wall(opd, dark, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, pair, cut, gob, pan, rnd, nuc, wob,
+def shade_wall(opd, dark, wx, wy, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, pair, cut, gob, pan, rnd, nuc, wob,
                x0, y0, z, ppu, tile_a, tile_b, mix, depth):
     """Optical path and absorption of the epithelium in the focal plane."""
     hh, ww = id1.shape
@@ -288,7 +314,6 @@ def shade_wall(opd, dark, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, 
     o = np.zeros(4)
     fine = min(1.0, 0.35 + 0.33 * ppu)
     for r in range(hh):
-        y = y0 + (r + 0.5) * px
         for c in range(ww):
             i = id1[r, c]
             if i < 0 or w0[r, c] < 0.02:
@@ -297,7 +322,8 @@ def shade_wall(opd, dark, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, 
             v = -sb[r, c]
             if u < -3.0 or v < -3.0:
                 continue
-            x = x0 + (c + 0.5) * px
+            x = x0 + (c + 0.5) * px + wx[r, c]
+            y = y0 + (r + 0.5) * px + wy[r, c]
             soft = 0.7 + 0.35 * depth * abs(nrm[i, 2])
             e = 9.0
             k = id2[r, c]
@@ -309,7 +335,7 @@ def shade_wall(opd, dark, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, 
                 k = id2[r, c] if a == 0 else pair[i]
                 if k < 0:
                     continue
-                _contact(i, k, x, y, z, pos, nrm, d, mass, sn, ball, o)
+                _contact(i, k, x, y, z, pos, nrm, d, h, mass, sn, ball, o)
                 s = o[2]
                 t2 = o[3]
                 tilt = o[1] * o[1]
@@ -323,7 +349,8 @@ def shade_wall(opd, dark, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, 
             dome = 1.0 - math.exp(-e / 1.6)
             uu = u + 0.9 * (dome - 0.6) * (0.4 + rnd[i, 11])
             vv = v + 0.7 * (dome - 0.6)
-            inside = _s01(0.5 + 0.5 * uu / soft) * _s01(0.5 + 0.5 * vv / soft)
+            solid = _s01(w0[r, c] / 0.3)
+            inside = _s01(0.5 + 0.5 * uu / soft) * _s01(0.5 + 0.5 * vv / soft) * solid
             # cytoplasm: two independent slowly exchanging textures = churning organelles
             ax = (x - pos[i, 0]) * 2.6 + 131.0 * rnd[i, 8] + 1.2 * wob[i, 1]
             ay = (y - pos[i, 1]) * 2.6 + 77.0 * rnd[i, 9] + 1.2 * wob[i, 2]
@@ -334,9 +361,9 @@ def shade_wall(opd, dark, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, 
             rim = in_nuc * (1.0 - in_nuc) * 4.0
             # organelles gather at the lumen side of the nucleus
             apical = _s01((sn[i] - s) / 6.0 + 0.4)
-            p = 0.62 + 0.08 * (rnd[i, 3] - 0.5) + tex * (0.34 + 0.22 * apical) * (1.0 - 0.75 * in_nuc)
-            p += -0.05 * in_nuc - 0.07 * rim - 0.20 * line
-            a0 = 0.035 + 0.05 * apical * (0.6 + tex) + 0.07 * line + 0.02 * rim
+            p = 0.62 + 0.08 * (rnd[i, 3] - 0.5) + tex * (0.62 + 0.40 * apical) * (1.0 - 0.72 * in_nuc)
+            p += -0.06 * in_nuc - 0.035 * rim - 0.11 * line
+            a0 = 0.05 + 0.10 * (0.45 + apical) * (0.35 + tex) * (1.0 - 0.7 * in_nuc) + 0.035 * line + 0.008 * rim
             if ball[i] > 0.0:                                   # rounded cells: clear cytoplasm, bright halo
                 p += 0.10 * ball[i] * _s01((1.0 - t2 / (0.42 * d[i] * d[i])) * 1.5)
             if gob[i] > 0.05:
@@ -347,7 +374,8 @@ def shade_wall(opd, dark, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn, ball, 
             # brush border: a dense fringe lining the lumen
             brush = math.exp(-0.5 * ((uu - 0.4) / (0.55 + 0.3 * depth * abs(nrm[i, 2]))) ** 2)
             opd[r, c] += p * inside
-            dark[r, c] += a0 * inside + (0.10 + 0.05 * tex) * brush * (0.5 + 0.5 * inside)
+            skin = math.exp(-0.5 * (vv / (0.6 + 0.3 * depth * abs(nrm[i, 2]))) ** 2)     # basal membrane
+            dark[r, c] += a0 * inside + ((0.15 + 0.10 * tex) * brush + 0.13 * skin) * (0.5 + 0.5 * inside) * solid
 
 
 @njit(cache=True, nogil=True, fastmath=True)
@@ -383,7 +411,7 @@ def draw_granules(opd, dark, n, pos, nrm, h, sn, d, pan, rnd, wob, t1, t2, x0, y
             cy = (gy - y0) * ppu - 0.5
             for r in range(max(0, int(cy) - m), min(hh, int(cy) + m + 2)):
                 for c in range(max(0, int(cx) - m), min(ww, int(cx) + m + 2)):
-                    w = amp * math.exp(-0.5 * ((r - cy) ** 2 + (c - cx) ** 2) / (sg * ppu) ** 2)
+                    w = amp * _gauss(0.5 * ((r - cy) ** 2 + (c - cx) ** 2) / (sg * ppu) ** 2)
                     opd[r, c] += 0.55 * w
                     dark[r, c] += 0.16 * w
 
@@ -427,11 +455,11 @@ def draw_nuclei(img, m, cen, fr, ax, amp, cond, rnd, wob, x0, y0, z, ppu, sz, vo
         r0 = max(0, int((cen[i, 1] - ey - y0) * ppu))
         r1 = min(hh, int((cen[i, 1] + ey - y0) * ppu) + 2)
         az = mm[2, 2]
-        k1 = 0.55 * (rnd[i, 4] - 0.5) + 0.05 * wob[i, 1]
-        k2 = 0.55 * (rnd[i, 5] - 0.5) + 0.05 * wob[i, 2]
-        k3 = 0.50 * (rnd[i, 6] - 0.5) + 0.05 * wob[i, 3]
-        k4 = 0.45 * (rnd[i, 7] - 0.5)
-        lump = 0.55 * cond[i]
+        k1 = 1.0 * (rnd[i, 4] - 0.5) + 0.05 * wob[i, 1]
+        k2 = 1.0 * (rnd[i, 5] - 0.5) + 0.05 * wob[i, 2]
+        k3 = 0.9 * (rnd[i, 6] - 0.5) + 0.05 * wob[i, 3]
+        k4 = 1.1 * (rnd[i, 7] - 0.5)
+        lump = 0.30 * cond[i]
         g = 1.7 / sz
         zq = max(-ez, min(ez, zf))
         for r in range(r0, r1):
@@ -446,7 +474,8 @@ def draw_nuclei(img, m, cen, fr, ax, amp, cond, rnd, wob, x0, y0, z, ppu, sz, vo
                 u1 = l1 / ax[i, 1]
                 u2 = l2 / ax[i, 2]
                 # nuclei are dented by their neighbours: bean, pear and wedge shapes
-                bend = k1 * u0 * u1 + k2 * u0 * u2 + k3 * u1 * u2 + k4 * u0 * (u1 * u1 - 0.3)
+                q = 1.0 / max(1.0, u0 * u0 + u1 * u1 + u2 * u2)
+                bend = q * (k1 * u0 * u1 + k2 * u0 * u2 + k3 * u1 * u2 + k4 * u0 * (q * u1 * u1 - 0.3))
                 tex = _vol(vol, l0 * 3.0 + 64.0 * rnd[i, 8] + 1.5 * wob[i, 4],
                            l1 * 3.0 + 64.0 * rnd[i, 9] + 1.5 * wob[i, 5], l2 * 3.0 + 64.0 * rnd[i, 10])
                 cc = mm[0, 0] * dx * dx + 2.0 * mm[0, 1] * dx * dy + mm[1, 1] * dy * dy
@@ -483,6 +512,7 @@ def draw_nuclei(img, m, cen, fr, ax, amp, cond, rnd, wob, x0, y0, z, ppu, sz, vo
 def spread_haze(img, m, cen, amp, x0, y0, z, ppu, near, far):
     """Fluorescence of planes above and below that still passes the pinholes."""
     hh, ww = img.shape
+    row = np.empty(ww, np.float32)
     for i in range(m):
         dz = abs(cen[i, 2] - z)
         if dz > 3.0 * far:
@@ -494,11 +524,15 @@ def spread_haze(img, m, cen, amp, x0, y0, z, ppu, near, far):
         cx = (cen[i, 0] - x0) * ppu - 0.5
         cy = (cen[i, 1] - y0) * ppu - 0.5
         q = 0.5 / (sg * ppu) ** 2
-        k = int(2.8 * sg * ppu) + 1
+        k = int(3.2 * sg * ppu) + 1
+        c0 = max(0, int(cx) - k)
+        c1 = min(ww, int(cx) + k + 2)
+        for c in range(c0, c1):
+            row[c] = a * _gauss(q * (c - cx) ** 2)
         for r in range(max(0, int(cy) - k), min(hh, int(cy) + k + 2)):
-            wy = a * math.exp(-q * (r - cy) ** 2)
-            for c in range(max(0, int(cx) - k), min(ww, int(cx) + k + 2)):
-                img[r, c] += wy * math.exp(-q * (c - cx) ** 2)
+            wy = np.float32(_gauss(q * (r - cy) ** 2))
+            for c in range(c0, c1):
+                img[r, c] += wy * row[c]
 
 
 @njit(cache=True, nogil=True, fastmath=True)
@@ -526,8 +560,8 @@ def spread_layers(phase, dark, lens, lo, hi, m, pos, nrm, d, h, weight, x0, y0, 
         iyy = sxx / det
         ixy = -sxy / det
         a = weight[i] * 0.10 * d[i] * d[i] * h[i] / math.sqrt(det)        # path length through the cell
-        kx = 2.9 * math.sqrt(sxx)
-        ky = 2.9 * math.sqrt(syy)
+        kx = 3.0 * math.sqrt(sxx)
+        ky = 3.0 * math.sqrt(syy)
         c0 = max(0, int((pos[i, 0] - kx - x0) * ppu))
         c1 = min(ww, int((pos[i, 0] + kx - x0) * ppu) + 2)
         r0 = max(0, int((pos[i, 1] - ky - y0) * ppu))
@@ -540,18 +574,16 @@ def spread_layers(phase, dark, lens, lo, hi, m, pos, nrm, d, h, weight, x0, y0, 
                 gx = ixx * dx + ixy * dy
                 gy = ixy * dx + iyy * dy
                 e = 0.5 * (gx * dx + gy * dy)
-                if e > 4.2:
-                    continue
-                v = a * (math.exp(-e) - 0.015)
+                v = a * _gauss(e)
                 phase[r, c] += v
                 dark[r, c] += v
                 lens[r, c] += v * dz * (gx * gx + gy * gy - tr)
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def draw_bodies(opd, dark, lens, fluo, mode, m, pos, rad, mass, dna, ecad, solid, rnd, spin, x0, y0, z, ppu, blur, sz,
+def draw_bodies(opd, dark, lens, fluo, mode, m, pos, rad, mass, ecad, solid, rnd, spin, x0, y0, z, ppu, blur, sz,
                 tile, drift):
-    """Dead cells, fragments and debris.  mode 0: transmitted light, 1: DNA, 2: E-cadherin."""
+    """Dead cells, fragments and debris.  mode 0: transmitted light, 1: E-cadherin."""
     hh, ww = dark.shape if mode == 0 else fluo.shape
     for i in range(m):
         dz = pos[i, 2] - z
@@ -564,12 +596,8 @@ def draw_bodies(opd, dark, lens, fluo, mode, m, pos, rad, mass, dna, ecad, solid
             if abs(dz) > r0 + 26.0:
                 continue
             b = math.hypot(0.30 * max(0.0, abs(dz) - 0.4 * r0), 0.2)
-        if mode == 1 and dna[i] < 0.02:
+        if mode == 1 and ecad[i] < 0.02:
             continue
-        if mode == 2 and ecad[i] < 0.02:
-            continue
-        if mode == 1:
-            r0 *= 0.42 + 0.2 * rnd[i, 0]
         soft = 0.22 * r0 + 0.9 * b
         keep = r0 * r0 / (r0 * r0 + 1.6 * b * b)
         ext = 1.35 * r0 + 3.2 * soft
@@ -615,8 +643,6 @@ def draw_bodies(opd, dark, lens, fluo, mode, m, pos, rad, mass, dna, ecad, solid
                     opd[r, c] += v * tw * (0.42 + 0.75 * t) * (1.0 - 0.5 * solid[i])
                     dark[r, c] += solid[i] * (v * (0.42 + 0.8 * t * tw) + 0.12 * rim)
                     lens[r, c] += (dz / (6.0 + abs(dz))) * v * (1.0 - 2.4 * (1.0 - p)) * 0.55 * (1.0 - 0.5 * solid[i])
-                elif mode == 1:
-                    fluo[r, c] += dna[i] * level * p * (1.0 + 0.9 * t * tw)
                 else:
                     rim = 4.0 * p * (1.0 - p)
                     fluo[r, c] += ecad[i] * level * (0.22 * p * (1.0 + 1.2 * t * tw) + 0.40 * rim * (0.7 + t))
