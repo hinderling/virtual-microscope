@@ -57,7 +57,7 @@ def geometry(S, idx, m, T, geo):
             g[o + 8], g[o + 9] = a2 * math.cos(S.shape[i, L, 2]), a2 * math.sin(S.shape[i, L, 2])
             g[o + 10], g[o + 11] = a3 * math.cos(S.shape[i, L, 4]), a3 * math.sin(S.shape[i, L, 4])
             g[o + 12] = S.pos[i, L, 2]
-            g[o + 13] = 2.0 * c * WALL * (1.0 if L == 0 else 0.75)
+            g[o + 13] = 2.0 * c * WALL * (0.55 + 0.45 * S.wall[i, L])
         g[28] = S.shmoo[i]
         g[29] = 1.7 * (1.0 - 0.85 * septum(S, i, T)) * min(1.0, S.r[i, 1]) if S.r[i, 1] > 0 else 0.0
         # bounding box
@@ -77,7 +77,8 @@ def _lobe_q(g, o, x, y, shmoo):
     u = (dx * g[o + 2] + dy * g[o + 3]) * g[o + 4]
     v = (-dx * g[o + 3] + dy * g[o + 2]) * g[o + 5]
     if shmoo > 0.01 and u > 0.0:
-        u /= 1.0 + 0.50 * shmoo * math.exp(-(v * v) / 0.13)
+        t = v * v / 0.20                    # blunt-tipped projection
+        u /= 1.0 + 0.42 * shmoo * math.exp(-t * t)
     v *= 1.0 + g[o + 7] * u
     r2 = u * u + v * v
     if r2 > 2.0:
@@ -98,7 +99,7 @@ def _cell_q(g, x, y):
     d = abs(q0 - q1)
     h = 1.0 - d / k if d < k else 0.0
     q = (q0 if q0 > q1 else q1) + 0.25 * h * h * k
-    w = 0.5 + 0.5 * (q1 - q0) / k
+    w = 0.5 + 0.5 * (q1 - q0) / 2.6        # wide, so body and bud blend in height and content
     return q, (0.0 if w < 0.0 else (1.0 if w > 1.0 else w))
 
 
@@ -147,8 +148,8 @@ def reset(geo, m, x0, y0, s, q1, q2, id1, id2):
 def _shared(geo, n, q, w, q1, q2, id1, id2, iy, ix):
     """(fraction of this cell's column that is its own, strength of a contact face here).
 
-    Two columns that share a height range belong to cells pressed together: the thinner one
-    yields that range. Cells at different heights keep their full columns and overlap in
+    Two columns that share a height range belong to cells pressed together: that range is
+    counted once, mostly for the thicker one. Cells at different heights keep their full columns and overlap in
     projection, as they do under the microscope.
     """
     o, qo = id1[iy, ix], q1[iy, ix]
@@ -167,7 +168,9 @@ def _shared(geo, n, q, w, q1, q2, id1, id2, iy, ix):
         return 1.0, 0.0
     f = both / (2.0 * min(h, ho))
     face = math.exp(-((q - qo) * 0.85) ** 2) * f * f
-    return (1.0 if q >= qo else 1.0 - both / (2.0 * h)), face
+    # hand over gradually, or the switch between two heights would show up as a line
+    lose = 1.0 - _ss(-1.3, 1.3, q - qo)
+    return max(0.0, 1.0 - lose * both / (2.0 * h)), face
 
 
 # ── interior of a cell ───────────────────────────────────────────────────────
@@ -265,7 +268,7 @@ def phase_map(S, idx, m, geo, amp, x0, y0, s, sub, T, tile, q1, q2, id1, id2, bu
             continue
         dy_ = S.dying[i]
         cyt = DN_CYT * S.dens[i] * (1.0 - 0.45 * dy_)
-        grain = 0.055 + 0.30 * dy_
+        grain = 0.055 + 0.13 * dy_
         fine = sub == 1
         # 1. phase of the cell body
         for iy in range(iy0, iy1):
@@ -306,7 +309,7 @@ def phase_map(S, idx, m, geo, amp, x0, y0, s, sub, T, tile, q1, q2, id1, id2, bu
                 cth, sth = math.cos(S.th[i, L]), math.sin(S.th[i, L])
                 young = min(1.0, S.r[i, L] / 1.7)
                 for k in range(NG):
-                    r = S.gra[i, L, k, 3] * young * (1.0 + 0.5 * dy_)
+                    r = S.gra[i, L, k, 3] * young
                     if r < 0.05:
                         continue
                     px, py, pz = S.gra[i, L, k, 0], S.gra[i, L, k, 1], S.gra[i, L, k, 2]
@@ -380,7 +383,7 @@ def wall_light(S, idx, m, geo, amp, x0, y0, s, sub, T, zf, spread, sig, tile, q1
         ix0, iy0, ix1, iy1 = _box(g, x0, y0, s, W, H, 0.0)
         zc0, zc1 = g[12] - zf, (g[26] - zf if g[18] > 0.0 else 0.0)
         d = S.dying[i]
-        base = 66.0 * (0.8 + 0.25 * S.tough[i]) * amp[n]
+        base = 105.0 * amp[n]
         for iy in range(iy0, iy1):
             for ix in range(ix0, ix1):
                 for k in range(sub * sub):
@@ -399,7 +402,7 @@ def wall_light(S, idx, m, geo, amp, x0, y0, s, sub, T, zf, spread, sig, tile, q1
                     # chitin is patchy, and young walls (buds) hold little of it
                     t = _tile(tile, (x - g[14 * L]) * 1.7 + 9.0 * S.tex[i, L, 1],
                               (y - g[14 * L + 1]) * 1.7 + 9.0 * S.tex[i, L, 0])
-                    e = base * vis * A * (1.0 + 0.16 * t) * (1.0 - 0.45 * w)
+                    e = base * vis * A * (1.0 + 0.16 * t) * (S.wall[i, 0] * (1.0 - w) + S.wall[i, 1] * w)
                     zc = zc0 * (1.0 - w) + zc1 * w
                     half = 0.5 * (h + hi)
                     v = e * (h - hi)
@@ -408,7 +411,7 @@ def wall_light(S, idx, m, geo, amp, x0, y0, s, sub, T, zf, spread, sig, tile, q1
                     if face > 0.02:                  # two walls seen edge-on where cells press
                         _put(layers, iy, ix, 0.22 * e * h * face, abs(zc), spread, sig)
                     if d > 0.0:                      # dead cells let the dye in
-                        _put(layers, iy, ix, 0.75 * e * d * hi * (1.0 + 0.5 * t), abs(zc), spread, sig)
+                        _put(layers, iy, ix, 0.26 * e * d * hi * (1.0 + 0.5 * t), abs(zc), spread, sig)
         _scars(S, i, g, amp[n], x0, y0, s, T, zc0, spread, sig, layers)
 
 
@@ -462,7 +465,7 @@ def _scars(S, i, g, amp, x0, y0, s, T, zc, spread, sig, layers):
             if ix < 0 or iy < 0 or ix + 1 >= W or iy + 1 >= H:
                 continue
             fx, fy = wx - fx, wy - fy
-            v = amp * w / area * 4.2
+            v = amp * w / area * 22.0
             dz = abs(zc + uz)
             _put(layers, iy, ix, v * (1 - fx) * (1 - fy), dz, spread, sig)
             _put(layers, iy, ix + 1, v * fx * (1 - fy), dz, spread, sig)

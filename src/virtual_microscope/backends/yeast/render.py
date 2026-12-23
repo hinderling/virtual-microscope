@@ -133,8 +133,8 @@ class YeastRenderer:
         near = ((x > bx - reach) & (x < bx + W / s + reach) & (y > by - reach) & (y < by + H / s + reach))
         up = S.pos[:n, 0, 2] - S.r[:n, 0]
         dz = S.pos[:n, 0, 2] - zf
-        t = np.clip((np.abs(dz) - 3.2) / 2.0, 0.0, 1.0)
-        aloft = np.where((S.fly[:n] > 0) | (up > 2.5), t * t * (3 - 2 * t), 0.0)
+        t = np.clip((np.abs(dz) - 1.9) / 1.7, 0.0, 1.0)
+        aloft = np.where(S.fly[:n] > 0, t * t * (3 - 2 * t), 0.0)
         fade = np.clip((44.0 - up) / 14.0, 0.0, 1.0)
         idx = np.flatnonzero(near)
         v = {"s": s, "H": H, "W": W, "bx": bx, "by": by, "idx": idx, "m": len(idx),
@@ -173,7 +173,7 @@ class YeastRenderer:
             iy = (v["by"] + np.arange(H) / s) * ppu
             mx, my = np.meshgrid((ix % 512).astype(np.float32), (iy % 512).astype(np.float32))
             tile = np.pad(self._glass, ((0, 2), (0, 2)), mode="wrap")
-            phase = 0.022 * cv2.remap(tile, mx, my, cv2.INTER_LINEAR)
+            phase = (0.020 if s > 1.5 else 0.011) * cv2.remap(tile, mx, my, cv2.INTER_LINEAR)
             absorb = np.zeros((H, W), np.float32)
             d = self._dirt
             x, y = (d[:, 0] - v["bx"]) * s, (d[:, 1] - v["by"]) * s
@@ -231,11 +231,11 @@ class YeastRenderer:
         v = self._view(sim, x0, y0, fov, h, w, zf)
         mag = int(sim.current_objectiv)
         field, _, lev = self._layers(sim, v)
-        far = abs(zf - FOCUS) > 3.0
+        far = abs(zf - FOCUS) > 1.6          # wide rings of light need more illumination points
         key = (mag, v["W"], v["s"], far)
         pc = self._optics.get(key)
         if pc is None:
-            pc = (PhaseContrast(mag, v["W"], v["s"], points=26, max_grid=v["W"] // 2) if far
+            pc = (PhaseContrast(mag, v["W"], v["s"], points=30, max_grid=v["W"] // 2) if far
                   else PhaseContrast(mag, v["W"], v["s"]))
             self._optics[key] = pc
         glass = self._glass_wave(v)[0]

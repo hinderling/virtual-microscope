@@ -78,6 +78,7 @@ FIELDS = {
     "scar": ((NS, 4), np.float64),   # unit direction in the cell frame, chitin amount
     "nscar": ((), np.int64),
     "birth": ((4,), np.float64),
+    "wall": ((2,), np.float64),      # how mature (thick, chitin-rich) the cell wall is
     "tex": ((2, 2), np.float64),
     "bond": ((), np.int64),          # sister still glued on through the old septum
     "bonds": ((), np.float64),
@@ -234,9 +235,8 @@ def _start_bud(S, i, n, rng):
     shmoo = S.shmoo[i] > 0.25
     for t in range(14):
         pole = 0.0 if (shmoo or t % 2 == 0) else math.pi
-        ang = pole + (0.12 if shmoo else 0.42) * _n(rng)
-        el = 0.22 * _n(rng) + 0.05
-        el = max(-0.35, min(0.6, el))
+        ang = pole + (0.12 if shmoo else 0.55) * _n(rng)
+        el = max(-0.20, min(0.32, 0.14 * _n(rng) + 0.03))
         score = 0.8 * _u(rng)
         ce, se = math.cos(el), math.sin(el)
         ux, uy = ce * math.cos(ang), ce * math.sin(ang)
@@ -245,7 +245,7 @@ def _start_bud(S, i, n, rng):
             if d > 0.93:
                 score -= 3.0 * (d - 0.93) / 0.07
             elif d > 0.7:
-                score += 0.25        # haploid-like axial habit: next to the last scar
+                score += 0.55        # haploid-like axial habit: next to the last scar
         wa = S.th[i, 0] + ang
         reach = a + 1.6
         px, py = x0 + reach * math.cos(wa), y0 + reach * math.sin(wa)
@@ -267,6 +267,7 @@ def _start_bud(S, i, n, rng):
     S.rend[i] = S.r[i, 0] * (0.76 + 0.10 * _u(rng))
     S.q[i, 1] = 1.10 + 0.16 * _u(rng)
     S.r[i, 1] = 0.02
+    S.wall[i, 1] = 0.45
     S.th[i, 1] = S.th[i, 0] + S.bang[i]
     _random_shape(S, i, 1, rng)
     _init_organelles(S, i, 1, rng, True)
@@ -293,7 +294,7 @@ def _divide(S, i, n, T, rng):
         S.pos[j, 0, k] = S.pos[i, 1, k]
         S.fvel[j, k] = S.fvel[i, k]
     S.th[j, 0] = S.th[i, 1]
-    S.r[j, 0], S.q[j, 0] = S.r[i, 1], S.q[i, 1]
+    S.r[j, 0], S.q[j, 0], S.wall[j, 0] = S.r[i, 1], S.q[i, 1], S.wall[i, 1]
     S.shape[j, 0] = S.shape[i, 1]
     S.vac[j, 0], S.vvel[j, 0], S.vmix[j, 0] = S.vac[i, 1], S.vvel[i, 1], S.vmix[i, 1]
     S.vf[j, 0], S.vft[j, 0] = S.vf[i, 1], S.vft[i, 1]
@@ -335,7 +336,7 @@ def _cycle(S, i, n, h, gf, hot, drug, thr, T, maxn, food, rng):
             S.dying[i] += d
             S.r[i, 0] *= 1.0 - 0.09 * d
             S.r[i, 1] *= 1.0 - 0.09 * d
-            S.gfp[i] *= math.exp(-2.0 * d)
+            S.gfp[i] *= math.exp(-1.7 * d)
         return n
     if hot > 0.0:
         S.heat[i] += h * hot / S.tough[i]
@@ -351,6 +352,7 @@ def _cycle(S, i, n, h, gf, hot, drug, thr, T, maxn, food, rng):
         S.shmoo[i] *= math.exp(-h * gf / (0.9 * T))
     S.r[i, 0] += (S.rt[i] - S.r[i, 0]) * (1.0 - math.exp(-h * g * 2.2 / T))
 
+    S.wall[i, 0] += (1.0 + 0.05 * S.nscar[i] - S.wall[i, 0]) * (1.0 - math.exp(-h * g * 1.6 / T))
     if S.phase[i] > G1:
         rate = h * g / (0.55 * T)
         S.prog[i] += rate if S.prog[i] < 1.0 else 0.3 * rate
@@ -664,13 +666,13 @@ def _near_pairs(S, n, head, nxt, gx, gy, pairs):
 
 @njit(cache=True, nogil=True)
 def _mechanics(S, n, h, T, W, H, head, nxt, gx, gy, pairs, sq, tc):
-    kap = 1.0 - math.exp(-h / 0.14)
+    kap = 1.0 - math.exp(-h / 0.10)
     kj = 1.0 - math.exp(-h / 0.04)
     _grid(S, n, W, H, head, nxt, gx, gy)
     sq[:n] = 0.0
     tc[:n] = 0.0
     np_ = _near_pairs(S, n, head, nxt, gx, gy, pairs)
-    for it in range(2):
+    for it in range(3):
         for p in range(np_):
             k, o = pairs[p, 0], pairs[p, 1]
             i, j = k >> 1, o >> 1
@@ -770,7 +772,7 @@ def _settle_and_flow(S, i, h, flow, act, rng):
     S.wob[i, 0] = S.wob[i, 0] * e + 0.10 * k * _n(rng)
     S.wob[i, 1] = S.wob[i, 1] * e + 0.10 * k * _n(rng)
     S.wob[i, 2] = S.wob[i, 2] * e + 0.05 * k * _n(rng)
-    S.wob[i, 3] = S.wob[i, 3] * e + 0.11 * act * k * _n(rng)
+    S.wob[i, 3] = S.wob[i, 3] * e + 0.24 * act * k * _n(rng)
     dx, dy = S.wob[i, 0] * free * h, S.wob[i, 1] * free * h
     for L in range(2):
         S.pos[i, L, 0] += dx
@@ -908,11 +910,12 @@ class Colony:
         S.ftop[i] = 1e9
         for k in range(int(rng.choice([0, 1, 1, 2, 3, 5], p=[.2, .25, .2, .17, .12, .06]))):
             pole = 0.0 if rng.random() < 0.7 else np.pi
-            ang, el = pole + rng.normal(0.0, 0.55), rng.uniform(-0.9, 1.1)
+            ang, el = pole + rng.normal(0.0, 0.8), rng.uniform(-1.2, 1.35)
             S.scar[i, k] = (np.cos(el) * np.cos(ang), np.cos(el) * np.sin(ang), np.sin(el),
                             rng.uniform(0.7, 1.1))
             S.nscar[i] = k + 1
         S.birth[i] = (-1.0, 0.0, 0.0, 0.3)
+        S.wall[i, 0] = rng.uniform(0.85, 1.1) + 0.05 * S.nscar[i]
         _random_shape(S, i, 0, self._state)
         _init_organelles(S, i, 0, self._state, False)
         S.vf[i, 0] = S.vft[i, 0] = rng.uniform(0.42, 0.66)
@@ -931,7 +934,7 @@ class Colony:
         n0 = max(1, int(round(n / 2.0 ** gens)))
         sites, left = [], n0
         if n >= 24:                               # a well-grown colony where the student starts
-            k = min(left, 6)
+            k = min(left, 9)
             sites.append((W * 0.5 + rng.uniform(-3, 3), W * 0.5 + rng.uniform(-3, 3), k))
             left -= k
         while left > 0:
