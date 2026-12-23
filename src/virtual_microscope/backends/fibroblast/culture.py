@@ -938,11 +938,12 @@ def _start_fibre(f, kind, uid, t, rs):
 
 
 @njit(cache=True, fastmath=True)
-def _director_field(c, p, act, n, ox, oy, out):
+def _director_field(c, p, act, n, env, ox, oy, out):
     """Map of the local direction of tension as ``(cos 2a, sin 2a)``.
 
     Tension runs along the free flanks: in an arm or a tail these leave only one way to go.  In
     a broad body it follows the course of the cell and fans out from the tail towards the front.
+    A stretched substrate adds a pull of its own, across the direction of stretch.
     """
     k = 5                                   # the outline is sampled every ~8 um
     m = n // k
@@ -956,13 +957,14 @@ def _director_field(c, p, act, n, ox, oy, out):
         r2 = dx * dx + dy * dy + 1e-9
         along = (dx * math.cos(c[PULL]) + dy * math.sin(c[PULL])) ** 2 / r2
         # The front pushes and carries no tension along its edge
-        w = (1.0 - 0.9 * min(act[i], 1.0)) * (0.25 + 0.75 * along) * k * DS
+        w = (1.0 - 0.9 * min(act[i], 1.0)) * (0.60 + 0.40 * along) * k * DS
         ex[q], ey[q] = p[i, 0], p[i, 1]
         ec[q], es[q] = w * (dx * dx - dy * dy) / r2, w * 2.0 * dx * dy / r2
         lo_x, hi_x, lo_y, hi_y = min(lo_x, ex[q]), max(hi_x, ex[q]), min(lo_y, ey[q]), max(hi_y, ey[q])
     px, py = math.cos(c[PULL]), math.sin(c[PULL])
     if math.cos(c[POL] - c[PULL]) < 0.0:
         px, py = -px, -py
+    strain_c, strain_s = -7.0 * env[E_STRAIN] * math.cos(2.0 * env[E_SDIR]), -7.0 * env[E_STRAIN] * math.sin(2.0 * env[E_SDIR])
     focus = 62.0 * c[SIZE]                  # fibres converge towards a point this far behind the nucleus
     step = DIR_STEP * GRID
     i0, i1 = max(int((lo_x / GRID - ox) / DIR_STEP) - 1, 0), min(int((hi_x / GRID - ox) / DIR_STEP) + 3, DIR_WIN)
@@ -972,7 +974,7 @@ def _director_field(c, p, act, n, ox, oy, out):
             x, y = ox * GRID + i * step, oy * GRID + j * step
             u, v = (x - c[NX]) * px + (y - c[NY]) * py, -(x - c[NX]) * py + (y - c[NY]) * px
             a = 2.0 * (math.atan2(py, px) + 0.55 * math.atan2(v, max(u + focus, 25.0)))
-            sc, ss = 0.22 * math.cos(a), 0.22 * math.sin(a)
+            sc, ss = 0.22 * math.cos(a) + strain_c, 0.22 * math.sin(a) + strain_s
             for q in range(m):
                 g = 1.0 / ((x - ex[q]) ** 2 + (y - ey[q]) ** 2 + 12.0)
                 sc += g * ec[q]
@@ -2401,7 +2403,7 @@ class Culture:
                 part = core[j0:j1, i0:i1]
                 yy, xx = np.ogrid[j0:j0 + part.shape[0], i0:i0 + part.shape[1]]
                 np.maximum(part, np.clip(r + 0.5 - np.sqrt((xx - x) ** 2 + (yy - y) ** 2), 0.0, 1.0), out=part, casting="same_kind")
-            _director_field(c, s.p[m], s.act[m], int(s.n[m]), s.ox[m], s.oy[m], s.dirs[m])
+            _director_field(c, s.p[m], s.act[m], int(s.n[m]), self.env, s.ox[m], s.oy[m], s.dirs[m])
             s.near[m, y0:y1, x0:x1] = near
             s.wide[m, y0:y1, x0:x1] = wide
             s.core[m, y0:y1, x0:x1] = core

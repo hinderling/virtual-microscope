@@ -125,6 +125,29 @@ def test_images_change_smoothly():
     assert change.max() < 2.5 * np.median(change)
 
 
+@pytest.mark.parametrize("objective", [10, 20, 40, 100])
+def test_every_pixel_is_a_number(objective, monkeypatch):
+    """No kernel may leave invalid pixels behind, which the camera would show as black patches."""
+    from virtual_microscope.backends.fibroblast import render
+
+    painted = []
+    for name in ("_actin_patch", "_optical_patch", "_dapi_patch"):
+        def checked(*args, make_patch=getattr(render, name), label=name):
+            out = make_patch(*args)
+            for image in out if isinstance(out, tuple) else (out,):
+                assert np.isfinite(image).all(), label
+            painted.append(label)
+            return out
+        monkeypatch.setattr(render, name, checked)
+    sim = make(seed=3, n_cells=18)
+    sim.current_objectiv = objective
+    for _ in range(4):
+        _run(sim, 3)
+        for mode in range(3):
+            snap(sim, mode)
+    assert len(set(painted)) == 3
+
+
 def test_time_step_does_not_change_the_biology():
     def outcome(dt):
         path, fibres, area = [], [], []
@@ -156,19 +179,23 @@ def test_same_seed_same_culture_and_looking_does_not_disturb_it():
 
 def test_stretch_reorients_fibres_by_turnover():
     sim = make(seed=0, n_cells=20)
-    before = {f["uid"]: f["orientation_angle"] for c in sim._cells for f in c["fibers"]}
+    s = sim.culture.s
+    first = {}
     start = nematic_along(sim, 90)
     sim.state_devices["Stretch"] = {"label": "10%"}
     curve = []
     for _ in range(70):
+        # A fibre is never rotated, neither while it is held nor when it has let go and fades.
+        # Only a cell that rounds up gathers in the loose remains
+        for m in sim.culture.rows():
+            f = s.fib[m][np.isin(s.fib[m, :, K.F_KIND], (K.VENTRAL, K.CAP))]
+            for q in f if s.c[m, K.ROUND] < 0.02 else f[f[:, K.F_OFF] == 0.0]:
+                angle = math.atan2(q[K.F_Y1] - q[K.F_Y0], q[K.F_X1] - q[K.F_X0])
+                turn = angle - first.setdefault(int(q[K.F_UID]), angle)
+                assert abs(math.atan(math.tan(turn))) < math.radians(8)
         sim.step(1.0)
         curve.append(nematic_along(sim, 90))
-        for c in sim._cells:
-            for f in c["fibers"]:
-                # A fibre held at both ends is never rotated; dorsal ones swing with the arcs they join
-                if f["uid"] in before and f["type"] != "dorsal":
-                    turn = abs((f["orientation_angle"] - before[f["uid"]] + np.pi / 2) % np.pi - np.pi / 2)
-                    assert turn < np.radians(12)
+    assert len(first) > 1000
     assert curve[-1] > 0.65 > start
     assert np.abs(np.diff(curve)).max() < 0.15      # gradual
 
@@ -283,6 +310,63 @@ def test_fibre_axis_follows_travel():
     assert len(off) > 25
     assert np.median(off) < 18.0            # 45 without any relation
     assert np.mean(np.array(off) < 35.0) > 0.8
+
+
+def test_fibres_run_along_migrating_cells():
+    """Every single ventral fibre against the long axis of its cell and the way the cell takes."""
+    def deviation(angle, axis):
+        return np.degrees(np.abs(np.arctan(np.tan(angle - axis))))
+
+    rows = []
+    for seed in (1, 3, 42):
+        sim = make(seed=seed, n_cells=18)
+        s = sim.culture.s
+        for _ in range(4):
+            start = {int(s.c[m, K.CID]): s.c[m, [K.NX, K.NY]].copy() for m in spread(sim)}
+            _run(sim, 8)
+            for m in spread(sim):
+                c = s.c[m]
+                if int(c[K.CID]) not in start or c[K.GROWN] < 0.9:
+                    continue
+                way = c[[K.NX, K.NY]] - start[int(c[K.CID])]
+                f = s.fib[m]
+                f = f[np.isin(f[:, K.F_KIND], (K.VENTRAL, K.CAP)) & (f[:, K.F_W] > 0.03)]
+                if np.hypot(*way) < 8.0 or len(f) < 5:
+                    continue
+                x, y = f[:, K.F_X1] - f[:, K.F_X0], f[:, K.F_Y1] - f[:, K.F_Y0]
+                angle, mass = np.arctan2(y, x), f[:, K.F_W] * np.hypot(x, y)
+                rows.append(np.stack([deviation(angle, c[K.AXIS]), deviation(angle, math.atan2(way[1], way[0])), mass], 1))
+    assert len(rows) > 60
+    q = np.concatenate(rows)
+
+    def share(column, limit):
+        return q[q[:, column] < limit, 2].sum() / q[:, 2].sum()
+
+    assert share(0, 20.0) > 0.70            # most within 20 degrees of the long axis ...
+    assert share(0, 35.0) > 0.88
+    assert share(0, 60.0) > 0.95            # ... and hardly any across the cell
+    assert share(1, 25.0) > 0.68            # (0.28 without any relation)
+
+
+def test_lamellipodium_is_a_band_of_a_few_micrometres():
+    """Dense branched actin behind an active edge ends 2-5 um deep; elsewhere there is none."""
+    depth, idle = [], []
+    for seed in (3, 5):
+        sim = make(seed=seed, n_cells=18)
+        s = sim.culture.s
+        for _ in range(4):
+            _run(sim, 6)
+            for m in spread(sim):
+                n = int(s.n[m])
+                net, act = s.net[m, :n, :K.N_NET], s.act[m, :n]
+                front = (act > 0.6) & (net[:, 0] > 0.5)
+                half = net[front] < 0.5 * net[front].max(1, keepdims=True)
+                depth.extend(K.NET_DX * np.where(half.any(1), half.argmax(1), K.N_NET))
+                idle.extend(net[act < 0.02].max(1))
+    assert len(depth) > 500
+    low, mid, high = np.percentile(depth, (10, 50, 90))
+    assert low > 1.2 and 2.0 < mid < 5.0 and high < 6.5
+    assert np.median(idle) < 0.05
 
 
 def test_branched_actin_precedes_and_drives_protrusion():
