@@ -106,12 +106,12 @@ def membrane(rng, n_ticks, head, t0, v, w, ge, gi, refr, depot, up_t, up_a, nois
 
 
 @njit(cache=True, inline="always")
-def _indicator(ca, g, influx, tf):
+def _indicator(ca, g, influx, tf, rise=7.0, tau=0.20):
     """Free calcium and GCaMP: cooperative binding, quick to rise, slow to let go."""
-    ca += influx - ca * H_FAST * tf / 0.20
+    ca += influx - ca * H_FAST * tf / tau
     c2 = ca * ca
     f = c2 / (c2 + 0.55)
-    g += (f - g) * H_FAST * (7.0 if f > g else 1.25 * tf)
+    g += (f - g) * H_FAST * (rise if f > g else 1.25 * tf)
     return ca, g
 
 
@@ -129,9 +129,9 @@ def dendritic_calcium(rng, n_ticks, head, spikes, c0, c1, dend, cell, wait, atte
         k = head + tick
         if ns and rng.random() < mini_rate * h:
             j = rng.integers(0, ns)
-            q = 0.9 + 0.8 * rng.random()
+            q = 1.5 + 1.5 * rng.random()
             sp_ca[j] += q
-            ca[sp_node[j]] += 0.55 * q
+            ca[sp_node[j]] += 0.6 * q
         for q in range(dend.shape[0]):
             c = dend[q]
             left = ca[c0[c]]
@@ -145,7 +145,8 @@ def dendritic_calcium(rng, n_ticks, head, spikes, c0, c1, dend, cell, wait, atte
                 ca[i], g[i] = _indicator(x, g[i], influx, tf)
         for j in range(ns):
             if sp_ca[j] > 1e-4 or sp_g[j] > 1e-4:
-                sp_ca[j], sp_g[j] = _indicator(sp_ca[j], sp_g[j], 0.0, tf)
+                # NMDA receptors stay open for a while, so a spine fills over a few frames
+                sp_ca[j], sp_g[j] = _indicator(sp_ca[j], sp_g[j], 0.0, tf, 2.6, 0.45)
 
 
 # ── Mechanics ────────────────────────────────────────────────────────────────
@@ -229,7 +230,7 @@ def relax_neurites(dx, dy, x, y, stiff, c0, c1, kind, parent, sway, nx, ny, ph1,
 
 
 @njit(cache=True)
-def transport(rng, n_ticks, tf, length, is_axon, track, s, v, way, pause, speed, travel, n_pause, n_turn, bouton_near, node0, ds):
+def transport(rng, n_ticks, tf, length, track, s, v, way, pause, speed, travel, n_pause, n_turn, bouton_near, node0, ds):
     """Vesicle packets on kinesin and dynein: run, pause (often at boutons), turn round."""
     h = H_SLOW * tf
     ease = 1.0 - math.exp(-h / 0.30)

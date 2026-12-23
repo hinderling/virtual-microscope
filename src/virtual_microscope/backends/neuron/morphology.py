@@ -50,7 +50,7 @@ class Network:
     c0: np.ndarray           # first node
     c1: np.ndarray           # one past the last node
     kind: np.ndarray
-    cell: np.ndarray         # neuron index; >= n_visible for off-field neurons; -1 unknown
+    cell: np.ndarray         # neuron index; off-field neurons come last; -1 unknown
     parent: np.ndarray       # node the chain hangs on; -1 = soma; -2 = free (enters the field)
     # spines
     sp_node: np.ndarray
@@ -152,7 +152,7 @@ def _grow_dendrites(rng, sx, sy, sr, p_cell, p_ang, p_rad, p_budget, p_branch, l
                 fy += g * dy / d
             turn = (ct * fy - st * fx) * 0.055
             turn = min(0.13, max(-0.13, turn))
-            kappa[c] = 0.86 * kappa[c] + 0.0062 * rng.standard_normal()
+            kappa[c] = 0.88 * kappa[c] + 0.0070 * rng.standard_normal()
             th += turn + kappa[c] * ds + 0.028 * rng.standard_normal()
             if rng.random() < 0.012:
                 th += 0.28 * rng.standard_normal()      # an occasional kink
@@ -192,7 +192,9 @@ def _grow_dendrites(rng, sx, sy, sr, p_cell, p_ang, p_rad, p_budget, p_branch, l
                 budget[m] = budget[c] * (0.45 + 0.6 * rng.random())
                 pb[m] = pb[c] * 0.86
                 since[c] = since[m] = 0.0
-                kappa[c] = kappa[m] = 0.0
+                # Both daughters bend back towards the old direction, never quite straight
+                kappa[c] = side * (0.004 + 0.008 * rng.random())
+                kappa[m] = -side * (0.006 + 0.012 * rng.random())
                 active[m] = True
     return X, Y, R, S, n, cell, par_c, par_k, nc
 
@@ -387,7 +389,7 @@ def place_somata(rng, n: int, size: float, radii: np.ndarray) -> np.ndarray:
     return np.array(pts, dtype=np.float64).reshape(-1, 2)
 
 
-def grow_culture(rng, somata: list[dict], n_visible: int, size: float, *, n_through: int) -> Network:
+def grow_culture(rng, somata: list[dict], size: float, *, n_through: int) -> Network:
     """Grow dendrites, axons, spines and boutons for the given somata."""
     sx = np.array([s["x"] for s in somata])
     sy = np.array([s["y"] for s in somata])
@@ -512,13 +514,13 @@ def grow_culture(rng, somata: list[dict], n_visible: int, size: float, *, n_thro
         c0=c0, c1=c1, kind=kind, cell=ccell, parent=parent,
     )
     spines = _decorate_spines(rng, somata, chains[:n_dend], c0)
-    boutons = _decorate_boutons(rng, chains, n_dend, c0, sx, sy, sr)
+    boutons = _decorate_boutons(rng, chains, n_dend, c0)
     return Network(**net, **spines, **boutons, branch_points=branch_points)
 
 
 def _decorate_spines(rng, somata, dend, c0) -> dict:
     node, frac, side, length, head, lean, kind = [], [], [], [], [], [], []
-    for i, (x, _, r, s, _, ci, *_rest) in enumerate(dend):
+    for i, (x, _, _, s, _, ci, *_rest) in enumerate(dend):
         m = len(x)
         # Pyramidal dendrites are spiny; GABAergic interneurons are nearly smooth
         density = 0.035 if somata[ci]["inhibitory"] else 0.30
@@ -544,10 +546,10 @@ def _decorate_spines(rng, somata, dend, c0) -> dict:
                 sp_head=f(head), sp_lean=f(lean), sp_kind=f(kind, np.int64))
 
 
-def _decorate_boutons(rng, chains, n_dend, c0, sx, sy, sr) -> dict:
+def _decorate_boutons(rng, chains, n_dend, c0) -> dict:
     node, frac, amp, size, contact = [], [], [], [], []
     for i in range(n_dend, len(chains)):
-        x, y, _, s, _, ci, pch, _, touch = chains[i]
+        x, _, _, _, _, ci, pch, _, touch = chains[i]
         m = len(x)
         pos = (26.0 if (ci >= 0 and pch < 0) else 4.0) + rng.exponential(6.0)
         gain = math.exp(rng.normal(0.0, 0.35))            # some axons are simply brighter

@@ -146,6 +146,26 @@ def test_branches_stay_attached():
     assert np.abs(now - rest).max() < 0.8
 
 
+def test_dendritic_mitochondria_jostle_inside_their_dendrite():
+    sim = create_sim(seed=5)
+    net, node = sim._net, sim._mito["node"]
+    assert len(node) > 60 and np.all(net.kind[sim._mito["track"]] == DENDRITE)
+    x0, y0, *_ = sim._mitochondria_now()
+    far = 0.0
+    for _ in range(60):
+        px, py, *_ = sim._mitochondria_now()
+        sim.step(0.1)
+        x, y, *_ = sim._mitochondria_now()
+        assert np.hypot(x - px, y - py).max() < 0.8
+        assert np.all(np.hypot(x - sim._x[node], y - sim._y[node]) < 5.0 + net.r[node])
+        far = max(far, float(np.hypot(x - x0, y - y0).max()))
+    assert far > 1.0
+    # The cell bodies hold their own organelles, none may lie across a nucleus
+    for i in range(sim.n_neurons):
+        d = np.hypot(x - sim._soma_xy[i, 0], y - sim._soma_xy[i, 1])
+        assert np.all(d[net.node_cell[node] == i] > sim._somata[i]["nuc_r"])
+
+
 def test_neurons_differ_and_cover_the_field():
     sim = create_sim(seed=42)
     gt = sim.get_ground_truth()
@@ -228,6 +248,27 @@ def test_calcium_runs_into_the_dendrites_and_fades_slowly():
     peak = int(np.argmax(soma))
     fall = int(np.argmax(soma[peak:] < 0.5 * soma.max()))
     assert fall > 1.5 * peak
+
+
+def test_single_synapses_light_up_over_several_frames():
+    sim = create_sim(seed=9)
+    sim.apply_drug("ttx")
+    sim.step(8.0)
+    trace = [sim._sp_g.copy()]
+    for _ in range(150):
+        sim.step(0.1)
+        trace.append(sim._sp_g.copy())
+    trace = np.array(trace)
+    bright = np.flatnonzero(trace.max(0) > 0.3)
+    assert len(bright) > 3
+    assert np.diff(trace, axis=0).max() < 0.27              # no pop between two frames
+    for j in bright:
+        k = int(trace[:, j].argmax())
+        dark = np.flatnonzero(trace[:k, j] < 0.1 * trace[k, j])
+        if len(dark) and k + 4 < len(trace):
+            rise = k - dark[-1]
+            assert rise >= 3                                 # frames from dark to peak
+            assert trace[k + 3, j] > 0.6 * trace[k, j]       # it fades more slowly than that
 
 
 def test_ttx_bicuculline_wash_fix_and_temperature():

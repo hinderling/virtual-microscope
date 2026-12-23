@@ -20,7 +20,6 @@ Channels
 from __future__ import annotations
 
 import math
-import threading
 
 import cv2
 import numpy as np
@@ -43,7 +42,7 @@ _PHASE = 0.135
 _PSF = {10: 0.72, 20: 0.42, 40: 0.23, 100: 0.155}
 _DEFOCUS = {10: 0.07, 20: 0.20, 40: 0.33, 100: 0.42}
 # Exposure is usually shorter at 10x than what the thin branches need at 100x
-_GAIN = {10: 1.0, 20: 1.0, 40: 1.15, 100: 1.45}
+_GAIN = {10: 1.0, 20: 1.0, 40: 1.08, 100: 1.22}
 _Z_CARPET = -1.5
 # Cell bodies are spread: thickness at the centre / radius
 _FLAT = 0.66
@@ -136,7 +135,7 @@ class NeuronSim(SimBase):
         radii = np.array([rng.uniform(*{"pyramidal": (11.0, 15.8), "stellate": (9.0, 13.2), "bipolar": (8.0, 10.6)}
                                       .get(k, (10.0, 14.0))) for k in kinds])
         pos = place_somata(rng, n, size, radii)
-        somata = [self._new_soma(rng, *pos[i], radii[i], kinds[i], i in inhibitory, pos, i) for i in range(n)]
+        somata = [self._new_soma(rng, *pos[i], radii[i], kinds[i], i in inhibitory) for i in range(n)]
         # Neighbours whose cell body lies just outside the field
         n_out = int(round(5 * math.sqrt(area)))
         for _ in range(n_out):
@@ -144,11 +143,11 @@ class NeuronSim(SimBase):
             r = rng.uniform(10.5, 15.0)
             u, d = rng.uniform(0.0, size), rng.uniform(r + 14.0, r + 60.0)
             x, y = ((-d, u), (size + d, u), (u, -d), (u, size + d))[int(rng.integers(0, 4))]
-            somata.append(self._new_soma(rng, x, y, r, k, k == "stellate", pos, -1))
+            somata.append(self._new_soma(rng, x, y, r, k, k == "stellate"))
         self._somata = somata
         self._n_all = len(somata)
 
-        net = self._net = grow_culture(rng, somata, n, size, n_through=int(round(46 * area ** 0.75)))
+        net = self._net = grow_culture(rng, somata, size, n_through=int(round(46 * area ** 0.75)))
         nn = len(net.x)
         self._x, self._y = net.x.copy(), net.y.copy()          # where the nodes are now
         self._dx, self._dy = np.zeros(nn), np.zeros(nn)        # elastic displacement
@@ -173,8 +172,8 @@ class NeuronSim(SimBase):
         self._bx, self._by = net.x.copy(), net.y.copy()        # where they are attached
 
         # Brightness of the fill differs strongly between cells
-        expr = np.exp(pr.normal(0.0, 0.36, self._n_all))
-        self._expr = np.clip(expr, 0.52, 1.75)
+        expr = np.exp(pr.normal(0.0, 0.33, self._n_all))
+        self._expr = np.clip(expr, 0.60, 1.55)
         self._expr[n:] *= 0.8
         ax_expr = np.exp(pr.normal(-0.2, 0.45, len(net.c0)))
         self._chain_expr = np.where(net.cell >= 0, self._expr[net.cell], ax_expr)
@@ -192,7 +191,7 @@ class NeuronSim(SimBase):
         self._soma_rest, self._soma_r = soma_xy, soma_r
         self._soma_xy = soma_xy.copy()
 
-        self._carpet = AstrocyteCarpet(size, self._seed, soma_xy)
+        self._carpet = AstrocyteCarpet(size, self._seed)
         self._phi_glia = 0.60 * _PHASE * float(np.median(self._carpet.relief))
         self._microglia = Microglia(max(1, int(round(2 * area))), size, self._seed, soma_xy, soma_r)
         self._debris = Debris(int(round(38 * area)), size, self._seed, soma_xy, soma_r, max(1, int(round(area))))
@@ -202,6 +201,7 @@ class NeuronSim(SimBase):
                       1.7 * np.exp(pr.normal(0.0, 0.4, k)))
         self._choose_growth_cones(pr, area)
         self._load_vesicles(pr, area)
+        self._load_mitochondria(pr)
 
         self.neurons = []
         for i, s in enumerate(somata[:n]):
@@ -218,7 +218,7 @@ class NeuronSim(SimBase):
                 "n_chains": len(mine),
             })
 
-    def _new_soma(self, rng, x, y, r, kind, inhibitory, others, me) -> dict:
+    def _new_soma(self, rng, x, y, r, kind, inhibitory) -> dict:
         """Cell body with the angles, calibres and growth budgets of its processes."""
         ax = rng.uniform(-math.pi, math.pi)
         prim = []
@@ -378,6 +378,24 @@ class NeuronSim(SimBase):
         for d in (-1, 0, 1):
             self._bouton_near[np.clip(net.bo_node + d, 0, len(net.x) - 1)] = True
 
+    def _load_mitochondria(self, rng) -> None:
+        """Mitochondria inside the thicker dendrites: rods that lie along the microtubules."""
+        net = self._net
+        # Chains start inside the cell body, which has organelles of its own
+        body = np.append(1.05 * np.array([q["r"] for q in self._somata]), 0.0)[net.node_cell]
+        node = np.flatnonzero((np.repeat(net.kind, net.c1 - net.c0) == DENDRITE) & (net.r > 0.85)
+                              & (net.amp > 0.6) & (net.s > body))
+        # The thicker the dendrite, the more of them lie side by side
+        node = node[rng.random(len(node)) < np.clip(0.30 * net.r[node], 0.0, 0.85)]
+        m = len(node)
+        track = np.searchsorted(net.c0, node, side="right") - 1
+        self._mito = dict(
+            node=node, track=track.astype(np.int64), s=net.arc[node] + rng.uniform(-1.2, 1.2, m),
+            side=rng.uniform(-0.62, 0.62, m), dz=0.4 * net.r[node] * rng.uniform(-1.0, 1.0, m),
+            size=0.34 * np.exp(rng.normal(0.0, 0.18, m)), elong=rng.uniform(1.6, 5.0, m),
+            amp=rng.uniform(0.45, 1.2, m), ph=rng.uniform(0, 2 * np.pi, (3, m)), w=rng.uniform(0.10, 0.34, (3, m)),
+        )
+
     def _wire(self) -> None:
         """Distance-dependent synapses between the visible neurons."""
         rng = np.random.default_rng(self._seed + 9000)
@@ -535,7 +553,7 @@ class NeuronSim(SimBase):
                                self._sway, self._nx, self._ny, self._ph1, self._ph2, self._bio_time,
                                self._microglia.bodies(), 2, 0.5 * h)
         if n:
-            dyn.transport(self._ves_rng, n, tf, self._track_len, v["axon"], v["track"], v["s"], v["v"], v["way"],
+            dyn.transport(self._ves_rng, n, tf, self._track_len, v["track"], v["s"], v["v"], v["way"],
                           v["pause"], v["speed"], v["travel"], v["n_pause"], v["n_turn"], self._bouton_near, net.c0,
                           self._node_step)
         self._x, self._y = self._bx + self._dx, self._by + self._dy
@@ -697,6 +715,17 @@ class NeuronSim(SimBase):
         dyn.along(net.c0, net.c1, net.arc, self._x, self._y, v["track"], v["s"], px, py, tx, ty)
         return px, py, tx, ty
 
+    def _mitochondria_now(self):
+        """Dendritic mitochondria shuffle back and forth along the shaft and jostle sideways."""
+        net, q, t = self._net, self._mito, self._bio_time
+        m = len(q["s"])
+        px, py, tx, ty = (np.zeros(m) for _ in range(4))
+        a = np.sin(q["w"] * t + q["ph"])
+        s = np.clip(q["s"] + 1.3 * a[0] + 0.7 * a[1], 0.0, net.arc[net.c1[q["track"]] - 1])
+        dyn.along(net.c0, net.c1, net.arc, self._x, self._y, q["track"], s, px, py, tx, ty)
+        d = net.r[q["node"]] * (q["side"] + 0.10 * a[2])
+        return px - d * ty, py + d * tx, tx, ty
+
     def _cone_shafts(self):
         """Growing axons, cut off at their tips; returns arrays for one ribbon call, and the tips."""
         net, g = self._net, self._cones
@@ -791,6 +820,8 @@ class NeuronSim(SimBase):
         nuc, rim = self._body(view, box, nx, ny, s["nuc_outline"], 1.05 * s["nuc_r"], 0.42, rim=True)
         if soft > 0.4:
             nuc, rim = fast_blur(nuc, min(soft, 40.0)), fast_blur(rim, min(soft, 40.0))
+        if view["S"] > 3.0:                                  # cytoplasm wraps over the edge of the nucleus
+            nuc = fast_blur(nuc, 0.38 * view["S"])
         body = np.zeros_like(dome)
         c = self._near[i]
         if len(c):
@@ -824,7 +855,7 @@ class NeuronSim(SimBase):
         """GFP / GCaMP fill: thickness x dye, with calcium on top of the resting level."""
         view, net = self._view(), self._net
         buf = np.zeros((view["H"], view["W"]), np.float32)
-        rest, gain = 13.5, 36.0
+        rest, gain = 18.0, 30.0           # an active cell must not clip: nucleus and dF/F stay readable
         n_all = self._n_all
         node = self._node_expr * net.amp
         g_axon = np.append(self._g, 0.0)[net.node_cell]
@@ -843,7 +874,7 @@ class NeuronSim(SimBase):
 
         # Spines
         sp = self._spines_now()
-        level = self._node_expr[sp["node"]] * (rest + gain * (self._g_node[sp["node"]] + 1.15 * self._sp_g))
+        level = self._node_expr[sp["node"]] * (rest + gain * (self._g_node[sp["node"]] + 3.0 * self._sp_g))
         self._draw_spines(view, buf, sp, 0.80 * level)
         x, y, *_ = self._boutons_now()
         self._spots(view, buf, x, y, net.bo_size, 0.45 * rest * self._chain_expr[self._bo_chain], net.z[net.bo_node])
@@ -863,6 +894,13 @@ class NeuronSim(SimBase):
             near_g = self._g[i]
             sig = (body - 0.78 * nuc) * (1.0 + 0.085 * tex)
             buf[box[1]:box[3], box[0]:box[2]] += (self._expr[i] * (rest + gain * near_g)) * np.maximum(sig, 0.0)
+        if view["S"] > 1.5:                                  # mitochondria keep the dye out
+            q = self._mito
+            x, y, ex, ey = self._mitochondria_now()
+            i = q["node"]
+            hole = 0.75 * q["amp"] * self._node_expr[i] * (rest + gain * self._g_node[i])
+            self._spots(view, buf, x, y, q["size"], -hole, net.z[i] + q["dz"], ex, ey, q["elong"])
+            np.maximum(buf, 0.0, out=buf)
         # Lipofuscin and dead material glow a little in the green
         self._all_blebs(view, buf, 0.0, 9.0)
         self._add_carpet_glow(view, buf, 5.0)
@@ -885,7 +923,7 @@ class NeuronSim(SimBase):
             self._draw_cones(view, buf, tips, np.full(len(net.c0), 7.0))
         x, y, ex, ey = self._boutons_now()
         t, p = self._bio_time, self._bo_ph
-        a = 92.0 * net.bo_amp * (1.0 + 0.14 * np.sin(0.17 * t + p[0]))
+        a = 80.0 * net.bo_amp * (1.0 + 0.14 * np.sin(0.17 * t + p[0]))
         z = net.z[net.bo_node]
         if view["S"] < 3.0:
             self._spots(view, buf, x, y, net.bo_size, a, z, ex, ey, self._bo_elong)
@@ -897,7 +935,7 @@ class NeuronSim(SimBase):
         x, y, ex, ey = self._vesicles_now()
         dim = np.where(v["axon"], 1.0, 0.45)
         stretch = 1.0 + 0.10 * np.abs(v["v"])
-        self._spots(view, buf, x, y, v["size"], 100.0 * v["amp"] * dim, net.z[net.c0[v["track"]]] * 0.3, ex, ey, stretch)
+        self._spots(view, buf, x, y, v["size"], 92.0 * v["amp"] * dim, net.z[net.c0[v["track"]]] * 0.3, ex, ey, stretch)
         # Newly made synaptophysin sits in the Golgi, hence a faint glow beside the nucleus
         for i in range(self._n_all):
             s = self._somata[i]
@@ -1023,6 +1061,10 @@ class NeuronSim(SimBase):
         v = self._ves
         x, y, ex, ey = self._vesicles_now()
         self._spots(view, dense, x, y, v["size"], 1.1, 0.0, ex, ey, np.where(v["axon"], 1.2, 2.0))
+        if S > 1.5:
+            q = self._mito
+            x, y, ex, ey = self._mitochondria_now()
+            self._spots(view, dense, x, y, q["size"], 1.5 * q["amp"], net.z[q["node"]] + q["dz"], ex, ey, q["elong"])
 
         wa, wb = self._boil_weights(9.0)
         for i in range(self._n_all):

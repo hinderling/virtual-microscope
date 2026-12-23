@@ -32,7 +32,7 @@ BACKEND_INFO = {
         "nuclei and mitochondria, debris and gaps in the glial layer; focus through soma, "
         "neurites and glia with the Z stage. Aim the SLM at one soma (core.setSLMImage + "
         "core.displaySLMImage): it fires, and its postsynaptic partners follow some "
-        "milliseconds later. Perfusion 'Drug' (TTX) stops all spikes while single synapses and "
+        "tenths of a second later. Perfusion 'Drug' (TTX) stops all spikes while single synapses and "
         "transport go on; 'Drug_B' (bicuculline) turns the activity into large synchronous "
         "bursts; 'Wash' restores it. sim.get_label_image('soma' | 'nucleus' | 'neuron') "
         "returns the true segmentation of the present view."

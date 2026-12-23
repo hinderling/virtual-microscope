@@ -370,9 +370,12 @@ def _movie_neuron(seed: int = 0) -> list[np.ndarray]:
     sim = create_sim(n_neurons=8, world_size=512, seed=seed, internal_scale=4)
     sim.auto_step = False
 
+    # Light goes on a well-connected excitatory neuron that stands clear of its neighbours
     adj = sim.get_connectivity_ground_truth().get("adjacency", {})
-    cands = [i for i, n in enumerate(sim.neurons) if not n.get("inhibitory") and len(adj.get(i, [])) >= 1]
-    tgt_i = max(cands, key=lambda i: len(adj.get(i, []))) if cands else 0
+    pos = np.array([[n["soma_x"], n["soma_y"]] for n in sim.neurons])
+    gap = np.hypot(*(pos[:, None] - pos[None]).transpose(2, 0, 1)) + 1e9 * np.eye(len(pos))
+    cands = [i for i, n in enumerate(sim.neurons) if not n["inhibitory"] and gap[i].min() > 55.0 and adj.get(i)]
+    tgt_i = max(cands, key=lambda i: len(adj[i])) if cands else 0
     yy, xx = np.ogrid[:512, :512]
 
     def spot():
@@ -383,11 +386,14 @@ def _movie_neuron(seed: int = 0) -> list[np.ndarray]:
 
     frames: list[np.ndarray] = []
     for i in range(120):
-        if i == 52:
+        if i == 18:
+            sim.enable_calcium_activity(frequency=0.0)      # quiet network, so that the evoked cascade stands out
+        elif i == 52:
             sim.apply_slm_mask(spot()[0])
         elif i == 57:
             sim.apply_slm_mask(np.zeros((512, 512), dtype=np.uint8))
         elif i == 74:
+            sim.enable_calcium_activity()
             sim.state_devices["Perfusion"] = {"state": 5, "label": "Drug_B"}
         if i > 0:
             # Crawling and growth are shown faster than the electrical activity
@@ -397,7 +403,7 @@ def _movie_neuron(seed: int = 0) -> list[np.ndarray]:
         if a <= 0.0:
             frames.append(to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0)))
             continue
-        map2_rgb = tint_linear(snap_mode(sim, mode=1, exposure=54.0), LUT_GFP, gain=1.16, floor=5.0)
+        map2_rgb = tint_linear(snap_mode(sim, mode=1, exposure=50.0), LUT_GFP, gain=0.95, floor=5.0)
         syn_rgb = tint_linear(snap_mode(sim, mode=2, exposure=54.0), LUT_MAGENTA, gain=1.15, floor=4.0)
         fluo = screen_merge(map2_rgb, syn_rgb)
         if 52 <= i < 57:

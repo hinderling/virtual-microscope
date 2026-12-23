@@ -33,16 +33,16 @@ def _sheet(thick, lipo, cell, cx, cy, ca, sa, asp, size, wx, wy, hole, tiles, re
             py = (y + 0.5) / res - PAD
             qx, qy = px + wx[y, x], py + wy[y, x]
             d1 = d2 = 1e9
-            k = k2 = 0
+            k = 0
             for i in range(n):
                 dx, dy = qx - cx[i], qy - cy[i]
                 u, v = (dx * ca[i] + dy * sa[i]) / asp[i], (dy * ca[i] - dx * sa[i]) * asp[i]
                 d = math.sqrt(u * u + v * v) / size[i]
                 if d < d1:
-                    d2, k2 = d1, k
+                    d2 = d1
                     d1, k = d, i
                 elif d < d2:
-                    d2, k2 = d, i
+                    d2 = d
             e = 0.5 * (d2 - d1) * 58.0                       # distance to the border
             # Filaments run along the cell and bend with it
             u = (px * ca[k] + py * sa[k]) * 0.13 + k * 31.0
@@ -69,7 +69,7 @@ def _sheet(thick, lipo, cell, cx, cy, ca, sa, asp, size, wx, wy, hole, tiles, re
 class AstrocyteCarpet:
     """Static relief plus the moving organelles of the glial layer."""
 
-    def __init__(self, size: float, seed: int, soma_xy: np.ndarray):
+    def __init__(self, size: float, seed: int):
         rng = np.random.default_rng(seed + 7103)
         self.size = size
         self.res = 2.0 if size <= 640 else 1.4
@@ -98,7 +98,9 @@ class AstrocyteCarpet:
         wy = field(44.0, 13.0) + field(15.0, 3.2) + field(5.0, 0.7)
         # Holes in the sheet, tens of micrometres wide, with a curled margin
         h = field(120.0, 1.0) + field(40.0, 0.25)
-        hole = (h - np.quantile(h, 0.07)) * 34.0 + field(9.0, 1.1) + field(3.0, 0.35)
+        # Cells retract unevenly: bays and pointed tongues at every scale
+        ragged = field(26.0, 3.4) + field(11.0, 2.6) + field(4.5, 1.1)
+        hole = (h - np.quantile(h, 0.07)) * 34.0 + ragged + 1.2 * np.abs(ragged)
         tiles = noise_tiles(seed + 41, 1.5)
         thick = np.zeros((m, m), np.float32)
         lipo = np.zeros((m, m), np.float32)
@@ -106,12 +108,12 @@ class AstrocyteCarpet:
         spacing = ext / math.sqrt(n)
         _sheet(thick, lipo, cell, p[:, 0], p[:, 1], np.cos(ang), np.sin(ang), asp, rel * spacing,
                wx, wy, hole.astype(np.float32), tiles, self.res)
-        self._nuclei(rng, thick, p, ang, spacing, hole)
+        self._nuclei(rng, thick, p, ang, hole)
         self.relief = cv2.GaussianBlur(thick, (0, 0), 0.33 * self.res)
         self.autofluor = cv2.GaussianBlur(lipo, (0, 0), 2.0 * self.res)
         self._organelles(rng, spacing)
 
-    def _nuclei(self, rng, thick, p, ang, spacing, hole) -> None:
+    def _nuclei(self, rng, thick, p, ang, hole) -> None:
         """Flat, pale nuclei; outline slightly irregular, a few compact nucleoli."""
         m = thick.shape[0]
         self.nuclei = []
