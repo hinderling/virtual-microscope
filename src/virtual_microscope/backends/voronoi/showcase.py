@@ -30,23 +30,28 @@ def _format_phase_contrast(img: np.ndarray) -> np.ndarray:
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     """Return 4 visually compelling 512x512 RGB images of the voronoi backend.
 
-    1. Phase-contrast epithelial monolayer (neutral gray)
-    2. DAPI nuclear chromatin stain (cyan-blue on black)
-    3. E-cadherin membrane junctions (magenta on black)
-    4. Dual-channel fluorescence composite (DAPI + E-cadherin)
+    1. Phase contrast of the living epithelium at 10x (neutral gray)
+    2. Phase contrast at 20x with a dividing cell in the middle
+    3. E-cadherin junctions (magenta on black), same field
+    4. Dual-channel fluorescence composite (DAPI + E-cadherin), same field
     """
     from virtual_microscope.backends.voronoi import create_sim
+    from virtual_microscope.backends.voronoi.tissue import ANAPHASE
 
-    sim = create_sim(n_cells=60, seed=seed, internal_scale=4)
+    sim = create_sim(seed=seed)
+    sheet = sim._tissue
+    for _ in range(90):                                  # wait for chromatids that move apart
+        clock = sheet.mit[sheet.live] - ANAPHASE
+        if ((clock > 3.0) & (clock < 7.0)).any():
+            break
+        sim.step(1.0)
+    img1 = _format_phase_contrast(snap_channel(sim, mode=0, exposure=50.0))
 
-    bf = snap_channel(sim, mode=0, exposure=55.0)
-    img1 = _format_phase_contrast(bf)
-
-    nuc = snap_channel(sim, mode=1, exposure=100.0)
-    img2 = tint_fluorescence(nuc, _DAPI_CYAN, phigh=99.7)
-
-    mem = snap_channel(sim, mode=2, exposure=100.0)
-    img3 = tint_fluorescence(mem, _ECAD_MAGENTA, phigh=99.7)
-
-    img4 = composite_add(img2, img3)
-    return [img1, img2, img3, img4]
+    star = sheet.live[np.argmin(np.abs(sheet.mit[sheet.live] - ANAPHASE - 5.0))]
+    sim.current_objectiv = 20
+    sim._dof = sim._dof_table.get(20, 4.0)
+    sim.camera_offset = sheet.position(np.array([star]))[0] - 256.0
+    img2 = _format_phase_contrast(snap_channel(sim, mode=0, exposure=50.0))
+    dna = tint_fluorescence(snap_channel(sim, mode=1, exposure=60.0), _DAPI_CYAN, phigh=99.7)
+    img3 = tint_fluorescence(snap_channel(sim, mode=2, exposure=60.0), _ECAD_MAGENTA, phigh=99.7)
+    return [img1, img2, img3, composite_add(dna, img3)]

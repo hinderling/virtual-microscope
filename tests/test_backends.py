@@ -549,37 +549,27 @@ class TestSpectralBleed:
             f"close-pair bleed too weak: nuc mean delta {diff:.2f}")
 
     def test_brightness_scaling_orders_channels(self):
-        # mScarlet3 (FPbase brightness 78.0) snaps brighter than SCFP2 / DAPI
-        # (FPbase brightness 11.9) at matched exposure.
+        # mScarlet3 (FPbase brightness 78.0) is 6.56x brighter than SCFP2 / DAPI (11.9).
+        # How bright a whole image is depends on how much of it is stained (nuclei cover far
+        # more area than junctions), so compare each channel with itself: the scaling must
+        # raise the membrane signal 6.56x more than the nuclear signal.
         from virtual_microscope import setup_voronoi
         core, sim = setup_voronoi(n_cells=20, seed=69)
-        core.setExposure(50.0)
-        core.setConfig("Channel", "DAPI")
-        core.snapImage()
-        dapi_mean = float(np.asarray(core.getImage()).mean())
-        core.setConfig("Channel", "membrane")
-        core.snapImage()
-        mem_mean = float(np.asarray(core.getImage()).mean())
-        # mScarlet3 (eps×qy=78.0) ÷ SCFP2 (eps×qy=11.9) = 6.56.
-        # Image content density differs slightly between channels so
-        # we accept any ratio > 1.5 as confirmation of the brightness
-        # ordering.
-        assert mem_mean > 1.5 * dapi_mean, (
-            f"mScarlet3 mean {mem_mean:.1f} should exceed SCFP2 "
-            f"mean {dapi_mean:.1f} by >1.5× (got {mem_mean/dapi_mean:.2f}×)")
-        # Disable: ratio should drop (both channels see the same scale=1)
+        core.setExposure(15.0)                       # nothing saturates
+
+        def signal(channel: str) -> float:
+            core.setConfig("Channel", channel)
+            core.snapImage()
+            img = np.asarray(core.getImage()).astype(float)
+            return float(np.percentile(img, 99.5) - np.percentile(img, 2))
+
+        dapi_on, mem_on = signal("DAPI"), signal("membrane")
         sim.disable_brightness_scaling()
-        core.setConfig("Channel", "DAPI")
-        core.snapImage()
-        dapi_off = float(np.asarray(core.getImage()).mean())
-        core.setConfig("Channel", "membrane")
-        core.snapImage()
-        mem_off = float(np.asarray(core.getImage()).mean())
-        # Ratio without scaling should be much closer to 1
-        # (just content-density difference, no brightness boost).
-        ratio_off = mem_off / max(dapi_off, 1.0)
-        assert ratio_off < (mem_mean / dapi_mean), (
-            "disable_brightness_scaling should compress channel ratio")
+        dapi_off, mem_off = signal("DAPI"), signal("membrane")
+        assert mem_on > 1.5 * mem_off, "a bright protein should gain from the scaling"
+        assert dapi_on < 0.6 * dapi_off, "a dim protein should lose from the scaling"
+        ratio = (mem_on / mem_off) / (dapi_on / dapi_off)
+        assert 5.0 < ratio < 8.0, f"expected about 6.56x between the dyes, got {ratio:.2f}x"
 
     def test_distant_pair_negligible_leak(self):
         # SCFP2(474) ↔ mScarlet3(592): ~118 nm gap, leak ~1e-5.
