@@ -1,7 +1,7 @@
 """Light on bacteria: turns the arrival-time map into a picture.
 
-A colony is a wet, slightly cloudy lens.  Thickness follows from how long ago
-the front passed (``_thickness``).  The thickness decides how much agar shines
+A colony is a wet, slightly cloudy lens.  Thickness follows from how far and
+how long ago the front has moved on (``_thickness``).  The thickness decides how much agar shines
 through, its slope decides where the ceiling lamps are mirrored
 (:func:`dish.lamps`) and which side is a bit darker, and the time since the
 front passed decides how much indigo or GFP has piled up.  All kernels work on
@@ -19,15 +19,16 @@ from .growth import SS
 
 
 @njit(cache=True, nogil=True)
-def _thickness(age):
-    """Relative thickness of a colony where the front passed ``age`` h ago."""
-    if age <= 0.0:
+def _thickness(inward, age):
+    """Relative thickness ``inward`` px behind the margin where the front passed ``age`` h ago."""
+    if inward <= 0.0 or age <= 0.0:
         return 0.0
-    return 0.46 * (1.0 - np.exp(-age / 3.8)) + 0.24 * np.log(1.0 + age / 8.0)
+    wedge = 0.5 * (1.0 - np.exp(-inward / 2.3)) + 0.5 * (1.0 - np.exp(-inward / 8.0))
+    return wedge * (1.0 - 0.45 * np.exp(-age / 11.0))
 
 
 @njit(cache=True, nogil=True)
-def heights(t, arrival, height, grain, first, last, z, thick):
+def heights(t, travel, arrival, travelled, height, grain, first, last, z, thick):
     """Thickness ``z`` (px) on the fine grid and its camera-pixel average ``thick``."""
     n = arrival.shape[0]
     m = n // SS
@@ -39,7 +40,7 @@ def heights(t, arrival, height, grain, first, last, z, thick):
             if a <= 0.0:
                 z[r, c] = 0.0
                 continue
-            f = _thickness(a)
+            f = _thickness(travel - travelled[r, c], a)
             v = height[r, c] * f * (1.0 + 0.030 * grain[r, c] * f)
             z[r, c] = v
             if r // SS < m and c // SS < m:
@@ -48,7 +49,7 @@ def heights(t, arrival, height, grain, first, last, z, thick):
 
 @njit(cache=True, nogil=True)
 def shade_white(t, arrival, owner, z, grain, first, last, base, light, out,
-                body, haze, gloss, dye_map, dye_now, key_u, key_v, soft):
+                body, haze, gloss, fuzz, dye_map, dye_now, key_u, key_v, soft):
     """Composite the colonies over ``base`` (agar with shadows) under white light."""
     n = arrival.shape[0]
     half = n / SS / 2.0
@@ -73,7 +74,7 @@ def shade_white(t, arrival, owner, z, grain, first, last, base, light, out,
             steep = np.sqrt(s2)
             e = light[y, x] * (1.0 + 0.15 * face / np.sqrt(1.0 + s2) - 0.09 * min(steep, 1.2)
                                + 0.012 * grain[r, c])
-            k = haze[i] * h
+            k = haze[i] * h * max(0.0, 1.0 + fuzz[i] * grain[r, c])
             a0 = 1.0 - np.exp(-1.00 * k)
             a1 = 1.0 - np.exp(-1.08 * k)
             a2 = 1.0 - np.exp(-1.30 * k)
@@ -90,12 +91,16 @@ def shade_white(t, arrival, owner, z, grain, first, last, base, light, out,
             b0, b1, b2 = base[y, x, 0], base[y, x, 1], base[y, x, 2]
             # old cells in the middle turn dull and yellowish
             old = 1.0 - np.exp(-(age / 34.0) ** 2)
-            p0 = b0 * q0 * (1 - a0) + body[i, 0] * (1 - 0.05 * old) * e * q0 * a0 + sp * (205.0 * lamp + 20.0 * win)
-            p1 = b1 * q1 * (1 - a1) + body[i, 1] * (1 - 0.08 * old) * e * q1 * a1 + sp * (207.0 * lamp + 22.0 * win)
-            p2 = b2 * q2 * (1 - a2) + body[i, 2] * (1 - 0.17 * old) * e * q2 * a2 + sp * (203.0 * lamp + 24.0 * win)
-            out[y, x, 0] += w * (min(p0, 262.0) - b0)
-            out[y, x, 1] += w * (min(p1, 262.0) - b1)
-            out[y, x, 2] += w * (min(p2, 262.0) - b2)
+            if fuzz[i] > 0.0:                    # mould: white margin, grey-green where it sporulates
+                spore = (1.0 - np.exp(-(age / 13.0) ** 3)) * (1.0 - np.exp(-(h / 0.8) ** 2))
+                q0, q1, q2 = 1.0 - 0.52 * spore, 1.0 - 0.45 * spore, 1.0 - 0.58 * spore
+                old = 0.0
+            p0 = b0 * q0 * (1 - a0) + body[i, 0] * (1 - 0.05 * old) * e * q0 * a0 + sp * (470.0 * lamp + 20.0 * win)
+            p1 = b1 * q1 * (1 - a1) + body[i, 1] * (1 - 0.08 * old) * e * q1 * a1 + sp * (474.0 * lamp + 22.0 * win)
+            p2 = b2 * q2 * (1 - a2) + body[i, 2] * (1 - 0.17 * old) * e * q2 * a2 + sp * (465.0 * lamp + 24.0 * win)
+            out[y, x, 0] += w * (min(p0, 700.0) - b0)
+            out[y, x, 1] += w * (min(p1, 700.0) - b1)
+            out[y, x, 2] += w * (min(p2, 700.0) - b2)
 
 
 @njit(cache=True, nogil=True)
@@ -112,15 +117,15 @@ def shade_gfp(t, arrival, owner, z, grain, first, last, base, excite, out, glow,
             x = c // SS
             i = owner[r, c]
             age = t - arrival[r, c]
-            cells = 1.0 - np.exp(-0.62 * h)
+            cells = 1.35 * (1.0 - np.exp(-0.42 * h))
             # GFP needs time (and oxygen) to mature: the young margin is dimmer
             ripe = 0.30 + 0.70 * (1.0 - np.exp(-age / 3.5))
             s = excite[y, x] * cells * (1.0 + 0.05 * grain[r, c])
             g = glow[i] * ripe
             a = 1.0 - np.exp(-0.7 * haze[i] * h)
-            out[y, x, 0] += w * (s * (17.0 + 78.0 * g * g + 26.0 * g) - 0.6 * a * base[y, x, 0])
-            out[y, x, 1] += w * (s * (30.0 + 262.0 * g) - 0.6 * a * base[y, x, 1])
-            out[y, x, 2] += w * (s * (15.0 + 60.0 * g * g + 34.0 * g) - 0.6 * a * base[y, x, 2])
+            out[y, x, 0] += w * (s * (26.0 + 70.0 * g * g + 26.0 * g) - 0.6 * a * base[y, x, 0])
+            out[y, x, 1] += w * (s * (44.0 + 250.0 * g) - 0.6 * a * base[y, x, 1])
+            out[y, x, 2] += w * (s * (22.0 + 54.0 * g * g + 34.0 * g) - 0.6 * a * base[y, x, 2])
 
 
 @njit(cache=True, nogil=True)

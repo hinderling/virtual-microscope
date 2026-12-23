@@ -10,6 +10,8 @@ same :func:`lamps` environment, so highlights sit where they should.
 
 from __future__ import annotations
 
+from functools import cached_property
+
 import cv2
 import numpy as np
 from numba import njit
@@ -20,14 +22,17 @@ SIZE = 512
 S = 2                              # supersampling of the static scene
 CAM_H = 1450.0                     # camera height in px (about 29 cm)
 KEY = np.array([-0.52, -0.60])     # where the lamps are mirrored (slope units)
+WINDOW = (0.062, -0.078)           # where the window is mirrored
 
 
 @njit(cache=True, nogil=True)
 def lamps(u, v, ku, kv, soft):
     """Brightness of the mirrored ceiling in direction (u, v).
 
-    A fluorescent fitting with two tubes, tilted against the picture, and a
-    window on the far side that is larger, dimmer and out of focus.
+    Returns (lamp, window).  The lamp is a fluorescent fitting with two tubes,
+    tilted against the picture; it only shows on slopes.  The window is a tall,
+    dim, out-of-focus pane with a crossbar that even flat agar mirrors, plus the
+    pale wall of the room on the other side.
     """
     c, s = 0.883, 0.469
     a = (u - ku) * c + (v - kv) * s
@@ -38,6 +43,10 @@ def lamps(u, v, ku, kv, soft):
     glow = np.exp(-(a * a / 0.10 + b * b / 0.05))
     wu, wv = u - 0.62, v - 0.30
     win = np.exp(-(wu * wu / 0.030 + wv * wv / 0.055))
+    pu = (u - WINDOW[0]) * 0.94 + (v - WINDOW[1]) * 0.34
+    pv = (v - WINDOW[1]) * 0.94 - (u - WINDOW[0]) * 0.34
+    pane = min(max((0.034 - abs(pu)) / 0.030 + 0.5, 0.0), 1.0) * min(max((0.050 - abs(pv)) / 0.030 + 0.5, 0.0), 1.0)
+    win += 0.62 * pane * (1.0 - 0.45 * np.exp(-(pv - 0.012) ** 2 / 0.00006))
     return la * max(tube1, tube2) + 0.10 * glow, win
 
 
@@ -191,7 +200,7 @@ class Dish:
         blob = smooth_noise(rng, (n, n), 2, 0.018)
         self.light = (1.0 + 0.085 * g - 0.055 * (self.r / 256.0) ** 2 + blob).astype(np.float32)
         self.white, self.drops = self._white(rng)
-        self.blue = self._blue(rng)
+        self._blue_seed = int(rng.integers(1 << 30))
         # what sits on the lens or the sensor never moves and is never sharp
         lens = np.zeros((SIZE, SIZE), np.float32)
         for _ in range(3):
@@ -209,7 +218,7 @@ class Dish:
             medium = ["LB+Amp", "LB Kan", "LB+Cm", "LB"][rng.integers(4)] if not self.light_bench else \
                      ["Xgal Amp", "LB Xgal"][rng.integers(2)]
             label = (medium, f"{day}/{month}", ["10-6", "D2", "pUC19", "3", "10-5"][rng.integers(5)])
-        a = rng.uniform(0.2, 1.5)
+        a = rng.uniform(0.0, 6.283)
         for k, word in enumerate(label):
             h = rng.uniform(15.0, 18.0)
             _write(self.ink, rng, word, self.R * 0.915, a, h, 1.45)
@@ -279,7 +288,7 @@ class Dish:
             tex += cv2.GaussianBlur(rng.normal(0, 7.0, (n, n)).astype(np.float32), (0, 0), 1.0)
             tex -= 26.0 * self.bench_dust + 34.0 * self.bench_fibres
             img = col[None, None] + tex[..., None]
-            shade = np.array([0.40, 0.42, 0.47])
+            shade = np.array([0.66, 0.66, 0.66])
         else:                                       # black epoxy bench top
             col = np.array([41.0, 43.0, 46.0])
             tex = smooth_noise(rng, (n, n), 4, 2.6) + smooth_noise(rng, (n, n), 40, 0.8)
@@ -330,11 +339,12 @@ class Dish:
     def _agar(self, rng, drops):
         n, R, r = self.n, self.R, self.r
         rng = np.random.default_rng(rng)
-        base = np.array([213.0, 199.0, 158.0]) if self.light_bench else np.array([171.0, 143.0, 92.0])
+        base = np.array([213.0, 199.0, 158.0]) if self.light_bench else np.array([164.0, 131.0, 74.0])
         deep = np.array([0.80, 0.72, 0.52])                      # colour of twice the depth
-        tilt = rng.normal(0, 0.10, 2)                            # the plate was poured on a bench that is not level
+        tilt = rng.normal(0, 0.16, 2)                            # the plate was poured on a bench that is not level
+        # deeper agar is darker and more saturated
         depth = 1.0 + (self.X * tilt[0] + self.Y * tilt[1]) / R + smooth_noise(rng, (n, n), 5, 0.035)
-        depth = depth + 0.75 * np.exp(-np.clip(R + 1.0 - r, 0, 60) / 3.4)
+        depth = depth + 0.75 * np.exp(-np.clip(R + 1.0 - r, 0, 60) / 3.4) + 0.16 * (r / R) ** 4
         img = base * deep ** (depth[..., None] - 1.0)
         haze = smooth_noise(rng, (n, n), 9, 1.3) + smooth_noise(rng, (n, n), 40, 0.35)
         sheen = np.exp(-((self.X + 0.30 * R) ** 2 + (self.Y + 0.42 * R) ** 2) / (0.42 * R) ** 2)
@@ -363,10 +373,16 @@ class Dish:
         if drops:                                                # droplets are lenses: bright on the far side
             lens = np.clip(gx * self.key[0] + gy * self.key[1], -0.5, 0.5) * (body > 0)
             img *= 1.0 + 0.55 * lens[..., None] - 0.10 * (body > 0)[..., None]
+        # the wall towards the lamps throws a soft shadow and a wavy line of focused light on the agar
+        lee = np.clip(np.cos(self.th - np.arctan2(self.key[1], self.key[0])), 0, 1)
+        inset = R - r - 15.0 * lee + 1.6 * smooth_noise(rng, (n, n), 10, 0.6)
+        img *= 1.0 - (0.11 * lee / (1.0 + np.exp(np.clip(inset / 2.2, -30, 30))))[..., None]
+        line = np.exp(-(inset / 1.5) ** 2) * lee ** 2 * np.clip(0.7 + smooth_noise(rng, (n, n), 14, 0.35), 0, 2)
+        img += (15.0 * line)[..., None] * np.array([1.0, 0.92, 0.66])
         lamp, win = np.zeros((n, n)), np.zeros((n, n))
         _mirror(gx.astype(np.float64), gy.astype(np.float64), SIZE / 2, 0.06, *self.key, lamp, win)
         img = img * self.light[..., None]
-        img += (lamp * 150.0)[..., None] * np.array([1.0, 1.0, 0.97]) + (win * 34.0)[..., None] * np.array([.92, .97, 1.0])
+        img += (np.minimum(lamp * 420.0, 230.0))[..., None] * np.array([1.0, 1.0, 0.97]) + (win * 34.0)[..., None] * np.array([.92, .97, 1.0])
         # grooves catch the light a little even where no lamp is mirrored
         img += (np.clip(-(gx + gy), -0.15, 0.15) * 34.0)[..., None] * (r < R - 8)[..., None]
         return img
@@ -456,7 +472,9 @@ class Dish:
 
     # ── blue light, GFP emission filter ──────────────────────────────────────
 
-    def _blue(self, rng):
+    @cached_property
+    def blue(self):
+        rng = np.random.default_rng(self._blue_seed)
         n, R, r = self.n, self.R, self.r
         ex = 1.0 + 0.22 * (self.X * self.key[0] + self.Y * self.key[1]) / 256 - 0.16 * (r / 256) ** 2
         dirt = 0.8 * self.fibres + 0.55 * self.dust

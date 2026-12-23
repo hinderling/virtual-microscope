@@ -37,7 +37,7 @@ from virtual_microscope.backends.colony_counter.dish import SIZE, Dish
 from virtual_microscope.backends.colony_counter.growth import REF_H, SS, T_END, GrownPlate, smooth_noise
 from virtual_microscope.pipeline.image_utils import fast_blur
 
-OPEN_H = 15.0            # h of incubation when a live plate is opened
+OPEN_H = 16.0            # h of incubation when a live plate is opened
 VISIBLE_PX2 = 2.5        # smallest colony area (px^2) one can see and count
 HOURS_PER_UNIT = 2.4     # h of incubation per time unit, times growth_rate
 
@@ -204,7 +204,7 @@ class ColonySim:
         lag[late] += rng.uniform(2.5, 6.5, late.sum())
         small = rng.random(n) < 0.04                        # small-colony variants
         size[small] *= 0.55
-        flat = rng.random(n) < (0.010 if n < 1000 else 0.0)  # flat, lobed spreaders
+        flat = rng.random(n) < (0.007 if n < 1000 else 0.0)  # flat, lobed spreaders
         blue = (rng.random(n) < self.blue_fraction) & self._is_xgal
         gfp = (rng.random(n) < 0.5) & (self.staining == "gfp")
         sat = np.zeros(n, bool)
@@ -214,14 +214,14 @@ class ColonySim:
         extra = []
         for i in np.nonzero((rng.random(n) < self.satellite_fraction) & (size > lo) & ~late)[0]:
             for _ in range(rng.integers(3, 9)):
-                a, d = rng.uniform(0, 2 * np.pi), size[i] + rng.uniform(2.5, 9.0)
+                a, d = rng.uniform(0, 2 * np.pi), 1.15 * size[i] + 2.0 + min(24.0, rng.exponential(6.5))
                 px, py = x[i] + d * np.cos(a), y[i] + d * np.sin(a)
                 if np.hypot(px, py) > R - 5 or self._forbidden(px, py):
                     continue
                 qx = np.concatenate([x, [e[0] for e in extra]])
                 qy = np.concatenate([y, [e[1] for e in extra]])
                 if np.min(np.hypot(qx - px, qy - py)) > 2.6:
-                    extra.append((px, py, rng.uniform(13.0, 19.0), 0.30 * size[i] * rng.uniform(0.7, 1.2)))
+                    extra.append((px, py, rng.uniform(13.0, 21.0), 0.28 * size[i] * rng.uniform(0.5, 1.3)))
         if extra:
             e = np.array(extra)
             k = len(e)
@@ -230,6 +230,21 @@ class ColonySim:
             no = np.zeros(k, bool)
             blue, gfp, flat = np.append(blue, no), np.append(gfp, no), np.append(flat, no)
             sat = np.append(sat, ~no)
+        # Now and then the lid was off for too long: a mould spore, visible after a day and a half.
+        mould = np.zeros(len(x), bool)
+        if self.plate_type != "lawn" and rng.random() < 0.35:
+            for _ in range(100):
+                a, r = rng.uniform(0, 2 * np.pi), (R - 25) * np.sqrt(rng.random())
+                px, py = r * np.cos(a), r * np.sin(a)
+                if len(x) == 0 or np.min(np.hypot(x - px, y - py)) > 13.0:
+                    x, y = np.append(x, px), np.append(y, py)
+                    lag, size = np.append(lag, rng.uniform(25.0, 31.0)), np.append(size, 9.0)
+                    blue, gfp = np.append(blue, False), np.append(gfp, False)
+                    flat, sat, mould = np.append(flat, False), np.append(sat, False), np.append(mould, True)
+                    if quad is not None:
+                        quad = np.append(quad, 4)
+                    break
+        self._mould = mould
         self.x, self.y, self._lag, self._size = x, y, lag, size
         self._blue, self._gfp, self._flat, self._sat = blue, gfp, flat, sat
         self._confluent = np.zeros(len(x), bool)
@@ -267,6 +282,7 @@ class ColonySim:
         speed = -cap * np.log(1.0 - size / cap) / awake * 1.12
         speed[self._flat] *= 1.9
         cap[self._flat] *= 1.5
+        speed[self._mould], cap[self._mould] = 1.15, 34.0      # hyphae explore, hungry or not
         # margins: entire in most colonies, lobed in the spreaders
         rays = 64 if n <= 700 else 32
         ang = np.arange(rays) * 2 * np.pi / rays
@@ -277,8 +293,8 @@ class ColonySim:
         rough = np.clip(rough, 0.25, 1.9)
         stiff = np.where(self._flat, 0.02, 0.10)
         uptake = np.full(n, 0.026)
-        heights = 2.6 * np.clip(size / 6.0, 0.35, 1.35) ** 0.8 * rng.normal(1.0, 0.07, n)
-        heights[self._flat] *= 0.42
+        heights = 2.9 * np.clip(size / 6.0, 0.35, 1.35) ** 0.8 * rng.normal(1.0, 0.07, n)
+        heights[self._flat] *= 0.50
         inhibit = np.ones((SIZE // 4, SIZE // 4))
         if self._zone_map is not None and self.plate_type != "lawn":
             inhibit = cv2.resize(self._zone_map, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
@@ -294,9 +310,14 @@ class ColonySim:
         tone = rng.normal(0, 1, (m, 2))
         self._body = cream * (1 + 0.016 * tone[:, :1]) + tone[:, 1:] * np.array([1.0, -0.6, -4.5])
         flat = self._flat if n else np.zeros(1, bool)
-        self._haze = np.where(flat, 0.60, 1.05) * rng.normal(1.0, 0.08, m)
+        self._haze = np.where(flat, 0.95, 1.05) * rng.normal(1.0, 0.08, m)
         self._gloss = np.where(flat, 0.30, 1.0) * rng.uniform(0.55, 1.05, m)
         self._dye = np.where(self._blue if n else flat, rng.lognormal(0.0, 0.20, m), 0.0)
+        self._fuzz = np.zeros(m)
+        self._fuzz[:n][self._mould] = 0.42
+        self._gloss[:n][self._mould] = 0.0
+        self._haze[:n][self._mould] = 0.55
+        self._body[:n][self._mould] = (226.0, 229.0, 224.0)
         own = self.plate.owner
         self._dye_map = growth._blur_known(np.where(own >= 0, self._dye[own], 0).astype(np.float32), own >= 0,
                                            1.0 * SS).astype(np.float32)      # indigo creeps a little into neighbours
@@ -304,6 +325,14 @@ class ColonySim:
         self._glow = np.where(self._gfp if n else flat, rng.lognormal(-0.22, 0.24, m), 0.0).clip(0, 1.25)
         shape = self.plate.arrival.shape
         self._grain = (smooth_noise(rng, shape, 150, 0.8) + smooth_noise(rng, shape, 60, 0.6)).astype(np.float32)
+        for i in np.nonzero(self._mould)[0]:                 # cottony, with fibres pointing outwards
+            r, c = np.nonzero(own == i)
+            dx, dy = (c + 0.5) / SS - self.cx - self.x[i], (r + 0.5) / SS - self.cy - self.y[i]
+            fibre = cv2.GaussianBlur(rng.normal(0, 1, (220, 90)).astype(np.float32), (0, 0), sigmaX=2.2, sigmaY=0.8)
+            u = np.float32(np.hypot(dx, dy) * 1.6 + 4)[:, None]
+            v = np.float32((np.arctan2(dy, dx) / (2 * np.pi) + 0.5) * 211 + 4)[:, None]
+            self._grain[r, c] = 0.7 * self._grain[r, c] + 0.8 * cv2.remap(
+                fibre / fibre.std(), u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)[:, 0]
         self._first, self._last = render.spans(self.plate.arrival, T_END)
         self._z = np.zeros(shape, np.float32)
         self._thick = np.zeros((SIZE, SIZE), np.float32)
@@ -385,7 +414,7 @@ class ColonySim:
 
     def _update_heights(self, t):
         if self._heights_at != t:
-            render.heights(t, self.plate.arrival, self.plate.height, self._grain,
+            render.heights(t, float(self.plate.travel(t)), self.plate.arrival, self.plate.travelled, self.plate.height, self._grain,
                            self._first, self._last, self._z, self._thick)
             if self.plate_type == "lawn":
                 render.lawn_cover(t, 6.0, self._lawn_rate, self._lawn_load, self._lawn)
@@ -405,9 +434,9 @@ class ColonySim:
         base *= (1.0 + (shadow - 1.0) * self._on_agar)[..., None]
         base = base.astype(np.float32)
         out = base.copy()
-        dye = float(1.0 - np.exp(-(max(0.0, t - 11.0) / 9.0) ** 2))
+        dye = float(1.0 - np.exp(-(max(0.0, t - 10.0) / 8.0) ** 2))
         render.shade_white(t, p.arrival, p.owner, self._z, self._grain, self._first, self._last, base,
-                           self._light, out, self._body, self._haze, self._gloss, self._dye_map, dye, d.key[0], d.key[1], 0.055)
+                           self._light, out, self._body, self._haze, self._gloss, self._fuzz, self._dye_map, dye, d.key[0], d.key[1], 0.055)
         return cv2.GaussianBlur(out, (0, 0), 0.50)
 
     def _render_gfp(self, t):
@@ -464,7 +493,7 @@ class ColonySim:
         scale = max(0.0, float(exposure) / 50.0) * max(0.0, float(intensity))
         oy, ox = self._sensor_rng.integers(0, 211, 2)
         out = np.empty((SIZE, SIZE, 3), np.uint8)
-        read, shot = (1.7, 0.20) if mode == 2 else (0.7, 0.075)      # GFP needs a high gain
+        read, shot = (1.2, 0.17) if mode == 2 else (0.7, 0.075)      # GFP needs a high gain
         _readout(img, self._dish.lens, self._noise, oy, ox, bool(self._sensor_rng.integers(2)),
                  scale, 0.8, read if scale > 0 else 0.6, shot, out)
         return out
@@ -478,14 +507,11 @@ class ColonySim:
             return np.zeros(0, bool)
         own = self.plate.owner[self.plate.arrival < t]
         area = np.bincount(own[own >= 0], minlength=n) / SS ** 2
-        return (area >= VISIBLE_PX2) & ~self._confluent
+        return (area >= VISIBLE_PX2) & ~self._confluent & ~self._mould
 
     def _morphology(self, t):
         """Textbook terms from the actual outline: pinprick, round, uneven or spreading."""
-        f = self.plate.fronts(t)
-        mean = np.maximum(f.mean(axis=1), 1e-6)
-        uneven = f.std(axis=1) / mean
-        r = self.plate.radii(t)
+        uneven, r = self.plate.unevenness(t), self.plate.radii(t)
         return np.where(self._flat, "spreading", np.where(r < 2.5, "punctiform",
                                                           np.where(uneven > 0.10, "irregular", "circular")))
 
@@ -502,6 +528,7 @@ class ColonySim:
             "n_white": n - n_blue,
             "n_gfp": int(self._gfp[see].sum()),
             "n_satellites": int(self._sat[see].sum()),
+            "n_contaminants": int((self._mould & (radius > 1.0)).sum()),
             "blue_fraction": round(n_blue / n, 3) if n else 0,
             "morphology_counts": {str(k): int(c) for k, c in zip(kinds, counts)},
             "mean_colony_radius": round(float(radius[see].mean()), 1) if n else 0.0,

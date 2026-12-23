@@ -52,7 +52,7 @@ def _spacing_ok(x, y, xs, ys, dmin):
     return bool(d2.min() >= dmin * dmin)
 
 
-def seed_positions(rng, n, R, distribution, forbidden, dmin=3.4):
+def seed_positions(rng, n, R, distribution, forbidden, dmin=5.0):
     """Landing sites relative to the plate centre for a spread plate."""
     xs: list[float] = []
     ys: list[float] = []
@@ -205,7 +205,7 @@ def _neighbours(x, y, reach):
         d2 = (x - x[i]) ** 2 + (y - y[i]) ** 2
         near = np.nonzero(d2 < (reach + reach[i]) ** 2)[0]
         near = near[near != i]
-        near = near[np.argsort(d2[near])][:40]
+        near = near[np.argsort(d2[near])][:120]
         idx.append(near)
         ptr[i + 1] = ptr[i] + len(near)
     return ptr, (np.concatenate(idx).astype(np.int64) if idx else np.zeros(0, np.int64))
@@ -234,6 +234,7 @@ def _grow(x, y, lag, speed, cap, uptake, rough, stiff, nut, inside, inhibit, pla
     front = np.zeros((n, m))
     top = np.zeros(n)
     new = np.zeros(m)
+    met = np.zeros((n, m), np.uint8)             # rays that have run into something, for good
     tmp = np.zeros_like(nut)
     every = int(round(_REC / _DT))
     steps = (rec.shape[0] - 1) * every
@@ -263,9 +264,12 @@ def _grow(x, y, lag, speed, cap, uptake, rough, stiff, nut, inside, inhibit, pla
             if t < lag[i]:
                 continue
             hi = 0.0
-            eaten = 0.0
             for k in range(m):
                 r = front[i, k]
+                if met[i, k] and k % 8:
+                    new[k] = r
+                    hi = max(hi, r)
+                    continue
                 px = x[i] + r * ca[k]
                 py = y[i] + r * sa[k]
                 gx = min(max((px + half) / _CELL - 0.5, 0.0), g - 1.001)
@@ -283,8 +287,9 @@ def _grow(x, y, lag, speed, cap, uptake, rough, stiff, nut, inside, inhibit, pla
                 # contact with the wall or another colony
                 qx = px + (dr + 0.12) * ca[k]
                 qy = py + (dr + 0.12) * sa[k]
-                if qx * qx + qy * qy > plate_r * plate_r:
+                if met[i, k] or qx * qx + qy * qy > plate_r * plate_r:
                     dr = 0.0
+                    met[i, k] = 1
                 else:
                     for e in range(ptr[i], ptr[i + 1]):
                         j = nbr[e]
@@ -294,6 +299,7 @@ def _grow(x, y, lag, speed, cap, uptake, rough, stiff, nut, inside, inhibit, pla
                             rj = _front_radius(front, j, ex, ey)
                             if d2 < rj * rj:
                                 dr = 0.0
+                                met[i, k] = 1
                                 break
                 new[k] = r + dr
                 hi = max(hi, new[k])
@@ -302,7 +308,6 @@ def _grow(x, y, lag, speed, cap, uptake, rough, stiff, nut, inside, inhibit, pla
                     cx, cy = int(gx + 0.5), int(gy + 0.5)
                     if inside[cy, cx]:
                         nut[cy, cx] = max(0.0, nut[cy, cx] - u)
-                    eaten += u
             for k in range(m):
                 front[i, k] = new[k]
             top[i] = hi
@@ -451,7 +456,9 @@ class GrownPlate:
             _arrival(x, y, lag, self.rec, self.half, self.arrival, self.owner)
             c = (np.arange(size * SS) + 0.5) / SS - self.half
             outside = np.hypot(*np.meshgrid(c, c)) > plate_r + 0.5
-            _wrap_around(self.arrival, self.owner, _front_speed(self.rec))
+            speed_now = _front_speed(self.rec)
+            _wrap_around(self.arrival, self.owner, speed_now)
+            self._set_travel(speed_now)
             self.arrival[outside] = NEVER
             self.owner[outside] = -1
             known = self.arrival < NEVER
@@ -459,18 +466,40 @@ class GrownPlate:
             self.arrival = _blur_known(self.arrival, known, 1.1 * SS / 2).astype(np.float32)
             self.height[known] = heights[self.owner[known]]
             self.height = _blur_known(self.height, known, 2.2 * SS / 2).astype(np.float32)
+        else:
+            self._set_travel(np.zeros((self.rec.shape[0] - 1, 1), np.float32))
+        self.travelled = self.travel(np.minimum(self.arrival, T_END)).astype(np.float32)
         self.nutrient = nut
-        self._area = 0.5 * (self.rec.astype(np.float64) ** 2).sum(axis=2) * (2 * np.pi / rough.shape[1])
+        rec = self.rec.astype(np.float64)
+        self._area = 0.5 * (rec ** 2).sum(axis=2) * (2 * np.pi / rough.shape[1])
+        self._uneven = rec.std(axis=2) / np.maximum(rec.mean(axis=2), 1e-6)
+        del self.rec                               # large, and everything that matters has been taken from it
+
+    def _set_travel(self, speed):
+        """Distance a typical free margin on this plate has crept, as a function of time.
+
+        The profile of a colony depends on the distance to its margin, not on its
+        age: a margin that has nearly stopped still is a thin, wet wedge.  One
+        curve for the whole plate keeps the surface continuous across contacts.
+        """
+        top = np.sort(speed, axis=1)[:, -max(1, speed.shape[1] // 2):].mean(axis=1)
+        self._travel = np.concatenate([[0.0], np.cumsum(np.maximum(top, 0.03) * _REC)])
+
+    def travel(self, t):
+        """Free margin travel (px) up to time ``t`` (h)."""
+        return np.interp(t, np.arange(len(self._travel)) * _REC, self._travel)
+
+    @staticmethod
+    def _at(table, t):
+        """Interpolate a per-record table at time ``t`` (h)."""
+        q = np.clip(t / _REC, 0.0, table.shape[0] - 1.001)
+        k = int(q)
+        return table[k] * (1 - (q - k)) + table[k + 1] * (q - k)
 
     def radii(self, t):
-        """Radius (px) of the circle with each colony's area at time ``t`` (h)."""
-        q = np.clip(t / _REC, 0.0, self.rec.shape[0] - 1.001)
-        k = int(q)
-        area = self._area[k] * (1 - (q - k)) + self._area[k + 1] * (q - k)
-        return np.sqrt(area / np.pi)
+        """Radius (px) of the circle with each colony's area at time ``t``."""
+        return np.sqrt(self._at(self._area, t) / np.pi)
 
-    def fronts(self, t):
-        """Front radii (px) per colony and ray at time ``t`` (h)."""
-        q = np.clip(t / _REC, 0.0, self.rec.shape[0] - 1.001)
-        k = int(q)
-        return self.rec[k] * (1 - (q - k)) + self.rec[k + 1] * (q - k)
+    def unevenness(self, t):
+        """How far each outline is from a circle around the founder cell (0 = circle)."""
+        return self._at(self._uneven, t)
