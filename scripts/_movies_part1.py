@@ -745,66 +745,32 @@ def movie_fucci(seed: int = 0) -> list[np.ndarray]:
 # ── 13. gel_doc ──────────────────────────────────────────────────────────────
 
 def movie_gel_doc(seed: int = 0) -> list[np.ndarray]:
-    """Stationary GelDoc showcase: 10-lane monochrome UV DNA agarose -> PCR -> Western -> Coomassie."""
+    """DNA gel run from the wells -> blot lighting up -> protein gel stained and destained."""
     from virtual_microscope.backends.gel_doc import create_sim
 
     stop_realtime_engine()
-    sim_d1 = create_sim(
-        n_lanes=10, gel_type="dna", experiment="dna_default",
-        migration_progress=0.42, migration_speed=0.028, seed=seed + 1,
+    dna = create_sim(n_lanes=10, experiment="dna_default", migration_progress=0.04, seed=seed + 1)
+    blot = create_sim(n_lanes=8, gel_type="western", experiment="apoptosis", seed=seed)
+    protein = create_sim(
+        n_lanes=8, gel_type="coomassie", experiment="expression", migration_progress=0.80, seed=seed + 2,
     )
-    sim_d2 = create_sim(n_lanes=10, gel_type="dna", experiment="pcr", seed=seed + 3)
-    sim_w1 = create_sim(n_lanes=8, gel_type="western", experiment="apoptosis", seed=seed)
-    sim_c1 = create_sim(n_lanes=8, gel_type="coomassie", experiment="expression", seed=seed + 2)
-    sim_c2 = create_sim(n_lanes=8, gel_type="coomassie", experiment="dose_response", seed=seed + 4)
-
-    n_frames = 96
-    frames: list[np.ndarray] = []
-    for i in range(n_frames):
-        if i < 24:
-            # Lead with crisp 10-lane monochrome UV DNA agarose live electrophoresis
-            if i > 0:
-                sim_d1.step(1.0)
-            fr = to_rgb_gray(snap_mode(sim_d1, mode=0, exposure=52.0, intensity=1.0))
-        elif i < 30:
-            a = smoothstep(24.0, 29.0, float(i))
-            sim_d1.step(1.0)
-            d1_cur = to_rgb_gray(snap_mode(sim_d1, mode=0, exposure=52.0, intensity=1.0))
-            d2_cur = to_rgb_gray(snap_mode(sim_d2, mode=0, exposure=48.0 + 6.0 * a, intensity=1.0))
-            fr = crossfade(d1_cur, d2_cur, a)
-        elif i < 38:
-            # 10-lane PCR UV agarose with gentle exposure integration ramp
-            t = smoothstep(30.0, 37.0, float(i))
-            fr = to_rgb_gray(snap_mode(sim_d2, mode=0, exposure=52.0 + 6.0 * t, intensity=1.0))
-        elif i < 45:
-            a = smoothstep(38.0, 44.0, float(i))
-            d2_cur = to_rgb_gray(snap_mode(sim_d2, mode=0, exposure=58.0, intensity=1.0))
-            w1_cur = to_rgb_gray(snap_mode(sim_w1, mode=0, exposure=10.0 + 14.0 * a, intensity=1.0))
-            fr = crossfade(d2_cur, w1_cur, a)
-        elif i < 64:
-            # Smooth chemiluminescent Western blot exposure ramp (dim -> crisp isoforms)
-            t = smoothstep(45.0, 63.0, float(i))
-            exp_ms = 24.0 + 58.0 * (t ** 1.15)
-            fr = to_rgb_gray(snap_mode(sim_w1, mode=0, exposure=exp_ms, intensity=1.0))
-        elif i < 71:
-            a = smoothstep(64.0, 70.0, float(i))
-            w1_cur = to_rgb_gray(snap_mode(sim_w1, mode=0, exposure=82.0, intensity=1.0))
-            c1_cur = to_rgb_gray(snap_mode(sim_c1, mode=0, exposure=48.0 + 4.0 * a, intensity=1.0))
-            fr = crossfade(w1_cur, c1_cur, a)
-        elif i < 80:
-            t = smoothstep(71.0, 79.0, float(i))
-            fr = to_rgb_gray(snap_mode(sim_c1, mode=0, exposure=48.0 + 6.0 * t, intensity=1.0))
-        elif i < 86:
-            a = smoothstep(80.0, 85.0, float(i))
-            c1_cur = to_rgb_gray(snap_mode(sim_c1, mode=0, exposure=54.0, intensity=1.0))
-            c2_cur = to_rgb_gray(snap_mode(sim_c2, mode=0, exposure=48.0 + 4.0 * a, intensity=1.0))
-            fr = crossfade(c1_cur, c2_cur, a)
-        else:
-            t = smoothstep(86.0, 95.0, float(i))
-            fr = to_rgb_gray(snap_mode(sim_c2, mode=0, exposure=48.0 + 6.0 * t, intensity=1.0))
-        frames.append(fr)
-
-    del sim_w1, sim_d1, sim_d2, sim_c1, sim_c2
+    # (sim, seconds per frame, frames); neighbours overlap by a short cross-fade
+    fade = 5
+    clips = []
+    for sim, dt, n in ((dna, 1.4, 54), (blot, 0.9, 22), (protein, 1.9, 36)):
+        if sim is blot:
+            sim.start_electrophoresis()  # fresh substrate: starts dark
+            sim.step(1.5)
+        shots = []
+        for _ in range(n):
+            shots.append(to_rgb_gray(snap_mode(sim, mode=0, exposure=52.0, intensity=1.0)))
+            sim.step(dt)
+        clips.append(shots)
+    frames = list(clips[0])
+    for shots in clips[1:]:
+        for k in range(fade):
+            frames[k - fade] = crossfade(frames[k - fade], shots[k], (k + 1) / (fade + 1))
+        frames.extend(shots[fade:])
     return frames
 
 

@@ -350,6 +350,10 @@ class Run:
         current (diffusion goes on, sharpness is slowly lost)."""
         s = S_NODES[None, :]
         xy = self.positions(p)
+        # sideways diffusion rounds off the kinks that a bubble leaves
+        for _ in range(4):
+            xy = np.concatenate([xy[:, :1], 0.25 * xy[:, :-2] + 0.5 * xy[:, 1:-1] + 0.25 * xy[:, 2:],
+                                 xy[:, -1:]], axis=1)
         # diffusion never stops; slow enough that a gel stays readable
         t = p + 1.6 * (1.0 - np.exp(-rest / 420.0))
         if self.is_dna:

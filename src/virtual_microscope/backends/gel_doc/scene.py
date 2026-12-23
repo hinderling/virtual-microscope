@@ -106,12 +106,12 @@ class Canvas:
     def droplet(self, body, edge, x, y, r):
         """Buffer drop: returns through ``body`` (film) and ``edge`` (lens rim)."""
         sl, dx, dy = self.window(x, y, 1.9 * r + 3)
-        d = self.blob(dx, dy, r, rough=0.16, stretch=self.rng.uniform(1.0, 1.35))
+        d = self.blob(dx, dy, r, rough=0.11, stretch=self.rng.uniform(1.0, 1.35), lobes=3)
         a = self.rng.uniform(0, 6.28)
-        side = 0.55 + 0.45 * (dx * np.cos(a) + dy * np.sin(a)) / max(r, 1.0)
+        side = 0.35 + 0.75 * (dx * np.cos(a) + dy * np.sin(a)) / max(r, 1.0)
         inside = 1.0 / (1.0 + np.exp(np.clip(d / 0.4, -30, 30)))
         body[sl] += inside
-        edge[sl] += np.clip(side, 0.05, 1.3) * np.exp(-0.5 * ((d + 0.6) / 0.7) ** 2)
+        edge[sl] += np.clip(side, 0.0, 1.3) * np.exp(-0.5 * ((d + 0.7) / 0.8) ** 2)
 
     def fingerprint(self, x, y, r):
         """Faint ridge pattern of a gloveless thumb, patchy."""

@@ -191,17 +191,17 @@ Simulates a homeostatic proliferating & apoptosing epithelial monolayer with 4-c
 
 *Electrophoresis gel (monochrome UV/SYBR DNA agarose, Western blot, or Coomassie SDS-PAGE) — Gel documentation (UV transillumination / chemiluminescence / white-light)*
 
-Simulates a monochrome UV/SYBR agarose DNA gel, chemiluminescent Western blot, and Coomassie SDS-PAGE gel documentation system. Renders crisp multi-lane band patterns with beveled wells, DNA ladders, dynamic-range sample bands, and authentic dark camera grain.
+A gel documentation box with a real-looking gel in it. The default is an agarose DNA gel on a UV transilluminator, seen live while it runs: bands leave ragged wells, separate, smile, bow around air bubbles and slowly diffuse, tracking dye casts a shadow and the stain drains from the bottom. Also a chemiluminescent Western blot whose light comes up and burns out, and a Coomassie SDS-PAGE gel that is run, stained and destained.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/gel_doc_01.png" width="24%"> <img src="gallery/frames/gel_doc_02.png" width="24%"> <img src="gallery/frames/gel_doc_03.png" width="24%"> <img src="gallery/frames/gel_doc_04.png" width="24%"></p>
 
-![static](https://img.shields.io/badge/static-CBCBCC) ![gel-image](https://img.shields.io/badge/gel--image-ADD3FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![gel-image](https://img.shields.io/badge/gel--image-ADD3FF) ![Reset](https://img.shields.io/badge/Reset-DBC8FF)
 
-**Experiment guide:** Capture crisp gel electrophoresis documentation images across monochrome UV/SYBR agarose DNA gels (default), chemiluminescent Western blots, and Coomassie SDS-PAGE protein gels. Measure DNA fragment sizes against the 1 kb Plus ladder, compare band intensities across lanes, inspect live migration with start_electrophoresis()/step(), and adjust camera exposure, focus, or objective zoom.
+**Experiment guide:** The DNA gel opens in the middle of its run and finishes within a minute; press Reset (or call start_electrophoresis()) to load it again and watch it run from the wells. Size unknown fragments against the ladder, lane by lane: the gel smiles, so compare with the nearest ladder lane. Quantify bands by background-corrected volume, and lower the exposure first: white bands are saturated. On a blot, Reset adds fresh substrate; image early, because the strongest bands use it up first. get_ground_truth()['bands'] lists every band with its present position and loaded amount.
 
-**Devices:** Objective — Switches imaging magnification (10x full gel overview, 20x/40x zoomed lane detail)
+**Devices:** Objective — Switches imaging magnification (10x full gel overview, 20x/40x zoomed lane detail) | Reset — Loads the gel again and starts the run from the wells (blot: adds fresh ECL substrate)
 
-**Parameters:** `n_lanes` (Number of gel lanes (default 10 for DNA agarose, 8 for Western/Coomassie)) · `gel_type` (Gel type: 'dna'/'agarose' (default monochrome UV/SYBR), 'western', or 'coomassie') · `experiment` (Preset name ('dna_default', 'pcr', 'restriction_digest', 'cloning', 'rt_pcr', 'apoptosis', 'signaling', 'expression', 'dose_response') or custom dict)
+**Parameters:** `n_lanes` (Number of gel lanes (default 10 for DNA agarose, 8 for Western/Coomassie)) · `gel_type` (Gel type: 'dna'/'agarose' (default monochrome UV/SYBR), 'western', or 'coomassie') · `experiment` (Preset name ('dna_default', 'pcr', 'restriction_digest', 'cloning', 'rt_pcr', 'apoptosis', 'signaling', 'expression', 'dose_response') or custom dict) · `migration_progress` (How far the run has gone at the start, 0.02 to 1 (default 0.42 for DNA, otherwise 1 = finished)) · `migration_speed` (Run progress per second (default 0.014: about 70 s from well to end))
 
 ## histology
 

@@ -51,7 +51,7 @@ def advance_nodes(xy, speed, p, h, half_w, length, warp, noise, bubbles):
                     dx, dy, r = x - bubbles[b, 0], y - bubbles[b, 1], bubbles[b, 2]
                     r2 = max(dx * dx + dy * dy, r * r)
                     if r2 < 90.0 * r * r:
-                        q = 0.75 * r * r / (r2 * r2)
+                        q = 0.65 * r * r / (r2 * r2)
                         m -= q * (dy * dy - dx * dx)
                         side -= 2.0 * q * dx * dy
                 vy = speed[i] * m
