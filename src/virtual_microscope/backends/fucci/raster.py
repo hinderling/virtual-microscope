@@ -14,7 +14,12 @@ from numba import njit
 from virtual_microscope.backends.fucci.mechanics import N_RAY, TAU, ray
 
 
-@njit(cache=True, nogil=True, inline="always")
+def _fast(**options):
+    """Compile for pictures: no zero-division checks, rounding order is free."""
+    return njit(cache=True, nogil=True, fastmath=True, error_model="numpy", **options)
+
+
+@_fast(inline="always")
 def _sample(tile, ppu, x, y):
     """Bilinear look into a periodic tile at the position ``x, y`` (um)."""
     n = tile.shape[0]
@@ -27,13 +32,13 @@ def _sample(tile, ppu, x, y):
             + (tile[j1, i0] * (1.0 - ax) + tile[j1, i1] * ax) * ay)
 
 
-@njit(cache=True, nogil=True, inline="always")
+@_fast(inline="always")
 def _step(t):
     t = min(max(t, 0.0), 1.0)
     return t * t * (3.0 - 2.0 * t)
 
 
-@njit(cache=True, nogil=True)
+@_fast()
 def _images(x, y, r, ox, oy, sc, W, H, w, h, out):
     """Boxes (in pixels) of all periodic images of a disc that touch the field of view."""
     m = 0
@@ -52,7 +57,7 @@ def _images(x, y, r, ox, oy, sc, W, H, w, h, out):
     return m
 
 
-@njit(cache=True, nogil=True)
+@_fast()
 def draw_nuclei(buf, ox, oy, sc, W, H, idx, x, y, ang, nr, amp, soft, grain, ta, tb, share, tex, nucleoli, nz, hole,
                 rim, dome):
     """Add the light of the nuclei: outline, thickness, chromatin grain and nucleoli.
@@ -116,7 +121,7 @@ def draw_nuclei(buf, ox, oy, sc, W, H, idx, x, y, ang, nr, amp, soft, grain, ta,
                     buf[j, i] += amp[k] * edge * val * max(f, 0.05)
 
 
-@njit(cache=True, nogil=True)
+@_fast()
 def draw_chromosomes(buf, ox, oy, sc, W, H, idx, x, y, wx, wy, ang, rn, u, cond, poles, axc, axs, tilt, size, chrom, amp, t,
                      soft, eat):
     """Condensed chromosomes as a crowd of short rods.
@@ -206,8 +211,8 @@ def draw_chromosomes(buf, ox, oy, sc, W, H, idx, x, y, wx, wy, ang, rn, u, cond,
                             buf[j, i] += amp[k] * c
 
 
-@njit(cache=True, nogil=True, inline="always")
-def _outline(u, v, r2, R, e1, e2, lob, wob):
+@_fast(inline="always")
+def _outline(u, v, r2, R, e1, e2, lob):
     """Depth (um) below the outline of a cell body: positive inside."""
     r = math.sqrt(r2)
     if r < 0.5:
@@ -219,10 +224,10 @@ def _outline(u, v, r2, R, e1, e2, lob, wob):
     c5, s5 = c4 * c - s4 * s, c4 * s + s4 * c
     e = e1 * c2 + e2 * s2
     f = lob[0] * c3 + lob[1] * s3 + lob[2] * c4 + lob[3] * s4 + lob[4] * c5 + lob[5] * s5
-    return R * (1.0 + e + 0.5 * e * e + f) - r + wob * min(r / 6.0, 1.0)
+    return R * (1.0 + e + 0.5 * e * e + f) - r
 
 
-@njit(cache=True, nogil=True)
+@_fast()
 def paint_bodies(depth, gap, own, ox, oy, sc, W, H, x, y, R, e1, e2, lob, gain, group, pinch, wob, tile, off, nx, ny, rn, keep):
     """Share the dish out among the cell bodies: every point belongs to the cell it lies deepest in.
 
@@ -232,15 +237,18 @@ def paint_bodies(depth, gap, own, ox, oy, sc, W, H, x, y, R, e1, e2, lob, gain, 
     """
     h, w = depth.shape
     ppu = tile.shape[0] / 64.0
-    first = np.full((h, w), np.float32(-1e3))
-    second = np.full((h, w), np.float32(-1e3))
-    depth[:] = -8.0
+    first = np.zeros((h, w), np.float32)
+    second = np.zeros((h, w), np.float32)
+    depth[:] = 0.0
     own[:] = -1
     img = np.empty((4, 2))
     for k in range(len(x)):
         if R[k] < 0.8:
             continue
-        reach = R[k] * 1.62 + 2.0
+        e = math.hypot(e1[k], e2[k])
+        reach = R[k] * (1.0 + e + 0.5 * e * e + np.abs(lob[k]).sum()) + 2.2 * wob[k]
+        if keep[k] > 0.0:
+            reach = max(reach, math.hypot(nx[k], ny[k]) + 1.3 * rn[k])
         for m in range(_images(x[k], y[k], reach, ox, oy, sc, W, H, w, h, img)):
             cx, cy = img[m, 0], img[m, 1]
             x0, x1 = max(0, int((cx - reach) * sc)), min(w, int((cx + reach) * sc) + 2)
@@ -252,16 +260,17 @@ def paint_bodies(depth, gap, own, ox, oy, sc, W, H, x, y, R, e1, e2, lob, gain, 
                     r2 = u * u + v * v
                     if r2 > reach * reach:
                         continue
-                    n = _sample(tile, ppu, u + off[k, 0], v + off[k, 1]) * wob[k] if wob[k] > 0.02 else 0.0
-                    d = _outline(u, v, r2, R[k], e1[k], e2[k], lob[k], n)
-                    if d < -9.0:
-                        continue
+                    d = _outline(u, v, r2, R[k], e1[k], e2[k], lob[k])
                     q2 = ((u - nx[k]) ** 2 + (v - ny[k]) ** 2) / (rn[k] * rn[k])
                     if q2 < 3.2:
                         d += keep[k] * 7.0 * (1.0 - q2 / 3.2) ** 2
-                    if d < -4.0:
+                    # Unevenness of the border; deep inside nobody else has a claim
+                    near = min((math.sqrt(r2) / R[k] - 0.40) * 4.0, 1.0)
+                    if near > 0.0 and d > -2.5 * wob[k]:
+                        d += near * wob[k] * _sample(tile, ppu, u + off[k, 0], v + off[k, 1])
+                    if d <= 0.0:
                         continue
-                    s = d * gain[k] if d > 0.0 else d
+                    s = d * gain[k]
                     if s > first[j, i]:
                         o = own[j, i]
                         if o >= 0 and group[o] == group[k]:
@@ -272,8 +281,7 @@ def paint_bodies(depth, gap, own, ox, oy, sc, W, H, x, y, R, e1, e2, lob, gain, 
                         depth[j, i] = d
                         own[j, i] = k
                     else:
-                        o = own[j, i]
-                        if group[o] == group[k]:
+                        if group[own[j, i]] == group[k]:
                             s -= (1.0 - pinch[k]) * 40.0
                         if s > second[j, i]:
                             second[j, i] = s
@@ -283,7 +291,7 @@ def paint_bodies(depth, gap, own, ox, oy, sc, W, H, x, y, R, e1, e2, lob, gain, 
             gap[j, i] = (first[j, i] - max(second[j, i], 0.0)) / (1.0 + gain[o]) if o >= 0 else 0.0
 
 
-@njit(cache=True, nogil=True)
+@_fast()
 def fill_round(buf, ox, oy, sc, W, H, idx, x, y, R, sep, axc, axs, e1, e2, lob, amp, soft):
     """Light from the whole body of rounded cells (their nuclear envelope has gone)."""
     h, w = buf.shape
@@ -305,7 +313,7 @@ def fill_round(buf, ox, oy, sc, W, H, idx, x, y, R, sep, axc, axs, e1, e2, lob, 
                     best = -1e3
                     for s in (-1.0, 1.0):
                         a, b = u - s * sep[k] * axc[k], v - s * sep[k] * axs[k]
-                        best = max(best, _outline(a, b, a * a + b * b, R[k], e1[k], e2[k], lob[k], 0.0))
+                        best = max(best, _outline(a, b, a * a + b * b, R[k], e1[k], e2[k], lob[k]))
                         if sep[k] <= 0.0:
                             break
                     if best <= -sf:
@@ -314,7 +322,7 @@ def fill_round(buf, ox, oy, sc, W, H, idx, x, y, R, sep, axc, axs, e1, e2, lob, 
                     buf[j, i] += amp[k] * _step(0.5 + 0.5 * best / sf) * (0.30 + 0.70 * math.sqrt(1.0 - (1.0 - t) ** 2))
 
 
-@njit(cache=True, nogil=True)
+@_fast()
 def draw_balls(buf, ox, oy, sc, W, H, x, y, r, amp, soft, stretch, turn, hollow):
     """Smooth dense bodies (chromatin of dead cells, specks).  Out of focus they turn into rings."""
     h, w = buf.shape
@@ -346,7 +354,7 @@ def draw_balls(buf, ox, oy, sc, W, H, x, y, r, amp, soft, stretch, turn, hollow)
                         buf[j, i] += level * e * shape
 
 
-@njit(cache=True, nogil=True)
+@_fast()
 def expose(sig, light, floor, shot, read, pool, start, out):
     """Camera: uneven light, stray light, photon noise and read noise, 8 bits."""
     h, w = sig.shape
@@ -358,7 +366,7 @@ def expose(sig, light, floor, shot, read, pool, start, out):
             out[j, i] = 0 if v < 0.0 else 255 if v > 254.5 else int(v + 0.5)
 
 
-@njit(cache=True, nogil=True)
+@_fast()
 def cell_optics(opd, glow, depth, gap, own, ox, oy, sc, W, H, x, y, R, rnd, nx, ny, rn, off, tone, clouds, organelles, wobble):
     """Optical thickness of the sheet (``opd``) and refraction by rounded cells (``glow``).
 
@@ -384,8 +392,8 @@ def cell_optics(opd, glow, depth, gap, own, ox, oy, sc, W, H, x, y, R, rnd, nx, 
             su, sv = u + off[k, 0], v + off[k, 1]
             a = _sample(clouds, ppu, su, sv)
             b = _sample(organelles, ppu, sv + 17.0, su + 5.0)
-            f = _sample(wobble, ppw, su + 31.0, sv + 11.0)
             r = rnd[k]
+            f = _sample(wobble, ppw, su + 31.0, sv + 11.0) if r > 0.0 or gap[j, i] < 4.0 else 0.0
             free = 1.0 - 0.75 * math.exp(-d / 0.9)
             seam = min(max(0.42 + 0.38 * f, 0.0), 1.0)
             seam += (1.0 - seam) * r
@@ -410,7 +418,7 @@ def cell_optics(opd, glow, depth, gap, own, ox, oy, sc, W, H, x, y, R, rnd, nx, 
             opd[j, i] = t
 
 
-@njit(cache=True, nogil=True)
+@_fast()
 def nucleus_optics(opd, ox, oy, sc, W, H, idx, x, y, ang, nr, amp, soft, ta, ppu, tex, nucleoli, nz):
     """Nuclei in transmitted light: paler than the cytoplasm, a fine dark envelope, dark nucleoli."""
     h, w = opd.shape
@@ -419,9 +427,9 @@ def nucleus_optics(opd, ox, oy, sc, W, H, idx, x, y, ang, nr, amp, soft, ta, ppu
         k = idx[q]
         if amp[k] <= 1e-3:
             continue
-        rmax, rbar = 0.0, 0.0
+        rmax, rmin, rbar = 0.0, 1e9, 0.0
         for a in range(N_RAY):
-            rmax = max(rmax, nr[k, a])
+            rmax, rmin = max(rmax, nr[k, a]), min(rmin, nr[k, a])
             rbar += nr[k, a] / N_RAY
         sf = 0.35 + 1.2 * soft[k]
         reach = rmax * 1.02 + 2.0 * sf
@@ -438,7 +446,10 @@ def nucleus_optics(opd, ox, oy, sc, W, H, idx, x, y, ang, nr, amp, soft, ta, ppu
                     if r2 > reach * reach:
                         continue
                     a, b = ca * u + sa * v, -sa * u + ca * v
-                    d = ray(nr, k, math.atan2(b, a)) - math.sqrt(r2)
+                    r = math.sqrt(r2)
+                    d = rmin - r
+                    if d < 2.4 * sf:                      # close to the envelope its true shape matters
+                        d = ray(nr, k, math.atan2(b, a)) - r
                     if d <= -2.0 * sf:
                         continue
                     c = _sample(ta, ppu, a + tex[k, 0], b + tex[k, 1])
@@ -457,7 +468,7 @@ def nucleus_optics(opd, ox, oy, sc, W, H, idx, x, y, ang, nr, amp, soft, ta, ppu
                     opd[j, i] += amp[k] * f
 
 
-@njit(cache=True, nogil=True)
+@_fast()
 def draw_strand(buf, ox, oy, sc, W, H, px, py, pz, amp, width, blur, focus):
     """A fibre lying in the dish: the closest point of a polyline decides."""
     h, w = buf.shape
