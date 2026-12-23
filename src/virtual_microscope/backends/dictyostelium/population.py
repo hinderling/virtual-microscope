@@ -471,7 +471,7 @@ class Population:
                 self._guide_slug(a, idx, h)
                 in_mound[idx] = 1.0
                 in_slug[idx] = min(1.0, a.time / 6.0)
-                coat[idx] = 1.0
+                coat[idx] = self._drawn_in[idx]
         C[:, am.C_AGG] += (in_mound - C[:, am.C_AGG]) * ease
         C[:, am.C_SLUG] += (in_slug - C[:, am.C_SLUG]) * ease
         C[:, am.C_COAT] += (coat - C[:, am.C_COAT]) * (1.0 - np.exp(-h * 0.35))
@@ -659,7 +659,6 @@ class Population:
         body = self._slug_width(a, q)
         # What has not been drawn into the slug yet still sits in the mound
         waiting = _smooth(-want / max(0.18 * a.length, 1.0))
-        self._drawn_in[idx] = 1.0 - settling
         a.left += (float(np.mean(_smooth(-want / max(0.09 * a.length, 1.0)))) - a.left) * (1.0 - np.exp(-h * 0.8))
         f = max(a.left, 0.02) ** (1 / 3)
         rest_r = a.radius * f
@@ -679,6 +678,9 @@ class Population:
         C[idx, am.C_TY] = py + tx * u + ty * lag
         C[idx, am.C_TZ] = np.maximum(z, 2.4)
         C[idx, am.C_MX], C[idx, am.C_MY] = tx, ty
+        # part of the tissue is who has reached its place; the others still crawl up to it
+        away = np.hypot(C[idx, am.C_TX] - C[idx, am.C_CX], C[idx, am.C_TY] - C[idx, am.C_CY])
+        self._drawn_in[idx] = (1.0 - _smooth((away - 5.0) / 7.0)) * (1.0 - settling)
 
         # The rear loses cells; they stay behind on the trail and live on
         p = h * np.where(q > 0.86, 1 / 70.0, 1 / 1500.0) * min(1.0, a.time / 30.0)

@@ -512,12 +512,12 @@ def _dicty_composite(gfp_gray: np.ndarray, camp_gray: np.ndarray) -> np.ndarray:
 
 
 def movie_dictyostelium(seed: int = 0) -> list[np.ndarray]:
-    """cAMP waves sweep the lawn (10x) -> streams form (10x dark-field) -> 20x mound."""
+    """cAMP waves sweep the lawn (10x) -> streams form (10x dark-field) -> 20x mound turns into a slug."""
     from virtual_microscope.backends.dictyostelium import create_sim
     from virtual_microscope.backends.dictyostelium.showcase import largest_mound_offset
 
     stop_realtime_engine()
-    sim = create_sim(seed=seed)
+    sim = create_sim(seed=seed + 42)      # a sample with its biggest mound near the middle
     sim.auto_step = False
     sim.step(dt=2.0)
 
@@ -548,8 +548,8 @@ def movie_dictyostelium(seed: int = 0) -> list[np.ndarray]:
     frames: list[np.ndarray] = []
     for i in range(108):
         if i > 0:
-            sim.step(dt=0.35 if i < 40 else 0.8 if i < 78 else 0.45)
-        to_df, to_20x = smoothstep(32, 40, i), smoothstep(72, 80, i)
+            sim.step(dt=0.45 if i < 28 else 1.15 if i < 62 else 1.85)
+        to_df, to_20x = smoothstep(22, 28, i), smoothstep(56, 62, i)
         if to_20x > 0.0:
             near = close_up()
             frames.append(near if to_20x >= 1.0 else crossfade(overview(), near, to_20x))

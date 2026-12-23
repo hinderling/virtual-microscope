@@ -5,8 +5,8 @@ BACKEND_INFO = {
         "A lawn of starving Dictyostelium discoideum amoebae that aggregates while you watch. "
         "Every cell is simulated: it crawls with splitting pseudopods, deforms and climbs over its "
         "neighbours, relays cAMP pulses and follows them. Waves, branching head-to-tail streams, "
-        "rotating mounds and migrating slugs emerge from that, and fresh amoebae wander in "
-        "afterwards. bPAC optogenetics (SLM) and temperature control."
+        "rotating mounds and migrating slugs that leave a slime trail emerge from that, and fresh "
+        "amoebae wander in afterwards. bPAC optogenetics (SLM) and temperature control."
     ),
     "channels": ["dark-field", "GFP", "cAMP-reporter"],
     "continuous": True,
@@ -18,13 +18,14 @@ BACKEND_INFO = {
         "Start at 10x in the cAMP-reporter channel: within seconds, waves of cAMP spread from "
         "pacemaker cells, and cells round up briefly as a wave hits them. Switch to dark-field: "
         "after about 20 s the amoebae line up head-to-tail in branching streams, after about 40 s "
-        "they pile up in rotating mounds, and from about 80 s on mounds stretch into slugs that "
-        "crawl away. Zoom to 40x on the open lawn to see pseudopods split, contractile vacuoles "
+        "they pile up in rotating mounds, and from about 80 s on most mounds grow a tip and stretch "
+        "into slugs that crawl away, while a few stay where they are. Zoom to 40x on the open lawn to see pseudopods split, contractile vacuoles "
         "fill and empty, and vesicles jostle. Things to try: segment and track single cells before "
         "they stream (sim.get_label_image() returns the true instance mask of the current view); "
         "measure wave speed and period in the cAMP channel; project a spot onto the SLM "
         "(core.setSLMImage + core.displaySLMImage) to make the lit cells release cAMP and create an "
-        "aggregation centre of your own; compare Temperature settings (22°C is optimal); trigger "
+        "aggregation centre of your own; compare slug size and speed; compare Temperature settings "
+        "(22°C is optimal); trigger "
         "Reset (core.setState('Reset', 1)) for a fresh lawn. Time is strongly compressed: a real "
         "aggregation takes 6-10 hours, with a wave every ~6 minutes."
     ),
