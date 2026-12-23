@@ -2,9 +2,9 @@
 
 `WellPlateBridge` mounts any compatible microscopy backend (25 backends, listed by `list_wellplate_backends()`) onto a physical multi-well plate or chambered coverslip. Every well runs as an independent biological simulation with its own deterministic seed, optional condition overrides (drugs, densities, mutants), a continuous multi-FOV arena, and physical well walls.
 
-![Multi-well plate geometry, lazy WellPlateBridge execution, and 2x2 live/dead viability dose-response screen](wellplates/plate_abstract.png)
+![Multi-well plate geometry, lazy WellPlateBridge execution, and 2x2 live/dead dose-response screen of tumour spheroids](wellplates/plate_abstract.png)
 
-*Left: `PlateSpec` physical layouts (96-well SBS, 384-well via PyLabRobot or `useq`, and Ibidi chambered slides). Right: 2x2 live/dead viability dose-response screen (Calcein-AM live green and PI dead red) imaged across wells A1 to B2 while the remaining 92 unobserved wells use 0% CPU.*
+*Left: `PlateSpec` physical layouts (96-well SBS, 384-well via PyLabRobot or `useq`, and Ibidi chambered slides). Right: 2x2 live/dead dose-response screen of tumour spheroids (Calcein-AM live green, PI dead red) imaged across wells A1 to B2 while the remaining 92 unobserved wells use 0% CPU.*
 
 ---
 

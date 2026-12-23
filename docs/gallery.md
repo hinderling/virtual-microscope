@@ -333,21 +333,21 @@ Living leaf of the waterweed Elodea, two cell layers thick, as on the classic cl
 
 *96-well microplate (absorbance / fluorescence) — Plate reader heatmap + plate photography*
 
-Simulates a microplate reader with a camera. Two channels give one absorbance or fluorescence value per well; the photo channel shows the 96-well plate itself while the assay runs. A dispenser adds reagent column by column, colour streaks through the wells and develops to the endpoint: MTT crystals dissolve into purple, an ELISA turns blue and then yellow under the stop solution, Bradford reagent goes from brown to blue, kinase and luminescence plates start to glow. Menisci, bubbles, lint, pen marks and pipetting errors differ from plate to plate.
+Simulates a microplate reader with a camera. Two channels give one absorbance or fluorescence value per well; the photo channel shows the 96-well plate itself while the assay runs: reagent is dispensed column by column, colour streaks through the wells and develops to the endpoint. Channels vary by assay preset (viability, ELISA, Bradford, etc.).
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/plate_reader_01.png" width="24%"> <img src="gallery/frames/plate_reader_02.png" width="24%"> <img src="gallery/frames/plate_reader_03.png" width="24%"> <img src="gallery/frames/plate_reader_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![primary](https://img.shields.io/badge/primary-ADD3FF) ![reference](https://img.shields.io/badge/reference-ADD3FF) ![photo](https://img.shields.io/badge/photo-ADD3FF) ![Channel](https://img.shields.io/badge/Channel-DBC8FF) ![Assay](https://img.shields.io/badge/Assay-DBC8FF)
 
-**Experiment guide:** Choose an assay preset (viability, ELISA, Bradford, kinase, luminescence). It sets the wavelengths, the dyes and the dose–response curves. Watch the photo channel: the assay runs by itself and is finished after about 45 s. Then:
+**Experiment guide:** Choose an assay preset (viability, ELISA, Bradford, kinase, luminescence). It sets the wavelengths, the dyes and the dose-response curves. Watch the photo channel: the assay runs by itself and is finished after about 45 s. Then:
   - take a reading (primary minus reference) and fit IC50 and Z' from the 8x12 image;
   - find the 96 wells in the photo, measure their colour and compare it with the reading;
   - take readings while the colour develops and see when the curve is good enough;
   - look for outliers: the photo shows why a well is off (missed by the pipette, too little volume, lint and bubbles).
 
-**Devices:** Assay — Run: normal speed; Fast-forward: 8 times faster; Restart: play the assay again from the first drop; Endpoint: skip to the finished plate.
+**Devices:** Assay — Run: normal speed; Fast-forward: 8 times faster; Restart: play the assay again from the first drop; Endpoint: skip to the finished plate
 
-**Parameters:** `assay_type` (Assay preset: 'viability', 'elisa', 'bradford', 'kinase', 'fluorescence' (CellTiter-Glo luminescence) (default 'viability')) · `kinetic` (True: the assay develops after opening (default in `setup_plate_reader`); False: the plate is finished and readings are the endpoint (default in `create_sim`))
+**Parameters:** `assay_type` (Assay preset: 'viability', 'elisa', 'bradford', 'kinase', 'fluorescence' (CellTiter-Glo luminescence) (default 'viability')) · `kinetic` (True: the assay develops after opening (default in setup_plate_reader); False: the plate is finished and readings are the endpoint (default in create_sim))
 
 ## pollen_tube
 
@@ -420,7 +420,7 @@ Living three-dimensional tumour spheroid: cells divide in the oxygenated rim, cr
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![brightfield](https://img.shields.io/badge/brightfield-ADD3FF) ![Calcein-AM](https://img.shields.io/badge/Calcein--AM-ADD3FF) ![propidium-iodide](https://img.shields.io/badge/propidium--iodide-ADD3FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![Reset](https://img.shields.io/badge/Reset-DBC8FF) ![RotationStage](https://img.shields.io/badge/RotationStage-DBC8FF) ![LightSheetY](https://img.shields.io/badge/LightSheetY-DBC8FF) ![LightSheetTiltX](https://img.shields.io/badge/LightSheetTiltX-DBC8FF) ![LightSheetTiltY](https://img.shields.io/badge/LightSheetTiltY-DBC8FF)
 
-**Experiment guide:** View a cross-section of a multicellular tumour spheroid with a necrotic core, quiescent rim, and proliferating outer shell. Calcein-AM labels live cells green; propidium iodide labels dead cells red. Track spheroid growth and viability gradients over time. Useful for training spheroid segmentation and viability analysis.
+**Experiment guide:** Focus through the ball from its lower cap (z about -75 um) to the equator (z = 0): the cap is a crisp carpet of living cells, the equator a green ring around a dark core, and the image fades and blurs with depth because the light has to cross more tissue. Calcein-AM labels living cells, propidium iodide the condensed nuclei of dead ones. Watch the rim at 40x: cells round up, line up their chromosomes and divide within a minute, while dying cells bleb and drop off. Add a drug with sim.apply_drug('doxorubicin') (red by itself, reaches only the outer cells), 'cisplatin' (hits dividing cells) or 'staurosporine' (kills all layers) and measure how the live rim shrinks. Useful for spheroid and cell segmentation, viability gradients and z-stack analysis; sim.get_ground_truth(), sim.get_section_labels() and sim.get_z_profile() give the true answer.
 
 **Parameters:** `radius` (Spheroid radius in pixels (default 80)) · `n_cells` (Total number of cells (default 2000)) · `necrotic_fraction` (Fraction of necrotic core (default 0.45))
 

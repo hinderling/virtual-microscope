@@ -53,7 +53,7 @@ volvox_dic = rig.snap_channel("DIC")
 
 ## Additional Examples
 
-Each figure below shows the same specimen state rendered through `MicroscopeRig.from_preset("inverted_widefield")` across **Brightfield**, **Phase**, **DIC**, **Darkfield**, and a **Fluorescence** composite.
+*(Figures: `python scripts/generate_optics_figures.py`.)* Each figure below shows the same specimen state rendered through `MicroscopeRig.from_preset("inverted_widefield")` across **Brightfield**, **Phase**, **DIC**, **Darkfield**, and a **Fluorescence** composite.
 
 ### Wound Healing (MDCK Monolayer — DAPI + E-cadherin)
 
