@@ -254,7 +254,7 @@ class OrganoidSim(SimBase):
         e1 -= nrm * (e1 * nrm).sum(1, keepdims=True)
         e1 /= np.sqrt((e1 * e1).sum(1, keepdims=True)) + 1e-9
         fr = np.stack([nrm, e1, np.cross(nrm, e1)], 1)
-        cen = s["pos"][live] + nrm * s["sn"][live, None] + s["axm"][live] * (1.6 * split * plate)[:, None]
+        cen = s["pos"][live] + nrm * s["sn"][live, None] + s["axm"][live] * (0.6 * half * plate + 1.6 * split * plate)[:, None]
         cond = np.where(busy, smooth01(mit / 4.0) * (1.0 - smooth01((mit - ts.T_CUT + 3.0) / (ts.T_END - ts.T_CUT))), 0.0)
         content = np.clip(s["clk"][live], 0, 1)
         amp = (0.72 + 0.30 * rnd[:, 11]) * (1.0 + 0.18 * content) * (1.0 - 0.22 * s["pan"][live])
@@ -284,7 +284,7 @@ class OrganoidSim(SimBase):
                 # the pieces start as one nucleus: only the first carries the light until they part
                 share = 1.0 if part == 0 else burst[:, 0]
                 parts.append((q["pos"][dead] + away * burst * 0.52 * q["rad"][dead, None], frd,
-                              np.maximum(q["nuc"][dead] * size, 0.35), (0.9 + 1.0 * shrink) * fade * share,
+                              np.maximum(q["nuc"][dead] * size, 0.35), (0.9 + 1.7 * shrink) * fade * share,
                               shrink, np.resize(q["rnd"][dead], (len(dead), 8))))
         n2 = sum(len(p[0]) for p in parts)
         out = {

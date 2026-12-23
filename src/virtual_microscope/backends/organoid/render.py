@@ -285,7 +285,7 @@ def shade_junctions(img, wx, wy, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn,
                 g *= min(1.0, 1.4 * min(mass[i], mass[k]) + 0.1)
                 val = max(val, g * 0.42 / math.sqrt(sig2 + 0.02) * math.exp(-0.5 * e * e / sig2))
             solid = _s01(w0[r, c] / 0.3)
-            val *= _s01(0.5 + u / 1.0) * _s01(0.5 + v / 1.0)
+            val *= _s01(0.2 + u / 1.6) * _s01(0.35 + v / 1.4)
             # weak cortical signal at the free surfaces, patchy cytoplasm, dark nucleus
             nz2 = nrm[i, 2] ** 2
             sl = 0.45 ** 2 + sz * sz * nz2
@@ -374,7 +374,9 @@ def shade_wall(opd, dark, wx, wy, id1, id2, sa, sb, w0, pos, nrm, d, h, mass, sn
             # brush border: a dense fringe lining the lumen
             brush = math.exp(-0.5 * ((uu - 0.4) / (0.55 + 0.3 * depth * abs(nrm[i, 2]))) ** 2)
             opd[r, c] += p * inside
-            skin = math.exp(-0.5 * (vv / (0.6 + 0.3 * depth * abs(nrm[i, 2]))) ** 2)     # basal membrane
+            # basal surface: patchy, because the membrane is wrinkled and matrix sticks to it
+            skin = math.exp(-0.5 * (vv / (0.7 + 0.3 * depth * abs(nrm[i, 2]))) ** 2)
+            skin *= 0.25 + 1.5 * _tile(tile_b, x * 0.55 + 0.4 * z, y * 0.55)
             dark[r, c] += a0 * inside + ((0.15 + 0.10 * tex) * brush + 0.13 * skin) * (0.5 + 0.5 * inside) * solid
 
 
@@ -412,8 +414,8 @@ def draw_granules(opd, dark, n, pos, nrm, h, sn, d, pan, rnd, wob, t1, t2, x0, y
             for r in range(max(0, int(cy) - m), min(hh, int(cy) + m + 2)):
                 for c in range(max(0, int(cx) - m), min(ww, int(cx) + m + 2)):
                     w = amp * _gauss(0.5 * ((r - cy) ** 2 + (c - cx) ** 2) / (sg * ppu) ** 2)
-                    opd[r, c] += 0.55 * w
-                    dark[r, c] += 0.16 * w
+                    opd[r, c] += 0.95 * w
+                    dark[r, c] += 0.24 * w
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -458,7 +460,7 @@ def draw_nuclei(img, m, cen, fr, ax, amp, cond, rnd, wob, x0, y0, z, ppu, sz, vo
         k1 = 1.0 * (rnd[i, 4] - 0.5) + 0.05 * wob[i, 1]
         k2 = 1.0 * (rnd[i, 5] - 0.5) + 0.05 * wob[i, 2]
         k3 = 0.9 * (rnd[i, 6] - 0.5) + 0.05 * wob[i, 3]
-        k4 = 1.1 * (rnd[i, 7] - 0.5)
+        k4 = 0.7 * (rnd[i, 7] - 0.5)
         lump = 0.30 * cond[i]
         g = 1.7 / sz
         zq = max(-ez, min(ez, zf))
@@ -660,7 +662,7 @@ def _band(rng, shape, sigma):
     for a, s in enumerate(shape):
         k = np.fft.rfftfreq(s) if a == len(shape) - 1 else np.fft.fftfreq(s)
         k2 = k2 + (k ** 2).reshape([-1 if b == a else 1 for b in range(len(shape))])
-    x = np.fft.irfftn(f * np.exp(-2.0 * (math.pi * sigma) ** 2 * k2), shape)
+    x = np.fft.irfftn(f * np.exp(-2.0 * (math.pi * sigma) ** 2 * k2), shape, axes=tuple(range(len(shape))))
     return (x - x.mean()) / x.std()
 
 
@@ -683,7 +685,7 @@ def chromatin_volume(rng) -> np.ndarray:
     for a in range(3):
         k = np.fft.rfftfreq(N3) if a == 2 else np.fft.fftfreq(N3)
         k2 = k2 + (k ** 2).reshape([-1 if b == a else 1 for b in range(3)])
-    f = np.fft.irfftn(g * np.exp(-2.0 * (math.pi * 1.15) ** 2 * k2), s)
+    f = np.fft.irfftn(g * np.exp(-2.0 * (math.pi * 1.15) ** 2 * k2), s, axes=(0, 1, 2))
     f /= np.percentile(f, 99.7)
     x = 0.86 + x + 0.95 * np.clip(f, 0, 1.3)
     return np.clip(x / x.mean(), 0.35, 2.4).astype(np.float32)

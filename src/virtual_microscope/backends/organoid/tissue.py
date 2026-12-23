@@ -56,7 +56,7 @@ MAX_BODIES = 420
 MAX_CRYPTS = 8
 
 FLOATS = {                    # per-cell state: name -> number of components
-    "pos": 3, "nrm": 3, "act": 3, "axm": 3, "rnd": 12, "wob": 6,
+    "pos": 3, "nrm": 3, "act": 3, "axm": 3, "rnd": 12, "wob": 6, "pul": 6,
     "d": 1, "area": 1, "h": 1, "mass": 1, "c": 1, "tipz": 1, "pan": 1, "gob": 1,
     "clk": 1, "spd": 1, "mit": 1, "die": 1, "sn": 1,
 }
@@ -396,7 +396,7 @@ def shell_volume(n, pos, nrm, area, mass, org, no, cen, vol, surf):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def live_cells(n, dt, tf, pos, act, rnd, wob, kick, h, mass, c, tipz, pan, gob, clk, spd,
+def live_cells(n, dt, tf, pos, act, rnd, wob, pul, kick, h, mass, c, tipz, pan, gob, clk, spd,
                mit, die, sn, org, nb, nnb, dpref, hpref, stretch, swell, wall, width,
                ncr, cr_tip, cr_zone, cr_mat, cr_org):
     """Fate from the position along the crypt, cycle and nuclear movements of all cells."""
@@ -438,7 +438,9 @@ def live_cells(n, dt, tf, pos, act, rnd, wob, kick, h, mass, c, tipz, pan, gob, 
         for a in range(3):
             act[i, a] = act[i, a] * qa + qb * kick[i, a] * math.sqrt(tf)
         for a in range(6):
-            wob[i, a] = wob[i, a] * wa + wb * kick[i, 3 + a]
+            # the cell follows a random pull with a delay, so that nothing ever twitches
+            pul[i, a] = pul[i, a] * wa + wb * kick[i, 3 + a]
+            wob[i, a] += dt / 5.0 * (pul[i, a] - wob[i, a])
         # nuclei: basal in interphase, rising to the lumen side before division
         room = max(0.5 * h[i] - 3.6, 0.5)
         lvl = 0.62 - 1.15 * rnd[i, 4] * (0.35 + 0.65 * c[i]) + 0.10 * wob[i, 0]
@@ -562,9 +564,10 @@ def move_bodies(nb_, dt, bpos, bvel, brad, bage, bout, bmass, borg, kick, n, pos
         size = 1.0 / (0.6 + 0.25 * brad[b])
         for a in range(3):
             bvel[b, a] = bvel[b, a] * qa + qb * 0.34 * size * kick[b, a]
-        f[b, 2] -= 0.05 * bout[b]                      # gravity: dead cells sink to the bottom
+        f[b, 2] -= 0.05 * bout[b]                      # gravity: dead cells sink ...
+        # ... while mucus threads contract and gather them in a clump in the middle of the lumen
         for a in range(3):
-            f[b, a] += bvel[b, a] * bout[b] + 0.0009 * (cen[borg[b], a] - bpos[b, a])
+            f[b, a] += bvel[b, a] * bout[b] + 0.0032 * bout[b] * (cen[borg[b], a] - bpos[b, a])
         v = math.sqrt(f[b, 0] ** 2 + f[b, 1] ** 2 + f[b, 2] ** 2)
         g = dt / (1.0 + v / 3.0)
         for a in range(3):
@@ -719,7 +722,8 @@ class Organoids:
         self.body = np.zeros(no)              # body radius without swelling
         self.amp = np.zeros((no, 18))
         self.amp0 = np.zeros((no, 18))
-        self.lump = np.zeros((no, 12))
+        self.lump = np.zeros((no, 12))        # slow undulation of the body and what drives it
+        self.wave = np.zeros((no, 12))
         self.swell = np.zeros(no)             # stretch of the body by the lumen pressure ...
         self.infl = np.zeros(no)              # ... spontaneous part: slow inflation ...
         self.leak = np.zeros(no)              # ... and sudden release
@@ -732,7 +736,7 @@ class Organoids:
         k = MAX_CRYPTS * no
         self.ncr = 0
         self.cr = {"dir": np.zeros((k, 3)), "bend": np.zeros((k, 3)), "dev": np.zeros((k, 3)),
-                   "sway": np.zeros((k, 3)), "len": np.zeros(k), "goal": np.zeros(k), "rad": np.zeros(k),
+                   "sway": np.zeros((k, 3)), "pull": np.zeros((k, 3)), "len": np.zeros(k), "goal": np.zeros(k), "rad": np.zeros(k),
                    "mat": np.zeros(k), "spd": np.ones(k), "feed": np.zeros(k), "var": np.zeros((k, N_NODE)), "zone": np.zeros(k)}
         self.cr_org = np.full(k, -1, np.int64)
         self.cr_par = np.full(k, -1, np.int64)
@@ -782,7 +786,7 @@ class Organoids:
         v = np.cross(u, rng.normal(0, 1, 3))
         v[2] *= 0.6                                       # mostly bends within the focal plane
         c["bend"][k] = v / np.sqrt((v * v).sum()) * rng.uniform(0.001, 0.011)
-        c["dev"][k] = c["sway"][k] = 0.0
+        c["dev"][k] = c["sway"][k] = c["pull"][k] = 0.0
         c["len"][k], c["goal"][k], c["mat"][k] = length, goal, mat
         c["rad"][k] = min(CRYPT_RADIUS, 0.62 * self.rad0[o]) * rng.uniform(0.90, 1.22)
         c["spd"][k] = rng.uniform(0.7, 1.35)
@@ -864,7 +868,7 @@ class Organoids:
         f["pos"][s] = p[:m]
         f["nrm"][s] = self._surface(p, o)[1][:m]
         f["rnd"][s] = rng.random((m, 12))
-        f["wob"][s] = rng.normal(0, 1, (m, 6))
+        f["wob"][s] = f["pul"][s] = rng.normal(0, 1, (m, 6))
         f["d"][s] = w[:m]
         f["area"][s] = HEX * w[:m] ** 2
         f["h"][s] = self.wall
@@ -995,7 +999,7 @@ class Organoids:
     def _fate(self, dt: float, tf: float = 1.0, cycle: bool = True) -> None:
         f, c = self.f, self.cr
         clk = f["clk"] if cycle else f["clk"].copy()
-        live_cells(self.n, dt, tf, f["pos"], f["act"], f["rnd"], f["wob"], self.kick, f["h"], f["mass"], f["c"],
+        live_cells(self.n, dt, tf, f["pos"], f["act"], f["rnd"], f["wob"], f["pul"], self.kick, f["h"], f["mass"], f["c"],
                    f["tipz"], f["pan"], f["gob"], clk, f["spd"], f["mit"], f["die"], f["sn"], self.i["org"],
                    self.nb, self.nnb, self.dpref, self.hpref, self.stretch, self.swell, self.wall, self.width,
                    self.ncr, self.tip, c["zone"], c["mat"], self.cr_org)
@@ -1054,12 +1058,14 @@ class Organoids:
             free = float(loose[own].mean()) if own.any() else 1.0
             c["feed"][m] += dt * (np.clip((1.22 - free) / 0.2, 0.0, 1.0) - c["feed"][m]) / 5.0
         left = np.clip(1.0 - c["len"][:k] / np.maximum(c["goal"][:k], 1.0), 0.0, 1.0)
-        c["len"][:k] += dt * tf * 0.55 * c["feed"][:k] * np.sqrt(left) * c["mat"][:k] * c["spd"][:k]
+        c["len"][:k] += dt * tf * 0.75 * c["feed"][:k] * np.sqrt(left) * c["mat"][:k] * c["spd"][:k]
         q = math.exp(-dt / 45.0)
-        c["sway"][:k] = q * c["sway"][:k] + math.sqrt(1 - q * q) * 3.0 * rng.normal(0, 1, (k, 3))
+        c["pull"][:k] = q * c["pull"][:k] + math.sqrt(1 - q * q) * 3.2 * rng.normal(0, 1, (k, 3))
+        c["sway"][:k] += dt / 9.0 * (c["pull"][:k] - c["sway"][:k])
         # the wall of the body undulates; it wrinkles when the lumen has lost volume
         q = math.exp(-dt / 60.0)
-        self.lump[:no] = q * self.lump[:no] + math.sqrt(1 - q * q) * rng.normal(0, 1, (no, 12))
+        self.wave[:no] = q * self.wave[:no] + math.sqrt(1 - q * q) * rng.normal(0, 1, (no, 12))
+        self.lump[:no] += dt / 12.0 * (self.wave[:no] - self.lump[:no])
         for o in range(no):
             absorbed = self._absorbed(o)
             own = (org == o) & (f["c"][:n] < 0.4)
@@ -1202,8 +1208,8 @@ class Organoids:
         self.stretch[n] = self.stretch[j]
         ax = f["axm"][j].copy()
         f["clk"][j] = f["clk"][n] = 0.0
-        f["pos"][j] -= 0.6 * ax
-        f["pos"][n] += 0.6 * ax
+        f["pos"][j] -= 0.06 * ax              # contact pressure moves them apart from here
+        f["pos"][n] += 0.06 * ax
         f["axm"][n] = -ax
         f["rnd"][n] = self.rng.random(12)
         f["rnd"][n, 4:8] = f["rnd"][j, 4:8]
