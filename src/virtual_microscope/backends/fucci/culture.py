@@ -181,8 +181,8 @@ class Culture:
             self.size[k] = np.clip(r.lognormal(0.0, 0.17), 0.68, 1.5) * (1.32 if giant else 1.0)
             self.nsize[k] = np.clip(r.lognormal(0.0, 0.18), 0.66, 1.65) * (1.9 if giant else 1.0)
             self.nwarp[k] = r.uniform(0.6, 1.35) * (1.9 if giant else 1.0)
-            self.amp_red[k] = np.clip(r.lognormal(-0.10, 0.42), 0.32, 2.1)
-            self.amp_green[k] = np.clip(r.lognormal(-0.10, 0.42), 0.32, 2.1)
+            self.amp_red[k] = np.clip(r.lognormal(-0.10, 0.42), 0.32, 1.75)
+            self.amp_green[k] = np.clip(r.lognormal(-0.10, 0.42), 0.32, 1.75)
             self.amp_dna[k] = np.clip(r.lognormal(0.0, 0.20), 0.6, 1.6)
         else:                                             # a daughter resembles her mother
             for a, s in ((self.size, 0.05), (self.nsize, 0.07)):
@@ -350,7 +350,7 @@ class Culture:
                 self.wx[q] = self.x[k] + s * self.ax_c[k] * self.poles[k]
                 self.wy[q] = self.y[k] + s * self.ax_s[k] * self.poles[k]
             self.vis[j], self.shell[j] = self.vis[k], self.shell[k]
-        self.z = self.nz + 3.2 * self.rnd
+        self.z = self.nz * (1.0 - 0.6 * self.rnd) + 1.0 * self.rnd
         self.z[self.twin[split]] = self.z[split]
         mc.shape_nuclei(n, np.maximum(self.vis, self.shell), self.narea * shrink ** 2, self.n1, self.n2, self.ang, self.w[:, mc.W_NUC:mc.W_NUC + 8],
                         self.nwarp * (1.0 - 0.6 * self.rnd), self.dent, self.nr)

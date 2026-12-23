@@ -93,7 +93,7 @@ class View:
         loose = np.where(c.alive & (c.phase == 3), level * c.open, 0.0)
         idx = np.flatnonzero(loose > 2e-3)
         if len(idx):
-            soft = self.soft(c.z + 2.0)
+            soft = self.soft(c.z + 1.2)
             rs.fill_round(buf, *self.box, idx, c.x, c.y, c.Rb, c.sep, c.ax_c, c.ax_s, c.e1 * (1 - c.rnd), c.e2 * (1 - c.rnd),
                           self._lobes(), 0.82 * loose, soft)
             self.chromosomes(buf, np.ones(c.cap), 0.62)

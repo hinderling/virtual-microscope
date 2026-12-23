@@ -97,6 +97,7 @@ def draw_nuclei(buf, ox, oy, sc, W, H, idx, x, y, ang, nr, amp, soft, grain, ta,
                     val = 1.0 - dome + dome * math.sqrt(1.0 - (1.0 - t) * (1.0 - t))
                     sx, sy = a + tex[k, 0], b + tex[k, 1]
                     c = _sample(ta, ppu, sx, sy) * (1.0 - share) + _sample(tb, ppu, sx, sy) * share
+                    ragged = 0.20 * _sample(tb, ppu, 0.45 * sx, 0.45 * sy)
                     f = 1.0 + g * c
                     if rim > 0.0:
                         f += rim * math.exp(-((d - 0.35) / 0.45) ** 2)
@@ -106,7 +107,7 @@ def draw_nuclei(buf, ox, oy, sc, W, H, idx, x, y, ang, nr, amp, soft, grain, ta,
                             break
                         du, dv = a - nucleoli[k, p, 0] * rbar, b - nucleoli[k, p, 1] * rbar
                         e = nucleoli[k, p, 4]
-                        dd = math.sqrt(du * du * (1.0 + e) + dv * dv * (1.0 - e)) / rn - 0.26 * c
+                        dd = math.sqrt(du * du * (1.0 + e) + dv * dv * (1.0 - e)) / rn - ragged
                         if dd < 1.9:
                             f_in = _step((1.22 + sf / rn * 0.5 - dd) / (0.42 + sf / rn))
                             f *= 1.0 - hole * f_in * (1.0 - 0.32 * abs(nucleoli[k, p, 3]))
@@ -139,9 +140,9 @@ def draw_chromosomes(buf, ox, oy, sc, W, H, idx, x, y, wx, wy, ang, rn, u, cond,
         two = 2 if apart > 0.02 else 1
         ana = _step((prog - 0.52) / 0.10)
         tel = _step((prog - 0.72) / 0.18)
-        slim = 0.50 + 0.30 * tel
+        slim = 0.42 + 0.38 * tel
         sg = math.sqrt(slim * slim + soft[k] * soft[k])
-        gain = 1.25 * slim / sg * (1.0 if two == 2 else 2.0) * (1.0 + 0.25 * tel)
+        gain = 1.35 * slim / sg * (1.0 if two == 2 else 2.0) * (1.0 + 0.25 * tel)
         for m in range(_images(x[k], y[k], reach, ox, oy, sc, W, H, w, h, img)):
             cx, cy = img[m, 0], img[m, 1]
             bx0, bx1 = max(0, int((cx - reach) * sc)), min(w, int((cx + reach) * sc) + 2)
@@ -179,7 +180,7 @@ def draw_chromosomes(buf, ox, oy, sc, W, H, idx, x, y, wx, wy, ang, rn, u, cond,
                     da = chrom[k, c, 4] * (1.0 - 0.4 * ana) + (0.0 if two == 1 else -0.10 * sign * yq * ana)
                     th = base + da + (1.0 - gather) * (a0 * 3.0)
                     lc, ls = math.cos(th), math.sin(th)
-                    half = 0.95 * chrom[k, c, 5] * (1.0 - 0.25 * ana)
+                    half = 1.25 * chrom[k, c, 5] * (1.0 - 0.20 * ana)
                     ext = half + 2.6 * sg
                     qx, qy = cx + px, cy + py
                     x0, x1 = max(bx0, int((qx - ext) * sc)), min(bx1, int((qx + ext) * sc) + 2)
@@ -403,7 +404,7 @@ def cell_optics(opd, glow, depth, gap, own, ox, oy, sc, W, H, x, y, R, rnd, nx, 
                 t = t * (1.0 - r) + r * 0.55 * ball
                 rim = math.exp(-((d - 1.0) / 1.1) ** 2) * (1.0 + 0.45 * f)
                 body = _step(e / 1.0)
-                glow[j, i] = r * r * r * body * (0.26 + 0.24 * rim + 0.17 * ball + 0.035 * a + 0.09 * (b - 0.45))
+                glow[j, i] = r * r * r * body * (0.26 + 0.24 * rim + 0.17 * ball + 0.035 * a - 0.075 * (b - 0.45))
             else:
                 glow[j, i] = 0.0
             opd[j, i] = t
@@ -441,6 +442,7 @@ def nucleus_optics(opd, ox, oy, sc, W, H, idx, x, y, ang, nr, amp, soft, ta, ppu
                     if d <= -2.0 * sf:
                         continue
                     c = _sample(ta, ppu, a + tex[k, 0], b + tex[k, 1])
+                    ragged = 0.20 * _sample(ta, ppu, 0.45 * (a + tex[k, 0]), 0.45 * (b + tex[k, 1]))
                     f = -0.085 * _step(0.5 + 0.5 * d / sf) + 0.012 * c * _step(d / sf)
                     f += 0.075 * math.exp(-(d / sf) ** 2)
                     for p in range(nucleoli.shape[1]):
@@ -449,7 +451,7 @@ def nucleus_optics(opd, ox, oy, sc, W, H, idx, x, y, ang, nr, amp, soft, ta, ppu
                             break
                         du, dv = a - nucleoli[k, p, 0] * rbar, b - nucleoli[k, p, 1] * rbar
                         e = nucleoli[k, p, 4]
-                        dd = math.sqrt(du * du * (1.0 + e) + dv * dv * (1.0 - e)) / rn - 0.20 * c
+                        dd = math.sqrt(du * du * (1.0 + e) + dv * dv * (1.0 - e)) / rn - ragged
                         if dd < 2.2:
                             f += 0.21 * _step((1.15 + sf / rn * 0.5 - dd) / (0.5 + sf / rn)) * (1.0 - 0.3 * abs(nucleoli[k, p, 3]))
                     opd[j, i] += amp[k] * f
