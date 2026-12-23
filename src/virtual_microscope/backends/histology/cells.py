@@ -145,20 +145,22 @@ def place_cells(cx, cy, P, F, tab, tex, NU, VA, RB):
                         cls = CL_NUC
                         flag = FL_MITOTIC
                         z = (r4 - 0.5) * 1.5
-                        ph = r5
-                        na, nb, hz = 4.6, 1.5, 3.4       # metaphase plate seen from the side
+                        ph = rnd(i, j, seed + 13)       # the phase; becomes N_H
+                        grow = 1.0 if g < 1.5 else 1.05 + 0.40 * r3
                         t = 6.283 * r7
-                        if r6 < 0.75:
-                            t = np.arctan2(uy, ux) + 0.5 * (r7 - 0.5)
+                        if ph < 0.25:
+                            # prometaphase, or a plate seen face-on: a ragged disc of chromosomes
+                            na, nb, hz = 3.7 * grow, 2.9 * grow, 1.7
+                        else:
+                            na, nb, hz = 4.2 * grow, 1.45 * grow, 3.2       # metaphase plate seen from the side
+                            if r6 < 0.75:
+                                t = np.arctan2(uy, ux) + 0.5 * (r7 - 0.5)
                         ax, ay = np.cos(t), np.sin(t)
-                        if g >= 1.5:
-                            na *= 1.15 + 0.5 * ph
-                            nb *= 1.2
-                        conc = 1.5
+                        conc = 1.32
                         ea = eb = 5.4
                         ca = cb = 6.3 + 1.2 * (g >= 1.5)
                         pr = 0.001 * r3
-                    elif (base < 130.0 or tum) and r8 > 1.0 - (0.0006 + 0.0003 * g) and lum < -3.0:
+                    elif (base < 130.0 or tum) and r8 > 1.0 - (0.0006 + 0.0001 * g) and lum < -3.0:
                         cls = CL_NUC
                         flag = FL_APOPTOTIC
                         na = nb = 1.5 + 0.9 * r5
@@ -195,11 +197,13 @@ def place_cells(cx, cy, P, F, tab, tex, NU, VA, RB):
                         else:
                             lo, hi = 3.4, depth - 3.5
                             la, lb = 4.6, 3.5
-                        if b > lo and b < hi and lum < -3.5:
+                        if b > lo and b < hi and lum < (-6.2 if tum else -3.5):
                             cls = CL_NUC
                             sz = 0.84 + 0.32 * r5
                             if tum:
-                                sz = (0.76 + 0.46 * r5 + (0.75 * r8 ** 4 if g >= 2.5 else 0.0)) * P[P_NUCSC]
+                                sz = (0.76 + 0.46 * r5 + (0.60 * r8 ** 4 if g >= 2.5 else 0.0)) * P[P_NUCSC]
+                                # neighbouring cells of one clone resemble each other
+                                sz *= 1.0 + (0.07 * g - 0.07) * smp(tex, BLOB, x * 0.16 + 19, y * 0.16)
                                 flag = FL_MALIGNANT
                             e = la / lb * (0.82 + 0.36 * r6)
                             nb = lb * sz
@@ -211,7 +215,9 @@ def place_cells(cx, cy, P, F, tab, tex, NU, VA, RB):
                             conc = (1.02 if not malig else 1.08) * (0.82 + 0.36 * r7)
                             ea, eb = na * 0.78, nb * (0.80 if not malig else 0.82)
                             if tum and g >= 2.5:
-                                ea, eb = na * 0.98, nb * 1.02
+                                # crowded here, loosely scattered there
+                                t = 1.0 + 0.28 * smp(tex, BLOB, x * 0.22, y * 0.22 + 61) + 0.30 * (r4 - 0.5)
+                                ea, eb = na * max(0.72, t), nb * max(0.72, t)
                             pr = 0.3 + 0.7 * r3 + 0.012 * abs(b - 6.0)
                             if not malig and b < 4.3 and tang > 0.6:
                                 # squeezed flat against the basement membrane under a full goblet cell
@@ -526,9 +532,9 @@ def place_cells(cx, cy, P, F, tab, tex, NU, VA, RB):
                 q[N_CA] = 0.0
                 q[N_H] = 1.0 - h
                 nn_ += 1
-            if fl & FL_MITOTIC and h > 0.55:
+            if fl & FL_MITOTIC and h > 0.62:
                 # anaphase: two plates drawing apart
-                sep = 1.9 + 6.0 * (h - 0.55)
+                sep = 1.8 + 7.5 * (h - 0.62)
                 q = NU[nn_]
                 q[:] = NU[nn_ - 1]
                 w = NU[nn_ - 1]

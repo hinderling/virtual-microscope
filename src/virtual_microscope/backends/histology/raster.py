@@ -394,9 +394,12 @@ def raster_tile(X0, Y0, q, N, nl, cx0, cy0, F, P, tab, tex, bank, NU, nn, VA, nv
                     rc = cf1[j, i] + 0.10 * m10 + 0.03 * m5
                     w = sstep(1.05, 0.88, rc)
                     if fl & FL_APOPTOTIC:
-                        in_ = sstep(0.90, 0.72, rc + 0.05 * smp(tex, BLOB, X * 0.9, Y * 0.9))
-                        Ee = Ee * (1 - w) + w * (0.10 + 0.46 * in_)
-                        He = He * (1 - w) + w * (0.05 + 0.16 * in_)
+                        # shrunken cell: how far it has pulled away and how red it is differ from one to the next
+                        h = NU[k, N_H]
+                        ed = 0.70 + 0.24 * h
+                        in_ = sstep(ed + 0.10, ed - 0.10, rc + 0.10 * smp(tex, BLOB, X * 0.9, Y * 0.9))
+                        Ee = Ee * (1 - w) + w * (0.12 + (0.24 + 0.20 * ((h * 7.3) % 1.0)) * in_)
+                        He = He * (1 - w) + w * (0.07 + 0.15 * in_)
                     elif fl & FL_MITOTIC:
                         Ee = Ee * (1 - w) + w * (0.17 + 0.04 * fine)
                         He = He * (1 - w) + w * (0.085 + 0.03 * fine)
@@ -474,7 +477,7 @@ def _look(kind, fl, h):
         return 0.04, 0.50, 0.08, 0.08, 0.45, 9.0, 2
     if fl & FL_MALIGNANT:
         v = (h * 7.9) % 1.0
-        return 0.075, 0.46 + 0.36 * v, 0.16, 0.13, 0.42 - 0.24 * v, 6.0, 1 + int(2.4 * ((h * 13.3) % 1.0))
+        return 0.07 + 0.075 * ((h * 23.1) % 1.0), 0.46 + 0.34 * v, 0.07 + 0.09 * v, 0.14, 0.40 - 0.24 * v, 7.0, 1 + int(2.4 * ((h * 13.3) % 1.0))
     if fl & FL_SQUEEZED:
         return 0.15, 0.86, 0.12, 0.08, 0.12, 8.0, 0
     # ordinary epithelium: some nuclei are open and pale, others dense
@@ -580,6 +583,8 @@ def _nuclei(X0, Y0, q, N, nl, NU, nn, tex, od, lod1, lod05):
                 t = lev + 0.4 * rim * (1.0 - lod1)
                 if clump > 0.0:
                     t += clump * lod1 * smp(tex, CLUMP, lx * fc + o1, ly * fc + o2)
+                    # euchromatin and heterochromatin fields: the stain is patchy on a scale of 1-2 um
+                    t += 0.09 * lod1 * smp(tex, CLOUD, lx * 5.5 + o2, ly * 5.5 + o1)
                 t += grain * lod05 * smp(tex, GRAIN, lx * 24 + o2, ly * 24 + o1)
                 t += rim * lod1 * sstep(0.55, 0.88, rr)
                 e = 0.10
