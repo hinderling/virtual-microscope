@@ -1,7 +1,11 @@
 """spheroid backend for virtual-microscope."""
 
 BACKEND_INFO = {
-    "description": "Simulates a multicellular tumour spheroid cross-section with necrotic core and quiescent rim. Features Calcein-AM (live) and propidium-iodide (dead) viability staining.",
+    "description": (
+        "Living three-dimensional tumour spheroid: cells divide in the oxygenated rim, creep inwards, "
+        "die in the necrotic core and shed from the surface. Live/dead staining with Calcein-AM and "
+        "propidium iodide; focus through the volume with the z-stage."
+    ),
     "channels": ["brightfield", "Calcein-AM", "propidium-iodide"],
     "continuous": True,
     "extra_devices": ["Temperature", "Reset", "RotationStage", "LightSheetY", "LightSheetTiltX", "LightSheetTiltY"],
@@ -9,11 +13,15 @@ BACKEND_INFO = {
     "modality": "Brightfield + epifluorescence",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "View a cross-section of a multicellular tumour spheroid with a necrotic "
-        "core, quiescent rim, and proliferating outer shell. Calcein-AM labels "
-        "live cells green; propidium iodide labels dead cells red. Track spheroid "
-        "growth and viability gradients over time. Useful for training spheroid "
-        "segmentation and viability analysis."
+        "Focus through the ball from its lower cap (z about -75 um) to the equator (z = 0): the cap is a "
+        "crisp carpet of living cells, the equator a green ring around a dark core, and the image fades "
+        "and blurs with depth because the light has to cross more tissue. Calcein-AM labels living cells, "
+        "propidium iodide the condensed nuclei of dead ones. Watch the rim at 40x: cells round up, line up "
+        "their chromosomes and divide within a minute, while dying cells bleb and drop off. Add a drug "
+        "with sim.apply_drug('doxorubicin') (red by itself, reaches only the outer cells), 'cisplatin' "
+        "(hits dividing cells) or 'staurosporine' (kills all layers) and measure how the live rim shrinks. "
+        "Useful for spheroid and cell segmentation, viability gradients and z-stack analysis; "
+        "sim.get_ground_truth(), sim.get_section_labels() and sim.get_z_profile() give the true answer."
     ),
     "device_effects": {},
     "key_parameters": {

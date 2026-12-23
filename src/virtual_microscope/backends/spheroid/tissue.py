@@ -274,6 +274,8 @@ class Tissue:
         self.fsize = np.clip(rng.lognormal(-0.75, 0.45, (k, 4)), 0.15, 0.95)
         self.crumble = rng.uniform(0.0, 1.0, k)            # how far the dead nucleus falls apart
         self.seed = rng.integers(0, 1 << 30, k)
+        self.uid = np.arange(1, k + 1)                     # identity of a cell, never reused
+        self._next_uid = k + 1
         # The centre has been dead for a while: its cells are at all stages of decay
         core = self.depth > self.viable_depth * (1.0 + 0.10 * self.sens)
         self.dead[core] = rng.uniform(15.0, CORE_LIFE + 0.6 * LYSIS, int(core.sum()))
@@ -284,7 +286,7 @@ class Tissue:
         self._alloc()
 
     _FIELDS = ("pos r_full g rm mot shp stress normal expo depth cyc cyc_len mit axis sis ts dead apop life "
-               "det touch vol sens drug cal0 cal_to tone pi0 toff tvel noff nrad frag fsize crumble seed").split()
+               "det touch vol sens drug cal0 cal_to tone pi0 toff tvel noff nrad frag fsize crumble seed uid").split()
 
     def _alloc(self) -> None:
         n = len(self.pos)
@@ -311,6 +313,8 @@ class Tissue:
         for f in self._FIELDS:
             v = getattr(self, f)
             setattr(self, f, np.concatenate([v, v[idx]]))
+        self.uid[n:] = np.arange(self._next_uid, self._next_uid + len(idx))
+        self._next_uid += len(idx)
         self._alloc()
         return np.arange(n, n + len(idx))
 

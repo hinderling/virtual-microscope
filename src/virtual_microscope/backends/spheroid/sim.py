@@ -402,6 +402,7 @@ class SpheroidSim(SimBase):
             seed=((t.seed % 6007) * 0.0107).astype(f32),
             mu0=MU_LIVE,
             mu=np.where(dead, MU_LIVE + 0.0150 * smooth(td / 25.0) * (1.0 - 0.7 * gone), MU_LIVE).astype(f32),
+            dox=t.drug.astype(f32) if self._drug_name == "doxorubicin" else None,
             dead=dead, decay=np.where(dead, smooth(td / 20.0), 0.0).astype(f32),
         )
         b = t.bits
@@ -502,11 +503,29 @@ class SpheroidSim(SimBase):
             for img, g, k, share in v.split(fine, coarse, sig):
                 optics.splat_nuclei(img, g.x0, g.y0, g.px, pos[k, 0], pos[k, 1], amp[k] * share, sig[k], rad[k], frag[k],
                                     fs[k], sp[k], seed[k], self._sections.tex_vol, c["t"], 0.8 * v.B.px if g is v.A else 0.0)
+        if c["dox"] is not None:
+            self._doxorubicin(fine, coarse, c, v, z0)
         b = c["bits"]
         self._splat_loose(fine, coarse, v, z0, b["pos"], b["r"] * 0.8, 130.0 * b["pi"] * b["vis"], b["seed"], c["t"], 0.25)
         # DNA set free by lysis and light scattered in the core form a soft glow
         glow = blur(v.B.shrink(fine) + coarse, 5.5 / v.B.px)
         return v.compose(fine, coarse + 0.45 * glow, np.exp(-path * (1.0 / 150.0)))
+
+    def _doxorubicin(self, fine, coarse, c, v: "_View", z0) -> None:
+        """Doxorubicin fluoresces red by itself: it lights up the nuclei it has reached so far."""
+        k = np.flatnonzero((c["dox"] > 0.01) & (c["pi"] < 0.5) & (np.abs(c["pos"][:, 2] - z0) < 14.0))
+        if not len(k):
+            return
+        pos = c["pos"][k] + c["noff"][k]
+        dz = np.abs(pos[:, 2] - z0)
+        sig = np.sqrt((1.3 * v.sxy) ** 2 + (0.55 * v.tan * np.maximum(dz - 2.0, 0.0)) ** 2 + 0.36).astype(np.float32)
+        amp = (36.0 * c["dox"][k] * (1.0 - c["pi"][k].clip(0.0, 1.0)) * np.exp(-dz / 14.0)).astype(np.float32)
+        still = np.zeros(len(k), np.float32)
+        for img, g, j, share in v.split(fine, coarse, sig):
+            i = k[j]
+            optics.splat_nuclei(img, g.x0, g.y0, g.px, pos[j, 0], pos[j, 1], amp[j] * share, sig[j], c["nrad"][i],
+                                0.15 * c["frag"][i], c["fsize"][i], still[j], c["seed"][i], self._sections.tex_vol,
+                                c["t"], 0.8 * v.B.px if g is v.A else 0.0)
 
     # ── Transmitted light ────────────────────────────────────────────────
 
@@ -983,6 +1002,22 @@ class SpheroidSim(SimBase):
                 "penetration_depth": round(self._drug_profiles[self._drug_name]["penetration_depth"], 1),
             }
         return gt
+
+    def get_section_labels(self, living_only: bool = False) -> np.ndarray:
+        """True outlines of the cells in the current optical section, as an int32 label image.
+
+        Same field of view and pixel size as the camera image, 0 = background.  A cell keeps its
+        label for life, so the labels can also score tracking; daughters get new ones.
+        """
+        c, v, z0 = self._specimen(), self._view(), float(self.focal_plane - self.tissue_z)
+        labels = np.zeros(v.A.shape, np.int32)
+        p = self._sections.cut(c, v.A, z0, v.sxy, 0.3, margin=3.0)
+        if p is not None:
+            inside = (p.i1 >= 0) & (p.f1 < c["reach"][p.i1])
+            if living_only:
+                inside &= ~c["dead"][p.i1]
+            labels[p.slice] = np.where(inside, self.tissue.uid[p.i1], 0)
+        return cv2.resize(labels, (v.w, v.h), interpolation=cv2.INTER_NEAREST)
 
     def get_z_profile(self, n_slices: int = 20) -> list[dict]:
         """Viability per optical section from the bottom to the top of the spheroid."""
