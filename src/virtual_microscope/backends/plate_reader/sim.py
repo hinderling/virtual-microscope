@@ -1,8 +1,9 @@
 """
 PlateReaderSim — 96-well plate reader simulator.
 
-Simulates ELISA / colorimetric / luminescence plate reader output as an
-8-row x 12-column uint16 camera.  Each pixel is one well.
+Two views of the same plate:
+  - the reading: an 8-row x 12-column uint16 image, one pixel per well;
+  - the photo: what the camera above the plate sees (RGB), see photo.py.
 
 Encoding:
   - Absorbance assays: OD x 10000  (e.g. OD 1.234 → 12340)
@@ -11,6 +12,7 @@ Encoding:
 Channels (LED/filter):
   - mode 0 (primary):   primary-wavelength plate
   - mode 1 (reference): reference-wavelength plate (low background)
+  - mode 2 (photo):     photograph of the plate on the light pad (or glowing in the dark)
 
 For luminescence the reference channel returns the same as primary
 (single-channel instrument).
@@ -24,6 +26,7 @@ Usage via SimulationBridge:
 
 import numpy as np
 
+from virtual_microscope.backends.plate_reader.assay import FINISHED, PROTOCOLS, TimeCourse
 
 # Well plate geometry
 N_ROWS = 8      # A-H
@@ -132,11 +135,19 @@ DEFAULT_EXPERIMENT = {
     "drug_cols": list(range(2, 10)),  # columns 3-10 (0-indexed)
 }
 
+MODE_PRIMARY, MODE_REFERENCE, MODE_PHOTO = 0, 1, 2
+
+# ``kinetic_rate`` at which the assay plays at its normal speed (under a minute for everything)
+NORMAL_RATE = 0.08
+FAST_FORWARD = 8.0
+DETECTOR_CEILING = 62000.0   # counts at which the photomultiplier is saturated
+PHOTO_SIZE = (1024, 768)     # width, height of the camera above the plate
+
 
 class PlateReaderSim:
     """96-well plate reader simulator.
 
-    Output: 8x12 uint16 array.  Each pixel = one well.
+    Output: 8x12 uint16 array, each pixel = one well, or an RGB photograph on the photo channel.
 
     Parameters
     ----------
@@ -146,11 +157,18 @@ class PlateReaderSim:
         Experiment definition. Defaults to dual compound screen.
     seed : int
         Random seed.
+    kinetic : bool
+        False: the plate is finished, readings are the endpoint.  True: the assay starts when the
+        simulation starts; reagent is dispensed and the signal develops to the same endpoint.
+    kinetic_rate : float
+        Speed of the assay (0.08 = normal, about 45 s from the first drop to the endpoint).
+    kinetic_initial : float
+        Fraction of the final signal that is there before the reagent is added.
     """
 
     instrument_class: str = "plate_reader"
     supports_transmitted: bool = False
-    continuous: bool = False
+    continuous: bool = True
     wellplate_supported: bool = False
     sample_capabilities: dict = {
         "instrument_class": "plate_reader",
@@ -165,7 +183,7 @@ class PlateReaderSim:
         seed: int = 42,
         kinetic: bool = False,
         kinetic_rate: float = 0.08,
-        kinetic_initial: float = 0.14,
+        kinetic_initial: float = 0.02,
     ):
         self._seed = seed
         self._rng = np.random.default_rng(seed)
@@ -176,14 +194,8 @@ class PlateReaderSim:
         self._time = 0.0
         self._kinetic_progress = 0.0 if self._kinetic else 1.0
 
-        # Camera geometry — 8 rows x 12 columns, grayscale uint16
-        self.viewport_width = N_COLS   # 12
-        self.viewport_height = N_ROWS  # 8
-        self.rgb_mode = False
-        self.pixel_dtype = np.uint16
-
         # SimulationBridge interface
-        self.mode = 0
+        self.mode = MODE_PRIMARY
         self.camera_offset = [0, 0]
         self.state_devices = {}
 
@@ -231,6 +243,7 @@ class PlateReaderSim:
 
         # Introduce outlier wells (pipetting errors, bubbles, missed wells).
         self._outliers = []
+        self._outlier_cause = {}   # (row, col) -> what the photo shows there
         self._add_outliers()
 
         # Well-to-well optical cross-talk through plate plastic / optical bottom.
@@ -260,12 +273,14 @@ class PlateReaderSim:
         self._plate_linear_primary = self._plate.copy()
         self._plate_endpoint_primary = self._plate_linear_primary.copy()
 
-        # Per-well smooth kinetic stagger (column fill order + subtle well-to-well enzyme jitter)
-        kin_rng = np.random.default_rng(self._seed + 850)
-        col_lag = np.linspace(0.0, 0.22, N_COLS, dtype=np.float64)[None, :]
-        row_lag = np.linspace(0.0, 0.08, N_ROWS, dtype=np.float64)[:, None]
-        self._kinetic_lag = col_lag + row_lag + kin_rng.uniform(-0.03, 0.03, (N_ROWS, N_COLS))
-        self._kinetic_well_rate = kin_rng.uniform(0.90, 1.12, (N_ROWS, N_COLS))
+        # Course of the assay: when each column gets its reagent and how fast its wells react
+        style = assay_type if assay_type in PROTOCOLS else "viability"
+        self._style = style
+        self._course = TimeCourse(PROTOCOLS[style], self._seed)
+        self._square_cameras = {}  # for render_plate_image()
+        self._camera = None        # made for the first photo
+        self._stirring = None
+        self._last_command = ""
 
         if self._kinetic:
             self._update_kinetic_plate()
@@ -273,12 +288,8 @@ class PlateReaderSim:
         # v3: Detector saturation / PMT non-linearity at nominal gain.
         self._plate = self._apply_detector_saturation(self._plate_linear_primary)
 
-        # Pre-compute reference plate (linear float + nominal encoded uint16)
-        self._plate_primary = self._encode_plate(self._plate)
-        self._plate_linear_reference = self._make_reference_plate_linear()
-        self._plate_reference = self._encode_plate(
-            self._apply_detector_saturation(self._plate_linear_reference)
-        )
+        # Reference wavelength of the finished plate; the dye's small share of it follows the assay
+        self._plate_endpoint_reference = self._make_reference_plate_linear()
 
     def _make_edge_factor(self) -> np.ndarray:
         """Per-well multiplier capturing evaporation / edge-temperature loss.
@@ -493,6 +504,7 @@ class PlateReaderSim:
             row = int(rng.integers(0, N_ROWS))
             col = int(rng.choice(drug_cols))
             if rng.random() < 0.5:
+                self._outlier_cause[row, col] = "contaminated"
                 # bubble / fluorescent contaminant — bright spike
                 # v5: range tightened from 1.3-1.8 to 1.1-1.4. Above
                 # 1.4× the brightest legitimate well is physically
@@ -501,6 +513,7 @@ class PlateReaderSim:
                 # to come from somewhere).
                 self._plate[row, col] = self._max_val * rng.uniform(1.1, 1.4)
             else:
+                self._outlier_cause[row, col] = "missed"
                 # missed well — near-zero
                 self._plate[row, col] = self._blank * rng.uniform(0.2, 0.8)
             self._outliers.append((row, col))
@@ -520,6 +533,7 @@ class PlateReaderSim:
                     if col not in drug_cols:
                         break
                     self._plate[row, col] *= direction
+                    self._outlier_cause.setdefault((row, col), "short")
                     self._outliers.append((row, col))
 
     def _apply_crosstalk(self, plate: np.ndarray) -> np.ndarray:
@@ -646,7 +660,7 @@ class PlateReaderSim:
             rng = np.random.default_rng(self._seed + 500)
         if not self._is_absorbance:
             # raw RLU / RFU domain, ceiling near uint16 top
-            ceiling = 62000.0
+            ceiling = DETECTOR_CEILING
             knee = 0.85 * ceiling
         else:
             # OD domain; linear up to ~OD 3.0-3.5 then smoothly rolls off
@@ -685,7 +699,8 @@ class PlateReaderSim:
         instruments there is no reference wavelength, so return primary.
         """
         if self._is_luminescence:
-            return self._plate_linear_primary.copy()
+            self._reference_leak = np.ones((N_ROWS, N_COLS))
+            return self._plate_endpoint_primary.copy()
 
         rng = np.random.default_rng(self._seed + 100)
         if not self._is_absorbance:
@@ -695,8 +710,10 @@ class PlateReaderSim:
             ref_val = base_ref * evap_boost * self._reader_gradient
             leak_mean = float(rng.uniform(0.015, 0.03))
             leak_per_well = leak_mean * (1.0 + rng.normal(0, 0.12, (N_ROWS, N_COLS)))
-            ref_val = ref_val + leak_per_well * self._plate_linear_primary
-            ref_val *= 1.0 + rng.normal(0.0, 0.03, (N_ROWS, N_COLS))
+            ref_val = ref_val + leak_per_well * self._plate_endpoint_primary
+            gain = 1.0 + rng.normal(0.0, 0.03, (N_ROWS, N_COLS))
+            ref_val *= gain
+            self._reference_leak = leak_per_well * gain
             return np.clip(ref_val, 10.0, None)
 
         # Low OD background with slight noise
@@ -708,56 +725,99 @@ class PlateReaderSim:
         ref_od = base_od * evap_boost * self._reader_gradient
         leak_mean = float(rng.uniform(0.02, 0.04))
         leak_per_well = leak_mean * (1.0 + rng.normal(0, 0.12, (N_ROWS, N_COLS)))
-        ref_od = ref_od + leak_per_well * self._plate_linear_primary
-        ref_od *= 1.0 + rng.normal(0.0, 0.04, (N_ROWS, N_COLS))
+        ref_od = ref_od + leak_per_well * self._plate_endpoint_primary
+        gain = 1.0 + rng.normal(0.0, 0.04, (N_ROWS, N_COLS))
+        ref_od *= gain
+        self._reference_leak = leak_per_well * gain
         return np.clip(ref_od, 0.01, None)
-
-    def _make_reference_plate(self) -> np.ndarray:
-        """Generate nominal uint16 reference wavelength plate."""
-        return self._encode_plate(
-            self._apply_detector_saturation(self._make_reference_plate_linear())
-        )
 
     # -- SimulationBridge interface --
 
-    def _update_mode(self):
-        if "Channel" not in self.state_devices:
-            return  # keep current mode when no devices are registered
-        ch = self.state_devices["Channel"]
-        ch_label = ch.get("label", ch.get("Label", ""))
+    def _channel_mode(self) -> int:
+        """Channel chosen on the device (or the last ``mode`` when no device is registered)."""
+        ch = self.state_devices.get("Channel")
+        if ch is None:
+            return self.mode
+        label = str(ch.get("label", ch.get("Label", "")) or "").lower()
+        if "photo" in label:
+            return MODE_PHOTO
+        return MODE_REFERENCE if "ref" in label else MODE_PRIMARY
 
-        # "ref" in label → reference wavelength (mode 1)
-        if "ref" in ch_label.lower():
-            self.mode = 1
-        else:
-            self.mode = 0
+    def _update_mode(self):
+        self.mode = self._channel_mode()
+
+    # The two instruments have different sensors: one value per well, or a colour camera.
+    @property
+    def viewport_width(self) -> int:
+        return PHOTO_SIZE[0] if self._channel_mode() == MODE_PHOTO else N_COLS
+
+    @property
+    def viewport_height(self) -> int:
+        return PHOTO_SIZE[1] if self._channel_mode() == MODE_PHOTO else N_ROWS
+
+    @property
+    def rgb_mode(self) -> bool:
+        return self._channel_mode() == MODE_PHOTO
+
+    @property
+    def pixel_dtype(self):
+        return np.uint8 if self._channel_mode() == MODE_PHOTO else np.uint16
 
     def set_focal_plane(self, z):
         pass
 
-    def start_kinetic(self, initial_fraction: float = 0.14, rate: float = 0.08):
-        """Enable continuous enzymatic/growth kinetic progression from initial_fraction -> 1.0."""
+    # -- Course of the assay --
+
+    @property
+    def assay_time(self) -> float:
+        """Seconds of the protocol (dispensing starts at 3 s); a finished plate is far beyond."""
+        if not self._kinetic:
+            return FINISHED + self._time
+        return self._time * self._kinetic_rate / NORMAL_RATE
+
+    def start_kinetic(self, initial_fraction: float = 0.02, rate: float = NORMAL_RATE):
+        """Start the assay from the beginning: the signal grows from ``initial_fraction`` to 1."""
         self._kinetic = True
         self._kinetic_initial = float(np.clip(initial_fraction, 0.0, 1.0))
         self._kinetic_rate = float(max(1e-4, rate))
         self._time = 0.0
-        self._kinetic_progress = 0.0
+        self._stirring = None
         self._update_kinetic_plate()
 
+    def finish_assay(self):
+        """Skip to the finished plate (endpoint reading)."""
+        self._kinetic = False
+        self._time = 0.0
+        self._kinetic_progress = 1.0
+        self._stirring = None
+        self._plate_linear_primary = self._plate_endpoint_primary.copy()
+
     def _update_kinetic_plate(self):
-        """Recompute current linear plate signal for the current kinetic time."""
-        # Smooth Michaelis-Menten / sigmoidal enzymatic color development per well
-        eff_t = np.maximum(0.0, self._time * self._kinetic_rate * self._kinetic_well_rate - self._kinetic_lag)
-        # Smooth S-curve saturating asymptotically toward 1.0 (never freezes abruptly)
-        frac = 1.0 - np.exp(-(eff_t ** 1.35))
-        p = self._kinetic_initial + (1.0 - self._kinetic_initial) * frac
+        """Signal of every well at the current time.  A closed formula: any time step gives the same."""
+        p = self._kinetic_initial + (1.0 - self._kinetic_initial) * self._course.signal(self.assay_time)
         baseline = float(self._blank)
-        self._plate_linear_primary = baseline + (self._plate_endpoint_primary - baseline) * p
+        plate = baseline + (self._plate_endpoint_primary - baseline) * p
+        if self._is_luminescence:
+            plate = plate * float(np.exp(-0.0015 * self._time))
+        self._plate_linear_primary = plate
         self._kinetic_progress = float(np.mean(p))
 
+    def _obey_assay_device(self) -> float:
+        """Carry out a new command of the Assay device; returns the speed of time."""
+        dev = self.state_devices.get("Assay")
+        command = str((dev or {}).get("label", "") or "")
+        if command != self._last_command:
+            self._last_command = command
+            if command == "Restart":
+                self.start_kinetic(self._kinetic_initial, self._kinetic_rate)
+            elif command == "Endpoint":
+                self.finish_assay()
+        return FAST_FORWARD if command == "Fast-forward" else 1.0
+
     def step(self, dt: float = 1.0):
-        """Advance kinetic assay / luminescent decay / instrument thermal state by dt."""
-        dt = float(dt)
+        """Advance the assay by dt seconds (reaction, glow decay, thermal drift, streaks)."""
+        speed = self._obey_assay_device()
+        dt = float(dt) * speed
         if dt <= 0.0:
             return
         self._time += dt
@@ -771,10 +831,66 @@ class PlateReaderSim:
             # Subtle thermal/evaporative optical equilibration drift (<0.15% over long runs)
             drift = 1.0 + 0.0012 * (1.0 - float(np.exp(-0.04 * self._time)))
             self._plate_linear_primary = self._plate_endpoint_primary * drift
+        if self._stirring is not None:
+            self._stirring.advance_to(self.assay_time)
 
     def step_autonomous(self, dt: float = 1.0):
         """Background dynamics — same as step."""
         self.step(dt)
+
+    @property
+    def _plate_linear_reference(self) -> np.ndarray:
+        """Reference wavelength now: constant background plus the dye's small leak."""
+        missing = self._plate_endpoint_primary - self._plate_linear_primary
+        return self._plate_endpoint_reference - self._reference_leak * missing
+
+    # -- Photograph --
+
+    def _make_camera(self, style: str, size=None):
+        from virtual_microscope.backends.plate_reader import photo
+
+        cause = self._outlier_cause
+        volume = np.ones((N_ROWS, N_COLS))
+        volume[[0, -1], :] *= 0.95      # evaporation from the outer wells
+        volume[:, [0, -1]] *= 0.95
+        for (r, c), why in cause.items():
+            if why == "short":
+                volume[r, c] = 0.68     # the leaky tip delivered too little
+        # people draw a line where one compound ends and the next begins
+        edges = {max(c["rows"]) + 1 for c in self._compounds if c["rows"]} - {N_ROWS}
+        view = photo.default_view(self._seed) if size is None else photo.default_view(
+            self._seed, width=size[0], height=size[1], px_per_mm=size[2])
+        return photo.PlateCamera(
+            style, self._seed, view, row_groups=[(e - 4) * 9.0 for e in sorted(edges)],
+            volume_factor=volume.ravel(),
+            unfilled=[r * N_COLS + c for (r, c), why in cause.items() if why == "missed"],
+            contaminated=[r * N_COLS + c for (r, c), why in cause.items() if why == "contaminated"],
+            course=TimeCourse(PROTOCOLS[style], self._seed) if style != self._style else self._course,
+        )
+
+    def _well_state(self, camera, course, endpoint, t):
+        """What the camera sees at protocol time ``t`` on a plate that ends at ``endpoint``."""
+        from virtual_microscope.backends.plate_reader import photo
+        from virtual_microscope.backends.plate_reader.assay import Stirring
+
+        if self._stirring is None or self._stirring.course is not course:
+            stirring = Stirring(course, self._seed, camera.dissolving_from())
+            stirring.advance_to(t)
+            if course is self._course:
+                self._stirring = stirring
+        else:
+            stirring = self._stirring
+        reaction = course.reaction(t)
+        glow = None
+        if camera.protocol.plate != "clear":
+            glow = np.clip(endpoint / DETECTOR_CEILING, 0.0, 1.6) * reaction
+            if self._is_luminescence:
+                glow = glow * float(np.exp(-0.0015 * self._time))
+        return photo.WellState(
+            od=np.maximum(endpoint - 0.6 * self._blank, 0.0) if glow is None else endpoint,
+            reaction=reaction, stopped=course.stopped(t), level=course.level(t),
+            pattern=stirring.pattern, glow=glow, time=t, dispenser_x=course.dispenser_x(t),
+        )
 
     def render_plate_image(
         self,
@@ -782,18 +898,39 @@ class PlateReaderSim:
         assay_style: str | None = None,
         noise_seed: int | None = None,
     ) -> np.ndarray:
-        """Render a photorealistic 512x512 RGB overhead optical plate image."""
-        from virtual_microscope.backends.plate_reader.showcase import _plate_to_512
+        """Photograph of the plate as a 512x512 RGB image.
 
-        well_data = self.snap_frame() if frame is None else frame
-        style = assay_style or self.assay_type
-        return _plate_to_512(well_data, cmap_name=style, seed=self._seed, noise_seed=noise_seed)
+        Shows the plate as it is now, or a finished plate with the given reading ``frame``
+        (8x12, encoded like a snap or in OD).  ``assay_style`` picks other dyes.
+        """
+        style = str(assay_style or self._style).lower()
+        if style not in PROTOCOLS:
+            style = "viability"
+        if style not in self._square_cameras:
+            self._square_cameras[style] = self._make_camera(style, (512, 512, 3.72))
+        camera = self._square_cameras[style]
+        if frame is None:
+            endpoint, t = self._plate_endpoint_primary, self.assay_time
+        else:
+            endpoint, t = np.asarray(frame, dtype=np.float64), FINISHED
+            if camera.protocol.plate == "clear" and endpoint.max() > 50.0:
+                endpoint = endpoint / 10000.0
+        state = self._well_state(camera, camera.course, endpoint, t)
+        return camera.photograph(state, noise_seed=noise_seed)
+
+    def _snap_photo(self, exposure: float, intensity: float) -> np.ndarray:
+        if self._camera is None:
+            self._camera = self._make_camera(self._style)
+        state = self._well_state(self._camera, self._course, self._plate_endpoint_primary,
+                                 self.assay_time)
+        return self._camera.photograph(state, exposure=max(0.0, exposure / 50.0 * intensity))
 
     def snap_frame(self, mask=None, exposure=50.0, intensity=1.0, **kwargs):
-        """Return an 8x12 uint16 plate reading.
+        """Return an 8x12 uint16 plate reading, or the photograph (768x1024x3 uint8).
 
         mode 0: primary wavelength
         mode 1: reference wavelength
+        mode 2: photo
 
         Honors ``exposure`` (nominal 50.0 ms) and ``intensity`` (nominal 1.0):
           - ``intensity <= 0`` or ``exposure <= 0`` returns a dark reading
@@ -802,6 +939,9 @@ class PlateReaderSim:
             through soft-knee saturation and heteroscedastic shot + read noise.
         """
         self._update_mode()
+        self._obey_assay_device()
+        if self.mode == MODE_PHOTO:
+            return self._snap_photo(float(exposure), float(intensity))
 
         scale = max(0.0, (float(exposure) / 50.0) * float(intensity))
         rng = self._read_rng
@@ -811,7 +951,7 @@ class PlateReaderSim:
             dark = rng.normal(6.0, 2.5, (N_ROWS, N_COLS))
             return np.clip(dark, 0.0, 65535.0).astype(np.uint16)
 
-        base = self._plate_linear_reference if self.mode == 1 else self._plate_linear_primary
+        base = self._plate_linear_reference if self.mode == MODE_REFERENCE else self._plate_linear_primary
         scaled = base * scale
         saturated = self._apply_detector_saturation(scaled, rng=rng)
 
@@ -830,7 +970,13 @@ class PlateReaderSim:
         return self._encode_plate(measured)
 
     def get_ground_truth(self):
-        """Return ground truth for grading."""
+        """Return ground truth for grading.
+
+        ``plate_values`` is what a noise-free reading gives now; while an assay is still running,
+        ``endpoint_values`` is what it will reach.
+        """
+        endpoint = self._apply_detector_saturation(self._plate_endpoint_primary)
+        self._plate = self._apply_detector_saturation(self._plate_linear_primary)
         pos_vals = [self._plate[r, c] for c in self._pos_cols for r in range(N_ROWS)]
         neg_vals = [self._plate[r, c] for c in self._neg_cols for r in range(N_ROWS)]
 
@@ -851,6 +997,9 @@ class PlateReaderSim:
             "wavelength_primary": self._wavelength_primary,
             "wavelength_reference": self._wavelength_reference,
             "plate_values": self._plate.round(4).tolist(),
+            "endpoint_values": endpoint.round(4).tolist(),
+            "assay_running": bool(self._kinetic and self._kinetic_progress < 0.995),
+            "reaction_progress": round(self._kinetic_progress, 4),
             "concentrations": self._concentrations,
             "compounds": [
                 {
@@ -865,6 +1014,9 @@ class PlateReaderSim:
             "pos_ctrl_mean": round(float(np.mean(pos_vals)), 4),
             "neg_ctrl_mean": round(float(np.mean(neg_vals)), 4),
             "outlier_wells": [(int(r), int(c)) for r, c in self._outliers],
+            "outlier_causes": {
+                f"{ROW_LABELS[r]}{c + 1}": why for (r, c), why in self._outlier_cause.items()
+            },
             "layout": {
                 "pos_ctrl_cols": self._pos_cols,
                 "neg_ctrl_cols": self._neg_cols,
