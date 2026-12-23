@@ -423,7 +423,7 @@ def shade_darkfield(H, S, inv_px, lx, ly, out):
 class DictyosteliumRenderer:
     """Draws the current field of view for one sample."""
 
-    DF_BG = 36.0
+    DF_BG = 41.0
     GFP_BG = 5.0
     CAMP_BG = 6.0
 
@@ -663,7 +663,7 @@ class DictyosteliumRenderer:
         # widefield: light from above and below the focal plane
         haze = fast_blur(img, 4.0 * vb.scale) * 0.10 + fast_blur(img, 17.0 * vb.scale) * 0.10
         x = 0.92 * img + haze
-        gain = 118.0 if channel == 1 else 150.0
+        gain = 152.0 if channel == 1 else 215.0
         x = gain * x
         return x / (1.0 + np.maximum(x - 120.0, 0.0) / 420.0) * self._field_epi(n)
 

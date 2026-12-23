@@ -14,6 +14,8 @@ Channels:
 
 from __future__ import annotations
 
+import threading
+
 import cv2
 import numpy as np
 
@@ -90,6 +92,10 @@ class DictyosteliumSim(SimBase):
             2: OpticalPipeline(psf_sigma=0.45, rng_seed=seed + 2),
         }
         self._temperature = 22.0
+        # The realtime engine steps in its own thread, the Reset device does not
+        # wait for it: a new sample must never be mixed with a step of the old one.
+        self._sample_lock = threading.RLock()
+        self._sample_id = 0
         self._sow(seed)
 
     # ── Sample preparation ───────────────────────────────────────────────────
@@ -137,12 +143,15 @@ class DictyosteliumSim(SimBase):
         if seed is None:
             self._reset_count = getattr(self, "_reset_count", 0) + 1
             seed = self._seed + self._reset_count * 9973
-        self._sow(seed)
+        with self._sample_lock:
+            self._sow(seed)
+            self._sample_id += 1
 
     def set_well_boundary(self, boundary) -> None:
         """Confine the amoebae to a physical well."""
-        self._well_boundary = boundary
-        self.population.set_boundary(boundary)
+        with self._sample_lock:
+            self._well_boundary = boundary
+            self.population.set_boundary(boundary)
 
     # ── Per-cell state in the terms of the public interface ──────────────────
 
@@ -205,9 +214,12 @@ class DictyosteliumSim(SimBase):
 
     def step(self, dt: float = 1.0):
         """Advance by ``dt`` sim-seconds; short and long steps behave alike."""
-        if self.fixed_dt > 0:
-            dt = self.fixed_dt
-        dt = float(dt)
+        sample = self._sample_id
+        with self._sample_lock:
+            if sample == self._sample_id:   # else: this tick was meant for the old sample
+                self._advance(float(self.fixed_dt if self.fixed_dt > 0 else dt))
+
+    def _advance(self, dt: float) -> None:
         self._time += dt
         self._step_count += 1
         if dt <= 0.0:
@@ -284,15 +296,18 @@ class DictyosteliumSim(SimBase):
     # ── Rendering ────────────────────────────────────────────────────────────
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
-        if mode in (1, 2):
-            return self._renderer.fluorescence(self, mode)
-        return self._renderer.darkfield(self)
+        with self._sample_lock:
+            if mode in (1, 2):
+                return self._renderer.fluorescence(self, mode)
+            return self._renderer.darkfield(self)
 
     def _render_transmitted_fields(self):
-        return self._renderer.transmitted(self)
+        with self._sample_lock:
+            return self._renderer.transmitted(self)
 
     def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
-        return self._renderer.fluorescence(self, mode_id).astype(np.float32)
+        with self._sample_lock:
+            return self._renderer.fluorescence(self, mode_id).astype(np.float32)
 
     def _crop_fov(self, full: np.ndarray) -> np.ndarray:
         """The renderer already works in viewport pixels."""
@@ -345,8 +360,9 @@ class DictyosteliumSim(SimBase):
         Drawn by the same code as the images, so it matches them pixel by pixel;
         meant for scoring a student's segmentation.
         """
-        self._update_objectif()
-        return self._renderer.labels(self)
+        with self._sample_lock:
+            self._update_objectif()
+            return self._renderer.labels(self)
 
     def get_ground_truth(self) -> dict:
         state = self._cell_state

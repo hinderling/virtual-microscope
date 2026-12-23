@@ -2,10 +2,11 @@
 
 BACKEND_INFO = {
     "description": (
-        "Simulates Dictyostelium discoideum collective chemotaxis with individually "
-        "resolved streaming amoebae, fine branching dendritic rivulets, granular "
-        "cobblestone aggregation mounds, cAMP wave relay, bPAC SLM optogenetics, "
-        "and temperature control."
+        "A lawn of starving Dictyostelium discoideum amoebae that aggregates while you watch. "
+        "Every cell is simulated: it crawls with splitting pseudopods, deforms and climbs over its "
+        "neighbours, relays cAMP pulses and follows them. Waves, branching head-to-tail streams, "
+        "rotating mounds and migrating slugs emerge from that, and fresh amoebae wander in "
+        "afterwards. bPAC optogenetics (SLM) and temperature control."
     ),
     "channels": ["dark-field", "GFP", "cAMP-reporter"],
     "continuous": True,
@@ -14,35 +15,40 @@ BACKEND_INFO = {
     "modality": "Dark-field / phase-contrast + epifluorescence",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "Watch hundreds of individually resolved Dictyostelium amoebae stream head-to-tail "
-        "along fine branching dendritic rivulets toward granular aggregation mounds. "
-        "Pacemaker centers emit periodic cAMP pulses relayed outward as concentric/spiral "
-        "waves (visible in cAMP-reporter). Trigger artificial bPAC cAMP pulses and redirect "
-        "chemotaxis by projecting a binary mask onto the SLM (core.setSLMImage + "
-        "core.displaySLMImage). Adjust Temperature (Q10=2.0 around 22°C) to accelerate or "
-        "slow relay and streaming kinetics, or trigger Reset (core.setState('Reset', 1)) to "
-        "re-seed a fresh vegetative amoeba lawn with new pacemaker positions."
+        "Start at 10x in the cAMP-reporter channel: within seconds, waves of cAMP spread from "
+        "pacemaker cells, and cells round up briefly as a wave hits them. Switch to dark-field: "
+        "after about 20 s the amoebae line up head-to-tail in branching streams, after about 40 s "
+        "they pile up in rotating mounds, and from about 80 s on mounds stretch into slugs that "
+        "crawl away. Zoom to 40x on the open lawn to see pseudopods split, contractile vacuoles "
+        "fill and empty, and vesicles jostle. Things to try: segment and track single cells before "
+        "they stream (sim.get_label_image() returns the true instance mask of the current view); "
+        "measure wave speed and period in the cAMP channel; project a spot onto the SLM "
+        "(core.setSLMImage + core.displaySLMImage) to make the lit cells release cAMP and create an "
+        "aggregation centre of your own; compare Temperature settings (22°C is optimal); trigger "
+        "Reset (core.setState('Reset', 1)) for a fresh lawn. Time is strongly compressed: a real "
+        "aggregation takes 6-10 hours, with a wave every ~6 minutes."
     ),
     "device_effects": {
         "SLM": (
-            "Optogenetic bPAC stimulation: projecting an illuminated mask via "
-            "setSLMImage + displaySLMImage deposits local cAMP, launches outward "
-            "cAMP waves from the illuminated region, and redirects nearby streaming amoebae"
+            "Optogenetic bPAC stimulation: cells under the mask projected via setSLMImage + "
+            "displaySLMImage produce and release cAMP. This starts waves at the lit spot and "
+            "attracts the cells around it; empty agar does not respond"
         ),
         "Temperature": (
             "Q10=2.0 kinetics around 22°C (10°C cold slowdown, 22°C optimal, >30°C heat "
-            "suppression); scales cAMP relay frequency and chemotactic streaming speed"
+            "suppression); crawling, signalling and development speed up or slow down together, "
+            "within a few seconds of the change"
         ),
         "Reset": (
-            "One-shot reset (setState('Reset', 1) / 'Trigger'): clears cAMP field and "
-            "re-initializes a fresh vegetative amoeba lawn with new pacemakers"
+            "One-shot reset (setState('Reset', 1) / 'Trigger'): fresh lawn of single amoebae on "
+            "clean agar with new pacemakers and no cAMP"
         ),
         "SIMPattern": "Structured illumination pattern state for optical super-resolution acquisition",
     },
     "key_parameters": {
-        "n_cells": "Number of simulated amoeba agents (default 1700)",
-        "n_pacemakers": "Number of pacemaker aggregation centers (default 3)",
-        "relay_radius": "cAMP cell-to-cell relay radius in world pixels (default 40)",
+        "n_cells": "Number of amoebae in and around the field of view (default 1700)",
+        "n_pacemakers": "Number of pacemaker cells that start the first waves (default 3)",
+        "relay_radius": "Reach of the cAMP relay between cells in world pixels (default 40)",
     },
 }
 

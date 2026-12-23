@@ -512,50 +512,52 @@ def _dicty_composite(gfp_gray: np.ndarray, camp_gray: np.ndarray) -> np.ndarray:
 
 
 def movie_dictyostelium(seed: int = 0) -> list[np.ndarray]:
-    """Dictyostelium chemotaxis: 20x primary mound amoebae streams -> 10x cAMP waves + Lifeact-GFP."""
+    """cAMP waves sweep the lawn (10x) -> streams form (10x dark-field) -> 20x mound."""
     from virtual_microscope.backends.dictyostelium import create_sim
-    from virtual_microscope.backends.dictyostelium.showcase import _best_mound_offset
+    from virtual_microscope.backends.dictyostelium.showcase import largest_mound_offset
 
     stop_realtime_engine()
-    sim = create_sim(n_cells=560, n_pacemakers=3, seed=seed, pulse_period=10)
+    sim = create_sim(seed=seed)
     sim.auto_step = False
+    sim.step(dt=2.0)
 
-    # Pre-warm into active spiral wave emission & dendritic head-to-tail streaming
-    for _ in range(28):
-        sim.step(dt=1.0)
+    def look(objective: int, offset) -> None:
+        sim.current_objectiv = objective
+        sim._dof = sim._dof_table.get(objective, 6.0)
+        sim.camera_offset = np.asarray(offset, dtype=float)
 
-    mound_offset = _best_mound_offset(sim, fov_world=256.0)
+    def composite() -> np.ndarray:
+        look(10, (0.0, 0.0))
+        gfp = snap_mode(sim, mode=1, exposure=50.0, intensity=1.0)
+        camp = snap_mode(sim, mode=2, exposure=62.0, intensity=1.0)
+        return _dicty_composite(gfp, camp)
 
-    n_frames = 96
+    def overview() -> np.ndarray:
+        look(10, (0.0, 0.0))
+        return to_rgb_gray(snap_mode(sim, mode=0, exposure=52.0, intensity=1.0))
+
+    mound = None
+
+    def close_up() -> np.ndarray:
+        nonlocal mound
+        if mound is None:
+            mound = largest_mound_offset(sim)
+        look(20, mound)
+        return to_rgb_gray(snap_mode(sim, mode=0, exposure=52.0, intensity=1.0))
+
     frames: list[np.ndarray] = []
-    for i in range(n_frames):
+    for i in range(108):
         if i > 0:
-            sim.step(dt=0.35)
-
-        alpha = smoothstep(42, 60, i)
-        if alpha < 1.0:
-            sim.current_objectiv = 20
-            sim._dof = sim._dof_table.get(20, 4.0)
-            sim.camera_offset = mound_offset.copy()
-            df_rgb = to_rgb_gray(snap_mode(sim, mode=0, exposure=54.0, intensity=1.0))
+            sim.step(dt=0.35 if i < 40 else 0.8 if i < 78 else 0.45)
+        to_df, to_20x = smoothstep(32, 40, i), smoothstep(72, 80, i)
+        if to_20x > 0.0:
+            near = close_up()
+            frames.append(near if to_20x >= 1.0 else crossfade(overview(), near, to_20x))
+        elif to_df > 0.0:
+            far = overview()
+            frames.append(far if to_df >= 1.0 else crossfade(composite(), far, to_df))
         else:
-            df_rgb = None
-
-        if alpha <= 0.0:
-            frames.append(df_rgb)
-            continue
-
-        sim.current_objectiv = 10
-        sim._dof = sim._dof_table.get(10, 6.0)
-        sim.camera_offset = np.array([0.0, 0.0])
-        gfp = snap_mode(sim, mode=1, exposure=62.0, intensity=1.0)
-        camp = snap_mode(sim, mode=2, exposure=54.0, intensity=1.0)
-        comp = _dicty_composite(gfp, camp)
-        if alpha < 1.0:
-            frames.append(crossfade(df_rgb, comp, alpha))
-        else:
-            frames.append(comp)
-
+            frames.append(composite())
     return frames
 
 
