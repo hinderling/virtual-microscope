@@ -60,7 +60,7 @@ HASH = 7.0               # contact grid
 FLOW_N = 128             # flow tile
 HOME = 0.80              # F_IN below which organelles are pushed back: lamellipodia stay empty
 
-K_BOND, K_BEND, K_PUSH = 6.0, 4.5, 9.0       # rates of the restoring forces (1/s)
+K_BOND, K_BEND, K_PUSH = 6.0, 4.5, 10.5       # rates of the restoring forces (1/s)
 K_TRACK = 0.26           # rate at which tubules settle along the microtubules (1/s)
 V_RUN, V_TUBE, V_DOCK = 4.6, 6.0, 2.6        # px/s
 RATE_FISSION = 3.6e-4    # per node and second
@@ -423,8 +423,15 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
 
             # Height: each has its own level, squeezed flat where the cell is thin
             f[i, ZF] = 0.42 + (f[i, ZF] - 0.42) * a_zf + b_zf * _gauss(s) if kind == MITO and not g[i, OVER] else f[i, ZF]
-            lo = f[i, R] + 0.5
-            tall = _sample(fields, k, x, y, F_H)
+            # Where two cells overlap, one lamella lies on the other: its organelles ride
+            # higher, so nothing from the two cells shares a place
+            floor = 0.0
+            for k2 in range(k):
+                cov = _sample(fields, k2, x, y, F_IN)
+                if cov > 0.45:
+                    floor += 5.0 * (cov - 0.45)
+            lo = f[i, R] + 0.5 + min(floor, 5.0)
+            tall = _sample(fields, k, x, y, F_H) + min(floor, 5.0)
             # The network hugs the floor of the cell; only what rides over the nucleus is high up,
             # and that is what the focal plane sees as a blurred veil
             hi = max((tall if g[i, OVER] else min(tall, 12.0)) - f[i, R] * 0.6, lo)
@@ -494,7 +501,10 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
                 if abs(f[i, KAP]) < 1e-3:
                     dot = dx * track[i, 0] + dy * track[i, 1]
                     cross = dx * track[i, 1] - dy * track[i, 0]
-                    w = K_TRACK * h * dot * cross / (d * d)
+                    # Not every mitochondrion holds the same grip on a microtubule, so a field
+                    # of them never lines up like a picket fence
+                    grip = 0.30 + 0.0016 * ((g[i, COMP] * 2654435761) % 1000)
+                    w = K_TRACK * grip * h * dot * cross / (d * d)
                     disp[i, 0] += w * 0.5 * dy
                     disp[i, 1] -= w * 0.5 * dx
                     disp[j, 0] -= w * 0.5 * dy
@@ -706,8 +716,14 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
                             g[q, NKS], f[q, REF] = N_REOPEN, 9.0
                             f[q, FADE] = 0.0
                         _event(ev, meta, EV_FISSION, f[i, X], f[i, Y], k)
-                        for q in (a, b, i, m):
+                        for q in (a, b):
                             g[q, TOW], f[q, RUNT] = -1, 0.0
+                        # The tubule was under tension: both severed ends snap back
+                        for q, o in ((i, a), (m, b)):
+                            rx, ry = f[o, X] - f[q, X], f[o, Y] - f[q, Y]
+                            rn = math.sqrt(rx * rx + ry * ry) + 1e-6
+                            g[q, TOW], f[q, RUNT] = LEADER, 0.22 + 0.30 * _u(s)
+                            f[q, HX], f[q, HY] = rx / rn, ry / rn
                         continue
                 g[i, NKS] = N_REOPEN
 
@@ -927,7 +943,7 @@ class Network:
             patch = cv2.resize(smooth_noise(48, 2.6, rng), (self.cells.g, self.cells.g),
                                interpolation=cv2.INTER_CUBIC)
             share.append(float(w.sum()) * b.load)
-            weight.append(w * (1.0 + 0.38 * side) * np.clip(0.80 + 0.70 * patch, 0.22, 1.7))
+            weight.append(w * (1.0 + 0.38 * side) * np.clip(0.84 + 0.62 * patch, 0.34, 1.7))
         # ``n_mito`` counts what the world shows; the margin around it is filled at the same density
         seen = (ax > 0) & (ax < self.cells.size)
         vis = [float(w[np.ix_(seen, seen)].sum()) / max(float(w.sum()), 1e-6) for w in weight]
@@ -973,7 +989,8 @@ class Network:
         rng = self.rng
         side = 1.0 if rng.random() < 0.5 else -1.0
         heading = math.atan2(side * self._at(k, x, y, F_TY), side * self._at(k, x, y, F_TX)) + rng.normal(0, 0.45)
-        stray = rng.normal(0, 0.30)
+        stray = rng.normal(0, 0.30 + 0.45 * rng.random())
+        grip = rng.uniform(0.12, 0.62)      # how closely this one follows the track
         own, pts = int(self.meta[0]), []
         over = rng.random() < 0.17       # lying on top of the nucleus, in another plane
         if over:
@@ -985,7 +1002,7 @@ class Network:
                 tx, ty = -tx, -ty
             stray = 0.80 * stray + rng.normal(0, 0.26)
             goal = math.atan2(ty, tx) + stray
-            heading += 0.45 * math.atan2(math.sin(goal - heading), math.cos(goal - heading)) + rng.normal(0, 0.16)
+            heading += grip * math.atan2(math.sin(goal - heading), math.cos(goal - heading)) + rng.normal(0, 0.16)
             nx, ny = x + SPACING * math.cos(heading), y + SPACING * math.sin(heading)
             if self._at(k, nx, ny, F_IN) < HOME or (self._at(k, nx, ny, F_NUC) > 0.12 and not over):
                 break
@@ -996,7 +1013,10 @@ class Network:
                     break
             x, y = nx, ny
         caliber = CALIBER * float(np.clip(rng.lognormal(-0.02, 0.24), 0.58, 1.55))
-        dye, pot = float(rng.lognormal(0.0, 0.26)), float(np.clip(rng.normal(1.0, 0.17), 0.45, 1.35))
+        dye = float(rng.lognormal(0.0, 0.26))
+        # Potential is set per mitochondrion and is not what sets dye loading, so the two
+        # channels are not copies of each other
+        pot = float(np.clip(rng.normal(1.0, 0.30), 0.32, 1.50))
         # The phase runs along the tubule, so the matrix wave is smooth from node to node
         tex = rng.uniform(0, 6.28) + np.cumsum(rng.normal(0.75, 0.25, len(pts)))
         first = int(self.meta[0])

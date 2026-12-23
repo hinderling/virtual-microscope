@@ -58,7 +58,7 @@ class _Body:
         self.d_reach, self.d_ang, self.d_sag = np.zeros(n), np.zeros(n), np.zeros(n)
         self.ruffle = rng.standard_normal((n, 3))
         self.nuc_modes = rng.normal(0.0, 1.0, 8)
-        self.nuc_amp = np.repeat([0.030, 0.022, 0.013, 0.008], 2)
+        self.nuc_amp = np.repeat([0.075, 0.048, 0.022, 0.011], 2) * rng.uniform(0.55, 1.5)
         self.nuc_d = np.zeros(3)
         self.outline = self.nucleus = None
         self.mtoc = np.zeros(2)       # centrosome relative to the nucleus centre
@@ -182,8 +182,8 @@ class Cells:
             sag = rng.uniform(0.07, 0.24, n)
             lam = (rng.random(n) < 0.42) & (room > 0.80 * reach)
             sag[lam] = -rng.uniform(0.06, 0.17, int(lam.sum()))
-            na = rng.uniform(44.0, 58.0) * (1.0 if n_full <= 3 else 0.86)
-            nb = na * rng.uniform(0.66, 0.82)
+            na = rng.uniform(36.0, 64.0) * (1.0 if n_full <= 3 else 0.86)
+            nb = na * rng.uniform(0.58, 0.93)
             nuc = (c + rng.uniform(-5, 5, 2), na, nb, axis + rng.normal(0, 0.35))
             body = _Body(c, ang, reach, sag, nuc, i < n_full, rng)
             # The centrosome lies to one side of the nucleus; the cell is denser on that side
