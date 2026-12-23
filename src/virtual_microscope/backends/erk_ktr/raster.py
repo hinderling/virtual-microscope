@@ -1,0 +1,314 @@
+"""Numba kernels that draw cells, nuclei and small structures."""
+from __future__ import annotations
+
+import numpy as np
+from numba import njit
+
+from virtual_microscope.backends.erk_ktr.cells import fast_atan2
+
+_TWO_PI = 2.0 * np.pi
+N_OUT = 384                     # outline samples for drawing (smooth at 100x)
+
+# optical path (radians at 550 nm)
+RAD_PER_UM = 0.21               # cytoplasm against medium
+NUCLEUS_RAD = -0.13             # nucleoplasm is less dense than the organelle-rich cytoplasm
+ENVELOPE_RAD = 0.15
+NUCLEOLUS_RAD = 0.40
+RUFFLE_RAD = 0.24
+WEB_RAD = 0.125                 # mitochondria, vesicles, granules
+
+# cell shape (um)
+LAMELLA_H = 0.32                # height of a lamella
+SLAB_H = 1.05                   # height of the cell body away from the nucleus
+
+# columns of ``shape``, one row per cell
+(S_MOUND, S_WIDTH, S_AXIS, S_ELONG, S_SPREAD, S_NUC_ANG, S_ROUND_R, S_SOFT, S_ENVELOPE, S_AMOUNT, S_WEB) = range(11)
+N_SHAPE = 11
+
+
+@njit(cache=True, nogil=True)
+def _sample(tile, x, y):
+    """Periodic bilinear lookup."""
+    n = tile.shape[0]
+    x0, y0 = np.floor(x), np.floor(y)
+    fx, fy = x - x0, y - y0
+    i, j = int(x0) % n, int(y0) % n
+    i1, j1 = i + 1, j + 1
+    if i1 == n:
+        i1 = 0
+    if j1 == n:
+        j1 = 0
+    return ((tile[j, i] * (1 - fx) + tile[j, i1] * fx) * (1 - fy)
+            + (tile[j1, i] * (1 - fx) + tile[j1, i1] * fx) * fy)
+
+
+@njit(cache=True, nogil=True)
+def _ease(x):
+    x = min(max(x, 0.0), 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sheet, lamel, joined, dist, dist_org,
+               dist_scale, dist_shape, nuc, nuc_r, nucleoli, shape, level, tex, web_at, fine, coarse, chroma, ridges,
+               web, tex_scale, time):
+    """Add every cell to rows ``y_lo:y_hi``.
+
+    Modes: 0 optical path (``base``: the smooth body alone, ``aux``: scatter), 2 membrane,
+    4 cytosolic reporter.  ``level[i] = (signal, second signal)``: expression, or cytoplasmic and
+    nuclear reporter.  ``dist[i]`` is the distance to the cell edge on a coarse grid (um).
+    """
+    w = out.shape[1]
+    per_a = N_OUT / _TWO_PI
+    um = 1.0 / scale
+    n_tile = web.shape[0]
+    for i in range(cen.shape[0]):
+        amount = shape[i, S_AMOUNT]
+        if amount < 1e-3:
+            continue
+        rmax = outline[i].max() + um
+        x0 = max(0, int((cen[i, 0] - rmax - origin[0]) * scale))
+        x1 = min(w, int((cen[i, 0] + rmax - origin[0]) * scale) + 2)
+        y0 = max(y_lo, int((cen[i, 1] - rmax - origin[1]) * scale))
+        y1 = min(y_hi, int((cen[i, 1] + rmax - origin[1]) * scale) + 2)
+        hm, lm, elong, spread = shape[i, S_MOUND], shape[i, S_WIDTH], shape[i, S_ELONG], shape[i, S_SPREAD]
+        ca, sa = np.cos(shape[i, S_AXIS]), np.sin(shape[i, S_AXIS])
+        cn, sn = np.cos(shape[i, S_NUC_ANG]), np.sin(shape[i, S_NUC_ANG])
+        envelope, webby = shape[i, S_ENVELOPE], shape[i, S_WEB]
+        nmax = nuc_r[i].max() + um
+        nmean = nuc_r[i].mean()
+        flat = 1.0 - spread
+        low = deep = 0.0
+        if flat > 0.0:
+            # same volume at every stage: a wide cell that begins to round up is still low
+            wide = np.sqrt((outline[i] * outline[i]).mean())
+            low = min(1.0, shape[i, S_ROUND_R] / wide) ** 3
+            deep = max(dist[i].max(), 1.0)        # the dome peaks where the edge is furthest away
+        for y in range(y0, y1):
+            wy = y * um + origin[1]
+            dy = wy - cen[i, 1]
+            for x in range(x0, x1):
+                wx = x * um + origin[0]
+                dx = wx - cen[i, 0]
+                rho2 = dx * dx + dy * dy
+                if rho2 > rmax * rmax:
+                    continue
+                rho = np.sqrt(rho2)
+                t = fast_atan2(dy, dx) * per_a
+                if t < 0.0:
+                    t += N_OUT
+                k = int(t)
+                f = t - k
+                if k >= N_OUT:
+                    k -= N_OUT
+                k1 = k + 1 if k + 1 < N_OUT else 0
+                ra, rb = outline[i, k], outline[i, k1]
+                redge = ra * (1.0 - f) + rb * f
+                if rho > redge + um:
+                    continue
+                q = (rb - ra) * per_a / redge
+                d_edge = (redge - rho) / np.sqrt(1.0 + q * q)
+                cover = min(1.0, max(0.0, d_edge * scale + 0.5)) * amount
+                if cover <= 0.0:
+                    continue
+                # distance to the edge: exact ray formula at the rim, grid inside
+                gx = (wx - dist_org[i, 0]) * dist_scale
+                gy = (wy - dist_org[i, 1]) * dist_scale
+                ix, iy = int(gx), int(gy)
+                d = max(d_edge, 0.0)
+                if gx >= 0.0 and gy >= 0.0 and ix < dist_shape[i, 1] - 1 and iy < dist_shape[i, 0] - 1:
+                    fx, fy = gx - ix, gy - iy
+                    dg = ((dist[i, iy, ix] * (1 - fx) + dist[i, iy, ix + 1] * fx) * (1 - fy)
+                          + (dist[i, iy + 1, ix] * (1 - fx) + dist[i, iy + 1, ix + 1] * fx) * fy)
+                    b = _ease(dg / 1.6)
+                    d = min(d, dg + 0.8) * (1.0 - b) + dg * b
+                sh = (sheet[i, k] * (1.0 - f) + sheet[i, k1] * f) * spread
+
+                # texture, attached to the nucleus but renewed and warped all the time
+                ndx, ndy = wx - nuc[i, 0], wy - nuc[i, 1]
+                tx = (ndx + tex[i, 0]) * tex_scale
+                ty = (ndy + tex[i, 1]) * tex_scale
+                g1 = _sample(fine, tx, ty)
+                g2 = _sample(coarse, tx, ty)
+                g3 = _sample(coarse, ty + 0.37 * n_tile, tx + 0.61 * n_tile)
+
+                # height: a thin margin, a soft flank, a body that is highest over the nucleus
+                u = (ndx * ca + ndy * sa) / (lm * elong)
+                v = (-ndx * sa + ndy * ca) / (lm / elong)
+                m2 = u * u + v * v
+                wf = (1.7 + 5.2 * sh) * (1.0 + 0.16 * g3)
+                rise = 1.0 - np.exp(-(d / wf) ** 2)
+                h = (LAMELLA_H * (1.0 - np.exp(-d / 0.45)) * (1.0 + 0.18 * g2)
+                     + (SLAB_H * (1.0 - 0.45 * sh) + hm * np.exp(-m2 * (0.75 + 0.25 * m2))) * rise)
+                if flat > 0.0:
+                    dd = min(d, deep)
+                    ball = low * (1.7 * np.sqrt(dd * (2.0 * deep - dd)) + 4.0 * (1.0 - np.exp(-d / shape[i, S_SOFT])))
+                    h = h * spread + ball * flat
+
+                # nucleus
+                inside = rim = nl = 0.0
+                nd = -1.0
+                rn2 = ndx * ndx + ndy * ndy
+                rn = np.sqrt(rn2)
+                out_n = rn - nmean                 # distance from the nuclear edge, roughly
+                if envelope > 0.0 and rn2 < nmax * nmax:
+                    tn = fast_atan2(ndy, ndx) * per_a
+                    if tn < 0.0:
+                        tn += N_OUT
+                    kn = int(tn)
+                    fn = tn - kn
+                    if kn >= N_OUT:
+                        kn -= N_OUT
+                    nd = nuc_r[i, kn] * (1.0 - fn) + nuc_r[i, kn + 1 if kn + 1 < N_OUT else 0] * fn - rn
+                    inside = min(1.0, max(0.0, nd * scale + 0.5)) * envelope
+                    if inside > 0.0:
+                        rim = np.exp(-(nd / 0.45) ** 2)
+                        px = (ndx * cn + ndy * sn) / nmean
+                        py = (-ndx * sn + ndy * cn) / nmean
+                        wob = 0.13 * g2 + 0.05 * g1
+                        for m in range(nucleoli.shape[1]):
+                            o = nucleoli[i, m]
+                            if o[2] <= 0.0:
+                                continue
+                            ex, ey = px - o[0], py - o[1]
+                            a1 = (ex * o[6] + ey * o[7]) / o[2]
+                            a2 = (-ex * o[7] + ey * o[6]) / o[3]
+                            e = np.sqrt(a1 * a1 + a2 * a2) + wob
+                            soft = max(o[8], 0.5 * um / (o[3] * nmean))
+                            nl = max(nl, o[5] * _ease((1.0 - e) / (2.0 * soft) + 0.5))
+
+                # organelles crowd around the nucleus and stay out of the margin
+                org = 0.0
+                if webby > 0.0:
+                    near = np.exp(-max(out_n, 0.0) / (0.75 * lm)) * (0.25 + 0.75 * rise) * rise
+                    near *= (1.0 - 0.72 * inside) * webby
+                    if near > 0.02:
+                        ox, oy = ndx + 0.55 * g2, ndy + 0.55 * g3
+                        org = near * (web_at[i, 0, 0] * _sample(web, (ox + web_at[i, 0, 1]) * tex_scale, (oy + web_at[i, 0, 2]) * tex_scale)
+                                      + web_at[i, 1, 0] * _sample(web, (ox + web_at[i, 1, 1]) * tex_scale, (oy + web_at[i, 1, 2]) * tex_scale))
+
+                # membrane ruffles: ridges parallel to the edge that travel inwards
+                ruf = 0.0
+                act = lamel[i, k] * (1.0 - f) + lamel[i, k1] * f
+                if act > 0.02 and d < 12.0:
+                    # one tile period around the cell, so the pattern closes on itself
+                    a = _sample(ridges, (t / N_OUT) * ridges.shape[0] + tex[i, 0] * tex_scale,
+                                (d + 0.55 * g2 - 0.75 * time + tex[i, 1]) * tex_scale)
+                    ruf = act * spread * np.exp(-((d - 2.2) / 4.0) ** 2) * max(0.0, a - 0.25) * (1.0 - np.exp(-d * 1.5))
+
+                if mode == 0:
+                    body = RAD_PER_UM * h
+                    base[y, x] += cover * body
+                    phi = body + (0.013 * g1 + 0.018 * g2) * min(1.0, 0.4 + 0.3 * h) * (0.35 + 0.65 * spread)
+                    phi += WEB_RAD * org + RUFFLE_RAD * ruf + 0.05 * act * np.exp(-(d / 0.7) ** 2)
+                    if inside > 0.0:
+                        ch = _sample(chroma, tx, ty)
+                        phi += inside * spread * (NUCLEUS_RAD + 0.045 * ch + NUCLEOLUS_RAD * nl + ENVELOPE_RAD * rim)
+                    out[y, x] += cover * phi
+                    aux[y, x] += cover * (0.05 * h + 0.25 * ruf + 0.2 * nl * inside + 0.12 * max(org, 0.0))
+                elif mode == 2:
+                    fold = 0.27 * (1.0 + 0.13 * g1 + 0.15 * g2 + 0.10 * org) * (1.0 + 0.13 * min(h, 8.0))
+                    jn = joined[i, k] * (1.0 - f) + joined[i, k1] * f
+                    # seen from above, the walls between cells and steep flanks hold more membrane per pixel
+                    side = (1.0 - sh) * np.exp(-(d / 0.75) ** 2) * (0.13 + 0.16 * g2 + 0.45 * flat + 0.42 * jn)
+                    tip = act * np.exp(-((d - 0.3) / 0.6) ** 2) * (0.22 + 0.18 * g2)
+                    val = fold + max(0.0, side) + max(0.0, tip) + 0.80 * ruf * (1.0 + 0.35 * g1)
+                    val *= 1.0 - 0.20 * inside * spread
+                    out[y, x] += cover * level[i, 0] * val
+                else:
+                    # widefield: signal ~ concentration x thickness, saturating with depth of field
+                    hc = 6.5 * (1.0 - np.exp(-h / 6.5))
+                    cyt = level[i, 0] * hc * (1.0 + 0.09 * g1 + 0.10 * g2 - 0.13 * org)
+                    if inside > 0.0:
+                        ch = _sample(chroma, tx, ty)
+                        lens = np.sqrt(max(0.0, 1.0 - (1.0 - min(1.0, max(0.0, nd) / (0.6 * nmean))) ** 2.0))
+                        nucl = level[i, 1] * (0.55 + 0.45 * lens) * (1.0 + 0.07 * ch) * (1.0 - 0.55 * nl)
+                        cyt = cyt * (1.0 - inside * (0.55 + 0.33 * lens)) + inside * nucl
+                    out[y, x] += cover * max(cyt, 0.0)
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def draw_nuclei(y_lo, y_hi, out, scale, origin, pos, outline, nucleoli, angle, level, texture, dome, tex, coarse, chroma,
+                tex_scale):
+    """Add chromatin: interphase nuclei, metaphase plates, separating chromatids.
+
+    ``texture`` is the contrast of the chromatin grain, ``dome`` 0..1 how much the signal falls off
+    towards the nuclear edge.
+    """
+    w = out.shape[1]
+    per_a = N_OUT / _TWO_PI
+    um = 1.0 / scale
+    for i in range(pos.shape[0]):
+        if level[i] <= 0.0:
+            continue
+        rmax, mean = outline[i].max() + um, outline[i].mean()
+        least = outline[i].min()
+        x0 = max(0, int((pos[i, 0] - rmax - origin[0]) * scale))
+        x1 = min(w, int((pos[i, 0] + rmax - origin[0]) * scale) + 2)
+        y0 = max(y_lo, int((pos[i, 1] - rmax - origin[1]) * scale))
+        y1 = min(y_hi, int((pos[i, 1] + rmax - origin[1]) * scale) + 2)
+        cn, sn = np.cos(angle[i]), np.sin(angle[i])
+        for y in range(y0, y1):
+            dy = y * um + origin[1] - pos[i, 1]
+            for x in range(x0, x1):
+                dx = x * um + origin[0] - pos[i, 0]
+                r2 = dx * dx + dy * dy
+                if r2 > rmax * rmax:
+                    continue
+                t = fast_atan2(dy, dx) * per_a
+                if t < 0.0:
+                    t += N_OUT
+                k = int(t)
+                f = t - k
+                if k >= N_OUT:
+                    k -= N_OUT
+                ra, rb = outline[i, k], outline[i, k + 1 if k + 1 < N_OUT else 0]
+                edge = ra * (1.0 - f) + rb * f
+                q = (rb - ra) * per_a / edge
+                d = (edge - np.sqrt(r2)) / np.sqrt(1.0 + q * q)
+                cover = min(1.0, max(0.0, d * scale + 0.5))
+                if cover <= 0.0:
+                    continue
+                tx, ty = (dx + tex[i, 0]) * tex_scale, (dy + tex[i, 1]) * tex_scale
+                ch = _sample(chroma, tx, ty)
+                g2 = _sample(coarse, tx, ty)
+                lens = np.sqrt(max(0.0, 1.0 - (1.0 - min(1.0, max(0.0, d) / (0.8 * least))) ** 2))
+                val = (1.0 - dome[i] * (1.0 - lens)) * max(0.0, 1.0 + texture[i] * (ch + 0.35 * g2))
+                val += 0.09 * np.exp(-(d / 0.45) ** 2)
+                nl = 0.0
+                px, py = (dx * cn + dy * sn) / mean, (-dx * sn + dy * cn) / mean
+                for m in range(nucleoli.shape[1]):
+                    o = nucleoli[i, m]
+                    if o[2] <= 0.0 or o[5] <= 0.0:
+                        continue
+                    ex, ey = px - o[0], py - o[1]
+                    a1 = (ex * o[6] + ey * o[7]) / o[2]
+                    a2 = (-ex * o[7] + ey * o[6]) / o[3]
+                    e = np.sqrt(a1 * a1 + a2 * a2) + 0.13 * g2
+                    soft = max(o[8], 0.5 * um / (o[3] * mean))
+                    nl = max(nl, o[5] * _ease((1.0 - e) / (2.0 * soft) + 0.5))
+                out[y, x] += cover * level[i] * val * (1.0 - 0.70 * nl)
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def splat(out, xy, sigma, amp):
+    """Add small gaussians (px)."""
+    h, w = out.shape
+    for n in range(xy.shape[0]):
+        s = sigma[n]
+        a = amp[n]
+        cx, cy = xy[n, 0], xy[n, 1]
+        rad = int(3.0 * s) + 1
+        if a == 0.0 or cx < -rad or cy < -rad or cx > w + rad or cy > h + rad:
+            continue
+        x0, x1 = max(0, int(cx) - rad), min(w, int(cx) + rad + 2)
+        y0, y1 = max(0, int(cy) - rad), min(h, int(cy) + rad + 2)
+        c = 0.5 / (s * s)
+        # cut at 3 sigma, where the gaussian has dropped to the floor that is subtracted here
+        floor = np.exp(-4.5)
+        for y in range(y0, y1):
+            ey = np.exp(-c * (y - cy) ** 2)
+            for x in range(x0, x1):
+                g = ey * np.exp(-c * (x - cx) ** 2) - floor
+                if g > 0.0:
+                    out[y, x] += a * g

@@ -173,18 +173,6 @@ class OptoErkSim(ModularOpticsMixin):
         self.binning = 1
         self.slm_affine: np.ndarray | None = None   # 2x3 SLM -> sensor affine
 
-        # Static substrate debris (phase contrast only): ~2 particles per 10x FOV (capped for large plates)
-        drng = np.random.default_rng(seed + 900)
-        n_debris = min(600, max(1, int(round(2 * self.width * self.height / FIELD_UM ** 2))))
-        debris = np.column_stack(
-            [
-                drng.uniform(0, self.width, n_debris),
-                drng.uniform(0, self.height, n_debris),
-                drng.uniform(1.0, 3.0, n_debris),
-            ]
-        )
-        self._debris = debris
-
         # Per-channel optics (diffraction-limited PSF matched to sensor noise)
         fluo = dict(
             psf_sigma=0.58,
@@ -338,7 +326,7 @@ class OptoErkSim(ModularOpticsMixin):
             self.wells, self.well_half, self.corner_radius, self._seed, self.turnover,
         )
         self._cell_views: tuple = (-1, [])
-        self.renderer = CellRenderer(pop, debris=self._debris)
+        self.renderer = CellRenderer(pop, seed=self._seed)
         self.renderer.draw_walls = self._draw_walls
         self.time = 0.0
         self._step_count = 0

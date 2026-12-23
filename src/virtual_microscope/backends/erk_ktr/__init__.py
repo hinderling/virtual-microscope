@@ -69,7 +69,7 @@ __all__ = [
 
 
 def create_sim(
-    n_cells: int = 20,
+    n_cells: int = 45,
     well_size: float = 2048.0,
     n_wells: int | tuple[int, int] = 2,
     well_gap: float = 256.0,
@@ -77,6 +77,7 @@ def create_sim(
     base_radius: float = 20.0,
     seed: int = 0,
     max_cells_per_well: int | None = None,
+    turnover: float = 1.0,
     **kwargs,
 ) -> OptoErkSim:
     """Create a multi-well optoFGFR + ERK-KTR simulation."""
@@ -89,15 +90,17 @@ def create_sim(
         base_radius=base_radius,
         seed=seed,
         max_cells_per_well=max_cells_per_well,
+        turnover=turnover,
     )
 
 
 def setup_erk_ktr(
-    n_cells: int = 20,
+    n_cells: int = 45,
     well_size: float = 2048.0,
     n_wells: int | tuple[int, int] = 2,
     base_radius: float = 20.0,
     seed: int = 0,
+    turnover: float = 1.0,
     **kwargs,
 ):
     """Programmatic setup — .cfg is single source of truth for devices/channels."""
@@ -107,6 +110,7 @@ def setup_erk_ktr(
         n_wells=n_wells,
         base_radius=base_radius,
         seed=seed,
+        turnover=turnover,
     )
     sim = create_sim(**params, **kwargs)
     core = load_cfg(

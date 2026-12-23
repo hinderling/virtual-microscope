@@ -56,14 +56,14 @@ MAX_DT = 0.1            # s: longer steps are split
 R_MAX = 3.0             # outline limit, in units of base_r
 
 # ── protrusion ────────────────────────────────────────────────────────
-PROTRUDE = 1.15          # um/s: lamellipodial speed of a resting cell ...
+PROTRUDE = 1.7          # um/s: lamellipodial speed of a resting cell ...
 PROTRUDE_DRIVE = 3.6    # ... and what full signalling activity adds
 LAMEL_TAU = 0.9         # s: assembly / collapse time of a lamellipodium
 SHEET_TAU = 3.0         # s: time in which a stretch of edge flattens or thickens
-MODE_AMP = np.array([1.0, 0.45, 0.5, 0.45, 0.4, 0.35])
+MODE_AMP = np.array([1.0, 0.75, 0.55, 0.30, 0.18, 0.10])
 MODE_PERIOD = np.array([19.0, 14.0, 11.0, 9.0, 7.5, 6.5])   # s: protrusion-retraction cycle
 MODE_TAU = 9.0          # s: coherence time of the cycles
-RHYTHM = 0.34           # weight of the rhythm against polarity
+RHYTHM = 0.42           # weight of the rhythm against polarity
 FRONT_GAIN = 1.0        # weight of polarity
 LIGHT_GAIN = 0.55       # local activation of illuminated stretches of edge
 THRESHOLD = 0.52        # activation needed for a lamellipodium
@@ -74,21 +74,21 @@ STRETCH1 = 1.0          # ... of the edge beyond this many mean cell radii
 TENSION = 6.0           # a stretched tail is too tense to protrude
 SLACK = 0.30            # how much a slack cell relaxes its quiet, unattached edges
 AREA_K = 8.0            # um/s per relative excess area
-LINE_TENSION = 1.1      # um^2/s: smooths the edge, rounds off corners
-CORTEX = 1.0            # um/s: contraction of an unattached edge
-TAPER = 0.36            # um/s: extra pull on the flanks behind the nucleus (one end narrower)
+LINE_TENSION = 3.0      # um^2/s: smooths the edge, rounds off corners
+CORTEX = 1.5            # um/s: contraction of an unattached edge
+TAPER = 0.6            # um/s: extra pull on the flanks behind the nucleus (one end narrower)
 LAP = 3.0               # um by which thin lamellae slide over or under a neighbour
 TOUCH = 0.4             # um by which joined edges overlap
-AXIAL = 0.12            # um/s: extra pull across the long axis
+AXIAL = 0.35            # um/s: extra pull across the long axis
 AREA_SD, AREA_TAU = 0.10, 45.0      # slow breathing of the spread area
 
 # ── adhesion ──────────────────────────────────────────────────────────
 ADH_ON = 1.3            # /s: nucleation attempts per cell
 ADH_INSET = 0.8         # um behind the edge
-ADH_SPACING = 8.0       # um between neighbouring adhesions
+ADH_SPACING = 11.0      # um between neighbouring adhesions
 ADH_MATURE = 1.5        # s
 ADH_FADE = 0.30         # s: loss of grip once an adhesion lets go
-ADH_REACH = 4.2         # um of edge held by one adhesion (gaussian width)
+ADH_REACH = 4.6         # um of edge held by one adhesion (gaussian width)
 ADH_OFF = 0.030         # /s: basal turnover
 ADH_OFF_REAR = 0.040    # /s: extra disassembly behind the nucleus ...
 ADH_OFF_DRIVE = 0.20    # ... and with signalling activity
@@ -557,7 +557,7 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
             normal = max(-14.0, min(14.0, normal))
             d1 = (rp - rm) / (2.0 * _DTH)
             m2 = rv * rv + d1 * d1
-            smooth = free * min(LINE_TENSION * (1.0 + 45.0 * (1.0 - spread) ** 2 + 5.0 * drive * lamel[i, v]) / m2, 0.4 * _DTH * _DTH / dt)
+            smooth = free * min(LINE_TENSION * (1.0 + 45.0 * (1.0 - spread) ** 2 + 5.0 * drive * lamel[i, v]) / m2, 0.22 * _DTH * _DTH / dt)
             curv = smooth * (rp + rm - 2.0 * rv) / (_DTH * _DTH) - smooth * (rv + 2.0 * d1 * d1 / rv)
             drift = -(vx * _COS[v] + vy * _SIN[v]) + (-vx * _SIN[v] + vy * _COS[v]) * d1 / rv
             drdt[v] = normal + curv + drift
