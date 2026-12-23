@@ -253,7 +253,7 @@ class Granules:
         self.sens = np.clip(1.0 + rng.normal(0.0, heterogeneity, n_cells), 0.25, 1.9)
         self.next_id = np.zeros(1, np.int64)
         self.rs = np.array([(int(seed) * 40503 + 1234567) % 2 ** 63], dtype=np.uint64)
-        self.kin = (45.0 * float(formation), 0.22 * math.sqrt(max(formation, 0.0) / 0.42),
+        self.kin = (75.0 * float(formation), 0.22 * math.sqrt(max(formation, 0.0) / 0.42),
                     0.33 * float(dissolution) / 0.09, 0.80 * float(radius_range[1]), self.max_per_cell)
 
     def advance(self, h, cult, dnuc, dcent, stress, light) -> None:

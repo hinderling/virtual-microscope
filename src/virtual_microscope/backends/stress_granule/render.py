@@ -484,7 +484,7 @@ def draw_granules(acc, g, dx, dy, x0, y0, sc, focus, gain, table, box):
         px = (g[k, G_X] + dx - x0) * sc - 0.5
         py = (g[k, G_Y] + dy - y0) * sc - 0.5
         blur = math.hypot(base, BLUR_Z * abs(g[k, G_Z] - focus))
-        s = blur / R
+        s = max(blur / R, 0.1)         # the surface of a condensate is diffuse
         amp = 2.0 * R * gain
         if s > 2.5:                    # smaller than its blur: only the total light matters
             amp *= (2.5 / s) ** 2
