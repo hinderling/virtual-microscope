@@ -185,17 +185,8 @@ def well_sdf(px: float, py: float, half: float, corner: float) -> tuple:
 
 
 @njit(cache=True, nogil=True)
-def edge_radius(r: np.ndarray, phi: float) -> float:
-    """Outline radius in direction ``phi`` (linear between samples)."""
-    t = phi / _DTH
-    k = int(np.floor(t))
-    f = t - k
-    n = r.shape[0]
-    return r[k % n] * (1.0 - f) + r[(k + 1) % n] * f
-
-
-@njit(cache=True, nogil=True)
 def _edge_radius(r, i, phi):
+    """Outline radius of cell ``i`` in direction ``phi`` (linear between samples)."""
     t = phi / _DTH
     if t < 0.0:
         t += N_VERT

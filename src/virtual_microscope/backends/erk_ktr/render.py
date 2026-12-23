@@ -390,7 +390,7 @@ class CellRenderer:
                      np.broadcast_to(np.asarray(depth)[..., None], xy.shape[:-1]))
 
     def _threads(self, origin, scale, shape, weight) -> np.ndarray:
-        """Retraction fibres, from old adhesions to the edge that left them, and the bridges between sisters.
+        """Retraction fibres, in bundles from old adhesions to the edge that left them, and the bridges between sisters.
 
         ``weight``: brightness of the threads of every cell of the population.
         """
@@ -405,8 +405,13 @@ class CellRenderer:
             for (ax, ay), c, s, ln in zip(p.fibre_xy[on], p.fibre_cell[on], strength, length):
                 if s > 0.01 and ln > 0.05:
                     d = p.centers[c] - (ax, ay)
-                    d *= (ln + 0.8) / max(float(np.hypot(*d)), 1e-6)
-                    lines.append(((ax, ay), d, 0.05 * np.sin(ax * 1.7 + ay), s * weight[int(c)] * min(1.0, ln / 2.0), 1.0))
+                    d /= max(float(np.hypot(*d)), 1e-6)
+                    s *= weight[int(c)] * min(1.0, ln / 2.0)
+                    for q, share in enumerate((0.62, 0.42, 0.30, 0.22)):      # a bundle of unequal strands
+                        h = np.sin((ax * 1.7 + ay) * (1.0 + 2.3 * q) + np.arange(4) * 2.1 + q)
+                        start = np.array([ax - 1.5 * q * h[0] * d[1], ay + 1.5 * q * h[0] * d[0]]) + d * ln * 0.28 * q * h[1] ** 2
+                        end = np.array([ax - 0.9 * q * h[2] * d[1], ay + 0.9 * q * h[2] * d[0]]) + d * (ln + 0.8)
+                        lines.append((start, end - start, 0.07 * h[3], share * s, 1.0))
         for a, b, age in p.bridges:
             i, j = p.row_of[int(a)], p.row_of[int(b)]
             if not near(p.centers[i]):
