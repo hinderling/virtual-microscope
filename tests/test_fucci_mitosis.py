@@ -47,8 +47,11 @@ def test_fucci_continuous_mitosis_stages_and_zero_pop_handoff():
     for _ in range(10):
         sim.step(dt=1.0)
 
-    # Pick an interior cell far from boundaries
-    dists = np.hypot(sim.cell_centroids[:, 0] - 256.0, sim.cell_centroids[:, 1] - 256.0)
+    # Pick an interior cell far from boundaries; no other (bright) mitosis or corpse may be in its ROI
+    pos = np.asarray(sim.cell_centroids)
+    dists = np.where(sim.alive, np.hypot(pos[:, 0].clip(-1e4, 1e4) - 256.0, pos[:, 1].clip(-1e4, 1e4) - 256.0), 1e9)
+    for k in np.flatnonzero(sim.alive & ((sim._fucci_phase == 3) | sim._apo_active | (sim._fucci_timer < 5.0))):
+        dists[np.hypot(*(pos - pos[k]).clip(-1e4, 1e4).T) < 50.0] = 1e9
     target = int(np.argmin(dists))
 
     def _roi_peak(img: np.ndarray, cx: float, cy: float, r: int = 24) -> float:
@@ -88,7 +91,7 @@ def test_fucci_continuous_mitosis_stages_and_zero_pop_handoff():
     sim._fucci_timer[target] = 7.0
     sim._apply_fucci_intensities()
     sim._invalidate_fucci_cache()
-    _, _, cm, cp, _, _, _, _ = sim._compute_cell_mitosis_geometry(target)
+    (cm, cp), _ = sim.sister_nuclei(target)
     mid = 0.5 * (cm + cp)
     h2b_ana = snap_channel(sim, mode=sim._h2b_mode_id, exposure=50.0)
     pole_sig = 0.5 * (_pt_mean(h2b_ana, cm[0], cm[1], r=5) + _pt_mean(h2b_ana, cp[0], cp[1], r=5))
@@ -96,30 +99,29 @@ def test_fucci_continuous_mitosis_stages_and_zero_pop_handoff():
     assert pole_sig > mid_sig * 1.6, f"Expected separated anaphase poles: poles={pole_sig:.1f}, mid={mid_sig:.1f}"
     assert sim._geminin_intensity[target] < 0.15
 
-    # 4. Late Telophase (u = 0.95) -> Division handoff (step dt=1.0)
-    sim._fucci_timer[target] = 9.5
+    # 4. End of telophase -> division handoff, looked at closely (a jump, not the drift of a whole second)
+    sim._fucci_timer[target] = 9.9
     sim._apply_fucci_intensities()
     sim._invalidate_fucci_cache()
-    _, _, cm_pre, cp_pre, rtm_pre, rtp_pre, _, _ = sim._compute_cell_mitosis_geometry(target)
-    n_before = sim.n_cells
+    (cm_pre, cp_pre), (rtm_pre, rtp_pre) = sim.sister_nuclei(target)
+    born_before = {int(i) for i in sim.cell_ids[sim.alive]}
 
-    sim.step(dt=1.0)
+    sim.step(dt=0.2)
     assert sim._fucci_phase[target] == 0, "Target cell should have entered G1 after completing M"
-    assert sim.n_cells > n_before, "Division should create a daughter cell"
+    newborn = [k for k in np.flatnonzero(sim.alive) if int(sim.cell_ids[k]) not in born_before]
+    assert len(newborn) >= 2, "Division should create two daughter cells"
 
     # Verify sub-pixel zero-popping continuity at division handoff
-    n_idxs, n_ctrs, _, _ = sim._build_nucleus_geometry()
-    s_i = float(sim.internal_scale)
-    pos_map = {int(idx): n_ctrs[k] / s_i for k, idx in enumerate(n_idxs)}
-    new_cands = [i for i in range(n_before, sim.n_cells) if i in pos_map]
-    child_idx = min(new_cands, key=lambda i: float(np.linalg.norm(pos_map[i] - cp_pre)))
+    pos = sim.nucleus_positions
+    child_idx = min((k for k in newborn if k != target), key=lambda k: float(np.linalg.norm(pos[k] - cp_pre)))
+    assert sim.mother_ids[child_idx] == sim.mother_ids[target] != 0, "Sisters share their mother"
 
-    err_parent = float(np.linalg.norm(pos_map[target] - cm_pre))
-    err_child = float(np.linalg.norm(pos_map[child_idx] - cp_pre))
-    assert err_parent < 1.2, f"Parent nucleus jumped {err_parent:.2f} px at division handoff"
-    assert err_child < 1.2, f"Child nucleus jumped {err_child:.2f} px at division handoff"
-    assert abs(float(sim.nucleus_radii[target]) - rtm_pre) < 0.6
-    assert abs(float(sim.nucleus_radii[child_idx]) - rtp_pre) < 0.6
+    err_parent = float(np.linalg.norm(pos[target] - cm_pre))
+    err_child = float(np.linalg.norm(pos[child_idx] - cp_pre))
+    assert err_parent < 0.6, f"Parent nucleus jumped {err_parent:.2f} px at division handoff"
+    assert err_child < 0.6, f"Child nucleus jumped {err_child:.2f} px at division handoff"
+    assert abs(float(sim.nucleus_radii[target]) - rtm_pre) < 0.3
+    assert abs(float(sim.nucleus_radii[child_idx]) - rtp_pre) < 0.3
 
 
 def test_fucci_nocodazole_metaphase_arrest_and_showcase():

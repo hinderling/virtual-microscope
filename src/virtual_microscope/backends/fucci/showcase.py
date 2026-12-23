@@ -116,13 +116,12 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     """
     from virtual_microscope.backends.fucci import create_sim
 
-    sim = create_sim(n_cells=140, seed=seed)
+    sim = create_sim(n_cells=300, seed=seed)
     sim.state_devices["Temperature"] = {"state": "4", "label": "37"}
     sim.state_devices["Perfusion"] = {"state": "0", "label": "Off"}
 
-    # Advance into true homeostatic dynamic steady state (ongoing mitoses
-    # balanced by multi-step apoptotic blebbing & SYTOX-Blue+ deaths)
-    for _ in range(44):
+    # Let the culture fill most of the gaps
+    for _ in range(24):
         sim.step(dt=1.0)
 
     # 1 — Phase-contrast tissue monolayer (mitotic rounding + apoptotic blebs/pyknosis)

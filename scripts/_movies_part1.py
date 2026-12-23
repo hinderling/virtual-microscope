@@ -557,56 +557,35 @@ def movie_fish(seed: int = 0) -> list[np.ndarray]:
 
 # ── 12. fucci ────────────────────────────────────────────────────────────────
 
+def _fucci_views(sim) -> tuple[np.ndarray, np.ndarray]:
+    """The same moment in phase contrast and as a merge of the four dyes."""
+    from virtual_microscope.backends.fucci.showcase import _format_phase_contrast, _snap_4ch_merge
+
+    return _format_phase_contrast(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0)), _snap_4ch_merge(sim)
+
+
 def movie_fucci(seed: int = 0) -> list[np.ndarray]:
-    """10x Homeostatic FUCCI2 + H2B + SYTOX-Blue monolayer: steady-state balance -> Drug surge -> Wash recovery."""
+    """A crowded FUCCI culture at 20x: phase contrast -> four colours -> drug pulse -> wash and regrowth."""
     from virtual_microscope.backends.fucci import create_sim
-    from virtual_microscope.backends.fucci.showcase import (
-        _format_phase_contrast,
-        compose_fucci_h2b_rgb,
-    )
 
     stop_realtime_engine()
-    sim = create_sim(n_cells=140, seed=seed)
+    sim = create_sim(n_cells=320, seed=seed)
     sim.auto_step = False
-    sim.current_objectiv = 10
-    sim._dof = sim._dof_table.get(10, 6.0)
     sim.state_devices["Temperature"] = {"state": "4", "label": "37"}
     sim.state_devices["Perfusion"] = {"state": "0", "label": "Off"}
-
-    # Pre-warm into dense confluent homeostatic steady state
-    for _ in range(36):
+    for _ in range(12):
         sim.step(dt=1.0)
 
-    n_frames = 96
     frames: list[np.ndarray] = []
-    for i in range(n_frames):
-        # 0..37: Baseline homeostasis (mitoses <-> SYTOX-Blue+ apoptotic deaths)
-        # 38..61: Cytotoxic Perfusion=Drug pulse (SYTOX-Blue+ apoptosis surge)
-        # 62..95: Perfusion=Wash recovery (corpse clearance & renewed proliferation)
-        if i == 38:
+    sim.current_objectiv = 20
+    for i in range(120):
+        if i == 60:
             sim.state_devices["Perfusion"] = {"state": "4", "label": "Drug"}
-        elif i == 62:
+        elif i == 88:
             sim.state_devices["Perfusion"] = {"state": "6", "label": "Wash"}
-
-        if i > 0:
-            dt = 0.65 if i < 38 else (0.95 if i < 62 else 1.20)
-            sim.step(dt=dt)
-
-        bf = _format_phase_contrast(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0))
-        alpha = smoothstep(8, 18, i)
-        if alpha <= 0.0:
-            frames.append(bf)
-            continue
-
-        rfp = snap_mode(sim, mode=sim._cdt1_mode_id, exposure=50.0, intensity=1.0)
-        gfp = snap_mode(sim, mode=sim._geminin_mode_id, exposure=50.0, intensity=1.0)
-        h2b = snap_mode(sim, mode=sim._h2b_mode_id, exposure=50.0, intensity=1.0)
-        sytox = snap_mode(sim, mode=sim._sytox_mode_id, exposure=55.0, intensity=1.0)
-
-        fluo = compose_fucci_h2b_rgb(rfp, gfp, h2b, sytox=sytox)
-        comp = overlay_fluo_on_bf(bf, fluo, bf_weight=0.18, fluo_weight=1.0)
-        frames.append(crossfade(bf, comp, alpha))
-
+        sim.step(dt=0.4 if i < 60 else 0.6)
+        phase, dyes = _fucci_views(sim)
+        frames.append(crossfade(phase, dyes, smoothstep(14, 28, i)))
     return frames
 
 
