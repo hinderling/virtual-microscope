@@ -185,6 +185,7 @@ def compose(mode, img, scat, glare, F, fx0, fy0, vx0, vy0, scale, st, nuc, nrad,
                 for k in range(ruf.shape[0]):
                     if ruf[k, 5] > 0.0:
                         path += PATH_RUFFLE * _ruffle(ruf[k], wx, wy, d, wide, k1)
+                path *= 0.84 + 0.32 * look[1]       # some cells are simply thicker than others
                 if rnd > 0.0:
                     q = min(dp / rc, 1.0)
                     cap = PATH_ROUND * math.sqrt(q * (2.0 - q))
@@ -697,7 +698,7 @@ class CellRenderer:
             bright = p.fade[i] * (p.nuc_r[i] / max(p.st[i, S_NR], 1e-6)) ** 1.5 if p.mode[i] >= DYING else 1.0
             self._paint(1, target, self.none, self.none, i, sx, sy, view, bright)
             if p.cond[i] > 0.0:
-                self._chromosomes(target, i, sx, sy, view, 0.85 * p.cond[i], 0.7 * psf)
+                self._chromosomes(target, i, sx, sy, view, 1.35 * p.cond[i], 0.7 * psf)
             if target is not img:
                 target = _blur_small(target, math.hypot(psf, self._defocus(defocus - p.lift[i], blur_per_um)) + 0.01)
                 extra = target if extra is None else extra + target

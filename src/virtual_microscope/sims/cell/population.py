@@ -523,8 +523,9 @@ class Population:
         nucleus_push(self.phi, self.org, st, nuc, self.alive, push)
         # a cell crawling towards light pulls its nucleus along harder
         k = 1.0 - np.exp(-h / NUC_TAU * (1.0 + np.minimum(4.0 * st[:, S_LIT], 1.0)))
-        for c, (n, b) in enumerate(((S_NX, S_BX), (S_NY, S_BY))):
-            step = k * (st[:, b] - st[:, n]) + (1.0 - math.exp(-6.0 * h)) * push[:, c]
+        ahead = 0.5 * np.minimum(4.0 * st[:, S_LIT], 1.0)
+        for c, (n, b, m) in enumerate(((S_NX, S_BX, S_CX), (S_NY, S_BY, S_CY))):
+            step = k * (st[:, b] + ahead * (st[:, m] - st[:, b]) - st[:, n]) + (1.0 - math.exp(-6.0 * h)) * push[:, c]
             step = np.clip(step, -5.0 * h, 5.0 * h) * self.alive
             st[:, n] += step
             nuc[:, 2 + c] += (1.0 - math.exp(-h / 0.4)) * (step / h - nuc[:, 2 + c])

@@ -63,7 +63,7 @@ GRIP = 45.0             # friction of an edge that hangs on an adhesion
 GRIP_R = 2.3            # px of edge held by one adhesion
 CUSHION = 5.0           # px/s: the outline cannot be pulled across the nucleus
 CUSHION_W = 2.6         # px of cytoplasm around it
-CONTACT_STICK = 1.5     # px/s: edges that nearly touch zip up (cadherins), until one cell pulls away
+CONTACT_STICK = 0.9     # px/s: edges that nearly touch zip up (cadherins), except at the back of a cell
 CONTACT_PUSH = 11.0     # px/s per unit overlap
 CONTACT_FEEL = 0.34     # overlap of the soft outlines at which a neighbour is noticed
 CONTACT_FREE = 0.66     # ... and at which it pushes back
@@ -290,17 +290,16 @@ def _advance(i, phi, rac, lam, box, org, st, par, fa, bleb, occ, wall, light, ti
                         side = abs(-(x - cx) * ay + (y - cy) * ax)
                         pull += SQUEEZE * spindle * max(side - wide, 0.0)
                     li = light[wy, wx]
-                    pull += rear * (1.0 - li) * min(max(rx * back_x + ry * back_y, 0.0), 1.2)
+                    back = min(max(rx * back_x + ry * back_y, 0.0), 1.2)
+                    pull += rear * (1.0 - li) * back
                     pull *= (1.0 - 0.72 * hill) / (1.0 + GRIP * (1.0 - rnd) * grip[y, x])
                     v = push * (1.0 + LIGHT_PUSH * li * lit) * hill * slack - pull + 0.9 * fill * (0.35 + hill)
                     v += rnd * 5.0 * (target / area - 1.0)
                     if far < nr + 2.0 * CUSHION_W and fur == 0.0:
                         v += CUSHION * (1.0 - _ease((far - nr) / (2.0 * CUSHION_W)))
-                    if orphans and conn[y, x] == 0:
-                        v -= 3.0        # a pinched-off fragment dies back
                     v -= CONTACT_PUSH * max(other - CONTACT_FREE, 0.0)
                     if other > 0.01:
-                        v += CONTACT_STICK * (1.0 - rnd) * min(other / 0.05, 1.0) * max(1.0 - other / 0.6, 0.0)
+                        v += CONTACT_STICK * (1.0 - rnd) * max(1.0 - 2.5 * back, 0.0) * min(other / 0.05, 1.0) * max(1.0 - other / 0.6, 0.0)
                     if fur > 0.0:
                         u = (x - cx) * dx_ + (y - cy) * dy_
                         v += fur * (1.5 * min(abs(u) / 10.0, 1.0) - 4.6 * math.exp(-0.5 * (u / 3.2) ** 2))
@@ -309,6 +308,8 @@ def _advance(i, phi, rac, lam, box, org, st, par, fa, bleb, occ, wall, light, ti
                             d2 = (x + ox - bleb[i, k, 0]) ** 2 + (y + oy - bleb[i, k, 1]) ** 2
                             if d2 < 60.0:
                                 v += bleb[i, k, 2] * math.exp(-0.5 * d2 / 5.0)
+                    if orphans and conn[y, x] == 0:
+                        v = -3.5        # a pinched-off fragment dies back, light or not
                     v = min(max(v, -vcap), vcap)
                     # the patch is finite: nothing may grow out of it
                     m = min(min(x, P - 1 - x), min(y, P - 1 - y))
