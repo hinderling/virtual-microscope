@@ -196,7 +196,7 @@ class SuspendedParticles:
         self.wait = np.zeros(n)
         self.velocity = np.zeros((n, 2))
 
-        self.red_r = rng.normal(3.65, 0.16, n_red).clip(3.3, 4.0)
+        self.red_r = rng.normal(3.62, 0.24, n_red).clip(3.0, 4.1)
         self.red_x, self.red_y = self._anywhere(rng, self.red_r + 4.0)
         self.red_z = np.where(rng.random(n_red) < 0.55, 0.0, rng.uniform(1.0, 20.0, n_red))
         self.red_tilt = rng.uniform(0, np.pi, n_red) * (self.red_z > 0)

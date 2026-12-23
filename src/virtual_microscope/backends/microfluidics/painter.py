@@ -178,6 +178,9 @@ def _red_cell(phase, thick, cx, cy, dx, dy, r, tilt, axis, dimple, crumple, spik
     c1 = 7.83 - 2.9 * (c0 - 0.81)
     c2 = -4.39 + 1.1 * (c0 - 0.81)
     top = r / 3.9 * r / a
+    # No two are alike: the dimple sits off centre, the outline is more or less oval
+    lop = 0.34 * math.sin(23.0 * dimple)
+    oval = 0.10 + 0.08 * math.sin(41.0 * dimple)
     steps = max(1, int(math.sqrt(dx * dx + dy * dy) / 0.7) + 1)
     rad = 1.12 * r * ss + 1.5
     for q in range(steps):
@@ -191,12 +194,15 @@ def _red_cell(phase, thick, cx, cy, dx, dy, r, tilt, axis, dimple, crumple, spik
                     for v in range(sub):
                         x = (i - px + (u + 0.5) / sub - 0.5) / ss
                         y = (j - py + (v + 0.5) / sub - 0.5) / ss
-                        e = ((x * ca + y * sa) / a) ** 2 + ((y * ca - x * sa) / r) ** 2
+                        xa = (x * ca + y * sa) / a
+                        yr = (y * ca - x * sa) / r
+                        e = xa * xa + yr * yr
+                        f = min(1.0, (xa - lop) ** 2 + yr * yr)
                         # out of round, and the crenated ones have a scalloped rim
                         g = math.atan2(y, x) - axis
-                        e *= 1.0 + 0.07 * math.cos(2.0 * g + 9.0 * dimple) + crumple * math.cos(spikes * g + dimple)
+                        e *= 1.0 + oval * math.cos(2.0 * g + 9.0 * dimple) + crumple * math.cos(spikes * g + dimple)
                         if e < 1.0:
-                            acc += math.sqrt(1.0 - e) * (c0 + e * (c1 + e * c2))
+                            acc += math.sqrt(1.0 - e) * (c0 + f * (c1 + f * c2))
                 acc *= top / (sub * sub * steps)
                 thick[j, i] += acc
                 phase[j, i] += RED_INDEX * acc
