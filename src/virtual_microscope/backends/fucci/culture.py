@@ -22,7 +22,7 @@ CELL_AREA = 660.0            # um^2 per cell in a confluent sheet
 MAX_STEP = 0.25              # longest step of the mechanics (s)
 N_CHROM = 42                 # chromosomes that are drawn per mitotic cell
 N_NUCLEOLI = 5
-N_FRAG, N_BLEB = 6, 9
+N_FRAG, N_BLEB = 6, 12
 HELD_AT = 0.45               # a spindle poison holds cells here (share of mitosis)
 SPLIT = 0.52                 # start of anaphase (share of mitosis)
 
@@ -93,11 +93,11 @@ class Corpses:
         self.frag[k, :, 3] = rng.uniform(0.75, 1.25, N_FRAG)
         self.frag[k, :, 4] = rng.uniform(0.0, 0.28, N_FRAG)
         self.frag[k, :, 5] = rng.uniform(0.0, 0.08, N_FRAG)
-        self.bleb[k, :, 0] = rng.uniform(0, mc.TAU) + np.arange(N_BLEB) * mc.TAU / N_BLEB + rng.uniform(-0.45, 0.45, N_BLEB)
-        self.bleb[k, :, 1] = rng.uniform(0.16, 0.46, N_BLEB) ** 1.1
+        self.bleb[k, :, 0] = rng.uniform(0, mc.TAU) + mc.TAU * rng.beta(1.3, 1.9, N_BLEB)
+        self.bleb[k, :, 1] = np.clip(rng.lognormal(-1.35, 0.55, N_BLEB), 0.09, 0.72)
         self.bleb[k, :, 2] = mc.TAU / rng.uniform(2.2, 5.0, N_BLEB)
         self.bleb[k, :, 3] = rng.uniform(0, mc.TAU, N_BLEB)
-        self.bleb[k, :, 4] = rng.uniform(0.75, 1.12, N_BLEB)
+        self.bleb[k, :, 4] = rng.uniform(0.25, 1.12, N_BLEB)
         self.bleb[k, :, 5] = rng.uniform(0.02, 0.35, N_BLEB)
         return k
 

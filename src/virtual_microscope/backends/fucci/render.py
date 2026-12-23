@@ -102,7 +102,9 @@ class View:
     def _lobes(self) -> np.ndarray:
         c = self.c
         gain = np.array([0.075, 0.075, 0.05, 0.05, 0.032, 0.032])
-        return c.w[:, mc.W_LOBE:mc.W_LOBE + 6] * gain * (1.0 - 0.72 * c.rnd)[:, None]
+        # Cells with room around them reach out with a few broad lobes
+        reach = (1.0 + 0.8 * (1.0 - ramp(0.02, 0.16, c.press))) * (1.0 - 0.72 * c.rnd)
+        return c.w[:, mc.W_LOBE:mc.W_LOBE + 6] * gain * reach[:, None]
 
     def remains(self, buf, amp) -> None:
         """Condensed chromatin of dying cells: one ball or several unequal ones."""
@@ -165,7 +167,7 @@ class View:
         seen = self._seen(x, y, 1.62 * R + 2.0)
         rows = {"cell": cell, "x": x, "y": y, "R": R, "e1": c.e1[cell] * flat, "e2": c.e2[cell] * flat, "lob": lob,
                 "gain": 1.0 + 7.0 * c.rnd[cell], "pinch": c.pinch[cell], "rnd": c.rnd[cell], "off": c.tex[shape],
-                "wob": 0.25 + 0.95 * flat, "nx": (c.wx[nuc] - x + 0.5 * c.W) % c.W - 0.5 * c.W,
+                "wob": 0.20 + (0.40 + 0.55 * ramp(0.02, 0.16, c.press[cell])) * flat, "nx": (c.wx[nuc] - x + 0.5 * c.W) % c.W - 0.5 * c.W,
                 "ny": (c.wy[nuc] - y + 0.5 * c.H) % c.H - 0.5 * c.H, "rn": np.sqrt(np.maximum(c.narea[nuc], 60.0) / math.pi),
                 "tone": 0.80 + 0.40 * ((c.id[cell] * 0.618) % 1.0)}
         rows = {q: v[seen] for q, v in rows.items()}
@@ -278,7 +280,7 @@ class View:
             out = ramp(b[:, :, 5], b[:, :, 5] + 0.12, p) * (beat * (1.0 - late) + late)
             core = d.r0[on][:, None] * (0.60 - 0.16 * ramp(0.0, 0.7, p))
             core = np.minimum(core, 9.0)
-            dist = core * (0.62 + 0.42 * out * b[:, :, 4] + 0.25 * late * b[:, :, 4])
+            dist = core * (0.15 + 0.85 * b[:, :, 4]) * (0.72 + 0.28 * out + 0.22 * late)
             x, y = d.x[on][:, None] + dist * np.cos(b[:, :, 0]), d.y[on][:, None] + dist * np.sin(b[:, :, 0])
             r = core * b[:, :, 1] * (0.35 + 0.75 * out)
             body = ramp(0.06, 0.40, p) * fade

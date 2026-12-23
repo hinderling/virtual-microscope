@@ -114,8 +114,9 @@ def push_bodies(dt, W, H, n, here, x, y, vx, vy, pol, speed, turn, R, rnd, e1, e
         y[i] = (y[i] + uy * dt) % H
         press[i] += (load[i] - press[i]) * kp
         # Squeezed along one axis, a cell gets shorter there and longer across; crawling stretches it
-        g1 = -0.20 * s1[i] + elong[i] * math.cos(2.0 * pol[i])
-        g2 = -0.20 * s2[i] + elong[i] * math.sin(2.0 * pol[i])
+        own = elong[i] * (1.0 + 0.6 * max(0.0, 1.0 - press[i] / 0.15))
+        g1 = -0.20 * s1[i] + own * math.cos(2.0 * pol[i])
+        g2 = -0.20 * s2[i] + own * math.sin(2.0 * pol[i])
         m = math.hypot(g1, g2)
         if m > 0.38:
             g1, g2 = g1 * 0.38 / m, g2 * 0.38 / m

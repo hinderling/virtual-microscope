@@ -115,7 +115,8 @@ def draw_nuclei(buf, ox, oy, sc, W, H, idx, x, y, ang, nr, amp, soft, grain, ta,
                         dd = math.sqrt(du * du * (1.0 + e) + dv * dv * (1.0 - e)) / rn - ragged
                         if dd < 1.9:
                             f_in = _step((1.22 + sf / rn * 0.5 - dd) / (0.42 + sf / rn))
-                            f *= 1.0 - hole * f_in * (1.0 - 0.32 * abs(nucleoli[k, p, 3]))
+                            faint = rn * rn / (rn * rn + 0.7 * soft[k] * soft[k])       # washed out by blur
+                            f *= 1.0 - hole * faint * f_in * (1.0 - 0.32 * abs(nucleoli[k, p, 3]))
                             if hole > 0.0:                # chromatin is packed around the nucleolus
                                 f += 0.16 * hole * g / (g + 0.1) * math.exp(-((dd - 1.4) / 0.35) ** 2)
                     buf[j, i] += amp[k] * edge * val * max(f, 0.05)
