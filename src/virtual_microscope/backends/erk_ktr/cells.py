@@ -33,7 +33,7 @@ Crawling (adhere - protrude - pull - release)
   a second and polarity turns away (contact inhibition of locomotion).  Edges that stay
   together form a junction: it closes the cleft, pulls both cells into one curved border,
   is stretched when one of them walks off, and finally peels open.  Signalling loosens it, so
-  that light can lead a cell out of its island.
+  that light can lead a cell out of its island.  Newborn sisters do not join: they crawl off each other.
 
 Cells also divide and die, see ``life.py``.
 

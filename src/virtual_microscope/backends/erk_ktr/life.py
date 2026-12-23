@@ -4,9 +4,10 @@ Time is compressed, a second of simulation stands for one or two minutes of a re
 so a division takes about half a minute and the first ones are seen right after opening.
 
 * **Division** (``MITOSIS``, clock in seconds): chromatin condenses while the cell lets go of
-  the glass and rounds up, the chromosomes gather in a metaphase plate, the chromatids are pulled
-  apart, the cell stretches, furrows and is replaced by two daughters of half the volume.  They
-  respread, their chromatin decondenses, and they grow back to full size.
+  the glass, on one side first, and rounds up.  The chromosomes gather in a ragged metaphase plate,
+  the chromatids are pulled apart, a furrow bites in, deeper from one side, and new membrane closes
+  between two daughters of about half the volume, never quite equal.  They peel apart, respread
+  at their own pace, their chromatin decondenses, and they grow back to full size.
 * **Apoptosis** (``DYING``): the cell shrinks and blebs, its nucleus collapses and breaks into
   pieces, and the corpse comes off the glass and drifts out of focus.
 * **ERK pulses.**  A dying cell makes its neighbours fire.  They relay the pulse to theirs, over

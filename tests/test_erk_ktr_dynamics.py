@@ -512,6 +512,39 @@ class TestLifeCycle:
         assert [e[1] for e in sim.lineage] == ["division"]
         assert change.max() < 3.0 * np.median(change) + 0.15
 
+    def test_round_cells_are_not_discs(self):
+        """A detached cell has an uneven, moving cortex, before and after it divides."""
+        sim = make(seed=2, n_cells=30)
+        p = sim.population
+        i = int(np.argmin(np.hypot(*(sim.centers - sim.wells[0]).T)))
+        p.state[i, cl.STAGE], p.state[i, cl.CLOCK] = life.MITOSIS, 0.0
+        for t, rows in ((18.0, lambda: [i]), (31.0, lambda: np.flatnonzero(p.state[:, cl.AGE] < 5.0))):
+            run(sim, t - sim.time, 0.1)
+            for k in rows():
+                show = lambda: sim.renderer._geometry(np.array([k]), sim.time)["r"][0].copy()
+                r = show()
+                assert 0.015 < r.std() / r.mean() < 0.20
+                sim.step(0.5)
+                assert 0.05 < np.abs(show() - r).mean() < 1.5
+                break
+
+    def test_sisters_peel_apart(self):
+        """They are unequal, move off each other and do not stay glued along a line."""
+        apart, sizes = [], []
+        for seed in range(4):
+            sim = make(seed=seed, n_cells=12)
+            p = sim.population
+            i = int(np.argmin(np.hypot(*(sim.centers - sim.wells[0]).T)))
+            p.state[i, cl.STAGE], p.state[i, cl.CLOCK], p.state[i, cl.SPINDLE] = life.MITOSIS, 0.0, p.state[i, cl.AXIS]
+            run(sim, life.T_SPLIT + 0.05, 0.1)
+            a, b = (p.row_of[k] for k in sim.lineage[-1][3:])
+            start = np.hypot(*(p.centers[a] - p.centers[b]))
+            sizes.append((p.radii[a] ** 2).sum() / (p.radii[b] ** 2).sum())
+            run(sim, 12.0, 0.1)
+            apart.append(np.hypot(*(p.centers[a] - p.centers[b])) - start)
+        assert min(apart) > 2.0 and np.median(apart) > 8.0
+        assert np.abs(np.log(sizes)).max() > 0.08
+
     def test_a_corpse_is_out_of_sight_before_it_goes(self):
         sim = make(seed=2, n_cells=30)
         i = int(np.argmin(np.hypot(*(sim.centers - sim.wells[0]).T)))

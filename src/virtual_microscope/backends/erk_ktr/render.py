@@ -1,7 +1,7 @@
 """Cell renderer: from one description of each cell to every optical channel.
 
 Each visible cell is described by a height map (thin margin, soft flank, body that is highest over
-the nucleus, sphere or dumbbell when rounded up), a nucleus or its condensed chromosomes, and
+the nucleus, one or two uneven balls when rounded up), a nucleus or its condensed chromosomes, and
 organelles.  All channels are read from that same description:
 
 * **phase contrast** (mode 0): the optical path of cytoplasm, nucleus, nucleoli and
@@ -15,9 +15,9 @@ organelles.  All channels are read from that same description:
 * **mScarlet** (mode 4): ERK-KTR concentration x thickness, nucleus against cytoplasm.
 
 Everything that moves inside a cell (organelles, cytosol grain, nuclear outline) is a
-fixed random function of simulated time, so rendering needs no state and changes none.  When a cell
-divides, its organelles are out of sight (it is round) and texture and expression are inherited, so
-that the picture of the two daughters continues that of their mother.
+fixed random function of simulated time, so rendering needs no state and changes none.  The uneven
+cortex of a round cell is a function of place and time, and its chromosomes, organelles, texture and
+expression are handed down, so that the picture of two daughters continues that of their mother.
 """
 
 from __future__ import annotations

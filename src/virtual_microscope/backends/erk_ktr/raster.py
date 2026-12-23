@@ -175,7 +175,6 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, lens, scale, origin, cen, rim, 
     step = tex_scale / scale
     fstep, fine_scale = F(step), F(tex_scale)
     size = fine.shape[0] - 1
-    size_web = web.shape[0] - 1
     o1, o2 = 0.37 * size, 0.61 * size
     RHO, TH, RAY, SH, ACT, JN = np.empty(w, F), np.empty(w, F), np.empty(w, F), np.empty(w, F), np.empty(w, F), np.empty(w, F)
     D, G1, G2, G3 = np.empty(w, F), np.empty(w, F), np.empty(w, F), np.empty(w, F)
