@@ -1,16 +1,16 @@
-"""fucci backend for virtual-microscope (Homeostatic FUCCI2 + H2B + SYTOX-Blue Monolayer)."""
+"""fucci backend for virtual-microscope: a crowded living culture with FUCCI2, H2B and SYTOX-Blue."""
 
 BACKEND_INFO = {
     "description": (
-        "Simulates a homeostatic proliferating & apoptosing epithelial monolayer "
-        "with 4-color live-cell fluorescence: FUCCI2 cell-cycle reporters "
-        "(mCherry-Cdt1 G1 red, mVenus-Geminin S/G2/M green, golden-amber G1/S), "
-        "constitutive H2B-miRFP670 chromatin (mitotic chromosome segregation & "
-        "apoptotic pyknosis/karyorrhexis), and orthogonal SYTOX-Blue dead-cell "
-        "viability staining. At physiological baseline (37°C, Perfusion=Off), "
-        "ongoing mitoses continuously balance multi-step apoptotic turnover "
-        "(surface blebbing -> chromatin condensation -> SYTOX-Blue permeabilization "
-        "-> extrusion) to sustain a tight homeostatic steady state indefinitely."
+        "A crowded, living HeLa-like culture with 4-color fluorescence: FUCCI2 "
+        "cell-cycle reporters (mCherry-Cdt1 red in G1, mVenus-Geminin green in "
+        "S/G2/M, both in early S), H2B-miRFP670 chromatin and the dead-cell stain "
+        "SYTOX-Blue. Cells crawl, push, flatten against each other and close the "
+        "gaps in the sheet; nuclei touch, dent and overlap. Cells round up, line "
+        "up their chromosomes and divide into two colourless daughters; others "
+        "bleb, break into fragments and float away. Phase contrast shows the same "
+        "cells with organelles, nucleoli and halos. In a full dish births and "
+        "deaths balance for as long as you watch."
     ),
     "channels": [
         "phase-contrast",
@@ -30,8 +30,8 @@ BACKEND_INFO = {
         "SIMPattern",
     ],
     "specimen": (
-        "Homeostatic confluent epithelial monolayer with FUCCI2 + H2B-miRFP670 "
-        "chromatin + SYTOX-Blue apoptotic viability stain"
+        "Dense epithelial cancer cell culture with FUCCI2 + H2B-miRFP670 "
+        "chromatin + SYTOX-Blue dead-cell stain"
     ),
     "modality": "Phase-contrast + 4-color epifluorescence",
     "instrument_class": "compound_microscope",
@@ -54,20 +54,23 @@ BACKEND_INFO = {
         "Temperature >= 42°C for thermal apoptosis (low temp slows cell cycle); "
         "and Reset='Trigger' to restore a fresh monolayer. Query "
         "sim.get_fucci_state() for phase counts, n_alive, n_apoptotic, "
-        "n_sytox_positive, total_divisions, total_apoptoses, and total_extrusions."
+        "n_sytox_positive, total_divisions, total_apoptoses, and total_extrusions. "
+        "To grade a segmentation, compare it with sim.get_label_image('nuclei') or "
+        "('cells'): the true outline of every cell in the current field of view, "
+        "labelled with sim.cell_ids; sim.mother_ids gives the lineage."
     ),
     "device_effects": {
         "Temperature": "37°C optimal homeostasis; low temp slows cycle (Q10 ~ 2.0); >= 42°C induces thermal apoptosis",
         "Perfusion": "'Drug' (4) induces staurosporine cytotoxicity & SYTOX-Blue+ apoptosis surge; 'Drug_B' (5) induces cytostatic G1 arrest (CDK4/6i) without killing; 'Wash'/'Off' clears drug for proliferation recovery",
         "Fluidics": "'drug_A' delivers cytotoxic apoptosis inducer after dead-volume delay; 'drug_B' delivers cytostatic G1 inhibitor; 'buffer' washes out",
-        "Reset": "Triggering Reset restores a fresh confluent homeostatic baseline monolayer",
+        "Reset": "Triggering Reset puts a fresh dish on the stage",
     },
     "key_parameters": {
-        "n_cells": "Initial dense monolayer cell count (default 135)",
-        "g1_duration": "G1 phase duration in steps (default 30)",
-        "s_duration": "S phase duration in steps (default 15)",
-        "g2_duration": "G2 phase duration in steps (default 10)",
-        "m_duration": "M phase duration in steps (default 8)",
+        "n_cells": "Cells at the start (default 340; about 400 fill a 512 um field, fewer start as islands)",
+        "g1_duration": "G1 phase duration in s for cells with room to grow (default 30)",
+        "s_duration": "S phase duration in s for cells with room to grow (default 15)",
+        "g2_duration": "G2 phase duration in s for cells with room to grow (default 10)",
+        "m_duration": "M phase duration in s (default 8)",
     },
 }
 
