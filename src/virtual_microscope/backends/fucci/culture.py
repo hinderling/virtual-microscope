@@ -127,7 +127,7 @@ class Culture:
         # Body
         self.x, self.y, self.vx, self.vy, self.pol = f(), f(), f(), f(), f()
         self.size, self.speed0, self.elong, self.press = f(), f(), f(), f()
-        self.R, self.e1, self.e2, self.lobe_gain = f(), f(), f(), f()
+        self.R, self.e1, self.e2 = f(), f(), f()
         self.freq, self.wave, self.w = f(mc.N_WANDER), f(mc.N_WANDER), f(mc.N_WANDER)
         # Cell cycle
         self.phase, self.timer = i.copy(), f()
