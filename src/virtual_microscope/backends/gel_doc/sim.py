@@ -77,6 +77,9 @@ class GelDocSim:
     supports_transmitted: bool = False
     continuous: bool = True
     wellplate_supported: bool = False
+    # World px across the image per objective. The bridge derives the stage
+    # travel from it: the view never leaves the tray, so at 10x it cannot move.
+    _FOV_MAP: dict = {10: 512, 20: 256, 40: 128, 100: 64}
     sample_capabilities: dict = {
         "instrument_class": "gel_doc",
         "supports_transmitted": False,
@@ -171,6 +174,7 @@ class GelDocSim:
         self._front_dose = np.clip(1.0 + smooth_curve(rng, 97, 3 * self.n_lanes, 0.38), 0.2, 1.9)
         # The stain leaving an agarose gel: ragged front, slower at the sides
         self._stain_front = smooth_curve(rng, 97, 9, 5.0) + smooth_curve(rng, 97, 30, 1.5) + 9.0 * x * x
+        self._grain = None  # made at the first closer look
         self._make_camera(rng)
         self._restore_opening()
 
@@ -262,7 +266,7 @@ class GelDocSim:
     def _view(self):
         """World position of the image corner and image px per world px."""
         w, h = self.viewport_width, self.viewport_height
-        scale = w * self.current_objectiv / 5120.0
+        scale = w / float(self._FOV_MAP[self.current_objectiv])
         x0 = self.width / 2 + float(self.camera_offset[0]) - 0.5 * w / scale
         y0 = self.height / 2 + float(self.camera_offset[1]) - 0.5 * h / scale
         return x0, y0, scale
@@ -282,8 +286,22 @@ class GelDocSim:
                                              borderMode=cv2.BORDER_REPLICATE), 0.0)
                 for k, a in self._layers[res].items()
             }
+            self._add_surface(view)
             self._view_key = key
         return self._static
+
+    def _add_surface(self, view):
+        """Fine grain of the gel or membrane, which only a closer look resolves."""
+        x0, y0, scale = view
+        strength = min(1.0, max(0.0, (scale - 1.0) / 3.0))
+        if strength == 0.0:
+            return
+        if self._grain is None:
+            self._grain = scene.surface_grain(self._modality, self._seed)
+        grain = scene.sample_tile(self._grain, x0, y0, scale, self.viewport_width, self.viewport_height)
+        grain = np.maximum(1.0 + strength * grain, 0.0)
+        for k in {"agarose": ("gel",), "western": ("haze",), "coomassie": ("od", "stain")}[self._modality]:
+            self._static[k] = self._static[k] * grain
 
     def _sample_view(self, view):
         """Draw DNA or protein (and tracking dye) at the resolution of the view."""
@@ -408,26 +426,39 @@ class GelDocSim:
     def get_band_table(self) -> list[dict]:
         """Every band on the gel as it is now, for grading densitometry.
 
-        ``x``, ``y`` are image px at 10x with the stage at zero; ``amount`` is what
-        was really loaded, i.e. what the background-corrected band volume is
-        proportional to; ``nominal`` is the number in the experiment.
+        ``x``, ``y`` are pixel coordinates in the picture taken now, with the
+        present stage position and objective (``in_view`` tells whether the band
+        is on it); ``amount`` is what was really loaded, i.e. what the
+        background-corrected band volume is proportional to; ``nominal`` is the
+        number in the experiment.
         """
         run = self.run
+        px, py = self._to_image()
+        w, h = self.viewport_width, self.viewport_height
         rb = run.ribbons(self._migration_progress, self._rest if self._is_dna else 0.0)
         mid = N_NODES // 2
-        return [
+        table = [
             {
                 "lane": int(run.lane[i]),
                 "label": self._conditions[run.lane[i]].get("label", f"Lane {run.lane[i] + 1}"),
                 "is_ladder": bool(run.is_ladder[i]),
                 "size": float(run.size[i]),
-                "x": round(float(rb["X"][i, mid]), 2),
-                "y": round(float(rb["Y"][i, mid]), 2),
+                "x": round(float(px(rb["X"][i, mid])), 2),
+                "y": round(float(py(rb["Y"][i, mid])), 2),
                 "amount": round(float(run.amount[i]), 4),
                 "nominal": round(float(run.nominal[i]), 4),
             }
             for i in np.flatnonzero(run.listed & (run.kind == BAND))
         ]
+        for band in table:
+            band["in_view"] = bool(0 <= band["x"] <= w - 1 and 0 <= band["y"] <= h - 1)
+        return table
+
+    def _to_image(self):
+        """World position -> pixel coordinate in the present view, for x and y."""
+        self._update_objectif()
+        x0, y0, scale = self._view()
+        return (lambda x: (x - x0) * scale - 0.5), (lambda y: (y - y0) * scale - 0.5)
 
     def get_ground_truth(self) -> dict:
         """What is on the gel.
@@ -435,7 +466,9 @@ class GelDocSim:
         conditions, ladder_sizes (= ladder_mw), n_lanes, gel_type, is_dna,
         size_unit and experiment_name describe the experiment. band_positions maps
         size to the fraction of the run length covered at the end of a run (lanes
-        deviate a little: smile, wells). bands lists where every band is now, and
+        deviate a little: smile, wells). Everything in px (bands, lanes, run length)
+        refers to the present view and follows stage and objective. bands lists
+        where every band is now, and
         ladder_carryover the lanes with a faint copy of the ladder (as a fraction).
         Not listed: smears, primer-dimers, host proteins and unspecific bands, all
         much weaker than the bands of the experiment.
@@ -444,6 +477,8 @@ class GelDocSim:
         for cond in self._conditions:
             sizes.update(float(k) for k in (cond.get("bands") or {}))
         g = self.geometry
+        px, py = self._to_image()
+        scale = self._view()[2]
         lanes = [g.to_world(u, g.well_v) for u in g.lane_u]
         ladder = sorted(self._ladder, reverse=True)
         return {
@@ -466,9 +501,9 @@ class GelDocSim:
                 s: round(float(self.run.distance(s)), 4) for s in sorted(sizes, reverse=True)
             },
             "run_progress": round(self._migration_progress, 4),
-            "run_length_px": round(g.run_length, 1),
-            "lane_starts_px": [(round(float(x), 1), round(float(y), 1)) for x, y in lanes],
-            "lane_widths_px": [round(float(t), 1) for t in g.tooth],
+            "run_length_px": round(g.run_length * scale, 1),
+            "lane_starts_px": [(round(float(px(x)), 1), round(float(py(y)), 1)) for x, y in lanes],
+            "lane_widths_px": [round(float(t) * scale, 1) for t in g.tooth],
             "bands": self.get_band_table(),
             "ladder_carryover": dict(self.run.carryover),
         }

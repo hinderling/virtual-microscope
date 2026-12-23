@@ -21,10 +21,12 @@ BACKEND_INFO = {
         "nearest ladder lane. Quantify bands by background-corrected volume, and lower the "
         "exposure first: white bands are saturated. On a blot, Reset adds fresh substrate; "
         "image early, because the strongest bands use it up first. get_ground_truth()['bands'] "
-        "lists every band with its present position and loaded amount."
+        "lists every band with its loaded amount and its position in the present view. Zoom in "
+        "with the Objective and move the XYStage to inspect single lanes."
     ),
     "device_effects": {
         "Objective": "Switches imaging magnification (10x full gel overview, 20x/40x zoomed lane detail)",
+        "XYStage": "Moves the tray under the camera to look around when zoomed in; at 10x the whole gel is in view and the stage stays centred",
         "Reset": "Loads the gel again and starts the run from the wells (blot: adds fresh ECL substrate)",
     },
     "key_parameters": {
