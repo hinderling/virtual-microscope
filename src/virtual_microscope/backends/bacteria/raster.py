@@ -17,8 +17,8 @@ LOBES = 8                   # nucleoid lobes that can be told apart in a filamen
 
 # Columns of the per-cell table
 (G_RADIUS, G_AXIS, G_PINCH, G_LEVEL, G_TEX_SHIFT, G_TEX_PHASE, G_WOBBLE,
- G_DNA, G_LOBE_LEN, G_LOBE_WID, G_ROUGH, G_INC_U, G_INC_V, G_INC_R, G_INC_AMP, G_MOTTLE) = range(16)
-N_COLUMNS = 16
+ G_DNA, G_LOBE_LEN, G_LOBE_WID, G_INC_U, G_INC_V, G_INC_R, G_INC_AMP, G_MOTTLE) = range(15)
+N_COLUMNS = 15
 
 PHASE, CYTOPLASM, DNA = 0, 1, 2
 
@@ -170,7 +170,6 @@ def paint(sheets, slot, heights, axes, geom, lobes, ox, oy, scale, ss, what, til
         wob = geom[c, G_WOBBLE]
         dna = geom[c, G_DNA]
         ll, lw = geom[c, G_LOBE_LEN], geom[c, G_LOBE_WID]
-        rough = geom[c, G_ROUGH]
         mottle = geom[c, G_MOTTLE]
         inv = 1.0 / (fine * fine)
         soft = 0.29 / fine
@@ -201,7 +200,7 @@ def paint(sheets, slot, heights, axes, geom, lobes, ox, oy, scale, ss, what, til
                 # Nucleoid: a ragged, lobed body that keeps away from wall and poles
                 nuc = 0.0
                 if dna > 0.0:
-                    vv = v + 0.05 * tex * rough
+                    vv = v + 0.05 * tex
                     for q in range(LOBES):
                         a = (u - lobes[c, q, 0]) / ll
                         if abs(a) >= 1.0:

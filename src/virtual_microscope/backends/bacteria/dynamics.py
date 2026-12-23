@@ -27,7 +27,7 @@ SWEEPS = 3                   # constraint sweeps per substep
 CHAMBER_HEIGHT = 50.0        # µm
 
 _SPEED_TAU = 0.09            # s, flagellar bundle forming / falling apart
-_TUMBLE_TURN = 9.0          # rad/s, fastest turn during a tumble
+_TUMBLE_TURN = 9.0           # rad/s, fastest turn during a tumble
 _TUMBLE_SPEED = 0.12         # fraction of the run speed kept during a tumble
 _TURN_TAU = 0.6              # s, memory of the turning rate during a run
 _NEAR_GLASS = 3.0            # µm, height below which the glass guides a swimmer

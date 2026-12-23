@@ -181,7 +181,6 @@ class BacteriaRenderer:
         dna = sim._dapi_cell_factor[vis]
         g[:, raster.G_LOBE_LEN] = sim._lobe_len[vis] * (1.0 + 0.5 * ghost)
         g[:, raster.G_LOBE_WID] = 0.68 * g[:, raster.G_RADIUS]
-        g[:, raster.G_ROUGH] = 1.0
         half = 0.5 * g[:, raster.G_AXIS]
         g[:, raster.G_INC_U] = sim._inclusion_pole[vis] * (half - 0.05)
         g[:, raster.G_INC_V] = 0.12 * np.sin(sim._wobble[vis] + 0.21 * sim._time)
