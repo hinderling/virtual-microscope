@@ -24,12 +24,12 @@ from numba import njit
 from virtual_microscope.backends.volvox import pond as life
 from virtual_microscope.backends.volvox.lattice import inversion_profile
 from virtual_microscope.backends.volvox.optics import (
-    CELL_RADIUS, OBJECTIVES, collapse, get_bank, new_accumulators, stamp_cells, LEVELS,
+    CELL_RADIUS, LEVELS, OBJECTIVES, _blend, collapse, get_bank, new_accumulators, stamp_cells,
 )
 
 GEL = life.GEL
 YOUNG_GONIDIA = 1.6             # gonidia of juveniles are small but densely packed with chloroplast
-HALO = 0.30                     # log(I/I0) of the brightest possible halo
+HALO = 0.23                     # log(I/I0) of the brightest possible halo
 N_SIL = 256                     # angular samples of an outline
 WALL_SIGMA = np.array([0.0, 1.1, 2.2, 4.4, 8.8, 17.6, 40.0], np.float32)   # blur bins, viewport px
 
@@ -75,14 +75,18 @@ def _surface(ux, uy, uz, R, harm, frame, holes, dents, out):
 
 @njit(cache=True, nogil=True, fastmath=True)
 def place_cells(rows, n0, u, size, tone, depth, tilt, scatter, R, harm, frame, holes, dents,
-                cx, cy, cz, scale, csize, amp, loose, vw, vh, margin):
+                cx, cy, cz, scale, csize, amp, loose, thin, vw, vh, margin):
     """Append the somatic cells of one spheroid to ``rows``; returns the new row count.
 
     ``cx, cy`` is the centre in viewport pixels, ``cz`` its height above focus (um); ``loose``
-    (um) lets the cells of a dissolving spheroid drift apart.
+    (um) lets the cells of a dissolving spheroid drift apart.  Where neighbouring cells blur into each
+    other, ``thin`` -> 1 lets every fourth cell stand in for its neighbours (far out of focus).
     """
     p = np.empty(3)
     for i in range(len(u)):
+        share = 1.0 + 3.0 * thin if i % 4 == 0 else 1.0 - thin
+        if share < 0.004:
+            continue
         _surface(u[i, 0], u[i, 1], u[i, 2], R, harm, frame, holes, dents, p)
         g = 1.0 + depth[i] * csize / R
         x = cx + (p[0] * g + loose * scatter[i, 0]) * scale
@@ -96,7 +100,7 @@ def place_cells(rows, n0, u, size, tone, depth, tilt, scatter, R, harm, frame, h
         for k in range(3):
             rows[n0, 3 + k] = s * (frame[k, 0] * a0 + frame[k, 1] * a1 + frame[k, 2] * a2)
         rows[n0, 6] = csize * size[i]
-        rows[n0, 7] = amp * tone[i]
+        rows[n0, 7] = amp * tone[i] * share
         rows[n0, 8] = i
         n0 += 1
     return n0
@@ -177,10 +181,16 @@ def draw_outline(buf, cx, cy, scale, sil, dz, gain, spread, gap, mode):
 @njit(cache=True, nogil=True, fastmath=True)
 def _splat(buf, x, y, a):
     h, w = buf.shape
-    if x < 0 or y < 0 or x >= w - 1 or y >= h - 1:
+    if x <= -1 or y <= -1 or x >= w or y >= h:
         return
-    i, j = int(x), int(y)
+    i, j = int(np.floor(x)), int(np.floor(y))
     f, g = x - i, y - j
+    if i < 0 or j < 0 or i >= w - 1 or j >= h - 1:        # partly outside: keep what falls into the image
+        for dj, wj in ((0, 1 - g), (1, g)):
+            for di, wi in ((0, 1 - f), (1, f)):
+                if 0 <= i + di < w and 0 <= j + dj < h:
+                    buf[j + dj, i + di] += a * wi * wj
+        return
     buf[j, i] += a * (1 - f) * (1 - g)
     buf[j, i + 1] += a * f * (1 - g)
     buf[j + 1, i] += a * (1 - f) * g
@@ -228,13 +238,14 @@ def draw_flagella(buf, rows, n0, n1, scale, phase, reach_z, amp, body_axis):
 
 @njit(cache=True, nogil=True, fastmath=True)
 def draw_walls(b0, b1, b2, b3, b4, b5, b6, u, start, corner, vertices, tone, R, harm, frame, holes, dents, cx, cy, cz,
-               scale, spread, wall, bubble, dash, amp, loose, scatter, vw, vh):
+               scale, spread, wall, bubble, dash, amp, loose, thin, grain, scatter, vw, vh):
     """Matrix compartments: each cell sits in its own closed, rounded chamber.
 
     The chamber outline is the quadratic B-spline of the Voronoi polygon.  It touches the outlines of
     the neighbours in the middle of every edge and leaves small gaps at the corners, as the PhII:YFP
     walls of an expanding spheroid do.  ``bubble`` < 1 pulls it back towards the polygon.
-    Points are collected in buffers by the amount of defocus.
+    Points ``grain`` px apart are collected in buffers by the amount of defocus; ``thin`` as in
+    :func:`place_cells`.
     """
     nv = len(vertices)
     P = np.empty((nv, 3), np.float32)
@@ -253,7 +264,10 @@ def draw_walls(b0, b1, b2, b3, b4, b5, b6, u, start, corner, vertices, tone, R, 
         if x < -lim or y < -lim or x > vw + lim or y > vh + lim:
             continue
         lx, ly, lz = loose * scatter[i, 0], loose * scatter[i, 1], loose * scatter[i, 2]
-        a = amp * (0.62 + 0.38 * tone[i])
+        share = 1.0 + 3.0 * thin if i % 4 == 0 else 1.0 - thin
+        if share < 0.004:
+            continue
+        a = amp * share * (0.62 + 0.38 * tone[i])
         for e in range(m):
             v0 = P[corner[start[i] + e]]
             v1 = P[corner[start[i] + (e + 1) % m]]
@@ -265,12 +279,12 @@ def draw_walls(b0, b1, b2, b3, b4, b5, b6, u, start, corner, vertices, tone, R, 
             b = 0
             while b < nb - 2 and sig >= WALL_SIGMA[b + 1]:
                 b += 1
-            f = (sig - WALL_SIGMA[b]) / (WALL_SIGMA[b + 1] - WALL_SIGMA[b])
-            step = 0.75 if b == 0 else min(0.8 * WALL_SIGMA[b] + 0.4, 6.0)
+            f = _blend((sig - WALL_SIGMA[b]) / (WALL_SIGMA[b + 1] - WALL_SIGMA[b]))
+            step = max(grain, min(0.8 * WALL_SIGMA[b] + 0.4, 6.0))
             n = max(1, int(len_ * scale / step + 0.5))
             # the wall is a sheet reaching inwards; seen from the side it becomes a radial line
             side = wall / R * np.sqrt(v1[0] ** 2 + v1[1] ** 2) * scale
-            n_deep = 1 + int(side / max(0.9, 0.8 * WALL_SIGMA[b]))
+            n_deep = 1 + int(side / max(1.2 * grain, 0.8 * WALL_SIGMA[b]))
             w = a * len_ / n / n_deep
             for k in range(n):
                 t = (k + 0.5) / n
@@ -342,6 +356,11 @@ class VolvoxRenderer:
         if self._n + n > len(self._rows):
             self._rows = np.vstack([self._rows, np.zeros((max(n, len(self._rows)), 9))])
 
+    @staticmethod
+    def _merged(dz: float, radius: float, spacing: float, spread: float) -> float:
+        """0 while single cells can be told apart, 1 once the whole layer blurs into a haze."""
+        return life.smooth((abs(dz) - radius) * spread / (radius * spacing) - 1.3)
+
     def _add_cells(self, s, center, frame, radius, csize, amp, view, dents, loose=0.0, rough=1.0) -> tuple[int, int]:
         """Queue the somatic cells of a spheroid; ``rough`` 0..1 fades in its individual irregularities."""
         t = s.template
@@ -349,9 +368,10 @@ class VolvoxRenderer:
         n0 = self._n
         x = (center[0] - view.cx) * view.scale + view.w * 0.5
         y = (center[1] - view.cy) * view.scale + view.h * 0.5
+        thin = self._merged(center[2] - view.focus, radius, t.spacing, OBJECTIVES[view.objective][2] / 1.33)
         self._n = place_cells(
             self._rows, n0, t.cells, s.cell_size, s.cell_tone, s.cell_depth * np.float32(rough), s.cell_axis * np.float32(rough),
-            s.cell_drift, radius, s.harm * rough, frame, s.holes[:, :4], dents, x, y, center[2] - view.focus, view.scale, csize, amp, loose,
+            s.cell_drift, radius, s.harm * rough, frame, s.holes[:, :4], dents, x, y, center[2] - view.focus, view.scale, csize, amp, loose, thin,
             float(view.w), float(view.h), view.margin)
         return n0, self._n
 
@@ -443,7 +463,7 @@ class VolvoxRenderer:
                 free = s.freedom
                 if kind == "chl":
                     green *= 0.85 + 0.15 * free
-                rng = self._add_cells(s, center, frame, s.radius, s.cell_scale(), vis * green, view, dents, loose)
+                rng = self._add_cells(s, center, frame, s.radius, s.cell_scale(), vis * green, view, dents, loose, 1.6 - 0.6 * free)
                 shells.append((s, center, frame, s.radius, vis, dents, rng, loose, free, 0.4 + 0.6 * free))
                 if free < 1.0:
                     self._envelopes.append((center, s.radius + 1.4, vis * (1.0 - free)))
@@ -477,7 +497,7 @@ class VolvoxRenderer:
             t = child.template
             size = (1 - swell) * min(t.tree_radius[-1] * r / CELL_RADIUS, child.cell_scale(r)) + swell * child.cell_scale(r)
             tone = amp * ((1 - swell) * 1.35 * 1.3 + swell)
-            rng = self._add_cells(child, c, f, r * ((1 - swell) * (1.0 - t.tree_radius[-1]) + swell), size, tone, view, np.zeros((0, 4)), rough=swell)
+            rng = self._add_cells(child, c, f, r * ((1 - swell) * (1.0 - t.tree_radius[-1]) + swell), size, tone, view, np.zeros((0, 4)), rough=1.6 * swell)
             shells.append((child, c, f, r, vis * swell, np.zeros((0, 4)), rng, 0.0, 0.0, 0.4 * life.smooth((phase - 0.70) / 0.15)))
             grown = life.smooth((phase - 0.70) / 0.28)
             if grown > 0.0 and child.brood.n:            # the next generation is already there
@@ -532,11 +552,13 @@ class VolvoxRenderer:
         spread = OBJECTIVES[view.objective][2] / 1.33 * 0.75
         hair = np.zeros((view.h, view.w), np.float32) if view.scale >= 2 else None
         for s, c, frame, r, vis, dents, (n0, n1), loose, free, hairy in shells:
-            silhouette(r, s.harm, frame, dents, 0.8 + (GEL - 0.8) * free, self._sil)
             strength = vis * (0.5 + 0.5 * free) * (1.0 - life.smooth(1.4 * s.lysis))
+            strength *= 1.0 - life.smooth(abs(c[2] - view.focus) * spread / (0.35 * r) - 1.0)     # blurred away
+            if strength < 0.01:
+                continue
             gap = self._gap(s, frame, r)
-            draw_outline(acc[0], (c[0] - view.cx) * view.scale + view.w * 0.5, (c[1] - view.cy) * view.scale + view.h * 0.5,
-                         view.scale, self._sil, c[2] - view.focus, strength, spread, gap, 0)
+            silhouette(r, s.harm * (1.6 - 0.6 * free), frame, dents, 0.8 + (GEL - 0.8) * free, self._sil)
+            self._outline(acc, c, view, strength, spread, gap, 0)
             if hair is not None and s.lysis <= 0 and hairy > 0:
                 draw_flagella(hair, self._rows, n0, n1, view.scale, sim.pond.beat, 7.0 if view.scale < 4 else 5.0,
                               s.vitality * hairy, frame[:, 2])
@@ -545,6 +567,15 @@ class VolvoxRenderer:
             log -= cv2.GaussianBlur(hair, (0, 0), 0.55 + 0.13 * view.scale) * (0.16 if view.scale < 4 else 0.20)
         # Light refracted into a halo is limited: overlapping halos do not add up without end
         return np.minimum(log, HALO * (1.0 - np.exp(-np.maximum(log, 0.0) / HALO)))
+
+    def _outline(self, acc, center, view, gain, spread, gap, mode) -> None:
+        """Draw the outline in ``self._sil``, blurred ones into a coarser buffer."""
+        dz = center[2] - view.focus
+        blur = math.hypot(0.55, spread * dz) * view.scale
+        k = 0 if blur < 3.5 else 1 if blur < 8.0 else 2
+        f = 1 << k
+        x, y = (center[0] - view.cx) * view.scale + view.w * 0.5, (center[1] - view.cy) * view.scale + view.h * 0.5
+        draw_outline(acc[k], (x + 0.5) / f - 0.5, (y + 0.5) / f - 0.5, view.scale / f, self._sil, dz, gain, spread, gap, mode)
 
     @staticmethod
     def _gap(s, frame, r) -> np.ndarray:
@@ -566,7 +597,7 @@ class VolvoxRenderer:
         h, w = view.h, view.w
         half, quarter, eighth = [(-(-h // f), -(-w // f)) for f in (2, 4, 8)]
         buf = [np.zeros(sh, np.float32) for sh in ((h, w),) * 3 + (half, quarter, eighth, eighth)]
-        shell = np.zeros((h, w), np.float32)
+        shell = new_accumulators(h, w)
         spread = OBJECTIVES[view.objective][3]
         lum = (0.5 * view.scale) ** 1.7              # a wall of 1 um covers more pixels at high power
         for s, c, frame, r, vis, dents, _, loose, free, _ in shells:
@@ -575,19 +606,19 @@ class VolvoxRenderer:
             amp = vis * (0.45 + 0.55 * s.vitality)
             mature = free * life.smooth(s.age / 0.8)
             depth = 1.2 + 0.8 * free + 2.5 * mature
-            draw_walls(*buf, t.cells, t.comp_start, t.comp_vertex, t.vertices, s.cell_tone, r + (0.3 + (GEL - 0.3) * free) * 0.6, s.harm,
+            draw_walls(*buf, t.cells, t.comp_start, t.comp_vertex, t.vertices, s.cell_tone, r + (0.3 + (GEL - 0.3) * free) * 0.6, s.harm * (1.6 - 0.6 * free),
                        frame, s.holes[:, :4], dents, cx, cy, c[2] - view.focus, view.scale, spread, depth,
-                       0.45 + 0.55 * mature, 0.30, lum * amp * (0.20 + 0.55 * free), 0.8 * loose, s.cell_drift, float(w), float(h))
-            silhouette(r, s.harm, frame, dents, 0.6 + (GEL - 0.6) * free, self._sil)
-            draw_outline(shell, cx, cy, view.scale, self._sil, c[2] - view.focus, amp * (0.07 + 0.13 * free) * (1 - life.smooth(1.4 * s.lysis)),
-                         0.6 * spread, self._gap(s, frame, r), 1)
+                       0.45 + 0.55 * mature, 0.30, lum * amp * (0.20 + 0.55 * free), 0.8 * loose,
+                       self._merged(c[2] - view.focus, r, t.spacing, 0.6 * spread), max(0.75, 0.25 * view.scale), s.cell_drift, float(w), float(h))
+            silhouette(r, s.harm * (1.6 - 0.6 * free), frame, dents, 0.6 + (GEL - 0.6) * free, self._sil)
+            self._outline(shell, c, view, amp * (0.07 + 0.13 * free) * (1 - life.smooth(1.4 * s.lysis)), 0.6 * spread,
+                          self._gap(s, frame, r), 1)
         # every gonidium, embryo and juvenile sits in a glowing envelope of its own
         for c, r, amp in self._envelopes:
             self._sil[:] = r
-            draw_outline(shell, (c[0] - view.cx) * view.scale + w * 0.5, (c[1] - view.cy) * view.scale + h * 0.5, view.scale,
-                         self._sil, c[2] - view.focus, 0.07 * amp, 0.6 * spread, np.ones(N_SIL), 1)
+            self._outline(shell, c, view, 0.07 * amp, 0.6 * spread, np.ones(N_SIL), 1)
         fine = 0.42 * view.scale                     # half width of a wall
-        out = shell
+        out = collapse(shell)
         for k, b in enumerate(buf):
             f = 1 if k < 3 else (2, 4, 8, 8)[k - 3]
             b = cv2.GaussianBlur(b, (0, 0), float(math.hypot(fine, WALL_SIGMA[k], 0.55)) / f)
@@ -603,7 +634,7 @@ class VolvoxRenderer:
         yy, xx = np.mgrid[:view.h, :view.w].astype(np.float32)
         for s, c, frame, r, vis, dents, _, loose, free, _ in shells:
             cx, cy = (c[0] - view.cx) * view.scale + view.w * 0.5, (c[1] - view.cy) * view.scale + view.h * 0.5
-            silhouette(r, s.harm, frame, dents, 0.8 + (GEL - 0.8) * free, self._sil)
+            silhouette(r, s.harm * (1.6 - 0.6 * free), frame, dents, 0.8 + (GEL - 0.8) * free, self._sil)
             R = self._sil.mean() * view.scale
             pad = 6 + spread * abs(c[2] - view.focus) * view.scale
             x0, x1 = max(0, int(cx - 1.1 * R - pad)), min(view.w, int(cx + 1.1 * R + pad) + 1)

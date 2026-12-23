@@ -268,11 +268,12 @@ def _flow(x, y, z, pos, axis, R, U, spin, period, skip, out):
 
 
 @njit(cache=True, nogil=True)
-def swim(h, noise, pos, frame, turn, pitch, phase, R, speed, spin, light, light_gain, lit, mother,
+def swim(h, noise, pos, frame, turn, pitch, phase, R, speed, spin, light, light_gain, lit, firm, mother,
          exit_dir, free_z, well, period, dent, wander):
     """Advance all spheroids by ``len(noise)`` substeps of length ``h`` (overdamped).
 
-    ``light`` is a unit vector towards the light per spheroid, ``mother[i]`` the index of the mother
+    ``light`` is a unit vector towards the light per spheroid, ``firm`` (0..1) how solid it already is
+    (hatchlings still squeeze past each other), ``mother[i]`` the index of the mother
     that spheroid i is still squeezing out of (-1 otherwise), ``well`` = (cx, cy, half_x, half_y,
     corner radius) or empty, ``dent[i, j]`` receives the overlap of touching spheroids.
     """
@@ -318,15 +319,16 @@ def swim(h, noise, pos, frame, turn, pitch, phase, R, speed, spin, light, light_
         # contacts
         for i in range(m):
             for j in range(i + 1, m):
-                linked = mother[i] == j or mother[j] == i or (mother[i] >= 0 and mother[i] == mother[j])
+                linked = mother[i] == j or mother[j] == i
                 dx = _wrap(pos[j, 0] - pos[i, 0], period)
                 dy = _wrap(pos[j, 1] - pos[i, 1], period)
                 dz = pos[j, 2] - pos[i, 2]
                 d = np.sqrt(dx * dx + dy * dy + dz * dz) + 1e-6
                 o = R[i] + R[j] + 2 * GEL - d
                 dent[i, j] = dent[j, i] = 0.0
-                if o <= 0 or linked:
+                if o <= 0 or linked or firm[i] * firm[j] <= 0:
                     continue
+                o *= firm[i] * firm[j]
                 dent[i, j] = dent[j, i] = o
                 n0, n1, n2 = dx / d, dy / d, dz / d
                 f = 1.1 * o + 0.03 * o * o
@@ -765,6 +767,7 @@ class Pond:
         speed *= 1.0 + 0.6 * gain                  # they hurry once they have found the direction
         gain *= LIGHT_TURN * alive * np.array([0.0 if s.diving or s.surfacing else 1.0 for s in sp])
         pitch = np.array([s.pitch for s in sp]) * (1.0 - 0.8 * np.minimum(1.0, gain))
+        firm = np.array([smooth(s.age / 0.03) for s in sp])
         mother = np.array([index.get(id(s.mother), -1) if s.mother is not None else -1 for s in sp])
         exit_dir = np.array([s.exit_dir for s in sp])
         free_z = np.array([s.diving or s.surfacing or s.vitality < 0.98 for s in sp])
@@ -772,7 +775,7 @@ class Pond:
         h = dt / n_sub
         axis = frame[:, :, 2].copy()
         swim(h, self.rng.standard_normal((n_sub, m, 5)), pos, frame, turn, pitch, phase, R, speed, spin,
-             light, gain, lit, mother, exit_dir, free_z, self.well, self.period, dent, 0.13)
+             light, gain, lit, firm, mother, exit_dir, free_z, self.well, self.period, dent, 0.13)
         for i, s in enumerate(sp):
             if s.vitality < 0.98:
                 pos[i, 2] -= dt * 2.2 * (1.0 - s.vitality)            # a dead spheroid sinks
@@ -785,7 +788,7 @@ class Pond:
                 n = pos[j] - pos[i]
                 n[:2] = [_wrap(float(n[0]), self.period), _wrap(float(n[1]), self.period)]
                 d = np.linalg.norm(n)
-                o = max(0.0, R[i] + R[j] + 2 * GEL - d)
+                o = max(0.0, R[i] + R[j] + 2 * GEL - d) * firm[i] * firm[j]
                 rows.append([*(n / d), o * R[i] / (R[i] + R[j])])
             s.contacts = np.array(rows).reshape(-1, 4)
             if s.mother is not None:

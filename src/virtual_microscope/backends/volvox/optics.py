@@ -299,6 +299,13 @@ def _defocus(img, radius, psf):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
+def _blend(t):
+    """Cross-fade weight: pure sprites near the two ends (half the work), smooth in between."""
+    t = min(1.0, max(0.0, 2.0 * t - 0.5))
+    return t * t * (3.0 - 2.0 * t)
+
+
+@njit(cache=True, nogil=True, fastmath=True)
 def _stamp_one(buf, data, off, half, pitch, x, y, cs, sn, res, amp):
     """Add one rotated, rescaled sprite; ``pitch`` = buffer pixels per sprite sample."""
     h, w = buf.shape
@@ -368,7 +375,7 @@ def stamp_cells(b0, b1, b2, b3, data, meta, pitch, levels, sizes, cells, n_cells
             k = np.searchsorted(levels, q) - 1
             if k < 0:
                 k = 0
-            t = (q - levels[k]) / (levels[k + 1] - levels[k])
+            t = _blend((q - levels[k]) / (levels[k + 1] - levels[k]))
             for il in range(2):
                 lev = k + il
                 wl = (1.0 - t if il == 0 else t) * wcl * amp * thin
@@ -391,11 +398,11 @@ def stamp_cells(b0, b1, b2, b3, data, meta, pitch, levels, sizes, cells, n_cells
                 cs, sn = (ax / s, ay / s) if s > 1e-6 else (1.0, 0.0)
                 a = np.arctan2(s, az) / np.pi * (nt - 1)
                 ia = min(int(a), nt - 2)
-                fa = a - ia
+                fa = _blend(a - ia)
                 base = off + (int(cells[m, 8]) % nv) * nt * n2
-                if fa < 0.98:
+                if fa < 1.0:
                     _stamp_one(buf, data, base + ia * n2, half, p, xb, yb, cs, sn, res, wl * (1.0 - fa))
-                if fa > 0.02:
+                if fa > 0.0:
                     _stamp_one(buf, data, base + (ia + 1) * n2, half, p, xb, yb, cs, sn, res, wl * fa)
 
 
