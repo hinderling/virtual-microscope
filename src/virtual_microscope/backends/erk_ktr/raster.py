@@ -312,6 +312,11 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, lens, scale, origin, cen, rim, 
                 H[m] = (F(LAMELLA_H) * (one - _fade(D[m] * F(1.0 / 0.45))) * (one + F(0.18) * G2[m])
                         + (F(SLAB_H) * (one - F(0.45) * SH[m]) + hm * _fade(m2 * (F(0.75) + F(0.25) * m2))) * RISE[m])
             if flat > zero:                      # a ball in the middle of a thin margin (a fried egg)
+                if deep > ball_r + F(0.05):      # the margin is wide here and missing there
+                    for m in range(n):
+                        g4 = _sample(coarse, F(0.30) * (F(tx) + F(m) * fstep) + F(0.23) * size, F(0.30 * ty))
+                        gap = (DEEP[m] - CORE[m]) * min(max(F(0.75) + F(0.85) * g4 + F(0.30) * G3[m], zero), F(2.2))
+                        DEEP[m] = CORE[m] + gap
                 for m in range(n):
                     dd = min(max(D[m] - (DEEP[m] - CORE[m]), zero), CORE[m])
                     a = dd * F(1.0 / 1.5)
