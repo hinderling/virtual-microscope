@@ -113,7 +113,7 @@ def _beyond(s, h):
 # by side in memory (many small arrays, or views of rows, cost more time than the optics itself)
 (PX, PY, PZ, NX, NY, NZ, HALF, H, SN, BALL, FADE, WEIGHT, NA, NB, GOB, CUT, PAIR, TAG, CRYPT, PAN,
  T1X, T1Y, T1Z, T2X, T2Y, T2Z, WOB1, WOB2, RND) = range(29)
-NEAR = 4                                                 # cells that may share a pixel
+NEAR = 5                                                 # cells that may share a pixel (rosettes: five)
 WARP = 2.0                                               # more than the pixel displacement ever is (um)
 FAR = 4.5                                                # lag behind the owner beyond which a cell never shows
 
@@ -249,11 +249,13 @@ def _surface(surf, warp, r, c, k, at):
     if w < 0.02:
         return False
     for m in range(4):
-        at[m] = (a * surf[r0, c0, m] + b * surf[r0, c0 + 1, m] + d * surf[r0 + 1, c0, m] + e * surf[r0 + 1, c0 + 1, m]) / w
+        at[m] = (a * surf[r0, c0, m] + b * surf[r0, c0 + 1, m]
+                 + d * surf[r0 + 1, c0, m] + e * surf[r0 + 1, c0 + 1, m]) / w
     at[1] = -at[1]
     at[2] = w
     for m in range(2):
-        at[4 + m] = a * warp[r0, c0, m] + b * warp[r0, c0 + 1, m] + d * warp[r0 + 1, c0, m] + e * warp[r0 + 1, c0 + 1, m]
+        at[4 + m] = (a * warp[r0, c0, m] + b * warp[r0, c0 + 1, m]
+                     + d * warp[r0 + 1, c0, m] + e * warp[r0 + 1, c0 + 1, m])
     return True
 
 
@@ -405,6 +407,7 @@ def shade_junctions(img, warp, ids, surf, geo, x0, y0, z, ppu, res, sz, tile, dr
             for b in range(1, m):
                 share[b] = 0.0
                 k = kid[b]
+                near = _s01(ev[0, 2] + FAR - ev[b, 2])       # runs out before the cell leaves the list
                 for a in range(b):
                     if a > 0 and share[a] <= 0.0 and share[b] <= 0.0:
                         continue
@@ -415,14 +418,14 @@ def shade_junctions(img, warp, ids, surf, geo, x0, y0, z, ppu, res, sz, tile, dr
                     if q > 12.0:
                         continue
                     if a == 0:
-                        w = (math.exp(-1.7 * math.sqrt(q)) - 0.03) / 0.97
+                        w = near * (math.exp(-1.7 * math.sqrt(q)) - 0.03) / 0.97
                         if w > 0.0:
                             share[b] = w
                             sw += w
                             nz2 += w * geo[k, NZ] ** 2
                             if inside > 0.0:
                                 cyt += w * _cytosol(geo, k, x, y, ev[b, 0], ev[b, 1], tile, drift)
-                    w = 0.42 / math.sqrt(sig2 + 0.02) * (math.exp(-0.5 * q) - 0.00248)
+                    w = near * 0.42 / math.sqrt(sig2 + 0.02) * (math.exp(-0.5 * q) - 0.00248)
                     if a > 0:
                         w *= max(share[a], share[b])
                     if 3.4 * w > val:                    # no contact is brighter than that
@@ -829,8 +832,8 @@ def spread_layers(phase, dark, lens, lo, hi, m, pos, nrm, d, h, weight, opaque, 
 
 
 @fast
-def draw_bodies(opd, dark, lens, fluo, mode, m, pos, rad, mass, ecad, solid, rnd, spin, asp, glow, x0, y0, z, ppu, blur, sz,
-                tile, drift):
+def draw_bodies(opd, dark, lens, fluo, mode, m, pos, rad, mass, ecad, solid, rnd, spin, asp, glow, x0, y0, z,
+                ppu, blur, sz, tile, drift):
     """Dead cells, fragments and debris.  mode 0: transmitted light, 1: E-cadherin.
     ``asp``: length / width, ``glow``: 1 for swollen, refractile bodies that act as lenses."""
     hh, ww = dark.shape if mode == 0 else fluo.shape
@@ -894,7 +897,8 @@ def draw_bodies(opd, dark, lens, fluo, mode, m, pos, rad, mass, ecad, solid, rnd
                     rim = 4.0 * p * (1.0 - p) * level * tw
                     opd[r, c] += v * tw * (0.42 + 0.75 * t) * (1.0 - 0.5 * solid[i])
                     dark[r, c] += solid[i] * (v * (0.42 + 0.8 * t * tw) + 0.12 * rim)
-                    lens[r, c] += (dz / (6.0 + abs(dz))) * v * (1.0 - 2.4 * (1.0 - p)) * 0.55 * (1.0 - 0.5 * solid[i]) / asp[i]
+                    lens[r, c] += ((dz / (6.0 + abs(dz))) * v * (1.0 - 2.4 * (1.0 - p))
+                                   * 0.55 * (1.0 - 0.5 * solid[i]) / asp[i])
                     if glow[i] > 0.0:
                         q = (q / (0.62 * r0 + 0.5 * b)) ** 2
                         lens[r, c] += glow[i] * level * (0.62 * _gauss(q) - 0.50 * p * (1.0 - _gauss(q)))

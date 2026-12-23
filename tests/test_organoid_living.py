@@ -81,6 +81,18 @@ def test_no_pixel_pops_when_cells_divide():
     assert sim.get_ground_truth()["n_divisions"] > divided
 
 
+def test_junction_pixels_do_not_switch():
+    """A junction may pass over a pixel, but no pixel jumps that was steady before and after."""
+    sim = create_sim(n_buds=4, outer_radius=90, seed=21)
+    frames = []
+    for _ in range(40):
+        frames.append(_clean(sim, 2))
+        sim.step(0.1)
+    d = np.abs(np.diff(np.stack(frames), axis=0))
+    around = np.maximum(d[:-2], d[2:])
+    assert np.count_nonzero((d[1:-1] > 15) & (d[1:-1] > 4 * around + 5)) == 0
+
+
 def test_brightfield_shows_a_thick_refracting_object():
     sim = create_sim(n_buds=6, outer_radius=104, wall_thickness=25)
     for _ in range(5):
