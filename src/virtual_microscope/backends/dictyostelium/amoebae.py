@@ -457,10 +457,12 @@ def crawl(h, B, C, P, U, x0, y0, inv, nx, ny, start, S, idx, cinv, cn, head, nxt
                 if el < 0.9 * rad or P[i, q, P_T] > 3.0 or along < 0.1:
                     P[i, q, P_MODE] = POD_RETRACT
             else:
-                a = 1.0 - np.exp(-h * 1.5)
-                P[i, q, P_X] -= ex * a
-                P[i, q, P_Y] -= ey * a
-                P[i, q, P_S] *= np.exp(-h * 2.0)
+                # withdrawn at a limited speed that builds up; it thins out only
+                # when it is almost back in the body
+                back = min(h * (3.6 + 2.0 * cringe) * min(1.0, 0.15 + P[i, q, P_T] / 0.6) / el, 1.0)
+                P[i, q, P_X] -= ex * back
+                P[i, q, P_Y] -= ey * back
+                P[i, q, P_S] *= np.exp(-h * (0.35 + 2.6 * min(max(1.9 - el / rad, 0.0), 1.0)))
                 if P[i, q, P_S] < 0.02:
                     P[i, q, P_MODE] = POD_IDLE
                     P[i, q, P_S] = 0.0
@@ -475,6 +477,8 @@ def crawl(h, B, C, P, U, x0, y0, inv, nx, ny, start, S, idx, cinv, cn, head, nxt
                 P[i, q, P_MODE] = POD_RETRACT
             if (cringe > 0.45 or slug > 0.5) and P[i, q, P_MODE] != POD_IDLE:
                 P[i, q, P_MODE] = POD_RETRACT
+            if P[i, q, P_MODE] == POD_RETRACT and mode != POD_RETRACT:
+                P[i, q, P_T] = 0.0
             if P[i, q, P_MODE] == POD_GROW or P[i, q, P_MODE] == POD_HOLD:
                 w = P[i, q, P_S] ** 2 * (0.15 + max(0.0, along) ** 2)
                 dx += w * ex / el

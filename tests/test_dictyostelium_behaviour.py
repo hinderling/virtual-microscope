@@ -67,12 +67,14 @@ def test_cells_never_jump(start):
     pop = sim.population
     for _ in range(60):
         beads, rad, track = pop.B.copy(), pop.C[:, am.C_RAD].copy(), pop.track.copy()
-        pods = pop.P[..., am.P_S].copy()
+        pods, tips = pop.P[..., am.P_S].copy(), pop.P[..., :2].copy()
         sim.step(0.1)
         same = pop.track == track     # newcomers enter outside the field of view
         assert np.linalg.norm(pop.B - beads, axis=2)[same].max() < 1.5
         assert np.abs(pop.C[:, am.C_RAD] - rad)[same].max() < 0.15
         assert np.abs(pop.P[..., am.P_S] - pods)[same].max() < 0.4
+        seen = same[:, None] & (pods > 0.05) & (pop.P[..., am.P_S] > 0.05)
+        assert np.linalg.norm(pop.P[..., :2] - tips, axis=-1)[seen].max() < 1.5
 
 
 def test_newcomers_enter_out_of_sight():

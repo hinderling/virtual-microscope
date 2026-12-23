@@ -57,7 +57,8 @@ def _band_noise(rng, scale_um: float, power: float = 1.0) -> np.ndarray:
 def _noise(name: str) -> np.ndarray:
     if name not in _NOISE:
         rng = np.random.default_rng(90210)
-        _NOISE["edge"] = _band_noise(rng, 2.6)
+        edge = _band_noise(rng, 2.6) + 0.55 * _band_noise(rng, 1.15)
+        _NOISE["edge"] = (edge / edge.std()).astype(np.float32)
         grain = _band_noise(rng, 0.75) + 0.6 * _band_noise(rng, 1.7)
         _NOISE["grain"] = (grain / grain.std()).astype(np.float32)
     return _NOISE[name]
@@ -142,6 +143,8 @@ def paint_cells(order, B, C, P, track, expr, rnd, edge, grain, t, x0, y0, s, foc
             if 0 < k < K - 1:
                 gap *= 0.5
             r = rad * W[k] * _SPREAD * (1.0 + 0.09 * agg)
+            if dead:        # shrunken, lumpy corpses; each its own shape
+                r *= 0.62 + 0.55 * rnd[(rid + 60 + k) % nrnd]
             kx[nk] = (B[i, k, 0] - x0) * s
             ky[nk] = (B[i, k, 1] - y0) * s
             kr[nk] = r * s
@@ -198,10 +201,10 @@ def paint_cells(order, B, C, P, track, expr, rnd, edge, grain, t, x0, y0, s, foc
 
         # ── evolving texture, attached to the cell but churning ──
         ph = rnd[rid % nrnd]
-        te = (t * (1.7 + 0.8 * ph) + ph * _NOISE_T) % _NOISE_T
+        te = ((0.02 if dead else 1.0 + 0.5 * ph) * t + ph * _NOISE_T) % _NOISE_T
         e0 = int(te) % _NOISE_T
         e1, ew = (e0 + 1) % _NOISE_T, te - int(te)
-        tg = (t * (3.0 + 1.2 * ph) + 7.0 * ph) % _NOISE_T
+        tg = (t * (1.1 + 0.5 * ph) + 7.0 * ph) % _NOISE_T
         g0 = int(tg) % _NOISE_T
         g1, gw = (g0 + 1) % _NOISE_T, tg - int(tg)
         # cytoplasm streams towards the front while the cell crawls
@@ -210,7 +213,7 @@ def paint_cells(order, B, C, P, track, expr, rnd, edge, grain, t, x0, y0, s, foc
         ny0 = rnd[(rid + 2) % nrnd] * 256.0 - C[i, am.C_CY] * _NOISE_RES
         px, py = C[i, am.C_PX], C[i, am.C_PY]
         ns = _NOISE_RES / s
-        rough = 0.05 if dead else 0.24 - 0.14 * agg
+        rough = 0.30 if dead else 0.32 - 0.20 * agg
         slope = 1.0 / (0.55 / (rad * s) * 1.0 + 0.30 * soft / rad + 0.03)
         height = 1.75 * rad * (1.12 if dead else 1.0)
         # Elongated, moving cells scatter more light sideways than round ones:
@@ -480,9 +483,17 @@ class DictyosteliumRenderer:
             for a, b in zip(x, y):
                 rows.append((a, b, rng.uniform(0, np.pi), rng.uniform(0.9, 2.3), rng.uniform(0.38, 0.5),
                              rng.uniform(0.35, 0.6), rng.uniform(0.35, 0.8), 0.5))
-        for _ in range(int(46 * area)):   # single bacteria and specks
-            rows.append((*rng.uniform(0, W, 2), rng.uniform(0, np.pi), rng.uniform(0.0, 2.0),
-                         rng.uniform(0.25, 0.5), rng.uniform(0.2, 0.5), rng.uniform(0.2, 0.9), 0.4))
+        for _ in range(int(150 * area)):  # single bacteria and specks, most of them tiny
+            big = rng.random() ** 3
+            rows.append((*rng.uniform(0, W, 2), rng.uniform(0, np.pi), 2.2 * big * rng.random(),
+                         0.18 + 0.45 * big, 0.12 + 0.45 * big, 0.12 + 0.9 * big, rng.uniform(0.0, 0.8)))
+        for _ in range(int(5 * area)):    # crumbs of agar and salt
+            cx, cy = rng.uniform(0, W, 2)
+            r = rng.uniform(0.8, 2.2)
+            for _ in range(int(rng.integers(3, 7))):
+                rows.append((cx + rng.normal(0, 0.7 * r), cy + rng.normal(0, 0.7 * r), rng.uniform(0, np.pi),
+                             rng.uniform(0.2, 1.0) * r, rng.uniform(0.3, 0.7) * r, rng.uniform(0.5, 1.6),
+                             rng.uniform(0.1, 0.6), rng.uniform(0.5, 3.0)))
         for _ in range(int(9 * area)):    # shreds of lysed cells
             cx, cy = rng.uniform(0, W, 2)
             for _ in range(int(rng.integers(3, 9))):
@@ -558,15 +569,42 @@ class DictyosteliumRenderer:
         focus = float(sim.focal_plane - sim.tissue_z)
         expr = sim._expr_gfp if channel == 1 else sim._expr_camp
         detail = {1: 3, 2: 9, 4: 18}.get(int(s_out), 26)
+        hairs = None
+        if s_out > 1.5:
+            hairs = self._filopodia(pop, vis)
         if channel == 0:
+            if hairs is not None:
+                paint_rods(hairs, vb.x0, vb.y0, s, blur, focus, out[L_OPD], out[L_SCAT])
             paint_rods(self._litter, vb.x0, vb.y0, s, blur, focus, out[L_OPD], out[L_SCAT])
             fl = self._floating(pop.t)
             paint_rods(fl, vb.x0, vb.y0, s, blur, focus, out[L_OPD], out[L_SCAT])
             out[L_SEEN] = out[L_OPD]
+        elif channel == 1 and hairs is not None:   # actin bundles
+            hairs[:, 5] = 0.55 * np.tile(expr[vis], 4)
+            paint_rods(hairs, vb.x0, vb.y0, s, blur, focus, out[L_FLUO], tmp)
         paint_cells(order, pop.B, C, pop.P, pop.track, expr, _RND, _noise("edge"), _noise("grain"),
                     pop.t, vb.x0, vb.y0, s, focus, blur, channel, detail,
                     out, fmax, zmax, own, f, fp)
         return vb, ss, s, out, own, tmp
+
+    @staticmethod
+    def _filopodia(pop, vis: np.ndarray) -> np.ndarray:
+        """Thin spikes that grow out of the cells and shrink back, two in front, two behind."""
+        C, B, t, rows = pop.C[vis], pop.B[vis], pop.t, []
+        alone = (1.0 - C[:, am.C_AGG]) * (1.0 - C[:, am.C_CRINGE]) * (C[:, am.C_DEAD] < 0.5)
+        ang = np.arctan2(C[:, am.C_PY], C[:, am.C_PX])
+        for j in range(4):
+            r1, r2, r3 = (_RND[(pop.track[vis] * 37 + 200 + 3 * j + q) % len(_RND)] for q in range(3))
+            size = np.sin((0.5 + 0.9 * r1) * t + 6.3 * r2)
+            size = alone * np.clip(size, 0.0, 1.0) * (1.2 + 3.2 * r3)
+            root = B[:, 0 if j < 2 else K - 1]
+            a = ang + (0.0 if j < 2 else np.pi) + 2.2 * (r3 - 0.5) + 0.15 * np.sin(0.9 * t + 6.3 * r1)
+            reach = 0.85 * C[:, am.C_RAD] * (1.0 if j < 2 else 0.7) + 0.5 * size
+            rows.append(np.column_stack([
+                root[:, 0] + reach * np.cos(a), root[:, 1] + reach * np.sin(a), a, size,
+                np.full(len(a), 0.16), 0.38 * np.minimum(size, 1.0), 0.06 * np.minimum(size, 1.0),
+                np.full(len(a), 0.4)]))
+        return np.concatenate(rows)
 
     def _floating(self, t: float) -> np.ndarray:
         f, p = self._floaters, self._float_ph
@@ -607,7 +645,7 @@ class DictyosteliumRenderer:
         bloom = fast_blur(img, 2.2 + 1.6 * vb.scale)
         light = 0.80 * img + 0.20 * bloom + 0.012 * glow + 0.0022 * glow * glow
         agar = self._agar_view(vb, sim.trail_map())
-        back = self.DF_BG + 1.7 * agar + 7.0 * self._dust_view(n)
+        back = self.DF_BG + 2.4 * agar + 11.0 * self._dust_view(n)
         res = back + 205.0 * (1.0 - np.exp(-1.05 * light))
         return res * self._field(n)
 
