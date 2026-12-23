@@ -26,20 +26,25 @@ WINDOW = (0.062, -0.078)           # where the window is mirrored
 
 
 @njit(cache=True, nogil=True)
+def _strip(x, half, soft):
+    """Part of a window of width ``soft`` around x that lies within +-half."""
+    return max(0.0, min(x + 0.5 * soft, half) - max(x - 0.5 * soft, -half)) / soft
+
+
+@njit(cache=True, nogil=True)
 def lamps(u, v, ku, kv, soft):
     """Brightness of the mirrored ceiling in direction (u, v).
 
     Returns (lamp, window).  The lamp is a fluorescent fitting with two tubes,
     tilted against the picture; it only shows on slopes.  The window is a tall,
     dim, out-of-focus pane with a crossbar that even flat agar mirrors, plus the
-    pale wall of the room on the other side.
+    pale wall of the room on the other side.  ``soft`` is the range of
+    directions one sample sees: surface roughness plus curvature within it.
     """
     c, s = 0.883, 0.469
     a = (u - ku) * c + (v - kv) * s
     b = -(u - ku) * s + (v - kv) * c
-    la = min(max((0.21 - abs(a)) / soft + 0.5, 0.0), 1.0)
-    tube1 = min(max((0.030 - abs(b - 0.052)) / soft + 0.5, 0.0), 1.0)
-    tube2 = min(max((0.030 - abs(b + 0.052)) / soft + 0.5, 0.0), 1.0)
+    tubes = _strip(a, 0.21, soft) * (_strip(b - 0.052, 0.030, soft) + _strip(b + 0.052, 0.030, soft))
     glow = np.exp(-(a * a / 0.10 + b * b / 0.05))
     wu, wv = u - 0.62, v - 0.30
     win = np.exp(-(wu * wu / 0.030 + wv * wv / 0.055))
@@ -47,7 +52,7 @@ def lamps(u, v, ku, kv, soft):
     pv = (v - WINDOW[1]) * 0.94 - (u - WINDOW[0]) * 0.34
     pane = min(max((0.034 - abs(pu)) / 0.030 + 0.5, 0.0), 1.0) * min(max((0.050 - abs(pv)) / 0.030 + 0.5, 0.0), 1.0)
     win += 0.62 * pane * (1.0 - 0.45 * np.exp(-(pv - 0.012) ** 2 / 0.00006))
-    return la * max(tube1, tube2) + 0.10 * glow, win
+    return tubes + 0.10 * glow, win
 
 
 @njit(cache=True, nogil=True)

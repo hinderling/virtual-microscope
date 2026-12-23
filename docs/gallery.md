@@ -97,15 +97,15 @@ Confluent, mechanically coupled epithelial monolayer with ~2-4 asynchronous mito
 
 *Bacterial colony plate (agar) — Brightfield plate imaging*
 
-Simulates bacterial colony plates for colony counting assays. Supports spread/streak plate types with optional blue-white screening and GFP.
+A Petri dish of bacterial colonies photographed from above while it incubates. Colonies creep over the agar, compete for food, flatten against each other and merge; blue-white (lacZ) colour develops later than the colonies. Spread, streak and lawn (disc diffusion) plates, optional GFP.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/colony_counter_01.png" width="24%"> <img src="gallery/frames/colony_counter_02.png" width="24%"> <img src="gallery/frames/colony_counter_03.png" width="24%"> <img src="gallery/frames/colony_counter_04.png" width="24%"></p>
 
-![static](https://img.shields.io/badge/static-CBCBCC) ![plate-image](https://img.shields.io/badge/plate--image-ADD3FF) ![blue-channel](https://img.shields.io/badge/blue--channel-ADD3FF) ![gfp-channel](https://img.shields.io/badge/gfp--channel-ADD3FF) ![Channel](https://img.shields.io/badge/Channel-DBC8FF)
+![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![plate-image](https://img.shields.io/badge/plate--image-ADD3FF) ![blue-channel](https://img.shields.io/badge/blue--channel-ADD3FF) ![gfp-channel](https://img.shields.io/badge/gfp--channel-ADD3FF) ![Channel](https://img.shields.io/badge/Channel-DBC8FF)
 
-**Experiment guide:** A bacterial colony plate viewed from above. Count colonies on spread or streak plates, with optional blue-white screening (lacZ) or GFP fluorescence. Useful for training colony-counting algorithms and studying plating efficiency, satellite colonies, and zone-of-inhibition assays.
+**Experiment guide:** The plate opens after 16 h at 37 C with pinprick colonies; a minute later a day has passed, lonely colonies are big, crowded ones small, and neighbours have met. Count colonies (when is the best time to do it?), separate touching ones, score blue and white (the blue channel makes every pale colony stand out from the yellow agar), or measure growth curves. Look out for satellites around resistant colonies, late pinpricks, and now and then a mould that is not yours to count. Ground truth follows what is visible right now. dynamic=False gives a finished plate; plate_type='lawn' with zone_discs is a Kirby-Bauer test.
 
-**Parameters:** `n_colonies` (Number of colonies (default 200)) · `plate_type` (Plate type: 'spread' or 'streak' (default 'spread')) · `staining` (Optional staining: 'blue-white', 'gfp', or None)
+**Parameters:** `n_colonies` (Number of colonies (default 200)) · `plate_type` (Plate type: 'spread', 'streak' or 'lawn' (default 'spread')) · `staining` (Optional staining: 'blue-white', 'gfp', or None) · `dynamic` (Keep growing in real time (default True); False = finished plate after 24 h) · `growth_rate` (Speed of the incubation clock (default 0.1, about a quarter of an hour per second)) · `satellite_fraction` (Fraction of colonies with a ring of satellites (default 0.03)) · `zone_discs` (Antibiotic discs: list of {x, y, radius, antibiotic})
 
 ## dictyostelium
 

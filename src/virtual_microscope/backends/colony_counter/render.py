@@ -86,7 +86,9 @@ def shade_white(t, arrival, owner, z, grain, first, last, base, light, out,
                 q0, q1, q2 = np.exp(-3.0 * dye), np.exp(-1.45 * dye), np.exp(-0.80 * dye)
             u = ((c + 0.5) / SS - half) / CAM_H - 2.0 * gx
             v = v0 - 2.0 * gy
-            lamp, win = lamps(u, v, key_u, key_v, soft)
+            # a strongly curved spot mirrors a range of directions: without this, glints twinkle
+            bend = max(abs(z[r, c + 1] - 2 * h + z[r, c - 1]), abs(z[r + 1, c] - 2 * h + z[r - 1, c])) * SS
+            lamp, win = lamps(u, v, key_u, key_v, soft + 2.0 * bend)
             sp = gloss[i] * min(1.0, h / 0.25)
             b0, b1, b2 = base[y, x, 0], base[y, x, 1], base[y, x, 2]
             # old cells in the middle turn dull and yellowish
@@ -95,12 +97,12 @@ def shade_white(t, arrival, owner, z, grain, first, last, base, light, out,
                 spore = (1.0 - np.exp(-(age / 13.0) ** 3)) * (1.0 - np.exp(-(h / 0.8) ** 2))
                 q0, q1, q2 = 1.0 - 0.52 * spore, 1.0 - 0.45 * spore, 1.0 - 0.58 * spore
                 old = 0.0
-            p0 = b0 * q0 * (1 - a0) + body[i, 0] * (1 - 0.05 * old) * e * q0 * a0 + sp * (470.0 * lamp + 20.0 * win)
-            p1 = b1 * q1 * (1 - a1) + body[i, 1] * (1 - 0.08 * old) * e * q1 * a1 + sp * (474.0 * lamp + 22.0 * win)
-            p2 = b2 * q2 * (1 - a2) + body[i, 2] * (1 - 0.17 * old) * e * q2 * a2 + sp * (465.0 * lamp + 24.0 * win)
-            out[y, x, 0] += w * (min(p0, 700.0) - b0)
-            out[y, x, 1] += w * (min(p1, 700.0) - b1)
-            out[y, x, 2] += w * (min(p2, 700.0) - b2)
+            p0 = b0 * q0 * (1 - a0) + body[i, 0] * (1 - 0.05 * old) * e * q0 * a0 + sp * (600.0 * lamp + 20.0 * win)
+            p1 = b1 * q1 * (1 - a1) + body[i, 1] * (1 - 0.08 * old) * e * q1 * a1 + sp * (605.0 * lamp + 22.0 * win)
+            p2 = b2 * q2 * (1 - a2) + body[i, 2] * (1 - 0.17 * old) * e * q2 * a2 + sp * (594.0 * lamp + 24.0 * win)
+            out[y, x, 0] += w * (min(p0, 1000.0) - b0)
+            out[y, x, 1] += w * (min(p1, 1000.0) - b1)
+            out[y, x, 2] += w * (min(p2, 1000.0) - b2)
 
 
 @njit(cache=True, nogil=True)

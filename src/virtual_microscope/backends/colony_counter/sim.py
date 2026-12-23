@@ -38,7 +38,7 @@ from virtual_microscope.backends.colony_counter.growth import REF_H, SS, T_END, 
 from virtual_microscope.pipeline.image_utils import fast_blur
 
 OPEN_H = 16.0            # h of incubation when a live plate is opened
-VISIBLE_PX2 = 2.5        # smallest colony area (px^2) one can see and count
+VISIBLE_PX2 = 0.9        # smallest colony one can see: opacity summed over its area (px^2)
 HOURS_PER_UNIT = 2.4     # h of incubation per time unit, times growth_rate
 
 _CREAM = np.array([236.0, 224.0, 190.0])
@@ -505,9 +505,11 @@ class ColonySim:
         n = len(self.x)
         if n == 0:
             return np.zeros(0, bool)
-        own = self.plate.owner[self.plate.arrival < t]
-        area = np.bincount(own[own >= 0], minlength=n) / SS ** 2
-        return (area >= VISIBLE_PX2) & ~self._confluent & ~self._mould
+        self._update_heights(t)
+        there = self._z > 0.0
+        own = self.plate.owner[there]
+        opaque = np.bincount(own, weights=1.0 - np.exp(-self._haze[own] * self._z[there]), minlength=n) / SS ** 2
+        return (opaque >= VISIBLE_PX2) & ~self._confluent & ~self._mould
 
     def _morphology(self, t):
         """Textbook terms from the actual outline: pinprick, round, uneven or spreading."""

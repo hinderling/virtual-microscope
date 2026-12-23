@@ -416,7 +416,7 @@ def movie_colony_counter(seed: int = 0) -> list[np.ndarray]:
         # (parameters, mode, frames, time units per frame, zoom target)
         (dict(n_colonies=130, staining="blue-white", blue_fraction=0.38, satellite_fraction=0.05, seed=seed + 1),
          0, 46, 2.6, (2.0, 330.0, 200.0)),
-        (dict(n_colonies=150, seed=seed + 10), 0, 34, 6.5, (1.12, 262.0, 240.0)),
+        (dict(n_colonies=150, seed=seed + 15), 0, 34, 6.5, (1.35, 226.0, 296.0)),
         (dict(n_colonies=150, staining="gfp", seed=seed + 2), 2, 34, 2.6, (1.25, 230.0, 285.0)),
     ]
     fade = 8
