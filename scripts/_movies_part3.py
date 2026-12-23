@@ -218,83 +218,45 @@ def movie_sperm(seed: int = 0) -> list[np.ndarray]:
 
 # ── 5. spheroid ──────────────────────────────────────────────────────────────
 
+def _spheroid_live_dead(sim) -> np.ndarray:
+    """Merge of the current optical section: living cells green, dead nuclei red."""
+    return screen_merge(
+        _lut_fixed(snap_mode(sim, mode=1, exposure=52.0), (26.0, 236.0, 62.0), lo=8.0, hi=235.0),
+        _lut_fixed(snap_mode(sim, mode=2, exposure=52.0), (255.0, 34.0, 28.0), lo=8.0, hi=255.0),
+    )
+
+
 def movie_spheroid(seed: int = 0) -> list[np.ndarray]:
-    """20x 3D tumor spheroid: confocal Z-stack -> full 360° rotating 3D Live/Dead & Brightfield."""
+    """Tumour spheroid: focus sweep through live/dead -> division and shedding in time-lapse -> volume -> brightfield.
+
+    The culture keeps living throughout: cells divide at the rim while the focus moves.
+    """
     from virtual_microscope.backends.spheroid import create_sim
 
     sim = create_sim(radius=80, n_cells=2000, necrotic_fraction=0.45, seed=seed, internal_scale=4)
     sim.current_objectiv = 20
     sim._dof = sim._dof_table[20]
 
-    n_frames = 96
     frames: list[np.ndarray] = []
-
-    for i in range(n_frames):
-        if i < 36:
-            # Phase 1: Confocal optical Z-stack (-72 -> equator 0 -> +72 -> equator 0)
-            sim.volumetric_3d = False
-            sim.set_rotation(0.0, 0.0, 0.0, degrees=True)
-            if i < 28:
-                u = i / 27.0
-                s = 2.0 * u - 1.0
-                z = 72.0 * (0.65 * s + 0.35 * (s ** 3))
-            else:
-                t_back = smoothstep(28.0, 35.0, float(i))
-                z = 72.0 * (1.0 - t_back)
-            sim.focal_plane = float(z)
-            cal = snap_mode(sim, mode=1, exposure=52.0)
-            pi = snap_mode(sim, mode=2, exposure=52.0)
-            cal_rgb = _lut_fixed(cal, (18.0, 245.0, 58.0), lo=0.0, hi=255.0)
-            pi_rgb = _lut_fixed(pi, (255.0, 24.0, 20.0), lo=0.0, hi=255.0)
-            frames.append(screen_merge(cal_rgb, pi_rgb))
-        else:
-            # Phase 2: Smooth 360° 3D volumetric rotation in Live/Dead fluo -> rotating 3D brightfield
-            t_rot = (i - 36) / float(n_frames - 1 - 36)
-            yaw_deg = 360.0 * t_rot
-            pitch_deg = 18.0 * smoothstep(36.0, 46.0, float(i))
-
-            # Cross-fade equatorial 2D slice -> 3D volumetric Live/Dead over frames 36..44
-            v3d_alpha = smoothstep(36.0, 44.0, float(i))
-            bf_alpha = smoothstep(66.0, 78.0, float(i))
-
-            if bf_alpha < 1.0:
-                ld_3d = sim.render_3d_live_dead(
-                    yaw=yaw_deg, pitch=pitch_deg, degrees=True, exposure=52.0, intensity=1.0
-                )
-            else:
-                ld_3d = None
-
-            if v3d_alpha < 1.0:
-                sim.volumetric_3d = False
-                sim.set_rotation(0.0, 0.0, 0.0, degrees=True)
-                sim.focal_plane = 0.0
-                cal = snap_mode(sim, mode=1, exposure=52.0)
-                pi = snap_mode(sim, mode=2, exposure=52.0)
-                eq_2d = screen_merge(
-                    _lut_fixed(cal, (18.0, 245.0, 58.0), lo=0.0, hi=255.0),
-                    _lut_fixed(pi, (255.0, 24.0, 20.0), lo=0.0, hi=255.0),
-                )
-                ld_frame = crossfade(eq_2d, ld_3d, v3d_alpha)
-            else:
-                ld_frame = ld_3d
-
-            if bf_alpha <= 0.0:
-                frames.append(ld_frame)
-            elif bf_alpha >= 1.0:
-                bf_3d = to_rgb_gray(
-                    sim.render_3d_view(
-                        mode=0, yaw=yaw_deg, pitch=pitch_deg, degrees=True, exposure=50.0, intensity=1.0
-                    )
-                )
-                frames.append(bf_3d)
-            else:
-                bf_3d = to_rgb_gray(
-                    sim.render_3d_view(
-                        mode=0, yaw=yaw_deg, pitch=pitch_deg, degrees=True, exposure=50.0, intensity=1.0
-                    )
-                )
-                frames.append(crossfade(ld_frame, bf_3d, bf_alpha))
-
+    for i in range(96):
+        t = float(i)
+        # Focus: from the lower cap to the equator, stay there, later a little down for brightfield
+        z = -76.0 + 76.0 * smoothstep(2.0, 34.0, t) - 24.0 * smoothstep(70.0, 95.0, t)
+        sim.focal_plane = float(z)
+        volume = smoothstep(42.0, 48.0, t) * (1.0 - smoothstep(66.0, 72.0, t))
+        transmitted = smoothstep(66.0, 72.0, t)
+        frame = None
+        if volume < 1.0 and transmitted < 1.0:
+            frame = _spheroid_live_dead(sim)
+        if transmitted > 0.0:
+            bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
+            frame = bf if frame is None else crossfade(frame, bf, transmitted)
+        if volume > 0.0:
+            turn = 150.0 * smoothstep(42.0, 74.0, t)
+            view = sim.render_3d_live_dead(yaw=turn, pitch=16.0 * smoothstep(42.0, 52.0, t), degrees=True, exposure=52.0)
+            frame = view if frame is None else crossfade(frame, view, volume)
+        frames.append(frame)
+        sim.step(dt=1.2 if i < 66 else 2.0)
     return frames
 
 

@@ -1,53 +1,134 @@
-"""
-SpheroidSim — Photorealistic 3D multicellular tumor spheroid (MTS) backend.
+"""SpheroidSim -- a living multicellular tumour spheroid under the microscope.
 
-Simulates a tightly packed 3D multicellular tumor spheroid with realistic
-layered tumor physiology:
-  - Proliferating outer shell: tightly packed cobblestone live cells, bright
-    Calcein-AM esterase fluorescence, translucent in brightfield
-  - Quiescent hypoxic mantle: metabolically dimmer live cells with occasional
-    spontaneous apoptotic PI+ nuclei
-  - Necrotic core: densely packed, optically opaque granular dark core in
-    brightfield; crisp condensed punctate Propidium Iodide (PI+) dead nuclei
-    with soft 3D widefield scatter glow
+The biology lives in :mod:`.tissue` (3D particles that divide at the oxygenated rim, creep
+inwards, die in the core and shed from the surface), the optics in :mod:`.optics` (soft
+Voronoi sections with analytic defocus).  This class connects both to the microscope:
+channels, stage, focus, rotation, exposure, drugs and ground truth.
 
-Channels (pure monochrome sCMOS sensor readout):
-  - mode 0 (brightfield): Transmitted-light / phase-enhanced brightfield with
-    Beer-Lambert radial optical thickness, 3D cobblestone peripheral cells,
-    soft Becke rim halo, granular dark necrotic core, off-center Köhler
-    vignetting, and tiny detached shed cells
-  - mode 1 (Calcein-AM): Live-cell esterase fluorescence with individual
-    3D-domed cobblestone cells, intercellular clefts, esterase heterogeneity,
-    AM-ester diffusion gradient, and widefield 3D out-of-focus haze
-  - mode 2 (propidium-iodide): Dead-cell nuclear fluorescence with individual
-    crisp condensed punctate PI+ nuclei densely clustered in the necrotic core,
-    soft core scatter glow, and sparse apoptotic PI+ puncta in the viable rim
+Channels
+    0 brightfield       dense dark ball, paler towards the rim, refractile surface cells, debris
+    1 Calcein-AM        cytosol of live cells; loose cells, haze from out-of-focus layers
+    2 propidium-iodide  nuclei of dead cells: condensed, breaking up, dissolving
 
-Z-stack capability:
-  - Genuine 3D optical sectioning as focal_plane sweeps from pole (-R) through
-    the equatorial cross-section (0, maximum diameter + necrotic core) to the
-    opposite pole (+R).
+Focus: the objective looks up from below (negative z).  The lower cap is crisp; the deeper the
+focus lies inside the tissue, the dimmer and blurrier the image becomes.
 """
 
 from __future__ import annotations
 
 import math
-import numpy as np
+
 import cv2
+import numpy as np
 
 from virtual_microscope.base import SimBase
-from virtual_microscope.pipeline.image_utils import (
-    fast_blur as _fast_blur,
-    hot_pixels,
-    vignette_map,
+from virtual_microscope.backends.spheroid import optics
+from virtual_microscope.backends.spheroid.optics import SectionRenderer, blur
+from virtual_microscope.backends.spheroid.tissue import (
+    LYSIS, T_RESPREAD, T_ROUND, T_SEP, Tissue, rotate, smooth,
 )
+from virtual_microscope.pipeline.image_utils import hot_pixels
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
 from virtual_microscope.pipeline.spectral import SampleFluorophore
 from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
+# Per objective: finest useful sampling (px/um), lateral blur (um), axial half depth of focus
+# (um), growth of the blur circle with defocus (um/um), contrast of fine detail and lamp level
+# in brightfield (the condenser is set up anew for every objective)
+_LENS = {
+    10: (1.5, 0.55, 3.6, 0.17, 1.0, 208.0),
+    20: (2.0, 0.42, 2.3, 0.26, 1.0, 208.0),
+    40: (2.7, 0.27, 1.3, 0.42, 1.3, 222.0),
+    100: (4.5, 0.20, 0.8, 0.62, 2.1, 246.0),
+}
+
+# Out-of-focus layers: distance from the focus (um), thickness they stand for (um)
+_LAYERS = ((6.5, 6.0), (15.0, 11.0), (31.0, 21.0), (58.0, 34.0))
+
+
+class _Grid:
+    """Pixel grid in the specimen plane: sample (i, j) sits at ``x0 + i * px, y0 + j * px``."""
+
+    __slots__ = ("x0", "y0", "px", "w", "h")
+
+    def __init__(self, x0, y0, px, w, h):
+        self.x0, self.y0, self.px, self.w, self.h = float(x0), float(y0), float(px), int(w), int(h)
+
+    @property
+    def shape(self):
+        return self.h, self.w
+
+    def zeros(self):
+        return np.zeros((self.h, self.w), np.float32)
+
+    def around(self, c: dict, px: float, margin: float) -> "_Grid | None":
+        """Coarser grid over the tissue visible in this field, with a margin for blurring."""
+        px = max(px, self.px)
+        x0, x1 = max(self.x0, c["lo"][0]) - margin, min(self.x0 + self.w * self.px, c["hi"][0]) + margin
+        y0, y1 = max(self.y0, c["lo"][1]) - margin, min(self.y0 + self.h * self.px, c["hi"][1]) + margin
+        if x1 - x0 < 2.5 * margin or y1 - y0 < 2.5 * margin:
+            return None
+        return _Grid(x0, y0, px, (x1 - x0) / px + 1, (y1 - y0) / px + 1)
+
+    def resample(self, field, other: "_Grid", border=cv2.BORDER_CONSTANT):
+        a = other.px / self.px
+        m = np.array([[a, 0, (other.x0 - self.x0) / self.px], [0, a, (other.y0 - self.y0) / self.px]], np.float32)
+        return cv2.warpAffine(field, m, (other.w, other.h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=border)
+
+    def shrink(self, field):
+        return cv2.resize(field, (self.w, self.h), interpolation=cv2.INTER_AREA)
+
+
+class _View:
+    """The camera field with two canvases: ``A`` for sharp things, ``B`` (4x coarser) for blurred ones."""
+
+    def __init__(self, x, y, s, w, h, objective):
+        res, sxy, self.sz, self.tan, self.contrast, self.lamp = _LENS[objective]
+        self.x, self.y, self.s, self.w, self.h = x, y, s, w, h
+        f = min(1.0, res / s)
+        self.A = _Grid(0, 0, 1.0 / (s * f), round(w * f), round(h * f))
+        self.A.x0, self.A.y0 = x + 0.5 * self.A.px, y + 0.5 * self.A.px
+        q = 4 if s > 1.0 else 2
+        self.B = _Grid(0, 0, q / s, w // q, h // q)
+        self.B.x0, self.B.y0 = x + 0.5 * self.B.px, y + 0.5 * self.B.px
+        self.sxy = max(sxy, 0.40 * self.A.px)
+        # Sections soften their edges analytically with one half of this blur and pass through a
+        # real point spread with the other, which also hides the pixels where three cells meet
+        self.half = math.sqrt(0.5) * self.sxy
+
+    def to_fine(self, field, plane=None):
+        """Coarse canvas -> fine canvas (or only the part covered by ``plane``)."""
+        full = cv2.resize(field, (self.A.w, self.A.h), interpolation=cv2.INTER_LINEAR)
+        return full if plane is None else full[plane.slice]
+
+    def split(self, fine, coarse, sig):
+        """Route bodies to the canvas that resolves them; yields (image, grid, indices, weights).
+
+        The two canvases overlap, so a body that drifts out of focus never switches abruptly.
+        """
+        u = smooth((sig / self.B.px - 0.8) / 0.6)
+        for img, g, share in ((fine, self.A, 1.0 - u), (coarse, self.B, u)):
+            k = np.flatnonzero(share > 0.0)
+            if len(k):
+                yield img, g, k, share[k].astype(np.float32)
+
+    def compose(self, fine, coarse, gain):
+        """Sum of both canvases at camera resolution, times a coarse ``gain`` map."""
+        if gain is None:
+            out = fine + self.to_fine(coarse)
+        else:
+            out = fine * self.to_fine(gain) + self.to_fine(coarse * gain)
+        if out.shape != (self.h, self.w):
+            out = cv2.resize(out, (self.w, self.h), interpolation=cv2.INTER_CUBIC)
+        return out
+
+
+MU_LIVE = 0.0052         # extinction of living tissue in transmitted light (1/um)
+LOOSE_FADE = 6.0         # s over which a detached cell is handed from the tissue to the loose cells
+
 
 class SpheroidSim(SimBase):
-    """Photorealistic 3D multicellular tumor spheroid simulation with Z-stack."""
+    """Tumour spheroid with turnover, drug response and true optical sectioning."""
 
     continuous = True
 
@@ -65,88 +146,46 @@ class SpheroidSim(SimBase):
     ):
         """
         Parameters:
-            radius: spheroid radius in world pixels (at 10x)
-            n_cells: total number of 3D packed cells in the spheroid
-            necrotic_fraction: fraction of radius that is necrotic core
-            quiescent_fraction: fraction of radius for quiescent mantle
-            world_size: full world size in pixels
+            radius: initial spheroid radius in world pixels (= um)
+            n_cells: initial number of cells
+            necrotic_fraction: fraction of the initial radius taken by the necrotic core
+            quiescent_fraction: fraction of the initial radius that is alive but does not divide
+            world_size: size of the world in pixels
             seed: random seed
             viewport_width: camera sensor width in pixels
             viewport_height: camera sensor height in pixels
-            internal_scale: compatibility scaling factor
+            internal_scale: resolution of the full-world image used by generic tools
         """
         super().__init__(
-            width=world_size,
-            height=world_size,
-            viewport_width=viewport_width,
-            viewport_height=viewport_height,
-            seed=seed,
-            internal_scale=internal_scale,
-            fixed_dt=1.0,
-            auto_step=False,
-            snaps_per_step=1,
+            width=world_size, height=world_size,
+            viewport_width=viewport_width, viewport_height=viewport_height,
+            seed=seed, internal_scale=internal_scale,
+            fixed_dt=1.0, auto_step=False, snaps_per_step=1,
             mode_map={
                 ("TagGFP2(483/506)", "BLUE"): 1,
                 ("mCherry(587/610)", "GREEN"): 2,
             },
         )
-
         self._init_params = dict(
-            radius=radius,
-            n_cells=n_cells,
-            necrotic_fraction=necrotic_fraction,
-            quiescent_fraction=quiescent_fraction,
-            world_size=world_size,
-            seed=seed,
-            viewport_width=viewport_width,
-            viewport_height=viewport_height,
+            radius=radius, n_cells=n_cells, necrotic_fraction=necrotic_fraction,
+            quiescent_fraction=quiescent_fraction, world_size=world_size, seed=seed,
+            viewport_width=viewport_width, viewport_height=viewport_height,
             internal_scale=internal_scale,
         )
-
-        self.radius = float(radius)
-        self.n_cells = int(n_cells)
         self.necrotic_fraction = float(necrotic_fraction)
         self.quiescent_fraction = float(quiescent_fraction)
+        self._initial_radius = float(radius)
+        self._initial_cells = int(n_cells)
         self._seed = int(seed)
-
-        # Depth-of-field table per objective (µm / world-z units)
         self._dof_table = {10: 6.5, 20: 3.5, 40: 1.8, 100: 0.9}
         self._dof = self._dof_table[10]
+        self._max_radius = float(min(self.width, self.height) * 0.42)
+        self._max_cells = max(4000, int(2.5 * n_cells))
 
-        # Layer nominal radii
-        self._necrotic_r = self.radius * self.necrotic_fraction
-        self._quiescent_r = self.radius * (self.necrotic_fraction + self.quiescent_fraction)
-
-        # Optical pipelines retained for SimBase photobleaching / AO / chromatic API compatibility
-        chromatic_fl = {
-            "objective_type": "fluorite",
-            "reference_wavelength": 550,
-            "magnification": 40,
-        }
+        # Only bleaching state and lens magnification are read from these pipelines
         self._pipeline = {
-            0: OpticalPipeline(
-                psf_sigma=0.35,
-                noise={"photon_scale": 8.0, "read_std": 1.6},
-                vignette=0.09,
-                rng_seed=self._seed + 500,
-            ),
-            1: OpticalPipeline(
-                psf_sigma=0.6,
-                noise={"photon_scale": 4.0, "read_std": 1.8},
-                vignette=0.08,
-                chromatic=chromatic_fl,
-                rng_seed=self._seed + 501,
-            ),
-            2: OpticalPipeline(
-                psf_sigma=0.55,
-                noise={"photon_scale": 4.0, "read_std": 1.8},
-                vignette=0.08,
-                chromatic=chromatic_fl,
-                rng_seed=self._seed + 502,
-            ),
+            m: OpticalPipeline(rng_seed=self._seed + 500 + m) for m in (0, 1, 2)
         }
-
-        # Modular rig optics declarations (3D transmitted optics + FPbase Calcein/PI)
         self._default_transmitted_modality = "brightfield"
         self._transmitted_bg_level = 156.0
         self._sample_fluorophores = [
@@ -154,2229 +193,601 @@ class SpheroidSim(SimBase):
             SampleFluorophore("pi", 2, "PI"),
         ]
 
-        # Growth dynamics (off by default)
-        self._growth_enabled = False
-        self._growth_rate = 0.0
-        self._rim_thickness = 0.0
-        self._initial_radius = self.radius
-        self._new_cell_accum = 0.0
+        # Drugs: kill = rate (1/s) for cycling / resting cells, depth = how far it penetrates (um)
+        self._drug_profiles = {
+            "cisplatin": dict(kill=0.028, kill_quiet=0.005, growth_inhibit=0.95,
+                              onset_rate=0.12, washout_rate=0.06, penetration_depth=80.0),
+            "doxorubicin": dict(kill=0.040, kill_quiet=0.018, growth_inhibit=0.90,
+                                onset_rate=0.15, washout_rate=0.08, penetration_depth=26.0),
+            "staurosporine": dict(kill=0.075, kill_quiet=0.060, growth_inhibit=1.0,
+                                  onset_rate=0.20, washout_rate=0.04, penetration_depth=120.0),
+        }
 
-        # Drug response
+        # Orientation of the specimen (radians) and extended-depth view
+        self._rot_yaw = self._rot_pitch = self._rot_roll = 0.0
+        self._volumetric_3d = False
+        self._well_boundary = None
+        self._grow_specimen()
+
+    def _grow_specimen(self) -> None:
+        """(Re)create the biology from the seed."""
+        self._cx, self._cy = self.width * 0.5, self.height * 0.5
+        self._noise_rng = np.random.default_rng(self._seed + 13371)
+        self._noise_pool = self._noise_rng.standard_normal((900, 900)).astype(np.float32)
+        self.tissue = Tissue(self._initial_radius, self._initial_cells, self.necrotic_fraction,
+                             self.quiescent_fraction, self._max_cells, self._seed)
+        self.tissue.arena = 0.5 * min(self.width, self.height)
+        self.tissue.confine = self._confine_to_well
+        self._sections = SectionRenderer(self._seed)
+        self._optics_dirt: dict = {}
+        self._time = 0.0
+        self._growth_enabled = False
         self._drug_active = False
         self._drug_name = None
         self._drug_effect = 0.0
         self._drug_washing_out = False
-        self._drug_killed = 0
+        self._drug_age = 0.0
         self._last_perfusion_label = None
-
-        self._drug_profiles = {
-            "cisplatin": {
-                "prolif_kill_rate": 0.08,
-                "quiesc_kill_rate": 0.01,
-                "growth_inhibit": 0.95,
-                "onset_rate": 0.12,
-                "washout_rate": 0.06,
-                "penetration_depth": 80.0,
-            },
-            "doxorubicin": {
-                "prolif_kill_rate": 0.10,
-                "quiesc_kill_rate": 0.04,
-                "growth_inhibit": 0.90,
-                "onset_rate": 0.15,
-                "washout_rate": 0.08,
-                "penetration_depth": 50.0,
-            },
-            "staurosporine": {
-                "prolif_kill_rate": 0.15,
-                "quiesc_kill_rate": 0.10,
-                "growth_inhibit": 1.0,
-                "onset_rate": 0.20,
-                "washout_rate": 0.04,
-                "penetration_depth": 120.0,
-            },
-        }
-
-        # Dye penetration depths (world px)
-        self._calcein_penetration = 28.0
-        self._pi_viable_penetration = 16.0
-        self._pi_necrotic_diffusion = 85.0
-
-        self._rng = np.random.default_rng(self._seed)
-        self._noise_rng = np.random.default_rng(self._seed + 13371)
-
-        # 3D organic shape harmonics (lumpy outer surface & irregular necrotic core)
-        rng_shape = np.random.default_rng(self._seed + 9999)
-        self._surf_dirs = self._random_unit_vectors(rng_shape, 10)
-        self._surf_freqs = rng_shape.uniform(1.6, 3.4, 10).astype(np.float32)
-        self._surf_phases = rng_shape.uniform(0.0, 2.0 * np.pi, 10).astype(np.float32)
-        raw_w = rng_shape.normal(0.0, 1.0, 10).astype(np.float32)
-        self._surf_weights = (0.064 * raw_w / (np.linalg.norm(raw_w) + 1e-6)).astype(np.float32)
-
-        self._core_dirs = self._random_unit_vectors(rng_shape, 8)
-        self._core_freqs = rng_shape.uniform(1.4, 2.9, 8).astype(np.float32)
-        self._core_phases = rng_shape.uniform(0.0, 2.0 * np.pi, 8).astype(np.float32)
-        raw_cw = rng_shape.normal(0.0, 1.0, 8).astype(np.float32)
-        self._core_weights = (0.155 * raw_cw / (np.linalg.norm(raw_cw) + 1e-6)).astype(np.float32)
-
-        # 3D specimen orientation (SO(3) rotation in radians) & volumetric 3D mode
-        self._rot_yaw = 0.0
-        self._rot_pitch = 0.0
-        self._rot_roll = 0.0
-        self._volumetric_3d = False
-        self._rot_cache_key = None
-        self._rot_cache = None
-        self._vol_geom_cache: dict[tuple, dict] = {}
-
-        # Legacy 2D angular edge attributes (kept for any external inspection)
-        n_modes = 24
-        self._edge_phases = rng_shape.uniform(0, 2 * np.pi, n_modes)
-        self._edge_amps = rng_shape.normal(0, 1.0, n_modes) / (1 + np.arange(n_modes))
-        self._edge_freqs = np.arange(1, n_modes + 1)
-
-        # Preallocated noise pool, world-locked texture tiles, caches
-        self._init_textures_and_caches()
         self._geom_version = 0
+        self._spec_key = None
+        self._spec = None
 
-        # Build packed 3D multicellular spheroid + shed cells
-        self._generate_cells()
-        self._max_radius = float(min(self.width, self.height) * 0.42)
-        self._max_cells = max(4000, int(len(self._cell_x) * 2.5))
-
-    # ── Static helper generators & caches ────────────────────────────────
-
-    @staticmethod
-    def _random_unit_vectors(rng: np.random.Generator, n: int) -> np.ndarray:
-        v = rng.normal(0.0, 1.0, size=(n, 3)).astype(np.float32)
-        norms = np.linalg.norm(v, axis=1, keepdims=True)
-        return v / np.maximum(norms, 1e-6)
-
-    def _init_textures_and_caches(self):
-        """Build cached seamless cellular/debris textures and sCMOS noise pool."""
-        tex_rng = np.random.default_rng(self._seed + 7777)
-
-        # Seamless 512x512 fine cytoplasmic organelle texture (mean 0, std ~1)
-        from scipy.ndimage import gaussian_filter
-
-        raw_fine = tex_rng.standard_normal((512, 512)).astype(np.float32)
-        fine = gaussian_filter(raw_fine, sigma=0.95, mode="wrap")
-        fine /= max(float(fine.std()), 1e-4)
-        self._fine_tex = fine
-
-        # Seamless 512x512 multi-scale granular necrotic debris texture (mean 0, std ~1)
-        raw_c1 = tex_rng.standard_normal((512, 512)).astype(np.float32)
-        c1 = gaussian_filter(raw_c1, sigma=2.4, mode="wrap")
-        c1 /= max(float(c1.std()), 1e-4)
-        raw_c2 = tex_rng.standard_normal((512, 512)).astype(np.float32)
-        c2 = gaussian_filter(raw_c2, sigma=0.85, mode="wrap")
-        c2 /= max(float(c2.std()), 1e-4)
-        coarse = 0.65 * c1 + 0.35 * c2
-        coarse /= max(float(coarse.std()), 1e-4)
-        self._coarse_tex = coarse
-
-        # Fast stochastic noise pool (640x640 standard normal)
-        self._noise_pool = self._noise_rng.standard_normal((640, 640)).astype(np.float32)
-
-        self._cobble_cache: dict[tuple, dict] = {}
-        self._vol_geom_cache = {}
-        self._rot_cache_key = None
-        self._rot_cache = None
-        self._coord_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
-
-    # ── 3D SO(3) Orientation & Volumetric 3D View API ────────────────────
+    # ── Quantities other code reads ──────────────────────────────────────
 
     @property
-    def rot_yaw(self) -> float:
-        """3D specimen yaw rotation around the vertical Y axis (radians)."""
-        return self._rot_yaw
-
-    @rot_yaw.setter
-    def rot_yaw(self, value: float):
-        val = float(value)
-        if val != self._rot_yaw:
-            self._rot_yaw = val
-            self._invalidate_rotation_cache()
+    def radius(self) -> float:
+        """Radius of a ball with the volume of the spheroid (um)."""
+        return min(float(self.tissue.radius_now()), self._max_radius)
 
     @property
-    def rot_pitch(self) -> float:
-        """3D specimen pitch rotation around the horizontal X axis (radians)."""
-        return self._rot_pitch
-
-    @rot_pitch.setter
-    def rot_pitch(self, value: float):
-        val = float(value)
-        if val != self._rot_pitch:
-            self._rot_pitch = val
-            self._invalidate_rotation_cache()
+    def n_cells(self) -> int:
+        return self.tissue.n_attached()
 
     @property
-    def rot_roll(self) -> float:
-        """3D specimen roll rotation around the optical Z axis (radians)."""
-        return self._rot_roll
+    def _necrotic_r(self) -> float:
+        return max(0.0, self.radius - self.tissue.viable_depth)
 
-    @rot_roll.setter
-    def rot_roll(self, value: float):
-        val = float(value)
-        if val != self._rot_roll:
-            self._rot_roll = val
-            self._invalidate_rotation_cache()
+    @property
+    def _quiescent_r(self) -> float:
+        return max(self._necrotic_r, self.radius - self.tissue.prolif_depth)
+
+    def _attached(self, k: int, origin: float) -> np.ndarray:
+        t = self.tissue
+        return (t.pos[t.det < 0.0, k] + origin).astype(np.float32)
+
+    def _loose(self, k: int, origin: float) -> np.ndarray:
+        t = self.tissue
+        return (t.pos[t.det >= 0.0, k] + origin).astype(np.float32)
+
+    _cell_x = property(lambda self: self._attached(0, self._cx))
+    _cell_y = property(lambda self: self._attached(1, self._cy))
+    _cell_z = property(lambda self: self._attached(2, 0.0))
+    _shed_x = property(lambda self: self._loose(0, self._cx))
+    _shed_y = property(lambda self: self._loose(1, self._cy))
+    _shed_z = property(lambda self: self._loose(2, 0.0))
+
+    def _confine_to_well(self, x, y):
+        wb = self._well_boundary
+        if wb is None:
+            return x, y
+        nx, ny, *_ = wb.confine_points(x + self._cx, y + self._cy, margin=8.0)
+        return nx - self._cx, ny - self._cy
+
+    # ── Orientation ──────────────────────────────────────────────────────
+
+    rot_yaw = property(lambda self: self._rot_yaw,
+                       lambda self, v: self.set_rotation(v, self._rot_pitch, self._rot_roll),
+                       doc="Rotation about the vertical image axis (radians).")
+    rot_pitch = property(lambda self: self._rot_pitch,
+                         lambda self, v: self.set_rotation(self._rot_yaw, v, self._rot_roll),
+                         doc="Rotation about the horizontal image axis (radians).")
+    rot_roll = property(lambda self: self._rot_roll,
+                        lambda self, v: self.set_rotation(self._rot_yaw, self._rot_pitch, v),
+                        doc="Rotation about the optical axis (radians).")
 
     @property
     def volumetric_3d(self) -> bool:
-        """If True, render extended-depth 3D volumetric view instead of thin Z-slice."""
+        """If True, fluorescence shows the rendered volume instead of one optical section."""
         return self._volumetric_3d
 
     @volumetric_3d.setter
     def volumetric_3d(self, enabled: bool):
         self._volumetric_3d = bool(enabled)
 
-    def _invalidate_rotation_cache(self):
-        self._rot_cache_key = None
-        self._rot_cache = None
-
-    def set_rotation(
-        self,
-        yaw: float = 0.0,
-        pitch: float = 0.0,
-        roll: float = 0.0,
-        degrees: bool = False,
-    ) -> None:
-        """Set 3D specimen orientation in SO(3) (yaw around Y, pitch around X, roll around Z)."""
-        if degrees:
-            yaw = math.radians(float(yaw))
-            pitch = math.radians(float(pitch))
-            roll = math.radians(float(roll))
-        else:
-            yaw = float(yaw)
-            pitch = float(pitch)
-            roll = float(roll)
-        if yaw != self._rot_yaw or pitch != self._rot_pitch or roll != self._rot_roll:
-            self._rot_yaw = yaw
-            self._rot_pitch = pitch
-            self._rot_roll = roll
-            self._invalidate_rotation_cache()
-
-    def rotate(
-        self,
-        dyaw: float = 0.0,
-        dpitch: float = 0.0,
-        droll: float = 0.0,
-        degrees: bool = False,
-    ) -> None:
-        """Increment 3D specimen orientation smoothly."""
-        if degrees:
-            dyaw = math.radians(float(dyaw))
-            dpitch = math.radians(float(dpitch))
-            droll = math.radians(float(droll))
-        self.set_rotation(
-            self._rot_yaw + float(dyaw),
-            self._rot_pitch + float(dpitch),
-            self._rot_roll + float(droll),
-            degrees=False,
-        )
-
     def set_volumetric_3d(self, enabled: bool = True) -> None:
-        """Enable or disable full-3D volumetric rendering mode."""
         self._volumetric_3d = bool(enabled)
 
-    def _rotation_matrix(self) -> np.ndarray | None:
-        """Return 3x3 float32 SO(3) rotation matrix R = Rz(roll) @ Rx(pitch) @ Ry(yaw),
-        or None when at the canonical zero-rotation orientation."""
-        yaw, pitch, roll = self._rot_yaw, self._rot_pitch, self._rot_roll
-        if abs(yaw) < 1e-7 and abs(pitch) < 1e-7 and abs(roll) < 1e-7:
-            return None
+    def set_rotation(self, yaw=0.0, pitch=0.0, roll=0.0, degrees: bool = False) -> None:
+        """Set the specimen orientation (yaw about Y, pitch about X, roll about Z)."""
+        f = math.pi / 180.0 if degrees else 1.0
+        self._rot_yaw, self._rot_pitch, self._rot_roll = float(yaw) * f, float(pitch) * f, float(roll) * f
+
+    def rotate(self, dyaw=0.0, dpitch=0.0, droll=0.0, degrees: bool = False) -> None:
+        """Increment the specimen orientation."""
+        f = math.pi / 180.0 if degrees else 1.0
+        self.set_rotation(self._rot_yaw + dyaw * f, self._rot_pitch + dpitch * f, self._rot_roll + droll * f)
+
+    def _rotation_matrix(self) -> np.ndarray:
+        """Body -> view.  The rotation stage turns the sample about its vertical axis, as in a
+        light-sheet microscope, so the shaded far side can be brought to the front."""
+        yaw = self._rot_yaw + self._active_rotation_angle_rad()
         cy, sy = math.cos(yaw), math.sin(yaw)
-        cp, sp = math.cos(pitch), math.sin(pitch)
-        cr, sr = math.cos(roll), math.sin(roll)
+        cp, sp = math.cos(self._rot_pitch), math.sin(self._rot_pitch)
+        cr, sr = math.cos(self._rot_roll), math.sin(self._rot_roll)
+        ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+        rx = np.array([[1, 0, 0], [0, cp, -sp], [0, sp, cp]])
+        rz = np.array([[cr, -sr, 0], [sr, cr, 0], [0, 0, 1.0]])
+        return np.einsum("ij,jk,kl->il", rz, rx, ry)
 
-        ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float32)
-        rx = np.array([[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]], dtype=np.float32)
-        rz = np.array([[cr, -sr, 0.0], [sr, cr, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
-        return (rz @ rx @ ry).astype(np.float32)
+    def _apply_sample_rotation(self, img: np.ndarray) -> np.ndarray:
+        return img                                    # done in 3D, see ``_rotation_matrix``
 
-    def _get_view_coords(self) -> tuple:
-        """Return (cell_x, cell_y, cell_z, nuc_dx, nuc_dy, nuc_dz, shed_x, shed_y, shed_z, R_mat)
-        in the current rotated 3D specimen view frame (cached; zero-copy at canonical angle)."""
+    # ── From biology to appearance ───────────────────────────────────────
+
+    def _specimen(self) -> dict:
+        """Everything the renderer needs, in view coordinates (cached until something changes)."""
         R = self._rotation_matrix()
-        if R is None:
-            return (
-                self._cell_x,
-                self._cell_y,
-                self._cell_z,
-                self._nuc_dx,
-                self._nuc_dy,
-                self._nuc_dz,
-                self._shed_x,
-                self._shed_y,
-                self._shed_z,
-                None,
-            )
+        key = (self._geom_version, tuple(np.round(R.ravel(), 7)))
+        if self._spec_key == key:
+            return self._spec
+        t = self.tissue
+        f32 = np.float32
+        dead = t.dead >= 0.0
+        td = np.maximum(t.dead, 0.0)
+        gone = np.where(dead, smooth((td - t.life) / LYSIS), 0.0)           # dissolving
+        rnd = t.roundness()
+        rad = t.radii()
+        size = np.linalg.norm(t.normal, axis=1, keepdims=True)
+        nn = t.normal / np.maximum(size, 1e-6)
 
-        key = (
-            self._geom_version,
-            round(self._rot_yaw, 6),
-            round(self._rot_pitch, 6),
-            round(self._rot_roll, 6),
+        # Shape = own wobble + flattening of surface cells + squeezing by the neighbours
+        A = 0.105 * t.shp * np.array([1.0, 1.0, 1.0, 0.75, 0.75, 0.75])
+        A -= np.where(np.arange(6) < 3, A[:, :3].mean(axis=1, keepdims=True), 0.0)
+        flat = 0.32 * t.expo[:, None]
+        A[:, :3] += flat * (nn ** 2 - 1.0 / 3.0)
+        A[:, 3:] += flat * nn[:, [0, 0, 1]] * nn[:, [1, 2, 2]]
+        A += np.clip(0.55 * t.stress, -0.22, 0.22)
+        A *= (1.0 - rnd)[:, None]
+        T = np.empty((t.n, 3, 3))
+        T[:, 0, 0], T[:, 1, 1], T[:, 2, 2] = 1 + A[:, 0], 1 + A[:, 1], 1 + A[:, 2]
+        T[:, 0, 1] = T[:, 1, 0] = A[:, 3]
+        T[:, 0, 2] = T[:, 2, 0] = A[:, 4]
+        T[:, 1, 2] = T[:, 2, 1] = A[:, 5]
+        T = np.einsum("ij,njk,lk->nil", R, T, R)
+        M = np.stack([T[:, 0, 0], T[:, 1, 1], T[:, 2, 2], T[:, 0, 1], T[:, 0, 2], T[:, 1, 2]], 1)
+
+        # Blebs: a burst during apoptosis, gentle ruffles on every free surface
+        burst = np.where(dead & t.apop, smooth(td / 4.0) * (1.0 - 0.65 * smooth((td - 14.0) / 20.0)), 0.0)
+        bleb = 0.16 * (1.0 - rnd) + 0.34 * t.expo * (1.0 - rnd) + 1.05 * burst + np.where(dead, 0.45 * smooth(td / 20.0), 0.0)
+
+        k = self.tissue.spacing / 11.0
+        reach = k * (2.35 - 1.15 * rnd - 0.9 * np.where(dead, smooth(td / 30.0), 0.0))
+        mitotic = np.where(t.mit >= 0.0, smooth(t.mit / T_ROUND), 0.0)
+        young = t.ts < T_SEP + T_RESPREAD
+        mitotic = np.where(young, 1.0 - smooth((t.ts - T_SEP) / T_RESPREAD), mitotic)
+        plate = np.where(t.mit >= 0.0, smooth((t.mit - 0.55 * T_ROUND) / (0.45 * T_ROUND)), 0.0)
+        plate = np.where(young, 1.0 - smooth((t.ts - 0.75 * T_SEP) / (0.5 * T_RESPREAD)), plate)
+        nucv = np.where(t.mit >= 0.0, 1.0 - smooth(t.mit / (0.7 * T_ROUND)), 1.0)
+        nucv = np.where(young, smooth((t.ts - T_SEP) / (0.6 * T_RESPREAD)), nucv)
+        starving = smooth((t.depth - 0.75 * t.prolif_depth) / max(t.viable_depth - 0.6 * t.prolif_depth, 1.0))
+        leak = np.where(dead, 1.0 - smooth(td / np.where(t.apop, 15.0, 9.0)), 1.0)
+        cal = 104.0 * t.cal0 * (1.0 - 0.50 * starving) * (1.0 + 0.50 * mitotic)    # a round cell is a thick cell
+        cal = cal / np.sqrt(1.0 + (cal / 250.0) ** 2) * leak
+        pi = np.where(dead, smooth((td - 3.0) / 9.0) * (1.0 - gone), 0.0) * t.pi0 / np.sqrt(1.0 + (t.pi0 / 1.7) ** 2)
+        # Dead nuclei fall apart: quickly and thoroughly in apoptosis, late and partly in necrosis
+        crumbs = np.where(t.apop, 0.25 + 0.75 * t.crumble, 0.55 * t.crumble)
+        spread = np.where(dead, crumbs * smooth((td - 12.0) / np.where(t.apop, 40.0, 110.0)), 0.0)
+        pyknotic = np.where(t.apop, 0.22, 0.27) * t.spacing * (t.nrad / 0.6) * (0.55 + 0.45 * t.pi0)
+
+        # A cell that let go is drawn with the tissue while it still touches it, then on its own
+        loose = np.where(t.det >= 0.0, smooth(t.det / LOOSE_FADE) * (1.0 - smooth(t.touch)), 0.0)
+
+        alpha = (1.0 - loose) * (1.0 - 0.85 * gone)
+        self._spec = dict(
+            R=R.astype(f32), t=f32(t.clock), n=t.n,
+            pos=rotate(t.pos, R).astype(f32), M=M.astype(f32), rad=rad.astype(f32), reach=reach.astype(f32),
+            # How far the outline can reach, bent contacts and blebs included; packed cells need less
+            zone=(rad + reach + 1.6 + 2.0 * smooth(3.0 * np.maximum(t.expo, rnd)) + 1.6 * bleb).astype(f32),
+            bleb=bleb.astype(f32), sis=t.sis.astype(np.int32),
+            link=np.where(t.sis >= 0, smooth((t.ts - 0.35 * T_SEP) / (0.75 * T_SEP)), 1.0).astype(f32),
+            alpha=alpha.astype(f32),
+            # Two sisters start as two bodies in the same place: together they count as one
+            share=(alpha * np.where(t.ts < T_SEP, 0.5 + 0.5 * smooth(t.ts / T_SEP), 1.0)).astype(f32),
+            loose=loose.astype(f32),
+            cal=cal.astype(f32),
+            dens=(1.0 + 0.07 * t.tone + 0.22 * mitotic - np.where(dead, 0.12 * smooth(td / 20.0), 0.0)).astype(f32),
+            grain=(1.0 + 0.25 * t.tone.clip(-1.5, 1.5) + np.where(dead, 2.0 * smooth(td / 15.0), 0.0)).astype(f32),
+            toff=(t.toff + t.tvel * t.clock).astype(f32),
+            noff=rotate(t.noff * rad[:, None], R).astype(f32),
+            nrad=(t.nrad * rad).astype(f32), nucv=(nucv * leak).astype(f32), plate=plate.astype(f32),
+            axis=rotate(t.axis, R).astype(f32),
+            sep=np.where(young, 2.1 * smooth(t.ts / (0.45 * T_SEP)), 0.0).astype(f32),
+            pi=pi.astype(f32), spread=spread.astype(f32),
+            pin=(pyknotic * (1.0 + 0.25 * gone)).astype(f32),
+            frag=np.einsum("ij,nkj->nki", R, t.frag).astype(f32), fsize=t.fsize.astype(f32),
+            seed=((t.seed % 6007) * 0.0107).astype(f32),
+            mu0=MU_LIVE,
+            mu=np.where(dead, MU_LIVE + 0.0150 * smooth(td / 25.0) * (1.0 - 0.7 * gone), MU_LIVE).astype(f32),
+            dox=t.drug.astype(f32) if self._drug_name == "doxorubicin" else None,
+            dead=dead, decay=np.where(dead, smooth(td / 20.0), 0.0).astype(f32),
         )
-        if self._rot_cache_key == key and self._rot_cache is not None:
-            return self._rot_cache
+        b = t.bits
+        age = t.time - b[:, 4]
+        self._spec["bits"] = dict(
+            pos=rotate(b[:, :3], R).astype(f32), r=b[:, 3].astype(f32),
+            vis=(smooth(age / 8.0) * (1.0 - smooth((age - b[:, 5] + 60.0) / 60.0))).astype(f32),
+            cal=b[:, 6].astype(f32), pi=b[:, 7].astype(f32), dens=b[:, 8].astype(f32), seed=b[:, 9].astype(f32))
+        att = t.det < 0.0
+        p = self._spec["pos"][att]
+        self._spec["lo"], self._spec["hi"] = (p.min(axis=0) - 13.0, p.max(axis=0) + 13.0) if len(p) else (np.zeros(3), np.zeros(3))
+        self._spec_key = key
+        return self._spec
 
-        rt = R.T
-        cx0 = np.float32(self._cx)
-        cy0 = np.float32(self._cy)
+    # ── Viewport geometry ────────────────────────────────────────────────
 
-        # Rotate cell coordinates around spheroid center (_cx, _cy, 0)
-        dx = self._cell_x - cx0
-        dy = self._cell_y - cy0
-        dz = self._cell_z
-        rx = dx * rt[0, 0] + dy * rt[1, 0] + dz * rt[2, 0] + cx0
-        ry = dx * rt[0, 1] + dy * rt[1, 1] + dz * rt[2, 1] + cy0
-        rz = dx * rt[0, 2] + dy * rt[1, 2] + dz * rt[2, 2]
-
-        # Rotate nuclear offsets
-        ndx = self._nuc_dx * rt[0, 0] + self._nuc_dy * rt[1, 0] + self._nuc_dz * rt[2, 0]
-        ndy = self._nuc_dx * rt[0, 1] + self._nuc_dy * rt[1, 1] + self._nuc_dz * rt[2, 1]
-        ndz = self._nuc_dx * rt[0, 2] + self._nuc_dy * rt[1, 2] + self._nuc_dz * rt[2, 2]
-
-        # Rotate detached shed cells so they orbit around the spheroid in 3D
-        sdx = self._shed_x - cx0
-        sdy = self._shed_y - cy0
-        sdz = self._shed_z
-        sx = sdx * rt[0, 0] + sdy * rt[1, 0] + sdz * rt[2, 0] + cx0
-        sy = sdx * rt[0, 1] + sdy * rt[1, 1] + sdz * rt[2, 1] + cy0
-        sz = sdx * rt[0, 2] + sdy * rt[1, 2] + sdz * rt[2, 2]
-
-        res = (rx, ry, rz, ndx, ndy, ndz, sx, sy, sz, R)
-        self._rot_cache_key = key
-        self._rot_cache = res
-        return res
-
-    def _shape_mod_3d(
-        self,
-        ux: np.ndarray,
-        uy: np.ndarray,
-        uz: np.ndarray,
-        is_core: bool = False,
-        rot_mat: np.ndarray | None = None,
-    ) -> np.ndarray:
-        """Smooth 3D directional harmonic perturbation around a unit sphere."""
-        dirs = self._core_dirs if is_core else self._surf_dirs
-        if rot_mat is not None:
-            dirs = dirs @ rot_mat.T
-        freqs = self._core_freqs if is_core else self._surf_freqs
-        phases = self._core_phases if is_core else self._surf_phases
-        weights = self._core_weights if is_core else self._surf_weights
-
-        out = np.zeros_like(ux, dtype=np.float32)
-        for k in range(len(weights)):
-            proj = ux * dirs[k, 0] + uy * dirs[k, 1] + uz * dirs[k, 2]
-            out += weights[k] * np.cos(freqs[k] * proj + phases[k])
-        return out
-
-    def _surface_distortion(self, theta):
-        """Legacy 2D angular surface modulation helper."""
-        theta_arr = np.asarray(theta, dtype=np.float32)
-        flat = theta_arr.reshape(-1)
-        phase_matrix = np.outer(self._edge_freqs, flat) + self._edge_phases[:, None]
-        delta = (self._edge_amps[:, None] * np.cos(phase_matrix)).sum(axis=0)
-        return 0.03 * self.radius * delta.reshape(theta_arr.shape)
-
-    # ── 3D Packed Multicellular Spheroid Generation ──────────────────────
-
-    def _generate_cells(self):
-        """Generate a jittered 3D close-packed (HCP) multicellular spheroid."""
-        rng = self._rng
-
-        self._cx = self.width * 0.5
-        self._cy = self.height * 0.5
-        self._cz = 0.0
-
-        # Compute HCP lattice spacing `a` so the perturbed sphere holds ~n_cells.
-        # HCP site volume = a^3 / sqrt(2).
-        sphere_vol = (4.0 / 3.0) * math.pi * (self.radius ** 3)
-        target_n = max(16, int(self.n_cells))
-        base_a = (sphere_vol * math.sqrt(2.0) / (target_n * 1.06)) ** (1.0 / 3.0)
-        self._cell_spacing = float(base_a)
-
-        # Build HCP lattice covering [-1.15*R, +1.15*R]^3
-        a = base_a
-        dy_step = a * math.sqrt(3.0) * 0.5
-        dz_step = a * math.sqrt(2.0 / 3.0)
-        bound = self.radius * 1.14
-
-        nx = int(math.ceil(bound / a)) + 1
-        ny = int(math.ceil(bound / dy_step)) + 1
-        nz = int(math.ceil(bound / dz_step)) + 1
-
-        ix = np.arange(-nx, nx + 1, dtype=np.float32)
-        iy = np.arange(-ny, ny + 1, dtype=np.float32)
-        iz = np.arange(-nz, nz + 1, dtype=np.float32)
-
-        gx, gy, gz = np.meshgrid(ix, iy, iz, indexing="ij")
-        # HCP layer offsets
-        layer_odd = (np.abs(gz.astype(np.int32)) % 2).astype(np.float32)
-        row_odd = (np.abs(gy.astype(np.int32)) % 2).astype(np.float32)
-
-        px = (gx + 0.5 * row_odd + 0.5 * layer_odd) * a
-        py = (gy + (1.0 / 3.0) * layer_odd) * dy_step
-        pz = gz * dz_step
-
-        # Random 3D rotation of the lattice so no axis aligns with screen X/Y/Z
-        rot_m = rng.normal(0.0, 1.0, size=(3, 3))
-        q, _ = np.linalg.qr(rot_m)
-        if np.linalg.det(q) < 0:
-            q[:, 0] = -q[:, 0]
-        q = q.astype(np.float32)
-
-        pts = np.stack([px.ravel(), py.ravel(), pz.ravel()], axis=1)
-        pts = pts @ q.T
-
-        # Organic positional jitter (breaks crystal symmetry, preserves packing)
-        jitter = rng.normal(0.0, 0.175 * a, size=pts.shape).astype(np.float32)
-        j_norm = np.linalg.norm(jitter, axis=1, keepdims=True)
-        jitter *= np.minimum(1.0, (0.31 * a) / np.maximum(j_norm, 1e-6))
-        pts += jitter
-
-        # Filter to organically perturbed 3D spheroid volume
-        r_raw = np.linalg.norm(pts, axis=1)
-        inv_r = 1.0 / np.maximum(r_raw, 1e-5)
-        ux = pts[:, 0] * inv_r
-        uy = pts[:, 1] * inv_r
-        uz = pts[:, 2] * inv_r
-        r_surf = self.radius * (1.0 + self._shape_mod_3d(ux, uy, uz, is_core=False))
-        # Pull outer-layer centers slightly inside so rounded cell domes form the rim
-        cell_margin = 0.25 * a
-        norm_r = r_raw / np.maximum(r_surf - cell_margin, 1.0)
-        inside = norm_r <= 1.0
-        pts = pts[inside]
-        r_raw = r_raw[inside]
-        norm_r = norm_r[inside]
-
-        # Adjust cleanly to exact requested n_cells (preferring to keep outer surface intact)
-        if len(pts) > target_n:
-            n_drop = len(pts) - target_n
-            # Drop slightly preferentially from interior so the cobblestone surface stays tight
-            weights = np.where(norm_r < 0.86, 1.0, 0.12)
-            probs = weights / weights.sum()
-            drop_idx = rng.choice(len(pts), size=n_drop, replace=False, p=probs)
-            keep_mask = np.ones(len(pts), dtype=bool)
-            keep_mask[drop_idx] = False
-            pts = pts[keep_mask]
-        elif len(pts) < target_n:
-            need = target_n - len(pts)
-            extras = []
-            while len(extras) < need:
-                batch = rng.uniform(-self.radius, self.radius, size=(need * 4, 3)).astype(np.float32)
-                br = np.linalg.norm(batch, axis=1)
-                binv = 1.0 / np.maximum(br, 1e-5)
-                bsurf = self.radius * (
-                    1.0 + self._shape_mod_3d(batch[:, 0] * binv, batch[:, 1] * binv, batch[:, 2] * binv)
-                )
-                valid = batch[br < bsurf - cell_margin]
-                extras.extend(valid[: need - len(extras)])
-            pts = np.vstack([pts, np.asarray(extras[:need], dtype=np.float32)])
-
-        self.n_cells = len(pts)
-        self._cell_x = (pts[:, 0] + self._cx).astype(np.float32)
-        self._cell_y = (pts[:, 1] + self._cy).astype(np.float32)
-        self._cell_z = pts[:, 2].astype(np.float32)
-
-        self._cell_dist = np.sqrt(
-            (self._cell_x - self._cx) ** 2
-            + (self._cell_y - self._cy) ** 2
-            + self._cell_z ** 2
-        ).astype(np.float32)
-
-        # Organic per-cell morphology
-        # Cell radius ~0.58 * spacing; cobblestone splatting expands smoothly to fill 100% of tissue
-        self._cell_radius = (
-            a * rng.uniform(0.54, 0.66, self.n_cells)
-        ).astype(np.float32)
-        self._cell_aspect = rng.uniform(0.84, 1.0, self.n_cells).astype(np.float32)
-        self._cell_angle = rng.uniform(0.0, np.pi, self.n_cells).astype(np.float32)
-        self._cell_cos = np.cos(-self._cell_angle).astype(np.float32)
-        self._cell_sin = np.sin(-self._cell_angle).astype(np.float32)
-        self._cell_gain = np.clip(
-            rng.lognormal(0.0, 0.23, self.n_cells), 0.52, 1.55
-        ).astype(np.float32)
-        self._cell_bf_tone = rng.uniform(0.86, 1.14, self.n_cells).astype(np.float32)
-        self._cell_maturation = np.ones(self.n_cells, dtype=np.float32)
-
-        # Condensed nuclear geometry inside each cell (compact crisp PI+ puncta)
-        nuc_off = self._cell_radius * 0.22
-        self._nuc_dx = (rng.uniform(-1.0, 1.0, self.n_cells) * nuc_off).astype(np.float32)
-        self._nuc_dy = (rng.uniform(-1.0, 1.0, self.n_cells) * nuc_off).astype(np.float32)
-        self._nuc_dz = (rng.uniform(-0.6, 0.6, self.n_cells) * nuc_off).astype(np.float32)
-        self._nuc_radius = np.clip(
-            self._cell_radius * rng.uniform(0.34, 0.48, self.n_cells), 1.65, 3.35
-        ).astype(np.float32)
-        self._nuc_aspect = rng.uniform(0.76, 1.0, self.n_cells).astype(np.float32)
-        self._nuc_angle = rng.uniform(0.0, np.pi, self.n_cells).astype(np.float32)
-        self._nuc_cos = np.cos(-self._nuc_angle).astype(np.float32)
-        self._nuc_sin = np.sin(-self._nuc_angle).astype(np.float32)
-
-        # Organic perturbed necrotic/quiescent classification
-        inv_d = 1.0 / np.maximum(self._cell_dist, 1e-5)
-        c_ux = (self._cell_x - self._cx) * inv_d
-        c_uy = (self._cell_y - self._cy) * inv_d
-        c_uz = self._cell_z * inv_d
-        core_mod = self._shape_mod_3d(c_ux, c_uy, c_uz, is_core=True)
-        surf_mod = self._shape_mod_3d(c_ux, c_uy, c_uz, is_core=False)
-        # Cell-level stochastic border jitter so the hypoxic/necrotic transition is biologically organic
-        self._cell_core_jitter = rng.normal(0.0, 0.145, self.n_cells).astype(np.float32)
-        self._cell_core_scale = (1.0 + core_mod + self._cell_core_jitter).astype(np.float32)
-        self._cell_surf_scale = (1.0 + surf_mod).astype(np.float32)
-
-        local_nec_r = np.maximum(0.0, self._necrotic_r * self._cell_core_scale)
-        local_qui_r = np.maximum(local_nec_r, self._quiescent_r * (1.0 + 0.55 * core_mod))
-
-        self._is_necrotic = self._cell_dist < local_nec_r
-        self._is_quiescent = (self._cell_dist >= local_nec_r) & (self._cell_dist < local_qui_r)
-        self._is_proliferating = self._cell_dist >= local_qui_r
-
-        # Spontaneous apoptosis in viable layers + early dying cells in hypoxic transition zone
-        self._is_apoptotic = (
-            (self._is_quiescent & (rng.random(self.n_cells) < 0.085))
-            | (self._is_proliferating & (rng.random(self.n_cells) < 0.024))
-        )
-
-        # Target & live fluorescence intensities (smoothly interpolated during dynamics)
-        self._calcein = np.zeros(self.n_cells, dtype=np.float32)
-        self._pi = np.zeros(self.n_cells, dtype=np.float32)
-        self._gfp = np.zeros(self.n_cells, dtype=np.float32)
-
-        # Calcein-AM: bright proliferating rim, dimmer hypoxic quiescent mantle, gradual core taper
-        live_prolif = self._is_proliferating & ~self._is_apoptotic
-        live_quiesc = self._is_quiescent & ~self._is_apoptotic
-
-        rel_viable = np.clip(
-            (self._cell_dist - local_nec_r) / np.maximum(self.radius * self._cell_surf_scale - local_nec_r, 1.0),
-            0.0,
-            1.0,
-        )
-        self._calcein[live_prolif] = (
-            (172.0 + 62.0 * rel_viable[live_prolif]) * self._cell_gain[live_prolif]
-        ).clip(90.0, 255.0)
-        self._calcein[live_quiesc] = (
-            (58.0 + 112.0 * rel_viable[live_quiesc]) * self._cell_gain[live_quiesc]
-        ).clip(28.0, 205.0)
-        # Smooth hypoxic viability gradient across necrotic/quiescent transition (no sharp cookie-cutter hole!)
-        self._calcein[self._is_necrotic] = 0.0
-        border_nec = self._is_necrotic & (self._cell_dist > local_nec_r * 0.62) & (rng.random(self.n_cells) < 0.30)
-        if border_nec.any():
-            frac_b = np.clip((self._cell_dist[border_nec] / np.maximum(local_nec_r[border_nec], 1.0) - 0.62) / 0.38, 0.0, 1.0)
-            self._calcein[border_nec] = (rng.uniform(38.0, 95.0, int(border_nec.sum())) * (0.45 + 0.55 * frac_b)).astype(np.float32)
-        if self._is_apoptotic.any():
-            self._calcein[self._is_apoptotic] = rng.uniform(18.0, 68.0, int(self._is_apoptotic.sum())).astype(np.float32)
-
-        # PI: bright crisp condensed nuclei in necrotic core + sparse bright apoptotic nuclei in shell
-        self._pi[self._is_necrotic] = rng.uniform(165.0, 255.0, int(self._is_necrotic.sum())).astype(np.float32)
-        if self._is_apoptotic.any():
-            self._pi[self._is_apoptotic] = rng.uniform(
-                185.0, 255.0, int(self._is_apoptotic.sum())
-            ).astype(np.float32)
-
-        # Target arrays for smooth high-FPS state transitions
-        self._calcein_target = self._calcein.copy()
-        self._pi_target = self._pi.copy()
-
-        # GFP expression (retained for API compatibility)
-        norm_dist = np.clip(self._cell_dist / max(self.radius, 1.0), 0.0, 1.0)
-        self._gfp = (200.0 * norm_dist + rng.normal(0.0, 15.0, self.n_cells)).clip(0.0, 255.0).astype(np.float32)
-        self._gfp[self._is_necrotic] = rng.uniform(0.0, 15.0, int(self._is_necrotic.sum())).astype(np.float32)
-
-        # Generate detached/shed single rounded cells & micro-debris drifting outside the spheroid rim
-        n_shed = int(rng.integers(6, 10))
-        shed_angles = rng.uniform(0.0, 2.0 * np.pi, n_shed)
-        shed_angles = np.sort(shed_angles)
-        for k in range(1, n_shed):
-            if shed_angles[k] - shed_angles[k - 1] < 0.45:
-                shed_angles[k] = shed_angles[k - 1] + 0.45
-        shed_dists = self.radius * rng.uniform(1.07, 1.48, n_shed)
-        self._shed_x = (self._cx + shed_dists * np.cos(shed_angles)).astype(np.float32)
-        self._shed_y = (self._cy + shed_dists * np.sin(shed_angles)).astype(np.float32)
-        shed_z = rng.uniform(-0.22, 0.22, n_shed) * self.radius
-        if n_shed >= 3:
-            shed_z[0] = rng.uniform(-2.0, 2.0)
-            shed_z[1] = rng.uniform(-3.0, 3.0)
-            shed_z[2] = rng.uniform(-2.5, 2.5)
-        self._shed_z = shed_z.astype(np.float32)
-        self._shed_r = rng.uniform(2.0, 4.4, n_shed).astype(np.float32)
-        self._shed_pi = np.where(rng.random(n_shed) < 0.55, rng.uniform(110.0, 185.0, n_shed), 0.0).astype(np.float32)
-        self._shed_drift_vx = rng.uniform(-0.12, 0.12, n_shed).astype(np.float32)
-        self._shed_drift_vy = rng.uniform(-0.12, 0.12, n_shed).astype(np.float32)
-
-        self._geom_version += 1
-        self._cobble_cache.clear()
-
-    # ── Viewport & world-coordinate helpers ──────────────────────────────
-
-    def _viewport_world_bounds(self) -> tuple[float, float, float, float]:
-        """Return (x0, y0, fov_world, scale_px_per_world) with exact XY pan."""
+    def _view(self) -> "_View":
         vb = self._viewport_bounds(clamp=False)
-        return vb.x0, vb.y0, vb.fov_world, vb.scale
+        return _View(vb.x0 - self._cx, vb.y0 - self._cy, vb.scale, self.viewport_width, self.viewport_height,
+                     self.current_objectiv)
 
-    def _world_grid_xy(self, x0: float, y0: float, scale: float, out_h: int, out_w: int):
-        """Return 1D world coordinate vectors (wx, wy) for viewport pixels."""
-        key = (out_h, out_w)
-        base = self._coord_cache.get(key)
-        if base is None:
-            px = np.arange(out_w, dtype=np.float32)
-            py = np.arange(out_h, dtype=np.float32)
-            self._coord_cache[key] = (px, py)
-            base = (px, py)
-        px, py = base
-        inv_s = np.float32(1.0 / scale)
-        wx = np.float32(x0) + px * inv_s
-        wy = np.float32(y0) + py * inv_s
-        return wx, wy
+    def _light_path(self, c: dict, v: "_View", z0: float) -> dict:
+        """Coarse maps of what the light crosses: tissue below the focus, total optical depth."""
+        tau, path, height = v.B.zeros(), v.B.zeros(), v.B.zeros()
+        optics.project(tau, path, height, v.B.x0, v.B.y0, v.B.px, z0, c["pos"], c["rad"], c["mu"], c["share"], 4.0)
+        return dict(tau=tau, path=blur(path, 3.0 / v.B.px), height=blur(height, 3.0 / v.B.px))
 
-    def _sample_world_texture(self, tile: np.ndarray, x0: float, y0: float,
-                              scale: float, out_h: int, out_w: int,
-                              tex_scale: float = 1.0) -> np.ndarray:
-        """World-locked seamless texture sampling via fast affine warp (~0.25 ms)."""
-        s = float(tex_scale) / float(scale)
-        tx = (x0 * float(tex_scale)) % tile.shape[1]
-        ty = (y0 * float(tex_scale)) % tile.shape[0]
-        # warpAffine with WARP_INVERSE_MAP maps dst(u, v) -> src(s*u + tx, s*v + ty)
-        M = np.array([[s, 0.0, tx], [0.0, s, ty]], dtype=np.float32)
-        return cv2.warpAffine(
-            tile,
-            M,
-            (out_w, out_h),
-            flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-            borderMode=cv2.BORDER_WRAP,
-        )
+    # ── Fluorescence ─────────────────────────────────────────────────────
 
-    # ── Physical penetration & depth attenuation helpers ─────────────────
+    def _calcein(self, c: dict, v: "_View", z0: float) -> np.ndarray:
+        fine, coarse = v.A.zeros(), v.B.zeros()
+        path = self._light_path(c, v, z0)["path"]
+        p = self._sections.cut(c, v.A, z0, v.half, v.sz, margin=3.0)
+        if p is not None:
+            sharp = blur(self._sections.shade(c, p, True), v.half / p.px)
+            # Scattering on the way out turns part of the sharp image into a blurred one
+            half = cv2.resize(sharp, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+            soft = cv2.resize(blur(half, 0.95 / v.A.px), (p.w, p.h), interpolation=cv2.INTER_LINEAR)
+            mix = v.to_fine(0.90 * (1.0 - np.exp(-path * (1.0 / 46.0))), p)
+            sharp += (soft - sharp) * mix
+            sharp *= v.to_fine(self._sheet(c, v, z0), p)
+            fine[p.slice] += sharp
+        self._haze(coarse, c, v, z0)
+        loose = np.flatnonzero((c["loose"] > 0.01) & (c["cal"] > 1.0))
+        self._splat_loose(fine, coarse, v, z0, c["pos"][loose], c["rad"][loose] * 1.12,
+                          (c["cal"] * c["loose"])[loose] * 1.15, c["seed"][loose], c["t"], 0.07)
+        b = c["bits"]
+        self._splat_loose(fine, coarse, v, z0, b["pos"], b["r"], 120.0 * b["cal"] * b["vis"], b["seed"], c["t"], 0.22)
+        return v.compose(fine, coarse, np.exp(-path * (1.0 / 95.0)))
 
-    def _calcein_penetration_factor(self) -> np.ndarray:
-        """Per-cell Calcein-AM loading attenuation from outer surface inward."""
-        local_r = self.radius * self._cell_surf_scale
-        depth = np.clip(local_r - self._cell_dist, 0.0, None)
-        return np.exp(-depth / self._calcein_penetration).astype(np.float32)
+    def _haze(self, out, c, v: "_View", z0) -> None:
+        """Light of the layers above and below the focus."""
+        for dz, thick in _LAYERS:
+            sig = v.tan * dz + 0.6
+            weight = 0.043 * thick * math.exp(-dz / 26.0)
+            for z in (z0 - dz, z0 + dz):
+                if c["lo"][2] < z < c["hi"][2]:
+                    g = v.B.around(c, sig / 1.6, 2.5 * sig)
+                    q = self._sections.cut(c, g, z, 0.45 * g.px, 3.0) if g else None
+                    if q is not None:
+                        out += weight * g.resample(blur(q.paste(self._sections.shade(c, q, True)), sig / g.px), v.B)
 
-    def _pi_loading(self) -> np.ndarray:
-        """Per-cell PI penetration weighting."""
-        local_r = self.radius * self._cell_surf_scale
-        depth = np.clip(local_r - self._cell_dist, 0.0, None)
-        nec = np.exp(-depth / self._pi_necrotic_diffusion)
-        viable = np.exp(-depth / self._pi_viable_penetration)
-        return np.where(self._is_necrotic, nec, np.maximum(0.55, viable)).astype(np.float32)
+    def _sheet(self, c, v: "_View", z0) -> np.ndarray:
+        """Stripes and side-to-side shading of the light sheet inside the tissue."""
+        px = 3.0
+        lo, hi = c["lo"], c["hi"]
+        g = _Grid(lo[0], lo[1], px, int((hi[0] - lo[0]) / px) + 1, int((hi[1] - lo[1]) / px) + 1)
+        q = self._sections.cut(c, g, z0, 1.4, 1.5)
+        if q is None:
+            return np.ones(v.B.shape, np.float32)
+        i = q.i1
+        mu = np.where((i >= 0) & (q.f1 < 2.5), 0.0045 * c["dens"][i] ** 3 + 0.10 * (c["mu"][i] - c["mu0"]), 0.0)
+        T = blur(optics.sheet_transmission(q.paste(mu.astype(np.float32)), px, 0.60, 0.52), 0.7)
+        return g.resample(T, v.B, cv2.BORDER_REPLICATE)
 
-    def _depth_attenuation(self, cell_z: np.ndarray | None = None) -> np.ndarray:
-        """Gentle optical depth attenuation from coverslip (-R) to far side (+R)."""
-        R = max(self.radius, 1.0)
-        cz = self._cell_z if cell_z is None else cell_z
-        depth_frac = np.clip((cz + R) / (2.0 * R), 0.0, 1.0)
-        return (1.0 - 0.32 * depth_frac).astype(np.float32)
+    def _splat_loose(self, fine, coarse, v: "_View", z0, pos, r, amp, seed, t, rough) -> None:
+        if not len(pos):
+            return
+        dz = np.abs(pos[:, 2] - z0)
+        sig = np.sqrt(v.sxy ** 2 + (0.55 * v.tan * np.maximum(dz - 0.5 * r, 0.0)) ** 2).astype(np.float32)
+        amp = (amp * np.exp(-dz / 60.0)).astype(np.float32)
+        for img, g, k, share in v.split(fine, coarse, sig):
+            optics.splat_bodies(img, g.x0, g.y0, g.px, pos[k, 0], pos[k, 1], r[k], amp[k] * share, sig[k], seed[k],
+                                np.full(len(k), rough, np.float32), self._sections.tex_vol, t)
 
-    # ── Fast 3D Cobblestone Dome-Elevation Splatting (shared BF + Calcein) ─
+    def _propidium(self, c: dict, v: "_View", z0: float) -> np.ndarray:
+        fine, coarse = v.A.zeros(), v.B.zeros()
+        path = self._light_path(c, v, z0)["path"]
+        k0 = np.flatnonzero(c["pi"] > 0.01)
+        if len(k0):
+            pos = c["pos"][k0] + c["noff"][k0]
+            dz = np.abs(pos[:, 2] - z0)
+            deep = np.interp(z0, [c["lo"][2], c["hi"][2]], [0.0, 1.0]) * 0.9
+            sig = np.sqrt((1.1 * v.sxy) ** 2 + (0.55 * v.tan * np.maximum(dz - 1.5, 0.0)) ** 2
+                          + (deep * (1.0 - c["loose"][k0])) ** 2).astype(np.float32)
+            amp = (178.0 * c["pi"][k0] * np.exp(-dz / 30.0)).astype(np.float32)
+            rad, frag, fs, sp, seed = c["pin"][k0], c["frag"][k0], c["fsize"][k0], c["spread"][k0], c["seed"][k0]
+            for img, g, k, share in v.split(fine, coarse, sig):
+                optics.splat_nuclei(img, g.x0, g.y0, g.px, pos[k, 0], pos[k, 1], amp[k] * share, sig[k], rad[k], frag[k],
+                                    fs[k], sp[k], seed[k], self._sections.tex_vol, c["t"], 0.8 * v.B.px if g is v.A else 0.0)
+        if c["dox"] is not None:
+            self._doxorubicin(fine, coarse, c, v, z0)
+        b = c["bits"]
+        self._splat_loose(fine, coarse, v, z0, b["pos"], b["r"] * 0.8, 130.0 * b["pi"] * b["vis"], b["seed"], c["t"], 0.25)
+        # DNA set free by lysis and light scattered in the core form a soft glow
+        glow = blur(v.B.shrink(fine) + coarse, 5.5 / v.B.px)
+        return v.compose(fine, coarse + 0.45 * glow, np.exp(-path * (1.0 / 150.0)))
 
-    def _get_cobblestone_geometry(
-        self,
-        x0: float,
-        y0: float,
-        fov_world: float,
-        scale: float,
-        out_h: int,
-        out_w: int,
-        z0: float,
-    ) -> dict:
-        """Compute (or fetch cached) 3D cobblestone dome-elevation buffers.
+    def _doxorubicin(self, fine, coarse, c, v: "_View", z0) -> None:
+        """Doxorubicin fluoresces red by itself: it lights up the nuclei it has reached so far."""
+        k = np.flatnonzero((c["dox"] > 0.01) & (c["pi"] < 0.5) & (np.abs(c["pos"][:, 2] - z0) < 14.0))
+        if not len(k):
+            return
+        pos = c["pos"][k] + c["noff"][k]
+        dz = np.abs(pos[:, 2] - z0)
+        sig = np.sqrt((1.3 * v.sxy) ** 2 + (0.55 * v.tan * np.maximum(dz - 2.0, 0.0)) ** 2 + 0.36).astype(np.float32)
+        amp = (36.0 * c["dox"][k] * (1.0 - c["pi"][k].clip(0.0, 1.0)) * np.exp(-dz / 14.0)).astype(np.float32)
+        still = np.zeros(len(k), np.float32)
+        for img, g, j, share in v.split(fine, coarse, sig):
+            i = k[j]
+            optics.splat_nuclei(img, g.x0, g.y0, g.px, pos[j, 0], pos[j, 1], amp[j] * share, sig[j], c["nrad"][i],
+                                0.15 * c["frag"][i], c["fsize"][i], still[j], c["seed"][i], self._sections.tex_vol,
+                                c["t"], 0.8 * v.B.px if g is v.A else 0.0)
 
-        Returns a dict containing:
-            h1:      highest cell dome height at each pixel (float32, 0..1)
-            h2:      second-highest dome height (float32, 0..1); h1 - h2 gives exact intercellular clefts!
-            cid:     winning cell index per pixel (int32, -1 outside cells)
-            nuc_d2:  normalized distance^2 to winning cell's nucleus center (float32)
-            sub_h:   soft blurred sub-surface cell layer for 3D depth perception (float32)
+    # ── Transmitted light ────────────────────────────────────────────────
+
+    def _bright_layers(self, c: dict, v: "_View", z0: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Log-intensity detail (fine, coarse), phase and absorption of the focal stack."""
+        fine, coarse, phase, dark = v.A.zeros(), v.B.zeros(), v.A.zeros(), v.A.zeros()
+        p = self._sections.cut(c, v.A, z0, v.half, 1.3 * v.sz, margin=6.0)
+        if p is not None:
+            ph, dk = (blur(f, v.half / p.px) for f in self._sections.shade(c, p, False))
+            phase[p.slice], dark[p.slice] = ph, dk
+            # Refraction: a slight defocus turns edges of the refractive index into bright / dark lines
+            wide = cv2.resize(ph, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+            wide = cv2.resize(blur(wide, 0.8 / p.px), (p.w, p.h), interpolation=cv2.INTER_LINEAR)
+            fine[p.slice] = v.contrast * (0.36 * (blur(ph, 0.25 / p.px) - wide) - 0.8 * dk)
+        # The condenser aperture is small, so brightfield looks through a thick slab: neighbouring
+        # layers overlap and no single clean outline of the cells emerges
+        for dz in (3.2, 7.5, 16.0, 32.0):
+            sig = 0.50 * v.tan * dz + 0.35
+            g = v.A.around(c, max(sig / 1.3, 0.72), 3.0 * sig)
+            if g is None:
+                break
+            for side in (-1.0, 1.0):
+                z = z0 + side * dz
+                if not c["lo"][2] < z < c["hi"][2]:
+                    continue
+                q = self._sections.cut(c, g, z, 0.45 * g.px, 3.0)
+                if q is None:
+                    continue
+                ph, dk = (q.paste(f) for f in self._sections.shade(c, q, False))
+                w = 0.44 * (side if side > 0 else 0.75 * side) * math.exp(-dz / 24.0)
+                near = blur(ph, sig / g.px)
+                layer = w * (near - blur(near, 2.0 * sig / g.px)) - 0.9 * math.exp(-dz / 22.0) * blur(dk, sig / g.px)
+                if sig < 0.75 * v.B.px and p is not None:
+                    fine[p.slice] += g.resample(layer, p)
+                else:
+                    coarse += g.resample(layer, v.B)
+        return fine, coarse, phase, dark
+
+    def _brightfield(self, c: dict, v: "_View", z0: float) -> np.ndarray:
+        """Transmitted intensity relative to the empty field."""
+        fine, coarse, _, _ = self._bright_layers(c, v, z0)
+        maps = self._light_path(c, v, z0)
+        px = v.B.px
+        # The bulk of the ball blurs as the focus leaves its equator
+        tau = blur(maps["tau"], (4.0 + 0.35 * v.tan * abs(z0)) / px)
+        h = maps["height"]
+        gx, gy = (cv2.Sobel(h, cv2.CV_32F, *d, scale=1 / (8 * px)) for d in ((1, 0), (0, 1)))
+        g2 = gx * gx + gy * gy
+        # Steep flanks bend light out of the objective's aperture
+        lost = blur(0.34 * g2 / (g2 + 7.0), (2.0 + 0.30 * v.tan * abs(z0)) / px)
+        coarse = coarse * np.exp(-maps["path"] * (1.0 / 80.0)) - tau - lost
+        fine *= v.to_fine(np.exp(-maps["path"] * (1.0 / 42.0)))
+        # Loose bodies that lie behind the ball are hidden by it
+        hide = np.exp(-2.2 * maps["tau"])
+        loose = np.flatnonzero(c["loose"] > 0.01)
+        b = c["bits"]
+        for pos, r, amp, ab, seed, rough in (
+            (c["pos"][loose], c["rad"][loose] * 1.12, 0.55 * c["loose"][loose] * c["dens"][loose],
+             c["loose"][loose] * (0.06 + 0.24 * c["decay"][loose]), c["seed"][loose],
+             0.05 + 0.15 * c["decay"][loose]),
+            (b["pos"], b["r"], 0.26 * b["dens"] * b["vis"], 0.30 * b["vis"], b["seed"], np.full(len(b["r"]), 0.28)),
+        ):
+            if not len(pos):
+                continue
+            seen = cv2.remap(hide, ((pos[:, 0] - v.B.x0) / px).astype(np.float32),
+                             ((pos[:, 1] - v.B.y0) / px).astype(np.float32), cv2.INTER_LINEAR,
+                             borderMode=cv2.BORDER_REPLICATE)[:, 0]
+            amp, ab = amp * seen, ab * seen
+            dz = (pos[:, 2] - z0).astype(np.float32)
+            wide = 0.45 * v.tan * np.abs(dz)
+            for img, g, k, share in v.split(fine, coarse, wide):
+                optics.splat_refractile(
+                    img, g.x0, g.y0, g.px, pos[k, 0], pos[k, 1], dz[k], r[k].astype(np.float32),
+                    (amp[k] * share).astype(np.float32), (ab[k] * share).astype(np.float32), seed[k], rough[k].astype(np.float32), self._sections.tex_vol, c["t"], v.tan,
+                    max(v.sxy, 0.5 * g.px))
+        out = v.compose(fine, coarse, None)
+        return np.exp(np.minimum(out, 0.30, out=out), out=out)
+
+    # ── Volumetric view ──────────────────────────────────────────────────
+
+    def _render_volume(self, mode: int) -> np.ndarray:
+        """The whole spheroid at once, as a light-sheet stack shown by a volume renderer.
+
+        Planes are composited from the far to the near side; living tissue veils what lies
+        behind it, so the dead core glows through the translucent shell.
         """
-        key = (
-            round(x0, 2),
-            round(y0, 2),
-            round(fov_world, 2),
-            round(z0, 2),
-            out_w,
-            out_h,
-            self._geom_version,
-            round(self._rot_yaw, 5),
-            round(self._rot_pitch, 5),
-            round(self._rot_roll, 5),
-        )
-        cached = self._cobble_cache.get(key)
-        if cached is not None:
-            return cached
-
-        cell_x, cell_y, cell_z, nuc_dx, nuc_dy, _, _, _, _, _ = self._get_view_coords()
-
-        h1 = np.zeros((out_h, out_w), dtype=np.float32)
-        h2 = np.zeros((out_h, out_w), dtype=np.float32)
-        cid = np.full((out_h, out_w), -1, dtype=np.int32)
-        nuc_d2 = np.full((out_h, out_w), 4.0, dtype=np.float32)
-        sub_h = np.zeros((out_h, out_w), dtype=np.float32)
-
-        half_dof = float(self._dof) * 0.5
-        # Smooth continuous Gaussian Z-axial PSF weighting eliminates all discrete Z-popping
-        dz = np.abs(cell_z - np.float32(z0))
-        r_cell = self._cell_radius * self._cell_maturation
-        r_fill = r_cell * np.float32(1.24)
-        z_psf = np.maximum(r_cell * np.float32(0.95) + np.float32(half_dof * 0.65), np.float32(3.5))
-        z_gauss_all = np.exp(-np.float32(0.5) * (dz / z_psf) ** 2)
-
-        margin = float(r_fill.max() if len(r_fill) else 10.0) * 1.2 + 2.0
-        in_xy = (
-            (cell_x >= x0 - margin)
-            & (cell_x <= x0 + fov_world + margin)
-            & (cell_y >= y0 - margin)
-            & (cell_y <= y0 + fov_world + margin)
-        )
-
-        # 1) Smoothly weighted cobblestone cells intersecting the axial PSF
-        #    Remap (z_gauss - 0.06) / 0.94 so weight hits EXACT 0.0 at cull boundary -> zero popping & faster!
-        z_cut = np.float32(0.06)
-        in_z = z_gauss_all > z_cut
-        cand = np.flatnonzero(in_xy & in_z)
-
-        # Soft focus weight map (tracks smooth z_gauss of winning cell so Z-transitions never pop)
-        z_wt_map = np.zeros((out_h, out_w), dtype=np.float32)
-
-        if len(cand) > 0:
-            order = np.argsort(-dz[cand])
-            cand = cand[order]
-
-            cx_all = (cell_x[cand] - np.float32(x0)) * np.float32(scale)
-            cy_all = (cell_y[cand] - np.float32(y0)) * np.float32(scale)
-            rf_all = r_fill[cand]
-            zg_all = np.clip((z_gauss_all[cand] - z_cut) / (np.float32(1.0) - z_cut), 0.0, 1.0)
-            asp_all = self._cell_aspect[cand]
-            cos_all = self._cell_cos[cand]
-            sin_all = self._cell_sin[cand]
-            ndx_all = nuc_dx[cand] * np.float32(scale)
-            ndy_all = nuc_dy[cand] * np.float32(scale)
-
-            # Smooth continuous cross-section radius & dome height driven by Gaussian axial PSF
-            r_slice_px = rf_all * (np.float32(0.55) + np.float32(0.45) * np.sqrt(zg_all)) * np.float32(scale)
-            z_weight = zg_all
-
-            for k in range(len(cand)):
-                idx = int(cand[k])
-                r_px = float(r_slice_px[k])
-                if r_px < 1.5:
-                    continue
-                uc = float(cx_all[k])
-                vc = float(cy_all[k])
-                pad = int(math.ceil(r_px * 1.08)) + 1
-                ix0 = max(0, int(math.floor(uc)) - pad)
-                ix1 = min(out_w, int(math.ceil(uc)) + pad + 1)
-                iy0 = max(0, int(math.floor(vc)) - pad)
-                iy1 = min(out_h, int(math.ceil(vc)) + pad + 1)
-                if ix1 <= ix0 or iy1 <= iy0:
-                    continue
-
-                dx_v = np.arange(ix0, ix1, dtype=np.float32) - np.float32(uc)
-                dy_v = np.arange(iy0, iy1, dtype=np.float32) - np.float32(vc)
-                ca = float(cos_all[k])
-                sa = float(sin_all[k])
-                xr = dx_v[None, :] * ca - dy_v[:, None] * sa
-                yr = dx_v[None, :] * sa + dy_v[:, None] * ca
-
-                inv_a = np.float32(1.0 / r_px)
-                inv_b = np.float32(1.0 / max(1.0, r_px * float(asp_all[k])))
-                d2 = (xr * inv_a) ** 2 + (yr * inv_b) ** 2
-
-                zw_k = z_weight[k]
-                h = (np.float32(1.0) - d2) * zw_k
-                pos = h > 0.0
-                if not np.any(pos):
-                    continue
-
-                h1_sub = h1[iy0:iy1, ix0:ix1]
-                h2_sub = h2[iy0:iy1, ix0:ix1]
-                cid_sub = cid[iy0:iy1, ix0:ix1]
-                nd2_sub = nuc_d2[iy0:iy1, ix0:ix1]
-                zw_sub = z_wt_map[iy0:iy1, ix0:ix1]
-
-                win1 = pos & (h > h1_sub)
-                win2 = pos & (~win1) & (h > h2_sub)
-
-                if np.any(win1):
-                    h2_sub[win1] = h1_sub[win1]
-                    h1_sub[win1] = h[win1]
-                    cid_sub[win1] = idx
-                    zw_sub[win1] = zw_k
-                    nx_d = (dx_v[None, :] - ndx_all[k]) * inv_a
-                    ny_d = (dy_v[:, None] - ndy_all[k]) * inv_a
-                    nd2_sub[win1] = (nx_d * nx_d + ny_d * ny_d)[win1]
-                if np.any(win2):
-                    h2_sub[win2] = h[win2]
-
-        # 2) Smoothly Gaussian-weighted out-of-focus sub-surface cobblestone scattering layer
-        #    (continuous Gaussian envelope hitting exact 0 at cutoff -> zero discrete pop-in!)
-        z_oof_sigma = np.maximum(r_cell * np.float32(2.2) + np.float32(half_dof), np.float32(8.0))
-        oof_wt_all = np.exp(-np.float32(0.5) * (dz / z_oof_sigma) ** 2) * (np.float32(1.0) - np.float32(0.55) * z_gauss_all)
-        oof_cut = np.float32(0.12)
-        sub_idx = np.flatnonzero(in_xy & (oof_wt_all > oof_cut))
-        if len(sub_idx) > 0:
-            sh, sw = max(16, out_h // 2), max(16, out_w // 2)
-            sub_small = np.zeros((sh, sw), dtype=np.float32)
-            sc2 = scale * 0.5
-            inv_oof_span = 1.0 / (1.0 - float(oof_cut))
-            for idx in sub_idx:
-                uc = int(round((float(cell_x[idx]) - x0) * sc2))
-                vc = int(round((float(cell_y[idx]) - y0) * sc2))
-                rp = max(2, int(round(float(r_cell[idx]) * sc2 * 1.08)))
-                if -rp <= uc < sw + rp and -rp <= vc < sh + rp:
-                    atten = (float(oof_wt_all[idx]) - float(oof_cut)) * inv_oof_span
-                    cv2.circle(sub_small, (uc, vc), rp, float(0.30 * atten), -1)
-                    cv2.circle(sub_small, (uc, vc), rp, float(0.58 * atten), max(1, int(round(sc2))))
-            sub_small = _fast_blur(sub_small, max(1.8, 2.0 * scale * 0.5))
-            sub_h = cv2.resize(sub_small, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-
-        entry = {
-            "h1": h1,
-            "h2": h2,
-            "cid": cid,
-            "nuc_d2": nuc_d2,
-            "sub_h": sub_h,
-            "z_wt": z_wt_map,
-        }
-        if len(self._cobble_cache) >= 8:
-            self._cobble_cache.clear()
-        self._cobble_cache[key] = entry
-        return entry
-
-    # ── Channel 0: Brightfield Renderer ──────────────────────────────────
-
-    def _render_bf_viewport(
-        self, x0: float, y0: float, fov_world: float, scale: float, out_h: int, out_w: int
-    ) -> np.ndarray:
-        """Render photorealistic transmitted-light brightfield of the 3D spheroid."""
-        z0 = float(self.focal_plane - self.tissue_z)
-        R = max(self.radius, 1.0)
-        bg_val = np.float32(224.0)
-        _, _, _, _, _, _, shed_x, shed_y, shed_z, R_mat = self._get_view_coords()
-
-        # 1) Fast low-res (128x128) physical Beer-Lambert 3D optical thickness field (~1.5 ms!)
-        lh, lw = max(32, out_h // 4), max(32, out_w // 4)
-        l_scale = scale * (lw / float(out_w))
-        wx_l = np.float32(x0) + (np.arange(lw, dtype=np.float32) + np.float32(0.5)) * np.float32(1.0 / l_scale)
-        wy_l = np.float32(y0) + (np.arange(lh, dtype=np.float32) + np.float32(0.5)) * np.float32(1.0 / l_scale)
-        dx = wx_l[None, :] - np.float32(self._cx)
-        dy = wy_l[:, None] - np.float32(self._cy)
-        r_perp2 = dx * dx + dy * dy
-        r_perp = np.sqrt(r_perp2)
-
-        inv_rp = np.float32(1.0) / np.maximum(r_perp, np.float32(1e-4))
-        ux_eq = dx * inv_rp
-        uy_eq = dy * inv_rp
-        uz_zero = np.zeros_like(ux_eq)
-        surf_mod_eq = self._shape_mod_3d(ux_eq, uy_eq, uz_zero, is_core=False, rot_mat=R_mat)
-        core_mod_eq = self._shape_mod_3d(ux_eq, uy_eq, uz_zero, is_core=True, rot_mat=R_mat)
-
-        R_proj = np.float32(R) * (np.float32(1.0) + surf_mod_eq)
-        R_nec_proj = np.float32(self._necrotic_r) * (np.float32(1.0) + core_mod_eq)
-
-        chord_total = np.sqrt(np.maximum(0.0, R_proj * R_proj - r_perp2)) / np.maximum(R_proj, np.float32(1.0))
-        chord_nec = np.sqrt(np.maximum(0.0, R_nec_proj * R_nec_proj - r_perp2)) / np.maximum(
-            R_nec_proj, np.float32(1.0)
-        )
-
-        nec_ratio = np.float32(self._necrotic_r / R)
-        norm_r_core = r_perp / np.maximum(R_nec_proj, np.float32(1.0))
-        # Broad organic radial falloff of necrotic scattering center into translucent outer rim
-        core_soft = np.exp(-np.float32(0.52) * (norm_r_core ** np.float32(2.0))) * (chord_total > 0.0)
-
-        z_frac = abs(z0) / R
-        core_z_sharp = float(np.clip(1.0 - (abs(z0) / max(self._necrotic_r * 1.45, 1.0)) ** 2, 0.0, 1.0))
-
-        # Smooth Beer-Lambert optical density matching real transmitted-light tumor spheroids:
-        # Translucent cobblestone outer rim transitioning smoothly into a dense opaque necrotic core
-        tau_viable = np.float32(0.46) * (chord_total ** np.float32(1.35))
-        tau_core = np.float32(1.24 * (0.48 + 0.52 * core_z_sharp) * np.clip(nec_ratio / 0.45, 0.35, 1.35)) * (
-            np.float32(0.16) * chord_nec + np.float32(0.84) * core_soft
-        )
-        bulk_T_l = np.exp(-(tau_viable + tau_core)).astype(np.float32)
-
-        # Smooth continuous DOF blur vs focal plane z0 (zero threshold jumps!)
-        body_blur_l = min(9.0, (1.25 + 3.2 * (z_frac ** 1.35)) * scale)
-        bulk_T_l = cv2.GaussianBlur(bulk_T_l, (0, 0), max(0.9, body_blur_l))
-        if z_frac > 0.85:
-            fade = max(0.18, math.exp(-((z_frac - 0.85) ** 1.5) * 2.0))
-            bulk_T_l = np.float32(1.0) - (np.float32(1.0) - bulk_T_l) * np.float32(fade)
-
-        bulk_T = cv2.resize(bulk_T_l, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-        # Smooth spherical outer-rim roll-off mask for cohesive 3D spheroid silhouette
-        chord_full = cv2.resize(chord_total, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-        sphere_env = np.clip(chord_full / np.float32(0.16), 0.0, 1.0)
-        sphere_env = sphere_env * sphere_env * (np.float32(3.0) - np.float32(2.0) * sphere_env)
-
-        # World-locked cytoplasmic & necrotic debris textures
-        fine_tex = self._sample_world_texture(self._fine_tex, x0, y0, scale, out_h, out_w, tex_scale=1.25)
-        coarse_tex = self._sample_world_texture(self._coarse_tex, x0, y0, scale, out_h, out_w, tex_scale=0.92)
-
-        # 2) Smoothly Gaussian-weighted 3D cobblestone cellular layer + soft scattering sub-layers
-        geom = self._get_cobblestone_geometry(x0, y0, fov_world, scale, out_h, out_w, z0)
-        h1 = geom["h1"]
-        h2 = geom["h2"]
-        cid = geom["cid"]
-        nuc_d2 = geom["nuc_d2"]
-        sub_h = geom["sub_h"]
-        z_wt = geom.get("z_wt", np.where(cid >= 0, np.float32(1.0), np.float32(0.0)))
-
-        in_cell = cid >= 0
-        # Continuous soft cell coverage & dome profile (eliminates harsh polygonal edges & Z-popping)
-        soft_cov = np.clip(h1 / np.float32(0.24), 0.0, 1.0)
-        soft_cov = soft_cov * soft_cov * (np.float32(3.0) - np.float32(2.0) * soft_cov)
-        dome = np.sqrt(np.clip(h1 / np.maximum(z_wt, np.float32(0.12)), 0.0, 1.0))
-        cleft_margin = np.maximum(0.0, h1 - h2) / np.maximum(z_wt, np.float32(0.15))
-
-        # Delicate translucent intercellular membranes (soft gray creases ~0.76..0.82, NOT hard black cages!)
-        cleft_t = np.clip(cleft_margin / np.float32(0.32), 0.0, 1.0)
-        cleft_smooth = cleft_t * cleft_t * (np.float32(3.0) - np.float32(2.0) * cleft_t)
-
-        rim_t = np.clip(h1 / np.maximum(z_wt * np.float32(0.28), np.float32(0.04)), 0.0, 1.0)
-        rim_smooth = rim_t * rim_t * (np.float32(3.0) - np.float32(2.0) * rim_t)
-
-        # Crisp rounded translucent tumor cell domes (matching protruding morula periphery of BF ref!)
-        wall_T = np.float32(0.66) + np.float32(0.32) * (cleft_smooth * rim_smooth)
-        # Refractive glass-like bright spherical dome center + intracellular granularity
-        dome_lens = np.float32(0.84) + np.float32(0.26) * dome
-        nuc_shadow = np.float32(1.0) - np.float32(0.10) * np.exp(-nuc_d2 * np.float32(3.6))
-        cyto_grain = np.float32(1.0) + np.float32(0.085) * fine_tex
-
-        tone_map = np.ones((out_h, out_w), dtype=np.float32)
-        if np.any(in_cell):
-            tone_map[in_cell] = np.float32(0.50) + np.float32(0.50) * self._cell_bf_tone[cid[in_cell]]
-
-        raw_cell_T = np.float32(0.96) * wall_T * dome_lens * nuc_shadow * cyto_grain * tone_map
-        # Preserve crisp protruding individual spherical cells along the bumpy spheroid perimeter!
-        rim_taper = np.float32(0.84) + np.float32(0.16) * sphere_env
-        focus_blend = soft_cov * np.clip(z_wt * np.float32(1.22), 0.0, 1.0) * rim_taper
-        cell_T = np.float32(1.0) * (np.float32(1.0) - focus_blend) + raw_cell_T * focus_blend
-
-        # Soft overlapping out-of-focus cobblestone scattering layers beneath/above focal plane
-        sub_relief = np.float32(1.0) - np.float32(0.14) * np.clip(sub_h, 0.0, 1.1) * (np.float32(0.35) + np.float32(0.65) * sphere_env)
-
-        # Smooth transition from translucent outer proliferative rim to optically opaque scattering necrotic core:
-        opacity_depth = np.clip(np.float32(1.0) - bulk_T, 0.0, 1.0)
-        core_obscure = np.clip((opacity_depth - np.float32(0.36)) / np.float32(0.38), 0.0, 1.0) * np.float32(
-            0.48 + 0.52 * core_z_sharp
-        )
-        obscure_s = core_obscure * core_obscure * (np.float32(3.0) - np.float32(2.0) * core_obscure)
-
-        effective_cell_T = cell_T * (np.float32(1.0) - np.float32(0.78) * obscure_s) + np.float32(0.84) * (
-            np.float32(0.78) * obscure_s
-        )
-        debris_mod = np.float32(1.0) + (np.float32(0.16) * obscure_s + np.float32(0.06) * opacity_depth) * coarse_tex
-
-        # Subtle refractive rim along perimeter without erasing protruding cell bumps
-        limb_dark = np.exp(-((chord_full - np.float32(0.10)) / np.float32(0.08)) ** 2) * (chord_full > 0.005)
-        limb_bright = np.exp(-((chord_full - np.float32(0.24)) / np.float32(0.10)) ** 2) * (chord_full > 0.005)
-        limb_atten = np.float32(1.0) - np.float32(0.09) * limb_dark + np.float32(0.04) * limb_bright
-
-        total_T = np.clip(bulk_T * effective_cell_T * sub_relief * debris_mod * limb_atten, 0.16, 1.06)
-        img = bg_val * total_T
-
-        # 3) Soft bright Becke / phase-contrast rim halo hugging the curved translucent spheroid boundary
-        if float(soft_cov.max()) > 0.05:
-            halo_outer = _fast_blur(soft_cov, max(2.4, 3.6 * scale))
-            halo_inner = _fast_blur(soft_cov, max(0.9, 1.1 * scale))
-            becke = np.clip(halo_outer - halo_inner * np.float32(0.86), 0.0, 1.0)
-            becke *= (np.float32(1.0) - np.float32(0.88) * soft_cov)
-            img += becke * np.float32(30.0)
-
-        # 4) Sparse floating single-cell debris in medium
-        self._render_shed_cells_bf(img, x0, y0, scale, out_h, out_w, z0, bg_val, fine_tex)
-
-        # Realistic brightfield objective PSF (smoothly integrates subtle cobblestone optics)
-        psf = 0.68 * (scale ** 0.38)
-        if psf > 0.25:
-            img = cv2.GaussianBlur(img, (0, 0), psf)
-
-        return np.clip(img, 0.0, 255.0)
-
-    def _render_shed_cells_bf(
-        self,
-        img: np.ndarray,
-        x0: float,
-        y0: float,
-        scale: float,
-        out_h: int,
-        out_w: int,
-        z0: float,
-        bg_val: np.float32,
-        fine_tex: np.ndarray,
-        max_dz: float = 28.0,
-    ):
-        """Draw tiny detached rounded shed cells outside the spheroid in BF."""
-        _, _, _, _, _, _, shed_x, shed_y, shed_z, _ = self._get_view_coords()
-        half_dof = float(self._dof) * 0.5
-        for k in range(len(shed_x)):
-            dz = abs(float(shed_z[k]) - z0)
-            if dz > max_dz:
-                continue
-            uc = (float(shed_x[k]) - x0) * scale
-            vc = (float(shed_y[k]) - y0) * scale
-            r_px = float(self._shed_r[k]) * scale
-            defocus = max(0.0, dz - half_dof)
-            blur_px = defocus * (0.35 if max_dz <= 30.0 else 0.08) * scale
-            pad = int(math.ceil(r_px * 1.9 + blur_px * 2.5)) + 2
-            ix0 = max(0, int(math.floor(uc)) - pad)
-            ix1 = min(out_w, int(math.ceil(uc)) + pad + 1)
-            iy0 = max(0, int(math.floor(vc)) - pad)
-            iy1 = min(out_h, int(math.ceil(vc)) + pad + 1)
-            if ix1 <= ix0 or iy1 <= iy0:
-                continue
-
-            dx_v = np.arange(ix0, ix1, dtype=np.float32) - np.float32(uc)
-            dy_v = np.arange(iy0, iy1, dtype=np.float32) - np.float32(vc)
-            dist = np.hypot(dx_v[None, :], dy_v[:, None])
-            rn = dist / max(r_px, 1.0)
-
-            # Dark crisp membrane ring + pale translucent refractile interior + tiny bright Becke halo
-            atten_scale = 6.5 if max_dz <= 30.0 else max(28.0, self.radius * 0.65)
-            atten = 1.0 / (1.0 + (defocus / atten_scale) ** 2)
-            body = np.clip((1.0 - rn) / 0.25, 0.0, 1.0)
-            ring = np.exp(-((rn - 0.94) / 0.16) ** 2)
-            halo = np.exp(-((rn - 1.28) / 0.26) ** 2) * (rn > 0.95)
-            tex_sub = fine_tex[iy0:iy1, ix0:ix1]
-
-            delta = (
-                -np.float32(28.0) * body * (np.float32(1.0) - np.float32(0.35) * np.exp(-rn * rn * np.float32(2.5)))
-                - np.float32(72.0) * ring
-                + np.float32(14.0) * halo
-                + np.float32(6.0) * body * tex_sub
-            ) * np.float32(atten)
-
-            if blur_px > 0.4:
-                delta = cv2.GaussianBlur(delta, (0, 0), min(blur_px, 8.0))
-            img[iy0:iy1, ix0:ix1] += delta
-
-    def _render_transmitted_fields(self) -> OpticalPathField:
-        """Return viewport-space smooth Gaussian Z-weighted 3D spheroid OpticalPathField
-        (opd, absorb, scatter) with zero Z-popping."""
-        x0, y0, fov_world, scale = self._viewport_world_bounds()
-        out_w, out_h = self.viewport_width, self.viewport_height
-        z0 = float(self.focal_plane - self.tissue_z)
-        R = max(self.radius, 1.0)
-        _, _, _, _, _, _, shed_x, shed_y, shed_z, R_mat = self._get_view_coords()
-
-        # 1) Fast low-res (128x128) physical 3D optical thickness & necrotic core profile
-        lh, lw = max(32, out_h // 4), max(32, out_w // 4)
-        l_scale = scale * (lw / float(out_w))
-        wx_l = np.float32(x0) + (np.arange(lw, dtype=np.float32) + np.float32(0.5)) * np.float32(1.0 / l_scale)
-        wy_l = np.float32(y0) + (np.arange(lh, dtype=np.float32) + np.float32(0.5)) * np.float32(1.0 / l_scale)
-        dx = wx_l[None, :] - np.float32(self._cx)
-        dy = wy_l[:, None] - np.float32(self._cy)
-        r_perp2 = dx * dx + dy * dy
-        r_perp = np.sqrt(r_perp2)
-
-        inv_rp = np.float32(1.0) / np.maximum(r_perp, np.float32(1e-4))
-        ux_eq = dx * inv_rp
-        uy_eq = dy * inv_rp
-        uz_zero = np.zeros_like(ux_eq)
-        surf_mod_eq = self._shape_mod_3d(ux_eq, uy_eq, uz_zero, is_core=False, rot_mat=R_mat)
-        core_mod_eq = self._shape_mod_3d(ux_eq, uy_eq, uz_zero, is_core=True, rot_mat=R_mat)
-
-        R_proj = np.float32(R) * (np.float32(1.0) + surf_mod_eq)
-        R_nec_proj = np.float32(self._necrotic_r) * (np.float32(1.0) + core_mod_eq)
-
-        chord_total = np.sqrt(np.maximum(0.0, R_proj * R_proj - r_perp2)) / np.maximum(R_proj, np.float32(1.0))
-        chord_nec = np.sqrt(np.maximum(0.0, R_nec_proj * R_nec_proj - r_perp2)) / np.maximum(
-            R_nec_proj, np.float32(1.0)
-        )
-
-        nec_ratio = np.float32(self._necrotic_r / R)
-        norm_r_core = r_perp / np.maximum(R_nec_proj, np.float32(1.0))
-        core_soft = np.exp(-np.float32(0.55) * (norm_r_core ** np.float32(2.0))) * (chord_total > 0.0)
-
-        z_frac = abs(z0) / R
-        core_z_sharp = float(np.clip(1.0 - (abs(z0) / max(self._necrotic_r * 1.45, 1.0)) ** 2, 0.0, 1.0))
-        z_fade = 1.0 if z_frac <= 0.85 else max(0.18, math.exp(-((z_frac - 0.85) ** 1.5) * 2.0))
-
-        # Smooth Beer-Lambert optical density (translucent proliferative rim -> dense necrotic core)
-        tau_viable_l = np.float32(0.52 * z_fade) * (chord_total ** np.float32(1.40))
-        tau_core_l = np.float32(
-            1.45 * z_fade * (0.45 + 0.55 * core_z_sharp) * np.clip(nec_ratio / 0.45, 0.35, 1.35)
-        ) * (np.float32(0.20) * chord_nec + np.float32(0.80) * core_soft)
-
-        body_blur_l = min(9.0, (1.15 + 3.0 * (z_frac ** 1.35)) * scale)
-        tau_viable_l = cv2.GaussianBlur(tau_viable_l, (0, 0), max(0.9, body_blur_l))
-        tau_core_l = cv2.GaussianBlur(tau_core_l, (0, 0), max(1.0, body_blur_l * 1.1))
-
-        tau_viable = cv2.resize(tau_viable_l, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-        tau_core = cv2.resize(tau_core_l, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-        chord_full = cv2.resize(chord_total, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-
-        sphere_env = np.clip(chord_full / np.float32(0.16), 0.0, 1.0)
-        sphere_env = sphere_env * sphere_env * (np.float32(3.0) - np.float32(2.0) * sphere_env)
-
-        # World-locked cytoplasmic & necrotic debris textures
-        fine_tex = self._sample_world_texture(self._fine_tex, x0, y0, scale, out_h, out_w, tex_scale=1.25)
-        coarse_tex = self._sample_world_texture(self._coarse_tex, x0, y0, scale, out_h, out_w, tex_scale=0.92)
-
-        # 2) Smoothly Gaussian-weighted 3D cobblestone proliferative cellular layer
-        geom = self._get_cobblestone_geometry(x0, y0, fov_world, scale, out_h, out_w, z0)
-        h1 = geom["h1"]
-        h2 = geom["h2"]
-        cid = geom["cid"]
-        nuc_d2 = geom["nuc_d2"]
-        sub_h = geom["sub_h"]
-        z_wt = geom.get("z_wt", np.where(cid >= 0, np.float32(1.0), np.float32(0.0)))
-
-        in_cell = cid >= 0
-        soft_cov = np.clip(h1 / np.float32(0.24), 0.0, 1.0)
-        soft_cov = soft_cov * soft_cov * (np.float32(3.0) - np.float32(2.0) * soft_cov)
-        dome = np.sqrt(np.clip(h1 / np.maximum(z_wt, np.float32(0.12)), 0.0, 1.0))
-        cleft_margin = np.maximum(0.0, h1 - h2) / np.maximum(z_wt, np.float32(0.15))
-
-        cleft_t = np.clip(cleft_margin / np.float32(0.32), 0.0, 1.0)
-        cleft_smooth = cleft_t * cleft_t * (np.float32(3.0) - np.float32(2.0) * cleft_t)
-
-        rim_t = np.clip(h1 / np.maximum(z_wt * np.float32(0.28), np.float32(0.04)), 0.0, 1.0)
-        rim_smooth = rim_t * rim_t * (np.float32(3.0) - np.float32(2.0) * rim_t)
-
-        tone_map = np.ones((out_h, out_w), dtype=np.float32)
-        if np.any(in_cell):
-            tone_map[in_cell] = np.float32(0.50) + np.float32(0.50) * self._cell_bf_tone[cid[in_cell]]
-
-        rim_taper = np.float32(0.30) + np.float32(0.70) * sphere_env
-        focus_blend = soft_cov * np.clip(z_wt * np.float32(1.15), 0.0, 1.0) * rim_taper
-
-        # Smooth transition from translucent outer proliferative rim to dense scattering necrotic core
-        bulk_tau = tau_viable + tau_core
-        core_obscure = np.clip((tau_core - np.float32(0.25)) / np.float32(0.70), 0.0, 1.0) * np.float32(
-            0.45 + 0.55 * core_z_sharp
-        )
-        obscure_s = core_obscure * core_obscure * (np.float32(3.0) - np.float32(2.0) * core_obscure)
-
-        # Cohesive curved 3D spherical meniscus rim
-        limb_rim = np.exp(-((chord_full - np.float32(0.14)) / np.float32(0.09)) ** 2) * (chord_full > 0.005)
-        nuc_bump = np.exp(-nuc_d2 * np.float32(3.6))
-
-        # Assemble physical OPD, absorption, and high-angle scatter fields
-        bulk_opd = np.float32(0.46 * z_fade) * np.power(np.maximum(chord_full, np.float32(0.0)), np.float32(0.72))
-        cell_opd = (
-            (np.float32(0.56) * dome * (np.float32(0.22) + np.float32(0.78) * cleft_smooth) * rim_smooth
-             + np.float32(0.10) * nuc_bump)
-            * tone_map
-            * (np.float32(1.0) + np.float32(0.08) * fine_tex)
-            * focus_blend
-            * (np.float32(1.0) - np.float32(0.60) * obscure_s)
-        )
-        sub_opd = np.float32(0.18) * np.clip(sub_h, 0.0, 1.1) * (np.float32(0.25) + np.float32(0.75) * sphere_env)
-        core_gran_opd = np.float32(0.18) * obscure_s * (np.float32(0.5) + np.float32(0.45) * coarse_tex)
-        opd = bulk_opd + cell_opd + sub_opd + core_gran_opd + np.float32(0.16 * z_fade) * limb_rim
-
-        cleft_abs = (np.float32(1.0) - cleft_smooth * rim_smooth) * focus_blend * (np.float32(1.0) - np.float32(0.70) * obscure_s)
-        debris_abs_mod = np.clip(
-            np.float32(1.0) + (np.float32(0.26) * obscure_s + np.float32(0.08) * sphere_env) * (-coarse_tex),
-            0.55,
-            1.55,
-        )
-        absorb = (
-            bulk_tau * debris_abs_mod
-            + np.float32(0.24) * cleft_abs
-            + np.float32(0.08) * nuc_bump * focus_blend
-            + np.float32(0.22 * z_fade) * limb_rim
-        )
-
-        # High-angle optical scattering: dense necrotic center + intercellular borders + outer rim
-        scatter = (
-            np.float32(0.78) * obscure_s * np.clip(np.float32(0.75) + np.float32(0.35) * coarse_tex, 0.25, 1.45)
-            + np.float32(0.12) * tau_viable
-            + np.float32(0.28) * cleft_abs
-            + np.float32(0.32 * z_fade) * limb_rim
-            + np.float32(0.06) * np.abs(fine_tex) * focus_blend
-        )
-
-        # 3) Floating single-cell shed debris in medium
-        half_dof = float(self._dof) * 0.5
-        max_dz = 28.0 if not self._volumetric_3d else R * 1.8
-        for k in range(len(shed_x)):
-            dz_s = abs(float(shed_z[k]) - z0)
-            if dz_s > max_dz:
-                continue
-            uc = (float(shed_x[k]) - x0) * scale
-            vc = (float(shed_y[k]) - y0) * scale
-            r_px = float(self._shed_r[k]) * scale
-            defocus = max(0.0, dz_s - half_dof)
-            blur_px = defocus * (0.35 if max_dz <= 30.0 else 0.08) * scale
-            pad = int(math.ceil(r_px * 1.9 + blur_px * 2.5)) + 2
-            ix0 = max(0, int(math.floor(uc)) - pad)
-            ix1 = min(out_w, int(math.ceil(uc)) + pad + 1)
-            iy0 = max(0, int(math.floor(vc)) - pad)
-            iy1 = min(out_h, int(math.ceil(vc)) + pad + 1)
-            if ix1 <= ix0 or iy1 <= iy0:
-                continue
-
-            dx_v = np.arange(ix0, ix1, dtype=np.float32) - np.float32(uc)
-            dy_v = np.arange(iy0, iy1, dtype=np.float32) - np.float32(vc)
-            dist_s = np.hypot(dx_v[None, :], dy_v[:, None])
-            rn = dist_s / max(r_px, 1.0)
-            atten_scale = 6.5 if max_dz <= 30.0 else max(28.0, R * 0.65)
-            atten = np.float32(1.0 / (1.0 + (defocus / atten_scale) ** 2))
-            body = np.clip((np.float32(1.0) - rn) / np.float32(0.25), 0.0, 1.0)
-            ring = np.exp(-((rn - np.float32(0.94)) / np.float32(0.16)) ** 2)
-
-            s_opd = (np.float32(0.46) * body + np.float32(0.20) * ring) * atten
-            s_abs = (np.float32(0.24) * body + np.float32(0.55) * ring) * atten
-            s_sct = (np.float32(0.26) * body + np.float32(0.62) * ring) * atten
-            if blur_px > 0.4:
-                bs = min(blur_px, 8.0)
-                s_opd = cv2.GaussianBlur(s_opd, (0, 0), bs)
-                s_abs = cv2.GaussianBlur(s_abs, (0, 0), bs)
-                s_sct = cv2.GaussianBlur(s_sct, (0, 0), bs)
-            opd[iy0:iy1, ix0:ix1] += s_opd
-            absorb[iy0:iy1, ix0:ix1] += s_abs
-            scatter[iy0:iy1, ix0:ix1] += s_sct
-
-        return OpticalPathField(
-            opd=opd,
-            absorb=np.maximum(absorb, np.float32(0.0)),
-            scatter=np.maximum(scatter, np.float32(0.0)),
-            scale=float(scale),
-        )
-
-    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
-        """Render clean float32 viewport photon field without sCMOS noise or pedestal."""
-        return self._render_viewport(mode_id).astype(np.float32, copy=False)
-
-    def _spectral_state_key(self) -> tuple:
-        return (
-            round(float(getattr(self, "_time", 0.0)), 6),
-            int(self._geom_version),
-            round(float(self.focal_plane - self.tissue_z), 4),
-            tuple(np.round(self.camera_offset, 3)),
-            int(self.current_objectiv),
-            bool(self._volumetric_3d),
-            round(self._rot_yaw, 5),
-            round(self._rot_pitch, 5),
-            round(self._rot_roll, 5),
-        )
-
-    def _effective_modular_defocus_um(self) -> float:
-        """3D-aware defocus: focal_plane slices 3D spheroid natively; only tissue_z blurs."""
-        return -float(self.tissue_z)
-
-    # ── Channel 1: Calcein-AM (Live Green Fluorescence) Renderer ─────────
-
-    def _render_calcein_viewport(
-        self, x0: float, y0: float, fov_world: float, scale: float, out_h: int, out_w: int
-    ) -> np.ndarray:
-        """Render cellular-resolution 3D Calcein-AM live-cell fluorescence."""
-        z0 = float(self.focal_plane - self.tissue_z)
-        img = np.zeros((out_h, out_w), dtype=np.float32)
-        cell_x, cell_y, cell_z, _, _, _, _, _, _, _ = self._get_view_coords()
-
-        # World-locked subtle intracellular cytoplasmic texture
-        fine_tex = self._sample_world_texture(self._fine_tex, x0, y0, scale, out_h, out_w, tex_scale=1.25)
-
-        pen = self._calcein_penetration_factor()
-        depth_atten = self._depth_attenuation(cell_z)
-        # Per-cell effective Calcein brightness
-        # Boost slightly near outer rim (metabolically active + maximal AM-ester loading)
-        eff_cal = self._calcein * (np.float32(0.32) + np.float32(0.88) * pen) * depth_atten * self._cell_maturation
-
-        # 1) Widefield 3D out-of-focus haze from live cells above/below the focal plane
-        # Splat live cells onto a 1/4-res grid in 2 axial distance bands -> fast pyramid blur
-        live_idx = np.flatnonzero(eff_cal > 8.0)
-        if len(live_idx) > 0:
-            dz_live = np.abs(cell_z[live_idx] - np.float32(z0))
-            half_dof = float(self._dof) * 0.5
-            r_live = self._cell_radius[live_idx]
-
-            # Near-OOF band (just behind/ahead of focal plane: gives luminous cellular rim glow)
-            # Far-OOF band (rest of 3D live shell: gentle volumetric widefield haze)
-            qh, qw = max(32, out_h // 4), max(32, out_w // 4)
-            q_scale = scale * 0.25
-            ux = ((cell_x[live_idx] - np.float32(x0)) * np.float32(q_scale)).astype(np.int32)
-            uy = ((cell_y[live_idx] - np.float32(y0)) * np.float32(q_scale)).astype(np.int32)
-            in_q = (ux >= 0) & (ux < qw) & (uy >= 0) & (uy < qh)
-
-            if np.any(in_q):
-                ux_v = ux[in_q]
-                uy_v = uy[in_q]
-                dz_v = dz_live[in_q]
-                ec_v = eff_cal[live_idx[in_q]]
-                rl_v = r_live[in_q]
-
-                # Smooth continuous Gaussian OOF weights (ZERO discrete axial cutoff popping!)
-                z_psf_l = np.maximum(rl_v * np.float32(0.95) + np.float32(half_dof * 0.65), np.float32(3.5))
-                in_foc_g = np.exp(-np.float32(0.5) * (dz_v / z_psf_l) ** 2)
-
-                # Near-OOF (luminous blurred live cells slightly above/below focal plane)
-                w_near = ec_v * np.exp(-np.float32(0.5) * (dz_v / np.float32(14.0)) ** 2) * (
-                    np.float32(1.0) - np.float32(0.65) * in_foc_g
-                )
-                near_q = np.zeros((qh, qw), dtype=np.float32)
-                np.add.at(near_q, (uy_v, ux_v), w_near)
-                norm_near = np.float32(0.145 / max(0.25, (scale * 0.65) ** 1.35))
-                near_q = _fast_blur(near_q * norm_near, max(2.2, 3.0 * scale * 0.5))
-
-                # Far-OOF (broader diffuse 3D haze across live shell)
-                w_far = ec_v * np.exp(-np.float32(0.5) * (dz_v / np.float32(30.0)) ** 2) * (
-                    np.float32(1.0) - np.float32(0.50) * in_foc_g
-                )
-                far_q = np.zeros((qh, qw), dtype=np.float32)
-                np.add.at(far_q, (uy_v, ux_v), w_far)
-                norm_far = np.float32(0.044 / max(0.25, (scale * 0.65) ** 1.35))
-                far_q = _fast_blur(far_q * norm_far, max(4.0, 5.6 * scale * 0.5))
-
-                haze_q = np.minimum(near_q + far_q, np.float32(96.0))
-                img += cv2.resize(haze_q, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-
-        # 2) Smoothly Gaussian-weighted in-focus 3D cobblestone live cells (pixel-registered with BF!)
-        geom = self._get_cobblestone_geometry(x0, y0, fov_world, scale, out_h, out_w, z0)
-        h1 = geom["h1"]
-        h2 = geom["h2"]
-        cid = geom["cid"]
-        nuc_d2 = geom["nuc_d2"]
-        z_wt = geom.get("z_wt", np.where(cid >= 0, np.float32(1.0), np.float32(0.0)))
-
-        in_cell = cid >= 0
-        if np.any(in_cell):
-            cell_sig = np.zeros((out_h, out_w), dtype=np.float32)
-            cell_sig[in_cell] = eff_cal[cid[in_cell]]
-
-            live_px = cell_sig > 1.0
-            if np.any(live_px):
-                dome = np.sqrt(np.clip(h1 / np.maximum(z_wt, np.float32(0.12)), 0.0, 1.0))
-                cleft_margin = np.maximum(0.0, h1 - h2) / np.maximum(z_wt, np.float32(0.15))
-
-                # Smooth rounded intercellular clefts (organic tumor cells, not sharp geometric Voronoi tiles)
-                cleft_w = np.float32(0.32)
-                ct = np.clip(cleft_margin / cleft_w, 0.0, 1.0)
-                cleft_smooth = ct * ct * (np.float32(3.0) - np.float32(2.0) * ct)
-
-                # Smooth outer dome taper & axial Gaussian attenuation (zero Z-popping!)
-                rim_w = np.float32(0.34)
-                rt = np.clip(h1 / np.maximum(z_wt * rim_w, np.float32(0.04)), 0.0, 1.0)
-                rim_smooth = rt * rt * (np.float32(3.0) - np.float32(2.0) * rt)
-                z_atten_px = np.clip(z_wt, 0.0, 1.0)
-
-                nuc_dip = np.float32(1.0) - np.float32(0.26) * np.exp(-nuc_d2 * np.float32(3.8))
-                cyto_dome = (np.float32(0.42) + np.float32(0.64) * (dome ** np.float32(0.58))) * nuc_dip
-                cyto_grain = np.clip(np.float32(1.0) + np.float32(0.18) * fine_tex, 0.65, 1.35)
-                cleft_mult = np.float32(0.30) + np.float32(0.70) * cleft_smooth
-
-                in_focus_cal = np.where(
-                    live_px,
-                    cell_sig * z_atten_px * cyto_dome * cleft_mult * rim_smooth * cyto_grain,
-                    np.float32(0.0),
-                )
-
-                # Smooth cleft occlusion weighted by z_atten_px so fading cells never snap
-                cleft_occlude = np.where(
-                    live_px,
-                    np.float32(1.0) - z_atten_px * (np.float32(0.50) * (np.float32(1.0) - cleft_smooth)),
-                    np.float32(1.0),
-                )
-                dead_cell_px = in_cell & (~live_px)
-                core_atten = np.where(dead_cell_px, np.float32(1.0) - np.float32(0.62) * z_atten_px, np.float32(1.0))
-
-                wf_halo = np.float32(0.16) * _fast_blur(in_focus_cal, max(2.2, 3.6 * scale))
-                wf_halo *= np.where(dead_cell_px, np.float32(0.35), np.float32(1.0))
-
-                img = img * cleft_occlude * core_atten + in_focus_cal + wf_halo
-
-        # Subtle widefield fluorescence optical PSF
-        psf = 0.62 * (scale ** 0.38)
-        if psf > 0.25:
-            img = cv2.GaussianBlur(img, (0, 0), psf)
-
-        return np.clip(img, 0.0, 255.0)
-
-    # ── Channel 2: Propidium Iodide (Dead Red Punctate Nuclei) Renderer ──
-
-    def _render_pi_viewport(
-        self, x0: float, y0: float, fov_world: float, scale: float, out_h: int, out_w: int
-    ) -> np.ndarray:
-        """Render individual crisp condensed punctate PI+ dead cell nuclei + soft core glow."""
-        z0 = float(self.focal_plane - self.tissue_z)
-        img = np.zeros((out_h, out_w), dtype=np.float32)
-        cell_x, cell_y, cell_z, nuc_dx, nuc_dy, nuc_dz, shed_x, shed_y, shed_z, _ = self._get_view_coords()
-
-        pi_load = self._pi_loading()
-        depth_atten = self._depth_attenuation(cell_z)
-        eff_pi = self._pi * pi_load * depth_atten
-
-        pi_idx = np.flatnonzero(eff_pi > 8.0)
-        if len(pi_idx) == 0 and not np.any(self._shed_pi > 8.0):
-            return img
-
-        fine_tex = self._sample_world_texture(self._fine_tex, x0, y0, scale, out_h, out_w, tex_scale=1.5)
-        half_dof = float(self._dof) * 0.5
-
-        if len(pi_idx) > 0:
-            nx_all = cell_x[pi_idx] + nuc_dx[pi_idx]
-            ny_all = cell_y[pi_idx] + nuc_dy[pi_idx]
-            nz_all = cell_z[pi_idx] + nuc_dz[pi_idx]
-            nr_all = self._nuc_radius[pi_idx]
-            ep_all = eff_pi[pi_idx]
-            dz_all = np.abs(nz_all - np.float32(z0))
-
-            # 1) Soft volumetric 3D scatter glow inside the dead-cell cluster (quarter-res splat)
-            # Restrained (~20-28% of puncta peak) so crisp individual nuclei ALWAYS dominate!
-            qh, qw = max(32, out_h // 4), max(32, out_w // 4)
-            q_scale = scale * 0.25
-            ux_q = ((nx_all - np.float32(x0)) * np.float32(q_scale)).astype(np.int32)
-            uy_q = ((ny_all - np.float32(y0)) * np.float32(q_scale)).astype(np.int32)
-            in_q = (ux_q >= 0) & (ux_q < qw) & (uy_q >= 0) & (uy_q < qh)
-            if np.any(in_q):
-                w_glow = ep_all[in_q] / (np.float32(1.0) + (dz_all[in_q] / np.float32(24.0)) ** 2)
-                glow_q = np.zeros((qh, qw), dtype=np.float32)
-                np.add.at(glow_q, (uy_q[in_q], ux_q[in_q]), w_glow)
-                norm_g = np.float32(0.068 / max(0.25, (scale * 0.65) ** 1.35))
-                glow_q = _fast_blur(glow_q * norm_g, max(2.6, 3.6 * scale * 0.5))
-                # Soft compressive cap -> dark crimson 3D scatter bed beneath bright crisp puncta
-                glow_q = np.float32(66.0) * (glow_q / (glow_q + np.float32(42.0)))
-                img += cv2.resize(glow_q, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-
-            margin = 16.0
-            in_xy = (
-                (nx_all >= x0 - margin)
-                & (nx_all <= x0 + fov_world + margin)
-                & (ny_all >= y0 - margin)
-                & (ny_all <= y0 + fov_world + margin)
-            )
-
-            # 2) Unified continuous Gaussian Z-axial PSF rendering for ALL PI+ nuclei
-            #    (eliminates discrete in-focus vs near-OOF bucket popping during Z-stacks!)
-            z_psf_pi = np.maximum(nr_all * np.float32(2.05) + np.float32(half_dof * 0.75), np.float32(4.2))
-            z_g_pi = np.exp(-np.float32(0.5) * (dz_all / z_psf_pi) ** 2)
-            z_bokeh_pi = np.exp(-np.float32(0.5) * (dz_all / (z_psf_pi * np.float32(2.1))) ** 2)
-            vis_local = np.flatnonzero(in_xy & (z_bokeh_pi > np.float32(0.06)))
-            if len(vis_local) > 0:
-                nuc_buf = np.zeros((out_h, out_w), dtype=np.float32)
-                bokeh_buf = np.zeros((out_h, out_w), dtype=np.float32)
-                for m in vis_local:
-                    idx = int(pi_idx[m])
-                    dz_m = float(dz_all[m])
-                    r_w = float(nr_all[m])
-                    zg = float(z_g_pi[m])
-                    zb = float(z_bokeh_pi[m])
-
-                    # Smooth defocus broadening & intensity transition
-                    r_px = max(1.3, (r_w * (0.94 + 0.16 * zg) + 0.15 * max(0.0, dz_m - half_dof)) * scale)
-                    amp_sharp = min(265.0, float(ep_all[m]) * 1.48 * zg)
-                    amp_oof = float(ep_all[m]) * 0.42 * zb * (1.0 - 0.75 * zg)
-                    if amp_sharp + amp_oof < 3.5:
-                        continue
-
-                    uc = (float(nx_all[m]) - x0) * scale
-                    vc = (float(ny_all[m]) - y0) * scale
-                    pad = min(int(math.ceil(r_px * 2.0)) + 1, 22)
-                    ix0 = max(0, int(math.floor(uc)) - pad)
-                    ix1 = min(out_w, int(math.ceil(uc)) + pad + 1)
-                    iy0 = max(0, int(math.floor(vc)) - pad)
-                    iy1 = min(out_h, int(math.ceil(vc)) + pad + 1)
-                    if ix1 <= ix0 or iy1 <= iy0:
-                        continue
-
-                    dx_v = np.arange(ix0, ix1, dtype=np.float32) - np.float32(uc)
-                    dy_v = np.arange(iy0, iy1, dtype=np.float32) - np.float32(vc)
-                    ca = float(self._nuc_cos[idx])
-                    sa = float(self._nuc_sin[idx])
-                    xr = dx_v[None, :] * ca - dy_v[:, None] * sa
-                    yr = dx_v[None, :] * sa + dy_v[:, None] * ca
-                    inv_a = np.float32(1.0 / r_px)
-                    inv_b = np.float32(1.0 / max(1.0, r_px * float(self._nuc_aspect[idx])))
-                    d2 = (xr * inv_a) ** 2 + (yr * inv_b) ** 2
-
-                    if amp_sharp > 3.0:
-                        exp_p = np.float32(1.0 + 0.45 * zg)
-                        spot = np.float32(amp_sharp) * np.exp(-np.float32(0.95) * (d2 ** exp_p))
-                        tex_sub = fine_tex[iy0:iy1, ix0:ix1]
-                        spot *= np.clip(np.float32(1.0) + np.float32(0.14) * tex_sub, 0.76, 1.25)
-                        np.maximum(nuc_buf[iy0:iy1, ix0:ix1], spot, out=nuc_buf[iy0:iy1, ix0:ix1])
-                    if amp_oof > 2.5:
-                        bokeh_buf[iy0:iy1, ix0:ix1] += np.float32(amp_oof) * np.exp(-np.float32(0.80) * d2)
-
-                img += np.minimum(bokeh_buf, np.float32(110.0)) + nuc_buf
-
-        # 4) Dead shed cells outside the spheroid (if PI+)
-        for k in range(len(shed_x)):
-            if self._shed_pi[k] < 10.0:
-                continue
-            dz = abs(float(shed_z[k]) - z0)
-            if dz > 14.0:
-                continue
-            uc = (float(shed_x[k]) - x0) * scale
-            vc = (float(shed_y[k]) - y0) * scale
-            r_px = max(1.1, float(self._shed_r[k]) * 0.42 * scale)
-            atten = 1.0 / (1.0 + (max(0.0, dz - half_dof) / 4.5) ** 2)
-            pad = int(math.ceil(r_px * 2.2)) + 1
-            ix0 = max(0, int(math.floor(uc)) - pad)
-            ix1 = min(out_w, int(math.ceil(uc)) + pad + 1)
-            iy0 = max(0, int(math.floor(vc)) - pad)
-            iy1 = min(out_h, int(math.ceil(vc)) + pad + 1)
-            if ix1 <= ix0 or iy1 <= iy0:
-                continue
-            dx_v = np.arange(ix0, ix1, dtype=np.float32) - np.float32(uc)
-            dy_v = np.arange(iy0, iy1, dtype=np.float32) - np.float32(vc)
-            d2 = (dx_v[None, :] ** 2 + dy_v[:, None] ** 2) / np.float32(r_px * r_px)
-            spot = np.float32(float(self._shed_pi[k]) * atten) * np.exp(-np.float32(1.2) * d2)
-            np.maximum(img[iy0:iy1, ix0:ix1], spot, out=img[iy0:iy1, ix0:ix1])
-
-        # Subtle fluorescence PSF
-        psf = 0.48 * (scale ** 0.35)
-        if psf > 0.25:
-            img = cv2.GaussianBlur(img, (0, 0), psf)
-
-        return np.clip(img, 0.0, 255.0)
-
-    # ── Volumetric 3D Rendering (Rotating 3D Spheroid Architecture) ──────
-
-    def _sample_object_texture(
-        self,
-        tile: np.ndarray,
-        dx_w: np.ndarray,
-        dy_w: np.ndarray,
-        z_surf: np.ndarray,
-        rot_mat: np.ndarray | None,
-        tex_scale: float = 1.15,
-    ) -> np.ndarray:
-        """Sample seamless texture in 3D object space so texture rotates rigidly with the spheroid."""
-        if rot_mat is not None:
-            # p_obj = p_view @ R  (since p_view = p_obj @ R.T)
-            ox = dx_w * rot_mat[0, 0] + dy_w * rot_mat[1, 0] + z_surf * rot_mat[2, 0]
-            oy = dx_w * rot_mat[0, 1] + dy_w * rot_mat[1, 1] + z_surf * rot_mat[2, 1]
-            oz = dx_w * rot_mat[0, 2] + dy_w * rot_mat[1, 2] + z_surf * rot_mat[2, 2]
-        else:
-            ox, oy, oz = dx_w, dy_w, z_surf
-        th, tw = tile.shape[:2]
-        ts = np.float32(tex_scale)
-        map_x = ((ox + np.float32(0.37) * oz) * ts + np.float32(tw * 0.5)) % np.float32(tw)
-        map_y = ((oy - np.float32(0.29) * oz) * ts + np.float32(th * 0.5)) % np.float32(th)
-        return cv2.remap(
-            tile,
-            map_x.astype(np.float32),
-            map_y.astype(np.float32),
-            interpolation=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_WRAP,
-        )
-
-    def _get_volumetric_3d_geometry(
-        self,
-        x0: float,
-        y0: float,
-        fov_world: float,
-        scale: float,
-        out_h: int,
-        out_w: int,
-    ) -> dict:
-        """Compute (or fetch cached) front-hemisphere 3D z-buffered cobblestone surface."""
-        key = (
-            round(x0, 2),
-            round(y0, 2),
-            round(fov_world, 2),
-            out_w,
-            out_h,
-            self._geom_version,
-            round(self._rot_yaw, 5),
-            round(self._rot_pitch, 5),
-            round(self._rot_roll, 5),
-        )
-        cached = self._vol_geom_cache.get(key)
-        if cached is not None:
-            return cached
-
-        cell_x, cell_y, cell_z, nuc_dx, nuc_dy, _, _, _, _, _ = self._get_view_coords()
-        R = max(self.radius, 1.0)
-        r_cell = self._cell_radius * self._cell_maturation
-        r_fill = r_cell * np.float32(1.24)
-
-        neg_inf = np.float32(-1e6)
-        e1 = np.full((out_h, out_w), neg_inf, dtype=np.float32)
-        e2 = np.full((out_h, out_w), neg_inf, dtype=np.float32)
-        cid = np.full((out_h, out_w), -1, dtype=np.int32)
-        dome_map = np.zeros((out_h, out_w), dtype=np.float32)
-        lx_map = np.zeros((out_h, out_w), dtype=np.float32)
-        ly_map = np.zeros((out_h, out_w), dtype=np.float32)
-        nuc_d2 = np.full((out_h, out_w), 4.0, dtype=np.float32)
-
-        margin = float(r_fill.max() if len(r_fill) else 10.0) * 1.2 + 2.0
-        in_xy = (
-            (cell_x >= x0 - margin)
-            & (cell_x <= x0 + fov_world + margin)
-            & (cell_y >= y0 - margin)
-            & (cell_y <= y0 + fov_world + margin)
-        )
-        # Select outer multi-layer shell across the front hemisphere (z <= +0.34*R covers limb cleanly)
-        if self.n_cells >= 400:
-            shell_mask = (self._cell_dist >= np.float32(R * 0.62)) & (cell_z <= np.float32(R * 0.34))
-        else:
-            shell_mask = cell_z <= np.float32(R * 0.40)
-
-        cand = np.flatnonzero(in_xy & shell_mask)
-        if len(cand) > 0:
-            # Sort back-to-front (largest z first, smallest/closest z last)
-            order = np.argsort(-cell_z[cand])
-            cand = cand[order]
-
-            cx_all = (cell_x[cand] - np.float32(x0)) * np.float32(scale)
-            cy_all = (cell_y[cand] - np.float32(y0)) * np.float32(scale)
-            cz_all = cell_z[cand]
-            rf_all = r_fill[cand]
-            rc_all = r_cell[cand]
-            asp_all = self._cell_aspect[cand]
-            cos_all = self._cell_cos[cand]
-            sin_all = self._cell_sin[cand]
-            ndx_all = nuc_dx[cand] * np.float32(scale)
-            ndy_all = nuc_dy[cand] * np.float32(scale)
-
-            for k in range(len(cand)):
-                idx = int(cand[k])
-                r_px = float(rf_all[k]) * scale
-                if r_px < 1.6:
-                    continue
-                uc = float(cx_all[k])
-                vc = float(cy_all[k])
-                pad = int(math.ceil(r_px * 1.05)) + 1
-                ix0 = max(0, int(math.floor(uc)) - pad)
-                ix1 = min(out_w, int(math.ceil(uc)) + pad + 1)
-                iy0 = max(0, int(math.floor(vc)) - pad)
-                iy1 = min(out_h, int(math.ceil(vc)) + pad + 1)
-                if ix1 <= ix0 or iy1 <= iy0:
-                    continue
-
-                dx_v = np.arange(ix0, ix1, dtype=np.float32) - np.float32(uc)
-                dy_v = np.arange(iy0, iy1, dtype=np.float32) - np.float32(vc)
-                ca = float(cos_all[k])
-                sa = float(sin_all[k])
-                xr = dx_v[None, :] * ca - dy_v[:, None] * sa
-                yr = dx_v[None, :] * sa + dy_v[:, None] * ca
-
-                inv_a = np.float32(1.0 / r_px)
-                inv_b = np.float32(1.0 / max(1.0, r_px * float(asp_all[k])))
-                d2 = (xr * inv_a) ** 2 + (yr * inv_b) ** 2
-
-                inside = d2 < np.float32(1.0)
-                if not np.any(inside):
-                    continue
-
-                dome = np.sqrt(np.maximum(np.float32(0.0), np.float32(1.0) - d2))
-                # True 3D camera-facing surface elevation (-z_pixel in world units)
-                elev = -cz_all[k] + rc_all[k] * dome
-
-                e1_sub = e1[iy0:iy1, ix0:ix1]
-                e2_sub = e2[iy0:iy1, ix0:ix1]
-                cid_sub = cid[iy0:iy1, ix0:ix1]
-                dm_sub = dome_map[iy0:iy1, ix0:ix1]
-                lx_sub = lx_map[iy0:iy1, ix0:ix1]
-                ly_sub = ly_map[iy0:iy1, ix0:ix1]
-                nd2_sub = nuc_d2[iy0:iy1, ix0:ix1]
-
-                win1 = inside & (elev > e1_sub)
-                win2 = inside & (~win1) & (elev > e2_sub)
-
-                if np.any(win1):
-                    e2_sub[win1] = e1_sub[win1]
-                    e1_sub[win1] = elev[win1]
-                    cid_sub[win1] = idx
-                    dm_sub[win1] = dome[win1]
-                    lx_sub[win1] = np.broadcast_to(dx_v[None, :] * inv_a, win1.shape)[win1]
-                    ly_sub[win1] = np.broadcast_to(dy_v[:, None] * inv_a, win1.shape)[win1]
-                    nx_d = (dx_v[None, :] - ndx_all[k]) * inv_a
-                    ny_d = (dy_v[:, None] - ndy_all[k]) * inv_a
-                    nd2_sub[win1] = (nx_d * nx_d + ny_d * ny_d)[win1]
-                if np.any(win2):
-                    e2_sub[win2] = elev[win2]
-
-        entry = {
-            "e1": e1,
-            "e2": e2,
-            "cid": cid,
-            "dome": dome_map,
-            "lx": lx_map,
-            "ly": ly_map,
-            "nuc_d2": nuc_d2,
-        }
-        if len(self._vol_geom_cache) >= 6:
-            self._vol_geom_cache.clear()
-        self._vol_geom_cache[key] = entry
-        return entry
-
-    def _render_bf_3d_viewport(
-        self, x0: float, y0: float, fov_world: float, scale: float, out_h: int, out_w: int
-    ) -> np.ndarray:
-        """Render extended-depth 3D rotating brightfield view with oblique 3D hemisphere shading."""
-        R = max(self.radius, 1.0)
-        bg_val = np.float32(224.0)
-        _, _, _, _, _, _, _, _, _, R_mat = self._get_view_coords()
-
-        # 1) Rotated 3D Beer-Lambert optical thickness field (extended depth of field)
-        lh, lw = max(32, out_h // 4), max(32, out_w // 4)
-        l_scale = scale * (lw / float(out_w))
-        wx_l = np.float32(x0) + (np.arange(lw, dtype=np.float32) + np.float32(0.5)) * np.float32(1.0 / l_scale)
-        wy_l = np.float32(y0) + (np.arange(lh, dtype=np.float32) + np.float32(0.5)) * np.float32(1.0 / l_scale)
-        dx_l = wx_l[None, :] - np.float32(self._cx)
-        dy_l = wy_l[:, None] - np.float32(self._cy)
-        r_perp2_l = dx_l * dx_l + dy_l * dy_l
-        r_perp_l = np.sqrt(r_perp2_l)
-
-        inv_rp = np.float32(1.0) / np.maximum(r_perp_l, np.float32(1e-4))
-        ux_eq = dx_l * inv_rp
-        uy_eq = dy_l * inv_rp
-        uz_zero = np.zeros_like(ux_eq)
-        surf_mod_eq = self._shape_mod_3d(ux_eq, uy_eq, uz_zero, is_core=False, rot_mat=R_mat)
-        core_mod_eq = self._shape_mod_3d(ux_eq, uy_eq, uz_zero, is_core=True, rot_mat=R_mat)
-
-        R_proj = np.float32(R) * (np.float32(1.0) + surf_mod_eq)
-        R_nec_proj = np.float32(self._necrotic_r) * (np.float32(1.0) + core_mod_eq)
-
-        chord_total = np.sqrt(np.maximum(0.0, R_proj * R_proj - r_perp2_l)) / np.maximum(R_proj, np.float32(1.0))
-        chord_nec = np.sqrt(np.maximum(0.0, R_nec_proj * R_nec_proj - r_perp2_l)) / np.maximum(
-            R_nec_proj, np.float32(1.0)
-        )
-
-        nec_ratio = np.float32(self._necrotic_r / R)
-        norm_r_core = r_perp_l / np.maximum(R_nec_proj, np.float32(1.0))
-        core_soft = np.exp(-np.float32(0.75) * (norm_r_core ** np.float32(2.0))) * (chord_total > 0.0)
-
-        tau_viable = np.float32(0.48) * (chord_total ** np.float32(1.30))
-        tau_core = np.float32(1.18 * np.clip(nec_ratio / 0.45, 0.35, 1.35)) * (
-            np.float32(0.24) * chord_nec + np.float32(0.76) * core_soft
-        )
-        bulk_T_l = np.exp(-(tau_viable + tau_core)).astype(np.float32)
-        bulk_T_l = cv2.GaussianBlur(bulk_T_l, (0, 0), max(1.0, 1.25 * scale))
-        bulk_T = cv2.resize(bulk_T_l, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-
-        # 2) Front-hemisphere 3D cobblestone surface geometry
-        geom = self._get_volumetric_3d_geometry(x0, y0, fov_world, scale, out_h, out_w)
-        e1 = geom["e1"]
-        e2 = geom["e2"]
-        cid = geom["cid"]
-        dome = geom["dome"]
-        lx = geom["lx"]
-        ly = geom["ly"]
-        nuc_d2 = geom["nuc_d2"]
-
-        in_cell = cid >= 0
-
-        # 3D object-space coordinates for zero-sliding rotating textures & macro sphere normal
-        wx, wy = self._world_grid_xy(x0, y0, scale, out_h, out_w)
-        dx_w = (wx - np.float32(self._cx))[None, :]
-        dy_w = (wy - np.float32(self._cy))[:, None]
-        z_surf = np.where(in_cell, -e1, np.float32(0.0))
-
-        fine_tex = self._sample_object_texture(self._fine_tex, dx_w, dy_w, z_surf, R_mat, tex_scale=1.18)
-        coarse_tex = self._sample_object_texture(self._coarse_tex, dx_w, dy_w, z_surf, R_mat, tex_scale=0.88)
-
-        # Macro sphere normal + local cobblestone dome normal -> oblique 3D shading
-        nx_s = np.clip(dx_w / np.float32(R), -1.0, 1.0)
-        ny_s = np.clip(dy_w / np.float32(R), -1.0, 1.0)
-        nz_s = -np.sqrt(np.maximum(np.float32(0.04), np.float32(1.0) - nx_s * nx_s - ny_s * ny_s))
-
-        nx_c = np.float32(0.50) * nx_s + np.float32(0.50) * lx
-        ny_c = np.float32(0.50) * ny_s + np.float32(0.50) * ly
-        nz_c = np.float32(0.50) * nz_s - np.float32(0.50) * dome
-        n_len = np.sqrt(nx_c * nx_c + ny_c * ny_c + nz_c * nz_c + np.float32(1e-6))
-        nx_c /= n_len
-        ny_c /= n_len
-        nz_c /= n_len
-
-        # Upper-left-front oblique condenser illumination vector
-        ndotl = np.clip(
-            nx_c * np.float32(-0.42) + ny_c * np.float32(-0.36) + nz_c * np.float32(-0.83),
-            0.0,
-            1.0,
-        )
-        # Gentle macro 3D sphere form shading (brighter upper-left cap, deeper lower-right curve)
-        macro_shade = np.clip(
-            nx_s * np.float32(-0.40) + ny_s * np.float32(-0.34) + nz_s * np.float32(-0.85),
-            0.0,
-            1.0,
-        )
-        # Gentle transmitted-light brightfield refraction (NOT glossy plastic Phong CG shading!)
-        oblique_3d = (np.float32(0.83) + np.float32(0.24) * ndotl) * (np.float32(0.92) + np.float32(0.12) * macro_shade)
-
-        # 3D intercellular clefts from elevation difference e1 - e2
-        cleft_scale = np.float32(max(1.5, self._cell_spacing * 0.30))
-        cleft_margin = np.where(e2 > np.float32(-1e5), np.maximum(np.float32(0.0), e1 - e2), cleft_scale)
-        ct = np.clip(cleft_margin / cleft_scale, 0.0, 1.0)
-        cleft_smooth = ct * ct * (np.float32(3.0) - np.float32(2.0) * ct)
-
-        rim_t = np.clip(dome / np.float32(0.42), 0.0, 1.0)
-        rim_smooth = rim_t * rim_t * (np.float32(3.0) - np.float32(2.0) * rim_t)
-
-        wall_T = np.float32(0.68) + np.float32(0.30) * (cleft_smooth * rim_smooth)
-        nuc_shadow = np.float32(1.0) - np.float32(0.09) * np.exp(-nuc_d2 * np.float32(3.6))
-        cyto_grain = np.float32(1.0) + np.float32(0.085) * fine_tex
-
-        tone_map = np.ones((out_h, out_w), dtype=np.float32)
-        if np.any(in_cell):
-            tone_map[in_cell] = np.float32(0.50) + np.float32(0.50) * self._cell_bf_tone[cid[in_cell]]
-
-        cell_T = np.where(
-            in_cell,
-            np.float32(0.95) * wall_T * oblique_3d * nuc_shadow * cyto_grain * tone_map,
-            np.float32(1.0),
-        )
-
-        # Keep front 3D cobblestone cells softly visible over the dense scattering necrotic center
-        opacity_depth = np.clip(np.float32(1.0) - bulk_T, 0.0, 1.0)
-        core_obscure = np.clip((opacity_depth - np.float32(0.40)) / np.float32(0.38), 0.0, 1.0)
-        obscure_s = core_obscure * core_obscure * (np.float32(3.0) - np.float32(2.0) * core_obscure)
-
-        effective_cell_T = cell_T * (np.float32(1.0) - np.float32(0.62) * obscure_s) + np.float32(0.84) * (
-            np.float32(0.62) * obscure_s
-        )
-        debris_mod = np.float32(1.0) + (np.float32(0.16) * obscure_s + np.float32(0.05) * opacity_depth) * coarse_tex
-
-        total_T = np.clip(bulk_T * effective_cell_T * debris_mod, 0.16, 1.05)
-        img = bg_val * total_T
-
-        # Soft Becke rim halo hugging the rotating 3D cobblestone silhouette
-        if np.any(in_cell):
-            sil_mask = in_cell.astype(np.float32)
-            halo_outer = _fast_blur(sil_mask, max(2.2, 3.2 * scale))
-            halo_inner = _fast_blur(sil_mask, max(0.8, 1.0 * scale))
-            becke = np.clip(halo_outer - halo_inner * np.float32(0.86), 0.0, 1.0)
-            becke *= np.where(in_cell, np.float32(0.08), np.float32(1.0))
-            img += becke * np.float32(36.0)
-
-        # Orbiting detached shed cells (extended depth range so they stay visible across full 3D orbit)
-        self._render_shed_cells_bf(img, x0, y0, scale, out_h, out_w, 0.0, bg_val, fine_tex, max_dz=R * 1.8)
-
-        psf = 0.50 * (scale ** 0.38)
-        if psf > 0.25:
-            img = cv2.GaussianBlur(img, (0, 0), psf)
-        return np.clip(img, 0.0, 255.0)
-
-    def _render_calcein_3d_viewport(
-        self, x0: float, y0: float, fov_world: float, scale: float, out_h: int, out_w: int
-    ) -> np.ndarray:
-        """Render translucent 3D volumetric Calcein-AM live shell (Fresnel limb + front/back parallax)."""
-        R = max(self.radius, 1.0)
-        img = np.zeros((out_h, out_w), dtype=np.float32)
-        cell_x, cell_y, cell_z, _, _, _, _, _, _, R_mat = self._get_view_coords()
-
-        pen = self._calcein_penetration_factor()
-        depth_atten = self._depth_attenuation(cell_z)
-        eff_cal = self._calcein * (np.float32(0.32) + np.float32(0.88) * pen) * depth_atten * self._cell_maturation
-
-        # 1) Back-hemisphere translucent live shell (soft depth-blurred opposite-parallax cue!)
-        back_idx = np.flatnonzero((eff_cal > 8.0) & (cell_z > np.float32(R * 0.04)))
-        if len(back_idx) > 0:
-            bh, bw = max(32, out_h // 2), max(32, out_w // 2)
-            b_scale = scale * 0.5
-            back_buf = np.zeros((bh, bw), dtype=np.float32)
-            # Sort back-to-front
-            order_b = np.argsort(-cell_z[back_idx])
-            back_idx = back_idx[order_b]
-            for idx in back_idx:
-                uc = int(round((float(cell_x[idx]) - x0) * b_scale))
-                vc = int(round((float(cell_y[idx]) - y0) * b_scale))
-                rp = max(2, int(round(float(self._cell_radius[idx]) * b_scale * 1.05)))
-                if -rp <= uc < bw + rp and -rp <= vc < bh + rp:
-                    # Stronger near the limb, softly attenuated deeper behind the core
-                    z_frac = np.clip((float(cell_z[idx]) + R) / (2.0 * R), 0.0, 1.0)
-                    r_perp_c = math.hypot(float(cell_x[idx]) - self._cx, float(cell_y[idx]) - self._cy)
-                    limb_w = 0.24 + 0.55 * min(1.0, (r_perp_c / R) ** 2)
-                    val = float(eff_cal[idx]) * (0.42 - 0.16 * z_frac) * limb_w
-                    cv2.circle(back_buf, (uc, vc), rp, float(val), -1)
-            back_buf = _fast_blur(back_buf, max(1.8, 2.5 * b_scale))
-            img += cv2.resize(back_buf, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-
-        # 2) Front-hemisphere crisp 3D cobblestone live shell (shared z-buffered geometry)
-        geom = self._get_volumetric_3d_geometry(x0, y0, fov_world, scale, out_h, out_w)
-        e1 = geom["e1"]
-        e2 = geom["e2"]
-        cid = geom["cid"]
-        dome = geom["dome"]
-        lx = geom["lx"]
-        ly = geom["ly"]
-        nuc_d2 = geom["nuc_d2"]
-
-        in_cell = cid >= 0
-        if np.any(in_cell):
-            cell_sig = np.zeros((out_h, out_w), dtype=np.float32)
-            cell_sig[in_cell] = eff_cal[cid[in_cell]]
-            live_px = cell_sig > 1.0
-            if np.any(live_px):
-                wx, wy = self._world_grid_xy(x0, y0, scale, out_h, out_w)
-                dx_w = (wx - np.float32(self._cx))[None, :]
-                dy_w = (wy - np.float32(self._cy))[:, None]
-                z_surf = np.where(in_cell, -e1, np.float32(0.0))
-                fine_tex = self._sample_object_texture(self._fine_tex, dx_w, dy_w, z_surf, R_mat, tex_scale=1.22)
-
-                # 3D Fresnel / hollow-shell limb weighting:
-                # Tangential limb glows bright emerald; front cap over necrotic core is glassy-translucent
-                # so individual front-surface cobblestone cells sweep across while letting crimson core glow vividly!
-                r_norm = np.clip(np.hypot(dx_w, dy_w) / np.float32(R), 0.0, 1.15)
-                limb_t = np.clip((r_norm - np.float32(0.36)) / np.float32(0.56), 0.0, 1.0)
-                limb_smooth = limb_t * limb_t * (np.float32(3.0) - np.float32(2.0) * limb_t)
-                shell_trans = np.float32(0.26) + np.float32(0.66) * limb_smooth
-
-                # 3D directional dome lighting
-                nx_s = np.clip(dx_w / np.float32(R), -1.0, 1.0)
-                ny_s = np.clip(dy_w / np.float32(R), -1.0, 1.0)
-                nz_s = -np.sqrt(np.maximum(np.float32(0.04), np.float32(1.0) - nx_s * nx_s - ny_s * ny_s))
-                nx_c = np.float32(0.42) * nx_s + np.float32(0.58) * lx
-                ny_c = np.float32(0.42) * ny_s + np.float32(0.58) * ly
-                nz_c = np.float32(0.42) * nz_s - np.float32(0.58) * dome
-                n_len = np.sqrt(nx_c * nx_c + ny_c * ny_c + nz_c * nz_c + np.float32(1e-6))
-                ndotl = np.clip(
-                    (nx_c * np.float32(-0.38) + ny_c * np.float32(-0.34) + nz_c * np.float32(-0.86)) / n_len,
-                    0.0,
-                    1.0,
-                )
-                # Soft volumetric confocal fluorescence shading (NO glossy Phong or harsh black cell cages!)
-                dome_3d = np.float32(0.84) + np.float32(0.20) * ndotl
-
-                # Delicate translucent intercellular gaps (organic light-sheet/confocal feel)
-                cleft_scale = np.float32(max(1.4, self._cell_spacing * 0.26))
-                cleft_margin = np.where(e2 > np.float32(-1e5), np.maximum(np.float32(0.0), e1 - e2), cleft_scale)
-                ct = np.clip(cleft_margin / cleft_scale, 0.0, 1.0)
-                cleft_smooth = ct * ct * (np.float32(3.0) - np.float32(2.0) * ct)
-
-                rim_t = np.clip(dome / np.float32(0.34), 0.0, 1.0)
-                rim_smooth = rim_t * rim_t * (np.float32(3.0) - np.float32(2.0) * rim_t)
-
-                nuc_dip = np.float32(1.0) - np.float32(0.24) * np.exp(-nuc_d2 * np.float32(4.0))
-                cyto_dome = (np.float32(0.44) + np.float32(0.62) * (dome ** np.float32(0.55))) * nuc_dip * dome_3d
-                cyto_grain = np.clip(np.float32(1.0) + np.float32(0.16) * fine_tex, 0.68, 1.32)
-                cleft_mult = np.float32(0.40) + np.float32(0.60) * cleft_smooth
-
-                front_cal = np.where(
-                    live_px,
-                    cell_sig * shell_trans * cyto_dome * cleft_mult * rim_smooth * cyto_grain,
-                    np.float32(0.0),
-                )
-
-                # Soft volumetric 3D fluorescence optical bloom
-                wf_halo = np.float32(0.24) * _fast_blur(front_cal, max(2.4, 3.8 * scale))
-                cleft_occ = np.where(live_px, np.float32(0.76) + np.float32(0.24) * cleft_smooth, np.float32(1.0))
-                img = img * cleft_occ + front_cal + wf_halo
-
-        psf = 0.56 * (scale ** 0.38)
-        if psf > 0.25:
-            img = cv2.GaussianBlur(img, (0, 0), psf)
-        return np.clip(img, 0.0, 255.0)
-
-    def _render_pi_3d_viewport(
-        self, x0: float, y0: float, fov_world: float, scale: float, out_h: int, out_w: int
-    ) -> np.ndarray:
-        """Render full-3D depth-cued PI+ necrotic core + orbiting outer apoptotic nuclei."""
-        R = max(self.radius, 1.0)
-        img = np.zeros((out_h, out_w), dtype=np.float32)
-        cell_x, cell_y, cell_z, nuc_dx, nuc_dy, nuc_dz, shed_x, shed_y, shed_z, _ = self._get_view_coords()
-
-        pi_load = self._pi_loading()
-        depth_atten = self._depth_attenuation(cell_z)
-        eff_pi = self._pi * pi_load * depth_atten
-
-        pi_idx = np.flatnonzero(eff_pi > 8.0)
-        if len(pi_idx) == 0 and not np.any(self._shed_pi > 8.0):
-            return img
-
-        if len(pi_idx) > 0:
-            nx_all = cell_x[pi_idx] + nuc_dx[pi_idx]
-            ny_all = cell_y[pi_idx] + nuc_dy[pi_idx]
-            nz_all = cell_z[pi_idx] + nuc_dz[pi_idx]
-            nr_all = self._nuc_radius[pi_idx]
-            ep_all = eff_pi[pi_idx]
-
-            # 1) Soft rotated 3D volumetric crimson core scatter glow (quarter-res)
-            qh, qw = max(32, out_h // 4), max(32, out_w // 4)
-            q_scale = scale * 0.25
-            ux_q = ((nx_all - np.float32(x0)) * np.float32(q_scale)).astype(np.int32)
-            uy_q = ((ny_all - np.float32(y0)) * np.float32(q_scale)).astype(np.int32)
-            in_q = (ux_q >= 0) & (ux_q < qw) & (uy_q >= 0) & (uy_q < qh)
-            if np.any(in_q):
-                z_f = np.clip((nz_all[in_q] + np.float32(R)) / np.float32(2.0 * R), 0.0, 1.0)
-                w_glow = ep_all[in_q] * (np.float32(1.0) - np.float32(0.45) * z_f)
-                glow_q = np.zeros((qh, qw), dtype=np.float32)
-                np.add.at(glow_q, (uy_q[in_q], ux_q[in_q]), w_glow)
-                norm_g = np.float32(0.048 / max(0.25, (scale * 0.65) ** 1.35))
-                glow_q = _fast_blur(glow_q * norm_g, max(2.6, 3.6 * scale * 0.5))
-                glow_q = np.float32(72.0) * (glow_q / (glow_q + np.float32(48.0)))
-                img += cv2.resize(glow_q, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-
-            # 2) All 3D PI+ nuclei sorted back-to-front with depth-cued sharpness & brightness
-            margin = 16.0
-            in_xy = (
-                (nx_all >= x0 - margin)
-                & (nx_all <= x0 + fov_world + margin)
-                & (ny_all >= y0 - margin)
-                & (ny_all <= y0 + fov_world + margin)
-            )
-            vis_local = np.flatnonzero(in_xy)
-            if len(vis_local) > 0:
-                order = np.argsort(-nz_all[vis_local])
-                vis_local = vis_local[order]
-
-                nuc_buf = np.zeros((out_h, out_w), dtype=np.float32)
-                for m in vis_local:
-                    idx = int(pi_idx[m])
-                    nz_m = float(nz_all[m])
-                    r_w = float(nr_all[m])
-                    # 0.0 = front surface (-R), 1.0 = back surface (+R)
-                    d_frac = float(np.clip((nz_m + R) / (2.0 * R), 0.0, 1.0))
-                    # Front nuclei are razor-sharp & bright; deep back nuclei soften & dim slightly
-                    blur_expand = 1.0 + 0.55 * (d_frac ** 1.35)
-                    r_px = max(1.3, r_w * 0.92 * blur_expand * scale)
-                    depth_gain = 1.38 - 0.72 * (d_frac ** 1.15)
-                    amp = min(265.0, float(ep_all[m]) * depth_gain)
-                    if amp < 8.0:
-                        continue
-
-                    uc = (float(nx_all[m]) - x0) * scale
-                    vc = (float(ny_all[m]) - y0) * scale
-                    pad = int(math.ceil(r_px * 2.0)) + 1
-                    ix0 = max(0, int(math.floor(uc)) - pad)
-                    ix1 = min(out_w, int(math.ceil(uc)) + pad + 1)
-                    iy0 = max(0, int(math.floor(vc)) - pad)
-                    iy1 = min(out_h, int(math.ceil(vc)) + pad + 1)
-                    if ix1 <= ix0 or iy1 <= iy0:
-                        continue
-
-                    dx_v = np.arange(ix0, ix1, dtype=np.float32) - np.float32(uc)
-                    dy_v = np.arange(iy0, iy1, dtype=np.float32) - np.float32(vc)
-                    ca = float(self._nuc_cos[idx])
-                    sa = float(self._nuc_sin[idx])
-                    xr = dx_v[None, :] * ca - dy_v[:, None] * sa
-                    yr = dx_v[None, :] * sa + dy_v[:, None] * ca
-                    inv_a = np.float32(1.0 / r_px)
-                    inv_b = np.float32(1.0 / max(1.0, r_px * float(self._nuc_aspect[idx])))
-                    d2 = (xr * inv_a) ** 2 + (yr * inv_b) ** 2
-
-                    # Front nuclei get crisp super-Gaussian; back nuclei get softer Gaussian
-                    exp_p = np.float32(1.45 - 0.45 * d_frac)
-                    spot = np.float32(amp) * np.exp(-np.float32(0.95) * (d2 ** exp_p))
-                    # Alpha-over back-to-front blend preserves depth occlusion of front over back!
-                    alpha = np.clip(spot / np.float32(255.0), 0.0, 0.92)
-                    sub = nuc_buf[iy0:iy1, ix0:ix1]
-                    nuc_buf[iy0:iy1, ix0:ix1] = sub * (np.float32(1.0) - alpha * np.float32(0.65)) + spot * np.float32(0.88)
-
-                img += np.minimum(nuc_buf, np.float32(255.0))
-
-        # 3) Orbiting PI+ shed cells outside the spheroid
-        for k in range(len(shed_x)):
-            if self._shed_pi[k] < 10.0:
-                continue
-            d_frac = float(np.clip((float(shed_z[k]) + R * 1.4) / (2.8 * R), 0.0, 1.0))
-            uc = (float(shed_x[k]) - x0) * scale
-            vc = (float(shed_y[k]) - y0) * scale
-            r_px = max(1.1, float(self._shed_r[k]) * (0.42 + 0.25 * d_frac) * scale)
-            atten = 1.05 - 0.55 * d_frac
-            pad = int(math.ceil(r_px * 2.2)) + 1
-            ix0 = max(0, int(math.floor(uc)) - pad)
-            ix1 = min(out_w, int(math.ceil(uc)) + pad + 1)
-            iy0 = max(0, int(math.floor(vc)) - pad)
-            iy1 = min(out_h, int(math.ceil(vc)) + pad + 1)
-            if ix1 <= ix0 or iy1 <= iy0:
-                continue
-            dx_v = np.arange(ix0, ix1, dtype=np.float32) - np.float32(uc)
-            dy_v = np.arange(iy0, iy1, dtype=np.float32) - np.float32(vc)
-            d2 = (dx_v[None, :] ** 2 + dy_v[:, None] ** 2) / np.float32(r_px * r_px)
-            spot = np.float32(float(self._shed_pi[k]) * atten) * np.exp(-np.float32(1.15) * d2)
-            np.maximum(img[iy0:iy1, ix0:ix1], spot, out=img[iy0:iy1, ix0:ix1])
-
-        psf = 0.46 * (scale ** 0.35)
-        if psf > 0.25:
-            img = cv2.GaussianBlur(img, (0, 0), psf)
-        return np.clip(img, 0.0, 255.0)
-
-    def render_3d_view(
-        self,
-        mode: int = 0,
-        yaw: float | None = None,
-        pitch: float | None = None,
-        roll: float | None = None,
-        degrees: bool = False,
-        exposure: float = 50.0,
-        intensity: float = 1.0,
-        apply_optics: bool = True,
-    ) -> np.ndarray:
-        """Render a single-channel 3D volumetric view at (yaw, pitch, roll) without disturbing state."""
-        old_yaw, old_pitch, old_roll = self._rot_yaw, self._rot_pitch, self._rot_roll
-        old_vol = self._volumetric_3d
-        old_mode = self.mode
+        c, v = self._specimen(), self._view()
+        px = max(v.A.px, 0.9)
+        g = _Grid(v.A.x0, v.A.y0, px, int(v.A.w * v.A.px / px), int(v.A.h * v.A.px / px))
+        out = g.zeros()
+        dz = 4.0
+        reach = float(np.abs(c["pos"][:, 2]).max()) + dz
+        zs = np.arange(reach, -reach - dz, -dz)
+        zmid, half = 0.5 * (zs[0] + zs[-1]), 0.5 * (zs[0] - zs[-1]) + 1e-3
+        dead = np.flatnonzero(c["pi"] > 0.01)
+        npos = c["pos"][dead] + c["noff"][dead]
+        loose = np.flatnonzero((c["loose"] > 0.01) & (c["cal"] > 1.0))
+        below = None
+        for z in zs:
+            p = self._sections.cut(c, g, z, 0.45 * px, 1.4, margin=2.0)
+            shading = 0.72 + 0.28 * (zmid - z) / half              # depth cue: the near side is brighter
+            if p is not None:
+                cal = p.paste(self._sections.shade(c, p, True))
+                solid = np.clip(p.paste((p.f1 < 2.2).astype(np.float32)), 0.0, 1.0)
+                if mode == 1:
+                    # Relief: light falls from the upper left on the living surface
+                    lit = 1.0
+                    if below is not None:
+                        gx = cv2.Sobel(below, cv2.CV_32F, 1, 0, scale=0.125)
+                        gy = cv2.Sobel(below, cv2.CV_32F, 0, 1, scale=0.125)
+                        lit = np.clip(1.0 + 1.1 * blur(gx + gy, 1.0), 0.55, 1.6)
+                    veil = np.exp(-0.17 * dz * blur(np.minimum(cal / 90.0, 1.3), 0.6))
+                    out = out * veil + 1.05 * shading * lit * (1.0 - veil) * cal
+                    below = solid
+                else:
+                    out *= np.exp(-0.0085 * dz * solid)
+            if mode == 1:
+                k = loose[np.abs(c["pos"][loose, 2] - z) <= 0.5 * dz]
+                if len(k):
+                    optics.splat_bodies(out, g.x0, g.y0, g.px, c["pos"][k, 0], c["pos"][k, 1], c["rad"][k] * 1.12,
+                                        (0.75 * shading * c["cal"] * c["loose"])[k].astype(np.float32),
+                                        np.full(len(k), 0.7 * px, np.float32), c["seed"][k],
+                                        np.full(len(k), 0.07, np.float32), self._sections.tex_vol, c["t"])
+            if mode == 2:
+                k = np.flatnonzero(np.abs(npos[:, 2] - z) <= 0.5 * dz)
+                if len(k):
+                    i = dead[k]
+                    optics.splat_nuclei(out, g.x0, g.y0, g.px, npos[k, 0], npos[k, 1], (150.0 * shading * c["pi"][i]).astype(np.float32),
+                                        np.full(len(k), 0.55 * px + 0.25, np.float32), c["pin"][i], c["frag"][i], c["fsize"][i],
+                                        c["spread"][i], c["seed"][i], self._sections.tex_vol, c["t"], 3.0)
+        if mode == 2:
+            out += 0.35 * blur(out, 5.0 / px)
+        return cv2.resize(out, (v.w, v.h), interpolation=cv2.INTER_CUBIC).clip(0.0, None)
+
+    def render_3d_view(self, mode: int = 0, yaw: float | None = None, pitch: float | None = None,
+                       roll: float | None = None, degrees: bool = False, exposure: float = 50.0,
+                       intensity: float = 1.0, apply_optics: bool = True) -> np.ndarray:
+        """Volume view of one channel from any side, without disturbing the state of the microscope."""
+        saved = self._rot_yaw, self._rot_pitch, self._rot_roll, self._volumetric_3d, self.mode
+        unit = math.pi / 180.0 if degrees else 1.0
         try:
-            self._volumetric_3d = True
-            self.mode = int(mode)
-            if yaw is not None or pitch is not None or roll is not None:
-                y_val = old_yaw if yaw is None else (math.radians(yaw) if degrees else float(yaw))
-                p_val = old_pitch if pitch is None else (math.radians(pitch) if degrees else float(pitch))
-                r_val = old_roll if roll is None else (math.radians(roll) if degrees else float(roll))
-                self.set_rotation(y_val, p_val, r_val, degrees=False)
-            vp = self._render_viewport(self.mode)
+            self._volumetric_3d, self.mode = True, int(mode)
+            self.set_rotation(*(old if new is None else new * unit for new, old in zip((yaw, pitch, roll), saved)))
+            view = self._render_viewport(self.mode)
             if apply_optics:
-                return self._apply_optics_and_exposure(vp, exposure, intensity)
-            return self._apply_exposure(vp, exposure, intensity)
+                return self._apply_optics_and_exposure(view, exposure, intensity)
+            return np.clip(view * (exposure / 50.0 * intensity), 0.0, 255.0).astype(np.uint8)
         finally:
-            self.mode = old_mode
-            self._volumetric_3d = old_vol
-            self.set_rotation(old_yaw, old_pitch, old_roll, degrees=False)
+            self._rot_yaw, self._rot_pitch, self._rot_roll, self._volumetric_3d, self.mode = saved
 
-    def render_3d_live_dead(
-        self,
-        yaw: float | None = None,
-        pitch: float | None = None,
-        roll: float | None = None,
-        degrees: bool = False,
-        exposure: float = 52.0,
-        intensity: float = 1.0,
-        apply_optics: bool = True,
-    ) -> np.ndarray:
-        """Render an RGB (H, W, 3) uint8 3D volumetric Live/Dead merge (Calcein-AM + PI)."""
-        cal = self.render_3d_view(
-            mode=1, yaw=yaw, pitch=pitch, roll=roll, degrees=degrees,
-            exposure=exposure, intensity=intensity, apply_optics=apply_optics,
-        )
-        pi = self.render_3d_view(
-            mode=2, yaw=yaw, pitch=pitch, roll=roll, degrees=degrees,
-            exposure=exposure, intensity=intensity, apply_optics=apply_optics,
-        )
-        fc = np.clip(cal.astype(np.float32) / 255.0, 0.0, 1.0)
-        fp = np.clip(pi.astype(np.float32) / 255.0, 0.0, 1.0)
-        # Soft photographic highlight roll-off (prevents flat clipped neon-green patches!)
-        acc = np.zeros((*cal.shape, 3), dtype=np.float32)
-        acc[..., 0] = fc * 26.0 + fp * 250.0
-        acc[..., 1] = fc * 232.0 + fp * 30.0
-        acc[..., 2] = fc * 58.0 + fp * 24.0
-        over = np.maximum(acc - 218.0, 0.0)
-        acc = np.minimum(acc, 218.0) + 37.0 * np.tanh(over / 37.0)
-        return np.clip(acc, 0, 255).astype(np.uint8)
+    def render_3d_live_dead(self, yaw: float | None = None, pitch: float | None = None, roll: float | None = None,
+                            degrees: bool = False, exposure: float = 52.0, intensity: float = 1.0,
+                            apply_optics: bool = True) -> np.ndarray:
+        """RGB volume view: living cells (calcein) green, dead nuclei (propidium iodide) red."""
+        cal, pi = (self.render_3d_view(m, yaw, pitch, roll, degrees, exposure, intensity, apply_optics)
+                   .astype(np.float32) / 255.0 for m in (1, 2))
+        rgb = cal[..., None] * np.float32([26, 232, 58]) + pi[..., None] * np.float32([250, 30, 24])
+        # soft shoulder instead of flat clipped patches
+        rgb = np.minimum(rgb, 218.0) + 37.0 * np.tanh(np.maximum(rgb - 218.0, 0.0) / 37.0)
+        return np.clip(rgb, 0, 255).astype(np.uint8)
 
-    # ── Direct Viewport Dispatch + SimBase Compatibility ─────────────────
+    # ── Dispatch ─────────────────────────────────────────────────────────
 
     def _render_viewport(self, mode: int) -> np.ndarray:
-        """Render active channel directly at viewport resolution (float32)."""
-        if mode in self._extra_channels:
-            extra_img = self._extra_channels[mode].get("image")
-            if extra_img is not None:
-                return self._crop_fov(extra_img).astype(np.float32)
-            render_fn = self._extra_channels[mode].get("render_fn")
-            if callable(render_fn):
-                return self._crop_fov(render_fn()).astype(np.float32)
-
-        x0, y0, fov_world, scale = self._viewport_world_bounds()
-        out_w, out_h = self.viewport_width, self.viewport_height
-
-        if self._volumetric_3d:
-            if mode == 1:
-                return self._render_calcein_3d_viewport(x0, y0, fov_world, scale, out_h, out_w)
-            if mode == 2:
-                return self._render_pi_3d_viewport(x0, y0, fov_world, scale, out_h, out_w)
-            return self._render_bf_3d_viewport(x0, y0, fov_world, scale, out_h, out_w)
-
+        """Noise-free image of one channel at camera resolution (float32)."""
+        extra = self._extra_channels.get(mode)
+        if extra is not None:
+            img = extra.get("image")
+            if img is None and callable(extra.get("render_fn")):
+                img = extra["render_fn"]()
+            if img is not None:
+                return self._crop_fov(img).astype(np.float32)
+        if self._volumetric_3d and mode in (1, 2):
+            return self._render_volume(mode) + 4.0
+        c, view, z0 = self._specimen(), self._view(), float(self.focal_plane - self.tissue_z)
         if mode == 1:
-            return self._render_calcein_viewport(x0, y0, fov_world, scale, out_h, out_w)
+            return self._calcein(c, view, z0) + 4.5            # dye in the medium
         if mode == 2:
-            return self._render_pi_viewport(x0, y0, fov_world, scale, out_h, out_w)
-        return self._render_bf_viewport(x0, y0, fov_world, scale, out_h, out_w)
+            return self._propidium(c, view, z0) + 2.5
+        return view.lamp * self._brightfield(c, view, z0)
 
     def _render_for_mode(self, mode: int) -> np.ndarray:
-        """SimBase abstract hook: return full-world BGR uint8 image."""
-        w, h = self.width, self.height
-        if mode == 1:
-            gray = self._render_calcein_viewport(0.0, 0.0, float(w), 1.0, h, w)
-        elif mode == 2:
-            gray = self._render_pi_viewport(0.0, 0.0, float(w), 1.0, h, w)
-        elif mode in self._extra_channels:
-            extra = self._extra_channels[mode].get("image")
-            if extra is not None:
-                return extra if extra.ndim == 3 else cv2.cvtColor(extra, cv2.COLOR_GRAY2BGR)
-            gray = self._render_bf_viewport(0.0, 0.0, float(w), 1.0, h, w)
-        else:
-            gray = self._render_bf_viewport(0.0, 0.0, float(w), 1.0, h, w)
+        """Full-world image for generic tools (BGR)."""
+        saved = self.camera_offset.copy(), self.current_objectiv, self.viewport_width, self.viewport_height
+        try:
+            self.viewport_width, self.viewport_height = self.width, self.height
+            self.camera_offset = np.zeros(2)
+            self.current_objectiv = 10
+            fov = self._FOV_MAP
+            self._FOV_MAP = {**fov, 10: self.width}
+            gray = self._render_viewport(mode)
+        finally:
+            self.camera_offset, self.current_objectiv, self.viewport_width, self.viewport_height = saved
+            del self._FOV_MAP
         u8 = np.clip(gray, 0.0, 255.0).astype(np.uint8)
         if self.internal_scale > 1:
             u8 = cv2.resize(u8, (self._iw, self._ih), interpolation=cv2.INTER_LINEAR)
         return cv2.cvtColor(u8, cv2.COLOR_GRAY2BGR)
 
-    # ── Optics, Defocus, Linear Exposure & Fast sCMOS Noise ──────────────
+    # ── Camera ───────────────────────────────────────────────────────────
 
     def _apply_defocus(self, img: np.ndarray) -> np.ndarray:
-        """Apply mechanical Z-drift blur only (intentional Z-sectioning is native 3D)."""
-        drift = abs(float(getattr(self, "tissue_z", 0.0)))
-        half_dof = float(self._dof) * 0.5
-        if drift <= half_dof:
-            return img
-        sigma = min((drift - half_dof) * self._blur_scale_table.get(self.current_objectiv, 0.5), 28.0)
-        if sigma < 0.3:
-            return img
-        return _fast_blur(img.astype(np.float32), sigma)
-
-    def _vignette_map(self, h: int, w: int, mode: int) -> np.ndarray:
-        """Cached off-center Köhler / epi-illumination vignetting map."""
-        cx, cy = (0.08, -0.07) if mode == 0 else (-0.05, 0.06)
-        strength = 0.085 if mode == 0 else 0.075
-        return vignette_map((h, w), strength=strength, center=(cx, cy), clip=(0.76, 1.0))
-
-    def _hot_pixels(self, h: int, w: int) -> tuple[np.ndarray, np.ndarray]:
-        """Fixed camera hot pixels (dark current grows with exposure)."""
-        return hot_pixels(
-            (h, w),
-            fraction=1.0e-4,
-            seed=self._seed + 20260924 + h,
-            intensity=(8.0, 26.0),
-        )
+        return img                                    # the focal stack already contains defocus
 
     def _sample_noise(self, h: int, w: int) -> np.ndarray:
-        """Fast stochastic Gaussian noise slice from preallocated pool (~0.1 ms)."""
         ph, pw = self._noise_pool.shape
         if h <= ph and w <= pw:
-            oy = int(self._noise_rng.integers(0, ph - h + 1))
-            ox = int(self._noise_rng.integers(0, pw - w + 1))
-            return self._noise_pool[oy : oy + h, ox : ox + w]
+            oy, ox = (int(self._noise_rng.integers(0, n + 1)) for n in (ph - h, pw - w))
+            return self._noise_pool[oy:oy + h, ox:ox + w]
         return self._noise_rng.standard_normal((h, w)).astype(np.float32)
 
-    def _apply_exposure(self, viewport: np.ndarray, exposure: float, intensity: float) -> np.ndarray:
-        """Linear (exposure / 50.0) * intensity scaling (unclamped, intensity=0 -> dark)."""
-        scale = max(0.0, (float(exposure) / 50.0) * float(intensity))
-        return np.clip(viewport.astype(np.float32) * np.float32(scale), 0.0, 255.0).astype(np.uint8)
+    def _illumination(self, h: int, w: int, mode: int) -> np.ndarray:
+        """Uneven field and dust in the light path.  Fixed to the camera, not to the sample."""
+        key = (h, w, min(mode, 1), self.current_objectiv)
+        if key not in self._optics_dirt:
+            rng = np.random.default_rng(self._seed + 31 * min(mode, 1) + self.current_objectiv)
+            y, x = np.mgrid[:h, :w].astype(np.float32)
+            u, v = x / w * 2 - 1, y / h * 2 - 1
+            if mode == 0:
+                f = 1.0 - 0.075 * ((u - 0.18) ** 2 + (v + 0.12) ** 2) + 0.022 * u - 0.016 * v
+                f += 0.006 * optics.blur(rng.standard_normal((h, w)).astype(np.float32), 60.0) * 60.0
+                for _ in range(5):                    # dust far from the image plane: faint rings
+                    cx, cy, r = rng.uniform(0, w), rng.uniform(0, h), rng.uniform(9, 26) * w / 512
+                    d = np.hypot(x - cx, y - cy)
+                    f -= rng.uniform(0.008, 0.022) * (np.exp(-((d - r) / (0.22 * r)) ** 2) - 0.5 * np.exp(-((d - 0.55 * r) / (0.3 * r)) ** 2))
+            else:
+                f = 1.0 - 0.13 * ((u + 0.10) ** 2 + (v - 0.08) ** 2) + 0.03 * u
+            if len(self._optics_dirt) > 12:
+                self._optics_dirt.clear()
+            self._optics_dirt[key] = f.astype(np.float32)
+        return self._optics_dirt[key]
 
-    def _apply_optics_and_exposure(
-        self, viewport: np.ndarray, exposure: float, intensity: float
-    ) -> np.ndarray:
-        """Apply off-center Köhler vignetting, linear (exposure/50)*intensity scaling,
-        optional photobleaching, camera dark offset, hot pixels, and sCMOS noise."""
+    def _apply_optics_and_exposure(self, viewport: np.ndarray, exposure: float, intensity: float) -> np.ndarray:
+        """Illumination field, exposure, bleaching, camera offset, shot and read noise."""
         h, w = viewport.shape[:2]
         scale = max(0.0, (float(exposure) / 50.0) * float(intensity))
         noise = self._sample_noise(h, w)
-
-        # Dark frame fast path: intensity == 0 or exposure == 0 -> dark camera readout only
         if scale <= 1e-6:
-            out = np.float32(2.0) + noise * np.float32(1.35)
-            np.clip(out, 0.0, 255.0, out=out)
-            return out.astype(np.uint8)
-
-        # Photobleaching support if enabled on fluorescence pipeline
+            return np.clip(2.0 + noise * 1.35, 0.0, 255.0).astype(np.uint8)
         pipe = self._pipeline.get(self.mode)
-        f = viewport.astype(np.float32, copy=True)
         if pipe is not None and self.mode > 0 and pipe.photobleach_rate > 0:
             pipe._total_exposure += float(exposure)
-            bleach_factor = math.exp(-pipe.photobleach_rate * pipe._total_exposure * 0.02)
-            f *= np.float32(bleach_factor)
-
-        # Vignetting + linear exposure/intensity gain
-        vig = self._vignette_map(h, w, self.mode)
-        f *= np.float32(scale) * vig
-
-        # Subtle camera hot pixels + live sCMOS dark offset (never pure clipped zero)
+            scale *= math.exp(-pipe.photobleach_rate * pipe._total_exposure * 0.02)
+        f = viewport * (self._illumination(h, w, self.mode) * np.float32(scale))
         if self.mode > 0:
-            idx, amp = self._hot_pixels(h, w)
+            idx, amp = hot_pixels((h, w), fraction=1.0e-4, seed=self._seed + 20260924 + h, intensity=(6.0, 20.0))
             f.reshape(-1)[idx] += amp * np.float32(exposure / 50.0)
-            f += np.float32(4.2)
-            # sCMOS read + photon shot noise
-            sigma = np.float32(1.65) + np.float32(0.24) * np.sqrt(np.maximum(f, np.float32(0.0)))
+            f += np.float32(4.0)
+            sigma = np.float32(1.5) + np.float32(0.30) * np.sqrt(np.maximum(f, 0.0))
         else:
-            # Brightfield: clean low-noise sCMOS readout
-            sigma = np.float32(1.25) + np.float32(0.14) * np.sqrt(np.maximum(f, np.float32(0.0)))
-
+            sigma = np.float32(1.0) + np.float32(0.13) * np.sqrt(np.maximum(f, 0.0))
         f += noise * sigma
-        np.clip(f, 0.0, 255.0, out=f)
-        return f.astype(np.uint8)
+        return np.clip(f, 0.0, 255.0).astype(np.uint8)
 
-    def snap_frame(
-        self, mask=None, exposure: float = 50.0, intensity: float = 1.0, **kwargs
-    ) -> np.ndarray:
-        """Capture a pure monochrome (H, W) uint8 sensor frame."""
+    def snap_frame(self, mask=None, exposure: float = 50.0, intensity: float = 1.0, **kwargs) -> np.ndarray:
+        """Capture a monochrome (H, W) uint8 camera frame."""
         self._update_mode()
         self._update_objectif()
         if mask is not None:
@@ -2384,42 +795,69 @@ class SpheroidSim(SimBase):
         self._auto_step_tick()
         self._snap_count += 1
         self._current_exposure = exposure
+        modular = self._try_modular_snap(exposure, intensity)
+        if modular is not None:
+            return modular
+        img = self._render_viewport(self.mode)
+        img = self._apply_off_axis_lateral_shift(img)
+        img = self._apply_lightsheet_envelope(img)
+        img = self._apply_sim_pattern(img)
+        img = self._apply_optics_and_exposure(img, exposure, intensity)
+        return self._finalize_output(img)
 
-        modular_out = self._try_modular_snap(exposure, intensity)
-        if modular_out is not None:
-            return modular_out
+    # ── Modular rig hooks ────────────────────────────────────────────────
 
-        viewport = self._render_viewport(self.mode)
-        viewport = self._apply_defocus(viewport)
-        viewport = self._apply_off_axis_lateral_shift(viewport)
-        viewport = self._apply_sample_rotation(viewport)
-        viewport = self._apply_lightsheet_envelope(viewport)
-        viewport = self._apply_sim_pattern(viewport)
-        viewport = self._apply_optics_and_exposure(viewport, exposure, intensity)
-        return self._finalize_output(viewport)
-
-    # ── Dynamics: Growth, Drug Response, Perfusion & Temperature ─────────
-
-    def enable_growth(self, growth_rate: float = 1.5, rim_thickness: float | None = None):
-        """Enable spheroid growth dynamics."""
-        self._growth_enabled = True
-        self._growth_rate = float(growth_rate)
-        self._rim_thickness = float(rim_thickness) if rim_thickness is not None else (
-            self.radius - self._quiescent_r
+    def _render_transmitted_fields(self) -> OpticalPathField:
+        """Optical path, absorption and scatter for condenser modalities of a modular rig."""
+        c, v, z0 = self._specimen(), self._view(), float(self.focal_plane - self.tissue_z)
+        _, layers, phase, dark = self._bright_layers(c, v, z0)
+        maps = self._light_path(c, v, z0)
+        # Many cell layers scramble the wavefront: single outlines are lost a few cells deep
+        fade = np.exp(-maps["path"] * (1.0 / 26.0))
+        fine, coarse = v.A.zeros(), v.B.zeros()
+        k = np.flatnonzero(c["loose"] > 0.01)
+        b = c["bits"]
+        for pos, r, amp, seed in ((c["pos"][k], c["rad"][k] * 1.12, 0.55 * c["loose"][k], c["seed"][k]),
+                                  (b["pos"], b["r"], 0.30 * b["vis"], b["seed"])):
+            self._splat_loose(fine, coarse, v, z0, pos, r, amp, seed, c["t"], 0.16)
+        loose = v.compose(fine, coarse, None)
+        body, tau = blur(maps["height"], 1.0) * (0.45 / max(self.radius, 1.0)), blur(maps["tau"], 1.0)
+        dark = v.compose(dark, v.B.zeros(), fade)
+        return OpticalPathField(
+            opd=v.compose(0.55 * phase * v.to_fine(fade), body + 1.2 * layers, None) + loose,
+            absorb=np.maximum(v.compose(v.A.zeros(), tau, None) + dark + 0.12 * loose, 0.0),
+            scatter=np.maximum(v.compose(v.A.zeros(), 0.35 * tau, None) + 0.9 * dark + 0.45 * loose, 0.0),
+            scale=float(v.s),
         )
 
-    def _temp_growth_factor(self) -> float:
-        """Temperature-dependent growth factor (Q10 ~ 2.0, optimal 37°C)."""
-        temp = self._get_temperature()
-        if temp < 10.0:
-            return 0.05
-        factor = 2.0 ** ((temp - 37.0) / 10.0)
-        if temp > 42.0:
-            factor *= max(0.05, 1.0 - (temp - 42.0) * 0.3)
-        return float(factor)
+    def _render_raw_fluo_channel(self, mode_id: int) -> np.ndarray:
+        return self._render_viewport(mode_id).astype(np.float32, copy=False)
+
+    def _spectral_state_key(self) -> tuple:
+        return (self._geom_version, round(float(self.focal_plane - self.tissue_z), 4),
+                tuple(np.round(self.camera_offset, 3)), int(self.current_objectiv), self._volumetric_3d,
+                tuple(np.round(self._rotation_matrix().ravel(), 6)))
+
+    def _effective_modular_defocus_um(self) -> float:
+        return 0.0                                    # the focal stack already contains defocus
+
+    # ── Dynamics ─────────────────────────────────────────────────────────
+
+    def enable_growth(self, growth_rate: float = 1.5, rim_thickness: float | None = None):
+        """Speed up proliferation.
+
+        ``growth_rate`` multiplies the division rate of the untreated culture (1 = as on opening);
+        ``rim_thickness`` sets how deep (um) cells still divide.  Growth levels off when the
+        culture reaches its carrying capacity.
+        """
+        self._growth_enabled = True
+        self.tissue.growth_rate = float(np.clip(growth_rate, 0.0, 6.0))
+        self.tissue.carrying = self._max_cells
+        if rim_thickness is not None:
+            self.tissue.prolif_depth = float(rim_thickness)
 
     def _sync_perfusion_device(self):
-        """Sync optional Perfusion state device with drug state."""
+        """An optional perfusion device switches drugs by label."""
         perf = self.state_devices.get("Perfusion") if hasattr(self, "state_devices") else None
         if not perf:
             return
@@ -2429,447 +867,169 @@ class SpheroidSim(SimBase):
         self._last_perfusion_label = label
         if label in self._drug_profiles:
             self.apply_drug(label)
+        elif label in ("drug", "drug_b"):
+            self.apply_drug("staurosporine" if label == "drug" else "cisplatin")
         elif label in ("pbs", "control", "media", "medium", "none", "off", "wash", "washout"):
             self.remove_drug()
 
     def step(self, dt: float = 1.0):
-        """Advance spheroid growth, shed-cell drift, and drug kinetics smoothly by dt."""
+        """Advance the culture by ``dt`` simulated seconds."""
         dt = float(dt)
         self._sync_perfusion_device()
         self._accumulate_z_drift(dt)
-        temp_factor = self._temp_growth_factor()
-        self._update_drug_effect(dt)
-
-        # Gentle Brownian/convective drift of detached shed cells (smooth at any dt)
-        if len(self._shed_x) > 0:
-            self._shed_x += self._shed_drift_vx * np.float32(dt)
-            self._shed_y += self._shed_drift_vy * np.float32(dt)
-            # Keep shed cells softly outside the spheroid rim
-            sdx = self._shed_x - np.float32(self._cx)
-            sdy = self._shed_y - np.float32(self._cy)
-            sdist = np.hypot(sdx, sdy)
-            min_d = np.float32(self.radius * 1.07)
-            too_close = sdist < min_d
-            if np.any(too_close):
-                push = min_d / np.maximum(sdist[too_close], np.float32(1e-4))
-                self._shed_x[too_close] = np.float32(self._cx) + sdx[too_close] * push
-                self._shed_y[too_close] = np.float32(self._cy) + sdy[too_close] * push
-            # Reflect shed cells at arena (and optional well) bounds so they never drift to infinity
-            margin = np.float32(8.0)
-            hi_x = np.float32(self.width - 8.0)
-            hi_y = np.float32(self.height - 8.0)
-            hit_lo_x = self._shed_x < margin
-            hit_hi_x = self._shed_x > hi_x
-            hit_lo_y = self._shed_y < margin
-            hit_hi_y = self._shed_y > hi_y
-            if np.any(hit_lo_x):
-                self._shed_x[hit_lo_x] = margin
-                self._shed_drift_vx[hit_lo_x] = np.abs(self._shed_drift_vx[hit_lo_x])
-            if np.any(hit_hi_x):
-                self._shed_x[hit_hi_x] = hi_x
-                self._shed_drift_vx[hit_hi_x] = -np.abs(self._shed_drift_vx[hit_hi_x])
-            if np.any(hit_lo_y):
-                self._shed_y[hit_lo_y] = margin
-                self._shed_drift_vy[hit_lo_y] = np.abs(self._shed_drift_vy[hit_lo_y])
-            if np.any(hit_hi_y):
-                self._shed_y[hit_hi_y] = hi_y
-                self._shed_drift_vy[hit_hi_y] = -np.abs(self._shed_drift_vy[hit_hi_y])
-            wb = getattr(self, "_well_boundary", None)
-            if wb is not None:
-                sx_new, sy_new, vx_new, vy_new, _ = wb.reflect_velocities(
-                    self._shed_x, self._shed_y,
-                    self._shed_drift_vx, self._shed_drift_vy,
-                    margin=8.0,
-                )
-                self._shed_x = sx_new.astype(np.float32)
-                self._shed_y = sy_new.astype(np.float32)
-                self._shed_drift_vx = vx_new.astype(np.float32)
-                self._shed_drift_vy = vy_new.astype(np.float32)
-
-        # Smoothly relax fluorescence intensities & newborn cell maturation (no 1-frame popping!)
-        relax = float(1.0 - math.exp(-0.65 * max(dt, 0.0)))
-        if relax > 0.0:
-            self._calcein += np.float32(relax) * (self._calcein_target - self._calcein)
-            self._pi += np.float32(relax) * (self._pi_target - self._pi)
-            if np.any(self._cell_maturation < 0.999):
-                self._cell_maturation = np.minimum(
-                    np.float32(1.0),
-                    self._cell_maturation + np.float32(0.55 * dt),
-                )
-
-        if not self._growth_enabled:
-            if self._drug_active or self._drug_washing_out:
-                self._apply_drug_killing(dt)
-            self._time += dt
-            self._geom_version += 1
+        if dt <= 0.0:
             return
-
-        old_radius = self.radius
-        effective_rate = self._growth_rate * temp_factor
-        if self._drug_effect > 0:
-            profile = self._drug_profiles.get(self._drug_name, {})
-            inhibit = profile.get("growth_inhibit", 0.0)
-            effective_rate *= 1.0 - inhibit * self._drug_effect
-        max_r = float(getattr(self, "_max_radius", min(self.width, self.height) * 0.42))
-        wb = getattr(self, "_well_boundary", None)
-        if wb is not None:
-            max_r = min(max_r, float(min(wb.half_x, wb.half_y)) * 0.85)
-        self.radius = min(self.radius + max(0.0, effective_rate) * dt, max_r)
-
-        # Maintain constant viable layer thickness (oxygen diffusion limit)
-        viable_thickness = old_radius - self._necrotic_r
-        self._necrotic_r = max(0.0, self.radius - viable_thickness)
-        self._quiescent_r = max(self._necrotic_r, self.radius - self._rim_thickness)
-
-        # Gently push outermost proliferating cells slightly outward as spheroid expands
-        if old_radius > 1e-4 and self.radius > old_radius:
-            dr = self.radius - old_radius
-            outer_frac = np.clip((self._cell_dist - self._quiescent_r * 0.8) / max(old_radius * 0.5, 1.0), 0.0, 1.0)
-            inv_d = 1.0 / np.maximum(self._cell_dist, 1e-4)
-            shift = np.float32(0.45 * dr) * outer_frac
-            self._cell_x += (self._cell_x - np.float32(self._cx)) * inv_d * shift
-            self._cell_y += (self._cell_y - np.float32(self._cy)) * inv_d * shift
-            self._cell_z += self._cell_z * inv_d * shift
-
-        # Smooth fractional cell-addition accumulator (identical density at dt=0.2 vs dt=1.0!)
-        old_vol = (4.0 / 3.0) * math.pi * (old_radius ** 3)
-        new_vol = (4.0 / 3.0) * math.pi * (self.radius ** 3)
-        vol_inc = max(0.0, new_vol - old_vol)
-        cell_vol = (self._cell_spacing ** 3) / math.sqrt(2.0)
-        self._new_cell_accum += vol_inc / max(cell_vol, 1.0)
-        n_new = min(int(self._new_cell_accum), 120)
-        max_cells = int(getattr(self, "_max_cells", 6000))
-        remaining_cap = max(0, max_cells - len(self._cell_x))
-        n_new = min(n_new, remaining_cap)
-        if n_new > 0:
-            self._new_cell_accum -= n_new
-            self._add_rim_cells(n_new)
-        elif remaining_cap == 0:
-            self._new_cell_accum = 0.0
-
-        self._reclassify_cells()
-
-        if self._drug_effect > 0:
-            self._apply_drug_killing(dt)
-
+        self._update_drug_effect(dt)
+        treatment = None
+        if self._drug_effect > 0.0 and self._drug_name is not None:
+            p = self._drug_profiles[self._drug_name]
+            self._drug_age += dt
+            treatment = dict(conc=self._drug_effect, depth=p["penetration_depth"], age=self._drug_age,
+                             kill=p["kill"], kill_quiet=p["kill_quiet"], inhibit=p["growth_inhibit"])
+        temp = self._get_temperature()
+        self.tissue.step(dt, self._temp_q10_factor(), treatment, heat=max(0.0, temp - 42.0))
         self._time += dt
         self._geom_version += 1
 
-    def step_autonomous(self, dt: float = 1.0):
-        """Background dynamics — same as step."""
-        self.step(dt)
+    def fast_forward(self, lag: float) -> None:
+        """Catch up after a long pause (well plates) without freezing the microscope."""
+        lag = float(lag)
+        fine = min(lag, 90.0)
+        n = max(1, int(math.ceil(fine / 0.5)))
+        for _ in range(n):
+            self.step(fine / n)
+        self._time += lag - fine
 
-    def _add_rim_cells(self, n_new: int):
-        """Add new close-packed cells in the expanding outer proliferating shell."""
-        rng = self._rng
-        inner_r = max(self._quiescent_r, self.radius - self._cell_spacing * 1.15)
-        outer_r = self.radius
-        a = self._cell_spacing
-
-        new_pts = []
-        while len(new_pts) < n_new:
-            batch = rng.uniform(-outer_r * 1.08, outer_r * 1.08, size=(n_new * 6, 3)).astype(np.float32)
-            br = np.linalg.norm(batch, axis=1)
-            binv = 1.0 / np.maximum(br, 1e-5)
-            bmod = self._shape_mod_3d(batch[:, 0] * binv, batch[:, 1] * binv, batch[:, 2] * binv)
-            local_outer = outer_r * (1.0 + bmod) - 0.25 * a
-            local_inner = inner_r * (1.0 + bmod)
-            valid = batch[(br >= local_inner) & (br < local_outer)]
-            new_pts.extend(valid[: n_new - len(new_pts)])
-
-        pts = np.asarray(new_pts[:n_new], dtype=np.float32)
-        dists = np.linalg.norm(pts, axis=1).astype(np.float32)
-        inv_d = 1.0 / np.maximum(dists, 1e-5)
-        ux, uy, uz = pts[:, 0] * inv_d, pts[:, 1] * inv_d, pts[:, 2] * inv_d
-        core_mod = self._shape_mod_3d(ux, uy, uz, is_core=True)
-        surf_mod = self._shape_mod_3d(ux, uy, uz, is_core=False)
-
-        new_r = (a * rng.uniform(0.51, 0.65, n_new)).astype(np.float32)
-        new_aspect = rng.uniform(0.84, 1.0, n_new).astype(np.float32)
-        new_angle = rng.uniform(0.0, np.pi, n_new).astype(np.float32)
-        new_gain = np.clip(rng.lognormal(0.0, 0.22, n_new), 0.52, 1.55).astype(np.float32)
-        new_bf_tone = rng.uniform(0.84, 1.15, n_new).astype(np.float32)
-        nuc_off = new_r * 0.20
-        new_nuc_r = np.clip(new_r * rng.uniform(0.29, 0.42, n_new), 1.35, 3.1).astype(np.float32)
-        new_nuc_angle = rng.uniform(0.0, np.pi, n_new).astype(np.float32)
-        new_jitter = rng.normal(0.0, 0.085, n_new).astype(np.float32)
-
-        self._cell_x = np.append(self._cell_x, pts[:, 0] + np.float32(self._cx))
-        self._cell_y = np.append(self._cell_y, pts[:, 1] + np.float32(self._cy))
-        self._cell_z = np.append(self._cell_z, pts[:, 2])
-        self._cell_dist = np.append(self._cell_dist, dists)
-        self._cell_radius = np.append(self._cell_radius, new_r)
-        self._cell_aspect = np.append(self._cell_aspect, new_aspect)
-        self._cell_angle = np.append(self._cell_angle, new_angle)
-        self._cell_cos = np.append(self._cell_cos, np.cos(-new_angle).astype(np.float32))
-        self._cell_sin = np.append(self._cell_sin, np.sin(-new_angle).astype(np.float32))
-        self._cell_gain = np.append(self._cell_gain, new_gain)
-        self._cell_bf_tone = np.append(self._cell_bf_tone, new_bf_tone)
-        # Newborn cells start at 65% radius and mature smoothly over ~0.8 time units
-        self._cell_maturation = np.append(self._cell_maturation, np.full(n_new, 0.65, dtype=np.float32))
-
-        self._nuc_dx = np.append(self._nuc_dx, (rng.uniform(-1.0, 1.0, n_new) * nuc_off).astype(np.float32))
-        self._nuc_dy = np.append(self._nuc_dy, (rng.uniform(-1.0, 1.0, n_new) * nuc_off).astype(np.float32))
-        self._nuc_dz = np.append(self._nuc_dz, (rng.uniform(-0.6, 0.6, n_new) * nuc_off).astype(np.float32))
-        self._nuc_radius = np.append(self._nuc_radius, new_nuc_r)
-        self._nuc_aspect = np.append(self._nuc_aspect, rng.uniform(0.75, 1.0, n_new).astype(np.float32))
-        self._nuc_angle = np.append(self._nuc_angle, new_nuc_angle)
-        self._nuc_cos = np.append(self._nuc_cos, np.cos(-new_nuc_angle).astype(np.float32))
-        self._nuc_sin = np.append(self._nuc_sin, np.sin(-new_nuc_angle).astype(np.float32))
-
-        self._cell_core_jitter = np.append(self._cell_core_jitter, new_jitter)
-        self._cell_core_scale = np.append(self._cell_core_scale, (1.0 + core_mod + new_jitter).astype(np.float32))
-        self._cell_surf_scale = np.append(self._cell_surf_scale, (1.0 + surf_mod).astype(np.float32))
-
-        self._is_necrotic = np.append(self._is_necrotic, np.zeros(n_new, dtype=bool))
-        self._is_quiescent = np.append(self._is_quiescent, np.zeros(n_new, dtype=bool))
-        self._is_proliferating = np.append(self._is_proliferating, np.ones(n_new, dtype=bool))
-        self._is_apoptotic = np.append(self._is_apoptotic, np.zeros(n_new, dtype=bool))
-
-        cal_new = (rng.uniform(175.0, 225.0, n_new) * new_gain).clip(90.0, 255.0).astype(np.float32)
-        self._calcein = np.append(self._calcein, cal_new * np.float32(0.7))
-        self._calcein_target = np.append(self._calcein_target, cal_new)
-        self._pi = np.append(self._pi, np.zeros(n_new, dtype=np.float32))
-        self._pi_target = np.append(self._pi_target, np.zeros(n_new, dtype=np.float32))
-        self._gfp = np.append(self._gfp, rng.uniform(150.0, 220.0, n_new).astype(np.float32))
-
-        self.n_cells += n_new
-
-    def _reclassify_cells(self):
-        """Reclassify cells smoothly as proliferating/quiescent/necrotic layers shift."""
-        self._cell_dist = np.sqrt(
-            (self._cell_x - np.float32(self._cx)) ** 2
-            + (self._cell_y - np.float32(self._cy)) ** 2
-            + self._cell_z ** 2
-        ).astype(np.float32)
-
-        old_necrotic = self._is_necrotic.copy()
-        local_nec_r = np.maximum(0.0, self._necrotic_r * self._cell_core_scale)
-        local_qui_r = np.maximum(local_nec_r, self._quiescent_r * (1.0 + 0.55 * (self._cell_core_scale - 1.0)))
-
-        # Preserve drug-killed necrotic cells even if outside core radius
-        self._is_necrotic = old_necrotic | (self._cell_dist < local_nec_r)
-        self._is_quiescent = (~self._is_necrotic) & (self._cell_dist < local_qui_r)
-        self._is_proliferating = (~self._is_necrotic) & (self._cell_dist >= local_qui_r)
-
-        newly_dead = self._is_necrotic & ~old_necrotic
-        if newly_dead.any():
-            n_nd = int(newly_dead.sum())
-            self._calcein_target[newly_dead] = 0.0
-            self._pi_target[newly_dead] = self._rng.uniform(145.0, 240.0, n_nd).astype(np.float32)
-            self._gfp[newly_dead] = self._rng.uniform(0.0, 15.0, n_nd).astype(np.float32)
-
-        newly_q = self._is_quiescent & (~self._is_apoptotic) & (self._calcein_target > 135.0)
-        if newly_q.any():
-            n_q = int(newly_q.sum())
-            self._calcein_target[newly_q] = (
-                self._rng.uniform(70.0, 125.0, n_q) * self._cell_gain[newly_q]
-            ).clip(35.0, 175.0).astype(np.float32)
-
-    # ── Drug response ────────────────────────────────────────────────────
+    # ── Drugs ────────────────────────────────────────────────────────────
 
     def apply_drug(self, name: str):
-        """Apply a chemotherapy drug ('cisplatin', 'doxorubicin', 'staurosporine')."""
+        """Add a drug to the medium: 'cisplatin', 'doxorubicin' or 'staurosporine'."""
         name = name.lower()
         if name not in self._drug_profiles:
             raise ValueError(f"Unknown drug: {name}. Available: {list(self._drug_profiles)}")
         self._drug_active = True
         self._drug_name = name
         self._drug_effect = 0.0
+        self._drug_age = 0.0
         self._drug_washing_out = False
 
     def remove_drug(self):
-        """Remove drug — begins gradual washout phase."""
+        """Wash the drug out; the effect fades gradually."""
         if self._drug_active:
             self._drug_active = False
             self._drug_washing_out = True
 
-    def _update_drug_effect(self, dt: float = 1.0):
-        if not self._drug_active and not self._drug_washing_out:
+    def _update_drug_effect(self, dt: float) -> None:
+        if not (self._drug_active or self._drug_washing_out):
             return
-        profile = self._drug_profiles.get(self._drug_name, {})
+        p = self._drug_profiles.get(self._drug_name, {})
         if self._drug_washing_out:
-            rate = profile.get("washout_rate", 0.05) * dt
-            self._drug_effect = max(0.0, self._drug_effect - rate)
-            if self._drug_effect <= 0.01:
-                self._drug_effect = 0.0
+            self._drug_effect = max(0.0, self._drug_effect - p.get("washout_rate", 0.05) * dt)
+            if self._drug_effect <= 0.0:
                 self._drug_washing_out = False
                 self._drug_name = None
         else:
-            rate = profile.get("onset_rate", 0.10) * dt
-            self._drug_effect = min(1.0, self._drug_effect + rate)
+            self._drug_effect = min(1.0, self._drug_effect + p.get("onset_rate", 0.1) * dt)
 
-    def _apply_drug_killing(self, dt: float = 1.0):
-        """Kill cells smoothly by drug effect, state, and penetration depth."""
-        if self._drug_effect <= 0:
-            return
-        profile = self._drug_profiles.get(self._drug_name, {})
-        rng = self._rng
-        eff = self._drug_effect
-
-        pen_depth = profile.get("penetration_depth", 1e6)
-        depth_from_surface = np.maximum(0.0, self.radius * self._cell_surf_scale - self._cell_dist)
-        local_conc = eff * np.clip(1.0 - depth_from_surface / pen_depth, 0.0, 1.0)
-
-        for mask_attr, rate_key in (
-            ("_is_proliferating", "prolif_kill_rate"),
-            ("_is_quiescent", "quiesc_kill_rate"),
-        ):
-            base_rate = profile.get(rate_key, 0.0)
-            if base_rate <= 0:
-                continue
-            state_mask = getattr(self, mask_attr) & (~self._is_necrotic)
-            if not np.any(state_mask):
-                continue
-            # Continuous hazard probability 1 - exp(-rate * conc * dt) is dt-invariant!
-            kill_prob = 1.0 - np.exp(-base_rate * local_conc * max(dt, 0.0))
-            killed = state_mask & (rng.random(self.n_cells) < kill_prob)
-            n_killed = int(killed.sum())
-            if n_killed > 0:
-                self._is_necrotic[killed] = True
-                getattr(self, mask_attr)[killed] = False
-                self._calcein_target[killed] = 0.0
-                # Immediate partial jump + smooth ramp so single dt=1 step shows clear effect
-                self._calcein[killed] *= np.float32(0.35)
-                pi_vals = rng.uniform(155.0, 240.0, n_killed).astype(np.float32)
-                self._pi_target[killed] = pi_vals
-                self._pi[killed] = np.maximum(self._pi[killed], pi_vals * np.float32(0.65))
-                self._gfp[killed] = rng.uniform(0.0, 15.0, n_killed).astype(np.float32)
-                self._drug_killed += n_killed
-
-    # ── Extra channels & Reset ───────────────────────────────────────────
+    # ── Extra channels and reset ─────────────────────────────────────────
 
     def add_channel(self, mode_id, name, led, filt, render_fn):
         """Register an extra fluorescence channel."""
-        self._extra_channels[mode_id] = {
-            "name": name,
-            "led": led,
-            "filter": filt,
-            "render_fn": render_fn,
-            "image": None,
-        }
+        self._extra_channels[mode_id] = {"name": name, "led": led, "filter": filt, "render_fn": render_fn, "image": None}
 
     def reset_sample(self, seed_override: int | None = None) -> None:
-        """Re-initialise spheroid biological state in place (ResetDevice hook).
-
-        Works consistently under ``SimServer``, ``MicroscopeRig``, and
-        ``setup_spheroid()`` while preserving mounted hardware device state,
-        stage offset, and focal plane.
-        """
-        saved_devices = dict(self.state_devices)
-        saved_offset = self.camera_offset.copy()
-        saved_focal = self.focal_plane
-        saved_obj = self.current_objectiv
-        saved_mode = self.mode
-        params = dict(self._init_params)
-        if seed_override is not None:
-            params["seed"] = seed_override
-        self.__init__(**params)
-        self.state_devices = saved_devices
-        self.camera_offset = saved_offset
-        self.focal_plane = saved_focal
-        self.current_objectiv = saved_obj
-        self.mode = saved_mode
-        self._update_objectif()
-        self._update_mode()
+        """Fresh specimen; stage, focus, objective and devices stay as they are."""
+        self.reset(seed_override)
 
     def reset(self, seed: int | None = None):
-        """Reset simulation state cleanly."""
+        """Reset the culture (optionally with a new seed)."""
         super().reset(seed)
         if seed is not None:
             self._seed = int(seed)
-        self.radius = self._initial_radius
-        self._necrotic_r = self.radius * self.necrotic_fraction
-        self._quiescent_r = self.radius * (self.necrotic_fraction + self.quiescent_fraction)
-        self._time = 0.0
+            self._init_params["seed"] = int(seed)
         self._snap_count = 0
-        self._new_cell_accum = 0.0
-        self._drug_active = False
-        self._drug_name = None
-        self._drug_effect = 0.0
-        self._drug_washing_out = False
-        self._drug_killed = 0
-        self._rot_yaw = 0.0
-        self._rot_pitch = 0.0
-        self._rot_roll = 0.0
+        self._rot_yaw = self._rot_pitch = self._rot_roll = 0.0
         self._volumetric_3d = False
-        self._rng = np.random.default_rng(self._seed)
-        self._noise_rng = np.random.default_rng(self._seed + 13371)
-        self._init_textures_and_caches()
-        self._generate_cells()
+        self._grow_specimen()
 
     # ── Ground truth ─────────────────────────────────────────────────────
 
+    def _slice_counts(self, z: float) -> tuple[int, int]:
+        t = self.tissue
+        att = t.det < 0.0
+        zv = rotate(t.pos, self._rotation_matrix())[:, 2]
+        near = att & (np.abs(zv - z) <= self._dof / 2.0)
+        return int(near.sum()), int((near & (t.dead < 0.0)).sum())
+
     def get_ground_truth(self) -> dict:
-        """Return ground truth measurements for quantitative evaluation."""
-        z_from_center = float(self.focal_plane - self.tissue_z)
-
-        slice_r_sq = self.radius ** 2 - z_from_center ** 2
-        slice_radius = math.sqrt(max(0.0, slice_r_sq))
-
-        nec_slice_r_sq = self._necrotic_r ** 2 - z_from_center ** 2
-        nec_slice_radius = math.sqrt(max(0.0, nec_slice_r_sq))
-
-        dz = np.abs(self._cell_z - z_from_center)
-        visible = dz <= self._dof / 2.0
-
-        n_visible = int(visible.sum())
-        n_live = int((visible & ~self._is_necrotic).sum())
-        n_dead = int((visible & self._is_necrotic).sum())
-        viability = n_live / max(1, n_visible)
-
+        """Measurements for quantitative evaluation (lengths in um)."""
+        t = self.tissue
+        z = float(self.focal_plane - self.tissue_z)
+        R, Rn = self.radius, self._necrotic_r
+        att = t.det < 0.0
+        alive = att & (t.dead < 0.0)
+        cycling = alive & (t.depth < t.prolif_depth)
+        n, n_dead = int(att.sum()), int((att & (t.dead >= 0.0)).sum())
+        n_vis, n_live = self._slice_counts(z)
         gt = {
-            "spheroid_radius": round(self.radius, 1),
-            "spheroid_diameter": round(self.radius * 2.0, 1),
-            "necrotic_core_radius": round(self._necrotic_r, 1),
-            "necrotic_core_diameter": round(self._necrotic_r * 2.0, 1),
+            "spheroid_radius": round(R, 1),
+            "spheroid_diameter": round(2 * R, 1),
+            "necrotic_core_radius": round(Rn, 1),
+            "necrotic_core_diameter": round(2 * Rn, 1),
             "quiescent_outer_radius": round(self._quiescent_r, 1),
-            "n_cells_total": int(self.n_cells),
-            "n_necrotic": int(self._is_necrotic.sum()),
-            "n_quiescent": int(self._is_quiescent.sum()),
-            "n_proliferating": int(self._is_proliferating.sum()),
-            "overall_viability": round(1.0 - float(self._is_necrotic.sum()) / max(1, self.n_cells), 3),
-            "current_z": round(z_from_center, 1),
-            "slice_radius": round(slice_radius, 1),
-            "necrotic_slice_radius": round(nec_slice_radius, 1),
-            "n_visible": n_visible,
+            "n_cells_total": n,
+            "n_necrotic": n_dead,
+            "n_quiescent": int((alive & ~cycling).sum()),
+            "n_proliferating": int(cycling.sum()),
+            "n_mitotic": int((alive & ((t.mit >= 0.0) | (t.ts < T_SEP))).sum()),
+            "n_shed": t.n_free(),
+            "overall_viability": round(1.0 - n_dead / max(1, n), 3),
+            "current_z": round(z, 1),
+            "slice_radius": round(math.sqrt(max(0.0, R * R - z * z)), 1),
+            "necrotic_slice_radius": round(math.sqrt(max(0.0, Rn * Rn - z * z)), 1),
+            "n_visible": n_vis,
             "n_visible_live": n_live,
-            "n_visible_dead": n_dead,
-            "slice_viability": round(viability, 3),
+            "n_visible_dead": n_vis - n_live,
+            "slice_viability": round(n_live / max(1, n_vis), 3),
             "rot_yaw_rad": round(float(self._rot_yaw), 4),
             "rot_pitch_rad": round(float(self._rot_pitch), 4),
             "volumetric_3d": bool(self._volumetric_3d),
+            "time": round(self._time, 1),
+            "initial_radius": round(self._initial_radius, 1),
         }
         if self._growth_enabled:
-            gt["time"] = round(self._time, 1)
-            gt["initial_radius"] = round(self._initial_radius, 1)
-            gt["growth_rate"] = round(self._growth_rate, 2)
-
+            gt["growth_rate"] = round(t.growth_rate, 2)
         if self._drug_active or self._drug_washing_out:
-            profile = self._drug_profiles.get(self._drug_name, {})
-            pen = profile.get("penetration_depth", 1e6)
             gt["drug"] = {
                 "name": self._drug_name,
                 "effect": round(self._drug_effect, 3),
                 "active": self._drug_active,
                 "washing_out": self._drug_washing_out,
-                "total_killed": int(self._drug_killed),
-                "penetration_depth": round(pen, 1),
+                "total_killed": int(t.killed_by_drug),
+                "penetration_depth": round(self._drug_profiles[self._drug_name]["penetration_depth"], 1),
             }
         return gt
 
+    def get_section_labels(self, living_only: bool = False) -> np.ndarray:
+        """True outlines of the cells in the current optical section, as an int32 label image.
+
+        Same field of view and pixel size as the camera image, 0 = background.  A cell keeps its
+        label for life, so the labels can also score tracking; daughters get new ones.
+        """
+        c, v, z0 = self._specimen(), self._view(), float(self.focal_plane - self.tissue_z)
+        labels = np.zeros(v.A.shape, np.int32)
+        p = self._sections.cut(c, v.A, z0, v.sxy, 0.3, margin=3.0)
+        if p is not None:
+            inside = (p.i1 >= 0) & (p.f1 < c["reach"][p.i1])
+            if living_only:
+                inside &= ~c["dead"][p.i1]
+            labels[p.slice] = np.where(inside, self.tissue.uid[p.i1], 0)
+        return cv2.resize(labels, (v.w, v.h), interpolation=cv2.INTER_NEAREST)
+
     def get_z_profile(self, n_slices: int = 20) -> list[dict]:
-        """Get viability profile across Z slices from -R to +R."""
-        z_values = np.linspace(-self.radius, self.radius, n_slices)
-        profile = []
-        for z in z_values:
-            dz = np.abs(self._cell_z - z)
-            visible = dz <= self._dof / 2.0
-            n_vis = int(visible.sum())
-            n_live = int((visible & ~self._is_necrotic).sum())
-            profile.append({
-                "z": round(float(z), 1),
-                "n_visible": n_vis,
-                "viability": round(n_live / max(1, n_vis), 3),
-            })
-        return profile
+        """Viability per optical section from the bottom to the top of the spheroid."""
+        out = []
+        for z in np.linspace(-self.radius, self.radius, n_slices):
+            n, live = self._slice_counts(float(z))
+            out.append({"z": round(float(z), 1), "n_visible": n, "viability": round(live / max(1, n), 3)})
+        return out

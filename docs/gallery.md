@@ -406,7 +406,7 @@ Use ZStage (-10 to +10 um) to rack focus across swimming depths, Temperature (4/
 
 *Multicellular tumour spheroid (MTS) — Brightfield + epifluorescence*
 
-Simulates a multicellular tumour spheroid cross-section with necrotic core and quiescent rim. Features Calcein-AM (live) and propidium-iodide (dead) viability staining.
+Living three-dimensional tumour spheroid: cells divide in the oxygenated rim, creep inwards, die in the necrotic core and shed from the surface. Live/dead staining with Calcein-AM and propidium iodide; focus through the volume with the z-stage.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/spheroid_01.png" width="24%"> <img src="gallery/frames/spheroid_02.png" width="24%"> <img src="gallery/frames/spheroid_03.png" width="24%"> <img src="gallery/frames/spheroid_04.png" width="24%"></p>
 
