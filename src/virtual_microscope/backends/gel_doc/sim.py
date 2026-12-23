@@ -43,8 +43,8 @@ from .presets import (  # noqa: F401  (re-exported)
 # Camera counts (or optical density) per unit of loaded amount and world px
 AMP = {"agarose": 1080.0, "western": 1650.0, "coomassie": 7.4}
 DYE_SHADOW = 3.0
-OPENING_PROGRESS = 0.34  # a DNA gel is first seen a third into its run
-OPENING_REST = {"agarose": 0.0, "western": 12.0, "coomassie": 38.0}
+OPENING_PROGRESS = 0.42  # a DNA gel is first seen in the middle of its run
+OPENING_REST = {"agarose": 0.0, "western": 11.0, "coomassie": 38.0}
 BLOT_REFERENCE = 230.0  # light level at which a band uses up its substrate
 MIN_PROGRESS = 0.02
 
@@ -166,9 +166,9 @@ class GelDocSim:
         self._layers = {scene.RES: layers, 1: {k: half(a) for k, a in layers.items()}}
         # Tracking-dye front across the whole protein gel
         x = np.linspace(-1, 1, 97)
-        self._front_shape = (smooth_curve(rng, 97, 22, 0.8) + smooth_curve(rng, 97, 5, 1.6)
+        self._front_shape = (smooth_curve(rng, 97, 2 * self.n_lanes, 1.5) + smooth_curve(rng, 97, 5, 3.0)
                              + self.run.warp[0] * 0.5 * self.geometry.run_length * (1 - 2 * x * x))
-        self._front_dose = np.clip(1.0 + smooth_curve(rng, 97, 26, 0.28), 0.3, 1.8)
+        self._front_dose = np.clip(1.0 + smooth_curve(rng, 97, 3 * self.n_lanes, 0.38), 0.2, 1.9)
         # The stain leaving an agarose gel: ragged front, slower at the sides
         self._stain_front = smooth_curve(rng, 97, 9, 5.0) + smooth_curve(rng, 97, 30, 1.5) + 9.0 * x * x
         self._make_camera(rng)
@@ -320,7 +320,7 @@ class GelDocSim:
         """How much of the Coomassie has bound (0 while the gel still runs)."""
         if self._modality != "coomassie" or self._migration_progress < 1.0:
             return 0.0
-        return 1.0 - math.exp(-((self._rest / 5.0) ** 2))
+        return 1.0 - math.exp(-((self._rest / 9.0) ** 2))
 
     def _draw_dye_front(self, sig, p, stained, x0, y0, scale):
         """Bromophenol blue runs ahead of all proteins; most of it washes out."""
@@ -329,7 +329,8 @@ class GelDocSim:
         u = np.linspace(-1, 1, n) * (g.half_w - 0.5)
         v = g.well_v + 0.985 * g.run_length * p + self._front_shape * p
         X, Y = g.to_world(u, v)
-        s = np.full((1, n), 1.0 + 1.1 * p + 1.8 * stained, np.float32)
+        s = np.full((1, n), 1.3 + 1.7 * p + 1.8 * stained, np.float32)
+        s *= 0.8 + 0.2 * self._front_dose[None].astype(np.float32)
         a = (1.5 - 1.05 * stained) * self._front_dose
         f32 = lambda q: np.ascontiguousarray(q, dtype=np.float32).reshape(1, n)
         raster.splat_ribbons(sig, f32(X), f32(Y), f32(a), s, 1.5 * s, np.zeros(1, np.float32),
@@ -350,7 +351,7 @@ class GelDocSim:
         if mod == "coomassie":
             img = np.empty((*shape, 3), np.float32)
             t = self._rest
-            wash = 0.95 * (1.0 - math.exp(-t / 4.0)) * math.exp(-t / 20.0) if self._migration_progress >= 1.0 else 0.0
+            wash = 1.15 * (1.0 - math.exp(-t / 9.0)) * math.exp(-t / 20.0) if self._migration_progress >= 1.0 else 0.0
             raster.compose_coomassie(img, st["light"], st["gel"], st["od"], st["stain"],
                                      st["spec"], sig, 0.12 + 0.88 * self._stained(), wash)
         else:
@@ -366,9 +367,9 @@ class GelDocSim:
                                        v0, -s / scale, c / scale, front, 0.40, 9.0 + 14.0 * p)
             else:
                 t = self._rest
-                rise = (1.0 - math.exp(-t / 5.0)) * (0.55 + 0.45 * math.exp(-t / 500.0))
+                rise = (1.0 - math.exp(-t / 8.0)) * (0.55 + 0.45 * math.exp(-t / 400.0))
                 raster.compose_western(img, st["haze"], st["trans"], st["extra"], sig, rise,
-                                       0.75 * (1.0 - math.exp(-t / 110.0)), 1.0 / BLOT_REFERENCE)
+                                       1.25 * (1.0 - math.exp(-t / 120.0)), 1.0 / BLOT_REFERENCE)
         img = self._lens(img, scale)
         return self._expose(img, float(exposure), float(intensity))
 

@@ -19,7 +19,7 @@ import numpy as np
 from .raster import advance_nodes
 
 WORLD = 512.0  # the instrument sees 512 x 512 world px at 10x
-N_NODES = 23
+N_NODES = 35
 S_NODES = np.linspace(-1.16, 1.16, N_NODES).astype(np.float32)  # +-1 = lane edge
 GRID_STEP = 0.004  # run progress between two stored transport states
 
@@ -159,8 +159,10 @@ class Run:
             spots = []
             for _ in range(int(rng.integers(1, 3)) if dna else 1):
                 i = int(rng.integers(0, g.n_lanes - 1))
-                side = 0.5 * (g.lane_u[i] + g.lane_u[i + 1]) + rng.uniform(-3, 3)
-                r = rng.uniform(1.8, 3.4)
+                gap = g.lane_u[i + 1] - g.lane_u[i] - 0.5 * (g.tooth[i] + g.tooth[i + 1])
+                side = 0.5 * (g.lane_u[i] + g.lane_u[i + 1])
+                side += rng.choice([-1, 1]) * (0.5 * gap + rng.uniform(-1.0, 1.5))
+                r = rng.uniform(2.0, 3.6)
                 spots.append((side, rng.uniform(0.25, 0.7) * g.run_length, r))
             self.bubbles = np.array(spots, dtype=np.float64)
 
@@ -264,7 +266,7 @@ class Run:
         if self.modality == "western":
             for s, a in zip(self._ghosts, (0.05, 0.03, 0.04)):
                 self._add(i, s, a * load * rng.uniform(0.5, 1.5))
-            self._smear(i, 0.12 * total, 12, 230, 60, 0.9)
+            self._smear(i, 0.16 * total * np.exp(rng.normal(0, 0.4)), 12, 230, 60, 0.9)
         else:
             low = label.lower()
             spread = 0.9 if ("soluble" in low or "pellet" in low) else 0.16
@@ -291,13 +293,15 @@ class Run:
         s = S_NODES
         # Everything in a lane passed through the same well, so it shares the
         # well's ragged front and the uneven load across it.
-        front = np.stack([smooth_curve(rng, N_NODES, 6, 0.55) for _ in range(g.n_lanes)])
+        front = np.stack([smooth_curve(rng, N_NODES, 6, 0.55) + smooth_curve(rng, N_NODES, 17, 0.16)
+                          for _ in range(g.n_lanes)])
         tilt = rng.normal(0.0, 0.75 if self.is_dna else 0.45, g.n_lanes)
         front = front + tilt[:, None] * s[None, :]
-        uneven = np.stack([smooth_curve(rng, N_NODES, 4, 0.11) for _ in range(g.n_lanes)])
+        uneven = np.stack([smooth_curve(rng, N_NODES, 4, 0.12) + smooth_curve(rng, N_NODES, 15, 0.09)
+                           for _ in range(g.n_lanes)])
         # Lane walls: shared sense of curvature, individual amount
         sense = 1.0 if rng.random() < 0.78 else -0.5
-        self.cup = (sense * rng.uniform(0.9, 2.0) + rng.normal(0.0, 0.55, g.n_lanes))[self.lane]
+        self.cup = (sense * rng.uniform(0.5, 1.9) + rng.normal(0.0, 0.55, g.n_lanes))[self.lane]
         self.cup = (self.cup + rng.normal(0.0, 0.12, n)).astype(np.float32)
         own = np.stack([smooth_curve(rng, N_NODES, 5, 1.0) for _ in range(max(1, n))])[:n]
         self.own_front = (0.16 if self.is_dna else 0.24) * own
@@ -357,6 +361,10 @@ class Run:
         # overloaded bands are thick, sharp in front and drag a haze behind them
         sig = np.sqrt(var) * (1.0 + (0.62 if self.is_dna else 0.50) * self.over)
         grown = self.extra_sigma * (np.sqrt(p) if self.is_dna else p)
+        # In the well the sample is a cloud; it stacks into a sharp band as it
+        # is pulled against the gel wall.
+        loose = np.exp(-p / 0.022) * (self.geom.well_h if self.is_dna else 9.0)
+        sig = np.hypot(sig, 0.30 * loose)
         wide = self.kind != BAND
         sig = np.where(wide, np.hypot(sig * 0.6, np.maximum(grown, 0.5)), sig)
         lead = np.where(wide, sig, sig * 0.80)
@@ -373,14 +381,14 @@ class Run:
         lat = lat * self.lateral * (1.0 + horn * np.abs(s) ** 6 * (self.kind == BAND)[:, None])
         x, y = xy[..., 0], xy[..., 1]
         y = y + self.own_front * np.sqrt(p)
-        y = y - self.cup[:, None] * s * s * p
+        y = y - self.cup[:, None] * s * s * p - 0.45 * loose
         # the crowded middle of an overloaded band runs ahead of its edges
         ahead = self.over * (2.3 if self.is_dna else 1.7) * min(1.0, 2.2 * p)
         y = y + ahead[:, None] * (0.45 - np.abs(s) ** 2.6)
         x = self._crowd(x, y)
         dens = np.gradient(x, axis=1)
         dens0 = (S_NODES[1] - S_NODES[0]) * self.half[:, None]
-        A = self.amount[:, None] * lat * dens0 / np.maximum(dens, 0.35 * dens0)
+        A = self.amount[:, None] * lat * dens0 / np.maximum(dens, 0.5 * dens0)
         X, Y = self.geom.to_world(x, y + self.geom.well_v)
         f32 = lambda a: np.ascontiguousarray(a, dtype=np.float32)
         return dict(X=f32(X), Y=f32(Y), A=f32(A), SL=f32(lead[:, None] * shape),

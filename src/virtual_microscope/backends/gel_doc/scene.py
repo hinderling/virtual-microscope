@@ -276,7 +276,7 @@ def agarose_scene(geom: Geometry, loaded, bubbles, seed: int) -> dict:
         cv.scratch(marks, x, y, rng.uniform(14, 60), ang, rng.uniform(1.0, 5.0))
     thumb = cv.fingerprint(*_off_slab(cv, rng.uniform(-6, 12)), rng.uniform(13, 18))
     wiped = np.clip(cv.noise(60, aspect=0.25) * 0.7 + cv.noise(12) * 0.35, -1.5, 2.5)
-    glass = 3.2 + 0.9 * wiped + 7.0 * film + 5.0 * drops + 15.0 * rims + 3.2 * thumb
+    glass = 4.4 + 1.3 * wiped + 9.0 * film + 6.0 * drops + 17.0 * rims + 5.0 * thumb
     glass = np.clip(glass, 0.6, None) * uv
     extra += glass * (1.0 - slab) + marks * (1.0 - 0.55 * slab) + 1.3 * thumb * slab
 
@@ -286,7 +286,7 @@ def agarose_scene(geom: Geometry, loaded, bubbles, seed: int) -> dict:
 
     # Lint and dust fluoresce brightly under UV.
     for x, y in _scatter(cv, int(rng.integers(22, 36))):
-        cv.speck(extra, x, y, rng.uniform(0.28, 0.62), min(230.0, 9.0 * np.exp(rng.normal(1.0, 0.95))))
+        cv.speck(extra, x, y, rng.uniform(0.35, 0.80), min(230.0, 11.0 * np.exp(rng.normal(1.0, 0.95))))
     for _ in range(int(rng.integers(3, 6))):
         x, y = _scatter(cv, 1)[0]
         cv.fibre(extra, x, y, rng.uniform(8, 30), rng.uniform(16, 85), width=0.34)
@@ -306,9 +306,9 @@ def western_scene(geom: Geometry, keep_clear, seed: int) -> dict:
     # Haze: secondary antibody that never washed off, pooled where the sheet
     # stuck to the tray.
     flow = cv.noise(34, aspect=0.4)
-    haze = 15.0 + 3.4 * cv.noise(75) + 2.0 * flow + 1.1 * cv.noise(9) + 0.7 * cv.noise(3)
+    haze = 21.0 + 4.6 * cv.noise(75) + 3.2 * flow + 1.7 * cv.noise(9) + 1.5 * cv.noise(2.6)
     haze += rng.uniform(9, 16) * np.exp(np.clip(d, -60, 0) / 3.2) * np.clip(0.5 + 0.7 * cv.noise(22), 0, 2)
-    haze += 9.0 * np.clip(cv.noise(48) - 1.1, 0, 1.5)
+    haze += 13.0 * np.clip(cv.noise(48) - 0.9, 0, 1.5)
     trans = 1.0 + 0.045 * cv.noise(40) + 0.05 * cv.noise(6) + 0.045 * cv.noise(2.2)
     extra = cv.zeros()
 
@@ -332,7 +332,7 @@ def western_scene(geom: Geometry, keep_clear, seed: int) -> dict:
     for x, y in _scatter(cv, int(rng.integers(230, 420)), inside=True):
         iy, ix = int((y + PAD) * RES), int((x + PAD) * RES)
         if rng.random() * 2.2 < dens[iy, ix]:
-            cv.speck(haze, x, y, rng.uniform(0.22, 0.5), min(190.0, 5.0 * np.exp(rng.normal(0.7, 0.85))))
+            cv.speck(haze, x, y, rng.uniform(0.32, 0.75), min(210.0, 9.0 * np.exp(rng.normal(0.8, 0.9))))
     for _ in range(int(rng.integers(2, 5))):
         x, y = _scatter(cv, 1, inside=True)[0]
         cv.fibre(haze, x, y, rng.uniform(9, 26), rng.uniform(8, 30), width=0.45)
@@ -371,7 +371,7 @@ def coomassie_scene(geom: Geometry, loaded, bubbles, seed: int) -> dict:
     depth = np.clip((floor - cv.v) / g.well_h, 0.0, 1.3)
     for i in range(g.n_lanes):
         hw = 0.5 * g.tooth[i]
-        lean = rng.normal(0.0, 1.5)
+        lean = rng.normal(0.0, 1.1)
         sl = (slice(None, int((floor + g.cy + 40 + PAD) * RES)), slice(None))
         du = cv.u[sl] - g.lane_u[i] - lean * depth[sl] ** 1.7
         dep = depth[sl]

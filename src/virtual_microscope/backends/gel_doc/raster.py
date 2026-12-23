@@ -81,17 +81,31 @@ def splat_ribbons(buf, X, Y, A, SL, ST, tail_f, tail_l, x0, y0, scale):
             if a0 <= 1e-4 and a1 <= 1e-4:
                 continue
             xa, xb = (X[i, k] - x0) * scale - 0.5, (X[i, k + 1] - x0) * scale - 0.5
-            if xb <= xa:
+            length = xb - xa
+            if abs(length) < 1e-6:
                 continue
-            c0, c1 = max(0, math.ceil(xa)), min(w - 1, math.ceil(xb) - 1)
+            lo, hi = min(xa, xb), max(xa, xb)
+            slope = abs(Y[i, k + 1] - Y[i, k]) / abs(length)
+            c0, c1 = max(0, math.floor(lo + 0.5)), min(w - 1, math.floor(hi + 0.5))
             for c in range(c0, c1 + 1):
-                t = (c - xa) / (xb - xa)
-                amp = a0 + (a1 - a0) * t
-                if amp <= 1e-4:
+                # The part of this segment that lies on pixel column c. Exact
+                # overlaps keep the image continuous while ribbons are dragged
+                # steeply around a bubble.
+                left, right = max(lo, c - 0.5), min(hi, c + 0.5)
+                part = right - left
+                if part <= 0.0:
+                    continue
+                t = (0.5 * (left + right) - xa) / length
+                amp = (a0 + (a1 - a0) * t) * part
+                if amp <= 1e-5:
                     continue
                 yc = Y[i, k] + (Y[i, k + 1] - Y[i, k]) * t
                 sl = SL[i, k] + (SL[i, k + 1] - SL[i, k]) * t
                 st = ST[i, k] + (ST[i, k + 1] - ST[i, k]) * t
+                rise = slope * part
+                if rise > 0.2:
+                    spread = rise * rise / 12.0
+                    sl, st = math.sqrt(sl * sl + spread), math.sqrt(st * st + spread)
                 amp /= 1.2533 * (sl + (1.0 - f) * st) + f * lam
                 up = max(3.6 * st, 5.5 * lam if f > 0.0 else 0.0)
                 r0 = max(0, int((yc - up - y0) * scale - 0.5))
