@@ -37,7 +37,7 @@ PLANE_Z = Z_GLASS + 0.55 + PLANE_DZ * np.arange(N_PLANES)
 NUC_PPU = 8           # px per µm of the nuclear stacks (native at 100x)
 SHAPE_PPU = 2         # px per µm on which cell outlines are worked out
 
-INTERPHASE, METAPHASE, ANAPHASE, PYKNOTIC = range(4)
+INTERPHASE, METAPHASE, ANAPHASE = range(3)
 
 
 # ── periodic textures ────────────────────────────────────────────────────────
@@ -809,8 +809,7 @@ class Culture:
                 q *= r * rng.uniform(0, 1, (n, 1)) ** (1 / 3) / np.linalg.norm(q, axis=1, keepdims=True)
                 pts += [(cx + a, cy + b, cz + e, 0.05, 0.07, 1.5, 0.12) for a, b, e in q]
                 self._bump(cx, cy, r * 1.2, 0.5)
-        self.fibre = rng.random() < 0.55
-        if self.fibre:                                        # lint, lying on top of the cells
+        if rng.random() < 0.55:                               # lint, lying on top of the cells
             a, x, y = rng.uniform(0, 6.28), rng.uniform(0, self.w), rng.uniform(0, self.h)
             z, da = 5.0, rng.normal(0, 0.012)
             for _ in range(int(rng.uniform(260, 420))):
