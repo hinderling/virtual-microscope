@@ -19,8 +19,6 @@ from numba import njit
 from virtual_microscope.backends.zebrafish.anatomy import EYE, H, S, W, X0, Y0, Curves, chevron
 from virtual_microscope.backends.zebrafish.textures import catmull_rom, sstep, tex, tube_distance
 
-# gfp atlas channels: three depth planes, autofluorescence, then (segmental id, height) for the near and the far side
-G_NEAR, G_MID, G_FAR, G_AUTO, ISV_ID, ISV_F = range(6)
 Z_SIDE = 26.0        # um: depth of the side planes; a vessel in between is shared by two planes
 STEP = 0.7           # spacing of the points along a vessel, world units
 

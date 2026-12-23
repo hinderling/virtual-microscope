@@ -647,7 +647,7 @@ def movie_zebrafish(seed: int = 0) -> list[np.ndarray]:
         if fluo_in > 0.0:
             # the faint glow of the yolk is held back while the brightfield picture is still there
             gfp_lo = 28.0 * bf_weight + 4.0 * (1.0 - bf_weight)
-            gfp_rgb = _lut_fixed(snap_mode(sim, mode=1, exposure=60.0), (24.0, 255.0, 42.0), lo=gfp_lo, hi=250.0, gamma=0.90)
+            gfp_rgb = _lut_fixed(snap_mode(sim, mode=1, exposure=60.0), (40.0, 255.0, 70.0), lo=gfp_lo, hi=225.0, gamma=1.30)
             mch_rgb = _lut_fixed(snap_mode(sim, mode=2, exposure=60.0), (255.0, 34.0, 72.0), lo=0.0, hi=250.0, gamma=0.88)
             fluo_rgb = screen_merge(gfp_rgb, mch_rgb)
 
