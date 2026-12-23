@@ -311,7 +311,7 @@ class Chromosomes:
 
     def renew(self, i: int) -> None:
         rng, n = self.rng, N_CHROM
-        self.seat[i] = rng.permutation(np.linspace(-1.0, 1.0, n) + rng.uniform(-0.06, 0.06, n))
+        self.seat[i] = rng.permutation(np.linspace(-1.0, 1.0, n) + rng.uniform(-0.13, 0.13, n))
         r, a = 0.92 * np.sqrt(rng.random(n)), rng.uniform(0.0, 2.0 * math.pi, n)
         self.home[i] = np.column_stack([r * np.cos(a), r * np.sin(a)])
         self.turn[i] = rng.uniform(0.0, 2.0 * math.pi, n)
@@ -358,7 +358,7 @@ class Chromosomes:
         goal = self.turn[i][:, None] - rest
         meta = goal + 0.5 * _short_way(2.0 * (meta - goal))
         trail = meta + _short_way(trail - meta)
-        ang = (1.0 - a) * (pro + cong * (meta - pro)) + a * trail + 0.35 * self.lean[i][:, None] * (1.0 - 0.7 * a)
+        ang = (1.0 - a) * (pro + cong * (meta - pro)) + a * trail + 0.45 * self.lean[i][:, None] * (1.0 - 0.35 * a)
         spread = self.splay[i] * (1.0 - 0.55 * a)
         length = self.arms[i] * (1.0 - 0.62 * compact) * (1.0 + 0.25 * a)
         segs = []

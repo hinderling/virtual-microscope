@@ -37,6 +37,7 @@ EDGE_OPD = 0.085      # margin of a spread cell
 LAMELLA_OPD = 0.075   # plateau of the thin periphery above the margin
 BODY_OPD = 0.27       # perinuclear body
 OVERLAP = 6.5         # how far a lamella can slip over a lower neighbour (world px)
+TENSION = 10.0        # corners of free edges are rounded over this length (world px)
 RIDGE_OPD = 0.040     # junctional ridge
 RUFFLE_OPD = 0.075    # upturned rim of a free edge
 
@@ -251,8 +252,11 @@ def _sheet_rows(row0, row1, ox, oy, scale, c, shape, warp_x, warp_y, tile_f, til
                             continue
                         ej = dp / math.sqrt(g2)
                         j = cand[k]
-                        # A border with a cell that does not reach this far is a free edge
-                        free = min(free, ej + ragged + f32(3.0) * max(reach[k, r] - dist[k, r], zero))
+                        # A border with a cell that does not reach this far is a free edge;
+                        # membrane tension rounds the corners of free edges
+                        other = ej + ragged + f32(3.0) * max(reach[k, r] - dist[k, r], zero)
+                        h = max(f32(TENSION) - abs(free - other), zero)
+                        free = min(free, other) - h * h * f32(0.25 / TENSION)
                         # Near a raised neighbour the margin ends just before touching it ...
                         rr = max(c[j, MH], c[i, MH])
                         rr *= rr

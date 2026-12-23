@@ -1205,7 +1205,7 @@ class CleavageFurrowSim(SimBase):
                 host[j, [og.H_X, og.H_Y]] = v["c"][j, [sh.PX, sh.PY]]
                 host[j, [og.H_C, og.H_S, og.H_RX, og.H_RY]] = math.cos(t.rot[kid]), math.sin(t.rot[kid]), rx, ry
                 host[j, og.H_NVIS], host[j, og.H_CELL] = vis, kid
-                host[j, og.H_MIX], host[j, og.H_MR] = mix, 0.95 * self._R_equator[i]
+                host[j, og.H_MIX], host[j, og.H_MR] = mix, 0.95 * self._R_equator[i] - 0.8
                 host[j, og.H_NEW] = 0.0
         if extra:
             e = np.array(extra)
@@ -1370,14 +1370,24 @@ class CleavageFurrowSim(SimBase):
         tf, tc, res = self._cytosol.still(scale)      # chromatin is far less mobile than the cytosol
         sh.stamp_nuclei(opd, nuc, own, origin_x, origin_y, scale, table, form, tf, tc, f32(res))
         og.stamp_nucleoli(nucl, own, table, spots, origin_x, origin_y, scale, focus, 2.2 * relative_blur)
+        # Until the ring has closed both halves are one cell, whose organelles may lie across
+        # the equator
+        whole = own
+        for b in scene["bodies"]:
+            if b["slot"] >= 0 and self._phase[b["slot"]] == self.PHASE_INGRESSION:
+                whole = own.copy() if whole is own else whole
+                (x0, y0, x1, y1), (j, k) = b["box"], b["gids"]
+                patch = whole[y0:y1, x0:x1]
+                patch[patch == k] = j
+                host[k, og.H_GID] = j
         view = origin_x, origin_y, scale, focus, relative_blur
         dots = og.place_vesicles(org.ves, org.jig, org.ves_new, org.ves_from, host, ext, *view)
         dots[:, 3] *= op.VESICLE_OPD
-        og.stamp_dots(gran, own, edge, dots)
+        og.stamp_dots(gran, whole, edge, dots)
         pts, par = og.place_mitochondria(org.mito, org.worm, org.mito_new, org.mito_from, host, ext, *view)
         par[:, 1] *= op.MITO_OPD
         no_beads = np.zeros((0, 3), f32)
-        og.stamp_lines(gran, own, edge, pts, par, no_beads, 0.0)
+        og.stamp_lines(gran, whole, edge, pts, par, no_beads, 0.0)
 
         for b in scene["bodies"]:
             s = b["spindle"]

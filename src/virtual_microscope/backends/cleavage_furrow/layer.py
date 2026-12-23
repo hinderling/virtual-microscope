@@ -355,8 +355,10 @@ class Tissue:
         c = np.zeros((len(ids), sh.N_COL), np.float32)
         c[:, sh.PX], c[:, sh.PY], c[:, sh.HALF] = px, py, half
         c[:, sh.UX], c[:, sh.UY] = np.cos(self.long_axis[ids]), np.sin(self.long_axis[ids])
-        # The last bit of footprint of a leaving cell closes before the cell is gone
-        closing = (11.0 + r) * np.where(lobe, 0.0, _smooth((self.extrude[ids] - 0.5) / 0.45))
+        # The footprint of a leaving cell closes before the cell is gone, and in the end it no
+        # longer keeps its neighbours away either
+        leave = np.where(lobe, 0.0, self.extrude[ids])
+        closing = 11.0 * _smooth((leave - 0.5) / 0.45) + 70.0 * _smooth((leave - 0.65) / 0.33)
         c[:, sh.W] = r + CLEFT * mh * small - 0.64 * half - closing
         c[:, sh.R] = r
         c[:, sh.CUT] = r + REACH * (1.0 - mh) * small - 0.5 * half
