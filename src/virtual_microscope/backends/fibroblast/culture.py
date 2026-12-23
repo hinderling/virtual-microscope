@@ -1516,14 +1516,14 @@ def _body_step(c, env, core, ox, oy, world, wh, h, rs):
     tau = 13.0 - 11.0 * c[ROUND]
     vx, vy = (gx - c[NX]) / tau, (gy - c[NY]) / tau
     # Nuclei of neighbours do not pass over each other
-    d, x, y = 3.0, c[NX] / GRID, c[NY] / GRID
+    d, x, y = max(0.45 * (c[NRX] + c[NRY]) * c[NSC] / GRID, 3.0), c[NX] / GRID, c[NY] / GRID
     push = np.zeros(4)
     for k in range(4):
         dx, dy = (d if k == 0 else -d if k == 1 else 0.0), (d if k == 2 else -d if k == 3 else 0.0)
         own, _, _ = _sample(core, x + dx - ox, y + dy - oy)
         push[k] = max(_sample_world(world, x + dx + WORLD_PAD, y + dy + WORLD_PAD) - own, 0.0)
-    vx += 0.8 * (push[1] - push[0])
-    vy += 0.8 * (push[3] - push[2])
+    vx += 1.5 * (push[1] - push[0])
+    vy += 1.5 * (push[3] - push[2])
     v = math.hypot(vx, vy)
     lim = 1.6 + 3.0 * c[ROUND]
     if v > lim:
@@ -1558,8 +1558,13 @@ def _organelles_step(c, org, wide, ox, oy, h, rc):
         # Crowded around the nucleus, along the cell axis; expelled from thin margins
         u, w = dx * xa + dy * ya, -dx * ya + dy * xa
         fu, fw = -u / 900.0, -w / 380.0
-        vx += (fu * xa - fw * ya) * 2.2
-        vy += (fu * ya + fw * xa) * 2.2
+        # ... but not pressed against the nucleus
+        far = 2.2 * _step01((r - 0.5 * (c[NRX] + c[NRY]) * c[NSC] - 1.0) / 9.0)
+        vx += (fu * xa - fw * ya) * far
+        vy += (fu * ya + fw * xa) * far
+        # A spreading cell takes its cytoplasm along
+        vx += dx * 0.10 * (1.0 - c[GROWN]) * (1.0 - c[ROUND])
+        vy += dy * 0.10 * (1.0 - c[GROWN]) * (1.0 - c[ROUND])
         rim = 0.80 - 0.45 * (1.0 - c[GROWN]) * (1.0 - c[ROUND])     # a young cell has no bare margin yet
         if v < rim:
             g = math.hypot(gx, gy) + 1e-6
@@ -1660,7 +1665,7 @@ def _cycle_step(c, env, h, rs):
     c[BLEB] = blebs
     c[LIFT] += ((5.0 * c[ROUND] if phase != ADRIFT else 200.0) - c[LIFT]) * (1.0 - math.exp(-h / (3.0 if phase != ADRIFT else 110.0 / min(0.1 + c[PTIME] / 10.0, 1.0))))
     if not (mitotic or dead):
-        c[NSC] += (1.0 - c[NSC]) * (1.0 - math.exp(-h / 26.0))
+        c[NSC] += (1.0 - c[NSC]) * (1.0 - math.exp(-h / 55.0))
         c[GROWN] += (1.0 - c[GROWN]) * (1.0 - math.exp(-h / 70.0))
     # Distance between the two nuclei: poles of the spindle, or neighbours in a binucleate cell
     if c[TWIN] > 0.0:
@@ -1952,7 +1957,7 @@ class Culture:
                 self._fill_cell(m, rng)
             # Somebody is always dividing: the visitor need not wait for it
             self.run(4.0, 0.5)
-            self._try_division()
+            self._try_division(1e3)         # in the middle, where every objective shows it
             self.run(9.0, 0.5)
             self._next_division = rng.uniform(16.0, 26.0)
             self._next_death = rng.uniform(45.0, 80.0) * self._rarity()
@@ -2113,12 +2118,12 @@ class Culture:
         w = np.where(d < 0.22, bias, 1.0)
         return int(self.rng.choice(rows, p=w / w.sum()))
 
-    def _try_division(self) -> bool:
+    def _try_division(self, bias: float = CENTRE_BIAS) -> bool:
         """Send a cell into mitosis if there is one that is ready."""
         rows = self._candidates()
         if len(rows) == 0 or np.count_nonzero(self.s.c[:, LIVE]) >= self.n_rows - 1:
             return False
-        self.start_mitosis(self._pick(rows, CENTRE_BIAS))
+        self.start_mitosis(self._pick(rows, bias))
         return True
 
     def start_mitosis(self, m: int) -> None:
@@ -2192,11 +2197,11 @@ class Culture:
             d[NX], d[NY] = cx + side * sep * ax, cy + side * sep * ay
             d[POL] = c[SEPA] + (0.0 if side > 0.0 else math.pi) + rng.normal(0.0, 0.45)
             d[NANG] = c[SEPA] + 0.5 * math.pi
-            d[NSC], d[GROWN], d[NSPIN] = 0.60, 0.62, 0.0
+            d[NSC], d[GROWN], d[NSPIN] = 0.58, 0.62, 0.0
             grown = float(np.clip(d[AREA0] * rng.uniform(0.80, 1.15), 1500.0, 7500.0))
-            d[NRX] *= rng.uniform(0.94, 1.06)
-            d[NRY] = d[NRX] * rng.uniform(0.58, 0.80)
             d[AREA0], d[SIZE] = grown, math.sqrt(grown / AREA_MEAN)
+            d[NRX] = rng.uniform(9.2, 11.4) * d[SIZE] ** 0.25
+            d[NRY] = d[NRX] * rng.uniform(0.58, 0.80)
             d[MOOD] = 1.0 + 0.4 * rng.normal()          # daughters set off briskly
             s.noise[row] = rng.normal(size=N_BIN + N_FINE)
             s.ruf[row] = 0.0

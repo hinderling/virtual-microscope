@@ -415,7 +415,7 @@ def test_nuclei_do_not_run_into_each_other():
         pairs = [(c["id"], q) for c in sim._cells if c["phase"] not in ("detached", "dying") for q in c["nuclei"]]
         who, at = np.array([p[0] for p in pairs]), np.array([p[1] for p in pairs])
         d = np.hypot(*(at[:, None] - at[None]).transpose(2, 0, 1)) + 1e3 * (who[:, None] == who[None])
-        assert d.min() > 6.0
+        assert d.min() > 9.0
 
 
 def test_nocodazole_arrests_cells_in_metaphase():
