@@ -67,6 +67,7 @@ TRAIN = (2, 4)        # cells that a leader takes along
 THIN_TAU = 40.0       # cells that were stretched regain their height
 JUNCTION_TAU, JUNCTION_LOSS = 20.0, 5.0   # growth / disassembly of E-cadherin contacts
 RUFFLE_TIME = 11.0    # steps between successive ruffles
+FRONT_SPEED = 0.75    # of either side of a wound on average (px / step), for skipped periods
 FILL_TAU = 7.0        # cytoplasm flows into a new lamella with this delay
 
 # Cell cycle: one timer runs through rounding, metaphase, separation and respreading
@@ -191,36 +192,42 @@ def _settle(x, y, r, n_iter):
 
 
 @njit(cache=True)
-def _tessellate(phi, org, box, x, y, r, ny, nx):
-    """Initial cell shapes: the additively weighted Voronoi partition, with soft borders."""
-    n, size = x.shape[0], phi.shape[1]
+def _tessellate(phi, org, box, ids, x, y, r, ny, nx, reach, bend_x, bend_y):
+    """Cell shapes from centres and radii: a weighted Voronoi partition with soft borders.
+
+    Cells extend at most ``reach`` px beyond their radius, so wide gaps stay open.  ``bend_*``
+    displaces the grid (px), which curves the borders.
+    """
+    size = phi.shape[1]
     one = np.full((ny, nx), 1e6)
     two = np.full((ny, nx), 1e6)
     who = np.full((ny, nx), -1, np.int64)
-    for c in range(n):
-        org[c, 0] = int(x[c] / GRID) - size // 2
-        org[c, 1] = int(y[c] / GRID) - size // 2
-        for b in range(size):
-            for a in range(size):
-                i, j = org[c, 0] + a, org[c, 1] + b
-                if not (0 <= i < nx and 0 <= j < ny):
-                    continue
-                e = math.sqrt((i * GRID - x[c]) ** 2 + (j * GRID - y[c]) ** 2) - r[c]
-                if e < one[j, i]:
-                    two[j, i], one[j, i], who[j, i] = one[j, i], e, c
-                elif e < two[j, i]:
-                    two[j, i] = e
-    for c in range(n):
-        for b in range(1, size - 1):
-            for a in range(1, size - 1):
-                i, j = org[c, 0] + a, org[c, 1] + b
-                if not (0 <= i < nx and 0 <= j < ny):
-                    continue
-                e = math.sqrt((i * GRID - x[c]) ** 2 + (j * GRID - y[c]) ** 2) - r[c]
-                other = two[j, i] if who[j, i] == c else one[j, i]
-                f = 1.0 / (1.0 + math.exp(min(max(0.5 * (e - other) / XI, -30.0), 30.0)))
-                phi[c, b, a] = f if f > 1e-3 else 0.0
-        box[c] = np.array([1, size - 1, 1, size - 1])
+    for turn in range(2):
+        for k in range(ids.shape[0]):
+            c = ids[k]
+            if turn == 0:
+                org[c, 0] = int(x[k] / GRID) - size // 2
+                org[c, 1] = int(y[k] / GRID) - size // 2
+                phi[c] = np.float32(0.0)
+            far = r[k] + reach + 12.0 + 1.5 * r.mean()
+            half = min(size // 2 - 1, int(far / GRID) + 1)
+            for b in range(size // 2 - half, size // 2 + half):
+                for a in range(size // 2 - half, size // 2 + half):
+                    i, j = org[c, 0] + a, org[c, 1] + b
+                    if not (0 <= i < nx and 0 <= j < ny):
+                        continue
+                    e = math.sqrt((i * GRID + bend_x[j, i] - x[k]) ** 2 + (j * GRID + bend_y[j, i] - y[k]) ** 2) - r[k]
+                    if turn == 0:
+                        if e < one[j, i]:
+                            two[j, i], one[j, i], who[j, i] = one[j, i], e, k
+                        elif e < two[j, i]:
+                            two[j, i] = e
+                    else:
+                        other = two[j, i] if who[j, i] == k else one[j, i]
+                        d = min(0.5 * (other - e), reach - e) / XI
+                        f = 1.0 / (1.0 + math.exp(min(max(-d, -30.0), 30.0)))
+                        phi[c, b, a] = f if f > 1e-3 else 0.0
+            box[c] = np.array([size // 2 - half, size // 2 + half, size // 2 - half, size // 2 + half])
 
 
 @njit(cache=True, fastmath=True)
@@ -328,7 +335,9 @@ class Sheet:
         self.roamx[:n], self.roamy[:n] = self.rng.standard_normal((2, n))
         for i in range(n):
             self._appearance(i)
-        _tessellate(self.phi[:n], self.org[:n], self.box[:n], x + self.pad, y + self.pad, r0, self.gny, self.gnx)
+        ids = self._ids()
+        straight = np.zeros(shape, np.float32)
+        _tessellate(self.phi, self.org, self.box, ids, x + self.pad, y + self.pad, r0, self.gny, self.gnx, 60.0, straight, straight)
 
         self.fill = np.ones(shape, np.float32)       # how far the cytoplasm has spread towards the edge
         self.mature = np.ones(shape, np.float32)     # age of the junctions
@@ -342,18 +351,13 @@ class Sheet:
         self.bare = 0.0
         self.born: list[tuple[int, int]] = []      # (mother, daughter) since last collected
 
-        ids = self._ids()
         self._recount(ids)
         self._measure(ids)
         area = self.area[ids]
         # Preferred sizes follow the space that each cell has, but not entirely
         rest = np.sqrt(area / math.pi) * np.exp(self.rng.normal(0.0, 0.06, n))
         self.r0[ids] = self.goal[ids] = rest * math.sqrt(CROWDING * area.sum() / (math.pi * (rest ** 2).sum()))
-        # A few cells are about to divide at any time
-        far = np.maximum(np.abs(self.x - cx) / cx, np.abs(self.y - cy) / cy)
-        ripe = self.rng.permutation(np.flatnonzero(self.alive & (far < 0.93)))[: max(1, round(0.018 * n_cells))]
-        self.start_mitosis(ripe)
-        self.mit[ripe] = self.rng.uniform(1.0, M_SPLIT - 6.0, len(ripe))
+        self._pick_mitoses()
         for _ in range(14):
             self._move(ids, 1.0, np.zeros((self.cap, 2)))
         self.x[ids], self.y[ids] = self._target(ids)
@@ -598,7 +602,7 @@ class Sheet:
                               - RECOIL * np.minimum(self.shock[ids], 1.0) * self.edge[ids])
         ball = full * ROUND_R ** 2 * np.where(self.sister[ids] >= 0, 0.5 + 0.14 * self.apart(ids), 1.0)
         going, gone = smooth(self.leave[ids] / 16.0), smooth((self.leave[ids] - 14.0) / (EXTRUDE_DUR - 14.0))
-        return ((1.0 - m) * flat + m * ball) * (1.0 - going * (0.80 + 0.17 * gone))
+        return ((1.0 - m) * flat + m * ball) * (1.0 - going * (0.80 + 0.195 * gone))
 
     def _move(self, ids, dt: float, crawl: np.ndarray, speed: float = 1.0) -> None:
         """Let all borders follow the forces on them for ``dt``."""
@@ -616,7 +620,7 @@ class Sheet:
         ball = ROUND_R * self.r0[ids] * np.where(self.sister[ids] >= 0, 1.0 - 0.20 * self.apart(ids), 1.0)
         going = smooth(self.leave[ids] / 16.0)
         par[ids, bd.BALL] = np.maximum(m, going)
-        par[ids, bd.RADIUS] = ball * (1.0 - going) + going * 0.42 * self.r0[ids] * (1.0 - 0.8 * smooth((self.leave[ids] - 14.0) / (EXTRUDE_DUR - 14.0)))
+        par[ids, bd.RADIUS] = ball * (1.0 - going) + going * 0.42 * self.r0[ids] * (1.0 - 1.1 * smooth((self.leave[ids] - 14.0) / (EXTRUDE_DUR - 14.0)))
         # Sisters are pushed apart along the spindle axis
         gap = self.pole_offset(ids)
         par[ids, bd.CX] += gap[:, 0]
@@ -652,6 +656,71 @@ class Sheet:
             part = min(dt, coarse)
             self._advance(part, max(float(speed), 0.0), field)
             dt -= part
+        self.version += 1
+
+    def leap(self, dt: float, speed: float = 1.0) -> None:
+        """Skip a long time that nobody watched.
+
+        Cells are treated as discs that divide, spread into the gap and push each other
+        apart; then they get new outlines.  Follow it by a few ordinary steps, which turn
+        these into natural shapes.
+        """
+        self.kill(np.flatnonzero(self.alive & (self.leave >= 0.0)))
+        for noise in (self.wobble, self.activity, self.texture, self.rough, self.packing):
+            noise.step(dt)
+        self._fluctuate(min(dt, 200.0))
+        self.ruffle_phase += dt / RUFFLE_TIME
+        ids = self._ids()
+        self.age[ids] += dt
+        self.r0[ids] = self.goal[ids]
+        # Whoever was dividing has finished; others have divided until the sheet is dense again
+        cells_fit = self.gnx * self.gny * GRID ** 2 * 1.06 / float(np.mean(math.pi * self.r0[ids] ** 2))
+        missing = max(cells_fit - len(ids), 0.0) * (1.0 - math.exp(-9.0 * dt * self.division_rate))
+        due = ids[(self.mit[ids] >= 0.0) & (self.sister[ids] < 0)]
+        rest = np.setdiff1d(ids, due)
+        big = rest[np.argsort(-self.area[rest] * self.rng.uniform(0.7, 1.3, len(rest)))]
+        for i in np.concatenate([due, big[: int(missing)]]):
+            if self.area[i] < 0.3 * math.pi * self.r_mean ** 2:
+                continue
+            j = self._split(int(i), 0.5 * math.atan2(2.0 * self.xy[i], self.xx[i] - self.yy[i]))
+            self.born.append((int(i), j))
+            for n in (i, j):
+                self.r0[n] = self.goal[n]
+                self.age[n] = self.rng.uniform(0.5, 1.0) * min(dt, 2.0 * GROWTH_DUR)
+                self.x[n], self.y[n] = self._measured[n, 0] - self.pad, self._measured[n, 1] - self.pad
+        ids = self._ids()
+        self.sister[ids], self.mit[ids], self.since[ids] = -1, -1.0, 1e3
+        for name in ("shock", "leader", "train", "lam", "gripx", "gripy", "polx", "poly", "vx", "vy"):
+            getattr(self, name)[ids] = 0.0
+        self.ahead[ids] = -1
+        self.thin[ids] *= math.exp(-dt / THIN_TAU)
+
+        # How far has the front come, compared with the width of the gap?
+        gap = GRID * float(cv2.distanceTransform((self.S < 0.5).astype(np.uint8), cv2.DIST_L2, 5).max())
+        done = min(max(dt - 10.0, 0.0) * speed * FRONT_SPEED / max(gap, 1.0), 1.0)
+        x, y, r = self.x[ids] + self.pad, self.y[ids] + self.pad, self.r0[ids]
+        room = 1.10 * math.sqrt(self.gnx * self.gny * GRID ** 2 / float((math.pi * r ** 2).sum()))
+        r = r * (1.0 + max(room - 1.0, 0.0) * done)
+        # The tissue beyond the grid gives no room
+        wide, high = (self.gnx - 1) * GRID, (self.gny - 1) * GRID
+        fixed = np.minimum(np.minimum(x, wide - x), np.minimum(y, high - y)) < 1.4 * self.r_mean
+        x0, y0 = x[fixed], y[fixed]
+        for _ in range(4 + int(20.0 * done)):
+            _settle(x, y, r, 10)
+            x[fixed], y[fixed] = x0, y0
+        x, y = np.clip(x, 4.0, wide - 4.0), np.clip(y, 4.0, high - 4.0)
+        bend = [cv2.resize(t, (self.gnx, self.gny), interpolation=cv2.INTER_LINEAR) * np.float32(0.16 * self.r_mean)
+                for t in (self.texture.now[0], self.texture.now[1])]
+        _tessellate(self.phi, self.org, self.box, ids, x, y, r, self.gny, self.gnx, 0.40 * self.r_mean if done < 1.0 else 200.0, *bend)
+        self._recount(ids)
+        out = self._measure(ids)
+        self.x[ids], self.y[ids] = self._target(ids)
+        self.edge[ids] = np.clip(out[ids, 7] / (0.42 * self.r0[ids]) - 0.9, 0.0, 1.0)
+        self.spread[ids] = self.edge[ids]
+        self.ext[ids] = self.outlines(ids)
+        self._pick_mitoses()
+        self.bare = self._bare_area()
+        self._ripen(dt)
         self.version += 1
 
     def _advance(self, dt: float, speed: float, field) -> None:
@@ -850,7 +919,8 @@ class Sheet:
         a = self.alive
         going = a & (self.leave >= 0.0)
         self.leave[going] += dt
-        self.kill(np.flatnonzero(going & (self.leave >= EXTRUDE_DUR)))
+        closed = (self.area < 9.0) | (self.leave > 1.6 * EXTRUDE_DUR)          # the neighbours have met below it
+        self.kill(np.flatnonzero(going & (self.leave >= 0.7 * EXTRUDE_DUR) & closed))
         a = self.alive
         calm = a & (self.leave < 0.0) & (self.mit < 0.0) & (self.strain > 0.0)
         tight = calm & (self.edge < 0.05)
@@ -866,6 +936,15 @@ class Sheet:
         m = a & (self.mit >= 0.0) & (self.mit < M_SPLIT)
         turn = (self.axis[m] + 0.5 * math.pi - self.rot[m] + 0.5 * math.pi) % math.pi - 0.5 * math.pi
         self.rot[m] += turn * (1.0 - math.exp(-dt / 4.0))
+
+    def _pick_mitoses(self) -> None:
+        """A few cells are about to divide at any time."""
+        cx, cy = 0.5 * self.width, 0.5 * self.height
+        far = np.maximum(np.abs(self.x - cx) / cx, np.abs(self.y - cy) / cy)
+        inside = np.flatnonzero(self.alive & (self.mit < 0.0) & (self.leave < 0.0) & (self.edge < 0.1) & (far < 0.93))
+        ripe = self.rng.permutation(inside)[: max(1, round(0.018 * len(inside)))]
+        self.start_mitosis(ripe)
+        self.mit[ripe] = self.rng.uniform(1.0, M_SPLIT - 6.0, len(ripe))
 
     def start_mitosis(self, ids) -> None:
         """Cells round up and divide along their long axis, more or less (Hertwig's rule)."""

@@ -39,6 +39,7 @@ MOTILITY_REF = 0.5          # the same for ``random_motility``
 GALVANO_DRIFT = 0.16        # px / step of directed crawling per unit of galvanotaxis strength
 BORDER = 6.0                # cells are listed from this depth inside the world until as far outside
 CLOSED_AREA = 6.0           # px^2 of bare substrate below which a wound counts as closed
+LEAP_FROM, SETTLE = 16.0, 6.0      # unobserved time (steps) that is skipped / simulated after skipping
 KILL_FRACTION = 0.25        # illuminated share of a cell that is lethal
 
 PHASE_LEVEL = 118.0         # grey level of the empty field in phase contrast
@@ -324,27 +325,28 @@ class WoundHealingSim(DynamicVoronoiSim):
         self._step_debris(dt)
 
     def fast_forward(self, dt: float) -> None:
-        """Catch up a long unobserved period with coarser internal steps."""
+        """Catch up a long unobserved period: skip most of it, then let the sheet settle."""
         dt = float(dt)
         if dt <= 0.0:
             return
         if getattr(self, "_fluidics_fixed", False):
             self._time += dt
             return
-        n = max(1, math.ceil(dt / 12.0))
-        rate = self._temp_rate_factor()
-        for _ in range(n):
-            part = dt / n * rate
-            self._migrate(part, coarse=12.0)
-            self._sync_perfusion_drug_state(part)
-            self._sync_fluidics_state(part)
-            self._apply_translocation(part)
-            for hook in self._step_hooks:
-                hook(part)
+        part = dt * self._temp_rate_factor()
+        if part > LEAP_FROM:
+            self._sheet.leap(part - SETTLE, self._drive()[0])
+            self._migrate(SETTLE)
+        else:
+            self._migrate(part)
+        self._sync_perfusion_drug_state(part)
+        self._sync_fluidics_state(part)
+        self._apply_translocation(part)
+        for hook in self._step_hooks:
+            hook(part)
         self._step_debris(dt)
         self._accumulate_z_drift(dt)
         self._recompute_tissue()
-        self.frame_count += n
+        self.frame_count += 1
         self._time += dt
 
     # ── Wounds ────────────────────────────────────────────────────────────
