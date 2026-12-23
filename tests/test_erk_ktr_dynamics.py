@@ -441,6 +441,18 @@ class TestImage:
         assert f[y - 4:y + 5, x - 4:x + 5].mean() > 1.3 * np.median(f)
 
 
+def teeth(r, tol=0.15):
+    """Longest run of outline vertices of any cell that alternate in and out by more than ``tol`` um."""
+    d = r - 0.5 * (np.roll(r, 1, axis=1) + np.roll(r, -1, axis=1))
+    e = np.roll(d, -1, axis=1)
+    alternate = (d * e < 0) & (np.minimum(np.abs(d), np.abs(e)) > tol)
+    longest = run = np.zeros(len(r), int)
+    for column in np.concatenate([alternate, alternate], axis=1).T:
+        run = np.where(column, run + 1, 0)
+        longest = np.maximum(longest, run)
+    return longest.max()
+
+
 def local_change(sim, mode, i, dt=0.02, n=9):
     """Mean change per frame around cell ``i`` over the next ``n`` short steps."""
     origin = sim.centers[i] - 32.0
@@ -557,6 +569,17 @@ class TestLifeCycle:
         run(sim, 30.0, 0.1)
         n = raster(sim)
         assert (n > 1).sum() < 0.03 * (n > 0).sum()
+
+    @pytest.mark.parametrize("dt", [0.1, 0.5])
+    def test_outlines_do_not_break_up_into_teeth(self, dt):
+        """Neither contact nor the time step may make neighbouring vertices alternate (a comb around the cell)."""
+        worst = 0
+        for seed in (0, 1):
+            sim = create_sim(n_cells=45, well_size=1024.0, n_wells=1, seed=seed)
+            for _ in range(20):
+                worst = max(worst, teeth(np.asarray(sim.radii)))
+                run(sim, 2.0, dt)
+        assert worst < 7
 
     def test_nuclei_can_be_segmented(self):
         """Thresholding and splitting the H2B channel finds nearly every cell and little else."""

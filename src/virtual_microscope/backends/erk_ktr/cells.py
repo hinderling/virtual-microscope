@@ -78,6 +78,7 @@ SLACK = 0.30            # how much a slack cell relaxes its quiet, unattached ed
 AREA_K = 8.0            # um/s per relative excess area
 LINE_TENSION = 3.0      # um^2/s: smooths the edge, rounds off corners
 STEEP, FILL = 1.6, 2.6  # slope dr/(r dtheta) from which a flank fills up, and how fast (/s)
+STIFFNESS = 0.25        # /s: bending resistance of the cortex, against ripples of the sampling only
 CORTEX = 1.5            # um/s: contraction of an unattached edge
 TAPER = 0.6            # um/s: extra pull on the flanks behind the nucleus (one end narrower)
 LAP = 3.0               # um by which thin lamellae slide over or under a neighbour
@@ -329,6 +330,16 @@ def sense_contacts(lo, hi, centers, r, rmax, form, cell_well, press, shove,
                         depth = (rj - d) / np.sqrt(1.0 + q * q)
                         if depth > press[i, v]:
                             press[i, v] = depth
+        # The cortex feels a neighbour over a short stretch of edge, not at a point.  Without this the
+        # corners of two outlines can lock into each other like the teeth of two combs.
+        first = before = max(press[i, 0], -SENSE - 1.0)
+        last = max(press[i, nv - 1], -SENSE - 1.0)
+        prev = last
+        for v in range(nv):
+            here = before
+            after = max(press[i, v + 1], -SENSE - 1.0) if v + 1 < nv else first
+            press[i, v] = 0.25 * (prev + 2.0 * here + after)
+            prev, before = here, after
 
 
 # ------------------------------------------------------------ #
@@ -530,6 +541,7 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
         # the pool of actin and membrane is limited: many fronts are all weaker
         push *= min(1.0, 0.42 * nv / max(fan, 1e-6))
         nx, ny = nuc[i, 0] - cx, nuc[i, 1] - cy
+        stiff = min(STIFFNESS, 0.015 / dt)
         for v in range(nv):
             rv = r[i, v]
             rp, rm = r[i, v + 1 if v + 1 < nv else 0], r[i, v - 1 if v > 0 else nv - 1]
@@ -573,17 +585,25 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
                 g = max(rp - rv, rm - rv, 0.0)
             else:
                 g = max(rv - rp, rv - rm, 0.0)
+            room = 0.25 * g / dt              # (see the note on step size below)
             g /= rv * _DTH
-            normal = vel * np.sqrt(1.0 + g * g)
+            normal = vel + max(-room, min(room, vel * (np.sqrt(1.0 + g * g) - 1.0)))
             normal = max(-14.0, min(14.0, normal))
             d1 = (rp - rm) / (2.0 * _DTH)
             m2 = rv * rv + d1 * d1
             smooth = free * min(LINE_TENSION * (1.0 + 45.0 * (1.0 - spread) ** 2 + 5.0 * drive * lamel[i, v]) / m2, 0.22 * _DTH * _DTH / dt)
-            curv = smooth * (rp + rm - 2.0 * rv) / (_DTH * _DTH) - smooth * (rv + 2.0 * d1 * d1 / rv)
+            even = smooth / (_DTH * _DTH)     # rate at which a vertex follows its neighbours
+            curv = -smooth * (rv + 2.0 * d1 * d1 / rv)
             # lobes and tails have a broad base: a flank that runs straight at the nucleus fills up
             cliff = max(abs(rp - rv), abs(rm - rv)) / (rv * _DTH) - STEEP
             if cliff > 0.0:
-                curv += FILL * _ease(cliff / 3.0) * (rp + rm - 2.0 * rv)
+                even += FILL * _ease(cliff / 3.0)
+            # Step size: everything that evens out neighbouring vertices must together move one by less than
+            # the difference in a step, or the outline breaks up into teeth.
+            curv += min(even, 0.22 / dt) * (rp + rm - 2.0 * rv)
+            # the cortex is stiff: it does not fold at the scale of the sampling (longer waves are not affected)
+            rpp, rmm = r[i, v + 2 if v + 2 < nv else v + 2 - nv], r[i, v - 2 if v > 1 else v - 2 + nv]
+            curv -= stiff * (rpp + rmm - 4.0 * (rp + rm) + 6.0 * rv)
             drift = -(vx * _COS[v] + vy * _SIN[v]) + (-vx * _SIN[v] + vy * _COS[v]) * d1 / rv
             drdt[v] = normal + curv + drift
         cleave = form[i, F_CLEAVE]
