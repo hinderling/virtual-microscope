@@ -268,6 +268,10 @@ def draw_walls(b0, b1, b2, b3, b4, b5, b6, u, start, corner, vertices, tone, R, 
         if share < 0.004:
             continue
         a = amp * share * (0.62 + 0.38 * tone[i])
+        for k in range(len(holes)):                      # torn away where a daughter broke through
+            c = u[i, 0] * holes[k, 0] + u[i, 1] * holes[k, 1] + u[i, 2] * holes[k, 2]
+            wide = 1.2 * holes[k, 3] / R + 1e-4
+            a *= 1.0 - np.exp(-2.0 * (1.0 - c) / (wide * wide))
         for e in range(m):
             v0 = P[corner[start[i] + e]]
             v1 = P[corner[start[i] + (e + 1) % m]]
@@ -378,7 +382,7 @@ class VolvoxRenderer:
     @staticmethod
     def _squash(child) -> np.ndarray:
         """Embryos are never perfectly round."""
-        return 1.0 + 2.2 * child.harm_rest[[0, 1, 3]]
+        return 1.0 + 4.0 * child.harm_rest[[0, 1, 3]]
 
     def _embryo(self, mother, i, center, frame, radius, amp, free, view, kind) -> None:
         """A gonidium, an embryo in cleavage or an embryo in inversion."""
@@ -401,7 +405,7 @@ class VolvoxRenderer:
             r = radius * ((1 - f) * t.tree_radius[g] + f * t.tree_radius[g + 1])
             share = np.bincount(par - t.tree_offset[g], minlength=t.tree_offset[g + 1] - t.tree_offset[g])[par - t.tree_offset[g]]
             weight = (1 - f) / share + f
-            tone = amp * weight * (1.0 + 0.35 * life.smooth((x - 3.0) / 4.0))
+            tone = amp * weight
             as_cells = life.smooth((x - 5.2) / 1.6)
             world = center + (p * radius) @ frame.T
             if as_cells < 1.0:
@@ -424,7 +428,7 @@ class VolvoxRenderer:
             p *= 1.0 + (self._squash(child) - 1.0) * max(0.0, 1.0 - tau / 24.0)
             size = np.minimum(t.tree_radius[-1] * radius / CELL_RADIUS, child.cell_scale(radius)) * (
                 1 + (child.cell_size - 1) * tau / 32)
-            tone = amp * 1.35 * 1.3 * (1 + (child.cell_tone - 1) * tau / 32)
+            tone = amp * 1.3 * (1 + (child.cell_tone - 1) * tau / 32)
             self._free_cells(center + (p * radius) @ frame.T, u @ frame.T, size, tone, view)
             return
         if grain > 0.02 and kind != "path":
@@ -496,7 +500,7 @@ class VolvoxRenderer:
             swell = life.smooth((phase - life.T_EXPAND) / 0.06)
             t = child.template
             size = (1 - swell) * min(t.tree_radius[-1] * r / CELL_RADIUS, child.cell_scale(r)) + swell * child.cell_scale(r)
-            tone = amp * ((1 - swell) * 1.35 * 1.3 + swell)
+            tone = amp * ((1 - swell) * 1.3 + swell)
             rng = self._add_cells(child, c, f, r * ((1 - swell) * (1.0 - t.tree_radius[-1]) + swell), size, tone, view, np.zeros((0, 4)), rough=1.6 * swell)
             shells.append((child, c, f, r, vis * swell, np.zeros((0, 4)), rng, 0.0, 0.0, 0.4 * life.smooth((phase - 0.70) / 0.15)))
             grown = life.smooth((phase - 0.70) / 0.28)
@@ -521,13 +525,9 @@ class VolvoxRenderer:
                     self._add_balls(p, [pond.dirt_size[i] * CELL_RADIUS * 0.8], pond.dirt_tone[i] * 3.6, view)
             elif what == 1:
                 if kind != "chl":
-                    v = pond.dirt_vel[i]
-                    e = v / (np.linalg.norm(v) + 1e-9) * 0.62
-                    self._add_balls(p + np.outer([-1, 0, 1], e), np.full(3, 0.42), pond.dirt_tone[i] * 2.2, view)
+                    self._add_balls(p + np.outer([-0.62, 0, 0.62], pond.dirt_axis[i]), np.full(3, 0.42), pond.dirt_tone[i] * 2.2, view)
             elif what == 2:
-                v = pond.dirt_vel[i]
-                v = v / (np.linalg.norm(v) + 1e-9)
-                self._free_cells(p, v[None], pond.dirt_size[i], pond.dirt_tone[i], view)
+                self._free_cells(p, pond.dirt_axis[i:i + 1], pond.dirt_size[i], pond.dirt_tone[i], view)
             else:
                 j = i - (len(pond.dirt_kind) - len(pond.flocs))
                 pts, rad, tone, green = pond.flocs[j]
@@ -599,7 +599,7 @@ class VolvoxRenderer:
         buf = [np.zeros(sh, np.float32) for sh in ((h, w),) * 3 + (half, quarter, eighth, eighth)]
         shell = new_accumulators(h, w)
         spread = OBJECTIVES[view.objective][3]
-        lum = (0.5 * view.scale) ** 1.7              # a wall of 1 um covers more pixels at high power
+        lum = (0.5 * view.scale) ** 1.5              # a wall of 1 um covers more pixels at high power
         for s, c, frame, r, vis, dents, _, loose, free, _ in shells:
             t = s.template
             cx, cy = (c[0] - view.cx) * view.scale + w * 0.5, (c[1] - view.cy) * view.scale + h * 0.5

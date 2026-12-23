@@ -25,7 +25,7 @@ BACKEND_INFO = {
     "device_effects": {
         "SLM": "Light pattern that attracts the spheroids (phototaxis); light from all sides does not steer",
         "Temperature": "Speed of swimming, spinning and growth (optimum about 32 C, nearly still below 8 C and above 38 C)",
-        "RotationStage": "Turns the sample about the vertical image axis: the same spheroids seen from the side",
+        "RotationStage": "Turns every spheroid about the vertical image axis: the same animals seen from the side",
     },
     "key_parameters": {
         "n_somatic": "Number of somatic cells per spheroid (default 900)",

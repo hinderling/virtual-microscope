@@ -428,7 +428,7 @@ def drift(h, noise, xyz, vel, kind, reach, swim_speed, pos, axis, R, U, spin, pe
             for k in range(3):                     # Brownian: tiny, slightly persistent
                 vel[i, k] = vel[i, k] * keep + kick * 0.55 * noise[i, k]
         else:
-            # self-propelled: the heading turns smoothly, the speed is constant
+            # self-propelled: a wandering run that keeps its direction for a few seconds
             for k in range(3):
                 vel[i, k] = vel[i, k] * np.exp(-h / 5.0) + np.sqrt(1 - np.exp(-2 * h / 5.0)) * swim_speed[i] * 0.6 * noise[i, k] * (0.35 if k == 2 else 1.0)
         for k in range(3):
@@ -610,6 +610,8 @@ class Pond:
         self.dirt_reach = np.full(n, 1.5)          # um, how close its middle gets to a spheroid
         moving = self.dirt_speed > 0
         self.dirt_vel[moving] = rng.normal(size=(moving.sum(), 3)) * self.dirt_speed[moving, None] * [0.6, 0.6, 0.2]
+        self.dirt_axis = self.dirt_vel + [1e-6, 0.0, 0.0]            # long axis of the swimmers
+        self.dirt_axis /= np.linalg.norm(self.dirt_axis, axis=1, keepdims=True)
         # flocs: loose random clusters of mucus, dead cells and grains; some are cyanobacterial threads
         self.flocs = []
         for i in range(n_floc):
@@ -798,6 +800,10 @@ class Pond:
         drift(dt, self.rng.standard_normal((len(kind), 3)), self.dirt_xyz, self.dirt_vel, kind, self.dirt_reach, speed_kind, pos,
               axis, R, speed, spin, self.period, np.array([*self.center, 0.5 * PERIOD]), HALF_DEPTH + 25.0)
         self.dirt_angle += dt * self.dirt_turn[:, 0]
+        # a swimmer's body turns into its direction of travel with some inertia, it never shivers
+        pull = self.dirt_vel / (0.6 * np.maximum(self.dirt_speed, 1.0))[:, None]
+        axis = self.dirt_axis + (1.0 - math.exp(-dt / 0.6)) * pull
+        self.dirt_axis = axis / np.linalg.norm(axis, axis=1, keepdims=True)
 
     def _widen_hole(self, child: Spheroid) -> None:
         mother = child.mother

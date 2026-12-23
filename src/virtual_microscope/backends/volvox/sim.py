@@ -227,16 +227,16 @@ class VolvoxSim(SimBase):
     def _fluorescence(self, mode: int, view: View) -> np.ndarray:
         if mode == 2:
             raw = self._renderer.pherophorin(self, view)
-            gain, haze = 165.0, 5.0
+            gain, haze = 215.0, 5.0
         else:
             raw = self._renderer.chlorophyll(self, view)
-            gain, haze = {10: 110.0, 20: 150.0, 40: 185.0}.get(view.objective, 230.0), 3.0
+            gain, haze = {10: 125.0, 20: 175.0, 40: 170.0}.get(view.objective, 215.0), 3.0
         # light scattered in the thick sample and in the optics: a broad veil around bright things
         h, w = raw.shape
         small = cv2.resize(raw, (w // 8, h // 8), interpolation=cv2.INTER_AREA)
         veil = cv2.resize(cv2.GaussianBlur(small, (0, 0), 6.0), (w, h), interpolation=cv2.INTER_LINEAR)
         img = gain * (raw + 0.10 * veil) + haze
-        return 244.0 * (1.0 - np.exp(-img / 244.0)) if mode == 1 else np.minimum(img, 250.0 - 60.0 * np.exp(-img / 90.0))
+        return 244.0 * (1.0 - np.exp(-img / 244.0))      # gentle shoulder instead of blown-out patches
 
     def _illumination(self, view: View) -> tuple[np.ndarray, np.ndarray]:
         """Uneven lamp light and the dust on the optics; both belong to the microscope, not to the sample."""
