@@ -403,7 +403,7 @@ def place_cells(cx, cy, P, F, tab, tex, NU, VA, RB):
                             nb = na * (0.84 + 0.16 * r7)
                             hz = 2.6
                             conc = 1.42 * (0.88 + 0.24 * r4)
-                            ea = eb = 3.05
+                            ea = eb = 2.55 + 1.0 * r6     # many touch, few overlap
                             ca = cb = 3.5
                         elif q < pf + (1 - pf) * 0.80:
                             kind = K_PLASMA
@@ -442,11 +442,11 @@ def place_cells(cx, cy, P, F, tab, tex, NU, VA, RB):
                             ax, ay = np.cos(6.283 * r7), np.sin(6.283 * r7)
                     elif not tum and h > 60.0 and rnd(i, j, seed + 12) < 0.55 * sstep(1.05, 1.9, smp(tex, BLOB, x * 0.055 + 170, y * 0.07)):
                         cls = CL_RBC                 # bleeding caused by the biopsy forceps
-                        va = 3.4 * (0.92 + 0.12 * r5)
-                        vb = va * (0.72 + 0.28 * r6)
+                        va = 3.4 * (0.84 + 0.22 * r5)
+                        vb = va * (0.62 + 0.38 * r6)
                         hz = 1.2
                         z = (r4 - 0.5) * 3.0
-                        ea, eb = va * 0.72, vb * 0.72
+                        ea = eb = vb * (0.50 + 0.50 * r7)
                     elif tum and rnd(i, j, seed + 12) < 0.02 * sstep(0.9, 1.7, smp(tex, BLOB, x * 0.09 + 70, y * 0.09)):
                         cls = CL_RBC                 # leaked red cells
                         va = vb = 3.4

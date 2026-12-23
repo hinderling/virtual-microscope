@@ -12,7 +12,7 @@ from .noise import BLOB, CLOUD, GRAIN, rnd, smp, sstep
 HE_I0 = np.array([246.0, 243.0, 245.0], dtype=np.float32)       # empty glass, camera white balanced on it
 HE_VEC_H = np.array([0.600, 0.720, 0.350], dtype=np.float32)    # hematoxylin: blue-violet
 HE_VEC_E = np.array([0.130, 0.860, 0.460], dtype=np.float32)    # eosin: rose
-HE_VEC_R = np.array([0.060, 0.500, 0.720], dtype=np.float32)    # haemoglobin, eosinophil granules: brick red
+HE_VEC_R = np.array([0.170, 0.500, 0.620], dtype=np.float32)    # haemoglobin, eosinophil granules: brick red
 
 _EXP_MAX = 6.0
 _EXP_N = 6144

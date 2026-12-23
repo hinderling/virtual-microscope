@@ -631,13 +631,13 @@ def _red_cells(X0, Y0, q, N, nl, RB, nr, tex, od):
             for i in range(i0, i1):
                 dx = X0 + (i + 0.5) * q - x
                 w1 = smp(tex, BLOB, dx * 3.0 + o, dy * 3.0)
-                u = (dx * c + dy * s) / a + 0.05 * w1
-                v = (-dx * s + dy * c) / b + 0.05 * smp(tex, BLOB, dx * 3.0, dy * 3.0 + o)
+                u = (dx * c + dy * s) / a + 0.09 * w1
+                v = (-dx * s + dy * c) / b + 0.09 * smp(tex, BLOB, dx * 3.0, dy * 3.0 + o)
                 rr = u * u + v * v
                 if rr >= 1.0:
                     continue
                 w = sstep(0.0, 0.30, 1.0 - rr)
-                t = w * (0.62 + 0.36 * sstep(0.05, 0.6, rr)) * (0.85 + 0.3 * h)
+                t = w * (0.62 + 0.36 * sstep(0.05, 0.6, rr)) * (0.68 + 0.5 * h)
                 for l in range(nl):
                     zl = -0.5 * THICK + (l + 0.5) * dz
                     m = 1.0 if nl == 1 else max(0.0, 1.0 - abs(zl - z) / (1.2 * dz)) * 0.9
@@ -645,5 +645,5 @@ def _red_cells(X0, Y0, q, N, nl, RB, nr, tex, od):
                         continue
                     kp = 1.0 - 0.6 * w * min(1.0, m)
                     od[l, j, i, 0] *= kp
-                    od[l, j, i, 1] = od[l, j, i, 1] * kp + 0.62 * t * m
+                    od[l, j, i, 1] = od[l, j, i, 1] * kp + 0.56 * t * m
                     od[l, j, i, 2] = od[l, j, i, 2] * kp + 0.30 * t * m
