@@ -135,7 +135,7 @@ class Cells:
     def _layout(self, n_full: int) -> list[_Body]:
         """Complete cells inside the world, then neighbours that reach in from outside."""
         rng, s = self.rng, float(self.size)
-        gap = {3: 0.42, 4: 0.38}.get(n_full, 0.33) * s if s <= 768 else 0.40 * 512
+        gap = {3: 0.52, 4: 0.44}.get(n_full, 0.37) * s if s <= 768 else 0.46 * 512
         inner, tries = [], 0
         while len(inner) < n_full:
             p = rng.uniform(0.21 * s, 0.79 * s, 2)
@@ -150,7 +150,7 @@ class Cells:
         for _ in range(500):
             p = rng.uniform(-0.14 * s, 1.14 * s, 2)
             edge = min(p[0], p[1], s - p[0], s - p[1])
-            if edge < 0.05 * s and all(np.hypot(*(p - q)) > 1.02 * gap for q in inner + outer):
+            if edge < 0.04 * s and all(np.hypot(*(p - q)) > 1.06 * gap for q in inner + outer):
                 outer.append(p)
         centres = np.array(inner + outer)
         out = []
@@ -178,7 +178,7 @@ class Cells:
             sag = rng.uniform(0.07, 0.24, n)
             lam = (rng.random(n) < 0.42) & (room > 0.80 * reach)
             sag[lam] = -rng.uniform(0.06, 0.17, int(lam.sum()))
-            na = rng.uniform(43.0, 50.0) * (1.0 if n_full <= 3 else 0.88)
+            na = rng.uniform(44.0, 58.0) * (1.0 if n_full <= 3 else 0.86)
             nb = na * rng.uniform(0.66, 0.82)
             nuc = (c + rng.uniform(-5, 5, 2), na, nb, axis + rng.normal(0, 0.35))
             out.append(_Body(c, ang, reach, sag, nuc, i < n_full, rng))

@@ -451,7 +451,7 @@ def advance(f, g, nb, ew, meta, free, env, fields, flow, clock, steps, h, s, ev,
                         if d >= reach:
                             continue
                         w = f_push * 0.5 * (reach - d) / d
-                        lift = 0.35 if dz >= 0.0 else -0.35       # exactly level: one goes over the other
+                        lift = 0.85 if dz >= 0.0 else -0.85       # exactly level: one slides over the other
                         disp[i, 0] += w * dx
                         disp[i, 1] += w * dy
                         disp[i, 2] += w * (dz + lift)

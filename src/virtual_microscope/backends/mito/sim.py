@@ -349,7 +349,11 @@ class MitoSim(SimBase):
         got = self._dust
         if got is None or got[0] != (h, w):
             rng = np.random.default_rng(self._seed + 991)
-            dust = np.ones((h, w), np.float32)
+            # The lamp does not light the field evenly, and the gradient belongs to the optics
+            yy, xx = (np.mgrid[:h, :w] / max(h, w)).astype(np.float32)
+            ax, ay = rng.uniform(-0.16, 0.16, 2)
+            dust = (1.0 + ax * (xx - 0.5) + ay * (yy - 0.5)
+                    - 0.10 * ((xx - 0.5) ** 2 + (yy - 0.5) ** 2)).astype(np.float32)
             for _ in range(rng.integers(3, 7)):
                 x, y = rng.uniform(0, w), rng.uniform(0, h)
                 r = rng.uniform(0.012, 0.045) * max(h, w)
@@ -359,7 +363,7 @@ class MitoSim(SimBase):
             hot = np.zeros((h, w), np.float32)
             for _ in range(int(h * w / 42000)):
                 hot[rng.integers(0, h), rng.integers(0, w)] = rng.uniform(40, 190)
-            self._dust = ((h, w), np.clip(dust, 0.7, 1.0), hot)
+            self._dust = ((h, w), np.clip(dust, 0.7, 1.12), hot)
             got = self._dust
         return np.clip(img.astype(np.float32) * got[1] + got[2], 0, 255).astype(np.uint8)
 

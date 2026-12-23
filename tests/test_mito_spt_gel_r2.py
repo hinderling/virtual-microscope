@@ -168,14 +168,13 @@ def test_mito_bodies_keep_their_distance_and_stay_in_their_cell():
     rng = np.random.default_rng(0)
     deep = 0
     for i in rng.choice(len(live), 400, replace=False):
-        d = np.hypot(xy[:, 0] - xy[i, 0], xy[:, 1] - xy[i, 1])
-        mask = comp != comp[i]          # two parts of one mitochondrion may of course touch
-        # two mitochondria may cross if one lies above the other, so height counts too
-        close = np.where(mask & (np.abs(z - z[i]) < r + r[i]), d, 1e9)
+        # distance in space: two mitochondria may cross if one of them lies above the other
+        d = np.sqrt((xy[:, 0] - xy[i, 0]) ** 2 + (xy[:, 1] - xy[i, 1]) ** 2 + (z - z[i]) ** 2)
+        close = np.where(comp != comp[i], d, 1e9)   # parts of one mitochondrion may of course touch
         k = int(np.argmin(close))
         if close[k] < 0.45 * (r[i] + r[k]):
             deep += 1
-    assert deep <= 4, f"{deep} nodes sit inside another one at the same height"
+    assert deep == 0, f"{deep} nodes sit inside another mitochondrion"
 
     # every node is inside the cell it belongs to
     from virtual_microscope.backends.mito.cells import F_IN
