@@ -418,19 +418,19 @@ Living three-dimensional tumour spheroid: cells divide in the oxygenated rim, cr
 
 ## spt
 
-*Single fluorescent membrane proteins / nanoparticles under 100x TIRF — 100x TIRF + widefield EMCCD/sCMOS epifluorescence (grayscale)*
+*GFP-tagged membrane protein at single-molecule density in spread cells on glass — 100x TIRF + widefield epifluorescence, sCMOS camera (grayscale)*
 
-Simulates 100x high-NA TIRF and widefield EMCCD/sCMOS single-particle tracking with free, confined, and directed diffusion modes, blinking, photobleaching, and continuous steady-state emitter replenishment.
+Single fluorescent molecules on living cells under a 100x/1.49 TIRF microscope: free, corral-confined and motor-driven motion with known ground truth, blinking, single-step photobleaching and replenishment, vesicle fusion, moving cell edges, fiducial beads and stage drift.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/spt_01.png" width="24%"> <img src="gallery/frames/spt_02.png" width="24%"> <img src="gallery/frames/spt_03.png" width="24%"> <img src="gallery/frames/spt_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![widefield](https://img.shields.io/badge/widefield-ADD3FF) ![TIRF](https://img.shields.io/badge/TIRF-ADD3FF) ![Illumination](https://img.shields.io/badge/Illumination-DBC8FF)
 
-**Experiment guide:** Track single fluorescent molecules undergoing free Brownian diffusion, corral-confined diffusion, or directed cytoskeletal transport on an authentic 100x TIRF EMCCD/sCMOS camera. Molecules exhibit uneven Gaussian TIRF excitation, realistic shot+read noise floor, wide brightness dynamic range, stochastic blinking, photobleaching, and continuous steady-state binding/entry replenishment so emitter density stays realistic indefinitely. Toggle Illumination between Widefield and TIRF to compare optical sectioning.
+**Experiment guide:** Opens at 100x in TIRF on a cell with trackable single molecules. Record a movie, detect the spots, link them, and tell three kinds of motion apart by their mean squared displacement: free diffusion (straight line), confinement in a corral (levels off) and transport along microtubules (curves up). A maximum projection over 10 s already shows clouds, tight dots and tracks. Then look closer: count bleaching steps to find dimers, watch vesicles fuse at the cell edge with a flash, use the bright immobile beads to correct the slow stage drift, lengthen the exposure to see motion blur, double the laser intensity for brighter but shorter-lived molecules. Switch Illumination to Widefield to see why TIRF is needed, or go down to 10x to find the cells around: most are untransfected, a few express so much that single molecules can no longer be told apart.
 
-**Devices:** Illumination — Switches optical path between Widefield epifluorescence (hazy cytosolic bokeh) and evanescent-wave TIRF (crisp surface-proximal molecules) | Objective — Switches magnification between 40x full-membrane overview and 100x single-molecule TIRF
+**Devices:** Illumination — Switches between TIRF (evanescent field, only the lowest ~0.1 µm of the cell lights up) and Widefield (the whole cell body adds out-of-focus haze) | Objective — 100x/1.49 for single-molecule TIRF, 40x for the whole cell, 20x and 10x (too low an aperture for total reflection) to survey the culture
 
-**Parameters:** `n_free` (Free-diffusion molecules (default 105)) · `n_confined` (Confined-diffusion molecules (default 60)) · `n_directed` (Directed-transport molecules (default 30)) · `D_free` (Free diffusion coefficient in µm²/s (default 0.1)) · `bleach_rate` (Single-step photobleaching rate in s⁻¹ (default 0.002)) · `replenish_rate` (Steady-state binding/entry replenishment rate in s⁻¹ (default auto-balanced 3x bleach_rate))
+**Parameters:** `n_free` (Freely diffusing molecules on the tracked cell (default 105)) · `n_confined` (Molecules confined to membrane corrals (default 60)) · `n_directed` (Vesicles transported along microtubules (default 30)) · `D_free` (Free diffusion coefficient in µm²/s (default 0.1)) · `bleach_rate` (Photobleaching rate per fluorophore in s⁻¹ at normal laser power (default 0.002)) · `replenish_rate` (Rate at which bleached molecules are replaced in s⁻¹ (default auto-balanced 3x bleach_rate))
 
 ## stress_granule
 

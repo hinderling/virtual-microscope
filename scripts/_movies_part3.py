@@ -263,27 +263,28 @@ def movie_spheroid(seed: int = 0) -> list[np.ndarray]:
 # ── 6. spt ───────────────────────────────────────────────────────────────────
 
 def movie_spt(seed: int = 0) -> list[np.ndarray]:
-    """100x single-particle tracking: dense grayscale Widefield -> grayscale TIRF with replenishment."""
+    """100x single molecules in real time: TIRF, a look at widefield, then tracks building up in TIRF."""
     from virtual_microscope.backends.spt import create_sim
-    from virtual_microscope.backends.spt.showcase import _find_densest_100x_center, _tirf_gray_lut
+    from virtual_microscope.backends.spt.showcase import TIRF_WINDOW, WIDEFIELD_WINDOW, display_window
 
-    sim = create_sim(n_free=110, n_confined=65, n_directed=32, bleach_rate=0.004, seed=seed)
-    sim.auto_step = False
+    sim = create_sim(seed=seed)
     sim.current_objectiv = 100
-
-    best_cx, best_cy = _find_densest_100x_center(sim)
-    sim.camera_offset = np.array(
-        [best_cx - sim.viewport_width / 2.0, best_cy - sim.viewport_height / 2.0],
-        dtype=float,
-    )
+    sim.step(2.0)
 
     frames: list[np.ndarray] = []
-    for i in range(96):
-        alpha = smoothstep(24.0, 40.0, float(i))
-        wf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0)) if alpha < 1.0 else None
-        tirf = _tirf_gray_lut(snap_mode(sim, mode=1, exposure=52.0, intensity=1.0)) if alpha > 0.0 else None
-        frames.append(wf if alpha <= 0.0 else (tirf if alpha >= 1.0 else crossfade(wf, tirf, alpha)))
-        sim.step(dt=0.14)
+    trail = None
+    for i in range(200):
+        wide = smoothstep(62.0, 72.0, float(i)) - smoothstep(98.0, 108.0, float(i))
+        tirf = snap_mode(sim, mode=1, exposure=50.0)
+        if i >= 112:       # running maximum projection: every molecule paints its own track
+            trail = tirf if trail is None else np.maximum(trail, tirf)
+            fade = smoothstep(112.0, 124.0, float(i))
+            tirf = np.maximum(tirf, tirf + (trail.astype(np.float32) - tirf) * 0.8 * fade).astype(np.uint8)
+        shown = display_window(tirf, TIRF_WINDOW)
+        if wide > 0.0:
+            shown = crossfade(shown, display_window(snap_mode(sim, mode=0, exposure=50.0), WIDEFIELD_WINDOW), wide)
+        frames.append(shown)
+        sim.step(dt=0.07)
 
     return frames
 

@@ -410,7 +410,7 @@ class TestWellPlateEcologyAndStability:
             assert shift_mae < 18.0, f"{backend} had seam jump across 256 um at 20x (MAE={shift_mae:.2f})"
 
     def test_spt_px_um_offset_and_neuron_scaling(self):
-        # SPT: world_pixel_size_um=0.1 -> well center aligns to world center (64, 64)
+        # SPT: world_pixel_size_um=0.5 -> well center aligns to the center of the tracked cell's field
         p_spt = WellPlateBridge("spt", plate="96-well", seed=4)
         ssim = p_spt.get_well_sim("A1", catch_up=False)
         wx, wy = p_spt.well_center("A1")
@@ -421,13 +421,13 @@ class TestWellPlateEcologyAndStability:
         assert cx_w == pytest.approx(ssim.width / 2.0)
         assert cy_w == pytest.approx(ssim.height / 2.0)
 
-        # Panning by +2.0 um shifts world center by +20.0 world px (not +2.0!)
+        # Panning by +2.0 um shifts world center by +4.0 world px (not +2.0!)
         p_spt.set_stage(wx + 2.0, wy - 1.5)
         p_spt._apply_local_camera_offset(ssim, "A1")
         cx_w2 = float(ssim.camera_offset[0]) + ssim.viewport_width / 2.0
         cy_w2 = float(ssim.camera_offset[1]) + ssim.viewport_height / 2.0
-        assert cx_w2 == pytest.approx(ssim.width / 2.0 + 20.0)
-        assert cy_w2 == pytest.approx(ssim.height / 2.0 - 15.0)
+        assert cx_w2 == pytest.approx(ssim.width / 2.0 + 4.0)
+        assert cy_w2 == pytest.approx(ssim.height / 2.0 - 3.0)
 
         # Neuron scales n_neurons for expanded 1024x1024 world
         p_neu = WellPlateBridge("neuron", plate="96-well", seed=4)
