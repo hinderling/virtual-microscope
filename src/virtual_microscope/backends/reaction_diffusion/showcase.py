@@ -3,83 +3,51 @@
 from __future__ import annotations
 
 import numpy as np
+
 from virtual_microscope._showcase_utils import gray_to_rgb, snap_channel, to_gray
 
-
-def _lut_egfp(gray: np.ndarray) -> np.ndarray:
-    """Authentic eGFP / TagGFP2 TIRF fluorescence LUT preserving camera baseline
-    floor and natural luminous pale-mint crest roll-off.
-    """
-    x = to_gray(gray).astype(np.float32) / 255.0
-    hi = np.clip((x - 0.62) / 0.38, 0.0, 1.0) ** 1.45
-    r = (0.34 * np.power(x, 1.35) + 0.08 * x + 0.42 * hi) * 255.0
-    g = (0.94 * np.power(x, 0.92) + 0.06 * x + 0.08 * hi) * 255.0
-    b = (0.28 * np.power(x, 1.45) + 0.08 * x + 0.38 * hi) * 255.0
-    return np.stack([r, g, b], axis=-1).clip(0, 255).astype(np.uint8)
+MIND_GREEN = (70, 255, 120)
+MINE_MAGENTA = (255, 70, 215)
 
 
-def _lut_mscarlet(gray: np.ndarray) -> np.ndarray:
-    """Authentic mScarlet3 / Alexa568 TIRF fluorescence LUT preserving camera
-    baseline floor and smooth luminous warm-cream wave-crest roll-off.
-    """
-    x = to_gray(gray).astype(np.float32) / 255.0
-    hi = np.clip((x - 0.60) / 0.40, 0.0, 1.0) ** 1.45
-    r = (0.97 * np.power(x, 0.92) + 0.03 * x + 0.06 * hi) * 255.0
-    g = (0.50 * np.power(x, 1.28) + 0.05 * x + 0.38 * hi) * 255.0
-    b = (0.18 * np.power(x, 1.85) + 0.03 * x + 0.30 * hi) * 255.0
-    return np.stack([r, g, b], axis=-1).clip(0, 255).astype(np.uint8)
+def two_colour(mind: np.ndarray, mine: np.ndarray) -> np.ndarray:
+    """MinD-GFP in green, MinE-mScarlet in magenta, with fixed display limits (no flicker in movies)."""
+    out = np.zeros((*to_gray(mind).shape, 3), np.float32)
+    for img, colour, lo, hi in ((mind, MIND_GREEN, 14.0, 215.0), (mine, MINE_MAGENTA, 16.0, 225.0)):
+        x = np.clip((to_gray(img).astype(np.float32) - lo) / (hi - lo), 0.0, 1.0) ** 0.9
+        out += x[..., None] * np.array(colour, np.float32)
+    return np.clip(out + 3.0, 0, 255).astype(np.uint8)
 
 
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
-    """Return 4 visually compelling 512x512 RGB images of the reaction_diffusion backend.
+    """Four 512x512 RGB views of Min protein patterns on a supported lipid bilayer.
 
-      1. Stripes preset (20x), both-species (mode 0): natural unclipped
-         phase-contrast / transmitted-light micrograph of Turing labyrinth
-         stripes on a supported lipid bilayer.
-      2. Spirals preset (20x), activator-U (mode 1): TagGFP2 epifluorescence/TIRF
-         micrograph of self-organizing spiral waves on a supported lipid bilayer.
-      3. Waves preset (10x), inhibitor-V (mode 2): mScarlet3 epifluorescence/TIRF
-         micrograph of traveling protein wave fronts with soft widefield bloom.
-      4. Spirals preset (20x), inhibitor-V (mode 2): mScarlet3 epifluorescence/TIRF
-         micrograph of luminous spiral wave crests with TIRF vignetting & specks.
+    1. Travelling waves, 10x, MinD-GFP in TIRF.
+    2. Spirals, 20x, two colours: MinE chasing MinD.
+    3. The same kind of waves without any label: interference reflection, 40x, at a hole in the bilayer.
+    4. Dividing MinE spots invading fresh membrane, 10x.
     """
     from virtual_microscope.backends.reaction_diffusion import create_sim
 
-    images = []
+    def view(preset, objective, seconds, offset=(0, 0)):
+        sim = create_sim(preset=preset, seed=seed)
+        sim.auto_step = False
+        sim.current_objectiv = objective
+        sim.camera_offset = sim.camera_offset + np.array(offset, dtype=float)
+        for _ in range(seconds):
+            sim.step(dt=1.0)
+        return sim
 
-    # 1. Stripes preset at 20x, both-species (mode 0, natural grayscale)
-    sim = create_sim(grid_size=512, preset="stripes", seed=seed)
-    sim.current_objectiv = 20
-    for _ in range(5):
-        sim.step(dt=1.0)
-    bf = snap_channel(sim, mode=0, exposure=50.0)
-    images.append(gray_to_rgb(bf, stretch=False))
-    del sim
-
-    # 2. Spirals preset at 20x, activator-U (mode 1, TagGFP2 / eGFP LUT)
-    sim = create_sim(grid_size=512, preset="spirals", seed=seed)
-    sim.current_objectiv = 20
-    for _ in range(5):
-        sim.step(dt=1.0)
-    u = snap_channel(sim, mode=1, exposure=50.0)
-    images.append(_lut_egfp(u))
-    del sim
-
-    # 3. Waves preset at 10x, inhibitor-V (mode 2, mScarlet3 LUT)
-    sim = create_sim(grid_size=512, preset="waves", seed=seed)
-    for _ in range(5):
-        sim.step(dt=1.0)
-    v = snap_channel(sim, mode=2, exposure=50.0)
-    images.append(_lut_mscarlet(v))
-    del sim
-
-    # 4. Spirals preset at 20x, inhibitor-V (mode 2, mScarlet3 LUT)
-    sim = create_sim(grid_size=512, preset="spirals", seed=seed + 1)
-    sim.current_objectiv = 20
-    for _ in range(5):
-        sim.step(dt=1.0)
-    v2 = snap_channel(sim, mode=2, exposure=50.0)
-    images.append(_lut_mscarlet(v2))
-    del sim
-
-    return images
+    waves = view("waves", 10, 4)
+    spirals = view("spirals", 20, 6)
+    hole = view("waves", 40, 6)
+    # Centre the stage on the largest hole.
+    y, x = np.unravel_index(int(np.argmin(hole.membrane.edge)), hole.membrane.edge.shape)
+    hole.camera_offset = np.array([x - 256.0 + 24.0, y - 256.0 - 18.0])
+    spots = view("mitosis", 10, 12)
+    return [
+        gray_to_rgb(snap_channel(waves, mode=1, exposure=60.0), stretch=False),
+        two_colour(snap_channel(spirals, mode=1, exposure=50.0), snap_channel(spirals, mode=2, exposure=50.0)),
+        gray_to_rgb(snap_channel(hole, mode=0, exposure=60.0), stretch=False),
+        gray_to_rgb(snap_channel(spots, mode=2, exposure=75.0), stretch=False),
+    ]

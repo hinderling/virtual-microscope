@@ -94,20 +94,23 @@ def compose(signal, gain, extra, n0, n1, n2, w0, w1, w2, out):
 
 
 @njit(cache=True, nogil=True, fastmath=True)
-def protein_maps(u, v, channel, out):
+def protein_maps(u, v, channel, cooperative, out):
     """Membrane-bound protein seen in one channel, from the padded Gray-Scott fields.
 
     0: total mass, 1: MinD (free + in complex), 2: MinE (in complex + a trace riding on dense MinD).
-    MinD holds on to the membrane cooperatively (it dimerises), so sparse MinD hardly shows: ``u**3``.
+    MinD holds on to the membrane cooperatively (it dimerises), so sparse MinD hardly shows. Steep for the
+    waves (``u**3``: a stripped band refills late), milder for standing patterns, where MinD never gets
+    above half cover and would otherwise be too dim to see.
     """
     h, w = out.shape
+    held = np.float32(0.48 if cooperative else 0.22)   # MinD signal per MinD-MinE complex
     for y in range(h):
         for x in range(w):
             uc = u[y + 1, x + 1]
             vc = v[y + 1, x + 1]
-            d = uc * uc * uc
+            d = uc * uc * uc if cooperative else uc * uc
             if channel == 1:
-                out[y, x] = d + np.float32(0.48) * vc
+                out[y, x] = d + held * vc
             elif channel == 2:
                 out[y, x] = np.float32(2.1) * vc + np.float32(0.13) * d
             else:

@@ -85,7 +85,7 @@ class ReactionDiffusionSim(SimBase):
     # PSF (camera px), peak signal, buffer background, share of the signal in the wide glow, grain
     _PSF = {10: 0.85, 20: 0.95, 40: 1.25, 100: 2.0}
     _GRAIN = {10: 0.030, 20: 0.045, 40: 0.060, 100: 0.070}
-    _LEVEL = {0: (158.0, 0.0, 0.0), 1: (158.0, 16.0, 0.10), 2: (172.0, 10.0, 0.09)}
+    _LEVEL = {0: (172.0, 0.0, 0.0), 1: (158.0, 16.0, 0.10), 2: (172.0, 10.0, 0.09)}
     _NOISE = {0: (1.5, 0.22), 1: (2.0, 0.50), 2: (2.0, 0.52)}   # read noise, shot-noise factor
 
     def __init__(
@@ -144,9 +144,9 @@ class ReactionDiffusionSim(SimBase):
         # Only carries photobleaching and objective metadata for the SimBase hooks.
         self._pipeline = {m: OpticalPipeline(rng_seed=self._seed + 200 + m) for m in (0, 1, 2)}
 
-        self._stim_strength = 0.05      # feed rate added by light (excite)
+        self._stim_strength = 0.025     # feed rate added by light (excite)
         self._inhibit_strength = 0.02   # kill rate added by light (inhibit)
-        self._release = 0.03           # MinE released by light per unit of model time (excite)
+        self._release = 0.03            # MinE released by light per unit of model time (excite)
         self._slm_mode = 0
         self._stim_mask = None
         self._prepare_sample()
@@ -283,7 +283,8 @@ class ReactionDiffusionSim(SimBase):
                     self._light += (1.0 - keep) * self._stim_mask
                 self._dark = float(self._light.max()) < 1e-3
                 if self._slm_mode == 0:
-                    self.V += min(model_time, 5.0) * self._release * self._light * self.membrane.solid
+                    # MinE needs MinD to hold on to: once the patch is stripped, little more can bind.
+                    self.V += min(model_time, 5.0) * self._release * self._light * self.membrane.solid * self.U
             flat = self._v.reshape(-1)
             for cells, weight, period, phase in self._pacers:
                 t = (self._clock + phase) % period
@@ -399,7 +400,7 @@ class ReactionDiffusionSim(SimBase):
         mem, s, psf = self.membrane, win[2], self._PSF[objective]
         px, py = self.width * s, self.height * s
         protein = np.empty((self.height, self.width), np.float32)
-        optics.protein_maps(self._u, self._v, mode, protein)
+        optics.protein_maps(self._u, self._v, mode, self._HISTORY[self._preset][0] != "nuclei", protein)
         signal = self._view(protein, win, w, h)
         cover, isle, amount, bare = self._bilayer(win, w, h, objective)
 
@@ -427,7 +428,7 @@ class ReactionDiffusionSim(SimBase):
             near = np.clip(1.25 - mem.fly_z, 0, 1)
             optics.rings(extra, fx, fy, size, 26.0 / size ** 2, 9.0 * mem.fly_z,
                          0.55 * mem.fly_amp * near, psf, px, py)
-            shade = cover * (0.05 + 0.07 * isle) + 0.46 * signal * amount
+            shade = cover * (0.05 + 0.07 * isle) + 0.54 * signal * amount
             level = self._LEVEL[0][0]
             optics.compose((level * (1.0 - shade)).astype(np.float32), np.ones((h, w), np.float32),
                            level * extra, *slides, *(0.35 * weight), out)

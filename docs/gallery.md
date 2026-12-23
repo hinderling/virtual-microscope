@@ -363,19 +363,19 @@ Continuous staggered-germination pollen tube assay (~10 cycling pollen grains pl
 
 ## reaction_diffusion
 
-*Gray–Scott reaction–diffusion system — Pseudo-fluorescence (activator / inhibitor concentration maps)*
+*MinD/MinE proteins on a supported lipid bilayer (Gray–Scott reaction–diffusion) — TIRF fluorescence (MinD-GFP, MinE-mScarlet) and label-free interference reflection*
 
-Simulates Gray-Scott reaction-diffusion Turing patterns with activator and inhibitor species. Supports SLM-based perturbation with configurable F/K parameters.
+Min protein waves on a supported lipid bilayer: MinD (U) paints the membrane, bands of MinE (V) sweep through and strip it. Gray-Scott reaction-diffusion with adjustable feed/kill rates (F, K) on a real, patchy membrane: holes, a scratch, second-layer islands, stuck vesicles and drifting debris.
 
 <p style="display:flex;gap:4px"><img src="gallery/frames/reaction_diffusion_01.png" width="24%"> <img src="gallery/frames/reaction_diffusion_02.png" width="24%"> <img src="gallery/frames/reaction_diffusion_03.png" width="24%"> <img src="gallery/frames/reaction_diffusion_04.png" width="24%"></p>
 
 ![continuous](https://img.shields.io/badge/continuous-AFE2BD) ![both-species](https://img.shields.io/badge/both--species-ADD3FF) ![activator-U](https://img.shields.io/badge/activator--U-ADD3FF) ![inhibitor-V](https://img.shields.io/badge/inhibitor--V-ADD3FF) ![SLM](https://img.shields.io/badge/SLM-DBC8FF) ![SLM-Mode](https://img.shields.io/badge/SLM--Mode-DBC8FF) ![Temperature](https://img.shields.io/badge/Temperature-DBC8FF) ![SIMPattern](https://img.shields.io/badge/SIMPattern-DBC8FF)
 
-**Experiment guide:** Watch Turing patterns emerge from a Gray–Scott reaction–diffusion system. The activator (U) and inhibitor (V) form spots, stripes, or waves depending on feed/kill parameters (F, K). Use SLM masks to locally perturb concentrations and seed new pattern domains. SLM-Mode toggles between adding activator and adding inhibitor.
+**Experiment guide:** Watch waves of MinE chase MinD across the membrane: they curl into spirals, annihilate where they meet and bend around holes in the bilayer. Measure wave speed, period and wavelength from a kymograph. Other presets give spots that divide, stripes and labyrinths; choose your own feed and kill rates (F, K) to map which rates give which pattern. Draw with the SLM: 'excite' starts a pattern where the light falls, 'inhibit' erases it. Warm the stage and the waves become faster and more closely spaced; at 4 °C they stall. Segment the MinE bands in 'inhibitor-V' and compare with get_wave_mask().
 
-**Devices:** SLM — Locally perturbs species concentrations in illuminated regions | SLM-Mode — Toggles perturbation target between activator (U) and inhibitor (V)
+**Devices:** SLM — Changes the local reaction rates where the light falls; the effect fades within seconds | SLM-Mode — excite: more feed and released MinE start a pattern; inhibit: higher kill rate erases it | Temperature — Warm: faster, tighter waves. Cold: slow and broad; below about 9 °C the lipid gels and they stall
 
-**Parameters:** `grid_size` (Simulation grid size in pixels (default 512)) · `preset` (Pattern preset: 'waves', 'spots', 'stripes', etc. (default 'waves')) · `F` (Feed rate (default depends on preset)) · `K` (Kill rate (default depends on preset))
+**Parameters:** `grid_size` (Side of the simulated area in µm (default 640: larger than the 10x view, so nothing repeats in a frame)) · `preset` ('waves' (default), 'spirals', 'spots', 'stripes', 'mitosis', 'coral', 'labyrinth') · `F` (Feed rate: how fast MinD refills the membrane (default depends on preset)) · `K` (Kill rate: how fast MinE falls off (default depends on preset)) · `steps_per_snap` (Model time per simulated second, i.e. playback speed (default depends on preset))
 
 ## sperm
 
